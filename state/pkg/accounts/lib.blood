@@ -1,0 +1,3124 @@
+/// 1,024-shard sorted Base store + append-only Change Log +
+/// atomic snapshot views (`LayerFront` / `AccountSnapshotView`) + running SIMD-0215 `LtHash`
+/// verification + 64-bit random-seed fingerprint cache + background shard compaction & log GC.
+namespace accounts
+
+pub const BASE_SHARDS: u64 = 1024
+pub const BASE_PAGE_BYTES: u64 = 16_384
+pub const DESCRIPTOR_FILE: str = "accounts.desc"
+
+@derive(Eq)
+pub enum AccountsError {
+    NotYet { what: str }
+    Io { msg: str }
+    Corrupt { msg: str }
+    LtHashMismatch { expected: [u8; 32], actual: [u8; 32] }
+    StaleLayer { base: u64, slot: u64 }
+}
+
+pub struct AccountChange {
+    pub key: codec.Key
+    pub account: Option<codec.StoredAccount>
+}
+
+pub struct LayerBatch {
+    pub base_slot: u64
+    pub slot: u64
+    pub changes: Vec<AccountChange>
+    pub expected_lthash: Option<hash.LtHash>
+}
+
+/// Summary returned by `AccountStore.apply_layer`.
+/// `changed_count` counts live account opens/updates; `closed_count` counts closed tombstones.
+@derive(Eq)
+pub struct LayerApplyReport {
+    pub slot: u64
+    pub changed_count: u64
+    pub closed_count: u64
+    pub lthash_checksum: [u8; 32]
+}
+
+/// In-memory front overlay exposed atomically while a verified layer is being flushed to disk.
+pub struct LayerFront {
+    pub slot: u64
+    pub lthash: hash.LtHash
+    pub overlay: Map<codec.Key, Option<codec.StoredAccount>>
+    priv front_prefix_index: Map<u64, Vec<codec.Key>>
+}
+
+/// Immutable single-slot point-in-time snapshot view of `AccountStore` for consistent multi-key reads.
+pub struct AccountSnapshotView {
+    pub dir: str
+    pub slot: u64
+    pub base_slot: u64
+    pub lthash: hash.LtHash
+    priv layer_front: Option<LayerFront>
+    priv log_index: Map<codec.Key, LogLoc>
+    priv log_prefix_index: Map<u64, Vec<codec.Key>>
+    priv shards: Vec<Option<BaseShardMeta>>
+    /// How far the store had come when this view was made (`renewed_view.blood`).
+    priv version: u64 = 0u64
+}
+
+/// Precomputed off-loop layer diff ready for microsecond front swap and durable commit.
+pub struct PreparedLayer {
+    pub base_slot: u64
+    pub slot: u64
+    pub lthash: hash.LtHash
+    pub changed_count: u64
+    pub closed_count: u64
+    pub skips_this_layer: u64
+    pub front_overlay: Map<codec.Key, Option<codec.StoredAccount>>
+    pub effective_keys: Vec<codec.Key>
+    pub effective_accs: Vec<Option<codec.StoredAccount>>
+    pub old_rows: Vec<(codec.Key, Option<codec.StoredAccount>)>
+    pub next_fps: Vec<(codec.Key, u64)>
+    priv source_slot: u64
+    priv source_base_slot: u64
+    priv source_lthash_checksum: [u8; 32]
+    priv fp_seed: [u8; 16]
+}
+
+pub struct AccountStore {
+    pub dir: str
+    pub exact_slot: u64
+    pub base_slot: u64
+    pub lthash: hash.LtHash
+    priv shards: Vec<Option<BaseShardMeta>>
+    priv shard_gens: Vec<u64>
+    priv staged_base: Vec<Option<BaseShardMeta>>
+    priv staging_new_base: bool
+    priv log_index: Map<codec.Key, LogLoc>
+    priv log_prefix_index: Map<u64, Vec<codec.Key>>
+    priv log_segments: Map<u64, LogSegmentStats>
+    priv sealed_log_files: Map<u64, safe.FileChecksumEntry>
+    priv active_log_segment: u64
+    priv active_log_offset: u64
+    priv log_segment_cap: u64
+    priv layer_front: Option<LayerFront>
+    priv fp_cache: FingerprintCache
+    priv last_layer_base_slot: u64
+    priv fp_skips_total: u64
+    priv absent_corrected: u64
+    priv absent_warnings: Vec<(codec.Key, u64)>
+    priv overlooked_key: Option<codec.Key>
+    priv prints_sealed: bool
+    priv reclaimer: evloop.EpochReclaimer
+    // What a view has to be told that is older than the store (`renewed_view.blood`).
+    priv version: u64 = 1u64
+    priv views_since: u64 = 1u64
+    priv shard_versions: Vec<u64> = []
+    priv log_changes: Vec<(u64, codec.Key)> = []
+}
+
+pub fn io_to_accounts_error(op: str, e: std.sys.IoError) -> AccountsError {
+    AccountsError.Io { msg: "${op}: ${e.kind} (${e.path})" }
+}
+
+pub fn safe_to_accounts_error(op: str, e: safe.SafeError) -> AccountsError {
+    match e {
+        safe.SafeError.NotYet { what } => AccountsError.NotYet { what: what.clone() },
+        safe.SafeError.Io { msg } => AccountsError.Io { msg: "${op}: ${msg}" },
+        safe.SafeError.DiskFull { free_bytes, floor_bytes } => {
+            AccountsError.Io { msg: "${op}: disk full (free=${free_bytes}, floor=${floor_bytes})" }
+        },
+        safe.SafeError.CorruptChecksum { expected, got } => {
+            AccountsError.Corrupt { msg: "${op}: checksum mismatch (expected=${expected}, got=${got})" }
+        },
+        safe.SafeError.TruncatedFile { path, expected, actual } => {
+            AccountsError.Corrupt { msg: "${op}: truncated file ${path} (expected=${expected}, actual=${actual})" }
+        },
+        safe.SafeError.BadMagic => AccountsError.Corrupt { msg: "${op}: bad magic" },
+    }
+}
+
+priv fn make_empty_shards() -> Vec<Option<BaseShardMeta>> {
+    let shards: Vec<Option<BaseShardMeta>> = Vec.with_capacity<Option<BaseShardMeta>>(BASE_SHARDS)
+    let i: u64 = 0u64
+    while i < BASE_SHARDS {
+        shards.push(.None)
+        i += 1u64
+    }
+    shards
+}
+
+priv fn make_zero_gens() -> Vec<u64> {
+    let gens: Vec<u64> = Vec.with_capacity<u64>(BASE_SHARDS)
+    let i: u64 = 0u64
+    while i < BASE_SHARDS {
+        gens.push(0u64)
+        i += 1u64
+    }
+    gens
+}
+
+pub fn clone_lthash(h: hash.LtHash) -> hash.LtHash {
+    let limbs: [u16; 1024] = [0u16; 1024]
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        limbs[i] = h.limbs[i]
+        i += 1u64
+    }
+    hash.LtHash { limbs }
+}
+
+priv fn prefix_index_add(mut pmap: Map<u64, Vec<codec.Key>>, key: codec.Key) {
+    let p: u64 = key_prefix_u64_be(key)
+    if pmap.index_of_opt(p) is .Some(idx) {
+        pmap.with_value_mut(idx) { list =>
+            let i: u64 = 0u64
+            while i < list.len() {
+                if list[i] == key {
+                    return
+                }
+                i += 1u64
+            }
+            list.push(key)
+        }
+    } else {
+        let v: Vec<codec.Key> = Vec.with_capacity<codec.Key>(1u64)
+        v.push(key)
+        pmap.insert(p, move v)
+    }
+}
+
+priv fn prefix_index_remove(mut pmap: Map<u64, Vec<codec.Key>>, key: codec.Key) {
+    let p: u64 = key_prefix_u64_be(key)
+    if pmap.index_of_opt(p) is .Some(idx) {
+        pmap.with_value_mut(idx) { list =>
+            let i: u64 = 0u64
+            while i < list.len() {
+                if list[i] == key {
+                    let last_idx: u64 = list.len() - 1u64
+                    if i != last_idx {
+                        list[i] = list[last_idx]
+                    }
+                    let _ = try { list.pop()? } catch { std.NotFound => key }
+                    break
+                }
+                i += 1u64
+            }
+        }
+        let is_empty: bool = match pmap.get_view(p) {
+            .Some(list) => list.len() == 0u64,
+            .None => false,
+        }
+        if is_empty {
+            let _ = pmap.remove(p)
+        }
+    }
+}
+
+priv fn clone_prefix_index(pmap: Map<u64, Vec<codec.Key>>) -> Map<u64, Vec<codec.Key>> {
+    let ks: [u64] = pmap.keys_view()
+    let vs: [Vec<codec.Key>] = pmap.values_view()
+    let n: u64 = ks.len()
+    let out: Map<u64, Vec<codec.Key>> = Map.with_capacity<u64, Vec<codec.Key>>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.insert(ks[i], std.slice.to_vec(vs[i].view_of()))
+        i += 1u64
+    }
+    out
+}
+
+priv fn build_prefix_index_from_overlay(
+    overlay: Map<codec.Key, Option<codec.StoredAccount>>,
+) -> Map<u64, Vec<codec.Key>> {
+    let ks: [codec.Key] = overlay.keys_view()
+    let pmap: Map<u64, Vec<codec.Key>> = Map.with_capacity<u64, Vec<codec.Key>>(ks.len())
+    let i: u64 = 0u64
+    while i < ks.len() {
+        prefix_index_add(mut pmap, ks[i])
+        i += 1u64
+    }
+    pmap
+}
+
+priv fn build_prefix_index_from_log_index(
+    log_index: Map<codec.Key, LogLoc>,
+) -> Map<u64, Vec<codec.Key>> {
+    let ks: [codec.Key] = log_index.keys_view()
+    let pmap: Map<u64, Vec<codec.Key>> = Map.with_capacity<u64, Vec<codec.Key>>(ks.len())
+    let i: u64 = 0u64
+    while i < ks.len() {
+        prefix_index_add(mut pmap, ks[i])
+        i += 1u64
+    }
+    pmap
+}
+
+priv fn clone_layer_front(lf: LayerFront) -> LayerFront {
+    let keys: [codec.Key] = lf.overlay.keys_view()
+    let vals: [Option<codec.StoredAccount>] = lf.overlay.values_view()
+    let n: u64 = keys.len()
+    let overlay_copy: Map<codec.Key, Option<codec.StoredAccount>> = Map.with_capacity<codec.Key, Option<codec.StoredAccount>>(n)
+    let i: u64 = 0u64
+    while i < n {
+        overlay_copy.insert(keys[i], clone_option_account(vals[i]))
+        i += 1u64
+    }
+    LayerFront {
+        slot: lf.slot,
+        lthash: clone_lthash(lf.lthash),
+        overlay: move overlay_copy,
+        front_prefix_index: clone_prefix_index(lf.front_prefix_index),
+    }
+}
+
+priv fn clone_log_index(m: Map<codec.Key, LogLoc>) -> Map<codec.Key, LogLoc> {
+    let keys: [codec.Key] = m.keys_view()
+    let vals: [LogLoc] = m.values_view()
+    let n: u64 = keys.len()
+    let out: Map<codec.Key, LogLoc> = Map.with_capacity<codec.Key, LogLoc>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.insert(keys[i], vals[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn clone_shards_vec(shards: [Option<BaseShardMeta>]) -> Vec<Option<BaseShardMeta>> {
+    let out: Vec<Option<BaseShardMeta>> = Vec.with_capacity<Option<BaseShardMeta>>(shards.len())
+    let i: u64 = 0u64
+    while i < shards.len() {
+        match shards[i] {
+            .Some(m) => out.push(.Some(clone_base_shard_meta(m))),
+            .None => out.push(.None),
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn build_descriptor_files(
+    shards: [Option<BaseShardMeta>],
+    sealed_logs: Map<u64, safe.FileChecksumEntry>,
+    extra_sealed: Option<safe.FileChecksumEntry>,
+) -> Vec<safe.FileChecksumEntry> {
+    let files: Vec<safe.FileChecksumEntry> = Vec.new<safe.FileChecksumEntry>()
+    let i: u64 = 0u64
+    while i < shards.len() {
+        if shards[i] is .Some(meta) {
+            files.push(clone_checksum_entry(meta.checksum))
+        }
+        i += 1u64
+    }
+    let seg_ids: Vec<u64> = sealed_logs.keys()
+    seg_ids.sort_u64()
+    let j: u64 = 0u64
+    while j < seg_ids.len() {
+        if sealed_logs.get_view(seg_ids[j]) is .Some(entry) {
+            files.push(clone_checksum_entry(entry))
+        }
+        j += 1u64
+    }
+    if extra_sealed is .Some(extra) {
+        files.push(clone_checksum_entry(extra))
+    }
+    files
+}
+
+priv fn make_descriptor(
+    exact_slot: u64,
+    base_slot: u64,
+    log_segment: u64,
+    log_end_offset: u64,
+    lthash: hash.LtHash,
+    move files: Vec<safe.FileChecksumEntry>,
+) -> safe.StoreDescriptor {
+    safe.StoreDescriptor {
+        version: safe.DESCRIPTOR_VERSION,
+        exact_slot,
+        base_slot,
+        log_segment,
+        log_end_offset,
+        lthash_bytes: lthash.to_bytes(),
+        files: move files,
+    }
+}
+
+priv fn read_account_from_committed(
+    dir: str,
+    shards: [Option<BaseShardMeta>],
+    log_index: Map<codec.Key, LogLoc>,
+    key: codec.Key,
+) -> Option<codec.StoredAccount> needs { std.sys.Fs } fails { AccountsError } {
+    if log_index.get_cloned(key) is .Some(loc) {
+        if loc.closed {
+            return .None
+        }
+        return read_log_record_at(dir, loc)?
+    }
+    let sh: u64 = key_shard(key)
+    match shards[sh] {
+        .Some(meta) => base_shard_get(dir, meta, key)?,
+        .None => .None,
+    }
+}
+
+priv fn clone_option_account_normalized(a: Option<codec.StoredAccount>) -> Option<codec.StoredAccount> {
+    match a {
+        .Some(acc) => {
+            if acc.lamports == 0u64 {
+                .None
+            } else {
+                .Some(clone_stored_account(acc))
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn option_account_norm_eq(a: Option<codec.StoredAccount>, b: Option<codec.StoredAccount>) -> bool {
+    let a_live: bool = match a {
+        .Some(xa) => xa.lamports > 0u64,
+        .None => false,
+    }
+    let b_live: bool = match b {
+        .Some(xb) => xb.lamports > 0u64,
+        .None => false,
+    }
+    if !a_live && !b_live {
+        return true
+    }
+    if a_live != b_live {
+        return false
+    }
+    match a {
+        .Some(xa) => {
+            match b {
+                .Some(xb) => stored_account_eq(xa, xb),
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn read_account_with_front(
+    dir: str,
+    shards: [Option<BaseShardMeta>],
+    log_index: Map<codec.Key, LogLoc>,
+    layer_front: Option<LayerFront>,
+    key: codec.Key,
+) -> Option<codec.StoredAccount> needs { std.sys.Fs } fails { AccountsError } {
+    if layer_front is .Some(lf) {
+        if lf.overlay.get_view(key) is .Some(acc_opt) {
+            return clone_option_account_normalized(acc_opt)
+        }
+    }
+    read_account_from_committed(dir, shards, log_index, key)?
+}
+
+@derive(Copy)
+priv struct BatchLogReq {
+    segment: u64
+    offset: u64
+    len: u32
+    out_idx: u64
+}
+
+@derive(Copy)
+priv struct BatchBaseReq {
+    shard: u64
+    key: codec.Key
+    out_idx: u64
+}
+
+/// Batched multi-key read across `LayerFront` -> Change Log (grouped by segment) -> Base shards
+/// (grouped by shard and page), opening each needed shard/log FD at most once.
+priv fn read_many_with_front(
+    dir: str,
+    shards: [Option<BaseShardMeta>],
+    log_index: Map<codec.Key, LogLoc>,
+    layer_front: Option<LayerFront>,
+    keys: [codec.Key],
+) -> Vec<Option<codec.StoredAccount>> needs { std.sys.Fs } fails { AccountsError } {
+    let n: u64 = keys.len()
+    let out: Vec<Option<codec.StoredAccount>> = Vec.with_capacity<Option<codec.StoredAccount>>(n)
+    if n == 0u64 {
+        return out
+    }
+    if n == 1u64 {
+        let acc: Option<codec.StoredAccount> =
+            read_account_with_front(dir, shards, log_index, layer_front, keys[0])?
+        out.push(move acc)
+        return out
+    }
+
+    let log_reqs: Vec<BatchLogReq> = Vec.new<BatchLogReq>()
+    let base_reqs: Vec<BatchBaseReq> = Vec.new<BatchBaseReq>()
+    let i: u64 = 0u64
+    while i < n {
+        let k: codec.Key = keys[i]
+        let resolved: bool = false
+        if layer_front is .Some(lf) {
+            if lf.overlay.get_view(k) is .Some(acc_opt) {
+                out.push(clone_option_account_normalized(acc_opt))
+                resolved = true
+            }
+        }
+        if !resolved {
+            out.push(.None)
+            if log_index.get_cloned(k) is .Some(loc) {
+                if !loc.closed {
+                    log_reqs.push(BatchLogReq {
+                        segment: loc.segment,
+                        offset: loc.offset,
+                        len: loc.len,
+                        out_idx: i,
+                    })
+                }
+            } else {
+                let sh: u64 = key_shard(k)
+                if shards[sh] is .Some(_) {
+                    base_reqs.push(BatchBaseReq {
+                        shard: sh,
+                        key: k,
+                        out_idx: i,
+                    })
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // 1. Batch-read Change Log entries grouped by `(segment, offset)` (one open per segment).
+    if log_reqs.len() > 0u64 {
+        log_reqs.sort_by { a, b =>
+            if a.segment < b.segment { std.Ordering.Less }
+            else if a.segment > b.segment { std.Ordering.Greater }
+            else if a.offset < b.offset { std.Ordering.Less }
+            else if a.offset > b.offset { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        }
+        let li: u64 = 0u64
+        let ln: u64 = log_reqs.len()
+        while li < ln {
+            let seg: u64 = log_reqs[li].segment
+            let run_end: u64 = li + 1u64
+            while run_end < ln && log_reqs[run_end].segment == seg {
+                run_end += 1u64
+            }
+            let locs: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(run_end - li)
+            let k: u64 = li
+            while k < run_end {
+                locs.push((log_reqs[k].offset, log_reqs[k].len))
+                k += 1u64
+            }
+            let decoded: Vec<Option<codec.StoredAccount>> =
+                read_log_records_in_segment(dir, seg, locs.view_of())?
+            let d: u64 = 0u64
+            for acc_opt in move decoded {
+                let target_idx: u64 = log_reqs[li + d].out_idx
+                out[target_idx] = move acc_opt
+                d += 1u64
+            }
+            li = run_end
+        }
+    }
+
+    // 2. Batch-read Base shard entries grouped by `(shard, key)` (one open per shard, one decode per page).
+    if base_reqs.len() > 0u64 {
+        base_reqs.sort_by { a, b =>
+            if a.shard < b.shard { std.Ordering.Less }
+            else if a.shard > b.shard { std.Ordering.Greater }
+            else { compare_keys(a.key, b.key) }
+        }
+        let bi: u64 = 0u64
+        let bn: u64 = base_reqs.len()
+        while bi < bn {
+            let sh: u64 = base_reqs[bi].shard
+            let run_end: u64 = bi + 1u64
+            while run_end < bn && base_reqs[run_end].shard == sh {
+                run_end += 1u64
+            }
+            if shards[sh] is .Some(meta) {
+                let shard_keys: Vec<(codec.Key, u64)> = Vec.with_capacity<(codec.Key, u64)>(run_end - bi)
+                let k: u64 = bi
+                while k < run_end {
+                    shard_keys.push((base_reqs[k].key, base_reqs[k].out_idx))
+                    k += 1u64
+                }
+                base_shard_get_many_keys(dir, meta, shard_keys.view_of(), mut out)?
+            }
+            bi = run_end
+        }
+    }
+
+    out
+}
+
+/// Default minimum total base-shard keys before spawning parallel shard reader threads.
+pub const PARALLEL_SHARD_READ_MIN_KEYS: u64 = 2_048u64
+/// Default maximum worker threads spawned for parallel multi-shard reads.
+pub const PARALLEL_SHARD_READ_MAX_THREADS: u64 = 8u64
+
+priv struct ShardRunWork {
+    meta: BaseShardMeta
+    keys: Vec<(codec.Key, u64)>
+}
+
+priv struct ShardReadWorkerArg {
+    dir: str
+    runs: Vec<ShardRunWork>
+}
+
+priv struct ShardReadWorkerOut {
+    hits: Vec<(u64, codec.StoredAccount)>
+    err: Option<AccountsError>
+}
+
+priv fn run_shard_read_worker(move arg: ShardReadWorkerArg) -> ShardReadWorkerOut needs { std.sys.Fs } {
+    let ShardReadWorkerArg { dir, runs } = move arg
+    let hits: Vec<(u64, codec.StoredAccount)> = Vec.new<(u64, codec.StoredAccount)>()
+    for run in move runs {
+        let kn: u64 = run.keys.len()
+        if kn == 0u64 {
+            continue
+        }
+        let local_keys: Vec<(codec.Key, u64)> = Vec.with_capacity<(codec.Key, u64)>(kn)
+        let local_out: Vec<Option<codec.StoredAccount>> = Vec.with_capacity<Option<codec.StoredAccount>>(kn)
+        let i: u64 = 0u64
+        while i < kn {
+            local_keys.push((run.keys[i].0, i))
+            local_out.push(.None)
+            i += 1u64
+        }
+        let res = try {
+            base_shard_get_many_keys(dir, run.meta, local_keys.view_of(), mut local_out)?
+        }
+        if res is .Err(e) {
+            return ShardReadWorkerOut {
+                hits: Vec.new<(u64, codec.StoredAccount)>(),
+                err: .Some(move e),
+            }
+        }
+        let idx: u64 = 0u64
+        for acc_opt in move local_out {
+            if acc_opt is .Some(acc) {
+                hits.push((run.keys[idx].1, move acc))
+            }
+            idx += 1u64
+        }
+    }
+    ShardReadWorkerOut { hits: move hits, err: .None }
+}
+
+/// Batched multi-key read across `LayerFront` -> Change Log -> Base shards that parallelizes
+/// base shard reads across whole shards on up to `max_threads` OS threads whenever at least
+/// `min_keys` base-shard lookups span `>= 2` shards.
+priv fn read_many_with_front_parallel_inner(
+    dir: str,
+    shards: [Option<BaseShardMeta>],
+    log_index: Map<codec.Key, LogLoc>,
+    layer_front: Option<LayerFront>,
+    keys: [codec.Key],
+    max_threads: u64,
+    min_keys: u64,
+) -> Vec<Option<codec.StoredAccount>> needs { std.sys.Fs, std.sys.Threads } fails { AccountsError } {
+    let n: u64 = keys.len()
+    let out: Vec<Option<codec.StoredAccount>> = Vec.with_capacity<Option<codec.StoredAccount>>(n)
+    if n == 0u64 {
+        return out
+    }
+    if n == 1u64 {
+        let acc: Option<codec.StoredAccount> =
+            read_account_with_front(dir, shards, log_index, layer_front, keys[0])?
+        out.push(move acc)
+        return out
+    }
+
+    let log_reqs: Vec<BatchLogReq> = Vec.new<BatchLogReq>()
+    let base_reqs: Vec<BatchBaseReq> = Vec.new<BatchBaseReq>()
+    let i: u64 = 0u64
+    while i < n {
+        let k: codec.Key = keys[i]
+        let resolved: bool = false
+        if layer_front is .Some(lf) {
+            if lf.overlay.get_view(k) is .Some(acc_opt) {
+                out.push(clone_option_account_normalized(acc_opt))
+                resolved = true
+            }
+        }
+        if !resolved {
+            out.push(.None)
+            if log_index.get_cloned(k) is .Some(loc) {
+                if !loc.closed {
+                    log_reqs.push(BatchLogReq {
+                        segment: loc.segment,
+                        offset: loc.offset,
+                        len: loc.len,
+                        out_idx: i,
+                    })
+                }
+            } else {
+                let sh: u64 = key_shard(k)
+                if shards[sh] is .Some(_) {
+                    base_reqs.push(BatchBaseReq {
+                        shard: sh,
+                        key: k,
+                        out_idx: i,
+                    })
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // 1. Batch-read Change Log entries grouped by `(segment, offset)` (one open per segment).
+    if log_reqs.len() > 0u64 {
+        log_reqs.sort_by { a, b =>
+            if a.segment < b.segment { std.Ordering.Less }
+            else if a.segment > b.segment { std.Ordering.Greater }
+            else if a.offset < b.offset { std.Ordering.Less }
+            else if a.offset > b.offset { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        }
+        let li: u64 = 0u64
+        let ln: u64 = log_reqs.len()
+        while li < ln {
+            let seg: u64 = log_reqs[li].segment
+            let run_end: u64 = li + 1u64
+            while run_end < ln && log_reqs[run_end].segment == seg {
+                run_end += 1u64
+            }
+            let locs: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(run_end - li)
+            let k: u64 = li
+            while k < run_end {
+                locs.push((log_reqs[k].offset, log_reqs[k].len))
+                k += 1u64
+            }
+            let decoded: Vec<Option<codec.StoredAccount>> =
+                read_log_records_in_segment(dir, seg, locs.view_of())?
+            let d: u64 = 0u64
+            for acc_opt in move decoded {
+                let target_idx: u64 = log_reqs[li + d].out_idx
+                out[target_idx] = move acc_opt
+                d += 1u64
+            }
+            li = run_end
+        }
+    }
+
+    // 2. Batch-read Base shard entries grouped by `(shard, key)`.
+    let bn: u64 = base_reqs.len()
+    if bn == 0u64 {
+        return out
+    }
+    base_reqs.sort_by { a, b =>
+        if a.shard < b.shard { std.Ordering.Less }
+        else if a.shard > b.shard { std.Ordering.Greater }
+        else { compare_keys(a.key, b.key) }
+    }
+
+    // Count distinct shard runs first to avoid cloning `BaseShardMeta` on the serial fast path.
+    let shard_group_count: u64 = 0u64
+    let scan_i: u64 = 0u64
+    while scan_i < bn {
+        let sh: u64 = base_reqs[scan_i].shard
+        let run_end: u64 = scan_i + 1u64
+        while run_end < bn && base_reqs[run_end].shard == sh {
+            run_end += 1u64
+        }
+        if shards[sh] is .Some(_) {
+            shard_group_count += 1u64
+        }
+        scan_i = run_end
+    }
+
+    let eff_threads: u64 = if max_threads == 0u64 {
+        PARALLEL_SHARD_READ_MAX_THREADS
+    } else if max_threads > 16u64 {
+        16u64
+    } else {
+        max_threads
+    }
+
+    if bn < min_keys || shard_group_count < 2u64 || eff_threads < 2u64 {
+        let bi: u64 = 0u64
+        while bi < bn {
+            let sh: u64 = base_reqs[bi].shard
+            let run_end: u64 = bi + 1u64
+            while run_end < bn && base_reqs[run_end].shard == sh {
+                run_end += 1u64
+            }
+            if shards[sh] is .Some(meta) {
+                let shard_keys: Vec<(codec.Key, u64)> = Vec.with_capacity<(codec.Key, u64)>(run_end - bi)
+                let k: u64 = bi
+                while k < run_end {
+                    shard_keys.push((base_reqs[k].key, base_reqs[k].out_idx))
+                    k += 1u64
+                }
+                base_shard_get_many_keys(dir, meta, shard_keys.view_of(), mut out)?
+            }
+            bi = run_end
+        }
+        return out
+    }
+
+    // Group whole shards into `worker_count` load-balanced buckets (LPT by key count).
+    let worker_count: u64 = if eff_threads < shard_group_count { eff_threads } else { shard_group_count }
+    let runs: Vec<ShardRunWork> = Vec.with_capacity<ShardRunWork>(shard_group_count)
+    let bi: u64 = 0u64
+    while bi < bn {
+        let sh: u64 = base_reqs[bi].shard
+        let run_end: u64 = bi + 1u64
+        while run_end < bn && base_reqs[run_end].shard == sh {
+            run_end += 1u64
+        }
+        if shards[sh] is .Some(meta) {
+            let shard_keys: Vec<(codec.Key, u64)> = Vec.with_capacity<(codec.Key, u64)>(run_end - bi)
+            let k: u64 = bi
+            while k < run_end {
+                shard_keys.push((base_reqs[k].key, base_reqs[k].out_idx))
+                k += 1u64
+            }
+            runs.push(ShardRunWork {
+                meta: clone_base_shard_meta(meta),
+                keys: move shard_keys,
+            })
+        }
+        bi = run_end
+    }
+    runs.sort_by { a, b =>
+        if a.keys.len() > b.keys.len() { std.Ordering.Less }
+        else if a.keys.len() < b.keys.len() { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+
+    let buckets: Vec<Vec<ShardRunWork>> = Vec.with_capacity<Vec<ShardRunWork>>(worker_count)
+    let bucket_loads: Vec<u64> = Vec.with_capacity<u64>(worker_count)
+    for _ in 0u64..worker_count {
+        buckets.push(Vec.new<ShardRunWork>())
+        bucket_loads.push(0u64)
+    }
+    for run in move runs {
+        let best_w: u64 = 0u64
+        let best_load: u64 = bucket_loads[0]
+        let w: u64 = 1u64
+        while w < worker_count {
+            if bucket_loads[w] < best_load {
+                best_load = bucket_loads[w]
+                best_w = w
+            }
+            w += 1u64
+        }
+        bucket_loads[best_w] = bucket_loads[best_w] + run.keys.len()
+        buckets[best_w].push(move run)
+    }
+
+    // Spawn `worker_count - 1` helper threads; run bucket 0 (and any spawn-fallback bucket) inline.
+    let threads: Vec<std.sys.Thread<ShardReadWorkerOut>> = Vec.new_linear<std.sys.Thread<ShardReadWorkerOut>>()
+    let inline_buckets: Vec<ShardReadWorkerArg> = Vec.new<ShardReadWorkerArg>()
+    let b_idx: u64 = 0u64
+    for bucket in move buckets {
+        let arg = ShardReadWorkerArg {
+            dir: dir.clone(),
+            runs: move bucket,
+        }
+        if b_idx == 0u64 {
+            inline_buckets.push(move arg)
+        } else {
+            let opts = std.sys.Thread.Options { name: .Some("acct-rd-${b_idx}"), stack_bytes: .None }
+            match std.sys.Thread.spawn(move arg, opts, { move a => run_shard_read_worker(move a) }) {
+                .Ok(t) => threads.push_linear(move t),
+                .Err(std.sys.Thread.SpawnError { arg: returned, error: _ }) => {
+                    inline_buckets.push(move returned)
+                },
+            }
+        }
+        b_idx += 1u64
+    }
+
+    let first_err: Option<AccountsError> = .None
+    for arg in move inline_buckets {
+        let res = run_shard_read_worker(move arg)
+        if res.err is .Some(e) {
+            if first_err is .None {
+                first_err = .Some(move e)
+            }
+        } else {
+            for hit in move res.hits {
+                out[hit.0] = .Some(move hit.1)
+            }
+        }
+    }
+
+    threads.drain_with { move t =>
+        let res = t.join()
+        if res.err is .Some(e) {
+            if first_err is .None {
+                first_err = .Some(move e)
+            }
+        } else {
+            for hit in move res.hits {
+                out[hit.0] = .Some(move hit.1)
+            }
+        }
+    }
+
+    if first_err is .Some(err) {
+        fail err
+    }
+    out
+}
+
+@derive(Copy)
+priv struct PrefixLogReq {
+    segment: u64
+    offset: u64
+    len: u32
+    key: codec.Key
+}
+
+/// Resolves all live accounts matching any 8-byte prefix in `prefixes` across Base shards,
+/// `log_prefix_index`, and `front_prefix_index`, returning deduplicated live `(Key, StoredAccount)`
+/// sorted by `compare_keys`.
+priv fn read_many_by_prefix8_with_front(
+    dir: str,
+    shards: [Option<BaseShardMeta>],
+    log_index: Map<codec.Key, LogLoc>,
+    log_prefix_index: Map<u64, Vec<codec.Key>>,
+    layer_front: Option<LayerFront>,
+    prefixes: [u64],
+) -> Vec<(codec.Key, codec.StoredAccount)> needs { std.sys.Fs } fails { AccountsError } {
+    let out: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+    let pn: u64 = prefixes.len()
+    if pn == 0u64 {
+        return out
+    }
+
+    // Sort & deduplicate prefixes. Since `shard = prefix8 >> 54u64` is the top 10 bits,
+    // ascending `u64` order automatically groups prefixes by shard and sorts within each shard.
+    let uniq: Vec<u64> = Vec.with_capacity<u64>(pn)
+    if pn == 1u64 {
+        uniq.push(prefixes[0])
+    } else {
+        let tmp: Vec<u64> = std.slice.to_vec(prefixes)
+        tmp.sort_u64()
+        let i: u64 = 0u64
+        while i < tmp.len() {
+            if i == 0u64 || tmp[i] != tmp[i - 1u64] {
+                uniq.push(tmp[i])
+            }
+            i += 1u64
+        }
+    }
+
+    // 1. Query Base shards in grouped runs (one FD open and <= 1 read per candidate page).
+    let un: u64 = uniq.len()
+    let ui: u64 = 0u64
+    while ui < un {
+        let sh: u64 = uniq[ui] >> 54u64
+        let run_end: u64 = ui + 1u64
+        while run_end < un && (uniq[run_end] >> 54u64) == sh {
+            run_end += 1u64
+        }
+        if sh < BASE_SHARDS {
+            if shards[sh] is .Some(meta) {
+                let hits: Vec<(codec.Key, codec.StoredAccount)> =
+                    base_shard_get_many_by_prefix8(dir, meta, uniq.view_of()[ui..run_end])?
+                for item in move hits {
+                    let k: codec.Key = item.0
+                    let in_front: bool = match layer_front {
+                        .Some(lf) => lf.overlay.contains(k),
+                        .None => false,
+                    }
+                    if !in_front && !log_index.contains(k) && item.1.lamports > 0u64 {
+                        out.push(move item)
+                    }
+                }
+            }
+        }
+        ui = run_end
+    }
+
+    // 2. Collect live Change Log keys matching `uniq` via `log_prefix_index`, batch-reading by segment.
+    let log_reqs: Vec<PrefixLogReq> = Vec.new<PrefixLogReq>()
+    let pi: u64 = 0u64
+    while pi < un {
+        if log_prefix_index.get_view(uniq[pi]) is .Some(klist) {
+            let ki: u64 = 0u64
+            while ki < klist.len() {
+                let k: codec.Key = klist[ki]
+                let in_front: bool = match layer_front {
+                    .Some(lf) => lf.overlay.contains(k),
+                    .None => false,
+                }
+                if !in_front {
+                    if log_index.get_cloned(k) is .Some(loc) {
+                        if !loc.closed {
+                            log_reqs.push(PrefixLogReq {
+                                segment: loc.segment,
+                                offset: loc.offset,
+                                len: loc.len,
+                                key: k,
+                            })
+                        }
+                    }
+                }
+                ki += 1u64
+            }
+        }
+        pi += 1u64
+    }
+    if log_reqs.len() > 0u64 {
+        log_reqs.sort_by { a, b =>
+            if a.segment < b.segment { std.Ordering.Less }
+            else if a.segment > b.segment { std.Ordering.Greater }
+            else if a.offset < b.offset { std.Ordering.Less }
+            else if a.offset > b.offset { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        }
+        let li: u64 = 0u64
+        let ln: u64 = log_reqs.len()
+        while li < ln {
+            let seg: u64 = log_reqs[li].segment
+            let run_end: u64 = li + 1u64
+            while run_end < ln && log_reqs[run_end].segment == seg {
+                run_end += 1u64
+            }
+            let locs: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(run_end - li)
+            let k_i: u64 = li
+            while k_i < run_end {
+                locs.push((log_reqs[k_i].offset, log_reqs[k_i].len))
+                k_i += 1u64
+            }
+            let decoded: Vec<Option<codec.StoredAccount>> =
+                read_log_records_in_segment(dir, seg, locs.view_of())?
+            let d: u64 = 0u64
+            for acc_opt in move decoded {
+                if acc_opt is .Some(acc) {
+                    if acc.lamports > 0u64 {
+                        out.push((log_reqs[li + d].key, move acc))
+                    }
+                }
+                d += 1u64
+            }
+            li = run_end
+        }
+    }
+
+    // 3. Collect live LayerFront overrides via `lf.front_prefix_index`.
+    if layer_front is .Some(lf) {
+        let fi: u64 = 0u64
+        while fi < un {
+            if lf.front_prefix_index.get_view(uniq[fi]) is .Some(fkeys) {
+                let ki: u64 = 0u64
+                while ki < fkeys.len() {
+                    let fk: codec.Key = fkeys[ki]
+                    if lf.overlay.get_view(fk) is .Some(acc_opt) {
+                        if acc_opt is .Some(acc) {
+                            if acc.lamports > 0u64 {
+                                out.push((fk, clone_stored_account(acc)))
+                            }
+                        }
+                    }
+                    ki += 1u64
+                }
+            }
+            fi += 1u64
+        }
+    }
+
+    out.sort_by { a, b => compare_keys(a.0, b.0) }
+    out
+}
+
+/// Constructs an empty in-memory `AccountStore` bound to `dir` without touching the filesystem.
+pub fn AccountStore.empty(dir: str) -> AccountStore {
+    let seed: [u8; 16] = [0u8; 16]
+    AccountStore {
+        dir: dir.clone(),
+        exact_slot: 0u64,
+        base_slot: 0u64,
+        lthash: hash.LtHash.identity(),
+        shards: make_empty_shards(),
+        shard_gens: make_zero_gens(),
+        staged_base: make_empty_shards(),
+        staging_new_base: false,
+        log_index: Map.new<codec.Key, LogLoc>(),
+        log_prefix_index: Map.new<u64, Vec<codec.Key>>(),
+        log_segments: Map.new<u64, LogSegmentStats>(),
+        sealed_log_files: Map.new<u64, safe.FileChecksumEntry>(),
+        active_log_segment: 0u64,
+        active_log_offset: 0u64,
+        log_segment_cap: DEFAULT_LOG_SEGMENT_CAP,
+        layer_front: .None,
+        fp_cache: FingerprintCache.new(seed, 0u64),
+        last_layer_base_slot: 0u64,
+        fp_skips_total: 0u64,
+        absent_corrected: 0u64,
+        absent_warnings: Vec.new<(codec.Key, u64)>(),
+        overlooked_key: .None,
+        prints_sealed: false,
+        reclaimer: evloop.EpochReclaimer.new(),
+    }
+}
+
+/// Removes any orphan Change Log segment files (`log_<seg>.bin`) with `seg >= min_orphan_seg`
+/// left behind by a crash during log-segment rotation before `accounts.desc` was committed.
+priv fn cleanup_orphan_log_segments(dir: str, min_orphan_seg: u64) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        _ => return,
+    }
+    let removed_any: bool = false
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name: str = entries[i].name
+        if parse_log_segment_filename(name) is .Some(seg) {
+            if seg >= min_orphan_seg {
+                let orphan_path: str = std.path.join(dir, name)
+                let ok: bool = try {
+                    std.sys.Fs.remove(orphan_path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if ok {
+                    removed_any = true
+                }
+            }
+        }
+        i += 1u64
+    }
+    if removed_any {
+        let _ = try { safe.sync_dir(dir)? } catch { _ => {} }
+    }
+}
+
+/// Truncates any leftover uncommitted tail beyond `expected_len` on `seg_path` before appending.
+/// Performs zero extra `fsync` when the file is absent or already at `expected_len`.
+priv fn truncate_stale_log_tail_if_needed(
+    seg_path: str,
+    expected_len: u64,
+    op: str,
+) needs { std.sys.Fs } fails { AccountsError } {
+    let exists: bool = try {
+        std.sys.Fs.exists(seg_path)?
+    } catch {
+        e => fail io_to_accounts_error("${op} exists", e),
+    }
+    if !exists {
+        return
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(seg_path)?
+    } catch {
+        e => fail io_to_accounts_error("${op} stat", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail AccountsError.Corrupt { msg: "${op}: log segment is not a regular file" }
+    }
+    if st.len < expected_len {
+        fail AccountsError.Corrupt { msg: "${op}: log segment shorter than committed offset" }
+    }
+    if st.len > expected_len {
+        try {
+            safe.truncate_log_tail(seg_path, expected_len)?
+        } catch {
+            e => fail safe_to_accounts_error("${op} truncate stale log tail", e),
+        }
+    }
+}
+
+/// Opens an existing `AccountStore` at `dir` (performing crash-safe tail truncation and
+/// log replay) or initializes a fresh empty store if no descriptor exists yet.
+pub fn AccountStore.open(dir: str) -> AccountStore needs { std.sys.Fs } fails { AccountsError } {
+    if dir.len() == 0u64 {
+        fail AccountsError.Io { msg: "AccountStore.open: empty directory path" }
+    }
+    let dir_exists: bool = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        e => fail io_to_accounts_error("AccountStore.open exists", e),
+    }
+    if !dir_exists {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            e => fail io_to_accounts_error("AccountStore.open make_dir_all", e),
+        }
+    }
+
+    let desc_opt: Option<safe.StoreDescriptor> = try {
+        safe.load_descriptor(dir, DESCRIPTOR_FILE)?
+    } catch {
+        e => fail safe_to_accounts_error("AccountStore.open load_descriptor", e),
+    }
+
+    let shards: Vec<Option<BaseShardMeta>> = make_empty_shards()
+    let shard_gens: Vec<u64> = make_zero_gens()
+    let log_index: Map<codec.Key, LogLoc> = Map.new<codec.Key, LogLoc>()
+    let log_segments: Map<u64, LogSegmentStats> = Map.new<u64, LogSegmentStats>()
+    let sealed_log_files: Map<u64, safe.FileChecksumEntry> = Map.new<u64, safe.FileChecksumEntry>()
+
+    match desc_opt {
+        .None => {
+            cleanup_orphan_log_segments(dir, 0u64)
+            let seed: [u8; 16] = generate_fingerprint_seed(dir)
+            AccountStore {
+                dir: dir.clone(),
+                exact_slot: 0u64,
+                base_slot: 0u64,
+                lthash: hash.LtHash.identity(),
+                shards: move shards,
+                shard_gens: move shard_gens,
+                staged_base: make_empty_shards(),
+                staging_new_base: false,
+                log_index: move log_index,
+                log_prefix_index: Map.new<u64, Vec<codec.Key>>(),
+                log_segments: move log_segments,
+                sealed_log_files: move sealed_log_files,
+                active_log_segment: 0u64,
+                active_log_offset: 0u64,
+                log_segment_cap: DEFAULT_LOG_SEGMENT_CAP,
+                layer_front: .None,
+                fp_cache: FingerprintCache.new(seed, 0u64),
+                last_layer_base_slot: 0u64,
+                fp_skips_total: 0u64,
+                absent_corrected: 0u64,
+                absent_warnings: Vec.new<(codec.Key, u64)>(),
+                overlooked_key: .None,
+                prints_sealed: false,
+                reclaimer: evloop.EpochReclaimer.new(),
+            }
+        },
+        .Some(desc) => {
+            if desc.base_slot > desc.exact_slot {
+                fail AccountsError.Corrupt { msg: "descriptor base_slot exceeds exact_slot" }
+            }
+            let lthash: hash.LtHash = if desc.lthash_bytes.len() == 0u64 && desc.exact_slot == 0u64 {
+                hash.LtHash.identity()
+            } else {
+                try {
+                    hash.LtHash.from_bytes(desc.lthash_bytes.view_of())?
+                } catch {
+                    _ => fail AccountsError.Corrupt { msg: "invalid LtHash bytes in descriptor" },
+                }
+            }
+
+            // 1. Load all base shard page indexes and collect sealed log segments from `desc.files`.
+            let sealed_seg_ids: Vec<u64> = Vec.new<u64>()
+            let i: u64 = 0u64
+            while i < desc.files.len() {
+                let entry: safe.FileChecksumEntry = desc.files[i]
+                if parse_base_shard_filename(entry.name) is .Some((sh, gen)) {
+                    if shards[sh] is .Some(_) {
+                        fail AccountsError.Corrupt { msg: "duplicate base shard entry in descriptor (${entry.name})" }
+                    }
+                    let meta: BaseShardMeta = load_base_shard_index(dir, sh, gen, entry)?
+                    shards[sh] = .Some(move meta)
+                    if gen > shard_gens[sh] {
+                        shard_gens[sh] = gen
+                    }
+                } else if parse_log_segment_filename(entry.name) is .Some(seg) {
+                    if seg >= desc.log_segment {
+                        fail AccountsError.Corrupt { msg: "sealed log segment id >= active log segment (${entry.name})" }
+                    }
+                    if sealed_log_files.contains(seg) {
+                        fail AccountsError.Corrupt { msg: "duplicate sealed log segment in descriptor (${entry.name})" }
+                    }
+                    // Verify sealed log segment integrity (length, CRC32C, BLAKE3).
+                    let verified: safe.FileChecksumEntry = checksum_log_segment(dir, seg, entry.len)?
+                    if verified.crc32c != entry.crc32c || !std.bytes.eq(verified.blake3, entry.blake3) {
+                        fail AccountsError.Corrupt { msg: "sealed log segment checksum mismatch (${entry.name})" }
+                    }
+                    sealed_log_files.insert(seg, clone_checksum_entry(entry))
+                    sealed_seg_ids.push(seg)
+                } else {
+                    fail AccountsError.Corrupt { msg: "unexpected file entry in accounts descriptor (${entry.name})" }
+                }
+                i += 1u64
+            }
+
+            // 2. Crash-recovery truncation of active log segment to exact `desc.log_end_offset`.
+            let active_seg: u64 = desc.log_segment
+            let active_end: u64 = desc.log_end_offset
+            let active_path: str = std.path.join(dir, log_segment_filename(active_seg))
+            let active_exists: bool = try {
+                std.sys.Fs.exists(active_path)?
+            } catch {
+                e => fail io_to_accounts_error("open active log exists", e),
+            }
+            if active_end > 0u64 || active_exists {
+                try {
+                    safe.truncate_log_tail(active_path, active_end)?
+                } catch {
+                    e => fail safe_to_accounts_error("open truncate_log_tail", e),
+                }
+            }
+            // Remove any orphan future log segments (`seg > desc.log_segment`) created during
+            // an interrupted log-segment rotation prior to `accounts.desc` commit.
+            if active_seg < std.u64.MAX {
+                cleanup_orphan_log_segments(dir, active_seg + 1u64)
+            }
+
+            // 3. Replay sealed segments in ascending ID order, then the active segment up to `active_end`.
+            sealed_seg_ids.sort_u64()
+            let s_idx: u64 = 0u64
+            while s_idx < sealed_seg_ids.len() {
+                let seg: u64 = sealed_seg_ids[s_idx]
+                if sealed_log_files.get_view(seg) is .Some(entry) {
+                    replay_log_segment(dir, seg, entry.len, shards.view_of(), mut log_index, mut log_segments)?
+                }
+                s_idx += 1u64
+            }
+            if active_end > 0u64 {
+                replay_log_segment(dir, active_seg, active_end, shards.view_of(), mut log_index, mut log_segments)?
+            }
+            let log_prefix_index: Map<u64, Vec<codec.Key>> = build_prefix_index_from_log_index(log_index)
+
+            // 4. Load persisted SipHash-2-4 fingerprint cache if matching `desc.exact_slot`.
+            let fp_cache: FingerprintCache = match load_fingerprint_cache(dir, desc.exact_slot) {
+                .Some(c) => move c,
+                .None => FingerprintCache.new(generate_fingerprint_seed(dir), desc.exact_slot),
+            }
+
+            AccountStore {
+                dir: dir.clone(),
+                exact_slot: desc.exact_slot,
+                base_slot: desc.base_slot,
+                lthash,
+                shards: move shards,
+                shard_gens: move shard_gens,
+                staged_base: make_empty_shards(),
+                staging_new_base: false,
+                log_index: move log_index,
+                log_prefix_index: move log_prefix_index,
+                log_segments: move log_segments,
+                sealed_log_files: move sealed_log_files,
+                active_log_segment: active_seg,
+                active_log_offset: active_end,
+                log_segment_cap: DEFAULT_LOG_SEGMENT_CAP,
+                layer_front: .None,
+                fp_cache: move fp_cache,
+                last_layer_base_slot: desc.base_slot,
+                fp_skips_total: 0u64,
+                absent_corrected: 0u64,
+                absent_warnings: Vec.new<(codec.Key, u64)>(),
+                overlooked_key: .None,
+                prints_sealed: false,
+                reclaimer: evloop.EpochReclaimer.new(),
+            }
+        },
+    }
+}
+
+pub fn AccountStore.exact_slot(s: AccountStore) -> u64 {
+    match s.layer_front {
+        .Some(lf) => lf.slot,
+        .None => s.exact_slot,
+    }
+}
+
+pub fn AccountStore.base_slot(s: AccountStore) -> u64 { s.base_slot }
+
+pub fn AccountStore.lthash(s: AccountStore) -> hash.LtHash {
+    match s.layer_front {
+        .Some(lf) => clone_lthash(lf.lthash),
+        .None => clone_lthash(s.lthash),
+    }
+}
+
+pub fn AccountStore.set_log_segment_cap(mut s: AccountStore, cap_bytes: u64) {
+    if cap_bytes > 0u64 {
+        s.log_segment_cap = cap_bytes
+    }
+}
+
+pub fn AccountStore.log_segment_count(s: AccountStore) -> u64 {
+    s.log_segments.len()
+}
+
+pub fn AccountStore.log_index_len(s: AccountStore) -> u64 {
+    s.log_index.len()
+}
+
+pub fn AccountStore.fingerprint_count(s: AccountStore) -> u64 {
+    s.fp_cache.entries.len()
+}
+
+pub fn AccountStore.fingerprint_skips(s: AccountStore) -> u64 {
+    s.fp_skips_total
+}
+
+pub fn AccountStore.shard_page_count(s: AccountStore, shard: u64) -> u64 {
+    if shard >= BASE_SHARDS {
+        return 0u64
+    }
+    match s.shards[shard] {
+        .Some(meta) => meta.pages.len(),
+        .None => 0u64,
+    }
+}
+
+pub fn AccountStore.shard_generation(s: AccountStore, shard: u64) -> u64 {
+    if shard >= BASE_SHARDS {
+        return 0u64
+    }
+    s.shard_gens[shard]
+}
+
+pub fn AccountStore.segment_stats(s: AccountStore, segment: u64) -> Option<LogSegmentStats> {
+    s.log_segments.get_cloned(segment)
+}
+
+pub fn AccountStore.pending_retired_count(s: AccountStore) -> u64 {
+    s.reclaimer.pending_count()
+}
+
+/// Captures an immutable single-slot snapshot view of the store.
+pub fn AccountStore.view(s: AccountStore) -> AccountSnapshotView {
+    let front_copy: Option<LayerFront> = match s.layer_front {
+        .Some(lf) => .Some(clone_layer_front(lf)),
+        .None => .None,
+    }
+    let view_slot: u64 = match s.layer_front {
+        .Some(lf) => lf.slot,
+        .None => s.exact_slot,
+    }
+    let view_lthash: hash.LtHash = match s.layer_front {
+        .Some(lf) => clone_lthash(lf.lthash),
+        .None => clone_lthash(s.lthash),
+    }
+    AccountSnapshotView {
+        dir: s.dir.clone(),
+        slot: view_slot,
+        base_slot: s.base_slot,
+        lthash: view_lthash,
+        layer_front: move front_copy,
+        log_index: clone_log_index(s.log_index),
+        log_prefix_index: clone_prefix_index(s.log_prefix_index),
+        shards: clone_shards_vec(s.shards.view_of()),
+        version: s.version,
+    }
+}
+
+/// Captures an immutable single-slot snapshot view AND pins an `evloop.EpochGuard`
+/// so retired shard/log files referenced by this view are never deleted until `unpin_view`.
+pub fn AccountStore.pin_view(mut s: AccountStore) -> (AccountSnapshotView, evloop.EpochGuard) {
+    let guard: evloop.EpochGuard = s.reclaimer.pin()
+    let v: AccountSnapshotView = s.view()
+    (move v, guard)
+}
+
+/// Releases a reader pin obtained from `pin_view`.
+pub fn AccountStore.unpin_view(mut s: AccountStore, mut guard: evloop.EpochGuard) {
+    s.reclaimer.unpin(mut guard)
+}
+
+pub fn AccountSnapshotView.slot(v: AccountSnapshotView) -> u64 { v.slot }
+pub fn AccountSnapshotView.base_slot(v: AccountSnapshotView) -> u64 { v.base_slot }
+pub fn AccountSnapshotView.lthash(v: AccountSnapshotView) -> hash.LtHash { clone_lthash(v.lthash) }
+
+pub fn AccountStore.key_changed_slot(s: AccountStore, key: codec.Key) -> u64 {
+    if s.layer_front is .Some(lf) {
+        if lf.overlay.contains(key) {
+            return lf.slot
+        }
+    }
+    if s.log_index.get_cloned(key) is .Some(loc) {
+        return loc.slot
+    }
+    s.base_slot
+}
+
+pub fn AccountSnapshotView.key_changed_slot(v: AccountSnapshotView, key: codec.Key) -> u64 {
+    if v.layer_front is .Some(lf) {
+        if lf.overlay.contains(key) {
+            return lf.slot
+        }
+    }
+    if v.log_index.get_cloned(key) is .Some(loc) {
+        return loc.slot
+    }
+    v.base_slot
+}
+
+pub fn AccountSnapshotView.get(
+    v: AccountSnapshotView,
+    key: codec.Key,
+) -> Option<codec.StoredAccount> needs { std.sys.Fs } fails { AccountsError } {
+    read_account_with_front(v.dir, v.shards.view_of(), v.log_index, v.layer_front, key)?
+}
+
+pub fn AccountSnapshotView.get_many(
+    v: AccountSnapshotView,
+    keys: [codec.Key],
+) -> (u64, Vec<Option<codec.StoredAccount>>) needs { std.sys.Fs } fails { AccountsError } {
+    let out: Vec<Option<codec.StoredAccount>> =
+        read_many_with_front(v.dir, v.shards.view_of(), v.log_index, v.layer_front, keys)?
+    verify_absent_with_plain_reads(v.dir, v.shards.view_of(), v.log_index, v.layer_front, keys, mut out)?
+    (v.slot, move out)
+}
+
+/// Parallel multi-key read across whole shards (`min(8, shard_groups)` threads when `>= 2,048`
+/// base-shard keys span `>= 2` shards), keeping `AccountSnapshotView.get_many`'s `Fs`-only `needs`
+/// contract intact for callers without `std.sys.Threads`.
+pub fn AccountSnapshotView.read_many_with_front_parallel(
+    v: AccountSnapshotView,
+    keys: [codec.Key],
+) -> Vec<Option<codec.StoredAccount>> needs { std.sys.Fs, std.sys.Threads } fails { AccountsError } {
+    read_many_with_front_parallel_inner(
+        v.dir,
+        v.shards.view_of(),
+        v.log_index,
+        v.layer_front,
+        keys,
+        PARALLEL_SHARD_READ_MAX_THREADS,
+        PARALLEL_SHARD_READ_MIN_KEYS,
+    )?
+}
+
+/// Parallel multi-key read with explicit thread cap and minimum-key parallel threshold.
+pub fn AccountSnapshotView.read_many_with_front_parallel_opts(
+    v: AccountSnapshotView,
+    keys: [codec.Key],
+    max_threads: u64,
+    min_keys: u64,
+) -> Vec<Option<codec.StoredAccount>> needs { std.sys.Fs, std.sys.Threads } fails { AccountsError } {
+    read_many_with_front_parallel_inner(
+        v.dir,
+        v.shards.view_of(),
+        v.log_index,
+        v.layer_front,
+        keys,
+        max_threads,
+        min_keys,
+    )?
+}
+
+pub fn AccountSnapshotView.get_by_prefix8(
+    v: AccountSnapshotView,
+    prefix8: u64,
+) -> Vec<(codec.Key, codec.StoredAccount)> needs { std.sys.Fs } fails { AccountsError } {
+    let one: [u64; 1] = [prefix8]
+    read_many_by_prefix8_with_front(
+        v.dir,
+        v.shards.view_of(),
+        v.log_index,
+        v.log_prefix_index,
+        v.layer_front,
+        one,
+    )?
+}
+
+pub fn AccountSnapshotView.get_many_by_prefix8(
+    v: AccountSnapshotView,
+    prefixes: [u64],
+) -> Vec<(codec.Key, codec.StoredAccount)> needs { std.sys.Fs } fails { AccountsError } {
+    read_many_by_prefix8_with_front(
+        v.dir,
+        v.shards.view_of(),
+        v.log_index,
+        v.log_prefix_index,
+        v.layer_front,
+        prefixes,
+    )?
+}
+
+/// Looks up one account key from the active consistent view (`LayerFront` -> Change Log -> Base shard).
+pub fn AccountStore.get(
+    s: AccountStore,
+    key: codec.Key,
+) -> Option<codec.StoredAccount> needs { std.sys.Fs } fails { AccountsError } {
+    read_account_with_front(s.dir, s.shards.view_of(), s.log_index, s.layer_front, key)?
+}
+
+/// Atomically reads a batch of keys from a single consistent slot (`(slot, values)`),
+/// grouping base shard reads per shard/page and log reads per segment.
+pub fn AccountStore.get_many(
+    s: AccountStore,
+    keys: [codec.Key],
+) -> (u64, Vec<Option<codec.StoredAccount>>) needs { std.sys.Fs } fails { AccountsError } {
+    let view_slot: u64 = match s.layer_front {
+        .Some(lf) => lf.slot,
+        .None => s.exact_slot,
+    }
+    let out: Vec<Option<codec.StoredAccount>> =
+        read_many_with_front(s.dir, s.shards.view_of(), s.log_index, s.layer_front, keys)?
+    verify_absent_with_plain_reads(s.dir, s.shards.view_of(), s.log_index, s.layer_front, keys, mut out)?
+    (view_slot, move out)
+}
+
+pub fn AccountStore.get_by_prefix8(
+    s: AccountStore,
+    prefix8: u64,
+) -> Vec<(codec.Key, codec.StoredAccount)> needs { std.sys.Fs } fails { AccountsError } {
+    let one: [u64; 1] = [prefix8]
+    read_many_by_prefix8_with_front(
+        s.dir,
+        s.shards.view_of(),
+        s.log_index,
+        s.log_prefix_index,
+        s.layer_front,
+        one,
+    )?
+}
+
+pub fn AccountStore.get_many_by_prefix8(
+    s: AccountStore,
+    prefixes: [u64],
+) -> Vec<(codec.Key, codec.StoredAccount)> needs { std.sys.Fs } fails { AccountsError } {
+    read_many_by_prefix8_with_front(
+        s.dir,
+        s.shards.view_of(),
+        s.log_index,
+        s.log_prefix_index,
+        s.layer_front,
+        prefixes,
+    )?
+}
+
+/// Unlinks all retired shard/log files that no active pinned reader epoch can still observe.
+pub fn AccountStore.reclaim_retired_files(mut s: AccountStore) -> u64 needs { std.sys.Fs } {
+    let ready: Vec<str> = s.reclaimer.reclaim_ready()
+    let removed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ready.len() {
+        let path: str = ready[i]
+        let ok: bool = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok {
+            removed += 1u64
+        }
+        i += 1u64
+    }
+    removed
+}
+
+/// Durably writes sorted Base shard `shard` (`0..1023`), building its compact in-RAM page index
+/// and checksum entry. On an already-committed store, stages the new shard until `commit_full_base`.
+pub fn AccountStore.write_base_shard(
+    mut s: AccountStore,
+    shard: u64,
+    rows: Vec<(codec.Key, codec.StoredAccount)>,
+) needs { std.sys.Fs } fails { AccountsError } {
+    if shard >= BASE_SHARDS {
+        fail AccountsError.Corrupt { msg: "write_base_shard: shard out of range 0..1023" }
+    }
+    let next_gen: u64 = s.shard_gens[shard] + 1u64
+    let meta_opt: Option<BaseShardMeta> = write_base_shard_file(
+        s.dir,
+        shard,
+        next_gen,
+        0u64,
+        0u64,
+        0u64,
+        rows,
+        false,
+    )?
+    if meta_opt is .Some(_) {
+        s.shard_gens[shard] = next_gen
+    }
+
+    if s.base_slot == 0u64 && s.exact_slot == 0u64 {
+        // Initial store bootstrap: install directly so reads and commit_full_base both see it.
+        if s.shards[shard] is .Some(old_meta) {
+            let old_path: str = std.path.join(s.dir, old_meta.file_name)
+            s.reclaimer.retire(old_path)
+        }
+        s.shards[shard] = move meta_opt
+        note_shard_changed(mut s, shard)
+    } else {
+        // Replacing an already-committed base: stage into empty shard table so live readers stay untouched.
+        if !s.staging_new_base {
+            s.staged_base = make_empty_shards()
+            s.staging_new_base = true
+        }
+        if s.staged_base[shard] is .Some(prev_staged) {
+            let prev_path: str = std.path.join(s.dir, prev_staged.file_name)
+            s.reclaimer.retire(prev_path)
+        }
+        s.staged_base[shard] = move meta_opt
+    }
+    let _reclaimed: u64 = s.reclaim_retired_files()
+}
+
+priv fn compute_base_shards_lthash(
+    dir: str,
+    shards: [Option<BaseShardMeta>],
+) -> hash.LtHash needs { std.sys.Fs } fails { AccountsError } {
+    let acc_hash: hash.LtHash = hash.LtHash.identity()
+    let sh: u64 = 0u64
+    while sh < shards.len() {
+        if shards[sh] is .Some(meta) {
+            base_shard_for_each(dir, meta) { key, acc =>
+                if acc.lamports > 0u64 {
+                    acc_hash.add_account(key.bytes, acc.owner.bytes, acc.lamports, acc.executable, acc.data.view_of())
+                }
+            }?
+        }
+        sh += 1u64
+    }
+    acc_hash
+}
+
+/// Verifies the full base shards' SIMD-0215 `LtHash` matches `lthash`, commits the new `StoreDescriptor`
+/// durably via `safe.save_descriptor`, resets the Change Log to a fresh segment, and retires old files.
+pub fn AccountStore.commit_full_base(
+    mut s: AccountStore,
+    slot: u64,
+    lthash: hash.LtHash,
+) needs { std.sys.Fs } fails { AccountsError } {
+    let use_staged: bool = s.staging_new_base
+    let computed: hash.LtHash = if use_staged {
+        compute_base_shards_lthash(s.dir, s.staged_base.view_of())?
+    } else {
+        compute_base_shards_lthash(s.dir, s.shards.view_of())?
+    }
+    if computed != lthash {
+        fail AccountsError.LtHashMismatch {
+            expected: lthash.checksum(),
+            actual: computed.checksum(),
+        }
+    }
+
+    // Choose a fresh log segment ID monotonically so retired old log files never collide.
+    let next_log_seg: u64 = if s.active_log_offset > 0u64 || s.sealed_log_files.len() > 0u64 || s.active_log_segment > 0u64 {
+        s.active_log_segment + 1u64
+    } else {
+        0u64
+    }
+
+    let empty_sealed: Map<u64, safe.FileChecksumEntry> = Map.new<u64, safe.FileChecksumEntry>()
+    let desc_files: Vec<safe.FileChecksumEntry> = if use_staged {
+        build_descriptor_files(s.staged_base.view_of(), empty_sealed, .None)
+    } else {
+        build_descriptor_files(s.shards.view_of(), empty_sealed, .None)
+    }
+    let desc: safe.StoreDescriptor = make_descriptor(slot, slot, next_log_seg, 0u64, lthash, move desc_files)
+    // Invalidate any pre-existing fingerprint cache BEFORE committing the new base descriptor
+    // so a crash between descriptor rename and cache rewrite can never load stale fingerprints
+    // for a same-slot rebase.
+    let _rm_prev_fp: bool = try {
+        std.sys.Fs.remove(std.path.join(s.dir, FINGERPRINT_FILE))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    try {
+        safe.save_descriptor(s.dir, DESCRIPTOR_FILE, desc)?
+    } catch {
+        e => fail safe_to_accounts_error("commit_full_base save_descriptor", e),
+    }
+
+    // Collect superseded old files for safe epoch retirement.
+    let to_retire: Vec<str> = Vec.new<str>()
+    if use_staged {
+        let sh: u64 = 0u64
+        while sh < BASE_SHARDS {
+            if s.shards[sh] is .Some(old_meta) {
+                to_retire.push(std.path.join(s.dir, old_meta.file_name))
+            }
+            sh += 1u64
+        }
+        s.shards = std.mem.replace(mut s.staged_base, make_empty_shards())
+        s.staging_new_base = false
+    }
+    note_all_changed(mut s)
+    let old_sealed_ids: Vec<u64> = s.sealed_log_files.keys()
+    let k: u64 = 0u64
+    while k < old_sealed_ids.len() {
+        to_retire.push(std.path.join(s.dir, log_segment_filename(old_sealed_ids[k])))
+        k += 1u64
+    }
+    if s.active_log_offset > 0u64 {
+        to_retire.push(std.path.join(s.dir, log_segment_filename(s.active_log_segment)))
+    }
+
+    s.base_slot = slot
+    s.exact_slot = slot
+    s.lthash = clone_lthash(lthash)
+    s.log_index.clear()
+    s.log_prefix_index.clear()
+    s.log_segments.clear()
+    s.sealed_log_files.clear()
+    s.active_log_segment = next_log_seg
+    s.active_log_offset = 0u64
+    cleanup_orphan_log_segments(s.dir, next_log_seg)
+    s.layer_front = .None
+    s.fp_cache = FingerprintCache.new(generate_fingerprint_seed(s.dir), slot)
+    s.last_layer_base_slot = slot
+
+    // Best-effort clear/update persisted fingerprint cache for the new base slot;
+    // if writing fails, unlink any old cache file so a prior base's cache at the same slot is never loaded.
+    let fp_ok: bool = try {
+        save_fingerprint_cache(s.dir, s.fp_cache)?
+        true
+    } catch {
+        AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.Corrupt { .. }
+            | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+    }
+    if !fp_ok {
+        let _rm_fp: bool = try {
+            std.sys.Fs.remove(std.path.join(s.dir, FINGERPRINT_FILE))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    if to_retire.len() > 0u64 {
+        s.reclaimer.retire_batch(move to_retire)
+        let _reclaimed: u64 = s.reclaim_retired_files()
+    }
+}
+
+/// Atomically installs 1,024 prebuilt Base shards (e.g. streamed directly to disk during `fastload`),
+/// persists `accounts.desc`, resets Change Log & fingerprint state, and safely retires superseded
+/// base shard & log segment files via `evloop.EpochReclaimer`.
+pub fn AccountStore.install_prebuilt_base(
+    mut s: AccountStore,
+    slot: u64,
+    lthash: hash.LtHash,
+    move shards: Vec<Option<BaseShardMeta>>,
+) needs { std.sys.Fs } fails { AccountsError } {
+    if shards.len() != BASE_SHARDS {
+        fail AccountsError.Corrupt { msg: "install_prebuilt_base: expected exactly 1024 shards" }
+    }
+    let next_log_seg: u64 = if s.active_log_offset > 0u64 || s.sealed_log_files.len() > 0u64 || s.active_log_segment > 0u64 {
+        s.active_log_segment + 1u64
+    } else {
+        0u64
+    }
+    let sh_check: u64 = 0u64
+    while sh_check < BASE_SHARDS {
+        if shards[sh_check] is .Some(meta) {
+            if meta.shard != sh_check {
+                fail AccountsError.Corrupt { msg: "install_prebuilt_base: shard index mismatch" }
+            }
+            if meta.generation == 0u64 || meta.generation <= s.shard_gens[sh_check] {
+                fail AccountsError.Corrupt { msg: "install_prebuilt_base: non-monotonic shard generation" }
+            }
+            let expected_name: str = base_shard_filename(sh_check, meta.generation)
+            if meta.file_name != expected_name
+                || meta.checksum.name != expected_name
+                || meta.checksum.len != meta.file_len
+            {
+                fail AccountsError.Corrupt { msg: "install_prebuilt_base: shard filename or checksum metadata mismatch" }
+            }
+            if meta.compacted_log_seg > next_log_seg
+                || (meta.compacted_log_seg == next_log_seg && meta.compacted_log_off > 0u64)
+            {
+                fail AccountsError.Corrupt { msg: "install_prebuilt_base: shard compaction watermark exceeds fresh log segment" }
+            }
+        }
+        sh_check += 1u64
+    }
+
+    let empty_sealed: Map<u64, safe.FileChecksumEntry> = Map.new<u64, safe.FileChecksumEntry>()
+    let desc_files: Vec<safe.FileChecksumEntry> = build_descriptor_files(shards.view_of(), empty_sealed, .None)
+    let desc: safe.StoreDescriptor = make_descriptor(slot, slot, next_log_seg, 0u64, lthash, move desc_files)
+    // Invalidate any pre-existing fingerprint cache BEFORE committing the new base descriptor
+    // so a crash before rewriting `fingerprints.bsfp` can never pair old fingerprints with a same-slot rebase.
+    let _rm_prev_fp: bool = try {
+        std.sys.Fs.remove(std.path.join(s.dir, FINGERPRINT_FILE))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    try {
+        safe.save_descriptor(s.dir, DESCRIPTOR_FILE, desc)?
+    } catch {
+        e => fail safe_to_accounts_error("install_prebuilt_base save_descriptor", e),
+    }
+
+    // Collect superseded base shards, any staged shards, and all old log segments for safe retirement.
+    let to_retire: Vec<str> = Vec.new<str>()
+    let sh: u64 = 0u64
+    while sh < BASE_SHARDS {
+        let new_name: str = match shards[sh] {
+            .Some(nm) => nm.file_name,
+            .None => "",
+        }
+        if s.shards[sh] is .Some(old_meta) {
+            if old_meta.file_name != new_name {
+                to_retire.push(std.path.join(s.dir, old_meta.file_name))
+            }
+        }
+        if s.staging_new_base {
+            if s.staged_base[sh] is .Some(staged_meta) {
+                let same_as_old: bool = match s.shards[sh] {
+                    .Some(om) => om.file_name == staged_meta.file_name,
+                    .None => false,
+                }
+                if !same_as_old && staged_meta.file_name != new_name {
+                    to_retire.push(std.path.join(s.dir, staged_meta.file_name))
+                }
+            }
+        }
+        if shards[sh] is .Some(meta) {
+            if meta.generation > s.shard_gens[sh] {
+                s.shard_gens[sh] = meta.generation
+            }
+        }
+        sh += 1u64
+    }
+    let old_sealed_ids: Vec<u64> = s.sealed_log_files.keys()
+    let k: u64 = 0u64
+    while k < old_sealed_ids.len() {
+        to_retire.push(std.path.join(s.dir, log_segment_filename(old_sealed_ids[k])))
+        k += 1u64
+    }
+    if s.active_log_offset > 0u64 {
+        to_retire.push(std.path.join(s.dir, log_segment_filename(s.active_log_segment)))
+    }
+
+    if s.staging_new_base {
+        s.staged_base = make_empty_shards()
+        s.staging_new_base = false
+    }
+    s.shards = move shards
+    note_all_changed(mut s)
+    s.base_slot = slot
+    s.exact_slot = slot
+    s.lthash = clone_lthash(lthash)
+    s.log_index.clear()
+    s.log_prefix_index.clear()
+    s.log_segments.clear()
+    s.sealed_log_files.clear()
+    s.active_log_segment = next_log_seg
+    s.active_log_offset = 0u64
+    cleanup_orphan_log_segments(s.dir, next_log_seg)
+    s.layer_front = .None
+    s.fp_cache = FingerprintCache.new(generate_fingerprint_seed(s.dir), slot)
+    s.last_layer_base_slot = slot
+
+    let fp_ok: bool = try {
+        save_fingerprint_cache(s.dir, s.fp_cache)?
+        true
+    } catch {
+        AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.Corrupt { .. }
+            | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+    }
+    if !fp_ok {
+        let _rm_fp: bool = try {
+            std.sys.Fs.remove(std.path.join(s.dir, FINGERPRINT_FILE))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    if to_retire.len() > 0u64 {
+        s.reclaimer.retire_batch(move to_retire)
+        let _reclaimed: u64 = s.reclaim_retired_files()
+    }
+}
+
+pub fn AccountStore.fingerprint_seed(s: AccountStore) -> [u8; 16] { s.fp_cache.seed }
+pub fn AccountStore.fingerprint_slot(s: AccountStore) -> u64 { s.fp_cache.slot }
+
+pub fn AccountStore.fingerprint_entries_clone(s: AccountStore) -> Map<codec.Key, u64> {
+    let ks: [codec.Key] = s.fp_cache.entries.keys_view()
+    let vs: [u64] = s.fp_cache.entries.values_view()
+    let out: Map<codec.Key, u64> = Map.with_capacity<codec.Key, u64>(ks.len())
+    let i: u64 = 0u64
+    while i < ks.len() {
+        out.insert(ks[i], vs[i])
+        i += 1u64
+    }
+    out
+}
+
+@derive(Copy)
+priv struct PendingLogEntry {
+    key: codec.Key
+    rel_offset: u64
+    rec_len: u32
+    closed: bool
+}
+
+/// Shared read-only layer preparation engine: deduplicates `batch.changes`, applies 64-bit
+/// SipHash-2-4 fingerprint fast-skip, batch-reads old accounts from `(shards, log_index, layer_front)`,
+/// computes exact running SIMD-0215 `LtHash`, and verifies `batch.expected_lthash` before returning.
+priv fn prepare_layer_inner(
+    dir: str,
+    cur_slot: u64,
+    cur_base_slot: u64,
+    cur_lthash: hash.LtHash,
+    shards: [Option<BaseShardMeta>],
+    log_index: Map<codec.Key, LogLoc>,
+    layer_front: Option<LayerFront>,
+    fp_seed: [u8; 16],
+    fp_slot: u64,
+    fp_entries: Map<codec.Key, u64>,
+    batch: LayerBatch,
+    collect_old_rows: bool,
+    op_name: str,
+) -> PreparedLayer needs { std.sys.Fs } fails { AccountsError } {
+    if batch.slot == 0u64 || batch.base_slot > batch.slot {
+        fail AccountsError.StaleLayer { base: batch.base_slot, slot: batch.slot }
+    }
+    if cur_slot > 0u64 && batch.slot <= cur_slot {
+        fail AccountsError.StaleLayer { base: batch.base_slot, slot: batch.slot }
+    }
+    if cur_base_slot > 0u64 && batch.base_slot < cur_base_slot {
+        fail AccountsError.StaleLayer { base: batch.base_slot, slot: batch.slot }
+    }
+
+    let raw_count: u64 = batch.changes.len()
+    let v_idx: u64 = 0u64
+    while v_idx < raw_count {
+        if batch.changes[v_idx].account is .Some(acc) {
+            if acc.data.len() > codec.MAX_ACCOUNT_DATA_LEN {
+                fail AccountsError.Corrupt { msg: "${op_name}: account data exceeds 10 MiB limit" }
+            }
+        }
+        v_idx += 1u64
+    }
+
+    // Deduplicate keys within the batch (last entry wins, matching AppendVec ordering).
+    let last_pos: Map<codec.Key, u64> = Map.with_capacity<codec.Key, u64>(raw_count)
+    let unique_keys: Vec<codec.Key> = Vec.with_capacity<codec.Key>(raw_count)
+    let d_idx: u64 = 0u64
+    while d_idx < raw_count {
+        let k: codec.Key = batch.changes[d_idx].key
+        if !last_pos.contains(k) {
+            unique_keys.push(k)
+        }
+        last_pos.insert(k, d_idx)
+        d_idx += 1u64
+    }
+
+    // Apply 64-bit SipHash-2-4 fingerprint skip and gather non-skipped keys for batched disk reads
+    // without cloning unchanged or skipped account payloads.
+    let fp_valid: bool = fp_slot == cur_slot
+    let next_fps: Vec<(codec.Key, u64)> = Vec.with_capacity<(codec.Key, u64)>(unique_keys.len())
+    let check_keys: Vec<codec.Key> = Vec.new<codec.Key>()
+    let check_positions: Vec<u64> = Vec.new<u64>()
+    let skips_this_layer: u64 = 0u64
+
+    let u_idx: u64 = 0u64
+    while u_idx < unique_keys.len() {
+        let key: codec.Key = unique_keys[u_idx]
+        let pos: u64 = last_pos.get_cloned(key) ?? 0u64
+        let new_fp: u64 = compute_account_fingerprint(fp_seed, key, batch.changes[pos].account)
+        next_fps.push((key, new_fp))
+
+        let skipped: bool = false
+        if fp_valid {
+            if fp_entries.get_cloned(key) is .Some(prev_fp) {
+                if prev_fp == new_fp {
+                    skipped = true
+                    skips_this_layer += 1u64
+                }
+            }
+        }
+
+        if !skipped {
+            check_keys.push(key)
+            check_positions.push(pos)
+        }
+        u_idx += 1u64
+    }
+
+    // Batch-read old accounts in a single pass grouped by log segment and base shard/page.
+    let old_accs: Vec<Option<codec.StoredAccount>> =
+        read_many_with_front(dir, shards, log_index, layer_front, check_keys.view_of())?
+
+    prepare_layer_finalize(
+        cur_slot,
+        cur_base_slot,
+        cur_lthash,
+        fp_seed,
+        batch,
+        collect_old_rows,
+        op_name,
+        move next_fps,
+        move check_keys,
+        move check_positions,
+        skips_this_layer,
+        move old_accs,
+    )?
+}
+
+priv fn prepare_layer_finalize(
+    cur_slot: u64,
+    cur_base_slot: u64,
+    cur_lthash: hash.LtHash,
+    fp_seed: [u8; 16],
+    batch: LayerBatch,
+    collect_old_rows: bool,
+    label: str,
+    move next_fps: Vec<(codec.Key, u64)>,
+    move check_keys: Vec<codec.Key>,
+    move check_positions: Vec<u64>,
+    skips_this_layer: u64,
+    move old_accs: Vec<Option<codec.StoredAccount>>,
+) -> PreparedLayer fails { AccountsError } {
+    let source_lthash_checksum: [u8; 32] = cur_lthash.checksum()
+    let candidate_lthash: hash.LtHash = clone_lthash(cur_lthash)
+    let effective_keys: Vec<codec.Key> = Vec.new<codec.Key>()
+    let effective_accs: Vec<Option<codec.StoredAccount>> = Vec.new<Option<codec.StoredAccount>>()
+    let old_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.new<(codec.Key, Option<codec.StoredAccount>)>()
+    let front_overlay: Map<codec.Key, Option<codec.StoredAccount>> = Map.new<codec.Key, Option<codec.StoredAccount>>()
+    let changed_count: u64 = 0u64
+    let closed_count: u64 = 0u64
+
+    let c_idx: u64 = 0u64
+    for old_raw in move old_accs {
+        let key: codec.Key = check_keys[c_idx]
+        let pos: u64 = check_positions[c_idx]
+        if !option_account_norm_eq(old_raw, batch.changes[pos].account) {
+            let old_norm: Option<codec.StoredAccount> = match move old_raw {
+                .Some(o) => if o.lamports == 0u64 { .None } else { .Some(move o) },
+                .None => .None,
+            }
+            let new_acc_opt: Option<codec.StoredAccount> =
+                clone_option_account_normalized(batch.changes[pos].account)
+            if old_norm is .Some(old_acc) {
+                candidate_lthash.sub_account(
+                    key.bytes,
+                    old_acc.owner.bytes,
+                    old_acc.lamports,
+                    old_acc.executable,
+                    old_acc.data.view_of(),
+                )
+            }
+            if new_acc_opt is .Some(new_acc) {
+                candidate_lthash.add_account(
+                    key.bytes,
+                    new_acc.owner.bytes,
+                    new_acc.lamports,
+                    new_acc.executable,
+                    new_acc.data.view_of(),
+                )
+                changed_count += 1u64
+            } else {
+                closed_count += 1u64
+            }
+            front_overlay.insert(key, clone_option_account(new_acc_opt))
+            effective_keys.push(key)
+            effective_accs.push(move new_acc_opt)
+            if collect_old_rows {
+                old_rows.push((key, move old_norm))
+            }
+        }
+        c_idx += 1u64
+    }
+
+    // Verify expected LtHash BEFORE returning or mutating any state.
+    if batch.expected_lthash is .Some(exp) {
+        if candidate_lthash != exp {
+            fail AccountsError.LtHashMismatch {
+                expected: exp.checksum(),
+                actual: candidate_lthash.checksum(),
+            }
+        }
+    }
+
+    PreparedLayer {
+        base_slot: batch.base_slot,
+        slot: batch.slot,
+        lthash: move candidate_lthash,
+        changed_count,
+        closed_count,
+        skips_this_layer,
+        front_overlay: move front_overlay,
+        effective_keys: move effective_keys,
+        effective_accs: move effective_accs,
+        old_rows: move old_rows,
+        next_fps: move next_fps,
+        source_slot: cur_slot,
+        source_base_slot: cur_base_slot,
+        source_lthash_checksum,
+        fp_seed,
+    }
+}
+
+/// Prepares and verifies an incremental layer completely read-only against `view` (safe on a
+/// background worker thread without blocking the event loop or mutating `AccountStore`).
+pub fn prepare_layer_against_view(
+    view: AccountSnapshotView,
+    fp_seed: [u8; 16],
+    fp_slot: u64,
+    fp_entries: Map<codec.Key, u64>,
+    batch: LayerBatch,
+) -> PreparedLayer needs { std.sys.Fs } fails { AccountsError } {
+    prepare_layer_inner(
+        view.dir,
+        view.slot,
+        view.base_slot,
+        view.lthash,
+        view.shards.view_of(),
+        view.log_index,
+        view.layer_front,
+        fp_seed,
+        fp_slot,
+        fp_entries,
+        batch,
+        true,
+        "prepare_layer_against_view",
+    )?
+}
+
+/// Parallel variant of `prepare_layer_against_view`: reads old accounts across whole shards on
+/// up to `max_threads` OS threads (defaulting to `PARALLEL_SHARD_READ_MAX_THREADS` when `0`),
+/// accelerating the first post-fastload incremental layer.
+pub fn prepare_layer_against_view_parallel(
+    view: AccountSnapshotView,
+    fp_seed: [u8; 16],
+    fp_slot: u64,
+    fp_entries: Map<codec.Key, u64>,
+    batch: LayerBatch,
+    max_threads: u64,
+) -> PreparedLayer needs { std.sys.Fs, std.sys.Threads } fails { AccountsError } {
+    if batch.slot == 0u64 || batch.base_slot > batch.slot {
+        fail AccountsError.StaleLayer { base: batch.base_slot, slot: batch.slot }
+    }
+    if view.slot > 0u64 && batch.slot <= view.slot {
+        fail AccountsError.StaleLayer { base: batch.base_slot, slot: batch.slot }
+    }
+    if view.base_slot > 0u64 && batch.base_slot < view.base_slot {
+        fail AccountsError.StaleLayer { base: batch.base_slot, slot: batch.slot }
+    }
+    let raw_count: u64 = batch.changes.len()
+    let ci: u64 = 0u64
+    while ci < raw_count {
+        if batch.changes[ci].account is .Some(acc) {
+            if acc.data.len() > codec.MAX_ACCOUNT_DATA_LEN {
+                fail AccountsError.Corrupt { msg: "prepare_layer_against_view_parallel: account data exceeds 10 MiB limit" }
+            }
+        }
+        ci += 1u64
+    }
+
+    let last_pos: Map<codec.Key, u64> = Map.with_capacity<codec.Key, u64>(raw_count)
+    let unique_keys: Vec<codec.Key> = Vec.with_capacity<codec.Key>(raw_count)
+    let d_idx: u64 = 0u64
+    while d_idx < raw_count {
+        let k: codec.Key = batch.changes[d_idx].key
+        if !last_pos.contains(k) {
+            unique_keys.push(k)
+        }
+        last_pos.insert(k, d_idx)
+        d_idx += 1u64
+    }
+
+    let fp_valid: bool = fp_slot == view.slot
+    let next_fps: Vec<(codec.Key, u64)> = Vec.with_capacity<(codec.Key, u64)>(unique_keys.len())
+    let check_keys: Vec<codec.Key> = Vec.new<codec.Key>()
+    let check_positions: Vec<u64> = Vec.new<u64>()
+    let skips_this_layer: u64 = 0u64
+
+    let u_idx: u64 = 0u64
+    while u_idx < unique_keys.len() {
+        let key: codec.Key = unique_keys[u_idx]
+        let pos: u64 = last_pos.get_cloned(key) ?? 0u64
+        let new_fp: u64 = compute_account_fingerprint(fp_seed, key, batch.changes[pos].account)
+        next_fps.push((key, new_fp))
+
+        let skipped: bool = false
+        if fp_valid {
+            if fp_entries.get_cloned(key) is .Some(prev_fp) {
+                if prev_fp == new_fp {
+                    skipped = true
+                    skips_this_layer += 1u64
+                }
+            }
+        }
+        if !skipped {
+            check_keys.push(key)
+            check_positions.push(pos)
+        }
+        u_idx += 1u64
+    }
+
+    let old_accs: Vec<Option<codec.StoredAccount>> = read_many_with_front_parallel_inner(
+        view.dir,
+        view.shards.view_of(),
+        view.log_index,
+        view.layer_front,
+        check_keys.view_of(),
+        max_threads,
+        PARALLEL_SHARD_READ_MIN_KEYS,
+    )?
+
+    prepare_layer_finalize(
+        view.slot,
+        view.base_slot,
+        view.lthash,
+        fp_seed,
+        batch,
+        true,
+        "prepare_layer_against_view_parallel",
+        move next_fps,
+        move check_keys,
+        move check_positions,
+        skips_this_layer,
+        move old_accs,
+    )?
+}
+
+/// Immediately installs a verified `LayerFront` overlay (with `front_prefix_index`) so readers
+/// observe the new slot while durable log append & descriptor commit run.
+pub fn AccountStore.publish_layer_front(
+    mut s: AccountStore,
+    slot: u64,
+    lthash: hash.LtHash,
+    move overlay: Map<codec.Key, Option<codec.StoredAccount>>,
+) {
+    if s.prints_sealed {
+        return
+    }
+    // Normalize any 0-lamport account entries to `.None` so point lookups and prefix/scan paths agree.
+    let zero_keys: Vec<codec.Key> = Vec.new<codec.Key>()
+    let ov_ks: [codec.Key] = overlay.keys_view()
+    let ov_vs: [Option<codec.StoredAccount>] = overlay.values_view()
+    let oi: u64 = 0u64
+    while oi < ov_ks.len() {
+        if ov_vs[oi] is .Some(acc) {
+            if acc.lamports == 0u64 {
+                zero_keys.push(ov_ks[oi])
+            }
+        }
+        oi += 1u64
+    }
+    let zi: u64 = 0u64
+    while zi < zero_keys.len() {
+        overlay.insert(zero_keys[zi], .None)
+        zi += 1u64
+    }
+    let fpi: Map<u64, Vec<codec.Key>> = build_prefix_index_from_overlay(overlay)
+    s.layer_front = .Some(LayerFront {
+        slot,
+        lthash: clone_lthash(lthash),
+        overlay: move overlay,
+        front_prefix_index: move fpi,
+    })
+}
+
+/// Durably commits a verified `PreparedLayer` to the Change Log and `accounts.desc`, folds it
+/// into `log_index` + `log_prefix_index` + `fp_cache`, and clears `layer_front`.
+/// Rolls back `layer_front` and any uncommitted log tail on disk failure.
+pub fn AccountStore.commit_prepared_layer(
+    mut s: AccountStore,
+    move prep: PreparedLayer,
+) -> LayerApplyReport needs { std.sys.Fs } fails { AccountsError } {
+    if s.prints_sealed {
+        if s.layer_front is .Some(lf) {
+            if lf.slot == prep.slot {
+                s.layer_front = .None
+            }
+        }
+        fail AccountsError.StaleLayer { base: prep.base_slot, slot: prep.slot }
+    }
+    if prep.slot == 0u64 || prep.base_slot > prep.slot {
+        if s.layer_front is .Some(lf) {
+            if lf.slot == prep.slot {
+                s.layer_front = .None
+            }
+        }
+        fail AccountsError.StaleLayer { base: prep.base_slot, slot: prep.slot }
+    }
+    if s.exact_slot > 0u64 && prep.slot <= s.exact_slot {
+        if s.layer_front is .Some(lf) {
+            if lf.slot == prep.slot {
+                s.layer_front = .None
+            }
+        }
+        fail AccountsError.StaleLayer { base: prep.base_slot, slot: prep.slot }
+    }
+    if s.base_slot > 0u64 && prep.base_slot < s.base_slot {
+        if s.layer_front is .Some(lf) {
+            if lf.slot == prep.slot {
+                s.layer_front = .None
+            }
+        }
+        fail AccountsError.StaleLayer { base: prep.base_slot, slot: prep.slot }
+    }
+    // Enforce exact view-binding: refuse stale prepared layers if the store advanced or rebased
+    // after `prepare_layer_against_view` captured its snapshot view.
+    if s.exact_slot != prep.source_slot
+        || s.base_slot != prep.source_base_slot
+        || !std.bytes.eq(s.lthash.checksum(), prep.source_lthash_checksum)
+    {
+        if s.layer_front is .Some(lf) {
+            if lf.slot == prep.slot {
+                s.layer_front = .None
+            }
+        }
+        fail AccountsError.StaleLayer { base: prep.base_slot, slot: prep.slot }
+    }
+    if prep.effective_keys.len() != prep.effective_accs.len() {
+        if s.layer_front is .Some(lf) {
+            if lf.slot == prep.slot {
+                s.layer_front = .None
+            }
+        }
+        fail AccountsError.Corrupt { msg: "commit_prepared_layer: effective_keys and effective_accs length mismatch" }
+    }
+    let vc: u64 = 0u64
+    while vc < prep.effective_accs.len() {
+        if prep.effective_accs[vc] is .Some(acc) {
+            if acc.data.len() > codec.MAX_ACCOUNT_DATA_LEN {
+                if s.layer_front is .Some(lf) {
+                    if lf.slot == prep.slot {
+                        s.layer_front = .None
+                    }
+                }
+                fail AccountsError.Corrupt { msg: "commit_prepared_layer: account data exceeds 10 MiB limit" }
+            }
+        }
+        vc += 1u64
+    }
+
+    let need_install_front: bool = match s.layer_front {
+        .Some(lf) => lf.slot != prep.slot,
+        .None => true,
+    }
+    if need_install_front {
+        let fpi: Map<u64, Vec<codec.Key>> = build_prefix_index_from_overlay(prep.front_overlay)
+        s.layer_front = .Some(LayerFront {
+            slot: prep.slot,
+            lthash: clone_lthash(prep.lthash),
+            overlay: move prep.front_overlay,
+            front_prefix_index: move fpi,
+        })
+    }
+
+    let encoded_buf = std.bytes.Bytes.new()
+    let pending: Vec<PendingLogEntry> = Vec.with_capacity<PendingLogEntry>(prep.effective_keys.len())
+    let target_seg: u64 = s.active_log_segment
+    let target_start_off: u64 = s.active_log_offset
+    let new_end_off: u64 = s.active_log_offset
+    let rotated: bool = false
+    let newly_sealed: Option<safe.FileChecksumEntry> = .None
+    let wrote_log: bool = false
+    let written_seg_path: str = ""
+
+    let persist_err: Option<AccountsError> = try {
+        let e_idx: u64 = 0u64
+        while e_idx < prep.effective_keys.len() {
+            let k: codec.Key = prep.effective_keys[e_idx]
+            let rel_off: u64 = encoded_buf.len()
+            let closed: bool = match prep.effective_accs[e_idx] {
+                .Some(a) => a.lamports == 0u64,
+                .None => true,
+            }
+            let rec_len: u32 = encode_log_record_into(mut encoded_buf, prep.slot, k, prep.effective_accs[e_idx])?
+            pending.push(PendingLogEntry {
+                key: k,
+                rel_offset: rel_off,
+                rec_len,
+                closed,
+            })
+            e_idx += 1u64
+        }
+
+        if encoded_buf.len() > 0u64 {
+            if target_start_off > 0u64 && target_start_off + encoded_buf.len() > s.log_segment_cap {
+                let sealed_entry: safe.FileChecksumEntry =
+                    checksum_log_segment(s.dir, target_seg, target_start_off)?
+                newly_sealed = .Some(move sealed_entry)
+                target_seg = target_seg + 1u64
+                target_start_off = 0u64
+                rotated = true
+            }
+            let seg_path: str = std.path.join(s.dir, log_segment_filename(target_seg))
+            truncate_stale_log_tail_if_needed(seg_path, target_start_off, "apply_layer")?
+            wrote_log = true
+            written_seg_path = seg_path.clone()
+            let written_end: u64 = try {
+                safe.append_and_sync(seg_path, encoded_buf.view_of())?
+            } catch {
+                e => fail safe_to_accounts_error("apply_layer append_and_sync", e),
+            }
+            if written_end != target_start_off + encoded_buf.len() {
+                fail AccountsError.Corrupt { msg: "apply_layer: unexpected log end offset after append" }
+            }
+            new_end_off = written_end
+        }
+
+        let desc_files: Vec<safe.FileChecksumEntry> =
+            build_descriptor_files(s.shards.view_of(), s.sealed_log_files, newly_sealed)
+        let desc: safe.StoreDescriptor = make_descriptor(
+            prep.slot,
+            s.base_slot,
+            target_seg,
+            new_end_off,
+            prep.lthash,
+            move desc_files,
+        )
+        try {
+            safe.save_descriptor(s.dir, DESCRIPTOR_FILE, desc)?
+        } catch {
+            e => fail safe_to_accounts_error("apply_layer save_descriptor", e),
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+
+    if persist_err is .Some(err) {
+        if wrote_log {
+            if rotated && target_start_off == 0u64 {
+                let _rm_ok: bool = try {
+                    std.sys.Fs.remove(written_seg_path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            } else {
+                let _trunc_ok: bool = try {
+                    safe.truncate_log_tail(written_seg_path, target_start_off)?
+                    true
+                } catch {
+                    safe.SafeError.NotYet { .. } | safe.SafeError.Io { .. } | safe.SafeError.CorruptChecksum { .. }
+                        | safe.SafeError.TruncatedFile { .. } | safe.SafeError.DiskFull { .. } | safe.SafeError.BadMagic => false,
+                }
+            }
+        }
+        s.layer_front = .None
+        fail err
+    }
+
+    if rotated {
+        if newly_sealed is .Some(sealed_entry) {
+            s.sealed_log_files.insert(s.active_log_segment, move sealed_entry)
+        }
+    }
+    s.active_log_segment = target_seg
+    s.active_log_offset = new_end_off
+
+    s.version += 1u64
+    let p_idx: u64 = 0u64
+    while p_idx < pending.len() {
+        let pe: PendingLogEntry = pending[p_idx]
+        let loc = LogLoc {
+            segment: target_seg,
+            offset: target_start_off + pe.rel_offset,
+            len: pe.rec_len,
+            closed: pe.closed,
+            slot: prep.slot,
+        }
+        index_insert_log_loc(mut s.log_index, mut s.log_segments, pe.key, loc, true)
+        prefix_index_add(mut s.log_prefix_index, pe.key)
+        note_log_key_changed(mut s, pe.key)
+        p_idx += 1u64
+    }
+    forget_old_log_changes(mut s, LOG_CHANGES_KEPT)
+
+    let final_checksum: [u8; 32] = prep.lthash.checksum()
+    s.exact_slot = prep.slot
+    s.lthash = move prep.lthash
+    s.fp_skips_total = s.fp_skips_total + prep.skips_this_layer
+    s.layer_front = .None
+
+    if !std.bytes.eq(prep.fp_seed, s.fp_cache.seed) {
+        // Never insert fingerprints hashed under a foreign seed into `s.fp_cache`.
+        s.fp_cache.entries.clear()
+    } else {
+        if s.fp_cache.slot != prep.source_slot
+            || prep.base_slot != s.last_layer_base_slot
+            || s.fp_cache.entries.len() + prep.next_fps.len() > MAX_FINGERPRINT_ENTRIES
+        {
+            s.fp_cache.entries.clear()
+        }
+        let f_idx: u64 = 0u64
+        while f_idx < prep.next_fps.len() && s.fp_cache.entries.len() < MAX_FINGERPRINT_ENTRIES {
+            s.fp_cache.entries.insert(prep.next_fps[f_idx].0, prep.next_fps[f_idx].1)
+            f_idx += 1u64
+        }
+    }
+    s.fp_cache.slot = prep.slot
+    s.last_layer_base_slot = prep.base_slot
+
+    let _fp_saved: bool = try {
+        save_fingerprint_cache(s.dir, s.fp_cache)?
+        true
+    } catch {
+        AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.Corrupt { .. }
+            | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+    }
+
+    LayerApplyReport {
+        slot: prep.slot,
+        changed_count: prep.changed_count,
+        closed_count: prep.closed_count,
+        lthash_checksum: final_checksum,
+    }
+}
+
+/// Atomically applies one incremental layer batch with running SIMD-0215 `LtHash` verification:
+/// 1. Validates slot monotonicity and record bounds.
+/// 2. Skips unchanged rows via the persisted 64-bit random-seed SipHash-2-4 fingerprint cache.
+/// 3. Reads old values of changed/closed accounts in batched shard/segment passes and computes `new_lthash = current - old + new`.
+/// 4. Refuses the entire layer with zero state mutation if `expected_lthash` mismatches.
+/// 5. Exposes atomically via `LayerFront` while flushing to Change Log + durable `StoreDescriptor`.
+/// 6. Folds into RAM index, updates persisted fingerprint cache, and clears `LayerFront`.
+pub fn AccountStore.apply_layer(
+    mut s: AccountStore,
+    batch: LayerBatch,
+) -> LayerApplyReport needs { std.sys.Fs } fails { AccountsError } {
+    let prep: PreparedLayer = prepare_layer_inner(
+        s.dir,
+        s.exact_slot,
+        s.base_slot,
+        s.lthash,
+        s.shards.view_of(),
+        s.log_index,
+        .None,
+        s.fp_cache.seed,
+        s.fp_cache.slot,
+        s.fp_cache.entries,
+        batch,
+        false,
+        "apply_layer",
+    )?
+    s.commit_prepared_layer(move prep)?
+}
+
+priv fn for_each_live_account_inner(
+    dir: str,
+    shards: [Option<BaseShardMeta>],
+    log_index: Map<codec.Key, LogLoc>,
+    layer_front: Option<LayerFront>,
+    visit: (codec.Key, codec.StoredAccount) -> () fails E,
+) needs { std.sys.Fs } fails { AccountsError, E } {
+    // 1. Stream all 1,024 Base shards page-by-page, skipping keys overridden by LayerFront or Change Log.
+    let sh: u64 = 0u64
+    while sh < BASE_SHARDS {
+        if shards[sh] is .Some(meta) {
+            base_shard_for_each(dir, meta) { key, acc =>
+                let in_front: bool = match layer_front {
+                    .Some(lf) => lf.overlay.contains(key),
+                    .None => false,
+                }
+                if !in_front && !log_index.contains(key) && acc.lamports > 0u64 {
+                    visit(key, acc)?
+                }
+            }?
+        }
+        sh += 1u64
+    }
+
+    // 2. Stream live Change Log entries not overridden by LayerFront, grouped by segment (one open per segment).
+    let log_keys: [codec.Key] = log_index.keys_view()
+    let log_locs: [LogLoc] = log_index.values_view()
+    let log_reqs: Vec<PrefixLogReq> = Vec.new<PrefixLogReq>()
+    let i: u64 = 0u64
+    while i < log_keys.len() {
+        let key: codec.Key = log_keys[i]
+        let loc: LogLoc = log_locs[i]
+        let in_front: bool = match layer_front {
+            .Some(lf) => lf.overlay.contains(key),
+            .None => false,
+        }
+        if !in_front && !loc.closed {
+            log_reqs.push(PrefixLogReq {
+                segment: loc.segment,
+                offset: loc.offset,
+                len: loc.len,
+                key,
+            })
+        }
+        i += 1u64
+    }
+    if log_reqs.len() > 0u64 {
+        log_reqs.sort_by { a, b =>
+            if a.segment < b.segment { std.Ordering.Less }
+            else if a.segment > b.segment { std.Ordering.Greater }
+            else if a.offset < b.offset { std.Ordering.Less }
+            else if a.offset > b.offset { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        }
+        let li: u64 = 0u64
+        let ln: u64 = log_reqs.len()
+        while li < ln {
+            let seg: u64 = log_reqs[li].segment
+            let run_end: u64 = li + 1u64
+            while run_end < ln && log_reqs[run_end].segment == seg {
+                run_end += 1u64
+            }
+            let items: Vec<(u64, u32, codec.Key)> = Vec.with_capacity<(u64, u32, codec.Key)>(run_end - li)
+            let k_i: u64 = li
+            while k_i < run_end {
+                items.push((log_reqs[k_i].offset, log_reqs[k_i].len, log_reqs[k_i].key))
+                k_i += 1u64
+            }
+            visit_log_records_in_segment(dir, seg, items.view_of(), visit)?
+            li = run_end
+        }
+    }
+
+    // 3. Stream live LayerFront entries if present.
+    if layer_front is .Some(lf) {
+        let fk: [codec.Key] = lf.overlay.keys_view()
+        let fv: [Option<codec.StoredAccount>] = lf.overlay.values_view()
+        let j: u64 = 0u64
+        while j < fk.len() {
+            if fv[j] is .Some(acc) {
+                if acc.lamports > 0u64 {
+                    visit(fk[j], acc)?
+                }
+            }
+            j += 1u64
+        }
+    }
+}
+
+/// Streams every live account (`lamports > 0`) across all 1,024 Base shards, Change Log
+/// overrides, and any active `LayerFront` of `AccountSnapshotView`, visiting each live account once.
+pub fn AccountSnapshotView.for_each_live_account(
+    v: AccountSnapshotView,
+    visit: (codec.Key, codec.StoredAccount) -> () fails E,
+) needs { std.sys.Fs } fails { AccountsError, E } {
+    for_each_live_account_inner(v.dir, v.shards.view_of(), v.log_index, v.layer_front, visit)?
+}
+
+/// Streams every live account (`lamports > 0`) across all 1,024 Base shards, Change Log
+/// overrides, and any active `LayerFront`, visiting each live account exactly once.
+pub fn AccountStore.for_each_live_account(
+    s: AccountStore,
+    visit: (codec.Key, codec.StoredAccount) -> () fails E,
+) needs { std.sys.Fs } fails { AccountsError, E } {
+    for_each_live_account_inner(s.dir, s.shards.view_of(), s.log_index, s.layer_front, visit)?
+}
+
+/// Full-store verification scan across all 1,024 Base shards + live Change Log overrides,
+/// skipping closed tombstones and computing the exact SIMD-0215 `hash.LtHash`.
+pub fn AccountStore.verify_full_lthash(
+    s: AccountStore,
+) -> hash.LtHash needs { std.sys.Fs } fails { AccountsError } {
+    let acc_hash: hash.LtHash = hash.LtHash.identity()
+    s.for_each_live_account { key, acc =>
+        acc_hash.add_account(
+            key.bytes,
+            acc.owner.bytes,
+            acc.lamports,
+            acc.executable,
+            acc.data.view_of(),
+        )
+    }?
+    acc_hash
+}
+
+/// Streams one shard's existing Base pages + its sorted Change Log entries directly through
+/// `BaseShardStreamWriter` (< 1 MiB RAM even for 250 MB mainnet shards), commits `StoreDescriptor`
+/// atomically, removes those keys from `log_index` & `log_prefix_index`, and retires the old shard
+/// file safely via `evloop.EpochReclaimer`.
+pub fn AccountStore.compact_shard(
+    mut s: AccountStore,
+    shard: u64,
+) needs { std.sys.Fs } fails { AccountsError } {
+    if shard >= BASE_SHARDS {
+        fail AccountsError.Corrupt { msg: "compact_shard: shard out of range 0..1023" }
+    }
+
+    // Collect all log_index entries belonging to `shard`.
+    let log_keys: [codec.Key] = s.log_index.keys_view()
+    let log_locs: [LogLoc] = s.log_index.values_view()
+    let shard_logs: Vec<(codec.Key, LogLoc)> = Vec.new<(codec.Key, LogLoc)>()
+    let i: u64 = 0u64
+    while i < log_keys.len() {
+        let k: codec.Key = log_keys[i]
+        if key_shard(k) == shard {
+            shard_logs.push((k, log_locs[i]))
+        }
+        i += 1u64
+    }
+    if shard_logs.len() == 0u64 {
+        return
+    }
+
+    // Sort log entries for this shard by 32-byte key for a single-pass streaming 2-way merge.
+    shard_logs.sort_by { a, b => compare_keys(a.0, b.0) }
+
+    let next_gen: u64 = s.shard_gens[shard] + 1u64
+    let writer: BaseShardStreamWriter = BaseShardStreamWriter.create(
+        s.dir,
+        shard,
+        next_gen,
+        s.exact_slot,
+        s.active_log_segment,
+        s.active_log_offset,
+    )?
+
+    let li: u64 = 0u64
+    let ln: u64 = shard_logs.len()
+    let merge_err: Option<AccountsError> = try {
+        if s.shards[shard] is .Some(old_meta) {
+            base_shard_for_each_owned(s.dir, old_meta) { bk, move bacc =>
+                // Emit any sorted log entries strictly before `bk`.
+                while li < ln && (compare_keys(shard_logs[li].0, bk) is std.Ordering.Less) {
+                    let lk: codec.Key = shard_logs[li].0
+                    let loc: LogLoc = shard_logs[li].1
+                    if !loc.closed {
+                        if read_log_record_at(s.dir, loc)? is .Some(lacc) {
+                            if lacc.lamports > 0u64 {
+                                writer.push_row(lk, move lacc)?
+                            }
+                        }
+                    }
+                    li += 1u64
+                }
+                if li < ln && shard_logs[li].0 == bk {
+                    // Change Log entry overrides Base row (live update or closed tombstone).
+                    let lk: codec.Key = shard_logs[li].0
+                    let loc: LogLoc = shard_logs[li].1
+                    if !loc.closed {
+                        if read_log_record_at(s.dir, loc)? is .Some(lacc) {
+                            if lacc.lamports > 0u64 {
+                                writer.push_row(lk, move lacc)?
+                            }
+                        }
+                    }
+                    li += 1u64
+                } else if bacc.lamports > 0u64 {
+                    writer.push_row(bk, move bacc)?
+                }
+            }?
+        }
+
+        // Drain any remaining log entries strictly after the last Base row.
+        while li < ln {
+            let lk: codec.Key = shard_logs[li].0
+            let loc: LogLoc = shard_logs[li].1
+            if !loc.closed {
+                if read_log_record_at(s.dir, loc)? is .Some(lacc) {
+                    if lacc.lamports > 0u64 {
+                        writer.push_row(lk, move lacc)?
+                    }
+                }
+            }
+            li += 1u64
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+
+    if merge_err is .Some(err) {
+        writer.abort()
+        fail err
+    }
+
+    // Pass `write_empty_marker = true` so even an emptied shard persists its watermark across restarts.
+    let new_meta_opt: Option<BaseShardMeta> = writer.finish(true)?
+
+    // Build updated descriptor replacing only shard `shard`'s checksum entry.
+    let desc_files: Vec<safe.FileChecksumEntry> = Vec.new<safe.FileChecksumEntry>()
+    let sh_i: u64 = 0u64
+    while sh_i < BASE_SHARDS {
+        if sh_i == shard {
+            if new_meta_opt is .Some(nm) {
+                desc_files.push(clone_checksum_entry(nm.checksum))
+            }
+        } else {
+            if s.shards[sh_i] is .Some(existing) {
+                desc_files.push(clone_checksum_entry(existing.checksum))
+            }
+        }
+        sh_i += 1u64
+    }
+    let seg_ids: Vec<u64> = s.sealed_log_files.keys()
+    seg_ids.sort_u64()
+    let s_i: u64 = 0u64
+    while s_i < seg_ids.len() {
+        if s.sealed_log_files.get_view(seg_ids[s_i]) is .Some(entry) {
+            desc_files.push(clone_checksum_entry(entry))
+        }
+        s_i += 1u64
+    }
+
+    let desc: safe.StoreDescriptor = make_descriptor(
+        s.exact_slot,
+        s.base_slot,
+        s.active_log_segment,
+        s.active_log_offset,
+        s.lthash,
+        move desc_files,
+    )
+    let desc_err: Option<AccountsError> = try {
+        safe.save_descriptor(s.dir, DESCRIPTOR_FILE, desc)?
+        .None
+    } catch {
+        e => .Some(safe_to_accounts_error("compact_shard save_descriptor", e)),
+    }
+    if desc_err is .Some(err) {
+        if new_meta_opt is .Some(nm) {
+            let _rm: bool = remove_quiet(std.path.join(s.dir, nm.file_name))
+        }
+        fail err
+    }
+
+    // Swap in new shard metadata, retire old shard file, and drop compacted keys from log indexes.
+    let old_path_opt: Option<str> = match s.shards[shard] {
+        .Some(old_meta) => .Some(std.path.join(s.dir, old_meta.file_name)),
+        .None => .None,
+    }
+    s.shards[shard] = move new_meta_opt
+    s.shard_gens[shard] = next_gen
+    note_shard_changed(mut s, shard)
+
+    let r_i: u64 = 0u64
+    while r_i < shard_logs.len() {
+        let rk: codec.Key = shard_logs[r_i].0
+        index_remove_log_key(mut s.log_index, mut s.log_segments, rk)
+        prefix_index_remove(mut s.log_prefix_index, rk)
+        note_log_key_changed(mut s, rk)
+        r_i += 1u64
+    }
+    forget_old_log_changes(mut s, LOG_CHANGES_KEPT)
+
+    if old_path_opt is .Some(old_path) {
+        s.reclaimer.retire(old_path)
+        let _reclaimed: u64 = s.reclaim_retired_files()
+    }
+}
+
+/// Reclaims sparse/dead Change Log segments using the default 50% live-byte threshold.
+/// Returns the number of log segments retired.
+pub fn AccountStore.gc_log_segments(mut s: AccountStore) -> u64 needs { std.sys.Fs } fails { AccountsError } {
+    s.gc_log_segments_with_threshold(DEFAULT_GC_LIVE_RATIO_PCT)?
+}
+
+/// Re-appends sparse live rows from sealed Change Log segments whose `live_bytes / total_bytes`
+/// is at or below `live_ratio_pct` (0..100), rotates an empty active segment if all its rows are dead,
+/// commits `StoreDescriptor`, and retires old segment files safely via `evloop.EpochReclaimer`.
+pub fn AccountStore.gc_log_segments_with_threshold(
+    mut s: AccountStore,
+    live_ratio_pct: u64,
+) -> u64 needs { std.sys.Fs } fails { AccountsError } {
+    let pct: u64 = if live_ratio_pct > 100u64 { 100u64 } else { live_ratio_pct }
+    let sealed_ids: Vec<u64> = s.sealed_log_files.keys()
+    sealed_ids.sort_u64()
+    let retired_count: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < sealed_ids.len() {
+        let seg: u64 = sealed_ids[idx]
+        let eligible: bool = match s.log_segments.get_cloned(seg) {
+            .Some(st) => {
+                st.live_bytes == 0u64
+                    || (st.total_bytes > 0u64 && st.live_bytes * 100u64 <= st.total_bytes * pct)
+            },
+            .None => true,
+        }
+        if eligible {
+            // Find all live keys still residing in `seg`.
+            let all_keys: [codec.Key] = s.log_index.keys_view()
+            let all_locs: [LogLoc] = s.log_index.values_view()
+            let to_move: Vec<(codec.Key, LogLoc)> = Vec.new<(codec.Key, LogLoc)>()
+            let k_i: u64 = 0u64
+            while k_i < all_keys.len() {
+                if all_locs[k_i].segment == seg {
+                    to_move.push((all_keys[k_i], all_locs[k_i]))
+                }
+                k_i += 1u64
+            }
+
+            // Re-append surviving live rows verbatim into the active segment (rotating if needed).
+            let reappend_buf = std.bytes.Bytes.new()
+            let moved_entries: Vec<(codec.Key, u64, u32, bool, u64)> = Vec.with_capacity<(codec.Key, u64, u32, bool, u64)>(to_move.len())
+            let m_i: u64 = 0u64
+            while m_i < to_move.len() {
+                let mk: codec.Key = to_move[m_i].0
+                let mloc: LogLoc = to_move[m_i].1
+                let raw_rec: Vec<u8> = read_log_record_raw(s.dir, mloc)?
+                let rel_off: u64 = reappend_buf.len()
+                reappend_buf.push_bytes(raw_rec.view_of())
+                moved_entries.push((mk, rel_off, raw_rec.len().to_u32(), mloc.closed, mloc.slot))
+                m_i += 1u64
+            }
+
+            let target_seg: u64 = s.active_log_segment
+            let target_start_off: u64 = s.active_log_offset
+            let new_end_off: u64 = s.active_log_offset
+            let rotated: bool = false
+            let newly_sealed: Option<safe.FileChecksumEntry> = .None
+            let wrote_gc_log: bool = false
+            let gc_target_path: str = ""
+
+            if reappend_buf.len() > 0u64 {
+                if target_start_off > 0u64 && target_start_off + reappend_buf.len() > s.log_segment_cap {
+                    let sealed_active: safe.FileChecksumEntry =
+                        checksum_log_segment(s.dir, target_seg, target_start_off)?
+                    newly_sealed = .Some(move sealed_active)
+                    target_seg = target_seg + 1u64
+                    target_start_off = 0u64
+                    rotated = true
+                }
+                let target_path: str = std.path.join(s.dir, log_segment_filename(target_seg))
+                truncate_stale_log_tail_if_needed(target_path, target_start_off, "gc_log_segments")?
+                let written_end: u64 = try {
+                    safe.append_and_sync(target_path, reappend_buf.view_of())?
+                } catch {
+                    e => {
+                        let _rb = try {
+                            if rotated && target_start_off == 0u64 {
+                                std.sys.Fs.remove(target_path)?
+                            } else {
+                                safe.truncate_log_tail(target_path, target_start_off)?
+                            }
+                            true
+                        } catch {
+                            _ => false,
+                        }
+                        fail safe_to_accounts_error("gc_log_segments append_and_sync", e)
+                    },
+                }
+                wrote_gc_log = true
+                gc_target_path = target_path.clone()
+                if written_end != target_start_off + reappend_buf.len() {
+                    let _rb = try {
+                        if rotated && target_start_off == 0u64 {
+                            std.sys.Fs.remove(gc_target_path)?
+                        } else {
+                            safe.truncate_log_tail(gc_target_path, target_start_off)?
+                        }
+                        true
+                    } catch {
+                        _ => false,
+                    }
+                    fail AccountsError.Corrupt { msg: "gc_log_segments: unexpected log end offset" }
+                }
+                new_end_off = written_end
+            }
+
+            // Build updated StoreDescriptor excluding `seg` (and adding `newly_sealed` if rotated).
+            let desc_files: Vec<safe.FileChecksumEntry> = Vec.new<safe.FileChecksumEntry>()
+            let sh_i: u64 = 0u64
+            while sh_i < BASE_SHARDS {
+                if s.shards[sh_i] is .Some(meta) {
+                    desc_files.push(clone_checksum_entry(meta.checksum))
+                }
+                sh_i += 1u64
+            }
+            let cur_sealed_ids: Vec<u64> = s.sealed_log_files.keys()
+            cur_sealed_ids.sort_u64()
+            let cs_i: u64 = 0u64
+            while cs_i < cur_sealed_ids.len() {
+                let cseg: u64 = cur_sealed_ids[cs_i]
+                if cseg != seg {
+                    if s.sealed_log_files.get_view(cseg) is .Some(entry) {
+                        desc_files.push(clone_checksum_entry(entry))
+                    }
+                }
+                cs_i += 1u64
+            }
+            if newly_sealed is .Some(ns) {
+                desc_files.push(clone_checksum_entry(ns))
+            }
+
+            let desc: safe.StoreDescriptor = make_descriptor(
+                s.exact_slot,
+                s.base_slot,
+                target_seg,
+                new_end_off,
+                s.lthash,
+                move desc_files,
+            )
+            let gc_desc_err: Option<AccountsError> = try {
+                safe.save_descriptor(s.dir, DESCRIPTOR_FILE, desc)?
+                .None
+            } catch {
+                e => .Some(safe_to_accounts_error("gc_log_segments save_descriptor", e)),
+            }
+            if gc_desc_err is .Some(err) {
+                if wrote_gc_log {
+                    if rotated && target_start_off == 0u64 {
+                        let _rm_ok: bool = try {
+                            std.sys.Fs.remove(gc_target_path)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                    } else {
+                        let _trunc_ok: bool = try {
+                            safe.truncate_log_tail(gc_target_path, target_start_off)?
+                            true
+                        } catch {
+                            safe.SafeError.NotYet { .. } | safe.SafeError.Io { .. } | safe.SafeError.CorruptChecksum { .. }
+                                | safe.SafeError.TruncatedFile { .. } | safe.SafeError.DiskFull { .. } | safe.SafeError.BadMagic => false,
+                        }
+                    }
+                }
+                fail err
+            }
+
+            // Commit in-memory updates and retire old segment file via EpochReclaimer.
+            if rotated {
+                if newly_sealed is .Some(ns) {
+                    s.sealed_log_files.insert(s.active_log_segment, move ns)
+                }
+            }
+            s.active_log_segment = target_seg
+            s.active_log_offset = new_end_off
+
+            s.version += 1u64
+            let u_i: u64 = 0u64
+            while u_i < moved_entries.len() {
+                let (mk, rel_off, rec_len, closed, rec_slot): (codec.Key, u64, u32, bool, u64) = moved_entries[u_i]
+                let new_loc = LogLoc {
+                    segment: target_seg,
+                    offset: target_start_off + rel_off,
+                    len: rec_len,
+                    closed,
+                    slot: rec_slot,
+                }
+                index_insert_log_loc(mut s.log_index, mut s.log_segments, mk, new_loc, true)
+                note_log_key_changed(mut s, mk)
+                u_i += 1u64
+            }
+
+            let _rm_sealed = s.sealed_log_files.remove(seg)
+            let _rm_stats = s.log_segments.remove(seg)
+            s.reclaimer.retire(std.path.join(s.dir, log_segment_filename(seg)))
+            retired_count += 1u64
+        }
+        idx += 1u64
+    }
+
+    // If the active segment itself is now 100% dead (e.g. after compact_shard), rotate and retire it.
+    if s.active_log_offset > 0u64 {
+        let active_dead: bool = match s.log_segments.get_cloned(s.active_log_segment) {
+            .Some(st) => st.live_entries == 0u64,
+            .None => true,
+        }
+        if active_dead {
+            let old_active_seg: u64 = s.active_log_segment
+            let next_seg: u64 = old_active_seg + 1u64
+            let desc_files: Vec<safe.FileChecksumEntry> =
+                build_descriptor_files(s.shards.view_of(), s.sealed_log_files, .None)
+            let desc: safe.StoreDescriptor = make_descriptor(
+                s.exact_slot,
+                s.base_slot,
+                next_seg,
+                0u64,
+                s.lthash,
+                move desc_files,
+            )
+            try {
+                safe.save_descriptor(s.dir, DESCRIPTOR_FILE, desc)?
+            } catch {
+                e => fail safe_to_accounts_error("gc_log_segments rotate empty active", e),
+            }
+            s.active_log_segment = next_seg
+            s.active_log_offset = 0u64
+            let _rm = s.log_segments.remove(old_active_seg)
+            s.reclaimer.retire(std.path.join(s.dir, log_segment_filename(old_active_seg)))
+            retired_count += 1u64
+        }
+    }
+
+    let _reclaimed: u64 = s.reclaim_retired_files()
+    retired_count
+}
+
+pub fn key_shard(key: codec.Key) -> u64 {
+    ((key.bytes[0].to_u64() << 2) | (key.bytes[1].to_u64() >> 6)) & 1023
+}

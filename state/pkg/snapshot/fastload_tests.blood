@@ -1,0 +1,743 @@
+/// End-to-end tests for one-pass `fastload`, multi-AppendVec deduplication tie-breaks,
+/// tar+zstd (single & multi-frame), tar+bzip2 (real libbz2 interop), raw tar,
+/// SIMD-0215 `LtHash` verification & 1-bit tamper `HashMismatch` rejection,
+/// incremental layer extraction (live + closed tombstones + `status_cache`),
+/// early-exit status cache streaming, targeted doubt picking (`pick.rs`), and shard partitioning.
+namespace snapshot
+
+priv struct TestAcctSpec {
+    key: codec.Key
+    lamports: u64
+    owner: codec.Key
+    executable: bool
+    rent_epoch: u64
+    data: Vec<u8>
+}
+
+priv fn make_test_acct(tag: u8, id: u8, lamports: u64, owner: codec.Key, executable: bool, data: [u8]) -> TestAcctSpec {
+    let payload: Vec<u8> = Vec.with_capacity_u8(data.len())
+    payload.push_bytes(data)
+    TestAcctSpec {
+        key: test_key(tag, id),
+        lamports,
+        owner,
+        executable,
+        rent_epoch: std.u64.MAX,
+        data: move payload,
+    }
+}
+
+priv fn make_status_cache_bytes(slot: u64, blockhash: codec.Key, sig_ok: [u8; 20], sig_err: [u8; 20]) -> Vec<u8> {
+    // Agave bincode Vec<BankSlotDelta>:
+    //   delta_count = 1
+    //   delta[0]: slot(u64), is_root(bool=1), hash_count=1
+    //     hash[0]: blockhash(32B), status_index(u64=0), entry_count=2
+    //       entry[0]: sig_ok(20B), Result::Ok(u32=0)
+    //       entry[1]: sig_err(20B), Result::Err(u32=1), TransactionError::InstructionError(u32=8),
+    //                 ix_index(u8=0), InstructionError::Custom(u32=25), custom_code(u32=42)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u64_le(1)          // 1 slot delta
+    out.push_u64_le(slot)       // slot
+    out.push_byte(1u8)          // is_root = true
+    out.push_u64_le(1)          // 1 blockhash entry
+    out.push_bytes(blockhash.bytes)
+    out.push_u64_le(0)          // status_index
+    out.push_u64_le(2)          // 2 tx status entries
+    // Tx 0: Ok
+    out.push_bytes(sig_ok)
+    out.push_u32_le(0u32)
+    // Tx 1: Err(InstructionError(0, Custom(42)))
+    out.push_bytes(sig_err)
+    out.push_u32_le(1u32)       // Result::Err
+    out.push_u32_le(8u32)       // TransactionError::InstructionError
+    out.push_byte(0u8)          // instruction index 0
+    out.push_u32_le(25u32)      // InstructionError::Custom
+    out.push_u32_le(42u32)      // custom code 42
+    out.into_vec()
+}
+
+priv fn make_manifest_bytes(
+    slot: u64,
+    capitalization: u64,
+    lthash: Option<hash.LtHash>,
+    with_stakes: bool,
+) -> Vec<u8> {
+    let m = bank.BankManifest.empty()
+    m.slot = slot
+    m.parent_slot = if slot > 0 { slot - 1 } else { 0 }
+    m.epoch = slot / 432_000
+    m.block_height = slot
+    m.blockhash = test_key(0xbe, 1)
+    m.parent_bank_hash = test_key(0xbf, 2)
+    m.capitalization = capitalization
+    m.transaction_count = 12_345
+    m.lamports_per_signature = 5_000
+    m.accounts_lthash = match lthash {
+        .Some(lt) => .Some(hash.LtHash { limbs: lt.limbs })
+        .None => .None
+    }
+    if with_stakes {
+        let ep = if m.epoch < 100 { 100 } else { m.epoch }
+        m.epoch = ep
+        let v1 = bank.EpochVoteStake {
+            vote_pubkey: test_key(0xa1, 1),
+            node_pubkey: test_key(0xb1, 1),
+            stake: 50_000_000_000,
+            bls_pubkey: .None,
+        }
+        let votes: Vec<bank.EpochVoteStake> = []
+        votes.push(v1)
+        m.epoch_stakes.push((ep, move votes))
+    }
+    bank.encode_test_manifest(m)
+}
+
+priv fn compute_specs_lthash_and_cap(specs: [TestAcctSpec]) -> (hash.LtHash, u64) {
+    let lt = hash.LtHash.identity()
+    let cap: u64 = 0
+    for i in 0..specs.len() {
+        let a = specs[i]
+        if a.lamports > 0 {
+            cap = std.u64.wrapping_add(cap, a.lamports)
+            lt.add_account(a.key.bytes, a.owner.bytes, a.lamports, a.executable, a.data.view_of())
+        }
+    }
+    (lt, cap)
+}
+
+priv fn build_snapshot_tar(
+    slot: u64,
+    manifest_bytes: [u8],
+    status_cache_opt: Option<Vec<u8>>,
+    av_files: [(str, Vec<u8>)],
+) -> Vec<u8> {
+    let tar = std.bytes.Bytes.with_capacity(16_384)
+    pack.tar_write_entry(mut tar, "version", b"1.2.0\n")
+    pack.tar_write_entry(mut tar, "snapshots/$slot/$slot", manifest_bytes)
+    if status_cache_opt is .Some(sc) {
+        pack.tar_write_entry(mut tar, "snapshots/status_cache", sc.view_of())
+    }
+    for i in 0..av_files.len() {
+        pack.tar_write_entry(mut tar, av_files[i].0, av_files[i].1.view_of())
+    }
+    pack.tar_finish(mut tar)
+    tar.into_vec()
+}
+
+priv fn decode_hex_bytes(hex: str) -> Vec<u8> {
+    let n = hex.len()
+    let out: Vec<u8> = Vec.with_capacity_u8(n / 2)
+    let i: u64 = 0
+    while i + 1 < n {
+        let hi = hex_nibble(hex.byte(i))
+        let lo = hex_nibble(hex.byte(i + 1))
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+priv fn hex_nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return 10u8 + (c - 'a') }
+    if c >= 'A' && c <= 'F' { return 10u8 + (c - 'A') }
+    0u8
+}
+
+test "multi-AppendVec deduplication tie-breaks: label > write_version > file_seq > byte_offset, plus tombstones" {
+    let slot: u64 = 487_370_500
+    let k_label = test_key(0x01, 1) // tested across labels 100 vs 200 (lower label has higher wv AND appears later!)
+    let k_wv = test_key(0x02, 2)    // tested within label 200: wv=50 vs wv=10 appearing later in same file
+    let k_off = test_key(0x03, 3)   // tested within label 200 & same wv=7: offset 0 vs later offset in same file
+    let k_killed = test_key(0x04, 4) // live in label 100, closed (0 lamports) in label 200 -> MUST BE GONE!
+    let k_reborn = test_key(0x05, 5) // closed in label 100, live in label 200 -> MUST SURVIVE!
+
+    // File A: accounts/200.1 (placed FIRST in tar!)
+    let av_200 = std.bytes.Bytes.with_capacity(2048)
+    // k_label at label=200, wv=1 -> MUST beat label=100, wv=999 in File B!
+    av_200.push_bytes(encode_appendvec_record(1, k_label, 2_000, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"win-label").view_of())
+    // k_wv at label=200: wv=50 BEFORE wv=10 -> wv=50 MUST win!
+    av_200.push_bytes(encode_appendvec_record(50, k_wv, 5_000, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"win-wv50").view_of())
+    av_200.push_bytes(encode_appendvec_record(10, k_wv, 1_000, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"lose-wv10").view_of())
+    // k_off at label=200, same wv=7: earlier offset vs later offset -> later offset MUST win!
+    av_200.push_bytes(encode_appendvec_record(7, k_off, 111, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"lose-early").view_of())
+    av_200.push_bytes(encode_appendvec_record(7, k_off, 222, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"win-later").view_of())
+    // k_killed closed at label=200
+    av_200.push_bytes(encode_appendvec_record(1, k_killed, 0, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+    // k_reborn live at label=200
+    av_200.push_bytes(encode_appendvec_record(1, k_reborn, 9_000, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"reborn").view_of())
+    // trailing zero capacity
+    let pad: Vec<u8> = Vec.filled<u8>(512, 0u8)
+    av_200.push_bytes(pad.view_of())
+
+    // File B: accounts/100.9 (placed SECOND in tar, lower label=100, higher write_version=999!)
+    let av_100 = std.bytes.Bytes.with_capacity(1024)
+    av_100.push_bytes(encode_appendvec_record(999, k_label, 999_999, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"lose-label100").view_of())
+    av_100.push_bytes(encode_appendvec_record(999, k_killed, 777_777, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"old-live").view_of())
+    av_100.push_bytes(encode_appendvec_record(999, k_reborn, 0, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+
+    // Expected winning live accounts: k_label(2000), k_wv(5000), k_off(222), k_reborn(9000).
+    let expected_specs: Vec<TestAcctSpec> = []
+    expected_specs.push(TestAcctSpec { key: k_label, lamports: 2_000, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: std.bytes.of_str("win-label") })
+    expected_specs.push(TestAcctSpec { key: k_wv, lamports: 5_000, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: std.bytes.of_str("win-wv50") })
+    expected_specs.push(TestAcctSpec { key: k_off, lamports: 222, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: std.bytes.of_str("win-later") })
+    expected_specs.push(TestAcctSpec { key: k_reborn, lamports: 9_000, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: std.bytes.of_str("reborn") })
+    let (expected_lt, expected_cap) = compute_specs_lthash_and_cap(expected_specs.view_of())
+
+    let manifest_bytes = make_manifest_bytes(slot, expected_cap, .Some(hash.LtHash { limbs: expected_lt.limbs }), false)
+    let av_files: Vec<(str, Vec<u8>)> = []
+    av_files.push(("accounts/200.1", av_200.into_vec()))
+    av_files.push(("accounts/100.9", av_100.into_vec()))
+    let raw_tar = build_snapshot_tar(slot, manifest_bytes.view_of(), .None, av_files.view_of())
+    let zstd_archive = pack.zstd_compress(raw_tar.view_of(), 1)?
+
+    let extracted = extract_snapshot_full(zstd_archive.view_of())?
+    assert extracted.version == .Some("1.2.0")
+    assert extracted.total_records_parsed == 10
+    assert extracted.tombstones_dropped == 1 // k_killed dropped after dedup!
+    assert extracted.appendvec_files == 2
+    assert extracted.accounts.len() == 4
+    assert extracted.lthash == expected_lt
+
+    // Accounts are sorted ascending by 32-byte key: k_label (0x01), k_wv (0x02), k_off (0x03), k_reborn (0x05).
+    assert extracted.accounts[0].0 == k_label && extracted.accounts[0].1.lamports == 2_000 && std.bytes.eq(extracted.accounts[0].1.data.view_of(), b"win-label")
+    assert extracted.accounts[1].0 == k_wv && extracted.accounts[1].1.lamports == 5_000 && std.bytes.eq(extracted.accounts[1].1.data.view_of(), b"win-wv50")
+    assert extracted.accounts[2].0 == k_off && extracted.accounts[2].1.lamports == 222 && std.bytes.eq(extracted.accounts[2].1.data.view_of(), b"win-later")
+    assert extracted.accounts[3].0 == k_reborn && extracted.accounts[3].1.lamports == 9_000 && std.bytes.eq(extracted.accounts[3].1.data.view_of(), b"reborn")
+
+    // Verify filename hash matches computed LtHash + manifest!
+    let fname_str = "snapshot-$slot-${expected_lt.name()}.tar.zst"
+    let .Some(parsed_fname) = parse_snapshot_filename(fname_str) else { assert false; return }
+    verify_snapshot_hash(parsed_fname, extracted.manifest, extracted.lthash)?
+}
+
+test "full tar+zstd (single & multi-frame) and raw tar extraction, shard partitioning, and 1-bit tamper rejection" {
+    let slot: u64 = 487_400_100
+    let specs: Vec<TestAcctSpec> = []
+    // Spread accounts across diverse top-10-bit shards (0..1024)
+    specs.push(make_test_acct(0x00, 0x10, 1_500_000, codec.SYSTEM_PROGRAM_ID, false, b"shard-zero"))
+    specs.push(make_test_acct(0x40, 0x20, 2_039_280, codec.SPL_TOKEN_PROGRAM_ID, false, b"token-payload-data"))
+    specs.push(make_test_acct(0x80, 0x30, 9_999_999, codec.BPF_LOADER_UPGRADEABLE, true, b"bpf-program-elf"))
+    specs.push(make_test_acct(0x80, 0x31, 4_444_444, codec.SYSTEM_PROGRAM_ID, false, b"same-shard-second-key"))
+    specs.push(make_test_acct(0xff, 0xf0, 500_000_000, codec.STAKE_PROGRAM_ID, false, b"high-shard-stake"))
+
+    let (expected_lt, expected_cap) = compute_specs_lthash_and_cap(specs.view_of())
+    let manifest_bytes = make_manifest_bytes(slot, expected_cap, .Some(hash.LtHash { limbs: expected_lt.limbs }), true)
+
+    let av0 = std.bytes.Bytes.with_capacity(2048)
+    let av1 = std.bytes.Bytes.with_capacity(2048)
+    for i in 0..specs.len() {
+        let a = specs[i]
+        let rec = encode_appendvec_record(i + 1, a.key, a.lamports, 0, a.owner, a.executable, [0u8; 32], a.data.view_of())
+        if i < 3 { av0.push_bytes(rec.view_of()) } else { av1.push_bytes(rec.view_of()) }
+    }
+    let av_files: Vec<(str, Vec<u8>)> = []
+    av_files.push(("accounts/487400090.0", av0.into_vec()))
+    av_files.push(("accounts/487400100.1", av1.into_vec()))
+
+    let raw_tar = build_snapshot_tar(slot, manifest_bytes.view_of(), .None, av_files.view_of())
+
+    // 1. Single-frame zstd
+    let zst_single = pack.zstd_compress(raw_tar.view_of(), 1)?
+    assert detect_archive_compression(zst_single.view_of())? == ArchiveCompression.Zstd
+    let (accts1, man1, lt1) = extract_full_snapshot_accounts(zst_single.view_of())?
+    assert accts1.len() == 5
+    assert man1.slot == slot && man1.capitalization == expected_cap && man1.epoch_stakes.len() == 1
+    assert lt1 == expected_lt
+
+    // 2. Multi-frame zstd (concatenated 2 frames, as validators produce!)
+    let mid = raw_tar.len() / 2
+    let f1 = pack.zstd_compress(raw_tar.view_of()[0..mid], 1)?
+    let f2 = pack.zstd_compress(raw_tar.view_of()[mid..], 1)?
+    let zst_multi = std.bytes.Bytes.with_capacity(f1.len() + f2.len())
+    zst_multi.push_bytes(f1.view_of())
+    zst_multi.push_bytes(f2.view_of())
+    let zst_multi_vec = zst_multi.into_vec()
+    let (accts2, man2, lt2) = extract_full_snapshot_accounts(zst_multi_vec.view_of())?
+    assert accts2.len() == 5 && man2.slot == slot && lt2 == expected_lt
+
+    // 3. Raw uncompressed tar
+    assert detect_archive_compression(raw_tar.view_of())? == ArchiveCompression.RawTar
+    let (accts3, _, lt3) = extract_full_snapshot_accounts(raw_tar.view_of())?
+    assert accts3.len() == 5 && lt3 == expected_lt
+
+    // 4. Verify 1,024-shard partitioning places every key in accounts.key_shard(k) sorted ascending
+    let shards = partition_accounts_by_shard(move accts1)
+    assert shards.len() == accounts.BASE_SHARDS
+    let total_in_shards: u64 = 0
+    for si in 0..shards.len() {
+        assert shards[si].0 == si
+        let rows = shards[si].1.view_of()
+        for ri in 0..rows.len() {
+            assert accounts.key_shard(rows[ri].0) == si
+            if ri > 0 {
+                assert cmp_key_asc(rows[ri - 1].0, rows[ri].0) == Ordering.Less
+            }
+            total_in_shards += 1
+        }
+    }
+    assert total_in_shards == 5
+
+    // 5. 1-BIT TAMPER ON ACCOUNT DATA -> MUST FAIL WITH SnapshotError.HashMismatch!
+    let tampered_specs: Vec<TestAcctSpec> = []
+    for i in 0..specs.len() {
+        let a = specs[i]
+        let d = a.data.clone()
+        if i == 2 {
+            d[0] = d[0] ^ 0x01u8 // single-bit flip in account payload!
+        }
+        tampered_specs.push(TestAcctSpec {
+            key: a.key, lamports: a.lamports, owner: a.owner,
+            executable: a.executable, rent_epoch: a.rent_epoch, data: move d,
+        })
+    }
+    let av_tamp = std.bytes.Bytes.with_capacity(4096)
+    for i in 0..tampered_specs.len() {
+        let a = tampered_specs[i]
+        av_tamp.push_bytes(encode_appendvec_record(i + 1, a.key, a.lamports, 0, a.owner, a.executable, [0u8; 32], a.data.view_of()).view_of())
+    }
+    let tamp_files: Vec<(str, Vec<u8>)> = []
+    tamp_files.push(("accounts/487400100.0", av_tamp.into_vec()))
+    // Keep original manifest (whose LtHash commits to the untampered account!)
+    let tamp_tar = build_snapshot_tar(slot, manifest_bytes.view_of(), .None, tamp_files.view_of())
+    let tamp_zst = pack.zstd_compress(tamp_tar.view_of(), 1)?
+
+    let tamp_res = try extract_full_snapshot_accounts(tamp_zst.view_of())
+    assert tamp_res is .Err(.HashMismatch { .. })
+    if tamp_res is .Err(.HashMismatch { expected, actual }) {
+        assert std.bytes.eq(expected, expected_lt.checksum())
+        assert !std.bytes.eq(actual, expected)
+    }
+
+    // 6. Forged filename hash & forged filename slot rejected by verify_snapshot_hash!
+    let bad_hash_name = parse_snapshot_filename("snapshot-$slot-${codec.key_to_base58(test_key(0x99, 9))}.tar.zst") ?? SnapshotFileName { is_incremental: false, base_slot: .None, slot, hash_str: "", compression: "zst" }
+    assert (try verify_snapshot_hash(bad_hash_name, man1, lt1)) is .Err(.HashMismatch { .. })
+
+    let bad_slot_name = parse_snapshot_filename("snapshot-999999999-${expected_lt.name()}.tar.zst") ?? SnapshotFileName { is_incremental: false, base_slot: .None, slot: 999_999_999, hash_str: "", compression: "zst" }
+    assert (try verify_snapshot_hash(bad_slot_name, man1, lt1)) is .Err(.CorruptArchive { .. })
+
+    // 7. Truncated zstd, truncated tar (missing 1024B zero EOF), and corrupt AppendVec rejected!
+    assert (try extract_full_snapshot_accounts(zst_single.view_of()[0..(zst_single.len() - 8)])) is .Err(.CorruptArchive { .. })
+    let no_eof_tar = raw_tar.view_of()[0..(raw_tar.len() - 1024)]
+    let no_eof_zst = pack.zstd_compress(no_eof_tar, 1)?
+    assert (try extract_full_snapshot_accounts(no_eof_zst.view_of())) is .Err(.CorruptArchive { .. })
+
+    let bad_av_bytes = encode_appendvec_record(1, test_key(1, 1), 100, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"ok")
+    let corrupt_hdr: Vec<u8> = Vec.filled<u8>(STORE_META_OVERHEAD, 0u8)
+    corrupt_hdr[16] = 0x55u8
+    corrupt_hdr[96] = 2u8 // illegal executable=2
+    bad_av_bytes.push_bytes(corrupt_hdr.view_of())
+    let bad_av_files: Vec<(str, Vec<u8>)> = []
+    bad_av_files.push(("accounts/487400100.0", move bad_av_bytes))
+    let bad_av_tar = build_snapshot_tar(slot, manifest_bytes.view_of(), .None, bad_av_files.view_of())
+    let bad_av_zst = pack.zstd_compress(bad_av_tar.view_of(), 1)?
+    assert (try extract_full_snapshot_accounts(bad_av_zst.view_of())) is .Err(.BadAppendVec { .. })
+
+    // 8. load_full_snapshot_bytes rejects tampered archive BEFORE touching store/index!
+    provide { std.sys.Host } {
+        let dummy_store = accounts.AccountStore.empty("/nonexistent")
+        let dummy_idx = index.IndexStore.empty("/nonexistent")
+        let load_tamp = try load_full_snapshot_bytes(tamp_zst.view_of(), mut dummy_store, mut dummy_idx)
+        assert load_tamp is .Err(.HashMismatch { .. })
+    }
+}
+
+test "incremental layer extraction preserves live updates, closed tombstones, status_cache, and homomorphic LtHash" {
+    let base_slot: u64 = 487_500_000
+    let layer_slot: u64 = 487_500_300
+
+    let k1 = test_key(0x11, 1) // updated account
+    let k2 = test_key(0x22, 2) // closed account (lamports -> 0 tombstone!)
+    let k3 = test_key(0x33, 3) // unchanged account (not in incremental archive)
+    let k4 = test_key(0x44, 4) // newly created account
+
+    // Compute base state LtHash (k1=1000, k2=2000, k3=3000)
+    let base_lt = hash.LtHash.identity()
+    base_lt.add_account(k1.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_000, false, b"old-k1")
+    base_lt.add_account(k2.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 2_000, false, b"closing-k2")
+    base_lt.add_account(k3.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 3_000, false, b"steady-k3")
+
+    // Compute post-layer full bank LtHash: sum(base) - old(k1,k2) + new(k1,k4)
+    let post_lt = hash.LtHash { limbs: base_lt.limbs }
+    post_lt.sub_account(k1.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_000, false, b"old-k1")
+    post_lt.sub_account(k2.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 2_000, false, b"closing-k2")
+    post_lt.add_account(k1.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_500, false, b"new-k1")
+    post_lt.add_account(k4.bytes, codec.SPL_TOKEN_PROGRAM_ID.bytes, 2_039_280, false, b"created-k4")
+
+    let post_cap: u64 = 1_500 + 3_000 + 2_039_280
+    let manifest_bytes = make_manifest_bytes(layer_slot, post_cap, .Some(hash.LtHash { limbs: post_lt.limbs }), false)
+
+    let bh = test_key(0xcc, 9)
+    let sig_ok: [u8; 20] = [0x11u8; 20]
+    let sig_err: [u8; 20] = [0x22u8; 20]
+    let sc_bytes = make_status_cache_bytes(layer_slot, bh, sig_ok, sig_err)
+
+    // Build incremental AppendVecs with an older k1 overwritten by newer k1 + closed k2 + new k4
+    let av_old = encode_appendvec_record(1, k1, 1_200, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"mid-k1")
+    let av_new = std.bytes.Bytes.with_capacity(2048)
+    av_new.push_bytes(encode_appendvec_record(2, k1, 1_500, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"new-k1").view_of())
+    av_new.push_bytes(encode_appendvec_record(3, k2, 0, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+    av_new.push_bytes(encode_appendvec_record(4, k4, 2_039_280, 0, codec.SPL_TOKEN_PROGRAM_ID, false, [0u8; 32], b"created-k4").view_of())
+
+    let av_files: Vec<(str, Vec<u8>)> = []
+    av_files.push(("accounts/487500100.1", move av_old))
+    av_files.push(("accounts/487500300.2", av_new.into_vec()))
+
+    let raw_tar = build_snapshot_tar(layer_slot, manifest_bytes.view_of(), .Some(move sc_bytes), av_files.view_of())
+    let zst_layer = pack.zstd_compress(raw_tar.view_of(), 1)?
+
+    // 1. load_incremental_layer_bytes public API
+    let (batch, manifest) = load_incremental_layer_bytes(zst_layer.view_of(), base_slot)?
+    assert batch.base_slot == base_slot
+    assert batch.slot == layer_slot
+    assert manifest.slot == layer_slot
+    assert batch.expected_lthash == .Some(hash.LtHash { limbs: post_lt.limbs })
+    assert batch.changes.len() == 3
+
+    // Sorted by key: k1 (live), k2 (closed .None!), k4 (live)
+    assert batch.changes[0].key == k1
+    let .Some(c0) = batch.changes[0].account else { assert false; return }
+    assert c0.lamports == 1_500 && std.bytes.eq(c0.data.view_of(), b"new-k1")
+
+    assert batch.changes[1].key == k2
+    assert batch.changes[1].account.is_none() // closed tombstone preserved!
+
+    assert batch.changes[2].key == k4
+    let .Some(c2) = batch.changes[2].account else { assert false; return }
+    assert c2.lamports == 2_039_280 && c2.owner == codec.SPL_TOKEN_PROGRAM_ID
+
+    // 2. Verify incremental filename verification (good + forged)
+    let .Some(inc_name) = parse_snapshot_filename("incremental-snapshot-$base_slot-$layer_slot-${post_lt.name()}.tar.zst") else { assert false; return }
+    verify_incremental_snapshot_hash(inc_name, manifest)?
+
+    let .Some(bad_inc) = parse_snapshot_filename("incremental-snapshot-$base_slot-$layer_slot-${codec.key_to_base58(test_key(0xfa, 1))}.tar.zst") else { assert false; return }
+    assert (try verify_incremental_snapshot_hash(bad_inc, manifest)) is .Err(.HashMismatch { .. })
+
+    // 3. Reject stale base_slot >= manifest.slot!
+    assert (try load_incremental_layer_bytes(zst_layer.view_of(), layer_slot)) is .Err(.CorruptArchive { .. })
+    assert (try load_incremental_layer_bytes(zst_layer.view_of(), layer_slot + 1)) is .Err(.CorruptArchive { .. })
+
+    // 4. Verify status_cache extracted both via extract_incremental_layer_full AND early-exit extract_status_cache_bytes!
+    let full_layer = extract_incremental_layer_full(zst_layer.view_of(), base_slot)?
+    assert full_layer.closed_count == 1
+    assert full_layer.status_cache.len() == 2
+    assert full_layer.status_cache[0].slot == layer_slot && full_layer.status_cache[0].err_json.is_none()
+    assert full_layer.status_cache[1].slot == layer_slot && full_layer.status_cache[1].err_json == .Some("{\"InstructionError\":[0,{\"Custom\":42}]}")
+
+    // Simulate early-exit streaming on a multi-frame archive truncated BEFORE accounts finish!
+    let big_tar = std.bytes.Bytes.with_capacity(200_000)
+    pack.tar_write_entry(mut big_tar, "version", b"1.2.0\n")
+    pack.tar_write_entry(mut big_tar, "snapshots/$layer_slot/$layer_slot", manifest_bytes.view_of())
+    let sc2 = make_status_cache_bytes(layer_slot, bh, sig_ok, sig_err)
+    pack.tar_write_entry(mut big_tar, "snapshots/status_cache", sc2.view_of())
+    let head_len = big_tar.len()
+    let big_av: Vec<u8> = Vec.filled<u8>(65_536, 0xabu8) // incompressible filler after status_cache
+    pack.tar_write_entry(mut big_tar, "accounts/487500300.0", big_av.view_of())
+    pack.tar_finish(mut big_tar)
+    let big_tar_vec = big_tar.into_vec()
+    let frame_head = pack.zstd_compress(big_tar_vec.view_of()[0..head_len], 1)?
+    let frame_tail = pack.zstd_compress(big_tar_vec.view_of()[head_len..], 1)?
+    // Drop the second frame entirely (simulating HTTP abort right after status_cache)!
+    let truncated_after_sc = std.bytes.Bytes.with_capacity(frame_head.len() + 10)
+    truncated_after_sc.push_bytes(frame_head.view_of())
+    truncated_after_sc.push_bytes(frame_tail.view_of()[0..10])
+    let sc_early = extract_status_cache_bytes(truncated_after_sc.into_vec().view_of())?
+    assert sc_early.len() == 2
+    assert sc_early[0].err_json.is_none()
+    assert sc_early[1].err_json == .Some("{\"InstructionError\":[0,{\"Custom\":42}]}")
+}
+
+test "pick_accounts_from_snapshot settles doubts across out-of-order AppendVecs and catches missing accounts" {
+    let slot: u64 = 500
+    let k1 = test_key(1, 1)
+    let k2 = test_key(2, 2)
+    let k3 = test_key(3, 3) // closed in snapshot
+    let k4 = test_key(4, 4) // absent from snapshot -> closed!
+    let k9 = test_key(9, 9) // not wanted
+
+    let av_470 = std.bytes.Bytes.with_capacity(512)
+    av_470.push_bytes(encode_appendvec_record(1, k1, 47, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"old").view_of())
+    av_470.push_bytes(encode_appendvec_record(1, k2, 60, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"keep").view_of())
+
+    let av_490 = std.bytes.Bytes.with_capacity(512)
+    av_490.push_bytes(encode_appendvec_record(1, k1, 49, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"new").view_of())
+    av_490.push_bytes(encode_appendvec_record(1, k3, 0, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+
+    let av_480 = std.bytes.Bytes.with_capacity(512)
+    av_480.push_bytes(encode_appendvec_record(1, k1, 48, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"mid").view_of())
+    av_480.push_bytes(encode_appendvec_record(1, k9, 90, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"ignore").view_of())
+
+    // Deduplicated live total lamports = 49 + 60 + 90 = 199, with exact SIMD-0215 LtHash
+    let pick_lt = hash.LtHash.identity()
+    pick_lt.add_account(k1.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 49, false, b"new")
+    pick_lt.add_account(k2.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 60, false, b"keep")
+    pick_lt.add_account(k9.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 90, false, b"ignore")
+    let manifest_ok = make_manifest_bytes(slot, 199, .Some(hash.LtHash { limbs: pick_lt.limbs }), false)
+    let files: Vec<(str, Vec<u8>)> = []
+    files.push(("accounts/470.1", av_470.into_vec()))
+    files.push(("accounts/490.2", av_490.into_vec()))
+    files.push(("accounts/480.3", av_480.into_vec()))
+    let tar_ok = build_snapshot_tar(slot, manifest_ok.view_of(), .None, files.view_of())
+    let zst_ok = pack.zstd_compress(tar_ok.view_of(), 1)?
+
+    let wanted: Vec<codec.Key> = []
+    wanted.push(k1)
+    wanted.push(k2)
+    wanted.push(k3)
+    wanted.push(k4)
+
+    let picked = pick_accounts_from_snapshot(zst_ok.view_of(), slot, wanted.view_of())?
+    assert picked.len() == 4
+    let .Some(p1) = picked[0].account else { assert false; return }
+    assert picked[0].key == k1 && p1.lamports == 49 && std.bytes.eq(p1.data.view_of(), b"new")
+    let .Some(p2) = picked[1].account else { assert false; return }
+    assert picked[1].key == k2 && p2.lamports == 60
+    assert picked[2].key == k3 && picked[2].account.is_none()
+    assert picked[3].key == k4 && picked[3].account.is_none()
+
+    // Wrong slot rejected
+    assert (try pick_accounts_from_snapshot(zst_ok.view_of(), slot + 1, wanted.view_of())) is .Err(.CorruptArchive { .. })
+
+    // Stripped accounts_lthash == .None manifest rejected with HashMismatch!
+    let manifest_no_lt = make_manifest_bytes(slot, 199, .None, false)
+    let tar_no_lt = build_snapshot_tar(slot, manifest_no_lt.view_of(), .None, files.view_of())
+    let zst_no_lt = pack.zstd_compress(tar_no_lt.view_of(), 1)?
+    assert (try pick_accounts_from_snapshot(zst_no_lt.view_of(), slot, wanted.view_of())) is .Err(.HashMismatch { .. })
+
+    // Missing accounts (manifest capitalization 200 > 199) rejected!
+    let manifest_high = make_manifest_bytes(slot, 200, .Some(hash.LtHash { limbs: pick_lt.limbs }), false)
+    let tar_missing = build_snapshot_tar(slot, manifest_high.view_of(), .None, files.view_of())
+    let zst_missing = pack.zstd_compress(tar_missing.view_of(), 1)?
+    assert (try pick_accounts_from_snapshot(zst_missing.view_of(), slot, wanted.view_of())) is .Err(.CorruptArchive { .. })
+}
+
+priv fn build_bz2_reference_tars() -> (Vec<u8>, Vec<u8>, hash.LtHash) {
+    let slot: u64 = 777_000
+    let k1 = codec.SYSTEM_PROGRAM_ID
+    let k2 = test_key(0x42, 7)
+
+    let specs: Vec<TestAcctSpec> = []
+    specs.push(TestAcctSpec {
+        key: k1,
+        lamports: 1,
+        owner: codec.NATIVE_LOADER,
+        executable: true,
+        rent_epoch: std.u64.MAX,
+        data: std.bytes.of_str("system_program"),
+    })
+    specs.push(TestAcctSpec {
+        key: k2,
+        lamports: 5_000_000,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: std.bytes.of_str("bzip2-wallet-payload"),
+    })
+    let (lt, cap) = compute_specs_lthash_and_cap(specs.view_of())
+    let manifest_bytes = make_manifest_bytes(slot, cap, .Some(hash.LtHash { limbs: lt.limbs }), false)
+
+    let av_good = std.bytes.Bytes.with_capacity(1024)
+    av_good.push_bytes(encode_appendvec_record(1, k1, 1, 0, codec.NATIVE_LOADER, true, [0u8; 32], b"system_program").view_of())
+    av_good.push_bytes(encode_appendvec_record(2, k2, 5_000_000, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"bzip2-wallet-payload").view_of())
+    let good_files: Vec<(str, Vec<u8>)> = []
+    good_files.push(("accounts/777000.0", av_good.into_vec()))
+    let tar_good = build_snapshot_tar(slot, manifest_bytes.view_of(), .None, good_files.view_of())
+
+    // 1-bit tamper in k2's payload ('b' = 0x62 -> 'c' = 0x63) while keeping exact manifest!
+    let av_bad = std.bytes.Bytes.with_capacity(1024)
+    av_bad.push_bytes(encode_appendvec_record(1, k1, 1, 0, codec.NATIVE_LOADER, true, [0u8; 32], b"system_program").view_of())
+    av_bad.push_bytes(encode_appendvec_record(2, k2, 5_000_000, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"czip2-wallet-payload").view_of())
+    let bad_files: Vec<(str, Vec<u8>)> = []
+    bad_files.push(("accounts/777000.0", av_bad.into_vec()))
+    let tar_bad = build_snapshot_tar(slot, manifest_bytes.view_of(), .None, bad_files.view_of())
+
+    (move tar_good, move tar_bad, lt)
+}
+
+test "full tar+bzip2 (real libbz2) snapshot extraction verifies exact LtHash and rejects 1-bit tamper" {
+    let (_ref_good_tar, _ref_bad_tar, expected_lt) = build_bz2_reference_tars()
+    let slot: u64 = 777_000
+
+    // Real libbz2 (BZh9) compressed tar of the reference snapshot (SystemProgram + wallet + manifest with LtHash)
+    let bz2_good_hex: str = "425a6839314159265359cac7599700033cffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe0069f03ecef6f3ef755bdd37bbcfb5beeaacee745a3229a19346984d19a269e89b4990d3d20f43534c9a6260119a264f44d34c9936a3348c23693353d26134301a13432191b5191a64d3d4c26ca34d31323693d0021e936a60c4daa3d4f4d0d4da34d21ca7a13d0daa6d4f2407a87a27a8f50f46a7a86d4da47a9b5309ea7a989a7a83469e86a6d34d4323269a0d3d40d0f50f50f5320f283434f2323051b41a134cd35368d4f49a60351a7a8687a4c4034d3d4f503d20683a99a236286d264c349b4348cd46218d4da81a6d3443d13263234353268d3119a1334d099a4cd1a0689a69e9a623204c46993d1320335034c4d1e89ea3d0984189808d946464d3269a06504d3131300000002600004c00130009936800d00000000260001300000001300000d000000260004c83a34134d300989800d0d34c8261a0340134c264c980010c003411800d008190f4021b40d2698343401186a626004c0d4c1a27a4d346830000d224f5099a9313d34d47a81a610da4f50069a347a9994d0311a00d00064d3d468d01a06869a00d00d0d0069a06801a0686801a00d03d40c8034001a1a003845e130834439054a02f84647ad9ad664260c292c4e4a601b07c797514b7456ea1e0e1cd89d09905d1c72605fa4185019718464920000847980041698110017b5689018924ca108c09b3a2a772392a043ebc83813f207da9a24c459c85132b83fa5430698573061c73165280e2a13183a939c32978fb83a39a717631063c09048a8ee56752016c90ec6ee189a23e890795fb89c588e61882bf93e242055c64f51f122e1e5964535aeb3775c04bb66abda641b4fcaf999cdcd3fac2cbc6e8aaf565b1fa67d80f3e496a56244bc09c4d5bb731b3a877f163fdb067e7676c2e19a85cf441392b84e42d238d1d4e94b912313eac2834894aa55de5b069cb67586dbfe781f7a8dd8f56ce3f94d9d8d03689658c903f8d28c152028a2823f517de8ef96868ef5f5a1af403a724676500054d50618e70ae0e7f56422c4bd36f65e4b1a2143a5aeeb9ccb123b3abf9e78182cbb53bf53f784a8712810602e712a040ab74dbfe652c5666ed4a993c23d8cc37b1d57864ae016e9a63a584f676a7cf3fddfa6d865559df990cf303e42c5c7d11bbb9940ee5427d51c4ab90a8239db0c2f0bf030f9918c92e90660e4a8b5f3bc44142acdc463c08b122b350c7a3a51bfb0f0a948eb94a2b2b19f239ab957894021719d5b086850a818bf2b99db8f7d4bb99978e462cb71f0247f380235c05e62f85bc41eb85ec8204ebd4e1cc4980dd1c2e5f0d17c97033d699ebcaad6d9bfcb5a721c6518f4d9e31c318ab8a9956efd29afb032d1b5765a61587137235458fb5c7202479652c914118100a29a70fc4600120c408183d62225050c46222a61db5bed4a1ed927d430688b6f6e5a6776dd549b0720976907fe089fcd540c0420b0004b15de49dcd25f60550a12c79471260a44ce05ca0f457ea000bf01c40528f28f9ceb14b40388a12e74e9cd3fc08320f476b3e8f0205972cea541033c0fb2df8309634a3fa10f1f60673cbe1eb2a60e84f915822356de229eb7011c243112a0b50f32e5b56406effa179b2d92a297c633454176ca64dee4fd2301a0ee7552bc039823b2a06bdee6eb801c2542614ed8874d705dc2e0ea2ef8d4d3a94c3dd07449ce304e19a63da429ff7fa80527efcfd5307f34c857402a483806c33659f346592e31a9eb06be015095f5e4afb9ad9a93aa2646bd5c99f65c5a3498405527e330d4bbe3448bf5cd1c8b8c1ad4f04c2ab24e4e7c0b4becd627ec20d65083f31b1bc8502a157c4666e60c27adc0511c26e290a2ea3abf08e91e8714ea0a49b75666301ba3944dd71516f3564fedea41c3f902de7a67f5e118246d094d5f59357f43c09b73b6739918558294280b4cf53b97f2048a460674a11b174157f4c9b17455828a76a72fa9f58740bfd17ed5b59cd44e58fe31a1188df311298538c3142dec75b9d3221949fffd984514ec9002824f59aabe1c6dfc15875a25252b7e103ae8cfe56a9ca6a21028b80b7348bb4680b86d15d9ad2feeb2e8d943ae941d362f02deab558899d56122c93714d0c89547ba9bafaaae95959db85d4d31f8966387167028f67b59d8158a15b99a2b63f9166d0fd989064406d3006e162e9bc404bdcd59bdaef463921c7bd969af4f8a47b16c111faa392587b309b2f57069027e35a91c1169124fde3dde60151ad1b07b2b5a95dcfb415b37d7764a9b3f1694f517c1616177917657cad4ed0b0886e182a7bc0b32690f829388a233afe6000c3c10b3618f30c751c5ccd44ba7e9848d892ae9d4f7a5ca3839be3383377f441589a927d3af94796d59a600bee8c36b56ea3d63008ea5bb636af2c9ee5910924c51cabfa3a5c373959d5e5086a416ffbed90cba9b29aff44c15d413e6839356de80a5f537a5e06b69ef660aaedc64d9d627adee4546a8765e095de8666549731f5533b5cb90e28a62e52e8872d74b5484ec8dfeb6c3da0028c37411798f73d6b0e0d5aea8e72c3220076890189f78ec6aae7249155d305e4f22b6d8f698efafad7d5b748c7c42201d87932bc13ab62c1af2696fe887722e41d51a15592f425eea1b6de50c29952415e508d7361611693bf56d3e641835ca5edd062566ba6ce631109f4f45ce02a085e383b3885a3214500e168b0d84cdb6eb33504c3fe03a84ed6e02363c4575c86b1ff7817f0585e35caf0c719c8d548b86b951b3edce9765ba10736769d6e9dfb2c37525f0e38e040aa52dc79d2811f45beb90259ea82002246bcaece0ee5f444f5f9c1d27996acda90ea80044bcff75691f166c994a9ccb056840a0ec9a8e20e6a69318fe60cfaac2dd354e7debb969e6300792da673f02f4a26f050062f3e31b57c43e1d0e3d57b69c2a168d310d4aeee70ccc44047bb506fc140593ea85a286ec2ca4dc928965a5920202add14fa67ec3647c6517b3822f099d46bd810df63377c6abbcfe49324564fb10e16141d5ce02b709f6f110c5c8baf0e43c7316952c348186b9bf116fa2ae2d826d7ec36295ef645905c39466be2d6d95e584c31c81df0798a520e7a1acce09dc7098aa97ccd33765d65ecf7574bb93fe31e654e426561cbfb32271d8de2b5ed29217531d168c40e2bf73b22aa35a813035c51db4d1c5cf06866df42f9b4273d65164056987ef91a8a5eae4d490650e1842f0f28add68d5ac3ca6e4f58ef96bd7d531b076b28747b6f9ac889043bba4d34b26a3ee7e253a90cd528542916444f85933fcf6c96b95ee699c6007269d3192f790c5bc5de4d91131dadd468ece127942e9c8a44ceb5f26067229ed800975242db17261d146840f50644a3b046214b06a9f86ed1dfa278c4f1022711da11645c74cdaeba385079d5502354f4a8b08dc3ecaccb908dce787ba49dc58992ad60fcc44c41d3a9621fd1a4c1960523585401fceea0f9a3cf294c61f305621c55b72233e3e7041d569f29b21639d95dd51b9f3e8c0b78312574e0c1c468845a86d1f759920f2a56c525094ba922da528ac3ec4b0189ec1513583f59174163278ae5125be7facdd128c93ac2f332a6ab3dbd0a00557377d690ffbaf4e6c3b93c935b367b66841a4467041abea03e3b3f6224f396b51003636cd1927a386171bfd1331bc8675cdc15c82ad292da01003bf510be91c8f89c974275d4ecec32cee11391a87953939447a0b2da18da9c7aa1e07bf69d268e1046cc228f474f34211842a1ae0e3268be6c7a73da6db7b8a4cd3e76e257179d280152a6b9455eea163646db1ce9f8c7cc0831a19062c2c51ebcde422479bebb01df1f32ecf1024d1f9c4f0a006568e32665e233350fa605fad04d2ac28057d219a8bf020d37333a6f96886391829c94304c925124b01229c0737c1a584d190124f625e59d07863dc405324753badccc47dfd916bab2769ac42e497a94f8014051aa797c51a89a7e73687bd218f6ea15126df4f4059c0ca128acb0ebd49a63a3ba853e6d1a773a97fe2ee48a70a121958eb32e0"
+    let bz2_good = decode_hex_bytes(bz2_good_hex)
+    assert detect_archive_compression(bz2_good.view_of())? == ArchiveCompression.Bzip2
+
+    let (accts, man, lt) = extract_full_snapshot_accounts(bz2_good.view_of())?
+    assert man.slot == slot
+    assert man.capitalization == 5_000_001
+    assert accts.len() == 2
+    assert accts[0].0 == codec.SYSTEM_PROGRAM_ID && accts[0].1.lamports == 1 && accts[0].1.executable
+    assert accts[1].0 == test_key(0x42, 7) && accts[1].1.lamports == 5_000_000
+    assert std.bytes.eq(accts[1].1.data.view_of(), b"bzip2-wallet-payload")
+    assert lt == expected_lt
+
+    let .Some(fname) = parse_snapshot_filename("snapshot-$slot-${expected_lt.name()}.tar.bz2") else { assert false; return }
+    assert fname.compression == "bz2"
+    verify_snapshot_hash(fname, man, lt)?
+
+    // Real libbz2 (BZh9) compressed tar of the EXACT SAME snapshot with 1 single bit flipped in k2's data!
+    let bz2_bad_hex: str = "425a68393141592653597ebda0b400033cffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe0069f03ecef6f3ef755bc2f7bcfb57d5573b9f47ba32821b408c4d18269ea7a9b4984d3234f210c9a62604d31a04f44d3d0693ca34c8c2668131313464c26984d3263498991a64d34cd236a34d306a368d34982193d2626d34daa3d4c0d4f24f4d21ca7a693d4cdaa6d4f2407a87a9a7ea8f50c6a7a86d4f487a9b53d09ea7a989a7a834d306a3c903236a00d34d0d0f50fd50d320f28343d4f44f236851b432234f4d3536a6d4c9a69e88f51a7a86864c4034d3f54f4832003a023348cd264c3498348cd46218d4da4d1a6d3446d026034653268d311b21334d0984f4641a689a669a623404c46993130836903d4c4d1e89a3d0984d189808c46d4c4d32699065340984d3460130134cd0000000013d0d0003401a0d01a01304602686691a60980000000000000d000984641a6462698d00e8d11a3434c4609a0d3c44f4d4f21a09e93d0d2600466a3262600132600d20c098340981313d269a0d3d13350646d4cd0001a069309a6034d4d3ca69e534f5181300034893d4266a4c4f4d351ea06984313d401ea68d1ea665340c468034001934f51a340681a1a680340343d401a681a00681a1a00680340d03200d000686800e11784c20d10e415280be11fcf5b35acc84c1852589c94b36c1f1e5d452dd15ba8783873627426417471c9817e90614065c6119248000211e600105a6044005ed5a2406249328423026ce8a9dc8e4a810faf20e04fc81f6a689311672144c2e100950c1a615cb9871cc594a038a84be0ea4e70ca5e3ee0e8e69c5d8c418f024122a3b959d4805b243b1bb862688fa241e57ee26d62398620afe4f8908157193b47c48b8770b229ad7593bae0259b355ed320da7e57ccca6a66016165e374557ab2d8fd33eb3f3e496a56244b409c4cdbb731b38877f163fdb067e7676c33cc942e7a209c95c26e1691c68ea74a588e22a94c1c2f4247de2ffeb8144ae245f76b49e4a5ba6a4ce9cc1974575431195c0a98f0b6746447c68f3ca08ccc60ee67d5d0d2613d71d9cf05473ec6240013919505378e6c6fc0608f5b0d36f04fb3970813ac932467417c7ea92e91a05ff42eb3f00d9790a1c99f3988afcaad0e22f50b0be9186d2e0a6d4a4223c0ac7781f618f205016a9a5e2303eaee4f1a7cc1f3d8034f5f70807bdc1790f1f2d4323673132f27467d1444ae454c6327577be18016431e0d629cd837587a18c4fbe99a05c621b2a003850da55b1a7e904ff16072017b94888cdc91918c9d0be4002b5ba695130b860d0113e87135738950ea5a5630eb25b396248fdf103a4805cc52b5873450366909d25b8ea159301aa2d92631f4ef15d51db60d17afdb5c3e4b5cbbb6ca31e9b2c64f318ab8a9956efd29afb03fe8dabb2d30ac4f4d48d5163ed71c8091e593848a08c080514d387e230009062040c1eb1112828623111530edadf6a50f6fe9f50c1a22dbdb7131bb6eaa4d839057b48aee1613f5542004d04000ae4bbcabb9a619ad7c688f22504998d27e7b67e446906a80017395258592f378a75ba5b2d7914486d2ab426608597c54b545dbd11287cf5f8e8a16905f51d6ee12b690b72a1f4f568328d21ea3ab07401185e462959d219db8088d91d9280e5d05996ede300383fc458096fca520a815ae137d6f3394b86e9d67202b7d7caf14ce28fce7eecbe4dd500fa483544de2f8ef163b66cc80767c0609d4c6be4ff2cd4e35563dce11cc285eff500b02b80a9da99435823a68a7c68c682d6fad345980a65d6588b7902b503d3ad97b59d8a9e317e44928ce9b126290fe3015e9196b55ce7970a53d735a9d2c715b44832f5940bb0ddd776df217dfa9143892f00dab6d6140a65bf107232b1aaea6e439025dea336ce899738af8f109f450524d3f876f01e452da1332f32e731a55bd4888ee86cde837219be4c62f02e9abeb2670287ecb373b6899b14456a901003da89374fcee3484503729f13133d55f6ccb1724e818874a692d9fbc2d0acf5df76ada6767463ce6497098fcb9987db0cda3aa6d6cdc2eb6a415776f9fbfcc869ce1300191274f278bcd1389643c19227297e88b2b4eb669a53fc851ceb3a9953ba5df2e90d9be50603d83779d44beb0ac4054c07c2b8a9da5c1e693c2871ad443572ca1fe24c57d4d714293572ada12da728bb0acc6413b30db4d4028cfaa15a0b739967589f73ef044303d80060744d2f951e4aeaa8c6fd98437d6e55f4b4cf50faa7603893018a66361d8da821ab873ca131ed4c224197aab44940cc36d1b220f803bb05bc9f74360ea1bb274d9f8b4a768be0b0a3f7917657cad4e50b0886e182a7bc0b22690f829388a233afe59818782166c31e5d8ea38b99a89348d8448a85b27089f720ce323dae238d3787468ab6cc7fe5259c695941946135d2ad2ccbb1aa5891fb37ad0d2194cd0a303249b2846654527f46a34ed0d97d00adcf7044bb2595d35fe89396471fb2fc364ea7cddbb0f4bd15127bd974b7af1d37b76c92c7be4e3c378682ba76c3dc1d81e33fad70df1a5ce136cedb14cfac5ddbce9aae45f94659c804e31d7122f1d42f464988f8b9a723b1c6802794548aa5b3a222ca39a06b2a3e4faed2c1d28d3e1c49d6058d42f170a080e6bd215bc1fe3d8b297de4187e11eef7c0a36408b197a0277f05bdaa541024fbf97a016deb4b4c87e8abd96ace62d9a6facf2da833f8f57aa3212f666c6efa6317d19291bbb4257cf00df56b4d86d14ed36373b8ba60100dd657866c7988e49533ccec84d0201f6576e12c6e1401280fe980cb247488395dc4278d1d7d47439b76842311b955c000b3a8c1c9a84c185e30ba67542d4b1a35332e6f7b0f86f8126f04c8a91cfb660d9854a00125677c0a67db660790a8cfb04f830406d190cd0f4f424443f4996f6d85c21aed6c273b6efaf010721bbd57b05d92b2b14e2a139e14d2b01de73c2c1a7cba3881d488486cda50724b420c8d719f614b7fb47c453c8bc5044e6092347a9a93b8404a9413b9efb8cbc317c3ef6064a0d0d12be1427e0b5eb8555f7f492f44667bf471b186d84e02ad03f4a6206336fe9735d1f5553ad7fc0c15f6187bdd75164599b58b5dba078dcdb1c28dd10970eac25d56e4d7638d78fd2428c53d09606cd16ec55ca9592d4ad59d577f37dad7b39df33b16498e2aa2dfb6542e52ebc563da01a1eba2e1ce871f65f5cf914f16cc09516da76ee68cabf88f6a7cc7790f4e7a6a94c050eebdde644306b4434e36a8c95d1747b4d62c4ab16be59193d1bce32d9fd647c1b794962c27cd7c4224bb6a3ceec1551763ef29ce86b452392ceaf88e90e930b92229aa5db461797240d2b5480fdac31ef176d56189486933f9aaf849e0d9ce45267152fd2a0f0a96c001965245043e6c5032418552a11a8bbc22992623dbf0d4f5dd02851db010dc3310caae1240dfcaf131e2bca2c0925731e82dc814716e55de2d0bc3dd1cd644392ac5afd434b415324639cd6a3c3944b90ab2200e219c769736f2824f1ba41b1cca75c0b11f3f525ac275366b40e8c7450733ee3d5a2476b02148ec410186d64c5384d6f89d1ab0508d8de4f90bb251fae4d3ddac63d1e1e2ebcfab5d8784c9db446d2c3d5be2edf2f5509f8a06bfee25f27c10010008a3e99f7e2386cc714783eac9ae528f8295c4305cc842f813c7056a268536dfb8b5006049d3e35e8cc9aab5facac5f39855784472c8b1de5bbfd081c14605ec147f99cf721f5d4cc2b728ea99a22e9de5264499fd552690661263528d816763d762e5263462907a346d8ab443bd3b2c1454bc96946e89bd869bfc81e5c65943aaabb94f25d2685d5ad7b9828b90b7ca34722866141090743903a20ddf71a0ef1e702f4078a0e65c5d1fa74ef957f90305598f2c5a62134b64da105eee57c8a904457a21a9a7f60f90d4c4e1c45521991eff39285674d744d28008e120719e0c1668c20d219b2926e650425fd024a97ccec368d2fee5320bcb694a4ca423d7e8f9600f039257d0e58bd365f8cde8d147665e84ad936bac9fb66c2da354a0a5cc899a5ea4bf1c6f28ea3f448ffc5dc914e14241faf682d00"
+    let bz2_bad = decode_hex_bytes(bz2_bad_hex)
+    assert detect_archive_compression(bz2_bad.view_of())? == ArchiveCompression.Bzip2
+
+    let bad_res = try extract_full_snapshot_accounts(bz2_bad.view_of())
+    assert bad_res is .Err(.HashMismatch { .. })
+    if bad_res is .Err(.HashMismatch { expected, actual }) {
+        assert std.bytes.eq(expected, expected_lt.checksum())
+        assert !std.bytes.eq(actual, expected)
+    }
+
+    // Corrupted bzip2 CRC fails cleanly with CorruptArchive!
+    let bz2_corrupt = bz2_good.clone()
+    bz2_corrupt[10] = bz2_corrupt[10] ^ 0x01u8
+    assert (try extract_full_snapshot_accounts(bz2_corrupt.view_of())) is .Err(.CorruptArchive { .. })
+}
+
+test "hostile archives: conservation-preserving tamper, manifest spoofing, path traversal, and garbage magic" {
+    let slot: u64 = 900_000
+    let k1 = test_key(0x51, 1)
+    let k2 = test_key(0x52, 2)
+
+    // 1. Conservation-preserving 1-lamport shift (k1: 1000 -> 1001, k2: 2000 -> 1999):
+    // Total capitalization stays IDENTICAL (3000), so ONLY SIMD-0215 LtHash catches it!
+    let honest_specs: Vec<TestAcctSpec> = []
+    honest_specs.push(make_test_acct(0x51, 1, 1_000, codec.SYSTEM_PROGRAM_ID, false, b"a"))
+    honest_specs.push(make_test_acct(0x52, 2, 2_000, codec.SYSTEM_PROGRAM_ID, false, b"b"))
+    let (honest_lt, honest_cap) = compute_specs_lthash_and_cap(honest_specs.view_of())
+    assert honest_cap == 3_000
+    let manifest = make_manifest_bytes(slot, honest_cap, .Some(hash.LtHash { limbs: honest_lt.limbs }), false)
+
+    let av_shifted = std.bytes.Bytes.with_capacity(512)
+    av_shifted.push_bytes(encode_appendvec_record(1, k1, 1_001, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"a").view_of())
+    av_shifted.push_bytes(encode_appendvec_record(2, k2, 1_999, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"b").view_of())
+    let files_shifted: Vec<(str, Vec<u8>)> = []
+    files_shifted.push(("accounts/900000.0", av_shifted.into_vec()))
+    let tar_shifted = build_snapshot_tar(slot, manifest.view_of(), .None, files_shifted.view_of())
+    let zst_shifted = pack.zstd_compress(tar_shifted.view_of(), 1)?
+    assert (try extract_full_snapshot_accounts(zst_shifted.view_of())) is .Err(.HashMismatch { .. })
+
+    // 2. Spoofed manifest path: tar entry is `snapshots/900001/900001`, inner manifest says slot 900000!
+    let spoof_tar = std.bytes.Bytes.with_capacity(4096)
+    pack.tar_write_entry(mut spoof_tar, "snapshots/900001/900001", manifest.view_of())
+    pack.tar_finish(mut spoof_tar)
+    let spoof_zst = pack.zstd_compress(spoof_tar.into_vec().view_of(), 1)?
+    assert (try extract_full_snapshot_accounts(spoof_zst.view_of())) is .Err(.CorruptArchive { .. })
+
+    // 3. Duplicate manifest entries in one tar archive -> rejected!
+    let dup_tar = std.bytes.Bytes.with_capacity(8192)
+    pack.tar_write_entry(mut dup_tar, "snapshots/$slot/$slot", manifest.view_of())
+    pack.tar_write_entry(mut dup_tar, "snapshots/$slot/$slot", manifest.view_of())
+    pack.tar_finish(mut dup_tar)
+    let dup_zst = pack.zstd_compress(dup_tar.into_vec().view_of(), 1)?
+    assert (try extract_full_snapshot_accounts(dup_zst.view_of())) is .Err(.CorruptArchive { .. })
+
+    // 4. Missing manifest entry -> rejected!
+    let noman_tar = std.bytes.Bytes.with_capacity(2048)
+    pack.tar_write_entry(mut noman_tar, "version", b"1.2.0\n")
+    pack.tar_finish(mut noman_tar)
+    let noman_zst = pack.zstd_compress(noman_tar.into_vec().view_of(), 1)?
+    assert (try extract_full_snapshot_accounts(noman_zst.view_of())) is .Err(.CorruptArchive { .. })
+
+    // 5. Path traversal entry (`../etc/passwd`) -> rejected!
+    let trav_tar = std.bytes.Bytes.with_capacity(2048)
+    pack.tar_write_entry(mut trav_tar, "../etc/passwd", b"nope")
+    pack.tar_finish(mut trav_tar)
+    let trav_zst = pack.zstd_compress(trav_tar.into_vec().view_of(), 1)?
+    assert (try extract_full_snapshot_accounts(trav_zst.view_of())) is .Err(.CorruptArchive { .. })
+
+    // 6. Empty archive and unrecognized magic bytes -> rejected cleanly!
+    assert (try extract_full_snapshot_accounts([])) is .Err(.CorruptArchive { .. })
+    assert (try extract_full_snapshot_accounts(b"NOT_A_VALID_SNAPSHOT_ARCHIVE")) is .Err(.CorruptArchive { .. })
+}
+
+test "configurable fastload RAM budget scales per-shard sort capacity and clamps safely" {
+    // 1. Default (`0` or `<= 224` MiB) preserves exact backwards-compatible low-RAM settings.
+    let def_plan = compute_fastload_ram_plan(0u64, 16u64)
+    assert def_plan.ram_budget_mib == 224u64
+    assert def_plan.phase_b_budget_mib == 224u64
+    assert def_plan.phase_d_budget_mib == 224u64
+    assert def_plan.ext_sort_threshold == DEFAULT_EXT_SORT_THRESHOLD
+    assert def_plan.ext_run_bytes == DEFAULT_EXT_RUN_BYTES
+    assert def_plan.phase_d_run_cap_bytes == PHASE_D_RUN_CAP_BYTES
+
+    let small_plan = compute_fastload_ram_plan(128u64, 16u64)
+    assert small_plan == def_plan
+
+    // 2. 8 GiB budget (`8192` MiB) scales per-shard threshold well above 512 MiB so real shards
+    //    sort in RAM in 1 pass instead of splitting into 55 spill runs.
+    let plan_8g = compute_fastload_ram_plan(8_192u64, 16u64)
+    assert plan_8g.ram_budget_mib == 8_192u64
+    assert plan_8g.phase_b_budget_mib == 8_192u64
+    assert plan_8g.phase_d_budget_mib == 8_192u64
+    assert plan_8g.ext_sort_threshold > 512u64 * 1_048_576u64
+    assert plan_8g.ext_run_bytes > 256u64 * 1_048_576u64
+    assert plan_8g.phase_d_run_cap_bytes > 256u64 * 1_048_576u64
+    assert plan_8g.ext_sort_threshold > def_plan.ext_sort_threshold
+    assert plan_8g.ext_run_bytes > def_plan.ext_run_bytes
+    assert plan_8g.phase_d_run_cap_bytes > def_plan.phase_d_run_cap_bytes
+
+    // 3. Excessive value clamps cleanly to `MAX_FASTLOAD_RAM_MIB = 16_384` MiB (16 GiB).
+    let plan_clamped = compute_fastload_ram_plan(999_999u64, 16u64)
+    assert plan_clamped.ram_budget_mib == MAX_FASTLOAD_RAM_MIB
+    assert plan_clamped.phase_b_budget_mib == MAX_FASTLOAD_RAM_MIB
+    assert plan_clamped.phase_d_budget_mib == MAX_FASTLOAD_RAM_MIB
+    assert plan_clamped.ext_sort_threshold <= 1_073_741_824u64
+    assert plan_clamped.ext_run_bytes <= 536_870_912u64
+
+    // 4. `/proc/self/environ` parser handles `STATE_FASTLOAD_RAM_MB` cleanly.
+    let env_ok = b"FOO=1\x00STATE_FASTLOAD_RAM_MB=8192\x00BAR=2\x00"
+    assert parse_proc_environ_u64(env_ok, "STATE_FASTLOAD_RAM_MB") == .Some(8_192u64)
+    assert parse_proc_environ_u64(b"STATE_FASTLOAD_RAM_MB=notanumber\x00", "STATE_FASTLOAD_RAM_MB") is .None
+    assert parse_proc_environ_u64(b"OTHER=4096\x00", "STATE_FASTLOAD_RAM_MB") is .None
+
+    // 5. End-to-end streaming fastload with custom `fastload_ram_mib = 8_192` produces exact LtHash.
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("snap-ram-budget-")?
+        defer tmp.close_quiet()
+
+        let slot: u64 = 950_000u64
+        let specs: Vec<TestAcctSpec> = []
+        specs.push(make_test_acct(0x01u8, 1u8, 10_000u64, codec.SYSTEM_PROGRAM_ID, false, b"ram-a"))
+        specs.push(make_test_acct(0x41u8, 2u8, 20_000u64, codec.SPL_TOKEN_PROGRAM_ID, false, b"ram-b"))
+        specs.push(make_test_acct(0x81u8, 3u8, 30_000u64, codec.SYSTEM_PROGRAM_ID, false, b"ram-c"))
+        let (exp_lt, exp_cap) = compute_specs_lthash_and_cap(specs.view_of())
+        let manifest = make_manifest_bytes(slot, exp_cap, .Some(hash.LtHash { limbs: exp_lt.limbs }), false)
+
+        let av = std.bytes.Bytes.with_capacity(1024u64)
+        for i in 0u64..specs.len() {
+            av.push_bytes(encode_appendvec_record(
+                i + 1u64,
+                specs[i].key,
+                specs[i].lamports,
+                specs[i].rent_epoch,
+                specs[i].owner,
+                specs[i].executable,
+                [0u8; 32],
+                specs[i].data.view_of(),
+            ).view_of())
+        }
+        let files: Vec<(str, Vec<u8>)> = [("accounts/950000.0", av.into_vec())]
+        let tar_bytes = build_snapshot_tar(slot, manifest.view_of(), .None, files.view_of())
+        let zst_bytes = pack.zstd_compress(tar_bytes.view_of(), 1)?
+        let snap_path = tmp.join("snapshot-950000-test.tar.zst")?
+        std.sys.Fs.write(snap_path, zst_bytes)?
+
+        let store_dir = tmp.join("store")?
+        let idx_dir = tmp.join("idx")?
+        let work_dir = tmp.join("work")?
+        let store = accounts.AccountStore.open(store_dir)?
+        let idx = index.IndexStore.open(idx_dir)?
+        let cfg = StreamFastloadConfig {
+            threads: 2u64,
+            tmp_dir: work_dir,
+            max_unpacked_bytes: std.u64.MAX,
+            fastload_ram_mib: 8_192u64,
+        }
+        let rep = fastload_file_streaming(snap_path, mut store, mut idx, cfg)?
+        assert rep.slot == slot
+        assert rep.accounts_loaded == 3u64
+        assert rep.lthash == exp_lt
+        assert store.verify_full_lthash()? == exp_lt
+    }
+}

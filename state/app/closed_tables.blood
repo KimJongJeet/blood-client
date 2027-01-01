@@ -1,0 +1,188 @@
+/// Address tables that a layer closes. Old transactions still name accounts through them, so what they had goes into the history before the
+/// accounts lose it.
+namespace state_app
+
+/// So many pages of 1,000 transactions are read to find out how a table was made.
+priv const LOST_TABLE_PAGES: u64 = 4
+
+/// The tables that are open before a layer and closed after it, as they were before it.
+priv fn tables_closed_by(
+    old_rows: [(codec.Key, Option<codec.StoredAccount>)],
+    new_rows: [(codec.Key, Option<codec.StoredAccount>)],
+) -> Map<codec.Key, Vec<codec.Key>> {
+    let closed: Map<codec.Key, Vec<codec.Key>> = Map.new()
+    for i in 0u64..old_rows.len() {
+        if old_rows[i].1 is .Some(acc) {
+            if alt_entries_of(acc) is .Some(addresses) { closed.insert(old_rows[i].0, move addresses) }
+        }
+    }
+    if closed.is_empty() { return closed }
+    for i in 0u64..new_rows.len() {
+        if !closed.contains(new_rows[i].0) { continue }
+        if new_rows[i].1 is .Some(acc) {
+            if alt_entries_of(acc) is .Some(_) { let _ = closed.remove(new_rows[i].0) }
+        }
+    }
+    closed
+}
+
+/// Keeps every table that a layer closes and tells how many there are. `longer` are the tables that the blocks since the last layer have made
+/// longer, with the slots of these blocks: one that was opened and closed since then stands in no layer at all.
+priv fn keep_tables_closed_by_layer(
+    old_rows: [(codec.Key, Option<codec.StoredAccount>)],
+    new_rows: [(codec.Key, Option<codec.StoredAccount>)],
+    longer: [(codec.Key, Vec<u64>)],
+    before: accounts.AccountSnapshotView,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let closed = tables_closed_by(old_rows, new_rows)
+    let is_open: Map<codec.Key, bool> = Map.new()
+    for i in 0u64..new_rows.len() {
+        if new_rows[i].1 is .Some(acc) {
+            if acc.owner == codec.ALT_PROGRAM_ID && acc.lamports > 0u64 { is_open.insert(new_rows[i].0, true) }
+        }
+    }
+    let wanted: Map<codec.Key, bool> = Map.new()
+    let seen: Map<u64, bool> = Map.new()
+    let slots: Vec<u64> = []
+    for i in 0u64..longer.len() {
+        let table = longer[i].0
+        if is_open.contains(table) { continue }
+        if !closed.contains(table) {
+            if resolve_alt_entries_view(table, before) is .Some(_) { continue }
+            closed.insert(table, [])
+        }
+        wanted.insert(table, true)
+        for s in longer[i].1 {
+            if !seen.contains(s) {
+                seen.insert(s, true)
+                slots.push(s)
+            }
+        }
+    }
+    if closed.is_empty() { return 0u64 }
+    slots.sort()
+    for s in slots {
+        for (table, addresses) in move appended_by_block(s, wanted, hist_lock) {
+            let .Some(at) = closed.index_of_opt(table) else { continue }
+            for n in 0u64..addresses.len() { closed.push_at(at, addresses[n]) }
+        }
+    }
+    let tables = tables_to_keep(closed)
+    if put_closed_tables(tables.view_of(), hist_lock, hist_write_lock) { tables.len() } else { 0u64 }
+}
+
+priv fn tables_to_keep(closed: Map<codec.Key, Vec<codec.Key>>) -> Vec<(codec.Key, Vec<codec.Key>)> {
+    let out: Vec<(codec.Key, Vec<codec.Key>)> = Vec.with_capacity(closed.len())
+    closed.for_each { table, addresses =>
+        if !addresses.is_empty() { out.push((table, addresses.view_of().to_vec())) }
+    }
+    out
+}
+
+/// What the transactions of a block have appended to the wanted tables, in their order. One that failed has appended nothing.
+priv fn appended_by_block(
+    slot: u64,
+    wanted: Map<codec.Key, bool>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+) -> Vec<(codec.Key, Vec<codec.Key>)> needs { std.sys.Fs } {
+    let out: Vec<(codec.Key, Vec<codec.Key>)> = []
+    let hash_opt: Option<codec.Key> = hist_lock.with_mutex { h => h.blockhash_at(slot) }
+    let .Some(blockhash) = hash_opt else { return out }
+    let .Some(blk) = eng_load_block_offlock(slot, blockhash, hist_lock) else { return out }
+    for t in 0u64..blk.txs.len() {
+        let .Ok(ptx) = try codec.parse_transaction(blk.txs[t].raw_tx.view_of()) else { continue }
+        let appended = tap.appended_tables_of(ptx)
+        if appended.is_empty() { continue }
+        let is_failed = hist_lock.with_mutex { h =>
+            match h.get_tx_result(slot, blockhash, blk.txs[t].rank) {
+                .Err { .. } => true,
+                _ => false,
+            }
+        }
+        if is_failed { continue }
+        for (table, addresses) in move appended {
+            if wanted.contains(table) { out.push((table, move addresses)) }
+        }
+    }
+    out
+}
+
+priv fn put_closed_tables(
+    tables: [(codec.Key, Vec<codec.Key>)],
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if tables.is_empty() { return true }
+    hist_write_lock.with_mutex { _ =>
+        let plan_opt = hist_lock.with_mutex { h => h.plan_closed_tables() }
+        let .Some(plan) = plan_opt else { return false }
+        match try history.write_closed_tables(plan, tables) {
+            .Ok(end) => {
+                hist_lock.with_mutex { mut h => h.take_closed_tables(plan, tables, end) }
+                true
+            },
+            .Err(_) => {
+                std.sys.Stdio.eprintln("${tables.len()} closed address tables could not be written")
+                false
+            },
+        }
+    }
+}
+
+/// The addresses of a closed table that nobody here knows, out of the transactions that made it, from the server beside this one.
+priv fn table_from_older(
+    table: codec.Key,
+    older: rpc_chain.HistoryOlderClient,
+) -> Option<Vec<codec.Key>> needs { std.sys.Net, std.sys.Poll } {
+    let name = codec.key_to_base58(table)
+    let made_by: Vec<str> = []
+    let before: str = ""
+    let is_whole = false
+    for _ in 0u64..LOST_TABLE_PAGES {
+        let form: Vec<(str, codec.JsonValue)> = [("limit", .Uint(1_000u64)), ("commitment", .Str("confirmed"))]
+        if !before.is_empty() { form.push(("before", .Str(before.clone()))) }
+        let .Ok(told) = try older.call_jsonrpc("getSignaturesForAddress", .Array([.Str(name.clone()), .Object(move form)])) else { return .None }
+        let codec.JsonValue.Array(rows) = told.result else { return .None }
+        for i in 0u64..rows.len() {
+            let .Some(.Str(sig)) = rows[i].get_field_view("signature") else { return .None }
+            before = sig.clone()
+            let is_fine = match rows[i].get_field_view("err") {
+                .Some(.Null) | .None => true,
+                _ => false,
+            }
+            if is_fine { made_by.push(sig.clone()) }
+        }
+        if rows.len() < 1_000u64 {
+            is_whole = true
+            break
+        }
+    }
+    if !is_whole { return .None }
+
+    // The list has the newest first.
+    let out: Vec<codec.Key> = []
+    let is_opened = false
+    let i = made_by.len()
+    while i > 0u64 {
+        i -= 1u64
+        let form: codec.JsonValue = .Object([
+            ("encoding", .Str("base64")),
+            ("maxSupportedTransactionVersion", .Uint(1u64)),
+            ("commitment", .Str("confirmed")),
+        ])
+        let .Ok(told) = try older.call_jsonrpc("getTransaction", .Array([.Str(made_by[i].clone()), move form])) else { return .None }
+        let .Some(.Array(parts)) = told.result.get_field_view("transaction") else { return .None }
+        if parts.is_empty() { return .None }
+        let codec.JsonValue.Str(text) = parts[0] else { return .None }
+        let .Ok(raw) = try codec.base64_decode(text) else { return .None }
+        let .Ok(ptx) = try codec.parse_transaction(raw.view_of()) else { return .None }
+        if tap.opens_table(ptx, table) { is_opened = true }
+        for (longer, addresses) in move tap.appended_tables_of(ptx) {
+            if longer != table { continue }
+            for n in 0u64..addresses.len() { out.push(addresses[n]) }
+        }
+    }
+    if is_opened && !out.is_empty() { .Some(move out) } else { .None }
+}

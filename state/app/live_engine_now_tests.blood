@@ -1,0 +1,2307 @@
+/// End-to-end unit and real loopback TCP HTTP tests for (`live_engine_now.blood`):
+/// - Blank/invalid `NODE_URL` startup returns `.None` with zero background threads.
+/// - Untouched accounts and runtime-written accounts answer inline immediately (`0` engine requests).
+/// - Freshly written post-`X` accounts defer from inline (`.None`) and resolve live engine data
+///   for `getAccountInfo`, `getBalance`, `getMultipleAccounts`, `getTokenAccountsByOwner`,
+///   `getTokenAccountBalance`, and `getTokenSupply` in `< 50 ms` while delivering `X-Send-Key`
+///   strictly to `NODE_URL`.
+/// - `is_engine_wrong == true` suppresses engine queries (0 HTTP requests) and returns `-32016`
+///   when stale/minContextSlot/no-snapshot (and snapshot `X` when recent).
+/// - `want_proof` / `"bloodProof": true`, unreachable `minContextSlot`, and `votor_finalized_slot`
+///   / `finalized_cap` rules are strictly enforced.
+/// - Live `accountSubscribe` and `programSubscribe` engine pushes deliver to `Processed` and
+///   `Confirmed`, NEVER to `Finalized` when bank hash is unchecked, skip runtime-written accounts,
+///   honor `is_engine_wrong`, cap at `WATCHED_MAX`, and chunk by `SVM_ACCOUNTS_BATCH_MAX`.
+/// - Clean shutdown completes within `<= 1 s` when `stop_flag` triggers (even against a stalling socket).
+namespace state_app
+
+// ============================================================================
+// Shared Test Fixtures & Real Loopback HTTP Engine Stand-In
+// ============================================================================
+
+priv const F8_X: u64 = 480_000_000u64
+priv const F8_ALICE: codec.Key = codec.Key { bytes: [0xa1u8; 32] }
+priv const F8_BOB: codec.Key = codec.Key { bytes: [0xb2u8; 32] }
+priv const F8_OLD_MINT: codec.Key = codec.Key { bytes: [0xc1u8; 32] }
+priv const F8_NEW_COIN: codec.Key = codec.Key { bytes: [0xc3u8; 32] }
+priv const F8_ALICE_ATA: codec.Key = codec.Key { bytes: [0xd1u8; 32] }
+priv const F8_BOB_ATA: codec.Key = codec.Key { bytes: [0xd2u8; 32] }
+priv const F8_NEW_POUCH: codec.Key = codec.Key { bytes: [0xd4u8; 32] }
+priv const F8_NOBODY: codec.Key = codec.Key { bytes: [0xe5u8; 32] }
+priv const F8_DEX_PROG: codec.Key = codec.Key { bytes: [0x99u8; 32] }
+priv const F8_DEX_POOL: codec.Key = codec.Key { bytes: [0x9au8; 32] }
+priv const F8_NEW_DEX_POOL: codec.Key = codec.Key { bytes: [0x9bu8; 32] }
+
+priv fn f8_key_n(tag: u8, n: u64) -> codec.Key {
+    let b = [0u8; 32]
+    b[0] = tag
+    b[1] = (n & 0xffu64).to_u8()
+    b[2] = ((n >> 8u64) & 0xffu64).to_u8()
+    b[3] = ((n >> 16u64) & 0xffu64).to_u8()
+    codec.Key { bytes: b }
+}
+
+priv fn f8_acct(owner: codec.Key, lamports: u64, data: Vec<u8>) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports,
+        owner,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: data.view_of().to_vec(),
+    }
+}
+
+priv fn f8_wallet(lamports: u64) -> codec.StoredAccount {
+    f8_acct(codec.SYSTEM_PROGRAM_ID, lamports, [])
+}
+
+priv fn f8_mint_bytes(decimals: u8, supply: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(82)
+    out.push_u32_le(0u32)
+    for _ in 0u64..32u64 { out.push_byte(0u8) }
+    out.push_u64_le(supply)
+    out.push_byte(decimals)
+    out.push_byte(1u8)
+    out.push_u32_le(0u32)
+    for _ in 0u64..32u64 { out.push_byte(0u8) }
+    out.into_vec()
+}
+
+priv fn f8_token_bytes(mint: codec.Key, owner: codec.Key, amount: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(165)
+    out.push_bytes(mint.bytes[0..32])
+    out.push_bytes(owner.bytes[0..32])
+    out.push_u64_le(amount)
+    for _ in 0u64..36u64 { out.push_byte(0u8) }
+    out.push_byte(1u8)
+    for _ in 0u64..56u64 { out.push_byte(0u8) }
+    out.into_vec()
+}
+
+priv fn f8_mint(decimals: u8, supply: u64) -> codec.StoredAccount {
+    f8_acct(codec.SPL_TOKEN_PROGRAM_ID, 1_461_600u64, f8_mint_bytes(decimals, supply))
+}
+
+priv fn f8_token(mint: codec.Key, owner: codec.Key, amount: u64) -> codec.StoredAccount {
+    f8_acct(codec.SPL_TOKEN_PROGRAM_ID, 2_039_280u64, f8_token_bytes(mint, owner, amount))
+}
+
+priv fn f8_make_meta_view(exact: tap.ExactState) -> LiveMetaView {
+    let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+    let covers = exact.covers_all()
+    let lists_ex = exact.lists_exact()
+    let missing = exact.missing_block()
+    let step_n = exact.step_count()
+    let lost_n = exact.lost_count()
+    let full_s = exact.full_slot_value()
+    let hc = exact.heal_counters()
+    LiveMetaView {
+        exact: exact.clone_state(),
+        bank_state: bank.BankManifest.empty(),
+        head_slot: tip,
+        exact_slot: exact.exact_slot,
+        base_slot: exact.base_slot,
+        tip_slot: tip,
+        first_slot: exact.exact_slot,
+        settled_slot: exact.exact_slot,
+        deadline_slot: tip,
+        block_height: 0u64,
+        tx_count_total: 0u64,
+        latest_blockhash: .None,
+        recent_blocks: [],
+        snapshot_status: "ready",
+        snapshot_last_error: .None,
+        snapshot_accounts_loaded: 0u64,
+        snapshot_bytes_loaded: 0u64,
+        blocks_ingested: 0u64,
+        txs_ingested: 0u64,
+        identity_b58: "",
+        lost_count: lost_n,
+        exact_covers_all: covers,
+        exact_lists_exact: lists_ex,
+        exact_missing_block: missing,
+        exact_step_count: step_n,
+        exact_contiguous_slot: std.num.max(exact.contiguous_slot, exact.exact_slot),
+        exact_full_slot: full_s,
+        heal_counters: hc,
+        absent_corrected: 0u64,
+        last_window: tap.LastWindow.empty(0u64),
+    }
+}
+
+priv fn f8_seed_world(
+    dir: str,
+    slot: u64,
+    rows: [(codec.Key, codec.StoredAccount)],
+) -> (accounts.AccountStore, index.IndexStore, tap.ExactState) needs { std.sys.Fs } fails { accounts.AccountsError } {
+    let store = accounts.AccountStore.open(dir)?
+    let changes: Vec<accounts.AccountChange> = Vec.with_capacity(rows.len())
+    let keys: Vec<codec.Key> = Vec.with_capacity(rows.len())
+    for pair in rows {
+        keys.push(pair.0)
+        changes.push(accounts.AccountChange {
+            key: pair.0,
+            account: if pair.1.lamports > 0u64 { .Some(engine_now_clone_stored_account(pair.1)) } else { .None },
+        })
+    }
+    let _ = store.apply_layer(accounts.LayerBatch {
+        base_slot: 0u64,
+        slot,
+        changes: move changes,
+        expected_lthash: .None,
+    })?
+    let idx = index.IndexStore.new_in_memory()
+    idx.rebuild_from_rows(slot, rows)
+
+    let exact = tap.ExactState.new(slot, slot)
+    exact.seed_full_accounts(keys.view_of())
+    for pair in rows {
+        if pair.1.lamports > 0u64 {
+            exact.register_account_owner(pair.0, pair.1.owner)
+        }
+    }
+    (move store, move idx, move exact)
+}
+
+priv struct F8MockEngineState {
+    slot: u64
+    bank_hash_verified: bool
+    accounts: Map<codec.Key, Option<codec.StoredAccount>>
+    req_paths: Vec<str>
+    req_send_keys: Vec<Option<str>>
+    req_key_counts: Vec<u64>
+    stall_ms: u64
+}
+
+priv fn F8MockEngineState.new() -> F8MockEngineState {
+    F8MockEngineState {
+        slot: 0u64,
+        bank_hash_verified: false,
+        accounts: Map.new(),
+        req_paths: [],
+        req_send_keys: [],
+        req_key_counts: [],
+        stall_ms: 0u64,
+    }
+}
+
+priv fn F8MockEngineState.execute(
+    mut m: F8MockEngineState,
+    slot: u64,
+    updates: [(codec.Key, Option<codec.StoredAccount>)],
+) {
+    m.slot = slot
+    for pair in updates {
+        m.accounts.insert(pair.0, engine_now_clone_opt_stored_account(pair.1))
+    }
+}
+
+priv fn F8MockEngineState.req_count(m: F8MockEngineState) -> u64 {
+    m.req_paths.len()
+}
+
+priv fn F8MockEngineState.clear_reqs(mut m: F8MockEngineState) {
+    m.req_paths.clear()
+    m.req_send_keys.clear()
+    m.req_key_counts.clear()
+}
+
+priv fn f8_mock_encode_item(m: F8MockEngineState, slot: u64, key_b58: str) -> codec.JsonValue {
+    let key_opt: Option<codec.Key> = try {
+        .Some(codec.key_from_base58(key_b58.trim())?)
+    } catch {
+        _ => .None,
+    }
+    let known = match key_opt {
+        .Some(k) => m.accounts.contains(k),
+        .None => false,
+    }
+    let acct_json: codec.JsonValue = if known {
+        let .Some(k) = key_opt else { return codec.JsonValue.Null }
+        match m.accounts.lookup(k) {
+            .Some(.Some(row)) => codec.JsonValue.Object([
+                ("lamports", codec.JsonValue.Uint(row.lamports)),
+                ("owner", codec.JsonValue.Str(codec.key_to_base58(row.owner))),
+                ("executable", codec.JsonValue.Bool(row.executable)),
+                ("space", codec.JsonValue.Uint(row.data.len())),
+                ("dataBase64", codec.JsonValue.Str(codec.base64_encode(row.data.view_of()))),
+            ]),
+            _ => codec.JsonValue.Null,
+        }
+    } else {
+        codec.JsonValue.Null
+    }
+    codec.JsonValue.Object([
+        ("slot", codec.JsonValue.Uint(slot)),
+        ("known", codec.JsonValue.Bool(known)),
+        ("sure", codec.JsonValue.Bool(known)),
+        ("bankHashVerified", codec.JsonValue.Bool(m.bank_hash_verified)),
+        ("stale", codec.JsonValue.Bool(false)),
+        ("account", move acct_json),
+    ])
+}
+
+priv linear struct F8MockServerArg {
+    server: http.HttpServer
+    state: std.sync.Shared<std.sync.Mutex<F8MockEngineState>>
+}
+
+priv fn f8_mock_server_entry(move arg: F8MockServerArg) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let F8MockServerArg { server, state } = move arg
+    defer http.HttpServer.close(move server)
+    defer std.sync.Shared.release_mutex(move state)
+
+    let served: u64 = 0u64
+    for _ in 0u64..512u64 {
+        let stop = false
+        let res = try server.serve_once_net({ req =>
+            if req.path == "/__stop" {
+                stop = true
+                return http.HttpResponse.json(200u16, b"{\"ok\":true}".to_vec())
+            }
+            let body_str = std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(req.body.clone())) ?? ""
+            let raw_lines = body_str.split("\n")
+            let keys_str: Vec<str> = []
+            for ln in raw_lines {
+                let t = ln.trim()
+                if !t.is_empty() {
+                    keys_str.push(t.clone())
+                }
+            }
+            let (payload_str, stall_ms) = state.with_mutex { mut m =>
+                m.req_paths.push(req.path.clone())
+                m.req_send_keys.push(req.header("x-send-key"))
+                m.req_key_counts.push(keys_str.len())
+                let slot = m.slot
+                let accts_json: Vec<codec.JsonValue> = Vec.with_capacity(keys_str.len())
+                for ks in keys_str {
+                    accts_json.push(f8_mock_encode_item(m, slot, ks))
+                }
+                let resp_obj = codec.JsonValue.Object([
+                    ("slot", codec.JsonValue.Uint(slot)),
+                    ("bankHashVerified", codec.JsonValue.Bool(m.bank_hash_verified)),
+                    ("accounts", codec.JsonValue.Array(move accts_json)),
+                ])
+                (codec.json_to_str(resp_obj), m.stall_ms)
+            }
+            if stall_ms > 0u64 {
+                std.sys.Clock.sleep(std.time.millis(stall_ms.to_i64()))
+            }
+            let pb: [u8] = payload_str
+            http.HttpResponse.json(200u16, pb.to_vec())
+        })
+        if res.is_err() || stop {
+            break
+        }
+        served += 1u64
+    }
+    served
+}
+
+priv linear struct F8MockStandIn {
+    url: str
+    port: u16
+    state: std.sync.Shared<std.sync.Mutex<F8MockEngineState>>
+    srv_thread: std.sys.Thread<u64>
+}
+
+priv fn F8MockStandIn.start() -> F8MockStandIn needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { http.HttpError } {
+    let server = http.HttpServer.bind_tcp("127.0.0.1", 0u16, http.DEFAULT_MAX_BODY_BYTES)?
+    let port = server.port
+    let url = "http://127.0.0.1:${port}"
+    let state = std.sync.Shared.new_mutex(F8MockEngineState.new())
+    let t = match std.sys.Thread.spawn(
+        F8MockServerArg { server: move server, state: state.share() },
+        std.sys.Thread.Options { name: .Some("f8-mock-engine"), stack_bytes: .None },
+        f8_mock_server_entry,
+    ) {
+        .Ok(th) => move th,
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            let F8MockServerArg { server: s2, state: st2 } = move ret
+            http.HttpServer.close(move s2)
+            std.sync.Shared.release_mutex(move st2)
+            std.sync.Shared.release_mutex(move state)
+            fail http.HttpError.Io { msg: "failed to spawn mock engine thread" }
+        },
+    }
+    F8MockStandIn { url: move url, port, state: move state, srv_thread: move t }
+}
+
+priv fn F8MockStandIn.close(move m: F8MockStandIn) needs { std.sys.Net } {
+    let F8MockStandIn { url: _, port, state, srv_thread } = move m
+    let _ = try http.http_client_post("127.0.0.1", port, "/__stop", b"", [])
+    let _ = std.sys.Thread.join(move srv_thread)
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn f8_json_u64(obj: codec.JsonValue, field: str) -> Option<u64> {
+    if obj.get_field_view(field) is .Some(v) {
+        return v.as_u64()
+    }
+    .None
+}
+
+priv fn f8_json_i64(obj: codec.JsonValue, field: str) -> Option<i64> {
+    if obj.get_field_view(field) is .Some(v) {
+        return v.as_i64()
+    }
+    .None
+}
+
+priv fn f8_json_str(obj: codec.JsonValue, field: str) -> Option<str> {
+    if obj.get_field_view(field) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+priv fn f8_rpc_result(resp: codec.JsonValue) -> Option<codec.JsonValue> {
+    json_field(resp, "result")
+}
+
+priv fn f8_rpc_error_code(resp: codec.JsonValue) -> Option<i64> {
+    let .Some(err) = json_field(resp, "error") else { return .None }
+    f8_json_i64(err, "code")
+}
+
+priv fn f8_result_slot(resp: codec.JsonValue) -> Option<u64> {
+    let .Some(res) = f8_rpc_result(resp) else { return .None }
+    let .Some(ctx) = json_field(res, "context") else { return .None }
+    f8_json_u64(ctx, "slot")
+}
+
+priv fn f8_result_value(resp: codec.JsonValue) -> Option<codec.JsonValue> {
+    let .Some(res) = f8_rpc_result(resp) else { return .None }
+    json_field(res, "value")
+}
+
+priv fn f8_extract_ws_heard(msgs: [str]) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for raw in msgs {
+        let raw_b: [u8] = raw
+        if (try codec.json_parse(raw_b)) is .Ok(j) {
+            if json_field(j, "params") is .Some(p) {
+                let sub = f8_json_u64(p, "subscription") ?? 0u64
+                if json_field(p, "result") is .Some(r) {
+                    let slot = match json_field(r, "context") {
+                        .Some(c) => f8_json_u64(c, "slot") ?? 0u64,
+                        .None => 0u64,
+                    }
+                    let lamports: u64 = match json_field(r, "value") {
+                        .Some(v) => match json_field(v, "account") {
+                            .Some(a) => f8_json_u64(a, "lamports") ?? 0u64,
+                            .None => f8_json_u64(v, "lamports") ?? 0u64,
+                        },
+                        .None => 0u64,
+                    }
+                    out.push((sub, slot, lamports))
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Test 1: Blank / Invalid `NODE_URL` Spawns Zero Threads & Inline Disabled Mode
+// ============================================================================
+
+test "live_engine_now: blank or invalid node_url spawns zero background threads and preserves disabled inline path" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("f8_disabled-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        // URL normalization checks
+        assert normalize_engine_now_url("") is .None
+        assert normalize_engine_now_url("   \t\n ") is .None
+        assert normalize_engine_now_url("not-a-url") is .None
+        assert normalize_engine_now_url("https://example.com") is .None
+        assert normalize_engine_now_url("  http://127.0.0.1:8080///  ") == .Some("http://127.0.0.1:8080")
+
+        // Blank NODE_URL -> start_live_engine_now returns .None (zero threads).
+        let cfg_blank = ServerConfig.default_with_dir(tmp.path())
+        cfg_blank.node_url = ""
+        match start_live_engine_now(cfg_blank, stop_flag) {
+            .None => {},
+            .Some(h) => { h.close(); assert false },
+        }
+
+        let cfg_ws = ServerConfig.default_with_dir(tmp.path())
+        cfg_ws.node_url = "   "
+        match start_live_engine_now(cfg_ws, stop_flag) {
+            .None => {},
+            .Some(h) => { h.close(); assert false },
+        }
+
+        let cfg_bad = ServerConfig.default_with_dir(tmp.path())
+        cfg_bad.node_url = "invalid-endpoint"
+        match start_live_engine_now(cfg_bad, stop_flag) {
+            .None => {},
+            .Some(h) => { h.close(); assert false },
+        }
+
+        // WS pusher with blank NODE_URL also returns .None and releases moved channels cleanly.
+        let (store, idx, exact) = f8_seed_world(tmp.path(), F8_X, [(F8_ALICE, f8_wallet(500u64))])?
+        let sv = StoreViews { acct_view: store.view(), idx_view: idx.snapshot_view(), lthash_hex: "" }
+        let mv = f8_make_meta_view(exact)
+        let stores_cell = evloop.PublishedCell.new(move sv)
+        let meta_cell = evloop.PublishedCell.new(move mv)
+        let watched_cell = evloop.PublishedCell.new(streams.Watched.new())
+        let wrong_flag = std.sync.Shared.new_atomic(0u64)
+        let job_ch = std.sync.Channel.new<EngineWatchedBlockJob>(8u64)
+        let push_ch = evloop.WakingChannel.new<EngineAccountPush>(8u64, .None)
+        let ws_stats = EngineWsPusherStats.new()
+        let job_rx = job_ch.with_receiver { r => r.share() }
+        match start_live_engine_ws_pusher(
+            cfg_blank,
+            wrong_flag,
+            stores_cell,
+            meta_cell,
+            watched_cell,
+            move job_rx,
+            push_ch.sink(),
+            ws_stats,
+            stop_flag,
+        ) {
+            .None => {},
+            .Some(t) => {
+                stop_flag.trigger()
+                let _ = std.sys.Thread.join(move t)
+                assert false
+            },
+        }
+
+        // When engine_now_enabled == false and exact_slot == 0, inline returns -32016 immediately.
+        let empty_exact = tap.ExactState.new(0u64, 0u64)
+        let empty_mv = f8_make_meta_view(empty_exact)
+        let empty_sv = StoreViews { acct_view: store.view(), idx_view: idx.snapshot_view(), lthash_hex: "" }
+        let hc = rpc_accounts.HotAccountCache.new(1_048_576u64, 1_024u64)
+        let bal_params = codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(F8_ALICE))])
+        let inline_opt = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(1u64),
+            "getBalance",
+            bal_params,
+            false,
+            false,
+            false,
+            0u64,
+            empty_sv,
+            empty_mv,
+            mut hc,
+        )
+        let .Some((resp, src)) = move inline_opt else { assert false; return }
+        assert src == "blood-state"
+        assert f8_rpc_error_code(resp) == .Some(ERR_NOT_EXACT)
+
+        ws_stats.release()
+        push_ch.release()
+        job_ch.release()
+        std.sync.Shared.release_atomic(move wrong_flag)
+        watched_cell.release()
+        meta_cell.release()
+        stores_cell.release()
+    }
+}
+
+// ============================================================================
+// Test 2: Untouched & Runtime-Written Accounts Answer Inline (0 Engine Calls!)
+// ============================================================================
+
+test "live_engine_now: untouched accounts and runtime-written accounts answer inline with zero engine HTTP requests" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("f8_untouched-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let standin = F8MockStandIn.start()?
+        defer standin.close()
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = standin.url.clone()
+        cfg.send_key = "never-sent-for-untouched"
+        let .Some(handle) = start_live_engine_now(cfg, stop_flag) else { assert false; return }
+        defer handle.close()
+
+        let (store, idx, exact) = f8_seed_world(tmp.path(), F8_X, [
+            (F8_ALICE, f8_wallet(500u64)),
+            (F8_BOB, f8_wallet(700u64)),
+            (F8_OLD_MINT, f8_mint(6u8, 10_000u64)),
+            (F8_BOB_ATA, f8_token(F8_OLD_MINT, F8_BOB, 250u64)),
+            (codec.SYSVAR_CLOCK_ID, f8_acct(codec.SYSVAR_OWNER_ID, 1u64, [0u8; 40].to_vec())),
+        ])?
+        // Block X+1 writes ONLY F8_ALICE, SYSVAR_CLOCK_ID, and INCINERATOR_ID — NOT F8_BOB, F8_OLD_MINT, or F8_BOB_ATA!
+        exact.record_block(
+            F8_X + 1u64,
+            F8_X,
+            f8_key_n(0x41u8, 1u64),
+            [F8_ALICE, codec.SYSVAR_CLOCK_ID, codec.INCINERATOR_ID],
+            true,
+        )
+
+        let sv = StoreViews { acct_view: store.view(), idx_view: idx.snapshot_view(), lthash_hex: "" }
+        let mv = f8_make_meta_view(exact)
+        let hc = rpc_accounts.HotAccountCache.new(1_048_576u64, 1_024u64)
+
+        let bob_s = codec.key_to_base58(F8_BOB)
+        let mint_s = codec.key_to_base58(F8_OLD_MINT)
+        let bob_ata_s = codec.key_to_base58(F8_BOB_ATA)
+
+        // 1. Untouched getBalance -> inline at X+1, 0 engine requests!
+        let r_bal = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(1u64),
+            "getBalance",
+            .Array([.Str(bob_s.clone())]),
+            false,
+            true,
+            false,
+            0u64,
+            sv,
+            mv,
+            mut hc,
+        )
+        let .Some((resp_bal, src_bal)) = move r_bal else { assert false; return }
+        assert src_bal == "blood-state"
+        assert f8_result_slot(resp_bal) == .Some(F8_X + 1u64)
+        assert match f8_result_value(resp_bal) { .Some(v) => v.as_u64() == .Some(700u64), .None => false }
+
+        // 2. Untouched getAccountInfo -> inline at X+1, 0 engine requests!
+        let r_info = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(2u64),
+            "getAccountInfo",
+            .Array([.Str(bob_s.clone()), .Object([("encoding", .Str("base64"))])]),
+            false,
+            true,
+            false,
+            0u64,
+            sv,
+            mv,
+            mut hc,
+        )
+        let .Some((resp_info, src_info)) = move r_info else { assert false; return }
+        assert src_info == "blood-state"
+        assert f8_result_slot(resp_info) == .Some(F8_X + 1u64)
+
+        // 3. Untouched getMultipleAccounts -> inline at X+1, 0 engine requests!
+        let r_multi = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(3u64),
+            "getMultipleAccounts",
+            .Array([.Array([.Str(bob_s.clone()), .Str(codec.key_to_base58(F8_NOBODY))]), .Object([("encoding", .Str("base64"))])]),
+            false,
+            true,
+            false,
+            0u64,
+            sv,
+            mv,
+            mut hc,
+        )
+        let .Some((resp_multi, src_multi)) = move r_multi else { assert false; return }
+        assert src_multi == "blood-state"
+        assert f8_result_slot(resp_multi) == .Some(F8_X + 1u64)
+
+        // 4. Untouched getTokenAccountBalance & getTokenSupply -> inline at X+1!
+        let r_tb = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(4u64),
+            "getTokenAccountBalance",
+            .Array([.Str(bob_ata_s.clone())]),
+            false,
+            true,
+            false,
+            0u64,
+            sv,
+            mv,
+            mut hc,
+        )
+        let .Some((resp_tb, src_tb)) = move r_tb else { assert false; return }
+        assert src_tb == "blood-state"
+        assert f8_result_slot(resp_tb) == .Some(F8_X + 1u64)
+
+        let r_sup = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(5u64),
+            "getTokenSupply",
+            .Array([.Str(mint_s.clone())]),
+            false,
+            true,
+            false,
+            0u64,
+            sv,
+            mv,
+            mut hc,
+        )
+        let .Some((resp_sup, src_sup)) = move r_sup else { assert false; return }
+        assert src_sup == "blood-state"
+        assert f8_result_slot(resp_sup) == .Some(F8_X + 1u64)
+
+        // 5. Untouched getTokenAccountsByOwner -> inline at X, 0 engine requests!
+        let r_owner = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(6u64),
+            "getTokenAccountsByOwner",
+            .Array([
+                .Str(bob_s.clone()),
+                .Object([("programId", .Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)))]),
+                .Object([("encoding", .Str("jsonParsed"))]),
+            ]),
+            false,
+            true,
+            false,
+            0u64,
+            sv,
+            mv,
+            mut hc,
+        )
+        let .Some((resp_owner, src_owner)) = move r_owner else { assert false; return }
+        assert src_owner == "blood-state"
+        assert f8_result_slot(resp_owner) == .Some(F8_X)
+
+        // 6. Runtime-written accounts (SYSVAR_CLOCK_ID & INCINERATOR_ID) NEVER defer to engine!
+        let r_clock = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(7u64),
+            "getAccountInfo",
+            .Array([.Str(codec.key_to_base58(codec.SYSVAR_CLOCK_ID)), .Object([("encoding", .Str("base64"))])]),
+            false,
+            true,
+            false,
+            0u64,
+            sv,
+            mv,
+            mut hc,
+        )
+        assert r_clock is .Some(_)
+
+        let r_incin = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(8u64),
+            "getBalance",
+            .Array([.Str(codec.key_to_base58(codec.INCINERATOR_ID))]),
+            false,
+            true,
+            false,
+            0u64,
+            sv,
+            mv,
+            mut hc,
+        )
+        assert r_incin is .Some(_)
+
+        // ZERO engine HTTP requests were ever made!
+        assert standin.state.with_mutex { m => m.req_count() } == 0u64
+    }
+}
+
+// ============================================================================
+// Test 3: Freshly Written Accounts Defer Inline & Succeed via Worker in < 50 ms
+// ============================================================================
+
+test "live_engine_now: freshly written accounts defer inline and return live engine data within 50 ms with X-Send-Key" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("f8_live_rpc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let standin = F8MockStandIn.start()?
+        defer standin.close()
+
+        let secret_key = "secret-send-key-f8-only"
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = "${standin.url}/"
+        cfg.send_key = secret_key.clone()
+        let .Some(handle) = start_live_engine_now(cfg, stop_flag) else { assert false; return }
+        defer handle.close()
+        assert handle.node_url() == standin.url
+
+        let (store, idx, exact) = f8_seed_world(tmp.path(), F8_X, [
+            (F8_ALICE, f8_wallet(500u64)),
+            (F8_BOB, f8_wallet(700u64)),
+            (F8_OLD_MINT, f8_mint(6u8, 10_000u64)),
+            (F8_ALICE_ATA, f8_token(F8_OLD_MINT, F8_ALICE, 100u64)),
+        ])?
+        // Block X+1 writes alice, new_coin (brand new mint), new_pouch (brand new token acct), and alice_ata!
+        exact.record_block(
+            F8_X + 1u64,
+            F8_X,
+            f8_key_n(0x42u8, 1u64),
+            [F8_ALICE, F8_NEW_COIN, F8_NEW_POUCH, F8_ALICE_ATA],
+            true,
+        )
+        standin.state.with_mutex { mut m =>
+            m.execute(F8_X + 1u64, [
+                (F8_ALICE, .Some(f8_wallet(333u64))),
+                (F8_NEW_COIN, .Some(f8_mint(6u8, 1_000_000u64))),
+                (F8_NEW_POUCH, .Some(f8_token(F8_NEW_COIN, F8_ALICE, 600u64))),
+                (F8_ALICE_ATA, .Some(f8_token(F8_OLD_MINT, F8_ALICE, 999u64))),
+            ])
+        }
+
+        let sv = StoreViews { acct_view: store.view(), idx_view: idx.snapshot_view(), lthash_hex: "" }
+        let mv = f8_make_meta_view(exact)
+        let stores_cell = evloop.PublishedCell.new(StoreViews {
+            acct_view: store.view(),
+            idx_view: idx.snapshot_view(),
+            lthash_hex: "",
+        })
+        let meta_cell = evloop.PublishedCell.new(f8_make_meta_view(exact))
+        defer stores_cell.release()
+        defer meta_cell.release()
+
+        let worker_now = handle.share_client()
+        defer rpc_accounts.EngineNowClient.close(move worker_now)
+
+        let hc = rpc_accounts.HotAccountCache.new(1_048_576u64, 1_024u64)
+
+        let alice_s = codec.key_to_base58(F8_ALICE)
+        let bob_s = codec.key_to_base58(F8_BOB)
+        let new_coin_s = codec.key_to_base58(F8_NEW_COIN)
+        let new_pouch_s = codec.key_to_base58(F8_NEW_POUCH)
+        let alice_ata_s = codec.key_to_base58(F8_ALICE_ATA)
+        let nobody_s = codec.key_to_base58(F8_NOBODY)
+
+        // (1) getBalance(alice): defers inline (.None), worker answers 333 at X+1 in < 50 ms!
+        let p_bal = codec.JsonValue.Array([.Str(alice_s.clone()), .Object([("commitment", .Str("confirmed"))])])
+        assert try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(1u64), "getBalance", clone_json(p_bal), false, true, false, 0u64, sv, mv, mut hc,
+        ) is .None
+        let t0 = std.sys.Clock.now()
+        let (r_bal, src_bal) = eval_account_rpc_worker_with_engine(
+            .Uint(1u64), "getBalance", clone_json(p_bal), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        let dt_bal_ms = (std.sys.Clock.now().saturating_sub(t0)) / 1_000_000u64
+        assert dt_bal_ms < 50u64
+        assert src_bal == "blood-svm"
+        assert f8_result_slot(r_bal) == .Some(F8_X + 1u64)
+        assert match f8_result_value(r_bal) { .Some(v) => v.as_u64() == .Some(333u64), .None => false }
+
+        // (2) getAccountInfo(new_coin, base64) & getAccountInfo(new_pouch, jsonParsed): defer + < 50 ms!
+        let p_info = codec.JsonValue.Array([.Str(new_coin_s.clone()), .Object([("encoding", .Str("base64"))])])
+        assert try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(2u64), "getAccountInfo", clone_json(p_info), false, true, false, 0u64, sv, mv, mut hc,
+        ) is .None
+        let t1 = std.sys.Clock.now()
+        let (r_info, src_info) = eval_account_rpc_worker_with_engine(
+            .Uint(2u64), "getAccountInfo", clone_json(p_info), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        let dt_info_ms = (std.sys.Clock.now().saturating_sub(t1)) / 1_000_000u64
+        assert dt_info_ms < 50u64
+        assert src_info == "blood-svm"
+        assert f8_result_slot(r_info) == .Some(F8_X + 1u64)
+        let .Some(v_info) = f8_result_value(r_info) else { assert false; return }
+        assert f8_json_u64(v_info, "lamports") == .Some(1_461_600u64)
+        assert f8_json_u64(v_info, "rentEpoch") == .Some(std.u64.MAX)
+
+        // (3) getMultipleAccounts([bob (untouched), alice (updated), new_coin (brand new), nobody (absent)])
+        let p_multi = codec.JsonValue.Array([
+            .Array([.Str(bob_s.clone()), .Str(alice_s.clone()), .Str(new_coin_s.clone()), .Str(nobody_s.clone())]),
+            .Object([("encoding", .Str("base64"))]),
+        ])
+        assert try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(3u64), "getMultipleAccounts", clone_json(p_multi), false, true, false, 0u64, sv, mv, mut hc,
+        ) is .None
+        let t2 = std.sys.Clock.now()
+        let (r_multi, src_multi) = eval_account_rpc_worker_with_engine(
+            .Uint(3u64), "getMultipleAccounts", clone_json(p_multi), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        let dt_multi_ms = (std.sys.Clock.now().saturating_sub(t2)) / 1_000_000u64
+        assert dt_multi_ms < 50u64
+        assert src_multi == "blood-svm"
+        assert f8_result_slot(r_multi) == .Some(F8_X + 1u64)
+        let .Some(.Array(m_rows)) = f8_result_value(r_multi) else { assert false; return }
+        assert m_rows.len() == 4u64
+        assert f8_json_u64(m_rows[0], "lamports") == .Some(700u64)
+        assert f8_json_u64(m_rows[1], "lamports") == .Some(333u64)
+        assert f8_json_u64(m_rows[2], "lamports") == .Some(1_461_600u64)
+        assert m_rows[3].is_null()
+
+        // (4) getTokenAccountsByOwner(alice, jsonParsed): defers inline (.None), worker refreshes alice_ata -> 999 at X+1 in < 50 ms!
+        let p_owner = codec.JsonValue.Array([
+            .Str(alice_s.clone()),
+            .Object([("programId", .Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)))]),
+            .Object([("encoding", .Str("jsonParsed"))]),
+        ])
+        assert try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(4u64), "getTokenAccountsByOwner", clone_json(p_owner), false, true, false, 0u64, sv, mv, mut hc,
+        ) is .None
+        let t3 = std.sys.Clock.now()
+        let (r_owner, src_owner) = eval_account_rpc_worker_with_engine(
+            .Uint(4u64), "getTokenAccountsByOwner", clone_json(p_owner), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        let dt_owner_ms = (std.sys.Clock.now().saturating_sub(t3)) / 1_000_000u64
+        assert dt_owner_ms < 50u64
+        assert src_owner == "blood-svm"
+        assert f8_result_slot(r_owner) == .Some(F8_X + 1u64)
+        let .Some(.Array(owner_items)) = f8_result_value(r_owner) else { assert false; return }
+        assert owner_items.len() == 1u64
+        assert f8_json_str(owner_items[0], "pubkey") == .Some(alice_ata_s.clone())
+        let .Some(oa) = json_field(owner_items[0], "account") else { assert false; return }
+        let .Some(od) = json_field(oa, "data") else { assert false; return }
+        let .Some(op) = json_field(od, "parsed") else { assert false; return }
+        let .Some(oi) = json_field(op, "info") else { assert false; return }
+        let .Some(ota) = json_field(oi, "tokenAmount") else { assert false; return }
+        assert f8_json_str(ota, "amount") == .Some("999")
+        assert f8_json_str(ota, "uiAmountString") == .Some("0.000999")
+
+        // (5) Newly created getTokenAccountBalance(new_pouch) & getTokenSupply(new_coin): defer inline & succeed!
+        let p_tb = codec.JsonValue.Array([.Str(new_pouch_s.clone())])
+        assert try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(5u64), "getTokenAccountBalance", clone_json(p_tb), false, true, false, 0u64, sv, mv, mut hc,
+        ) is .None
+        let (r_tb, src_tb) = eval_account_rpc_worker_with_engine(
+            .Uint(5u64), "getTokenAccountBalance", clone_json(p_tb), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        assert src_tb == "blood-svm"
+        assert f8_result_slot(r_tb) == .Some(F8_X + 1u64)
+        let .Some(v_tb) = f8_result_value(r_tb) else { assert false; return }
+        assert f8_json_str(v_tb, "uiAmountString") == .Some("0.0006")
+
+        let p_sup = codec.JsonValue.Array([.Str(new_coin_s.clone())])
+        assert try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(6u64), "getTokenSupply", clone_json(p_sup), false, true, false, 0u64, sv, mv, mut hc,
+        ) is .None
+        let (r_sup, src_sup) = eval_account_rpc_worker_with_engine(
+            .Uint(6u64), "getTokenSupply", clone_json(p_sup), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        assert src_sup == "blood-svm"
+        assert f8_result_slot(r_sup) == .Some(F8_X + 1u64)
+        let .Some(v_sup) = f8_result_value(r_sup) else { assert false; return }
+        assert f8_json_str(v_sup, "amount") == .Some("1000000")
+
+        // Verify X-Send-Key arrived strictly on POST /market/rpc/accounts for EVERY engine HTTP call!
+        standin.state.with_mutex { m =>
+            assert m.req_paths.len() > 0u64
+            for i in 0u64..m.req_paths.len() {
+                assert m.req_paths[i] == "/market/rpc/accounts"
+                assert m.req_send_keys[i] == .Some(secret_key.clone())
+            }
+        }
+
+        // Closed token account in block X+2 disappears from getTokenAccountsByOwner!
+        exact.record_block(F8_X + 2u64, F8_X + 1u64, f8_key_n(0x42u8, 2u64), [F8_ALICE_ATA], true)
+        meta_cell.swap(f8_make_meta_view(exact))
+        standin.state.with_mutex { mut m =>
+            m.execute(F8_X + 2u64, [(F8_ALICE_ATA, .None)])
+        }
+        let (r_owner_closed, src_closed) = eval_account_rpc_worker_with_engine(
+            .Uint(7u64), "getTokenAccountsByOwner", clone_json(p_owner), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        assert src_closed == "blood-svm"
+        assert f8_result_slot(r_owner_closed) == .Some(F8_X + 2u64)
+        let .Some(.Array(closed_items)) = f8_result_value(r_owner_closed) else { assert false; return }
+        assert closed_items.is_empty()
+
+        // Cache pruning on layer advance!
+        assert handle.cache_len() > 0u64
+        handle.forget(F8_X + 2u64)
+        assert handle.cache_len() == 0u64 && handle.cache_bytes() == 0u64
+    }
+}
+
+// ============================================================================
+// Test 4: `is_engine_wrong == true` Suppresses Engine Queries & Returns `-32016`
+// ============================================================================
+
+test "live_engine_now: is_engine_wrong suppresses engine queries and returns -32016 when stale or minContextSlot" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("f8_wrong-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let standin = F8MockStandIn.start()?
+        defer standin.close()
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = standin.url.clone()
+        let .Some(handle) = start_live_engine_now(cfg, stop_flag) else { assert false; return }
+        defer handle.close()
+
+        let (store, idx, exact) = f8_seed_world(tmp.path(), F8_X, [(F8_ALICE, f8_wallet(500u64))])?
+        exact.record_block(F8_X + 1u64, F8_X, f8_key_n(0x43u8, 1u64), [F8_ALICE], true)
+        standin.state.with_mutex { mut m =>
+            m.bank_hash_verified = true
+            m.execute(F8_X + 1u64, [(F8_ALICE, .Some(f8_wallet(999u64)))])
+        }
+
+        let stores_cell = evloop.PublishedCell.new(StoreViews {
+            acct_view: store.view(),
+            idx_view: idx.snapshot_view(),
+            lthash_hex: "",
+        })
+        let meta_cell = evloop.PublishedCell.new(f8_make_meta_view(exact))
+        defer stores_cell.release()
+        defer meta_cell.release()
+
+        let worker_now = handle.share_client()
+        defer rpc_accounts.EngineNowClient.close(move worker_now)
+
+        let alice_s = codec.key_to_base58(F8_ALICE)
+        let p_mcs = codec.JsonValue.Array([
+            .Str(alice_s.clone()),
+            .Object([("commitment", .Str("confirmed")), ("minContextSlot", .Uint(F8_X + 1u64))]),
+        ])
+        let p_plain = codec.JsonValue.Array([.Str(alice_s.clone())])
+
+        // 1. Engine healthy: populates cache and answers minContextSlot=X+1 with 999!
+        let (r_ok, src_ok) = eval_account_rpc_worker_with_engine(
+            .Uint(1u64), "getBalance", clone_json(p_mcs), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        assert src_ok == "blood-svm"
+        assert f8_result_slot(r_ok) == .Some(F8_X + 1u64)
+        assert match f8_result_value(r_ok) { .Some(v) => v.as_u64() == .Some(999u64), .None => false }
+        assert standin.state.with_mutex { m => m.req_count() } == 1u64
+        standin.state.with_mutex { mut m => m.clear_reqs() }
+
+        // 2. Mark engine wrong! Even cached answers MUST NOT be used, and 0 HTTP calls are sent!
+        handle.set_engine_wrong(true)
+        assert handle.is_engine_wrong() == true
+        assert worker_now.is_engine_wrong() == true
+
+        let sv = StoreViews { acct_view: store.view(), idx_view: idx.snapshot_view(), lthash_hex: "" }
+        let mv = f8_make_meta_view(exact)
+        let hc = rpc_accounts.HotAccountCache.new(1_048_576u64, 1_024u64)
+
+        // 2a. With minContextSlot=X+1 (written at X+1): inline returns -32016 directly, worker returns -32016!
+        let inl_mcs = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(2u64), "getBalance", clone_json(p_mcs), false, true, true, 0u64, sv, mv, mut hc,
+        )
+        let .Some((resp_inl_mcs, _)) = move inl_mcs else { assert false; return }
+        assert f8_rpc_error_code(resp_inl_mcs) == .Some(ERR_NOT_EXACT)
+
+        let (resp_w_mcs, src_w_mcs) = eval_account_rpc_worker_with_engine(
+            .Uint(3u64), "getBalance", clone_json(p_mcs), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        assert src_w_mcs == "blood-state"
+        assert f8_rpc_error_code(resp_w_mcs) == .Some(ERR_NOT_EXACT)
+
+        // 2b. Plain getBalance when snapshot is recent falls back to snapshot X (500, NOT cached 999!).
+        let (resp_w_plain, src_w_plain) = eval_account_rpc_worker_with_engine(
+            .Uint(4u64), "getBalance", clone_json(p_plain), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        assert src_w_plain == "blood-state"
+        assert f8_result_slot(resp_w_plain) == .Some(F8_X)
+        assert match f8_result_value(resp_w_plain) { .Some(v) => v.as_u64() == .Some(500u64), .None => false }
+
+        // 2c. No-snapshot (`exact_slot == 0`) with `is_engine_wrong == true`: returns `-32016` and 0 HTTP calls!
+        let empty_exact = tap.ExactState.new(0u64, 0u64)
+        meta_cell.swap(f8_make_meta_view(empty_exact))
+        let (resp_nosnap_wrong, _) = eval_account_rpc_worker_with_engine(
+            .Uint(5u64), "getBalance", clone_json(p_plain), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        assert f8_rpc_error_code(resp_nosnap_wrong) == .Some(ERR_NOT_EXACT)
+        assert standin.state.with_mutex { m => m.req_count() } == 0u64
+
+        // 3. Engine recovers (`is_engine_wrong == false`): no-snapshot `getBalance` now succeeds via verified engine!
+        handle.set_engine_wrong(false)
+        assert handle.is_engine_wrong() == false
+        let (resp_nosnap_ok, src_nosnap_ok) = eval_account_rpc_worker_with_engine(
+            .Uint(6u64), "getBalance", clone_json(p_plain), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        assert src_nosnap_ok == "blood-svm"
+        assert f8_result_slot(resp_nosnap_ok) == .Some(F8_X + 1u64)
+        assert match f8_result_value(resp_nosnap_ok) { .Some(v) => v.as_u64() == .Some(999u64), .None => false }
+        assert standin.state.with_mutex { m => m.req_count() } == 1u64
+    }
+}
+
+// ============================================================================
+// Test 5: `want_proof` / `bloodProof: true`, `minContextSlot`, & `votor_finalized_slot`
+// ============================================================================
+
+test "live_engine_now: respects bloodProof, want_proof, minContextSlot, and votor_finalized_slot cap" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("f8_guards-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let standin = F8MockStandIn.start()?
+        defer standin.close()
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = standin.url.clone()
+        let .Some(handle) = start_live_engine_now(cfg, stop_flag) else { assert false; return }
+        defer handle.close()
+
+        let (store, idx, exact) = f8_seed_world(tmp.path(), F8_X, [
+            (F8_ALICE, f8_wallet(500u64)),
+            (F8_OLD_MINT, f8_mint(6u8, 10_000u64)),
+            (F8_ALICE_ATA, f8_token(F8_OLD_MINT, F8_ALICE, 100u64)),
+        ])?
+        // Blocks X+1..X+5; alice & alice_ata written at X+2.
+        exact.record_block(F8_X + 1u64, F8_X, f8_key_n(0x44u8, 1u64), [], true)
+        exact.record_block(F8_X + 2u64, F8_X + 1u64, f8_key_n(0x44u8, 2u64), [F8_ALICE, F8_ALICE_ATA], true)
+        for s in (F8_X + 3u64)..=(F8_X + 5u64) {
+            exact.record_block(s, s - 1u64, f8_key_n(0x44u8, s - F8_X), [], true)
+        }
+        standin.state.with_mutex { mut m =>
+            m.execute(F8_X + 5u64, [
+                (F8_ALICE, .Some(f8_wallet(888u64))),
+                (F8_ALICE_ATA, .Some(f8_token(F8_OLD_MINT, F8_ALICE, 777u64))),
+            ])
+        }
+
+        let stores_cell = evloop.PublishedCell.new(StoreViews {
+            acct_view: store.view(),
+            idx_view: idx.snapshot_view(),
+            lthash_hex: "",
+        })
+        let meta_cell = evloop.PublishedCell.new(f8_make_meta_view(exact))
+        defer stores_cell.release()
+        defer meta_cell.release()
+
+        let worker_now = handle.share_client()
+        defer rpc_accounts.EngineNowClient.close(move worker_now)
+
+        let sv = StoreViews { acct_view: store.view(), idx_view: idx.snapshot_view(), lthash_hex: "" }
+        let mv = f8_make_meta_view(exact)
+        let hc = rpc_accounts.HotAccountCache.new(1_048_576u64, 1_024u64)
+        let alice_s = codec.key_to_base58(F8_ALICE)
+
+        // 1. bloodProof: true -> NEVER defers, NEVER asks engine, returns snapshot X ("blood-state").
+        let p_bp = codec.JsonValue.Array([.Str(alice_s.clone()), .Object([("bloodProof", .Bool(true))])])
+        let inl_bp = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(1u64), "getBalance", clone_json(p_bp), false, true, false, 0u64, sv, mv, mut hc,
+        )
+        let .Some((r_inl_bp, s_inl_bp)) = move inl_bp else { assert false; return }
+        assert s_inl_bp == "blood-state" && f8_result_slot(r_inl_bp) == .Some(F8_X)
+
+        let (r_w_bp, s_w_bp) = eval_account_rpc_worker_with_engine(
+            .Uint(2u64), "getBalance", clone_json(p_bp), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        assert s_w_bp == "blood-state" && rpc_accounts.can_attach_proof_receipt(s_w_bp)
+        assert f8_result_slot(r_w_bp) == .Some(F8_X)
+        assert match f8_result_value(r_w_bp) { .Some(v) => v.as_u64() == .Some(500u64), .None => false }
+
+        // 2. want_proof == true on getTokenAccountsByOwner -> NEVER asks engine!
+        let p_owner = codec.JsonValue.Array([
+            .Str(alice_s.clone()),
+            .Object([("programId", .Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)))]),
+            .Object([("encoding", .Str("jsonParsed"))]),
+        ])
+        let (r_owner_wp, s_owner_wp) = eval_account_rpc_worker_with_engine(
+            .Uint(3u64), "getTokenAccountsByOwner", clone_json(p_owner), true, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        assert s_owner_wp == "blood-state" && f8_result_slot(r_owner_wp) == .Some(F8_X)
+
+        // 3. Unreachable minContextSlot > tip -> inline returns -32016 immediately, 0 engine calls!
+        let p_mcs_hi = codec.JsonValue.Array([
+            .Str(alice_s.clone()),
+            .Object([("minContextSlot", .Uint(F8_X + 99u64))]),
+        ])
+        let inl_mcs_hi = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(4u64), "getBalance", clone_json(p_mcs_hi), false, true, false, 0u64, sv, mv, mut hc,
+        )
+        let .Some((r_mcs_hi, _)) = move inl_mcs_hi else { assert false; return }
+        assert f8_rpc_error_code(r_mcs_hi) == .Some(ERR_NOT_EXACT)
+
+        // 4. Finalized with votor_finalized_slot == 0 (tip=X+5 -> 32-slot lag = X-27 < X+2): stays at X, 0 engine calls!
+        let p_fin = codec.JsonValue.Array([.Str(alice_s.clone()), .Object([("commitment", .Str("finalized"))])])
+        let inl_fin0 = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(5u64), "getBalance", clone_json(p_fin), false, true, false, 0u64, sv, mv, mut hc,
+        )
+        let .Some((r_fin0, s_fin0)) = move inl_fin0 else { assert false; return }
+        assert s_fin0 == "blood-state" && f8_result_slot(r_fin0) == .Some(F8_X)
+        assert match f8_result_value(r_fin0) { .Some(v) => v.as_u64() == .Some(500u64), .None => false }
+
+        // ZERO engine HTTP requests up to this point!
+        assert standin.state.with_mutex { m => m.req_count() } == 0u64
+
+        // 5. Finalized with votor_finalized_slot = X+3 (>= X+2 write!): defers inline & answers live 888 at X+3!
+        assert try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(6u64), "getBalance", clone_json(p_fin), false, true, false, F8_X + 3u64, sv, mv, mut hc,
+        ) is .None
+        let (r_fin_v, s_fin_v) = eval_account_rpc_worker_with_engine(
+            .Uint(6u64), "getBalance", clone_json(p_fin), false, F8_X + 3u64, stores_cell, meta_cell, worker_now,
+        )
+        assert s_fin_v == "blood-svm"
+        assert f8_result_slot(r_fin_v) == .Some(F8_X + 3u64)
+        assert match f8_result_value(r_fin_v) { .Some(v) => v.as_u64() == .Some(888u64), .None => false }
+        assert standin.state.with_mutex { m => m.req_count() } == 1u64
+
+        // 6. Advance tip to X+40 (32-slot lag = X+8 >= X+2), but set votor_finalized_slot = X+1 (< X+2):
+        // Votor cap MUST keep finalized answer at X (500, blood-state), NOT leak unfinalized X+2 write!
+        for s in (F8_X + 6u64)..=(F8_X + 40u64) {
+            exact.record_block(s, s - 1u64, f8_key_n(0x44u8, s - F8_X), [], true)
+        }
+        let mv40 = f8_make_meta_view(exact)
+        meta_cell.swap(f8_make_meta_view(exact))
+        standin.state.with_mutex { mut m => m.clear_reqs() }
+
+        let inl_vcap = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(7u64), "getBalance", clone_json(p_fin), false, true, false, F8_X + 1u64, sv, mv40, mut hc,
+        )
+        let .Some((r_vcap_inl, s_vcap_inl)) = move inl_vcap else { assert false; return }
+        assert s_vcap_inl == "blood-state" && f8_result_slot(r_vcap_inl) == .Some(F8_X)
+
+        let (r_vcap_w, s_vcap_w) = eval_account_rpc_worker_with_engine(
+            .Uint(8u64), "getBalance", clone_json(p_fin), false, F8_X + 1u64, stores_cell, meta_cell, worker_now,
+        )
+        assert s_vcap_w == "blood-state" && f8_result_slot(r_vcap_w) == .Some(F8_X)
+        assert match f8_result_value(r_vcap_w) { .Some(v) => v.as_u64() == .Some(500u64), .None => false }
+        assert standin.state.with_mutex { m => m.req_count() } == 0u64
+    }
+}
+
+// ============================================================================
+// Test 6: Live `accountSubscribe` & `programSubscribe` Push (Processed/Confirmed,
+//         NEVER Finalized when unchecked, `is_engine_wrong`, `WATCHED_MAX`, batching)
+// ============================================================================
+
+test "live_engine_now: accountSubscribe and programSubscribe receive live engine pushes at Processed/Confirmed and never Finalized" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("f8_ws_push-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let standin = F8MockStandIn.start()?
+        defer standin.close()
+
+        let secret_key = "ws-push-secret-key"
+
+        let (store, idx, exact) = f8_seed_world(tmp.path(), F8_X, [
+            (F8_ALICE, f8_wallet(500u64)),
+            (F8_DEX_POOL, f8_acct(F8_DEX_PROG, 200u64, [1u8, 2u8])),
+            (F8_BOB, f8_wallet(700u64)),
+            (codec.SYSVAR_CLOCK_ID, f8_acct(codec.SYSVAR_OWNER_ID, 1u64, [0u8; 40].to_vec())),
+        ])?
+        exact.record_block(
+            F8_X + 1u64,
+            F8_X,
+            f8_key_n(0x51u8, 1u64),
+            [F8_ALICE, F8_NEW_DEX_POOL, F8_BOB, codec.SYSVAR_CLOCK_ID, codec.INCINERATOR_ID],
+            true,
+        )
+
+        // Engine has unchecked bankHashVerified=false at X+1!
+        standin.state.with_mutex { mut m =>
+            m.bank_hash_verified = false
+            m.execute(F8_X + 1u64, [
+                (F8_ALICE, .Some(f8_wallet(1_234u64))),
+                (F8_NEW_DEX_POOL, .Some(f8_acct(F8_DEX_PROG, 4_567u64, [9u8, 8u8]))),
+                (codec.SYSVAR_CLOCK_ID, .Some(f8_acct(codec.SYSVAR_OWNER_ID, 2u64, [1u8; 40].to_vec()))),
+                (codec.INCINERATOR_ID, .Some(f8_wallet(3u64))),
+            ])
+        }
+
+        let hub = streams.SubscriptionHub.new()
+        // Even when root is at X+1, unchecked SureEngine (bankHashVerified=false) MUST NEVER reach Finalized!
+        hub.publish_root(F8_X + 1u64)
+        let cid = hub.register_client()?
+        let form = streams.AccountForm.from_encoding(streams.AccountEncoding.Base64)
+        let sub_a_proc = hub.subscribe_account(cid, F8_ALICE, form, streams.Commitment.Processed) ?? 0u64
+        let sub_a_conf = hub.subscribe_account(cid, F8_ALICE, form, streams.Commitment.Confirmed) ?? 0u64
+        let sub_a_fin = hub.subscribe_account(cid, F8_ALICE, form, streams.Commitment.Finalized) ?? 0u64
+        let sub_p_proc = hub.subscribe_program(
+            cid, F8_DEX_PROG, streams.ProgramSubFilter { form, data_size: .None, memcmp: [] }, streams.Commitment.Processed,
+        ) ?? 0u64
+        let sub_p_conf = hub.subscribe_program(
+            cid, F8_DEX_PROG, streams.ProgramSubFilter { form, data_size: .None, memcmp: [] }, streams.Commitment.Confirmed,
+        ) ?? 0u64
+        let sub_p_fin = hub.subscribe_program(
+            cid, F8_DEX_PROG, streams.ProgramSubFilter { form, data_size: .None, memcmp: [] }, streams.Commitment.Finalized,
+        ) ?? 0u64
+        let sub_clock = hub.subscribe_account(cid, codec.SYSVAR_CLOCK_ID, form, streams.Commitment.Confirmed) ?? 0u64
+        assert sub_a_proc > 0u64 && sub_a_conf > 0u64 && sub_a_fin > 0u64
+        assert sub_p_proc > 0u64 && sub_p_conf > 0u64 && sub_p_fin > 0u64 && sub_clock > 0u64
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+        let wrong_flag = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move wrong_flag)
+        let stores_cell = evloop.PublishedCell.new(StoreViews {
+            acct_view: store.view(),
+            idx_view: idx.snapshot_view(),
+            lthash_hex: "",
+        })
+        defer stores_cell.release()
+        let meta_cell = evloop.PublishedCell.new(f8_make_meta_view(exact))
+        defer meta_cell.release()
+        let watched_cell = evloop.PublishedCell.new(streams.Watched.new())
+        defer watched_cell.release()
+        sync_watched_targets_cell(hub, watched_cell)
+
+        let job_ch = std.sync.Channel.new<EngineWatchedBlockJob>(ENGINE_NOW_WS_QUEUE_CAP)
+        defer job_ch.release()
+        let job_tx = job_ch.sink()
+        defer job_tx.release()
+        let job_rx = job_ch.with_receiver { r => r.share() }
+        let push_ch = evloop.WakingChannel.new<EngineAccountPush>(ENGINE_NOW_PUSH_OUT_CAP, .None)
+        defer push_ch.release()
+        let ws_stats = EngineWsPusherStats.new()
+        defer ws_stats.release()
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = standin.url.clone()
+        cfg.send_key = secret_key.clone()
+
+        let .Some(pusher_t) = start_live_engine_ws_pusher_with_opts(
+            cfg,
+            wrong_flag,
+            stores_cell,
+            meta_cell,
+            watched_cell,
+            move job_rx,
+            push_ch.sink(),
+            ws_stats,
+            [0u64, 20u64],
+            400_000_000u64,
+            stop_flag,
+        ) else { assert false; return }
+        defer {
+            stop_flag.trigger()
+            job_tx.close()
+            let _ = std.sys.Thread.join(move pusher_t)
+        }
+
+        // 1. Send block X+1 job (non-blocking try_send as tap-writer does!)
+        assert job_tx.try_send(EngineWatchedBlockJob {
+            block_slot: F8_X + 1u64,
+            written_keys: [F8_ALICE, F8_NEW_DEX_POOL, F8_BOB, codec.SYSVAR_CLOCK_ID, codec.INCINERATOR_ID],
+        }).is_ok()
+
+        let .Ok(push1) = push_ch.recv_timeout(1_000_000_000u64) else { assert false; return }
+        assert push1.block_slot == F8_X + 1u64
+        assert push1.is_checked == false
+        apply_engine_account_push(mut hub, push1)
+
+        let heard1 = f8_extract_ws_heard(hub.drain_client_messages(cid).view_of())
+        let saw_a_proc = false
+        let saw_a_conf = false
+        let saw_p_proc = false
+        let saw_p_conf = false
+        for item in heard1 {
+            assert item.0 != sub_a_fin
+            assert item.0 != sub_p_fin
+            assert item.0 != sub_clock
+            if item.0 == sub_a_proc && item.1 == F8_X + 1u64 && item.2 == 1_234u64 { saw_a_proc = true }
+            if item.0 == sub_a_conf && item.1 == F8_X + 1u64 && item.2 == 1_234u64 { saw_a_conf = true }
+            if item.0 == sub_p_proc && item.1 == F8_X + 1u64 && item.2 == 4_567u64 { saw_p_proc = true }
+            if item.0 == sub_p_conf && item.1 == F8_X + 1u64 && item.2 == 4_567u64 { saw_p_conf = true }
+        }
+        assert saw_a_proc && saw_a_conf && saw_p_proc && saw_p_conf
+        assert heard1.len() == 4u64
+
+        // Confirm X-Send-Key was delivered to /market/rpc/accounts.
+        standin.state.with_mutex { m =>
+            assert m.req_paths.len() == 1u64
+            assert m.req_paths[0] == "/market/rpc/accounts"
+            assert m.req_send_keys[0] == .Some(secret_key.clone())
+        }
+        standin.state.with_mutex { mut m => m.clear_reqs() }
+
+        // 2. When is_engine_wrong == true, block X+2 makes ZERO engine HTTP requests!
+        wrong_flag.with { a => a.store(1u64, std.sync.Ordering.Release) }
+        exact.record_block(F8_X + 2u64, F8_X + 1u64, f8_key_n(0x51u8, 2u64), [F8_ALICE], true)
+        meta_cell.swap(f8_make_meta_view(exact))
+        standin.state.with_mutex { mut m => m.execute(F8_X + 2u64, [(F8_ALICE, .Some(f8_wallet(2_222u64)))]) }
+        assert job_tx.try_send(EngineWatchedBlockJob {
+            block_slot: F8_X + 2u64,
+            written_keys: [F8_ALICE],
+        }).is_ok()
+
+        // Wait briefly for worker to process and skip the job.
+        for _ in 0u64..40u64 {
+            if ws_stats.snapshot().jobs_skipped_wrong >= 1u64 { break }
+            std.sys.Clock.sleep(std.time.millis(10i64))
+        }
+        assert ws_stats.snapshot().jobs_skipped_wrong == 1u64
+        assert standin.state.with_mutex { m => m.req_count() } == 0u64
+        assert push_ch.try_recv().is_err()
+
+        // 3. Recover engine & test verified bankHashVerified == true:
+        // Before root reaches X+3, Finalized still waits; once rooted at X+3, checked Engine reaches Finalized!
+        wrong_flag.with { a => a.store(0u64, std.sync.Ordering.Release) }
+        hub.publish_root(F8_X + 3u64)
+        exact.record_block(F8_X + 3u64, F8_X + 2u64, f8_key_n(0x51u8, 3u64), [F8_ALICE], true)
+        meta_cell.swap(f8_make_meta_view(exact))
+        standin.state.with_mutex { mut m =>
+            m.bank_hash_verified = true
+            m.execute(F8_X + 3u64, [(F8_ALICE, .Some(f8_wallet(3_333u64)))])
+        }
+        assert job_tx.try_send(EngineWatchedBlockJob {
+            block_slot: F8_X + 3u64,
+            written_keys: [F8_ALICE],
+        }).is_ok()
+        let .Ok(push3) = push_ch.recv_timeout(1_000_000_000u64) else { assert false; return }
+        assert push3.is_checked == true
+        apply_engine_account_push(mut hub, push3)
+        let heard3 = f8_extract_ws_heard(hub.drain_client_messages(cid).view_of())
+        let saw_a_fin3 = false
+        for item in heard3 {
+            if item.0 == sub_a_fin && item.1 == F8_X + 3u64 && item.2 == 3_333u64 { saw_a_fin3 = true }
+        }
+        assert saw_a_fin3
+
+        // 4. Verify WATCHED_MAX (1,000) cap and SVM_ACCOUNTS_BATCH_MAX (100) chunking!
+        let many_keys: Vec<codec.Key> = Vec.with_capacity(1_150u64)
+        for i in 0u64..1_150u64 {
+            many_keys.push(f8_key_n(0x77u8, i))
+        }
+        let w_prog = streams.Watched.new()
+        w_prog.programs.insert(F8_DEX_PROG, true)
+        let capped = watched_among_view(store.view(), w_prog, many_keys.view_of())
+        assert capped.len() == streams.WATCHED_MAX
+
+        // Chunk 150 watched keys -> 2 HTTP batches (100 + 50)!
+        let batch_keys: Vec<codec.Key> = Vec.with_capacity(150u64)
+        for i in 0u64..150u64 {
+            batch_keys.push(f8_key_n(0x78u8, i))
+        }
+        standin.state.with_mutex { mut m => m.clear_reqs() }
+        let (_, batch_n) = fetch_watched_changes_from_engine_view(
+            standin.url,
+            secret_key,
+            wrong_flag,
+            stores_cell,
+            meta_cell,
+            w_prog,
+            F8_X + 3u64,
+            batch_keys.view_of(),
+            [0u64],
+            400_000_000u64,
+            stop_flag,
+        )
+        assert batch_n == 2u64
+        standin.state.with_mutex { m =>
+            assert m.req_key_counts.len() == 2u64
+            assert m.req_key_counts[0] == streams.SVM_ACCOUNTS_BATCH_MAX
+            assert m.req_key_counts[1] == 50u64
+        }
+
+        // 5. Direct bridge `poll_and_push_watched_from_engine` respects is_engine_wrong too.
+        standin.state.with_mutex { mut m => m.clear_reqs() }
+        assert poll_and_push_watched_from_engine(
+            standin.url, secret_key, true, store, exact, mut hub, F8_X + 3u64, [F8_ALICE],
+        ) == 0u64
+        assert standin.state.with_mutex { m => m.req_count() } == 0u64
+    }
+}
+
+// ============================================================================
+// Test 7: Clean Shutdown Within `<= 1 s` on `stop_flag` (Even Mid-Stall!)
+// ============================================================================
+
+test "live_engine_now: clean shutdown within 1 s on stop_flag trigger even against a stalling engine" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("f8_shutdown-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let standin = F8MockStandIn.start()?
+        defer standin.close()
+
+        // Make the stand-in stall 700 ms on any request (exceeding the 400 ms per-request deadline).
+        standin.state.with_mutex { mut m =>
+            m.stall_ms = 700u64
+            m.execute(F8_X + 1u64, [(F8_ALICE, .Some(f8_wallet(444u64)))])
+        }
+
+        let (store, idx, exact) = f8_seed_world(tmp.path(), F8_X, [(F8_ALICE, f8_wallet(500u64))])?
+        exact.record_block(F8_X + 1u64, F8_X, f8_key_n(0x61u8, 1u64), [F8_ALICE], true)
+
+        let hub = streams.SubscriptionHub.new()
+        // Even when root is at X+1, unchecked SureEngine (bankHashVerified=false) MUST NEVER reach Finalized!
+        hub.publish_root(F8_X + 1u64)
+        let cid = hub.register_client()?
+        let form = streams.AccountForm.from_encoding(streams.AccountEncoding.Base64)
+        let _ = hub.subscribe_account(cid, F8_ALICE, form, streams.Commitment.Confirmed)
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = standin.url.clone()
+
+        let .Some(handle) = start_live_engine_now(cfg, stop_flag) else { assert false; return }
+        let wrong_flag = handle.share_wrong_flag()
+        defer std.sync.Shared.release_atomic(move wrong_flag)
+
+        let stores_cell = evloop.PublishedCell.new(StoreViews {
+            acct_view: store.view(),
+            idx_view: idx.snapshot_view(),
+            lthash_hex: "",
+        })
+        defer stores_cell.release()
+        let meta_cell = evloop.PublishedCell.new(f8_make_meta_view(exact))
+        defer meta_cell.release()
+        let watched_cell = evloop.PublishedCell.new(streams.Watched.new())
+        defer watched_cell.release()
+        sync_watched_targets_cell(hub, watched_cell)
+
+        let job_ch = std.sync.Channel.new<EngineWatchedBlockJob>(8u64)
+        defer job_ch.release()
+        let job_tx = job_ch.sink()
+        defer job_tx.release()
+        let job_rx = job_ch.with_receiver { r => r.share() }
+        let push_ch = evloop.WakingChannel.new<EngineAccountPush>(8u64, .None)
+        defer push_ch.release()
+        let ws_stats = EngineWsPusherStats.new()
+        defer ws_stats.release()
+
+        let pusher_opt = start_live_engine_ws_pusher(
+            cfg,
+            wrong_flag,
+            stores_cell,
+            meta_cell,
+            watched_cell,
+            move job_rx,
+            push_ch.sink(),
+            ws_stats,
+            stop_flag,
+        )
+        let .Some(pusher_t) = move pusher_opt else {
+            handle.close()
+            assert false
+            return
+        }
+
+        // Kick off a watched-block job so the pusher actively enters the stalling HTTP call.
+        assert job_tx.try_send(EngineWatchedBlockJob {
+            block_slot: F8_X + 1u64,
+            written_keys: [F8_ALICE],
+        }).is_ok()
+        std.sys.Clock.sleep(std.time.millis(30i64))
+
+        // Trigger stop_flag and measure total shutdown time of BOTH pusher + LiveEngineNowHandle!
+        let t_stop = std.sys.Clock.now()
+        stop_flag.trigger()
+        job_tx.close()
+        let _ = std.sys.Thread.join(move pusher_t)
+        handle.close()
+        let shutdown_ms = (std.sys.Clock.now().saturating_sub(t_stop)) / 1_000_000u64
+        assert shutdown_ms <= 1_000u64
+    }
+}
+
+// ============================================================================
+// Audit Defect Regression Tests (Defects 1–6)
+// ============================================================================
+
+priv fn f8_scaled_token2022_mint(decimals: u8, supply: u64, mult: f64) -> codec.StoredAccount {
+    let out = std.bytes.Bytes.with_capacity(226)
+    out.push_u32_le(0u32)
+    for _ in 0u64..32u64 { out.push_byte(0u8) }
+    out.push_u64_le(supply)
+    out.push_byte(decimals)
+    out.push_byte(1u8)
+    out.push_u32_le(0u32)
+    for _ in 0u64..32u64 { out.push_byte(0u8) }
+    for _ in 82u64..165u64 { out.push_byte(0u8) }
+    out.push_byte(1u8) // AccountType::Mint
+    out.push_u16_le(rpc_accounts.EXT_SCALED_UI_AMOUNT_CONFIG)
+    out.push_u16_le(56u16)
+    for _ in 0u64..32u64 { out.push_byte(0u8) }
+    let bits = std.f64.to_bits(mult)
+    out.push_u64_le(bits)
+    out.push_u64_le(0u64)
+    out.push_u64_le(bits)
+    f8_acct(codec.TOKEN_2022_PROGRAM_ID, 2_000_000u64, out.into_vec())
+}
+
+priv fn f8_plain_token2022_mint(decimals: u8, supply: u64) -> codec.StoredAccount {
+    f8_acct(codec.TOKEN_2022_PROGRAM_ID, 1_461_600u64, f8_mint_bytes(decimals, supply))
+}
+
+priv fn f8_token2022(mint: codec.Key, owner: codec.Key, amount: u64) -> codec.StoredAccount {
+    f8_acct(codec.TOKEN_2022_PROGRAM_ID, 2_039_280u64, f8_token_bytes(mint, owner, amount))
+}
+
+priv fn f8_clock(unix_ts: u64) -> codec.StoredAccount {
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_u64_le(F8_X)
+    out.push_u64_le(0u64)
+    out.push_u64_le(0u64)
+    out.push_u64_le(0u64)
+    out.push_u64_le(unix_ts)
+    f8_acct(codec.SYSVAR_OWNER_ID, 1u64, out.into_vec())
+}
+
+// Test 8 (Defect 1): minContextSlot finalized clamp to exact_slot & cold-start ForNumbers
+test "live_engine_now: minContextSlot clamps finalized to exact_slot and lets cold-start ForNumbers query verified engine" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("f8_d1_mcs-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let standin = F8MockStandIn.start()?
+        defer standin.close()
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = standin.url.clone()
+        let .Some(handle) = start_live_engine_now(cfg, stop_flag) else { assert false; return }
+        defer handle.close()
+
+        let (store, idx, exact) = f8_seed_world(tmp.path(), F8_X, [
+            (F8_ALICE, f8_wallet(500u64)),
+            (F8_OLD_MINT, f8_mint(6u8, 10_000u64)),
+            (F8_ALICE_ATA, f8_token(F8_OLD_MINT, F8_ALICE, 250_000u64)),
+        ])?
+        // Advance tip by 5 slots (tip - 32 = F8_X - 27 < F8_X), while F8_X is already finalized!
+        for s in (F8_X + 1u64)..=(F8_X + 5u64) {
+            exact.record_block(s, s - 1u64, f8_key_n(0x71u8, s - F8_X), [], true)
+        }
+
+        let sv = StoreViews { acct_view: store.view(), idx_view: idx.snapshot_view(), lthash_hex: "" }
+        let mv = f8_make_meta_view(exact)
+        let stores_cell = evloop.PublishedCell.new(StoreViews {
+            acct_view: store.view(),
+            idx_view: idx.snapshot_view(),
+            lthash_hex: "",
+        })
+        let meta_cell = evloop.PublishedCell.new(f8_make_meta_view(exact))
+        defer stores_cell.release()
+        defer meta_cell.release()
+
+        let worker_now = handle.share_client()
+        defer rpc_accounts.EngineNowClient.close(move worker_now)
+        let hc = rpc_accounts.HotAccountCache.new(1_048_576u64, 1_024u64)
+
+        let alice_s = codec.key_to_base58(F8_ALICE)
+        let p_fin_at_x = codec.JsonValue.Array([
+            .Str(alice_s.clone()),
+            .Object([("commitment", .Str("finalized")), ("minContextSlot", .Uint(F8_X))]),
+        ])
+        let p_fin_above_x = codec.JsonValue.Array([
+            .Str(alice_s.clone()),
+            .Object([("commitment", .Str("finalized")), ("minContextSlot", .Uint(F8_X + 1u64))]),
+        ])
+
+        // 1a. Finalized minContextSlot == exact_slot succeeds when votor == 0 (clamped >= exact_slot, not tip - 32)!
+        let inl_x = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(1u64), "getBalance", clone_json(p_fin_at_x), false, true, false, 0u64, sv, mv, mut hc,
+        )
+        let .Some((r_inl_x, s_inl_x)) = move inl_x else { assert false; return }
+        assert s_inl_x == "blood-state" && f8_result_slot(r_inl_x) == .Some(F8_X)
+
+        // 1b. Also succeeds when votor_finalized_slot < exact_slot (clamped >= exact_slot)!
+        let inl_vlow = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(2u64), "getBalance", clone_json(p_fin_at_x), false, true, false, F8_X - 10u64, sv, mv, mut hc,
+        )
+        let .Some((r_inl_vlow, _)) = move inl_vlow else { assert false; return }
+        assert f8_result_slot(r_inl_vlow) == .Some(F8_X)
+
+        let (r_view_x, _) = eval_account_rpc_view_with_engine(
+            .Uint(3u64), "getBalance", clone_json(p_fin_at_x), false, 0u64, sv, mv, worker_now,
+        )
+        assert f8_result_slot(r_view_x) == .Some(F8_X)
+
+        let (r_work_x, _) = eval_account_rpc_worker_with_engine(
+            .Uint(4u64), "getBalance", clone_json(p_fin_at_x), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        assert f8_result_slot(r_work_x) == .Some(F8_X)
+
+        // 1c. Finalized minContextSlot == exact_slot + 1 fails with contextSlot == exact_slot (not tip - 32)!
+        let inl_above = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(5u64), "getBalance", clone_json(p_fin_above_x), false, true, false, 0u64, sv, mv, mut hc,
+        )
+        let .Some((r_above, _)) = move inl_above else { assert false; return }
+        assert f8_rpc_error_code(r_above) == .Some(ERR_NOT_EXACT)
+        let .Some(err_obj) = json_field(r_above, "error") else { assert false; return }
+        let .Some(err_data) = json_field(err_obj, "data") else { assert false; return }
+        assert f8_json_u64(err_data, "contextSlot") == .Some(F8_X)
+
+        // 2. Cold start (`exact_slot == 0 && head_slot == 0`): ForNumbers methods with minContextSlot > 0
+        //    defer inline and succeed from a verified bank-hash engine!
+        let empty_tmp = std.test.TempDir.with_prefix("f8_d1_cold-")?
+        defer std.test.TempDir.close_quiet(move empty_tmp)
+        let empty_store = accounts.AccountStore.open(empty_tmp.path())?
+        let empty_idx = index.IndexStore.new_in_memory()
+        let cold_exact = tap.ExactState.new(0u64, 0u64)
+        let cold_sv = StoreViews { acct_view: empty_store.view(), idx_view: empty_idx.snapshot_view(), lthash_hex: "" }
+        let cold_mv = f8_make_meta_view(cold_exact)
+        assert cold_mv.exact.exact_slot == 0u64 && cold_mv.head_slot == 0u64
+        stores_cell.swap(StoreViews { acct_view: empty_store.view(), idx_view: empty_idx.snapshot_view(), lthash_hex: "" })
+        meta_cell.swap(f8_make_meta_view(cold_exact))
+
+        standin.state.with_mutex { mut m =>
+            m.bank_hash_verified = true
+            m.execute(F8_X + 1u64, [
+                (F8_ALICE, .Some(f8_wallet(8_888u64))),
+                (F8_OLD_MINT, .Some(f8_mint(6u8, 5_000_000u64))),
+                (F8_ALICE_ATA, .Some(f8_token(F8_OLD_MINT, F8_ALICE, 1_250_000u64))),
+            ])
+        }
+
+        let mcs_cfg = codec.JsonValue.Object([("minContextSlot", .Uint(F8_X + 1u64))])
+        let p_cold_bal = codec.JsonValue.Array([.Str(alice_s.clone()), clone_json(mcs_cfg)])
+        let p_cold_tb = codec.JsonValue.Array([.Str(codec.key_to_base58(F8_ALICE_ATA)), clone_json(mcs_cfg)])
+        let p_cold_sup = codec.JsonValue.Array([.Str(codec.key_to_base58(F8_OLD_MINT)), clone_json(mcs_cfg)])
+        let p_cold_info = codec.JsonValue.Array([.Str(alice_s.clone()), clone_json(mcs_cfg)])
+
+        // Inline defers (`.None`) for all 3 ForNumbers methods when engine is enabled & healthy.
+        assert try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(10u64), "getBalance", clone_json(p_cold_bal), false, true, false, 0u64, cold_sv, cold_mv, mut hc,
+        ) is .None
+        assert try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(11u64), "getTokenAccountBalance", clone_json(p_cold_tb), false, true, false, 0u64, cold_sv, cold_mv, mut hc,
+        ) is .None
+        assert try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(12u64), "getTokenSupply", clone_json(p_cold_sup), false, true, false, 0u64, cold_sv, cold_mv, mut hc,
+        ) is .None
+
+        // Non-ForNumbers (`getAccountInfo`) still rejects immediately on cold start with minContextSlot > 0.
+        let inl_cold_info = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(13u64), "getAccountInfo", clone_json(p_cold_info), false, true, false, 0u64, cold_sv, cold_mv, mut hc,
+        )
+        let .Some((r_ci, _)) = move inl_cold_info else { assert false; return }
+        assert f8_rpc_error_code(r_ci) == .Some(ERR_NOT_EXACT)
+
+        // When engine is disabled OR wrong, cold-start ForNumbers rejects immediately (0 engine calls).
+        let inl_cold_wrong = try_eval_account_rpc_inline_or_defer_to_engine(
+            .Uint(14u64), "getBalance", clone_json(p_cold_bal), false, true, true, 0u64, cold_sv, cold_mv, mut hc,
+        )
+        let .Some((r_cw, _)) = move inl_cold_wrong else { assert false; return }
+        assert f8_rpc_error_code(r_cw) == .Some(ERR_NOT_EXACT)
+
+        // Worker + single-view satisfy cold-start ForNumbers with minContextSlot > 0 from verified engine!
+        let (r_cb, s_cb) = eval_account_rpc_worker_with_engine(
+            .Uint(15u64), "getBalance", clone_json(p_cold_bal), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        assert s_cb == "blood-svm" && f8_result_slot(r_cb) == .Some(F8_X + 1u64)
+        assert match f8_result_value(r_cb) { .Some(v) => v.as_u64() == .Some(8_888u64), .None => false }
+
+        let (r_ctb, s_ctb) = eval_account_rpc_worker_with_engine(
+            .Uint(16u64), "getTokenAccountBalance", clone_json(p_cold_tb), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        assert s_ctb == "blood-svm" && f8_result_slot(r_ctb) == .Some(F8_X + 1u64)
+        let .Some(v_ctb) = f8_result_value(r_ctb) else { assert false; return }
+        assert f8_json_str(v_ctb, "uiAmountString") == .Some("1.25")
+
+        let (r_csup, s_csup) = eval_account_rpc_worker_with_engine(
+            .Uint(17u64), "getTokenSupply", clone_json(p_cold_sup), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        assert s_csup == "blood-svm" && f8_result_slot(r_csup) == .Some(F8_X + 1u64)
+        let .Some(v_csup) = f8_result_value(r_csup) else { assert false; return }
+        assert f8_json_str(v_csup, "amount") == .Some("5000000")
+
+        let (r_cb_v, s_cb_v) = eval_account_rpc_view_with_engine(
+            .Uint(18u64), "getBalance", clone_json(p_cold_bal), false, 0u64, cold_sv, cold_mv, worker_now,
+        )
+        assert s_cb_v == "blood-svm" && f8_result_slot(r_cb_v) == .Some(F8_X + 1u64)
+    }
+}
+
+// Test 9 (Defect 2): getTokenAccountsByOwner timed Token-2022 mint has zero cross-slot tear
+test "live_engine_now: getTokenAccountsByOwner avoids cross-slot tear on timed Token-2022 mint while keeping plain engine refresh" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("f8_d2_tear-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let standin = F8MockStandIn.start()?
+        defer standin.close()
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = standin.url.clone()
+        let .Some(handle) = start_live_engine_now(cfg, stop_flag) else { assert false; return }
+        defer handle.close()
+
+        let timed_mint = f8_key_n(0xc6u8, 1u64)
+        let plain22_mint = f8_key_n(0xc6u8, 2u64)
+        let alice_timed_ata = f8_key_n(0xd6u8, 1u64)
+        let alice_closed_ata = f8_key_n(0xd6u8, 2u64)
+        let bob_live_ata = f8_key_n(0xd6u8, 3u64)
+        let bob_closed_ata = f8_key_n(0xd6u8, 4u64)
+
+        let (store, idx, exact) = f8_seed_world(tmp.path(), F8_X, [
+            (timed_mint, f8_scaled_token2022_mint(6u8, 10_000_000u64, 2.5)),
+            (plain22_mint, f8_plain_token2022_mint(6u8, 10_000_000u64)),
+            (alice_timed_ata, f8_token2022(timed_mint, F8_ALICE, 1_000_000u64)),
+            (alice_closed_ata, f8_token2022(plain22_mint, F8_ALICE, 500_000u64)),
+            (bob_live_ata, f8_token2022(plain22_mint, F8_BOB, 100_000u64)),
+            (bob_closed_ata, f8_token2022(plain22_mint, F8_BOB, 200_000u64)),
+            (codec.SYSVAR_CLOCK_ID, f8_clock(1_700_000_000u64)),
+        ])?
+        exact.record_block(
+            F8_X + 1u64,
+            F8_X,
+            f8_key_n(0x72u8, 1u64),
+            [alice_timed_ata, alice_closed_ata, bob_live_ata, bob_closed_ata],
+            true,
+        )
+        standin.state.with_mutex { mut m =>
+            m.execute(F8_X + 1u64, [
+                (alice_timed_ata, .Some(f8_token2022(timed_mint, F8_ALICE, 9_000_000u64))),
+                (alice_closed_ata, .None), // Closed at X+1, but LIVE at X!
+                (bob_live_ata, .Some(f8_token2022(plain22_mint, F8_BOB, 777_000u64))),
+                (bob_closed_ata, .None),
+            ])
+        }
+
+        let sv = StoreViews { acct_view: store.view(), idx_view: idx.snapshot_view(), lthash_hex: "" }
+        let mv = f8_make_meta_view(exact)
+        let stores_cell = evloop.PublishedCell.new(StoreViews {
+            acct_view: store.view(),
+            idx_view: idx.snapshot_view(),
+            lthash_hex: "",
+        })
+        let meta_cell = evloop.PublishedCell.new(f8_make_meta_view(exact))
+        defer stores_cell.release()
+        defer meta_cell.release()
+
+        let worker_now = handle.share_client()
+        defer rpc_accounts.EngineNowClient.close(move worker_now)
+
+        let p_alice = codec.JsonValue.Array([
+            .Str(codec.key_to_base58(F8_ALICE)),
+            .Object([("programId", .Str(codec.key_to_base58(codec.TOKEN_2022_PROGRAM_ID)))]),
+            .Object([("encoding", .Str("jsonParsed"))]),
+        ])
+        let p_bob = codec.JsonValue.Array([
+            .Str(codec.key_to_base58(F8_BOB)),
+            .Object([("programId", .Str(codec.key_to_base58(codec.TOKEN_2022_PROGRAM_ID)))]),
+            .Object([("encoding", .Str("jsonParsed"))]),
+        ])
+
+        // 1. Alice (has timed Token-2022 mint): BOTH worker and view fall back cleanly to untorn slot X
+        //    including `alice_closed_ata` (live at X!) AND exact scaled `uiAmountString == "2.5"`!
+        let (r_aw, s_aw) = eval_account_rpc_worker_with_engine(
+            .Uint(1u64), "getTokenAccountsByOwner", clone_json(p_alice), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        assert s_aw == "blood-state" && f8_result_slot(r_aw) == .Some(F8_X)
+        let .Some(.Array(a_items_w)) = f8_result_value(r_aw) else { assert false; return }
+        assert a_items_w.len() == 2u64
+        let saw_timed_w = false
+        let saw_closed_w = false
+        for item in a_items_w {
+            let pk = f8_json_str(item, "pubkey") ?? ""
+            let .Some(ac) = json_field(item, "account") else { assert false; return }
+            let .Some(da) = json_field(ac, "data") else { assert false; return }
+            let .Some(pa) = json_field(da, "parsed") else { assert false; return }
+            let .Some(inf) = json_field(pa, "info") else { assert false; return }
+            let .Some(ta) = json_field(inf, "tokenAmount") else { assert false; return }
+            if pk == codec.key_to_base58(alice_timed_ata) {
+                assert f8_json_str(ta, "amount") == .Some("1000000")
+                assert f8_json_str(ta, "uiAmountString") == .Some("2.5")
+                saw_timed_w = true
+            } else if pk == codec.key_to_base58(alice_closed_ata) {
+                assert f8_json_str(ta, "amount") == .Some("500000")
+                saw_closed_w = true
+            }
+        }
+        assert saw_timed_w && saw_closed_w
+
+        let (r_av, s_av) = eval_account_rpc_view_with_engine(
+            .Uint(2u64), "getTokenAccountsByOwner", clone_json(p_alice), false, 0u64, sv, mv, worker_now,
+        )
+        assert s_av == "blood-state" && f8_result_slot(r_av) == .Some(F8_X)
+        let .Some(.Array(a_items_v)) = f8_result_value(r_av) else { assert false; return }
+        assert a_items_v.len() == 2u64
+
+        // 2. Bob (plain Token-2022 mints only): BOTH worker and view still refresh via engine at X+1
+        //    with updated balance 777000 and closed account omitted!
+        let (r_bw, s_bw) = eval_account_rpc_worker_with_engine(
+            .Uint(3u64), "getTokenAccountsByOwner", clone_json(p_bob), false, 0u64, stores_cell, meta_cell, worker_now,
+        )
+        assert s_bw == "blood-svm" && f8_result_slot(r_bw) == .Some(F8_X + 1u64)
+        let .Some(.Array(b_items_w)) = f8_result_value(r_bw) else { assert false; return }
+        assert b_items_w.len() == 1u64
+        assert f8_json_str(b_items_w[0], "pubkey") == .Some(codec.key_to_base58(bob_live_ata))
+        let .Some(ba) = json_field(b_items_w[0], "account") else { assert false; return }
+        let .Some(bd) = json_field(ba, "data") else { assert false; return }
+        let .Some(bp) = json_field(bd, "parsed") else { assert false; return }
+        let .Some(bi) = json_field(bp, "info") else { assert false; return }
+        let .Some(bta) = json_field(bi, "tokenAmount") else { assert false; return }
+        assert f8_json_str(bta, "amount") == .Some("777000")
+        assert f8_json_str(bta, "uiAmountString") == .Some("0.777")
+
+        let (r_bv, s_bv) = eval_account_rpc_view_with_engine(
+            .Uint(4u64), "getTokenAccountsByOwner", clone_json(p_bob), false, 0u64, sv, mv, worker_now,
+        )
+        assert s_bv == "blood-svm" && f8_result_slot(r_bv) == .Some(F8_X + 1u64)
+        let .Some(.Array(b_items_v)) = f8_result_value(r_bv) else { assert false; return }
+        assert b_items_v.len() == 1u64
+    }
+}
+
+// Test 10 (Defect 3): engine-ws-push & apply_engine_account_push preserve jsonParsed mint TokenUnits
+test "live_engine_now: jsonParsed WS engine pushes resolve SPL Token, Token-2022 timed, and post-X mint units off main loop" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("f8_d3_ws_jp-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let standin = F8MockStandIn.start()?
+        defer standin.close()
+
+        let timed_mint = f8_key_n(0xc7u8, 1u64)
+        let timed_ata = f8_key_n(0xd7u8, 1u64)
+
+        let (store, idx, exact) = f8_seed_world(tmp.path(), F8_X, [
+            (F8_OLD_MINT, f8_mint(6u8, 10_000_000u64)),
+            (F8_ALICE_ATA, f8_token(F8_OLD_MINT, F8_ALICE, 100_000u64)),
+            (timed_mint, f8_scaled_token2022_mint(6u8, 10_000_000u64, 2.5)),
+            (timed_ata, f8_token2022(timed_mint, F8_ALICE, 1_000_000u64)),
+            (codec.SYSVAR_CLOCK_ID, f8_clock(1_700_000_000u64)),
+        ])?
+        exact.record_block(
+            F8_X + 1u64,
+            F8_X,
+            f8_key_n(0x73u8, 1u64),
+            [F8_ALICE_ATA, timed_ata, F8_NEW_COIN, F8_NEW_POUCH],
+            true,
+        )
+        standin.state.with_mutex { mut m =>
+            m.bank_hash_verified = false
+            m.execute(F8_X + 1u64, [
+                (F8_ALICE_ATA, .Some(f8_token(F8_OLD_MINT, F8_ALICE, 1_234_567u64))),
+                (timed_ata, .Some(f8_token2022(timed_mint, F8_ALICE, 2_000_000u64))),
+                (F8_NEW_COIN, .Some(f8_mint(9u8, 50_000_000_000u64))),
+                (F8_NEW_POUCH, .Some(f8_token(F8_NEW_COIN, F8_ALICE, 5_000_000_000u64))),
+            ])
+        }
+
+        let hub = streams.SubscriptionHub.new()
+        let cid = hub.register_client()?
+        let jp_form = streams.AccountForm.from_encoding(streams.AccountEncoding.JsonParsed)
+        let sub_spl = hub.subscribe_account(cid, F8_ALICE_ATA, jp_form, streams.Commitment.Confirmed) ?? 0u64
+        let sub_t22 = hub.subscribe_account(cid, timed_ata, jp_form, streams.Commitment.Confirmed) ?? 0u64
+        let sub_new = hub.subscribe_account(cid, F8_NEW_POUCH, jp_form, streams.Commitment.Confirmed) ?? 0u64
+        assert sub_spl > 0u64 && sub_t22 > 0u64 && sub_new > 0u64
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+        let wrong_flag = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move wrong_flag)
+        let stores_cell = evloop.PublishedCell.new(StoreViews {
+            acct_view: store.view(),
+            idx_view: idx.snapshot_view(),
+            lthash_hex: "",
+        })
+        defer stores_cell.release()
+        let meta_cell = evloop.PublishedCell.new(f8_make_meta_view(exact))
+        defer meta_cell.release()
+        let watched_cell = evloop.PublishedCell.new(streams.Watched.new())
+        defer watched_cell.release()
+        sync_watched_targets_cell(hub, watched_cell)
+
+        let job_ch = std.sync.Channel.new<EngineWatchedBlockJob>(8u64)
+        defer job_ch.release()
+        let job_tx = job_ch.sink()
+        defer job_tx.release()
+        let job_rx = job_ch.with_receiver { r => r.share() }
+        let push_ch = evloop.WakingChannel.new<EngineAccountPush>(8u64, .None)
+        defer push_ch.release()
+        let ws_stats = EngineWsPusherStats.new()
+        defer ws_stats.release()
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = standin.url.clone()
+        let .Some(pusher_t) = start_live_engine_ws_pusher_with_opts(
+            cfg,
+            wrong_flag,
+            stores_cell,
+            meta_cell,
+            watched_cell,
+            move job_rx,
+            push_ch.sink(),
+            ws_stats,
+            [0u64, 20u64],
+            400_000_000u64,
+            stop_flag,
+        ) else { assert false; return }
+        defer {
+            stop_flag.trigger()
+            job_tx.close()
+            let _ = std.sys.Thread.join(move pusher_t)
+        }
+
+        assert job_tx.try_send(EngineWatchedBlockJob {
+            block_slot: F8_X + 1u64,
+            written_keys: [F8_ALICE_ATA, timed_ata, F8_NEW_POUCH],
+        }).is_ok()
+
+        let .Ok(push) = push_ch.recv_timeout(1_000_000_000u64) else { assert false; return }
+        // Mint TokenUnits were resolved OFF the main loop and attached onto EngineAccountPush!
+        assert push.units.lookup(F8_OLD_MINT).is_some()
+        assert push.units.lookup(timed_mint).is_some()
+        assert push.units.lookup(F8_NEW_COIN).is_some()
+
+        apply_engine_account_push(mut hub, push)
+        let msgs = hub.drain_client_messages(cid)
+        assert msgs.len() == 3u64
+
+        let saw_spl = false
+        let saw_t22 = false
+        let saw_new = false
+        for raw in msgs {
+            let raw_b: [u8] = raw
+            let .Ok(j) = try codec.json_parse(raw_b) else { assert false; return }
+            let .Some(p) = json_field(j, "params") else { assert false; return }
+            let sub = f8_json_u64(p, "subscription") ?? 0u64
+            let .Some(res) = json_field(p, "result") else { assert false; return }
+            let .Some(val) = json_field(res, "value") else { assert false; return }
+            let .Some(data) = json_field(val, "data") else { assert false; return }
+            // MUST be jsonParsed object — NEVER degraded raw `[base64, "base64"]` array!
+            assert data is .Object(_)
+            let .Some(parsed) = json_field(data, "parsed") else { assert false; return }
+            let .Some(info) = json_field(parsed, "info") else { assert false; return }
+            let .Some(ta) = json_field(info, "tokenAmount") else { assert false; return }
+            if sub == sub_spl {
+                assert f8_json_str(data, "program") == .Some("spl-token")
+                assert f8_json_u64(ta, "decimals") == .Some(6u64)
+                assert f8_json_str(ta, "uiAmountString") == .Some("1.234567")
+                saw_spl = true
+            } else if sub == sub_t22 {
+                assert f8_json_str(data, "program") == .Some("spl-token-2022")
+                assert f8_json_u64(ta, "decimals") == .Some(6u64)
+                assert f8_json_str(ta, "uiAmountString") == .Some("5")
+                saw_t22 = true
+            } else if sub == sub_new {
+                assert f8_json_str(data, "program") == .Some("spl-token")
+                assert f8_json_u64(ta, "decimals") == .Some(9u64)
+                assert f8_json_str(ta, "uiAmountString") == .Some("5")
+                saw_new = true
+            }
+        }
+        assert saw_spl && saw_t22 && saw_new
+    }
+}
+
+// Test 11 (Defect 4): votor_finalized_slot > 0 honored for untouched inline & ALL single-view methods
+test "live_engine_now: votor_finalized_slot is honored on untouched inline accounts and all 6 single-view methods" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("f8_d4_votor-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let standin = F8MockStandIn.start()?
+        defer standin.close()
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = standin.url.clone()
+        let .Some(handle) = start_live_engine_now(cfg, stop_flag) else { assert false; return }
+        defer handle.close()
+
+        let timed_mint = f8_key_n(0xc8u8, 1u64)
+        let timed_ata = f8_key_n(0xd8u8, 1u64)
+
+        let (store, idx, exact) = f8_seed_world(tmp.path(), F8_X, [
+            (F8_BOB, f8_wallet(700u64)),
+            (F8_ALICE, f8_wallet(500u64)),
+            (F8_OLD_MINT, f8_mint(6u8, 10_000u64)),
+            (F8_BOB_ATA, f8_token(F8_OLD_MINT, F8_BOB, 250_000u64)),
+            (F8_ALICE_ATA, f8_token(F8_OLD_MINT, F8_ALICE, 100_000u64)),
+            (timed_mint, f8_scaled_token2022_mint(6u8, 1_000_000u64, 2.5)),
+            (timed_ata, f8_token2022(timed_mint, F8_BOB, 1_000_000u64)),
+            (codec.SYSVAR_CLOCK_ID, f8_clock(1_700_000_000u64)),
+        ])?
+        exact.record_block(F8_X + 1u64, F8_X, f8_key_n(0x74u8, 1u64), [], true)
+        exact.record_block(
+            F8_X + 2u64,
+            F8_X + 1u64,
+            f8_key_n(0x74u8, 2u64),
+            [F8_ALICE, F8_ALICE_ATA, F8_NEW_COIN, F8_NEW_POUCH],
+            true,
+        )
+        for s in (F8_X + 3u64)..=(F8_X + 5u64) {
+            exact.record_block(s, s - 1u64, f8_key_n(0x74u8, s - F8_X), [], true)
+        }
+        standin.state.with_mutex { mut m =>
+            m.execute(F8_X + 5u64, [
+                (F8_ALICE, .Some(f8_wallet(888u64))),
+                (F8_ALICE_ATA, .Some(f8_token(F8_OLD_MINT, F8_ALICE, 999_000u64))),
+                (F8_NEW_COIN, .Some(f8_mint(6u8, 7_000_000u64))),
+                (F8_NEW_POUCH, .Some(f8_token(F8_NEW_COIN, F8_ALICE, 3_500_000u64))),
+            ])
+        }
+
+        let sv = StoreViews { acct_view: store.view(), idx_view: idx.snapshot_view(), lthash_hex: "" }
+        let mv5 = f8_make_meta_view(exact)
+        let worker_now = handle.share_client()
+        defer rpc_accounts.EngineNowClient.close(move worker_now)
+        let hc = rpc_accounts.HotAccountCache.new(1_048_576u64, 1_024u64)
+
+        let fin_cfg = codec.JsonValue.Object([("commitment", .Str("finalized"))])
+        let fin_jp = codec.JsonValue.Object([("commitment", .Str("finalized")), ("encoding", .Str("jsonParsed"))])
+        let bob_s = codec.key_to_base58(F8_BOB)
+        let bob_ata_s = codec.key_to_base58(F8_BOB_ATA)
+        let old_mint_s = codec.key_to_base58(F8_OLD_MINT)
+
+        // Scenario A: tip = X+5, votor = X+3 (ahead of tip-32 = X-27).
+        // Untouched inline reads MUST answer at X+3 (not X!) with 0 engine HTTP calls!
+        let methods_untouched: [(str, codec.JsonValue); 5] = [
+            ("getBalance", .Array([.Str(bob_s.clone()), clone_json(fin_cfg)])),
+            ("getAccountInfo", .Array([.Str(bob_ata_s.clone()), clone_json(fin_jp)])),
+            ("getMultipleAccounts", .Array([.Array([.Str(bob_s.clone()), .Str(bob_ata_s.clone())]), clone_json(fin_jp)])),
+            ("getTokenAccountBalance", .Array([.Str(bob_ata_s.clone()), clone_json(fin_cfg)])),
+            ("getTokenSupply", .Array([.Str(old_mint_s.clone()), clone_json(fin_cfg)])),
+        ]
+        for pair in methods_untouched {
+            let inl = try_eval_account_rpc_inline_or_defer_to_engine(
+                .Uint(1u64), pair.0, clone_json(pair.1), false, true, false, F8_X + 3u64, sv, mv5, mut hc,
+            )
+            let .Some((resp, src)) = move inl else { assert false; return }
+            assert src == "blood-state"
+            assert f8_result_slot(resp) == .Some(F8_X + 3u64)
+        }
+        assert standin.state.with_mutex { m => m.req_count() } == 0u64
+
+        // Single-view (`eval_account_rpc_view_with_engine`) honors votor = X+3 on ALL 6 methods
+        // AND preserves post-X mints + timed Token-2022 mints on jsonParsed!
+        let (v_multi, sv_multi) = eval_account_rpc_view_with_engine(
+            .Uint(2u64),
+            "getMultipleAccounts",
+            .Array([.Array([.Str(codec.key_to_base58(F8_ALICE)), .Str(codec.key_to_base58(F8_NEW_POUCH))]), clone_json(fin_jp)]),
+            false,
+            F8_X + 3u64,
+            sv,
+            mv5,
+            worker_now,
+        )
+        assert sv_multi == "blood-svm" && f8_result_slot(v_multi) == .Some(F8_X + 3u64)
+        let .Some(.Array(vm_rows)) = f8_result_value(v_multi) else { assert false; return }
+        let .Some(np_d) = json_field(vm_rows[1], "data") else { assert false; return }
+        let .Some(np_p) = json_field(np_d, "parsed") else { assert false; return }
+        let .Some(np_i) = json_field(np_p, "info") else { assert false; return }
+        let .Some(np_ta) = json_field(np_i, "tokenAmount") else { assert false; return }
+        assert f8_json_str(np_ta, "uiAmountString") == .Some("3.5")
+
+        let (v_tb, sv_tb) = eval_account_rpc_view_with_engine(
+            .Uint(3u64),
+            "getTokenAccountBalance",
+            .Array([.Str(codec.key_to_base58(F8_NEW_POUCH)), clone_json(fin_cfg)]),
+            false,
+            F8_X + 3u64,
+            sv,
+            mv5,
+            worker_now,
+        )
+        assert sv_tb == "blood-svm" && f8_result_slot(v_tb) == .Some(F8_X + 3u64)
+
+        let (v_sup, sv_sup) = eval_account_rpc_view_with_engine(
+            .Uint(4u64),
+            "getTokenSupply",
+            .Array([.Str(codec.key_to_base58(F8_NEW_COIN)), clone_json(fin_cfg)]),
+            false,
+            F8_X + 3u64,
+            sv,
+            mv5,
+            worker_now,
+        )
+        assert sv_sup == "blood-svm" && f8_result_slot(v_sup) == .Some(F8_X + 3u64)
+
+        let (v_owner, sv_owner) = eval_account_rpc_view_with_engine(
+            .Uint(5u64),
+            "getTokenAccountsByOwner",
+            .Array([
+                .Str(codec.key_to_base58(F8_ALICE)),
+                .Object([("programId", .Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)))]),
+                clone_json(fin_jp),
+            ]),
+            false,
+            F8_X + 3u64,
+            sv,
+            mv5,
+            worker_now,
+        )
+        assert sv_owner == "blood-svm" && f8_result_slot(v_owner) == .Some(F8_X + 3u64)
+
+        // Timed Token-2022 jsonParsed on single-view MUST preserve scaled uiAmountString == "2.5"!
+        let (v_timed, sv_timed) = eval_account_rpc_view_with_engine(
+            .Uint(6u64),
+            "getAccountInfo",
+            .Array([.Str(codec.key_to_base58(timed_ata)), clone_json(fin_jp)]),
+            false,
+            F8_X + 3u64,
+            sv,
+            mv5,
+            worker_now,
+        )
+        assert sv_timed == "blood-state" && f8_result_slot(v_timed) == .Some(F8_X)
+        let .Some(tv) = f8_result_value(v_timed) else { assert false; return }
+        let .Some(td) = json_field(tv, "data") else { assert false; return }
+        let .Some(tp) = json_field(td, "parsed") else { assert false; return }
+        let .Some(ti) = json_field(tp, "info") else { assert false; return }
+        let .Some(tta) = json_field(ti, "tokenAmount") else { assert false; return }
+        assert f8_json_str(tta, "uiAmountString") == .Some("2.5")
+
+        // Scenario B: tip = X+40 (tip-32 = X+8), votor = X+1 (BEHIND tip-32!).
+        // Untouched inline & single-view MUST clamp to X+1 (NEVER leak X+8)!
+        for s in (F8_X + 6u64)..=(F8_X + 40u64) {
+            exact.record_block(s, s - 1u64, f8_key_n(0x74u8, s - F8_X), [], true)
+        }
+        let mv40 = f8_make_meta_view(exact)
+        for pair in methods_untouched {
+            let inl = try_eval_account_rpc_inline_or_defer_to_engine(
+                .Uint(7u64), pair.0, clone_json(pair.1), false, true, false, F8_X + 1u64, sv, mv40, mut hc,
+            )
+            let .Some((resp, src)) = move inl else { assert false; return }
+            assert src == "blood-state" && f8_result_slot(resp) == .Some(F8_X + 1u64)
+
+            let (vr, vsrc) = eval_account_rpc_view_with_engine(
+                .Uint(8u64), pair.0, clone_json(pair.1), false, F8_X + 1u64, sv, mv40, worker_now,
+            )
+            assert vsrc == "blood-state" && f8_result_slot(vr) == .Some(F8_X + 1u64)
+        }
+    }
+}
+
+// Test 12 (Defect 5): engine_change_from_view returns .None for an absent account currently in exact.lost
+test "live_engine_now: engine_change_from_view returns None for absent in-doubt account instead of fabricating rent_epoch" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("f8_d5_doubt-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let non_exempt_key = f8_key_n(0xe8u8, 1u64)
+        let doubt_absent_key = f8_key_n(0xe8u8, 2u64)
+        let clean_absent_key = f8_key_n(0xe8u8, 3u64)
+
+        let non_exempt_acct = codec.StoredAccount {
+            lamports: 100u64,
+            owner: codec.SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 42u64,
+            data: [],
+        }
+
+        let (store, _, exact) = f8_seed_world(tmp.path(), F8_X, [
+            (F8_ALICE, f8_wallet(500u64)),
+            (non_exempt_key, move non_exempt_acct),
+        ])?
+        exact.set_lost_entry(doubt_absent_key, F8_X - 10u64)
+        assert exact.is_in_doubt(doubt_absent_key)
+
+        let view = store.view()
+        // Absent key in `exact.lost` MUST return .None (never fabricate rent_epoch = u64::MAX)!
+        assert engine_change_from_view(
+            view, exact, doubt_absent_key, F8_X + 1u64, .Some(f8_wallet(777u64)),
+        ) is .None
+
+        // Genuinely absent key NOT in `exact.lost` returns .Some with rent_epoch = u64::MAX.
+        let .Some(ch_new) = engine_change_from_view(
+            view, exact, clean_absent_key, F8_X + 1u64, .Some(f8_wallet(777u64)),
+        ) else { assert false; return }
+        assert ch_new.rent_epoch == std.u64.MAX && ch_new.lamports == 777u64
+
+        // Existing non-exempt account returns .None.
+        assert engine_change_from_view(
+            view, exact, non_exempt_key, F8_X + 1u64, .Some(f8_wallet(200u64)),
+        ) is .None
+
+        // Closed account (lamports == 0 / .None) still returns .Some even if in doubt.
+        let .Some(ch_closed) = engine_change_from_view(
+            view, exact, doubt_absent_key, F8_X + 1u64, .None,
+        ) else { assert false; return }
+        assert ch_closed.lamports == 0u64
+    }
+}
+
+priv linear struct F8QueuedStopCallerArg {
+    now: rpc_accounts.EngineNowClient
+    keys: Vec<codec.Key>
+    stores_cell: evloop.PublishedCell<StoreViews>
+    meta_cell: evloop.PublishedCell<LiveMetaView>
+}
+
+priv fn f8_queued_stop_caller_entry(
+    move arg: F8QueuedStopCallerArg,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let F8QueuedStopCallerArg { now, keys, stores_cell, meta_cell } = move arg
+    defer rpc_accounts.EngineNowClient.close(move now)
+    defer stores_cell.release()
+    defer meta_cell.release()
+
+    let arr: Vec<codec.JsonValue> = Vec.with_capacity(keys.len())
+    for k in keys {
+        arr.push(.Str(codec.key_to_base58(k)))
+    }
+    let params = codec.JsonValue.Array([.Array(move arr), .Object([("encoding", .Str("base64"))])])
+    let (_, src) = eval_account_rpc_worker_with_engine(
+        .Uint(1u64), "getMultipleAccounts", params, false, 0u64, stores_cell, meta_cell, now,
+    )
+    if src == "blood-svm" { 1u64 } else { 0u64 }
+}
+
+// Test 13 (Defect 6): LiveEngineNowHandle wires evloop.StopFlag into drainer to abort queued batches in <= 1 s
+test "live_engine_now: stop_flag cancels queued EngineNowClient drainer batches without draining past 1 s" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("f8_d6_stop-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let standin = F8MockStandIn.start()?
+        defer standin.close()
+
+        // 350 ms stall per HTTP batch -> 5 sequential batches would take >= 1,750 ms (> 1 s)!
+        standin.state.with_mutex { mut m =>
+            m.stall_ms = 350u64
+            m.slot = F8_X + 1u64
+        }
+
+        let (store, idx, exact) = f8_seed_world(tmp.path(), F8_X, [(F8_ALICE, f8_wallet(500u64))])?
+        let all_keys: Vec<codec.Key> = Vec.with_capacity(500u64)
+        let batches: Vec<Vec<codec.Key>> = Vec.with_capacity(5u64)
+        for b in 0u64..5u64 {
+            let bk: Vec<codec.Key> = Vec.with_capacity(100u64)
+            for j in 0u64..100u64 {
+                let k = f8_key_n(0x95u8, b * 100u64 + j)
+                all_keys.push(k)
+                bk.push(k)
+            }
+            batches.push(move bk)
+        }
+        exact.record_block(F8_X + 1u64, F8_X, f8_key_n(0x76u8, 1u64), all_keys.view_of(), true)
+
+        let stores_cell = evloop.PublishedCell.new(StoreViews {
+            acct_view: store.view(),
+            idx_view: idx.snapshot_view(),
+            lthash_hex: "",
+        })
+        defer stores_cell.release()
+        let meta_cell = evloop.PublishedCell.new(f8_make_meta_view(exact))
+        defer meta_cell.release()
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = standin.url.clone()
+        let .Some(handle) = start_live_engine_now(cfg, stop_flag) else { assert false; return }
+
+        let callers: Vec<std.sys.Thread<u64>> = Vec.new_linear()
+        for b in 0u64..5u64 {
+            let arg = F8QueuedStopCallerArg {
+                now: handle.share_client(),
+                keys: batches[b].view_of().to_vec(),
+                stores_cell: stores_cell.share(),
+                meta_cell: meta_cell.share(),
+            }
+            match std.sys.Thread.spawn(
+                move arg,
+                std.sys.Thread.Options { name: .Some("f8-stop-caller"), stack_bytes: .None },
+                f8_queued_stop_caller_entry,
+            ) {
+                .Ok(t) => callers.push_linear(move t),
+                .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                    let F8QueuedStopCallerArg { now: n2, keys: _, stores_cell: sc2, meta_cell: mc2 } = move ret
+                    rpc_accounts.EngineNowClient.close(move n2)
+                    sc2.release()
+                    mc2.release()
+                },
+            }
+        }
+
+        // Wait briefly so batch 1 enters the stalling HTTP call and batches 2..5 queue up.
+        std.sys.Clock.sleep(std.time.millis(40i64))
+
+        // Trigger evloop.StopFlag BEFORE calling handle.close() (matching threads.blood shutdown!).
+        let t_stop = std.sys.Clock.now()
+        stop_flag.trigger()
+        callers.drain_with { move t =>
+            let _ = std.sys.Thread.join(move t)
+        }
+        handle.close()
+        let shutdown_ms = (std.sys.Clock.now().saturating_sub(t_stop)) / 1_000_000u64
+
+        assert shutdown_ms <= 1_000u64
+        // Queued batches were cancelled on stop_flag instead of draining all 5 sequentially.
+        assert standin.state.with_mutex { m => m.req_count() } <= 2u64
+    }
+}

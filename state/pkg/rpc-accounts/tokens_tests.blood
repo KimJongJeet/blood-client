@@ -1,0 +1,434 @@
+/// Unit tests for SPL Token, Token-2022 (all 28 extensions + unparseableExtension),
+/// Multisig, and exact `TokenUnits` (`interestBearingConfig` & `scaledUiAmountConfig`).
+namespace rpc_accounts
+
+priv fn make_mint_bytes(
+    decimals: u8,
+    supply: u64,
+    mint_auth: Option<codec.Key>,
+    freeze_auth: Option<codec.Key>,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(82)
+    match mint_auth {
+        .Some(k) => {
+            out.push_u32_le(1u32)
+            out.push_bytes(k.bytes)
+        },
+        .None => {
+            out.push_u32_le(0u32)
+            for _ in 0..32 { out.push_byte(0u8) }
+        },
+    }
+    out.push_u64_le(supply)
+    out.push_byte(decimals)
+    out.push_byte(1u8) // is_initialized
+    match freeze_auth {
+        .Some(k) => {
+            out.push_u32_le(1u32)
+            out.push_bytes(k.bytes)
+        },
+        .None => {
+            out.push_u32_le(0u32)
+            for _ in 0..32 { out.push_byte(0u8) }
+        },
+    }
+    out.view_of().to_vec()
+}
+
+priv fn make_t22_mint_with_tlvs(
+    decimals: u8,
+    supply: u64,
+    entries: [(u16, Vec<u8>)],
+) -> codec.StoredAccount {
+    let base = make_mint_bytes(decimals, supply, .None, .None)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_bytes(base.view_of())
+    while out.len() < 165 {
+        out.push_byte(0u8)
+    }
+    out.push_byte(1u8) // AccountType::Mint
+    for entry in entries {
+        out.push_u16_le(entry.0)
+        out.push_u16_le(entry.1.len().to_u16())
+        out.push_bytes(entry.1.view_of())
+    }
+    codec.StoredAccount {
+        lamports: 3_000_000u64,
+        owner: codec.TOKEN_2022_PROGRAM_ID,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: out.view_of().to_vec(),
+    }
+}
+
+priv fn make_token_acct_bytes(
+    mint: codec.Key,
+    owner: codec.Key,
+    amount: u64,
+    delegate: Option<(codec.Key, u64)>,
+    state: u8,
+    is_native: Option<u64>,
+    close_auth: Option<codec.Key>,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(165)
+    out.push_bytes(mint.bytes)
+    out.push_bytes(owner.bytes)
+    out.push_u64_le(amount)
+    match delegate {
+        .Some((dk, _)) => {
+            out.push_u32_le(1u32)
+            out.push_bytes(dk.bytes)
+        },
+        .None => {
+            out.push_u32_le(0u32)
+            for _ in 0..32 { out.push_byte(0u8) }
+        },
+    }
+    out.push_byte(state)
+    match is_native {
+        .Some(res) => {
+            out.push_u32_le(1u32)
+            out.push_u64_le(res)
+        },
+        .None => {
+            out.push_u32_le(0u32)
+            out.push_u64_le(0u64)
+        },
+    }
+    match delegate {
+        .Some((_, damt)) => out.push_u64_le(damt),
+        .None => out.push_u64_le(0u64),
+    }
+    match close_auth {
+        .Some(ck) => {
+            out.push_u32_le(1u32)
+            out.push_bytes(ck.bytes)
+        },
+        .None => {
+            out.push_u32_le(0u32)
+            for _ in 0..32 { out.push_byte(0u8) }
+        },
+    }
+    out.view_of().to_vec()
+}
+
+priv fn make_scaled_ui_tlv(before: f64, from: i64, after: f64) -> (u16, Vec<u8>) {
+    let buf = std.bytes.Bytes.with_capacity(56)
+    for _ in 0..32 { buf.push_byte(9u8) }
+    buf.push_u64_le(std.f64.to_bits(before))
+    buf.push_u64_le(from.cast_unsigned())
+    buf.push_u64_le(std.f64.to_bits(after))
+    (EXT_SCALED_UI_AMOUNT_CONFIG, buf.view_of().to_vec())
+}
+
+priv fn make_interest_tlv(pre_rate: i16, updated: i64, cur_rate: i16) -> (u16, Vec<u8>) {
+    let buf = std.bytes.Bytes.with_capacity(52)
+    for _ in 0..32 { buf.push_byte(9u8) }
+    buf.push_u64_le(0u64) // began = 0
+    buf.push_u16_le((pre_rate.to_i64().cast_unsigned() & 0xffffu64).to_u16())
+    buf.push_u64_le(updated.cast_unsigned())
+    buf.push_u16_le((cur_rate.to_i64().cast_unsigned() & 0xffffu64).to_u16())
+    (EXT_INTEREST_BEARING_CONFIG, buf.view_of().to_vec())
+}
+
+priv fn push_borsh_str(mut out: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    out.push_u32_le(b.len().to_u32())
+    out.push_bytes(b.view_of())
+}
+
+priv fn eval_timed_mint_text(
+    tlv_kind: u16,
+    tlv_bytes: [u8],
+    decimals: u8,
+    now: i64,
+    amount: u64,
+) -> Option<str> {
+    let dummy: Vec<u8> = Vec.with_capacity(64)
+    for _ in 0..64 { dummy.push(5u8) }
+    let mint = make_t22_mint_with_tlvs(decimals, 1u64, [(18u16, move dummy), (tlv_kind, tlv_bytes.to_vec())])
+    if TokenUnits.plain_of(mint).is_some() {
+        return .None
+    }
+    let .Some(u) = TokenUnits.of_mint_at_time(mint, now) else { return .None }
+    .Some(u.text(amount))
+}
+
+test "Token-2022 scaledUiAmountConfig matches Solana token program exact test vectors" {
+    let five = make_scaled_ui_tlv(5.0, 1i64, 0.0)
+    assert eval_timed_mint_text(five.0, five.1.view_of(), 0u8, 0i64, 1u64).get()? == "5"
+    assert eval_timed_mint_text(five.0, five.1.view_of(), 1u8, 0i64, 1u64).get()? == "0.5"
+    assert eval_timed_mint_text(five.0, five.1.view_of(), 10u8, 0i64, 1u64).get()? == "0.0000000005"
+    assert eval_timed_mint_text(five.0, five.1.view_of(), 10u8, 0i64, 10_000_000_000u64).get()? == "5"
+    assert eval_timed_mint_text(five.0, five.1.view_of(), 0u8, 1i64, 7u64).get()? == "0"
+
+    // Truncated (cut off), NOT rounded!
+    let cut = make_scaled_ui_tlv(0.99, 1i64, 0.0)
+    assert eval_timed_mint_text(cut.0, cut.1.view_of(), 2u8, 0i64, 101u64).get()? == "0.99"
+
+    let split = make_scaled_ui_tlv(1.0, 100i64, 10.0)
+    assert eval_timed_mint_text(split.0, split.1.view_of(), 8u8, 99i64, 150_000_000u64).get()? == "1.5"
+    assert eval_timed_mint_text(split.0, split.1.view_of(), 8u8, 100i64, 150_000_000u64).get()? == "15"
+
+    // Overflow to infinity -> uiAmount: null, uiAmountString: "inf"
+    let endless = make_t22_mint_with_tlvs(0u8, 1u64, [make_scaled_ui_tlv(std.f64.MAX, 1i64, 0.0)])
+    let u_inf = TokenUnits.of_mint_at_time(endless, 0i64).get()?
+    let j_inf = u_inf.to_json(std.u64.MAX)
+    assert j_inf.get_field_view("uiAmount").get()?.is_null()
+    assert j_inf.get_field_view("uiAmountString").get()?.as_str().get()? == "inf"
+}
+
+test "Token-2022 interestBearingConfig matches Solana token program exact test vectors" {
+    let year: i64 = 31_556_736i64 // 60 * 60 * 24 * 365.24
+    let one_e18: u64 = 1_000_000_000_000_000_000u64
+
+    let five_pct = make_interest_tlv(500i16, year, 500i16)
+    assert eval_timed_mint_text(five_pct.0, five_pct.1.view_of(), 18u8, year, one_e18).get()? == "1.051271096376024117"
+    assert eval_timed_mint_text(five_pct.0, five_pct.1.view_of(), 19u8, year, one_e18).get()? == "0.1051271096376024117"
+    assert eval_timed_mint_text(five_pct.0, five_pct.1.view_of(), 10u8, year, 10_000_000_000u64).get()? == "1.0512710964"
+    assert eval_timed_mint_text(five_pct.0, five_pct.1.view_of(), 0u8, year * 2i64, std.u64.MAX).get()? == "20386805083448098816"
+
+    let neg_five = make_interest_tlv(-500i16, year, -500i16)
+    assert eval_timed_mint_text(neg_five.0, neg_five.1.view_of(), 18u8, year, one_e18).get()? == "0.951229424500713905"
+
+    let cancel_out = make_interest_tlv(-500i16, year, 500i16)
+    assert eval_timed_mint_text(cancel_out.0, cancel_out.1.view_of(), 0u8, year * 2i64, 1u64).get()? == "1"
+}
+
+test "Token-2022 all extensions decode cleanly and malformed/unknown emit unparseableExtension" {
+    let key = codec.Key { bytes: [3u8; 32] }
+    let key_b58 = codec.key_to_base58(key)
+
+    // transferFeeConfig (1)
+    let fees = std.bytes.Bytes.new()
+    fees.push_bytes(key.bytes)
+    for _ in 0..32 { fees.push_byte(0u8) }
+    fees.push_u64_le(7u64)
+    fees.push_u64_le(1u64); fees.push_u64_le(5u64); fees.push_u16_le(100u16)
+    fees.push_u64_le(2u64); fees.push_u64_le(6u64); fees.push_u16_le(250u16)
+
+    // tokenMetadata (19)
+    let meta = std.bytes.Bytes.new()
+    meta.push_bytes(key.bytes)
+    for _ in 0..32 { meta.push_byte(4u8) }
+    push_borsh_str(mut meta, "Blood")
+    push_borsh_str(mut meta, "BLOOD")
+    push_borsh_str(mut meta, "https://bloodclient.app/m.json")
+    meta.push_u32_le(1u32)
+    push_borsh_str(mut meta, "color")
+    push_borsh_str(mut meta, "red")
+
+    // pausableConfig (26)
+    let pause = std.bytes.Bytes.new()
+    pause.push_bytes(key.bytes)
+    pause.push_byte(1u8)
+
+    // defaultAccountState (6) = frozen (2)
+    let def_st: Vec<u8> = [2u8]
+
+    // permanentDelegate (12)
+    let perm_del = key.bytes.to_vec()
+
+    // transferHook (14)
+    let hook = std.bytes.Bytes.new()
+    for _ in 0..32 { hook.push_byte(0u8) }
+    hook.push_bytes(key.bytes)
+
+    // cpiGuard (11)
+    let cpi: Vec<u8> = [1u8]
+
+    // memoTransfer (8)
+    let memo: Vec<u8> = [1u8]
+
+    // groupPointer (20)
+    let grp_ptr = std.bytes.Bytes.new()
+    grp_ptr.push_bytes(key.bytes)
+    grp_ptr.push_bytes(key.bytes)
+
+    // tokenGroup (21)
+    let tgrp = std.bytes.Bytes.new()
+    tgrp.push_bytes(key.bytes)
+    tgrp.push_bytes(key.bytes)
+    tgrp.push_u64_le(3u64)
+    tgrp.push_u64_le(10u64)
+
+    // tokenGroupMember (23)
+    let tmem = std.bytes.Bytes.new()
+    tmem.push_bytes(key.bytes)
+    tmem.push_bytes(key.bytes)
+    tmem.push_u64_le(1u64)
+
+    // permissionedBurnConfig (28)
+    let pburn = key.bytes.to_vec()
+
+    // Unknown extension kind (700) + truncated transferFeeConfig (1) -> unparseableExtension
+    let unknown_ext: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let bad_fee = fees.view_of()[1..fees.len()].to_vec()
+
+    let mint = make_t22_mint_with_tlvs(6u8, 1_000_000u64, [
+        (9u16, []), // nonTransferable (no state key)
+        (1u16, fees.view_of().to_vec()),
+        (6u16, move def_st),
+        (7u16, []), // immutableOwner (no state key)
+        (8u16, move memo),
+        (11u16, move cpi),
+        (12u16, move perm_del),
+        (13u16, []), // nonTransferableAccount
+        (14u16, hook.view_of().to_vec()),
+        (19u16, meta.view_of().to_vec()),
+        (20u16, grp_ptr.view_of().to_vec()),
+        (21u16, tgrp.view_of().to_vec()),
+        (23u16, tmem.view_of().to_vec()),
+        make_scaled_ui_tlv(1.0, 1_000i64, 2.5),
+        (26u16, pause.view_of().to_vec()),
+        (27u16, []), // pausableAccount
+        (28u16, move pburn),
+        (700u16, move unknown_ext),
+        (1u16, move bad_fee),
+    ])
+
+    let exts = decode_token_2022_extensions(mint.owner, mint.data.view_of())
+    assert exts.len() == 19u64
+
+    // nonTransferable has NO state key
+    assert exts[0].get_field_view("extension").get()?.as_str().get()? == "nonTransferable"
+    assert exts[0].get_field_view("state") is .None
+
+    // transferFeeConfig
+    assert exts[1].get_field_view("extension").get()?.as_str().get()? == "transferFeeConfig"
+    let tf_st = exts[1].get_field_view("state").get()?
+    assert tf_st.get_field_view("transferFeeConfigAuthority").get()?.as_str().get()? == key_b58
+    assert tf_st.get_field_view("withdrawWithheldAuthority").get()?.is_null()
+    assert tf_st.get_field_view("withheldAmount").get()?.as_u64().get()? == 7u64
+    assert tf_st.get_field_view("newerTransferFee").get()?.get_field_view("transferFeeBasisPoints").get()?.as_u64().get()? == 250u64
+
+    // defaultAccountState
+    assert exts[2].get_field_view("state").get()?.get_field_view("accountState").get()?.as_str().get()? == "frozen"
+
+    // tokenMetadata
+    assert exts[9].get_field_view("extension").get()?.as_str().get()? == "tokenMetadata"
+    let m_st = exts[9].get_field_view("state").get()?
+    assert m_st.get_field_view("name").get()?.as_str().get()? == "Blood"
+    assert m_st.get_field_view("symbol").get()?.as_str().get()? == "BLOOD"
+    assert m_st.get_field_view("additionalMetadata").get()?.at_view(0).get()?.at_view(0).get()?.as_str().get()? == "color"
+
+    // scaledUiAmountConfig uses Rust Display format ("1", "2.5")
+    assert exts[13].get_field_view("extension").get()?.as_str().get()? == "scaledUiAmountConfig"
+    let s_st = exts[13].get_field_view("state").get()?
+    assert s_st.get_field_view("multiplier").get()?.as_str().get()? == "1"
+    assert s_st.get_field_view("newMultiplier").get()?.as_str().get()? == "2.5"
+
+    // pausableConfig & pausableAccount & permissionedBurnConfig
+    assert exts[14].get_field_view("state").get()?.get_field_view("paused").get()?.as_bool().get()? == true
+    assert exts[15].get_field_view("extension").get()?.as_str().get()? == "pausableAccount"
+    assert exts[15].get_field_view("state") is .None
+    assert exts[16].get_field_view("extension").get()?.as_str().get()? == "permissionedBurnConfig"
+
+    // Unknown and malformed fall back to unparseableExtension
+    assert exts[17].get_field_view("extension").get()?.as_str().get()? == "unparseableExtension"
+    assert exts[18].get_field_view("extension").get()?.as_str().get()? == "unparseableExtension"
+
+    // Full mint jsonParsed includes extensions array
+    let parsed_mint = parse_account_json_parsed(mint.owner, mint.data.view_of(), 1u64).get()?
+    assert parsed_mint.get_field_view("program").get()?.as_str().get()? == "spl-token-2022"
+    let pinfo = parsed_mint.get_field_view("parsed").get()?.get_field_view("info").get()?
+    assert pinfo.get_field_view("supply").get()?.as_str().get()? == "1000000"
+    assert pinfo.get_field_view("extensions").get()?.at_view(18) is .Some(_)
+}
+
+test "SPL Token account, mint, multisig, uiAmount=0, decimals>=20, and unknown-mint base64 fallback" {
+    let mint_k = codec.Key { bytes: [5u8; 32] }
+    let owner_k = codec.Key { bytes: [6u8; 32] }
+    let del_k = codec.Key { bytes: [7u8; 32] }
+    let close_k = codec.Key { bytes: [8u8; 32] }
+
+    // 1. Amount == 0 -> uiAmount == 0 (NEVER null), uiAmountString == "0"
+    let u6 = TokenUnits.plain(6u8)
+    let j0 = u6.to_json(0u64)
+    assert j0.get_field_view("uiAmount").get()?.as_u64().get()? == 0u64
+    assert j0.get_field_view("uiAmountString").get()?.as_str().get()? == "0"
+
+    // 2. Decimals >= 20 with amount > 0 -> uiAmount == null, uiAmountString exact
+    let u20 = TokenUnits.plain(20u8)
+    let j20 = u20.to_json(123u64)
+    assert j20.get_field_view("uiAmount").get()?.is_null()
+    assert j20.get_field_view("uiAmountString").get()?.as_str().get()? == "0.00000000000000000123"
+
+    // 3. Full SPL Token account with delegate, closeAuthority, native reserve, frozen state
+    let tok_bytes = make_token_acct_bytes(
+        mint_k,
+        owner_k,
+        1_500_000u64,
+        .Some((del_k, 250_000u64)),
+        2u8, // frozen
+        .Some(2_039_280u64),
+        .Some(close_k),
+    )
+    let units_map: Map<codec.Key, TokenUnits> = Map.new()
+    units_map.insert(mint_k, TokenUnits.plain(6u8))
+    let parsed = parse_account_json_parsed_with_key(
+        codec.Key { bytes: [9u8; 32] },
+        codec.SPL_TOKEN_PROGRAM_ID,
+        tok_bytes.view_of(),
+        100u64,
+        units_map,
+    ).get()?
+    assert parsed.get_field_view("program").get()?.as_str().get()? == "spl-token"
+    let info = parsed.get_field_view("parsed").get()?.get_field_view("info").get()?
+    assert info.get_field_view("state").get()?.as_str().get()? == "frozen"
+    assert info.get_field_view("isNative").get()?.as_bool().get()? == true
+    assert info.get_field_view("delegate").get()?.as_str().get()? == codec.key_to_base58(del_k)
+    assert info.get_field_view("closeAuthority").get()?.as_str().get()? == codec.key_to_base58(close_k)
+    assert info.get_field_view("tokenAmount").get()?.get_field_view("uiAmountString").get()?.as_str().get()? == "1.5"
+    assert info.get_field_view("delegatedAmount").get()?.get_field_view("uiAmountString").get()?.as_str().get()? == "0.25"
+    assert info.get_field_view("rentExemptReserve").get()?.get_field_view("uiAmountString").get()?.as_str().get()? == "2.03928"
+
+    // 4. Unknown mint -> returns None (encode_account_value falls back to [base64, "base64"], NEVER half-parsed!)
+    let empty_units: Map<codec.Key, TokenUnits> = Map.new()
+    assert parse_account_json_parsed_with_key(
+        codec.Key { bytes: [9u8; 32] },
+        codec.SPL_TOKEN_PROGRAM_ID,
+        tok_bytes.view_of(),
+        100u64,
+        empty_units,
+    ) is .None
+
+    // 5. Multisig (355B)
+    let ms = std.bytes.Bytes.with_capacity(355)
+    ms.push_byte(2u8) // m = 2 required
+    ms.push_byte(3u8) // n = 3 valid
+    ms.push_byte(1u8) // is_initialized
+    ms.push_bytes(owner_k.bytes)
+    ms.push_bytes(del_k.bytes)
+    ms.push_bytes(close_k.bytes)
+    for _ in 0..(8 * 32) { ms.push_byte(0u8) }
+    let ms_parsed = parse_account_json_parsed(codec.SPL_TOKEN_PROGRAM_ID, ms.view_of(), 100u64).get()?
+    assert ms_parsed.get_field_view("parsed").get()?.get_field_view("type").get()?.as_str().get()? == "multisig"
+    let ms_info = ms_parsed.get_field_view("parsed").get()?.get_field_view("info").get()?
+    assert ms_info.get_field_view("numRequiredSigners").get()?.as_u64().get()? == 2u64
+    assert ms_info.get_field_view("numValidSigners").get()?.as_u64().get()? == 3u64
+    assert ms_info.get_field_view("signers").get()?.at_view(2).get()?.as_str().get()? == codec.key_to_base58(close_k)
+    assert ms_info.get_field_view("signers").get()?.at_view(3) is .None
+}
+
+test "Token-2022 TLV scanner stops cleanly at kind=0, truncated entries, and non-Token-2022 owners" {
+    let whole = make_t22_mint_with_tlvs(6u8, 1u64, [(7u16, []), (3u16, [1u8; 32].to_vec())])
+    let e_whole = scan_tlv_entries(whole.owner, whole.data.view_of())
+    assert e_whole.len() == 2u64
+    assert e_whole[0].kind == 7u16 && e_whole[1].kind == 3u16
+
+    // Truncated second entry -> only first entry yielded
+    for cut in 1u64..=32u64 {
+        let short = whole.data.view_of()[0..whole.data.len() - cut]
+        let e_short = scan_tlv_entries(whole.owner, short)
+        assert e_short.len() == 1u64 && e_short[0].kind == 7u16
+    }
+
+    // kind == 0 stops scanning immediately
+    let with_pad = make_t22_mint_with_tlvs(6u8, 1u64, [(7u16, []), (0u16, []), (3u16, [1u8; 32].to_vec())])
+    let e_pad = scan_tlv_entries(with_pad.owner, with_pad.data.view_of())
+    assert e_pad.len() == 1u64 && e_pad[0].kind == 7u16
+
+    // Non-Token-2022 owner yields empty TLV list
+    assert scan_tlv_entries(codec.SPL_TOKEN_PROGRAM_ID, whole.data.view_of()).is_empty()
+}

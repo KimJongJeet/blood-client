@@ -1,0 +1,593 @@
+/// Unit tests for `ExactState`, ported from `state/src/exact_tests.rs`, `state/src/exact.rs`, and `state/src/rpc/exact/tests.rs`.
+/// Covers all 5 layer transition rules, touched vs untouched `X` vs `C`, `T - X > 1500` refusal,
+/// `minContextSlot` refusal, `finalized` cap, in-doubt single vs mixed batch refusal, fork rewind,
+/// unknown-ALT stopping `C`, missing-block hole & 32-block fork backout, touch-shard overflow,
+/// `MAX_STEPS` thinning, `TCH1` serialization, and runtime-written vote/sysvar/epoch-start keys.
+namespace tap
+
+priv const KA: codec.Key = codec.Key { bytes: [0xA1u8; 32] }
+priv const KB: codec.Key = codec.Key { bytes: [0xB2u8; 32] }
+priv const KC: codec.Key = codec.Key { bytes: [0xC3u8; 32] }
+priv const KD: codec.Key = codec.Key { bytes: [0xD4u8; 32] }
+priv const KE: codec.Key = codec.Key { bytes: [0xE5u8; 32] }
+priv const KF: codec.Key = codec.Key { bytes: [0xF6u8; 32] }
+
+priv fn bh(slot: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    for i in 0..8 {
+        b[i] = ((slot >> (i * 8)) & 0xff).to_u8()
+    }
+    codec.Key { bytes: b }
+}
+
+test "exact: NoSnapshot refusal when X == 0, StaleExact when T > X + 1500" {
+    let empty = ExactState.new(0, 0)
+    assert (try empty.account_read_slot([KA], .None, .None)) == .Err(ExactRefusal.NoSnapshot)
+    assert (try empty.list_read_slot(.None, .None)) == .Err(ExactRefusal.NoSnapshot)
+
+    let e = ExactState.new(1_000, 1_000)
+    let farthest = 1_000 + MAX_EXACT_LAG_SLOTS
+    e.record_block(farthest, 1_000, bh(farthest), [], true)
+    assert e.account_read_slot([KA], .None, .None)? == farthest
+    assert e.list_read_slot(.None, .None)? == 1_000
+
+    e.record_block(farthest + 1, farthest, bh(farthest + 1), [], true)
+    assert (try e.account_read_slot([KA], .None, .None))
+        == .Err(ExactRefusal.StaleExact { exact_slot: 1_000, tip: farthest + 1 })
+    assert (try e.list_read_slot(.None, .None))
+        == .Err(ExactRefusal.StaleExact { exact_slot: 1_000, tip: farthest + 1 })
+}
+
+test "exact: untouched accounts read at C, touched accounts read at X, lists always return X" {
+    let e = ExactState.new(200, 100)
+    e.record_block(201, 200, bh(201), [KA], true)
+    e.record_block(203, 201, bh(203), [KC], true)
+    assert e.tip_slot == 203
+    assert e.contiguous_slot == 203
+
+    // Untouched account KB reads at C = 203; touched KA reads at X = 200.
+    assert e.account_read_slot([KB], .None, .None)? == 203
+    assert e.account_read_slot([KA], .None, .None)? == 200
+    // Batch takes minimum across keys: untouched+untouched -> C, any touched -> X.
+    assert e.account_read_slot([KB, KD], .None, .None)? == 203
+    assert e.account_read_slot([KB, KA], .None, .None)? == 200
+    // Every-slot sysvar (e.g. Clock and Nanosecond Clock) always reads at X once tip > X.
+    assert e.account_read_slot([EVERY_SLOT_SYSVARS[0]], .None, .None)? == 200
+    assert e.account_read_slot([EVERY_SLOT_SYSVARS[4]], .None, .None)? == 200
+    // Reserved builtin program (SystemProgram) is NOT touched even if listed as writable in a tx.
+    e.record_block(204, 203, bh(204), [codec.SYSTEM_PROGRAM_ID], true)
+    assert e.account_read_slot([codec.SYSTEM_PROGRAM_ID], .None, .None)? == 204
+    // Lists ALWAYS return X = 200 (never C = 204).
+    assert e.list_read_slot(.None, .None)? == 200
+}
+
+test "exact: finalized cap and minContextSlot refusals" {
+    let e = ExactState.new(1_000, 1_000)
+    for s in 1_001..=1_040u64 {
+        let keys: Vec<codec.Key> = if s == 1_040 { [KB] } else { [] }
+        e.record_block(s, s - 1, bh(s), keys.view_of(), true)
+    }
+    assert e.contiguous_slot == 1_040
+
+    // finalized_cap = 1040 - 32 = 1008 caps untouched KA at 1008, leaves touched KB at X = 1000.
+    assert e.account_read_slot([KA], .Some(1_008), .None)? == 1_008
+    assert e.account_read_slot([KA, KB], .Some(1_008), .None)? == 1_000
+    // X itself is rooted/finalized, so finalized_cap below X never pulls answer below X.
+    assert e.account_read_slot([KA], .Some(990), .None)? == 1_000
+    assert e.list_read_slot(.Some(1_008), .None)? == 1_000
+
+    // minContextSlot checks on both accounts and lists.
+    assert e.account_read_slot([KA], .None, .Some(1_040))? == 1_040
+    assert (try e.account_read_slot([KA], .None, .Some(1_041)))
+        == .Err(ExactRefusal.MinContextSlot { context_slot: 1_040 })
+    assert (try e.account_read_slot([KB], .None, .Some(1_001)))
+        == .Err(ExactRefusal.MinContextSlot { context_slot: 1_000 })
+    assert (try e.list_read_slot(.None, .Some(1_001)))
+        == .Err(ExactRefusal.MinContextSlot { context_slot: 1_000 })
+}
+
+test "exact: Rule 1 (link layer B == X) and Rule 2 (same base B == prev_base closes unlisted)" {
+    let e = ExactState.new(100, 100)
+    // First layer on base 100: lists KA, KB.
+    let j1 = e.step_layer(100, 200, [KA, KB])
+    assert !j1.reset_all && j1.closed_keys.is_empty() && j1.doubt_keys.is_empty()
+    assert e.exact_slot == 200 && e.base_slot == 100
+
+    // Rule 2: second layer on SAME base 100 lists only KA -> KB MUST be closed!
+    let j2 = e.step_layer(100, 210, [KA])
+    assert !j2.reset_all && j2.doubt_keys.is_empty()
+    assert j2.closed_keys == [KB]
+    assert e.exact_slot == 210 && e.lists_exact()
+
+    // Rule 1: link layer with B == X (210) -> nothing closed, nothing in doubt!
+    let j3 = e.step_layer(210, 220, [KD])
+    assert !j3.reset_all && j3.closed_keys.is_empty() && j3.doubt_keys.is_empty()
+    assert e.exact_slot == 220 && e.base_slot == 210 && e.lists_exact()
+
+    // Next layer on new base 210 omits KD -> Rule 2 closes KD, KA/KC remain exact!
+    let j4 = e.step_layer(210, 230, [KC])
+    assert !j4.reset_all && j4.closed_keys == [KD] && j4.doubt_keys.is_empty()
+    assert e.account_read_slot([KA, KB, KC, KD], .None, .None)? == 230
+}
+
+test "exact: Rule 3 (contiguous blocks told) with new base B > X and base below full snapshot B < full" {
+    // Subcase 3a: B > X with contiguous blocks -> only accounts touched at <= B are in doubt!
+    let e = ExactState.new(100, 100)
+    let _ = e.step_layer(100, 200, [KA, KB, KC])
+    e.record_block(201, 200, bh(201), [KA, KB], true)
+    e.record_block(202, 201, bh(202), [KA], true)
+    e.record_block(203, 202, bh(203), [KC, KD], true) // KD touched AFTER B = 202!
+    e.record_block(204, 203, bh(204), [], true)
+
+    let j = e.step_layer(202, 204, [KC])
+    assert !j.reset_all && j.closed_keys.is_empty()
+    assert j.doubt_keys == [KA, KB]
+    assert e.doubt_slot(KA) == .Some(200)
+    assert e.doubt_slot(KB) == .Some(200)
+    assert !e.is_in_doubt(KC) && !e.is_in_doubt(KD) && !e.is_in_doubt(KE)
+    assert !e.lists_exact()
+
+    // In-doubt account can be read ALONE (or together with another sharing the same last_exact_slot = 200),
+    // but NEVER mixed with an exact account at X = 204!
+    assert e.account_read_slot([KA], .None, .None)? == 200
+    assert e.account_read_slot([KA, KB], .None, .None)? == 200
+    assert e.account_read_slot([KC, KD], .None, .None)? == 204
+    assert (try e.account_read_slot([KC, KA], .None, .None))
+        == .Err(ExactRefusal.AccountInDoubt { key: KA, last_exact_slot: 200 })
+
+    // A later layer listing KA resolves KA while KB stays in doubt.
+    let j2 = e.step_layer(202, 210, [KA, KC])
+    assert j2.doubt_keys == [KB]
+    assert e.account_read_slot([KA, KC], .None, .None)? == 210
+    assert e.account_read_slot([KB], .None, .None)? == 200
+
+    // Subcase 3b: B < full_slot with contiguous blocks leaves ONLY touched unlisted accounts in doubt!
+    let e2 = ExactState.new(100, 100)
+    e2.record_block(101, 100, bh(101), [KA, KB], true)
+    let j_below = e2.step_layer(80, 101, [KA])
+    assert !j_below.reset_all && j_below.doubt_keys == [KB]
+    assert e2.doubt_slot(KB) == .Some(100)
+    assert e2.account_read_slot([KA, KC], .None, .None)? == 101
+    assert e2.account_read_slot([KB], .None, .None)? == 100
+}
+
+test "exact: Rule 4 (prev_base < B < X without told) and Rule 5 (reset_all when nothing connects)" {
+    // Rule 4: Full at 100, (100, 200] writes KB, (100, 300] lists [KB, KC, KD] where only KC, KD changed.
+    // Layer (250, 310] lists KD without recorded blocks: KB (slot 200 <= 250) is unchanged, KC (slot 300 > 250) is in doubt!
+    let e = ExactState.new(100, 100)
+    let _ = e.step_layer_with_changes(100, 200, [KB], [KB])
+    let _ = e.step_layer_with_changes(100, 300, [KB, KC, KD], [KC, KD])
+    let j4 = e.step_layer(250, 310, [KD])
+    assert !j4.reset_all && j4.closed_keys.is_empty() && j4.doubt_keys == [KC]
+    assert e.doubt_slot(KC) == .Some(300)
+    assert e.account_read_slot([KA, KB, KD], .None, .None)? == 310
+    assert e.account_read_slot([KC], .None, .None)? == 300
+    assert (try e.account_read_slot([KB, KC], .None, .None))
+        == .Err(ExactRefusal.AccountInDoubt { key: KC, last_exact_slot: 300 })
+
+    // Rule 5: Gap without blocks between X = 200 and B = 203 -> reset_all = true, covers_all = false!
+    let e5 = ExactState.new(100, 100)
+    let _ = e5.step_layer(100, 200, [KA, KB])
+    e5.record_block(201, 200, bh(201), [], true)
+    // 202 is missing!
+    e5.record_block(203, 202, bh(203), [], true)
+    assert e5.layer_fit(203, 210) == LayerFit.StartsOver
+    let j5 = e5.step_layer(203, 210, [KB])
+    assert j5.reset_all && !e5.covers_all() && !e5.lists_exact()
+    // Only KB (listed in post-reset layer) is exact; KA and lists are refused.
+    assert e5.account_read_slot([KB], .None, .None)? == 210
+    assert (try e5.account_read_slot([KA], .None, .None))
+        == .Err(ExactRefusal.AccountInDoubt { key: KA, last_exact_slot: 0 })
+    assert (try e5.list_read_slot(.None, .None))
+        == .Err(ExactRefusal.StaleExact { exact_slot: 210, tip: 210 })
+}
+
+test "exact: unknown ALT stops C, missing-block hole backs out 32 fork blocks, fork rewind recovers" {
+    // 1. Unknown ALT (`all_alts_known = false`) stops C at parent without creating a missing-block hole.
+    let e = ExactState.new(200, 100)
+    e.record_block(201, 200, bh(201), [], true)
+    e.record_block(202, 201, bh(202), [], false)
+    e.record_block(203, 202, bh(203), [], true)
+    assert e.contiguous_slot == 201
+    assert e.missing_block() is .None
+    assert e.account_read_slot([KA], .None, .None)? == 201
+    // A layer at 202 resolves the unknown-ALT block and C jumps immediately to 203!
+    let _ = e.step_layer(100, 202, [KA])
+    assert e.contiguous_slot == 203
+
+    // 2. Old missing-block hole backs out FORK_BLOCKS (32) behind tip: 200 -> 167 (matches exact.rs test verbatim!).
+    let e2 = ExactState.new(100, 100)
+    for s in 101..=200u64 {
+        e2.record_block(s, s - 1, bh(s), [], true)
+    }
+    for s in 202..=208u64 {
+        e2.record_block(s, s - 1, bh(s), [], true)
+        assert e2.contiguous_slot == 200
+    }
+    assert e2.missing_block() == .Some(201)
+    for s in 209..=230u64 {
+        e2.record_block(s, s - 1, bh(s), [], true)
+        assert e2.contiguous_slot == 167
+    }
+    // Missing block 201 arrives late -> C jumps all the way to 230!
+    e2.record_block(201, 200, bh(201), [KB], true)
+    assert e2.contiguous_slot == 230 && e2.missing_block() is .None
+    assert e2.account_read_slot([KA], .None, .None)? == 230
+    assert e2.account_read_slot([KB], .None, .None)? == 100
+
+    // 3. Fork leaving before X never connects; rewind_fork drops abandoned branch cleanly.
+    let e3 = ExactState.new(100, 100)
+    e3.record_block(101, 99, bh(101), [KA], true)
+    assert e3.contiguous_slot == 100
+    e3.record_block(102, 100, bh(102), [KB], true)
+    assert e3.contiguous_slot == 102
+    e3.record_block(103, 102, bh(103), [KC], true)
+    assert e3.tip_slot == 103 && e3.account_read_slot([KC], .None, .None)? == 100
+    e3.rewind_fork(102)
+    assert e3.tip_slot == 102 && e3.contiguous_slot == 102
+    assert e3.account_read_slot([KC], .None, .None)? == 102
+    assert e3.account_read_slot([KB], .None, .None)? == 100
+}
+
+test "exact: runtime-written vote accounts (v3/v4), every-slot sysvars, epoch-start owners, and touch-shard overflow" {
+    // VoteState v4 (version == 3) extracts vote + node(4) + inflation_collector(68) + fee_collector(100).
+    let v4 = Vec.filled(200, 0u8)
+    v4[0] = 3u8
+    for i in 0..32 {
+        v4[4 + i] = 0x11u8
+        v4[36 + i] = 0x22u8
+        v4[68 + i] = 0x33u8
+        v4[100 + i] = 0x44u8
+    }
+    let rw4 = runtime_written(KA, v4.view_of())
+    assert rw4 == [KA, codec.Key { bytes: [0x11u8; 32] }, codec.Key { bytes: [0x33u8; 32] }, codec.Key { bytes: [0x44u8; 32] }]
+
+    // VoteState v3 (version == 2) extracts vote + node(4) only.
+    v4[0] = 2u8
+    assert runtime_written(KA, v4.view_of()) == [KA, codec.Key { bytes: [0x11u8; 32] }]
+    assert runtime_written(KA, []) == [KA]
+
+    // Epoch-start owners (Stake/Sysvar/Feature/NativeLoader) marked touched across epoch boundary + 4096 reward slots.
+    let e = ExactState.new(SLOTS_PER_EPOCH * 3 - 10, SLOTS_PER_EPOCH * 3 - 10)
+    e.register_vote_account(KA, v4.view_of())
+    e.register_account_owner(KB, EPOCH_START_OWNERS[0]) // Stake
+    e.register_account_owner(KC, codec.SYSTEM_PROGRAM_ID)
+    e.record_block(SLOTS_PER_EPOCH * 3 - 5, SLOTS_PER_EPOCH * 3 - 10, bh(1), [], true)
+    assert e.is_touched(KA) // vote account
+    assert e.is_touched(codec.Key { bytes: [0x11u8; 32] }) // node identity
+    assert e.is_touched(EVERY_SLOT_SYSVARS[0])
+    assert !e.is_touched(KB) // epoch hasn't started yet!
+    assert !e.is_touched(KC)
+
+    // Crossing epoch boundary marks Stake account KB touched, leaves System account KC untouched!
+    e.record_block(SLOTS_PER_EPOCH * 3, SLOTS_PER_EPOCH * 3 - 5, bh(2), [], true)
+    assert e.is_touched(KB)
+    assert !e.is_touched(KC)
+    assert epoch_began(SLOTS_PER_EPOCH * 3 + 4_000, SLOTS_PER_EPOCH * 3 + 4_200)
+    assert !epoch_began(SLOTS_PER_EPOCH * 3 + 5_000, SLOTS_PER_EPOCH * 3 + 9_000)
+
+    // Touch-shard overflow marks ALL accounts touched until next layer clears it.
+    let eo = ExactState.new(100, 100)
+    eo.set_touch_shard_max_for_test(2)
+    // Keys with same byte[7] land in the same shard!
+    let s1 = codec.Key { bytes: [1u8, 0, 0, 0, 0, 0, 0, 7u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    let s2 = codec.Key { bytes: [2u8, 0, 0, 0, 0, 0, 0, 7u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    let s3 = codec.Key { bytes: [3u8, 0, 0, 0, 0, 0, 0, 7u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    eo.record_block(101, 100, bh(101), [s1, s2, s3], true)
+    assert eo.is_touch_overflowed()
+    assert eo.account_read_slot([KD], .None, .None)? == 100 // even unrelated KD reads at X while overflowed!
+    let _ = eo.step_layer(100, 101, [s1, s2, s3])
+    assert !eo.is_touch_overflowed()
+    eo.record_block(102, 101, bh(102), [s1], true)
+    assert eo.account_read_slot([KD], .None, .None)? == 102
+}
+
+test "exact: settle_doubts, settle_by_link, MAX_STEPS thinning, and TCH1 encode/decode" {
+    // settle_by_link clears doubts across a new base gap.
+    let e = ExactState.new(100, 100)
+    let _ = e.step_layer(100, 200, [KA, KB])
+    e.record_block(201, 200, bh(201), [KA, KB], true)
+    e.record_block(204, 201, bh(204), [], true)
+    let j = e.step_layer(202, 204, [KE])
+    assert j.doubt_keys == [KA, KB]
+    assert e.settle_by_link(100, 202, [KA], [KB]) == .Some(2)
+    assert e.doubt_count() == 0 && e.lists_exact()
+    assert e.account_read_slot([KA, KB, KE], .None, .None)? == 204
+
+    // settle_doubts refuses misaligned slot and succeeds on matching base slot.
+    let e2 = ExactState.new(100, 100)
+    let _ = e2.step_layer(100, 200, [KA])
+    e2.record_block(201, 200, bh(201), [KA], true)
+    e2.record_block(204, 201, bh(204), [], true)
+    let _ = e2.step_layer(202, 204, [KE])
+    assert e2.settle_doubts(201, [KA], []) is .None
+    assert e2.settle_doubts(202, [KA], []) == .Some(1)
+    assert e2.lists_exact()
+
+    // MAX_STEPS thinning keeps <= 4096 steps while retaining first step of each base.
+    let e3 = ExactState.new(10, 10)
+    for n in 1..=4_200u64 {
+        let base = if n <= 2_500 { 10u64 } else { 2_510u64 }
+        let slot = 10 + n
+        let _ = e3.step_layer(base, slot, [KA])
+    }
+    assert e3.step_count() <= MAX_STEPS
+    assert e3.has_followed(10) && e3.has_followed(2_510)
+
+    // Touches TCH1 binary roundtrip.
+    let t = Touches {
+        slot: 7,
+        parent: 5,
+        hash: [8u8; 8],
+        unreadable: false,
+        keys: [KA, KB],
+        tables: [(KC, [KD, KE])],
+        open: [(KF, Vec.filled(40, 1u8))],
+    }
+    let rk = t.row_key()
+    let enc = t.encode()
+    assert enc.len() % 32 == 0 && !t.complete()
+    assert Touches.decode(rk, enc.view_of()) == .Some(t)
+    assert Touches.decode(rk[0..16], enc.view_of()) is .None
+}
+
+test "exact: older base in between leaves nothing in doubt, stale doubt vs fresh X, mixed doubt slots refused" {
+    // Port of `a_layer_of_an_older_base_in_between_leaves_nothing_in_doubt`:
+    // Full at 100, link 100->200 lists KA. Then alternating layers on base 200 and base 100 with blocks connecting!
+    let e = ExactState.new(100, 100)
+    let _ = e.step_layer(100, 200, [KA])
+    assert e.lists_exact()
+
+    e.record_block(210, 200, bh(210), [KA, KB, KC, KD, KE], true)
+    let j1 = e.step_layer(200, 210, [KC])
+    assert j1.doubt_keys.is_empty() && e.lists_exact()
+
+    // Older base 100 lists KA (unchanged since 200), KC (unchanged since 210), KD (new at 220) -> 0 doubts!
+    e.record_block(220, 210, bh(220), [KA, KB, KC, KD, KE], true)
+    let j2 = e.step_layer_with_changes(100, 220, [KA, KC, KD], [KD])
+    assert j2.doubt_keys.is_empty() && e.lists_exact()
+
+    // Back to base 200 without KC and KD -> KA stays unchanged (row_slot 200 <= 210), KC & KD are closed cleanly, 0 doubts!
+    e.record_block(230, 220, bh(230), [KA, KB, KC, KD, KE], true)
+    let j3 = e.step_layer(200, 230, [KE])
+    assert j3.doubt_keys.is_empty() && j3.closed_keys == [KC, KD] && e.lists_exact()
+    assert e.account_read_slot([KA, KB, KE], .None, .None)? == 230
+
+    // An in-doubt account's older slot becomes StaleExact (> 1500 lag) before exact accounts at X do!
+    let e2 = ExactState.new(100, 100)
+    let _ = e2.step_layer(100, 200, [KA, KB])
+    e2.record_block(201, 200, bh(201), [KA], true)
+    e2.record_block(210, 201, bh(210), [], true)
+    let _ = e2.step_layer(205, 210, [KC]) // KA in doubt since 200; X = 210!
+    assert e2.doubt_slot(KA) == .Some(200)
+
+    // Create a second account KB in doubt at a DIFFERENT slot (210) via another base jump.
+    e2.record_block(211, 210, bh(211), [KB], true)
+    e2.record_block(220, 211, bh(220), [], true)
+    let _ = e2.step_layer(215, 220, [KC]) // KA doubt=200, KB doubt=210, X=220!
+    assert e2.doubt_slot(KA) == .Some(200) && e2.doubt_slot(KB) == .Some(210)
+    // Mixing two in-doubt accounts with DIFFERENT last_exact_slots MUST be refused!
+    assert (try e2.account_read_slot([KA, KB], .None, .None))
+        == .Err(ExactRefusal.AccountInDoubt { key: KA, last_exact_slot: 200 })
+
+    // Advance tip to 200 + 1501 = 1701: KA (200) is StaleExact, KB (210) and KC (220) still answer!
+    let tip = 200 + MAX_EXACT_LAG_SLOTS + 1
+    e2.record_block(tip, 220, bh(tip), [], true)
+    assert e2.account_read_slot([KC], .None, .None)? == tip
+    assert e2.account_read_slot([KB], .None, .None)? == 210
+    assert (try e2.account_read_slot([KA], .None, .None))
+        == .Err(ExactRefusal.StaleExact { exact_slot: 200, tip })
+}
+
+test "exact: all 5 every-slot sysvars and all 4 epoch-start owners are automatically tracked" {
+    let e = ExactState.new(SLOTS_PER_EPOCH * 2 - 1, SLOTS_PER_EPOCH * 2 - 1)
+    let o0 = codec.Key { bytes: [0x51u8; 32] }
+    let o1 = codec.Key { bytes: [0x52u8; 32] }
+    let o2 = codec.Key { bytes: [0x53u8; 32] }
+    let o3 = codec.Key { bytes: [0x54u8; 32] }
+    e.register_account_owner(o0, EPOCH_START_OWNERS[0]) // Stake
+    e.register_account_owner(o1, EPOCH_START_OWNERS[1]) // Sysvar
+    e.register_account_owner(o2, EPOCH_START_OWNERS[2]) // Feature
+    e.register_account_owner(o3, EPOCH_START_OWNERS[3]) // NativeLoader
+    e.record_block(SLOTS_PER_EPOCH * 2, SLOTS_PER_EPOCH * 2 - 1, bh(1), [], true)
+
+    for sv in EVERY_SLOT_SYSVARS {
+        assert e.is_touched(sv)
+        assert e.account_read_slot([sv], .None, .None)? == SLOTS_PER_EPOCH * 2 - 1
+    }
+    for ak in [o0, o1, o2, o3] {
+        assert e.is_touched(ak)
+        assert e.account_read_slot([ak], .None, .None)? == SLOTS_PER_EPOCH * 2 - 1
+    }
+}
+
+test "exact: View.fate with LAYERS_TO_STAY and layers_between (commit e3f63f9)" {
+    // Full snapshot 100, layers on base 100 up to 300, then one on base 250 up to 400.
+    let e = ExactState.new(100, 100)
+    let _ = e.step_layer(100, 200, [])
+    let _ = e.step_layer(100, 300, [])
+    let _ = e.step_layer(250, 400, [])
+    assert e.layers_between(200, 350) == 2
+    assert e.layers_between(300, 350) == 1
+    assert e.layers_between(100, 400) == 4
+    assert e.layers_between(401, 500) == 0
+    assert e.layers_between(0, std.u64.MAX) == 4
+
+    // Same base 250: what the last layer listed is closed, everything else unchanged.
+    assert e.fate(250, .Some(400), true, .Some(250)) == Fate.Closed
+    assert e.fate(250, .Some(200), true, .Some(250)) == Fate.Closed
+    assert e.fate(250, .Some(200), true, .None) == Fate.Unchanged
+    assert e.fate(250, .Some(90), true, .None) == Fate.Unchanged
+    // Written somewhere between 100 and 300: before 250 or after it?
+    assert e.fate(250, .Some(300), true, .None) == Fate.Unclear
+    // Higher base 350:
+    assert e.fate(350, .Some(400), true, .Some(250)) == Fate.Unclear
+    assert e.fate(350, .Some(300), true, .None) == Fate.Unchanged
+    // Commit e3f63f9 rule: last layer listed it, but 2 layers before base 350 ended with the same value!
+    assert e.fate(350, .Some(200), true, .Some(250)) == Fate.Unchanged
+    assert e.fate(350, .Some(300), true, .Some(250)) == Fate.Unclear
+    // Lower base, not below full snapshot 100:
+    assert e.fate(100, .Some(300), true, .None) == Fate.Closed
+    assert e.fate(100, .Some(90), true, .None) == Fate.Unchanged
+    // Below full snapshot:
+    assert e.fate(80, .Some(90), true, .None) == Fate.Unclear
+    // What is gone stays gone:
+    assert e.fate(80, .None, false, .None) == Fate.Unchanged
+    assert e.fate(80, .Some(300), false, .Some(250)) == Fate.Unchanged
+    // Half full snapshot (`full == 0`):
+    let half = ExactState.new(0, 0)
+    let _ = half.step_layer(100, 200, [])
+    let _ = half.step_layer(100, 300, [])
+    let _ = half.step_layer(250, 400, [])
+    assert half.fate(80, .None, false, .None) == Fate.Unclear
+    assert half.fate(250, .None, false, .None) == Fate.Unchanged
+
+    assert e.follows(400, false) && e.follows(300, false) && e.follows(250, false)
+    assert !e.follows(100, false) && !e.follows(401, false)
+    assert e.follows(100, true) && e.follows(401, true)
+}
+
+priv fn test_sol_acct(lamports: u64) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0,
+        data: [],
+    }
+}
+
+priv fn test_key_shard(key: codec.Key) -> u64 {
+    ((key.bytes[0].to_u64() << 2u64) | (key.bytes[1].to_u64() >> 6u64))
+}
+
+test "exact: past_a_new_base_only_what_was_new_around_it_is_in_doubt (the night of 31 Dec)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tap-dec31-")?
+        defer tmp.close_quiet()
+
+        // Full snapshot at 100 containing only (KD, 4 lamports), backed by a REAL on-disk AccountStore!
+        let store = accounts.AccountStore.open(tmp.path())?
+        let init_lth = hash.LtHash.identity()
+        init_lth.add_account(KD.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 4u64, false, [])
+        store.write_base_shard(test_key_shard(KD), [(KD, test_sol_acct(4))])?
+        store.commit_full_base(100, init_lth)?
+
+        let e = ExactState.new(100, 100)
+        e.seed_full_accounts([KD])
+        let last_slot: u64 = 100
+
+        // Layer 1 (base 100 -> 200): KA=1 (new), KB=1 (new)
+        e.record_block(200, last_slot, bh(200), [KA, KB, KC, KD], true)
+        last_slot = 200
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 100, slot: 200,
+            changes: [
+                accounts.AccountChange { key: KA, account: .Some(test_sol_acct(1)) },
+                accounts.AccountChange { key: KB, account: .Some(test_sol_acct(1)) },
+            ],
+            expected_lthash: .None,
+        })?
+        let _ = e.step_layer_with_changes(100, 200, [KA, KB], [KA, KB])
+
+        // Layer 2 (base 100 -> 220): KA=1 (unchanged), KB=1 (unchanged)
+        e.record_block(220, last_slot, bh(220), [KA, KB, KC, KD], true)
+        last_slot = 220
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 100, slot: 220,
+            changes: [
+                accounts.AccountChange { key: KA, account: .Some(test_sol_acct(1)) },
+                accounts.AccountChange { key: KB, account: .Some(test_sol_acct(1)) },
+            ],
+            expected_lthash: .None,
+        })?
+        let _ = e.step_layer_with_changes(100, 220, [KA, KB], [])
+
+        // Layer 3 (base 100 -> 240): KA=1 (unchanged), KB=2 (changed just before new base 250!)
+        e.record_block(240, last_slot, bh(240), [KA, KB, KC, KD], true)
+        last_slot = 240
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 100, slot: 240,
+            changes: [
+                accounts.AccountChange { key: KA, account: .Some(test_sol_acct(1)) },
+                accounts.AccountChange { key: KB, account: .Some(test_sol_acct(2)) },
+            ],
+            expected_lthash: .None,
+        })?
+        let _ = e.step_layer_with_changes(100, 240, [KA, KB], [KB])
+
+        // Layer 4 (base 100 -> 260): KA=1 (unchanged), KB=2 (unchanged), KC=3 (new after new base 250!)
+        e.record_block(260, last_slot, bh(260), [KA, KB, KC, KD], true)
+        last_slot = 260
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 100, slot: 260,
+            changes: [
+                accounts.AccountChange { key: KA, account: .Some(test_sol_acct(1)) },
+                accounts.AccountChange { key: KB, account: .Some(test_sol_acct(2)) },
+                accounts.AccountChange { key: KC, account: .Some(test_sol_acct(3)) },
+            ],
+            expected_lthash: .None,
+        })?
+        let _ = e.step_layer_with_changes(100, 260, [KA, KB, KC], [KC])
+
+        // New base is 250 (no layer ended at 250!). Last layer on old base 100 ended at 260.
+        // KA had value 1 across 3 layers up to 250 (200, 220, 240 >= LAYERS_TO_STAY) -> Unchanged!
+        // KB changed at 240 (only 1 layer up to 250 < 2) -> in doubt at 260!
+        // KC created at 260 (> 250) -> in doubt at 260!
+        // KD unchanged from full snapshot 100 -> Unchanged!
+        e.record_block(280, last_slot, bh(280), [KA, KB, KC, KD], true)
+        last_slot = 280
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 250, slot: 280,
+            changes: [accounts.AccountChange { key: KE, account: .Some(test_sol_acct(5)) }],
+            expected_lthash: .None,
+        })?
+        let j280 = e.step_layer_with_changes(250, 280, [KE], [KE])
+        assert !j280.reset_all && j280.closed_keys.is_empty() && j280.doubt_keys == [KB, KC]
+        assert e.lost_count() == 2
+        assert e.account_read_slot([KA], .None, .None)? == 280
+        assert e.account_read_slot([KB], .None, .None)? == 260
+        assert e.account_read_slot([KC], .None, .None)? == 260
+        assert e.account_read_slot([KD], .None, .None)? == 280
+        assert store.get(KA)?.map({ move a => a.lamports }) == .Some(1u64)
+        assert store.get(KB)?.map({ move a => a.lamports }) == .Some(2u64)
+        assert store.get(KC)?.map({ move a => a.lamports }) == .Some(3u64)
+        assert store.get(KD)?.map({ move a => a.lamports }) == .Some(4u64)
+
+        // Next layer (250 -> 300): still lost == 2, KA & KD advance to 300, KB & KC remain in doubt at 260.
+        e.record_block(300, last_slot, bh(300), [KA, KB, KC, KD], true)
+        last_slot = 300
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 250, slot: 300,
+            changes: [accounts.AccountChange { key: KE, account: .Some(test_sol_acct(5)) }],
+            expected_lthash: .None,
+        })?
+        let j300 = e.step_layer_with_changes(250, 300, [KE], [])
+        assert j300.doubt_keys == [KB, KC] && e.lost_count() == 2
+        assert e.account_read_slot([KA], .None, .None)? == 300
+        assert e.account_read_slot([KB], .None, .None)? == 260
+        assert e.account_read_slot([KC], .None, .None)? == 260
+        assert e.account_read_slot([KD], .None, .None)? == 300
+
+        // Layer (250 -> 320): KA was present at base 250 and is now closed with 0 lamports -> listed as closed!
+        e.record_block(320, last_slot, bh(320), [KA, KB, KC, KD], true)
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 250, slot: 320,
+            changes: [
+                accounts.AccountChange { key: KA, account: .None },
+                accounts.AccountChange { key: KE, account: .Some(test_sol_acct(5)) },
+            ],
+            expected_lthash: .None,
+        })?
+        let j320 = e.step_layer_with_changes(250, 320, [KA, KE], [KA])
+        assert j320.doubt_keys == [KB, KC] && e.lost_count() == 2
+        assert store.get(KA)? is .None
+        assert e.account_read_slot([KA], .None, .None)? == 320
+        assert store.get(KB)?.map({ move a => a.lamports }) == .Some(2u64)
+        assert e.account_read_slot([KB], .None, .None)? == 260
+        assert store.get(KC)?.map({ move a => a.lamports }) == .Some(3u64)
+        assert e.account_read_slot([KC], .None, .None)? == 260
+        assert store.get(KD)?.map({ move a => a.lamports }) == .Some(4u64)
+        assert e.account_read_slot([KD], .None, .None)? == 320
+    }
+}

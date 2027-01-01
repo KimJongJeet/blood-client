@@ -1,0 +1,1315 @@
+/// Crash-safe durability ordering, checksummed file envelopes, truncation recovery, disk-space checks.
+namespace safe
+
+/// Four-byte descriptor format magic: `"BSDC"` (Blood State Descriptor).
+pub const DESCRIPTOR_MAGIC: [u8; 4] = [66u8, 83u8, 68u8, 67u8]
+/// Current binary descriptor wire format version.
+pub const DESCRIPTOR_VERSION: u32 = 1u32
+/// Fixed header size before `lthash_bytes`: magic(4) + version(4) + 4*u64(32) + lthash_len(4).
+pub const DESCRIPTOR_HEADER_LEN: u64 = 44u64
+/// Trailing CRC32C envelope checksum size in bytes.
+pub const DESCRIPTOR_TRAILER_LEN: u64 = 4u64
+/// Minimum valid encoded descriptor size: header(44) + file_count(4) + trailer(4).
+pub const DESCRIPTOR_MIN_LEN: u64 = 52u64
+/// Minimum encoded size of one `FileChecksumEntry`: name_len(4) + len(8) + crc32c(4) + blake3(32).
+pub const DESCRIPTOR_MIN_FILE_ENTRY_LEN: u64 = 48u64
+/// Maximum allowed `lthash_bytes` payload length (SIMD-0215 LtHash is 1024 x u16 = 2048 bytes).
+pub const MAX_LTHASH_BYTES: u64 = 2048u64
+/// Maximum allowed file entries in a single descriptor (bounds allocation against hostile inputs).
+pub const MAX_DESCRIPTOR_FILES: u64 = 65_536u64
+/// Maximum allowed UTF-8 byte length of a single entry file name.
+pub const MAX_FILE_NAME_BYTES: u64 = 4_096u64
+/// Maximum byte length read from disk when loading a descriptor file (64 MiB).
+pub const DESCRIPTOR_MAX_BYTES: u64 = 67_108_864u64
+
+@derive(Eq)
+pub enum SafeError {
+    NotYet { what: str }
+    Io { msg: str }
+    CorruptChecksum { expected: u32, got: u32 }
+    TruncatedFile { path: str, expected: u64, actual: u64 }
+    DiskFull { free_bytes: u64, floor_bytes: u64 }
+    BadMagic
+}
+
+@derive(Eq)
+pub struct FileChecksumEntry {
+    pub name: str
+    pub len: u64
+    pub crc32c: u32
+    pub blake3: [u8; 32]
+}
+
+@derive(Eq)
+pub struct StoreDescriptor {
+    pub version: u32
+    pub exact_slot: u64
+    pub base_slot: u64
+    pub log_segment: u64
+    pub log_end_offset: u64
+    pub lthash_bytes: Vec<u8>
+    pub files: Vec<FileChecksumEntry>
+}
+
+fn io_to_safe_error(op: str, e: std.sys.IoError) -> SafeError {
+    match e.kind {
+        std.sys.IoKind.Other { code } => {
+            if code == std.os.ENOSPC {
+                return SafeError.DiskFull { free_bytes: 0u64, floor_bytes: 0u64 }
+            }
+            let errno_name: str = std.os.Errno.name(std.os.Errno { code })
+            SafeError.Io { msg: "${op}: ${errno_name} (${e.path})" }
+        },
+        std.sys.IoKind.NotFound => SafeError.Io { msg: "${op}: not found (${e.path})" },
+        std.sys.IoKind.Denied => SafeError.Io { msg: "${op}: permission denied (${e.path})" },
+        std.sys.IoKind.Exists => SafeError.Io { msg: "${op}: already exists (${e.path})" },
+        std.sys.IoKind.NotDir => SafeError.Io { msg: "${op}: not a directory (${e.path})" },
+        std.sys.IoKind.IsDir => SafeError.Io { msg: "${op}: is a directory (${e.path})" },
+        std.sys.IoKind.Invalid => SafeError.Io { msg: "${op}: invalid argument (${e.path})" },
+        std.sys.IoKind.NotEmpty => SafeError.Io { msg: "${op}: directory not empty (${e.path})" },
+        std.sys.IoKind.TimedOut => SafeError.Io { msg: "${op}: timed out (${e.path})" },
+        std.sys.IoKind.BrokenPipe => SafeError.Io { msg: "${op}: broken pipe (${e.path})" },
+        std.sys.IoKind.UnexpectedEof => SafeError.Io { msg: "${op}: unexpected eof (${e.path})" },
+        std.sys.IoKind.WouldBlock => SafeError.Io { msg: "${op}: would block (${e.path})" },
+        _ => SafeError.Io { msg: "${op}: ${e.kind} (${e.path})" },
+    }
+}
+
+fn parent_dir_for_sync(path: str) -> str {
+    try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound => ".",
+    }
+}
+
+fn saturating_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        return std.u64.MAX
+    }
+    a * b
+}
+
+fn validate_descriptor_for_save(desc: StoreDescriptor) fails { SafeError } {
+    if desc.version != DESCRIPTOR_VERSION {
+        fail SafeError.BadMagic
+    }
+    if desc.lthash_bytes.len() > MAX_LTHASH_BYTES {
+        fail SafeError.Io { msg: "descriptor lthash_bytes exceeds maximum 2048 bytes" }
+    }
+    if desc.files.len() > MAX_DESCRIPTOR_FILES {
+        fail SafeError.Io { msg: "descriptor file entry count exceeds maximum" }
+    }
+    let i: u64 = 0u64
+    let n: u64 = desc.files.len()
+    while i < n {
+        if desc.files[i].name.len() > MAX_FILE_NAME_BYTES {
+            fail SafeError.Io { msg: "descriptor file entry name exceeds maximum length" }
+        }
+        i = i + 1u64
+    }
+}
+
+fn bytes32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Durably flushes an open file descriptor's data and metadata to stable storage (`fsync`).
+pub fn sync_file(fd: std.os.Fd) needs { std.sys.Fs } fails { SafeError } {
+    try {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    } catch {
+        e => fail io_to_safe_error("sync_file", e),
+    }
+}
+
+/// Durably flushes directory metadata for `path` (`""` syncs the current working directory `"."`).
+pub fn sync_dir(path: str) needs { std.sys.Fs } fails { SafeError } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+    } catch {
+        e => fail io_to_safe_error("sync_dir", e),
+    }
+}
+
+/// Crash-safe durable atomic write:
+/// writes exclusive sibling temp file in the same directory -> writes all bytes ->
+/// `fsync` file (`SyncMode.Stable`) -> closes descriptor -> atomic `rename` -> `fsync` parent directory.
+pub fn write_atomic_durable(path: str, data: [u8]) needs { std.sys.Fs } fails { SafeError } {
+    if path.len() == 0u64 {
+        fail SafeError.Io { msg: "write_atomic_durable: empty path" }
+    }
+    let staged: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(path, 420u32)?
+    } catch {
+        e => fail io_to_safe_error("write_atomic_durable create", e),
+    }
+    let write_err: Option<SafeError> = try {
+        std.sys.AtomicFile.write_all(staged, data)?
+        .None
+    } catch {
+        e => .Some(io_to_safe_error("write_atomic_durable write", e)),
+    }
+    match write_err {
+        .Some(e) => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        },
+        .None => {},
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable)?
+    } catch {
+        e => fail io_to_safe_error("write_atomic_durable commit", e),
+    }
+}
+
+/// Reads a regular file (refusing symlinks and non-regular files without TOCTOU), verifying
+/// exact byte length (`TruncatedFile`) and CRC32C checksum (`CorruptChecksum`).
+pub fn read_verified(path: str, expected_len: u64, expected_crc: u32) -> Vec<u8> needs { std.sys.Fs } fails { SafeError } {
+    if path.len() == 0u64 {
+        fail SafeError.Io { msg: "read_verified: empty path" }
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_safe_error("read_verified open", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail io_to_safe_error("read_verified stat", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail SafeError.Io { msg: "read_verified: not a regular file (${path})" }
+    }
+    if st.len != expected_len {
+        fail SafeError.TruncatedFile {
+            path: path.clone(),
+            expected: expected_len,
+            actual: st.len,
+        }
+    }
+
+    let out: std.bytes.Bytes = if expected_len == 0u64 {
+        std.bytes.Bytes.new()
+    } else {
+        let init_cap: u64 = if expected_len > 16_777_216u64 { 16_777_216u64 } else { expected_len }
+        std.bytes.Bytes.with_capacity(init_cap)
+    }
+    let total: u64 = 0u64
+    let chunk_cap: u64 = 1_048_576u64
+    while total < expected_len {
+        let rem: u64 = expected_len - total
+        let want: u64 = if rem > chunk_cap { chunk_cap } else { rem }
+        let n: u64 = try {
+            std.sys.Fs.read_at(fd, total, want, mut out)?
+        } catch {
+            e => fail io_to_safe_error("read_verified read", e),
+        }
+        if n == 0u64 {
+            fail SafeError.TruncatedFile {
+                path: path.clone(),
+                expected: expected_len,
+                actual: total,
+            }
+        }
+        total = total + n
+    }
+
+    // Probe 1 byte past `expected_len` so concurrent growth past the expected boundary is caught.
+    let probe: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    let extra: u64 = try {
+        std.sys.Fs.read_at(fd, expected_len, 1u64, mut probe)?
+    } catch {
+        e => fail io_to_safe_error("read_verified eof probe", e),
+    }
+    if extra > 0u64 {
+        fail SafeError.TruncatedFile {
+            path: path.clone(),
+            expected: expected_len,
+            actual: expected_len + extra,
+        }
+    }
+
+    let data: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    let got_crc: u32 = hash.crc32c(data.view_of())
+    if got_crc != expected_crc {
+        fail SafeError.CorruptChecksum {
+            expected: expected_crc,
+            got: got_crc,
+        }
+    }
+    data
+}
+
+/// Builds a `FileChecksumEntry` computing exact length, CRC32C, and BLAKE3 digest for `data`.
+pub fn checksum_entry(name: str, data: [u8]) -> FileChecksumEntry {
+    FileChecksumEntry {
+        name: name.clone(),
+        len: data.len,
+        crc32c: hash.crc32c(data),
+        blake3: hash.blake3(data),
+    }
+}
+
+fn validate_relative_entry_name(name: str) fails { SafeError } {
+    let n: u64 = name.len()
+    if n == 0u64 {
+        fail SafeError.Io { msg: "verify_file_entry: empty entry name" }
+    }
+    if n > MAX_FILE_NAME_BYTES {
+        fail SafeError.Io { msg: "verify_file_entry: entry name exceeds maximum length" }
+    }
+    if name.byte(0u64) == 47u8 { // '/'
+        fail SafeError.Io { msg: "verify_file_entry: absolute entry path forbidden (${name})" }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = name.byte(i)
+        if b == 0u8 || b == 92u8 { // NUL or '\\'
+            fail SafeError.Io { msg: "verify_file_entry: invalid byte in entry name (${name})" }
+        }
+        i = i + 1u64
+    }
+    let segs: Vec<str> = name.split("/")
+    let si: u64 = 0u64
+    while si < segs.len() {
+        if segs[si] == ".." {
+            fail SafeError.Io { msg: "verify_file_entry: parent directory traversal forbidden (${name})" }
+        }
+        si = si + 1u64
+    }
+}
+
+/// Reads `<dir>/<entry.name>` and verifies length, CRC32C, and BLAKE3 digest against `entry`.
+pub fn verify_file_entry(dir: str, entry: FileChecksumEntry) -> Vec<u8> needs { std.sys.Fs } fails { SafeError } {
+    validate_relative_entry_name(entry.name)?
+    let path: str = std.path.join(dir, entry.name)
+    let data: Vec<u8> = read_verified(path, entry.len, entry.crc32c)?
+    let got_b3: [u8; 32] = hash.blake3(data.view_of())
+    if !bytes32_eq(got_b3, entry.blake3) {
+        fail SafeError.Io { msg: "verify_file_entry: blake3 mismatch (${path})" }
+    }
+    data
+}
+
+/// Encodes a `StoreDescriptor` into the versioned `"BSDC"` binary format with trailing CRC32C.
+pub fn encode_descriptor(desc: StoreDescriptor) -> Vec<u8> {
+    let lth_len: u64 = desc.lthash_bytes.len()
+    let file_count: u64 = desc.files.len()
+    let est_cap: u64 = DESCRIPTOR_MIN_LEN + lth_len + file_count * 64u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est_cap)
+
+    out.push_byte(DESCRIPTOR_MAGIC[0])
+    out.push_byte(DESCRIPTOR_MAGIC[1])
+    out.push_byte(DESCRIPTOR_MAGIC[2])
+    out.push_byte(DESCRIPTOR_MAGIC[3])
+    out.push_u32_le(desc.version)
+    out.push_u64_le(desc.exact_slot)
+    out.push_u64_le(desc.base_slot)
+    out.push_u64_le(desc.log_segment)
+    out.push_u64_le(desc.log_end_offset)
+    out.push_u32_le(lth_len.to_u32())
+    if lth_len > 0u64 {
+        out.push_bytes(desc.lthash_bytes.view_of())
+    }
+    out.push_u32_le(file_count.to_u32())
+
+    let i: u64 = 0u64
+    while i < file_count {
+        let entry: FileChecksumEntry = desc.files[i]
+        let name_bytes: [u8] = entry.name
+        out.push_u32_le(name_bytes.len.to_u32())
+        if name_bytes.len > 0u64 {
+            out.push_bytes(name_bytes)
+        }
+        out.push_u64_le(entry.len)
+        out.push_u32_le(entry.crc32c)
+        let j: u64 = 0u64
+        while j < 32u64 {
+            out.push_byte(entry.blake3[j])
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+
+    let crc: u32 = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes and validates a `"BSDC"` binary descriptor.
+/// Bounds-checks every length against remaining bytes with zero allocation before validation
+/// so truncated or hostile inputs never trap or OOM.
+pub fn decode_descriptor(raw: [u8]) -> StoreDescriptor fails { SafeError } {
+    let total_len: u64 = raw.len
+    if total_len < 4u64 {
+        fail SafeError.TruncatedFile {
+            path: "descriptor",
+            expected: DESCRIPTOR_MIN_LEN,
+            actual: total_len,
+        }
+    }
+    if raw[0] != DESCRIPTOR_MAGIC[0]
+        || raw[1] != DESCRIPTOR_MAGIC[1]
+        || raw[2] != DESCRIPTOR_MAGIC[2]
+        || raw[3] != DESCRIPTOR_MAGIC[3]
+    {
+        fail SafeError.BadMagic
+    }
+    if total_len < DESCRIPTOR_MIN_LEN {
+        fail SafeError.TruncatedFile {
+            path: "descriptor",
+            expected: DESCRIPTOR_MIN_LEN,
+            actual: total_len,
+        }
+    }
+
+    let payload_len: u64 = total_len - DESCRIPTOR_TRAILER_LEN
+    let version: u32 = std.bytes.load_u32_le(raw, 4u64)
+    if version != DESCRIPTOR_VERSION {
+        fail SafeError.BadMagic
+    }
+
+    let exact_slot: u64 = std.bytes.load_u64_le(raw, 8u64)
+    let base_slot: u64 = std.bytes.load_u64_le(raw, 16u64)
+    let log_segment: u64 = std.bytes.load_u64_le(raw, 24u64)
+    let log_end_offset: u64 = std.bytes.load_u64_le(raw, 32u64)
+    let lthash_len: u64 = std.bytes.load_u32_le(raw, 40u64).to_u64()
+
+    if lthash_len > MAX_LTHASH_BYTES {
+        fail SafeError.Io { msg: "descriptor lthash_bytes length exceeds maximum 2048" }
+    }
+    if lthash_len + 4u64 > payload_len - DESCRIPTOR_HEADER_LEN {
+        fail SafeError.TruncatedFile {
+            path: "descriptor",
+            expected: DESCRIPTOR_HEADER_LEN + lthash_len + 4u64 + DESCRIPTOR_TRAILER_LEN,
+            actual: total_len,
+        }
+    }
+
+    let files_count_off: u64 = DESCRIPTOR_HEADER_LEN + lthash_len
+    let file_count: u64 = std.bytes.load_u32_le(raw, files_count_off).to_u64()
+    if file_count > MAX_DESCRIPTOR_FILES {
+        fail SafeError.Io { msg: "descriptor file_count exceeds maximum" }
+    }
+
+    let entries_start: u64 = files_count_off + 4u64
+    let rem_after_count: u64 = payload_len - entries_start
+    let min_entries_bytes: u64 = file_count * DESCRIPTOR_MIN_FILE_ENTRY_LEN
+    if min_entries_bytes > rem_after_count {
+        fail SafeError.TruncatedFile {
+            path: "descriptor",
+            expected: entries_start + min_entries_bytes + DESCRIPTOR_TRAILER_LEN,
+            actual: total_len,
+        }
+    }
+
+    // Zero-allocation structural pass over every file entry before allocating or checking CRC.
+    let scan_pos: u64 = entries_start
+    let scan_idx: u64 = 0u64
+    while scan_idx < file_count {
+        if payload_len - scan_pos < DESCRIPTOR_MIN_FILE_ENTRY_LEN {
+            fail SafeError.TruncatedFile {
+                path: "descriptor",
+                expected: scan_pos + DESCRIPTOR_MIN_FILE_ENTRY_LEN + DESCRIPTOR_TRAILER_LEN,
+                actual: total_len,
+            }
+        }
+        let name_len: u64 = std.bytes.load_u32_le(raw, scan_pos).to_u64()
+        if name_len > MAX_FILE_NAME_BYTES {
+            fail SafeError.Io { msg: "descriptor file name exceeds maximum length" }
+        }
+        let entry_bytes: u64 = DESCRIPTOR_MIN_FILE_ENTRY_LEN + name_len
+        if entry_bytes > payload_len - scan_pos {
+            fail SafeError.TruncatedFile {
+                path: "descriptor",
+                expected: scan_pos + entry_bytes + DESCRIPTOR_TRAILER_LEN,
+                actual: total_len,
+            }
+        }
+        scan_pos = scan_pos + entry_bytes
+        scan_idx = scan_idx + 1u64
+    }
+    if scan_pos != payload_len {
+        fail SafeError.TruncatedFile {
+            path: "descriptor",
+            expected: scan_pos + DESCRIPTOR_TRAILER_LEN,
+            actual: total_len,
+        }
+    }
+
+    // Verify trailing CRC32C envelope checksum over the entire payload.
+    let stored_crc: u32 = std.bytes.load_u32_le(raw, payload_len)
+    let computed_crc: u32 = hash.crc32c(raw[0u64..payload_len])
+    if computed_crc != stored_crc {
+        fail SafeError.CorruptChecksum {
+            expected: stored_crc,
+            got: computed_crc,
+        }
+    }
+
+    // Materialize validated payload fields.
+    let lthash_bytes: Vec<u8> = if lthash_len == 0u64 {
+        Vec.new<u8>()
+    } else {
+        std.slice.to_vec(raw[DESCRIPTOR_HEADER_LEN..files_count_off])
+    }
+
+    let files: Vec<FileChecksumEntry> = Vec.with_capacity<FileChecksumEntry>(file_count)
+    let pos: u64 = entries_start
+    let i: u64 = 0u64
+    while i < file_count {
+        let name_len: u64 = std.bytes.load_u32_le(raw, pos).to_u64()
+        let name_start: u64 = pos + 4u64
+        let name_end: u64 = name_start + name_len
+        let name: str = try {
+            std.text.from_utf8_slice(raw[name_start..name_end])?
+        } catch {
+            _ => fail SafeError.Io { msg: "descriptor file name is not valid UTF-8" },
+        }
+        let f_len: u64 = std.bytes.load_u64_le(raw, name_end)
+        let f_crc: u32 = std.bytes.load_u32_le(raw, name_end + 8u64)
+        let b3_start: u64 = name_end + 12u64
+        let f_b3: [u8; 32] = [0u8; 32]
+        let j: u64 = 0u64
+        while j < 32u64 {
+            f_b3[j] = raw[b3_start + j]
+            j = j + 1u64
+        }
+        files.push(FileChecksumEntry {
+            name,
+            len: f_len,
+            crc32c: f_crc,
+            blake3: f_b3,
+        })
+        pos = b3_start + 32u64
+        i = i + 1u64
+    }
+
+    StoreDescriptor {
+        version,
+        exact_slot,
+        base_slot,
+        log_segment,
+        log_end_offset,
+        lthash_bytes,
+        files,
+    }
+}
+
+/// Atomically and durably saves `desc` to `<dir>/<name>` via temp -> fsync -> rename -> dir fsync.
+pub fn save_descriptor(dir: str, name: str, desc: StoreDescriptor) needs { std.sys.Fs } fails { SafeError } {
+    if name.len() == 0u64 {
+        fail SafeError.Io { msg: "save_descriptor: empty descriptor name" }
+    }
+    validate_descriptor_for_save(desc)?
+    let created_dir: bool = false
+    if dir.len() > 0u64 {
+        let dir_exists: bool = try {
+            std.sys.Fs.exists(dir)?
+        } catch {
+            e => fail io_to_safe_error("save_descriptor exists", e),
+        }
+        if !dir_exists {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                e => fail io_to_safe_error("save_descriptor mkdir", e),
+            }
+            created_dir = true
+        }
+    }
+    let encoded: Vec<u8> = encode_descriptor(desc)
+    let path: str = std.path.join(dir, name)
+    write_atomic_durable(path, encoded.view_of())?
+    if created_dir {
+        sync_dir(parent_dir_for_sync(dir))?
+    }
+}
+
+/// Loads and validates `<dir>/<name>`. Returns `.None` if the descriptor file does not exist yet.
+/// Fails with `BadMagic`, `CorruptChecksum`, or `TruncatedFile` if the file exists and is corrupt.
+pub fn load_descriptor(dir: str, name: str) -> Option<StoreDescriptor> needs { std.sys.Fs } fails { SafeError } {
+    if name.len() == 0u64 {
+        fail SafeError.Io { msg: "load_descriptor: empty descriptor name" }
+    }
+    let path: str = std.path.join(dir, name)
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch {
+        e => {
+            if e.kind is std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail io_to_safe_error("load_descriptor open", e)
+            }
+        },
+    }
+    let fd: std.os.Fd = match fd_opt {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let raw_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_fd(fd, DESCRIPTOR_MAX_BYTES)?
+    } catch {
+        e => fail io_to_safe_error("load_descriptor read", e),
+    }
+    let desc: StoreDescriptor = decode_descriptor(raw_bytes.view_of())?
+    .Some(desc)
+}
+
+/// Saves `desc` to `<dir>/<name>` while preserving any previously valid descriptor in `<dir>/<name>.prev`.
+pub fn save_descriptor_with_backup(dir: str, name: str, desc: StoreDescriptor) needs { std.sys.Fs } fails { SafeError } {
+    if name.len() == 0u64 {
+        fail SafeError.Io { msg: "save_descriptor_with_backup: empty descriptor name" }
+    }
+    validate_descriptor_for_save(desc)?
+    let prev_opt: Option<StoreDescriptor> = try {
+        load_descriptor(dir, name)?
+    } catch {
+        SafeError.BadMagic | SafeError.CorruptChecksum { .. } | SafeError.TruncatedFile { .. } | SafeError.Io { .. } | SafeError.DiskFull { .. } | SafeError.NotYet { .. } => .None,
+    }
+    match prev_opt {
+        .Some(prev_desc) => {
+            let prev_name: str = "${name}.prev"
+            save_descriptor(dir, prev_name, prev_desc)?
+        },
+        .None => {},
+    }
+    save_descriptor(dir, name, desc)?
+}
+
+/// Loads `<dir>/<name>`, falling back to `<dir>/<name>.prev` if primary is missing or corrupt.
+pub fn load_descriptor_with_fallback(dir: str, name: str) -> Option<StoreDescriptor> needs { std.sys.Fs } fails { SafeError } {
+    if name.len() == 0u64 {
+        fail SafeError.Io { msg: "load_descriptor_with_fallback: empty descriptor name" }
+    }
+    let prev_name: str = "${name}.prev"
+    let primary_err: Option<SafeError> = try {
+        match load_descriptor(dir, name)? {
+            .Some(d) => return .Some(d),
+            .None => .None,
+        }
+    } catch {
+        e => .Some(e),
+    }
+    let fallback: Option<StoreDescriptor> = try {
+        load_descriptor(dir, prev_name)?
+    } catch {
+        SafeError.BadMagic | SafeError.CorruptChecksum { .. } | SafeError.TruncatedFile { .. } | SafeError.Io { .. } | SafeError.DiskFull { .. } | SafeError.NotYet { .. } => .None,
+    }
+    match fallback {
+        .Some(d) => .Some(d),
+        .None => {
+            match primary_err {
+                .Some(e) => fail e,
+                .None => .None,
+            }
+        },
+    }
+}
+
+/// Recovery helper for append-only change logs: verifies the file is at least `valid_len` bytes
+/// (`TruncatedFile` if shorter), truncates any uncommitted tail bytes past `valid_len`, and `fsync`s.
+pub fn truncate_log_tail(path: str, valid_len: u64) needs { std.sys.Fs } fails { SafeError } {
+    if path.len() == 0u64 {
+        fail SafeError.Io { msg: "truncate_log_tail: empty path" }
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteNoFollow)?
+    } catch {
+        e => fail io_to_safe_error("truncate_log_tail open", e),
+    }
+    let op_err: Option<SafeError> = try {
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat_fd(fd)?
+        } catch {
+            e => fail io_to_safe_error("truncate_log_tail stat", e),
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            fail SafeError.Io { msg: "truncate_log_tail: not a regular file (${path})" }
+        }
+        if st.len < valid_len {
+            fail SafeError.TruncatedFile {
+                path: path.clone(),
+                expected: valid_len,
+                actual: st.len,
+            }
+        }
+        if st.len > valid_len {
+            try {
+                std.sys.Fs.truncate(fd, valid_len)?
+            } catch {
+                e => fail io_to_safe_error("truncate_log_tail truncate", e),
+            }
+        }
+        try {
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        } catch {
+            e => fail io_to_safe_error("truncate_log_tail sync", e),
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    match op_err {
+        .Some(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+        .None => {},
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => fail io_to_safe_error("truncate_log_tail close", e),
+    }
+}
+
+/// Durably appends `data` to the end of `path`, `fsync`s the file (and parent directory if newly
+/// created), and returns the new end offset in bytes.
+pub fn append_and_sync(path: str, data: [u8]) -> u64 needs { std.sys.Fs } fails { SafeError } {
+    if path.len() == 0u64 {
+        fail SafeError.Io { msg: "append_and_sync: empty path" }
+    }
+    let existed: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail io_to_safe_error("append_and_sync exists", e),
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        e => fail io_to_safe_error("append_and_sync open", e),
+    }
+    let new_end: u64 = 0u64
+    let op_err: Option<SafeError> = try {
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat_fd(fd)?
+        } catch {
+            e => fail io_to_safe_error("append_and_sync stat", e),
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            fail SafeError.Io { msg: "append_and_sync: not a regular file (${path})" }
+        }
+        let start_len: u64 = st.len
+        let data_len: u64 = data.len
+        if data_len > 0u64 {
+            if start_len > std.sys.MAX_FILE_LEN || data_len > std.sys.MAX_FILE_LEN - start_len {
+                fail SafeError.Io { msg: "append_and_sync: file size overflow (${path})" }
+            }
+            let write_err: Option<SafeError> = try {
+                let _written: u64 = std.sys.Fs.write_at(fd, start_len, data)?
+                .None
+            } catch {
+                e => .Some(io_to_safe_error("append_and_sync write", e)),
+            }
+            match write_err {
+                .Some(we) => {
+                    // Best-effort rollback of any partial tail bytes on write failure.
+                    let _rolled_back: bool = try {
+                        std.sys.Fs.truncate(fd, start_len)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    fail we
+                },
+                .None => {},
+            }
+        }
+        new_end = start_len + data_len
+        try {
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        } catch {
+            e => fail io_to_safe_error("append_and_sync sync", e),
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    match op_err {
+        .Some(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+        .None => {},
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => fail io_to_safe_error("append_and_sync close", e),
+    }
+    if !existed {
+        sync_dir(parent_dir_for_sync(path))?
+    }
+    new_end
+}
+
+fn linux_dev_major(dev: u64) -> u64 {
+    ((dev >> 8u64) & 0xfffu64) | ((dev >> 32u64) & 0xffff_ffff_ffff_f000u64)
+}
+
+fn linux_dev_minor(dev: u64) -> u64 {
+    (dev & 0xffu64) | ((dev >> 12u64) & 0xffff_ffff_ffff_ff00u64)
+}
+
+fn last_path_segment(p: str) -> str {
+    let trimmed: str = p.trim()
+    let parts: Vec<str> = trimmed.split("/")
+    let n: u64 = parts.len()
+    let i: u64 = n
+    while i > 0u64 {
+        i = i - 1u64
+        if parts[i].len() > 0u64 {
+            return parts[i].clone()
+        }
+    }
+    ""
+}
+
+fn parse_size_option_bytes(val: str, mem_total: u64) -> Option<u64> {
+    let s: str = val.trim()
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    let last: u8 = s.byte(n - 1u64)
+    if last == 107u8 || last == 75u8 { // 'k' / 'K'
+        let num: u64 = try { std.num.parse_u64(s[0u64..(n - 1u64)].clone())? } catch { std.Malformed | std.Overflow => return .None }
+        return .Some(saturating_mul_u64(num, 1024u64))
+    }
+    if last == 109u8 || last == 77u8 { // 'm' / 'M'
+        let num: u64 = try { std.num.parse_u64(s[0u64..(n - 1u64)].clone())? } catch { std.Malformed | std.Overflow => return .None }
+        return .Some(saturating_mul_u64(num, 1_048_576u64))
+    }
+    if last == 103u8 || last == 71u8 { // 'g' / 'G'
+        let num: u64 = try { std.num.parse_u64(s[0u64..(n - 1u64)].clone())? } catch { std.Malformed | std.Overflow => return .None }
+        return .Some(saturating_mul_u64(num, 1_073_741_824u64))
+    }
+    if last == 37u8 { // '%'
+        let pct: u64 = try { std.num.parse_u64(s[0u64..(n - 1u64)].clone())? } catch { std.Malformed | std.Overflow => return .None }
+        return .Some(saturating_mul_u64(mem_total / 100u64, pct))
+    }
+    let num: u64 = try { std.num.parse_u64(s)? } catch { std.Malformed | std.Overflow => return .None }
+    .Some(num)
+}
+
+fn find_mount_option(super_opts: str, key_prefix: str) -> Option<str> {
+    let opts: Vec<str> = super_opts.split(",")
+    let i: u64 = 0u64
+    let n: u64 = opts.len()
+    while i < n {
+        let opt: str = opts[i].trim()
+        if opt.starts_with(key_prefix) {
+            return .Some(opt[key_prefix.len()..opt.len()].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+struct MountInfoEntry {
+    fs_type: str
+    source: str
+    super_opts: str
+}
+
+fn mount_point_matches(resolved_path: str, mp: str) -> bool {
+    let mlen: u64 = mp.len()
+    if mlen == 0u64 {
+        return false
+    }
+    if mp == "/" {
+        return resolved_path.starts_with("/")
+    }
+    if resolved_path == mp {
+        return true
+    }
+    if !resolved_path.starts_with(mp) {
+        return false
+    }
+    if mp.byte(mlen - 1u64) == 47u8 {
+        return true
+    }
+    resolved_path.len() > mlen && resolved_path.byte(mlen) == 47u8
+}
+
+fn find_mountinfo_for_dev(mountinfo: str, dev_key: str, resolved_path: str) -> Option<MountInfoEntry> {
+    let lines: Vec<str> = mountinfo.lines()
+    let best: Option<MountInfoEntry> = .None
+    let best_mp_len: u64 = 0u64
+    let have_best_mp: bool = false
+    let i: u64 = 0u64
+    let n: u64 = lines.len()
+    while i < n {
+        let tokens: Vec<str> = std.text.split_whitespace(lines[i])
+        let tlen: u64 = tokens.len()
+        if tlen >= 9u64 && tokens[2] == dev_key {
+            // Find the mandatory "-" separator between optional fields and fs_type.
+            let sep: u64 = 6u64
+            while sep < tlen && tokens[sep] != "-" {
+                sep = sep + 1u64
+            }
+            if sep + 2u64 < tlen {
+                let fs_type: str = tokens[sep + 1u64].clone()
+                let source: str = tokens[sep + 2u64].clone()
+                let super_opts: str = if sep + 3u64 < tlen { tokens[sep + 3u64].clone() } else { "" }
+                let mp: str = tokens[4]
+                let matches_path: bool = mount_point_matches(resolved_path, mp)
+                if matches_path && (!have_best_mp || mp.len() >= best_mp_len) {
+                    best = .Some(MountInfoEntry { fs_type, source, super_opts })
+                    best_mp_len = mp.len()
+                    have_best_mp = true
+                } else if best is .None {
+                    best = .Some(MountInfoEntry { fs_type, source, super_opts })
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+@derive(Copy)
+struct MemInfoSummary {
+    mem_total: u64
+    mem_avail: u64
+    shmem: u64
+}
+
+fn parse_meminfo_bytes(meminfo: str) -> Option<MemInfoSummary> {
+    let mem_total: u64 = 0u64
+    let mem_avail: u64 = 0u64
+    let mem_free: u64 = 0u64
+    let shmem: u64 = 0u64
+    let have_total: bool = false
+    let have_avail: bool = false
+    let lines: Vec<str> = meminfo.lines()
+    let i: u64 = 0u64
+    let n: u64 = lines.len()
+    while i < n {
+        let tokens: Vec<str> = std.text.split_whitespace(lines[i])
+        if tokens.len() >= 2u64 {
+            let key: str = tokens[0]
+            if key == "MemTotal:" {
+                let kb: u64 = try { std.num.parse_u64(tokens[1])? } catch { std.Malformed | std.Overflow => 0u64 }
+                mem_total = saturating_mul_u64(kb, 1024u64)
+                have_total = true
+            } else if key == "MemAvailable:" {
+                let kb: u64 = try { std.num.parse_u64(tokens[1])? } catch { std.Malformed | std.Overflow => 0u64 }
+                mem_avail = saturating_mul_u64(kb, 1024u64)
+                have_avail = true
+            } else if key == "MemFree:" {
+                let kb: u64 = try { std.num.parse_u64(tokens[1])? } catch { std.Malformed | std.Overflow => 0u64 }
+                mem_free = saturating_mul_u64(kb, 1024u64)
+            } else if key == "Shmem:" {
+                let kb: u64 = try { std.num.parse_u64(tokens[1])? } catch { std.Malformed | std.Overflow => 0u64 }
+                shmem = saturating_mul_u64(kb, 1024u64)
+            }
+        }
+        i = i + 1u64
+    }
+    if !have_total {
+        return .None
+    }
+    let eff_avail: u64 = if have_avail { mem_avail } else { mem_free }
+    .Some(MemInfoSummary {
+        mem_total,
+        mem_avail: eff_avail,
+        shmem,
+    })
+}
+
+/// Parses Linux `/proc/fs/ext4/<dev>/mb_groups` returning `(free_blocks, group_count, block_size)`.
+fn parse_ext4_mb_groups(content: str) -> Option<(u64, u64, u64)> {
+    let free_blocks: u64 = 0u64
+    let group_count: u64 = 0u64
+    let block_size: u64 = 4096u64
+    let lines: Vec<str> = content.lines()
+    let i: u64 = 0u64
+    let n: u64 = lines.len()
+    while i < n {
+        let line: str = lines[i].trim()
+        if line.starts_with("#group:") {
+            // Buddy header lists `2^0 ... 2^(blocksize_bits + 1)`; derive exact block size.
+            let toks: Vec<str> = std.text.split_whitespace(line)
+            let max_order: u64 = 0u64
+            let j: u64 = 0u64
+            while j < toks.len() {
+                if toks[j].starts_with("2^") {
+                    let ord: u64 = try {
+                        std.num.parse_u64(toks[j][2u64..toks[j].len()].clone())?
+                    } catch {
+                        std.Malformed | std.Overflow => 0u64,
+                    }
+                    if ord > max_order {
+                        max_order = ord
+                    }
+                }
+                j = j + 1u64
+            }
+            if max_order >= 11u64 && max_order <= 17u64 {
+                block_size = 1u64 << (max_order - 1u64)
+            }
+        } else if line.len() >= 2u64 && line.byte(0u64) == 35u8 && line.byte(1u64) >= 48u8 && line.byte(1u64) <= 57u8 {
+            let colon_pos: Option<u64> = try {
+                .Some(line.find(":")?)
+            } catch {
+                std.NotFound => .None,
+            }
+            match colon_pos {
+                .Some(cpos) => {
+                    let rest: str = line[(cpos + 1u64)..line.len()].trim()
+                    let toks: Vec<str> = std.text.split_whitespace(rest)
+                    if toks.len() >= 1u64 {
+                        let gfree: u64 = try {
+                            std.num.parse_u64(toks[0])?
+                        } catch {
+                            std.Malformed | std.Overflow => return .None,
+                        }
+                        free_blocks = std.u64.saturating_add(free_blocks, gfree)
+                        group_count = group_count + 1u64
+                    }
+                },
+                .None => {},
+            }
+        }
+        i = i + 1u64
+    }
+    if group_count == 0u64 {
+        return .None
+    }
+    .Some((free_blocks, group_count, block_size))
+}
+
+fn available_bytes_ext4_proc(dev_key: str, source: str) -> Option<u64> needs { std.sys.Fs } {
+    let sys_block: str = "/sys/dev/block/${dev_key}"
+    let dev_name: str = try {
+        let link_target: str = std.sys.Fs.read_link(sys_block)?
+        last_path_segment(link_target)
+    } catch {
+        std.sys.IoError { .. } => last_path_segment(source),
+    }
+    if dev_name.len() == 0u64 {
+        return .None
+    }
+    let mb_path: str = "/proc/fs/ext4/${dev_name}/mb_groups"
+    let mb_text: str = try {
+        std.sys.Fs.read_text(mb_path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed => return .None,
+    }
+    let (free_blocks, group_count, block_size): (u64, u64, u64) = match parse_ext4_mb_groups(mb_text) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+
+    let size_path: str = "/sys/dev/block/${dev_key}/size"
+    let total_blocks: u64 = try {
+        let sectors_text: str = std.sys.Fs.read_text(size_path)?
+        let sectors: u64 = std.num.parse_u64(sectors_text.trim())?
+        saturating_mul_u64(sectors, 512u64) / block_size
+    } catch {
+        std.sys.IoError { .. } | std.Malformed | std.Overflow => saturating_mul_u64(group_count, saturating_mul_u64(8u64, block_size)),
+    }
+
+    let res_path: str = "/sys/fs/ext4/${dev_name}/reserved_clusters"
+    let reserved_clusters: u64 = try {
+        let rtext: str = std.sys.Fs.read_text(res_path)?
+        std.num.parse_u64(rtext.trim())?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed | std.Overflow => 0u64,
+    }
+    // Subtract root-reserved blocks (standard 5% ext4 superuser reserve + reserved_clusters)
+    // so ordinary-user available space never overestimates `f_bavail * f_frsize`.
+    let root_reserve_blocks: u64 = std.u64.saturating_add(total_blocks / 20u64, reserved_clusters)
+    let avail_blocks: u64 = if free_blocks > root_reserve_blocks {
+        free_blocks - root_reserve_blocks
+    } else {
+        0u64
+    }
+    .Some(saturating_mul_u64(avail_blocks, block_size))
+}
+
+fn compute_tmpfs_avail_bytes(mi: MemInfoSummary, super_opts: str) -> u64 {
+    let limit_opt: Option<u64> = match find_mount_option(super_opts, "size=") {
+        .Some(val) => {
+            match parse_size_option_bytes(val, mi.mem_total) {
+                // On Linux tmpfs, `size=0` means unlimited (capped only by available RAM).
+                .Some(b) => if b == 0u64 { .None } else { .Some(b) },
+                .None => .Some(mi.mem_total / 2u64),
+            }
+        },
+        .None => .Some(mi.mem_total / 2u64),
+    }
+    match limit_opt {
+        .None => mi.mem_avail,
+        .Some(limit_bytes) => {
+            let cap_avail: u64 = if limit_bytes > mi.shmem {
+                limit_bytes - mi.shmem
+            } else {
+                0u64
+            }
+            if mi.mem_avail < cap_avail { mi.mem_avail } else { cap_avail }
+        },
+    }
+}
+
+fn available_bytes_tmpfs_proc(super_opts: str) -> Option<u64> needs { std.sys.Fs } {
+    let mem_text: str = try {
+        std.sys.Fs.read_text("/proc/meminfo")?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed => return .None,
+    }
+    let mi: MemInfoSummary = match parse_meminfo_bytes(mem_text) {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    .Some(compute_tmpfs_avail_bytes(mi, super_opts))
+}
+
+fn available_bytes_from_proc(path: str, depth: u64) -> u64 needs { std.sys.Fs } fails { SafeError } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        e => fail io_to_safe_error("available_bytes_for_user stat", e),
+    }
+    let resolved: str = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => path.clone(),
+    }
+    let major: u64 = linux_dev_major(st.dev)
+    let minor: u64 = linux_dev_minor(st.dev)
+    let dev_key: str = "${major}:${minor}"
+
+    let mountinfo: str = try {
+        std.sys.Fs.read_text("/proc/self/mountinfo")?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed => fail SafeError.Io { msg: "available_bytes_for_user: cannot read /proc/self/mountinfo (${path})" },
+    }
+    let entry: MountInfoEntry = match find_mountinfo_for_dev(mountinfo, dev_key, resolved) {
+        .Some(m) => m,
+        .None => fail SafeError.Io { msg: "available_bytes_for_user: mount entry not found for dev ${dev_key} (${path})" },
+    }
+
+    if entry.fs_type == "ext4" {
+        match available_bytes_ext4_proc(dev_key, entry.source) {
+            .Some(b) => return b,
+            .None => fail SafeError.Io { msg: "available_bytes_for_user: failed reading ext4 stats (${path})" },
+        }
+    }
+    if entry.fs_type == "tmpfs" {
+        match available_bytes_tmpfs_proc(entry.super_opts) {
+            .Some(b) => return b,
+            .None => fail SafeError.Io { msg: "available_bytes_for_user: failed reading tmpfs stats (${path})" },
+        }
+    }
+    if entry.fs_type == "overlay" && depth < 2u64 {
+        if find_mount_option(entry.super_opts, "upperdir=") is .Some(upper) {
+            if upper.len() > 0u64 {
+                return available_bytes_from_proc(upper, depth + 1u64)?
+            }
+        }
+    }
+    fail SafeError.Io {
+        msg: "available_bytes_for_user: unsupported filesystem '${entry.fs_type}' via /proc (${path})",
+    }
+}
+
+/// Parses `"<avail_blocks>,<frsize>"` from `stat -f -c %a,%S` into ordinary-user available bytes.
+fn parse_statfs_avail_bytes(stdout: str) -> Option<u64> {
+    let trimmed: str = stdout.trim()
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    let parts: Vec<str> = trimmed.split(",")
+    if parts.len() != 2u64 {
+        return .None
+    }
+    let avail_blocks: u64 = try {
+        std.num.parse_u64(parts[0].trim())?
+    } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    let frsize: u64 = try {
+        std.num.parse_u64(parts[1].trim())?
+    } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    if frsize == 0u64 {
+        return .None
+    }
+    .Some(saturating_mul_u64(avail_blocks, frsize))
+}
+
+/// Parses POSIX `df -P -k` output into ordinary-user available bytes (`Available * 1024`).
+fn parse_df_pk_avail_bytes(stdout: str) -> Option<u64> {
+    let lines: Vec<str> = stdout.lines()
+    let data_line: str = ""
+    let i: u64 = 0u64
+    let n: u64 = lines.len()
+    while i < n {
+        let line: str = lines[i].trim()
+        if line.len() > 0u64 {
+            data_line = line
+        }
+        i = i + 1u64
+    }
+    if data_line.len() == 0u64 {
+        return .None
+    }
+    let tokens: Vec<str> = std.text.split_whitespace(data_line)
+    let tlen: u64 = tokens.len()
+    if tlen < 5u64 {
+        return .None
+    }
+    // Locate the Capacity column ending with '%'; the preceding token is Available 1024-byte blocks.
+    let idx: u64 = 1u64
+    while idx < tlen {
+        if tokens[idx].ends_with("%") {
+            let avail_kib: u64 = try {
+                std.num.parse_u64(tokens[idx - 1u64])?
+            } catch {
+                std.Malformed | std.Overflow => return .None,
+            }
+            return .Some(saturating_mul_u64(avail_kib, 1024u64))
+        }
+        idx = idx + 1u64
+    }
+    .None
+}
+
+fn exit_is_zero(exit: std.sys.Exit) -> bool {
+    match exit {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+/// Returns the number of bytes an ordinary (non-root) user may still write to the filesystem
+/// containing `path` using pure `std.sys.Fs` reads of Linux `/proc` and `/sys` (accounting for
+/// root-reserved blocks on ext4 and mount size / MemAvailable on tmpfs).
+pub fn available_bytes_for_user(path: str) -> u64 needs { std.sys.Fs } fails { SafeError } {
+    if path.len() == 0u64 {
+        fail SafeError.Io { msg: "available_bytes_for_user: empty path" }
+    }
+    available_bytes_from_proc(path, 0u64)?
+}
+
+/// Exact `statvfs`-backed ordinary-user available bytes (`f_bavail * f_frsize`) for callers that
+/// hold both `std.sys.Fs` and `std.sys.Process` (works on any POSIX filesystem including XFS/Btrfs/ZFS/9p).
+pub fn available_bytes_for_user_exact(path: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { SafeError } {
+    if path.len() == 0u64 {
+        fail SafeError.Io { msg: "available_bytes_for_user_exact: empty path" }
+    }
+    let _st: std.sys.Stat = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        e => fail io_to_safe_error("available_bytes_for_user_exact stat", e),
+    }
+    let target: str = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => path.clone(),
+    }
+
+    let stat_cmd: std.sys.Command = std.sys.command("stat")
+    stat_cmd.args = ["-f", "-c", "%a,%S", "--", target.clone()]
+    stat_cmd.timeout_ns = 5_000_000_000u64
+    let stat_out: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(stat_cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match stat_out {
+        .Some(out) => {
+            if !out.timed_out && exit_is_zero(out.status) {
+                if parse_statfs_avail_bytes(out.stdout) is .Some(bytes) {
+                    return bytes
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let df_cmd: std.sys.Command = std.sys.command("df")
+    df_cmd.args = ["-P", "-k", "--", target]
+    df_cmd.timeout_ns = 5_000_000_000u64
+    let df_out: std.sys.Output = try {
+        std.sys.Process.run_status(df_cmd)?
+    } catch {
+        e => fail io_to_safe_error("available_bytes_for_user_exact df", e),
+    }
+    if df_out.timed_out {
+        fail SafeError.Io { msg: "available_bytes_for_user_exact: df timed out (${path})" }
+    }
+    if !exit_is_zero(df_out.status) {
+        fail SafeError.Io { msg: "available_bytes_for_user_exact: df failed (${path})" }
+    }
+    match parse_df_pk_avail_bytes(df_out.stdout) {
+        .Some(bytes) => bytes,
+        .None => fail SafeError.Io { msg: "available_bytes_for_user_exact: unparseable df output (${path})" },
+    }
+}
+
+/// Checks that the filesystem containing `path` has at least `floor_bytes` available to an
+/// ordinary user; fails `SafeError.DiskFull` when below the floor.
+pub fn check_disk_floor(path: str, floor_bytes: u64) needs { std.sys.Fs } fails { SafeError } {
+    let free_bytes: u64 = available_bytes_for_user(path)?
+    if free_bytes < floor_bytes {
+        fail SafeError.DiskFull {
+            free_bytes,
+            floor_bytes,
+        }
+    }
+}
+
+/// Exact `statvfs`-backed disk floor check for callers holding `std.sys.Fs` and `std.sys.Process`.
+pub fn check_disk_floor_exact(path: str, floor_bytes: u64) needs { std.sys.Fs, std.sys.Process } fails { SafeError } {
+    let free_bytes: u64 = available_bytes_for_user_exact(path)?
+    if free_bytes < floor_bytes {
+        fail SafeError.DiskFull {
+            free_bytes,
+            floor_bytes,
+        }
+    }
+}
+
+/// Returns the inode hard-link count (`st_nlink`) of `path` (following symlinks).
+/// Before evicting a volume to reclaim disk space, callers check `file_link_count(path) <= 1`
+/// because unlinking a hard-linked copy (`nlink > 1`) frees zero blocks.
+pub fn file_link_count(path: str) -> u64 needs { std.sys.Fs } fails { SafeError } {
+    if path.len() == 0u64 {
+        fail SafeError.Io { msg: "file_link_count: empty path" }
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        e => fail io_to_safe_error("file_link_count", e),
+    }
+    st.nlink
+}
+
+/// Returns `true` when `path` has more than one hard link (`nlink > 1`), meaning unlinking it
+/// alone will not reclaim disk space.
+pub fn is_hard_linked(path: str) -> bool needs { std.sys.Fs } fails { SafeError } {
+    file_link_count(path)? > 1u64
+}

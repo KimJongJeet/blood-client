@@ -1,0 +1,254 @@
+namespace http
+
+test "HTTP/2 client connection preface validation" {
+    let pref: [u8] = H2_CLIENT_PREFACE
+    assert pref.len() == 24
+    assert h2_check_preface(pref[0..10])? is .None
+    assert h2_check_preface(pref)? == .Some(24)
+    let extra = std.bytes.Bytes.new()
+    extra.push_str(H2_CLIENT_PREFACE)
+    extra.push_bytes(b"\x00\x00\x00")
+    assert h2_check_preface(extra.view_of())? == .Some(24)
+
+    let bad = try {
+        let _ = h2_check_preface(b"GET / HTTP/1.1\r\n\r\n")?
+        false
+    } catch {
+        HttpError.Malformed { .. } => true,
+        _ => ?,
+    }
+    assert bad
+}
+
+test "HTTP/2 9-byte frame roundtrips for SETTINGS, PING, GOAWAY, WINDOW_UPDATE, RST_STREAM, HEADERS, DATA" {
+    // SETTINGS + ACK
+    let s_wire = h2_encode_settings([
+        (H2_SETTINGS_MAX_CONCURRENT_STREAMS, 128),
+        (H2_SETTINGS_MAX_FRAME_SIZE, 65_536),
+    ])
+    let .Some((sf, sn)) = h2_parse_frame(s_wire)? else { assert false; return }
+    assert sn == s_wire.len() && sf.frame_type == H2_FRAME_SETTINGS && sf.stream_id == 0
+    let pairs = h2_parse_settings(sf.payload)?
+    assert pairs.len() == 2 && pairs[0] == (H2_SETTINGS_MAX_CONCURRENT_STREAMS, 128)
+    assert pairs[1] == (H2_SETTINGS_MAX_FRAME_SIZE, 65_536)
+
+    let ack_wire = h2_encode_settings_ack()
+    let .Some((af, _)) = h2_parse_frame(ack_wire)? else { assert false; return }
+    assert af.frame_type == H2_FRAME_SETTINGS && af.flags == H2_FLAG_ACK && af.payload.is_empty()
+
+    // PING + ACK
+    let ping_wire = h2_encode_ping([1, 2, 3, 4, 5, 6, 7, 8], true)
+    let .Some((pf, _)) = h2_parse_frame(ping_wire)? else { assert false; return }
+    assert pf.frame_type == H2_FRAME_PING && pf.flags == H2_FLAG_ACK && pf.payload == [1, 2, 3, 4, 5, 6, 7, 8]
+
+    // GOAWAY
+    let ga_wire = h2_encode_goaway(99, H2_ERR_NO_ERROR, b"graceful")
+    let .Some((gf, _)) = h2_parse_frame(ga_wire)? else { assert false; return }
+    let (last_id, err_code, dbg_bytes) = h2_parse_goaway(gf.payload)?
+    assert last_id == 99 && err_code == H2_ERR_NO_ERROR && dbg_bytes.view_of().eq(b"graceful")
+
+    // WINDOW_UPDATE + RST_STREAM
+    let wu_wire = h2_encode_window_update(3, 1_048_576)
+    let .Some((wf, _)) = h2_parse_frame(wu_wire)? else { assert false; return }
+    assert wf.stream_id == 3 && h2_parse_window_update(wf.payload)? == 1_048_576
+
+    let rst_wire = h2_encode_rst_stream(5, H2_ERR_CANCEL)
+    let .Some((rf, _)) = h2_parse_frame(rst_wire)? else { assert false; return }
+    assert rf.stream_id == 5 && h2_parse_rst_stream(rf.payload)? == H2_ERR_CANCEL
+
+    // Reserved top R bit on stream_id must be ignored on receipt (RFC 9113 §4.1).
+    let raw_data: Vec<u8> = [0, 0, 3, H2_FRAME_DATA, H2_FLAG_END_STREAM, 0x80, 0, 0, 7, 'a', 'b', 'c']
+    let .Some((df, dn)) = h2_parse_frame(raw_data)? else { assert false; return }
+    assert dn == 12 && df.stream_id == 7 && h2_extract_data_payload(df)?.view_of().eq(b"abc")
+
+    // PADDED + PRIORITY HEADERS extraction
+    let hdr_payload: Vec<u8> = [
+        2,              // pad_len = 2
+        0, 0, 0, 0, 15, // 5-byte priority
+        0x83, 0x86,     // HPACK: :method POST, :scheme http
+        0, 0,           // 2 pad bytes
+    ]
+    let hf = H2Frame {
+        frame_type: H2_FRAME_HEADERS
+        flags: H2_FLAG_PADDED | H2_FLAG_PRIORITY | H2_FLAG_END_HEADERS
+        stream_id: 1
+        payload: move hdr_payload
+    }
+    let block = h2_extract_headers_block(hf)?
+    assert block == [0x83, 0x86]
+}
+
+test "HTTP/2 structural frame error rejections" {
+    // SETTINGS on stream_id != 0
+    let bad_s: [u8; 9] = [0, 0, 0, H2_FRAME_SETTINGS, 0, 0, 0, 0, 1]
+    assert (try { let _ = h2_parse_frame(bad_s)?; false } catch { HttpError.Malformed { .. } => true, _ => ? })
+
+    // SETTINGS ACK with non-zero payload
+    let bad_ack: [u8; 15] = [0, 0, 6, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]
+    assert (try { let _ = h2_parse_frame(bad_ack)?; false } catch { HttpError.Malformed { .. } => true, _ => ? })
+
+    // PING with wrong length (4 != 8)
+    let bad_ping: [u8; 13] = [0, 0, 4, H2_FRAME_PING, 0, 0, 0, 0, 0, 1, 2, 3, 4]
+    assert (try { let _ = h2_parse_frame(bad_ping)?; false } catch { HttpError.Malformed { .. } => true, _ => ? })
+
+    // WINDOW_UPDATE with 0 increment
+    let bad_wu: [u8; 13] = [0, 0, 4, H2_FRAME_WINDOW_UPDATE, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+    assert (try { let _ = h2_parse_frame(bad_wu)?; false } catch { HttpError.Malformed { .. } => true, _ => ? })
+
+    // DATA exceeding max_frame_size fails immediately with FrameTooLarge
+    let big_hdr: [u8; 9] = [0, 0x40, 0x01, H2_FRAME_DATA, 0, 0, 0, 0, 1] // 16385 bytes
+    let too_big = try {
+        let _ = h2_parse_frame_with_max(big_hdr, H2_DEFAULT_MAX_FRAME_SIZE)?
+        false
+    } catch {
+        HttpError.FrameTooLarge { limit } => limit == H2_DEFAULT_MAX_FRAME_SIZE,
+        _ => ?,
+    }
+    assert too_big
+}
+
+test "RFC 7541 Appendix B Huffman official C.4 test vectors, full 0..255 roundtrip, and strict padding" {
+    // Official RFC 7541 Appendix C.4 vectors
+    let v1 = std.enc.hex_decode_vec("f1e3c2e5f23a6ba0ab90f4ff")?
+    assert hpack_huffman_encode(b"www.example.com") == v1
+    assert hpack_huffman_decode(v1, 256)?.view_of().eq(b"www.example.com")
+
+    let v2 = std.enc.hex_decode_vec("a8eb10649cbf")?
+    assert hpack_huffman_encode(b"no-cache") == v2
+    assert hpack_huffman_decode(v2, 256)?.view_of().eq(b"no-cache")
+
+    let v3 = std.enc.hex_decode_vec("25a849e95ba97d7f")?
+    assert hpack_huffman_encode(b"custom-key") == v3
+    assert hpack_huffman_decode(v3, 256)?.view_of().eq(b"custom-key")
+
+    let v4 = std.enc.hex_decode_vec("25a849e95bb8e8b4bf")?
+    assert hpack_huffman_encode(b"custom-value") == v4
+    assert hpack_huffman_decode(v4, 256)?.view_of().eq(b"custom-value")
+
+    // Every single byte 0..=255 roundtrips losslessly!
+    let all_bytes: Vec<u8> = Vec.with_capacity(256)
+    for i in 0u64..256u64 { all_bytes.push(i.to_u8()) }
+    let h_all = hpack_huffman_encode(all_bytes)
+    assert hpack_huffman_decode(h_all, 512)? == all_bytes
+
+    // Non-1 padding bits MUST be rejected (RFC 7541 §5.2).
+    // '0' is 00000 (5 bits); valid padded byte is 0x07 (00000_111); invalid is 0x06 (00000_110).
+    let bad_pad: [u8; 1] = [0x06]
+    assert (try { let _ = hpack_huffman_decode(bad_pad, 64)?; false } catch { HttpError.Malformed { .. } => true, _ => ? })
+
+    // Extra 0xFF byte (8 bits of 1-padding) MUST be rejected.
+    let extra_ff: [u8; 1] = [0xFF]
+    assert (try { let _ = hpack_huffman_decode(extra_ff, 64)?; false } catch { HttpError.Malformed { .. } => true, _ => ? })
+
+    // Explicit EOS (30 ones = ff ff ff fc) MUST be rejected.
+    let eos_bytes: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF]
+    assert (try { let _ = hpack_huffman_decode(eos_bytes, 64)?; false } catch { HttpError.Malformed { .. } => true, _ => ? })
+}
+
+test "HPACK encode/decode roundtrip for Yellowstone gRPC headers, Huffman, and dynamic table" {
+    let req_hdrs: Vec<(str, str)> = [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":path", "/geyser.Geyser/Subscribe"),
+        (":authority", "grpc.bloodclient.app"),
+        ("content-type", "application/grpc"),
+        ("te", "trailers"),
+        ("x-token", "blood-secret-token-42"),
+    ]
+    // Plain literal + static table roundtrip
+    let encoded_plain = hpack_encode_headers(req_hdrs)
+    assert hpack_decode_headers(encoded_plain)? == req_hdrs
+
+    // Huffman-compressed + static table roundtrip
+    let encoded_huff = hpack_encode_headers_huffman(req_hdrs)
+    assert encoded_huff.len() < encoded_plain.len()
+    assert hpack_decode_headers(encoded_huff)? == req_hdrs
+
+    // gRPC response headers & trailers roundtrip
+    let resp_hdrs = grpc_response_headers()
+    assert hpack_decode_headers(hpack_encode_headers_huffman(resp_hdrs))? == resp_hdrs
+    let trailers = grpc_trailers(16, "invalid or missing x-token")
+    assert hpack_decode_headers(hpack_encode_headers_huffman(trailers))? == trailers
+
+    // RFC 7541 Appendix C.4 stateful dynamic table + Huffman vector sequence
+    let dec = HpackDecoder.new(4096)
+    let c41 = std.enc.hex_decode_vec("828684418cf1e3c2e5f23a6ba0ab90f4ff")?
+    let h1 = dec.decode(c41)?
+    assert h1 == [(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "www.example.com")]
+
+    let c42 = std.enc.hex_decode_vec("828684be5886a8eb10649cbf")?
+    let h2 = dec.decode(c42)?
+    assert h2 == [
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":path", "/"),
+        (":authority", "www.example.com"),
+        ("cache-control", "no-cache"),
+    ]
+
+    let c43 = std.enc.hex_decode_vec("828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf")?
+    let h3 = dec.decode(c43)?
+    assert h3 == [
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/index.html"),
+        (":authority", "www.example.com"),
+        ("custom-key", "custom-value"),
+    ]
+
+    // Dynamic table size update after header field rejected.
+    let bad_update: [u8; 2] = [0x82, 0x20]
+    assert (try { let _ = hpack_decode_headers(bad_update)?; false } catch { HttpError.Malformed { .. } => true, _ => ? })
+}
+
+test "gRPC 5-byte length-prefixed framing roundtrips, large block payload, and bounds checks" {
+    // Uncompressed message + back-to-back stream parsing
+    let m1 = b"\x08\x96\x01\x12\x05blood"
+    let m2: [u8; 0] = []
+    let f1 = grpc_frame_encode(m1)
+    let f2 = grpc_frame_encode_with_flag(true, m2)
+    assert f1.len() == 5 + m1.len() && f1[0] == 0
+    assert f2.len() == 5 && f2[0] == 1
+
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(f1)
+    stream.push_bytes(f2)
+    let wire = stream.view_of()
+
+    // Partial frame returns .None
+    assert grpc_frame_decode(wire[0..4])? is .None
+    assert grpc_frame_decode(wire[0..(f1.len() - 1)])? is .None
+
+    let .Some((c1, d1, n1)) = grpc_frame_decode_ex(wire, MAX_GRPC_MESSAGE_BYTES)? else { assert false; return }
+    assert !c1 && n1 == f1.len() && d1.view_of().eq(m1)
+
+    let .Some((c2, d2, n2)) = grpc_frame_decode_ex(wire[n1..wire.len()], MAX_GRPC_MESSAGE_BYTES)? else { assert false; return }
+    assert c2 && n2 == 5 && d2.is_empty()
+
+    // Large Yellowstone block-sized payload (1 MiB, well under 64 MiB limit)
+    let big: Vec<u8> = Vec.with_capacity(1_048_576)
+    for i in 0u64..1_048_576u64 { big.push(((i * 13 + 7) & 0xff).to_u8()) }
+    let big_wire = grpc_frame_encode(big)
+    let .Some((big_dec, big_n)) = grpc_frame_decode(big_wire)? else { assert false; return }
+    assert big_n == big_wire.len() && big_dec == big
+
+    // Invalid compression flag (> 1) rejected
+    let bad_flag: [u8; 5] = [2, 0, 0, 0, 0]
+    assert (try { let _ = grpc_frame_decode(bad_flag)?; false } catch { HttpError.Malformed { .. } => true, _ => ? })
+
+    // Message length > 64 MiB rejected immediately from 5-byte header alone
+    let over_64m: [u8; 5] = [0, 0x04, 0x00, 0x00, 0x01] // 67_108_865 bytes
+    let over = try {
+        let _ = grpc_frame_decode(over_64m)?
+        false
+    } catch {
+        HttpError.FrameTooLarge { limit } => limit == MAX_GRPC_MESSAGE_BYTES,
+        _ => ?,
+    }
+    assert over
+}
+
+test "gRPC refusal text: what is not printable ASCII is percent-encoded, a plain text stays as it is" {
+    assert grpc_trailers(3u32, "filter \"x\": \"abc\" is no address")[1] == ("grpc-message", "filter \"x\": \"abc\" is no address")
+    assert grpc_trailers(3u32, "50% of\r\nit")[1] == ("grpc-message", "50%25%20of%0D%0Ait")
+}

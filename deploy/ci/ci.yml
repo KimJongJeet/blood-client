@@ -1,15 +1,16 @@
 # Blood Client Continuous Integration
 #
-# Runs automated checks for the Rust NVMe state engine (`state/`), Rust Push-Edge
-# and write-relay (`blood-edge/`), Rust sandboxed Studio compiler (`studio/`),
+# Runs automated checks for the Rust Push-Edge and write-relay (`blood-edge/`),
+# the Rust sandboxed Studio compiler (`studio/`),
 # Cloudflare edge worker (`edge/`), `@bloodclient/verify` SDK (`packages/verify/`),
 # Next.js web frontend and docs consistency checker (`web/`), public-repo hygiene,
 # and Docker / CLI smoke checks.
 #
-# Note on Blood 0.0.28 packages (`node/`, `svm/`, `amm/`):
+# Note on Blood 0.0.28 packages (`node/`, `state/`, `svm/`, `amm/`):
 # Blood 0.0.28 is pre-alpha and is not distributed via Ubuntu apt repositories.
 # Those suites are verified with the Blood 0.0.28 toolchain via:
 #   bash node/blood.sh test
+#   bash state/blood.sh test
 #   bash svm/blood.sh test
 #   bash amm/amm.sh test
 
@@ -35,41 +36,6 @@ env:
   CXXFLAGS: "-include cstdint"
 
 jobs:
-  rust-state:
-    name: Rust State Engine (state/)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install native RocksDB and io_uring build dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            build-essential \
-            clang \
-            cmake \
-            libclang-dev \
-            liburing-dev \
-            pkg-config
-
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Restore Cargo cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: state
-
-      - name: Check blood-state (default features)
-        run: cargo check --manifest-path state/Cargo.toml
-
-      - name: Check blood-state (io-uring feature)
-        run: cargo check --manifest-path state/Cargo.toml --features io-uring
-
-      - name: Test blood-state
-        run: cargo test --manifest-path state/Cargo.toml
-
   rust-blood-edge:
     name: Rust Push-Edge & Write-Relay (blood-edge/)
     runs-on: ubuntu-latest

@@ -1,0 +1,389 @@
+namespace state_app
+
+// What the pages of the site ask for and no method of the JSON-RPC gives: the coins of a wallet, a block with how each of its transactions
+// ended, who leads next, and what the node and the engine say of this moment.
+
+/// So many turns of leaders are told in advance.
+const TURNS_TOLD: u64 = 8u64
+
+/// How the pushes of one kind to the node went.
+priv struct PushNews {
+    ok: u64
+    failed: u64
+    last_ms: u64
+    last_error: Option<str>
+}
+
+/// What the thread that speaks with the node has seen (`live_node.blood`).
+priv struct NodeNews {
+    strict: bool
+    /// Turns whose block came from the leader that the schedule names, and turns where it came from another one.
+    matched_turns: u64
+    mismatched_turns: u64
+    last_audited_slot: u64
+    schedule: PushNews
+    votor: PushNews
+    votor_epoch: Option<u64>
+}
+
+priv fn PushNews.duplicate(p: PushNews) -> PushNews {
+    PushNews { ok: p.ok, failed: p.failed, last_ms: p.last_ms, last_error: match p.last_error { .Some(e) => .Some(e.clone()), .None => .None } }
+}
+
+priv fn NodeNews.duplicate(n: NodeNews) -> NodeNews {
+    NodeNews {
+        strict: n.strict,
+        matched_turns: n.matched_turns,
+        mismatched_turns: n.mismatched_turns,
+        last_audited_slot: n.last_audited_slot,
+        schedule: n.schedule.duplicate(),
+        votor: n.votor.duplicate(),
+        votor_epoch: n.votor_epoch,
+    }
+}
+
+priv fn node_news_now(chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>) -> Option<NodeNews> {
+    chain_lock.with_mutex { cm => match cm.node_news { .Some(n) => .Some(n.duplicate()), .None => .None } }
+}
+
+priv fn json_of_u64(told: Option<u64>) -> codec.JsonValue {
+    match told { .Some(n) => .Uint(n), .None => .Null }
+}
+
+priv fn json_of_text(told: Option<str>) -> codec.JsonValue {
+    match told { .Some(s) => .Str(s.clone()), .None => .Null }
+}
+
+/// The same object with this value under `name`.
+priv fn with_json_field(move told: codec.JsonValue, name: str, move value: codec.JsonValue) -> codec.JsonValue {
+    match move told {
+        .Object(fields) => {
+            let out: Vec<(str, codec.JsonValue)> = Vec.with_capacity(fields.len() + 1u64)
+            let is_in = false
+            let kept: Option<codec.JsonValue> = .Some(move value)
+            for i in 0u64..fields.len() {
+                if fields[i].0 == name {
+                    if std.mem.replace(mut kept, .None) is .Some(v) { out.push((name.clone(), move v)) }
+                    is_in = true
+                } else {
+                    out.push((fields[i].0.clone(), std.mem.replace(mut fields[i].1, .Null)))
+                }
+            }
+            if !is_in {
+                if move kept is .Some(v) { out.push((name.clone(), move v)) }
+            }
+            .Object(move out)
+        },
+        other => move other,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// The leaders
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+/// `GET /state/schedule` and `blood_getSchedule`: the schedule of this epoch, how well it has fitted the blocks, and who leads next.
+priv fn schedule_told(mv: LiveMetaView, sc: EpochStaticView, news: Option<NodeNews>) -> codec.JsonValue {
+    let es = mv.bank_state.epoch_schedule
+    let slot = mv.head_slot
+    let turns = sc.sched.leaders.len()
+    let is_ready = turns > 0u64
+    let epoch: u64 = if is_ready { sc.sched.epoch } else { bank.epoch_of_slot(es, slot) }
+
+    let stakes: Map<codec.Key, u64> = Map.new()
+    let total: u64 = 0u64
+    let has_next = false
+    for i in 0u64..sc.epoch_stakes.len() {
+        let of = sc.epoch_stakes[i].0
+        if of == epoch + 1u64 && !sc.epoch_stakes[i].1.is_empty() { has_next = true }
+        if of != epoch { continue }
+        for voter in sc.epoch_stakes[i].1 {
+            if voter.stake == 0u64 { continue }
+            total = total.saturating_add(voter.stake)
+            let at = stakes.ensure(voter.node_pubkey, 0u64)
+            stakes.with_value_mut(at, { cur => cur = cur.saturating_add(voter.stake) })
+        }
+    }
+
+    let turn = slot / leaders.NUM_CONSECUTIVE_LEADER_SLOTS
+    let next: Vec<codec.JsonValue> = []
+    for t in turn..turn + TURNS_TOLD {
+        let first = t * leaders.NUM_CONSECUTIVE_LEADER_SLOTS
+        if sc.sched.leader_at(first) is .Some(leader) {
+            next.push(.Object([
+                ("turn", .Uint(t)),
+                ("slot", .Uint(first)),
+                ("leader", .Str(codec.key_to_base58(leader))),
+                ("stake", .Uint(stakes.get(leader) ?? 0u64)),
+            ]))
+        }
+    }
+
+    let (matched, mismatched, audited, is_strict, push): (u64, u64, u64, bool, PushNews) = match news {
+        .Some(n) => (n.matched_turns, n.mismatched_turns, n.last_audited_slot, n.strict, n.schedule.duplicate()),
+        .None => (0u64, 0u64, 0u64, is_ready, PushNews { ok: 0u64, failed: 0u64, last_ms: 0u64, last_error: .None }),
+    }
+    let checked = matched + mismatched
+    .Object([
+        ("ready", .Bool(is_ready)),
+        ("epoch", .Uint(epoch)),
+        ("nextEpochReady", .Bool(has_next)),
+        ("source", .Str("chacha20-manifest")),
+        ("strict", .Bool(is_strict)),
+        ("accuracyBps", if checked > 0u64 { .Uint(matched * 10_000u64 / checked) } else { .Null }),
+        ("verifiedTurns", .Uint(checked)),
+        ("matchedTurns", .Uint(matched)),
+        ("mismatchedTurns", .Uint(mismatched)),
+        ("lastAuditedSlot", .Uint(audited)),
+        ("totalStakeLamports", .Uint(total)),
+        ("totalStakeSol", .Float(((total + 5_000_000u64) / 10_000_000u64).to_f64() / 100.0)),
+        ("activeValidators", .Uint(stakes.len())),
+        ("turnsCount", .Uint(turns)),
+        ("firstSlot", .Uint(if is_ready { sc.sched.first_slot } else { bank.first_slot_in_epoch(es, epoch) })),
+        ("slotsInEpoch", .Uint(bank.slots_in_epoch(es, epoch))),
+        ("currentSlot", .Uint(slot)),
+        ("currentTurn", .Uint(turn)),
+        ("lastPushMs", .Uint(push.last_ms)),
+        ("pushOkCount", .Uint(push.ok)),
+        ("pushErrCount", .Uint(push.failed)),
+        ("lastError", json_of_text(push.last_error)),
+        ("upcoming", .Array(move next)),
+    ])
+}
+
+priv fn schedule_now(
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    sched_cell: evloop.PublishedCell<EpochStaticView>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) -> codec.JsonValue {
+    let news = node_news_now(chain_lock)
+    let mv_ref = meta_cell.load()
+    let sc_ref = sched_cell.load()
+    let told = mv_ref.with { mv => sc_ref.with { sc => schedule_told(mv, sc, news) } }
+    std.sync.Shared.release(move sc_ref)
+    std.sync.Shared.release(move mv_ref)
+    move told
+}
+
+/// How the validators' BLS keys got to the node, for `/v1/alpenglow`.
+priv fn votor_push_told(news: Option<NodeNews>) -> codec.JsonValue {
+    let .Some(n) = news else { return .Null }
+    .Object([
+        ("lastPushedEpoch", json_of_u64(n.votor_epoch)),
+        ("lastPushMs", .Uint(n.votor.last_ms)),
+        ("pushOkCount", .Uint(n.votor.ok)),
+        ("pushErrCount", .Uint(n.votor.failed)),
+        ("lastError", json_of_text(n.votor.last_error)),
+    ])
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// This moment
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+/// `GET /state/v1/live` and `blood_getLive`: to `own`, what the database itself says, comes what the node and the engine say.
+priv fn with_live_words(cfg: ServerConfig, move own: codec.JsonValue) -> codec.JsonValue needs { std.sys.Net, std.sys.Poll } {
+    let (_, _, node) = np_fetch_node_json(cfg, "", "/live")
+    let (_, _, engine) = np_fetch_node_json(cfg, "", "/market/explorer/overview")
+    with_json_field(with_json_field(move own, "live", move node), "overview", move engine)
+}
+
+/// `blood_getExplorerOverview`: what the engine says, or else the node. With it whose word it is.
+priv fn overview_words(cfg: ServerConfig) -> Option<(codec.JsonValue, str)> needs { std.sys.Net, std.sys.Poll } {
+    let (is_told, _, engine) = np_fetch_node_json(cfg, "", "/market/explorer/overview")
+    if is_told && !(engine is .Null) { return .Some((move engine, "blood-svm")) }
+    let (is_heard, _, node) = np_fetch_node_json(cfg, "", "/live")
+    if is_heard && !(node is .Null) { return .Some((move node, "blood-node")) }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// A transaction and a block
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+/// Unpacks a block from the disk, if nobody has asked for it lately. Nobody waits for the history meanwhile.
+priv fn warm_block(hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>, slot: u64) needs { std.sys.Fs } {
+    let place_opt = hist_lock.with_mutex { h => h.prepare_block_read_offlock(slot) }
+    if place_opt is .Some(place) {
+        if (try history.unpack_block_from_disk_ref_offlock(place)) is .Ok(block) {
+            hist_lock.with_mutex { mut h => h.cache_unpacked_block(move block) }
+        }
+    }
+}
+
+/// `GET /state/tx/<signature>`. `.None` if it is not in this history.
+priv fn tx_told(
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    sig: codec.Signature,
+    req_headers: [(str, str)],
+) -> Option<http.HttpResponse> needs { std.sys.Fs } {
+    match try resolve_sig_offlock(hist_lock, sig, true) {
+        .Ok(.Some((slot, _, _, _, _))) => warm_block(hist_lock, slot),
+        .Ok(.None) => return .None,
+        .Err(_) => return .Some(rest_error(500u16, "history read error", req_headers)),
+    }
+    let told = hist_lock.with_mutex { mut hist => rpc_chain.format_rest_state_tx(codec.sig_to_base58(sig), mut hist) }
+    if told.status == 404u16 { return .None }
+    .Some(rest_json_response(told.status, told.body, "no-store", req_headers))
+}
+
+/// `GET /state/block/<slot>`: its signatures, and of each transaction how it ended as soon as that is certain. `.None` if the block is not in
+/// this history.
+priv fn block_told(
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    slot: u64,
+    req_headers: [(str, str)],
+) -> Option<http.HttpResponse> needs { std.sys.Fs } {
+    warm_block(hist_lock, slot)
+    let taken: Result<Option<(history.StoredBlockRecord, Vec<history.TxResultState>)>, history.HistoryError> = hist_lock.with_mutex { mut hist =>
+        if !rpc_chain.history_has_local_blocks(hist) || slot < hist.first_available_slot() {
+            .Ok(.None)
+        } else {
+            match try hist.get_block(slot) {
+                .Ok(.Some(blk)) => {
+                    let ends: Vec<history.TxResultState> = Vec.with_capacity(blk.txs.len())
+                    for tx in blk.txs { ends.push(hist.get_tx_result(slot, blk.blockhash, tx.rank)) }
+                    .Ok(.Some((move blk, move ends)))
+                },
+                .Ok(.None) => .Ok(.None),
+                .Err(e) => .Err(move e),
+            }
+        }
+    }
+    let (blk, ends) = match move taken {
+        .Ok(.Some(pair)) => move pair,
+        .Ok(.None) => return .None,
+        .Err(_) => return .Some(rest_error(500u16, "history read error", req_headers)),
+    }
+    let sigs: Vec<codec.JsonValue> = Vec.with_capacity(blk.txs.len())
+    let txs: Vec<codec.JsonValue> = Vec.with_capacity(blk.txs.len())
+    for i in 0u64..blk.txs.len() {
+        let sig = codec.sig_to_base58(blk.txs[i].signature)
+        sigs.push(.Str(sig.clone()))
+        let fields: Vec<(str, codec.JsonValue)> = [("signature", .Str(move sig))]
+        match ends[i] {
+            .Unknown => {
+                fields.push(("execVerified", .Bool(false)))
+                fields.push(("status", .Str("unknown")))
+            },
+            .Ok => {
+                fields.push(("execVerified", .Bool(true)))
+                fields.push(("status", .Str("ok")))
+                fields.push(("err", .Null))
+            },
+            .Err { err_json } => {
+                fields.push(("execVerified", .Bool(true)))
+                fields.push(("status", .Str("failed")))
+                fields.push(("err", match try codec.json_parse(std.bytes.of_str(err_json).view_of()) { .Ok(v) => move v, .Err(_) => .Str(err_json.clone()) }))
+            },
+        }
+        txs.push(.Object(move fields))
+    }
+    .Some(rest_json_response(200u16, .Object([
+        ("found", .Bool(true)),
+        ("slot", .Uint(blk.slot)),
+        ("blockhash", .Str(codec.key_to_base58(blk.blockhash))),
+        ("parentSlot", .Uint(blk.parent_slot)),
+        ("blockTime", .Int(blk.block_time ?? 0i64)),
+        ("txCount", .Uint(blk.total_tx_count.to_u64())),
+        ("signatures", .Array(move sigs)),
+        ("transactions", .Array(move txs)),
+    ]), "no-store", req_headers))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// The coins of a wallet
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct WalletRow {
+    at: u64
+    account: codec.Key
+    mint: codec.Key
+    amount: u64
+}
+
+/// The rows of `GET /state/tokens/<owner>`, the fullest account first. `rows` are the wallet's accounts. `.None` if a mint could not be read.
+priv fn tokens_told(
+    sv: StoreViews,
+    mv: LiveMetaView,
+    owner: codec.Key,
+    rows: [(codec.Key, codec.StoredAccount)],
+    limit: u64,
+) -> Option<Vec<codec.JsonValue>> needs { std.sys.Fs } {
+    let held: Vec<WalletRow> = Vec.with_capacity(rows.len())
+    for i in 0u64..rows.len() {
+        let row = rows[i].1
+        if row.lamports == 0u64 { continue }
+        if codec.parse_token_account_meta(row.owner, row.data.view_of()) is .Some(meta) {
+            if meta.owner == owner { held.push(WalletRow { at: i, account: rows[i].0, mint: meta.mint, amount: meta.amount }) }
+        }
+    }
+    held.sort_unstable_by { a, b =>
+        if a.amount > b.amount { std.Ordering.Less }
+        else if a.amount < b.amount { std.Ordering.Greater }
+        else if a.account < b.account { std.Ordering.Less }
+        else if a.account > b.account { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+    let shown = std.num.min(held.len(), limit)
+
+    let mints: Vec<codec.Key> = []
+    let seen: Set<codec.Key> = Set.new()
+    for i in 0u64..shown {
+        if seen.insert(held[i].mint) { mints.push(held[i].mint) }
+    }
+    let units = match try rpc_accounts.resolve_units_for_list_view(sv.acct_view, mints.view_of()) {
+        .Ok(found) => move found,
+        .Err(_) => return .None,
+    }
+
+    let holder = codec.key_to_base58(owner)
+    let is_whole = mv.exact.covers_all()
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(shown)
+    for i in 0u64..shown {
+        let one = held[i]
+        let row = rows[one.at].1
+        // What is in doubt was right at an older slot.
+        let is_exact = is_whole && !mv.exact.is_in_doubt(one.account)
+        let slot: u64 = if is_exact { mv.exact_slot } else { mv.exact.doubt_slot(one.account) ?? 0u64 }
+        let (decimals, text): (codec.JsonValue, codec.JsonValue) = match try units.get(one.mint) {
+            .Ok(u) => (.Uint(u.decimals.to_u64()), if u.is_plain() || slot == mv.exact_slot { .Str(u.text(one.amount)) } else { .Null }),
+            .Err(_) => (.Null, .Null),
+        }
+        out.push(.Object([
+            ("pubkey", .Str(codec.key_to_base58(one.account))),
+            ("mint", .Str(codec.key_to_base58(one.mint))),
+            ("owner", .Str(holder.clone())),
+            ("amount", .Str(codec.format_u64(one.amount))),
+            ("program", .Str(codec.key_to_base58(row.owner))),
+            ("slot", .Uint(slot)),
+            ("lamports", .Uint(row.lamports)),
+            ("dataBase64", .Str(codec.base64_encode(row.data.view_of()))),
+            ("decimals", move decimals),
+            ("uiAmountString", move text),
+            ("exact", .Bool(is_exact)),
+        ]))
+    }
+    .Some(move out)
+}
+
+/// `total` is null if nobody knows how many there are, or if they are too many to be told.
+priv fn tokens_answer(
+    exact_slot: u64,
+    tip: u64,
+    is_whole: bool,
+    total: Option<u64>,
+    move tokens: Vec<codec.JsonValue>,
+    req_headers: [(str, str)],
+) -> http.HttpResponse {
+    let shown = tokens.len()
+    rest_json_response(200u16, .Object([
+        ("slot", .Uint(exact_slot)),
+        ("exactSlot", .Uint(exact_slot)),
+        ("tip", .Uint(std.num.max(tip, exact_slot))),
+        ("complete", .Bool(is_whole && total == .Some(shown))),
+        ("total", json_of_u64(total)),
+        ("tokens", .Array(move tokens)),
+    ]), "no-store", req_headers)
+}

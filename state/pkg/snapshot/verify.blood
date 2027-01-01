@@ -1,0 +1,352 @@
+/// Solana snapshot filename parsing and cryptographic integrity verification against hostile
+/// or forged validator snapshots (`docs/storage.md` Section 8).
+namespace snapshot
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn slice_sub_str(s: str, from: u64, to: u64) -> str {
+    if from >= to || to > s.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    for i in from..to {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str() ?? ""
+}
+
+priv fn ends_with_ci(s: str, end_pos: u64, suffix: [u8]) -> bool {
+    if end_pos < suffix.len() { return false }
+    let start = end_pos - suffix.len()
+    for i in 0..suffix.len() {
+        if ascii_lower_byte(s.byte(start + i)) != suffix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_b58_char(c: u8) -> bool {
+    (c >= '1' && c <= '9')
+        || (c >= 'A' && c <= 'H')
+        || (c >= 'J' && c <= 'N')
+        || (c >= 'P' && c <= 'Z')
+        || (c >= 'a' && c <= 'k')
+        || (c >= 'm' && c <= 'z')
+}
+
+priv fn is_valid_b58_token(s: str, from: u64, to: u64) -> bool {
+    if from >= to || to > s.len() { return false }
+    let len = to - from
+    if len == 0 || len > 44 { return false }
+    for i in from..to {
+        if !is_b58_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Returns true iff `hash_str` decodes canonically to an exact 32-byte Base58 hash
+/// (matching Solana snapshot filename checksums / `LtHash.name()`).
+pub fn is_valid_snapshot_hash(hash_str: str) -> bool {
+    let parsed = try codec.key_from_base58(hash_str)
+    parsed is .Ok(_)
+}
+
+/// Parses Solana full and incremental snapshot filenames (or full URLs/paths containing them):
+/// - `snapshot-<slot>-<hash>.tar.{zst,bz2,lz4,gz}` (and `.tar`)
+/// - `full-snapshot-<slot>-<hash>.tar.{zst,bz2,lz4,gz}` (and `.tar`)
+/// - `incremental-snapshot-<base>-<slot>-<hash>.tar.{zst,bz2,lz4,gz}` (and `.tar`)
+priv fn parse_snapshot_filename_impl(input: str) -> Option<SnapshotFileName> {
+    if input.is_empty() { return .None }
+
+    // 1. Strip URL query (`?...`) and fragment (`#...`).
+    let end = input.len()
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+
+    // 2. Take basename after last `/` or `\`.
+    let base_start: u64 = 0
+    for i in 0..end {
+        let b = input.byte(i)
+        if b == '/' || b == '\\' {
+            base_start = i + 1
+        }
+    }
+    if base_start >= end { return .None }
+    let fname = slice_sub_str(input, base_start, end)
+    let flen = fname.len()
+
+    // 3. Match and strip archive compression extension.
+    let compression: str = ""
+    let stem_end: u64 = 0
+    if ends_with_ci(fname, flen, b".tar.zst") {
+        compression = "zst"
+        stem_end = flen - 8
+    } else if ends_with_ci(fname, flen, b".tar.bz2") {
+        compression = "bz2"
+        stem_end = flen - 8
+    } else if ends_with_ci(fname, flen, b".tar.lz4") {
+        compression = "lz4"
+        stem_end = flen - 8
+    } else if ends_with_ci(fname, flen, b".tar.gz") {
+        compression = "gz"
+        stem_end = flen - 7
+    } else if ends_with_ci(fname, flen, b".tar") {
+        compression = "tar"
+        stem_end = flen - 4
+    } else {
+        return .None
+    }
+
+    // 4. Dispatch prefix: `incremental-snapshot-`, `full-snapshot-`, or `snapshot-`.
+    if str_starts_with_bytes(fname, b"incremental-snapshot-") {
+        let pos: u64 = 21
+        if pos >= stem_end { return .None }
+
+        let d1: u64 = stem_end
+        for i in pos..stem_end {
+            if fname.byte(i) == '-' { d1 = i; break }
+        }
+        if d1 >= stem_end { return .None }
+
+        let d2: u64 = stem_end
+        for i in (d1 + 1)..stem_end {
+            if fname.byte(i) == '-' { d2 = i; break }
+        }
+        if d2 >= stem_end { return .None }
+
+        // Reject any extra '-' inside the hash segment.
+        for i in (d2 + 1)..stem_end {
+            if fname.byte(i) == '-' { return .None }
+        }
+
+        let base_slot = parse_decimal_u64_range(fname, pos, d1)?
+        let slot = parse_decimal_u64_range(fname, d1 + 1, d2)?
+        if base_slot >= slot { return .None }
+        if !is_valid_b58_token(fname, d2 + 1, stem_end) { return .None }
+        let hash_str = slice_sub_str(fname, d2 + 1, stem_end)
+
+        return .Some(SnapshotFileName {
+            is_incremental: true,
+            base_slot: .Some(base_slot),
+            slot,
+            hash_str,
+            compression,
+        })
+    }
+
+    let prefix_len: u64 = if str_starts_with_bytes(fname, b"full-snapshot-") {
+        14
+    } else if str_starts_with_bytes(fname, b"snapshot-") {
+        9
+    } else {
+        return .None
+    }
+
+    if prefix_len >= stem_end { return .None }
+    let dash: u64 = stem_end
+    for i in prefix_len..stem_end {
+        if fname.byte(i) == '-' { dash = i; break }
+    }
+    if dash >= stem_end { return .None }
+
+    // Reject extra '-' segments.
+    for i in (dash + 1)..stem_end {
+        if fname.byte(i) == '-' { return .None }
+    }
+
+    let slot = parse_decimal_u64_range(fname, prefix_len, dash)?
+    if !is_valid_b58_token(fname, dash + 1, stem_end) { return .None }
+    let hash_str = slice_sub_str(fname, dash + 1, stem_end)
+
+    .Some(SnapshotFileName {
+        is_incremental: false,
+        base_slot: .None,
+        slot,
+        hash_str,
+        compression,
+    })
+}
+
+/// Formats a canonical Solana snapshot archive filename (`snapshot-<slot>-<hash>.tar.<ext>` or
+/// `incremental-snapshot-<base>-<slot>-<hash>.tar.<ext>`).
+pub fn format_snapshot_filename(f: SnapshotFileName) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    if f.is_incremental {
+        let base = f.base_slot ?? 0
+        out.push_str("incremental-snapshot-")
+        out.push_u64(base)
+        out.push_byte('-')
+    } else {
+        out.push_str("snapshot-")
+    }
+    out.push_u64(f.slot)
+    out.push_byte('-')
+    out.push_str(f.hash_str)
+    if f.compression == "tar" {
+        out.push_str(".tar")
+    } else {
+        out.push_str(".tar.")
+        out.push_str(f.compression)
+    }
+    out.into_str() ?? ""
+}
+
+/// Verifies that `manifest.accounts_lthash` is present and matches `computed`.
+/// Fails with `SnapshotError.HashMismatch` if `accounts_lthash` is stripped/missing or disagrees.
+pub fn verify_lthash_against_manifest(
+    computed: hash.LtHash,
+    manifest: bank.BankManifest,
+) fails { SnapshotError } {
+    let .Some(expected_lt) = manifest.accounts_lthash else {
+        fail SnapshotError.HashMismatch {
+            expected: [0u8; 32],
+            actual: computed.checksum(),
+        }
+    }
+    if computed != expected_lt {
+        fail SnapshotError.HashMismatch {
+            expected: expected_lt.checksum(),
+            actual: computed.checksum(),
+        }
+    }
+}
+
+/// Verifies a full snapshot's filename, manifest, and computed account lattice hash against
+/// forged or tampered validator archives (`docs/storage.md` Section 8):
+/// 1. `manifest.slot == filename.slot`
+/// 2. `filename.hash_str` is a valid 32-byte Base58 hash
+/// 3. If `manifest.accounts_lthash` is present: `computed_lthash == manifest.accounts_lthash`
+///    AND `manifest.accounts_lthash.checksum() == filename_hash`
+/// 4. `computed_lthash.checksum() == filename_hash` AND `computed_lthash.name() == filename.hash_str`
+pub fn verify_snapshot_hash(
+    filename: SnapshotFileName,
+    manifest: bank.BankManifest,
+    computed_lthash: hash.LtHash,
+) fails { SnapshotError } {
+    if filename.is_incremental {
+        fail SnapshotError.CorruptArchive {
+            msg: "expected full snapshot filename, got incremental snapshot for slot ${filename.slot}"
+        }
+    }
+    if manifest.slot != filename.slot {
+        fail SnapshotError.CorruptArchive {
+            msg: "snapshot manifest slot ${manifest.slot} does not match filename slot ${filename.slot}"
+        }
+    }
+
+    let actual_csum = computed_lthash.checksum()
+    let expected_key = codec.key_from_base58(filename.hash_str) catch {
+        _ => fail SnapshotError.HashMismatch {
+            expected: [0u8; 32],
+            actual: actual_csum,
+        }
+    }
+
+    if manifest.accounts_lthash is .Some(manifest_lt) {
+        if computed_lthash != manifest_lt {
+            fail SnapshotError.HashMismatch {
+                expected: manifest_lt.checksum(),
+                actual: actual_csum,
+            }
+        }
+        let manifest_csum = manifest_lt.checksum()
+        if !std.bytes.eq(manifest_csum, expected_key.bytes) {
+            fail SnapshotError.HashMismatch {
+                expected: expected_key.bytes,
+                actual: manifest_csum,
+            }
+        }
+    }
+
+    if !std.bytes.eq(actual_csum, expected_key.bytes) {
+        fail SnapshotError.HashMismatch {
+            expected: expected_key.bytes,
+            actual: actual_csum,
+        }
+    }
+    if computed_lthash.name() != filename.hash_str {
+        fail SnapshotError.HashMismatch {
+            expected: expected_key.bytes,
+            actual: actual_csum,
+        }
+    }
+}
+
+/// Full-snapshot verifier with `hash.LtHash.in_manifest` fallback when `manifest.accounts_lthash`
+/// was not structurally extracted from a large mainnet manifest.
+pub fn verify_snapshot_hash_with_manifest_bytes(
+    filename: SnapshotFileName,
+    manifest: bank.BankManifest,
+    raw_manifest: [u8],
+    computed_lthash: hash.LtHash,
+) fails { SnapshotError } {
+    verify_snapshot_hash(filename, manifest, computed_lthash)?
+    if manifest.accounts_lthash.is_none() && raw_manifest.len() >= hash.LTHASH_BYTES {
+        let .Some(found_lt) = hash.LtHash.in_manifest(raw_manifest, filename.hash_str) else {
+            let expected_key = codec.key_from_base58(filename.hash_str) catch {
+                _ => codec.Key.zero()
+            }
+            fail SnapshotError.HashMismatch {
+                expected: expected_key.bytes,
+                actual: computed_lthash.checksum(),
+            }
+        }
+        if computed_lthash != found_lt {
+            fail SnapshotError.HashMismatch {
+                expected: found_lt.checksum(),
+                actual: computed_lthash.checksum(),
+            }
+        }
+    }
+}
+
+/// Verifies an incremental snapshot's filename slot and Base58 hash against its embedded
+/// `BankManifest` (`manifest.accounts_lthash` holds the full-bank sum at `filename.slot`).
+pub fn verify_incremental_snapshot_hash(
+    filename: SnapshotFileName,
+    manifest: bank.BankManifest,
+) fails { SnapshotError } {
+    if !filename.is_incremental || filename.base_slot.is_none() {
+        fail SnapshotError.CorruptArchive {
+            msg: "expected incremental snapshot filename for slot ${filename.slot}"
+        }
+    }
+    let base = filename.base_slot ?? 0
+    if manifest.slot != filename.slot {
+        fail SnapshotError.CorruptArchive {
+            msg: "incremental manifest slot ${manifest.slot} does not match filename slot ${filename.slot}"
+        }
+    }
+    if manifest.slot <= base {
+        fail SnapshotError.CorruptArchive {
+            msg: "incremental snapshot slot ${manifest.slot} does not exceed base slot $base"
+        }
+    }
+
+    let expected_key = codec.key_from_base58(filename.hash_str) catch {
+        _ => fail SnapshotError.HashMismatch {
+            expected: [0u8; 32],
+            actual: [0u8; 32],
+        }
+    }
+
+    let .Some(manifest_lt) = manifest.accounts_lthash else {
+        fail SnapshotError.HashMismatch {
+            expected: expected_key.bytes,
+            actual: [0u8; 32],
+        }
+    }
+    let manifest_csum = manifest_lt.checksum()
+    if !std.bytes.eq(manifest_csum, expected_key.bytes) || manifest_lt.name() != filename.hash_str {
+        fail SnapshotError.HashMismatch {
+            expected: expected_key.bytes,
+            actual: manifest_csum,
+        }
+    }
+}

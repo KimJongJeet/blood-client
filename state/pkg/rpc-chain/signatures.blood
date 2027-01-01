@@ -1,0 +1,668 @@
+/// `getSignatureStatuses` and `getSignaturesForAddress` (`docs/rpc.md` Section 3 & `state/src/rpc/signatures.rs`).
+namespace rpc_chain
+
+priv const MOST_SIGS_READ: u64 = 64_000
+
+priv struct OpenUnverified {
+    named: Vec<codec.JsonValue>
+    count: u64
+}
+
+priv fn OpenUnverified.new() -> OpenUnverified {
+    OpenUnverified { named: [], count: 0 }
+}
+
+priv fn OpenUnverified.add(mut o: OpenUnverified, sig: codec.Signature, slot: u64) {
+    o.count += 1
+    if o.named.len() < MAX_SIGNATURES_LIMIT {
+        o.named.push(.Object([
+            ("signature", .Str(codec.sig_to_base58(sig))),
+            ("slot", .Uint(slot)),
+        ]))
+    }
+}
+
+priv fn OpenUnverified.note_fields(o: OpenUnverified) -> Vec<(str, codec.JsonValue)> {
+    let fields: Vec<(str, codec.JsonValue)> = []
+    if o.count > o.named.len() {
+        fields.push(("unverifiedCount", .Uint(o.count)))
+    }
+    if o.count > 0 {
+        let items: Vec<codec.JsonValue> = Vec.with_capacity(o.named.len())
+        for i in 0u64..o.named.len() {
+            items.push(json_clone(o.named[i]))
+        }
+        fields.push(("unverifiedSignatures", .Array(move items)))
+    }
+    fields
+}
+
+priv fn OpenUnverified.refuse_unless(o: OpenUnverified, fine: bool) -> Option<codec.JsonValue> fails { ChainRpcError } {
+    if o.count == 0 {
+        return .None
+    }
+    let fields = o.note_fields()
+    if fine {
+        return .Some(.Object(move fields))
+    }
+    fail ChainRpcError {
+        code: ERR_MIN_CONTEXT_SLOT,
+        message: "The transaction is in a block, but it is not known yet how it ended. With includeUnverified it is shown without that",
+        data: .Some(.Object(move fields)),
+    }
+}
+
+pub fn confirmation_status_str(slot: u64, finalized: u64) -> str {
+    if slot <= finalized { "finalized" } else { "confirmed" }
+}
+
+// ============================================================================
+// `getSignatureStatuses`
+// ============================================================================
+
+pub fn rpc_get_signature_statuses(
+    params: codec.JsonValue,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let .Some(list_val) = params.at_view(0) else {
+        fail ChainRpcError.params("Expected an array of up to ${MAX_STATUSES} signatures")
+    }
+    let sigs: Vec<codec.Signature> = match list_val {
+        .Array(items) => {
+            if items.len() > MAX_STATUSES {
+                fail ChainRpcError.params("Expected an array of up to ${MAX_STATUSES} signatures")
+            }
+            let parsed: Vec<codec.Signature> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                let .Some(sig) = signature_param_view(items[i])? else {
+                    fail ChainRpcError.params("Invalid transaction signature")
+                }
+                parsed.push(sig)
+            }
+            parsed
+        },
+        _ => fail ChainRpcError.params("Expected an array of up to ${MAX_STATUSES} signatures"),
+    }
+
+    validate_optional_config_arg(params, 1)?
+    let include: bool = match params.at_view(1) {
+        .Some(cfg) => if cfg is .Object(_) { parse_bool_field_view(cfg, "includeUnverified", false)? } else { false },
+        .None => false,
+    }
+    let search_history: bool = match params.at_view(1) {
+        .Some(cfg) => if cfg is .Object(_) { parse_bool_field_view(cfg, "searchTransactionHistory", false)? } else { false },
+        .None => false,
+    }
+
+    let finalized = chain_slot_for(.Finalized, hist, exact, bank_state, ctx)
+    let settled = hist.settled_slot()
+    let tip = resolve_tip_slot(hist, exact, bank_state)
+
+    let open = OpenUnverified.new()
+    let statuses: Vec<codec.JsonValue> = Vec.with_capacity(sigs.len())
+    let may_change = false
+
+    for i in 0u64..sigs.len() {
+        let sig = sigs[i]
+        let tx_opt = try { hist.find_tx_slot_and_rank(sig, search_history)? } catch {
+            e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+        }
+        let .Some((tx_slot, bh, tx_rank)) = tx_opt else {
+            statuses.push(.Null)
+            may_change = may_change || !include
+            continue
+        }
+        let res_state = hist.get_tx_result(tx_slot, bh, tx_rank)
+        let (exec_verified, err_opt): (bool, Option<str>) = match res_state {
+            .Unknown => (false, .None),
+            .Ok => (true, .None),
+            .Err { err_json } => (true, .Some(err_json)),
+        }
+
+        // Before 2-peer confirmation, report engine's first word as `processed`;
+        // otherwise if still within `settled` window return `null` so client keeps waiting.
+        if !exec_verified && !include {
+            may_change = true
+            if lookup_first_word_status(ctx, tx_slot, bh, tx_rank) is .Some(proc_status) {
+                statuses.push(move proc_status)
+                continue
+            }
+            if tx_slot > settled {
+                statuses.push(.Null)
+                continue
+            }
+        }
+
+        if !exec_verified {
+            open.add(sig, tx_slot)
+        }
+
+        let confirmations: codec.JsonValue = if tx_slot <= finalized {
+            .Null
+        } else {
+            .Uint(count_canonical_blocks_above(hist, tx_slot, MAX_CONFIRMATIONS))
+        }
+
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("slot", .Uint(tx_slot)),
+            ("confirmations", move confirmations),
+            ("confirmationStatus", .Str(confirmation_status_str(tx_slot, finalized))),
+        ]
+        if exec_verified {
+            let err_val = err_option_to_json(err_opt)
+            let status_val: codec.JsonValue = if err_val is .Null {
+                .Object([("Ok", .Null)])
+            } else {
+                .Object([("Err", json_clone(err_val))])
+            }
+            fields.push(("status", move status_val))
+            fields.push(("err", move err_val))
+        } else {
+            fields.push(("execVerified", .Bool(false)))
+        }
+        statuses.push(.Object(move fields))
+    }
+
+    let _ = open.refuse_unless(include)?
+
+    // `context.slot` = `settled_slot` while ANY entry is `null` or only `processed` so clients
+    // Never treat a pending transaction as expired before 2-peer results arrive.
+    let ctx_slot = if may_change { settled } else { tip }
+    rpc_context_value_move(ctx_slot, .Array(move statuses))
+}
+
+/// Parses and validates `getSignatureStatuses` parameters completely off `hist_lock`.
+pub fn parse_get_signature_statuses_params(
+    params: codec.JsonValue,
+) -> (Vec<codec.Signature>, bool, bool) fails { ChainRpcError } {
+    let .Some(list_val) = params.at_view(0) else {
+        fail ChainRpcError.params("Expected an array of up to ${MAX_STATUSES} signatures")
+    }
+    let sigs: Vec<codec.Signature> = match list_val {
+        .Array(items) => {
+            if items.len() > MAX_STATUSES {
+                fail ChainRpcError.params("Expected an array of up to ${MAX_STATUSES} signatures")
+            }
+            let parsed: Vec<codec.Signature> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                let .Some(sig) = signature_param_view(items[i])? else {
+                    fail ChainRpcError.params("Invalid transaction signature")
+                }
+                parsed.push(sig)
+            }
+            parsed
+        },
+        _ => fail ChainRpcError.params("Expected an array of up to ${MAX_STATUSES} signatures"),
+    }
+
+    validate_optional_config_arg(params, 1)?
+    let include: bool = match params.at_view(1) {
+        .Some(cfg) => if cfg is .Object(_) { parse_bool_field_view(cfg, "includeUnverified", false)? } else { false },
+        .None => false,
+    }
+    let search_history: bool = match params.at_view(1) {
+        .Some(cfg) => if cfg is .Object(_) { parse_bool_field_view(cfg, "searchTransactionHistory", false)? } else { false },
+        .None => false,
+    }
+    (move sigs, include, search_history)
+}
+
+/// Finishes `getSignatureStatuses` in pure RAM (`< 10 us`, ZERO disk I/O!) from pre-resolved
+/// `(slot, blockhash, rank)` tuples obtained off `hist_lock`.
+pub fn finish_get_signature_statuses_ram(
+    sigs: [codec.Signature],
+    resolved: [Option<(u64, codec.Key, u32)>],
+    include: bool,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let finalized = chain_slot_for(.Finalized, hist, exact, bank_state, ctx)
+    let settled = hist.settled_slot()
+    let tip = resolve_tip_slot(hist, exact, bank_state)
+
+    let open = OpenUnverified.new()
+    let statuses: Vec<codec.JsonValue> = Vec.with_capacity(sigs.len())
+    let may_change = false
+
+    for i in 0u64..sigs.len() {
+        let sig = sigs[i]
+        let tx_opt: Option<(u64, codec.Key, u32)> = if i < resolved.len() { resolved[i] } else { .None }
+        let .Some((tx_slot, bh, tx_rank)) = tx_opt else {
+            statuses.push(.Null)
+            may_change = may_change || !include
+            continue
+        }
+        let res_state = hist.get_tx_result(tx_slot, bh, tx_rank)
+        let (exec_verified, err_opt): (bool, Option<str>) = match res_state {
+            .Unknown => (false, .None),
+            .Ok => (true, .None),
+            .Err { err_json } => (true, .Some(err_json)),
+        }
+
+        if !exec_verified && !include {
+            may_change = true
+            if lookup_first_word_status(ctx, tx_slot, bh, tx_rank) is .Some(proc_status) {
+                statuses.push(move proc_status)
+                continue
+            }
+            if tx_slot > settled {
+                statuses.push(.Null)
+                continue
+            }
+        }
+        if !exec_verified {
+            open.add(sig, tx_slot)
+        }
+        let confirmations: codec.JsonValue = if tx_slot <= finalized {
+            .Null
+        } else {
+            .Uint(count_canonical_blocks_above(hist, tx_slot, MAX_CONFIRMATIONS))
+        }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("slot", .Uint(tx_slot)),
+            ("confirmations", move confirmations),
+            ("confirmationStatus", .Str(confirmation_status_str(tx_slot, finalized))),
+        ]
+        if exec_verified {
+            let err_val = err_option_to_json(err_opt)
+            let status_val: codec.JsonValue = if err_val is .Null {
+                .Object([("Ok", .Null)])
+            } else {
+                .Object([("Err", json_clone(err_val))])
+            }
+            fields.push(("status", move status_val))
+            fields.push(("err", move err_val))
+        } else {
+            fields.push(("execVerified", .Bool(false)))
+        }
+        statuses.push(.Object(move fields))
+    }
+
+    let _ = open.refuse_unless(include)?
+    let ctx_slot = if may_change { settled } else { tip }
+    rpc_context_value_move(ctx_slot, .Array(move statuses))
+}
+
+/// Finds the lowest-rank stored transaction in the earliest canonical non-empty block strictly
+/// above `after_slot` so `HistoryStore` skips all transactions above `after_slot` before applying
+/// its page limit (preventing hot-account truncation when `at.slot < tip_slot`).
+priv fn find_cap_before_above(
+    mut hist: history.HistoryStore,
+    after_slot: u64,
+) -> Option<codec.Signature> needs { std.sys.Fs } {
+    let tip = hist.tip_slot()
+    if tip == 0 || after_slot >= tip {
+        return .None
+    }
+    let probe = after_slot
+    let checked_blocks: u64 = 0
+    while probe < tip && checked_blocks < 256 {
+        let .Some(next_slot) = find_canonical_slot_above(hist, probe) else {
+            break
+        }
+        checked_blocks += 1
+        let blk_res = try hist.get_block(next_slot)
+        if blk_res is .Ok(.Some(blk)) {
+            if !blk.txs.is_empty() {
+                let min_idx: u64 = 0
+                let min_rank = blk.txs[0].rank
+                for i in 1u64..blk.txs.len() {
+                    if blk.txs[i].rank < min_rank {
+                        min_rank = blk.txs[i].rank
+                        min_idx = i
+                    }
+                }
+                return .Some(blk.txs[min_idx].signature)
+            }
+        }
+        probe = next_slot
+    }
+    .None
+}
+
+// ============================================================================
+// `getSignaturesForAddress`
+// ============================================================================
+
+pub fn rpc_get_signatures_for_address(
+    params: codec.JsonValue,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> ChainRpcOutcome needs { std.sys.Fs } fails { ChainRpcError } {
+    let .Some(addr_val) = params.at_view(0) else {
+        fail ChainRpcError.params("Invalid Solana address")
+    }
+    let addr = pubkey_param_view(addr_val, "Invalid Solana address")?
+    let include = include_unverified_param(params)?
+
+    let limit: u64 = match params.at_view(1) {
+        .Some(c) => match c.get_field_view("limit") {
+            .None => MAX_SIGNATURES_LIMIT,
+            .Some(.Null) => MAX_SIGNATURES_LIMIT,
+            .Some(lv) => {
+                let .Some(n) = lv.as_u64() else {
+                    fail ChainRpcError.params("limit must be from 1 to 1000")
+                }
+                if n < 1 || n > MAX_SIGNATURES_LIMIT {
+                    fail ChainRpcError.params("limit must be from 1 to 1000")
+                }
+                n
+            },
+        },
+        .None => MAX_SIGNATURES_LIMIT,
+    }
+
+    let before: Option<codec.Signature> = match params.at_view(1) {
+        .Some(c) => match c.get_field_view("before") {
+            .Some(bv) => signature_param_view(bv)?,
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let until: Option<codec.Signature> = match params.at_view(1) {
+        .Some(c) => match c.get_field_view("until") {
+            .Some(uv) => signature_param_view(uv)?,
+            .None => .None,
+        },
+        .None => .None,
+    }
+
+    let at = answer_slot(params, 1, hist, exact, bank_state, ctx)?
+    let finalized = chain_slot_for(.Finalized, hist, exact, bank_state, ctx)
+
+    // Unknown `before` MUST be refused with `-32602`, never an empty page (`docs/rpc.md` Section 3).
+    let before_slot_opt: Option<u64> = .None
+    if before is .Some(bsig) {
+        let found_before = try { hist.find_tx_slot_and_rank(bsig, true)? } catch {
+            e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+        }
+        let .Some((bslot, _, _)) = found_before else {
+            fail ChainRpcError.params("The transaction of before is not recorded here")
+        }
+        before_slot_opt = .Some(bslot)
+    }
+
+    if !include {
+        let settled = hist.settled_slot()
+        if hist.tip_slot() > 0 {
+            at = AnswerSlot {
+                slot: std.num.min(at.slot, settled),
+                finalized: at.finalized,
+                min_context_slot: at.min_context_slot,
+            }
+            at = at.check()?
+        }
+    }
+
+    // Tighten the `HistoryStore` exclusive `before` cursor to `at.slot` when `at.slot < tip_slot`
+    // so transactions strictly above `at.slot` do not consume the `MOST_SIGS_READ` page budget.
+    let eff_before: Option<codec.Signature> = before
+    if hist.tip_slot() > at.slot {
+        let need_cap = match before_slot_opt {
+            .None => true,
+            .Some(bslot) => bslot > at.slot,
+        }
+        if need_cap {
+            if find_cap_before_above(mut hist, at.slot) is .Some(cap_sig) {
+                eff_before = .Some(cap_sig)
+            }
+        }
+    }
+
+    // Fetch rows with doubling window so skipped entries (`slot > at.slot` or unverified) still allow filling a page.
+    let wanted = limit
+    let rows: Vec<history.SignatureEntry> = []
+    let is_through = false
+    while true {
+        let page_res = try hist.signatures_for_address_include_unverified(addr, eff_before, until, wanted)
+        let page = match page_res {
+            .Ok(p) => p,
+            .Err(history.HistoryError.InvalidCursor { msg }) => fail ChainRpcError.params(msg),
+            .Err(history.HistoryError.VolumeGap { missing_from }) => fail block_hole_err(missing_from, missing_from),
+            .Err(e) => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+        }
+        let fetched_len = page.entries.len()
+        let eligible_known: u64 = 0
+        for i in 0u64..fetched_len {
+            let e = page.entries[i]
+            if e.slot <= at.slot && (e.confirmed || include) {
+                eligible_known += 1
+            }
+        }
+        if eligible_known >= limit || fetched_len < wanted || wanted >= MOST_SIGS_READ {
+            is_through = fetched_len < wanted
+            rows = move page.entries
+            break
+        }
+        wanted = std.num.min(wanted * 2, MOST_SIGS_READ)
+    }
+
+    let open = OpenUnverified.new()
+    let list: Vec<codec.JsonValue> = Vec.with_capacity(std.num.min(limit, rows.len()))
+    for i in 0u64..rows.len() {
+        if list.len() >= limit {
+            break
+        }
+        let e = rows[i]
+        if e.slot > at.slot {
+            continue
+        }
+        if !e.confirmed && !include {
+            open.add(e.signature, e.slot)
+            continue
+        }
+
+        let bt_val: codec.JsonValue = match e.block_time {
+            .Some(t) => if t > 0 { .Int(t) } else { .Null },
+            .None => .Null,
+        }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("signature", .Str(codec.sig_to_base58(e.signature))),
+            ("slot", .Uint(e.slot)),
+            ("memo", json_opt_str(e.memo)),
+            ("blockTime", move bt_val),
+            ("confirmationStatus", .Str(confirmation_status_str(e.slot, finalized))),
+        ]
+        if include {
+            fields.push(("execVerified", .Bool(e.confirmed)))
+        }
+        if e.confirmed {
+            fields.push(("err", err_option_to_json(e.err_json)))
+        }
+        list.push(.Object(move fields))
+    }
+
+    let is_whole_page = is_through || list.len() == limit
+    let says_never_used = list.is_empty() && (before is .None)
+    let is_fine = is_whole_page && !says_never_used && (until is .None)
+    let blood_note = open.refuse_unless(is_fine)?
+
+    ChainRpcOutcome {
+        result: .Array(move list),
+        blood: move blood_note,
+    }
+}
+
+/// Prepared off-lock state for `getSignaturesForAddress` (captures `plan` in `< 30 us` under `hist_lock`
+/// with ZERO disk I/O so `.bsli`, `heads.bin`, and `names.bin` reads run 100% off `hist_lock`!).
+pub struct SigsForAddrOfflockPrep {
+    pub plan: history.OfflockAddrScanPlan
+    pub at_slot: u64
+    pub finalized: u64
+    pub limit: u64
+    pub include: bool
+    pub has_before: bool
+    pub has_until: bool
+}
+
+/// Returns `.Some(prep)` for the common zero-disk-under-lock path (`before` and `until` are `.None`
+/// and `at.slot >= hist.tip_slot()`), or `.None` to fall back to `rpc_get_signatures_for_address`.
+pub fn prepare_get_signatures_for_address_offlock(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> Option<SigsForAddrOfflockPrep> fails { ChainRpcError } {
+    let .Some(addr_val) = params.at_view(0) else {
+        fail ChainRpcError.params("Invalid Solana address")
+    }
+    let addr = pubkey_param_view(addr_val, "Invalid Solana address")?
+    let include = include_unverified_param(params)?
+
+    let limit: u64 = match params.at_view(1) {
+        .Some(c) => match c.get_field_view("limit") {
+            .None => MAX_SIGNATURES_LIMIT,
+            .Some(.Null) => MAX_SIGNATURES_LIMIT,
+            .Some(lv) => {
+                let .Some(n) = lv.as_u64() else {
+                    fail ChainRpcError.params("limit must be from 1 to 1000")
+                }
+                if n < 1 || n > MAX_SIGNATURES_LIMIT {
+                    fail ChainRpcError.params("limit must be from 1 to 1000")
+                }
+                n
+            },
+        },
+        .None => MAX_SIGNATURES_LIMIT,
+    }
+
+    let before: Option<codec.Signature> = match params.at_view(1) {
+        .Some(c) => match c.get_field_view("before") {
+            .Some(bv) => signature_param_view(bv)?,
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let until: Option<codec.Signature> = match params.at_view(1) {
+        .Some(c) => match c.get_field_view("until") {
+            .Some(uv) => signature_param_view(uv)?,
+            .None => .None,
+        },
+        .None => .None,
+    }
+
+    // Complex cursors or `commitment: "finalized"` capping fall back to the full synchronous path.
+    if (before is .Some(_)) || (until is .Some(_)) {
+        return .None
+    }
+
+    let at = answer_slot(params, 1, hist, exact, bank_state, ctx)?
+    let finalized = chain_slot_for(.Finalized, hist, exact, bank_state, ctx)
+    if !include {
+        let settled = hist.settled_slot()
+        if hist.tip_slot() > 0 {
+            at = AnswerSlot {
+                slot: std.num.min(at.slot, settled),
+                finalized: at.finalized,
+                min_context_slot: at.min_context_slot,
+            }
+            at = at.check()?
+        }
+    }
+    let cap_before_pos: Option<(u64, u32)> = if hist.tip_slot() > at.slot {
+        .Some((at.slot.saturating_add(1u64), 0u32))
+    } else {
+        .None
+    }
+
+    let plan_res = try hist.prepare_addr_scan_offlock(addr, cap_before_pos, .None, limit, include)
+    let plan = match move plan_res {
+        .Ok(p) => move p,
+        .Err(history.HistoryError.InvalidCursor { msg }) => fail ChainRpcError.params(msg),
+        .Err(history.HistoryError.VolumeGap { missing_from }) => fail block_hole_err(missing_from, missing_from),
+        .Err(e) => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+    }
+
+    .Some(SigsForAddrOfflockPrep {
+        plan: move plan,
+        at_slot: at.slot,
+        finalized,
+        limit,
+        include,
+        has_before: false,
+        has_until: false,
+    })
+}
+
+/// Formats an off-lock `SignaturePage` into the exact `getSignaturesForAddress` JSON response.
+pub fn format_get_signatures_for_address_offlock(
+    prep: SigsForAddrOfflockPrep,
+    page: history.SignaturePage,
+) -> Option<ChainRpcOutcome> fails { ChainRpcError } {
+    let fetched_len = page.entries.len()
+    let eligible_known: u64 = 0
+    for i in 0u64..fetched_len {
+        let e = page.entries[i]
+        if e.slot <= prep.at_slot && (e.confirmed || prep.include) {
+            eligible_known += 1
+        }
+    }
+    if eligible_known < prep.limit && fetched_len >= prep.limit {
+        // Needs larger doubling window (e.g. mixed verified/unverified skip); caller falls back cleanly.
+        return .None
+    }
+    let is_through = fetched_len < prep.limit
+
+    let open = OpenUnverified.new()
+    if !prep.include {
+        for u in 0u64..page.unverified_signatures.len() {
+            let real_slot: u64 = if u < page.unverified_signature_slots.len() {
+                page.unverified_signature_slots[u]
+            } else {
+                prep.at_slot
+            }
+            open.add(page.unverified_signatures[u], real_slot)
+        }
+    }
+    let list: Vec<codec.JsonValue> = Vec.with_capacity(std.num.min(prep.limit, fetched_len))
+    for i in 0u64..fetched_len {
+        if list.len() >= prep.limit {
+            break
+        }
+        let e = page.entries[i]
+        if e.slot > prep.at_slot {
+            continue
+        }
+        if !e.confirmed && !prep.include {
+            open.add(e.signature, e.slot)
+            continue
+        }
+
+        let bt_val: codec.JsonValue = match e.block_time {
+            .Some(t) => if t > 0 { .Int(t) } else { .Null },
+            .None => .Null,
+        }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("signature", .Str(codec.sig_to_base58(e.signature))),
+            ("slot", .Uint(e.slot)),
+            ("memo", json_opt_str(e.memo)),
+            ("blockTime", move bt_val),
+            ("confirmationStatus", .Str(confirmation_status_str(e.slot, prep.finalized))),
+        ]
+        if prep.include {
+            fields.push(("execVerified", .Bool(e.confirmed)))
+        }
+        if e.confirmed {
+            fields.push(("err", err_option_to_json(e.err_json)))
+        }
+        list.push(.Object(move fields))
+    }
+
+    let is_whole_page = is_through || list.len() == prep.limit
+    let says_never_used = list.is_empty() && !prep.has_before
+    let is_fine = is_whole_page && !says_never_used && !prep.has_until
+    let blood_note = open.refuse_unless(is_fine)?
+
+    .Some(ChainRpcOutcome {
+        result: .Array(move list),
+        blood: move blood_note,
+    })
+}

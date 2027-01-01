@@ -1,0 +1,179 @@
+/// (`pkg/snapshot`) audit regression tests:
+/// - A2: `stream_incremental_layer_file_filtered` separates `listed_live_keys` (lamports > 0) and
+///   `listed_closed_keys` (lamports == 0 tombstones) for BOTH newly closed AND fingerprint-skipped
+///   (`LAYER_EXEC_UNCHANGED`) 0-lamport tombstones!
+/// - Real-style compact bank manifest header WITHOUT epoch stakes (opaque mid-fields +
+///   `01 + 2048B AccountsLtHash + 01 + 32B` trailing bytes) matched via archive filename hash.
+namespace snapshot
+
+test "audit A2: stream_incremental_layer_file_filtered separates listed_live_keys and listed_closed_keys including fp-skipped tombstones" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_m7_a2_split")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let base_slot: u64 = 10_000u64
+        let s1: u64 = 10_100u64
+        let s2: u64 = 10_200u64
+
+        let k1 = test_key(0x11u8, 1u8)
+        let k2 = test_key(0x22u8, 2u8)
+        let k3 = test_key(0x33u8, 3u8)
+        let k4 = test_key(0x44u8, 4u8)
+
+        let base_specs: Vec<TestAcctSpec> = [
+            make_test_acct(0x11u8, 1u8, 1_000u64, codec.SYSTEM_PROGRAM_ID, false, b"k1"),
+            make_test_acct(0x22u8, 2u8, 2_000u64, codec.SYSTEM_PROGRAM_ID, false, b"k2"),
+            make_test_acct(0x33u8, 3u8, 3_000u64, codec.SYSTEM_PROGRAM_ID, false, b"k3"),
+        ]
+        let (base_lt, base_cap) = compute_specs_lthash_and_cap(base_specs.view_of())
+        let base_av = std.bytes.Bytes.with_capacity(1024u64)
+        for i in 0u64..base_specs.len() {
+            let a = base_specs[i]
+            base_av.push_bytes(encode_appendvec_record(1u64, a.key, a.lamports, 0u64, a.owner, a.executable, [0u8; 32], a.data.view_of()).view_of())
+        }
+        let base_man = make_manifest_bytes(base_slot, base_cap, .Some(hash.LtHash { limbs: base_lt.limbs }), false)
+        let base_files: Vec<(str, Vec<u8>)> = [("accounts/10000.0", base_av.into_vec())]
+        let base_zst = pack.zstd_compress(build_snapshot_tar(base_slot, base_man.view_of(), .None, base_files.view_of()).view_of(), 1)?
+        let base_path = tmp.join("snapshot-10000.tar.zst")?
+        std.sys.Fs.write(base_path, base_zst)?
+
+        let store = accounts.AccountStore.open(tmp.join("db")?)?
+        let _ = fastload_accounts_only_streaming(base_path, mut store, StreamFastloadConfig {
+            threads: 2u64,
+            tmp_dir: tmp.join("tmp_base")?,
+            max_unpacked_bytes: std.u64.MAX,
+        })?
+
+        // Layer 1 (10000 -> 10100): k1 updated (live), k2 closed (0 lamports tombstone), k3 unchanged (live).
+        let lt1 = hash.LtHash { limbs: base_lt.limbs }
+        lt1.sub_account(k1.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_000u64, false, b"k1")
+        lt1.sub_account(k2.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 2_000u64, false, b"k2")
+        lt1.add_account(k1.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_500u64, false, b"k1-s1")
+
+        let l1_av = std.bytes.Bytes.with_capacity(1024u64)
+        l1_av.push_bytes(encode_appendvec_record(2u64, k1, 1_500u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"k1-s1").view_of())
+        l1_av.push_bytes(encode_appendvec_record(2u64, k2, 0u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+        l1_av.push_bytes(encode_appendvec_record(2u64, k3, 3_000u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"k3").view_of())
+        let man1 = make_manifest_bytes(s1, 1_500u64 + 3_000u64, .Some(hash.LtHash { limbs: lt1.limbs }), false)
+        let l1_zst = pack.zstd_compress(build_snapshot_tar(s1, man1.view_of(), .None, [("accounts/10100.0", l1_av.into_vec())]).view_of(), 1)?
+        let l1_path = tmp.join("inc-10000-10100.tar.zst")?
+        std.sys.Fs.write(l1_path, l1_zst)?
+
+        let r1 = stream_incremental_layer_file_filtered(
+            l1_path,
+            base_slot,
+            store.fingerprint_seed(),
+            store.fingerprint_slot(),
+            move store.fingerprint_entries_clone(),
+            tmp.join("tmp_l1")?,
+        )?
+        assert r1.listed_keys == [k1, k2, k3]
+        assert r1.listed_live_keys == [k1, k3]
+        assert r1.listed_closed_keys == [k2]
+        let _ = store.apply_layer(r1.layer.batch)?
+
+        // Layer 2 (10000 -> 10200):
+        // - k1 unchanged (live, fp-skipped!)
+        // - k2 STILL 0-lamport tombstone (unchanged, fp-skipped via LAYER_EXEC_UNCHANGED!)
+        // - k3 newly closed (0 lamports tombstone)
+        // - k4 newly created (live)
+        let lt2 = hash.LtHash { limbs: lt1.limbs }
+        lt2.sub_account(k3.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 3_000u64, false, b"k3")
+        lt2.add_account(k4.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 4_400u64, false, b"k4-s2")
+
+        let l2_av = std.bytes.Bytes.with_capacity(1024u64)
+        l2_av.push_bytes(encode_appendvec_record(3u64, k1, 1_500u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"k1-s1").view_of())
+        l2_av.push_bytes(encode_appendvec_record(3u64, k2, 0u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+        l2_av.push_bytes(encode_appendvec_record(3u64, k3, 0u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+        l2_av.push_bytes(encode_appendvec_record(3u64, k4, 4_400u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"k4-s2").view_of())
+        let man2 = make_manifest_bytes(s2, 1_500u64 + 4_400u64, .Some(hash.LtHash { limbs: lt2.limbs }), false)
+        let l2_zst = pack.zstd_compress(build_snapshot_tar(s2, man2.view_of(), .None, [("accounts/10200.0", l2_av.into_vec())]).view_of(), 1)?
+        let l2_path = tmp.join("inc-10000-10200.tar.zst")?
+        std.sys.Fs.write(l2_path, l2_zst)?
+
+        let r2 = stream_incremental_layer_file_filtered(
+            l2_path,
+            base_slot,
+            store.fingerprint_seed(),
+            store.fingerprint_slot(),
+            move store.fingerprint_entries_clone(),
+            tmp.join("tmp_l2")?,
+        )?
+        // Both k1 (live) and k2 (0-lamport tombstone) were skipped by fingerprint!
+        assert r2.fp_skips == 2u64
+        assert r2.listed_keys == [k1, k2, k3, k4]
+        // CRITICAL: fp-skipped 0-lamport tombstone `k2` MUST appear in `listed_closed_keys`, NEVER in `listed_live_keys`!
+        assert r2.listed_live_keys == [k1, k4]
+        assert r2.listed_closed_keys == [k2, k3]
+    }
+}
+
+test "compact bank manifest without epoch stakes recovers AccountsLtHash from 01+2048B+01+32B tail matched by archive filename hash" {
+    let slot: u64 = 488_176_362u64
+    let base_slot: u64 = 488_101_329u64
+    let lt = hash.LtHash.identity()
+    let sample_k = test_key(0x5au8, 99u8)
+    lt.add_account(sample_k.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 777_777u64, false, b"compact-header-lthash")
+    let expected_csum: [u8; 32] = lt.checksum()
+    let expected_b58: str = codec.key_to_base58(codec.Key { bytes: expected_csum })
+
+    // Build a real-style compact manifest header WITHOUT epoch stakes:
+    // standard BankFields prefix -> opaque non-stakes body (simulating 2.3 MB mainnet incremental header
+    // without VersionedEpochStakes) -> `01 + 2048B AccountsLtHash + 01 + 32B` tail!
+    let base_m = bank.BankManifest.empty()
+    base_m.slot = slot
+    base_m.parent_slot = slot - 1u64
+    base_m.epoch = 1_130u64
+    base_m.block_height = 460_000_000u64
+    base_m.blockhash = test_key(0x7cu8, 1u8)
+    base_m.capitalization = 500_000_000_000u64
+    base_m.transaction_count = 12_345_678u64
+    base_m.accounts_lthash = .None
+    let prefix = bank.encode_test_manifest(base_m)
+
+    let compact = std.bytes.Bytes.with_capacity(prefix.len() + 8_192u64 + 2_082u64)
+    compact.push_bytes(prefix.view_of())
+    // Opaque Agave bank fields between Inflation and tail (no VersionedEpochStakes map).
+    for i in 0u64..8_192u64 {
+        compact.push_byte(((i * 31u64 + 7u64) & 0xffu64).to_u8())
+    }
+    // Tail layout matching mainnet: `01u8 + 2048B LtHash + 01u8 + 32B` (2,081 bytes before EOF for LtHash).
+    compact.push_byte(1u8)
+    for i in 0u64..1024u64 {
+        compact.push_u16_le(lt.limbs[i])
+    }
+    compact.push_byte(1u8)
+    for i in 0u64..32u64 {
+        compact.push_byte((0xa0u64 + i).to_u8())
+    }
+
+    // 1. Header fields parse cleanly without stakes, while direct tail parse does not reach the LtHash.
+    let parsed = bank.parse_manifest(compact.view_of())?
+    assert parsed.slot == slot
+    assert parsed.epoch == 1_130u64
+    assert parsed.block_height == 460_000_000u64
+    assert parsed.epoch_stakes.is_empty()
+    assert parsed.accounts_lthash is .None
+
+    // 2. Archive filename carries the BLAKE3 checksum of AccountsLtHash; tail scan recovers exact limbs!
+    let archive_name = "incremental-snapshot-${base_slot}-${slot}-${expected_b58}.tar.zst"
+    let .Some(sf) = parse_snapshot_filename(archive_name) else {
+        assert false
+        return
+    }
+    assert sf.is_incremental
+    assert sf.base_slot == .Some(base_slot)
+    assert sf.slot == slot
+    let named = codec.key_from_base58(sf.hash_str)?
+    assert std.bytes.eq(named.bytes, expected_csum)
+
+    let found = bank.find_lthash_in_manifest(compact.view_of(), named.bytes)
+    assert found is .Some(_)
+    if found is .Some(recovered) {
+        assert recovered == lt
+        assert std.bytes.eq(recovered.checksum(), expected_csum)
+    }
+    // Mismatched hash MUST return `.None`!
+    let wrong_hash: [u8; 32] = [0xeeu8; 32]
+    assert bank.find_lthash_in_manifest(compact.view_of(), wrong_hash) is .None
+}

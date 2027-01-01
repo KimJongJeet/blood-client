@@ -1,0 +1,214 @@
+/// Regression test for `49de1b7`:
+/// "nothing is written into the engine for a simulation".
+/// Ported from `state/src/rpc/simulate/tests.rs::nothing_is_written_into_the_engine_for_a_simulation`.
+namespace send
+
+priv fn ns_signed_tx(tag: u8) -> Vec<u8> {
+    let kp = hash.ed25519_from_seed([tag; 32])
+    let dest = codec.Key { bytes: [0x33u8; 32] }
+    let bh = codec.Key { bytes: [0xabu8; 32] }
+    let ix_data: Vec<u8> = [2u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    build_signed_legacy_tx(
+        [kp],
+        [dest, codec.SYSTEM_PROGRAM_ID],
+        0u8,
+        1u8,
+        bh,
+        [(2u8, [0u8, 1u8], move ix_data)],
+    )
+}
+
+priv linear struct M7NoSeedServerArg {
+    server: http.HttpServer
+    asked_paths: std.sync.Shared<std.sync.Mutex<Vec<str>>>
+    missing_keys: std.sync.Shared<std.sync.Mutex<Vec<str>>>
+    doubted_b58: str
+    slot: u64
+}
+
+priv fn no_seed_server_entry(move arg: M7NoSeedServerArg) -> u64 needs { std.sys.Net } {
+    let M7NoSeedServerArg { server, asked_paths, missing_keys, doubted_b58, slot } = move arg
+    defer http.HttpServer.close(move server)
+    defer std.sync.Shared.release_mutex(move asked_paths)
+    defer std.sync.Shared.release_mutex(move missing_keys)
+
+    let served: u64 = 0u64
+    for _ in 0u64..16u64 {
+        let stop = false
+        let res = try server.serve_once_net({ req =>
+            if req.path == "/__stop" {
+                stop = true
+                return http.HttpResponse.json(200u16, b"{\"ok\":true}".to_vec())
+            }
+            asked_paths.with_mutex { mut v => v.push(req.path.clone()) }
+            let miss_arr: Vec<codec.JsonValue> = missing_keys.with_mutex { m =>
+                let out: Vec<codec.JsonValue> = []
+                for s in m {
+                    out.push(codec.JsonValue.Str(s.clone()))
+                }
+                out
+            }
+            let ran_one = codec.JsonValue.Object([
+                ("err", codec.JsonValue.Null),
+                ("logs", codec.JsonValue.Array([])),
+                ("unitsConsumed", codec.JsonValue.Uint(150u64)),
+            ])
+            let said = codec.JsonValue.Object([
+                ("slot", codec.JsonValue.Uint(slot)),
+                ("sure", codec.JsonValue.Bool(false)),
+                ("doubt", codec.JsonValue.Bool(false)),
+                ("err", codec.JsonValue.Null),
+                ("logs", codec.JsonValue.Array([])),
+                ("unitsConsumed", codec.JsonValue.Uint(150u64)),
+                ("results", codec.JsonValue.Array([move ran_one])),
+                ("missing", codec.JsonValue.Array(move miss_arr)),
+                ("stale", codec.JsonValue.Array([codec.JsonValue.Str(doubted_b58.clone())])),
+            ])
+            let body_s = codec.json_to_str(said)
+            let body_b: [u8] = body_s
+            http.HttpResponse.json(200u16, body_b.to_vec())
+        })
+        if res.is_err() || stop {
+            break
+        }
+        served += 1u64
+    }
+    served
+}
+
+/// Exact port of `49de1b7:state/src/rpc/simulate/tests.rs::nothing_is_written_into_the_engine_for_a_simulation`:
+/// Even when the engine reports `stale` or `missing` accounts that ARE known locally in the DB,
+/// neither `simulateTransaction` nor `simulateBundle` ever POSTs to `/market/rpc/seed` or writes
+/// anything into the engine.
+test "m7_49de1b7: nothing_is_written_into_the_engine_for_a_simulation" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let slot: u64 = 420_000_100u64
+        let lacked = codec.Key { bytes: [0xc1u8; 32] }
+        let doubted = codec.Key { bytes: [0xc2u8; 32] }
+        let lacked_b58 = codec.key_to_base58(lacked)
+        let doubted_b58 = codec.key_to_base58(doubted)
+
+        let tmp = std.r#test.TempDir.with_prefix("no_seed_49de1b7-")?
+        defer tmp.close_quiet()
+        let store = accounts.AccountStore.open(tmp.path())?
+        let row_acct = codec.StoredAccount {
+            lamports: 5_000_000u64,
+            owner: codec.SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: std.u64.MAX,
+            data: [],
+        }
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 0u64,
+            slot: slot - 7u64,
+            changes: [
+                accounts.AccountChange { key: lacked, account: .Some(codec.StoredAccount { lamports: row_acct.lamports, owner: row_acct.owner, executable: false, rent_epoch: std.u64.MAX, data: [] }) },
+                accounts.AccountChange { key: doubted, account: .Some(codec.StoredAccount { lamports: row_acct.lamports, owner: row_acct.owner, executable: false, rent_epoch: std.u64.MAX, data: [] }) },
+            ],
+            expected_lthash: .None,
+        })?
+        let exact = tap.ExactState.new(slot - 7u64, slot - 7u64)
+        exact.seed_full_accounts([lacked, doubted])
+
+        let server = http.HttpServer.bind_tcp("127.0.0.1", 0u16, http.DEFAULT_MAX_BODY_BYTES)?
+        let port = server.port
+        let asked_paths = std.sync.Shared.new_mutex(Vec.new<str>())
+        let missing_keys = std.sync.Shared.new_mutex(Vec.new<str>())
+
+        let t_srv = match std.sys.Thread.spawn(
+            M7NoSeedServerArg {
+                server: move server,
+                asked_paths: asked_paths.share(),
+                missing_keys: missing_keys.share(),
+                doubted_b58: doubted_b58.clone(),
+                slot,
+            },
+            std.sys.Thread.Options { name: .Some("m7-no-seed-srv"), stack_bytes: .None },
+            no_seed_server_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let M7NoSeedServerArg { server: s2, asked_paths: a2, missing_keys: m2, .. } = move ret
+                http.HttpServer.close(move s2)
+                std.sync.Shared.release_mutex(move a2)
+                std.sync.Shared.release_mutex(move m2)
+                assert false
+                return
+            },
+        }
+        defer {
+            let _ = try http.http_client_post("127.0.0.1", port, "/__stop", b"", [])
+            let _ = std.sys.Thread.join(move t_srv)
+            std.sync.Shared.release_mutex(move asked_paths)
+            std.sync.Shared.release_mutex(move missing_keys)
+        }
+
+        let cfg = SendConfig {
+            node_url: "http://127.0.0.1:${port}",
+            send_key: "",
+            jito_uuid: "",
+            svm_bin: "",
+        }
+        let wire_b64 = codec.base64_encode(ns_signed_tx(0x01u8).view_of())
+
+        // 1. simulateTransaction:
+        //    - stale only (missing=[]) -> engine's word stands (unitsConsumed=150), ZERO /market/rpc/seed
+        //    - missing=[lacked]        -> ERR_SERVER_ERROR (-32000), ZERO /market/rpc/seed
+        missing_keys.with_mutex { mut m => m.clear() }
+        let sim_params = codec.JsonValue.Array([codec.JsonValue.Str(wire_b64.clone())])
+        let sim_ok = simulate_transaction(sim_params, cfg, store, exact, .None)?
+        let .Some(sv) = sim_ok.result.get_field_view("value") else { assert false; return }
+        let .Some(su) = sv.get_field_view("unitsConsumed") else { assert false; return }
+        assert su.as_u64() == .Some(150u64)
+
+        missing_keys.with_mutex { mut m => m.push(lacked_b58.clone()) }
+        let sim_err_res = try simulate_transaction(
+            codec.JsonValue.Array([codec.JsonValue.Str(wire_b64.clone())]),
+            cfg,
+            store,
+            exact,
+            .None,
+        )
+        assert sim_err_res is .Err(SendError { code: ERR_SERVER_ERROR, .. })
+        let paths_tx = asked_paths.with_mutex { mut v =>
+            let out: Vec<str> = []
+            for p in v { out.push(p.clone()) }
+            v.clear()
+            out
+        }
+        assert paths_tx == ["/market/rpc/simulate", "/market/rpc/simulate"]
+
+        // 2. simulateBundle:
+        //    - stale only (missing=[]) -> engine's word stands (transactionResults[0].unitsConsumed=150)
+        //    - missing=[lacked]        -> ERR_SERVER_ERROR (-32000), ZERO /market/rpc/seed
+        missing_keys.with_mutex { mut m => m.clear() }
+        let bundle_params = codec.JsonValue.Array([
+            codec.JsonValue.Array([codec.JsonValue.Str(wire_b64.clone())]),
+        ])
+        let bun_ok = simulate_bundle(bundle_params, cfg, store, exact, .None)?
+        let .Some(bv) = bun_ok.result.get_field_view("value") else { assert false; return }
+        let .Some(btr) = bv.get_field_view("transactionResults") else { assert false; return }
+        let .Some(b0) = btr.at_view(0u64) else { assert false; return }
+        let .Some(bu) = b0.get_field_view("unitsConsumed") else { assert false; return }
+        assert bu.as_u64() == .Some(150u64)
+
+        missing_keys.with_mutex { mut m => m.push(lacked_b58.clone()) }
+        let bun_err_res = try simulate_bundle(
+            codec.JsonValue.Array([
+                codec.JsonValue.Array([codec.JsonValue.Str(wire_b64.clone())]),
+            ]),
+            cfg,
+            store,
+            exact,
+            .None,
+        )
+        assert bun_err_res is .Err(SendError { code: ERR_SERVER_ERROR, .. })
+        let paths_bun = asked_paths.with_mutex { mut v =>
+            let out: Vec<str> = []
+            for p in v { out.push(p.clone()) }
+            v.clear()
+            out
+        }
+        assert paths_bun == ["/market/rpc/simulate-bundle", "/market/rpc/simulate-bundle"]
+    }
+}

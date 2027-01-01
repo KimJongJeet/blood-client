@@ -1,0 +1,1598 @@
+/// Native Amsterdam-first Jito Block Engine relay, verified mainnet tip accounts,
+/// proximity-ordered region failover with per-region cooldown recovery, tip floor oracle,
+/// bundle tracker, and REST + `/api/v1/{bundles,transactions}` JSON handlers.
+namespace send
+
+/// Official live Solana mainnet Jito tip accounts (verified against live Jito Block Engines).
+pub const JITO_TIP_ACCOUNTS: [str; 8] = [
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+    "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+    "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+    "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+    "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+    "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+    "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+]
+
+priv const JITO_B58_ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+priv fn const_jito_key(text: str) -> codec.Key {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit: u64 = 0
+        for k in 0..58 {
+            if JITO_B58_ALPHABET.byte(k) == c {
+                digit = k
+                break
+            }
+        }
+        for k in 0..32 {
+            let at = 31 - k
+            let sum = out[at].to_u64() * 58 + digit
+            out[at] = (sum & 0xff).to_u8()
+            digit = sum >> 8
+        }
+    }
+    codec.Key { bytes: out }
+}
+
+/// Official Jito/BAM tip accounts decoded to raw 32-byte `codec.Key`s for O(1) on-chain matching.
+pub const JITO_TIP_PUBKEYS: [codec.Key; 8] = [
+    const_jito_key("96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5"),
+    const_jito_key("HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe"),
+    const_jito_key("Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY"),
+    const_jito_key("ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49"),
+    const_jito_key("DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh"),
+    const_jito_key("ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt"),
+    const_jito_key("DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL"),
+    const_jito_key("3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT"),
+]
+
+/// Returns `true` if `key` is one of the 8 official Jito mainnet tip accounts.
+pub fn is_jito_tip_account(key: codec.Key) -> bool {
+    for tip in JITO_TIP_PUBKEYS {
+        if tip == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Jito mainnet Block Engine endpoints ordered strictly by proximity from Amsterdam:
+/// Amsterdam (~3.40 ms) -> London (~8.93 ms) -> Frankfurt (~9.12 ms) -> New York (~80 ms) -> Tokyo (~240 ms).
+pub const JITO_REGIONS: [str; 5] = [
+    "https://amsterdam.mainnet.block-engine.jito.wtf",
+    "https://london.mainnet.block-engine.jito.wtf",
+    "https://frankfurt.mainnet.block-engine.jito.wtf",
+    "https://ny.mainnet.block-engine.jito.wtf",
+    "https://tokyo.mainnet.block-engine.jito.wtf",
+]
+
+/// Jito BAM Direct Bundle Ingest (DBI) endpoints ordered strictly by proximity from Amsterdam.
+pub const JITO_BAM_REGIONS: [str; 5] = [
+    "https://amsterdam.mainnet.bam.jito.wtf",
+    "https://london.mainnet.bam.jito.wtf",
+    "https://frankfurt.mainnet.bam.jito.wtf",
+    "https://ny.mainnet.bam.jito.wtf",
+    "https://tokyo.mainnet.bam.jito.wtf",
+]
+
+pub const JITO_AUTH_HEADER: str = "x-jito-auth"
+pub const JITO_BUNDLE_ID_HEADER: str = "x-bundle-id"
+pub const JITO_RATE_LIMIT_RPC_CODE: i64 = -32097
+pub const JITO_BUNDLES_PATH: str = "/api/v1/bundles"
+pub const JITO_TRANSACTIONS_PATH: str = "/api/v1/transactions"
+pub const JITO_TRANSACTIONS_BUNDLE_ONLY_PATH: str = "/api/v1/transactions?bundleOnly=true"
+
+pub const DEFAULT_JITO_RATE_LIMIT_COOLDOWN_MS: u64 = 20_000
+pub const DEFAULT_JITO_ERROR_COOLDOWN_MS: u64 = 10_000
+pub const MAX_JITO_RETRY_AFTER_MS: u64 = 30_000
+pub const DEFAULT_JITO_WRITE_TIMEOUT_MS: u64 = 1_800
+pub const DEFAULT_JITO_REQUEST_TIMEOUT_MS: u64 = 10_000
+pub const MAX_TRACKED_BUNDLES: u64 = 2_048
+
+/// Selects the proximity-matched Jito BAM Direct Bundle Ingest URL from a region hint.
+pub fn select_bam_region(hint: Option<str>) -> str {
+    let .Some(h) = hint else { return JITO_BAM_REGIONS[0] }
+    let lower = to_ascii_lower(h)
+    if contains_ascii_ci(lower, "london") || contains_ascii_ci(lower, "lon") {
+        return JITO_BAM_REGIONS[1]
+    }
+    if contains_ascii_ci(lower, "frankfurt") || contains_ascii_ci(lower, "fra") {
+        return JITO_BAM_REGIONS[2]
+    }
+    if contains_ascii_ci(lower, "ny") || contains_ascii_ci(lower, "new") || contains_ascii_ci(lower, "us") {
+        return JITO_BAM_REGIONS[3]
+    }
+    if contains_ascii_ci(lower, "tokyo") || contains_ascii_ci(lower, "tyo") || contains_ascii_ci(lower, "sin") {
+        return JITO_BAM_REGIONS[4]
+    }
+    JITO_BAM_REGIONS[0]
+}
+
+// ---------------------------------------------------------------------------
+// Jito Relay Configuration, Telemetry & Error Types
+// ---------------------------------------------------------------------------
+
+pub struct JitoConfig {
+    pub regions: Vec<str>
+    pub uuid: Option<str>
+    pub request_timeout_ms: u64
+    pub write_timeout_ms: u64
+    pub rate_limit_cooldown_ms: u64
+    pub error_cooldown_ms: u64
+    pub bam_enabled: bool = true
+}
+
+pub fn JitoConfig.default() -> JitoConfig {
+    let regs: Vec<str> = Vec.with_capacity(5)
+    for r in JITO_REGIONS {
+        regs.push(r.clone())
+    }
+    JitoConfig {
+        regions: move regs,
+        uuid: .None,
+        request_timeout_ms: DEFAULT_JITO_REQUEST_TIMEOUT_MS,
+        write_timeout_ms: DEFAULT_JITO_WRITE_TIMEOUT_MS,
+        rate_limit_cooldown_ms: DEFAULT_JITO_RATE_LIMIT_COOLDOWN_MS,
+        error_cooldown_ms: DEFAULT_JITO_ERROR_COOLDOWN_MS,
+        bam_enabled: true,
+    }
+}
+
+pub fn JitoConfig.with_regions(move regions: Vec<str>, uuid: Option<str>) -> JitoConfig {
+    let owned_uuid: Option<str> = match uuid {
+        .Some(u) => .Some(u.clone()),
+        .None => .None,
+    }
+    JitoConfig {
+        regions: move regions,
+        uuid: move owned_uuid,
+        request_timeout_ms: DEFAULT_JITO_REQUEST_TIMEOUT_MS,
+        write_timeout_ms: DEFAULT_JITO_WRITE_TIMEOUT_MS,
+        rate_limit_cooldown_ms: DEFAULT_JITO_RATE_LIMIT_COOLDOWN_MS,
+        error_cooldown_ms: DEFAULT_JITO_ERROR_COOLDOWN_MS,
+        bam_enabled: true,
+    }
+}
+
+pub struct JitoRpcError {
+    pub code: i64
+    pub message: str
+    pub data: Option<codec.JsonValue>
+}
+
+pub struct JitoCallResult {
+    pub result: codec.JsonValue
+    pub region_url: str
+    pub attempts: u64
+    pub bundle_id: Option<str>
+}
+
+pub struct JitoRegionSlot {
+    pub base_url: str
+    pub cooldown_until_ms: u64
+    pub last_failed_ms: u64
+    pub requests_ok: u64
+    pub requests_err: u64
+    pub rate_limits: u64
+}
+
+pub struct JitoRegionStatus {
+    pub url: str
+    pub healthy: bool
+    pub cooldown_remaining_ms: u64
+    pub requests_ok: u64
+    pub requests_err: u64
+    pub rate_limits: u64
+}
+
+pub struct JitoRelayStatus {
+    pub auth_configured: bool
+    pub bam_enabled: bool
+    pub healthy_regions: u64
+    pub total_regions: u64
+    pub tip_accounts: Vec<str>
+    pub regions: Vec<JitoRegionStatus>
+}
+
+/// Multi-region Amsterdam-first Jito Block Engine relay with proximity pinning,
+/// per-region cooldown tracking on 429/-32097/5xx/transport failure, least-recently-failed
+/// fallback, automatic cooldown recovery, round-robin tip rotation, and optional `x-jito-auth`.
+pub struct JitoRelay {
+    pub regions: Vec<JitoRegionSlot>
+    pub uuid: Option<str>
+    pub next_tip_idx: u64
+    pub next_rpc_id: u64
+    pub request_timeout_ms: u64
+    pub write_timeout_ms: u64
+    pub rate_limit_cooldown_ms: u64
+    pub error_cooldown_ms: u64
+    pub last_rate_limit_until_ms: u64
+    pub bam_enabled: bool
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let t = s.trim()
+    let raw: [u8] = t
+    let end = raw.len()
+    while end > 0 && raw[end - 1] == '/' {
+        end -= 1
+    }
+    try { std.bytes.to_str(raw[0..end])? } catch { _ => "" }
+}
+
+priv fn has_header_ctl(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b == '\r' || b == '\n' || b == '\0' { return true }
+    }
+    false
+}
+
+/// The relay for one request. It asks the network while nobody waits for it, and what it finds out about the regions goes back with `learn`.
+pub fn JitoRelay.for_one_request(mut r: JitoRelay) -> JitoRelay {
+    let regions: Vec<JitoRegionSlot> = Vec.with_capacity(r.regions.len())
+    for s in r.regions {
+        regions.push(JitoRegionSlot {
+            base_url: s.base_url.clone(),
+            cooldown_until_ms: s.cooldown_until_ms,
+            last_failed_ms: s.last_failed_ms,
+            requests_ok: 0,
+            requests_err: 0,
+            rate_limits: 0,
+        })
+    }
+    let one = JitoRelay {
+        regions: move regions,
+        uuid: match r.uuid { .Some(u) => .Some(u.clone()), .None => .None },
+        next_tip_idx: r.next_tip_idx,
+        next_rpc_id: r.next_rpc_id,
+        request_timeout_ms: r.request_timeout_ms,
+        write_timeout_ms: r.write_timeout_ms,
+        rate_limit_cooldown_ms: r.rate_limit_cooldown_ms,
+        error_cooldown_ms: r.error_cooldown_ms,
+        last_rate_limit_until_ms: r.last_rate_limit_until_ms,
+        bam_enabled: r.bam_enabled,
+    }
+    // The next request gets other numbers, whatever this one does with its own.
+    r.next_tip_idx = r.next_tip_idx.wrapping_add(1)
+    r.next_rpc_id = r.next_rpc_id.wrapping_add(16)
+    move one
+}
+
+/// What a request has found out about the regions.
+pub fn JitoRelay.learn(mut r: JitoRelay, one: JitoRelay) {
+    for i in 0..std.num.min(r.regions.len(), one.regions.len()) {
+        r.regions[i].cooldown_until_ms = std.num.max(r.regions[i].cooldown_until_ms, one.regions[i].cooldown_until_ms)
+        r.regions[i].last_failed_ms = std.num.max(r.regions[i].last_failed_ms, one.regions[i].last_failed_ms)
+        r.regions[i].requests_ok += one.regions[i].requests_ok
+        r.regions[i].requests_err += one.regions[i].requests_err
+        r.regions[i].rate_limits += one.regions[i].rate_limits
+    }
+    r.last_rate_limit_until_ms = std.num.max(r.last_rate_limit_until_ms, one.last_rate_limit_until_ms)
+}
+
+/// Constructs a `JitoRelay` from `cfg`, validating and deduplicating region URLs in proximity order.
+pub fn JitoRelay.new(cfg: JitoConfig) -> JitoRelay fails { SendError } {
+    let slots: Vec<JitoRegionSlot> = []
+    for raw_url in cfg.regions {
+        let trimmed = trim_trailing_slashes(raw_url)
+        if trimmed.is_empty() {
+            continue
+        }
+        // Validate URL syntax cleanly.
+        let _ = parse_http_url(trimmed)?
+        let dup = false
+        for existing in slots {
+            if existing.base_url == trimmed {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            slots.push(JitoRegionSlot {
+                base_url: move trimmed,
+                cooldown_until_ms: 0,
+                last_failed_ms: 0,
+                requests_ok: 0,
+                requests_err: 0,
+                rate_limits: 0,
+            })
+        }
+    }
+    if slots.is_empty() {
+        fail SendError {
+            code: ERR_INVALID_PARAMS,
+            message: "JitoRelay requires at least one valid Block Engine region URL",
+            data: .None,
+        }
+    }
+    let clean_uuid: Option<str> = match cfg.uuid {
+        .Some(u) => {
+            let tu = u.trim().clone()
+            if tu.is_empty() {
+                .None
+            } else {
+                if has_header_ctl(tu) {
+                    fail SendError {
+                        code: ERR_INVALID_PARAMS,
+                        message: "JITO_UUID contains invalid HTTP header characters",
+                        data: .None,
+                    }
+                }
+                .Some(move tu)
+            }
+        },
+        .None => .None,
+    }
+    let wt = std.num.min(cfg.write_timeout_ms, cfg.request_timeout_ms)
+    JitoRelay {
+        regions: move slots,
+        uuid: move clean_uuid,
+        next_tip_idx: 0,
+        next_rpc_id: 1,
+        request_timeout_ms: cfg.request_timeout_ms,
+        write_timeout_ms: wt,
+        rate_limit_cooldown_ms: cfg.rate_limit_cooldown_ms,
+        error_cooldown_ms: cfg.error_cooldown_ms,
+        last_rate_limit_until_ms: 0,
+        bam_enabled: cfg.bam_enabled,
+    }
+}
+
+pub fn JitoRelay.default() -> JitoRelay {
+    let cfg = JitoConfig.default()
+    match try JitoRelay.new(cfg) {
+        .Ok(r) => r,
+        .Err(_) => JitoRelay {
+            regions: [],
+            uuid: .None,
+            next_tip_idx: 0,
+            next_rpc_id: 1,
+            request_timeout_ms: DEFAULT_JITO_REQUEST_TIMEOUT_MS,
+            write_timeout_ms: DEFAULT_JITO_WRITE_TIMEOUT_MS,
+            rate_limit_cooldown_ms: DEFAULT_JITO_RATE_LIMIT_COOLDOWN_MS,
+            error_cooldown_ms: DEFAULT_JITO_ERROR_COOLDOWN_MS,
+            last_rate_limit_until_ms: 0,
+            bam_enabled: true,
+        },
+    }
+}
+
+pub fn JitoRelay.from_send_config(scfg: SendConfig) -> JitoRelay {
+    let cfg = JitoConfig.default()
+    let u = scfg.jito_uuid.trim().clone()
+    if !u.is_empty() {
+        cfg.uuid = .Some(move u)
+    }
+    match try JitoRelay.new(cfg) {
+        .Ok(r) => r,
+        .Err(_) => JitoRelay.default(),
+    }
+}
+
+/// Returns all 8 official mainnet Jito tip accounts.
+pub fn JitoRelay.tip_accounts(_r: JitoRelay) -> [str; 8] {
+    JITO_TIP_ACCOUNTS
+}
+
+/// Round-robin rotation across all 8 official mainnet Jito tip accounts.
+pub fn JitoRelay.next_tip_account(mut r: JitoRelay) -> str {
+    let idx = r.next_tip_idx % 8
+    r.next_tip_idx = r.next_tip_idx.wrapping_add(1)
+    JITO_TIP_ACCOUNTS[idx]
+}
+
+pub fn JitoRelay.has_auth(r: JitoRelay) -> bool {
+    r.uuid is .Some(_)
+}
+
+pub fn JitoRelay.region_count(r: JitoRelay) -> u64 {
+    r.regions.len()
+}
+
+priv fn norm_now_ms(now_ms: u64) -> u64 {
+    if now_ms == 0 { 1u64 } else { now_ms }
+}
+
+pub fn JitoRelay.healthy_region_count(r: JitoRelay, now_ms: u64) -> u64 {
+    let now = norm_now_ms(now_ms)
+    let count: u64 = 0
+    for slot in r.regions {
+        if slot.cooldown_until_ms <= now {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn JitoRelay.region_cooldown_remaining_ms(r: JitoRelay, index: u64, now_ms: u64) -> u64 {
+    if index >= r.regions.len() { return 0 }
+    let now = norm_now_ms(now_ms)
+    r.regions[index].cooldown_until_ms.saturating_sub(now)
+}
+
+pub fn JitoRelay.is_rate_limit_guard_active(r: JitoRelay, now_ms: u64) -> bool {
+    r.last_rate_limit_until_ms > norm_now_ms(now_ms)
+}
+
+pub fn JitoRelay.dual_region_active(r: JitoRelay, now_ms: u64) -> bool {
+    !r.is_rate_limit_guard_active(now_ms) && r.healthy_region_count(now_ms) >= 2
+}
+
+/// Applies a monotonic cooldown to region `index` at `now_ms`.
+pub fn JitoRelay.mark_region_cooldown(
+    mut r: JitoRelay,
+    index: u64,
+    now_ms: u64,
+    cooldown_ms: u64,
+    is_rate_limit: bool,
+) {
+    if index >= r.regions.len() { return }
+    let now = norm_now_ms(now_ms)
+    if now > r.regions[index].last_failed_ms {
+        r.regions[index].last_failed_ms = now
+    }
+    if cooldown_ms == 0 { return }
+    let until = now.saturating_add(cooldown_ms)
+    if until > r.regions[index].cooldown_until_ms {
+        r.regions[index].cooldown_until_ms = until
+    }
+    if is_rate_limit && until > r.last_rate_limit_until_ms {
+        r.last_rate_limit_until_ms = until
+    }
+}
+
+/// Builds the telemetry snapshot of relay health and per-region counters.
+pub fn JitoRelay.status(r: JitoRelay, now_ms: u64) -> JitoRelayStatus {
+    let now = norm_now_ms(now_ms)
+    let healthy_regions: u64 = 0
+    let regs: Vec<JitoRegionStatus> = Vec.with_capacity(r.regions.len())
+    for slot in r.regions {
+        let rem = slot.cooldown_until_ms.saturating_sub(now)
+        let healthy = rem == 0
+        if healthy {
+            healthy_regions += 1
+        }
+        regs.push(JitoRegionStatus {
+            url: slot.base_url.clone(),
+            healthy,
+            cooldown_remaining_ms: rem,
+            requests_ok: slot.requests_ok,
+            requests_err: slot.requests_err,
+            rate_limits: slot.rate_limits,
+        })
+    }
+    let tips: Vec<str> = Vec.with_capacity(8)
+    for t in JITO_TIP_ACCOUNTS {
+        tips.push(t.clone())
+    }
+    JitoRelayStatus {
+        auth_configured: r.has_auth(),
+        bam_enabled: r.bam_enabled,
+        healthy_regions,
+        total_regions: r.regions.len(),
+        tip_accounts: move tips,
+        regions: move regs,
+    }
+}
+
+priv fn region_matches_hint(base_url: str, hint: str) -> bool {
+    if contains_ascii_ci(base_url, hint) {
+        return true
+    }
+    if hint == "ny" && contains_ascii_ci(base_url, "newyork") {
+        return true
+    }
+    if hint == "newyork" && contains_ascii_ci(base_url, "ny") {
+        return true
+    }
+    false
+}
+
+/// Builds the region attempt order for one request using strict latency-priority selection:
+/// 1. All healthy (non-cooled-down) regions in proximity order (optionally promoting a matching
+///    `preferred_region` to index 0).
+/// 2. Any cooled-down regions sorted ascending by `(last_failed_ms, cooldown_until_ms, idx)`
+///    (least-recently-failed fallback).
+pub fn JitoRelay.select_attempt_order_with_preference(
+    r: JitoRelay,
+    preferred_region: Option<str>,
+    now_ms: u64,
+) -> Vec<u64> {
+    let now = norm_now_ms(now_ms)
+    let len = r.regions.len()
+    let healthy: Vec<u64> = Vec.with_capacity(len)
+    let cooling: Vec<(u64, u64, u64)> = []
+
+    for idx in 0..len {
+        let slot = r.regions[idx]
+        if slot.cooldown_until_ms <= now {
+            healthy.push(idx)
+        } else {
+            cooling.push((slot.last_failed_ms, slot.cooldown_until_ms, idx))
+        }
+    }
+
+    if preferred_region is .Some(raw_hint) {
+        if normalize_jito_region_hint(raw_hint) is .Some(hint) {
+            let found_pos: Option<u64> = .None
+            for pos in 0..healthy.len() {
+                if region_matches_hint(r.regions[healthy[pos]].base_url, hint) {
+                    found_pos = .Some(pos)
+                    break
+                }
+            }
+            if found_pos is .Some(pos) && pos > 0 {
+                let chosen = healthy[pos]
+                let k = pos
+                while k > 0 {
+                    healthy[k] = healthy[k - 1]
+                    k -= 1
+                }
+                healthy[0] = chosen
+            }
+        }
+    }
+
+    // Insertion sort `cooling` by `(last_failed_ms, cooldown_until_ms, idx)` ascending.
+    let i: u64 = 1
+    while i < cooling.len() {
+        let cur = cooling[i]
+        let j = i
+        while j > 0 {
+            let prev = cooling[j - 1]
+            let prev_gt = (prev.0 > cur.0)
+                || (prev.0 == cur.0 && prev.1 > cur.1)
+                || (prev.0 == cur.0 && prev.1 == cur.1 && prev.2 > cur.2)
+            if !prev_gt { break }
+            cooling[j] = prev
+            j -= 1
+        }
+        cooling[j] = cur
+        i += 1
+    }
+
+    for entry in cooling {
+        healthy.push(entry.2)
+    }
+    healthy
+}
+
+pub fn JitoRelay.select_attempt_order(r: JitoRelay, now_ms: u64) -> Vec<u64> {
+    r.select_attempt_order_with_preference(.None, now_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Jito Block Engine HTTP Execution & Failover
+// ---------------------------------------------------------------------------
+
+priv enum JitoAttemptOutcome {
+    Ok(JitoCallResult)
+    Retryable(str)
+    Terminal(JitoRpcError)
+}
+
+priv fn is_retryable_jito_rpc_error(code: i64, message: str) -> bool {
+    if code == JITO_RATE_LIMIT_RPC_CODE {
+        return true
+    }
+    contains_ascii_ci(message, "rate limit")
+        || contains_ascii_ci(message, "rate-limit")
+        || contains_ascii_ci(message, "too many requests")
+        || contains_ascii_ci(message, "network congested")
+        || contains_ascii_ci(message, "globally rate limited")
+}
+
+priv fn parse_retry_after_ms(headers: [(str, str)]) -> Option<u64> {
+    let .Some(val) = http.header_get(headers, "retry-after") else { return .None }
+    let trimmed = val.trim()
+    let raw: [u8] = trimmed
+    if raw.is_empty() { return .None }
+    let secs: u64 = 0
+    for b in raw {
+        if b < '0' || b > '9' { return .None }
+        secs = secs.saturating_mul(10).saturating_add((b - '0').to_u64())
+    }
+    if secs == 0 { return .None }
+    let ms = secs.saturating_mul(1_000)
+    .Some(std.num.min(ms, MAX_JITO_RETRY_AFTER_MS))
+}
+
+priv fn effective_rate_limit_cooldown_ms(default_cd: u64, retry_after_ms: Option<u64>) -> u64 {
+    match retry_after_ms {
+        .Some(ra) => {
+            if ra > default_cd { std.num.min(ra, MAX_JITO_RETRY_AFTER_MS) } else { default_cd }
+        },
+        .None => default_cd,
+    }
+}
+
+priv fn body_snippet(bytes: [u8]) -> str {
+    let cap = std.num.min(bytes.len(), 200)
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..cap {
+        let b = bytes[i]
+        if b >= 0x20 && b < 0x7f {
+            out.push_byte(b)
+        } else {
+            out.push_byte(' ')
+        }
+    }
+    (std.bytes.Bytes.into_str(move out) ?? "").trim().clone()
+}
+
+priv fn execute_single_jito_attempt(
+    mut r: JitoRelay,
+    region_idx: u64,
+    path: str,
+    method: str,
+    payload_bytes: [u8],
+    attempt_num: u64,
+    now_ms: u64,
+) -> JitoAttemptOutcome needs { std.sys.Net } {
+    let base_url = r.regions[region_idx].base_url.clone()
+    let headers: Vec<(str, str)> = [("content-type", "application/json")]
+    if r.uuid is .Some(auth_val) {
+        headers.push((JITO_AUTH_HEADER, auth_val.clone()))
+    }
+
+    let resp_res = try http_post_url(base_url, path, payload_bytes, headers)
+    let resp = match move resp_res {
+        .Ok(res) => res,
+        .Err(err) => {
+            r.regions[region_idx].requests_err += 1
+            let err_cd = r.error_cooldown_ms
+            r.mark_region_cooldown(region_idx, now_ms, err_cd, false)
+            let emsg = match err {
+                http.HttpError.Io { msg } => msg,
+                http.HttpError.Malformed { msg } => msg,
+                http.HttpError.Closed => "connection closed",
+                http.HttpError.BodyTooLarge { .. } => "response body too large",
+                http.HttpError.FrameTooLarge { .. } => "response headers too large",
+                http.HttpError.NotYet { what } => what,
+            }
+            return .Retryable("$base_url transport error: $emsg")
+        },
+    }
+
+    let status = resp.status
+    let retry_after = parse_retry_after_ms(resp.headers)
+    let bundle_id: Option<str> = match http.header_get(resp.headers, JITO_BUNDLE_ID_HEADER) {
+        .Some(raw_bid) => {
+            let trimmed = raw_bid.trim().clone()
+            if trimmed.is_empty() { .None } else { .Some(move trimmed) }
+        },
+        .None => .None,
+    }
+
+    if status == 429u16 {
+        r.regions[region_idx].rate_limits += 1
+        r.regions[region_idx].requests_err += 1
+        let cd = effective_rate_limit_cooldown_ms(r.rate_limit_cooldown_ms, retry_after)
+        r.mark_region_cooldown(region_idx, now_ms, cd, true)
+        return .Retryable("$base_url returned HTTP 429 Too Many Requests")
+    }
+
+    if (status >= 500u16 && status <= 599u16) || status == 408u16 {
+        r.regions[region_idx].requests_err += 1
+        let err_cd = r.error_cooldown_ms
+        r.mark_region_cooldown(region_idx, now_ms, err_cd, false)
+        return .Retryable("$base_url returned HTTP $status")
+    }
+
+    let parsed_json = try codec.json_parse(resp.body.view_of())
+
+    if status < 200u16 || status >= 300u16 {
+        if parsed_json is .Ok(env) {
+            if json_obj_get(env, "error") is .Some(err_obj) && !err_obj.is_null() {
+                let ecode = json_obj_get(err_obj, "code").and_then({ move v => v.as_i64() }) ?? -32000
+                let emsg = json_str_field(err_obj, "message") ?? "Jito RPC error"
+                let edata = json_obj_get(err_obj, "data")
+                if is_retryable_jito_rpc_error(ecode, emsg) {
+                    r.regions[region_idx].rate_limits += 1
+                    r.regions[region_idx].requests_err += 1
+                    let cd = effective_rate_limit_cooldown_ms(r.rate_limit_cooldown_ms, retry_after)
+                    r.mark_region_cooldown(region_idx, now_ms, cd, true)
+                    return .Retryable("$base_url (Jito JSON-RPC error $ecode: $emsg)")
+                }
+                return .Terminal(JitoRpcError { code: ecode, message: move emsg, data: move edata })
+            }
+        }
+        let snip = body_snippet(resp.body.view_of())
+        return .Terminal(JitoRpcError {
+            code: -32000,
+            message: "Jito Block Engine $base_url rejected $method with HTTP $status: $snip",
+            data: .None,
+        })
+    }
+
+    let env = match move parsed_json {
+        .Ok(v) => v,
+        .Err(_) => {
+            r.regions[region_idx].requests_err += 1
+            let err_cd = r.error_cooldown_ms
+            r.mark_region_cooldown(region_idx, now_ms, err_cd, false)
+            return .Retryable("$base_url invalid JSON response")
+        },
+    }
+
+    if json_obj_get(env, "error") is .Some(err_obj) && !err_obj.is_null() {
+        let ecode = json_obj_get(err_obj, "code").and_then({ move v => v.as_i64() }) ?? -32000
+        let emsg = json_str_field(err_obj, "message") ?? "Jito RPC error"
+        let edata = json_obj_get(err_obj, "data")
+        if is_retryable_jito_rpc_error(ecode, emsg) {
+            r.regions[region_idx].rate_limits += 1
+            r.regions[region_idx].requests_err += 1
+            let cd = effective_rate_limit_cooldown_ms(r.rate_limit_cooldown_ms, retry_after)
+            r.mark_region_cooldown(region_idx, now_ms, cd, true)
+            return .Retryable("$base_url (Jito JSON-RPC error $ecode: $emsg)")
+        }
+        r.regions[region_idx].requests_ok += 1
+        return .Terminal(JitoRpcError { code: ecode, message: move emsg, data: move edata })
+    }
+
+    let .Some(res_val) = json_obj_get(env, "result") else {
+        r.regions[region_idx].requests_err += 1
+        let err_cd = r.error_cooldown_ms
+        r.mark_region_cooldown(region_idx, now_ms, err_cd, false)
+        return .Retryable("$base_url JSON-RPC response missing both result and error")
+    }
+
+    r.regions[region_idx].requests_ok += 1
+    .Ok(JitoCallResult {
+        result: move res_val,
+        region_url: move base_url,
+        attempts: attempt_num,
+        bundle_id: move bundle_id,
+    })
+}
+
+/// Executes a Jito Block Engine JSON-RPC call with latency-priority proximity ordering,
+/// per-region cooldown tracking, and automatic failover across regions.
+pub fn JitoRelay.call_raw(
+    mut r: JitoRelay,
+    path: str,
+    method: str,
+    params: codec.JsonValue,
+    preferred_region: Option<str>,
+    now_ms: u64,
+) -> JitoCallResult needs { std.sys.Net } fails { SendError } {
+    let order = r.select_attempt_order_with_preference(preferred_region, now_ms)
+    if order.is_empty() {
+        fail SendError { code: ERR_SEND_PREFLIGHT, message: "No Jito Block Engine regions configured", data: .None }
+    }
+    let rpc_id = r.next_rpc_id
+    r.next_rpc_id = r.next_rpc_id.wrapping_add(1)
+    let req_obj = codec.JsonValue.Object([
+        ("jsonrpc", codec.JsonValue.Str("2.0")),
+        ("id", codec.JsonValue.Uint(rpc_id)),
+        ("method", codec.JsonValue.Str(method.clone())),
+        ("params", clone_json(params)),
+    ])
+    let payload_buf = std.bytes.Bytes.new()
+    codec.json_write(req_obj, mut payload_buf)
+    let payload_vec = payload_buf.into_vec()
+
+    let last_err = "unknown error"
+    for attempt_idx in 0..order.len() {
+        let reg_idx = order[attempt_idx]
+        match execute_single_jito_attempt(mut r, reg_idx, path, method, payload_vec.view_of(), attempt_idx + 1, now_ms) {
+            .Ok(res) => return res,
+            .Terminal(rpc_err) => {
+                fail SendError {
+                    code: rpc_err.code,
+                    message: sanitize_error_message(rpc_err.message),
+                    data: move rpc_err.data,
+                }
+            },
+            .Retryable(msg) => {
+                last_err = move msg
+            },
+        }
+    }
+
+    let n = r.regions.len()
+    let code = if contains_ascii_ci(last_err, "429")
+        || contains_ascii_ci(last_err, "-32097")
+        || contains_ascii_ci(last_err, "rate limit")
+        || contains_ascii_ci(last_err, "too many requests")
+        || contains_ascii_ci(last_err, "congested")
+    {
+        JITO_RATE_LIMIT_RPC_CODE
+    } else {
+        ERR_SEND_PREFLIGHT
+    }
+    fail SendError {
+        code,
+        message: sanitize_error_message("all $n Jito Block Engine regions failed for $method: $last_err"),
+        data: .None,
+    }
+}
+
+priv fn validate_jito_encoding(encoding: Option<str>) -> Option<str> fails { SendError } {
+    let .Some(raw) = encoding else { return .None }
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    if t == "base58" { return .Some("base58") }
+    if t == "base64" { return .Some("base64") }
+    fail SendError {
+        code: ERR_INVALID_PARAMS,
+        message: "unsupported Jito transaction encoding '$t' (expected base58 or base64)",
+        data: .None,
+    }
+}
+
+priv fn validate_jito_bundle_ids(method: str, bundle_ids: [str]) fails { SendError } {
+    if bundle_ids.is_empty() {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "$method requires at least 1 bundle ID", data: .None }
+    }
+    if bundle_ids.len() > MAX_BUNDLE_STATUS_IDS {
+        let got = bundle_ids.len()
+        fail SendError {
+            code: ERR_INVALID_PARAMS,
+            message: "$method accepts at most $MAX_BUNDLE_STATUS_IDS bundle IDs (got $got)",
+            data: .None,
+        }
+    }
+    for id in bundle_ids {
+        if id.trim().is_empty() {
+            fail SendError { code: ERR_INVALID_PARAMS, message: "$method contains an empty bundle ID", data: .None }
+        }
+    }
+}
+
+/// Submits an atomic bundle of 1..=5 signed transactions via Jito `sendBundle`, returning the bundle ID.
+pub fn JitoRelay.send_bundle(
+    mut r: JitoRelay,
+    transactions: [str],
+    encoding: Option<str>,
+    preferred_region: Option<str>,
+    now_ms: u64,
+) -> (str, JitoCallResult) needs { std.sys.Net } fails { SendError } {
+    if transactions.is_empty() {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "sendBundle requires at least 1 signed transaction", data: .None }
+    }
+    if transactions.len() > MAX_BUNDLE_TXS {
+        let got = transactions.len()
+        fail SendError {
+            code: ERR_INVALID_PARAMS,
+            message: "sendBundle accepts at most $MAX_BUNDLE_TXS transactions (got $got)",
+            data: .None,
+        }
+    }
+    let tx_vals: Vec<codec.JsonValue> = Vec.with_capacity(transactions.len())
+    for tx in transactions {
+        let trimmed = tx.trim()
+        if trimmed.is_empty() {
+            fail SendError { code: ERR_INVALID_PARAMS, message: "sendBundle contains an empty transaction string", data: .None }
+        }
+        tx_vals.push(codec.JsonValue.Str(trimmed.clone()))
+    }
+    let enc = validate_jito_encoding(encoding)?
+    let params = match enc {
+        .Some(e) => codec.JsonValue.Array([
+            codec.JsonValue.Array(move tx_vals),
+            codec.JsonValue.Object([("encoding", codec.JsonValue.Str(move e))]),
+        ]),
+        .None => codec.JsonValue.Array([codec.JsonValue.Array(move tx_vals)]),
+    }
+    let call_res = r.call_raw(JITO_BUNDLES_PATH, "sendBundle", params, preferred_region, now_ms)?
+    let .Some(bundle_id) = call_res.result.as_str() else {
+        fail SendError { code: ERR_SEND_PREFLIGHT, message: "Jito sendBundle returned non-string bundle ID", data: .None }
+    }
+    (move bundle_id, move call_res)
+}
+
+/// Submits a single signed transaction via Jito `sendTransaction`.
+/// When `bundle_only` is `true`, posts to `/api/v1/transactions?bundleOnly=true` and extracts `x-bundle-id`.
+pub fn JitoRelay.send_jito_transaction(
+    mut r: JitoRelay,
+    encoded_tx: str,
+    encoding: Option<str>,
+    bundle_only: bool,
+    preferred_region: Option<str>,
+    now_ms: u64,
+) -> (str, JitoCallResult) needs { std.sys.Net } fails { SendError } {
+    let trimmed = encoded_tx.trim()
+    if trimmed.is_empty() {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "sendTransaction requires a non-empty encoded transaction", data: .None }
+    }
+    let enc = validate_jito_encoding(encoding)?
+    let path = if bundle_only { JITO_TRANSACTIONS_BUNDLE_ONLY_PATH } else { JITO_TRANSACTIONS_PATH }
+    let params = match enc {
+        .Some(e) => codec.JsonValue.Array([
+            codec.JsonValue.Str(trimmed.clone()),
+            codec.JsonValue.Object([("encoding", codec.JsonValue.Str(move e))]),
+        ]),
+        .None => codec.JsonValue.Array([codec.JsonValue.Str(trimmed.clone())]),
+    }
+    let call_res = r.call_raw(path, "sendTransaction", params, preferred_region, now_ms)?
+    let .Some(sig) = call_res.result.as_str() else {
+        fail SendError { code: ERR_SEND_PREFLIGHT, message: "Jito sendTransaction returned non-string signature", data: .None }
+    }
+    (move sig, move call_res)
+}
+
+/// Queries landed/confirmed bundle statuses via Jito `getBundleStatuses` (1..=5 IDs).
+pub fn JitoRelay.get_bundle_statuses(
+    mut r: JitoRelay,
+    bundle_ids: [str],
+    now_ms: u64,
+) -> JitoCallResult needs { std.sys.Net } fails { SendError } {
+    validate_jito_bundle_ids("getBundleStatuses", bundle_ids)?
+    let arr: Vec<codec.JsonValue> = Vec.with_capacity(bundle_ids.len())
+    for id in bundle_ids {
+        arr.push(codec.JsonValue.Str(id.clone()))
+    }
+    let params = codec.JsonValue.Array([codec.JsonValue.Array(move arr)])
+    r.call_raw(JITO_BUNDLES_PATH, "getBundleStatuses", params, .None, now_ms)?
+}
+
+/// Queries in-flight bundle statuses via Jito `getInflightBundleStatuses` (1..=5 IDs).
+pub fn JitoRelay.get_inflight_bundle_statuses(
+    mut r: JitoRelay,
+    bundle_ids: [str],
+    now_ms: u64,
+) -> JitoCallResult needs { std.sys.Net } fails { SendError } {
+    validate_jito_bundle_ids("getInflightBundleStatuses", bundle_ids)?
+    let arr: Vec<codec.JsonValue> = Vec.with_capacity(bundle_ids.len())
+    for id in bundle_ids {
+        arr.push(codec.JsonValue.Str(id.clone()))
+    }
+    let params = codec.JsonValue.Array([codec.JsonValue.Array(move arr)])
+    r.call_raw(JITO_BUNDLES_PATH, "getInflightBundleStatuses", params, .None, now_ms)?
+}
+
+/// Queries live tip accounts from the Jito Block Engine via `getTipAccounts`.
+pub fn JitoRelay.fetch_tip_accounts(
+    mut r: JitoRelay,
+    now_ms: u64,
+) -> JitoCallResult needs { std.sys.Net } fails { SendError } {
+    r.call_raw(JITO_BUNDLES_PATH, "getTipAccounts", codec.JsonValue.Array([]), .None, now_ms)?
+}
+
+// ---------------------------------------------------------------------------
+// Tip Floor Oracle & Bounded Bundle Tracker
+// ---------------------------------------------------------------------------
+
+pub struct JitoTipFloor {
+    pub slot: u64
+    pub slots: u64
+    pub samples: u64
+    pub landed_tips_25th_percentile: f64
+    pub landed_tips_50th_percentile: f64
+    pub landed_tips_75th_percentile: f64
+    pub landed_tips_95th_percentile: f64
+    pub landed_tips_99th_percentile: f64
+    pub ema_landed_tips_50th_percentile: f64
+    pub p25_lamports: u64
+    pub p50_lamports: u64
+    pub p75_lamports: u64
+    pub p95_lamports: u64
+    pub p99_lamports: u64
+}
+
+pub fn JitoTipFloor.empty(slot: u64) -> JitoTipFloor {
+    JitoTipFloor {
+        slot,
+        slots: 0,
+        samples: 0,
+        landed_tips_25th_percentile: 0.0,
+        landed_tips_50th_percentile: 0.0,
+        landed_tips_75th_percentile: 0.0,
+        landed_tips_95th_percentile: 0.0,
+        landed_tips_99th_percentile: 0.0,
+        ema_landed_tips_50th_percentile: 0.0,
+        p25_lamports: 0,
+        p50_lamports: 0,
+        p75_lamports: 0,
+        p95_lamports: 0,
+        p99_lamports: 0,
+    }
+}
+
+pub fn JitoTipFloor.to_json(f: JitoTipFloor) -> codec.JsonValue {
+    codec.JsonValue.Object([
+        ("slot", codec.JsonValue.Uint(f.slot)),
+        ("slots", codec.JsonValue.Uint(f.slots)),
+        ("samples", codec.JsonValue.Uint(f.samples)),
+        ("landed_tips_25th_percentile", codec.JsonValue.Float(f.landed_tips_25th_percentile)),
+        ("landed_tips_50th_percentile", codec.JsonValue.Float(f.landed_tips_50th_percentile)),
+        ("landed_tips_75th_percentile", codec.JsonValue.Float(f.landed_tips_75th_percentile)),
+        ("landed_tips_95th_percentile", codec.JsonValue.Float(f.landed_tips_95th_percentile)),
+        ("landed_tips_99th_percentile", codec.JsonValue.Float(f.landed_tips_99th_percentile)),
+        ("ema_landed_tips_50th_percentile", codec.JsonValue.Float(f.ema_landed_tips_50th_percentile)),
+        ("p25_lamports", codec.JsonValue.Uint(f.p25_lamports)),
+        ("p50_lamports", codec.JsonValue.Uint(f.p50_lamports)),
+        ("p75_lamports", codec.JsonValue.Uint(f.p75_lamports)),
+        ("p95_lamports", codec.JsonValue.Uint(f.p95_lamports)),
+        ("p99_lamports", codec.JsonValue.Uint(f.p99_lamports)),
+    ])
+}
+
+/// Rolling tip-floor estimator over observed landed Jito tip samples (lamports).
+pub struct TipFloorOracle {
+    pub latest_slot: u64
+    pub observed_slots: u64
+    pub samples: Vec<u64>
+    pub ema_p50_sol: f64
+    pub max_samples: u64
+}
+
+pub fn TipFloorOracle.new(max_samples: u64) -> TipFloorOracle {
+    let cap = if max_samples == 0 { 1024 } else { max_samples }
+    TipFloorOracle { latest_slot: 0, observed_slots: 0, samples: [], ema_p50_sol: 0.0, max_samples: cap }
+}
+
+priv fn percentile_sorted(sorted: [u64], pct: u64) -> u64 {
+    if sorted.is_empty() { return 0 }
+    let idx = ((sorted.len() - 1) * pct) / 100
+    sorted[idx]
+}
+
+/// Records tip lamports observed in `slot` and updates the rolling p50 EMA.
+pub fn TipFloorOracle.record_slot_tips(mut o: TipFloorOracle, slot: u64, tips_lamports: [u64]) {
+    if slot > o.latest_slot {
+        o.latest_slot = slot
+        o.observed_slots += 1
+    } else if o.observed_slots == 0 && !tips_lamports.is_empty() {
+        o.observed_slots = 1
+    }
+    for tip in tips_lamports {
+        if o.samples.len() >= o.max_samples {
+            // Bounded ring eviction: shift drop oldest half to keep amortized O(1).
+            let keep_from = o.samples.len() / 2
+            let next: Vec<u64> = Vec.with_capacity(o.max_samples)
+            for i in keep_from..o.samples.len() {
+                next.push(o.samples[i])
+            }
+            o.samples = move next
+        }
+        o.samples.push(tip)
+    }
+    let snap = o.snapshot(o.latest_slot)
+    if o.ema_p50_sol == 0.0 {
+        o.ema_p50_sol = snap.landed_tips_50th_percentile
+    } else {
+        o.ema_p50_sol = 0.25 * snap.landed_tips_50th_percentile + 0.75 * o.ema_p50_sol
+    }
+}
+
+pub fn TipFloorOracle.snapshot(o: TipFloorOracle, fallback_slot: u64) -> JitoTipFloor {
+    let slot = if o.latest_slot > 0 { o.latest_slot } else { fallback_slot }
+    if o.samples.is_empty() {
+        return JitoTipFloor.empty(slot)
+    }
+    let sorted: Vec<u64> = Vec.with_capacity(o.samples.len())
+    for s in o.samples { sorted.push(s) }
+    // Insertion sort (bounded sample count).
+    let i: u64 = 1
+    while i < sorted.len() {
+        let v = sorted[i]
+        let j = i
+        while j > 0 && sorted[j - 1] > v {
+            sorted[j] = sorted[j - 1]
+            j -= 1
+        }
+        sorted[j] = v
+        i += 1
+    }
+    let p25 = percentile_sorted(sorted.view_of(), 25)
+    let p50 = percentile_sorted(sorted.view_of(), 50)
+    let p75 = percentile_sorted(sorted.view_of(), 75)
+    let p95 = percentile_sorted(sorted.view_of(), 95)
+    let p99 = percentile_sorted(sorted.view_of(), 99)
+    let lamports_per_sol = 1_000_000_000.0
+    let p50_sol = p50.to_f64() / lamports_per_sol
+    let ema = if o.ema_p50_sol > 0.0 { o.ema_p50_sol } else { p50_sol }
+    JitoTipFloor {
+        slot,
+        slots: o.observed_slots,
+        samples: o.samples.len(),
+        landed_tips_25th_percentile: p25.to_f64() / lamports_per_sol,
+        landed_tips_50th_percentile: p50_sol,
+        landed_tips_75th_percentile: p75.to_f64() / lamports_per_sol,
+        landed_tips_95th_percentile: p95.to_f64() / lamports_per_sol,
+        landed_tips_99th_percentile: p99.to_f64() / lamports_per_sol,
+        ema_landed_tips_50th_percentile: ema,
+        p25_lamports: p25,
+        p50_lamports: p50,
+        p75_lamports: p75,
+        p95_lamports: p95,
+        p99_lamports: p99,
+    }
+}
+
+/// Bounded in-memory tracker mapping recently sent Jito bundle IDs -> transaction signatures.
+pub struct BundleTracker {
+    pub entries: Vec<(str, Vec<str>)>
+    pub cap: u64
+}
+
+pub fn BundleTracker.new(cap: u64) -> BundleTracker {
+    let c = if cap == 0 { MAX_TRACKED_BUNDLES } else { cap }
+    BundleTracker { entries: [], cap: c }
+}
+
+pub fn BundleTracker.track(mut t: BundleTracker, bundle_id: str, move sigs: Vec<str>) {
+    if !is_valid_jito_bundle_id(bundle_id) || sigs.is_empty() { return }
+    let key = to_ascii_lower(bundle_id)
+    for i in 0..t.entries.len() {
+        if t.entries[i].0 == key {
+            t.entries[i] = (move key, move sigs)
+            return
+        }
+    }
+    if t.entries.len() >= t.cap {
+        // Evict oldest entry.
+        let next: Vec<(str, Vec<str>)> = Vec.with_capacity(t.cap)
+        for i in 1..t.entries.len() {
+            let s_copy: Vec<str> = Vec.with_capacity(t.entries[i].1.len())
+            for s in t.entries[i].1 { s_copy.push(s.clone()) }
+            next.push((t.entries[i].0.clone(), move s_copy))
+        }
+        t.entries = move next
+    }
+    t.entries.push((move key, move sigs))
+}
+
+pub fn BundleTracker.get(t: BundleTracker, bundle_id: str) -> Option<Vec<str>> {
+    let key = to_ascii_lower(bundle_id)
+    for entry in t.entries {
+        if entry.0 == key {
+            let out: Vec<str> = Vec.with_capacity(entry.1.len())
+            for s in entry.1 { out.push(s.clone()) }
+            return .Some(move out)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Constant-Time X-Send-Key Check & Jito REST / `/api/v1/*` HTTP Handlers
+// ---------------------------------------------------------------------------
+
+/// Constant-time byte comparison for `X-Send-Key` authentication.
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0
+}
+
+/// Verifies `X-Send-Key` header against `expected_key`; returns `.Some(403 HttpResponse)` on mismatch.
+pub fn verify_send_key_header(headers: [(str, str)], expected_key: str) -> Option<http.HttpResponse> {
+    if expected_key.is_empty() {
+        return .None
+    }
+    let .Some(provided) = http.header_get(headers, "x-send-key") else {
+        let body = codec.json_to_str(codec.JsonValue.Object([
+            ("ok", codec.JsonValue.Bool(false)),
+            ("error", codec.JsonValue.Str("missing X-Send-Key header")),
+        ]))
+        return .Some(http.HttpResponse.json(403u16, std.bytes.of_str(body)))
+    }
+    if constant_time_eq(provided, expected_key) {
+        return .None
+    }
+    let body = codec.json_to_str(codec.JsonValue.Object([
+        ("ok", codec.JsonValue.Bool(false)),
+        ("error", codec.JsonValue.Str("invalid X-Send-Key header")),
+    ]))
+    .Some(http.HttpResponse.json(403u16, std.bytes.of_str(body)))
+}
+
+priv fn json_http_resp(status: u16, val: codec.JsonValue) -> http.HttpResponse {
+    let buf = std.bytes.Bytes.new()
+    codec.json_write(val, mut buf)
+    http.HttpResponse.json(status, buf.into_vec())
+}
+
+priv fn bad_request_json(msg: str) -> http.HttpResponse {
+    json_http_resp(400u16, codec.JsonValue.Object([
+        ("ok", codec.JsonValue.Bool(false)),
+        ("error", codec.JsonValue.Str(msg.clone())),
+    ]))
+}
+
+priv fn jito_rest_err_code(e: SendError) -> i64 {
+    if e.code == ERR_INVALID_PARAMS || e.code == JITO_RATE_LIMIT_RPC_CODE {
+        return e.code
+    }
+    if e.code == ERR_SEND_PREFLIGHT {
+        return -32000
+    }
+    e.code
+}
+
+/// `GET /state/jito/tips` (read-only, no `X-Send-Key` required).
+pub fn handle_rest_jito_tips() -> http.HttpResponse {
+    let arr: Vec<codec.JsonValue> = Vec.with_capacity(8)
+    for tip in JITO_TIP_ACCOUNTS {
+        arr.push(codec.JsonValue.Str(tip.clone()))
+    }
+    json_http_resp(200u16, codec.JsonValue.Object([
+        ("tipAccounts", codec.JsonValue.Array(move arr)),
+    ]))
+}
+
+/// `POST /state/jito/bundles` (`{ transactions: string[], encoding?: "base58"|"base64" }`).
+pub fn handle_rest_jito_bundles(
+    req: http.HttpRequest,
+    mut relay: JitoRelay,
+    send_key: str,
+    now_ms: u64,
+) -> http.HttpResponse needs { std.sys.Net } {
+    if verify_send_key_header(req.headers, send_key) is .Some(err_resp) {
+        return err_resp
+    }
+    let body_json = match try codec.json_parse(req.body.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => return bad_request_json("invalid JSON body"),
+    }
+    let .Some(txs_val) = json_obj_get(body_json, "transactions") else {
+        return bad_request_json("invalid JSON body: missing transactions array")
+    }
+    let txs: Vec<str> = match txs_val {
+        .Array(items) => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for item in items {
+                let .Some(s) = item.as_str() else {
+                    return bad_request_json("invalid JSON body: transactions must be strings")
+                }
+                out.push(move s)
+            }
+            out
+        },
+        _ => return bad_request_json("invalid JSON body: transactions must be an array"),
+    }
+    let enc = json_str_field(body_json, "encoding")
+    match try relay.send_bundle(txs.view_of(), enc, .None, now_ms) {
+        .Ok((bundle_id, res)) => json_http_resp(200u16, codec.JsonValue.Object([
+            ("ok", codec.JsonValue.Bool(true)),
+            ("bundleId", codec.JsonValue.Str(move bundle_id)),
+            ("region", codec.JsonValue.Str(move res.region_url)),
+        ])),
+        .Err(err) => json_http_resp(200u16, codec.JsonValue.Object([
+            ("ok", codec.JsonValue.Bool(false)),
+            ("code", codec.JsonValue.Int(jito_rest_err_code(err))),
+            ("message", codec.JsonValue.Str(move err.message)),
+        ])),
+    }
+}
+
+/// `POST /state/jito/transactions` (`{ transaction: string, encoding?: string, bundleOnly?: bool }`).
+pub fn handle_rest_jito_transactions(
+    req: http.HttpRequest,
+    mut relay: JitoRelay,
+    send_key: str,
+    now_ms: u64,
+) -> http.HttpResponse needs { std.sys.Net } {
+    if verify_send_key_header(req.headers, send_key) is .Some(err_resp) {
+        return err_resp
+    }
+    let body_json = match try codec.json_parse(req.body.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => return bad_request_json("invalid JSON body"),
+    }
+    let .Some(tx_str) = json_str_field(body_json, "transaction") else {
+        return bad_request_json("invalid JSON body: missing transaction string")
+    }
+    let enc = json_str_field(body_json, "encoding")
+    let bundle_only = json_bool_field(body_json, "bundleOnly") ?? false
+    match try relay.send_jito_transaction(tx_str, enc, bundle_only, .None, now_ms) {
+        .Ok((sig, res)) => {
+            let bid_val = match res.bundle_id {
+                .Some(b) => codec.JsonValue.Str(move b),
+                .None => codec.JsonValue.Null,
+            }
+            json_http_resp(200u16, codec.JsonValue.Object([
+                ("ok", codec.JsonValue.Bool(true)),
+                ("signature", codec.JsonValue.Str(move sig)),
+                ("bundleId", move bid_val),
+                ("region", codec.JsonValue.Str(move res.region_url)),
+            ]))
+        },
+        .Err(err) => json_http_resp(200u16, codec.JsonValue.Object([
+            ("ok", codec.JsonValue.Bool(false)),
+            ("code", codec.JsonValue.Int(jito_rest_err_code(err))),
+            ("message", codec.JsonValue.Str(move err.message)),
+        ])),
+    }
+}
+
+priv fn parse_rest_bundle_ids(body: [u8]) -> Result<Vec<str>, http.HttpResponse> {
+    let body_json = match try codec.json_parse(body) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(bad_request_json("invalid JSON body")),
+    }
+    let .Some(ids_val) = json_obj_get(body_json, "bundleIds") else {
+        return .Err(bad_request_json("invalid JSON body: missing bundleIds array"))
+    }
+    match ids_val {
+        .Array(items) => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for item in items {
+                let .Some(s) = item.as_str() else {
+                    return .Err(bad_request_json("invalid JSON body: bundleIds must be strings"))
+                }
+                out.push(move s)
+            }
+            .Ok(move out)
+        },
+        _ => .Err(bad_request_json("invalid JSON body: bundleIds must be an array")),
+    }
+}
+
+/// `POST /state/jito/statuses` (`{ bundleIds: string[] }`).
+pub fn handle_rest_jito_statuses(
+    req: http.HttpRequest,
+    mut relay: JitoRelay,
+    send_key: str,
+    now_ms: u64,
+) -> http.HttpResponse needs { std.sys.Net } {
+    if verify_send_key_header(req.headers, send_key) is .Some(err_resp) {
+        return err_resp
+    }
+    let ids = match parse_rest_bundle_ids(req.body.view_of()) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    match try relay.get_bundle_statuses(ids.view_of(), now_ms) {
+        .Ok(res) => json_http_resp(200u16, codec.JsonValue.Object([
+            ("ok", codec.JsonValue.Bool(true)),
+            ("result", move res.result),
+            ("region", codec.JsonValue.Str(move res.region_url)),
+        ])),
+        .Err(err) => json_http_resp(200u16, codec.JsonValue.Object([
+            ("ok", codec.JsonValue.Bool(false)),
+            ("code", codec.JsonValue.Int(jito_rest_err_code(err))),
+            ("message", codec.JsonValue.Str(move err.message)),
+        ])),
+    }
+}
+
+/// `POST /state/jito/inflight` (`{ bundleIds: string[] }`).
+pub fn handle_rest_jito_inflight(
+    req: http.HttpRequest,
+    mut relay: JitoRelay,
+    send_key: str,
+    now_ms: u64,
+) -> http.HttpResponse needs { std.sys.Net } {
+    if verify_send_key_header(req.headers, send_key) is .Some(err_resp) {
+        return err_resp
+    }
+    let ids = match parse_rest_bundle_ids(req.body.view_of()) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    match try relay.get_inflight_bundle_statuses(ids.view_of(), now_ms) {
+        .Ok(res) => json_http_resp(200u16, codec.JsonValue.Object([
+            ("ok", codec.JsonValue.Bool(true)),
+            ("result", move res.result),
+            ("region", codec.JsonValue.Str(move res.region_url)),
+        ])),
+        .Err(err) => json_http_resp(200u16, codec.JsonValue.Object([
+            ("ok", codec.JsonValue.Bool(false)),
+            ("code", codec.JsonValue.Int(jito_rest_err_code(err))),
+            ("message", codec.JsonValue.Str(move err.message)),
+        ])),
+    }
+}
+
+priv fn rpc_json_ok(id: codec.JsonValue, result: codec.JsonValue) -> http.HttpResponse {
+    json_http_resp(200u16, codec.JsonValue.Object([
+        ("jsonrpc", codec.JsonValue.Str("2.0")),
+        ("id", clone_json(id)),
+        ("result", clone_json(result)),
+    ]))
+}
+
+priv fn rpc_json_err(id: codec.JsonValue, code: i64, message: str) -> http.HttpResponse {
+    json_http_resp(200u16, codec.JsonValue.Object([
+        ("jsonrpc", codec.JsonValue.Str("2.0")),
+        ("id", clone_json(id)),
+        ("error", codec.JsonValue.Object([
+            ("code", codec.JsonValue.Int(code)),
+            ("message", codec.JsonValue.Str(message.clone())),
+        ])),
+    ]))
+}
+
+/// Jito-compatible JSON-RPC proxy for `POST /api/v1/bundles` (`sendBundle`, `getBundleStatuses`,
+/// `getInflightBundleStatuses`, `getTipAccounts`).
+pub fn handle_api_v1_bundles(
+    req: http.HttpRequest,
+    mut relay: JitoRelay,
+    send_key: str,
+    now_ms: u64,
+) -> http.HttpResponse needs { std.sys.Net } {
+    let body_json = match try codec.json_parse(req.body.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => return rpc_json_err(codec.JsonValue.Null, ERR_PARSE_ERROR, "Parse error"),
+    }
+    let id = json_obj_get(body_json, "id") ?? codec.JsonValue.Null
+    let .Some(method) = json_str_field(body_json, "method") else {
+        return rpc_json_err(id, ERR_INVALID_REQUEST, "Missing JSON-RPC method")
+    }
+    let params = json_obj_get(body_json, "params") ?? codec.JsonValue.Array([])
+
+    if method == "getTipAccounts" {
+        let arr: Vec<codec.JsonValue> = Vec.with_capacity(8)
+        for tip in JITO_TIP_ACCOUNTS { arr.push(codec.JsonValue.Str(tip.clone())) }
+        return rpc_json_ok(id, codec.JsonValue.Array(move arr))
+    }
+
+    if method == "sendBundle" {
+        if verify_send_key_header(req.headers, send_key) is .Some(err_resp) {
+            return err_resp
+        }
+        let .Some(first) = json_arr_get(params, 0) else {
+            return rpc_json_err(id, ERR_INVALID_PARAMS, "params[0] must be an array of 1 to 5 signed transactions")
+        }
+        let txs: Vec<str> = match first {
+            .Array(items) => {
+                let out: Vec<str> = Vec.with_capacity(items.len())
+                for item in items {
+                    let .Some(s) = item.as_str() else {
+                        return rpc_json_err(id, ERR_INVALID_PARAMS, "Bundle transactions must be encoded strings")
+                    }
+                    out.push(move s)
+                }
+                out
+            },
+            _ => return rpc_json_err(id, ERR_INVALID_PARAMS, "params[0] must be an array of 1 to 5 signed transactions"),
+        }
+        let cfg_opt: Option<codec.JsonValue> = match json_arr_get(params, 1) {
+            .None => .None,
+            .Some(v) => {
+                if v.is_null() {
+                    .None
+                } else if json_is_object(v) {
+                    .Some(move v)
+                } else {
+                    return rpc_json_err(id, ERR_INVALID_PARAMS, "Optional config parameter must be an object")
+                }
+            },
+        }
+        let enc: Option<str> = match try parse_opt_tx_encoding(cfg_opt) {
+            .Ok(e) => e,
+            .Err(err) => return rpc_json_err(id, err.code, err.message),
+        }
+        return match try relay.send_bundle(txs.view_of(), enc, .None, now_ms) {
+            .Ok((bid, _)) => rpc_json_ok(id, codec.JsonValue.Str(move bid)),
+            .Err(err) => rpc_json_err(id, err.code, err.message),
+        }
+    }
+
+    if method == "getBundleStatuses" || method == "getInflightBundleStatuses" {
+        let .Some(first) = json_arr_get(params, 0) else {
+            return rpc_json_err(id, ERR_INVALID_PARAMS, "params[0] must be an array of 1 to 5 Jito bundle IDs")
+        }
+        let ids: Vec<str> = match first {
+            .Array(items) => {
+                let out: Vec<str> = Vec.with_capacity(items.len())
+                for item in items {
+                    let .Some(s) = item.as_str() else {
+                        return rpc_json_err(id, ERR_INVALID_PARAMS, "Invalid Jito bundle ID")
+                    }
+                    out.push(move s)
+                }
+                out
+            },
+            _ => return rpc_json_err(id, ERR_INVALID_PARAMS, "params[0] must be an array of 1 to 5 Jito bundle IDs"),
+        }
+        let call_res = if method == "getBundleStatuses" {
+            try relay.get_bundle_statuses(ids.view_of(), now_ms)
+        } else {
+            try relay.get_inflight_bundle_statuses(ids.view_of(), now_ms)
+        }
+        return match move call_res {
+            .Ok(res) => rpc_json_ok(id, res.result),
+            .Err(err) => rpc_json_err(id, err.code, err.message),
+        }
+    }
+
+    rpc_json_err(id, ERR_METHOD_NOT_FOUND, "Method not found")
+}
+
+/// Jito-compatible JSON-RPC proxy for `POST /api/v1/transactions` (`sendTransaction`),
+/// honoring `?bundleOnly=true` and forwarding `x-bundle-id` when returned.
+pub fn handle_api_v1_transactions(
+    req: http.HttpRequest,
+    mut relay: JitoRelay,
+    send_key: str,
+    now_ms: u64,
+) -> http.HttpResponse needs { std.sys.Net } {
+    if verify_send_key_header(req.headers, send_key) is .Some(err_resp) {
+        return err_resp
+    }
+    let body_json = match try codec.json_parse(req.body.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => return rpc_json_err(codec.JsonValue.Null, ERR_PARSE_ERROR, "Parse error"),
+    }
+    let id = json_obj_get(body_json, "id") ?? codec.JsonValue.Null
+    let .Some(method) = json_str_field(body_json, "method") else {
+        return rpc_json_err(id, ERR_INVALID_REQUEST, "Missing JSON-RPC method")
+    }
+    if method != "sendTransaction" {
+        return rpc_json_err(id, ERR_METHOD_NOT_FOUND, "Method not found")
+    }
+    let params = json_obj_get(body_json, "params") ?? codec.JsonValue.Array([])
+    let .Some(tx_val) = json_arr_get(params, 0) else {
+        return rpc_json_err(id, ERR_INVALID_PARAMS, "Transaction must be a non-empty encoded string")
+    }
+    let .Some(tx_str) = tx_val.as_str() else {
+        return rpc_json_err(id, ERR_INVALID_PARAMS, "Transaction must be a non-empty encoded string")
+    }
+    let cfg_opt: Option<codec.JsonValue> = match json_arr_get(params, 1) {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else if json_is_object(v) {
+                .Some(move v)
+            } else {
+                return rpc_json_err(id, ERR_INVALID_PARAMS, "Optional config parameter must be an object")
+            }
+        },
+    }
+    let enc: Option<str> = match try parse_opt_tx_encoding(cfg_opt) {
+        .Ok(e) => e,
+        .Err(err) => return rpc_json_err(id, err.code, err.message),
+    }
+    let query_bo = http.query_param(req.query, "bundleOnly") == .Some("true")
+    let cfg_bo = match try parse_opt_bool(cfg_opt, "bundleOnly", false) {
+        .Ok(b) => b,
+        .Err(err) => return rpc_json_err(id, err.code, err.message),
+    }
+    let bundle_only = query_bo || cfg_bo
+    match try relay.send_jito_transaction(tx_str, enc, bundle_only, .None, now_ms) {
+        .Ok((sig, res)) => {
+            let resp = rpc_json_ok(id, codec.JsonValue.Str(move sig))
+            if res.bundle_id is .Some(bid) {
+                http.header_set(mut resp.headers, JITO_BUNDLE_ID_HEADER, bid)
+            }
+            resp
+        },
+        .Err(err) => rpc_json_err(id, err.code, err.message),
+    }
+}
+
+/// Unified HTTP router for `/state/jito/{tips,bundles,transactions,statuses,inflight}` and
+/// `/api/v1/{bundles,transactions}`. Returns `.None` if `req.path` is not a Jito route.
+pub fn handle_jito_http_request(
+    req: http.HttpRequest,
+    mut relay: JitoRelay,
+    send_key: str,
+    now_ms: u64,
+) -> Option<http.HttpResponse> needs { std.sys.Net } {
+    if req.path == "/state/jito/tips" && req.method == "GET" {
+        return .Some(handle_rest_jito_tips())
+    }
+    if req.path == "/state/jito/bundles" && req.method == "POST" {
+        return .Some(handle_rest_jito_bundles(req, mut relay, send_key, now_ms))
+    }
+    if req.path == "/state/jito/transactions" && req.method == "POST" {
+        return .Some(handle_rest_jito_transactions(req, mut relay, send_key, now_ms))
+    }
+    if req.path == "/state/jito/statuses" && req.method == "POST" {
+        return .Some(handle_rest_jito_statuses(req, mut relay, send_key, now_ms))
+    }
+    if req.path == "/state/jito/inflight" && req.method == "POST" {
+        return .Some(handle_rest_jito_inflight(req, mut relay, send_key, now_ms))
+    }
+    if req.path == JITO_BUNDLES_PATH && req.method == "POST" {
+        return .Some(handle_api_v1_bundles(req, mut relay, send_key, now_ms))
+    }
+    if req.path == JITO_TRANSACTIONS_PATH && req.method == "POST" {
+        return .Some(handle_api_v1_transactions(req, mut relay, send_key, now_ms))
+    }
+    .None
+}

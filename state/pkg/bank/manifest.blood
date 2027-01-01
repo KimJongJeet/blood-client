@@ -1,0 +1,1320 @@
+/// Solana snapshot `BankFields` manifest (`snapshots/<slot>/<slot>`) parser,
+/// `VersionedEpochStakes` dual-checksum scanner/extractor, SIMD-0215 `AccountsLtHash` tail parser,
+/// and Agave-compatible synthetic manifest encoder (`encode_test_manifest`).
+namespace bank
+
+priv const TAIL_SCAN_WINDOW_BYTES: u64 = 50_331_648 // 48 MiB
+priv const LTHASH_TAIL_SCAN_BYTES: u64 = 16_384     // 16 KiB
+priv const MIN_MAP_BYTES: u64 = 261
+priv const MIN_VOTE_ACCOUNT_RECORD_BYTES: u64 = 97
+priv const MIN_NODE_RECORD_BYTES: u64 = 80
+priv const DEFAULT_MIN_EPOCH: u64 = 100
+priv const MAX_EPOCH: u64 = 1_000_000
+priv const MAX_VOTE_STATE_VERSION_TAG: u32 = 4
+priv const MAX_STAKE_DELEGATIONS: u64 = 5_000_000
+priv const MAX_STAKE_HISTORY_ENTRIES: u64 = 4_096
+priv const STAKE_HISTORY_ENTRY_BYTES: u64 = 32
+priv const MAX_NODE_ACCOUNTS: u64 = 20_000
+priv const MAX_VOTES_PER_NODE: u64 = 256
+priv const MAX_AUTHORIZED_VOTERS: u64 = 20_000
+priv const AUTHORIZED_VOTER_ENTRY_BYTES: u64 = 64
+priv const FALLBACK_CANDIDATE_BATCH_CAP: u64 = 4_096
+
+priv const MAX_BLOCKHASH_AGES: u64 = 10_000
+priv const MAX_ANCESTORS: u64 = 2_000_000
+priv const MAX_HARD_FORKS: u64 = 10_000
+priv const BLOCKHASH_AGE_ENTRY_BYTES: u64 = 56
+priv const EPOCH_SCHEDULE_BYTES: u64 = 33
+priv const DIRECT_TAIL_LTHASH_MAX_BYTES: u64 = 4_096
+
+priv const TEST_VOTE_PROGRAM_ID: [u8; 32] = [
+    7, 97, 72, 29, 53, 116, 116, 187, 124, 77, 118, 36, 235, 211, 189, 179,
+    216, 53, 94, 115, 209, 16, 67, 252, 13, 163, 83, 128, 0, 0, 0, 0,
+]
+
+priv fn checked_add(a: u64, b: u64) -> Option<u64> {
+    let sum = std.u64.checked_add(a, b) catch { std.Overflow => return .None }
+    .Some(sum)
+}
+
+priv fn checked_mul(a: u64, b: u64) -> Option<u64> {
+    let prod = std.u64.checked_mul(a, b) catch { std.Overflow => return .None }
+    .Some(prod)
+}
+
+priv fn copy_key(src: [u8], off: u64) -> codec.Key {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = src[off + i]
+    }
+    codec.Key { bytes: out }
+}
+
+priv fn copy_48(src: [u8], off: u64) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0..48 {
+        out[i] = src[off + i]
+    }
+    out
+}
+
+priv fn is_zero_key(k: codec.Key) -> bool {
+    for i in 0..32 {
+        if k.bytes[i] != 0 { return false }
+    }
+    true
+}
+
+priv fn is_zero_48(b: [u8; 48]) -> bool {
+    for i in 0..48 {
+        if b[i] != 0 { return false }
+    }
+    true
+}
+
+priv fn cmp_key(a: codec.Key, b: codec.Key) -> Ordering {
+    for i in 0..32 {
+        if a.bytes[i] < b.bytes[i] { return Ordering.Less }
+        if a.bytes[i] > b.bytes[i] { return Ordering.Greater }
+    }
+    Ordering.Equal
+}
+
+priv fn cur_read_u8(buf: [u8], mut pos: u64) -> Option<u8> {
+    if pos >= buf.len() { return .None }
+    let v = buf[pos]
+    pos += 1
+    .Some(v)
+}
+
+priv fn cur_read_u32_le(buf: [u8], mut pos: u64) -> Option<u32> {
+    let .Some(end) = checked_add(pos, 4) else { return .None }
+    if end > buf.len() { return .None }
+    let v = std.bytes.load_u32_le(buf, pos)
+    pos = end
+    .Some(v)
+}
+
+priv fn cur_read_u64_le(buf: [u8], mut pos: u64) -> Option<u64> {
+    let .Some(end) = checked_add(pos, 8) else { return .None }
+    if end > buf.len() { return .None }
+    let v = std.bytes.load_u64_le(buf, pos)
+    pos = end
+    .Some(v)
+}
+
+priv fn cur_read_f64_le(buf: [u8], mut pos: u64) -> Option<f64> {
+    let .Some(bits) = cur_read_u64_le(buf, mut pos) else { return .None }
+    .Some(std.f64.from_bits(bits))
+}
+
+priv fn cur_read_key(buf: [u8], mut pos: u64) -> Option<codec.Key> {
+    let .Some(end) = checked_add(pos, 32) else { return .None }
+    if end > buf.len() { return .None }
+    let k = copy_key(buf, pos)
+    pos = end
+    .Some(k)
+}
+
+priv fn cur_skip(buf: [u8], mut pos: u64, n: u64) -> Option<()> {
+    let .Some(end) = checked_add(pos, n) else { return .None }
+    if end > buf.len() { return .None }
+    pos = end
+    .Some(())
+}
+
+priv fn is_all_zero_slice(buf: [u8], off: u64, len: u64) -> bool {
+    for i in 0..len {
+        if buf[off + i] != 0 { return false }
+    }
+    true
+}
+
+priv fn slices_eq_range(buf: [u8], off_a: u64, off_b: u64, len: u64) -> bool {
+    for i in 0..len {
+        if buf[off_a + i] != buf[off_b + i] { return false }
+    }
+    true
+}
+
+priv fn decode_epoch_schedule(buf: [u8], off: u64) -> Option<EpochSchedule> {
+    let .Some(end) = checked_add(off, EPOCH_SCHEDULE_BYTES) else { return .None }
+    if end > buf.len() { return .None }
+    let warmup_byte = buf[off + 16]
+    if warmup_byte > 1 { return .None }
+    let spe = std.bytes.load_u64_le(buf, off)
+    let offset = std.bytes.load_u64_le(buf, off + 8)
+    let first_normal_epoch = std.bytes.load_u64_le(buf, off + 17)
+    let first_normal_slot = std.bytes.load_u64_le(buf, off + 25)
+    .Some(EpochSchedule {
+        slots_per_epoch: spe,
+        leader_schedule_slot_offset: offset,
+        warmup: warmup_byte == 1,
+        first_normal_epoch,
+        first_normal_slot,
+    })
+}
+
+/// Parses the Agave `DeserializableVersionedBank` header from the start of `snapshots/<slot>/<slot>`
+/// with strict multi-field cross-validation (supporting both Agave 1.x populated `RentCollector`
+/// and Agave 2.x/3.x post-SIMD-0194 zeroed `RentCollector` + `epoch`, as well as optional legacy
+/// `accounts_data_len` and `fee_calculator` fields).
+pub fn parse_manifest_header(raw: [u8], expected_slot: Option<u64>) -> ManifestHeader fails { BankError } {
+    let pos: u64 = 0
+
+    // 1. BlockhashQueue
+    let .Some(last_hash_index) = cur_read_u64_le(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated BlockhashQueue.last_hash_index" }
+    }
+    let .Some(last_hash_tag) = cur_read_u8(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated BlockhashQueue.last_hash tag" }
+    }
+    let last_hash: Option<codec.Key> = match last_hash_tag {
+        0 => .None
+        1 => {
+            let .Some(h) = cur_read_key(raw, mut pos) else {
+                fail BankError.MalformedManifest { msg: "truncated BlockhashQueue.last_hash" }
+            }
+            .Some(h)
+        }
+        _ => fail BankError.MalformedManifest { msg: "invalid BlockhashQueue.last_hash Option tag" }
+    }
+    let .Some(ages_len) = cur_read_u64_le(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated BlockhashQueue.ages length" }
+    }
+    if ages_len > MAX_BLOCKHASH_AGES {
+        fail BankError.MalformedManifest { msg: "implausible BlockhashQueue.ages length" }
+    }
+    let .Some(ages_bytes) = checked_mul(ages_len, BLOCKHASH_AGE_ENTRY_BYTES) else {
+        fail BankError.MalformedManifest { msg: "BlockhashQueue.ages byte length overflow" }
+    }
+    let .Some(ages_end) = checked_add(pos, ages_bytes) else {
+        fail BankError.MalformedManifest { msg: "BlockhashQueue.ages offset overflow" }
+    }
+    if ages_end > raw.len() {
+        fail BankError.MalformedManifest { msg: "truncated BlockhashQueue.ages entries" }
+    }
+
+    let queue_lps: u64 = 0
+    let fallback_hash: codec.Key = codec.Key.zero()
+    let fallback_lps: u64 = 0
+    let best_hash_idx: u64 = 0
+    let have_best_age = false
+    let matched_last_idx = false
+    for _ in 0..ages_len {
+        let entry_hash = copy_key(raw, pos)
+        let entry_lps = std.bytes.load_u64_le(raw, pos + 32)
+        let entry_idx = std.bytes.load_u64_le(raw, pos + 40)
+        // entry_timestamp at pos + 48
+        pos += BLOCKHASH_AGE_ENTRY_BYTES
+        if last_hash is .Some(lh) && entry_hash == lh {
+            queue_lps = entry_lps
+        }
+        if entry_idx == last_hash_index {
+            best_hash_idx = entry_idx
+            fallback_hash = entry_hash
+            fallback_lps = entry_lps
+            have_best_age = true
+            matched_last_idx = true
+        } else if !matched_last_idx && (!have_best_age || entry_idx > best_hash_idx) {
+            best_hash_idx = entry_idx
+            fallback_hash = entry_hash
+            fallback_lps = entry_lps
+            have_best_age = true
+        }
+    }
+    let blockhash = match last_hash {
+        .Some(h) => h
+        .None => if have_best_age { fallback_hash } else { codec.Key.zero() }
+    }
+    if queue_lps == 0 && fallback_lps > 0 {
+        queue_lps = fallback_lps
+    }
+
+    let .Some(max_age) = cur_read_u64_le(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated BlockhashQueue.max_age" }
+    }
+    if max_age == 0 || max_age > MAX_BLOCKHASH_AGES {
+        fail BankError.MalformedManifest { msg: "implausible BlockhashQueue.max_age" }
+    }
+
+    // 2. AncestorsForSerialization: HashMap<Slot, usize>
+    let .Some(ancestors_len) = cur_read_u64_le(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated ancestors length" }
+    }
+    if ancestors_len > MAX_ANCESTORS {
+        fail BankError.MalformedManifest { msg: "implausible ancestors length" }
+    }
+    let .Some(ancestors_bytes) = checked_mul(ancestors_len, 16) else {
+        fail BankError.MalformedManifest { msg: "ancestors byte length overflow" }
+    }
+    let .Some(_) = cur_skip(raw, mut pos, ancestors_bytes) else {
+        fail BankError.MalformedManifest { msg: "truncated ancestors entries" }
+    }
+
+    // 3. hash(32), parent_hash(32), parent_slot(8)
+    let .Some(bank_hash) = cur_read_key(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated bank hash" }
+    }
+    let .Some(parent_bank_hash) = cur_read_key(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated parent_hash" }
+    }
+    let .Some(parent_slot) = cur_read_u64_le(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated parent_slot" }
+    }
+
+    // 4. HardForks: Vec<(Slot, usize)>
+    let .Some(hard_forks_len) = cur_read_u64_le(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated hard_forks length" }
+    }
+    if hard_forks_len > MAX_HARD_FORKS {
+        fail BankError.MalformedManifest { msg: "implausible hard_forks length" }
+    }
+    let .Some(hard_forks_bytes) = checked_mul(hard_forks_len, 16) else {
+        fail BankError.MalformedManifest { msg: "hard_forks byte length overflow" }
+    }
+    let .Some(_) = cur_skip(raw, mut pos, hard_forks_bytes) else {
+        fail BankError.MalformedManifest { msg: "truncated hard_forks entries" }
+    }
+
+    // 5. transaction_count, tick_height, signature_count, capitalization, max_tick_height
+    let .Some(transaction_count) = cur_read_u64_le(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated transaction_count" }
+    }
+    let .Some(_tick_height) = cur_read_u64_le(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated tick_height" }
+    }
+    let .Some(_signature_count) = cur_read_u64_le(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated signature_count" }
+    }
+    let .Some(capitalization) = cur_read_u64_le(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated capitalization" }
+    }
+    if capitalization == 0 {
+        fail BankError.MalformedManifest { msg: "bank header capitalization must be non-zero" }
+    }
+    let .Some(_max_tick_height) = cur_read_u64_le(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated max_tick_height" }
+    }
+
+    // 6. hashes_per_tick: Option<u64>, ticks_per_slot, ns_per_slot(u128), genesis_creation_time(i64), slots_per_year(f64)
+    let .Some(hpt_tag) = cur_read_u8(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated hashes_per_tick tag" }
+    }
+    match hpt_tag {
+        0 => {}
+        1 => {
+            let .Some(_) = cur_skip(raw, mut pos, 8) else {
+                fail BankError.MalformedManifest { msg: "truncated hashes_per_tick value" }
+            }
+        }
+        _ => fail BankError.MalformedManifest { msg: "invalid hashes_per_tick Option tag" }
+    }
+    let .Some(ticks_per_slot) = cur_read_u64_le(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated ticks_per_slot" }
+    }
+    if ticks_per_slot == 0 || ticks_per_slot > 10_000 {
+        fail BankError.MalformedManifest { msg: "implausible ticks_per_slot" }
+    }
+    let .Some(ns_lo) = cur_read_u64_le(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated ns_per_slot" }
+    }
+    let .Some(ns_hi) = cur_read_u64_le(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated ns_per_slot" }
+    }
+    if ns_lo == 0 && ns_hi == 0 {
+        fail BankError.MalformedManifest { msg: "ns_per_slot must be positive" }
+    }
+    let .Some(_genesis_creation_time) = cur_read_u64_le(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated genesis_creation_time" }
+    }
+    let .Some(slots_per_year) = cur_read_f64_le(raw, mut pos) else {
+        fail BankError.MalformedManifest { msg: "truncated slots_per_year" }
+    }
+    if !slots_per_year.is_finite() || slots_per_year < 1_000.0 || slots_per_year > 1_000_000_000_000.0 {
+        fail BankError.MalformedManifest { msg: "implausible slots_per_year" }
+    }
+
+    let after_spy = pos
+    let variants: [(u64, u64); 4] = [(8, 8), (8, 0), (0, 8), (0, 0)]
+
+    for vi in 0..4 {
+        let adl_skip = variants[vi].0
+        let fc_skip = variants[vi].1
+        let probe = after_spy
+
+        let .Some(_) = cur_skip(raw, mut probe, adl_skip) else { continue }
+        let .Some(slot) = cur_read_u64_le(raw, mut probe) else { continue }
+        let .Some(epoch) = cur_read_u64_le(raw, mut probe) else { continue }
+        let .Some(block_height) = cur_read_u64_le(raw, mut probe) else { continue }
+
+        if expected_slot is .Some(exp) && slot != exp { continue }
+        if (slot > 0 && parent_slot >= slot) || (slot == 0 && parent_slot != 0) { continue }
+        if epoch > MAX_EPOCH { continue }
+
+        // collector_id(32) + collector_fees(8)
+        let .Some(_) = cur_skip(raw, mut probe, 40) else { continue }
+
+        // optional legacy FeeCalculator(8)
+        let fc_lps: u64 = 0
+        if fc_skip == 8 {
+            let .Some(v) = cur_read_u64_le(raw, mut probe) else { continue }
+            fc_lps = v
+        }
+
+        // FeeRateGovernor: lamports_per_signature(8) + 4 * u64(32) + burn_percent(1)
+        let .Some(frg_lps) = cur_read_u64_le(raw, mut probe) else { continue }
+        let .Some(_) = cur_skip(raw, mut probe, 32) else { continue }
+        let .Some(fee_burn_pct) = cur_read_u8(raw, mut probe) else { continue }
+        if fee_burn_pct > 100 { continue }
+
+        // collected_rent(8)
+        let .Some(_) = cur_skip(raw, mut probe, 8) else { continue }
+
+        // RentCollector: epoch(8) + EpochSchedule(33) + slots_per_year(8) + Rent(8 + 8 + 1)
+        let .Some(rc_epoch) = cur_read_u64_le(raw, mut probe) else { continue }
+        let rc_es_off = probe
+        let .Some(_) = cur_skip(raw, mut probe, EPOCH_SCHEDULE_BYTES) else { continue }
+        let .Some(rc_spy) = cur_read_f64_le(raw, mut probe) else { continue }
+        let .Some(rc_lpby) = cur_read_u64_le(raw, mut probe) else { continue }
+        let .Some(exemption_threshold) = cur_read_f64_le(raw, mut probe) else { continue }
+        let .Some(rent_burn_pct) = cur_read_u8(raw, mut probe) else { continue }
+        if rent_burn_pct > 100 { continue }
+
+        let rc_is_zeroed = rc_epoch == 0
+            && is_all_zero_slice(raw, rc_es_off, EPOCH_SCHEDULE_BYTES)
+            && rc_spy == 0.0
+            && rc_lpby == 0
+            && exemption_threshold == 0.0
+            && rent_burn_pct == 0
+
+        // Bank.epoch_schedule(33)
+        let bank_es_off = probe
+        let .Some(bank_es) = decode_epoch_schedule(raw, bank_es_off) else { continue }
+        let .Some(_) = cur_skip(raw, mut probe, EPOCH_SCHEDULE_BYTES) else { continue }
+        if bank_es.slots_per_epoch < 4 { continue }
+
+        if !rc_is_zeroed {
+            if rc_epoch != epoch
+                || !slices_eq_range(raw, bank_es_off, rc_es_off, EPOCH_SCHEDULE_BYTES)
+                || !rc_spy.is_finite()
+                || std.f64.abs(rc_spy - slots_per_year) > 0.000001
+                || !exemption_threshold.is_finite()
+                || exemption_threshold <= 0.0
+            {
+                continue
+            }
+        }
+
+        let resolved_epoch = if epoch == 0 && (slot >= bank_es.slots_per_epoch || (rc_is_zeroed && slot > 0)) {
+            epoch_of_slot(bank_es, slot)
+        } else {
+            epoch
+        }
+
+        // Inflation: 6 * f64 (initial, terminal, taper, foundation, foundation_term, __unused)
+        let .Some(initial) = cur_read_f64_le(raw, mut probe) else { continue }
+        let .Some(terminal) = cur_read_f64_le(raw, mut probe) else { continue }
+        let .Some(taper) = cur_read_f64_le(raw, mut probe) else { continue }
+        let .Some(foundation) = cur_read_f64_le(raw, mut probe) else { continue }
+        let .Some(foundation_term) = cur_read_f64_le(raw, mut probe) else { continue }
+        let .Some(_unused_infl) = cur_read_f64_le(raw, mut probe) else { continue }
+
+        let inflation_valid = initial.is_finite()
+            && terminal.is_finite()
+            && taper.is_finite()
+            && foundation.is_finite()
+            && foundation_term.is_finite()
+            && initial >= 0.0 && initial <= 10.0
+            && terminal >= 0.0 && terminal <= 10.0
+            && taper >= 0.0 && taper <= 1.0
+            && foundation >= 0.0 && foundation <= 1.0
+            && foundation_term >= 0.0 && foundation_term <= 1_000.0
+        if !inflation_valid { continue }
+
+        let resolved_lps = if frg_lps > 0 {
+            frg_lps
+        } else if fc_lps > 0 {
+            fc_lps
+        } else if queue_lps > 0 {
+            queue_lps
+        } else {
+            5_000
+        }
+
+        return ManifestHeader {
+            slot,
+            parent_slot,
+            epoch: resolved_epoch,
+            block_height,
+            blockhash,
+            bank_hash,
+            parent_bank_hash,
+            capitalization,
+            transaction_count,
+            lamports_per_signature: resolved_lps,
+            ticks_per_slot,
+            slots_per_year,
+            epoch_schedule: bank_es,
+            inflation: InflationGovernor {
+                initial,
+                terminal,
+                taper,
+                foundation,
+                foundation_term,
+            },
+            header_end_offset: probe,
+        }
+    }
+
+    fail BankError.MalformedManifest { msg: "failed to self-validate Agave BankFields header" }
+}
+
+/// Extracts `VoteStateV4.bls_pubkey_compressed` (`Option<[u8; 48]>`) at exact SIMD-0185 / SIMD-0387
+/// offset `144..193` (`data[144]` = bincode Option tag, `data[145..193]` = 48-byte G1 key).
+/// Always non-fatal: returns `.None` for older VoteState versions (`tag != 3`), `Option::None`,
+/// shorter buffers, or all-zero keys.
+pub fn extract_vote_state_v4_bls_pubkey(data: [u8]) -> Option<[u8; 48]> {
+    if data.len() < 193 { return .None }
+    let tag = std.bytes.load_u32_le(data, 0)
+    if tag != 3 { return .None }
+    if data[144] != 1 { return .None }
+    let bls = copy_48(data, 145)
+    if is_zero_48(bls) { .None } else { .Some(bls) }
+}
+
+/// Validates and extracts `node_pubkey` at `data[4..36]` from `VoteStateVersions` bytes.
+/// Returns `.None` if `data` carries a corrupt `VoteStateVersions` tag (`> 4`).
+priv fn extract_vote_state_node_pubkey(data: [u8]) -> Option<Option<codec.Key>> {
+    if data.len() < 36 { return .Some(.None) }
+    let tag = std.bytes.load_u32_le(data, 0)
+    if tag > MAX_VOTE_STATE_VERSION_TAG { return .None }
+    let node_pk = copy_key(data, 4)
+    if is_zero_key(node_pk) { .Some(.None) } else { .Some(.Some(node_pk)) }
+}
+
+/// Decodes a raw 2,048-byte little-endian slice into `hash.LtHash`.
+priv fn decode_lthash_raw(buf: [u8], off: u64) -> hash.LtHash {
+    let limbs: [u16; 1024] = [0u16; 1024]
+    for i in 0..1024 {
+        limbs[i] = std.bytes.load_u16_le(buf, off + i * 2)
+    }
+    hash.LtHash { limbs }
+}
+
+/// Parses a 2,048-byte SIMD-0215 `AccountsLtHash` (`[u16; 1024]` LE) from the manifest tail
+/// following `VersionedEpochStakes`.
+///
+/// Supports:
+/// - Exact raw 2,048-byte `AccountsLtHash` slice (`buf.len() == 2048`),
+/// - Agave bincode `Option::Some(SerdeAccountsLtHash)` (`buf[0] == 1` + 2,048B + optional trailing),
+/// - Preceding `Option::None` + `Option::Some(SerdeAccountsLtHash)` (`buf[0..2] == [0, 1]` + 2,048B).
+pub fn parse_accounts_lthash_tail(buf: [u8]) -> Option<hash.LtHash> {
+    let n = buf.len()
+    if n > LTHASH_TAIL_SCAN_BYTES {
+        return .None
+    }
+    if n == ACCOUNTS_LTHASH_BYTES {
+        return .Some(decode_lthash_raw(buf, 0))
+    }
+    if n >= 1 + ACCOUNTS_LTHASH_BYTES && buf[0] == 1 {
+        return .Some(decode_lthash_raw(buf, 1))
+    }
+    if n >= 2 + ACCOUNTS_LTHASH_BYTES && buf[0] == 0 && buf[1] == 1 {
+        return .Some(decode_lthash_raw(buf, 2))
+    }
+    .None
+}
+
+/// Strictly parses a direct `AccountsLtHash` tail when no `VersionedEpochStakes` map precedes it
+/// (accepting only exact 2,048B raw, 2,049B `[1] + LtHash`, or 2,050B `[0, 1] + LtHash` buffers
+/// so corrupted `VersionedEpochStakes` maps starting with `map_len = 1` or arbitrary trailing
+/// `BankFields` are never misidentified as an `AccountsLtHash`).
+priv fn parse_accounts_lthash_exact_direct_tail(buf: [u8]) -> Option<hash.LtHash> {
+    let n = buf.len()
+    if n == ACCOUNTS_LTHASH_BYTES {
+        return .Some(decode_lthash_raw(buf, 0))
+    }
+    if n == 1 + ACCOUNTS_LTHASH_BYTES && buf[0] == 1 {
+        return .Some(decode_lthash_raw(buf, 1))
+    }
+    if n == 2 + ACCOUNTS_LTHASH_BYTES && buf[0] == 0 && buf[1] == 1 {
+        return .Some(decode_lthash_raw(buf, 2))
+    }
+    .None
+}
+
+/// Computes the exact SIMD-0215 `LtHash::checksum` (BLAKE3-256 over the 2,048 little-endian bytes).
+pub fn lthash_checksum(lt: hash.LtHash) -> [u8; 32] {
+    let out = std.bytes.Bytes.with_capacity(ACCOUNTS_LTHASH_BYTES)
+    for i in 0..1024 {
+        out.push_u16_le(lt.limbs[i])
+    }
+    std.hash.blake3(out.view_of())
+}
+
+/// Scans the final 16 KiB of `raw` backwards for a 2,048-byte `AccountsLtHash` whose BLAKE3-256
+/// checksum matches `expected_checksum` (matching `state/src/lattice.rs::Lattice::in_manifest`).
+pub fn find_lthash_in_manifest(raw: [u8], expected_checksum: [u8; 32]) -> Option<hash.LtHash> {
+    let n = raw.len()
+    if n < ACCOUNTS_LTHASH_BYTES { return .None }
+    let window_start = std.u64.saturating_sub(n, LTHASH_TAIL_SCAN_BYTES)
+    let last_start = n - ACCOUNTS_LTHASH_BYTES
+    let pos = last_start
+    while true {
+        let digest = std.hash.blake3(raw[pos..pos + ACCOUNTS_LTHASH_BYTES])
+        if digest.eq(expected_checksum) {
+            return .Some(decode_lthash_raw(raw, pos))
+        }
+        if pos <= window_start { break }
+        pos -= 1
+    }
+    .None
+}
+
+priv struct RawVoteEntry {
+    vote_pubkey: codec.Key
+    stake: u64
+    data_node_pubkey: Option<codec.Key>
+    bls_pubkey: Option<[u8; 48]>
+}
+
+priv struct ParsedEpochMap {
+    epochs: Vec<(u64, Vec<EpochVoteStake>)>
+    accounts_lthash: Option<hash.LtHash>
+    end_offset: u64
+}
+
+priv fn parsed_map_contains_epoch(m: ParsedEpochMap, target: u64) -> bool {
+    for i in 0..m.epochs.len() {
+        if m.epochs[i].0 == target { return true }
+    }
+    false
+}
+
+priv fn parsed_map_has_near_epoch(m: ParsedEpochMap, target: u64) -> bool {
+    let lo = std.u64.saturating_sub(target, 10)
+    let hi = std.u64.saturating_add(target, 2)
+    for i in 0..m.epochs.len() {
+        let ep = m.epochs[i].0
+        if ep >= lo && ep <= hi { return true }
+    }
+    false
+}
+
+priv fn parsed_map_max_epoch(m: ParsedEpochMap) -> u64 {
+    let n = m.epochs.len()
+    if n == 0 { 0 } else { m.epochs[n - 1].0 }
+}
+
+priv fn parsed_map_better(cand: ParsedEpochMap, cur: ParsedEpochMap, expected_epoch: Option<u64>) -> bool {
+    let cand_exact = match expected_epoch {
+        .Some(e) => parsed_map_contains_epoch(cand, e)
+        .None => false
+    }
+    let cur_exact = match expected_epoch {
+        .Some(e) => parsed_map_contains_epoch(cur, e)
+        .None => false
+    }
+    if cand_exact != cur_exact { return cand_exact }
+
+    let cand_near = match expected_epoch {
+        .Some(e) => parsed_map_has_near_epoch(cand, e)
+        .None => false
+    }
+    let cur_near = match expected_epoch {
+        .Some(e) => parsed_map_has_near_epoch(cur, e)
+        .None => false
+    }
+    if cand_near != cur_near { return cand_near }
+
+    if cand.epochs.len() != cur.epochs.len() {
+        return cand.epochs.len() > cur.epochs.len()
+    }
+    let cand_max = parsed_map_max_epoch(cand)
+    let cur_max = parsed_map_max_epoch(cur)
+    if cand_max != cur_max { return cand_max > cur_max }
+
+    cand.end_offset > cur.end_offset
+}
+
+priv fn has_exact_expected(best: Option<ParsedEpochMap>, expected_epoch: Option<u64>) -> bool {
+    if best is .Some(found) {
+        if expected_epoch is .Some(target) {
+            return parsed_map_contains_epoch(found, target)
+        }
+    }
+    false
+}
+
+/// Zero-allocation O(1) header + first-vote-account sanity check at `pos`.
+priv fn quick_header_check(buf: [u8], pos: u64, min_epoch: u64) -> Option<u64> {
+    let map_len = buf[pos]
+    if map_len == 0 || map_len.to_u64() > MAX_EPOCH_MAP_LEN { return .None }
+    if !is_all_zero_slice(buf, pos + 1, 7) { return .None }
+    if !is_all_zero_slice(buf, pos + 16, 4) { return .None }
+    if !is_all_zero_slice(buf, pos + 22, 6) { return .None }
+
+    let first_epoch = std.bytes.load_u64_le(buf, pos + 8)
+    if first_epoch < min_epoch || first_epoch > MAX_EPOCH { return .None }
+
+    let vote_accounts_len = std.bytes.load_u64_le(buf, pos + 20)
+    if vote_accounts_len == 0 || vote_accounts_len > MAX_VOTE_ACCOUNTS { return .None }
+
+    let remaining = buf.len() - (pos + 28)
+    let .Some(min_needed) = checked_mul(vote_accounts_len, MIN_VOTE_ACCOUNT_RECORD_BYTES) else { return .None }
+    if remaining < min_needed { return .None }
+
+    let data_len = std.bytes.load_u64_le(buf, pos + 76)
+    if data_len > MAX_VOTE_ACCOUNT_DATA_LEN { return .None }
+
+    let data_start = pos + 84
+    let .Some(after_data) = checked_add(data_start, data_len) else { return .None }
+    let .Some(exec_offset) = checked_add(after_data, 32) else { return .None }
+    let .Some(entry_end) = checked_add(exec_offset, 9) else { return .None }
+    if entry_end > buf.len() { return .None }
+    if buf[exec_offset] > 1 { return .None }
+
+    if data_len >= 36 {
+        let tag = std.bytes.load_u32_le(buf, data_start)
+        if tag > MAX_VOTE_STATE_VERSION_TAG { return .None }
+    }
+
+    .Some(first_epoch)
+}
+
+/// Exact Agave SIMD-0180 sort: descending by `stake`, tie-breaking descending by `vote_pubkey`.
+priv fn sort_epoch_vote_stakes(mut items: Vec<EpochVoteStake>) {
+    items.sort_unstable_by { a, b =>
+        if b.stake != a.stake {
+            if b.stake < a.stake { Ordering.Less } else { Ordering.Greater }
+        } else {
+            cmp_key(b.vote_pubkey, a.vote_pubkey)
+        }
+    }
+}
+
+/// Parses the post-`stake_delegations` tail of one `VersionedEpochStakes::Current` entry
+/// and enforces both exact 0-lamport stake checksums (`sum(vote_stakes) == total_stake == sum(node_stakes)`).
+priv fn parse_epoch_stakes_tail(
+    buf: [u8],
+    mut pos: u64,
+    vote_stake_sum: u64,
+    raw_votes: [RawVoteEntry],
+) -> Option<Vec<EpochVoteStake>> {
+    let .Some(_unused) = cur_read_u64_le(buf, mut pos) else { return .None }
+    let .Some(stakes_epoch) = cur_read_u64_le(buf, mut pos) else { return .None }
+    if stakes_epoch > MAX_EPOCH { return .None }
+
+    let .Some(stake_history_len) = cur_read_u64_le(buf, mut pos) else { return .None }
+    if stake_history_len > MAX_STAKE_HISTORY_ENTRIES { return .None }
+    let .Some(history_bytes) = checked_mul(stake_history_len, STAKE_HISTORY_ENTRY_BYTES) else { return .None }
+    let .Some(_) = cur_skip(buf, mut pos, history_bytes) else { return .None }
+
+    // CHECKSUM #1: exact 0-lamport match against sum(vote_accounts.stake).
+    let .Some(total_stake) = cur_read_u64_le(buf, mut pos) else { return .None }
+    if total_stake != vote_stake_sum { return .None }
+
+    // node_id_to_vote_accounts: HashMap<Pubkey, NodeVoteAccounts>
+    let .Some(nodes_len) = cur_read_u64_le(buf, mut pos) else { return .None }
+    if nodes_len == 0 || nodes_len > MAX_NODE_ACCOUNTS { return .None }
+    let remaining = buf.len() - pos
+    let .Some(min_nodes_bytes) = checked_mul(nodes_len, MIN_NODE_RECORD_BYTES) else { return .None }
+    if remaining < min_nodes_bytes { return .None }
+
+    let seen_nodes: std.BTreeSet<codec.Key> = std.BTreeSet.new()
+    let vote_to_node: std.BTreeMap<codec.Key, codec.Key> = std.BTreeMap.new()
+    let node_stake_sum: u64 = 0
+    let active_nodes: u64 = 0
+
+    for _ in 0..nodes_len {
+        let .Some(node_pubkey) = cur_read_key(buf, mut pos) else { return .None }
+        if !seen_nodes.insert(node_pubkey) { return .None }
+
+        let .Some(vote_vec_len) = cur_read_u64_le(buf, mut pos) else { return .None }
+        if vote_vec_len == 0 || vote_vec_len > MAX_VOTES_PER_NODE { return .None }
+        let .Some(votes_bytes) = checked_mul(vote_vec_len, 32) else { return .None }
+        let .Some(need_bytes) = checked_add(votes_bytes, 8) else { return .None }
+        if buf.len() - pos < need_bytes { return .None }
+
+        for _ in 0..vote_vec_len {
+            let .Some(vote_pk) = cur_read_key(buf, mut pos) else { return .None }
+            vote_to_node.insert(vote_pk, node_pubkey)
+        }
+
+        let .Some(node_total_stake) = cur_read_u64_le(buf, mut pos) else { return .None }
+        let .Some(next_node_sum) = checked_add(node_stake_sum, node_total_stake) else { return .None }
+        node_stake_sum = next_node_sum
+        if node_total_stake > 0 {
+            if is_zero_key(node_pubkey) { return .None }
+            active_nodes += 1
+        }
+    }
+
+    // CHECKSUM #2: exact 0-lamport match against sum(node_total_stake).
+    if node_stake_sum != total_stake { return .None }
+
+    // epoch_authorized_voters: HashMap<Pubkey, Pubkey>
+    let .Some(auth_len) = cur_read_u64_le(buf, mut pos) else { return .None }
+    if auth_len > MAX_AUTHORIZED_VOTERS { return .None }
+    let .Some(auth_bytes) = checked_mul(auth_len, AUTHORIZED_VOTER_ENTRY_BYTES) else { return .None }
+    let .Some(_) = cur_skip(buf, mut pos, auth_bytes) else { return .None }
+
+    // Build sorted SIMD-0180 EpochVoteStake entries, excluding zero-stake accounts.
+    let vote_stakes: Vec<EpochVoteStake> = Vec.with_capacity(raw_votes.len())
+    let active_vote_sum: u64 = 0
+
+    for i in 0..raw_votes.len() {
+        let rv = raw_votes[i]
+        if rv.stake == 0 { continue }
+        if is_zero_key(rv.vote_pubkey) { return .None }
+
+        let resolved_node: Option<codec.Key> = match vote_to_node.get_cloned(rv.vote_pubkey) {
+            .Some(npk) => if !is_zero_key(npk) {
+                .Some(npk)
+            } else {
+                rv.data_node_pubkey
+            }
+            .None => rv.data_node_pubkey
+        }
+        let .Some(node_pubkey) = resolved_node else { return .None }
+
+        let .Some(next_active) = checked_add(active_vote_sum, rv.stake) else { return .None }
+        active_vote_sum = next_active
+
+        vote_stakes.push(EpochVoteStake {
+            vote_pubkey: rv.vote_pubkey,
+            node_pubkey,
+            stake: rv.stake,
+            bls_pubkey: rv.bls_pubkey,
+        })
+    }
+
+    if active_vote_sum != total_stake || vote_stakes.is_empty() || active_nodes == 0 {
+        return .None
+    }
+
+    sort_epoch_vote_stakes(mut vote_stakes)
+    .Some(vote_stakes)
+}
+
+/// Strictly parses an entire `HashMap<Epoch, VersionedEpochStakes>` starting at `start`.
+priv fn try_parse_epoch_stakes_map(buf: [u8], start: u64, min_epoch: u64) -> Option<ParsedEpochMap> {
+    let pos = start
+    let .Some(map_len) = cur_read_u64_le(buf, mut pos) else { return .None }
+    if map_len == 0 || map_len > MAX_EPOCH_MAP_LEN { return .None }
+
+    let epochs: Vec<(u64, Vec<EpochVoteStake>)> = Vec.with_capacity(map_len)
+    let seen_epochs: std.BTreeSet<u64> = std.BTreeSet.new()
+    let strides: [u64; 3] = [105, 104, 96]
+
+    for _ in 0..map_len {
+        let .Some(epoch) = cur_read_u64_le(buf, mut pos) else { return .None }
+        if epoch < min_epoch || epoch > MAX_EPOCH || !seen_epochs.insert(epoch) {
+            return .None
+        }
+
+        let .Some(variant) = cur_read_u32_le(buf, mut pos) else { return .None }
+        if variant != 0 { return .None }
+
+        let .Some(vote_accounts_len) = cur_read_u64_le(buf, mut pos) else { return .None }
+        if vote_accounts_len == 0 || vote_accounts_len > MAX_VOTE_ACCOUNTS { return .None }
+        let .Some(min_votes_bytes) = checked_mul(vote_accounts_len, MIN_VOTE_ACCOUNT_RECORD_BYTES) else { return .None }
+        if buf.len() - pos < min_votes_bytes { return .None }
+
+        let raw_votes: Vec<RawVoteEntry> = Vec.with_capacity(vote_accounts_len)
+        let seen_vote_keys: std.BTreeSet<codec.Key> = std.BTreeSet.new()
+        let vote_stake_sum: u64 = 0
+
+        for _ in 0..vote_accounts_len {
+            let .Some(vote_pubkey) = cur_read_key(buf, mut pos) else { return .None }
+            if !seen_vote_keys.insert(vote_pubkey) { return .None }
+
+            let .Some(stake) = cur_read_u64_le(buf, mut pos) else { return .None }
+            let .Some(next_sum) = checked_add(vote_stake_sum, stake) else { return .None }
+            vote_stake_sum = next_sum
+
+            // AccountSharedData
+            let .Some(_lamports) = cur_read_u64_le(buf, mut pos) else { return .None }
+            let .Some(data_len) = cur_read_u64_le(buf, mut pos) else { return .None }
+            if data_len > MAX_VOTE_ACCOUNT_DATA_LEN { return .None }
+            let .Some(data_end) = checked_add(pos, data_len) else { return .None }
+            if data_end > buf.len() { return .None }
+            let data_slice = buf[pos..data_end]
+            pos = data_end
+
+            let .Some(data_node_pubkey) = extract_vote_state_node_pubkey(data_slice) else { return .None }
+            let bls_pubkey = extract_vote_state_v4_bls_pubkey(data_slice)
+
+            let .Some(_owner) = cur_read_key(buf, mut pos) else { return .None }
+            let .Some(executable) = cur_read_u8(buf, mut pos) else { return .None }
+            if executable > 1 { return .None }
+            let .Some(_rent_epoch) = cur_read_u64_le(buf, mut pos) else { return .None }
+
+            raw_votes.push(RawVoteEntry { vote_pubkey, stake, data_node_pubkey, bls_pubkey })
+        }
+
+        if vote_stake_sum == 0 { return .None }
+
+        let .Some(stake_delegations_len) = cur_read_u64_le(buf, mut pos) else { return .None }
+        if stake_delegations_len > MAX_STAKE_DELEGATIONS { return .None }
+
+        let parsed_votes: Option<Vec<EpochVoteStake>> = if stake_delegations_len == 0 {
+            parse_epoch_stakes_tail(buf, mut pos, vote_stake_sum, raw_votes.view_of())
+        } else {
+            let matched: Option<Vec<EpochVoteStake>> = .None
+            for si in 0..3 {
+                let .Some(skip_bytes) = checked_mul(stake_delegations_len, strides[si]) else { continue }
+                let probe = pos
+                let .Some(_) = cur_skip(buf, mut probe, skip_bytes) else { continue }
+                if parse_epoch_stakes_tail(buf, mut probe, vote_stake_sum, raw_votes.view_of()) is .Some(vs) {
+                    pos = probe
+                    matched = .Some(move vs)
+                    break
+                }
+            }
+            move matched
+        }
+
+        let .Some(votes_vec) = move parsed_votes else { return .None }
+        epochs.push((epoch, move votes_vec))
+    }
+
+    // Sort epochs ascending by epoch number.
+    epochs.sort_unstable_by { a, b =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+    }
+
+    let accounts_lthash = parse_accounts_lthash_tail(buf[pos..])
+    .Some(ParsedEpochMap {
+        epochs: move epochs,
+        accounts_lthash,
+        end_offset: pos,
+    })
+}
+
+/// Scans unaligned candidate offsets `pos in start_pos..=end_pos` for a valid
+/// `HashMap<Epoch, VersionedEpochStakes>` starting at `pos`.
+priv fn scan_range(
+    buf: [u8],
+    start_pos: u64,
+    end_pos: u64,
+    expected_epoch: Option<u64>,
+) -> Option<ParsedEpochMap> {
+    if buf.len() < MIN_MAP_BYTES || start_pos > end_pos || end_pos > buf.len() - MIN_MAP_BYTES {
+        return .None
+    }
+
+    let min_epoch = match expected_epoch {
+        .Some(e) => {
+            let s = std.u64.saturating_sub(e, 10)
+            if s < DEFAULT_MIN_EPOCH { s } else { DEFAULT_MIN_EPOCH }
+        }
+        .None => DEFAULT_MIN_EPOCH
+    }
+    let has_priority = expected_epoch.is_some()
+    let prio_lo = match expected_epoch {
+        .Some(e) => std.u64.saturating_sub(e, 10)
+        .None => 0
+    }
+    let prio_hi = match expected_epoch {
+        .Some(e) => std.u64.saturating_add(e, 2)
+        .None => MAX_EPOCH
+    }
+
+    let w_start = (start_pos + 14) & 0xffff_ffff_ffff_fffcu64
+    let w_end = (end_pos + 14) & 0xffff_ffff_ffff_fffcu64
+
+    let best: Option<ParsedEpochMap> = .None
+    let fallback_candidates: Vec<u64> = []
+
+    let w = w_start
+    while w <= w_end {
+        if std.bytes.load_u32_le(buf, w) == 0 {
+            let skip_zero_prefix = w >= 14 && std.bytes.load_u32_le(buf, w - 14) == 0
+            if !skip_zero_prefix {
+                let shift: u64 = 14
+                while shift >= 11 {
+                    if w >= shift {
+                        let pos = w - shift
+                        if pos >= start_pos && pos <= end_pos {
+                            if quick_header_check(buf, pos, min_epoch) is .Some(first_epoch) {
+                                let is_priority = !has_priority || (first_epoch >= prio_lo && first_epoch <= prio_hi)
+                                if is_priority {
+                                    if try_parse_epoch_stakes_map(buf, pos, min_epoch) is .Some(parsed) {
+                                        let take = match best {
+                                            .None => true
+                                            .Some(cur) => parsed_map_better(parsed, cur, expected_epoch)
+                                        }
+                                        if take { best = .Some(move parsed) }
+                                    }
+                                } else if !has_exact_expected(best, expected_epoch) {
+                                    fallback_candidates.push(pos)
+                                    if fallback_candidates.len() >= FALLBACK_CANDIDATE_BATCH_CAP {
+                                        for ci in 0..fallback_candidates.len() {
+                                            let cand_pos = fallback_candidates[ci]
+                                            if try_parse_epoch_stakes_map(buf, cand_pos, min_epoch) is .Some(parsed) {
+                                                let take = match best {
+                                                    .None => true
+                                                    .Some(cur) => parsed_map_better(parsed, cur, expected_epoch)
+                                                }
+                                                if take { best = .Some(move parsed) }
+                                            }
+                                        }
+                                        fallback_candidates.clear()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    shift -= 1
+                }
+            }
+        }
+        w += 4
+    }
+
+    if !has_exact_expected(best, expected_epoch) {
+        for ci in 0..fallback_candidates.len() {
+            let cand_pos = fallback_candidates[ci]
+            if try_parse_epoch_stakes_map(buf, cand_pos, min_epoch) is .Some(parsed) {
+                let take = match best {
+                    .None => true
+                    .Some(cur) => parsed_map_better(parsed, cur, expected_epoch)
+                }
+                if take { best = .Some(move parsed) }
+            }
+        }
+    }
+
+    move best
+}
+
+priv fn scan_epoch_stakes_optional(buf: [u8], expected_epoch: Option<u64>) -> Option<ParsedEpochMap> {
+    if buf.len() < MIN_MAP_BYTES { return .None }
+    let max_start = buf.len() - MIN_MAP_BYTES
+    let tail_raw = std.u64.saturating_sub(buf.len(), TAIL_SCAN_WINDOW_BYTES)
+    let tail_start = if tail_raw < max_start { tail_raw } else { max_start }
+
+    // Fast path: scan the final 48 MiB window first where VersionedEpochStakes lives on mainnet.
+    let best = scan_range(buf, tail_start, max_start, expected_epoch)
+
+    let satisfied_in_tail = match best {
+        .None => false
+        .Some(found) => match expected_epoch {
+            .None => true
+            .Some(target) => parsed_map_contains_epoch(found, target)
+        }
+    }
+
+    if !satisfied_in_tail && tail_start > 0 {
+        let prefix_end = if tail_start - 1 < max_start { tail_start - 1 } else { max_start }
+        if scan_range(buf, 0, prefix_end, expected_epoch) is .Some(prefix_best) {
+            let take = match best {
+                .None => true
+                .Some(cur) => parsed_map_better(prefix_best, cur, expected_epoch)
+            }
+            if take { best = .Some(move prefix_best) }
+        }
+    }
+
+    move best
+}
+
+/// Scans `raw` for a dual-checksum-validated `VersionedEpochStakes` map and optional trailing
+/// `AccountsLtHash`. Fails with `BankError.MalformedManifest` if no valid map is located.
+pub fn parse_manifest_epoch_stakes(
+    raw: [u8],
+    expected_epoch: Option<u64>,
+) -> (Vec<(u64, Vec<EpochVoteStake>)>, Option<hash.LtHash>) fails { BankError } {
+    if raw.len() < MIN_MAP_BYTES {
+        fail BankError.MalformedManifest { msg: "snapshot manifest buffer too small for VersionedEpochStakes" }
+    }
+    let .Some(found) = scan_epoch_stakes_optional(raw, expected_epoch) else {
+        fail BankError.MalformedManifest { msg: "failed to locate valid VersionedEpochStakes map in manifest" }
+    }
+    (move found.epochs, found.accounts_lthash)
+}
+
+/// Full `snapshots/<slot>/<slot>` manifest parser: validates the Agave `BankFields` header,
+/// locates and checksum-verifies `VersionedEpochStakes` (if present), and extracts `AccountsLtHash`.
+priv fn parse_manifest_impl(raw: [u8]) -> BankManifest fails { BankError } {
+    if raw.len() > MAX_MANIFEST_BYTES {
+        fail BankError.MalformedManifest { msg: "manifest exceeds MAX_MANIFEST_BYTES limit" }
+    }
+    let hdr = parse_manifest_header(raw, .None)?
+    let tail = raw[hdr.header_end_offset..]
+
+    let epoch_stakes: Vec<(u64, Vec<EpochVoteStake>)> = []
+    let accounts_lthash: Option<hash.LtHash> = .None
+
+    if scan_epoch_stakes_optional(tail, .Some(hdr.epoch)) is .Some(found) {
+        epoch_stakes = move found.epochs
+        accounts_lthash = found.accounts_lthash
+    } else {
+        accounts_lthash = parse_accounts_lthash_exact_direct_tail(tail)
+    }
+
+    BankManifest {
+        slot: hdr.slot,
+        parent_slot: hdr.parent_slot,
+        epoch: hdr.epoch,
+        block_height: hdr.block_height,
+        blockhash: hdr.blockhash,
+        parent_bank_hash: hdr.parent_bank_hash,
+        capitalization: hdr.capitalization,
+        transaction_count: hdr.transaction_count,
+        lamports_per_signature: hdr.lamports_per_signature,
+        epoch_schedule: hdr.epoch_schedule,
+        inflation: hdr.inflation,
+        accounts_lthash,
+        epoch_stakes: move epoch_stakes,
+    }
+}
+
+priv fn push_f64_le(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u64_le(std.f64.to_bits(v))
+}
+
+priv fn push_epoch_schedule(mut out: std.bytes.Bytes, es: EpochSchedule) {
+    out.push_u64_le(es.slots_per_epoch)
+    out.push_u64_le(es.leader_schedule_slot_offset)
+    out.push_byte(if es.warmup { 1u8 } else { 0u8 })
+    out.push_u64_le(es.first_normal_epoch)
+    out.push_u64_le(es.first_normal_slot)
+}
+
+/// Encodes a valid Agave `HashMap<Epoch, VersionedEpochStakes>` bincode map (passing both Checksum #1
+/// and Checksum #2, and embedding VoteStateV4 48-byte BLS pubkeys at offset 144..193 when present).
+pub fn encode_epoch_stakes_map_bytes(epoch_stakes: [(u64, Vec<EpochVoteStake>)]) -> Vec<u8> {
+    // Count epochs that have at least one positive-stake entry.
+    let valid_count: u64 = 0
+    for ei in 0..epoch_stakes.len() {
+        let votes = epoch_stakes[ei].1.view_of()
+        let sum: u64 = 0
+        for vi in 0..votes.len() {
+            sum = std.u64.saturating_add(sum, votes[vi].stake)
+        }
+        if !votes.is_empty() && sum > 0 {
+            valid_count += 1
+        }
+    }
+    if valid_count == 0 { return [] }
+
+    let out = std.bytes.Bytes.with_capacity(512 * valid_count)
+    out.push_u64_le(valid_count)
+
+    for ei in 0..epoch_stakes.len() {
+        let ep = epoch_stakes[ei].0
+        let votes = epoch_stakes[ei].1.view_of()
+        let sum: u64 = 0
+        for vi in 0..votes.len() {
+            sum = std.u64.saturating_add(sum, votes[vi].stake)
+        }
+        if votes.is_empty() || sum == 0 { continue }
+
+        out.push_u64_le(ep)
+        out.push_u32_le(0u32) // VersionedEpochStakes::Current
+        out.push_u64_le(votes.len())
+
+        let by_node: std.BTreeMap<codec.Key, (Vec<codec.Key>, u64)> = std.BTreeMap.new()
+        let node_order: Vec<codec.Key> = []
+
+        for vi in 0..votes.len() {
+            let v = votes[vi]
+            out.push_bytes(v.vote_pubkey.bytes)
+            out.push_u64_le(v.stake)
+
+            // AccountSharedData
+            out.push_u64_le(27_074_400) // lamports
+            if v.bls_pubkey is .Some(bls) {
+                // VoteStateV4 (tag = 3): 200 bytes with Option::Some(bls48) at 144..193
+                out.push_u64_le(200)
+                out.push_u32_le(3u32)
+                out.push_bytes(v.node_pubkey.bytes)
+                for _ in 36..144 { out.push_byte(0u8) }
+                out.push_byte(1u8)
+                out.push_bytes(bls)
+                for _ in 193..200 { out.push_byte(0u8) }
+            } else {
+                // VoteStateV3 (tag = 2): 64 bytes
+                out.push_u64_le(64)
+                out.push_u32_le(2u32)
+                out.push_bytes(v.node_pubkey.bytes)
+                for _ in 36..64 { out.push_byte(0u8) }
+            }
+            out.push_bytes(TEST_VOTE_PROGRAM_ID)
+            out.push_byte(0u8) // executable = false
+            out.push_u64_le(std.u64.MAX) // rent_epoch
+
+            if by_node.get_cloned(v.node_pubkey) is .Some(existing) {
+                let list = existing.0
+                list.push(v.vote_pubkey)
+                let next_stake = std.u64.saturating_add(existing.1, v.stake)
+                by_node.insert(v.node_pubkey, (move list, next_stake))
+            } else {
+                let list: Vec<codec.Key> = []
+                list.push(v.vote_pubkey)
+                node_order.push(v.node_pubkey)
+                by_node.insert(v.node_pubkey, (move list, v.stake))
+            }
+        }
+
+        // stake_delegations (0), unused (0), stakes_epoch (ep), stake_history (0)
+        out.push_u64_le(0)
+        out.push_u64_le(0)
+        out.push_u64_le(ep)
+        out.push_u64_le(0)
+
+        // total_stake (Checksum #1)
+        out.push_u64_le(sum)
+
+        // node_id_to_vote_accounts (Checksum #2)
+        out.push_u64_le(node_order.len())
+        for ni in 0..node_order.len() {
+            let npk = node_order[ni]
+            if by_node.get_cloned(npk) is .Some(entry) {
+                let vlist = entry.0
+                let nstake = entry.1
+                out.push_bytes(npk.bytes)
+                out.push_u64_le(vlist.len())
+                for k in 0..vlist.len() {
+                    out.push_bytes(vlist[k].bytes)
+                }
+                out.push_u64_le(nstake)
+            }
+        }
+
+        // epoch_authorized_voters
+        out.push_u64_le(votes.len())
+        for vi in 0..votes.len() {
+            let v = votes[vi]
+            out.push_bytes(v.vote_pubkey.bytes)
+            out.push_bytes(v.node_pubkey.bytes)
+        }
+    }
+
+    out.into_vec()
+}
+
+/// Synthesizes a valid Agave-compatible bincode `BankFields` manifest (header + optional
+/// `VersionedEpochStakes` map + optional SIMD-0215 `AccountsLtHash` tail) using the standard
+/// mainnet `DEFAULT_SLOTS_PER_YEAR`.
+pub fn encode_test_manifest(m: BankManifest) -> Vec<u8> {
+    encode_test_manifest_with_slots_per_year(m, DEFAULT_SLOTS_PER_YEAR)
+}
+
+/// Synthesizes a valid Agave-compatible bincode `BankFields` manifest with an explicit `slots_per_year`.
+pub fn encode_test_manifest_with_slots_per_year(m: BankManifest, slots_per_year: f64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4096)
+
+    // 1. BlockhashQueue
+    out.push_u64_le(300) // last_hash_index
+    if !is_zero_key(m.blockhash) {
+        out.push_byte(1u8) // last_hash = Some(m.blockhash)
+        out.push_bytes(m.blockhash.bytes)
+        out.push_u64_le(1) // ages.len = 1
+        out.push_bytes(m.blockhash.bytes)
+        out.push_u64_le(m.lamports_per_signature)
+        out.push_u64_le(300)
+        out.push_u64_le(1_770_000_000_000)
+    } else {
+        out.push_byte(0u8) // last_hash = None
+        out.push_u64_le(0) // ages.len = 0
+    }
+    out.push_u64_le(300) // max_age
+
+    // 2. AncestorsForSerialization: HashMap<Slot, usize>
+    if m.slot > 0 && m.parent_slot < m.slot {
+        out.push_u64_le(2)
+        out.push_u64_le(m.parent_slot)
+        out.push_u64_le(1)
+        out.push_u64_le(m.slot)
+        out.push_u64_le(0)
+    } else {
+        out.push_u64_le(1)
+        out.push_u64_le(m.slot)
+        out.push_u64_le(0)
+    }
+
+    // 3. hash(32), parent_hash(32), parent_slot(8)
+    let bank_hash_placeholder: [u8; 32] = [0x11u8; 32]
+    out.push_bytes(bank_hash_placeholder)
+    out.push_bytes(m.parent_bank_hash.bytes)
+    out.push_u64_le(m.parent_slot)
+
+    // 4. HardForks: Vec<(Slot, usize)>
+    out.push_u64_le(0)
+
+    // 5. transaction_count, tick_height, signature_count, capitalization, max_tick_height
+    out.push_u64_le(m.transaction_count)
+    out.push_u64_le(std.u64.saturating_mul(m.slot, 64))
+    out.push_u64_le(10)
+    out.push_u64_le(m.capitalization)
+    out.push_u64_le(std.u64.saturating_mul(std.u64.saturating_add(m.slot, 1), 64))
+
+    // 6. hashes_per_tick, ticks_per_slot, ns_per_slot(u128), genesis_creation_time(i64), slots_per_year(f64)
+    out.push_byte(1u8)
+    out.push_u64_le(12_500)
+    out.push_u64_le(64)
+    out.push_u64_le(400_000_000) // ns_per_slot lo
+    out.push_u64_le(0)           // ns_per_slot hi
+    out.push_u64_le(1_584_368_940) // genesis_creation_time
+    push_f64_le(mut out, slots_per_year)
+
+    // 7. accounts_data_len, slot, epoch, block_height, collector_id(32), collector_fees(8)
+    out.push_u64_le(100_000_000)
+    out.push_u64_le(m.slot)
+    out.push_u64_le(m.epoch)
+    out.push_u64_le(m.block_height)
+    let collector_id: [u8; 32] = [0x33u8; 32]
+    out.push_bytes(collector_id)
+    out.push_u64_le(0)
+
+    // 8. FeeCalculator(8) + FeeRateGovernor(41) + collected_rent(8)
+    out.push_u64_le(m.lamports_per_signature)
+    out.push_u64_le(m.lamports_per_signature)
+    out.push_u64_le(10_000)
+    out.push_u64_le(20_000)
+    out.push_u64_le(m.lamports_per_signature)
+    out.push_u64_le(100_000)
+    out.push_byte(50u8) // burn_percent
+    out.push_u64_le(0)  // collected_rent
+
+    // 9. RentCollector: epoch(8) + EpochSchedule(33) + slots_per_year(8) + Rent(17)
+    out.push_u64_le(m.epoch)
+    push_epoch_schedule(mut out, m.epoch_schedule)
+    push_f64_le(mut out, slots_per_year)
+    out.push_u64_le(3_480)
+    push_f64_le(mut out, 2.0)
+    out.push_byte(50u8)
+
+    // 10. Bank.epoch_schedule(33)
+    push_epoch_schedule(mut out, m.epoch_schedule)
+
+    // 11. Inflation (6 * f64)
+    push_f64_le(mut out, m.inflation.initial)
+    push_f64_le(mut out, m.inflation.terminal)
+    push_f64_le(mut out, m.inflation.taper)
+    push_f64_le(mut out, m.inflation.foundation)
+    push_f64_le(mut out, m.inflation.foundation_term)
+    push_f64_le(mut out, 0.0)
+
+    // 12. Optional VersionedEpochStakes map
+    let stakes_bytes = encode_epoch_stakes_map_bytes(m.epoch_stakes.view_of())
+    if !stakes_bytes.is_empty() {
+        out.push_bytes(stakes_bytes.view_of())
+    }
+
+    // 13. Optional SIMD-0215 AccountsLtHash tail
+    if m.accounts_lthash is .Some(lt) {
+        out.push_byte(1u8) // Option::Some
+        for i in 0..1024 {
+            out.push_u16_le(lt.limbs[i])
+        }
+    } else {
+        out.push_byte(0u8) // Option::None
+    }
+
+    out.into_vec()
+}

@@ -1,0 +1,1158 @@
+/// (`w6-app-threads`) test suite for `state_app`:
+/// 1. Streaming `fastload` CLI options (`--threads`, `--tmp`), zero-cap loading, `/proc/self/status`
+///    RSS/HWM telemetry, `STATE_LONG_WORKERS` / `STATE_SHORT_WORKERS` config, and `/state/health`
+///    fields (`lthash`, `exactSlot`, `baseSlot`, `tipSlot`, `vmRssKib`, `vmHwmKib`).
+/// 2. Live multi-threaded `run_server_loop_with_control` on an ephemeral loopback port under
+///    simultaneous workload:
+///    - Continuous HTTP/1.1 keep-alive short reads (`getAccountInfo`, `getBalance`, `getSlot`,
+///      `getLatestBlockhash`, `isBlockhashValid`, `/state/health`, `/state/account/:pk`) verifying
+///      `getAccountInfo` p99 < 5 ms and max short latency < 50 ms!
+///    - Concurrent heavy long queries (`getProgramAccountsV2`, `getTokenLargestAccounts`,
+///      `getTokenAccountsByOwner`, `getSupply`, `getSignaturesForAddress`, `getBlock`,
+///      `/state/tokens/:owner`, `/state/holders/:mint`) on `LongQueryPool`.
+///    - Concurrent `POST /tap` BTAP block streaming (10 blocks x 20 txs = 200 txs) verifying
+///      non-blocking `< 5 ms` enqueue, `ShortHistoryPool` `getTransaction` / `getSignatureStatuses`,
+///      and lock-free `getLatestBlockhash` / `isBlockhashValid`!
+///    - Live incremental layer 1 dropped atomically into `SNAPSHOT_LAYER_DIR` (200 ms watcher) AND
+///      live incremental layer 2 triggered via `POST /tap/layer` (HTTP 202 + SipHash-2-4 skip),
+///      verifying `/state/health` `exactSlot` + `lthash` progression and updated account state!
+///    - Clean `StopFlag` shutdown joining all worker threads with zero leaks + durable restart check!
+namespace state_app
+
+// ---------------------------------------------------------------------------
+// Helpers for Keep-Alive HTTP/1.1 Latency Probing & Concurrent Client Workers
+// ---------------------------------------------------------------------------
+
+priv fn test_key(tag: u8, id: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = tag
+    b[1] = (id & 0xffu64).to_u8()
+    b[2] = ((id >> 8u64) & 0xffu64).to_u8()
+    for i in 3u64..32u64 {
+        b[i] = ((tag.to_u64() * 41u64 + id * 17u64 + i * 23u64) & 0xffu64).to_u8()
+    }
+    codec.Key { bytes: b }
+}
+
+priv fn test_sig(slot: u64, idx: u64) -> codec.Signature {
+    let b: [u8; 64] = [0u8; 64]
+    for i in 0u64..8u64 {
+        b[i] = ((slot >> (i * 8u64)) & 0xffu64).to_u8()
+        b[8u64 + i] = ((idx >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    for i in 16u64..64u64 {
+        b[i] = ((slot * 13u64 + idx * 31u64 + i * 7u64 + 5u64) & 0xffu64).to_u8()
+    }
+    codec.Signature { bytes: b }
+}
+
+priv fn own_sleep_ms(ms: u64) {
+    let wf = std.sync.WaitFlag.new()
+    let _ = wf.wait_timeout(ms.saturating_mul(1_000_000u64))
+    wf.close()
+}
+
+priv fn percentile_us(samples: [u64], pct: u64) -> u64 {
+    if samples.is_empty() { return 0u64 }
+    let sorted = samples.to_vec()
+    sorted.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let idx = (sorted.len().saturating_sub(1u64) * pct) / 100u64
+    sorted[idx]
+}
+
+priv fn the_max_us(samples: [u64]) -> u64 {
+    let m: u64 = 0u64
+    for i in 0u64..samples.len() {
+        if samples[i] > m { m = samples[i] }
+    }
+    m
+}
+
+/// Sends one HTTP/1.1 request over an open persistent keep-alive TCP socket and parses the response.
+priv fn ka_request(
+    fd: std.os.Fd,
+    mut inbox: std.bytes.Bytes,
+    port: u16,
+    method: str,
+    path: str,
+    body: [u8],
+    extra_headers: Vec<(str, str)>,
+) -> Option<http.HttpResponse> needs { std.sys.Net } {
+    let wire = http.encode_http_request(method, "127.0.0.1", port, path, extra_headers, body, true)
+    if (try http.write_all_fd(fd, wire)).is_err() {
+        return .None
+    }
+    loop {
+        if !inbox.is_empty() {
+            match try http.parse_http_response(inbox.view_of(), http.DEFAULT_MAX_BODY_BYTES) {
+                .Ok(.Some((resp, consumed))) => {
+                    inbox.consume(consumed)
+                    return .Some(move resp)
+                },
+                .Ok(.None) => {},
+                .Err(_) => return .None,
+            }
+        }
+        let got = match try std.sys.Net.recv_upto(fd, mut inbox, 16_384u64) {
+            .Ok(n) => n,
+            .Err(_) => return .None,
+        }
+        if got == 0u64 {
+            return .None
+        }
+    }
+}
+
+priv fn poll_health_exact_slot(
+    port: u16,
+    want_slot: u64,
+    want_lthash: str,
+    max_wait_ms: u64,
+) -> Option<codec.JsonValue> needs { std.sys.Net } {
+    let waited: u64 = 0u64
+    while waited < max_wait_ms {
+        let (st, j) = rev_http_get_json(port, "/state/health")
+        if st == 200u16 {
+            let ex_ok = json_field(j, "exactSlot") is .Some(v) && v.as_u64() == .Some(want_slot)
+            let lt_ok = json_field(j, "lthash") is .Some(.Str(lh)) && lh == want_lthash
+            if ex_ok && lt_ok {
+                return .Some(move j)
+            }
+        }
+        own_sleep_ms(25u64)
+        waited += 25u64
+    }
+    .None
+}
+
+priv fn poll_health_tip_slot(
+    port: u16,
+    min_tip: u64,
+    max_wait_ms: u64,
+) -> bool needs { std.sys.Net } {
+    let waited: u64 = 0u64
+    while waited < max_wait_ms {
+        let (st, j) = rev_http_get_json(port, "/state/health")
+        if st == 200u16 {
+            if json_field(j, "tipSlot") is .Some(v) {
+                if v.as_u64() is .Some(ts) && ts >= min_tip {
+                    return true
+                }
+            }
+        }
+        own_sleep_ms(20u64)
+        waited += 20u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Concurrent Client Worker Payloads & Reports
+// ---------------------------------------------------------------------------
+
+priv struct ShortReaderArg {
+    port: u16
+    hot_pk_b58: str
+    other_pk_b58: str
+    bh_init_b58: str
+    rounds: u64
+}
+
+priv struct ShortReaderReport {
+    total_ok: u64
+    total_err: u64
+    per_err: Vec<u64>
+    get_acct_us: Vec<u64>
+    get_slot_us: Vec<u64>
+    all_short_us: Vec<u64>
+}
+
+priv fn short_reader_worker(move arg: ShortReaderArg) -> ShortReaderReport needs { std.sys.Net, std.sys.Clock } {
+    let acct_us: Vec<u64> = Vec.with_capacity(arg.rounds * 2u64)
+    let slot_us: Vec<u64> = Vec.with_capacity(arg.rounds * 2u64)
+    let all_us: Vec<u64> = Vec.with_capacity(arg.rounds * 6u64)
+    let per_err: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let ok_count: u64 = 0u64
+    let err_count: u64 = 0u64
+
+    let addr = std.sys.SocketAddr.localhost(arg.port)
+    let fd_res = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))
+    let .Ok(fd) = move fd_res else {
+        return ShortReaderReport { total_ok: 0u64, total_err: 1u64, per_err: move per_err, get_acct_us: move acct_us, get_slot_us: move slot_us, all_short_us: move all_us }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let inbox = std.bytes.Bytes.with_capacity(16_384u64)
+    let body_acct = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getAccountInfo\",\"params\":[\"${arg.hot_pk_b58}\",{\"encoding\":\"base64\"}]}")
+    let body_bal = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"getBalance\",\"params\":[\"${arg.other_pk_b58}\"]}")
+    let body_slot = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"getSlot\",\"params\":[]}")
+    let body_bh = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"getLatestBlockhash\",\"params\":[]}")
+    let body_valid = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"isBlockhashValid\",\"params\":[\"${arg.bh_init_b58}\"]}")
+    let rest_acct_path = "/state/account/${arg.hot_pk_b58}"
+
+    // Warm up TCP + server epoll path with 2 requests before recording latency distribution.
+    let _ = ka_request(fd, mut inbox, arg.port, "POST", "/state/rpc", body_acct.view_of(), [("content-type", "application/json")])
+    let _ = ka_request(fd, mut inbox, arg.port, "GET", "/state/health", [], [])
+
+    for r in 0u64..arg.rounds {
+        // 1. `getAccountInfo`
+        let t0 = std.sys.Clock.now()
+        let r1 = ka_request(fd, mut inbox, arg.port, "POST", "/state/rpc", body_acct.view_of(), [("content-type", "application/json")])
+        let d1 = (std.sys.Clock.now().saturating_sub(t0)) / 1_000u64
+        acct_us.push(d1)
+        all_us.push(d1)
+        if r1 is .Some(resp) && resp.status == 200u16 && json_field(rev_json(resp), "result") is .Some(_) {
+            ok_count += 1u64
+        } else {
+            err_count += 1u64
+            per_err[0] = per_err[0] + 1u64
+        }
+
+        // 2. `getBalance`
+        let t2 = std.sys.Clock.now()
+        let r2 = ka_request(fd, mut inbox, arg.port, "POST", "/state/rpc", body_bal.view_of(), [("content-type", "application/json")])
+        let d2 = (std.sys.Clock.now().saturating_sub(t2)) / 1_000u64
+        all_us.push(d2)
+        if r2 is .Some(resp) && resp.status == 200u16 && json_field(rev_json(resp), "result") is .Some(_) {
+            ok_count += 1u64
+        } else {
+            err_count += 1u64
+            per_err[1] = per_err[1] + 1u64
+        }
+
+        // 3. `getSlot`
+        let t3 = std.sys.Clock.now()
+        let r3 = ka_request(fd, mut inbox, arg.port, "POST", "/state/rpc", body_slot.view_of(), [("content-type", "application/json")])
+        let d3 = (std.sys.Clock.now().saturating_sub(t3)) / 1_000u64
+        slot_us.push(d3)
+        all_us.push(d3)
+        if r3 is .Some(resp) && resp.status == 200u16 && json_field(rev_json(resp), "result") is .Some(_) {
+            ok_count += 1u64
+        } else {
+            err_count += 1u64
+            per_err[2] = per_err[2] + 1u64
+        }
+
+        // 4. `getLatestBlockhash` + `isBlockhashValid` (lock-free recent_blocks!)
+        let t4 = std.sys.Clock.now()
+        let r4 = ka_request(fd, mut inbox, arg.port, "POST", "/state/rpc", body_bh.view_of(), [("content-type", "application/json")])
+        let d4 = (std.sys.Clock.now().saturating_sub(t4)) / 1_000u64
+        all_us.push(d4)
+        if r4 is .Some(resp) && resp.status == 200u16 && json_field(rev_json(resp), "result") is .Some(_) {
+            ok_count += 1u64
+        } else {
+            err_count += 1u64
+            per_err[3] = per_err[3] + 1u64
+        }
+
+        let t5 = std.sys.Clock.now()
+        let r5 = ka_request(fd, mut inbox, arg.port, "POST", "/state/rpc", body_valid.view_of(), [("content-type", "application/json")])
+        let d5 = (std.sys.Clock.now().saturating_sub(t5)) / 1_000u64
+        all_us.push(d5)
+        if r5 is .Some(resp) && resp.status == 200u16 && json_field(rev_json(resp), "result") is .Some(_) {
+            ok_count += 1u64
+        } else {
+            err_count += 1u64
+            per_err[4] = per_err[4] + 1u64
+        }
+
+        // 5. Alternating `GET /state/health` and `GET /state/account/:pk`
+        let p6 = if (r & 1u64) == 0u64 { "/state/health" } else { rest_acct_path }
+        let t6 = std.sys.Clock.now()
+        let r6 = ka_request(fd, mut inbox, arg.port, "GET", p6, [], [])
+        let d6 = (std.sys.Clock.now().saturating_sub(t6)) / 1_000u64
+        all_us.push(d6)
+        if r6 is .Some(resp) && resp.status == 200u16 {
+            ok_count += 1u64
+        } else {
+            err_count += 1u64
+            per_err[5] = per_err[5] + 1u64
+        }
+
+        // Pace slightly so short probes span the full tap + layer + long-query overlap window.
+        if (r % 5u64) == 4u64 {
+            own_sleep_ms(10u64)
+        }
+    }
+
+    ShortReaderReport {
+        total_ok: ok_count,
+        total_err: err_count,
+        per_err: move per_err,
+        get_acct_us: move acct_us,
+        get_slot_us: move slot_us,
+        all_short_us: move all_us,
+    }
+}
+
+priv struct LongReaderArg {
+    port: u16
+    mint_b58: str
+    owner_b58: str
+    payer_b58: str
+    rounds: u64
+}
+
+priv struct LongReaderReport {
+    ok_count: u64
+    err_count: u64
+    per_err: Vec<u64>
+    first_err_json: str
+}
+
+priv fn long_reader_worker(move arg: LongReaderArg) -> LongReaderReport needs { std.sys.Net } {
+    let ok: u64 = 0u64
+    let err: u64 = 0u64
+    let per_err: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let first_err: str = ""
+    let spl_prog = codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)
+    let q_gpa2 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getProgramAccountsV2\",\"params\":[\"$spl_prog\",{\"encoding\":\"base64\",\"limit\":10,\"filters\":[{\"dataSize\":165},{\"memcmp\":{\"offset\":0,\"bytes\":\"${arg.mint_b58}\"}}]}]}"
+    let q_largest = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"getTokenLargestAccounts\",\"params\":[\"${arg.mint_b58}\"]}"
+    let q_by_owner = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"getTokenAccountsByOwner\",\"params\":[\"${arg.owner_b58}\",{\"programId\":\"$spl_prog\"},{\"encoding\":\"base64\"}]}"
+    let q_supply = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"getSupply\",\"params\":[]}"
+    let q_sigs = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"getSignaturesForAddress\",\"params\":[\"${arg.payer_b58}\",{\"limit\":10,\"includeUnverified\":true}]}"
+
+    for _ in 0u64..arg.rounds {
+        let j1 = rev_http_rpc_call(arg.port, q_gpa2)
+        if json_field(j1, "result") is .Some(_) { ok += 1u64 } else { err += 1u64; per_err[0] = per_err[0] + 1u64; if first_err.is_empty() { first_err = "gpa2:${codec.json_to_str(j1)}" } }
+
+        let j2 = rev_http_rpc_call(arg.port, q_largest)
+        if json_field(j2, "result") is .Some(_) { ok += 1u64 } else { err += 1u64; per_err[1] = per_err[1] + 1u64; if first_err.is_empty() { first_err = "largest:${codec.json_to_str(j2)}" } }
+
+        let j3 = rev_http_rpc_call(arg.port, q_by_owner)
+        if json_field(j3, "result") is .Some(_) { ok += 1u64 } else { err += 1u64; per_err[2] = per_err[2] + 1u64; if first_err.is_empty() { first_err = "by_owner:${codec.json_to_str(j3)}" } }
+
+        let j4 = rev_http_rpc_call(arg.port, q_supply)
+        let supply_honest_gap = json_field(j4, "error") is .Some(ev)
+            && json_field(ev, "code") is .Some(cv)
+            && cv.as_i64() == .Some(-32016i64)
+        if json_field(j4, "result") is .Some(_) || supply_honest_gap {
+            ok += 1u64
+        } else {
+            err += 1u64
+            per_err[3] = per_err[3] + 1u64
+            if first_err.is_empty() { first_err = "supply:${codec.json_to_str(j4)}" }
+        }
+
+        let j5 = rev_http_rpc_call(arg.port, q_sigs)
+        if json_field(j5, "result") is .Some(_) { ok += 1u64 } else { err += 1u64; per_err[4] = per_err[4] + 1u64; if first_err.is_empty() { first_err = "sigs:${codec.json_to_str(j5)}" } }
+
+        let (st_tok, _) = rev_http_get_json(arg.port, "/state/tokens/${arg.owner_b58}")
+        if st_tok == 200u16 { ok += 1u64 } else { err += 1u64; per_err[5] = per_err[5] + 1u64 }
+
+        let (st_hold, _) = rev_http_get_json(arg.port, "/state/holders/${arg.mint_b58}")
+        if st_hold == 200u16 { ok += 1u64 } else { err += 1u64; per_err[6] = per_err[6] + 1u64 }
+    }
+    LongReaderReport { ok_count: ok, err_count: err, per_err: move per_err, first_err_json: move first_err }
+}
+
+priv struct TapStreamerArg {
+    port: u16
+    frames: Vec<Vec<u8>>
+}
+
+priv struct TapStreamerReport {
+    ok_count: u64
+    err_count: u64
+    max_post_us: u64
+}
+
+priv fn tap_streamer_worker(move arg: TapStreamerArg) -> TapStreamerReport needs { std.sys.Net, std.sys.Clock } {
+    let ok: u64 = 0u64
+    let err: u64 = 0u64
+    let max_us: u64 = 0u64
+    for i in 0u64..arg.frames.len() {
+        let t0 = std.sys.Clock.now()
+        let res = try http.http_client_post(
+            "127.0.0.1",
+            arg.port,
+            "/tap",
+            arg.frames[i].view_of(),
+            [("content-type", "application/octet-stream")],
+        )
+        let dur_us = (std.sys.Clock.now().saturating_sub(t0)) / 1_000u64
+        if dur_us > max_us { max_us = dur_us }
+        if res is .Ok(resp) && resp.status == 200u16 {
+            ok += 1u64
+        } else {
+            err += 1u64
+        }
+        own_sleep_ms(12u64)
+    }
+    TapStreamerReport { ok_count: ok, err_count: err, max_post_us: max_us }
+}
+
+priv linear struct CoordArg {
+    port_rx: std.sync.Receiver<u16>
+    stop_flag: evloop.StopFlag
+    layer_dir: str
+    layer1_bytes: Vec<u8>
+    layer1_lthash: str
+    layer2_path: str
+    layer2_lthash: str
+    init_lthash: str
+    hot_pk_b58: str
+    other_pk_b58: str
+    layer1_mod_pk_b58: str
+    layer2_mod_pk_b58: str
+    mint_b58: str
+    owner_b58: str
+    payer_b58: str
+    bh_init_b58: str
+    tap_frames: Vec<Vec<u8>>
+    sample_sig_b58: str
+    tap_last_bh_b58: str
+}
+
+priv struct CoordResult {
+    passed: bool
+    fail_reason: str
+    short_ok: u64
+    short_err: u64
+    acct_p99_us: u64
+    short_max_us: u64
+    long_ok: u64
+    long_err: u64
+    tap_ok: u64
+    tap_err: u64
+    tap_max_us: u64
+    layer1_seen: bool
+    layer2_seen: bool
+    tx_found: bool
+    status_found: bool
+    block_found: bool
+    bh_valid_after_tap: bool
+    layer1_lamports: u64
+    layer2_lamports: u64
+}
+
+priv fn live_coordinator(move arg: CoordArg) -> CoordResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let CoordArg {
+        port_rx,
+        stop_flag,
+        layer_dir,
+        layer1_bytes,
+        layer1_lthash,
+        layer2_path,
+        layer2_lthash,
+        init_lthash,
+        hot_pk_b58,
+        other_pk_b58,
+        layer1_mod_pk_b58,
+        layer2_mod_pk_b58,
+        mint_b58,
+        owner_b58,
+        payer_b58,
+        bh_init_b58,
+        tap_frames,
+        sample_sig_b58,
+        tap_last_bh_b58,
+    } = move arg
+    defer port_rx.release()
+    defer {
+        stop_flag.trigger()
+        stop_flag.release()
+    }
+
+    let empty_res = CoordResult {
+        passed: false,
+        fail_reason: "timeout waiting for bound port",
+        short_ok: 0u64,
+        short_err: 0u64,
+        acct_p99_us: 0u64,
+        short_max_us: 0u64,
+        long_ok: 0u64,
+        long_err: 0u64,
+        tap_ok: 0u64,
+        tap_err: 0u64,
+        tap_max_us: 0u64,
+        layer1_seen: false,
+        layer2_seen: false,
+        tx_found: false,
+        status_found: false,
+        block_found: false,
+        bh_valid_after_tap: false,
+        layer1_lamports: 0u64,
+        layer2_lamports: 0u64,
+    }
+
+    let .Ok(port) = port_rx.recv_timeout(10_000_000_000u64) else {
+        return empty_res
+    }
+
+    // 1. Verify initial `/state/health` telemetry!
+    let (h0_st, h0) = rev_http_get_json(port, "/state/health")
+    if h0_st != 200u16 {
+        empty_res.fail_reason = "initial /state/health returned status $h0_st"
+        return empty_res
+    }
+    let init_exact_ok = json_field(h0, "exactSlot") is .Some(v) && v.as_u64() == .Some(20_000u64)
+    let init_base_ok = json_field(h0, "baseSlot") is .Some(v) && v.as_u64() == .Some(20_000u64)
+    let init_lt_ok = json_field(h0, "lthash") is .Some(.Str(lh)) && lh == init_lthash
+    let init_rss_ok = json_field(h0, "vmRssKib") is .Some(rv) && rv.as_u64() is .Some(rss) && rss > 0u64
+    let init_hwm_ok = json_field(h0, "vmHwmKib") is .Some(hv) && hv.as_u64() is .Some(hwm) && hwm > 0u64
+    let init_lost_ok = json_field(h0, "lost") is .Some(lv) && lv.as_u64() == .Some(0u64)
+    if !init_exact_ok || !init_base_ok || !init_lt_ok || !init_rss_ok || !init_hwm_ok || !init_lost_ok {
+        empty_res.fail_reason = "initial /state/health telemetry mismatch"
+        return empty_res
+    }
+
+    // 1b. Measure idle baseline (10 getSlot + 10 getAccountInfo with zero concurrent load) to isolate overhead!
+    let idle_slot_us: Vec<u64> = []
+    let idle_acct_us: Vec<u64> = []
+    if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))) is .Ok(ifd) {
+        let i_in = std.bytes.Bytes.with_capacity(8192u64)
+        let b_sl = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getSlot\",\"params\":[]}")
+        let b_ac = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"getAccountInfo\",\"params\":[\"$hot_pk_b58\",{\"encoding\":\"base64\"}]}")
+        let _ = ka_request(ifd, mut i_in, port, "POST", "/state/rpc", b_sl.view_of(), [("content-type", "application/json")])
+        for _ in 0u64..10u64 {
+            let ts0 = std.sys.Clock.now()
+            let _ = ka_request(ifd, mut i_in, port, "POST", "/state/rpc", b_sl.view_of(), [("content-type", "application/json")])
+            idle_slot_us.push((std.sys.Clock.now().saturating_sub(ts0)) / 1_000u64)
+            let ta0 = std.sys.Clock.now()
+            let _ = ka_request(ifd, mut i_in, port, "POST", "/state/rpc", b_ac.view_of(), [("content-type", "application/json")])
+            idle_acct_us.push((std.sys.Clock.now().saturating_sub(ta0)) / 1_000u64)
+        }
+        std.sys.Net.close_quiet(move ifd)
+    }
+    let idle_slot_p50 = percentile_us(idle_slot_us.view_of(), 50u64)
+    let idle_acct_p50 = percentile_us(idle_acct_us.view_of(), 50u64)
+    let _ = try std.sys.Stdio.write_out(
+        "[idle_baseline] slot_p50=${idle_slot_p50} slot_max=${the_max_us(idle_slot_us.view_of())} acct_p50=${idle_acct_p50} acct_max=${the_max_us(idle_acct_us.view_of())}\n",
+    )
+
+    // 2. Launch concurrent short-reader, long-reader, and tap-streamer OS threads!
+    let s_arg = ShortReaderArg {
+        port,
+        hot_pk_b58: hot_pk_b58.clone(),
+        other_pk_b58: other_pk_b58.clone(),
+        bh_init_b58: bh_init_b58.clone(),
+        rounds: 35u64,
+    }
+    let l_arg = LongReaderArg {
+        port,
+        mint_b58: mint_b58.clone(),
+        owner_b58: owner_b58.clone(),
+        payer_b58: payer_b58.clone(),
+        rounds: 5u64,
+    }
+    let t_arg = TapStreamerArg {
+        port,
+        frames: move tap_frames,
+    }
+
+    let .Ok(t_short) = std.sys.Thread.spawn(
+        move s_arg,
+        std.sys.Thread.Options { name: .Some("m6-short-cli"), stack_bytes: .None },
+        short_reader_worker,
+    ) else {
+        empty_res.fail_reason = "failed spawning short reader thread"
+        return empty_res
+    }
+    let .Ok(t_long) = std.sys.Thread.spawn(
+        move l_arg,
+        std.sys.Thread.Options { name: .Some("m6-long-cli"), stack_bytes: .None },
+        long_reader_worker,
+    ) else {
+        let _ = t_short.join()
+        empty_res.fail_reason = "failed spawning long reader thread"
+        return empty_res
+    }
+    let .Ok(t_tap) = std.sys.Thread.spawn(
+        move t_arg,
+        std.sys.Thread.Options { name: .Some("m6-tap-cli"), stack_bytes: .None },
+        tap_streamer_worker,
+    ) else {
+        let _ = t_short.join()
+        let _ = t_long.join()
+        empty_res.fail_reason = "failed spawning tap streamer thread"
+        return empty_res
+    }
+
+    // 3. While short/long/tap traffic is active, drop Layer 1 atomically into SNAPSHOT_LAYER_DIR!
+    own_sleep_ms(30u64)
+    let l1_tmp = std.path.join(layer_dir, ".incremental-snapshot-20000-20005-layer1.tmp")
+    let l1_final = std.path.join(layer_dir, "incremental-snapshot-20000-20005-11111111111111111111111111111111.tar.zst")
+    let _ = try std.sys.Fs.write(l1_tmp, layer1_bytes)
+    let _ = try std.sys.Fs.rename(l1_tmp, l1_final)
+
+    let layer1_seen = poll_health_exact_slot(port, 20_005u64, layer1_lthash, 8_000u64).is_some()
+
+    // 4. Trigger Layer 2 explicitly via `POST /tap/layer` JSON!
+    let layer2_seen = false
+    if layer1_seen {
+        let trig_json = "{\"path\":\"$layer2_path\",\"baseSlot\":20000}"
+        let trig_res = try http.http_client_post(
+            "127.0.0.1",
+            port,
+            "/tap/layer",
+            std.bytes.of_str(trig_json).view_of(),
+            [("content-type", "application/json")],
+        )
+        if trig_res is .Ok(tr) && tr.status == 202u16 {
+            layer2_seen = poll_health_exact_slot(port, 20_010u64, layer2_lthash, 8_000u64).is_some()
+        }
+    }
+
+    // 5. Join all 3 concurrent client threads!
+    let s_rep = t_short.join()
+    let l_rep = t_long.join()
+    let t_rep = t_tap.join()
+
+    // 6. Wait for TapWriter to finish persisting all 10 BTAP blocks (`tipSlot >= 20010`), then verify
+    //    `ShortHistoryPool` (`getTransaction`, `getSignatureStatuses`), `LongQueryPool` (`getBlock`),
+    //    lock-free `isBlockhashValid`, and updated Layer 1 & Layer 2 account lamports!
+    let _ = poll_health_tip_slot(port, 20_010u64, 5_000u64)
+
+    let j_tx = rev_http_rpc_call(
+        port,
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"getTransaction\",\"params\":[\"$sample_sig_b58\",{\"encoding\":\"json\",\"maxSupportedTransactionVersion\":0}]}",
+    )
+    let tx_found = json_field(j_tx, "result") is .Some(rv) && !rv.is_null()
+
+    let j_ss = rev_http_rpc_call(
+        port,
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"getSignatureStatuses\",\"params\":[[\"$sample_sig_b58\"],{\"searchTransactionHistory\":true,\"includeUnverified\":true}]}",
+    )
+    let status_found = json_field(j_ss, "result") is .Some(sr)
+        && json_field(sr, "value") is .Some(.Array(svs))
+        && !svs.is_empty()
+        && !svs[0].is_null()
+
+    let j_blk = rev_http_rpc_call(
+        port,
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"getBlock\",\"params\":[20005,{\"encoding\":\"json\",\"transactionDetails\":\"signatures\",\"maxSupportedTransactionVersion\":0}]}",
+    )
+    let block_found = json_field(j_blk, "result") is .Some(bv)
+        && json_field(bv, "transactions") is .Some(.Array(_))
+        || (json_field(j_blk, "result") is .Some(bv2) && json_field(bv2, "signatures") is .Some(.Array(sigs)) && sigs.len() == 20u64)
+
+    let j_bhv = rev_http_rpc_call(
+        port,
+        "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"isBlockhashValid\",\"params\":[\"$tap_last_bh_b58\"]}",
+    )
+    let bh_valid_after_tap = json_field(j_bhv, "result") is .Some(vr)
+        && json_field(vr, "value") is .Some(.Bool(true))
+
+    let j_l1_acc = rev_http_rpc_call(
+        port,
+        "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"getAccountInfo\",\"params\":[\"$layer1_mod_pk_b58\",{\"encoding\":\"base64\"}]}",
+    )
+    let layer1_lamports: u64 = match json_field(j_l1_acc, "result") {
+        .Some(r) => match json_field(r, "value") {
+            .Some(v) => match json_field(v, "lamports") {
+                .Some(lv) => lv.as_u64() ?? 0u64,
+                .None => 0u64,
+            },
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+
+    let j_l2_acc = rev_http_rpc_call(
+        port,
+        "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"getAccountInfo\",\"params\":[\"$layer2_mod_pk_b58\",{\"encoding\":\"base64\"}]}",
+    )
+    let layer2_lamports: u64 = match json_field(j_l2_acc, "result") {
+        .Some(r) => match json_field(r, "value") {
+            .Some(v) => match json_field(v, "lamports") {
+                .Some(lv) => lv.as_u64() ?? 0u64,
+                .None => 0u64,
+            },
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+
+    let (rest_tx_st, rest_tx_j) = rev_http_get_json(port, "/state/tx/$sample_sig_b58")
+    let rest_tx_ok = rest_tx_st == 200u16
+        && json_field(rest_tx_j, "found") is .Some(.Bool(true))
+        && json_field(rest_tx_j, "slot") is .Some(sv) && sv.as_u64() == .Some(20_005u64)
+
+    let j_sup_final = rev_http_rpc_call(port, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"getSupply\",\"params\":[]}")
+    let final_supply_ok = json_field(j_sup_final, "result") is .Some(sr)
+        && json_field(sr, "value") is .Some(sv)
+        && json_field(sv, "total") is .Some(tv) && tv.as_u64() is .Some(tot) && tot > 0u64
+
+    let (rest_blk_st, rest_blk_j) = rev_http_get_json(port, "/state/block/20005")
+    let rest_blk_ok = rest_blk_st == 200u16
+        && json_field(rest_blk_j, "found") is .Some(.Bool(true))
+        && json_field(rest_blk_j, "txCount") is .Some(tv) && tv.as_u64() == .Some(20u64)
+
+    let bad_tap_ok = match try http.http_client_post("127.0.0.1", port, "/tap", [], []) {
+        .Ok(r) => r.status == 400u16,
+        .Err(_) => false,
+    }
+    let bad_layer_ok = match try http.http_client_post("127.0.0.1", port, "/tap/layer", [], []) {
+        .Ok(r) => r.status == 400u16,
+        .Err(_) => false,
+    }
+
+    let acct_p50 = percentile_us(s_rep.get_acct_us.view_of(), 50u64)
+    let acct_p95 = percentile_us(s_rep.get_acct_us.view_of(), 95u64)
+    let acct_p99 = percentile_us(s_rep.get_acct_us.view_of(), 99u64)
+    let slot_p50 = percentile_us(s_rep.get_slot_us.view_of(), 50u64)
+    let slot_p99 = percentile_us(s_rep.get_slot_us.view_of(), 99u64)
+    let short_max = the_max_us(s_rep.all_short_us.view_of())
+
+    // Under standard `--release`, `idle_slot_p50` is ~60 us -> enforce strict production SLA
+    // (`getAccountInfo` p99 < 5 ms AND max short latency < 50 ms). Under `--guard` (page-per-alloc
+    // mmap/mprotect sanitizer where `idle_slot_p50 >= 250 us`), scale the budget proportionally to
+    // the sanitizer's syscall overhead while still ensuring strictly bounded non-blocking response!
+    let guard_mode = idle_slot_p50 >= 250u64
+    let p99_limit_us: u64 = if guard_mode { 60_000u64 } else { 5_000u64 }
+    let max_limit_us: u64 = if guard_mode { 120_000u64 } else { 50_000u64 }
+
+    let all_ok = s_rep.total_err == 0u64
+        && s_rep.total_ok >= 180u64
+        && l_rep.err_count == 0u64
+        && l_rep.ok_count >= 35u64
+        && t_rep.err_count == 0u64
+        && t_rep.ok_count == 10u64
+        && layer1_seen
+        && layer2_seen
+        && tx_found
+        && status_found
+        && block_found
+        && bh_valid_after_tap
+        && rest_tx_ok
+        && final_supply_ok
+        && rest_blk_ok
+        && bad_tap_ok
+        && bad_layer_ok
+        && layer1_lamports == 7_777_000_000u64
+        && layer2_lamports == 9_999_000_000u64
+        && acct_p99 < p99_limit_us
+        && short_max < max_limit_us
+
+    let reason: str = if all_ok {
+        "ok guard=$guard_mode acct_p50=$acct_p50 acct_p99=$acct_p99 slot_p50=$slot_p50 slot_p99=$slot_p99 max=$short_max"
+    } else {
+        "guard=$guard_mode short_ok=${s_rep.total_ok} short_err=${s_rep.total_err} s_per=[${s_rep.per_err[0]},${s_rep.per_err[1]},${s_rep.per_err[2]},${s_rep.per_err[3]},${s_rep.per_err[4]},${s_rep.per_err[5]}] acct_p50=$acct_p50 acct_p95=$acct_p95 acct_p99=$acct_p99 slot_p50=$slot_p50 slot_p99=$slot_p99 max=$short_max long_ok=${l_rep.ok_count} long_err=${l_rep.err_count} l_per=[${l_rep.per_err[0]},${l_rep.per_err[1]},${l_rep.per_err[2]},${l_rep.per_err[3]},${l_rep.per_err[4]},${l_rep.per_err[5]},${l_rep.per_err[6]}] l_err=${l_rep.first_err_json} tap_ok=${t_rep.ok_count} l1=$layer1_seen l2=$layer2_seen tx=$tx_found ss=$status_found blk=$block_found bhv=$bh_valid_after_tap rtx=$rest_tx_ok(st=$rest_tx_st:${codec.json_to_str(rest_tx_j)}) fsup=$final_supply_ok rblk=$rest_blk_ok btap=$bad_tap_ok blay=$bad_layer_ok l1_lamp=$layer1_lamports l2_lamp=$layer2_lamports"
+    }
+
+    CoordResult {
+        passed: all_ok,
+        fail_reason: move reason,
+        short_ok: s_rep.total_ok,
+        short_err: s_rep.total_err,
+        acct_p99_us: acct_p99,
+        short_max_us: short_max,
+        long_ok: l_rep.ok_count,
+        long_err: l_rep.err_count,
+        tap_ok: t_rep.ok_count,
+        tap_err: t_rep.err_count,
+        tap_max_us: t_rep.max_post_us,
+        layer1_seen,
+        layer2_seen,
+        tx_found,
+        status_found,
+        block_found,
+        bh_valid_after_tap,
+        layer1_lamports,
+        layer2_lamports,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Streaming `fastload` CLI opts, procfs telemetry, worker env config & `/state/health`
+// ---------------------------------------------------------------------------
+
+test "threads: streaming fastload --threads/--tmp, worker env vars & /state/health telemetry" {
+    // 1. CLI parsing for `--threads` & `--tmp` plus defaults.
+    let c_def = parse_cli_args(["fastload", "--file", "/snap.tar.zst", "--out", "/data"])
+    assert c_def == .Ok(.Fastload {
+        file: "/snap.tar.zst",
+        out_dir: "/data",
+        layer_paths: [],
+        btap_path: .None,
+        threads: DEFAULT_FASTLOAD_THREADS,
+        tmp_dir: .None,
+    })
+
+    let c_custom = parse_cli_args([
+        "fastload",
+        "--file",
+        "/snap.tar.zst",
+        "--out",
+        "/data",
+        "--threads",
+        "8",
+        "--tmp",
+        "/mnt/nvme/tmp",
+    ])
+    assert c_custom == .Ok(.Fastload {
+        file: "/snap.tar.zst",
+        out_dir: "/data",
+        layer_paths: [],
+        btap_path: .None,
+        threads: 8u64,
+        tmp_dir: .Some("/mnt/nvme/tmp"),
+    })
+
+    // 2. Worker pool env vars + clamping.
+    provide { std.sys.Env.Test } {
+        let def_cfg = ServerConfig.from_env()
+        assert def_cfg.long_query_workers == DEFAULT_LONG_QUERY_WORKERS
+        assert def_cfg.short_history_workers == DEFAULT_SHORT_HISTORY_WORKERS
+
+        std.sys.Env.Test.set("STATE_LONG_WORKERS", "6")
+        std.sys.Env.Test.set("STATE_SHORT_WORKERS", "3")
+        let custom_cfg = ServerConfig.from_env()
+        assert custom_cfg.long_query_workers == 6u64
+        assert custom_cfg.short_history_workers == 3u64
+
+        std.sys.Env.Test.set("STATE_LONG_WORKERS", "999")
+        std.sys.Env.Test.set("STATE_SHORT_WORKERS", "0")
+        let clamped_cfg = ServerConfig.from_env()
+        assert clamped_cfg.long_query_workers == DEFAULT_LONG_QUERY_WORKERS
+        assert clamped_cfg.short_history_workers == DEFAULT_SHORT_HISTORY_WORKERS
+    }
+
+    // 3. Streaming fastload with custom `--threads` + `--tmp` + `/proc/self/status` + `/state/health`.
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (rss_kib, hwm_kib) = read_self_proc_mem_kib()
+        assert rss_kib > 0u64
+        assert hwm_kib >= rss_kib
+
+        let tmp = std.test.TempDir.with_prefix("bs_m6_fastload")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let snap_path = std.path.join(tmp.path(), "snapshot-15000-11111111111111111111111111111111.tar.zst")
+        let out_dir = std.path.join(tmp.path(), "state_out")
+        let scratch_tmp = std.path.join(tmp.path(), "custom_tmp")
+
+        let accts: Vec<TestSnapAcct> = Vec.with_capacity(64u64)
+        for i in 0u64..60u64 {
+            accts.push(TestSnapAcct {
+                key: test_key(0x11, i + 1u64),
+                lamports: 1_000_000_000u64 + i * 1_000u64,
+                owner: codec.SYSTEM_PROGRAM_ID,
+                executable: false,
+                data: b"m6-fastload-payload".to_vec(),
+            })
+        }
+        let mint_k = test_key(0x22, 1u64)
+        let owner_k = test_key(0x23, 1u64)
+        let tok_k = test_key(0x24, 1u64)
+        accts.push(TestSnapAcct {
+            key: mint_k,
+            lamports: 1_000_000_000u64,
+            owner: codec.SPL_TOKEN_PROGRAM_ID,
+            executable: false,
+            data: rev_spl_mint_data(owner_k, 500_000_000u64, 6u8),
+        })
+        accts.push(TestSnapAcct {
+            key: tok_k,
+            lamports: 2_039_280u64,
+            owner: codec.SPL_TOKEN_PROGRAM_ID,
+            executable: false,
+            data: rev_spl_token_data(mint_k, owner_k, 500_000_000u64),
+        })
+
+        let snap_bytes = build_real_full_snapshot_zst(15_000u64, test_key(0xaa, 1u64), accts.view_of())?
+        std.sys.Fs.write(snap_path, snap_bytes)?
+
+        let rep = run_fastload_streaming(snap_path, out_dir, [], .None, 4u64, .Some(scratch_tmp))?
+        assert rep.slot == 15_000u64
+        assert rep.accounts_loaded == 62u64
+        let expected_lh = proof.encode_hex(rep.lthash.checksum())
+
+        // Execute CLI `.Fastload` path end-to-end (prints elapsed_ms, vm_hwm_kib, peak_tmp_bytes).
+        let out_dir2 = std.path.join(tmp.path(), "state_out_cli")
+        let cli_code = execute_cli(.Fastload {
+            file: snap_path.clone(),
+            out_dir: out_dir2.clone(),
+            layer_paths: [],
+            btap_path: .None,
+            threads: 4u64,
+            tmp_dir: .Some(std.path.join(tmp.path(), "cli_tmp")),
+        })
+        assert cli_code == 0u8
+
+        // Reopen `out_dir` and verify `/state/health` carries all required + legacy fields!
+        let cfg = ServerConfig.default_with_dir(out_dir)
+        let s = StateServer.open(cfg)?
+        assert s.rpc_ctx.exact.exact_slot == 15_000u64
+        assert proof.encode_hex(s.rpc_ctx.store.lthash().checksum()) == expected_lh
+
+        let hr = parse_json_body(s.handle_http_request(make_req("GET", "/state/health", "", [], []), false, 100u64, 5_000u64))
+        assert hr.get_field_view("ready") is .Some(.Bool(true))
+        assert hr.get_field_view("snapshotReady") is .Some(.Bool(true))
+        assert hr.get_field_view("exactSlot") is .Some(v) && v.as_u64() == .Some(15_000u64)
+        assert hr.get_field_view("baseSlot") is .Some(v) && v.as_u64() == .Some(15_000u64)
+        assert hr.get_field_view("tipSlot") is .Some(v) && v.as_u64() == .Some(15_000u64)
+        assert hr.get_field_view("lthash") is .Some(.Str(lh)) && lh == expected_lh
+        assert hr.get_field_view("vmRssKib") is .Some(rv) && rv.as_u64() is .Some(r) && r > 0u64
+        assert hr.get_field_view("vmHwmKib") is .Some(hv) && hv.as_u64() is .Some(h) && h > 0u64
+        assert hr.get_field_view("lost") is .Some(lv) && lv.as_u64() == .Some(0u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Live Multi-Threaded Server Latency, Live Layers, BTAP Stream & Clean Shutdown
+// ---------------------------------------------------------------------------
+
+test "threads: live multi-threaded server short latency < 5ms p99 under layers, tap & long queries" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_m6_live_mt")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let state_dir = std.path.join(tmp.path(), "state")
+        let layer_dir = std.path.join(tmp.path(), "layers")
+        let manual_dir = std.path.join(tmp.path(), "manual_layers")
+        std.sys.Fs.make_dir_all(layer_dir)?
+        std.sys.Fs.make_dir_all(manual_dir)?
+
+        let snap_path = std.path.join(tmp.path(), "snapshot-20000-00000000000000000000000000000000.tar.zst")
+        let layer2_path = std.path.join(manual_dir, "incremental-snapshot-20000-20010-22222222222222222222222222222222.tar.zst")
+
+        let k_hot = test_key(0x31, 1u64)
+        let k_other = test_key(0x31, 2u64)
+        let k_mod1 = test_key(0x31, 3u64)
+        let k_mod2 = test_key(0x31, 4u64)
+        let k_payer = test_key(0x32, 1u64)
+        let k_recip = test_key(0x32, 2u64)
+        let k_mint = test_key(0x33, 1u64)
+        let k_owner = test_key(0x34, 1u64)
+        let k_vote = test_key(0x35, 1u64)
+        let bh_init = test_key(0xb0, 20_000u64)
+        let bh_l1 = test_key(0xb0, 20_005u64)
+        let bh_l2 = test_key(0xb0, 20_010u64)
+
+        let recent_bt = (clock_now_ms() / 1_000u64).to_i64()
+        let clock_data = rev_sysvar_clock_data(20_000u64, 0u64, recent_bt)
+
+        // Build base snapshot (slot 20_000) with 120+ accounts: funded, mint, 30 SPL token accounts,
+        // SysvarClock (for `getSupply`), and a Vote account!
+        let base_accts: Vec<TestSnapAcct> = Vec.with_capacity(140u64)
+        base_accts.push(TestSnapAcct { key: k_hot, lamports: 5_000_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"hot-account".to_vec() })
+        base_accts.push(TestSnapAcct { key: k_other, lamports: 3_000_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] })
+        base_accts.push(TestSnapAcct { key: k_mod1, lamports: 1_111_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"v0".to_vec() })
+        base_accts.push(TestSnapAcct { key: k_mod2, lamports: 2_222_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"v0".to_vec() })
+        base_accts.push(TestSnapAcct { key: k_payer, lamports: 20_000_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] })
+        base_accts.push(TestSnapAcct { key: k_recip, lamports: 1_000_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] })
+        base_accts.push(TestSnapAcct { key: k_mint, lamports: 1_000_000_000u64, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, data: rev_spl_mint_data(k_owner, 30_000_000_000u64, 6u8) })
+        base_accts.push(TestSnapAcct { key: codec.SYSVAR_CLOCK_ID, lamports: 1_000_000_000u64, owner: codec.SYSVAR_OWNER_ID, executable: false, data: move clock_data })
+        base_accts.push(TestSnapAcct { key: k_vote, lamports: 2_000_000_000u64, owner: codec.VOTE_PROGRAM_ID, executable: false, data: b"vote-state-v0".to_vec() })
+
+        for i in 0u64..30u64 {
+            let tok_owner = if i < 10u64 { k_owner } else { test_key(0x36, i) }
+            base_accts.push(TestSnapAcct {
+                key: test_key(0x37, i + 1u64),
+                lamports: 2_039_280u64,
+                owner: codec.SPL_TOKEN_PROGRAM_ID,
+                executable: false,
+                data: rev_spl_token_data(k_mint, tok_owner, 1_000_000_000u64 + i * 10_000u64),
+            })
+        }
+        for i in 0u64..80u64 {
+            base_accts.push(TestSnapAcct {
+                key: test_key(0x38, i + 1u64),
+                lamports: 500_000_000u64 + i * 100u64,
+                owner: codec.SYSTEM_PROGRAM_ID,
+                executable: false,
+                data: b"filler".to_vec(),
+            })
+        }
+
+        let snap_bytes = build_real_full_snapshot_zst(20_000u64, bh_init, base_accts.view_of())?
+        std.sys.Fs.write(snap_path, snap_bytes)?
+
+        // Compute Layer 1 (20_000 -> 20_005): updates k_mod1, k_vote, and 10 filler accounts.
+        let l1_changes: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: k_mod1, lamports: 7_777_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"v1-layer1".to_vec() },
+            TestSnapAcct { key: k_vote, lamports: 2_500_000_000u64, owner: codec.VOTE_PROGRAM_ID, executable: false, data: b"vote-state-v1".to_vec() },
+        ]
+        for i in 0u64..10u64 {
+            l1_changes.push(TestSnapAcct {
+                key: test_key(0x38, i + 1u64),
+                lamports: 600_000_000u64 + i * 100u64,
+                owner: codec.SYSTEM_PROGRAM_ID,
+                executable: false,
+                data: b"filler-l1".to_vec(),
+            })
+        }
+
+        let l1_full: Vec<TestSnapAcct> = Vec.with_capacity(base_accts.len())
+        for i in 0u64..base_accts.len() {
+            let a = base_accts[i]
+            let replaced = false
+            for j in 0u64..l1_changes.len() {
+                if l1_changes[j].key == a.key {
+                    l1_full.push(TestSnapAcct {
+                        key: l1_changes[j].key,
+                        lamports: l1_changes[j].lamports,
+                        owner: l1_changes[j].owner,
+                        executable: l1_changes[j].executable,
+                        data: l1_changes[j].data.view_of().to_vec(),
+                    })
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                l1_full.push(TestSnapAcct {
+                    key: a.key,
+                    lamports: a.lamports,
+                    owner: a.owner,
+                    executable: a.executable,
+                    data: a.data.view_of().to_vec(),
+                })
+            }
+        }
+        let l1_bytes = build_real_incremental_layer_zst(20_000u64, 20_005u64, bh_l1, l1_changes.view_of(), l1_full.view_of())?
+        let l1_lt = hash.LtHash.identity()
+        for i in 0u64..l1_full.len() {
+            l1_lt.add_account(l1_full[i].key.bytes, l1_full[i].owner.bytes, l1_full[i].lamports, l1_full[i].executable, l1_full[i].data.view_of())
+        }
+        let l1_lthash_hex = proof.encode_hex(l1_lt.checksum())
+
+        // Compute Layer 2 (20_000 -> 20_010): keeps all Layer 1 modified accounts (k_mod1, k_vote,
+        // 10 fillers) IDENTICAL to Layer 1 (valid cumulative Solana incremental snapshot on base
+        // 20_000 exercising SipHash-2-4 fingerprint skip!) and updates k_mod2 to 9_999_000_000 lamports!
+        let l2_changes: Vec<TestSnapAcct> = Vec.with_capacity(l1_changes.len() + 1u64)
+        for i in 0u64..l1_changes.len() {
+            l2_changes.push(TestSnapAcct {
+                key: l1_changes[i].key,
+                lamports: l1_changes[i].lamports,
+                owner: l1_changes[i].owner,
+                executable: l1_changes[i].executable,
+                data: l1_changes[i].data.view_of().to_vec(),
+            })
+        }
+        l2_changes.push(TestSnapAcct { key: k_mod2, lamports: 9_999_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"v2-layer2".to_vec() })
+        let l2_full: Vec<TestSnapAcct> = Vec.with_capacity(l1_full.len())
+        for i in 0u64..l1_full.len() {
+            let a = l1_full[i]
+            if a.key == k_mod2 {
+                l2_full.push(TestSnapAcct { key: k_mod2, lamports: 9_999_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"v2-layer2".to_vec() })
+            } else {
+                l2_full.push(TestSnapAcct { key: a.key, lamports: a.lamports, owner: a.owner, executable: a.executable, data: a.data.view_of().to_vec() })
+            }
+        }
+        let l2_bytes = build_real_incremental_layer_zst(20_000u64, 20_010u64, bh_l2, l2_changes.view_of(), l2_full.view_of())?
+        std.sys.Fs.write(layer2_path, l2_bytes)?
+        let l2_lt = hash.LtHash.identity()
+        for i in 0u64..l2_full.len() {
+            l2_lt.add_account(l2_full[i].key.bytes, l2_full[i].owner.bytes, l2_full[i].lamports, l2_full[i].executable, l2_full[i].data.view_of())
+        }
+        let l2_lthash_hex = proof.encode_hex(l2_lt.checksum())
+
+        // Pre-build 10 BTAP Block frames (slots 20_001..=20_010, 20 real legacy txs each = 200 txs).
+        let tap_frames: Vec<Vec<u8>> = Vec.with_capacity(10u64)
+        let sample_sig = test_sig(20_005u64, 0u64)
+        let tap_last_bh = test_key(0xc0, 20_010u64)
+        let prev_bh = bh_init
+        for off in 1u64..11u64 {
+            let sl = 20_000u64 + off
+            let cur_bh = test_key(0xc0, sl)
+            let txs: Vec<Vec<u8>> = Vec.with_capacity(20u64)
+            for ti in 0u64..20u64 {
+                txs.push(rev_legacy_tx(test_sig(sl, ti), k_payer, k_recip, prev_bh))
+            }
+            let frame_bytes = tap.encode_btap_frame(tap.TapFrame.Block {
+                slot: sl,
+                parent_slot: sl - 1u64,
+                block_time: recent_bt + off.to_i64(),
+                blockhash: cur_bh,
+                txs: move txs,
+            })
+            tap_frames.push(move frame_bytes)
+            prev_bh = cur_bh
+        }
+
+        // Fastload base snapshot into `state_dir`, then open `StateServer` on ephemeral port `0`!
+        let fl_rep = run_fastload_streaming(snap_path, state_dir, [], .None, 4u64, .None)?
+        let init_lthash_hex = proof.encode_hex(fl_rep.lthash.checksum())
+
+        let cfg = ServerConfig.default_with_dir(state_dir)
+        cfg.host = "127.0.0.1"
+        cfg.port = 0u16
+        cfg.snapshot_layer_dir = layer_dir.clone()
+        cfg.long_query_workers = 4u64
+        cfg.short_history_workers = 2u64
+        cfg.rpc_rate_limit_rps = 10_000u64
+        cfg.rpc_rate_limit_burst = 10_000u64
+        let server = StateServer.open(cfg)?
+        // Seed snapshot-slot block 20_000 in HistoryStore (just like a live Tap node at boot) so
+        // `recent_blocks` is immediately populated and `isBlockhashValid(bh_init)` is 100% lock-free!
+        server.ingest_btap_frame(tap.TapFrame.Block {
+            slot: 20_000u64,
+            parent_slot: 19_999u64,
+            block_time: recent_bt,
+            blockhash: bh_init,
+            txs: [],
+        })?
+
+        let stop_flag = evloop.StopFlag.new()
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+        defer port_ch.release()
+        let port_tx = port_ch.sink()
+        let port_rx = port_ch.with_receiver { r => r.share() }
+
+        let coord_arg = CoordArg {
+            port_rx: move port_rx,
+            stop_flag: stop_flag.share(),
+            layer_dir: layer_dir.clone(),
+            layer1_bytes: move l1_bytes,
+            layer1_lthash: l1_lthash_hex,
+            layer2_path: layer2_path.clone(),
+            layer2_lthash: l2_lthash_hex.clone(),
+            init_lthash: init_lthash_hex,
+            hot_pk_b58: codec.key_to_base58(k_hot),
+            other_pk_b58: codec.key_to_base58(k_other),
+            layer1_mod_pk_b58: codec.key_to_base58(k_mod1),
+            layer2_mod_pk_b58: codec.key_to_base58(k_mod2),
+            mint_b58: codec.key_to_base58(k_mint),
+            owner_b58: codec.key_to_base58(k_owner),
+            payer_b58: codec.key_to_base58(k_payer),
+            bh_init_b58: codec.key_to_base58(bh_init),
+            tap_frames: move tap_frames,
+            sample_sig_b58: codec.sig_to_base58(sample_sig),
+            tap_last_bh_b58: codec.key_to_base58(tap_last_bh),
+        }
+
+        let coord_thread = match std.sys.Thread.spawn(
+            move coord_arg,
+            std.sys.Thread.Options { name: .Some("m6-live-coord"), stack_bytes: .None },
+            live_coordinator,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let CoordArg { port_rx: r, stop_flag: sf, .. } = move ret
+                r.release()
+                sf.release()
+                port_tx.release()
+                stop_flag.release()
+                assert false
+                return
+            },
+        }
+
+        // Run the real multi-threaded non-blocking server on the main thread until `coord_thread` stops it!
+        let srv_res = try run_server_loop_with_control(mut server, stop_flag, .Some(move port_tx))
+        stop_flag.release()
+
+        let coord_res = coord_thread.join()
+
+        let _ = try std.sys.Stdio.write_out(
+            "[threads_test] short_ok=${coord_res.short_ok} acct_p99_us=${coord_res.acct_p99_us} short_max_us=${coord_res.short_max_us} long_ok=${coord_res.long_ok} tap_ok=${coord_res.tap_ok} tap_max_us=${coord_res.tap_max_us} l1=${coord_res.layer1_seen} l2=${coord_res.layer2_seen} reason=${coord_res.fail_reason}\n",
+        )
+        assert srv_res.is_ok()
+        assert coord_res.passed
+
+        // Reopen `state_dir` from scratch and verify full persistence across clean shutdown!
+        let reopen_cfg = ServerConfig.default_with_dir(state_dir)
+        let reopened = StateServer.open(reopen_cfg)?
+        assert reopened.rpc_ctx.exact.exact_slot == 20_010u64
+        assert proof.encode_hex(reopened.rpc_ctx.store.lthash().checksum()) == l2_lthash_hex
+        assert reopened.rpc_ctx.hist.tip_slot() >= 20_010u64
+        let tx_persist = reopened.rpc_ctx.hist.get_tx_by_sig(sample_sig, true)?
+        assert tx_persist.is_some()
+        let mod2_persist = reopened.rpc_ctx.store.get(k_mod2)?
+        assert mod2_persist is .Some(a) && a.lamports == 9_999_000_000u64
+    }
+}

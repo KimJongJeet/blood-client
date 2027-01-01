@@ -1,0 +1,607 @@
+// Adapted from svm/shm_reader.blood and node/shm_ring.blood (also matches state/src/shm_tap.rs and state/src/spec_shm.rs).
+/// Zero-copy `/dev/shm` `BSHM` v3 SPMC seqlock reader feeding a bounded 256-block `evloop.BoundedQueue`
+/// so shared-memory ingestion never stalls on disk, plus `BSPEC` v1 speculative frame decoder.
+namespace tap
+
+pub const BSHM_MAGIC: u32 = 0x4d48_5342u32
+pub const BSHM_VERSION: u32 = 3u32
+pub const BSHM_HEADER_BYTES: u64 = 64
+pub const BSHM_MCACHE_ENTRIES: u64 = 256
+pub const BSHM_MCACHE_MASK: u64 = 255
+pub const BSHM_MCACHE_ENTRY_BYTES: u64 = 64
+pub const BSHM_MCACHE_OFFSET: u64 = 64
+pub const BSHM_DCACHE_OFFSET: u64 = BSHM_HEADER_BYTES + BSHM_MCACHE_ENTRIES * BSHM_MCACHE_ENTRY_BYTES
+
+/// Capacity of the non-blocking in-RAM queue between the SHM reader and disk commits.
+pub const SHM_BLOCK_QUEUE_CAP: u64 = 256
+priv const SHM_SEQLOCK_RETRIES: u64 = 4
+
+/// One decoded `BTAP` frame atomically popped from the `/dev/shm` `BSHM` v3 ring.
+@derive(Eq)
+pub struct ShmPoppedFrame {
+    pub seq: u64
+    pub frame_type: u32
+    pub slot: u64
+    pub written_ns: u64
+    pub frame: TapFrame
+}
+
+/// Linear read-only consumer for a `BSHM` v3 `/dev/shm` ring backed by a bounded 256-frame `evloop.BoundedQueue`.
+pub linear struct ShmTapReader {
+    priv map: std.SharedReadMap
+    pub dcache_size: u64
+    pub writer_epoch: u64
+    pub next_seq: u64
+    pub overruns: u64
+    pub epoch_restarts: u64
+    pub torn_reads: u64
+    pub queue_drops: u64
+    pub queue: evloop.BoundedQueue<ShmPoppedFrame>
+}
+
+/// Opens an existing `/dev/shm` `BSHM` v3 ring file read-only via `std.sys.Fs.mmap_shm_ro_fd`,
+/// positioned at the current live tail (`write_seq`).
+pub fn ShmTapReader.open(path: str) -> Option<ShmTapReader> needs { std.sys.Fs } {
+    ShmTapReader.open_from(path, false)
+}
+
+/// Opens an existing `BSHM` v3 ring file read-only via `std.sys.Fs.mmap_shm_ro_fd`.
+/// When `from_zero` is true (tests), starts reading at `seq = 0`; otherwise starts at live `write_seq`.
+pub fn ShmTapReader.open_from(path: str, from_zero: bool) -> Option<ShmTapReader> needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => move f,
+        .Err(_) => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let map = match (try std.sys.Fs.mmap_shm_ro_fd(fd)) {
+        .Ok(m) => move m,
+        .Err(_) => return .None,
+    }
+    if map.len() < BSHM_DCACHE_OFFSET {
+        let _ = try map.close()
+        return .None
+    }
+    if map.load_u32_le(0) != BSHM_MAGIC || map.load_u32_le(4) != BSHM_VERSION {
+        let _ = try map.close()
+        return .None
+    }
+    let mcache_entries = map.load_u32_le(8).to_u64()
+    let dcache_size = map.load_u32_le(12).to_u64()
+    if mcache_entries != BSHM_MCACHE_ENTRIES || dcache_size == 0 || dcache_size > map.len() - BSHM_DCACHE_OFFSET {
+        let _ = try map.close()
+        return .None
+    }
+    let write_seq = map.load_u64_le(16)
+    let writer_epoch = map.load_u64_le(32)
+    let start_seq = if from_zero { 0u64 } else { write_seq }
+    .Some(ShmTapReader {
+        map: move map,
+        dcache_size,
+        writer_epoch,
+        next_seq: start_seq,
+        overruns: 0,
+        epoch_restarts: 0,
+        torn_reads: 0,
+        queue_drops: 0,
+        queue: evloop.BoundedQueue.new(SHM_BLOCK_QUEUE_CAP),
+    })
+}
+
+/// Creates a `ShmTapReader` starting at `start_seq` over an already-mapped `SharedReadMap` (tests).
+pub fn ShmTapReader.from_map(move map: std.SharedReadMap, start_seq: u64) -> Option<ShmTapReader> {
+    if map.len() < BSHM_DCACHE_OFFSET {
+        let _ = try map.close()
+        return .None
+    }
+    if map.load_u32_le(0) != BSHM_MAGIC || map.load_u32_le(4) != BSHM_VERSION {
+        let _ = try map.close()
+        return .None
+    }
+    let mcache_entries = map.load_u32_le(8).to_u64()
+    let dcache_size = map.load_u32_le(12).to_u64()
+    if mcache_entries != BSHM_MCACHE_ENTRIES || dcache_size == 0 || dcache_size > map.len() - BSHM_DCACHE_OFFSET {
+        let _ = try map.close()
+        return .None
+    }
+    let writer_epoch = map.load_u64_le(32)
+    .Some(ShmTapReader {
+        map: move map,
+        dcache_size,
+        writer_epoch,
+        next_seq: start_seq,
+        overruns: 0,
+        epoch_restarts: 0,
+        torn_reads: 0,
+        queue_drops: 0,
+        queue: evloop.BoundedQueue.new(SHM_BLOCK_QUEUE_CAP),
+    })
+}
+
+/// Performs one non-blocking seqlock-verified raw frame read (`s1 == s2 == seq*2 + 2`),
+/// with writer-epoch restart detection, slow-consumer overrun recovery, and bounded torn-read retries.
+pub fn ShmTapReader.try_next_raw(mut r: ShmTapReader) -> Option<(u64, u32, u64, u64, Vec<u8>)> {
+    let attempt: u64 = 0
+    while attempt < SHM_SEQLOCK_RETRIES {
+        attempt += 1
+        let epoch = r.map.load_u64_le(32)
+        let write_seq = r.map.load_u64_le(16)
+        if epoch != r.writer_epoch {
+            r.writer_epoch = epoch
+            r.next_seq = write_seq
+            r.epoch_restarts = r.epoch_restarts.saturating_add(1)
+            return .None
+        }
+        if r.next_seq >= write_seq {
+            return .None
+        }
+        if write_seq - r.next_seq > BSHM_MCACHE_ENTRIES {
+            r.overruns = r.overruns.saturating_add((write_seq - r.next_seq) - BSHM_MCACHE_ENTRIES)
+            r.next_seq = write_seq - BSHM_MCACHE_ENTRIES
+        }
+
+        let seq = r.next_seq
+        // Guard against corrupt shared-memory sequence numbers that would overflow `seq * 2 + 2`.
+        if seq >= 0x7fff_ffff_ffff_ffffu64 {
+            r.overruns = r.overruns.saturating_add(1)
+            return .None
+        }
+        let moff = BSHM_MCACHE_OFFSET + (seq & BSHM_MCACHE_MASK) * BSHM_MCACHE_ENTRY_BYTES
+        let want_lock = seq * 2 + 2
+
+        let s1 = r.map.load_u64_le(moff)
+        if s1 != want_lock {
+            if s1 > want_lock {
+                // Writer already lapped this mcache slot; jump cleanly to current tail and retry.
+                r.torn_reads = r.torn_reads.saturating_add(1)
+                r.overruns = r.overruns.saturating_add(1)
+                r.next_seq = r.map.load_u64_le(16)
+                continue
+            }
+            // Odd seqlock (write-in-progress) or older uncommitted entry: do not advance next_seq.
+            r.torn_reads = r.torn_reads.saturating_add(1)
+            return .None
+        }
+
+        let frame_type = r.map.load_u32_le(moff + 8)
+        let frame_len = r.map.load_u32_le(moff + 12).to_u64()
+        let dcache_off = r.map.load_u64_le(moff + 16)
+        let slot = r.map.load_u64_le(moff + 24)
+        let written_ns = r.map.load_u64_le(moff + 32)
+
+        if frame_len == 0
+            || frame_len > MAX_BTAP_FRAME_BYTES + BTAP_HEADER_LEN
+            || dcache_off > r.dcache_size
+            || frame_len > r.dcache_size - dcache_off
+        {
+            let s_check = r.map.load_u64_le(moff)
+            r.overruns = r.overruns.saturating_add(1)
+            if s_check != want_lock {
+                r.torn_reads = r.torn_reads.saturating_add(1)
+                r.next_seq = r.map.load_u64_le(16)
+                continue
+            }
+            r.next_seq = seq + 1
+            return .None
+        }
+
+        let bytes: Vec<u8> = Vec.filled(frame_len, 0u8)
+        if r.map.copy_out(BSHM_DCACHE_OFFSET + dcache_off, mut bytes) != frame_len {
+            r.torn_reads = r.torn_reads.saturating_add(1)
+            r.overruns = r.overruns.saturating_add(1)
+            r.next_seq = r.map.load_u64_le(16)
+            continue
+        }
+
+        let s2 = r.map.load_u64_le(moff)
+        let epoch2 = r.map.load_u64_le(32)
+        if epoch2 != r.writer_epoch {
+            r.writer_epoch = epoch2
+            r.next_seq = r.map.load_u64_le(16)
+            r.epoch_restarts = r.epoch_restarts.saturating_add(1)
+            return .None
+        }
+        if s2 != want_lock {
+            // Writer lapped this slot mid-copy; discard torn buffer and jump cleanly to live tail.
+            r.torn_reads = r.torn_reads.saturating_add(1)
+            r.overruns = r.overruns.saturating_add(1)
+            r.next_seq = r.map.load_u64_le(16)
+            continue
+        }
+
+        r.next_seq = seq + 1
+        return .Some((seq, frame_type, slot, written_ns, move bytes))
+    }
+    .None
+}
+
+/// Non-blocking seqlock read + `BTAP` decode of the next available frame from the ring.
+pub fn ShmTapReader.try_pop(mut r: ShmTapReader) -> Option<ShmPoppedFrame> fails { TapError } {
+    let .Some((seq, frame_type, slot, written_ns, raw)) = r.try_next_raw() else {
+        return .None
+    }
+    let (frame, _consumed) = decode_btap_frame(raw.view_of())?
+    .Some(ShmPoppedFrame { seq, frame_type, slot, written_ns, frame: move frame })
+}
+
+/// Drains up to `max_frames` decoded frames from the SHM ring into the bounded 256-frame `queue`.
+/// Never blocks on downstream disk work: if `queue` is full, excess frames are dropped and counted
+/// in `queue_drops` so the SHM consumer keeps up with live blocks cleanly.
+pub fn ShmTapReader.drain_into_queue(mut r: ShmTapReader, max_frames: u64) -> u64 {
+    let enqueued: u64 = 0
+    for _ in 0..max_frames {
+        let .Some((seq, frame_type, slot, written_ns, raw)) = r.try_next_raw() else {
+            break
+        }
+        let decoded = try { decode_btap_frame(raw.view_of())? } catch {
+            _ => continue,
+        }
+        let item = ShmPoppedFrame { seq, frame_type, slot, written_ns, frame: move decoded.0 }
+        match r.queue.try_push(move item) {
+            .Ok(()) => enqueued += 1,
+            .Err(_) => r.queue_drops += 1,
+        }
+    }
+    enqueued
+}
+
+/// Pops the oldest buffered frame from the 256-frame bounded queue.
+pub fn ShmTapReader.pop_queued(mut r: ShmTapReader) -> Option<ShmPoppedFrame> {
+    r.queue.pop()
+}
+
+/// Returns the number of frames currently buffered in the bounded queue.
+pub fn ShmTapReader.queued_len(r: ShmTapReader) -> u64 {
+    r.queue.len()
+}
+
+/// Closes and unmaps the shared-memory ring cleanly.
+pub fn ShmTapReader.close(move r: ShmTapReader) {
+    let ShmTapReader { map, .. } = move r
+    let _ = try map.close()
+}
+
+// ============================================================================
+// BSPEC v1 Speculative Frame Codec (matching state/src/spec_shm.rs & svm/bank.blood)
+// ============================================================================
+
+pub const BSPEC_MAGIC: u32 = 0x4350_5342u32
+pub const BSPEC_VERSION: u8 = 1
+pub const BSPEC_KIND_DELTA: u8 = 1
+pub const BSPEC_KIND_ROLLBACK: u8 = 2
+pub const BSPEC_TX_STATUS_UNKNOWN: u8 = 0
+pub const BSPEC_TX_STATUS_OK: u8 = 1
+pub const BSPEC_TX_STATUS_FAILED: u8 = 2
+pub const BSPEC_MIN_FRAME_BYTES: u64 = 51
+pub const BSPEC_MAX_FRAME_BYTES: u64 = 33_554_432
+pub const BSPEC_MAX_ENTRIES: u64 = 65_536
+
+@derive(Eq)
+pub enum SpecTxOutcome {
+    Unknown
+    Ok
+    Failed { reason: Option<str> }
+}
+
+@derive(Eq)
+pub struct SpecTxDelta {
+    pub signature: codec.Signature
+    pub outcome: SpecTxOutcome
+    pub compute_units: u64
+    pub logs: Vec<str>
+}
+
+@derive(Eq)
+pub struct SpecAccountDelta {
+    pub pubkey: codec.Key
+    pub owner: codec.Key
+    pub lamports: u64
+    pub executable: bool
+    pub data: Vec<u8>
+}
+
+@derive(Eq)
+pub struct SpecDeltaFrame {
+    pub slot: u64
+    pub parent_slot: u64
+    pub set_idx: u32
+    pub flags: u8
+    pub fec_done_ns: u64
+    pub svm_done_ns: u64
+    pub txs: Vec<SpecTxDelta>
+    pub accounts: Vec<SpecAccountDelta>
+}
+
+@derive(Eq)
+pub struct SpecRollbackFrame {
+    pub slot: u64
+    pub parent_slot: u64
+    pub set_idx: u32
+    pub flags: u8
+    pub fec_done_ns: u64
+    pub svm_done_ns: u64
+    pub reason: u8
+}
+
+@derive(Eq)
+pub enum SpecFrame {
+    Delta(SpecDeltaFrame)
+    Rollback(SpecRollbackFrame)
+}
+
+priv fn str_starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn str_trim_ascii(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { start += 1 } else { break }
+    }
+    while end > start {
+        let b = s.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { end -= 1 } else { break }
+    }
+    s[start..end]
+}
+
+priv fn find_sub_str(hay: str, needle: str) -> Option<u64> {
+    if needle.is_empty() { return .Some(0) }
+    if hay.len() < needle.len() { return .None }
+    let limit = hay.len() - needle.len()
+    for i in 0..=limit {
+        let ok = true
+        for j in 0..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+/// Extracts a real SVM runtime failure reason from genuine execution logs.
+/// Returns `.None` when no real failure line is present (never fabricates a synthetic error string).
+pub fn extract_real_error_from_logs(logs: [str]) -> Option<str> {
+    let i = logs.len()
+    while i > 0 {
+        i -= 1
+        let trimmed = str_trim_ascii(logs[i])
+        if str_starts_with(trimmed, "Program ") {
+            let rest = trimmed[8..trimmed.len()]
+            if find_sub_str(rest, " failed: ") is .Some(at) {
+                let reason = str_trim_ascii(rest[at + 9..rest.len()])
+                if !reason.is_empty() { return .Some(reason.clone()) }
+            }
+        }
+        let prefixes: [str; 4] = [
+            "Program failed to complete: ",
+            "TransactionError: ",
+            "Transaction error: ",
+            "Error: ",
+        ]
+        for pref in prefixes {
+            if str_starts_with(trimmed, pref) {
+                let reason = str_trim_ascii(trimmed[pref.len()..trimmed.len()])
+                if !reason.is_empty() { return .Some(reason.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() { return out }
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(text[start..text.len()].clone())
+    out
+}
+
+/// Decodes one `BSPEC` v1 speculative frame bit-for-bit matching `state/src/spec_shm.rs`.
+pub fn decode_spec_frame(bytes: [u8]) -> SpecFrame fails { TapError } {
+    if bytes.len() < BSPEC_MIN_FRAME_BYTES {
+        fail TapError.Truncated
+    }
+    if bytes.len() > BSPEC_MAX_FRAME_BYTES {
+        fail TapError.FrameTooLarge { len: bytes.len() }
+    }
+    if std.bytes.load_u32_le(bytes, 0) != BSPEC_MAGIC {
+        fail TapError.BadMagic
+    }
+    if bytes[4] != BSPEC_VERSION {
+        fail TapError.UnknownFrameType { kind: bytes[4] }
+    }
+    let kind = bytes[5]
+    if kind != BSPEC_KIND_DELTA && kind != BSPEC_KIND_ROLLBACK {
+        fail TapError.UnknownFrameType { kind }
+    }
+
+    let slot = std.bytes.load_u64_le(bytes, 6)
+    let parent_slot = std.bytes.load_u64_le(bytes, 14)
+    let set_idx = std.bytes.load_u32_le(bytes, 22)
+    let flags = bytes[26]
+    let fec_done_ns = std.bytes.load_u64_le(bytes, 27)
+    let svm_done_ns = std.bytes.load_u64_le(bytes, 35)
+    let tx_count = std.bytes.load_u32_le(bytes, 43).to_u64()
+    if tx_count > BSPEC_MAX_ENTRIES {
+        fail TapError.FrameTooLarge { len: tx_count }
+    }
+
+    let pos: u64 = 47
+    if tx_count > (bytes.len() - pos) / 77 {
+        fail TapError.Truncated
+    }
+    let txs: Vec<SpecTxDelta> = Vec.with_capacity(std.num.min(tx_count, 1_024))
+    for _ in 0..tx_count {
+        if bytes.len() - pos < 77 {
+            fail TapError.Truncated
+        }
+        let signature = read_sig_checked(bytes, pos)?; pos += 64
+        let status_b = bytes[pos]; pos += 1
+        if status_b > BSPEC_TX_STATUS_FAILED {
+            fail TapError.UnknownFrameType { kind: status_b }
+        }
+        let compute_units = std.bytes.load_u64_le(bytes, pos); pos += 8
+        let logs_len = std.bytes.load_u32_le(bytes, pos).to_u64(); pos += 4
+        if logs_len > bytes.len() - pos {
+            fail TapError.Truncated
+        }
+        let logs: Vec<str> = if logs_len == 0 {
+            []
+        } else {
+            let log_str = try { std.bytes.to_str(bytes[pos..pos + logs_len])? } catch {
+                std.Malformed { .. } => "",
+            }
+            split_lines(log_str)
+        }
+        pos += logs_len
+        let outcome = if status_b == BSPEC_TX_STATUS_UNKNOWN {
+            SpecTxOutcome.Unknown
+        } else if status_b == BSPEC_TX_STATUS_OK {
+            SpecTxOutcome.Ok
+        } else {
+            SpecTxOutcome.Failed { reason: extract_real_error_from_logs(logs.view_of()) }
+        }
+        txs.push(SpecTxDelta { signature, outcome, compute_units, logs: move logs })
+    }
+
+    if bytes.len() - pos < 4 {
+        fail TapError.Truncated
+    }
+    let acct_count = std.bytes.load_u32_le(bytes, pos).to_u64(); pos += 4
+    if acct_count > BSPEC_MAX_ENTRIES {
+        fail TapError.FrameTooLarge { len: acct_count }
+    }
+    if acct_count > (bytes.len() - pos) / 77 {
+        fail TapError.Truncated
+    }
+    let accounts: Vec<SpecAccountDelta> = Vec.with_capacity(std.num.min(acct_count, 1_024))
+    for _ in 0..acct_count {
+        if bytes.len() - pos < 77 {
+            fail TapError.Truncated
+        }
+        let pubkey = read_key_checked(bytes, pos)?; pos += 32
+        let owner = read_key_checked(bytes, pos)?; pos += 32
+        let lamports = std.bytes.load_u64_le(bytes, pos); pos += 8
+        let exec_b = bytes[pos]; pos += 1
+        if exec_b > 1 {
+            fail TapError.UnknownFrameType { kind: exec_b }
+        }
+        let data_len = std.bytes.load_u32_le(bytes, pos).to_u64(); pos += 4
+        if data_len > codec.MAX_ACCOUNT_DATA_LEN {
+            fail TapError.FrameTooLarge { len: data_len }
+        }
+        if data_len > bytes.len() - pos {
+            fail TapError.Truncated
+        }
+        let data = copy_range(bytes, pos, data_len)
+        pos += data_len
+        accounts.push(SpecAccountDelta {
+            pubkey,
+            owner,
+            lamports,
+            executable: exec_b == 1,
+            data: move data,
+        })
+    }
+
+    if pos != bytes.len() {
+        fail TapError.Truncated
+    }
+
+    if kind == BSPEC_KIND_ROLLBACK {
+        SpecFrame.Rollback(SpecRollbackFrame {
+            slot,
+            parent_slot,
+            set_idx,
+            flags,
+            fec_done_ns,
+            svm_done_ns,
+            reason: flags,
+        })
+    } else {
+        SpecFrame.Delta(SpecDeltaFrame {
+            slot,
+            parent_slot,
+            set_idx,
+            flags,
+            fec_done_ns,
+            svm_done_ns,
+            txs: move txs,
+            accounts: move accounts,
+        })
+    }
+}
+
+/// Encodes a `SpecFrame` into exact `BSPEC` v1 wire bytes matching `svm/bank.blood::encode_bspec_v1`.
+pub fn encode_spec_frame(frame: SpecFrame) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128)
+    match frame {
+        .Delta(d) => {
+            out.push_u32_le(BSPEC_MAGIC)
+            out.push_byte(BSPEC_VERSION)
+            out.push_byte(BSPEC_KIND_DELTA)
+            out.push_u64_le(d.slot)
+            out.push_u64_le(d.parent_slot)
+            out.push_u32_le(d.set_idx)
+            out.push_byte(d.flags)
+            out.push_u64_le(d.fec_done_ns)
+            out.push_u64_le(d.svm_done_ns)
+            out.push_u32_le(d.txs.len().to_u32())
+            for tx in d.txs {
+                out.push_bytes(tx.signature.bytes)
+                let st: u8 = match tx.outcome {
+                    .Unknown => BSPEC_TX_STATUS_UNKNOWN,
+                    .Ok => BSPEC_TX_STATUS_OK,
+                    .Failed { .. } => BSPEC_TX_STATUS_FAILED,
+                }
+                out.push_byte(st)
+                out.push_u64_le(tx.compute_units)
+                let log_buf = std.bytes.Bytes.new()
+                for li in 0..tx.logs.len() {
+                    if li > 0 { log_buf.push_byte('\n') }
+                    log_buf.push_str(tx.logs[li])
+                }
+                out.push_u32_le(log_buf.len().to_u32())
+                out.push_bytes(log_buf.view_of())
+            }
+            out.push_u32_le(d.accounts.len().to_u32())
+            for a in d.accounts {
+                out.push_bytes(a.pubkey.bytes)
+                out.push_bytes(a.owner.bytes)
+                out.push_u64_le(a.lamports)
+                out.push_byte(if a.executable { 1u8 } else { 0u8 })
+                out.push_u32_le(a.data.len().to_u32())
+                out.push_bytes(a.data.view_of())
+            }
+        }
+        .Rollback(r) => {
+            out.push_u32_le(BSPEC_MAGIC)
+            out.push_byte(BSPEC_VERSION)
+            out.push_byte(BSPEC_KIND_ROLLBACK)
+            out.push_u64_le(r.slot)
+            out.push_u64_le(r.parent_slot)
+            out.push_u32_le(r.set_idx)
+            out.push_byte(if r.reason != 0 { r.reason } else { r.flags })
+            out.push_u64_le(r.fec_done_ns)
+            out.push_u64_le(r.svm_done_ns)
+            out.push_u32_le(0u32)
+            out.push_u32_le(0u32)
+        }
+    }
+    out.view_of().to_vec()
+}

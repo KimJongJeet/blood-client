@@ -32,7 +32,7 @@ export function SvmAndState() {
             [
               <C key="p">blood-state</C>,
               "Every account of the last snapshot and the recorded blocks, on disk",
-              "Takes in snapshots, knows at which slot each account is exact, and answers the RPC. Written in Rust, on top of RocksDB.",
+              "Takes in snapshots, knows at which slot each account is exact, and answers the RPC. Written in Blood.",
             ],
           ]}
         />
@@ -86,37 +86,36 @@ export function SvmAndState() {
         </Callout>
       </Part>
 
-      <Part id="rocksdb">
+      <Part id="database">
         <P>
-          RocksDB keeps its rows sorted by their key. A question is answered fast if its answer lies in one stretch.
-          That is why one account stands in several tables, each sorted for another question.
+          The accounts lie in 1,024 files, sorted by their address. What changes goes into a log beside them, and one file
+          after the other is written anew with its changes in it. A question is answered fast if its answer lies in one
+          stretch. That is why there are lists as well, each sorted for another question.
         </P>
         <Table
-          label="The tables of the database"
-          head={["Table", "Sorted by", "What for"]}
+          label="What lies in the database"
+          head={["What", "Sorted by", "What for"]}
           named={[1, 2]}
           widths="180px minmax(0,1fr) minmax(0,1.2fr)"
           dense
           rows={[
-            [<C key="t">accounts</C>, "Address", <C key="q">getAccountInfo</C>],
-            [<C key="t">owner_tokens</C>, "Owner, token account", <C key="q">getTokenAccountsByOwner</C>],
-            [<C key="t">owner_by_token</C>, "Token account", "Whose it was, so that the old row goes when it changes hands"],
-            [<C key="t">program_accounts</C>, "Program, address", <C key="q">getProgramAccounts</C>],
-            [<C key="t">mint_holders</C>, "Mint, amount (inverted), token account", <C key="q">getTokenLargestAccounts</C>],
-            [<C key="t">blocks</C>, "Slot", <C key="q">getBlock</C>],
-            [<C key="t">txs</C>, "Signature", <C key="q">getTransaction</C>],
-            [<C key="t">addr_sigs</C>, "Address, slot (inverted), place in the block (inverted)", <C key="q">getSignaturesForAddress</C>],
-            [<C key="t">dirty_slots</C>, "Slot, blockhash", "Which accounts a block could have written"],
-            [<C key="t">epoch_stakes</C>, "Epoch", "Stakes and validators, for the leader schedule"],
-            [<C key="t">proofs</C>, "Slot", "What a proof needs, of the last 20,000 slots"],
-            [<C key="t">meta</C>, "Name", "Which snapshots were taken in, and up to which slot"],
+            ["Every account", "Address", <C key="q">getAccountInfo</C>],
+            ["Token accounts of a wallet", "Owner, token account", <C key="q">getTokenAccountsByOwner</C>],
+            ["Token accounts lent to somebody", "Delegate, token account", <C key="q">getTokenAccountsByDelegate</C>],
+            ["Accounts of a program", "Program, address", <C key="q">getProgramAccounts</C>],
+            ["Addresses inside an account", "Program, the place in the account, the address there", "The same with a filter"],
+            ["Token accounts of a coin", "Coin, the largest amount first", <C key="q">getTokenLargestAccounts</C>],
+            ["Blocks", "Slot, each packed as a whole", <C key="q">getBlock</C>],
+            ["Signatures", "Signature", <C key="q">getTransaction</C>],
+            ["Transactions of an address", "Address, the newest slot first", <C key="q">getSignaturesForAddress</C>],
           ]}
         />
         <P>
-          An inverted number sorts the other way round, so the newest transaction of an address comes first. Blocks,
-          transactions and their lists stay as long as the disk has room. Then the oldest go.
+          An update is shown by changing one single pointer. Nothing that somebody is reading is ever overwritten, so all
+          accounts in one answer are from the same slot. Blocks, transactions and their lists stay as long as the disk has
+          room. Then the oldest go.
         </P>
-        <Source name="addressKey" />
+        <Source name="newestFirst" />
       </Part>
 
       <Part id="ingestion">
@@ -129,16 +128,17 @@ export function SvmAndState() {
           head={["Step", "What happens"]}
           widths="150px minmax(0,1fr)"
           rows={[
-            ["Find it", "Gossip says which validators hand out snapshots. Up to 256 are asked what they have, and the best ten are tried for their speed."],
-            ["Load it", "A full snapshot has more than 130 GB. It is unpacked while it comes in. After a broken connection it goes on where it stopped."],
+            ["Find it", "Validators that hand out snapshots are asked what they have."],
+            ["Load it", "A full snapshot has more than 130 GB, packed. One thread unpacks it, the others cut the accounts out."],
             ["Sort it", "An account can be in it more than once, and only the newest version counts. The rows are sorted and written as finished files."],
-            ["Compare it", "All accounts together have to hold exactly the lamports that the bank counts. Otherwise the snapshot is not used."],
-            ["Keep it fresh", "About every minute the newest incremental snapshot goes on top. It has every account that was written since the full one."],
+            ["Compare it", "Solana keeps one sum over all of its accounts, and every snapshot names it. Ours has to be the same. Otherwise the snapshot is not used."],
+            ["Keep it fresh", "About every minute the newest incremental snapshot goes on top. It has every account that was written since the full one, and the sum over all accounts at its slot."],
           ]}
         />
         <P>
-          These are other people&apos;s validators. So there is one download at a time, those with the same file take
-          turns, and on average it is no more than 8 MB a second.
+          So after every update the sums are compared again. If they are equal, every account is right, not just those
+          that came in. These are other people&apos;s validators: there is one download at a time, and on average it is no
+          more than 8 MB a second.
         </P>
       </Part>
 

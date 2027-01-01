@@ -1,0 +1,1877 @@
+/// Streaming page-by-page readers and query executors over disk-backed `BSIX` v2 shards +
+/// in-memory deltas + `LayerOverlay`, shared by `IndexStore` (`AccountStore`) and
+/// `IndexSnapshotView` (`AccountSnapshotView`).
+///
+/// Guarantees:
+/// - Never materializes 1M mega-owner, 5M mega-mint, or 10M mega-program lists in RAM.
+/// - Reads ONE 16 KiB `BSIX` v2 page at a time with O(log P) page binary search.
+/// - Zero copying of shard page directories during queries.
+/// - Resolves 8-byte account prefixes directly via `get_many_by_prefix8` in small chunks (256).
+/// - Aborts immediately on `limit` / `MAX_LIST_ACCOUNTS` (50,000) / `MAX_LIST_BYTES` (64 MiB).
+namespace index
+
+priv const STREAM_PREFIX_BATCH_SIZE: u64 = 256u64
+
+/// What whoever asked for a list says after each batch that was looked through.
+pub enum LookOn {
+    Go
+    /// The page ends here. The next one goes on behind the last account that was looked at.
+    Enough
+    Refuse { msg: str }
+}
+
+/// Whether `far` is further than the last account of the page before. A page that ends without that would come again and again.
+priv fn is_behind(far: Option<codec.Key>, after: Option<codec.Key>) -> bool {
+    let .Some(f) = far else { return false }
+    let .Some(a) = after else { return true }
+    key_gt(f, a)
+}
+
+/// The furthest account of `before` and of a batch.
+priv fn furthest_key(resolved: [(codec.Key, codec.StoredAccount)], before: Option<codec.Key>) -> Option<codec.Key> {
+    let far = before
+    for pair in resolved {
+        let further = match far {
+            .Some(k) => key_gt(pair.0, k),
+            .None => true,
+        }
+        if further { far = .Some(pair.0) }
+    }
+    far
+}
+
+@derive(Copy, Eq)
+pub struct StreamPrefixItem {
+    pub prefix8: u64
+    pub from_base_delta: bool
+    pub from_overlay: bool
+}
+
+@derive(Copy, Eq)
+pub struct StreamMintItem {
+    pub amount: u64
+    pub prefix8: u64
+    pub from_base_delta: bool
+    pub from_overlay: bool
+}
+
+@derive(Copy, Eq)
+priv struct ProgramQuerySource {
+    pub index_used: QueryIndexUsed
+    pub family: u8
+    pub list_key: codec.Key
+}
+
+// ============================================================================
+// Prefix Family Streaming Page Cursor (`owner`, `delegate`, `program`, `fields`)
+// ============================================================================
+
+/// Linear page-by-page streaming cursor merging `(BSIX v2 disk shard OR in-mem base) + delta + overlay`
+/// in strictly ascending `prefix8` order.
+pub linear struct PrefixStreamCursor {
+    priv fd: Option<std.os.Fd>
+    priv target_key: codec.Key
+    priv min_prefix8: u64
+    priv fallback_start_page: u64
+    priv checked_seek_collision: bool
+    priv next_page_idx: u64
+    priv end_page_idx: u64
+    priv disk_exhausted: bool
+    pub pages_read: u64
+    priv cur_page_entries: Vec<PrefixCount>
+    priv cur_page_pos: u64
+    priv mem_entries: Vec<PrefixCount>
+    priv mem_pos: u64
+    priv delta_entries: Vec<(u64, i64)>
+    priv delta_pos: u64
+    priv ov_entries: Vec<u64>
+    priv ov_pos: u64
+}
+
+pub fn PrefixStreamCursor.open(
+    dir: str,
+    shard_file_name: str,
+    shard_pages: [IndexPageEntry],
+    mem_base: [PrefixBucket],
+    delta_table: Map<codec.Key, Map<u64, i64>>,
+    overlay: Option<LayerOverlay>,
+    family: u8,
+    target_key: codec.Key,
+    min_prefix8: u64,
+) -> PrefixStreamCursor needs { std.sys.Fs } fails { IndexError } {
+    let start_page: u64 = 0u64
+    let end_page: u64 = 0u64
+    let fallback_start: u64 = 0u64
+    let disk_exhausted: bool = true
+    let mem_entries: Vec<PrefixCount> = []
+
+    let fd_opt: Option<std.os.Fd> = if shard_file_name.len() > 0u64 {
+        let (full_lo, _) = find_bsix_page_range(shard_pages, target_key, 0u64)
+        let (sp, ep) = find_bsix_page_range(shard_pages, target_key, min_prefix8)
+        fallback_start = full_lo
+        if sp < ep {
+            let path: str = std.path.join(dir, shard_file_name)
+            let opened: std.os.Fd = try {
+                std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+            } catch {
+                e => fail io_to_index_err("PrefixStreamCursor open bsix shard", e),
+            }
+            start_page = sp
+            end_page = ep
+            disk_exhausted = false
+            .Some(move opened)
+        } else {
+            .None
+        }
+    } else {
+        if !mem_base.is_empty() {
+            if find_prefix_bucket(mem_base, target_key) is .Some(bi) {
+                let entries = mem_base[bi].entries.view_of()
+                let lo: u64 = 0u64
+                let hi: u64 = entries.len()
+                while lo < hi {
+                    let mid: u64 = lo + (hi - lo) / 2u64
+                    if entries[mid].prefix8 < min_prefix8 {
+                        lo = mid + 1u64
+                    } else {
+                        hi = mid
+                    }
+                }
+                if lo < entries.len() {
+                    mem_entries = Vec.with_capacity(entries.len() - lo)
+                    let i: u64 = lo
+                    while i < entries.len() {
+                        mem_entries.push(entries[i])
+                        i += 1u64
+                    }
+                }
+            }
+        }
+        .None
+    }
+
+    let delta_entries: Vec<(u64, i64)> = []
+    if delta_table.get_view(target_key) is .Some(dv) {
+        dv.for_each { p8, d =>
+            if p8 >= min_prefix8 && d != 0i64 {
+                delta_entries.push((p8, d))
+            }
+        }
+        if delta_entries.len() > 1u64 {
+            delta_entries.sort_by { a, b =>
+                if a.0 < b.0 { std.Ordering.Less }
+                else if a.0 > b.0 { std.Ordering.Greater }
+                else { std.Ordering.Equal }
+            }
+        }
+    }
+
+    let ov_entries: Vec<u64> = []
+    if overlay is .Some(ov) {
+        let ov_p8_opt: Option<Vec<u64>> = if family == INDEX_FAMILY_OWNER {
+            ov.owner_tokens.get_cloned(target_key)
+        } else if family == INDEX_FAMILY_DELEGATE {
+            ov.delegate_tokens.get_cloned(target_key)
+        } else if family == INDEX_FAMILY_PROGRAM {
+            ov.program_accounts.get_cloned(target_key)
+        } else if family == INDEX_FAMILY_FIELDS {
+            ov.fields.get_cloned(target_key)
+        } else {
+            .None
+        }
+        if ov_p8_opt is .Some(p8s) {
+            for p8 in p8s {
+                if p8 >= min_prefix8 {
+                    ov_entries.push(p8)
+                }
+            }
+        }
+    }
+
+    PrefixStreamCursor {
+        fd: move fd_opt,
+        target_key,
+        min_prefix8,
+        fallback_start_page: fallback_start,
+        checked_seek_collision: start_page <= fallback_start,
+        next_page_idx: start_page,
+        end_page_idx: end_page,
+        disk_exhausted,
+        pages_read: 0u64,
+        cur_page_entries: [],
+        cur_page_pos: 0u64,
+        mem_entries: move mem_entries,
+        mem_pos: 0u64,
+        delta_entries: move delta_entries,
+        delta_pos: 0u64,
+        ov_entries: move ov_entries,
+        ov_pos: 0u64,
+    }
+}
+
+pub fn PrefixStreamCursor.close(move cur: PrefixStreamCursor) needs { std.sys.Fs } {
+    let PrefixStreamCursor { fd, .. } = move cur
+    match move fd {
+        .Some(f) => std.sys.Fs.close_quiet(move f),
+        .None => {},
+    }
+}
+
+priv fn prefix_cursor_ensure_base(
+    mut cur: PrefixStreamCursor,
+    pages: [IndexPageEntry],
+) -> Option<PrefixCount> needs { std.sys.Fs } fails { IndexError } {
+    if cur.mem_pos < cur.mem_entries.len() {
+        return .Some(cur.mem_entries[cur.mem_pos])
+    }
+    if cur.cur_page_pos < cur.cur_page_entries.len() {
+        return .Some(cur.cur_page_entries[cur.cur_page_pos])
+    }
+    while !cur.disk_exhausted && cur.next_page_idx < cur.end_page_idx {
+        let pe: IndexPageEntry = pages[cur.next_page_idx]
+        cur.next_page_idx += 1u64
+        cur.pages_read += 1u64
+        let raw_page: Vec<u8> = match cur.fd {
+            .Some(f) => try {
+                std.sys.Fs.read_exact_at(f, pe.offset, pe.stored_len.to_u64())?
+            } catch {
+                e => fail io_to_index_err("PrefixStreamCursor pread bsix page", e),
+            },
+            .None => {
+                cur.disk_exhausted = true
+                return .None
+            },
+        }
+        let (row_count, decoded) = decode_bsix_v2_page_bytes(raw_page.view_of())?
+        // Adversarial 8-byte `list_key` prefix-collision guard on `first_entry_sort` seek:
+        // If our seek jumped past `fallback_start_page` onto a page whose first 32-byte key is
+        // strictly GREATER than `target_key`, rewind to `fallback_start_page` so no entries of
+        // `target_key` from an earlier page can ever be skipped!
+        if !cur.checked_seek_collision {
+            cur.checked_seek_collision = true
+            let dv: [u8] = decoded.view_of()
+            if dv.len() >= 32u64 {
+                let first_k = read_key32_at(dv, 0u64)
+                if key_gt(first_k, cur.target_key) {
+                    cur.end_page_idx = cur.next_page_idx - 1u64
+                    cur.next_page_idx = cur.fallback_start_page
+                    continue
+                }
+            }
+        }
+        cur.cur_page_entries.clear()
+        cur.cur_page_pos = 0u64
+        let passed: bool = extract_prefix_entries_from_page(
+            row_count,
+            decoded.view_of(),
+            cur.target_key,
+            cur.min_prefix8,
+            mut cur.cur_page_entries,
+        )?
+        if passed {
+            cur.disk_exhausted = true
+        }
+        if !cur.cur_page_entries.is_empty() {
+            return .Some(cur.cur_page_entries[0])
+        }
+    }
+    .None
+}
+
+priv fn prefix_cursor_consume_base(mut cur: PrefixStreamCursor) {
+    if cur.mem_pos < cur.mem_entries.len() {
+        cur.mem_pos += 1u64
+    } else if cur.cur_page_pos < cur.cur_page_entries.len() {
+        cur.cur_page_pos += 1u64
+    }
+}
+
+priv fn prefix_cursor_next_batch(
+    mut cur: PrefixStreamCursor,
+    pages: [IndexPageEntry],
+    max_items: u64,
+    mut out: Vec<StreamPrefixItem>,
+) needs { std.sys.Fs } fails { IndexError } {
+    out.clear()
+    while out.len() < max_items {
+        let base_opt: Option<PrefixCount> = prefix_cursor_ensure_base(mut cur, pages)?
+        let has_delta: bool = cur.delta_pos < cur.delta_entries.len()
+        let has_ov: bool = cur.ov_pos < cur.ov_entries.len()
+        if base_opt.is_none() && !has_delta && !has_ov {
+            break
+        }
+
+        let has_min: bool = false
+        let min_p8: u64 = 0u64
+        if base_opt is .Some(be) {
+            min_p8 = be.prefix8
+            has_min = true
+        }
+        if has_delta {
+            let dp8: u64 = cur.delta_entries[cur.delta_pos].0
+            if !has_min || dp8 < min_p8 {
+                min_p8 = dp8
+                has_min = true
+            }
+        }
+        if has_ov {
+            let op8: u64 = cur.ov_entries[cur.ov_pos]
+            if !has_min || op8 < min_p8 {
+                min_p8 = op8
+            }
+        }
+
+        let base_cnt: i64 = 0i64
+        if base_opt is .Some(be) {
+            if be.prefix8 == min_p8 {
+                base_cnt = be.count.to_i64()
+                prefix_cursor_consume_base(mut cur)
+            }
+        }
+        let delta_val: i64 = 0i64
+        if has_delta && cur.delta_entries[cur.delta_pos].0 == min_p8 {
+            delta_val = cur.delta_entries[cur.delta_pos].1
+            cur.delta_pos += 1u64
+        }
+        let in_ov: bool = false
+        if has_ov && cur.ov_entries[cur.ov_pos] == min_p8 {
+            in_ov = true
+            cur.ov_pos += 1u64
+        }
+
+        let from_bd: bool = sat_add_i64(base_cnt, delta_val) > 0i64
+        if from_bd || in_ov {
+            out.push(StreamPrefixItem {
+                prefix8: min_p8,
+                from_base_delta: from_bd,
+                from_overlay: in_ov,
+            })
+        }
+    }
+}
+
+// ============================================================================
+// Mint Family Streaming Page Cursor (`mint_holders`, amount DESC, prefix8 ASC)
+// ============================================================================
+
+pub linear struct MintStreamCursor {
+    priv fd: Option<std.os.Fd>
+    priv target_mint: codec.Key
+    priv next_page_idx: u64
+    priv end_page_idx: u64
+    priv disk_exhausted: bool
+    pub pages_read: u64
+    priv cur_page_entries: Vec<MintHolderEntry>
+    priv cur_page_pos: u64
+    priv mem_entries: Vec<MintHolderEntry>
+    priv mem_pos: u64
+    priv delta_entries: Vec<(MintHolderKey, i64)>
+    priv delta_pos: u64
+    priv ov_entries: Vec<MintHolderEntry>
+    priv ov_pos: u64
+}
+
+priv fn compare_mint_key_order(a: MintHolderKey, b: MintHolderKey) -> std.Ordering {
+    if a.amount > b.amount {
+        std.Ordering.Less
+    } else if a.amount < b.amount {
+        std.Ordering.Greater
+    } else if a.prefix8 < b.prefix8 {
+        std.Ordering.Less
+    } else if a.prefix8 > b.prefix8 {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+pub fn MintStreamCursor.open(
+    dir: str,
+    shard_file_name: str,
+    shard_pages: [IndexPageEntry],
+    mem_base: [MintBucket],
+    delta_table: Map<codec.Key, Map<MintHolderKey, i64>>,
+    overlay: Option<LayerOverlay>,
+    target_mint: codec.Key,
+) -> MintStreamCursor needs { std.sys.Fs } fails { IndexError } {
+    let start_page: u64 = 0u64
+    let end_page: u64 = 0u64
+    let disk_exhausted: bool = true
+    let mem_entries: Vec<MintHolderEntry> = []
+
+    let fd_opt: Option<std.os.Fd> = if shard_file_name.len() > 0u64 {
+        let (sp, ep) = find_bsix_page_range(shard_pages, target_mint, 0u64)
+        if sp < ep {
+            let path: str = std.path.join(dir, shard_file_name)
+            let opened: std.os.Fd = try {
+                std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+            } catch {
+                e => fail io_to_index_err("MintStreamCursor open bsix shard", e),
+            }
+            start_page = sp
+            end_page = ep
+            disk_exhausted = false
+            .Some(move opened)
+        } else {
+            .None
+        }
+    } else {
+        if !mem_base.is_empty() {
+            if find_mint_bucket(mem_base, target_mint) is .Some(bi) {
+                mem_entries = mem_base[bi].entries.view_of().to_vec()
+            }
+        }
+        .None
+    }
+
+    let delta_entries: Vec<(MintHolderKey, i64)> = []
+    if delta_table.get_view(target_mint) is .Some(dv) {
+        dv.for_each { mk, d =>
+            if d != 0i64 {
+                delta_entries.push((mk, d))
+            }
+        }
+        if delta_entries.len() > 1u64 {
+            delta_entries.sort_by { a, b => compare_mint_key_order(a.0, b.0) }
+        }
+    }
+
+    let ov_entries: Vec<MintHolderEntry> = []
+    if overlay is .Some(ov) {
+        if ov.mint_holders.get_view(target_mint) is .Some(oe) {
+            for e in oe.view_of() {
+                ov_entries.push(e)
+            }
+            if ov_entries.len() > 1u64 {
+                ov_entries.sort_by { a, b => compare_mint_entry(a, b) }
+                ov_entries.dedup_by { a, b => a.amount == b.amount && a.prefix8 == b.prefix8 }
+            }
+        }
+    }
+
+    MintStreamCursor {
+        fd: move fd_opt,
+        target_mint,
+        next_page_idx: start_page,
+        end_page_idx: end_page,
+        disk_exhausted,
+        pages_read: 0u64,
+        cur_page_entries: [],
+        cur_page_pos: 0u64,
+        mem_entries: move mem_entries,
+        mem_pos: 0u64,
+        delta_entries: move delta_entries,
+        delta_pos: 0u64,
+        ov_entries: move ov_entries,
+        ov_pos: 0u64,
+    }
+}
+
+pub fn MintStreamCursor.close(move cur: MintStreamCursor) needs { std.sys.Fs } {
+    let MintStreamCursor { fd, .. } = move cur
+    match move fd {
+        .Some(f) => std.sys.Fs.close_quiet(move f),
+        .None => {},
+    }
+}
+
+priv fn mint_cursor_ensure_base(
+    mut cur: MintStreamCursor,
+    pages: [IndexPageEntry],
+) -> Option<MintHolderEntry> needs { std.sys.Fs } fails { IndexError } {
+    if cur.mem_pos < cur.mem_entries.len() {
+        return .Some(cur.mem_entries[cur.mem_pos])
+    }
+    if cur.cur_page_pos < cur.cur_page_entries.len() {
+        return .Some(cur.cur_page_entries[cur.cur_page_pos])
+    }
+    while !cur.disk_exhausted && cur.next_page_idx < cur.end_page_idx {
+        let pe: IndexPageEntry = pages[cur.next_page_idx]
+        cur.next_page_idx += 1u64
+        cur.pages_read += 1u64
+        let raw_page: Vec<u8> = match cur.fd {
+            .Some(f) => try {
+                std.sys.Fs.read_exact_at(f, pe.offset, pe.stored_len.to_u64())?
+            } catch {
+                e => fail io_to_index_err("MintStreamCursor pread bsix page", e),
+            },
+            .None => {
+                cur.disk_exhausted = true
+                return .None
+            },
+        }
+        let (row_count, decoded) = decode_bsix_v2_page_bytes(raw_page.view_of())?
+        cur.cur_page_entries.clear()
+        cur.cur_page_pos = 0u64
+        let passed: bool = extract_mint_entries_from_page(
+            row_count,
+            decoded.view_of(),
+            cur.target_mint,
+            mut cur.cur_page_entries,
+        )?
+        if passed {
+            cur.disk_exhausted = true
+        }
+        if !cur.cur_page_entries.is_empty() {
+            return .Some(cur.cur_page_entries[0])
+        }
+    }
+    .None
+}
+
+priv fn mint_cursor_consume_base(mut cur: MintStreamCursor) {
+    if cur.mem_pos < cur.mem_entries.len() {
+        cur.mem_pos += 1u64
+    } else if cur.cur_page_pos < cur.cur_page_entries.len() {
+        cur.cur_page_pos += 1u64
+    }
+}
+
+priv fn mint_cursor_next_batch(
+    mut cur: MintStreamCursor,
+    pages: [IndexPageEntry],
+    max_items: u64,
+    mut out: Vec<StreamMintItem>,
+) needs { std.sys.Fs } fails { IndexError } {
+    out.clear()
+    while out.len() < max_items {
+        let base_opt: Option<MintHolderEntry> = mint_cursor_ensure_base(mut cur, pages)?
+        let has_delta: bool = cur.delta_pos < cur.delta_entries.len()
+        let has_ov: bool = cur.ov_pos < cur.ov_entries.len()
+        if base_opt.is_none() && !has_delta && !has_ov {
+            break
+        }
+
+        let has_min: bool = false
+        let min_mk = MintHolderKey { amount: 0u64, prefix8: 0u64 }
+        if base_opt is .Some(be) {
+            min_mk = MintHolderKey { amount: be.amount, prefix8: be.prefix8 }
+            has_min = true
+        }
+        if has_delta {
+            let dmk: MintHolderKey = cur.delta_entries[cur.delta_pos].0
+            if !has_min || (compare_mint_key_order(dmk, min_mk) is std.Ordering.Less) {
+                min_mk = dmk
+                has_min = true
+            }
+        }
+        if has_ov {
+            let oe: MintHolderEntry = cur.ov_entries[cur.ov_pos]
+            let omk = MintHolderKey { amount: oe.amount, prefix8: oe.prefix8 }
+            if !has_min || (compare_mint_key_order(omk, min_mk) is std.Ordering.Less) {
+                min_mk = omk
+            }
+        }
+
+        let base_cnt: i64 = 0i64
+        if base_opt is .Some(be) {
+            if be.amount == min_mk.amount && be.prefix8 == min_mk.prefix8 {
+                base_cnt = be.count.to_i64()
+                mint_cursor_consume_base(mut cur)
+            }
+        }
+        let delta_val: i64 = 0i64
+        if has_delta && cur.delta_entries[cur.delta_pos].0 == min_mk {
+            delta_val = cur.delta_entries[cur.delta_pos].1
+            cur.delta_pos += 1u64
+        }
+        let in_ov: bool = false
+        if has_ov && cur.ov_entries[cur.ov_pos].amount == min_mk.amount && cur.ov_entries[cur.ov_pos].prefix8 == min_mk.prefix8 {
+            in_ov = true
+            cur.ov_pos += 1u64
+        }
+
+        let from_bd: bool = sat_add_i64(base_cnt, delta_val) > 0i64
+        if from_bd || in_ov {
+            out.push(StreamMintItem {
+                amount: min_mk.amount,
+                prefix8: min_mk.prefix8,
+                from_base_delta: from_bd,
+                from_overlay: in_ov,
+            })
+        }
+    }
+}
+
+// ============================================================================
+// Prefix-8 Batch Resolution Helpers (AccountStore / AccountSnapshotView + Overlay)
+// ============================================================================
+
+pub fn overlay_has_key(overlay: Option<LayerOverlay>, key: codec.Key) -> bool {
+    match overlay {
+        .Some(ov) => ov.changed.contains(key),
+        .None => false,
+    }
+}
+
+pub fn overlay_account_opt(overlay: Option<LayerOverlay>, key: codec.Key) -> Option<codec.StoredAccount> {
+    if overlay is .Some(ov) {
+        match ov.accounts.get_view(key) {
+            .Some(v) => clone_opt_account(v.to_owned()),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn merge_resolved_prefix_batch(
+    items: [StreamPrefixItem],
+    move fetched: Vec<(codec.Key, codec.StoredAccount)>,
+    overlay: Option<LayerOverlay>,
+) -> Vec<(codec.Key, codec.StoredAccount)> {
+    let out: Vec<(codec.Key, codec.StoredAccount)> = Vec.with_capacity(fetched.len() + 8u64)
+    for pair in move fetched {
+        if !overlay_has_key(overlay, pair.0) && pair.1.lamports > 0u64 {
+            out.push(move pair)
+        }
+    }
+    if overlay is .Some(ov) {
+        for it in items {
+            if it.from_overlay {
+                if ov.prefix_keys.get_view(it.prefix8) is .Some(ks) {
+                    for k in ks.view_of() {
+                        if ov.accounts.get_view(k) is .Some(acc_v) {
+                            if acc_v.to_owned() is .Some(acc) {
+                                if acc.lamports > 0u64 {
+                                    out.push((k, move acc))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if out.len() > 1u64 {
+        out.sort_by { a, b => compare_keys(a.0, b.0) }
+        out.dedup_by { a, b => a.0 == b.0 }
+    }
+    out
+}
+
+pub fn resolve_prefix_batch_store(
+    store: accounts.AccountStore,
+    items: [StreamPrefixItem],
+    overlay: Option<LayerOverlay>,
+) -> Vec<(codec.Key, codec.StoredAccount)> needs { std.sys.Fs } fails { IndexError } {
+    let fetch_p8s: Vec<u64> = Vec.with_capacity(items.len())
+    for it in items {
+        if it.from_base_delta {
+            fetch_p8s.push(it.prefix8)
+        }
+    }
+    let fetched: Vec<(codec.Key, codec.StoredAccount)> = if fetch_p8s.is_empty() {
+        []
+    } else {
+        try {
+            accounts.AccountStore.get_many_by_prefix8(store, fetch_p8s.view_of())?
+        } catch {
+            e => fail accounts_err_to_index_err(e),
+        }
+    }
+    merge_resolved_prefix_batch(items, move fetched, overlay)
+}
+
+pub fn resolve_prefix_batch_view(
+    acct_view: accounts.AccountSnapshotView,
+    items: [StreamPrefixItem],
+    overlay: Option<LayerOverlay>,
+) -> Vec<(codec.Key, codec.StoredAccount)> needs { std.sys.Fs } fails { IndexError } {
+    let fetch_p8s: Vec<u64> = Vec.with_capacity(items.len())
+    for it in items {
+        if it.from_base_delta {
+            fetch_p8s.push(it.prefix8)
+        }
+    }
+    let fetched: Vec<(codec.Key, codec.StoredAccount)> = if fetch_p8s.is_empty() {
+        []
+    } else {
+        try {
+            accounts.AccountSnapshotView.get_many_by_prefix8(acct_view, fetch_p8s.view_of())?
+        } catch {
+            e => fail accounts_err_to_index_err(e),
+        }
+    }
+    merge_resolved_prefix_batch(items, move fetched, overlay)
+}
+
+pub fn fetch_exact_keys_with_overlay_store(
+    store: accounts.AccountStore,
+    overlay: Option<LayerOverlay>,
+    keys: [codec.Key],
+) -> Vec<Option<codec.StoredAccount>> needs { std.sys.Fs } fails { IndexError } {
+    let miss_keys: Vec<codec.Key> = []
+    let miss_pos: Vec<u64> = []
+    let out: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if overlay_has_key(overlay, k) {
+            out.push(overlay_account_opt(overlay, k))
+        } else {
+            out.push(.None)
+            miss_keys.push(k)
+            miss_pos.push(i)
+        }
+    }
+    if !miss_keys.is_empty() {
+        let (_, fetched) = try {
+            accounts.AccountStore.get_many(store, miss_keys.view_of())?
+        } catch {
+            e => fail accounts_err_to_index_err(e),
+        }
+        for j in 0u64..miss_pos.len() {
+            if j < fetched.len() {
+                out[miss_pos[j]] = clone_opt_account(fetched[j])
+            }
+        }
+    }
+    out
+}
+
+pub fn fetch_exact_keys_with_overlay_view(
+    acct_view: accounts.AccountSnapshotView,
+    overlay: Option<LayerOverlay>,
+    keys: [codec.Key],
+) -> Vec<Option<codec.StoredAccount>> needs { std.sys.Fs } fails { IndexError } {
+    let miss_keys: Vec<codec.Key> = []
+    let miss_pos: Vec<u64> = []
+    let out: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if overlay_has_key(overlay, k) {
+            out.push(overlay_account_opt(overlay, k))
+        } else {
+            out.push(.None)
+            miss_keys.push(k)
+            miss_pos.push(i)
+        }
+    }
+    if !miss_keys.is_empty() {
+        let (_, fetched) = try {
+            accounts.AccountSnapshotView.get_many(acct_view, miss_keys.view_of())?
+        } catch {
+            e => fail accounts_err_to_index_err(e),
+        }
+        for j in 0u64..miss_pos.len() {
+            if j < fetched.len() {
+                out[miss_pos[j]] = clone_opt_account(fetched[j])
+            }
+        }
+    }
+    out
+}
+
+priv fn absorb_resolved_owner_tokens(
+    resolved: [(codec.Key, codec.StoredAccount)],
+    owner: codec.Key,
+    mint_filter: Option<codec.Key>,
+    program_filter: Option<codec.Key>,
+    mut out: Vec<(codec.Key, codec.StoredAccount)>,
+    mut total_bytes: u64,
+) fails { IndexError } {
+    for pair in resolved {
+        let key = pair.0
+        let acct = pair.1
+        if acct.lamports == 0u64 {
+            continue
+        }
+        if program_filter is .Some(prog) {
+            if acct.owner != prog {
+                continue
+            }
+        }
+        let .Some(meta) = codec.parse_token_account_meta(acct.owner, acct.data.view_of()) else {
+            continue
+        }
+        if meta.owner != owner {
+            continue
+        }
+        if mint_filter is .Some(m) {
+            if meta.mint != m {
+                continue
+            }
+        }
+        let dlen: u64 = acct.data.len()
+        if out.len() >= MAX_LIST_ACCOUNTS || dlen > MAX_LIST_BYTES || total_bytes > MAX_LIST_BYTES - dlen {
+            fail IndexError.LimitExceeded { msg: "more than 50000 token accounts match; use getProgramAccountsV2 with cursor pagination" }
+        }
+        total_bytes += dlen
+        out.push((key, clone_account(acct)))
+    }
+}
+
+priv fn absorb_resolved_delegate_tokens(
+    resolved: [(codec.Key, codec.StoredAccount)],
+    delegate: codec.Key,
+    mint_filter: Option<codec.Key>,
+    program_filter: Option<codec.Key>,
+    mut out: Vec<(codec.Key, codec.StoredAccount)>,
+    mut total_bytes: u64,
+) fails { IndexError } {
+    for pair in resolved {
+        let key = pair.0
+        let acct = pair.1
+        if acct.lamports == 0u64 {
+            continue
+        }
+        if program_filter is .Some(prog) {
+            if acct.owner != prog {
+                continue
+            }
+        }
+        let .Some(meta) = codec.parse_token_account_meta(acct.owner, acct.data.view_of()) else {
+            continue
+        }
+        if meta.delegate is .Some(del) {
+            if del != delegate {
+                continue
+            }
+        } else {
+            continue
+        }
+        if mint_filter is .Some(m) {
+            if meta.mint != m {
+                continue
+            }
+        }
+        let dlen: u64 = acct.data.len()
+        if out.len() >= MAX_LIST_ACCOUNTS || dlen > MAX_LIST_BYTES || total_bytes > MAX_LIST_BYTES - dlen {
+            fail IndexError.LimitExceeded { msg: "delegate token list exceeds 50000 accounts or 64 MB limit" }
+        }
+        total_bytes += dlen
+        out.push((key, clone_account(acct)))
+    }
+}
+
+priv fn absorb_resolved_mint_batch(
+    items: [StreamMintItem],
+    move fetched: Vec<(codec.Key, codec.StoredAccount)>,
+    overlay: Option<LayerOverlay>,
+    mint: codec.Key,
+    limit: u64,
+    mut seen_keys: Set<codec.Key>,
+    mut out: Vec<(codec.Key, u64, codec.StoredAccount)>,
+) -> bool {
+    let by_p8: Map<u64, Vec<(codec.Key, codec.StoredAccount)>> = Map.with_capacity(items.len())
+    for pair in move fetched {
+        if !overlay_has_key(overlay, pair.0) && pair.1.lamports > 0u64 {
+            let p8: u64 = key_prefix8(pair.0)
+            by_p8.push_entry(p8, move pair)
+        }
+    }
+
+    for it in items {
+        if out.len() >= limit {
+            return true
+        }
+        let cands: Vec<(codec.Key, codec.StoredAccount)> = []
+        if it.from_base_delta {
+            if by_p8.get_view(it.prefix8) is .Some(list_v) {
+                for pair in list_v.view_of() {
+                    cands.push((pair.0, clone_account(pair.1)))
+                }
+            }
+        }
+        if it.from_overlay {
+            if overlay is .Some(ov) {
+                if ov.prefix_keys.get_view(it.prefix8) is .Some(ks) {
+                    for k in ks.view_of() {
+                        if ov.accounts.get_view(k) is .Some(acc_v) {
+                            if acc_v.to_owned() is .Some(acc) {
+                                if acc.lamports > 0u64 {
+                                    cands.push((k, move acc))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cands.len() > 1u64 {
+            cands.sort_by { a, b => compare_keys(a.0, b.0) }
+            cands.dedup_by { a, b => a.0 == b.0 }
+        }
+        for pair in move cands {
+            if out.len() >= limit {
+                return true
+            }
+            let key = pair.0
+            let acct = pair.1
+            if seen_keys.contains(key) {
+                continue
+            }
+            let .Some(meta) = codec.parse_token_account_meta(acct.owner, acct.data.view_of()) else {
+                continue
+            }
+            if meta.mint != mint || meta.amount != it.amount {
+                continue
+            }
+            let _ = seen_keys.insert(key)
+            out.push((key, meta.amount, move acct))
+            if out.len() >= limit {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn absorb_resolved_program_batch_with_slot(
+    resolved: [(codec.Key, codec.StoredAccount)],
+    program: codec.Key,
+    filters: [AccountFilter],
+    after_key: Option<codec.Key>,
+    changed_since_slot: Option<u64>,
+    is_paginated: bool,
+    page_limit: u64,
+    slot_of_key: codec.Key -> u64,
+    mut out: Vec<(codec.Key, codec.StoredAccount)>,
+    mut total_bytes: u64,
+    mut next_cursor: Option<codec.Key>,
+) -> bool fails { IndexError } {
+    for pair in resolved {
+        let key = pair.0
+        let acct = pair.1
+        if after_key is .Some(after) {
+            if !key_gt(key, after) {
+                continue
+            }
+        }
+        let changed_slot: u64 = slot_of_key(key)
+        if !matches_filters(acct, changed_slot, program, filters, changed_since_slot) {
+            continue
+        }
+        let dlen: u64 = acct.data.len()
+        if !is_paginated {
+            if out.len() >= MAX_LIST_ACCOUNTS || dlen > MAX_LIST_BYTES || total_bytes > MAX_LIST_BYTES - dlen {
+                fail IndexError.LimitExceeded {
+                    msg: "more than 50000 accounts or 64 MB of data fit; use getProgramAccountsV2 with pagination or narrower filters",
+                }
+            }
+            total_bytes += dlen
+            out.push((key, clone_account(acct)))
+        } else {
+            if dlen > MAX_LIST_BYTES {
+                fail IndexError.LimitExceeded { msg: "single account data exceeds 64 MB list limit" }
+            }
+            if out.len() >= page_limit || total_bytes > MAX_LIST_BYTES - dlen {
+                if !out.is_empty() {
+                    next_cursor = .Some(out[out.len() - 1u64].0)
+                }
+                return true
+            }
+            total_bytes += dlen
+            out.push((key, clone_account(acct)))
+        }
+    }
+    false
+}
+
+// ============================================================================
+// O(log P) Zero-I/O Program Query Source Planner (Disk + Delta + Overlay)
+// ============================================================================
+
+priv fn estimate_prefix_list_cost(
+    shards: [Vec<Option<IndexShardMeta>>],
+    mem_base: [PrefixBucket],
+    delta: Map<codec.Key, Map<u64, i64>>,
+    overlay: Option<LayerOverlay>,
+    family: u8,
+    list_key: codec.Key,
+) -> u64 {
+    let sh: u64 = index_shard_of_key(list_key)
+    let page_est: u64 = match shards[family.to_u64()][sh] {
+        .Some(meta) => estimate_bsix_key_pages(meta.pages.view_of(), list_key) * 1_300u64,
+        .None => 0u64,
+    }
+    let mem_est: u64 = if !mem_base.is_empty() {
+        match find_prefix_bucket(mem_base, list_key) {
+            .Some(bi) => mem_base[bi].entries.len(),
+            .None => 0u64,
+        }
+    } else {
+        0u64
+    }
+    let delta_est: u64 = match delta.get_view(list_key) {
+        .Some(dv) => dv.len(),
+        .None => 0u64,
+    }
+    let ov_est: u64 = match overlay {
+        .Some(ov) => {
+            if family == INDEX_FAMILY_OWNER {
+                match ov.owner_tokens.get_view(list_key) { .Some(v) => v.len(), .None => 0u64 }
+            } else if family == INDEX_FAMILY_DELEGATE {
+                match ov.delegate_tokens.get_view(list_key) { .Some(v) => v.len(), .None => 0u64 }
+            } else if family == INDEX_FAMILY_PROGRAM {
+                match ov.program_accounts.get_view(list_key) { .Some(v) => v.len(), .None => 0u64 }
+            } else if family == INDEX_FAMILY_FIELDS {
+                match ov.fields.get_view(list_key) { .Some(v) => v.len(), .None => 0u64 }
+            } else {
+                0u64
+            }
+        },
+        .None => 0u64,
+    }
+    page_est + mem_est + delta_est + ov_est
+}
+
+priv fn estimate_mint_list_cost(
+    shards: [Vec<Option<IndexShardMeta>>],
+    mem_base: [MintBucket],
+    delta: Map<codec.Key, Map<MintHolderKey, i64>>,
+    overlay: Option<LayerOverlay>,
+    mint: codec.Key,
+) -> u64 {
+    let sh: u64 = index_shard_of_key(mint)
+    let page_est: u64 = match shards[INDEX_FAMILY_MINT.to_u64()][sh] {
+        .Some(meta) => estimate_bsix_key_pages(meta.pages.view_of(), mint) * 800u64,
+        .None => 0u64,
+    }
+    let mem_est: u64 = if !mem_base.is_empty() {
+        match find_mint_bucket(mem_base, mint) {
+            .Some(bi) => mem_base[bi].entries.len(),
+            .None => 0u64,
+        }
+    } else {
+        0u64
+    }
+    let delta_est: u64 = match delta.get_view(mint) {
+        .Some(dv) => dv.len(),
+        .None => 0u64,
+    }
+    let ov_est: u64 = match overlay {
+        .Some(ov) => match ov.mint_holders.get_view(mint) { .Some(v) => v.len(), .None => 0u64 },
+        .None => 0u64,
+    }
+    page_est + mem_est + delta_est + ov_est
+}
+
+priv fn choose_program_query_source(
+    shards: [Vec<Option<IndexShardMeta>>],
+    base_owner: [PrefixBucket],
+    base_del: [PrefixBucket],
+    base_mint: [MintBucket],
+    base_fields: [PrefixBucket],
+    delta_owner: Map<codec.Key, Map<u64, i64>>,
+    delta_del: Map<codec.Key, Map<u64, i64>>,
+    delta_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    delta_fields: Map<codec.Key, Map<u64, i64>>,
+    overlay: Option<LayerOverlay>,
+    program: codec.Key,
+    filters: [AccountFilter],
+) -> ProgramQuerySource {
+    if filters_contradict(filters) {
+        return ProgramQuerySource {
+            index_used: QueryIndexUsed.EmptyShortCircuit,
+            family: INDEX_FAMILY_PROGRAM,
+            list_key: codec.Key.zero(),
+        }
+    }
+
+    if query_can_use_token_indexes(program, filters) {
+        let (mint_opt, mint_conflict) = extract_memcmp_address(filters, 0u64)
+        if mint_conflict {
+            return ProgramQuerySource {
+                index_used: QueryIndexUsed.EmptyShortCircuit,
+                family: INDEX_FAMILY_PROGRAM,
+                list_key: codec.Key.zero(),
+            }
+        }
+        let (owner_opt, owner_conflict) = extract_memcmp_address(filters, 32u64)
+        if owner_conflict {
+            return ProgramQuerySource {
+                index_used: QueryIndexUsed.EmptyShortCircuit,
+                family: INDEX_FAMILY_PROGRAM,
+                list_key: codec.Key.zero(),
+            }
+        }
+        let del_opt = extract_token_delegate_filter(filters)
+
+        let has_best: bool = false
+        let best_cost: u64 = 0u64
+        let best_src = ProgramQuerySource {
+            index_used: QueryIndexUsed.ProgramAccounts,
+            family: INDEX_FAMILY_PROGRAM,
+            list_key: program,
+        }
+
+        if owner_opt is .Some(owner) {
+            best_cost = estimate_prefix_list_cost(shards, base_owner, delta_owner, overlay, INDEX_FAMILY_OWNER, owner)
+            best_src = ProgramQuerySource {
+                index_used: QueryIndexUsed.OwnerTokens,
+                family: INDEX_FAMILY_OWNER,
+                list_key: owner,
+            }
+            has_best = true
+        }
+        if mint_opt is .Some(mint) {
+            let mcost = estimate_mint_list_cost(shards, base_mint, delta_mint, overlay, mint)
+            if !has_best || mcost < best_cost {
+                best_cost = mcost
+                best_src = ProgramQuerySource {
+                    index_used: QueryIndexUsed.MintHolders,
+                    family: INDEX_FAMILY_MINT,
+                    list_key: mint,
+                }
+                has_best = true
+            }
+        }
+        if del_opt is .Some(del) {
+            let dcost = estimate_prefix_list_cost(shards, base_del, delta_del, overlay, INDEX_FAMILY_DELEGATE, del)
+            if !has_best || dcost < best_cost {
+                best_cost = dcost
+                best_src = ProgramQuerySource {
+                    index_used: QueryIndexUsed.DelegateTokens,
+                    family: INDEX_FAMILY_DELEGATE,
+                    list_key: del,
+                }
+                has_best = true
+            }
+        }
+        if has_best {
+            return best_src
+        }
+    }
+
+    let fkeys = field_list_keys_for_filters(program, filters)
+    if !fkeys.is_empty() {
+        let best_fk = fkeys[0]
+        let best_cost = estimate_prefix_list_cost(shards, base_fields, delta_fields, overlay, INDEX_FAMILY_FIELDS, best_fk)
+        let i: u64 = 1u64
+        while i < fkeys.len() {
+            let fk = fkeys[i]
+            let c = estimate_prefix_list_cost(shards, base_fields, delta_fields, overlay, INDEX_FAMILY_FIELDS, fk)
+            if c < best_cost {
+                best_cost = c
+                best_fk = fk
+            }
+            i += 1u64
+        }
+        return ProgramQuerySource {
+            index_used: QueryIndexUsed.FieldIndex,
+            family: INDEX_FAMILY_FIELDS,
+            list_key: best_fk,
+        }
+    }
+
+    ProgramQuerySource {
+        index_used: QueryIndexUsed.ProgramAccounts,
+        family: INDEX_FAMILY_PROGRAM,
+        list_key: program,
+    }
+}
+
+// ============================================================================
+// Unified Streaming Query Executors (Shared by IndexStore & IndexSnapshotView)
+// ============================================================================
+
+/// Streams `tokens_by_owner` using `PrefixStreamCursor` + `resolve_p8`.
+/// Returns `(accounts, pages_read)`.
+pub fn exec_tokens_by_owner_streaming(
+    dir: str,
+    shard_file_name: str,
+    shard_pages: [IndexPageEntry],
+    mem_base: [PrefixBucket],
+    delta_owner: Map<codec.Key, Map<u64, i64>>,
+    overlay: Option<LayerOverlay>,
+    owner: codec.Key,
+    mint_filter: Option<codec.Key>,
+    program_filter: Option<codec.Key>,
+    resolve_p8: [StreamPrefixItem] -> Vec<(codec.Key, codec.StoredAccount)> fails E,
+) -> (Vec<(codec.Key, codec.StoredAccount)>, u64) needs { std.sys.Fs } fails { IndexError, E } {
+    let cursor = PrefixStreamCursor.open(
+        dir,
+        shard_file_name,
+        shard_pages,
+        mem_base,
+        delta_owner,
+        overlay,
+        INDEX_FAMILY_OWNER,
+        owner,
+        0u64,
+    )?
+    defer cursor.close()
+
+    let out: Vec<(codec.Key, codec.StoredAccount)> = []
+    let total_bytes: u64 = 0u64
+    let batch: Vec<StreamPrefixItem> = Vec.with_capacity(STREAM_PREFIX_BATCH_SIZE)
+
+    while true {
+        prefix_cursor_next_batch(mut cursor, shard_pages, STREAM_PREFIX_BATCH_SIZE, mut batch)?
+        if batch.is_empty() {
+            break
+        }
+        let resolved = resolve_p8(batch.view_of())?
+        absorb_resolved_owner_tokens(
+            resolved.view_of(),
+            owner,
+            mint_filter,
+            program_filter,
+            mut out,
+            mut total_bytes,
+        )?
+    }
+    let pages_read: u64 = cursor.pages_read
+    (move out, pages_read)
+}
+
+/// Streams `tokens_by_delegate` using `PrefixStreamCursor` + `resolve_p8`.
+pub fn exec_tokens_by_delegate_streaming(
+    dir: str,
+    shard_file_name: str,
+    shard_pages: [IndexPageEntry],
+    mem_base: [PrefixBucket],
+    delta_del: Map<codec.Key, Map<u64, i64>>,
+    overlay: Option<LayerOverlay>,
+    delegate: codec.Key,
+    mint_filter: Option<codec.Key>,
+    program_filter: Option<codec.Key>,
+    resolve_p8: [StreamPrefixItem] -> Vec<(codec.Key, codec.StoredAccount)> fails E,
+) -> (Vec<(codec.Key, codec.StoredAccount)>, u64) needs { std.sys.Fs } fails { IndexError, E } {
+    let cursor = PrefixStreamCursor.open(
+        dir,
+        shard_file_name,
+        shard_pages,
+        mem_base,
+        delta_del,
+        overlay,
+        INDEX_FAMILY_DELEGATE,
+        delegate,
+        0u64,
+    )?
+    defer cursor.close()
+
+    let out: Vec<(codec.Key, codec.StoredAccount)> = []
+    let total_bytes: u64 = 0u64
+    let batch: Vec<StreamPrefixItem> = Vec.with_capacity(STREAM_PREFIX_BATCH_SIZE)
+
+    while true {
+        prefix_cursor_next_batch(mut cursor, shard_pages, STREAM_PREFIX_BATCH_SIZE, mut batch)?
+        if batch.is_empty() {
+            break
+        }
+        let resolved = resolve_p8(batch.view_of())?
+        absorb_resolved_delegate_tokens(
+            resolved.view_of(),
+            delegate,
+            mint_filter,
+            program_filter,
+            mut out,
+            mut total_bytes,
+        )?
+    }
+    let pages_read: u64 = cursor.pages_read
+    (move out, pages_read)
+}
+
+/// Streams `holders_by_mint` top-N using `MintStreamCursor` + `fetch_p8s`.
+/// Stops the instant `limit` verified live holders are collected (top-20 reads only 1-2 pages!).
+pub fn exec_holders_by_mint_streaming(
+    dir: str,
+    shard_file_name: str,
+    shard_pages: [IndexPageEntry],
+    mem_base: [MintBucket],
+    delta_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    overlay: Option<LayerOverlay>,
+    mint: codec.Key,
+    limit: u64,
+    fetch_p8s: [u64] -> Vec<(codec.Key, codec.StoredAccount)> fails E,
+) -> (Vec<(codec.Key, u64, codec.StoredAccount)>, u64) needs { std.sys.Fs } fails { IndexError, E } {
+    if limit == 0u64 {
+        return ([], 0u64)
+    }
+    let cursor = MintStreamCursor.open(
+        dir,
+        shard_file_name,
+        shard_pages,
+        mem_base,
+        delta_mint,
+        overlay,
+        mint,
+    )?
+    defer cursor.close()
+
+    let seen_keys: Set<codec.Key> = Set.new()
+    let out: Vec<(codec.Key, u64, codec.StoredAccount)> = []
+    let batch: Vec<StreamMintItem> = Vec.with_capacity(STREAM_PREFIX_BATCH_SIZE)
+
+    while out.len() < limit {
+        let want: u64 = limit - out.len()
+        let batch_sz: u64 = if want >= STREAM_PREFIX_BATCH_SIZE / 2u64 {
+            STREAM_PREFIX_BATCH_SIZE
+        } else if want * 2u64 < 64u64 {
+            64u64
+        } else {
+            want * 2u64
+        }
+        mint_cursor_next_batch(mut cursor, shard_pages, batch_sz, mut batch)?
+        if batch.is_empty() {
+            break
+        }
+        let p8s: Vec<u64> = Vec.with_capacity(batch.len())
+        for it in batch {
+            if it.from_base_delta {
+                p8s.push(it.prefix8)
+            }
+        }
+        sort_and_dedup_u64_in_place(mut p8s)
+        let fetched: Vec<(codec.Key, codec.StoredAccount)> = if p8s.is_empty() {
+            []
+        } else {
+            fetch_p8s(p8s.view_of())?
+        }
+        let done: bool = absorb_resolved_mint_batch(
+            batch.view_of(),
+            move fetched,
+            overlay,
+            mint,
+            limit,
+            mut seen_keys,
+            mut out,
+        )
+        if done {
+            break
+        }
+    }
+    let pages_read: u64 = cursor.pages_read
+    (move out, pages_read)
+}
+
+priv fn u64_max_heap_sift_up(mut heap: Vec<u64>, start_idx: u64) {
+    let idx: u64 = start_idx
+    while idx > 0u64 {
+        let parent: u64 = (idx - 1u64) / 2u64
+        if heap[idx] > heap[parent] {
+            let tmp: u64 = heap[parent]
+            heap[parent] = heap[idx]
+            heap[idx] = tmp
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn u64_max_heap_sift_down(mut heap: Vec<u64>, start_idx: u64) {
+    let n: u64 = heap.len()
+    let idx: u64 = start_idx
+    while true {
+        let left: u64 = idx * 2u64 + 1u64
+        if left >= n {
+            break
+        }
+        let right: u64 = left + 1u64
+        let best: u64 = left
+        if right < n && heap[right] > heap[left] {
+            best = right
+        }
+        if heap[best] > heap[idx] {
+            let tmp: u64 = heap[idx]
+            heap[idx] = heap[best]
+            heap[best] = tmp
+            idx = best
+        } else {
+            break
+        }
+    }
+}
+
+/// Streams a single bounded-RAM pass over `MintStreamCursor`, collecting the `<= window_cap` smallest
+/// distinct `prefix8 >= cur_min_p8` values (with merged base/delta + overlay source flags).
+/// Returns `(sorted_window_items, saw_larger_p8, pages_read)`.
+priv fn collect_bounded_prefix_window_from_mint_cursor(
+    dir: str,
+    shard_file_name: str,
+    shard_pages: [IndexPageEntry],
+    mem_base: [MintBucket],
+    delta_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    overlay: Option<LayerOverlay>,
+    mint: codec.Key,
+    cur_min_p8: u64,
+    window_cap: u64,
+) -> (Vec<StreamPrefixItem>, bool, u64) needs { std.sys.Fs } fails { IndexError } {
+    let cursor = MintStreamCursor.open(
+        dir,
+        shard_file_name,
+        shard_pages,
+        mem_base,
+        delta_mint,
+        overlay,
+        mint,
+    )?
+    defer cursor.close()
+
+    let heap: Vec<u64> = Vec.with_capacity(window_cap)
+    let flags: Map<u64, u8> = Map.with_capacity(window_cap)
+    let saw_larger: bool = false
+    let batch: Vec<StreamMintItem> = Vec.with_capacity(512u64)
+
+    while true {
+        mint_cursor_next_batch(mut cursor, shard_pages, 512u64, mut batch)?
+        if batch.is_empty() {
+            break
+        }
+        for it in batch {
+            if it.prefix8 < cur_min_p8 {
+                continue
+            }
+            let bits: u8 = (if it.from_base_delta { 1u8 } else { 0u8 })
+                | (if it.from_overlay { 2u8 } else { 0u8 })
+            if flags.lookup(it.prefix8) is .Some(prev) {
+                flags.insert(it.prefix8, prev | bits)
+            } else if heap.len() < window_cap {
+                flags.insert(it.prefix8, bits)
+                heap.push(it.prefix8)
+                u64_max_heap_sift_up(mut heap, heap.len() - 1u64)
+            } else if it.prefix8 < heap[0] {
+                let evicted: u64 = heap[0]
+                let _ = flags.remove(evicted)
+                heap[0] = it.prefix8
+                u64_max_heap_sift_down(mut heap, 0u64)
+                flags.insert(it.prefix8, bits)
+                saw_larger = true
+            } else {
+                saw_larger = true
+            }
+        }
+    }
+    let pages_read: u64 = cursor.pages_read
+    let out: Vec<StreamPrefixItem> = Vec.with_capacity(flags.len())
+    flags.for_each { p8, bits =>
+        out.push(StreamPrefixItem {
+            prefix8: p8,
+            from_base_delta: (bits & 1u8) != 0u8,
+            from_overlay: (bits & 2u8) != 0u8,
+        })
+    }
+    if out.len() > 1u64 {
+        out.sort_by { a, b =>
+            if a.prefix8 < b.prefix8 { std.Ordering.Less }
+            else if a.prefix8 > b.prefix8 { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        }
+    }
+    (move out, saw_larger, pages_read)
+}
+
+/// Streams unpaginated `program_accounts` directly over `MintStreamCursor` in small batches,
+/// aborting immediately on `MAX_LIST_ACCOUNTS` / `MAX_LIST_BYTES` without materializing mega-mints,
+/// and sorts the bounded (`<= 50,000`) final output strictly by `pubkey ASC`.
+priv fn exec_unpaginated_mint_program_streaming(
+    dir: str,
+    shard_file_name: str,
+    shard_pages: [IndexPageEntry],
+    base_mint: [MintBucket],
+    delta_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    overlay: Option<LayerOverlay>,
+    mint: codec.Key,
+    program: codec.Key,
+    filters: [AccountFilter],
+    changed_since_slot: Option<u64>,
+    resolve_p8: [StreamPrefixItem] -> Vec<(codec.Key, codec.StoredAccount)> fails E,
+    slot_of_key: codec.Key -> u64,
+    look_on: (u64, u64, u64) -> LookOn,
+) -> (Vec<(codec.Key, codec.StoredAccount)>, u64) needs { std.sys.Fs } fails { IndexError, E } {
+    let cursor = MintStreamCursor.open(
+        dir,
+        shard_file_name,
+        shard_pages,
+        base_mint,
+        delta_mint,
+        overlay,
+        mint,
+    )?
+    defer cursor.close()
+
+    let looked: u64 = 0u64
+    let seen_keys: Set<codec.Key> = Set.new()
+    let out: Vec<(codec.Key, codec.StoredAccount)> = []
+    let total_bytes: u64 = 0u64
+    let mint_batch: Vec<StreamMintItem> = Vec.with_capacity(STREAM_PREFIX_BATCH_SIZE)
+
+    while true {
+        mint_cursor_next_batch(mut cursor, shard_pages, STREAM_PREFIX_BATCH_SIZE, mut mint_batch)?
+        if mint_batch.is_empty() {
+            break
+        }
+        // Deduplicate `prefix8` within this small batch before resolving.
+        let batch_flags: Map<u64, u8> = Map.with_capacity(mint_batch.len())
+        for it in mint_batch {
+            let bits: u8 = (if it.from_base_delta { 1u8 } else { 0u8 })
+                | (if it.from_overlay { 2u8 } else { 0u8 })
+            let prev: u8 = batch_flags.lookup(it.prefix8) ?? 0u8
+            batch_flags.insert(it.prefix8, prev | bits)
+        }
+        let p_batch: Vec<StreamPrefixItem> = Vec.with_capacity(batch_flags.len())
+        batch_flags.for_each { p8, bits =>
+            p_batch.push(StreamPrefixItem {
+                prefix8: p8,
+                from_base_delta: (bits & 1u8) != 0u8,
+                from_overlay: (bits & 2u8) != 0u8,
+            })
+        }
+        let resolved = resolve_p8(p_batch.view_of())?
+        for pair in resolved {
+            let key = pair.0
+            let acct = pair.1
+            if seen_keys.contains(key) {
+                continue
+            }
+            let changed_slot: u64 = slot_of_key(key)
+            if !matches_filters(acct, changed_slot, program, filters, changed_since_slot) {
+                continue
+            }
+            let dlen: u64 = acct.data.len()
+            if out.len() >= MAX_LIST_ACCOUNTS || dlen > MAX_LIST_BYTES || total_bytes > MAX_LIST_BYTES - dlen {
+                fail IndexError.LimitExceeded {
+                    msg: "more than 50000 accounts or 64 MB of data fit; use getProgramAccountsV2 with pagination or narrower filters",
+                }
+            }
+            let _ = seen_keys.insert(key)
+            total_bytes += dlen
+            out.push((key, clone_account(acct)))
+        }
+        looked += p_batch.len()
+        if look_on(looked, out.len(), total_bytes) is .Refuse { msg } {
+            fail IndexError.LimitExceeded { msg }
+        }
+    }
+
+    if out.len() > 1u64 {
+        out.sort_by { a, b => compare_keys(a.0, b.0) }
+    }
+    let pages_read: u64 = cursor.pages_read
+    (move out, pages_read)
+}
+
+/// `exec_program_accounts_looking` for whoever waits until the end.
+pub fn exec_program_accounts_streaming(
+    dir: str,
+    shards: [Vec<Option<IndexShardMeta>>],
+    base_owner: [PrefixBucket],
+    base_del: [PrefixBucket],
+    base_prog: [PrefixBucket],
+    base_mint: [MintBucket],
+    base_fields: [PrefixBucket],
+    delta_owner: Map<codec.Key, Map<u64, i64>>,
+    delta_del: Map<codec.Key, Map<u64, i64>>,
+    delta_prog: Map<codec.Key, Map<u64, i64>>,
+    delta_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    delta_fields: Map<codec.Key, Map<u64, i64>>,
+    overlay: Option<LayerOverlay>,
+    program: codec.Key,
+    filters: [AccountFilter],
+    after_key: Option<codec.Key>,
+    changed_since_slot: Option<u64>,
+    is_paginated: bool,
+    page_limit: u64,
+    resolve_p8: [StreamPrefixItem] -> Vec<(codec.Key, codec.StoredAccount)> fails E,
+    slot_of_key: codec.Key -> u64,
+) -> (Vec<(codec.Key, codec.StoredAccount)>, Option<codec.Key>, QueryIndexUsed, u64) needs { std.sys.Fs } fails { IndexError, E } {
+    exec_program_accounts_looking(
+        dir,
+        shards,
+        base_owner,
+        base_del,
+        base_prog,
+        base_mint,
+        base_fields,
+        delta_owner,
+        delta_del,
+        delta_prog,
+        delta_mint,
+        delta_fields,
+        overlay,
+        program,
+        filters,
+        after_key,
+        changed_since_slot,
+        is_paginated,
+        page_limit,
+        resolve_p8,
+        slot_of_key,
+        { _looked, _rows, _bytes => LookOn.Go },
+    )?
+}
+
+/// Unified streaming executor for `program_accounts` and `program_accounts_v2`.
+/// Returns `(accounts, next_key, index_used, pages_read)`. After each batch `look_on` hears how many accounts were looked at, how many fit
+/// and how many bytes these have.
+pub fn exec_program_accounts_looking(
+    dir: str,
+    shards: [Vec<Option<IndexShardMeta>>],
+    base_owner: [PrefixBucket],
+    base_del: [PrefixBucket],
+    base_prog: [PrefixBucket],
+    base_mint: [MintBucket],
+    base_fields: [PrefixBucket],
+    delta_owner: Map<codec.Key, Map<u64, i64>>,
+    delta_del: Map<codec.Key, Map<u64, i64>>,
+    delta_prog: Map<codec.Key, Map<u64, i64>>,
+    delta_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    delta_fields: Map<codec.Key, Map<u64, i64>>,
+    overlay: Option<LayerOverlay>,
+    program: codec.Key,
+    filters: [AccountFilter],
+    after_key: Option<codec.Key>,
+    changed_since_slot: Option<u64>,
+    is_paginated: bool,
+    page_limit: u64,
+    resolve_p8: [StreamPrefixItem] -> Vec<(codec.Key, codec.StoredAccount)> fails E,
+    slot_of_key: codec.Key -> u64,
+    look_on: (u64, u64, u64) -> LookOn,
+) -> (Vec<(codec.Key, codec.StoredAccount)>, Option<codec.Key>, QueryIndexUsed, u64) needs { std.sys.Fs } fails { IndexError, E } {
+    let src = choose_program_query_source(
+        shards,
+        base_owner,
+        base_del,
+        base_mint,
+        base_fields,
+        delta_owner,
+        delta_del,
+        delta_mint,
+        delta_fields,
+        overlay,
+        program,
+        filters,
+    )
+    if src.index_used == QueryIndexUsed.EmptyShortCircuit {
+        return ([], .None, QueryIndexUsed.EmptyShortCircuit, 0u64)
+    }
+
+    let min_p8: u64 = match after_key {
+        .Some(after) => key_prefix8(after),
+        .None => 0u64,
+    }
+
+    let out: Vec<(codec.Key, codec.StoredAccount)> = []
+    let total_bytes: u64 = 0u64
+    let next_cursor: Option<codec.Key> = .None
+    let looked: u64 = 0u64
+    let far: Option<codec.Key> = after_key
+
+    let empty_pages: [IndexPageEntry; 0] = []
+    let sh: u64 = index_shard_of_key(src.list_key)
+    let shard_file_name: str = match shards[src.family.to_u64()][sh] {
+        .Some(m) => m.file_name,
+        .None => "",
+    }
+    let shard_pages: [IndexPageEntry] = match shards[src.family.to_u64()][sh] {
+        .Some(m) => m.pages.view_of(),
+        .None => empty_pages,
+    }
+
+    if src.family == INDEX_FAMILY_MINT {
+        if !is_paginated {
+            let (mint_out, pages_read) = exec_unpaginated_mint_program_streaming(
+                dir,
+                shard_file_name,
+                shard_pages,
+                base_mint,
+                delta_mint,
+                overlay,
+                src.list_key,
+                program,
+                filters,
+                changed_since_slot,
+                resolve_p8,
+                slot_of_key,
+                look_on,
+            )?
+            return (move mint_out, .None, src.index_used, pages_read)
+        }
+
+        // Paginated `mint_holders` query: bounded-window streaming passes keep RAM O(page_limit)
+        // even on a 5M-holder mega-mint while preserving exact ascending `pubkey` order.
+        let window_cap: u64 = if page_limit <= 1_024u64 {
+            4_096u64
+        } else if page_limit >= 16_384u64 {
+            65_536u64
+        } else {
+            page_limit * 4u64
+        }
+        let cur_min_p8: u64 = min_p8
+        let total_pages_read: u64 = 0u64
+
+        while true {
+            let (win_items, saw_larger, pass_pages) = collect_bounded_prefix_window_from_mint_cursor(
+                dir,
+                shard_file_name,
+                shard_pages,
+                base_mint,
+                delta_mint,
+                overlay,
+                src.list_key,
+                cur_min_p8,
+                window_cap,
+            )?
+            total_pages_read += pass_pages
+            if win_items.is_empty() {
+                break
+            }
+            let max_in_window: u64 = win_items[win_items.len() - 1u64].prefix8
+            let pos: u64 = 0u64
+            let stopped: bool = false
+            while pos < win_items.len() {
+                let end: u64 = if pos + STREAM_PREFIX_BATCH_SIZE < win_items.len() {
+                    pos + STREAM_PREFIX_BATCH_SIZE
+                } else {
+                    win_items.len()
+                }
+                let chunk = win_items.slice(pos, end)
+                let resolved = resolve_p8(chunk.view_of())?
+                stopped = absorb_resolved_program_batch_with_slot(
+                    resolved.view_of(),
+                    program,
+                    filters,
+                    after_key,
+                    changed_since_slot,
+                    true,
+                    page_limit,
+                    slot_of_key,
+                    mut out,
+                    mut total_bytes,
+                    mut next_cursor,
+                )?
+                if stopped {
+                    break
+                }
+                looked += end - pos
+                far = furthest_key(resolved.view_of(), far)
+                match look_on(looked, out.len(), total_bytes) {
+                    .Go => {},
+                    .Enough => if is_behind(far, after_key) {
+                        next_cursor = far
+                        stopped = true
+                        break
+                    },
+                    .Refuse { msg } => fail IndexError.LimitExceeded { msg },
+                }
+                pos = end
+            }
+            if stopped || !saw_larger || max_in_window == std.u64.MAX {
+                break
+            }
+            cur_min_p8 = max_in_window + 1u64
+        }
+        return (move out, next_cursor, src.index_used, total_pages_read)
+    }
+
+    let cursor: PrefixStreamCursor = if src.family == INDEX_FAMILY_OWNER {
+        PrefixStreamCursor.open(dir, shard_file_name, shard_pages, base_owner, delta_owner, overlay, src.family, src.list_key, min_p8)?
+    } else if src.family == INDEX_FAMILY_DELEGATE {
+        PrefixStreamCursor.open(dir, shard_file_name, shard_pages, base_del, delta_del, overlay, src.family, src.list_key, min_p8)?
+    } else if src.family == INDEX_FAMILY_FIELDS {
+        PrefixStreamCursor.open(dir, shard_file_name, shard_pages, base_fields, delta_fields, overlay, src.family, src.list_key, min_p8)?
+    } else {
+        PrefixStreamCursor.open(dir, shard_file_name, shard_pages, base_prog, delta_prog, overlay, INDEX_FAMILY_PROGRAM, src.list_key, min_p8)?
+    }
+    defer cursor.close()
+
+    let batch: Vec<StreamPrefixItem> = Vec.with_capacity(STREAM_PREFIX_BATCH_SIZE)
+    while true {
+        prefix_cursor_next_batch(mut cursor, shard_pages, STREAM_PREFIX_BATCH_SIZE, mut batch)?
+        if batch.is_empty() {
+            break
+        }
+        let resolved = resolve_p8(batch.view_of())?
+        let stopped = absorb_resolved_program_batch_with_slot(
+            resolved.view_of(),
+            program,
+            filters,
+            after_key,
+            changed_since_slot,
+            is_paginated,
+            page_limit,
+            slot_of_key,
+            mut out,
+            mut total_bytes,
+            mut next_cursor,
+        )?
+        if stopped {
+            break
+        }
+        looked += batch.len()
+        far = furthest_key(resolved.view_of(), far)
+        match look_on(looked, out.len(), total_bytes) {
+            .Go => {},
+            .Enough => if is_behind(far, after_key) {
+                next_cursor = far
+                break
+            },
+            .Refuse { msg } => fail IndexError.LimitExceeded { msg },
+        }
+    }
+    let pages_read: u64 = cursor.pages_read
+    (move out, next_cursor, src.index_used, pages_read)
+}
+
+/// Streams `compute_supply` over `SysvarClock`, 214 named accounts, and `STAKE_PROGRAM_ID` pages.
+pub fn exec_compute_supply_streaming(
+    dir: str,
+    eff_slot: u64,
+    total: u64,
+    stake_shard_file: str,
+    stake_shard_pages: [IndexPageEntry],
+    base_prog: [PrefixBucket],
+    delta_prog: Map<codec.Key, Map<u64, i64>>,
+    overlay: Option<LayerOverlay>,
+    fetch_exact_keys: [codec.Key] -> Vec<Option<codec.StoredAccount>> fails E,
+    resolve_p8: [StreamPrefixItem] -> Vec<(codec.Key, codec.StoredAccount)> fails E,
+) -> SupplyBreakdown needs { std.sys.Fs } fails { IndexError, E } {
+    let clock_keys: [codec.Key; 1] = [codec.SYSVAR_CLOCK_ID]
+    let clock_res = fetch_exact_keys(clock_keys)?
+    let .Some(clock_acct) = clock_res[0] else {
+        fail IndexError.Io { msg: "SysvarClock account is missing" }
+    }
+    let .Some((epoch, now)) = parse_clock_epoch_and_time(clock_acct.data.view_of()) else {
+        fail IndexError.Io { msg: "SysvarClock account data is truncated" }
+    }
+
+    let kept: Map<codec.Key, u64> = Map.with_capacity(NON_CIRCULATING_ACCOUNT_COUNT + 64u64)
+    let named_fetched = fetch_exact_keys(NON_CIRCULATING_ACCOUNTS)?
+    for i in 0u64..NON_CIRCULATING_ACCOUNT_COUNT {
+        let key = NON_CIRCULATING_ACCOUNTS[i]
+        let lamports: u64 = match named_fetched[i] {
+            .Some(a) => a.lamports,
+            .None => 0u64,
+        }
+        kept.insert(key, lamports)
+    }
+
+    let cursor = PrefixStreamCursor.open(
+        dir,
+        stake_shard_file,
+        stake_shard_pages,
+        base_prog,
+        delta_prog,
+        overlay,
+        INDEX_FAMILY_PROGRAM,
+        codec.STAKE_PROGRAM_ID,
+        0u64,
+    )?
+    defer cursor.close()
+
+    let batch: Vec<StreamPrefixItem> = Vec.with_capacity(STREAM_PREFIX_BATCH_SIZE)
+    while true {
+        prefix_cursor_next_batch(mut cursor, stake_shard_pages, STREAM_PREFIX_BATCH_SIZE, mut batch)?
+        if batch.is_empty() {
+            break
+        }
+        let resolved = resolve_p8(batch.view_of())?
+        for pair in resolved {
+            let key = pair.0
+            let acct = pair.1
+            if acct.lamports > 0u64 && acct.owner == codec.STAKE_PROGRAM_ID {
+                if parse_stake_meta(acct.data.view_of()) is .Some(meta) {
+                    if is_non_circulating_stake(meta, epoch, now) {
+                        kept.insert(key, acct.lamports)
+                    }
+                }
+            }
+        }
+    }
+
+    finalize_supply_breakdown(eff_slot, total, kept)
+}

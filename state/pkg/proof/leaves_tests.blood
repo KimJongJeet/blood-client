@@ -1,0 +1,186 @@
+/// The files of the proof store, its slices for one question, and pruning that touches only what leaves the window.
+namespace proof
+
+priv fn leaves_test_block(slot: u64) -> StoredBlockProof {
+    test_parent_block([0x19u8; 32], slot)
+}
+
+test "leaves: file names are read back exactly, everything else is left alone" {
+    assert read_proof_file_name("412345678.leaves") == ProofFileName.Leaves { slot: 412_345_678 }
+    assert read_proof_file_name("412345678.record") == ProofFileName.Record { slot: 412_345_678 }
+    assert read_proof_file_name("412345678.leaves.half") == ProofFileName.HalfWritten
+    assert read_proof_file_name("412345678.record.half") == ProofFileName.HalfWritten
+    assert read_proof_file_name(".leaves") == ProofFileName.Other
+    assert read_proof_file_name("-1.leaves") == ProofFileName.Other
+    assert read_proof_file_name("12a.record") == ProofFileName.Other
+    assert read_proof_file_name("notes.txt") == ProofFileName.Other
+    assert read_proof_file_name("5.leaves.bak") == ProofFileName.Other
+}
+
+test "leaves: both files come back as written, a missing or damaged one reads as not stored" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("proof-leaves-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let body: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
+
+        assert read_leaves_file(dir, 77) is .None
+        assert read_record_file(dir, 77) is .None
+        write_leaves_file(dir, 77, leaves_with_slot(77, body))?
+        write_record_file(dir, 77, body)?
+        let .Some(leaves) = read_leaves_file(dir, 77) else { assert false; return }
+        assert leaves.len() == 13
+        assert std.bytes.load_u64_le(leaves.view_of(), 0) == 77
+        assert leaves[12] == 5u8
+        let .Some(record) = read_record_file(dir, 77) else { assert false; return }
+        assert record.len() == 5
+        assert record[0] == 1u8
+        // Nothing half written stays behind.
+        assert std.sys.Fs.list(dir)?.len() == 2
+
+        // The file of another slot, a cut one, an empty one, a changed byte.
+        std.sys.Fs.rename(leaves_file_path(dir, 77), leaves_file_path(dir, 78))?
+        assert read_leaves_file(dir, 78) is .None
+        std.sys.Fs.write(leaves_file_path(dir, 79), [9u8])?
+        assert read_leaves_file(dir, 79) is .None
+        let raw = std.sys.Fs.read(record_file_path(dir, 77))?
+        for i in 0u64..raw.len() {
+            let bad = raw.view_of().to_vec()
+            bad[i] = bad[i] ^ 0x01u8
+            std.sys.Fs.write(record_file_path(dir, 77), bad)?
+            assert read_record_file(dir, 77) is .None
+        }
+        for n in 0u64..raw.len() {
+            std.sys.Fs.write(record_file_path(dir, 77), raw.view_of()[0u64..n].to_vec())?
+            assert read_record_file(dir, 77) is .None
+        }
+
+        remove_proof_files(dir, 77)?
+        remove_proof_files(dir, 77)?
+        assert !std.sys.Fs.exists(record_file_path(dir, 77))?
+    }
+}
+
+test "leaves: a slice holds the asked slot, its parent and no more, and reads the leaves from their file" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("proof-slice-")?
+        defer tmp.close_quiet()
+        let store = ShredProofStore.new()
+        store.leaves_dir = tmp.path()
+        store.set_indexed_slot(1_100)
+        for slot in 1_000u64..1_050 {
+            let _ = store.put_block_proof(leaves_test_block(slot))
+        }
+        write_leaves_file(tmp.path(), 1_010, leaves_with_slot(1_010, [7u8, 7u8]))?
+        let _ = store.note_leaves_file(1_010)
+        let _ = store.note_leaves_file(1_011) // Its file is gone.
+        assert store.shred_leaves_count() == 2
+
+        let one: [u64; 1] = [1_010]
+        let slice = store.slice_of(one)
+        assert slice.proofs_count() == 2
+        assert slice.get_parent_block_id(1_009) is .Some(_)
+        assert slice.get_shred_leaves_bytes(1_010) is .None
+        assert slice.load_leaves(1_010)
+        let .Some(raw) = slice.get_shred_leaves_bytes(1_010) else { assert false; return }
+        assert raw.len() == 10
+        // The tip is that of the whole store, so the word on when to come back is the same.
+        assert NoProofInfo.of(slice, 1_010) == NoProofInfo.of(store, 1_010)
+        assert NoProofInfo.of(slice, 1_200) == NoProofInfo.of(store, 1_200)
+        // The store itself still has no leaves in memory.
+        assert store.get_shred_leaves_bytes(1_010) is .None
+
+        let gone: [u64; 1] = [1_011]
+        let without = store.slice_of(gone)
+        assert !without.load_leaves(1_011)
+        assert (try prove_block_v3(without, 1_011, "block", .None)) is .Err(.IncompleteShreds { slot: 1_011 })
+        // Bytes that are no leaves are no proof either.
+        assert (try prove_block_v3(slice, 1_010, "block", .None)) is .Err(.IncompleteShreds { slot: 1_010 })
+    }
+}
+
+test "leaves: they are there from the message on, first in memory and then in their file, and never in both" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("proof-hold-")?
+        defer tmp.close_quiet()
+        let store = ShredProofStore.new()
+        store.leaves_dir = tmp.path()
+        let one: [u64; 1] = [900]
+        let _ = store.put_block_proof(leaves_test_block(900))
+        assert !store.has_leaves(900)
+
+        // No file yet: the slice brings its own copy.
+        store.hold_leaves(900, leaves_with_slot(900, [5u8, 6u8]))
+        assert store.has_leaves(900)
+        let early = store.slice_of(one)
+        assert early.load_leaves(900)
+        assert early.get_shred_leaves_bytes(900) is .Some(_)
+        assert store.slots_with_both(900, 0, 1).len() == 1
+
+        write_leaves_file(tmp.path(), 900, leaves_with_slot(900, [5u8, 6u8]))?
+        assert store.note_leaves_file(900) is .Some(_)
+        assert store.shred_leaves_count() == 1
+        assert store.get_shred_leaves_bytes(900) is .None
+        assert store.has_leaves(900)
+        let later = store.slice_of(one)
+        assert later.get_shred_leaves_bytes(900) is .None
+        assert later.load_leaves(900)
+        assert later.get_shred_leaves_bytes(900) == early.get_shred_leaves_bytes(900)
+
+        // A file that never comes leaves nothing behind, neither does a block that goes with the window.
+        store.hold_leaves(901, leaves_with_slot(901, [1u8]))
+        assert store.forget_leaves_in_memory(901) is .Some(_)
+        assert store.forget_leaves_in_memory(901) is .None
+        assert !store.has_leaves(901)
+        store.hold_leaves(902, leaves_with_slot(902, [1u8]))
+        let _ = store.put_block_proof(leaves_test_block(902 + MAX_STORED_PROOF_SLOTS))
+        assert store.shred_leaves_count() == 0
+    }
+}
+
+test "leaves: going back finds the slots with both parts only" {
+    let store = ShredProofStore.new()
+    for slot in 500u64..600 { let _ = store.put_block_proof(leaves_test_block(slot)) }
+    for slot in 500u64..600 {
+        if slot % 10 == 0 { let _ = store.note_leaves_file(slot) }
+    }
+    let _ = store.put_shred_leaves_bytes(601, [1u8]) // Leaves without a record.
+    let newest = store.slots_with_both(store.latest_slot(), 0, 3)
+    assert newest.len() == 3
+    assert newest[0] == 590
+    assert newest[2] == 570
+    let near = store.slots_with_both(585, 585 - 32, 33)
+    assert near.len() == 3
+    assert near[0] == 580
+    assert store.slots_with_both(499, 0, 5).is_empty()
+}
+
+test "leaves: the window moves by the slots that leave it, a late slot goes with the next one" {
+    let store = ShredProofStore.with_max_slots(100)
+    for slot in 1_000u64..1_400 {
+        let _ = store.put_block_proof(leaves_test_block(slot))
+        let _ = store.note_leaves_file(slot)
+        assert store.proofs_count() <= 100
+        assert store.shred_leaves_count() <= 100
+    }
+    assert store.proofs_count() == 100
+    assert store.get_block_proof(1_299) is .None
+    assert !store.has_leaves(1_299)
+    assert store.get_block_proof(1_300) is .Some(_)
+
+    // From before the window: kept while it is the last one, gone with the next.
+    let _ = store.put_block_proof(leaves_test_block(1_100))
+    assert store.get_block_proof(1_100) is .Some(_)
+    let _ = store.note_leaves_file(1_100)
+    assert store.get_block_proof(1_100) is .Some(_)
+    let _ = store.put_block_proof(leaves_test_block(1_400))
+    assert store.get_block_proof(1_100) is .None
+    assert !store.has_leaves(1_100)
+
+    // Slots that nobody told of are no reason to look at every number in between.
+    let _ = store.put_block_proof(leaves_test_block(400_000_000))
+    assert store.proofs_count() == 1
+    assert store.shred_leaves_count() == 0
+    let _ = store.put_block_proof(leaves_test_block(400_000_001))
+    assert store.proofs_count() == 2
+}

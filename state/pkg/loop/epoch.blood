@@ -1,0 +1,223 @@
+/// Epoch-based deferred memory and file reclamation (`docs/storage.md` Section 4).
+///
+/// Guarantees that no retired base shard or change-log file is ever reclaimed while any
+/// reader holds a view pinned to the retirement epoch or an earlier epoch, while ensuring
+/// continuous new readers at newer epochs never starve reclamation of older files.
+namespace evloop
+
+priv struct RetiredFile {
+    retire_epoch: u64
+    path: str
+}
+
+/// Token representing an active reader pin on a local `EpochReclaimer`.
+@derive(Copy, Eq)
+pub struct EpochGuard {
+    pub epoch: u64
+    pub active: bool
+}
+
+/// Epoch-based deferred file/view reclaimer.
+///
+/// Protocol:
+/// 1. Readers call `enter() -> epoch` before taking a snapshot view pointer, and `exit(epoch)`
+///    when finished (or `pin()` / `unpin()` via `EpochGuard`).
+/// 2. Writers atomically swap the live view pointer to detach old base/log files, then call
+///    `retire(path)` (or `retire_batch(paths)`). Each retirement tags the path with the current
+///    epoch and advances `current_epoch`, so subsequent readers enter a strictly newer epoch.
+/// 3. Calling `reclaim_ready()` returns all retired paths whose `retire_epoch` is strictly less
+///    than the oldest active reader's epoch (or all retired paths when `active_readers() == 0`).
+pub struct EpochReclaimer {
+    pub current_epoch: u64
+    priv total_readers: u64
+    priv epoch_readers: Map<u64, u64>
+    priv retired: std.VecDeque<RetiredFile>
+}
+
+pub fn EpochReclaimer.new() -> EpochReclaimer {
+    EpochReclaimer {
+        current_epoch: 1
+        total_readers: 0
+        epoch_readers: Map.new()
+        retired: std.VecDeque.new()
+    }
+}
+
+/// Pins a reader at `current_epoch`, returning the epoch token to pass to `exit()`.
+pub fn EpochReclaimer.enter(mut r: EpochReclaimer) -> u64 {
+    let ep = r.current_epoch
+    let cur = r.epoch_readers.get_cloned(ep) ?? 0
+    r.epoch_readers.insert(ep, cur.saturating_add(1))
+    r.total_readers = r.total_readers.saturating_add(1)
+    ep
+}
+
+/// Releases one reader pin at `epoch`. Safe no-op if `epoch` has no active readers.
+pub fn EpochReclaimer.exit(mut r: EpochReclaimer, epoch: u64) {
+    let .Some(cur) = r.epoch_readers.get_cloned(epoch) else { return }
+    if cur <= 1 {
+        let _ = r.epoch_readers.remove(epoch)
+    } else {
+        r.epoch_readers.insert(epoch, cur - 1)
+    }
+    if r.total_readers > 0 {
+        r.total_readers -= 1
+    }
+}
+
+/// Convenience wrapper returning an `EpochGuard` for idempotent unpinning.
+pub fn EpochReclaimer.pin(mut r: EpochReclaimer) -> EpochGuard {
+    EpochGuard { epoch: r.enter(), active: true }
+}
+
+/// Releases an `EpochGuard` exactly once (idempotent if called multiple times).
+pub fn EpochReclaimer.unpin(mut r: EpochReclaimer, mut guard: EpochGuard) {
+    if !guard.active {
+        return
+    }
+    guard.active = false
+    r.exit(guard.epoch)
+}
+
+/// Advances `current_epoch` by one (saturating at `u64::MAX`) and returns the new epoch.
+pub fn EpochReclaimer.advance_epoch(mut r: EpochReclaimer) -> u64 {
+    r.current_epoch = r.current_epoch.saturating_add(1)
+    r.current_epoch
+}
+
+/// Retires `path` at `current_epoch` and advances `current_epoch` so future readers
+/// do not block reclamation of `path`.
+pub fn EpochReclaimer.retire(mut r: EpochReclaimer, path: str) {
+    let ep = r.current_epoch
+    r.retired.push_back(RetiredFile { retire_epoch: ep, path: path.clone() })
+    r.current_epoch = r.current_epoch.saturating_add(1)
+}
+
+/// Retires all `paths` together at `current_epoch` and advances `current_epoch` once.
+pub fn EpochReclaimer.retire_batch(mut r: EpochReclaimer, move paths: Vec<str>) {
+    if paths.is_empty() {
+        return
+    }
+    let ep = r.current_epoch
+    for p in move paths {
+        r.retired.push_back(RetiredFile { retire_epoch: ep, path: move p })
+    }
+    r.current_epoch = r.current_epoch.saturating_add(1)
+}
+
+/// Returns the oldest epoch currently pinned by any active reader, or `.None` if idle.
+pub fn EpochReclaimer.min_active_epoch(r: EpochReclaimer) -> Option<u64> {
+    if r.total_readers == 0 {
+        return .None
+    }
+    let found = false
+    let min_ep: u64 = 0
+    for ep in r.epoch_readers.keys_view() {
+        if !found || ep < min_ep {
+            min_ep = ep
+            found = true
+        }
+    }
+    if found { .Some(min_ep) } else { .None }
+}
+
+/// Drains and returns all retired file paths that no active reader can still observe.
+pub fn EpochReclaimer.reclaim_ready(mut r: EpochReclaimer) -> Vec<str> {
+    if r.retired.is_empty() {
+        return []
+    }
+    let out: Vec<str> = []
+    match r.min_active_epoch() {
+        .None => {
+            while r.retired.pop_front() is .Some(entry) {
+                out.push(move entry.path)
+            }
+        },
+        .Some(min_ep) => {
+            while true {
+                let can_reclaim = match r.retired.front() {
+                    .Some(front) => front.retire_epoch < min_ep,
+                    .None => false,
+                }
+                if !can_reclaim {
+                    break
+                }
+                let .Some(entry) = r.retired.pop_front() else { break }
+                out.push(move entry.path)
+            }
+        },
+    }
+    out
+}
+
+/// Returns the total number of currently pinned readers across all epochs.
+pub fn EpochReclaimer.active_readers(r: EpochReclaimer) -> u64 {
+    r.total_readers
+}
+
+/// Returns the number of retired file paths still waiting for safe reclamation.
+pub fn EpochReclaimer.pending_count(r: EpochReclaimer) -> u64 {
+    r.retired.len()
+}
+
+/// Thread-safe shared epoch reclaimer for concurrent readers and a background writer.
+pub linear struct SharedEpochReclaimer {
+    priv inner: std.sync.Shared<std.sync.Mutex<EpochReclaimer>>
+}
+
+/// Linear RAII reader guard: Blood's type system guarantees `exit(move guard)` runs on
+/// every code path (including early `?` exits) and prevents double-exit at compile time.
+pub linear struct SharedEpochGuard {
+    pub epoch: u64
+    priv inner: std.sync.Shared<std.sync.Mutex<EpochReclaimer>>
+}
+
+pub fn SharedEpochReclaimer.new() -> SharedEpochReclaimer {
+    SharedEpochReclaimer {
+        inner: std.sync.Shared.new_mutex(EpochReclaimer.new())
+    }
+}
+
+pub fn SharedEpochReclaimer.share(r: SharedEpochReclaimer) -> SharedEpochReclaimer {
+    SharedEpochReclaimer { inner: r.inner.share() }
+}
+
+pub fn SharedEpochReclaimer.enter(r: SharedEpochReclaimer) -> SharedEpochGuard {
+    let ep = r.inner.with_mutex { rec => rec.enter() }
+    SharedEpochGuard { epoch: ep, inner: r.inner.share() }
+}
+
+pub fn SharedEpochReclaimer.retire(r: SharedEpochReclaimer, path: str) {
+    r.inner.with_mutex { rec => rec.retire(path) }
+}
+
+pub fn SharedEpochReclaimer.retire_batch(r: SharedEpochReclaimer, move paths: Vec<str>) {
+    r.inner.with_mutex { rec => rec.retire_batch(move paths) }
+}
+
+pub fn SharedEpochReclaimer.reclaim_ready(r: SharedEpochReclaimer) -> Vec<str> {
+    r.inner.with_mutex { rec => rec.reclaim_ready() }
+}
+
+pub fn SharedEpochReclaimer.active_readers(r: SharedEpochReclaimer) -> u64 {
+    r.inner.with_mutex { rec => rec.active_readers() }
+}
+
+pub fn SharedEpochReclaimer.pending_count(r: SharedEpochReclaimer) -> u64 {
+    r.inner.with_mutex { rec => rec.pending_count() }
+}
+
+pub fn SharedEpochReclaimer.current_epoch(r: SharedEpochReclaimer) -> u64 {
+    r.inner.with_mutex { rec => rec.current_epoch }
+}
+
+pub fn SharedEpochReclaimer.release(move r: SharedEpochReclaimer) {
+    let SharedEpochReclaimer { inner } = move r
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn SharedEpochGuard.exit(move g: SharedEpochGuard) {
+    let SharedEpochGuard { epoch, inner } = move g
+    inner.with_mutex { rec => rec.exit(epoch) }
+    std.sync.Shared.release_mutex(move inner)
+}

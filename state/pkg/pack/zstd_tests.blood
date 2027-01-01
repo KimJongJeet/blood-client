@@ -1,0 +1,305 @@
+namespace pack
+
+test "zstd roundtrip levels and payload profiles" {
+    let empty: Vec<u8> = []
+    let c0 = zstd_compress(empty, 1)?
+    let d0 = zstd_decompress(c0, 1024)?
+    assert d0.len() == 0
+
+    let small: [u8; 25] = b"hello solana state-blood!"
+    for lvl in [-1i32, 0i32, 1i32, 2i32, 3i32, 6i32, 19i32] {
+        let comp = zstd_compress(small, lvl)?
+        let dec = zstd_decompress(comp, 1024)?
+        assert std.bytes.eq(dec, small)
+    }
+
+    // Repetitive structured block payload (level 3 should achieve strong compression).
+    let rep: Vec<u8> = []
+    for i in 0..4000 {
+        rep.push_bytes(b"account-lamports-owner-data-")
+        rep.push((i & 0xFF).to_u8())
+    }
+    let comp_rep = zstd_compress(rep, 3)?
+    assert comp_rep.len() < rep.len() / 5
+    let dec_rep = zstd_decompress(comp_rep, rep.len())?
+    assert std.bytes.eq(dec_rep, rep)
+
+    // Multi-block (>128 KiB) pseudo-random + repetitive mix.
+    let big: Vec<u8> = Vec.with_capacity_u8(180_000)
+    let st: u64 = 0x9E37_79B9_7F4A_7C15
+    for i in 0..180_000 {
+        if (i & 511) < 256 {
+            big.push((i & 31).to_u8())
+        } else {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            big.push((st >> 56).to_u8())
+        }
+    }
+    let comp_big = zstd_compress(big, 3)?
+    let dec_big = zstd_decompress(comp_big, big.len())?
+    assert std.bytes.eq(dec_big, big)
+}
+
+test "zstd cross-check libzstd reference vectors" {
+    let v_empty = pack_hex("28b52ffd240001000099e9d851")?
+    assert zstd_decompress(v_empty, 0)?.len() == 0
+
+    let v_hello = pack_hex("28b52ffd2419c9000068656c6c6f20736f6c616e612073746174652d626c6f6f6421a3b18500")?
+    assert std.bytes.eq(zstd_decompress(v_hello, 64)?, b"hello solana state-blood!")
+
+    let v_rep = pack_hex("28b52ffd64e802dd0000a0736f6c616e612d6163636f756e742d646174612d0100a25f359949e6fddd")?
+    let expected_rep: Vec<u8> = []
+    for _ in 0..50 {
+        expected_rep.push_bytes(b"solana-account-data-")
+    }
+    assert std.bytes.eq(zstd_decompress(v_rep, 2048)?, expected_rep)
+}
+
+test "zstd multi-frame and skippable frames streaming byte-by-byte" {
+    let v_multi = pack_hex(
+        "502a4d18040000006d65746128b52ffd200631000070617274312d5f2a4d18080000006d6964313233343528b52ffd24063100007061727432216e5d662c552a4d1800000000"
+    )?
+    // One-shot
+    let one = zstd_decompress(v_multi, 1024)?
+    assert std.bytes.eq(one, b"part1-part2!")
+
+    // 1-byte incremental streaming
+    let dec = ZstdStreamDecoder.new(1024, 134_217_728)
+    let out: Vec<u8> = []
+    for i in 0..v_multi.len() {
+        let _ = dec.push(v_multi.view_of()[i..(i + 1)], mut out)?
+    }
+    dec.finish()?
+    assert dec.is_finished()
+    assert dec.frames() == 2
+    assert dec.total_out == 12
+    assert std.bytes.eq(out, b"part1-part2!")
+
+    // Reuse via reset()
+    dec.reset()
+    assert !dec.is_finished()
+    assert dec.total_out == 0
+    let out2: Vec<u8> = []
+    let n2 = dec.push(v_multi, mut out2)?
+    dec.finish()?
+    assert n2 == 12
+    assert std.bytes.eq(out2, b"part1-part2!")
+}
+
+test "zstd bounded streaming step output" {
+    let plain: Vec<u8> = []
+    for i in 0..2000 {
+        plain.push(((i * 7 + 3) & 0xFF).to_u8())
+    }
+    let comp = zstd_compress(plain, 3)?
+    let dec = ZstdStreamDecoder.new(4096, 1_048_576)
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    loop {
+        let slice: [u8] = comp.view_of()[pos..]
+        let pair = dec.push_bounded(slice, 113, mut out)?
+        assert pair.1 <= 113
+        pos += pair.0
+        if pos == comp.len() && pair.1 == 0 {
+            break
+        }
+    }
+    dec.finish()?
+    let tail = dec.take_output()
+    out.push_bytes(tail)
+    assert std.bytes.eq(out, plain)
+}
+
+test "zstd large windows 128 MiB and 1 GiB plus strict rejection" {
+    // 128 MiB declared window (window_log = 27)
+    let win27 = pack_hex("28b52ffd00888900003132384d69422077696e646f77206f6b21")?
+    let ok27 = zstd_decompress(win27, 1024)?
+    assert std.bytes.eq(ok27, b"128MiB window ok!")
+
+    // Strict small window rejects 128 MiB frame with WindowTooLarge
+    let r_small = try zstd_decompress_with_window(win27, 1024, 65_536)
+    assert r_small is .Err(.WindowTooLarge { window }) && window == 134_217_728
+
+    // 1 GiB declared window (window_log = 30): rejected by default 128 MiB cap
+    let win30 = pack_hex("28b52ffd00a0790000314769422077696e646f77206f6b21")?
+    let r_def = try zstd_decompress(win30, 1024)
+    assert r_def is .Err(.WindowTooLarge { window }) && window == 1_073_741_824
+
+    // Accepted when caller explicitly allows 2 GiB snapshot window (no 1 GiB eager alloc)
+    let dec = ZstdStreamDecoder.new(1024, ZSTD_MAX_WINDOW)
+    let out: Vec<u8> = []
+    let n = dec.push(win30, mut out)?
+    dec.finish()?
+    assert n == 15
+    assert std.bytes.eq(out, b"1GiB window ok!")
+
+    // Skippable frame followed by oversized window frame still reports exact declared window
+    let skip_plus_win30: Vec<u8> = []
+    skip_plus_win30.push_u32_le(0x184D_2A52u32)
+    skip_plus_win30.push_u32_le(4u32)
+    skip_plus_win30.push_bytes(b"hdr!")
+    skip_plus_win30.push_bytes(win30)
+    let r_sw = try zstd_decompress(skip_plus_win30, 1024)
+    assert r_sw is .Err(.WindowTooLarge { window }) && window == 1_073_741_824
+}
+
+test "zstd zip bombs and hostile corruption rejected" {
+    // 2 MB zero bomb with FCS
+    let bomb_fcs = pack_hex(
+        "28b52ffda080841e005400001000000100fbff39c002020010000200100002001000020010000200100002001000020010000200100002001000020010000200100002001000020010000200100003240400"
+    )?
+    let r1 = try zstd_decompress(bomb_fcs, 1024)
+    assert r1 is .Err(.OutputLimit { limit: 1024 })
+
+    // 2 MB zero bomb WITHOUT FCS (128 KiB window, 16 streaming RLE blocks of 125,000 bytes)
+    let bomb_nofcs = pack_hex(
+        "28b52ffd003842420f0042420f0042420f0042420f0042420f0042420f0042420f0042420f0042420f0042420f0042420f0042420f0042420f0042420f0042420f0043420f00"
+    )?
+    let r2 = try zstd_decompress(bomb_nofcs, 4096)
+    assert r2 is .Err(.OutputLimit { limit: 4096 })
+
+    // Empty input -> Truncated
+    let r_empty = try zstd_decompress([], 1024)
+    assert r_empty is .Err(.Truncated)
+
+    // Bad magic -> CorruptData
+    let r_magic = try zstd_decompress(b"NOT_ZSTD_FRAME", 1024)
+    assert r_magic is .Err(.CorruptData { .. })
+
+    // Truncated frame -> Truncated
+    let valid = zstd_compress(b"some payload bytes for truncation check", 3)?
+    let r_trunc = try zstd_decompress(valid.view_of()[0..(valid.len() - 3)], 1024)
+    assert r_trunc is .Err(.Truncated)
+
+    // Corrupted checksum byte -> CorruptData
+    let bad = valid.clone()
+    let last_idx: u64 = bad.len() - 1
+    bad[last_idx] = bad[last_idx] ^ 0xFFu8
+    let r_ck = try zstd_decompress(bad, 1024)
+    assert r_ck is .Err(.CorruptData { .. })
+
+    // max_out = 0 rejects non-empty frame
+    let r_zero = try zstd_decompress(valid, 0)
+    assert r_zero is .Err(.OutputLimit { limit: 0 })
+
+    // push after finish fails
+    let d = ZstdStreamDecoder.new(1024, 134_217_728)
+    let o: Vec<u8> = []
+    let _ = d.push(valid, mut o)?
+    d.finish()?
+    let r_after = try d.push(valid, mut o)
+    assert r_after is .Err(.CorruptData { .. })
+}
+
+test "zstd_compress_into parity, append semantics, and reusable scratch buffer" {
+    let payload: Vec<u8> = Vec.with_capacity_u8(32_768)
+    for i in 0u64..32_768 {
+        payload.push(((i * 13 + (i >> 6)) & 0xFF).to_u8())
+    }
+
+    let buf: Vec<u8> = [0xAAu8, 0x55u8]
+    zstd_compress_into(payload, 3, mut buf)?
+    assert buf[0] == 0xAAu8 && buf[1] == 0x55u8
+    let oneshot = zstd_compress(payload, 3)?
+    assert std.bytes.eq(buf.view_of()[2..], oneshot)
+
+    // Reuse cleared buffer across levels
+    for lvl in [1i32, 2i32, 3i32, 6i32] {
+        buf.clear()
+        zstd_compress_into(payload, lvl, mut buf)?
+        let dec = zstd_decompress(buf, payload.len() + 1024)?
+        assert std.bytes.eq(dec, payload)
+    }
+}
+
+test "ZstdStreamEncoder multi-chunk streaming, flush, empty frame, reset reuse, and concatenated frames" {
+    // 1. Multi-block (> 256 KiB) mixed payload pushed in uneven chunks with mid-stream flushes
+    let plain: Vec<u8> = Vec.with_capacity_u8(300_000)
+    let st: u64 = 0xCAFE_BABE_1234_5678
+    for i in 0u64..300_000 {
+        if (i & 1023) < 640 {
+            plain.push(((i & 63) + 32).to_u8())
+        } else {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            plain.push((st >> 56).to_u8())
+        }
+    }
+
+    let enc = ZstdStreamEncoder.new(1)
+    assert !enc.is_finished()
+    let comp: Vec<u8> = Vec.with_capacity_u8(65_536)
+    let pos: u64 = 0
+    let chunk_sz: u64 = 137
+    let step: u64 = 0
+    while pos < plain.len() {
+        let end = if pos + chunk_sz < plain.len() { pos + chunk_sz } else { plain.len() }
+        enc.push(plain.view_of()[pos..end], mut comp)
+        if (step & 31) == 15 {
+            enc.flush(mut comp)
+        }
+        pos = end
+        chunk_sz = ((chunk_sz * 3 + 97) % 32_768) + 1
+        step += 1
+    }
+    enc.finish(mut comp)?
+    assert enc.is_finished()
+    assert enc.total_in == plain.len()
+
+    // Idempotent second finish emits nothing extra
+    let len_after_finish = comp.len()
+    enc.finish(mut comp)?
+    assert comp.len() == len_after_finish
+
+    // Roundtrip via both one-shot zstd_decompress and streaming ZstdStreamDecoder
+    let dec_one = zstd_decompress(comp, plain.len() + 1024)?
+    assert std.bytes.eq(dec_one, plain)
+
+    let dec_stream = ZstdStreamDecoder.new(plain.len() + 1024, ZSTD_DEFAULT_MAX_WINDOW)
+    let out_stream: Vec<u8> = Vec.with_capacity_u8(plain.len())
+    let cpos: u64 = 0
+    while cpos < comp.len() {
+        let cend = if cpos + 4096 < comp.len() { cpos + 4096 } else { comp.len() }
+        let _ = dec_stream.push(comp.view_of()[cpos..cend], mut out_stream)?
+        cpos = cend
+    }
+    dec_stream.finish()?
+    assert std.bytes.eq(out_stream, plain)
+
+    // 2. Empty frame after reset()
+    enc.reset()
+    assert !enc.is_finished()
+    assert enc.total_in == 0
+    let empty_frame: Vec<u8> = []
+    enc.finish(mut empty_frame)?
+    assert enc.is_finished()
+    assert zstd_decompress(empty_frame, 64)?.len() == 0
+
+    // 3. Reuse encoder across two concatenated frames appended to the same buffer
+    let multi: Vec<u8> = []
+    enc.reset()
+    enc.push(b"frame-one-prefix-", mut multi)
+    enc.flush(mut multi)
+    enc.push(b"frame-one-suffix|", mut multi)
+    enc.finish(mut multi)?
+
+    enc.reset()
+    enc.push(b"frame-two-payload!", mut multi)
+    enc.finish(mut multi)?
+
+    let dec_multi = ZstdStreamDecoder.new(4096, ZSTD_DEFAULT_MAX_WINDOW)
+    let multi_out: Vec<u8> = []
+    let _ = dec_multi.push(multi, mut multi_out)?
+    dec_multi.finish()?
+    assert dec_multi.frames() == 2
+    assert std.bytes.eq(multi_out, b"frame-one-prefix-frame-one-suffix|frame-two-payload!")
+
+    // 4. Higher level streaming encoder roundtrip (level 3 & level 6)
+    for lvl in [3i32, 6i32] {
+        let e_lvl = ZstdStreamEncoder.new(lvl)
+        let c_lvl: Vec<u8> = []
+        e_lvl.push(plain.view_of()[0..150_000], mut c_lvl)
+        e_lvl.push(plain.view_of()[150_000..], mut c_lvl)
+        e_lvl.finish(mut c_lvl)?
+        assert std.bytes.eq(zstd_decompress(c_lvl, plain.len() + 1024)?, plain)
+    }
+}

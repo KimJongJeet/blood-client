@@ -1,0 +1,300 @@
+namespace codec
+
+test "base58 encode and decode round-trip with leading zeros and arbitrary slices" {
+    assert base58_encode([]) == ""
+    assert (try base58_decode("")) == .Ok([])
+
+    assert base58_encode([0u8]) == "1"
+    assert (try base58_decode("1")) == .Ok([0u8])
+
+    assert base58_encode([0u8, 0u8, 0u8]) == "111"
+    assert (try base58_decode("111")) == .Ok([0u8, 0u8, 0u8])
+
+    assert base58_encode([0u8, 1u8]) == "12"
+    assert (try base58_decode("12")) == .Ok([0u8, 1u8])
+
+    assert base58_encode([58u8]) == "21"
+    assert (try base58_decode("21")) == .Ok([58u8])
+
+    assert base58_encode(b"Hello World") == "JxF12TrwUP45BMd"
+    assert (try base58_decode("JxF12TrwUP45BMd")) == .Ok(std.bytes.of_str("Hello World"))
+
+    // Leading zeros + max bytes
+    let payload: Vec<u8> = [0u8, 0u8, 0xffu8, 0x00u8, 0x01u8, 0xfeu8]
+    let enc = base58_encode(payload.view_of())
+    assert enc.starts_with("11")
+    assert (try base58_decode(enc)) == .Ok(payload)
+}
+
+/// Digit by digit, the way everybody can check by hand.
+priv fn base58_by_digits(bytes: [u8]) -> str {
+    let digits: Vec<u8> = []
+    let zeros: u64 = 0
+    while zeros < bytes.len() && bytes[zeros] == 0 { zeros += 1 }
+    for idx in zeros..bytes.len() {
+        let carry = bytes[idx].to_u32()
+        for i in 0..digits.len() {
+            carry += digits[i].to_u32() << 8
+            digits[i] = (carry % 58).to_u8()
+            carry = carry / 58
+        }
+        while carry > 0 {
+            digits.push((carry % 58).to_u8())
+            carry = carry / 58
+        }
+    }
+    let letters: [u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    let out = std.bytes.Bytes.with_capacity(zeros + digits.len())
+    for _ in 0..zeros { out.push_byte('1') }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(letters[digits[i].to_u64()])
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+test "base58 in whole words says the same as digit by digit, for every length and every number of leading zeros" {
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15u64
+    for len in 0u64..140u64 {
+        for zeros in 0u64..std.num.min(len, 9u64) + 1u64 {
+            let bytes: Vec<u8> = []
+            for i in 0u64..len {
+                seed = seed ^ (seed << 13u64)
+                seed = seed ^ (seed >> 7u64)
+                seed = seed ^ (seed << 17u64)
+                bytes.push(if i < zeros { 0u8 } else { (seed & 255u64).to_u8() })
+            }
+            assert base58_encode(bytes.view_of()) == base58_by_digits(bytes.view_of())
+        }
+        let full: Vec<u8> = Vec.filled(len, 255u8)
+        assert base58_encode(full.view_of()) == base58_by_digits(full.view_of())
+        let one: Vec<u8> = Vec.filled(len, 0u8)
+        one.push(1u8)
+        assert base58_encode(one.view_of()) == base58_by_digits(one.view_of())
+        // 58 to the power of 5 and its neighbours, where a round of five digits begins.
+        for near in 656_356_766u64..656_356_771u64 {
+            let number: Vec<u8> = Vec.filled(len % 7u64, 0u8)
+            for shift in [24u64, 16u64, 8u64, 0u64] { number.push(((near >> shift) & 255u64).to_u8()) }
+            assert base58_encode(number.view_of()) == base58_by_digits(number.view_of())
+        }
+    }
+}
+
+test "base58 rejects invalid characters with exact byte offsets" {
+    assert (try base58_decode("0")) == .Err(CodecError.InvalidBase58 { at: 0 })
+    assert (try base58_decode("abcOdef")) == .Err(CodecError.InvalidBase58 { at: 3 })
+    assert (try base58_decode("111I")) == .Err(CodecError.InvalidBase58 { at: 3 })
+    assert (try base58_decode("11l1")) == .Err(CodecError.InvalidBase58 { at: 2 })
+    assert (try base58_decode("12 34")) == .Err(CodecError.InvalidBase58 { at: 2 })
+    assert (try base58_decode("12+34")) == .Err(CodecError.InvalidBase58 { at: 2 })
+}
+
+test "key_from_base58 and sig_from_base58 handle boundaries, wrong lengths, and overflow" {
+    // 32 zero bytes = 32 '1's
+    assert (try key_from_base58("11111111111111111111111111111111")) == .Ok(Key.zero())
+    assert key_to_base58(Key.zero()) == "11111111111111111111111111111111"
+
+    // 31 leading zeros + 0x01
+    let one_key_bytes: [u8; 32] = [0u8; 32]
+    one_key_bytes[31] = 1u8
+    let one_key = Key { bytes: one_key_bytes }
+    assert key_to_base58(one_key) == "11111111111111111111111111111112"
+    assert (try key_from_base58("11111111111111111111111111111112")) == .Ok(one_key)
+
+    // Max 32-byte key (2^256 - 1)
+    let max_key = Key { bytes: [0xffu8; 32] }
+    assert key_to_base58(max_key) == "JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFG"
+    assert (try key_from_base58("JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFG")) == .Ok(max_key)
+
+    // 2^256 overflows 32 bytes
+    assert (try key_from_base58("JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFH")) == .Err(CodecError.Overflow)
+    // Leading '1' + 32 non-zero bytes = 33 bytes -> Overflow
+    assert (try key_from_base58("1JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFG")) == .Err(CodecError.Overflow)
+    // 33 '1's -> Overflow; 31 '1's -> wrong length; 32 '1's + '2' -> Overflow; 30 '1's + '2' -> wrong length
+    assert (try key_from_base58("111111111111111111111111111111111")) == .Err(CodecError.Overflow)
+    assert (try key_from_base58("1111111111111111111111111111111")) == .Err(CodecError.InvalidBase58 { at: 31 })
+    assert (try key_from_base58("111111111111111111111111111111112")) == .Err(CodecError.Overflow)
+    assert (try key_from_base58("1111111111111111111111111111112")) == .Err(CodecError.InvalidBase58 { at: 31 })
+    assert (try key_from_base58("")) == .Err(CodecError.InvalidBase58 { at: 0 })
+    assert (try key_from_base58("2")) == .Err(CodecError.InvalidBase58 { at: 1 })
+
+    // 64-byte Signature round-trips & bounds
+    let zero_sig_str = "1111111111111111111111111111111111111111111111111111111111111111"
+    assert sig_to_base58(Signature.zero()) == zero_sig_str
+    assert (try sig_from_base58(zero_sig_str)) == .Ok(Signature.zero())
+
+    let sig_bytes: [u8; 64] = [0u8; 64]
+    for i in 0..64 {
+        sig_bytes[i] = ((i * 7 + 3) & 0xff).to_u8()
+    }
+    let sig = Signature { bytes: sig_bytes }
+    let sig_b58 = sig_to_base58(sig)
+    assert (try sig_from_base58(sig_b58)) == .Ok(sig)
+
+    // Max 64-byte signature round-trip and overflow
+    let max_sig = Signature { bytes: [0xffu8; 64] }
+    let max_sig_str = sig_to_base58(max_sig)
+    assert (try sig_from_base58(max_sig_str)) == .Ok(max_sig)
+    let too_long_sig = "1"
+    too_long_sig.push(max_sig_str)
+    assert (try sig_from_base58(too_long_sig)) == .Err(CodecError.Overflow)
+    // 32-byte key is too short for a signature
+    assert (try sig_from_base58("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")) is .Err
+}
+
+test "base64 encode and decode cover RFC 4648 vectors, unpadded tolerance, and strict rejections" {
+    // RFC 4648 Section 10 test vectors
+    assert base64_encode([]) == ""
+    assert base64_encode(b"f") == "Zg=="
+    assert base64_encode(b"fo") == "Zm8="
+    assert base64_encode(b"foo") == "Zm9v"
+    assert base64_encode(b"foob") == "Zm9vYg=="
+    assert base64_encode(b"fooba") == "Zm9vYmE="
+    assert base64_encode(b"foobar") == "Zm9vYmFy"
+    assert base64_encode([0xffu8, 0xefu8, 0xfeu8]) == "/+/+"
+
+    assert (try base64_decode("")) == .Ok([])
+    assert (try base64_decode("Zg==")) == .Ok(std.bytes.of_str("f"))
+    assert (try base64_decode("Zm8=")) == .Ok(std.bytes.of_str("fo"))
+    assert (try base64_decode("Zm9v")) == .Ok(std.bytes.of_str("foo"))
+    assert (try base64_decode("Zm9vYg==")) == .Ok(std.bytes.of_str("foob"))
+    assert (try base64_decode("Zm9vYmE=")) == .Ok(std.bytes.of_str("fooba"))
+    assert (try base64_decode("Zm9vYmFy")) == .Ok(std.bytes.of_str("foobar"))
+    assert (try base64_decode("/+/+")) == .Ok([0xffu8, 0xefu8, 0xfeu8])
+
+    // Unpadded tolerance
+    assert (try base64_decode("Zg")) == .Ok(std.bytes.of_str("f"))
+    assert (try base64_decode("Zm8")) == .Ok(std.bytes.of_str("fo"))
+    assert (try base64_decode("AQ")) == .Ok([1u8])
+    assert (try base64_decode("AQI")) == .Ok([1u8, 2u8])
+
+    // Strict mode rejects unpadded
+    assert (try base64_decode_strict("AQ==")) == .Ok([1u8])
+    assert (try base64_decode_strict("AQ")) is .Err
+
+    // Reject impossible lengths, bad padding, non-zero trailing bits, invalid chars
+    assert (try base64_decode("A")) == .Err(CodecError.InvalidBase64 { at: 0 })
+    assert (try base64_decode("AAAAA")) == .Err(CodecError.InvalidBase64 { at: 4 })
+    assert (try base64_decode("A===")) == .Err(CodecError.InvalidBase64 { at: 1 })
+    assert (try base64_decode("====")) == .Err(CodecError.InvalidBase64 { at: 0 })
+    assert (try base64_decode("AA=A")) == .Err(CodecError.InvalidBase64 { at: 2 })
+    assert (try base64_decode("AQ=")) == .Err(CodecError.InvalidBase64 { at: 2 })
+    assert (try base64_decode("A=")) == .Err(CodecError.InvalidBase64 { at: 1 })
+    assert (try base64_decode("A=A")) == .Err(CodecError.InvalidBase64 { at: 1 })
+    assert (try base64_decode("AR==")) == .Err(CodecError.InvalidBase64 { at: 1 }) // non-zero low 4 bits
+    assert (try base64_decode("AR")) == .Err(CodecError.InvalidBase64 { at: 1 })
+    assert (try base64_decode("AQJ=")) == .Err(CodecError.InvalidBase64 { at: 2 }) // non-zero low 2 bits
+    assert (try base64_decode("AQJ")) == .Err(CodecError.InvalidBase64 { at: 2 })
+    assert (try base64_decode("not base64!")) == .Err(CodecError.InvalidBase64 { at: 3 })
+    assert (try base64_decode("Zm9_")) == .Err(CodecError.InvalidBase64 { at: 3 })
+    assert (try base64_decode("Zm9-")) == .Err(CodecError.InvalidBase64 { at: 3 })
+}
+
+test "short_vec canonical encoding, decoding, and malformed rejections" {
+    let vals: Vec<(u64, u64)> = [
+        (0u64, 1u64),
+        (1u64, 1u64),
+        (127u64, 1u64),
+        (128u64, 2u64),
+        (255u64, 2u64),
+        (16_383u64, 2u64),
+        (16_384u64, 3u64),
+        (65_535u64, 3u64),
+    ]
+    for pair in vals {
+        let out = std.bytes.Bytes.new()
+        write_short_vec_len(mut out, pair.0)
+        assert out.len() == pair.1
+        let r = std.bytes.Reader.new(out.view_of())
+        assert (try read_short_vec_len(mut r)) == .Ok(pair.0)
+        assert r.remaining() == 0
+    }
+
+    // Checked write rejects > 65535
+    let chk = std.bytes.Bytes.new()
+    assert (try write_short_vec_len_checked(mut chk, 65_536u64)) == .Err(CodecError.Overflow)
+
+    // Reject truncated
+    let r_empty = std.bytes.Reader.new([])
+    assert (try read_short_vec_len(mut r_empty)) is .Err
+    let r_t1 = std.bytes.Reader.new([0x80u8])
+    assert (try read_short_vec_len(mut r_t1)) is .Err
+    let r_t2 = std.bytes.Reader.new([0x80u8, 0x80u8])
+    assert (try read_short_vec_len(mut r_t2)) is .Err
+
+    // Reject non-canonical overlong and overflow (> 65535)
+    let r_nc1 = std.bytes.Reader.new([0x80u8, 0x00u8])
+    assert (try read_short_vec_len(mut r_nc1)) == .Err(CodecError.Overflow)
+    let r_nc2 = std.bytes.Reader.new([0x81u8, 0x00u8])
+    assert (try read_short_vec_len(mut r_nc2)) == .Err(CodecError.Overflow)
+    let r_nc3 = std.bytes.Reader.new([0x80u8, 0x80u8, 0x00u8])
+    assert (try read_short_vec_len(mut r_nc3)) == .Err(CodecError.Overflow)
+    let r_ov1 = std.bytes.Reader.new([0x80u8, 0x80u8, 0x04u8])
+    assert (try read_short_vec_len(mut r_ov1)) == .Err(CodecError.Overflow)
+    let r_ov2 = std.bytes.Reader.new([0xffu8, 0xffu8, 0xffu8])
+    assert (try read_short_vec_len(mut r_ov2)) == .Err(CodecError.Overflow)
+}
+
+test "bincode and borsh round-trip and hostile length / invalid utf8 / invalid bool rejections" {
+    let out = std.bytes.Bytes.new()
+    write_bincode_u8(mut out, 0xabu8)
+    write_bincode_u16(mut out, 0x1234u16)
+    write_bincode_u32(mut out, 0xdead_beefu32)
+    write_bincode_u64(mut out, 0x0123_4567_89ab_cdefu64)
+    write_bincode_i64(mut out, -9_223_372_036_854_775_808i64)
+    write_bincode_bool(mut out, true)
+    write_bincode_bool(mut out, false)
+    write_bincode_bytes(mut out, [1u8, 2u8, 3u8, 4u8])
+    write_bincode_str(mut out, "solana-blood")
+    write_borsh_u32(mut out, 99u32)
+    write_borsh_u64(mut out, 1_000_000_000u64)
+    write_borsh_bytes(mut out, [9u8, 8u8, 7u8])
+    write_borsh_str(mut out, "borsh-utf8-✓")
+
+    let r = std.bytes.Reader.new(out.view_of())
+    assert (try read_bincode_u8(mut r)) == .Ok(0xabu8)
+    assert (try read_bincode_u16(mut r)) == .Ok(0x1234u16)
+    assert (try read_bincode_u32(mut r)) == .Ok(0xdead_beefu32)
+    assert (try read_bincode_u64(mut r)) == .Ok(0x0123_4567_89ab_cdefu64)
+    assert (try read_bincode_i64(mut r)) == .Ok(std.i64.MIN)
+    assert (try read_bincode_bool(mut r)) == .Ok(true)
+    assert (try read_bincode_bool(mut r)) == .Ok(false)
+    assert (try read_bincode_bytes(mut r)) == .Ok([1u8, 2u8, 3u8, 4u8])
+    assert (try read_bincode_str(mut r)) == .Ok("solana-blood")
+    assert (try read_borsh_u32(mut r)) == .Ok(99u32)
+    assert (try read_borsh_u64(mut r)) == .Ok(1_000_000_000u64)
+    assert (try read_borsh_bytes(mut r)) == .Ok([9u8, 8u8, 7u8])
+    assert (try read_borsh_str(mut r)) == .Ok("borsh-utf8-✓")
+    assert r.remaining() == 0
+
+    // Hostile bincode u64::MAX length on tiny buffer -> Truncated, no OOM!
+    let hostile_bc = std.bytes.Bytes.new()
+    hostile_bc.push_u64_le(std.u64.MAX)
+    hostile_bc.push_bytes([1u8, 2u8])
+    let r_hbc = std.bytes.Reader.new(hostile_bc.view_of())
+    assert (try read_bincode_bytes(mut r_hbc)) == .Err(CodecError.Truncated { need: std.u64.MAX, have: 2 })
+
+    // Hostile bincode max_len enforcement
+    let cap_bc = std.bytes.Bytes.new()
+    write_bincode_bytes(mut cap_bc, [1u8, 2u8, 3u8, 4u8, 5u8])
+    let r_cap = std.bytes.Reader.new(cap_bc.view_of())
+    assert (try read_bincode_bytes_max(mut r_cap, 4)) == .Err(CodecError.Overflow)
+
+    // Hostile borsh u32::MAX length on tiny buffer -> Truncated, no OOM!
+    let hostile_bo = std.bytes.Bytes.new()
+    hostile_bo.push_u32_le(std.u32.MAX)
+    let r_hbo = std.bytes.Reader.new(hostile_bo.view_of())
+    assert (try read_borsh_bytes(mut r_hbo)) == .Err(CodecError.Truncated { need: std.u32.MAX_U64, have: 0 })
+
+    // Invalid bool byte rejected
+    let r_bad_bool = std.bytes.Reader.new([2u8])
+    assert (try read_bincode_bool(mut r_bad_bool)) == .Err(CodecError.Overflow)
+
+    // Invalid UTF-8 in bincode/borsh string rejected with exact offset
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_u32_le(4u32)
+    bad_utf8.push_bytes([0x61u8, 0x62u8, 0xffu8, 0x63u8])
+    let r_utf8 = std.bytes.Reader.new(bad_utf8.view_of())
+    assert (try read_borsh_str(mut r_utf8)) == .Err(CodecError.InvalidUtf8 { at: 6 })
+}

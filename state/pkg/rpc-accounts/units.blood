@@ -1,0 +1,695 @@
+/// Token amount formatting (`UiTokenAmount`), SPL Mint parser, Token-2022 TLV scanner,
+/// and time-dependent Token-2022 units (`interestBearingConfig` & `scaledUiAmountConfig`).
+/// Reference: `state/src/rpc/units.rs` and `state/src/rpc.rs`.
+namespace rpc_accounts
+
+pub const EXT_INTEREST_BEARING_CONFIG: u16 = 10
+pub const EXT_SCALED_UI_AMOUNT_CONFIG: u16 = 25
+pub const TLV_ENTRIES_START: u64 = 166
+
+priv const ONE_IN_BASIS_POINTS: f64 = 10_000.0
+priv const SECONDS_PER_YEAR: f64 = 31_556_736.0 // 60 * 60 * 24 * 365.24
+
+priv const POW10_U64: [u64; 20] = [
+    1u64,
+    10u64,
+    100u64,
+    1_000u64,
+    10_000u64,
+    100_000u64,
+    1_000_000u64,
+    10_000_000u64,
+    100_000_000u64,
+    1_000_000_000u64,
+    10_000_000_000u64,
+    100_000_000_000u64,
+    1_000_000_000_000u64,
+    10_000_000_000_000u64,
+    100_000_000_000_000u64,
+    1_000_000_000_000_000u64,
+    10_000_000_000_000_000u64,
+    100_000_000_000_000_000u64,
+    1_000_000_000_000_000_000u64,
+    10_000_000_000_000_000_000u64,
+]
+
+@derive(Copy, Eq)
+pub struct ParsedSplMint {
+    pub mint_authority: Option<codec.Key>
+    pub supply: u64
+    pub decimals: u8
+    pub is_initialized: bool
+    pub freeze_authority: Option<codec.Key>
+    pub token_program: codec.Key
+}
+
+@derive(Copy, Eq)
+pub enum UnitFactor {
+    One
+    Interest(f64)
+    Multiplier(f64)
+}
+
+@derive(Copy, Eq)
+pub struct TokenUnits {
+    pub decimals: u8
+    pub factor: UnitFactor
+}
+
+pub struct TlvEntry {
+    pub kind: u16
+    pub start: u64
+    pub len: u64
+}
+
+// ============================================================================
+// Exact IEEE-754 Fixed-Decimal & 128-bit Integer Formatting Helpers
+// ============================================================================
+
+/// Formats an unsigned 128-bit little-endian integer (16 bytes at `at`) as an exact decimal string.
+pub fn format_u128_le(data: [u8], at: u64) -> str {
+    let lo = std.bytes.load_u64_le(data, at)
+    let hi = std.bytes.load_u64_le(data, at + 8)
+    if hi == 0u64 {
+        return codec.format_u64(lo)
+    }
+    let hi_big = std.bigint.BigInt.from_u64(hi)
+    let shifted = std.bigint.BigInt.shl(hi_big, 64u64)
+    let sum = std.bigint.BigInt.add(shifted, std.bigint.BigInt.from_u64(lo))
+    sum.to_str()
+}
+
+/// Formats `f64` identically to Rust's `format!("{x:.*}", decimals)` followed by
+/// trimming trailing `'0'` and `'.'` when `decimals > 0`.
+/// Uses exact IEEE-754 rational arithmetic via `std.bigint.BigInt` with round-half-to-even,
+/// handling all `decimals` in `0..=255` (including `19`, `20`, `u64::MAX`, `inf`, `-inf`, `NaN`).
+pub fn format_f64_fixed_trimmed(x: f64, decimals: u8) -> str {
+    let bits = std.f64.to_bits(x)
+    let neg = (bits & 0x8000_0000_0000_0000u64) != 0u64
+    let raw_exp = (bits >> 52) & 0x7ffu64
+    let frac = bits & 0x000f_ffff_ffff_ffffu64
+
+    if raw_exp == 0x7ffu64 {
+        if frac != 0u64 {
+            return "NaN"
+        }
+        return if neg { "-inf" } else { "inf" }
+    }
+
+    if raw_exp == 0u64 && frac == 0u64 {
+        return if neg { "-0" } else { "0" }
+    }
+
+    let mant: u64 = if raw_exp == 0u64 { frac } else { (1u64 << 52) | frac }
+    let exp2: i64 = if raw_exp == 0u64 { -1074i64 } else { raw_exp.to_i64() - 1075i64 }
+
+    let dec_u32 = decimals.to_u32()
+    let p10 = std.bigint.BigInt.pow(std.bigint.BigInt.from_u64(10u64), dec_u32)
+    let num = std.bigint.BigInt.mul(std.bigint.BigInt.from_u64(mant), p10)
+
+    let rounded = if exp2 >= 0i64 {
+        let shift = exp2.to_u64()
+        if shift == 0u64 {
+            move num
+        } else {
+            // Maximum IEEE-754 finite exp2 is 971; well within BigInt MAX_LIMBS.
+            std.bigint.BigInt.shl(num, shift)
+        }
+    } else {
+        let shift = (-exp2).to_u64()
+        let q = std.bigint.BigInt.shr(num, shift)
+        let q_shifted = std.bigint.BigInt.shl(q, shift)
+        let rem = std.bigint.BigInt.sub(num, q_shifted)
+        let half = std.bigint.BigInt.shl(std.bigint.BigInt.one(), shift - 1u64)
+        let cmp = rem.cmp(half)
+        let round_up = match cmp {
+            Ordering.Greater => true,
+            Ordering.Less => false,
+            Ordering.Equal => {
+                // Ties to even: increment iff q is odd.
+                let lsb = std.bigint.BigInt.bit_and(q, std.bigint.BigInt.one())
+                !lsb.is_zero()
+            },
+        }
+        if round_up {
+            std.bigint.BigInt.add(q, std.bigint.BigInt.one())
+        } else {
+            move q
+        }
+    }
+
+    let digits = rounded.to_str()
+    let dec = decimals.to_u64()
+    let out = std.bytes.Bytes.with_capacity(digits.len() + dec + 3)
+    if neg {
+        out.push_byte('-')
+    }
+    if dec == 0u64 {
+        out.push_str(digits)
+        return std.bytes.Bytes.into_str(move out) ?? "0"
+    }
+
+    let dlen = digits.len()
+    if dlen <= dec {
+        let zeros = dec - dlen
+        let end = dlen
+        while end > 0 && digits.byte(end - 1) == '0' {
+            end -= 1
+        }
+        if end == 0 {
+            out.push_byte('0')
+        } else {
+            out.push_byte('0')
+            out.push_byte('.')
+            for _ in 0..zeros {
+                out.push_byte('0')
+            }
+            for i in 0..end {
+                out.push_byte(digits.byte(i))
+            }
+        }
+    } else {
+        let split = dlen - dec
+        let end = dlen
+        while end > split && digits.byte(end - 1) == '0' {
+            end -= 1
+        }
+        for i in 0..split {
+            out.push_byte(digits.byte(i))
+        }
+        if end > split {
+            out.push_byte('.')
+            for i in split..end {
+                out.push_byte(digits.byte(i))
+            }
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? "0"
+}
+
+/// Formats `f64` identically to Rust's `f64::to_string()` (Display):
+/// shortest decimal representation, no `.0` suffix for integers, no scientific notation
+/// (e.g. `1.0` -> `"1"`, `2.5` -> `"2.5"`, `0.0` -> `"0"`, `inf` -> `"inf"`, `NaN` -> `"NaN"`).
+pub fn format_f64_rust_display(v: f64) -> str {
+    let bits = std.f64.to_bits(v)
+    let neg = (bits & 0x8000_0000_0000_0000u64) != 0u64
+    let raw_exp = (bits >> 52) & 0x7ffu64
+    let frac = bits & 0x000f_ffff_ffff_ffffu64
+    if raw_exp == 0x7ffu64 {
+        if frac != 0u64 { return "NaN" }
+        return if neg { "-inf" } else { "inf" }
+    }
+    if raw_exp == 0u64 && frac == 0u64 {
+        return if neg { "-0" } else { "0" }
+    }
+
+    let raw = std.text.with_capacity(32)
+    std.text.push_f64_shortest(mut raw, std.f64.abs(v))
+
+    // Parse shortest decimal digits + base-10 exponent.
+    let digits: [u8; 24] = [0u8; 24]
+    let dlen: u64 = 0
+    let seen_dot = false
+    let frac_digits: i64 = 0
+    let exp_part: i64 = 0
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let c = raw.byte(i)
+        if c == '.' {
+            seen_dot = true
+            i += 1
+        } else if c == 'e' || c == 'E' {
+            i += 1
+            let exp_neg = false
+            if i < n && (raw.byte(i) == '+' || raw.byte(i) == '-') {
+                exp_neg = raw.byte(i) == '-'
+                i += 1
+            }
+            let ev: i64 = 0
+            while i < n {
+                ev = ev * 10 + (raw.byte(i) - '0').to_i64()
+                i += 1
+            }
+            exp_part = if exp_neg { -ev } else { ev }
+        } else {
+            if dlen == 0 && c == '0' {
+                if seen_dot { frac_digits += 1 }
+            } else {
+                if dlen < 24 {
+                    digits[dlen] = c
+                    dlen += 1
+                }
+                if seen_dot { frac_digits += 1 }
+            }
+            i += 1
+        }
+    }
+    if dlen == 0 {
+        return if neg { "-0" } else { "0" }
+    }
+    let k: i64 = exp_part - frac_digits
+    while dlen > 1 && digits[dlen - 1] == '0' {
+        dlen -= 1
+        k += 1
+    }
+    let kk: i64 = dlen.to_i64() + k
+
+    let out = std.bytes.Bytes.with_capacity(64)
+    if neg { out.push_byte('-') }
+    if k >= 0 {
+        for idx in 0..dlen { out.push_byte(digits[idx]) }
+        for _ in 0..k.to_u64() { out.push_byte('0') }
+    } else if kk > 0 {
+        let split = kk.to_u64()
+        for idx in 0..split { out.push_byte(digits[idx]) }
+        out.push_byte('.')
+        for idx in split..dlen { out.push_byte(digits[idx]) }
+    } else {
+        out.push_byte('0')
+        out.push_byte('.')
+        let lead_zeros = (-kk).to_u64()
+        for _ in 0..lead_zeros { out.push_byte('0') }
+        for idx in 0..dlen { out.push_byte(digits[idx]) }
+    }
+    std.bytes.Bytes.into_str(move out) ?? "0"
+}
+
+// ============================================================================
+// SPL Mint & Token-2022 TLV Parsing
+// ============================================================================
+
+priv fn load_key32_at(data: [u8], at: u64) -> codec.Key {
+    let bytes: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        bytes[i] = data[at + i]
+    }
+    codec.Key { bytes }
+}
+
+/// Parses a classic SPL Token (82B) or Token-2022 (82B or >165B with `data[165] == 1`) Mint account.
+pub fn parse_spl_mint_account(owner: codec.Key, data: [u8]) -> Option<ParsedSplMint> {
+    if owner != codec.SPL_TOKEN_PROGRAM_ID && owner != codec.TOKEN_2022_PROGRAM_ID {
+        return .None
+    }
+    let valid_len = if owner == codec.SPL_TOKEN_PROGRAM_ID {
+        data.len() == 82
+    } else {
+        data.len() == 82 || (data.len() > 165 && data[165] == 1u8)
+    }
+    if !valid_len {
+        return .None
+    }
+    let mint_auth_opt = std.bytes.load_u32_le(data, 0)
+    let is_init_byte = data[45]
+    let freeze_auth_opt = std.bytes.load_u32_le(data, 46)
+    if mint_auth_opt > 1u32 || freeze_auth_opt > 1u32 || is_init_byte > 1u8 {
+        return .None
+    }
+    let mint_authority: Option<codec.Key> = if mint_auth_opt == 1u32 {
+        .Some(load_key32_at(data, 4))
+    } else {
+        .None
+    }
+    let supply = std.bytes.load_u64_le(data, 36)
+    let decimals = data[44]
+    let freeze_authority: Option<codec.Key> = if freeze_auth_opt == 1u32 {
+        .Some(load_key32_at(data, 50))
+    } else {
+        .None
+    }
+    .Some(ParsedSplMint {
+        mint_authority,
+        supply,
+        decimals,
+        is_initialized: is_init_byte == 1u8,
+        freeze_authority,
+        token_program: owner,
+    })
+}
+
+pub fn parse_spl_mint_decimals(acct: codec.StoredAccount) -> Option<u8> {
+    if acct.lamports == 0 {
+        return .None
+    }
+    let .Some(mint) = parse_spl_mint_account(acct.owner, acct.data.view_of()) else {
+        return .None
+    }
+    if !mint.is_initialized {
+        return .None
+    }
+    .Some(mint.decimals)
+}
+
+/// Scans all Token-2022 TLV extension entries starting at byte 166.
+/// Stops cleanly at kind == 0 (uninitialized padding) or when a record does not fit.
+pub fn scan_tlv_entries(owner: codec.Key, data: [u8]) -> Vec<TlvEntry> {
+    if owner != codec.TOKEN_2022_PROGRAM_ID || data.len() <= TLV_ENTRIES_START {
+        return []
+    }
+    let out: Vec<TlvEntry> = []
+    let pos: u64 = TLV_ENTRIES_START
+    let n = data.len()
+    while pos + 4 <= n {
+        let kind = std.bytes.load_u16_le(data, pos)
+        if kind == 0u16 {
+            break
+        }
+        let length = std.bytes.load_u16_le(data, pos + 2).to_u64()
+        if pos + 4 + length > n {
+            break
+        }
+        out.push(TlvEntry { kind, start: pos + 4, len: length })
+        pos += 4 + length
+    }
+    out
+}
+
+/// Finds the time-dependent mint extension (`interestBearingConfig` first, then `scaledUiAmountConfig`).
+pub fn find_timed_extension(owner: codec.Key, data: [u8]) -> Option<TlvEntry> {
+    let entries = scan_tlv_entries(owner, data)
+    for e in entries {
+        if e.kind == EXT_INTEREST_BEARING_CONFIG && e.len == 52 {
+            return .Some(e)
+        }
+    }
+    for e in entries {
+        if e.kind == EXT_SCALED_UI_AMOUNT_CONFIG && e.len == 56 {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+pub fn mint_has_timed_extension(acct: codec.StoredAccount) -> bool {
+    find_timed_extension(acct.owner, acct.data.view_of()).is_some()
+}
+
+/// Parses `unix_timestamp` (`i64` at byte 32) from `SysvarClock` account data.
+pub fn clock_unix_timestamp(clock_data: [u8]) -> Option<i64> {
+    if clock_data.len() < 40 {
+        return .None
+    }
+    .Some(std.bytes.load_i64_le(clock_data, 32))
+}
+
+priv fn compute_interest_growth(rate: i16, from: i64, to: i64) -> Option<f64> {
+    let diff = try { std.i64.checked_sub(to, from)? } catch { std.Overflow => return .None }
+    let numerator = std.bigint.BigInt.mul(
+        std.bigint.BigInt.from_i64(rate.to_i64()),
+        std.bigint.BigInt.from_i64(diff),
+    )
+    let exponent = numerator.to_f64() / SECONDS_PER_YEAR / ONE_IN_BASIS_POINTS
+    .Some(std.f64.exp(exponent))
+}
+
+priv fn compute_interest_factor(config: [u8], now: i64) -> Option<f64> {
+    if config.len() < 52 {
+        return .None
+    }
+    let began = std.bytes.load_i64_le(config, 32)
+    let pre_rate = std.bytes.load_i16_le(config, 40)
+    let updated = std.bytes.load_i64_le(config, 42)
+    let cur_rate = std.bytes.load_i16_le(config, 50)
+    let .Some(g1) = compute_interest_growth(pre_rate, began, updated) else { return .None }
+    let .Some(g2) = compute_interest_growth(cur_rate, updated, now) else { return .None }
+    .Some(g1 * g2)
+}
+
+// ============================================================================
+// TokenUnits Methods
+// ============================================================================
+
+pub fn TokenUnits.plain(decimals: u8) -> TokenUnits {
+    TokenUnits { decimals, factor: UnitFactor.One }
+}
+
+pub fn TokenUnits.is_plain(u: TokenUnits) -> bool {
+    u.factor is UnitFactor.One
+}
+
+/// Returns `TokenUnits.plain(decimals)` if `acct` is an initialized mint WITHOUT timed extensions.
+pub fn TokenUnits.plain_of(acct: codec.StoredAccount) -> Option<TokenUnits> {
+    let .Some(dec) = parse_spl_mint_decimals(acct) else {
+        return .None
+    }
+    if mint_has_timed_extension(acct) {
+        return .None
+    }
+    .Some(TokenUnits.plain(dec))
+}
+
+/// Computes `TokenUnits` of a mint account at clock timestamp `now` (including interest or scaled UI multiplier).
+pub fn TokenUnits.of_mint_at_time(acct: codec.StoredAccount, now: i64) -> Option<TokenUnits> {
+    let .Some(dec) = parse_spl_mint_decimals(acct) else {
+        return .None
+    }
+    let data = acct.data.view_of()
+    match find_timed_extension(acct.owner, data) {
+        .None => .Some(TokenUnits.plain(dec)),
+        .Some(entry) => {
+            let val = data[entry.start..entry.start + entry.len]
+            if entry.kind == EXT_INTEREST_BEARING_CONFIG {
+                let .Some(factor) = compute_interest_factor(val, now) else { return .None }
+                .Some(TokenUnits { decimals: dec, factor: UnitFactor.Interest(factor) })
+            } else {
+                let from = std.bytes.load_i64_le(val, 40)
+                let at: u64 = if now >= from { 48u64 } else { 32u64 }
+                let mult = std.f64.from_bits(std.bytes.load_u64_le(val, at))
+                .Some(TokenUnits { decimals: dec, factor: UnitFactor.Multiplier(mult) })
+            }
+        },
+    }
+}
+
+/// Formats `amount` as `uiAmountString` (no trailing zeros, matching Solana's token program).
+pub fn TokenUnits.text(u: TokenUnits, amount: u64) -> str {
+    match u.factor {
+        UnitFactor.One => codec.format_ui_amount_string(amount, u.decimals),
+        UnitFactor.Interest(factor) => {
+            let one = std.f64.pow(10.0, u.decimals.to_f64())
+            let scaled = amount.to_f64() * (factor / one)
+            format_f64_fixed_trimmed(scaled, u.decimals)
+        },
+        UnitFactor.Multiplier(factor) => {
+            let one = std.f64.pow(10.0, u.decimals.to_f64())
+            let scaled = std.f64.trunc(amount.to_f64() * factor) / one
+            format_f64_fixed_trimmed(scaled, u.decimals)
+        },
+    }
+}
+
+/// Encodes `amount` as Solana's `UiTokenAmount` JSON object:
+/// `{ "amount": "...", "decimals": N, "uiAmount": 0 | float | null, "uiAmountString": "..." }`.
+/// For `amount == 0`, `uiAmount` is ALWAYS `0` (`Uint(0)`), never `null`.
+pub fn TokenUnits.to_json(u: TokenUnits, amount: u64) -> codec.JsonValue {
+    let text = u.text(amount)
+    let ui_amount: codec.JsonValue = if amount == 0u64 {
+        codec.JsonValue.Uint(0u64)
+    } else {
+        match u.factor {
+            UnitFactor.One => {
+                if u.decimals <= 19u8 {
+                    let denom = POW10_U64[u.decimals.to_u64()].to_f64()
+                    let f = amount.to_f64() / denom
+                    if codec.is_finite_f64(f) {
+                        codec.JsonValue.Float(f)
+                    } else {
+                        codec.JsonValue.Null
+                    }
+                } else {
+                    // `10_u64.checked_pow(decimals)` overflows for decimals >= 20, matching Agave/state.
+                    codec.JsonValue.Null
+                }
+            },
+            _ => {
+                let parsed_opt: Option<f64> = try {
+                    let f = std.num.parse_f64(text)?
+                    if codec.is_finite_f64(f) { .Some(f) } else { .None }
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                match parsed_opt {
+                    .Some(f) => codec.JsonValue.Float(f),
+                    .None => codec.JsonValue.Null,
+                }
+            },
+        }
+    }
+    codec.JsonValue.Object([
+        ("amount", codec.JsonValue.Str(codec.format_u64(amount))),
+        ("decimals", codec.JsonValue.Uint(u.decimals.to_u64())),
+        ("uiAmount", move ui_amount),
+        ("uiAmountString", codec.JsonValue.Str(move text)),
+    ])
+}
+
+// ============================================================================
+// Mint Unit Resolution from AccountStore (Single-Slot Exactness)
+// ============================================================================
+
+/// Extracts deduplicated mint keys referenced by live token accounts in `rows`.
+pub fn collect_token_mints(rows: [Option<codec.StoredAccount>]) -> Vec<codec.Key> {
+    let seen: Set<codec.Key> = Set.new()
+    let out: Vec<codec.Key> = []
+    for opt in rows {
+        if opt is .Some(acct) {
+            if acct.lamports > 0 {
+                if codec.parse_token_account_meta(acct.owner, acct.data.view_of()) is .Some(meta) {
+                    if seen.insert(meta.mint) {
+                        out.push(meta.mint)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extracts deduplicated mint keys referenced by `(key, acct)` pairs.
+pub fn collect_token_mints_from_pairs(rows: [(codec.Key, codec.StoredAccount)]) -> Vec<codec.Key> {
+    let seen: Set<codec.Key> = Set.new()
+    let out: Vec<codec.Key> = []
+    for pair in rows {
+        let acct = pair.1
+        if acct.lamports > 0 {
+            if codec.parse_token_account_meta(acct.owner, acct.data.view_of()) is .Some(meta) {
+                if seen.insert(meta.mint) {
+                    out.push(meta.mint)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Classifies fetched mint account rows into `(plain_units_map, timed_mint_keys)`.
+priv fn classify_fetched_mints(
+    mints: [codec.Key],
+    fetched: [Option<codec.StoredAccount>],
+) -> (Map<codec.Key, TokenUnits>, Vec<codec.Key>) {
+    let units: Map<codec.Key, TokenUnits> = Map.with_capacity(mints.len())
+    let timed: Vec<codec.Key> = []
+    for i in 0..mints.len() {
+        let m = mints[i]
+        if m == codec.WRAPPED_SOL_MINT {
+            units.insert(m, TokenUnits.plain(9u8))
+            continue
+        }
+        if fetched[i] is .Some(acct) {
+            if acct.lamports > 0 {
+                if TokenUnits.plain_of(acct) is .Some(pu) {
+                    units.insert(m, pu)
+                } else if mint_has_timed_extension(acct) {
+                    timed.push(m)
+                }
+            }
+        }
+    }
+    (move units, move timed)
+}
+
+/// Resolves plain mint units and returns `(plain_units_map, timed_mint_keys)`.
+pub fn resolve_plain_and_timed_mints(
+    store: accounts.AccountStore,
+    mints: [codec.Key],
+) -> (Map<codec.Key, TokenUnits>, Vec<codec.Key>) needs { std.sys.Fs } fails { RpcError } {
+    if mints.is_empty() {
+        return (Map.new(), [])
+    }
+    let (_, fetched) = try {
+        store.get_many(mints)?
+    } catch {
+        e => fail map_accounts_error(e),
+    }
+    classify_fetched_mints(mints, fetched.view_of())
+}
+
+/// Resolves plain mint units from an immutable `AccountSnapshotView` and returns
+/// `(plain_units_map, timed_mint_keys)`.
+pub fn resolve_plain_and_timed_mints_view(
+    acct_view: accounts.AccountSnapshotView,
+    mints: [codec.Key],
+) -> (Map<codec.Key, TokenUnits>, Vec<codec.Key>) needs { std.sys.Fs } fails { RpcError } {
+    if mints.is_empty() {
+        return (Map.new(), [])
+    }
+    let (_, fetched) = try {
+        acct_view.get_many(mints)?
+    } catch {
+        e => fail map_accounts_error(e),
+    }
+    classify_fetched_mints(mints, fetched.view_of())
+}
+
+/// Adds timed mint units given their rows plus `SysvarClock` read at the exact same slot.
+pub fn add_timed_units_from_rows(
+    mut units: Map<codec.Key, TokenUnits>,
+    timed_mints: [codec.Key],
+    mint_rows: [Option<codec.StoredAccount>],
+    clock_row: Option<codec.StoredAccount>,
+) {
+    let .Some(clock_acct) = clock_row else { return }
+    if clock_acct.lamports == 0 { return }
+    let .Some(now) = clock_unix_timestamp(clock_acct.data.view_of()) else { return }
+    let n = std.num.min(timed_mints.len(), mint_rows.len())
+    for i in 0..n {
+        if mint_rows[i] is .Some(acct) {
+            if acct.lamports > 0 {
+                if TokenUnits.of_mint_at_time(acct, now) is .Some(u) {
+                    units.insert(timed_mints[i], u)
+                }
+            }
+        }
+    }
+}
+
+/// Resolves all mint units for a list query pinned at exact slot `X` (reads timed mints + `SysvarClock`
+/// atomically from `store` in a single `get_many` call).
+pub fn resolve_units_for_list(
+    store: accounts.AccountStore,
+    mints: [codec.Key],
+) -> Map<codec.Key, TokenUnits> needs { std.sys.Fs } fails { RpcError } {
+    let (units, timed) = resolve_plain_and_timed_mints(store, mints)?
+    if timed.is_empty() {
+        return move units
+    }
+    let batch_keys: Vec<codec.Key> = Vec.with_capacity(timed.len() + 1)
+    for m in timed {
+        batch_keys.push(m)
+    }
+    batch_keys.push(codec.SYSVAR_CLOCK_ID)
+    let (_, rows) = try {
+        store.get_many(batch_keys.view_of())?
+    } catch {
+        e => fail map_accounts_error(e),
+    }
+    let clock_row = rows[timed.len()]
+    add_timed_units_from_rows(mut units, timed.view_of(), rows.slice(0, timed.len()).view_of(), clock_row)
+    move units
+}
+
+/// Resolves all mint units for a list query pinned at exact slot `X` from an immutable `AccountSnapshotView`
+/// (reads timed mints + `SysvarClock` atomically in a single `get_many` call).
+pub fn resolve_units_for_list_view(
+    acct_view: accounts.AccountSnapshotView,
+    mints: [codec.Key],
+) -> Map<codec.Key, TokenUnits> needs { std.sys.Fs } fails { RpcError } {
+    let (units, timed) = resolve_plain_and_timed_mints_view(acct_view, mints)?
+    if timed.is_empty() {
+        return move units
+    }
+    let batch_keys: Vec<codec.Key> = Vec.with_capacity(timed.len() + 1)
+    for m in timed {
+        batch_keys.push(m)
+    }
+    batch_keys.push(codec.SYSVAR_CLOCK_ID)
+    let (_, rows) = try {
+        acct_view.get_many(batch_keys.view_of())?
+    } catch {
+        e => fail map_accounts_error(e),
+    }
+    let clock_row = rows[timed.len()]
+    add_timed_units_from_rows(mut units, timed.view_of(), rows.slice(0, timed.len()).view_of(), clock_row)
+    move units
+}

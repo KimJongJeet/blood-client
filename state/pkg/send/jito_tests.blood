@@ -1,0 +1,633 @@
+/// Tests for Amsterdam-first Jito Block Engine relay:
+/// - All 8 official mainnet `JITO_TIP_ACCOUNTS`, `JITO_TIP_PUBKEYS`, `is_jito_tip_account`, tip rotation, `tx_contains_jito_tip`
+/// - Proximity region selection (`amsterdam -> london -> frankfurt -> ny -> tokyo`), preferred region hints,
+///   per-region cooldown tracking on 429 / -32097 / 5xx / transport errors, least-recently-failed fallback, and cooldown recovery
+/// - Live multi-region loopback mock Jito failover + cooldown expiry recovery + `x-jito-auth` header
+/// - RPC handlers: `getTipAccounts`, `getTipFloor`, `sendBundle`, `sendJitoTransaction`, `getBundleStatuses` (with local synthesis), `getInflightBundleStatuses`
+/// - REST & `/api/v1/{bundles,transactions}` HTTP handlers + constant-time `X-Send-Key` 403 enforcement
+namespace send
+
+// ---------------------------------------------------------------------------
+// 1. Tip Accounts, Compile-Time Pubkeys, Rotation & Transaction Scanning
+// ---------------------------------------------------------------------------
+
+test "JITO_TIP_ACCOUNTS and JITO_TIP_PUBKEYS match all 8 mainnet accounts and rotate round-robin" {
+    assert JITO_TIP_ACCOUNTS.len() == 8
+    assert JITO_TIP_PUBKEYS.len() == 8
+
+    for i in 0u64..8u64 {
+        let expected_key = codec.key_from_base58(JITO_TIP_ACCOUNTS[i])?
+        assert JITO_TIP_PUBKEYS[i] == expected_key
+        assert codec.key_to_base58(JITO_TIP_PUBKEYS[i]) == JITO_TIP_ACCOUNTS[i]
+        assert is_jito_tip_account(JITO_TIP_PUBKEYS[i])
+    }
+    assert !is_jito_tip_account(codec.SYSTEM_PROGRAM_ID)
+    assert !is_jito_tip_account(codec.Key.zero())
+
+    let relay = JitoRelay.default()
+    assert relay.region_count() == 5
+    assert relay.regions[0].base_url == "https://amsterdam.mainnet.block-engine.jito.wtf"
+    assert relay.regions[1].base_url == "https://london.mainnet.block-engine.jito.wtf"
+    assert relay.regions[2].base_url == "https://frankfurt.mainnet.block-engine.jito.wtf"
+    assert relay.regions[3].base_url == "https://ny.mainnet.block-engine.jito.wtf"
+    assert relay.regions[4].base_url == "https://tokyo.mainnet.block-engine.jito.wtf"
+
+    // 16 calls cycle through all 8 tip accounts twice in deterministic order.
+    for i in 0u64..16u64 {
+        let tip = relay.next_tip_account()
+        assert tip == JITO_TIP_ACCOUNTS[i % 8]
+    }
+
+    // `tx_contains_jito_tip` detects tip accounts in legacy, v0, and v1 transactions.
+    let kp = make_kp(0x71u8)
+    let bh = codec.Key { bytes: [0x99u8; 32] }
+    let no_tip = build_signed_legacy_tx([kp], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+    let with_tip_leg = build_signed_legacy_tx([kp], [JITO_TIP_PUBKEYS[3], codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+    let with_tip_v1 = build_signed_v1_tx([kp], [JITO_TIP_PUBKEYS[7], codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, 0u32, bh, .None, .None, [])
+    assert !tx_contains_jito_tip(no_tip.view_of())
+    assert tx_contains_jito_tip(with_tip_leg.view_of())
+    assert tx_contains_jito_tip(with_tip_v1.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 2. Proximity Ordering, Preferred Region Promotion & Least-Recently-Failed Fallback
+// ---------------------------------------------------------------------------
+
+test "JitoRelay orders healthy regions by proximity, promotes preferred region, and falls back least-recently-failed" {
+    let relay = JitoRelay.default()
+
+    // All healthy -> Amsterdam(0), London(1), Frankfurt(2), NY(3), Tokyo(4)
+    let ord0 = relay.select_attempt_order(1_000)
+    assert ord0.len() == 5
+    assert ord0[0] == 0 && ord0[1] == 1 && ord0[2] == 2 && ord0[3] == 3 && ord0[4] == 4
+
+    // Preferred region "newyork" promotes NY(3) to index 0 while preserving rest in proximity order.
+    let ord_ny = relay.select_attempt_order_with_preference(.Some("newyork"), 1_000)
+    assert ord_ny[0] == 3 && ord_ny[1] == 0 && ord_ny[2] == 1 && ord_ny[3] == 2 && ord_ny[4] == 4
+
+    // Cool down Amsterdam(0) at t=1000 for 20s and London(1) at t=2000 for 10s.
+    relay.mark_region_cooldown(0, 1_000, 20_000, true)
+    relay.mark_region_cooldown(1, 2_000, 10_000, false)
+    assert relay.is_rate_limit_guard_active(5_000)
+    assert relay.healthy_region_count(5_000) == 3
+
+    // Healthy regions first (2, 3, 4), then cooling regions least-recently-failed first (0 failed at 1000 < 1 failed at 2000)!
+    let ord_mix = relay.select_attempt_order(5_000)
+    assert ord_mix[0] == 2 && ord_mix[1] == 3 && ord_mix[2] == 4 && ord_mix[3] == 0 && ord_mix[4] == 1
+
+    // Cool down remaining regions at t=3000, 4000, 5000 -> ALL cooling down!
+    relay.mark_region_cooldown(2, 3_000, 15_000, false)
+    relay.mark_region_cooldown(3, 4_000, 15_000, false)
+    relay.mark_region_cooldown(4, 5_000, 15_000, false)
+    assert relay.healthy_region_count(6_000) == 0
+    let ord_all_cool = relay.select_attempt_order(6_000)
+    // Least-recently-failed order: 0 (1000), 1 (2000), 2 (3000), 3 (4000), 4 (5000).
+    assert ord_all_cool[0] == 0 && ord_all_cool[1] == 1 && ord_all_cool[2] == 2 && ord_all_cool[3] == 3 && ord_all_cool[4] == 4
+
+    // At t=12_000 London(1) recovers first (until=12_000 <= 12_000), while Amsterdam(0) stays cooling (until=21_000).
+    assert relay.healthy_region_count(12_000) == 1
+    let ord_rec1 = relay.select_attempt_order(12_000)
+    assert ord_rec1[0] == 1
+
+    // At t=25_000 all cooldowns expired -> Amsterdam(0) is back at position 0 and rate-limit guard cleared!
+    assert !relay.is_rate_limit_guard_active(25_000)
+    assert relay.healthy_region_count(25_000) == 5
+    let ord_rec_all = relay.select_attempt_order(25_000)
+    assert ord_rec_all[0] == 0
+}
+
+// ---------------------------------------------------------------------------
+// 3. Live Multi-Region Loopback Failover (HTTP 429 & -32097 -> Secondary -> Cooldown Recovery)
+// ---------------------------------------------------------------------------
+
+test "live loopback JitoRelay fails over on HTTP 429 and -32097, pins healthy secondary, and recovers primary after cooldown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let srv_ams = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move srv_ams)
+        let port_ams = srv_ams.port
+
+        let srv_lon = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move srv_lon)
+        let port_lon = srv_lon.port
+
+        let srv_fra = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move srv_fra)
+        let port_fra = srv_fra.port
+
+        let cfg = JitoConfig {
+            regions: [
+                "http://127.0.0.1:$port_ams",
+                "http://127.0.0.1:$port_lon",
+                "http://127.0.0.1:$port_fra",
+            ],
+            uuid: .Some("auth-uuid-999"),
+            request_timeout_ms: 5_000,
+            write_timeout_ms: 1_800,
+            rate_limit_cooldown_ms: 5_000,
+            error_cooldown_ms: 2_000,
+        }
+        let relay = JitoRelay.new(cfg)?
+
+        let bid_fra = "1111111111111111111111111111111111111111111111111111111111111111"
+        let bid_ams = "2222222222222222222222222222222222222222222222222222222222222222"
+
+        let kp = make_kp(0x75u8)
+        let bh = codec.Key { bytes: [0x5au8; 32] }
+        let tx = build_signed_legacy_tx([kp], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let tx_b64 = codec.base64_encode(tx.view_of())
+
+        scope {
+            // Primary (AMS): 1st request returns HTTP 429; 2nd request (after cooldown recovery) returns 200 OK!
+            let t_ams = fork {
+                let ams_calls: u64 = 0
+                serve_until_stop(srv_ams, { _req =>
+                    ams_calls += 1
+                    if ams_calls == 1 {
+                        return http.HttpResponse {
+                            status: 429u16,
+                            headers: [("content-type", "application/json"), ("retry-after", "6")],
+                            body: b"{\"error\":\"rate limited\"}".to_vec(),
+                        }
+                    }
+                    http.HttpResponse.json(200u16, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"$bid_ams\"}"))
+                })
+            }
+            // Secondary (LON): returns JSON-RPC -32097 rate limit on HTTP 200!
+            let t_lon = fork {
+                serve_until_stop(srv_lon, { _req =>
+                    http.HttpResponse.json(
+                        200u16,
+                        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32097,\"message\":\"Network congested\"}}".to_vec(),
+                    )
+                })
+            }
+            // Tertiary (FRA): returns 200 OK with bid_fra!
+            let t_fra = fork {
+                serve_until_stop(srv_fra, { _req =>
+                    http.HttpResponse.json(200u16, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"$bid_fra\"}"))
+                })
+            }
+
+            // Call 1 at t=1_000: AMS(429, Retry-After 6s -> until 7_000) -> LON(-32097 -> until 6_000) -> FRA(200 OK)!
+            let r1 = try relay.send_bundle([tx_b64.clone()], .Some("base64"), .None, 1_000)
+            let cd0_at_1k = relay.region_cooldown_remaining_ms(0, 1_000)
+            let cd1_at_1k = relay.region_cooldown_remaining_ms(1, 1_000)
+            let cd2_at_1k = relay.region_cooldown_remaining_ms(2, 1_000)
+
+            // Call 2 at t=3_000 (while AMS & LON still cooling): pins DIRECTLY to healthy FRA in 1 attempt!
+            let r2 = try relay.send_bundle([tx_b64.clone()], .Some("base64"), .None, 3_000)
+
+            // Call 3 at t=7_500 (AMS cooldown expired!): automatically recovers to nearest primary AMS in 1 attempt!
+            let r3 = try relay.send_bundle([tx_b64], .Some("base64"), .None, 7_500)
+
+            stop_mock_server(port_ams)
+            stop_mock_server(port_lon)
+            stop_mock_server(port_fra)
+            let j_ams = t_ams.join()
+            let j_lon = t_lon.join()
+            let j_fra = t_fra.join()
+            let reqs_ams = j_ams?
+            let reqs_lon = j_lon?
+            let reqs_fra = j_fra?
+
+            let (got1, meta1) = r1?
+            assert got1 == bid_fra
+            assert meta1.attempts == 3
+            assert meta1.region_url == "http://127.0.0.1:$port_fra"
+            assert cd0_at_1k == 6_000 // honored Retry-After: 6!
+            assert cd1_at_1k == 5_000
+            assert cd2_at_1k == 0
+
+            let (got2, meta2) = r2?
+            assert got2 == bid_fra
+            assert meta2.attempts == 1
+            assert meta2.region_url == "http://127.0.0.1:$port_fra"
+
+            let (got3, meta3) = r3?
+            assert got3 == bid_ams
+            assert meta3.attempts == 1
+            assert meta3.region_url == "http://127.0.0.1:$port_ams"
+
+            // Check relay telemetry counters
+            let st = relay.status(7_500)
+            assert st.auth_configured
+            assert st.healthy_regions == 3
+            assert st.regions[0].rate_limits == 1 && st.regions[0].requests_ok == 1
+            assert st.regions[1].rate_limits == 1
+            assert st.regions[2].requests_ok == 2
+
+            assert reqs_ams.len() == 2
+            assert reqs_lon.len() == 1
+            assert reqs_fra.len() == 2
+            // Every single attempt sent `x-jito-auth: auth-uuid-999`!
+            assert reqs_ams[0].jito_auth == .Some("auth-uuid-999")
+            assert reqs_lon[0].jito_auth == .Some("auth-uuid-999")
+            assert reqs_fra[0].jito_auth == .Some("auth-uuid-999")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. All Jito RPC Handlers, TipFloorOracle, BundleTracker Local Synthesis,
+//    and REST + `/api/v1/{bundles,transactions}` Endpoints
+// ---------------------------------------------------------------------------
+
+test "Jito RPC handlers (getTipAccounts, getTipFloor, sendBundle, getBundleStatuses, getInflightBundleStatuses) and REST/api-v1 doors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let jito_srv = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move jito_srv)
+        let jito_port = jito_srv.port
+
+        let kp = make_kp(0x81u8)
+        let bh = codec.Key { bytes: [0x3du8; 32] }
+        let tx = build_signed_legacy_tx([kp], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let parsed = codec.parse_transaction(tx.view_of())?
+        let sig_b58 = codec.sig_to_base58(parsed.signatures[0])
+        let tx_b64 = codec.base64_encode(tx.view_of())
+
+        let bid1 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        let bid2 = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+        let cfg = SendConfig {
+            node_url: "",
+            send_key: "rest-secret-42",
+            jito_uuid: "uuid-rest",
+            svm_bin: "",
+        }
+        let jcfg = JitoConfig.with_regions(["http://127.0.0.1:$jito_port"], .Some("uuid-rest"))
+        let engine = SendEngine.new(cfg, JitoRelay.new(jcfg)?)
+
+        // Feed TipFloorOracle with sample tips and check getTipFloor percentiles!
+        engine.tip_oracle.record_slot_tips(400_000_001, [10_000, 20_000, 50_000, 100_000, 1_000_000])
+        let tip_floor = engine.dispatch(
+            "getTipFloor",
+            codec.JsonValue.Array([]),
+            dummy_store(),
+            tap.ExactState.new(400_000_001, 400_000_000),
+            100u64,
+        )?
+        assert json_u64_field(tip_floor.result, "slot") == .Some(400_000_001u64)
+        assert json_u64_field(tip_floor.result, "samples") == .Some(5u64)
+        assert json_u64_field(tip_floor.result, "p50_lamports") == .Some(50_000u64)
+        assert json_u64_field(tip_floor.result, "p99_lamports") == .Some(100_000u64) || json_u64_field(tip_floor.result, "p99_lamports") == .Some(1_000_000u64)
+
+        // getTipAccounts returns all 8 official mainnet accounts
+        let tips_out = engine.dispatch(
+            "getTipAccounts",
+            codec.JsonValue.Array([]),
+            dummy_store(),
+            tap.ExactState.new(400_000_001, 400_000_000),
+            100u64,
+        )?
+        assert json_array_len(tips_out.result) == .Some(8u64)
+        assert (json_arr_get(tips_out.result, 0) ?? codec.JsonValue.Null).as_str() == .Some(JITO_TIP_ACCOUNTS[0])
+
+        // > 5 bundle IDs on getBundleStatuses -> -32602; invalid non-hex ID -> -32602
+        let six_ids = codec.JsonValue.Array([
+            codec.JsonValue.Str(bid1.clone()), codec.JsonValue.Str(bid1.clone()), codec.JsonValue.Str(bid1.clone()),
+            codec.JsonValue.Str(bid1.clone()), codec.JsonValue.Str(bid1.clone()), codec.JsonValue.Str(bid1.clone()),
+        ])
+        assert (try engine.dispatch("getBundleStatuses", codec.JsonValue.Array([move six_ids]), dummy_store(), tap.ExactState.new(1, 1), 100u64)) is .Err(SendError { code: -32602, .. })
+        assert (try engine.dispatch("getInflightBundleStatuses", codec.JsonValue.Array([codec.JsonValue.Array([codec.JsonValue.Str("not-hex")])]), dummy_store(), tap.ExactState.new(1, 1), 100u64)) is .Err(SendError { code: -32602, .. })
+
+        // Record local landed tx so `getBundleStatuses` synthesizes status when upstream Jito omits tracked `bid1`!
+        let local = LocalChainView.empty()
+        local.tip_slot = 400_000_010
+        local.record_landed_tx(parsed.signatures[0], 400_000_009, .None, true)
+        engine.local_chain = .Some(move local)
+
+        scope {
+            let t_jito = fork {
+                serve_until_stop(jito_srv, { req =>
+                    let body = try codec.json_parse(req.body.view_of())
+                    let method = match body {
+                        .Ok(v) => json_str_field(v, "method") ?? "",
+                        .Err(_) => "",
+                    }
+                    if method == "sendBundle" {
+                        return http.HttpResponse.json(200u16, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"$bid1\"}"))
+                    }
+                    if method == "getBundleStatuses" {
+                        // Upstream omits bid1 -> engine must synthesize from BundleTracker + local history!
+                        return http.HttpResponse.json(200u16, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"context\":{\"slot\":400000005},\"value\":[]}}".to_vec())
+                    }
+                    if method == "getInflightBundleStatuses" {
+                        return http.HttpResponse.json(200u16, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"context\":{\"slot\":400000010},\"value\":[{\"bundle_id\":\"$bid2\",\"status\":\"Landed\",\"landed_slot\":400000010}]}}"))
+                    }
+                    if method == "sendTransaction" {
+                        let resp = http.HttpResponse.json(200u16, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"$sig_b58\"}"))
+                        if http.query_param(req.query, "bundleOnly") == .Some("true") {
+                            http.header_set(mut resp.headers, JITO_BUNDLE_ID_HEADER, bid2)
+                        }
+                        return resp
+                    }
+                    http.HttpResponse.json(404u16, b"{}".to_vec())
+                })
+            }
+
+            // 1) RPC `sendBundle` tracks bid1 -> [sig_b58]
+            let sb_res = try engine.dispatch(
+                "sendBundle",
+                codec.JsonValue.Array([
+                    codec.JsonValue.Array([codec.JsonValue.Str(tx_b64.clone())]),
+                    codec.JsonValue.Object([("encoding", codec.JsonValue.Str("base64"))]),
+                ]),
+                dummy_store(),
+                tap.ExactState.new(400_000_010, 400_000_000),
+                1_000u64,
+            )
+
+            // 2) RPC `getBundleStatuses` synthesizes landed status for tracked `bid1` from local history!
+            let gbs_res = try engine.dispatch(
+                "getBundleStatuses",
+                codec.JsonValue.Array([codec.JsonValue.Array([codec.JsonValue.Str(bid1.clone())])]),
+                dummy_store(),
+                tap.ExactState.new(400_000_010, 400_000_000),
+                1_100u64,
+            )
+
+            // 3) RPC `getInflightBundleStatuses` returns Landed status
+            let infl_res = try engine.dispatch(
+                "getInflightBundleStatuses",
+                codec.JsonValue.Array([codec.JsonValue.Array([codec.JsonValue.Str(bid2.clone())])]),
+                dummy_store(),
+                tap.ExactState.new(400_000_010, 400_000_000),
+                1_200u64,
+            )
+
+            // 4) REST `GET /state/jito/tips` requires NO X-Send-Key -> 200 with 8 tipAccounts
+            let r_tips = handle_jito_http_request(
+                http.HttpRequest { method: "GET", path: "/state/jito/tips", query: "", headers: [], body: [], keep_alive: false, peer_ip: "127.0.0.1" },
+                mut engine.relay,
+                "rest-secret-42",
+                1_300u64,
+            )
+
+            // 5) REST `POST /state/jito/bundles` with missing/wrong X-Send-Key -> 403 Forbidden
+            let r_403 = handle_jito_http_request(
+                http.HttpRequest {
+                    method: "POST",
+                    path: "/state/jito/bundles",
+                    query: "",
+                    headers: [("x-send-key", "wrong-key")],
+                    body: std.bytes.of_str("{\"transactions\":[\"$tx_b64\"],\"encoding\":\"base64\"}"),
+                    keep_alive: false,
+                    peer_ip: "127.0.0.1",
+                },
+                mut engine.relay,
+                "rest-secret-42",
+                1_400u64,
+            )
+
+            // 6) REST `POST /state/jito/transactions` (bundleOnly: true) with valid X-Send-Key -> 200 ok: true + bundleId
+            let r_tx = handle_jito_http_request(
+                http.HttpRequest {
+                    method: "POST",
+                    path: "/state/jito/transactions",
+                    query: "",
+                    headers: [("x-send-key", "rest-secret-42")],
+                    body: std.bytes.of_str("{\"transaction\":\"$tx_b64\",\"encoding\":\"base64\",\"bundleOnly\":true}"),
+                    keep_alive: false,
+                    peer_ip: "127.0.0.1",
+                },
+                mut engine.relay,
+                "rest-secret-42",
+                1_500u64,
+            )
+
+            // 7) `/api/v1/transactions?bundleOnly=true` forwards `x-bundle-id` header
+            let r_v1_tx = handle_jito_http_request(
+                http.HttpRequest {
+                    method: "POST",
+                    path: "/api/v1/transactions",
+                    query: "bundleOnly=true",
+                    headers: [("x-send-key", "rest-secret-42")],
+                    body: std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"sendTransaction\",\"params\":[\"$tx_b64\",{\"encoding\":\"base64\"}]}"),
+                    keep_alive: false,
+                    peer_ip: "127.0.0.1",
+                },
+                mut engine.relay,
+                "rest-secret-42",
+                1_600u64,
+            )
+
+            // 8) `/api/v1/bundles` JSON-RPC `sendBundle` & `getTipAccounts`
+            let r_v1_b = handle_jito_http_request(
+                http.HttpRequest {
+                    method: "POST",
+                    path: "/api/v1/bundles",
+                    query: "",
+                    headers: [("x-send-key", "rest-secret-42")],
+                    body: std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"sendBundle\",\"params\":[[\"$tx_b64\"],{\"encoding\":\"base64\"}]}"),
+                    keep_alive: false,
+                    peer_ip: "127.0.0.1",
+                },
+                mut engine.relay,
+                "rest-secret-42",
+                1_700u64,
+            )
+
+            stop_mock_server(jito_port)
+            let reqs = t_jito.join()?
+            assert reqs.len() == 6
+
+            let sb_out = sb_res?
+            assert sb_out.result.as_str() == .Some(bid1.clone())
+
+            let gbs_out = gbs_res?
+            let gbs_vals = json_obj_get(gbs_out.result, "value") ?? codec.JsonValue.Null
+            assert json_array_len(gbs_vals) == .Some(1u64)
+            let st0 = json_arr_get(gbs_vals, 0) ?? codec.JsonValue.Null
+            assert json_str_field(st0, "bundle_id") == .Some(bid1.clone())
+            assert json_u64_field(st0, "slot") == .Some(400_000_009u64)
+            assert json_str_field(st0, "confirmation_status") == .Some("confirmed")
+
+            let infl_out = infl_res?
+            let infl_vals = json_obj_get(infl_out.result, "value") ?? codec.JsonValue.Null
+            let in0 = json_arr_get(infl_vals, 0) ?? codec.JsonValue.Null
+            assert json_str_field(in0, "status") == .Some("Landed")
+
+            let .Some(resp_tips) = r_tips else { assert false; return }
+            assert resp_tips.status == 200u16
+            let tips_json = codec.json_parse(resp_tips.body.view_of())?
+            assert json_array_len(json_obj_get(tips_json, "tipAccounts") ?? codec.JsonValue.Null) == .Some(8u64)
+
+            let .Some(resp_403) = r_403 else { assert false; return }
+            assert resp_403.status == 403u16
+
+            let .Some(resp_tx) = r_tx else { assert false; return }
+            assert resp_tx.status == 200u16
+            let tx_json = codec.json_parse(resp_tx.body.view_of())?
+            assert json_bool_field(tx_json, "ok") == .Some(true)
+            assert json_str_field(tx_json, "signature") == .Some(sig_b58.clone())
+            assert json_str_field(tx_json, "bundleId") == .Some(bid2.clone())
+
+            let .Some(resp_v1_tx) = r_v1_tx else { assert false; return }
+            assert resp_v1_tx.status == 200u16
+            assert resp_v1_tx.header(JITO_BUNDLE_ID_HEADER) == .Some(bid2.clone())
+
+            let .Some(resp_v1_b) = r_v1_b else { assert false; return }
+            assert resp_v1_b.status == 200u16
+            let v1_b_json = codec.json_parse(resp_v1_b.body.view_of())?
+            assert json_str_field(v1_b_json, "result") == .Some(bid1.clone())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Terminal RPC Error (-32602) Does NOT Fail Over; HTTP 503 Fails Over;
+//    REST `/state/jito/{bundles,statuses,inflight}` Complete Coverage
+// ---------------------------------------------------------------------------
+
+test "JitoRelay does not fail over on terminal -32602, fails over on HTTP 503, and serves REST statuses/inflight/bundles" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let srv1 = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move srv1)
+        let p1 = srv1.port
+
+        let srv2 = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move srv2)
+        let p2 = srv2.port
+
+        let cfg = JitoConfig {
+            regions: ["http://127.0.0.1:$p1", "http://127.0.0.1:$p2"],
+            uuid: .None,
+            request_timeout_ms: 5_000,
+            write_timeout_ms: 1_800,
+            rate_limit_cooldown_ms: 5_000,
+            error_cooldown_ms: 4_000,
+        }
+        let relay = JitoRelay.new(cfg)?
+
+        let bid = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        let kp = make_kp(0x88u8)
+        let bh = codec.Key { bytes: [0x4eu8; 32] }
+        let tx = build_signed_legacy_tx([kp], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let tx_b64 = codec.base64_encode(tx.view_of())
+
+        scope {
+            let t1 = fork {
+                let n: u64 = 0
+                serve_until_stop(srv1, { _req =>
+                    n += 1
+                    if n == 1 {
+                        // Terminal client error -32602: must NOT fail over to srv2 or cool down srv1!
+                        return http.HttpResponse.json(200u16, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"bad bundle\"}}".to_vec())
+                    }
+                    // Subsequent calls return HTTP 503 -> cools down srv1 and fails over to srv2!
+                    http.HttpResponse.json(503u16, b"{\"error\":\"unavailable\"}".to_vec())
+                })
+            }
+            let t2 = fork {
+                serve_until_stop(srv2, { req =>
+                    let parsed = try codec.json_parse(req.body.view_of())
+                    let method = match parsed {
+                        .Ok(v) => json_str_field(v, "method") ?? "",
+                        .Err(_) => "",
+                    }
+                    if method == "sendBundle" {
+                        return http.HttpResponse.json(200u16, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"$bid\"}"))
+                    }
+                    if method == "getBundleStatuses" {
+                        return http.HttpResponse.json(200u16, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"context\":{\"slot\":99},\"value\":[{\"bundle_id\":\"$bid\",\"transactions\":[],\"slot\":99,\"confirmation_status\":\"finalized\",\"err\":{\"Ok\":null}}]}}"))
+                    }
+                    if method == "getInflightBundleStatuses" {
+                        return http.HttpResponse.json(200u16, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"context\":{\"slot\":99},\"value\":[{\"bundle_id\":\"$bid\",\"status\":\"Pending\",\"landed_slot\":null}]}}"))
+                    }
+                    http.HttpResponse.json(404u16, b"{}".to_vec())
+                })
+            }
+
+            // 1) Terminal -32602 stops immediately at srv1 and keeps srv1 healthy!
+            let r_term = try relay.send_bundle([tx_b64.clone()], .Some("base64"), .None, 1_000)
+            let cd1_after_term = relay.region_cooldown_remaining_ms(0, 1_000)
+
+            // 2) REST POST `/state/jito/bundles`: srv1 returns 503 -> cools down 4_000ms and fails over to srv2!
+            let r_bundles = handle_jito_http_request(
+                http.HttpRequest {
+                    method: "POST",
+                    path: "/state/jito/bundles",
+                    query: "",
+                    headers: [("x-send-key", "k1")],
+                    body: std.bytes.of_str("{\"transactions\":[\"$tx_b64\"],\"encoding\":\"base64\"}"),
+                    keep_alive: false,
+                    peer_ip: "127.0.0.1",
+                },
+                mut relay,
+                "k1",
+                2_000,
+            )
+            let cd1_after_503 = relay.region_cooldown_remaining_ms(0, 2_000)
+
+            // 3) REST POST `/state/jito/statuses` & `/state/jito/inflight` hit healthy srv2 directly!
+            let r_statuses = handle_jito_http_request(
+                http.HttpRequest {
+                    method: "POST",
+                    path: "/state/jito/statuses",
+                    query: "",
+                    headers: [("x-send-key", "k1")],
+                    body: std.bytes.of_str("{\"bundleIds\":[\"$bid\"]}"),
+                    keep_alive: false,
+                    peer_ip: "127.0.0.1",
+                },
+                mut relay,
+                "k1",
+                2_500,
+            )
+            let r_inflight = handle_jito_http_request(
+                http.HttpRequest {
+                    method: "POST",
+                    path: "/state/jito/inflight",
+                    query: "",
+                    headers: [("x-send-key", "k1")],
+                    body: std.bytes.of_str("{\"bundleIds\":[\"$bid\"]}"),
+                    keep_alive: false,
+                    peer_ip: "127.0.0.1",
+                },
+                mut relay,
+                "k1",
+                2_600,
+            )
+
+            // 4) Unrelated path returns `.None`
+            let r_other = handle_jito_http_request(
+                http.HttpRequest { method: "GET", path: "/state/health", query: "", headers: [], body: [], keep_alive: false, peer_ip: "127.0.0.1" },
+                mut relay,
+                "k1",
+                2_700,
+            )
+
+            stop_mock_server(p1)
+            stop_mock_server(p2)
+            let j1 = t1.join()
+            let j2 = t2.join()
+            let reqs1 = j1?
+            let reqs2 = j2?
+
+            assert r_term is .Err(SendError { code: -32602, .. })
+            assert cd1_after_term == 0
+            assert cd1_after_503 == 4_000
+
+            let .Some(rb) = r_bundles else { assert false; return }
+            assert rb.status == 200u16
+            let rb_j = codec.json_parse(rb.body.view_of())?
+            assert json_bool_field(rb_j, "ok") == .Some(true)
+            assert json_str_field(rb_j, "bundleId") == .Some(bid.clone())
+
+            let .Some(rs) = r_statuses else { assert false; return }
+            assert rs.status == 200u16
+            let rs_j = codec.json_parse(rs.body.view_of())?
+            assert json_bool_field(rs_j, "ok") == .Some(true)
+
+            let .Some(ri) = r_inflight else { assert false; return }
+            assert ri.status == 200u16
+            let ri_j = codec.json_parse(ri.body.view_of())?
+            assert json_bool_field(ri_j, "ok") == .Some(true)
+
+            assert r_other is .None
+            assert reqs1.len() == 2
+            assert reqs2.len() == 3
+            assert reqs1[0].jito_auth is .None
+        }
+    }
+}

@@ -1,0 +1,2402 @@
+/// Engine-backed account reads for accounts written by a block strictly after `exact_slot` (`X`).
+/// Ported from `state/src/rpc/now.rs`, `state/src/rpc.rs`.
+///
+/// Key invariants:
+/// - Only asks the engine (`POST <NODE_URL>/market/rpc/accounts`) for accounts written by a
+///   transaction strictly after `X`, never runtime-written accounts (5 every-slot sysvars,
+///   vote/identity/collector, epoch-start owners across epoch start, or `INCINERATOR_ID`).
+/// - Never trusts accounts the engine is not sure of (`known && sure && !stale && !truncated`).
+/// - Never asks or trusts the engine while `is_engine_wrong == true`, even for
+///   previously cached answers.
+/// - Every account in a multi-key answer is consistent at one single slot.
+/// - With `finalized`, only returns engine answers at or below `finalized_slot`.
+/// - Never asks the engine when a proof receipt is requested (`bloodProof: true` / `AskEngine.Never`).
+/// - Bounded coalescing cache: `WAIT=400ms`, `LOOK=4ms`, `REST=4ms`, `AGAIN=1s`,
+///   `MOST_ACCOUNTS=50_000`, `MOST_BYTES=128 MiB`, pruned on `exact_slot` advance.
+namespace rpc_accounts
+
+/// So long an answer waits for the engine, and for a block the engine already has.
+pub const NOW_WAIT_MS: u64 = 400
+pub const NOW_WAIT_NS: u64 = 400_000_000
+/// Max poll / channel receive slice (50 ms) so drainer threads observe `stop_flag` promptly.
+pub const NOW_STOP_SLICE_NS: u64 = 50_000_000
+
+/// So often it looks whether a block the engine already has arrived locally.
+pub const NOW_LOOK_MS: u64 = 4
+/// So long the engine is left alone between two questions so concurrent arrivals coalesce.
+pub const NOW_REST_MS: u64 = 4
+/// So long nobody asks again for an unsure account or after the engine fails to answer.
+pub const NOW_AGAIN_MS: u64 = 1_000
+pub const NOW_AGAIN_NS: u64 = 1_000_000_000
+/// Cache caps: if more than either limit is kept, the cache resets cleanly.
+pub const NOW_MOST_ACCOUNTS: u64 = 50_000
+pub const NOW_MOST_BYTES: u64 = 134_217_728 // 128 MiB
+pub const NOW_MAX_ACCOUNTS_BATCH: u64 = MAX_ACCOUNTS_BATCH
+
+/// What an account answer may take from the engine.
+@derive(Copy, Eq)
+pub enum AskEngine {
+    /// Never ask the engine (e.g. when attaching a snapshot-signed proof receipt).
+    Never
+    /// Ask for accounts written by a block strictly after `X`.
+    ForNewer
+    /// Same as `ForNewer`, plus verified-bank-hash fallback when DB does not know the account at all
+    /// (safe only for numeric methods that do not expose `rentEpoch`).
+    ForNumbers
+}
+
+/// One parsed account entry from the engine (`account == .None` means closed / absent).
+pub struct EngineAccount {
+    pub slot: u64
+    pub account: Option<codec.StoredAccount>
+}
+
+/// Accounts resolved at one single slot, tagged with their source (`"blood-state"` or `"blood-svm"`).
+pub struct NowAccounts {
+    pub slot: u64
+    pub rows: Vec<Option<codec.StoredAccount>>
+    pub source: str
+}
+
+/// Extended accounts RPC response carrying the data source (`"blood-state"` or `"blood-svm"`).
+pub struct AccountsNowRpcResponse {
+    pub response: AccountsRpcResponse
+    pub source: str
+}
+
+/// Returns true iff a Tier-2 proof receipt may sign this response (only snapshot/layer state).
+pub fn can_attach_proof_receipt(source: str) -> bool {
+    source == "blood-state"
+}
+
+/// Snapshot of one account's local DB + `ExactState` status for one iteration of `EngineNowClient`.
+pub struct NowReadAccount {
+    pub row: Option<codec.StoredAccount>
+    pub exact: bool
+    pub known: bool
+    pub touched: bool
+    pub written: Option<u64>
+}
+
+/// Consistent local read batch of `keys` at one moment.
+pub struct NowReadBatch {
+    pub exact_slot: u64
+    pub contiguous_slot: u64
+    pub tip_slot: u64
+    pub accounts: Vec<NowReadAccount>
+}
+
+// ============================================================================
+// Engine Wire Parsing (`sure_account_of_engine`, `accounts_of_engine`)
+// ============================================================================
+
+priv fn now_json_u64_any(obj: codec.JsonValue, names: [str]) -> Option<u64> {
+    for name in names {
+        if obj.get_field_view(name) is .Some(v) {
+            if v.as_u64() is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+priv fn now_json_bool(obj: codec.JsonValue, name: str) -> Option<bool> {
+    if obj.get_field_view(name) is .Some(v) {
+        return v.as_bool()
+    }
+    .None
+}
+
+/// Returns true iff the batch JSON explicitly reports `bankHashVerified: true`.
+pub fn svm_bank_hash_verified(raw: codec.JsonValue) -> bool {
+    if !(raw is .Object(_)) {
+        return false
+    }
+    if now_json_bool(raw, "bankHashVerified") is .Some(b) {
+        return b
+    }
+    if now_json_bool(raw, "bank_hash_verified") is .Some(b) {
+        return b
+    }
+    false
+}
+
+/// Returns true iff `item` (falling back to `batch_verified`) has a verified bank hash.
+pub fn svm_item_bank_hash_verified(item: codec.JsonValue, batch_verified: bool) -> bool {
+    if !(item is .Object(_)) {
+        return false
+    }
+    if now_json_bool(item, "bankHashVerified") is .Some(b) {
+        return b
+    }
+    if now_json_bool(item, "bank_hash_verified") is .Some(b) {
+        return b
+    }
+    batch_verified
+}
+
+/// Parses one account entry that the engine is sure of (`known && sure && !stale && !truncated`).
+/// Mirrors `state/src/rpc.rs::sure_account_of_engine`.
+pub fn sure_account_of_engine(raw: codec.JsonValue, fallback_slot: u64) -> Option<EngineAccount> {
+    if !(raw is .Object(_)) {
+        return .None
+    }
+    let .Some(known) = now_json_bool(raw, "known") else { return .None }
+    let .Some(sure) = now_json_bool(raw, "sure") else { return .None }
+    let stale = now_json_bool(raw, "stale") ?? false
+    if !known || !sure || stale {
+        return .None
+    }
+    if now_json_bool(raw, "truncated") == .Some(true) {
+        return .None
+    }
+    let base_slot = now_json_u64_any(raw, ["slot"]) ?? fallback_slot
+    let changed_slot = now_json_u64_any(raw, ["changedSlot", "changed_slot"]) ?? 0u64
+    let slot = std.num.max(base_slot, changed_slot)
+
+    let .Some(acct_val) = raw.get_field_view("account") else {
+        return .Some(EngineAccount { slot, account: .None })
+    }
+    if acct_val.is_null() {
+        return .Some(EngineAccount { slot, account: .None })
+    }
+    if !(acct_val is .Object(_)) {
+        return .None
+    }
+    if now_json_bool(acct_val, "truncated") == .Some(true) {
+        return .None
+    }
+    let .Some(lamports) = now_json_u64_any(acct_val, ["lamports"]) else { return .None }
+    let .Some(owner_val) = acct_val.get_field_view("owner") else { return .None }
+    let .Some(owner_str) = owner_val.as_str() else { return .None }
+    let owner = try {
+        codec.key_from_base58(owner_str)?
+    } catch {
+        _ => return .None,
+    }
+    let executable = now_json_bool(acct_val, "executable") ?? false
+
+    let data: Vec<u8> = match acct_val.get_field_view("dataBase64") {
+        .Some(dv) => {
+            if dv.is_null() {
+                return .None
+            }
+            if dv.as_str() is .Some(b64) {
+                if b64.is_empty() {
+                    []
+                } else {
+                    try {
+                        codec.base64_decode(b64)?
+                    } catch {
+                        _ => return .None,
+                    }
+                }
+            } else {
+                []
+            }
+        },
+        .None => [],
+    }
+
+    .Some(EngineAccount {
+        slot,
+        account: .Some(codec.StoredAccount {
+            lamports,
+            owner,
+            executable,
+            rent_epoch: 0u64,
+            data: move data,
+        }),
+    })
+}
+
+/// Parses a verified bank-hash batch response of `count` accounts.
+/// Without `bankHashVerified: true`, every item returns `.None`.
+pub fn accounts_of_engine(raw: codec.JsonValue, count: u64) -> Option<Vec<Option<EngineAccount>>> {
+    let verified = svm_bank_hash_verified(raw)
+    let slot = now_json_u64_any(raw, ["slot"]) ?? 0u64
+    let .Some(items_val) = raw.get_field_view("accounts") else { return .None }
+    let .Array(items) = items_val else { return .None }
+    if items.len() != count {
+        return .None
+    }
+    let out: Vec<Option<EngineAccount>> = Vec.with_capacity(count)
+    for item in items {
+        if svm_item_bank_hash_verified(item, verified) {
+            out.push(sure_account_of_engine(item, slot))
+        } else {
+            out.push(.None)
+        }
+    }
+    .Some(move out)
+}
+
+/// Parses the accounts of an engine response that it is sure of, along with whether the
+/// engine's bank hash was verified (`(accounts, is_checked)`).
+/// Mirrors `state/src/rpc.rs::sure_accounts_of_engine`.
+pub fn sure_accounts_of_engine(
+    raw: codec.JsonValue,
+    count: u64,
+) -> Option<(Vec<Option<EngineAccount>>, bool)> {
+    if svm_bank_hash_verified(raw) {
+        let .Some(checked) = accounts_of_engine(raw, count) else { return .None }
+        return .Some((move checked, true))
+    }
+    let .Some(slot) = now_json_u64_any(raw, ["slot"]) else { return .None }
+    let .Some(items_val) = raw.get_field_view("accounts") else { return .None }
+    let .Array(items) = items_val else { return .None }
+    if items.len() != count {
+        return .None
+    }
+    let out: Vec<Option<EngineAccount>> = Vec.with_capacity(count)
+    for item in items {
+        out.push(sure_account_of_engine(item, slot))
+    }
+    .Some((move out, false))
+}
+
+// ============================================================================
+// Deadline-Bounded HTTP/1.1 Engine Query (`POST <NODE_URL>/market/rpc/accounts`)
+// ============================================================================
+
+priv fn bytes_slice_to_str(raw: [u8], start: u64, end: u64) -> str {
+    if start >= end || start >= raw.len() {
+        return ""
+    }
+    let hi = std.num.min(end, raw.len())
+    std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(raw[start..hi].to_vec())) ?? ""
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let b: [u8] = s
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    bytes_slice_to_str(b, 0u64, end)
+}
+
+/// Parses `http://host:port[/prefix]` into `(host, port, prefix_without_trailing_slash)`.
+pub fn parse_engine_url(raw_url: str) -> Option<(str, u16, str)> {
+    let trimmed = raw_url.trim()
+    let raw: [u8] = trimmed
+    if raw.len() <= 7u64 || !raw[0..7].eq(b"http://") {
+        return .None
+    }
+    let rest = raw[7..raw.len()]
+    let slash_idx = std.bytes.find_byte(rest, 0u64, rest.len(), '/')
+    let authority = rest[0..slash_idx]
+    let prefix = if slash_idx < rest.len() {
+        trim_trailing_slashes(bytes_slice_to_str(rest, slash_idx, rest.len()))
+    } else {
+        ""
+    }
+    if authority.is_empty() {
+        return .None
+    }
+    let colon_idx: Option<u64> = .None
+    for i in 0u64..authority.len() {
+        if authority[i] == ':' {
+            colon_idx = .Some(i)
+        }
+    }
+    let (host, port): (str, u16) = match colon_idx {
+        .Some(ci) => {
+            let h = bytes_slice_to_str(authority, 0u64, ci)
+            let p_bytes = authority[(ci + 1u64)..authority.len()]
+            if h.is_empty() || p_bytes.is_empty() {
+                return .None
+            }
+            let p_acc: u64 = 0u64
+            for c in p_bytes {
+                if c < '0' || c > '9' {
+                    return .None
+                }
+                p_acc = p_acc * 10u64 + (c - '0').to_u64()
+                if p_acc > 65_535u64 {
+                    return .None
+                }
+            }
+            if p_acc == 0u64 {
+                return .None
+            }
+            (move h, p_acc.to_u16())
+        },
+        .None => (bytes_slice_to_str(authority, 0u64, authority.len()), 80u16),
+    }
+    .Some((move host, port, move prefix))
+}
+
+priv fn resolve_engine_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    if host == "localhost" {
+        return .Some(std.sys.SocketAddr.localhost(port))
+    }
+    try {
+        .Some(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn atomic_flag_is_set(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    let v = flag.with { a => a.load(std.sync.Ordering.Acquire) }
+    v != 0u64
+}
+
+priv fn wait_fd_ready_slice(
+    mut poller: std.sys.Poller,
+    fd: std.os.Fd,
+    interest: std.sys.Interest,
+    timeout_ns: u64,
+    registered: bool,
+) -> (bool, bool) needs { std.sys.Poll } {
+    let is_reg = registered
+    if !is_reg {
+        let reg_res = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, interest)
+        if reg_res.is_err() {
+            return (false, false)
+        }
+        is_reg = true
+    } else {
+        let mod_res = try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, interest)
+        if mod_res.is_err() {
+            return (false, is_reg)
+        }
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    match (try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))) {
+        .Ok(_) => (true, is_reg),
+        .Err(_) => (false, is_reg),
+    }
+}
+
+priv fn post_engine_accounts_inner(
+    node_url: str,
+    send_key: str,
+    keys: [codec.Key],
+    timeout_ns: u64,
+    max_body: u64,
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Option<codec.JsonValue> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if keys.is_empty() || atomic_flag_is_set(stop_flag) {
+        return .None
+    }
+    let .Some((host, port, prefix)) = parse_engine_url(node_url) else {
+        return .None
+    }
+    let .Some(addr) = resolve_engine_addr(host, port) else {
+        return .None
+    }
+
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
+    let conn_ts = std.os.Timespec {
+        sec: (timeout_ns / 1_000_000_000u64).to_i64(),
+        nsec: (timeout_ns % 1_000_000_000u64).to_i64(),
+    }
+    let .Ok(fd) = try std.sys.Net.connect(addr, .Some(conn_ts)) else {
+        return .None
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    if atomic_flag_is_set(stop_flag) {
+        return .None
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        return .None
+    }
+
+    let body = std.bytes.Bytes.with_capacity(keys.len() * 45)
+    for i in 0u64..keys.len() {
+        if i > 0u64 {
+            body.push_byte('\n')
+        }
+        body.push_str(codec.key_to_base58(keys[i]))
+    }
+
+    let path = "${prefix}/market/rpc/accounts"
+    let headers: Vec<(str, str)> = [("Content-Type", "text/plain; charset=utf-8")]
+    if !send_key.is_empty() {
+        headers.push(("x-send-key", send_key.clone()))
+    }
+    let wire_vec = http.encode_http_request("POST", host, port, path, headers, body.view_of(), false)
+    let tx = std.bytes.Bytes.from_vec(move wire_vec)
+
+    let .Ok(poller) = try std.sys.Poll.open() else {
+        return .None
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let registered = false
+
+    // 1. Write full request within deadline.
+    let sent: u64 = 0u64
+    while sent < tx.len() {
+        if atomic_flag_is_set(stop_flag) {
+            return .None
+        }
+        match (try http.nb_write_from(fd, tx, sent)) {
+            .Ok(.Bytes(n)) => sent += n,
+            .Ok(.WouldBlock) => {
+                let now_ns = std.sys.Clock.now()
+                if now_ns >= deadline_ns {
+                    return .None
+                }
+                let slice = std.num.min(deadline_ns - now_ns, NOW_STOP_SLICE_NS)
+                let (ok_poll, reg2) = wait_fd_ready_slice(
+                    mut poller,
+                    fd,
+                    std.sys.Interest.of(std.sys.InterestFlag.Writable),
+                    slice,
+                    registered,
+                )
+                registered = reg2
+                if !ok_poll {
+                    return .None
+                }
+            },
+            .Err(_) => return .None,
+        }
+    }
+
+    // 2. Read complete HTTP response within deadline, strictly capping `inbox.len()` against
+    //    `max_body + http.MAX_HEADER_BYTES` so close-delimited responses cannot grow unboundedly.
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let max_buf: u64 = if max_body > std.u64.MAX - http.MAX_HEADER_BYTES {
+        std.u64.MAX
+    } else {
+        max_body + http.MAX_HEADER_BYTES
+    }
+    let resp_opt: Option<http.HttpResponse> = .None
+    loop {
+        if atomic_flag_is_set(stop_flag) {
+            return .None
+        }
+        if !inbox.is_empty() {
+            match (try http.parse_http_response(inbox.view_of(), max_body)) {
+                .Ok(.Some((resp, _))) => {
+                    resp_opt = .Some(move resp)
+                    break
+                },
+                .Ok(.None) => {},
+                .Err(_) => return .None,
+            }
+        }
+        if inbox.len() > max_buf {
+            return .None
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return .None
+        }
+        let rem_cap: u64 = if max_buf == std.u64.MAX {
+            16_384u64
+        } else {
+            (max_buf - inbox.len()).saturating_add(1u64)
+        }
+        let want = std.num.min(16_384u64, rem_cap)
+        match (try http.nb_read_into(fd, mut inbox, want)) {
+            .Ok(.Bytes(_)) => {
+                if inbox.len() > max_buf {
+                    return .None
+                }
+            },
+            .Ok(.Eof) => {
+                if inbox.is_empty() {
+                    return .None
+                }
+                match (try http.parse_http_response_eof(inbox.view_of(), max_body)) {
+                    .Ok(resp) => {
+                        resp_opt = .Some(move resp)
+                        break
+                    },
+                    .Err(_) => return .None,
+                }
+            },
+            .Ok(.WouldBlock) => {
+                let now_ns = std.sys.Clock.now()
+                if now_ns >= deadline_ns {
+                    return .None
+                }
+                let slice = std.num.min(deadline_ns - now_ns, NOW_STOP_SLICE_NS)
+                let (ok_poll, reg2) = wait_fd_ready_slice(
+                    mut poller,
+                    fd,
+                    std.sys.Interest.of(std.sys.InterestFlag.Readable),
+                    slice,
+                    registered,
+                )
+                registered = reg2
+                if !ok_poll {
+                    return .None
+                }
+            },
+            .Err(_) => return .None,
+        }
+    }
+
+    let .Some(resp) = resp_opt else {
+        return .None
+    }
+    if resp.status != 200u16 {
+        return .None
+    }
+    match (try codec.json_parse(resp.body.view_of())) {
+        .Ok(val) => .Some(move val),
+        .Err(_) => .None,
+    }
+}
+
+/// Posts newline-separated Base58 `keys` to `POST <node_url>/market/rpc/accounts` strictly
+/// within `timeout_ns` and explicit `max_body` response cap (plus `http.MAX_HEADER_BYTES`).
+/// Returns the parsed JSON response on `200 OK` or `.None` on timeout/overflow/error.
+pub fn post_engine_accounts_within_ns_with_max_body(
+    node_url: str,
+    send_key: str,
+    keys: [codec.Key],
+    timeout_ns: u64,
+    max_body: u64,
+) -> Option<codec.JsonValue> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let no_stop = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    post_engine_accounts_inner(node_url, send_key, keys, timeout_ns, max_body, no_stop)
+}
+
+/// Posts newline-separated Base58 `keys` to `POST <node_url>/market/rpc/accounts` strictly
+/// within `timeout_ns`, returning the parsed JSON response on `200 OK` or `.None` on timeout/error.
+/// Never logs `send_key`.
+pub fn post_engine_accounts_within_ns(
+    node_url: str,
+    send_key: str,
+    keys: [codec.Key],
+    timeout_ns: u64,
+) -> Option<codec.JsonValue> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    post_engine_accounts_within_ns_with_max_body(
+        node_url,
+        send_key,
+        keys,
+        timeout_ns,
+        http.DEFAULT_MAX_BODY_BYTES,
+    )
+}
+
+// ============================================================================
+// Bounded Coalescing Engine Cache (`EngineNowClient`)
+// ============================================================================
+
+priv struct Said {
+    /// Newest block the engine had executed when it answered.
+    slot: u64
+    /// `.None`: engine was not sure.
+    /// `.Some(.None)`: engine is sure the account is closed / 0 lamports.
+    /// `.Some(.Some(acct))`: engine is sure of the live account.
+    row: Option<Option<codec.StoredAccount>>
+    at_ns: u64
+}
+
+priv fn said_data_bytes(s: Said) -> u64 {
+    match s.row {
+        .Some(.Some(a)) => a.data.len(),
+        _ => 0u64,
+    }
+}
+
+priv fn clone_said(s: Said) -> Said {
+    let row_copy: Option<Option<codec.StoredAccount>> = match s.row {
+        .None => .None,
+        .Some(.None) => .Some(.None),
+        .Some(.Some(a)) => .Some(.Some(clone_stored_account(a))),
+    }
+    Said { slot: s.slot, row: move row_copy, at_ns: s.at_ns }
+}
+
+priv struct Kept {
+    said: Map<codec.Key, Said>
+    bytes: u64
+    exact_slot: u64
+    max_accounts: u64
+    max_bytes: u64
+}
+
+priv fn Kept.new() -> Kept {
+    Kept {
+        said: Map.new(),
+        bytes: 0u64,
+        exact_slot: 0u64,
+        max_accounts: NOW_MOST_ACCOUNTS,
+        max_bytes: NOW_MOST_BYTES,
+    }
+}
+
+priv fn Kept.keep(mut k: Kept, key: codec.Key, move said: Said) {
+    let sz = said_data_bytes(said)
+    if k.said.len() >= k.max_accounts || k.bytes >= k.max_bytes {
+        k.said.clear()
+        k.bytes = 0u64
+    }
+    if k.said.lookup(key) is .Some(before) {
+        k.bytes = k.bytes.saturating_sub(said_data_bytes(before))
+    }
+    k.bytes = k.bytes.saturating_add(sz)
+    k.said.insert(key, move said)
+}
+
+priv fn Kept.forget(mut k: Kept, exact_slot: u64) {
+    if exact_slot > k.exact_slot {
+        k.exact_slot = exact_slot
+        let retained: Map<codec.Key, Said> = Map.new()
+        let total: u64 = 0u64
+        for key in k.said.keys_view() {
+            if k.said.lookup(key) is .Some(s) {
+                if s.slot > exact_slot {
+                    total = total.saturating_add(said_data_bytes(s))
+                    retained.insert(key, clone_said(s))
+                }
+            }
+        }
+        k.said = move retained
+        k.bytes = total
+    }
+}
+
+priv linear struct QueuedQuestion {
+    keys: Vec<codec.Key>
+    done: std.sync.Sink<u8>
+}
+
+/// Owned background drainer state for `EngineNowClient` so callers with an external stop signal
+/// (such as `evloop.StopFlag`) can drive the drainer loop directly on one `"rpc-now-drainer"` thread.
+pub linear struct NowDrainerState {
+    priv node_url: str
+    priv send_key: str
+    priv rx: std.sync.Receiver<QueuedQuestion>
+    priv kept: std.sync.Shared<std.sync.Mutex<Kept>>
+    priv not_before_ns: std.sync.Shared<std.sync.Atomic<u64>>
+    priv stop_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    priv overflow: Vec<QueuedQuestion>
+    priv questions_sent: u64
+}
+
+pub fn NowDrainerState.signal_stop(arg: NowDrainerState) {
+    arg.stop_flag.with { a => a.store(1u64, std.sync.Ordering.Release) }
+}
+
+pub fn NowDrainerState.questions_sent(arg: NowDrainerState) -> u64 {
+    arg.questions_sent
+}
+
+pub fn NowDrainerState.cancel_all(mut arg: NowDrainerState) {
+    cancel_pending_questions(mut arg.overflow, arg.rx)
+}
+
+pub fn NowDrainerState.release(move arg: NowDrainerState) {
+    let NowDrainerState {
+        node_url: _,
+        send_key: _,
+        rx,
+        kept,
+        not_before_ns,
+        stop_flag,
+        overflow,
+        questions_sent: _,
+    } = move arg
+    overflow.drain_with { move oq =>
+        let QueuedQuestion { keys: _, done } = move oq
+        let _ = done.try_send(0u8)
+        done.release()
+    }
+    loop {
+        match rx.try_recv() {
+            .Ok(extra) => {
+                let QueuedQuestion { keys: _, done } = move extra
+                let _ = done.try_send(0u8)
+                done.release()
+            },
+            .Err(_) => break,
+        }
+    }
+    rx.release()
+    std.sync.Shared.release_mutex(move kept)
+    std.sync.Shared.release_atomic(move not_before_ns)
+    std.sync.Shared.release_atomic(move stop_flag)
+}
+
+priv fn cancel_pending_questions(
+    mut overflow: Vec<QueuedQuestion>,
+    rx: std.sync.Receiver<QueuedQuestion>,
+) {
+    while !overflow.is_empty_linear() {
+        let oq = try { overflow.pop_linear()? } catch { std.NotFound { .. } => break }
+        let QueuedQuestion { keys: _, done } = move oq
+        let _ = done.try_send(0u8)
+        done.release()
+    }
+    loop {
+        match rx.try_recv() {
+            .Ok(extra) => {
+                let QueuedQuestion { keys: _, done } = move extra
+                let _ = done.try_send(0u8)
+                done.release()
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn execute_engine_question(
+    node_url: str,
+    send_key: str,
+    keys: [codec.Key],
+    kept: std.sync.Shared<std.sync.Mutex<Kept>>,
+    timeout_ns: u64,
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let .Some(answer) = post_engine_accounts_inner(
+        node_url,
+        send_key,
+        keys,
+        timeout_ns,
+        http.DEFAULT_MAX_BODY_BYTES,
+        stop_flag,
+    ) else {
+        return false
+    }
+    let .Some(items_val) = answer.get_field_view("accounts") else {
+        return false
+    }
+    let .Array(items) = items_val else {
+        return false
+    }
+    if items.len() != keys.len() {
+        return false
+    }
+    let .Some(slot) = now_json_u64_any(answer, ["slot"]) else {
+        return false
+    }
+    let at_ns = std.sys.Clock.now()
+
+    let entries: Vec<(codec.Key, Said)> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let sure_opt = sure_account_of_engine(items[i], slot)
+        let row: Option<Option<codec.StoredAccount>> = match sure_opt {
+            .Some(ea) => {
+                if ea.slot != slot {
+                    .None
+                } else {
+                    match ea.account {
+                        .Some(a) => {
+                            if a.lamports > 0u64 {
+                                .Some(.Some(codec.StoredAccount {
+                                    lamports: a.lamports,
+                                    owner: a.owner,
+                                    executable: a.executable,
+                                    rent_epoch: std.u64.MAX,
+                                    data: a.data.view_of().to_vec(),
+                                }))
+                            } else {
+                                .Some(.None)
+                            }
+                        },
+                        .None => .Some(.None),
+                    }
+                }
+            },
+            .None => .None,
+        }
+        entries.push((keys[i], Said { slot, row: move row, at_ns }))
+    }
+
+    kept.with_mutex { mut k =>
+        for pair in entries {
+            k.keep(pair.0, clone_said(pair.1))
+        }
+    }
+    true
+}
+
+/// Runs ONE iteration of the coalescing drainer loop, returning `false` when the channel has
+/// closed or `stop_flag` has triggered. Cancels all queued batches on stop/release so shutdown
+/// never drains queued batches sequentially past `<= 1 s`.
+pub fn NowDrainerState.step_once(
+    mut arg: NowDrainerState,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if atomic_flag_is_set(arg.stop_flag) {
+        return false
+    }
+
+    let batch_keys: Vec<codec.Key> = []
+    let batch_seen: Set<codec.Key> = Set.new()
+    let waiters: Vec<std.sync.Sink<u8>> = Vec.new_linear()
+
+    let first_opt: Option<QueuedQuestion> = if !arg.overflow.is_empty_linear() {
+        match (try arg.overflow.pop_linear()) {
+            .Ok(q) => .Some(move q),
+            .Err(_) => .None,
+        }
+    } else {
+        match arg.rx.recv_timeout(NOW_STOP_SLICE_NS) {
+            .Ok(q) => .Some(move q),
+            .Err(.Timeout) => {
+                waiters.drain_with { move w => w.release() }
+                return !atomic_flag_is_set(arg.stop_flag)
+            },
+            .Err(.Closed) => .None,
+        }
+    }
+    let .Some(first) = move first_opt else {
+        waiters.drain_with { move w => w.release() }
+        return false
+    }
+    if atomic_flag_is_set(arg.stop_flag) {
+        let QueuedQuestion { keys: _, done: first_done } = move first
+        let _ = first_done.try_send(0u8)
+        first_done.release()
+        waiters.drain_with { move w => w.release() }
+        return false
+    }
+    let QueuedQuestion { keys: first_keys, done: first_done } = move first
+    for k in first_keys {
+        if batch_seen.insert(k) {
+            batch_keys.push(k)
+        }
+    }
+    waiters.push_linear(move first_done)
+
+    // Coalesce all already-queued questions up to NOW_MAX_ACCOUNTS_BATCH (100) unique keys.
+    loop {
+        if atomic_flag_is_set(arg.stop_flag) {
+            break
+        }
+        match arg.rx.try_recv() {
+            .Ok(q) => {
+                let more: u64 = 0u64
+                for k in q.keys {
+                    if !batch_seen.contains(k) {
+                        more += 1u64
+                    }
+                }
+                if !batch_keys.is_empty() && batch_keys.len() + more > NOW_MAX_ACCOUNTS_BATCH {
+                    arg.overflow.push_linear(move q)
+                    break
+                }
+                let QueuedQuestion { keys: q_keys, done: q_done } = move q
+                for k in q_keys {
+                    if batch_seen.insert(k) {
+                        batch_keys.push(k)
+                    }
+                }
+                waiters.push_linear(move q_done)
+            },
+            .Err(_) => break,
+        }
+    }
+
+    if atomic_flag_is_set(arg.stop_flag) {
+        waiters.drain_with { move w =>
+            let _ = w.try_send(0u8)
+            w.release()
+        }
+        return false
+    }
+
+    let ok = execute_engine_question(
+        arg.node_url,
+        arg.send_key,
+        batch_keys.view_of(),
+        arg.kept,
+        NOW_WAIT_NS,
+        arg.stop_flag,
+    )
+    arg.questions_sent += 1u64
+
+    if atomic_flag_is_set(arg.stop_flag) {
+        let reply_flag: u8 = if ok { 1u8 } else { 0u8 }
+        waiters.drain_with { move w =>
+            let _ = w.try_send(reply_flag)
+            w.release()
+        }
+        return false
+    }
+
+    if !ok {
+        let until_ns = std.sys.Clock.now().saturating_add(NOW_AGAIN_NS)
+        arg.not_before_ns.with { a => a.store(until_ns, std.sync.Ordering.Release) }
+        cancel_pending_questions(mut arg.overflow, arg.rx)
+    }
+    let reply_flag: u8 = if ok { 1u8 } else { 0u8 }
+    waiters.drain_with { move w =>
+        let _ = w.try_send(reply_flag)
+        w.release()
+    }
+
+    if atomic_flag_is_set(arg.stop_flag) {
+        return false
+    }
+    std.sys.Clock.sleep(std.time.millis(NOW_REST_MS.to_i64()))
+    !atomic_flag_is_set(arg.stop_flag)
+}
+
+/// Runs the coalescing drainer loop until closed or stopped, cancelling all remaining queued batches.
+pub fn NowDrainerState.run_to_completion(
+    move arg: NowDrainerState,
+) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let st = move arg
+    while st.step_once() {}
+    st.cancel_all()
+    let n = st.questions_sent()
+    st.release()
+    n
+}
+
+priv fn now_drainer_entry(move arg: NowDrainerState) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    arg.run_to_completion()
+}
+
+/// What can be made of the accounts known so far on one pass of `EngineNowClient.accounts_live`.
+priv enum NowNext {
+    Tell(NowAccounts)
+    Ask(Vec<codec.Key>)
+    Wait
+    Never
+}
+
+/// Coalescing, bounded-cache client asking the execution engine for accounts written strictly
+/// after `exact_slot`. Share across worker threads via `share()` and clean up via `close()`.
+pub linear struct EngineNowClient {
+    pub node_url: str
+    priv send_key: str
+    priv kept: std.sync.Shared<std.sync.Mutex<Kept>>
+    priv engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>
+    priv not_before_ns: std.sync.Shared<std.sync.Atomic<u64>>
+    priv stop_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    priv ask_sink: Option<std.sync.Sink<QueuedQuestion>>
+    priv ask_ch: Option<std.sync.Channel<QueuedQuestion>>
+    priv drainer: Option<std.sys.Thread<u64>>
+}
+
+/// Creates a disabled `EngineNowClient` (empty `node_url`, spawns zero threads).
+pub fn EngineNowClient.disabled() -> EngineNowClient {
+    EngineNowClient {
+        node_url: "",
+        send_key: "",
+        kept: std.sync.Shared.new_mutex(Kept.new()),
+        engine_wrong: std.sync.Shared.new_atomic(0u64),
+        not_before_ns: std.sync.Shared.new_atomic(0u64),
+        stop_flag: std.sync.Shared.new_atomic(0u64),
+        ask_sink: .None,
+        ask_ch: .None,
+        drainer: .None,
+    }
+}
+
+/// Prepares an `EngineNowClient` and its unspawned `NowDrainerState` so callers can spawn the
+/// `"rpc-now-drainer"` thread with an external stop predicate and attach it via `attach_drainer`.
+pub fn EngineNowClient.prepare_with_flags(
+    node_url: str,
+    send_key: str,
+    move engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>,
+    move stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> (EngineNowClient, Option<NowDrainerState>) {
+    let norm_url = trim_trailing_slashes(node_url.trim())
+    let kept = std.sync.Shared.new_mutex(Kept.new())
+    let not_before_ns = std.sync.Shared.new_atomic(0u64)
+
+    if norm_url.is_empty() {
+        return (
+            EngineNowClient {
+                node_url: "",
+                send_key: "",
+                kept: move kept,
+                engine_wrong: move engine_wrong,
+                not_before_ns: move not_before_ns,
+                stop_flag: move stop_flag,
+                ask_sink: .None,
+                ask_ch: .None,
+                drainer: .None,
+            },
+            .None,
+        )
+    }
+
+    let ch = std.sync.Channel.unbounded<QueuedQuestion>()
+    let sink = ch.sink()
+    let rx = ch.with_receiver { r => r.share() }
+
+    let arg = NowDrainerState {
+        node_url: norm_url.clone(),
+        send_key: send_key.clone(),
+        rx: move rx,
+        kept: kept.share(),
+        not_before_ns: not_before_ns.share(),
+        stop_flag: stop_flag.share(),
+        overflow: Vec.new_linear(),
+        questions_sent: 0u64,
+    }
+
+    (
+        EngineNowClient {
+            node_url: move norm_url,
+            send_key: send_key.clone(),
+            kept: move kept,
+            engine_wrong: move engine_wrong,
+            not_before_ns: move not_before_ns,
+            stop_flag: move stop_flag,
+            ask_sink: .Some(move sink),
+            ask_ch: .Some(move ch),
+            drainer: .None,
+        },
+        .Some(move arg),
+    )
+}
+
+/// Attaches the spawned drainer thread to an `EngineNowClient` created via `prepare_with_flags`.
+pub fn EngineNowClient.attach_drainer(
+    move c: EngineNowClient,
+    move drainer: std.sys.Thread<u64>,
+) -> EngineNowClient {
+    let EngineNowClient {
+        node_url,
+        send_key,
+        kept,
+        engine_wrong,
+        not_before_ns,
+        stop_flag,
+        ask_sink,
+        ask_ch,
+        drainer: prev,
+    } = move c
+    if move prev is .Some(old_t) {
+        let _ = std.sys.Thread.join(move old_t)
+    }
+    EngineNowClient {
+        node_url: move node_url,
+        send_key: move send_key,
+        kept: move kept,
+        engine_wrong: move engine_wrong,
+        not_before_ns: move not_before_ns,
+        stop_flag: move stop_flag,
+        ask_sink: move ask_sink,
+        ask_ch: move ask_ch,
+        drainer: .Some(move drainer),
+    }
+}
+
+/// Starts an `EngineNowClient` pointing at `node_url` (with optional `send_key` and its own
+/// `engine_wrong` atomic flag). Spawns one background coalescing drainer when `node_url` is set.
+pub fn EngineNowClient.start(
+    node_url: str,
+    send_key: str,
+) -> EngineNowClient needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Threads } {
+    EngineNowClient.start_with_wrong_flag(node_url, send_key, std.sync.Shared.new_atomic(0u64))
+}
+
+/// Starts an `EngineNowClient` sharing an external `engine_wrong` flag (`0 = ok`, `1 = wrong`)
+/// With `FirstWordStore` / `EffectsJudge`.
+pub fn EngineNowClient.start_with_wrong_flag(
+    node_url: str,
+    send_key: str,
+    move engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> EngineNowClient needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Threads } {
+    EngineNowClient.start_with_flags(
+        node_url,
+        send_key,
+        move engine_wrong,
+        std.sync.Shared.new_atomic(0u64),
+    )
+}
+
+/// Starts an `EngineNowClient` sharing both an external `engine_wrong` flag and an external
+/// `stop_flag` (`0 = running`, `!= 0 = stopped`) observed immediately by `"rpc-now-drainer"`.
+pub fn EngineNowClient.start_with_flags(
+    node_url: str,
+    send_key: str,
+    move engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>,
+    move stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> EngineNowClient needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Threads } {
+    let (client, state_opt) = EngineNowClient.prepare_with_flags(
+        node_url,
+        send_key,
+        move engine_wrong,
+        move stop_flag,
+    )
+    let .Some(arg) = move state_opt else {
+        return client
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("rpc-now-drainer"), stack_bytes: .None },
+        now_drainer_entry,
+    ) {
+        .Ok(t) => client.attach_drainer(move t),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            ret.release()
+            client
+        },
+    }
+}
+
+/// Returns a thread-safe shared handle to the same cache and drainer (does not own the drainer).
+pub fn EngineNowClient.share(c: EngineNowClient) -> EngineNowClient {
+    let sink_copy: Option<std.sync.Sink<QueuedQuestion>> = match c.ask_sink {
+        .Some(s) => .Some(s.share()),
+        .None => .None,
+    }
+    EngineNowClient {
+        node_url: c.node_url.clone(),
+        send_key: c.send_key.clone(),
+        kept: c.kept.share(),
+        engine_wrong: c.engine_wrong.share(),
+        not_before_ns: c.not_before_ns.share(),
+        stop_flag: c.stop_flag.share(),
+        ask_sink: move sink_copy,
+        ask_ch: .None,
+        drainer: .None,
+    }
+}
+
+/// Signals the drainer to cancel pending batches and exit promptly.
+pub fn EngineNowClient.signal_stop(c: EngineNowClient) {
+    c.stop_flag.with { a => a.store(1u64, std.sync.Ordering.Release) }
+}
+
+/// Returns true iff shutdown has been signaled on this `EngineNowClient`.
+pub fn EngineNowClient.is_stopped(c: EngineNowClient) -> bool {
+    c.stop_flag.with { a => a.load(std.sync.Ordering.Acquire) } != 0u64
+}
+
+/// Cleanly stops the drainer (if owner) and releases all shared resources.
+pub fn EngineNowClient.close(move c: EngineNowClient) {
+    let EngineNowClient { node_url: _, send_key: _, kept, engine_wrong, not_before_ns, stop_flag, ask_sink, ask_ch, drainer } = move c
+    match move drainer {
+        .Some(t) => {
+            stop_flag.with { a => a.store(1u64, std.sync.Ordering.Release) }
+            if move ask_sink is .Some(s) {
+                s.close()
+                s.release()
+            }
+            let _ = std.sys.Thread.join(move t)
+        },
+        .None => {
+            if move ask_sink is .Some(s) {
+                s.release()
+            }
+        },
+    }
+    if move ask_ch is .Some(ch) {
+        std.sync.Channel.close_drain(move ch, { move item =>
+            let QueuedQuestion { keys: _, done } = move item
+            let _ = done.try_send(0u8)
+            done.release()
+        })
+    }
+    std.sync.Shared.release_mutex(move kept)
+    std.sync.Shared.release_atomic(move engine_wrong)
+    std.sync.Shared.release_atomic(move not_before_ns)
+    std.sync.Shared.release_atomic(move stop_flag)
+}
+
+pub fn EngineNowClient.is_disabled(c: EngineNowClient) -> bool {
+    c.node_url.is_empty()
+}
+
+pub fn EngineNowClient.is_engine_wrong(c: EngineNowClient) -> bool {
+    c.engine_wrong.with { a => a.load(std.sync.Ordering.Acquire) } != 0u64
+}
+
+pub fn EngineNowClient.set_engine_wrong(c: EngineNowClient, wrong: bool) {
+    let v = if wrong { 1u64 } else { 0u64 }
+    c.engine_wrong.with { a => a.store(v, std.sync.Ordering.Release) }
+}
+
+pub fn EngineNowClient.forget(c: EngineNowClient, exact_slot: u64) {
+    c.kept.with_mutex { mut k => k.forget(exact_slot) }
+}
+
+pub fn EngineNowClient.cache_len(c: EngineNowClient) -> u64 {
+    c.kept.with_mutex { k => k.said.len() }
+}
+
+pub fn EngineNowClient.cache_bytes(c: EngineNowClient) -> u64 {
+    c.kept.with_mutex { k => k.bytes }
+}
+
+priv fn EngineNowClient.next_step(
+    c: EngineNowClient,
+    keys: [codec.Key],
+    read: NowReadBatch,
+    at: ReadAt,
+    began_ns: u64,
+    now_ns: u64,
+) -> NowNext {
+    c.kept.with_mutex { mut k =>
+        k.forget(read.exact_slot)
+        let finalized: u64 = match at.finalized_cap {
+            .Some(slot) => std.num.max(slot, read.exact_slot),
+            .None => std.u64.MAX,
+        }
+        let from_slot = read.exact_slot
+        let to_slot = finalized
+        let open: Vec<codec.Key> = []
+        let old: Vec<codec.Key> = []
+        let is_newer = false
+        let is_ahead = false
+        let rows: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(keys.len())
+
+        for i in 0u64..keys.len() {
+            let key = keys[i]
+            let account = read.accounts[i]
+            if !account.touched {
+                if !account.exact {
+                    return NowNext.Never
+                }
+                to_slot = std.num.min(to_slot, read.contiguous_slot)
+                rows.push(clone_opt_stored_account(account.row))
+                continue
+            }
+            // Whatever a transaction has written is marked rent-exempt (`u64::MAX`) for good.
+            // The engine does not tell that mark, so it must already be exempt or newly created.
+            let is_exempt = match account.row {
+                .Some(r) => r.rent_epoch == std.u64.MAX,
+                .None => account.known,
+            }
+            let .Some(written) = account.written else {
+                return NowNext.Never
+            }
+            if !is_exempt || written > finalized {
+                return NowNext.Never
+            }
+            is_newer = true
+
+            // What the engine said before `written` counts only if it was asked during this call.
+            let said_opt: Option<Said> = match k.said.lookup(key) {
+                .Some(s) => if s.slot >= written || s.at_ns >= began_ns { .Some(clone_said(s)) } else { .None },
+                .None => .None,
+            }
+            match said_opt {
+                .None => open.push(key),
+                .Some(s) => match s.row {
+                    .None => {
+                        if s.at_ns < began_ns && now_ns.saturating_sub(s.at_ns) >= NOW_AGAIN_NS {
+                            open.push(key)
+                        } else {
+                            return NowNext.Never
+                        }
+                    },
+                    .Some(opt_row) => {
+                        if s.slot > read.contiguous_slot {
+                            // Blocks up to `s.slot` could still touch other keys; right at `s.slot` only.
+                            is_ahead = true
+                            from_slot = std.num.max(from_slot, s.slot)
+                            to_slot = std.num.min(to_slot, s.slot)
+                        } else if written <= s.slot {
+                            from_slot = std.num.max(from_slot, written)
+                            to_slot = std.num.min(to_slot, read.contiguous_slot)
+                        } else {
+                            old.push(key)
+                            from_slot = std.num.max(from_slot, s.slot)
+                            to_slot = std.num.min(to_slot, s.slot)
+                        }
+                        rows.push(clone_opt_stored_account(opt_row))
+                    },
+                },
+            }
+        }
+
+        if !is_newer {
+            return NowNext.Never
+        }
+        if open.is_empty() && from_slot <= to_slot {
+            return NowNext.Tell(NowAccounts { slot: to_slot, rows: move rows, source: "blood-svm" })
+        }
+        if open.is_empty() && is_ahead {
+            return NowNext.Wait
+        }
+        for k_old in old {
+            open.push(k_old)
+        }
+        NowNext.Ask(move open)
+    }
+}
+
+priv fn EngineNowClient.ask_engine(
+    c: EngineNowClient,
+    move keys: Vec<codec.Key>,
+    end_ns: u64,
+) -> bool needs { std.sys.Clock } {
+    if c.is_stopped() {
+        return false
+    }
+    let now_ns = std.sys.Clock.now()
+    let not_before = c.not_before_ns.with { a => a.load(std.sync.Ordering.Acquire) }
+    if not_before > 0u64 && now_ns < not_before {
+        return false
+    }
+    if now_ns >= end_ns {
+        return false
+    }
+    let .Some(sink) = c.ask_sink else {
+        return false
+    }
+    let reply_ch = std.sync.Channel.new<u8>(1u64)
+    let q = QueuedQuestion { keys: move keys, done: reply_ch.sink() }
+    if sink.send(move q) is .Err(err) {
+        match move err {
+            .Full { item } | .Closed { item } => {
+                let QueuedQuestion { keys: _, done } = move item
+                done.release()
+            },
+        }
+        std.sync.Channel.release(move reply_ch)
+        return false
+    }
+    let wait_ns = end_ns.saturating_sub(std.sys.Clock.now())
+    let ok = match reply_ch.recv_timeout(wait_ns) {
+        .Ok(flag) => flag == 1u8,
+        .Err(_) => false,
+    }
+    std.sync.Channel.release(move reply_ch)
+    ok
+}
+
+/// Resolves `keys` at the newest single consistent slot at which all of them are known,
+/// if a block after `X` has written at least one of them. Returns `.None` to keep the DB answer.
+/// Re-reads `read_batch` on each loop iteration so newly arriving blocks become visible during wait.
+pub fn EngineNowClient.accounts_live(
+    c: EngineNowClient,
+    keys: [codec.Key],
+    at: ReadAt,
+    read_batch: () -> Result<NowReadBatch, RpcError>,
+) -> Option<NowAccounts> needs { std.sys.Fs, std.sys.Clock } fails { RpcError } {
+    if c.node_url.is_empty() || c.is_engine_wrong() || c.is_stopped() || keys.is_empty() {
+        return .None
+    }
+    let began_ns = std.sys.Clock.now()
+    let end_ns = began_ns.saturating_add(NOW_WAIT_NS)
+    let questions: u64 = 0u64
+    loop {
+        if c.is_engine_wrong() || c.is_stopped() {
+            return .None
+        }
+        let batch = match read_batch() {
+            .Ok(b) => move b,
+            .Err(e) => fail e,
+        }
+        let now_ns = std.sys.Clock.now()
+        match c.next_step(keys, batch, at, began_ns, now_ns) {
+            .Tell(found) => {
+                if at.min_context_slot is .Some(min_s) && found.slot < min_s {
+                    return .None
+                }
+                return .Some(move found)
+            },
+            .Never => return .None,
+            .Ask(open) => {
+                if questions >= 2u64 {
+                    return .None
+                }
+                questions += 1u64
+                if !c.ask_engine(move open, end_ns) {
+                    return .None
+                }
+            },
+            .Wait => {
+                if std.sys.Clock.now() >= end_ns {
+                    return .None
+                }
+                std.sys.Clock.sleep(std.time.millis(NOW_LOOK_MS.to_i64()))
+            },
+        }
+    }
+}
+
+/// Builds a `NowReadBatch` for `keys` from `(acct_view, exact)`.
+pub fn build_now_read_batch_view(
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+    keys: [codec.Key],
+) -> NowReadBatch needs { std.sys.Fs } fails { RpcError } {
+    let (_, raw_rows) = try {
+        acct_view.get_many(keys)?
+    } catch {
+        e => fail map_accounts_error(e),
+    }
+    let accts: Vec<NowReadAccount> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let live = filter_live_account(clone_opt_stored_account(raw_rows[i]))
+        let owner_opt: Option<codec.Key> = match live {
+            .Some(a) => .Some(a.owner),
+            .None => .None,
+        }
+        let info = exact.inspect_account_for_now(keys[i], live.is_some(), owner_opt)
+        accts.push(NowReadAccount {
+            row: move live,
+            exact: info.exact,
+            known: info.known,
+            touched: info.touched,
+            written: info.written,
+        })
+    }
+    let c_slot = std.num.max(exact.contiguous_slot, exact.exact_slot)
+    let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+    NowReadBatch {
+        exact_slot: exact.exact_slot,
+        contiguous_slot: c_slot,
+        tip_slot: tip,
+        accounts: move accts,
+    }
+}
+
+/// Verified-bank-hash fallback for `AskEngine.ForNumbers` when DB does not have the snapshot yet.
+pub fn EngineNowClient.read_accounts_from_engine(
+    c: EngineNowClient,
+    keys: [codec.Key],
+    at: ReadAt,
+) -> Option<NowAccounts> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if c.node_url.is_empty() || c.is_engine_wrong() || c.is_stopped() || keys.is_empty() || keys.len() > NOW_MAX_ACCOUNTS_BATCH {
+        return .None
+    }
+    let .Some(raw) = post_engine_accounts_inner(
+        c.node_url,
+        c.send_key,
+        keys,
+        NOW_WAIT_NS,
+        http.DEFAULT_MAX_BODY_BYTES,
+        c.stop_flag,
+    ) else {
+        return .None
+    }
+    let .Some(known) = accounts_of_engine(raw, keys.len()) else {
+        return .None
+    }
+    let rows: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(keys.len())
+    let slot: Option<u64> = .None
+    for item_opt in known {
+        let .Some(ea) = item_opt else { return .None }
+        match slot {
+            .None => slot = .Some(ea.slot),
+            .Some(prev) => if prev != ea.slot { return .None },
+        }
+        rows.push(filter_live_account(ea.account))
+    }
+    let .Some(eff_slot) = slot else { return .None }
+    if eff_slot == 0u64 {
+        return .None
+    }
+    if at.finalized_cap is .Some(cap) && eff_slot > cap {
+        return .None
+    }
+    if at.min_context_slot is .Some(min_s) && eff_slot < min_s {
+        return .None
+    }
+    .Some(NowAccounts { slot: eff_slot, rows: move rows, source: "blood-svm" })
+}
+
+// ============================================================================
+// Integrated Engine-Backed Account RPC Methods (All 5 Methods + Proof Guard)
+// ============================================================================
+
+/// Returns true if the optional JSON-RPC config object explicitly requests `"bloodProof": true`.
+pub fn params_want_blood_proof(params: codec.JsonValue, config_index: u64) -> bool {
+    if params is .Array(items) && config_index < items.len() {
+        if items[config_index].get_field_view("bloodProof") is .Some(v) {
+            if v.as_bool() == .Some(true) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Core live reader combining exact DB snapshot reads with `EngineNowClient`.
+/// `read_snapshot` returns `(acct_view, exact_state)` on every iteration (allowing live block updates).
+pub fn read_accounts_live_with_now(
+    keys: [codec.Key],
+    at: ReadAt,
+    engine: AskEngine,
+    now: EngineNowClient,
+    read_snapshot: () -> Result<(accounts.AccountSnapshotView, tap.ExactState), RpcError>,
+) -> NowAccounts needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError } {
+    let (v0, e0) = match read_snapshot() {
+        .Ok(p) => move p,
+        .Err(e) => fail e,
+    }
+    let exact_slot0 = e0.exact_slot
+    let db_res: Result<NowAccounts, RpcError> = try {
+        let (slot, rows) = read_live_accounts_at_slot_view(v0, e0, keys, at)?
+        NowAccounts { slot, rows: move rows, source: "blood-state" }
+    }
+
+    let is_newest = match db_res {
+        .Ok(found) => found.slot > exact_slot0,
+        .Err(_) => false,
+    }
+    if engine != AskEngine.Never && !is_newest {
+        let now_opt = now.accounts_live(keys, at, { =>
+            match read_snapshot() {
+                .Ok((vi, ei)) => match (try build_now_read_batch_view(vi, ei, keys)) {
+                    .Ok(b) => Result.Ok<NowReadBatch, RpcError>(move b),
+                    .Err(e) => Result.Err<NowReadBatch, RpcError>(e),
+                },
+                .Err(e) => Result.Err<NowReadBatch, RpcError>(e),
+            }
+        })?
+        if now_opt is .Some(found) {
+            return found
+        }
+    }
+
+    match db_res {
+        .Ok(found) => found,
+        .Err(err) => {
+            if engine == AskEngine.ForNumbers && err.code == ERR_NOT_EXACT && err.message != MIN_CONTEXT_SLOT_MSG {
+                if now.read_accounts_from_engine(keys, at) is .Some(found) {
+                    return found
+                }
+            }
+            fail err
+        },
+    }
+}
+
+/// Resolves token mint units for `mints` against the DB, fetching newly created post-`X` mints
+/// via `mint_engine` (`AskEngine.ForNewer`, or `AskEngine.Never` for proof requests) when missing
+/// from the DB (`31e566b:state/src/rpc.rs`). Time-dependent Token-2022 mints always fall back
+/// to `AskEngine.Never` (exact DB + SysvarClock).
+priv fn read_accounts_with_units_live_now(
+    keys: [codec.Key],
+    mints: [codec.Key],
+    move found: NowAccounts,
+    at: ReadAt,
+    mint_engine: AskEngine,
+    now: EngineNowClient,
+    read_snapshot: () -> Result<(accounts.AccountSnapshotView, tap.ExactState), RpcError>,
+) -> (NowAccounts, Map<codec.Key, TokenUnits>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError } {
+    if mints.is_empty() {
+        return (move found, Map.new())
+    }
+    let (v0, _) = match read_snapshot() {
+        .Ok(p) => move p,
+        .Err(e) => fail e,
+    }
+    let (units, timed) = resolve_plain_and_timed_mints_view(v0, mints)?
+
+    // Resolve any mint created by a block strictly after X via the engine.
+    let new_mints: Vec<codec.Key> = []
+    for m in mints {
+        if units.lookup(m).is_none() {
+            let in_timed = false
+            for t in timed {
+                if t == m {
+                    in_timed = true
+                    break
+                }
+            }
+            if !in_timed {
+                new_mints.push(m)
+            }
+        }
+    }
+    if !new_mints.is_empty() {
+        let default_at = ReadAt {
+            commitment: CommitmentLevel.Confirmed,
+            finalized_cap: .None,
+            min_context_slot: .None,
+        }
+        if (try read_accounts_live_with_now(new_mints.view_of(), default_at, mint_engine, now, read_snapshot)) is .Ok(mint_found) {
+            for i in 0u64..new_mints.len() {
+                if mint_found.rows[i] is .Some(m_acct) {
+                    if TokenUnits.plain_of(m_acct) is .Some(u) {
+                        units.insert(new_mints[i], u)
+                    }
+                }
+            }
+        }
+    }
+
+    if timed.is_empty() {
+        return (move found, move units)
+    }
+
+    // Time-dependent Token-2022 mints require SysvarClock at one exact snapshot slot (never engine).
+    let all_keys: Vec<codec.Key> = Vec.with_capacity(keys.len() + timed.len() + 1u64)
+    for k in keys { all_keys.push(k) }
+    for m in timed { all_keys.push(m) }
+    all_keys.push(codec.SYSVAR_CLOCK_ID)
+
+    let exact_all = read_accounts_live_with_now(all_keys.view_of(), at, AskEngine.Never, now, read_snapshot)?
+    let key_rows: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        key_rows.push(clone_opt_stored_account(exact_all.rows[i]))
+    }
+    let mint_rows: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(timed.len())
+    for i in 0u64..timed.len() {
+        mint_rows.push(clone_opt_stored_account(exact_all.rows[keys.len() + i]))
+    }
+    let clock_row = clone_opt_stored_account(exact_all.rows[keys.len() + timed.len()])
+    let (v1, _) = match read_snapshot() {
+        .Ok(p) => move p,
+        .Err(e) => fail e,
+    }
+    if v1.slot() == exact_all.slot {
+        add_timed_units_from_rows(mut units, timed.view_of(), mint_rows.view_of(), clock_row)
+    }
+    (NowAccounts { slot: exact_all.slot, rows: move key_rows, source: exact_all.source }, move units)
+}
+
+/// Dispatches `getBalance`, `getAccountInfo`, `getMultipleAccounts`, `getTokenAccountBalance`,
+/// or `getTokenSupply` with `EngineNowClient`, automatically forcing `AskEngine.Never` when
+/// `want_proof == true` or `"bloodProof": true` is present in params.
+pub fn dispatch_now_account_method_live(
+    method: str,
+    params: codec.JsonValue,
+    want_proof: bool,
+    now: EngineNowClient,
+    read_snapshot: () -> Result<(accounts.AccountSnapshotView, tap.ExactState), RpcError>,
+) -> AccountsNowRpcResponse needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError } {
+    let (_, exact0) = match read_snapshot() {
+        .Ok(p) => move p,
+        .Err(e) => fail e,
+    }
+    let no_engine = want_proof || params_want_blood_proof(params, 1u64)
+    let mint_engine = if no_engine { AskEngine.Never } else { AskEngine.ForNewer }
+
+    if method == "getBalance" {
+        let arr = require_params_array(params, "Invalid Solana address")?
+        if arr.is_empty() {
+            fail err_invalid_params("Invalid Solana address")
+        }
+        let key = parse_pubkey_json(arr[0], "Invalid Solana address")?
+        let at = parse_read_at(params, 1u64, exact0)?
+        let engine = if no_engine { AskEngine.Never } else { AskEngine.ForNumbers }
+        let found = read_accounts_live_with_now([key], at, engine, now, read_snapshot)?
+        let lamports: u64 = match found.rows[0] {
+            .Some(a) => a.lamports,
+            .None => 0u64,
+        }
+        return AccountsNowRpcResponse {
+            response: AccountsRpcResponse {
+                result: with_context_json(found.slot, codec.JsonValue.Uint(lamports)),
+                blood_note: .None,
+            },
+            source: found.source,
+        }
+    }
+
+    if method == "getAccountInfo" {
+        let arr = require_params_array(params, "Invalid Solana address")?
+        if arr.is_empty() {
+            fail err_invalid_params("Invalid Solana address")
+        }
+        let key = parse_pubkey_json(arr[0], "Invalid Solana address")?
+        let (encoding, data_slice) = parse_account_config(params, 1u64)?
+        let at = parse_read_at(params, 1u64, exact0)?
+        let engine = if no_engine { AskEngine.Never } else { AskEngine.ForNewer }
+        let found0 = read_accounts_live_with_now([key], at, engine, now, read_snapshot)?
+        let (found, units) = if encoding == AccountEncoding.JsonParsed {
+            let mints = collect_token_mints(found0.rows.view_of())
+            read_accounts_with_units_live_now([key], mints.view_of(), move found0, at, mint_engine, now, read_snapshot)?
+        } else {
+            (move found0, Map.new<codec.Key, TokenUnits>())
+        }
+        let val: codec.JsonValue = match found.rows[0] {
+            .Some(acct) => encode_account_value(key, acct, encoding, data_slice, found.slot, units)?,
+            .None => codec.JsonValue.Null,
+        }
+        return AccountsNowRpcResponse {
+            response: AccountsRpcResponse {
+                result: with_context_json(found.slot, move val),
+                blood_note: .None,
+            },
+            source: found.source,
+        }
+    }
+
+    if method == "getMultipleAccounts" {
+        let keys = parse_account_list(params)?
+        let (encoding, data_slice) = parse_account_config(params, 1u64)?
+        let at = parse_read_at(params, 1u64, exact0)?
+        if keys.is_empty() {
+            let slot = require_account_slot(exact0, [], at)?
+            return AccountsNowRpcResponse {
+                response: AccountsRpcResponse {
+                    result: with_context_json(slot, codec.JsonValue.Array([])),
+                    blood_note: .None,
+                },
+                source: "blood-state",
+            }
+        }
+        let engine = if no_engine { AskEngine.Never } else { AskEngine.ForNewer }
+        let found0 = read_accounts_live_with_now(keys.view_of(), at, engine, now, read_snapshot)?
+        let (found, units) = if encoding == AccountEncoding.JsonParsed {
+            let mints = collect_token_mints(found0.rows.view_of())
+            read_accounts_with_units_live_now(keys.view_of(), mints.view_of(), move found0, at, mint_engine, now, read_snapshot)?
+        } else {
+            (move found0, Map.new<codec.Key, TokenUnits>())
+        }
+        let vals: Vec<codec.JsonValue> = Vec.with_capacity(keys.len())
+        for i in 0u64..keys.len() {
+            match found.rows[i] {
+                .Some(acct) => vals.push(encode_account_value(keys[i], acct, encoding, data_slice, found.slot, units)?),
+                .None => vals.push(codec.JsonValue.Null),
+            }
+        }
+        return AccountsNowRpcResponse {
+            response: AccountsRpcResponse {
+                result: with_context_json(found.slot, codec.JsonValue.Array(move vals)),
+                blood_note: .None,
+            },
+            source: found.source,
+        }
+    }
+
+    if method == "getTokenAccountBalance" {
+        let arr = require_params_array(params, "Invalid token account address")?
+        if arr.is_empty() {
+            fail err_invalid_params("Invalid token account address")
+        }
+        let token_key = parse_pubkey_json(arr[0], "Invalid token account address")?
+        let at = parse_read_at(params, 1u64, exact0)?
+        let engine = if no_engine { AskEngine.Never } else { AskEngine.ForNumbers }
+        let found0 = read_accounts_live_with_now([token_key], at, engine, now, read_snapshot)?
+        let .Some(acct) = found0.rows[0] else {
+            fail err_invalid_params("Invalid param: could not find account")
+        }
+        let .Some(meta) = codec.parse_token_account_meta(acct.owner, acct.data.view_of()) else {
+            fail err_invalid_params("Invalid param: not a Token account")
+        }
+        let mint_key = meta.mint
+        let (found, units_map) = read_accounts_with_units_live_now(
+            [token_key],
+            [mint_key],
+            move found0,
+            at,
+            engine,
+            now,
+            read_snapshot,
+        )?
+        let eff_amount_opt: Option<u64> = match found.rows[0] {
+            .Some(a) => match codec.parse_token_account_meta(a.owner, a.data.view_of()) {
+                .Some(m) => if m.mint == mint_key { .Some(m.amount) } else { .None },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let .Some(amount) = eff_amount_opt else {
+            fail err_invalid_params("Invalid param: could not find account")
+        }
+        let .Some(u) = units_map.lookup(mint_key) else {
+            let default_at = ReadAt {
+                commitment: CommitmentLevel.Confirmed,
+                finalized_cap: .None,
+                min_context_slot: .None,
+            }
+            let _ = read_accounts_live_with_now([mint_key], default_at, engine, now, read_snapshot)?
+            fail err_invalid_params("Invalid param: could not find mint")
+        }
+        return AccountsNowRpcResponse {
+            response: AccountsRpcResponse {
+                result: with_context_json(found.slot, u.to_json(amount)),
+                blood_note: .None,
+            },
+            source: found.source,
+        }
+    }
+
+    if method == "getTokenSupply" {
+        let arr = require_params_array(params, "Invalid token mint address")?
+        if arr.is_empty() {
+            fail err_invalid_params("Invalid token mint address")
+        }
+        let mint_key = parse_pubkey_json(arr[0], "Invalid token mint address")?
+        let at = parse_read_at(params, 1u64, exact0)?
+        let engine = if no_engine { AskEngine.Never } else { AskEngine.ForNumbers }
+        let found0 = read_accounts_live_with_now([mint_key], at, engine, now, read_snapshot)?
+        let (found, units_map) = read_accounts_with_units_live_now(
+            [mint_key],
+            [mint_key],
+            move found0,
+            at,
+            mint_engine,
+            now,
+            read_snapshot,
+        )?
+        let .Some(acct) = found.rows[0] else {
+            fail err_invalid_params("Invalid param: could not find account")
+        }
+        let .Some(mint) = parse_spl_mint_account(acct.owner, acct.data.view_of()) else {
+            fail err_invalid_params("Invalid param: not a Token mint")
+        }
+        if !mint.is_initialized {
+            fail err_invalid_params("Invalid param: not a Token mint")
+        }
+        let units_opt: Option<TokenUnits> = match units_map.lookup(mint_key) {
+            .Some(u) => .Some(u),
+            .None => TokenUnits.plain_of(acct),
+        }
+        let .Some(u) = units_opt else {
+            let (_, ex_now) = match read_snapshot() {
+                .Ok(p) => move p,
+                .Err(e) => fail e,
+            }
+            let tip = std.num.max(ex_now.tip_slot, ex_now.exact_slot)
+            let data = codec.JsonValue.Object([
+                ("exactSlot", codec.JsonValue.Uint(ex_now.exact_slot)),
+                ("staleAccounts", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(mint_key))])),
+                ("tip", codec.JsonValue.Uint(tip)),
+            ])
+            fail RpcError.with_data(ERR_NOT_EXACT, "account state stale pending full SVM replay", move data)
+        }
+        return AccountsNowRpcResponse {
+            response: AccountsRpcResponse {
+                result: with_context_json(found.slot, u.to_json(mint.supply)),
+                blood_note: .None,
+            },
+            source: found.source,
+        }
+    }
+
+    fail err_method_not_found("Method not found: ${method}")
+}
+
+/// Zero-clone view reader combining exact DB snapshot reads with `EngineNowClient`.
+pub fn read_accounts_view_with_now(
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+    keys: [codec.Key],
+    at: ReadAt,
+    engine: AskEngine,
+    now: EngineNowClient,
+) -> NowAccounts needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError } {
+    let exact_slot0 = exact.exact_slot
+    let db_res: Result<NowAccounts, RpcError> = try {
+        let (slot, rows) = read_live_accounts_at_slot_view(acct_view, exact, keys, at)?
+        NowAccounts { slot, rows: move rows, source: "blood-state" }
+    }
+
+    let is_newest = match db_res {
+        .Ok(found) => found.slot > exact_slot0,
+        .Err(_) => false,
+    }
+    if engine != AskEngine.Never && !is_newest {
+        let now_opt = now.accounts_live(keys, at, { =>
+            match (try build_now_read_batch_view(acct_view, exact, keys)) {
+                .Ok(b) => Result.Ok<NowReadBatch, RpcError>(move b),
+                .Err(e) => Result.Err<NowReadBatch, RpcError>(e),
+            }
+        })?
+        if now_opt is .Some(found) {
+            return found
+        }
+    }
+
+    match db_res {
+        .Ok(found) => found,
+        .Err(err) => {
+            if engine == AskEngine.ForNumbers && err.code == ERR_NOT_EXACT && err.message != MIN_CONTEXT_SLOT_MSG {
+                if now.read_accounts_from_engine(keys, at) is .Some(found) {
+                    return found
+                }
+            }
+            fail err
+        },
+    }
+}
+
+/// Parses commitment / `minContextSlot` and computes `finalized_cap` honoring an explicit
+/// `finalized_slot > 0` (clamped with `exact.exact_slot`, since `exact_slot` is already finalized).
+pub fn parse_read_at_with_finalized(
+    params: codec.JsonValue,
+    config_index: u64,
+    exact: tap.ExactState,
+    finalized_slot: u64,
+) -> ReadAt fails { RpcError } {
+    let cfg = validate_optional_config(params, config_index)?
+    let commitment = parse_commitment(cfg)?
+    let min_context_slot = parse_min_context_slot(cfg)?
+    let finalized_cap: Option<u64> = match commitment {
+        CommitmentLevel.Finalized => {
+            let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+            let raw_fin: u64 = if finalized_slot > 0u64 {
+                if tip > 0u64 {
+                    std.num.min(finalized_slot, tip)
+                } else {
+                    finalized_slot
+                }
+            } else {
+                tip.saturating_sub(FINALIZED_SLOT_LAG)
+            }
+            .Some(std.num.max(raw_fin, exact.exact_slot))
+        },
+        _ => .None,
+    }
+    ReadAt { commitment, finalized_cap, min_context_slot }
+}
+
+/// Resolves token mint units against `acct_view`, fetching newly created post-`X` mints via
+/// `mint_engine` and falling back to `AskEngine.Never` + `SysvarClock` for timed Token-2022 mints.
+pub fn read_accounts_with_units_view_now(
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+    keys: [codec.Key],
+    mints: [codec.Key],
+    move found: NowAccounts,
+    at: ReadAt,
+    mint_engine: AskEngine,
+    now: EngineNowClient,
+) -> (NowAccounts, Map<codec.Key, TokenUnits>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError } {
+    if mints.is_empty() {
+        return (move found, Map.new())
+    }
+    let (units, timed) = resolve_plain_and_timed_mints_view(acct_view, mints)?
+    let new_mints: Vec<codec.Key> = []
+    for m in mints {
+        if units.lookup(m).is_none() {
+            let in_timed = false
+            for t in timed {
+                if t == m { in_timed = true; break }
+            }
+            if !in_timed { new_mints.push(m) }
+        }
+    }
+    if !new_mints.is_empty() {
+        let default_at = ReadAt {
+            commitment: CommitmentLevel.Confirmed,
+            finalized_cap: .None,
+            min_context_slot: .None,
+        }
+        if (try read_accounts_view_with_now(acct_view, exact, new_mints.view_of(), default_at, mint_engine, now)) is .Ok(mint_found) {
+            for i in 0u64..new_mints.len() {
+                if mint_found.rows[i] is .Some(m_acct) {
+                    if TokenUnits.plain_of(m_acct) is .Some(u) {
+                        units.insert(new_mints[i], u)
+                    }
+                }
+            }
+        }
+    }
+    if timed.is_empty() {
+        return (move found, move units)
+    }
+    let all_keys: Vec<codec.Key> = Vec.with_capacity(keys.len() + timed.len() + 1u64)
+    for k in keys { all_keys.push(k) }
+    for m in timed { all_keys.push(m) }
+    all_keys.push(codec.SYSVAR_CLOCK_ID)
+    let exact_all = read_accounts_view_with_now(acct_view, exact, all_keys.view_of(), at, AskEngine.Never, now)?
+    let key_rows: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() { key_rows.push(clone_opt_stored_account(exact_all.rows[i])) }
+    let mint_rows: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(timed.len())
+    for i in 0u64..timed.len() { mint_rows.push(clone_opt_stored_account(exact_all.rows[keys.len() + i])) }
+    let clock_row = clone_opt_stored_account(exact_all.rows[keys.len() + timed.len()])
+    if acct_view.slot() == exact_all.slot {
+        add_timed_units_from_rows(mut units, timed.view_of(), mint_rows.view_of(), clock_row)
+    }
+    (NowAccounts { slot: exact_all.slot, rows: move key_rows, source: exact_all.source }, move units)
+}
+
+/// Pure lock-free local dispatcher (zero network I/O) for the 5 account methods with an explicit
+/// `finalized_slot` override (clamped with `exact.exact_slot`).
+pub fn dispatch_local_account_method_view_with_finalized(
+    method: str,
+    params: codec.JsonValue,
+    finalized_slot: u64,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    if method == "getBalance" {
+        let arr = require_params_array(params, "Invalid Solana address")?
+        if arr.is_empty() { fail err_invalid_params("Invalid Solana address") }
+        let key = parse_pubkey_json(arr[0], "Invalid Solana address")?
+        let at = parse_read_at_with_finalized(params, 1u64, exact, finalized_slot)?
+        let (slot, rows) = read_live_accounts_at_slot_view(acct_view, exact, [key], at)?
+        let lamports: u64 = match rows[0] { .Some(a) => a.lamports, .None => 0u64 }
+        return AccountsRpcResponse {
+            result: with_context_json(slot, codec.JsonValue.Uint(lamports)),
+            blood_note: .None,
+        }
+    }
+
+    if method == "getAccountInfo" {
+        let arr = require_params_array(params, "Invalid Solana address")?
+        if arr.is_empty() { fail err_invalid_params("Invalid Solana address") }
+        let key = parse_pubkey_json(arr[0], "Invalid Solana address")?
+        let (encoding, data_slice) = parse_account_config(params, 1u64)?
+        let at = parse_read_at_with_finalized(params, 1u64, exact, finalized_slot)?
+        let (slot, rows) = read_live_accounts_at_slot_view(acct_view, exact, [key], at)?
+        let (eff_slot, eff_rows, units) = if encoding == AccountEncoding.JsonParsed {
+            let mints = collect_token_mints(rows.view_of())
+            read_accounts_with_units_view(acct_view, exact, [key], mints.view_of(), slot, move rows, at)?
+        } else {
+            (slot, move rows, Map.new<codec.Key, TokenUnits>())
+        }
+        let val: codec.JsonValue = match eff_rows[0] {
+            .Some(acct) => encode_account_value(key, acct, encoding, data_slice, eff_slot, units)?,
+            .None => codec.JsonValue.Null,
+        }
+        return AccountsRpcResponse {
+            result: with_context_json(eff_slot, move val),
+            blood_note: .None,
+        }
+    }
+
+    if method == "getMultipleAccounts" {
+        let keys = parse_account_list(params)?
+        let (encoding, data_slice) = parse_account_config(params, 1u64)?
+        let at = parse_read_at_with_finalized(params, 1u64, exact, finalized_slot)?
+        if keys.is_empty() {
+            let slot = require_account_slot(exact, [], at)?
+            return AccountsRpcResponse {
+                result: with_context_json(slot, codec.JsonValue.Array([])),
+                blood_note: .None,
+            }
+        }
+        let (slot, rows) = read_live_accounts_at_slot_view(acct_view, exact, keys.view_of(), at)?
+        let (eff_slot, eff_rows, units) = if encoding == AccountEncoding.JsonParsed {
+            let mints = collect_token_mints(rows.view_of())
+            read_accounts_with_units_view(acct_view, exact, keys.view_of(), mints.view_of(), slot, move rows, at)?
+        } else {
+            (slot, move rows, Map.new<codec.Key, TokenUnits>())
+        }
+        let vals: Vec<codec.JsonValue> = Vec.with_capacity(keys.len())
+        for i in 0u64..keys.len() {
+            match eff_rows[i] {
+                .Some(acct) => vals.push(encode_account_value(keys[i], acct, encoding, data_slice, eff_slot, units)?),
+                .None => vals.push(codec.JsonValue.Null),
+            }
+        }
+        return AccountsRpcResponse {
+            result: with_context_json(eff_slot, codec.JsonValue.Array(move vals)),
+            blood_note: .None,
+        }
+    }
+
+    if method == "getTokenAccountBalance" {
+        let arr = require_params_array(params, "Invalid token account address")?
+        if arr.is_empty() { fail err_invalid_params("Invalid token account address") }
+        let token_key = parse_pubkey_json(arr[0], "Invalid token account address")?
+        let at = parse_read_at_with_finalized(params, 1u64, exact, finalized_slot)?
+        let (slot, rows) = read_live_accounts_at_slot_view(acct_view, exact, [token_key], at)?
+        let .Some(acct) = rows[0] else { fail err_invalid_params("Invalid param: could not find account") }
+        let .Some(meta) = codec.parse_token_account_meta(acct.owner, acct.data.view_of()) else {
+            fail err_invalid_params("Invalid param: not a Token account")
+        }
+        let mint_key = meta.mint
+        let (eff_slot, eff_rows, units_map) = read_accounts_with_units_view(
+            acct_view,
+            exact,
+            [token_key],
+            [mint_key],
+            slot,
+            move rows,
+            at,
+        )?
+        let eff_amount_opt: Option<u64> = match eff_rows[0] {
+            .Some(a) => match codec.parse_token_account_meta(a.owner, a.data.view_of()) {
+                .Some(m) => if m.mint == mint_key { .Some(m.amount) } else { .None },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let .Some(amount) = eff_amount_opt else { fail err_invalid_params("Invalid param: could not find account") }
+        let .Some(u) = units_map.lookup(mint_key) else {
+            if exact.is_in_doubt(mint_key) {
+                fail map_exact_refusal(
+                    tap.ExactRefusal.AccountInDoubt {
+                        key: mint_key,
+                        last_exact_slot: exact.doubt_slot(mint_key) ?? 0u64,
+                    },
+                    exact,
+                    [mint_key],
+                )
+            }
+            let _ = require_account_slot(exact, [token_key, mint_key], ReadAt {
+                commitment: CommitmentLevel.Confirmed,
+                finalized_cap: .None,
+                min_context_slot: .None,
+            })?
+            let mint_opt = try {
+                acct_view.get(mint_key)?
+            } catch {
+                e => fail map_accounts_error(e),
+            }
+            if filter_live_account(mint_opt) is .Some(m_acct) {
+                if parse_spl_mint_decimals(m_acct).is_some() && mint_has_timed_extension(m_acct) {
+                    let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+                    let data = codec.JsonValue.Object([
+                        ("exactSlot", codec.JsonValue.Uint(exact.exact_slot)),
+                        ("staleAccounts", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(mint_key))])),
+                        ("tip", codec.JsonValue.Uint(tip)),
+                    ])
+                    fail RpcError.with_data(ERR_NOT_EXACT, "account state stale pending full SVM replay", move data)
+                }
+            }
+            fail err_invalid_params("Invalid param: could not find mint")
+        }
+        return AccountsRpcResponse {
+            result: with_context_json(eff_slot, u.to_json(amount)),
+            blood_note: .None,
+        }
+    }
+
+    if method == "getTokenSupply" {
+        let arr = require_params_array(params, "Invalid token mint address")?
+        if arr.is_empty() { fail err_invalid_params("Invalid token mint address") }
+        let mint_key = parse_pubkey_json(arr[0], "Invalid token mint address")?
+        let at = parse_read_at_with_finalized(params, 1u64, exact, finalized_slot)?
+        let (slot, rows) = read_live_accounts_at_slot_view(acct_view, exact, [mint_key], at)?
+        let (eff_slot, eff_rows, units_map) = read_accounts_with_units_view(
+            acct_view,
+            exact,
+            [mint_key],
+            [mint_key],
+            slot,
+            move rows,
+            at,
+        )?
+        let .Some(acct) = eff_rows[0] else { fail err_invalid_params("Invalid param: could not find account") }
+        let .Some(mint) = parse_spl_mint_account(acct.owner, acct.data.view_of()) else {
+            fail err_invalid_params("Invalid param: not a Token mint")
+        }
+        if !mint.is_initialized { fail err_invalid_params("Invalid param: not a Token mint") }
+        let units_opt: Option<TokenUnits> = match units_map.lookup(mint_key) {
+            .Some(u) => .Some(u),
+            .None => TokenUnits.plain_of(acct),
+        }
+        let .Some(u) = units_opt else {
+            let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+            let data = codec.JsonValue.Object([
+                ("exactSlot", codec.JsonValue.Uint(exact.exact_slot)),
+                ("staleAccounts", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(mint_key))])),
+                ("tip", codec.JsonValue.Uint(tip)),
+            ])
+            fail RpcError.with_data(ERR_NOT_EXACT, "account state stale pending full SVM replay", move data)
+        }
+        return AccountsRpcResponse {
+            result: with_context_json(eff_slot, u.to_json(mint.supply)),
+            blood_note: .None,
+        }
+    }
+
+    fail err_method_not_found("Method not found: ${method}")
+}
+
+/// Zero-clone immutable-view dispatcher for the 5 engine-backed account methods
+/// (`getBalance`, `getAccountInfo`, `getMultipleAccounts`, `getTokenAccountBalance`, `getTokenSupply`)
+/// with an explicit `finalized_slot` override (`0` falls back to `tip - 32`, always clamped `>= exact_slot`).
+pub fn dispatch_now_account_method_view_with_finalized(
+    method: str,
+    params: codec.JsonValue,
+    want_proof: bool,
+    finalized_slot: u64,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+    now: EngineNowClient,
+) -> AccountsNowRpcResponse needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError } {
+    let no_engine = want_proof || params_want_blood_proof(params, 1u64)
+    let mint_engine = if no_engine { AskEngine.Never } else { AskEngine.ForNewer }
+
+    if method == "getBalance" {
+        let arr = require_params_array(params, "Invalid Solana address")?
+        if arr.is_empty() { fail err_invalid_params("Invalid Solana address") }
+        let key = parse_pubkey_json(arr[0], "Invalid Solana address")?
+        let at = parse_read_at_with_finalized(params, 1u64, exact, finalized_slot)?
+        let engine = if no_engine { AskEngine.Never } else { AskEngine.ForNumbers }
+        let found = read_accounts_view_with_now(acct_view, exact, [key], at, engine, now)?
+        let lamports: u64 = match found.rows[0] { .Some(a) => a.lamports, .None => 0u64 }
+        return AccountsNowRpcResponse {
+            response: AccountsRpcResponse {
+                result: with_context_json(found.slot, codec.JsonValue.Uint(lamports)),
+                blood_note: .None,
+            },
+            source: found.source,
+        }
+    }
+
+    if method == "getAccountInfo" {
+        let arr = require_params_array(params, "Invalid Solana address")?
+        if arr.is_empty() { fail err_invalid_params("Invalid Solana address") }
+        let key = parse_pubkey_json(arr[0], "Invalid Solana address")?
+        let (encoding, data_slice) = parse_account_config(params, 1u64)?
+        let at = parse_read_at_with_finalized(params, 1u64, exact, finalized_slot)?
+        let engine = if no_engine { AskEngine.Never } else { AskEngine.ForNewer }
+        let found0 = read_accounts_view_with_now(acct_view, exact, [key], at, engine, now)?
+        let (found, units) = if encoding == AccountEncoding.JsonParsed {
+            let mints = collect_token_mints(found0.rows.view_of())
+            read_accounts_with_units_view_now(acct_view, exact, [key], mints.view_of(), move found0, at, mint_engine, now)?
+        } else {
+            (move found0, Map.new<codec.Key, TokenUnits>())
+        }
+        let val: codec.JsonValue = match found.rows[0] {
+            .Some(acct) => encode_account_value(key, acct, encoding, data_slice, found.slot, units)?,
+            .None => codec.JsonValue.Null,
+        }
+        return AccountsNowRpcResponse {
+            response: AccountsRpcResponse {
+                result: with_context_json(found.slot, move val),
+                blood_note: .None,
+            },
+            source: found.source,
+        }
+    }
+
+    if method == "getMultipleAccounts" {
+        let keys = parse_account_list(params)?
+        let (encoding, data_slice) = parse_account_config(params, 1u64)?
+        let at = parse_read_at_with_finalized(params, 1u64, exact, finalized_slot)?
+        if keys.is_empty() {
+            let slot = require_account_slot(exact, [], at)?
+            return AccountsNowRpcResponse {
+                response: AccountsRpcResponse {
+                    result: with_context_json(slot, codec.JsonValue.Array([])),
+                    blood_note: .None,
+                },
+                source: "blood-state",
+            }
+        }
+        let engine = if no_engine { AskEngine.Never } else { AskEngine.ForNewer }
+        let found0 = read_accounts_view_with_now(acct_view, exact, keys.view_of(), at, engine, now)?
+        let (found, units) = if encoding == AccountEncoding.JsonParsed {
+            let mints = collect_token_mints(found0.rows.view_of())
+            read_accounts_with_units_view_now(acct_view, exact, keys.view_of(), mints.view_of(), move found0, at, mint_engine, now)?
+        } else {
+            (move found0, Map.new<codec.Key, TokenUnits>())
+        }
+        let vals: Vec<codec.JsonValue> = Vec.with_capacity(keys.len())
+        for i in 0u64..keys.len() {
+            match found.rows[i] {
+                .Some(acct) => vals.push(encode_account_value(keys[i], acct, encoding, data_slice, found.slot, units)?),
+                .None => vals.push(codec.JsonValue.Null),
+            }
+        }
+        return AccountsNowRpcResponse {
+            response: AccountsRpcResponse {
+                result: with_context_json(found.slot, codec.JsonValue.Array(move vals)),
+                blood_note: .None,
+            },
+            source: found.source,
+        }
+    }
+
+    if method == "getTokenAccountBalance" {
+        let arr = require_params_array(params, "Invalid token account address")?
+        if arr.is_empty() { fail err_invalid_params("Invalid token account address") }
+        let token_key = parse_pubkey_json(arr[0], "Invalid token account address")?
+        let at = parse_read_at_with_finalized(params, 1u64, exact, finalized_slot)?
+        let engine = if no_engine { AskEngine.Never } else { AskEngine.ForNumbers }
+        let found0 = read_accounts_view_with_now(acct_view, exact, [token_key], at, engine, now)?
+        let .Some(acct) = found0.rows[0] else { fail err_invalid_params("Invalid param: could not find account") }
+        let .Some(meta) = codec.parse_token_account_meta(acct.owner, acct.data.view_of()) else {
+            fail err_invalid_params("Invalid param: not a Token account")
+        }
+        let mint_key = meta.mint
+        let (found, units_map) = read_accounts_with_units_view_now(acct_view, exact, [token_key], [mint_key], move found0, at, engine, now)?
+        let eff_amount_opt: Option<u64> = match found.rows[0] {
+            .Some(a) => match codec.parse_token_account_meta(a.owner, a.data.view_of()) {
+                .Some(m) => if m.mint == mint_key { .Some(m.amount) } else { .None },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let .Some(amount) = eff_amount_opt else { fail err_invalid_params("Invalid param: could not find account") }
+        let .Some(u) = units_map.lookup(mint_key) else {
+            let default_at = ReadAt {
+                commitment: CommitmentLevel.Confirmed,
+                finalized_cap: .None,
+                min_context_slot: .None,
+            }
+            let _ = read_accounts_view_with_now(acct_view, exact, [mint_key], default_at, engine, now)?
+            fail err_invalid_params("Invalid param: could not find mint")
+        }
+        return AccountsNowRpcResponse {
+            response: AccountsRpcResponse {
+                result: with_context_json(found.slot, u.to_json(amount)),
+                blood_note: .None,
+            },
+            source: found.source,
+        }
+    }
+
+    if method == "getTokenSupply" {
+        let arr = require_params_array(params, "Invalid token mint address")?
+        if arr.is_empty() { fail err_invalid_params("Invalid token mint address") }
+        let mint_key = parse_pubkey_json(arr[0], "Invalid token mint address")?
+        let at = parse_read_at_with_finalized(params, 1u64, exact, finalized_slot)?
+        let engine = if no_engine { AskEngine.Never } else { AskEngine.ForNumbers }
+        let found0 = read_accounts_view_with_now(acct_view, exact, [mint_key], at, engine, now)?
+        let (found, units_map) = read_accounts_with_units_view_now(acct_view, exact, [mint_key], [mint_key], move found0, at, mint_engine, now)?
+        let .Some(acct) = found.rows[0] else { fail err_invalid_params("Invalid param: could not find account") }
+        let .Some(mint) = parse_spl_mint_account(acct.owner, acct.data.view_of()) else {
+            fail err_invalid_params("Invalid param: not a Token mint")
+        }
+        if !mint.is_initialized { fail err_invalid_params("Invalid param: not a Token mint") }
+        let units_opt: Option<TokenUnits> = match units_map.lookup(mint_key) {
+            .Some(u) => .Some(u),
+            .None => TokenUnits.plain_of(acct),
+        }
+        let .Some(u) = units_opt else {
+            let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+            let data = codec.JsonValue.Object([
+                ("exactSlot", codec.JsonValue.Uint(exact.exact_slot)),
+                ("staleAccounts", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(mint_key))])),
+                ("tip", codec.JsonValue.Uint(tip)),
+            ])
+            fail RpcError.with_data(ERR_NOT_EXACT, "account state stale pending full SVM replay", move data)
+        }
+        return AccountsNowRpcResponse {
+            response: AccountsRpcResponse {
+                result: with_context_json(found.slot, u.to_json(mint.supply)),
+                blood_note: .None,
+            },
+            source: found.source,
+        }
+    }
+
+    fail err_method_not_found("Method not found: ${method}")
+}
+
+/// Zero-clone immutable-view dispatcher for the 5 engine-backed account methods
+/// (`getBalance`, `getAccountInfo`, `getMultipleAccounts`, `getTokenAccountBalance`, `getTokenSupply`).
+pub fn dispatch_now_account_method_view(
+    method: str,
+    params: codec.JsonValue,
+    want_proof: bool,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+    now: EngineNowClient,
+) -> AccountsNowRpcResponse needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError } {
+    dispatch_now_account_method_view_with_finalized(method, params, want_proof, 0u64, acct_view, exact, now)?
+}
+
+/// Returns true iff `method` is one of the 5 engine-accelerated account RPC methods.
+pub fn is_now_engine_account_method(method: str) -> bool {
+    method == "getBalance"
+        || method == "getAccountInfo"
+        || method == "getMultipleAccounts"
+        || method == "getTokenAccountBalance"
+        || method == "getTokenSupply"
+}
+
+/// Inserts a synthetic sure account into `c`'s cache (used by unit tests verifying
+/// `NOW_MOST_ACCOUNTS`, `NOW_MOST_BYTES`, and `forget(exact_slot)`).
+pub fn EngineNowClient.insert_test_entry(c: EngineNowClient, key: codec.Key, slot: u64, data_bytes: u64) {
+    let payload: Vec<u8> = Vec.with_capacity(data_bytes)
+    for _ in 0u64..data_bytes { payload.push(0x42u8) }
+    let acct = codec.StoredAccount {
+        lamports: 1u64,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: move payload,
+    }
+    c.kept.with_mutex { mut k =>
+        k.keep(key, Said { slot, row: .Some(.Some(move acct)), at_ns: 1u64 })
+    }
+}
+
+/// Overrides cache caps on a disabled/test `EngineNowClient` to exercise reset-on-overflow
+/// without allocating 128 MiB in unit tests.
+pub fn EngineNowClient.set_cache_caps_for_test(c: EngineNowClient, max_accounts: u64, max_bytes: u64) {
+    c.kept.with_mutex { mut k =>
+        k.max_accounts = max_accounts
+        k.max_bytes = max_bytes
+    }
+}

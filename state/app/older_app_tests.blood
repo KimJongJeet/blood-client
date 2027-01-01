@@ -1,0 +1,1124 @@
+/// End-to-end multithreaded server tests for `HISTORY_OLDER_URL`:
+/// - Verifies `/proc/self/environ` parsing and off-loop routing of `getFirstAvailableBlock`
+///   when `HISTORY_OLDER_URL` is configured.
+/// - Runs the real multi-threaded `run_server_loop_with_older` on `127.0.0.1:0` wired to a
+///   real local TCP stand-in older server (`127.0.0.1:0`), verifying all 6 JSON-RPC methods
+///   and REST `/state/signatures/:addr`, `/state/tx/:sig`, `/state/block/:slot` concurrently
+///   with Rule-3 engine-shaped `POST /state/accounts` (64 keys/req, many times/sec).
+/// - Runs the real multi-threaded server against a real TCP HANGING older server with the
+///   default 2,000 ms timeout, proving 4 concurrent hanging older requests across both worker
+///   pools all return clear `-32098` / HTTP `504` errors in ~2s while concurrent 64-key
+///   `POST /state/accounts` load stays lock-free and sub-50ms on the main `Poll` loop.
+namespace state_app
+
+priv struct AppMockSig {
+    sig: str
+    slot: u64
+    block_time: i64
+}
+
+priv linear struct AppMockOlderArg {
+    listener_fd: i32
+    hang: bool
+    first_slot: u64
+    entries: Vec<AppMockSig>
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+    req_count: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn app_mock_json_resp(status: u16, val: codec.JsonValue) -> http.HttpResponse {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    codec.json_write(val, mut buf)
+    http.HttpResponse.json(status, buf.into_vec())
+}
+
+priv fn app_mock_find_slot(entries: [AppMockSig], sig: str) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].sig == sig {
+            return .Some(entries[i].slot)
+        }
+    }
+    .None
+}
+
+priv fn app_mock_slice(
+    entries: [AppMockSig],
+    before_opt: Option<str>,
+    until_opt: Option<str>,
+    limit: u64,
+) -> Result<Vec<AppMockSig>, str> {
+    let start: u64 = 0u64
+    if before_opt is .Some(bs) {
+        let idx_opt: Option<u64> = .None
+        for i in 0u64..entries.len() {
+            if entries[i].sig == bs {
+                idx_opt = .Some(i)
+                break
+            }
+        }
+        let .Some(bi) = idx_opt else {
+            return .Err("The transaction of before is not recorded here")
+        }
+        start = bi + 1u64
+    }
+    let out: Vec<AppMockSig> = []
+    let i = start
+    while i < entries.len() && out.len() < limit {
+        let e = entries[i]
+        if until_opt is .Some(us) && e.sig == us {
+            break
+        }
+        out.push(AppMockSig { sig: e.sig.clone(), slot: e.slot, block_time: e.block_time })
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+priv fn app_mock_handle_req(
+    req: http.HttpRequest,
+    first_slot: u64,
+    entries: [AppMockSig],
+) -> http.HttpResponse {
+    // REST `/state/signatures/<addr>`
+    if req.method == "GET" && req.path.starts_with("/state/signatures/") {
+        let limit: u64 = match http.query_param(req.query, "limit") {
+            .Some(ls) => {
+                let p: Option<u64> = try std.num.parse_u64(ls.trim())
+                std.num.min(p ?? 50u64, 1000u64)
+            },
+            .None => 50u64,
+        }
+        let before_opt: Option<str> = match http.query_param_decoded(req.query, "before") {
+            .Some(s) => if s.trim().is_empty() { .None } else { .Some(s.trim().clone()) },
+            .None => .None,
+        }
+        let until_opt: Option<str> = match http.query_param_decoded(req.query, "until") {
+            .Some(s) => if s.trim().is_empty() { .None } else { .Some(s.trim().clone()) },
+            .None => .None,
+        }
+        match app_mock_slice(entries, before_opt, until_opt, limit) {
+            .Err(msg) => return app_mock_json_resp(400u16, .Object([("error", .Str(move msg))])),
+            .Ok(rows) => {
+                let arr: Vec<codec.JsonValue> = Vec.with_capacity(rows.len())
+                for i in 0u64..rows.len() {
+                    arr.push(.Object([
+                        ("signature", .Str(rows[i].sig.clone())),
+                        ("slot", .Uint(rows[i].slot)),
+                        ("execVerified", .Bool(true)),
+                        ("status", .Str("ok")),
+                        ("err", .Null),
+                        ("memo", .Null),
+                        ("blockTime", .Int(rows[i].block_time)),
+                        ("confirmationStatus", .Str("finalized")),
+                    ]))
+                }
+                return app_mock_json_resp(200u16, .Object([
+                    ("slot", .Uint(first_slot + 4u64)),
+                    ("complete", .Bool(false)),
+                    ("indexedSince", .Uint(first_slot)),
+                    ("signatures", .Array(move arr)),
+                ]))
+            },
+        }
+    }
+
+    // REST `/state/tx/<sig>`
+    if req.method == "GET" && req.path.starts_with("/state/tx/") {
+        let sig_s = req.path[10u64..req.path.len()].clone()
+        match app_mock_find_slot(entries, sig_s) {
+            .Some(sl) => return app_mock_json_resp(200u16, .Object([
+                ("found", .Bool(true)),
+                ("slot", .Uint(sl)),
+                ("blockTime", .Int(1_700_000_000i64 + sl.to_i64())),
+                ("fee", .Uint(5000u64)),
+                ("execVerified", .Bool(true)),
+                ("status", .Str("ok")),
+                ("source", .Str("older-standin")),
+            ])),
+            .None => return app_mock_json_resp(404u16, .Object([("error", .Str("transaction not found"))])),
+        }
+    }
+
+    // REST `/state/block/<slot>`
+    if req.method == "GET" && req.path.starts_with("/state/block/") {
+        let sl_s = req.path[13u64..req.path.len()].clone()
+        let sl_opt: Option<u64> = try std.num.parse_u64(sl_s.trim())
+        if sl_opt is .Some(sl) && sl >= first_slot && sl <= first_slot + 4u64 {
+            return app_mock_json_resp(200u16, .Object([
+                ("found", .Bool(true)),
+                ("slot", .Uint(sl)),
+                ("blockTime", .Int(1_700_000_000i64 + sl.to_i64())),
+                ("source", .Str("older-standin")),
+            ]))
+        }
+        return app_mock_json_resp(404u16, .Object([("error", .Str("block not found"))]))
+    }
+
+    // JSON-RPC `POST /`
+    let parsed = match try codec.json_parse(req.body.view_of()) {
+        .Ok(v) => move v,
+        .Err(_) => return app_mock_json_resp(200u16, make_rpc_error(.Null, ERR_PARSE_ERROR, "Parse error", .None)),
+    }
+    let id = json_field(parsed, "id") ?? .Int(1i64)
+    let method: str = match json_field(parsed, "method") {
+        .Some(.Str(m)) => move m,
+        _ => "",
+    }
+    let params = json_field(parsed, "params") ?? .Array([])
+
+    if method == "getFirstAvailableBlock" {
+        return app_mock_json_resp(200u16, make_rpc_result(id, .Uint(first_slot), .None))
+    }
+    if method == "getTransaction" {
+        let sig_s: str = match rpc_chain.json_at_cloned(params, 0u64) {
+            .Some(.Str(s)) => move s,
+            _ => "",
+        }
+        match app_mock_find_slot(entries, sig_s) {
+            .Some(sl) => return app_mock_json_resp(200u16, make_rpc_result(
+                id,
+                .Object([
+                    ("slot", .Uint(sl)),
+                    ("blockTime", .Int(1_700_000_000i64 + sl.to_i64())),
+                    ("meta", .Object([("err", .Null), ("fee", .Uint(5000u64))])),
+                    ("source", .Str("older-standin")),
+                ]),
+                .None,
+            )),
+            .None => return app_mock_json_resp(200u16, make_rpc_result(id, .Null, .None)),
+        }
+    }
+    if method == "getSignatureStatuses" {
+        let vals: Vec<codec.JsonValue> = []
+        if rpc_chain.json_at_cloned(params, 0u64) is .Some(.Array(items)) {
+            for i in 0u64..items.len() {
+                let s = match items[i] { .Str(sv) => sv.clone(), _ => "" }
+                match app_mock_find_slot(entries, s) {
+                    .Some(sl) => vals.push(.Object([
+                        ("slot", .Uint(sl)),
+                        ("confirmations", .Null),
+                        ("err", .Null),
+                        ("status", .Object([("Ok", .Null)])),
+                        ("confirmationStatus", .Str("finalized")),
+                        ("fromOlder", .Bool(true)),
+                    ])),
+                    .None => vals.push(.Null),
+                }
+            }
+        }
+        return app_mock_json_resp(200u16, make_rpc_result(
+            id,
+            .Object([
+                ("context", .Object([("slot", .Uint(first_slot + 4u64))])),
+                ("value", .Array(move vals)),
+            ]),
+            .None,
+        ))
+    }
+    if method == "getBlock" {
+        let sl = match rpc_chain.json_at_cloned(params, 0u64) {
+            .Some(v) => v.as_u64() ?? 0u64,
+            .None => 0u64,
+        }
+        if sl >= first_slot && sl <= first_slot + 4u64 {
+            return app_mock_json_resp(200u16, make_rpc_result(
+                id,
+                .Object([
+                    ("blockhash", .Str(codec.key_to_base58(test_key(0xe1u8, sl)))),
+                    ("parentSlot", .Uint(sl.saturating_sub(1u64))),
+                    ("blockTime", .Int(1_700_000_000i64 + sl.to_i64())),
+                    ("source", .Str("older-standin")),
+                ]),
+                .None,
+            ))
+        }
+        return app_mock_json_resp(200u16, make_rpc_error(id, rpc_chain.ERR_BLOCK_NOT_AVAILABLE, "Block not available", .None))
+    }
+    if method == "getBlockTime" {
+        let sl = match rpc_chain.json_at_cloned(params, 0u64) {
+            .Some(v) => v.as_u64() ?? 0u64,
+            .None => 0u64,
+        }
+        if sl >= first_slot && sl <= first_slot + 4u64 {
+            return app_mock_json_resp(200u16, make_rpc_result(id, .Int(1_700_000_000i64 + sl.to_i64()), .None))
+        }
+        return app_mock_json_resp(200u16, make_rpc_error(id, rpc_chain.ERR_BLOCK_NOT_AVAILABLE, "Block not available", .None))
+    }
+    if method == "getSignaturesForAddress" {
+        let limit: u64 = match rpc_chain.json_at_cloned(params, 1u64) {
+            .Some(cfg) => match json_field(cfg, "limit") {
+                .Some(lv) => lv.as_u64() ?? 1000u64,
+                .None => 1000u64,
+            },
+            .None => 1000u64,
+        }
+        let before_opt: Option<str> = match rpc_chain.json_at_cloned(params, 1u64) {
+            .Some(cfg) => match json_field(cfg, "before") {
+                .Some(.Str(bs)) => .Some(move bs),
+                _ => .None,
+            },
+            .None => .None,
+        }
+        let until_opt: Option<str> = match rpc_chain.json_at_cloned(params, 1u64) {
+            .Some(cfg) => match json_field(cfg, "until") {
+                .Some(.Str(us)) => .Some(move us),
+                _ => .None,
+            },
+            .None => .None,
+        }
+        match app_mock_slice(entries, before_opt, until_opt, limit) {
+            .Err(msg) => return app_mock_json_resp(200u16, make_rpc_error(id, ERR_INVALID_PARAMS, msg, .None)),
+            .Ok(rows) => {
+                let arr: Vec<codec.JsonValue> = Vec.with_capacity(rows.len())
+                for i in 0u64..rows.len() {
+                    arr.push(.Object([
+                        ("signature", .Str(rows[i].sig.clone())),
+                        ("slot", .Uint(rows[i].slot)),
+                        ("err", .Null),
+                        ("memo", .Null),
+                        ("blockTime", .Int(rows[i].block_time)),
+                        ("confirmationStatus", .Str("finalized")),
+                    ]))
+                }
+                return app_mock_json_resp(200u16, make_rpc_result(id, .Array(move arr), .None))
+            },
+        }
+    }
+    app_mock_json_resp(200u16, make_rpc_error(id, ERR_METHOD_NOT_FOUND, "Method not found", .None))
+}
+
+priv fn app_mock_older_entry(move arg: AppMockOlderArg) -> u64 needs { std.sys.Net } {
+    let AppMockOlderArg { listener_fd, hang, first_slot, entries, stop, req_count } = move arg
+    defer std.sync.Shared.release(move stop)
+    defer std.sync.Shared.release(move req_count)
+
+    let listener = std.os.from_raw(listener_fd)
+    defer std.sys.Net.close_quiet(move listener)
+    let held: Vec<i32> = []
+    let served: u64 = 0u64
+
+    loop {
+        let stopped = stop.with { a => a.load(std.sync.Ordering.Acquire) }
+        if stopped { break }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(cli) => {
+                req_count.with { c => let _ = c.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+                served += 1u64
+                if hang {
+                    held.push(std.os.into_raw(move cli))
+                    continue
+                }
+                let _ = try std.sys.Net.set_nonblocking(cli, false)
+                let inbox = std.bytes.Bytes.with_capacity(4096u64)
+                if (try http.read_http_request_fd(cli, mut inbox, "127.0.0.1", 1_048_576u64)) is .Ok(.Some(req)) {
+                    let resp = app_mock_handle_req(req, first_slot, entries.view_of())
+                    let wire = http.encode_http_response(resp, false)
+                    let _ = try http.write_all_fd(cli, wire.view_of())
+                }
+                std.sys.Net.close_quiet(move cli)
+            },
+            .Err(_) => own_sleep_ms(2u64),
+        }
+    }
+    for i in 0u64..held.len() {
+        let hfd = std.os.from_raw(held[i])
+        std.sys.Net.close_quiet(move hfd)
+    }
+    served
+}
+
+priv linear struct AppMockOlderHandle {
+    pub url: str
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+    req_count: std.sync.Shared<std.sync.Atomic<u64>>
+    thread: std.sys.Thread<u64>
+}
+
+priv fn AppMockOlderHandle.count(h: AppMockOlderHandle) -> u64 {
+    h.req_count.with { c => c.load(std.sync.Ordering.Acquire) }
+}
+
+priv fn AppMockOlderHandle.shutdown(move h: AppMockOlderHandle) {
+    let AppMockOlderHandle { url: _, stop, req_count, thread } = move h
+    stop.with { a => a.store(true, std.sync.Ordering.Release) }
+    let _ = thread.join()
+    std.sync.Shared.release(move stop)
+    std.sync.Shared.release(move req_count)
+}
+
+priv fn start_app_mock_older(
+    hang: bool,
+    first_slot: u64,
+    move entries: Vec<AppMockSig>,
+) -> AppMockOlderHandle needs { std.sys.Net, std.sys.Threads } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 },
+    )?
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    let raw_fd = std.os.into_raw(move listener)
+
+    let stop = std.sync.Shared.new(std.sync.Atomic.new(false))
+    let req_count = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let arg = AppMockOlderArg {
+        listener_fd: raw_fd,
+        hang,
+        first_slot,
+        entries: move entries,
+        stop: stop.share(),
+        req_count: req_count.share(),
+    }
+    let thread = match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("app-mock-older"), stack_bytes: .None },
+        app_mock_older_entry,
+    ) {
+        .Ok(t) => move t,
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            let AppMockOlderArg { listener_fd, stop: s2, req_count: r2, .. } = move ret
+            let lf = std.os.from_raw(listener_fd)
+            std.sys.Net.close_quiet(move lf)
+            std.sync.Shared.release(move s2)
+            std.sync.Shared.release(move r2)
+            std.sync.Shared.release(move stop)
+            std.sync.Shared.release(move req_count)
+            fail std.sys.IoError { kind: .Other { code: 11i32 }, path: "spawn failed" }
+        },
+    }
+    AppMockOlderHandle {
+        url: "http://127.0.0.1:${port}",
+        stop: move stop,
+        req_count: move req_count,
+        thread: move thread,
+    }
+}
+
+priv fn app_http_post_rpc(port: u16, method: str, params: codec.JsonValue) -> (u16, codec.JsonValue) needs { std.sys.Net } {
+    let req_val: codec.JsonValue = .Object([
+        ("jsonrpc", .Str("2.0")),
+        ("id", .Int(1i64)),
+        ("method", .Str(method.clone())),
+        ("params", clone_json(params)),
+    ])
+    let body = json_to_bytes(req_val)
+    match try http.http_client_post("127.0.0.1", port, "/", body.view_of(), [("Content-Type", "application/json")]) {
+        .Ok(resp) => {
+            let j: codec.JsonValue = match try codec.json_parse(resp.body.view_of()) {
+                .Ok(v) => move v,
+                .Err(_) => .Null,
+            }
+            (resp.status, move j)
+        },
+        .Err(_) => (0u16, .Null),
+    }
+}
+
+priv fn app_http_get_json_raw(port: u16, path: str) -> (u16, codec.JsonValue) needs { std.sys.Net } {
+    match try http.http_client_get("127.0.0.1", port, path, []) {
+        .Ok(resp) => {
+            let j: codec.JsonValue = match try codec.json_parse(resp.body.view_of()) {
+                .Ok(v) => move v,
+                .Err(_) => .Null,
+            }
+            (resp.status, move j)
+        },
+        .Err(_) => (0u16, .Null),
+    }
+}
+
+priv fn app_extract_sigs(arr: codec.JsonValue) -> Vec<str> {
+    let out: Vec<str> = []
+    if arr is .Array(items) {
+        for i in 0u64..items.len() {
+            if json_field(items[i], "signature") is .Some(.Str(s)) {
+                out.push(move s)
+            }
+        }
+    }
+    move out
+}
+
+priv fn app_seed_server_with_accounts_and_history(
+    state_dir: str,
+    payer: codec.Key,
+    dest: codec.Key,
+) -> (StateServer, Vec<codec.Key>) needs { std.sys.Fs } fails { AppError } {
+    let cfg = ServerConfig.default_with_dir(state_dir)
+    cfg.host = "127.0.0.1"
+    cfg.port = 0u16
+    cfg.rpc_rate_limit_rps = 100_000u64
+    cfg.rpc_rate_limit_burst = 100_000u64
+    let server = StateServer.open(cfg)?
+
+    // Seed 80 real accounts so engine-shaped `POST /state/accounts` (64 keys/req) reads real exact accounts!
+    let keys: Vec<codec.Key> = Vec.with_capacity(80u64)
+    let changes: Vec<accounts.AccountChange> = Vec.with_capacity(80u64)
+    for i in 0u64..80u64 {
+        let k = test_key(0x55u8, i + 1u64)
+        keys.push(k)
+        changes.push(accounts.AccountChange {
+            key: k,
+            account: .Some(codec.StoredAccount {
+                lamports: 1_000_000u64 + i * 1_000u64,
+                owner: codec.SYSTEM_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0u64,
+                data: b"acct-payload".to_vec(),
+            }),
+        })
+    }
+    let _ = try server.rpc_ctx.store.apply_layer(accounts.LayerBatch {
+        base_slot: 0u64,
+        slot: 205u64,
+        changes: move changes,
+        expected_lthash: .None,
+    })
+    server.rpc_ctx.exact = tap.ExactState.new(205u64, 205u64)
+
+    // Populate verified local history blocks 203, 204, 205 (`local_first = 203`)!
+    let slots: [u64; 3] = [203u64, 204u64, 205u64]
+    for si in 0u64..3u64 {
+        let sl = slots[si]
+        let psl = sl - 1u64
+        let sig = test_sig(sl, 0u64)
+        let bh = test_key(0xe1u8, sl)
+        let pbh = test_key(0xe1u8, psl)
+        let raw = rev_legacy_tx(sig, payer, dest, pbh)
+        let blk = history.StoredBlockRecord {
+            slot: sl,
+            parent_slot: psl,
+            blockhash: bh,
+            parent_blockhash: pbh,
+            block_time: .Some(1_700_000_000i64 + sl.to_i64()),
+            block_height: sl,
+            total_tx_count: 1u32,
+            generation: 0u32,
+            txs: [history.StoredTxRecord { rank: 0u32, signature: sig, raw_tx: move raw, has_memo: false }],
+        }
+        let _ = try server.rpc_ctx.hist.put_block(blk, [(payer, [0u32])])
+        let pfx: [u8; 20] = [0u8; 20]
+        for j in 0u64..20u64 { pfx[j] = sig.bytes[j] }
+        server.rpc_ctx.hist.record_peer_result("peer-1", sl, bh, pfx, .None)
+        server.rpc_ctx.hist.record_peer_result("peer-2", sl, bh, pfx, .None)
+    }
+
+    (move server, move keys)
+}
+
+// ============================================================================
+// Concurrent Engine-Shaped `POST /state/accounts` (64 keys/req) Worker
+// ============================================================================
+
+priv linear struct EngineLoadArg {
+    port: u16
+    body_text: str
+    expected_keys: u64
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+    ok_counter: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv struct EngineLoadReport {
+    ok_count: u64
+    err_count: u64
+    p99_us: u64
+    max_us: u64
+}
+
+priv fn engine_accounts_load_worker(move arg: EngineLoadArg) -> EngineLoadReport needs { std.sys.Net } {
+    let EngineLoadArg { port, body_text, expected_keys, stop, ok_counter } = move arg
+    defer std.sync.Shared.release(move stop)
+    defer std.sync.Shared.release(move ok_counter)
+
+    let fd = match try std.sys.Net.connect(
+        std.sys.SocketAddr.localhost(port),
+        .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }),
+    ) {
+        .Ok(s) => move s,
+        .Err(_) => return EngineLoadReport { ok_count: 0u64, err_count: 1u64, p99_us: 0u64, max_us: 0u64 },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let inbox = std.bytes.Bytes.with_capacity(65_536u64)
+    let body_bytes = std.bytes.of_str(body_text)
+    let samples: Vec<u64> = []
+    let ok_count: u64 = 0u64
+    let err_count: u64 = 0u64
+
+    loop {
+        let stopped = stop.with { a => a.load(std.sync.Ordering.Acquire) }
+        if stopped { break }
+        let t0 = std.perf.now_ns()
+        let resp_opt = ka_request(
+            fd,
+            mut inbox,
+            port,
+            "POST",
+            "/state/accounts",
+            body_bytes.view_of(),
+            [("Content-Type", "text/plain")],
+        )
+        let dt_us = (std.perf.now_ns() - t0) / 1_000u64
+        match move resp_opt {
+            .Some(resp) => {
+                if resp.status == 200u16 {
+                    if (try codec.json_parse(resp.body.view_of())) is .Ok(j) {
+                        if json_field(j, "accounts") is .Some(.Array(accts)) && accts.len() == expected_keys {
+                            ok_count += 1u64
+                            ok_counter.with { c => let _ = c.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+                            samples.push(dt_us)
+                        } else {
+                            err_count += 1u64
+                        }
+                    } else {
+                        err_count += 1u64
+                    }
+                } else {
+                    err_count += 1u64
+                }
+            },
+            .None => {
+                err_count += 1u64
+                break
+            },
+        }
+    }
+
+    EngineLoadReport {
+        ok_count,
+        err_count,
+        p99_us: percentile_us(samples.view_of(), 99u64),
+        max_us: the_max_us(samples.view_of()),
+    }
+}
+
+priv fn build_engine_keys_body(keys: [codec.Key], count: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(count * 48u64)
+    let lim = std.num.min(count, keys.len())
+    for i in 0u64..lim {
+        buf.push_str(codec.key_to_base58(keys[i]))
+        buf.push_byte('\n')
+    }
+    try { std.bytes.to_str(buf.view_of())? } catch { _ => "" }
+}
+
+// ============================================================================
+// Test 1: `/proc/self/environ` Parsing and Off-Loop Routing Classification
+// ============================================================================
+
+test "app proc environ parser and getFirstAvailableBlock offloop lane" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("PATH=/usr/bin")
+    raw.push_byte(0u8)
+    raw.push_str("MY_HISTORY_OLDER_URL=http://wrong:9999")
+    raw.push_byte(0u8)
+    raw.push_str("HISTORY_OLDER_URL=http://127.0.0.1:8091///")
+    raw.push_byte(0u8)
+    raw.push_str("OTHER=ok")
+    raw.push_byte(0u8)
+
+    let found = parse_proc_environ_var(raw.view_of(), "HISTORY_OLDER_URL")
+    assert found == .Some("http://127.0.0.1:8091///")
+    assert rpc_chain.normalize_history_older_url(found ?? "") == "http://127.0.0.1:8091"
+    assert parse_proc_environ_var(raw.view_of(), "MISSING_KEY") is .None
+
+    assert !should_route_older_offloop("getFirstAvailableBlock", false)
+    assert should_route_older_offloop("getFirstAvailableBlock", true)
+    assert classify_rpc_exec_lane("getFirstAvailableBlock", false, false) == .InlineLockFree
+    assert classify_rpc_exec_lane("getFirstAvailableBlock", false, true) == .ShortHistory
+    assert classify_rpc_exec_lane("getAccountInfo", false, true) == .InlineLockFree
+}
+
+// ============================================================================
+// Test 2: Live Multithreaded Server + Real TCP Older Stand-In + Engine Load
+// ============================================================================
+
+priv linear struct LiveNormalCoordArg {
+    port_rx: std.sync.Receiver<u16>
+    stop_flag: evloop.StopFlag
+    payer_b58: str
+    engine_body: str
+    older_req_count: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv struct LiveNormalReport {
+    ok: bool
+    engine_ok: u64
+    engine_err: u64
+    fail_reason: str
+}
+
+priv fn live_normal_coord_entry(move arg: LiveNormalCoordArg) -> LiveNormalReport needs { std.sys.Net, std.sys.Threads } {
+    let LiveNormalCoordArg { port_rx, stop_flag, payer_b58, engine_body, older_req_count } = move arg
+    defer port_rx.release()
+    defer stop_flag.release()
+    defer std.sync.Shared.release(move older_req_count)
+
+    let port = match port_rx.recv_timeout(10_000_000_000u64) {
+        .Ok(p) => p,
+        .Err(_) => {
+            stop_flag.trigger()
+            return LiveNormalReport { ok: false, engine_ok: 0u64, engine_err: 0u64, fail_reason: "no bound port" }
+        },
+    }
+
+    // Start concurrent Rule-3 engine-shaped `POST /state/accounts` (64 keys/req) load worker!
+    let load_stop = std.sync.Shared.new(std.sync.Atomic.new(false))
+    let load_ok = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let load_arg = EngineLoadArg {
+        port,
+        body_text: engine_body,
+        expected_keys: 64u64,
+        stop: load_stop.share(),
+        ok_counter: load_ok.share(),
+    }
+    let load_thread = match std.sys.Thread.spawn(
+        move load_arg,
+        std.sys.Thread.Options { name: .Some("m7-engine-load"), stack_bytes: .None },
+        engine_accounts_load_worker,
+    ) {
+        .Ok(t) => move t,
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            let EngineLoadArg { stop: s2, ok_counter: o2, .. } = move ret
+            std.sync.Shared.release(move s2)
+            std.sync.Shared.release(move o2)
+            std.sync.Shared.release(move load_stop)
+            std.sync.Shared.release(move load_ok)
+            stop_flag.trigger()
+            return LiveNormalReport { ok: false, engine_ok: 0u64, engine_err: 0u64, fail_reason: "load thread spawn failed" }
+        },
+    }
+
+    let fail_msg: str = ""
+    let s205 = codec.sig_to_base58(test_sig(205u64, 0u64))
+    let s204 = codec.sig_to_base58(test_sig(204u64, 0u64))
+    let s203 = codec.sig_to_base58(test_sig(203u64, 0u64))
+    let s202 = codec.sig_to_base58(test_sig(202u64, 0u64))
+    let s201 = codec.sig_to_base58(test_sig(201u64, 0u64))
+    let s200 = codec.sig_to_base58(test_sig(200u64, 0u64))
+    let s_none = codec.sig_to_base58(test_sig(999u64, 9u64))
+
+    // 1. getFirstAvailableBlock -> 200 (older's first slot)
+    let (st1, j1) = app_http_post_rpc(port, "getFirstAvailableBlock", .Array([]))
+    if st1 != 200u16 || (json_field(j1, "result") ?? .Null).as_u64() != .Some(200u64) {
+        fail_msg = "getFirstAvailableBlock expected 200"
+    }
+
+    // 2. getTransaction: local 205 (no older call) + older 201 (forwarded)
+    if fail_msg.is_empty() {
+        let c0 = older_req_count.with { c => c.load(std.sync.Ordering.Acquire) }
+        let (st_l, j_l) = app_http_post_rpc(port, "getTransaction", .Array([.Str(s205.clone())]))
+        let c1 = older_req_count.with { c => c.load(std.sync.Ordering.Acquire) }
+        let loc_slot: Option<u64> = match json_field(j_l, "result") { .Some(r) => (json_field(r, "slot") ?? .Null).as_u64(), .None => .None }
+        if st_l != 200u16 || loc_slot != .Some(205u64) || c1 != c0 {
+            fail_msg = "local getTransaction mismatch or hit older"
+        }
+    }
+    if fail_msg.is_empty() {
+        let (st_o, j_o) = app_http_post_rpc(port, "getTransaction", .Array([.Str(s201.clone())]))
+        let old_slot: Option<u64> = match json_field(j_o, "result") { .Some(r) => (json_field(r, "slot") ?? .Null).as_u64(), .None => .None }
+        if st_o != 200u16 || old_slot != .Some(201u64) {
+            fail_msg = "older getTransaction expected slot 201"
+        }
+    }
+
+    // 3. getBlock & getBlockTime (old slot 201 < 203)
+    if fail_msg.is_empty() {
+        let (st_b, j_b) = app_http_post_rpc(port, "getBlock", .Array([.Uint(201u64)]))
+        let src_ok = match json_field(j_b, "result") {
+            .Some(r) => json_field(r, "source") == .Some(.Str("older-standin")),
+            .None => false,
+        }
+        let (st_t, j_t) = app_http_post_rpc(port, "getBlockTime", .Array([.Uint(201u64)]))
+        if st_b != 200u16 || !src_ok || st_t != 200u16 || (json_field(j_t, "result") ?? .Null).as_i64() != .Some(1_700_000_201i64) {
+            fail_msg = "older getBlock/getBlockTime failed"
+        }
+    }
+
+    // 4. getSignatureStatuses: searchTransactionHistory true vs false
+    if fail_msg.is_empty() {
+        let c0 = older_req_count.with { c => c.load(std.sync.Ordering.Acquire) }
+        let (_, j_no) = app_http_post_rpc(
+            port,
+            "getSignatureStatuses",
+            .Array([.Array([.Str(s205.clone()), .Str(s201.clone())]), .Object([("searchTransactionHistory", .Bool(false))])]),
+        )
+        let c1 = older_req_count.with { c => c.load(std.sync.Ordering.Acquire) }
+        if c1 != c0 {
+            fail_msg = "getSignatureStatuses(false) called older"
+        } else {
+            let (_, j_yes) = app_http_post_rpc(
+                port,
+                "getSignatureStatuses",
+                .Array([
+                    .Array([.Str(s205.clone()), .Str(s201.clone()), .Str(s_none.clone())]),
+                    .Object([("searchTransactionHistory", .Bool(true))]),
+                ]),
+            )
+            let ok_splice = match json_field(j_yes, "result") {
+                .Some(res) => match json_field(res, "value") {
+                    .Some(.Array(vs)) => vs.len() == 3u64
+                        && (json_field(vs[0], "slot") ?? .Null).as_u64() == .Some(205u64)
+                        && (json_field(vs[1], "slot") ?? .Null).as_u64() == .Some(201u64)
+                        && (vs[2] is .Null),
+                    _ => false,
+                },
+                .None => false,
+            }
+            if !ok_splice {
+                fail_msg = "getSignatureStatuses(true) splice failed"
+            }
+        }
+    }
+
+    // 5. getSignaturesForAddress & REST GET /state/signatures stitching (overlap 203, 204!)
+    if fail_msg.is_empty() {
+        let (_, j_sigs) = app_http_post_rpc(
+            port,
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("limit", .Uint(20u64))])]),
+        )
+        let got = app_extract_sigs(json_field(j_sigs, "result") ?? .Null)
+        if got.len() != 6u64 || got[0] != s205 || got[1] != s204 || got[2] != s203 || got[3] != s202 || got[4] != s201 || got[5] != s200 {
+            fail_msg = "RPC getSignaturesForAddress stitch mismatch (len=${got.len()})"
+        }
+    }
+    if fail_msg.is_empty() {
+        let (st_r, j_r) = app_http_get_json_raw(port, "/state/signatures/${payer_b58}?limit=20")
+        let got_r = app_extract_sigs(json_field(j_r, "signatures") ?? .Null)
+        if st_r != 200u16 || got_r.len() != 6u64 || got_r[0] != s205 || got_r[2] != s203 || got_r[3] != s202 || got_r[5] != s200 {
+            fail_msg = "REST /state/signatures stitch mismatch (st=${st_r} len=${got_r.len()})"
+        }
+    }
+
+    // 6. REST /state/tx/:old_sig and /state/block/201 forwarding
+    if fail_msg.is_empty() {
+        let (st_tx, j_tx) = app_http_get_json_raw(port, "/state/tx/${s201}")
+        let (st_bk, j_bk) = app_http_get_json_raw(port, "/state/block/201")
+        if st_tx != 200u16 || json_field(j_tx, "source") != .Some(.Str("older-standin"))
+            || st_bk != 200u16 || json_field(j_bk, "source") != .Some(.Str("older-standin"))
+        {
+            fail_msg = "REST /state/tx or /state/block older fallback failed"
+        }
+    }
+
+    // Deterministically wait until the concurrent engine worker completes >= 30 batches (5s cap).
+    let waited_ms: u64 = 0u64
+    while waited_ms < 5_000u64 {
+        let cur = load_ok.with { c => c.load(std.sync.Ordering.Acquire) }
+        if cur >= 30u64 { break }
+        own_sleep_ms(20u64)
+        waited_ms += 20u64
+    }
+    load_stop.with { a => a.store(true, std.sync.Ordering.Release) }
+    let lrep = load_thread.join()
+    std.sync.Shared.release(move load_stop)
+    std.sync.Shared.release(move load_ok)
+    stop_flag.trigger()
+
+    LiveNormalReport {
+        ok: fail_msg.is_empty(),
+        engine_ok: lrep.ok_count,
+        engine_err: lrep.err_count,
+        fail_reason: move fail_msg,
+    }
+}
+
+test "app live multithreaded server with real tcp older stand-in and engine accounts load" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-app-older-live-")?
+        defer tmp.close_quiet()
+
+        let payer = test_key(0x31u8, 1u64)
+        let dest = test_key(0x32u8, 2u64)
+        let (server, keys) = app_seed_server_with_accounts_and_history(tmp.path(), payer, dest)?
+
+        let older_entries: Vec<AppMockSig> = [
+            AppMockSig { sig: codec.sig_to_base58(test_sig(204u64, 0u64)), slot: 204u64, block_time: 1_700_000_204i64 },
+            AppMockSig { sig: codec.sig_to_base58(test_sig(203u64, 0u64)), slot: 203u64, block_time: 1_700_000_203i64 },
+            AppMockSig { sig: codec.sig_to_base58(test_sig(202u64, 0u64)), slot: 202u64, block_time: 1_700_000_202i64 },
+            AppMockSig { sig: codec.sig_to_base58(test_sig(201u64, 0u64)), slot: 201u64, block_time: 1_700_000_201i64 },
+            AppMockSig { sig: codec.sig_to_base58(test_sig(200u64, 0u64)), slot: 200u64, block_time: 1_700_000_200i64 },
+        ]
+        let mock = start_app_mock_older(false, 200u64, move older_entries)?
+        let older_client = rpc_chain.HistoryOlderClient.from_url(mock.url)
+
+        let stop_flag = evloop.StopFlag.new()
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+        defer port_ch.release()
+        let port_tx = port_ch.sink()
+        let port_rx = port_ch.with_receiver { r => r.share() }
+
+        let coord_arg = LiveNormalCoordArg {
+            port_rx: move port_rx,
+            stop_flag: stop_flag.share(),
+            payer_b58: codec.key_to_base58(payer),
+            engine_body: build_engine_keys_body(keys.view_of(), 64u64),
+            older_req_count: mock.req_count.share(),
+        }
+        let coord = match std.sys.Thread.spawn(
+            move coord_arg,
+            std.sys.Thread.Options { name: .Some("m7-live-coord"), stack_bytes: .None },
+            live_normal_coord_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let LiveNormalCoordArg { port_rx: r2, stop_flag: sf2, older_req_count: rc2, .. } = move ret
+                r2.release()
+                sf2.release()
+                std.sync.Shared.release(move rc2)
+                port_tx.release()
+                stop_flag.release()
+                mock.shutdown()
+                assert false
+                return
+            },
+        }
+
+        let srv_res = try run_server_loop_with_older(mut server, older_client, stop_flag, .Some(move port_tx))
+        stop_flag.release()
+        let rep = coord.join()
+        mock.shutdown()
+
+        let _ = try std.sys.Stdio.write_out(
+            "[older_live_test] ok=${rep.ok} engine_ok=${rep.engine_ok} engine_err=${rep.engine_err} reason=${rep.fail_reason}\n",
+        )
+        assert srv_res.is_ok()
+        assert rep.ok
+        assert rep.engine_err == 0u64
+        assert rep.engine_ok >= 20u64
+    }
+}
+
+// ============================================================================
+// Test 3: Live Multithreaded Server Against HANGING Older Server (2,000 ms Timeout)
+//         Proving Main Poll Loop Never Blocks Under Concurrent 64-Key Engine Load
+// ============================================================================
+
+priv linear struct HangProbeArg {
+    port: u16
+    kind: u8 // 0=getFirstAvailableBlock, 1=getTransaction, 2=getSignaturesForAddress, 3=REST /state/signatures
+    arg_str: str
+}
+
+priv struct HangProbeReport {
+    ok: bool
+    elapsed_ms: u64
+}
+
+priv fn hang_probe_worker(move arg: HangProbeArg) -> HangProbeReport needs { std.sys.Net } {
+    let HangProbeArg { port, kind, arg_str } = move arg
+    let t0 = std.perf.now_ns()
+    let ok = false
+    if kind == 0u8 {
+        let (st, j) = app_http_post_rpc(port, "getFirstAvailableBlock", .Array([]))
+        ok = st == 200u16 && match json_field(j, "error") {
+            .Some(e) => (json_field(e, "code") ?? .Null).as_i64() == .Some(rpc_chain.ERR_OLDER_HISTORY_UNAVAILABLE),
+            .None => false,
+        }
+    } else if kind == 1u8 {
+        let (st, j) = app_http_post_rpc(port, "getTransaction", .Array([.Str(arg_str)]))
+        ok = st == 200u16 && match json_field(j, "error") {
+            .Some(e) => (json_field(e, "code") ?? .Null).as_i64() == .Some(rpc_chain.ERR_OLDER_HISTORY_UNAVAILABLE),
+            .None => false,
+        }
+    } else if kind == 2u8 {
+        let (st, j) = app_http_post_rpc(
+            port,
+            "getSignaturesForAddress",
+            .Array([.Str(arg_str), .Object([("limit", .Uint(10u64))])]),
+        )
+        ok = st == 200u16 && match json_field(j, "error") {
+            .Some(e) => (json_field(e, "code") ?? .Null).as_i64() == .Some(rpc_chain.ERR_OLDER_HISTORY_UNAVAILABLE),
+            .None => false,
+        }
+    } else {
+        let (st, _) = app_http_get_json_raw(port, "/state/signatures/${arg_str}?limit=10")
+        ok = st == 504u16
+    }
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    HangProbeReport { ok, elapsed_ms }
+}
+
+priv linear struct HangCoordArg {
+    port_rx: std.sync.Receiver<u16>
+    stop_flag: evloop.StopFlag
+    payer_b58: str
+    old_sig_b58: str
+    engine_body: str
+}
+
+priv struct HangCoordReport {
+    probes_ok: u64
+    max_probe_ms: u64
+    min_probe_ms: u64
+    engine_ok: u64
+    engine_err: u64
+    engine_p99_us: u64
+}
+
+priv fn live_hang_coord_entry(move arg: HangCoordArg) -> HangCoordReport needs { std.sys.Net, std.sys.Threads } {
+    let HangCoordArg { port_rx, stop_flag, payer_b58, old_sig_b58, engine_body } = move arg
+    defer port_rx.release()
+    defer stop_flag.release()
+
+    let port = match port_rx.recv_timeout(10_000_000_000u64) {
+        .Ok(p) => p,
+        .Err(_) => {
+            stop_flag.trigger()
+            return HangCoordReport { probes_ok: 0u64, max_probe_ms: 0u64, min_probe_ms: 0u64, engine_ok: 0u64, engine_err: 1u64, engine_p99_us: 0u64 }
+        },
+    }
+
+    // Start Rule-3 engine load (64 keys/req `POST /state/accounts`) BEFORE firing the 4 hanging probes!
+    let load_stop = std.sync.Shared.new(std.sync.Atomic.new(false))
+    let load_ok = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let load_arg = EngineLoadArg {
+        port,
+        body_text: engine_body,
+        expected_keys: 64u64,
+        stop: load_stop.share(),
+        ok_counter: load_ok.share(),
+    }
+    let load_thread = match std.sys.Thread.spawn(
+        move load_arg,
+        std.sys.Thread.Options { name: .Some("m7-hang-eng-load"), stack_bytes: .None },
+        engine_accounts_load_worker,
+    ) {
+        .Ok(t) => move t,
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            let EngineLoadArg { stop: s2, ok_counter: o2, .. } = move ret
+            std.sync.Shared.release(move s2)
+            std.sync.Shared.release(move o2)
+            std.sync.Shared.release(move load_stop)
+            std.sync.Shared.release(move load_ok)
+            stop_flag.trigger()
+            return HangCoordReport { probes_ok: 0u64, max_probe_ms: 0u64, min_probe_ms: 0u64, engine_ok: 0u64, engine_err: 1u64, engine_p99_us: 0u64 }
+        },
+    }
+
+    // Fire 4 concurrent hanging older requests across ShortHistoryPool + LongQueryPool simultaneously!
+    let p_args: Vec<(u8, str)> = [
+        (0u8, ""),
+        (1u8, old_sig_b58),
+        (2u8, payer_b58.clone()),
+        (3u8, payer_b58),
+    ]
+    let probe_threads: Vec<std.sys.Thread<HangProbeReport>> = []
+    for i in 0u64..p_args.len() {
+        let parg = HangProbeArg { port, kind: p_args[i].0, arg_str: p_args[i].1.clone() }
+        match std.sys.Thread.spawn(
+            move parg,
+            std.sys.Thread.Options { name: .Some("m7-hang-probe-${i}"), stack_bytes: .None },
+            hang_probe_worker,
+        ) {
+            .Ok(t) => probe_threads.push_linear(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let HangProbeArg { .. } = move ret
+            },
+        }
+    }
+
+    let probes_ok: u64 = 0u64
+    let max_ms: u64 = 0u64
+    let min_ms: u64 = 999_999u64
+    probe_threads.drain_with { move t =>
+        let r = t.join()
+        if r.ok { probes_ok += 1u64 }
+        if r.elapsed_ms > max_ms { max_ms = r.elapsed_ms }
+        if r.elapsed_ms < min_ms { min_ms = r.elapsed_ms }
+    }
+
+    load_stop.with { a => a.store(true, std.sync.Ordering.Release) }
+    let lrep = load_thread.join()
+    std.sync.Shared.release(move load_stop)
+    std.sync.Shared.release(move load_ok)
+    stop_flag.trigger()
+
+    HangCoordReport {
+        probes_ok,
+        max_probe_ms: max_ms,
+        min_probe_ms: min_ms,
+        engine_ok: lrep.ok_count,
+        engine_err: lrep.err_count,
+        engine_p99_us: lrep.p99_us,
+    }
+}
+
+test "app hanging older server 2s timeout never blocks main poll loop under engine load" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-app-older-hang-")?
+        defer tmp.close_quiet()
+
+        let payer = test_key(0x41u8, 1u64)
+        let dest = test_key(0x42u8, 2u64)
+        let (server, keys) = app_seed_server_with_accounts_and_history(tmp.path(), payer, dest)?
+
+        let hang_mock = start_app_mock_older(true, 200u64, [])?
+        // Use the REAL default 2,000 ms timeout!
+        let older_client = rpc_chain.HistoryOlderClient.from_url(hang_mock.url)
+
+        let stop_flag = evloop.StopFlag.new()
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+        defer port_ch.release()
+        let port_tx = port_ch.sink()
+        let port_rx = port_ch.with_receiver { r => r.share() }
+
+        let coord_arg = HangCoordArg {
+            port_rx: move port_rx,
+            stop_flag: stop_flag.share(),
+            payer_b58: codec.key_to_base58(payer),
+            old_sig_b58: codec.sig_to_base58(test_sig(199u64, 0u64)),
+            engine_body: build_engine_keys_body(keys.view_of(), 64u64),
+        }
+        let coord = match std.sys.Thread.spawn(
+            move coord_arg,
+            std.sys.Thread.Options { name: .Some("m7-hang-coord"), stack_bytes: .None },
+            live_hang_coord_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let HangCoordArg { port_rx: r2, stop_flag: sf2, .. } = move ret
+                r2.release()
+                sf2.release()
+                port_tx.release()
+                stop_flag.release()
+                hang_mock.shutdown()
+                assert false
+                return
+            },
+        }
+
+        let srv_res = try run_server_loop_with_older(mut server, older_client, stop_flag, .Some(move port_tx))
+        stop_flag.release()
+        let rep = coord.join()
+        hang_mock.shutdown()
+
+        let _ = try std.sys.Stdio.write_out(
+            "[older_hang_test] probes_ok=${rep.probes_ok} min_ms=${rep.min_probe_ms} max_ms=${rep.max_probe_ms} engine_ok=${rep.engine_ok} engine_err=${rep.engine_err} engine_p99_us=${rep.engine_p99_us}\n",
+        )
+        assert srv_res.is_ok()
+        // All 4 concurrent hanging older requests across both pools timed out cleanly in ~2s!
+        assert rep.probes_ok == 4u64
+        assert rep.min_probe_ms >= 1_800u64
+        assert rep.max_probe_ms <= 5_000u64
+        // Meanwhile Rule-3 engine `POST /state/accounts` (64 keys/req) ran freely on the main Poll loop!
+        assert rep.engine_err == 0u64
+        assert rep.engine_ok >= 40u64
+        assert rep.engine_p99_us < 50_000u64
+    }
+}

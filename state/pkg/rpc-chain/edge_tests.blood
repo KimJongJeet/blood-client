@@ -1,0 +1,972 @@
+/// Adversarial regression tests added during independent review of `rpc-chain`.
+/// Covers every bug fixed and every spec boundary across chain, blocks, transactions,
+/// signatures, fees, votes, leaders, Blood extensions, and REST helper formatters.
+namespace rpc_chain
+
+priv fn make_nonce_account_with_ver(ver: u32, state: u32, auth: codec.Key, bh: codec.Key) -> codec.StoredAccount {
+    let b = std.bytes.Bytes.with_capacity(80)
+    b.push_u32_le(ver)
+    b.push_u32_le(state)
+    b.push_bytes(auth.bytes)
+    b.push_bytes(bh.bytes)
+    b.push_u64_le(5_000u64)
+    codec.StoredAccount {
+        lamports: 1_447_680,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0,
+        data: std.bytes.Bytes.into_vec(move b),
+    }
+}
+
+priv fn build_transfer_with_seed_data(lamports: u64, seed: str, owner: codec.Key) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(11u32) // SystemProgram::TransferWithSeed
+    b.push_u64_le(lamports)
+    b.push_u64_le(seed.len())
+    b.push_str(seed)
+    b.push_bytes(owner.bytes)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "getInflationReward and unknown methods always return -32601 before minContextSlot" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-rev-32601-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    put_empty_block(mut hist, 500, 499, 1_798_000_000, 0)
+    let exact = tap.ExactState.new(500, 500)
+
+    // `getInflationReward` MUST always return `-32601`, even with unreachable or malformed `minContextSlot`!
+    let rw_high = try dispatch_chain_method(
+        "getInflationReward",
+        .Array([.Array([]), .Object([("minContextSlot", .Uint(999_999_999))])]),
+        store, mut hist, exact, bmanifest, sched,
+    )
+    if rw_high is .Err(e) { assert e.code == -32601 } else { assert false }
+
+    let rw_bad = try dispatch_chain_method(
+        "getInflationReward",
+        .Array([.Array([]), .Object([("minContextSlot", .Str("bad"))])]),
+        store, mut hist, exact, bmanifest, sched,
+    )
+    if rw_bad is .Err(e) { assert e.code == -32601 } else { assert false }
+
+    // Unknown methods MUST return `-32601`, never `-32016` or `-32602` from global `minContextSlot`!
+    let unk_high = try dispatch_chain_method(
+        "noSuchRpcMethod",
+        .Array([.Object([("minContextSlot", .Uint(999_999_999))])]),
+        store, mut hist, exact, bmanifest, sched,
+    )
+    if unk_high is .Err(e) { assert e.code == -32601 } else { assert false }
+
+    let unk_bad = try dispatch_chain_method(
+        "noSuchRpcMethod",
+        .Array([.Object([("minContextSlot", .Str("bad"))])]),
+        store, mut hist, exact, bmanifest, sched,
+    )
+    if unk_bad is .Err(e) { assert e.code == -32601 } else { assert false }
+
+    // Known chain method STILL enforces global `minContextSlot` -> `-32016`!
+    let slot_high = try dispatch_chain_method(
+        "getSlot",
+        .Array([.Object([("minContextSlot", .Uint(501))])]),
+        store, mut hist, exact, bmanifest, sched,
+    )
+    if slot_high is .Err(e) {
+        assert e.code == -32016
+        assert e.data == .Some(.Object([("contextSlot", .Uint(500))]))
+    } else {
+        assert false
+    }
+    }
+}
+
+test "getLatestBlockhash freshness missing blockTime finalized fallback max lag and minContextSlot recheck" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-rev-bh-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    // 1. Empty history + bank_state fallback with `commitment: "finalized"` MUST NOT leak unfinalized `bank_state.slot`!
+    let bmanifest = bank.BankManifest.empty()
+    bmanifest.slot = 10_000
+    bmanifest.block_height = 9_500
+    bmanifest.blockhash = test_hash(10_000)
+    let exact = tap.ExactState.new(10_000, 10_000)
+    let ctx = ChainContext.default_ctx()
+
+    // Confirmed succeeds using bank_state at 10_000
+    let ok_conf = try {
+        dispatch_chain_method_with_ctx("getLatestBlockhash", .Array([]), store, mut hist, exact, bmanifest, sched, ctx)?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert json_field(json_field(ok_conf.result, "context"), "slot") == .Uint(10_000)
+
+    // Finalized (`target = 10_000 - 32 = 9_968 < bank_state.slot`) MUST refuse `-32000`!
+    let bad_fin = try dispatch_chain_method_with_ctx(
+        "getLatestBlockhash",
+        .Array([.Object([("commitment", .Str("finalized"))])]),
+        store, mut hist, exact, bmanifest, sched, ctx,
+    )
+    if bad_fin is .Err(e) { assert e.code == -32000 } else { assert false }
+
+    // 2. Missing / zero `block_time` MUST NOT bypass freshness when `now_unix_secs` is set!
+    let _ = try hist.note_bank_anchor(10_000, 9_500, 1_000)
+    let _ = try hist.put_block(history.StoredBlockRecord {
+        slot: 10_001, parent_slot: 10_000, blockhash: test_hash(10_001), parent_blockhash: test_hash(10_000),
+        block_time: .None, block_height: 9_501, total_tx_count: 0, generation: 0, txs: [],
+    }, [])
+    ctx.now_unix_secs = .Some(1_800_000_000)
+    let none_bt = try dispatch_chain_method_with_ctx(
+        "getLatestBlockhash", .Array([]), store, mut hist, exact, bmanifest, sched, ctx,
+    )
+    if none_bt is .Err(e) { assert e.code == -32000 } else { assert false }
+
+    // 3. Stale `block_time` (16s old > 15s) refuses `-32000`; exact 15s old succeeds!
+    put_empty_block(mut hist, 10_002, 10_001, 1_800_000_000 - 16, 0)
+    let stale_bt = try dispatch_chain_method_with_ctx(
+        "getLatestBlockhash", .Array([]), store, mut hist, exact, bmanifest, sched, ctx,
+    )
+    if stale_bt is .Err(e) { assert e.code == -32000 } else { assert false }
+
+    put_empty_block(mut hist, 10_003, 10_002, 1_800_000_000 - 15, 0)
+    let fresh_bt = try {
+        dispatch_chain_method_with_ctx("getLatestBlockhash", .Array([]), store, mut hist, exact, bmanifest, sched, ctx)?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert json_field(json_field(fresh_bt.result, "context"), "slot") == .Uint(10_003)
+
+    // 4. `minContextSlot` re-check against actual found blockhash slot when finalized slot was skipped!
+    // Record block 10_006 with parent 10_003 (skipping 10_004 and 10_005), set votor_finalized = 10_005.
+    put_empty_block(mut hist, 10_006, 10_003, 1_800_000_000, 0)
+    ctx.votor_finalized_slot = 10_005
+    // Request finalized with minContextSlot = 10_005 -> at.slot = 10_005 passes initial check,
+    // but found canonical block <= 10_005 is 10_003 < 10_005 -> MUST refuse `-32016` with `contextSlot = 10_003`!
+    let recheck_err = try dispatch_chain_method_with_ctx(
+        "getLatestBlockhash",
+        .Array([.Object([("commitment", .Str("finalized")), ("minContextSlot", .Uint(10_005))])]),
+        store, mut hist, exact, bmanifest, sched, ctx,
+    )
+    if recheck_err is .Err(e) {
+        assert e.code == -32016
+        assert e.data == .Some(.Object([("contextSlot", .Uint(10_003))]))
+    } else {
+        assert false
+    }
+
+    // 5. `BLOCKHASH_MAX_LAG` (64) boundary: 64-slot skip succeeds, 65-slot skip refuses `-32000`!
+    put_empty_block(mut hist, 10_100, 10_006, 1_800_000_000, 0)
+    ctx.votor_finalized_slot = 10_006 + 64 // lag == 64 -> allowed!
+    let lag64 = try {
+        dispatch_chain_method_with_ctx(
+            "getLatestBlockhash",
+            .Array([.Object([("commitment", .Str("finalized"))])]),
+            store, mut hist, exact, bmanifest, sched, ctx,
+        )?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert json_field(json_field(lag64.result, "context"), "slot") == .Uint(10_006)
+
+    ctx.votor_finalized_slot = 10_006 + 65 // lag == 65 > 64 -> refused!
+    let lag65 = try dispatch_chain_method_with_ctx(
+        "getLatestBlockhash",
+        .Array([.Object([("commitment", .Str("finalized"))])]),
+        store, mut hist, exact, bmanifest, sched, ctx,
+    )
+    if lag65 is .Err(e) { assert e.code == -32000 } else { assert false }
+    }
+}
+
+test "isBlockhashValid exact 150-block boundary genesis root and Unknown vs Older" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-rev-ibv-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+    let exact = tap.ExactState.new(0, 0)
+
+    // Record 151 contiguous blocks starting from genesis slot 0 (parent_slot = 0) up to slot 150.
+    put_empty_block(mut hist, 0, 0, 1_798_000_000, 0)
+    for s in 1u64..151 {
+        put_empty_block(mut hist, s, s - 1, 1_798_000_000 + s.to_i64(), 0)
+    }
+
+    // Age 0 (slot 150) -> true
+    let v0 = try { dispatch_chain_method("isBlockhashValid", .Array([.Str(codec.key_to_base58(test_hash(150)))]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(v0, "value") == .Bool(true)
+
+    // Age 150 (slot 0, exact BLOCKHASH_LIFE) -> true
+    let v150 = try { dispatch_chain_method("isBlockhashValid", .Array([.Str(codec.key_to_base58(test_hash(0)))]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(v150, "value") == .Bool(true)
+
+    // Unknown hash with full 151-block chain (ages 0..=150 checked, even though slot 0 has parent_slot == 0) -> `false`, NOT `-32000`!
+    let v_old = try { dispatch_chain_method("isBlockhashValid", .Array([.Str(codec.key_to_base58(test_hash(99_999)))]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(v_old, "value") == .Bool(false)
+
+    // Advance one more block (slot 151): slot 0 is now age 151 -> `false`; slot 1 is age 150 -> `true`!
+    put_empty_block(mut hist, 151, 150, 1_798_000_151, 0)
+    let v_expired = try { dispatch_chain_method("isBlockhashValid", .Array([.Str(codec.key_to_base58(test_hash(0)))]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(v_expired, "value") == .Bool(false)
+    let v_edge = try { dispatch_chain_method("isBlockhashValid", .Array([.Str(codec.key_to_base58(test_hash(1)))]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(v_edge, "value") == .Bool(true)
+
+    // Introduce a missing block hole (slot 160 with parent 159 missing): unknown hash MUST refuse `-32000`!
+    put_empty_block(mut hist, 160, 159, 1_798_000_160, 0)
+    let v_hole_unk = try dispatch_chain_method("isBlockhashValid", .Array([.Str(codec.key_to_base58(test_hash(99_999)))]), store, mut hist, exact, bmanifest, sched)
+    if v_hole_unk is .Err(e) { assert e.code == -32000 } else { assert false }
+    // Hash at tip 160 itself is still valid!
+    let v_hole_tip = try { dispatch_chain_method("isBlockhashValid", .Array([.Str(codec.key_to_base58(test_hash(160)))]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(v_hole_tip, "value") == .Bool(true)
+    }
+}
+
+test "getBlock unknown previousBlockhash zero hash is_lasting slot0 getBlocks and blockProduction hole" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-rev-blk-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.from_turns(0, 0, [test_key(1), test_key(2)])
+    let ctx = ChainContext.default_ctx()
+
+    // 1. Slot 0 recorded alone: `getBlocks([0, 0])` MUST return `[0]`, not `[]`!
+    put_empty_block(mut hist, 0, 0, 1_798_000_000, 0)
+    let exact = tap.ExactState.new(0, 0)
+    let blks0 = try { dispatch_chain_method("getBlocks", .Array([.Uint(0), .Uint(0)]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert blks0 == .Array([.Uint(0)])
+
+    // 2. Block 50_010 whose parent 50_009 is NOT recorded (even though `parent_blockhash` is non-zero in record!):
+    //    `previousBlockhash` MUST be `11111111111111111111111111111111`, and `/v1/block` MUST NOT be `is_lasting`!
+    let _ = try hist.note_bank_anchor(50_009, 49_000, 100)
+    put_empty_block(mut hist, 50_010, 50_009, 1_798_050_010, 0)
+    put_empty_block(mut hist, 50_011, 50_010, 1_798_050_011, 0)
+    ctx.votor_finalized_slot = 50_011
+
+    let blk10 = try {
+        dispatch_chain_method_with_ctx(
+            "getBlock",
+            .Array([.Uint(50_010), .Object([("transactionDetails", .Str("none"))])]),
+            store, mut hist, exact, bmanifest, sched, ctx,
+        )?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert json_field(blk10.result, "previousBlockhash") == .Str("11111111111111111111111111111111")
+
+    let v1_10 = format_rest_v1_block("50010", .Some("none"), store, mut hist, exact, bmanifest, ctx)
+    assert v1_10.status == 200u16
+    assert !v1_10.is_lasting
+
+    // Block 50_011 DOES have recorded parent 50_010 -> real `previousBlockhash` AND `is_lasting == true`!
+    let blk11 = try {
+        dispatch_chain_method_with_ctx(
+            "getBlock",
+            .Array([.Uint(50_011), .Object([("transactionDetails", .Str("none"))])]),
+            store, mut hist, exact, bmanifest, sched, ctx,
+        )?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert json_field(blk11.result, "previousBlockhash") == .Str(codec.key_to_base58(test_hash(50_010)))
+    let v1_11 = format_rest_v1_block("50011", .Some("none"), store, mut hist, exact, bmanifest, ctx)
+    assert v1_11.status == 200u16
+    assert v1_11.is_lasting
+
+    // 3. `getBlockProduction` on a missing hole at `lastSlot = 50_008` breaks in O(1) and refuses `-32004`!
+    let bp_hole = try dispatch_chain_method_with_ctx(
+        "getBlockProduction",
+        .Array([.Object([("range", .Object([("firstSlot", .Uint(0)), ("lastSlot", .Uint(50_008))]))])]),
+        store, mut hist, exact, bmanifest, sched, ctx,
+    )
+    if bp_hole is .Err(e) { assert e.code == -32004 } else { assert false }
+    }
+}
+
+test "getTransaction 15-decimal token uiAmount precision padded unpaid fee and zstd raw frame" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-rev-tx-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    let slot: u64 = 60_000
+    let payer = test_key(15)
+    let dest = test_key(16)
+    let sig_tok = test_sig(slot, 0)
+    let sig_unp = test_sig(slot, 1)
+    let raw_tok = build_legacy_tx(sig_tok, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(slot - 1), 2, [0, 1], system_transfer_data(10).view_of())
+    let raw_unp = build_legacy_tx(sig_unp, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(slot - 1), 2, [0, 1], system_transfer_data(10).view_of())
+
+    put_empty_block(mut hist, slot - 1, slot - 2, 1_798_060_000, 0)
+    let _ = try hist.put_block(history.StoredBlockRecord {
+        slot, parent_slot: slot - 1, blockhash: test_hash(slot), parent_blockhash: test_hash(slot - 1),
+        block_time: .Some(1_798_060_001), block_height: 55_000, total_tx_count: 2, generation: 0,
+        txs: [
+            history.StoredTxRecord { rank: 0, signature: sig_tok, raw_tx: move raw_tok, has_memo: false },
+            history.StoredTxRecord { rank: 1, signature: sig_unp, raw_tx: move raw_unp, has_memo: false },
+        ],
+    }, [(payer, [0u32, 1u32])])
+
+    confirm_tx_2_peers(mut hist, slot, sig_tok, .None)
+    // Padded whitespace around unpaid error JSON
+    confirm_tx_2_peers(mut hist, slot, sig_unp, .Some("  \"AccountNotFound\"  "))
+
+    // Verified effect with 15-decimal non-zero `1e-15` AND zero `0` token balances, plus custom verified fee 7_500!
+    let eff = history.TxEffect {
+        fee: 7_500,
+        err_json: .None,
+        pre_balances: [1_000_000, 0, 1],
+        post_balances: [992_490, 10, 1],
+        pre_token_balances_json: "[{\"accountIndex\":0,\"mint\":\"Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB\",\"uiTokenAmount\":{\"amount\":\"1\",\"decimals\":15,\"uiAmount\":1e-15,\"uiAmountString\":\"0.000000000000001\"}},{\"accountIndex\":1,\"mint\":\"Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB\",\"uiTokenAmount\":{\"amount\":\"0\",\"decimals\":6,\"uiAmount\":0,\"uiAmountString\":\"0\"}}]",
+        post_token_balances_json: "[]",
+        log_messages: .Some(["Program 11111111111111111111111111111111 success"]),
+        inner_instructions_json: .Some("[]"),
+        compute_units: .Some(150),
+        return_data_json: .None,
+        verified: true,
+    }
+    let _ = try hist.put_effects(slot, 0, eff)
+
+    let exact = tap.ExactState.new(slot, slot)
+
+    // 1. 15-decimal non-zero `1e-15` MUST NOT be corrupted to `null`; zero balance MUST be `null`!
+    let tx_out = try {
+        dispatch_chain_method("getTransaction", .Array([.Str(codec.sig_to_base58(sig_tok))]), store, mut hist, exact, bmanifest, sched)?
+    } catch { _ => .Null }
+    let pre_tbs = json_field(json_field(tx_out, "meta"), "preTokenBalances")
+    let tb_small = json_at_cloned(pre_tbs, 0) ?? .Null
+    let tb_zero = json_at_cloned(pre_tbs, 1) ?? .Null
+    assert json_field(json_field(tb_small, "uiTokenAmount"), "uiAmount") == .Float(1e-15)
+    assert json_field(json_field(tb_zero, "uiTokenAmount"), "uiAmount") == .Null
+
+    // 2. Padded unpaid error reports `fee: 0` in BOTH `getTransaction` and `format_rest_state_tx`!
+    let unp_rpc = try {
+        dispatch_chain_method("getTransaction", .Array([.Str(codec.sig_to_base58(sig_unp))]), store, mut hist, exact, bmanifest, sched)?
+    } catch { _ => .Null }
+    assert json_field(json_field(unp_rpc, "meta"), "fee") == .Uint(0)
+
+    let unp_rest = format_rest_state_tx(codec.sig_to_base58(sig_unp), mut hist)
+    assert unp_rest.status == 200u16
+    assert json_field(unp_rest.body, "fee") == .Uint(0)
+
+    // `format_rest_state_tx` uses verified `TxEffect.fee` (7_500) when available!
+    let tok_rest = format_rest_state_tx(codec.sig_to_base58(sig_tok), mut hist)
+    assert tok_rest.status == 200u16
+    assert json_field(tok_rest.body, "fee") == .Uint(7_500)
+
+    // 3. RFC 8878 Zstd raw-block framing sanity across empty, small, and multi-block (>128 KiB) inputs.
+    let z_empty = encode_zstd_raw_frame([])
+    assert z_empty.len() == 12
+    assert std.bytes.load_u32_le(z_empty.view_of(), 0) == 0xFD2F_B528u32
+    assert z_empty[4] == 0xA0u8
+    assert std.bytes.load_u32_le(z_empty.view_of(), 5) == 0u32
+    assert z_empty[9] == 1u8 && z_empty[10] == 0u8 && z_empty[11] == 0u8
+
+    let big_payload = Vec.filled(131_073u64, 0xABu8)
+    let z_big = encode_zstd_raw_frame(big_payload.view_of())
+    // 4B magic + 1B fhd + 4B fcs + (3B hdr + 131_072B) + (3B hdr + 1B) = 131_088B
+    assert z_big.len() == 9 + 3 + 131_072 + 3 + 1
+    assert std.bytes.load_u32_le(z_big.view_of(), 5) == 131_073u32
+    // First block: Last_Block=0, Block_Type=0, Block_Size=131_072 (0x20000 << 3 = 0x100000 -> LE [0x00, 0x00, 0x10])
+    assert z_big[9] == 0x00u8 && z_big[10] == 0x00u8 && z_big[11] == 0x10u8
+    // Second block: Last_Block=1, Block_Type=0, Block_Size=1 (1 | (1 << 3) = 9 -> LE [0x09, 0x00, 0x00])
+    let blk2_off: u64 = 9 + 3 + 131_072
+    assert z_big[blk2_off] == 0x09u8 && z_big[blk2_off + 1] == 0x00u8 && z_big[blk2_off + 2] == 0x00u8
+    }
+}
+
+test "getSignatureStatuses 256/257 cap 31-confirmations cap and searchTransactionHistory" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-rev-st-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    let payer = test_key(25)
+    let dest = test_key(26)
+
+    // Volume 0: old tx at slot 500
+    let sig_old = test_sig(500, 0)
+    let raw_old = build_legacy_tx(sig_old, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(499), 2, [0, 1], system_transfer_data(1).view_of())
+    let _ = try hist.put_block(history.StoredBlockRecord {
+        slot: 500, parent_slot: 499, blockhash: test_hash(500), parent_blockhash: test_hash(499),
+        block_time: .Some(1_798_000_500), block_height: 500, total_tx_count: 1, generation: 0,
+        txs: [history.StoredTxRecord { rank: 0, signature: sig_old, raw_tx: move raw_old, has_memo: false }],
+    }, [(payer, [0u32])])
+    confirm_tx_2_peers(mut hist, 500, sig_old, .None)
+
+    // Volume 2: tx at slot 200_000 (past 32-slot finality floor) and recent tx at slot 200_004
+    // followed by 31 canonical blocks (200_005..=200_035) so `tip = 200_035`, `finalized = 200_003`,
+    // and Volume 0 (`[0, 100_000)`) lies strictly below `tip - 300` (`199_735`)!
+    let sig_floor = test_sig(200_000, 0)
+    let raw_floor = build_legacy_tx(sig_floor, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(199_999), 2, [0, 1], system_transfer_data(2).view_of())
+    let _ = try hist.put_block(history.StoredBlockRecord {
+        slot: 200_000, parent_slot: 500, blockhash: test_hash(200_000), parent_blockhash: test_hash(500),
+        block_time: .Some(1_798_200_000), block_height: 501, total_tx_count: 1, generation: 0,
+        txs: [history.StoredTxRecord { rank: 0, signature: sig_floor, raw_tx: move raw_floor, has_memo: false }],
+    }, [(payer, [0u32])])
+    confirm_tx_2_peers(mut hist, 200_000, sig_floor, .None)
+    for s in 200_001u64..200_004 {
+        put_empty_block(mut hist, s, s - 1, 1_798_000_000 + s.to_i64(), 0)
+    }
+    let sig_mid = test_sig(200_004, 0)
+    let raw_mid = build_legacy_tx(sig_mid, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(200_003), 2, [0, 1], system_transfer_data(3).view_of())
+    let _ = try hist.put_block(history.StoredBlockRecord {
+        slot: 200_004, parent_slot: 200_003, blockhash: test_hash(200_004), parent_blockhash: test_hash(200_003),
+        block_time: .Some(1_798_200_004), block_height: 505, total_tx_count: 1, generation: 0,
+        txs: [history.StoredTxRecord { rank: 0, signature: sig_mid, raw_tx: move raw_mid, has_memo: false }],
+    }, [(payer, [0u32])])
+    confirm_tx_2_peers(mut hist, 200_004, sig_mid, .None)
+    for s in 200_005u64..200_036 {
+        put_empty_block(mut hist, s, s - 1, 1_798_000_000 + s.to_i64(), 0)
+    }
+
+    let exact = tap.ExactState.new(200_035, 200_035)
+    let ctx = ChainContext.default_ctx()
+    // Stale Votor finality (`199_999`): `e285a77` 32-slot floor advances finalized to `200_003`, so
+    // `sig_floor` (200_000 <= 200_003) is finalized while `sig_mid` (200_004 > 200_003) is confirmed with 31!
+    ctx.votor_finalized_slot = 199_999
+
+    // 1. Confirmations at MAX_CONFIRMATIONS = 31 for `sig_mid`, finalized for `sig_floor`!
+    let st_cap = try {
+        dispatch_chain_method_with_ctx(
+            "getSignatureStatuses",
+            .Array([.Array([.Str(codec.sig_to_base58(sig_mid)), .Str(codec.sig_to_base58(sig_floor))])]),
+            store, mut hist, exact, bmanifest, sched, ctx,
+        )?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    let item0 = json_at_cloned(json_field(st_cap.result, "value"), 0) ?? .Null
+    assert json_field(item0, "confirmations") == .Uint(31)
+    assert json_field(item0, "confirmationStatus") == .Str("confirmed")
+    let item1 = json_at_cloned(json_field(st_cap.result, "value"), 1) ?? .Null
+    assert json_field(item1, "confirmations") == .Null
+    assert json_field(item1, "confirmationStatus") == .Str("finalized")
+
+    // 2. `searchTransactionHistory: false` misses old-volume tx `sig_old`; `true` finds it!
+    let st_no_hist = try {
+        dispatch_chain_method_with_ctx(
+            "getSignatureStatuses",
+            .Array([.Array([.Str(codec.sig_to_base58(sig_old))]), .Object([("searchTransactionHistory", .Bool(false))])]),
+            store, mut hist, exact, bmanifest, sched, ctx,
+        )?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert json_at_cloned(json_field(st_no_hist.result, "value"), 0) == .Some(.Null)
+
+    let st_with_hist = try {
+        dispatch_chain_method_with_ctx(
+            "getSignatureStatuses",
+            .Array([.Array([.Str(codec.sig_to_base58(sig_old))]), .Object([("searchTransactionHistory", .Bool(true))])]),
+            store, mut hist, exact, bmanifest, sched, ctx,
+        )?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    let old_item = json_at_cloned(json_field(st_with_hist.result, "value"), 0) ?? .Null
+    assert json_field(old_item, "slot") == .Uint(500)
+    assert json_field(old_item, "confirmations") == .Null
+    assert json_field(old_item, "confirmationStatus") == .Str("finalized")
+
+    // 3. Exact 256 signatures cap succeeds; 257 signatures refuses `-32602`!
+    let sig_str = codec.sig_to_base58(sig_mid)
+    let list_256: Vec<codec.JsonValue> = Vec.with_capacity(256)
+    for _ in 0u64..256 { list_256.push(.Str(sig_str.clone())) }
+    let ok_256 = try {
+        dispatch_chain_method_with_ctx("getSignatureStatuses", .Array([.Array(move list_256)]), store, mut hist, exact, bmanifest, sched, ctx)?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert json_array_len(json_field(ok_256.result, "value")) == .Some(256)
+
+    let list_257: Vec<codec.JsonValue> = Vec.with_capacity(257)
+    for _ in 0u64..257 { list_257.push(.Str(sig_str.clone())) }
+    let bad_257 = try dispatch_chain_method_with_ctx("getSignatureStatuses", .Array([.Array(move list_257)]), store, mut hist, exact, bmanifest, sched, ctx)
+    if bad_257 is .Err(e) { assert e.code == -32602 } else { assert false }
+    }
+}
+
+test "getSignaturesForAddress finalized cursor skips slots above at.slot and 1000/1001 limit" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-rev-sfa-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    let payer = test_key(35)
+    let dest = test_key(36)
+
+    // Record 5 finalized confirmed txs at slots 1_000..=1_004
+    for i in 0u64..5 {
+        let s = 1_000 + i
+        let sig = test_sig(s, 0)
+        let raw = build_legacy_tx(sig, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(s - 1), 2, [0, 1], system_transfer_data(10).view_of())
+        let _ = try hist.put_block(history.StoredBlockRecord {
+            slot: s, parent_slot: s - 1, blockhash: test_hash(s), parent_blockhash: test_hash(s - 1),
+            block_time: .Some(1_798_001_000 + i.to_i64()), block_height: 1_000 + i, total_tx_count: 1, generation: 0,
+            txs: [history.StoredTxRecord { rank: 0, signature: sig, raw_tx: move raw, has_memo: false }],
+        }, [(payer, [0u32])])
+        confirm_tx_2_peers(mut hist, s, sig, .None)
+    }
+
+    // Record 20 newer confirmed txs at slots 1_010..=1_029 (strictly above finalized = 1_004!)
+    let prev: u64 = 1_004
+    for i in 0u64..20 {
+        let s = 1_010 + i
+        let sig_a = test_sig(s, 0)
+        let sig_b = test_sig(s, 1)
+        let raw_a = build_legacy_tx(sig_a, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(prev), 2, [0, 1], system_transfer_data(20).view_of())
+        let raw_b = build_legacy_tx(sig_b, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(prev), 2, [0, 1], system_transfer_data(21).view_of())
+        let _ = try hist.put_block(history.StoredBlockRecord {
+            slot: s, parent_slot: prev, blockhash: test_hash(s), parent_blockhash: test_hash(prev),
+            block_time: .Some(1_798_001_010 + i.to_i64()), block_height: 1_005 + i, total_tx_count: 2, generation: 0,
+            txs: [
+                history.StoredTxRecord { rank: 0, signature: sig_a, raw_tx: move raw_a, has_memo: false },
+                history.StoredTxRecord { rank: 1, signature: sig_b, raw_tx: move raw_b, has_memo: false },
+            ],
+        }, [(payer, [0u32, 1u32])])
+        confirm_tx_2_peers(mut hist, s, sig_a, .None)
+        confirm_tx_2_peers(mut hist, s, sig_b, .None)
+        prev = s
+    }
+
+    let exact = tap.ExactState.new(1_029, 1_029)
+    let ctx = ChainContext.default_ctx()
+    ctx.votor_finalized_slot = 1_004
+
+    // 1. Finalized query skips all 40 txs in slots 1_010..=1_029 and returns exact 5 txs in slots 1_004..=1_000!
+    let fin_page = try {
+        dispatch_chain_method_with_ctx(
+            "getSignaturesForAddress",
+            .Array([.Str(codec.key_to_base58(payer)), .Object([("commitment", .Str("finalized")), ("limit", .Uint(5))])]),
+            store, mut hist, exact, bmanifest, sched, ctx,
+        )?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert json_array_len(fin_page.result) == .Some(5)
+    assert json_field(json_at_cloned(fin_page.result, 0) ?? .Null, "slot") == .Uint(1_004)
+    assert json_field(json_at_cloned(fin_page.result, 4) ?? .Null, "slot") == .Uint(1_000)
+
+    // 2. Finalized query with `before` in slot 1_020 (`> finalized`) still returns slots 1_004..=1_000!
+    let fin_b_above = try {
+        dispatch_chain_method_with_ctx(
+            "getSignaturesForAddress",
+            .Array([.Str(codec.key_to_base58(payer)), .Object([
+                ("commitment", .Str("finalized")),
+                ("before", .Str(codec.sig_to_base58(test_sig(1_020, 0)))),
+            ])]),
+            store, mut hist, exact, bmanifest, sched, ctx,
+        )?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert json_array_len(fin_b_above.result) == .Some(5)
+    assert json_field(json_at_cloned(fin_b_above.result, 0) ?? .Null, "slot") == .Uint(1_004)
+
+    // 3. Finalized query with `before` at slot 1_002 (`<= finalized`) returns `[1_001, 1_000]`!
+    let fin_b_below = try {
+        dispatch_chain_method_with_ctx(
+            "getSignaturesForAddress",
+            .Array([.Str(codec.key_to_base58(payer)), .Object([
+                ("commitment", .Str("finalized")),
+                ("before", .Str(codec.sig_to_base58(test_sig(1_002, 0)))),
+            ])]),
+            store, mut hist, exact, bmanifest, sched, ctx,
+        )?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert json_array_len(fin_b_below.result) == .Some(2)
+    assert json_field(json_at_cloned(fin_b_below.result, 0) ?? .Null, "slot") == .Uint(1_001)
+    assert json_field(json_at_cloned(fin_b_below.result, 1) ?? .Null, "slot") == .Uint(1_000)
+
+    // 4. `limit: 1000` accepted; `limit: 1001` refused `-32602`!
+    let ok_1000 = try dispatch_chain_method_with_ctx(
+        "getSignaturesForAddress",
+        .Array([.Str(codec.key_to_base58(payer)), .Object([("limit", .Uint(1_000))])]),
+        store, mut hist, exact, bmanifest, sched, ctx,
+    )
+    assert ok_1000 is .Ok(_)
+    let bad_1001 = try dispatch_chain_method_with_ctx(
+        "getSignaturesForAddress",
+        .Array([.Str(codec.key_to_base58(payer)), .Object([("limit", .Uint(1_001))])]),
+        store, mut hist, exact, bmanifest, sched, ctx,
+    )
+    if bad_1001 is .Err(e) { assert e.code == -32602 } else { assert false }
+    }
+}
+
+test "getRecentPrioritizationFees Agave max-of-min empty omission 128/129 cap and priority fee param checks" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-rev-fees-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+    let exact = tap.ExactState.new(0, 0)
+
+    let busy = test_key(1)
+    let quiet = test_key(2)
+    let other = test_key(3)
+    let unseen = test_key(4)
+
+    let ctx = ChainContext.default_ctx()
+    // Exact fixture from `state/src/events/lowest_fees.rs::the_lowest_price_of_a_block_and_of_what_it_writes`
+    ctx.fee_oracle.record_block(100, .Some(1_798_000_000_000), 3, [
+        FeeTxSample { micro_lamports_per_cu: 900, writable_accounts: [busy] },
+        FeeTxSample { micro_lamports_per_cu: 500, writable_accounts: [busy, quiet] },
+        FeeTxSample { micro_lamports_per_cu: 0, writable_accounts: [other] },
+    ])
+    ctx.fee_oracle.record_block(102, .Some(1_798_000_002_000), 2, [
+        FeeTxSample { micro_lamports_per_cu: 70, writable_accounts: [quiet] },
+        FeeTxSample { micro_lamports_per_cu: 80, writable_accounts: [busy] },
+    ])
+    // Empty block MUST be omitted from `getRecentPrioritizationFees`!
+    ctx.fee_oracle.record_block(103, .Some(1_798_000_003_000), 0, [])
+
+    let r_all = try { dispatch_chain_method_with_ctx("getRecentPrioritizationFees", .Array([]), store, mut hist, exact, bmanifest, sched, ctx)? } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert r_all.result == .Array([
+        .Object([("slot", .Uint(100)), ("prioritizationFee", .Uint(0))]),
+        .Object([("slot", .Uint(102)), ("prioritizationFee", .Uint(70))]),
+    ])
+
+    let r_busy = try { dispatch_chain_method_with_ctx("getRecentPrioritizationFees", .Array([.Array([.Str(codec.key_to_base58(busy))])]), store, mut hist, exact, bmanifest, sched, ctx)? } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert r_busy.result == .Array([
+        .Object([("slot", .Uint(100)), ("prioritizationFee", .Uint(500))]),
+        .Object([("slot", .Uint(102)), ("prioritizationFee", .Uint(80))]),
+    ])
+
+    let r_qo = try { dispatch_chain_method_with_ctx("getRecentPrioritizationFees", .Array([.Array([.Str(codec.key_to_base58(quiet)), .Str(codec.key_to_base58(other))])]), store, mut hist, exact, bmanifest, sched, ctx)? } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert r_qo.result == .Array([
+        .Object([("slot", .Uint(100)), ("prioritizationFee", .Uint(500))]),
+        .Object([("slot", .Uint(102)), ("prioritizationFee", .Uint(70))]),
+    ])
+
+    let r_qb = try { dispatch_chain_method_with_ctx("getRecentPrioritizationFees", .Array([.Array([.Str(codec.key_to_base58(quiet)), .Str(codec.key_to_base58(busy))])]), store, mut hist, exact, bmanifest, sched, ctx)? } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert r_qb.result == .Array([
+        .Object([("slot", .Uint(100)), ("prioritizationFee", .Uint(500))]),
+        .Object([("slot", .Uint(102)), ("prioritizationFee", .Uint(80))]),
+    ])
+
+    // Untouched account receives `block_lowest` (0 for 100, 70 for 102), NEVER 0 for 102!
+    let r_unseen = try { dispatch_chain_method_with_ctx("getRecentPrioritizationFees", .Array([.Array([.Str(codec.key_to_base58(unseen))])]), store, mut hist, exact, bmanifest, sched, ctx)? } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert r_unseen.result == .Array([
+        .Object([("slot", .Uint(100)), ("prioritizationFee", .Uint(0))]),
+        .Object([("slot", .Uint(102)), ("prioritizationFee", .Uint(70))]),
+    ])
+
+    // 128 accounts accepted; 129 refused `-32602`!
+    let k_str = codec.key_to_base58(busy)
+    let a128: Vec<codec.JsonValue> = Vec.with_capacity(128)
+    for _ in 0u64..128 { a128.push(.Str(k_str.clone())) }
+    assert (try dispatch_chain_method_with_ctx("getRecentPrioritizationFees", .Array([.Array(move a128)]), store, mut hist, exact, bmanifest, sched, ctx)) is .Ok(_)
+
+    let a129: Vec<codec.JsonValue> = Vec.with_capacity(129)
+    for _ in 0u64..129 { a129.push(.Str(k_str.clone())) }
+    let bad129 = try dispatch_chain_method_with_ctx("getRecentPrioritizationFees", .Array([.Array(move a129)]), store, mut hist, exact, bmanifest, sched, ctx)
+    if bad129 is .Err(e) { assert e.code == -32602 } else { assert false }
+
+    // `getPriorityFeeEstimate` rejects non-object `options` with `-32602`
+    let bad_opts = try dispatch_chain_method_with_ctx("getPriorityFeeEstimate", .Array([.Object([("options", .Uint(123))])]), store, mut hist, exact, bmanifest, sched, ctx)
+    if bad_opts is .Err(e) { assert e.code == -32602 } else { assert false }
+
+    // `blood_getPriorityFees` rejects primitive params with `-32602` and accepts `[{}]` cleanly
+    let bad_prim = try dispatch_chain_method_with_ctx("blood_getPriorityFees", .Str("bad"), store, mut hist, exact, bmanifest, sched, ctx)
+    if bad_prim is .Err(e) { assert e.code == -32602 } else { assert false }
+    let ok_empty_obj = try dispatch_chain_method_with_ctx("blood_getPriorityFees", .Array([.Object([])]), store, mut hist, exact, bmanifest, sched, ctx)
+    assert ok_empty_obj is .Ok(_)
+    }
+}
+
+test "getFeeForMessage saturation overflow stale durable nonce bad nonce version and >=128 signers" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-rev-feemsg-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    let bmanifest = bank.BankManifest.empty()
+    bmanifest.lamports_per_signature = 10_000
+
+    let payer = test_key(45)
+    let dest = test_key(46)
+    let nonce_key = test_key(47)
+    let nonce_bh = test_key(48)
+
+    for s in 1_000u64..1_305 {
+        put_empty_block(mut hist, s, s - 1, 1_798_000_000 + s.to_i64(), 0)
+    }
+
+    // 1. Huge v1 priority fee (`u64::MAX - 1_000`) with custom `lamports_per_signature = 10_000`:
+    //    `tot_5000` saturates at `u64::MAX`, so direct signature counting keeps `fee == u64::MAX` (never collapsing `base_sigs` to 0!).
+    let raw_v1_max = build_v1_transfer_tx(test_sig(1_304, 0), payer, dest, test_hash(1_304), 100, std.u64.MAX - 1_000, 200_000)
+    let msg_v1_max = raw_v1_max.view_of()[0..(raw_v1_max.len() - 64)]
+    let exact = tap.ExactState.new(1_304, 1_304)
+    let f_sat = try {
+        dispatch_chain_method("getFeeForMessage", .Array([.Str(codec.base64_encode(msg_v1_max))]), store, mut hist, exact, bmanifest, sched)?
+    } catch { _ => .Null }
+    assert json_field(f_sat, "value") == .Uint(std.u64.MAX)
+
+    // 2. Corrupted message header with `>= 128` signers (`0x81`) MUST refuse `-32602`!
+    let bad_hdr_msg = codec.base64_encode([0x80u8, 0x81u8, 0u8, 0u8, 1u8])
+    let f_bad_sigs = try dispatch_chain_method("getFeeForMessage", .Array([.Str(bad_hdr_msg)]), store, mut hist, exact, bmanifest, sched)
+    if f_bad_sigs is .Err(e) { assert e.code == -32602 } else { assert false }
+
+    // 3. Durable nonce with invalid version `2` returns `value: null`!
+    let _ = try store.apply_layer(accounts.LayerBatch {
+        base_slot: 0, slot: 1_304,
+        changes: [accounts.AccountChange { key: nonce_key, account: .Some(make_nonce_account_with_ver(2u32, 1u32, payer, nonce_bh)) }],
+        expected_lthash: .None,
+    })
+    let adv_nonce_msg = build_b64_msg_legacy(nonce_bh, payer, codec.SYSTEM_PROGRAM_ID, [4u8, 0u8, 0u8, 0u8])
+    // Note: `build_b64_msg_legacy` uses `test_key(99)` as accounts[0] for AdvanceNonce, so store nonce at `test_key(99)`!
+    let _ = try store.apply_layer(accounts.LayerBatch {
+        base_slot: 1_304, slot: 1_305,
+        changes: [accounts.AccountChange { key: test_key(99), account: .Some(make_nonce_account_with_ver(2u32, 1u32, payer, nonce_bh)) }],
+        expected_lthash: .None,
+    })
+    let exact2 = tap.ExactState.new(1_305, 1_305)
+    let f_bad_ver = try {
+        dispatch_chain_method("getFeeForMessage", .Array([.Str(adv_nonce_msg.clone())]), store, mut hist, exact2, bmanifest, sched)?
+    } catch { _ => .Null }
+    assert json_field(f_bad_ver, "value") == .Null
+
+    // 4. Valid nonce version 1, but `hist.tip_slot()` jumps > 1,500 slots ahead of `exact.exact_slot` while `exact.tip_slot` lags -> MUST refuse `-32016`!
+    let _ = try store.apply_layer(accounts.LayerBatch {
+        base_slot: 1_305, slot: 1_306,
+        changes: [accounts.AccountChange { key: test_key(99), account: .Some(make_nonce_account_with_ver(1u32, 1u32, payer, nonce_bh)) }],
+        expected_lthash: .None,
+    })
+    let exact_lag = tap.ExactState.new(1_306, 1_306)
+    put_empty_block(mut hist, 3_500, 1_304, 1_798_003_500, 0)
+    let f_stale_nonce = try dispatch_chain_method("getFeeForMessage", .Array([.Str(adv_nonce_msg)]), store, mut hist, exact_lag, bmanifest, sched)
+    if f_stale_nonce is .Err(e) { assert e.code == -32016 } else { assert false }
+    }
+}
+
+test "votes stake non-fabrication exact coverage prior_voters bool slotLeaders bounds SIMD-0525 tiebreak and fork-safe bank fallback" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-rev-votes-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+
+    let ep: u64 = 10
+    let ep_start: u64 = ep * 432_000
+    let v1 = test_key(61)
+    let n1 = test_key(62)
+
+    // 1. `getBlockCommitment` when ONLY `epoch + 1` has stakes (and `epoch` is missing) MUST refuse `-32000`!
+    let bmanifest = bank.BankManifest.empty()
+    bmanifest.slot = ep_start + 50
+    bmanifest.epoch = ep
+    bmanifest.epoch_stakes = [(ep + 1, [bank.EpochVoteStake { vote_pubkey: v1, node_pubkey: n1, stake: 999_999, bls_pubkey: .None }])]
+    let sched = leaders.LeaderScheduleCache.empty()
+    let exact = tap.ExactState.new(ep_start + 50, ep_start + 50)
+
+    let bc_miss = try dispatch_chain_method("getBlockCommitment", .Array([.Uint(ep_start + 50)]), store, mut hist, exact, bmanifest, sched)
+    if bc_miss is .Err(e) { assert e.code == -32000 } else { assert false }
+
+    // 2. `parse_vote_state` rejects V3 vote account with invalid `prior_voters.is_empty` bool byte `2`!
+    let v3_data = make_vote_account_data(3, n1, 5, ep_start + 49)
+    // Locate `prior_voters.is_empty` offset in `make_vote_account_data(3, ...)`:
+    // ver(4) + node(32) + withdrawer(32) + comm(1) + votes_len(8) + 2*13(26) + root(1+8=9) + auth_voters(8+40=48) = 160;
+    // prior_voters = 32*48 + 8 + 1 -> bool byte is at 160 + 32*48 + 8 = 1704!
+    assert parse_vote_state(v3_data.view_of()) is .Some(_)
+    let bad_v3 = v3_data.clone()
+    bad_v3[1704] = 2u8
+    assert parse_vote_state(bad_v3.view_of()) is .None
+
+    // 3. `getVoteAccounts`: uncovered vote account (when `exact.covers_all()` is false) goes into `unknownVoteAccounts`!
+    bmanifest.epoch_stakes = [
+        (ep, [bank.EpochVoteStake { vote_pubkey: v1, node_pubkey: n1, stake: 500_000, bls_pubkey: .None }]),
+        (ep + 1, [bank.EpochVoteStake { vote_pubkey: v1, node_pubkey: n1, stake: 500_000, bls_pubkey: .None }]),
+    ]
+    let _ = try store.apply_layer(accounts.LayerBatch {
+        base_slot: 0, slot: ep_start + 50,
+        changes: [accounts.AccountChange {
+            key: v1,
+            account: .Some(codec.StoredAccount {
+                lamports: 27_000_000, owner: codec.VOTE_PROGRAM_ID, executable: false, rent_epoch: 0,
+                data: move v3_data,
+            }),
+        }],
+        expected_lthash: .None,
+    })
+    // Simulate a Rule 5 non-covering `ExactState` (`base > prev_exact` -> reset_all, covers_all == false,
+    // `is_in_doubt(v1) == false` yet `v1` is NOT covered at `exact_slot`!)
+    let partial_exact = tap.ExactState.new(ep_start + 40, ep_start + 40)
+    let _ = partial_exact.step_layer(ep_start + 45, ep_start + 50, [])
+    assert !partial_exact.covers_all()
+    assert !partial_exact.is_in_doubt(v1)
+    let va_part = try { dispatch_chain_method("getVoteAccounts", .Array([]), store, mut hist, partial_exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(va_part, "current") == .Array([])
+    assert json_field(va_part, "unknownVoteAccounts") == .Array([.Str(codec.key_to_base58(v1))])
+
+    // 4. `getSlotLeader` when `tip = 10` (< 32) and `commitment: "finalized"` (`at.slot == 0`) MUST NOT jump to epoch 10's `sched.first_slot`!
+    put_empty_block(mut hist, 10, 9, 1_798_000_010, 0)
+    let sched_ep10 = leaders.LeaderScheduleCache.from_turns(ep, ep_start, [n1])
+    let sl_fin0 = try dispatch_chain_method(
+        "getSlotLeader",
+        .Array([.Object([("commitment", .Str("finalized"))])]),
+        store, mut hist, tap.ExactState.new(10, 10), bank.BankManifest.empty(), sched_ep10,
+    )
+    if sl_fin0 is .Err(e) { assert e.code == -32000 } else { assert false }
+
+    // 5. `getSlotLeaders` overflow guard and exact 5000 cap
+    let sl_ovf = try dispatch_chain_method("getSlotLeaders", .Array([.Uint(std.u64.MAX - 5), .Uint(10)]), store, mut hist, exact, bmanifest, sched_ep10)
+    if sl_ovf is .Err(e) { assert e.code == -32602 } else { assert false }
+    let sl_cap = try { dispatch_chain_method("getSlotLeaders", .Array([.Uint(ep_start), .Uint(5_000)]), store, mut hist, exact, bmanifest, sched_ep10)? } catch { _ => .Null }
+    assert json_array_len(sl_cap) == .Some(4)
+
+    // 6. `getInflationRate` same-slot SIMD-0525 tie-breaker: both 350ms and 200ms activated at slot 432_000 -> 200ms wins!
+    let (store_i, hist_i) = make_test_stores("${tmp.path()}/infl_tie")
+    let _ = try store_i.apply_layer(accounts.LayerBatch {
+        base_slot: 0, slot: 432_000 * 200,
+        changes: [
+            accounts.AccountChange { key: SIMD_0525_350MS, account: .Some(make_feature_acct(432_000)) },
+            accounts.AccountChange { key: SIMD_0525_200MS, account: .Some(make_feature_acct(432_000)) },
+        ],
+        expected_lthash: .None,
+    })
+    let bm_infl = bank.BankManifest.empty()
+    bm_infl.slot = 432_000 * 200
+    bm_infl.epoch = 200
+    let rate_tie = try {
+        dispatch_chain_method("getInflationRate", .Array([]), store_i, mut hist_i, tap.ExactState.new(bm_infl.slot, bm_infl.slot), bm_infl, sched)?
+    } catch { _ => .Null }
+    // Under 200ms (157.78M slots/yr), 199 epochs (~85.968M slots) is ~0.545 yr; under 350ms (90.16M slots/yr) it's ~0.953 yr.
+    // 0.08 * 0.85^0.545 ≈ 0.0732 vs 0.08 * 0.85^0.953 ≈ 0.0685! Verify 200ms won (`total > 0.071`)!
+    if json_field(rate_tie, "total") is .Float(tot) {
+        assert tot > 0.071 && tot < 0.076
+    } else {
+        assert false
+    }
+
+    // 7. Fork-safe `bank_state` fallback: if `hist` skipped `bank_state.slot` (slot 10_005 skipped by 10_006 parent=10_004),
+    //    `getBlockHeight` / `getEpochInfo` MUST NOT fabricate `bank_state.block_height`!
+    let (store_f, hist_f) = make_test_stores("${tmp.path()}/fork_bank")
+    put_empty_block(mut hist_f, 10_004, 10_003, 1_798_000_004, 0)
+    put_empty_block(mut hist_f, 10_006, 10_004, 1_798_000_006, 0)
+    let bm_fork = bank.BankManifest.empty()
+    bm_fork.slot = 10_005
+    bm_fork.block_height = 9_999
+    bm_fork.transaction_count = 777_777
+    let ctx_f = ChainContext.default_ctx()
+    ctx_f.votor_finalized_slot = 10_005
+    let bh_fork = try dispatch_chain_method_with_ctx(
+        "getBlockHeight",
+        .Array([.Object([("commitment", .Str("finalized"))])]),
+        store_f, mut hist_f, tap.ExactState.new(10_005, 10_005), bm_fork, sched, ctx_f,
+    )
+    if bh_fork is .Err(e) { assert e.code == -32000 } else { assert false }
+    let ei_fork = try {
+        dispatch_chain_method_with_ctx(
+            "getEpochInfo",
+            .Array([.Object([("commitment", .Str("finalized"))])]),
+            store_f, mut hist_f, tap.ExactState.new(10_005, 10_005), bm_fork, sched, ctx_f,
+        )?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert json_get_cloned(ei_fork.result, "blockHeight") is .None
+    assert json_get_cloned(ei_fork.result, "transactionCount") is .None
+    }
+}
+
+test "blood extensions strict params stale/closed account proof live freshness TransferWithSeed and REST stale address" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-rev-blood-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    let funder = test_key(71)
+    let base_k = test_key(72)
+    let target = test_key(73)
+    let closed_k = test_key(74)
+
+    // Store closed (lamports == 0) account & live account at slot 1_000
+    let _ = try store.apply_layer(accounts.LayerBatch {
+        base_slot: 0, slot: 1_000,
+        changes: [
+            accounts.AccountChange {
+                key: closed_k,
+                account: .Some(codec.StoredAccount {
+                    lamports: 0, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0, data: [],
+                }),
+            },
+            accounts.AccountChange {
+                key: target,
+                account: .Some(codec.StoredAccount {
+                    lamports: 5_000, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0, data: [],
+                }),
+            },
+        ],
+        expected_lthash: .None,
+    })
+
+    // Record a TransferWithSeed (tag 11) from `funder` -> `target` at slot 1_000!
+    let sig_tws = test_sig(1_000, 0)
+    let tws_data = build_transfer_with_seed_data(2_500_000, "vault", codec.SYSTEM_PROGRAM_ID)
+    let raw_tws = build_legacy_tx(
+        sig_tws,
+        funder,
+        [base_k, target, codec.SYSTEM_PROGRAM_ID],
+        1,
+        test_hash(999),
+        3,
+        [0, 1, 2],
+        tws_data.view_of(),
+    )
+    let _ = try hist.put_block(history.StoredBlockRecord {
+        slot: 1_000, parent_slot: 999, blockhash: test_hash(1_000), parent_blockhash: test_hash(999),
+        block_time: .Some(1_798_001_000), block_height: 900, total_tx_count: 1, generation: 0,
+        txs: [history.StoredTxRecord { rank: 0, signature: sig_tws, raw_tx: move raw_tws, has_memo: false }],
+    }, [(funder, [0u32]), (target, [0u32])])
+
+    let exact = tap.ExactState.new(1_000, 1_000)
+    let ctx = ChainContext.default_ctx()
+
+    // 1. `blood_getFundingAncestry` detects System::TransferWithSeed!
+    let anc = try {
+        dispatch_chain_method_with_ctx("blood_getFundingAncestry", .Array([.Str(codec.key_to_base58(target))]), store, mut hist, exact, bmanifest, sched, ctx)?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert json_field(anc.result, "hops") == .Uint(1)
+    assert json_field(json_field(anc.result, "rootFunder"), "address") == .Str(codec.key_to_base58(funder))
+    assert json_field(json_field(anc.result, "rootFunder"), "lamports") == .Uint(2_500_000)
+
+    // 2. `blood_getProof` strict type rejection (`-32602`) on malformed fields & primitive params!
+    let bad_proof_params: [codec.JsonValue; 6] = [
+        .Bool(true),
+        .Array([.Object([("slot", .Str("1000"))])]),
+        .Array([.Object([("epoch", .Str("1"))])]),
+        .Array([.Object([("type", .Uint(5))])]),
+        .Array([.Object([("limit", .Str("ten"))])]),
+        .Array([.Object([("pubkey", .Uint(123))])]),
+    ]
+    for bp in bad_proof_params {
+        let r = try dispatch_chain_method_with_ctx("blood_getProof", bp, store, mut hist, exact, bmanifest, sched, ctx)
+        if r is .Err(e) { assert e.code == -32602 } else { assert false }
+    }
+
+    // 3. `blood_getEpochValidators` rejects primitive params with `-32602`!
+    let bad_ev = try dispatch_chain_method_with_ctx("blood_getEpochValidators", .Str("bad"), store, mut hist, exact, bmanifest, sched, ctx)
+    if bad_ev is .Err(e) { assert e.code == -32602 } else { assert false }
+
+    // 4. `blood_getProof("account")` normalizes closed (`lamports == 0`) account to non-existent!
+    let closed_proof = try {
+        dispatch_chain_method_with_ctx("blood_getProof", .Array([.Str(codec.key_to_base58(closed_k))]), store, mut hist, exact, bmanifest, sched, ctx)?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert json_field(closed_proof.result, "account") == .Null
+
+    // 5. `blood_getLive` withholds stale blockhash when wall clock shows tip block > 15s old!
+    ctx.now_unix_secs = .Some(1_798_001_000 + 30)
+    let live_stale = try {
+        dispatch_chain_method_with_ctx("blood_getLive", .Array([]), store, mut hist, exact, bmanifest, sched, ctx)?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert json_field(live_stale.result, "blockhash") == .Null
+
+    // 6. When `hist.tip_slot()` advances > 1,500 slots ahead of `exact.exact_slot` (while `exact.tip_slot` lags):
+    //    - `blood_getProof("account")` MUST refuse `-32016`!
+    //    - `format_rest_state_address` MUST report `known: false, sure: false`!
+    put_empty_block(mut hist, 3_000, 1_000, 1_798_003_000, 0)
+    let stale_proof = try dispatch_chain_method_with_ctx("blood_getProof", .Array([.Str(codec.key_to_base58(target))]), store, mut hist, exact, bmanifest, sched, ctx)
+    if stale_proof is .Err(e) { assert e.code == -32016 } else { assert false }
+
+    let stale_rest_addr = format_rest_state_address(codec.key_to_base58(target), .None, .None, .Some(10), store, exact, mut hist)
+    assert stale_rest_addr.status == 200u16
+    assert json_field(json_field(stale_rest_addr.body, "account"), "known") == .Bool(false)
+    assert json_field(json_field(stale_rest_addr.body, "account"), "sure") == .Bool(false)
+    assert json_field(json_field(stale_rest_addr.body, "account"), "found") == .Bool(false)
+    }
+}

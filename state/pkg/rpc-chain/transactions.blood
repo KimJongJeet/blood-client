@@ -1,0 +1,1469 @@
+/// `getTransaction`, `TxForm` formatting (`json`/`jsonParsed`/`base64`/`base58`/`base64+zstd`),
+/// exact ALT resolution (live `AccountStore` + `history.get_closed_alt`), key ordering
+/// (`static ++ writable_alt ++ readonly_alt`), `meta` safety (`null` until result known;
+/// `preBalances`/`postBalances`/`preTokenBalances`/`postTokenBalances` NEVER `null`), and `is_lasting`.
+namespace rpc_chain
+
+priv const TX_TOP_LEVEL: u64 = 1
+priv const TX_VERSIONED_BIT: u8 = 0x80
+priv const ALT_HEADER_LEN: u64 = 56
+/// How many slots behind finalized an effect may still arrive (`state/src/rpc/blocks.rs`, `65d3f8a`).
+pub const EFFECTS_TOLD_WITHIN: u64 = tap.ENGINE_TOLD_WITHIN_SLOTS
+
+priv const TX_ENCODINGS: [str; 5] = ["json", "jsonParsed", "base64", "base58", "base64+zstd"]
+
+@derive(Copy, Eq)
+pub enum TxEncoding {
+    Json
+    JsonParsed
+    Base64
+    Base64Zstd
+    Base58
+}
+
+@derive(Copy, Eq)
+pub struct TxForm {
+    pub encoding: TxEncoding
+    pub max_version: Option<u8>
+}
+
+pub fn TxForm.read(config: Option<codec.JsonValue>) -> TxForm fails { ChainRpcError } {
+    let enc_str = word_param(config, "encoding", "json", TX_ENCODINGS)?
+    let encoding: TxEncoding = if enc_str == "jsonParsed" {
+        .JsonParsed
+    } else if enc_str == "base64" {
+        .Base64
+    } else if enc_str == "base64+zstd" {
+        .Base64Zstd
+    } else if enc_str == "base58" {
+        .Base58
+    } else {
+        .Json
+    }
+
+    let max_version: Option<u8> = match config {
+        .Some(c) => {
+            match json_get_cloned(c, "maxSupportedTransactionVersion") {
+                .None => .None,
+                .Some(.Null) => .None,
+                .Some(v) => {
+                    let .Some(n) = v.as_u64() else {
+                        fail ChainRpcError.params("maxSupportedTransactionVersion must be an integer up to 255")
+                    }
+                    if n > 255 {
+                        fail ChainRpcError.params("maxSupportedTransactionVersion must be an integer up to 255")
+                    }
+                    .Some(n.to_u8())
+                },
+            }
+        },
+        .None => .None,
+    }
+
+    TxForm { encoding, max_version }
+}
+
+/// Resolved transaction keys & writability flags with exact Solana ordering:
+/// `static_keys ++ loaded_writable_alt_keys ++ loaded_readonly_alt_keys`.
+pub struct ResolvedTx {
+    pub parsed: codec.ParsedTx
+    pub all_keys: Vec<codec.Key>
+    pub loaded_writable_count: u64
+    pub loaded_readonly_count: u64
+    pub alt_resolved: bool
+    pub effective_writable: Vec<bool>
+}
+
+/// Extracts raw version number from wire bytes (handles legacy -> `.None`, v0 -> `.Some(0)`,
+/// v1 `0x81` -> `.Some(1)`, and unknown future versions like `0x82` -> `.Some(2)`).
+pub fn raw_tx_version(raw: [u8]) -> Option<u8> {
+    if raw.is_empty() {
+        return .None
+    }
+    let first = raw[0]
+    let msg_byte: u8 = if (first & TX_VERSIONED_BIT) != 0 {
+        first
+    } else {
+        // Legacy / v0: first byte is compact-u16 sig count (< 128 -> 1 byte).
+        let msg_at = 1u64 + first.to_u64() * 64u64
+        if msg_at >= raw.len() {
+            return .None
+        }
+        raw[msg_at]
+    }
+    if (msg_byte & TX_VERSIONED_BIT) != 0 {
+        .Some(msg_byte & 0x7fu8)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_alt_account_addresses(acc: codec.StoredAccount) -> Option<Vec<codec.Key>> {
+    if acc.lamports == 0 || acc.owner != codec.ALT_PROGRAM_ID || acc.data.len() < ALT_HEADER_LEN {
+        return .None
+    }
+    let body_len = acc.data.len() - ALT_HEADER_LEN
+    let count = body_len / 32
+    let out: Vec<codec.Key> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let off = ALT_HEADER_LEN + i * 32
+        let k_res = try codec.Key.from_slice(acc.data.view_of(), off)
+        if k_res is .Ok(k) {
+            out.push(k)
+        } else {
+            return .None
+        }
+    }
+    .Some(move out)
+}
+
+/// Reads address lookup table entries from `AccountStore` (live ALT account) or falls back
+/// to `history.get_closed_alt(alt_key)` if closed (`docs/rpc.md` Section 4).
+priv fn lookup_alt_addresses(
+    alt_key: codec.Key,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+) -> Option<Vec<codec.Key>> needs { std.sys.Fs } {
+    let acc_res = try store.get(alt_key)
+    if acc_res is .Ok(.Some(acc)) {
+        if parse_alt_account_addresses(acc) is .Some(addrs) {
+            return .Some(move addrs)
+        }
+    }
+    hist.get_closed_alt(alt_key)
+}
+
+/// Reads address lookup table entries from an immutable `AccountSnapshotView` (live ALT)
+/// or falls back to `history.get_closed_alt(alt_key)` if closed.
+priv fn lookup_alt_addresses_view(
+    alt_key: codec.Key,
+    acct_view: accounts.AccountSnapshotView,
+    hist: history.HistoryStore,
+) -> Option<Vec<codec.Key>> needs { std.sys.Fs } {
+    let acc_res = try acct_view.get(alt_key)
+    if acc_res is .Ok(.Some(acc)) {
+        if parse_alt_account_addresses(acc) is .Some(addrs) {
+            return .Some(move addrs)
+        }
+    }
+    hist.get_closed_alt(alt_key)
+}
+
+priv fn clone_opt_keys(opt: Option<Vec<codec.Key>>) -> Option<Vec<codec.Key>> {
+    match opt {
+        .Some(ks) => .Some(ks.view_of().to_vec()),
+        .None => .None,
+    }
+}
+
+priv fn lookup_alt_addresses_cached(
+    alt_key: codec.Key,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+    mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
+) -> Option<Vec<codec.Key>> needs { std.sys.Fs } {
+    if alt_cache.get_view(alt_key) is .Some(cached) {
+        return clone_opt_keys(cached)
+    }
+    let resolved = lookup_alt_addresses(alt_key, store, hist)
+    alt_cache.insert(alt_key, clone_opt_keys(resolved))
+    move resolved
+}
+
+priv fn lookup_alt_addresses_view_cached(
+    alt_key: codec.Key,
+    acct_view: accounts.AccountSnapshotView,
+    hist: history.HistoryStore,
+    mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
+) -> Option<Vec<codec.Key>> needs { std.sys.Fs } {
+    if alt_cache.get_view(alt_key) is .Some(cached) {
+        return clone_opt_keys(cached)
+    }
+    let resolved = lookup_alt_addresses_view(alt_key, acct_view, hist)
+    alt_cache.insert(alt_key, clone_opt_keys(resolved))
+    move resolved
+}
+
+priv fn finish_resolve_tx(
+    move parsed: codec.ParsedTx,
+    move all_keys: Vec<codec.Key>,
+    loaded_w_count: u64,
+    loaded_r_count: u64,
+    alt_resolved: bool,
+) -> ResolvedTx {
+    let static_count = parsed.account_keys.len()
+    let total_keys = all_keys.len()
+    let has_upgradeable = false
+    for k in all_keys {
+        if k == codec.BPF_LOADER_UPGRADEABLE {
+            has_upgradeable = true
+            break
+        }
+    }
+    let invoked: Vec<bool> = Vec.filled(total_keys, false)
+    for ix in parsed.instructions {
+        let pidx = ix.program_id_index.to_u64()
+        if pidx < total_keys {
+            invoked[pidx] = true
+        }
+    }
+
+    let num_req_sigs = parsed.num_required_signatures.to_u64()
+    let num_ro_signed = parsed.num_readonly_signed.to_u64()
+    let num_ro_unsigned = parsed.num_readonly_unsigned.to_u64()
+    let w_signed_end = if num_ro_signed <= num_req_sigs { num_req_sigs - num_ro_signed } else { 0 }
+    let w_unsigned_end = if num_ro_unsigned <= static_count { static_count - num_ro_unsigned } else { 0 }
+
+    let effective_writable: Vec<bool> = Vec.with_capacity(total_keys)
+    for i in 0u64..total_keys {
+        let raw_w = if i < num_req_sigs {
+            i < w_signed_end
+        } else if i < static_count {
+            i < w_unsigned_end
+        } else if i < static_count + loaded_w_count {
+            true
+        } else {
+            false
+        }
+        let k = all_keys[i]
+        let eff = raw_w && !codec.is_reserved_key(k) && (has_upgradeable || !invoked[i])
+        effective_writable.push(eff)
+    }
+
+    ResolvedTx {
+        parsed: move parsed,
+        all_keys: move all_keys,
+        loaded_writable_count: loaded_w_count,
+        loaded_readonly_count: loaded_r_count,
+        alt_resolved,
+        effective_writable: move effective_writable,
+    }
+}
+
+/// Parses wire bytes and optionally resolves all Address Lookup Tables in exact Solana order:
+/// 1. Static message keys
+/// 2. All writable ALT keys (across lookups in order)
+/// 3. All readonly ALT keys (across lookups in order)
+pub fn resolve_tx(
+    raw: [u8],
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+    with_tables: bool,
+) -> Option<ResolvedTx> needs { std.sys.Fs } {
+    let empty_cache: Map<codec.Key, Option<Vec<codec.Key>>> = Map.new()
+    resolve_tx_cached(raw, store, hist, with_tables, mut empty_cache)
+}
+
+priv fn resolve_tx_cached(
+    raw: [u8],
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+    with_tables: bool,
+    mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
+) -> Option<ResolvedTx> needs { std.sys.Fs } {
+    let parsed_res = try codec.parse_transaction(raw)
+    let .Ok(parsed) = parsed_res else {
+        return .None
+    }
+
+    let static_count = parsed.account_keys.len()
+    let all_keys: Vec<codec.Key> = Vec.with_capacity(static_count)
+    for k in parsed.account_keys {
+        all_keys.push(k)
+    }
+
+    let loaded_writable: Vec<codec.Key> = []
+    let loaded_readonly: Vec<codec.Key> = []
+    let alt_resolved = parsed.address_table_lookups.is_empty()
+
+    if with_tables && !parsed.address_table_lookups.is_empty() {
+        let all_ok = true
+        for li in 0u64..parsed.address_table_lookups.len() {
+            let lookup = parsed.address_table_lookups[li]
+            let .Some(table_keys) = lookup_alt_addresses_cached(lookup.account_key, store, hist, mut alt_cache) else {
+                all_ok = false
+                break
+            }
+            for wi in 0u64..lookup.writable_indexes.len() {
+                let idx = lookup.writable_indexes[wi].to_u64()
+                if idx >= table_keys.len() {
+                    all_ok = false
+                    break
+                }
+                loaded_writable.push(table_keys[idx])
+            }
+            if !all_ok { break }
+            for ri in 0u64..lookup.readonly_indexes.len() {
+                let idx = lookup.readonly_indexes[ri].to_u64()
+                if idx >= table_keys.len() {
+                    all_ok = false
+                    break
+                }
+                loaded_readonly.push(table_keys[idx])
+            }
+            if !all_ok { break }
+        }
+        if all_ok {
+            alt_resolved = true
+            for k in loaded_writable {
+                all_keys.push(k)
+            }
+            for k in loaded_readonly {
+                all_keys.push(k)
+            }
+        }
+    }
+
+    let loaded_w_count: u64 = if alt_resolved { loaded_writable.len() } else { 0 }
+    let loaded_r_count: u64 = if alt_resolved { loaded_readonly.len() } else { 0 }
+    .Some(finish_resolve_tx(move parsed, move all_keys, loaded_w_count, loaded_r_count, alt_resolved))
+}
+
+/// Immutable-view variant of `resolve_tx` reading ALTs from `AccountSnapshotView`.
+pub fn resolve_tx_view(
+    raw: [u8],
+    acct_view: accounts.AccountSnapshotView,
+    hist: history.HistoryStore,
+    with_tables: bool,
+) -> Option<ResolvedTx> needs { std.sys.Fs } {
+    let empty_cache: Map<codec.Key, Option<Vec<codec.Key>>> = Map.new()
+    resolve_tx_view_cached(raw, acct_view, hist, with_tables, mut empty_cache)
+}
+
+priv fn resolve_tx_view_cached(
+    raw: [u8],
+    acct_view: accounts.AccountSnapshotView,
+    hist: history.HistoryStore,
+    with_tables: bool,
+    mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
+) -> Option<ResolvedTx> needs { std.sys.Fs } {
+    let parsed_res = try codec.parse_transaction(raw)
+    let .Ok(parsed) = parsed_res else {
+        return .None
+    }
+
+    let static_count = parsed.account_keys.len()
+    let all_keys: Vec<codec.Key> = Vec.with_capacity(static_count)
+    for k in parsed.account_keys {
+        all_keys.push(k)
+    }
+
+    let loaded_writable: Vec<codec.Key> = []
+    let loaded_readonly: Vec<codec.Key> = []
+    let alt_resolved = parsed.address_table_lookups.is_empty()
+
+    if with_tables && !parsed.address_table_lookups.is_empty() {
+        let all_ok = true
+        for li in 0u64..parsed.address_table_lookups.len() {
+            let lookup = parsed.address_table_lookups[li]
+            let .Some(table_keys) = lookup_alt_addresses_view_cached(lookup.account_key, acct_view, hist, mut alt_cache) else {
+                all_ok = false
+                break
+            }
+            for wi in 0u64..lookup.writable_indexes.len() {
+                let idx = lookup.writable_indexes[wi].to_u64()
+                if idx >= table_keys.len() {
+                    all_ok = false
+                    break
+                }
+                loaded_writable.push(table_keys[idx])
+            }
+            if !all_ok { break }
+            for ri in 0u64..lookup.readonly_indexes.len() {
+                let idx = lookup.readonly_indexes[ri].to_u64()
+                if idx >= table_keys.len() {
+                    all_ok = false
+                    break
+                }
+                loaded_readonly.push(table_keys[idx])
+            }
+            if !all_ok { break }
+        }
+        if all_ok {
+            alt_resolved = true
+            for k in loaded_writable {
+                all_keys.push(k)
+            }
+            for k in loaded_readonly {
+                all_keys.push(k)
+            }
+        }
+    }
+
+    let loaded_w_count: u64 = if alt_resolved { loaded_writable.len() } else { 0 }
+    let loaded_r_count: u64 = if alt_resolved { loaded_readonly.len() } else { 0 }
+    .Some(finish_resolve_tx(move parsed, move all_keys, loaded_w_count, loaded_r_count, alt_resolved))
+}
+
+priv fn lookup_alt_addresses_from_map(
+    alt_key: codec.Key,
+    acct_view: accounts.AccountSnapshotView,
+    closed_alts: Map<codec.Key, Vec<codec.Key>>,
+    mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
+) -> Option<Vec<codec.Key>> needs { std.sys.Fs } {
+    if alt_cache.get_view(alt_key) is .Some(cached) {
+        return clone_opt_keys(cached)
+    }
+    let resolved: Option<Vec<codec.Key>> = match try acct_view.get(alt_key) {
+        .Ok(.Some(acc)) => match parse_alt_account_addresses(acc) {
+            .Some(addrs) => .Some(move addrs),
+            .None => match closed_alts.get_view(alt_key) {
+                .Some(ks) => .Some(ks.to_owned()),
+                .None => .None,
+            },
+        },
+        _ => match closed_alts.get_view(alt_key) {
+            .Some(ks) => .Some(ks.to_owned()),
+            .None => .None,
+        },
+    }
+    alt_cache.insert(alt_key, clone_opt_keys(resolved))
+    move resolved
+}
+
+priv fn resolve_tx_view_from_closed_alts(
+    raw: [u8],
+    acct_view: accounts.AccountSnapshotView,
+    closed_alts: Map<codec.Key, Vec<codec.Key>>,
+    with_tables: bool,
+    mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
+) -> Option<ResolvedTx> needs { std.sys.Fs } {
+    let parsed_res = try codec.parse_transaction(raw)
+    let .Ok(parsed) = parsed_res else {
+        return .None
+    }
+
+    let static_count = parsed.account_keys.len()
+    let all_keys: Vec<codec.Key> = Vec.with_capacity(static_count)
+    for k in parsed.account_keys {
+        all_keys.push(k)
+    }
+
+    let loaded_writable: Vec<codec.Key> = []
+    let loaded_readonly: Vec<codec.Key> = []
+    let alt_resolved = parsed.address_table_lookups.is_empty()
+
+    if with_tables && !parsed.address_table_lookups.is_empty() {
+        let all_ok = true
+        for li in 0u64..parsed.address_table_lookups.len() {
+            let lookup = parsed.address_table_lookups[li]
+            let .Some(table_keys) = lookup_alt_addresses_from_map(lookup.account_key, acct_view, closed_alts, mut alt_cache) else {
+                all_ok = false
+                break
+            }
+            for wi in 0u64..lookup.writable_indexes.len() {
+                let idx = lookup.writable_indexes[wi].to_u64()
+                if idx >= table_keys.len() {
+                    all_ok = false
+                    break
+                }
+                loaded_writable.push(table_keys[idx])
+            }
+            if !all_ok { break }
+            for ri in 0u64..lookup.readonly_indexes.len() {
+                let idx = lookup.readonly_indexes[ri].to_u64()
+                if idx >= table_keys.len() {
+                    all_ok = false
+                    break
+                }
+                loaded_readonly.push(table_keys[idx])
+            }
+            if !all_ok { break }
+        }
+        if all_ok {
+            alt_resolved = true
+            for k in loaded_writable {
+                all_keys.push(k)
+            }
+            for k in loaded_readonly {
+                all_keys.push(k)
+            }
+        }
+    }
+
+    let loaded_w_count: u64 = if alt_resolved { loaded_writable.len() } else { 0 }
+    let loaded_r_count: u64 = if alt_resolved { loaded_readonly.len() } else { 0 }
+    .Some(finish_resolve_tx(move parsed, move all_keys, loaded_w_count, loaded_r_count, alt_resolved))
+}
+
+/// Checks whether a failed transaction error is an unpaid transaction-level error (`fee == 0`).
+pub fn is_unpaid_tx_err(err_json: str) -> bool {
+    let s = err_json.trim()
+    if s == "\"AccountNotFound\""
+        || s == "\"InsufficientFundsForFee\""
+        || s == "\"InvalidAccountForFee\""
+        || s == "\"AlreadyProcessed\""
+        || s == "\"BlockhashNotFound\""
+    {
+        return true
+    }
+    if json_parse_str(s) is .Some(.Str(name)) {
+        return name == "AccountNotFound"
+            || name == "InsufficientFundsForFee"
+            || name == "InvalidAccountForFee"
+            || name == "AlreadyProcessed"
+            || name == "BlockhashNotFound"
+    }
+    false
+}
+
+/// Normalizes JSON-serialized `preTokenBalances`/`postTokenBalances` so that any entry with
+/// sum 0 has `uiTokenAmount.uiAmount = null` (`docs/rpc.md` Section 5).
+priv fn parse_tx_token_balances_json(raw_json: str) -> codec.JsonValue {
+    if raw_json.is_empty() {
+        return .Array([])
+    }
+    let .Some(val) = json_parse_str(raw_json) else {
+        return .Array([])
+    }
+    match val {
+        .Array(items) => {
+            let out: Vec<codec.JsonValue> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                out.push(normalize_tx_token_balance_entry(items[i]))
+            }
+            .Array(move out)
+        },
+        _ => .Array([]),
+    }
+}
+
+priv fn normalize_tx_token_balance_entry(entry: codec.JsonValue) -> codec.JsonValue {
+    match entry {
+        .Object(fields) => {
+            let out: Vec<(str, codec.JsonValue)> = Vec.with_capacity(fields.len())
+            for i in 0u64..fields.len() {
+                if fields[i].0 == "uiTokenAmount" {
+                    out.push(("uiTokenAmount", normalize_tx_ui_token_amount(fields[i].1)))
+                } else {
+                    out.push((fields[i].0.clone(), json_clone(fields[i].1)))
+                }
+            }
+            .Object(move out)
+        },
+        _ => json_clone(entry),
+    }
+}
+
+priv const F64_EPSILON: f64 = 2.220446049250313e-16
+
+priv fn normalize_tx_ui_token_amount(amt: codec.JsonValue) -> codec.JsonValue {
+    match amt {
+        .Object(fields) => {
+            let is_zero = false
+            for i in 0u64..fields.len() {
+                if fields[i].0 == "amount" {
+                    if fields[i].1 is .Str(s) && s == "0" {
+                        is_zero = true
+                    }
+                } else if fields[i].0 == "uiAmount" {
+                    if fields[i].1.as_f64() is .Some(f) && f <= F64_EPSILON && f >= -F64_EPSILON {
+                        is_zero = true
+                    }
+                }
+            }
+            let out: Vec<(str, codec.JsonValue)> = Vec.with_capacity(fields.len())
+            for i in 0u64..fields.len() {
+                if fields[i].0 == "uiAmount" && is_zero {
+                    out.push(("uiAmount", .Null))
+                } else {
+                    out.push((fields[i].0.clone(), json_clone(fields[i].1)))
+                }
+            }
+            .Object(move out)
+        },
+        _ => json_clone(amt),
+    }
+}
+
+priv fn same_err_json(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(sa), .Some(sb)) => {
+            if sa == sb {
+                return true
+            }
+            let pa = json_parse_str(sa)
+            let pb = json_parse_str(sb)
+            match (pa, pb) {
+                (.Some(va), .Some(vb)) => va == vb,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn compiled_instruction_json(program: u8, accounts: [u8], data: [u8], height: u64) -> codec.JsonValue {
+    let accts_json: Vec<codec.JsonValue> = Vec.with_capacity(accounts.len())
+    for a in accounts {
+        accts_json.push(.Uint(a.to_u64()))
+    }
+    .Object([
+        ("programIdIndex", .Uint(program.to_u64())),
+        ("accounts", .Array(move accts_json)),
+        ("data", .Str(codec.base58_encode(data))),
+        ("stackHeight", .Uint(height)),
+    ])
+}
+
+priv fn parsed_instruction_json(
+    resolved: ResolvedTx,
+    names: [str],
+    program_idx: u8,
+    accounts: [u8],
+    data: [u8],
+    height: u64,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let pidx = program_idx.to_u64()
+    if pidx >= resolved.all_keys.len() {
+        fail ChainRpcError.new(ERR_INTERNAL_ERROR, "an instruction names a program index outside account keys")
+    }
+    let acct_names: Vec<str> = Vec.with_capacity(accounts.len())
+    for a in accounts {
+        let ai = a.to_u64()
+        if ai >= names.len() {
+            fail ChainRpcError.new(ERR_INTERNAL_ERROR, "an instruction names an account outside account keys")
+        }
+        acct_names.push(names[ai].clone())
+    }
+    let prog_key = resolved.all_keys[pidx]
+    let prog_b58 = names[pidx].clone()
+
+    match parse_instruction_in_words(prog_key, acct_names.view_of(), data) {
+        .Some((prog_name, parsed_val)) => {
+            .Object([
+                ("program", .Str(prog_name)),
+                ("programId", .Str(prog_b58)),
+                ("parsed", move parsed_val),
+                ("stackHeight", .Uint(height)),
+            ])
+        },
+        .None => {
+            let accts_json: Vec<codec.JsonValue> = Vec.with_capacity(acct_names.len())
+            for name in acct_names {
+                accts_json.push(.Str(name.clone()))
+            }
+            .Object([
+                ("programId", .Str(prog_b58)),
+                ("accounts", .Array(move accts_json)),
+                ("data", .Str(codec.base58_encode(data))),
+                ("stackHeight", .Uint(height)),
+            ])
+        },
+    }
+}
+
+priv fn lookups_json(parsed: codec.ParsedTx) -> codec.JsonValue {
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(parsed.address_table_lookups.len())
+    for l in parsed.address_table_lookups {
+        let w_arr: Vec<codec.JsonValue> = Vec.with_capacity(l.writable_indexes.len())
+        for idx in l.writable_indexes { w_arr.push(.Uint(idx.to_u64())) }
+        let r_arr: Vec<codec.JsonValue> = Vec.with_capacity(l.readonly_indexes.len())
+        for idx in l.readonly_indexes { r_arr.push(.Uint(idx.to_u64())) }
+        out.push(.Object([
+            ("accountKey", .Str(codec.key_to_base58(l.account_key))),
+            ("writableIndexes", .Array(move w_arr)),
+            ("readonlyIndexes", .Array(move r_arr)),
+        ]))
+    }
+    .Array(move out)
+}
+
+priv fn loaded_addresses_json(resolved: ResolvedTx) -> codec.JsonValue {
+    let static_n = resolved.parsed.account_keys.len()
+    let w_end = static_n + resolved.loaded_writable_count
+    let w_arr: Vec<codec.JsonValue> = Vec.with_capacity(resolved.loaded_writable_count)
+    let r_arr: Vec<codec.JsonValue> = Vec.with_capacity(resolved.loaded_readonly_count)
+    for i in static_n..w_end {
+        if i < resolved.all_keys.len() {
+            w_arr.push(.Str(codec.key_to_base58(resolved.all_keys[i])))
+        }
+    }
+    for i in w_end..resolved.all_keys.len() {
+        r_arr.push(.Str(codec.key_to_base58(resolved.all_keys[i])))
+    }
+    .Object([
+        ("writable", .Array(move w_arr)),
+        ("readonly", .Array(move r_arr)),
+    ])
+}
+
+priv fn accounts_list_json(resolved: ResolvedTx) -> codec.JsonValue {
+    let static_n = resolved.parsed.account_keys.len()
+    let known = if resolved.alt_resolved { resolved.all_keys.len() } else { static_n }
+    let num_sigs = resolved.parsed.num_required_signatures.to_u64()
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(known)
+    for i in 0u64..known {
+        let writable = if i < resolved.effective_writable.len() { resolved.effective_writable[i] } else { false }
+        let src: str = if i < static_n { "transaction" } else { "lookupTable" }
+        out.push(.Object([
+            ("pubkey", .Str(codec.key_to_base58(resolved.all_keys[i]))),
+            ("writable", .Bool(writable)),
+            ("signer", .Bool(i < num_sigs)),
+            ("source", .Str(src)),
+        ]))
+    }
+    .Array(move out)
+}
+
+priv fn add_version_parts_to_fields(
+    mut fields: Vec<(str, codec.JsonValue)>,
+    raw: [u8],
+    parsed: codec.ParsedTx,
+) {
+    if parsed.version == codec.TX_VERSION_V0 {
+        fields.push(("addressTableLookups", lookups_json(parsed)))
+    } else if parsed.version == codec.TX_VERSION_V1 {
+        let has_fee = raw.len() > 4 && (raw[4] & 1u8) != 0
+        let pf_json: codec.JsonValue = if has_fee { .Uint(parsed.priority_fee_lamports) } else { .Null }
+        let cu_json: codec.JsonValue = match parsed.compute_unit_limit {
+            .Some(v) => .Uint(v.to_u64()),
+            .None => .Null,
+        }
+        let ds_json: codec.JsonValue = match parsed.loaded_accounts_data_size_limit {
+            .Some(v) => .Uint(v.to_u64()),
+            .None => .Null,
+        }
+        let hs_json: codec.JsonValue = match parsed.heap_size {
+            .Some(v) => .Uint(v.to_u64()),
+            .None => .Null,
+        }
+        fields.push(("transactionConfig", .Object([
+            ("priorityFee", move pf_json),
+            ("computeUnitLimit", move cu_json),
+            ("loadedAccountsDataSizeLimit", move ds_json),
+            ("heapSize", move hs_json),
+        ])))
+    }
+}
+
+priv fn format_signatures_json(parsed: codec.ParsedTx) -> codec.JsonValue {
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(parsed.signatures.len())
+    for s in parsed.signatures {
+        out.push(.Str(codec.sig_to_base58(s)))
+    }
+    .Array(move out)
+}
+
+priv fn format_message_json(raw: [u8], parsed: codec.ParsedTx) -> codec.JsonValue {
+    let keys_json: Vec<codec.JsonValue> = Vec.with_capacity(parsed.account_keys.len())
+    for k in parsed.account_keys {
+        keys_json.push(.Str(codec.key_to_base58(k)))
+    }
+    let ixs_json: Vec<codec.JsonValue> = Vec.with_capacity(parsed.instructions.len())
+    for ix in parsed.instructions {
+        ixs_json.push(compiled_instruction_json(ix.program_id_index, ix.accounts.view_of(), ix.data.view_of(), TX_TOP_LEVEL))
+    }
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("header", .Object([
+            ("numRequiredSignatures", .Uint(parsed.num_required_signatures.to_u64())),
+            ("numReadonlySignedAccounts", .Uint(parsed.num_readonly_signed.to_u64())),
+            ("numReadonlyUnsignedAccounts", .Uint(parsed.num_readonly_unsigned.to_u64())),
+        ])),
+        ("accountKeys", .Array(move keys_json)),
+        ("recentBlockhash", .Str(codec.key_to_base58(parsed.recent_blockhash))),
+        ("instructions", .Array(move ixs_json)),
+    ]
+    add_version_parts_to_fields(mut fields, raw, parsed)
+    .Object(move fields)
+}
+
+priv fn format_message_parsed(raw: [u8], resolved: ResolvedTx) -> codec.JsonValue fails { ChainRpcError } {
+    let names: Vec<str> = Vec.with_capacity(resolved.all_keys.len())
+    for k in resolved.all_keys {
+        names.push(codec.key_to_base58(k))
+    }
+    let ixs_json: Vec<codec.JsonValue> = Vec.with_capacity(resolved.parsed.instructions.len())
+    for ix in resolved.parsed.instructions {
+        ixs_json.push(parsed_instruction_json(
+            resolved,
+            names.view_of(),
+            ix.program_id_index,
+            ix.accounts.view_of(),
+            ix.data.view_of(),
+            TX_TOP_LEVEL,
+        )?)
+    }
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("accountKeys", accounts_list_json(resolved)),
+        ("recentBlockhash", .Str(codec.key_to_base58(resolved.parsed.recent_blockhash))),
+        ("instructions", .Array(move ixs_json)),
+    ]
+    add_version_parts_to_fields(mut fields, raw, resolved.parsed)
+    .Object(move fields)
+}
+
+/// Converts inner instructions JSON to `jsonParsed` form when requested and ALTs are resolved.
+priv fn format_inner_instructions_json(
+    raw_json_opt: Option<str>,
+    parsed_for_words: Option<ResolvedTx>,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let .Some(raw_json) = raw_json_opt else {
+        return .Null
+    }
+    if raw_json.is_empty() {
+        return .Null
+    }
+    let .Some(val) = json_parse_str(raw_json) else {
+        return .Null
+    }
+    let .Some(resolved) = parsed_for_words else {
+        return val
+    }
+    // Transform compiled inner instructions (`programIdIndex`/`accounts`/`data`) into `jsonParsed`.
+    let names: Vec<str> = Vec.with_capacity(resolved.all_keys.len())
+    for k in resolved.all_keys {
+        names.push(codec.key_to_base58(k))
+    }
+    match val {
+        .Array(groups) => {
+            let out_groups: Vec<codec.JsonValue> = Vec.with_capacity(groups.len())
+            for gi in 0u64..groups.len() {
+                let g = groups[gi]
+                let idx_val = json_get_cloned(g, "index") ?? .Uint(0)
+                let ixs_val = json_get_cloned(g, "instructions") ?? .Array([])
+                match ixs_val {
+                    .Array(ixs) => {
+                        let out_ixs: Vec<codec.JsonValue> = Vec.with_capacity(ixs.len())
+                        for ii in 0u64..ixs.len() {
+                            let ix_v = ixs[ii]
+                            if json_get_cloned(ix_v, "programIdIndex") is .Some(pidx_v) {
+                                if pidx_v.as_u64() is .Some(pidx) && pidx <= 255 {
+                                    let acct_bytes: Vec<u8> = []
+                                    if json_get_cloned(ix_v, "accounts") is .Some(.Array(as_arr)) {
+                                        for ai in 0u64..as_arr.len() {
+                                            if as_arr[ai].as_u64() is .Some(an) && an <= 255 {
+                                                acct_bytes.push(an.to_u8())
+                                            }
+                                        }
+                                    }
+                                    let data_bytes: Vec<u8> = []
+                                    if json_get_cloned(ix_v, "data") is .Some(.Str(ds)) {
+                                        let dec = try codec.base58_decode(ds)
+                                        if dec is .Ok(bs) { data_bytes = move bs }
+                                    }
+                                    let sh: u64 = match json_get_cloned(ix_v, "stackHeight") {
+                                        .Some(shv) => shv.as_u64() ?? 2u64,
+                                        .None => 2u64,
+                                    }
+                                    let converted = parsed_instruction_json(
+                                        resolved,
+                                        names.view_of(),
+                                        pidx.to_u8(),
+                                        acct_bytes.view_of(),
+                                        data_bytes.view_of(),
+                                        sh,
+                                    )?
+                                    out_ixs.push(move converted)
+                                    continue
+                                }
+                            }
+                            out_ixs.push(json_clone(ix_v))
+                        }
+                        out_groups.push(.Object([
+                            ("index", move idx_val),
+                            ("instructions", .Array(move out_ixs)),
+                        ]))
+                    },
+                    _ => out_groups.push(json_clone(g)),
+                }
+            }
+            .Array(move out_groups)
+        },
+        _ => val,
+    }
+}
+
+/// Checks whether a transaction's `meta` carries populated balance arrays (zero-clone view check).
+pub fn meta_has_balances(meta: codec.JsonValue) -> bool {
+    match meta.get_field_view("preBalances") {
+        .Some(.Array(xs)) => !xs.is_empty(),
+        _ => false,
+    }
+}
+
+/// Checks whether a block or transaction response is permanently immutable and safe to cache forever
+/// (`docs/rpc.md` Section 4 & `state/src/rpc/blocks.rs::is_lasting`). Uses zero-clone view access.
+pub fn is_lasting_response(answer: codec.JsonValue, slot: u64, finalized: u64) -> bool {
+    is_lasting_response_with_judged(answer, slot, finalized, finalized)
+}
+
+priv fn build_tx_meta(
+    raw: [u8],
+    resolved_opt: Option<ResolvedTx>,
+    result_state: history.TxResultState,
+    effect_opt: Option<history.TxEffect>,
+    include_full_fields: bool,
+    is_words: bool,
+    max_version: Option<u8>,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let (exec_verified, err_opt): (bool, Option<str>) = match result_state {
+        .Unknown => (false, .None),
+        .Ok => (true, .None),
+        .Err { err_json } => (true, .Some(err_json.clone())),
+    }
+    if !exec_verified {
+        return .Null
+    }
+
+    let alt_ok = match resolved_opt {
+        .Some(r) => r.alt_resolved,
+        .None => false,
+    }
+
+    // Verified engine effect counts ONLY if verified, ALTs resolved, and agrees with 2-peer result!
+    // Checked in-place with zero `clone_tx_effect` copy.
+    let use_effect: bool = match effect_opt {
+        .Some(eff) => {
+            let eff_err_opt: Option<str> = match eff.err_json {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            }
+            let peer_err_opt: Option<str> = match err_opt {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            }
+            eff.verified && alt_ok && same_err_json(peer_err_opt, eff_err_opt)
+        },
+        .None => false,
+    }
+
+    let err_val = err_option_to_json(match err_opt { .Some(s) => .Some(s.clone()), .None => .None })
+    let status_val: codec.JsonValue = if err_val is .Null {
+        .Object([("Ok", .Null)])
+    } else {
+        .Object([("Err", json_clone(err_val))])
+    }
+
+    // Fee: 0 for unpaid tx errors; else verified effect fee or message-computed fee.
+    let unpaid = match err_opt {
+        .Some(s) => is_unpaid_tx_err(s),
+        .None => false,
+    }
+    let fee: u64 = if unpaid {
+        0u64
+    } else if use_effect && (effect_opt is .Some(eff)) {
+        eff.fee
+    } else if resolved_opt is .Some(res) {
+        let (tot, _) = codec.tx_compute_budget_fee(res.parsed)
+        tot
+    } else {
+        let _ = raw
+        codec.SIGNATURE_FEE_LAMPORTS
+    }
+
+    // CRITICAL (`docs/rpc.md` Section 4): NEVER `null` for any of the four balance lists!
+    // Use `[]` until verified engine effects are available.
+    let pre_bal_arr: Vec<codec.JsonValue> = []
+    let post_bal_arr: Vec<codec.JsonValue> = []
+    let pre_tok_val: codec.JsonValue = .Array([])
+    let post_tok_val: codec.JsonValue = .Array([])
+
+    if use_effect && (effect_opt is .Some(eff)) {
+        for b in eff.pre_balances { pre_bal_arr.push(.Uint(b)) }
+        for b in eff.post_balances { post_bal_arr.push(.Uint(b)) }
+        pre_tok_val = parse_tx_token_balances_json(eff.pre_token_balances_json)
+        post_tok_val = parse_tx_token_balances_json(eff.post_token_balances_json)
+    }
+
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("err", move err_val),
+        ("status", move status_val),
+        ("fee", .Uint(fee)),
+        ("preBalances", .Array(move pre_bal_arr)),
+        ("postBalances", .Array(move post_bal_arr)),
+        ("preTokenBalances", move pre_tok_val),
+        ("postTokenBalances", move post_tok_val),
+    ]
+
+    if include_full_fields {
+        let parsed_for_inner: Option<ResolvedTx> = if is_words && alt_ok {
+            resolved_opt
+        } else {
+            .None
+        }
+        let inner_val: codec.JsonValue = if use_effect && (effect_opt is .Some(eff)) {
+            format_inner_instructions_json(eff.inner_instructions_json, parsed_for_inner)?
+        } else {
+            .Null
+        }
+        fields.push(("innerInstructions", move inner_val))
+
+        let logs_val: codec.JsonValue = if use_effect && (effect_opt is .Some(eff)) {
+            match eff.log_messages {
+                .Some(lines) => {
+                    let arr: Vec<codec.JsonValue> = Vec.with_capacity(lines.len())
+                    for line in lines { arr.push(.Str(line.clone())) }
+                    .Array(move arr)
+                },
+                .None => .Null,
+            }
+        } else {
+            .Null
+        }
+        fields.push(("logMessages", move logs_val))
+
+        if use_effect && (effect_opt is .Some(eff)) {
+            if eff.compute_units is .Some(cu) {
+                fields.push(("computeUnitsConsumed", .Uint(cu)))
+            }
+            if eff.return_data_json is .Some(rd_str) {
+                if !rd_str.is_empty() {
+                    if json_parse_str(rd_str) is .Some(rd_val) {
+                        fields.push(("returnData", move rd_val))
+                    }
+                }
+            }
+        }
+
+        if !is_words && max_version is .Some(_) && alt_ok {
+            if resolved_opt is .Some(res) {
+                fields.push(("loadedAddresses", loaded_addresses_json(res)))
+            }
+        }
+    }
+
+    .Object(move fields)
+}
+
+priv fn wrap_versioned_tx(
+    form: TxForm,
+    raw: [u8],
+    move transaction: codec.JsonValue,
+    move meta: codec.JsonValue,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let ver_opt = raw_tx_version(raw)
+    if ver_opt is .Some(v) {
+        let too_new = match form.max_version {
+            .None => true,
+            .Some(max_v) => v > max_v,
+        }
+        if too_new {
+            fail ChainRpcError.new(
+                ERR_UNSUPPORTED_VERSION,
+                "Transaction version (${v}) is not supported by the requesting client. Please try the request again with the following configuration parameter: \"maxSupportedTransactionVersion\": ${v}",
+            )
+        }
+    }
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("transaction", move transaction),
+        ("meta", move meta),
+    ]
+    if form.max_version is .Some(_) {
+        let v_json: codec.JsonValue = match ver_opt {
+            .None => .Str("legacy"),
+            .Some(v) => .Uint(v.to_u64()),
+        }
+        fields.push(("version", move v_json))
+    }
+    .Object(move fields)
+}
+
+priv fn format_tx_full_resolved(
+    form: TxForm,
+    raw: [u8],
+    resolved_opt: Option<ResolvedTx>,
+    result_state: history.TxResultState,
+    effect_opt: Option<history.TxEffect>,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let is_words = form.encoding == .JsonParsed
+    let tx_val: codec.JsonValue = match form.encoding {
+        .Base58 => .Array([.Str(codec.base58_encode(raw)), .Str("base58")]),
+        .Base64 => .Array([.Str(codec.base64_encode(raw)), .Str("base64")]),
+        .Base64Zstd => {
+            let packed = encode_zstd_raw_frame(raw)
+            .Array([.Str(codec.base64_encode(packed.view_of())), .Str("base64+zstd")])
+        },
+        .Json | .JsonParsed => {
+            match resolved_opt {
+                .Some(res) => {
+                    let msg_val = if is_words && res.alt_resolved {
+                        format_message_parsed(raw, res)?
+                    } else {
+                        format_message_json(raw, res.parsed)
+                    }
+                    .Object([
+                        ("signatures", format_signatures_json(res.parsed)),
+                        ("message", move msg_val),
+                    ])
+                },
+                .None => .Array([.Str(codec.base64_encode(raw)), .Str("base64")]),
+            }
+        },
+    }
+
+    let meta_val = build_tx_meta(
+        raw,
+        resolved_opt,
+        result_state,
+        effect_opt,
+        true,
+        is_words,
+        form.max_version,
+    )?
+
+    wrap_versioned_tx(form, raw, move tx_val, move meta_val)?
+}
+
+priv fn format_tx_accounts_resolved(
+    form: TxForm,
+    raw: [u8],
+    resolved_opt: Option<ResolvedTx>,
+    result_state: history.TxResultState,
+    effect_opt: Option<history.TxEffect>,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let tx_val: codec.JsonValue = match resolved_opt {
+        .Some(res) => {
+            let fields: Vec<(str, codec.JsonValue)> = [
+                ("signatures", format_signatures_json(res.parsed)),
+                ("accountKeys", accounts_list_json(res)),
+            ]
+            if !res.alt_resolved {
+                fields.push(("addressTableLookups", lookups_json(res.parsed)))
+            }
+            .Object(move fields)
+        },
+        .None => .Array([.Str(codec.base64_encode(raw)), .Str("base64")]),
+    }
+
+    let meta_val = build_tx_meta(
+        raw,
+        resolved_opt,
+        result_state,
+        effect_opt,
+        false,
+        false,
+        form.max_version,
+    )?
+
+    wrap_versioned_tx(form, raw, move tx_val, move meta_val)?
+}
+
+/// Formats one stored transaction with full transaction details (`json`, `jsonParsed`, `base64`, `base58`, `base64+zstd`).
+pub fn TxForm.write_full(
+    form: TxForm,
+    tx: history.StoredTxRecord,
+    result_state: history.TxResultState,
+    effect_opt: Option<history.TxEffect>,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let is_words = form.encoding == .JsonParsed
+    let exec_verified = !(result_state is .Unknown)
+    let resolved_opt = resolve_tx(tx.raw_tx.view_of(), store, hist, is_words || exec_verified)
+    format_tx_full_resolved(form, tx.raw_tx.view_of(), resolved_opt, result_state, effect_opt)?
+}
+
+priv fn write_tx_full_cached(
+    form: TxForm,
+    tx: history.StoredTxRecord,
+    result_state: history.TxResultState,
+    effect_opt: Option<history.TxEffect>,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+    mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let is_words = form.encoding == .JsonParsed
+    let exec_verified = !(result_state is .Unknown)
+    let resolved_opt = resolve_tx_cached(tx.raw_tx.view_of(), store, hist, is_words || exec_verified, mut alt_cache)
+    format_tx_full_resolved(form, tx.raw_tx.view_of(), resolved_opt, result_state, effect_opt)?
+}
+
+/// Immutable-view variant of `TxForm.write_full` reading ALTs from `AccountSnapshotView`.
+pub fn TxForm.write_full_view(
+    form: TxForm,
+    tx: history.StoredTxRecord,
+    result_state: history.TxResultState,
+    effect_opt: Option<history.TxEffect>,
+    acct_view: accounts.AccountSnapshotView,
+    hist: history.HistoryStore,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let is_words = form.encoding == .JsonParsed
+    let exec_verified = !(result_state is .Unknown)
+    let resolved_opt = resolve_tx_view(tx.raw_tx.view_of(), acct_view, hist, is_words || exec_verified)
+    format_tx_full_resolved(form, tx.raw_tx.view_of(), resolved_opt, result_state, effect_opt)?
+}
+
+priv fn write_tx_full_view_cached(
+    form: TxForm,
+    tx: history.StoredTxRecord,
+    result_state: history.TxResultState,
+    effect_opt: Option<history.TxEffect>,
+    acct_view: accounts.AccountSnapshotView,
+    hist: history.HistoryStore,
+    mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let is_words = form.encoding == .JsonParsed
+    let exec_verified = !(result_state is .Unknown)
+    let resolved_opt = resolve_tx_view_cached(tx.raw_tx.view_of(), acct_view, hist, is_words || exec_verified, mut alt_cache)
+    format_tx_full_resolved(form, tx.raw_tx.view_of(), resolved_opt, result_state, effect_opt)?
+}
+
+/// Formats one stored transaction for `transactionDetails: "accounts"` (`signatures`, `accountKeys`, minimal `meta`).
+pub fn TxForm.write_accounts(
+    form: TxForm,
+    tx: history.StoredTxRecord,
+    result_state: history.TxResultState,
+    effect_opt: Option<history.TxEffect>,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let resolved_opt = resolve_tx(tx.raw_tx.view_of(), store, hist, true)
+    format_tx_accounts_resolved(form, tx.raw_tx.view_of(), resolved_opt, result_state, effect_opt)?
+}
+
+priv fn write_tx_accounts_cached(
+    form: TxForm,
+    tx: history.StoredTxRecord,
+    result_state: history.TxResultState,
+    effect_opt: Option<history.TxEffect>,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+    mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let resolved_opt = resolve_tx_cached(tx.raw_tx.view_of(), store, hist, true, mut alt_cache)
+    format_tx_accounts_resolved(form, tx.raw_tx.view_of(), resolved_opt, result_state, effect_opt)?
+}
+
+/// Immutable-view variant of `TxForm.write_accounts` reading ALTs from `AccountSnapshotView`.
+pub fn TxForm.write_accounts_view(
+    form: TxForm,
+    tx: history.StoredTxRecord,
+    result_state: history.TxResultState,
+    effect_opt: Option<history.TxEffect>,
+    acct_view: accounts.AccountSnapshotView,
+    hist: history.HistoryStore,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let resolved_opt = resolve_tx_view(tx.raw_tx.view_of(), acct_view, hist, true)
+    format_tx_accounts_resolved(form, tx.raw_tx.view_of(), resolved_opt, result_state, effect_opt)?
+}
+
+priv fn write_tx_accounts_view_cached(
+    form: TxForm,
+    tx: history.StoredTxRecord,
+    result_state: history.TxResultState,
+    effect_opt: Option<history.TxEffect>,
+    acct_view: accounts.AccountSnapshotView,
+    hist: history.HistoryStore,
+    mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let resolved_opt = resolve_tx_view_cached(tx.raw_tx.view_of(), acct_view, hist, true, mut alt_cache)
+    format_tx_accounts_resolved(form, tx.raw_tx.view_of(), resolved_opt, result_state, effect_opt)?
+}
+
+priv fn write_tx_full_view_from_closed_alts(
+    form: TxForm,
+    tx: history.StoredTxRecord,
+    result_state: history.TxResultState,
+    effect_opt: Option<history.TxEffect>,
+    acct_view: accounts.AccountSnapshotView,
+    closed_alts: Map<codec.Key, Vec<codec.Key>>,
+    mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let is_words = form.encoding == .JsonParsed
+    let exec_verified = !(result_state is .Unknown)
+    let resolved_opt = resolve_tx_view_from_closed_alts(tx.raw_tx.view_of(), acct_view, closed_alts, is_words || exec_verified, mut alt_cache)
+    format_tx_full_resolved(form, tx.raw_tx.view_of(), resolved_opt, result_state, effect_opt)?
+}
+
+priv fn write_tx_accounts_view_from_closed_alts(
+    form: TxForm,
+    tx: history.StoredTxRecord,
+    result_state: history.TxResultState,
+    effect_opt: Option<history.TxEffect>,
+    acct_view: accounts.AccountSnapshotView,
+    closed_alts: Map<codec.Key, Vec<codec.Key>>,
+    mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let resolved_opt = resolve_tx_view_from_closed_alts(tx.raw_tx.view_of(), acct_view, closed_alts, true, mut alt_cache)
+    format_tx_accounts_resolved(form, tx.raw_tx.view_of(), resolved_opt, result_state, effect_opt)?
+}
+
+// ============================================================================
+// `getTransaction` JSON-RPC Handler
+// ============================================================================
+
+priv fn parse_get_transaction_params(
+    params: codec.JsonValue,
+) -> (codec.Signature, CommitmentLevel, TxForm) fails { ChainRpcError } {
+    let .Some(sig_v) = params.at_view(0) else {
+        fail ChainRpcError.params("Invalid transaction signature")
+    }
+    let .Some(sig) = signature_param_view(sig_v)? else {
+        fail ChainRpcError.params("Invalid transaction signature")
+    }
+
+    // Legacy form allows encoding string directly in `params[1]`.
+    let config: Option<codec.JsonValue> = match json_at_cloned(params, 1) {
+        .None => .None,
+        .Some(.Null) => .None,
+        .Some(.Str(enc)) => .Some(.Object([("encoding", .Str(enc))])),
+        .Some(v) => {
+            if v is .Object(_) {
+                .Some(move v)
+            } else {
+                fail ChainRpcError.params("Optional config parameter must be an object or encoding string")
+            }
+        },
+    }
+
+    let commitment: CommitmentLevel = match config {
+        .Some(c) => parse_commitment_view(c)?,
+        .None => CommitmentLevel.Confirmed,
+    }
+    let form = TxForm.read(config)?
+    (sig, commitment, form)
+}
+
+priv fn assemble_get_transaction_outcome(
+    tx_slot: u64,
+    checked_window: Option<(u64, u64)>,
+    blk_time: Option<i64>,
+    move written: codec.JsonValue,
+) -> ChainRpcOutcome {
+    let block_time_val: codec.JsonValue = match blk_time {
+        .Some(t) => if t > 0 { .Int(t) } else { .Null },
+        .None => .Null,
+    }
+
+    let has_bal = match written.get_field_view("meta") {
+        .Some(m) => meta_has_balances(m),
+        .None => false,
+    }
+
+    // Assemble top-level fields: `slot`, `transaction`, `meta`, optional `version`, `blockTime`
+    // by moving `written`'s fields directly (zero deep clone).
+    let out_fields: Vec<(str, codec.JsonValue)> = [
+        ("slot", .Uint(tx_slot)),
+    ]
+    match move written {
+        .Object(wfields) => {
+            for pair in move wfields {
+                out_fields.push(move pair)
+            }
+        },
+        _ => {},
+    }
+    out_fields.push(("blockTime", move block_time_val))
+
+    let blood_note: Option<codec.JsonValue> = if has_bal {
+        build_engine_note(1u64, checked_window)
+    } else {
+        .None
+    }
+
+    ChainRpcOutcome {
+        result: .Object(move out_fields),
+        blood: move blood_note,
+    }
+}
+
+pub fn rpc_get_transaction(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> ChainRpcOutcome needs { std.sys.Fs } fails { ChainRpcError } {
+    let (sig, commitment, form) = parse_get_transaction_params(params)?
+
+    let newest_allowed: u64 = if commitment == .Finalized {
+        chain_slot_for(.Finalized, hist, exact, bank_state, ctx)
+    } else {
+        std.u64.MAX
+    }
+
+    let tx_opt = try { hist.get_tx_by_sig(sig, true)? } catch {
+        e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+    }
+    let .Some((tx_slot, tx_rec)) = tx_opt else {
+        return plain_outcome(.Null)
+    }
+    if tx_slot > newest_allowed {
+        return plain_outcome(.Null)
+    }
+
+    // Verify block is still canonical (fork abandonment returns `null`) via O(1) RAM meta lookup!
+    let .Some((parent_slot, blockhash, block_time)) = hist.block_meta_at(tx_slot) else {
+        return plain_outcome(.Null)
+    }
+
+    let peer_res_state = hist.get_tx_result(tx_slot, blockhash, tx_rec.rank)
+    let tip = resolve_tip_slot(hist, exact, bank_state)
+    if commitment == .Finalized && !is_tx_result_certain(peer_res_state, tx_slot, tip) {
+        return plain_outcome(.Null)
+    }
+    let (res_state, eff_opt, checked_window) = resolve_tx_with_first_word(
+        ctx,
+        mut hist,
+        commitment,
+        tx_slot,
+        parent_slot,
+        blockhash,
+        tx_rec.rank,
+        move peer_res_state,
+    )
+
+    let written = form.write_full(tx_rec, res_state, eff_opt, store, hist)?
+    assemble_get_transaction_outcome(tx_slot, checked_window, block_time, move written)
+}
+
+/// Validates `getTransaction` parameters when the signature was already proved absent off-lock,
+/// returning `null` with zero `HistoryStore` lock or disk I/O.
+pub fn validate_get_transaction_params_null(params: codec.JsonValue) -> ChainRpcOutcome fails { ChainRpcError } {
+    let _ = parse_get_transaction_params(params)?
+    plain_outcome(.Null)
+}
+
+pub fn rpc_get_transaction_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> ChainRpcOutcome needs { std.sys.Fs } fails { ChainRpcError } {
+    let (sig, commitment, form) = parse_get_transaction_params(params)?
+
+    let newest_allowed: u64 = if commitment == .Finalized {
+        chain_slot_for(.Finalized, hist, exact, bank_state, ctx)
+    } else {
+        std.u64.MAX
+    }
+
+    let tx_opt = try { hist.get_tx_by_sig(sig, true)? } catch {
+        e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+    }
+    let .Some((tx_slot, tx_rec)) = tx_opt else {
+        return plain_outcome(.Null)
+    }
+    if tx_slot > newest_allowed {
+        return plain_outcome(.Null)
+    }
+
+    // Verify block is still canonical (fork abandonment returns `null`) via O(1) RAM meta lookup!
+    let .Some((parent_slot, blockhash, block_time)) = hist.block_meta_at(tx_slot) else {
+        return plain_outcome(.Null)
+    }
+
+    let peer_res_state = hist.get_tx_result(tx_slot, blockhash, tx_rec.rank)
+    let tip = resolve_tip_slot(hist, exact, bank_state)
+    if commitment == .Finalized && !is_tx_result_certain(peer_res_state, tx_slot, tip) {
+        return plain_outcome(.Null)
+    }
+    let (res_state, eff_opt, checked_window) = resolve_tx_with_first_word(
+        ctx,
+        mut hist,
+        commitment,
+        tx_slot,
+        parent_slot,
+        blockhash,
+        tx_rec.rank,
+        move peer_res_state,
+    )
+
+    let written = form.write_full_view(tx_rec, res_state, eff_opt, acct_view, hist)?
+    assemble_get_transaction_outcome(tx_slot, checked_window, block_time, move written)
+}

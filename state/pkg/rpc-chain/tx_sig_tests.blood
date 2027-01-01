@@ -1,0 +1,495 @@
+/// End-to-end tests for `getTransaction`, `getBlock` transaction details, ALT resolution,
+/// `jsonParsed` instructions, `getSignatureStatuses`, and `getSignaturesForAddress`.
+namespace rpc_chain
+
+test "getTransaction and getBlock versions encodings ALT order closed ALT and meta safety" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-tx-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    let slot: u64 = 50_000
+    let payer = test_key(10)
+    let dest = test_key(11)
+    let alt_key = test_key(20)
+    let alt_w_key = test_key(21)
+    let alt_r_key = test_key(22)
+
+    // Store live ALT in AccountStore via `apply_layer`!
+    let alt_acct = make_alt_account([alt_r_key, alt_w_key]) // index 0 = alt_r_key, index 1 = alt_w_key
+    let _ = try store.apply_layer(accounts.LayerBatch {
+        base_slot: 0,
+        slot: slot - 1,
+        changes: [accounts.AccountChange { key: alt_key, account: .Some(move alt_acct) }],
+        expected_lthash: .None,
+    })
+
+    // Build 3 transactions in one block: legacy, v0 (referencing ALT writable[1] & readonly[0]), and v1 (0x81)
+    let sig_leg = test_sig(slot, 0)
+    let sig_v0 = test_sig(slot, 1)
+    let sig_v1 = test_sig(slot, 2)
+
+    let raw_leg = build_legacy_tx(sig_leg, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(slot - 1), 2, [0, 1], system_transfer_data(500_000).view_of())
+    // In v0: static keys = [0: payer, 1: System]; ALT writable = [2: alt_w_key (idx 1)]; ALT readonly = [3: alt_r_key (idx 0)]
+    let raw_v0 = build_v0_tx(sig_v0, payer, codec.SYSTEM_PROGRAM_ID, test_hash(slot - 1), alt_key, [1u8], [0u8], 1, [0, 2], system_transfer_data(250_000).view_of())
+    let raw_v1 = build_v1_transfer_tx(sig_v1, payer, dest, test_hash(slot - 1), 180_000_000, 3_708, 62_505)
+
+    let blk = history.StoredBlockRecord {
+        slot,
+        parent_slot: slot - 1,
+        blockhash: test_hash(slot),
+        parent_blockhash: test_hash(slot - 1),
+        block_time: .Some(1_798_632_865),
+        block_height: 45_000,
+        total_tx_count: 3,
+        generation: 0,
+        txs: [
+            history.StoredTxRecord { rank: 0, signature: sig_leg, raw_tx: raw_leg.clone(), has_memo: false },
+            history.StoredTxRecord { rank: 1, signature: sig_v0, raw_tx: raw_v0.clone(), has_memo: false },
+            history.StoredTxRecord { rank: 2, signature: sig_v1, raw_tx: raw_v1.clone(), has_memo: false },
+        ],
+    }
+    let _ = try hist.put_block(blk, [(payer, [0u32, 1u32, 2u32])])
+    let exact = tap.ExactState.new(slot - 1, slot - 1)
+
+    // 1. Version enforcement (-32015) on getTransaction & getBlock
+    let v0_no_ver = try dispatch_chain_method("getTransaction", .Array([.Str(codec.sig_to_base58(sig_v0))]), store, mut hist, exact, bmanifest, sched)
+    if v0_no_ver is .Err(e) { assert e.code == -32015 } else { assert false }
+
+    let v1_at_0 = try dispatch_chain_method(
+        "getTransaction",
+        .Array([.Str(codec.sig_to_base58(sig_v1)), .Object([("maxSupportedTransactionVersion", .Uint(0))])]),
+        store, mut hist, exact, bmanifest, sched,
+    )
+    if v1_at_0 is .Err(e) { assert e.code == -32015 } else { assert false }
+
+    // Block with a v1 tx refuses -32015 for maxVersion 0 on full & accounts, succeeds on signatures & none!
+    let blk_at_0 = try dispatch_chain_method("getBlock", .Array([.Uint(slot), .Object([("maxSupportedTransactionVersion", .Uint(0))])]), store, mut hist, exact, bmanifest, sched)
+    if blk_at_0 is .Err(e) { assert e.code == -32015 } else { assert false }
+
+    let blk_sigs = try { dispatch_chain_method("getBlock", .Array([.Uint(slot), .Object([("transactionDetails", .Str("signatures"))])]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_array_len(json_field(blk_sigs, "signatures")) == .Some(3)
+
+    // 2. Before 2-peer quorum: meta MUST be null!
+    let leg_unver = try { dispatch_chain_method("getTransaction", .Array([.Str(codec.sig_to_base58(sig_leg))]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(leg_unver, "meta") == .Null
+    assert json_get_cloned(leg_unver, "version") is .None
+
+    // 3. Exact key order in v0 jsonParsed: static [payer, System] -> writable ALT [alt_w_key] -> readonly ALT [alt_r_key]!
+    let v0_parsed = try {
+        dispatch_chain_method(
+            "getTransaction",
+            .Array([.Str(codec.sig_to_base58(sig_v0)), .Object([("encoding", .Str("jsonParsed")), ("maxSupportedTransactionVersion", .Uint(1))])]),
+            store, mut hist, exact, bmanifest, sched,
+        )?
+    } catch { _ => .Null }
+    assert json_field(v0_parsed, "version") == .Uint(0)
+    let v0_msg = json_field(json_field(v0_parsed, "transaction"), "message")
+    let v0_keys = json_field(v0_msg, "accountKeys")
+    assert json_array_len(v0_keys) == .Some(4)
+    assert json_field(json_at_cloned(v0_keys, 0) ?? .Null, "pubkey") == .Str(codec.key_to_base58(payer))
+    assert json_field(json_at_cloned(v0_keys, 1) ?? .Null, "pubkey") == .Str(codec.key_to_base58(codec.SYSTEM_PROGRAM_ID))
+    assert json_field(json_at_cloned(v0_keys, 2) ?? .Null, "pubkey") == .Str(codec.key_to_base58(alt_w_key))
+    assert json_field(json_at_cloned(v0_keys, 2) ?? .Null, "writable") == .Bool(true)
+    assert json_field(json_at_cloned(v0_keys, 2) ?? .Null, "source") == .Str("lookupTable")
+    assert json_field(json_at_cloned(v0_keys, 3) ?? .Null, "pubkey") == .Str(codec.key_to_base58(alt_r_key))
+    assert json_field(json_at_cloned(v0_keys, 3) ?? .Null, "writable") == .Bool(false)
+    let v0_ix0 = json_at_cloned(json_field(v0_msg, "instructions"), 0) ?? .Null
+    assert json_field(v0_ix0, "program") == .Str("system")
+    assert json_field(json_field(v0_ix0, "parsed"), "type") == .Str("transfer")
+    assert json_field(json_field(json_field(v0_ix0, "parsed"), "info"), "destination") == .Str(codec.key_to_base58(alt_w_key))
+
+    // 4. v1 (0x81) transactionConfig & base64/base58/base64+zstd encodings
+    let v1_json = try {
+        dispatch_chain_method(
+            "getTransaction",
+            .Array([.Str(codec.sig_to_base58(sig_v1)), .Object([("encoding", .Str("json")), ("maxSupportedTransactionVersion", .Uint(1))])]),
+            store, mut hist, exact, bmanifest, sched,
+        )?
+    } catch { _ => .Null }
+    assert json_field(v1_json, "version") == .Uint(1)
+    let v1_cfg = json_field(json_field(json_field(v1_json, "transaction"), "message"), "transactionConfig")
+    assert json_field(v1_cfg, "priorityFee") == .Uint(3_708)
+    assert json_field(v1_cfg, "computeUnitLimit") == .Uint(62_505)
+
+    let v1_b64 = try {
+        dispatch_chain_method("getTransaction", .Array([.Str(codec.sig_to_base58(sig_v1)), .Object([("encoding", .Str("base64")), ("maxSupportedTransactionVersion", .Uint(1))])]), store, mut hist, exact, bmanifest, sched)?
+    } catch { _ => .Null }
+    assert json_field(v1_b64, "transaction") == .Array([.Str(codec.base64_encode(raw_v1.view_of())), .Str("base64")])
+
+    let v1_b58 = try {
+        dispatch_chain_method("getTransaction", .Array([.Str(codec.sig_to_base58(sig_v1)), .Object([("encoding", .Str("base58")), ("maxSupportedTransactionVersion", .Uint(1))])]), store, mut hist, exact, bmanifest, sched)?
+    } catch { _ => .Null }
+    assert json_field(v1_b58, "transaction") == .Array([.Str(codec.base58_encode(raw_v1.view_of())), .Str("base58")])
+
+    let v1_zstd = try {
+        dispatch_chain_method("getTransaction", .Array([.Str(codec.sig_to_base58(sig_v1)), .Object([("encoding", .Str("base64+zstd")), ("maxSupportedTransactionVersion", .Uint(1))])]), store, mut hist, exact, bmanifest, sched)?
+    } catch { _ => .Null }
+    assert json_at_cloned(json_field(v1_zstd, "transaction"), 1) == .Some(.Str("base64+zstd"))
+
+    // 5. After 2-peer quorum (WITHOUT verified effects yet): all four balance lists MUST be [] (NEVER null)!
+    confirm_tx_2_peers(mut hist, slot, sig_v0, .None)
+    let v0_confirmed = try {
+        dispatch_chain_method("getTransaction", .Array([.Str(codec.sig_to_base58(sig_v0)), .Object([("encoding", .Str("json")), ("maxSupportedTransactionVersion", .Uint(1))])]), store, mut hist, exact, bmanifest, sched)?
+    } catch { _ => .Null }
+    let m0 = json_field(v0_confirmed, "meta")
+    assert json_field(m0, "err") == .Null
+    assert json_field(m0, "status") == .Object([("Ok", .Null)])
+    assert json_field(m0, "fee") == .Uint(5_000)
+    assert json_field(m0, "preBalances") == .Array([])
+    assert json_field(m0, "postBalances") == .Array([])
+    assert json_field(m0, "preTokenBalances") == .Array([])
+    assert json_field(m0, "postTokenBalances") == .Array([])
+    assert json_field(m0, "innerInstructions") == .Null
+    assert json_field(m0, "logMessages") == .Null
+    assert json_field(json_field(m0, "loadedAddresses"), "writable") == .Array([.Str(codec.key_to_base58(alt_w_key))])
+    assert json_field(json_field(m0, "loadedAddresses"), "readonly") == .Array([.Str(codec.key_to_base58(alt_r_key))])
+
+    // 6. Verified engine effects: populated balances + token balance with sum 0 gets `uiAmount: null`!
+    let eff = history.TxEffect {
+        fee: 5_000,
+        err_json: .None,
+        pre_balances: [1_000_000, 1, 0, 1],
+        post_balances: [745_000, 1, 250_000, 1],
+        pre_token_balances_json: "[{\"accountIndex\":2,\"mint\":\"Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB\",\"uiTokenAmount\":{\"amount\":\"0\",\"decimals\":6,\"uiAmount\":0,\"uiAmountString\":\"0\"}}]",
+        post_token_balances_json: "[{\"accountIndex\":2,\"mint\":\"Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB\",\"uiTokenAmount\":{\"amount\":\"1500000\",\"decimals\":6,\"uiAmount\":1.5,\"uiAmountString\":\"1.5\"}}]",
+        log_messages: .Some(["Program 11111111111111111111111111111111 success"]),
+        inner_instructions_json: .Some("[]"),
+        compute_units: .Some(150),
+        return_data_json: .None,
+        verified: true,
+    }
+    let _ = try hist.put_effects(slot, 1, eff)
+
+    let v0_eff_out = try {
+        dispatch_chain_method_with_note("getTransaction", .Array([.Str(codec.sig_to_base58(sig_v0)), .Object([("encoding", .Str("json")), ("maxSupportedTransactionVersion", .Uint(1))])]), store, mut hist, exact, bmanifest, sched)?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    let me = json_field(v0_eff_out.result, "meta")
+    assert json_field(me, "preBalances") == .Array([.Uint(1_000_000), .Uint(1), .Uint(0), .Uint(1)])
+    assert json_field(me, "postBalances") == .Array([.Uint(745_000), .Uint(1), .Uint(250_000), .Uint(1)])
+    let pre_tb0 = json_at_cloned(json_field(me, "preTokenBalances"), 0) ?? .Null
+    assert json_field(json_field(pre_tb0, "uiTokenAmount"), "uiAmount") == .Null
+    let post_tb0 = json_at_cloned(json_field(me, "postTokenBalances"), 0) ?? .Null
+    assert json_field(json_field(post_tb0, "uiTokenAmount"), "uiAmount") == .Float(1.5)
+    assert json_field(me, "computeUnitsConsumed") == .Uint(150)
+    assert v0_eff_out.blood is .Some(_)
+
+    // 7. Closed ALT retention: close ALT in AccountStore, save in `hist.save_closed_alt` -> still resolves!
+    let _ = try store.apply_layer(accounts.LayerBatch {
+        base_slot: slot - 1,
+        slot: slot + 1,
+        changes: [accounts.AccountChange { key: alt_key, account: .None }],
+        expected_lthash: .None,
+    })
+    // Before saving closed ALT: jsonParsed falls back to `json` message format (contains `header` & `addressTableLookups`)!
+    let v0_unknown_alt = try {
+        dispatch_chain_method("getTransaction", .Array([.Str(codec.sig_to_base58(sig_v0)), .Object([("encoding", .Str("jsonParsed")), ("maxSupportedTransactionVersion", .Uint(1))])]), store, mut hist, exact, bmanifest, sched)?
+    } catch { _ => .Null }
+    let unk_msg = json_field(json_field(v0_unknown_alt, "transaction"), "message")
+    assert json_get_cloned(unk_msg, "header") is .Some(_)
+    assert json_field(json_field(v0_unknown_alt, "meta"), "preBalances") == .Array([])
+
+    // Save closed ALT -> resolves again!
+    let _ = try hist.save_closed_alt(alt_key, [alt_r_key, alt_w_key])
+    let v0_closed_ok = try {
+        dispatch_chain_method("getTransaction", .Array([.Str(codec.sig_to_base58(sig_v0)), .Object([("encoding", .Str("jsonParsed")), ("maxSupportedTransactionVersion", .Uint(1))])]), store, mut hist, exact, bmanifest, sched)?
+    } catch { _ => .Null }
+    assert json_array_len(json_field(json_field(json_field(v0_closed_ok, "transaction"), "message"), "accountKeys")) == .Some(4)
+
+    // 8. `transactionDetails: "accounts"` omits `innerInstructions` & `logMessages`
+    let blk_accts = try {
+        dispatch_chain_method("getBlock", .Array([.Uint(slot), .Object([("transactionDetails", .Str("accounts")), ("maxSupportedTransactionVersion", .Uint(1))])]), store, mut hist, exact, bmanifest, sched)?
+    } catch { _ => .Null }
+    let tx1_acct = json_at_cloned(json_field(blk_accts, "transactions"), 1) ?? .Null
+    assert json_get_cloned(json_field(tx1_acct, "meta"), "innerInstructions") is .None
+    assert json_array_len(json_field(json_field(tx1_acct, "transaction"), "accountKeys")) == .Some(4)
+    }
+}
+
+test "jsonParsed instructions cover System SPL Token Token-2022 ATA Memo ComputeBudget Stake Vote" {
+    let accts: [str; 7] = ["acct0", "acct1", "acct2", "acct3", "acct4", "acct5", "acct6"]
+
+    // 1. System transfer
+    let sys_data = system_transfer_data(123_456)
+    let sys_res = parse_instruction_in_words(codec.SYSTEM_PROGRAM_ID, accts[0..2], sys_data.view_of())
+    assert sys_res is .Some(_)
+    if sys_res is .Some((prog, parsed)) {
+        assert prog == "system"
+        assert json_field(parsed, "type") == .Str("transfer")
+        assert json_field(json_field(parsed, "info"), "lamports") == .Uint(123_456)
+    }
+
+    // 2. SPL Token transferChecked + multisig signers
+    let tok_b = std.bytes.Bytes.new()
+    tok_b.push_byte(12u8) // transferChecked
+    tok_b.push_u64_le(1_500_000u64)
+    tok_b.push_byte(6u8)
+    let tok_data = std.bytes.Bytes.into_vec(move tok_b)
+    let tok_res = parse_instruction_in_words(codec.SPL_TOKEN_PROGRAM_ID, accts[0..6], tok_data.view_of())
+    if tok_res is .Some((prog, parsed)) {
+        assert prog == "spl-token"
+        assert json_field(parsed, "type") == .Str("transferChecked")
+        let info = json_field(parsed, "info")
+        assert json_field(info, "multisigAuthority") == .Str("acct3")
+        assert json_field(info, "signers") == .Array([.Str("acct4"), .Str("acct5")])
+        assert json_field(json_field(info, "tokenAmount"), "uiAmountString") == .Str("1.5")
+    } else {
+        assert false
+    }
+
+    // 3. Token-2022 transferCheckedWithFee (tag 26, subtag 1)
+    let t22_b = std.bytes.Bytes.new()
+    t22_b.push_byte(26u8)
+    t22_b.push_byte(1u8)
+    t22_b.push_u64_le(2_000_000u64)
+    t22_b.push_byte(6u8)
+    t22_b.push_u64_le(50_000u64)
+    let t22_data = std.bytes.Bytes.into_vec(move t22_b)
+    let t22_res = parse_instruction_in_words(codec.TOKEN_2022_PROGRAM_ID, accts[0..4], t22_data.view_of())
+    if t22_res is .Some((prog, parsed)) {
+        assert prog == "spl-token"
+        assert json_field(parsed, "type") == .Str("transferCheckedWithFee")
+        assert json_field(json_field(json_field(parsed, "info"), "feeAmount"), "uiAmountString") == .Str("0.05")
+    } else {
+        assert false
+    }
+
+    // 4. Associated Token Account createIdempotent
+    let ata_res = parse_instruction_in_words(ASSOCIATED_TOKEN_PROGRAM_ID, accts[0..6], [1u8])
+    if ata_res is .Some((prog, parsed)) {
+        assert prog == "spl-associated-token-account"
+        assert json_field(parsed, "type") == .Str("createIdempotent")
+        assert json_field(json_field(parsed, "info"), "wallet") == .Str("acct2")
+    } else {
+        assert false
+    }
+
+    // 5. Memo v2
+    let memo_res = parse_instruction_in_words(codec.MEMO_V2_PROGRAM_ID, [], b"hello solana")
+    if memo_res is .Some((prog, parsed)) {
+        assert prog == "spl-memo"
+        assert parsed == .Str("hello solana")
+    } else {
+        assert false
+    }
+
+    // 6. ComputeBudget, Stake, and Vote are NOT jsonParsed in `state/src/rpc/instructions.rs`
+    // (nor Solana Agave RPC for ComputeBudget); they return None so callers emit raw `{accounts, data}`.
+    let cb_b = std.bytes.Bytes.new()
+    cb_b.push_byte(3u8)
+    cb_b.push_u64_le(250_000u64)
+    let cb_data = std.bytes.Bytes.into_vec(move cb_b)
+    assert parse_instruction_in_words(codec.COMPUTE_BUDGET_PROGRAM_ID, [], cb_data.view_of()) is .None
+
+    let stk_b = std.bytes.Bytes.new()
+    stk_b.push_u32_le(2u32)
+    let stk_data = std.bytes.Bytes.into_vec(move stk_b)
+    assert parse_instruction_in_words(codec.STAKE_PROGRAM_ID, accts[0..6], stk_data.view_of()) is .None
+
+    let vot_b = std.bytes.Bytes.new()
+    vot_b.push_u32_le(3u32)
+    vot_b.push_u64_le(9_999u64)
+    let vot_data = std.bytes.Bytes.into_vec(move vot_b)
+    assert parse_instruction_in_words(codec.VOTE_PROGRAM_ID, accts[0..3], vot_data.view_of()) is .None
+
+    // Truncated / unknown instructions return None (never half-parsed)
+    assert parse_instruction_in_words(codec.SYSTEM_PROGRAM_ID, accts[0..1], sys_data.view_of()) is .None
+    assert parse_instruction_in_words(codec.MEMO_V2_PROGRAM_ID, [], [0xffu8, 0xfeu8]) is .None
+}
+
+test "getSignatureStatuses settled_slot unverified refusal and includeUnverified" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-sigst-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    let slot: u64 = 100_000
+    let payer = test_key(31)
+    let dest = test_key(32)
+    let sig_ok = test_sig(slot, 0)
+    let sig_open = test_sig(slot + 1, 0)
+
+    let raw_ok = build_legacy_tx(sig_ok, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(slot - 1), 2, [0, 1], system_transfer_data(10).view_of())
+    let raw_open = build_legacy_tx(sig_open, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(slot), 2, [0, 1], system_transfer_data(20).view_of())
+
+    let _ = try hist.put_block(history.StoredBlockRecord {
+        slot,
+        parent_slot: slot - 1,
+        blockhash: test_hash(slot),
+        parent_blockhash: test_hash(slot - 1),
+        block_time: .Some(1_798_100_000),
+        block_height: 90_000,
+        total_tx_count: 1,
+        generation: 0,
+        txs: [history.StoredTxRecord { rank: 0, signature: sig_ok, raw_tx: move raw_ok, has_memo: false }],
+    }, [(payer, [0u32])])
+    confirm_tx_2_peers(mut hist, slot, sig_ok, .None)
+
+    let _ = try hist.put_block(history.StoredBlockRecord {
+        slot: slot + 1,
+        parent_slot: slot,
+        blockhash: test_hash(slot + 1),
+        parent_blockhash: test_hash(slot),
+        block_time: .Some(1_798_100_001),
+        block_height: 90_001,
+        total_tx_count: 1,
+        generation: 0,
+        txs: [history.StoredTxRecord { rank: 0, signature: sig_open, raw_tx: move raw_open, has_memo: false }],
+    }, [(payer, [0u32])])
+    put_empty_block(mut hist, slot + 2, slot + 1, 1_798_100_002, 0)
+
+    let exact = tap.ExactState.new(slot, slot)
+    let both_params: codec.JsonValue = .Array([.Array([.Str(codec.sig_to_base58(sig_ok)), .Str(codec.sig_to_base58(sig_open))])])
+
+    // While sig_open > settled_slot (slot), sig_open is null and context.slot == settled_slot (slot)!
+    let res1 = try { dispatch_chain_method("getSignatureStatuses", json_clone(both_params), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(json_field(res1, "context"), "slot") == .Uint(slot)
+    let vals1 = json_field(res1, "value")
+    let st0 = json_at_cloned(vals1, 0) ?? .Null
+    assert json_field(st0, "slot") == .Uint(slot)
+    assert json_field(st0, "confirmations") == .Uint(2)
+    assert json_field(st0, "confirmationStatus") == .Str("confirmed")
+    assert json_field(st0, "status") == .Object([("Ok", .Null)])
+    assert json_at_cloned(vals1, 1) == .Some(.Null)
+
+    // Querying ONLY confirmed sig_ok gets context.slot == tip (slot + 2)
+    let res_ok = try { dispatch_chain_method("getSignatureStatuses", .Array([.Array([.Str(codec.sig_to_base58(sig_ok))])]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(json_field(res_ok, "context"), "slot") == .Uint(slot + 2)
+
+    // With includeUnverified: true, sig_open is shown with execVerified: false and NO err field!
+    let res_inc = try {
+        dispatch_chain_method(
+            "getSignatureStatuses",
+            .Array([
+                .Array([.Str(codec.sig_to_base58(sig_ok)), .Str(codec.sig_to_base58(sig_open))]),
+                .Object([("includeUnverified", .Bool(true))]),
+            ]),
+            store, mut hist, exact, bmanifest, sched,
+        )?
+    } catch { _ => .Null }
+    let st1_inc = json_at_cloned(json_field(res_inc, "value"), 1) ?? .Null
+    assert json_field(st1_inc, "slot") == .Uint(slot + 1)
+    assert json_field(st1_inc, "execVerified") == .Bool(false)
+    assert json_get_cloned(st1_inc, "err") is .None
+
+    // Once settled_slot passes slot + 1 (> 700 slots later), default call MUST refuse -32016 with unverifiedSignatures!
+    put_empty_block(mut hist, slot + 1_500, slot + 2, 1_798_101_500, 0)
+    let refused = try dispatch_chain_method("getSignatureStatuses", both_params, store, mut hist, exact, bmanifest, sched)
+    assert refused is .Err(_)
+    if refused is .Err(e) {
+        assert e.code == -32016
+        assert e.data == .Some(.Object([
+            ("unverifiedSignatures", .Array([
+                .Object([("signature", .Str(codec.sig_to_base58(sig_open))), ("slot", .Uint(slot + 1))]),
+            ])),
+        ]))
+    }
+
+    // Finalized sig has confirmations: null and confirmationStatus: "finalized"
+    let fin_res = try { dispatch_chain_method("getSignatureStatuses", .Array([.Array([.Str(codec.sig_to_base58(sig_ok))])]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    let fin_st0 = json_at_cloned(json_field(fin_res, "value"), 0) ?? .Null
+    assert json_field(fin_st0, "confirmations") == .Null
+    assert json_field(fin_st0, "confirmationStatus") == .Str("finalized")
+    }
+}
+
+test "getSignaturesForAddress skips unverified reports blood.unverifiedSignatures and refuses bad cursors" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-sigaddr-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    let slot: u64 = 200_000
+    let payer = test_key(41)
+    let only_unver_addr = test_key(42)
+    let dest = test_key(43)
+
+    let sig0 = test_sig(slot, 0)
+    let sig1 = test_sig(slot + 1, 0) // left unverified
+    let sig2 = test_sig(slot + 2, 0)
+    let sig_only = test_sig(slot + 3, 0) // unverified tx for `only_unver_addr`
+
+    let raw0 = build_legacy_tx(sig0, payer, [codec.MEMO_V2_PROGRAM_ID], 1, test_hash(slot - 1), 1, [], b"gm")
+    let raw1 = build_legacy_tx(sig1, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(slot), 2, [0, 1], system_transfer_data(5).view_of())
+    let raw2 = build_legacy_tx(sig2, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(slot + 1), 2, [0, 1], system_transfer_data(6).view_of())
+    let raw_only = build_legacy_tx(sig_only, only_unver_addr, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(slot + 2), 2, [0, 1], system_transfer_data(7).view_of())
+
+    let _ = try hist.put_block(history.StoredBlockRecord {
+        slot, parent_slot: slot - 1, blockhash: test_hash(slot), parent_blockhash: test_hash(slot - 1),
+        block_time: .Some(1_798_200_000), block_height: 190_000, total_tx_count: 1, generation: 0,
+        txs: [history.StoredTxRecord { rank: 0, signature: sig0, raw_tx: move raw0, has_memo: true }],
+    }, [(payer, [0u32])])
+    confirm_tx_2_peers(mut hist, slot, sig0, .None)
+
+    let _ = try hist.put_block(history.StoredBlockRecord {
+        slot: slot + 1, parent_slot: slot, blockhash: test_hash(slot + 1), parent_blockhash: test_hash(slot),
+        block_time: .Some(1_798_200_001), block_height: 190_001, total_tx_count: 1, generation: 0,
+        txs: [history.StoredTxRecord { rank: 0, signature: sig1, raw_tx: move raw1, has_memo: false }],
+    }, [(payer, [0u32])])
+
+    let _ = try hist.put_block(history.StoredBlockRecord {
+        slot: slot + 2, parent_slot: slot + 1, blockhash: test_hash(slot + 2), parent_blockhash: test_hash(slot + 1),
+        block_time: .Some(1_798_200_002), block_height: 190_002, total_tx_count: 1, generation: 0,
+        txs: [history.StoredTxRecord { rank: 0, signature: sig2, raw_tx: move raw2, has_memo: false }],
+    }, [(payer, [0u32])])
+    confirm_tx_2_peers(mut hist, slot + 2, sig2, .Some("{\"InstructionError\":[0,\"InvalidArgument\"]}"))
+
+    let _ = try hist.put_block(history.StoredBlockRecord {
+        slot: slot + 3, parent_slot: slot + 2, blockhash: test_hash(slot + 3), parent_blockhash: test_hash(slot + 2),
+        block_time: .Some(1_798_200_003), block_height: 190_003, total_tx_count: 1, generation: 0,
+        txs: [history.StoredTxRecord { rank: 0, signature: sig_only, raw_tx: move raw_only, has_memo: false }],
+    }, [(only_unver_addr, [0u32])])
+
+    // Advance tip past 700 slots so `settled_slot` passes slots `slot+1..slot+3`.
+    put_empty_block(mut hist, slot + 1_500, slot + 3, 1_798_201_500, 0)
+    let exact = tap.ExactState.new(slot, slot)
+
+    // 1. Default query leaves out `sig1`, fills page with `[sig2, sig0]`, puts `sig1` in `blood.unverifiedSignatures`!
+    let out = try {
+        dispatch_chain_method_with_note("getSignaturesForAddress", .Array([.Str(codec.key_to_base58(payer))]), store, mut hist, exact, bmanifest, sched)?
+    } catch { _ => ChainRpcOutcome.plain(.Null) }
+    assert json_array_len(out.result) == .Some(2)
+    let e0 = json_at_cloned(out.result, 0) ?? .Null
+    let e1 = json_at_cloned(out.result, 1) ?? .Null
+    assert json_field(e0, "signature") == .Str(codec.sig_to_base58(sig2))
+    assert json_field(e0, "err") != .Null
+    assert json_field(e1, "signature") == .Str(codec.sig_to_base58(sig0))
+    assert json_field(e1, "memo") == .Str("[2] gm")
+    assert out.blood == .Some(.Object([
+        ("unverifiedSignatures", .Array([
+            .Object([("signature", .Str(codec.sig_to_base58(sig1))), ("slot", .Uint(slot + 1))]),
+        ])),
+    ]))
+
+    // 2. Unknown `before` MUST refuse with -32602!
+    let unk_sig = codec.sig_to_base58(test_sig(999_999, 9))
+    let bad_before = try dispatch_chain_method(
+        "getSignaturesForAddress",
+        .Array([.Str(codec.key_to_base58(payer)), .Object([("before", .Str(unk_sig))])]),
+        store, mut hist, exact, bmanifest, sched,
+    )
+    if bad_before is .Err(e) { assert e.code == -32602 } else { assert false }
+
+    // 3. `until` crossing unverified `sig1` MUST refuse with -32016!
+    let bad_until = try dispatch_chain_method(
+        "getSignaturesForAddress",
+        .Array([.Str(codec.key_to_base58(payer)), .Object([("until", .Str(codec.sig_to_base58(sig0)))])]),
+        store, mut hist, exact, bmanifest, sched,
+    )
+    if bad_until is .Err(e) { assert e.code == -32016 } else { assert false }
+
+    // 4. First page that would be empty because address only has unverified sig MUST refuse with -32016!
+    let empty_first = try dispatch_chain_method(
+        "getSignaturesForAddress",
+        .Array([.Str(codec.key_to_base58(only_unver_addr))]),
+        store, mut hist, exact, bmanifest, sched,
+    )
+    if empty_first is .Err(e) { assert e.code == -32016 } else { assert false }
+    }
+}

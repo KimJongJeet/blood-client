@@ -599,7 +599,7 @@ priv fn lrt_mock_door_server(move env: LrtMockDoorEnv) needs { std.sys.Net, std.
             } else if req_line.starts_with("POST /state/rpc") {
                 let bstr = std.text.from_utf8_lossy(body)
                 if bstr.contains("\"paginationKey\":\"page2\"") {
-                    // Test direct `result.{accounts, paginationKey}` shape (state/src/rpc.rs)
+                    // Test direct `result.{accounts, paginationKey}` shape (state/pkg/rpc-accounts)
                     let resp = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"accounts\":[{\"pubkey\":\"${s3.text()}\"}],\"paginationKey\":null}}"
                     ls_send_http_json(guest, "200 OK", std.bytes.of_str(resp))
                 } else {

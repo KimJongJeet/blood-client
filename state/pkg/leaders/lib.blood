@@ -1,0 +1,160 @@
+/// Solana leader schedule computation (ChaCha20 weighted shuffle, SIMD-0180),
+/// stake warmup/cooldown activation, and BSCH v1 binary schedule frame codec.
+namespace leaders
+
+/// Number of consecutive slots assigned to each leader turn on Solana.
+pub const NUM_CONSECUTIVE_LEADER_SLOTS: u64 = 4
+
+/// Mainnet-beta activation epoch of SIMD-0180 (vote-account-address keyed leader schedule),
+/// matching Agave and `state/src/schedule.rs` (updated from placeholder 753 to mainnet epoch 841).
+pub const SIMD_0180_ACTIVATION_EPOCH: u64 = 841
+
+pub enum LeadersError {
+    NotYet { what: str }
+    InvalidFrame { msg: str }
+    InvalidStakeData { msg: str }
+    NoStakesForEpoch { epoch: u64 }
+}
+
+@derive(Copy, Eq)
+pub struct StakeActivation {
+    pub state: u8
+    pub active: u64
+    pub inactive: u64
+}
+
+/// Cached epoch leader schedule holding one validator identity `codec.Key` per 4-slot leader turn,
+/// indexed by `(slot - first_slot) / NUM_CONSECUTIVE_LEADER_SLOTS`.
+pub struct LeaderScheduleCache {
+    pub epoch: u64
+    pub first_slot: u64
+    pub leaders: Vec<codec.Key>
+}
+
+pub fn LeaderScheduleCache.empty() -> LeaderScheduleCache {
+    LeaderScheduleCache { epoch: 0, first_slot: 0, leaders: [] }
+}
+
+/// Builds a `LeaderScheduleCache` directly from pre-computed per-turn leader keys.
+pub fn LeaderScheduleCache.from_turns(
+    epoch: u64,
+    first_slot: u64,
+    move leaders: Vec<codec.Key>,
+) -> LeaderScheduleCache {
+    LeaderScheduleCache { epoch, first_slot, leaders: move leaders }
+}
+
+/// Computes and caches the deterministic leader schedule for `epoch`.
+pub fn LeaderScheduleCache.from_epoch(
+    epoch: u64,
+    first_slot: u64,
+    slots_per_epoch: u64,
+    stakes: [bank.EpochVoteStake],
+) -> LeaderScheduleCache {
+    let leaders = compute_epoch_leader_schedule(epoch, slots_per_epoch, stakes)
+    LeaderScheduleCache { epoch, first_slot, leaders: move leaders }
+}
+
+/// Computes and caches the deterministic leader schedule for `epoch`, returning `LeadersError`
+/// when `slots_per_epoch < 4` or no valid positive stakes are provided.
+pub fn LeaderScheduleCache.from_epoch_checked(
+    epoch: u64,
+    first_slot: u64,
+    slots_per_epoch: u64,
+    stakes: [bank.EpochVoteStake],
+) -> LeaderScheduleCache fails { LeadersError } {
+    let sched = compute_epoch_leader_schedule_checked(epoch, slots_per_epoch, first_slot, stakes)?
+    sched.to_cache()
+}
+
+/// Returns the number of slots covered by this cached epoch schedule.
+pub fn LeaderScheduleCache.slots_per_epoch(c: LeaderScheduleCache) -> u64 {
+    c.leaders.len().saturating_mul(NUM_CONSECUTIVE_LEADER_SLOTS)
+}
+
+/// Returns the scheduled leader for `slot` (`getSlotLeader`), or `.None` if out of epoch range.
+pub fn LeaderScheduleCache.leader_at(c: LeaderScheduleCache, slot: u64) -> Option<codec.Key> {
+    if slot < c.first_slot {
+        return .None
+    }
+    let idx = (slot - c.first_slot) / NUM_CONSECUTIVE_LEADER_SLOTS
+    if idx >= c.leaders.len() {
+        return .None
+    }
+    let leader = c.leaders[idx]
+    if leader == codec.Key.zero() {
+        return .None
+    }
+    .Some(leader)
+}
+
+/// Returns consecutive per-slot leaders starting at `start_slot` up to `limit` (capped at
+/// `MAX_SLOT_LEADERS_LIMIT = 5000`), stopping at the first slot outside this epoch cache
+/// (`getSlotLeaders`).
+pub fn LeaderScheduleCache.slot_leaders(
+    c: LeaderScheduleCache,
+    start_slot: u64,
+    limit: u64,
+) -> Vec<codec.Key> {
+    if limit == 0 || c.leaders.is_empty() {
+        return []
+    }
+    let count = std.num.min(limit, MAX_SLOT_LEADERS_LIMIT)
+    let cap = std.num.min(count, c.slots_per_epoch())
+    let out: Vec<codec.Key> = Vec.with_capacity(cap)
+    for i in 0u64..count {
+        if start_slot > std.u64.MAX - i {
+            break
+        }
+        let slot = start_slot + i
+        let .Some(leader) = c.leader_at(slot) else { break }
+        out.push(leader)
+    }
+    out
+}
+
+/// Builds the `getLeaderSchedule` map of validator identity -> relative slot indices within the epoch,
+/// optionally filtered to a single `identity_filter` pubkey.
+pub fn LeaderScheduleCache.leader_schedule_map(
+    c: LeaderScheduleCache,
+    identity_filter: Option<codec.Key>,
+) -> Map<codec.Key, Vec<u64>> {
+    let by_leader: Map<codec.Key, Vec<u64>> = Map.new()
+    let zero_key = codec.Key.zero()
+    let n = c.leaders.len()
+    for turn_idx in 0u64..n {
+        let leader = c.leaders[turn_idx]
+        if leader == zero_key {
+            continue
+        }
+        if identity_filter is .Some(want) {
+            if leader != want {
+                continue
+            }
+        }
+        let base = turn_idx.saturating_mul(NUM_CONSECUTIVE_LEADER_SLOTS)
+        let idx = by_leader.ensure(leader, [])
+        for off in 0u64..NUM_CONSECUTIVE_LEADER_SLOTS {
+            by_leader.push_at(idx, base + off)
+        }
+    }
+    by_leader
+}
+
+/// Computes the deterministic Solana epoch leader schedule as one validator identity `codec.Key`
+/// per 4-slot turn (`slots_per_epoch / 4` entries). Uses SIMD-0180 vote-keyed scheduling for
+/// `epoch >= SIMD_0180_ACTIVATION_EPOCH` (841) and node-keyed scheduling before epoch 841.
+pub fn compute_epoch_leader_schedule(
+    epoch: u64,
+    slots_per_epoch: u64,
+    stakes: [bank.EpochVoteStake],
+) -> Vec<codec.Key> {
+    let first_slot = epoch.saturating_mul(slots_per_epoch)
+    let res = try compute_epoch_leader_schedule_checked(epoch, slots_per_epoch, first_slot, stakes)
+    let .Ok(sched) = res else { return [] }
+    let out: Vec<codec.Key> = Vec.with_capacity(sched.turns.len())
+    for t in sched.turns {
+        out.push(t.0)
+    }
+    out
+}

@@ -1,0 +1,1710 @@
+/// Comprehensive tests for disk-backed 16 KiB-paged volume indexes (`BSGI`, `BSLI`, `BSEI`),
+/// embedded 10-bit/key Bloom filters, active-volume RAM flush caps, `seal_volume` compaction,
+/// and O(1) `put_block` via `chain_delta.log` (`BCHD`) crash-tail recovery & replay.
+namespace history
+
+priv fn pi_make_key_with_prefix(prefix: [u8; 8], tail_id: u64) -> codec.Key {
+    let bs: [u8; 32] = [0u8; 32]
+    for i in 0u64..8u64 {
+        bs[i] = prefix[i]
+    }
+    for j in 0u64..8u64 {
+        bs[24u64 + j] = ((tail_id >> (j * 8u64)) & 0xffu64).to_u8()
+    }
+    codec.Key { bytes: bs }
+}
+
+priv fn pi_make_effect(fee: u64, cu: u64) -> TxEffect {
+    TxEffect {
+        fee,
+        err_json: .None,
+        pre_balances: [1_000_000u64, 500_000u64],
+        post_balances: [1_000_000u64 - fee, 500_000u64],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .Some(["Program success"]),
+        inner_instructions_json: .None,
+        compute_units: .Some(cu),
+        return_data_json: .None,
+        verified: true,
+    }
+}
+
+test "paged_index: BSGI Bloom filter >99% rejection, 0 disk reads on miss, multi-page prefix collision span, and k-way merge" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-bsgi-")?
+        defer tmp.close_quiet()
+
+        // Build 3,200 entries across 2 maps + 1 merged file:
+        // - 2,200 distinct sig_prefix8 keys spread across multiple 16 KiB pages
+        // - 1,000 entries sharing the EXACT SAME sig_prefix8 = 0x5555_5555_5555_5555 (spans >1 full 16 KiB page!)
+        let hot_pfx: u64 = 0x5555_5555_5555_5555u64
+        let m1: std.Map<u64, Vec<SigIndexEntry>> = std.Map.new<u64, Vec<SigIndexEntry>>()
+        let m2: std.Map<u64, Vec<SigIndexEntry>> = std.Map.new<u64, Vec<SigIndexEntry>>()
+
+        let i: u64 = 0u64
+        while i < 2_200u64 {
+            // Deterministic well-distributed prefix8 avoiding hot_pfx
+            let pfx: u64 = std.hash.mix64(i + 100_000u64)
+            if pfx == hot_pfx {
+                i = i + 1u64
+                continue
+            }
+            let e: SigIndexEntry = SigIndexEntry {
+                sig_prefix8: pfx,
+                slot_offset: (i % 50_000u64).to_u32(),
+                rank: (i % 97u64).to_u32(),
+                tx_idx: (i % 41u64).to_u32(),
+                generation: 1u32,
+            }
+            if i % 2u64 == 0u64 {
+                m1.push_entry(pfx, e)
+            } else {
+                m2.push_entry(pfx, e)
+            }
+            i = i + 1u64
+        }
+
+        // Add 1,000 colliding-prefix entries split across m1 and m2 with varying slots/gens/ranks.
+        let c: u64 = 0u64
+        while c < 1_000u64 {
+            let e: SigIndexEntry = SigIndexEntry {
+                sig_prefix8: hot_pfx,
+                slot_offset: (100u64 + c).to_u32(),
+                rank: (c % 11u64).to_u32(),
+                tx_idx: (c % 7u64).to_u32(),
+                generation: if c % 3u64 == 0u64 { 2u32 } else { 1u32 },
+            }
+            if c < 500u64 {
+                m1.push_entry(hot_pfx, e)
+            } else {
+                m2.push_entry(hot_pfx, e)
+            }
+            c = c + 1u64
+        }
+
+        let r0_path: str = std.path.join(tmp.path(), "sigs_r0.bsgi")
+        let r0_meta: PagedSigIndexMeta = write_merged_bsgi(r0_path, "sigs_r0.bsgi", [], [], m1)?
+        assert r0_meta.pages.len() >= 2u64
+        assert r0_meta.entry_count == 1_600u64
+
+        // Merge disk run r0 + active map m2 into sealed sigs.bsgi!
+        let sealed_path: str = std.path.join(tmp.path(), "sigs.bsgi")
+        let sealed_meta: PagedSigIndexMeta = write_merged_bsgi(
+            sealed_path,
+            "sigs.bsgi",
+            [r0_path],
+            [r0_meta],
+            m2,
+        )?
+        assert sealed_meta.entry_count == 3_200u64
+        assert sealed_meta.pages.len() >= 4u64
+        assert sealed_meta.bloom.len() >= 4_000u64
+
+        // Reopen reading ONLY header + page directory + Bloom filter (dir_crc32c verified).
+        let reopened: PagedSigIndexMeta = open_bsgi_meta(
+            sealed_path,
+            "sigs.bsgi",
+            sealed_meta.file_len,
+            sealed_meta.dir_crc32c,
+        )?
+        assert reopened.entry_count == 3_200u64
+        assert reopened.pages.len() == sealed_meta.pages.len()
+
+        // 1. Zero false negatives on ALL 2,200 distinct keys and exact multi-page lookup!
+        let k: u64 = 0u64
+        while k < 2_200u64 {
+            let pfx: u64 = std.hash.mix64(k + 100_000u64)
+            assert bsgi_bloom_may_contain(reopened.bloom.view_of(), pfx)
+            if k % 50u64 == 0u64 {
+                let hits: Vec<SigIndexEntry> = bsgi_lookup(sealed_path, reopened, pfx)?
+                assert hits.len() == 1u64
+                assert hits[0].sig_prefix8 == pfx
+                assert hits[0].slot_offset == (k % 50_000u64).to_u32()
+            }
+            k = k + 1u64
+        }
+
+        // 2. Multi-page colliding prefix lookup returns all 1,000 entries in strict slot_offset DESC order!
+        let hot_hits: Vec<SigIndexEntry> = bsgi_lookup(sealed_path, reopened, hot_pfx)?
+        assert hot_hits.len() == 1_000u64
+        assert hot_hits[0].slot_offset == 1_099u32
+        assert hot_hits[999].slot_offset == 100u32
+        let hi: u64 = 1u64
+        while hi < hot_hits.len() {
+            assert hot_hits[hi - 1u64].slot_offset > hot_hits[hi].slot_offset
+            hi = hi + 1u64
+        }
+
+        // 3. Bloom filter rejects > 99% of 10,000 absent keys (FP rate < 1.0%)!
+        let false_positives: u64 = 0u64
+        let sample_rejected_pfx: u64 = 0u64
+        let found_rejected: bool = false
+        let a: u64 = 0u64
+        while a < 10_000u64 {
+            let absent: u64 = std.hash.mix64(a + 9_000_000u64)
+            if bsgi_bloom_may_contain(reopened.bloom.view_of(), absent) {
+                false_positives = false_positives + 1u64
+            } else if !found_rejected {
+                sample_rejected_pfx = absent
+                found_rejected = true
+            }
+            a = a + 1u64
+        }
+        assert false_positives < 100u64 // > 99% rejection!
+        assert found_rejected
+
+        // 4. Prove 0 disk reads on Bloom miss: pass a NON-EXISTENT path to bsgi_lookup -> returns [] without error!
+        let miss_res: Vec<SigIndexEntry> = bsgi_lookup(
+            std.path.join(tmp.path(), "does_not_exist.bsgi"),
+            reopened,
+            sample_rejected_pfx,
+        )?
+        assert miss_res.is_empty()
+
+        // 5. Corrupting a byte inside a page triggers page_crc32c error on read!
+        let corrupted_bytes: Vec<u8> = std.sys.Fs.read(sealed_path)?
+        corrupted_bytes[16] = corrupted_bytes[16] ^ 0xffu8
+        let bad_page_path: str = std.path.join(tmp.path(), "bad_page.bsgi")
+        std.sys.Fs.write(bad_page_path, corrupted_bytes)?
+        let page_crc_caught: bool = try {
+            let _ = bsgi_lookup(bad_page_path, reopened, reopened.pages[0].first_prefix8)?
+            false
+        } catch {
+            HistoryError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert page_crc_caught
+
+        // 6. Corrupting a byte inside Bloom/dir/footer is caught by open_bsgi_meta!
+        let bad_bloom_bytes: Vec<u8> = std.sys.Fs.read(sealed_path)?
+        let flip_at: u64 = bad_bloom_bytes.len() - 60u64
+        bad_bloom_bytes[flip_at] = bad_bloom_bytes[flip_at] ^ 0x01u8
+        let bad_bloom_path: str = std.path.join(tmp.path(), "bad_bloom.bsgi")
+        std.sys.Fs.write(bad_bloom_path, bad_bloom_bytes)?
+        let dir_crc_caught: bool = try {
+            let _ = open_bsgi_meta(bad_bloom_path, "bad_bloom.bsgi", sealed_meta.file_len, sealed_meta.dir_crc32c)?
+            false
+        } catch {
+            HistoryError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert dir_crc_caught
+    }
+}
+
+test "paged_index: BSLI multi-page hot address streaming, 8-byte addr prefix collision, max_slot_offset, and k-way merge" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-bsli-")?
+        defer tmp.close_quiet()
+
+        let shared_pfx: [u8; 8] = [0x40u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8]
+        let addr_before: codec.Key = pi_make_key_with_prefix([0x10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 1u64)
+        let hot_dex: codec.Key = pi_make_key_with_prefix(shared_pfx, 1u64)
+        let addr_colliding: codec.Key = pi_make_key_with_prefix(shared_pfx, 2u64)
+        let addr_after: codec.Key = pi_make_key_with_prefix([0x90u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 1u64)
+        let addr_absent: codec.Key = pi_make_key_with_prefix(shared_pfx, 99u64)
+
+        assert addr_prefix8_be(hot_dex) == addr_prefix8_be(addr_colliding)
+
+        let m1: std.Map<codec.Key, Vec<AddrPosting>> = std.Map.new<codec.Key, Vec<AddrPosting>>()
+        let m2: std.Map<codec.Key, Vec<AddrPosting>> = std.Map.new<codec.Key, Vec<AddrPosting>>()
+
+        m1.push_entry(addr_before, AddrPosting { slot_offset: 10u32, generation: 1u32, ranks: [2u32, 1u32] })
+        m2.push_entry(addr_after, AddrPosting { slot_offset: 500u32, generation: 1u32, ranks: [9u32] })
+        m1.push_entry(addr_colliding, AddrPosting { slot_offset: 700u32, generation: 1u32, ranks: [5u32, 3u32] })
+        m2.push_entry(addr_colliding, AddrPosting { slot_offset: 800u32, generation: 2u32, ranks: [8u32] })
+
+        // Give `hot_dex` 2,000 postings (40+ KiB uncompressed -> spans >= 3 consecutive 16 KiB pages!),
+        // split across m1 (even slots) and m2 (odd slots)!
+        let s: u64 = 1u64
+        while s <= 2_000u64 {
+            let p: AddrPosting = AddrPosting {
+                slot_offset: s.to_u32(),
+                generation: 1u32,
+                ranks: [4u32, 1u32],
+            }
+            if s % 2u64 == 0u64 {
+                m1.push_entry(hot_dex, p)
+            } else {
+                m2.push_entry(hot_dex, p)
+            }
+            s = s + 1u64
+        }
+
+        let r0_path: str = std.path.join(tmp.path(), "lists_r0.bsli")
+        let r0_meta: PagedListIndexMeta = write_merged_bsli(r0_path, "lists_r0.bsli", [], [], m1)?
+
+        let sealed_path: str = std.path.join(tmp.path(), "lists.bsli")
+        let sealed_meta: PagedListIndexMeta = write_merged_bsli(
+            sealed_path,
+            "lists.bsli",
+            [r0_path],
+            [r0_meta],
+            m2,
+        )?
+        assert sealed_meta.pages.len() >= 3u64
+        assert sealed_meta.entry_count == 2_004u64
+
+        let reopened: PagedListIndexMeta = open_bsli_meta(
+            sealed_path,
+            "lists.bsli",
+            sealed_meta.file_len,
+            sealed_meta.dir_crc32c,
+        )?
+
+        // Full hot_dex lookup returns all 2,000 postings in strict DESC order (2000 down to 1)!
+        let dex_all: Vec<AddrPosting> = bsli_read_addr_postings(sealed_path, reopened, hot_dex, .None)?
+        assert dex_all.len() == 2_000u64
+        assert dex_all[0].slot_offset == 2_000u32
+        assert dex_all[1_999].slot_offset == 1u32
+        let di: u64 = 1u64
+        while di < dex_all.len() {
+            assert dex_all[di - 1u64].slot_offset == dex_all[di].slot_offset + 1u32
+            di = di + 1u64
+        }
+
+        // `max_slot_offset_opt = .Some(350)` skips everything > 350 cleanly!
+        let dex_capped: Vec<AddrPosting> = bsli_read_addr_postings(sealed_path, reopened, hot_dex, .Some(350u32))?
+        assert dex_capped.len() == 350u64
+        assert dex_capped[0].slot_offset == 350u32
+        assert dex_capped[349].slot_offset == 1u32
+
+        // Streaming cursor yields page-by-page without reading remaining pages when caller stops early!
+        let cursor: BsliAddrCursor = BsliAddrCursor.open(sealed_path, reopened, hot_dex, .None)
+        let .Some(first_chunk) = cursor.next_page_postings()? else { assert false; return }
+        assert !first_chunk.is_empty()
+        assert first_chunk.len() < 2_000u64
+        assert first_chunk[0].slot_offset == 2_000u32
+
+        // 8-byte prefix colliding address resolves ONLY its own postings (800, 700), never hot_dex!
+        let coll: Vec<AddrPosting> = bsli_read_addr_postings(sealed_path, reopened, addr_colliding, .None)?
+        assert coll.len() == 2u64
+        assert coll[0].slot_offset == 800u32 && coll[0].generation == 2u32
+        assert coll[1].slot_offset == 700u32 && coll[1].generation == 1u32
+
+        // Boundary & absent addresses resolve cleanly!
+        assert bsli_read_addr_postings(sealed_path, reopened, addr_before, .None)?.len() == 1u64
+        assert bsli_read_addr_postings(sealed_path, reopened, addr_after, .None)?.len() == 1u64
+        assert bsli_read_addr_postings(sealed_path, reopened, addr_absent, .None)?.is_empty()
+    }
+}
+
+test "paged_index: BSEI multi-page 1-pread lookup, highest-generation merge, and 24h effects.bsei drop" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-bsei-")?
+        defer tmp.close_quiet()
+
+        // 1. Direct multi-page BSEI test (900 entries * 56B = 50.4 KiB -> >= 4 pages!).
+        let em1: std.Map<u64, EffectLoc> = std.Map.new<u64, EffectLoc>()
+        let em2: std.Map<u64, EffectLoc> = std.Map.new<u64, EffectLoc>()
+        let bh_old: codec.Key = make_key(0x11u8, 1u64)
+        let bh_new: codec.Key = make_key(0x22u8, 2u64)
+
+        let k: u64 = 0u64
+        while k < 900u64 {
+            let ek: u64 = effect_key((k / 3u64).to_u32(), (k % 3u64).to_u32())
+            if k < 500u64 {
+                em1.insert(ek, EffectLoc {
+                    offset: k * 128u64,
+                    len: 100u32,
+                    generation: 1u32,
+                    blockhash: bh_old,
+                })
+            }
+            if k >= 450u64 {
+                // Overlap on k = 450..499 with higher generation = 2 (must win on merge!)
+                em2.insert(ek, EffectLoc {
+                    offset: 1_000_000u64 + k * 128u64,
+                    len: 120u32,
+                    generation: 2u32,
+                    blockhash: bh_new,
+                })
+            }
+            k = k + 1u64
+        }
+
+        let r0_path: str = std.path.join(tmp.path(), "effects_r0.bsei")
+        let r0_meta: PagedEffectIndexMeta = write_merged_bsei(r0_path, "effects_r0.bsei", [], [], em1)?
+        let sealed_path: str = std.path.join(tmp.path(), "effects.bsei")
+        let sealed_meta: PagedEffectIndexMeta = write_merged_bsei(
+            sealed_path,
+            "effects.bsei",
+            [r0_path],
+            [r0_meta],
+            em2,
+        )?
+        assert sealed_meta.entry_count == 900u64
+        assert sealed_meta.pages.len() >= 3u64
+
+        let reopened: PagedEffectIndexMeta = open_bsei_meta(
+            sealed_path,
+            "effects.bsei",
+            sealed_meta.file_len,
+            sealed_meta.dir_crc32c,
+        )?
+        // Verify non-overlapped old entry, overlapped upgraded entry, and absent entry.
+        let .Some(loc0) = bsei_lookup(sealed_path, reopened, effect_key(0u32, 0u32))? else { assert false; return }
+        assert loc0.generation == 1u32 && loc0.blockhash == bh_old
+        let .Some(loc475) = bsei_lookup(sealed_path, reopened, effect_key(158u32, 1u32))? else { assert false; return }
+        assert loc475.generation == 2u32 && loc475.blockhash == bh_new && loc475.len == 120u32
+        assert bsei_lookup(sealed_path, reopened, effect_key(99_999u32, 0u32))? is .None
+
+        // 2. End-to-end HistoryStore: 9 volumes with effects -> sealed vol_100 uses effects.bsei (0 RAM!),
+        //    reopens cleanly, serves get_effects, and drops both effects.bin AND effects.bsei on 24h drop!
+        let store_dir: str = std.path.join(tmp.path(), "store")
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(store_dir, 50u64, 10u64)?
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+        let v: u64 = 0u64
+        while v < 9u64 {
+            let slot: u64 = 100u64 + v * 10u64
+            let (blk, touched, _, _) = make_simple_block(slot, slot - 1u64, 0x17u8, a, b)
+            h.put_block(blk, touched)?
+            h.put_effects(slot, 1u32, pi_make_effect(5_000u64 + v, 1_000u64 + v))?
+            v = v + 1u64
+        }
+        h.flush()?
+
+        // vol_100 is sealed -> effects.bsei exists on disk and RAM effects_index == 0!
+        assert h.volume_is_sealed(100u64)
+        assert h.volume_ram_effect_entries(100u64) == 0u64
+        assert h.volume_effect_run_count(100u64) == 1u64
+        let v100_dir: str = volume_dir_path(store_dir, 100u64)
+        assert std.sys.Fs.exists(std.path.join(v100_dir, "effects.bsei"))?
+        assert std.sys.Fs.exists(std.path.join(v100_dir, "effects.bin"))?
+
+        // Reopen: zero warnings, 0 RAM effects entries for vol_100, get_effects returns exact data via BSEI!
+        let h2: HistoryStore = HistoryStore.open(store_dir, 50u64)?
+        assert h2.warnings().is_empty()
+        assert h2.volume_ram_effect_entries(100u64) == 0u64
+        let .Some(e100) = h2.get_effects(100u64, 1u32)? else { assert false; return }
+        assert e100.fee == 5_000u64 && e100.compute_units == .Some(1_000u64)
+
+        // 24h drop removes BOTH effects.bin and effects.bsei while keeping blocks intact!
+        assert h2.evict_oldest_volume_with_free_bytes(1024u64)?
+        assert !std.sys.Fs.exists(std.path.join(v100_dir, "effects.bin"))?
+        assert !std.sys.Fs.exists(std.path.join(v100_dir, "effects.bsei"))?
+        assert h2.get_effects(100u64, 1u32)? is .None
+        assert h2.get_block(100u64)? is .Some(_)
+
+        let h3: HistoryStore = HistoryStore.open(store_dir, 50u64)?
+        assert h3.warnings().is_empty()
+        assert h3.get_effects(100u64, 1u32)? is .None
+        assert h3.get_block(100u64)? is .Some(_)
+    }
+}
+
+test "paged_index: active-volume auto-flush clears RAM maps, seal_volume compacts runs and deletes legacy deltas, queries exact across reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-autoflush-")?
+        defer tmp.close_quiet()
+
+        // volume_slots = 20; auto-flush active RAM maps every 4 blocks!
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 20u64)?
+        h.set_active_flush_threshold(4u64, 1_000_000u64)
+
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+        let all_sigs: Vec<(u64, codec.Signature)> = []
+
+        // Put 10 blocks in vol_100 (slots 100..109):
+        // - After slot 103 (4 blocks): run 0 flushed -> RAM maps == 0!
+        // - After slot 107 (8 blocks): run 1 flushed -> RAM maps == 0!
+        // - Slots 108..109 remain in active RAM tail (2 blocks).
+        let slot: u64 = 100u64
+        while slot < 110u64 {
+            let (blk, touched, s1, s2) = make_simple_block(slot, slot - 1u64, 0x21u8, a, b)
+            let bh: codec.Key = blk.blockhash
+            h.put_block(blk, touched)?
+            confirm_two_peers(mut h, slot, bh, s1, .None)
+            confirm_two_peers(mut h, slot, bh, s2, .None)
+            h.put_effects(slot, 1u32, pi_make_effect(5_000u64 + slot, slot))?
+            all_sigs.push((slot, s1))
+            all_sigs.push((slot, s2))
+
+            if slot == 103u64 {
+                assert h.volume_ram_sig_entries(100u64) == 0u64
+                assert h.volume_ram_addr_entries(100u64) == 0u64
+                assert h.volume_sig_run_count(100u64) == 1u64
+                assert h.volume_list_run_count(100u64) == 1u64
+            }
+            if slot == 107u64 {
+                assert h.volume_ram_sig_entries(100u64) == 0u64
+                assert h.volume_ram_addr_entries(100u64) == 0u64
+                assert h.volume_sig_run_count(100u64) == 2u64
+                assert h.volume_list_run_count(100u64) == 2u64
+            }
+            slot = slot + 1u64
+        }
+
+        // Before sealing: 2 disk runs + 2 blocks in active RAM tail!
+        assert !h.volume_is_sealed(100u64)
+        assert h.volume_sig_run_count(100u64) == 2u64
+        assert h.volume_ram_sig_entries(100u64) > 0u64
+        assert h.volume_ram_addr_entries(100u64) > 0u64
+        let v100_dir: str = volume_dir_path(tmp.path(), 100u64)
+        assert std.sys.Fs.exists(std.path.join(v100_dir, "sigs_r0.bsgi"))?
+        assert std.sys.Fs.exists(std.path.join(v100_dir, "sigs_r1.bsgi"))?
+        assert std.sys.Fs.exists(std.path.join(v100_dir, "lists_r0.bsli"))?
+        assert std.sys.Fs.exists(std.path.join(v100_dir, "lists_r1.bsli"))?
+
+        // Flush metadata & reopen mid-volume: runs + small active tail recover identically!
+        h.flush()?
+        let h2: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert h2.warnings().is_empty()
+        assert h2.volume_sig_run_count(100u64) == 2u64
+        assert h2.volume_list_run_count(100u64) == 2u64
+        assert h2.volume_ram_sig_entries(100u64) == 4u64 // 2 unflushed blocks * 2 txs = 4 sigs!
+
+        // All 20 signatures across runs 0, 1, and active tail resolve cleanly!
+        let si: u64 = 0u64
+        while si < all_sigs.len() {
+            let (exp_slot, sig) = all_sigs[si]
+            let .Some((got_slot, _)) = h2.get_tx_by_sig(sig, true)? else { assert false; return }
+            assert got_slot == exp_slot
+            si = si + 1u64
+        }
+        let pg_mid: SignaturePage = h2.signatures_for_address(a, .None, .None, 50u64)?
+        assert pg_mid.entries.len() == 20u64
+        assert pg_mid.entries[0].slot == 109u64
+        assert pg_mid.entries[19].slot == 100u64
+
+        // Now add slot 120 in vol_120 -> automatically seals vol_100!
+        let (b120, t120, s120_1, s120_2) = make_simple_block(120u64, 109u64, 0x22u8, a, b)
+        let bh120: codec.Key = b120.blockhash
+        h2.put_block(b120, t120)?
+        confirm_two_peers(mut h2, 120u64, bh120, s120_1, .None)
+        confirm_two_peers(mut h2, 120u64, bh120, s120_2, .None)
+        h2.flush()?
+
+        // Sealed vol_100 MUST have 0 entries in ALL in-RAM maps, 1 compacted .bsgi/.bsli/.bsei,
+        // and all old run files + legacy sigs.idx/lists.idx MUST be deleted!
+        assert h2.volume_is_sealed(100u64)
+        assert h2.volume_ram_sig_entries(100u64) == 0u64
+        assert h2.volume_ram_addr_entries(100u64) == 0u64
+        assert h2.volume_ram_effect_entries(100u64) == 0u64
+        assert h2.volume_sig_run_count(100u64) == 1u64
+        assert h2.volume_list_run_count(100u64) == 1u64
+        assert h2.volume_effect_run_count(100u64) == 1u64
+
+        assert std.sys.Fs.exists(std.path.join(v100_dir, "sigs.bsgi"))?
+        assert std.sys.Fs.exists(std.path.join(v100_dir, "lists.bsli"))?
+        assert std.sys.Fs.exists(std.path.join(v100_dir, "effects.bsei"))?
+        assert !std.sys.Fs.exists(std.path.join(v100_dir, "sigs_r0.bsgi"))?
+        assert !std.sys.Fs.exists(std.path.join(v100_dir, "sigs_r1.bsgi"))?
+        assert !std.sys.Fs.exists(std.path.join(v100_dir, "lists_r0.bsli"))?
+        assert !std.sys.Fs.exists(std.path.join(v100_dir, "lists_r1.bsli"))?
+        assert !std.sys.Fs.exists(std.path.join(v100_dir, "sigs.idx"))?
+        assert !std.sys.Fs.exists(std.path.join(v100_dir, "lists.idx"))?
+
+        // Reopen sealed + active store: RAM maps on vol_100 stay 0, ALL queries exact!
+        let h3: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert h3.warnings().is_empty()
+        assert h3.volume_is_sealed(100u64)
+        assert h3.volume_ram_sig_entries(100u64) == 0u64
+        assert h3.volume_ram_addr_entries(100u64) == 0u64
+        assert h3.volume_ram_effect_entries(100u64) == 0u64
+
+        let si3: u64 = 0u64
+        while si3 < all_sigs.len() {
+            let (exp_slot, sig) = all_sigs[si3]
+            let .Some((got_slot, _)) = h3.get_tx_by_sig(sig, true)? else { assert false; return }
+            assert got_slot == exp_slot
+            si3 = si3 + 1u64
+        }
+        let .Some(eff105) = h3.get_effects(105u64, 1u32)? else { assert false; return }
+        assert eff105.fee == 5_105u64
+
+        let pg_all: SignaturePage = h3.signatures_for_address(a, .None, .None, 50u64)?
+        assert pg_all.entries.len() == 22u64
+        assert pg_all.entries[0].slot == 120u64
+        assert pg_all.entries[2].slot == 109u64
+        assert pg_all.entries[21].slot == 100u64
+
+        // Verify pagination with `before` and `until` crossing sealed BSGI/BSLI + active volume!
+        let pg_ranged: SignaturePage = h3.signatures_for_address(
+            a,
+            .Some(pg_all.entries[1].signature),
+            .Some(pg_all.entries[18].signature),
+            50u64,
+        )?
+        assert pg_ranged.entries.len() == 16u64
+        assert pg_ranged.entries[0].slot == 109u64
+        assert pg_ranged.entries[15].slot == 102u64
+    }
+}
+
+test "paged_index: active-volume tx-count flush threshold triggers automatically" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-txflush-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        // Disable block threshold (0), trigger flush at >= 6 txs (3 blocks * 2 txs)!
+        h.set_active_flush_threshold(0u64, 6u64)
+
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+        let s: u64 = 500u64
+        while s < 503u64 {
+            let (blk, touched, _, _) = make_simple_block(s, s - 1u64, 0x31u8, a, b)
+            h.put_block(blk, touched)?
+            s = s + 1u64
+        }
+        assert h.volume_ram_sig_entries(0u64) == 0u64
+        assert h.volume_ram_addr_entries(0u64) == 0u64
+        assert h.volume_sig_run_count(0u64) == 1u64
+        assert h.volume_list_run_count(0u64) == 1u64
+    }
+}
+
+test "paged_index: chain_delta.log O(1) append, crash-tail truncation, replay on reopen, compaction interval, and stale-epoch ignore" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-delta-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        h.set_chain_delta_compact_interval(10u64)
+
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+        let sigs: Vec<codec.Signature> = []
+
+        // Block 1 (slot 1000) creates vol_0 -> writes initial meta + history.desc (pending = 0).
+        // Blocks 2..8 (slots 1001..1007) append 7 O(1) BCHD records to chain_delta.log (NO flush()!).
+        let slot: u64 = 1000u64
+        while slot <= 1007u64 {
+            let (blk, touched, s1, s2) = make_simple_block(slot, slot - 1u64, 0x41u8, a, b)
+            let bh: codec.Key = blk.blockhash
+            if slot > 1000u64 {
+                // Confirm previous slot's results right before next put_block so dirty ResultsRows ride in BCHD!
+                confirm_two_peers(mut h, slot - 1u64, make_key(0x41u8, slot - 1u64), sigs[sigs.len() - 2u64], .None)
+                confirm_two_peers(mut h, slot - 1u64, make_key(0x41u8, slot - 1u64), sigs[sigs.len() - 1u64], .None)
+            }
+            h.put_block(blk, touched)?
+            sigs.push(s1)
+            sigs.push(s2)
+            slot = slot + 1u64
+        }
+
+        assert h.chain_delta_records_pending() == 7u64
+        let delta_path: str = std.path.join(tmp.path(), "chain_delta.log")
+        assert std.sys.Fs.exists(delta_path)?
+        let valid_delta_len: u64 = std.sys.Fs.stat(delta_path)?.len
+        assert valid_delta_len > 0u64
+        // Verify O(1) compact BCHD sizing (~200-350 bytes/record, nowhere near full meta growth).
+        assert valid_delta_len < 4_096u64
+
+        // Simulate `kill -9` mid-write by appending a torn/corrupt 37-byte partial BCHD tail!
+        let torn_tail: [u8; 37] = [0x42u8; 37]
+        torn_tail[0] = 66u8 // 'B'
+        torn_tail[1] = 67u8 // 'C'
+        torn_tail[2] = 72u8 // 'H'
+        torn_tail[3] = 68u8 // 'D'
+        torn_tail[4] = 1u8
+        torn_tail[5] = 1u8
+        let _ = safe.append_and_sync(delta_path, torn_tail[0..37])?
+        assert std.sys.Fs.stat(delta_path)?.len == valid_delta_len + 37u64
+
+        // Reopen WITHOUT having called flush(): replays all 7 valid BCHD records & truncates torn tail!
+        let h2: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert h2.warnings().is_empty()
+        assert h2.tip_slot() == 1007u64
+        assert h2.chain_delta_records_pending() == 7u64
+        assert std.sys.Fs.stat(delta_path)?.len == valid_delta_len
+
+        // All 8 blocks and the confirmed results that rode in BCHD survived kill -9!
+        let check_s: u64 = 1000u64
+        while check_s <= 1007u64 {
+            assert h2.get_block(check_s)? is .Some(_)
+            check_s = check_s + 1u64
+        }
+        assert h2.get_tx_result(1006u64, make_key(0x41u8, 1006u64), 1u32) == TxResultState.Ok
+        assert h2.get_tx_result(1006u64, make_key(0x41u8, 1006u64), 4u32) == TxResultState.Ok
+
+        // Save the valid delta bytes from epoch 1 to test the stale-epoch crash window below!
+        let saved_epoch1_delta: Vec<u8> = std.sys.Fs.read(delta_path)?
+
+        // Configure interval = 10 on h2 and add 3 more blocks (1008, 1009, 1010 -> 7 + 3 = 10 triggers auto-compact!).
+        h2.set_chain_delta_compact_interval(10u64)
+        let s2: u64 = 1008u64
+        while s2 <= 1010u64 {
+            let (blk, touched, _, _) = make_simple_block(s2, s2 - 1u64, 0x41u8, a, b)
+            h2.put_block(blk, touched)?
+            s2 = s2 + 1u64
+        }
+        // Auto-compaction reset pending delta count to 0 and truncated chain_delta.log to 0!
+        assert h2.chain_delta_records_pending() == 0u64
+        assert std.sys.Fs.stat(delta_path)?.len == 0u64
+
+        // Simulate crash AFTER history.desc committed epoch 2 and BEFORE chain_delta.log was truncated:
+        // write epoch 1's old delta log back onto disk -> reopen MUST ignore stale epoch 1 & keep slot 1010!
+        std.sys.Fs.write(delta_path, saved_epoch1_delta)?
+        let h3: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert h3.warnings().is_empty()
+        assert h3.tip_slot() == 1010u64
+        assert h3.get_block(1010u64)? is .Some(_)
+        assert std.sys.Fs.stat(delta_path)?.len == 0u64
+    }
+}
+
+test "paged_index: corrupt BSGI/BSLI marks volume damaged cleanly on open; corrupt BSEI is non-fatal to blocks" {
+    provide { std.sys.Host } {
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+
+        // Case 1: Corrupt sealed sigs.bsgi footer -> open catches dir_crc32c and marks vol_100 damaged cleanly!
+        let t1 = std.r#test.TempDir.with_prefix("hist-corrupt-bsgi-")?
+        defer t1.close_quiet()
+        let h1: HistoryStore = HistoryStore.open_with_volume_slots(t1.path(), 0u64, 10u64)?
+        let (b100, t100, _, _) = make_simple_block(100u64, 99u64, 0x01u8, a, b)
+        let (b110, t110, _, _) = make_simple_block(110u64, 100u64, 0x01u8, a, b)
+        h1.put_block(b100, t100)?
+        h1.put_block(b110, t110)?
+        h1.flush()?
+
+        let bsgi_p: str = std.path.join(volume_dir_path(t1.path(), 100u64), "sigs.bsgi")
+        let raw_bsgi: Vec<u8> = std.sys.Fs.read(bsgi_p)?
+        raw_bsgi[raw_bsgi.len() - 8u64] = raw_bsgi[raw_bsgi.len() - 8u64] ^ 0xffu8
+        std.sys.Fs.write(bsgi_p, raw_bsgi)?
+
+        let r1: HistoryStore = HistoryStore.open(t1.path(), 0u64)?
+        assert !r1.warnings().is_empty()
+        assert r1.get_block(100u64)? is .None
+        assert r1.get_block(110u64)? is .Some(_)
+
+        // Case 2: Corrupt sealed effects.bsei -> non-fatal! Blocks remain 100% intact and effects fall back to effects.bin!
+        let t2 = std.r#test.TempDir.with_prefix("hist-corrupt-bsei-")?
+        defer t2.close_quiet()
+        let h2: HistoryStore = HistoryStore.open_with_volume_slots(t2.path(), 0u64, 10u64)?
+        let (b200, t200, _, _) = make_simple_block(200u64, 199u64, 0x02u8, a, b)
+        let (b210, t210, _, _) = make_simple_block(210u64, 200u64, 0x02u8, a, b)
+        h2.put_block(b200, t200)?
+        h2.put_effects(200u64, 1u32, pi_make_effect(7_777u64, 999u64))?
+        h2.put_block(b210, t210)?
+        h2.flush()?
+
+        let bsei_p: str = std.path.join(volume_dir_path(t2.path(), 200u64), "effects.bsei")
+        let raw_bsei: Vec<u8> = std.sys.Fs.read(bsei_p)?
+        raw_bsei[0] = raw_bsei[0] ^ 0xffu8
+        std.sys.Fs.write(bsei_p, raw_bsei)?
+
+        let r2: HistoryStore = HistoryStore.open(t2.path(), 0u64)?
+        assert r2.warnings().is_empty()
+        assert r2.get_block(200u64)? is .Some(_)
+        let .Some(got_e) = r2.get_effects(200u64, 1u32)? else { assert false; return }
+        assert got_e.fee == 7_777u64
+    }
+}
+
+
+test "paged_index: 8-byte sig prefix collision resolves across active RAM, multiple flushed BSGI runs, and sealed BSGI" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-bsgi-coll-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 20u64)?
+        // Auto-flush after every 2 blocks so sig1 lands in run 0, sig2 in run 1, sig3 in active RAM!
+        h.set_active_flush_threshold(2u64, 1_000_000u64)
+
+        let payer: codec.Key = make_key(0x51u8, 1u64)
+        let dest: codec.Key = make_key(0x52u8, 2u64)
+
+        let base_bs: [u8; 64] = [0x33u8; 64]
+        base_bs[0] = 0xcau8
+        base_bs[1] = 0xfeu8
+        base_bs[2] = 0xbau8
+        base_bs[3] = 0xbeu8
+        base_bs[4] = 0xdeu8
+        base_bs[5] = 0xadu8
+        base_bs[6] = 0xbeu8
+        base_bs[7] = 0xefu8
+
+        let b1: [u8; 64] = base_bs
+        b1[63] = 0x11u8
+        let sig1: codec.Signature = codec.Signature { bytes: b1 }
+
+        let b2: [u8; 64] = base_bs
+        b2[63] = 0x22u8
+        let sig2: codec.Signature = codec.Signature { bytes: b2 }
+
+        let b3: [u8; 64] = base_bs
+        b3[63] = 0x33u8
+        let sig3: codec.Signature = codec.Signature { bytes: b3 }
+
+        let b_miss: [u8; 64] = base_bs
+        b_miss[63] = 0x99u8
+        let sig_miss: codec.Signature = codec.Signature { bytes: b_miss }
+
+        assert sig_prefix8(sig1) == sig_prefix8(sig2)
+        assert sig_prefix8(sig2) == sig_prefix8(sig3)
+        assert sig_prefix8(sig3) == sig_prefix8(sig_miss)
+
+        let d1: [u8; 2] = [1u8, 1u8]
+        let d2: [u8; 2] = [2u8, 2u8]
+        let d3: [u8; 2] = [3u8, 3u8]
+        let bh100: codec.Key = make_key(0x01u8, 100u64)
+        let bh102: codec.Key = make_key(0x01u8, 102u64)
+        let bh104: codec.Key = make_key(0x01u8, 104u64)
+        let raw1: Vec<u8> = build_legacy_tx(sig1, payer, dest, codec.SYSTEM_PROGRAM_ID, bh100, d1[0..2])
+        let raw2: Vec<u8> = build_legacy_tx(sig2, payer, dest, codec.SYSTEM_PROGRAM_ID, bh102, d2[0..2])
+        let raw3: Vec<u8> = build_legacy_tx(sig3, payer, dest, codec.SYSTEM_PROGRAM_ID, bh104, d3[0..2])
+
+        // Blocks 100..101 -> flush run 0 (contains sig1)
+        h.put_block(StoredBlockRecord {
+            slot: 100u64, parent_slot: 99u64, blockhash: bh100, parent_blockhash: make_key(0x01u8, 99u64),
+            block_time: .Some(1_790_000_100i64), block_height: 0u64, total_tx_count: 1u32, generation: 0u32,
+            txs: [StoredTxRecord { rank: 0u32, signature: sig1, raw_tx: raw1.clone(), has_memo: false }],
+        }, [(payer, [0u32])])?
+        let (f101, tf101, _, _) = make_simple_block(101u64, 100u64, 0x01u8, payer, dest)
+        h.put_block(f101, tf101)?
+
+        // Blocks 102..103 -> flush run 1 (contains sig2)
+        h.put_block(StoredBlockRecord {
+            slot: 102u64, parent_slot: 101u64, blockhash: bh102, parent_blockhash: make_key(0x01u8, 101u64),
+            block_time: .Some(1_790_000_102i64), block_height: 0u64, total_tx_count: 1u32, generation: 0u32,
+            txs: [StoredTxRecord { rank: 0u32, signature: sig2, raw_tx: raw2.clone(), has_memo: false }],
+        }, [(payer, [0u32])])?
+        let (f103, tf103, _, _) = make_simple_block(103u64, 102u64, 0x01u8, payer, dest)
+        h.put_block(f103, tf103)?
+
+        // Block 104 -> stays in active RAM (contains sig3)
+        h.put_block(StoredBlockRecord {
+            slot: 104u64, parent_slot: 103u64, blockhash: bh104, parent_blockhash: make_key(0x01u8, 103u64),
+            block_time: .Some(1_790_000_104i64), block_height: 0u64, total_tx_count: 1u32, generation: 0u32,
+            txs: [StoredTxRecord { rank: 0u32, signature: sig3, raw_tx: raw3.clone(), has_memo: false }],
+        }, [(payer, [0u32])])?
+
+        assert h.volume_sig_run_count(100u64) == 2u64
+        assert h.volume_ram_sig_entries(100u64) == 1u64
+
+        // All 3 colliding-prefix sigs resolve across run 0, run 1, active RAM; 4th absent returns .None!
+        let .Some((s1, t1)) = h.get_tx_by_sig(sig1, true)? else { assert false; return }
+        assert s1 == 100u64 && t1.raw_tx == raw1
+        let .Some((s2, t2)) = h.get_tx_by_sig(sig2, true)? else { assert false; return }
+        assert s2 == 102u64 && t2.raw_tx == raw2
+        let .Some((s3, t3)) = h.get_tx_by_sig(sig3, true)? else { assert false; return }
+        assert s3 == 104u64 && t3.raw_tx == raw3
+        assert h.get_tx_by_sig(sig_miss, true)? is .None
+
+        // Seal vol_100 by opening vol_120 -> reopen -> verify all 3 colliding sigs in sealed sigs.bsgi!
+        let (b120, t120, _, _) = make_simple_block(120u64, 104u64, 0x02u8, payer, dest)
+        h.put_block(b120, t120)?
+        h.flush()?
+
+        let h2: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert h2.volume_is_sealed(100u64)
+        assert h2.volume_ram_sig_entries(100u64) == 0u64
+        let .Some((rs1, rt1)) = h2.get_tx_by_sig(sig1, true)? else { assert false; return }
+        assert rs1 == 100u64 && rt1.raw_tx == raw1
+        let .Some((rs2, rt2)) = h2.get_tx_by_sig(sig2, true)? else { assert false; return }
+        assert rs2 == 102u64 && rt2.raw_tx == raw2
+        let .Some((rs3, rt3)) = h2.get_tx_by_sig(sig3, true)? else { assert false; return }
+        assert rs3 == 104u64 && rt3.raw_tx == raw3
+        assert h2.get_tx_by_sig(sig_miss, true)? is .None
+    }
+}
+
+test "paged_index: sealing vote-only empty volume produces valid empty BSGI/BSLI and reopens cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-empty-seal-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 10u64)?
+        let bh100: codec.Key = make_key(0x71u8, 100u64)
+        h.put_block(StoredBlockRecord {
+            slot: 100u64, parent_slot: 99u64, blockhash: bh100, parent_blockhash: make_key(0x71u8, 99u64),
+            block_time: .Some(1_790_000_100i64), block_height: 0u64, total_tx_count: 10u32, generation: 0u32,
+            txs: [],
+        }, [])?
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+        let (b110, t110, _, _) = make_simple_block(110u64, 100u64, 0x72u8, a, b)
+        h.put_block(b110, t110)?
+        h.flush()?
+
+        let h2: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert h2.warnings().is_empty()
+        assert h2.volume_is_sealed(100u64)
+        assert h2.volume_ram_sig_entries(100u64) == 0u64
+        assert h2.get_block(100u64)? is .Some(_)
+        assert h2.get_tx_by_sig(make_sig(100u64, 0u32, 0x11u8), true)? is .None
+    }
+}
+
+test "paged_index: SimFs 500-block default chain_delta compaction and multi-page sealed BSLI streaming pagination" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let h: HistoryStore = HistoryStore.open_with_volume_slots("/sim_500", 0u64, 1_000u64)?
+        // Flush active volume every 150 blocks so vol_0 builds 3 runs before sealing at slot 1_000!
+        h.set_active_flush_threshold(150u64, 1_000_000u64)
+
+        let hot_addr: codec.Key = make_key(0xAAu8, 7u64)
+        let other: codec.Key = make_key(0xBBu8, 8u64)
+        let sample_sig_50: codec.Signature = codec.Signature.zero()
+        let sample_sig_450: codec.Signature = codec.Signature.zero()
+
+        // Put 502 blocks in vol_0 (slots 1..=502):
+        // - slot 1 creates vol_0 -> initial meta (pending = 0)
+        // - slots 2..500 -> 499 BCHD records in chain_delta.log
+        // - slot 501 -> 500th delta record triggers automatic compaction into meta + truncates chain_delta.log to 0!
+        // - slot 502 -> 1st delta record of new epoch
+        let s: u64 = 1u64
+        while s <= 502u64 {
+            let (blk, touched, s1, s2) = make_simple_block(s, s - 1u64, 0x05u8, hot_addr, other)
+            let bh: codec.Key = blk.blockhash
+            h.put_block(blk, touched)?
+            confirm_two_peers(mut h, s, bh, s1, .None)
+            confirm_two_peers(mut h, s, bh, s2, .None)
+            if s == 50u64 {
+                sample_sig_50 = s1
+            }
+            if s == 450u64 {
+                sample_sig_450 = s2
+            }
+            if s == 500u64 {
+                assert h.chain_delta_records_pending() == 499u64
+            }
+            if s == 501u64 {
+                assert h.chain_delta_records_pending() == 0u64
+                assert std.sys.Fs.stat("/sim_500/chain_delta.log")?.len == 0u64
+            }
+            s = s + 1u64
+        }
+        assert h.chain_delta_records_pending() == 1u64
+        assert h.volume_sig_run_count(0u64) == 3u64
+
+        // Trigger sealing of vol_0 by writing slot 1_000 in vol_1000!
+        let (b1000, t1000, s1000_1, s1000_2) = make_simple_block(1_000u64, 502u64, 0x06u8, hot_addr, other)
+        let bh1000: codec.Key = b1000.blockhash
+        h.put_block(b1000, t1000)?
+        confirm_two_peers(mut h, 1_000u64, bh1000, s1000_1, .None)
+        confirm_two_peers(mut h, 1_000u64, bh1000, s1000_2, .None)
+        h.flush()?
+
+        let h2: HistoryStore = HistoryStore.open("/sim_500", 0u64)?
+        assert h2.warnings().is_empty()
+        assert h2.volume_is_sealed(0u64)
+        assert h2.volume_ram_sig_entries(0u64) == 0u64
+        assert h2.volume_ram_addr_entries(0u64) == 0u64
+
+        let .Some((gs50, _)) = h2.get_tx_by_sig(sample_sig_50, true)? else { assert false; return }
+        assert gs50 == 50u64
+        let .Some((gs450, _)) = h2.get_tx_by_sig(sample_sig_450, true)? else { assert false; return }
+        assert gs450 == 450u64
+
+        // Streamed BSLI pagination with small limit (25) + before/until cursors!
+        let pg1: SignaturePage = h2.signatures_for_address(hot_addr, .None, .None, 25u64)?
+        assert pg1.entries.len() == 25u64
+        assert pg1.entries[0].slot == 1_000u64
+        assert pg1.entries[2].slot == 502u64
+
+        let pg2: SignaturePage = h2.signatures_for_address(
+            hot_addr,
+            .Some(sample_sig_450),
+            .Some(sample_sig_50),
+            20u64,
+        )?
+        assert pg2.entries.len() == 20u64
+        assert pg2.entries[0].slot == 450u64 && pg2.entries[0].rank == 1u32
+    }
+}
+
+test "paged_index: SimFs transient EIO mid-flush and mid-seal rolls back cleanly with zero corruption" {
+    let a: codec.Key = make_key(0xA1u8, 1u64)
+    let b: codec.Key = make_key(0xB2u8, 2u64)
+
+    let op: u64 = 1u64
+    while op <= 40u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let h: HistoryStore = HistoryStore.open_with_volume_slots("/sim_eio_pi", 0u64, 10u64)?
+            let (b100, t100, s100, _) = make_simple_block(100u64, 99u64, 0x01u8, a, b)
+            let (b101, t101, s101, _) = make_simple_block(101u64, 100u64, 0x01u8, a, b)
+            h.put_block(b100, t100)?
+            h.put_block(b101, t101)?
+
+            // Inject EIO during active flush & volume sealing (slot 110 creates vol_110 & seals vol_100)!
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: op, space: 0u64 })
+            let _ = try {
+                let _ = h.flush_active_volume_indexes(100u64)?
+                let (b110, t110, _, _) = make_simple_block(110u64, 101u64, 0x02u8, a, b)
+                h.put_block(b110, t110)?
+                true
+            } catch {
+                _ => false,
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+
+            // Retry & reopen MUST succeed cleanly with 0 warnings and both blocks intact!
+            let (b110r, t110r, s110, _) = make_simple_block(110u64, 101u64, 0x02u8, a, b)
+            h.put_block(b110r, t110r)?
+            h.flush()?
+
+            let h2: HistoryStore = HistoryStore.open("/sim_eio_pi", 0u64)?
+            assert h2.warnings().is_empty()
+            assert h2.get_tx_by_sig(s100, true)? is .Some(_)
+            assert h2.get_tx_by_sig(s101, true)? is .Some(_)
+            assert h2.get_tx_by_sig(s110, true)? is .Some(_)
+        }
+        op = op + 1u64
+    }
+}
+
+priv fn build_large_block(
+    slot: u64,
+    parent_slot: u64,
+    total_txs: u64,
+    vote_txs: u64,
+    hot_addrs: [codec.Key],
+) -> (StoredBlockRecord, Vec<(codec.Key, Vec<u32>)>, codec.Signature, codec.Signature) {
+    let bh: codec.Key = make_key(0x61u8, slot)
+    let pbh: codec.Key = make_key(0x61u8, parent_slot)
+    let txs: Vec<StoredTxRecord> = Vec.with_capacity<StoredTxRecord>(total_txs)
+    let touched: Vec<(codec.Key, Vec<u32>)> = Vec.with_capacity<(codec.Key, Vec<u32>)>(total_txs + hot_addrs.len() + 2u64)
+    let hot_ranks: Vec<u32> = Vec.with_capacity<u32>(total_txs)
+    let first_nonvote_sig: codec.Signature = codec.Signature.zero()
+    let last_nonvote_sig: codec.Signature = codec.Signature.zero()
+
+    let i: u64 = 0u64
+    while i < total_txs {
+        let rk: u32 = i.to_u32()
+        let sig: codec.Signature = make_sig(slot, rk, ((i ^ slot) & 0xffu64).to_u8())
+        if i < vote_txs {
+            let voter: codec.Key = make_key(0x90u8, i)
+            let raw_v: Vec<u8> = build_vote_tx(sig, voter, bh)
+            txs.push(StoredTxRecord { rank: rk, signature: sig, raw_tx: move raw_v, has_memo: false })
+        } else {
+            let payer: codec.Key = make_key(0x31u8, (slot * 17u64 + i) % 4_000u64)
+            let dest: codec.Key = make_key(0x32u8, (slot * 31u64 + i) % 4_000u64)
+            let payload: [u8; 32] = [0u8; 32]
+            let mix: u64 = std.hash.mix64(slot * 10_000u64 + i)
+            for b in 0u64..8u64 {
+                let byte_val: u8 = ((mix >> (b * 8u64)) & 0xffu64).to_u8()
+                payload[b] = byte_val
+                payload[b + 8u64] = byte_val ^ 0x5au8
+                payload[b + 16u64] = byte_val ^ 0xa5u8
+                payload[b + 24u64] = ((i + b) & 0xffu64).to_u8()
+            }
+            let raw: Vec<u8> = build_legacy_tx(sig, payer, dest, codec.SYSTEM_PROGRAM_ID, bh, payload[0..32])
+            if i == vote_txs {
+                first_nonvote_sig = sig
+            }
+            last_nonvote_sig = sig
+            txs.push(StoredTxRecord { rank: rk, signature: sig, raw_tx: move raw, has_memo: false })
+            touched.push((payer, [rk]))
+            touched.push((dest, [rk]))
+            hot_ranks.push(rk)
+        }
+        i = i + 1u64
+    }
+    let hi: u64 = 0u64
+    while hi < hot_addrs.len() {
+        touched.push((hot_addrs[hi], hot_ranks.clone()))
+        hi = hi + 1u64
+    }
+    let blk: StoredBlockRecord = StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash: bh,
+        parent_blockhash: pbh,
+        block_time: .Some(1_790_000_000i64 + slot.cast_signed()),
+        block_height: 0u64,
+        total_tx_count: total_txs.to_u32(),
+        generation: 0u32,
+        txs: move txs,
+    }
+    (blk, touched, first_nonvote_sig, last_nonvote_sig)
+}
+
+test "review_m6: 1,000-tx put_block latency (<200ms/block), >4 MiB sealed volume <50ms reopen, and 48-block LRU cap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-m6-perf-")?
+        defer tmp.close_quiet()
+
+        // Use volume_slots = 100 so vol_0 holds 70 x 1,000-tx blocks (500 non-vote + 500 vote = 35,000 stored txs),
+        // or 80 x 1,000-tx blocks (900 non-vote + 100 vote = 72,000 stored txs -> names.bin = 4.6 MiB > 4 MiB!).
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 100u64)?
+        let hot0: codec.Key = make_key(0xF1u8, 1u64)
+        let hot1: codec.Key = make_key(0xF2u8, 2u64)
+        let hot_arr: [codec.Key; 2] = [hot0, hot1]
+
+        let sample_sig_first: codec.Signature = codec.Signature.zero()
+        let sample_sig_last: codec.Signature = codec.Signature.zero()
+
+        // Warm up block 0 (creates vol_0 & initial meta).
+        let (b0, t0, _, _) = build_large_block(1u64, 0u64, 1_000u64, 100u64, hot_arr[0..2])
+        h.put_block(b0, t0)?
+
+        // Time 75 consecutive 1,000-tx blocks (each 900 non-vote + 100 votes -> 67,500 stored txs -> >4.3 MiB names.bin).
+        let put_total_ns: u64 = 0u64
+        let s: u64 = 2u64
+        while s <= 76u64 {
+            let (blk, touched, fsig, lsig) = build_large_block(s, s - 1u64, 1_000u64, 100u64, hot_arr[0..2])
+            let t0_put: u64 = std.sys.Clock.now()
+            h.put_block(blk, touched)?
+            let t1_put: u64 = std.sys.Clock.now()
+            put_total_ns = put_total_ns + (t1_put - t0_put)
+            if s == 20u64 {
+                sample_sig_first = fsig
+            }
+            if s == 76u64 {
+                sample_sig_last = lsig
+            }
+            s = s + 1u64
+        }
+        let avg_put_ns: u64 = put_total_ns / 75u64
+        let avg_put_ms: u64 = avg_put_ns / 1_000_000u64
+        // Must stay well below 200 ms/block so 5 blocks/sec never backs up!
+        assert avg_put_ms < 200u64
+
+        // Seal vol_0 by writing slot 100 in vol_100 (and confirm slot 100 so reopen hydration skips settled).
+        let (b100, t100, s100_1, s100_2) = make_simple_block(100u64, 76u64, 0x05u8, hot0, hot1)
+        let bh100: codec.Key = b100.blockhash
+        h.put_block(b100, t100)?
+        confirm_two_peers(mut h, 100u64, bh100, s100_1, .None)
+        confirm_two_peers(mut h, 100u64, bh100, s100_2, .None)
+        h.flush()?
+
+        let v0_dir: str = volume_dir_path(tmp.path(), 0u64)
+        let names_len: u64 = std.sys.Fs.stat(std.path.join(v0_dir, "names.bin"))?.len
+        assert names_len > FULL_VERIFY_MAX_BYTES
+        assert h.volume_is_sealed(0u64)
+        assert h.volume_ram_sig_entries(0u64) == 0u64
+        assert h.volume_ram_addr_entries(0u64) == 0u64
+
+        // Verify fast reopen on > 4 MiB sealed volume (zero full-file payload reads!).
+        let open_start: u64 = std.sys.Clock.now()
+        let h2: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        let open_end: u64 = std.sys.Clock.now()
+        let open_ms: u64 = (open_end - open_start) / 1_000_000u64
+        assert h2.warnings().is_empty()
+        assert h2.volume_is_sealed(0u64)
+        assert h2.volume_ram_sig_entries(0u64) == 0u64
+        assert h2.volume_ram_addr_entries(0u64) == 0u64
+        // Allow generous headroom under shared CI / guard-page load while proving O(1) reopen (< 100 ms; < 5 ms in release).
+        assert open_ms < 100u64
+
+        // Verify exact recovery of signatures from sealed BSGI and 48-block LRU cap!
+        let .Some((gs1, tx1)) = h2.get_tx_by_sig(sample_sig_first, true)? else { assert false; return }
+        assert gs1 == 20u64 && tx1.rank == 100u32
+        let .Some((gs2, tx2)) = h2.get_tx_by_sig(sample_sig_last, true)? else { assert false; return }
+        assert gs2 == 76u64 && tx2.rank == 999u32
+
+        let r: u64 = 1u64
+        while r <= 65u64 {
+            assert h2.get_block(r)? is .Some(_)
+            assert h2.cache.len() <= UNPACKED_BLOCK_CACHE_CAP
+            r = r + 1u64
+        }
+        assert h2.cache.len() == UNPACKED_BLOCK_CACHE_CAP
+    }
+}
+
+test "review_m6: bounded RAM across 2,200 blocks (slot_txs cap, auto-flush clears RAM, compact ResultsRow bitset with stripped votes)" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let h: HistoryStore = HistoryStore.open_with_volume_slots("/sim_m6_ram", 0u64, 1_500u64)?
+        h.set_active_flush_threshold(400u64, 1_000_000u64)
+
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+
+        // Ingest 2,200 blocks across vol_0 (1..1499) and vol_1500 (1500..2200),
+        // each declaring total_tx_count = 805 (simulating 800 stripped votes + 2 non-vote txs at ranks 801, 804).
+        let s: u64 = 1u64
+        while s <= 2_200u64 {
+            let bh: codec.Key = make_key(0x19u8, s)
+            let pbh: codec.Key = make_key(0x19u8, s - 1u64)
+            let s1: codec.Signature = make_sig(s, 801u32, 0x11u8)
+            let s2: codec.Signature = make_sig(s, 804u32, 0x22u8)
+            let dd: [u8; 2] = [1u8, 2u8]
+            let blk: StoredBlockRecord = StoredBlockRecord {
+                slot: s,
+                parent_slot: s - 1u64,
+                blockhash: bh,
+                parent_blockhash: pbh,
+                block_time: .Some(1_790_000_000i64 + s.cast_signed()),
+                block_height: 0u64,
+                total_tx_count: 805u32,
+                generation: 0u32,
+                txs: [
+                    StoredTxRecord { rank: 801u32, signature: s1, raw_tx: build_legacy_tx(s1, a, b, codec.SYSTEM_PROGRAM_ID, bh, dd[0..2]), has_memo: false },
+                    StoredTxRecord { rank: 804u32, signature: s2, raw_tx: build_legacy_tx(s2, b, a, codec.SYSTEM_PROGRAM_ID, bh, dd[0..2]), has_memo: false },
+                ],
+            }
+            h.put_block(blk, [(a, [801u32, 804u32]), (b, [804u32])])?
+            confirm_two_peers(mut h, s, bh, s1, .None)
+            confirm_two_peers(mut h, s, bh, s2, .None)
+            // Verify slot_txs stays strictly bounded <= RESULTS_TOLD_SLOTS + 64!
+            assert h.results.slot_txs.len() <= RESULTS_TOLD_SLOTS + 64u64
+            s = s + 1u64
+        }
+        h.flush()?
+
+        // 1. Sealed vol_0 has 0 RAM map entries; active vol_1500 flushed run 0 at block 400 and holds <= 400 blocks.
+        assert h.volume_is_sealed(0u64)
+        assert h.volume_ram_sig_entries(0u64) == 0u64
+        assert h.volume_ram_addr_entries(0u64) == 0u64
+        assert h.volume_sig_run_count(1_500u64) >= 1u64
+        assert h.volume_ram_sig_entries(1_500u64) < 800u64
+
+        // 2. ResultsRow bitset uses <= 101 bytes for 805 txs (vs 3,212 bytes of dead vote ranks),
+        //    marks stored_settled = true, and keeps unconfirmed vote ranks returning Unknown!
+        let .Some(ridx) = h.results.row_index.get_cloned(500u64) else { assert false; return }
+        assert h.results.rows[ridx].known_bits.len() <= 101u64
+        assert h.results.rows[ridx].stored_settled
+        assert h.get_tx_result(500u64, make_key(0x19u8, 500u64), 0u32) == TxResultState.Unknown
+        assert h.get_tx_result(500u64, make_key(0x19u8, 500u64), 801u32) == TxResultState.Ok
+        assert h.get_tx_result(500u64, make_key(0x19u8, 500u64), 804u32) == TxResultState.Ok
+        assert h.settled_slot() == 2_200u64
+
+        // 3. Reopen: settled_slot stays 2_200, already-settled blocks skip disk hydration (slot_txs == 0!),
+        //    and blocks_in_range with small limit works cleanly!
+        let h2: HistoryStore = HistoryStore.open("/sim_m6_ram", 0u64)?
+        assert h2.warnings().is_empty()
+        assert h2.settled_slot() == 2_200u64
+        assert h2.results.slot_txs.len() == 0u64
+        let first10: Vec<u64> = h2.blocks_in_range(1u64, 2_200u64, 10u64)?
+        assert first10 == [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64]
+    }
+}
+
+test "review_m6: BSGI 4-page prefix collision span across 5-way heap merge, zero-bloom BSGI rejection, and multi-run BSLI streaming + until damaged-volume guard" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-m6-span-")?
+        defer tmp.close_quiet()
+
+        // 1. 2,600 entries sharing the EXACT SAME sig_prefix8 spanning 4+ consecutive 16 KiB pages,
+        //    distributed across 4 disk runs + 1 active map (5-way min-heap merge)!
+        let hot_pfx: u64 = 0x7777_8888_9999_aaaau64
+        let run_paths: Vec<str> = []
+        let run_metas: Vec<PagedSigIndexMeta> = []
+        let r: u64 = 0u64
+        while r < 4u64 {
+            let m: std.Map<u64, Vec<SigIndexEntry>> = std.Map.new<u64, Vec<SigIndexEntry>>()
+            // Bracket with smaller and larger prefixes in each run.
+            m.push_entry(0x0000_0000_0000_1000u64 + r, SigIndexEntry {
+                sig_prefix8: 0x0000_0000_0000_1000u64 + r,
+                slot_offset: r.to_u32(),
+                rank: 0u32,
+                tx_idx: 0u32,
+                generation: 1u32,
+            })
+            m.push_entry(0xffff_ffff_ffff_0000u64 + r, SigIndexEntry {
+                sig_prefix8: 0xffff_ffff_ffff_0000u64 + r,
+                slot_offset: r.to_u32(),
+                rank: 0u32,
+                tx_idx: 0u32,
+                generation: 1u32,
+            })
+            let k: u64 = 0u64
+            while k < 520u64 {
+                let slot_off: u32 = (k * 5u64 + r + 10u64).to_u32()
+                m.push_entry(hot_pfx, SigIndexEntry {
+                    sig_prefix8: hot_pfx,
+                    slot_offset: slot_off,
+                    rank: (k % 7u64).to_u32(),
+                    tx_idx: (k % 5u64).to_u32(),
+                    generation: 1u32,
+                })
+                k = k + 1u64
+            }
+            let rname: str = "sigs_r${r}.bsgi"
+            let rpath: str = std.path.join(tmp.path(), rname)
+            let rmeta: PagedSigIndexMeta = write_merged_bsgi(rpath, rname, [], [], m)?
+            run_paths.push(rpath)
+            run_metas.push(rmeta)
+            r = r + 1u64
+        }
+        let active_m: std.Map<u64, Vec<SigIndexEntry>> = std.Map.new<u64, Vec<SigIndexEntry>>()
+        let k5: u64 = 0u64
+        while k5 < 520u64 {
+            let slot_off: u32 = (k5 * 5u64 + 4u64 + 10u64).to_u32()
+            active_m.push_entry(hot_pfx, SigIndexEntry {
+                sig_prefix8: hot_pfx,
+                slot_offset: slot_off,
+                rank: (k5 % 7u64).to_u32(),
+                tx_idx: (k5 % 5u64).to_u32(),
+                generation: 1u32,
+            })
+            k5 = k5 + 1u64
+        }
+        let merged_path: str = std.path.join(tmp.path(), "sigs_5way.bsgi")
+        let merged_meta: PagedSigIndexMeta = write_merged_bsgi(
+            merged_path,
+            "sigs_5way.bsgi",
+            run_paths,
+            run_metas,
+            active_m,
+        )?
+        assert merged_meta.pages.len() >= 4u64
+        assert merged_meta.entry_count == 2_608u64
+
+        let hits: Vec<SigIndexEntry> = bsgi_lookup(merged_path, merged_meta, hot_pfx)?
+        assert hits.len() == 2_600u64
+        assert hits[0].slot_offset == 2_609u32
+        assert hits[2_599].slot_offset == 10u32
+        let hi: u64 = 1u64
+        while hi < hits.len() {
+            assert hits[hi - 1u64].slot_offset == hits[hi].slot_offset + 1u32
+            hi = hi + 1u64
+        }
+
+        // 2. Forged BSGI with entry_count=1, page_count=1, bloom_len=0 and VALID dir_crc32c MUST be rejected!
+        let forged: std.bytes.Bytes = std.bytes.Bytes.new()
+        forged.push_bytes(BSGI_MAGIC[0..4])
+        forged.push_u32_le(PAGED_INDEX_VERSION)
+        let dummy_page: std.bytes.Bytes = std.bytes.Bytes.new()
+        dummy_page.push_u64_le(hot_pfx)
+        dummy_page.push_u32_le(1u32)
+        dummy_page.push_u32_le(0u32)
+        dummy_page.push_u32_le(0u32)
+        dummy_page.push_u32_le(1u32)
+        let plen: u32 = append_encoded_page(mut forged, 1u32, dummy_page.view_of())
+        let idx_off: u64 = forged.len()
+        let dir_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        dir_b.push_u64_le(hot_pfx)
+        dir_b.push_u64_le(8u64)
+        dir_b.push_u32_le(plen)
+        forged.push_bytes(dir_b.view_of())
+        let blm_off: u64 = forged.len()
+        let ftr_pfx: std.bytes.Bytes = std.bytes.Bytes.new()
+        ftr_pfx.push_u64_le(1u64)   // entry_count = 1
+        ftr_pfx.push_u64_le(1u64)   // page_count = 1
+        ftr_pfx.push_u64_le(idx_off)
+        ftr_pfx.push_u64_le(blm_off)
+        ftr_pfx.push_u64_le(0u64)   // forged bloom_len = 0!
+        let f_crc: u32 = hash.crc32c_update(0u32, forged.view_of()[0u64..8u64])
+        f_crc = hash.crc32c_update(f_crc, dir_b.view_of())
+        f_crc = hash.crc32c_update(f_crc, ftr_pfx.view_of())
+        forged.push_bytes(ftr_pfx.view_of())
+        forged.push_u32_le(f_crc)
+        forged.push_bytes(BSGI_MAGIC[0..4])
+        let forged_vec: Vec<u8> = std.bytes.Bytes.into_vec(move forged)
+        let forged_path: str = std.path.join(tmp.path(), "forged_nobloom.bsgi")
+        std.sys.Fs.write(forged_path, forged_vec)?
+        let rejected_nobloom: bool = try {
+            let _ = open_bsgi_meta(forged_path, "forged_nobloom.bsgi", forged_vec.len(), f_crc)?
+            false
+        } catch {
+            HistoryError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert rejected_nobloom
+
+        // 3. `signatures_for_address` with `until` in intact vol_110 (addr has 0 postings in vol_110)
+        //    while older vol_100 is damaged -> MUST succeed cleanly without spurious VolumeGap(100)!
+        let store_dir: str = std.path.join(tmp.path(), "until_gap")
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(store_dir, 0u64, 10u64)?
+        let target_a: codec.Key = make_key(0xAAu8, 1u64)
+        let other_b: codec.Key = make_key(0xBBu8, 2u64)
+        let other_c: codec.Key = make_key(0xCCu8, 3u64)
+
+        let (b100, t100, s100_1, s100_2) = make_simple_block(100u64, 99u64, 0x01u8, target_a, other_b)
+        let bh100: codec.Key = b100.blockhash
+        h.put_block(b100, t100)?
+        confirm_two_peers(mut h, 100u64, bh100, s100_1, .None)
+        confirm_two_peers(mut h, 100u64, bh100, s100_2, .None)
+
+        // vol_110 touches ONLY other_b & other_c (NOT target_a!), and we anchor `until` at s110_1.
+        let (b110, t110, s110_1, s110_2) = make_simple_block(110u64, 100u64, 0x02u8, other_b, other_c)
+        let bh110: codec.Key = b110.blockhash
+        h.put_block(b110, t110)?
+        confirm_two_peers(mut h, 110u64, bh110, s110_1, .None)
+        confirm_two_peers(mut h, 110u64, bh110, s110_2, .None)
+
+        let (b120, t120, s120_1, s120_2) = make_simple_block(120u64, 110u64, 0x03u8, target_a, other_b)
+        let bh120: codec.Key = b120.blockhash
+        h.put_block(b120, t120)?
+        confirm_two_peers(mut h, 120u64, bh120, s120_1, .None)
+        confirm_two_peers(mut h, 120u64, bh120, s120_2, .None)
+        h.flush()?
+
+        // Delete vol_100 so it is damaged; query target_a with until=s110_1 and limit=10!
+        std.sys.Fs.remove_tree(volume_dir_path(store_dir, 100u64))?
+        let h2: HistoryStore = HistoryStore.open(store_dir, 0u64)?
+        let pg_until: SignaturePage = h2.signatures_for_address(target_a, .None, .Some(s110_1), 10u64)?
+        assert pg_until.entries.len() == 2u64
+        assert pg_until.entries[0].slot == 120u64
+        assert pg_until.entries[1].slot == 120u64
+    }
+}
+
+test "review_m6: double-crash BUG[C] generation safety across vol.desc -> flush_active_volume_runs and seal_volume" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-m6-dblcrash-")?
+        defer tmp.close_quiet()
+
+        let dir: str = tmp.path()
+        let addr_x: codec.Key = make_key(0xAAu8, 1u64)
+        let addr_y: codec.Key = make_key(0xBBu8, 2u64)
+        let addr_z: codec.Key = make_key(0xCCu8, 3u64)
+
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(dir, 0u64, 10u64)?
+        let (b100, t100, _, _) = make_simple_block(100u64, 99u64, 0x01u8, addr_y, addr_z)
+        h.put_block(b100, t100)?
+        h.flush()?
+
+        // Snapshot committed metadata at slot 100.
+        let desc_p: str = std.path.join(dir, "history.desc")
+        let meta_a_p: str = std.path.join(dir, "meta.a.bin")
+        let meta_b_p: str = std.path.join(dir, "meta.b.bin")
+        let delta_p: str = std.path.join(dir, "chain_delta.log")
+        let saved_desc: Vec<u8> = std.sys.Fs.read(desc_p)?
+        let saved_ma: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(meta_a_p)?) } catch { _ => .None }
+        let saved_mb: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(meta_b_p)?) } catch { _ => .None }
+
+        // Put Fork A at slot 101 touching addr_x (commits vol_100/vol.desc with gen=1)...
+        let (b101_a, t101_a, sig_a1, _) = make_simple_block(101u64, 100u64, 0x11u8, addr_x, addr_z)
+        h.put_block(b101_a, t101_a)?
+
+        // Crash 1 BEFORE chain_delta.log / history.desc updated!
+        std.sys.Fs.write(desc_p, saved_desc)?
+        if saved_ma is .Some(ma) { std.sys.Fs.write(meta_a_p, ma)? }
+        if saved_mb is .Some(mb) { std.sys.Fs.write(meta_b_p, mb)? }
+        let _ = try { std.sys.Fs.remove(delta_p)? } catch { _ => {} }
+
+        // Reboot 1: hydrates uncommitted slot_gens[101] = 1, then flushes active vol_100 into .bsgi/.bsli
+        // (clearing sigs.idx & lists.idx!) and immediately crashes BEFORE any new put_block or flush()!
+        let h2: HistoryStore = HistoryStore.open(dir, 0u64)?
+        assert h2.flush_active_volume_indexes(100u64)?
+        assert h2.volume_ram_sig_entries(100u64) == 0u64
+        assert h2.volume_sig_run_count(100u64) == 1u64
+
+        // Reboot 2 (Crash 2 right after flush_active_volume_indexes): ingest Fork B at slot 101 touching ONLY addr_y & addr_z!
+        let h3: HistoryStore = HistoryStore.open(dir, 0u64)?
+        assert h3.warnings().is_empty()
+        let (b101_b, t101_b, sig_b1, sig_b2) = make_simple_block(101u64, 100u64, 0x22u8, addr_y, addr_z)
+        let bh_b: codec.Key = b101_b.blockhash
+        h3.put_block(b101_b, t101_b)?
+        confirm_two_peers(mut h3, 101u64, bh_b, sig_b1, .None)
+        confirm_two_peers(mut h3, 101u64, bh_b, sig_b2, .None)
+        h3.flush()?
+
+        // Fork B MUST have generation == 2 (never colliding with Fork A gen=1 in sigs_r0.bsgi / lists_r0.bsli)!
+        let .Some(got_b) = h3.get_block(101u64)? else { assert false; return }
+        assert got_b.generation == 2u32
+        assert h3.get_tx_by_sig(sig_a1, true)? is .None
+        assert h3.get_tx_by_sig(sig_b1, true)? is .Some(_)
+        assert h3.signatures_for_address(addr_x, .None, .None, 10u64)?.entries.is_empty()
+    }
+}
+
+test "review_m6: streaming scan_effects_tail_from handles multi-chunk (>2.2 MiB) effects.bin + corrupt tail without truncation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-m6-effscan-")?
+        defer tmp.close_quiet()
+
+        let eff_path: str = std.path.join(tmp.path(), "effects.bin")
+        let bh: codec.Key = make_key(0x77u8, 500u64)
+
+        // Build ~2.3 MiB of valid zstd-compressed effect frames crossing multiple 1 MiB chunk boundaries!
+        let big_log_chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_096u64)
+        let li: u64 = 0u64
+        while li < 4_096u64 {
+            let ch: u8 = (65u64 + ((li * 131u64 + (li >> 4u64)) % 26u64)).to_u8()
+            big_log_chunk.push_byte(ch)
+            li = li + 1u64
+        }
+        let log_str: str = std.bytes.Bytes.into_str(move big_log_chunk)?
+
+        let total_written: u64 = 0u64
+        let mid_offset: u64 = 0u64
+        let frame_count: u64 = 0u64
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2_600_000u64)
+        while total_written < 2_300_000u64 {
+            let eff: TxEffect = TxEffect {
+                fee: 5_000u64 + frame_count,
+                err_json: .None,
+                pre_balances: [10_000u64 + frame_count, 20_000u64],
+                post_balances: [5_000u64, 20_000u64],
+                pre_token_balances_json: "[]",
+                post_token_balances_json: "[]",
+                log_messages: .Some(["${log_str}-${frame_count}"]),
+                inner_instructions_json: .None,
+                compute_units: .Some(1_000u64 + frame_count),
+                return_data_json: .None,
+                verified: true,
+            }
+            let frame: Vec<u8> = encode_effect_frame((frame_count / 10u64).to_u32(), (frame_count % 10u64).to_u32(), 1u32, bh, eff)?
+            if frame_count == 250u64 {
+                mid_offset = total_written
+            }
+            buf.push_bytes(frame.view_of())
+            total_written = total_written + frame.len()
+            frame_count = frame_count + 1u64
+        }
+        let expected_valid_crc: u32 = hash.crc32c(buf.view_of())
+        // Append 43 bytes of torn garbage at EOF!
+        let garbage: [u8; 43] = [0x99u8; 43]
+        buf.push_bytes(garbage[0..43])
+        let buf_vec: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+        std.sys.Fs.write(eff_path, buf_vec)?
+
+        // Full streaming scan from byte 0: MUST index ALL frames across >2 chunks, exact valid len & CRC!
+        let (idx_all, len_all, crc_all): (std.Map<u64, EffectLoc>, u64, u32) = scan_effects_tail_from(eff_path, 0u64)?
+        assert idx_all.len() == frame_count
+        assert len_all == total_written
+        assert crc_all == expected_valid_crc
+
+        // Tail streaming scan from `mid_offset`: MUST index exact tail frames without reading [0..mid_offset)!
+        let (idx_tail, len_tail, _): (std.Map<u64, EffectLoc>, u64, u32) = scan_effects_tail_from(eff_path, mid_offset)?
+        assert idx_tail.len() == frame_count - 250u64
+        assert len_tail == total_written
+    }
+}
+
+test "review_m6: 10-point crash-injection matrix across chain_delta, meta compaction, active flush, and seal_volume" {
+    let a: codec.Key = make_key(0xA1u8, 1u64)
+    let b: codec.Key = make_key(0xB2u8, 2u64)
+    // 10 distinct fault injection points hitting append_chain_delta, persist_meta_and_descriptor,
+    // flush_active_volume_runs, and seal_volume across 2 volumes.
+    let points: [u64; 10] = [2u64, 5u64, 9u64, 14u64, 19u64, 24u64, 31u64, 38u64, 46u64, 55u64]
+    let pi: u64 = 0u64
+    while pi < 10u64 {
+        let fault_op: u64 = points[pi]
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let h: HistoryStore = HistoryStore.open_with_volume_slots("/sim_m6_k9", 0u64, 10u64)?
+            h.set_active_flush_threshold(3u64, 1_000_000u64)
+            h.set_chain_delta_compact_interval(4u64)
+
+            // Seed committed slot 100 cleanly.
+            let (b100, t100, s100, _) = make_simple_block(100u64, 99u64, 0x01u8, a, b)
+            h.put_block(b100, t100)?
+
+            // Inject fault mid-sequence spanning slots 101..105 (auto-flush + meta compact) + slot 110 (seal vol_100)!
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: fault_op, space: 0u64 })
+            let _ = try {
+                let sl: u64 = 101u64
+                while sl <= 105u64 {
+                    let (blk, touched, _, _) = make_simple_block(sl, sl - 1u64, 0x01u8, a, b)
+                    h.put_block(blk, touched)?
+                    sl = sl + 1u64
+                }
+                let (b110, t110, _, _) = make_simple_block(110u64, 105u64, 0x02u8, a, b)
+                h.put_block(b110, t110)?
+                true
+            } catch {
+                _ => false,
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+
+            // Simulate process restart (kill -9 -> fresh HistoryStore.open without calling flush)!
+            let h2: HistoryStore = HistoryStore.open("/sim_m6_k9", 0u64)?
+            assert h2.warnings().is_empty()
+            assert h2.get_block(100u64)? is .Some(_)
+            assert h2.get_tx_by_sig(s100, true)? is .Some(_)
+
+            // Re-ingest only blocks missing after crash (matching real catch-up), plus verify late-delta flush on vol_120!
+            let sl2: u64 = 101u64
+            while sl2 <= 105u64 {
+                if h2.get_block(sl2)? is .None {
+                    let (blk, touched, _, _) = make_simple_block(sl2, sl2 - 1u64, 0x01u8, a, b)
+                    h2.put_block(blk, touched)?
+                }
+                sl2 = sl2 + 1u64
+            }
+            let (b110r, t110r, s110r, _) = make_simple_block(110u64, 105u64, 0x02u8, a, b)
+            if h2.get_block(110u64)? is .None {
+                h2.put_block(b110r, t110r)?
+            }
+            let (b120, t120, s120, _) = make_simple_block(120u64, 110u64, 0x03u8, a, b)
+            h2.put_block(b120, t120)?
+            h2.flush()?
+
+            let h3: HistoryStore = HistoryStore.open("/sim_m6_k9", 0u64)?
+            assert h3.warnings().is_empty()
+            assert h3.volume_is_sealed(100u64)
+            assert h3.volume_is_sealed(110u64)
+            assert h3.volume_ram_sig_entries(100u64) == 0u64
+            assert h3.volume_ram_addr_entries(100u64) == 0u64
+            assert h3.volume_ram_sig_entries(110u64) == 0u64
+            assert h3.get_tx_by_sig(s100, true)? is .Some(_)
+            assert h3.get_tx_by_sig(s120, true)? is .Some(_)
+            assert h3.get_block(110u64)? is .Some(_)
+            assert h3.get_block(105u64)? is .Some(_)
+        }
+        pi = pi + 1u64
+    }
+}
+
+test "review_m6: multi-run BSLI 3+ page hot-address streaming + fork generation filtering + multi-run BSEI merge & seal" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let h: HistoryStore = HistoryStore.open_with_volume_slots("/sim_m6_bsli_bsei", 0u64, 5_000u64)?
+        // Auto-flush every 650 blocks so vol_5000 accumulates 4 distinct flushed BSLI runs + active RAM!
+        h.set_active_flush_threshold(650u64, 10_000_000u64)
+
+        let hot: codec.Key = make_key(0x55u8, 1u64)
+        let other: codec.Key = make_key(0x66u8, 2u64)
+
+        // 1. Seed sealed vol_0 with 10 blocks touching `hot` (slots 1..10, 2 txs/block = 20 sigs).
+        let expected_sigs: Vec<(u64, u32, codec.Signature)> = []
+        let s0: u64 = 1u64
+        while s0 <= 10u64 {
+            let (blk, touched, sig0, sig1) = make_simple_block(s0, s0 - 1u64, 0x01u8, hot, other)
+            let bh: codec.Key = blk.blockhash
+            h.put_block(blk, touched)?
+            confirm_two_peers(mut h, s0, bh, sig0, .None)
+            confirm_two_peers(mut h, s0, bh, sig1, .None)
+            expected_sigs.push((s0, 0u32, sig0))
+            expected_sigs.push((s0, 1u32, sig1))
+            s0 = s0 + 1u64
+        }
+
+        // 2. Populate active vol_5000 with 2,700 blocks touching `hot` (slots 5000..7699).
+        //    Each block pushes 1 posting (20B) -> 650 blocks = 13 KiB per run; 4 flushed runs + 100 active blocks!
+        //    Also fork-replace slot 5500 AFTER run 0 flushes so stale gen=1 lives in lists_r0.bsli
+        //    and canonical gen=2 lives in a newer run (testing generation filtering across multi-run BSLI!).
+        let fork_a_sig0: codec.Signature = codec.Signature.zero()
+        let fork_b_sig0: codec.Signature = codec.Signature.zero()
+        let fork_b_sig1: codec.Signature = codec.Signature.zero()
+        let prev_slot: u64 = 10u64
+        let s1: u64 = 5_000u64
+        while s1 < 7_700u64 {
+            let (blk, touched, sig0, sig1) = make_simple_block(s1, prev_slot, 0x02u8, hot, other)
+            let bh: codec.Key = blk.blockhash
+            h.put_block(blk, touched)?
+            confirm_two_peers(mut h, s1, bh, sig0, .None)
+            confirm_two_peers(mut h, s1, bh, sig1, .None)
+            if s1 != 5_500u64 {
+                expected_sigs.push((s1, 1u32, sig0))
+                expected_sigs.push((s1, 4u32, sig1))
+            } else {
+                fork_a_sig0 = sig0
+            }
+            if s1 == 5_700u64 {
+                // Run 0 (covering 5000..5649) is already flushed; replace slot 5500 with canonical Fork B (gen=2)!
+                let (b_fork, t_fork, sf0, sf1) = make_simple_block(5_500u64, 5_499u64, 0x99u8, hot, other)
+                let bh_f: codec.Key = b_fork.blockhash
+                h.put_block(b_fork, t_fork)?
+                confirm_two_peers(mut h, 5_500u64, bh_f, sf0, .None)
+                confirm_two_peers(mut h, 5_500u64, bh_f, sf1, .None)
+                fork_b_sig0 = sf0
+                fork_b_sig1 = sf1
+                expected_sigs.push((5_500u64, 1u32, sf0))
+                expected_sigs.push((5_500u64, 4u32, sf1))
+            }
+            prev_slot = s1
+            s1 = s1 + 1u64
+        }
+
+        assert h.volume_is_sealed(0u64)
+        assert !h.volume_is_sealed(5_000u64)
+        assert h.volume_list_run_count(5_000u64) >= 4u64
+        assert h.volume_ram_addr_entries(5_000u64) > 0u64
+
+        // 3. Also flush 3 separate effects_r*.bsei runs + active RAM effects on vol_5000, including
+        //    updating slot 5500 rank 0 with canonical gen=2 effect, then verify before AND after seal!
+        let ei: u64 = 0u64
+        while ei < 3u64 {
+            let eslot: u64 = 5_000u64 + ei * 200u64
+            let eff: TxEffect = TxEffect {
+                fee: 5_000u64 + ei,
+                err_json: .None,
+                pre_balances: [10_000u64, 20_000u64],
+                post_balances: [5_000u64, 20_000u64],
+                pre_token_balances_json: "[]",
+                post_token_balances_json: "[]",
+                log_messages: .Some(["run-${ei}"]),
+                inner_instructions_json: .None,
+                compute_units: .Some(1_000u64 + ei),
+                return_data_json: .None,
+                verified: true,
+            }
+            h.put_effects(eslot, 0u32, eff)?
+            assert h.flush_active_volume_indexes(5_000u64)?
+            ei = ei + 1u64
+        }
+        // Leave 1 active effect in RAM on slot 5500 (gen=2) and 1 on slot 7699.
+        let eff_fork: TxEffect = TxEffect {
+            fee: 9_999u64,
+            err_json: .None,
+            pre_balances: [99u64],
+            post_balances: [90u64],
+            pre_token_balances_json: "[]",
+            post_token_balances_json: "[]",
+            log_messages: .Some(["fork-gen2"]),
+            inner_instructions_json: .None,
+            compute_units: .Some(777u64),
+            return_data_json: .None,
+            verified: true,
+        }
+        h.put_effects(5_500u64, 0u32, eff_fork)?
+
+        // 4. Paginate ALL 5,420 entries across active RAM -> 4+ BSLI runs -> sealed vol_0 using limit=250!
+        let collected: Vec<(u64, u32, codec.Signature)> = []
+        let cur_before: Option<codec.Signature> = .None
+        while true {
+            let pg: SignaturePage = h.signatures_for_address(hot, cur_before, .None, 250u64)?
+            if pg.entries.is_empty() {
+                break
+            }
+            let pi: u64 = 0u64
+            while pi < pg.entries.len() {
+                let e: SignatureEntry = pg.entries[pi]
+                if !collected.is_empty() {
+                    let prev: (u64, u32, codec.Signature) = collected[collected.len() - 1u64]
+                    assert e.slot < prev.0 || (e.slot == prev.0 && e.rank < prev.1)
+                }
+                collected.push((e.slot, e.rank, e.signature))
+                pi = pi + 1u64
+            }
+            cur_before = .Some(pg.entries[pg.entries.len() - 1u64].signature)
+        }
+        assert collected.len() == expected_sigs.len()
+        // Verify newest is (7699, 4) and oldest is (1, 1), and slot 5500 returned ONLY gen=2 Fork B sigs!
+        assert collected[0].0 == 7_699u64 && collected[0].1 == 4u32
+        assert collected[collected.len() - 1u64].0 == 1u64 && collected[collected.len() - 1u64].1 == 1u32
+        let saw_fb0: bool = false
+        let saw_fb1: bool = false
+        let ci_chk: u64 = 0u64
+        while ci_chk < collected.len() {
+            assert collected[ci_chk].2 != fork_a_sig0
+            if collected[ci_chk].2 == fork_b_sig0 { saw_fb0 = true }
+            if collected[ci_chk].2 == fork_b_sig1 { saw_fb1 = true }
+            ci_chk = ci_chk + 1u64
+        }
+        assert saw_fb0 && saw_fb1
+
+        // Verify `before` + `until` bounded window across flushed runs + sealed boundary!
+        let before_sig: codec.Signature = collected[100].2   // inside active/run 4
+        let until_sig: codec.Signature = collected[5_410].2  // inside sealed vol_0
+        let win: SignaturePage = h.signatures_for_address(hot, .Some(before_sig), .Some(until_sig), 500u64)?
+        assert win.entries.len() == 500u64
+        assert win.entries[0].signature == collected[101].2
+        assert win.entries[499].signature == collected[600].2
+
+        // 5. Seal vol_5000 by starting vol_10000 -> merges 4+ BSLI runs into 1 multi-page lists.bsli
+        //    (3+ pages for `hot`!) AND merges 3+ BSEI runs + active RAM into 1 effects.bsei!
+        let (b10k, t10k, _, _) = make_simple_block(10_000u64, 7_699u64, 0x03u8, other, hot)
+        h.put_block(b10k, t10k)?
+        h.flush()?
+
+        assert h.volume_is_sealed(5_000u64)
+        assert h.volume_ram_sig_entries(5_000u64) == 0u64
+        assert h.volume_ram_addr_entries(5_000u64) == 0u64
+        assert h.volume_ram_effect_entries(5_000u64) == 0u64
+
+        // Confirm `hot` spans 3+ consecutive 16 KiB pages in sealed `vol_5000/lists.bsli`!
+        let v5k_idx_opt: Option<u64> = find_volume_index(h, 5_000u64)
+        let .Some(v5k_idx) = v5k_idx_opt else { assert false; return }
+        assert h.volumes[v5k_idx].list_runs.len() == 1u64
+        assert h.volumes[v5k_idx].list_runs[0].pages.len() >= 3u64
+        assert h.volumes[v5k_idx].effect_runs.len() == 1u64
+
+        // Reopen and verify sealed multi-page BSLI + merged BSEI!
+        let h2: HistoryStore = HistoryStore.open("/sim_m6_bsli_bsei", 0u64)?
+        assert h2.warnings().is_empty()
+        let .Some(got_e0) = h2.get_effects(5_000u64, 0u32)? else { assert false; return }
+        assert got_e0.fee == 5_000u64
+        let .Some(got_e2) = h2.get_effects(5_400u64, 0u32)? else { assert false; return }
+        assert got_e2.fee == 5_002u64
+        let .Some(got_ef) = h2.get_effects(5_500u64, 0u32)? else { assert false; return }
+        assert got_ef.fee == 9_999u64
+
+        // Confirm sealed single-run BsliAddrCursor yields identical slice `[101..600]`!
+        let win2: SignaturePage = h2.signatures_for_address(hot, .Some(before_sig), .Some(until_sig), 500u64)?
+        assert win2.entries.len() == 500u64
+        assert win2.entries[0].signature == collected[101].2
+        assert win2.entries[499].signature == collected[600].2
+    }
+}

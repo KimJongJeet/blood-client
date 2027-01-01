@@ -1,0 +1,235 @@
+// Tests for Solana non-circulating supply calculation (`supply.blood` + `IndexStore.compute_supply`).
+namespace index
+
+priv fn make_clock_account(epoch: u64, now: i64) -> codec.StoredAccount {
+    let b = std.bytes.Bytes.with_capacity(40)
+    b.push_u64_le(1_000u64)       // slot
+    b.push_u64_le(0u64)           // epoch_start_timestamp
+    b.push_u64_le(epoch)          // epoch
+    b.push_u64_le(epoch + 1u64)   // leader_schedule_epoch
+    b.push_u64_le(now.cast_unsigned()) // unix_timestamp
+    codec.StoredAccount {
+        lamports: 1u64,
+        owner: codec.SYSVAR_OWNER_ID,
+        executable: false,
+        rent_epoch: 0u64,
+        data: std.bytes.Bytes.into_vec(move b),
+    }
+}
+
+priv fn make_wallet_account(lamports: u64) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0u64,
+        data: [],
+    }
+}
+
+priv fn make_stake_account(
+    kind: u32,
+    lamports: u64,
+    withdrawer: codec.Key,
+    lockup_time: i64,
+    lockup_epoch: u64,
+    custodian: codec.Key,
+) -> codec.StoredAccount {
+    let b = std.bytes.Bytes.with_capacity(200)
+    b.push_u32_le(kind)
+    b.push_u64_le(2_282_880u64) // rent_exempt_reserve
+    let staker: [u8; 32] = [3u8; 32]
+    b.push_bytes(staker)
+    b.push_bytes(withdrawer.bytes)
+    b.push_u64_le(lockup_time.cast_unsigned())
+    b.push_u64_le(lockup_epoch)
+    b.push_bytes(custodian.bytes)
+    while b.len() < 200 {
+        b.push_byte(0u8)
+    }
+    codec.StoredAccount {
+        lamports,
+        owner: codec.STAKE_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0u64,
+        data: std.bytes.Bytes.into_vec(move b),
+    }
+}
+
+priv fn supply_lookup_one(
+    store: Map<codec.Key, codec.StoredAccount>,
+    k: codec.Key,
+) -> Option<codec.StoredAccount> {
+    match store.get_view(k) {
+        .Some(v) => .Some(clone_account(v.to_owned())),
+        .None => .None,
+    }
+}
+
+priv fn supply_map_lookup(
+    store: Map<codec.Key, codec.StoredAccount>,
+    keys: [codec.Key],
+) -> Vec<Option<codec.StoredAccount>> {
+    let out: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(keys.len())
+    for k in keys {
+        match store.get_view(k) {
+            .Some(v) => out.push(.Some(clone_account(v.to_owned()))),
+            .None => out.push(.None),
+        }
+    }
+    out
+}
+
+test "Agave 4.5 named accounts (214) and withdrawers (114) are unique and valid Base58" {
+    assert NON_CIRCULATING_ACCOUNTS.len() == 214
+    assert NON_CIRCULATING_WITHDRAWERS.len() == 114
+
+    let acct_set: Set<codec.Key> = Set.new()
+    for k in NON_CIRCULATING_ACCOUNTS {
+        assert acct_set.insert(k)
+        let s = codec.key_to_base58(k)
+        let rt = codec.key_from_base58(s)?
+        assert rt == k
+    }
+    assert acct_set.len() == 214
+
+    let w_set: Set<codec.Key> = Set.new()
+    for k in NON_CIRCULATING_WITHDRAWERS {
+        assert w_set.insert(k)
+        let s = codec.key_to_base58(k)
+        let rt = codec.key_from_base58(s)?
+        assert rt == k
+    }
+    assert w_set.len() == 114
+
+    // Spot-check first and last keys against source txt files.
+    assert codec.key_to_base58(NON_CIRCULATING_ACCOUNTS[0]) == "9huDUZfxoJ7wGMTffUE7vh1xePqef7gyrLJu9NApncqA"
+    assert codec.key_to_base58(NON_CIRCULATING_ACCOUNTS[213]) == "73Aa7yCd6AMPqsaLisfgrpjESVFtDrLnHEjfDsXBK3HV"
+    assert codec.key_to_base58(NON_CIRCULATING_WITHDRAWERS[0]) == "8CUUMKYNGxdgYio5CLHRHyzMEhhVRMcqefgE6dLqnVRK"
+    assert codec.key_to_base58(NON_CIRCULATING_WITHDRAWERS[113]) == "73Aa7yCd6AMPqsaLisfgrpjESVFtDrLnHEjfDsXBK3HV"
+}
+
+test "compute_supply counts named accounts, locked stakes, and named withdrawers without double counting" {
+    let total: u64 = 640_100_000_000_000_000u64
+    let epoch: u64 = 1_100u64
+    let now: i64 = 1_798_000_000i64
+
+    let named_wallet = NON_CIRCULATING_ACCOUNTS[0]
+    let named_stake = NON_CIRCULATING_ACCOUNTS[1]
+    let withdrawer = NON_CIRCULATING_WITHDRAWERS[0]
+    let custodian_nc = NON_CIRCULATING_WITHDRAWERS[1]
+    let nobody = codec.Key { bytes: [7u8; 32] }
+    let plain_cust = codec.Key { bytes: [4u8; 32] }
+
+    let k10 = codec.Key { bytes: [10u8; 32] }
+    let k11 = codec.Key { bytes: [11u8; 32] }
+    let k12 = codec.Key { bytes: [12u8; 32] }
+    let k13 = codec.Key { bytes: [13u8; 32] }
+    let k20 = codec.Key { bytes: [20u8; 32] }
+    let k21 = codec.Key { bytes: [21u8; 32] }
+    let k22 = codec.Key { bytes: [22u8; 32] }
+    let k23 = codec.Key { bytes: [23u8; 32] }
+    let k24 = codec.Key { bytes: [24u8; 32] }
+
+    let store: Map<codec.Key, codec.StoredAccount> = Map.new()
+    let initial: Vec<(codec.Key, Option<codec.StoredAccount>)> = [
+        (codec.SYSVAR_CLOCK_ID, .Some(make_clock_account(epoch, now))),
+        // Named wallet: +1
+        (named_wallet, .Some(make_wallet_account(1u64))),
+        // Named stake that is ALSO time-locked: must count ONLY ONCE (+20)
+        (named_stake, .Some(make_stake_account(2u32, 20u64, nobody, now + 1i64, 0u64, plain_cust))),
+        // Initialized stake locked by timestamp > now: +300
+        (k10, .Some(make_stake_account(1u32, 300u64, nobody, now + 1i64, 0u64, plain_cust))),
+        // Delegated stake locked by epoch > clock.epoch: +4_000
+        (k11, .Some(make_stake_account(2u32, 4_000u64, nobody, 0i64, epoch + 1u64, plain_cust))),
+        // Unlocked stake with non-circulating withdrawer: +50_000
+        (k12, .Some(make_stake_account(2u32, 50_000u64, withdrawer, now, epoch, plain_cust))),
+        // Unlocked stake with historical non-circulating custodian ONLY: circulating once lockup opens (matches Rust oracle & Agave)
+        (k13, .Some(make_stake_account(2u32, 600_000u64, nobody, now, epoch, custodian_nc))),
+        // Circulating stakes & non-stakes (must NOT count):
+        (k20, .Some(make_stake_account(2u32, 9_000_000u64, nobody, now, epoch, plain_cust))),
+        (k21, .Some(make_stake_account(0u32, 9_000_000u64, withdrawer, now + 10i64, 0u64, plain_cust))),
+        (k22, .Some(codec.StoredAccount {
+            lamports: 9_000_000u64,
+            owner: codec.STAKE_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0u64,
+            data: [1u8, 0u8, 0u8, 0u8],
+        })),
+        (k23, .Some(codec.StoredAccount {
+            lamports: 9_000_000u64,
+            owner: codec.VOTE_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0u64,
+            data: make_stake_account(2u32, 1u64, withdrawer, now, epoch, plain_cust).data,
+        })),
+        (k24, .Some(make_wallet_account(9_000_000u64))),
+    ]
+
+    for pair in initial {
+        if pair.1 is .Some(a) {
+            store.insert(pair.0, clone_account(a))
+        }
+    }
+
+    let idx = IndexStore.new_in_memory()
+    idx.apply_changes(1_000u64, [], initial)?
+
+    let s1 = idx.compute_supply_with_lookup(total, { ks => supply_map_lookup(store, ks) })?
+    assert s1.slot == 1_000u64
+    assert s1.total == total
+    assert s1.non_circulating == 54_321u64
+    assert s1.circulating == total - 54_321u64
+    // 214 named + 3 extra non-circulating stakes (k10, k11, k12) = 217 (k13 unlocked custodian is circulating).
+    assert s1.non_circulating_accounts.len() == 217
+    assert s1.non_circulating_accounts.contains(k10)
+    assert s1.non_circulating_accounts.contains(k11)
+    assert s1.non_circulating_accounts.contains(k12)
+    assert !s1.non_circulating_accounts.contains(k13)
+    assert !s1.non_circulating_accounts.contains(k20)
+    assert !s1.non_circulating_accounts.contains(k21)
+    assert !s1.non_circulating_accounts.contains(k22)
+    assert !s1.non_circulating_accounts.contains(k23)
+
+    // Advance clock: k10's lockup expires, k11 closes, k12 switches to ordinary withdrawer.
+    let old_batch: Vec<(codec.Key, Option<codec.StoredAccount>)> = [
+        (codec.SYSVAR_CLOCK_ID, supply_lookup_one(store, codec.SYSVAR_CLOCK_ID)),
+        (named_wallet, supply_lookup_one(store, named_wallet)),
+        (k11, supply_lookup_one(store, k11)),
+        (k12, supply_lookup_one(store, k12)),
+    ]
+    let new_k12 = make_stake_account(2u32, 50_000u64, nobody, now, epoch, plain_cust)
+    let new_clock = make_clock_account(epoch, now + 1i64)
+    let new_named_wallet = make_wallet_account(2u64)
+
+    store.insert(codec.SYSVAR_CLOCK_ID, clone_account(new_clock))
+    store.insert(named_wallet, clone_account(new_named_wallet))
+    let _ = store.remove(k11)
+    store.insert(k12, clone_account(new_k12))
+
+    let new_batch: Vec<(codec.Key, Option<codec.StoredAccount>)> = [
+        (codec.SYSVAR_CLOCK_ID, .Some(move new_clock)),
+        (named_wallet, .Some(move new_named_wallet)),
+        (k11, .None),
+        (k12, .Some(move new_k12)),
+    ]
+    idx.apply_changes(1_100u64, old_batch, new_batch)?
+
+    let s2 = idx.compute_supply_with_lookup(total, { ks => supply_map_lookup(store, ks) })?
+    assert s2.slot == 1_100u64
+    // Only named_wallet (2) + named_stake (20) = 22 remain non-circulating!
+    assert s2.non_circulating == 22u64
+    assert s2.circulating == total - 22u64
+    assert s2.non_circulating_accounts.len() == 214
+
+    // Missing SysvarClock refuses with IndexError.Io rather than guessing.
+    let empty_store: Map<codec.Key, codec.StoredAccount> = Map.new()
+    let missing_err = try {
+        let _ = idx.compute_supply_with_lookup(total, { ks => supply_map_lookup(empty_store, ks) })?
+        false
+    } catch {
+        IndexError.Io { msg: _ } => true,
+        other => fail other,
+    }
+    assert missing_err
+}

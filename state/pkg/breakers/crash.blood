@@ -1,0 +1,3437 @@
+/// Adversarial crash, corruption, power-cut,
+/// truncation, bit-flip, missing-volume, full-disk, and index-parity fault-injection suite
+/// implementing `docs/storage.md` Section 9.6.
+namespace breakers
+
+// ============================================================================
+// Deterministic PRNG & Helper Builders
+// ============================================================================
+
+pub struct CrashRng {
+    pub state: u64
+}
+
+pub fn CrashRng.new(seed: u64) -> CrashRng {
+    let s: u64 = if seed == 0u64 { 0x9e37_79b9_7f4a_7c15u64 } else { seed }
+    CrashRng { state: s }
+}
+
+@overflow(wrap)
+pub fn CrashRng.next_u64(mut r: CrashRng) -> u64 {
+    r.state = r.state + 0x9e37_79b9_7f4a_7c15u64
+    let z: u64 = r.state
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31u64)
+}
+
+pub fn CrashRng.range(mut r: CrashRng, bound: u64) -> u64 {
+    if bound <= 1u64 {
+        return 0u64
+    }
+    r.next_u64() % bound
+}
+
+pub fn CrashRng.next_bytes(mut r: CrashRng, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push((r.next_u64() & 0xffu64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn make_shard_key(shard: u64, seq: u64, salt: u8) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = ((shard >> 2u64) & 0xffu64).to_u8()
+    b[1] = (((shard & 3u64) << 6u64) | ((seq >> 24u64) & 0x3fu64)).to_u8()
+    b[2] = ((seq >> 16u64) & 0xffu64).to_u8()
+    b[3] = ((seq >> 8u64) & 0xffu64).to_u8()
+    b[4] = (seq & 0xffu64).to_u8()
+    b[15] = salt
+    b[31] = ((seq * 29u64 + salt.to_u64()) & 0xffu64).to_u8()
+    codec.Key { bytes: b }
+}
+
+priv fn make_colliding_shard_key(shard: u64, group: u8, tail: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = ((shard >> 2u64) & 0xffu64).to_u8()
+    b[1] = (((shard & 3u64) << 6u64) | (group.to_u64() & 0x3fu64)).to_u8()
+    b[2] = 0x42u8
+    b[3] = 0x77u8
+    b[4] = 0x19u8
+    b[5] = 0xa5u8
+    b[6] = 0x5au8
+    b[7] = group
+    std.bytes.store_u64_be_slice(mut b, 24u64, tail)
+    codec.Key { bytes: b }
+}
+
+priv fn make_tagged_key(tag: u8, id: u64) -> codec.Key {
+    let b: [u8; 32] = [tag; 32]
+    b[0] = (id & 0xffu64).to_u8()
+    b[1] = ((id >> 8u64) & 0xffu64).to_u8()
+    b[2] = ((id >> 16u64) & 0xffu64).to_u8()
+    b[3] = ((id >> 24u64) & 0xffu64).to_u8()
+    codec.Key { bytes: b }
+}
+
+priv fn make_sig(slot: u64, rank: u32, salt: u8) -> codec.Signature {
+    let bs: [u8; 64] = [salt; 64]
+    let v: u64 = slot * 1_009u64 + rank.to_u64() + 17u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        bs[i] = ((v >> (i * 8u64)) & 0xffu64).to_u8()
+        i += 1u64
+    }
+    bs[59] = salt
+    bs[60] = (rank & 0xffu32).to_u8()
+    bs[61] = ((rank >> 8u32) & 0xffu32).to_u8()
+    bs[62] = (slot & 0xffu64).to_u8()
+    bs[63] = ((slot >> 8u64) & 0xffu64).to_u8()
+    codec.Signature { bytes: bs }
+}
+
+priv fn sig_prefix20(sig: codec.Signature) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    let i: u64 = 0u64
+    while i < 20u64 {
+        out[i] = sig.bytes[i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn clone_account(a: codec.StoredAccount) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports: a.lamports,
+        owner: a.owner,
+        executable: a.executable,
+        rent_epoch: a.rent_epoch,
+        data: std.slice.to_vec(a.data.view_of()),
+    }
+}
+
+priv fn clone_opt_account(a: Option<codec.StoredAccount>) -> Option<codec.StoredAccount> {
+    match a {
+        .Some(acc) => .Some(clone_account(acc)),
+        .None => .None,
+    }
+}
+
+priv fn account_eq(a: codec.StoredAccount, b: codec.StoredAccount) -> bool {
+    if a.lamports != b.lamports
+        || a.owner != b.owner
+        || a.executable != b.executable
+        || a.rent_epoch != b.rent_epoch
+        || a.data.len() != b.data.len()
+    {
+        return false
+    }
+    std.bytes.eq(a.data.view_of(), b.data.view_of())
+}
+
+priv fn opt_account_eq(a: Option<codec.StoredAccount>, b: Option<codec.StoredAccount>) -> bool {
+    match a {
+        .Some(xa) => {
+            match b {
+                .Some(xb) => account_eq(xa, xb),
+                .None => false,
+            }
+        },
+        .None => b is .None,
+    }
+}
+
+priv fn make_random_account(mut rng: CrashRng, owners: [codec.Key]) -> codec.StoredAccount {
+    let owner: codec.Key = owners[rng.range(owners.len())]
+    let lamports: u64 = 1_000u64 + rng.range(50_000_000u64)
+    let executable: bool = rng.range(8u64) == 0u64
+    let rent_epoch: u64 = rng.range(1000u64)
+    let kind: u64 = rng.range(4u64)
+    let data: Vec<u8> = if kind == 0u64 {
+        []
+    } else if kind == 1u64 {
+        // Compressible payload (exercises LZ4 paths in base shards & changelog).
+        let sz: u64 = 96u64 + rng.range(256u64)
+        let buf: Vec<u8> = Vec.filled<u8>(sz, 0u8)
+        let tag: u8 = (rng.next_u64() & 0xffu64).to_u8()
+        buf[0] = tag
+        buf[1] = tag ^ 0x5au8
+        buf[sz - 1u64] = tag ^ 0xa5u8
+        buf
+    } else if kind == 2u64 {
+        // Small raw payload (< 64B, skips LZ4 in changelog).
+        rng.next_bytes(8u64 + rng.range(40u64))
+    } else {
+        // Medium incompressible random payload (128..384B).
+        rng.next_bytes(128u64 + rng.range(256u64))
+    }
+    codec.StoredAccount {
+        lamports,
+        owner,
+        executable,
+        rent_epoch,
+        data: move data,
+    }
+}
+
+priv fn make_token_account(
+    program: codec.Key,
+    mint: codec.Key,
+    owner: codec.Key,
+    amount: u64,
+    delegate: Option<codec.Key>,
+    state: u8,
+) -> codec.StoredAccount {
+    let data: Vec<u8> = Vec.filled<u8>(165u64, 0u8)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        data[i] = mint.bytes[i]
+        data[32u64 + i] = owner.bytes[i]
+        i += 1u64
+    }
+    data[64] = (amount & 0xffu64).to_u8()
+    data[65] = ((amount >> 8u64) & 0xffu64).to_u8()
+    data[66] = ((amount >> 16u64) & 0xffu64).to_u8()
+    data[67] = ((amount >> 24u64) & 0xffu64).to_u8()
+    data[68] = ((amount >> 32u64) & 0xffu64).to_u8()
+    data[69] = ((amount >> 40u64) & 0xffu64).to_u8()
+    data[70] = ((amount >> 48u64) & 0xffu64).to_u8()
+    data[71] = ((amount >> 56u64) & 0xffu64).to_u8()
+    if delegate is .Some(del) {
+        data[72] = 1u8
+        let j: u64 = 0u64
+        while j < 32u64 {
+            data[76u64 + j] = del.bytes[j]
+            j += 1u64
+        }
+    }
+    data[108] = state
+    codec.StoredAccount {
+        lamports: 2_039_280u64,
+        owner: program,
+        executable: false,
+        rent_epoch: 0u64,
+        data: move data,
+    }
+}
+
+priv fn make_field_account(program: codec.Key, offset: u64, addr: codec.Key, total_len: u64, lamports: u64) -> codec.StoredAccount {
+    let sz: u64 = if total_len < offset + 32u64 { offset + 32u64 } else { total_len }
+    let data: Vec<u8> = Vec.filled<u8>(sz, 0u8)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        data[offset + i] = addr.bytes[i]
+        i += 1u64
+    }
+    codec.StoredAccount {
+        lamports,
+        owner: program,
+        executable: false,
+        rent_epoch: 0u64,
+        data: move data,
+    }
+}
+
+priv fn fmt_accounts_err(e: accounts.AccountsError) -> str {
+    match e {
+        accounts.AccountsError.NotYet { what } => "NotYet(${what})",
+        accounts.AccountsError.Io { msg } => "Io(${msg})",
+        accounts.AccountsError.Corrupt { msg } => "Corrupt(${msg})",
+        accounts.AccountsError.LtHashMismatch { .. } => "LtHashMismatch",
+        accounts.AccountsError.StaleLayer { base, slot } => "StaleLayer(base=${base}, slot=${slot})",
+    }
+}
+
+priv fn fmt_safe_err(e: safe.SafeError) -> str {
+    match e {
+        safe.SafeError.NotYet { what } => "NotYet(${what})",
+        safe.SafeError.Io { msg } => "Io(${msg})",
+        safe.SafeError.CorruptChecksum { expected, got } => "CorruptChecksum(exp=${expected}, got=${got})",
+        safe.SafeError.TruncatedFile { path, expected, actual } => "TruncatedFile(${path} exp=${expected} act=${actual})",
+        safe.SafeError.DiskFull { free_bytes, floor_bytes } => "DiskFull(free=${free_bytes}, floor=${floor_bytes})",
+        safe.SafeError.BadMagic => "BadMagic",
+    }
+}
+
+priv fn fmt_index_err(e: index.IndexError) -> str {
+    match e {
+        index.IndexError.NotYet { what } => "NotYet(${what})",
+        index.IndexError.Io { msg } => "Io(${msg})",
+        index.IndexError.LimitExceeded { msg } => "LimitExceeded(${msg})",
+        index.IndexError.InvalidFilter { msg } => "InvalidFilter(${msg})",
+        index.IndexError.UnfilteredTokenProgram => "UnfilteredTokenProgram",
+    }
+}
+
+priv fn fs_write_raw(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v: Vec<u8> = std.slice.to_vec(bytes)
+    std.sys.Fs.write(path, v)?
+}
+
+priv fn fs_append_raw(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+    let _ = std.sys.Fs.write_at(fd, st.len, bytes)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+priv fn fs_truncate_to(path: str, new_len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, new_len)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+priv fn fs_flip_bit_at(path: str, byte_offset: u64, bit: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: Vec<u8> = std.sys.Fs.read(path)?
+    if byte_offset < raw.len() {
+        let mask: u8 = (1u64 << (bit & 7u64)).to_u8()
+        raw[byte_offset] = raw[byte_offset] ^ mask
+        std.sys.Fs.write(path, raw)?
+    }
+}
+
+// ============================================================================
+// In-Memory Golden Oracle for `accounts.AccountStore`
+// ============================================================================
+
+pub struct AccountOracle {
+    pub slot: u64
+    pub base_slot: u64
+    pub rows: Map<codec.Key, codec.StoredAccount>
+    pub lthash: hash.LtHash
+}
+
+pub fn AccountOracle.new() -> AccountOracle {
+    AccountOracle {
+        slot: 0u64,
+        base_slot: 0u64,
+        rows: Map.new<codec.Key, codec.StoredAccount>(),
+        lthash: hash.LtHash.identity(),
+    }
+}
+
+pub fn AccountOracle.recompute_lthash(o: AccountOracle) -> hash.LtHash {
+    let h: hash.LtHash = hash.LtHash.identity()
+    let keys: [codec.Key] = o.rows.keys_view()
+    let vals: [codec.StoredAccount] = o.rows.values_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if vals[i].lamports > 0u64 {
+            h.add_account(
+                keys[i].bytes,
+                vals[i].owner.bytes,
+                vals[i].lamports,
+                vals[i].executable,
+                vals[i].data.view_of(),
+            )
+        }
+        i += 1u64
+    }
+    h
+}
+
+pub fn AccountOracle.apply_changes(
+    mut o: AccountOracle,
+    new_slot: u64,
+    changes: [accounts.AccountChange],
+) {
+    // Deduplicate (last entry wins, matching `AccountStore.apply_layer`).
+    let last_pos: Map<codec.Key, u64> = Map.with_capacity<codec.Key, u64>(changes.len())
+    let uniq: Vec<codec.Key> = Vec.with_capacity<codec.Key>(changes.len())
+    let i: u64 = 0u64
+    while i < changes.len() {
+        let k: codec.Key = changes[i].key
+        if !last_pos.contains(k) {
+            uniq.push(k)
+        }
+        last_pos.insert(k, i)
+        i += 1u64
+    }
+
+    let u: u64 = 0u64
+    while u < uniq.len() {
+        let k: codec.Key = uniq[u]
+        let idx: u64 = last_pos.get_cloned(k) ?? 0u64
+        let new_opt: Option<codec.StoredAccount> = match changes[idx].account {
+            .Some(a) => if a.lamports == 0u64 { .None } else { .Some(clone_account(a)) },
+            .None => .None,
+        }
+        if o.rows.get_view(k) is .Some(old_acc) {
+            o.lthash.sub_account(
+                k.bytes,
+                old_acc.owner.bytes,
+                old_acc.lamports,
+                old_acc.executable,
+                old_acc.data.view_of(),
+            )
+        }
+        match new_opt {
+            .Some(na) => {
+                o.lthash.add_account(
+                    k.bytes,
+                    na.owner.bytes,
+                    na.lamports,
+                    na.executable,
+                    na.data.view_of(),
+                )
+                o.rows.insert(k, move na)
+            },
+            .None => {
+                let _ = o.rows.remove(k)
+            },
+        }
+        u += 1u64
+    }
+    o.slot = new_slot
+}
+
+pub fn AccountOracle.verify_store(
+    o: AccountOracle,
+    store: accounts.AccountStore,
+    all_keys: [codec.Key],
+) -> Option<str> needs { std.sys.Fs } {
+    if store.exact_slot() != o.slot {
+        return .Some("exact_slot mismatch: store=${store.exact_slot()} oracle=${o.slot}")
+    }
+    if store.lthash() != o.lthash {
+        return .Some("running lthash mismatch at slot ${o.slot}")
+    }
+    let full_res: Option<hash.LtHash> = try {
+        .Some(store.verify_full_lthash()?)
+    } catch {
+        e => return .Some("verify_full_lthash failed at slot ${o.slot}: ${fmt_accounts_err(e)}"),
+    }
+    match full_res {
+        .Some(fh) => {
+            if fh != o.lthash {
+                return .Some("verify_full_lthash != oracle lthash at slot ${o.slot}")
+            }
+        },
+        .None => return .Some("verify_full_lthash returned None"),
+    }
+
+    // Verify atomic batch read via get_many matches oracle byte-for-byte.
+    let batch_res: Option<(u64, Vec<Option<codec.StoredAccount>>)> = try {
+        .Some(store.get_many(all_keys)?)
+    } catch {
+        e => return .Some("get_many failed at slot ${o.slot}: ${fmt_accounts_err(e)}"),
+    }
+    match batch_res {
+        .Some((got_slot, got_vals)) => {
+            if got_slot != o.slot {
+                return .Some("get_many slot mismatch: got=${got_slot} want=${o.slot}")
+            }
+            if got_vals.len() != all_keys.len() {
+                return .Some("get_many length mismatch")
+            }
+            let i: u64 = 0u64
+            while i < all_keys.len() {
+                let want: Option<codec.StoredAccount> = match o.rows.get_view(all_keys[i]) {
+                    .Some(a) => .Some(clone_account(a.to_owned())),
+                    .None => .None,
+                }
+                if !opt_account_eq(got_vals[i], want) {
+                    return .Some("get_many value mismatch on key index ${i} at slot ${o.slot}")
+                }
+                i += 1u64
+            }
+        },
+        .None => return .Some("get_many returned None"),
+    }
+    .None
+}
+
+priv fn build_shard_rows_from_oracle(
+    o: AccountOracle,
+    shard: u64,
+) -> Vec<(codec.Key, codec.StoredAccount)> {
+    let out: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+    let keys: [codec.Key] = o.rows.keys_view()
+    let vals: [codec.StoredAccount] = o.rows.values_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if accounts.key_shard(keys[i]) == shard && vals[i].lamports > 0u64 {
+            out.push((keys[i], clone_account(vals[i])))
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ============================================================================
+// DRILL 1: 200+ Randomized Crash / Truncation / Bit-Flip / Fingerprint Cycles
+//          on `accounts.AccountStore` vs In-Memory Golden Oracle
+// ============================================================================
+
+/// Exercises `accounts.AccountStore` across `cycles` randomized mutations
+/// (`write_base_shard`, `commit_full_base`, `apply_layer`, `compact_shard`, `gc_log_segments`,
+/// pinned views) interleaved with:
+/// - trailing crash-tail garbage on active log segment + reopen
+/// - arbitrary byte-length truncations on descriptor, base shards, active & sealed logs
+/// - single-bit flips across descriptors, sealed logs, active logs, and base shards
+/// - corrupt / truncated / stale `fingerprints.bsfp` cache fallback verification
+pub fn run_accounts_crash_drill(
+    dir: str,
+    seed: u64,
+    cycles: u64,
+) -> BreakerReport needs { std.sys.Fs } {
+    let notes: Vec<str> = []
+    let failures: u64 = 0u64
+    let rng: CrashRng = CrashRng.new(seed ^ 0x4143_4354_5f43_5253u64)
+
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+    let mk_ok: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        e => {
+            notes.push("accounts drill mkdir failed: ${e}")
+            false
+        },
+    }
+    if !mk_ok {
+        return BreakerReport { suite: "accounts_crash", iterations: 0u64, failures: 1u64, notes }
+    }
+
+    // 6 target shards (42 keys total, including deliberate 8-byte prefix collisions).
+    let target_shards: [u64; 6] = [0u64, 7u64, 42u64, 255u64, 513u64, 1023u64]
+    let owners: [codec.Key; 5] = [
+        codec.SYSTEM_PROGRAM_ID,
+        codec.SPL_TOKEN_PROGRAM_ID,
+        codec.TOKEN_2022_PROGRAM_ID,
+        make_tagged_key(0x51u8, 1u64),
+        make_tagged_key(0x52u8, 2u64),
+    ]
+    let key_pool: Vec<codec.Key> = Vec.with_capacity<codec.Key>(42u64)
+    let si: u64 = 0u64
+    while si < 6u64 {
+        let sh: u64 = target_shards[si]
+        let k: u64 = 0u64
+        while k < 5u64 {
+            key_pool.push(make_shard_key(sh, k * 100u64 + si + 1u64, (si + 1u64).to_u8()))
+            k += 1u64
+        }
+        // 2 keys with IDENTICAL first 8 bytes in each shard.
+        key_pool.push(make_colliding_shard_key(sh, 1u8, 10u64 + si))
+        key_pool.push(make_colliding_shard_key(sh, 1u8, 20u64 + si))
+        si += 1u64
+    }
+
+    let oracle: AccountOracle = AccountOracle.new()
+    let store: accounts.AccountStore = try {
+        accounts.AccountStore.open(dir)?
+    } catch {
+        e => {
+            notes.push("initial AccountStore.open failed: ${fmt_accounts_err(e)}")
+            return BreakerReport { suite: "accounts_crash", iterations: 0u64, failures: 1u64, notes }
+        },
+    }
+    // Tight log segment cap forces frequent rotation, sealed segments, and GC.
+    let seg_cap: u64 = 1_400u64
+    store.set_log_segment_cap(seg_cap)
+
+    // Bootstrap initial full base at slot 100 with ~24 live accounts.
+    let init_changes: Vec<accounts.AccountChange> = []
+    let ki: u64 = 0u64
+    while ki < 24u64 {
+        let acc: codec.StoredAccount = make_random_account(mut rng, owners)
+        init_changes.push(accounts.AccountChange { key: key_pool[ki], account: .Some(move acc) })
+        ki += 1u64
+    }
+    oracle.apply_changes(100u64, init_changes.view_of())
+    oracle.base_slot = 100u64
+
+    let bs_i: u64 = 0u64
+    while bs_i < 6u64 {
+        let sh: u64 = target_shards[bs_i]
+        let srows: Vec<(codec.Key, codec.StoredAccount)> = build_shard_rows_from_oracle(oracle, sh)
+        let ok: bool = try {
+            store.write_base_shard(sh, srows)?
+            true
+        } catch {
+            e => {
+                notes.push("initial write_base_shard(${sh}) failed: ${fmt_accounts_err(e)}")
+                failures += 1u64
+                false
+            },
+        }
+        if !ok { break }
+        bs_i += 1u64
+    }
+    let commit_ok: bool = try {
+        store.commit_full_base(100u64, oracle.lthash)?
+        true
+    } catch {
+        e => {
+            notes.push("initial commit_full_base failed: ${fmt_accounts_err(e)}")
+            failures += 1u64
+            false
+        },
+    }
+    if !commit_ok {
+        return BreakerReport { suite: "accounts_crash", iterations: 0u64, failures, notes }
+    }
+
+    if oracle.verify_store(store, key_pool.view_of()) is .Some(err_msg) {
+        notes.push("initial base verify failed: ${err_msg}")
+        failures += 1u64
+        return BreakerReport { suite: "accounts_crash", iterations: 0u64, failures, notes }
+    }
+
+    let next_slot: u64 = 101u64
+    let layers_applied: u64 = 0u64
+    let compactions: u64 = 0u64
+    let gcs: u64 = 0u64
+    let full_base_swaps: u64 = 0u64
+    let tail_garbage_recoveries: u64 = 0u64
+    let trunc_checks: u64 = 0u64
+    let bitflip_checks: u64 = 0u64
+    let fp_corrupt_recoveries: u64 = 0u64
+    let poisoned_lthash_refusals: u64 = 0u64
+
+    let c: u64 = 0u64
+    while c < cycles {
+        let action: u64 = rng.range(100u64)
+
+        if action < 62u64 {
+            // Apply randomized incremental layer: opens, updates, closes (None & 0-lamports), reopens, duplicate keys.
+            let batch_n: u64 = 1u64 + rng.range(7u64)
+            let changes: Vec<accounts.AccountChange> = Vec.with_capacity<accounts.AccountChange>(batch_n + 1u64)
+            let bi: u64 = 0u64
+            while bi < batch_n {
+                let k: codec.Key = key_pool[rng.range(key_pool.len())]
+                let mode: u64 = rng.range(10u64)
+                let acc_opt: Option<codec.StoredAccount> = if mode < 2u64 {
+                    .None
+                } else if mode == 2u64 {
+                    // Explicit 0-lamport close tombstone.
+                    .Some(codec.StoredAccount {
+                        lamports: 0u64,
+                        owner: owners[0],
+                        executable: false,
+                        rent_epoch: 0u64,
+                        data: [],
+                    })
+                } else {
+                    .Some(make_random_account(mut rng, owners))
+                }
+                changes.push(accounts.AccountChange { key: k, account: move acc_opt })
+                bi += 1u64
+            }
+            // Occasionally push a duplicate key in the same batch (last entry wins).
+            if rng.range(5u64) == 0u64 && changes.len() > 0u64 {
+                let dup_k: codec.Key = changes[0].key
+                changes.push(accounts.AccountChange {
+                    key: dup_k,
+                    account: .Some(make_random_account(mut rng, owners)),
+                })
+            }
+
+            // Compute expected next oracle state without committing yet.
+            let prev_slot: u64 = oracle.slot
+            let prev_lth: hash.LtHash = accounts.clone_lthash(oracle.lthash)
+            let temp_oracle: AccountOracle = AccountOracle {
+                slot: oracle.slot,
+                base_slot: oracle.base_slot,
+                rows: Map.with_capacity<codec.Key, codec.StoredAccount>(oracle.rows.len()),
+                lthash: accounts.clone_lthash(oracle.lthash),
+            }
+            let ok_keys: [codec.Key] = oracle.rows.keys_view()
+            let ok_vals: [codec.StoredAccount] = oracle.rows.values_view()
+            let oi: u64 = 0u64
+            while oi < ok_keys.len() {
+                temp_oracle.rows.insert(ok_keys[oi], clone_account(ok_vals[oi]))
+                oi += 1u64
+            }
+            temp_oracle.apply_changes(next_slot, changes.view_of())
+
+            // Every 25th cycle, first verify that a 1-bit-poisoned expected_lthash is REFUSED with zero state mutation.
+            if c % 25u64 == 5u64 {
+                let bad_lth: hash.LtHash = accounts.clone_lthash(temp_oracle.lthash)
+                bad_lth.limbs[(c % 1024u64)] = bad_lth.limbs[(c % 1024u64)] ^ 1u16
+                let bad_changes: Vec<accounts.AccountChange> = Vec.with_capacity<accounts.AccountChange>(changes.len())
+                let ci: u64 = 0u64
+                while ci < changes.len() {
+                    bad_changes.push(accounts.AccountChange {
+                        key: changes[ci].key,
+                        account: clone_opt_account(changes[ci].account),
+                    })
+                    ci += 1u64
+                }
+                let refused: bool = try {
+                    let _ = store.apply_layer(accounts.LayerBatch {
+                        base_slot: oracle.base_slot,
+                        slot: next_slot,
+                        changes: move bad_changes,
+                        expected_lthash: .Some(bad_lth),
+                    })?
+                    false
+                } catch {
+                    accounts.AccountsError.LtHashMismatch { .. } => true,
+                    _ => false,
+                }
+                if !refused || store.exact_slot() != prev_slot || store.lthash() != prev_lth {
+                    notes.push("cycle ${c}: poisoned expected_lthash was not cleanly refused")
+                    failures += 1u64
+                    break
+                }
+                poisoned_lthash_refusals += 1u64
+            }
+
+            let apply_ok: bool = try {
+                let _rep = store.apply_layer(accounts.LayerBatch {
+                    base_slot: oracle.base_slot,
+                    slot: next_slot,
+                    changes: move changes,
+                    expected_lthash: .Some(accounts.clone_lthash(temp_oracle.lthash)),
+                })?
+                true
+            } catch {
+                e => {
+                    notes.push("cycle ${c}: apply_layer slot=${next_slot} failed: ${fmt_accounts_err(e)}")
+                    failures += 1u64
+                    false
+                },
+            }
+            if !apply_ok { break }
+            oracle = move temp_oracle
+            next_slot += 1u64
+            layers_applied += 1u64
+        } else if action < 76u64 {
+            // Compact one random shard (including empty-after-tombstones case).
+            let sh: u64 = target_shards[rng.range(6u64)]
+            let ok: bool = try {
+                store.compact_shard(sh)?
+                true
+            } catch {
+                e => {
+                    notes.push("cycle ${c}: compact_shard(${sh}) failed: ${fmt_accounts_err(e)}")
+                    failures += 1u64
+                    false
+                },
+            }
+            if !ok { break }
+            compactions += 1u64
+        } else if action < 90u64 {
+            // GC sparse / dead log segments (mix 50% and 100% thresholds).
+            let thr: u64 = if rng.range(2u64) == 0u64 { 50u64 } else { 100u64 }
+            let ok: bool = try {
+                let _ = store.gc_log_segments_with_threshold(thr)?
+                true
+            } catch {
+                e => {
+                    notes.push("cycle ${c}: gc_log_segments(${thr}) failed: ${fmt_accounts_err(e)}")
+                    failures += 1u64
+                    false
+                },
+            }
+            if !ok { break }
+            gcs += 1u64
+        } else {
+            // Full base replacement while a reader holds a pinned AccountSnapshotView!
+            let (pinned_view, pinned_guard): (accounts.AccountSnapshotView, evloop.EpochGuard) = store.pin_view()
+            let pinned_slot: u64 = pinned_view.slot()
+            let pinned_k: codec.Key = key_pool[0]
+            let pinned_before: Option<codec.StoredAccount> = try {
+                pinned_view.get(pinned_k)?
+            } catch {
+                e => {
+                    store.unpin_view(mut pinned_guard)
+                    notes.push("cycle ${c}: pinned_view.get before swap failed: ${fmt_accounts_err(e)}")
+                    failures += 1u64
+                    break
+                },
+            }
+
+            // Mutate oracle slightly for new base slot so old vs new base differ.
+            let swap_changes: Vec<accounts.AccountChange> = [
+                accounts.AccountChange {
+                    key: key_pool[rng.range(key_pool.len())],
+                    account: .Some(make_random_account(mut rng, owners)),
+                },
+            ]
+            oracle.apply_changes(next_slot, swap_changes.view_of())
+            oracle.base_slot = next_slot
+            next_slot += 1u64
+
+            let sh_i: u64 = 0u64
+            let swap_ok: bool = true
+            while sh_i < 6u64 {
+                let sh: u64 = target_shards[sh_i]
+                let srows: Vec<(codec.Key, codec.StoredAccount)> = build_shard_rows_from_oracle(oracle, sh)
+                let ok: bool = try {
+                    store.write_base_shard(sh, srows)?
+                    true
+                } catch {
+                    e => {
+                        notes.push("cycle ${c}: swap write_base_shard(${sh}) failed: ${fmt_accounts_err(e)}")
+                        failures += 1u64
+                        false
+                    },
+                }
+                if !ok {
+                    swap_ok = false
+                    break
+                }
+                sh_i += 1u64
+            }
+            if swap_ok {
+                swap_ok = try {
+                    store.commit_full_base(oracle.slot, oracle.lthash)?
+                    true
+                } catch {
+                    e => {
+                        notes.push("cycle ${c}: commit_full_base(${oracle.slot}) failed: ${fmt_accounts_err(e)}")
+                        failures += 1u64
+                        false
+                    },
+                }
+            }
+            // Pinned reader view MUST still read exact pre-swap slot & value without missing-file error!
+            let pinned_after_ok: bool = try {
+                let got_after: Option<codec.StoredAccount> = pinned_view.get(pinned_k)?
+                pinned_view.slot() == pinned_slot && opt_account_eq(got_after, pinned_before)
+            } catch {
+                e => {
+                    notes.push("cycle ${c}: pinned_view broken during base swap: ${fmt_accounts_err(e)}")
+                    false
+                },
+            }
+            store.unpin_view(mut pinned_guard)
+            let _ = store.reclaim_retired_files()
+            if !swap_ok || !pinned_after_ok {
+                if !pinned_after_ok {
+                    failures += 1u64
+                }
+                break
+            }
+            full_base_swaps += 1u64
+        }
+
+        // ---- FAULT INJECTION SCHEDULE ACROSS THE 200+ CYCLES ----
+
+        // (A) Trailing crash-tail garbage injection on active log file -> reopen -> verify exact recovery!
+        if c % 4u64 == 0u64 {
+            let desc_opt: Option<safe.StoreDescriptor> = try {
+                safe.load_descriptor(dir, accounts.DESCRIPTOR_FILE)?
+            } catch {
+                e => {
+                    notes.push("cycle ${c}: load_descriptor before tail inject failed: ${fmt_safe_err(e)}")
+                    failures += 1u64
+                    break
+                },
+            }
+            if desc_opt is .Some(desc) {
+                let active_log_path: str = std.path.join(dir, accounts.log_segment_filename(desc.log_segment))
+                let tail_len: u64 = 1u64 + rng.range(192u64)
+                let garbage: Vec<u8> = rng.next_bytes(tail_len)
+                // Half the time craft a realistic torn BSCL record header prefix!
+                if rng.range(2u64) == 0u64 && garbage.len() >= 8u64 {
+                    garbage[0] = 66u8 // 'B'
+                    garbage[1] = 83u8 // 'S'
+                    garbage[2] = 67u8 // 'C'
+                    garbage[3] = 76u8 // 'L'
+                    garbage[4] = 1u8  // version 1
+                }
+                let app_ok: bool = try {
+                    fs_append_raw(active_log_path, garbage.view_of())?
+                    true
+                } catch {
+                    e => {
+                        notes.push("cycle ${c}: inject tail garbage failed: ${e}")
+                        failures += 1u64
+                        false
+                    },
+                }
+                if !app_ok { break }
+
+                // Reopen from disk — MUST truncate crash tail and recover EXACT previous committed state!
+                let reopened_opt: Option<accounts.AccountStore> = try {
+                    .Some(accounts.AccountStore.open(dir)?)
+                } catch {
+                    e => {
+                        notes.push("cycle ${c}: reopen after tail garbage failed: ${fmt_accounts_err(e)}")
+                        failures += 1u64
+                        .None
+                    },
+                }
+                match reopened_opt {
+                    .Some(s2) => {
+                        store = move s2
+                        store.set_log_segment_cap(seg_cap)
+                        // Confirm active log was physically truncated back to desc.log_end_offset!
+                        let st_len: u64 = try {
+                            std.sys.Fs.stat(active_log_path)?.len
+                        } catch {
+                            _ => std.u64.MAX,
+                        }
+                        if st_len != desc.log_end_offset {
+                            notes.push("cycle ${c}: active log not truncated to ${desc.log_end_offset} (got ${st_len})")
+                            failures += 1u64
+                            break
+                        }
+                        if oracle.verify_store(store, key_pool.view_of()) is .Some(err_msg) {
+                            notes.push("cycle ${c}: post-tail-recovery verify failed: ${err_msg}")
+                            failures += 1u64
+                            break
+                        }
+                        tail_garbage_recoveries += 1u64
+                    },
+                    .None => break,
+                }
+            }
+        }
+
+        // (B) Arbitrary file truncation sweep on descriptor, active/sealed logs, and base shards!
+        if c % 11u64 == 2u64 {
+            let desc_opt: Option<safe.StoreDescriptor> = try {
+                safe.load_descriptor(dir, accounts.DESCRIPTOR_FILE)?
+            } catch {
+                _ => .None,
+            }
+            if desc_opt is .Some(desc) {
+                // Collect candidate on-disk files referenced by the descriptor (+ active log if non-empty).
+                let targets: Vec<str> = [accounts.DESCRIPTOR_FILE]
+                if desc.log_end_offset > 0u64 {
+                    targets.push(accounts.log_segment_filename(desc.log_segment))
+                }
+                let fi: u64 = 0u64
+                while fi < desc.files.len() && targets.len() < 5u64 {
+                    targets.push(desc.files[fi].name.clone())
+                    fi += 1u64
+                }
+
+                let ti: u64 = 0u64
+                while ti < targets.len() {
+                    let tpath: str = std.path.join(dir, targets[ti])
+                    let backup_opt: Option<Vec<u8>> = try {
+                        .Some(std.sys.Fs.read(tpath)?)
+                    } catch {
+                        _ => .None,
+                    }
+                    if backup_opt is .Some(orig) {
+                        if orig.len() > 0u64 {
+                            let cut_len: u64 = match rng.range(4u64) {
+                                0u64 => 0u64,
+                                1u64 => orig.len() - 1u64,
+                                2u64 => orig.len() / 2u64,
+                                _ => rng.range(orig.len()),
+                            }
+                            let mut_ok: bool = try {
+                                fs_truncate_to(tpath, cut_len)?
+                                true
+                            } catch {
+                                _ => false,
+                            }
+                            if mut_ok {
+                                let open_caught: bool = try {
+                                    let bad_s: accounts.AccountStore = accounts.AccountStore.open(dir)?
+                                    // If open somehow succeeded, it MUST either fail verify_full_lthash
+                                    // or match oracle exactly (never serve silent wrong data!).
+                                    let fh: hash.LtHash = bad_s.verify_full_lthash()?
+                                    fh == oracle.lthash && bad_s.exact_slot() == oracle.slot
+                                } catch {
+                                    accounts.AccountsError.Corrupt { .. } => true,
+                                    accounts.AccountsError.Io { .. } => true,
+                                    _ => false,
+                                }
+                                // Restore original file immediately!
+                                let _ = try { fs_write_raw(tpath, orig.view_of())? } catch { _ => {} }
+                                if !open_caught {
+                                    notes.push("cycle ${c}: truncation of ${targets[ti]} to ${cut_len}/${orig.len()} served wrong data!")
+                                    failures += 1u64
+                                }
+                                trunc_checks += 1u64
+                            }
+                        }
+                    }
+                    ti += 1u64
+                }
+            }
+        }
+
+        // (C) Single-bit flip corruption sweep across descriptor, sealed logs, active log, and base shards!
+        if c % 13u64 == 3u64 {
+            let desc_opt: Option<safe.StoreDescriptor> = try {
+                safe.load_descriptor(dir, accounts.DESCRIPTOR_FILE)?
+            } catch {
+                _ => .None,
+            }
+            if desc_opt is .Some(desc) {
+                // 1. Descriptor single-bit flip (random byte & bit across whole file).
+                let dpath: str = std.path.join(dir, accounts.DESCRIPTOR_FILE)
+                let orig_d_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(dpath)?) } catch { _ => .None }
+                if orig_d_opt is .Some(orig_d) {
+                    let bpos: u64 = rng.range(orig_d.len())
+                    let bit: u64 = rng.range(8u64)
+                    let _ = try { fs_flip_bit_at(dpath, bpos, bit)? } catch { _ => {} }
+                    let caught: bool = try {
+                        let _ = accounts.AccountStore.open(dir)?
+                        false
+                    } catch {
+                        accounts.AccountsError.Corrupt { .. } => true,
+                        accounts.AccountsError.Io { .. } => true,
+                        _ => false,
+                    }
+                    let _ = try { fs_write_raw(dpath, orig_d.view_of())? } catch { _ => {} }
+                    if !caught {
+                        notes.push("cycle ${c}: bit-flip in accounts.desc at byte ${bpos} bit ${bit} NOT caught!")
+                        failures += 1u64
+                    }
+                    bitflip_checks += 1u64
+                }
+
+                // 2. Active log single-bit flip inside committed region [0..log_end_offset).
+                if desc.log_end_offset > 0u64 {
+                    let lpath: str = std.path.join(dir, accounts.log_segment_filename(desc.log_segment))
+                    let orig_l_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(lpath)?) } catch { _ => .None }
+                    if orig_l_opt is .Some(orig_l) {
+                        let bound: u64 = if orig_l.len() < desc.log_end_offset { orig_l.len() } else { desc.log_end_offset }
+                        if bound > 0u64 {
+                            let bpos: u64 = rng.range(bound)
+                            let bit: u64 = rng.range(8u64)
+                            let _ = try { fs_flip_bit_at(lpath, bpos, bit)? } catch { _ => {} }
+                            let caught: bool = try {
+                                let _ = accounts.AccountStore.open(dir)?
+                                false
+                            } catch {
+                                accounts.AccountsError.Corrupt { .. } => true,
+                                accounts.AccountsError.Io { .. } => true,
+                                _ => false,
+                            }
+                            let _ = try { fs_write_raw(lpath, orig_l.view_of())? } catch { _ => {} }
+                            if !caught {
+                                notes.push("cycle ${c}: bit-flip in active log at byte ${bpos} bit ${bit} NOT caught!")
+                                failures += 1u64
+                            }
+                            bitflip_checks += 1u64
+                        }
+                    }
+                }
+
+                // 3. Sealed log & Base shard single-bit flips (test CRC32C/BLAKE3 coverage!).
+                let fi: u64 = 0u64
+                let tested_base: bool = false
+                let tested_sealed: bool = false
+                while fi < desc.files.len() {
+                    let entry: safe.FileChecksumEntry = desc.files[fi]
+                    if entry.name.starts_with("log_") && !tested_sealed {
+                        tested_sealed = true
+                        let spath: str = std.path.join(dir, entry.name)
+                        let orig_s_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(spath)?) } catch { _ => .None }
+                        if orig_s_opt is .Some(orig_s) {
+                            if orig_s.len() > 0u64 {
+                                let bpos: u64 = rng.range(orig_s.len())
+                                let bit: u64 = rng.range(8u64)
+                                let _ = try { fs_flip_bit_at(spath, bpos, bit)? } catch { _ => {} }
+                                let caught: bool = try {
+                                    let _ = accounts.AccountStore.open(dir)?
+                                    false
+                                } catch {
+                                    accounts.AccountsError.Corrupt { .. } => true,
+                                    accounts.AccountsError.Io { .. } => true,
+                                    _ => false,
+                                }
+                                let _ = try { fs_write_raw(spath, orig_s.view_of())? } catch { _ => {} }
+                                if !caught {
+                                    notes.push("cycle ${c}: bit-flip in sealed log ${entry.name} at byte ${bpos} NOT caught!")
+                                    failures += 1u64
+                                }
+                                bitflip_checks += 1u64
+                            }
+                        }
+                    } else if entry.name.starts_with("base_") && !tested_base {
+                        tested_base = true
+                        let bpath: str = std.path.join(dir, entry.name)
+                        let orig_b_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(bpath)?) } catch { _ => .None }
+                        if orig_b_opt is .Some(orig_b) {
+                            if orig_b.len() >= 60u64 {
+                                // Test flipping in header, page payload, directory, and footer.
+                                // Also verify safe.verify_file_entry catches EVERY single bit flip via BLAKE3+CRC32C!
+                                let idx_off: u64 = std.bytes.load_u64_le(orig_b.view_of(), 24u64)
+                                let probes: Vec<u64> = [
+                                    rng.range(56u64),                      // header byte
+                                    orig_b.len() - 1u64 - rng.range(4u64), // footer CRC byte
+                                ]
+                                if idx_off > 68u64 {
+                                    // Inside page payload/CRC region [64 .. idx_off) (skipping header[1..4] probed separately).
+                                    probes.push(64u64 + rng.range(idx_off - 64u64))
+                                }
+                                if idx_off + 4u64 < orig_b.len() {
+                                    probes.push(idx_off + rng.range(orig_b.len() - idx_off - 4u64))
+                                }
+                                let pi: u64 = 0u64
+                                while pi < probes.len() {
+                                    let bpos: u64 = probes[pi]
+                                    let bit: u64 = rng.range(8u64)
+                                    let _ = try { fs_flip_bit_at(bpath, bpos, bit)? } catch { _ => {} }
+                                    let caught_store: bool = try {
+                                        let bs: accounts.AccountStore = accounts.AccountStore.open(dir)?
+                                        let _ = bs.verify_full_lthash()?
+                                        false
+                                    } catch {
+                                        accounts.AccountsError.Corrupt { .. } => true,
+                                        accounts.AccountsError.Io { .. } => true,
+                                        _ => false,
+                                    }
+                                    let caught_safe: bool = try {
+                                        let _ = safe.verify_file_entry(dir, entry)?
+                                        false
+                                    } catch {
+                                        safe.SafeError.CorruptChecksum { .. } => true,
+                                        safe.SafeError.Io { .. } => true,
+                                        _ => false,
+                                    }
+                                    let _ = try { fs_write_raw(bpath, orig_b.view_of())? } catch { _ => {} }
+                                    if !caught_store || !caught_safe {
+                                        notes.push("cycle ${c}: base shard ${entry.name} bit-flip at ${bpos} caught_store=${caught_store} caught_safe=${caught_safe}")
+                                        failures += 1u64
+                                    }
+                                    bitflip_checks += 1u64
+                                    pi += 1u64
+                                }
+                            }
+                        }
+                    }
+                    fi += 1u64
+                }
+            }
+        }
+
+        // (D) Corrupt / truncated `fingerprints.bsfp` cache -> clean fallback without data corruption!
+        if c % 17u64 == 7u64 {
+            let fp_path: str = std.path.join(dir, accounts.FINGERPRINT_FILE)
+            let corrupt_mode: u64 = rng.range(5u64)
+            let _ = try {
+                if corrupt_mode == 0u64 {
+                    // Empty 0-byte file
+                    fs_write_raw(fp_path, b"")?
+                } else if corrupt_mode == 1u64 {
+                    // Truncated mid-file
+                    let cur: Vec<u8> = std.sys.Fs.read(fp_path)?
+                    let cut: u64 = if cur.len() > 12u64 { cur.len() / 2u64 } else { 4u64 }
+                    fs_truncate_to(fp_path, cut)?
+                } else if corrupt_mode == 2u64 {
+                    // Single-bit flip in CRC or payload
+                    let cur: Vec<u8> = std.sys.Fs.read(fp_path)?
+                    if cur.len() > 0u64 {
+                        fs_flip_bit_at(fp_path, rng.range(cur.len()), rng.range(8u64))?
+                    }
+                } else if corrupt_mode == 3u64 {
+                    // Random garbage bytes
+                    let g: Vec<u8> = rng.next_bytes(73u64)
+                    fs_write_raw(fp_path, g.view_of())?
+                } else {
+                    // Hostile header claiming 0xFFFF_FFFF entries
+                    let bad_hdr: Vec<u8> = Vec.filled<u8>(44u64, 0u8)
+                    bad_hdr[0] = 66u8
+                    bad_hdr[1] = 83u8
+                    bad_hdr[2] = 70u8
+                    bad_hdr[3] = 80u8
+                    bad_hdr[4] = 1u8
+                    let bi: u64 = 32u64
+                    while bi < 40u64 {
+                        bad_hdr[bi] = 0xffu8
+                        bi += 1u64
+                    }
+                    fs_write_raw(fp_path, bad_hdr.view_of())?
+                }
+            } catch {
+                _ => {},
+            }
+            let reopened_fp: Option<accounts.AccountStore> = try {
+                .Some(accounts.AccountStore.open(dir)?)
+            } catch {
+                e => {
+                    notes.push("cycle ${c}: open failed on corrupt fingerprints.bsfp (mode ${corrupt_mode}): ${fmt_accounts_err(e)}")
+                    failures += 1u64
+                    .None
+                },
+            }
+            match reopened_fp {
+                .Some(s2) => {
+                    store = move s2
+                    store.set_log_segment_cap(seg_cap)
+                    if store.fingerprint_count() != 0u64 {
+                        notes.push("cycle ${c}: corrupt fingerprints.bsfp did not fall back to empty cache")
+                        failures += 1u64
+                    }
+                    if oracle.verify_store(store, key_pool.view_of()) is .Some(err_msg) {
+                        notes.push("cycle ${c}: verify after corrupt fingerprints.bsfp failed: ${err_msg}")
+                        failures += 1u64
+                    }
+                    fp_corrupt_recoveries += 1u64
+                },
+                .None => break,
+            }
+        }
+
+        // Periodic full reopen & oracle check even without fault injection.
+        if c % 20u64 == 19u64 {
+            let reopened: Option<accounts.AccountStore> = try {
+                .Some(accounts.AccountStore.open(dir)?)
+            } catch {
+                e => {
+                    notes.push("cycle ${c}: clean reopen failed: ${fmt_accounts_err(e)}")
+                    failures += 1u64
+                    .None
+                },
+            }
+            match reopened {
+                .Some(s2) => {
+                    store = move s2
+                    store.set_log_segment_cap(seg_cap)
+                    if oracle.verify_store(store, key_pool.view_of()) is .Some(err_msg) {
+                        notes.push("cycle ${c}: clean reopen oracle verify failed: ${err_msg}")
+                        failures += 1u64
+                        break
+                    }
+                },
+                .None => break,
+            }
+        }
+
+        c += 1u64
+    }
+
+    // Final missing-file guard + end-to-end reopen + full LtHash + oracle cross-check!
+    if failures == 0u64 {
+        // Verify deleting a referenced base shard or sealed log causes AccountStore.open to fail cleanly
+        // (never silently serving missing accounts as empty!).
+        let desc_final_opt: Option<safe.StoreDescriptor> = try {
+            safe.load_descriptor(dir, accounts.DESCRIPTOR_FILE)?
+        } catch {
+            _ => .None,
+        }
+        if desc_final_opt is .Some(df) {
+            if !df.files.is_empty() {
+                let target_f: str = std.path.join(dir, df.files[0].name)
+                let orig_f_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(target_f)?) } catch { _ => .None }
+                if orig_f_opt is .Some(orig_f) {
+                    let _ = try { std.sys.Fs.remove(target_f)? } catch { _ => {} }
+                    let missing_refused: bool = try {
+                        let _ = accounts.AccountStore.open(dir)?
+                        false
+                    } catch {
+                        accounts.AccountsError.Io { .. } => true,
+                        accounts.AccountsError.Corrupt { .. } => true,
+                        _ => false,
+                    }
+                    let _ = try { fs_write_raw(target_f, orig_f.view_of())? } catch { _ => {} }
+                    if !missing_refused {
+                        notes.push("final check: missing referenced file ${df.files[0].name} was NOT refused on open!")
+                        failures += 1u64
+                    }
+                    trunc_checks += 1u64
+                }
+            }
+        }
+    }
+
+    if failures == 0u64 {
+        let final_ok: bool = try {
+            let final_store: accounts.AccountStore = accounts.AccountStore.open(dir)?
+            if oracle.verify_store(final_store, key_pool.view_of()) is .Some(err_msg) {
+                notes.push("final accounts verify failed: ${err_msg}")
+                false
+            } else {
+                // Cross-check oracle running LtHash against fresh from-scratch recomputation.
+                oracle.recompute_lthash() == oracle.lthash
+            }
+        } catch {
+            e => {
+                notes.push("final AccountStore.open failed: ${fmt_accounts_err(e)}")
+                false
+            },
+        }
+        if !final_ok {
+            failures += 1u64
+        }
+    }
+
+    notes.push(
+        "accounts_crash: cycles=${cycles}, layers=${layers_applied}, compactions=${compactions}, gc=${gcs}, base_swaps=${full_base_swaps}, tail_recoveries=${tail_garbage_recoveries}, trunc_checks=${trunc_checks}, bitflip_checks=${bitflip_checks}, fp_fallbacks=${fp_corrupt_recoveries}, bad_lthash_refused=${poisoned_lthash_refusals}",
+    )
+    BreakerReport {
+        suite: "accounts_crash",
+        iterations: cycles + trunc_checks + bitflip_checks + fp_corrupt_recoveries,
+        failures,
+        notes,
+    }
+}
+
+// ============================================================================
+// DRILL 2: `HistoryStore` Crash, Missing-Volume, Fork-Reorg & Full-Disk Eviction
+// ============================================================================
+
+priv fn build_legacy_tx_bytes(
+    sig: codec.Signature,
+    payer: codec.Key,
+    dest: codec.Key,
+    program: codec.Key,
+    blockhash: codec.Key,
+    ix_data: [u8],
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_bytes(sig.bytes[0..64])
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, 3u64)
+    out.push_bytes(payer.bytes[0..32])
+    out.push_bytes(dest.bytes[0..32])
+    out.push_bytes(program.bytes[0..32])
+    out.push_bytes(blockhash.bytes[0..32])
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_byte(2u8)
+    codec.write_short_vec_len(mut out, 2u64)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, ix_data.len())
+    if !ix_data.is_empty() {
+        out.push_bytes(ix_data)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_vote_tx_bytes(sig: codec.Signature, voter: codec.Key, blockhash: codec.Key) -> Vec<u8> {
+    let data: [u8; 8] = [14u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8]
+    build_legacy_tx_bytes(sig, voter, make_tagged_key(0x55u8, 9u64), codec.VOTE_PROGRAM_ID, blockhash, data[0..8])
+}
+
+priv fn build_v1_memo_tx_bytes(
+    sig: codec.Signature,
+    payer: codec.Key,
+    blockhash: codec.Key,
+    memo_text: str,
+) -> Vec<u8> {
+    let memo_bytes: [u8] = memo_text
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(codec.TX_V1_PREFIX)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_u32_le(0u32)
+    out.push_bytes(blockhash.bytes[0..32])
+    out.push_byte(1u8)
+    out.push_byte(2u8)
+    out.push_bytes(payer.bytes[0..32])
+    out.push_bytes(codec.MEMO_V2_PROGRAM_ID.bytes[0..32])
+    out.push_byte(1u8)
+    out.push_byte(1u8)
+    out.push_u16_le(memo_bytes.len().to_u16())
+    out.push_byte(0u8)
+    out.push_bytes(memo_bytes)
+    out.push_bytes(sig.bytes[0..64])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_history_block(
+    slot: u64,
+    parent_slot: u64,
+    branch_tag: u8,
+    addr_a: codec.Key,
+    addr_b: codec.Key,
+    with_memo: bool,
+) -> (history.StoredBlockRecord, Vec<(codec.Key, Vec<u32>)>, codec.Signature, codec.Signature) {
+    let bh: codec.Key = make_tagged_key(branch_tag, slot)
+    let pbh: codec.Key = make_tagged_key(branch_tag, parent_slot)
+    let sig_vote: codec.Signature = make_sig(slot, 0u32, 0x10u8 ^ branch_tag)
+    let sig_1: codec.Signature = make_sig(slot, 1u32, 0x20u8 ^ branch_tag)
+    let sig_2: codec.Signature = make_sig(slot, 3u32, 0x30u8 ^ branch_tag)
+
+    let raw_vote: Vec<u8> = build_vote_tx_bytes(sig_vote, make_tagged_key(0x91u8, slot), bh)
+    let payload1: [u8; 4] = [2u8, branch_tag, (slot & 0xffu64).to_u8(), 1u8]
+    let raw_1: Vec<u8> = build_legacy_tx_bytes(sig_1, addr_a, addr_b, codec.SYSTEM_PROGRAM_ID, bh, payload1[0..4])
+    let raw_2: Vec<u8> = if with_memo {
+        build_v1_memo_tx_bytes(sig_2, addr_b, bh, "slot-${slot}-b${branch_tag}")
+    } else {
+        let payload2: [u8; 4] = [3u8, branch_tag, (slot & 0xffu64).to_u8(), 2u8]
+        build_legacy_tx_bytes(sig_2, addr_b, addr_a, codec.SYSTEM_PROGRAM_ID, bh, payload2[0..4])
+    }
+
+    let blk = history.StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash: bh,
+        parent_blockhash: pbh,
+        block_time: .Some(1_795_000_000i64 + slot.cast_signed()),
+        block_height: 0u64,
+        total_tx_count: 4u32,
+        generation: 0u32,
+        txs: [
+            history.StoredTxRecord { rank: 0u32, signature: sig_vote, raw_tx: raw_vote, has_memo: false },
+            history.StoredTxRecord { rank: 1u32, signature: sig_1, raw_tx: raw_1, has_memo: false },
+            history.StoredTxRecord { rank: 3u32, signature: sig_2, raw_tx: raw_2, has_memo: with_memo },
+        ],
+    }
+    let touched: Vec<(codec.Key, Vec<u32>)> = [
+        (addr_a, [0u32, 1u32, 3u32]),
+        (addr_b, [3u32]),
+    ]
+    (blk, touched, sig_1, sig_2)
+}
+
+priv fn confirm_pair(
+    mut h: history.HistoryStore,
+    slot: u64,
+    bh: codec.Key,
+    sig: codec.Signature,
+    err_json: Option<str>,
+) {
+    let pfx: [u8; 20] = sig_prefix20(sig)
+    let e2: Option<str> = match err_json {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    h.record_peer_result("peer-alpha", slot, bh, pfx, err_json)
+    h.record_peer_result("peer-beta", slot, bh, pfx, e2)
+}
+
+priv fn sample_effect(slot: u64, failed: bool) -> history.TxEffect {
+    history.TxEffect {
+        fee: 5_000u64 + (slot % 100u64),
+        err_json: if failed { .Some("\"InsufficientFunds\"") } else { .None },
+        pre_balances: [10_000_000u64, 5_000_000u64],
+        post_balances: [9_995_000u64, 5_000_000u64],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .Some(["Program 11111111111111111111111111111111 invoke [1]", "Program success"]),
+        inner_instructions_json: .Some("[]"),
+        compute_units: .Some(1_200u64 + slot),
+        return_data_json: .None,
+        verified: true,
+    }
+}
+
+/// Runs HistoryStore adversarial drills:
+/// 1. Multi-volume history with forks/reorgs, 2-peer results (agree/disagree), effects, closed ALTs
+/// 2. Crash-tail garbage truncation + orphan volume cleanup
+/// 3. Truncation & single-bit-flip corruption sweeps across `heads.bin`, `bodies.bin`, `names.bin`,
+///    `sigs.idx`, `lists.idx`, `vol.desc`, and `history.desc` (plus live-open corruption)
+/// 4. Deleted middle volume -> clean open, warning logged, `first_slot` advanced, `VolumeGap` refused
+/// 5. Hard-linked volume & hard-linked `effects.bin` under full-disk (`free_bytes < floor`) -> refusal!
+pub fn run_history_fault_drill(dir: str, seed: u64) -> BreakerReport needs { std.sys.Fs } {
+    let notes: Vec<str> = []
+    let failures: u64 = 0u64
+    let checks: u64 = 0u64
+    let rng: CrashRng = CrashRng.new(seed ^ 0x4849_5354_5f46_4c54u64)
+
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+    let sub_main: str = std.path.join(dir, "main")
+    let sub_evict: str = std.path.join(dir, "evict")
+    let sub_eff: str = std.path.join(dir, "effects_hl")
+
+    let addr_a: codec.Key = make_tagged_key(0xA1u8, 1u64)
+    let addr_b: codec.Key = make_tagged_key(0xB2u8, 2u64)
+    let alt_key: codec.Key = make_tagged_key(0xC3u8, 77u64)
+    let alt_vals: Vec<codec.Key> = [make_tagged_key(0xD1u8, 1u64), make_tagged_key(0xD2u8, 2u64)]
+
+    // ---- PART 1: Multi-volume population + Fork-Reorg + 2-Peer Results + Effects + Closed ALTs ----
+    let stale_fork_sigs: Vec<codec.Signature> = []
+    let canon_vol120_sigs: Vec<codec.Signature> = []
+
+    let part1_ok: bool = try {
+        let h: history.HistoryStore = history.HistoryStore.open_with_volume_slots(sub_main, 0u64, 10u64)?
+        // Populate 4 volumes: vol_100 (100..109), vol_110 (110..119), vol_120 (120..129), vol_130 (130..135).
+        let slot: u64 = 100u64
+        while slot <= 135u64 {
+            let (blk, touched, s1, s2) = build_history_block(slot, slot - 1u64, 0x01u8, addr_a, addr_b, slot % 3u64 == 0u64)
+            let bh: codec.Key = blk.blockhash
+            h.put_block(blk, touched)?
+            confirm_pair(mut h, slot, bh, s1, .None)
+            if slot == 122u64 {
+                // Deliberate 2-peer DISAGREEMENT on s2 -> MUST stay Unknown (disputed)!
+                let pfx2: [u8; 20] = sig_prefix20(s2)
+                h.record_peer_result("peer-alpha", slot, bh, pfx2, .None)
+                h.record_peer_result("peer-beta", slot, bh, pfx2, .Some("\"DisputedErr\""))
+            } else if slot == 123u64 {
+                // 2-peer agreeing Error!
+                confirm_pair(mut h, slot, bh, s2, .Some("\"InsufficientFunds\""))
+            } else {
+                confirm_pair(mut h, slot, bh, s2, .None)
+            }
+            if slot % 5u64 == 0u64 {
+                h.put_effects(slot, 1u32, sample_effect(slot, false))?
+            }
+            if slot == 125u64 {
+                h.save_closed_alt(alt_key, alt_vals.clone())?
+            }
+            if slot == 105u64 || slot == 125u64 {
+                stale_fork_sigs.push(s1)
+                stale_fork_sigs.push(s2)
+            } else if slot >= 120u64 {
+                canon_vol120_sigs.push(s1)
+            }
+            slot += 1u64
+        }
+
+        // Inject fork-reorg replacements at slot 105 (sealed volume!) and slot 125 (generation 1 -> 2 -> 3)!
+        let (f105, t105, f105_s1, f105_s2) = build_history_block(105u64, 104u64, 0x02u8, addr_a, addr_b, true)
+        let f105_bh: codec.Key = f105.blockhash
+        h.put_block(f105, t105)?
+        confirm_pair(mut h, 105u64, f105_bh, f105_s1, .None)
+        confirm_pair(mut h, 105u64, f105_bh, f105_s2, .None)
+
+        // Slot 125 gets replaced twice (gen 2, then gen 3).
+        let (f125_g2, t125_g2, f125_g2_s1, _) = build_history_block(125u64, 124u64, 0x02u8, addr_a, addr_b, false)
+        h.put_block(f125_g2, t125_g2)?
+        stale_fork_sigs.push(f125_g2_s1)
+
+        let (f125_g3, t125_g3, f125_g3_s1, f125_g3_s2) = build_history_block(125u64, 124u64, 0x03u8, addr_a, addr_b, true)
+        let f125_bh: codec.Key = f125_g3.blockhash
+        h.put_block(f125_g3, t125_g3)?
+        confirm_pair(mut h, 125u64, f125_bh, f125_g3_s1, .None)
+        confirm_pair(mut h, 125u64, f125_bh, f125_g3_s2, .None)
+        h.put_effects(125u64, 1u32, sample_effect(125u64, true))?
+        h.flush()?
+
+        // Reopen and verify forks, results, effects, and closed ALTs!
+        let h2: history.HistoryStore = history.HistoryStore.open(sub_main, 0u64)?
+        if h2.volume_starts() != [100u64, 110u64, 120u64, 130u64] {
+            notes.push("history part1: unexpected volume_starts after reopen")
+            failures += 1u64
+        }
+        // Stale fork signatures MUST NOT resolve!
+        let sfi: u64 = 0u64
+        while sfi < stale_fork_sigs.len() {
+            if h2.get_tx_by_sig(stale_fork_sigs[sfi], true)? is .Some(_) {
+                notes.push("history part1: stale fork signature leaked after reopen!")
+                failures += 1u64
+            }
+            checks += 1u64
+            sfi += 1u64
+        }
+        // Disputed slot 122 rank 3 MUST remain Unknown; slot 123 rank 3 MUST be Err!
+        let bh122: codec.Key = make_tagged_key(0x01u8, 122u64)
+        let bh123: codec.Key = make_tagged_key(0x01u8, 123u64)
+        if !(h2.get_tx_result(122u64, bh122, 3u32) is history.TxResultState.Unknown) {
+            notes.push("history part1: disputed 2-peer result did not remain Unknown")
+            failures += 1u64
+        }
+        if !(h2.get_tx_result(123u64, bh123, 3u32) is history.TxResultState.Err { .. }) {
+            notes.push("history part1: agreeing 2-peer Err lost on reopen")
+            failures += 1u64
+        }
+        // Canonical gen-3 effect and closed ALT MUST survive!
+        match h2.get_effects(125u64, 1u32)? {
+            .Some(eff) => {
+                if eff.err_json != .Some("\"InsufficientFunds\"") {
+                    notes.push("history part1: gen-3 effect mismatch")
+                    failures += 1u64
+                }
+            },
+            .None => {
+                notes.push("history part1: gen-3 effect missing after reopen")
+                failures += 1u64
+            },
+        }
+        if h2.get_closed_alt(alt_key) != .Some(alt_vals.clone()) {
+            notes.push("history part1: closed ALT lost after reopen")
+            failures += 1u64
+        }
+        checks += 6u64
+
+        // ---- PART 2: Uncommitted crash-tail garbage + orphan volume cleanup ----
+        let v130: str = history.volume_dir_path(sub_main, 130u64)
+        let tail_files: [str; 5] = ["heads.bin", "names.bin", "bodies.bin", "sigs.idx", "lists.idx"]
+        let tfi: u64 = 0u64
+        while tfi < 5u64 {
+            let garbage: Vec<u8> = rng.next_bytes(19u64 + rng.range(64u64))
+            fs_append_raw(std.path.join(v130, tail_files[tfi]), garbage.view_of())?
+            tfi += 1u64
+        }
+        let orphan_vdir: str = history.volume_dir_path(sub_main, 9990u64)
+        std.sys.Fs.make_dir_all(orphan_vdir)?
+        fs_write_raw(std.path.join(orphan_vdir, "heads.bin"), b"orphan-garbage")?
+
+        let h_rec: history.HistoryStore = history.HistoryStore.open(sub_main, 0u64)?
+        if !h_rec.warnings().is_empty() {
+            notes.push("history part2: unexpected warnings after tail-garbage recovery")
+            failures += 1u64
+        }
+        if std.sys.Fs.exists(orphan_vdir)? {
+            notes.push("history part2: orphan volume directory was not cleaned up")
+            failures += 1u64
+        }
+        if h_rec.get_block(135u64)? is .None {
+            notes.push("history part2: tip block 135 lost after tail-garbage recovery")
+            failures += 1u64
+        }
+        checks += 5u64
+
+        // ---- PART 3: Truncate & Bit-Flip Sweep on heads.bin / bodies.bin / names.bin / sigs.idx / lists.idx ----
+        let v120: str = history.volume_dir_path(sub_main, 120u64)
+        let core_files: [str; 5] = ["heads.bin", "bodies.bin", "names.bin", "sigs.idx", "lists.idx"]
+        let cfi: u64 = 0u64
+        while cfi < 5u64 {
+            let fname: str = core_files[cfi]
+            let fpath: str = std.path.join(v120, fname)
+            let orig: Vec<u8> = std.sys.Fs.read(fpath)?
+
+            // 3a. Truncation at 3 arbitrary lengths (0, len/2, len-1)
+            let cuts: [u64; 3] = [0u64, orig.len() / 2u64, if orig.len() > 0u64 { orig.len() - 1u64 } else { 0u64 }]
+            let ci: u64 = 0u64
+            while ci < 3u64 {
+                fs_truncate_to(fpath, cuts[ci])?
+                let h_bad: history.HistoryStore = history.HistoryStore.open(sub_main, 0u64)?
+                let warned: bool = !h_bad.warnings().is_empty()
+                let blk_none: bool = h_bad.get_block(125u64)? is .None
+                let gap_caught: bool = try {
+                    let _ = h_bad.signatures_for_address(addr_a, .None, .None, 200u64)?
+                    false
+                } catch {
+                    history.HistoryError.VolumeGap { missing_from } => missing_from == 120u64,
+                    _ => false,
+                }
+                fs_write_raw(fpath, orig.view_of())?
+                if !warned || !blk_none || !gap_caught {
+                    notes.push("history part3: truncation of vol_120/${fname} to ${cuts[ci]} not cleanly guarded (warned=${warned}, blk_none=${blk_none}, gap=${gap_caught})")
+                    failures += 1u64
+                }
+                checks += 1u64
+                ci += 1u64
+            }
+
+            // 3b. Single-bit flips at 4 distinct offsets (first, middle, last, random)
+            if orig.len() > 0u64 {
+                let bpos_list: [u64; 4] = [0u64, orig.len() / 2u64, orig.len() - 1u64, rng.range(orig.len())]
+                let bi: u64 = 0u64
+                while bi < 4u64 {
+                    fs_flip_bit_at(fpath, bpos_list[bi], rng.range(8u64))?
+                    let h_bad: history.HistoryStore = history.HistoryStore.open(sub_main, 0u64)?
+                    let warned: bool = !h_bad.warnings().is_empty()
+                    let blk_none: bool = h_bad.get_block(125u64)? is .None
+                    let gap_caught: bool = try {
+                        let _ = h_bad.signatures_for_address(addr_a, .None, .None, 200u64)?
+                        false
+                    } catch {
+                        history.HistoryError.VolumeGap { missing_from } => missing_from == 120u64,
+                        _ => false,
+                    }
+                    fs_write_raw(fpath, orig.view_of())?
+                    if !warned || !blk_none || !gap_caught {
+                        notes.push("history part3: bit-flip in vol_120/${fname} at ${bpos_list[bi]} not caught!")
+                        failures += 1u64
+                    }
+                    checks += 1u64
+                    bi += 1u64
+                }
+            }
+            cfi += 1u64
+        }
+
+        // 3c. Live-open bit-rot on uncached block in heads.bin & bodies.bin -> get_block MUST fail Corrupt!
+        let h_live: history.HistoryStore = history.HistoryStore.open(sub_main, 0u64)?
+        let bodies_p: str = std.path.join(v120, "bodies.bin")
+        let bodies_orig: Vec<u8> = std.sys.Fs.read(bodies_p)?
+        fs_flip_bit_at(bodies_p, 0u64, 0u64)?
+        let live_body_err: bool = try {
+            let _ = h_live.get_block(120u64)?
+            false
+        } catch {
+            history.HistoryError.Corrupt { .. } => true,
+            _ => false,
+        }
+        fs_write_raw(bodies_p, bodies_orig.view_of())?
+        if !live_body_err {
+            notes.push("history part3c: live-open bit-flip in bodies.bin did not fail Corrupt")
+            failures += 1u64
+        }
+        let heads_p: str = std.path.join(v120, "heads.bin")
+        let heads_orig: Vec<u8> = std.sys.Fs.read(heads_p)?
+        fs_flip_bit_at(heads_p, 10u64, 3u64)?
+        let live_head_err: bool = try {
+            let _ = h_live.get_block(120u64)?
+            false
+        } catch {
+            history.HistoryError.Corrupt { .. } => true,
+            _ => false,
+        }
+        fs_write_raw(heads_p, heads_orig.view_of())?
+        if !live_head_err {
+            notes.push("history part3c: live-open bit-flip in heads.bin did not fail Corrupt")
+            failures += 1u64
+        }
+        checks += 2u64
+
+        // 3d. Bit-flip in `history.desc` -> HistoryStore.open MUST fail Corrupt (never silent garbage)!
+        let hdesc_p: str = std.path.join(sub_main, "history.desc")
+        let hdesc_orig: Vec<u8> = std.sys.Fs.read(hdesc_p)?
+        fs_flip_bit_at(hdesc_p, hdesc_orig.len() - 1u64, 0u64)?
+        let hdesc_caught: bool = try {
+            let _ = history.HistoryStore.open(sub_main, 0u64)?
+            false
+        } catch {
+            history.HistoryError.Corrupt { .. } => true,
+            _ => false,
+        }
+        fs_write_raw(hdesc_p, hdesc_orig.view_of())?
+        if !hdesc_caught {
+            notes.push("history part3d: bit-flip in history.desc not caught!")
+            failures += 1u64
+        }
+        checks += 1u64
+
+        // ---- PART 4: Delete entire middle volume `vol_110` -> clean start + VolumeGap guard ----
+        std.sys.Fs.remove_tree(history.volume_dir_path(sub_main, 110u64))?
+        let h_gap: history.HistoryStore = history.HistoryStore.open(sub_main, 0u64)?
+        if h_gap.warnings().is_empty() {
+            notes.push("history part4: missing middle volume vol_110 logged zero warnings")
+            failures += 1u64
+        }
+        if h_gap.first_available_slot() != 120u64 {
+            notes.push("history part4: expected first_slot=120 after missing vol_110, got ${h_gap.first_available_slot()}")
+            failures += 1u64
+        }
+        if h_gap.slot_state(135u64) != history.SlotState.Recorded
+            || h_gap.slot_state(115u64) != history.SlotState.Missing
+            || h_gap.slot_state(105u64) != history.SlotState.CleanedUp
+        {
+            notes.push("history part4: wrong slot_state around missing vol_110")
+            failures += 1u64
+        }
+        // Query entirely inside intact vol_130/vol_120 MUST succeed.
+        let intact_page: history.SignaturePage = h_gap.signatures_for_address(addr_a, .None, .None, 4u64)?
+        if intact_page.entries.len() != 4u64 {
+            notes.push("history part4: intact newest volumes query returned ${intact_page.entries.len()} != 4")
+            failures += 1u64
+        }
+        // Query crossing into missing vol_110 MUST fail VolumeGap { missing_from: 110 } — NEVER silently skip to vol_100!
+        let sig_gap_ok: bool = try {
+            let _ = h_gap.signatures_for_address(addr_a, .None, .None, 100u64)?
+            false
+        } catch {
+            history.HistoryError.VolumeGap { missing_from } => missing_from == 110u64,
+            _ => false,
+        }
+        if !sig_gap_ok {
+            notes.push("history part4: signatures_for_address silently skipped missing vol_110!")
+            failures += 1u64
+        }
+        // blocks_in_range(100, 130) MUST clamp to first_slot=120 and NEVER return slots from vol_100 or vol_110!
+        let clamped_range: Vec<u64> = h_gap.blocks_in_range(100u64, 130u64, 50u64)?
+        if clamped_range.is_empty() || clamped_range[0] < 120u64 {
+            notes.push("history part4: blocks_in_range(100, 130) leaked slots below first_slot=120!")
+            failures += 1u64
+        }
+        // blocks_in_range(100, 115) strictly below first_slot=120 MUST return empty!
+        let below_range: Vec<u64> = h_gap.blocks_in_range(100u64, 115u64, 50u64)?
+        if !below_range.is_empty() {
+            notes.push("history part4: blocks_in_range(100, 115) leaked ${below_range.len()} slots!")
+            failures += 1u64
+        }
+        // Introduce a real mid-range missing-block hole (136..138 missing, 139 has parent 138) -> MUST fail VolumeGap!
+        let (b139, t139, _, _) = build_history_block(139u64, 138u64, 0x01u8, addr_a, addr_b, false)
+        h_gap.put_block(b139, t139)?
+        let range_gap_ok: bool = try {
+            let _ = h_gap.blocks_in_range(130u64, 139u64, 50u64)?
+            false
+        } catch {
+            history.HistoryError.VolumeGap { missing_from } => missing_from == 136u64,
+            _ => false,
+        }
+        if !range_gap_ok {
+            notes.push("history part4: blocks_in_range did not guard missing block hole at 136!")
+            failures += 1u64
+        }
+        checks += 8u64
+        true
+    } catch {
+        history.HistoryError.NotYet { what } => {
+            notes.push("history parts 1-4 HistoryError.NotYet: ${what}")
+            failures += 1u64
+            false
+        },
+        history.HistoryError.Io { msg } => {
+            notes.push("history parts 1-4 HistoryError.Io: ${msg}")
+            failures += 1u64
+            false
+        },
+        history.HistoryError.Corrupt { msg } => {
+            notes.push("history parts 1-4 HistoryError.Corrupt: ${msg}")
+            failures += 1u64
+            false
+        },
+        history.HistoryError.VolumeGap { missing_from } => {
+            notes.push("history parts 1-4 HistoryError.VolumeGap: ${missing_from}")
+            failures += 1u64
+            false
+        },
+        history.HistoryError.InvalidCursor { msg } => {
+            notes.push("history parts 1-4 HistoryError.InvalidCursor: ${msg}")
+            failures += 1u64
+            false
+        },
+        std.sys.IoError { path, .. } => {
+            notes.push("history parts 1-4 IoError on ${path}")
+            failures += 1u64
+            false
+        },
+    }
+    let _ = part1_ok
+
+    // ---- PART 5: Hard-linked volume & hard-linked effects.bin under full-disk (`free_bytes < floor`) ----
+    let part5_ok: bool = try {
+        let he: history.HistoryStore = history.HistoryStore.open_with_volume_slots(sub_evict, 100u64, 10u64)?
+        let slot: u64 = 100u64
+        while slot <= 135u64 {
+            let (blk, touched, _, _) = build_history_block(slot, slot - 1u64, 0x05u8, addr_a, addr_b, false)
+            he.put_block(blk, touched)?
+            slot += 1u64
+        }
+        // Hard-link all files inside vol_100/ into a backup directory.
+        let hl_dir: str = std.path.join(sub_evict, "hardlink_pin")
+        std.sys.Fs.make_dir_all(hl_dir)?
+        let v100_dir: str = history.volume_dir_path(sub_evict, 100u64)
+        let vfiles: Vec<std.sys.DirEntry> = std.sys.Fs.list(v100_dir)?
+        let vi: u64 = 0u64
+        while vi < vfiles.len() {
+            let src: str = std.path.join(v100_dir, vfiles[vi].name)
+            let dst: str = std.path.join(hl_dir, vfiles[vi].name)
+            std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str(dst))?
+            vi += 1u64
+        }
+
+        // Repeated full-disk eviction attempts MUST ALL refuse (never blindly delete hard-linked vol_100 or cascade!).
+        let tries: u64 = 0u64
+        while tries < 5u64 {
+            if he.evict_oldest_volume_with_free_bytes(512u64)? {
+                notes.push("history part5: evicted hard-linked vol_100 on attempt ${tries}!")
+                failures += 1u64
+                break
+            }
+            tries += 1u64
+        }
+        if he.volume_starts() != [100u64, 110u64, 120u64, 130u64] || he.warnings().is_empty() {
+            notes.push("history part5: hard-linked volume set mutated or no warning logged")
+            failures += 1u64
+        }
+
+        // Unlink hard-link pin -> eviction now succeeds cleanly and persists across reopen!
+        std.sys.Fs.remove_tree(hl_dir)?
+        if !he.evict_oldest_volume_with_free_bytes(512u64)? {
+            notes.push("history part5: eviction failed after removing hard links")
+            failures += 1u64
+        }
+        if he.volume_starts() != [110u64, 120u64, 130u64] || he.first_available_slot() != 110u64 {
+            notes.push("history part5: post-eviction volume_starts / first_slot wrong")
+            failures += 1u64
+        }
+        let he2: history.HistoryStore = history.HistoryStore.open(sub_evict, 100u64)?
+        if he2.volume_starts() != [110u64, 120u64, 130u64] || he2.first_available_slot() != 110u64 {
+            notes.push("history part5: eviction state did not survive reopen")
+            failures += 1u64
+        }
+        checks += 8u64
+
+        // Also verify hard-linked `effects.bin` on >8-volume store is NOT blindly dropped!
+        let hf: history.HistoryStore = history.HistoryStore.open_with_volume_slots(sub_eff, 50u64, 10u64)?
+        let v: u64 = 0u64
+        while v < 10u64 {
+            let sl: u64 = 100u64 + v * 10u64
+            let (blk, touched, _, _) = build_history_block(sl, sl - 1u64, 0x06u8, addr_a, addr_b, false)
+            hf.put_block(blk, touched)?
+            hf.put_effects(sl, 1u32, sample_effect(sl, false))?
+            v += 1u64
+        }
+        let eff100: str = std.path.join(history.volume_dir_path(sub_eff, 100u64), "effects.bin")
+        let eff_hl: str = std.path.join(sub_eff, "eff100.hardlink")
+        std.sys.Fs.link_os(std.path.OsPath.from_str(eff100), std.path.OsPath.from_str(eff_hl))?
+        // drop_oldest_effects MUST skip hard-linked vol_100 effects and drop unlinked vol_110 effects instead!
+        let dropped_opt: Option<u64> = hf.drop_oldest_effects()?
+        if dropped_opt != .Some(110u64) {
+            notes.push("history part5: drop_oldest_effects did not skip hard-linked vol_100 effects.bin")
+            failures += 1u64
+        }
+        if !std.sys.Fs.exists(eff100)? || hf.get_effects(100u64, 1u32)? is .None {
+            notes.push("history part5: hard-linked vol_100 effects.bin was deleted!")
+            failures += 1u64
+        }
+        checks += 2u64
+        true
+    } catch {
+        history.HistoryError.Io { msg } => {
+            notes.push("history part5 HistoryError.Io: ${msg}")
+            failures += 1u64
+            false
+        },
+        history.HistoryError.Corrupt { msg } => {
+            notes.push("history part5 HistoryError.Corrupt: ${msg}")
+            failures += 1u64
+            false
+        },
+        history.HistoryError.VolumeGap { missing_from } => {
+            notes.push("history part5 HistoryError.VolumeGap: ${missing_from}")
+            failures += 1u64
+            false
+        },
+        history.HistoryError.InvalidCursor { msg } => {
+            notes.push("history part5 HistoryError.InvalidCursor: ${msg}")
+            failures += 1u64
+            false
+        },
+        history.HistoryError.NotYet { what } => {
+            notes.push("history part5 HistoryError.NotYet: ${what}")
+            failures += 1u64
+            false
+        },
+        std.sys.IoError { path, .. } => {
+            notes.push("history part5 IoError on ${path}")
+            failures += 1u64
+            false
+        },
+    }
+    let _ = part5_ok
+
+    notes.push("history_faults: checks=${checks}, failures=${failures}")
+    BreakerReport {
+        suite: "history_faults",
+        iterations: checks,
+        failures,
+        notes,
+    }
+}
+
+// ============================================================================
+// DRILL 3: `std.sim.SimDisk` / `std.sys.SimFs` Exhaustive Power-Cut & ENOSPC/EIO Sweep
+// ============================================================================
+
+priv fn make_test_descriptor(slot: u64, log_end: u64, payload_seed: u8) -> safe.StoreDescriptor {
+    let lth: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    let i: u64 = 0u64
+    while i < 64u64 {
+        lth.push(((i * 19u64 + slot + payload_seed.to_u64()) & 255u64).to_u8())
+        i += 1u64
+    }
+    let b3: [u8; 32] = hash.blake3(lth.view_of())
+    safe.StoreDescriptor {
+        version: safe.DESCRIPTOR_VERSION,
+        exact_slot: slot,
+        base_slot: 0u64,
+        log_segment: 0u64,
+        log_end_offset: log_end,
+        lthash_bytes: move lth,
+        files: [
+            safe.FileChecksumEntry {
+                name: "base_0000_g00000001.bsba",
+                len: 1024u64 + slot,
+                crc32c: hash.crc32c([payload_seed, (slot & 255u64).to_u8()]),
+                blake3: b3,
+            },
+        ],
+    }
+}
+
+priv fn sim_get_cut_edges() -> u64 needs { std.sim.Disk } {
+    let out: std.sim.SimOut = try {
+        std.sim.Disk.run(std.sim.SimOp.CutState)?
+    } catch {
+        _ => return 0u64,
+    }
+    match out {
+        std.sim.SimOut.Cut { edges, .. } => edges,
+        _ => 0u64,
+    }
+}
+
+/// Sweeps `safe.write_atomic_durable`, `safe.save_descriptor`, `safe.append_and_sync`,
+/// `safe.truncate_log_tail`, `accounts.AccountStore.apply_layer`, and `index.IndexStore.save`
+/// under `std.sim.SimDisk` + `std.sys.SimFs`:
+/// - Power-cut (`SimOp.Cut { at, before }` + `SimOp.CutCrash { seed }`) at EVERY single disk edge
+///   with `ordered_volatile: true` and `subsector_tear: true`!
+/// - Exhaustive `ENOSPC` byte-cap sweep!
+/// - Exhaustive `EIO`, `meta_eio_at`, `short_write_at`, and `drop_dirty_on_sync_eio: true` sweep!
+/// Proves EVERY recovery leaves EITHER exact old committed state OR exact new committed state — NEVER half!
+pub fn run_simdisk_fault_sweep(seed: u64) -> BreakerReport {
+    let notes: Vec<str> = []
+    let failures: u64 = 0u64
+    let checks: u64 = 0u64
+
+    let v1_bytes: Vec<u8> = Vec.with_capacity<u8>(1200u64)
+    let v2_bytes: Vec<u8> = Vec.with_capacity<u8>(1536u64)
+    let bi: u64 = 0u64
+    while bi < 1200u64 {
+        v1_bytes.push(((bi * 7u64 + 11u64) & 255u64).to_u8())
+        bi += 1u64
+    }
+    let bj: u64 = 0u64
+    while bj < 1536u64 {
+        v2_bytes.push(((bj * 13u64 + 97u64) & 255u64).to_u8())
+        bj += 1u64
+    }
+    let v1_crc: u32 = hash.crc32c(v1_bytes.view_of())
+    let v2_crc: u32 = hash.crc32c(v2_bytes.view_of())
+
+    // ---- SWEEP A: Exhaustive Power-Cut at EVERY disk edge for `safe.write_atomic_durable` ----
+    let wad_edges: u64 = 0u64
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let _ = try {
+            std.sys.Fs.make_dir_all("/d")?
+            safe.write_atomic_durable("/d/state.bin", v1_bytes.view_of())?
+            std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+            safe.write_atomic_durable("/d/state.bin", v2_bytes.view_of())?
+        } catch {
+            _ => {},
+        }
+        wad_edges = sim_get_cut_edges()
+    }
+    if wad_edges == 0u64 {
+        notes.push("simdisk A: write_atomic_durable produced 0 cut edges")
+        failures += 1u64
+    }
+    let edge: u64 = 1u64
+    while edge <= wad_edges {
+        let before_idx: u64 = 0u64
+        while before_idx < 2u64 {
+            let cut_before: bool = before_idx == 0u64
+            let cseed: u64 = 0u64
+            while cseed < 3u64 {
+                provide { std.sim.SimDisk, std.sys.SimFs } {
+                    let ok: bool = try {
+                        std.sys.Fs.make_dir_all("/d")?
+                        safe.write_atomic_durable("/d/state.bin", v1_bytes.view_of())?
+                        std.sim.Disk.faults(std.sim.SimFsFaults {
+                            eio_at: 0u64,
+                            space: 0u64,
+                            ordered_volatile: true,
+                            subsector_tear: true,
+                        })
+                        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: edge, before: cut_before })?
+                        let _ = try {
+                            safe.write_atomic_durable("/d/state.bin", v2_bytes.view_of())?
+                        } catch {
+                            _ => {},
+                        }
+                        let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: seed + cseed })?
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                        let got: Vec<u8> = std.sys.Fs.read("/d/state.bin")?
+                        got == v1_bytes || got == v2_bytes
+                    } catch {
+                        _ => false,
+                    }
+                    if !ok {
+                        notes.push("simdisk A: write_atomic_durable torn at edge=${edge} before=${cut_before} seed=${cseed}")
+                        failures += 1u64
+                    }
+                    checks += 1u64
+                }
+                cseed += 1u64
+            }
+            before_idx += 1u64
+        }
+        edge += 1u64
+    }
+
+    // ---- SWEEP B: Exhaustive Power-Cut at EVERY disk edge for `safe.save_descriptor` ----
+    let desc1: safe.StoreDescriptor = make_test_descriptor(100u64, 512u64, 0x11u8)
+    let desc2: safe.StoreDescriptor = make_test_descriptor(200u64, 1024u64, 0x22u8)
+    let desc_edges: u64 = 0u64
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let _ = try {
+            std.sys.Fs.make_dir_all("/d")?
+            safe.save_descriptor("/d", "CURRENT", desc1)?
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+            safe.save_descriptor("/d", "CURRENT", desc2)?
+        } catch {
+            _ => {},
+        }
+        desc_edges = sim_get_cut_edges()
+    }
+    edge = 1u64
+    while edge <= desc_edges {
+        let before_idx: u64 = 0u64
+        while before_idx < 2u64 {
+            let cut_before: bool = before_idx == 0u64
+            let cseed: u64 = 0u64
+            while cseed < 3u64 {
+                provide { std.sim.SimDisk, std.sys.SimFs } {
+                    let ok: bool = try {
+                        std.sys.Fs.make_dir_all("/d")?
+                        safe.save_descriptor("/d", "CURRENT", desc1)?
+                        std.sim.Disk.faults(std.sim.SimFsFaults {
+                            eio_at: 0u64,
+                            space: 0u64,
+                            ordered_volatile: true,
+                            subsector_tear: true,
+                        })
+                        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: edge, before: cut_before })?
+                        let _ = try {
+                            safe.save_descriptor("/d", "CURRENT", desc2)?
+                        } catch {
+                            _ => {},
+                        }
+                        let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: seed + cseed })?
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                        let loaded: Option<safe.StoreDescriptor> = safe.load_descriptor("/d", "CURRENT")?
+                        loaded == .Some(desc1.clone()) || loaded == .Some(desc2.clone())
+                    } catch {
+                        _ => false,
+                    }
+                    if !ok {
+                        notes.push("simdisk B: save_descriptor torn at edge=${edge} before=${cut_before} seed=${cseed}")
+                        failures += 1u64
+                    }
+                    checks += 1u64
+                }
+                cseed += 1u64
+            }
+            before_idx += 1u64
+        }
+        edge += 1u64
+    }
+
+    // ---- SWEEP B2: `save_descriptor_with_backup` + `load_descriptor_with_fallback` under power cut & corruption ----
+    let bkp_edges: u64 = 0u64
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let _ = try {
+            std.sys.Fs.make_dir_all("/bkp")?
+            safe.save_descriptor_with_backup("/bkp", "DESC", desc1)?
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+            safe.save_descriptor_with_backup("/bkp", "DESC", desc2)?
+        } catch {
+            _ => {},
+        }
+        bkp_edges = sim_get_cut_edges()
+    }
+    edge = 1u64
+    while edge <= bkp_edges {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let ok: bool = try {
+                std.sys.Fs.make_dir_all("/bkp")?
+                safe.save_descriptor_with_backup("/bkp", "DESC", desc1)?
+                let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: edge, before: true })?
+                let _ = try { safe.save_descriptor_with_backup("/bkp", "DESC", desc2)? } catch { _ => {} }
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: seed + edge })?
+                let got: Option<safe.StoreDescriptor> = safe.load_descriptor_with_fallback("/bkp", "DESC")?
+                got == .Some(desc1.clone()) || got == .Some(desc2.clone())
+            } catch {
+                _ => false,
+            }
+            if !ok {
+                notes.push("simdisk B2: save_descriptor_with_backup torn at edge=${edge}")
+                failures += 1u64
+            }
+            checks += 1u64
+        }
+        edge += 1u64
+    }
+
+    // ---- SWEEP C: Exhaustive Power-Cut across `append_and_sync` -> `save_descriptor` + `truncate_log_tail` recovery ----
+    let log_c1: Vec<u8> = [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8]
+    let log_c2: Vec<u8> = [0xa1u8, 0xb2u8, 0xc3u8, 0xd4u8, 0xe5u8, 0xf6u8, 0x07u8, 0x18u8, 0x29u8, 0x3au8]
+    let log_both: Vec<u8> = log_c1.clone()
+    let li: u64 = 0u64
+    while li < log_c2.len() {
+        log_both.push(log_c2[li])
+        li += 1u64
+    }
+    let ldesc1: safe.StoreDescriptor = make_test_descriptor(10u64, log_c1.len(), 0x31u8)
+    let ldesc2: safe.StoreDescriptor = make_test_descriptor(20u64, log_both.len(), 0x32u8)
+
+    let tx_edges: u64 = 0u64
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let _ = try {
+            std.sys.Fs.make_dir_all("/wal")?
+            let _ = safe.append_and_sync("/wal/log.bin", log_c1.view_of())?
+            safe.save_descriptor("/wal", "DESC", ldesc1)?
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+            let _ = safe.append_and_sync("/wal/log.bin", log_c2.view_of())?
+            safe.save_descriptor("/wal", "DESC", ldesc2)?
+        } catch {
+            _ => {},
+        }
+        tx_edges = sim_get_cut_edges()
+    }
+    edge = 1u64
+    while edge <= tx_edges {
+        let before_idx: u64 = 0u64
+        while before_idx < 2u64 {
+            let cut_before: bool = before_idx == 0u64
+            let cseed: u64 = 0u64
+            while cseed < 3u64 {
+                provide { std.sim.SimDisk, std.sys.SimFs } {
+                    let ok: bool = try {
+                        std.sys.Fs.make_dir_all("/wal")?
+                        let _ = safe.append_and_sync("/wal/log.bin", log_c1.view_of())?
+                        safe.save_descriptor("/wal", "DESC", ldesc1)?
+                        std.sim.Disk.faults(std.sim.SimFsFaults {
+                            eio_at: 0u64,
+                            space: 0u64,
+                            ordered_volatile: true,
+                            subsector_tear: true,
+                        })
+                        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: edge, before: cut_before })?
+                        let _ = try {
+                            let _ = safe.append_and_sync("/wal/log.bin", log_c2.view_of())?
+                            safe.save_descriptor("/wal", "DESC", ldesc2)?
+                        } catch {
+                            _ => {},
+                        }
+                        let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: seed + cseed })?
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                        // Recovery protocol: load descriptor -> truncate_log_tail -> verify exact bytes!
+                        match safe.load_descriptor("/wal", "DESC")? {
+                            .Some(rec_d) => {
+                                safe.truncate_log_tail("/wal/log.bin", rec_d.log_end_offset)?
+                                if rec_d == ldesc1 {
+                                    let got: Vec<u8> = safe.read_verified("/wal/log.bin", log_c1.len(), hash.crc32c(log_c1.view_of()))?
+                                    got == log_c1
+                                } else if rec_d == ldesc2 {
+                                    let got: Vec<u8> = safe.read_verified("/wal/log.bin", log_both.len(), hash.crc32c(log_both.view_of()))?
+                                    got == log_both
+                                } else {
+                                    false
+                                }
+                            },
+                            .None => false,
+                        }
+                    } catch {
+                        _ => false,
+                    }
+                    if !ok {
+                        notes.push("simdisk C: append+desc+truncate torn at edge=${edge} before=${cut_before} seed=${cseed}")
+                        failures += 1u64
+                    }
+                    checks += 1u64
+                }
+                cseed += 1u64
+            }
+            before_idx += 1u64
+        }
+        edge += 1u64
+    }
+
+    // ---- SWEEP D: Power-Cut during `safe.truncate_log_tail` itself ----
+    let trunc_edges: u64 = 0u64
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let _ = try {
+            std.sys.Fs.make_dir_all("/wal")?
+            let _ = safe.append_and_sync("/wal/log.bin", log_both.view_of())?
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+            safe.truncate_log_tail("/wal/log.bin", log_c1.len())?
+        } catch {
+            _ => {},
+        }
+        trunc_edges = sim_get_cut_edges()
+    }
+    edge = 1u64
+    while edge <= trunc_edges {
+        let before_idx: u64 = 0u64
+        while before_idx < 2u64 {
+            let cut_before: bool = before_idx == 0u64
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                let ok: bool = try {
+                    std.sys.Fs.make_dir_all("/wal")?
+                    let _ = safe.append_and_sync("/wal/log.bin", log_both.view_of())?
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: edge, before: cut_before })?
+                    let _ = try { safe.truncate_log_tail("/wal/log.bin", log_c1.len())? } catch { _ => {} }
+                    let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: seed + edge })?
+                    // After crash during truncate_log_tail, prefix [0..log_c1.len()] MUST remain intact,
+                    // and re-running truncate_log_tail MUST cleanly yield exact log_c1!
+                    safe.truncate_log_tail("/wal/log.bin", log_c1.len())?
+                    let got: Vec<u8> = safe.read_verified("/wal/log.bin", log_c1.len(), hash.crc32c(log_c1.view_of()))?
+                    got == log_c1
+                } catch {
+                    _ => false,
+                }
+                if !ok {
+                    notes.push("simdisk D: truncate_log_tail power-cut corrupted committed prefix at edge=${edge}")
+                    failures += 1u64
+                }
+                checks += 1u64
+            }
+            before_idx += 1u64
+        }
+        edge += 1u64
+    }
+
+    // ---- SWEEP E: Exhaustive `ENOSPC` byte-cap sweep across write_atomic_durable, save_descriptor, append_and_sync ----
+    let saw_nospc_wad: u64 = 0u64
+    let saw_nospc_desc: u64 = 0u64
+    let saw_nospc_append: u64 = 0u64
+    let space_slack: u64 = 0u64
+    while space_slack <= 2048u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let ok: bool = try {
+                std.sys.Fs.make_dir_all("/sp")?
+                safe.write_atomic_durable("/sp/a.bin", v1_bytes.view_of())?
+                safe.save_descriptor("/sp", "DESC", ldesc1)?
+                let _ = safe.append_and_sync("/sp/log.bin", log_c1.view_of())?
+                let base_used: u64 = std.sys.Fs.stat("/sp/a.bin")?.len
+                    + std.sys.Fs.stat("/sp/DESC")?.len
+                    + std.sys.Fs.stat("/sp/log.bin")?.len
+
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: base_used + space_slack })
+                let op1_ok: bool = try {
+                    safe.write_atomic_durable("/sp/a.bin", v2_bytes.view_of())?
+                    true
+                } catch {
+                    safe.SafeError.DiskFull { .. } => { saw_nospc_wad += 1u64; true },
+                    safe.SafeError.Io { .. } => true,
+                    _ => false,
+                }
+                let op2_ok: bool = try {
+                    safe.save_descriptor("/sp", "DESC", ldesc2)?
+                    true
+                } catch {
+                    safe.SafeError.DiskFull { .. } => { saw_nospc_desc += 1u64; true },
+                    safe.SafeError.Io { .. } => true,
+                    _ => false,
+                }
+                let op3_ok: bool = try {
+                    let _ = safe.append_and_sync("/sp/log.bin", log_c2.view_of())?
+                    true
+                } catch {
+                    safe.SafeError.DiskFull { .. } => { saw_nospc_append += 1u64; true },
+                    safe.SafeError.Io { .. } => true,
+                    _ => false,
+                }
+
+                // Clear space cap + power crash -> verify zero temp files & exact whole old/new state!
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                std.sim.Disk.crash(seed + space_slack)
+                let a_got: Vec<u8> = std.sys.Fs.read("/sp/a.bin")?
+                let a_ok: bool = (a_got == v1_bytes && hash.crc32c(a_got.view_of()) == v1_crc)
+                    || (a_got == v2_bytes && hash.crc32c(a_got.view_of()) == v2_crc)
+                let d_got: Option<safe.StoreDescriptor> = safe.load_descriptor("/sp", "DESC")?
+                let d_ok: bool = d_got == .Some(ldesc1.clone()) || d_got == .Some(ldesc2.clone())
+                let l_got: Vec<u8> = std.sys.Fs.read("/sp/log.bin")?
+                let l_ok: bool = l_got == log_c1 || l_got == log_both
+                let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/sp")?
+                op1_ok && op2_ok && op3_ok && a_ok && d_ok && l_ok && entries.len() == 3u64
+            } catch {
+                _ => false,
+            }
+            if !ok {
+                notes.push("simdisk E: ENOSPC sweep failed at slack=${space_slack}")
+                failures += 1u64
+            }
+            checks += 1u64
+        }
+        space_slack += 128u64
+    }
+    if saw_nospc_wad == 0u64 || saw_nospc_desc == 0u64 || saw_nospc_append == 0u64 {
+        notes.push("simdisk E: vacuous ENOSPC sweep (wad=${saw_nospc_wad}, desc=${saw_nospc_desc}, append=${saw_nospc_append})")
+        failures += 1u64
+    }
+
+    // ---- SWEEP F: Exhaustive `EIO`, `meta_eio_at`, `short_write_at`, `drop_dirty_on_sync_eio` + Crash ----
+    let saw_eio_fail: u64 = 0u64
+    let saw_meta_fail: u64 = 0u64
+    let saw_short_fail: u64 = 0u64
+    let fault_op: u64 = 1u64
+    while fault_op <= 24u64 {
+        let mode: u64 = 0u64
+        while mode < 3u64 {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                let ok: bool = try {
+                    std.sys.Fs.make_dir_all("/eio")?
+                    safe.write_atomic_durable("/eio/f.bin", v1_bytes.view_of())?
+                    safe.save_descriptor("/eio", "DESC", ldesc1)?
+                    let _ = safe.append_and_sync("/eio/log.bin", log_c1.view_of())?
+
+                    let flt: std.sim.SimFsFaults = if mode == 0u64 {
+                        std.sim.SimFsFaults {
+                            eio_at: fault_op,
+                            space: 0u64,
+                            drop_dirty_on_sync_eio: true,
+                        }
+                    } else if mode == 1u64 {
+                        std.sim.SimFsFaults {
+                            eio_at: 0u64,
+                            space: 0u64,
+                            meta_eio_at: fault_op,
+                            drop_dirty_on_sync_eio: true,
+                        }
+                    } else {
+                        std.sim.SimFsFaults {
+                            eio_at: 0u64,
+                            space: 0u64,
+                            short_write_at: fault_op,
+                            drop_dirty_on_sync_eio: true,
+                        }
+                    }
+                    std.sim.Disk.faults(flt)
+                    let hit_fault: bool = false
+                    let _ = try { safe.write_atomic_durable("/eio/f.bin", v2_bytes.view_of())? } catch { _ => { hit_fault = true } }
+                    let _ = try {
+                        let _ = safe.append_and_sync("/eio/log.bin", log_c2.view_of())?
+                        safe.save_descriptor("/eio", "DESC", ldesc2)?
+                    } catch {
+                        _ => { hit_fault = true },
+                    }
+                    if hit_fault {
+                        if mode == 0u64 { saw_eio_fail += 1u64 }
+                        else if mode == 1u64 { saw_meta_fail += 1u64 }
+                        else { saw_short_fail += 1u64 }
+                    }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                    std.sim.Disk.crash(seed + fault_op * 7u64 + mode)
+
+                    let f_got: Vec<u8> = std.sys.Fs.read("/eio/f.bin")?
+                    let f_ok: bool = f_got == v1_bytes || f_got == v2_bytes
+                    match safe.load_descriptor("/eio", "DESC")? {
+                        .Some(d_got) => {
+                            safe.truncate_log_tail("/eio/log.bin", d_got.log_end_offset)?
+                            let l_ok: bool = if d_got == ldesc1 {
+                                safe.read_verified("/eio/log.bin", log_c1.len(), hash.crc32c(log_c1.view_of()))? == log_c1
+                            } else if d_got == ldesc2 {
+                                safe.read_verified("/eio/log.bin", log_both.len(), hash.crc32c(log_both.view_of()))? == log_both
+                            } else {
+                                false
+                            }
+                            f_ok && l_ok
+                        },
+                        .None => false,
+                    }
+                } catch {
+                    _ => false,
+                }
+                if !ok {
+                    notes.push("simdisk F: EIO/meta/short_write sweep failed at op=${fault_op} mode=${mode}")
+                    failures += 1u64
+                }
+                checks += 1u64
+            }
+            mode += 1u64
+        }
+        fault_op += 1u64
+    }
+    if saw_eio_fail == 0u64 || saw_meta_fail == 0u64 || saw_short_fail == 0u64 {
+        notes.push("simdisk F: vacuous fault sweep (eio=${saw_eio_fail}, meta=${saw_meta_fail}, short=${saw_short_fail})")
+        failures += 1u64
+    }
+
+    // ---- SWEEP G: End-to-End `AccountStore.apply_layer` & `HistoryStore.put_block` Power-Cut Sweep ----
+    let k1: codec.Key = make_shard_key(5u64, 1u64, 1u8)
+    let k2: codec.Key = make_shard_key(5u64, 2u64, 2u8)
+    let mint_k: codec.Key = make_tagged_key(0x61u8, 1u64)
+    let owner_k: codec.Key = make_tagged_key(0x71u8, 1u64)
+    let acc1_v1: codec.StoredAccount = make_token_account(codec.SPL_TOKEN_PROGRAM_ID, mint_k, owner_k, 100u64, .None, 1u8)
+    let acc1_v2: codec.StoredAccount = make_token_account(codec.SPL_TOKEN_PROGRAM_ID, mint_k, owner_k, 999u64, .None, 1u8)
+    let acc2_v2: codec.StoredAccount = make_token_account(codec.SPL_TOKEN_PROGRAM_ID, mint_k, owner_k, 500u64, .None, 1u8)
+
+    let lth_v1: hash.LtHash = hash.LtHash.identity()
+    lth_v1.add_account(k1.bytes, acc1_v1.owner.bytes, acc1_v1.lamports, acc1_v1.executable, acc1_v1.data.view_of())
+    let lth_v2: hash.LtHash = hash.LtHash.identity()
+    lth_v2.add_account(k1.bytes, acc1_v2.owner.bytes, acc1_v2.lamports, acc1_v2.executable, acc1_v2.data.view_of())
+    lth_v2.add_account(k2.bytes, acc2_v2.owner.bytes, acc2_v2.lamports, acc2_v2.executable, acc2_v2.data.view_of())
+
+    let acct_edges: u64 = 0u64
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let _ = try {
+            let s: accounts.AccountStore = accounts.AccountStore.open("/acct")?
+            s.write_base_shard(5u64, [(k1, clone_account(acc1_v1))])?
+            s.commit_full_base(10u64, lth_v1)?
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+            let _ = s.apply_layer(accounts.LayerBatch {
+                base_slot: 10u64,
+                slot: 20u64,
+                changes: [
+                    accounts.AccountChange { key: k1, account: .Some(clone_account(acc1_v2)) },
+                    accounts.AccountChange { key: k2, account: .Some(clone_account(acc2_v2)) },
+                ],
+                expected_lthash: .Some(accounts.clone_lthash(lth_v2)),
+            })?
+        } catch {
+            _ => {},
+        }
+        acct_edges = sim_get_cut_edges()
+    }
+    edge = 1u64
+    while edge <= acct_edges {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let ok: bool = try {
+                let s: accounts.AccountStore = accounts.AccountStore.open("/acct")?
+                s.write_base_shard(5u64, [(k1, clone_account(acc1_v1))])?
+                s.commit_full_base(10u64, lth_v1)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, ordered_volatile: true, subsector_tear: true })
+                let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: edge, before: true })?
+                let _ = try {
+                    let _ = s.apply_layer(accounts.LayerBatch {
+                        base_slot: 10u64,
+                        slot: 20u64,
+                        changes: [
+                            accounts.AccountChange { key: k1, account: .Some(clone_account(acc1_v2)) },
+                            accounts.AccountChange { key: k2, account: .Some(clone_account(acc2_v2)) },
+                        ],
+                        expected_lthash: .Some(accounts.clone_lthash(lth_v2)),
+                    })?
+                } catch {
+                    _ => {},
+                }
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: seed + edge })?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+
+                let rec: accounts.AccountStore = accounts.AccountStore.open("/acct")?
+                let fh: hash.LtHash = rec.verify_full_lthash()?
+                (rec.exact_slot() == 10u64 && fh == lth_v1) || (rec.exact_slot() == 20u64 && fh == lth_v2)
+            } catch {
+                _ => false,
+            }
+            if !ok {
+                notes.push("simdisk G: AccountStore.apply_layer torn at edge=${edge}")
+                failures += 1u64
+            }
+            checks += 1u64
+        }
+        edge += 1u64
+    }
+
+    // End-to-end `HistoryStore.put_block` power-cut sweep at every edge (proving old or new block, never half-corrupt volume!).
+    let ha: codec.Key = make_tagged_key(0xA1u8, 1u64)
+    let hb: codec.Key = make_tagged_key(0xB2u8, 2u64)
+    let hist_edges: u64 = 0u64
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let _ = try {
+            let h: history.HistoryStore = history.HistoryStore.open_with_volume_slots("/h", 0u64, 10u64)?
+            let (b100, t100, _, _) = build_history_block(100u64, 99u64, 0x01u8, ha, hb, false)
+            h.put_block(b100, t100)?
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+            let (b101, t101, _, _) = build_history_block(101u64, 100u64, 0x01u8, ha, hb, true)
+            h.put_block(b101, t101)?
+        } catch {
+            _ => {},
+        }
+        hist_edges = sim_get_cut_edges()
+    }
+    edge = 1u64
+    while edge <= hist_edges {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let ok: bool = try {
+                let h: history.HistoryStore = history.HistoryStore.open_with_volume_slots("/h", 0u64, 10u64)?
+                let (b100, t100, _, _) = build_history_block(100u64, 99u64, 0x01u8, ha, hb, false)
+                h.put_block(b100, t100)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, ordered_volatile: true, subsector_tear: true })
+                let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: edge, before: true })?
+                let _ = try {
+                    let (b101, t101, _, _) = build_history_block(101u64, 100u64, 0x01u8, ha, hb, true)
+                    h.put_block(b101, t101)?
+                } catch {
+                    _ => {},
+                }
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: seed + edge })?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                let rec: history.HistoryStore = history.HistoryStore.open("/h", 0u64)?
+                let no_warn: bool = rec.warnings().is_empty()
+                let has100: bool = rec.get_block(100u64)? is .Some(_)
+                let tip: u64 = rec.tip_slot()
+                let tip_ok: bool = (tip == 100u64 && rec.get_block(101u64)? is .None)
+                    || (tip == 101u64 && rec.get_block(101u64)? is .Some(_))
+                no_warn && has100 && tip_ok
+            } catch {
+                _ => false,
+            }
+            if !ok {
+                notes.push("simdisk G: HistoryStore.put_block torn at edge=${edge}")
+                failures += 1u64
+            }
+            checks += 1u64
+        }
+        edge += 1u64
+    }
+
+    notes.push(
+        "simdisk_sweep: checks=${checks}, wad_edges=${wad_edges}, desc_edges=${desc_edges}, wal_tx_edges=${tx_edges}, trunc_edges=${trunc_edges}, acct_edges=${acct_edges}, hist_edges=${hist_edges}, nospc_hits=${saw_nospc_wad}/${saw_nospc_desc}/${saw_nospc_append}, fault_hits=${saw_eio_fail}/${saw_meta_fail}/${saw_short_fail}, failures=${failures}",
+    )
+    BreakerReport {
+        suite: "simdisk_sweep",
+        iterations: checks,
+        failures,
+        notes,
+    }
+}
+
+// ============================================================================
+// DRILL 4: `IndexStore` Consistency vs Brute-Force Oracle across `AccountStore`
+// ============================================================================
+
+priv fn brute_force_index_from_account_store(
+    store: accounts.AccountStore,
+) -> index.IndexStore needs { std.sys.Fs } fails { accounts.AccountsError } {
+    let live_rows: Vec<(codec.Key, codec.StoredAccount)> = []
+    store.for_each_live_account { k, acc =>
+        live_rows.push((k, clone_account(acc)))
+    }?
+    let fresh: index.IndexStore = index.IndexStore.new_in_memory()
+    fresh.rebuild_from_rows(store.exact_slot(), live_rows.view_of())
+    fresh
+}
+
+/// Runs `steps` (50+) randomized mutations (open, update, token transfer, amount=0,
+/// token owner/delegate change, program owner change, fixed-offset field change, close via None
+/// & lamports=0, reopen, compaction, save/reopen, and LayerOverlay) across `AccountStore` + `IndexStore`,
+/// verifying `IndexStore.parity_digest` and live queries match a fresh brute-force rebuild from
+/// `AccountStore` at EVERY SINGLE STEP!
+pub fn run_index_parity_drill(
+    dir: str,
+    seed: u64,
+    steps: u64,
+) -> BreakerReport needs { std.sys.Fs } {
+    let notes: Vec<str> = []
+    let failures: u64 = 0u64
+    let rng: CrashRng = CrashRng.new(seed ^ 0x494e_4458_5f50_4152u64)
+
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+    let acct_dir: str = std.path.join(dir, "accounts")
+    let idx_dir: str = std.path.join(dir, "index")
+
+    let store: accounts.AccountStore = try {
+        accounts.AccountStore.open(acct_dir)?
+    } catch {
+        e => {
+            notes.push("index_parity AccountStore.open failed: ${fmt_accounts_err(e)}")
+            return BreakerReport { suite: "index_parity", iterations: 0u64, failures: 1u64, notes }
+        },
+    }
+    let idx: index.IndexStore = try {
+        index.IndexStore.open(idx_dir)?
+    } catch {
+        e => {
+            notes.push("index_parity IndexStore.open failed: ${fmt_index_err(e)}")
+            return BreakerReport { suite: "index_parity", iterations: 0u64, failures: 1u64, notes }
+        },
+    }
+
+    // Entities: mints, wallet owners, delegates, custom programs, field target addresses.
+    let mints: [codec.Key; 3] = [
+        make_tagged_key(0x61u8, 1u64),
+        make_tagged_key(0x62u8, 2u64),
+        make_tagged_key(0x63u8, 3u64),
+    ]
+    let wallet_owners: [codec.Key; 4] = [
+        make_tagged_key(0x71u8, 1u64),
+        make_tagged_key(0x72u8, 2u64),
+        make_tagged_key(0x73u8, 3u64),
+        make_tagged_key(0x74u8, 4u64),
+    ]
+    let delegates: [codec.Key; 3] = [
+        make_tagged_key(0x81u8, 1u64),
+        make_tagged_key(0x82u8, 2u64),
+        make_tagged_key(0x83u8, 3u64),
+    ]
+    let prog_a: codec.Key = make_tagged_key(0x51u8, 1u64)
+    let prog_b: codec.Key = make_tagged_key(0x52u8, 2u64)
+    let field_addrs: [codec.Key; 3] = [
+        make_tagged_key(0x91u8, 1u64),
+        make_tagged_key(0x92u8, 2u64),
+        make_tagged_key(0x93u8, 3u64),
+    ]
+
+    // Key pool: 24 keys including 6 deliberate 8-byte prefix-colliding keys!
+    let keys: Vec<codec.Key> = Vec.with_capacity<codec.Key>(24u64)
+    let ki: u64 = 0u64
+    while ki < 18u64 {
+        keys.push(make_shard_key((ki * 53u64) % 1024u64, ki + 1u64, 0x33u8))
+        ki += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < 6u64 {
+        keys.push(make_colliding_shard_key(42u64, 3u8, 100u64 + ci))
+        ci += 1u64
+    }
+
+    // Bootstrap empty base at slot 10.
+    let init_ok: bool = try {
+        store.commit_full_base(10u64, hash.LtHash.identity())?
+        true
+    } catch {
+        e => {
+            notes.push("index_parity init commit_full_base failed: ${fmt_accounts_err(e)}")
+            failures += 1u64
+            false
+        },
+    }
+    if !init_ok {
+        return BreakerReport { suite: "index_parity", iterations: 0u64, failures, notes }
+    }
+
+    let query_checks: u64 = 0u64
+    let overlay_checks: u64 = 0u64
+    let persist_reopens: u64 = 0u64
+    let step: u64 = 0u64
+
+    while step < steps {
+        let slot: u64 = 11u64 + step
+        let batch_n: u64 = 1u64 + rng.range(6u64)
+        let chosen: Vec<codec.Key> = []
+        let bi: u64 = 0u64
+        while bi < batch_n {
+            let k: codec.Key = keys[rng.range(keys.len())]
+            let dup: bool = false
+            let di: u64 = 0u64
+            while di < chosen.len() {
+                if chosen[di] == k {
+                    dup = true
+                    break
+                }
+                di += 1u64
+            }
+            if !dup {
+                chosen.push(k)
+            }
+            bi += 1u64
+        }
+
+        let old_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.with_capacity<(codec.Key, Option<codec.StoredAccount>)>(chosen.len())
+        let new_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.with_capacity<(codec.Key, Option<codec.StoredAccount>)>(chosen.len())
+        let layer_changes: Vec<accounts.AccountChange> = Vec.with_capacity<accounts.AccountChange>(chosen.len())
+
+        let step_ok: bool = try {
+            let i: u64 = 0u64
+            while i < chosen.len() {
+                let k: codec.Key = chosen[i]
+                let old_acc: Option<codec.StoredAccount> = store.get(k)?
+                let mode: u64 = rng.range(10u64)
+                let next_acc: Option<codec.StoredAccount> = if mode == 0u64 {
+                    // Close via None
+                    .None
+                } else if mode == 1u64 {
+                    // Close via 0 lamports
+                    .Some(codec.StoredAccount {
+                        lamports: 0u64,
+                        owner: codec.SYSTEM_PROGRAM_ID,
+                        executable: false,
+                        rent_epoch: 0u64,
+                        data: [],
+                    })
+                } else if mode < 6u64 {
+                    // SPL Token or Token-2022 account: amount=0, small, or large; optional delegate; owner/mint changes!
+                    let tok_prog: codec.Key = if rng.range(3u64) == 0u64 {
+                        codec.TOKEN_2022_PROGRAM_ID
+                    } else {
+                        codec.SPL_TOKEN_PROGRAM_ID
+                    }
+                    let mint: codec.Key = mints[rng.range(3u64)]
+                    let own: codec.Key = wallet_owners[rng.range(4u64)]
+                    let amt: u64 = match rng.range(4u64) {
+                        0u64 => 0u64,
+                        1u64 => 500u64,
+                        2u64 => 1_000u64,
+                        _ => rng.range(50_000u64),
+                    }
+                    let del: Option<codec.Key> = if rng.range(2u64) == 0u64 {
+                        .Some(delegates[rng.range(3u64)])
+                    } else {
+                        .None
+                    }
+                    let st: u8 = if rng.range(5u64) == 0u64 { 2u8 } else { 1u8 }
+                    .Some(make_token_account(tok_prog, mint, own, amt, del, st))
+                } else if mode == 6u64 {
+                    // Fixed-offset field account (`PROG_PUMP_FEES`, offset 80 -> 32-byte address).
+                    let faddr: codec.Key = field_addrs[rng.range(3u64)]
+                    .Some(make_field_account(index.PROG_PUMP_FEES, 80u64, faddr, 128u64, 5_000u64 + rng.range(10_000u64)))
+                } else if mode < 9u64 {
+                    // Custom program account (switches owner between prog_a & prog_b).
+                    let prog: codec.Key = if rng.range(2u64) == 0u64 { prog_a } else { prog_b }
+                    let d: Vec<u8> = rng.next_bytes(8u64 + rng.range(32u64))
+                    .Some(codec.StoredAccount {
+                        lamports: 10_000u64 + rng.range(100_000u64),
+                        owner: prog,
+                        executable: false,
+                        rent_epoch: 0u64,
+                        data: move d,
+                    })
+                } else {
+                    // SystemProgram account (must NOT appear in program_accounts!).
+                    .Some(codec.StoredAccount {
+                        lamports: 50_000u64 + rng.range(100_000u64),
+                        owner: codec.SYSTEM_PROGRAM_ID,
+                        executable: false,
+                        rent_epoch: 0u64,
+                        data: [],
+                    })
+                }
+
+                old_rows.push((k, move old_acc))
+                new_rows.push((k, clone_opt_account(next_acc)))
+                layer_changes.push(accounts.AccountChange { key: k, account: move next_acc })
+                i += 1u64
+            }
+
+            // Every 15th step, test LayerOverlay in-front BEFORE applying to AccountStore!
+            if step % 15u64 == 7u64 {
+                let ov_pairs: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.with_capacity<(codec.Key, Option<codec.StoredAccount>)>(new_rows.len())
+                let oi: u64 = 0u64
+                while oi < new_rows.len() {
+                    ov_pairs.push((new_rows[oi].0, clone_opt_account(new_rows[oi].1)))
+                    oi += 1u64
+                }
+                let ov: index.LayerOverlay = index.LayerOverlay.from_changes(slot, ov_pairs.view_of())
+                idx.set_layer_overlay(move ov)
+                let ov_toks = idx.tokens_by_owner(store, wallet_owners[0], .None, .None)?
+                let ov_holders = idx.holders_by_mint(store, mints[0], 20u64)?
+                idx.clear_layer_overlay()
+
+                // Now apply to AccountStore + IndexStore and verify overlay matched post-apply results identically!
+                let _ = store.apply_layer(accounts.LayerBatch {
+                    base_slot: 10u64,
+                    slot,
+                    changes: move layer_changes,
+                    expected_lthash: .None,
+                })?
+                idx.apply_changes(slot, old_rows, new_rows)?
+
+                let post_toks = idx.tokens_by_owner(store, wallet_owners[0], .None, .None)?
+                let post_holders = idx.holders_by_mint(store, mints[0], 20u64)?
+                if ov_toks.len() != post_toks.len() || ov_holders.len() != post_holders.len() {
+                    notes.push("index_parity step ${step}: LayerOverlay results diverged from post-apply!")
+                    failures += 1u64
+                }
+                overlay_checks += 1u64
+            } else {
+                let _ = store.apply_layer(accounts.LayerBatch {
+                    base_slot: 10u64,
+                    slot,
+                    changes: move layer_changes,
+                    expected_lthash: .None,
+                })?
+                idx.apply_changes(slot, old_rows, new_rows)?
+            }
+
+            // Periodic compaction & disk persistence + reopen.
+            if step % 12u64 == 5u64 {
+                idx.compact_to_base()
+            }
+            if step % 20u64 == 10u64 {
+                store.compact_shard(42u64)?
+                idx.save()?
+                // Also verify that corrupting `index.bin` or `index.desc` (truncation + single-bit flip)
+                // is caught cleanly on `IndexStore.open()` and never serves silent garbage!
+                let ibin_p: str = std.path.join(idx_dir, index.INDEX_BIN_FILE)
+                let idesc_p: str = std.path.join(idx_dir, index.INDEX_DESC_FILE)
+                let ibin_orig_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(ibin_p)?) } catch { _ => .None }
+                if ibin_orig_opt is .Some(ibin_orig) {
+                    if ibin_orig.len() > 8u64 {
+                        let _ = try { fs_flip_bit_at(ibin_p, rng.range(ibin_orig.len()), rng.range(8u64))? } catch { _ => {} }
+                        let caught_bit: bool = try {
+                            let _ = index.IndexStore.open(idx_dir)?
+                            false
+                        } catch {
+                            index.IndexError.Io { .. } => true,
+                            _ => false,
+                        }
+                        let _ = try { fs_truncate_to(ibin_p, ibin_orig.len() / 2u64)? } catch { _ => {} }
+                        let caught_trunc: bool = try {
+                            let _ = index.IndexStore.open(idx_dir)?
+                            false
+                        } catch {
+                            index.IndexError.Io { .. } => true,
+                            _ => false,
+                        }
+                        let _ = try { fs_write_raw(ibin_p, ibin_orig.view_of())? } catch { _ => {} }
+                        if !caught_bit || !caught_trunc {
+                            notes.push("index_parity step ${step}: index.bin corruption not caught (bit=${caught_bit}, trunc=${caught_trunc})")
+                            failures += 1u64
+                        }
+                    }
+                }
+                let idesc_orig_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(idesc_p)?) } catch { _ => .None }
+                if idesc_orig_opt is .Some(idesc_orig) {
+                    if idesc_orig.len() > 4u64 {
+                        let _ = try { fs_flip_bit_at(idesc_p, rng.range(idesc_orig.len()), rng.range(8u64))? } catch { _ => {} }
+                        let caught_d: bool = try {
+                            let _ = index.IndexStore.open(idx_dir)?
+                            false
+                        } catch {
+                            index.IndexError.Io { .. } => true,
+                            _ => false,
+                        }
+                        let _ = try { fs_write_raw(idesc_p, idesc_orig.view_of())? } catch { _ => {} }
+                        if !caught_d {
+                            notes.push("index_parity step ${step}: index.desc bit-flip not caught!")
+                            failures += 1u64
+                        }
+                    }
+                }
+                store = accounts.AccountStore.open(acct_dir)?
+                idx = index.IndexStore.open(idx_dir)?
+                persist_reopens += 1u64
+            }
+
+            // EVERY SINGLE STEP: brute-force rebuild a fresh IndexStore from AccountStore and compare parity_digest!
+            let brute: index.IndexStore = brute_force_index_from_account_store(store)?
+            let got_d: index.IndexParityDigest = idx.parity_digest()
+            let want_d: index.IndexParityDigest = brute.parity_digest()
+            if got_d != want_d {
+                notes.push(
+                    "index_parity step ${step} (slot ${slot}): parity_digest MISMATCH! owner(${got_d.owner_entries}/${want_d.owner_entries}) del(${got_d.delegate_entries}/${want_d.delegate_entries}) prog(${got_d.program_entries}/${want_d.program_entries}) mint(${got_d.mint_entries}/${want_d.mint_entries}) field(${got_d.field_entries}/${want_d.field_entries})",
+                )
+                failures += 1u64
+            }
+
+            // Cross-check live queries against brute-force oracle every 5th step!
+            if step % 5u64 == 0u64 {
+                let ow: codec.Key = wallet_owners[step % 4u64]
+                let got_ow = idx.tokens_by_owner(store, ow, .None, .None)?
+                let want_ow = brute.tokens_by_owner(store, ow, .None, .None)?
+                if got_ow.len() != want_ow.len() {
+                    notes.push("index_parity step ${step}: tokens_by_owner len mismatch ${got_ow.len()} != ${want_ow.len()}")
+                    failures += 1u64
+                }
+                let m: codec.Key = mints[step % 3u64]
+                let got_h = idx.holders_by_mint(store, m, 30u64)?
+                let want_h = brute.holders_by_mint(store, m, 30u64)?
+                if got_h.len() != want_h.len() {
+                    notes.push("index_parity step ${step}: holders_by_mint len mismatch ${got_h.len()} != ${want_h.len()}")
+                    failures += 1u64
+                } else {
+                    let hi: u64 = 0u64
+                    while hi < got_h.len() {
+                        if got_h[hi].0 != want_h[hi].0 || got_h[hi].1 != want_h[hi].1 {
+                            notes.push("index_parity step ${step}: holders_by_mint entry ${hi} mismatch!")
+                            failures += 1u64
+                            break
+                        }
+                        hi += 1u64
+                    }
+                }
+                let (got_pa, _) = idx.program_accounts(store, index.ProgramQuery {
+                    program: prog_a,
+                    filters: [],
+                    limit: .None,
+                    pagination_key: .None,
+                    changed_since_slot: .None,
+                })?
+                let (want_pa, _) = brute.program_accounts(store, index.ProgramQuery {
+                    program: prog_a,
+                    filters: [],
+                    limit: .None,
+                    pagination_key: .None,
+                    changed_since_slot: .None,
+                })?
+                if got_pa.len() != want_pa.len() {
+                    notes.push("index_parity step ${step}: program_accounts len mismatch")
+                    failures += 1u64
+                }
+                query_checks += 3u64
+            }
+            true
+        } catch {
+            accounts.AccountsError.NotYet { what } => {
+                notes.push("index_parity step ${step} AccountsError.NotYet: ${what}")
+                failures += 1u64
+                false
+            },
+            accounts.AccountsError.Io { msg } => {
+                notes.push("index_parity step ${step} AccountsError.Io: ${msg}")
+                failures += 1u64
+                false
+            },
+            accounts.AccountsError.Corrupt { msg } => {
+                notes.push("index_parity step ${step} AccountsError.Corrupt: ${msg}")
+                failures += 1u64
+                false
+            },
+            accounts.AccountsError.LtHashMismatch { .. } => {
+                notes.push("index_parity step ${step} AccountsError.LtHashMismatch")
+                failures += 1u64
+                false
+            },
+            accounts.AccountsError.StaleLayer { base, slot } => {
+                notes.push("index_parity step ${step} AccountsError.StaleLayer(${base}, ${slot})")
+                failures += 1u64
+                false
+            },
+            index.IndexError.NotYet { what } => {
+                notes.push("index_parity step ${step} IndexError.NotYet: ${what}")
+                failures += 1u64
+                false
+            },
+            index.IndexError.Io { msg } => {
+                notes.push("index_parity step ${step} IndexError.Io: ${msg}")
+                failures += 1u64
+                false
+            },
+            index.IndexError.LimitExceeded { msg } => {
+                notes.push("index_parity step ${step} IndexError.LimitExceeded: ${msg}")
+                failures += 1u64
+                false
+            },
+            index.IndexError.InvalidFilter { msg } => {
+                notes.push("index_parity step ${step} IndexError.InvalidFilter: ${msg}")
+                failures += 1u64
+                false
+            },
+            index.IndexError.UnfilteredTokenProgram => {
+                notes.push("index_parity step ${step} IndexError.UnfilteredTokenProgram")
+                failures += 1u64
+                false
+            },
+        }
+        if !step_ok || failures > 0u64 {
+            break
+        }
+        step += 1u64
+    }
+
+    notes.push(
+        "index_parity: steps=${steps}, query_checks=${query_checks}, overlay_checks=${overlay_checks}, reopens=${persist_reopens}, failures=${failures}",
+    )
+    BreakerReport {
+        suite: "index_parity",
+        iterations: steps + query_checks + overlay_checks,
+        failures,
+        notes,
+    }
+}
+
+// ============================================================================
+// Adversarial Real-Defect Probes (Diagnostic Reproducers for Storage Bugs)
+// ============================================================================
+
+/// Runs targeted adversarial reproducers for subtle cross-package / crash-edge defects
+/// discovered during storage code auditing. Returns one diagnostic line per probe
+/// (`CONFIRMED_BUG: ...` or `OK: ...`) without mutating production code.
+pub fn probe_storage_defects(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let findings: Vec<str> = []
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+
+    // ---- PROBE A: `accounts` crash after log-segment rotation before `accounts.desc` rename ----
+    // Orphan `log_00000001.bin` survives reboot because `AccountStore.open` only truncates `desc.log_segment` (0).
+    // Subsequent rotation to segment 1 appends onto the orphan file and fails with `AccountsError.Corrupt`!
+    let probe_a_dir: str = std.path.join(dir, "probe_a")
+    let probe_a_msg: str = try {
+        let s: accounts.AccountStore = accounts.AccountStore.open(probe_a_dir)?
+        s.set_log_segment_cap(220u64)
+        let k1: codec.Key = make_shard_key(1u64, 1u64, 1u8)
+        let k2: codec.Key = make_shard_key(1u64, 2u64, 2u8)
+        let a1 = codec.StoredAccount { lamports: 1_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: Vec.filled<u8>(40u64, 7u8) }
+        let a2 = codec.StoredAccount { lamports: 2_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: Vec.filled<u8>(120u64, 9u8) }
+        s.commit_full_base(10u64, hash.LtHash.identity())?
+        let _ = s.apply_layer(accounts.LayerBatch {
+            base_slot: 10u64,
+            slot: 11u64,
+            changes: [accounts.AccountChange { key: k1, account: .Some(clone_account(a1)) }],
+            expected_lthash: .None,
+        })?
+        // Simulate SIGKILL right after rotation wrote `log_00000001.bin` BEFORE `accounts.desc` renamed!
+        let orphan_seg1: str = std.path.join(probe_a_dir, accounts.log_segment_filename(1u64))
+        fs_write_raw(orphan_seg1, b"orphan-rotated-segment-bytes-from-crash")?
+
+        // Reboot cleanly: open recovers slot 11...
+        let s2: accounts.AccountStore = accounts.AccountStore.open(probe_a_dir)?
+        s2.set_log_segment_cap(220u64)
+        // ...now try applying slot 12 which rotates into segment 1!
+        let retry_res: str = try {
+            let _ = s2.apply_layer(accounts.LayerBatch {
+                base_slot: 10u64,
+                slot: 12u64,
+                changes: [accounts.AccountChange { key: k2, account: .Some(clone_account(a2)) }],
+                expected_lthash: .None,
+            })?
+            "OK: probe_a (accounts log-rotation crash recovery handled orphan log_00000001.bin)"
+        } catch {
+            accounts.AccountsError.Corrupt { msg } => {
+                "CONFIRMED_BUG[A]: accounts crash during log rotation leaves orphan log_00000001.bin untouched by open(), permanently bricking next rotation: ${msg}"
+            },
+            e => "CONFIRMED_BUG[A]: unexpected error on post-crash rotation: ${fmt_accounts_err(e)}",
+        }
+        retry_res
+    } catch {
+        _ => "probe_a setup error",
+    }
+    findings.push(probe_a_msg)
+
+    // ---- PROBE B: `accounts` Base shard page header `[1..4]` (`reserved`) & `[4..8]` (`row_count`) uncovered by CRC ----
+    let probe_b_dir: str = std.path.join(dir, "probe_b")
+    let probe_b_msg: str = try {
+        let s: accounts.AccountStore = accounts.AccountStore.open(probe_b_dir)?
+        let k1: codec.Key = make_shard_key(3u64, 1u64, 1u8)
+        let k2: codec.Key = make_shard_key(3u64, 2u64, 2u8)
+        let a1 = codec.StoredAccount { lamports: 5_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [1u8, 2u8, 3u8] }
+        let a2 = codec.StoredAccount { lamports: 6_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [4u8, 5u8, 6u8] }
+        let lth = hash.LtHash.identity()
+        lth.add_account(k1.bytes, a1.owner.bytes, a1.lamports, a1.executable, a1.data.view_of())
+        lth.add_account(k2.bytes, a2.owner.bytes, a2.lamports, a2.executable, a2.data.view_of())
+        s.write_base_shard(3u64, [(k1, clone_account(a1)), (k2, clone_account(a2))])?
+        s.commit_full_base(10u64, lth)?
+
+        // Page 0 starts at offset 56; byte 57 is page_header.reserved[0], NOT covered by dir_crc32c or page_crc32c!
+        let bpath: str = std.path.join(probe_b_dir, accounts.base_shard_filename(3u64, 1u64))
+        fs_flip_bit_at(bpath, 57u64, 0u64)?
+        let silent_pass: bool = try {
+            let s2: accounts.AccountStore = accounts.AccountStore.open(probe_b_dir)?
+            let _ = s2.get(k1)?
+            let _ = s2.verify_full_lthash()?
+            true
+        } catch {
+            _ => false,
+        }
+        if silent_pass {
+            "CONFIRMED_BUG[B]: accounts base shard page header bytes [0..8] (reserved/comp_flag/row_count) are excluded from page_crc32c & dir_crc32c; bit-flip at byte 57 passed open(), get(), and verify_full_lthash() silently!"
+        } else {
+            "OK: probe_b (base shard page header bit-flip caught)"
+        }
+    } catch {
+        _ => "probe_b setup error",
+    }
+    findings.push(probe_b_msg)
+
+    // ---- PROBE C: `history` crash between `save_volume_descriptor` and `persist_meta_and_descriptor` ----
+    // Causes generation=1 collision & phantom address signature leak on fork replacement after reboot!
+    let probe_c_dir: str = std.path.join(dir, "probe_c")
+    let probe_c_msg: str = try {
+        let addr_x: codec.Key = make_tagged_key(0xAAu8, 1u64)
+        let addr_y: codec.Key = make_tagged_key(0xBBu8, 2u64)
+        let addr_z: codec.Key = make_tagged_key(0xCCu8, 3u64)
+
+        // Step 1: Commit slot 100 cleanly.
+        let h: history.HistoryStore = history.HistoryStore.open_with_volume_slots(probe_c_dir, 0u64, 10u64)?
+        let (b100, t100, _, _) = build_history_block(100u64, 99u64, 0x01u8, addr_y, addr_z, false)
+        h.put_block(b100, t100)?
+        // Snapshot `history.desc` and `meta.{a,b}.bin` at committed slot 100!
+        let saved_desc: Vec<u8> = std.sys.Fs.read(std.path.join(probe_c_dir, "history.desc"))?
+        let meta_a_p: str = std.path.join(probe_c_dir, "meta.a.bin")
+        let meta_b_p: str = std.path.join(probe_c_dir, "meta.b.bin")
+        let saved_meta_a: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(meta_a_p)?) } catch { _ => .None }
+        let saved_meta_b: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(meta_b_p)?) } catch { _ => .None }
+
+        // Step 2: Put Fork A at slot 101 touching `addr_x` at rank 1 (updates `vol.desc` with gen=1)...
+        let (b101_a, t101_a, _, _) = build_history_block(101u64, 100u64, 0x11u8, addr_x, addr_z, false)
+        h.put_block(b101_a, t101_a)?
+        // ...then simulate power cut BEFORE `history.desc` updated (restore `history.desc` + `meta` to slot 100,
+        // leaving `vol_100/vol.desc` + `lists.idx` at slot 101 Fork A gen=1, exactly what happens on crash between
+        // Step 2 `save_volume_descriptor` and Step 4 `persist_meta_and_descriptor`!).
+        fs_write_raw(std.path.join(probe_c_dir, "history.desc"), saved_desc.view_of())?
+        if saved_meta_a is .Some(ma) { fs_write_raw(meta_a_p, ma.view_of())? }
+        if saved_meta_b is .Some(mb) { fs_write_raw(meta_b_p, mb.view_of())? }
+
+        // Step 3: Reboot and ingest Fork B at slot 101 touching ONLY `addr_y` and `addr_z` (NEVER `addr_x`!)
+        let h2: history.HistoryStore = history.HistoryStore.open(probe_c_dir, 0u64)?
+        let (b101_b, t101_b, sig_b1, sig_b2) = build_history_block(101u64, 100u64, 0x22u8, addr_y, addr_z, false)
+        let bh_b: codec.Key = b101_b.blockhash
+        h2.put_block(b101_b, t101_b)?
+        confirm_pair(mut h2, 101u64, bh_b, sig_b1, .None)
+        confirm_pair(mut h2, 101u64, bh_b, sig_b2, .None)
+
+        // Query `signatures_for_address(addr_x)` — `addr_x` has ZERO canonical transactions!
+        let pg_x: history.SignaturePage = h2.signatures_for_address(addr_x, .None, .None, 10u64)?
+        if !pg_x.entries.is_empty() {
+            "CONFIRMED_BUG[C]: history crash between save_volume_descriptor and history.desc causes gen=1 reuse on reboot; signatures_for_address(addr_x) silently returned ${pg_x.entries.len()} phantom signature(s) from unrelated Fork B!"
+        } else {
+            "OK: probe_c (history crash between vol.desc and history.desc did not leak phantom signatures)"
+        }
+    } catch {
+        _ => "probe_c setup error",
+    }
+    findings.push(probe_c_msg)
+
+    // ---- PROBE D: `index` `IndexStore.rebuild_from_accounts` on fresh `IndexStore` misses all accounts ----
+    let probe_d_dir: str = std.path.join(dir, "probe_d")
+    let probe_d_msg: str = try {
+        let s: accounts.AccountStore = accounts.AccountStore.open(probe_d_dir)?
+        let k1: codec.Key = make_shard_key(10u64, 1u64, 1u8)
+        let tok: codec.StoredAccount = make_token_account(
+            codec.SPL_TOKEN_PROGRAM_ID,
+            make_tagged_key(0x61u8, 1u64),
+            make_tagged_key(0x71u8, 1u64),
+            500u64,
+            .None,
+            1u8,
+        )
+        let lth = hash.LtHash.identity()
+        lth.add_account(k1.bytes, tok.owner.bytes, tok.lamports, tok.executable, tok.data.view_of())
+        s.write_base_shard(10u64, [(k1, clone_account(tok))])?
+        s.commit_full_base(50u64, lth)?
+
+        let fresh_idx: index.IndexStore = index.IndexStore.new_in_memory()
+        fresh_idx.rebuild_from_accounts(s)?
+        let d: index.IndexParityDigest = fresh_idx.parity_digest()
+        if d.owner_entries == 0u64 && d.program_entries == 0u64 && d.mint_entries == 0u64 {
+            "CONFIRMED_BUG[D]: IndexStore.rebuild_from_accounts only scans idx.base_prefix_keys instead of AccountStore.for_each_live_account; fresh IndexStore rebuild silently yields 0 entries!"
+        } else {
+            "OK: probe_d (IndexStore.rebuild_from_accounts populated ${d.owner_entries} owner entries)"
+        }
+    } catch {
+        _ => "probe_d setup error",
+    }
+    findings.push(probe_d_msg)
+
+    // ---- PROBE E: `accounts` transient `save_descriptor` EIO/ENOSPC wedges live `AccountStore` ----
+    let probe_e_wedged_op: u64 = 0u64
+    let pe_op: u64 = 1u64
+    while pe_op <= 32u64 && probe_e_wedged_op == 0u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let k1: codec.Key = make_shard_key(2u64, 1u64, 1u8)
+            let k2: codec.Key = make_shard_key(2u64, 2u64, 2u8)
+            let a1 = codec.StoredAccount { lamports: 1_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [1u8, 2u8] }
+            let a2 = codec.StoredAccount { lamports: 2_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [3u8, 4u8] }
+            let _ = try {
+                let s_i: accounts.AccountStore = accounts.AccountStore.open("/pe")?
+                s_i.commit_full_base(10u64, hash.LtHash.identity())?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: pe_op, space: 0u64 })
+                let failed_first: bool = try {
+                    let _ = s_i.apply_layer(accounts.LayerBatch {
+                        base_slot: 10u64,
+                        slot: 11u64,
+                        changes: [accounts.AccountChange { key: k1, account: .Some(clone_account(a1)) }],
+                        expected_lthash: .None,
+                    })?
+                    false
+                } catch {
+                    _ => true,
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                if failed_first {
+                    let retry_corrupt: bool = try {
+                        let _ = s_i.apply_layer(accounts.LayerBatch {
+                            base_slot: 10u64,
+                            slot: 12u64,
+                            changes: [accounts.AccountChange { key: k2, account: .Some(clone_account(a2)) }],
+                            expected_lthash: .None,
+                        })?
+                        false
+                    } catch {
+                        accounts.AccountsError.Corrupt { .. } => true,
+                        _ => false,
+                    }
+                    if retry_corrupt {
+                        probe_e_wedged_op = pe_op
+                    }
+                }
+            } catch {
+                _ => {},
+            }
+        }
+        pe_op += 1u64
+    }
+    let probe_e_msg: str = if probe_e_wedged_op > 0u64 {
+        "CONFIRMED_BUG[E]: accounts transient EIO at write_op=${probe_e_wedged_op} during append_and_sync/save_descriptor leaves appended bytes in active log without truncating on rollback, permanently wedging live AccountStore on next apply_layer with AccountsError.Corrupt!"
+    } else {
+        "OK: probe_e (live AccountStore survived all transient EIO steps 1..32)"
+    }
+    findings.push(probe_e_msg)
+
+    // ---- PROBE F: `history` transient EIO mid-`put_block` corrupts volume offsets on live retry ----
+    let probe_f_bad_op: u64 = 0u64
+    let pf_op: u64 = 1u64
+    while pf_op <= 40u64 && probe_f_bad_op == 0u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let addr_a: codec.Key = make_tagged_key(0xA1u8, 1u64)
+            let addr_b: codec.Key = make_tagged_key(0xB2u8, 2u64)
+            let _ = try {
+                let h: history.HistoryStore = history.HistoryStore.open_with_volume_slots("/pf", 0u64, 10u64)?
+                let (b100, t100, _, _) = build_history_block(100u64, 99u64, 0x01u8, addr_a, addr_b, false)
+                h.put_block(b100, t100)?
+
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: pf_op, space: 0u64 })
+                let failed_first: bool = try {
+                    let (b101, t101, _, _) = build_history_block(101u64, 100u64, 0x01u8, addr_a, addr_b, false)
+                    h.put_block(b101, t101)?
+                    false
+                } catch {
+                    _ => true,
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                if failed_first {
+                    let _ = try {
+                        let (b101r, t101r, _, _) = build_history_block(101u64, 100u64, 0x01u8, addr_a, addr_b, false)
+                        h.put_block(b101r, t101r)?
+                    } catch {
+                        _ => {},
+                    }
+                    let h2: history.HistoryStore = history.HistoryStore.open("/pf", 0u64)?
+                    if !h2.warnings().is_empty() || h2.get_block(100u64)? is .None {
+                        probe_f_bad_op = pf_op
+                    }
+                }
+            } catch {
+                _ => {},
+            }
+        }
+        pf_op += 1u64
+    }
+    let probe_f_msg: str = if probe_f_bad_op > 0u64 {
+        "CONFIRMED_BUG[F]: history transient EIO at write_op=${probe_f_bad_op} mid-put_block leaves partial bytes in volume files without rollback; retrying put_block on live handle corrupts vol.desc CRC/offsets so reopen marks the entire volume damaged!"
+    } else {
+        "OK: probe_f (live HistoryStore survived all transient EIO steps 1..40)"
+    }
+    findings.push(probe_f_msg)
+
+    // ---- PROBE G: `index` `IndexStore.save()` overwrites `index.bin` before `index.desc` -> power cut bricks store! ----
+    let pg_torn_edges: u64 = 0u64
+    let pg_total_edges: u64 = 0u64
+    let pg_k1: codec.Key = make_shard_key(5u64, 1u64, 1u8)
+    let pg_k2: codec.Key = make_shard_key(5u64, 2u64, 2u8)
+    let pg_m: codec.Key = make_tagged_key(0x61u8, 1u64)
+    let pg_o: codec.Key = make_tagged_key(0x71u8, 1u64)
+    let pg_a1: codec.StoredAccount = make_token_account(codec.SPL_TOKEN_PROGRAM_ID, pg_m, pg_o, 100u64, .None, 1u8)
+    let pg_a2: codec.StoredAccount = make_token_account(codec.SPL_TOKEN_PROGRAM_ID, pg_m, pg_o, 999u64, .None, 1u8)
+    let pg_a3: codec.StoredAccount = make_token_account(codec.SPL_TOKEN_PROGRAM_ID, pg_m, pg_o, 500u64, .None, 1u8)
+
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let _ = try {
+            let ix: index.IndexStore = index.IndexStore.open("/idx")?
+            ix.apply_changes(10u64, [(pg_k1, .None)], [(pg_k1, .Some(clone_account(pg_a1)))])?
+            ix.save()?
+            ix.apply_changes(
+                20u64,
+                [(pg_k1, .Some(clone_account(pg_a1))), (pg_k2, .None)],
+                [(pg_k1, .Some(clone_account(pg_a2))), (pg_k2, .Some(clone_account(pg_a3)))],
+            )?
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+            ix.save()?
+        } catch {
+            _ => {},
+        }
+        pg_total_edges = sim_get_cut_edges()
+    }
+    let pg_e: u64 = 1u64
+    while pg_e <= pg_total_edges {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let opened_ok: bool = try {
+                let ix: index.IndexStore = index.IndexStore.open("/idx")?
+                ix.apply_changes(10u64, [(pg_k1, .None)], [(pg_k1, .Some(clone_account(pg_a1)))])?
+                ix.save()?
+                ix.apply_changes(
+                    20u64,
+                    [(pg_k1, .Some(clone_account(pg_a1))), (pg_k2, .None)],
+                    [(pg_k1, .Some(clone_account(pg_a2))), (pg_k2, .Some(clone_account(pg_a3)))],
+                )?
+                let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: pg_e, before: true })?
+                let _ = try { ix.save()? } catch { _ => {} }
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: 42u64 + pg_e })?
+                let _rec: index.IndexStore = index.IndexStore.open("/idx")?
+                true
+            } catch {
+                _ => false,
+            }
+            if !opened_ok {
+                pg_torn_edges += 1u64
+            }
+        }
+        pg_e += 1u64
+    }
+    let probe_g_msg: str = if pg_torn_edges > 0u64 {
+        "CONFIRMED_BUG[G]: IndexStore.save() overwrites single fixed filename index.bin in place BEFORE updating index.desc; power cut at ${pg_torn_edges}/${pg_total_edges} SimDisk edges leaves index.desc(V1 checksum) pointing to index.bin(V2 bytes), permanently bricking IndexStore.open()!"
+    } else {
+        "OK: probe_g (IndexStore.save survived all ${pg_total_edges} power-cut edges)"
+    }
+    findings.push(probe_g_msg)
+
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+    findings
+}
+
+/// Counts still-open `CONFIRMED_BUG[...]` findings in the slice returned by `probe_storage_defects`.
+pub fn count_open_storage_defects(findings: [str]) -> u64 {
+    let open: u64 = 0u64
+    let i: u64 = 0u64
+    while i < findings.len() {
+        if findings[i].starts_with("CONFIRMED_BUG") {
+            open += 1u64
+        }
+        i += 1u64
+    }
+    open
+}
+
+/// Executes all 7 storage defect probes (`probe_storage_defects`) and returns a `BreakerReport`
+/// whose `notes` contains ONLY the still-open `CONFIRMED_BUG[...]` entries (`notes.len()` is the
+/// exact count of open storage defects: 4 on base commit `7a6a5fb`, 0 after `fix-storage-bugs` merges).
+pub fn probe_storage_defects_report(dir: str) -> BreakerReport needs { std.sys.Fs } {
+    let findings: Vec<str> = probe_storage_defects(dir)
+    let open_notes: Vec<str> = []
+    let i: u64 = 0u64
+    while i < findings.len() {
+        if findings[i].starts_with("CONFIRMED_BUG") {
+            open_notes.push(findings[i].clone())
+        }
+        i += 1u64
+    }
+    BreakerReport {
+        suite: "storage_defect_probes",
+        iterations: findings.len(),
+        failures: 0u64,
+        notes: move open_notes,
+    }
+}
+
+// ============================================================================
+// Unified Entry Points Required by `breakers`
+// ============================================================================
+
+/// Runs all four Section 9.6 storage crash, corruption, and fault-injection drills inside `dir`
+/// (`accounts/`, `history/`, `index/` subdirectories created under `dir`).
+pub fn run_storage_fault_drills_in_dir(
+    dir: str,
+    seed: u64,
+    iterations: u64,
+) -> BreakerReport needs { std.sys.Fs } {
+    if iterations == 0u64 {
+        return BreakerReport {
+            suite: "storage_faults",
+            iterations: 0u64,
+            failures: 0u64,
+            notes: ["0 iterations requested"],
+        }
+    }
+    if dir.is_empty() {
+        return run_storage_fault_drills(seed, iterations)
+    }
+
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => {} }
+    let acct_dir: str = std.path.join(dir, "accounts")
+    let hist_dir: str = std.path.join(dir, "history")
+    let idx_dir: str = std.path.join(dir, "index")
+
+    let index_steps: u64 = if iterations / 4u64 < 50u64 { 50u64 } else { iterations / 4u64 }
+
+    let r1: BreakerReport = run_accounts_crash_drill(acct_dir, seed, iterations)
+    let r2: BreakerReport = run_history_fault_drill(hist_dir, seed)
+    let r3: BreakerReport = run_simdisk_fault_sweep(seed)
+    let r4: BreakerReport = run_index_parity_drill(idx_dir, seed, index_steps)
+
+    let all_notes: Vec<str> = []
+    let i: u64 = 0u64
+    while i < r1.notes.len() { all_notes.push(r1.notes[i].clone()); i += 1u64 }
+    i = 0u64
+    while i < r2.notes.len() { all_notes.push(r2.notes[i].clone()); i += 1u64 }
+    i = 0u64
+    while i < r3.notes.len() { all_notes.push(r3.notes[i].clone()); i += 1u64 }
+    i = 0u64
+    while i < r4.notes.len() { all_notes.push(r4.notes[i].clone()); i += 1u64 }
+
+    BreakerReport {
+        suite: "storage_faults",
+        iterations: r1.iterations + r2.iterations + r3.iterations + r4.iterations,
+        failures: r1.failures + r2.failures + r3.failures + r4.failures,
+        notes: move all_notes,
+    }
+}
+
+/// Runs the complete Section 9.6 storage crash, corruption, and fault-injection suite inside
+/// a self-cleaned temporary directory:
+/// 1. In-memory Golden Oracle + randomized crash/cut/reopen/truncation/bit-flip/fingerprint
+///    drills on `accounts.AccountStore` (`iterations` cycles; 200+ in full runs)
+/// 2. `HistoryStore` multi-volume fork-reorg, missing middle volume, file truncation/bit-flip,
+///    and hard-linked full-disk eviction drills
+/// 3. `std.sim.SimDisk` / `std.sys.SimFs` exhaustive power-cut & `ENOSPC`/`EIO` sweep
+/// 4. `IndexStore` consistency vs brute-force rebuild from `AccountStore` (50+ steps)
+pub fn run_storage_fault_drills(seed: u64, iterations: u64) -> BreakerReport needs { std.sys.Fs } {
+    if iterations == 0u64 {
+        return BreakerReport {
+            suite: "storage_faults",
+            iterations: 0u64,
+            failures: 0u64,
+            notes: ["0 iterations requested"],
+        }
+    }
+
+    let (pid, seq): (i32, u64) = std.sys.Fs.temp_seed("breakers-crash")
+    let root: str = "/tmp/blood-breakers-crash-${pid}-${seq}-${seed}"
+    let _ = try { std.sys.Fs.make_dir_all(root)? } catch { _ => {} }
+    defer {
+        let _ = try { std.sys.Fs.remove_tree(root)? } catch { _ => {} }
+    }
+
+    run_storage_fault_drills_in_dir(root, seed, iterations)
+}

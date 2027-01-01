@@ -1,0 +1,106 @@
+/// Rows that come after those of their block: an address has each of its transactions once, wherever the rows stand.
+namespace history
+
+priv fn put_late(mut h: HistoryStore, late: [LateRows]) -> u64 needs { std.sys.Fs } fails { HistoryError } {
+    let taken: u64 = 0u64
+    let plans = h.plan_late_rows(late)
+    for plan in move plans {
+        let log_end = write_late_rows(plan)?
+        taken += h.take_late_rows(move plan, log_end)
+    }
+    taken
+}
+
+priv fn late_of(slot: u64, b: codec.Key, c: codec.Key) -> LateRows {
+    LateRows { slot, blockhash: make_key(0xA7u8, slot), rows: [(b, [4u32, 1u32]), (c, [4u32, 1u32])] }
+}
+
+/// `b` has the second transaction of every block, and of the blocks in `late` the first one too. `c` has only those.
+priv fn assert_lists(mut h: HistoryStore, put: [PutSigs], late: [u64], b: codec.Key, c: codec.Key) needs { std.sys.Fs } fails { HistoryError } {
+    let want_b: Vec<codec.Signature> = []
+    let want_c: Vec<codec.Signature> = []
+    for i in 0u64..put.len() {
+        let p = put[put.len() - 1u64 - i]
+        let is_late = false
+        for l in 0u64..late.len() { if late[l] == p.slot { is_late = true } }
+        want_b.push(p.second)
+        if is_late {
+            want_b.push(p.first)
+            want_c.push(p.second)
+            want_c.push(p.first)
+        }
+    }
+    let page_b = h.signatures_for_address_include_unverified(b, .None, .None, 1_000u64)?
+    assert page_b.entries.len() == want_b.len()
+    for i in 0u64..want_b.len() { assert page_b.entries[i].signature == want_b[i] }
+    let page_c = h.signatures_for_address_include_unverified(c, .None, .None, 1_000u64)?
+    assert page_c.entries.len() == want_c.len()
+    for i in 0u64..want_c.len() { assert page_c.entries[i].signature == want_c[i] }
+    // Page by page it is the same.
+    let before: Option<codec.Signature> = .None
+    for i in 0u64..want_c.len() {
+        let one = h.signatures_for_address_include_unverified(c, before, .None, 1u64)?
+        assert one.entries.len() == 1u64 && one.entries[0].signature == want_c[i]
+        before = .Some(want_c[i])
+    }
+}
+
+test "late rows: in memory and after a start, written once or twice" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("late-rows-")?
+        defer tmp.close_quiet()
+        let a = make_key(0x41u8, 1u64)
+        let b = make_key(0x42u8, 2u64)
+        let c = make_key(0x43u8, 3u64)
+        let put: Vec<PutSigs> = []
+        {
+            let h = HistoryStore.open(tmp.path(), 0u64)?
+            for slot in 501u64..505u64 { put.push(put_like_the_writer(mut h, slot, a, b)?) }
+            assert put_late(mut h, [late_of(502u64, b, c)])? == 2u64
+            assert_lists(mut h, put.view_of(), [502u64], b, c)?
+            assert put_late(mut h, [late_of(502u64, b, c), late_of(503u64, b, c)])? == 4u64
+            assert_lists(mut h, put.view_of(), [502u64, 503u64], b, c)?
+            // A block that nobody has, and one with another hash.
+            let other = LateRows { slot: 504u64, blockhash: make_key(0x01u8, 504u64), rows: [(c, [4u32])] }
+            assert put_late(mut h, [late_of(777u64, b, c), move other])? == 0u64
+            assert_lists(mut h, put.view_of(), [502u64, 503u64], b, c)?
+        }
+        let again = HistoryStore.open(tmp.path(), 0u64)?
+        assert again.warnings().is_empty()
+        assert_lists(mut again, put.view_of(), [502u64, 503u64], b, c)?
+    }
+}
+
+test "late rows: while the index is sorted, and for blocks whose rows stand in a file already" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("late-rows-")?
+        defer tmp.close_quiet()
+        let a = make_key(0x51u8, 1u64)
+        let b = make_key(0x52u8, 2u64)
+        let c = make_key(0x53u8, 3u64)
+        let put: Vec<PutSigs> = []
+        {
+            let h = HistoryStore.open(tmp.path(), 0u64)?
+            h.set_active_flush_threshold(4u64, 0u64)
+            for slot in 501u64..505u64 { put.push(put_like_the_writer(mut h, slot, a, b)?) }
+            let .Some(run) = h.next_index_run() else { fail HistoryError.NotYet { what: "four blocks ask for a run" } }
+            let files = sort_index_run(run)?
+            assert put_late(mut h, [late_of(502u64, b, c)])? == 2u64
+            finish_run(mut h, run, move files)?
+            assert_lists(mut h, put.view_of(), [502u64], b, c)?
+            assert put_late(mut h, [late_of(503u64, b, c)])? == 2u64
+            for slot in 505u64..507u64 { put.push(put_like_the_writer(mut h, slot, a, b)?) }
+            assert_lists(mut h, put.view_of(), [502u64, 503u64], b, c)?
+            for slot in 507u64..510u64 { put.push(put_like_the_writer(mut h, slot, a, b)?) }
+            assert sort_all_waiting(mut h)? >= 1u64
+            assert_lists(mut h, put.view_of(), [502u64, 503u64], b, c)?
+            // The rows of all these blocks stand in files now.
+            assert put_late(mut h, [late_of(501u64, b, c), late_of(508u64, b, c)])? == 4u64
+            assert_lists(mut h, put.view_of(), [501u64, 502u64, 503u64, 508u64], b, c)?
+        }
+        let again = HistoryStore.open(tmp.path(), 0u64)?
+        assert again.warnings().is_empty()
+        assert_lists(mut again, put.view_of(), [501u64, 502u64, 503u64, 508u64], b, c)?
+        assert_everything_there(mut again, put.view_of(), a)?
+    }
+}

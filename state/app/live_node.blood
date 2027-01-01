@@ -1,0 +1,2252 @@
+/// Live Blood Node feeder:
+/// - Polls `GET <NODE_URL>/live` every 2 seconds to track the live network slot, verified blocks,
+///   and node restart / reconnect events (uptime drop, identity/session change, `prophet.turns == 0`,
+///   `prophet.updates` reset, or HTTP recovery after outage).
+/// - Pushes rolling 256-turn `BSCH` v1 leader schedule frames (`POST <NODE_URL>/internal/schedule`)
+///   every 12 seconds and immediately on schedule/epoch changes (including next-epoch stakes
+///   straddling an epoch boundary) or node restart / reconnect.
+/// - Pushes epoch BLS validator key tables (`BBLS` v1) to `POST <NODE_URL>/internal/votor-epoch`
+///   on startup, on epoch or BLS table change (including next-epoch promotion across epoch boundary),
+///   on node restart / reconnect, and on the 12-second periodic safety tick.
+/// - Sends `X-Send-Key: <SEND_KEY>` strictly to `NODE_URL` only (never follows redirects, never
+///   logs `SEND_KEY`, and never echoes untrusted response bodies into error strings).
+/// - Validates all external HTTP response sizes strictly before allocating body memory.
+/// - Runs on a dedicated `"live-node"` OS thread that never blocks the RPC event loop, survives
+///   node outages / HTTP 5xx / restarts cleanly, and exits within `<= 1 s` when `stop_flag` fires.
+namespace state_app
+
+// ============================================================================
+// Constants & Timing Configuration
+// ============================================================================
+
+/// Interval between `GET <NODE_URL>/live` polls (2 seconds).
+pub const LIVE_POLL_INTERVAL_MS: u64 = 2_000
+
+/// Interval between periodic rolling 256-turn `BSCH` v1 pushes (12 seconds).
+pub const LIVE_SCHEDULE_PUSH_INTERVAL_MS: u64 = 12_000
+
+/// Bounded TCP connect timeout to `NODE_URL` (750 ms so shutdown stays strictly <= 1 s).
+pub const LIVE_HTTP_CONNECT_TIMEOUT_MS: u64 = 750
+
+/// Bounded total I/O timeout per HTTP request to `NODE_URL` (3 seconds, interruptible on `stop_flag`).
+pub const LIVE_HTTP_IO_TIMEOUT_MS: u64 = 3_000
+
+/// Strict pre-allocation ceiling for `GET <NODE_URL>/live` response bodies (1 MiB).
+pub const LIVE_MAX_BODY_BYTES: u64 = 1_048_576
+
+/// Strict pre-allocation ceiling for `/internal/schedule` and `/internal/votor-epoch` acks (16 KiB).
+pub const LIVE_INTERNAL_ACK_MAX_BYTES: u64 = 16_384
+
+/// Strict ceiling for HTTP response headers before `\r\n\r\n` (16 KiB).
+pub const LIVE_MAX_HEADER_BYTES: u64 = 16_384
+
+/// Maximum number of 4-slot leader turns encoded per `BSCH` v1 push (256 turns = 1,024 slots).
+pub const LIVE_BSCH_TURNS_PER_PUSH: u64 = 256
+
+/// Lookback turns behind the current turn included in each `BSCH` v1 push (matches `schedule.rs`).
+pub const LIVE_BSCH_LOOKBACK_TURNS: u64 = 32
+
+/// Immediate push threshold when the observed turn jumps away from the last pushed turn.
+pub const LIVE_BSCH_JUMP_TURNS: u64 = 64
+
+/// Conservative slot advancement rate while verified blocks pause (230 ms / slot).
+pub const LIVE_SLOT_ESTIMATE_MS: u64 = 230
+
+/// Maximum BLS validators accepted by Blood Node `POST /internal/votor-epoch` (`node/votor.blood`).
+pub const LIVE_NODE_BBLS_MAX_VALIDATORS: u64 = 8_192
+
+/// Maximum HTTP body accepted by Blood Node `POST /internal/votor-epoch` (1 MiB).
+pub const LIVE_NODE_BBLS_POST_MAX: u64 = 1_048_576
+
+priv const LIVE_STOP_SLICE_NS: u64 = 50_000_000
+priv const LIVE_RECV_CHUNK_BYTES: u64 = 16_384
+priv const LIVE_STRICT_MIN_MATCHED_TURNS: u64 = 4
+priv const LIVE_MAX_AUDITED_TURNS: u64 = 8_192
+
+/// Configurable timing and body-limit parameters for the `"live-node"` feeder thread.
+@derive(Copy, Eq)
+pub struct LiveNodeTiming {
+    pub live_poll_ms: u64
+    pub schedule_push_ms: u64
+    pub connect_timeout_ms: u64
+    pub io_timeout_ms: u64
+    pub live_max_body_bytes: u64
+}
+
+/// Production timing (2 s `/live`, 12 s `BSCH`, 1 MiB `/live` cap).
+pub fn LiveNodeTiming.production() -> LiveNodeTiming {
+    LiveNodeTiming {
+        live_poll_ms: LIVE_POLL_INTERVAL_MS,
+        schedule_push_ms: LIVE_SCHEDULE_PUSH_INTERVAL_MS,
+        connect_timeout_ms: LIVE_HTTP_CONNECT_TIMEOUT_MS,
+        io_timeout_ms: LIVE_HTTP_IO_TIMEOUT_MS,
+        live_max_body_bytes: LIVE_MAX_BODY_BYTES,
+    }
+}
+
+// ============================================================================
+// Endpoint URL Parsing (`NODE_URL`)
+// ============================================================================
+
+/// Parsed `http://` destination for Blood Node (`NODE_URL`).
+@derive(Eq)
+pub struct LiveNodeEndpoint {
+    pub host: str
+    pub port: u16
+    pub base_path: str
+}
+
+/// Builds a request path under `ep.base_path` (e.g. `"/live"` -> `"/prefix/live"` or `"/live"`).
+pub fn LiveNodeEndpoint.path_for(ep: LiveNodeEndpoint, suffix: str) -> str {
+    if ep.base_path.is_empty() {
+        suffix.clone()
+    } else {
+        "${ep.base_path}${suffix}"
+    }
+}
+
+priv fn ln_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ln_has_ctl_or_space(raw: [u8]) -> bool {
+    for b in raw {
+        if b <= 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ln_has_header_ctl(s: str) -> bool {
+    let raw: [u8] = s
+    for b in raw {
+        if b == '\r' || b == '\n' || b == '\0' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ln_parse_u64_strict(raw: [u8]) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 20u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for b in raw {
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit = (b - '0').to_u64()
+        let mul = std.u64.checked_mul(acc, 10u64) catch { std.Overflow => return .None }
+        acc = std.u64.checked_add(mul, digit) catch { std.Overflow => return .None }
+    }
+    .Some(acc)
+}
+
+priv fn ln_bytes_to_str(raw: [u8]) -> Option<str> {
+    match try std.bytes.to_str(raw) {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn ln_starts_with_ci(raw: [u8], prefix: [u8]) -> bool {
+    if raw.len() < prefix.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if ln_ascii_lower(raw[i]) != ln_ascii_lower(prefix[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ln_resolve_addr(host: str, port: u16) -> Result<std.sys.SocketAddr, str> {
+    if host == "localhost" {
+        return .Ok(std.sys.SocketAddr.localhost(port))
+    }
+    match try std.sys.SocketAddr.parse_ip(host, port) {
+        .Ok(addr) => .Ok(addr),
+        .Err(_) => .Err("NODE_URL host must be an IPv4/IPv6 literal or localhost"),
+    }
+}
+
+/// Parses `NODE_URL` (`http://host[:port][/prefix]` or bare `host:port`) into a validated
+/// `LiveNodeEndpoint`. Rejects `https://`, userinfo, query strings, fragments, and invalid hosts.
+pub fn parse_live_node_url(raw_url: str) -> Result<LiveNodeEndpoint, str> {
+    let trimmed = raw_url.trim()
+    if trimmed.is_empty() {
+        return .Err("NODE_URL is empty")
+    }
+    let raw: [u8] = trimmed
+    if ln_has_ctl_or_space(raw) {
+        return .Err("NODE_URL contains invalid whitespace or control characters")
+    }
+
+    let start: u64 = 0u64
+    if ln_starts_with_ci(raw, b"http://") {
+        start = 7u64
+    } else if ln_starts_with_ci(raw, b"https://") {
+        return .Err("NODE_URL must use plain http://")
+    } else {
+        // Reject unknown schemes containing `://`.
+        let sep = std.bytes.find(raw, 0u64, raw.len(), b"://")
+        if sep < raw.len() {
+            return .Err("NODE_URL uses an unsupported scheme")
+        }
+    }
+
+    let rest = raw[start..raw.len()]
+    if rest.is_empty() {
+        return .Err("NODE_URL is missing host")
+    }
+
+    // Disallow query or fragment components on base URL.
+    if std.bytes.find_byte(rest, 0u64, rest.len(), '?') < rest.len()
+        || std.bytes.find_byte(rest, 0u64, rest.len(), '#') < rest.len()
+    {
+        return .Err("NODE_URL must not contain query or fragment")
+    }
+
+    let slash_idx = std.bytes.find_byte(rest, 0u64, rest.len(), '/')
+    let authority = rest[0u64..slash_idx]
+    let path_raw = if slash_idx < rest.len() { rest[slash_idx..rest.len()] } else { b"" }
+
+    if authority.is_empty() {
+        return .Err("NODE_URL is missing authority")
+    }
+    if std.bytes.find_byte(authority, 0u64, authority.len(), '@') < authority.len() {
+        return .Err("NODE_URL must not embed userinfo")
+    }
+
+    let host_str = ""
+    let port_u16: u16 = 80u16
+    if authority[0] == '[' {
+        let close_idx = std.bytes.find_byte(authority, 1u64, authority.len(), ']')
+        if close_idx >= authority.len() {
+            return .Err("NODE_URL has unclosed IPv6 bracket")
+        }
+        let .Some(h) = ln_bytes_to_str(authority[1u64..close_idx]) else {
+            return .Err("NODE_URL IPv6 host is not valid UTF-8")
+        }
+        host_str = move h
+        let after = close_idx + 1u64
+        if after < authority.len() {
+            if authority[after] != ':' {
+                return .Err("NODE_URL has trailing bytes after IPv6 host")
+            }
+            let .Some(p) = ln_parse_u64_strict(authority[(after + 1u64)..authority.len()]) else {
+                return .Err("NODE_URL port is invalid")
+            }
+            if p == 0u64 || p > 65_535u64 {
+                return .Err("NODE_URL port out of range")
+            }
+            port_u16 = p.to_u16()
+        }
+    } else {
+        let colon_idx = std.bytes.find_byte(authority, 0u64, authority.len(), ':')
+        if colon_idx < authority.len() {
+            let .Some(h) = ln_bytes_to_str(authority[0u64..colon_idx]) else {
+                return .Err("NODE_URL host is not valid UTF-8")
+            }
+            host_str = move h
+            let .Some(p) = ln_parse_u64_strict(authority[(colon_idx + 1u64)..authority.len()]) else {
+                return .Err("NODE_URL port is invalid")
+            }
+            if p == 0u64 || p > 65_535u64 {
+                return .Err("NODE_URL port out of range")
+            }
+            port_u16 = p.to_u16()
+        } else {
+            let .Some(h) = ln_bytes_to_str(authority) else {
+                return .Err("NODE_URL host is not valid UTF-8")
+            }
+            host_str = move h
+        }
+    }
+
+    if host_str.is_empty() {
+        return .Err("NODE_URL host is empty")
+    }
+    if ln_resolve_addr(host_str, port_u16) is .Err(msg) {
+        return .Err(msg)
+    }
+
+    // Trim trailing slashes from optional base path prefix.
+    let path_end = path_raw.len()
+    while path_end > 0u64 && path_raw[path_end - 1u64] == '/' {
+        path_end -= 1u64
+    }
+    let base_path = if path_end == 0u64 {
+        ""
+    } else {
+        let .Some(bp) = ln_bytes_to_str(path_raw[0u64..path_end]) else {
+            return .Err("NODE_URL path is not valid UTF-8")
+        }
+        move bp
+    }
+
+    .Ok(LiveNodeEndpoint {
+        host: move host_str,
+        port: port_u16,
+        base_path: move base_path,
+    })
+}
+
+// ============================================================================
+// Strict, Bounded, Interruptible, Secret-Safe HTTP/1.1 Client
+// ============================================================================
+
+/// Error returned by HTTP exchanges with `NODE_URL`. Never carries `SEND_KEY` or raw response text.
+@derive(Eq)
+pub enum LiveHttpError {
+    BadUrl { msg: str }
+    ConnectFailed { msg: str }
+    Stopped
+    Timeout
+    ResponseTooLarge { limit: u64 }
+    MalformedResponse { msg: str }
+    Io { msg: str }
+}
+
+/// Returns a human-readable, secret-free diagnostic message for `LiveHttpError`.
+pub fn LiveHttpError.message(e: LiveHttpError) -> str {
+    match e {
+        .BadUrl { msg } => "invalid node url: ${msg}",
+        .ConnectFailed { msg } => "node connect failed: ${msg}",
+        .Stopped => "live-node feeder stopped",
+        .Timeout => "node http request timed out",
+        .ResponseTooLarge { limit } => "node http response exceeded limit (${limit} bytes)",
+        .MalformedResponse { msg } => "malformed node http response: ${msg}",
+        .Io { msg } => "node http io error: ${msg}",
+    }
+}
+
+/// Formats a secret-free status error for non-2xx responses from `NODE_URL`.
+/// Intentionally omits headers and raw response body so `SEND_KEY` can never leak into logs.
+pub fn format_live_http_status_error(method: str, path: str, status: u16) -> str {
+    "${method} ${path} returned HTTP ${status}"
+}
+
+priv struct RawHeadMeta {
+    status: u16
+    content_length: Option<u64>
+    is_chunked: bool
+    bodyless: bool
+    body_start: u64
+}
+
+priv fn ln_trim_ows(raw: [u8]) -> [u8] {
+    let from: u64 = 0u64
+    let to = raw.len()
+    while from < to && (raw[from] == ' ' || raw[from] == '\t') {
+        from += 1u64
+    }
+    while to > from && (raw[to - 1u64] == ' ' || raw[to - 1u64] == '\t') {
+        to -= 1u64
+    }
+    raw[from..to]
+}
+
+priv fn ln_bytes_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if ln_ascii_lower(a[i]) != ln_ascii_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ln_bytes_contains_ci(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if hay.len() < needle.len() {
+        return false
+    }
+    let last = hay.len() - needle.len()
+    for i in 0u64..(last + 1u64) {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if ln_ascii_lower(hay[i + j]) != ln_ascii_lower(needle[j]) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+/// Inspects raw HTTP/1.1 response headers as soon as `\r\n\r\n` arrives, validating `Content-Length`
+/// strictly BEFORE allocating or reading any body bytes.
+priv fn ln_inspect_response_head(
+    buf: [u8],
+    max_body: u64,
+) -> Option<RawHeadMeta> fails { LiveHttpError } {
+    let hdr_end = std.bytes.find(buf, 0u64, buf.len(), b"\r\n\r\n")
+    if hdr_end >= buf.len() {
+        if buf.len() > LIVE_MAX_HEADER_BYTES {
+            fail LiveHttpError.ResponseTooLarge { limit: LIVE_MAX_HEADER_BYTES }
+        }
+        return .None
+    }
+    if hdr_end > LIVE_MAX_HEADER_BYTES {
+        fail LiveHttpError.ResponseTooLarge { limit: LIVE_MAX_HEADER_BYTES }
+    }
+
+    let head = buf[0u64..hdr_end]
+    let first_crlf = std.bytes.find(head, 0u64, head.len(), b"\r\n")
+    let status_line = head[0u64..first_crlf]
+    if status_line.len() < 12u64 {
+        fail LiveHttpError.MalformedResponse { msg: "truncated status line" }
+    }
+    if !status_line[0u64..8u64].eq(b"HTTP/1.1") && !status_line[0u64..8u64].eq(b"HTTP/1.0") {
+        fail LiveHttpError.MalformedResponse { msg: "unsupported HTTP version" }
+    }
+    if status_line[8] != ' ' {
+        fail LiveHttpError.MalformedResponse { msg: "malformed status line" }
+    }
+    let .Some(code_u64) = ln_parse_u64_strict(status_line[9u64..12u64]) else {
+        fail LiveHttpError.MalformedResponse { msg: "invalid HTTP status code" }
+    }
+    if code_u64 < 100u64 || code_u64 > 599u64 {
+        fail LiveHttpError.MalformedResponse { msg: "HTTP status code out of range" }
+    }
+    let status = code_u64.to_u16()
+    let bodyless = (status >= 100u16 && status < 200u16) || status == 204u16 || status == 304u16
+
+    let content_length: Option<u64> = .None
+    let is_chunked = false
+    let pos = if first_crlf < head.len() { first_crlf + 2u64 } else { head.len() }
+    let hdr_count: u64 = 0u64
+    while pos < head.len() {
+        hdr_count += 1u64
+        if hdr_count > 128u64 {
+            fail LiveHttpError.MalformedResponse { msg: "too many HTTP response headers" }
+        }
+        let line_end = std.bytes.find(head, pos, head.len(), b"\r\n")
+        let line = head[pos..line_end]
+        pos = if line_end < head.len() { line_end + 2u64 } else { head.len() }
+        if line.is_empty() {
+            continue
+        }
+        let colon = std.bytes.find_byte(line, 0u64, line.len(), ':')
+        if colon == 0u64 || colon >= line.len() {
+            fail LiveHttpError.MalformedResponse { msg: "malformed HTTP response header line" }
+        }
+        let name = line[0u64..colon]
+        let val = ln_trim_ows(line[(colon + 1u64)..line.len()])
+        if ln_bytes_eq_ci(name, b"content-length") {
+            let .Some(cl) = ln_parse_u64_strict(val) else {
+                fail LiveHttpError.MalformedResponse { msg: "invalid Content-Length header" }
+            }
+            if content_length is .Some(prev) {
+                if prev != cl {
+                    fail LiveHttpError.MalformedResponse { msg: "conflicting Content-Length headers" }
+                }
+            }
+            if cl > max_body {
+                fail LiveHttpError.ResponseTooLarge { limit: max_body }
+            }
+            content_length = .Some(cl)
+        } else if ln_bytes_eq_ci(name, b"transfer-encoding") {
+            if ln_bytes_contains_ci(val, b"chunked") {
+                is_chunked = true
+            }
+        }
+    }
+
+    if is_chunked && content_length is .Some(_) {
+        fail LiveHttpError.MalformedResponse { msg: "response has both Transfer-Encoding and Content-Length" }
+    }
+
+    .Some(RawHeadMeta {
+        status,
+        content_length,
+        is_chunked,
+        bodyless,
+        body_start: hdr_end + 4u64,
+    })
+}
+
+priv fn ln_wait_slice_ns(ns: u64) {
+    let wf = std.sync.WaitFlag.new()
+    let _ = wf.wait_timeout(ns)
+    wf.close()
+}
+
+priv fn ln_build_request_bytes(
+    ep: LiveNodeEndpoint,
+    method: str,
+    path: str,
+    content_type: str,
+    body: [u8],
+    send_key: str,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    out.push_str(method)
+    out.push_byte(' ')
+    out.push_str(path)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    if ep.host.contains(":") {
+        out.push_byte('[')
+        out.push_str(ep.host)
+        out.push_byte(']')
+    } else {
+        out.push_str(ep.host)
+    }
+    out.push_byte(':')
+    out.push_u64(ep.port.to_u64())
+    out.push_str("\r\nUser-Agent: blood-state-live-node/0.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
+    if !content_type.is_empty() {
+        out.push_str("Content-Type: ")
+        out.push_str(content_type)
+        out.push_str("\r\n")
+    }
+    if !send_key.is_empty() && !ln_has_header_ctl(send_key) {
+        out.push_str("X-Send-Key: ")
+        out.push_str(send_key)
+        out.push_str("\r\n")
+    }
+    if method == "POST" || !body.is_empty() {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len())
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if !body.is_empty() {
+        out.push_bytes(body)
+    }
+    out
+}
+
+/// Sends one HTTP/1.1 request to `ep` with strict pre-allocation response size validation,
+/// bounded connect/IO timeouts, and immediate `stop_flag` cancellation.
+/// Never follows redirects and never puts `send_key` into errors.
+pub fn live_http_exchange(
+    ep: LiveNodeEndpoint,
+    method: str,
+    path: str,
+    content_type: str,
+    body: [u8],
+    send_key: str,
+    max_resp_body: u64,
+    connect_timeout_ms: u64,
+    io_timeout_ms: u64,
+    stop_flag: evloop.StopFlag,
+) -> http.HttpResponse needs { std.sys.Net, std.sys.Clock } fails { LiveHttpError } {
+    if stop_flag.is_stopped() {
+        fail LiveHttpError.Stopped
+    }
+    let addr = match ln_resolve_addr(ep.host, ep.port) {
+        .Ok(a) => a,
+        .Err(msg) => fail LiveHttpError.BadUrl { msg },
+    }
+    let conn_ms = if connect_timeout_ms == 0u64 { LIVE_HTTP_CONNECT_TIMEOUT_MS } else { connect_timeout_ms }
+    let conn_ts = std.os.Timespec {
+        sec: (conn_ms / 1_000u64).to_i64(),
+        nsec: ((conn_ms % 1_000u64) * 1_000_000u64).to_i64(),
+    }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(conn_ts))?
+    } catch {
+        e => fail LiveHttpError.ConnectFailed { msg: "${e.kind}" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    if stop_flag.is_stopped() {
+        fail LiveHttpError.Stopped
+    }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+
+    let io_ms = if io_timeout_ms == 0u64 { LIVE_HTTP_IO_TIMEOUT_MS } else { io_timeout_ms }
+    let deadline_ns = std.sys.Clock.now().saturating_add(io_ms.saturating_mul(1_000_000u64))
+
+    // 1. Non-blocking write of request head + body.
+    let req_buf = ln_build_request_bytes(ep, method, path, content_type, body, send_key)
+    let sent: u64 = 0u64
+    let backoff_ns: u64 = 1_000_000u64
+    while sent < req_buf.len() {
+        if stop_flag.is_stopped() {
+            fail LiveHttpError.Stopped
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            fail LiveHttpError.Timeout
+        }
+        match try std.sys.Net.send_from(fd, req_buf, sent) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fail LiveHttpError.Io { msg: "peer closed during send" }
+                }
+                sent += n
+                backoff_ns = 1_000_000u64
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    ln_wait_slice_ns(backoff_ns)
+                    backoff_ns = std.num.min(backoff_ns.saturating_mul(2u64), LIVE_STOP_SLICE_NS)
+                } else {
+                    fail LiveHttpError.Io { msg: "${kind}" }
+                }
+            },
+        }
+    }
+
+    // 2. Non-blocking bounded read with strict pre-allocation header/length enforcement.
+    let inbox = std.bytes.Bytes.with_capacity(4_096u64)
+    let head_meta: Option<RawHeadMeta> = .None
+    backoff_ns = 1_000_000u64
+    loop {
+        if stop_flag.is_stopped() {
+            fail LiveHttpError.Stopped
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            fail LiveHttpError.Timeout
+        }
+
+        if head_meta is .None && !inbox.is_empty() {
+            head_meta = ln_inspect_response_head(inbox.view_of(), max_resp_body)?
+        }
+
+        if head_meta is .Some(hm) {
+            // Check wire limits strictly before reading more bytes.
+            if hm.bodyless {
+                let parsed = try {
+                    http.parse_http_response(inbox.view_of(), max_resp_body)?
+                } catch {
+                    http.HttpError.BodyTooLarge { limit } => fail LiveHttpError.ResponseTooLarge { limit },
+                    _ => fail LiveHttpError.MalformedResponse { msg: "invalid bodyless HTTP response" },
+                }
+                if parsed is .Some((resp, _)) {
+                    return resp
+                }
+            } else if hm.content_length is .Some(cl) {
+                let need_total = hm.body_start.saturating_add(cl)
+                if inbox.len() >= need_total {
+                    let parsed = try {
+                        http.parse_http_response(inbox.view_of(), max_resp_body)?
+                    } catch {
+                        http.HttpError.BodyTooLarge { limit } => fail LiveHttpError.ResponseTooLarge { limit },
+                        _ => fail LiveHttpError.MalformedResponse { msg: "invalid Content-Length HTTP response" },
+                    }
+                    if parsed is .Some((resp, _)) {
+                        return resp
+                    }
+                }
+            } else if hm.is_chunked {
+                let chunked_cap = hm.body_start.saturating_add(max_resp_body).saturating_add(65_536u64)
+                if inbox.len() > chunked_cap {
+                    fail LiveHttpError.ResponseTooLarge { limit: max_resp_body }
+                }
+                let parsed = try {
+                    http.parse_http_response(inbox.view_of(), max_resp_body)?
+                } catch {
+                    http.HttpError.BodyTooLarge { limit } => fail LiveHttpError.ResponseTooLarge { limit },
+                    _ => fail LiveHttpError.MalformedResponse { msg: "invalid chunked HTTP response" },
+                }
+                if parsed is .Some((resp, _)) {
+                    return resp
+                }
+            } else {
+                // Close-delimited body: reject as soon as body exceeds `max_resp_body`.
+                let body_seen = inbox.len().saturating_sub(hm.body_start)
+                if body_seen > max_resp_body {
+                    fail LiveHttpError.ResponseTooLarge { limit: max_resp_body }
+                }
+            }
+        }
+
+        // Compute the exact safe upper bound for this recv call.
+        let hard_cap: u64 = match head_meta {
+            .None => LIVE_MAX_HEADER_BYTES + 4u64,
+            .Some(hm) => {
+                if hm.content_length is .Some(cl) {
+                    hm.body_start.saturating_add(cl)
+                } else if hm.is_chunked {
+                    hm.body_start.saturating_add(max_resp_body).saturating_add(65_536u64)
+                } else {
+                    hm.body_start.saturating_add(max_resp_body).saturating_add(1u64)
+                }
+            },
+        }
+        if inbox.len() >= hard_cap {
+            if head_meta is .None {
+                fail LiveHttpError.ResponseTooLarge { limit: LIVE_MAX_HEADER_BYTES }
+            }
+            fail LiveHttpError.ResponseTooLarge { limit: max_resp_body }
+        }
+        let want = std.num.min(LIVE_RECV_CHUNK_BYTES, hard_cap - inbox.len())
+        match try std.sys.Net.recv_upto(fd, mut inbox, want) {
+            .Ok(got) => {
+                if got == 0u64 {
+                    if inbox.is_empty() {
+                        fail LiveHttpError.Io { msg: "peer closed before HTTP response" }
+                    }
+                    if head_meta is .None {
+                        head_meta = ln_inspect_response_head(inbox.view_of(), max_resp_body)?
+                        if head_meta is .None {
+                            fail LiveHttpError.MalformedResponse { msg: "incomplete HTTP response headers" }
+                        }
+                    }
+                    let resp = try {
+                        http.parse_http_response_eof(inbox.view_of(), max_resp_body)?
+                    } catch {
+                        http.HttpError.BodyTooLarge { limit } => fail LiveHttpError.ResponseTooLarge { limit },
+                        _ => fail LiveHttpError.MalformedResponse { msg: "truncated or malformed HTTP response" },
+                    }
+                    return resp
+                }
+                backoff_ns = 1_000_000u64
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    ln_wait_slice_ns(backoff_ns)
+                    backoff_ns = std.num.min(backoff_ns.saturating_mul(2u64), LIVE_STOP_SLICE_NS)
+                } else {
+                    fail LiveHttpError.Io { msg: "${kind}" }
+                }
+            },
+        }
+    }
+}
+
+// ============================================================================
+// Blood Node `/live` JSON Parser (`node/feed.blood` & `node/feed_blocks.blood`)
+// ============================================================================
+
+/// Parsed observation from `GET <NODE_URL>/live`.
+pub struct LiveNodeObservation {
+    pub slot: u64
+    pub blocks: Vec<(u64, codec.Key)>
+    pub uptime_secs: Option<u64>
+    pub node_id: Option<str>
+    pub session_token: Option<str>
+    pub prophet_turns: Option<u64>
+    pub prophet_updates: Option<u64>
+    pub lacks_schedule: bool
+}
+
+pub fn LiveNodeObservation.empty() -> LiveNodeObservation {
+    LiveNodeObservation {
+        slot: 0u64,
+        blocks: [],
+        uptime_secs: .None,
+        node_id: .None,
+        session_token: .None,
+        prophet_turns: .None,
+        prophet_updates: .None,
+        lacks_schedule: false,
+    }
+}
+
+priv fn ln_extract_leader_from_badge(val: codec.JsonValue) -> Option<codec.Key> {
+    match val {
+        .Array(items) => {
+            if items.len() < 2u64 {
+                return .None
+            }
+            let .Some(b58) = items[1].as_str() else { return .None }
+            match try codec.key_from_base58(b58) {
+                .Ok(k) => if k == codec.Key.zero() { .None } else { .Some(k) },
+                .Err(_) => .None,
+            }
+        },
+        .Object(_) => {
+            let b58_opt: Option<str> = match val.get_field_view("name") {
+                .Some(v) => v.as_str(),
+                .None => match val.get_field_view("pubkey") {
+                    .Some(v) => v.as_str(),
+                    .None => match val.get_field_view("leader") {
+                        .Some(v) => v.as_str(),
+                        .None => .None,
+                    },
+                },
+            }
+            let .Some(b58) = b58_opt else { return .None }
+            match try codec.key_from_base58(b58) {
+                .Ok(k) => if k == codec.Key.zero() { .None } else { .Some(k) },
+                .Err(_) => .None,
+            }
+        },
+        .Str(b58) => {
+            match try codec.key_from_base58(b58) {
+                .Ok(k) => if k == codec.Key.zero() { .None } else { .Some(k) },
+                .Err(_) => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn ln_json_token_str(val: codec.JsonValue) -> Option<str> {
+    match val {
+        .Str(s) => if s.is_empty() { .None } else { .Some(s.clone()) },
+        .Int(n) => .Some("${n}"),
+        _ => .None,
+    }
+}
+
+priv fn ln_has_block_slot(blocks: [(u64, codec.Key)], slot: u64) -> bool {
+    for i in 0u64..blocks.len() {
+        if blocks[i].0 == slot {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses `GET <NODE_URL>/live` JSON payload into a `LiveNodeObservation`.
+/// Strictly validates `body.len() <= max_body_bytes` before parsing.
+pub fn parse_live_node_observation_bounded(
+    body: [u8],
+    max_body_bytes: u64,
+) -> Result<LiveNodeObservation, str> {
+    if body.len() > max_body_bytes {
+        return .Err("live response body exceeds maximum allowed size")
+    }
+    if body.is_empty() {
+        return .Err("empty /live response body")
+    }
+    let root = match try codec.json_parse(body) {
+        .Ok(v) => move v,
+        .Err(_) => return .Err("invalid JSON in /live response"),
+    }
+    if !(root is .Object(_)) {
+        return .Err("/live response root is not a JSON object")
+    }
+
+    let slot: u64 = match root.get_field_view("slot") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+
+    let uptime_secs: Option<u64> = match root.get_field_view("up") {
+        .Some(v) => v.as_u64(),
+        .None => match root.get_field_view("uptime") {
+            .Some(v) => v.as_u64(),
+            .None => .None,
+        },
+    }
+
+    let node_id: Option<str> = match root.get_field_view("me") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => if s.is_empty() { .None } else { .Some(s.clone()) },
+            .None => .None,
+        },
+        .None => .None,
+    }
+
+    let session_token: Option<str> = match root.get_field_view("session") {
+        .Some(v) => ln_json_token_str(v),
+        .None => match root.get_field_view("sessionId") {
+            .Some(v) => ln_json_token_str(v),
+            .None => match root.get_field_view("bootId") {
+                .Some(v) => ln_json_token_str(v),
+                .None => match root.get_field_view("started") {
+                    .Some(v) => ln_json_token_str(v),
+                    .None => .None,
+                },
+            },
+        },
+    }
+
+    let prophet_turns: Option<u64> = .None
+    let prophet_updates: Option<u64> = .None
+    if root.get_field_view("prophet") is .Some(p) {
+        if p.get_field_view("turns") is .Some(tv) {
+            prophet_turns = tv.as_u64()
+        }
+        if p.get_field_view("updates") is .Some(uv) {
+            prophet_updates = uv.as_u64()
+        }
+    }
+    let lacks_schedule = prophet_turns == .Some(0u64)
+
+    let blocks: Vec<(u64, codec.Key)> = []
+
+    // Primary Blood Node `"blocks"` format:
+    // `[[slot, blockhash, [leader_id, leader_b58, client_id], ...], ...]` or `[{slot, leader}, ...]`.
+    if root.get_field_view("blocks") is .Some(.Array(arr)) {
+        for i in 0u64..arr.len() {
+            match arr[i] {
+                .Array(tuple) => {
+                    if tuple.len() < 3u64 {
+                        continue
+                    }
+                    let blk_slot = tuple[0].as_u64() ?? 0u64
+                    if blk_slot == 0u64 {
+                        continue
+                    }
+                    if ln_extract_leader_from_badge(tuple[2]) is .Some(pk) {
+                        blocks.push((blk_slot, pk))
+                    }
+                },
+                .Object(_) => {
+                    let blk_slot = match arr[i].get_field_view("slot") {
+                        .Some(sv) => sv.as_u64() ?? 0u64,
+                        .None => 0u64,
+                    }
+                    if blk_slot == 0u64 {
+                        continue
+                    }
+                    if arr[i].get_field_view("leader") is .Some(lv) {
+                        if ln_extract_leader_from_badge(lv) is .Some(pk) {
+                            blocks.push((blk_slot, pk))
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // Secondary compatibility for `"past": [{ slot, leader }]`.
+    if blocks.is_empty() {
+        if root.get_field_view("past") is .Some(.Array(arr)) {
+            for i in 0u64..arr.len() {
+                if arr[i] is .Object(_) {
+                    let blk_slot = match arr[i].get_field_view("slot") {
+                        .Some(sv) => sv.as_u64() ?? 0u64,
+                        .None => 0u64,
+                    }
+                    if blk_slot == 0u64 {
+                        continue
+                    }
+                    if arr[i].get_field_view("leader") is .Some(lv) {
+                        if ln_extract_leader_from_badge(lv) is .Some(pk) {
+                            blocks.push((blk_slot, pk))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Current block on the table (`"block": { slot, phase, leader }`).
+    if root.get_field_view("block") is .Some(blk) {
+        if blk is .Object(_) {
+            let blk_slot = match blk.get_field_view("slot") {
+                .Some(sv) => sv.as_u64() ?? 0u64,
+                .None => 0u64,
+            }
+            if blk_slot > slot {
+                slot = blk_slot
+            }
+            let passed = match blk.get_field_view("phase") {
+                .Some(pv) => pv.as_str() == .Some("passed"),
+                .None => false,
+            }
+            if passed && blk_slot > 0u64 && !ln_has_block_slot(blocks.view_of(), blk_slot) {
+                if blk.get_field_view("leader") is .Some(lv) {
+                    if ln_extract_leader_from_badge(lv) is .Some(pk) {
+                        blocks.push((blk_slot, pk))
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0u64..blocks.len() {
+        if blocks[i].0 > slot {
+            slot = blocks[i].0
+        }
+    }
+
+    .Ok(LiveNodeObservation {
+        slot,
+        blocks: move blocks,
+        uptime_secs,
+        node_id: move node_id,
+        session_token: move session_token,
+        prophet_turns,
+        prophet_updates,
+        lacks_schedule,
+    })
+}
+
+/// Parses `GET <NODE_URL>/live` JSON payload using `LIVE_MAX_BODY_BYTES`.
+pub fn parse_live_node_observation(body: [u8]) -> Result<LiveNodeObservation, str> {
+    parse_live_node_observation_bounded(body, LIVE_MAX_BODY_BYTES)
+}
+
+// ============================================================================
+// Schedule & BLS Cache + BSCH v1 / BBLS v1 Payload Builders
+// ============================================================================
+
+priv struct CachedEpochSchedule {
+    epoch: u64
+    stakes_hash: [u8; 32]
+    from_frozen_stakes: bool
+    sched: leaders.EpochSchedule
+}
+
+priv struct CachedBlsFrame {
+    epoch: u64
+    frame_hash: [u8; 32]
+    validator_count: u64
+    from_frozen_stakes: bool
+    frame: Vec<u8>
+}
+
+/// Computes a fast deterministic SHA-256 fingerprint over an epoch's vote stakes
+/// so unchanged epochs never recompute 108,000 ChaCha20 turns.
+priv fn ln_fingerprint_epoch_stakes(epoch: u64, stakes: [bank.EpochVoteStake]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    let ep_le: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut ep_le, 0u64, epoch)
+    h.update(b"BLOOD_LIVE_STAKES_V1")
+    h.update(ep_le)
+    let len_le: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut len_le, 0u64, stakes.len())
+    h.update(len_le)
+    let stake_le: [u8; 8] = [0u8; 8]
+    for i in 0u64..stakes.len() {
+        let s = stakes[i]
+        h.update(s.vote_pubkey.bytes)
+        h.update(s.node_pubkey.bytes)
+        std.bytes.store_u64_le_slice(mut stake_le, 0u64, s.stake)
+        h.update(stake_le)
+        match s.bls_pubkey {
+            .Some(pk) => {
+                h.update(b"\x01")
+                h.update(pk)
+            },
+            .None => h.update(b"\x00"),
+        }
+    }
+    h.finish()
+}
+
+/// Computes a deterministic SHA-256 fingerprint over a `LeaderScheduleCache`.
+priv fn ln_fingerprint_leader_cache(sc: leaders.LeaderScheduleCache) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    let hdr: [u8; 24] = [0u8; 24]
+    std.bytes.store_u64_le_slice(mut hdr, 0u64, sc.epoch)
+    std.bytes.store_u64_le_slice(mut hdr, 8u64, sc.first_slot)
+    std.bytes.store_u64_le_slice(mut hdr, 16u64, sc.leaders.len())
+    h.update(b"BLOOD_LIVE_CACHE_V1")
+    h.update(hdr)
+    // Sample head, middle, and tail turns (or all if small) to stay O(1) on 108k-turn caches.
+    let n = sc.leaders.len()
+    if n <= 64u64 {
+        for i in 0u64..n {
+            h.update(sc.leaders[i].bytes)
+        }
+    } else {
+        for i in 0u64..16u64 {
+            h.update(sc.leaders[i].bytes)
+            h.update(sc.leaders[n - 16u64 + i].bytes)
+        }
+        let step = n / 32u64
+        for j in 0u64..32u64 {
+            h.update(sc.leaders[j * step].bytes)
+        }
+    }
+    h.finish()
+}
+
+/// Encodes a validated `BBLS` v1 payload for Blood Node `POST /internal/votor-epoch`,
+/// returning `.None` when there are 0 eligible BLS validators and capping to `8,192` validators
+/// so the frame always fits within `LIVE_NODE_BBLS_POST_MAX` (1 MiB).
+pub fn encode_node_bbls_frame(epoch: u64, validators: [bank.EpochVoteStake]) -> Option<Vec<u8>> {
+    if validators.is_empty() {
+        return .None
+    }
+    let frame = bank.encode_bbls_v1(epoch, validators)
+    if frame.len() < bank.BBLS_HEADER_LEN {
+        return .None
+    }
+    let count = std.bytes.load_u32_le(frame.view_of(), 13u64).to_u64()
+    if count == 0u64 {
+        return .None
+    }
+    if count > LIVE_NODE_BBLS_MAX_VALIDATORS {
+        let capped_len = bank.BBLS_HEADER_LEN + LIVE_NODE_BBLS_MAX_VALIDATORS * bank.BBLS_RECORD_LEN
+        let trimmed = frame.view_of()[0u64..capped_len].to_vec()
+        let cnt_le: [u8; 4] = [0u8; 4]
+        std.bytes.store_u32_le_slice(mut cnt_le, 0u64, LIVE_NODE_BBLS_MAX_VALIDATORS.to_u32())
+        for i in 0u64..4u64 {
+            trimmed[13u64 + i] = cnt_le[i]
+        }
+        return .Some(move trimmed)
+    }
+    if frame.len() > LIVE_NODE_BBLS_POST_MAX {
+        return .None
+    }
+    .Some(move frame)
+}
+
+priv fn ln_build_cached_bls_from_stakes(
+    epoch: u64,
+    stakes: [bank.EpochVoteStake],
+) -> Option<CachedBlsFrame> {
+    let .Some(frame) = encode_node_bbls_frame(epoch, stakes) else {
+        return .None
+    }
+    let count = std.bytes.load_u32_le(frame.view_of(), 13u64).to_u64()
+    let frame_hash = std.crypto.sha256(frame.view_of())
+    .Some(CachedBlsFrame {
+        epoch,
+        frame_hash,
+        validator_count: count,
+        from_frozen_stakes: true,
+        frame: move frame,
+    })
+}
+
+priv fn ln_build_cached_bls_from_proof_set(bls: proof.EpochBlsSet) -> Option<CachedBlsFrame> {
+    if bls.validators.is_empty() {
+        return .None
+    }
+    let conv: Vec<bank.EpochVoteStake> = Vec.with_capacity(bls.validators.len())
+    for i in 0u64..bls.validators.len() {
+        let v = bls.validators[i]
+        conv.push(bank.EpochVoteStake {
+            vote_pubkey: v.vote_pubkey,
+            node_pubkey: v.node_pubkey,
+            stake: v.stake,
+            bls_pubkey: .Some(v.bls_pubkey),
+        })
+    }
+    let .Some(frame) = encode_node_bbls_frame(bls.epoch, conv.view_of()) else {
+        return .None
+    }
+    let count = std.bytes.load_u32_le(frame.view_of(), 13u64).to_u64()
+    let frame_hash = std.crypto.sha256(frame.view_of())
+    .Some(CachedBlsFrame {
+        epoch: bls.epoch,
+        frame_hash,
+        validator_count: count,
+        from_frozen_stakes: false,
+        frame: move frame,
+    })
+}
+
+priv fn ln_build_epoch_schedule_from_cache(
+    sc: leaders.LeaderScheduleCache,
+    stakes: [bank.EpochVoteStake],
+) -> leaders.EpochSchedule {
+    let stake_by_node: Map<codec.Key, u64> = Map.new()
+    for i in 0u64..stakes.len() {
+        let s = stakes[i]
+        if s.stake > 0u64 && s.node_pubkey != codec.Key.zero() {
+            let idx = stake_by_node.ensure(s.node_pubkey, 0u64)
+            stake_by_node.with_value_mut(idx, { cur => cur = cur.saturating_add(s.stake) })
+        }
+    }
+    let n = sc.leaders.len()
+    let turns: Vec<(codec.Key, u64)> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let pk = sc.leaders[i]
+        let st = stake_by_node.get_cloned(pk) ?? 0u64
+        turns.push((pk, st))
+    }
+    let slots_per_ep = n.saturating_mul(leaders.NUM_CONSECUTIVE_LEADER_SLOTS)
+    leaders.EpochSchedule.from_cached_turns(sc.epoch, sc.first_slot, slots_per_ep, move turns)
+}
+
+priv fn ln_find_epoch_stakes_index(
+    all_stakes: [(u64, Vec<bank.EpochVoteStake>)],
+    epoch: u64,
+) -> Option<u64> {
+    for i in 0u64..all_stakes.len() {
+        if all_stakes[i].0 == epoch && !all_stakes[i].1.is_empty() {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ln_effective_epoch_schedule(es: bank.EpochSchedule) -> bank.EpochSchedule {
+    if es.slots_per_epoch < leaders.NUM_CONSECUTIVE_LEADER_SLOTS {
+        leaders.default_epoch_schedule()
+    } else {
+        es
+    }
+}
+
+priv fn ln_abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+// ============================================================================
+// Worker-Local Feeder State Machine
+// ============================================================================
+
+priv struct LiveNodeState {
+    // Monotonic slot & node-liveness tracking
+    head_block_slot: u64
+    head_block_seen_ns: u64
+    gossip_slot: u64
+    current_epoch: u64
+    has_epoch: bool
+
+    // Node restart / reconnect detection
+    ever_polled_ok: bool
+    node_was_down: bool
+    last_uptime_secs: Option<u64>
+    last_node_id: Option<str>
+    last_session_token: Option<str>
+    last_prophet_updates: Option<u64>
+
+    // Published cell version tracking (lock-free change detection)
+    last_sched_ver: u64
+    last_meta_ver: u64
+    last_chain_bls_epoch: Option<u64>
+    last_chain_bls_root: [u8; 32]
+
+    // Cached schedules & BLS payloads (prev / active / next for seamless boundary straddling)
+    prev_sched: Option<CachedEpochSchedule>
+    active_sched: Option<CachedEpochSchedule>
+    next_sched: Option<CachedEpochSchedule>
+    active_bls: Option<CachedBlsFrame>
+    next_bls: Option<CachedBlsFrame>
+
+    // Live self-audit state (mirrors `schedule.rs`)
+    strict: bool
+    verified_turns: u64
+    matched_turns: u64
+    mismatched_turns: u64
+    audited_turns: Set<u64>
+
+    // Push tracking & retry state
+    has_pushed_sched: bool
+    last_sched_push_ns: u64
+    last_sched_push_turn: u64
+    sched_retry_needed: bool
+    last_pushed_bls_epoch: Option<u64>
+    last_pushed_bls_hash: [u8; 32]
+    bls_retry_needed: bool
+
+    // Telemetry counters
+    sched_pushes_ok: u64
+    bls_pushes_ok: u64
+    last_error: Option<str>
+    last_audited_slot: u64
+    sched_pushes_failed: u64
+    bls_pushes_failed: u64
+    last_sched_push_ms: u64
+    last_bls_push_ms: u64
+    sched_push_error: Option<str>
+    bls_push_error: Option<str>
+}
+
+priv fn LiveNodeState.new() -> LiveNodeState {
+    LiveNodeState {
+        head_block_slot: 0u64,
+        head_block_seen_ns: 0u64,
+        gossip_slot: 0u64,
+        current_epoch: 0u64,
+        has_epoch: false,
+
+        ever_polled_ok: false,
+        node_was_down: false,
+        last_uptime_secs: .None,
+        last_node_id: .None,
+        last_session_token: .None,
+        last_prophet_updates: .None,
+
+        last_sched_ver: 0u64,
+        last_meta_ver: 0u64,
+        last_chain_bls_epoch: .None,
+        last_chain_bls_root: [0u8; 32],
+
+        prev_sched: .None,
+        active_sched: .None,
+        next_sched: .None,
+        active_bls: .None,
+        next_bls: .None,
+
+        strict: true,
+        verified_turns: 0u64,
+        matched_turns: 0u64,
+        mismatched_turns: 0u64,
+        audited_turns: Set.new(),
+
+        has_pushed_sched: false,
+        last_sched_push_ns: 0u64,
+        last_sched_push_turn: 0u64,
+        sched_retry_needed: false,
+        last_pushed_bls_epoch: .None,
+        last_pushed_bls_hash: [0u8; 32],
+        bls_retry_needed: false,
+
+        sched_pushes_ok: 0u64,
+        bls_pushes_ok: 0u64,
+        last_error: .None,
+        last_audited_slot: 0u64,
+        sched_pushes_failed: 0u64,
+        bls_pushes_failed: 0u64,
+        last_sched_push_ms: 0u64,
+        last_bls_push_ms: 0u64,
+        sched_push_error: .None,
+        bls_push_error: .None,
+    }
+}
+
+/// What the doors show of it (`site_doors.blood`).
+priv fn LiveNodeState.news(st: LiveNodeState) -> NodeNews {
+    NodeNews {
+        strict: st.strict,
+        matched_turns: st.matched_turns,
+        mismatched_turns: st.mismatched_turns,
+        last_audited_slot: st.last_audited_slot,
+        schedule: PushNews {
+            ok: st.sched_pushes_ok,
+            failed: st.sched_pushes_failed,
+            last_ms: st.last_sched_push_ms,
+            last_error: match st.sched_push_error { .Some(e) => .Some(e.clone()), .None => .None },
+        },
+        votor: PushNews {
+            ok: st.bls_pushes_ok,
+            failed: st.bls_pushes_failed,
+            last_ms: st.last_bls_push_ms,
+            last_error: match st.bls_push_error { .Some(e) => .Some(e.clone()), .None => .None },
+        },
+        votor_epoch: st.last_pushed_bls_epoch,
+    }
+}
+
+priv fn LiveNodeState.reset_audit(mut st: LiveNodeState, from_frozen: bool) {
+    st.strict = from_frozen
+    st.verified_turns = 0u64
+    st.matched_turns = 0u64
+    st.mismatched_turns = 0u64
+    st.audited_turns = Set.new()
+    st.last_audited_slot = 0u64
+}
+
+/// Applies a successful `GET /live` observation, updating live slot estimate and returning
+/// `(node_restarted_or_reconnected, audit_strict_changed)`.
+priv fn LiveNodeState.apply_live_observation(
+    mut st: LiveNodeState,
+    obs: LiveNodeObservation,
+    now_ns: u64,
+) -> (bool, bool) {
+    let restarted = false
+
+    // 1. Outage recovery: node was down / failing and is now responding 200 OK again.
+    if st.node_was_down {
+        restarted = true
+        st.node_was_down = false
+    }
+    st.ever_polled_ok = true
+
+    // 2. Node explicitly reports zero scheduled turns (`prophet.turns == 0`).
+    if obs.lacks_schedule {
+        restarted = true
+    }
+
+    // 3. Uptime drop (`up` / `uptime` decreased).
+    if obs.uptime_secs is .Some(up_now) {
+        if st.last_uptime_secs is .Some(up_prev) {
+            if up_now < up_prev {
+                restarted = true
+            }
+        }
+        st.last_uptime_secs = .Some(up_now)
+    }
+
+    // 4. Node identity (`me`) changed.
+    if obs.node_id is .Some(id_now) {
+        if st.last_node_id is .Some(id_prev) {
+            if id_now != id_prev {
+                restarted = true
+            }
+        }
+        st.last_node_id = .Some(id_now.clone())
+    }
+
+    // 5. Session / boot token changed.
+    if obs.session_token is .Some(tok_now) {
+        if st.last_session_token is .Some(tok_prev) {
+            if tok_now != tok_prev {
+                restarted = true
+            }
+        }
+        st.last_session_token = .Some(tok_now.clone())
+    }
+
+    // 6. Prophet update counter reset (`prophet.updates` dropped).
+    if obs.prophet_updates is .Some(upd_now) {
+        if st.last_prophet_updates is .Some(upd_prev) {
+            if upd_now < upd_prev {
+                restarted = true
+            }
+        }
+        st.last_prophet_updates = .Some(upd_now)
+    }
+
+    // 7. Verified block head tracking & untrusted gossip slot isolation.
+    let max_blk_slot: u64 = 0u64
+    for i in 0u64..obs.blocks.len() {
+        if obs.blocks[i].0 > max_blk_slot {
+            max_blk_slot = obs.blocks[i].0
+        }
+    }
+    if max_blk_slot > 0u64 && max_blk_slot != st.head_block_slot {
+        st.head_block_slot = max_blk_slot
+        st.head_block_seen_ns = now_ns
+    }
+    if obs.slot > 0u64 {
+        st.gossip_slot = obs.slot
+    }
+
+    // 8. Live self-audit of verified blocks against active schedule.
+    let strict_changed = st.audit_blocks(obs.blocks.view_of())
+
+    (restarted, strict_changed)
+}
+
+priv fn LiveNodeState.audit_blocks(mut st: LiveNodeState, blocks: [(u64, codec.Key)]) -> bool {
+    if blocks.is_empty() {
+        return false
+    }
+    let .Some(active) = st.active_sched else {
+        return false
+    }
+    let prev_strict = st.strict
+    let zero_key = codec.Key.zero()
+    for i in 0u64..blocks.len() {
+        let (blk_slot, observed_leader) = blocks[i]
+        if blk_slot == 0u64 || observed_leader == zero_key {
+            continue
+        }
+        let .Some((expected_leader, _)) = active.sched.leader_for_slot(blk_slot) else {
+            continue
+        }
+        let turn = blk_slot / leaders.NUM_CONSECUTIVE_LEADER_SLOTS
+        if turn == 0u64 || st.audited_turns.contains(turn) {
+            continue
+        }
+        if st.audited_turns.len() >= LIVE_MAX_AUDITED_TURNS {
+            st.audited_turns = Set.new()
+        }
+        let _ = st.audited_turns.insert(turn)
+        st.verified_turns += 1u64
+        st.last_audited_slot = std.num.max(st.last_audited_slot, blk_slot)
+        if expected_leader == observed_leader {
+            st.matched_turns += 1u64
+        } else {
+            st.mismatched_turns += 1u64
+        }
+    }
+    let next_strict = active.from_frozen_stakes
+        || (st.matched_turns >= LIVE_STRICT_MIN_MATCHED_TURNS && st.mismatched_turns == 0u64)
+    st.strict = next_strict
+    next_strict != prev_strict
+}
+
+priv fn LiveNodeState.effective_slot(st: LiveNodeState, meta_slot: u64, now_ns: u64) -> u64 {
+    if st.head_block_slot > 0u64 {
+        let elapsed_ms = now_ns.saturating_sub(st.head_block_seen_ns) / 1_000_000u64
+        let est = st.head_block_slot.saturating_add(elapsed_ms / LIVE_SLOT_ESTIMATE_MS)
+        return std.num.max(est, meta_slot)
+    }
+    if meta_slot > 0u64 {
+        return meta_slot
+    }
+    st.gossip_slot
+}
+
+/// Promotes pre-computed `next_sched` / `next_bls` into active on epoch rollover, or clears stale caches.
+priv fn LiveNodeState.advance_to_epoch(mut st: LiveNodeState, new_epoch: u64) -> (bool, bool) {
+    if st.has_epoch && st.current_epoch == new_epoch {
+        return (false, false)
+    }
+    let sched_changed = false
+    let bls_changed = false
+
+    let old_active = std.mem.replace(mut st.active_sched, .None)
+    let old_next = std.mem.replace(mut st.next_sched, .None)
+    let old_next_bls = std.mem.replace(mut st.next_bls, .None)
+
+    if old_active is .Some(a) {
+        if a.epoch + 1u64 == new_epoch {
+            st.prev_sched = .Some(move a)
+        } else if a.epoch == new_epoch {
+            st.active_sched = .Some(move a)
+        }
+    }
+
+    if st.active_sched is .None {
+        if old_next is .Some(n) {
+            if n.epoch == new_epoch {
+                let frozen = n.from_frozen_stakes
+                st.active_sched = .Some(move n)
+                st.reset_audit(frozen)
+                sched_changed = true
+            }
+        }
+    }
+
+    if old_next_bls is .Some(nb) {
+        if nb.epoch == new_epoch {
+            st.active_bls = .Some(move nb)
+            bls_changed = true
+        }
+    } else if st.active_bls is .Some(ab) {
+        if ab.epoch != new_epoch {
+            st.active_bls = .None
+        }
+    }
+
+    st.current_epoch = new_epoch
+    st.has_epoch = true
+    (sched_changed, bls_changed)
+}
+
+/// Synchronizes worker-local `prev_sched`, `active_sched`, `next_sched`, `active_bls`, and
+/// `next_bls` from `sched_cell` and `chain_lock` without holding any lock across compute or I/O.
+/// Returns `(schedule_changed, bls_changed)`.
+priv fn LiveNodeState.sync_epoch_tables(
+    mut st: LiveNodeState,
+    es: bank.EpochSchedule,
+    target_epoch: u64,
+    sched_cell: evloop.PublishedCell<EpochStaticView>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) -> (bool, bool) {
+    let (sched_changed, bls_changed) = st.advance_to_epoch(target_epoch)
+    let next_epoch = target_epoch.saturating_add(1u64)
+
+    let (sc_ver, sc_ref) = sched_cell.load_versioned()
+    let ver_changed = sc_ver != st.last_sched_ver
+    let need_active_sched = match st.active_sched {
+        .Some(a) => a.epoch != target_epoch,
+        .None => true,
+    }
+    let need_next_sched = match st.next_sched {
+        .Some(n) => n.epoch != next_epoch,
+        .None => true,
+    }
+    let need_prev_sched = target_epoch > 0u64 && match st.prev_sched {
+        .Some(p) => p.epoch != target_epoch - 1u64,
+        .None => true,
+    }
+    let need_active_bls = match st.active_bls {
+        .Some(b) => b.epoch != target_epoch,
+        .None => true,
+    }
+    let need_next_bls = match st.next_bls {
+        .Some(b) => b.epoch != next_epoch,
+        .None => true,
+    }
+
+    if ver_changed || need_active_sched || need_next_sched || need_prev_sched || need_active_bls || need_next_bls {
+        // Inspect `EpochStaticView` lock-free through `sc_ref`.
+        sc_ref.with { sc =>
+            // 1. Previous epoch schedule (for 32-turn lookback right across an epoch start).
+            if target_epoch > 0u64 {
+                let prev_ep = target_epoch - 1u64
+                if ln_find_epoch_stakes_index(sc.epoch_stakes.view_of(), prev_ep) is .Some(pidx) {
+                    let pstakes = sc.epoch_stakes[pidx].1.view_of()
+                    let phash = ln_fingerprint_epoch_stakes(prev_ep, pstakes)
+                    let already = match st.prev_sched {
+                        .Some(p) => p.epoch == prev_ep && p.stakes_hash == phash,
+                        .None => false,
+                    }
+                    if !already {
+                        let first_s = leaders.first_slot_in_epoch(es, prev_ep)
+                        let slots_ep = leaders.slots_in_epoch(es, prev_ep)
+                        if (try leaders.compute_epoch_leader_schedule_checked(prev_ep, slots_ep, first_s, pstakes)) is .Ok(psched) {
+                            st.prev_sched = .Some(CachedEpochSchedule {
+                                epoch: prev_ep,
+                                stakes_hash: phash,
+                                from_frozen_stakes: true,
+                                sched: move psched,
+                            })
+                        }
+                    }
+                }
+            }
+
+            // 2. Active epoch schedule + active epoch BLS table.
+            if ln_find_epoch_stakes_index(sc.epoch_stakes.view_of(), target_epoch) is .Some(aidx) {
+                let astakes = sc.epoch_stakes[aidx].1.view_of()
+                let ahash = ln_fingerprint_epoch_stakes(target_epoch, astakes)
+                let already_sched = match st.active_sched {
+                    .Some(a) => a.epoch == target_epoch && a.stakes_hash == ahash && a.from_frozen_stakes,
+                    .None => false,
+                }
+                if !already_sched {
+                    let first_s = leaders.first_slot_in_epoch(es, target_epoch)
+                    let slots_ep = leaders.slots_in_epoch(es, target_epoch)
+                    if (try leaders.compute_epoch_leader_schedule_checked(target_epoch, slots_ep, first_s, astakes)) is .Ok(asched) {
+                        st.active_sched = .Some(CachedEpochSchedule {
+                            epoch: target_epoch,
+                            stakes_hash: ahash,
+                            from_frozen_stakes: true,
+                            sched: move asched,
+                        })
+                        st.reset_audit(true)
+                        sched_changed = true
+                    }
+                }
+                if ln_build_cached_bls_from_stakes(target_epoch, astakes) is .Some(cand_bls) {
+                    let same_frame = match st.active_bls {
+                        .Some(cur) => cur.epoch == cand_bls.epoch && cur.frame_hash == cand_bls.frame_hash,
+                        .None => false,
+                    }
+                    let already_frozen = match st.active_bls {
+                        .Some(cur) => cur.epoch == cand_bls.epoch && cur.frame_hash == cand_bls.frame_hash && cur.from_frozen_stakes,
+                        .None => false,
+                    }
+                    if !already_frozen {
+                        st.active_bls = .Some(move cand_bls)
+                        if !same_frame {
+                            bls_changed = true
+                        }
+                    }
+                }
+            } else if sc.sched.epoch == target_epoch && !sc.sched.leaders.is_empty() {
+                // Fallback when `EpochStaticView.sched` is populated without `epoch_stakes`.
+                let chash = ln_fingerprint_leader_cache(sc.sched)
+                let already_cache = match st.active_sched {
+                    .Some(a) => a.epoch == target_epoch && a.stakes_hash == chash,
+                    .None => false,
+                }
+                if !already_cache {
+                    let built = ln_build_epoch_schedule_from_cache(sc.sched, [])
+                    st.active_sched = .Some(CachedEpochSchedule {
+                        epoch: target_epoch,
+                        stakes_hash: chash,
+                        from_frozen_stakes: true,
+                        sched: move built,
+                    })
+                    st.reset_audit(true)
+                    sched_changed = true
+                }
+            }
+
+            // 3. Next epoch schedule + next epoch BLS table (preloaded immediately when a layer brings them!).
+            if ln_find_epoch_stakes_index(sc.epoch_stakes.view_of(), next_epoch) is .Some(nidx) {
+                let nstakes = sc.epoch_stakes[nidx].1.view_of()
+                let nhash = ln_fingerprint_epoch_stakes(next_epoch, nstakes)
+                let already_next = match st.next_sched {
+                    .Some(n) => n.epoch == next_epoch && n.stakes_hash == nhash && n.from_frozen_stakes,
+                    .None => false,
+                }
+                if !already_next {
+                    let first_s = leaders.first_slot_in_epoch(es, next_epoch)
+                    let slots_ep = leaders.slots_in_epoch(es, next_epoch)
+                    if (try leaders.compute_epoch_leader_schedule_checked(next_epoch, slots_ep, first_s, nstakes)) is .Ok(nsched) {
+                        st.next_sched = .Some(CachedEpochSchedule {
+                            epoch: next_epoch,
+                            stakes_hash: nhash,
+                            from_frozen_stakes: true,
+                            sched: move nsched,
+                        })
+                        // Trigger immediate schedule push so turns straddling the epoch boundary ship at once!
+                        sched_changed = true
+                    }
+                }
+                if ln_build_cached_bls_from_stakes(next_epoch, nstakes) is .Some(cand_nbls) {
+                    let same_nbls = match st.next_bls {
+                        .Some(cur) => cur.epoch == cand_nbls.epoch && cur.frame_hash == cand_nbls.frame_hash,
+                        .None => false,
+                    }
+                    if !same_nbls {
+                        st.next_bls = .Some(move cand_nbls)
+                    }
+                }
+            }
+        }
+        st.last_sched_ver = sc_ver
+    }
+    std.sync.Shared.release(move sc_ref)
+
+    // 4. Brief read-only `chain_lock` check for `cm.bank_state.epoch_stakes` (frozen) or
+    //    `cm.active_bls` fallback when `sched_cell.epoch_stakes` did not supply frozen BLS keys
+    //    for `target_epoch`. Frozen `epoch_stakes` ALWAYS take precedence and MUST NEVER be
+    //    overwritten by `cm.active_bls` for `target_epoch`.
+    let have_frozen_bls_for_epoch = match st.active_bls {
+        .Some(b) => b.epoch == target_epoch && b.validator_count > 0u64 && b.from_frozen_stakes,
+        .None => false,
+    }
+    if !have_frozen_bls_for_epoch {
+        let have_active_bls_for_epoch = match st.active_bls {
+            .Some(b) => b.epoch == target_epoch && b.validator_count > 0u64,
+            .None => false,
+        }
+        let (fallback_stakes_opt, chain_bls_opt, seen_meta_opt): (
+            Option<Vec<bank.EpochVoteStake>>,
+            Option<proof.EpochBlsSet>,
+            Option<(u64, [u8; 32])>,
+        ) = chain_lock.with_mutex { cm =>
+            let stakes_take: Option<Vec<bank.EpochVoteStake>> =
+                if ln_find_epoch_stakes_index(cm.bank_state.epoch_stakes.view_of(), target_epoch) is .Some(idx) {
+                    .Some(cm.bank_state.epoch_stakes[idx].1.view_of().to_vec())
+                } else {
+                    .None
+                }
+            let bls_take: Option<proof.EpochBlsSet> = .None
+            let seen_meta: Option<(u64, [u8; 32])> = .None
+            if cm.active_bls is .Some(bs) {
+                if bs.epoch == target_epoch && !bs.validators.is_empty() {
+                    seen_meta = .Some((bs.epoch, bs.epoch_validator_set_root))
+                    let subsequently_changed = st.last_chain_bls_epoch == .Some(bs.epoch)
+                        && st.last_chain_bls_root != bs.epoch_validator_set_root
+                    if !have_active_bls_for_epoch || subsequently_changed {
+                        bls_take = .Some(bs.duplicate())
+                    }
+                }
+            }
+            (move stakes_take, move bls_take, seen_meta)
+        }
+        if seen_meta_opt is .Some((ep_seen, root_seen)) {
+            st.last_chain_bls_epoch = .Some(ep_seen)
+            st.last_chain_bls_root = root_seen
+        }
+        let installed_frozen = false
+        if fallback_stakes_opt is .Some(fstakes) {
+            if ln_build_cached_bls_from_stakes(target_epoch, fstakes.view_of()) is .Some(cand_bls) {
+                let same_frame = match st.active_bls {
+                    .Some(cur) => cur.epoch == cand_bls.epoch && cur.frame_hash == cand_bls.frame_hash,
+                    .None => false,
+                }
+                st.active_bls = .Some(move cand_bls)
+                if !same_frame {
+                    bls_changed = true
+                }
+                installed_frozen = true
+            }
+        }
+        if !installed_frozen {
+            if chain_bls_opt is .Some(bs) {
+                if ln_build_cached_bls_from_proof_set(bs) is .Some(cand_bls) {
+                    let same_bls = match st.active_bls {
+                        .Some(cur) => cur.epoch == cand_bls.epoch && cur.frame_hash == cand_bls.frame_hash,
+                        .None => false,
+                    }
+                    if !same_bls {
+                        st.active_bls = .Some(move cand_bls)
+                        bls_changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    (sched_changed, bls_changed)
+}
+
+/// Looks up `(leader_key, stake_lamports, is_strict_source)` for `turn` across
+/// `active_sched`, `next_sched`, and `prev_sched`.
+priv fn LiveNodeState.lookup_turn(st: LiveNodeState, turn: u64) -> Option<(codec.Key, u64, bool)> {
+    if st.active_sched is .Some(a) {
+        if a.sched.leader_for_turn(turn) is .Some((pk, stake)) {
+            return .Some((pk, stake, st.strict))
+        }
+    }
+    if st.next_sched is .Some(n) {
+        if n.sched.leader_for_turn(turn) is .Some((pk, stake)) {
+            return .Some((pk, stake, n.from_frozen_stakes))
+        }
+    }
+    if st.prev_sched is .Some(p) {
+        if p.sched.leader_for_turn(turn) is .Some((pk, stake)) {
+            return .Some((pk, stake, p.from_frozen_stakes))
+        }
+    }
+    .None
+}
+
+/// Encodes up to 256 contiguous 4-slot turns (`BSCH` v1) covering `cur_turn` and straddling into
+/// `next_epoch` seamlessly when `next_sched` is loaded.
+priv fn LiveNodeState.build_bsch_payload(
+    st: LiveNodeState,
+    cur_turn: u64,
+) -> Option<(u64, bool, Vec<u8>)> {
+    let .Some(active) = st.active_sched else {
+        return .None
+    }
+    let safe_cur_turn = std.num.max(cur_turn, 1u64)
+    let want_start = std.num.max(safe_cur_turn.saturating_sub(LIVE_BSCH_LOOKBACK_TURNS), 1u64)
+    let start_turn = want_start
+
+    // If lookback turns before an epoch start aren't available (e.g. cold start right at epoch
+    // slot 0 without `prev_sched`), clamp `start_turn` to the first turn of `active_sched` so
+    // the frame still carries a full 256-turn lookahead window.
+    if st.lookup_turn(want_start) is .None {
+        let active_first_turn = std.num.max(active.sched.first_slot / leaders.NUM_CONSECUTIVE_LEADER_SLOTS, 1u64)
+        if active_first_turn > want_start && active_first_turn <= safe_cur_turn {
+            start_turn = active_first_turn
+        }
+    }
+
+    let zero_key = codec.Key.zero()
+    let strict = st.strict
+    let records: Vec<(u64, codec.Key, u64)> = Vec.with_capacity(LIVE_BSCH_TURNS_PER_PUSH)
+    for offset in 0u64..LIVE_BSCH_TURNS_PER_PUSH {
+        let turn = start_turn.saturating_add(offset)
+        if turn == 0u64 {
+            continue
+        }
+        if st.lookup_turn(turn) is .Some((pk, stake, turn_strict)) {
+            if pk != zero_key {
+                strict = strict && turn_strict
+                records.push((turn, pk, stake))
+            }
+        }
+    }
+    if records.is_empty() {
+        return .None
+    }
+    match try leaders.encode_bsch_v1_checked(active.epoch, strict, records.view_of()) {
+        .Ok(frame) => {
+            if frame.len() > leaders.BSCH_POST_MAX {
+                .None
+            } else {
+                .Some((active.epoch, strict, move frame))
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+// ============================================================================
+// Dedicated `"live-node"` Background OS Thread
+// ============================================================================
+
+priv linear struct LiveNodeArg {
+    node_url: str
+    send_key: str
+    timing: LiveNodeTiming
+    meta_cell: evloop.PublishedCell<LiveMetaView>
+    sched_cell: evloop.PublishedCell<EpochStaticView>
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_live_node_arg(move arg: LiveNodeArg) {
+    let LiveNodeArg {
+        node_url: _,
+        send_key: _,
+        timing: _,
+        meta_cell,
+        sched_cell,
+        chain_lock,
+        stop_flag,
+    } = move arg
+    meta_cell.release()
+    sched_cell.release()
+    std.sync.Shared.release_mutex(move chain_lock)
+    stop_flag.release()
+}
+
+/// Sleeps until `target_ns`, waking early (within <= 50 ms) if `stop_flag` fires, `sched_cell`
+/// changes, or `meta_cell`'s slot crosses out of `cur_epoch` (never spinning on routine
+/// same-epoch Tap blocks).
+priv fn ln_wait_until_or_change(
+    target_ns: u64,
+    last_sched_ver: u64,
+    mut last_meta_ver: u64,
+    cur_epoch: u64,
+    has_epoch: bool,
+    es: bank.EpochSchedule,
+    sched_cell: evloop.PublishedCell<EpochStaticView>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    stop_flag: evloop.StopFlag,
+) needs { std.sys.Clock } {
+    loop {
+        if stop_flag.is_stopped() {
+            return
+        }
+        if sched_cell.version() != last_sched_ver {
+            return
+        }
+        let cur_mv = meta_cell.version()
+        if cur_mv != last_meta_ver {
+            last_meta_ver = cur_mv
+            let mv_ref = meta_cell.load()
+            let mslot = mv_ref.with { mv =>
+                let t = std.num.max(mv.head_slot, std.num.max(mv.tip_slot, mv.exact_slot))
+                std.num.max(t, mv.bank_state.slot)
+            }
+            std.sync.Shared.release(move mv_ref)
+            if mslot > 0u64 {
+                let m_ep = leaders.epoch_for_slot(es, mslot)
+                if !has_epoch || m_ep != cur_epoch {
+                    return
+                }
+            }
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= target_ns {
+            return
+        }
+        let rem = target_ns - now_ns
+        let slice = std.num.min(rem, LIVE_STOP_SLICE_NS)
+        ln_wait_slice_ns(slice)
+    }
+}
+
+priv fn live_node_entry(move arg: LiveNodeArg) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let LiveNodeArg {
+        node_url,
+        send_key,
+        timing,
+        meta_cell,
+        sched_cell,
+        chain_lock,
+        stop_flag,
+    } = move arg
+    defer meta_cell.release()
+    defer sched_cell.release()
+    defer std.sync.Shared.release_mutex(move chain_lock)
+    defer stop_flag.release()
+
+    let ep = match parse_live_node_url(node_url) {
+        .Ok(parsed) => move parsed,
+        .Err(_) => {
+            // Invalid NODE_URL: idle cleanly until stop_flag fires without crashing or logging secrets.
+            while !stop_flag.is_stopped() {
+                ln_wait_slice_ns(LIVE_STOP_SLICE_NS)
+            }
+            return 0u64
+        },
+    }
+
+    let live_path = ep.path_for("/live")
+    let schedule_path = ep.path_for("/internal/schedule")
+    let votor_path = ep.path_for("/internal/votor-epoch")
+
+    let poll_interval_ns = std.num.max(timing.live_poll_ms, 10u64).saturating_mul(1_000_000u64)
+    let push_interval_ns = std.num.max(timing.schedule_push_ms, 50u64).saturating_mul(1_000_000u64)
+    let live_max_bytes = if timing.live_max_body_bytes == 0u64 {
+        LIVE_MAX_BODY_BYTES
+    } else {
+        timing.live_max_body_bytes
+    }
+
+    let st = LiveNodeState.new()
+    let next_live_poll_ns: u64 = 0u64
+
+    loop {
+        if stop_flag.is_stopped() {
+            break
+        }
+
+        let now_ns = std.sys.Clock.now()
+        let force_push_sched = false
+        let force_push_bls = false
+        let poll_failed_this_tick = false
+
+        // 1. Poll `GET <NODE_URL>/live` on schedule (every 2 s in production).
+        if now_ns >= next_live_poll_ns {
+            next_live_poll_ns = now_ns.saturating_add(poll_interval_ns)
+            match try live_http_exchange(
+                ep,
+                "GET",
+                live_path,
+                "",
+                [],
+                send_key,
+                live_max_bytes,
+                timing.connect_timeout_ms,
+                timing.io_timeout_ms,
+                stop_flag,
+            ) {
+                .Ok(resp) => {
+                    if resp.status >= 200u16 && resp.status < 300u16 {
+                        match parse_live_node_observation_bounded(resp.body.view_of(), live_max_bytes) {
+                            .Ok(obs) => {
+                                if obs.node_id is .Some(me) && st.last_node_id != obs.node_id {
+                                    chain_lock.with_mutex { mut cm => cm.node_id = .Some(me.clone()) }
+                                }
+                                let (restarted, strict_changed) = st.apply_live_observation(obs, std.sys.Clock.now())
+                                if restarted {
+                                    force_push_sched = true
+                                    force_push_bls = true
+                                }
+                                if strict_changed {
+                                    force_push_sched = true
+                                }
+                                st.last_error = .None
+                            },
+                            .Err(err_msg) => {
+                                st.last_error = .Some(move err_msg)
+                                st.node_was_down = true
+                                poll_failed_this_tick = true
+                            },
+                        }
+                    } else {
+                        st.last_error = .Some(format_live_http_status_error("GET", live_path, resp.status))
+                        st.node_was_down = true
+                        poll_failed_this_tick = true
+                    }
+                },
+                .Err(err) => {
+                    if err is .Stopped {
+                        break
+                    }
+                    st.last_error = .Some(err.message())
+                    st.node_was_down = true
+                    poll_failed_this_tick = true
+                },
+            }
+        }
+
+        if stop_flag.is_stopped() {
+            break
+        }
+
+        // 2. Read lightweight `meta_cell` lock-free to obtain `epoch_schedule` and local tip slot.
+        let (meta_ver, mv_ref) = meta_cell.load_versioned()
+        let (bank_es, meta_slot, meta_epoch) = mv_ref.with { mv =>
+            let tip = std.num.max(mv.head_slot, std.num.max(mv.tip_slot, mv.exact_slot))
+            let best_slot = std.num.max(tip, mv.bank_state.slot)
+            (mv.bank_state.epoch_schedule, best_slot, mv.bank_state.epoch)
+        }
+        std.sync.Shared.release(move mv_ref)
+        st.last_meta_ver = meta_ver
+
+        let es = ln_effective_epoch_schedule(bank_es)
+        let eff_now_ns = std.sys.Clock.now()
+        let eff_slot = st.effective_slot(meta_slot, eff_now_ns)
+
+        let target_epoch: u64 = if eff_slot > 0u64 {
+            leaders.epoch_for_slot(es, eff_slot)
+        } else if meta_epoch > 0u64 {
+            meta_epoch
+        } else {
+            let sc_peek = sched_cell.load()
+            let ep_peek = sc_peek.with { sc => sc.sched.epoch }
+            std.sync.Shared.release(move sc_peek)
+            ep_peek
+        }
+
+        // 3. Synchronize epoch leader schedules & BLS tables (including next-epoch preload!).
+        let (sched_changed, bls_changed) = st.sync_epoch_tables(es, target_epoch, sched_cell, chain_lock)
+        if sched_changed {
+            force_push_sched = true
+        }
+        if bls_changed {
+            force_push_bls = true
+        }
+
+        // 4. Push `BSCH` v1 (`POST /internal/schedule`) and `BBLS` v1 (`POST /internal/votor-epoch`).
+        //    Skip doomed TCP connects on the exact tick where `GET /live` just failed / node is down.
+        let push_now_ns = std.sys.Clock.now()
+        let periodic_due = !st.has_pushed_sched
+            || push_now_ns.saturating_sub(st.last_sched_push_ns) >= push_interval_ns
+
+        if !poll_failed_this_tick && !st.node_was_down {
+            if eff_slot > 0u64 {
+                let cur_turn = std.num.max(eff_slot / leaders.NUM_CONSECUTIVE_LEADER_SLOTS, 1u64)
+                let jumped = st.has_pushed_sched
+                    && ln_abs_diff_u64(cur_turn, st.last_sched_push_turn) > LIVE_BSCH_JUMP_TURNS
+                let sched_due = force_push_sched || st.sched_retry_needed || periodic_due || jumped
+
+                if sched_due {
+                    if st.build_bsch_payload(cur_turn) is .Some((_, _, bsch_bytes)) {
+                        match try live_http_exchange(
+                            ep,
+                            "POST",
+                            schedule_path,
+                            "application/octet-stream",
+                            bsch_bytes.view_of(),
+                            send_key,
+                            LIVE_INTERNAL_ACK_MAX_BYTES,
+                            timing.connect_timeout_ms,
+                            timing.io_timeout_ms,
+                            stop_flag,
+                        ) {
+                            .Ok(resp) => {
+                                if resp.status >= 200u16 && resp.status < 300u16 {
+                                    st.has_pushed_sched = true
+                                    st.last_sched_push_ns = std.sys.Clock.now()
+                                    st.last_sched_push_turn = cur_turn
+                                    st.sched_retry_needed = false
+                                    st.sched_pushes_ok += 1u64
+                                    st.last_sched_push_ms = clock_now_ms()
+                                    st.sched_push_error = .None
+                                    st.last_error = .None
+                                } else {
+                                    st.sched_retry_needed = true
+                                    st.last_sched_push_ns = std.sys.Clock.now()
+                                    st.sched_pushes_failed += 1u64
+                                    st.sched_push_error = .Some(format_live_http_status_error("POST", schedule_path, resp.status))
+                                    st.last_error = .Some(format_live_http_status_error("POST", schedule_path, resp.status))
+                                }
+                            },
+                            .Err(err) => {
+                                if err is .Stopped {
+                                    break
+                                }
+                                st.sched_retry_needed = true
+                                st.last_sched_push_ns = std.sys.Clock.now()
+                                st.node_was_down = true
+                                st.sched_pushes_failed += 1u64
+                                st.sched_push_error = .Some(err.message())
+                                st.last_error = .Some(err.message())
+                            },
+                        }
+                    } else if periodic_due {
+                        st.last_sched_push_ns = std.sys.Clock.now()
+                    }
+                }
+            }
+
+            if stop_flag.is_stopped() {
+                break
+            }
+
+            // Push `BBLS` v1 (`POST /internal/votor-epoch`) if node is still reachable.
+            if !st.node_was_down {
+                if st.active_bls is .Some(bls_ref) {
+                    if bls_ref.validator_count > 0u64 {
+                        let bls_differs = st.last_pushed_bls_epoch != .Some(bls_ref.epoch)
+                            || st.last_pushed_bls_hash != bls_ref.frame_hash
+                        let bls_due = force_push_bls || st.bls_retry_needed || bls_differs || periodic_due
+                        if bls_due {
+                            let bls_epoch = bls_ref.epoch
+                            let bls_hash = bls_ref.frame_hash
+                            match try live_http_exchange(
+                                ep,
+                                "POST",
+                                votor_path,
+                                "application/octet-stream",
+                                bls_ref.frame.view_of(),
+                                send_key,
+                                LIVE_INTERNAL_ACK_MAX_BYTES,
+                                timing.connect_timeout_ms,
+                                timing.io_timeout_ms,
+                                stop_flag,
+                            ) {
+                                .Ok(resp) => {
+                                    if resp.status >= 200u16 && resp.status < 300u16 {
+                                        st.last_pushed_bls_epoch = .Some(bls_epoch)
+                                        st.last_pushed_bls_hash = bls_hash
+                                        st.bls_retry_needed = false
+                                        st.bls_pushes_ok += 1u64
+                                        st.last_bls_push_ms = clock_now_ms()
+                                        st.bls_push_error = .None
+                                        st.last_error = .None
+                                    } else {
+                                        st.bls_retry_needed = true
+                                        st.bls_pushes_failed += 1u64
+                                        st.bls_push_error = .Some(format_live_http_status_error("POST", votor_path, resp.status))
+                                        st.last_error = .Some(format_live_http_status_error("POST", votor_path, resp.status))
+                                    }
+                                },
+                                .Err(err) => {
+                                    if err is .Stopped {
+                                        break
+                                    }
+                                    st.bls_retry_needed = true
+                                    st.node_was_down = true
+                                    st.bls_pushes_failed += 1u64
+                                    st.bls_push_error = .Some(err.message())
+                                    st.last_error = .Some(err.message())
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if stop_flag.is_stopped() {
+            break
+        }
+
+        chain_lock.with_mutex { mut cm => cm.node_news = .Some(st.news()) }
+
+        // 5. Sleep until the earlier of next `/live` poll or next periodic 12 s push,
+        //    clamping retries and past push deadlines to `next_live_poll_ns` so failed pushes
+        //    never spin at 0 ms, while still waking immediately (<= 50 ms) on `stop_flag`,
+        //    `sched_cell`, or `meta_cell` updates.
+        let sleep_now_ns = std.sys.Clock.now()
+        let next_push_ns = if st.has_pushed_sched && !st.node_was_down && !st.sched_retry_needed && !st.bls_retry_needed {
+            let candidate = st.last_sched_push_ns.saturating_add(push_interval_ns)
+            if candidate <= sleep_now_ns {
+                next_live_poll_ns
+            } else {
+                candidate
+            }
+        } else {
+            next_live_poll_ns
+        }
+        let wake_ns = std.num.min(next_live_poll_ns, next_push_ns)
+        let wake_meta_ver = st.last_meta_ver
+        ln_wait_until_or_change(
+            wake_ns,
+            st.last_sched_ver,
+            mut wake_meta_ver,
+            st.current_epoch,
+            st.has_epoch,
+            es,
+            sched_cell,
+            meta_cell,
+            stop_flag,
+        )
+        st.last_meta_ver = wake_meta_ver
+    }
+
+    st.sched_pushes_ok.saturating_add(st.bls_pushes_ok)
+}
+
+/// Starts the dedicated `"live-node"` background OS thread with custom `timing` parameters.
+/// Returns `.None` ONLY if `cfg.node_url.is_empty()` (or OS thread spawn fails).
+pub fn start_live_node_feeder_with_timing(
+    cfg: ServerConfig,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    sched_cell: evloop.PublishedCell<EpochStaticView>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    stop_flag: evloop.StopFlag,
+    timing: LiveNodeTiming,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Net, std.sys.Clock, std.sys.Threads } {
+    if cfg.node_url.trim().is_empty() {
+        return .None
+    }
+    let arg = LiveNodeArg {
+        node_url: cfg.node_url.clone(),
+        send_key: cfg.send_key.clone(),
+        timing,
+        meta_cell: meta_cell.share(),
+        sched_cell: sched_cell.share(),
+        chain_lock: chain_lock.share(),
+        stop_flag: stop_flag.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("live-node"), stack_bytes: .None },
+        live_node_entry,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            release_live_node_arg(move ret)
+            .None
+        },
+    }
+}
+
+/// Starts the dedicated `"live-node"` background OS thread that polls `GET <NODE_URL>/live` every
+/// 2 seconds and pushes `BSCH` v1 (`POST <NODE_URL>/internal/schedule`) and `BBLS` v1
+/// (`POST <NODE_URL>/internal/votor-epoch`) to Blood Node with `X-Send-Key`.
+/// Returns `.None` ONLY if `cfg.node_url.is_empty()`.
+pub fn start_live_node_feeder(
+    cfg: ServerConfig,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    sched_cell: evloop.PublishedCell<EpochStaticView>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Net, std.sys.Clock, std.sys.Threads } {
+    start_live_node_feeder_with_timing(
+        cfg,
+        meta_cell,
+        sched_cell,
+        chain_lock,
+        stop_flag,
+        LiveNodeTiming.production(),
+    )
+}

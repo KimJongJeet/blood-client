@@ -1,0 +1,4011 @@
+/// Live transaction results & bank block-height learner.
+///
+/// Dedicated `"live-results"` background OS worker thread that:
+/// 1. Discovers peer snapshot archives via same-host `HEAD /incremental-snapshot.tar.bz2`
+///    and `HEAD /snapshot.tar.bz2` probes (NEVER sending `SEND_KEY` / `X-Send-Key` to peers).
+/// 2. Fast-reads ONLY the beginning (`<= 1 MiB` compressed / `<= 256 KiB` manifest prefix) of a
+///    peer's archive when `HistoryStore` lacks a block-height anchor for the chain tip, validates
+///    monotonic height plausibility, and anchors `(slot, block_height, transaction_count)` off
+///    `hist_lock` via `prepare_bank_anchor_offlock` + `flush_pending_history_sync_offlock`.
+/// 3. Streams ONLY the archive prefix up to the end of `snapshots/status_cache` (closing the TCP
+///    connection immediately before `accounts/*`, with strict bounds checked BEFORE allocation),
+///    matches entries against open blocks off-lock, and enforces 2-peer distinct-host quorum
+///    (IPv6 `/64`, stripped scheme/port/userinfo) before confirming transactions or advancing
+///    `settled_slot` / `deadline_slot`.
+/// 4. Persists remembered older archive URLs atomically in `<STATE_DIR>/results_seen.bin` so
+///    restarts avoid redundant downloads while still catching up late-recorded slots.
+namespace state_app
+
+pub const RESULTS_SEEN_FILE: str = "results_seen.bin"
+
+priv const RESULTS_SEEN_MAGIC: [u8; 4] = b"BRSN"
+priv const RESULTS_SEEN_VERSION: u32 = 1u32
+priv const MAX_RESULTS_SEEN_BYTES: u64 = 4_194_304u64
+priv const MAX_RESULTS_SEEN_ENTRIES: u64 = 4_096u64
+priv const MAX_RESULTS_SEEN_STR_LEN: u64 = 2_048u64
+
+pub const LIVE_RESULTS_LOOK_EVERY_NS: u64 = 8_000_000_000u64       // 8 s
+pub const LIVE_BANK_LOOK_EVERY_NS: u64 = 10_000_000_000u64         // 10 s
+priv const LIVE_RESULTS_STOP_SLICE_NS: u64 = 50_000_000u64         // 50 ms poll/sleep slice
+pub const LIVE_RESULTS_CACHE_SLOTS: u64 = 300u64
+pub const LIVE_RESULTS_PATIENCE_SLOTS: u64 = 190u64
+pub const LIVE_RESULTS_KEPT_SLOTS: u64 = 1_000u64
+pub const LIVE_RESULTS_MOST_KEPT_PER_HOST: u64 = 12u64
+pub const LIVE_RESULTS_REACH_SLOTS: u64 = 1_300u64
+pub const LIVE_RESULTS_MOST_ASKED: u64 = 6u64
+pub const LIVE_RESULTS_FEW_BLOCKS: u64 = 10u64
+pub const LIVE_RESULTS_PEERS_ASKED: u64 = 24u64
+priv const LIVE_RESULTS_SAY_EVERY_NS: u64 = 30_000_000_000u64
+pub const LIVE_RESULTS_PEERS_EVERY_NS: u64 = 60_000_000_000u64     // 60 s
+pub const LIVE_RESULTS_EMPTY_HEAD_FIRST_NS: u64 = 20_000_000_000u64 // 20 s initial empty-HEAD backoff
+pub const LIVE_RESULTS_LEAVE_FOR_NS: u64 = 600_000_000_000u64      // 600 s max backoff / cooldown
+pub const LIVE_RESULTS_HEAD_TIMEOUT_NS: u64 = 3_000_000_000u64     // 3 s
+pub const LIVE_BANK_FETCH_TIMEOUT_NS: u64 = 10_000_000_000u64      // 10 s
+pub const LIVE_RESULTS_FETCH_TIMEOUT_NS: u64 = 40_000_000_000u64   // 40 s
+priv const LIVE_RESULTS_MAX_REDIRECTS: u64 = 2u64
+
+pub const LIVE_BANK_ARCHIVE_HEAD_BYTES: u64 = 1_048_576u64         // 1 MiB
+pub const LIVE_BANK_MANIFEST_HEAD_BYTES: u64 = 262_144u64          // 256 KiB
+priv const LIVE_BANK_PEERS_PER_ROUND: u64 = 4u64
+priv const LIVE_BANK_AHEAD_SLOTS: u64 = 300u64
+
+pub const LIVE_STATUS_CACHE_MAX_WIRE_BYTES: u64 = 134_217_728u64   // 128 MiB wire cap
+pub const LIVE_STATUS_CACHE_MAX_UNPACKED_BYTES: u64 = 1_073_741_824u64 // 1 GiB tar prefix cap
+priv const LIVE_STREAM_READ_CHUNK: u64 = 32_768u64                 // 32 KiB socket reads
+priv const LIVE_DECODE_STEP_BYTES: u64 = 262_144u64                // 256 KiB zstd decode slice
+priv const LIVE_INITIAL_ENTRY_RESERVE: u64 = 65_536u64             // 64 KiB initial tar reserve cap
+priv const LIVE_NODE_PEERS_MAX_BODY: u64 = 4_194_304u64            // 4 MiB cap on /nodes JSON
+priv const LIVE_RESULTS_OPEN_CHECK_CHUNK: u64 = 16u64              // bounded block batch per hist_lock hold
+priv const LIVE_MAINNET_BANK_SLOT: u64 = 487_769_720u64
+priv const LIVE_MAINNET_BANK_HEIGHT: u64 = 465_768_600u64
+
+/// Persisted archive offer remembered across restarts (`<STATE_DIR>/results_seen.bin`).
+@derive(Eq)
+pub struct RememberedArchiveOffer {
+    pub host: str
+    pub url: str
+    pub slot: u64
+}
+
+/// Summary of one bank-header prefix fetch.
+pub struct BankHeaderFetchResult {
+    pub header: bank.ManifestHeader
+    pub wire_bytes_read: u64
+}
+
+/// Rooted `(slot, recent_blockhash)` bucket span inside `StatusCacheFetchResult.entries`,
+/// preserving the bucket's exact Agave `key_slice_index` (`status_idx`).
+@derive(Copy, Eq)
+pub struct StatusCacheBucket {
+    pub slot: u64
+    pub status_idx: u64
+    pub start: u64
+    pub end: u64
+}
+
+/// Summary of one `snapshots/status_cache` prefix fetch.
+pub struct StatusCacheFetchResult {
+    pub entries: Vec<bank.StatusCacheEntry>
+    pub buckets: Vec<StatusCacheBucket>
+    pub status_cache_raw_len: u64
+    pub status_index_offsets: Vec<u64>
+    pub bank_header: Option<bank.ManifestHeader>
+    pub wire_bytes_read: u64
+}
+
+/// Outcome of streaming `snapshots/status_cache` from a peer archive URL.
+pub enum StatusCacheFetchOutcome {
+    Found { result: StatusCacheFetchResult }
+    NotFound
+    Stopped
+    Failed { msg: str }
+}
+
+/// Telemetry returned by one `LiveResultsLearner.run_round` cycle.
+pub struct LiveResultsRoundReport {
+    pub height_anchored_slot: Option<u64>
+    pub height_anchored_value: Option<u64>
+    pub archives_fetched: u64
+    pub entries_matched: u64
+    pub settled_slot_after: u64
+    pub deadline_slot_after: u64
+}
+
+// ============================================================================
+// 1. Atomic Persistence of Remembered Archive Names (`results_seen.bin`)
+// ============================================================================
+
+priv fn clone_remembered_offer(o: RememberedArchiveOffer) -> RememberedArchiveOffer {
+    RememberedArchiveOffer {
+        host: o.host.clone(),
+        url: o.url.clone(),
+        slot: o.slot,
+    }
+}
+
+priv fn push_u16_le(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte((v & 0xffu16).to_u8())
+    out.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+/// Encodes remembered archive offers into a checksummed `BRSN` v1 binary envelope.
+pub fn encode_results_seen(offers: [RememberedArchiveOffer]) -> Vec<u8> {
+    let count = std.num.min(offers.len(), MAX_RESULTS_SEEN_ENTRIES)
+    let out = std.bytes.Bytes.with_capacity(64u64 + count * 128u64)
+    out.push_bytes(RESULTS_SEEN_MAGIC)
+    out.push_u32_le(RESULTS_SEEN_VERSION)
+
+    // Filter out any oversized strings before writing count.
+    let valid_indices: Vec<u64> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let o = offers[i]
+        if !o.host.is_empty()
+            && !o.url.is_empty()
+            && o.host.len() <= MAX_RESULTS_SEEN_STR_LEN
+            && o.url.len() <= MAX_RESULTS_SEEN_STR_LEN
+        {
+            valid_indices.push(i)
+        }
+    }
+
+    out.push_u32_le(valid_indices.len().to_u32())
+    for k in 0u64..valid_indices.len() {
+        let o = offers[valid_indices[k]]
+        push_u16_le(mut out, o.host.len().to_u16())
+        out.push_str(o.host)
+        push_u16_le(mut out, o.url.len().to_u16())
+        out.push_str(o.url)
+        out.push_u64_le(o.slot)
+    }
+    let crc = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    out.into_vec()
+}
+
+/// Decodes and CRC32C-verifies a `BRSN` v1 `results_seen.bin` payload with strict bounds
+/// checked BEFORE every allocation.
+pub fn decode_results_seen(raw: [u8]) -> Option<Vec<RememberedArchiveOffer>> {
+    if raw.len() < 16u64 || raw.len() > MAX_RESULTS_SEEN_BYTES {
+        return .None
+    }
+    if raw[0] != RESULTS_SEEN_MAGIC[0]
+        || raw[1] != RESULTS_SEEN_MAGIC[1]
+        || raw[2] != RESULTS_SEEN_MAGIC[2]
+        || raw[3] != RESULTS_SEEN_MAGIC[3]
+    {
+        return .None
+    }
+    let body_len = raw.len() - 4u64
+    let expected_crc = std.bytes.load_u32_le(raw, body_len)
+    if hash.crc32c(raw[0u64..body_len]) != expected_crc {
+        return .None
+    }
+    let version = std.bytes.load_u32_le(raw, 4u64)
+    if version != RESULTS_SEEN_VERSION {
+        return .None
+    }
+    let count = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    if count > MAX_RESULTS_SEEN_ENTRIES {
+        return .None
+    }
+    // Minimum entry footprint: 2 (host_len) + 2 (url_len) + 8 (slot) = 12 bytes.
+    if count * 12u64 > body_len - 12u64 {
+        return .None
+    }
+
+    let pos: u64 = 12u64
+    let out: Vec<RememberedArchiveOffer> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        if pos + 2u64 > body_len { return .None }
+        let hlen = std.bytes.load_u16_le(raw, pos).to_u64()
+        pos += 2u64
+        if hlen == 0u64 || hlen > MAX_RESULTS_SEEN_STR_LEN || pos + hlen > body_len {
+            return .None
+        }
+        let .Ok(_saved_host) = (try std.bytes.to_str(raw[pos..(pos + hlen)])) else { return .None }
+        pos += hlen
+
+        if pos + 2u64 > body_len { return .None }
+        let ulen = std.bytes.load_u16_le(raw, pos).to_u64()
+        pos += 2u64
+        if ulen == 0u64 || ulen > MAX_RESULTS_SEEN_STR_LEN || pos + ulen > body_len {
+            return .None
+        }
+        let .Ok(url) = (try std.bytes.to_str(raw[pos..(pos + ulen)])) else { return .None }
+        pos += ulen
+
+        if pos + 8u64 > body_len { return .None }
+        let slot = std.bytes.load_u64_le(raw, pos)
+        pos += 8u64
+
+        // Derive canonical normalized host once from raw `url` (never double-normalize
+        // already-normalized IPv6 `/64` bucket strings like `ipv6:...::/64`).
+        let norm_host = history.normalize_peer_id(url)
+        if !norm_host.is_empty() {
+            out.push(RememberedArchiveOffer {
+                host: move norm_host,
+                url: move url,
+                slot,
+            })
+        }
+    }
+    if pos != body_len {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Loads persisted remembered archive offers from `<state_dir>/results_seen.bin`.
+/// Missing or corrupt files degrade safely to an empty vector.
+pub fn load_results_seen_file(state_dir: str) -> Vec<RememberedArchiveOffer> needs { std.sys.Fs } {
+    if state_dir.is_empty() { return [] }
+    let path = std.path.join(state_dir, RESULTS_SEEN_FILE)
+    let raw_res = try std.sys.Fs.read_regular_bounded(path, MAX_RESULTS_SEEN_BYTES)
+    let .Ok(bs) = raw_res else { return [] }
+    decode_results_seen(bs.view_of()) ?? []
+}
+
+/// Atomically persists remembered archive offers to `<state_dir>/results_seen.bin`.
+pub fn save_results_seen_file(
+    state_dir: str,
+    offers: [RememberedArchiveOffer],
+) -> bool needs { std.sys.Fs } {
+    if state_dir.is_empty() { return false }
+    let _ = try std.sys.Fs.make_dir_all(state_dir)
+    let path = std.path.join(state_dir, RESULTS_SEEN_FILE)
+    let bytes = encode_results_seen(offers)
+    (try safe.write_atomic_durable(path, bytes.view_of())).is_ok()
+}
+
+// ============================================================================
+// 2. URL Parsing, Same-Host Redirect Guard, & Non-Blocking HTTP/1.1 Streaming
+// ============================================================================
+
+priv struct ParsedHttpUrl {
+    host: str
+    port: u16
+    path: str
+    is_v6: bool
+}
+
+priv fn lr_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b | 0x20u8 } else { b }
+}
+
+priv fn lr_starts_with_ci(s: str, prefix: [u8]) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if lr_ascii_lower(s.byte(i)) != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn lr_str_has_ctrl_or_space(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 { return true }
+    }
+    false
+}
+
+priv fn lr_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(lr_ascii_lower(s.byte(i)))
+    }
+    out.into_str() ?? ""
+}
+
+priv fn lr_trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// Normalizes a peer entry (`http://host:port`, `host:port`, `[ipv6]:port`, or bare IP/host
+/// defaulting to `:8899`) to a clean `http://...` base URL without trailing slash.
+pub fn lr_normalize_peer_base_url(raw: str) -> Option<str> {
+    let t = lr_trim_trailing_slashes(raw.trim().clone())
+    if t.is_empty() || lr_str_has_ctrl_or_space(t) {
+        return .None
+    }
+    if lr_starts_with_ci(t, b"https://") {
+        // Plain TCP socket client cannot speak TLS; skip cleanly rather than misconnecting.
+        return .None
+    }
+    if lr_starts_with_ci(t, b"http://") {
+        let parsed = lr_parse_http_url(t)?
+        return .Some(lr_format_http_base(parsed))
+    }
+    // Reject any other explicit `<scheme>://`.
+    let raw_bytes: [u8] = t
+    if std.bytes.find(raw_bytes, 0u64, raw_bytes.len(), b"://") < raw_bytes.len() {
+        return .None
+    }
+    // Bare `host:port`, `[ipv6]:port`, or bare IP/host (default port 8899).
+    let with_port: str = if t.byte(0u64) == '[' {
+        if std.bytes.find(raw_bytes, 0u64, raw_bytes.len(), b"]:") < raw_bytes.len() {
+            t.clone()
+        } else {
+            "${t}:8899"
+        }
+    } else {
+        let colons: u64 = 0u64
+        for i in 0u64..t.len() {
+            if t.byte(i) == ':' { colons += 1u64 }
+        }
+        if colons == 1u64 {
+            t.clone()
+        } else if colons >= 2u64 {
+            "[${t}]:8899"
+        } else {
+            "${t}:8899"
+        }
+    }
+    let cand = "http://${with_port}"
+    let parsed = lr_parse_http_url(cand)?
+    .Some(lr_format_http_base(parsed))
+}
+
+priv fn lr_format_http_base(u: ParsedHttpUrl) -> str {
+    let host_part = if u.is_v6 { "[${u.host}]" } else { u.host.clone() }
+    let path_clean = if u.path == "/" || u.path.is_empty() { "" } else { lr_trim_trailing_slashes(u.path) }
+    "http://${host_part}:${u.port}${path_clean}"
+}
+
+priv fn lr_format_http_url(u: ParsedHttpUrl) -> str {
+    let host_part = if u.is_v6 { "[${u.host}]" } else { u.host.clone() }
+    let path_part = if u.path.is_empty() { "/" } else { u.path.clone() }
+    "http://${host_part}:${u.port}${path_part}"
+}
+
+priv fn lr_host_header(u: ParsedHttpUrl) -> str {
+    let host_part = if u.is_v6 { "[${u.host}]" } else { u.host.clone() }
+    if u.port == 80u16 {
+        host_part
+    } else {
+        "${host_part}:${u.port}"
+    }
+}
+
+priv fn lr_parse_http_url(url: str) -> Option<ParsedHttpUrl> {
+    let t = url.trim().clone()
+    if t.is_empty() || lr_str_has_ctrl_or_space(t) {
+        return .None
+    }
+    if !lr_starts_with_ci(t, b"http://") {
+        return .None
+    }
+    let rest_start: u64 = 7u64
+    if rest_start >= t.len() { return .None }
+
+    let path_start = t.len()
+    for i in rest_start..t.len() {
+        let b = t.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            path_start = i
+            break
+        }
+    }
+    let authority = t[rest_start..path_start].clone()
+    if authority.is_empty() { return .None }
+
+    // Reject embedded userinfo (`user:pass@`) in peer archive URLs.
+    let auth_bytes: [u8] = authority
+    if std.bytes.find_byte(auth_bytes, 0u64, auth_bytes.len(), '@') < auth_bytes.len() {
+        return .None
+    }
+
+    let path: str = if path_start >= t.len() {
+        "/"
+    } else {
+        let frag = t.len()
+        for i in path_start..t.len() {
+            if t.byte(i) == '#' { frag = i; break }
+        }
+        let raw_path = t[path_start..frag].clone()
+        if raw_path.is_empty() {
+            "/"
+        } else if raw_path.byte(0u64) == '/' {
+            move raw_path
+        } else {
+            "/${raw_path}"
+        }
+    }
+
+    // Parse `[ipv6][:port]` or `host[:port]`.
+    if authority.byte(0u64) == '[' {
+        let close = std.bytes.find_byte(auth_bytes, 1u64, auth_bytes.len(), ']')
+        if close >= auth_bytes.len() || close <= 1u64 { return .None }
+        let host = lr_lower_str(authority[1u64..close].clone())
+        let port: u16 = 80u16
+        if close + 1u64 < authority.len() {
+            if authority.byte(close + 1u64) != ':' { return .None }
+            let port_str = authority[(close + 2u64)..authority.len()].clone()
+            let .Some(p) = parse_u16_opt(port_str) else { return .None }
+            if p == 0u16 { return .None }
+            port = p
+        }
+        return .Some(ParsedHttpUrl { host: move host, port, path: move path, is_v6: true })
+    }
+
+    let colon = std.bytes.find_byte(auth_bytes, 0u64, auth_bytes.len(), ':')
+    let host_raw: str = if colon < authority.len() {
+        authority[0u64..colon].clone()
+    } else {
+        authority.clone()
+    }
+    if host_raw.is_empty() { return .None }
+    let port: u16 = 80u16
+    if colon < authority.len() {
+        let port_str = authority[(colon + 1u64)..authority.len()].clone()
+        let .Some(p) = parse_u16_opt(port_str) else { return .None }
+        if p == 0u16 { return .None }
+        port = p
+    }
+    .Some(ParsedHttpUrl {
+        host: lr_lower_str(host_raw),
+        port,
+        path: move path,
+        is_v6: false,
+    })
+}
+
+priv fn lr_same_host_allowed(from: ParsedHttpUrl, to: ParsedHttpUrl) -> bool {
+    if from.host != to.host {
+        return false
+    }
+    let nf = history.normalize_peer_id(from.host)
+    let nt = history.normalize_peer_id(to.host)
+    !nf.is_empty() && nf == nt
+}
+
+/// Resolves an HTTP `Location` redirect relative to `base`, strictly refusing cross-host
+/// or non-HTTP redirects (matching Rust `snapshot.rs::may_follow`).
+priv fn lr_resolve_same_host_redirect(base: ParsedHttpUrl, location: str) -> Option<ParsedHttpUrl> {
+    let loc = location.trim().clone()
+    if loc.is_empty() || lr_str_has_ctrl_or_space(loc) {
+        return .None
+    }
+    if lr_starts_with_ci(loc, b"http://") {
+        let next = lr_parse_http_url(loc)?
+        if !lr_same_host_allowed(base, next) {
+            return .None
+        }
+        return .Some(move next)
+    }
+    if lr_starts_with_ci(loc, b"https://") || loc.len() >= 2u64 && loc.byte(0u64) == '/' && loc.byte(1u64) == '/' {
+        return .None
+    }
+    let loc_bytes: [u8] = loc
+    if std.bytes.find(loc_bytes, 0u64, loc_bytes.len(), b"://") < loc_bytes.len() {
+        return .None
+    }
+    let frag = loc.len()
+    for i in 0u64..loc.len() {
+        if loc.byte(i) == '#' { frag = i; break }
+    }
+    let clean = loc[0u64..frag].clone()
+    if clean.is_empty() { return .None }
+    let next_path: str = if clean.byte(0u64) == '/' {
+        move clean
+    } else {
+        "/${clean}"
+    }
+    .Some(ParsedHttpUrl {
+        host: base.host.clone(),
+        port: base.port,
+        path: move next_path,
+        is_v6: base.is_v6,
+    })
+}
+
+priv fn lr_sleep_interruptible(total_ns: u64, stop_flag: evloop.StopFlag) -> bool needs { std.sys.Clock } {
+    if stop_flag.is_stopped() { return false }
+    let deadline = std.sys.Clock.now().saturating_add(total_ns)
+    while !stop_flag.is_stopped() {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return true }
+        let rem = deadline - now
+        let slice = if rem > LIVE_RESULTS_STOP_SLICE_NS { LIVE_RESULTS_STOP_SLICE_NS } else { rem }
+        std.sys.Clock.sleep(std.time.nanos(slice))
+    }
+    false
+}
+
+priv fn lr_vec_extend(mut dst: Vec<u8>, src: [u8]) {
+    if src.is_empty() { return }
+    dst.reserve_u8(src.len())
+    for i in 0u64..src.len() {
+        dst.push(src[i])
+    }
+}
+
+priv fn lr_resolve_socket_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    if host == "localhost" {
+        return .Some(std.sys.SocketAddr.localhost(port))
+    }
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(addr) {
+        return .Some(addr)
+    }
+    .None
+}
+
+priv linear enum LrConnectRes {
+    Connected { fd: std.os.Fd }
+    Stopped
+    Failed
+}
+
+priv fn lr_connect_interruptible(
+    addr: std.sys.SocketAddr,
+    deadline_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> LrConnectRes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stop_flag.is_stopped() { return .Stopped }
+    let start_res = try std.sys.Net.connect_start(addr)
+    match move start_res {
+        .Err(_) => return .Failed,
+        .Ok(.Connected { fd }) => {
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            return .Connected { fd: move fd }
+        },
+        .Ok(.InProgress { fd }) => {
+            let .Ok(poller) = (try std.sys.Poll.open()) else {
+                std.sys.Net.close_quiet(move fd)
+                return .Failed
+            }
+            let reg_ok = (try std.sys.Poll.register_fd(
+                mut poller,
+                std.os.Fd.borrow(fd),
+                std.sys.Token { raw: 1u64 },
+                std.sys.Interest.of(.Writable),
+            )).is_ok()
+            if !reg_ok {
+                let _ = try std.sys.Poll.close(mut poller)
+                std.sys.Net.close_quiet(move fd)
+                return .Failed
+            }
+            let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+            loop {
+                if stop_flag.is_stopped() {
+                    let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+                    let _ = try std.sys.Poll.close(mut poller)
+                    std.sys.Net.close_quiet(move fd)
+                    return .Stopped
+                }
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns {
+                    let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+                    let _ = try std.sys.Poll.close(mut poller)
+                    std.sys.Net.close_quiet(move fd)
+                    return .Failed
+                }
+                let rem = deadline_ns - now
+                let wait_ns = if rem > LIVE_RESULTS_STOP_SLICE_NS { LIVE_RESULTS_STOP_SLICE_NS } else { rem }
+                ready.clear()
+                let n = match try std.sys.Poll.wait(mut poller, mut ready, .Some(wait_ns)) {
+                    .Ok(k) => k,
+                    .Err(_) => {
+                        let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+                        let _ = try std.sys.Poll.close(mut poller)
+                        std.sys.Net.close_quiet(move fd)
+                        return .Failed
+                    },
+                }
+                if n > 0u64 {
+                    let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+                    let _ = try std.sys.Poll.close(mut poller)
+                    if (try std.sys.Net.connect_finish(fd)).is_err() {
+                        std.sys.Net.close_quiet(move fd)
+                        return .Failed
+                    }
+                    let _ = try std.sys.Net.set_nonblocking(fd, true)
+                    return .Connected { fd: move fd }
+                }
+            }
+        },
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LrIoStatus {
+    Ok(u64)
+    Eof
+    Stopped
+    Timeout
+    Failed
+}
+
+priv fn lr_wait_fd(
+    mut poller: std.sys.Poller,
+    fd: std.os.Fd,
+    writable: bool,
+    deadline_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> LrIoStatus needs { std.sys.Poll, std.sys.Clock } {
+    let interest = if writable { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if (try std.sys.Poll.modify_fd(mut poller, std.os.Fd.borrow(fd), std.sys.Token { raw: 1u64 }, interest)).is_err() {
+        return .Failed
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        if stop_flag.is_stopped() { return .Stopped }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { return .Timeout }
+        let rem = deadline_ns - now
+        let wait_ns = if rem > LIVE_RESULTS_STOP_SLICE_NS { LIVE_RESULTS_STOP_SLICE_NS } else { rem }
+        ready.clear()
+        match try std.sys.Poll.wait(mut poller, mut ready, .Some(wait_ns)) {
+            .Ok(n) => {
+                if n > 0u64 { return .Ok(n) }
+            },
+            .Err(_) => return .Failed,
+        }
+    }
+}
+
+priv fn lr_write_all_interruptible(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    data: [u8],
+    deadline_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> LrIoStatus needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if data.is_empty() { return .Ok(0u64) }
+    let tx = std.bytes.Bytes.from_vec(data.to_vec())
+    let sent: u64 = 0u64
+    while sent < tx.len() {
+        if stop_flag.is_stopped() { return .Stopped }
+        if std.sys.Clock.now() >= deadline_ns { return .Timeout }
+        match try std.sys.Net.send_from(fd, tx, sent) {
+            .Ok(n) => {
+                if n == 0u64 { return .Failed }
+                sent += n
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    let wr = lr_wait_fd(mut poller, fd, true, deadline_ns, stop_flag)
+                    if !(wr is .Ok(_)) { return wr }
+                } else {
+                    return .Failed
+                }
+            },
+        }
+    }
+    .Ok(sent)
+}
+
+priv fn lr_recv_upto_interruptible(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> LrIoStatus needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if max_bytes == 0u64 { return .Ok(0u64) }
+    loop {
+        if stop_flag.is_stopped() { return .Stopped }
+        if std.sys.Clock.now() >= deadline_ns { return .Timeout }
+        match try std.sys.Net.recv_upto(fd, mut buf, max_bytes) {
+            .Ok(n) => {
+                if n == 0u64 { return .Eof }
+                return .Ok(n)
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    let wr = lr_wait_fd(mut poller, fd, false, deadline_ns, stop_flag)
+                    if !(wr is .Ok(_)) { return wr }
+                } else {
+                    return .Failed
+                }
+            },
+        }
+    }
+}
+
+/// Builds an HTTP/1.1 request wire buffer for snapshot peers.
+/// Intentionally NEVER accepts or emits `X-Send-Key` or any authentication credential.
+priv fn lr_build_peer_request(method: str, u: ParsedHttpUrl, range_header: Option<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str(method)
+    out.push_byte(' ')
+    out.push_str(u.path)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(lr_host_header(u))
+    out.push_str("\r\nUser-Agent: blood-state/0.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
+    if range_header is .Some(rng) {
+        out.push_str("Range: ")
+        out.push_str(rng)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.into_vec()
+}
+
+priv struct LrResponseHead {
+    status: u16
+    headers: Vec<(str, str)>
+    content_length: Option<u64>
+    is_chunked: bool
+}
+
+priv fn lr_parse_dec_u64(raw: [u8]) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn lr_parse_hex_u64(raw: [u8]) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        if acc > (std.u64.MAX - d) / 16u64 { return .None }
+        acc = acc * 16u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn lr_parse_response_head_bytes(head: [u8]) -> Option<LrResponseHead> {
+    let first_crlf = std.bytes.find(head, 0u64, head.len(), b"\r\n")
+    let status_line = head[0u64..first_crlf]
+    if status_line.len() < 12u64 { return .None }
+    if !std.bytes.eq(status_line[0u64..8u64], b"HTTP/1.1") && !std.bytes.eq(status_line[0u64..8u64], b"HTTP/1.0") {
+        return .None
+    }
+    if status_line[8] != ' ' { return .None }
+    let .Some(code_u64) = lr_parse_dec_u64(status_line[9u64..12u64]) else { return .None }
+    if code_u64 < 100u64 || code_u64 > 599u64 { return .None }
+
+    let headers: Vec<(str, str)> = []
+    let content_length: Option<u64> = .None
+    let is_chunked = false
+
+    let pos = if first_crlf < head.len() { first_crlf + 2u64 } else { head.len() }
+    while pos < head.len() {
+        if headers.len() >= http.MAX_HEADERS_COUNT { return .None }
+        let next_crlf = std.bytes.find(head, pos, head.len(), b"\r\n")
+        let line = head[pos..next_crlf]
+        pos = if next_crlf < head.len() { next_crlf + 2u64 } else { head.len() }
+        if line.is_empty() { continue }
+        let colon = std.bytes.find_byte(line, 0u64, line.len(), ':')
+        if colon == 0u64 || colon >= line.len() { return .None }
+        let .Ok(name_raw) = (try std.bytes.to_str(line[0u64..colon])) else { return .None }
+        let name = lr_lower_str(name_raw)
+        let v_lo = colon + 1u64
+        let v_hi = line.len()
+        while v_lo < v_hi && (line[v_lo] == ' ' || line[v_lo] == '\t') { v_lo += 1u64 }
+        while v_hi > v_lo && (line[v_hi - 1u64] == ' ' || line[v_hi - 1u64] == '\t') { v_hi -= 1u64 }
+        let .Ok(val) = (try std.bytes.to_str(line[v_lo..v_hi])) else { return .None }
+
+        if name == "content-length" {
+            let vb: [u8] = val
+            let .Some(cl) = lr_parse_dec_u64(vb) else { return .None }
+            if content_length is .Some(prev) && prev != cl { return .None }
+            content_length = .Some(cl)
+        } else if name == "transfer-encoding" {
+            let low = lr_lower_str(val)
+            let lb: [u8] = low
+            if std.bytes.find(lb, 0u64, lb.len(), b"chunked") < lb.len() {
+                is_chunked = true
+            }
+        }
+        headers.push((move name, move val))
+    }
+
+    .Some(LrResponseHead {
+        status: code_u64.to_u16(),
+        headers: move headers,
+        content_length,
+        is_chunked,
+    })
+}
+
+priv enum LrHeadReadRes {
+    Ok { head: LrResponseHead }
+    Stopped
+    Failed
+}
+
+priv fn lr_read_response_head(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut inbox: std.bytes.Bytes,
+    deadline_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> LrHeadReadRes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let view = inbox.view_of()
+        let end_idx = std.bytes.find(view, 0u64, view.len(), b"\r\n\r\n")
+        if end_idx < view.len() {
+            if end_idx + 4u64 > http.MAX_HEADER_BYTES { return .Failed }
+            let .Some(parsed) = lr_parse_response_head_bytes(view[0u64..end_idx]) else {
+                return .Failed
+            }
+            inbox.consume(end_idx + 4u64)
+            return .Ok { head: move parsed }
+        }
+        if inbox.len() >= http.MAX_HEADER_BYTES {
+            return .Failed
+        }
+        let want = std.num.min(4_096u64, http.MAX_HEADER_BYTES - inbox.len())
+        match lr_recv_upto_interruptible(fd, mut poller, mut inbox, want, deadline_ns, stop_flag) {
+            .Ok(_) => {},
+            .Stopped => return .Stopped,
+            .Eof | .Timeout | .Failed => return .Failed,
+        }
+    }
+}
+
+priv struct LrChunkedReader {
+    chunk_rem: u64
+    need_crlf: bool
+    done: bool
+    chunks_seen: u64
+}
+
+priv fn LrChunkedReader.new() -> LrChunkedReader {
+    LrChunkedReader {
+        chunk_rem: 0u64,
+        need_crlf: false,
+        done: false,
+        chunks_seen: 0u64,
+    }
+}
+
+/// Reads the next decoded HTTP body chunk into `out`, enforcing `max_wire_bytes` and checking
+/// `stop_flag` + `deadline_ns` on every socket wait.
+priv fn lr_read_body_chunk(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut inbox: std.bytes.Bytes,
+    is_chunked: bool,
+    content_length: Option<u64>,
+    mut chunked: LrChunkedReader,
+    mut total_read: u64,
+    max_wire_bytes: u64,
+    mut out: Vec<u8>,
+    deadline_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> LrIoStatus needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    out.clear()
+    if total_read >= max_wire_bytes {
+        return .Eof
+    }
+    let budget = max_wire_bytes - total_read
+
+    if !is_chunked {
+        let cl_rem: u64 = match content_length {
+            .Some(cl) => {
+                if total_read >= cl { return .Eof }
+                cl - total_read
+            },
+            .None => budget,
+        }
+        let allowed = std.num.min(budget, cl_rem)
+        if allowed == 0u64 { return .Eof }
+        if inbox.is_empty() {
+            let want = std.num.min(LIVE_STREAM_READ_CHUNK, allowed)
+            match lr_recv_upto_interruptible(fd, mut poller, mut inbox, want, deadline_ns, stop_flag) {
+                .Ok(_) => {},
+                .Eof => return .Eof,
+                .Stopped => return .Stopped,
+                .Timeout => return .Timeout,
+                .Failed => return .Failed,
+            }
+        }
+        let avail = inbox.len()
+        let take = std.num.min(avail, std.num.min(LIVE_STREAM_READ_CHUNK, allowed))
+        if take == 0u64 { return .Eof }
+        let v = inbox.view_of()
+        lr_vec_extend(mut out, v[0u64..take])
+        inbox.consume(take)
+        total_read += take
+        return .Ok(take)
+    }
+
+    // `Transfer-Encoding: chunked` incremental streaming decoder.
+    loop {
+        if chunked.done { return .Eof }
+        if chunked.need_crlf {
+            while inbox.len() < 2u64 {
+                match lr_recv_upto_interruptible(fd, mut poller, mut inbox, 256u64, deadline_ns, stop_flag) {
+                    .Ok(_) => {},
+                    .Stopped => return .Stopped,
+                    .Timeout => return .Timeout,
+                    .Eof | .Failed => return .Failed,
+                }
+            }
+            let v = inbox.view_of()
+            if v[0] != '\r' || v[1] != '\n' { return .Failed }
+            inbox.consume(2u64)
+            chunked.need_crlf = false
+        }
+        if chunked.chunk_rem > 0u64 {
+            if inbox.is_empty() {
+                let want = std.num.min(LIVE_STREAM_READ_CHUNK, std.num.min(chunked.chunk_rem, budget))
+                match lr_recv_upto_interruptible(fd, mut poller, mut inbox, want, deadline_ns, stop_flag) {
+                    .Ok(_) => {},
+                    .Stopped => return .Stopped,
+                    .Timeout => return .Timeout,
+                    .Eof | .Failed => return .Failed,
+                }
+            }
+            let take = std.num.min(inbox.len(), std.num.min(chunked.chunk_rem, std.num.min(LIVE_STREAM_READ_CHUNK, budget)))
+            let v = inbox.view_of()
+            lr_vec_extend(mut out, v[0u64..take])
+            inbox.consume(take)
+            chunked.chunk_rem -= take
+            total_read += take
+            if chunked.chunk_rem == 0u64 {
+                chunked.need_crlf = true
+            }
+            return .Ok(take)
+        }
+        // Parse next chunk size line (`<hex>[;ext]\r\n`).
+        loop {
+            let v = inbox.view_of()
+            let crlf = std.bytes.find(v, 0u64, v.len(), b"\r\n")
+            if crlf < v.len() {
+                if crlf > http.MAX_CHUNK_LINE_BYTES { return .Failed }
+                let semi = std.bytes.find_byte(v, 0u64, crlf, ';')
+                let end_hex = semi
+                while end_hex > 0u64 && (v[end_hex - 1u64] == ' ' || v[end_hex - 1u64] == '\t') {
+                    end_hex -= 1u64
+                }
+                let .Some(sz) = lr_parse_hex_u64(v[0u64..end_hex]) else { return .Failed }
+                inbox.consume(crlf + 2u64)
+                chunked.chunks_seen += 1u64
+                if chunked.chunks_seen > http.MAX_CHUNKS { return .Failed }
+                if sz == 0u64 {
+                    chunked.done = true
+                    return .Eof
+                }
+                chunked.chunk_rem = sz
+                break
+            }
+            if inbox.len() >= http.MAX_CHUNK_LINE_BYTES { return .Failed }
+            match lr_recv_upto_interruptible(fd, mut poller, mut inbox, 512u64, deadline_ns, stop_flag) {
+                .Ok(_) => {},
+                .Stopped => return .Stopped,
+                .Timeout => return .Timeout,
+                .Eof | .Failed => return .Failed,
+            }
+        }
+    }
+}
+
+priv fn lr_content_disposition_filename(headers: [(str, str)]) -> Option<str> {
+    let .Some(raw) = http.header_get(headers, "content-disposition") else { return .None }
+    let n = raw.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let semi = n
+        for i in pos..n {
+            if raw.byte(i) == ';' { semi = i; break }
+        }
+        let seg = raw[pos..semi].trim().clone()
+        if lr_starts_with_ci(seg, b"filename=") {
+            let val = seg[9u64..seg.len()].trim().clone()
+            let lo: u64 = 0u64
+            let hi = val.len()
+            if hi >= 2u64 && val.byte(0u64) == '"' && val.byte(hi - 1u64) == '"' {
+                lo = 1u64
+                hi -= 1u64
+            }
+            let name = val[lo..hi].clone()
+            if !name.is_empty() {
+                let nb: [u8] = name
+                if std.bytes.find_byte(nb, 0u64, nb.len(), '/') == nb.len()
+                    && std.bytes.find_byte(nb, 0u64, nb.len(), '\\') == nb.len()
+                {
+                    return .Some(move name)
+                }
+            }
+        }
+        pos = if semi < n { semi + 1u64 } else { n }
+    }
+    .None
+}
+
+priv fn lr_url_basename(path: str) -> str {
+    let end = path.len()
+    for i in 0u64..path.len() {
+        if path.byte(i) == '?' || path.byte(i) == '#' { end = i; break }
+    }
+    let last_slash: u64 = 0u64
+    let has_slash = false
+    for i in 0u64..end {
+        if path.byte(i) == '/' {
+            last_slash = i
+            has_slash = true
+        }
+    }
+    let start = if has_slash { last_slash + 1u64 } else { 0u64 }
+    if start >= end { "" } else { path[start..end].clone() }
+}
+
+priv enum LrHeadProbe {
+    Found { final_url: str, filename: str, slot: u64, content_length: u64 }
+    NotFound
+    TransportError
+    Stopped
+}
+
+/// Sends `HEAD` to `url`, following up to `LIVE_RESULTS_MAX_REDIRECTS` same-host redirects,
+/// reading ONLY response headers (never body) and NEVER sending `X-Send-Key`.
+priv fn lr_probe_head_url(
+    url: str,
+    timeout_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> LrHeadProbe needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(cur) = lr_parse_http_url(url) else { return .NotFound }
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
+
+    for _ in 0u64..=LIVE_RESULTS_MAX_REDIRECTS {
+        if stop_flag.is_stopped() { return .Stopped }
+        let .Some(addr) = lr_resolve_socket_addr(cur.host, cur.port) else {
+            return .TransportError
+        }
+        let fd = match lr_connect_interruptible(addr, deadline_ns, stop_flag) {
+            .Connected { fd } => move fd,
+            .Stopped => return .Stopped,
+            .Failed => return .TransportError,
+        }
+        let .Ok(poller) = (try std.sys.Poll.open()) else {
+            std.sys.Net.close_quiet(move fd)
+            return .TransportError
+        }
+        let reg_ok = (try std.sys.Poll.register_fd(
+            mut poller,
+            std.os.Fd.borrow(fd),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Writable),
+        )).is_ok()
+        if !reg_ok {
+            let _ = try std.sys.Poll.close(mut poller)
+            std.sys.Net.close_quiet(move fd)
+            return .TransportError
+        }
+
+        let req = lr_build_peer_request("HEAD", cur, .None)
+        let wr = lr_write_all_interruptible(fd, mut poller, req.view_of(), deadline_ns, stop_flag)
+        if !(wr is .Ok(_)) {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+            let _ = try std.sys.Poll.close(mut poller)
+            std.sys.Net.close_quiet(move fd)
+            return if wr is .Stopped { .Stopped } else { .TransportError }
+        }
+
+        let inbox = std.bytes.Bytes.with_capacity(4_096u64)
+        let head_res = lr_read_response_head(fd, mut poller, mut inbox, deadline_ns, stop_flag)
+        let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+        let _ = try std.sys.Poll.close(mut poller)
+        std.sys.Net.close_quiet(move fd)
+
+        let head = match move head_res {
+            .Ok { head } => move head,
+            .Stopped => return .Stopped,
+            .Failed => return .TransportError,
+        }
+
+        if head.status == 301u16
+            || head.status == 302u16
+            || head.status == 303u16
+            || head.status == 307u16
+            || head.status == 308u16
+        {
+            let .Some(loc) = http.header_get(head.headers, "location") else {
+                return .NotFound
+            }
+            let .Some(next) = lr_resolve_same_host_redirect(cur, loc) else {
+                return .NotFound
+            }
+            cur = move next
+            continue
+        }
+
+        if head.status < 200u16 || head.status >= 300u16 {
+            return .NotFound
+        }
+
+        let base_name = lr_url_basename(cur.path)
+        let final_name = base_name.clone()
+        let parsed_opt = snapshot.parse_snapshot_filename(base_name)
+        if parsed_opt.is_none() {
+            if lr_content_disposition_filename(head.headers) is .Some(cd_name) {
+                final_name = cd_name.clone()
+                parsed_opt = snapshot.parse_snapshot_filename(cd_name)
+            }
+        }
+        let slot: u64 = match parsed_opt {
+            .Some(sf) => sf.slot,
+            .None => 0u64,
+        }
+        return .Found {
+            final_url: lr_format_http_url(cur),
+            filename: move final_name,
+            slot,
+            content_length: head.content_length ?? 0u64,
+        }
+    }
+    .NotFound
+}
+
+/// Probes a peer base URL for `/incremental-snapshot.tar.bz2`, falling back to
+/// `/snapshot.tar.bz2` if the incremental endpoint is absent.
+priv fn lr_probe_peer_archive(
+    base_url: str,
+    timeout_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> LrHeadProbe needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let clean_base = lr_trim_trailing_slashes(base_url)
+    let inc = lr_probe_head_url("${clean_base}/incremental-snapshot.tar.bz2", timeout_ns, stop_flag)
+    match move inc {
+        .Found { final_url, filename, slot, content_length } => {
+            if slot > 0u64 {
+                return .Found { final_url: move final_url, filename: move filename, slot, content_length }
+            }
+        },
+        .Stopped => return .Stopped,
+        .TransportError => return .TransportError,
+        .NotFound => {},
+    }
+    lr_probe_head_url("${clean_base}/snapshot.tar.bz2", timeout_ns, stop_flag)
+}
+
+/// Queries optional local Blood Node gossip roster (`GET <node_url>/internal/cluster-nodes`
+/// then `/nodes`), sending `X-Send-Key` ONLY to `node_url` (never to snapshot peers).
+priv fn lr_fetch_node_gossip_peers(
+    node_url: str,
+    send_key: str,
+    timeout_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let trimmed = lr_trim_trailing_slashes(node_url.trim().clone())
+    if trimmed.is_empty() { return [] }
+    let paths: [str; 2] = ["/internal/cluster-nodes", "/nodes"]
+    for pi in 0u64..2u64 {
+        if stop_flag.is_stopped() { return [] }
+        let full = "${trimmed}${paths[pi]}"
+        let .Some(u) = lr_parse_http_url(full) else { continue }
+        let .Some(addr) = lr_resolve_socket_addr(u.host, u.port) else { continue }
+        let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
+        let fd = match lr_connect_interruptible(addr, deadline_ns, stop_flag) {
+            .Connected { fd } => move fd,
+            .Stopped => return [],
+            .Failed => continue,
+        }
+        let .Ok(poller) = (try std.sys.Poll.open()) else {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let reg_ok = (try std.sys.Poll.register_fd(
+            mut poller,
+            std.os.Fd.borrow(fd),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Writable),
+        )).is_ok()
+        if !reg_ok {
+            let _ = try std.sys.Poll.close(mut poller)
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let req = std.bytes.Bytes.with_capacity(256u64)
+        req.push_str("GET ")
+        req.push_str(u.path)
+        req.push_str(" HTTP/1.1\r\nHost: ")
+        req.push_str(lr_host_header(u))
+        req.push_str("\r\nUser-Agent: blood-state/0.1\r\nConnection: close\r\n")
+        if !send_key.is_empty() {
+            req.push_str("X-Send-Key: ")
+            req.push_str(send_key)
+            req.push_str("\r\n")
+        }
+        req.push_str("\r\n")
+
+        let wr = lr_write_all_interruptible(fd, mut poller, req.view_of(), deadline_ns, stop_flag)
+        if !(wr is .Ok(_)) {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+            let _ = try std.sys.Poll.close(mut poller)
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let inbox = std.bytes.Bytes.with_capacity(4_096u64)
+        let hres = lr_read_response_head(fd, mut poller, mut inbox, deadline_ns, stop_flag)
+        let body: Vec<u8> = []
+        let ok_status = false
+        if hres is .Ok { head } && head.status >= 200u16 && head.status < 300u16 {
+            ok_status = true
+            let chunked = LrChunkedReader.new()
+            let total_read: u64 = 0u64
+            let chunk: Vec<u8> = []
+            loop {
+                match lr_read_body_chunk(
+                    fd,
+                    mut poller,
+                    mut inbox,
+                    head.is_chunked,
+                    head.content_length,
+                    mut chunked,
+                    mut total_read,
+                    LIVE_NODE_PEERS_MAX_BODY,
+                    mut chunk,
+                    deadline_ns,
+                    stop_flag,
+                ) {
+                    .Ok(n) => {
+                        if n > 0u64 { lr_vec_extend(mut body, chunk.view_of()) }
+                    },
+                    .Eof => break,
+                    _ => {
+                        ok_status = false
+                        break
+                    },
+                }
+            }
+        }
+        let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+        let _ = try std.sys.Poll.close(mut poller)
+        std.sys.Net.close_quiet(move fd)
+
+        if ok_status && !body.is_empty() {
+            let peers = lr_parse_nodes_json(body.view_of())
+            if !peers.is_empty() {
+                return peers
+            }
+        }
+    }
+    []
+}
+
+priv fn lr_parse_nodes_json(raw: [u8]) -> Vec<str> {
+    let .Ok(text) = (try std.bytes.to_str(raw)) else { return [] }
+    let .Ok(val) = (try codec.json_parse(text)) else { return [] }
+    match val {
+        .Array(a) => lr_parse_nodes_json_items(a.view_of()),
+        .Object(pairs) => {
+            for i in 0u64..pairs.len() {
+                if pairs[i].0 == "nodes" && pairs[i].1 is .Array(a) {
+                    return lr_parse_nodes_json_items(a.view_of())
+                }
+            }
+            []
+        },
+        _ => [],
+    }
+}
+
+priv fn lr_node_addr_key_priority(k: str) -> u64 {
+    if k == "rpc" {
+        0u64
+    } else if k == "rpc_addr" {
+        1u64
+    } else if k == "rpcAddr" {
+        2u64
+    } else if k == "snapshot_url" {
+        3u64
+    } else if k == "ip" {
+        4u64
+    } else if k == "host" {
+        5u64
+    } else {
+        99u64
+    }
+}
+
+priv fn lr_node_rtt_key_priority(k: str) -> u64 {
+    if k == "rtt" {
+        0u64
+    } else if k == "rtt_ms" {
+        1u64
+    } else if k == "rttMs" {
+        2u64
+    } else if k == "latency_ms" {
+        3u64
+    } else {
+        99u64
+    }
+}
+
+priv fn lr_json_pos_rtt(v: codec.JsonValue) -> Option<f64> {
+    match v {
+        .Float(f) => if codec.is_finite_f64(f) && f > 0.0 { .Some(f) } else { .None },
+        .Uint(u) => if u > 0u64 { .Some(u.to_f64()) } else { .None },
+        .Int(iv) => if iv > 0i64 { .Some(iv.to_f64()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn lr_parse_nodes_json_items(items: [codec.JsonValue]) -> Vec<str> {
+    let ranked: Vec<(f64, str)> = []
+    for i in 0u64..items.len() {
+        let entry = items[i]
+        let rpc_opt: Option<str> = .None
+        let rtt: f64 = 500.0
+        match entry {
+            .Object(fields) => {
+                let best_addr_prio: u64 = 99u64
+                let best_rtt_prio: u64 = 99u64
+                for j in 0u64..fields.len() {
+                    let k = fields[j].0
+                    let v = fields[j].1
+                    let aprio = lr_node_addr_key_priority(k)
+                    if aprio < best_addr_prio {
+                        if v is .Str(s) && !s.trim().is_empty() {
+                            best_addr_prio = aprio
+                            rpc_opt = .Some(s.clone())
+                        }
+                    }
+                    let rprio = lr_node_rtt_key_priority(k)
+                    if rprio < best_rtt_prio {
+                        if lr_json_pos_rtt(v) is .Some(rv) {
+                            best_rtt_prio = rprio
+                            rtt = rv
+                        }
+                    }
+                }
+            },
+            .Array(cols) => {
+                // Blood Node compact formats:
+                // - Legacy 7-item: [id, name, client, version, rtt_ms, tvu, rpc]
+                // - Full 9+ item:  [id, name, client, version, rtt_ms, tvu, gossip, tpu, rpc, ...]
+                if cols.len() >= 9u64 {
+                    if cols[8] is .Str(s) && !s.trim().is_empty() {
+                        rpc_opt = .Some(s.clone())
+                    }
+                } else if cols.len() == 7u64 {
+                    if cols[6] is .Str(s) && !s.trim().is_empty() {
+                        rpc_opt = .Some(s.clone())
+                    }
+                }
+                if cols.len() >= 5u64 {
+                    if lr_json_pos_rtt(cols[4]) is .Some(rv) {
+                        rtt = rv
+                    }
+                }
+            },
+            _ => {},
+        }
+        if rpc_opt is .Some(raw_peer) {
+            if lr_normalize_peer_base_url(raw_peer) is .Some(base) {
+                ranked.push((rtt, move base))
+            }
+        }
+    }
+    ranked.sort_by { a, b =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+    }
+    let out: Vec<str> = Vec.with_capacity(ranked.len())
+    for i in 0u64..ranked.len() {
+        out.push(ranked[i].1.clone())
+    }
+    out
+}
+
+// ============================================================================
+// 3. Streaming Partial Archive Readers (Bank Header <= 1 MiB & Status Cache)
+// ============================================================================
+
+priv fn lr_validate_tar_header(header: pack.TarEntryHeader) -> bool {
+    if !pack.tar_path_is_safe(header.path) { return false }
+    if header.path.is_empty() { return false }
+    let first = header.path.byte(0u64)
+    if first == '/' || first == '\\' { return false }
+    if header.path.len() >= 2u64 && header.path.byte(1u64) == ':' {
+        if (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') {
+            return false
+        }
+    }
+    if header.entry_type == '1' || header.entry_type == '2' {
+        return false
+    }
+    true
+}
+
+priv fn lr_is_accounts_path(path: str) -> bool {
+    let pb: [u8] = path
+    if pb.len() >= 9u64 && std.bytes.eq(pb[0u64..9u64], b"accounts/") {
+        return true
+    }
+    if pb.len() >= 11u64 && std.bytes.eq(pb[0u64..11u64], b"./accounts/") {
+        return true
+    }
+    false
+}
+
+priv fn lr_detect_compression_prefix(buf: [u8], is_eof: bool) -> Option<snapshot.ArchiveCompression> {
+    if buf.len() >= 4u64 {
+        let magic = std.bytes.load_u32_le(buf, 0u64)
+        if magic == 0xFD2F_B528u32 || (magic & 0xFFFF_FFF0u32) == 0x184D_2A50u32 {
+            return .Some(snapshot.ArchiveCompression.Zstd)
+        }
+    }
+    if buf.len() >= 3u64 && buf[0] == 'B' && buf[1] == 'Z' && buf[2] == 'h' {
+        return .Some(snapshot.ArchiveCompression.Bzip2)
+    }
+    if buf.len() >= 512u64 || is_eof {
+        if (try snapshot.detect_archive_compression(buf)) is .Ok(kind) {
+            return .Some(kind)
+        }
+    }
+    .None
+}
+
+priv struct BankHeaderStreamState {
+    in_manifest: bool
+    manifest_slot: Option<u64>
+    buf: Vec<u8>
+    parsed: Option<bank.ManifestHeader>
+    done: bool
+    failed: bool
+}
+
+priv fn BankHeaderStreamState.new() -> BankHeaderStreamState {
+    BankHeaderStreamState {
+        in_manifest: false,
+        manifest_slot: .None,
+        buf: [],
+        parsed: .None,
+        done: false,
+        failed: false,
+    }
+}
+
+priv fn lr_feed_bank_header_tar(
+    mut tar: pack.TarStreamReader,
+    mut st: BankHeaderStreamState,
+    expected_slot: Option<u64>,
+    chunk: [u8],
+) {
+    let cursor: u64 = 0u64
+    while cursor <= chunk.len() && !st.done && !st.failed {
+        let ev = match try tar.step(chunk, mut cursor) {
+            .Ok(e) => move e,
+            .Err(_) => {
+                st.failed = true
+                break
+            },
+        }
+        match move ev {
+            .NeedMore => break,
+            .EntryStart { header } => {
+                if !lr_validate_tar_header(header) {
+                    st.failed = true
+                    break
+                }
+                if header.entry_type == '0' {
+                    if snapshot.parse_manifest_path_slot(header.path) is .Some(mslot) {
+                        st.in_manifest = true
+                        st.manifest_slot = .Some(mslot)
+                        st.buf.clear()
+                        st.buf.reserve_u8(std.num.min(header.size, LIVE_INITIAL_ENTRY_RESERVE))
+                    } else if lr_is_accounts_path(header.path) {
+                        // Manifest always precedes accounts.
+                        st.done = true
+                        break
+                    } else {
+                        st.in_manifest = false
+                    }
+                } else {
+                    st.in_manifest = false
+                }
+            },
+            .EntryData { from, to } => {
+                if st.in_manifest && st.buf.len() < LIVE_BANK_MANIFEST_HEAD_BYTES {
+                    let rem = LIVE_BANK_MANIFEST_HEAD_BYTES - st.buf.len()
+                    let avail = to - from
+                    let take = if avail > rem { rem } else { avail }
+                    if take > 0u64 {
+                        lr_vec_extend(mut st.buf, chunk[from..(from + take)])
+                    }
+                    // Try parsing as soon as we have enough bytes so we close the socket early!
+                    if st.buf.len() >= LIVE_BANK_MANIFEST_HEAD_BYTES || st.buf.len() >= 1_024u64 {
+                        let exp: Option<u64> = match st.manifest_slot {
+                            .Some(s) => Option.Some(s),
+                            .None => expected_slot,
+                        }
+                        if (try bank.parse_manifest_header(st.buf.view_of(), exp)) is .Ok(hdr) {
+                            st.parsed = .Some(move hdr)
+                            st.done = true
+                            break
+                        }
+                    }
+                    if st.buf.len() >= LIVE_BANK_MANIFEST_HEAD_BYTES {
+                        st.done = true
+                        break
+                    }
+                }
+            },
+            .EntryEnd => {
+                if st.in_manifest {
+                    st.in_manifest = false
+                    let exp: Option<u64> = match st.manifest_slot {
+                        .Some(s) => Option.Some(s),
+                        .None => expected_slot,
+                    }
+                    if (try bank.parse_manifest_header(st.buf.view_of(), exp)) is .Ok(hdr) {
+                        st.parsed = .Some(move hdr)
+                    }
+                    st.done = true
+                    break
+                }
+            },
+            .Eof => {
+                st.done = true
+                break
+            },
+        }
+    }
+}
+
+priv linear enum LrOpenGetRes {
+    Opened { fd: std.os.Fd, poller: std.sys.Poller, inbox: std.bytes.Bytes, head: LrResponseHead }
+    NotFound
+    Stopped
+    Failed
+}
+
+/// Opens an HTTP `GET` stream following up to `LIVE_RESULTS_MAX_REDIRECTS` same-host redirects,
+/// NEVER sending `X-Send-Key`.
+priv fn lr_open_peer_get_stream(
+    url: str,
+    range_header: Option<str>,
+    deadline_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> LrOpenGetRes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(cur) = lr_parse_http_url(url) else { return .Failed }
+
+    for _ in 0u64..=LIVE_RESULTS_MAX_REDIRECTS {
+        if stop_flag.is_stopped() { return .Stopped }
+        let .Some(addr) = lr_resolve_socket_addr(cur.host, cur.port) else { return .Failed }
+        let fd = match lr_connect_interruptible(addr, deadline_ns, stop_flag) {
+            .Connected { fd } => move fd,
+            .Stopped => return .Stopped,
+            .Failed => return .Failed,
+        }
+        let .Ok(poller) = (try std.sys.Poll.open()) else {
+            std.sys.Net.close_quiet(move fd)
+            return .Failed
+        }
+        let reg_ok = (try std.sys.Poll.register_fd(
+            mut poller,
+            std.os.Fd.borrow(fd),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Writable),
+        )).is_ok()
+        if !reg_ok {
+            let _ = try std.sys.Poll.close(mut poller)
+            std.sys.Net.close_quiet(move fd)
+            return .Failed
+        }
+
+        let rng_opt: Option<str> = match range_header {
+            .Some(r) => .Some(r.clone()),
+            .None => .None,
+        }
+        let req = lr_build_peer_request("GET", cur, rng_opt)
+        let wr = lr_write_all_interruptible(fd, mut poller, req.view_of(), deadline_ns, stop_flag)
+        if !(wr is .Ok(_)) {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+            let _ = try std.sys.Poll.close(mut poller)
+            std.sys.Net.close_quiet(move fd)
+            return if wr is .Stopped { .Stopped } else { .Failed }
+        }
+
+        let inbox = std.bytes.Bytes.with_capacity(16_384u64)
+        let head_res = lr_read_response_head(fd, mut poller, mut inbox, deadline_ns, stop_flag)
+        let head = match move head_res {
+            .Ok { head } => move head,
+            .Stopped => {
+                let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+                let _ = try std.sys.Poll.close(mut poller)
+                std.sys.Net.close_quiet(move fd)
+                return .Stopped
+            },
+            .Failed => {
+                let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+                let _ = try std.sys.Poll.close(mut poller)
+                std.sys.Net.close_quiet(move fd)
+                return .Failed
+            },
+        }
+
+        if head.status == 301u16
+            || head.status == 302u16
+            || head.status == 303u16
+            || head.status == 307u16
+            || head.status == 308u16
+        {
+            let loc_opt = http.header_get(head.headers, "location")
+            let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+            let _ = try std.sys.Poll.close(mut poller)
+            std.sys.Net.close_quiet(move fd)
+            let .Some(loc) = loc_opt else { return .Failed }
+            let .Some(next) = lr_resolve_same_host_redirect(cur, loc) else { return .Failed }
+            cur = move next
+            continue
+        }
+
+        if head.status == 404u16 {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+            let _ = try std.sys.Poll.close(mut poller)
+            std.sys.Net.close_quiet(move fd)
+            return .NotFound
+        }
+
+        if head.status != 200u16 && head.status != 206u16 {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+            let _ = try std.sys.Poll.close(mut poller)
+            std.sys.Net.close_quiet(move fd)
+            return .Failed
+        }
+
+        return .Opened {
+            fd: move fd,
+            poller: move poller,
+            inbox: move inbox,
+            head: move head,
+        }
+    }
+    .Failed
+}
+
+/// Fast-reads ONLY the beginning (`<= 1 MiB` compressed wire bytes / `<= 256 KiB` manifest)
+/// of a peer snapshot archive, stopping and closing the socket the instant the bank header
+/// (`snapshots/<slot>/<slot>`) is parsed.
+pub fn fetch_bank_header_from_url(
+    url: str,
+    expected_slot: Option<u64>,
+    timeout_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> Option<BankHeaderFetchResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
+    let range_end = LIVE_BANK_ARCHIVE_HEAD_BYTES - 1u64
+    let open = lr_open_peer_get_stream(url, .Some("bytes=0-${range_end}"), deadline_ns, stop_flag)
+    let (fd, poller, inbox, head) = match move open {
+        .Opened { fd, poller, inbox, head } => (move fd, move poller, move inbox, move head),
+        .NotFound => return .None,
+        .Stopped => return .None,
+        .Failed => return .None,
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+        let _ = try std.sys.Poll.close(mut poller)
+        std.sys.Net.close_quiet(move fd)
+    }
+
+    let chunked = LrChunkedReader.new()
+    let total_wire: u64 = 0u64
+    let wire_chunk: Vec<u8> = Vec.with_capacity_u8(LIVE_STREAM_READ_CHUNK)
+    let probe_buf: Vec<u8> = []
+    let kind_opt: Option<snapshot.ArchiveCompression> = .None
+
+    let max_unpacked: u64 = 8_388_608u64 // 8 MiB generous prefix cap for bank header read
+    let zstd_dec = pack.ZstdStreamDecoder.new(max_unpacked, pack.ZSTD_DEFAULT_MAX_WINDOW)
+    let bz_dec = pack.Bzip2StreamDecoder.new(max_unpacked)
+    let dec_out: Vec<u8> = Vec.with_capacity_u8(LIVE_DECODE_STEP_BYTES)
+    let tar = pack.TarStreamReader.with_max_entry_size(LIVE_STATUS_CACHE_MAX_UNPACKED_BYTES)
+    let st = BankHeaderStreamState.new()
+
+    while !st.done && !st.failed && total_wire < LIVE_BANK_ARCHIVE_HEAD_BYTES {
+        let io_res = lr_read_body_chunk(
+            fd,
+            mut poller,
+            mut inbox,
+            head.is_chunked,
+            head.content_length,
+            mut chunked,
+            mut total_wire,
+            LIVE_BANK_ARCHIVE_HEAD_BYTES,
+            mut wire_chunk,
+            deadline_ns,
+            stop_flag,
+        )
+        let is_eof = match io_res {
+            .Ok(_) => false,
+            .Eof => true,
+            .Stopped | .Timeout | .Failed => break,
+        }
+
+        if kind_opt.is_none() {
+            if !wire_chunk.is_empty() {
+                lr_vec_extend(mut probe_buf, wire_chunk.view_of())
+            }
+            kind_opt = lr_detect_compression_prefix(probe_buf.view_of(), is_eof)
+            if kind_opt.is_none() {
+                if is_eof || probe_buf.len() >= 512u64 {
+                    st.failed = true
+                    break
+                }
+                continue
+            }
+            let feed_now = std.mem.take(mut probe_buf)
+            wire_chunk = move feed_now
+        }
+
+        let .Some(kind) = kind_opt else { break }
+        if !wire_chunk.is_empty() {
+            match kind {
+                .Zstd => {
+                    let sub = wire_chunk.view_of()
+                    let sub_pos: u64 = 0u64
+                    while sub_pos < sub.len() && !st.done && !st.failed {
+                        if stop_flag.is_stopped() || std.sys.Clock.now() >= deadline_ns {
+                            st.done = true
+                            break
+                        }
+                        dec_out.clear()
+                        let step_res = try zstd_dec.push_bounded(sub[sub_pos..sub.len()], LIVE_DECODE_STEP_BYTES, mut dec_out)
+                        match step_res {
+                            .Ok((consumed, produced)) => {
+                                if produced > 0u64 {
+                                    lr_feed_bank_header_tar(mut tar, mut st, expected_slot, dec_out.view_of())
+                                }
+                                if consumed == 0u64 && produced == 0u64 {
+                                    st.failed = true
+                                    break
+                                }
+                                sub_pos += consumed
+                            },
+                            .Err(_) => {
+                                // Corrupt zstd stream or truncated frame near 1 MiB boundary:
+                                // stop reading immediately and try parsing any buffered manifest prefix.
+                                st.done = true
+                                break
+                            },
+                        }
+                    }
+                },
+                .RawTar => {
+                    lr_feed_bank_header_tar(mut tar, mut st, expected_slot, wire_chunk.view_of())
+                },
+                .Bzip2 => {
+                    if (try bz_dec.push_wire(wire_chunk.view_of())).is_err() {
+                        st.done = true
+                        break
+                    }
+                    while !st.done && !st.failed {
+                        if stop_flag.is_stopped() || std.sys.Clock.now() >= deadline_ns {
+                            st.done = true
+                            break
+                        }
+                        dec_out.clear()
+                        match try bz_dec.step_block(mut dec_out) {
+                            .Ok(.Produced(produced)) => {
+                                if produced > 0u64 {
+                                    lr_feed_bank_header_tar(mut tar, mut st, expected_slot, dec_out.view_of())
+                                }
+                            },
+                            .Ok(.NeedMore) => break,
+                            .Err(_) => {
+                                st.done = true
+                                break
+                            },
+                        }
+                    }
+                },
+            }
+        }
+        if is_eof { break }
+    }
+
+    // Final parse attempt if stream ended mid-manifest after buffering prefix bytes.
+    if st.parsed.is_none() && !st.buf.is_empty() {
+        let exp: Option<u64> = match st.manifest_slot {
+            .Some(s) => Option.Some(s),
+            .None => expected_slot,
+        }
+        if (try bank.parse_manifest_header(st.buf.view_of(), exp)) is .Ok(hdr) {
+            st.parsed = .Some(move hdr)
+        }
+    }
+
+    match move st.parsed {
+        .Some(header) => .Some(BankHeaderFetchResult {
+            header: move header,
+            wire_bytes_read: total_wire,
+        }),
+        .None => .None,
+    }
+}
+
+priv fn lr_copy_20(raw: [u8], pos: u64) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        out[i] = raw[pos + i]
+    }
+    out
+}
+
+/// Parses Agave's bincode `snapshots/status_cache` (`Vec<BankSlotDelta>`) in one pass,
+/// validating all limits and exact Solana `TransactionError` JSON formatting while retaining
+/// every rooted `(slot, recent_blockhash)` bucket's exact `key_slice_index` (`status_idx`)
+/// with NO offset cap across all valid signature slice offsets (`0..=44`).
+priv fn lr_parse_status_cache_with_buckets(
+    raw: [u8],
+) -> Option<(Vec<bank.StatusCacheEntry>, Vec<StatusCacheBucket>, Vec<u64>)> {
+    if raw.len() < 8u64 { return .None }
+    let pos: u64 = 0u64
+    let num_deltas = std.bytes.load_u64_le(raw, pos)
+    pos += 8u64
+    if num_deltas > 4_096u64 || raw.len() - pos < num_deltas * 17u64 {
+        return .None
+    }
+
+    let entries: Vec<bank.StatusCacheEntry> = []
+    let buckets: Vec<StatusCacheBucket> = []
+    let offset_seen: [bool; 45] = [false; 45]
+
+    for _ in 0u64..num_deltas {
+        if raw.len() - pos < 17u64 { return .None }
+        let slot = std.bytes.load_u64_le(raw, pos)
+        pos += 8u64
+        let is_root_byte = raw[pos]
+        pos += 1u64
+        if is_root_byte > 1u8 { return .None }
+        let is_root = is_root_byte == 1u8
+
+        let num_hashes = std.bytes.load_u64_le(raw, pos)
+        pos += 8u64
+        if num_hashes > 65_536u64 || raw.len() - pos < num_hashes * 48u64 {
+            return .None
+        }
+
+        for _ in 0u64..num_hashes {
+            if raw.len() - pos < 48u64 { return .None }
+            let .Ok(blockhash) = (try codec.Key.from_slice(raw, pos)) else { return .None }
+            pos += 32u64
+            let status_idx = std.bytes.load_u64_le(raw, pos)
+            pos += 8u64
+            let num_entries = std.bytes.load_u64_le(raw, pos)
+            pos += 8u64
+            if num_entries > 2_000_000u64 || raw.len() - pos < num_entries * 24u64 {
+                return .None
+            }
+
+            let bucket_start = entries.len()
+            for _ in 0u64..num_entries {
+                if raw.len() - pos < 24u64 { return .None }
+                let sig_prefix = lr_copy_20(raw, pos)
+                pos += 20u64
+                let result_tag = std.bytes.load_u32_le(raw, pos)
+                pos += 4u64
+                let err_json: Option<str> = match result_tag {
+                    0u32 => .None,
+                    1u32 => match try bank.decode_transaction_error_json(raw, mut pos) {
+                        .Ok(s) => .Some(move s),
+                        .Err(_) => return .None,
+                    },
+                    _ => return .None,
+                }
+                if is_root {
+                    if entries.len() >= 2_000_000u64 { return .None }
+                    entries.push(bank.StatusCacheEntry {
+                        blockhash,
+                        slot,
+                        sig_prefix,
+                        err_json: move err_json,
+                    })
+                }
+            }
+
+            if is_root {
+                let bucket_end = entries.len()
+                if bucket_end > bucket_start {
+                    buckets.push(StatusCacheBucket {
+                        slot,
+                        status_idx,
+                        start: bucket_start,
+                        end: bucket_end,
+                    })
+                    let from43 = if status_idx > 43u64 { 43u64 } else { status_idx }
+                    offset_seen[from43] = true
+                    if status_idx == 44u64 {
+                        offset_seen[44] = true
+                    }
+                }
+            }
+        }
+    }
+
+    if pos != raw.len() {
+        return .None
+    }
+
+    let offsets: Vec<u64> = []
+    for oi in 0u64..45u64 {
+        if offset_seen[oi] {
+            offsets.push(oi)
+        }
+    }
+    .Some((move entries, move buckets, move offsets))
+}
+
+priv struct StatusCacheStreamState {
+    in_manifest: bool
+    manifest_slot: Option<u64>
+    manifest_buf: Vec<u8>
+    bank_header: Option<bank.ManifestHeader>
+    in_status_cache: bool
+    status_cache_expected_size: u64
+    status_cache_buf: Vec<u8>
+    found: bool
+    stopped_at_accounts: bool
+    failed: bool
+    fail_msg: str
+}
+
+priv fn StatusCacheStreamState.new() -> StatusCacheStreamState {
+    StatusCacheStreamState {
+        in_manifest: false,
+        manifest_slot: .None,
+        manifest_buf: [],
+        bank_header: .None,
+        in_status_cache: false,
+        status_cache_expected_size: 0u64,
+        status_cache_buf: [],
+        found: false,
+        stopped_at_accounts: false,
+        failed: false,
+        fail_msg: "",
+    }
+}
+
+priv fn lr_feed_status_cache_tar(
+    mut tar: pack.TarStreamReader,
+    mut st: StatusCacheStreamState,
+    chunk: [u8],
+) {
+    let cursor: u64 = 0u64
+    while cursor <= chunk.len() && !st.found && !st.stopped_at_accounts && !st.failed {
+        let ev = match try tar.step(chunk, mut cursor) {
+            .Ok(e) => move e,
+            .Err(_) => {
+                st.failed = true
+                st.fail_msg = "corrupt tar stream while reading status_cache"
+                break
+            },
+        }
+        match move ev {
+            .NeedMore => break,
+            .EntryStart { header } => {
+                if !lr_validate_tar_header(header) {
+                    st.failed = true
+                    st.fail_msg = "unsafe tar entry path in snapshot archive"
+                    break
+                }
+                st.in_manifest = false
+                st.in_status_cache = false
+
+                if header.entry_type == '0' && snapshot.is_status_cache_path(header.path) {
+                    // Strict size bound check BEFORE any allocation!
+                    if header.size > snapshot.STATUS_CACHE_MAX_BYTES {
+                        st.failed = true
+                        st.fail_msg = "status_cache size ${header.size} exceeds max ${snapshot.STATUS_CACHE_MAX_BYTES}"
+                        break
+                    }
+                    st.in_status_cache = true
+                    st.status_cache_expected_size = header.size
+                    st.status_cache_buf.clear()
+                    st.status_cache_buf.reserve_u8(std.num.min(header.size, LIVE_INITIAL_ENTRY_RESERVE))
+                } else if header.entry_type == '0' && st.bank_header.is_none() {
+                    if snapshot.parse_manifest_path_slot(header.path) is .Some(mslot) {
+                        st.in_manifest = true
+                        st.manifest_slot = .Some(mslot)
+                        st.manifest_buf.clear()
+                        st.manifest_buf.reserve_u8(std.num.min(header.size, LIVE_INITIAL_ENTRY_RESERVE))
+                    } else if lr_is_accounts_path(header.path) {
+                        st.stopped_at_accounts = true
+                        break
+                    }
+                } else if lr_is_accounts_path(header.path) {
+                    st.stopped_at_accounts = true
+                    break
+                }
+            },
+            .EntryData { from, to } => {
+                let len = to - from
+                if st.in_status_cache {
+                    if len > st.status_cache_expected_size - st.status_cache_buf.len()
+                        || st.status_cache_buf.len() + len > snapshot.STATUS_CACHE_MAX_BYTES
+                    {
+                        st.failed = true
+                        st.fail_msg = "status_cache data exceeded declared size or limit"
+                        break
+                    }
+                    if len > 0u64 {
+                        lr_vec_extend(mut st.status_cache_buf, chunk[from..to])
+                    }
+                } else if st.in_manifest && st.manifest_buf.len() < LIVE_BANK_MANIFEST_HEAD_BYTES {
+                    let rem = LIVE_BANK_MANIFEST_HEAD_BYTES - st.manifest_buf.len()
+                    let take = if len > rem { rem } else { len }
+                    if take > 0u64 {
+                        lr_vec_extend(mut st.manifest_buf, chunk[from..(from + take)])
+                    }
+                    if st.manifest_buf.len() >= LIVE_BANK_MANIFEST_HEAD_BYTES {
+                        if (try bank.parse_manifest_header(st.manifest_buf.view_of(), st.manifest_slot)) is .Ok(hdr) {
+                            st.bank_header = .Some(move hdr)
+                        }
+                        st.manifest_buf.clear()
+                        st.in_manifest = false
+                    }
+                }
+            },
+            .EntryEnd => {
+                if st.in_status_cache {
+                    st.in_status_cache = false
+                    if st.status_cache_buf.len() != st.status_cache_expected_size {
+                        st.failed = true
+                        st.fail_msg = "truncated status_cache entry"
+                        break
+                    }
+                    st.found = true
+                    break
+                }
+                if st.in_manifest {
+                    st.in_manifest = false
+                    if st.bank_header.is_none() && !st.manifest_buf.is_empty() {
+                        if (try bank.parse_manifest_header(st.manifest_buf.view_of(), st.manifest_slot)) is .Ok(hdr) {
+                            st.bank_header = .Some(move hdr)
+                        }
+                    }
+                    st.manifest_buf.clear()
+                }
+            },
+            .Eof => break,
+        }
+    }
+}
+
+/// Streams a peer snapshot archive ONLY up to the end of `snapshots/status_cache`,
+/// immediately closing the TCP socket before downloading gigabytes of `accounts/*`.
+/// Also opportunistically captures the bank header (`snapshots/<slot>/<slot>`) seen earlier
+/// in the same stream.
+pub fn fetch_status_cache_from_url(
+    url: str,
+    timeout_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> StatusCacheFetchOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
+    let open = lr_open_peer_get_stream(url, .None, deadline_ns, stop_flag)
+    let (fd, poller, inbox, head) = match move open {
+        .Opened { fd, poller, inbox, head } => (move fd, move poller, move inbox, move head),
+        .NotFound => return .NotFound,
+        .Stopped => return .Stopped,
+        .Failed => return .Failed { msg: "could not open archive stream" },
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+        let _ = try std.sys.Poll.close(mut poller)
+        std.sys.Net.close_quiet(move fd)
+    }
+
+    let chunked = LrChunkedReader.new()
+    let total_wire: u64 = 0u64
+    let wire_chunk: Vec<u8> = Vec.with_capacity_u8(LIVE_STREAM_READ_CHUNK)
+    let probe_buf: Vec<u8> = []
+    let kind_opt: Option<snapshot.ArchiveCompression> = .None
+
+    let zstd_dec = pack.ZstdStreamDecoder.new(LIVE_STATUS_CACHE_MAX_UNPACKED_BYTES, pack.ZSTD_DEFAULT_MAX_WINDOW)
+    let bz_dec = pack.Bzip2StreamDecoder.new(LIVE_STATUS_CACHE_MAX_UNPACKED_BYTES)
+    let dec_out: Vec<u8> = Vec.with_capacity_u8(LIVE_DECODE_STEP_BYTES)
+    let tar = pack.TarStreamReader.with_max_entry_size(LIVE_STATUS_CACHE_MAX_UNPACKED_BYTES)
+    let st = StatusCacheStreamState.new()
+    let total_unpacked: u64 = 0u64
+    let was_stopped = false
+
+    while !st.found && !st.stopped_at_accounts && !st.failed && total_wire < LIVE_STATUS_CACHE_MAX_WIRE_BYTES {
+        let io_res = lr_read_body_chunk(
+            fd,
+            mut poller,
+            mut inbox,
+            head.is_chunked,
+            head.content_length,
+            mut chunked,
+            mut total_wire,
+            LIVE_STATUS_CACHE_MAX_WIRE_BYTES,
+            mut wire_chunk,
+            deadline_ns,
+            stop_flag,
+        )
+        let is_eof = match io_res {
+            .Ok(_) => false,
+            .Eof => true,
+            .Stopped => {
+                was_stopped = true
+                break
+            },
+            .Timeout => {
+                st.failed = true
+                st.fail_msg = "status_cache stream timed out"
+                break
+            },
+            .Failed => {
+                st.failed = true
+                st.fail_msg = "status_cache stream interrupted"
+                break
+            },
+        }
+
+        if kind_opt.is_none() {
+            if !wire_chunk.is_empty() {
+                lr_vec_extend(mut probe_buf, wire_chunk.view_of())
+            }
+            kind_opt = lr_detect_compression_prefix(probe_buf.view_of(), is_eof)
+            if kind_opt.is_none() {
+                if is_eof || probe_buf.len() >= 512u64 {
+                    st.failed = true
+                    st.fail_msg = "unrecognized archive compression magic"
+                    break
+                }
+                continue
+            }
+            let feed_now = std.mem.take(mut probe_buf)
+            wire_chunk = move feed_now
+        }
+
+        let .Some(kind) = kind_opt else { break }
+        if !wire_chunk.is_empty() {
+            match kind {
+                .Zstd => {
+                    let sub = wire_chunk.view_of()
+                    let sub_pos: u64 = 0u64
+                    while sub_pos < sub.len() && !st.found && !st.stopped_at_accounts && !st.failed {
+                        if stop_flag.is_stopped() {
+                            was_stopped = true
+                            break
+                        }
+                        if std.sys.Clock.now() >= deadline_ns {
+                            st.failed = true
+                            st.fail_msg = "status_cache decode timed out"
+                            break
+                        }
+                        dec_out.clear()
+                        let step_res = try zstd_dec.push_bounded(sub[sub_pos..sub.len()], LIVE_DECODE_STEP_BYTES, mut dec_out)
+                        match step_res {
+                            .Ok((consumed, produced)) => {
+                                if produced > 0u64 {
+                                    total_unpacked = std.u64.saturating_add(total_unpacked, produced)
+                                    if total_unpacked > LIVE_STATUS_CACHE_MAX_UNPACKED_BYTES {
+                                        st.failed = true
+                                        st.fail_msg = "decompressed stream exceeded status_cache prefix limit"
+                                        break
+                                    }
+                                    lr_feed_status_cache_tar(mut tar, mut st, dec_out.view_of())
+                                }
+                                if consumed == 0u64 && produced == 0u64 {
+                                    st.failed = true
+                                    st.fail_msg = "zstd stream decoder made no progress"
+                                    break
+                                }
+                                sub_pos += consumed
+                            },
+                            .Err(_) => {
+                                st.failed = true
+                                st.fail_msg = "corrupt zstd stream while reading status_cache"
+                                break
+                            },
+                        }
+                    }
+                    if was_stopped { break }
+                },
+                .RawTar => {
+                    total_unpacked = std.u64.saturating_add(total_unpacked, wire_chunk.len())
+                    if total_unpacked > LIVE_STATUS_CACHE_MAX_UNPACKED_BYTES {
+                        st.failed = true
+                        st.fail_msg = "raw tar stream exceeded status_cache prefix limit"
+                        break
+                    }
+                    lr_feed_status_cache_tar(mut tar, mut st, wire_chunk.view_of())
+                },
+                .Bzip2 => {
+                    if (try bz_dec.push_wire(wire_chunk.view_of())).is_err() {
+                        st.failed = true
+                        st.fail_msg = "corrupt bzip2 stream while reading status_cache"
+                        break
+                    }
+                    while !st.found && !st.stopped_at_accounts && !st.failed {
+                        if stop_flag.is_stopped() {
+                            was_stopped = true
+                            break
+                        }
+                        if std.sys.Clock.now() >= deadline_ns {
+                            st.failed = true
+                            st.fail_msg = "status_cache decode timed out"
+                            break
+                        }
+                        dec_out.clear()
+                        match try bz_dec.step_block(mut dec_out) {
+                            .Ok(.Produced(produced)) => {
+                                if produced > 0u64 {
+                                    total_unpacked = std.u64.saturating_add(total_unpacked, produced)
+                                    if total_unpacked > LIVE_STATUS_CACHE_MAX_UNPACKED_BYTES {
+                                        st.failed = true
+                                        st.fail_msg = "decompressed stream exceeded status_cache prefix limit"
+                                        break
+                                    }
+                                    let pos: u64 = 0u64
+                                    while pos < dec_out.len() && !st.found && !st.stopped_at_accounts && !st.failed {
+                                        let end = std.num.min(pos + LIVE_DECODE_STEP_BYTES, dec_out.len())
+                                        lr_feed_status_cache_tar(mut tar, mut st, dec_out.view_of()[pos..end])
+                                        pos = end
+                                    }
+                                }
+                            },
+                            .Ok(.NeedMore) => break,
+                            .Err(_) => {
+                                st.failed = true
+                                st.fail_msg = "corrupt bzip2 stream while reading status_cache"
+                                break
+                            },
+                        }
+                    }
+                    if was_stopped { break }
+                },
+            }
+        }
+        if is_eof { break }
+    }
+
+    if was_stopped {
+        return .Stopped
+    }
+
+    if st.failed {
+        return .Failed { msg: st.fail_msg.clone() }
+    }
+    if !st.found {
+        return .Failed { msg: "archive had no snapshots/status_cache before accounts" }
+    }
+
+    let raw_len = st.status_cache_buf.len()
+    let (entries, buckets, offsets) = match lr_parse_status_cache_with_buckets(st.status_cache_buf.view_of()) {
+        .Some(parsed) => move parsed,
+        .None => return .Failed { msg: "malformed snapshots/status_cache payload" },
+    }
+    .Found {
+        result: StatusCacheFetchResult {
+            entries: move entries,
+            buckets: move buckets,
+            status_cache_raw_len: raw_len,
+            status_index_offsets: move offsets,
+            bank_header: move st.bank_header,
+            wire_bytes_read: total_wire,
+        },
+    }
+}
+
+/// Cross-checks two peers' status caches via `snapshot.agree_status_cache_two_peers`,
+/// requiring two distinct canonical normalized hosts (IPv6 `/64`, stripped scheme/port).
+pub fn corroborate_two_peer_status_caches(
+    peer_a: str,
+    entries_a: [bank.StatusCacheEntry],
+    peer_b: str,
+    entries_b: [bank.StatusCacheEntry],
+) -> Vec<bank.StatusCacheEntry> {
+    let ha = history.normalize_peer_id(peer_a)
+    let hb = history.normalize_peer_id(peer_b)
+    if ha.is_empty() || hb.is_empty() || ha == hb {
+        return []
+    }
+    snapshot.agree_status_cache_two_peers(peer_a, entries_a, peer_b, entries_b)
+}
+
+// ============================================================================
+// 4. HistoryStore Height Anchor & Off-Lock Open-Block / Quorum Helpers
+// ============================================================================
+
+/// Walks canonical parent links in RAM (zero disk I/O) to find the lowest slot whose
+/// bank manifest will establish the block height of `tip_slot`, matching `height.rs`.
+pub fn hist_height_wanted_from(h: history.HistoryStore) -> Option<u64> {
+    let tip = h.tip_slot()
+    if tip == 0u64 { return .None }
+    if h.block_height_at(tip).is_some() { return .None }
+    let at = tip
+    let steps: u64 = 0u64
+    while steps < 65_536u64 {
+        let .Some(parent) = h.parent_slot_at(at) else { break }
+        if parent >= at { break }
+        at = parent
+        steps += 1u64
+    }
+    .Some(at)
+}
+
+priv struct CachedBlockTxs {
+    blockhash: codec.Key
+    txs: Vec<(u32, codec.Signature)>
+    all_confirmed: bool
+}
+
+priv struct OpenBlockInfo {
+    slot: u64
+    blockhash: codec.Key
+    txs: Vec<(u32, codec.Signature)>
+}
+
+priv struct MatchedPeerTx {
+    slot: u64
+    blockhash: codec.Key
+    rank: u32
+    sig_prefix: [u8; 20]
+    err_json: Option<str>
+}
+
+/// What a peer tells of one block.
+priv struct ToldBlock {
+    slot: u64
+    blockhash: codec.Key
+    told: Vec<history.ToldEnding>
+}
+
+priv fn lr_by_block(move matched: Vec<MatchedPeerTx>) -> Vec<ToldBlock> {
+    let out: Vec<ToldBlock> = []
+    let at: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    for m in move matched {
+        let i = match at.get_cloned(m.slot) {
+            .Some(i) => i,
+            .None => {
+                at.insert(m.slot, out.len())
+                out.push(ToldBlock { slot: m.slot, blockhash: m.blockhash, told: [] })
+                out.len() - 1u64
+            },
+        }
+        let MatchedPeerTx { rank, sig_prefix, err_json, .. } = move m
+        out[i].told.push(history.ToldEnding { rank, sig_prefix, err_json: move err_json })
+    }
+    out
+}
+
+priv fn lr_str_vec_contains(xs: [str], target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn lr_clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+priv fn clone_opt_str_lr(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv fn prefix20_matches_sig_at(sig: codec.Signature, off: u64, pfx: [u8; 20]) -> bool {
+    if off + 20u64 > 64u64 { return false }
+    for i in 0u64..20u64 {
+        if sig.bytes[off + i] != pfx[i] { return false }
+    }
+    true
+}
+
+priv fn sig_prefix8_at(sig: codec.Signature, off: u64) -> u64 {
+    std.bytes.load_u64_le(sig.bytes, off)
+}
+
+priv fn sig_prefix20_zero(sig: codec.Signature) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        out[i] = sig.bytes[i]
+    }
+    out
+}
+
+priv fn lr_get_or_build_slot_offset_map(
+    li: u64,
+    from: u64,
+    txs: [(u32, codec.Signature)],
+    mut cache_slot_off_to_map: std.Map<u64, u64>,
+    mut cache_maps: Vec<std.Map<u64, Vec<u64>>>,
+) -> u64 {
+    let cache_key = (li << 6u64) | from
+    if cache_slot_off_to_map.get_cloned(cache_key) is .Some(midx) {
+        return midx
+    }
+    let m: std.Map<u64, Vec<u64>> = std.Map.with_capacity<u64, Vec<u64>>(txs.len() + 1u64)
+    for ti in 0u64..txs.len() {
+        let sig = txs[ti].1
+        if from + 20u64 <= 64u64 {
+            let k8 = sig_prefix8_at(sig, from)
+            match m.get_cloned(k8) {
+                .Some(bucket) => {
+                    let b = move bucket
+                    b.push(ti)
+                    m.insert(k8, move b)
+                },
+                .None => m.insert(k8, [ti]),
+            }
+        }
+    }
+    let midx = cache_maps.len()
+    cache_maps.push(move m)
+    cache_slot_off_to_map.insert(cache_key, midx)
+    midx
+}
+
+/// Matches a decoded `snapshots/status_cache` against open blocks 100% OFF `hist_lock`,
+/// using O(1) 8-byte prefix buckets across ALL distinct `status_index` offsets (`0..=44`, no cap)
+/// so every Agave random offset matches cleanly and vote/message-hash noise NEVER enters
+/// `HistoryStore.results.pending`.
+priv fn match_status_cache_offlock(
+    entries: [bank.StatusCacheEntry],
+    offsets: [u64],
+    open_blocks: [OpenBlockInfo],
+    archive_slot: u64,
+) -> (Vec<MatchedPeerTx>, u64, u64, Vec<u64>) {
+    let min_slot = std.u64.saturating_sub(archive_slot, LIVE_RESULTS_CACHE_SLOTS - 1u64)
+
+    // Collect open blocks covered by `[min_slot, archive_slot]`.
+    let slot_to_local: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let covered_open_idx: Vec<u64> = []
+    let asked_txs: u64 = 0u64
+    for i in 0u64..open_blocks.len() {
+        let sl = open_blocks[i].slot
+        if sl >= min_slot && sl <= archive_slot {
+            slot_to_local.insert(sl, covered_open_idx.len())
+            covered_open_idx.push(i)
+            asked_txs += open_blocks[i].txs.len()
+        }
+    }
+    if covered_open_idx.is_empty() {
+        return ([], 0u64, 0u64, [])
+    }
+
+    // Build per-local-block hash buckets across all observed offsets (`0..=44`, uncapped).
+    let eff_offsets: Vec<u64> = if offsets.is_empty() { [0u64] } else { offsets.to_vec() }
+    let per_slot_maps: Vec<std.Map<u64, Vec<u64>>> = Vec.with_capacity(covered_open_idx.len())
+    let seen_ranks: Vec<Vec<bool>> = Vec.with_capacity(covered_open_idx.len())
+    let slot_had_match: Vec<bool> = Vec.filled(covered_open_idx.len(), false)
+
+    for li in 0u64..covered_open_idx.len() {
+        let bi = covered_open_idx[li]
+        let txs = open_blocks[bi].txs
+        let m: std.Map<u64, Vec<u64>> = std.Map.with_capacity<u64, Vec<u64>>(txs.len() * eff_offsets.len() + 1u64)
+        for ti in 0u64..txs.len() {
+            let sig = txs[ti].1
+            for oi in 0u64..eff_offsets.len() {
+                let off = eff_offsets[oi]
+                if off + 20u64 <= 64u64 {
+                    let k8 = sig_prefix8_at(sig, off)
+                    match m.get_cloned(k8) {
+                        .Some(bucket) => {
+                            let b = move bucket
+                            b.push(ti)
+                            m.insert(k8, move b)
+                        },
+                        .None => m.insert(k8, [ti]),
+                    }
+                }
+            }
+        }
+        per_slot_maps.push(move m)
+        seen_ranks.push(Vec.filled(txs.len(), false))
+    }
+
+    let matched: Vec<MatchedPeerTx> = []
+    let named_txs: u64 = 0u64
+
+    for ei in 0u64..entries.len() {
+        let e = entries[ei]
+        let .Some(li) = slot_to_local.get_cloned(e.slot) else { continue }
+        let k8 = std.bytes.load_u64_le(e.sig_prefix, 0u64)
+        let .Some(cand_idxs) = per_slot_maps[li].get_view(k8) else { continue }
+        let bi = covered_open_idx[li]
+        let blk = open_blocks[bi]
+
+        for ci in 0u64..cand_idxs.len() {
+            let ti = cand_idxs[ci]
+            if seen_ranks[li][ti] { continue }
+            let (rank, sig) = blk.txs[ti]
+            let hit = false
+            for oi in 0u64..eff_offsets.len() {
+                if prefix20_matches_sig_at(sig, eff_offsets[oi], e.sig_prefix) {
+                    hit = true
+                    break
+                }
+            }
+            if hit {
+                seen_ranks[li][ti] = true
+                slot_had_match[li] = true
+                named_txs += 1u64
+                matched.push(MatchedPeerTx {
+                    slot: blk.slot,
+                    blockhash: blk.blockhash,
+                    rank,
+                    sig_prefix: sig_prefix20_zero(sig),
+                    err_json: clone_opt_str_lr(e.err_json),
+                })
+                break
+            }
+        }
+    }
+
+    let matched_slots: Vec<u64> = []
+    for li in 0u64..covered_open_idx.len() {
+        if slot_had_match[li] {
+            matched_slots.push(open_blocks[covered_open_idx[li]].slot)
+        }
+    }
+    (move matched, asked_txs, named_txs, move matched_slots)
+}
+
+/// Bucket-indexed variant of `match_status_cache_offlock` that lazily builds per-`(slot, from)`
+/// lookup maps using each bucket's exact `key_slice_index` (`min(status_idx, 43)`, with `44`
+/// fallback) to avoid indexing unused offsets on large blocks.
+priv fn match_status_cache_by_buckets_offlock(
+    entries: [bank.StatusCacheEntry],
+    buckets: [StatusCacheBucket],
+    open_blocks: [OpenBlockInfo],
+    archive_slot: u64,
+) -> (Vec<MatchedPeerTx>, u64, u64, Vec<u64>) {
+    let min_slot = std.u64.saturating_sub(archive_slot, LIVE_RESULTS_CACHE_SLOTS - 1u64)
+
+    let slot_to_local: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let covered_open_idx: Vec<u64> = []
+    let asked_txs: u64 = 0u64
+    for i in 0u64..open_blocks.len() {
+        let sl = open_blocks[i].slot
+        if sl >= min_slot && sl <= archive_slot {
+            slot_to_local.insert(sl, covered_open_idx.len())
+            covered_open_idx.push(i)
+            asked_txs += open_blocks[i].txs.len()
+        }
+    }
+    if covered_open_idx.is_empty() {
+        return ([], 0u64, 0u64, [])
+    }
+
+    let seen_ranks: Vec<Vec<bool>> = Vec.with_capacity(covered_open_idx.len())
+    let slot_had_match: Vec<bool> = Vec.filled(covered_open_idx.len(), false)
+    for li in 0u64..covered_open_idx.len() {
+        let bi = covered_open_idx[li]
+        seen_ranks.push(Vec.filled(open_blocks[bi].txs.len(), false))
+    }
+
+    let cache_slot_off_to_map: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let cache_maps: Vec<std.Map<u64, Vec<u64>>> = []
+
+    let matched: Vec<MatchedPeerTx> = []
+    let named_txs: u64 = 0u64
+
+    for bki in 0u64..buckets.len() {
+        let bkt = buckets[bki]
+        let .Some(li) = slot_to_local.get_cloned(bkt.slot) else { continue }
+        let bi = covered_open_idx[li]
+        let blk = open_blocks[bi]
+        if blk.txs.is_empty() { continue }
+
+        let from = if bkt.status_idx > 43u64 { 43u64 } else { bkt.status_idx }
+        let midx = lr_get_or_build_slot_offset_map(
+            li,
+            from,
+            blk.txs.view_of(),
+            mut cache_slot_off_to_map,
+            mut cache_maps,
+        )
+        let has_alt44 = bkt.status_idx == 44u64
+        let midx44_opt: Option<u64> = .None
+
+        let b_end = std.num.min(bkt.end, entries.len())
+        for ei in bkt.start..b_end {
+            let e = entries[ei]
+            let k8 = std.bytes.load_u64_le(e.sig_prefix, 0u64)
+            let hit_here = false
+
+            if cache_maps[midx].get_view(k8) is .Some(cand_idxs) {
+                for ci in 0u64..cand_idxs.len() {
+                    let ti = cand_idxs[ci]
+                    if seen_ranks[li][ti] { continue }
+                    let (rank, sig) = blk.txs[ti]
+                    if prefix20_matches_sig_at(sig, from, e.sig_prefix) {
+                        seen_ranks[li][ti] = true
+                        slot_had_match[li] = true
+                        named_txs += 1u64
+                        matched.push(MatchedPeerTx {
+                            slot: blk.slot,
+                            blockhash: blk.blockhash,
+                            rank,
+                            sig_prefix: sig_prefix20_zero(sig),
+                            err_json: clone_opt_str_lr(e.err_json),
+                        })
+                        hit_here = true
+                        break
+                    }
+                }
+            }
+
+            if !hit_here && has_alt44 {
+                let m44 = match midx44_opt {
+                    .Some(idx) => idx,
+                    .None => {
+                        let built = lr_get_or_build_slot_offset_map(
+                            li,
+                            44u64,
+                            blk.txs.view_of(),
+                            mut cache_slot_off_to_map,
+                            mut cache_maps,
+                        )
+                        midx44_opt = .Some(built)
+                        built
+                    },
+                }
+                if cache_maps[m44].get_view(k8) is .Some(cand_idxs) {
+                    for ci in 0u64..cand_idxs.len() {
+                        let ti = cand_idxs[ci]
+                        if seen_ranks[li][ti] { continue }
+                        let (rank, sig) = blk.txs[ti]
+                        if prefix20_matches_sig_at(sig, 44u64, e.sig_prefix) {
+                            seen_ranks[li][ti] = true
+                            slot_had_match[li] = true
+                            named_txs += 1u64
+                            matched.push(MatchedPeerTx {
+                                slot: blk.slot,
+                                blockhash: blk.blockhash,
+                                rank,
+                                sig_prefix: sig_prefix20_zero(sig),
+                                err_json: clone_opt_str_lr(e.err_json),
+                            })
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let matched_slots: Vec<u64> = []
+    for li in 0u64..covered_open_idx.len() {
+        if slot_had_match[li] {
+            matched_slots.push(open_blocks[covered_open_idx[li]].slot)
+        }
+    }
+    (move matched, asked_txs, named_txs, move matched_slots)
+}
+
+// ============================================================================
+// 5. LiveResultsLearner State Machine
+// ============================================================================
+
+/// Stateful learner coordinating peer discovery, bank-height fast-reads, status-cache
+/// prefix streaming, 2-peer quorum submission, and persistent remembered archive names.
+pub struct LiveResultsLearner {
+    pub state_dir: str
+    pub node_url: str
+    pub send_key: str
+    pub configured_peers: Vec<str>
+    pub snapshot_url: str
+    pub state_results: bool
+    pub patience_slots: u64
+    pub look_every_ns: u64
+    pub bank_look_every_ns: u64
+    pub fetch_timeout_ns: u64
+    pub bank_timeout_ns: u64
+    pub head_timeout_ns: u64
+    pub peers_every_ns: u64
+    pub empty_head_first_ns: u64
+    pub leave_for_ns: u64
+
+    pub peers: Vec<str>
+    pub peers_read_ns: u64
+    pub peers_ever_read: bool
+    pub left: std.Map<str, u64>
+    pub empty_head_strikes: std.Map<str, u64>
+    pub read_at: std.Map<str, u64>
+    pub seen: Vec<RememberedArchiveOffer>
+    pub asked: std.Map<u64, Vec<str>>
+    pub told_by: std.Map<u64, (codec.Key, Vec<str>)>
+    priv block_tx_cache: std.Map<u64, CachedBlockTxs>
+    priv known_anchors: Vec<(u64, u64, u64)>
+    pub last_bank_check_ns: u64
+    /// What the last round read, for the log. The thread prints it and empties it.
+    pub said: Vec<str> = []
+    pub said_nothing_read_ns: u64 = 0
+}
+
+pub fn LiveResultsLearner.open(cfg: ServerConfig) -> LiveResultsLearner needs { std.sys.Fs } {
+    let seen = load_results_seen_file(cfg.state_dir)
+    LiveResultsLearner {
+        state_dir: cfg.state_dir.clone(),
+        node_url: cfg.node_url.clone(),
+        send_key: cfg.send_key.clone(),
+        configured_peers: lr_clone_str_vec(cfg.snapshot_peers.view_of()),
+        snapshot_url: cfg.snapshot_url.clone(),
+        state_results: cfg.state_results,
+        patience_slots: LIVE_RESULTS_PATIENCE_SLOTS,
+        look_every_ns: LIVE_RESULTS_LOOK_EVERY_NS,
+        bank_look_every_ns: LIVE_BANK_LOOK_EVERY_NS,
+        fetch_timeout_ns: LIVE_RESULTS_FETCH_TIMEOUT_NS,
+        bank_timeout_ns: LIVE_BANK_FETCH_TIMEOUT_NS,
+        head_timeout_ns: LIVE_RESULTS_HEAD_TIMEOUT_NS,
+        peers_every_ns: LIVE_RESULTS_PEERS_EVERY_NS,
+        empty_head_first_ns: LIVE_RESULTS_EMPTY_HEAD_FIRST_NS,
+        leave_for_ns: LIVE_RESULTS_LEAVE_FOR_NS,
+
+        peers: [],
+        peers_read_ns: 0u64,
+        peers_ever_read: false,
+        left: std.Map.new<str, u64>(),
+        empty_head_strikes: std.Map.new<str, u64>(),
+        read_at: std.Map.new<str, u64>(),
+        seen: move seen,
+        asked: std.Map.new<u64, Vec<str>>(),
+        told_by: std.Map.new<u64, (codec.Key, Vec<str>)>(),
+        block_tx_cache: std.Map.new<u64, CachedBlockTxs>(),
+        known_anchors: [],
+        last_bank_check_ns: 0u64,
+    }
+}
+
+priv fn LiveResultsLearner.leave_host(mut l: LiveResultsLearner, host: str, now_ns: u64) {
+    if host.is_empty() { return }
+    let _ = l.empty_head_strikes.remove(host)
+    l.left.insert(host.clone(), now_ns.saturating_add(l.leave_for_ns))
+}
+
+/// Computes exponential empty-HEAD retry delay: `20s -> 40s -> 80s -> 160s -> 320s -> 600s`
+/// (capped at `leave_for_ns` = 10 minutes), so a base change where all peers briefly have no
+/// incremental archive yet never blinds us for 10 minutes at once.
+pub fn LiveResultsLearner.empty_head_backoff_ns(l: LiveResultsLearner, strikes: u64) -> u64 {
+    let delay = l.empty_head_first_ns
+    if delay == 0u64 || delay >= l.leave_for_ns {
+        return l.leave_for_ns
+    }
+    let s = std.num.min(strikes, 16u64)
+    for _ in 0u64..s {
+        if delay >= l.leave_for_ns / 2u64 {
+            return l.leave_for_ns
+        }
+        delay *= 2u64
+    }
+    std.num.min(delay, l.leave_for_ns)
+}
+
+priv fn LiveResultsLearner.leave_host_empty_head(mut l: LiveResultsLearner, host: str, now_ns: u64) -> u64 {
+    if host.is_empty() { return 0u64 }
+    let prev = l.empty_head_strikes.get_cloned(host) ?? 0u64
+    let delay = l.empty_head_backoff_ns(prev)
+    let next_strikes = if prev < 16u64 { prev + 1u64 } else { 16u64 }
+    l.empty_head_strikes.insert(host.clone(), next_strikes)
+    l.left.insert(host.clone(), now_ns.saturating_add(delay))
+    delay
+}
+
+priv fn LiveResultsLearner.expire_left(mut l: LiveResultsLearner, now_ns: u64) {
+    let keys = l.left.keys()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if l.left.get_cloned(k) is .Some(until_ns) && until_ns <= now_ns {
+            let _ = l.left.remove(k)
+        }
+    }
+}
+
+priv fn LiveResultsLearner.is_left(l: LiveResultsLearner, host: str, now_ns: u64) -> bool {
+    if l.left.get_cloned(host) is .Some(until_ns) {
+        return until_ns > now_ns
+    }
+    false
+}
+
+priv fn LiveResultsLearner.note_known_anchor(mut l: LiveResultsLearner, slot: u64, height: u64, txs: u64) {
+    if slot == 0u64 || height == 0u64 || height > slot { return }
+    for i in 0u64..l.known_anchors.len() {
+        if l.known_anchors[i].0 == slot {
+            l.known_anchors[i] = (slot, height, txs)
+            return
+        }
+    }
+    l.known_anchors.push((slot, height, txs))
+    if l.known_anchors.len() > 64u64 {
+        let _ = try l.known_anchors.remove_copy(0u64)
+    }
+}
+
+/// Refreshes peer base URLs from `SNAPSHOT_PEERS`, base-URL `SNAPSHOT_URL`, and optional
+/// local Blood Node gossip roster (`NODE_URL`).
+priv fn LiveResultsLearner.refresh_peers_if_due(
+    mut l: LiveResultsLearner,
+    now_ns: u64,
+    stop_flag: evloop.StopFlag,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    l.expire_left(now_ns)
+    if l.peers_ever_read && now_ns < l.peers_read_ns.saturating_add(l.peers_every_ns) {
+        return
+    }
+    l.peers_read_ns = now_ns
+    l.peers_ever_read = true
+
+    let next: Vec<str> = []
+    for i in 0u64..l.configured_peers.len() {
+        if lr_normalize_peer_base_url(l.configured_peers[i]) is .Some(base) {
+            next.push(move base)
+        }
+    }
+    let snap_u = l.snapshot_url.trim().clone()
+    if !snap_u.is_empty() {
+        if lr_parse_http_url(snap_u) is .Some(parsed) {
+            if parsed.path == "/" || parsed.path.is_empty() {
+                next.push(lr_format_http_base(parsed))
+            }
+        } else if lr_normalize_peer_base_url(snap_u) is .Some(base) {
+            next.push(move base)
+        }
+    }
+    if !l.node_url.trim().is_empty() {
+        let gossip = lr_fetch_node_gossip_peers(l.node_url, l.send_key, l.head_timeout_ns, stop_flag)
+        for i in 0u64..gossip.len() {
+            next.push(gossip[i].clone())
+        }
+    }
+    l.peers = move next
+}
+
+/// Probes peers with `HEAD` (never sending `X-Send-Key`), deduplicating by normalized host.
+pub fn LiveResultsLearner.probe_offers(
+    mut l: LiveResultsLearner,
+    now_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> Vec<RememberedArchiveOffer> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads } {
+    l.refresh_peers_if_due(now_ns, stop_flag)
+    let probed_hosts: Vec<str> = []
+    let out: Vec<RememberedArchiveOffer> = []
+    let asked_count: u64 = 0u64
+
+    // Direct explicit archive URL in `SNAPSHOT_URL` (if it points directly to a file path).
+    let snap_u = l.snapshot_url.trim().clone()
+    if !snap_u.is_empty() && lr_parse_http_url(snap_u) is .Some(parsed) {
+        if parsed.path != "/" && !parsed.path.is_empty() {
+            let host = history.normalize_peer_id(parsed.host)
+            if !host.is_empty() && !l.is_left(host, now_ns) {
+                probed_hosts.push(host.clone())
+                asked_count += 1u64
+                match lr_probe_head_url(snap_u, l.head_timeout_ns, stop_flag) {
+                    .Found { final_url, slot, .. } => {
+                        if slot > 0u64 {
+                            let _ = l.empty_head_strikes.remove(host)
+                            out.push(RememberedArchiveOffer {
+                                host: move host,
+                                url: move final_url,
+                                slot,
+                            })
+                        } else {
+                            let _ = l.leave_host_empty_head(host, now_ns)
+                        }
+                    },
+                    .Stopped => return out,
+                    .NotFound => {
+                        let _ = l.leave_host_empty_head(host, now_ns)
+                    },
+                    .TransportError => l.leave_host(host, now_ns),
+                }
+            }
+        }
+    }
+
+    // All of them at once. One that does not answer costs the whole time of a question, and one after another they held up the endings of
+    // every block for a minute and longer.
+    let chosen: Vec<(str, str)> = []
+    for i in 0u64..l.peers.len() {
+        if stop_flag.is_stopped() || asked_count >= LIVE_RESULTS_PEERS_ASKED {
+            break
+        }
+        let host = history.normalize_peer_id(l.peers[i])
+        if host.is_empty() || l.is_left(host, now_ns) || lr_str_vec_contains(probed_hosts.view_of(), host) {
+            continue
+        }
+        probed_hosts.push(host.clone())
+        asked_count += 1u64
+        chosen.push((move host, l.peers[i].clone()))
+    }
+    let answers = lr_probe_all(chosen.view_of(), l.head_timeout_ns, stop_flag)
+    for answer in move answers {
+        let LrProbeOut { place, probe } = move answer
+        let host = chosen[place].0.clone()
+        match move probe {
+            .Found { final_url, slot, .. } => {
+                if slot > 0u64 {
+                    let _ = l.empty_head_strikes.remove(host)
+                    out.push(RememberedArchiveOffer {
+                        host: move host,
+                        url: move final_url,
+                        slot,
+                    })
+                } else {
+                    let _ = l.leave_host_empty_head(host, now_ns)
+                }
+            },
+            .Stopped => {},
+            .NotFound => {
+                let _ = l.leave_host_empty_head(host, now_ns)
+            },
+            .TransportError => l.leave_host(host, now_ns),
+        }
+    }
+    out
+}
+
+priv linear struct LrProbeArg {
+    place: u64
+    base_url: str
+    timeout_ns: u64
+    stop_flag: evloop.StopFlag
+}
+
+priv struct LrProbeOut {
+    place: u64
+    probe: LrHeadProbe
+}
+
+priv fn lr_probe_entry(move arg: LrProbeArg) -> LrProbeOut needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let LrProbeArg { place, base_url, timeout_ns, stop_flag } = move arg
+    defer stop_flag.release()
+    LrProbeOut { place, probe: lr_probe_peer_archive(base_url, timeout_ns, stop_flag) }
+}
+
+/// Asks every one of `chosen` (host, address) on a thread of its own. The answers come in the order of `chosen`.
+priv fn lr_probe_all(
+    chosen: [(str, str)],
+    timeout_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> Vec<LrProbeOut> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads } {
+    let threads: Vec<std.sys.Thread<LrProbeOut>> = Vec.new_linear<std.sys.Thread<LrProbeOut>>()
+    let outs: Vec<LrProbeOut> = Vec.with_capacity(chosen.len())
+    for i in 0u64..chosen.len() {
+        let arg = LrProbeArg { place: i, base_url: chosen[i].1.clone(), timeout_ns, stop_flag: stop_flag.share() }
+        match std.sys.Thread.spawn(
+            move arg,
+            std.sys.Thread.Options { name: .Some("results-ask"), stack_bytes: .None },
+            lr_probe_entry,
+        ) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => outs.push(lr_probe_entry(move ret)),
+        }
+    }
+    threads.drain_with { move t => outs.push(t.join()) }
+    outs.sort_by { a, b =>
+        if a.place < b.place { Ordering.Less } else if a.place > b.place { Ordering.Greater } else { Ordering.Equal }
+    }
+    outs
+}
+
+/// Merges newly probed archive offers into remembered `seen`, clamps to the chain's
+/// `[tip - KEPT_SLOTS, tip + CACHE_SLOTS]` window (blocking forged far-future slots),
+/// bounds to `LIVE_RESULTS_MOST_KEPT_PER_HOST` per host, and persists atomically to `results_seen.bin`.
+pub fn LiveResultsLearner.remember_offers(
+    mut l: LiveResultsLearner,
+    offers: [RememberedArchiveOffer],
+    tip_slot: u64,
+) needs { std.sys.Fs } {
+    for i in 0u64..offers.len() {
+        let offer = clone_remembered_offer(offers[i])
+        let next_seen: Vec<RememberedArchiveOffer> = Vec.with_capacity(l.seen.len() + 1u64)
+        for j in 0u64..l.seen.len() {
+            if !(l.seen[j].host == offer.host && l.seen[j].slot == offer.slot) {
+                next_seen.push(clone_remembered_offer(l.seen[j]))
+            }
+        }
+        next_seen.push(move offer)
+        l.seen = move next_seen
+    }
+
+    if tip_slot > 0u64 {
+        let lo = std.u64.saturating_sub(tip_slot, LIVE_RESULTS_KEPT_SLOTS)
+        let hi = tip_slot.saturating_add(LIVE_RESULTS_CACHE_SLOTS)
+        let filtered: Vec<RememberedArchiveOffer> = Vec.with_capacity(l.seen.len())
+        for i in 0u64..l.seen.len() {
+            let sl = l.seen[i].slot
+            if sl >= lo && sl <= hi {
+                filtered.push(clone_remembered_offer(l.seen[i]))
+            }
+        }
+        l.seen = move filtered
+    }
+
+    // Sort descending by slot so newest archives per host survive the per-host cap.
+    l.seen.sort_by { a, b =>
+        if a.slot > b.slot { Ordering.Less } else if a.slot < b.slot { Ordering.Greater } else { Ordering.Equal }
+    }
+
+    let kept_counts: std.Map<str, u64> = std.Map.new<str, u64>()
+    let capped: Vec<RememberedArchiveOffer> = Vec.with_capacity(l.seen.len())
+    for i in 0u64..l.seen.len() {
+        let h = l.seen[i].host
+        let cur = kept_counts.get_cloned(h) ?? 0u64
+        if cur < LIVE_RESULTS_MOST_KEPT_PER_HOST {
+            kept_counts.insert(h.clone(), cur + 1u64)
+            capped.push(clone_remembered_offer(l.seen[i]))
+        }
+    }
+    l.seen = move capped
+    let _ = save_results_seen_file(l.state_dir, l.seen.view_of())
+}
+
+priv fn LiveResultsLearner.forget_offer_url(mut l: LiveResultsLearner, url: str) needs { std.sys.Fs } {
+    let next: Vec<RememberedArchiveOffer> = Vec.with_capacity(l.seen.len())
+    let changed = false
+    for i in 0u64..l.seen.len() {
+        if l.seen[i].url == url {
+            changed = true
+        } else {
+            next.push(clone_remembered_offer(l.seen[i]))
+        }
+    }
+    if changed {
+        l.seen = move next
+        let _ = save_results_seen_file(l.state_dir, l.seen.view_of())
+    }
+}
+
+priv fn LiveResultsLearner.was_asked_by(l: LiveResultsLearner, slot: u64, host: str) -> bool {
+    if l.asked.get_view(slot) is .Some(hosts) {
+        return lr_str_vec_contains(hosts.view_of(), host)
+    }
+    false
+}
+
+priv fn LiveResultsLearner.asked_count(l: LiveResultsLearner, slot: u64) -> u64 {
+    if l.asked.get_view(slot) is .Some(hosts) {
+        return hosts.len()
+    }
+    0u64
+}
+
+priv fn LiveResultsLearner.record_asked_by(mut l: LiveResultsLearner, slot: u64, host: str) {
+    match l.asked.get_view(slot) {
+        .Some(hosts) => {
+            if lr_str_vec_contains(hosts.view_of(), host) { return }
+            let next = lr_clone_str_vec(hosts.view_of())
+            next.push(host.clone())
+            l.asked.insert(slot, move next)
+        },
+        .None => l.asked.insert(slot, [host.clone()]),
+    }
+}
+
+priv fn LiveResultsLearner.was_told_by(l: LiveResultsLearner, slot: u64, bh: codec.Key, host: str) -> bool {
+    if l.told_by.get_view(slot) is .Some(pair) {
+        if pair.0 == bh {
+            return lr_str_vec_contains(pair.1.view_of(), host)
+        }
+    }
+    false
+}
+
+priv fn LiveResultsLearner.record_told_by(mut l: LiveResultsLearner, slot: u64, bh: codec.Key, host: str) {
+    match l.told_by.get_view(slot) {
+        .Some(pair) => {
+            if pair.0 == bh {
+                if lr_str_vec_contains(pair.1.view_of(), host) { return }
+                let next = lr_clone_str_vec(pair.1.view_of())
+                next.push(host.clone())
+                l.told_by.insert(slot, (bh, move next))
+            } else {
+                l.told_by.insert(slot, (bh, [host.clone()]))
+            }
+        },
+        .None => l.told_by.insert(slot, (bh, [host.clone()])),
+    }
+}
+
+priv fn LiveResultsLearner.prune_old_tracking(mut l: LiveResultsLearner, tip_slot: u64) {
+    let cutoff = std.u64.saturating_sub(tip_slot, LIVE_RESULTS_REACH_SLOTS)
+    let akeys = l.asked.keys()
+    for i in 0u64..akeys.len() {
+        if akeys[i] < cutoff { let _ = l.asked.remove(akeys[i]) }
+    }
+    let tkeys = l.told_by.keys()
+    for i in 0u64..tkeys.len() {
+        if tkeys[i] < cutoff { let _ = l.told_by.remove(tkeys[i]) }
+    }
+    let ckeys = l.block_tx_cache.keys()
+    for i in 0u64..ckeys.len() {
+        if ckeys[i] < cutoff { let _ = l.block_tx_cache.remove(ckeys[i]) }
+    }
+}
+
+/// Validates whether a peer-reported `(slot, height)` is monotonically plausible relative to
+/// known chain heights/anchors before `slot` (matching `height.rs::can_have_height`).
+priv fn LiveResultsLearner.can_have_height(
+    l: LiveResultsLearner,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    slot: u64,
+    height: u64,
+) -> bool {
+    if slot == 0u64 || height == 0u64 || height > slot {
+        return false
+    }
+    let has_before = false
+    let best_slot: u64 = 0u64
+    let best_height: u64 = 0u64
+
+    if LIVE_MAINNET_BANK_SLOT < slot {
+        has_before = true
+        best_slot = LIVE_MAINNET_BANK_SLOT
+        best_height = LIVE_MAINNET_BANK_HEIGHT
+    }
+
+    for i in 0u64..l.known_anchors.len() {
+        let (aslot, ahgt, _) = l.known_anchors[i]
+        if aslot < slot && (!has_before || aslot > best_slot) {
+            has_before = true
+            best_slot = aslot
+            best_height = ahgt
+        }
+    }
+
+    let (cm_slot, cm_hgt) = chain_lock.with_mutex { cm =>
+        (cm.bank_state.slot, cm.bank_state.block_height)
+    }
+    if cm_slot > 0u64 && cm_hgt > 0u64 && cm_slot < slot && (!has_before || cm_slot > best_slot) {
+        has_before = true
+        best_slot = cm_slot
+        best_height = cm_hgt
+    }
+
+    // Brief RAM-only scan in HistoryStore for highest known block height strictly below `slot`.
+    let (h_found, h_slot, h_hgt) = hist_lock.with_mutex { hist =>
+        let tip = hist.tip_slot()
+        let first = hist.first_available_slot()
+        if tip == 0u64 || slot == 0u64 {
+            (false, 0u64, 0u64)
+        } else {
+            let hi = std.num.min(slot - 1u64, tip)
+            let lo = std.num.max(first, std.u64.saturating_sub(hi, 2_048u64))
+            let cur = hi
+            let found = false
+            let fs: u64 = 0u64
+            let fh: u64 = 0u64
+            while cur >= lo {
+                if hist.block_height_at(cur) is .Some(bh) && bh > 0u64 {
+                    found = true
+                    fs = cur
+                    fh = bh
+                    break
+                }
+                if cur == 0u64 || cur == lo { break }
+                cur -= 1u64
+            }
+            (found, fs, fh)
+        }
+    }
+    if h_found && (!has_before || h_slot > best_slot) {
+        has_before = true
+        best_slot = h_slot
+        best_height = h_hgt
+    }
+
+    if !has_before {
+        return true
+    }
+    height > best_height && (height - best_height) <= (slot - best_slot)
+}
+
+/// Anchors a validated bank header `(slot, block_height, transaction_count)` into `HistoryStore`
+/// with ZERO disk I/O under `hist_lock`, then updates `chain_lock` and swaps `meta_cell`.
+priv fn LiveResultsLearner.commit_bank_anchor_offlock(
+    mut l: LiveResultsLearner,
+    header: bank.ManifestHeader,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+) -> bool needs { std.sys.Fs } {
+    let (ok, first_s, settled_s, deadline_s, hist_tip) = hist_write_lock.with_mutex { _ =>
+        let sync_res = hist_lock.with_mutex { mut hist =>
+            try hist.prepare_bank_anchor_offlock(
+                header.slot,
+                header.block_height,
+                header.transaction_count,
+            )
+        }
+        match move sync_res {
+            .Ok(pending_sync) => {
+                match try history.flush_pending_history_sync_offlock(move pending_sync) {
+                    .Ok(fin) => {
+                        hist_lock.with_mutex { mut hist =>
+                            let _ = hist.finish_history_sync(fin)
+                            (
+                                true,
+                                hist.first_available_slot(),
+                                hist.settled_slot(),
+                                hist.deadline_slot(),
+                                hist.tip_slot(),
+                            )
+                        }
+                    },
+                    .Err(_) => (false, 0u64, 0u64, 0u64, 0u64),
+                }
+            },
+            .Err(_) => (false, 0u64, 0u64, 0u64, 0u64),
+        }
+    }
+    if !ok {
+        return false
+    }
+
+    l.note_known_anchor(header.slot, header.block_height, header.transaction_count)
+    lr_publish_chain_meta_update(
+        hist_lock,
+        chain_lock,
+        meta_cell,
+        first_s,
+        settled_s,
+        deadline_s,
+        hist_tip,
+        .Some((header.slot, header.block_height, header.transaction_count)),
+    )
+    true
+}
+
+/// Refreshes `ChainMetaState` (heights on `recent_blocks`, consistent bank height/tx_count,
+/// monotonic settled/deadline/first/tip slots) and atomically swaps `meta_cell` outside every lock.
+priv fn lr_publish_chain_meta_update(
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    first_s: u64,
+    settled_s: u64,
+    deadline_s: u64,
+    hist_tip: u64,
+    anchor_opt: Option<(u64, u64, u64)>,
+) {
+    // Gather recent block slots and current bank_state.slot briefly without nested locks.
+    let (recent_slots, queried_bank_slot): (Vec<u64>, u64) = chain_lock.with_mutex { cm =>
+        let out: Vec<u64> = Vec.with_capacity(cm.recent_blocks.len())
+        for i in 0u64..cm.recent_blocks.len() {
+            out.push(cm.recent_blocks[i].slot)
+        }
+        (move out, cm.bank_state.slot)
+    }
+
+    let (fresh_first, fresh_settled, fresh_deadline, fresh_tip, bank_hgt_opt, bank_txs_opt, refreshed_counts) =
+        hist_lock.with_mutex { hist =>
+            let out: Vec<(u64, Option<u64>, Option<u64>)> = Vec.with_capacity(recent_slots.len())
+            for i in 0u64..recent_slots.len() {
+                let sl = recent_slots[i]
+                out.push((sl, hist.block_height_at(sl), hist.transaction_count_at(sl)))
+            }
+            let bh_at_bank: Option<u64> = if queried_bank_slot > 0u64 {
+                hist.block_height_at(queried_bank_slot)
+            } else {
+                .None
+            }
+            let tx_at_bank: Option<u64> = if queried_bank_slot > 0u64 {
+                hist.transaction_count_at(queried_bank_slot)
+            } else {
+                .None
+            }
+            (
+                hist.first_available_slot(),
+                hist.settled_slot(),
+                hist.deadline_slot(),
+                hist.tip_slot(),
+                bh_at_bank,
+                tx_at_bank,
+                move out,
+            )
+        }
+
+    let eff_first = std.num.max(first_s, fresh_first)
+    let eff_settled = std.num.max(settled_s, fresh_settled)
+    let eff_deadline = std.num.max(deadline_s, fresh_deadline)
+    let eff_tip = std.num.max(hist_tip, fresh_tip)
+
+    let next_meta = chain_lock.with_mutex { mut cm =>
+        if eff_first > cm.first_slot {
+            cm.first_slot = eff_first
+        }
+        if eff_settled > cm.settled_slot {
+            cm.settled_slot = eff_settled
+        }
+        if eff_deadline > cm.deadline_slot {
+            cm.deadline_slot = eff_deadline
+        }
+        if eff_tip > cm.hist_tip_slot {
+            cm.hist_tip_slot = eff_tip
+        }
+
+        // Preserve `(cm.bank_state.slot, cm.bank_state.block_height)` consistency:
+        // apply `(ahgt, atxs)` only when `bank_state.slot == 0` or `bank_state.slot == aslot`;
+        // otherwise refresh only from `hist` at `cm.bank_state.slot`.
+        if anchor_opt is .Some((aslot, ahgt, atxs)) && (cm.bank_state.slot == 0u64 || cm.bank_state.slot == aslot) {
+            cm.bank_state.block_height = ahgt
+            cm.bank_state.transaction_count = atxs
+        } else if cm.bank_state.slot > 0u64 && cm.bank_state.slot == queried_bank_slot {
+            if bank_hgt_opt is .Some(h) && h > 0u64 {
+                cm.bank_state.block_height = h
+            }
+            if bank_txs_opt is .Some(tc) {
+                cm.bank_state.transaction_count = tc
+            }
+        }
+
+        for i in 0u64..cm.recent_blocks.len() {
+            let sl = cm.recent_blocks[i].slot
+            for j in 0u64..refreshed_counts.len() {
+                if refreshed_counts[j].0 == sl {
+                    if refreshed_counts[j].1 is .Some(h) && h > 0u64 {
+                        cm.recent_blocks[i].block_height = h
+                    }
+                    if refreshed_counts[j].2 is .Some(tc) {
+                        cm.recent_blocks[i].cum_tx_count = .Some(tc)
+                    }
+                    break
+                }
+            }
+        }
+        snapshot_chain_meta_view(mut cm)
+    }
+    meta_cell.swap(move next_meta)
+}
+
+/// Collects open (unsettled) blocks in `[tip - LIVE_RESULTS_REACH_SLOTS, tip]` while unpacking
+/// any uncached blocks 100% OFF `hist_lock`, breaking immediately when `stop_flag` triggers.
+pub fn LiveResultsLearner.collect_open_blocks_offlock_with_stop(
+    mut l: LiveResultsLearner,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    stop_flag: evloop.StopFlag,
+) -> (u64, Vec<OpenBlockInfo>) needs { std.sys.Fs } {
+    if stop_flag.is_stopped() {
+        return (0u64, [])
+    }
+
+    // Step 1: Brief RAM-only scan of canonical slots in the reach window.
+    let (tip, canon_slots): (u64, Vec<(u64, codec.Key)>) = hist_lock.with_mutex { hist =>
+        let t = hist.tip_slot()
+        let f = hist.first_available_slot()
+        if t == 0u64 {
+            (0u64, [])
+        } else {
+            let lo = std.num.max(f, std.u64.saturating_sub(t, LIVE_RESULTS_REACH_SLOTS))
+            let rows: Vec<(u64, codec.Key)> = []
+            let cur = lo
+            while cur <= t {
+                if hist.blockhash_at(cur) is .Some(bh) {
+                    rows.push((cur, bh))
+                }
+                if cur == t { break }
+                cur += 1u64
+            }
+            (t, move rows)
+        }
+    }
+    if tip == 0u64 || canon_slots.is_empty() || stop_flag.is_stopped() {
+        return (tip, [])
+    }
+
+    // Step 2: Populate `l.block_tx_cache` for any candidate block not yet cached (or replaced by fork).
+    let need_disk: Vec<u64> = []
+    for i in 0u64..canon_slots.len() {
+        let (sl, bh) = canon_slots[i]
+        let cached_ok = match l.block_tx_cache.get_view(sl) {
+            .Some(c) => c.blockhash == bh,
+            .None => false,
+        }
+        if !cached_ok {
+            need_disk.push(sl)
+        }
+    }
+
+    for i in 0u64..need_disk.len() {
+        if stop_flag.is_stopped() {
+            return (tip, [])
+        }
+        let sl = need_disk[i]
+        // Brief lock: either get an off-lock disk ref, or read straight from RAM LRU cache.
+        let (disk_ref_opt, ram_blk_opt): (Option<history.BlockDiskRef>, Option<history.StoredBlockRecord>) =
+            hist_lock.with_mutex { mut hist =>
+                match hist.prepare_block_read_offlock(sl) {
+                    .Some(dref) => (.Some(move dref), .None),
+                    .None => {
+                        // Already in RAM LRU cache (or evicted/damaged): zero disk I/O.
+                        let b: Option<history.StoredBlockRecord> = match try hist.get_block(sl) {
+                            .Ok(o) => move o,
+                            .Err(_) => Option.None,
+                        }
+                        (.None, move b)
+                    },
+                }
+            }
+
+        let blk_opt: Option<history.StoredBlockRecord> = match move disk_ref_opt {
+            .Some(dref) => {
+                // Unpack from disk + Zstd decompress 100% OFF `hist_lock`!
+                match try history.unpack_block_from_disk_ref_offlock(dref) {
+                    .Ok(b) => .Some(move b),
+                    .Err(_) => .None,
+                }
+            },
+            .None => move ram_blk_opt,
+        }
+
+        if blk_opt is .Some(blk) {
+            let txs: Vec<(u32, codec.Signature)> = Vec.with_capacity(blk.txs.len())
+            for ti in 0u64..blk.txs.len() {
+                txs.push((blk.txs[ti].rank, blk.txs[ti].signature))
+            }
+            let empty_blk = txs.is_empty()
+            l.block_tx_cache.insert(sl, CachedBlockTxs {
+                blockhash: blk.blockhash,
+                txs: move txs,
+                all_confirmed: empty_blk,
+            })
+        }
+    }
+
+    if stop_flag.is_stopped() {
+        return (tip, [])
+    }
+
+    // Step 3: Chunked RAM-only check of `hist.get_tx_result` across unconfirmed cached blocks.
+    let candidates: Vec<(u64, codec.Key, Vec<u32>)> = []
+    for i in 0u64..canon_slots.len() {
+        let (sl, bh) = canon_slots[i]
+        if l.asked_count(sl) >= LIVE_RESULTS_MOST_ASKED { continue }
+        if l.block_tx_cache.get_view(sl) is .Some(c) && c.blockhash == bh && !c.all_confirmed && !c.txs.is_empty() {
+            let ranks: Vec<u32> = Vec.with_capacity(c.txs.len())
+            for ti in 0u64..c.txs.len() { ranks.push(c.txs[ti].0) }
+            candidates.push((sl, bh, move ranks))
+        }
+    }
+
+    let is_open_flags: Vec<bool> = Vec.with_capacity(candidates.len())
+    let cpos: u64 = 0u64
+    while cpos < candidates.len() {
+        if stop_flag.is_stopped() {
+            return (tip, [])
+        }
+        let cend = std.num.min(cpos + LIVE_RESULTS_OPEN_CHECK_CHUNK, candidates.len())
+        let batch_flags = hist_lock.with_mutex { hist =>
+            let flags: Vec<bool> = Vec.with_capacity(cend - cpos)
+            for i in cpos..cend {
+                let sl = candidates[i].0
+                let bh = candidates[i].1
+                let rks = candidates[i].2.view_of()
+                let any_unknown = false
+                for ri in 0u64..rks.len() {
+                    if hist.get_tx_result(sl, bh, rks[ri]) is history.TxResultState.Unknown {
+                        any_unknown = true
+                        break
+                    }
+                }
+                flags.push(any_unknown)
+            }
+            move flags
+        }
+        for bi in 0u64..batch_flags.len() {
+            is_open_flags.push(batch_flags[bi])
+        }
+        cpos = cend
+    }
+
+    let open: Vec<OpenBlockInfo> = []
+    for i in 0u64..candidates.len() {
+        let sl = candidates[i].0
+        let bh = candidates[i].1
+        if !is_open_flags[i] {
+            // Every non-vote tx in this block is confirmed: mark confirmed and free tx vec.
+            l.block_tx_cache.insert(sl, CachedBlockTxs {
+                blockhash: bh,
+                txs: [],
+                all_confirmed: true,
+            })
+            continue
+        }
+        if l.block_tx_cache.get_view(sl) is .Some(c) && c.blockhash == bh {
+            open.push(OpenBlockInfo {
+                slot: sl,
+                blockhash: bh,
+                txs: c.txs.view_of().to_vec(),
+            })
+        }
+    }
+    (tip, move open)
+}
+
+/// Wrapper keeping the 2-argument `collect_open_blocks_offlock` signature for Phase 3 callers.
+priv fn LiveResultsLearner.collect_open_blocks_offlock(
+    mut l: LiveResultsLearner,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+) -> (u64, Vec<OpenBlockInfo>) needs { std.sys.Fs } {
+    let dummy_stop = evloop.StopFlag.new()
+    defer dummy_stop.release()
+    l.collect_open_blocks_offlock_with_stop(hist_lock, dummy_stop)
+}
+
+/// Counts open blocks that `offer` can tell something new about, returning `(count, oldest_slot)`.
+priv fn LiveResultsLearner.offer_news_stats(
+    l: LiveResultsLearner,
+    open: [OpenBlockInfo],
+    offer: RememberedArchiveOffer,
+) -> (u64, u64) {
+    let count: u64 = 0u64
+    let oldest: u64 = 0u64
+    for i in 0u64..open.len() {
+        let b = open[i]
+        let in_cache = b.slot <= offer.slot && offer.slot < b.slot.saturating_add(LIVE_RESULTS_CACHE_SLOTS)
+        if in_cache && !l.was_told_by(b.slot, b.blockhash, offer.host) && !l.was_asked_by(b.slot, offer.host) {
+            if count == 0u64 {
+                oldest = b.slot
+            }
+            count += 1u64
+        }
+    }
+    (count, oldest)
+}
+
+priv fn LiveResultsLearner.offer_news_slots(
+    l: LiveResultsLearner,
+    open: [OpenBlockInfo],
+    offer: RememberedArchiveOffer,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..open.len() {
+        let b = open[i]
+        let in_cache = b.slot <= offer.slot && offer.slot < b.slot.saturating_add(LIVE_RESULTS_CACHE_SLOTS)
+        if in_cache && !l.was_told_by(b.slot, b.blockhash, offer.host) && !l.was_asked_by(b.slot, offer.host) {
+            out.push(b.slot)
+        }
+    }
+    out
+}
+
+/// Selects the best remembered archive offer covering the most unseen open blocks
+/// (breaking ties by the peer with the longest rest since last read), matching `results.rs::choose`.
+priv fn LiveResultsLearner.choose_best_offer(
+    l: LiveResultsLearner,
+    open: [OpenBlockInfo],
+    tip_slot: u64,
+    now_ns: u64,
+) -> Option<RememberedArchiveOffer> {
+    let max_seen: u64 = 0u64
+    for i in 0u64..l.seen.len() {
+        if l.seen[i].slot > max_seen { max_seen = l.seen[i].slot }
+    }
+    let newest = std.num.min(max_seen, tip_slot)
+    if newest == 0u64 { return .None }
+
+    let has_best = false
+    let best_idx: u64 = 0u64
+    let best_news: u64 = 0u64
+    let best_had_read = true
+    let best_read_ns: u64 = std.u64.MAX
+
+    for i in 0u64..l.seen.len() {
+        let offer = l.seen[i]
+        if l.is_left(offer.host, now_ns) { continue }
+        let (cnt, oldest) = l.offer_news_stats(open, offer)
+        if cnt == 0u64 { continue }
+        if oldest.saturating_add(l.patience_slots) > newest { continue }
+
+        let (had_read, read_ns): (bool, u64) = match l.read_at.get_cloned(offer.host) {
+            .Some(t) => (true, t),
+            .None => (false, 0u64),
+        }
+        let beats: bool = if !has_best {
+            true
+        } else if cnt != best_news {
+            cnt > best_news
+        } else if had_read != best_had_read {
+            !had_read // peer never read yet beats one read previously
+        } else {
+            read_ns < best_read_ns
+        }
+        if beats {
+            has_best = true
+            best_idx = i
+            best_news = cnt
+            best_had_read = had_read
+            best_read_ns = read_ns
+        }
+    }
+
+    if !has_best { return .None }
+    .Some(clone_remembered_offer(l.seen[best_idx]))
+}
+
+/// Runs one bank-height learning round when `hist_height_wanted_from` reports an unknown tip height.
+pub fn LiveResultsLearner.learn_height_round(
+    mut l: LiveResultsLearner,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    stop_flag: evloop.StopFlag,
+) -> Option<bank.ManifestHeader> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads } {
+    let (wanted_opt, tip) = hist_lock.with_mutex { hist =>
+        (hist_height_wanted_from(hist), hist.tip_slot())
+    }
+    let .Some(from_slot) = wanted_opt else { return .None }
+
+    let now_ns = std.sys.Clock.now()
+    let probed = l.probe_offers(now_ns, stop_flag)
+    if stop_flag.is_stopped() { return .None }
+
+    let max_slot = tip.saturating_add(LIVE_BANK_AHEAD_SLOTS)
+    let cands: Vec<RememberedArchiveOffer> = []
+    for i in 0u64..probed.len() {
+        let o = probed[i]
+        if o.slot >= from_slot && o.slot <= max_slot {
+            cands.push(clone_remembered_offer(o))
+        }
+    }
+    cands.sort_by { a, b =>
+        if a.slot > b.slot { Ordering.Less } else if a.slot < b.slot { Ordering.Greater } else { Ordering.Equal }
+    }
+
+    let limit = std.num.min(cands.len(), LIVE_BANK_PEERS_PER_ROUND)
+    for i in 0u64..limit {
+        if stop_flag.is_stopped() { return .None }
+        let offer = cands[i]
+        let .Some(fetched) = fetch_bank_header_from_url(
+            offer.url,
+            .Some(offer.slot),
+            l.bank_timeout_ns,
+            stop_flag,
+        ) else {
+            continue
+        }
+        let hdr = fetched.header
+        if hdr.slot < from_slot || hdr.slot > max_slot {
+            continue
+        }
+        if !l.can_have_height(hist_lock, chain_lock, hdr.slot, hdr.block_height) {
+            continue
+        }
+        if l.commit_bank_anchor_offlock(hdr, hist_lock, hist_write_lock, chain_lock, meta_cell) {
+            return .Some(move hdr)
+        }
+    }
+    .None
+}
+
+/// Runs one combined bank-height + 2-peer status-cache learning round.
+/// Never holds `hist_lock` during network I/O, decompression, or disk syncs.
+pub fn LiveResultsLearner.run_round(
+    mut l: LiveResultsLearner,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    stop_flag: evloop.StopFlag,
+) -> LiveResultsRoundReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads } {
+    let anchored_slot: Option<u64> = .None
+    let anchored_val: Option<u64> = .None
+    let archives_fetched: u64 = 0u64
+    let entries_matched: u64 = 0u64
+
+    // Phase 1: Learn bank block height whenever tip height is unknown.
+    let now_ns = std.sys.Clock.now()
+    if l.last_bank_check_ns == 0u64 || now_ns >= l.last_bank_check_ns.saturating_add(l.bank_look_every_ns) {
+        l.last_bank_check_ns = now_ns
+        if l.learn_height_round(hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag) is .Some(hdr) {
+            anchored_slot = .Some(hdr.slot)
+            anchored_val = .Some(hdr.block_height)
+        }
+    }
+
+    if stop_flag.is_stopped() || !l.state_results {
+        let (ss, ds) = hist_lock.with_mutex { hist => (hist.settled_slot(), hist.deadline_slot()) }
+        return LiveResultsRoundReport {
+            height_anchored_slot: anchored_slot,
+            height_anchored_value: anchored_val,
+            archives_fetched,
+            entries_matched,
+            settled_slot_after: ss,
+            deadline_slot_after: ds,
+        }
+    }
+
+    // Phase 2: Check whether any open block is old enough to justify a status-cache prefix read.
+    let (tip, open) = l.collect_open_blocks_offlock_with_stop(hist_lock, stop_flag)
+    if stop_flag.is_stopped() || tip == 0u64 || open.is_empty() || open[0].slot.saturating_add(l.patience_slots) > tip {
+        let (ss, ds) = hist_lock.with_mutex { hist => (hist.settled_slot(), hist.deadline_slot()) }
+        return LiveResultsRoundReport {
+            height_anchored_slot: anchored_slot,
+            height_anchored_value: anchored_val,
+            archives_fetched,
+            entries_matched,
+            settled_slot_after: ss,
+            deadline_slot_after: ds,
+        }
+    }
+
+    // Probe peers and update persistent `results_seen.bin`.
+    let probe_now = std.sys.Clock.now()
+    let probed = l.probe_offers(probe_now, stop_flag)
+    let probed_ms = std.sys.Clock.now().saturating_sub(probe_now) / 1_000_000u64
+    l.remember_offers(probed.view_of(), tip)
+    l.prune_old_tracking(tip)
+
+    // Phase 3: Download status caches until no peer has an archive worth reading.
+    loop {
+        if stop_flag.is_stopped() { break }
+        let loop_now = std.sys.Clock.now()
+        l.expire_left(loop_now)
+        let .Some(offer) = l.choose_best_offer(open.view_of(), tip, loop_now) else {
+            break
+        }
+        let news_slots = l.offer_news_slots(open.view_of(), offer)
+        let began_ns = std.sys.Clock.now()
+        let outcome = fetch_status_cache_from_url(offer.url, l.fetch_timeout_ns, stop_flag)
+        l.read_at.insert(offer.host.clone(), began_ns)
+
+        match move outcome {
+            .Stopped => break,
+            .NotFound => {
+                // Expired older archive is expected; forget URL without penalizing the peer.
+                l.forget_offer_url(offer.url)
+                continue
+            },
+            .Failed { .. } => {
+                let fail_now = std.sys.Clock.now()
+                l.leave_host(offer.host, fail_now)
+                l.forget_offer_url(offer.url)
+                continue
+            },
+            .Found { result } => {
+                archives_fetched += 1u64
+                for ni in 0u64..news_slots.len() {
+                    l.record_asked_by(news_slots[ni], offer.host)
+                }
+
+                // Opportunistically anchor bank height from the same archive stream if needed!
+                if result.bank_header is .Some(bh) {
+                    let still_want = hist_lock.with_mutex { hist => hist_height_wanted_from(hist) }
+                    if still_want is .Some(wfrom)
+                        && bh.slot >= wfrom
+                        && bh.slot <= tip.saturating_add(LIVE_BANK_AHEAD_SLOTS)
+                        && l.can_have_height(hist_lock, chain_lock, bh.slot, bh.block_height)
+                    {
+                        if l.commit_bank_anchor_offlock(bh, hist_lock, hist_write_lock, chain_lock, meta_cell) {
+                            anchored_slot = .Some(bh.slot)
+                            anchored_val = .Some(bh.block_height)
+                        }
+                    }
+                }
+
+                // Match status_cache entries against open blocks 100% OFF `hist_lock`.
+                let (matched, asked_txs, named_txs, matched_slots) = match_status_cache_offlock(
+                    result.entries.view_of(),
+                    result.status_index_offsets.view_of(),
+                    open.view_of(),
+                    offer.slot,
+                )
+                entries_matched += matched.len()
+
+                // Record which slots this peer actually named so we do not re-ask it for those slots.
+                for msi in 0u64..matched_slots.len() {
+                    let msl = matched_slots[msi]
+                    for oi in 0u64..open.len() {
+                        if open[oi].slot == msl {
+                            l.record_told_by(msl, open[oi].blockhash, offer.host)
+                            break
+                        }
+                    }
+                }
+
+                // Peer whose status cache omits signatures is left alone for `leave_for_ns`.
+                if named_txs * 2u64 < asked_txs && news_slots.len() > LIVE_RESULTS_FEW_BLOCKS {
+                    l.leave_host(offer.host, std.sys.Clock.now())
+                }
+
+                if !matched.is_empty() {
+                    // A block at a time, each under a short `hist_lock`: whoever writes the next block does not wait for 150,000
+                    // transactions. The settled slot is counted once, behind the last of them.
+                    let told_blocks = lr_by_block(move matched)
+                    let any_settled = false
+                    for bi in 0u64..told_blocks.len() {
+                        let (sl, bh) = (told_blocks[bi].slot, told_blocks[bi].blockhash)
+                        let told = told_blocks[bi].told.view_of()
+                        let is_new = hist_lock.with_mutex { mut hist => hist.record_peer_block(offer.host, sl, bh, told) }
+                        if is_new {
+                            any_settled = true
+                        }
+                    }
+
+                    // Written OFF `hist_lock`. The height of the newest block is our own count, so it is no anchor: it was one once, and a wrong
+                    // Count then stood against every bank that came later.
+                    let (changed_any, first_s, settled_s, deadline_s, hist_tip) = hist_write_lock.with_mutex { _ =>
+                        let (changed, pending_opt, fs, ss, ds, htip) = hist_lock.with_mutex { mut hist =>
+                            let prev_settled = hist.settled_slot()
+                            let prev_deadline = hist.deadline_slot()
+                            if any_settled {
+                                hist.refresh_settled()
+                            }
+                            let new_settled = hist.settled_slot()
+                            let new_deadline = hist.deadline_slot()
+                            let any_delta = any_settled || new_settled != prev_settled || new_deadline != prev_deadline
+
+                            let p_sync: Option<history.PendingHistorySync> = if any_delta {
+                                .Some(hist.prepare_settled_sync_offlock())
+                            } else {
+                                .None
+                            }
+                            (any_delta, move p_sync, hist.first_available_slot(), new_settled, new_deadline, hist.tip_slot())
+                        }
+                        if pending_opt is .Some(ps) {
+                            if (try history.flush_pending_history_sync_offlock(move ps)) is .Ok(fin) {
+                                hist_lock.with_mutex { mut hist =>
+                                    let _ = hist.finish_history_sync(fin)
+                                }
+                            }
+                        }
+                        (changed, fs, ss, ds, htip)
+                    }
+
+                    if changed_any {
+                        lr_publish_chain_meta_update(
+                            hist_lock,
+                            chain_lock,
+                            meta_cell,
+                            first_s,
+                            settled_s,
+                            deadline_s,
+                            hist_tip,
+                            .None,
+                        )
+                    }
+                }
+
+                // Refresh open blocks after applying this archive so settled blocks are removed.
+                let open_before = open.len()
+                let (next_tip, next_open) = l.collect_open_blocks_offlock(hist_lock)
+                tip = next_tip
+                open = move next_open
+                let settled_now = hist_lock.with_mutex { hist => hist.settled_slot() }
+                let took_ms = std.sys.Clock.now().saturating_sub(began_ns) / 1_000_000u64
+                l.said.push("read how the last blocks ended: peer=${offer.host} slot=${offer.slot} transactions=${asked_txs} named=${named_txs} open_blocks=${open_before}->${open.len()} settled=${settled_now} tip=${tip} took_ms=${took_ms}")
+                if open.is_empty() { break }
+            },
+        }
+    }
+
+    let (ss, ds) = hist_lock.with_mutex { hist => (hist.settled_slot(), hist.deadline_slot()) }
+    let end_ns = std.sys.Clock.now()
+    if archives_fetched == 0u64 && !open.is_empty() && end_ns >= l.said_nothing_read_ns.saturating_add(LIVE_RESULTS_SAY_EVERY_NS) {
+        l.said_nothing_read_ns = end_ns
+        l.said.push("no archive to read: peers=${l.peers.len()} left_alone=${l.left.len()} answered=${probed.len()} remembered=${l.seen.len()} open_blocks=${open.len()} oldest_open=${open[0].slot} settled=${ss} tip=${tip} probed_ms=${probed_ms}")
+    }
+    LiveResultsRoundReport {
+        height_anchored_slot: anchored_slot,
+        height_anchored_value: anchored_val,
+        archives_fetched,
+        entries_matched,
+        settled_slot_after: ss,
+        deadline_slot_after: ds,
+    }
+}
+
+// ============================================================================
+// 6. Dedicated `"live-results"` Background OS Worker Thread
+// ============================================================================
+
+priv linear struct LiveResultsWorkerArg {
+    cfg: ServerConfig
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>
+    meta_cell: evloop.PublishedCell<LiveMetaView>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_live_results_worker_arg(move arg: LiveResultsWorkerArg) {
+    let LiveResultsWorkerArg {
+        cfg: _,
+        hist_lock,
+        hist_write_lock,
+        chain_lock,
+        meta_cell,
+        stop_flag,
+    } = move arg
+    std.sync.Shared.release_mutex(move hist_lock)
+    std.sync.Shared.release_mutex(move hist_write_lock)
+    std.sync.Shared.release_mutex(move chain_lock)
+    meta_cell.release()
+    stop_flag.release()
+}
+
+priv fn live_results_worker_entry(
+    move arg: LiveResultsWorkerArg,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let LiveResultsWorkerArg {
+        cfg,
+        hist_lock,
+        hist_write_lock,
+        chain_lock,
+        meta_cell,
+        stop_flag,
+    } = move arg
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move hist_write_lock)
+    defer std.sync.Shared.release_mutex(move chain_lock)
+    defer meta_cell.release()
+    defer stop_flag.release()
+
+    let learner = LiveResultsLearner.open(cfg)
+    let total_fetched: u64 = 0u64
+
+    while !stop_flag.is_stopped() {
+        let rep = learner.run_round(hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+        total_fetched += rep.archives_fetched
+        for i in 0u64..learner.said.len() {
+            std.sys.Stdio.eprintln(learner.said[i])
+        }
+        learner.said.clear()
+        if !lr_sleep_interruptible(learner.look_every_ns, stop_flag) {
+            break
+        }
+    }
+    total_fetched
+}
+
+/// Starts the dedicated `"live-results"` OS worker thread for bank height anchoring and
+/// 2-peer transaction results confirmation.
+/// Returns `.None` ONLY when `cfg.snapshot_peers`, `cfg.snapshot_url`, and `cfg.node_url`
+/// are all empty (or OS thread spawn fails). When `!cfg.state_results`, the worker still
+/// runs Phase 1 bank-height anchoring while skipping status-cache confirmation.
+pub fn start_live_results_worker(
+    cfg: ServerConfig,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    if cfg.snapshot_peers.is_empty()
+        && cfg.snapshot_url.trim().is_empty()
+        && cfg.node_url.trim().is_empty()
+    {
+        return .None
+    }
+    let arg = LiveResultsWorkerArg {
+        cfg: cfg.duplicate(),
+        hist_lock: hist_lock.share(),
+        hist_write_lock: hist_write_lock.share(),
+        chain_lock: chain_lock.share(),
+        meta_cell: meta_cell.share(),
+        stop_flag: stop_flag.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("live-results"), stack_bytes: .None },
+        live_results_worker_entry,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            release_live_results_worker_arg(move ret)
+            .None
+        },
+    }
+}

@@ -1,0 +1,118 @@
+/// Adversarial fuzzing, crash/power-cut/truncation/bit-flip simulation,
+/// full-disk & missing-volume injection, lying snapshot peer defense, and 100k-subscription stress suite.
+namespace breakers
+
+/// Default iteration count for `run_all_breakers` parser fuzzing (1,000 per family across 11 families).
+pub const DEFAULT_FUZZ_ITERATIONS: u64 = 11_000
+/// Default randomized crash/fault cycles for `run_all_breakers` storage recovery drills.
+pub const DEFAULT_CRASH_CYCLES: u64 = 200
+/// Default deterministic seed for `run_crash_recovery_drill`.
+pub const DEFAULT_CRASH_SEED: u64 = 0xfeed_face_2026u64
+/// Default target live subscriptions for `run_all_breakers` subscription flood drills.
+pub const DEFAULT_MAX_SUBS: u64 = 100_000
+
+pub struct BreakerReport {
+    pub suite: str
+    pub iterations: u64
+    pub failures: u64
+    pub notes: Vec<str>
+}
+
+priv fn append_breaker_report(mut dst: BreakerReport, src: BreakerReport) {
+    dst.iterations += src.iterations
+    dst.failures += src.failures
+    for i in 0u64..src.notes.len() {
+        dst.notes.push(src.notes[i].clone())
+    }
+}
+
+/// Runs deterministic xorshift64* + structural mutation fuzzing across all 11 parser families
+/// (`codec`, `pack`, `hash`, `safe`, `bank`, `leaders`, `snapshot`, `tap`, `http`, `compressed`, `proof`).
+pub fn run_parser_fuzz(seed: u64, iterations: u64) -> BreakerReport {
+    fuzz_all_parsers(seed, iterations)
+}
+
+/// Runs the Section 9.6 storage crash, corruption, power-cut (`SimDisk`), `ENOSPC`/`EIO`,
+/// missing-volume, hard-link eviction, and index-parity fault-injection drill inside `dir`.
+pub fn run_crash_recovery_drill(dir: str, cycles: u64) -> BreakerReport needs { std.sys.Fs } {
+    run_crash_recovery_drill_seeded(dir, DEFAULT_CRASH_SEED, cycles)
+}
+
+/// Seeded variant of `run_crash_recovery_drill` for deterministic campaign reproduction.
+pub fn run_crash_recovery_drill_seeded(
+    dir: str,
+    seed: u64,
+    cycles: u64,
+) -> BreakerReport needs { std.sys.Fs } {
+    let rep = if dir.is_empty() {
+        run_storage_fault_drills(seed, cycles)
+    } else {
+        run_storage_fault_drills_in_dir(dir, seed, cycles)
+    }
+    BreakerReport {
+        suite: "crash_recovery",
+        iterations: rep.iterations,
+        failures: rep.failures,
+        notes: move rep.notes,
+    }
+}
+
+/// Runs the lying-peer defense suite, real `streams.SubscriptionHub` 100k-subscription zero-leak
+/// drill (including 64 MiB outbox cutoff & IPv6 `/64` 200-socket cap), and bounded network flood drills.
+pub fn run_sub_flood_drill(max_subs: u64) -> BreakerReport {
+    let rep = run_peer_and_flood_drills(max_subs)
+    BreakerReport {
+        suite: "sub_flood",
+        iterations: rep.iterations,
+        failures: rep.failures,
+        notes: move rep.notes,
+    }
+}
+
+/// Aggregates all 3 breaker suites (parser fuzzing, storage crash/fault recovery + disk lying-peer
+/// drills, and lying-peer + real `streams.SubscriptionHub` / network flood drills) with explicit
+/// workload sizing.
+pub fn run_all_breakers_with_counts(
+    dir: str,
+    seed: u64,
+    fuzz_iterations: u64,
+    crash_cycles: u64,
+    max_subs: u64,
+) -> BreakerReport needs { std.sys.Fs } {
+    let out = BreakerReport {
+        suite: "all_breakers",
+        iterations: 0,
+        failures: 0,
+        notes: [],
+    }
+
+    let r_fuzz = run_parser_fuzz(seed, fuzz_iterations)
+    append_breaker_report(mut out, r_fuzz)
+
+    let crash_dir = if dir.is_empty() { "" } else { std.path.join(dir, "crash") }
+    let r_crash = run_crash_recovery_drill_seeded(crash_dir, seed, crash_cycles)
+    append_breaker_report(mut out, r_crash)
+
+    if !dir.is_empty() {
+        let peer_disk_dir = std.path.join(dir, "peer_disk")
+        let r_peer_disk = run_disk_backed_lying_peer_drills(peer_disk_dir)
+        append_breaker_report(mut out, r_peer_disk)
+    }
+
+    let r_flood = run_sub_flood_drill(max_subs)
+    append_breaker_report(mut out, r_flood)
+
+    out
+}
+
+/// Top-level helper aggregating all 3 adversarial breaker suites at full campaign scale
+/// (11,000 parser fuzz iterations, 200 storage crash/SimDisk cycles, and 100,000 live subscriptions).
+pub fn run_all_breakers(dir: str, seed: u64) -> BreakerReport needs { std.sys.Fs } {
+    run_all_breakers_with_counts(
+        dir,
+        seed,
+        DEFAULT_FUZZ_ITERATIONS,
+        DEFAULT_CRASH_CYCLES,
+        DEFAULT_MAX_SUBS,
+    )
+}

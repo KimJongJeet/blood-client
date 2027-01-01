@@ -1,0 +1,611 @@
+/// Canonical chain tracking, fork abandonment/re-attachment, block heights & transaction counts
+/// (derived from bank anchors and parent links), `SlotState`, and hole-safe `blocks_in_range`.
+namespace history
+
+priv const MANIFESTS_MAX: u64 = 64u64
+/// So many blocks in a row have to fit a layer's bank before the way up or down ends: between two that fit there can be some that do not.
+priv const FITTING_ENOUGH: u64 = 512u64
+
+@derive(Copy, Eq)
+pub enum SlotState {
+    Recorded
+    Skipped
+    Missing
+    CleanedUp
+}
+
+@derive(Copy, Eq)
+pub struct BankCount {
+    pub height: u64
+    pub txs: u64
+}
+
+pub fn BankCount.after(c: BankCount, block_txs: u32) -> BankCount {
+    BankCount {
+        height: c.height.saturating_add(1u64),
+        txs: c.txs.saturating_add(block_txs.to_u64()),
+    }
+}
+
+pub fn BankCount.before(c: BankCount, block_txs: u32) -> Option<BankCount> {
+    if c.height == 0u64 {
+        return .None
+    }
+    let prev_txs: u64 = if c.txs >= block_txs.to_u64() {
+        c.txs - block_txs.to_u64()
+    } else {
+        0u64
+    }
+    .Some(BankCount {
+        height: c.height - 1u64,
+        txs: prev_txs,
+    })
+}
+
+@derive(Copy, Eq)
+pub struct ChainRow {
+    pub slot: u64
+    pub parent_slot: u64
+    pub blockhash: codec.Key
+    pub parent_blockhash: codec.Key
+    pub has_block_time: bool
+    pub block_time: i64
+    pub total_tx_count: u32
+    pub stored_tx_count: u32
+    pub generation: u32
+    pub left: bool
+    pub height_known: bool
+    pub block_height: u64
+    pub tx_total: u64
+    pub vol_from: u64
+    pub head_offset: u64
+    pub head_len: u32
+}
+
+pub fn ChainRow.block_time_opt(row: ChainRow) -> Option<i64> {
+    if row.has_block_time { .Some(row.block_time) } else { .None }
+}
+
+pub fn ChainRow.count_opt(row: ChainRow) -> Option<BankCount> {
+    if row.height_known {
+        .Some(BankCount { height: row.block_height, txs: row.tx_total })
+    } else {
+        .None
+    }
+}
+
+priv enum BTreeStop {
+    Slot { slot: u64 }
+}
+
+priv fn btree_stop_on_first(v: u64) fails { BTreeStop } {
+    fail BTreeStop.Slot { slot: v }
+}
+
+pub struct ChainState {
+    pub rows: std.BTreeMap<u64, ChainRow>
+    pub manifests: std.BTreeMap<u64, BankCount>
+    pub slot_gens: std.Map<u64, u32>
+    priv canon_slots: std.BTreeSet<u64>
+    priv rev_all: std.BTreeSet<u64>
+    priv rev_canon: std.BTreeSet<u64>
+}
+
+pub fn ChainState.new() -> ChainState {
+    ChainState {
+        rows: std.BTreeMap.new<u64, ChainRow>(),
+        manifests: std.BTreeMap.new<u64, BankCount>(),
+        slot_gens: std.Map.new<u64, u32>(),
+        canon_slots: std.BTreeSet.new<u64>(),
+        rev_all: std.BTreeSet.new<u64>(),
+        rev_canon: std.BTreeSet.new<u64>(),
+    }
+}
+
+priv fn inv_slot(slot: u64) -> u64 {
+    std.u64.MAX - slot
+}
+
+priv fn chain_put_row(mut cs: ChainState, row: ChainRow) {
+    let slot: u64 = row.slot
+    let inv: u64 = inv_slot(slot)
+    cs.rows.insert(slot, row)
+    let _ = cs.rev_all.insert(inv)
+    if row.left {
+        let _ = cs.canon_slots.remove(slot)
+        let _ = cs.rev_canon.remove(inv)
+    } else {
+        let _ = cs.canon_slots.insert(slot)
+        let _ = cs.rev_canon.insert(inv)
+    }
+}
+
+/// Inserts a row loaded from disk metadata while keeping auxiliary O(log N) slot indexes in sync.
+pub fn ChainState.insert_loaded_row(mut cs: ChainState, row: ChainRow) {
+    chain_put_row(mut cs, row)
+}
+
+priv fn btreeset_first_in_range(
+    s: std.BTreeSet<u64>,
+    lo: std.Bound<u64>,
+    hi: std.Bound<u64>,
+) -> Option<u64> {
+    try {
+        s.for_each_range(lo, hi, btree_stop_on_first)?
+        .None
+    } catch {
+        BTreeStop.Slot { slot } => .Some(slot),
+    }
+}
+
+pub fn ChainState.next_generation(mut cs: ChainState, slot: u64) -> u32 {
+    let prev: u32 = match cs.slot_gens.get_cloned(slot) {
+        .Some(g) => g,
+        .None => 0u32,
+    }
+    let next_g: u32 = prev + 1u32
+    cs.slot_gens.insert(slot, next_g)
+    next_g
+}
+
+pub fn ChainState.canonical_row(cs: ChainState, slot: u64) -> Option<ChainRow> {
+    match cs.rows.get_cloned(slot) {
+        .Some(row) => if !row.left { .Some(row) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Returns the first canonical (`!left`) row at or above `slot` in O(log N) with zero cloning.
+pub fn ChainState.canonical_at_or_above(cs: ChainState, slot: u64) -> Option<ChainRow> {
+    match btreeset_first_in_range(
+        cs.canon_slots,
+        std.Bound.Included { value: slot },
+        std.Bound.Unbounded,
+    ) {
+        .Some(found_slot) => cs.rows.get_cloned(found_slot),
+        .None => .None,
+    }
+}
+
+/// Returns the first canonical (`!left`) row strictly above `slot` in O(log N) with zero cloning.
+pub fn ChainState.canonical_above(cs: ChainState, slot: u64) -> Option<ChainRow> {
+    if slot == std.u64.MAX {
+        return .None
+    }
+    match btreeset_first_in_range(
+        cs.canon_slots,
+        std.Bound.Excluded { value: slot },
+        std.Bound.Unbounded,
+    ) {
+        .Some(found_slot) => cs.rows.get_cloned(found_slot),
+        .None => .None,
+    }
+}
+
+/// Returns the highest canonical (`!left`) row at or below `slot` in O(log N) with zero cloning.
+pub fn ChainState.canonical_at_or_below(cs: ChainState, slot: u64) -> Option<ChainRow> {
+    match btreeset_first_in_range(
+        cs.rev_canon,
+        std.Bound.Included { value: inv_slot(slot) },
+        std.Bound.Unbounded,
+    ) {
+        .Some(inv) => cs.rows.get_cloned(inv_slot(inv)),
+        .None => .None,
+    }
+}
+
+/// Returns the first recorded row strictly below `slot` (including left rows) in O(log N).
+priv fn chain_raw_below(cs: ChainState, slot: u64) -> Option<ChainRow> {
+    if slot == 0u64 {
+        return .None
+    }
+    match btreeset_first_in_range(
+        cs.rev_all,
+        std.Bound.Excluded { value: inv_slot(slot) },
+        std.Bound.Unbounded,
+    ) {
+        .Some(inv) => cs.rows.get_cloned(inv_slot(inv)),
+        .None => .None,
+    }
+}
+
+/// Returns the earliest canonical (`!left`) slot in `cs` in O(log N).
+pub fn ChainState.first_canonical_slot(cs: ChainState) -> Option<u64> {
+    cs.canon_slots.first_cloned()
+}
+
+/// Returns the newest canonical (`!left`) slot in `cs` in O(log N).
+pub fn ChainState.tip_canonical_slot(cs: ChainState) -> Option<u64> {
+    match cs.rev_canon.first_cloned() {
+        .Some(inv) => .Some(inv_slot(inv)),
+        .None => .None,
+    }
+}
+
+/// Makes the canonical chain pass through `slot`: every block strictly between `at` and `parent`
+/// is marked `left = true` (abandoned fork), and an abandoned `parent` is restored to canonical.
+/// Returns the lowest slot that joined the canonical chain.
+priv fn chain_follow(mut cs: ChainState, slot: u64) -> u64 {
+    let at: u64 = slot
+    while true {
+        let row: ChainRow = match cs.rows.get_cloned(at) {
+            .Some(r) => r,
+            .None => break,
+        }
+        let beside: u64 = at
+        while true {
+            let other: ChainRow = match chain_raw_below(cs, beside) {
+                .Some(o) => o,
+                .None => break,
+            }
+            if other.slot <= row.parent_slot {
+                break
+            }
+            if !other.left {
+                let updated: ChainRow = other
+                updated.left = true
+                updated.height_known = false
+                updated.block_height = 0u64
+                updated.tx_total = 0u64
+                chain_put_row(mut cs, updated)
+            }
+            beside = other.slot
+        }
+        if row.parent_slot >= at {
+            break
+        }
+        match cs.rows.get_cloned(row.parent_slot) {
+            .Some(parent) => {
+                if parent.left {
+                    let restored: ChainRow = parent
+                    restored.left = false
+                    chain_put_row(mut cs, restored)
+                    at = restored.slot
+                } else {
+                    break
+                }
+            },
+            .None => break,
+        }
+    }
+    at
+}
+
+priv fn chain_count_of_parent(cs: ChainState, row: ChainRow) -> Option<BankCount> {
+    if row.parent_slot >= row.slot {
+        return .None
+    }
+    match cs.rows.get_cloned(row.parent_slot) {
+        .Some(parent) => if !parent.left { parent.count_opt() } else { .None },
+        .None => cs.manifests.get_cloned(row.parent_slot),
+    }
+}
+
+priv fn chain_carry(mut cs: ChainState, start_slot: u64, count: BankCount) {
+    let start_row: ChainRow = match cs.rows.get_cloned(start_slot) {
+        .Some(r) => r,
+        .None => return,
+    }
+    let updated_start: ChainRow = start_row
+    updated_start.height_known = true
+    updated_start.block_height = count.height
+    updated_start.tx_total = count.txs
+    chain_put_row(mut cs, updated_start)
+
+    // Propagate downwards where unknown.
+    let at: u64 = start_slot
+    let from_row: ChainRow = updated_start
+    let known: BankCount = count
+    while from_row.parent_slot < at {
+        let parent: ChainRow = match cs.rows.get_cloned(from_row.parent_slot) {
+            .Some(p) => p,
+            .None => break,
+        }
+        if parent.left || parent.height_known {
+            break
+        }
+        let prev_cnt: BankCount = match known.before(from_row.total_tx_count) {
+            .Some(c) => c,
+            .None => break,
+        }
+        let upd_p: ChainRow = parent
+        upd_p.height_known = true
+        upd_p.block_height = prev_cnt.height
+        upd_p.tx_total = prev_cnt.txs
+        chain_put_row(mut cs, upd_p)
+        at = upd_p.slot
+        from_row = upd_p
+        known = prev_cnt
+    }
+
+    // Propagate upwards along parent links until next manifest anchor.
+    let up_at: u64 = start_slot
+    let up_known: BankCount = count
+    while true {
+        let next_row: ChainRow = match cs.canonical_above(up_at) {
+            .Some(n) => n,
+            .None => break,
+        }
+        if next_row.parent_slot != up_at {
+            break
+        }
+        if cs.manifests.contains(next_row.slot) {
+            break
+        }
+        let next_cnt: BankCount = up_known.after(next_row.total_tx_count)
+        if next_row.height_known
+            && next_row.block_height == next_cnt.height
+            && next_row.tx_total == next_cnt.txs
+        {
+            break
+        }
+        let upd_n: ChainRow = next_row
+        upd_n.height_known = true
+        upd_n.block_height = next_cnt.height
+        upd_n.tx_total = next_cnt.txs
+        chain_put_row(mut cs, upd_n)
+        up_at = upd_n.slot
+        up_known = next_cnt
+    }
+}
+
+priv fn chain_count(mut cs: ChainState, slot: u64) {
+    let row: ChainRow = match cs.rows.get_cloned(slot) {
+        .Some(r) => r,
+        .None => return,
+    }
+    if row.left {
+        return
+    }
+    let derived: Option<BankCount> = match cs.manifests.get_cloned(slot) {
+        .Some(c) => .Some(c),
+        .None => {
+            match chain_count_of_parent(cs, row) {
+                .Some(pc) => .Some(pc.after(row.total_tx_count)),
+                .None => {
+                    match cs.canonical_above(slot) {
+                        .Some(next) => {
+                            if next.parent_slot == slot && next.height_known {
+                                BankCount { height: next.block_height, txs: next.tx_total }.before(next.total_tx_count)
+                            } else if row.height_known {
+                                .Some(BankCount { height: row.block_height, txs: row.tx_total })
+                            } else {
+                                .None
+                            }
+                        },
+                        .None => {
+                            if row.height_known {
+                                .Some(BankCount { height: row.block_height, txs: row.tx_total })
+                            } else {
+                                .None
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+    match derived {
+        .Some(c) => chain_carry(mut cs, slot, c),
+        .None => {},
+    }
+}
+
+/// Inserts or replaces a block row in the chain, updating fork abandonment flags and propagating heights.
+pub fn ChainState.add_block(mut cs: ChainState, mut row: ChainRow) {
+    // Normalize parent_slot <= slot as in height.rs.
+    if row.parent_slot > row.slot {
+        row.parent_slot = row.slot
+    }
+    row.left = false
+    match cs.canonical_above(row.slot) {
+        .Some(next) => {
+            if next.parent_slot < row.slot {
+                row.left = true
+                row.height_known = false
+                row.block_height = 0u64
+                row.tx_total = 0u64
+            }
+        },
+        .None => {},
+    }
+    chain_put_row(mut cs, row)
+    if row.left {
+        return
+    }
+    let lowest: u64 = chain_follow(mut cs, row.slot)
+    chain_count(mut cs, lowest)
+    if lowest != row.slot {
+        match cs.rows.get_cloned(row.slot) {
+            .Some(cur) => {
+                if !cur.height_known {
+                    chain_count(mut cs, row.slot)
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+/// Records a verified bank anchor `(slot, block_height, transaction_count)` from a snapshot manifest.
+pub fn ChainState.note_bank_anchor(mut cs: ChainState, slot: u64, block_height: u64, transaction_count: u64) fails { HistoryError } {
+    if block_height == 0u64 || block_height > slot {
+        fail HistoryError.Corrupt { msg: "invalid bank anchor height ${block_height} for slot ${slot}" }
+    }
+    let told: BankCount = BankCount { height: block_height, txs: transaction_count }
+    cs.manifests.insert(slot, told)
+    while cs.manifests.len() > MANIFESTS_MAX {
+        let _ = cs.manifests.pop_first()
+    }
+    match cs.rows.get_cloned(slot) {
+        .Some(row) => {
+            if !row.left {
+                chain_carry(mut cs, slot, told)
+            }
+        },
+        .None => {
+            match cs.canonical_above(slot) {
+                .Some(next) => {
+                    if next.parent_slot == slot {
+                        chain_carry(mut cs, next.slot, told.after(next.total_tx_count))
+                    }
+                },
+                .None => {},
+            }
+        },
+    }
+}
+
+/// Writes down what the bank of a layer says at `slot`: `true` if the row had said so already. An anchor there that says otherwise goes.
+priv fn chain_agree(mut cs: ChainState, row: ChainRow, count: BankCount) -> bool {
+    if cs.manifests.get_cloned(row.slot) is .Some(m) {
+        if m.height != count.height || m.txs != count.txs {
+            let _ = cs.manifests.remove(row.slot)
+        }
+    }
+    if row.height_known && row.block_height == count.height && row.tx_total == count.txs {
+        return true
+    }
+    let upd: ChainRow = row
+    upd.height_known = true
+    upd.block_height = count.height
+    upd.tx_total = count.txs
+    chain_put_row(mut cs, upd)
+    false
+}
+
+/// Records the bank of a layer whose accounts fit the chain's own sum. Whoever has counted otherwise was wrong, so every block that
+/// hangs together with it is counted anew from there, those above it and those below it, past anchors that say something else.
+/// Returns `true` iff the height of any row has changed, or an earlier layer of the same slot had said something else. Then all rows have to be
+/// written again. That there is a newer layer is no reason: after a restart `state_meta.bin` says what it told.
+pub fn ChainState.note_layer_anchor(mut cs: ChainState, slot: u64, block_height: u64, transaction_count: u64) -> bool fails { HistoryError } {
+    if block_height == 0u64 || block_height > slot {
+        fail HistoryError.Corrupt { msg: "invalid bank anchor height ${block_height} for slot ${slot}" }
+    }
+    let told: BankCount = BankCount { height: block_height, txs: transaction_count }
+    let changed: bool = match cs.manifests.get_cloned(slot) {
+        .Some(prev) => prev.height != told.height || prev.txs != told.txs,
+        .None => false,
+    }
+    cs.manifests.insert(slot, told)
+    while cs.manifests.len() > MANIFESTS_MAX {
+        let _ = cs.manifests.pop_first()
+    }
+    let (start, count): (ChainRow, BankCount) = match cs.rows.get_cloned(slot) {
+        .Some(row) => {
+            if row.left { return changed }
+            (row, told)
+        },
+        .None => {
+            let .Some(next) = cs.canonical_above(slot) else { return changed }
+            if next.parent_slot != slot { return changed }
+            (next, told.after(next.total_tx_count))
+        },
+    }
+    if !chain_agree(mut cs, start, count) {
+        changed = true
+    }
+
+    let (row, known, fitting): (ChainRow, BankCount, u64) = (start, count, 0u64)
+    while row.parent_slot < row.slot && fitting < FITTING_ENOUGH {
+        let .Some(parent) = cs.rows.get_cloned(row.parent_slot) else { break }
+        if parent.left { break }
+        let .Some(before) = known.before(row.total_tx_count) else { break }
+        if chain_agree(mut cs, parent, before) {
+            fitting = fitting + 1u64
+        } else {
+            fitting = 0u64
+            changed = true
+        }
+        row = parent
+        known = before
+    }
+
+    row = start
+    known = count
+    fitting = 0u64
+    while fitting < FITTING_ENOUGH {
+        let .Some(next) = cs.canonical_above(row.slot) else { break }
+        if next.parent_slot != row.slot { break }
+        let after: BankCount = known.after(next.total_tx_count)
+        if chain_agree(mut cs, next, after) {
+            fitting = fitting + 1u64
+        } else {
+            fitting = 0u64
+            changed = true
+        }
+        row = next
+        known = after
+    }
+    changed
+}
+
+/// Returns the true block height & tx count at `slot` (or of the preceding block if `slot` was skipped).
+/// Never guesses across a missing block hole.
+pub fn ChainState.count_at(cs: ChainState, slot: u64) -> Option<BankCount> {
+    match cs.rows.get_cloned(slot) {
+        .Some(row) => {
+            if !row.left {
+                return row.count_opt()
+            }
+        },
+        .None => {},
+    }
+    match cs.manifests.get_cloned(slot) {
+        .Some(c) => return .Some(c),
+        .None => {},
+    }
+    let next: ChainRow = match cs.canonical_above(slot) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    if next.parent_slot <= slot && next.height_known {
+        // Skipped slot: height is the parent block's height (`next.height - 1`).
+        // If `next.tx_total` wasn't initialized with tx counts (direct block_height path), handle safely.
+        if next.block_height > 0u64 {
+            let prev_txs: u64 = if next.tx_total >= next.total_tx_count.to_u64() {
+                next.tx_total - next.total_tx_count.to_u64()
+            } else {
+                0u64
+            }
+            return .Some(BankCount {
+                height: next.block_height - 1u64,
+                txs: prev_txs,
+            })
+        }
+    }
+    .None
+}
+
+pub fn ChainState.block_height_at(cs: ChainState, slot: u64) -> Option<u64> {
+    match cs.count_at(slot) {
+        .Some(c) => .Some(c.height),
+        .None => .None,
+    }
+}
+
+pub fn ChainState.transaction_count_at(cs: ChainState, slot: u64) -> Option<u64> {
+    match cs.count_at(slot) {
+        .Some(c) => .Some(c.txs),
+        .None => .None,
+    }
+}
+
+/// Drops all chain rows strictly below `first_slot` in O(K log N) without cloning remaining rows.
+pub fn ChainState.cut_before(mut cs: ChainState, first_slot: u64) {
+    while true {
+        match cs.rows.first_key_value_cloned() {
+            .Some((slot, _)) => {
+                if slot >= first_slot {
+                    break
+                }
+                let _ = cs.rows.pop_first()
+                let inv: u64 = inv_slot(slot)
+                let _ = cs.canon_slots.remove(slot)
+                let _ = cs.rev_all.remove(inv)
+                let _ = cs.rev_canon.remove(inv)
+            },
+            .None => break,
+        }
+    }
+}

@@ -1,0 +1,389 @@
+/// (`state_app`):
+/// - `/state/health` `effects` (`LastWindow`: `from`, `to`, `transactions`, `told`, `ageSeconds`)
+///   and extended `heal` counters (`silent`, `silentNow`, `asBefore`, `absentCorrected`, `untold`,
+///   `untoldExample`, `changed`, `closed`, `accounts`).
+/// - One-shot shutdown fingerprint persistence (`last-layer` / `PRINTS1\0`) + `exact_state.bin`
+///   restoration.
+/// - Lock-free multi-threaded `POST /state/accounts` handler backed by second plain read verification
+/// And concurrent 50-100 key engine stand-in burst test (Rule 3).
+namespace state_app
+
+/// Builds `/state/health` JSON including all legacy/fields PLUS Row A `heal` counters
+/// (`silent`, `silentNow`, `asBefore`, `absentCorrected`, `closed`, `changed`, `untold`,
+/// `untoldExample`) and top-level `effects` (`LastWindow`: `from`, `to`, `transactions`, `told`,
+/// `ageSeconds > 0.0`).
+pub fn the_build_state_health_json(
+    snap_slot: u64,
+    exact_slot: u64,
+    base_slot: u64,
+    full_slot: u64,
+    contiguous_slot: u64,
+    tip_slot: u64,
+    lost: u64,
+    covers_all: bool,
+    lists_exact: bool,
+    missing_block: Option<u64>,
+    step_count: u64,
+    lthash_hex: str,
+    snapshot_status: str,
+    snapshot_last_error: Option<str>,
+    snapshot_accounts_loaded: u64,
+    snapshot_bytes_loaded: u64,
+    blocks_ingested: u64,
+    txs_ingested: u64,
+    ws: streams.WsStats,
+    hc: tap.HealCounters,
+    absent_corrected: u64,
+    effects_win: tap.LastWindow,
+    now_ns: u64,
+) -> codec.JsonValue needs { std.sys.Fs } {
+    let snap_ready = snap_slot > 0u64
+    let lag_slots = tip_slot.saturating_sub(exact_slot)
+    let missing_blk: codec.JsonValue = match missing_block {
+        .Some(ms) => .Uint(ms),
+        .None => .Null,
+    }
+    let last_err: codec.JsonValue = match snapshot_last_error {
+        .Some(e) => .Str(e.clone()),
+        .None => .Null,
+    }
+    let heal_last_err: codec.JsonValue = match snapshot_last_error {
+        .Some(e) => .Str(e.clone()),
+        .None => .Null,
+    }
+    let untold_ex: codec.JsonValue = match hc.untold_example {
+        .Some(ex) => .Str(ex.clone()),
+        .None => .Null,
+    }
+    let heal_accounts: u64 = if hc.accounts > 0u64 { hc.accounts } else { snapshot_accounts_loaded }
+    let (vm_rss_kib, vm_hwm_kib) = read_self_proc_mem_kib()
+    let age_secs: f64 = effects_win.age_seconds(now_ns)
+
+    .Object([
+        ("ready", .Bool(snap_ready || tip_slot > 0u64)),
+        ("snapshotReady", .Bool(snap_ready)),
+        ("snapshotSlot", .Uint(snap_slot)),
+        ("indexedSlot", .Uint(tip_slot)),
+        ("exactSlot", .Uint(exact_slot)),
+        ("baseSlot", .Uint(base_slot)),
+        ("tipSlot", .Uint(tip_slot)),
+        ("lthash", .Str(lthash_hex.clone())),
+        ("vmRssKib", .Uint(vm_rss_kib)),
+        ("vmHwmKib", .Uint(vm_hwm_kib)),
+        ("lost", .Uint(lost)),
+        ("accountsCount", .Uint(snapshot_accounts_loaded)),
+        ("ownerTokensCount", .Uint(0u64)),
+        ("blocksCount", .Uint(blocks_ingested)),
+        ("txsCount", .Uint(txs_ingested)),
+        ("sigsCount", .Uint(txs_ingested)),
+        ("diskBytes", .Uint(snapshot_bytes_loaded)),
+        ("snapshot", .Object([
+            ("status", .Str(snapshot_status.clone())),
+            ("peer", .Null),
+            ("snapshotSlot", .Uint(snap_slot)),
+            ("bytesDownloaded", .Uint(snapshot_bytes_loaded)),
+            ("totalBytes", .Uint(snapshot_bytes_loaded)),
+            ("accountsLoaded", .Uint(snapshot_accounts_loaded)),
+            ("ownerTokensLoaded", .Uint(0u64)),
+            ("reason", .Null),
+            ("lastError", move last_err),
+        ])),
+        ("ws", .Object([
+            ("clients", .Uint(ws.clients)),
+            ("subscriptions", .Uint(ws.subscriptions)),
+            ("notificationsSent", .Uint(ws.notifications_sent)),
+            ("toldSlot", .Uint(ws.told_slot)),
+        ])),
+        ("heal", .Object([
+            ("exactSlot", .Uint(exact_slot)),
+            ("contiguousSlot", .Uint(contiguous_slot)),
+            ("lagSlots", .Uint(lag_slots)),
+            ("baseSlot", .Uint(base_slot)),
+            ("fullSlot", .Uint(if full_slot > 0u64 { full_slot } else { base_slot })),
+            ("coversAll", .Bool(covers_all)),
+            ("listsExact", .Bool(lists_exact)),
+            ("missingBlock", move missing_blk),
+            ("unclearBlocks", .Uint(hc.unclear_blocks)),
+            ("rounds", .Uint(step_count)),
+            ("lastPeer", .Null),
+            ("lastError", move heal_last_err),
+            ("ageSeconds", .Null),
+            ("lastSeconds", .Float(0.0)),
+            ("lastWriteSeconds", .Float(0.0)),
+            ("lastBytes", .Uint(0u64)),
+            ("accounts", .Uint(heal_accounts)),
+            ("changed", .Uint(hc.changed)),
+            ("closed", .Uint(hc.closed)),
+            ("silent", .Uint(hc.silent)),
+            ("silentNow", .Uint(hc.silent_now)),
+            ("asBefore", .Uint(hc.as_before)),
+            ("absentCorrected", .Uint(absent_corrected)),
+            ("untold", .Uint(hc.untold)),
+            ("untoldExample", move untold_ex),
+            ("lost", .Uint(lost)),
+            ("touched", .Uint(0u64)),
+        ])),
+        ("effects", .Object([
+            ("from", .Uint(effects_win.from)),
+            ("to", .Uint(effects_win.to)),
+            ("transactions", .Uint(effects_win.transactions)),
+            ("told", .Uint(effects_win.told)),
+            ("ageSeconds", .Float(age_secs)),
+        ])),
+    ])
+}
+
+/// Records the latest judged transaction-effects window `(from, to]` for `/state/health`.
+pub fn StateServer.note_effects_window(
+    mut s: StateServer,
+    from: u64,
+    to: u64,
+    transactions: u64,
+    told: u64,
+    now_ns: u64,
+) {
+    s.last_window = tap.LastWindow.note(from, to, transactions, told, now_ns)
+}
+
+/// Returns the current `LastWindow` snapshot stored on `StateServer`.
+pub fn StateServer.last_window_snapshot(s: StateServer) -> tap.LastWindow {
+    s.last_window
+}
+
+/// Persists `exact_state.bin` and leaves one-shot `PRINTS1\0` fingerprints (`last-layer`) beside
+/// The account store right before process exit. Returns true if fingerprints were left.
+pub fn StateServer.shutdown_leave_prints(mut s: StateServer) -> bool needs { std.sys.Fs } {
+    let _ = try tap.save_exact_meta(s.config.state_dir, s.rpc_ctx.exact)
+    match try s.rpc_ctx.store.leave_prints(s.rpc_ctx.exact.base_slot) {
+        .Ok(left) => left,
+        .Err(_) => false,
+    }
+}
+
+/// Restores `ExactState` from `<state_dir>/exact_state.bin` (running the one-time `58cdf0d`
+/// `doubt_what_silence_has_closed` migration) and consumes one-shot `<accts_dir>/last-layer`
+/// Fingerprints if present. Rejects stale/corrupt/unfinished-layer prints cleanly.
+pub fn restore_exact_and_prints(
+    state_dir: str,
+    accts_dir: str,
+    mut store: accounts.AccountStore,
+    exact_slot: u64,
+    base_slot: u64,
+    restored_full_slot: u64,
+) -> tap.ExactState needs { std.sys.Fs } {
+    let restored_exact: bool = false
+    let exact: tap.ExactState = match tap.load_exact_meta(state_dir) {
+        .Some(ex) => {
+            if ex.exact_slot == exact_slot {
+                restored_exact = true
+                move ex
+            } else {
+                let fresh = tap.ExactState.new(exact_slot, base_slot)
+                if restored_full_slot > 0u64 {
+                    fresh.set_full_slot(restored_full_slot)
+                } else if base_slot > 0u64 {
+                    fresh.set_full_slot(base_slot)
+                }
+                move fresh
+            }
+        },
+        .None => {
+            let fresh = tap.ExactState.new(exact_slot, base_slot)
+            if restored_full_slot > 0u64 {
+                fresh.set_full_slot(restored_full_slot)
+            } else if base_slot > 0u64 {
+                fresh.set_full_slot(base_slot)
+            }
+            move fresh
+        },
+    }
+
+    // Always consume any one-shot `last-layer` file AND unconditionally run `install_taken_prints`
+    // so stale `fingerprints.bsfp` loaded by `AccountStore.open` is NEVER reused across an
+    // unprepared crash/restart. Trust `last-layer` ONLY when `exact_state.bin` restored a matching
+    // `last_layer.slot == exact_slot` on `exact.base_slot` with known keys and no unfinished layers.
+    let packed = accounts.take_prints_file(accts_dir)
+    let known_keys = exact.last_layer_keys()
+    let can_trust_prints: bool = restored_exact
+        && exact_slot > 0u64
+        && exact.last_layer_slot() == exact_slot
+        && exact.last_layer_base() == exact.base_slot
+        && !known_keys.is_empty()
+        && !exact.has_unfinished_layers()
+    let _ = store.install_taken_prints(
+        packed.view_of(),
+        exact.base_slot,
+        known_keys.view_of(),
+        can_trust_prints,
+    )
+    // Remove any stale `fingerprints.bsfp` left on disk so a subsequent crash can never pick it up.
+    let stale_fp_path = std.path.join(accts_dir, accounts.FINGERPRINT_FILE)
+    let _ = try std.sys.Fs.remove(stale_fp_path)
+
+    exact
+}
+
+/// So often a pair of views is loaded that does not belong together, before it is taken as it is. The two swaps are microseconds apart.
+priv const VIEWS_TRIED: u64 = 64
+
+/// Loads `(LiveMetaView, StoreViews)`, both from before a layer or both of it. The layer's thread swaps the stores first and the meta view
+/// right after them. So here the meta view is loaded first: the accounts can be newer than it for a moment, which is seen and tried again, but
+/// never older. Older ones would be told as if they were still right.
+priv fn load_consistent_mt_views(
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+) -> (std.sync.Shared<LiveMetaView>, std.sync.Shared<StoreViews>) {
+    let attempts: u64 = 0u64
+    loop {
+        let mv_ref = meta_cell.load()
+        let sv_ref = stores_cell.load()
+        let matched = mv_ref.with { mv =>
+            sv_ref.with { sv => sv.acct_view.slot() == mv.exact_slot }
+        }
+        attempts += 1u64
+        if matched || attempts >= VIEWS_TRIED {
+            return (move mv_ref, move sv_ref)
+        }
+        std.sync.Shared.release(move sv_ref)
+        std.sync.Shared.release(move mv_ref)
+    }
+}
+
+/// Lock-free multi-threaded handler for `POST /state/accounts` on the main event loop (`Rule 3` +
+/// `d0eca0f` / `a9ee2b5` second plain read verification).
+pub fn handle_state_post_accounts_mt(
+    req: http.HttpRequest,
+    is_ours: bool,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    absent_corrected_mt: evloop.AtomicCounter,
+) -> http.HttpResponse needs { std.sys.Fs, std.sys.Stdio } {
+    handle_state_post_accounts_mt_with_overlook(req, is_ours, stores_cell, meta_cell, absent_corrected_mt, .None)
+}
+
+/// Core multi-threaded `POST /state/accounts` handler with optional test-only `overlooked` fault injection.
+pub fn handle_state_post_accounts_mt_with_overlook(
+    req: http.HttpRequest,
+    is_ours: bool,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    absent_corrected_mt: evloop.AtomicCounter,
+    overlooked: Option<codec.Key>,
+) -> http.HttpResponse needs { std.sys.Fs, std.sys.Stdio } {
+    let asked = match asked_accounts(req, is_ours) {
+        .Ok(a) => a,
+        .Err(resp) => return resp,
+    }
+    let max_bytes = asked.most_bytes
+
+    let valid_keys: Vec<codec.Key> = []
+    let key_map: Vec<Option<u64>> = Vec.with_capacity(asked.keys.len())
+    for i in 0u64..asked.keys.len() {
+        if asked.keys[i] is .Some(k) {
+            key_map.push(.Some(valid_keys.len()))
+            valid_keys.push(k)
+        } else {
+            key_map.push(.None)
+        }
+    }
+
+    // Load `meta_cell` BEFORE `stores_cell` (retrying briefly if a Phase 2 swap just raced),
+    // ensuring `sv.acct_view.slot() >= mv.exact_slot` and NEVER certifying `exact: true` / `sure: true`
+    // at `S2` from stale `S1` `mv.exact` when `sv.acct_view.slot() != mv.exact_slot`!
+    let (mv_ref, sv_ref) = load_consistent_mt_views(meta_cell, stores_cell)
+    let resp = mv_ref.with { mv =>
+        sv_ref.with { sv =>
+            let sv_slot = sv.acct_view.slot()
+            let view_mismatch = sv_slot != mv.exact_slot
+            let eff_exact_slot = if view_mismatch { sv_slot } else { mv.exact_slot }
+            let eff_head_slot = std.num.max(mv.head_slot, eff_exact_slot)
+            let verify_newest_slot = if sv_slot > 0u64 { sv_slot } else { mv.exact_slot }
+            let prior_corrected = mv.absent_corrected.saturating_add(absent_corrected_mt.load())
+            let read_res = try sv.acct_view.get_many_verified(
+                valid_keys.view_of(),
+                verify_newest_slot,
+                prior_corrected,
+                overlooked,
+            )
+            match move read_res {
+                .Err(_) => rest_error(500u16, "account store batch read error", req.headers),
+                .Ok(pr) => {
+                    if pr.absent_corrected > 0u64 {
+                        let new_mt = absent_corrected_mt.add(pr.absent_corrected)
+                        let prev_mt = new_mt.saturating_sub(pr.absent_corrected)
+                        let base_total = mv.absent_corrected.saturating_add(prev_mt)
+                        for wi in 0u64..pr.warnings.len() {
+                            if base_total.saturating_add(wi) < accounts.MAX_ABSENT_CORRECTED_LOGS {
+                                let wmsg = accounts.format_absent_corrected_warning(pr.warnings[wi].0, pr.warnings[wi].1)
+                                std.sys.Stdio.eprintln(wmsg)
+                            }
+                        }
+                    }
+
+                    let total_bytes: u64 = 0u64
+                    let too_big: bool = false
+                    let out: Vec<codec.JsonValue> = Vec.with_capacity(key_map.len())
+                    for i in 0u64..key_map.len() {
+                        match key_map[i] {
+                            .Some(vidx) => {
+                                if pr.accounts[vidx] is .Some(a) {
+                                    total_bytes = total_bytes.saturating_add(a.data.len())
+                                    if total_bytes > max_bytes {
+                                        too_big = true
+                                        break
+                                    }
+                                }
+                                if view_mismatch {
+                                    // `stores_cell` and `meta_cell` are at different slots (e.g. Phase 1
+                                    // `LayerFront` ahead of Phase 2 `ExactState` judgment): conservatively
+                                    // report `known: false, sure: false, exact: false, stale: true` so
+                                    // stale `mv.exact` NEVER certifies `S2` or hides a missing-block hole!
+                                    let acct_json: codec.JsonValue = match pr.accounts[vidx] {
+                                        .Some(a) => {
+                                            if a.lamports == 0u64 { .Null } else {
+                                                .Object([
+                                                    ("lamports", .Uint(a.lamports)),
+                                                    ("owner", .Str(codec.key_to_base58(a.owner))),
+                                                    ("executable", .Bool(a.executable)),
+                                                    ("space", .Uint(a.data.len())),
+                                                    ("dataBase64", .Str(codec.base64_encode(a.data.view_of()))),
+                                                ])
+                                            }
+                                        },
+                                        .None => .Null,
+                                    }
+                                    out.push(.Object([
+                                        ("slot", .Uint(eff_exact_slot)),
+                                        ("known", .Bool(false)),
+                                        ("sure", .Bool(false)),
+                                        ("stale", .Bool(true)),
+                                        ("exact", .Bool(false)),
+                                        ("partial", .Bool(eff_exact_slot > 0u64 && !mv.exact.covers_all())),
+                                        ("changedSlot", .Null),
+                                        ("account", move acct_json),
+                                    ]))
+                                } else {
+                                    out.push(view_account_lookup_json(valid_keys[vidx], pr.accounts[vidx], mv.exact, sv.acct_view.changed_by(valid_keys[vidx])))
+                                }
+                            },
+                            .None => out.push(no_account_json(eff_exact_slot)),
+                        }
+                    }
+                    if too_big {
+                        rest_error(400u16, MANY_ACCOUNTS_TOO_BIG_MSG, req.headers)
+                    } else {
+                        let payload: codec.JsonValue = .Object([
+                            ("slot", .Uint(eff_head_slot)),
+                            ("exactSlot", .Uint(eff_exact_slot)),
+                            ("accounts", .Array(move out)),
+                        ])
+                        rest_json_response(200u16, payload, "no-store", req.headers)
+                    }
+                },
+            }
+        }
+    }
+    std.sync.Shared.release(move sv_ref)
+    std.sync.Shared.release(move mv_ref)
+    resp
+}

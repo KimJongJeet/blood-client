@@ -1,0 +1,12 @@
+/// Pure-Blood zstd streaming decoder/encoder, bzip2 decoder, LZ4 codec, and tar streaming reader/writer.
+namespace pack
+
+@derive(Eq, Show)
+pub enum PackError {
+    NotYet { what: str }
+    CorruptData { msg: str }
+    OutputLimit { limit: u64 }
+    WindowTooLarge { window: u64 }
+    Truncated
+    Unsupported { msg: str }
+}

@@ -1,0 +1,852 @@
+/// Tests for Light Protocol instruction/call parsing, ZkState indexing & nullification,
+/// `NOT_READ` refusal before sync, `getCompressedAccount`, `getCompressedAccountProof`,
+/// `blood_verifyGroth16`, and `/v1/zk/status`.
+namespace compressed
+
+// ---- Helpers to build exact Borsh Light System & Account Compression instructions ----
+
+priv fn push_contents_borsh(mut out: Vec<u8>, c: CompressedContents) {
+    out.push_bytes(c.owner.bytes)
+    out.push_u64_le(c.lamports)
+    match c.address {
+        .Some(a) => {
+            out.push_byte(1)
+            out.push_bytes(a)
+        }
+        .None => out.push_byte(0),
+    }
+    match c.data {
+        .Some(d) => {
+            out.push_byte(1)
+            out.push_bytes(d.discriminator)
+            out.push_u32_le(d.bytes.len().to_u32())
+            out.push_bytes(d.bytes)
+            out.push_bytes(d.hash)
+        }
+        .None => out.push_byte(0),
+    }
+}
+
+priv fn build_invoke_call(new_accounts: Vec<CompressedContents>) -> LightCall {
+    let data: Vec<u8> = []
+    data.push_bytes(LIGHT_IX_INVOKE)
+    data.push_u32_le(0) // borsh payload len placeholder
+    data.push_byte(0)   // no proof
+    data.push_u32_le(0) // 0 spent input structs in system ix
+    data.push_u32_le(new_accounts.len().to_u32())
+    for i in 0..new_accounts.len() {
+        push_contents_borsh(mut data, new_accounts[i])
+        data.push_byte(0) // output_merkle_tree_index
+    }
+    data.push_byte(0)   // relay_fee = None
+    data.push_u32_le(0) // 0 new_addresses
+    data.push_byte(0)   // compress_or_decompress_lamports = None
+    data.push_byte(0)   // is_compress = false
+    LightCall {
+        program: codec.Key { bytes: LIGHT_SYSTEM_PROGRAM_ID },
+        accounts: [],
+        data: move data,
+    }
+}
+
+priv fn build_insert_into_queues_call(
+    tree: codec.Key,
+    queue: codec.Key,
+    tree_kind: u64,
+    base_seq: u64,
+    leaves: Vec<([u8; 32], u32)>,
+    spent_hashes: Vec<[u8; 32]>,
+) -> LightCall {
+    let data: Vec<u8> = []
+    data.push_bytes(LIGHT_IX_INSERT_INTO_QUEUES)
+    // 4B len + 6B header + 32B tx_hash = 42 zero bytes after 8B disc => total 50B header
+    for _ in 0..42 { data.push_byte(0) }
+
+    // leaves: short_list of (account_idx: u8 = 0, hash: [u8; 32])
+    data.push_byte(leaves.len().to_u8())
+    for i in 0..leaves.len() {
+        data.push_byte(0)
+        data.push_bytes(leaves[i].0)
+    }
+
+    // spent: short_list of (hash: [u8; 32], 7B meta)
+    data.push_byte(spent_hashes.len().to_u8())
+    for i in 0..spent_hashes.len() {
+        data.push_bytes(spent_hashes[i])
+        for _ in 0..7 { data.push_byte(0) }
+    }
+
+    // addresses: empty
+    data.push_byte(0)
+
+    // next: 1 entry (tree, queue, kind, seq)
+    data.push_byte(1)
+    data.push_bytes(tree.bytes)
+    data.push_bytes(queue.bytes)
+    data.push_u64_le(tree_kind)
+    data.push_u64_le(base_seq)
+
+    // spent & address next lists: empty
+    data.push_byte(0)
+    data.push_byte(0)
+
+    // places: short_list of leaf u32
+    data.push_byte(leaves.len().to_u8())
+    for i in 0..leaves.len() {
+        data.push_u32_le(leaves[i].1)
+    }
+    // 4 bytes zero padding (valid)
+    for _ in 0..4 { data.push_byte(0) }
+
+    let target_acct = if tree_kind == LIGHT_TREE_TYPE_STATE_V2 { queue } else { tree }
+    LightCall {
+        program: codec.Key { bytes: ACCOUNT_COMPRESSION_PROGRAM_ID },
+        accounts: [
+            codec.Key { bytes: LIGHT_TREE_AUTHORITY },
+            codec.Key { bytes: LIGHT_SYSTEM_PROGRAM_ID },
+            target_acct,
+        ],
+        data: move data,
+    }
+}
+
+// ---- JSON test inspection helpers ----
+
+priv fn j_field(val: codec.JsonValue, key: str) -> Option<codec.JsonValue> {
+    match val {
+        .Object(fields) => {
+            for i in 0..fields.len() {
+                if fields[i].0 == key { return .Some(j_clone(fields[i].1)) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn j_clone(val: codec.JsonValue) -> codec.JsonValue {
+    match val {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(v) => .Int(v),
+        .Uint(v) => .Uint(v),
+        .Float(v) => .Float(v),
+        .Str(s) => .Str(s.clone()),
+        .Array(items) => {
+            let out = Vec.with_capacity<codec.JsonValue>(items.len())
+            for i in 0..items.len() { out.push(j_clone(items[i])) }
+            .Array(move out)
+        }
+        .Object(fields) => {
+            let out = Vec.with_capacity<(str, codec.JsonValue)>(fields.len())
+            for i in 0..fields.len() { out.push((fields[i].0.clone(), j_clone(fields[i].1))) }
+            .Object(move out)
+        }
+    }
+}
+
+priv fn j_str(val: codec.JsonValue) -> Option<str> {
+    match val { .Str(s) => .Some(s.clone()), _ => .None }
+}
+
+priv fn j_u64(val: codec.JsonValue) -> Option<u64> {
+    match val { .Uint(v) => .Some(v), _ => .None }
+}
+
+priv fn j_bool(val: codec.JsonValue) -> Option<bool> {
+    match val { .Bool(b) => .Some(b), _ => .None }
+}
+
+test "compressed interface skeleton compiles and refuses queries with NOT_READ before sync" {
+    let z = ZkState.new()
+    assert !z.ready
+    assert z.indexed_slots == 0
+
+    let h = test_hash_n(42)
+    let h_b58 = encode_bytes32_b58(h)
+
+    // Direct ZkState methods refuse before sync with NotReadYet.
+    let err1: str = try {
+        let _ = z.get_compressed_account(.Some(h), .None)?
+        "ok"
+    } catch {
+        e => e.message(),
+    }
+    assert err1 == NOT_READ
+
+    let err2: str = try {
+        let _ = z.get_compressed_account_proof(h)?
+        "ok"
+    } catch {
+        e => e.message(),
+    }
+    assert err2 == NOT_READ
+
+    // RPC dispatch refuses with exact NOT_READ before sync.
+    let params: codec.JsonValue = .Array([.Object([("hash", .Str(h_b58.clone()))])])
+    let err3: str = try {
+        let _ = dispatch_compressed_method("getCompressedAccount", params, z)?
+        "ok"
+    } catch {
+        e => e.message(),
+    }
+    assert err3 == NOT_READ
+
+    let params2: codec.JsonValue = .Object([("hash", .Str(h_b58))])
+    let err4: str = try {
+        let _ = dispatch_compressed_method("getCompressedAccountProof", params2, z)?
+        "ok"
+    } catch {
+        e => e.message(),
+    }
+    assert err4 == NOT_READ
+
+    // Status JSON before sync reports readable = false with exact NOT_READ message and seen = null.
+    let st = zk_status_json(z)
+    let .Some(ok_v) = j_field(st, "ok") else { assert false }
+    assert j_bool(ok_v) == .Some(true)
+    let .Some(ca) = j_field(st, "compressedAccounts") else { assert false }
+    let .Some(rd) = j_field(ca, "readable") else { assert false }
+    assert j_bool(rd) == .Some(false)
+    let .Some(why) = j_field(ca, "why") else { assert false }
+    assert j_str(why) == .Some(NOT_READ)
+    let .Some(seen) = j_field(st, "seen") else { assert false }
+    assert seen is .Null
+}
+
+test "light event parser extracts creations and nullified inputs and rejects tampered or truncated calls" {
+    let tree = codec.Key { bytes: CANONICAL_V1_STATE_TREE_1 }
+    let queue = codec.Key { bytes: test_hash_n(800) }
+    let owner = codec.Key { bytes: LIGHT_COMPRESSED_TOKEN_PROGRAM_ID }
+    let addr = test_hash_n(801)
+    let data_bytes: Vec<u8> = [10u8, 20, 30, 40, 50, 60, 70, 80]
+    let data_hash = std.crypto.sha256(data_bytes)
+    data_hash[0] = 0
+
+    let c0 = CompressedContents {
+        owner,
+        lamports: 5_000_000,
+        address: .Some(addr),
+        data: .Some(CompressedAccountData {
+            discriminator: [2u8, 0, 0, 0, 0, 0, 0, 0],
+            bytes: move data_bytes,
+            hash: data_hash,
+        }),
+    }
+    let c1 = CompressedContents {
+        owner,
+        lamports: 0,
+        address: .None,
+        data: .None,
+    }
+
+    let .Some(h0) = compute_compressed_leaf_hash_with(c0, tree, 10, false, test_sha256_many) else { assert false }
+    let .Some(h1) = compute_compressed_leaf_hash_with(c1, tree, 11, false, test_sha256_many) else { assert false }
+    let spent_in = test_hash_n(888)
+
+    let sys_call = build_invoke_call([c0.duplicate(), c1.duplicate()])
+    let comp_call = build_insert_into_queues_call(
+        tree,
+        queue,
+        LIGHT_TREE_TYPE_STATE_V1,
+        500,
+        [(h0, 10u32), (h1, 11u32)],
+        [spent_in],
+    )
+
+    let calls: Vec<LightCall> = [
+        LightCall { program: sys_call.program, accounts: [], data: sys_call.data.clone() },
+        LightCall { program: comp_call.program, accounts: comp_call.accounts.clone(), data: comp_call.data.clone() },
+    ]
+    let .Some(ev) = parse_light_events_with(calls, test_sha256_many) else { assert false }
+    assert ev.made.len() == 2
+    assert ev.spent.len() == 1
+    assert std.bytes.eq(ev.spent[0], spent_in)
+    assert std.bytes.eq(ev.made[0].hash, h0)
+    assert ev.made[0].leaf == 10
+    assert ev.made[0].seq == .Some(500u64)
+    assert ev.made[0].queue is .None
+    assert std.bytes.eq(ev.made[1].hash, h1)
+    assert ev.made[1].leaf == 11
+    assert ev.made[1].seq == .Some(501u64)
+
+    // Reversed order must fail (return .None).
+    let rev_calls: Vec<LightCall> = [
+        LightCall { program: comp_call.program, accounts: comp_call.accounts.clone(), data: comp_call.data.clone() },
+        LightCall { program: sys_call.program, accounts: [], data: sys_call.data.clone() },
+    ]
+    assert parse_light_events_with(rev_calls, test_sha256_many) is .None
+
+    // Missing insert_into_queues leaves unmatched waiting accounts => .None.
+    let only_sys: Vec<LightCall> = [
+        LightCall { program: sys_call.program, accounts: [], data: sys_call.data.clone() },
+    ]
+    assert parse_light_events_with(only_sys, test_sha256_many) is .None
+
+    // Non-zero trailing garbage byte in insert_into_queues => .None.
+    let dirty_comp = comp_call.data.clone()
+    let last_idx = dirty_comp.len() - 1
+    dirty_comp[last_idx] = 0x01
+    let dirty_calls: Vec<LightCall> = [
+        LightCall { program: sys_call.program, accounts: [], data: sys_call.data.clone() },
+        LightCall { program: comp_call.program, accounts: comp_call.accounts.clone(), data: move dirty_comp },
+    ]
+    assert parse_light_events_with(dirty_calls, test_sha256_many) is .None
+
+    // Truncated system call or compression call => .None (never traps).
+    let short_sys = Vec.with_capacity<u8>(sys_call.data.len() - 1)
+    for i in 0..(sys_call.data.len() - 1) { short_sys.push(sys_call.data[i]) }
+    let trunc_calls: Vec<LightCall> = [
+        LightCall { program: sys_call.program, accounts: [], data: move short_sys },
+        LightCall { program: comp_call.program, accounts: comp_call.accounts.clone(), data: comp_call.data.clone() },
+    ]
+    assert parse_light_events_with(trunc_calls, test_sha256_many) is .None
+
+    // Hostile u32.MAX count in Light system instruction => .None (bounded, zero OOM).
+    let hostile_data: Vec<u8> = []
+    hostile_data.push_bytes(LIGHT_IX_INVOKE)
+    hostile_data.push_u32_le(0)
+    hostile_data.push_byte(0)
+    hostile_data.push_u32_le(std.u32.MAX)
+    assert parse_light_system_new_accounts(hostile_data) is .None
+}
+
+test "adjust_contents_for_slot updates embedded slot bytes and data hash" {
+    let slot_old: u64 = 487_872_305
+    let slot_new: u64 = 487_872_063
+    let raw: Vec<u8> = []
+    raw.push_u64_le(1234)
+    raw.push_u64_le(slot_old)
+    raw.push_u64_le(9999)
+    let h = std.crypto.sha256(raw)
+    h[0] = 0
+
+    let orig = CompressedContents {
+        owner: codec.Key { bytes: LIGHT_COMPRESSED_TOKEN_PROGRAM_ID },
+        lamports: 0,
+        address: .None,
+        data: .Some(CompressedAccountData {
+            discriminator: [1u8; 8],
+            bytes: move raw,
+            hash: h,
+        }),
+    }
+    let adjusted = adjust_contents_for_slot(orig, slot_old, slot_new)
+    let .Some(adj_d) = adjusted.data else { assert false }
+    assert std.bytes.load_u64_le(adj_d.bytes, 8) == slot_new
+    assert !std.bytes.eq(adj_d.hash, h)
+
+    // Round-trip back to original slot restores exact hash.
+    let restored = adjust_contents_for_slot(adjusted, slot_new, slot_old)
+    let .Some(res_d) = restored.data else { assert false }
+    assert std.bytes.eq(res_d.hash, h)
+}
+
+test "zk state indexing, rpc getCompressedAccount, getCompressedAccountProof, and nullification" {
+    let z = ZkState.new_with_hashers(test_sha256_pair, test_sha256_many)
+    let tree = codec.Key { bytes: CANONICAL_V1_STATE_TREE_1 }
+    let queue = codec.Key { bytes: test_hash_n(900) }
+    let _ = z.register_tree(tree, DEFAULT_MERKLE_HEIGHT)?
+
+    let owner = codec.Key { bytes: LIGHT_COMPRESSED_TOKEN_PROGRAM_ID }
+    let addr = test_hash_n(901)
+    let payload: Vec<u8> = [1u8, 2, 3, 4]
+    let d_hash = std.crypto.sha256(payload)
+    d_hash[0] = 0
+
+    let c0 = CompressedContents {
+        owner,
+        lamports: 1_500_000,
+        address: .Some(addr),
+        data: .Some(CompressedAccountData {
+            discriminator: [7u8, 0, 0, 0, 0, 0, 0, 0],
+            bytes: move payload,
+            hash: d_hash,
+        }),
+    }
+    let .Some(h0) = compute_compressed_leaf_hash_with(c0, tree, 0, false, test_sha256_many) else { assert false }
+
+    let sig1 = codec.Signature { bytes: [0x11u8; 64] }
+    let sys1 = build_invoke_call([c0.duplicate()])
+    let comp1 = build_insert_into_queues_call(tree, queue, LIGHT_TREE_TYPE_STATE_V1, 100, [(h0, 0u32)], [])
+    let ok1 = z.ingest_calls(500_000, 0, .Some(sig1), [move sys1, move comp1])?
+    assert ok1
+    assert z.ready
+    assert z.indexed_slots == 500_000
+
+    // 1. Direct query by hash and by address.
+    let .Some(a_by_hash) = z.get_compressed_account(.Some(h0), .None)? else { assert false }
+    assert a_by_hash.lamports == 1_500_000
+    assert a_by_hash.leaf_index == 0
+    assert a_by_hash.slot_created == 500_000
+    let .Some(a_by_addr) = z.get_compressed_account(.None, .Some(addr))? else { assert false }
+    assert std.bytes.eq(a_by_addr.hash, h0)
+
+    // 2. RPC `getCompressedAccount` by object, array-wrapped object, hex hash, and address.
+    let h0_b58 = encode_bytes32_b58(h0)
+    let addr_b58 = encode_bytes32_b58(addr)
+    let rpc_acct = dispatch_compressed_method(
+        "getCompressedAccount",
+        .Array([.Object([("hash", .Str(h0_b58.clone()))])]),
+        z,
+    )?
+    let .Some(ctx) = j_field(rpc_acct, "context") else { assert false }
+    assert j_u64(j_field(ctx, "slot") ?? .Null) == .Some(500_000u64)
+    assert j_str(j_field(ctx, "apiVersion") ?? .Null) == .Some(RPC_API_VERSION)
+    let .Some(val) = j_field(rpc_acct, "value") else { assert false }
+    assert j_str(j_field(val, "hash") ?? .Null) == .Some(h0_b58.clone())
+    assert j_str(j_field(val, "address") ?? .Null) == .Some(addr_b58.clone())
+    assert j_str(j_field(val, "owner") ?? .Null) == .Some("cTokenmWW8bLPjZEBAUgYy3zKxQZW6VKi7bqNFEVv3m")
+    assert j_u64(j_field(val, "lamports") ?? .Null) == .Some(1_500_000u64)
+    assert j_u64(j_field(val, "leafIndex") ?? .Null) == .Some(0u64)
+    assert j_u64(j_field(val, "seq") ?? .Null) == .Some(100u64)
+    assert j_u64(j_field(val, "slotCreated") ?? .Null) == .Some(500_000u64)
+    let .Some(d_obj) = j_field(val, "data") else { assert false }
+    assert j_u64(j_field(d_obj, "discriminator") ?? .Null) == .Some(7u64)
+    assert j_str(j_field(d_obj, "discriminatorHex") ?? .Null) == .Some("0700000000000000")
+    assert j_str(j_field(d_obj, "data") ?? .Null) == .Some("AQIDBA==")
+    assert j_str(j_field(d_obj, "dataHash") ?? .Null) == .Some(encode_bytes32_b58(d_hash))
+
+    // Hex selector (`0x...`) also works.
+    let hex_sel = "0x${encode_hex(h0)}"
+    let rpc_by_hex = dispatch_compressed_method(
+        "getCompressedAccount",
+        .Object([("hash", .Str(hex_sel))]),
+        z,
+    )?
+    let .Some(vh) = j_field(rpc_by_hex, "value") else { assert false }
+    assert j_str(j_field(vh, "hash") ?? .Null) == .Some(h0_b58.clone())
+
+    // 3. RPC `getCompressedAccountProof`: 26-level proof climbs to reported root.
+    let rpc_proof = dispatch_compressed_method(
+        "getCompressedAccountProof",
+        .Object([("address", .Str(addr_b58.clone()))]),
+        z,
+    )?
+    let .Some(pv) = j_field(rpc_proof, "value") else { assert false }
+    assert j_str(j_field(pv, "hash") ?? .Null) == .Some(h0_b58.clone())
+    assert j_u64(j_field(pv, "leafIndex") ?? .Null) == .Some(0u64)
+    assert j_str(j_field(pv, "merkleTree") ?? .Null) == .Some("smt1NamzXdq4AMqS2fS2F1i5KTYPZRhoHgWx38d8WsT")
+    assert j_u64(j_field(pv, "rootSeq") ?? .Null) == .Some(1u64)
+    let .Some(root_b58) = j_str(j_field(pv, "root") ?? .Null) else { assert false }
+    let .Some(root_bytes) = decode_key_b58(root_b58) else { assert false }
+    let sibs: Vec<[u8; 32]> = []
+    match j_field(pv, "proof") ?? .Null {
+        .Array(items) => {
+            assert items.len() == 26
+            for i in 0..items.len() {
+                let .Some(s_b58) = j_str(items[i]) else { assert false }
+                let .Some(sb) = decode_key_b58(s_b58) else { assert false }
+                sibs.push(sb)
+            }
+        }
+        _ => assert false,
+    }
+    assert verify_merkle_proof_with(h0, 0, sibs, root_bytes, test_sha256_pair)
+
+    // 4. Nullify `h0` and replace `addr` with a newer compressed account `h1` at leaf 1!
+    let c1 = CompressedContents {
+        owner,
+        lamports: 2_000_000,
+        address: .Some(addr),
+        data: .None,
+    }
+    let .Some(h1) = compute_compressed_leaf_hash_with(c1, tree, 1, false, test_sha256_many) else { assert false }
+    let sig2 = codec.Signature { bytes: [0x22u8; 64] }
+    let sys2 = build_invoke_call([c1.duplicate()])
+    let comp2 = build_insert_into_queues_call(tree, queue, LIGHT_TREE_TYPE_STATE_V1, 101, [(h1, 1u32)], [h0])
+    let ok2 = z.ingest_calls(500_005, 1, .Some(sig2), [move sys2, move comp2])?
+    assert ok2
+
+    // Spent account `h0` returns `value: null` on `getCompressedAccount`, and `NotFound` on `getCompressedAccountProof`.
+    let spent_res = dispatch_compressed_method(
+        "getCompressedAccount",
+        .Object([("hash", .Str(h0_b58.clone()))]),
+        z,
+    )?
+    assert (j_field(spent_res, "value") ?? .Bool(false)) is .Null
+    let spent_proof_err = try {
+        let _ = dispatch_compressed_method("getCompressedAccountProof", .Object([("hash", .Str(h0_b58))]), z)?
+        false
+    } catch {
+        CompressedError.NotFound => true,
+        _ => false,
+    }
+    assert spent_proof_err
+
+    // Unknown hash fails `NotFound` (never falsely returns `value: null`!).
+    let unknown_b58 = encode_bytes32_b58(test_hash_n(12345))
+    let unk_err = try {
+        let _ = dispatch_compressed_method("getCompressedAccount", .Object([("hash", .Str(unknown_b58))]), z)?
+        false
+    } catch {
+        CompressedError.NotFound => true,
+        _ => false,
+    }
+    assert unk_err
+
+    // Address lookup now resolves to newer account `h1`, and `h1`'s proof climbs to the new root!
+    let newer = dispatch_compressed_method(
+        "getCompressedAccount",
+        .Object([("address", .Str(addr_b58))]),
+        z,
+    )?
+    let .Some(nv) = j_field(newer, "value") else { assert false }
+    assert j_str(j_field(nv, "hash") ?? .Null) == .Some(encode_bytes32_b58(h1))
+    assert j_u64(j_field(nv, "lamports") ?? .Null) == .Some(2_000_000u64)
+
+    let p1 = z.get_compressed_account_proof(h1)?
+    assert p1.leaf_index == 1
+    assert !std.bytes.eq(p1.root, root_bytes)
+    assert verify_merkle_proof_with(h1, 1, p1.proof, p1.root, test_sha256_pair)
+}
+
+test "blood_verifyGroth16 validates vk, proof, public inputs, and delegates to hash" {
+    let z = ZkState.new()
+
+    // 1. Missing params -> InvalidParams
+    assert (try {
+        let _ = dispatch_compressed_method("blood_verifyGroth16", .Null, z)?
+        false
+    } catch {
+        CompressedError.InvalidParams { .. } => true,
+        _ => false,
+    })
+
+    // 2. Non-multiple of 192 bytes in pairingInputHex -> structured valid: false outcome
+    let bad_len_pair = dispatch_compressed_method_mut(
+        "blood_verifyGroth16",
+        .Array([.Object([("pairingInputHex", .Str("0x01020304"))])]),
+        mut z,
+    )?
+    assert j_bool(j_field(bad_len_pair, "valid") ?? .Null) == .Some(false)
+    assert j_str(j_field(bad_len_pair, "protocol") ?? .Null) == .Some("EIP-197-Pairing")
+    assert j_field(bad_len_pair, "error") is .Some(_)
+
+    // 3. Oversized pairingInputHex (> 32 pairs) -> InvalidParams
+    let huge_len: u64 = 192 * 33 * 2
+    let huge = std.bytes.Bytes.with_capacity(huge_len)
+    for _ in 0u64..huge_len { huge.push_byte('0') }
+    let huge_str = std.bytes.Bytes.into_str(move huge) ?? ""
+    assert (try {
+        let _ = dispatch_compressed_method("blood_verifyGroth16", .Object([("pairingInputHex", .Str(huge_str))]), z)?
+        false
+    } catch {
+        CompressedError.InvalidParams { .. } => true,
+        _ => false,
+    })
+
+    // 3b. Valid 192-byte pairingInputHex delegates cleanly to `hash.bn254_pairing_check`.
+    let pair192_hex = encode_hex([0u8; 192])
+    let pair_delegated: bool = try {
+        let out = dispatch_compressed_method("blood_verifyGroth16", .Object([("pairingInputHex", .Str(pair192_hex))]), z)?
+        j_str(j_field(out, "protocol") ?? .Null) == .Some("EIP-197-Pairing")
+    } catch {
+        CompressedError.NotYet { what } => what == "bn254_pairing_check",
+        _ => false,
+    }
+    assert pair_delegated
+
+    // 4. Structured Groth16: IC length mismatch -> structured valid: false outcome
+    let g1_zero = encode_hex([0u8; 64])
+    let g2_zero = encode_hex([0u8; 128])
+    let s_zero = encode_hex([0u8; 32])
+    let mismatch_req: codec.JsonValue = .Object([
+        ("proof", .Object([("a", .Str(g1_zero.clone())), ("b", .Str(g2_zero.clone())), ("c", .Str(g1_zero.clone()))])),
+        ("vk", .Object([
+            ("alpha", .Str(g1_zero.clone())),
+            ("beta", .Str(g2_zero.clone())),
+            ("gamma", .Str(g2_zero.clone())),
+            ("delta", .Str(g2_zero.clone())),
+            ("ic", .Array([.Str(g1_zero.clone())])),
+        ])),
+        ("publicInputs", .Array([.Str(s_zero.clone())])),
+    ])
+    let mismatch_res = dispatch_compressed_method_mut("blood_verifyGroth16", mismatch_req, mut z)?
+    assert j_bool(j_field(mismatch_res, "valid") ?? .Null) == .Some(false)
+    assert j_str(j_field(mismatch_res, "protocol") ?? .Null) == .Some("Groth16")
+    assert j_field(mismatch_res, "error") is .Some(_)
+
+    // 5. Non-canonical public input (>= BN254 r) -> structured valid: false outcome
+    let non_canon_req: codec.JsonValue = .Object([
+        ("proof", .Object([("a", .Str(g1_zero.clone())), ("b", .Str(g2_zero.clone())), ("c", .Str(g1_zero.clone()))])),
+        ("vk", .Object([
+            ("alpha", .Str(g1_zero.clone())),
+            ("beta", .Str(g2_zero.clone())),
+            ("gamma", .Str(g2_zero.clone())),
+            ("delta", .Str(g2_zero.clone())),
+            ("ic", .Array([.Str(g1_zero.clone()), .Str(g1_zero.clone())])),
+        ])),
+        ("publicInputs", .Array([.Str("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001")])),
+    ])
+    let non_canon_res = dispatch_compressed_method_mut("blood_verifyGroth16", non_canon_req, mut z)?
+    assert j_bool(j_field(non_canon_res, "valid") ?? .Null) == .Some(false)
+    assert j_field(non_canon_res, "error") is .Some(_)
+
+    // 6. Valid structured Groth16 request (mixing hex, base64, and byte array) delegates to `hash.groth16_verify`.
+    let g1_b64 = encode_b64([0u8; 64])
+    let s_arr: Vec<codec.JsonValue> = []
+    for _ in 0..32 { s_arr.push(.Uint(0)) }
+    let valid_shape_req: codec.JsonValue = .Object([
+        ("proof", .Object([("a", .Str(g1_b64.clone())), ("b", .Str(g2_zero.clone())), ("c", .Str(g1_zero.clone()))])),
+        ("vk", .Object([
+            ("alpha", .Str(g1_zero.clone())),
+            ("beta", .Str(g2_zero.clone())),
+            ("gamma", .Str(g2_zero.clone())),
+            ("delta", .Str(g2_zero.clone())),
+            ("ic", .Array([.Str(g1_zero.clone()), .Str(g1_b64)])),
+        ])),
+        ("publicInputs", .Array([.Array(move s_arr)])),
+    ])
+    let delegated_ok: bool = try {
+        let out = dispatch_compressed_method("blood_verifyGroth16", valid_shape_req, z)?
+        j_str(j_field(out, "protocol") ?? .Null) == .Some("Groth16")
+    } catch {
+        CompressedError.NotYet { what } => what == "groth16_verify",
+        _ => false,
+    }
+    assert delegated_ok
+
+    // Verify groth16_checks counter recorded the 3 completed outcomes above.
+    let st = zk_status_json(z)
+    let .Some(g16) = j_field(st, "groth16") else { assert false }
+    assert j_str(j_field(g16, "curve") ?? .Null) == .Some("BN254")
+    assert j_u64(j_field(g16, "checks") ?? .Null) == .Some(3u64)
+    assert j_u64(j_field(g16, "valid") ?? .Null) == .Some(0u64)
+}
+
+test "zk_status_json reports watched programs, observed canonical trees, blocks seen, and newest accounts" {
+    let z = ZkState.new_with_hashers(test_sha256_pair, test_sha256_many)
+
+    // Observe canonical V1 state tree #2 (`smt2rJ...`).
+    let smt2_root = test_hash_n(601)
+    let smt2_data = build_v1_tree_bytes(
+        false,
+        LIGHT_TREE_AUTHORITY,
+        26,
+        10,
+        12_345,
+        678,
+        16,
+        32,
+        32,
+        19,
+        18,
+        smt2_root,
+    )
+    let _ = z.observe_tree_account(
+        codec.Key { bytes: CANONICAL_V1_STATE_TREE_2 },
+        380_000_500,
+        codec.StoredAccount {
+            lamports: 10_000_000,
+            owner: codec.Key { bytes: ACCOUNT_COMPRESSION_PROGRAM_ID },
+            executable: false,
+            rent_epoch: 0,
+            data: move smt2_data,
+        },
+    )?
+
+    // Observe a block containing one Light-touching transaction and one non-Light transaction.
+    let light_sig = codec.Signature { bytes: [0x55u8; 64] }
+    let tx_light = codec.ParsedTx {
+        version: 0,
+        signatures: [light_sig],
+        num_required_signatures: 1,
+        num_readonly_signed: 0,
+        num_readonly_unsigned: 1,
+        account_keys: [codec.Key { bytes: test_hash_n(1) }, codec.Key { bytes: LIGHT_SYSTEM_PROGRAM_ID }],
+        recent_blockhash: codec.Key.zero(),
+        instructions: [],
+        address_table_lookups: [],
+        raw_len: 128,
+    }
+    let tx_other = codec.ParsedTx {
+        version: 0,
+        signatures: [codec.Signature { bytes: [0x66u8; 64] }],
+        num_required_signatures: 1,
+        num_readonly_signed: 0,
+        num_readonly_unsigned: 0,
+        account_keys: [codec.Key { bytes: test_hash_n(2) }],
+        recent_blockhash: codec.Key.zero(),
+        instructions: [],
+        address_table_lookups: [],
+        raw_len: 100,
+    }
+    z.observe_block(380_000_502, [move tx_light, move tx_other])
+
+    let st = zk_status_json(z)
+    assert j_bool(j_field(st, "ok") ?? .Null) == .Some(true)
+    assert j_u64(j_field(st, "slot") ?? .Null) == .Some(380_000_502u64)
+
+    let .Some(wp) = j_field(st, "watchedPrograms") else { assert false }
+    assert j_str(j_field(wp, "lightSystem") ?? .Null) == .Some("SySTEM1eSU2p4BGQfQpimFEWWSC1XDFeun3Nqzz3rT7")
+    assert j_str(j_field(wp, "accountCompression") ?? .Null) == .Some("compr6CUsB5m2jS4Y3831ztGSTnDpnKJTKS95d64XVq")
+    assert j_str(j_field(wp, "compressedToken") ?? .Null) == .Some("cTokenmWW8bLPjZEBAUgYy3zKxQZW6VKi7bqNFEVv3m")
+
+    let .Some(seen) = j_field(st, "seen") else { assert false }
+    assert j_u64(j_field(seen, "sinceSlot") ?? .Null) == .Some(380_000_502u64)
+    assert j_u64(j_field(seen, "blocks") ?? .Null) == .Some(1u64)
+    assert j_u64(j_field(seen, "transactions") ?? .Null) == .Some(1u64)
+    assert j_u64(j_field(seen, "newestSlot") ?? .Null) == .Some(380_000_502u64)
+    assert j_str(j_field(seen, "newestSignature") ?? .Null) == .Some(encode_sig_b58(light_sig))
+
+    // Verify canonical V1 state tree #2 is populated in `trees` with exact parsed fields.
+    match j_field(st, "trees") ?? .Null {
+        .Array(trees) => {
+            assert trees.len() == 4
+            let smt2 = trees[0]
+            assert j_str(j_field(smt2, "name") ?? .Null) == .Some("v1_state_tree_2")
+            assert j_str(j_field(smt2, "tree") ?? .Null) == .Some("smt2rJAFdyJJupwMKAqTNAJwvjhmiZ4JYGZmbVRw1Ho")
+            assert j_bool(j_field(smt2, "presentInStateDb") ?? .Null) == .Some(true)
+            assert j_str(j_field(smt2, "treeVersion") ?? .Null) == .Some("v1")
+            assert j_u64(j_field(smt2, "height") ?? .Null) == .Some(26u64)
+            assert j_u64(j_field(smt2, "canopyDepth") ?? .Null) == .Some(10u64)
+            assert j_u64(j_field(smt2, "seq") ?? .Null) == .Some(678u64)
+            assert j_u64(j_field(smt2, "leafCount") ?? .Null) == .Some(12_345u64)
+            assert j_str(j_field(smt2, "onchainRoot") ?? .Null) == .Some(encode_bytes32_b58(smt2_root))
+            assert j_str(j_field(smt2, "onchainRootHex") ?? .Null) == .Some(encode_hex(smt2_root))
+            assert j_str(j_field(smt2, "rootSource") ?? .Null) == .Some("onchain_light_v1_state")
+            // Unobserved tree has presentInStateDb == false and root == null.
+            assert j_bool(j_field(trees[1], "presentInStateDb") ?? .Null) == .Some(false)
+            assert (j_field(trees[1], "root") ?? .Bool(true)) is .Null
+        }
+        _ => assert false,
+    }
+}
+
+test "light call parser supports INVOKE_CPI, WITH_READ_ONLY, WITH_ACCOUNT_INFO, and V2 batched queues" {
+    let tree = codec.Key { bytes: CANONICAL_V2_ADDRESS_TREE_1 }
+    let queue = codec.Key { bytes: test_hash_n(950) }
+    let owner = codec.Key { bytes: LIGHT_COMPRESSED_TOKEN_PROGRAM_ID }
+    let addr = test_hash_n(951)
+    let raw_bytes: Vec<u8> = [9u8, 8, 7, 6, 5]
+    let d_hash = std.crypto.sha256(raw_bytes)
+    d_hash[0] = 0
+
+    let acct_v2 = CompressedContents {
+        owner,
+        lamports: 42_000,
+        address: .Some(addr),
+        data: .Some(CompressedAccountData {
+            discriminator: [3u8, 0, 0, 0, 0, 0, 0, 0],
+            bytes: move raw_bytes,
+            hash: d_hash,
+        }),
+    }
+
+    // 1. INVOKE_CPI with V2 batched tree (queue = Some, seq = None, BE leaf & lamports).
+    let .Some(h_v2) = compute_compressed_leaf_hash_with(acct_v2, tree, 961_456, true, test_sha256_many) else { assert false }
+    let cpi_data: Vec<u8> = []
+    cpi_data.push_bytes(LIGHT_IX_INVOKE_CPI)
+    cpi_data.push_u32_le(0)
+    cpi_data.push_byte(0)   // no proof
+    cpi_data.push_u32_le(0) // 0 new_addresses
+    cpi_data.push_u32_le(0) // 0 spent
+    cpi_data.push_u32_le(1) // 1 new account
+    push_contents_borsh(mut cpi_data, acct_v2)
+    cpi_data.push_byte(0)
+    cpi_data.push_byte(0)   // relay_fee = None
+    cpi_data.push_byte(0)   // compress_or_decompress = None
+    cpi_data.push_byte(0)   // is_compress = false
+    cpi_data.push_byte(0)   // cpi_context = None
+
+    let cpi_call = LightCall {
+        program: codec.Key { bytes: LIGHT_SYSTEM_PROGRAM_ID },
+        accounts: [],
+        data: move cpi_data,
+    }
+    let comp_v2 = build_insert_into_queues_call(
+        tree,
+        queue,
+        LIGHT_TREE_TYPE_STATE_V2,
+        0,
+        [(h_v2, 961_456u32)],
+        [],
+    )
+    let .Some(ev_v2) = parse_light_events_with([move cpi_call, move comp_v2], test_sha256_many) else { assert false }
+    assert ev_v2.made.len() == 1
+    assert ev_v2.made[0].leaf == 961_456
+    assert ev_v2.made[0].queue == .Some(queue)
+    assert ev_v2.made[0].seq is .None
+
+    // 2. WITH_READ_ONLY instruction format
+    let ro_data: Vec<u8> = []
+    ro_data.push_bytes(LIGHT_IX_WITH_READ_ONLY)
+    for _ in 0u64..2 { ro_data.push_byte(0) }
+    ro_data.push_bytes(owner.bytes)
+    for _ in 0u64..14 { ro_data.push_byte(0) }
+    ro_data.push_byte(0)   // no proof
+    ro_data.push_u32_le(0) // 0 new_addresses
+    ro_data.push_u32_le(0) // 0 input accounts
+    ro_data.push_u32_le(1) // 1 output account
+    push_contents_borsh(mut ro_data, acct_v2)
+    ro_data.push_byte(0)
+    ro_data.push_u32_le(0) // 0 read-only addresses
+    ro_data.push_u32_le(0) // 0 read-only accounts
+    let .Some(ro_accts) = parse_light_system_new_accounts(ro_data) else { assert false }
+    assert ro_accts.len() == 1
+    assert ro_accts[0].lamports == 42_000
+
+    // 3. WITH_ACCOUNT_INFO instruction format
+    let ai_data: Vec<u8> = []
+    ai_data.push_bytes(LIGHT_IX_WITH_ACCOUNT_INFO)
+    for _ in 0u64..2 { ai_data.push_byte(0) }
+    ai_data.push_bytes(owner.bytes)
+    for _ in 0u64..14 { ai_data.push_byte(0) }
+    ai_data.push_byte(0)   // no proof
+    ai_data.push_u32_le(0) // 0 new_addresses
+    ai_data.push_u32_le(1) // 1 account info entry
+    ai_data.push_byte(1)
+    ai_data.push_bytes(addr)
+    ai_data.push_byte(0)   // no input
+    ai_data.push_byte(1)   // has output
+    ai_data.push_bytes([3u8, 0, 0, 0, 0, 0, 0, 0])
+    ai_data.push_bytes(d_hash)
+    ai_data.push_byte(0)   // tree index
+    ai_data.push_u64_le(42_000)
+    ai_data.push_u32_le(5)
+    ai_data.push_bytes([9u8, 8, 7, 6, 5])
+    ai_data.push_u32_le(0) // 0 read-only addresses
+    ai_data.push_u32_le(0) // 0 read-only accounts
+    let .Some(ai_accts) = parse_light_system_new_accounts(ai_data) else { assert false }
+    assert ai_accts.len() == 1
+    assert ai_accts[0].owner == owner
+    assert ai_accts[0].lamports == 42_000
+    assert ai_accts[0].address == .Some(addr)
+}
+
+test "compressed rpc selector rejects malformed, empty, and non-string params" {
+    let z = ZkState.new()
+    z.mark_synced(100, 200)
+
+    let bad_inputs: Vec<codec.JsonValue> = [
+        .Null,
+        .Array([]),
+        .Array([.Uint(123)]),
+        .Object([]),
+        .Object([("hash", .Null), ("address", .Null)]),
+        .Object([("hash", .Uint(99))]),
+        .Object([("hash", .Str("not_valid_base58_or_hex!!!"))]),
+        .Object([("address", .Str("0x1234"))]),
+    ]
+    for i in 0..bad_inputs.len() {
+        let rejected = try {
+            let _ = dispatch_compressed_method("getCompressedAccount", bad_inputs[i], z)?
+            false
+        } catch {
+            CompressedError.InvalidParams { .. } => true,
+            _ => false,
+        }
+        assert rejected
+    }
+
+    // Unknown RPC method rejected cleanly.
+    let unk_method = try {
+        let _ = dispatch_compressed_method("unknownCompressedMethod", .Object([]), z)?
+        false
+    } catch {
+        CompressedError.InvalidParams { .. } => true,
+        _ => false,
+    }
+    assert unk_method
+}

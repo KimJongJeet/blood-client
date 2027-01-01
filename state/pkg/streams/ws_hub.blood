@@ -1,0 +1,4308 @@
+/// WebSocket SubscriptionHub engine: IPv6 `/64` socket limits, all 20 subscribe/unsubscribe
+/// methods, JSON-RPC 2.0 batch & unary dispatch (wired to `rpc_accounts` and `rpc_chain`),
+/// register-before-lookup `signatureSubscribe`, monotonic deduped `accountSubscribe` /
+/// `programSubscribe`, ALT-resolved `logsSubscribe` with `logsUnknown`, Vote1111 decoding,
+/// and slow-reader cutoff with zero silent drops.
+namespace streams
+
+priv const EARLY_SLOTS_DEDUP_CAP: u64 = 128
+priv const EARLY_SIGS_DEDUP_CAP: u64 = 8_192
+priv const KNOWN_SIGS_CAP: u64 = 16_384
+priv const TOLD_AHEAD_MAX: u64 = 1_048_576
+priv const ALT_HEADER_LEN: u64 = 56
+priv const WAITS_MSG: str = "too many questions wait on this socket; ask again when the last ones are answered"
+
+// ============================================================================
+// IPv4 & IPv6 `/64` Bucketing (docs/rpc.md Section 12)
+// ============================================================================
+
+priv fn pack_bucket8(b: [u8; 8]) -> u64 {
+    (b[0].to_u64() << 56)
+        | (b[1].to_u64() << 48)
+        | (b[2].to_u64() << 40)
+        | (b[3].to_u64() << 32)
+        | (b[4].to_u64() << 24)
+        | (b[5].to_u64() << 16)
+        | (b[6].to_u64() << 8)
+        | b[7].to_u64()
+}
+
+priv fn parse_dec_u8_slice(raw: [u8]) -> Option<u8> {
+    if raw.is_empty() || raw.len() > 3 {
+        return .None
+    }
+    let val: u32 = 0
+    for b in raw {
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u32()
+    }
+    if val > 255 {
+        return .None
+    }
+    .Some(val.to_u8())
+}
+
+priv fn parse_ipv4_octets(raw: [u8]) -> Option<[u8; 4]> {
+    let out: [u8; 4] = [0u8; 4]
+    let part: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == '.' {
+            if part >= 4 {
+                return .None
+            }
+            let .Some(oct) = parse_dec_u8_slice(raw[start..i]) else { return .None }
+            out[part] = oct
+            part += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    if part != 4 {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn parse_hex_u16_slice(raw: [u8]) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 4 {
+        return .None
+    }
+    let val: u32 = 0
+    for b in raw {
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            10 + (b - 'a').to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            10 + (b - 'A').to_u32()
+        } else {
+            return .None
+        }
+        val = (val << 4) | d
+    }
+    .Some(val.to_u16())
+}
+
+priv fn parse_ipv6_octets(raw: [u8]) -> Option<[u8; 16]> {
+    if raw.is_empty() {
+        return .None
+    }
+    // Strip optional zone id (`%eth0`).
+    let end = std.bytes.find_byte(raw, 0, raw.len(), '%')
+    let s = raw[0..end]
+    if s.is_empty() {
+        return .None
+    }
+
+    let head: Vec<u16> = []
+    let tail: Vec<u16> = []
+    let seen_double = false
+    let pos: u64 = 0
+
+    if s.len() >= 2 && s[0] == ':' && s[1] == ':' {
+        seen_double = true
+        pos = 2
+    } else if s[0] == ':' {
+        return .None
+    }
+
+    while pos < s.len() {
+        let next_colon = std.bytes.find_byte(s, pos, s.len(), ':')
+        let seg = s[pos..next_colon]
+        // Check for embedded IPv4 tail like `::ffff:192.0.2.1`.
+        if std.bytes.find_byte(seg, 0, seg.len(), '.') < seg.len() {
+            if next_colon != s.len() {
+                return .None
+            }
+            let .Some(v4) = parse_ipv4_octets(seg) else { return .None }
+            let hi: u16 = (v4[0].to_u16() << 8) | v4[1].to_u16()
+            let lo: u16 = (v4[2].to_u16() << 8) | v4[3].to_u16()
+            if seen_double {
+                tail.push(hi)
+                tail.push(lo)
+            } else {
+                head.push(hi)
+                head.push(lo)
+            }
+            pos = s.len()
+            break
+        }
+        let .Some(group) = parse_hex_u16_slice(seg) else { return .None }
+        if seen_double {
+            tail.push(group)
+        } else {
+            head.push(group)
+        }
+        if next_colon == s.len() {
+            pos = s.len()
+            break
+        }
+        if next_colon + 1 < s.len() && s[next_colon + 1] == ':' {
+            if seen_double {
+                return .None
+            }
+            seen_double = true
+            pos = next_colon + 2
+        } else {
+            pos = next_colon + 1
+            if pos == s.len() {
+                return .None
+            }
+        }
+    }
+
+    let groups: [u16; 8] = [0u16; 8]
+    if seen_double {
+        if head.len() + tail.len() >= 8 {
+            return .None
+        }
+        for i in 0..head.len() {
+            groups[i] = head[i]
+        }
+        let tail_start = 8 - tail.len()
+        for i in 0..tail.len() {
+            groups[tail_start + i] = tail[i]
+        }
+    } else {
+        if head.len() != 8 {
+            return .None
+        }
+        for i in 0..8 {
+            groups[i] = head[i]
+        }
+    }
+
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..8 {
+        out[i * 2] = (groups[i] >> 8).to_u8()
+        out[i * 2 + 1] = (groups[i] & 0xff).to_u8()
+    }
+    .Some(out)
+}
+
+/// Maps a peer IP string (IPv4, `IPv4:port`, IPv6, `[IPv6]:port`, or IPv4-mapped `::ffff:a.b.c.d`)
+/// to its canonical 8-byte rate-limit / socket-limit bucket using IPv6 `/64` prefix collapsing.
+pub fn peer_ip_bucket(peer_ip: str) -> [u8; 8] {
+    let trimmed = peer_ip.trim()
+    let raw: [u8] = trimmed
+    if raw.is_empty() {
+        return evloop.ipv4_bucket([0u8, 0u8, 0u8, 0u8])
+    }
+    // Bracketed IPv6 `[...]` or `[...]:port`
+    if raw[0] == '[' {
+        let close = std.bytes.find_byte(raw, 1, raw.len(), ']')
+        if close < raw.len() {
+            if parse_ipv6_octets(raw[1..close]) is .Some(v6) {
+                return evloop.ipv6_slash64_bucket(v6)
+            }
+        }
+    }
+    // Direct IPv4 or `IPv4:port`
+    let first_colon = std.bytes.find_byte(raw, 0, raw.len(), ':')
+    if first_colon == raw.len() {
+        if parse_ipv4_octets(raw) is .Some(v4) {
+            return evloop.ipv4_bucket(v4)
+        }
+    } else {
+        let second_colon = std.bytes.find_byte(raw, first_colon + 1, raw.len(), ':')
+        if second_colon == raw.len() {
+            // Single colon -> `IPv4:port`
+            if parse_ipv4_octets(raw[0..first_colon]) is .Some(v4) {
+                return evloop.ipv4_bucket(v4)
+            }
+        } else {
+            // Multiple colons -> IPv6
+            if parse_ipv6_octets(raw) is .Some(v6) {
+                return evloop.ipv6_slash64_bucket(v6)
+            }
+        }
+    }
+    // Deterministic fallback hash for non-IP identifiers (e.g. unix socket peer labels).
+    let digest = hash.blake3(raw)
+    [digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]]
+}
+
+// ============================================================================
+// Client Lifecycle: Register, Unregister, Outbox Drain, Stats
+// ============================================================================
+
+/// Registers a new WebSocket client from `peer_ip`, enforcing `MAX_WS_CLIENTS` (20,000)
+/// and `MAX_SOCKETS_PER_IP` (200 per IPv4 or IPv6 `/64` prefix).
+pub fn SubscriptionHub.register_socket(mut hub: SubscriptionHub, peer_ip: str) -> u64 fails { StreamError } {
+    let bucket_key = pack_bucket8(peer_ip_bucket(peer_ip))
+    register_socket_inner(mut hub, .Some(bucket_key))?
+}
+
+/// Registers a new WebSocket client without per-IP counting (still respects `MAX_WS_CLIENTS`).
+pub fn SubscriptionHub.register_client(mut hub: SubscriptionHub) -> u64 fails { StreamError } {
+    register_socket_inner(mut hub, .None)?
+}
+
+priv fn register_socket_inner(mut hub: SubscriptionHub, ip_bucket: Option<u64>) -> u64 fails { StreamError } {
+    if hub.active_sockets >= MAX_WS_CLIENTS {
+        fail StreamError.SocketLimitExceeded
+    }
+    if ip_bucket is .Some(bk) {
+        let cur = hub.ip_socket_counts.get_cloned(bk) ?? 0u64
+        if cur >= MAX_SOCKETS_PER_IP {
+            fail StreamError.SocketLimitExceeded
+        }
+        hub.ip_socket_counts.insert(bk, cur + 1)
+    }
+    let client_id = hub.next_client_id
+    hub.next_client_id += 1
+    let entry = ClientSlot {
+        active: true,
+        client_id,
+        ip_bucket,
+        outbox: SocketOutbox.new(hub.outbox_cap_per_socket),
+        subs: Map.new(),
+    }
+    let pop_slot = try hub.free_client_slots.pop()
+    let slot_idx: u64 = if pop_slot is .Ok(idx) {
+        hub.clients[idx] = move entry
+        idx
+    } else {
+        let idx = hub.clients.len()
+        hub.clients.push(move entry)
+        idx
+    }
+    hub.client_id_to_slot.insert(client_id, slot_idx)
+    hub.active_sockets += 1
+    client_id
+}
+
+priv fn is_finalized_block_or_logs(kind: SubKind, commitment: Commitment) -> bool {
+    if commitment != Commitment.Finalized {
+        return false
+    }
+    match kind {
+        .BlockAll => true,
+        .BlockMention(_) => true,
+        .LogsAll => true,
+        .LogsMention(_) => true,
+        _ => false,
+    }
+}
+
+/// Unregisters `client_id` and removes EVERY subscription owned by it across all index maps,
+/// releases its outbox bytes from `global_outbox`, decrements IP counts, and recycles its slot.
+pub fn SubscriptionHub.unregister_client(mut hub: SubscriptionHub, client_id: u64) {
+    let .Some(slot_idx) = hub.client_id_to_slot.remove(client_id) else {
+        return
+    }
+    if !hub.clients[slot_idx].active {
+        return
+    }
+    if hub.clients[slot_idx].ip_bucket is .Some(bk) {
+        let cur = hub.ip_socket_counts.get_cloned(bk) ?? 0u64
+        if cur <= 1 {
+            let _ = hub.ip_socket_counts.remove(bk)
+        } else {
+            hub.ip_socket_counts.insert(bk, cur - 1)
+        }
+    }
+    let sub_ids = hub.clients[slot_idx].subs.keys()
+    for sub_id in sub_ids {
+        if hub.clients[slot_idx].subs.remove(sub_id) is .Some(meta) {
+            remove_sub_from_index(mut hub, sub_id, meta.kind)
+            hub.active_subs = hub.active_subs.saturating_sub(1)
+            if meta.commitment == Commitment.Processed {
+                hub.processed_subs = hub.processed_subs.saturating_sub(1)
+            }
+            if is_finalized_block_or_logs(meta.kind, meta.commitment) {
+                hub.finalized_block_logs_subs = hub.finalized_block_logs_subs.saturating_sub(1)
+            }
+        }
+    }
+    hub.clients[slot_idx].subs.clear()
+    hub.clients[slot_idx].outbox.close_and_release(mut hub.global_outbox)
+    hub.clients[slot_idx].active = false
+    hub.clients[slot_idx].ip_bucket = .None
+    hub.free_client_slots.push(slot_idx)
+    hub.active_sockets = hub.active_sockets.saturating_sub(1)
+}
+
+/// Pops the next queued outbound notification/reply for `client_id`.
+pub fn SubscriptionHub.pop_client_message(mut hub: SubscriptionHub, client_id: u64) -> Option<str> {
+    let .Some(slot_idx) = hub.client_id_to_slot.get_cloned(client_id) else { return .None }
+    if !hub.clients[slot_idx].active { return .None }
+    hub.clients[slot_idx].outbox.pop_next(mut hub.global_outbox)
+}
+
+/// Acknowledges completion of the current in-hand message for `client_id`.
+pub fn SubscriptionHub.ack_client_sent(mut hub: SubscriptionHub, client_id: u64) {
+    let .Some(slot_idx) = hub.client_id_to_slot.get_cloned(client_id) else { return }
+    if !hub.clients[slot_idx].active { return }
+    hub.clients[slot_idx].outbox.ack_sent(mut hub.global_outbox)
+}
+
+/// Drains all currently queued messages for `client_id` in FIFO order.
+pub fn SubscriptionHub.drain_client_messages(mut hub: SubscriptionHub, client_id: u64) -> Vec<str> {
+    let .Some(slot_idx) = hub.client_id_to_slot.get_cloned(client_id) else { return [] }
+    if !hub.clients[slot_idx].active { return [] }
+    hub.clients[slot_idx].outbox.drain_all(mut hub.global_outbox)
+}
+
+/// Returns `true` if `client_id` has been marked `SlowReaderCutoff` (must be closed cleanly).
+pub fn SubscriptionHub.is_client_cutoff(hub: SubscriptionHub, client_id: u64) -> bool {
+    let .Some(slot_idx) = hub.client_id_to_slot.get_cloned(client_id) else { return true }
+    if !hub.clients[slot_idx].active { return true }
+    hub.clients[slot_idx].outbox.is_cutoff()
+}
+
+/// Returns current queued outbox bytes for `client_id`.
+pub fn SubscriptionHub.client_queued_bytes(hub: SubscriptionHub, client_id: u64) -> u64 {
+    let .Some(slot_idx) = hub.client_id_to_slot.get_cloned(client_id) else { return 0 }
+    if !hub.clients[slot_idx].active { return 0 }
+    hub.clients[slot_idx].outbox.queued_bytes
+}
+
+/// Returns current count of active subscriptions owned by `client_id`.
+pub fn SubscriptionHub.client_sub_count(hub: SubscriptionHub, client_id: u64) -> u64 {
+    let .Some(slot_idx) = hub.client_id_to_slot.get_cloned(client_id) else { return 0 }
+    if !hub.clients[slot_idx].active { return 0 }
+    hub.clients[slot_idx].subs.len()
+}
+
+/// Returns current stats snapshot.
+pub fn SubscriptionHub.stats(hub: SubscriptionHub) -> WsStats {
+    WsStats {
+        clients: hub.active_sockets,
+        subscriptions: hub.active_subs,
+        notifications_sent: hub.notifications_sent,
+        told_slot: hub.highest_live_block_slot,
+    }
+}
+
+/// Returns `true` if at least one `Commitment.Processed` subscription is active.
+pub fn SubscriptionHub.has_processed_subs(hub: SubscriptionHub) -> bool {
+    hub.processed_subs > 0
+}
+
+/// Returns `true` if at least one `voteSubscribe` subscription is active.
+pub fn SubscriptionHub.has_vote_subs(hub: SubscriptionHub) -> bool {
+    !hub.vote_subs.is_empty()
+}
+
+/// Returns `true` if at least one `bloodSpecSubscribe` subscription is active.
+pub fn SubscriptionHub.wants_early_batches(hub: SubscriptionHub) -> bool {
+    !hub.blood_spec_subs.is_empty()
+}
+
+/// Returns all currently awaited signatures across all `signatureSubscribe` clients.
+pub fn SubscriptionHub.awaited_signatures(hub: SubscriptionHub) -> Vec<codec.Signature> {
+    hub.signature_idx.keys()
+}
+
+/// Returns the combined set of all accounts and programs watched by WS + gRPC streams,
+/// plus whether any gRPC stream wants live transactions or confirmed execution results.
+pub fn SubscriptionHub.watched(hub: SubscriptionHub) -> Watched {
+    let w = Watched.new()
+    for k in hub.account_idx.keys_view() {
+        w.accounts.insert(k, true)
+    }
+    for p in hub.program_idx.keys_view() {
+        w.programs.insert(p, true)
+    }
+    for k in hub.stream_watch_accts.keys_view() {
+        w.accounts.insert(k, true)
+    }
+    for p in hub.stream_watch_progs.keys_view() {
+        w.programs.insert(p, true)
+    }
+    w.transactions = hub.stream_watch_txs > 0
+    w.results = hub.stream_watch_results > 0
+    w
+}
+
+/// Returns `true` if any WS or gRPC subscriber watches `account` by address (O(1)).
+pub fn SubscriptionHub.watches_account(hub: SubscriptionHub, account: codec.Key) -> bool {
+    hub.stream_watch_accts.contains(account) || hub.account_idx.contains(account)
+}
+
+/// Returns `true` if any WS or gRPC subscriber watches accounts owned by `program` (O(1)).
+pub fn SubscriptionHub.watches_program(hub: SubscriptionHub, program: codec.Key) -> bool {
+    hub.stream_watch_progs.contains(program) || hub.program_idx.contains(program)
+}
+
+/// Returns `true` if any WS or gRPC subscriber watches any program (O(1)).
+pub fn SubscriptionHub.watches_programs(hub: SubscriptionHub) -> bool {
+    !hub.stream_watch_progs.is_empty() || !hub.program_idx.is_empty()
+}
+
+/// Whether a gRPC stream watches any account.
+pub fn SubscriptionHub.streams_watch_accounts(hub: SubscriptionHub) -> bool {
+    !hub.stream_watch_accts.is_empty() || !hub.stream_watch_progs.is_empty()
+}
+
+/// Whether a gRPC stream watches this account, by its address or by its owner.
+pub fn SubscriptionHub.streams_watch(hub: SubscriptionHub, account: codec.Key, owner: codec.Key) -> bool {
+    hub.stream_watch_accts.contains(account) || hub.stream_watch_progs.contains(owner)
+}
+
+/// Returns `true` if any active gRPC stream wants the transactions of new blocks.
+pub fn SubscriptionHub.wants_transactions(hub: SubscriptionHub) -> bool {
+    hub.stream_watch_txs > 0
+}
+
+/// Returns `true` if any active gRPC stream wants confirmed transaction execution results.
+pub fn SubscriptionHub.wants_results(hub: SubscriptionHub) -> bool {
+    hub.stream_watch_results > 0
+}
+
+/// Allocates `count` strictly increasing account `write_version` numbers and returns the first.
+pub fn SubscriptionHub.alloc_write_versions(mut hub: SubscriptionHub, count: u64) -> u64 {
+    let first = hub.next_write_version
+    hub.next_write_version = hub.next_write_version.saturating_add(count)
+    first
+}
+
+/// Advances the monotonic `write_version` floor if `floor > next_write_version`.
+pub fn SubscriptionHub.set_write_version_floor(mut hub: SubscriptionHub, floor: u64) {
+    if floor > hub.next_write_version {
+        hub.next_write_version = floor
+    }
+}
+
+/// Diagnostic counter summing every live internal index entry (proves zero map/vec leaks after teardown).
+pub fn SubscriptionHub.internal_index_entries(hub: SubscriptionHub) -> u64 {
+    hub.sub_pos.len()
+        .saturating_add(hub.slot_subs.len())
+        .saturating_add(hub.root_subs.len())
+        .saturating_add(hub.vote_subs.len())
+        .saturating_add(hub.block_all_subs.len())
+        .saturating_add(hub.logs_all_subs.len())
+        .saturating_add(hub.blood_state_subs.len())
+        .saturating_add(hub.blood_spec_subs.len())
+        .saturating_add(hub.block_mention_idx.len())
+        .saturating_add(hub.signature_idx.len())
+        .saturating_add(hub.account_idx.len())
+        .saturating_add(hub.logs_mention_idx.len())
+        .saturating_add(hub.program_idx.len())
+        .saturating_add(hub.client_id_to_slot.len())
+        .saturating_add(hub.ip_socket_counts.len())
+        .saturating_add(hub.stream_watches.len())
+        .saturating_add(hub.stream_watch_accts.len())
+        .saturating_add(hub.stream_watch_progs.len())
+}
+
+priv fn add_stream_watch_counts(mut hub: SubscriptionHub, w: Watched) {
+    for k in w.accounts.keys_view() {
+        let prev = hub.stream_watch_accts.get_cloned(k) ?? 0u64
+        hub.stream_watch_accts.insert(k, prev + 1)
+    }
+    for p in w.programs.keys_view() {
+        let prev = hub.stream_watch_progs.get_cloned(p) ?? 0u64
+        hub.stream_watch_progs.insert(p, prev + 1)
+    }
+    if w.transactions {
+        hub.stream_watch_txs += 1
+    }
+    if w.results {
+        hub.stream_watch_results += 1
+    }
+}
+
+priv fn remove_stream_watch_counts(mut hub: SubscriptionHub, w: Watched) {
+    for k in w.accounts.keys_view() {
+        if hub.stream_watch_accts.get_cloned(k) is .Some(cnt) {
+            if cnt <= 1 {
+                let _ = hub.stream_watch_accts.remove(k)
+            } else {
+                hub.stream_watch_accts.insert(k, cnt - 1)
+            }
+        }
+    }
+    for p in w.programs.keys_view() {
+        if hub.stream_watch_progs.get_cloned(p) is .Some(cnt) {
+            if cnt <= 1 {
+                let _ = hub.stream_watch_progs.remove(p)
+            } else {
+                hub.stream_watch_progs.insert(p, cnt - 1)
+            }
+        }
+    }
+    if w.transactions {
+        hub.stream_watch_txs = hub.stream_watch_txs.saturating_sub(1)
+    }
+    if w.results {
+        hub.stream_watch_results = hub.stream_watch_results.saturating_sub(1)
+    }
+}
+
+/// Registers a gRPC stream's watched account/program/tx/result set; returns a watch ID to pass to `unwatch_stream`.
+pub fn SubscriptionHub.watch_stream(mut hub: SubscriptionHub, move w: Watched) -> u64 {
+    let id = hub.next_watch_id
+    hub.next_watch_id += 1
+    add_stream_watch_counts(mut hub, w)
+    hub.stream_watches.insert(id, move w)
+    id
+}
+
+/// Removes a gRPC stream watch set on stream close.
+pub fn SubscriptionHub.unwatch_stream(mut hub: SubscriptionHub, watch_id: u64) {
+    if hub.stream_watches.remove(watch_id) is .Some(old) {
+        remove_stream_watch_counts(mut hub, old)
+    }
+}
+
+/// Atomically replaces an existing gRPC stream watch (or registers a new one if `watch_id == 0`).
+pub fn SubscriptionHub.replace_stream_watch(mut hub: SubscriptionHub, watch_id: u64, move w: Watched) -> u64 {
+    if watch_id != 0 {
+        hub.unwatch_stream(watch_id)
+    }
+    hub.watch_stream(move w)
+}
+
+/// Returns the count of distinct IP buckets currently holding open sockets.
+pub fn SubscriptionHub.tracked_ip_buckets(hub: SubscriptionHub) -> u64 {
+    hub.ip_socket_counts.len()
+}
+
+/// Enqueues a notification message to `client_id`. If the socket exceeds 64 MiB (or 16 MiB under
+/// global pressure), marks the socket `SlowReaderCutoff` (never silently drops individual messages!).
+priv fn deliver_to_client(mut hub: SubscriptionHub, client_id: u64, msg: str) -> bool {
+    let .Some(slot_idx) = hub.client_id_to_slot.get_cloned(client_id) else {
+        return false
+    }
+    if !hub.clients[slot_idx].active {
+        return false
+    }
+    let res = try hub.clients[slot_idx].outbox.try_send(mut hub.global_outbox, msg)
+    if res is .Ok(()) {
+        hub.notifications_sent += 1
+        true
+    } else {
+        false
+    }
+}
+
+/// Directly pushes a message to a client's outbox (useful for server loops and tests),
+/// propagating `StreamError.SlowReaderCutoff` immediately when the limit is crossed.
+pub fn SubscriptionHub.send_to_client(mut hub: SubscriptionHub, client_id: u64, msg: str) fails { StreamError } {
+    let .Some(slot_idx) = hub.client_id_to_slot.get_cloned(client_id) else {
+        fail StreamError.SlowReaderCutoff
+    }
+    if !hub.clients[slot_idx].active {
+        fail StreamError.SlowReaderCutoff
+    }
+    hub.clients[slot_idx].outbox.try_send(mut hub.global_outbox, msg)?
+}
+
+/// Enforces `MAX_WS_CONCURRENT_RPC` (16) on a client socket for async unary RPC execution.
+pub fn SubscriptionHub.begin_unary_rpc(mut hub: SubscriptionHub, client_id: u64, req_bytes: u64) -> bool {
+    let .Some(slot_idx) = hub.client_id_to_slot.get_cloned(client_id) else { return false }
+    if !hub.clients[slot_idx].active { return false }
+    if !hub.clients[slot_idx].outbox.can_accept_rpc(hub.global_outbox, req_bytes) {
+        return false
+    }
+    hub.clients[slot_idx].outbox.acquire_rpc_slot()
+}
+
+/// Finishes an in-flight unary RPC by enqueueing its JSON-RPC reply (holding the slot until popped).
+pub fn SubscriptionHub.complete_unary_rpc(
+    mut hub: SubscriptionHub,
+    client_id: u64,
+    reply_json: str,
+) fails { StreamError } {
+    let .Some(slot_idx) = hub.client_id_to_slot.get_cloned(client_id) else {
+        fail StreamError.SlowReaderCutoff
+    }
+    if !hub.clients[slot_idx].active {
+        fail StreamError.SlowReaderCutoff
+    }
+    hub.clients[slot_idx].outbox.enqueue_answer(mut hub.global_outbox, reply_json, true)?
+}
+
+// ============================================================================
+// Direct Subscription Registration & Unsubscribe
+// ============================================================================
+
+priv fn alloc_sub(
+    mut hub: SubscriptionHub,
+    client_id: u64,
+    kind: SubKind,
+    commitment: Commitment,
+) -> Option<u64> {
+    let .Some(slot_idx) = hub.client_id_to_slot.get_cloned(client_id) else { return .None }
+    if !hub.clients[slot_idx].active { return .None }
+    if hub.clients[slot_idx].subs.len() >= MAX_SUBS_PER_SOCKET {
+        return .None
+    }
+    let sub_id = hub.next_sub_id
+    hub.next_sub_id += 1
+    hub.clients[slot_idx].subs.insert(sub_id, SubMeta { kind, commitment })
+    hub.active_subs += 1
+    if commitment == Commitment.Processed {
+        hub.processed_subs += 1
+    }
+    if is_finalized_block_or_logs(kind, commitment) {
+        hub.finalized_block_logs_subs += 1
+    }
+    .Some(sub_id)
+}
+
+pub fn SubscriptionHub.subscribe_slot(mut hub: SubscriptionHub, client_id: u64, commitment: Commitment) -> Option<u64> {
+    let .Some(sub_id) = alloc_sub(mut hub, client_id, SubKind.Slot, commitment) else { return .None }
+    let idx = hub.slot_subs.len()
+    hub.slot_subs.push(SlotSub { sub_id, client_id, commitment })
+    hub.sub_pos.insert(sub_id, idx)
+    .Some(sub_id)
+}
+
+pub fn SubscriptionHub.subscribe_root(mut hub: SubscriptionHub, client_id: u64) -> Option<u64> {
+    let .Some(sub_id) = alloc_sub(mut hub, client_id, SubKind.Root, Commitment.Finalized) else { return .None }
+    let idx = hub.root_subs.len()
+    hub.root_subs.push(RootSub { sub_id, client_id })
+    hub.sub_pos.insert(sub_id, idx)
+    .Some(sub_id)
+}
+
+pub fn SubscriptionHub.subscribe_vote(mut hub: SubscriptionHub, client_id: u64) -> Option<u64> {
+    let .Some(sub_id) = alloc_sub(mut hub, client_id, SubKind.Vote, Commitment.Confirmed) else { return .None }
+    let idx = hub.vote_subs.len()
+    hub.vote_subs.push(VoteSub { sub_id, client_id })
+    hub.sub_pos.insert(sub_id, idx)
+    .Some(sub_id)
+}
+
+pub fn SubscriptionHub.subscribe_block(
+    mut hub: SubscriptionHub,
+    client_id: u64,
+    mentions: Option<codec.Key>,
+    commitment: Commitment,
+) -> Option<u64> {
+    match mentions {
+        .None => {
+            let .Some(sub_id) = alloc_sub(mut hub, client_id, SubKind.BlockAll, commitment) else { return .None }
+            let idx = hub.block_all_subs.len()
+            hub.block_all_subs.push(BlockSub { sub_id, client_id, commitment })
+            hub.sub_pos.insert(sub_id, idx)
+            .Some(sub_id)
+        },
+        .Some(addr) => {
+            let .Some(sub_id) = alloc_sub(mut hub, client_id, SubKind.BlockMention(addr), commitment) else { return .None }
+            let bidx: u64 = match hub.block_mention_idx.get_cloned(addr) {
+                .Some(bi) => bi,
+                .None => {
+                    let bi: u64 = match try hub.free_block_mention_buckets.pop() {
+                        .Ok(fi) => { hub.block_mention_buckets[fi].clear(); fi },
+                        .Err(_) => { let ni = hub.block_mention_buckets.len(); hub.block_mention_buckets.push([]); ni },
+                    }
+                    hub.block_mention_idx.insert(addr, bi)
+                    bi
+                },
+            }
+            let pos = hub.block_mention_buckets[bidx].len()
+            hub.block_mention_buckets[bidx].push(BlockSub { sub_id, client_id, commitment })
+            hub.sub_pos.insert(sub_id, pos)
+            .Some(sub_id)
+        },
+    }
+}
+
+pub fn SubscriptionHub.subscribe_signature(
+    mut hub: SubscriptionHub,
+    client_id: u64,
+    sig: codec.Signature,
+    commitment: Commitment,
+) -> Option<u64> {
+    let .Some(sub_id) = alloc_sub(mut hub, client_id, SubKind.Signature(sig), commitment) else { return .None }
+    let bidx: u64 = match hub.signature_idx.get_cloned(sig) {
+        .Some(bi) => bi,
+        .None => {
+            let bi: u64 = match try hub.free_signature_buckets.pop() {
+                .Ok(fi) => { hub.signature_buckets[fi].clear(); fi },
+                .Err(_) => { let ni = hub.signature_buckets.len(); hub.signature_buckets.push([]); ni },
+            }
+            hub.signature_idx.insert(sig, bi)
+            bi
+        },
+    }
+    let pos = hub.signature_buckets[bidx].len()
+    hub.signature_buckets[bidx].push(SignatureSub { sub_id, client_id, commitment })
+    hub.sub_pos.insert(sub_id, pos)
+    .Some(sub_id)
+}
+
+pub fn SubscriptionHub.subscribe_account(
+    mut hub: SubscriptionHub,
+    client_id: u64,
+    pubkey: codec.Key,
+    form: AccountForm,
+    commitment: Commitment,
+) -> Option<u64> {
+    let .Some(sub_id) = alloc_sub(mut hub, client_id, SubKind.Account(pubkey), commitment) else { return .None }
+    let bidx: u64 = match hub.account_idx.get_cloned(pubkey) {
+        .Some(bi) => bi,
+        .None => {
+            let bi: u64 = match try hub.free_account_buckets.pop() {
+                .Ok(fi) => { hub.account_buckets[fi].clear(); fi },
+                .Err(_) => { let ni = hub.account_buckets.len(); hub.account_buckets.push([]); ni },
+            }
+            hub.account_idx.insert(pubkey, bi)
+            bi
+        },
+    }
+    let pos = hub.account_buckets[bidx].len()
+    hub.account_buckets[bidx].push(AccountSub { sub_id, client_id, form, commitment })
+    hub.sub_pos.insert(sub_id, pos)
+    .Some(sub_id)
+}
+
+pub fn SubscriptionHub.subscribe_logs(
+    mut hub: SubscriptionHub,
+    client_id: u64,
+    filter: LogsFilter,
+    commitment: Commitment,
+) -> Option<u64> {
+    match filter {
+        .All => {
+            let .Some(sub_id) = alloc_sub(mut hub, client_id, SubKind.LogsAll, commitment) else { return .None }
+            let idx = hub.logs_all_subs.len()
+            hub.logs_all_subs.push(LogsAllSub { sub_id, client_id, include_votes: false, commitment })
+            hub.sub_pos.insert(sub_id, idx)
+            .Some(sub_id)
+        },
+        .AllWithVotes => {
+            let .Some(sub_id) = alloc_sub(mut hub, client_id, SubKind.LogsAll, commitment) else { return .None }
+            let idx = hub.logs_all_subs.len()
+            hub.logs_all_subs.push(LogsAllSub { sub_id, client_id, include_votes: true, commitment })
+            hub.sub_pos.insert(sub_id, idx)
+            .Some(sub_id)
+        },
+        .Mentions(addr) => {
+            let .Some(sub_id) = alloc_sub(mut hub, client_id, SubKind.LogsMention(addr), commitment) else { return .None }
+            let bidx: u64 = match hub.logs_mention_idx.get_cloned(addr) {
+                .Some(bi) => bi,
+                .None => {
+                    let bi: u64 = match try hub.free_logs_mention_buckets.pop() {
+                        .Ok(fi) => { hub.logs_mention_buckets[fi].clear(); fi },
+                        .Err(_) => { let ni = hub.logs_mention_buckets.len(); hub.logs_mention_buckets.push([]); ni },
+                    }
+                    hub.logs_mention_idx.insert(addr, bi)
+                    bi
+                },
+            }
+            let pos = hub.logs_mention_buckets[bidx].len()
+            hub.logs_mention_buckets[bidx].push(LogsMentionSub { sub_id, client_id, commitment })
+            hub.sub_pos.insert(sub_id, pos)
+            .Some(sub_id)
+        },
+    }
+}
+
+pub fn SubscriptionHub.subscribe_program(
+    mut hub: SubscriptionHub,
+    client_id: u64,
+    program_id: codec.Key,
+    move filter: ProgramSubFilter,
+    commitment: Commitment,
+) -> Option<u64> {
+    let .Some(sub_id) = alloc_sub(mut hub, client_id, SubKind.Program(program_id), commitment) else { return .None }
+    let bidx: u64 = match hub.program_idx.get_cloned(program_id) {
+        .Some(bi) => bi,
+        .None => {
+            let bi: u64 = match try hub.free_program_buckets.pop() {
+                .Ok(fi) => { hub.program_buckets[fi].clear(); fi },
+                .Err(_) => { let ni = hub.program_buckets.len(); hub.program_buckets.push([]); ni },
+            }
+            hub.program_idx.insert(program_id, bi)
+            bi
+        },
+    }
+    let pos = hub.program_buckets[bidx].len()
+    hub.program_buckets[bidx].push(ProgramSub { sub_id, client_id, filter: move filter, commitment })
+    hub.sub_pos.insert(sub_id, pos)
+    .Some(sub_id)
+}
+
+pub fn SubscriptionHub.subscribe_blood_state(mut hub: SubscriptionHub, client_id: u64) -> Option<u64> {
+    let .Some(sub_id) = alloc_sub(mut hub, client_id, SubKind.BloodState, Commitment.Confirmed) else { return .None }
+    let idx = hub.blood_state_subs.len()
+    hub.blood_state_subs.push(BloodStateSub { sub_id, client_id })
+    hub.sub_pos.insert(sub_id, idx)
+    .Some(sub_id)
+}
+
+pub fn SubscriptionHub.subscribe_blood_spec(
+    mut hub: SubscriptionHub,
+    client_id: u64,
+    filter: LogsFilter,
+) -> Option<u64> {
+    let .Some(sub_id) = alloc_sub(mut hub, client_id, SubKind.BloodSpec, Commitment.Processed) else { return .None }
+    let idx = hub.blood_spec_subs.len()
+    hub.blood_spec_subs.push(BloodSpecSub { sub_id, client_id, filter })
+    hub.sub_pos.insert(sub_id, idx)
+    .Some(sub_id)
+}
+
+@derive(Copy, Eq)
+priv enum UnsubGroup {
+    Slot
+    Root
+    Vote
+    Block
+    Signature
+    Account
+    Logs
+    Program
+    BloodState
+    BloodSpec
+}
+
+priv fn kind_matches_unsub_group(kind: SubKind, group: UnsubGroup) -> bool {
+    match (kind, group) {
+        (.Slot, .Slot) => true,
+        (.Root, .Root) => true,
+        (.Vote, .Vote) => true,
+        (.BlockAll, .Block) => true,
+        (.BlockMention(_), .Block) => true,
+        (.Signature(_), .Signature) => true,
+        (.Account(_), .Account) => true,
+        (.LogsAll, .Logs) => true,
+        (.LogsMention(_), .Logs) => true,
+        (.Program(_), .Program) => true,
+        (.BloodState, .BloodState) => true,
+        (.BloodSpec, .BloodSpec) => true,
+        _ => false,
+    }
+}
+
+priv fn unsubscribe_with_group(
+    mut hub: SubscriptionHub,
+    client_id: u64,
+    sub_id: u64,
+    expected_group: Option<UnsubGroup>,
+) -> bool {
+    let .Some(slot_idx) = hub.client_id_to_slot.get_cloned(client_id) else { return false }
+    if !hub.clients[slot_idx].active { return false }
+    if expected_group is .Some(g) {
+        let .Some(meta_v) = hub.clients[slot_idx].subs.get_view(sub_id) else { return false }
+        if !kind_matches_unsub_group(meta_v.kind, g) {
+            return false
+        }
+    }
+    let .Some(meta) = hub.clients[slot_idx].subs.remove(sub_id) else { return false }
+    remove_sub_from_index(mut hub, sub_id, meta.kind)
+    hub.active_subs = hub.active_subs.saturating_sub(1)
+    if meta.commitment == Commitment.Processed {
+        hub.processed_subs = hub.processed_subs.saturating_sub(1)
+    }
+    if is_finalized_block_or_logs(meta.kind, meta.commitment) {
+        hub.finalized_block_logs_subs = hub.finalized_block_logs_subs.saturating_sub(1)
+    }
+    true
+}
+
+/// Cancels `sub_id` if and only if it belongs to `client_id`.
+pub fn SubscriptionHub.unsubscribe(mut hub: SubscriptionHub, client_id: u64, sub_id: u64) -> bool {
+    unsubscribe_with_group(mut hub, client_id, sub_id, .None)
+}
+
+/// O(1) swap-remove of `sub_id` from its flat vector or keyed bucket arena (zero linear scans!).
+priv fn remove_sub_from_index(mut hub: SubscriptionHub, sub_id: u64, kind: SubKind) {
+    let .Some(idx) = hub.sub_pos.remove(sub_id) else { return }
+    match kind {
+        .Slot => {
+            if hub.slot_subs.is_empty() || idx >= hub.slot_subs.len() { return }
+            let last_idx = hub.slot_subs.len() - 1
+            if idx < last_idx {
+                let moved = hub.slot_subs[last_idx]
+                hub.slot_subs[idx] = moved
+                hub.sub_pos.insert(moved.sub_id, idx)
+            }
+            let _ = try hub.slot_subs.pop()
+        },
+        .Root => {
+            if hub.root_subs.is_empty() || idx >= hub.root_subs.len() { return }
+            let last_idx = hub.root_subs.len() - 1
+            if idx < last_idx {
+                let moved = hub.root_subs[last_idx]
+                hub.root_subs[idx] = moved
+                hub.sub_pos.insert(moved.sub_id, idx)
+            }
+            let _ = try hub.root_subs.pop()
+        },
+        .Vote => {
+            if hub.vote_subs.is_empty() || idx >= hub.vote_subs.len() { return }
+            let last_idx = hub.vote_subs.len() - 1
+            if idx < last_idx {
+                let moved = hub.vote_subs[last_idx]
+                hub.vote_subs[idx] = moved
+                hub.sub_pos.insert(moved.sub_id, idx)
+            }
+            let _ = try hub.vote_subs.pop()
+        },
+        .BlockAll => {
+            if hub.block_all_subs.is_empty() || idx >= hub.block_all_subs.len() { return }
+            let last_idx = hub.block_all_subs.len() - 1
+            if idx < last_idx {
+                let moved = hub.block_all_subs[last_idx]
+                hub.block_all_subs[idx] = moved
+                hub.sub_pos.insert(moved.sub_id, idx)
+            }
+            let _ = try hub.block_all_subs.pop()
+        },
+        .BlockMention(addr) => {
+            let .Some(bidx) = hub.block_mention_idx.get_cloned(addr) else { return }
+            if hub.block_mention_buckets[bidx].is_empty() || idx >= hub.block_mention_buckets[bidx].len() { return }
+            let last_idx = hub.block_mention_buckets[bidx].len() - 1
+            if idx < last_idx {
+                let moved = hub.block_mention_buckets[bidx][last_idx]
+                hub.block_mention_buckets[bidx][idx] = moved
+                hub.sub_pos.insert(moved.sub_id, idx)
+            }
+            let _ = try hub.block_mention_buckets[bidx].pop()
+            if hub.block_mention_buckets[bidx].is_empty() {
+                let _ = hub.block_mention_idx.remove(addr)
+                hub.free_block_mention_buckets.push(bidx)
+            }
+        },
+        .Signature(sig) => {
+            let .Some(bidx) = hub.signature_idx.get_cloned(sig) else { return }
+            if hub.signature_buckets[bidx].is_empty() || idx >= hub.signature_buckets[bidx].len() { return }
+            let last_idx = hub.signature_buckets[bidx].len() - 1
+            if idx < last_idx {
+                let moved = hub.signature_buckets[bidx][last_idx]
+                hub.signature_buckets[bidx][idx] = moved
+                hub.sub_pos.insert(moved.sub_id, idx)
+            }
+            let _ = try hub.signature_buckets[bidx].pop()
+            if hub.signature_buckets[bidx].is_empty() {
+                let _ = hub.signature_idx.remove(sig)
+                hub.free_signature_buckets.push(bidx)
+            }
+        },
+        .Account(pubkey) => {
+            let .Some(bidx) = hub.account_idx.get_cloned(pubkey) else { return }
+            if hub.account_buckets[bidx].is_empty() || idx >= hub.account_buckets[bidx].len() { return }
+            let last_idx = hub.account_buckets[bidx].len() - 1
+            if idx < last_idx {
+                let moved = hub.account_buckets[bidx][last_idx]
+                hub.account_buckets[bidx][idx] = moved
+                hub.sub_pos.insert(moved.sub_id, idx)
+            }
+            let _ = try hub.account_buckets[bidx].pop()
+            if hub.account_buckets[bidx].is_empty() {
+                let _ = hub.account_idx.remove(pubkey)
+                hub.free_account_buckets.push(bidx)
+            }
+        },
+        .LogsAll => {
+            if hub.logs_all_subs.is_empty() || idx >= hub.logs_all_subs.len() { return }
+            let last_idx = hub.logs_all_subs.len() - 1
+            if idx < last_idx {
+                let moved = hub.logs_all_subs[last_idx]
+                hub.logs_all_subs[idx] = moved
+                hub.sub_pos.insert(moved.sub_id, idx)
+            }
+            let _ = try hub.logs_all_subs.pop()
+        },
+        .LogsMention(addr) => {
+            let .Some(bidx) = hub.logs_mention_idx.get_cloned(addr) else { return }
+            if hub.logs_mention_buckets[bidx].is_empty() || idx >= hub.logs_mention_buckets[bidx].len() { return }
+            let last_idx = hub.logs_mention_buckets[bidx].len() - 1
+            if idx < last_idx {
+                let moved = hub.logs_mention_buckets[bidx][last_idx]
+                hub.logs_mention_buckets[bidx][idx] = moved
+                hub.sub_pos.insert(moved.sub_id, idx)
+            }
+            let _ = try hub.logs_mention_buckets[bidx].pop()
+            if hub.logs_mention_buckets[bidx].is_empty() {
+                let _ = hub.logs_mention_idx.remove(addr)
+                hub.free_logs_mention_buckets.push(bidx)
+            }
+        },
+        .Program(program_id) => {
+            let .Some(bidx) = hub.program_idx.get_cloned(program_id) else { return }
+            if hub.program_buckets[bidx].is_empty() || idx >= hub.program_buckets[bidx].len() { return }
+            let last_idx = hub.program_buckets[bidx].len() - 1
+            if idx < last_idx {
+                if (try hub.program_buckets[bidx].pop()) is .Ok(ms) {
+                    let moved_id = ms.sub_id
+                    hub.program_buckets[bidx][idx] = move ms
+                    hub.sub_pos.insert(moved_id, idx)
+                }
+            } else {
+                let _ = try hub.program_buckets[bidx].pop()
+            }
+            if hub.program_buckets[bidx].is_empty() {
+                let _ = hub.program_idx.remove(program_id)
+                hub.free_program_buckets.push(bidx)
+            }
+        },
+        .BloodState => {
+            if hub.blood_state_subs.is_empty() || idx >= hub.blood_state_subs.len() { return }
+            let last_idx = hub.blood_state_subs.len() - 1
+            if idx < last_idx {
+                let moved = hub.blood_state_subs[last_idx]
+                hub.blood_state_subs[idx] = moved
+                hub.sub_pos.insert(moved.sub_id, idx)
+            }
+            let _ = try hub.blood_state_subs.pop()
+        },
+        .BloodSpec => {
+            if hub.blood_spec_subs.is_empty() || idx >= hub.blood_spec_subs.len() { return }
+            let last_idx = hub.blood_spec_subs.len() - 1
+            if idx < last_idx {
+                let moved = hub.blood_spec_subs[last_idx]
+                hub.blood_spec_subs[idx] = moved
+                hub.sub_pos.insert(moved.sub_id, idx)
+            }
+            let _ = try hub.blood_spec_subs.pop()
+        },
+    }
+}
+
+// ============================================================================
+// JSON-RPC 2.0 Formatting Helpers
+// ============================================================================
+
+priv fn clone_json(v: codec.JsonValue) -> codec.JsonValue {
+    match v {
+        .Null => codec.JsonValue.Null,
+        .Bool(b) => codec.JsonValue.Bool(b),
+        .Int(i) => codec.JsonValue.Int(i),
+        .Uint(u) => codec.JsonValue.Uint(u),
+        .Float(f) => codec.JsonValue.Float(f),
+        .Str(s) => codec.JsonValue.Str(s.clone()),
+        .Array(items) => {
+            let out: Vec<codec.JsonValue> = Vec.with_capacity(items.len())
+            for item in items {
+                out.push(clone_json(item))
+            }
+            codec.JsonValue.Array(move out)
+        },
+        .Object(fields) => {
+            let out: Vec<(str, codec.JsonValue)> = Vec.with_capacity(fields.len())
+            for f in fields {
+                out.push((f.0.clone(), clone_json(f.1)))
+            }
+            codec.JsonValue.Object(move out)
+        },
+    }
+}
+
+priv fn json_rpc_result(id: codec.JsonValue, move result: codec.JsonValue) -> str {
+    let obj = codec.JsonValue.Object([
+        ("jsonrpc", codec.JsonValue.Str("2.0")),
+        ("id", clone_json(id)),
+        ("result", move result),
+    ])
+    codec.json_to_str(obj)
+}
+
+priv fn json_rpc_result_with_blood(
+    id: codec.JsonValue,
+    move result: codec.JsonValue,
+    blood: Option<codec.JsonValue>,
+) -> str {
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("jsonrpc", codec.JsonValue.Str("2.0")),
+        ("id", clone_json(id)),
+        ("result", move result),
+    ]
+    if blood is .Some(b) {
+        fields.push(("blood", clone_json(b)))
+    }
+    codec.json_to_str(codec.JsonValue.Object(move fields))
+}
+
+priv fn json_rpc_error(id: codec.JsonValue, code: i64, message: str) -> str {
+    let err_obj = codec.JsonValue.Object([
+        ("code", codec.JsonValue.Int(code)),
+        ("message", codec.JsonValue.Str(message.clone())),
+    ])
+    let obj = codec.JsonValue.Object([
+        ("jsonrpc", codec.JsonValue.Str("2.0")),
+        ("id", clone_json(id)),
+        ("error", move err_obj),
+    ])
+    codec.json_to_str(obj)
+}
+
+priv fn json_rpc_error_with_data(
+    id: codec.JsonValue,
+    code: i64,
+    message: str,
+    data: Option<codec.JsonValue>,
+) -> str {
+    let err_fields: Vec<(str, codec.JsonValue)> = [
+        ("code", codec.JsonValue.Int(code)),
+        ("message", codec.JsonValue.Str(message.clone())),
+    ]
+    if data is .Some(d) {
+        err_fields.push(("data", clone_json(d)))
+    }
+    let obj = codec.JsonValue.Object([
+        ("jsonrpc", codec.JsonValue.Str("2.0")),
+        ("id", clone_json(id)),
+        ("error", codec.JsonValue.Object(move err_fields)),
+    ])
+    codec.json_to_str(obj)
+}
+
+priv fn build_notification_json(method: str, result_raw_json: str, sub_id: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(result_raw_json.len() + method.len() + 64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"")
+    out.push_str(method)
+    out.push_str("\",\"params\":{\"result\":")
+    out.push_str(result_raw_json)
+    out.push_str(",\"subscription\":")
+    out.push_u64(sub_id)
+    out.push_str("}}")
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn build_notification_with_blood(
+    method: str,
+    result_raw_json: str,
+    blood_raw_json: str,
+    sub_id: u64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(result_raw_json.len() + blood_raw_json.len() + method.len() + 80)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"")
+    out.push_str(method)
+    out.push_str("\",\"params\":{\"result\":")
+    out.push_str(result_raw_json)
+    out.push_str(",\"blood\":")
+    out.push_str(blood_raw_json)
+    out.push_str(",\"subscription\":")
+    out.push_u64(sub_id)
+    out.push_str("}}")
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn err_opt_to_json(err: Option<str>) -> codec.JsonValue {
+    match err {
+        .None => codec.JsonValue.Null,
+        .Some(s) => {
+            let raw: [u8] = s
+            let parsed = try codec.json_parse(raw)
+            match parsed {
+                .Ok(v) => move v,
+                .Err(_) => codec.JsonValue.Str(s.clone()),
+            }
+        },
+    }
+}
+
+priv fn build_signature_notification(sub_id: u64, slot: u64, err: Option<str>) -> str {
+    let result = codec.JsonValue.Object([
+        ("context", codec.JsonValue.Object([("slot", codec.JsonValue.Uint(slot))])),
+        ("value", codec.JsonValue.Object([("err", err_opt_to_json(err))])),
+    ])
+    build_notification_json("signatureNotification", codec.json_to_str(result), sub_id)
+}
+
+priv fn assemble_json_array_strings(items: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str(items[i])
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str(move out) ?? "[]"
+}
+
+// ============================================================================
+// All 20 WebSocket Subscribe / Unsubscribe Method Parsers
+// ============================================================================
+
+priv struct WsRpcFailure {
+    code: i64
+    message: str
+}
+
+priv enum ParsedWsMethod {
+    SlotSubscribe { commitment: Commitment }
+    SlotUnsubscribe(u64)
+    RootSubscribe
+    RootUnsubscribe(u64)
+    VoteSubscribe
+    VoteUnsubscribe(u64)
+    BlockSubscribe { mentions: Option<codec.Key>, commitment: Commitment }
+    BlockUnsubscribe(u64)
+    SignatureSubscribe { signature: codec.Signature, commitment: Commitment }
+    SignatureUnsubscribe(u64)
+    AccountSubscribe { pubkey: codec.Key, form: AccountForm, commitment: Commitment }
+    AccountUnsubscribe(u64)
+    LogsSubscribe { filter: LogsFilter, commitment: Commitment }
+    LogsUnsubscribe(u64)
+    ProgramSubscribe { program_id: codec.Key, filter: ProgramSubFilter, commitment: Commitment }
+    ProgramUnsubscribe(u64)
+    BloodStateSubscribe
+    BloodStateUnsubscribe(u64)
+    BloodSpecSubscribe { filter: LogsFilter }
+    BloodSpecUnsubscribe(u64)
+}
+
+pub fn is_ws_subscription_method(method: str) -> bool {
+    method == "slotSubscribe"
+        || method == "slotUnsubscribe"
+        || method == "rootSubscribe"
+        || method == "rootUnsubscribe"
+        || method == "voteSubscribe"
+        || method == "voteUnsubscribe"
+        || method == "blockSubscribe"
+        || method == "blockUnsubscribe"
+        || method == "signatureSubscribe"
+        || method == "signatureUnsubscribe"
+        || method == "accountSubscribe"
+        || method == "accountUnsubscribe"
+        || method == "logsSubscribe"
+        || method == "logsUnsubscribe"
+        || method == "programSubscribe"
+        || method == "programUnsubscribe"
+        || method == "bloodStateSubscribe"
+        || method == "bloodStateUnsubscribe"
+        || method == "bloodSpecSubscribe"
+        || method == "bloodSpecUnsubscribe"
+}
+
+pub fn is_accounts_rpc_method(method: str) -> bool {
+    method == "getAccountInfo"
+        || method == "getMultipleAccounts"
+        || method == "getBalance"
+        || method == "getProgramAccounts"
+        || method == "getProgramAccountsV2"
+        || method == "getTokenAccountsByOwner"
+        || method == "getTokenAccountsByDelegate"
+        || method == "getTokenAccountBalance"
+        || method == "getTokenSupply"
+        || method == "getTokenLargestAccounts"
+        || method == "getSupply"
+        || method == "getMinimumBalanceForRentExemption"
+        || method == "getStakeMinimumDelegation"
+        || method == "getStakeActivation"
+        || method == "getAsset"
+        || method == "getAssetsByOwner"
+        || method == "getLargestAccounts"
+}
+
+priv fn parse_commitment_field(cfg: codec.JsonValue) -> Commitment fails { WsRpcFailure } {
+    let .Some(v) = cfg.get_field_view("commitment") else {
+        return Commitment.Confirmed
+    }
+    if v.is_null() {
+        return Commitment.Confirmed
+    }
+    let .Some(s) = v.as_str() else {
+        fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "commitment must be a string" }
+    }
+    if s == "processed" {
+        Commitment.Processed
+    } else if s == "confirmed" {
+        Commitment.Confirmed
+    } else if s == "finalized" {
+        Commitment.Finalized
+    } else {
+        fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "unsupported commitment: ${s}" }
+    }
+}
+
+priv fn parse_data_slice_field(cfg: codec.JsonValue) -> Option<DataSlice> fails { WsRpcFailure } {
+    let .Some(v) = cfg.get_field_view("dataSlice") else { return .None }
+    if v.is_null() { return .None }
+    if !(v is codec.JsonValue.Object(_)) {
+        fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "dataSlice must be an object with offset and length" }
+    }
+    let .Some(off_v) = v.get_field_view("offset") else {
+        fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "dataSlice.offset must be a non-negative integer" }
+    }
+    let .Some(offset) = off_v.as_u64() else {
+        fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "dataSlice.offset must be a non-negative integer" }
+    }
+    let .Some(len_v) = v.get_field_view("length") else {
+        fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "dataSlice.length must be a non-negative integer" }
+    }
+    let .Some(length) = len_v.as_u64() else {
+        fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "dataSlice.length must be a non-negative integer" }
+    }
+    .Some(DataSlice { offset, length })
+}
+
+priv fn parse_account_form_field(cfg: codec.JsonValue) -> AccountForm fails { WsRpcFailure } {
+    let encoding = match cfg.get_field_view("encoding") {
+        .None => AccountEncoding.Base64,
+        .Some(v) => {
+            if v.is_null() {
+                AccountEncoding.Base64
+            } else {
+                let .Some(s) = v.as_str() else {
+                    fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "encoding must be a string" }
+                }
+                if s == "base64" {
+                    AccountEncoding.Base64
+                } else if s == "base64+zstd" {
+                    AccountEncoding.Base64Zstd
+                } else if s == "jsonParsed" {
+                    AccountEncoding.JsonParsed
+                } else {
+                    fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "unsupported account encoding: ${s}" }
+                }
+            }
+        },
+    }
+    let slice = parse_data_slice_field(cfg)?
+    AccountForm { encoding, slice }
+}
+
+priv fn parse_unsub_id(method: str, params: [codec.JsonValue]) -> u64 fails { WsRpcFailure } {
+    if params.len() != 1 {
+        fail WsRpcFailure {
+            code: RPC_ERR_INVALID_PARAMS,
+            message: "${method} requires exactly 1 parameter: [subscriptionId]",
+        }
+    }
+    let .Some(id) = params[0].as_u64() else {
+        fail WsRpcFailure {
+            code: RPC_ERR_INVALID_PARAMS,
+            message: "${method} subscriptionId must be an unsigned integer",
+        }
+    }
+    id
+}
+
+priv fn parse_optional_config(method: str, params: [codec.JsonValue]) -> Option<view codec.JsonValue> fails { WsRpcFailure } {
+    if params.len() < 2 {
+        return .None
+    }
+    let p = params[1]
+    if p.is_null() {
+        return .None
+    }
+    if p is codec.JsonValue.Object(_) {
+        return .Some(params[1])
+    }
+    fail WsRpcFailure {
+        code: RPC_ERR_INVALID_PARAMS,
+        message: "${method} second parameter must be a config object",
+    }
+}
+
+priv fn parse_tx_logs_filter(method: str, val: codec.JsonValue) -> LogsFilter fails { WsRpcFailure } {
+    match val {
+        .Str(s) => {
+            if s == "all" { return LogsFilter.All }
+            if s == "allWithVotes" { return LogsFilter.AllWithVotes }
+            fail WsRpcFailure {
+                code: RPC_ERR_INVALID_PARAMS,
+                message: "${method} filter must be \"all\", \"allWithVotes\", or { \"mentions\": [\"<pubkey>\"] }",
+            }
+        },
+        .Object(fields) => {
+            if fields.len() != 1 || fields[0].0 != "mentions" {
+                fail WsRpcFailure {
+                    code: RPC_ERR_INVALID_PARAMS,
+                    message: "${method} filter must be \"all\", \"allWithVotes\", or { \"mentions\": [\"<pubkey>\"] }",
+                }
+            }
+            match fields[0].1 {
+                .Array(arr) => {
+                    if arr.len() != 1 {
+                        fail WsRpcFailure {
+                            code: RPC_ERR_INVALID_PARAMS,
+                            message: "${method} mentions array must contain exactly 1 pubkey",
+                        }
+                    }
+                    let .Some(pk_str) = arr[0].as_str() else {
+                        fail WsRpcFailure {
+                            code: RPC_ERR_INVALID_PARAMS,
+                            message: "${method} mentions pubkey must be a base58 address",
+                        }
+                    }
+                    let pk = try {
+                        codec.key_from_base58(pk_str)?
+                    } catch {
+                        _ => fail WsRpcFailure {
+                            code: RPC_ERR_INVALID_PARAMS,
+                            message: "${method} mentions pubkey must be a base58 address",
+                        },
+                    }
+                    LogsFilter.Mentions(pk)
+                },
+                _ => fail WsRpcFailure {
+                    code: RPC_ERR_INVALID_PARAMS,
+                    message: "${method} mentions must be an array",
+                },
+            }
+        },
+        _ => fail WsRpcFailure {
+            code: RPC_ERR_INVALID_PARAMS,
+            message: "${method} filter must be \"all\", \"allWithVotes\", or { \"mentions\": [\"<pubkey>\"] }",
+        },
+    }
+}
+
+priv fn parse_memcmp_ws_filter(val: codec.JsonValue) -> MemcmpFilter fails { WsRpcFailure } {
+    let codec.JsonValue.Object(fields) = val else {
+        fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "memcmp filter must be an object" }
+    }
+    for f in fields {
+        if f.0 != "offset" && f.0 != "bytes" && f.0 != "encoding" {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "unknown field in memcmp filter: ${f.0}" }
+        }
+    }
+    let .Some(off_v) = val.get_field_view("offset") else {
+        fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "memcmp.offset must be an unsigned integer" }
+    }
+    let .Some(offset) = off_v.as_u64() else {
+        fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "memcmp.offset must be an unsigned integer" }
+    }
+    let .Some(bytes_v) = val.get_field_view("bytes") else {
+        fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "memcmp.bytes must be a string" }
+    }
+    let .Some(bytes_str) = bytes_v.as_str() else {
+        fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "memcmp.bytes must be a string" }
+    }
+    if bytes_str.len() > MAX_MEMCMP_ENCODED_LEN {
+        fail WsRpcFailure {
+            code: RPC_ERR_INVALID_PARAMS,
+            message: "memcmp.bytes exceeds maximum encoded length for 128 bytes",
+        }
+    }
+    let encoding: str = match val.get_field_view("encoding") {
+        .None => "base58",
+        .Some(ev) => {
+            if ev.is_null() {
+                "base58"
+            } else {
+                let .Some(es) = ev.as_str() else {
+                    fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "memcmp.encoding must be \"base58\" or \"base64\"" }
+                }
+                es
+            }
+        },
+    }
+    let decoded: Vec<u8> = if encoding == "base58" {
+        try { codec.base58_decode(bytes_str)? } catch {
+            _ => fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "invalid base58 in memcmp.bytes" },
+        }
+    } else if encoding == "base64" {
+        try { codec.base64_decode_strict(bytes_str)? } catch {
+            _ => fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "invalid base64 in memcmp.bytes" },
+        }
+    } else {
+        fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "unsupported memcmp.encoding: ${encoding}" }
+    }
+    if decoded.len() > MAX_MEMCMP_BYTES {
+        fail WsRpcFailure {
+            code: RPC_ERR_INVALID_PARAMS,
+            message: "memcmp.bytes decoded length exceeds maximum of 128 bytes",
+        }
+    }
+    MemcmpFilter { offset, bytes: move decoded }
+}
+
+/// Parses `slotSubscribe` commitment: without an explicit wish a slot is told when its first
+/// shred arrives (`Commitment.Processed`), matching every validator, not a whole slot later
+/// When its block is complete.
+priv fn parse_slot_subscribe_commitment(cfg: codec.JsonValue) -> Commitment fails { WsRpcFailure } {
+    let .Some(v) = cfg.get_field_view("commitment") else {
+        return Commitment.Processed
+    }
+    if v.is_null() {
+        return Commitment.Processed
+    }
+    parse_commitment_field(cfg)?
+}
+
+/// Returns the registered `Commitment` for `sub_id` owned by `client_id` if present.
+pub fn SubscriptionHub.subscription_commitment(hub: SubscriptionHub, client_id: u64, sub_id: u64) -> Option<Commitment> {
+    let .Some(slot_idx) = hub.client_id_to_slot.get_cloned(client_id) else { return .None }
+    if !hub.clients[slot_idx].active { return .None }
+    match hub.clients[slot_idx].subs.get_view(sub_id) {
+        .Some(meta) => .Some(meta.commitment),
+        .None => .None,
+    }
+}
+
+priv fn parse_ws_method(method: str, params: [codec.JsonValue]) -> ParsedWsMethod fails { WsRpcFailure } {
+    if method == "slotSubscribe" {
+        if params.is_empty() {
+            return ParsedWsMethod.SlotSubscribe { commitment: Commitment.Processed }
+        }
+        if params.len() > 1 {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "slotSubscribe accepts at most 1 optional config object" }
+        }
+        if params[0].is_null() {
+            return ParsedWsMethod.SlotSubscribe { commitment: Commitment.Processed }
+        }
+        if !(params[0] is codec.JsonValue.Object(_)) {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "slotSubscribe optional parameter must be a config object" }
+        }
+        let commitment = parse_slot_subscribe_commitment(params[0])?
+        return ParsedWsMethod.SlotSubscribe { commitment }
+    }
+    if method == "slotUnsubscribe" {
+        return ParsedWsMethod.SlotUnsubscribe(parse_unsub_id(method, params)?)
+    }
+    if method == "rootSubscribe" {
+        if params.len() > 1 {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "rootSubscribe accepts at most 1 optional config object" }
+        }
+        if params.len() == 1 && !params[0].is_null() && !(params[0] is codec.JsonValue.Object(_)) {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "rootSubscribe optional parameter must be a config object" }
+        }
+        return ParsedWsMethod.RootSubscribe
+    }
+    if method == "rootUnsubscribe" {
+        return ParsedWsMethod.RootUnsubscribe(parse_unsub_id(method, params)?)
+    }
+    if method == "voteSubscribe" {
+        if params.len() > 1 {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "voteSubscribe accepts at most 1 optional config object" }
+        }
+        if params.len() == 1 && !params[0].is_null() && !(params[0] is codec.JsonValue.Object(_)) {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "voteSubscribe optional parameter must be a config object" }
+        }
+        return ParsedWsMethod.VoteSubscribe
+    }
+    if method == "voteUnsubscribe" {
+        return ParsedWsMethod.VoteUnsubscribe(parse_unsub_id(method, params)?)
+    }
+    if method == "blockSubscribe" {
+        if params.is_empty() || params.len() > 2 {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "blockSubscribe requires 1 or 2 parameters" }
+        }
+        let mentions: Option<codec.Key> = match params[0] {
+            .Str(s) => {
+                if s == "all" {
+                    .None
+                } else {
+                    fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "blockSubscribe filter must be \"all\" or { \"mentionsAccountOrProgram\": \"<pubkey>\" }" }
+                }
+            },
+            .Object(fields) => {
+                if fields.len() != 1 || fields[0].0 != "mentionsAccountOrProgram" {
+                    fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "blockSubscribe object filter must contain only mentionsAccountOrProgram" }
+                }
+                let .Some(pk_str) = fields[0].1.as_str() else {
+                    fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "mentionsAccountOrProgram must be a base58 string" }
+                }
+                let pk = try { codec.key_from_base58(pk_str)? } catch {
+                    _ => fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "invalid base58 pubkey in mentionsAccountOrProgram" },
+                }
+                .Some(pk)
+            },
+            _ => fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "blockSubscribe filter must be \"all\" or { \"mentionsAccountOrProgram\": \"<pubkey>\" }" },
+        }
+        let commitment = Commitment.Confirmed
+        if parse_optional_config("blockSubscribe", params)? is .Some(cfg) {
+            commitment = parse_commitment_field(cfg)?
+            if cfg.get_field_view("showRewards") is .Some(v) && !v.is_null() && !(v is codec.JsonValue.Bool(_)) {
+                fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "showRewards must be a boolean" }
+            }
+            if cfg.get_field_view("maxSupportedTransactionVersion") is .Some(v) && !v.is_null() && v.as_u64() is .None {
+                fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "maxSupportedTransactionVersion must be an unsigned integer" }
+            }
+            if cfg.get_field_view("transactionDetails") is .Some(v) && !v.is_null() {
+                let .Some(s) = v.as_str() else {
+                    fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "invalid transactionDetails value" }
+                }
+                if s != "full" && s != "accounts" && s != "signatures" && s != "none" {
+                    fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "invalid transactionDetails value" }
+                }
+            }
+            if cfg.get_field_view("encoding") is .Some(v) && !v.is_null() {
+                let .Some(s) = v.as_str() else {
+                    fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "invalid block encoding" }
+                }
+                if s != "json" && s != "jsonParsed" && s != "base58" && s != "base64" && s != "base64+zstd" {
+                    fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "invalid block encoding" }
+                }
+            }
+        }
+        return ParsedWsMethod.BlockSubscribe { mentions, commitment }
+    }
+    if method == "blockUnsubscribe" {
+        return ParsedWsMethod.BlockUnsubscribe(parse_unsub_id(method, params)?)
+    }
+    if method == "signatureSubscribe" {
+        if params.is_empty() || params.len() > 2 {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "signatureSubscribe requires 1 or 2 parameters" }
+        }
+        let .Some(sig_str) = params[0].as_str() else {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "signature must be a base58 string" }
+        }
+        let signature = try { codec.sig_from_base58(sig_str)? } catch {
+            _ => fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "invalid base58 transaction signature" },
+        }
+        let commitment = Commitment.Confirmed
+        if parse_optional_config("signatureSubscribe", params)? is .Some(cfg) {
+            commitment = parse_commitment_field(cfg)?
+            if cfg.get_field_view("enableReceivedNotification") is .Some(v) && !v.is_null() && !(v is codec.JsonValue.Bool(_)) {
+                fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "enableReceivedNotification must be a boolean" }
+            }
+        }
+        return ParsedWsMethod.SignatureSubscribe { signature, commitment }
+    }
+    if method == "signatureUnsubscribe" {
+        return ParsedWsMethod.SignatureUnsubscribe(parse_unsub_id(method, params)?)
+    }
+    if method == "accountSubscribe" {
+        if params.is_empty() || params.len() > 2 {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "accountSubscribe requires 1 or 2 parameters" }
+        }
+        let .Some(pk_str) = params[0].as_str() else {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "account pubkey must be a base58 string" }
+        }
+        let pubkey = try { codec.key_from_base58(pk_str)? } catch {
+            _ => fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "invalid base58 account pubkey" },
+        }
+        let form = AccountForm.from_encoding(AccountEncoding.Base64)
+        let commitment = Commitment.Confirmed
+        if parse_optional_config("accountSubscribe", params)? is .Some(cfg) {
+            form = parse_account_form_field(cfg)?
+            commitment = parse_commitment_field(cfg)?
+        }
+        return ParsedWsMethod.AccountSubscribe { pubkey, form, commitment }
+    }
+    if method == "accountUnsubscribe" {
+        return ParsedWsMethod.AccountUnsubscribe(parse_unsub_id(method, params)?)
+    }
+    if method == "logsSubscribe" {
+        if params.is_empty() || params.len() > 2 {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "logsSubscribe requires 1 or 2 parameters" }
+        }
+        let filter = parse_tx_logs_filter("logsSubscribe", params[0])?
+        let commitment = match parse_optional_config("logsSubscribe", params)? {
+            .Some(cfg) => parse_commitment_field(cfg)?,
+            .None => Commitment.Confirmed,
+        }
+        return ParsedWsMethod.LogsSubscribe { filter, commitment }
+    }
+    if method == "logsUnsubscribe" {
+        return ParsedWsMethod.LogsUnsubscribe(parse_unsub_id(method, params)?)
+    }
+    if method == "programSubscribe" {
+        if params.is_empty() || params.len() > 2 {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "programSubscribe requires 1 or 2 parameters" }
+        }
+        let .Some(prog_str) = params[0].as_str() else {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "programId must be a base58 string" }
+        }
+        let program_id = try { codec.key_from_base58(prog_str)? } catch {
+            _ => fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "invalid base58 programId" },
+        }
+        let form = AccountForm.from_encoding(AccountEncoding.Base64)
+        let commitment = Commitment.Confirmed
+        let data_size: Option<u64> = .None
+        let memcmp: Vec<MemcmpFilter> = []
+        if parse_optional_config("programSubscribe", params)? is .Some(cfg) {
+            commitment = parse_commitment_field(cfg)?
+            form = parse_account_form_field(cfg)?
+            if cfg.get_field_view("filters") is .Some(fv) && !fv.is_null() {
+                let codec.JsonValue.Array(farr) = fv else {
+                    fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "programSubscribe filters must be an array" }
+                }
+                if farr.len() > MAX_PROGRAM_FILTERS {
+                    fail WsRpcFailure {
+                        code: RPC_ERR_INVALID_PARAMS,
+                        message: "programSubscribe supports at most 8 filters",
+                    }
+                }
+                for item in farr {
+                    let codec.JsonValue.Object(fobj) = item else {
+                        fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "each programSubscribe filter must be an object" }
+                    }
+                    if fobj.len() != 1 {
+                        fail WsRpcFailure {
+                            code: RPC_ERR_INVALID_PARAMS,
+                            message: "each filter object must specify exactly one of dataSize or memcmp",
+                        }
+                    }
+                    if fobj[0].0 == "dataSize" {
+                        let .Some(sz) = fobj[0].1.as_u64() else {
+                            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "dataSize must be an unsigned integer" }
+                        }
+                        if data_size is .Some(prev) && prev != sz {
+                            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "conflicting dataSize filters in programSubscribe" }
+                        }
+                        data_size = .Some(sz)
+                    } else if fobj[0].0 == "memcmp" {
+                        memcmp.push(parse_memcmp_ws_filter(fobj[0].1)?)
+                    } else {
+                        fail WsRpcFailure {
+                            code: RPC_ERR_INVALID_PARAMS,
+                            message: "unsupported programSubscribe filter; expected dataSize or memcmp",
+                        }
+                    }
+                }
+            }
+        }
+        return ParsedWsMethod.ProgramSubscribe {
+            program_id,
+            filter: ProgramSubFilter { form, data_size, memcmp: move memcmp },
+            commitment,
+        }
+    }
+    if method == "programUnsubscribe" {
+        return ParsedWsMethod.ProgramUnsubscribe(parse_unsub_id(method, params)?)
+    }
+    if method == "bloodStateSubscribe" {
+        if params.len() > 1 {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "bloodStateSubscribe takes at most 1 optional config object" }
+        }
+        if params.len() == 1 && !params[0].is_null() && !(params[0] is codec.JsonValue.Object(_)) {
+            fail WsRpcFailure { code: RPC_ERR_INVALID_PARAMS, message: "bloodStateSubscribe optional parameter must be a config object" }
+        }
+        return ParsedWsMethod.BloodStateSubscribe
+    }
+    if method == "bloodStateUnsubscribe" {
+        return ParsedWsMethod.BloodStateUnsubscribe(parse_unsub_id(method, params)?)
+    }
+    if method == "bloodSpecSubscribe" {
+        let filter = if params.is_empty() {
+            LogsFilter.All
+        } else if params.len() == 1 {
+            if is_blood_spec_config_obj(params[0]) {
+                LogsFilter.All
+            } else {
+                parse_tx_logs_filter("bloodSpecSubscribe", params[0])?
+            }
+        } else if params.len() == 2 && is_blood_spec_config_obj(params[1]) {
+            parse_tx_logs_filter("bloodSpecSubscribe", params[0])?
+        } else {
+            fail WsRpcFailure {
+                code: RPC_ERR_INVALID_PARAMS,
+                message: "bloodSpecSubscribe takes an optional filter and an optional config object",
+            }
+        }
+        return ParsedWsMethod.BloodSpecSubscribe { filter }
+    }
+    if method == "bloodSpecUnsubscribe" {
+        return ParsedWsMethod.BloodSpecUnsubscribe(parse_unsub_id(method, params)?)
+    }
+    fail WsRpcFailure { code: RPC_ERR_METHOD_NOT_FOUND, message: "Method not found: ${method}" }
+}
+
+// ============================================================================
+// Signature Lookup & Register-Before-Lookup Anti-Race
+// ============================================================================
+
+/// Records a verified signature execution result into the hub's bounded recent-result cache
+/// (used by `signatureSubscribe` register-before-lookup when `HistoryStore` is not attached).
+pub fn SubscriptionHub.record_known_signature(
+    mut hub: SubscriptionHub,
+    sig: codec.Signature,
+    slot: u64,
+    err: Option<str>,
+    confirmed: bool,
+    finalized: bool,
+) {
+    let err_copy: Option<str> = match err {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    let existed = hub.known_sig_results.contains(sig)
+    hub.known_sig_results.insert(sig, KnownSigResult { slot, err: move err_copy, confirmed, finalized })
+    if !existed {
+        hub.known_sig_ring.push_back(sig)
+        while hub.known_sig_ring.len() > KNOWN_SIGS_CAP {
+            if hub.known_sig_ring.pop_front() is .Some(old) {
+                let _ = hub.known_sig_results.remove(old)
+            }
+        }
+    }
+}
+
+priv fn lookup_hub_known_signature(
+    hub: SubscriptionHub,
+    sig: codec.Signature,
+    commitment: Commitment,
+) -> Option<(u64, Option<str>)> {
+    let .Some(rec) = hub.known_sig_results.get_view(sig) else { return .None }
+    let ok = match commitment {
+        .Processed => true,
+        .Confirmed => rec.confirmed || rec.finalized,
+        .Finalized => rec.finalized,
+    }
+    if !ok {
+        return .None
+    }
+    let err_copy: Option<str> = match rec.err {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    .Some((rec.slot, move err_copy))
+}
+
+priv fn lookup_history_known_signature(
+    mut hist: history.HistoryStore,
+    sig: codec.Signature,
+    commitment: Commitment,
+) -> Option<(u64, Option<str>)> needs { std.sys.Fs } {
+    let found = try {
+        hist.get_tx_by_sig(sig, true)?
+    } catch {
+        _ => return .None,
+    }
+    let .Some((slot, tx_rec)) = found else { return .None }
+    let tip = hist.tip_slot()
+    if commitment == Commitment.Finalized && tip.saturating_sub(slot) < FINALIZED_DEPTH_SLOTS {
+        return .None
+    }
+    let blk_opt = try {
+        hist.get_block(slot)?
+    } catch {
+        _ => return .None,
+    }
+    let .Some(blk) = blk_opt else { return .None }
+    match hist.get_tx_result(slot, blk.blockhash, tx_rec.rank) {
+        .Ok => return .Some((slot, .None)),
+        .Err { err_json } => return .Some((slot, .Some(move err_json))),
+        .Unknown => {},
+    }
+    // For Processed commitment only, a verified engine TxEffect also counts.
+    if commitment == Commitment.Processed {
+        let eff_opt = try {
+            hist.get_effects(slot, tx_rec.rank)?
+        } catch {
+            _ => .None,
+        }
+        if eff_opt is .Some(eff) && eff.verified {
+            if eff.err_json is .Some(e) && e == "SpecExecutionFailed" {
+                return .None
+            }
+            return .Some((slot, move eff.err_json))
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// WS JSON-RPC Request Execution (Subscriptions + Batch + Unary RPC)
+// ============================================================================
+
+priv fn execute_parsed_ws_sub(
+    mut hub: SubscriptionHub,
+    client_id: u64,
+    move parsed: ParsedWsMethod,
+    mut immediate_notifs: Vec<str>,
+    prechecked_sig: Option<(u64, Option<str>)>,
+) -> codec.JsonValue fails { WsRpcFailure } {
+    match parsed {
+        .SlotSubscribe { commitment } => {
+            let .Some(sub_id) = hub.subscribe_slot(client_id, commitment) else {
+                fail WsRpcFailure { code: RPC_ERR_SUB_LIMIT, message: "Subscription limit exceeded" }
+            }
+            codec.JsonValue.Uint(sub_id)
+        },
+        .RootSubscribe => {
+            let .Some(sub_id) = hub.subscribe_root(client_id) else {
+                fail WsRpcFailure { code: RPC_ERR_SUB_LIMIT, message: "Subscription limit exceeded" }
+            }
+            codec.JsonValue.Uint(sub_id)
+        },
+        .VoteSubscribe => {
+            let .Some(sub_id) = hub.subscribe_vote(client_id) else {
+                fail WsRpcFailure { code: RPC_ERR_SUB_LIMIT, message: "Subscription limit exceeded" }
+            }
+            codec.JsonValue.Uint(sub_id)
+        },
+        .SlotUnsubscribe(sub_id) => codec.JsonValue.Bool(unsubscribe_with_group(mut hub, client_id, sub_id, .Some(UnsubGroup.Slot))),
+        .RootUnsubscribe(sub_id) => codec.JsonValue.Bool(unsubscribe_with_group(mut hub, client_id, sub_id, .Some(UnsubGroup.Root))),
+        .VoteUnsubscribe(sub_id) => codec.JsonValue.Bool(unsubscribe_with_group(mut hub, client_id, sub_id, .Some(UnsubGroup.Vote))),
+        .BlockUnsubscribe(sub_id) => codec.JsonValue.Bool(unsubscribe_with_group(mut hub, client_id, sub_id, .Some(UnsubGroup.Block))),
+        .SignatureUnsubscribe(sub_id) => codec.JsonValue.Bool(unsubscribe_with_group(mut hub, client_id, sub_id, .Some(UnsubGroup.Signature))),
+        .AccountUnsubscribe(sub_id) => codec.JsonValue.Bool(unsubscribe_with_group(mut hub, client_id, sub_id, .Some(UnsubGroup.Account))),
+        .LogsUnsubscribe(sub_id) => codec.JsonValue.Bool(unsubscribe_with_group(mut hub, client_id, sub_id, .Some(UnsubGroup.Logs))),
+        .ProgramUnsubscribe(sub_id) => codec.JsonValue.Bool(unsubscribe_with_group(mut hub, client_id, sub_id, .Some(UnsubGroup.Program))),
+        .BloodStateUnsubscribe(sub_id) => codec.JsonValue.Bool(unsubscribe_with_group(mut hub, client_id, sub_id, .Some(UnsubGroup.BloodState))),
+        .BloodSpecUnsubscribe(sub_id) => codec.JsonValue.Bool(unsubscribe_with_group(mut hub, client_id, sub_id, .Some(UnsubGroup.BloodSpec))),
+        .BlockSubscribe { mentions, commitment } => {
+            let .Some(sub_id) = hub.subscribe_block(client_id, mentions, commitment) else {
+                fail WsRpcFailure { code: RPC_ERR_SUB_LIMIT, message: "Subscription limit exceeded" }
+            }
+            codec.JsonValue.Uint(sub_id)
+        },
+        .SignatureSubscribe { signature, commitment } => {
+            // Register-BEFORE-lookup anti-race (docs/rpc.md §8 & §12):
+            // Register first so no concurrent publication can slip between lookup and register.
+            let .Some(sub_id) = hub.subscribe_signature(client_id, signature, commitment) else {
+                fail WsRpcFailure { code: RPC_ERR_SUB_LIMIT, message: "Subscription limit exceeded" }
+            }
+            let hit: Option<(u64, Option<str>)> = match prechecked_sig {
+                .Some(res) => .Some((res.0, clone_opt_str(res.1))),
+                .None => lookup_hub_known_signature(hub, signature, commitment),
+            }
+            if hit is .Some((slot, err)) {
+                // Only emit immediate notification if still registered (auto-unsubscribe atomically!).
+                if hub.unsubscribe(client_id, sub_id) {
+                    immediate_notifs.push(build_signature_notification(sub_id, slot, err))
+                }
+            }
+            codec.JsonValue.Uint(sub_id)
+        },
+        .AccountSubscribe { pubkey, form, commitment } => {
+            let .Some(sub_id) = hub.subscribe_account(client_id, pubkey, form, commitment) else {
+                fail WsRpcFailure { code: RPC_ERR_SUB_LIMIT, message: "Subscription limit exceeded" }
+            }
+            codec.JsonValue.Uint(sub_id)
+        },
+        .LogsSubscribe { filter, commitment } => {
+            let .Some(sub_id) = hub.subscribe_logs(client_id, filter, commitment) else {
+                fail WsRpcFailure { code: RPC_ERR_SUB_LIMIT, message: "Subscription limit exceeded" }
+            }
+            codec.JsonValue.Uint(sub_id)
+        },
+        .ProgramSubscribe { program_id, filter, commitment } => {
+            let .Some(sub_id) = hub.subscribe_program(client_id, program_id, move filter, commitment) else {
+                fail WsRpcFailure { code: RPC_ERR_SUB_LIMIT, message: "Subscription limit exceeded" }
+            }
+            codec.JsonValue.Uint(sub_id)
+        },
+        .BloodStateSubscribe => {
+            let .Some(sub_id) = hub.subscribe_blood_state(client_id) else {
+                fail WsRpcFailure { code: RPC_ERR_SUB_LIMIT, message: "Subscription limit exceeded" }
+            }
+            if hub.latest_blood_state is .Some(latest) {
+                immediate_notifs.push(build_notification_json("bloodStateNotification", latest, sub_id))
+            }
+            codec.JsonValue.Uint(sub_id)
+        },
+        .BloodSpecSubscribe { filter } => {
+            let .Some(sub_id) = hub.subscribe_blood_spec(client_id, filter) else {
+                fail WsRpcFailure { code: RPC_ERR_SUB_LIMIT, message: "Subscription limit exceeded" }
+            }
+            codec.JsonValue.Uint(sub_id)
+        },
+    }
+}
+
+priv enum ParsedRpcEnvelope {
+    ErrorReply(str)
+    Subscription { id: codec.JsonValue, parsed: ParsedWsMethod }
+    Unary { id: codec.JsonValue, method: str, params: codec.JsonValue }
+}
+
+priv fn parse_rpc_object(obj: codec.JsonValue) -> ParsedRpcEnvelope {
+    let id = match obj.get_field_view("id") {
+        .None => codec.JsonValue.Null,
+        .Some(v) => {
+            if v.is_null() || v is codec.JsonValue.Int(_) || v is codec.JsonValue.Uint(_)
+                || v is codec.JsonValue.Float(_) || v is codec.JsonValue.Str(_)
+            {
+                clone_json(v)
+            } else {
+                return ParsedRpcEnvelope.ErrorReply(json_rpc_error(
+                    codec.JsonValue.Null,
+                    RPC_ERR_INVALID_REQUEST,
+                    "Invalid Request: id must be a string, number, or null",
+                ))
+            }
+        },
+    }
+
+    let version_ok = match obj.get_field_view("jsonrpc") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s == "2.0",
+            .None => false,
+        },
+        .None => false,
+    }
+    if !version_ok {
+        return ParsedRpcEnvelope.ErrorReply(json_rpc_error(
+            id,
+            RPC_ERR_INVALID_REQUEST,
+            "Invalid Request: jsonrpc must be \"2.0\"",
+        ))
+    }
+
+    let method: str = match obj.get_field_view("method") {
+        .Some(v) => match v.as_str() {
+            .Some(m) => {
+                if m.is_empty() {
+                    return ParsedRpcEnvelope.ErrorReply(json_rpc_error(
+                        id,
+                        RPC_ERR_INVALID_REQUEST,
+                        "Invalid Request: method must be a non-empty string",
+                    ))
+                }
+                m
+            },
+            .None => return ParsedRpcEnvelope.ErrorReply(json_rpc_error(
+                id,
+                RPC_ERR_INVALID_REQUEST,
+                "Invalid Request: method must be a non-empty string",
+            )),
+        },
+        .None => return ParsedRpcEnvelope.ErrorReply(json_rpc_error(
+            id,
+            RPC_ERR_INVALID_REQUEST,
+            "Invalid Request: method must be a non-empty string",
+        )),
+    }
+
+    if !is_ws_subscription_method(method) {
+        let params = match obj.get_field_view("params") {
+            .None => codec.JsonValue.Array([]),
+            .Some(v) => {
+                if v.is_null() {
+                    codec.JsonValue.Array([])
+                } else if v is codec.JsonValue.Array(_) || v is codec.JsonValue.Object(_) {
+                    clone_json(v)
+                } else {
+                    return ParsedRpcEnvelope.ErrorReply(json_rpc_error(
+                        id,
+                        RPC_ERR_INVALID_PARAMS,
+                        "Invalid params: expected array or object",
+                    ))
+                }
+            },
+        }
+        return ParsedRpcEnvelope.Unary { id: move id, method: move method, params: move params }
+    }
+
+    let params_arr: Vec<codec.JsonValue> = match obj.get_field_view("params") {
+        .None => [],
+        .Some(v) => {
+            if v.is_null() {
+                []
+            } else {
+                match v {
+                    .Array(items) => {
+                        let out: Vec<codec.JsonValue> = Vec.with_capacity(items.len())
+                        for it in items {
+                            out.push(clone_json(it))
+                        }
+                        out
+                    },
+                    _ => return ParsedRpcEnvelope.ErrorReply(json_rpc_error(
+                        id,
+                        RPC_ERR_INVALID_PARAMS,
+                        "Invalid params: expected array",
+                    )),
+                }
+            }
+        },
+    }
+
+    let parsed = try {
+        parse_ws_method(method, params_arr.view_of())?
+    } catch {
+        e => return ParsedRpcEnvelope.ErrorReply(json_rpc_error(id, e.code, e.message)),
+    }
+    ParsedRpcEnvelope.Subscription { id: move id, parsed: move parsed }
+}
+
+priv fn extract_priority_fee_account(params: codec.JsonValue) -> Option<codec.Key> {
+    let cfg_opt: Option<view codec.JsonValue> = match params {
+        .Object(_) => .Some(params),
+        .Array(_) => match params.at_view(0) {
+            .Some(first) => if first is codec.JsonValue.Object(_) { .Some(first) } else { .None },
+            .None => .None,
+        },
+        _ => .None,
+    }
+    let .Some(cfg) = cfg_opt else { return .None }
+    let .Some(ak) = cfg.get_field_view("accountKeys") else { return .None }
+    let .Some(first) = ak.at_view(0) else { return .None }
+    let .Some(s) = first.as_str() else { return .None }
+    match try codec.key_from_base58(s) {
+        .Ok(k) => .Some(k),
+        .Err(_) => .None,
+    }
+}
+
+priv fn try_hub_priority_fee_estimate(hub: SubscriptionHub, id: codec.JsonValue, params: codec.JsonValue) -> Option<str> {
+    let acct = extract_priority_fee_account(params)
+    let snap: Option<FeeOracleSnapshot> = match hub.fee_oracle.snapshot(acct) {
+        .Some(s) => .Some(move s),
+        .None => hub.fee_oracle.snapshot(.None),
+    }
+    let .Some(s) = snap else { return .None }
+    let res = codec.JsonValue.Object([
+        ("slot", codec.JsonValue.Uint(s.slot)),
+        ("priorityFeeEstimate", codec.JsonValue.Uint(s.p50)),
+        ("priorityFeeLevels", codec.JsonValue.Object([
+            ("min", codec.JsonValue.Uint(0)),
+            ("low", codec.JsonValue.Uint(s.p25)),
+            ("medium", codec.JsonValue.Uint(s.p50)),
+            ("high", codec.JsonValue.Uint(s.p75)),
+            ("veryHigh", codec.JsonValue.Uint(s.p90)),
+            ("unsafeMax", codec.JsonValue.Uint(s.p99)),
+        ])),
+        ("source", codec.JsonValue.Str("blood-state")),
+    ])
+    .Some(json_rpc_result(id, move res))
+}
+
+priv fn dispatch_builtin_unary(hub: SubscriptionHub, id: codec.JsonValue, method: str, params: codec.JsonValue) -> str {
+    if method == "getHealth" {
+        return json_rpc_result(id, codec.JsonValue.Str("ok"))
+    }
+    if method == "getPriorityFeeEstimate" {
+        if try_hub_priority_fee_estimate(hub, id, params) is .Some(reply) {
+            return move reply
+        }
+        return json_rpc_error(id, -32004, "no fee samples yet")
+    }
+    json_rpc_error(id, RPC_ERR_METHOD_NOT_FOUND, "Method not found: ${method}")
+}
+
+/// Core text frame handler without external `WsRpcContext` (preserves `lib.blood` signature).
+pub fn handle_ws_text_core(
+    mut hub: SubscriptionHub,
+    client_id: u64,
+    text: str,
+) -> Vec<str> fails { StreamError } {
+    if text.len() > MAX_WS_FRAME_BYTES {
+        return [json_rpc_error(
+            codec.JsonValue.Null,
+            RPC_ERR_INVALID_REQUEST,
+            "frame exceeds maximum size of 65536 bytes",
+        )]
+    }
+    if hub.is_client_cutoff(client_id) {
+        fail StreamError.SlowReaderCutoff
+    }
+    let raw: [u8] = text
+    let parsed = try {
+        codec.json_parse(raw)?
+    } catch {
+        _ => return [json_rpc_error(codec.JsonValue.Null, RPC_ERR_PARSE, "Parse error")],
+    }
+
+    match parsed {
+        .Object(_) => {
+            let immediate_notifs: Vec<str> = []
+            let reply = match parse_rpc_object(parsed) {
+                .ErrorReply(e) => move e,
+                .Subscription { id, parsed: sub_m } => {
+                    let res = try execute_parsed_ws_sub(mut hub, client_id, move sub_m, mut immediate_notifs, .None)
+                    match res {
+                        .Ok(v) => json_rpc_result(id, move v),
+                        .Err(e) => json_rpc_error(id, e.code, e.message),
+                    }
+                },
+                .Unary { id, method, params } => {
+                    if !hub.begin_unary_rpc(client_id, text.len()) {
+                        json_rpc_error(id, RPC_ERR_SUB_LIMIT, WAITS_MSG)
+                    } else {
+                        let out = dispatch_builtin_unary(hub, id, method, params)
+                        if hub.client_id_to_slot.get_cloned(client_id) is .Some(slot_idx) {
+                            hub.clients[slot_idx].outbox.release_rpc_slot()
+                        }
+                        move out
+                    }
+                },
+            }
+            // Reply ALWAYS comes first, followed by any immediate notifications!
+            let frames: Vec<str> = Vec.with_capacity(1 + immediate_notifs.len())
+            frames.push(move reply)
+            for n in immediate_notifs {
+                frames.push(n.clone())
+            }
+            frames
+        },
+        .Array(items) => {
+            if items.is_empty() {
+                return [json_rpc_error(
+                    codec.JsonValue.Null,
+                    RPC_ERR_INVALID_REQUEST,
+                    "Invalid Request: empty batch",
+                )]
+            }
+            if items.len() > MAX_WS_BATCH_SIZE {
+                return [json_rpc_error(
+                    codec.JsonValue.Null,
+                    RPC_ERR_INVALID_REQUEST,
+                    "Invalid Request: batch size exceeds maximum of 16",
+                )]
+            }
+            let replies: Vec<str> = Vec.with_capacity(items.len())
+            let immediate_notifs: Vec<str> = []
+            for item in items {
+                if item is codec.JsonValue.Object(_) {
+                    let rep = match parse_rpc_object(item) {
+                        .ErrorReply(e) => move e,
+                        .Subscription { id, parsed: sub_m } => {
+                            let res = try execute_parsed_ws_sub(mut hub, client_id, move sub_m, mut immediate_notifs, .None)
+                            match res {
+                                .Ok(v) => json_rpc_result(id, move v),
+                                .Err(e) => json_rpc_error(id, e.code, e.message),
+                            }
+                        },
+                        .Unary { id, method, params } => {
+                            if !hub.begin_unary_rpc(client_id, text.len()) {
+                                json_rpc_error(id, RPC_ERR_SUB_LIMIT, WAITS_MSG)
+                            } else {
+                                let out = dispatch_builtin_unary(hub, id, method, params)
+                                if hub.client_id_to_slot.get_cloned(client_id) is .Some(slot_idx) {
+                                    hub.clients[slot_idx].outbox.release_rpc_slot()
+                                }
+                                move out
+                            }
+                        },
+                    }
+                    replies.push(move rep)
+                } else {
+                    replies.push(json_rpc_error(
+                        codec.JsonValue.Null,
+                        RPC_ERR_INVALID_REQUEST,
+                        "Invalid Request: batch element must be an object",
+                    ))
+                }
+            }
+            let frames: Vec<str> = Vec.with_capacity(1 + immediate_notifs.len())
+            frames.push(assemble_json_array_strings(replies.view_of()))
+            for n in immediate_notifs {
+                frames.push(n.clone())
+            }
+            frames
+        },
+        _ => [json_rpc_error(
+            codec.JsonValue.Null,
+            RPC_ERR_INVALID_REQUEST,
+            "Invalid Request: expected JSON object or array",
+        )],
+    }
+}
+
+/// Full-context WebSocket text frame handler wiring ALL unary JSON-RPC calls directly to
+/// `rpc_accounts.dispatch_accounts_method` and `rpc_chain.dispatch_chain_method`, and
+/// checking `ctx.hist` during `signatureSubscribe` register-before-lookup!
+pub fn SubscriptionHub.handle_ws_text_with_rpc(
+    mut hub: SubscriptionHub,
+    client_id: u64,
+    text: str,
+    mut ctx: WsRpcContext,
+) -> Vec<str> needs { std.sys.Fs } fails { StreamError } {
+    if text.len() > MAX_WS_FRAME_BYTES {
+        return [json_rpc_error(
+            codec.JsonValue.Null,
+            RPC_ERR_INVALID_REQUEST,
+            "frame exceeds maximum size of 65536 bytes",
+        )]
+    }
+    if hub.is_client_cutoff(client_id) {
+        fail StreamError.SlowReaderCutoff
+    }
+    let raw: [u8] = text
+    let parsed = try {
+        codec.json_parse(raw)?
+    } catch {
+        _ => return [json_rpc_error(codec.JsonValue.Null, RPC_ERR_PARSE, "Parse error")],
+    }
+
+    match parsed {
+        .Object(_) => {
+            let immediate_notifs: Vec<str> = []
+            let reply = dispatch_one_ws_obj_with_rpc(mut hub, client_id, parsed, text.len(), mut ctx, mut immediate_notifs)
+            let frames: Vec<str> = Vec.with_capacity(1 + immediate_notifs.len())
+            frames.push(move reply)
+            for n in immediate_notifs {
+                frames.push(n.clone())
+            }
+            frames
+        },
+        .Array(items) => {
+            if items.is_empty() {
+                return [json_rpc_error(
+                    codec.JsonValue.Null,
+                    RPC_ERR_INVALID_REQUEST,
+                    "Invalid Request: empty batch",
+                )]
+            }
+            if items.len() > MAX_WS_BATCH_SIZE {
+                return [json_rpc_error(
+                    codec.JsonValue.Null,
+                    RPC_ERR_INVALID_REQUEST,
+                    "Invalid Request: batch size exceeds maximum of 16",
+                )]
+            }
+            let replies: Vec<str> = Vec.with_capacity(items.len())
+            let immediate_notifs: Vec<str> = []
+            for item in items {
+                if item is codec.JsonValue.Object(_) {
+                    let rep = dispatch_one_ws_obj_with_rpc(mut hub, client_id, item, text.len(), mut ctx, mut immediate_notifs)
+                    replies.push(move rep)
+                } else {
+                    replies.push(json_rpc_error(
+                        codec.JsonValue.Null,
+                        RPC_ERR_INVALID_REQUEST,
+                        "Invalid Request: batch element must be an object",
+                    ))
+                }
+            }
+            let frames: Vec<str> = Vec.with_capacity(1 + immediate_notifs.len())
+            frames.push(assemble_json_array_strings(replies.view_of()))
+            for n in immediate_notifs {
+                frames.push(n.clone())
+            }
+            frames
+        },
+        _ => [json_rpc_error(
+            codec.JsonValue.Null,
+            RPC_ERR_INVALID_REQUEST,
+            "Invalid Request: expected JSON object or array",
+        )],
+    }
+}
+
+priv fn dispatch_one_ws_obj_with_rpc(
+    mut hub: SubscriptionHub,
+    client_id: u64,
+    obj: codec.JsonValue,
+    frame_bytes: u64,
+    mut ctx: WsRpcContext,
+    mut immediate_notifs: Vec<str>,
+) -> str needs { std.sys.Fs } {
+    match parse_rpc_object(obj) {
+        .ErrorReply(e) => move e,
+        .Subscription { id, parsed: sub_m } => {
+            // For signatureSubscribe: register FIRST, then check HistoryStore + hub cache!
+            match sub_m {
+                .SignatureSubscribe { signature, commitment } => {
+                    let .Some(sub_id) = hub.subscribe_signature(client_id, signature, commitment) else {
+                        return json_rpc_error(id, RPC_ERR_SUB_LIMIT, "Subscription limit exceeded")
+                    }
+                    let hit: Option<(u64, Option<str>)> = match lookup_history_known_signature(mut ctx.hist, signature, commitment) {
+                        .Some(r) => .Some(move r),
+                        .None => lookup_hub_known_signature(hub, signature, commitment),
+                    }
+                    if hit is .Some((slot, err)) {
+                        if hub.unsubscribe(client_id, sub_id) {
+                            immediate_notifs.push(build_signature_notification(sub_id, slot, err))
+                        }
+                    }
+                    json_rpc_result(id, codec.JsonValue.Uint(sub_id))
+                },
+                other => {
+                    let res = try execute_parsed_ws_sub(mut hub, client_id, move other, mut immediate_notifs, .None)
+                    match res {
+                        .Ok(v) => json_rpc_result(id, move v),
+                        .Err(e) => json_rpc_error(id, e.code, e.message),
+                    }
+                },
+            }
+        },
+        .Unary { id, method, params } => {
+            if !hub.begin_unary_rpc(client_id, frame_bytes) {
+                return json_rpc_error(id, RPC_ERR_SUB_LIMIT, WAITS_MSG)
+            }
+            let out = dispatch_unary_rpc_via_packages(hub, id, method, params, mut ctx)
+            if hub.client_id_to_slot.get_cloned(client_id) is .Some(slot_idx) {
+                hub.clients[slot_idx].outbox.release_rpc_slot()
+            }
+            move out
+        },
+    }
+}
+
+/// Dispatches a unary JSON-RPC method over WebSocket directly to `rpc_accounts` or `rpc_chain`,
+/// preserving `blood` sidecar notes alongside `result` per `docs/rpc.md` Section 11.
+pub fn dispatch_unary_rpc_via_packages(
+    hub: SubscriptionHub,
+    id: codec.JsonValue,
+    method: str,
+    params: codec.JsonValue,
+    mut ctx: WsRpcContext,
+) -> str needs { std.sys.Fs } {
+    if method == "getPriorityFeeEstimate" {
+        if try_hub_priority_fee_estimate(hub, id, params) is .Some(reply) {
+            return move reply
+        }
+    }
+    if is_accounts_rpc_method(method) {
+        let res = try rpc_accounts.dispatch_accounts_method_ex(
+            method,
+            params,
+            ctx.store,
+            ctx.idx,
+            ctx.exact,
+            ctx.bank_state,
+        )
+        return match res {
+            .Ok(resp) => json_rpc_result_with_blood(id, move resp.result, resp.blood_note),
+            .Err(err) => json_rpc_error_with_data(id, err.code, err.message, err.data),
+        }
+    }
+    let res = try rpc_chain.dispatch_chain_method_with_note(
+        method,
+        params,
+        ctx.store,
+        mut ctx.hist,
+        ctx.exact,
+        ctx.bank_state,
+        ctx.sched,
+    )
+    match res {
+        .Ok(outcome) => json_rpc_result_with_blood(id, move outcome.result, outcome.blood),
+        .Err(err) => json_rpc_error_with_data(id, err.code, err.message, err.data),
+    }
+}
+
+// ============================================================================
+// Account Encoding (`base64`, `base64+zstd`, `jsonParsed`, `dataSlice`)
+// ============================================================================
+
+priv fn slice_account_bytes(data: [u8], ds: Option<DataSlice>) -> Vec<u8> {
+    match ds {
+        .None => data.to_vec(),
+        .Some(s) => {
+            let start = std.num.min(s.offset, data.len())
+            let end = std.num.min(start.saturating_add(s.length), data.len())
+            data[start..end].to_vec()
+        },
+    }
+}
+
+priv fn format_account_value_json(
+    acct: LiveAccountChange,
+    form: AccountForm,
+    units_map: Map<codec.Key, rpc_accounts.TokenUnits>,
+) -> codec.JsonValue {
+    let raw_data = acct.data.view_of()
+    let data_val: codec.JsonValue = match form.encoding {
+        .Base64 => {
+            let sliced = slice_account_bytes(raw_data, form.slice)
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.base64_encode(sliced.view_of())),
+                codec.JsonValue.Str("base64"),
+            ])
+        },
+        .Base64Zstd => {
+            let sliced = slice_account_bytes(raw_data, form.slice)
+            let comp = try pack.zstd_compress(sliced.view_of(), 3)
+            match comp {
+                .Ok(zbytes) => codec.JsonValue.Array([
+                    codec.JsonValue.Str(codec.base64_encode(zbytes.view_of())),
+                    codec.JsonValue.Str("base64+zstd"),
+                ]),
+                .Err(_) => codec.JsonValue.Array([
+                    codec.JsonValue.Str(codec.base64_encode(sliced.view_of())),
+                    codec.JsonValue.Str("base64"),
+                ]),
+            }
+        },
+        .JsonParsed => {
+            let parsed_opt: Option<codec.JsonValue> = if acct.lamports > 0 {
+                rpc_accounts.parse_account_json_parsed_with_key(
+                    acct.pubkey,
+                    acct.owner,
+                    raw_data,
+                    acct.slot,
+                    units_map,
+                )
+            } else {
+                .None
+            }
+            match parsed_opt {
+                .Some(parsed) => move parsed,
+                .None => {
+                    let sliced = slice_account_bytes(raw_data, form.slice)
+                    codec.JsonValue.Array([
+                        codec.JsonValue.Str(codec.base64_encode(sliced.view_of())),
+                        codec.JsonValue.Str("base64"),
+                    ])
+                },
+            }
+        },
+    }
+
+    codec.JsonValue.Object([
+        ("lamports", codec.JsonValue.Uint(acct.lamports)),
+        ("owner", codec.JsonValue.Str(codec.key_to_base58(acct.owner))),
+        ("executable", codec.JsonValue.Bool(acct.executable)),
+        ("rentEpoch", codec.JsonValue.Uint(acct.rent_epoch)),
+        ("space", codec.JsonValue.Uint(raw_data.len())),
+        ("data", move data_val),
+    ])
+}
+
+// ============================================================================
+// Account & Program Publishing (Monotonic Slot + Dedup + Layer-Confirm Rules)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum PushedFrom {
+    EarlyBlock
+    Engine
+    SureEngine
+    Layer
+    /// A checked value of the engine whose block has become final (`finalized` only).
+    Rooted
+}
+
+priv fn account_value_hash(acct: LiveAccountChange) -> [u8; 32] {
+    let h = hash.Blake3.new()
+    let hdr = std.bytes.Bytes.with_capacity(57)
+    hdr.push_u64_le(acct.lamports)
+    hdr.push_bytes(acct.owner.bytes[0..32])
+    hdr.push_byte(if acct.executable { 1u8 } else { 0u8 })
+    hdr.push_u64_le(acct.rent_epoch)
+    hdr.push_u64_le(acct.data.len())
+    h.update(hdr.view_of())
+    h.update(acct.data.view_of())
+    h.finalize()
+}
+
+priv fn matches_ws_program_filter(data: [u8], filter: ProgramSubFilter) -> bool {
+    if filter.data_size is .Some(sz) {
+        if data.len() != sz {
+            return false
+        }
+    }
+    for m in filter.memcmp {
+        if m.offset > data.len() || data.len() - m.offset < m.bytes.len() {
+            return false
+        }
+        for i in 0..m.bytes.len() {
+            if data[m.offset + i] != m.bytes[i] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn check_account_reach_and_dedup(
+    mut hub: SubscriptionHub,
+    acct: LiveAccountChange,
+    from: PushedFrom,
+    prev_layer_slot: u64,
+) -> (bool, bool, bool) {
+    let ahead = hub.told_ahead.get_cloned(acct.pubkey) ?? AccountAhead { checked: 0, sure: 0, early: 0 }
+    let min_checked = std.num.max(ahead.checked, prev_layer_slot)
+    let is_new = acct.slot >= min_checked
+    let is_newest = is_new && acct.slot >= ahead.sure
+
+    let is_rooted = from == PushedFrom.Rooted
+    let reach_proc = !is_rooted && is_newest && acct.slot >= ahead.early
+    let reach_conf = !is_rooted && is_newest && from != PushedFrom.EarlyBlock
+    // Finalized accounts NEVER receive EarlyBlock, unchecked SureEngine, or unfinalized head Engine values.
+    let finalized_eligible = match from {
+        .EarlyBlock => false,
+        .SureEngine => false,
+        // A value above the root waits for it (`keep_values_for_root`).
+        .Engine => hub.last_root_slot > 0 && acct.slot <= hub.last_root_slot,
+        .Rooted => true,
+        .Layer => hub.highest_live_block_slot == 0
+            || acct.slot <= hub.highest_live_block_slot.saturating_sub(FINALIZED_DEPTH_SLOTS),
+    }
+    let reach_fin = acct.slot >= prev_layer_slot && finalized_eligible
+
+    if !reach_proc && !reach_conf && !reach_fin {
+        return (false, false, false)
+    }
+
+    let val_hash = account_value_hash(acct)
+    let prev = hub.last_pushed_accounts.get_cloned(acct.pubkey) ?? LastPushed {
+        has_processed: false,
+        processed_slot: 0,
+        processed_hash: [0u8; 32],
+        processed_from_layer: false,
+        has_confirmed: false,
+        confirmed_slot: 0,
+        confirmed_hash: [0u8; 32],
+        confirmed_from_layer: false,
+        has_finalized: false,
+        finalized_slot: 0,
+        finalized_hash: [0u8; 32],
+    }
+
+    let send_proc = false
+    if reach_proc {
+        if !prev.has_processed {
+            send_proc = true
+        } else if acct.slot < prev.processed_slot {
+            send_proc = false
+        } else if from == PushedFrom.Layer && !prev.processed_from_layer {
+            // Confirming an ahead engine/early value at an exact layer X emits once!
+            send_proc = true
+        } else if val_hash != prev.processed_hash {
+            send_proc = true
+        }
+    }
+
+    let send_conf = false
+    if reach_conf {
+        if !prev.has_confirmed {
+            send_conf = true
+        } else if acct.slot < prev.confirmed_slot {
+            send_conf = false
+        } else if from == PushedFrom.Layer && !prev.confirmed_from_layer {
+            // Confirming an ahead engine value at an exact layer X emits once!
+            send_conf = true
+        } else if val_hash != prev.confirmed_hash {
+            send_conf = true
+        }
+    }
+
+    let send_fin = false
+    if reach_fin {
+        if !prev.has_finalized {
+            send_fin = true
+        } else if acct.slot < prev.finalized_slot {
+            send_fin = false
+        } else if val_hash != prev.finalized_hash {
+            send_fin = true
+        }
+    }
+
+    if is_new && from != PushedFrom.Layer && !is_rooted {
+        if hub.told_ahead.len() >= TOLD_AHEAD_MAX {
+            hub.told_ahead.clear()
+        }
+        let next_ahead = ahead
+        if from == PushedFrom.EarlyBlock {
+            next_ahead.early = std.num.max(next_ahead.early, acct.slot)
+        } else if from == PushedFrom.SureEngine {
+            next_ahead.sure = std.num.max(next_ahead.sure, acct.slot)
+        } else {
+            next_ahead.checked = std.num.max(next_ahead.checked, acct.slot)
+        }
+        hub.told_ahead.insert(acct.pubkey, next_ahead)
+    }
+
+    if send_proc {
+        prev.has_processed = true
+        prev.processed_slot = acct.slot
+        prev.processed_hash = val_hash
+        prev.processed_from_layer = from == PushedFrom.Layer
+    }
+    if send_conf {
+        prev.has_confirmed = true
+        prev.confirmed_slot = acct.slot
+        prev.confirmed_hash = val_hash
+        prev.confirmed_from_layer = from == PushedFrom.Layer
+    }
+    if send_fin {
+        prev.has_finalized = true
+        prev.finalized_slot = acct.slot
+        prev.finalized_hash = val_hash
+    }
+    if send_proc || send_conf || send_fin {
+        if hub.last_pushed_accounts.len() >= TOLD_AHEAD_MAX {
+            hub.last_pushed_accounts.clear()
+        }
+        hub.last_pushed_accounts.insert(acct.pubkey, prev)
+    }
+
+    (send_proc, send_conf, send_fin)
+}
+
+priv fn push_accounts_internal(
+    mut hub: SubscriptionHub,
+    changes: [LiveAccountChange],
+    from: PushedFrom,
+    units_map: Map<codec.Key, rpc_accounts.TokenUnits>,
+) {
+    if changes.is_empty() {
+        return
+    }
+    let prev_layer_slot = hub.told_layer_slot
+    let newest: u64 = 0
+    for c in changes {
+        if c.slot > newest { newest = c.slot }
+    }
+
+    let deliveries: Vec<(u64, str)> = []
+    let for_root: Vec<LiveAccountChange> = []
+    for acct in changes {
+        let watched_acct = hub.account_idx.contains(acct.pubkey)
+        let watched_prog = acct.lamports > 0 && hub.program_idx.contains(acct.owner)
+        if !watched_acct && !watched_prog {
+            continue
+        }
+        if from == PushedFrom.Engine && acct.slot > hub.last_root_slot && is_watched_at_finalized(hub, acct) {
+            for_root.push(clone_live_account(acct))
+        }
+        let (send_proc, send_conf, send_fin) = check_account_reach_and_dedup(mut hub, acct, from, prev_layer_slot)
+        if !send_proc && !send_conf && !send_fin {
+            continue
+        }
+
+        if hub.account_idx.get_cloned(acct.pubkey) is .Some(bidx) {
+            for sub in hub.account_buckets[bidx] {
+                let allowed = match sub.commitment {
+                    .Processed => send_proc,
+                    .Confirmed => send_conf,
+                    .Finalized => send_fin,
+                }
+                if !allowed { continue }
+                let val_json = format_account_value_json(acct, sub.form, units_map)
+                let res_obj = codec.JsonValue.Object([
+                    ("context", codec.JsonValue.Object([("slot", codec.JsonValue.Uint(acct.slot))])),
+                    ("value", move val_json),
+                ])
+                deliveries.push((
+                    sub.client_id,
+                    build_notification_json("accountNotification", codec.json_to_str(res_obj), sub.sub_id),
+                ))
+            }
+        }
+
+        // Closed accounts (lamports == 0) belong to no program.
+        if acct.lamports > 0 {
+            if hub.program_idx.get_cloned(acct.owner) is .Some(bidx) {
+                let pk_b58 = codec.key_to_base58(acct.pubkey)
+                for sub in hub.program_buckets[bidx] {
+                    let allowed = match sub.commitment {
+                        .Processed => send_proc,
+                        .Confirmed => send_conf,
+                        .Finalized => send_fin,
+                    }
+                    if !allowed { continue }
+                    if !matches_ws_program_filter(acct.data.view_of(), sub.filter) {
+                        continue
+                    }
+                    let val_json = format_account_value_json(acct, sub.filter.form, units_map)
+                    let res_obj = codec.JsonValue.Object([
+                        ("context", codec.JsonValue.Object([("slot", codec.JsonValue.Uint(acct.slot))])),
+                        ("value", codec.JsonValue.Object([
+                            ("pubkey", codec.JsonValue.Str(pk_b58.clone())),
+                            ("account", move val_json),
+                        ])),
+                    ])
+                    deliveries.push((
+                        sub.client_id,
+                        build_notification_json("programNotification", codec.json_to_str(res_obj), sub.sub_id),
+                    ))
+                }
+            }
+        }
+    }
+
+    match from {
+        .EarlyBlock | .SureEngine | .Rooted => {},
+        .Engine => hub.told_engine_slot = std.num.max(hub.told_engine_slot, newest),
+        .Layer => hub.told_layer_slot = std.num.max(hub.told_layer_slot, newest),
+    }
+
+    for pair in deliveries {
+        let _ = deliver_to_client(mut hub, pair.0, pair.1)
+    }
+    if !for_root.is_empty() {
+        keep_values_for_root(mut hub, move for_root, units_map)
+    }
+}
+
+/// Pushes verified bank-hash engine account changes (ahead of snapshot layers).
+pub fn SubscriptionHub.publish_accounts(mut hub: SubscriptionHub, changes: [LiveAccountChange]) {
+    let empty_units: Map<codec.Key, rpc_accounts.TokenUnits> = Map.new()
+    push_accounts_internal(mut hub, changes, PushedFrom.Engine, empty_units)
+}
+
+/// Pushes verified bank-hash engine account changes with mint units lookup from `AccountStore`
+/// (including Token-2022 `interestBearingConfig` & `scaledUiAmountConfig` via `rpc_accounts`).
+pub fn SubscriptionHub.publish_accounts_with_store(
+    mut hub: SubscriptionHub,
+    store: accounts.AccountStore,
+    changes: [LiveAccountChange],
+) needs { std.sys.Fs } {
+    let units_map = resolve_token_units_for_changes(store, changes)
+    push_accounts_internal(mut hub, changes, PushedFrom.Engine, units_map)
+}
+
+/// Pushes exact layer changes at slot `layer_slot` (also re-confirming any accounts previously
+/// pushed ahead by the engine, and pruning `told_ahead` entries <= `layer_slot`).
+pub fn SubscriptionHub.publish_layer_changes(
+    mut hub: SubscriptionHub,
+    layer_slot: u64,
+    changes: [LiveAccountChange],
+) {
+    let empty_units: Map<codec.Key, rpc_accounts.TokenUnits> = Map.new()
+    push_accounts_internal(mut hub, changes, PushedFrom.Layer, empty_units)
+    prune_told_ahead(mut hub, layer_slot, .None)
+}
+
+/// Pushes exact layer changes by reading changed & ahead-pushed keys directly from `store` at `X`,
+/// skipping any accounts currently in doubt in `exact` (per `push_tests.rs`).
+pub fn SubscriptionHub.publish_layer(
+    mut hub: SubscriptionHub,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+    changed_keys: [codec.Key],
+) needs { std.sys.Fs } {
+    let layer_slot = store.exact_slot
+    if layer_slot == 0 {
+        return
+    }
+    let watched = hub.watched()
+    if watched.accounts.is_empty() && watched.programs.is_empty() {
+        hub.told_ahead.clear()
+        return
+    }
+    let key_set: Map<codec.Key, bool> = Map.new()
+    for k in hub.told_ahead.keys_view() {
+        key_set.insert(k, true)
+    }
+    for k in changed_keys {
+        if !watched.programs.is_empty() || watched.accounts.contains(k) {
+            key_set.insert(k, true)
+        }
+    }
+    let changes: Vec<LiveAccountChange> = []
+    for k in key_set.keys_view() {
+        if exact.is_in_doubt(k) {
+            continue
+        }
+        let acc_opt = try {
+            store.get(k)?
+        } catch {
+            _ => continue,
+        }
+        let ch = LiveAccountChange.at(k, layer_slot, acc_opt)
+        if watched.accounts.contains(ch.pubkey) || (ch.lamports > 0 && watched.programs.contains(ch.owner)) {
+            changes.push(move ch)
+        }
+    }
+    let units_map = resolve_token_units_for_changes(store, changes.view_of())
+    push_accounts_internal(mut hub, changes.view_of(), PushedFrom.Layer, units_map)
+    prune_told_ahead(mut hub, layer_slot, .Some(exact))
+}
+
+priv fn prune_told_ahead(mut hub: SubscriptionHub, layer_slot: u64, exact_opt: Option<view tap.ExactState>) {
+    hub.told_layer_slot = std.num.max(hub.told_layer_slot, layer_slot)
+    let kept: Map<codec.Key, AccountAhead> = Map.new()
+    for k in hub.told_ahead.keys_view() {
+        if hub.told_ahead.get_cloned(k) is .Some(a) {
+            let still_in_doubt = match exact_opt {
+                .Some(ex) => ex.is_in_doubt(k),
+                .None => false,
+            }
+            if still_in_doubt || std.num.max(a.checked, std.num.max(a.sure, a.early)) > hub.told_layer_slot {
+                kept.insert(k, a)
+            }
+        }
+    }
+    hub.told_ahead = move kept
+}
+
+priv fn resolve_token_units_for_changes(
+    store: accounts.AccountStore,
+    changes: [LiveAccountChange],
+) -> Map<codec.Key, rpc_accounts.TokenUnits> needs { std.sys.Fs } {
+    let mints: Vec<codec.Key> = []
+    let seen: Map<codec.Key, bool> = Map.new()
+    for ch in changes {
+        if ch.lamports == 0 { continue }
+        if codec.parse_token_account_meta(ch.owner, ch.data.view_of()) is .Some(meta) {
+            if !seen.contains(meta.mint) {
+                seen.insert(meta.mint, true)
+                mints.push(meta.mint)
+            }
+        }
+    }
+    if mints.is_empty() {
+        return Map.new()
+    }
+    match try rpc_accounts.resolve_units_for_list(store, mints.view_of()) {
+        .Ok(u) => move u,
+        .Err(_) => Map.new(),
+    }
+}
+
+// ============================================================================
+// ALT Key Resolution Helper for `logsSubscribe` & `blockSubscribe`
+// ============================================================================
+
+/// Resolves ALL keys mentioned by a parsed transaction: static message keys + ALT account keys +
+/// all resolved writable and readonly addresses from Address Lookup Tables (checking live
+/// `AccountStore` first, then `HistoryStore.get_closed_alt` for closed ALTs).
+/// Borrows `store` and `hist` by `view` (zero moves).
+pub fn resolve_tx_mentions(
+    tx: codec.ParsedTx,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+) -> Vec<codec.Key> needs { std.sys.Fs } {
+    resolve_tx_mentions_impl(tx, true, store, true, hist)
+}
+
+/// Resolves static + live-ALT keys mentioned by `tx` using `store` (zero `HistoryStore` alloc).
+pub fn resolve_tx_mentions_with_store(
+    tx: codec.ParsedTx,
+    store: accounts.AccountStore,
+) -> Vec<codec.Key> needs { std.sys.Fs } {
+    let seen: Map<codec.Key, bool> = Map.new()
+    let out: Vec<codec.Key> = []
+    for k in tx.account_keys {
+        if !seen.contains(k) {
+            seen.insert(k, true)
+            out.push(k)
+        }
+    }
+    for lookup in tx.address_table_lookups {
+        if !seen.contains(lookup.account_key) {
+            seen.insert(lookup.account_key, true)
+            out.push(lookup.account_key)
+        }
+        let table_keys = resolve_alt_entries_from_store(lookup.account_key, store)
+        if table_keys.is_empty() {
+            continue
+        }
+        for w_idx in lookup.writable_indexes {
+            let idx = w_idx.to_u64()
+            if idx < table_keys.len() {
+                let k = table_keys[idx]
+                if !seen.contains(k) {
+                    seen.insert(k, true)
+                    out.push(k)
+                }
+            }
+        }
+        for r_idx in lookup.readonly_indexes {
+            let idx = r_idx.to_u64()
+            if idx < table_keys.len() {
+                let k = table_keys[idx]
+                if !seen.contains(k) {
+                    seen.insert(k, true)
+                    out.push(k)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn resolve_alt_entries_from_store(
+    alt_key: codec.Key,
+    store: accounts.AccountStore,
+) -> Vec<codec.Key> needs { std.sys.Fs } {
+    let acc_opt = try {
+        store.get(alt_key)?
+    } catch {
+        _ => .None,
+    }
+    if acc_opt is .Some(acc) {
+        if acc.lamports > 0
+            && acc.owner == codec.ALT_PROGRAM_ID
+            && acc.data.len() >= ALT_HEADER_LEN
+            && (acc.data.len() - ALT_HEADER_LEN) % 32 == 0
+        {
+            let count = (acc.data.len() - ALT_HEADER_LEN) / 32
+            let out: Vec<codec.Key> = Vec.with_capacity(count)
+            let raw = acc.data.view_of()
+            for i in 0..count {
+                let off = ALT_HEADER_LEN + i * 32
+                let key_res = try codec.Key.from_slice(raw, off)
+                if key_res is .Ok(k) {
+                    out.push(k)
+                }
+            }
+            return out
+        }
+    }
+    []
+}
+
+/// Returns deduplicated static keys + ALT table keys mentioned by `tx` without filesystem access.
+pub fn resolve_tx_mentions_static(tx: codec.ParsedTx) -> Vec<codec.Key> {
+    let seen: Map<codec.Key, bool> = Map.new()
+    let out: Vec<codec.Key> = []
+    for k in tx.account_keys {
+        if !seen.contains(k) {
+            seen.insert(k, true)
+            out.push(k)
+        }
+    }
+    for lookup in tx.address_table_lookups {
+        if !seen.contains(lookup.account_key) {
+            seen.insert(lookup.account_key, true)
+            out.push(lookup.account_key)
+        }
+    }
+    out
+}
+
+priv fn resolve_tx_mentions_impl(
+    tx: codec.ParsedTx,
+    use_store: bool,
+    store: accounts.AccountStore,
+    use_hist: bool,
+    hist: history.HistoryStore,
+) -> Vec<codec.Key> needs { std.sys.Fs } {
+    let seen: Map<codec.Key, bool> = Map.new()
+    let out: Vec<codec.Key> = []
+    for k in tx.account_keys {
+        if !seen.contains(k) {
+            seen.insert(k, true)
+            out.push(k)
+        }
+    }
+    for lookup in tx.address_table_lookups {
+        if !seen.contains(lookup.account_key) {
+            seen.insert(lookup.account_key, true)
+            out.push(lookup.account_key)
+        }
+        let table_keys = resolve_alt_entries_impl(lookup.account_key, use_store, store, use_hist, hist)
+        if table_keys.is_empty() {
+            continue
+        }
+        for w_idx in lookup.writable_indexes {
+            let idx = w_idx.to_u64()
+            if idx < table_keys.len() {
+                let k = table_keys[idx]
+                if !seen.contains(k) {
+                    seen.insert(k, true)
+                    out.push(k)
+                }
+            }
+        }
+        for r_idx in lookup.readonly_indexes {
+            let idx = r_idx.to_u64()
+            if idx < table_keys.len() {
+                let k = table_keys[idx]
+                if !seen.contains(k) {
+                    seen.insert(k, true)
+                    out.push(k)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Resolves the ordered list of 32-byte addresses stored in an Address Lookup Table account.
+pub fn resolve_alt_entries(
+    alt_key: codec.Key,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+) -> Vec<codec.Key> needs { std.sys.Fs } {
+    resolve_alt_entries_impl(alt_key, true, store, true, hist)
+}
+
+priv fn resolve_alt_entries_impl(
+    alt_key: codec.Key,
+    use_store: bool,
+    store: accounts.AccountStore,
+    use_hist: bool,
+    hist: history.HistoryStore,
+) -> Vec<codec.Key> needs { std.sys.Fs } {
+    if use_store {
+        let acc_opt = try {
+            store.get(alt_key)?
+        } catch {
+            _ => .None,
+        }
+        if acc_opt is .Some(acc) {
+            if acc.lamports > 0
+                && acc.owner == codec.ALT_PROGRAM_ID
+                && acc.data.len() >= ALT_HEADER_LEN
+                && (acc.data.len() - ALT_HEADER_LEN) % 32 == 0
+            {
+                let count = (acc.data.len() - ALT_HEADER_LEN) / 32
+                let out: Vec<codec.Key> = Vec.with_capacity(count)
+                let raw = acc.data.view_of()
+                for i in 0..count {
+                    let off = ALT_HEADER_LEN + i * 32
+                    let key_res = try codec.Key.from_slice(raw, off)
+                    if key_res is .Ok(k) {
+                        out.push(k)
+                    }
+                }
+                return out
+            }
+        }
+    }
+    if use_hist {
+        if hist.get_closed_alt(alt_key) is .Some(keys) {
+            return keys
+        }
+    }
+    []
+}
+
+// ============================================================================
+// Log Sanitization & Block / Slot / Root / Vote / Signature / Spec Publishers
+// ============================================================================
+
+priv fn is_synthetic_invoke_or_success(line: str) -> bool {
+    let raw: [u8] = line
+    if raw.len() < 16 { return false }
+    if !raw[0..8].eq(b"Program ") { return false }
+    let inv_suffix = b" invoke [1]"
+    let suc_suffix = b" success"
+    if raw.len() >= inv_suffix.len() && raw[(raw.len() - inv_suffix.len())..raw.len()].eq(inv_suffix) {
+        return true
+    }
+    if raw.len() >= suc_suffix.len() && raw[(raw.len() - suc_suffix.len())..raw.len()].eq(suc_suffix) {
+        return true
+    }
+    false
+}
+
+priv fn has_runtime_execution_markers(logs: [str]) -> bool {
+    for line in logs {
+        let raw: [u8] = line
+        if std.bytes.find(raw, 0, raw.len(), b" consumed ") < raw.len()
+            || std.bytes.find(raw, 0, raw.len(), b" failed: ") < raw.len()
+            || (raw.len() >= 14 && raw[0..14].eq(b"Program data: "))
+            || (raw.len() >= 16 && raw[0..16].eq(b"Program return: "))
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Strips synthetic invoke/success lines when authentic runtime execution markers are absent.
+pub fn sanitize_execution_logs(logs: [str]) -> Vec<str> {
+    if logs.is_empty() {
+        return []
+    }
+    if has_runtime_execution_markers(logs) {
+        let out: Vec<str> = Vec.with_capacity(logs.len())
+        for l in logs { out.push(l.clone()) }
+        return out
+    }
+    let out: Vec<str> = []
+    for l in logs {
+        if !is_synthetic_invoke_or_success(l) {
+            out.push(l.clone())
+        }
+    }
+    out
+}
+
+priv fn is_unexecuted_or_synthetic_tx(tx: LiveTxEvent) -> bool {
+    if !tx.result_known {
+        return true
+    }
+    if tx.err is .Some(e) && e == "SpecExecutionFailed" {
+        return true
+    }
+    false
+}
+
+/// Publishes a monotonic finalized/rooted slot advance to all `rootSubscribe` clients,
+/// AND flushes any deferred `Commitment.Finalized` `blockSubscribe`, `logsSubscribe`, and
+/// `signatureSubscribe` notifications for slots `<= root_slot` in ascending slot order.
+pub fn SubscriptionHub.publish_root(mut hub: SubscriptionHub, root_slot: u64) {
+    if root_slot == 0 || root_slot <= hub.last_root_slot {
+        return
+    }
+    hub.last_root_slot = root_slot
+    tell_values_at_root(mut hub, root_slot)
+
+    // 1. Flush deferred Finalized blocks & logs in strictly ascending slot order.
+    if !hub.pending_finalized_blocks.is_empty() {
+        let ready: Vec<PendingFinalizedBlock> = []
+        let kept: Vec<PendingFinalizedBlock> = []
+        for pb in hub.pending_finalized_blocks {
+            if pb.block.slot <= root_slot {
+                ready.push(clone_pending_finalized_block(pb))
+            } else {
+                kept.push(clone_pending_finalized_block(pb))
+            }
+        }
+        hub.pending_finalized_blocks = move kept
+        for pb in ready {
+            let fin_deliv: Vec<(u64, str)> = []
+            collect_block_and_logs_deliveries(hub, pb.block, pb.txs.view_of(), true, mut fin_deliv)
+            for pair in fin_deliv {
+                let _ = deliver_to_client(mut hub, pair.0, pair.1)
+            }
+        }
+    }
+
+    // 2. Flush deferred Finalized one-shot signature subscriptions & promote known_sig_results.
+    if !hub.pending_finalized_sigs.is_empty() {
+        let ready_sigs: Vec<PendingFinalizedSig> = []
+        let kept_sigs: Vec<PendingFinalizedSig> = []
+        for ps in hub.pending_finalized_sigs {
+            if ps.slot <= root_slot {
+                ready_sigs.push(PendingFinalizedSig {
+                    signature: ps.signature,
+                    slot: ps.slot,
+                    err: clone_opt_str(ps.err),
+                })
+            } else {
+                kept_sigs.push(PendingFinalizedSig {
+                    signature: ps.signature,
+                    slot: ps.slot,
+                    err: clone_opt_str(ps.err),
+                })
+            }
+        }
+        hub.pending_finalized_sigs = move kept_sigs
+        let sig_deliv: Vec<(u64, str)> = []
+        for ps in ready_sigs {
+            hub.record_known_signature(ps.signature, ps.slot, ps.err, true, true)
+            fire_matching_signature_subs(mut hub, ps.signature, ps.slot, ps.err, true, mut sig_deliv)
+        }
+        for pair in sig_deliv {
+            let _ = deliver_to_client(mut hub, pair.0, pair.1)
+        }
+    }
+
+    // 3. rootNotification
+    if hub.root_subs.is_empty() {
+        return
+    }
+    let result_str = codec.format_u64(root_slot)
+    let deliveries: Vec<(u64, str)> = Vec.with_capacity(hub.root_subs.len())
+    for sub in hub.root_subs {
+        deliveries.push((
+            sub.client_id,
+            build_notification_json("rootNotification", result_str, sub.sub_id),
+        ))
+    }
+    for pair in deliveries {
+        let _ = deliver_to_client(mut hub, pair.0, pair.1)
+    }
+}
+
+/// Publishes parsed Solana mainnet Vote1111 events to all `voteSubscribe` clients.
+pub fn SubscriptionHub.publish_votes(mut hub: SubscriptionHub, votes: [LiveVoteEvent]) {
+    if votes.is_empty() || hub.vote_subs.is_empty() {
+        return
+    }
+    let deliveries: Vec<(u64, str)> = []
+    for vote in votes {
+        let slot_vals: Vec<codec.JsonValue> = Vec.with_capacity(vote.slots.len())
+        for s in vote.slots {
+            slot_vals.push(codec.JsonValue.Uint(s))
+        }
+        let ts_val = match vote.timestamp {
+            .Some(t) => codec.JsonValue.Int(t),
+            .None => codec.JsonValue.Null,
+        }
+        let res_obj = codec.JsonValue.Object([
+            ("hash", codec.JsonValue.Str(codec.key_to_base58(vote.hash))),
+            ("slots", codec.JsonValue.Array(move slot_vals)),
+            ("timestamp", move ts_val),
+            ("signature", codec.JsonValue.Str(codec.sig_to_base58(vote.signature))),
+            ("votePubkey", codec.JsonValue.Str(codec.key_to_base58(vote.vote_pubkey))),
+        ])
+        let res_str = codec.json_to_str(res_obj)
+        for sub in hub.vote_subs {
+            deliveries.push((
+                sub.client_id,
+                build_notification_json("voteNotification", res_str, sub.sub_id),
+            ))
+        }
+    }
+    for pair in deliveries {
+        let _ = deliver_to_client(mut hub, pair.0, pair.1)
+    }
+}
+
+/// Publishes a `bloodStateSubscribe` snapshot frame (storing it as latest for immediate replay).
+pub fn SubscriptionHub.publish_blood_state(mut hub: SubscriptionHub, state_json: str) {
+    hub.latest_blood_state = .Some(state_json.clone())
+    if hub.blood_state_subs.is_empty() {
+        return
+    }
+    let deliveries: Vec<(u64, str)> = Vec.with_capacity(hub.blood_state_subs.len())
+    for sub in hub.blood_state_subs {
+        deliveries.push((
+            sub.client_id,
+            build_notification_json("bloodStateNotification", state_json, sub.sub_id),
+        ))
+    }
+    for pair in deliveries {
+        let _ = deliver_to_client(mut hub, pair.0, pair.1)
+    }
+}
+
+/// Tells `rootSubscribe` subscribers (and flushes deferred `Finalized` subscriptions) for every
+/// Recorded block `<= slot` in ascending order, then `slot` itself, without duplicates.
+pub fn SubscriptionHub.publish_final(mut hub: SubscriptionHub, slot: u64) {
+    let blocks: Vec<u64> = []
+    while hub.recent_blocks.front() is .Some(front) {
+        if front <= slot {
+            if hub.recent_blocks.pop_front() is .Some(b) {
+                blocks.push(b)
+            }
+        } else {
+            break
+        }
+    }
+    for b in blocks {
+        hub.publish_root(b)
+    }
+    hub.publish_root(slot)
+}
+
+/// Publishes an early shred-level slot advance to `Commitment.Processed` `slotSubscribe` clients
+/// when the slot begins (`EarlySlot` / first shred), without double-emitting for the same slot.
+pub fn SubscriptionHub.publish_early_slot(mut hub: SubscriptionHub, slot: u64, parent: u64) {
+    if hub.processed_subs == 0 || hub.slot_subs.is_empty() {
+        return
+    }
+    if hub.early_slots_set.contains(slot) {
+        return
+    }
+    hub.early_slots_set.insert(slot, true)
+    hub.early_slots_ring.push_back(slot)
+    while hub.early_slots_ring.len() > EARLY_SLOTS_DEDUP_CAP {
+        if hub.early_slots_ring.pop_front() is .Some(old) {
+            let _ = hub.early_slots_set.remove(old)
+        }
+    }
+    let root_val = std.num.max(
+        slot.saturating_sub(FINALIZED_DEPTH_SLOTS),
+        std.num.min(hub.last_root_slot, slot),
+    )
+    let res = codec.JsonValue.Object([
+        ("parent", codec.JsonValue.Uint(parent)),
+        ("root", codec.JsonValue.Uint(root_val)),
+        ("slot", codec.JsonValue.Uint(slot)),
+    ])
+    let res_str = codec.json_to_str(res)
+    let deliveries: Vec<(u64, str)> = []
+    for sub in hub.slot_subs {
+        if sub.commitment == Commitment.Processed {
+            deliveries.push((
+                sub.client_id,
+                build_notification_json("slotNotification", res_str, sub.sub_id),
+            ))
+        }
+    }
+    for pair in deliveries {
+        let _ = deliver_to_client(mut hub, pair.0, pair.1)
+    }
+}
+
+/// Publishes unexecuted raw-shred transactions ONLY to `bloodSpecSubscribe` (never fabricates
+/// execution results for `signatureSubscribe` or `logsSubscribe`).
+pub fn SubscriptionHub.publish_early_batch(
+    mut hub: SubscriptionHub,
+    slot: u64,
+    received_ns: u64,
+    txs: [EarlyTxEvent],
+) {
+    if hub.blood_spec_subs.is_empty() || txs.is_empty() {
+        return
+    }
+    let deliveries: Vec<(u64, str)> = []
+    for sub in hub.blood_spec_subs {
+        let sigs: Vec<codec.JsonValue> = []
+        for tx in txs {
+            let is_vote = !tx.program_ids.is_empty() && all_keys_equal(tx.program_ids.view_of(), codec.VOTE_PROGRAM_ID)
+            let matched = match sub.filter {
+                .All => !is_vote,
+                .AllWithVotes => true,
+                .Mentions(key) => slice_contains_key(tx.account_keys.view_of(), key),
+            }
+            if matched {
+                sigs.push(codec.JsonValue.Str(tx.signature.clone()))
+            }
+        }
+        if sigs.is_empty() {
+            continue
+        }
+        let ev = codec.JsonValue.Object([
+            ("kind", codec.JsonValue.Str("seen")),
+            ("slot", codec.JsonValue.Uint(slot)),
+            ("receivedNs", codec.JsonValue.Uint(received_ns)),
+            ("signatures", codec.JsonValue.Array(move sigs)),
+        ])
+        deliveries.push((
+            sub.client_id,
+            build_notification_json("bloodSpecNotification", codec.json_to_str(ev), sub.sub_id),
+        ))
+    }
+    for pair in deliveries {
+        let _ = deliver_to_client(mut hub, pair.0, pair.1)
+    }
+}
+
+/// Publishes a speculative execution delta EXCLUSIVELY to `bloodSpecSubscribe` and
+/// `Commitment.Processed` subscribers (only trusted within `EARLY_TRUST_SLOTS = 32` of last
+/// verified bank hash `told_engine_slot`).
+pub fn SubscriptionHub.publish_spec_delta(mut hub: SubscriptionHub, delta: SpecDeltaFrame) {
+    let is_trusted = hub.told_engine_slot > 0
+        && delta.slot <= hub.told_engine_slot.saturating_add(EARLY_TRUST_SLOTS)
+    let svm_exec_us = delta.svm_done_ns.saturating_sub(delta.fec_done_ns) / 1_000
+
+    // 1. bloodSpecSubscribe
+    if !hub.blood_spec_subs.is_empty() {
+        let deliveries: Vec<(u64, str)> = []
+        for sub in hub.blood_spec_subs {
+            let tx_vals: Vec<codec.JsonValue> = []
+            let first_sig: Option<str> = .None
+            for t in delta.txs {
+                if sub.filter is .Mentions(want) {
+                    if !slice_contains_key(t.mentions.view_of(), want) {
+                        continue
+                    }
+                }
+                let eff_outcome = if is_trusted { t.outcome } else { SpecTxOutcome.Unknown }
+                let sig_s = codec.sig_to_base58(t.signature)
+                if first_sig is .None {
+                    first_sig = .Some(sig_s.clone())
+                }
+                let fields: Vec<(str, codec.JsonValue)> = [
+                    ("signature", codec.JsonValue.Str(move sig_s)),
+                    ("status", codec.JsonValue.Str(eff_outcome.as_str())),
+                    ("execVerified", codec.JsonValue.Bool(eff_outcome.is_verified())),
+                ]
+                if eff_outcome.is_verified() {
+                    fields.push(("computeUnits", codec.JsonValue.Uint(t.compute_units)))
+                }
+                match eff_outcome {
+                    .Ok => fields.push(("err", codec.JsonValue.Null)),
+                    .Failed(e_opt) => {
+                        if e_opt is .Some(e_str) {
+                            fields.push(("err", err_opt_to_json(.Some(e_str))))
+                        }
+                    },
+                    .Unknown => {},
+                }
+                fields.push(("logsCount", codec.JsonValue.Uint(t.logs.len())))
+                tx_vals.push(codec.JsonValue.Object(move fields))
+            }
+            let acct_vals: Vec<codec.JsonValue> = []
+            if is_trusted {
+                for a in delta.accounts {
+                    if sub.filter is .Mentions(want) && a.pubkey != want {
+                        continue
+                    }
+                    acct_vals.push(codec.JsonValue.Object([
+                        ("pubkey", codec.JsonValue.Str(codec.key_to_base58(a.pubkey))),
+                        ("owner", codec.JsonValue.Str(codec.key_to_base58(a.owner))),
+                        ("lamports", codec.JsonValue.Uint(a.lamports)),
+                        ("space", codec.JsonValue.Uint(a.data.len())),
+                    ]))
+                }
+            }
+            if sub.filter is .Mentions(_) && tx_vals.is_empty() && acct_vals.is_empty() {
+                continue
+            }
+            let ev_fields: Vec<(str, codec.JsonValue)> = [
+                ("kind", codec.JsonValue.Str("delta")),
+                ("slot", codec.JsonValue.Uint(delta.slot)),
+                ("parentSlot", codec.JsonValue.Uint(delta.parent_slot)),
+                ("setIdx", codec.JsonValue.Uint(delta.set_idx.to_u64())),
+                ("flags", codec.JsonValue.Uint(delta.flags.to_u64())),
+                ("fecDoneNs", codec.JsonValue.Uint(delta.fec_done_ns)),
+                ("svmDoneNs", codec.JsonValue.Uint(delta.svm_done_ns)),
+                ("svmExecUs", codec.JsonValue.Uint(svm_exec_us)),
+            ]
+            if first_sig is .Some(fs) {
+                ev_fields.push(("signature", codec.JsonValue.Str(move fs)))
+            }
+            ev_fields.push(("txCount", codec.JsonValue.Uint(tx_vals.len())))
+            ev_fields.push(("accountCount", codec.JsonValue.Uint(acct_vals.len())))
+            ev_fields.push(("txs", codec.JsonValue.Array(move tx_vals)))
+            ev_fields.push(("accounts", codec.JsonValue.Array(move acct_vals)))
+            deliveries.push((
+                sub.client_id,
+                build_notification_json("bloodSpecNotification", codec.json_to_str(codec.JsonValue.Object(move ev_fields)), sub.sub_id),
+            ))
+        }
+        for pair in deliveries {
+            let _ = deliver_to_client(mut hub, pair.0, pair.1)
+        }
+    }
+
+    if !is_trusted || hub.processed_subs == 0 {
+        return
+    }
+
+    // 2. Processed account & program subscriptions
+    if !delta.accounts.is_empty() {
+        let live_accts: Vec<LiveAccountChange> = Vec.with_capacity(delta.accounts.len())
+        for a in delta.accounts {
+            live_accts.push(LiveAccountChange {
+                pubkey: a.pubkey,
+                slot: delta.slot,
+                lamports: a.lamports,
+                owner: a.owner,
+                executable: a.executable,
+                rent_epoch: if a.lamports == 0 { 0 } else { std.u64.MAX },
+                data: a.data.clone(),
+            })
+        }
+        let empty_units: Map<codec.Key, rpc_accounts.TokenUnits> = Map.new()
+        push_accounts_internal(mut hub, live_accts.view_of(), PushedFrom.EarlyBlock, empty_units)
+    }
+
+    // 3. Processed signature & logs subscriptions (verified Ok / Failed(Some) ONLY!)
+    let deliveries: Vec<(u64, str)> = []
+    for t in delta.txs {
+        let err_opt: Option<str> = match t.outcome {
+            .Ok => .None,
+            .Failed(e) => match e {
+                .Some(s) => {
+                    if s == "SpecExecutionFailed" { continue }
+                    .Some(s.clone())
+                },
+                .None => continue,
+            },
+            .Unknown => continue,
+        }
+        // Record in early_sigs_set so later Confirmed block does not double-push Processed logs.
+        if !hub.early_sigs_set.contains(t.signature) {
+            hub.early_sigs_set.insert(t.signature, true)
+            hub.early_sigs_ring.push_back(t.signature)
+            while hub.early_sigs_ring.len() > EARLY_SIGS_DEDUP_CAP {
+                if hub.early_sigs_ring.pop_front() is .Some(old) {
+                    let _ = hub.early_sigs_set.remove(old)
+                }
+            }
+        }
+        hub.record_known_signature(t.signature, delta.slot, err_opt, false, false)
+
+        // One-shot Processed signatureSubscribe (O(1) removal via hub.unsubscribe)
+        if hub.signature_idx.get_cloned(t.signature) is .Some(bidx) {
+            let to_fire: Vec<(u64, u64)> = []
+            for sub in hub.signature_buckets[bidx] {
+                if sub.commitment == Commitment.Processed {
+                    to_fire.push((sub.client_id, sub.sub_id))
+                }
+            }
+            for pair in to_fire {
+                if hub.unsubscribe(pair.0, pair.1) {
+                    deliveries.push((
+                        pair.0,
+                        build_signature_notification(pair.1, delta.slot, err_opt),
+                    ))
+                }
+            }
+        }
+
+        // Processed logsSubscribe
+        let real_logs = sanitize_execution_logs(t.logs.view_of())
+        let seen_subs: Map<u64, bool> = Map.new()
+        let matched: Vec<(u64, u64)> = []
+        for sub in hub.logs_all_subs {
+            if sub.commitment == Commitment.Processed && !seen_subs.contains(sub.sub_id) {
+                seen_subs.insert(sub.sub_id, true)
+                matched.push((sub.sub_id, sub.client_id))
+            }
+        }
+        for m in t.mentions {
+            if hub.logs_mention_idx.get_cloned(m) is .Some(bidx) {
+                for sub in hub.logs_mention_buckets[bidx] {
+                    if sub.commitment == Commitment.Processed && !seen_subs.contains(sub.sub_id) {
+                        seen_subs.insert(sub.sub_id, true)
+                        matched.push((sub.sub_id, sub.client_id))
+                    }
+                }
+            }
+        }
+        if !matched.is_empty() {
+            let logs_arr: Vec<codec.JsonValue> = Vec.with_capacity(real_logs.len())
+            for l in real_logs {
+                logs_arr.push(codec.JsonValue.Str(l.clone()))
+            }
+            let logs_unknown = logs_arr.is_empty()
+            let res_obj = codec.JsonValue.Object([
+                ("context", codec.JsonValue.Object([("slot", codec.JsonValue.Uint(delta.slot))])),
+                ("value", codec.JsonValue.Object([
+                    ("signature", codec.JsonValue.Str(codec.sig_to_base58(t.signature))),
+                    ("err", err_opt_to_json(err_opt)),
+                    ("logs", codec.JsonValue.Array(move logs_arr)),
+                ])),
+            ])
+            let res_str = codec.json_to_str(res_obj)
+            for pair in matched {
+                let msg = if logs_unknown {
+                    build_notification_with_blood("logsNotification", res_str, "{\"logsUnknown\":true}", pair.0)
+                } else {
+                    build_notification_json("logsNotification", res_str, pair.0)
+                }
+                deliveries.push((pair.1, move msg))
+            }
+        }
+    }
+    for pair in deliveries {
+        let _ = deliver_to_client(mut hub, pair.0, pair.1)
+    }
+}
+
+/// Handles a speculative block rollback: resets early-pushed account watermarks to `parent_slot`,
+/// purges unconfirmed rolled-back signature/slot caches (`docs/rpc.md` §2), and notifies `bloodSpecSubscribe`.
+pub fn SubscriptionHub.publish_spec_rollback(mut hub: SubscriptionHub, rb: SpecRollbackFrame) {
+    let keys = hub.told_ahead.keys()
+    for k in keys {
+        if hub.told_ahead.get_cloned(k) is .Some(a) {
+            let next_a = AccountAhead {
+                checked: a.checked,
+                sure: a.sure,
+                early: std.num.min(a.early, rb.parent_slot),
+            }
+            hub.told_ahead.insert(k, next_a)
+        }
+    }
+    let lp_keys = hub.last_pushed_accounts.keys()
+    for k in lp_keys {
+        if hub.last_pushed_accounts.get_cloned(k) is .Some(lp) {
+            if lp.has_processed && !lp.processed_from_layer && lp.processed_slot > rb.parent_slot {
+                let next_lp = lp
+                next_lp.processed_slot = rb.parent_slot
+                next_lp.has_processed = false
+                hub.last_pushed_accounts.insert(k, next_lp)
+            }
+        }
+    }
+
+    // Purge rolled-back slot from early_slots_set/ring so a replacement block at rb.slot is not deduped.
+    if hub.early_slots_set.remove(rb.slot) is .Some(_) {
+        let kept_slots: std.VecDeque<u64> = std.VecDeque.with_capacity(hub.early_slots_ring.len())
+        while hub.early_slots_ring.pop_front() is .Some(s) {
+            if s != rb.slot {
+                kept_slots.push_back(s)
+            }
+        }
+        hub.early_slots_ring = move kept_slots
+    }
+
+    // Purge unconfirmed signatures from rolled-back slot (> rb.parent_slot or == rb.slot)
+    // so signatureSubscribe and Processed logsSubscribe never see stale rolled-back outcomes!
+    let purged_sigs: Map<codec.Signature, bool> = Map.new()
+    let sig_keys = hub.known_sig_results.keys()
+    for sk in sig_keys {
+        let drop_sig = match hub.known_sig_results.get_view(sk) {
+            .Some(rec) => !rec.confirmed && (rec.slot == rb.slot || rec.slot > rb.parent_slot),
+            .None => false,
+        }
+        if drop_sig {
+            let _ = hub.known_sig_results.remove(sk)
+            let _ = hub.early_sigs_set.remove(sk)
+            purged_sigs.insert(sk, true)
+        }
+    }
+    if !purged_sigs.is_empty() {
+        let kept_kr: std.VecDeque<codec.Signature> = std.VecDeque.with_capacity(hub.known_sig_ring.len())
+        while hub.known_sig_ring.pop_front() is .Some(sk) {
+            if !purged_sigs.contains(sk) {
+                kept_kr.push_back(sk)
+            }
+        }
+        hub.known_sig_ring = move kept_kr
+        let kept_er: std.VecDeque<codec.Signature> = std.VecDeque.with_capacity(hub.early_sigs_ring.len())
+        while hub.early_sigs_ring.pop_front() is .Some(sk) {
+            if !purged_sigs.contains(sk) {
+                kept_er.push_back(sk)
+            }
+        }
+        hub.early_sigs_ring = move kept_er
+    }
+
+    // Evict dead slot from any pending finalized buffers.
+    if !hub.pending_finalized_sigs.is_empty() {
+        let kept: Vec<PendingFinalizedSig> = []
+        for ps in hub.pending_finalized_sigs {
+            if ps.slot != rb.slot {
+                kept.push(PendingFinalizedSig {
+                    signature: ps.signature,
+                    slot: ps.slot,
+                    err: clone_opt_str(ps.err),
+                })
+            }
+        }
+        hub.pending_finalized_sigs = move kept
+    }
+    if !hub.pending_finalized_blocks.is_empty() {
+        let kept: Vec<PendingFinalizedBlock> = []
+        for pb in hub.pending_finalized_blocks {
+            if pb.block.slot != rb.slot {
+                kept.push(clone_pending_finalized_block(pb))
+            }
+        }
+        hub.pending_finalized_blocks = move kept
+    }
+    drop_values_of_dead_block(mut hub, rb.slot)
+
+    if hub.blood_spec_subs.is_empty() {
+        return
+    }
+    let ev = codec.JsonValue.Object([
+        ("kind", codec.JsonValue.Str("rollback")),
+        ("slot", codec.JsonValue.Uint(rb.slot)),
+        ("parentSlot", codec.JsonValue.Uint(rb.parent_slot)),
+        ("setIdx", codec.JsonValue.Uint(rb.set_idx.to_u64())),
+        ("flags", codec.JsonValue.Uint(rb.flags.to_u64())),
+        ("fecDoneNs", codec.JsonValue.Uint(rb.fec_done_ns)),
+        ("svmDoneNs", codec.JsonValue.Uint(rb.svm_done_ns)),
+        ("reason", codec.JsonValue.Uint(rb.reason.to_u64())),
+        ("source", codec.JsonValue.Str("bspec_rollback")),
+    ])
+    let ev_str = codec.json_to_str(ev)
+    let deliveries: Vec<(u64, str)> = Vec.with_capacity(hub.blood_spec_subs.len())
+    for sub in hub.blood_spec_subs {
+        deliveries.push((
+            sub.client_id,
+            build_notification_json("bloodSpecNotification", ev_str, sub.sub_id),
+        ))
+    }
+    for pair in deliveries {
+        let _ = deliver_to_client(mut hub, pair.0, pair.1)
+    }
+}
+
+priv fn format_block_tx_json(tx: LiveTxEvent) -> codec.JsonValue {
+    let real_logs = sanitize_execution_logs(tx.logs.view_of())
+    let meta_val: codec.JsonValue = if is_unexecuted_or_synthetic_tx(tx) {
+        codec.JsonValue.Null
+    } else {
+        let logs_arr: Vec<codec.JsonValue> = Vec.with_capacity(real_logs.len())
+        for l in real_logs {
+            logs_arr.push(codec.JsonValue.Str(l.clone()))
+        }
+        codec.JsonValue.Object([
+            ("err", err_opt_to_json(tx.err)),
+            ("logMessages", codec.JsonValue.Array(move logs_arr)),
+        ])
+    }
+    codec.JsonValue.Object([
+        ("transaction", codec.JsonValue.Object([
+            ("signatures", codec.JsonValue.Array([codec.JsonValue.Str(codec.sig_to_base58(tx.signature))])),
+        ])),
+        ("meta", move meta_val),
+    ])
+}
+
+priv fn format_block_result_json(block: LiveBlockEvent, move txs_json: Vec<codec.JsonValue>) -> str {
+    let bt_val = match block.block_time {
+        .Some(t) => codec.JsonValue.Int(t),
+        .None => codec.JsonValue.Null,
+    }
+    let bh_val = match block.block_height {
+        .Some(h) => codec.JsonValue.Uint(h),
+        .None => codec.JsonValue.Null,
+    }
+    let obj = codec.JsonValue.Object([
+        ("context", codec.JsonValue.Object([("slot", codec.JsonValue.Uint(block.slot))])),
+        ("value", codec.JsonValue.Object([
+            ("slot", codec.JsonValue.Uint(block.slot)),
+            ("block", codec.JsonValue.Object([
+                ("blockhash", codec.JsonValue.Str(block.blockhash.clone())),
+                ("previousBlockhash", codec.JsonValue.Str(block.parent_blockhash.clone())),
+                ("parentSlot", codec.JsonValue.Uint(block.parent_slot)),
+                ("blockTime", move bt_val),
+                ("blockHeight", move bh_val),
+                ("transactions", codec.JsonValue.Array(move txs_json)),
+            ])),
+            ("err", codec.JsonValue.Null),
+        ])),
+    ])
+    codec.json_to_str(obj)
+}
+
+priv fn clone_pending_finalized_block(pb: PendingFinalizedBlock) -> PendingFinalizedBlock {
+    let txs_c: Vec<LiveTxEvent> = Vec.with_capacity(pb.txs.len())
+    for t in pb.txs { txs_c.push(clone_live_tx(t)) }
+    PendingFinalizedBlock {
+        block: clone_live_block(pb.block),
+        txs: move txs_c,
+    }
+}
+
+priv fn collect_block_and_logs_deliveries(
+    hub: SubscriptionHub,
+    block: LiveBlockEvent,
+    txs: [LiveTxEvent],
+    finalized_pass: bool,
+    mut deliveries: Vec<(u64, str)>,
+) {
+    // blockNotification (all + mentionsAccountOrProgram)
+    if !hub.block_all_subs.is_empty() {
+        let matching_all: Vec<(u64, u64)> = []
+        for sub in hub.block_all_subs {
+            let match_c = if finalized_pass {
+                sub.commitment == Commitment.Finalized
+            } else {
+                sub.commitment != Commitment.Finalized
+            }
+            if match_c {
+                matching_all.push((sub.client_id, sub.sub_id))
+            }
+        }
+        if !matching_all.is_empty() {
+            let txs_json: Vec<codec.JsonValue> = []
+            if !txs.is_empty() {
+                for tx in txs {
+                    txs_json.push(format_block_tx_json(tx))
+                }
+            } else {
+                for sig_s in block.signatures {
+                    txs_json.push(codec.JsonValue.Object([
+                        ("transaction", codec.JsonValue.Object([
+                            ("signatures", codec.JsonValue.Array([codec.JsonValue.Str(sig_s.clone())])),
+                        ])),
+                        ("meta", codec.JsonValue.Null),
+                    ]))
+                }
+            }
+            let res_str = format_block_result_json(block, move txs_json)
+            for pair in matching_all {
+                deliveries.push((
+                    pair.0,
+                    build_notification_json("blockNotification", res_str, pair.1),
+                ))
+            }
+        }
+    }
+
+    if !hub.block_mention_idx.is_empty() && !txs.is_empty() {
+        let matched_by_addr: Map<codec.Key, Vec<u64>> = Map.new()
+        for tx_idx in 0..txs.len() {
+            let tx = txs[tx_idx]
+            let seen_in_tx: Map<codec.Key, bool> = Map.new()
+            for m in tx.mentions {
+                if hub.block_mention_idx.contains(m) && !seen_in_tx.contains(m) {
+                    seen_in_tx.insert(m, true)
+                    let idx = matched_by_addr.ensure(m, [])
+                    matched_by_addr.push_at(idx, tx_idx)
+                }
+            }
+        }
+        for addr in matched_by_addr.keys_view() {
+            let .Some(tx_indices) = matched_by_addr.get_view(addr) else { continue }
+            let .Some(bidx) = hub.block_mention_idx.get_cloned(addr) else { continue }
+            let matching_subs: Vec<(u64, u64)> = []
+            for sub in hub.block_mention_buckets[bidx] {
+                let match_c = if finalized_pass {
+                    sub.commitment == Commitment.Finalized
+                } else {
+                    sub.commitment != Commitment.Finalized
+                }
+                if match_c {
+                    matching_subs.push((sub.client_id, sub.sub_id))
+                }
+            }
+            if matching_subs.is_empty() { continue }
+            let txs_json: Vec<codec.JsonValue> = Vec.with_capacity(tx_indices.len())
+            for ti in tx_indices {
+                txs_json.push(format_block_tx_json(txs[ti]))
+            }
+            let res_str = format_block_result_json(block, move txs_json)
+            for pair in matching_subs {
+                deliveries.push((
+                    pair.0,
+                    build_notification_json("blockNotification", res_str, pair.1),
+                ))
+            }
+        }
+    }
+
+    // logsNotification (strictly ordered, every tx once, skips unknown results, logsUnknown flag!)
+    if !hub.logs_all_subs.is_empty() || !hub.logs_mention_idx.is_empty() {
+        for tx in txs {
+            if is_unexecuted_or_synthetic_tx(tx) {
+                continue
+            }
+            let real_logs = sanitize_execution_logs(tx.logs.view_of())
+            let logs_unknown = !tx.logs_known || real_logs.is_empty()
+            let tx_sent_early = !finalized_pass && hub.early_sigs_set.contains(tx.signature)
+
+            let seen_subs: Map<u64, bool> = Map.new()
+            let matched: Vec<(u64, u64)> = []
+            for sub in hub.logs_all_subs {
+                let match_c = if finalized_pass {
+                    sub.commitment == Commitment.Finalized
+                } else {
+                    sub.commitment != Commitment.Finalized
+                }
+                if !match_c { continue }
+                if tx_sent_early && sub.commitment == Commitment.Processed {
+                    continue
+                }
+                if (!tx.is_vote || sub.include_votes) && !seen_subs.contains(sub.sub_id) {
+                    seen_subs.insert(sub.sub_id, true)
+                    matched.push((sub.sub_id, sub.client_id))
+                }
+            }
+            if !hub.logs_mention_idx.is_empty() {
+                for m in tx.mentions {
+                    if hub.logs_mention_idx.get_cloned(m) is .Some(bidx) {
+                        for sub in hub.logs_mention_buckets[bidx] {
+                            let match_c = if finalized_pass {
+                                sub.commitment == Commitment.Finalized
+                            } else {
+                                sub.commitment != Commitment.Finalized
+                            }
+                            if !match_c { continue }
+                            if tx_sent_early && sub.commitment == Commitment.Processed {
+                                continue
+                            }
+                            if !seen_subs.contains(sub.sub_id) {
+                                seen_subs.insert(sub.sub_id, true)
+                                matched.push((sub.sub_id, sub.client_id))
+                            }
+                        }
+                    }
+                }
+            }
+            if matched.is_empty() {
+                continue
+            }
+            let logs_arr: Vec<codec.JsonValue> = if logs_unknown {
+                []
+            } else {
+                let arr: Vec<codec.JsonValue> = Vec.with_capacity(real_logs.len())
+                for l in real_logs {
+                    arr.push(codec.JsonValue.Str(l.clone()))
+                }
+                arr
+            }
+            let res_obj = codec.JsonValue.Object([
+                ("context", codec.JsonValue.Object([("slot", codec.JsonValue.Uint(tx.slot))])),
+                ("value", codec.JsonValue.Object([
+                    ("signature", codec.JsonValue.Str(codec.sig_to_base58(tx.signature))),
+                    ("err", err_opt_to_json(tx.err)),
+                    ("logs", codec.JsonValue.Array(move logs_arr)),
+                ])),
+            ])
+            let res_str = codec.json_to_str(res_obj)
+            for pair in matched {
+                let msg = if logs_unknown {
+                    build_notification_with_blood("logsNotification", res_str, "{\"logsUnknown\":true}", pair.0)
+                } else {
+                    build_notification_json("logsNotification", res_str, pair.0)
+                }
+                deliveries.push((pair.1, move msg))
+            }
+        }
+    }
+}
+
+priv fn fire_matching_signature_subs(
+    mut hub: SubscriptionHub,
+    signature: codec.Signature,
+    slot: u64,
+    err: Option<str>,
+    include_finalized: bool,
+    mut deliveries: Vec<(u64, str)>,
+) {
+    let .Some(bidx) = hub.signature_idx.get_cloned(signature) else { return }
+    let to_fire: Vec<(u64, u64)> = []
+    let has_waiting_finalized = false
+    for sub in hub.signature_buckets[bidx] {
+        if sub.commitment == Commitment.Finalized {
+            if include_finalized {
+                to_fire.push((sub.client_id, sub.sub_id))
+            } else {
+                has_waiting_finalized = true
+            }
+        } else {
+            to_fire.push((sub.client_id, sub.sub_id))
+        }
+    }
+    for pair in to_fire {
+        if hub.unsubscribe(pair.0, pair.1) {
+            deliveries.push((
+                pair.0,
+                build_signature_notification(pair.1, slot, err),
+            ))
+        }
+    }
+    if !include_finalized && has_waiting_finalized {
+        if hub.pending_finalized_sigs.len() < KNOWN_SIGS_CAP {
+            hub.pending_finalized_sigs.push(PendingFinalizedSig {
+                signature,
+                slot,
+                err: clone_opt_str(err),
+            })
+        }
+    }
+}
+
+/// Publishes a live confirmed block and its transactions to `slotSubscribe`, `rootSubscribe`,
+/// `blockSubscribe`, `signatureSubscribe`, and `logsSubscribe`.
+///
+/// Rules enforced (`docs/rpc.md` Section 8):
+/// - Missed / backfilled blocks (`block.is_backfill == true` or `block.slot <= highest_live_block_slot`)
+///   are NEVER re-emitted as if they were new live blocks!
+/// - `logsSubscribe`: skips transactions with unknown result (`!tx.result_known`); emits `"logs": []`
+///   with `"blood": {"logsUnknown": true}` when result is known but logs are uncertain; matches both
+///   static keys and resolved ALT keys in `tx.mentions`; emits each tx at most once per sub.
+/// - `signatureSubscribe`: fires once for verified results and auto-unsubscribes!
+/// - `Commitment.Finalized` block, logs, and signature subscriptions wait until root advances to `>= slot`.
+pub fn SubscriptionHub.publish_block(
+    mut hub: SubscriptionHub,
+    block: LiveBlockEvent,
+    txs: [LiveTxEvent],
+) {
+    // NEVER re-emit a missed / backfilled block as if it were new (docs/rpc.md Section 8).
+    if block.is_backfill || (hub.highest_live_block_slot > 0 && block.slot <= hub.highest_live_block_slot) {
+        return
+    }
+    hub.highest_live_block_slot = block.slot
+
+    // Track recent blocks so `publish_final(slot)` can notify every newly finalized block in order.
+    while hub.recent_blocks.back() is .Some(newest_b) {
+        if newest_b >= block.slot {
+            let _ = hub.recent_blocks.pop_back()
+        } else {
+            break
+        }
+    }
+    while hub.recent_blocks.len() >= FINALIZED_DEPTH_SLOTS {
+        let _ = hub.recent_blocks.pop_front()
+    }
+    hub.recent_blocks.push_back(block.slot)
+
+    let rooted_slot = block.slot.saturating_sub(FINALIZED_DEPTH_SLOTS)
+
+    // Record known verified results in hub's bounded cache.
+    for tx in txs {
+        if !is_unexecuted_or_synthetic_tx(tx) {
+            let is_fin = hub.last_root_slot > 0 && tx.slot <= hub.last_root_slot
+            hub.record_known_signature(tx.signature, tx.slot, tx.err, true, is_fin)
+        }
+    }
+
+    let deliveries: Vec<(u64, str)> = []
+
+    // 1. slotNotification
+    if !hub.slot_subs.is_empty() {
+        let slot_sent_early = hub.early_slots_set.contains(block.slot)
+        let root_val = std.num.max(rooted_slot, std.num.min(hub.last_root_slot, block.slot))
+        let res = codec.JsonValue.Object([
+            ("parent", codec.JsonValue.Uint(block.parent_slot)),
+            ("root", codec.JsonValue.Uint(root_val)),
+            ("slot", codec.JsonValue.Uint(block.slot)),
+        ])
+        let res_str = codec.json_to_str(res)
+        for sub in hub.slot_subs {
+            if slot_sent_early && sub.commitment == Commitment.Processed {
+                continue
+            }
+            deliveries.push((
+                sub.client_id,
+                build_notification_json("slotNotification", res_str, sub.sub_id),
+            ))
+        }
+    }
+
+    // 2 & 3. Confirmed / Processed blockNotification & logsNotification
+    collect_block_and_logs_deliveries(hub, block, txs, false, mut deliveries)
+
+    // Buffer block for Commitment.Finalized blockSubscribe / logsSubscribe if any are active.
+    if hub.finalized_block_logs_subs > 0 {
+        let txs_c: Vec<LiveTxEvent> = Vec.with_capacity(txs.len())
+        for t in txs { txs_c.push(clone_live_tx(t)) }
+        if hub.pending_finalized_blocks.len() < 256 {
+            hub.pending_finalized_blocks.push(PendingFinalizedBlock {
+                block: clone_live_block(block),
+                txs: move txs_c,
+            })
+        }
+    }
+
+    // 4. One-shot signatureNotification removal for verified transactions (Confirmed/Processed now, Finalized at root)
+    if !hub.signature_idx.is_empty() {
+        for tx in txs {
+            if is_unexecuted_or_synthetic_tx(tx) {
+                continue
+            }
+            let already_fin = hub.last_root_slot > 0 && tx.slot <= hub.last_root_slot
+            fire_matching_signature_subs(mut hub, tx.signature, tx.slot, tx.err, already_fin, mut deliveries)
+        }
+    }
+
+    for pair in deliveries {
+        let _ = deliver_to_client(mut hub, pair.0, pair.1)
+    }
+
+    // 5. Advance monotonic rootNotification & flush newly finalized subscriptions if rooted_slot advanced
+    if rooted_slot > 0 && rooted_slot > hub.last_root_slot {
+        hub.publish_root(rooted_slot)
+    }
+}
+
+/// Directly fires one-shot `signatureNotification` for everyone waiting on `signature` and
+/// auto-unsubscribes them cleanly (`Commitment.Finalized` waits for `publish_root(>= slot)`
+/// unless `slot <= last_root_slot`).
+pub fn SubscriptionHub.publish_signature_result(
+    mut hub: SubscriptionHub,
+    signature: codec.Signature,
+    slot: u64,
+    err: Option<str>,
+) {
+    let already_fin = hub.last_root_slot > 0 && slot <= hub.last_root_slot
+    hub.record_known_signature(signature, slot, err, true, already_fin)
+    if !hub.signature_idx.contains(signature) {
+        return
+    }
+    let deliveries: Vec<(u64, str)> = []
+    fire_matching_signature_subs(mut hub, signature, slot, err, already_fin, mut deliveries)
+    for pair in deliveries {
+        let _ = deliver_to_client(mut hub, pair.0, pair.1)
+    }
+}
+
+// ============================================================================
+// Vote1111 Instruction Parser (`voteSubscribe`)
+// ============================================================================
+
+/// Parses a single Solana Vote1111 instruction (opcodes 2, 6, 9, 10, 12, 13, 14, 15).
+pub fn parse_vote_instruction_event(
+    signature: codec.Signature,
+    vote_pubkey: codec.Key,
+    ix_data: [u8],
+) -> Option<LiveVoteEvent> {
+    if ix_data.len() < 4 {
+        return .None
+    }
+    let opcode = std.bytes.load_u32_le(ix_data, 0)
+    let r = std.bytes.Reader.new(ix_data[4..ix_data.len()])
+
+    if opcode == 2u32 || opcode == 6u32 {
+        let .Some(count) = r.u64_le() else { return .None }
+        if count > 1_024 || count * 8 > r.remaining() { return .None }
+        let slots: Vec<u64> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let .Some(s) = r.u64_le() else { return .None }
+            slots.push(s)
+        }
+        let .Some(h_slice) = r.take(32) else { return .None }
+        let .Ok(hash_key) = try codec.Key.from_slice(h_slice, 0) else { return .None }
+        let .Some(ts_tag) = r.u8() else { return .None }
+        let timestamp: Option<i64> = if ts_tag == 0u8 {
+            .None
+        } else if ts_tag == 1u8 {
+            let .Some(tv) = r.u64_le() else { return .None }
+            .Some(tv.cast_signed())
+        } else {
+            return .None
+        }
+        if opcode == 6u32 {
+            let .Some(_) = r.take(32) else { return .None }
+        }
+        return .Some(LiveVoteEvent { vote_pubkey, signature, hash: hash_key, slots: move slots, timestamp })
+    }
+
+    if opcode == 9u32 || opcode == 10u32 || opcode == 14u32 || opcode == 15u32 {
+        let .Some(count) = r.u64_le() else { return .None }
+        if count > 1_024 || count * 12 > r.remaining() { return .None }
+        let slots: Vec<u64> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let .Some(s) = r.u64_le() else { return .None }
+            let .Some(_) = r.u32_le() else { return .None }
+            slots.push(s)
+        }
+        let .Some(root_tag) = r.u8() else { return .None }
+        if root_tag == 1u8 {
+            let .Some(_) = r.u64_le() else { return .None }
+        } else if root_tag != 0u8 {
+            return .None
+        }
+        let .Some(h_slice) = r.take(32) else { return .None }
+        let .Ok(hash_key) = try codec.Key.from_slice(h_slice, 0) else { return .None }
+        let .Some(ts_tag) = r.u8() else { return .None }
+        let timestamp: Option<i64> = if ts_tag == 0u8 {
+            .None
+        } else if ts_tag == 1u8 {
+            let .Some(tv) = r.u64_le() else { return .None }
+            .Some(tv.cast_signed())
+        } else {
+            return .None
+        }
+        if opcode == 14u32 || opcode == 15u32 {
+            let .Some(_) = r.take(32) else { return .None }
+        }
+        if opcode == 10u32 || opcode == 15u32 {
+            let .Some(_) = r.take(32) else { return .None }
+        }
+        return .Some(LiveVoteEvent { vote_pubkey, signature, hash: hash_key, slots: move slots, timestamp })
+    }
+
+    if opcode == 12u32 || opcode == 13u32 {
+        let .Some(root) = r.u64_le() else { return .None }
+        let .Ok(count) = try codec.read_short_vec_len(mut r) else { return .None }
+        if count > 1_024 || count * 2 > r.remaining() { return .None }
+        let prev_slot: u64 = if root == std.u64.MAX { 0 } else { root }
+        let slots: Vec<u64> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let delta: u64 = 0
+            let shift: u32 = 0
+            let ok = false
+            for i in 0..10 {
+                let .Some(b) = r.u8() else { return .None }
+                if i == 9 && (b & 0xfe) != 0 { return .None }
+                delta = delta | ((b & 0x7fu8).to_u64() << shift)
+                if (b & 0x80u8) == 0 {
+                    ok = true
+                    break
+                }
+                shift += 7
+            }
+            if !ok { return .None }
+            let .Some(_) = r.u8() else { return .None }
+            if prev_slot > std.u64.MAX - delta { return .None }
+            prev_slot += delta
+            slots.push(prev_slot)
+        }
+        let .Some(h_slice) = r.take(32) else { return .None }
+        let .Ok(hash_key) = try codec.Key.from_slice(h_slice, 0) else { return .None }
+        let .Some(ts_tag) = r.u8() else { return .None }
+        let timestamp: Option<i64> = if ts_tag == 0u8 {
+            .None
+        } else if ts_tag == 1u8 {
+            let .Some(tv) = r.u64_le() else { return .None }
+            .Some(tv.cast_signed())
+        } else {
+            return .None
+        }
+        if opcode == 13u32 {
+            let .Some(_) = r.take(32) else { return .None }
+        }
+        return .Some(LiveVoteEvent { vote_pubkey, signature, hash: hash_key, slots: move slots, timestamp })
+    }
+    .None
+}
+
+/// Extracts all valid Vote1111 events from a raw Solana wire transaction.
+pub fn extract_votes_from_raw_tx(raw_tx: [u8]) -> Vec<LiveVoteEvent> {
+    let .Ok(parsed) = try codec.parse_transaction(raw_tx) else { return [] }
+    if parsed.signatures.is_empty() { return [] }
+    let sig = parsed.signatures[0]
+    let out: Vec<LiveVoteEvent> = []
+    for ix in parsed.instructions {
+        let pidx = ix.program_id_index.to_u64()
+        if pidx >= parsed.account_keys.len() || parsed.account_keys[pidx] != codec.VOTE_PROGRAM_ID {
+            continue
+        }
+        if ix.accounts.is_empty() { continue }
+        let vidx = ix.accounts[0].to_u64()
+        if vidx >= parsed.account_keys.len() { continue }
+        if parse_vote_instruction_event(sig, parsed.account_keys[vidx], ix.data.view_of()) is .Some(ev) {
+            out.push(move ev)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Small Slice Utilities
+// ============================================================================
+
+priv fn is_blood_spec_config_obj(v: codec.JsonValue) -> bool {
+    match v {
+        .Null => true,
+        .Object(_) => v.get_field_view("mentions") is .None,
+        _ => false,
+    }
+}
+
+priv fn clone_opt_str(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv fn slice_contains_key(keys: [codec.Key], want: codec.Key) -> bool {
+    for k in keys {
+        if k == want { return true }
+    }
+    false
+}
+
+priv fn all_keys_equal(keys: [codec.Key], want: codec.Key) -> bool {
+    for k in keys {
+        if k != want { return false }
+    }
+    true
+}

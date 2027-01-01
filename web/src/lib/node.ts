@@ -140,7 +140,7 @@ export function parseProphetStats(raw: unknown): ProphetStats | null {
  *   [5]      flags (u8, bit 0 = strict)
  *   [6..14]  epoch (u64 LE)
  *   [14..16] count (u16 LE, 1..=256)
- * Matches `node/schedule.blood` (`Schedule.apply_bsch`) and `state/src/schedule.rs` byte-for-byte.
+ * Matches `node/schedule.blood` (`Schedule.apply_bsch`) and `state/pkg/leaders/schedule.blood` byte-for-byte.
  */
 export function parseBschHeader(bytes: Uint8Array): BschHeader | null {
   if (!(bytes instanceof Uint8Array)) return null;

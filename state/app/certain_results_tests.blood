@@ -1,0 +1,243 @@
+namespace state_app
+
+/// The certain blocks that wait in the channel, as (slot, [(rank, err, logs_known)]).
+priv fn cr_told(ch: evloop.WakingChannel<EngineResultsNotify>) -> Vec<(u64, Vec<(u32, bool, bool)>)> {
+    let notes: Vec<EngineResultsNotify> = []
+    let _ = ch.drain(mut notes)
+    let out: Vec<(u64, Vec<(u32, bool, bool)>)> = []
+    for n in notes {
+        if n is .CertainBlock { slot, txs, .. } {
+            let row: Vec<(u32, bool, bool)> = []
+            for t in txs { row.push((t.rank, t.err is .Some(_), t.logs_known)) }
+            out.push((slot, move row))
+        }
+    }
+    out
+}
+
+priv fn cr_note(slot: u64) -> EngineResultsNotify {
+    EngineResultsNotify.CertainBlock {
+        slot,
+        is_finalized: true,
+        block: streams.LiveBlockEvent { slot, parent_slot: slot - 1u64, blockhash: "", block_time: .None, tx_count: 0u32, signatures: [] },
+        txs: [],
+    }
+}
+
+test "certain results: every settled transaction is told, in the order of the chain, each block once" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("certain_told")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let s0 = 7_000u64
+        let s1 = 7_001u64
+        let s2 = 7_002u64
+        let payer = er_test_key(0x91u8, 1u64)
+        let recip = er_test_key(0x91u8, 2u64)
+        let bh0 = er_test_key(0x92u8, s0)
+        let bh1 = er_test_key(0x92u8, s1)
+        let bh2 = er_test_key(0x92u8, s2)
+        let sig10 = er_test_sig(s1, 0u32)
+        let sig11 = er_test_sig(s1, 1u32)
+        let sig20 = er_test_sig(s2, 0u32)
+        let sig21 = er_test_sig(s2, 1u32)
+        let (store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, s0, [(payer, 1_000_000u64), (recip, 50_000u64)])?
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+        hist_lock.with_mutex { mut h =>
+            er_record_block(mut h, s0, s0 - 1u64, bh0, [])
+            er_record_block(mut h, s1, s0, bh1, [
+                (0u32, sig10, er_make_transfer_tx(sig10, payer, recip, bh0, 10_000u64)),
+                (1u32, sig11, er_make_transfer_tx(sig11, payer, recip, bh0, 20_000u64)),
+            ])
+            er_record_block(mut h, s2, s1, bh2, [
+                (0u32, sig20, er_make_transfer_tx(sig20, payer, recip, bh1, 30_000u64)),
+                (1u32, sig21, er_make_transfer_tx(sig21, payer, recip, bh1, 40_000u64)),
+            ])
+            for peer in ["http://198.51.100.61:8899", "http://198.51.100.62:8899"] {
+                let _ = h.record_peer_block(peer, s1, bh1, [
+                    history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig10), err_json: .None },
+                    history.ToldEnding { rank: 1u32, sig_prefix: er_sig_prefix20(sig11), err_json: .Some("{\"InstructionError\":[0,{\"Custom\":1}]}") },
+                ])
+            }
+            // The peers agree on the first transaction of the second block, not on the second one.
+            let _ = h.record_peer_block("http://198.51.100.61:8899", s2, bh2, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig20), err_json: .None },
+                history.ToldEnding { rank: 1u32, sig_prefix: er_sig_prefix20(sig21), err_json: .None },
+            ])
+            let _ = h.record_peer_block("http://198.51.100.62:8899", s2, bh2, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig20), err_json: .None },
+                history.ToldEnding { rank: 1u32, sig_prefix: er_sig_prefix20(sig21), err_json: .Some("{\"Custom\":7}") },
+            ])
+            h.refresh_settled()
+        }
+
+        // The judge found the engine right about the first transaction only.
+        let logs: Vec<Vec<u8>> = [b"Program log: hello".to_vec()]
+        let effects: Vec<tap.BresEffect> = [er_make_bres_effect(0u32, 1_000_000u64, 50_000u64, 985_000u64, 60_000u64, 5_000u64, .None, .Some(move logs))]
+        let judged: Vec<JudgedPackedBlock> = [JudgedPackedBlock {
+            slot: s1,
+            blockhash: bh1,
+            judge_indices: [0u64],
+            packed_effects: pack.zstd_compress(tap.encode_bres_effects_list(effects.view_of()).view_of(), 1)?,
+        }]
+
+        let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let stats = EngineListenerStats.new()
+        let ch = evloop.WakingChannel.new<EngineResultsNotify>(8u64, .None)
+        let tx: Option<evloop.WakingSink<EngineResultsNotify>> = .Some(ch.sink())
+        let stats_opt: Option<EngineListenerStats> = .Some(stats.share())
+        let no_stop: Option<evloop.StopFlag> = .None
+        let no_votor: Option<std.sync.Shared<std.sync.Atomic<u64>>> = .None
+        defer std.sync.Shared.release_mutex(move waiting_lock)
+        defer stats.release()
+        defer ch.release()
+        defer eng_release_opt_notify(move tx)
+        defer eng_release_opt_stats(move stats_opt)
+        defer eng_release_opt_stop(move no_stop)
+        defer eng_release_opt_atomic(move no_votor)
+        let sv = stores_cell.load()
+        defer std.sync.Shared.release(move sv)
+        let alt: Map<codec.Key, Option<Vec<codec.Key>>> = Map.new()
+        let dedup = EngJudgeWindowDedup.new()
+        let counts: Vec<bool> = [true]
+
+        let told = sv.with { v =>
+            eng_tell_certain_window(s0, s2, judged.view_of(), counts.view_of(), v.acct_view, v.acct_view, mut alt,
+                hist_lock, waiting_lock, tx, stats_opt, no_stop, no_votor, mut dedup)
+        }
+        assert told == CertainTold { blocks: 2u64, lost: 0u64 }
+        assert cr_told(ch) == [
+            (s1, [(0u32, false, true), (1u32, true, false)]),
+            (s2, [(0u32, false, false)]),
+        ]
+        assert stats.certain_told.load() == 2u64
+
+        // Told once is told for good.
+        let again = sv.with { v =>
+            eng_tell_certain_window(s0, s2, judged.view_of(), counts.view_of(), v.acct_view, v.acct_view, mut alt,
+                hist_lock, waiting_lock, tx, stats_opt, no_stop, no_votor, mut dedup)
+        }
+        assert again == CertainTold { blocks: 0u64, lost: 0u64 } && cr_told(ch).is_empty()
+
+        // While nobody listens nothing is built, and whoever comes later does not hear of it.
+        stats.results_wanted.store(0u64)
+        let quiet = EngJudgeWindowDedup.new()
+        let none = sv.with { v =>
+            eng_tell_certain_window(s0, s2, judged.view_of(), counts.view_of(), v.acct_view, v.acct_view, mut alt,
+                hist_lock, waiting_lock, tx, stats_opt, no_stop, no_votor, mut quiet)
+        }
+        assert none.blocks == 0u64 && cr_told(ch).is_empty() && quiet.has_emitted_certain(s2)
+    }
+}
+
+test "certain results: the next block waits for the clients a little, and one without room is not lost silently" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let stats = EngineListenerStats.new()
+        let stats_opt: Option<EngineListenerStats> = .Some(stats.share())
+        let ch = evloop.WakingChannel.new<EngineResultsNotify>(1u64, .None)
+        let tx = ch.sink()
+        let stop = evloop.StopFlag.new()
+        let stop_opt: Option<evloop.StopFlag> = .Some(stop.share())
+        defer stats.release()
+        defer eng_release_opt_stats(move stats_opt)
+        defer ch.release()
+        defer tx.release()
+        defer stop.release()
+        defer eng_release_opt_stop(move stop_opt)
+
+        // Nobody has taken the last four blocks: this one waits, but not for ever.
+        let _ = stats.certain_told.add(CERTAIN_BLOCKS_AHEAD)
+        let began = std.sys.Clock.now()
+        assert eng_hand_over_certain(tx, cr_note(10u64), stats_opt, stop_opt)
+        assert std.sys.Clock.now() - began >= CERTAIN_LONGEST_PAUSE_NS
+        assert stats.certain_told.load() == CERTAIN_BLOCKS_AHEAD + 1u64
+
+        // They are taken, but the channel is full, and then the server stops: the caller hears that it did not go out.
+        let _ = stats.certain_taken.add(CERTAIN_BLOCKS_AHEAD + 1u64)
+        stop.trigger()
+        assert !eng_hand_over_certain(tx, cr_note(11u64), stats_opt, stop_opt)
+        let left: Vec<EngineResultsNotify> = []
+        let _ = ch.drain(mut left)
+        assert left.len() == 1u64 && left[0] is .CertainBlock { slot: 10u64, .. }
+    }
+}
+
+test "certain results: blocks that no window covers are told as soon as the peers agree on them" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("certain_untold")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let s0 = 7_100u64
+        let s1 = 7_101u64
+        let payer = er_test_key(0x93u8, 1u64)
+        let recip = er_test_key(0x93u8, 2u64)
+        let bh0 = er_test_key(0x94u8, s0)
+        let bh1 = er_test_key(0x94u8, s1)
+        let sig = er_test_sig(s1, 0u32)
+        let (store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, s0, [(payer, 1_000_000u64), (recip, 50_000u64)])?
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+        hist_lock.with_mutex { mut h =>
+            er_record_block(mut h, s0, s0 - 1u64, bh0, [])
+            er_record_block(mut h, s1, s0, bh1, [(0u32, sig, er_make_transfer_tx(sig, payer, recip, bh0, 10_000u64))])
+        }
+        let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let engine_wrong = std.sync.Shared.new_atomic(0u64)
+        let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let stop_flag = evloop.StopFlag.new()
+        let ch = evloop.WakingChannel.new<EngineResultsNotify>(8u64, .None)
+        let tx: Option<evloop.WakingSink<EngineResultsNotify>> = .Some(ch.sink())
+        let no_stats: Option<EngineListenerStats> = .None
+        let no_votor: Option<std.sync.Shared<std.sync.Atomic<u64>>> = .None
+        defer std.sync.Shared.release_mutex(move first_words_lock)
+        defer std.sync.Shared.release_atomic(move engine_wrong)
+        defer std.sync.Shared.release_mutex(move waiting_lock)
+        defer stop_flag.release()
+        defer ch.release()
+        defer eng_release_opt_notify(move tx)
+        defer eng_release_opt_stats(move no_stats)
+        defer eng_release_opt_atomic(move no_votor)
+        let ring: Vec<EngPinnedPicture> = Vec.new_linear()
+        defer eng_release_pinned_ring(move ring)
+        let jstate = EngJudgeLoopState.new()
+        let timing = EngineListenerTiming.production()
+
+        let _ = eng_judge_step(mut ring, mut jstate, timing, stores_cell, meta_cell, hist_lock, hist_write_lock,
+            chain_lock, first_words_lock, engine_wrong, waiting_lock, tx, no_votor, no_stats, stop_flag)
+        assert jstate.closed_up_to == s0
+
+        // The accounts are read anew from a full snapshot at the next block: no window goes across it.
+        chain_lock.with_mutex { mut cm => cm.exact.set_full_slot(s1) }
+        er_publish_test_layer(dir, mut store, stores_cell, meta_cell, chain_lock, s0, s1, s1, [])?
+        let _ = eng_judge_step(mut ring, mut jstate, timing, stores_cell, meta_cell, hist_lock, hist_write_lock,
+            chain_lock, first_words_lock, engine_wrong, waiting_lock, tx, no_votor, no_stats, stop_flag)
+        assert ring.len() == 1u64 && ring[0].slot == s1
+        assert jstate.untold == (s0, s1)
+        let _ = eng_judge_step(mut ring, mut jstate, timing, stores_cell, meta_cell, hist_lock, hist_write_lock,
+            chain_lock, first_words_lock, engine_wrong, waiting_lock, tx, no_votor, no_stats, stop_flag)
+        assert cr_told(ch).is_empty()
+
+        hist_lock.with_mutex { mut h =>
+            for peer in ["http://198.51.100.61:8899", "http://198.51.100.62:8899"] {
+                let _ = h.record_peer_block(peer, s1, bh1, [
+                    history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig), err_json: .None },
+                ])
+            }
+            h.refresh_settled()
+            assert h.settled_slot() == s1
+        }
+        for _ in 0u64..2u64 {
+            let _ = eng_judge_step(mut ring, mut jstate, timing, stores_cell, meta_cell, hist_lock, hist_write_lock,
+                chain_lock, first_words_lock, engine_wrong, waiting_lock, tx, no_votor, no_stats, stop_flag)
+        }
+        assert cr_told(ch) == [(s1, [(0u32, false, false)])]
+        assert jstate.untold == (0u64, 0u64)
+    }
+}

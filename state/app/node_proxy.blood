@@ -1,0 +1,2242 @@
+/// Multi-threaded `/v1/*`, `/state/v1/*`, legacy alias, Tier-1/Tier-2 proof, and bounded
+/// public HTTP proxy to `NODE_URL` (Findings 6.2 & 8.3).
+///
+/// Key invariants:
+/// - Handles every `/v1/*` and `/state/v1/*` route (including `/v1/proof/block/latest`,
+///   `/v1/proof/block/:slot`, `/v1/proof/tx/:sig`, `/v1/proof/epoch`, `/v1/proof/account/:pubkey`,
+///   GET & POST `/v1/alpenglow` and `/v1/alpenglow/...`, `/v1/bankhash`, `/v1/physics`,
+///   `/v1/physics/:slot`, `/v1/live`, `/v1/overview`, `/v1/slot`, `/v1/blockhash`, `/v1/fees`,
+///   `/v1/tip-floor`, `/v1/schedule`, `/v1/tx/:sig`, `/v1/block/:slot`, `/v1/shreds`,
+///   `/v1/spec/status`, `/v1/trace/:sig`, `/v1/trace/replay`, `/v1/zk/status`).
+/// - Strictly refuses unsafe path traversal/normalization tricks (`..`, `/./`, `%2e`/`%2E`,
+///   `%2f`/`%2F`, `%5c`/`%5C`, `%00`, `\`, NUL/control bytes, `//`) and any internal/sensitive
+///   path (`/internal*`, `/tap*`, `/pipe*`, `/send*`, `/market/results*`, `/market/rpc/accounts*`,
+///   `/market/rpc/seed*`, and unknown `/state/*` including unknown `/state/v1/*`) with `404`.
+/// - Public pass-through proxy forwards ONLY explicitly allowlisted public node routes and NEVER
+///   attaches `cfg.send_key` (`X-Send-Key`); strips client-supplied `X-Send-Key`, never follows
+///   redirects, never logs `SEND_KEY`, and enforces `<= 16 MiB` response cap and `<= 4,000 ms`
+///   total connect+I/O deadline so an unreachable or stalled node never hangs a worker.
+/// - Never holds `hist_lock` and `chain_lock` simultaneously, and never holds any lock across TCP I/O.
+namespace state_app
+
+/// Maximum TCP connect timeout to `NODE_URL` (1,500 ms inside the 4,000 ms total budget).
+pub const NODE_PROXY_CONNECT_TIMEOUT_MS: u64 = 1_500u64
+
+/// Maximum total end-to-end connect + send + read deadline for `NODE_URL` proxy calls (4,000 ms).
+pub const NODE_PROXY_TOTAL_TIMEOUT_MS: u64 = 4_000u64
+
+/// Maximum upstream response body size accepted from `NODE_URL` (16 MiB).
+pub const NODE_PROXY_MAX_BODY_BYTES: u64 = 16_777_216u64
+
+/// Maximum incoming request body size forwarded to `NODE_URL` (16 MiB).
+pub const NODE_PROXY_MAX_REQ_BODY_BYTES: u64 = 16_777_216u64
+
+/// Maximum HTTP response header block size accepted from `NODE_URL` (32 KiB).
+pub const NODE_PROXY_MAX_HEADER_BYTES: u64 = 32_768u64
+
+priv const NODE_PROXY_IO_CHUNK_BYTES: u64 = 16_384u64
+priv const NODE_PROXY_POLL_TOKEN: u64 = 0x4e50_5258u64
+
+@derive(Eq)
+priv enum NodeProxyErr {
+    NotConfigured
+    BadUrl { msg: str }
+    BadRequest { msg: str }
+    Timeout
+    ConnectFailed { msg: str }
+    ResponseTooLarge { limit: u64 }
+    MalformedResponse { msg: str }
+    Io { msg: str }
+}
+
+priv fn np_err_status_and_msg(e: NodeProxyErr) -> (u16, str) {
+    match e {
+        .NotConfigured => (503u16, "NODE_URL is not configured"),
+        .BadUrl { msg } => (503u16, "invalid NODE_URL: ${msg}"),
+        .BadRequest { msg } => (400u16, msg.clone()),
+        .Timeout => (502u16, "upstream node timed out"),
+        .ConnectFailed { msg } => (502u16, "upstream node unreachable: ${msg}"),
+        .ResponseTooLarge { limit } => (502u16, "upstream node response exceeded ${limit} byte limit"),
+        .MalformedResponse { msg } => (502u16, "upstream node returned malformed HTTP response: ${msg}"),
+        .Io { msg } => (502u16, "upstream node I/O error: ${msg}"),
+    }
+}
+
+priv fn np_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn np_bytes_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if np_ascii_lower(a[i]) != np_ascii_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn np_bytes_contains_ci(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if hay.len() < needle.len() {
+        return false
+    }
+    let last = hay.len() - needle.len()
+    for i in 0u64..(last + 1u64) {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if np_ascii_lower(hay[i + j]) != np_ascii_lower(needle[j]) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn np_str_eq_ci(a: str, b: [u8]) -> bool {
+    let ab: [u8] = a
+    np_bytes_eq_ci(ab, b)
+}
+
+priv fn np_has_header_ctl(s: str) -> bool {
+    let raw: [u8] = s
+    for b in raw {
+        if b == '\r' || b == '\n' || b == '\0' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn np_has_target_ctl_or_space(s: str) -> bool {
+    let raw: [u8] = s
+    for b in raw {
+        if b <= 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Rejects path traversal, percent-encoded dot/slash/backslash/NUL, backslashes, control chars,
+/// and double slashes (`//`) so requests cannot normalize into `/internal`, `/tap`, or `/state`.
+priv fn np_is_unsafe_path(path: str) -> bool {
+    let raw: [u8] = path
+    if raw.is_empty() || raw[0] != '/' {
+        return true
+    }
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b <= 0x20u8 || b == 0x7fu8 || b == '\\' {
+            return true
+        }
+        if b == '/' && i + 1u64 < raw.len() && raw[i + 1u64] == '/' {
+            return true
+        }
+        if b == '.' && i + 1u64 < raw.len() && raw[i + 1u64] == '.' {
+            return true
+        }
+        if b == '/' && i + 1u64 < raw.len() && raw[i + 1u64] == '.' {
+            if i + 2u64 == raw.len() || raw[i + 2u64] == '/' {
+                return true
+            }
+        }
+        if b == '%' && i + 2u64 < raw.len() {
+            let h1 = np_ascii_lower(raw[i + 1u64])
+            let h2 = np_ascii_lower(raw[i + 2u64])
+            if (h1 == '2' && (h2 == 'e' || h2 == 'f'))
+                || (h1 == '5' && h2 == 'c')
+                || (h1 == '0' && h2 == '0')
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn np_path_has_prefix_segment_ci(path: str, prefix: [u8]) -> bool {
+    let raw: [u8] = path
+    if raw.len() < prefix.len() {
+        return false
+    }
+    if !np_bytes_eq_ci(raw[0u64..prefix.len()], prefix) {
+        return false
+    }
+    raw.len() == prefix.len() || raw[prefix.len()] == '/'
+}
+
+/// Returns `true` if `path` targets any internal or sensitive `blood-node` endpoint that MUST
+/// NEVER be reachable via the HTTP proxy (`/internal*`, `/tap*`, `/pipe*`, `/send*`,
+/// `/market/results*`, `/market/rpc/accounts*`, `/market/rpc/seed*`).
+priv fn np_is_forbidden_node_path(path: str) -> bool {
+    np_is_unsafe_path(path)
+        || np_path_has_prefix_segment_ci(path, b"/internal")
+        || np_path_has_prefix_segment_ci(path, b"/tap")
+        || np_path_has_prefix_segment_ci(path, b"/pipe")
+        || np_path_has_prefix_segment_ci(path, b"/send")
+        || np_path_has_prefix_segment_ci(path, b"/market/results")
+        || np_path_has_prefix_segment_ci(path, b"/market/rpc/accounts")
+        || np_path_has_prefix_segment_ci(path, b"/market/rpc/seed")
+}
+
+/// Returns `true` if `path` is forbidden on generic public proxy pass-through (all sensitive
+/// node paths plus any `/state` or `/state/*` path).
+priv fn np_is_forbidden_proxy_path(path: str) -> bool {
+    np_is_forbidden_node_path(path) || np_path_has_prefix_segment_ci(path, b"/state")
+}
+
+/// Explicit allowlist of public, unauthenticated `blood-node` routes eligible for public
+/// pass-through proxying (never attaches `X-Send-Key`).
+priv fn np_is_allowed_public_node_passthrough(method: str, path: str) -> bool {
+    if np_is_forbidden_proxy_path(path) {
+        return false
+    }
+    if method == "GET" || method == "HEAD" || method == "OPTIONS" {
+        if path == "/nodes" || path == "/coins" || path == "/schedule" || path == "/finality" {
+            return true
+        }
+        if match_single_param_mt(path, "/coin/") is .Some(_) {
+            return true
+        }
+        if match_single_param_mt(path, "/sent/") is .Some(_) {
+            return true
+        }
+        if match_single_param_mt(path, "/blockhash/") is .Some(_) {
+            return true
+        }
+        if path.starts_with("/market/") && path.len() > 8u64 {
+            let pbytes: [u8] = path
+            if std.bytes.find_byte(pbytes, 0u64, pbytes.len(), '%') == pbytes.len() {
+                return true
+            }
+        }
+        return false
+    }
+    if method == "POST" {
+        return path == "/market/rpc/statuses"
+            || path == "/market/rpc/simulate"
+            || path == "/market/rpc/simulate-bundle"
+    }
+    false
+}
+
+priv fn np_trim_ows(raw: [u8]) -> [u8] {
+    let from: u64 = 0u64
+    let to: u64 = raw.len()
+    while from < to && (raw[from] == ' ' || raw[from] == '\t') {
+        from += 1u64
+    }
+    while to > from && (raw[to - 1u64] == ' ' || raw[to - 1u64] == '\t') {
+        to -= 1u64
+    }
+    raw[from..to]
+}
+
+priv fn np_parse_u64_strict(raw: [u8]) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 20u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for b in raw {
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        let mul = std.u64.checked_mul(acc, 10u64) catch { std.Overflow => return .None }
+        acc = std.u64.checked_add(mul, d) catch { std.Overflow => return .None }
+    }
+    .Some(acc)
+}
+
+priv fn np_resolve_addr(host: str, port: u16) -> Result<std.sys.SocketAddr, str> {
+    if host == "localhost" {
+        return .Ok(std.sys.SocketAddr.localhost(port))
+    }
+    match try std.sys.SocketAddr.parse_ip(host, port) {
+        .Ok(addr) => .Ok(addr),
+        .Err(_) => .Err("host must be an IPv4/IPv6 literal or localhost"),
+    }
+}
+
+priv struct ProxyHeadMeta {
+    status: u16
+    content_length: Option<u64>
+    is_chunked: bool
+    bodyless: bool
+    body_start: u64
+}
+
+priv fn np_inspect_response_head(
+    buf: [u8],
+    req_method: str,
+    max_body: u64,
+) -> Option<ProxyHeadMeta> fails { NodeProxyErr } {
+    let hdr_end = std.bytes.find(buf, 0u64, buf.len(), b"\r\n\r\n")
+    if hdr_end >= buf.len() {
+        if buf.len() > NODE_PROXY_MAX_HEADER_BYTES {
+            fail NodeProxyErr.ResponseTooLarge { limit: NODE_PROXY_MAX_HEADER_BYTES }
+        }
+        return .None
+    }
+    if hdr_end > NODE_PROXY_MAX_HEADER_BYTES {
+        fail NodeProxyErr.ResponseTooLarge { limit: NODE_PROXY_MAX_HEADER_BYTES }
+    }
+
+    let head = buf[0u64..hdr_end]
+    let first_crlf = std.bytes.find(head, 0u64, head.len(), b"\r\n")
+    let status_line = head[0u64..first_crlf]
+    if status_line.len() < 12u64 {
+        fail NodeProxyErr.MalformedResponse { msg: "truncated status line" }
+    }
+    if !status_line[0u64..8u64].eq(b"HTTP/1.1") && !status_line[0u64..8u64].eq(b"HTTP/1.0") {
+        fail NodeProxyErr.MalformedResponse { msg: "unsupported HTTP version" }
+    }
+    if status_line[8] != ' ' {
+        fail NodeProxyErr.MalformedResponse { msg: "malformed status line" }
+    }
+    if status_line.len() > 12u64 && status_line[12] != ' ' {
+        fail NodeProxyErr.MalformedResponse { msg: "missing space after HTTP status code" }
+    }
+    for i in 0u64..status_line.len() {
+        let sb = status_line[i]
+        if (sb < 0x20u8 && sb != '\t') || sb == 0x7fu8 {
+            fail NodeProxyErr.MalformedResponse { msg: "control byte in HTTP status line" }
+        }
+    }
+    let .Some(code_u64) = np_parse_u64_strict(status_line[9u64..12u64]) else {
+        fail NodeProxyErr.MalformedResponse { msg: "invalid HTTP status code" }
+    }
+    if code_u64 < 100u64 || code_u64 > 599u64 {
+        fail NodeProxyErr.MalformedResponse { msg: "HTTP status code out of range" }
+    }
+    let status = code_u64.to_u16()
+    let bodyless = req_method == "HEAD"
+        || (status >= 100u16 && status < 200u16)
+        || status == 204u16
+        || status == 304u16
+
+    let content_length: Option<u64> = .None
+    let is_chunked = false
+    let pos = if first_crlf < head.len() { first_crlf + 2u64 } else { head.len() }
+    let hdr_count: u64 = 0u64
+    while pos < head.len() {
+        hdr_count += 1u64
+        if hdr_count > 128u64 {
+            fail NodeProxyErr.MalformedResponse { msg: "too many response headers" }
+        }
+        let line_end = std.bytes.find(head, pos, head.len(), b"\r\n")
+        let line = head[pos..line_end]
+        pos = if line_end < head.len() { line_end + 2u64 } else { head.len() }
+        if line.is_empty() {
+            continue
+        }
+        let colon = std.bytes.find_byte(line, 0u64, line.len(), ':')
+        if colon == 0u64 || colon >= line.len() {
+            fail NodeProxyErr.MalformedResponse { msg: "malformed response header line" }
+        }
+        let name = line[0u64..colon]
+        let val = np_trim_ows(line[(colon + 1u64)..line.len()])
+        if np_bytes_eq_ci(name, b"content-length") {
+            let .Some(cl) = np_parse_u64_strict(val) else {
+                fail NodeProxyErr.MalformedResponse { msg: "invalid Content-Length header" }
+            }
+            if content_length is .Some(prev) {
+                if prev != cl {
+                    fail NodeProxyErr.MalformedResponse { msg: "conflicting Content-Length headers" }
+                }
+            }
+            if !bodyless && cl > max_body {
+                fail NodeProxyErr.ResponseTooLarge { limit: max_body }
+            }
+            content_length = .Some(cl)
+        } else if np_bytes_eq_ci(name, b"transfer-encoding") {
+            if np_bytes_contains_ci(val, b"chunked") {
+                is_chunked = true
+            }
+        }
+    }
+
+    if is_chunked && content_length is .Some(_) {
+        fail NodeProxyErr.MalformedResponse { msg: "response has both Transfer-Encoding and Content-Length" }
+    }
+
+    .Some(ProxyHeadMeta {
+        status,
+        content_length,
+        is_chunked,
+        bodyless,
+        body_start: hdr_end + 4u64,
+    })
+}
+
+/// Parses a `HEAD` response header block directly without expecting any message body
+/// (RFC 9110 section 9.3.2: a `HEAD` response never carries a body even when
+/// `Content-Length > 0` or `Transfer-Encoding: chunked` is present).
+priv fn np_parse_head_only_response(head: [u8], status: u16) -> http.HttpResponse fails { NodeProxyErr } {
+    let first_crlf = std.bytes.find(head, 0u64, head.len(), b"\r\n")
+    let pos = if first_crlf < head.len() { first_crlf + 2u64 } else { head.len() }
+    let headers: Vec<(str, str)> = []
+    while pos < head.len() {
+        let line_end = std.bytes.find(head, pos, head.len(), b"\r\n")
+        let line = head[pos..line_end]
+        pos = if line_end < head.len() { line_end + 2u64 } else { head.len() }
+        if line.is_empty() {
+            fail NodeProxyErr.MalformedResponse { msg: "unexpected empty line in HEAD response headers" }
+        }
+        if line[0] == ' ' || line[0] == '\t' {
+            fail NodeProxyErr.MalformedResponse { msg: "obsolete header folding in HEAD response" }
+        }
+        let colon = std.bytes.find_byte(line, 0u64, line.len(), ':')
+        if colon == 0u64 || colon >= line.len() {
+            fail NodeProxyErr.MalformedResponse { msg: "malformed HEAD response header line" }
+        }
+        let name_raw = line[0u64..colon]
+        let val_raw = np_trim_ows(line[(colon + 1u64)..line.len()])
+        let name_buf = std.bytes.Bytes.with_capacity(name_raw.len())
+        for i in 0u64..name_raw.len() {
+            let b = name_raw[i]
+            if b <= 0x20u8 || b >= 0x7fu8 || b == ':' {
+                fail NodeProxyErr.MalformedResponse { msg: "invalid character in HEAD response header name" }
+            }
+            name_buf.push_byte(np_ascii_lower(b))
+        }
+        for i in 0u64..val_raw.len() {
+            let b = val_raw[i]
+            if (b < 0x20u8 && b != '\t') || b == 0x7fu8 {
+                fail NodeProxyErr.MalformedResponse { msg: "control byte in HEAD response header value" }
+            }
+        }
+        let name_str = match try std.bytes.to_str(name_buf.view_of()) {
+            .Ok(s) => move s,
+            .Err(_) => fail NodeProxyErr.MalformedResponse { msg: "invalid UTF-8 in HEAD response header name" },
+        }
+        let val_str = match try std.bytes.to_str(val_raw) {
+            .Ok(s) => move s,
+            .Err(_) => fail NodeProxyErr.MalformedResponse { msg: "invalid UTF-8 in HEAD response header value" },
+        }
+        headers.push((move name_str, move val_str))
+    }
+    http.HttpResponse {
+        status,
+        headers: move headers,
+        body: [],
+    }
+}
+
+priv fn np_should_forward_req_header(name: str) -> bool {
+    np_str_eq_ci(name, b"content-type")
+        || np_str_eq_ci(name, b"accept")
+        || np_str_eq_ci(name, b"user-agent")
+        || np_str_eq_ci(name, b"range")
+        || np_str_eq_ci(name, b"if-none-match")
+        || np_str_eq_ci(name, b"if-modified-since")
+        || np_str_eq_ci(name, b"x-blood-proof")
+}
+
+priv fn np_should_copy_resp_header(name: str) -> bool {
+    if np_str_eq_ci(name, b"connection")
+        || np_str_eq_ci(name, b"keep-alive")
+        || np_str_eq_ci(name, b"transfer-encoding")
+        || np_str_eq_ci(name, b"content-length")
+        || np_str_eq_ci(name, b"content-encoding")
+        || np_str_eq_ci(name, b"upgrade")
+        || np_str_eq_ci(name, b"proxy-authenticate")
+        || np_str_eq_ci(name, b"proxy-authorization")
+        || np_str_eq_ci(name, b"te")
+        || np_str_eq_ci(name, b"trailer")
+        || np_str_eq_ci(name, b"x-send-key")
+    {
+        return false
+    }
+    let nb: [u8] = name
+    if nb.len() >= 15u64 && np_bytes_eq_ci(nb[0u64..15u64], b"access-control-") {
+        return false
+    }
+    np_str_eq_ci(name, b"content-type")
+        || np_str_eq_ci(name, b"cache-control")
+        || np_str_eq_ci(name, b"etag")
+        || np_str_eq_ci(name, b"last-modified")
+        || np_str_eq_ci(name, b"retry-after")
+        || np_str_eq_ci(name, b"location")
+        || np_str_eq_ci(name, b"content-disposition")
+        || (nb.len() >= 8u64 && np_bytes_eq_ci(nb[0u64..8u64], b"x-blood-"))
+}
+
+priv fn np_build_request_bytes(
+    ep: LiveNodeEndpoint,
+    method: str,
+    target: str,
+    in_headers: [(str, str)],
+    body: [u8],
+    send_key: str,
+) -> std.bytes.Bytes fails { NodeProxyErr } {
+    if target.is_empty() || target.byte(0u64) != '/' || np_has_target_ctl_or_space(target) {
+        fail NodeProxyErr.BadRequest { msg: "invalid request target" }
+    }
+    if method.is_empty() || np_has_target_ctl_or_space(method) {
+        fail NodeProxyErr.BadRequest { msg: "invalid HTTP method" }
+    }
+    if body.len() > NODE_PROXY_MAX_REQ_BODY_BYTES {
+        fail NodeProxyErr.BadRequest { msg: "request body exceeds maximum proxy limit" }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    out.push_str(method)
+    out.push_byte(' ')
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    if ep.host.contains(":") {
+        out.push_byte('[')
+        out.push_str(ep.host)
+        out.push_byte(']')
+    } else {
+        out.push_str(ep.host)
+    }
+    out.push_byte(':')
+    out.push_u64(ep.port.to_u64())
+    out.push_str("\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
+
+    // Forward safe client headers only (never client-supplied X-Send-Key or hop-by-hop headers).
+    let has_ua = false
+    for i in 0u64..in_headers.len() {
+        let hk = in_headers[i].0
+        let hv = in_headers[i].1
+        if !np_should_forward_req_header(hk) {
+            continue
+        }
+        if np_has_header_ctl(hk) || np_has_header_ctl(hv) {
+            continue
+        }
+        if np_str_eq_ci(hk, b"user-agent") {
+            has_ua = true
+        }
+        out.push_str(hk)
+        out.push_str(": ")
+        out.push_str(hv)
+        out.push_str("\r\n")
+    }
+    if !has_ua {
+        out.push_str("User-Agent: blood-state-proxy/0.1\r\n")
+    }
+    if !send_key.is_empty() && !np_has_header_ctl(send_key) {
+        out.push_str("X-Send-Key: ")
+        out.push_str(send_key)
+        out.push_str("\r\n")
+    }
+    if method == "POST" || method == "PUT" || method == "PATCH" || !body.is_empty() {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len())
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if !body.is_empty() {
+        out.push_bytes(body)
+    }
+    out
+}
+
+priv fn np_poll_wait_until(
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) needs { std.sys.Poll } fails { NodeProxyErr } {
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline_ns {
+            fail NodeProxyErr.Timeout
+        }
+        let rem = deadline_ns - now
+        events.clear()
+        match try std.sys.Poll.wait(mut poller, mut events, .Some(rem)) {
+            .Ok(n_ev) => {
+                if n_ev > 0u64 {
+                    return
+                }
+                if std.perf.now_ns() >= deadline_ns {
+                    fail NodeProxyErr.Timeout
+                }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                match kind {
+                    .Other { code } => {
+                        if code == 4i32 {
+                            continue
+                        }
+                        fail NodeProxyErr.Io { msg: "poll errno ${code}" }
+                    },
+                    .TimedOut => fail NodeProxyErr.Timeout,
+                    _ => fail NodeProxyErr.Io { msg: kind.message() },
+                }
+            },
+        }
+    }
+}
+
+/// Sends one HTTP/1.1 request to `NODE_URL` using non-blocking sockets + `std.sys.Poll`
+/// with strict `<= timeout_ms` total deadline and strict `<= max_body` pre-allocation cap.
+/// Never follows redirects and never logs or echoes `send_key`.
+priv fn np_node_http_exchange(
+    node_url: str,
+    send_key: str,
+    method: str,
+    path_and_query: str,
+    in_headers: [(str, str)],
+    body: [u8],
+    timeout_ms: u64,
+    max_body: u64,
+) -> http.HttpResponse needs { std.sys.Net, std.sys.Poll } fails { NodeProxyErr } {
+    let trimmed_url = node_url.trim()
+    if trimmed_url.is_empty() {
+        fail NodeProxyErr.NotConfigured
+    }
+    let ep = match parse_live_node_url(trimmed_url) {
+        .Ok(e) => move e,
+        .Err(msg) => fail NodeProxyErr.BadUrl { msg },
+    }
+    let addr = match np_resolve_addr(ep.host, ep.port) {
+        .Ok(a) => a,
+        .Err(msg) => fail NodeProxyErr.BadUrl { msg },
+    }
+
+    let eff_timeout_ms: u64 = if timeout_ms == 0u64 || timeout_ms > NODE_PROXY_TOTAL_TIMEOUT_MS {
+        NODE_PROXY_TOTAL_TIMEOUT_MS
+    } else {
+        timeout_ms
+    }
+    let eff_max_body: u64 = if max_body == 0u64 || max_body > NODE_PROXY_MAX_BODY_BYTES {
+        NODE_PROXY_MAX_BODY_BYTES
+    } else {
+        max_body
+    }
+
+    let full_target = ep.path_for(path_and_query)
+    let req_buf = np_build_request_bytes(ep, method, full_target, in_headers, body, send_key)?
+
+    let start_ns = std.perf.now_ns()
+    let deadline_ns = start_ns.saturating_add(eff_timeout_ms.saturating_mul(1_000_000u64))
+
+    let conn_ms = std.num.min(NODE_PROXY_CONNECT_TIMEOUT_MS, eff_timeout_ms)
+    let conn_ts = std.os.Timespec {
+        sec: (conn_ms / 1_000u64).to_i64(),
+        nsec: ((conn_ms % 1_000u64) * 1_000_000u64).to_i64(),
+    }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(conn_ts))?
+    } catch {
+        e => {
+            if e.kind is .TimedOut {
+                fail NodeProxyErr.Timeout
+            }
+            fail NodeProxyErr.ConnectFailed { msg: e.kind.message() }
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => move p,
+        .Err(e) => fail NodeProxyErr.Io { msg: e.kind.message() },
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let tok = std.sys.Token { raw: NODE_PROXY_POLL_TOKEN }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let reg_mode: u8 = 0u8 // 0 = none, 1 = writable, 2 = readable
+
+    // 1. Write full HTTP/1.1 request within `deadline_ns`.
+    let sent: u64 = 0u64
+    while sent < req_buf.len() {
+        if std.perf.now_ns() >= deadline_ns {
+            fail NodeProxyErr.Timeout
+        }
+        match try std.sys.Net.send_from(fd, req_buf, sent) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fail NodeProxyErr.Io { msg: "peer closed during request write" }
+                }
+                sent += n
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    if reg_mode == 0u8 {
+                        if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Writable))) is .Err(pe) {
+                            fail NodeProxyErr.Io { msg: pe.kind.message() }
+                        }
+                        reg_mode = 1u8
+                    }
+                    np_poll_wait_until(mut poller, mut events, deadline_ns)?
+                } else if kind is .Other { code } && code == 4i32 {
+                    continue
+                } else {
+                    fail NodeProxyErr.Io { msg: kind.message() }
+                }
+            },
+        }
+    }
+
+    // 2. Read and parse complete HTTP/1.1 response within `deadline_ns` & `eff_max_body`.
+    let inbox = std.bytes.Bytes.with_capacity(4_096u64)
+    let head_meta: Option<ProxyHeadMeta> = .None
+    loop {
+        if head_meta is .None && !inbox.is_empty() {
+            head_meta = np_inspect_response_head(inbox.view_of(), method, eff_max_body)?
+        }
+
+        if head_meta is .Some(hm) {
+            if hm.bodyless {
+                // Per RFC 9110 section 9.3.2, a HEAD response has no message body even when
+                // `Content-Length > 0` or `Transfer-Encoding: chunked` is present.
+                if method == "HEAD" && inbox.len() >= hm.body_start {
+                    return np_parse_head_only_response(inbox.view_of()[0u64..(hm.body_start - 4u64)], hm.status)?
+                }
+                let parsed = try {
+                    http.parse_http_response(inbox.view_of(), eff_max_body)?
+                } catch {
+                    http.HttpError.BodyTooLarge { limit } => fail NodeProxyErr.ResponseTooLarge { limit },
+                    _ => fail NodeProxyErr.MalformedResponse { msg: "invalid bodyless response" },
+                }
+                if parsed is .Some((resp, _)) {
+                    return move resp
+                }
+            } else if hm.content_length is .Some(cl) {
+                let need_total = hm.body_start.saturating_add(cl)
+                if inbox.len() >= need_total {
+                    let parsed = try {
+                        http.parse_http_response(inbox.view_of(), eff_max_body)?
+                    } catch {
+                        http.HttpError.BodyTooLarge { limit } => fail NodeProxyErr.ResponseTooLarge { limit },
+                        _ => fail NodeProxyErr.MalformedResponse { msg: "invalid Content-Length response" },
+                    }
+                    if parsed is .Some((resp, _)) {
+                        return move resp
+                    }
+                }
+            } else if hm.is_chunked {
+                let chunked_cap = hm.body_start.saturating_add(eff_max_body).saturating_add(65_536u64)
+                if inbox.len() > chunked_cap {
+                    fail NodeProxyErr.ResponseTooLarge { limit: eff_max_body }
+                }
+                let parsed = try {
+                    http.parse_http_response(inbox.view_of(), eff_max_body)?
+                } catch {
+                    http.HttpError.BodyTooLarge { limit } => fail NodeProxyErr.ResponseTooLarge { limit },
+                    _ => fail NodeProxyErr.MalformedResponse { msg: "invalid chunked response" },
+                }
+                if parsed is .Some((resp, _)) {
+                    return move resp
+                }
+            } else {
+                let body_seen = inbox.len().saturating_sub(hm.body_start)
+                if body_seen > eff_max_body {
+                    fail NodeProxyErr.ResponseTooLarge { limit: eff_max_body }
+                }
+            }
+        }
+
+        let hard_cap: u64 = match head_meta {
+            .None => NODE_PROXY_MAX_HEADER_BYTES + 4u64,
+            .Some(hm) => {
+                if hm.content_length is .Some(cl) {
+                    hm.body_start.saturating_add(cl)
+                } else if hm.is_chunked {
+                    hm.body_start.saturating_add(eff_max_body).saturating_add(65_536u64)
+                } else {
+                    hm.body_start.saturating_add(eff_max_body).saturating_add(1u64)
+                }
+            },
+        }
+        if inbox.len() >= hard_cap {
+            fail NodeProxyErr.ResponseTooLarge { limit: eff_max_body }
+        }
+        if std.perf.now_ns() >= deadline_ns {
+            fail NodeProxyErr.Timeout
+        }
+
+        let want = std.num.min(NODE_PROXY_IO_CHUNK_BYTES, hard_cap - inbox.len())
+        match try std.sys.Net.recv_upto(fd, mut inbox, want) {
+            .Ok(got) => {
+                if got == 0u64 {
+                    if inbox.is_empty() {
+                        fail NodeProxyErr.Io { msg: "peer closed without HTTP response" }
+                    }
+                    let resp = try {
+                        http.parse_http_response_eof(inbox.view_of(), eff_max_body)?
+                    } catch {
+                        http.HttpError.BodyTooLarge { limit } => fail NodeProxyErr.ResponseTooLarge { limit },
+                        _ => fail NodeProxyErr.MalformedResponse { msg: "truncated HTTP response" },
+                    }
+                    return move resp
+                }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    if reg_mode == 0u8 {
+                        if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))) is .Err(pe) {
+                            fail NodeProxyErr.Io { msg: pe.kind.message() }
+                        }
+                        reg_mode = 2u8
+                    } else if reg_mode == 1u8 {
+                        if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))) is .Err(pe) {
+                            fail NodeProxyErr.Io { msg: pe.kind.message() }
+                        }
+                        reg_mode = 2u8
+                    }
+                    np_poll_wait_until(mut poller, mut events, deadline_ns)?
+                } else if kind is .Other { code } && code == 4i32 {
+                    continue
+                } else if kind is .TimedOut {
+                    fail NodeProxyErr.Timeout
+                } else {
+                    fail NodeProxyErr.Io { msg: kind.message() }
+                }
+            },
+        }
+    }
+}
+
+priv fn np_build_proxied_response(
+    move up: http.HttpResponse,
+    req_headers: [(str, str)],
+    default_cache_control: Option<str>,
+) -> http.HttpResponse {
+    let out_headers: Vec<(str, str)> = []
+    let has_cc = false
+    for i in 0u64..up.headers.len() {
+        let hk = up.headers[i].0
+        let hv = up.headers[i].1
+        if !np_should_copy_resp_header(hk) {
+            continue
+        }
+        if np_str_eq_ci(hk, b"cache-control") {
+            has_cc = true
+        }
+        out_headers.push((hk.clone(), hv.clone()))
+    }
+    if !has_cc {
+        if default_cache_control is .Some(cc) {
+            http.header_set(mut out_headers, "Cache-Control", cc)
+        }
+    }
+    let resp = http.HttpResponse {
+        status: up.status,
+        headers: move out_headers,
+        body: move up.body,
+    }
+    http.apply_cors_headers(mut resp)
+    if resp.header("content-type") is .Some(ct) {
+        let ct_bytes: [u8] = ct
+        if np_bytes_contains_ci(ct_bytes, b"json") || np_bytes_contains_ci(ct_bytes, b"text/") {
+            http.apply_zstd_if_accepted(req_headers, mut resp, ZSTD_MIN_RESPONSE_BYTES)
+        }
+    }
+    resp
+}
+
+priv fn np_target_with_query(path: str, query: str) -> str {
+    if query.is_empty() {
+        path.clone()
+    } else {
+        "${path}?${query}"
+    }
+}
+
+/// Bounded public pass-through HTTP proxy to `NODE_URL` with explicit target override, timeout,
+/// and body cap. Refuses unsafe/internal paths with `404` and NEVER attaches `cfg.send_key`.
+/// Returns `404` when `NODE_URL` is empty, `502`/`503` if upstream is invalid or unreachable.
+pub fn proxy_request_to_node_http_bounded(
+    cfg: ServerConfig,
+    req: http.HttpRequest,
+    target_path_override: Option<str>,
+    timeout_ms: u64,
+    max_body: u64,
+) -> http.HttpResponse needs { std.sys.Net, std.sys.Poll } {
+    if req.method == "OPTIONS" {
+        return rpc_options_preflight()
+    }
+    let base_path = match target_path_override {
+        .Some(p) => p,
+        .None => req.path.clone(),
+    }
+    let is_head = req.method == "HEAD"
+    if np_is_forbidden_proxy_path(base_path) {
+        let r = rest_error(404u16, "not found", req.headers)
+        if is_head { r.body = [] }
+        return r
+    }
+    if cfg.node_url.trim().is_empty() {
+        let r = rest_error(404u16, "not found", req.headers)
+        if is_head { r.body = [] }
+        return r
+    }
+    let target = np_target_with_query(base_path, req.query)
+    // SECURITY: NEVER attach `cfg.send_key` on unauthenticated public proxy pass-through.
+    let res = try np_node_http_exchange(
+        cfg.node_url,
+        "",
+        req.method,
+        target,
+        req.headers.view_of(),
+        req.body.view_of(),
+        timeout_ms,
+        max_body,
+    )
+    match move res {
+        .Ok(up) => np_build_proxied_response(move up, req.headers, .None),
+        .Err(err) => {
+            let (st, msg) = np_err_status_and_msg(err)
+            let r = rest_error(st, msg, req.headers)
+            if is_head { r.body = [] }
+            r
+        },
+    }
+}
+
+/// Clean bounded public pass-through HTTP proxy to `NODE_URL` (`<= 4s` timeout, `<= 16 MiB` cap,
+/// refuses sensitive/traversal paths with `404`, NEVER attaches `X-Send-Key`, preserves status &
+/// Content-Type, adds CORS).
+pub fn proxy_request_to_node_http(
+    cfg: ServerConfig,
+    req: http.HttpRequest,
+) -> http.HttpResponse needs { std.sys.Net, std.sys.Poll } {
+    proxy_request_to_node_http_bounded(
+        cfg,
+        req,
+        .None,
+        NODE_PROXY_TOTAL_TIMEOUT_MS,
+        NODE_PROXY_MAX_BODY_BYTES,
+    )
+}
+
+// ============================================================================
+// Path Normalization & Shared Helpers
+// ============================================================================
+
+/// Normalizes `/v1/*`, `/state/v1/*`, and all legacy aliases (including `/alpenglow/...`)
+/// onto canonical `/v1/*` paths. Rejects any path containing traversal or unsafe characters.
+pub fn normalize_v1_and_legacy_path_mt(path: str) -> Option<str> {
+    if np_is_unsafe_path(path) {
+        return .None
+    }
+    if path.starts_with("/v1/") {
+        return .Some(path.clone())
+    }
+    if path.starts_with("/state/v1/") {
+        return .Some(path[6u64..path.len()].clone())
+    }
+    if path == "/live" { return .Some("/v1/live") }
+    if path == "/blockhash" { return .Some("/v1/blockhash") }
+    if path == "/market/rpc/epoch" { return .Some("/v1/proof/epoch") }
+    if path == "/market/rpc/fees" { return .Some("/v1/fees") }
+    if path == "/market/explorer/overview" { return .Some("/v1/overview") }
+    if path == "/physics" { return .Some("/v1/physics") }
+    if path.starts_with("/physics/") {
+        if match_single_param_mt(path, "/physics/") is .Some(slot) {
+            return .Some("/v1/physics/${slot}")
+        }
+        return .None
+    }
+    if path == "/alpenglow" { return .Some("/v1/alpenglow") }
+    if path.starts_with("/alpenglow/") && path.len() > 11u64 {
+        return .Some("/v1${path}")
+    }
+    if path == "/market/bankhash" { return .Some("/v1/bankhash") }
+    .None
+}
+
+priv fn np_cm_head_slot(cm: ChainMetaState) -> u64 {
+    let a = std.num.max(cm.hist_tip_slot, cm.store_exact_slot)
+    let b = std.num.max(cm.exact.tip_slot, cm.bank_state.slot)
+    std.num.max(a, b)
+}
+
+priv fn np_cm_build_epoch_validators(cm: ChainMetaState, epoch: u64) -> Option<proof.EpochValidators> {
+    for i in 0u64..cm.bank_state.epoch_stakes.len() {
+        if cm.bank_state.epoch_stakes[i].0 == epoch {
+            let st_list = cm.bank_state.epoch_stakes[i].1.view_of()
+            let raw: Vec<(codec.Key, codec.Key, u64)> = Vec.with_capacity(st_list.len())
+            for j in 0u64..st_list.len() {
+                raw.push((st_list[j].vote_pubkey, st_list[j].node_pubkey, st_list[j].stake))
+            }
+            return proof.EpochValidators.from_frozen(epoch, raw.view_of(), cm.active_bls)
+        }
+    }
+    .None
+}
+
+priv fn np_build_chain_ctx(
+    now_ms: u64,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    need_full: bool,
+    votor_finalized_slot: u64,
+) -> rpc_chain.ChainContext {
+    let now_secs: Option<i64> = if now_ms > 0u64 { .Some((now_ms / 1_000u64).to_i64()) } else { .None }
+    chain_lock.with_mutex { cm =>
+        let ps = cm.proof_signer
+        let id_b58 = ps.pubkey_base58()
+        if need_full {
+            rpc_chain.ChainContext {
+                votor_finalized_slot,
+                now_unix_secs: now_secs,
+                identity_pubkey: .Some(move id_b58),
+                proof_signer: ps,
+                proof_store: .None,
+                fee_oracle: rpc_chain.FeeOracle.new(),
+                fee_prices: rpc_chain.fee_prices(cm.fee_oracle.blocks.view_of(), []),
+                cluster_nodes: [],
+            }
+        } else {
+            rpc_chain.ChainContext {
+                votor_finalized_slot,
+                now_unix_secs: now_secs,
+                identity_pubkey: .Some(move id_b58),
+                proof_signer: ps,
+                proof_store: .None,
+                fee_oracle: rpc_chain.FeeOracle.new(),
+                cluster_nodes: [],
+            }
+        }
+    }
+}
+
+priv fn np_build_epoch_validators_fallback(
+    epoch: u64,
+    sc: EpochStaticView,
+    active_bls: Option<proof.EpochBlsSet>,
+) -> Option<proof.EpochValidators> {
+    for i in 0u64..sc.epoch_stakes.len() {
+        if sc.epoch_stakes[i].0 == epoch {
+            let st_list = sc.epoch_stakes[i].1.view_of()
+            let raw: Vec<(codec.Key, codec.Key, u64)> = Vec.with_capacity(st_list.len())
+            for j in 0u64..st_list.len() {
+                raw.push((st_list[j].vote_pubkey, st_list[j].node_pubkey, st_list[j].stake))
+            }
+            return proof.EpochValidators.from_frozen(epoch, raw.view_of(), active_bls)
+        }
+    }
+    .None
+}
+
+priv fn np_find_slot_in_physics_overview(overview_bytes: [u8], target_slot: u64) -> Option<codec.JsonValue> {
+    let .Ok(val) = try codec.json_parse(overview_bytes) else {
+        return .None
+    }
+    let arr_opt: Option<codec.JsonValue> = match json_field(val, "slots") {
+        .Some(.Array(items)) => .Some(.Array(move items)),
+        _ => match json_field(val, "recent") {
+            .Some(.Array(items)) => .Some(.Array(move items)),
+            _ => match val {
+                .Array(items) => .Some(.Array(move items)),
+                _ => .None,
+            },
+        },
+    }
+    let .Some(.Array(items)) = move arr_opt else {
+        return .None
+    }
+    for i in 0u64..items.len() {
+        if json_field(items[i], "slot") is .Some(sv) {
+            if sv.as_u64() == .Some(target_slot) {
+                return .Some(clone_json(items[i]))
+            }
+        }
+    }
+    .None
+}
+
+priv fn np_fetch_node_json_best_effort(
+    cfg: ServerConfig,
+    node_path: str,
+) -> (bool, Option<u16>, codec.JsonValue) needs { std.sys.Net, std.sys.Poll } {
+    np_fetch_node_json(cfg, cfg.send_key, node_path)
+}
+
+/// What the node answers at `node_path`. With an empty `send_key` it gets none: that is how everything is asked that anybody may see.
+priv fn np_fetch_node_json(
+    cfg: ServerConfig,
+    send_key: str,
+    node_path: str,
+) -> (bool, Option<u16>, codec.JsonValue) needs { std.sys.Net, std.sys.Poll } {
+    if cfg.node_url.trim().is_empty() {
+        return (false, .None, .Null)
+    }
+    let res = try np_node_http_exchange(
+        cfg.node_url,
+        send_key,
+        "GET",
+        node_path,
+        [],
+        [],
+        NODE_PROXY_TOTAL_TIMEOUT_MS,
+        NODE_PROXY_MAX_BODY_BYTES,
+    )
+    match move res {
+        .Ok(up) => {
+            if up.status >= 200u16 && up.status < 300u16 {
+                let parsed: codec.JsonValue = match try codec.json_parse(up.body.view_of()) {
+                    .Ok(v) => move v,
+                    .Err(_) => codec.JsonValue.Null,
+                }
+                (true, .Some(up.status), move parsed)
+            } else {
+                (false, .Some(up.status), .Null)
+            }
+        },
+        .Err(_) => (false, .None, .Null),
+    }
+}
+
+// ============================================================================
+// Proof Handlers (`/v1/proof/block/*`, `/v1/proof/tx/*`, `/v1/proof/epoch`, `/v1/proof/account/*`)
+// ============================================================================
+
+priv fn np_handle_v1_proof_block(
+    slot_str: str,
+    req_headers: [(str, str)],
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) -> http.HttpResponse needs { std.sys.Fs } {
+    let text = slot_str.trim()
+    let is_latest = http.ascii_eq_ignore_case(text, b"latest")
+    let res = if is_latest {
+        prove_newest_block_offlock("block", chain_lock)
+    } else {
+        let .Some(slot) = parse_u64_opt(text) else {
+            return rest_error(400u16, "invalid slot number", req_headers)
+        }
+        prove_block_offlock(slot, "block", chain_lock)
+    }
+
+    match move res {
+        .Ok(val) => {
+            let cc = if is_latest {
+                "public, max-age=1, stale-while-revalidate=3"
+            } else {
+                "public, max-age=60, s-maxage=86400, immutable"
+            }
+            let resp = rest_json_response(200u16, val, cc, req_headers)
+            http.set_blood_proof_tier(mut resp, proof.PROOF_TIER_L1)
+            resp
+        },
+        .Err(info) => no_proof_response(info, req_headers),
+    }
+}
+
+priv fn np_handle_v1_proof_tx(
+    sig_str: str,
+    req_headers: [(str, str)],
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) -> http.HttpResponse needs { std.sys.Fs } {
+    let .Ok(sig) = try codec.sig_from_base58(sig_str.trim()) else {
+        return rest_error(400u16, "invalid transaction signature", req_headers)
+    }
+
+    let tx = match read_tx_for_proof(sig, hist_lock) {
+        .Err(msg) => return rest_error(500u16, msg, req_headers),
+        .Ok(.None) => return rest_error(404u16, "transaction not found", req_headers),
+        .Ok(.Some(t)) => move t,
+    }
+
+    match prove_tx_offlock(tx, chain_lock) {
+        .Ok(val) => {
+            let resp = rest_json_response(
+                200u16,
+                val,
+                "public, max-age=60, s-maxage=86400, immutable",
+                req_headers,
+            )
+            http.set_blood_proof_tier(mut resp, proof.PROOF_TIER_L1)
+            resp
+        },
+        .Err(info) => no_proof_response(info, req_headers),
+    }
+}
+
+priv fn np_handle_v1_proof_epoch(
+    req: http.HttpRequest,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    sched_cell: evloop.PublishedCell<EpochStaticView>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) -> http.HttpResponse {
+    let epoch_opt: Option<u64> = match http.query_param(req.query, "epoch") {
+        .Some(es) => parse_u64_opt(es.trim()),
+        .None => .None,
+    }
+    let limit_opt: Option<u64> = match http.query_param(req.query, "limit") {
+        .Some(ls) => parse_u64_opt(ls.trim()),
+        .None => .None,
+    }
+
+    let mv_ref = meta_cell.load()
+    let (head_slot, es) = mv_ref.with { mv => (mv.head_slot, mv.bank_state.epoch_schedule) }
+    std.sync.Shared.release(move mv_ref)
+
+    let target_epoch = epoch_opt ?? bank.epoch_of_slot(es, head_slot)
+
+    let (signer, known_cm, active_bls, proofs_count, latest_slot) = chain_lock.with_mutex { cm =>
+        let eff_head = std.num.max(head_slot, np_cm_head_slot(cm))
+        let eff_epoch = epoch_opt ?? bank.epoch_of_slot(cm.bank_state.epoch_schedule, eff_head)
+        let cnt = cm.proof_store.proofs_count()
+        let ls: Option<u64> = if cnt > 0u64 { .Some(cm.proof_store.latest_slot()) } else { .None }
+        (
+            cm.proof_signer,
+            np_cm_build_epoch_validators(cm, eff_epoch),
+            clone_epoch_bls_opt(cm.active_bls),
+            cnt,
+            ls,
+        )
+    }
+
+    let known: Option<proof.EpochValidators> = match move known_cm {
+        .Some(ev) => .Some(move ev),
+        .None => {
+            let sc_ref = sched_cell.load()
+            let fb = sc_ref.with { sc => np_build_epoch_validators_fallback(target_epoch, sc, active_bls) }
+            std.sync.Shared.release(move sc_ref)
+            move fb
+        },
+    }
+
+    let payload = proof.build_epoch_validators_proof_json(
+        signer,
+        .Some(target_epoch),
+        known,
+        proofs_count,
+        latest_slot,
+        limit_opt,
+    )
+    rest_json_response(200u16, payload, "public, max-age=5, stale-while-revalidate=30", req.headers)
+}
+
+priv fn np_handle_v1_proof_account(
+    pk_str: str,
+    now_ms: u64,
+    req_headers: [(str, str)],
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) -> http.HttpResponse needs { std.sys.Fs } {
+    let .Ok(pk) = try codec.key_from_base58(pk_str.trim()) else {
+        return rest_error(400u16, "invalid Solana pubkey", req_headers)
+    }
+    let st = read_account_for_proof(pk, stores_cell, meta_cell)
+    match try prove_account_offlock(pk, st, now_ms, chain_lock) {
+        .Ok(val) => {
+            let resp = rest_json_response(200u16, val, "no-store", req_headers)
+            http.set_blood_proof_tier(mut resp, proof.PROOF_TIER_ATTESTATION)
+            resp
+        },
+        .Err(err) => rest_error(proof.proof_error_http_status(err), proof_error_message(err), req_headers),
+    }
+}
+
+// ============================================================================
+// Node-Merged `/v1/alpenglow`, `/v1/bankhash`, `/v1/physics`, `/v1/trace/*`
+// ============================================================================
+
+priv fn np_handle_v1_alpenglow_get(
+    cfg: ServerConfig,
+    req_headers: [(str, str)],
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    sched_cell: evloop.PublishedCell<EpochStaticView>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) -> http.HttpResponse needs { std.sys.Net, std.sys.Poll } {
+    // Perform upstream fetch strictly OFF all locks.
+    let (node_reachable, node_status_opt, node_alpenglow) = np_fetch_node_json_best_effort(cfg, "/alpenglow")
+
+    let mv_ref = meta_cell.load()
+    let (head_slot, es) = mv_ref.with { mv => (mv.head_slot, mv.bank_state.epoch_schedule) }
+    std.sync.Shared.release(move mv_ref)
+
+    let (eff_head, current_epoch, signer_b58, known_cm, active_bls) = chain_lock.with_mutex { cm =>
+        let h = std.num.max(head_slot, np_cm_head_slot(cm))
+        let ep = bank.epoch_of_slot(cm.bank_state.epoch_schedule, h)
+        (
+            h,
+            ep,
+            cm.proof_signer.pubkey_base58(),
+            np_cm_build_epoch_validators(cm, ep),
+            clone_epoch_bls_opt(cm.active_bls),
+        )
+    }
+
+    let known: Option<proof.EpochValidators> = match move known_cm {
+        .Some(ev) => .Some(move ev),
+        .None => {
+            let sc_ref = sched_cell.load()
+            let fb = sc_ref.with { sc => np_build_epoch_validators_fallback(current_epoch, sc, active_bls) }
+            std.sync.Shared.release(move sc_ref)
+            move fb
+        },
+    }
+
+    let root_opt: Option<[u8; 32]> = match known {
+        .Some(ev) => ev.bls_root(),
+        .None => .None,
+    }
+    let root_b58: codec.JsonValue = match root_opt {
+        .Some(r) => .Str(codec.key_to_base58(codec.Key { bytes: r })),
+        .None => .Null,
+    }
+    let root_hex: codec.JsonValue = match root_opt {
+        .Some(r) => .Str(proof.encode_hex(r)),
+        .None => .Null,
+    }
+    let total_validators: codec.JsonValue = match known {
+        .Some(ev) => .Uint(ev.stakes.len()),
+        .None => .Null,
+    }
+    let bls_validator_count: codec.JsonValue = match known {
+        .Some(ev) => match ev.bls {
+            .Some(bs) => .Uint(bs.validators.len()),
+            .None => .Null,
+        },
+        .None => .Null,
+    }
+    let total_stake: codec.JsonValue = match known {
+        .Some(ev) => .Uint(ev.total_stake()),
+        .None => .Null,
+    }
+    let bls_stake: codec.JsonValue = match known {
+        .Some(ev) => match ev.bls {
+            .Some(bs) => .Uint(bs.bls_stake),
+            .None => .Null,
+        },
+        .None => .Null,
+    }
+    let bls_cov_bps: codec.JsonValue = match known {
+        .Some(ev) => match ev.bls_stake_bps() {
+            .Some(bps) => .Uint(bps),
+            .None => .Null,
+        },
+        .None => .Null,
+    }
+    let node_status_val: codec.JsonValue = match node_status_opt {
+        .Some(st) => .Uint(st.to_u64()),
+        .None => .Null,
+    }
+    let _ = es
+
+    let payload: codec.JsonValue = .Object([
+        ("ok", .Bool(true)),
+        ("slot", .Uint(eff_head)),
+        ("epoch", .Uint(current_epoch)),
+        ("epochValidatorSetRoot", move root_b58),
+        ("epochValidatorSetRootHex", move root_hex),
+        ("totalValidators", move total_validators),
+        ("blsValidatorCount", move bls_validator_count),
+        ("totalStakeLamports", move total_stake),
+        ("blsStakeLamports", move bls_stake),
+        ("blsStakeCoverageBps", move bls_cov_bps),
+        ("ordering", .Str("SIMD-0357 (stake DESC, bls_pubkey ASC)")),
+        ("attestationPubkey", .Str(move signer_b58)),
+        ("bblsPush", votor_push_told(node_news_now(chain_lock))),
+        ("nodeReachable", .Bool(node_reachable)),
+        ("nodeStatus", move node_status_val),
+        ("nodeAlpenglow", move node_alpenglow),
+    ])
+    rest_json_response(200u16, payload, "public, max-age=1, stale-while-revalidate=3", req_headers)
+}
+
+priv fn np_handle_v1_bankhash(
+    cfg: ServerConfig,
+    req_headers: [(str, str)],
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) -> http.HttpResponse needs { std.sys.Net, std.sys.Poll } {
+    // Perform upstream fetch strictly OFF all locks.
+    let (svm_reachable, svm_status_opt, svm_bankhash) = np_fetch_node_json_best_effort(cfg, "/market/bankhash")
+
+    let svm_slot_opt: Option<u64> = match json_field(svm_bankhash, "slot") {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+    let svm_hash_opt: Option<str> = match json_field(svm_bankhash, "bankHash") {
+        .Some(.Str(s)) => .Some(move s),
+        _ => match json_field(svm_bankhash, "bank_hash") {
+            .Some(.Str(s)) => .Some(move s),
+            _ => .None,
+        },
+    }
+
+    let mv_ref = meta_cell.load()
+    let mv_head = mv_ref.with { mv => mv.head_slot }
+    std.sync.Shared.release(move mv_ref)
+
+    let (eff_head, footer_opt, proofs_count) = chain_lock.with_mutex { cm =>
+        let h = std.num.max(mv_head, np_cm_head_slot(cm))
+        let latest_s = cm.proof_store.latest_slot()
+        let latest_rec = cm.proof_store.get_block_proof(latest_s)
+        let picked: Option<proof.StoredBlockProof> = match svm_slot_opt {
+            .Some(ss) => match cm.proof_store.get_block_proof(ss) {
+                .Some(r) => Option.Some(move r),
+                .None => move latest_rec,
+            },
+            .None => move latest_rec,
+        }
+        (h, move picked, cm.proof_store.proofs_count())
+    }
+
+    let (footer_json, bank_hash_match, slot_delta): (codec.JsonValue, codec.JsonValue, codec.JsonValue) = match move footer_opt {
+        .Some(rec) => {
+            let footer_bh = codec.key_to_base58(codec.Key { bytes: rec.bank_hash })
+            let delta_val: codec.JsonValue = match svm_slot_opt {
+                .Some(ss) => .Int(rec.slot.to_i64() - ss.to_i64()),
+                .None => .Null,
+            }
+            let match_val: codec.JsonValue = match svm_hash_opt {
+                .Some(sh) => match svm_slot_opt {
+                    .Some(ss) => if ss == rec.slot { .Bool(sh == footer_bh) } else { .Null },
+                    .None => .Bool(sh == footer_bh),
+                },
+                .None => .Null,
+            }
+            (
+                .Object([
+                    ("present", .Bool(true)),
+                    ("slot", .Uint(rec.slot)),
+                    ("parentSlot", .Uint(rec.parent_slot)),
+                    ("blockId", .Str(codec.key_to_base58(codec.Key { bytes: rec.block_id }))),
+                    ("bankHash", .Str(move footer_bh)),
+                    ("lastBlockhash", .Str(codec.key_to_base58(codec.Key { bytes: rec.last_blockhash }))),
+                    ("leader", .Str(codec.key_to_base58(codec.Key { bytes: rec.leader }))),
+                    ("fecCount", .Uint(rec.fec_sets.len())),
+                    ("madeMs", .Uint(rec.made_ms)),
+                ]),
+                move match_val,
+                move delta_val,
+            )
+        },
+        .None => (
+            .Object([
+                ("present", .Bool(false)),
+                ("slot", .Uint(0u64)),
+                ("parentSlot", .Uint(0u64)),
+                ("blockId", .Null),
+                ("bankHash", .Null),
+                ("lastBlockhash", .Null),
+                ("leader", .Null),
+                ("fecCount", .Uint(0u64)),
+                ("madeMs", .Uint(0u64)),
+            ]),
+            .Null,
+            .Null,
+        ),
+    }
+
+    let svm_status_val: codec.JsonValue = match svm_status_opt {
+        .Some(st) => .Uint(st.to_u64()),
+        .None => .Null,
+    }
+    let payload: codec.JsonValue = .Object([
+        ("ok", .Bool(true)),
+        ("slot", .Uint(eff_head)),
+        ("svmReachable", .Bool(svm_reachable)),
+        ("svmStatus", move svm_status_val),
+        ("svmBankhash", move svm_bankhash),
+        ("blockFooter", move footer_json),
+        ("bankHashMatch", move bank_hash_match),
+        ("slotDelta", move slot_delta),
+        ("proofsStoredCount", .Uint(proofs_count)),
+    ])
+    rest_json_response(200u16, payload, "public, max-age=1, stale-while-revalidate=3", req_headers)
+}
+
+priv fn np_handle_v1_physics(
+    cfg: ServerConfig,
+    req: http.HttpRequest,
+    slot_opt: Option<u64>,
+) -> http.HttpResponse needs { std.sys.Net, std.sys.Poll } {
+    np_handle_v1_physics_with_timeout(cfg, req, slot_opt, NODE_PROXY_TOTAL_TIMEOUT_MS)
+}
+
+priv fn np_handle_v1_physics_with_timeout(
+    cfg: ServerConfig,
+    req: http.HttpRequest,
+    slot_opt: Option<u64>,
+    total_timeout_ms: u64,
+) -> http.HttpResponse needs { std.sys.Net, std.sys.Poll } {
+    if cfg.node_url.trim().is_empty() {
+        let msg = match slot_opt {
+            .Some(_) => "NODE_URL is not configured for /v1/physics/:slot",
+            .None => "NODE_URL is not configured for /v1/physics",
+        }
+        return rest_error(503u16, msg, req.headers)
+    }
+
+    let eff_budget_ms: u64 = if total_timeout_ms == 0u64 || total_timeout_ms > NODE_PROXY_TOTAL_TIMEOUT_MS {
+        NODE_PROXY_TOTAL_TIMEOUT_MS
+    } else {
+        total_timeout_ms
+    }
+
+    match slot_opt {
+        .None => {
+            match try np_node_http_exchange(
+                cfg.node_url,
+                cfg.send_key,
+                "GET",
+                "/physics",
+                req.headers.view_of(),
+                [],
+                eff_budget_ms,
+                NODE_PROXY_MAX_BODY_BYTES,
+            ) {
+                .Ok(up) => np_build_proxied_response(
+                    move up,
+                    req.headers,
+                    .Some("public, max-age=1, stale-while-revalidate=3"),
+                ),
+                .Err(err) => {
+                    let (st, msg) = np_err_status_and_msg(err)
+                    rest_error(st, msg, req.headers)
+                },
+            }
+        },
+        .Some(slot) => {
+            // Share one single deadline (`<= eff_budget_ms`, capped at 4s) across primary + fallback.
+            let start_ns = std.perf.now_ns()
+            let deadline_ns = start_ns.saturating_add(eff_budget_ms.saturating_mul(1_000_000u64))
+            let target = "/physics/${slot}"
+            match try np_node_http_exchange(
+                cfg.node_url,
+                cfg.send_key,
+                "GET",
+                target,
+                req.headers.view_of(),
+                [],
+                eff_budget_ms,
+                NODE_PROXY_MAX_BODY_BYTES,
+            ) {
+                .Ok(up) => {
+                    if up.status == 404u16 {
+                        let now_ns = std.perf.now_ns()
+                        if now_ns < deadline_ns {
+                            let rem_ms = (deadline_ns - now_ns) / 1_000_000u64
+                            if rem_ms > 0u64 {
+                                // Fallback: check `/physics` overview array within the remaining deadline.
+                                if (try np_node_http_exchange(
+                                    cfg.node_url,
+                                    cfg.send_key,
+                                    "GET",
+                                    "/physics",
+                                    [],
+                                    [],
+                                    rem_ms,
+                                    NODE_PROXY_MAX_BODY_BYTES,
+                                )) is .Ok(ov_up) {
+                                    if ov_up.status >= 200u16 && ov_up.status < 300u16 {
+                                        if np_find_slot_in_physics_overview(ov_up.body.view_of(), slot) is .Some(found) {
+                                            return rest_json_response(
+                                                200u16,
+                                                found,
+                                                "public, max-age=10, stale-while-revalidate=60",
+                                                req.headers,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return rest_error(404u16, "slot physics not found for slot ${slot}", req.headers)
+                    }
+                    np_build_proxied_response(
+                        move up,
+                        req.headers,
+                        .Some("public, max-age=10, stale-while-revalidate=60"),
+                    )
+                },
+                .Err(err) => {
+                    let (st, msg) = np_err_status_and_msg(err)
+                    rest_error(st, msg, req.headers)
+                },
+            }
+        },
+    }
+}
+
+priv fn np_handle_v1_trace_sig(
+    req: http.HttpRequest,
+    sig_str: str,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+) -> http.HttpResponse needs { std.sys.Fs } {
+    let .Ok(sig) = try codec.sig_from_base58(sig_str.trim()) else {
+        return rest_error(400u16, "invalid base58 transaction signature", req.headers)
+    }
+    let found_slot: Result<Option<u64>, str> = hist_lock.with_mutex { mut hist =>
+        match try hist.get_tx_by_sig(sig, true) {
+            .Ok(.Some((slot, _))) => .Ok(.Some(slot)),
+            .Ok(.None) => .Ok(.None),
+            .Err(_) => .Err("history error"),
+        }
+    }
+    match found_slot {
+        .Err(msg) => rest_error(500u16, msg, req.headers),
+        .Ok(.None) => rest_error(404u16, "transaction not found in local state store", req.headers),
+        .Ok(.Some(slot)) => rest_json_response(
+            422u16,
+            .Object([
+                ("ok", .Bool(false)),
+                ("code", .Str("PRESTATE_UNAVAILABLE")),
+                ("stateMode", .Str("unavailable")),
+                ("slot", .Uint(slot)),
+                ("signature", .Str(sig_str.clone())),
+                ("error", .Str("Historical pre-state for this slot is outside the undo window; refusing inaccurate tip-state replay.")),
+            ]),
+            "no-store",
+            req.headers,
+        ),
+    }
+}
+
+priv fn np_handle_v1_trace_replay(
+    cfg: ServerConfig,
+    req: http.HttpRequest,
+) -> http.HttpResponse {
+    let body_bytes = match decode_request_body_checked(req, MAX_RPC_BODY_BYTES) {
+        .Ok(b) => move b,
+        .Err((st, msg)) => return rest_error(st, msg, req.headers),
+    }
+    let parsed = match try codec.json_parse(body_bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => return rest_error(400u16, "invalid replay JSON body", req.headers),
+    }
+    if !(parsed is .Object(_)) {
+        return rest_error(400u16, "replay request must be a JSON object", req.headers)
+    }
+    let has_tx = json_field(parsed, "transaction") is .Some(.Str(_)) || json_field(parsed, "tx") is .Some(.Str(_))
+    let has_sig = json_field(parsed, "signature") is .Some(.Str(_))
+    if !has_tx && !has_sig {
+        return rest_error(400u16, "replay request requires either \"transaction\" or \"signature\"", req.headers)
+    }
+    rest_json_response(
+        503u16,
+        .Object([
+            ("ok", .Bool(false)),
+            ("binary", .Str(cfg.svm_bin.clone())),
+            ("error", .Str("svm trace binary unavailable in pure-Blood state server")),
+        ]),
+        "no-store",
+        req.headers,
+    )
+}
+
+priv fn np_v1_block_has_no_unverified_txs(val: codec.JsonValue) -> bool {
+    if val.get_field_view("transactions") is .Some(.Array(txs)) {
+        for i in 0u64..txs.len() {
+            if txs[i] is .Object(_) {
+                if txs[i].get_field_view("execVerified") == .Some(.Bool(false)) {
+                    return false
+                }
+                if txs[i].get_field_view("status") == .Some(.Str("unknown")) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Main Multi-Threaded `/v1/*`, `/state/v1/*`, and `NODE_URL` Pass-Through Dispatcher
+// ============================================================================
+
+/// Multi-threaded dispatcher called by `app/threads.blood`'s `LongQueryPool` right before
+/// its final `rest_error(404, "not found")`.
+///
+/// Returns `.Some(resp)` for:
+/// - Every known `/v1/*`, `/state/v1/*`, and legacy alias route (GET & POST where applicable),
+/// - Explicitly allowlisted public `blood-node` routes when `cfg.node_url` is configured
+///   (bounded pass-through proxy WITHOUT `X-Send-Key`, with CORS).
+///
+/// Returns `.None` (caller emits `404`) for unsafe/traversal paths, internal/sensitive node
+/// paths (`/internal*`, `/tap*`, `/pipe*`, `/send*`, `/market/results*`, `/market/rpc/accounts*`,
+/// `/market/rpc/seed*`), unrecognized `/state/*` (including unknown `/state/v1/*`), unrecognized
+/// `/v1/*`, or when `cfg.node_url` is empty.
+pub fn handle_v1_and_node_proxy_mt(
+    req: http.HttpRequest,
+    cfg: ServerConfig,
+    now_ms: u64,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    sched_cell: evloop.PublishedCell<EpochStaticView>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) -> Option<http.HttpResponse> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    handle_v1_and_node_proxy_mt_with_votor(
+        req,
+        cfg,
+        now_ms,
+        0u64,
+        stores_cell,
+        meta_cell,
+        sched_cell,
+        hist_lock,
+        chain_lock,
+    )
+}
+
+pub fn handle_v1_and_node_proxy_mt_with_votor(
+    req: http.HttpRequest,
+    cfg: ServerConfig,
+    now_ms: u64,
+    votor_finalized_slot: u64,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    sched_cell: evloop.PublishedCell<EpochStaticView>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) -> Option<http.HttpResponse> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let method = req.method
+    let path = req.path
+
+    // Strictly reject unsafe traversal/normalization tricks and sensitive internal node endpoints
+    // BEFORE any route normalization or proxy dispatch.
+    if np_is_forbidden_node_path(path) {
+        return .None
+    }
+
+    if normalize_v1_and_legacy_path_mt(path) is .Some(v1_path) {
+        // 1. `/v1/alpenglow` AND `/v1/alpenglow/...` (GET & POST + OPTIONS)
+        if v1_path == "/v1/alpenglow" {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method == "GET" {
+                return .Some(np_handle_v1_alpenglow_get(cfg, req.headers, meta_cell, sched_cell, chain_lock))
+            }
+            if method == "POST" {
+                if cfg.node_url.trim().is_empty() {
+                    return .Some(rest_error(503u16, "NODE_URL is not configured for POST /v1/alpenglow", req.headers))
+                }
+                return .Some(proxy_request_to_node_http_bounded(
+                    cfg,
+                    req,
+                    .Some("/alpenglow"),
+                    NODE_PROXY_TOTAL_TIMEOUT_MS,
+                    NODE_PROXY_MAX_BODY_BYTES,
+                ))
+            }
+            return .Some(method_not_allowed("GET, POST, OPTIONS", req.headers))
+        }
+        if v1_path.starts_with("/v1/alpenglow/") {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" && method != "POST" && method != "HEAD" {
+                return .Some(method_not_allowed("GET, POST, HEAD, OPTIONS", req.headers))
+            }
+            if cfg.node_url.trim().is_empty() {
+                let r = rest_error(503u16, "NODE_URL is not configured for /v1/alpenglow", req.headers)
+                if method == "HEAD" { r.body = [] }
+                return .Some(r)
+            }
+            let node_sub = v1_path[3u64..v1_path.len()].clone() // "/alpenglow/..."
+            return .Some(proxy_request_to_node_http_bounded(
+                cfg,
+                req,
+                .Some(move node_sub),
+                NODE_PROXY_TOTAL_TIMEOUT_MS,
+                NODE_PROXY_MAX_BODY_BYTES,
+            ))
+        }
+
+        // 2. `POST /v1/trace/replay`
+        if v1_path == "/v1/trace/replay" {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "POST" { return .Some(method_not_allowed("POST, OPTIONS", req.headers)) }
+            return .Some(np_handle_v1_trace_replay(cfg, req))
+        }
+
+        // 3. Proof routes (`/v1/proof/block/:slot` incl. `latest`, `/v1/proof/tx/:sig`, `/v1/proof/epoch`, `/v1/proof/account/:pubkey`)
+        if v1_path == "/v1/proof/epoch" {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            return .Some(np_handle_v1_proof_epoch(req, meta_cell, sched_cell, chain_lock))
+        }
+        if match_single_param_mt(v1_path, "/v1/proof/block/") is .Some(slot_str) {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            return .Some(np_handle_v1_proof_block(slot_str, req.headers, chain_lock))
+        }
+        if match_single_param_mt(v1_path, "/v1/proof/tx/") is .Some(sig_str) {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            return .Some(np_handle_v1_proof_tx(sig_str, req.headers, hist_lock, chain_lock))
+        }
+        if match_single_param_mt(v1_path, "/v1/proof/account/") is .Some(pk_str) {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            return .Some(np_handle_v1_proof_account(pk_str, now_ms, req.headers, stores_cell, meta_cell, chain_lock))
+        }
+
+        // 4. Local state-backed `/v1/*` routes (`slot`, `blockhash`, `fees`, `tip-floor`, `schedule`, `block/:slot`, `tx/:sig`, `zk/status`)
+        if v1_path == "/v1/slot" {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            let mv_ref = meta_cell.load()
+            let (res, mv_head) = mv_ref.with { mv =>
+                let r = hist_lock.with_mutex { hist =>
+                    rpc_chain.format_rest_v1_slot(hist, mv.exact, mv.bank_state)
+                }
+                (move r, mv.head_slot)
+            }
+            std.sync.Shared.release(move mv_ref)
+            if res.status == 503u16 && mv_head > 0u64 {
+                let payload: codec.JsonValue = .Object([
+                    ("slot", .Uint(mv_head)),
+                    ("source", .Str("blood-state")),
+                ])
+                return .Some(rest_json_response(200u16, payload, "no-store", req.headers))
+            }
+            return .Some(rest_json_response(res.status, res.body, "no-store", req.headers))
+        }
+
+        if v1_path == "/v1/blockhash" {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            let ctx = np_build_chain_ctx(now_ms, chain_lock, false, votor_finalized_slot)
+            let mv_ref = meta_cell.load()
+            let (res, fb_bh, fb_slot, fb_height) = mv_ref.with { mv =>
+                let bm = clone_bank_manifest_header(mv.bank_state)
+                let r = hist_lock.with_mutex { mut hist =>
+                    rpc_chain.format_rest_v1_blockhash(mut hist, mv.exact, bm, ctx)
+                }
+                let bh: Option<codec.Key> = match mv.latest_blockhash {
+                    .Some(k) => if k != codec.Key.zero() { .Some(k) } else { .None },
+                    .None => if mv.bank_state.blockhash != codec.Key.zero() { .Some(mv.bank_state.blockhash) } else { .None },
+                }
+                (move r, bh, mv.head_slot, mv.block_height)
+            }
+            std.sync.Shared.release(move mv_ref)
+            if res.status == 200u16 {
+                return .Some(rest_json_response(200u16, res.body, "public, max-age=1, stale-while-revalidate=2", req.headers))
+            }
+            if fb_bh is .Some(bh) {
+                let payload: codec.JsonValue = .Object([
+                    ("context", .Object([("apiVersion", .Str(RPC_API_VERSION)), ("slot", .Uint(fb_slot))])),
+                    ("value", .Object([
+                        ("blockhash", .Str(codec.key_to_base58(bh))),
+                        ("lastValidBlockHeight", .Uint(fb_height.saturating_add(150u64))),
+                    ])),
+                ])
+                return .Some(rest_json_response(200u16, payload, "public, max-age=1, stale-while-revalidate=2", req.headers))
+            }
+            return .Some(rest_json_response(res.status, res.body, "no-store", req.headers))
+        }
+
+        if v1_path == "/v1/fees" {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            let acct = http.query_param_decoded(req.query, "account")
+            let ctx = np_build_chain_ctx(now_ms, chain_lock, false, votor_finalized_slot)
+            let named: Vec<codec.Key> = []
+            if acct is .Some(address) {
+                if (try codec.key_from_base58(address.trim())) is .Ok(k) { named.push(k) }
+            }
+            ctx.fee_prices = fee_prices_now(chain_lock, named.view_of())
+            let res = hist_lock.with_mutex { mut hist =>
+                rpc_chain.format_rest_v1_fees(acct, mut hist, ctx)
+            }
+            let cc = if res.status == 200u16 { "public, max-age=1, stale-while-revalidate=3" } else { "no-store" }
+            return .Some(rest_json_response(res.status, res.body, cc, req.headers))
+        }
+
+        if v1_path == "/v1/tip-floor" {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            let snap = chain_lock.with_mutex { cm =>
+                cm.send_engine.tip_oracle.snapshot(np_cm_head_slot(cm))
+            }
+            if snap.samples == 0u64 && !cfg.node_url.trim().is_empty() {
+                if (try np_node_http_exchange(
+                    cfg.node_url,
+                    "",
+                    "GET",
+                    np_target_with_query("/v1/tip-floor", req.query),
+                    req.headers.view_of(),
+                    [],
+                    NODE_PROXY_TOTAL_TIMEOUT_MS,
+                    NODE_PROXY_MAX_BODY_BYTES,
+                )) is .Ok(up) {
+                    if up.status >= 200u16 && up.status < 300u16 {
+                        return .Some(np_build_proxied_response(
+                            move up,
+                            req.headers,
+                            .Some("public, max-age=1, stale-while-revalidate=3"),
+                        ))
+                    }
+                }
+            }
+            let payload: codec.JsonValue = .Object([
+                ("slot", .Uint(snap.slot)),
+                ("slots", .Uint(snap.slots)),
+                ("samples", .Uint(snap.samples)),
+                ("landed_tips_25th_percentile", .Float(snap.landed_tips_25th_percentile)),
+                ("landed_tips_50th_percentile", .Float(snap.landed_tips_50th_percentile)),
+                ("landed_tips_75th_percentile", .Float(snap.landed_tips_75th_percentile)),
+                ("landed_tips_95th_percentile", .Float(snap.landed_tips_95th_percentile)),
+                ("landed_tips_99th_percentile", .Float(snap.landed_tips_99th_percentile)),
+                ("ema_landed_tips_50th_percentile", .Float(snap.ema_landed_tips_50th_percentile)),
+            ])
+            return .Some(rest_json_response(200u16, payload, "public, max-age=1, stale-while-revalidate=3", req.headers))
+        }
+
+        if v1_path == "/v1/schedule" {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            return .Some(rest_json_response(200u16, schedule_now(meta_cell, sched_cell, chain_lock), "public, max-age=5, stale-while-revalidate=30", req.headers))
+        }
+
+        if v1_path == "/v1/zk/status" {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            let zk = compressed.ZkState.new()
+            return .Some(rest_json_response(
+                200u16,
+                compressed.zk_status_json(zk),
+                "public, max-age=1, stale-while-revalidate=3",
+                req.headers,
+            ))
+        }
+
+        if match_single_param_mt(v1_path, "/v1/block/") is .Some(slot_str) {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            let .Some(slot) = parse_u64_opt(slot_str.trim()) else {
+                return .Some(rest_error(400u16, "Invalid slot number", req.headers))
+            }
+            let details: str = match http.query_param_decoded(req.query, "transactionDetails") {
+                .Some(d) => {
+                    let td = d.trim()
+                    if td.is_empty() { "full" } else { td.clone() }
+                },
+                .None => "full",
+            }
+            let params: codec.JsonValue = .Array([
+                .Uint(slot),
+                .Object([
+                    ("transactionDetails", .Str(details)),
+                    ("maxSupportedTransactionVersion", .Uint(255u64)),
+                ]),
+            ])
+            let ctx = np_build_chain_ctx(now_ms, chain_lock, false, votor_finalized_slot)
+            let (mv_ref, sv_ref) = load_consistent_mt_views(meta_cell, stores_cell)
+            let (snap_res, finalized) = mv_ref.with { mv =>
+                let bm = clone_bank_manifest_header(mv.bank_state)
+                let (sr, fin) = hist_lock.with_mutex { mut hist =>
+                    let s_res = try rpc_chain.prepare_get_block_view_snapshot(
+                        params,
+                        mut hist,
+                        mv.exact,
+                        bm,
+                        ctx,
+                    )
+                    let f = rpc_chain.chain_slot_for(.Finalized, hist, mv.exact, bm, ctx)
+                    (move s_res, f)
+                }
+                (move sr, fin)
+            }
+            let blk_res: Result<rpc_chain.ChainRpcOutcome, rpc_chain.ChainRpcError> = match move snap_res {
+                .Ok(snap) => {
+                    let tables = snap.tables()
+                    let closed = if tables.is_empty() { Map.new() } else { hist_lock.with_mutex { h => h.closed_tables_among(tables.view_of()) } }
+                    sv_ref.with { sv => try rpc_chain.format_get_block_view_offlock(snap, closed, sv.acct_view) }
+                },
+                .Err(e) => Result.Err(move e),
+            }
+            std.sync.Shared.release(move mv_ref)
+            std.sync.Shared.release(move sv_ref)
+            return .Some(match move blk_res {
+                .Ok(outcome) => {
+                    if outcome.result is .Null {
+                        rest_error(404u16, "block not found", req.headers)
+                    } else {
+                        let lasting = rpc_chain.is_lasting_response(outcome.result, slot, finalized)
+                        let stamped = stamp_v1_block_txs_exec_status(outcome.result)
+                        let cc = if lasting && np_v1_block_has_no_unverified_txs(stamped) {
+                            "public, max-age=60, s-maxage=86400, immutable"
+                        } else {
+                            "no-store"
+                        }
+                        rest_json_response(200u16, stamped, cc, req.headers)
+                    }
+                },
+                .Err(e) => {
+                    let st: u16 = if e.code == ERR_INVALID_PARAMS { 400u16 }
+                        else if e.code == rpc_chain.ERR_BLOCK_NOT_AVAILABLE || e.code == rpc_chain.ERR_SLOT_SKIPPED { 404u16 }
+                        else { 500u16 }
+                    rest_error(st, e.message, req.headers)
+                },
+            })
+        }
+
+        if match_single_param_mt(v1_path, "/v1/tx/") is .Some(sig_str) {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            let trimmed = sig_str.trim()
+            if (try codec.sig_from_base58(trimmed)) is .Err(_) {
+                return .Some(rest_error(400u16, "Invalid transaction signature", req.headers))
+            }
+            let enc: str = match http.query_param_decoded(req.query, "encoding") {
+                .Some(e) => {
+                    let te = e.trim()
+                    if te.is_empty() { "json" } else { te.clone() }
+                },
+                .None => "json",
+            }
+            let params: codec.JsonValue = .Array([
+                .Str(trimmed.clone()),
+                .Object([
+                    ("encoding", .Str(enc)),
+                    ("maxSupportedTransactionVersion", .Uint(255u64)),
+                ]),
+            ])
+            let ctx = np_build_chain_ctx(now_ms, chain_lock, false, votor_finalized_slot)
+            let (mv_ref, sv_ref) = load_consistent_mt_views(meta_cell, stores_cell)
+            let sc_ref = sched_cell.load()
+            let (tx_res, finalized) = sv_ref.with { sv =>
+                mv_ref.with { mv =>
+                    sc_ref.with { sc =>
+                        let bm = clone_bank_manifest_header(mv.bank_state)
+                        hist_lock.with_mutex { mut hist =>
+                            let r = try rpc_chain.dispatch_chain_method_with_view(
+                                "getTransaction",
+                                params,
+                                sv.acct_view,
+                                mut hist,
+                                mv.exact,
+                                bm,
+                                sc.sched,
+                                ctx,
+                            )
+                            let f = rpc_chain.chain_slot_for(.Finalized, hist, mv.exact, bm, ctx)
+                            (move r, f)
+                        }
+                    }
+                }
+            }
+            std.sync.Shared.release(move sc_ref)
+            std.sync.Shared.release(move mv_ref)
+            std.sync.Shared.release(move sv_ref)
+            return .Some(match move tx_res {
+                .Ok(outcome) => {
+                    if outcome.result is .Null {
+                        rest_error(404u16, "transaction not found", req.headers)
+                    } else {
+                        let tx_slot: u64 = match json_field(outcome.result, "slot") {
+                            .Some(sv) => sv.as_u64() ?? 0u64,
+                            .None => 0u64,
+                        }
+                        let lasting = tx_slot > 0u64 && rpc_chain.is_lasting_response(outcome.result, tx_slot, finalized)
+                        let stamped = stamp_v1_tx_exec_status(outcome.result)
+                        let tx_verified = stamped.get_field_view("execVerified") == .Some(.Bool(true))
+                        let cc = if lasting && tx_verified {
+                            "public, max-age=60, s-maxage=86400, immutable"
+                        } else {
+                            "no-store"
+                        }
+                        rest_json_response(200u16, stamped, cc, req.headers)
+                    }
+                },
+                .Err(e) => {
+                    let st: u16 = if e.code == ERR_INVALID_PARAMS { 400u16 } else { 500u16 }
+                    rest_error(st, e.message, req.headers)
+                },
+            })
+        }
+
+        // 5. Node-backed `/v1/*` routes (`live`, `overview`, `shreds`, `spec/status`, `physics`, `physics/:slot`, `bankhash`, `trace/:sig`)
+        if v1_path == "/v1/live" {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" && method != "HEAD" { return .Some(method_not_allowed("GET, HEAD, OPTIONS", req.headers)) }
+            let ctx = np_build_chain_ctx(now_ms, chain_lock, true, votor_finalized_slot)
+            let mv_ref = meta_cell.load()
+            let sc_ref = sched_cell.load()
+            let res = mv_ref.with { mv =>
+                sc_ref.with { sc =>
+                    let bm = clone_bank_manifest_header(mv.bank_state)
+                    hist_lock.with_mutex { mut hist =>
+                        rpc_chain.format_rest_v1_live(mut hist, mv.exact, bm, sc.sched, ctx)
+                    }
+                }
+            }
+            std.sync.Shared.release(move sc_ref)
+            std.sync.Shared.release(move mv_ref)
+            let cc = if res.status == 200u16 { "public, max-age=1, stale-while-revalidate=3" } else { "no-store" }
+            let told = if res.status == 200u16 && method != "HEAD" { with_live_words(cfg, move res.body) } else { move res.body }
+            let resp = rest_json_response(res.status, told, cc, req.headers)
+            if method == "HEAD" { resp.body = [] }
+            return .Some(move resp)
+        }
+
+        if v1_path == "/v1/overview" {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            if !cfg.node_url.trim().is_empty() {
+                let target = np_target_with_query("/market/explorer/overview", req.query)
+                return .Some(match try np_node_http_exchange(
+                    cfg.node_url,
+                    "",
+                    "GET",
+                    target,
+                    req.headers.view_of(),
+                    [],
+                    NODE_PROXY_TOTAL_TIMEOUT_MS,
+                    NODE_PROXY_MAX_BODY_BYTES,
+                ) {
+                    .Ok(up) => np_build_proxied_response(
+                        move up,
+                        req.headers,
+                        .Some("public, max-age=1, stale-while-revalidate=3"),
+                    ),
+                    .Err(err) => {
+                        let (st, msg) = np_err_status_and_msg(err)
+                        rest_error(st, msg, req.headers)
+                    },
+                })
+            }
+            let ctx = np_build_chain_ctx(now_ms, chain_lock, true, votor_finalized_slot)
+            let mv_ref = meta_cell.load()
+            let sc_ref = sched_cell.load()
+            let res = mv_ref.with { mv =>
+                sc_ref.with { sc =>
+                    let bm = clone_bank_manifest_header(mv.bank_state)
+                    hist_lock.with_mutex { mut hist =>
+                        rpc_chain.format_rest_v1_overview(mut hist, mv.exact, bm, sc.sched, ctx)
+                    }
+                }
+            }
+            std.sync.Shared.release(move sc_ref)
+            std.sync.Shared.release(move mv_ref)
+            let cc = if res.status == 200u16 { "public, max-age=1, stale-while-revalidate=3" } else { "no-store" }
+            return .Some(rest_json_response(res.status, res.body, cc, req.headers))
+        }
+
+        if v1_path == "/v1/shreds" {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            if !cfg.node_url.trim().is_empty() {
+                if (try np_node_http_exchange(
+                    cfg.node_url,
+                    "",
+                    "GET",
+                    np_target_with_query("/v1/shreds", req.query),
+                    req.headers.view_of(),
+                    [],
+                    NODE_PROXY_TOTAL_TIMEOUT_MS,
+                    NODE_PROXY_MAX_BODY_BYTES,
+                )) is .Ok(up) {
+                    if up.status >= 200u16 && up.status < 300u16 {
+                        return .Some(np_build_proxied_response(
+                            move up,
+                            req.headers,
+                            .Some("public, max-age=1, stale-while-revalidate=2"),
+                        ))
+                    }
+                }
+            }
+            let (head, early_slots, early_batches, early_entries, slot_aborts, leaves_cnt, proofs_cnt) =
+                chain_lock.with_mutex { cm =>
+                    (
+                        np_cm_head_slot(cm),
+                        cm.early_slots_seen,
+                        cm.early_batches_seen,
+                        cm.early_entries_seen,
+                        cm.slot_aborts_seen,
+                        cm.proof_store.shred_leaves_count(),
+                        cm.proof_store.proofs_count(),
+                    )
+                }
+            let payload: codec.JsonValue = .Object([
+                ("ok", .Bool(true)),
+                ("slot", .Uint(head)),
+                ("earlySlots", .Uint(early_slots)),
+                ("earlyBatches", .Uint(early_batches)),
+                ("earlyEntries", .Uint(early_entries)),
+                ("slotAborts", .Uint(slot_aborts)),
+                ("shredLeavesStored", .Uint(leaves_cnt)),
+                ("proofsStoredCount", .Uint(proofs_cnt)),
+                ("source", .Str("blood-state")),
+            ])
+            return .Some(rest_json_response(200u16, payload, "public, max-age=1, stale-while-revalidate=2", req.headers))
+        }
+
+        if v1_path == "/v1/spec/status" {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            if !cfg.node_url.trim().is_empty() {
+                if (try np_node_http_exchange(
+                    cfg.node_url,
+                    "",
+                    "GET",
+                    np_target_with_query("/v1/spec/status", req.query),
+                    req.headers.view_of(),
+                    [],
+                    NODE_PROXY_TOTAL_TIMEOUT_MS,
+                    NODE_PROXY_MAX_BODY_BYTES,
+                )) is .Ok(up) {
+                    if up.status >= 200u16 && up.status < 300u16 {
+                        return .Some(np_build_proxied_response(move up, req.headers, .Some("no-store")))
+                    }
+                }
+            }
+            let mv_ref = meta_cell.load()
+            let head = mv_ref.with { mv => mv.head_slot }
+            std.sync.Shared.release(move mv_ref)
+            let payload: codec.JsonValue = .Object([
+                ("ok", .Bool(true)),
+                ("specRingPath", .Str(cfg.spec_ring_path.clone())),
+                ("connected", .Bool(false)),
+                ("slot", .Uint(head)),
+            ])
+            return .Some(rest_json_response(200u16, payload, "no-store", req.headers))
+        }
+
+        if v1_path == "/v1/physics" {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            return .Some(np_handle_v1_physics(cfg, req, .None))
+        }
+
+        if match_single_param_mt(v1_path, "/v1/physics/") is .Some(slot_str) {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            let .Some(slot) = parse_u64_opt(slot_str.trim()) else {
+                return .Some(rest_error(400u16, "invalid slot number", req.headers))
+            }
+            return .Some(np_handle_v1_physics(cfg, req, .Some(slot)))
+        }
+
+        if v1_path == "/v1/bankhash" {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            return .Some(np_handle_v1_bankhash(cfg, req.headers, meta_cell, chain_lock))
+        }
+
+        if match_single_param_mt(v1_path, "/v1/trace/") is .Some(sig_str) {
+            if method == "OPTIONS" { return .Some(rpc_options_preflight()) }
+            if method != "GET" { return .Some(method_not_allowed("GET, OPTIONS", req.headers)) }
+            return .Some(np_handle_v1_trace_sig(req, sig_str, hist_lock))
+        }
+
+        // Unknown `/v1/*` and `/state/v1/*` paths MUST return `.None` (`404`) and NEVER proxy to `NODE_URL`.
+        return .None
+    }
+
+    // Never proxy unknown `/state/*` endpoints to `NODE_URL` — they belong strictly to `blood-state`.
+    if np_path_has_prefix_segment_ci(path, b"/state") {
+        return .None
+    }
+
+    // Allowlisted public pass-through proxy to `NODE_URL` (never attaches `cfg.send_key`).
+    if cfg.node_url.trim().is_empty() || !np_is_allowed_public_node_passthrough(method, path) {
+        return .None
+    }
+    .Some(proxy_request_to_node_http(cfg, req))
+}

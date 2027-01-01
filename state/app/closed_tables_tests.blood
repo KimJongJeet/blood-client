@@ -1,0 +1,74 @@
+/// A table that is closed keeps its addresses in the history, whether a layer has seen it open or not.
+namespace state_app
+
+test "closed tables: a layer closes one, another one was opened and closed since the last layer" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("closed_tables")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let payer = er_test_key(0x74u8, 1u64)
+        let closing = er_test_key(0x74u8, 2u64)
+        let staying = er_test_key(0x74u8, 3u64)
+        let k0 = er_test_key(0x74u8, 10u64)
+        let k1 = er_test_key(0x74u8, 11u64)
+        let k2 = er_test_key(0x74u8, 12u64)
+        let (store, sc, mc, hl, hwl, cl) = er_build_test_env(dir, 3_000u64, [(payer, 1_000_000u64)])?
+        defer sc.release()
+        defer mc.release()
+        defer std.sync.Shared.release_mutex(move hl)
+        defer std.sync.Shared.release_mutex(move hwl)
+        defer std.sync.Shared.release_mutex(move cl)
+        let slot = 3_001u64
+        let bh = er_test_key(0x74u8, slot)
+        let sig = er_test_sig(slot, 0u32)
+        hl.with_mutex { mut h =>
+            er_record_block(mut h, slot, 3_000u64, bh, [(0u32, sig, er_make_v0_alt_tx(sig, payer, er_test_key(0x74u8, 3_000u64), closing, 1u8))])
+        }
+
+        let old_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = [
+            (closing, .Some(er_make_alt_account([k0, k1]))),
+            (staying, .Some(er_make_alt_account([k0]))),
+        ]
+        let new_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = [
+            (closing, .None),
+            (staying, .Some(er_make_alt_account([k0, k2]))),
+        ]
+        let closed = tables_closed_by(old_rows.view_of(), new_rows.view_of())
+        assert closed.len() == 1u64
+        assert closed.get_cloned(closing) == .Some([k0, k1])
+
+        let kept = keep_tables_closed_by_layer(old_rows.view_of(), new_rows.view_of(), [], store.view(), hl, hwl)
+        assert kept == 1u64
+        let found = hl.with_mutex { h => h.closed_tables_among([closing, staying, payer]) }
+        assert found.len() == 1u64
+        assert found.get_cloned(closing) == .Some([k0, k1])
+    }
+}
+
+test "closed tables: they are there again when the history is opened again" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("closed_tables_again")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let payer = er_test_key(0x75u8, 1u64)
+        let one = er_test_key(0x75u8, 2u64)
+        let two = er_test_key(0x75u8, 3u64)
+        let k0 = er_test_key(0x75u8, 10u64)
+        let k1 = er_test_key(0x75u8, 11u64)
+        let (_, sc, mc, hl, hwl, cl) = er_build_test_env(dir, 3_000u64, [(payer, 1_000_000u64)])?
+        defer sc.release()
+        defer mc.release()
+        defer std.sync.Shared.release_mutex(move hl)
+        defer std.sync.Shared.release_mutex(move hwl)
+        defer std.sync.Shared.release_mutex(move cl)
+        let slot = 3_001u64
+        let sig = er_test_sig(slot, 0u32)
+        let hist_dir = hl.with_mutex { mut h =>
+            er_record_block(mut h, slot, 3_000u64, er_test_key(0x75u8, slot), [(0u32, sig, er_make_v0_alt_tx(sig, payer, er_test_key(0x75u8, 3_000u64), one, 1u8))])
+            h.dir.clone()
+        }
+        assert put_closed_tables([(one, [k0])], hl, hwl)
+        assert put_closed_tables([(two, [k0, k1]), (one, [k1])], hl, hwl)
+        let again = history.HistoryStore.open(hist_dir, 0u64)?
+        assert again.get_closed_alt(one) == .Some([k1])
+        assert again.get_closed_alt(two) == .Some([k0, k1])
+    }
+}

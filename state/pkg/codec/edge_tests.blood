@@ -1,0 +1,280 @@
+/// Adversarial review test suite for `codec`.
+namespace codec
+
+priv fn rev_build_v1(
+    num_req_sigs: u8,
+    num_ro_signed: u8,
+    num_ro_unsigned: u8,
+    config_mask: u32,
+    keys: [Key],
+    priority_fee: Option<u64>,
+    cu_limit: Option<u32>,
+    loaded_limit: Option<u32>,
+    heap_size: Option<u32>,
+    ixs: [(u8, Vec<u8>, Vec<u8>)],
+    sigs: [Signature],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(TX_V1_PREFIX)
+    out.push_byte(num_req_sigs)
+    out.push_byte(num_ro_signed)
+    out.push_byte(num_ro_unsigned)
+    out.push_u32_le(config_mask)
+    out.push_bytes([0xaau8; 32])
+    out.push_byte(ixs.len().to_u8())
+    out.push_byte(keys.len().to_u8())
+    for k in keys { out.push_bytes(k.bytes[0..32]) }
+    if priority_fee is .Some(v) { out.push_u64_le(v) }
+    if cu_limit is .Some(v) { out.push_u32_le(v) }
+    if loaded_limit is .Some(v) { out.push_u32_le(v) }
+    if heap_size is .Some(v) { out.push_u32_le(v) }
+    for ix in ixs {
+        out.push_byte(ix.0)
+        out.push_byte(ix.1.len().to_u8())
+        out.push_u16_le(ix.2.len().to_u16())
+    }
+    for ix in ixs {
+        out.push_bytes(ix.1.view_of())
+        out.push_bytes(ix.2.view_of())
+    }
+    for s in sigs { out.push_bytes(s.bytes[0..64]) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "review codec: JSON adversarial nesting, surrogates, exponents, negative zero, and controls" {
+    // 1. Deep object nesting > 128 rejected; exact 128 accepted
+    let ok_obj = std.bytes.Bytes.new()
+    for _ in 0..128 { ok_obj.push_str("{\"a\":") }
+    ok_obj.push_byte('1')
+    for _ in 0..128 { ok_obj.push_byte('}') }
+    assert (try json_parse(ok_obj.view_of())) is .Ok
+
+    let bad_obj = std.bytes.Bytes.new()
+    for _ in 0..129 { bad_obj.push_str("{\"a\":") }
+    bad_obj.push_byte('1')
+    for _ in 0..129 { bad_obj.push_byte('}') }
+    assert (try json_parse(bad_obj.view_of())) is .Err
+
+    // 2. Lone & broken surrogate pairs rejected; valid boundary pairs accepted
+    let bad_surr: Vec<str> = [
+        "\"\\ud800\"",
+        "\"\\udbff\"",
+        "\"\\udc00\"",
+        "\"\\udfff\"",
+        "\"\\ud800\\ud800\"",
+        "\"\\udc00\\ud800\"",
+        "\"\\ud800a\"",
+        "\"\\ud800\\\\\"",
+        "\"\\ud800\\u\"",
+        "\"\\ud800\\u123\"",
+        "\"\\ud800\\u0000\"",
+        "\"\\udbff\\ue000\"",
+    ]
+    for s in bad_surr {
+        assert (try json_parse(std.bytes.of_str(s).view_of())) is .Err
+    }
+    assert (try json_parse(b"\"\\ud800\\udc00\"")) == .Ok(JsonValue.Str("\u{10000}"))
+    assert (try json_parse(b"\"\\udbff\\udfff\"")) == .Ok(JsonValue.Str("\u{10ffff}"))
+
+    // 3. Huge exponents, overflow, underflow, and zero-with-huge-exponent
+    assert (try json_parse(b"1e309")) is .Err
+    assert (try json_parse(b"-1e309")) is .Err
+    assert (try json_parse(b"1.7976931348623159e308")) is .Err
+    assert (try json_parse(b"1e999999")) is .Err
+    assert (try json_parse(b"1e999999999999999999999999999999")) is .Err
+    assert (try json_parse(b"-1e999999999999999999999999999999")) is .Err
+
+    // 400-digit integer overflows f64 -> rejected
+    let giant = std.bytes.Bytes.new()
+    for _ in 0..400 { giant.push_byte('9') }
+    assert (try json_parse(giant.view_of())) is .Err
+
+    // Huge negative exponents underflow cleanly to 0.0 / -0.0 without trapping
+    let .Ok(JsonValue.Float(u_pos)) = (try json_parse(b"1e-999999")) else { assert false; return }
+    assert std.f64.to_bits(u_pos) == 0u64
+    let .Ok(JsonValue.Float(u_neg)) = (try json_parse(b"-1e-999999")) else { assert false; return }
+    assert std.f64.to_bits(u_neg) == 0x8000_0000_0000_0000u64
+    let .Ok(JsonValue.Float(z_huge)) = (try json_parse(b"0e999999999999999999")) else { assert false; return }
+    assert std.f64.to_bits(z_huge) == 0u64
+    let .Ok(JsonValue.Float(nz_huge)) = (try json_parse(b"-0e999999999999999999")) else { assert false; return }
+    assert std.f64.to_bits(nz_huge) == 0x8000_0000_0000_0000u64
+
+    // 4. Negative zero variants & integer boundaries
+    let nz_cases: Vec<str> = ["-0", "-0.0", "-0e0"]
+    for nz in nz_cases {
+        let .Ok(JsonValue.Float(v)) = (try json_parse(std.bytes.of_str(nz).view_of())) else { assert false; return }
+        assert std.f64.to_bits(v) == 0x8000_0000_0000_0000u64
+    }
+    assert (try json_parse(b"-9223372036854775808")) == .Ok(JsonValue.Int(std.i64.MIN))
+    let .Ok(below_imin) = (try json_parse(b"-9223372036854775809")) else { assert false; return }
+    assert below_imin is .Float
+    assert (try json_parse(b"18446744073709551615")) == .Ok(JsonValue.Uint(std.u64.MAX))
+    let .Ok(above_umax) = (try json_parse(b"18446744073709551616")) else { assert false; return }
+    assert above_umax is .Float
+
+    // 5. All unescaped control bytes 0x00..=0x1f rejected; all escaped \u00XX accepted & round-trip
+    for ctrl in 0u8..32u8 {
+        let raw_ctrl: [u8; 3] = ['"', ctrl, '"']
+        assert (try json_parse(raw_ctrl)) is .Err
+
+        let hex_digits: [u8; 16] = b"0123456789abcdef"
+        let esc_buf: [u8; 8] = ['"', '\\', 'u', '0', '0', hex_digits[(ctrl >> 4).to_u64()], hex_digits[(ctrl & 0x0f).to_u64()], '"']
+        let .Ok(JsonValue.Str(decoded)) = (try json_parse(esc_buf)) else { assert false; return }
+        assert decoded.len() == 1 && decoded.byte(0) == ctrl
+        let rendered = json_to_str(JsonValue.Str(decoded.clone()))
+        let .Ok(reparsed) = (try json_parse(std.bytes.of_str(rendered).view_of())) else { assert false; return }
+        assert reparsed == JsonValue.Str(decoded)
+    }
+
+    // 6. Non-RFC8259 whitespace (VT 0x0b, FF 0x0c, NBSP) and UTF-8 BOM rejected
+    assert (try json_parse([0x0bu8, '1'])) is .Err
+    assert (try json_parse([0x0cu8, '1'])) is .Err
+    assert (try json_parse([0xc2u8, 0xa0u8, '1'])) is .Err
+    assert (try json_parse([0xefu8, 0xbbu8, 0xbfu8, '{', '}'])) is .Err
+}
+
+test "review codec: format_f64_ryu subnormals, large powers, 0.1+0.2, and negative NaN" {
+    assert format_f64_ryu(0.0) == "0.0"
+    assert format_f64_ryu(std.f64.from_bits(0x8000_0000_0000_0000u64)) == "-0.0"
+    assert format_f64_ryu(0.1 + 0.2) == "0.30000000000000004"
+    assert format_f64_ryu(std.f64.from_bits(1u64)) == "5e-324"
+    assert format_f64_ryu(std.f64.from_bits(0x8000_0000_0000_0001u64)) == "-5e-324"
+    assert format_f64_ryu(std.f64.from_bits(0x000f_ffff_ffff_ffffu64)) == "2.225073858507201e-308"
+    assert format_f64_ryu(std.f64.from_bits(0x0010_0000_0000_0000u64)) == "2.2250738585072014e-308"
+    assert format_f64_ryu(1e-5) == "0.00001"
+    assert format_f64_ryu(9.999999999999999e-6) == "9.999999999999999e-6"
+    assert format_f64_ryu(1e15) == "1000000000000000.0"
+    assert format_f64_ryu(1e16) == "1e16"
+    assert format_f64_ryu(1e20) == "1e20"
+    assert format_f64_ryu(1e25) == "1e25"
+    assert format_f64_ryu(1e30) == "1e30"
+    assert format_f64_ryu(1e100) == "1e100"
+    assert format_f64_ryu(1e-100) == "1e-100"
+    assert format_f64_ryu(std.f64.from_bits(0x7fef_ffff_ffff_ffffu64)) == "1.7976931348623157e308"
+    assert format_f64_ryu(std.f64.from_bits(0xffef_ffff_ffff_ffffu64)) == "-1.7976931348623157e308"
+    // Negative quiet NaN and signaling NaN both format as "NaN" (matching ryu)
+    assert format_f64_ryu(std.f64.from_bits(0xfff8_0000_0000_0001u64)) == "NaN"
+    assert format_f64_ryu(std.f64.from_bits(0x7ff0_0000_0000_0001u64)) == "NaN"
+    assert format_f64_json(std.f64.from_bits(0xfff8_0000_0000_0001u64)) == "null"
+}
+
+test "review codec: Rent sysvar and minimum_balance hostile overflow/NaN/Inf resilience" {
+    // Valid parse_rent_sysvar with extreme finite times (1e300) and huge lamports_per_byte MUST NOT trap!
+    let huge_times_buf = std.bytes.Bytes.new()
+    huge_times_buf.push_u64_le(3_480u64)
+    huge_times_buf.push_u64_le(std.f64.to_bits(1e300))
+    let .Some(r_huge) = parse_rent_sysvar(huge_times_buf.view_of()) else { assert false; return }
+    assert r_huge.minimum_balance(165) == std.u64.MAX
+
+    // Standard 2.0x rent with u64::MAX data_len -> once saturates to u64::MAX, * 2.0 > u64::MAX -> MUST saturate cleanly!
+    let legacy_rent = Rent { lamports_per_byte: 3_480u64, times: 2.0 }
+    assert legacy_rent.minimum_balance(std.u64.MAX) == std.u64.MAX
+
+    // Negative zero times rejected by parse_rent_sysvar
+    let neg_zero_buf = std.bytes.Bytes.new()
+    neg_zero_buf.push_u64_le(2_575u64)
+    neg_zero_buf.push_u64_le(0x8000_0000_0000_0000u64)
+    assert parse_rent_sysvar(neg_zero_buf.view_of()) is .None
+
+    // Directly constructed hostile Rent structs (NaN, -Inf, +Inf, negative) MUST NOT trap!
+    let r_nan = Rent { lamports_per_byte: 2_575u64, times: std.f64.from_bits(0x7ff8_0000_0000_0000u64) }
+    let r_neg = Rent { lamports_per_byte: 2_575u64, times: -2.0 }
+    let r_inf = Rent { lamports_per_byte: 2_575u64, times: std.f64.from_bits(0x7ff0_0000_0000_0000u64) }
+    assert r_nan.minimum_balance(165) == 0u64
+    assert r_neg.minimum_balance(165) == 0u64
+    assert r_inf.minimum_balance(165) == std.u64.MAX
+}
+
+test "review codec: Solana v1 tx, prefix stream bounds, fee saturation, and base58/base64 edges" {
+    let payer = Key { bytes: [0x11u8; 32] }
+    let sig = Signature { bytes: [0x22u8; 64] }
+
+    // 1. v1 header u8 sum overflow attempt (num_req_sigs=200, num_ro_unsigned=200, static=64)
+    let ov_v1 = rev_build_v1(200u8, 0u8, 200u8, 0u32, [payer], .None, .None, .None, .None, [], [sig])
+    assert (try parse_transaction(ov_v1.view_of())) is .Err
+
+    // 2. All invalid config_mask bit patterns rejected
+    for mask in [0x01u32, 0x02u32, 0x05u32, 0x06u32, 0x11u32, 0x12u32, 0x20u32, 0x8000_0000u32, 0xffff_ffffu32] {
+        let bad = rev_build_v1(1u8, 0u8, 0u8, mask, [payer], .None, .None, .None, .None, [], [sig])
+        assert (try parse_transaction(bad.view_of())) is .Err
+    }
+
+    // 3. Hostile large stream passed to parse_transaction_prefix claiming 1000 keys (32 KiB) -> MUST fail fast without reading > 1232B!
+    let huge_stream = std.bytes.Bytes.with_capacity(40_000)
+    huge_stream.push_byte(1u8)
+    huge_stream.push_bytes([0x33u8; 64])
+    huge_stream.push_bytes([1u8, 0u8, 0u8])
+    write_short_vec_len(mut huge_stream, 1000u64)
+    for _ in 0..35_000 { huge_stream.push_byte(0u8) }
+    let r_big = std.bytes.Reader.new(huge_stream.view_of())
+    assert (try parse_transaction_prefix(mut r_big)) is .Err
+    assert r_big.pos() <= MAX_LEGACY_TX_BYTES
+
+    // Same for v1 stream claiming 10 instructions * 1000 bytes data in a 20 KiB stream
+    let huge_v1 = std.bytes.Bytes.with_capacity(20_000)
+    huge_v1.push_byte(TX_V1_PREFIX)
+    huge_v1.push_bytes([1u8, 0u8, 0u8])
+    huge_v1.push_u32_le(0u32)
+    huge_v1.push_bytes([0u8; 32])
+    huge_v1.push_byte(10u8)
+    huge_v1.push_byte(1u8)
+    huge_v1.push_bytes([0x11u8; 32])
+    for _ in 0..10 {
+        huge_v1.push_byte(0u8)
+        huge_v1.push_byte(0u8)
+        huge_v1.push_u16_le(1000u16)
+    }
+    for _ in 0..15_000 { huge_v1.push_byte(0u8) }
+    let r_big_v1 = std.bytes.Reader.new(huge_v1.view_of())
+    assert (try parse_transaction_prefix(mut r_big_v1)) is .Err
+    assert r_big_v1.pos() <= MAX_V1_TX_BYTES
+
+    // 4. Priority fee overflow saturation (cu_price = u64::MAX, cu_limit = 1_400_000)
+    let set_lim = std.bytes.Bytes.new()
+    set_lim.push_byte(2u8); set_lim.push_u32_le(1_400_000u32)
+    let set_price = std.bytes.Bytes.new()
+    set_price.push_byte(3u8); set_price.push_u64_le(std.u64.MAX)
+    let tx_sat = ParsedTx {
+        version: TX_VERSION_LEGACY,
+        signatures: [sig],
+        num_required_signatures: 1u8,
+        num_readonly_signed: 0u8,
+        num_readonly_unsigned: 1u8,
+        account_keys: [payer, COMPUTE_BUDGET_PROGRAM_ID],
+        recent_blockhash: Key.zero(),
+        instructions: [
+            CompiledInstruction { program_id_index: 1u8, accounts: [], data: std.bytes.Bytes.into_vec(move set_lim) },
+            CompiledInstruction { program_id_index: 1u8, accounts: [], data: std.bytes.Bytes.into_vec(move set_price) },
+        ],
+        address_table_lookups: [],
+        raw_len: 100,
+    }
+    assert tx_compute_budget_fee(tx_sat) == (std.u64.MAX, std.u64.MAX)
+
+    // 5. Base58 exact 32/33-byte & 64/65-byte boundaries ("5Q" = 255 = 1 byte, "5R" = 256 = 2 bytes) + non-ASCII UTF-8
+    let b32_ff: [u8; 32] = [0u8; 32]
+    b32_ff[31] = 0xffu8
+    assert (try key_from_base58("11111111111111111111111111111115Q")) == .Ok(Key { bytes: b32_ff })
+    assert (try key_from_base58("11111111111111111111111111111115R")) == .Err(CodecError.Overflow)
+    let b64_ff: [u8; 64] = [0u8; 64]
+    b64_ff[63] = 0xffu8
+    assert (try sig_from_base58("1111111111111111111111111111111111111111111111111111111111111115Q")) == .Ok(Signature { bytes: b64_ff })
+    assert (try sig_from_base58("1111111111111111111111111111111111111111111111111111111111111115R")) == .Err(CodecError.Overflow)
+    assert (try base58_decode("abcé")) is .Err
+    assert (try key_from_base58("é")) is .Err
+
+    // 6. Base64 exhaustive non-zero trailing pad bits rejection
+    let b64_alpha: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    for low in 1u64..16u64 {
+        let s: [u8; 4] = ['A', b64_alpha[low], '=', '=']
+        assert (try base64_decode_bytes(s)) is .Err
+        assert (try base64_decode_bytes(s[0..2])) is .Err
+    }
+    for low in 1u64..4u64 {
+        let s: [u8; 4] = ['A', 'A', b64_alpha[low], '=']
+        assert (try base64_decode_bytes(s)) is .Err
+        assert (try base64_decode_bytes(s[0..3])) is .Err
+    }
+    assert (try base64_decode("Zm9v\n")) is .Err
+    assert (try base64_decode("=AAA")) is .Err
+}

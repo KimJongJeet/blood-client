@@ -2,7 +2,7 @@
 // Terminates TLS & CORS preflights city-locally across 330+ Cloudflare PoPs,
 // serves sub-millisecond L1 RAM (SWR + singleflight) and L2 PoP cache hits,
 // passes WebSocket upgrades straight through, and enforces 2.5s post-write
-// read-your-own-writes consistency in front of the Amsterdam Rust origin.
+// read-your-own-writes consistency in front of the origin in Amsterdam.
 
 import {
   type CachedEdgeEntry,

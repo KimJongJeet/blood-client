@@ -1,0 +1,1187 @@
+/// Block packing & unpacking (`heads.bin`, `names.bin`, `bodies.bin`), vote stripping with
+/// original rank preservation, signature stripping/re-insertion (Legacy, V0, V1 `0x81`, raw fallback),
+/// memo extraction, and the 48-block unpacked LRU cache.
+namespace history
+
+priv const HEAD_MAGIC: [u8; 4] = [66u8, 72u8, 68u8, 49u8] // "BHD1"
+priv const BODY_MAGIC: [u8; 4] = [66u8, 66u8, 68u8, 49u8] // "BBD1"
+
+priv const STRIP_MODE_RAW: u8 = 0u8
+priv const STRIP_MODE_PREFIX: u8 = 1u8
+priv const STRIP_MODE_SUFFIX_V1: u8 = 2u8
+
+/// Maximum allowed uncompressed packed block body size (64 MiB safety cap).
+priv const MAX_UNPACKED_BLOCK_BODY_BYTES: u64 = 67_108_864u64
+/// Maximum transactions in a single block record (bounds allocation on hostile disk bytes).
+priv const MAX_BLOCK_TXS: u64 = 131_072u64
+
+pub fn clone_tx_record(tx: StoredTxRecord) -> StoredTxRecord {
+    StoredTxRecord {
+        rank: tx.rank,
+        signature: tx.signature,
+        raw_tx: tx.raw_tx.clone(),
+        has_memo: tx.has_memo,
+    }
+}
+
+pub fn clone_block_record(b: StoredBlockRecord) -> StoredBlockRecord {
+    let txs: Vec<StoredTxRecord> = Vec.with_capacity<StoredTxRecord>(b.txs.len())
+    let i: u64 = 0u64
+    while i < b.txs.len() {
+        txs.push(clone_tx_record(b.txs[i]))
+        i = i + 1u64
+    }
+    StoredBlockRecord {
+        slot: b.slot,
+        parent_slot: b.parent_slot,
+        blockhash: b.blockhash,
+        parent_blockhash: b.parent_blockhash,
+        block_time: b.block_time,
+        block_height: b.block_height,
+        total_tx_count: b.total_tx_count,
+        generation: b.generation,
+        txs,
+    }
+}
+
+pub fn clone_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+pub fn clone_tx_effect(e: TxEffect) -> TxEffect {
+    let logs: Option<Vec<str>> = match e.log_messages {
+        .Some(lines) => {
+            let out: Vec<str> = Vec.with_capacity<str>(lines.len())
+            let i: u64 = 0u64
+            while i < lines.len() {
+                out.push(lines[i].clone())
+                i = i + 1u64
+            }
+            .Some(out)
+        },
+        .None => .None,
+    }
+    TxEffect {
+        fee: e.fee,
+        err_json: clone_opt_str(e.err_json),
+        pre_balances: e.pre_balances.clone(),
+        post_balances: e.post_balances.clone(),
+        pre_token_balances_json: e.pre_token_balances_json.clone(),
+        post_token_balances_json: e.post_token_balances_json.clone(),
+        log_messages: logs,
+        inner_instructions_json: clone_opt_str(e.inner_instructions_json),
+        compute_units: e.compute_units,
+        return_data_json: clone_opt_str(e.return_data_json),
+        verified: e.verified,
+    }
+}
+
+/// Checks whether a parsed Solana transaction invokes Memo v1 or Memo v2.
+priv fn parsed_tx_has_memo(parsed: codec.ParsedTx) -> bool {
+    let key_count: u64 = parsed.account_keys.len()
+    let i: u64 = 0u64
+    while i < parsed.instructions.len() {
+        let pidx: u64 = parsed.instructions[i].program_id_index.to_u64()
+        if pidx < key_count {
+            let prog: codec.Key = parsed.account_keys[pidx]
+            if prog == codec.MEMO_V1_PROGRAM_ID || prog == codec.MEMO_V2_PROGRAM_ID {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Extracts Solana-formatted memos (`"[len] text"`, joined by `"; "`) from raw wire tx bytes.
+pub fn extract_memos(raw_tx: [u8]) -> Option<str> {
+    let parsed: codec.ParsedTx = try {
+        codec.parse_transaction(raw_tx)?
+    } catch {
+        _ => return .None,
+    }
+    let key_count: u64 = parsed.account_keys.len()
+    let parts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < parsed.instructions.len() {
+        let ix: codec.CompiledInstruction = parsed.instructions[i]
+        let pidx: u64 = ix.program_id_index.to_u64()
+        if pidx < key_count {
+            let prog: codec.Key = parsed.account_keys[pidx]
+            if prog == codec.MEMO_V1_PROGRAM_ID || prog == codec.MEMO_V2_PROGRAM_ID {
+                let text: str = try {
+                    std.text.from_utf8_slice(ix.data.view_of())?
+                } catch {
+                    _ => "(unparseable)",
+                }
+                let data_len: u64 = ix.data.len()
+                parts.push("[${data_len}] ${text}")
+            }
+        }
+        i = i + 1u64
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let j: u64 = 0u64
+    while j < parts.len() {
+        if j > 0u64 {
+            out.push_str("; ")
+        }
+        out.push_str(parts[j])
+        j = j + 1u64
+    }
+    let joined: str = try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        _ => parts[0].clone(),
+    }
+    .Some(joined)
+}
+
+/// Metadata record stored in `<vol>/heads.bin` for a single packed block.
+pub struct HeadRecord {
+    pub slot_offset: u32
+    pub parent_slot: u64
+    pub blockhash: codec.Key
+    pub parent_blockhash: codec.Key
+    pub block_time: Option<i64>
+    pub block_height: u64
+    pub total_tx_count: u32
+    pub generation: u32
+    pub names_offset: u64
+    pub names_len: u32
+    pub names_crc32c: u32
+    pub body_offset: u64
+    pub body_len: u32
+    pub body_crc32c: u32
+    pub ranks: Vec<u32>
+    pub has_memo_bitset: Vec<u8>
+}
+
+pub fn head_tx_has_memo(head: HeadRecord, tx_idx: u64) -> bool {
+    let byte_idx: u64 = tx_idx / 8u64
+    if byte_idx >= head.has_memo_bitset.len() {
+        return false
+    }
+    let bit: u8 = (1u8 << (tx_idx % 8u64).to_u8())
+    (head.has_memo_bitset[byte_idx] & bit) != 0u8
+}
+
+pub fn head_find_tx_idx_by_rank(head: HeadRecord, rank: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < head.ranks.len() {
+        if head.ranks[i] == rank {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn encode_head_record(head: HeadRecord) -> Vec<u8> {
+    let stored_count: u64 = head.ranks.len()
+    let bitset_len: u64 = head.has_memo_bitset.len()
+    let payload_cap: u64 = 128u64 + stored_count * 4u64 + bitset_len
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_cap)
+
+    payload.push_u32_le(head.slot_offset)
+    payload.push_u64_le(head.parent_slot)
+    payload.push_bytes(head.blockhash.bytes[0..32])
+    payload.push_bytes(head.parent_blockhash.bytes[0..32])
+    match head.block_time {
+        .Some(t) => {
+            payload.push_byte(1u8)
+            payload.push_u64_le(t.cast_unsigned())
+        },
+        .None => {
+            payload.push_byte(0u8)
+            payload.push_u64_le(0u64)
+        },
+    }
+    payload.push_u64_le(head.block_height)
+    payload.push_u32_le(head.total_tx_count)
+    payload.push_u32_le(head.generation)
+    payload.push_u32_le(stored_count.to_u32())
+    payload.push_u64_le(head.names_offset)
+    payload.push_u32_le(head.names_len)
+    payload.push_u32_le(head.names_crc32c)
+    payload.push_u64_le(head.body_offset)
+    payload.push_u32_le(head.body_len)
+    payload.push_u32_le(head.body_crc32c)
+
+    let i: u64 = 0u64
+    while i < stored_count {
+        payload.push_u32_le(head.ranks[i])
+        i = i + 1u64
+    }
+    payload.push_u32_le(bitset_len.to_u32())
+    if bitset_len > 0u64 {
+        payload.push_bytes(head.has_memo_bitset.view_of())
+    }
+
+    let payload_vec: Vec<u8> = std.bytes.Bytes.into_vec(move payload)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64 + payload_vec.len())
+    out.push_bytes(HEAD_MAGIC[0..4])
+    out.push_u32_le(payload_vec.len().to_u32())
+    out.push_bytes(payload_vec.view_of())
+    let crc: u32 = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_head_record(raw: [u8]) -> HeadRecord fails { HistoryError } {
+    if raw.len() < 12u64 {
+        fail HistoryError.Corrupt { msg: "head record truncated (<12 bytes)" }
+    }
+    if raw[0] != HEAD_MAGIC[0]
+        || raw[1] != HEAD_MAGIC[1]
+        || raw[2] != HEAD_MAGIC[2]
+        || raw[3] != HEAD_MAGIC[3]
+    {
+        fail HistoryError.Corrupt { msg: "head record invalid magic" }
+    }
+    let payload_len: u64 = std.bytes.load_u32_le(raw, 4u64).to_u64()
+    let expected_total: u64 = 8u64 + payload_len + 4u64
+    if raw.len() != expected_total {
+        fail HistoryError.Corrupt { msg: "head record length mismatch" }
+    }
+    let crc_off: u64 = 8u64 + payload_len
+    let stored_crc: u32 = std.bytes.load_u32_le(raw, crc_off)
+    let computed_crc: u32 = hash.crc32c(raw[0u64..crc_off])
+    if stored_crc != computed_crc {
+        fail HistoryError.Corrupt { msg: "head record crc32c mismatch" }
+    }
+
+    let r: std.bytes.Reader = std.bytes.Reader.new(raw[8u64..crc_off])
+    if r.remaining() < 137u64 {
+        fail HistoryError.Corrupt { msg: "head record payload too short" }
+    }
+    let .Some(slot_offset) = r.u32_le() else { fail HistoryError.Corrupt { msg: "head slot_offset" } }
+    let .Some(parent_slot) = r.u64_le() else { fail HistoryError.Corrupt { msg: "head parent_slot" } }
+    let .Some(bh_slice) = r.take(32u64) else { fail HistoryError.Corrupt { msg: "head blockhash" } }
+    let blockhash: codec.Key = try { codec.Key.from_slice(bh_slice, 0u64)? } catch { _ => fail HistoryError.Corrupt { msg: "head blockhash key" } }
+    let .Some(pbh_slice) = r.take(32u64) else { fail HistoryError.Corrupt { msg: "head parent_blockhash" } }
+    let parent_blockhash: codec.Key = try { codec.Key.from_slice(pbh_slice, 0u64)? } catch { _ => fail HistoryError.Corrupt { msg: "head parent_blockhash key" } }
+    let .Some(has_bt) = r.u8() else { fail HistoryError.Corrupt { msg: "head has_block_time" } }
+    let .Some(bt_u64) = r.u64_le() else { fail HistoryError.Corrupt { msg: "head block_time" } }
+    let block_time: Option<i64> = if has_bt != 0u8 { .Some(bt_u64.cast_signed()) } else { .None }
+    let .Some(block_height) = r.u64_le() else { fail HistoryError.Corrupt { msg: "head block_height" } }
+    let .Some(total_tx_count) = r.u32_le() else { fail HistoryError.Corrupt { msg: "head total_tx_count" } }
+    let .Some(generation) = r.u32_le() else { fail HistoryError.Corrupt { msg: "head generation" } }
+    let .Some(stored_count_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "head stored_count" } }
+    let stored_count: u64 = stored_count_u32.to_u64()
+    if stored_count > MAX_BLOCK_TXS {
+        fail HistoryError.Corrupt { msg: "head stored_count exceeds limit" }
+    }
+    let .Some(names_offset) = r.u64_le() else { fail HistoryError.Corrupt { msg: "head names_offset" } }
+    let .Some(names_len) = r.u32_le() else { fail HistoryError.Corrupt { msg: "head names_len" } }
+    let .Some(names_crc32c) = r.u32_le() else { fail HistoryError.Corrupt { msg: "head names_crc32c" } }
+    let .Some(body_offset) = r.u64_le() else { fail HistoryError.Corrupt { msg: "head body_offset" } }
+    let .Some(body_len) = r.u32_le() else { fail HistoryError.Corrupt { msg: "head body_len" } }
+    let .Some(body_crc32c) = r.u32_le() else { fail HistoryError.Corrupt { msg: "head body_crc32c" } }
+
+    let ranks_bytes: u64 = stored_count * 4u64
+    if ranks_bytes + 4u64 > r.remaining() {
+        fail HistoryError.Corrupt { msg: "head ranks truncated" }
+    }
+    let ranks: Vec<u32> = Vec.with_capacity<u32>(stored_count)
+    let i: u64 = 0u64
+    while i < stored_count {
+        let .Some(rk) = r.u32_le() else { fail HistoryError.Corrupt { msg: "head rank" } }
+        ranks.push(rk)
+        i = i + 1u64
+    }
+    let .Some(bitset_len_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "head bitset len" } }
+    let bitset_len: u64 = bitset_len_u32.to_u64()
+    if bitset_len > r.remaining() {
+        fail HistoryError.Corrupt { msg: "head bitset truncated" }
+    }
+    let .Some(bs) = r.take(bitset_len) else { fail HistoryError.Corrupt { msg: "head bitset bytes" } }
+    let has_memo_bitset: Vec<u8> = std.slice.to_vec(bs)
+    if r.remaining() != 0u64 {
+        fail HistoryError.Corrupt { msg: "head trailing bytes" }
+    }
+
+    HeadRecord {
+        slot_offset,
+        parent_slot,
+        blockhash,
+        parent_blockhash,
+        block_time,
+        block_height,
+        total_tx_count,
+        generation,
+        names_offset,
+        names_len,
+        names_crc32c,
+        body_offset,
+        body_len,
+        body_crc32c,
+        ranks,
+        has_memo_bitset,
+    }
+}
+
+/// Result of packing a block: filtered non-vote txs metadata, uncompressed `names.bin` slice,
+/// and zstd-level-3 compressed `bodies.bin` payload.
+pub struct PackedBlockData {
+    pub total_tx_count: u32
+    pub ranks: Vec<u32>
+    pub primary_sigs: Vec<codec.Signature>
+    pub has_memo_bitset: Vec<u8>
+    pub names_bytes: Vec<u8>
+    pub body_compressed: Vec<u8>
+}
+
+priv fn sig_bytes_eq(a: [u8; 64], slice: [u8], at: u64) -> bool {
+    if at + 64u64 > slice.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if a[i] != slice[at + i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Attempts to locate signatures inside `raw_tx` for stripping into `names.bin`:
+/// returns `(strip_mode, sig_count, prefix_len)`.
+/// Always verifies that the primary signature matches `expected_sig` so unpack is 100% lossless.
+priv fn classify_tx_signatures(raw_tx: [u8], expected_sig: codec.Signature) -> (u8, u8, u8) {
+    if raw_tx.is_empty() {
+        return (STRIP_MODE_RAW, 0u8, 0u8)
+    }
+    // Version 1 (`0x81` prefix): signatures are the LAST `64 * n` bytes, `n = raw_tx[1]`.
+    if raw_tx[0] == codec.TX_V1_PREFIX {
+        if raw_tx.len() >= 2u64 {
+            let n: u64 = raw_tx[1].to_u64()
+            if n >= 1u64 && n <= 127u64 {
+                let sigs_bytes: u64 = n * 64u64
+                if raw_tx.len() >= 2u64 + sigs_bytes {
+                    let sig0_off: u64 = raw_tx.len() - sigs_bytes
+                    if sig_bytes_eq(expected_sig.bytes, raw_tx, sig0_off) {
+                        return (STRIP_MODE_SUFFIX_V1, n.to_u8(), 0u8)
+                    }
+                }
+            }
+        }
+        return (STRIP_MODE_RAW, 0u8, 0u8)
+    }
+
+    // Legacy / V0: starts with canonical compact-u16 `sig_count`, immediately followed by `sig_count * 64` bytes.
+    let r: std.bytes.Reader = std.bytes.Reader.new(raw_tx)
+    let sig_count: u64 = try {
+        codec.read_short_vec_len(mut r)?
+    } catch {
+        _ => return (STRIP_MODE_RAW, 0u8, 0u8),
+    }
+    let prefix_len: u64 = r.pos()
+    if sig_count >= 1u64 && sig_count <= 127u64 && prefix_len >= 1u64 && prefix_len <= 3u64 {
+        let sigs_bytes: u64 = sig_count * 64u64
+        if prefix_len + sigs_bytes <= raw_tx.len() {
+            if sig_bytes_eq(expected_sig.bytes, raw_tx, prefix_len) {
+                return (STRIP_MODE_PREFIX, sig_count.to_u8(), prefix_len.to_u8())
+            }
+        }
+    }
+    (STRIP_MODE_RAW, 0u8, 0u8)
+}
+
+priv fn slice32_eq_key(raw: [u8], off: u64, key: codec.Key) -> bool {
+    if off + 32u64 > raw.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if raw[off + i] != key.bytes[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn is_vote_ix_discriminant(data: [u8]) -> bool {
+    if data.len() < 4u64 {
+        return false
+    }
+    let disc: u32 = std.bytes.load_u32_le(data, 0u64)
+    disc == 2u32 || disc == 6u32 || disc == 8u32 || disc == 9u32 || (disc >= 12u32 && disc <= 15u32)
+}
+
+/// Zero-allocation wire classifier for Legacy & V0 Solana transactions (falls back to
+/// `codec.parse_transaction` for V1 `0x81`), returning `.Some((is_vote, has_memo))` if valid
+/// or `.None` if malformed/unparseable. Exact 1:1 parity with `codec.tx_is_vote` + `parsed_tx_has_memo`.
+priv fn classify_tx_vote_and_memo(raw: [u8]) -> Option<(bool, bool)> {
+    if raw.is_empty() {
+        return .None
+    }
+    if raw[0] == codec.TX_V1_PREFIX {
+        let parsed_opt: Option<codec.ParsedTx> = try {
+            .Some(codec.parse_transaction(raw)?)
+        } catch {
+            _ => .None,
+        }
+        return match parsed_opt {
+            .Some(p) => .Some((codec.tx_is_vote(p), parsed_tx_has_memo(p))),
+            .None => .None,
+        }
+    }
+    if raw.len() > codec.MAX_LEGACY_TX_BYTES {
+        return .None
+    }
+
+    let r: std.bytes.Reader = std.bytes.Reader.new(raw)
+    let sig_count: u64 = try { codec.read_short_vec_len(mut r)? } catch { _ => return .None }
+    if sig_count == 0u64 || sig_count > 127u64 {
+        return .None
+    }
+    let sigs_need: u64 = sig_count * 64u64
+    if r.remaining() < sigs_need {
+        return .None
+    }
+    let .Some(_) = r.take(sigs_need) else { return .None }
+
+    let .Some(first_msg_byte) = r.u8() else { return .None }
+    let is_v0: bool = false
+    let num_req_sigs_u8: u8 = first_msg_byte
+    if (first_msg_byte & 0x80u8) != 0u8 {
+        if (first_msg_byte & 0x7fu8) != 0u8 {
+            return .None
+        }
+        is_v0 = true
+        let .Some(b) = r.u8() else { return .None }
+        num_req_sigs_u8 = b
+    }
+    let .Some(num_ro_signed_u8) = r.u8() else { return .None }
+    let .Some(num_ro_unsigned_u8) = r.u8() else { return .None }
+    let num_req_sigs: u64 = num_req_sigs_u8.to_u64()
+    let num_ro_signed: u64 = num_ro_signed_u8.to_u64()
+    let num_ro_unsigned: u64 = num_ro_unsigned_u8.to_u64()
+    if num_req_sigs == 0u64 || num_req_sigs != sig_count || num_ro_signed >= num_req_sigs {
+        return .None
+    }
+
+    let static_count: u64 = try { codec.read_short_vec_len(mut r)? } catch { _ => return .None }
+    if num_req_sigs + num_ro_unsigned > static_count {
+        return .None
+    }
+    let keys_need: u64 = static_count * 32u64
+    if r.remaining() < keys_need + 32u64 {
+        return .None
+    }
+    let keys_start: u64 = r.pos()
+    let .Some(_) = r.take(keys_need + 32u64) else { return .None }
+
+    let ix_count: u64 = try { codec.read_short_vec_len(mut r)? } catch { _ => return .None }
+    if ix_count * 3u64 > r.remaining() {
+        return .None
+    }
+
+    let all_vote_or_cb: bool = true
+    let vote_ixs: u64 = 0u64
+    let has_memo: bool = false
+    let ii: u64 = 0u64
+    while ii < ix_count {
+        let .Some(pidx_u8) = r.u8() else { return .None }
+        let acct_len: u64 = try { codec.read_short_vec_len(mut r)? } catch { _ => return .None }
+        if acct_len > r.remaining() {
+            return .None
+        }
+        let .Some(_) = r.take(acct_len) else { return .None }
+        let data_len: u64 = try { codec.read_short_vec_len(mut r)? } catch { _ => return .None }
+        if data_len > r.remaining() {
+            return .None
+        }
+        let .Some(data_slice) = r.take(data_len) else { return .None }
+
+        let pidx: u64 = pidx_u8.to_u64()
+        if pidx < static_count {
+            let koff: u64 = keys_start + pidx * 32u64
+            if slice32_eq_key(raw, koff, codec.VOTE_PROGRAM_ID) {
+                if is_vote_ix_discriminant(data_slice) {
+                    vote_ixs = vote_ixs + 1u64
+                } else {
+                    all_vote_or_cb = false
+                }
+            } else if slice32_eq_key(raw, koff, codec.COMPUTE_BUDGET_PROGRAM_ID) {
+                // ComputeBudget may accompany vote instructions.
+            } else {
+                all_vote_or_cb = false
+                if !has_memo
+                    && (slice32_eq_key(raw, koff, codec.MEMO_V1_PROGRAM_ID)
+                        || slice32_eq_key(raw, koff, codec.MEMO_V2_PROGRAM_ID))
+                {
+                    has_memo = true
+                }
+            }
+        } else {
+            all_vote_or_cb = false
+        }
+        ii = ii + 1u64
+    }
+
+    if is_v0 {
+        let lookup_count: u64 = try { codec.read_short_vec_len(mut r)? } catch { _ => return .None }
+        if lookup_count * 34u64 > r.remaining() {
+            return .None
+        }
+        let li: u64 = 0u64
+        while li < lookup_count {
+            if r.remaining() < 32u64 {
+                return .None
+            }
+            let .Some(_) = r.take(32u64) else { return .None }
+            let w_len: u64 = try { codec.read_short_vec_len(mut r)? } catch { _ => return .None }
+            if w_len > r.remaining() {
+                return .None
+            }
+            let .Some(_) = r.take(w_len) else { return .None }
+            let r_len: u64 = try { codec.read_short_vec_len(mut r)? } catch { _ => return .None }
+            if r_len > r.remaining() {
+                return .None
+            }
+            let .Some(_) = r.take(r_len) else { return .None }
+            li = li + 1u64
+        }
+    }
+
+    if r.remaining() != 0u64 {
+        return .None
+    }
+    .Some((all_vote_or_cb && vote_ixs > 0u64, has_memo))
+}
+
+/// Strips validator vote transactions (preserving exact original block `rank` for every non-vote tx),
+/// strips signatures into uncompressed `names_bytes`, and compresses all remaining transaction bodies
+/// of the block together as ONE packed zstd level-3 frame.
+pub fn pack_block_data(block: StoredBlockRecord) -> PackedBlockData fails { HistoryError } {
+    if block.txs.len() > MAX_BLOCK_TXS {
+        fail HistoryError.Corrupt { msg: "block tx count exceeds MAX_BLOCK_TXS" }
+    }
+    let kept_indices: Vec<u64> = Vec.with_capacity<u64>(block.txs.len())
+    let kept_memos: Vec<bool> = Vec.with_capacity<bool>(block.txs.len())
+    let total_tx_count: u32 = block.total_tx_count
+    if block.txs.len() > total_tx_count.to_u64() {
+        total_tx_count = block.txs.len().to_u32()
+    }
+
+    let i: u64 = 0u64
+    while i < block.txs.len() {
+        let tx_rank: u32 = block.txs[i].rank
+        if tx_rank == std.u32.MAX {
+            fail HistoryError.Corrupt { msg: "tx rank u32::MAX overflows total_tx_count" }
+        }
+        if tx_rank >= total_tx_count {
+            total_tx_count = tx_rank + 1u32
+        }
+        let is_vote: bool = false
+        let detected_memo: bool = block.txs[i].has_memo
+        let raw_view: [u8] = block.txs[i].raw_tx.view_of()
+        if !raw_view.is_empty() {
+            match classify_tx_vote_and_memo(raw_view) {
+                .Some((v, hm)) => {
+                    if v {
+                        is_vote = true
+                    } else if hm {
+                        detected_memo = true
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !is_vote {
+            kept_indices.push(i)
+            kept_memos.push(detected_memo)
+        }
+        i = i + 1u64
+    }
+
+    let m: u64 = kept_indices.len()
+    let ranks: Vec<u32> = Vec.with_capacity<u32>(m)
+    let primary_sigs: Vec<codec.Signature> = Vec.with_capacity<codec.Signature>(m)
+    let bitset_len: u64 = (m + 7u64) / 8u64
+    let has_memo_bitset: Vec<u8> = Vec.filled(bitset_len, 0u8)
+
+    // Primary signatures come first (m * 64 bytes) so tx_idx -> 64-byte sig is O(1) in names.bin.
+    // Extra signatures for multi-sig txs are appended immediately after the primary block.
+    let names_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(m * 64u64)
+    let extra_sigs: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    let body_raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + m * 256u64)
+    body_raw.push_bytes(BODY_MAGIC[0..4])
+    body_raw.push_u32_le(m.to_u32())
+
+    let idx: u64 = 0u64
+    while idx < m {
+        let orig_i: u64 = kept_indices[idx]
+        let tx_rank: u32 = block.txs[orig_i].rank
+        let tx_sig: codec.Signature = block.txs[orig_i].signature
+        ranks.push(tx_rank)
+        primary_sigs.push(tx_sig)
+        if kept_memos[idx] {
+            let b_idx: u64 = idx / 8u64
+            let bit: u8 = (1u8 << (idx % 8u64).to_u8())
+            has_memo_bitset[b_idx] = has_memo_bitset[b_idx] | bit
+        }
+
+        // Write primary 64-byte signature uncompressed into names.bin.
+        names_out.push_bytes(tx_sig.bytes[0..64])
+
+        let raw_view: [u8] = block.txs[orig_i].raw_tx.view_of()
+        let (mode, sig_count, prefix_len): (u8, u8, u8) = classify_tx_signatures(raw_view, tx_sig)
+        body_raw.push_byte(mode)
+        body_raw.push_byte(sig_count)
+        body_raw.push_byte(prefix_len)
+
+        if mode == STRIP_MODE_PREFIX {
+            let plen: u64 = prefix_len.to_u64()
+            let scount: u64 = sig_count.to_u64()
+            let sigs_end: u64 = plen + scount * 64u64
+            // Put extra signatures sig_1..sig_{k-1} into extra_sigs (uncompressed in names.bin!).
+            if scount > 1u64 {
+                let extra_start: u64 = plen + 64u64
+                extra_sigs.push_bytes(raw_view[extra_start..sigs_end])
+            }
+            let stripped_len: u64 = plen + (raw_view.len() - sigs_end)
+            body_raw.push_u32_le(stripped_len.to_u32())
+            body_raw.push_bytes(raw_view[0u64..plen])
+            if sigs_end < raw_view.len() {
+                body_raw.push_bytes(raw_view[sigs_end..raw_view.len()])
+            }
+        } else if mode == STRIP_MODE_SUFFIX_V1 {
+            let scount: u64 = sig_count.to_u64()
+            let sigs_start: u64 = raw_view.len() - scount * 64u64
+            if scount > 1u64 {
+                let extra_start: u64 = sigs_start + 64u64
+                extra_sigs.push_bytes(raw_view[extra_start..raw_view.len()])
+            }
+            body_raw.push_u32_le(sigs_start.to_u32())
+            if sigs_start > 0u64 {
+                body_raw.push_bytes(raw_view[0u64..sigs_start])
+            }
+        } else {
+            body_raw.push_u32_le(raw_view.len().to_u32())
+            if !raw_view.is_empty() {
+                body_raw.push_bytes(raw_view)
+            }
+        }
+
+        idx = idx + 1u64
+    }
+
+    if !extra_sigs.is_empty() {
+        names_out.push_bytes(extra_sigs.view_of())
+    }
+    let names_bytes: Vec<u8> = std.bytes.Bytes.into_vec(move names_out)
+
+    let uncompressed: Vec<u8> = std.bytes.Bytes.into_vec(move body_raw)
+    let body_compressed: Vec<u8> = try {
+        pack.zstd_compress(uncompressed.view_of(), 3i32)?
+    } catch {
+        e => fail HistoryError.Corrupt { msg: "zstd_compress failed: ${e}" },
+    }
+
+    PackedBlockData {
+        total_tx_count,
+        ranks,
+        primary_sigs,
+        has_memo_bitset,
+        names_bytes,
+        body_compressed,
+    }
+}
+
+/// Unpacks a stored block from its `HeadRecord`, uncompressed `names_bytes`, and zstd-compressed
+/// `body_compressed`, verifying CRC32C checksums and re-inserting signatures byte-for-byte.
+pub fn unpack_block_data(
+    vol_from: u64,
+    head: HeadRecord,
+    names_bytes: [u8],
+    body_compressed: [u8],
+) -> StoredBlockRecord fails { HistoryError } {
+    if names_bytes.len() != head.names_len.to_u64() {
+        fail HistoryError.Corrupt { msg: "names slice length mismatch" }
+    }
+    if hash.crc32c(names_bytes) != head.names_crc32c {
+        fail HistoryError.Corrupt { msg: "names crc32c mismatch" }
+    }
+    if body_compressed.len() != head.body_len.to_u64() {
+        fail HistoryError.Corrupt { msg: "body slice length mismatch" }
+    }
+    if hash.crc32c(body_compressed) != head.body_crc32c {
+        fail HistoryError.Corrupt { msg: "body crc32c mismatch" }
+    }
+
+    let uncompressed: Vec<u8> = try {
+        pack.zstd_decompress(body_compressed, MAX_UNPACKED_BLOCK_BODY_BYTES)?
+    } catch {
+        e => fail HistoryError.Corrupt { msg: "zstd_decompress failed: ${e}" },
+    }
+
+    let r: std.bytes.Reader = std.bytes.Reader.new(uncompressed.view_of())
+    if r.remaining() < 8u64 {
+        fail HistoryError.Corrupt { msg: "unpacked body too short" }
+    }
+    let .Some(magic) = r.take(4u64) else { fail HistoryError.Corrupt { msg: "unpacked body magic" } }
+    if magic[0] != BODY_MAGIC[0]
+        || magic[1] != BODY_MAGIC[1]
+        || magic[2] != BODY_MAGIC[2]
+        || magic[3] != BODY_MAGIC[3]
+    {
+        fail HistoryError.Corrupt { msg: "unpacked body bad magic" }
+    }
+    let .Some(stored_count_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "unpacked body count" } }
+    let m: u64 = stored_count_u32.to_u64()
+    if m != head.ranks.len() {
+        fail HistoryError.Corrupt { msg: "unpacked body count != head ranks count" }
+    }
+    let primary_bytes: u64 = m * 64u64
+    if names_bytes.len() < primary_bytes || (names_bytes.len() - primary_bytes) % 64u64 != 0u64 {
+        fail HistoryError.Corrupt { msg: "names_bytes length invalid for stored tx count" }
+    }
+
+    let extra_cursor: u64 = primary_bytes
+    let txs: Vec<StoredTxRecord> = Vec.with_capacity<StoredTxRecord>(m)
+    let idx: u64 = 0u64
+    while idx < m {
+        let primary_sig: codec.Signature = try {
+            codec.Signature.from_slice(names_bytes, idx * 64u64)?
+        } catch {
+            _ => fail HistoryError.Corrupt { msg: "primary signature out of bounds" },
+        }
+        let .Some(mode) = r.u8() else { fail HistoryError.Corrupt { msg: "tx strip mode" } }
+        let .Some(sig_count) = r.u8() else { fail HistoryError.Corrupt { msg: "tx sig_count" } }
+        let .Some(prefix_len) = r.u8() else { fail HistoryError.Corrupt { msg: "tx prefix_len" } }
+        let .Some(blen_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "tx body len" } }
+        let blen: u64 = blen_u32.to_u64()
+        if blen > r.remaining() {
+            fail HistoryError.Corrupt { msg: "tx body truncated" }
+        }
+        let .Some(body_slice) = r.take(blen) else { fail HistoryError.Corrupt { msg: "tx body bytes" } }
+
+        let raw_tx: Vec<u8> = if mode == STRIP_MODE_PREFIX {
+            let plen: u64 = prefix_len.to_u64()
+            let scount: u64 = sig_count.to_u64()
+            if scount == 0u64 || plen > blen {
+                fail HistoryError.Corrupt { msg: "invalid prefix strip metadata" }
+            }
+            let extra_bytes: u64 = (scount - 1u64) * 64u64
+            if extra_cursor + extra_bytes > names_bytes.len() {
+                fail HistoryError.Corrupt { msg: "extra signatures out of bounds" }
+            }
+            let assembled: std.bytes.Bytes = std.bytes.Bytes.with_capacity(blen + scount * 64u64)
+            assembled.push_bytes(body_slice[0u64..plen])
+            assembled.push_bytes(primary_sig.bytes[0..64])
+            if extra_bytes > 0u64 {
+                assembled.push_bytes(names_bytes[extra_cursor..(extra_cursor + extra_bytes)])
+                extra_cursor = extra_cursor + extra_bytes
+            }
+            if plen < blen {
+                assembled.push_bytes(body_slice[plen..blen])
+            }
+            std.bytes.Bytes.into_vec(move assembled)
+        } else if mode == STRIP_MODE_SUFFIX_V1 {
+            let scount: u64 = sig_count.to_u64()
+            if scount == 0u64 {
+                fail HistoryError.Corrupt { msg: "invalid v1 strip metadata" }
+            }
+            let extra_bytes: u64 = (scount - 1u64) * 64u64
+            if extra_cursor + extra_bytes > names_bytes.len() {
+                fail HistoryError.Corrupt { msg: "v1 extra signatures out of bounds" }
+            }
+            let assembled: std.bytes.Bytes = std.bytes.Bytes.with_capacity(blen + scount * 64u64)
+            if blen > 0u64 {
+                assembled.push_bytes(body_slice)
+            }
+            assembled.push_bytes(primary_sig.bytes[0..64])
+            if extra_bytes > 0u64 {
+                assembled.push_bytes(names_bytes[extra_cursor..(extra_cursor + extra_bytes)])
+                extra_cursor = extra_cursor + extra_bytes
+            }
+            std.bytes.Bytes.into_vec(move assembled)
+        } else if mode == STRIP_MODE_RAW {
+            std.slice.to_vec(body_slice)
+        } else {
+            fail HistoryError.Corrupt { msg: "unknown strip mode" }
+        }
+
+        txs.push(StoredTxRecord {
+            rank: head.ranks[idx],
+            signature: primary_sig,
+            raw_tx,
+            has_memo: head_tx_has_memo(head, idx),
+        })
+        idx = idx + 1u64
+    }
+
+    if r.remaining() != 0u64 || extra_cursor != names_bytes.len() {
+        fail HistoryError.Corrupt { msg: "unpacked block trailing bytes or unused extra signatures" }
+    }
+
+    StoredBlockRecord {
+        slot: vol_from + head.slot_offset.to_u64(),
+        parent_slot: head.parent_slot,
+        blockhash: head.blockhash,
+        parent_blockhash: head.parent_blockhash,
+        block_time: head.block_time,
+        block_height: head.block_height,
+        total_tx_count: head.total_tx_count,
+        generation: head.generation,
+        txs,
+    }
+}
+
+// ============================================================================
+// 48-Block Unpacked LRU Cache (`UNPACKED_BLOCK_CACHE_CAP = 48`)
+// ============================================================================
+
+@derive(Copy, Eq)
+struct CacheSigLoc {
+    slot: u64
+    generation: u32
+    rank: u32
+    tx_idx: u32
+}
+
+struct CacheSlotEntry {
+    slot: u64
+    generation: u32
+    last_used: u64
+    block: StoredBlockRecord
+}
+
+pub struct UnpackedBlockCache {
+    entries: Vec<CacheSlotEntry>
+    slot_index: std.Map<u64, u64>
+    sig_map: std.Map<u64, CacheSigLoc>
+    sig_overflow: std.Map<u64, Vec<CacheSigLoc>>
+    cap: u64
+    tick: u64
+    pub hits: u64
+    pub misses: u64
+}
+
+priv fn cache_insert_block_sigs(
+    mut sig_map: std.Map<u64, CacheSigLoc>,
+    mut sig_overflow: std.Map<u64, Vec<CacheSigLoc>>,
+    block: StoredBlockRecord,
+) {
+    let slot: u64 = block.slot
+    let gen: u32 = block.generation
+    let i: u64 = 0u64
+    while i < block.txs.len() {
+        let tx = block.txs[i]
+        let pfx: u64 = sig_prefix8(tx.signature)
+        let loc = CacheSigLoc {
+            slot,
+            generation: gen,
+            rank: tx.rank,
+            tx_idx: i.to_u32(),
+        }
+        if sig_map.contains(pfx) {
+            let oidx = sig_overflow.ensure(pfx, [])
+            sig_overflow.push_at(oidx, loc)
+        } else {
+            sig_map.insert(pfx, loc)
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn cache_remove_block_sigs(
+    mut sig_map: std.Map<u64, CacheSigLoc>,
+    mut sig_overflow: std.Map<u64, Vec<CacheSigLoc>>,
+    block: StoredBlockRecord,
+) {
+    let slot: u64 = block.slot
+    let gen: u32 = block.generation
+    let i: u64 = 0u64
+    while i < block.txs.len() {
+        let pfx: u64 = sig_prefix8(block.txs[i].signature)
+        let primary_removed: bool = false
+        if sig_map.get_cloned(pfx) is .Some(loc) {
+            if loc.slot == slot && loc.generation == gen {
+                let _ = sig_map.remove(pfx)
+                primary_removed = true
+            }
+        }
+        if sig_overflow.contains(pfx) {
+            if sig_overflow.remove(pfx) is .Some(old_list) {
+                let kept: Vec<CacheSigLoc> = []
+                let j: u64 = 0u64
+                while j < old_list.len() {
+                    let e = old_list[j]
+                    if !(e.slot == slot && e.generation == gen) {
+                        kept.push(e)
+                    }
+                    j = j + 1u64
+                }
+                if primary_removed && !kept.is_empty() {
+                    let promoted_opt: Option<CacheSigLoc> = try { .Some(kept.pop()?) } catch { std.NotFound => .None }
+                    if promoted_opt is .Some(p) {
+                        sig_map.insert(pfx, p)
+                    }
+                }
+                if !kept.is_empty() {
+                    sig_overflow.insert(pfx, move kept)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn UnpackedBlockCache.new(cap: u64) -> UnpackedBlockCache {
+    let eff_cap: u64 = if cap == 0u64 { 1u64 } else { cap }
+    UnpackedBlockCache {
+        entries: Vec.with_capacity<CacheSlotEntry>(eff_cap),
+        slot_index: std.Map.with_capacity<u64, u64>(eff_cap),
+        sig_map: std.Map.new<u64, CacheSigLoc>(),
+        sig_overflow: std.Map.new<u64, Vec<CacheSigLoc>>(),
+        cap: eff_cap,
+        tick: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+    }
+}
+
+pub fn UnpackedBlockCache.set_cap(mut c: UnpackedBlockCache, cap: u64) {
+    let eff_cap: u64 = if cap == 0u64 { 1u64 } else { cap }
+    c.cap = eff_cap
+    while c.entries.len() > c.cap {
+        let lru_idx: u64 = 0u64
+        let lru_tick: u64 = c.entries[0].last_used
+        let j: u64 = 1u64
+        while j < c.entries.len() {
+            if c.entries[j].last_used < lru_tick {
+                lru_tick = c.entries[j].last_used
+                lru_idx = j
+            }
+            j = j + 1u64
+        }
+        let evict_slot: u64 = c.entries[lru_idx].slot
+        c.invalidate_slot(evict_slot)
+    }
+}
+
+pub fn UnpackedBlockCache.contains(c: UnpackedBlockCache, slot: u64, generation: u32) -> bool {
+    if c.slot_index.get_cloned(slot) is .Some(i) {
+        if i < c.entries.len() && c.entries[i].slot == slot && c.entries[i].generation == generation {
+            return true
+        }
+    }
+    false
+}
+
+/// O(1) pure-RAM signature lookup across all cached blocks (zero disk I/O even immediately
+/// after an active-volume flush clears `sig_index`!). Verifies full 64-byte signature match.
+pub fn UnpackedBlockCache.find_sig(c: UnpackedBlockCache, sig: codec.Signature) -> Option<(u64, u32, u32, u32)> {
+    let pfx: u64 = sig_prefix8(sig)
+    if c.sig_map.get_cloned(pfx) is .Some(loc) {
+        if c.peek_sig(loc.slot, loc.generation, loc.tx_idx.to_u64()) == .Some(sig) {
+            return .Some((loc.slot, loc.generation, loc.rank, loc.tx_idx))
+        }
+    }
+    if c.sig_overflow.get_view(pfx) is .Some(list) {
+        let i: u64 = list.len()
+        while i > 0u64 {
+            i = i - 1u64
+            let loc = list[i]
+            if c.peek_sig(loc.slot, loc.generation, loc.tx_idx.to_u64()) == .Some(sig) {
+                return .Some((loc.slot, loc.generation, loc.rank, loc.tx_idx))
+            }
+        }
+    }
+    .None
+}
+
+pub fn UnpackedBlockCache.get(mut c: UnpackedBlockCache, slot: u64, generation: u32) -> Option<StoredBlockRecord> {
+    if c.slot_index.get_cloned(slot) is .Some(i) {
+        if i < c.entries.len() && c.entries[i].slot == slot && c.entries[i].generation == generation {
+            c.tick = c.tick + 1u64
+            c.entries[i].last_used = c.tick
+            c.hits = c.hits + 1u64
+            return .Some(clone_block_record(c.entries[i].block))
+        }
+    }
+    c.misses = c.misses + 1u64
+    .None
+}
+
+pub fn UnpackedBlockCache.peek_sig(c: UnpackedBlockCache, slot: u64, generation: u32, tx_idx: u64) -> Option<codec.Signature> {
+    if c.slot_index.get_cloned(slot) is .Some(i) {
+        if i < c.entries.len() && c.entries[i].slot == slot && c.entries[i].generation == generation {
+            if tx_idx < c.entries[i].block.txs.len() {
+                return .Some(c.entries[i].block.txs[tx_idx].signature)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn UnpackedBlockCache.peek_tx_by_rank(
+    c: UnpackedBlockCache,
+    slot: u64,
+    generation: u32,
+    rank: u32,
+) -> Option<(codec.Signature, bool, u64)> {
+    if c.slot_index.get_cloned(slot) is .Some(i) {
+        if i < c.entries.len() && c.entries[i].slot == slot && c.entries[i].generation == generation {
+            let txs = c.entries[i].block.txs
+            let r_u64 = rank.to_u64()
+            if r_u64 < txs.len() && txs[r_u64].rank == rank {
+                return .Some((txs[r_u64].signature, txs[r_u64].has_memo, r_u64))
+            }
+            let ti: u64 = 0u64
+            while ti < txs.len() {
+                if txs[ti].rank == rank {
+                    return .Some((txs[ti].signature, txs[ti].has_memo, ti))
+                }
+                ti = ti + 1u64
+            }
+        }
+    }
+    .None
+}
+
+/// Returns `(signature, memo_opt)` directly from RAM when `(slot, generation, rank)` is cached.
+pub fn UnpackedBlockCache.peek_sig_and_memo_by_rank(
+    c: UnpackedBlockCache,
+    slot: u64,
+    generation: u32,
+    rank: u32,
+) -> Option<(codec.Signature, Option<str>)> {
+    if c.slot_index.get_cloned(slot) is .Some(i) {
+        if i < c.entries.len() && c.entries[i].slot == slot && c.entries[i].generation == generation {
+            let txs = c.entries[i].block.txs
+            let r_u64 = rank.to_u64()
+            if r_u64 < txs.len() && txs[r_u64].rank == rank {
+                let memo: Option<str> = if txs[r_u64].has_memo { extract_memos(txs[r_u64].raw_tx.view_of()) } else { .None }
+                return .Some((txs[r_u64].signature, move memo))
+            }
+            let ti: u64 = 0u64
+            while ti < txs.len() {
+                if txs[ti].rank == rank {
+                    let memo: Option<str> = if txs[ti].has_memo { extract_memos(txs[ti].raw_tx.view_of()) } else { .None }
+                    return .Some((txs[ti].signature, move memo))
+                }
+                ti = ti + 1u64
+            }
+        }
+    }
+    .None
+}
+
+pub fn UnpackedBlockCache.get_tx(mut c: UnpackedBlockCache, slot: u64, generation: u32, tx_idx: u64) -> Option<StoredTxRecord> {
+    if c.slot_index.get_cloned(slot) is .Some(i) {
+        if i < c.entries.len() && c.entries[i].slot == slot && c.entries[i].generation == generation {
+            c.tick = c.tick + 1u64
+            c.entries[i].last_used = c.tick
+            c.hits = c.hits + 1u64
+            if tx_idx < c.entries[i].block.txs.len() {
+                return .Some(clone_tx_record(c.entries[i].block.txs[tx_idx]))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn UnpackedBlockCache.put_owned(mut c: UnpackedBlockCache, move block: StoredBlockRecord) {
+    c.tick = c.tick + 1u64
+    let slot: u64 = block.slot
+    let gen: u32 = block.generation
+    // Replace any existing entry for the same slot (even old generation).
+    if c.slot_index.get_cloned(slot) is .Some(i) {
+        if i < c.entries.len() && c.entries[i].slot == slot {
+            cache_remove_block_sigs(mut c.sig_map, mut c.sig_overflow, c.entries[i].block)
+            cache_insert_block_sigs(mut c.sig_map, mut c.sig_overflow, block)
+            c.entries[i] = CacheSlotEntry {
+                slot,
+                generation: gen,
+                last_used: c.tick,
+                block: move block,
+            }
+            return
+        }
+    }
+    if c.entries.len() < c.cap {
+        let idx: u64 = c.entries.len()
+        cache_insert_block_sigs(mut c.sig_map, mut c.sig_overflow, block)
+        c.entries.push(CacheSlotEntry {
+            slot,
+            generation: gen,
+            last_used: c.tick,
+            block: move block,
+        })
+        c.slot_index.insert(slot, idx)
+        return
+    }
+    // Evict least-recently-used entry.
+    let lru_idx: u64 = 0u64
+    let lru_tick: u64 = c.entries[0].last_used
+    let j: u64 = 1u64
+    while j < c.entries.len() {
+        if c.entries[j].last_used < lru_tick {
+            lru_tick = c.entries[j].last_used
+            lru_idx = j
+        }
+        j = j + 1u64
+    }
+    let old_slot: u64 = c.entries[lru_idx].slot
+    cache_remove_block_sigs(mut c.sig_map, mut c.sig_overflow, c.entries[lru_idx].block)
+    let _ = c.slot_index.remove(old_slot)
+    cache_insert_block_sigs(mut c.sig_map, mut c.sig_overflow, block)
+    c.entries[lru_idx] = CacheSlotEntry {
+        slot,
+        generation: gen,
+        last_used: c.tick,
+        block: move block,
+    }
+    c.slot_index.insert(slot, lru_idx)
+}
+
+pub fn UnpackedBlockCache.put(mut c: UnpackedBlockCache, block: StoredBlockRecord) {
+    c.put_owned(clone_block_record(block))
+}
+
+pub fn UnpackedBlockCache.invalidate_slot(mut c: UnpackedBlockCache, slot: u64) {
+    let .Some(idx) = c.slot_index.remove(slot) else { return }
+    if idx >= c.entries.len() {
+        return
+    }
+    cache_remove_block_sigs(mut c.sig_map, mut c.sig_overflow, c.entries[idx].block)
+    let last_idx: u64 = c.entries.len() - 1u64
+    let popped: CacheSlotEntry = try { c.entries.pop()? } catch { std.NotFound => return }
+    if idx < last_idx {
+        let moved_slot: u64 = popped.slot
+        c.entries[idx] = move popped
+        c.slot_index.insert(moved_slot, idx)
+    }
+}
+
+pub fn UnpackedBlockCache.invalidate_before(mut c: UnpackedBlockCache, first_slot: u64) {
+    let i: u64 = 0u64
+    while i < c.entries.len() {
+        if c.entries[i].slot < first_slot {
+            let s: u64 = c.entries[i].slot
+            c.invalidate_slot(s)
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+pub fn UnpackedBlockCache.len(c: UnpackedBlockCache) -> u64 {
+    c.entries.len()
+}

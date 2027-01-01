@@ -1,0 +1,675 @@
+/// Strict JSON-RPC parameter parsing, context construction, and error mapping for `rpc_accounts`.
+/// Every wrong parameter type is rejected with `-32602` (`ERR_INVALID_PARAMS`) — never silently defaulted.
+namespace rpc_accounts
+
+pub const RPC_API_VERSION: str = "2.2.0"
+pub const ERR_INTERNAL_ERROR: i64 = -32603
+pub const ERR_SERVER_ERROR: i64 = -32000
+pub const MAX_ACCOUNTS_BATCH: u64 = 100
+pub const MAX_BASE58_ACCOUNT_LEN: u64 = 128
+pub const FINALIZED_SLOT_LAG: u64 = 32
+pub const MAX_TOKEN_LARGEST: u64 = 20
+
+priv const ACCOUNT_STALE_MSG: str = "account state stale pending full SVM replay"
+priv const MIN_CONTEXT_SLOT_MSG: str = "Minimum context slot has not been reached"
+
+@derive(Copy, Eq)
+pub enum CommitmentLevel {
+    Processed
+    Confirmed
+    Finalized
+}
+
+@derive(Copy, Eq)
+pub enum AccountEncoding {
+    Base64
+    Base64Zstd
+    Base58
+    JsonParsed
+}
+
+@derive(Copy, Eq)
+pub struct DataSlice {
+    pub offset: u64
+    pub length: u64
+}
+
+@derive(Copy, Eq)
+pub struct ReadAt {
+    pub commitment: CommitmentLevel
+    pub finalized_cap: Option<u64>
+    pub min_context_slot: Option<u64>
+}
+
+pub struct TokenListFilter {
+    pub subject: codec.Key
+    pub mint: Option<codec.Key>
+    pub program: Option<codec.Key>
+}
+
+pub struct ParsedProgramQuery {
+    pub program: codec.Key
+    pub encoding: AccountEncoding
+    pub data_slice: Option<DataSlice>
+    pub read_at: ReadAt
+    pub with_context: bool
+    pub filters: Vec<index.AccountFilter>
+    pub has_token_account_state: bool
+    pub limit: Option<u64>
+    pub pagination_key: Option<str>
+    pub changed_since_slot: Option<u64>
+}
+
+// ============================================================================
+// RpcError Constructors & Upstream Error Mappers
+// ============================================================================
+
+pub fn RpcError.with_data(code: i64, message: str, move data: codec.JsonValue) -> RpcError {
+    RpcError { code, message: message.clone(), data: .Some(move data) }
+}
+
+pub fn err_invalid_params(message: str) -> RpcError {
+    RpcError.new(ERR_INVALID_PARAMS, message)
+}
+
+pub fn err_method_not_found(message: str) -> RpcError {
+    RpcError.new(ERR_METHOD_NOT_FOUND, message)
+}
+
+pub fn err_limit_exceeded(message: str) -> RpcError {
+    RpcError.new(ERR_LIMIT_EXCEEDED, message)
+}
+
+pub fn err_internal(message: str) -> RpcError {
+    RpcError.new(ERR_INTERNAL_ERROR, message)
+}
+
+priv fn dedup_stale_accounts_json(keys: [codec.Key]) -> Vec<codec.JsonValue> {
+    let seen: Set<codec.Key> = Set.with_capacity(keys.len())
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(keys.len())
+    for k in keys {
+        if seen.insert(k) {
+            out.push(codec.JsonValue.Str(codec.key_to_base58(k)))
+        }
+    }
+    out
+}
+
+pub fn map_exact_refusal(
+    refusal: tap.ExactRefusal,
+    exact: tap.ExactState,
+    keys: [codec.Key],
+) -> RpcError {
+    let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+    match refusal {
+        tap.ExactRefusal.NoSnapshot => {
+            let stale_arr = dedup_stale_accounts_json(keys)
+            let data = codec.JsonValue.Object([
+                ("exactSlot", codec.JsonValue.Uint(0u64)),
+                ("staleAccounts", codec.JsonValue.Array(move stale_arr)),
+                ("tip", codec.JsonValue.Uint(tip)),
+            ])
+            RpcError.with_data(ERR_NOT_EXACT, ACCOUNT_STALE_MSG, move data)
+        },
+        tap.ExactRefusal.MinContextSlot { context_slot } => {
+            let data = codec.JsonValue.Object([
+                ("contextSlot", codec.JsonValue.Uint(context_slot)),
+            ])
+            RpcError.with_data(ERR_NOT_EXACT, MIN_CONTEXT_SLOT_MSG, move data)
+        },
+        tap.ExactRefusal.StaleExact { exact_slot: _, tip: stale_tip } => {
+            let stale_arr = dedup_stale_accounts_json(keys)
+            let data = codec.JsonValue.Object([
+                ("exactSlot", codec.JsonValue.Uint(exact.exact_slot)),
+                ("staleAccounts", codec.JsonValue.Array(move stale_arr)),
+                ("tip", codec.JsonValue.Uint(std.num.max(stale_tip, exact.exact_slot))),
+            ])
+            RpcError.with_data(ERR_NOT_EXACT, ACCOUNT_STALE_MSG, move data)
+        },
+        tap.ExactRefusal.AccountInDoubt { key, last_exact_slot: _ } => {
+            let stale_arr: Vec<codec.JsonValue> = [codec.JsonValue.Str(codec.key_to_base58(key))]
+            let data = codec.JsonValue.Object([
+                ("exactSlot", codec.JsonValue.Uint(exact.exact_slot)),
+                ("staleAccounts", codec.JsonValue.Array(move stale_arr)),
+                ("tip", codec.JsonValue.Uint(tip)),
+            ])
+            RpcError.with_data(ERR_NOT_EXACT, ACCOUNT_STALE_MSG, move data)
+        },
+        tap.ExactRefusal.NotYet { what } => {
+            RpcError.new(ERR_INTERNAL_ERROR, "exact state not yet: ${what}")
+        },
+    }
+}
+
+pub fn map_accounts_error(err: accounts.AccountsError) -> RpcError {
+    match err {
+        accounts.AccountsError.Io { msg } => err_internal("account store io error: ${msg}"),
+        accounts.AccountsError.Corrupt { msg } => err_internal("account store corrupt: ${msg}"),
+        accounts.AccountsError.LtHashMismatch { expected: _, actual: _ } => {
+            err_internal("account store lthash mismatch")
+        },
+        accounts.AccountsError.StaleLayer { base, slot } => {
+            err_internal("account store stale layer base=${base} slot=${slot}")
+        },
+        accounts.AccountsError.NotYet { what } => err_internal("account store not yet: ${what}"),
+    }
+}
+
+pub fn map_index_error(err: index.IndexError) -> RpcError {
+    match err {
+        index.IndexError.LimitExceeded { msg } => err_limit_exceeded(msg),
+        index.IndexError.InvalidFilter { msg } => err_invalid_params(msg),
+        index.IndexError.UnfilteredTokenProgram => {
+            err_limit_exceeded("unfiltered getProgramAccounts on Token program exceeds limits")
+        },
+        index.IndexError.Io { msg } => err_internal("index store error: ${msg}"),
+        index.IndexError.NotYet { what } => err_internal("index store not yet: ${what}"),
+    }
+}
+
+// ============================================================================
+// JSON Context & Accessor Helpers
+// ============================================================================
+
+pub fn context_json(slot: u64) -> codec.JsonValue {
+    codec.JsonValue.Object([
+        ("apiVersion", codec.JsonValue.Str(RPC_API_VERSION)),
+        ("slot", codec.JsonValue.Uint(slot)),
+    ])
+}
+
+pub fn with_context_json(slot: u64, move value: codec.JsonValue) -> codec.JsonValue {
+    codec.JsonValue.Object([
+        ("context", context_json(slot)),
+        ("value", move value),
+    ])
+}
+
+pub fn clone_json(v: codec.JsonValue) -> codec.JsonValue {
+    match v {
+        .Null => codec.JsonValue.Null,
+        .Bool(b) => codec.JsonValue.Bool(b),
+        .Int(i) => codec.JsonValue.Int(i),
+        .Uint(u) => codec.JsonValue.Uint(u),
+        .Float(f) => codec.JsonValue.Float(f),
+        .Str(s) => codec.JsonValue.Str(s.clone()),
+        .Array(items) => {
+            let out: Vec<codec.JsonValue> = Vec.with_capacity(items.len())
+            for item in items {
+                out.push(clone_json(item))
+            }
+            codec.JsonValue.Array(move out)
+        },
+        .Object(fields) => {
+            let out: Vec<(str, codec.JsonValue)> = Vec.with_capacity(fields.len())
+            for pair in fields {
+                out.push((pair.0.clone(), clone_json(pair.1)))
+            }
+            codec.JsonValue.Object(move out)
+        },
+    }
+}
+
+pub fn param_arr_get(params: codec.JsonValue, index: u64) -> Option<view codec.JsonValue> {
+    params.at_view(index)
+}
+
+pub fn require_params_array(params: codec.JsonValue, msg: str) -> view Vec<codec.JsonValue> fails { RpcError } {
+    match params {
+        .Array(items) => items,
+        _ => fail err_invalid_params(msg),
+    }
+}
+
+pub fn validate_optional_config(params: codec.JsonValue, index: u64) -> Option<view codec.JsonValue> fails { RpcError } {
+    match params {
+        .Null => return .None,
+        .Array(_) => {},
+        _ => fail err_invalid_params("params must be an array"),
+    }
+    match param_arr_get(params, index) {
+        .None => .None,
+        .Some(v) => match v {
+            .Null => .None,
+            .Object(_) => .Some(v),
+            _ => fail err_invalid_params("Optional config parameter must be an object"),
+        },
+    }
+}
+
+pub fn parse_pubkey_json(val: codec.JsonValue, msg: str) -> codec.Key fails { RpcError } {
+    let .Some(s) = val.as_str() else {
+        fail err_invalid_params(msg)
+    }
+    try {
+        codec.key_from_base58(s)?
+    } catch {
+        _ => fail err_invalid_params(msg),
+    }
+}
+
+pub fn parse_commitment(cfg: Option<view codec.JsonValue>) -> CommitmentLevel fails { RpcError } {
+    let .Some(obj) = cfg else {
+        return CommitmentLevel.Confirmed
+    }
+    let .Some(c_val) = obj.get_field_view("commitment") else {
+        return CommitmentLevel.Confirmed
+    }
+    if c_val.is_null() {
+        return CommitmentLevel.Confirmed
+    }
+    let .Some(word) = c_val.as_str() else {
+        fail err_invalid_params("Unsupported commitment level; expected processed, confirmed, or finalized")
+    }
+    if word == "processed" || word == "recent" {
+        CommitmentLevel.Processed
+    } else if word == "confirmed" || word == "single" || word == "singleGossip" {
+        CommitmentLevel.Confirmed
+    } else if word == "finalized" || word == "root" || word == "max" {
+        CommitmentLevel.Finalized
+    } else {
+        fail err_invalid_params("Unsupported commitment level; expected processed, confirmed, or finalized")
+    }
+}
+
+pub fn parse_min_context_slot(cfg: Option<view codec.JsonValue>) -> Option<u64> fails { RpcError } {
+    let .Some(obj) = cfg else {
+        return .None
+    }
+    let .Some(v) = obj.get_field_view("minContextSlot") else {
+        return .None
+    }
+    if v.is_null() {
+        return .None
+    }
+    match v.as_u64() {
+        .Some(slot) => .Some(slot),
+        .None => fail err_invalid_params("minContextSlot must be a non-negative integer"),
+    }
+}
+
+pub fn parse_read_at(
+    params: codec.JsonValue,
+    config_index: u64,
+    exact: tap.ExactState,
+) -> ReadAt fails { RpcError } {
+    let cfg = validate_optional_config(params, config_index)?
+    let commitment = parse_commitment(cfg)?
+    let min_context_slot = parse_min_context_slot(cfg)?
+    let finalized_cap: Option<u64> = match commitment {
+        CommitmentLevel.Finalized => {
+            let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+            let fin = if tip > FINALIZED_SLOT_LAG { tip - FINALIZED_SLOT_LAG } else { 0u64 }
+            .Some(fin)
+        },
+        _ => .None,
+    }
+    ReadAt { commitment, finalized_cap, min_context_slot }
+}
+
+pub fn parse_data_slice(cfg: Option<view codec.JsonValue>) -> Option<DataSlice> fails { RpcError } {
+    let .Some(obj) = cfg else {
+        return .None
+    }
+    let .Some(v) = obj.get_field_view("dataSlice") else {
+        return .None
+    }
+    if v.is_null() {
+        return .None
+    }
+    if !(v is .Object(_)) {
+        fail err_invalid_params("dataSlice must be an object with offset and length")
+    }
+    let offset = match v.get_field_view("offset") {
+        .Some(ov) => match ov.as_u64() {
+            .Some(n) => n,
+            .None => fail err_invalid_params("dataSlice.offset must be a non-negative integer"),
+        },
+        .None => fail err_invalid_params("dataSlice.offset must be a non-negative integer"),
+    }
+    let length = match v.get_field_view("length") {
+        .Some(lv) => match lv.as_u64() {
+            .Some(n) => n,
+            .None => fail err_invalid_params("dataSlice.length must be a non-negative integer"),
+        },
+        .None => fail err_invalid_params("dataSlice.length must be a non-negative integer"),
+    }
+    .Some(DataSlice { offset, length })
+}
+
+pub fn parse_account_config(
+    params: codec.JsonValue,
+    config_index: u64,
+) -> (AccountEncoding, Option<DataSlice>) fails { RpcError } {
+    let cfg = validate_optional_config(params, config_index)?
+    let encoding = match cfg {
+        .None => AccountEncoding.Base64,
+        .Some(obj) => match obj.get_field_view("encoding") {
+            .None => AccountEncoding.Base64,
+            .Some(ev) => {
+                if ev.is_null() {
+                    AccountEncoding.Base64
+                } else {
+                    let .Some(word) = ev.as_str() else {
+                        fail err_invalid_params("Unsupported encoding: use base64, base64+zstd, base58, or jsonParsed")
+                    }
+                    if word == "base64" {
+                        AccountEncoding.Base64
+                    } else if word == "base64+zstd" {
+                        AccountEncoding.Base64Zstd
+                    } else if word == "base58" {
+                        AccountEncoding.Base58
+                    } else if word == "jsonParsed" {
+                        AccountEncoding.JsonParsed
+                    } else {
+                        fail err_invalid_params("Unsupported encoding: use base64, base64+zstd, base58, or jsonParsed")
+                    }
+                }
+            },
+        },
+    }
+    let data_slice = parse_data_slice(cfg)?
+    (encoding, data_slice)
+}
+
+pub fn parse_account_list(params: codec.JsonValue) -> Vec<codec.Key> fails { RpcError } {
+    let arr = require_params_array(params, "params[0] must be an array of up to 100 Solana addresses")?
+    if arr.is_empty() {
+        fail err_invalid_params("params[0] must be an array of up to 100 Solana addresses")
+    }
+    let list = match arr[0] {
+        .Array(items) => items,
+        _ => fail err_invalid_params("params[0] must be an array of up to 100 Solana addresses"),
+    }
+    if list.len() > MAX_ACCOUNTS_BATCH {
+        fail err_invalid_params("Too many inputs provided; max 100")
+    }
+    let keys: Vec<codec.Key> = Vec.with_capacity(list.len())
+    for item in list {
+        keys.push(parse_pubkey_json(item, "Invalid Solana address in list")?)
+    }
+    keys
+}
+
+pub fn parse_token_list_filter(params: codec.JsonValue, who: str) -> TokenListFilter fails { RpcError } {
+    let expected = "Expected [${who}Address, { mint } | { programId }, config?]"
+    let arr = require_params_array(params, expected)?
+    if arr.len() < 2 {
+        fail err_invalid_params(expected)
+    }
+    let subject = parse_pubkey_json(arr[0], "Invalid ${who} address")?
+    if !(arr[1] is .Object(_)) {
+        fail err_invalid_params(expected)
+    }
+    let filter_obj = arr[1]
+    let mint: Option<codec.Key> = match filter_obj.get_field_view("mint") {
+        .None => .None,
+        .Some(v) => if v.is_null() {
+            .None
+        } else {
+            .Some(parse_pubkey_json(v, "Invalid mint filter address")?)
+        },
+    }
+    let program: Option<codec.Key> = match filter_obj.get_field_view("programId") {
+        .None => .None,
+        .Some(v) => if v.is_null() {
+            .None
+        } else {
+            .Some(parse_pubkey_json(v, "Invalid programId filter address")?)
+        },
+    }
+    if mint.is_some() == program.is_some() {
+        fail err_invalid_params("Filter must specify exactly one of mint or programId")
+    }
+    if program is .Some(p) {
+        if p != codec.SPL_TOKEN_PROGRAM_ID && p != codec.TOKEN_2022_PROGRAM_ID {
+            fail err_invalid_params("Invalid param: unrecognized Token program id")
+        }
+    }
+    TokenListFilter { subject, mint, program }
+}
+
+priv fn parse_memcmp_filter(val: codec.JsonValue) -> index.AccountFilter fails { RpcError } {
+    if !(val is .Object(_)) {
+        fail err_invalid_params("memcmp must be an object")
+    }
+    let offset = match val.get_field_view("offset") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => fail err_invalid_params("memcmp.offset required"),
+        },
+        .None => fail err_invalid_params("memcmp.offset required"),
+    }
+    let text = match val.get_field_view("bytes") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => fail err_invalid_params("memcmp.bytes string required"),
+        },
+        .None => fail err_invalid_params("memcmp.bytes string required"),
+    }
+    let use_base64 = match val.get_field_view("encoding") {
+        .None => false,
+        .Some(ev) => {
+            if ev.is_null() {
+                false
+            } else {
+                let .Some(enc) = ev.as_str() else {
+                    fail err_invalid_params("memcmp.encoding must be base58 or base64")
+                }
+                if enc == "base58" {
+                    false
+                } else if enc == "base64" {
+                    true
+                } else {
+                    fail err_invalid_params("memcmp.encoding must be base58 or base64")
+                }
+            }
+        },
+    }
+    // Pre-decode cap prevents O(N^2) CPU/memory DoS in Base58/Base64 decoding on hostile inputs:
+    // 128 bytes fit in at most 175 Base58 chars and 172 padded Base64 chars.
+    let decoded: Vec<u8> = if use_base64 {
+        if text.len() > 172u64 {
+            fail err_invalid_params("memcmp.bytes max length is 128")
+        }
+        try {
+            codec.base64_decode_strict(text)?
+        } catch {
+            _ => fail err_invalid_params("invalid memcmp.bytes encoding"),
+        }
+    } else {
+        if text.len() > 176u64 {
+            fail err_invalid_params("memcmp.bytes max length is 128")
+        }
+        try {
+            codec.base58_decode(text)?
+        } catch {
+            _ => fail err_invalid_params("invalid memcmp.bytes encoding"),
+        }
+    }
+    if decoded.len() > index.MAX_MEMCMP_BYTES {
+        fail err_invalid_params("memcmp.bytes max length is 128")
+    }
+    index.AccountFilter.Memcmp { offset, bytes: move decoded }
+}
+
+pub fn parse_program_query_params(
+    params: codec.JsonValue,
+    v2: bool,
+    exact: tap.ExactState,
+) -> ParsedProgramQuery fails { RpcError } {
+    let arr = require_params_array(params, "getProgramAccounts expects [programId, optional config]")?
+    if arr.is_empty() {
+        fail err_invalid_params("first param must be a Base58 program pubkey")
+    }
+    let program = parse_pubkey_json(arr[0], "invalid Base58 programId")?
+    if program == codec.SYSTEM_PROGRAM_ID {
+        fail err_invalid_params("getProgramAccounts on SystemProgram is disabled for safety")
+    }
+
+    let cfg = validate_optional_config(params, 1)?
+    let (encoding, data_slice) = parse_account_config(params, 1)?
+    let read_at = parse_read_at(params, 1, exact)?
+
+    let with_context = match cfg {
+        .None => false,
+        .Some(obj) => match obj.get_field_view("withContext") {
+            .None => false,
+            .Some(v) => if v.is_null() {
+                false
+            } else {
+                match v.as_bool() {
+                    .Some(b) => b,
+                    .None => fail err_invalid_params("withContext must be a boolean"),
+                }
+            },
+        },
+    }
+
+    let changed_since_slot: Option<u64> = match cfg {
+        .None => .None,
+        .Some(obj) => match obj.get_field_view("changedSinceSlot") {
+            .None => .None,
+            .Some(v) => if v.is_null() {
+                .None
+            } else {
+                match v.as_u64() {
+                    .Some(s) => .Some(s),
+                    .None => fail err_invalid_params("changedSinceSlot must be a slot"),
+                }
+            },
+        },
+    }
+
+    let limit: Option<u64> = match cfg {
+        .None => .None,
+        .Some(obj) => match obj.get_field_view("limit") {
+            .None => .None,
+            .Some(v) => if v.is_null() {
+                .None
+            } else {
+                match v.as_u64() {
+                    .Some(n) => {
+                        if n == 0 {
+                            fail err_invalid_params("limit must be a positive integer")
+                        }
+                        let cap = if v2 { index.V2_MAX_LIMIT } else { index.MAX_LIST_ACCOUNTS }
+                        let clamped = if n > cap { cap } else { n }
+                        .Some(clamped)
+                    },
+                    .None => fail err_invalid_params("limit must be a positive integer"),
+                }
+            },
+        },
+    }
+
+    let pagination_key: Option<str> = match cfg {
+        .None => .None,
+        .Some(obj) => match obj.get_field_view("paginationKey") {
+            .None => .None,
+            .Some(v) => if v.is_null() {
+                .None
+            } else {
+                match v.as_str() {
+                    .Some(s) => if s.len() == 0 { .None } else { .Some(s) },
+                    .None => fail err_invalid_params("paginationKey must be a string"),
+                }
+            },
+        },
+    }
+
+    let filters: Vec<index.AccountFilter> = []
+    let has_token_account_state = false
+
+    if cfg is .Some(obj) {
+        if obj.get_field_view("filters") is .Some(fval) {
+            if !fval.is_null() {
+                let flist = match fval {
+                    .Array(items) => items,
+                    _ => fail err_invalid_params("filters must be an array"),
+                }
+                if flist.len() > index.MAX_PROGRAM_FILTERS {
+                    fail err_invalid_params("at most 8 filters supported")
+                }
+                for item in flist {
+                    if item.as_str() is .Some(s) {
+                        if s == "tokenAccountState" {
+                            has_token_account_state = true
+                            continue
+                        }
+                        fail err_invalid_params("unknown filter; expected dataSize, memcmp or tokenAccountState")
+                    }
+                    let fields = match item {
+                        .Object(fs) => fs,
+                        _ => fail err_invalid_params("filter must be an object"),
+                    }
+                    if fields.len() != 1 {
+                        fail err_invalid_params("unknown filter; expected dataSize, memcmp or tokenAccountState")
+                    }
+                    let fname = fields[0].0
+                    let fbody = fields[0].1
+                    if fname == "dataSize" {
+                        let .Some(sz) = fbody.as_u64() else {
+                            fail err_invalid_params("dataSize must be a number")
+                        }
+                        filters.push(index.AccountFilter.DataSize { size: sz })
+                    } else if fname == "memcmp" {
+                        filters.push(parse_memcmp_filter(fbody)?)
+                    } else {
+                        fail err_invalid_params("unknown filter; expected dataSize, memcmp or tokenAccountState")
+                    }
+                }
+            }
+        }
+    }
+
+    ParsedProgramQuery {
+        program,
+        encoding,
+        data_slice,
+        read_at,
+        with_context,
+        filters: move filters,
+        has_token_account_state,
+        limit,
+        pagination_key,
+        changed_since_slot,
+    }
+}
+
+pub fn extract_address_param(params: codec.JsonValue, field_names: [str]) -> Option<(str, codec.Key)> {
+    match params {
+        .Array(items) => {
+            if items.is_empty() {
+                return .None
+            }
+            if items[0].as_str() is .Some(s) {
+                let key = try { codec.key_from_base58(s)? } catch { _ => return .None }
+                return .Some((s, key))
+            }
+            if items[0] is .Object(_) {
+                for name in field_names {
+                    if items[0].get_field_view(name) is .Some(v) {
+                        if v.as_str() is .Some(s) {
+                            let key = try { codec.key_from_base58(s)? } catch { _ => return .None }
+                            return .Some((s, key))
+                        }
+                    }
+                }
+            }
+            .None
+        },
+        .Object(_) => {
+            for name in field_names {
+                if params.get_field_view(name) is .Some(v) {
+                    if v.as_str() is .Some(s) {
+                        let key = try { codec.key_from_base58(s)? } catch { _ => return .None }
+                        return .Some((s, key))
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}

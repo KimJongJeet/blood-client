@@ -1,0 +1,179 @@
+namespace state_app
+
+// Lists of whole programs: how far a look may go, whose turn it is, and pages that end before they are full.
+
+priv fn scan_job(n: u64) -> AsyncHttpJob {
+    AsyncHttpJob {
+        conn_id: n,
+        fd: 0i32,
+        req: http.HttpRequest { method: "POST", path: "/", query: "", headers: [], body: [], keep_alive: true, peer_ip: "127.0.0.1" },
+        is_unix: false,
+        exempt: true,
+        want_ka: true,
+        now_ns: 0u64,
+        now_ms: 0u64,
+    }
+}
+
+priv fn scan_waits(n: u64, caller: u8, long: bool, since_ns: u64) -> WaitingScan {
+    WaitingScan { job: scan_job(n), caller: [caller; 8], long, since_ns }
+}
+
+test "scans: they have a lane of their own" {
+    assert classify_rpc_exec_lane("getProgramAccounts", false, true) == .Scan
+    assert classify_rpc_exec_lane("getProgramAccountsV2", true, false) == .Scan
+}
+
+test "scans: a quick look ends at its limits, a long one after half a minute" {
+    let quick = ScanLeave.quick(0u64)
+    assert quick.look_on(false, SCAN_QUICK_LOOKS - 1u64, 0u64, 0u64, 1u64) is index.LookOn.Go
+    assert !quick.wants_long
+    // A page that has something ends here, and an empty one looks on as a long look.
+    assert quick.look_on(true, SCAN_QUICK_LOOKS, 1u64, 100u64, 1u64) is index.LookOn.Enough
+    assert !quick.wants_long
+    assert quick.look_on(true, SCAN_QUICK_LOOKS, 0u64, 0u64, 1u64) is index.LookOn.Refuse { .. }
+    assert quick.wants_long
+    let big = ScanLeave.quick(0u64)
+    assert big.look_on(true, 10u64, 10u64, SCAN_QUICK_BYTES, 1u64) is index.LookOn.Refuse { .. }
+    assert big.wants_long
+    // It has no more time than a long one.
+    let slow = ScanLeave.quick(5u64)
+    assert slow.look_on(false, 1u64, 0u64, 0u64, SCAN_LOOK_NS + 5u64) is index.LookOn.Refuse { msg: why } && why == rpc_accounts.LOOK_TOO_LONG_MSG
+    assert !slow.wants_long
+
+    let long = ScanLeave.quick(0u64)
+    long.long = true
+    assert long.look_on(false, 100u64 * SCAN_QUICK_LOOKS, 0u64, 2u64 * SCAN_QUICK_BYTES, SCAN_LOOK_NS - 1u64) is index.LookOn.Go
+    assert long.look_on(false, 100u64 * SCAN_QUICK_LOOKS, 0u64, 0u64, SCAN_LOOK_NS) is index.LookOn.Refuse { msg: why } && why == rpc_accounts.LOOK_TOO_LONG_MSG
+    // The page has the key to go on with, also without an account.
+    assert long.look_on(true, 100u64 * SCAN_QUICK_LOOKS, 0u64, 0u64, SCAN_LOOK_NS) is index.LookOn.Enough
+    assert !long.wants_long
+}
+
+test "scans: one long look for each caller and four together" {
+    let desk = ScanDesk.new()
+    assert desk.start([1u8; 8], true)
+    assert !desk.start([1u8; 8], true)
+    // A quick look does not wait for the long one of the same caller.
+    assert desk.start([1u8; 8], false)
+    assert desk.start([2u8; 8], true)
+    assert desk.start([3u8; 8], true)
+    assert desk.start([4u8; 8], true)
+    assert !desk.start([5u8; 8], true)
+    desk.end([2u8; 8], true)
+    assert desk.start([5u8; 8], true)
+    desk.end([1u8; 8], true)
+    assert desk.start([1u8; 8], true)
+    assert desk.long.len() == SCAN_LONG_AT_ONCE
+
+    for _i in 1u64..SCAN_QUICK_EACH { assert desk.start([1u8; 8], false) }
+    assert !desk.start([1u8; 8], false)
+    assert desk.start([2u8; 8], false)
+    desk.end([1u8; 8], false)
+    assert times_in(desk.quick.view_of(), [1u8; 8]) == SCAN_QUICK_EACH - 1u64
+    assert times_in(desk.quick.view_of(), [2u8; 8]) == 1u64
+}
+
+test "scans: the first who can have a turn gets it, and nobody waits longer than half a minute" {
+    let desk = ScanDesk.new()
+    assert desk.start([1u8; 8], true)
+    desk.waiting.push(scan_waits(11u64, 1u8, true, 0u64))
+    desk.waiting.push(scan_waits(12u64, 1u8, true, 7u64))
+    desk.waiting.push(scan_waits(21u64, 2u8, true, 8u64))
+    // The first two wait for their own caller.
+    let .Some((w, granted)) = desk.next(9u64) else { assert false; return }
+    assert w.job.conn_id == 21u64 && granted
+    assert desk.next(9u64) is .None
+    assert desk.waiting.len() == 2u64
+    // The first one is late, the second one not yet.
+    let .Some((late, given)) = desk.next(SCAN_TURN_NS) else { assert false; return }
+    assert late.job.conn_id == 11u64 && !given
+    assert desk.next(SCAN_TURN_NS) is .None
+    desk.end([1u8; 8], true)
+    let .Some((last, turn)) = desk.next(SCAN_TURN_NS + 1u64) else { assert false; return }
+    assert last.job.conn_id == 12u64 && turn
+    assert desk.waiting.is_empty() && desk.long.len() == 2u64
+}
+
+const SCAN_PROGRAM: codec.Key = codec.Key { bytes: [77u8; 32] }
+
+/// 700 accounts of a program, and every seventieth of them is larger.
+priv fn scan_rows() -> Vec<(codec.Key, codec.StoredAccount)> {
+    let rows: Vec<(codec.Key, codec.StoredAccount)> = []
+    for i in 0u64..700u64 {
+        let raw = std.bytes.Bytes.with_capacity(8u64)
+        raw.push_u64_le(i)
+        let key = codec.Key { bytes: std.crypto.sha256(raw.view_of()) }
+        rows.push((key, held_row(SCAN_PROGRAM, 1u64, Vec.filled(if i % 70u64 == 0u64 { 80u64 } else { 40u64 }, 1u8))))
+    }
+    rows
+}
+
+priv fn scan_question(config: str) -> codec.JsonValue {
+    let text = "[\"${codec.key_to_base58(SCAN_PROGRAM)}\",$config]"
+    match try codec.json_parse(std.bytes.of_str(text).view_of()) { .Ok(v) => move v, .Err(_) => { assert false; .Null } }
+}
+
+test "scans: a page that ends early goes on where it has ended" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bs_scan")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let rows = scan_rows()
+        let views = held_views(tmp.path(), 100u64, rows.view_of())?
+        let exact = tap.ExactState.new(100u64, 100u64)
+        let found: Set<str> = Set.new()
+        let key: Option<str> = .None
+        let pages: u64 = 0u64
+        let empty_pages: u64 = 0u64
+        loop {
+            let after = match key { .Some(k) => ",\"paginationKey\":\"$k\"", .None => "" }
+            let .Ok(question) = try rpc_accounts.program_question_of(scan_question("{\"filters\":[{\"dataSize\":80}]$after}"), true, exact) else { assert false; break }
+            let told = views.with { sv =>
+                try rpc_accounts.answer_program_question(question, sv.acct_view, sv.idx_view, { _n, _rows, _bytes => index.LookOn.Enough })
+            }
+            let .Ok(ar) = move told else { assert false; break }
+            pages += 1u64
+            assert pages < 10u64
+            let list: Vec<codec.JsonValue> = match json_field(ar.result, "accounts") { .Some(.Array(items)) => move items, _ => [] }
+            if list.is_empty() { empty_pages += 1u64 }
+            for one in list {
+                if json_field(one, "pubkey") is .Some(.Str(k)) { assert found.insert(k.clone()) }
+            }
+            match json_field(ar.result, "paginationKey") {
+                .Some(.Str(k)) => { key = .Some(k.clone()) },
+                _ => break,
+            }
+        }
+        std.sync.Shared.release(move views)
+        // 256 accounts are looked at in one go, so there are three pages and perhaps an empty one behind them.
+        assert found.len() == 10u64
+        assert pages >= 3u64
+    }
+}
+
+test "scans: a list without pages is refused when its time is over" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bs_scan")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let rows = scan_rows()
+        let exact = tap.ExactState.new(100u64, 100u64)
+        let question = rpc_accounts.program_question_of(scan_question("{\"filters\":[{\"dataSize\":80}]}"), false, exact)?
+        let views = held_views(tmp.path(), 100u64, rows.view_of())?
+        let looks: Vec<u64> = []
+        let told = views.with { sv =>
+            try rpc_accounts.answer_program_question(question, sv.acct_view, sv.idx_view, { looked, _rows, _bytes =>
+                looks.push(looked)
+                if looked > 300u64 { index.LookOn.Refuse { msg: "over" } } else { index.LookOn.Go }
+            })
+        }
+        let whole = views.with { sv =>
+            try rpc_accounts.answer_program_question(question, sv.acct_view, sv.idx_view, { _looked, _rows, _bytes => index.LookOn.Go })
+        }
+        std.sync.Shared.release(move views)
+        assert looks.len() == 2u64 && looks[0] == 256u64 && looks[1] == 512u64
+        let .Err(err) = move told else { assert false; return }
+        assert err.code == rpc_accounts.ERR_LIMIT_EXCEEDED && err.message == "over"
+        let .Ok(ar) = move whole else { assert false; return }
+        assert ar.result is .Array(items) && items.len() == 10u64
+    }
+}

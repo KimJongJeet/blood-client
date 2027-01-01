@@ -1,0 +1,1072 @@
+/// On-chain Light Protocol V1 (`ConcurrentMerkleTree`) & V2 (`BatchedMerkleTree`) account parsers,
+/// V2 batched queue reader, sparse/append-only `MerkleTree` (height up to 32, default 26),
+/// and Merkle inclusion proof climbing matching `state/src/zk.rs` and `state/src/zk/trees.rs`.
+namespace compressed
+
+/// Default Light Protocol V1 state Merkle tree height (`2^26 = 67,108,864` leaves).
+pub const DEFAULT_MERKLE_HEIGHT: u32 = 26
+
+/// Maximum supported sparse Merkle tree height (`2^32` leaves).
+pub const MAX_MERKLE_HEIGHT: u32 = 32
+
+/// Maximum supported on-chain tree header height (V2 address trees reach height 40).
+pub const MAX_ONCHAIN_TREE_HEIGHT: u64 = 64
+
+/// Maximum root/changelog capacity accepted from an untrusted on-chain account.
+pub const MAX_ONCHAIN_RING_CAP: u64 = 65_536
+
+/// Maximum canopy depth accepted from an untrusted on-chain V1 account (`2^21` nodes ceiling).
+pub const MAX_ONCHAIN_CANOPY_DEPTH: u64 = 20
+
+/// Capacity of the in-memory `MerkleTree` root history ring buffer.
+pub const MERKLE_ROOT_HISTORY_CAP: u64 = 64
+
+/// Parsed header and root history ring from a Light Protocol V1 (`ConcurrentMerkleTree`)
+/// or V2 (`BatchedMerkleTreeAccount` / `BatchMta`) on-chain Solana account.
+pub struct ParsedLightTreeHeader {
+    pub tree_version: str
+    pub kind: str
+    pub authority: [u8; 32]
+    pub height: u32
+    pub canopy_depth: Option<u32>
+    pub leaf_count: u64
+    pub seq: u64
+    pub onchain_root: [u8; 32]
+    pub current_root_index: u64
+    pub root_history_capacity: u64
+    pub root_history: Vec<[u8; 32]>
+    pub root_source: str
+}
+
+/// Snapshot of a Light Protocol Merkle tree account for `/v1/zk/status`.
+pub struct TreeRootSnapshot {
+    pub name: str
+    pub tree: codec.Key
+    pub kind: str
+    pub tree_version: Option<str>
+    pub height: Option<u32>
+    pub canopy_depth: Option<u32>
+    pub present_in_state_db: bool
+    pub slot: u64
+    pub lamports: u64
+    pub data_len: u64
+    pub owner: Option<codec.Key>
+    pub root: Option<[u8; 32]>
+    pub seq: Option<u64>
+    pub leaf_count: Option<u64>
+    pub current_root_index: Option<u64>
+    pub root_history_capacity: Option<u64>
+    pub root_source: str
+    pub parse_error: Option<str>
+}
+
+pub fn TreeRootSnapshot.duplicate(s: TreeRootSnapshot) -> TreeRootSnapshot {
+    TreeRootSnapshot {
+        name: s.name.clone(),
+        tree: s.tree,
+        kind: s.kind.clone(),
+        tree_version: match s.tree_version { .Some(v) => .Some(v.clone()), .None => .None },
+        height: s.height,
+        canopy_depth: s.canopy_depth,
+        present_in_state_db: s.present_in_state_db,
+        slot: s.slot,
+        lamports: s.lamports,
+        data_len: s.data_len,
+        owner: s.owner,
+        root: s.root,
+        seq: s.seq,
+        leaf_count: s.leaf_count,
+        current_root_index: s.current_root_index,
+        root_history_capacity: s.root_history_capacity,
+        root_source: s.root_source.clone(),
+        parse_error: match s.parse_error { .Some(e) => .Some(e.clone()), .None => .None },
+    }
+}
+
+/// Exact byte size of `light_concurrent_merkle_tree::changelog::ChangelogEntry<HEIGHT>`:
+/// `#[repr(C)] { path: [Option<[u8; 32]>; HEIGHT], index: u64 }`.
+/// Each `Option<[u8; 32]>` is 33 bytes, padded up to 8-byte alignment before the trailing `u64` index.
+pub fn light_v1_changelog_entry_size(height: u64) -> Option<u64> {
+    let path_bytes = checked_mul_u64(33, height)?
+    let padded = checked_add_u64(path_bytes, 7)?
+    let aligned_path = checked_mul_u64(padded / 8, 8)?
+    checked_add_u64(aligned_path, 8)
+}
+
+/// Parses a Light Protocol V1 (`ConcurrentMerkleTree`) or V2 (`BatchedMerkleTree`) on-chain account.
+///
+/// When `check_authority` is `true`, verifies that the account's authority pubkey matches
+/// `LIGHT_TREE_AUTHORITY` (`8..40` for V1, `16..48` for V2), rejecting spoofed user-owned trees
+/// under `ACCOUNT_COMPRESSION_PROGRAM_ID`.
+pub fn parse_light_tree_header(
+    owner: [u8; 32],
+    data: [u8],
+    check_authority: bool,
+) -> ParsedLightTreeHeader fails { CompressedError } {
+    if !std.bytes.eq(owner, ACCOUNT_COMPRESSION_PROGRAM_ID) {
+        fail CompressedError.InvalidTreeAccount { msg: "owner_not_account_compression" }
+    }
+    let .Some(disc) = read_bytes8_opt(data, 0) else {
+        fail CompressedError.InvalidTreeAccount { msg: "account_data_too_short" }
+    }
+
+    // Light Protocol V1: StateMerkleTreeAccount / AddressMerkleTreeAccount
+    if std.bytes.eq(disc, LIGHT_V1_STATE_TREE_DISCRIMINATOR)
+        || std.bytes.eq(disc, LIGHT_V1_ADDRESS_TREE_DISCRIMINATOR)
+    {
+        if data.len() < LIGHT_V1_DYN_DATA_OFFSET {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_tree_truncated_header" }
+        }
+        let .Some(authority) = read_bytes32_opt(data, LIGHT_V1_AUTHORITY_OFFSET) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_read_authority" }
+        }
+        if check_authority && !std.bytes.eq(authority, LIGHT_TREE_AUTHORITY) {
+            fail CompressedError.InvalidTreeAccount { msg: "authority_mismatch" }
+        }
+
+        let .Some(height_u64) = read_u64_le_opt(data, LIGHT_V1_TREE_HEADER_OFFSET) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_read_height" }
+        }
+        let .Some(canopy_depth_u64) = read_u64_le_opt(data, LIGHT_V1_TREE_HEADER_OFFSET + 8) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_read_canopy_depth" }
+        }
+        let .Some(next_index) = read_u64_le_opt(data, LIGHT_V1_TREE_HEADER_OFFSET + 16) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_read_next_index" }
+        }
+        let .Some(seq) = read_u64_le_opt(data, LIGHT_V1_TREE_HEADER_OFFSET + 24) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_read_seq" }
+        }
+
+        if height_u64 == 0 || height_u64 > MAX_ONCHAIN_TREE_HEIGHT || canopy_depth_u64 > height_u64 {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_invalid_height_or_canopy" }
+        }
+
+        // BoundedVecMetadata { capacity, length } @ 288
+        let .Some(filled_cap) = read_u64_le_opt(data, 288) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_read_filled_meta" }
+        }
+        let .Some(filled_len) = read_u64_le_opt(data, 296) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_read_filled_meta" }
+        }
+        if filled_cap != height_u64 || filled_len > filled_cap {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_invalid_filled_subtrees_meta" }
+        }
+
+        // CyclicBoundedVecMetadata { capacity, length, first_index, last_index } @ 304
+        let .Some(changelog_cap) = read_u64_le_opt(data, 304) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_read_changelog_meta" }
+        }
+        let .Some(changelog_len) = read_u64_le_opt(data, 312) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_read_changelog_meta" }
+        }
+        let .Some(changelog_first_index) = read_u64_le_opt(data, 320) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_read_changelog_meta" }
+        }
+        let .Some(changelog_last_index) = read_u64_le_opt(data, 328) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_read_changelog_meta" }
+        }
+        if changelog_cap == 0
+            || changelog_cap > MAX_ONCHAIN_RING_CAP
+            || changelog_len > changelog_cap
+            || (changelog_len > 0 && (changelog_first_index >= changelog_cap || changelog_last_index >= changelog_cap))
+        {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_invalid_changelog_meta" }
+        }
+
+        // CyclicBoundedVecMetadata { capacity, length, first_index, last_index } @ 336
+        let .Some(roots_cap) = read_u64_le_opt(data, 336) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_read_roots_meta" }
+        }
+        let .Some(roots_len) = read_u64_le_opt(data, 344) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_read_roots_meta" }
+        }
+        let .Some(roots_first_index) = read_u64_le_opt(data, 352) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_read_roots_meta" }
+        }
+        let .Some(roots_last_index) = read_u64_le_opt(data, 360) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_read_roots_meta" }
+        }
+        if roots_cap == 0
+            || roots_cap > MAX_ONCHAIN_RING_CAP
+            || roots_len == 0
+            || roots_len > roots_cap
+            || roots_first_index >= roots_cap
+            || roots_last_index >= roots_cap
+        {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_invalid_roots_meta" }
+        }
+
+        let .Some(filled_bytes) = checked_mul_u64(height_u64, 32) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+        }
+        let .Some(cl_entry_size) = light_v1_changelog_entry_size(height_u64) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+        }
+        let .Some(changelog_bytes) = checked_mul_u64(changelog_cap, cl_entry_size) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+        }
+        let .Some(ring_end) = checked_add_u64(LIGHT_V1_DYN_DATA_OFFSET, filled_bytes) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+        }
+        let .Some(roots_offset) = checked_add_u64(ring_end, changelog_bytes) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+        }
+        let .Some(roots_bytes) = checked_mul_u64(roots_cap, 32) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+        }
+        let .Some(roots_end) = checked_add_u64(roots_offset, roots_bytes) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+        }
+        if roots_end > data.len() {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_roots_buffer_truncated" }
+        }
+
+        let .Some(root_rel) = checked_mul_u64(roots_last_index, 32) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+        }
+        let .Some(root_off) = checked_add_u64(roots_offset, root_rel) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+        }
+        let .Some(onchain_root) = read_bytes32_opt(data, root_off) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_roots_buffer_truncated" }
+        }
+        if std.bytes.eq(onchain_root, EMPTY_LEAF_HASH) {
+            fail CompressedError.InvalidTreeAccount { msg: "v1_zero_root" }
+        }
+
+        // Extract active root history ring newest-first (`root_history[0] == onchain_root`).
+        let root_history = Vec.with_capacity<[u8; 32]>(roots_len)
+        for i in 0..roots_len {
+            let idx = (roots_last_index + (roots_cap - i)) % roots_cap
+            let off = roots_offset + idx * 32
+            if read_bytes32_opt(data, off) is .Some(r) {
+                root_history.push(r)
+            }
+        }
+
+        let is_addr = std.bytes.eq(disc, LIGHT_V1_ADDRESS_TREE_DISCRIMINATOR)
+        let kind: str = if is_addr { "address_v1" } else { "state_v1" }
+        let root_source: str = if is_addr { "onchain_light_v1_address" } else { "onchain_light_v1_state" }
+
+        return ParsedLightTreeHeader {
+            tree_version: "v1",
+            kind,
+            authority,
+            height: height_u64.to_u32(),
+            canopy_depth: .Some(canopy_depth_u64.to_u32()),
+            leaf_count: next_index,
+            seq,
+            onchain_root,
+            current_root_index: roots_last_index,
+            root_history_capacity: roots_cap,
+            root_history: move root_history,
+            root_source,
+        }
+    }
+
+    // Light Protocol V2: BatchedMerkleTreeAccount (`BatchMta`)
+    if std.bytes.eq(disc, LIGHT_V2_BATCHED_TREE_DISCRIMINATOR) {
+        if data.len() < LIGHT_V2_ROOT_HISTORY_DATA_OFFSET {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_tree_truncated_header" }
+        }
+        let .Some(tree_type) = read_u64_le_opt(data, 8) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_read_tree_type" }
+        }
+        let kind: str = if tree_type == LIGHT_TREE_TYPE_STATE_V2 {
+            "state_v2"
+        } else if tree_type == LIGHT_TREE_TYPE_ADDRESS_V2 {
+            "address_v2"
+        } else {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_invalid_tree_type" }
+        }
+        let root_source: str = if tree_type == LIGHT_TREE_TYPE_STATE_V2 {
+            "onchain_light_v2_batched_state"
+        } else {
+            "onchain_light_v2_batched_address"
+        }
+
+        let .Some(authority) = read_bytes32_opt(data, LIGHT_V2_AUTHORITY_OFFSET) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_read_authority" }
+        }
+        if check_authority && !std.bytes.eq(authority, LIGHT_TREE_AUTHORITY) {
+            fail CompressedError.InvalidTreeAccount { msg: "authority_mismatch" }
+        }
+
+        let .Some(seq) = read_u64_le_opt(data, 232) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_read_seq" }
+        }
+        let .Some(next_index) = read_u64_le_opt(data, 240) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_read_next_index" }
+        }
+        let .Some(height) = read_u32_le_opt(data, 248) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_read_height" }
+        }
+        let .Some(root_history_capacity) = read_u32_le_opt(data, 252) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_read_root_history_capacity" }
+        }
+        if height == 0 || height.to_u64() > MAX_ONCHAIN_TREE_HEIGHT || root_history_capacity == 0 {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_invalid_height_or_root_capacity" }
+        }
+
+        // ZeroCopyCyclicVecU64<[u8; 32]> header @ 680: [current_index, length, capacity]
+        let .Some(rh_current_index) = read_u64_le_opt(data, LIGHT_V2_ROOT_HISTORY_OFFSET) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_read_rh_meta" }
+        }
+        let .Some(rh_len) = read_u64_le_opt(data, LIGHT_V2_ROOT_HISTORY_OFFSET + 8) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_read_rh_meta" }
+        }
+        let .Some(rh_cap) = read_u64_le_opt(data, LIGHT_V2_ROOT_HISTORY_OFFSET + 16) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_read_rh_meta" }
+        }
+
+        if rh_cap == 0
+            || rh_cap > MAX_ONCHAIN_RING_CAP
+            || rh_cap != root_history_capacity.to_u64()
+            || rh_len == 0
+            || rh_len > rh_cap
+            || rh_current_index > rh_len
+            || (rh_len < rh_cap && rh_current_index != rh_len)
+        {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_invalid_root_history_meta" }
+        }
+
+        let last_index: u64 = if rh_current_index == 0 && rh_len == rh_cap {
+            rh_cap - 1
+        } else if rh_current_index > 0 {
+            (rh_current_index - 1) % rh_cap
+        } else {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_empty_root_history" }
+        }
+
+        let .Some(rh_bytes) = checked_mul_u64(rh_cap, 32) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_size_overflow" }
+        }
+        let .Some(rh_end) = checked_add_u64(LIGHT_V2_ROOT_HISTORY_DATA_OFFSET, rh_bytes) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_size_overflow" }
+        }
+        if rh_end > data.len() {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_root_history_truncated" }
+        }
+
+        let .Some(root_rel) = checked_mul_u64(last_index, 32) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_size_overflow" }
+        }
+        let .Some(root_off) = checked_add_u64(LIGHT_V2_ROOT_HISTORY_DATA_OFFSET, root_rel) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_size_overflow" }
+        }
+        let .Some(onchain_root) = read_bytes32_opt(data, root_off) else {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_root_history_truncated" }
+        }
+        if std.bytes.eq(onchain_root, EMPTY_LEAF_HASH) {
+            fail CompressedError.InvalidTreeAccount { msg: "v2_zero_root" }
+        }
+
+        let root_history = Vec.with_capacity<[u8; 32]>(rh_len)
+        for i in 0..rh_len {
+            let idx = (last_index + (rh_cap - i)) % rh_cap
+            let off = LIGHT_V2_ROOT_HISTORY_DATA_OFFSET + idx * 32
+            if read_bytes32_opt(data, off) is .Some(r) {
+                root_history.push(r)
+            }
+        }
+
+        return ParsedLightTreeHeader {
+            tree_version: "v2",
+            kind,
+            authority,
+            height,
+            canopy_depth: .None,
+            leaf_count: next_index,
+            seq,
+            onchain_root,
+            current_root_index: last_index,
+            root_history_capacity: rh_cap,
+            root_history: move root_history,
+            root_source,
+        }
+    }
+
+    fail CompressedError.InvalidTreeAccount { msg: "unknown_light_tree_discriminator" }
+}
+
+/// Parses a Light Protocol V1 `ConcurrentMerkleTree` account with strict `LIGHT_TREE_AUTHORITY` check.
+pub fn parse_v1_tree_account(owner: [u8; 32], data: [u8]) -> ParsedLightTreeHeader fails { CompressedError } {
+    let hdr = parse_light_tree_header(owner, data, true)?
+    if hdr.tree_version != "v1" {
+        fail CompressedError.InvalidTreeAccount { msg: "expected_v1_tree_account" }
+    }
+    hdr
+}
+
+/// Parses a Light Protocol V2 `BatchedMerkleTree` account with strict `LIGHT_TREE_AUTHORITY` check.
+pub fn parse_v2_batched_tree_account(owner: [u8; 32], data: [u8]) -> ParsedLightTreeHeader fails { CompressedError } {
+    let hdr = parse_light_tree_header(owner, data, true)?
+    if hdr.tree_version != "v2" {
+        fail CompressedError.InvalidTreeAccount { msg: "expected_v2_batched_tree_account" }
+    }
+    hdr
+}
+
+/// Parses either V1 or V2 Light Protocol tree account with strict `LIGHT_TREE_AUTHORITY` check.
+pub fn extract_onchain_tree_root(owner: [u8; 32], data: [u8]) -> ParsedLightTreeHeader fails { CompressedError } {
+    parse_light_tree_header(owner, data, true)?
+}
+
+/// Builds a `TreeRootSnapshot` for a tree not present in state.
+pub fn build_tree_snapshot_missing(name: str, tree_key: codec.Key, default_kind: str) -> TreeRootSnapshot {
+    TreeRootSnapshot {
+        name: name.clone(),
+        tree: tree_key,
+        kind: default_kind.clone(),
+        tree_version: .None,
+        height: .None,
+        canopy_depth: .None,
+        present_in_state_db: false,
+        slot: 0,
+        lamports: 0,
+        data_len: 0,
+        owner: .None,
+        root: .None,
+        seq: .None,
+        leaf_count: .None,
+        current_root_index: .None,
+        root_history_capacity: .None,
+        root_source: "not_in_state_db",
+        parse_error: .None,
+    }
+}
+
+/// Builds a `TreeRootSnapshot` from an on-chain `StoredAccount` (never fabricates roots).
+pub fn build_tree_snapshot_from_account(
+    name: str,
+    tree_key: codec.Key,
+    default_kind: str,
+    slot: u64,
+    acct: codec.StoredAccount,
+) -> TreeRootSnapshot {
+    if acct.lamports == 0 {
+        return build_tree_snapshot_missing(name, tree_key, default_kind)
+    }
+    let parsed: Result<ParsedLightTreeHeader, str> = try {
+        .Ok(extract_onchain_tree_root(acct.owner.bytes, acct.data)?)
+    } catch {
+        CompressedError.InvalidTreeAccount { msg } => .Err(msg),
+        CompressedError.NotYet { what } => .Err(what),
+        CompressedError.NotReadYet => .Err("not_read_yet"),
+        CompressedError.NotFound => .Err("not_found"),
+        CompressedError.InvalidParams { msg } => .Err(msg),
+    }
+    match move parsed {
+        .Ok(h) => TreeRootSnapshot {
+            name: name.clone(),
+            tree: tree_key,
+            kind: h.kind,
+            tree_version: .Some(h.tree_version),
+            height: .Some(h.height),
+            canopy_depth: h.canopy_depth,
+            present_in_state_db: true,
+            slot,
+            lamports: acct.lamports,
+            data_len: acct.data.len(),
+            owner: .Some(acct.owner),
+            root: .Some(h.onchain_root),
+            seq: .Some(h.seq),
+            leaf_count: .Some(h.leaf_count),
+            current_root_index: .Some(h.current_root_index),
+            root_history_capacity: .Some(h.root_history_capacity),
+            root_source: h.root_source,
+            parse_error: .None,
+        }
+        .Err(err_msg) => TreeRootSnapshot {
+            name: name.clone(),
+            tree: tree_key,
+            kind: default_kind.clone(),
+            tree_version: .None,
+            height: .None,
+            canopy_depth: .None,
+            present_in_state_db: true,
+            slot,
+            lamports: acct.lamports,
+            data_len: acct.data.len(),
+            owner: .Some(acct.owner),
+            root: .None,
+            seq: .None,
+            leaf_count: .None,
+            current_root_index: .None,
+            root_history_capacity: .None,
+            root_source: "unparsed_onchain_layout",
+            parse_error: .Some(err_msg),
+        }
+    }
+}
+
+/// Builds a `TreeRootSnapshot` from an optional on-chain `StoredAccount` (never fabricates roots).
+pub fn build_tree_snapshot(
+    name: str,
+    tree_key: codec.Key,
+    default_kind: str,
+    slot: u64,
+    account: Option<codec.StoredAccount>,
+) -> TreeRootSnapshot {
+    match account {
+        .Some(acct) => build_tree_snapshot_from_account(name, tree_key, default_kind, slot, acct),
+        .None => build_tree_snapshot_missing(name, tree_key, default_kind),
+    }
+}
+
+// ============================================================================
+// On-Chain V1 Changelog + Canopy Reader & V2 Batched Queue Reader (`trees.rs`)
+// ============================================================================
+
+/// One entry in a V1 `ConcurrentMerkleTree` changelog ring.
+pub struct V1ChangelogEntry {
+    pub seq: u64
+    pub leaf: u32
+    pub nodes: Vec<Option<[u8; 32]>>
+}
+
+/// Returns the leaf hash written by this changelog entry (node at level 0), if present.
+pub fn V1ChangelogEntry.leaf_hash(e: V1ChangelogEntry) -> Option<[u8; 32]> {
+    if e.nodes.len() == 0 { return .None }
+    e.nodes[0]
+}
+
+/// Full parsed V1 `StateMerkleTreeAccount` supporting changelog traversal, canopy lookup,
+/// and Merkle sibling proof assembly (`way_with`), matching `Tree` in `state/src/zk/trees.rs`.
+pub struct OnChainV1Tree {
+    pub root: [u8; 32]
+    pub seq: u64
+    pub next_index: u64
+    pub height: u32
+    pub canopy_depth: u32
+    pub changes: Vec<V1ChangelogEntry>
+    priv upper: Vec<u8>
+}
+
+/// Parses an on-chain V1 `StateMerkleTreeAccount` including its changelog ring and canopy nodes.
+pub fn OnChainV1Tree.parse(owner: [u8; 32], data: [u8]) -> OnChainV1Tree fails { CompressedError } {
+    let head = parse_v1_tree_account(owner, data)?
+    if head.kind != "state_v1" || head.height > MAX_MERKLE_HEIGHT {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_tree_not_state_v1_or_height_gt_32" }
+    }
+    let height: u64 = head.height.to_u64()
+    let canopy_depth: u64 = match head.canopy_depth {
+        .Some(cd) => cd.to_u64(),
+        .None => fail CompressedError.InvalidTreeAccount { msg: "v1_missing_canopy_depth" },
+    }
+    if canopy_depth > MAX_ONCHAIN_CANOPY_DEPTH || canopy_depth > height {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_invalid_canopy_depth" }
+    }
+
+    let .Some(cl_cap) = read_u64_le_opt(data, 304) else {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_read_changelog_meta" }
+    }
+    let .Some(cl_len) = read_u64_le_opt(data, 312) else {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_read_changelog_meta" }
+    }
+    let .Some(cl_newest) = read_u64_le_opt(data, 328) else {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_read_changelog_meta" }
+    }
+    let .Some(roots_cap) = read_u64_le_opt(data, 336) else {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_read_roots_meta" }
+    }
+    if cl_cap == 0 || cl_newest >= cl_cap || cl_len > cl_cap {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_invalid_changelog_meta" }
+    }
+
+    let .Some(entry_size) = light_v1_changelog_entry_size(height) else {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+    }
+    let .Some(filled_bytes) = checked_mul_u64(height, 32) else {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+    }
+    let .Some(ring_at) = checked_add_u64(LIGHT_V1_DYN_DATA_OFFSET, filled_bytes) else {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+    }
+    let .Some(ring_bytes) = checked_mul_u64(cl_cap, entry_size) else {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+    }
+    let .Some(ring_end) = checked_add_u64(ring_at, ring_bytes) else {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+    }
+    let .Some(roots_bytes) = checked_mul_u64(roots_cap, 32) else {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+    }
+    let .Some(upper_at) = checked_add_u64(ring_end, roots_bytes) else {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+    }
+    let upper_node_count: u64 = (2u64 << canopy_depth) - 2
+    let .Some(upper_bytes) = checked_mul_u64(upper_node_count, 32) else {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+    }
+    let .Some(upper_end) = checked_add_u64(upper_at, upper_bytes) else {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_size_overflow" }
+    }
+    if upper_end > data.len() {
+        fail CompressedError.InvalidTreeAccount { msg: "v1_canopy_truncated" }
+    }
+
+    // Parse changelog entries newest-first.
+    let changes = Vec.with_capacity<V1ChangelogEntry>(cl_len)
+    for back in 0..cl_len {
+        if back > head.seq { break }
+        let ring_idx = (cl_newest + (cl_cap - back)) % cl_cap
+        let entry_at = ring_at + ring_idx * entry_size
+        let .Some(leaf_u64) = read_u64_le_opt(data, entry_at + entry_size - 8) else { break }
+        if leaf_u64 > std.u32.MAX.to_u64() { break }
+        let nodes = Vec.with_capacity<Option<[u8; 32]>>(height)
+        for level in 0..height {
+            let tag_off = entry_at + level * 33
+            if data[tag_off] == 1 {
+                if read_bytes32_opt(data, tag_off + 1) is .Some(n) {
+                    nodes.push(.Some(n))
+                } else {
+                    nodes.push(.None)
+                }
+            } else {
+                nodes.push(.None)
+            }
+        }
+        changes.push(V1ChangelogEntry {
+            seq: head.seq - back,
+            leaf: leaf_u64.to_u32(),
+            nodes: move nodes,
+        })
+    }
+
+    let upper = Vec.with_capacity<u8>(upper_bytes)
+    for i in 0..upper_bytes {
+        upper.push(data[upper_at + i])
+    }
+
+    OnChainV1Tree {
+        root: head.onchain_root,
+        seq: head.seq,
+        next_index: head.leaf_count,
+        height: head.height,
+        canopy_depth: canopy_depth.to_u32(),
+        changes: move changes,
+        upper: move upper,
+    }
+}
+
+/// Looks up a node in the V1 canopy (`upper`), matching `Tree::upper` in `state/src/zk/trees.rs`.
+pub fn OnChainV1Tree.upper_node(t: OnChainV1Tree, level: u32, place: u32) -> Option<[u8; 32]> {
+    if level >= t.height { return .None }
+    let below_root: u64 = (t.height - level).to_u64()
+    if below_root > t.canopy_depth.to_u64() { return .None }
+    let idx: u64 = ((1u64 << below_root) - 2) + place.to_u64()
+    let .Some(at) = checked_mul_u64(idx, 32) else { return .None }
+    read_bytes32_opt(t.upper, at)
+}
+
+/// Computes the sibling path from `leaf` to the root using the changelog, empty subtrees,
+/// canopy nodes, and external kept nodes (`kept`), matching `Tree::way` in `state/src/zk/trees.rs`.
+/// Returns `.Err(missing_level)` if a sibling at `missing_level` cannot be resolved.
+pub fn OnChainV1Tree.way_with(
+    t: OnChainV1Tree,
+    leaf: u32,
+    zero_hashes: [[u8; 32]],
+    kept: (u32, u32) -> Option<[u8; 32]>,
+) -> Result<Vec<[u8; 32]>, u32> {
+    let h = t.height.to_u64()
+    if zero_hashes.len() < h { return .Err(0u32) }
+    let beside = Vec.with_capacity<Option<[u8; 32]>>(h)
+    for _ in 0..h { beside.push(.None) }
+
+    for i in 0..t.changes.len() {
+        let c_leaf = t.changes[i].leaf
+        if c_leaf == leaf { continue }
+        let diff: u32 = c_leaf ^ leaf
+        // Highest differing bit index = 31 - leading_zeros(diff) (`diff != 0`).
+        let level: u64 = (31u32 - diff.leading_zeros()).to_u64()
+        if level < h && beside[level] is .None {
+            if level < t.changes[i].nodes.len() {
+                beside[level] = t.changes[i].nodes[level]
+            }
+        }
+    }
+
+    let last: u64 = std.u64.saturating_sub(t.next_index, 1)
+    let out = Vec.with_capacity<[u8; 32]>(h)
+    for level_u64 in 0..h {
+        let level = level_u64.to_u32()
+        let place: u32 = (leaf >> level) ^ 1u32
+        let is_empty = t.next_index == 0 || place.to_u64() > (last >> level_u64)
+        let resolved: Option<[u8; 32]> = match beside[level_u64] {
+            .Some(n) => .Some(n),
+            .None => {
+                if is_empty {
+                    .Some(zero_hashes[level_u64])
+                } else {
+                    match t.upper_node(level, place) {
+                        .Some(u) => .Some(u),
+                        .None => kept(level, place),
+                    }
+                }
+            }
+        }
+        let .Some(node) = resolved else { return .Err(level) }
+        out.push(node)
+    }
+    .Ok(move out)
+}
+
+/// Extracts `(level, place, node_hash)` for all nodes below the canopy changed after `since_seq`.
+pub fn OnChainV1Tree.nodes_since(t: OnChainV1Tree, since_seq: u64) -> Vec<(u8, u32, [u8; 32])> {
+    let seen = std.Map.new<u64, [u8; 32]>()
+    let below_canopy: u64 = (t.height - t.canopy_depth).to_u64()
+    for i in 0..t.changes.len() {
+        if t.changes[i].seq <= since_seq { break }
+        let leaf = t.changes[i].leaf
+        for level in 0..below_canopy {
+            if level < t.changes[i].nodes.len() {
+                if t.changes[i].nodes[level] is .Some(n) {
+                    let place: u32 = leaf >> level.to_u32()
+                    let k: u64 = (level << 32) | place.to_u64()
+                    if !seen.contains(k) {
+                        seen.insert(k, n)
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<(u8, u32, [u8; 32])> = []
+    seen.for_each { k, v =>
+        let lvl = (k >> 32).to_u8()
+        let place = (k & 0xffff_ffff).to_u32()
+        out.push((lvl, place, v))
+    }
+    out
+}
+
+/// Parsed Light Protocol V2 batched output queue (`queueacc`), matching `Queue` in `state/src/zk/trees.rs`.
+pub struct OnChainQueueBatch {
+    pub first: u32
+    pub at: u64
+    pub leaves: Vec<[u8; 32]>
+}
+
+pub struct OnChainQueue {
+    pub tree: codec.Key
+    pub batches: Vec<OnChainQueueBatch>
+}
+
+priv fn parse_queue_batch(data: [u8], head: u64, list: u64) -> Option<(OnChainQueueBatch, u64)> {
+    let count = read_u64_le_opt(data, list)?
+    let fits = read_u64_le_opt(data, list + 8)?
+    if count > fits || fits > MAX_ONCHAIN_RING_CAP { return .None }
+    let at = checked_add_u64(list, 16)?
+    let fits_bytes = checked_mul_u64(fits, 32)?
+    let end = checked_add_u64(at, fits_bytes)?
+    if end > data.len() { return .None }
+    let first_u64 = read_u64_le_opt(data, head + 56)?
+    if first_u64 > std.u32.MAX.to_u64() { return .None }
+
+    let leaves = Vec.with_capacity<[u8; 32]>(count)
+    for i in 0..count {
+        let leaf = read_bytes32_opt(data, at + i * 32)?
+        leaves.push(leaf)
+    }
+    .Some((OnChainQueueBatch { first: first_u64.to_u32(), at, leaves: move leaves }, end))
+}
+
+/// Parses a V2 batched queue account (`queueacc`) with strict `ACCOUNT_COMPRESSION_PROGRAM_ID`
+/// and `LIGHT_TREE_AUTHORITY` verification.
+pub fn OnChainQueue.parse(owner: [u8; 32], data: [u8]) -> OnChainQueue fails { CompressedError } {
+    if !std.bytes.eq(owner, ACCOUNT_COMPRESSION_PROGRAM_ID) {
+        fail CompressedError.InvalidTreeAccount { msg: "owner_not_account_compression" }
+    }
+    let .Some(disc) = read_bytes8_opt(data, 0) else {
+        fail CompressedError.InvalidTreeAccount { msg: "queue_data_too_short" }
+    }
+    if !std.bytes.eq(disc, LIGHT_QUEUE_DISCRIMINATOR) {
+        fail CompressedError.InvalidTreeAccount { msg: "unknown_queue_discriminator" }
+    }
+    let .Some(auth) = read_bytes32_opt(data, LIGHT_QUEUE_AUTHORITY_OFFSET) else {
+        fail CompressedError.InvalidTreeAccount { msg: "queue_truncated_authority" }
+    }
+    if !std.bytes.eq(auth, LIGHT_TREE_AUTHORITY) {
+        fail CompressedError.InvalidTreeAccount { msg: "authority_mismatch" }
+    }
+    let .Some(tree_bytes) = read_bytes32_opt(data, 160) else {
+        fail CompressedError.InvalidTreeAccount { msg: "queue_truncated_tree" }
+    }
+    let .Some((b0, next_list)) = parse_queue_batch(data, 304, 552) else {
+        fail CompressedError.InvalidTreeAccount { msg: "queue_invalid_batch_0" }
+    }
+    let .Some((b1, _)) = parse_queue_batch(data, 400, next_list) else {
+        fail CompressedError.InvalidTreeAccount { msg: "queue_invalid_batch_1" }
+    }
+    OnChainQueue {
+        tree: codec.Key { bytes: tree_bytes },
+        batches: [move b0, move b1],
+    }
+}
+
+/// Looks up `leaf_index` inside a V2 queue, returning `(leaf_hash, byte_offset_in_account)`.
+pub fn OnChainQueue.leaf(q: OnChainQueue, leaf_index: u32) -> Option<([u8; 32], u64)> {
+    for i in 0..q.batches.len() {
+        let first = q.batches[i].first
+        if leaf_index >= first {
+            let rel: u64 = (leaf_index - first).to_u64()
+            if rel < q.batches[i].leaves.len() {
+                return .Some((q.batches[i].leaves[rel], q.batches[i].at + rel * 32))
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Sparse / Append-Only `MerkleTree` & Inclusion Proof Climbing (`climb`)
+// ============================================================================
+
+/// Sparse append-only binary Merkle tree supporting Light Protocol height 26 (up to 32)
+/// via precomputed zero-subtree hashes and a bounded 64-entry root history ring.
+pub struct MerkleTree {
+    pub height: u32
+    pub next_index: u64
+    pub seq: u64
+    priv root_hash: [u8; 32]
+    priv zero_hashes: Vec<[u8; 32]>
+    priv nodes: std.Map<u64, [u8; 32]>
+    priv root_history: Vec<[u8; 32]>
+    priv root_history_head: u64
+    priv combine: fn([u8; 32], [u8; 32]) -> Option<[u8; 32]>
+}
+
+priv fn merkle_node_key(level: u32, index: u32) -> u64 {
+    (level.to_u64() << 32) | index.to_u64()
+}
+
+/// Precomputes `zero_hashes[0..=height]` where `zero_hashes[0] = [0; 32]` and
+/// `zero_hashes[i + 1] = combine(zero_hashes[i], zero_hashes[i])`.
+pub fn precompute_zero_hashes(
+    height: u32,
+    combine: fn([u8; 32], [u8; 32]) -> Option<[u8; 32]>,
+) -> Vec<[u8; 32]> fails { CompressedError } {
+    if height == 0 || height > MAX_MERKLE_HEIGHT {
+        fail CompressedError.InvalidParams { msg: "Merkle tree height must be in 1..=32" }
+    }
+    let zeros = Vec.with_capacity<[u8; 32]>(height.to_u64() + 1)
+    let cur: [u8; 32] = EMPTY_LEAF_HASH
+    zeros.push(cur)
+    for _ in 0..height {
+        let .Some(next) = combine(cur, cur) else {
+            fail CompressedError.NotYet { what: "poseidon_hash" }
+        }
+        cur = next
+        zeros.push(cur)
+    }
+    zeros
+}
+
+/// Creates a new sparse `MerkleTree` of `height` (`1..=32`) using a custom 2-to-1 combiner.
+pub fn MerkleTree.new_with_hasher(
+    height: u32,
+    combine: fn([u8; 32], [u8; 32]) -> Option<[u8; 32]>,
+) -> MerkleTree fails { CompressedError } {
+    let zeros = precompute_zero_hashes(height, combine)?
+    let initial_root = zeros[height.to_u64()]
+    let history = Vec.with_capacity<[u8; 32]>(MERKLE_ROOT_HISTORY_CAP)
+    history.push(initial_root)
+    MerkleTree {
+        height,
+        next_index: 0,
+        seq: 0,
+        root_hash: initial_root,
+        zero_hashes: move zeros,
+        nodes: std.Map.new<u64, [u8; 32]>(),
+        root_history: move history,
+        root_history_head: 1 % MERKLE_ROOT_HISTORY_CAP,
+        combine,
+    }
+}
+
+/// Creates a new production sparse `MerkleTree` of `height` (`1..=32`) using `hash.poseidon_hash`.
+pub fn MerkleTree.new(height: u32) -> MerkleTree fails { CompressedError } {
+    MerkleTree.new_with_hasher(height, poseidon_combine)?
+}
+
+/// Creates a new production Light Protocol V1 sparse `MerkleTree` (height 26).
+pub fn MerkleTree.new_v1() -> MerkleTree fails { CompressedError } {
+    MerkleTree.new(DEFAULT_MERKLE_HEIGHT)?
+}
+
+/// Returns the current Merkle root.
+pub fn MerkleTree.root(t: MerkleTree) -> [u8; 32] {
+    t.root_hash
+}
+
+/// Returns the precomputed empty subtree hash at `level` (`0..=height`).
+pub fn MerkleTree.zero_hash(t: MerkleTree, level: u32) -> Option<[u8; 32]> {
+    if level > t.height { return .None }
+    .Some(t.zero_hashes[level.to_u64()])
+}
+
+/// Returns the leaf stored at `leaf_index` (`< next_index`), or `.None` if out of bounds.
+pub fn MerkleTree.leaf_at(t: MerkleTree, leaf_index: u32) -> Option<[u8; 32]> {
+    if leaf_index.to_u64() >= t.next_index { return .None }
+    .Some(t.nodes.lookup(merkle_node_key(0, leaf_index)) ?? t.zero_hashes[0])
+}
+
+/// Returns `true` iff `root` matches the latest root or any recent root in the 64-entry history ring.
+pub fn MerkleTree.is_known_root(t: MerkleTree, root: [u8; 32]) -> bool {
+    for i in 0..t.root_history.len() {
+        if std.bytes.eq(t.root_history[i], root) { return true }
+    }
+    false
+}
+
+priv fn merkle_push_root(mut t: MerkleTree, root: [u8; 32]) {
+    t.root_hash = root
+    if t.root_history.len() < MERKLE_ROOT_HISTORY_CAP {
+        t.root_history.push(root)
+        t.root_history_head = t.root_history.len() % MERKLE_ROOT_HISTORY_CAP
+    } else {
+        t.root_history[t.root_history_head] = root
+        t.root_history_head = (t.root_history_head + 1) % MERKLE_ROOT_HISTORY_CAP
+    }
+}
+
+priv fn merkle_write_path(mut t: MerkleTree, leaf_index: u32, leaf_hash: [u8; 32]) -> [u8; 32] fails { CompressedError } {
+    let f = t.combine
+    let h = t.height.to_u64()
+    // Compute the full path before mutating `t.nodes` so a failed hash (e.g. non-canonical Fr scalar)
+    // leaves the tree completely untouched rather than partially corrupted.
+    let staged = Vec.with_capacity<(u64, [u8; 32])>(h + 1)
+    let cur = leaf_hash
+    let idx = leaf_index
+    staged.push((merkle_node_key(0, idx), cur))
+    for level_u64 in 0..h {
+        let level = level_u64.to_u32()
+        let sib_idx: u32 = idx ^ 1u32
+        let sib = t.nodes.lookup(merkle_node_key(level, sib_idx)) ?? t.zero_hashes[level_u64]
+        let next_opt = if (idx & 1u32) == 0 { f(cur, sib) } else { f(sib, cur) }
+        let .Some(parent) = next_opt else {
+            fail CompressedError.InvalidTreeAccount { msg: "merkle_hash_failed" }
+        }
+        idx = idx >> 1u32
+        cur = parent
+        staged.push((merkle_node_key(level + 1, idx), cur))
+    }
+    for i in 0..staged.len() {
+        t.nodes.insert(staged[i].0, staged[i].1)
+    }
+    t.seq += 1
+    merkle_push_root(mut t, cur)
+    cur
+}
+
+/// Appends `leaf_hash` at `next_index`, returning `(leaf_index, new_root)`.
+pub fn MerkleTree.append_leaf(mut t: MerkleTree, leaf_hash: [u8; 32]) -> (u32, [u8; 32]) fails { CompressedError } {
+    let max_leaves: u64 = 1u64 << t.height.to_u64()
+    if t.next_index >= max_leaves {
+        fail CompressedError.InvalidTreeAccount { msg: "merkle_tree_full" }
+    }
+    let leaf_index = t.next_index.to_u32()
+    let new_root = merkle_write_path(mut t, leaf_index, leaf_hash)?
+    t.next_index += 1
+    (leaf_index, new_root)
+}
+
+/// Inserts or updates a specific `leaf_index` (extending `next_index` if `leaf_index >= next_index`).
+/// Used both for sparse on-chain leaf indexing and for nullifying spent leaves with `EMPTY_LEAF_HASH`.
+pub fn MerkleTree.set_leaf(mut t: MerkleTree, leaf_index: u32, leaf_hash: [u8; 32]) -> [u8; 32] fails { CompressedError } {
+    let max_leaves: u64 = 1u64 << t.height.to_u64()
+    if leaf_index.to_u64() >= max_leaves {
+        fail CompressedError.InvalidParams { msg: "leaf_index exceeds tree capacity" }
+    }
+    let new_root = merkle_write_path(mut t, leaf_index, leaf_hash)?
+    if leaf_index.to_u64() >= t.next_index {
+        t.next_index = leaf_index.to_u64() + 1
+    }
+    new_root
+}
+
+/// Updates an existing leaf (`leaf_index < next_index`) to `new_hash` (e.g. `[0u8; 32]` on spend).
+pub fn MerkleTree.update_leaf(mut t: MerkleTree, leaf_index: u32, new_hash: [u8; 32]) -> [u8; 32] fails { CompressedError } {
+    if leaf_index.to_u64() >= t.next_index {
+        fail CompressedError.NotFound
+    }
+    merkle_write_path(mut t, leaf_index, new_hash)?
+}
+
+/// Generates the sibling inclusion proof (`height` hashes, bottom-up) for `leaf_index`.
+pub fn MerkleTree.proof_for(t: MerkleTree, leaf_index: u32) -> Vec<[u8; 32]> fails { CompressedError } {
+    if leaf_index.to_u64() >= t.next_index {
+        fail CompressedError.NotFound
+    }
+    let proof = Vec.with_capacity<[u8; 32]>(t.height.to_u64())
+    let idx = leaf_index
+    for level_u64 in 0..t.height.to_u64() {
+        let level = level_u64.to_u32()
+        let sib_idx: u32 = idx ^ 1u32
+        let sib = t.nodes.lookup(merkle_node_key(level, sib_idx)) ?? t.zero_hashes[level_u64]
+        proof.push(sib)
+        idx = idx >> 1u32
+    }
+    proof
+}
+
+/// Climbs from `leaf_hash` at `leaf_index` up through `way` using `combine`, returning the computed root.
+/// Exact match to `climb` in `state/src/zk/trees.rs`.
+pub fn climb_with(
+    leaf_hash: [u8; 32],
+    leaf_index: u32,
+    way: [[u8; 32]],
+    combine: fn([u8; 32], [u8; 32]) -> Option<[u8; 32]>,
+) -> Option<[u8; 32]> {
+    if way.len() == 0 || way.len() > MAX_MERKLE_HEIGHT.to_u64() { return .None }
+    let node = leaf_hash
+    for level in 0..way.len() {
+        let beside = way[level]
+        let bit = (leaf_index.to_u64() >> level) & 1
+        let next = if bit == 0 { combine(node, beside) } else { combine(beside, node) }
+        let .Some(h) = next else { return .None }
+        node = h
+    }
+    .Some(node)
+}
+
+/// Production `climb` using `hash.poseidon_hash`, matching `state/src/zk/trees.rs`.
+pub fn climb(leaf_hash: [u8; 32], leaf_index: u32, way: [[u8; 32]]) -> Option<[u8; 32]> {
+    climb_with(leaf_hash, leaf_index, way, poseidon_combine)
+}
+
+/// Verifies a Merkle inclusion proof against `t.root()` using `t`'s configured combiner.
+pub fn MerkleTree.verify_proof(
+    t: MerkleTree,
+    leaf_hash: [u8; 32],
+    leaf_index: u32,
+    proof: [[u8; 32]],
+) -> bool {
+    if proof.len() != t.height.to_u64() { return false }
+    if leaf_index.to_u64() >= (1u64 << t.height.to_u64()) { return false }
+    let .Some(computed) = climb_with(leaf_hash, leaf_index, proof, t.combine) else { return false }
+    std.bytes.eq(computed, t.root_hash)
+}
+
+/// Standalone inclusion proof verifier with custom combiner.
+pub fn verify_merkle_proof_with(
+    leaf_hash: [u8; 32],
+    leaf_index: u32,
+    proof: [[u8; 32]],
+    expected_root: [u8; 32],
+    combine: fn([u8; 32], [u8; 32]) -> Option<[u8; 32]>,
+) -> bool {
+    if proof.len() == 0 || proof.len() > MAX_MERKLE_HEIGHT.to_u64() { return false }
+    let .Some(computed) = climb_with(leaf_hash, leaf_index, proof, combine) else { return false }
+    std.bytes.eq(computed, expected_root)
+}
+
+/// Standalone production inclusion proof verifier using `hash.poseidon_hash`.
+pub fn verify_merkle_proof(
+    leaf_hash: [u8; 32],
+    leaf_index: u32,
+    proof: [[u8; 32]],
+    expected_root: [u8; 32],
+) -> bool {
+    verify_merkle_proof_with(leaf_hash, leaf_index, proof, expected_root, poseidon_combine)
+}

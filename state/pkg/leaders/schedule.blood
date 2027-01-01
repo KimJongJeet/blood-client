@@ -1,0 +1,510 @@
+/// Deterministic Agave leader schedule engine (node-keyed pre-SIMD-0180 and vote-keyed SIMD-0180),
+/// `EpochSchedule` slot/epoch math, vote/stake aggregation, and RPC `LeaderScheduleCache` queries.
+namespace leaders
+
+/// Standard mainnet-beta slots per normal epoch (108,000 leader turns).
+pub const DEFAULT_SLOTS_PER_EPOCH: u64 = 432_000
+
+/// Minimum slots per warmup epoch on Solana.
+pub const MINIMUM_SLOTS_PER_EPOCH: u64 = 32
+
+/// Maximum limit permitted by Solana `getSlotLeaders` RPC.
+pub const MAX_SLOT_LEADERS_LIMIT: u64 = 5_000
+
+priv const EPOCH_SCHEDULE_SYSVAR_LEN: u64 = 33
+priv const VOTE_ACCOUNT_MIN_LEN: u64 = 36
+priv const VOTE_MAX_VERSION_TAG: u32 = 4
+
+/// Lexicographical unsigned byte comparison on 32-byte Solana pubkeys.
+priv fn cmp_key_asc(a: codec.Key, b: codec.Key) -> Ordering {
+    for i in 0u64..32 {
+        if a.bytes[i] < b.bytes[i] { return .Less }
+        if a.bytes[i] > b.bytes[i] { return .Greater }
+    }
+    .Equal
+}
+
+/// Exact Agave `solana-leader-schedule::sort_stakes`:
+/// sorts `(pubkey, stake)` descending by `stake`, tie-breaking descending by `pubkey`,
+/// and deduplicates identical `(pubkey, stake)` entries.
+pub fn sort_stakes(mut stakes: Vec<(codec.Key, u64)>) {
+    stakes.sort_by({ l, r =>
+        if r.1 == l.1 {
+            cmp_key_asc(r.0, l.0)
+        } else if r.1 > l.1 {
+            .Greater
+        } else {
+            .Less
+        }
+    })
+    let write_idx: u64 = 0
+    for i in 0u64..stakes.len() {
+        let cur = stakes[i]
+        if write_idx == 0 || stakes[write_idx - 1].1 != cur.1 || stakes[write_idx - 1].0 != cur.0 {
+            stakes[write_idx] = cur
+            write_idx += 1
+        }
+    }
+    stakes.truncate(write_idx)
+}
+
+/// Exact Agave SIMD-0180 vote-keyed stake sort (`leader-schedule/src/lib.rs::sort_stakes`):
+/// sorts `(vote_pubkey, node_pubkey, stake)` descending by `stake`, tie-breaking descending by
+/// `vote_pubkey`, and deduplicates identical `(vote_pubkey, stake)` entries.
+pub fn sort_vote_stakes(mut stakes: Vec<(codec.Key, codec.Key, u64)>) {
+    stakes.sort_by({ l, r =>
+        if r.2 == l.2 {
+            cmp_key_asc(r.0, l.0)
+        } else if r.2 > l.2 {
+            .Greater
+        } else {
+            .Less
+        }
+    })
+    let write_idx: u64 = 0
+    for i in 0u64..stakes.len() {
+        let cur = stakes[i]
+        if write_idx == 0 || stakes[write_idx - 1].2 != cur.2 || stakes[write_idx - 1].0 != cur.0 {
+            stakes[write_idx] = cur
+            write_idx += 1
+        }
+    }
+    stakes.truncate(write_idx)
+}
+
+/// Returns Solana mainnet-beta's default `bank.EpochSchedule` (`432_000` slots, no warmup).
+pub fn default_epoch_schedule() -> bank.EpochSchedule {
+    bank.EpochSchedule {
+        slots_per_epoch: DEFAULT_SLOTS_PER_EPOCH,
+        leader_schedule_slot_offset: DEFAULT_SLOTS_PER_EPOCH,
+        warmup: false,
+        first_normal_epoch: 0,
+        first_normal_slot: 0,
+    }
+}
+
+/// Parses `SysvarEpochSchedule` (33-byte bincode struct).
+pub fn parse_epoch_schedule_sysvar(data: [u8]) -> Option<bank.EpochSchedule> {
+    if data.len() < EPOCH_SCHEDULE_SYSVAR_LEN {
+        return .None
+    }
+    let slots_per_epoch = std.bytes.load_u64_le(data, 0)
+    let leader_schedule_slot_offset = std.bytes.load_u64_le(data, 8)
+    let warmup_byte = data[16]
+    if warmup_byte > 1 || slots_per_epoch < NUM_CONSECUTIVE_LEADER_SLOTS {
+        return .None
+    }
+    let first_normal_epoch = std.bytes.load_u64_le(data, 17)
+    let first_normal_slot = std.bytes.load_u64_le(data, 25)
+    .Some(bank.EpochSchedule {
+        slots_per_epoch,
+        leader_schedule_slot_offset,
+        warmup: warmup_byte == 1,
+        first_normal_epoch,
+        first_normal_slot,
+    })
+}
+
+/// Returns the epoch containing `slot`.
+pub fn epoch_for_slot(es: bank.EpochSchedule, slot: u64) -> u64 {
+    let spe = std.num.max(es.slots_per_epoch, NUM_CONSECUTIVE_LEADER_SLOTS)
+    if slot < es.first_normal_slot {
+        // `(slot + 32) / 32 == (slot / 32) + 1`, avoiding u64 overflow near u64.MAX.
+        let scaled = (slot / MINIMUM_SLOTS_PER_EPOCH) + 1
+        let lz = scaled.leading_zeros()
+        let ep = 63u64.saturating_sub(lz)
+        std.num.min(ep, es.first_normal_epoch)
+    } else {
+        es.first_normal_epoch.saturating_add((slot - es.first_normal_slot) / spe)
+    }
+}
+
+/// Returns the first slot of `epoch`.
+pub fn first_slot_in_epoch(es: bank.EpochSchedule, epoch: u64) -> u64 {
+    if epoch <= es.first_normal_epoch {
+        let shift = std.num.min(epoch, 62u64)
+        ((1u64 << shift) - 1).saturating_mul(MINIMUM_SLOTS_PER_EPOCH)
+    } else {
+        es.first_normal_slot.saturating_add(
+            (epoch - es.first_normal_epoch).saturating_mul(es.slots_per_epoch)
+        )
+    }
+}
+
+/// Returns the number of slots in `epoch`.
+pub fn slots_in_epoch(es: bank.EpochSchedule, epoch: u64) -> u64 {
+    if epoch < es.first_normal_epoch {
+        MINIMUM_SLOTS_PER_EPOCH.saturating_mul(1u64 << std.num.min(epoch, 58u64))
+    } else {
+        std.num.max(es.slots_per_epoch, NUM_CONSECUTIVE_LEADER_SLOTS)
+    }
+}
+
+/// Returns the zero-based offset of `slot` within its epoch.
+pub fn slot_index_in_epoch(es: bank.EpochSchedule, slot: u64) -> u64 {
+    let ep = epoch_for_slot(es, slot)
+    slot.saturating_sub(first_slot_in_epoch(es, ep))
+}
+
+/// Returns the leader-schedule epoch whose stakes are frozen at `slot`.
+pub fn leader_schedule_epoch(es: bank.EpochSchedule, slot: u64) -> u64 {
+    if slot < es.first_normal_slot {
+        epoch_for_slot(es, slot).saturating_add(1)
+    } else {
+        let spe = std.num.max(es.slots_per_epoch, NUM_CONSECUTIVE_LEADER_SLOTS)
+        es.first_normal_epoch.saturating_add(
+            (slot - es.first_normal_slot).saturating_add(es.leader_schedule_slot_offset) / spe
+        )
+    }
+}
+
+/// Full computed Solana leader schedule for a single epoch (one `(leader_pubkey, active_stake)` per 4-slot turn).
+@derive(Eq)
+pub struct EpochSchedule {
+    pub epoch: u64
+    pub first_slot: u64
+    pub slots_per_epoch: u64
+    pub turns: Vec<(codec.Key, u64)>
+    pub total_stake: u64
+    pub active_validators: u64
+}
+
+/// Returns `(leader_pubkey, active_stake_lamports)` for `slot`, if `slot` falls within this epoch.
+pub fn EpochSchedule.leader_for_slot(s: EpochSchedule, slot: u64) -> Option<(codec.Key, u64)> {
+    if slot < s.first_slot {
+        return .None
+    }
+    let offset = slot - s.first_slot
+    if offset >= s.slots_per_epoch {
+        return .None
+    }
+    let idx = offset / NUM_CONSECUTIVE_LEADER_SLOTS
+    if idx >= s.turns.len() {
+        return .None
+    }
+    .Some(s.turns[idx])
+}
+
+/// Returns `(leader_pubkey, active_stake_lamports)` for `turn` (`turn = slot / 4`).
+pub fn EpochSchedule.leader_for_turn(s: EpochSchedule, turn: u64) -> Option<(codec.Key, u64)> {
+    if turn > std.u64.MAX / NUM_CONSECUTIVE_LEADER_SLOTS {
+        return .None
+    }
+    s.leader_for_slot(turn * NUM_CONSECUTIVE_LEADER_SLOTS)
+}
+
+/// Reconstructs an `EpochSchedule` from cached `(leader_pubkey, stake)` turn entries.
+pub fn EpochSchedule.from_cached_turns(
+    epoch: u64,
+    first_slot: u64,
+    slots_per_epoch: u64,
+    move turns: Vec<(codec.Key, u64)>,
+) -> EpochSchedule {
+    let by_validator: Map<codec.Key, u64> = Map.new()
+    for t in turns {
+        let idx = by_validator.ensure(t.0, 0u64)
+        by_validator.with_value_mut(idx, { cur =>
+            if t.1 > cur {
+                cur = t.1
+            }
+        })
+    }
+    let total_stake: u64 = 0
+    for stake in by_validator.values_view() {
+        total_stake = total_stake.saturating_add(stake)
+    }
+    let active_validators = by_validator.len()
+    EpochSchedule {
+        epoch,
+        first_slot,
+        slots_per_epoch,
+        turns: move turns,
+        total_stake,
+        active_validators,
+    }
+}
+
+/// Converts an `EpochSchedule` into a compact `LeaderScheduleCache` (one `codec.Key` per 4-slot turn).
+pub fn EpochSchedule.to_cache(s: EpochSchedule) -> LeaderScheduleCache {
+    let leaders: Vec<codec.Key> = Vec.with_capacity(s.turns.len())
+    for t in s.turns {
+        leaders.push(t.0)
+    }
+    LeaderScheduleCache {
+        epoch: s.epoch,
+        first_slot: s.first_slot,
+        leaders: move leaders,
+    }
+}
+
+/// Computes the deterministic Agave pre-SIMD-0180 identity-keyed ChaCha20 leader schedule.
+/// Stakes are filtered (`stake > 0`, non-zero key), sorted `(stake DESC, pubkey DESC)`, deduped,
+/// and sampled with `ChaChaRng::from_epoch(epoch)` + `WeightedU64Index`.
+pub fn compute_node_leader_schedule(
+    epoch: u64,
+    slots_per_epoch: u64,
+    first_slot: u64,
+    node_stakes: [(codec.Key, u64)],
+) -> EpochSchedule fails { LeadersError } {
+    if slots_per_epoch < NUM_CONSECUTIVE_LEADER_SLOTS {
+        fail .InvalidStakeData { msg: "slots_per_epoch must be >= 4" }
+    }
+    let zero_key = codec.Key.zero()
+    let filtered: Vec<(codec.Key, u64)> = Vec.with_capacity(node_stakes.len())
+    for entry in node_stakes {
+        if entry.1 > 0 && entry.0 != zero_key {
+            filtered.push(entry)
+        }
+    }
+    if filtered.is_empty() {
+        fail .NoStakesForEpoch { epoch }
+    }
+
+    sort_stakes(mut filtered)
+
+    let total_stake: u64 = 0
+    let weights: Vec<u64> = Vec.with_capacity(filtered.len())
+    for entry in filtered {
+        total_stake = total_stake.saturating_add(entry.1)
+        weights.push(entry.1)
+    }
+    let active_validators = filtered.len()
+    let weighted = WeightedU64Index.new(weights)?
+    let rng = ChaChaRng.from_epoch(epoch)
+
+    let num_turns = slots_per_epoch / NUM_CONSECUTIVE_LEADER_SLOTS
+    let turns: Vec<(codec.Key, u64)> = Vec.with_capacity(num_turns)
+    for _ in 0u64..num_turns {
+        let idx = weighted.sample(mut rng)
+        turns.push(filtered[idx])
+    }
+
+    EpochSchedule {
+        epoch,
+        first_slot,
+        slots_per_epoch,
+        turns: move turns,
+        total_stake,
+        active_validators,
+    }
+}
+
+/// Computes the deterministic Agave SIMD-0180 vote-account-address keyed ChaCha20 leader schedule.
+/// Stakes `(vote_pubkey, node_pubkey, stake)` are filtered (`stake > 0`, non-zero vote & node keys),
+/// sorted `(stake DESC, vote_pubkey DESC)`, deduped by `(vote_pubkey, stake)`, sampled with
+/// `ChaChaRng::from_epoch(epoch)` + `WeightedU64Index`, and mapped to `(node_pubkey, stake)`.
+pub fn compute_vote_keyed_leader_schedule(
+    epoch: u64,
+    slots_per_epoch: u64,
+    first_slot: u64,
+    vote_stakes: [(codec.Key, codec.Key, u64)],
+) -> EpochSchedule fails { LeadersError } {
+    if slots_per_epoch < NUM_CONSECUTIVE_LEADER_SLOTS {
+        fail .InvalidStakeData { msg: "slots_per_epoch must be >= 4" }
+    }
+    let zero_key = codec.Key.zero()
+    let filtered: Vec<(codec.Key, codec.Key, u64)> = Vec.with_capacity(vote_stakes.len())
+    for entry in vote_stakes {
+        if entry.2 > 0 && entry.0 != zero_key && entry.1 != zero_key {
+            filtered.push(entry)
+        }
+    }
+    if filtered.is_empty() {
+        fail .NoStakesForEpoch { epoch }
+    }
+
+    sort_vote_stakes(mut filtered)
+
+    let total_stake: u64 = 0
+    let unique_nodes: Set<codec.Key> = Set.new()
+    let weights: Vec<u64> = Vec.with_capacity(filtered.len())
+    for entry in filtered {
+        total_stake = total_stake.saturating_add(entry.2)
+        let _ = unique_nodes.insert(entry.1)
+        weights.push(entry.2)
+    }
+    let active_validators = unique_nodes.len()
+    let weighted = WeightedU64Index.new(weights)?
+    let rng = ChaChaRng.from_epoch(epoch)
+
+    let num_turns = slots_per_epoch / NUM_CONSECUTIVE_LEADER_SLOTS
+    let turns: Vec<(codec.Key, u64)> = Vec.with_capacity(num_turns)
+    for _ in 0u64..num_turns {
+        let idx = weighted.sample(mut rng)
+        let chosen = filtered[idx]
+        turns.push((chosen.1, chosen.2))
+    }
+
+    EpochSchedule {
+        epoch,
+        first_slot,
+        slots_per_epoch,
+        turns: move turns,
+        total_stake,
+        active_validators,
+    }
+}
+
+/// Computes the deterministic Solana leader schedule for `epoch`, automatically selecting
+/// SIMD-0180 vote-keyed scheduling for `epoch >= SIMD_0180_ACTIVATION_EPOCH` (841) and
+/// identity-keyed (node-pubkey aggregated) scheduling for `epoch < SIMD_0180_ACTIVATION_EPOCH`.
+///
+/// Returns one validator identity `codec.Key` per 4-slot leader turn (`slots_per_epoch / 4` entries),
+/// or an empty `Vec` if `slots_per_epoch < 4` or no valid positive stakes exist.
+pub fn compute_epoch_leader_schedule_checked(
+    epoch: u64,
+    slots_per_epoch: u64,
+    first_slot: u64,
+    stakes: [bank.EpochVoteStake],
+) -> EpochSchedule fails { LeadersError } {
+    if epoch >= SIMD_0180_ACTIVATION_EPOCH {
+        let vote_entries: Vec<(codec.Key, codec.Key, u64)> = Vec.with_capacity(stakes.len())
+        for s in stakes {
+            vote_entries.push((s.vote_pubkey, s.node_pubkey, s.stake))
+        }
+        compute_vote_keyed_leader_schedule(epoch, slots_per_epoch, first_slot, vote_entries)?
+    } else {
+        let zero_key = codec.Key.zero()
+        let dedup_votes: Vec<(codec.Key, codec.Key, u64)> = Vec.with_capacity(stakes.len())
+        for s in stakes {
+            if s.stake > 0 && s.vote_pubkey != zero_key && s.node_pubkey != zero_key {
+                dedup_votes.push((s.vote_pubkey, s.node_pubkey, s.stake))
+            }
+        }
+        // Deduplicate identical `(vote_pubkey, stake)` entries before aggregating by node_pubkey
+        // so duplicate vote records cannot double-count stake pre-SIMD-0180.
+        sort_vote_stakes(mut dedup_votes)
+
+        let by_node: Map<codec.Key, u64> = Map.with_capacity(dedup_votes.len())
+        for entry in dedup_votes {
+            let node_pk = entry.1
+            let stake = entry.2
+            let overflowed = false
+            let idx = by_node.ensure(node_pk, 0u64)
+            by_node.with_value_mut(idx, { cur =>
+                if cur > std.u64.MAX - stake {
+                    overflowed = true
+                } else {
+                    cur = cur + stake
+                }
+            })
+            if overflowed {
+                fail .InvalidStakeData { msg: "node stake sum overflow" }
+            }
+        }
+        let node_entries: Vec<(codec.Key, u64)> = Vec.with_capacity(by_node.len())
+        by_node.for_each({ k, v =>
+            if v > 0 {
+                node_entries.push((k, v))
+            }
+        })
+        compute_node_leader_schedule(epoch, slots_per_epoch, first_slot, node_entries)?
+    }
+}
+
+/// Parses validator identity `node_pubkey` from any `VoteStateVersions` bincode account
+/// (`V0_23_5`, `V1_14_11`, `V3`, `V4`; tags 0..=4 all carry `node_pubkey` at `[4..36]`).
+pub fn parse_vote_node_pubkey(data: [u8]) -> Option<codec.Key> {
+    if data.len() < VOTE_ACCOUNT_MIN_LEN {
+        return .None
+    }
+    let tag = std.bytes.load_u32_le(data, 0)
+    if tag > VOTE_MAX_VERSION_TAG {
+        return .None
+    }
+    let node_pubkey = load_key32(data, 4)
+    if node_pubkey == codec.Key.zero() {
+        return .None
+    }
+    .Some(node_pubkey)
+}
+
+/// Sums effective delegated stake per `voter_pubkey`, joins each `voter_pubkey` to its validator
+/// identity `node_pubkey` via Vote accounts, and returns sorted SIMD-0180 `(vote, node, stake)` entries.
+pub fn aggregate_vote_stakes(
+    epoch: u64,
+    stakes: [(codec.Key, codec.StoredAccount)],
+    votes: [(codec.Key, codec.StoredAccount)],
+    vote_program_id: codec.Key,
+    stake_program_id: codec.Key,
+    history: [StakeHistoryEntry],
+) -> Vec<(codec.Key, codec.Key, u64)> {
+    let vote_to_node: Map<codec.Key, codec.Key> = Map.with_capacity(votes.len())
+    for entry in votes {
+        let vote_pk = entry.0
+        if entry.1.lamports == 0 || entry.1.owner != vote_program_id {
+            continue
+        }
+        if parse_vote_node_pubkey(entry.1.data) is .Some(node_pk) {
+            vote_to_node.insert(vote_pk, node_pk)
+        }
+    }
+
+    let history_map = build_history_map(history)
+    let by_voter: Map<codec.Key, u64> = Map.with_capacity(vote_to_node.len())
+    for entry in stakes {
+        if entry.1.lamports == 0 || entry.1.owner != stake_program_id {
+            continue
+        }
+        let .Some(deleg) = parse_stake_delegation(entry.1.data) else {
+            continue
+        }
+        if !vote_to_node.contains(deleg.voter_pubkey) {
+            continue
+        }
+        let eff = stake_activating_and_deactivating_map(
+            deleg,
+            epoch,
+            history_map,
+            .Some(NEW_WARMUP_COOLDOWN_RATE_EPOCH),
+        ).effective
+        if eff > 0 {
+            let idx = by_voter.ensure(deleg.voter_pubkey, 0u64)
+            by_voter.with_value_mut(idx, { cur => cur = cur.saturating_add(eff) })
+        }
+    }
+
+    let out: Vec<(codec.Key, codec.Key, u64)> = Vec.with_capacity(by_voter.len())
+    by_voter.for_each({ vote_pk, stake =>
+        if stake > 0 {
+            if vote_to_node.lookup(vote_pk) is .Some(node_pk) {
+                out.push((vote_pk, node_pk, stake))
+            }
+        }
+    })
+    sort_vote_stakes(mut out)
+    out
+}
+
+/// Sums effective delegated stake per validator identity `node_pubkey` and returns sorted
+/// `(node_pubkey, effective_stake)` pairs matching Agave `sort_stakes`.
+pub fn aggregate_node_stakes(
+    epoch: u64,
+    stakes: [(codec.Key, codec.StoredAccount)],
+    votes: [(codec.Key, codec.StoredAccount)],
+    vote_program_id: codec.Key,
+    stake_program_id: codec.Key,
+    history: [StakeHistoryEntry],
+) -> Vec<(codec.Key, u64)> {
+    let vote_stakes = aggregate_vote_stakes(
+        epoch,
+        stakes,
+        votes,
+        vote_program_id,
+        stake_program_id,
+        history,
+    )
+    let by_node: Map<codec.Key, u64> = Map.with_capacity(vote_stakes.len())
+    for entry in vote_stakes {
+        let idx = by_node.ensure(entry.1, 0u64)
+        by_node.with_value_mut(idx, { cur => cur = cur.saturating_add(entry.2) })
+    }
+    let out: Vec<(codec.Key, u64)> = Vec.with_capacity(by_node.len())
+    by_node.for_each({ node_pk, stake =>
+        if stake > 0 {
+            out.push((node_pk, stake))
+        }
+    })
+    sort_stakes(mut out)
+    out
+}

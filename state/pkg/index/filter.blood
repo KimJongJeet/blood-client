@@ -1,0 +1,471 @@
+// Filter validation, evaluation, index routing, and V2 pagination cursor binding
+// for `getProgramAccounts` and `getProgramAccountsV2`.
+// Reference: state/src/programs.rs, state/src/rpc/programs.rs, state-blood/docs/rpc.md.
+namespace index
+
+/// Default page size for `getProgramAccountsV2` when `limit` is omitted.
+pub const V2_DEFAULT_LIMIT: u64 = 1_000
+/// Maximum page size for `getProgramAccountsV2`.
+pub const V2_MAX_LIMIT: u64 = 10_000
+/// Byte length of an encoded V2 pagination cursor: `slot(8) + last_key(32) + filter_hash(32)`.
+pub const PAGINATION_CURSOR_BYTES: u64 = 72
+
+/// Which secondary index answered a `program_accounts` / `program_accounts_v2` query.
+@derive(Copy, Eq)
+pub enum QueryIndexUsed {
+    MintHolders
+    OwnerTokens
+    DelegateTokens
+    FieldIndex
+    ProgramAccounts
+    EmptyShortCircuit
+}
+
+/// Filter-bound V2 pagination cursor ensuring a cursor cannot be reused across different filters.
+@derive(Eq)
+pub struct PaginationCursor {
+    pub slot: u64
+    pub last_key: codec.Key
+    pub filter_hash: [u8; 32]
+}
+
+/// Input parameters for `IndexStore.program_accounts_v2`.
+pub struct ProgramV2Query {
+    pub program: codec.Key
+    pub filters: Vec<AccountFilter>
+    pub limit: Option<u64>
+    pub cursor: Option<str>
+    pub changed_since_slot: Option<u64>
+}
+
+/// Output page from `IndexStore.program_accounts_v2`.
+pub struct ProgramV2Page {
+    pub accounts: Vec<(codec.Key, codec.StoredAccount)>
+    pub next_cursor: Option<str>
+    pub slot: u64
+    pub page_before_slot: Option<u64>
+    pub index_used: QueryIndexUsed
+}
+
+/// Fast per-account metadata stored alongside `program_accounts` to pre-filter before full reads.
+@derive(Copy, Eq)
+pub struct AccountFastMeta {
+    pub slot: u64
+    pub data_len: u32
+    pub first8: [u8; 8]
+    pub first8_len: u8
+}
+
+pub fn make_fast_meta(slot: u64, data: [u8]) -> AccountFastMeta {
+    let first8: [u8; 8] = [0u8; 8]
+    let n = if data.len() < 8 { data.len() } else { 8 }
+    for i in 0..n {
+        first8[i] = data[i]
+    }
+    let dl = if data.len() > 0xffff_ffffu64 { 0xffff_ffffu32 } else { data.len().to_u32() }
+    AccountFastMeta {
+        slot,
+        data_len: dl,
+        first8,
+        first8_len: n.to_u8(),
+    }
+}
+
+/// Checks if `meta` might satisfy `(filters, changed_since_slot)` before fetching full account bytes.
+pub fn fast_meta_may_match(
+    meta: AccountFastMeta,
+    filters: [AccountFilter],
+    changed_since_slot: Option<u64>,
+) -> bool {
+    if changed_since_slot is .Some(since) {
+        if meta.slot < since {
+            return false
+        }
+    }
+    let dlen = meta.data_len.to_u64()
+    for f in filters {
+        match f {
+            AccountFilter.DataSize { size } => {
+                if dlen != size {
+                    return false
+                }
+            },
+            AccountFilter.Memcmp { offset, bytes } => {
+                if offset > dlen || dlen - offset < bytes.len() {
+                    return false
+                }
+                let end = offset + bytes.len()
+                if end <= meta.first8_len.to_u64() {
+                    for i in 0..bytes.len() {
+                        if meta.first8[offset + i] != bytes[i] {
+                            return false
+                        }
+                    }
+                }
+            },
+            AccountFilter.TokenAccountState { state: _ } => {
+                if dlen < codec.SPL_TOKEN_ACCOUNT_SPACE || dlen == 355 {
+                    return false
+                }
+            },
+        }
+    }
+    true
+}
+
+/// Validates a `getProgramAccounts` / `getProgramAccountsV2` program ID and filter list.
+/// Enforces:
+/// - `SYSTEM_PROGRAM_ID` disabled
+/// - `SPL_TOKEN_PROGRAM_ID` / `TOKEN_2022_PROGRAM_ID` refuse empty filters (`UnfilteredTokenProgram`)
+/// - At most `MAX_PROGRAM_FILTERS` (8) filters
+/// - Each `Memcmp` byte slice at most `MAX_MEMCMP_BYTES` (128) bytes
+/// - Each `TokenAccountState` is 0 (uninitialized), 1 (initialized), or 2 (frozen)
+pub fn validate_program_query(program: codec.Key, filters: [AccountFilter]) fails { IndexError } {
+    if program == codec.SYSTEM_PROGRAM_ID {
+        fail IndexError.InvalidFilter { msg: "getProgramAccounts on SystemProgram is disabled for safety" }
+    }
+    if (program == codec.SPL_TOKEN_PROGRAM_ID || program == codec.TOKEN_2022_PROGRAM_ID) && filters.len() == 0 {
+        fail IndexError.UnfilteredTokenProgram
+    }
+    if filters.len() > MAX_PROGRAM_FILTERS {
+        fail IndexError.InvalidFilter { msg: "at most 8 filters supported" }
+    }
+    for f in filters {
+        match f {
+            AccountFilter.DataSize { size: _ } => {},
+            AccountFilter.Memcmp { offset: _, bytes } => {
+                if bytes.len() > MAX_MEMCMP_BYTES {
+                    fail IndexError.InvalidFilter { msg: "memcmp.bytes max length is 128" }
+                }
+            },
+            AccountFilter.TokenAccountState { state } => {
+                if state > 2u8 {
+                    fail IndexError.InvalidFilter { msg: "tokenAccountState must be 0, 1, or 2" }
+                }
+            },
+        }
+    }
+}
+
+/// Returns true if `(owner, data)` has a valid SPL Token or Token-2022 token account layout.
+pub fn is_token_account_layout(owner: codec.Key, data: [u8]) -> bool {
+    if owner == codec.SPL_TOKEN_PROGRAM_ID {
+        data.len() == codec.SPL_TOKEN_ACCOUNT_SPACE
+    } else if owner == codec.TOKEN_2022_PROGRAM_ID {
+        data.len() == codec.SPL_TOKEN_ACCOUNT_SPACE
+            || (data.len() > codec.SPL_TOKEN_ACCOUNT_SPACE && data.len() != 355 && data[165] == 2u8)
+    } else {
+        false
+    }
+}
+
+/// Evaluates all filters against the FULL account data (never a dataSlice).
+pub fn matches_filters(
+    account: codec.StoredAccount,
+    changed_slot: u64,
+    program: codec.Key,
+    filters: [AccountFilter],
+    changed_since_slot: Option<u64>,
+) -> bool {
+    if account.lamports == 0 || account.owner != program {
+        return false
+    }
+    if changed_since_slot is .Some(since) {
+        if changed_slot < since {
+            return false
+        }
+    }
+    let data = account.data.view_of()
+    let dlen = data.len()
+    for f in filters {
+        match f {
+            AccountFilter.DataSize { size } => {
+                if dlen != size {
+                    return false
+                }
+            },
+            AccountFilter.Memcmp { offset, bytes } => {
+                let blen = bytes.len()
+                if offset > dlen || dlen - offset < blen {
+                    return false
+                }
+                for i in 0..blen {
+                    if data[offset + i] != bytes[i] {
+                        return false
+                    }
+                }
+            },
+            AccountFilter.TokenAccountState { state } => {
+                if !is_token_account_layout(account.owner, data) {
+                    return false
+                }
+                if data[108] != state {
+                    return false
+                }
+            },
+        }
+    }
+    true
+}
+
+/// Returns true if two filters directly contradict each other (distinct `DataSize`,
+/// distinct `TokenAccountState`, `Memcmp` extending past `DataSize`, `TokenAccountState`
+/// paired with impossible `DataSize`, or overlapping `Memcmp` ranges with differing bytes).
+pub fn filters_contradict(filters: [AccountFilter]) -> bool {
+    let seen_size: Option<u64> = .None
+    let seen_state: Option<u8> = .None
+    for f in filters {
+        match f {
+            AccountFilter.DataSize { size } => {
+                if seen_size is .Some(prev) {
+                    if prev != size {
+                        return true
+                    }
+                } else {
+                    seen_size = .Some(size)
+                }
+            },
+            AccountFilter.TokenAccountState { state } => {
+                if seen_state is .Some(prev) {
+                    if prev != state {
+                        return true
+                    }
+                } else {
+                    seen_state = .Some(state)
+                }
+            },
+            AccountFilter.Memcmp { offset: _, bytes: _ } => {},
+        }
+    }
+
+    if seen_size is .Some(sz) {
+        if seen_state.is_some() && (sz < codec.SPL_TOKEN_ACCOUNT_SPACE || sz == 355) {
+            return true
+        }
+        for f in filters {
+            if f is AccountFilter.Memcmp { offset, bytes } {
+                if offset > sz || sz - offset < bytes.len() {
+                    return true
+                }
+            }
+        }
+    }
+
+    // Check pairwise overlapping Memcmp filters for byte-level contradictions (overflow-safe).
+    let n = filters.len()
+    for i in 0..n {
+        if filters[i] is AccountFilter.Memcmp { offset: off_a, bytes: bytes_a } {
+            let len_a = bytes_a.len()
+            if len_a == 0 {
+                continue
+            }
+            // Any Memcmp whose offset + len overflows u64 cannot match any real account.
+            if off_a > std.u64.MAX - len_a {
+                return true
+            }
+            let end_a = off_a + len_a
+            for j in (i + 1)..n {
+                if filters[j] is AccountFilter.Memcmp { offset: off_b, bytes: bytes_b } {
+                    let len_b = bytes_b.len()
+                    if len_b == 0 {
+                        continue
+                    }
+                    if off_b > std.u64.MAX - len_b {
+                        return true
+                    }
+                    let end_b = off_b + len_b
+                    let ov_start = if off_a > off_b { off_a } else { off_b }
+                    let ov_end = if end_a < end_b { end_a } else { end_b }
+                    if ov_start < ov_end {
+                        let k = ov_start
+                        while k < ov_end {
+                            if bytes_a[k - off_a] != bytes_b[k - off_b] {
+                                return true
+                            }
+                            k += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if a filter explicitly requires `TokenAccountState { state: 0 }` (uninitialized),
+/// in which case token secondary indexes (which only store initialized/frozen accounts) cannot be used.
+pub fn filters_require_uninitialized_token(filters: [AccountFilter]) -> bool {
+    for f in filters {
+        match f {
+            AccountFilter.TokenAccountState { state } => {
+                if state == 0u8 {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Returns true if `program` is SPL Token or Token-2022 and no `DataSize` filter requires `< 165` bytes.
+pub fn query_can_use_token_indexes(program: codec.Key, filters: [AccountFilter]) -> bool {
+    if program != codec.SPL_TOKEN_PROGRAM_ID && program != codec.TOKEN_2022_PROGRAM_ID {
+        return false
+    }
+    if filters_require_uninitialized_token(filters) {
+        return false
+    }
+    for f in filters {
+        match f {
+            AccountFilter.DataSize { size } => {
+                if size < codec.SPL_TOKEN_ACCOUNT_SPACE {
+                    return false
+                }
+            },
+            _ => {},
+        }
+    }
+    true
+}
+
+/// Extracts a 32-byte address constrained at byte offset `target_at` by any `Memcmp` filter.
+/// Returns `(.None, true)` if two `Memcmp` filters specify conflicting addresses at `target_at`.
+pub fn extract_memcmp_address(filters: [AccountFilter], target_at: u64) -> (Option<codec.Key>, bool) {
+    let found: Option<codec.Key> = .None
+    for f in filters {
+        match f {
+            AccountFilter.Memcmp { offset, bytes } => {
+                if offset <= target_at {
+                    let rel = target_at - offset
+                    if address_in(bytes.view_of(), rel) is .Some(addr) {
+                        if found is .Some(prev) {
+                            if prev != addr {
+                                return (.None, true)
+                            }
+                        } else {
+                            found = .Some(addr)
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    (found, false)
+}
+
+/// Extracts a token delegate address when filters assert COption tag `1u32` at byte 72 and a
+/// 32-byte non-zero delegate address at byte 76 (either as one 36+ byte memcmp or two memcmps).
+pub fn extract_token_delegate_filter(filters: [AccountFilter]) -> Option<codec.Key> {
+    let has_tag_one = false
+    for f in filters {
+        match f {
+            AccountFilter.Memcmp { offset, bytes } => {
+                if offset <= 72 && 72 - offset + 4 <= bytes.len() {
+                    let rel = 72 - offset
+                    if bytes[rel] == 1u8 && bytes[rel + 1] == 0u8 && bytes[rel + 2] == 0u8 && bytes[rel + 3] == 0u8 {
+                        has_tag_one = true
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if !has_tag_one {
+        return .None
+    }
+    let (addr, conflict) = extract_memcmp_address(filters, 76)
+    if conflict {
+        return .None
+    }
+    addr
+}
+
+/// Computes a canonical 32-byte BLAKE3 hash binding `(program, filters, changed_since_slot)`
+/// for `getProgramAccountsV2` cursor validation.
+pub fn compute_filter_hash(
+    program: codec.Key,
+    filters: [AccountFilter],
+    changed_since_slot: Option<u64>,
+) -> [u8; 32] {
+    let buf = std.bytes.Bytes.with_capacity(128)
+    buf.push_str("BSFHv1")
+    buf.push_bytes(program.bytes)
+    match changed_since_slot {
+        .None => {
+            buf.push_byte(0u8)
+        },
+        .Some(s) => {
+            buf.push_byte(1u8)
+            buf.push_u64_le(s)
+        },
+    }
+    buf.push_u32_le(filters.len().to_u32())
+    for f in filters {
+        match f {
+            AccountFilter.DataSize { size } => {
+                buf.push_byte(1u8)
+                buf.push_u64_le(size)
+            },
+            AccountFilter.Memcmp { offset, bytes } => {
+                buf.push_byte(2u8)
+                buf.push_u64_le(offset)
+                buf.push_u32_le(bytes.len().to_u32())
+                buf.push_bytes(bytes.view_of())
+            },
+            AccountFilter.TokenAccountState { state } => {
+                buf.push_byte(3u8)
+                buf.push_byte(state)
+            },
+        }
+    }
+    hash.blake3(buf.view_of())
+}
+
+/// Encodes a `PaginationCursor` as a canonical Base58 string (72 raw bytes).
+pub fn PaginationCursor.encode(c: PaginationCursor) -> str {
+    let buf = std.bytes.Bytes.with_capacity(PAGINATION_CURSOR_BYTES)
+    buf.push_u64_be(c.slot)
+    buf.push_bytes(c.last_key.bytes)
+    buf.push_bytes(c.filter_hash)
+    codec.base58_encode(buf.view_of())
+}
+
+/// Decodes a Base58-encoded `PaginationCursor`. Fails with `IndexError.InvalidFilter` on malformed input.
+pub fn PaginationCursor.decode(text: str) -> PaginationCursor fails { IndexError } {
+    if text.len() == 0 || text.len() > 128 {
+        fail IndexError.InvalidFilter { msg: "invalid paginationKey length" }
+    }
+    let raw: Vec<u8> = try {
+        codec.base58_decode(text)?
+    } catch {
+        _ => fail IndexError.InvalidFilter { msg: "invalid Base58 paginationKey" },
+    }
+    if raw.len() != PAGINATION_CURSOR_BYTES {
+        fail IndexError.InvalidFilter { msg: "invalid paginationKey payload size" }
+    }
+    let v = raw.view_of()
+    let slot = std.bytes.load_u64_be(v, 0)
+    let key_bytes: [u8; 32] = [0u8; 32]
+    let hash_bytes: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        key_bytes[i] = v[8 + i]
+        hash_bytes[i] = v[40 + i]
+    }
+    PaginationCursor {
+        slot,
+        last_key: codec.Key { bytes: key_bytes },
+        filter_hash: hash_bytes,
+    }
+}
+
+/// Checks whether two 32-byte digests are identical.
+pub fn digest32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}

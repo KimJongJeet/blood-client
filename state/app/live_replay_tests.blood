@@ -1,0 +1,1561 @@
+/// Real end-to-end and edge-case tests for Part J (`app/live_replay.blood`, `"tap-replay"` worker):
+/// - Real loopback TCP stand-in node (`127.0.0.1:0`) with `X-Send-Key` auth and `X-Tap-Kept` headers
+/// - Sub-millisecond RAM hole detection in the last 6,000 slots (respecting skipped slots & 6,000-slot reach)
+/// - 6-attempt retry cap with doubling pauses + atomic `<missed_dir>/wanted` generation (`gap` + `leader`) & auto-clear
+/// - `X-Tap-Kept` forgotten-slot fast handoff to `<missed_dir>/wanted`
+/// - Drop-in `missed/block_123.btap` quiet-window check, ingestion into `tap_tx`, and atomic rename to `.taken`
+/// - Malformed / oversized `Content-Length`, oversized BTAP frame length, bad magic, older node without `X-Tap-Kept`,
+///   HTTP 404/500/unreachable resilience, backpressure waiting (zero drops), and `stop_flag` shutdown in <= 1 s.
+namespace state_app
+
+priv fn lr_test_key(tag: u8, id: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = tag
+    b[1] = (id & 0xffu64).to_u8()
+    b[2] = ((id >> 8u64) & 0xffu64).to_u8()
+    for i in 3u64..32u64 {
+        b[i] = ((tag.to_u64() * 37u64 + id * 19u64 + i * 13u64 + 1u64) & 0xffu64).to_u8()
+    }
+    codec.Key { bytes: b }
+}
+
+priv fn lr_blockhash(slot: u64) -> codec.Key {
+    lr_test_key(0x55u8, slot)
+}
+
+priv fn lr_sleep_ms(ms: u64) {
+    let wf = std.sync.WaitFlag.new()
+    let _ = wf.wait_timeout(ms.saturating_mul(1_000_000u64))
+    wf.close()
+}
+
+priv fn lr_make_block_frame(slot: u64, parent_slot: u64) -> Vec<u8> {
+    tap.encode_btap_frame(tap.TapFrame.Block {
+        slot,
+        parent_slot,
+        block_time: 1_767_000_000i64 + slot.to_i64(),
+        blockhash: lr_blockhash(slot),
+        txs: [],
+    })
+}
+
+priv fn lr_put_block(
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    slot: u64,
+    parent_slot: u64,
+    blockhash: codec.Key,
+    block_time: i64,
+) needs { std.sys.Fs } {
+    let parent_bh = if parent_slot > 0u64 { lr_blockhash(parent_slot) } else { codec.Key.zero() }
+    let rec = history.StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash,
+        parent_blockhash: parent_bh,
+        block_time: .Some(block_time),
+        block_height: slot,
+        total_tx_count: 0u32,
+        generation: 1u32,
+        txs: [],
+    }
+    hist_lock.with_mutex { mut h =>
+        let _ = try h.put_block(rec, [])
+    }
+}
+
+priv fn lr_commit_wire_frame(
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    raw: [u8],
+) -> Option<u64> needs { std.sys.Fs } {
+    let .Ok((frame, _)) = try tap.decode_btap_frame(raw) else { return .None }
+    match frame {
+        .Block { slot, parent_slot, block_time, blockhash, .. } => {
+            lr_put_block(hist_lock, slot, parent_slot, blockhash, block_time)
+            .Some(slot)
+        },
+        _ => .None,
+    }
+}
+
+priv fn lr_make_meta_view(with_epoch_stakes: bool) -> LiveMetaView {
+    let bm = bank.BankManifest.empty()
+    if with_epoch_stakes {
+        // Use a small 2,048-slot epoch so `LeaderScheduleCache` computation is instant in unit tests
+        // while still covering slots 0..2048 (4-slot turns 0, 4, ..., 1000, 1004, 1008, ...).
+        bm.epoch_schedule = bank.EpochSchedule {
+            slots_per_epoch: 2_048u64,
+            leader_schedule_slot_offset: 2_048u64,
+            warmup: false,
+            first_normal_epoch: 0u64,
+            first_normal_slot: 0u64,
+        }
+        let stakes: Vec<bank.EpochVoteStake> = [
+            bank.EpochVoteStake {
+                vote_pubkey: lr_test_key(0xA1u8, 1u64),
+                node_pubkey: lr_test_key(0xB1u8, 1u64),
+                stake: 1_000_000u64,
+                bls_pubkey: .None,
+            },
+            bank.EpochVoteStake {
+                vote_pubkey: lr_test_key(0xA2u8, 2u64),
+                node_pubkey: lr_test_key(0xB2u8, 2u64),
+                stake: 2_000_000u64,
+                bls_pubkey: .None,
+            },
+        ]
+        bm.epoch_stakes.push((0u64, move stakes))
+    }
+    LiveMetaView {
+        exact: tap.ExactState.new(0u64, 0u64),
+        bank_state: move bm,
+        head_slot: 0u64,
+        exact_slot: 0u64,
+        base_slot: 0u64,
+        tip_slot: 0u64,
+        first_slot: 0u64,
+        settled_slot: 0u64,
+        deadline_slot: 0u64,
+        block_height: 0u64,
+        tx_count_total: 0u64,
+        latest_blockhash: .None,
+        recent_blocks: [],
+        snapshot_status: "idle",
+        snapshot_last_error: .None,
+        snapshot_accounts_loaded: 0u64,
+        snapshot_bytes_loaded: 0u64,
+        blocks_ingested: 0u64,
+        txs_ingested: 0u64,
+        identity_b58: "",
+        lost_count: 0u64,
+        exact_covers_all: true,
+        exact_lists_exact: true,
+        exact_missing_block: .None,
+        exact_step_count: 0u64,
+        exact_contiguous_slot: 0u64,
+        exact_full_slot: 0u64,
+        heal_counters: tap.HealCounters {
+            accounts: 0u64,
+            changed: 0u64,
+            closed: 0u64,
+            silent: 0u64,
+            silent_now: 0u64,
+            as_before: 0u64,
+            untold: 0u64,
+            untold_example: .None,
+        },
+        absent_corrected: 0u64,
+        last_window: tap.LastWindow.empty(0u64),
+    }
+}
+
+priv fn lr_empty_meta_cell(with_epoch_stakes: bool) -> evloop.PublishedCell<LiveMetaView> {
+    evloop.PublishedCell.new(lr_make_meta_view(with_epoch_stakes))
+}
+
+/// Stand-in node behavior mode for loopback HTTP replay tests.
+@derive(Copy, Eq)
+priv enum StandinMode {
+    /// Serves matching blocks from `kept` with `X-Tap-Kept: first-last` (close-delimited like `node/tap.blood`).
+    CloseDelimited
+    /// Serves matching blocks from `kept` with `X-Tap-Kept: first-last` and `Transfer-Encoding: chunked`.
+    Chunked
+    /// Returns HTTP 500 on every request.
+    Always500
+    /// Returns HTTP 404 on every request.
+    Always404
+    /// Returns `200 OK` with `X-Tap-Kept` and an absurdly huge `Content-Length: 999999999999`.
+    OversizedContentLength
+    /// Returns `200 OK` with `X-Tap-Kept` and an 8-byte BTAP header claiming `frame_len = 0x7fffffff`.
+    OversizedBtapFrame
+    /// Returns `200 OK` with `X-Tap-Kept` and corrupt BTAP magic bytes.
+    BadBtapMagic
+    /// Simulates an older node: `200 OK` WITHOUT `X-Tap-Kept`, sends one frame and stays open until closed.
+    OlderNodeNoKept
+    /// Sends the first two matching blocks immediately, pauses 350 ms, then sends the rest (tests `last_act` refresh).
+    PausedTwoBatches
+}
+
+priv struct StandinState {
+    expected_key: str
+    mode: StandinMode
+    kept_first: u64
+    kept_last: u64
+    kept_blocks: Vec<(u64, u64)>
+    asked: Vec<(u64, u64)>
+    auth_failures: u64
+    total_requests: u64
+}
+
+priv linear struct StandinServerArg {
+    listener_raw_fd: i32
+    state_lock: std.sync.Shared<std.sync.Mutex<StandinState>>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_standin_arg(move arg: StandinServerArg) needs { std.sys.Net } {
+    let StandinServerArg { listener_raw_fd, state_lock, stop_flag } = move arg
+    if listener_raw_fd >= 0i32 {
+        let f = std.os.from_raw(listener_raw_fd)
+        std.sys.Net.close_quiet(move f)
+    }
+    std.sync.Shared.release_mutex(move state_lock)
+    stop_flag.release()
+}
+
+priv fn standin_encode_chunked(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+    let pos: u64 = 0u64
+    let step: u64 = 37u64
+    while pos < body.len() {
+        let end = std.num.min(pos + step, body.len())
+        let chunk_len = end - pos
+        out.push_hex(chunk_len, 1u64, std.enc.Case.Lower)
+        out.push_str("\r\n")
+        out.push_bytes(body[pos..end])
+        out.push_str("\r\n")
+        pos = end
+    }
+    out.push_str("0\r\n\r\n")
+    out.into_vec()
+}
+
+priv fn standin_server_entry(move arg: StandinServerArg) -> u64 needs { std.sys.Net } {
+    let StandinServerArg { listener_raw_fd, state_lock, stop_flag } = move arg
+    let listener = std.os.from_raw(listener_raw_fd)
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Shared.release_mutex(move state_lock)
+    defer stop_flag.release()
+
+    let served: u64 = 0u64
+    loop {
+        if stop_flag.is_stopped() {
+            break
+        }
+        let client_opt: Option<std.os.Fd> = match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(c) => .Some(move c),
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    lr_sleep_ms(5u64)
+                    continue
+                }
+                .None
+            },
+        }
+        let .Some(client) = move client_opt else { continue }
+        let _ = try std.sys.Net.set_nonblocking(client, false)
+
+        let inbox = std.bytes.Bytes.with_capacity(2048u64)
+        let req_opt: Option<http.HttpRequest> = match try http.read_http_request_fd(client, mut inbox, "127.0.0.1", 65_536u64) {
+            .Ok(r) => move r,
+            .Err(_) => .None,
+        }
+        if req_opt is .Some(req) {
+            served += 1u64
+            let key_hdr = http.header_get(req.headers.view_of(), "x-send-key") ?? ""
+            let from_opt = http.query_param(req.query, "from")
+            let to_opt = http.query_param(req.query, "to")
+            let from_slot: u64 = match from_opt {
+                .Some(s) => parse_u64_opt(s) ?? 0u64,
+                .None => 0u64,
+            }
+            let to_slot: u64 = match to_opt {
+                .Some(s) => parse_u64_opt(s) ?? 0u64,
+                .None => 0u64,
+            }
+
+            let (auth_ok, mode, kept_first, kept_last, matching) = state_lock.with_mutex { mut st =>
+                st.total_requests += 1u64
+                let ok = st.expected_key.is_empty() || key_hdr == st.expected_key
+                if !ok {
+                    st.auth_failures += 1u64
+                    let empty_m: Vec<(u64, u64)> = []
+                    (false, st.mode, st.kept_first, st.kept_last, move empty_m)
+                } else {
+                    st.asked.push((from_slot, to_slot))
+                    let m: Vec<(u64, u64)> = []
+                    for i in 0u64..st.kept_blocks.len() {
+                        let pair = st.kept_blocks[i]
+                        if pair.0 >= from_slot && pair.0 <= to_slot {
+                            m.push(pair)
+                        }
+                    }
+                    (true, st.mode, st.kept_first, st.kept_last, move m)
+                }
+            }
+
+            if !auth_ok {
+                let _ = try http.write_all_fd(
+                    client,
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+            } else {
+                match mode {
+                    .Always500 => {
+                        let _ = try http.write_all_fd(
+                            client,
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                    },
+                    .Always404 => {
+                        let _ = try http.write_all_fd(
+                            client,
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                    },
+                    .OversizedContentLength => {
+                        let hdr = "HTTP/1.1 200 OK\r\nX-Tap-Kept: ${kept_first}-${kept_last}\r\nContent-Length: 999999999999\r\nConnection: close\r\n\r\n"
+                        let hb: [u8] = hdr
+                        let _ = try http.write_all_fd(client, hb)
+                    },
+                    .OversizedBtapFrame => {
+                        let out = std.bytes.Bytes.new()
+                        out.push_str("HTTP/1.1 200 OK\r\nX-Tap-Kept: ${kept_first}-${kept_last}\r\nConnection: close\r\n\r\n")
+                        out.push_u32_le(tap.BTAP_MAGIC)
+                        out.push_u32_le(0x7fff_ffffu32) // > 64 MiB!
+                        let _ = try http.write_all_fd(client, out.view_of())
+                    },
+                    .BadBtapMagic => {
+                        let out = std.bytes.Bytes.new()
+                        out.push_str("HTTP/1.1 200 OK\r\nX-Tap-Kept: ${kept_first}-${kept_last}\r\nConnection: close\r\n\r\n")
+                        out.push_bytes(b"NOPE\x10\x00\x00\x00\x01\x02\x03\x04")
+                        let _ = try http.write_all_fd(client, out.view_of())
+                    },
+                    .OlderNodeNoKept => {
+                        // Older node omits `X-Tap-Kept` and streams live blocks without closing.
+                        let out = std.bytes.Bytes.new()
+                        out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n")
+                        let live_frame = lr_make_block_frame(1_005u64, 1_004u64)
+                        out.push_bytes(live_frame.view_of())
+                        let _ = try http.write_all_fd(client, out.view_of())
+                        // Stay open briefly (until client disconnects or stop_flag fires).
+                        let waited: u64 = 0u64
+                        while waited < 3_000u64 && !stop_flag.is_stopped() {
+                            lr_sleep_ms(20u64)
+                            waited += 20u64
+                        }
+                    },
+                    .CloseDelimited => {
+                        let out = std.bytes.Bytes.new()
+                        out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\nX-Tap-Kept: ${kept_first}-${kept_last}\r\n\r\n")
+                        for i in 0u64..matching.len() {
+                            let f = lr_make_block_frame(matching[i].0, matching[i].1)
+                            out.push_bytes(f.view_of())
+                        }
+                        let _ = try http.write_all_fd(client, out.view_of())
+                    },
+                    .Chunked => {
+                        let body = std.bytes.Bytes.new()
+                        for i in 0u64..matching.len() {
+                            let f = lr_make_block_frame(matching[i].0, matching[i].1)
+                            body.push_bytes(f.view_of())
+                        }
+                        let chunked = standin_encode_chunked(body.view_of())
+                        let out = std.bytes.Bytes.new()
+                        out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nX-Tap-Kept: ${kept_first}-${kept_last}\r\n\r\n")
+                        out.push_bytes(chunked.view_of())
+                        let _ = try http.write_all_fd(client, out.view_of())
+                    },
+                    .PausedTwoBatches => {
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\nX-Tap-Kept: ${kept_first}-${kept_last}\r\n\r\n"
+                        let batch1 = std.bytes.Bytes.new()
+                        batch1.push_str(hdr)
+                        let split = std.num.min(2u64, matching.len())
+                        for i in 0u64..split {
+                            let f = lr_make_block_frame(matching[i].0, matching[i].1)
+                            batch1.push_bytes(f.view_of())
+                        }
+                        let _ = try http.write_all_fd(client, batch1.view_of())
+                        lr_sleep_ms(350u64)
+                        if !stop_flag.is_stopped() && split < matching.len() {
+                            let batch2 = std.bytes.Bytes.new()
+                            for i in split..matching.len() {
+                                let f = lr_make_block_frame(matching[i].0, matching[i].1)
+                                batch2.push_bytes(f.view_of())
+                            }
+                            let _ = try http.write_all_fd(client, batch2.view_of())
+                        }
+                    },
+                }
+            }
+        }
+        std.sys.Net.close_quiet(move client)
+    }
+    served
+}
+
+priv fn spawn_standin_node(
+    expected_key: str,
+    mode: StandinMode,
+    kept_first: u64,
+    kept_last: u64,
+    move kept_blocks: Vec<(u64, u64)>,
+) -> (u16, std.sync.Shared<std.sync.Mutex<StandinState>>, evloop.StopFlag, std.sys.Thread<u64>) needs { std.sys.Net, std.sys.Threads } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 32 },
+    )?
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        fail e
+    }
+
+    let state_lock = std.sync.Shared.new_mutex(StandinState {
+        expected_key: expected_key.clone(),
+        mode,
+        kept_first,
+        kept_last,
+        kept_blocks: move kept_blocks,
+        asked: [],
+        auth_failures: 0u64,
+        total_requests: 0u64,
+    })
+    let stop_flag = evloop.StopFlag.new()
+    let arg = StandinServerArg {
+        listener_raw_fd: std.os.into_raw(move listener),
+        state_lock: state_lock.share(),
+        stop_flag: stop_flag.share(),
+    }
+    let thread = match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("test-tap-node"), stack_bytes: .None },
+        standin_server_entry,
+    ) {
+        .Ok(t) => move t,
+        .Err(std.sys.Thread.SpawnError { arg: ret, error }) => {
+            release_standin_arg(move ret)
+            std.sync.Shared.release_mutex(move state_lock)
+            stop_flag.release()
+            fail error
+        },
+    }
+    (port, move state_lock, move stop_flag, move thread)
+}
+
+// ============================================================================
+// Test 1: Hole Detection in Last 6,000 Slots + Node Replay (Close-Delimited & Chunked)
+// ============================================================================
+
+test "live replay: detects hole in last 6000 slots, fetches GET /tap with X-Send-Key, feeds tap_tx, closes hole" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_lr_node_heal")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let state_dir = std.path.join(tmp.path(), "db")
+        let hist_dir = std.path.join(state_dir, "history")
+        let hist = history.HistoryStore.open(hist_dir, 0u64)?
+        let hist_lock = std.sync.Shared.new_mutex(move hist)
+        defer std.sync.Shared.release_mutex(move hist_lock)
+
+        // Seed an old hole (> 6,000 slots behind tip) AND a recent hole [10_003, 10_009] inside last 6,000 slots.
+        lr_put_block(hist_lock, 1_001u64, 1_000u64, lr_blockhash(1_001u64), 1_767_001_001i64)
+        lr_put_block(hist_lock, 1_010u64, 1_009u64, lr_blockhash(1_010u64), 1_767_001_010i64)
+        lr_put_block(hist_lock, 10_001u64, 10_000u64, lr_blockhash(10_001u64), 1_767_010_001i64)
+        lr_put_block(hist_lock, 10_002u64, 10_001u64, lr_blockhash(10_002u64), 1_767_010_002i64)
+        lr_put_block(hist_lock, 10_010u64, 10_009u64, lr_blockhash(10_010u64), 1_767_010_010i64)
+
+        // Verify RAM scan over last 6,000 slots sees ONLY [10_003, 10_009] (NOT the old [1_002, 1_009] hole!).
+        let initial_holes = hist_lock.with_mutex { h => scan_history_holes_ram(h, LIVE_REPLAY_REACH_SLOTS) }
+        assert initial_holes.len() == 1u64
+        assert initial_holes[0].from == 10_003u64
+        assert initial_holes[0].to == 10_009u64
+        assert initial_holes[0].before_slot == 10_002u64
+        assert initial_holes[0].after_slot == 10_010u64
+
+        // Stand-in node holds 10_002..=10_010 with slot 10_006 genuinely skipped (10_007 -> parent 10_005).
+        let kept: Vec<(u64, u64)> = [
+            (10_002u64, 10_001u64),
+            (10_003u64, 10_002u64),
+            (10_004u64, 10_003u64),
+            (10_005u64, 10_004u64),
+            (10_007u64, 10_005u64),
+            (10_008u64, 10_007u64),
+            (10_009u64, 10_008u64),
+            (10_010u64, 10_009u64),
+        ]
+        let (port, node_lock, node_stop, node_thread) = spawn_standin_node(
+            "secret-replay-key",
+            StandinMode.CloseDelimited,
+            10_002u64,
+            10_010u64,
+            move kept,
+        )?
+        defer {
+            node_stop.trigger()
+            let _ = std.sys.Thread.join(move node_thread)
+            node_stop.release()
+            std.sync.Shared.release_mutex(move node_lock)
+        }
+
+        let cfg = ServerConfig.default_with_dir(state_dir)
+        cfg.node_url = "http://127.0.0.1:${port}/"
+        cfg.send_key = "secret-replay-key"
+
+        let tap_ch = std.sync.Channel.new<Vec<u8>>(64u64)
+        let tap_tx = tap_ch.sink()
+        let tap_rx = tap_ch.with_receiver { r => r.share() }
+        let tap_stats = evloop.BackpressureStats.new()
+        let meta_cell = lr_empty_meta_cell(false)
+        let stop_flag = evloop.StopFlag.new()
+        defer tap_tx.release()
+        defer tap_rx.release()
+        defer tap_stats.release()
+        defer meta_cell.release()
+        defer stop_flag.release()
+        defer {
+            tap_ch.close()
+            tap_ch.release()
+        }
+
+        let replay = LiveReplayState.new(cfg)
+        replay.look_every_ns = 0u64
+        replay.quiet_ns = 0u64
+        replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+
+        // Drain all 6 recovered blocks from `tap_rx` and commit them into `HistoryStore`.
+        let got_slots: Vec<u64> = []
+        while tap_rx.try_recv() is .Ok(raw) {
+            tap_stats.record_completed()
+            if lr_commit_wire_frame(hist_lock, raw.view_of()) is .Some(slot) {
+                got_slots.push(slot)
+            }
+        }
+        assert got_slots == [10_003u64, 10_004u64, 10_005u64, 10_007u64, 10_008u64, 10_009u64]
+        assert tap_stats.snapshot().enqueued == 6u64
+        assert tap_stats.snapshot().completed == 6u64
+
+        // Confirm hole is now completely closed and skipped slot 10_006 is `SlotState.Skipped`!
+        let (after_holes, st_skipped) = hist_lock.with_mutex { h =>
+            (scan_history_holes_ram(h, LIVE_REPLAY_REACH_SLOTS), h.slot_state(10_006u64))
+        }
+        assert after_holes.is_empty()
+        assert st_skipped == history.SlotState.Skipped
+
+        // Verify the stand-in node saw exact query `(10_003, 10_009)` and zero auth failures.
+        let (asked, auth_fails) = node_lock.with_mutex { st =>
+            (st.asked.view_of().to_vec(), st.auth_failures)
+        }
+        assert auth_fails == 0u64
+        assert asked == [(10_003u64, 10_009u64)]
+
+        // Also verify Transfer-Encoding: chunked streaming recovery works identically.
+        lr_put_block(hist_lock, 10_013u64, 10_012u64, lr_blockhash(10_013u64), 1_767_010_013i64)
+        let (cport, cnode_lock, cnode_stop, cnode_thread) = spawn_standin_node(
+            "chunk-key",
+            StandinMode.Chunked,
+            10_010u64,
+            10_013u64,
+            [(10_011u64, 10_010u64), (10_012u64, 10_011u64)],
+        )?
+        defer {
+            cnode_stop.trigger()
+            let _ = std.sys.Thread.join(move cnode_thread)
+            cnode_stop.release()
+            std.sync.Shared.release_mutex(move cnode_lock)
+        }
+        let chunk_hole = ReplayHole {
+            from: 10_011u64,
+            to: 10_012u64,
+            before_slot: 10_010u64,
+            before_blockhash: lr_blockhash(10_010u64),
+            after_slot: 10_013u64,
+            after_blockhash: lr_blockhash(10_013u64),
+        }
+        let fetch_res = fetch_hole_from_node(
+            "http://127.0.0.1:${cport}",
+            "chunk-key",
+            chunk_hole,
+            LIVE_REPLAY_SILENCE_NS,
+            tap_tx,
+            tap_stats,
+            stop_flag,
+        )
+        assert fetch_res == .Ok((2u64, 10_010u64))
+        let chunk_slots: Vec<u64> = []
+        while tap_rx.try_recv() is .Ok(raw) {
+            tap_stats.record_completed()
+            if lr_commit_wire_frame(hist_lock, raw.view_of()) is .Some(slot) {
+                chunk_slots.push(slot)
+            }
+        }
+        assert chunk_slots == [10_011u64, 10_012u64]
+        let holes_final = hist_lock.with_mutex { h => scan_history_holes_ram(h, LIVE_REPLAY_REACH_SLOTS) }
+        assert holes_final.is_empty()
+    }
+}
+
+// ============================================================================
+// Test 2: Retry Cap (6 Tries) + Doubling Backoff + Atomic `missed/wanted` + `X-Tap-Kept` Fast-Path
+// ============================================================================
+
+test "live replay: 6-attempt retry limit with doubling backoff writes missed/wanted and clears when closed" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_lr_backoff_wanted")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let state_dir = std.path.join(tmp.path(), "db")
+        let missed_dir = resolve_missed_dir(state_dir)
+        assert missed_dir == std.path.join(tmp.path(), "missed")
+
+        let hist_dir = std.path.join(state_dir, "history")
+        let hist = history.HistoryStore.open(hist_dir, 0u64)?
+        let hist_lock = std.sync.Shared.new_mutex(move hist)
+        defer std.sync.Shared.release_mutex(move hist_lock)
+
+        lr_put_block(hist_lock, 1_001u64, 1_000u64, lr_blockhash(1_001u64), 1_767_001_001i64)
+        lr_put_block(hist_lock, 1_002u64, 1_001u64, lr_blockhash(1_002u64), 1_767_001_002i64)
+        lr_put_block(hist_lock, 1_010u64, 1_009u64, lr_blockhash(1_010u64), 1_767_001_010i64)
+
+        // Node keeps 1000..1010 in header but omits 1003..1009 (empty body -> 0 blocks every time).
+        let (port, node_lock, node_stop, node_thread) = spawn_standin_node(
+            "k1",
+            StandinMode.CloseDelimited,
+            1_000u64,
+            1_010u64,
+            [],
+        )?
+        defer {
+            node_stop.trigger()
+            let _ = std.sys.Thread.join(move node_thread)
+            node_stop.release()
+            std.sync.Shared.release_mutex(move node_lock)
+        }
+
+        let cfg = ServerConfig.default_with_dir(state_dir)
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = "k1"
+
+        let tap_ch = std.sync.Channel.new<Vec<u8>>(16u64)
+        let tap_tx = tap_ch.sink()
+        let tap_stats = evloop.BackpressureStats.new()
+        let meta_cell = lr_empty_meta_cell(true)
+        let stop_flag = evloop.StopFlag.new()
+        defer tap_tx.release()
+        defer tap_stats.release()
+        defer meta_cell.release()
+        defer stop_flag.release()
+        defer {
+            tap_ch.close()
+            tap_ch.release()
+        }
+
+        let replay = LiveReplayState.new(cfg)
+        // Use 8 ms base cadence so real doubling pauses (8, 16, 32, 64, 128, 256 ms) run fast & deterministically.
+        replay.look_every_ns = 8_000_000u64
+        replay.quiet_ns = 0u64
+
+        // Round 0: first look registers the hole with initial grace delay (`look_every_ns`), 0 requests yet.
+        replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+        assert node_lock.with_mutex { st => st.asked.len() } == 0u64
+        assert !(std.sys.Fs.exists(std.path.join(missed_dir, "wanted"))?)
+
+        // Drive attempts 1..=6, confirming each waits for its doubling pause (`2^tries * look_every_ns`)
+        // and `missed/wanted` is NOT written until the 6th attempt finishes.
+        let expected_wait_ms: Vec<u64> = [8u64, 16u64, 32u64, 64u64, 128u64, 256u64]
+        for attempt in 1u64..=6u64 {
+            // Immediate re-run BEFORE the pause elapses must NOT fire an extra request!
+            replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+            assert node_lock.with_mutex { st => st.asked.len() } == attempt - 1u64
+
+            lr_sleep_ms(expected_wait_ms[attempt - 1u64] + 6u64)
+            replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+            assert node_lock.with_mutex { st => st.asked.len() } == attempt
+
+            if attempt < 6u64 {
+                assert !(std.sys.Fs.exists(std.path.join(missed_dir, "wanted"))?)
+            }
+        }
+
+        // Extra rounds AFTER 6 attempts must NEVER ask the node a 7th time!
+        lr_sleep_ms(600u64)
+        replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+        replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+        assert node_lock.with_mutex { st => st.asked.len() } == 6u64
+
+        // Verify atomic `<missed_dir>/wanted` matches `tap/replay.rs` exact `gap` + `leader` format!
+        let wanted_path = std.path.join(missed_dir, "wanted")
+        let wanted_text = std.sys.Fs.read_text(wanted_path)?
+        let bh1002 = codec.key_to_base58(lr_blockhash(1_002u64))
+        let bh1010 = codec.key_to_base58(lr_blockhash(1_010u64))
+        assert wanted_text.contains("gap 1002 ${bh1002} 1010 ${bh1010}\n")
+        assert wanted_text.contains("leader 1000 ")
+        assert wanted_text.contains("leader 1004 ")
+        assert wanted_text.contains("leader 1008 ")
+
+        // Once the missing blocks arrive in `HistoryStore`, `<missed_dir>/wanted` is atomically cleared!
+        for slot in 1_003u64..1_010u64 {
+            lr_put_block(hist_lock, slot, slot - 1u64, lr_blockhash(slot), 1_767_000_000i64 + slot.to_i64())
+        }
+        replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+        let cleared = std.sys.Fs.read_text(wanted_path)?
+        assert cleared == ""
+
+        // Verify `state_meta.bin` disk-fallback leader loading when `LiveMetaView.bank_state.epoch_stakes` is empty
+        // (matching `app/threads.blood::snapshot_meta_view` in production!).
+        let tmp2 = std.test.TempDir.with_prefix("bs_lr_meta_disk")?
+        defer std.test.TempDir.close_quiet(move tmp2)
+        let state_dir2 = std.path.join(tmp2.path(), "db")
+        std.sys.Fs.make_dir_all(state_dir2)?
+        let missed_dir2 = resolve_missed_dir(state_dir2)
+        let hist2 = history.HistoryStore.open(std.path.join(state_dir2, "history"), 0u64)?
+        let hist_lock2 = std.sync.Shared.new_mutex(move hist2)
+        defer std.sync.Shared.release_mutex(move hist_lock2)
+
+        lr_put_block(hist_lock2, 1_001u64, 1_000u64, lr_blockhash(1_001u64), 1_767_001_001i64)
+        lr_put_block(hist_lock2, 1_002u64, 1_001u64, lr_blockhash(1_002u64), 1_767_001_002i64)
+        lr_put_block(hist_lock2, 1_010u64, 1_009u64, lr_blockhash(1_010u64), 1_767_001_010i64)
+
+        let disk_bm = bank.BankManifest.empty()
+        disk_bm.epoch_schedule = bank.EpochSchedule {
+            slots_per_epoch: 2_048u64,
+            leader_schedule_slot_offset: 2_048u64,
+            warmup: false,
+            first_normal_epoch: 0u64,
+            first_normal_slot: 0u64,
+        }
+        disk_bm.epoch_stakes.push((0u64, [
+            bank.EpochVoteStake {
+                vote_pubkey: lr_test_key(0xC1u8, 1u64),
+                node_pubkey: lr_test_key(0xD1u8, 1u64),
+                stake: 5_000_000u64,
+                bls_pubkey: .None,
+            },
+        ]))
+        save_state_meta_files(state_dir2, PersistedStateMeta {
+            bank: move disk_bm,
+            snapshot_accounts_loaded: 1u64,
+            snapshot_bytes_loaded: 64u64,
+            blocks_ingested: 3u64,
+            txs_ingested: 0u64,
+            full_slot: 1_000u64,
+        })?
+
+        let cfg2 = ServerConfig.default_with_dir(state_dir2)
+        cfg2.node_url = ""
+        let meta_empty = lr_empty_meta_cell(false) // Empty epoch_stakes in LiveMetaView!
+        defer meta_empty.release()
+        let replay2 = LiveReplayState.new(cfg2)
+        replay2.look_every_ns = 0u64
+        replay2.quiet_ns = 0u64
+        for _ in 0u64..6u64 {
+            replay2.run_round(tap_tx, tap_stats, hist_lock2, meta_empty, stop_flag)
+        }
+        let wanted_disk = std.sys.Fs.read_text(std.path.join(missed_dir2, "wanted"))?
+        let expected_pk = codec.key_to_base58(lr_test_key(0xD1u8, 1u64))
+        assert wanted_disk.contains("gap 1002 ${bh1002} 1010 ${bh1010}\n")
+        assert wanted_disk.contains("leader 1000 ${expected_pk}\n")
+        assert wanted_disk.contains("leader 1004 ${expected_pk}\n")
+        assert wanted_disk.contains("leader 1008 ${expected_pk}\n")
+    }
+}
+
+test "live replay: X-Tap-Kept stops retrying forgotten slots immediately and omits leaderless gap lines until schedules load" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_lr_kept_fast")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let state_dir = std.path.join(tmp.path(), "db")
+        let missed_dir = resolve_missed_dir(state_dir)
+        let hist = history.HistoryStore.open(std.path.join(state_dir, "history"), 0u64)?
+        let hist_lock = std.sync.Shared.new_mutex(move hist)
+        defer std.sync.Shared.release_mutex(move hist_lock)
+
+        lr_put_block(hist_lock, 1_001u64, 1_000u64, lr_blockhash(1_001u64), 1_767_001_001i64)
+        lr_put_block(hist_lock, 1_002u64, 1_001u64, lr_blockhash(1_002u64), 1_767_001_002i64)
+        lr_put_block(hist_lock, 1_010u64, 1_009u64, lr_blockhash(1_010u64), 1_767_001_010i64)
+
+        // Node only keeps 1008..1010 -> replies `X-Tap-Kept: 1008-1010` and returns blocks 1008 and 1009.
+        let (port, node_lock, node_stop, node_thread) = spawn_standin_node(
+            "",
+            StandinMode.CloseDelimited,
+            1_008u64,
+            1_010u64,
+            [(1_008u64, 1_007u64), (1_009u64, 1_008u64), (1_010u64, 1_009u64)],
+        )?
+        defer {
+            node_stop.trigger()
+            let _ = std.sys.Thread.join(move node_thread)
+            node_stop.release()
+            std.sync.Shared.release_mutex(move node_lock)
+        }
+
+        let cfg = ServerConfig.default_with_dir(state_dir)
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = ""
+
+        let tap_ch = std.sync.Channel.new<Vec<u8>>(16u64)
+        let tap_tx = tap_ch.sink()
+        let tap_rx = tap_ch.with_receiver { r => r.share() }
+        let tap_stats = evloop.BackpressureStats.new()
+        let meta_cell = lr_empty_meta_cell(false) // No epoch schedules loaded yet!
+        let stop_flag = evloop.StopFlag.new()
+        defer tap_tx.release()
+        defer tap_rx.release()
+        defer tap_stats.release()
+        defer meta_cell.release()
+        defer stop_flag.release()
+        defer {
+            tap_ch.close()
+            tap_ch.release()
+        }
+
+        let replay = LiveReplayState.new(cfg)
+        replay.look_every_ns = 0u64
+        replay.quiet_ns = 0u64
+
+        // Round 1: asks node for (1003, 1009), receives 1008 & 1009, learns `kept_from = 1008`.
+        replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+        while tap_rx.try_recv() is .Ok(raw) {
+            tap_stats.record_completed()
+            let _ = lr_commit_wire_frame(hist_lock, raw.view_of())
+        }
+        assert replay.kept_from == 1_008u64
+
+        // Rounds 2..3: remaining hole [1003, 1007] is strictly below `kept_from = 1008` ->
+        // node must NOT be asked again, AND without schedules NO leaderless `gap` line is written!
+        replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+        replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+        assert node_lock.with_mutex { st => st.asked.view_of().to_vec() } == [(1_003u64, 1_009u64)]
+        assert replay.persisted_wanted_holes.len() == 1u64
+        assert replay.persisted_wanted_holes[0].before_slot == 1_002u64
+        assert replay.persisted_wanted_holes[0].after_slot == 1_008u64
+
+        let wanted_path = std.path.join(missed_dir, "wanted")
+        assert !(std.sys.Fs.exists(wanted_path)?)
+
+        // Once epoch schedules load via `meta_cell.swap(...)`, the very next round writes the full `gap` + `leader` lines!
+        meta_cell.swap(lr_make_meta_view(true))
+        replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+
+        let wanted_text = std.sys.Fs.read_text(wanted_path)?
+        let bh1002 = codec.key_to_base58(lr_blockhash(1_002u64))
+        let bh1008 = codec.key_to_base58(lr_blockhash(1_008u64))
+        assert wanted_text.contains("gap 1002 ${bh1002} 1008 ${bh1008}\n")
+        assert wanted_text.contains("leader 1000 ")
+        assert wanted_text.contains("leader 1004 ")
+        assert wanted_text.contains("leader 1008 ")
+    }
+}
+
+// ============================================================================
+// Test 3: Drop-In `missed/block_123.btap` -> `missed/block_123.taken` + Half-File Safety
+// ============================================================================
+
+test "live replay: drop-in missed/block_123.btap waits for quiet window, ingests once, renames to .taken" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_lr_dropin")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let state_dir = std.path.join(tmp.path(), "db")
+        let missed_dir = resolve_missed_dir(state_dir)
+        std.sys.Fs.make_dir_all(missed_dir)?
+
+        let hist = history.HistoryStore.open(std.path.join(state_dir, "history"), 0u64)?
+        let hist_lock = std.sync.Shared.new_mutex(move hist)
+        defer std.sync.Shared.release_mutex(move hist_lock)
+
+        let btap_path = std.path.join(missed_dir, "block_123.btap")
+        let taken_path = std.path.join(missed_dir, "block_123.taken")
+        let wrong_taken_path = std.path.join(missed_dir, "block_123.btap.taken")
+        let file_bytes = std.bytes.Bytes.new()
+        let f1 = lr_make_block_frame(123u64, 122u64)
+        let f2 = lr_make_block_frame(124u64, 123u64)
+        file_bytes.push_bytes(f1.view_of())
+        file_bytes.push_bytes(f2.view_of())
+        std.sys.Fs.write(btap_path, file_bytes.into_vec())?
+
+        let cfg = ServerConfig.default_with_dir(state_dir)
+        cfg.node_url = ""
+
+        let tap_ch = std.sync.Channel.new<Vec<u8>>(16u64)
+        let tap_tx = tap_ch.sink()
+        let tap_rx = tap_ch.with_receiver { r => r.share() }
+        let tap_stats = evloop.BackpressureStats.new()
+        let meta_cell = lr_empty_meta_cell(false)
+        let stop_flag = evloop.StopFlag.new()
+        defer tap_tx.release()
+        defer tap_rx.release()
+        defer tap_stats.release()
+        defer meta_cell.release()
+        defer stop_flag.release()
+        defer {
+            tap_ch.close()
+            tap_ch.release()
+        }
+
+        let replay = LiveReplayState.new(cfg)
+        // Freshly written file must NOT be taken while within the 10 s quiet window!
+        replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+        assert std.sys.Fs.exists(btap_path)?
+        assert !(std.sys.Fs.exists(taken_path)?)
+        assert tap_rx.try_recv().is_err()
+
+        // Backdate mtime by 20 seconds so the file passes the production 10 s quiet window!
+        let old_ts = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 20_000_000_000i64 }
+        std.sys.Fs.set_times(btap_path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: old_ts })?
+
+        replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+        assert !(std.sys.Fs.exists(btap_path)?)
+        assert std.sys.Fs.exists(taken_path)?
+        assert !(std.sys.Fs.exists(wrong_taken_path)?)
+
+        let slots: Vec<u64> = []
+        while tap_rx.try_recv() is .Ok(raw) {
+            tap_stats.record_completed()
+            let (frame, _) = tap.decode_btap_frame(raw.view_of())?
+            if frame is .Block { slot, .. } {
+                slots.push(slot)
+            }
+        }
+        assert slots == [123u64, 124u64]
+        assert replay.files_taken == 1u64
+
+        // Running another round must NEVER ingest `block_123.taken` a second time!
+        replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+        assert tap_rx.try_recv().is_err()
+        assert replay.files_taken == 1u64
+
+        // Truncated half-file: delivers all preceding whole valid frames and renames to `.taken`!
+        let part_path = std.path.join(missed_dir, "partial.btap")
+        let part_taken = std.path.join(missed_dir, "partial.taken")
+        let part_wrong_taken = std.path.join(missed_dir, "partial.btap.taken")
+        let pbuf = std.bytes.Bytes.new()
+        let f3 = lr_make_block_frame(200u64, 199u64)
+        let f4 = lr_make_block_frame(201u64, 200u64)
+        pbuf.push_bytes(f3.view_of())
+        let f4v = f4.view_of()
+        pbuf.push_bytes(f4v[0..(f4v.len() - 5u64)]) // truncated trailing frame
+        std.sys.Fs.write(part_path, pbuf.into_vec())?
+        std.sys.Fs.set_times(part_path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: old_ts })?
+
+        replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+        assert !(std.sys.Fs.exists(part_path)?)
+        assert std.sys.Fs.exists(part_taken)?
+        assert !(std.sys.Fs.exists(part_wrong_taken)?)
+        let part_slots: Vec<u64> = []
+        while tap_rx.try_recv() is .Ok(raw) {
+            tap_stats.record_completed()
+            let (frame, _) = tap.decode_btap_frame(raw.view_of())?
+            if frame is .Block { slot, .. } {
+                part_slots.push(slot)
+            }
+        }
+        assert part_slots == [200u64]
+    }
+}
+
+// ============================================================================
+// Test 4: Malformed / Oversized Node Responses + Older Node + Backpressure Wait
+// ============================================================================
+
+priv linear struct DelayedDrainArg {
+    rx: std.sync.Receiver<Vec<u8>>
+    stats: evloop.BackpressureStats
+    expect: u64
+}
+
+priv fn delayed_drain_entry(move arg: DelayedDrainArg) -> u64 {
+    let DelayedDrainArg { rx, stats, expect } = move arg
+    defer rx.release()
+    defer stats.release()
+    let got: u64 = 0u64
+    while got < expect {
+        lr_sleep_ms(15u64)
+        match rx.recv_timeout(2_000_000_000u64) {
+            .Ok(_) => {
+                stats.record_completed()
+                got += 1u64
+            },
+            .Err(_) => break,
+        }
+    }
+    got
+}
+
+test "live replay: rejects oversized Content-Length, oversized BTAP length, bad magic, older node, and waits on backpressure" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tap_ch = std.sync.Channel.new<Vec<u8>>(8u64)
+        let tap_tx = tap_ch.sink()
+        let tap_rx = tap_ch.with_receiver { r => r.share() }
+        let tap_stats = evloop.BackpressureStats.new()
+        let stop_flag = evloop.StopFlag.new()
+        defer tap_tx.release()
+        defer tap_rx.release()
+        defer tap_stats.release()
+        defer stop_flag.release()
+        defer {
+            tap_ch.close()
+            tap_ch.release()
+        }
+
+        let hole = ReplayHole {
+            from: 1_003u64,
+            to: 1_009u64,
+            before_slot: 1_002u64,
+            before_blockhash: lr_blockhash(1_002u64),
+            after_slot: 1_010u64,
+            after_blockhash: lr_blockhash(1_010u64),
+        }
+
+        // Case A: Hostile `Content-Length: 999999999999` rejected immediately on headers before allocation.
+        let (p_cl, s_cl, st_cl, t_cl) = spawn_standin_node("", StandinMode.OversizedContentLength, 1_000u64, 1_010u64, [])?
+        let r_cl = fetch_hole_from_node("http://127.0.0.1:${p_cl}", "", hole, 2_000_000_000u64, tap_tx, tap_stats, stop_flag)
+        st_cl.trigger()
+        let _ = std.sys.Thread.join(move t_cl)
+        st_cl.release()
+        std.sync.Shared.release_mutex(move s_cl)
+        assert r_cl.is_err()
+
+        // Case B: Oversized BTAP frame length (`0x7fffffff` > 64 MiB) rejected immediately on 8-byte header.
+        let (p_bf, s_bf, st_bf, t_bf) = spawn_standin_node("", StandinMode.OversizedBtapFrame, 1_000u64, 1_010u64, [])?
+        let r_bf = fetch_hole_from_node("http://127.0.0.1:${p_bf}", "", hole, 2_000_000_000u64, tap_tx, tap_stats, stop_flag)
+        st_bf.trigger()
+        let _ = std.sys.Thread.join(move t_bf)
+        st_bf.release()
+        std.sync.Shared.release_mutex(move s_bf)
+        assert r_bf.is_err()
+
+        // Case C: Bad BTAP magic rejected cleanly.
+        let (p_bm, s_bm, st_bm, t_bm) = spawn_standin_node("", StandinMode.BadBtapMagic, 1_000u64, 1_010u64, [])?
+        let r_bm = fetch_hole_from_node("http://127.0.0.1:${p_bm}", "", hole, 2_000_000_000u64, tap_tx, tap_stats, stop_flag)
+        st_bm.trigger()
+        let _ = std.sys.Thread.join(move t_bm)
+        st_bm.release()
+        std.sync.Shared.release_mutex(move s_bm)
+        assert r_bm.is_err()
+
+        // Case D: Older node omitting `X-Tap-Kept` (streaming live blocks forever) is left IMMEDIATELY!
+        let (p_old, s_old, st_old, t_old) = spawn_standin_node("", StandinMode.OlderNodeNoKept, 0u64, 0u64, [])?
+        let t0 = std.sys.Clock.now()
+        let r_old = fetch_hole_from_node("http://127.0.0.1:${p_old}", "", hole, 5_000_000_000u64, tap_tx, tap_stats, stop_flag)
+        let elapsed_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000u64
+        st_old.trigger()
+        let _ = std.sys.Thread.join(move t_old)
+        st_old.release()
+        std.sync.Shared.release_mutex(move s_old)
+        assert r_old.is_err()
+        assert elapsed_ms < 500u64
+        assert tap_rx.try_recv().is_err()
+
+        // Case E: 404 & 500 errors handled cleanly without crashing.
+        let (p_404, s_404, st_404, t_404) = spawn_standin_node("", StandinMode.Always404, 0u64, 0u64, [])?
+        let r_404 = fetch_hole_from_node("http://127.0.0.1:${p_404}", "", hole, 2_000_000_000u64, tap_tx, tap_stats, stop_flag)
+        st_404.trigger()
+        let _ = std.sys.Thread.join(move t_404)
+        st_404.release()
+        std.sync.Shared.release_mutex(move s_404)
+        assert r_404.is_err()
+
+        let (p_500, s_500, st_500, t_500) = spawn_standin_node("", StandinMode.Always500, 0u64, 0u64, [])?
+        let r_500 = fetch_hole_from_node("http://127.0.0.1:${p_500}", "", hole, 2_000_000_000u64, tap_tx, tap_stats, stop_flag)
+        st_500.trigger()
+        let _ = std.sys.Thread.join(move t_500)
+        st_500.release()
+        std.sync.Shared.release_mutex(move s_500)
+        assert r_500.is_err()
+
+        // Closed / unreachable loopback port fails cleanly (ECONNREFUSED) without hanging or crashing.
+        let r_dead = fetch_hole_from_node("http://127.0.0.1:${p_500}", "", hole, 2_000_000_000u64, tap_tx, tap_stats, stop_flag)
+        assert r_dead.is_err()
+
+        // Case F: Backpressure wait on a tiny capacity-1 channel -> zero frames dropped!
+        let tiny_ch = std.sync.Channel.new<Vec<u8>>(1u64)
+        let tiny_tx = tiny_ch.sink()
+        let tiny_stats = evloop.BackpressureStats.new()
+        defer tiny_tx.release()
+        defer tiny_stats.release()
+        defer {
+            tiny_ch.close()
+            tiny_ch.release()
+        }
+
+        let (p_bp, s_bp, st_bp, t_bp) = spawn_standin_node(
+            "bp-key",
+            StandinMode.CloseDelimited,
+            1_000u64,
+            1_010u64,
+            [(1_003u64, 1_002u64), (1_004u64, 1_003u64), (1_005u64, 1_004u64), (1_006u64, 1_005u64)],
+        )?
+        defer {
+            st_bp.trigger()
+            let _ = std.sys.Thread.join(move t_bp)
+            st_bp.release()
+            std.sync.Shared.release_mutex(move s_bp)
+        }
+
+        let tiny_rx = tiny_ch.with_receiver { r => r.share() }
+        let drainer = match std.sys.Thread.spawn(
+            DelayedDrainArg { rx: move tiny_rx, stats: tiny_stats.share(), expect: 4u64 },
+            std.sys.Thread.Options { name: .Some("test-bp-drain"), stack_bytes: .None },
+            delayed_drain_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, error }) => {
+                let DelayedDrainArg { rx: r2, stats: s2, expect: _ } = move ret
+                r2.release()
+                s2.release()
+                fail error
+            },
+        }
+        let r_bp = fetch_hole_from_node(
+            "http://127.0.0.1:${p_bp}",
+            "bp-key",
+            hole,
+            5_000_000_000u64,
+            tiny_tx,
+            tiny_stats,
+            stop_flag,
+        )
+        let drained = std.sys.Thread.join(move drainer)
+        assert r_bp == .Ok((4u64, 1_000u64))
+        assert drained == 4u64
+        assert tiny_stats.snapshot().enqueued == 4u64
+        assert tiny_stats.snapshot().completed == 4u64
+        assert tiny_stats.snapshot().rejected_full == 0u64
+    }
+}
+
+// ============================================================================
+// Test 5: Live `start_live_replay_worker` OS Thread End-to-End & <= 1 s Shutdown
+// ============================================================================
+
+test "live replay: start_live_replay_worker recovers hole + drop-in file on OS thread and stops within <= 1 s" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_lr_live_thread")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let state_dir = std.path.join(tmp.path(), "db")
+        let missed_dir = resolve_missed_dir(state_dir)
+        std.sys.Fs.make_dir_all(missed_dir)?
+
+        let hist = history.HistoryStore.open(std.path.join(state_dir, "history"), 0u64)?
+        let hist_lock = std.sync.Shared.new_mutex(move hist)
+        defer std.sync.Shared.release_mutex(move hist_lock)
+
+        // Create a hole at slot 5003: blocks at 5001, 5002, and 5004 (parent 5003).
+        lr_put_block(hist_lock, 5_001u64, 5_000u64, lr_blockhash(5_001u64), 1_767_005_001i64)
+        lr_put_block(hist_lock, 5_002u64, 5_001u64, lr_blockhash(5_002u64), 1_767_005_002i64)
+        lr_put_block(hist_lock, 5_004u64, 5_003u64, lr_blockhash(5_004u64), 1_767_005_004i64)
+
+        // Place an already-quiet drop-in file `missed/block_999.btap`.
+        let drop_path = std.path.join(missed_dir, "block_999.btap")
+        let drop_taken = std.path.join(missed_dir, "block_999.taken")
+        let drop_wrong_taken = std.path.join(missed_dir, "block_999.btap.taken")
+        std.sys.Fs.write(drop_path, lr_make_block_frame(999u64, 998u64))?
+        let old_ts = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 25_000_000_000i64 }
+        std.sys.Fs.set_times(drop_path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: old_ts })?
+
+        // Start real loopback stand-in node serving slot 5003 with `X-Send-Key`.
+        let (port, node_lock, node_stop, node_thread) = spawn_standin_node(
+            "live-thread-key",
+            StandinMode.CloseDelimited,
+            5_000u64,
+            5_004u64,
+            [(5_003u64, 5_002u64)],
+        )?
+        defer {
+            node_stop.trigger()
+            let _ = std.sys.Thread.join(move node_thread)
+            node_stop.release()
+            std.sync.Shared.release_mutex(move node_lock)
+        }
+
+        let cfg = ServerConfig.default_with_dir(state_dir)
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = "live-thread-key"
+
+        let tap_ch = std.sync.Channel.new<Vec<u8>>(32u64)
+        let tap_tx = tap_ch.sink()
+        let tap_rx = tap_ch.with_receiver { r => r.share() }
+        let tap_stats = evloop.BackpressureStats.new()
+        let meta_cell = lr_empty_meta_cell(false)
+        let stop_flag = evloop.StopFlag.new()
+        defer tap_tx.release()
+        defer tap_rx.release()
+        defer tap_stats.release()
+        defer meta_cell.release()
+        defer stop_flag.release()
+        defer {
+            tap_ch.close()
+            tap_ch.release()
+        }
+
+        let worker_opt = start_live_replay_worker(cfg, tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+        assert worker_opt is .Some(_)
+        let .Some(worker_thread) = move worker_opt else { assert false; return }
+
+        // Wait up to 4 seconds for the 1 s worker to take `block_999.btap` (round 1 @ 1 s) and fetch slot 5003 (round 2 @ 2 s).
+        let saw_999 = false
+        let saw_5003 = false
+        let deadline_ns = std.sys.Clock.now().saturating_add(4_500_000_000u64)
+        while !(saw_999 && saw_5003) && std.sys.Clock.now() < deadline_ns {
+            match tap_rx.recv_timeout(100_000_000u64) {
+                .Ok(raw) => {
+                    tap_stats.record_completed()
+                    if (try tap.decode_btap_frame(raw.view_of())) is .Ok((.Block { slot, .. }, _)) {
+                        if slot == 999u64 {
+                            saw_999 = true
+                        }
+                        if slot == 5_003u64 {
+                            let _ = lr_commit_wire_frame(hist_lock, raw.view_of())
+                            saw_5003 = true
+                        }
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        // Clean shutdown MUST exit within <= 1 s!
+        let stop_t0 = std.sys.Clock.now()
+        stop_flag.trigger()
+        let frames_sent = std.sys.Thread.join(move worker_thread)
+        let stop_ms = std.sys.Clock.now().saturating_sub(stop_t0) / 1_000_000u64
+
+        assert saw_999
+        assert saw_5003
+        assert !(std.sys.Fs.exists(drop_path)?)
+        assert std.sys.Fs.exists(drop_taken)?
+        assert !(std.sys.Fs.exists(drop_wrong_taken)?)
+        assert hist_lock.with_mutex { h => scan_history_holes_ram(h, LIVE_REPLAY_REACH_SLOTS).is_empty() }
+        assert stop_ms < 1_000u64
+        assert frames_sent >= 2u64
+    }
+}
+
+// ============================================================================
+// Test 6: Straddling 6,000-Slot Boundary & Wide Partial-Fill Recheck (J1)
+// ============================================================================
+
+priv fn lr_meta_cell_large_epoch() -> evloop.PublishedCell<LiveMetaView> {
+    let bm = bank.BankManifest.empty()
+    bm.epoch_schedule = bank.EpochSchedule {
+        slots_per_epoch: 16_384u64,
+        leader_schedule_slot_offset: 16_384u64,
+        warmup: false,
+        first_normal_epoch: 0u64,
+        first_normal_slot: 0u64,
+    }
+    bm.epoch_stakes.push((0u64, [
+        bank.EpochVoteStake {
+            vote_pubkey: lr_test_key(0xE1u8, 1u64),
+            node_pubkey: lr_test_key(0xF1u8, 1u64),
+            stake: 3_000_000u64,
+            bls_pubkey: .None,
+        },
+    ]))
+    evloop.PublishedCell.new(LiveMetaView {
+        exact: tap.ExactState.new(0u64, 0u64),
+        bank_state: move bm,
+        head_slot: 0u64,
+        exact_slot: 0u64,
+        base_slot: 0u64,
+        tip_slot: 0u64,
+        first_slot: 0u64,
+        settled_slot: 0u64,
+        deadline_slot: 0u64,
+        block_height: 0u64,
+        tx_count_total: 0u64,
+        latest_blockhash: .None,
+        recent_blocks: [],
+        snapshot_status: "idle",
+        snapshot_last_error: .None,
+        snapshot_accounts_loaded: 0u64,
+        snapshot_bytes_loaded: 0u64,
+        blocks_ingested: 0u64,
+        txs_ingested: 0u64,
+        identity_b58: "",
+        lost_count: 0u64,
+        exact_covers_all: true,
+        exact_lists_exact: true,
+        exact_missing_block: .None,
+        exact_step_count: 0u64,
+        exact_contiguous_slot: 0u64,
+        exact_full_slot: 0u64,
+        heal_counters: tap.HealCounters {
+            accounts: 0u64,
+            changed: 0u64,
+            closed: 0u64,
+            silent: 0u64,
+            silent_now: 0u64,
+            as_before: 0u64,
+            untold: 0u64,
+            untold_example: .None,
+        },
+        absent_corrected: 0u64,
+        last_window: tap.LastWindow.empty(0u64),
+    })
+}
+
+test "live replay: hole straddling 6000-slot window stays in missed/wanted and shrinks cleanly across >128-slot fill" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_lr_straddle")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let state_dir = std.path.join(tmp.path(), "db")
+        let missed_dir = resolve_missed_dir(state_dir)
+        let hist = history.HistoryStore.open(std.path.join(state_dir, "history"), 0u64)?
+        let hist_lock = std.sync.Shared.new_mutex(move hist)
+        defer std.sync.Shared.release_mutex(move hist_lock)
+
+        // Create a 210-slot hole [3801, 4010] (before=3800, after=4011) while tip=9700 (min_recent=3700).
+        lr_put_block(hist_lock, 3_799u64, 3_798u64, lr_blockhash(3_799u64), 1_767_003_799i64)
+        lr_put_block(hist_lock, 3_800u64, 3_799u64, lr_blockhash(3_800u64), 1_767_003_800i64)
+        lr_put_block(hist_lock, 4_011u64, 4_010u64, lr_blockhash(4_011u64), 1_767_004_011i64)
+        lr_put_block(hist_lock, 9_700u64, 4_011u64, lr_blockhash(9_700u64), 1_767_009_700i64)
+
+        let cfg = ServerConfig.default_with_dir(state_dir)
+        cfg.node_url = ""
+        let tap_ch = std.sync.Channel.new<Vec<u8>>(8u64)
+        let tap_tx = tap_ch.sink()
+        let tap_stats = evloop.BackpressureStats.new()
+        let meta_cell = lr_meta_cell_large_epoch()
+        let stop_flag = evloop.StopFlag.new()
+        defer tap_tx.release()
+        defer tap_stats.release()
+        defer meta_cell.release()
+        defer stop_flag.release()
+        defer {
+            tap_ch.close()
+            tap_ch.release()
+        }
+
+        let replay = LiveReplayState.new(cfg)
+        replay.look_every_ns = 0u64
+        replay.quiet_ns = 0u64
+        // Graduate hole [3801, 4010] via 6 rounds while it is still inside [3700, 9700].
+        for _ in 0u64..6u64 {
+            replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+        }
+        let wanted_path = std.path.join(missed_dir, "wanted")
+        let bh3800 = codec.key_to_base58(lr_blockhash(3_800u64))
+        let bh4011 = codec.key_to_base58(lr_blockhash(4_011u64))
+        let w1 = std.sys.Fs.read_text(wanted_path)?
+        assert w1.contains("gap 3800 ${bh3800} 4011 ${bh4011}\n")
+
+        // Advance tip to 9900 -> min_recent = 3900:
+        // Hole [3801, 4010] now STRADDLES the 6,000-slot boundary (`3800 < 3900 <= 4011`)!
+        lr_put_block(hist_lock, 9_900u64, 9_700u64, lr_blockhash(9_900u64), 1_767_009_900i64)
+        // Confirm `scan_history_holes_ram` alone misses the straddling hole:
+        let recent_only = hist_lock.with_mutex { h => scan_history_holes_ram(h, LIVE_REPLAY_REACH_SLOTS) }
+        assert recent_only.is_empty()
+
+        // Yet `run_round` MUST preserve the straddling hole in `missed/wanted`!
+        replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+        let w_straddle = std.sys.Fs.read_text(wanted_path)?
+        assert w_straddle.contains("gap 3800 ${bh3800} 4011 ${bh4011}\n")
+
+        // Partially fill lower end (3801..=3810), which is 200 slots below 4010 (> old 128-slot probe limit!).
+        for s in 3_801u64..=3_810u64 {
+            lr_put_block(hist_lock, s, s - 1u64, lr_blockhash(s), 1_767_000_000i64 + s.to_i64())
+        }
+        replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+        let bh3810 = codec.key_to_base58(lr_blockhash(3_810u64))
+        let w_shrunk = std.sys.Fs.read_text(wanted_path)?
+        assert !(w_shrunk.contains("gap 3800 "))
+        assert w_shrunk.contains("gap 3810 ${bh3810} 4011 ${bh4011}\n")
+
+        // Fill the remaining slots 3811..=4010 -> hole closes completely and `missed/wanted` clears!
+        for s in 3_811u64..=4_010u64 {
+            lr_put_block(hist_lock, s, s - 1u64, lr_blockhash(s), 1_767_000_000i64 + s.to_i64())
+        }
+        replay.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+        assert std.sys.Fs.read_text(wanted_path)? == ""
+    }
+}
+
+// ============================================================================
+// Test 7: Multi-Frame Buffer Near Cap + `last_act` Refresh Under Backpressure (J4)
+// ============================================================================
+
+priv linear struct SlowFirstDrainArg {
+    rx: std.sync.Receiver<Vec<u8>>
+    stats: evloop.BackpressureStats
+    first_delay_ms: u64
+    expect: u64
+}
+
+priv fn slow_first_drain_entry(move arg: SlowFirstDrainArg) -> u64 {
+    let SlowFirstDrainArg { rx, stats, first_delay_ms, expect } = move arg
+    defer rx.release()
+    defer stats.release()
+    lr_sleep_ms(first_delay_ms)
+    let got: u64 = 0u64
+    while got < expect {
+        match rx.recv_timeout(2_000_000_000u64) {
+            .Ok(_) => {
+                stats.record_completed()
+                got += 1u64
+            },
+            .Err(_) => break,
+        }
+    }
+    got
+}
+
+test "live replay: drains multi-frame streams near frame cap incrementally and refreshes last_act after backpressure" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tap_ch = std.sync.Channel.new<Vec<u8>>(16u64)
+        let tap_tx = tap_ch.sink()
+        let tap_rx = tap_ch.with_receiver { r => r.share() }
+        let tap_stats = evloop.BackpressureStats.new()
+        let stop_flag = evloop.StopFlag.new()
+        defer tap_tx.release()
+        defer tap_rx.release()
+        defer tap_stats.release()
+        defer stop_flag.release()
+        defer {
+            tap_ch.close()
+            tap_ch.release()
+        }
+
+        // Part A: Three valid frames concatenated in one buffer where total > small_cap > single frame!
+        let f1 = lr_make_block_frame(7_001u64, 7_000u64)
+        let f2 = lr_make_block_frame(7_002u64, 7_001u64)
+        let f3 = lr_make_block_frame(7_003u64, 7_002u64)
+        let small_cap = f1.len() + 8u64
+        assert f1.len() + f2.len() + f3.len() > small_cap
+
+        // A1: Plain (Content-Length / Close-Delimited) incremental drain.
+        let plain_net = std.bytes.Bytes.new()
+        plain_net.push_bytes(f1.view_of())
+        plain_net.push_bytes(f2.view_of())
+        plain_net.push_bytes(f3.view_of())
+        let plain_total = plain_net.len()
+        let plain_fb = std.bytes.Bytes.new()
+        let last_act1 = std.sys.Clock.now()
+        let plain_res = replay_drain_plain_bytes(
+            mut plain_net,
+            mut plain_fb,
+            plain_total,
+            small_cap,
+            tap_tx,
+            tap_stats,
+            stop_flag,
+            mut last_act1,
+        )
+        assert plain_res == .Ok((plain_total, 3u64))
+        assert plain_net.is_empty()
+        assert plain_fb.is_empty()
+        let plain_got: u64 = 0u64
+        while tap_rx.try_recv() is .Ok(_) {
+            tap_stats.record_completed()
+            plain_got += 1u64
+        }
+        assert plain_got == 3u64
+
+        // A2: Chunked incremental drain with all 3 frames in one HTTP chunk exceeding `small_cap`.
+        let raw_all = std.bytes.Bytes.new()
+        raw_all.push_bytes(f1.view_of())
+        raw_all.push_bytes(f2.view_of())
+        raw_all.push_bytes(f3.view_of())
+        let chunk_wire = std.bytes.Bytes.new()
+        chunk_wire.push_hex(raw_all.len(), 1u64, std.enc.Case.Lower)
+        chunk_wire.push_str("\r\n")
+        chunk_wire.push_bytes(raw_all.view_of())
+        chunk_wire.push_str("\r\n0\r\n\r\n")
+
+        let dec = ReplayChunkDecoder {
+            in_size_line: true,
+            chunk_rem: 0u64,
+            need_crlf: false,
+            done: false,
+            chunks_seen: 0u64,
+            total_bytes: 0u64,
+        }
+        let chunk_fb = std.bytes.Bytes.new()
+        let last_act2 = std.sys.Clock.now()
+        let chunk_res = replay_drain_chunked_bytes(
+            mut dec,
+            mut chunk_wire,
+            mut chunk_fb,
+            LIVE_REPLAY_MAX_CONTENT_LENGTH,
+            small_cap,
+            tap_tx,
+            tap_stats,
+            stop_flag,
+            mut last_act2,
+        )
+        assert chunk_res == .Ok(3u64)
+        assert dec.done
+        assert chunk_fb.is_empty()
+        let chunk_got: u64 = 0u64
+        while tap_rx.try_recv() is .Ok(_) {
+            tap_stats.record_completed()
+            chunk_got += 1u64
+        }
+        assert chunk_got == 3u64
+
+        // Part B: Backpressure on cap-1 `tap_tx` lasting 280 ms (> 220 ms `silence_ns`) refreshes
+        // `last_act` so waiting ~70 ms for the second batch from the node does NOT trip silence timeout!
+        let tiny_ch = std.sync.Channel.new<Vec<u8>>(1u64)
+        let tiny_tx = tiny_ch.sink()
+        let tiny_stats = evloop.BackpressureStats.new()
+        defer tiny_tx.release()
+        defer tiny_stats.release()
+        defer {
+            tiny_ch.close()
+            tiny_ch.release()
+        }
+
+        let (p_pb, s_pb, st_pb, t_pb) = spawn_standin_node(
+            "pb-key",
+            StandinMode.PausedTwoBatches,
+            1_000u64,
+            1_010u64,
+            [(1_003u64, 1_002u64), (1_004u64, 1_003u64), (1_005u64, 1_004u64), (1_006u64, 1_005u64)],
+        )?
+        defer {
+            st_pb.trigger()
+            let _ = std.sys.Thread.join(move t_pb)
+            st_pb.release()
+            std.sync.Shared.release_mutex(move s_pb)
+        }
+
+        let tiny_rx = tiny_ch.with_receiver { r => r.share() }
+        let drainer = match std.sys.Thread.spawn(
+            SlowFirstDrainArg {
+                rx: move tiny_rx,
+                stats: tiny_stats.share(),
+                first_delay_ms: 280u64,
+                expect: 4u64,
+            },
+            std.sys.Thread.Options { name: .Some("test-bp-last-act"), stack_bytes: .None },
+            slow_first_drain_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, error }) => {
+                let SlowFirstDrainArg { rx: r2, stats: s2, .. } = move ret
+                r2.release()
+                s2.release()
+                fail error
+            },
+        }
+        let hole = ReplayHole {
+            from: 1_003u64,
+            to: 1_006u64,
+            before_slot: 1_002u64,
+            before_blockhash: lr_blockhash(1_002u64),
+            after_slot: 1_007u64,
+            after_blockhash: lr_blockhash(1_007u64),
+        }
+        let r_pb = fetch_hole_from_node(
+            "http://127.0.0.1:${p_pb}",
+            "pb-key",
+            hole,
+            220_000_000u64, // 220 ms silence timeout (< 280 ms backpressure wait!)
+            tiny_tx,
+            tiny_stats,
+            stop_flag,
+        )
+        let drained = std.sys.Thread.join(move drainer)
+        assert r_pb == .Ok((4u64, 1_000u64))
+        assert drained == 4u64
+        assert tiny_stats.snapshot().enqueued == 4u64
+    }
+}

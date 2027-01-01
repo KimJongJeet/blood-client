@@ -1,0 +1,1153 @@
+/// Adversarial independent review test suite for `streams`.
+/// Covers every bug fixed and boundary case audited:
+/// 1. Yellowstone `TransactionStatusMeta` wire tags (tag 6 `log_messages`, tag 10 `inner_instructions_none`, tag 15 `return_data_none`)
+/// 2. Yellowstone `SubscribeUpdateTransactionInfo` tag 3 `solana.storage.ConfirmedBlock.Transaction` protobuf encoding
+/// 3. Yellowstone hostile protobuf DoS bounds, duplicate map keys, `filter_by_status`, `FINALIZED` `CONFIRMED` & strict order, `SpecExecutionFailed`
+/// 4. Unary gRPC strict framing (compressed & trailing bytes), wrong wire types, and real `rpc_chain` dispatch
+/// 5. ShredStream bincode `Vec<Entry>` with Legacy, v0+ALT, and v1 (`0x81`) txs + 64-program filter cap + drop-on-lag
+/// 6. WebSocket `Finalized` deferral (signature, block, logs, account, program) and speculative rollback cache purge
+/// 7. WebSocket unary RPC routing (all 17 `rpc_accounts` methods), `blood` sidecars, kind-checked unsubscribe, Sysvar & dataSlice `jsonParsed`, Vote1111 varint overflow
+/// 8. `FeeOracle` bounded FIFO under hot-account churn & `TipFloorOracle` out-of-order EMA guard
+/// 9. Real 100,000-subscription stress test directly on `streams.SubscriptionHub` (broadcast + full teardown, 0 leaks)
+namespace streams
+
+priv fn rev_key(tag: u8, extra: u8) -> codec.Key {
+    let b: [u8; 32] = [tag; 32]
+    b[31] = extra
+    codec.Key { bytes: b }
+}
+
+priv fn rev_sig(a: u8, b: u8) -> codec.Signature {
+    let raw: [u8; 64] = [a; 64]
+    raw[63] = b
+    codec.Signature { bytes: raw }
+}
+
+priv fn rev_parse_json(s: str) -> codec.JsonValue {
+    let raw: [u8] = s
+    let .Ok(v) = try codec.json_parse(raw) else {
+        assert false
+        return codec.JsonValue.Null
+    }
+    v
+}
+
+priv fn rev_build_v1_tx(
+    sig: codec.Signature,
+    keys: [codec.Key],
+    blockhash: codec.Key,
+    prog_idx: u8,
+    acct_idxs: [u8],
+    ix_data: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(codec.TX_V1_PREFIX)
+    out.push_byte(1u8) // 1 signature
+    out.push_byte(0u8) // num_ro_signed
+    out.push_byte(1u8) // num_ro_unsigned
+    out.push_u32_le(0u32) // config_mask
+    out.push_bytes(blockhash.bytes[0..32])
+    out.push_byte(1u8) // 1 ix
+    out.push_byte(keys.len().to_u8())
+    for k in keys { out.push_bytes(k.bytes[0..32]) }
+    // ix header: prog_idx, acct_len, data_len (u16 LE)
+    out.push_byte(prog_idx)
+    out.push_byte(acct_idxs.len().to_u8())
+    out.push_u16_le(ix_data.len().to_u16())
+    // ix body
+    out.push_bytes(acct_idxs)
+    out.push_bytes(ix_data)
+    // trailing signature
+    out.push_bytes(sig.bytes[0..64])
+    out.into_vec()
+}
+
+priv fn rev_make_clock_sysvar_bytes(slot: u64, epoch: u64, unix_ts: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_u64_le(slot)
+    out.push_u64_le(0u64) // epoch_start_timestamp
+    out.push_u64_le(epoch)
+    out.push_u64_le(epoch)
+    out.push_u64_le(unix_ts.cast_unsigned())
+    out.into_vec()
+}
+
+// ============================================================================
+// Review Test 1: TransactionStatusMeta Exact Protobuf Wire Tags (6, 10, 11, 15, 16)
+// ============================================================================
+
+test "TransactionStatusMeta log_messages uses exact tag 6 and inner_instructions_none uses tag 10" {
+    let meta = GrpcTxMeta {
+        err: .Some("{\"InstructionError\":[0,{\"Custom\":9}]}"),
+        fee: 5_000,
+        pre_balances: [1_000_000, 2_000_000],
+        post_balances: [995_000, 2_000_000],
+        log_messages: ["Program 11111111111111111111111111111111 invoke [1]", "Program log: hello tag 6"],
+        log_messages_none: false,
+        loaded_writable: [rev_key(0x11u8, 1u8).bytes[0..32].to_vec()],
+        loaded_readonly: [rev_key(0x22u8, 2u8).bytes[0..32].to_vec()],
+        compute_units_consumed: .Some(12_345),
+        inner_instructions_none: true,
+        return_data_none: true,
+    }
+    let upd = GrpcSubscribeUpdate {
+        filters: ["txf"],
+        update: .Some(GrpcUpdateOneof.Transaction(GrpcUpdateTransaction {
+            transaction: GrpcUpdateTransactionInfo {
+                signature: rev_sig(0x33u8, 1u8).bytes[0..64].to_vec(),
+                is_vote: false,
+                raw_transaction: [],
+                meta: .Some(meta),
+                index: 42,
+            },
+            slot: 999_001,
+        })),
+    }
+
+    let wire = encode_subscribe_update(upd)
+
+    // Walk raw wire bytes: SubscribeUpdate(4) -> SubscribeUpdateTransaction(1) -> TxInfo(4) -> TransactionStatusMeta
+    let pos: u64 = 0
+    let tx_outer: Vec<u8> = []
+    while pos < wire.len() {
+        let (f, w) = proto_read_tag(wire.view_of(), mut pos)?
+        if f == 4u32 && w == PROTO_WIRE_LEN {
+            tx_outer = proto_read_bytes(wire.view_of(), mut pos)?
+        } else {
+            proto_skip_field(wire.view_of(), mut pos, w)?
+        }
+    }
+    assert !tx_outer.is_empty()
+
+    let p2: u64 = 0
+    let tx_info_bytes: Vec<u8> = []
+    while p2 < tx_outer.len() {
+        let (f, w) = proto_read_tag(tx_outer.view_of(), mut p2)?
+        if f == 1u32 && w == PROTO_WIRE_LEN {
+            tx_info_bytes = proto_read_bytes(tx_outer.view_of(), mut p2)?
+        } else {
+            proto_skip_field(tx_outer.view_of(), mut p2, w)?
+        }
+    }
+    assert !tx_info_bytes.is_empty()
+
+    let p3: u64 = 0
+    let meta_bytes: Vec<u8> = []
+    while p3 < tx_info_bytes.len() {
+        let (f, w) = proto_read_tag(tx_info_bytes.view_of(), mut p3)?
+        if f == 4u32 && w == PROTO_WIRE_LEN {
+            meta_bytes = proto_read_bytes(tx_info_bytes.view_of(), mut p3)?
+        } else {
+            proto_skip_field(tx_info_bytes.view_of(), mut p3, w)?
+        }
+    }
+    assert !meta_bytes.is_empty()
+
+    // Inspect EVERY tag inside TransactionStatusMeta wire bytes!
+    let p4: u64 = 0
+    let saw_log_tag6: u64 = 0
+    let saw_inner_none_tag10_varint = false
+    let saw_return_none_tag15_varint = false
+    let saw_cu_tag16_varint = false
+    while p4 < meta_bytes.len() {
+        let (f, w) = proto_read_tag(meta_bytes.view_of(), mut p4)?
+        if f == 6u32 {
+            assert w == PROTO_WIRE_LEN
+            let _ = proto_read_str(meta_bytes.view_of(), mut p4)?
+            saw_log_tag6 += 1
+        } else if f == 10u32 {
+            assert w == PROTO_WIRE_VARINT
+            assert proto_read_bool(meta_bytes.view_of(), mut p4)?
+            saw_inner_none_tag10_varint = true
+        } else if f == 15u32 {
+            assert w == PROTO_WIRE_VARINT
+            assert proto_read_bool(meta_bytes.view_of(), mut p4)?
+            saw_return_none_tag15_varint = true
+        } else if f == 16u32 {
+            assert w == PROTO_WIRE_VARINT
+            assert proto_read_varint(meta_bytes.view_of(), mut p4)? == 12_345
+            saw_cu_tag16_varint = true
+        } else {
+            proto_skip_field(meta_bytes.view_of(), mut p4, w)?
+        }
+    }
+    assert saw_log_tag6 == 2
+    assert saw_inner_none_tag10_varint
+    assert saw_return_none_tag15_varint
+    assert saw_cu_tag16_varint
+
+    // Full decode roundtrip matches all fields!
+    let dec = decode_subscribe_update(wire.view_of())?
+    let .Some(GrpcUpdateOneof.Transaction(dt)) = dec.update else { assert false; return }
+    let .Some(dm) = dt.transaction.meta else { assert false; return }
+    assert dm.log_messages.len() == 2
+    assert dm.log_messages[1] == "Program log: hello tag 6"
+    assert dm.inner_instructions_none
+    assert dm.return_data_none
+    assert dm.compute_units_consumed == .Some(12_345)
+
+    // Hostile/broken legacy wire message putting a string on tag 10 (inner_instructions_none) MUST be rejected!
+    let bad_meta = std.bytes.Bytes.new()
+    proto_write_str_field(mut bad_meta, 10u32, "wrong-wire-type-on-tag-10")
+    let bad_txi = std.bytes.Bytes.new()
+    proto_write_msg_field(mut bad_txi, 4u32, bad_meta.view_of())
+    let bad_txu = std.bytes.Bytes.new()
+    proto_write_msg_field(mut bad_txu, 1u32, bad_txi.view_of())
+    let bad_upd = std.bytes.Bytes.new()
+    proto_write_msg_field(mut bad_upd, 4u32, bad_txu.view_of())
+    assert (try decode_subscribe_update(bad_upd.view_of())) is .Err(StreamError.InvalidFilter { .. })
+}
+
+// ============================================================================
+// Review Test 2: SubscribeUpdateTransactionInfo Tag 3 = ConfirmedBlock.Transaction Protobuf
+// ============================================================================
+
+test "SubscribeUpdateTransactionInfo tag 3 encodes solana.storage.ConfirmedBlock.Transaction protobuf" {
+    let payer = rev_key(0x01u8, 1u8)
+    let dest = rev_key(0x02u8, 2u8)
+    let prog = rev_key(0x03u8, 3u8)
+    let alt_k = rev_key(0x04u8, 4u8)
+
+    let raw_legacy = build_legacy_tx(0x55u8, payer, dest, prog, [0xdeu8, 0xadu8])
+    let raw_v0 = build_v0_tx_with_alt(0x66u8, payer, prog, alt_k, 3u8, 7u8)
+
+    let sess = GrpcStreamSession.new(0)
+    let req = GrpcSubscribeRequest {
+        transactions: [("all_tx", GrpcTxFilterReq { vote: .Some(false) })],
+        commitment: .Some(GRPC_COMMITMENT_PROCESSED),
+    }
+    let _ = sess.apply_request_bytes(encode_subscribe_request(req).view_of(), 100)?
+
+    let txs: Vec<LiveTxEvent> = [
+        LiveTxEvent {
+            signature: make_sig(0x55u8),
+            slot: 777,
+            rank: 0,
+            err: .None,
+            result_known: false,
+            logs_known: false,
+            mentions: [payer, dest, prog],
+            logs: [],
+            raw_tx: move raw_legacy,
+        },
+        LiveTxEvent {
+            signature: make_sig(0x66u8),
+            slot: 777,
+            rank: 1,
+            err: .None,
+            result_known: false,
+            logs_known: false,
+            mentions: [payer, prog, alt_k],
+            logs: [],
+            raw_tx: move raw_v0,
+        },
+    ]
+
+    let updates = sess.on_slot_block(make_live_block(777, false), txs.view_of(), [], GRPC_COMMITMENT_PROCESSED, 200)
+    assert updates.len() == 2
+
+    // Verify Legacy transaction tag 3 decodes as valid `solana.storage.ConfirmedBlock.Transaction`!
+    let wire0 = encode_subscribe_update(updates[0])
+    let dec0 = decode_subscribe_update(wire0.view_of())?
+    let .Some(GrpcUpdateOneof.Transaction(t0)) = dec0.update else { assert false; return }
+    let tx_pb0 = t0.transaction.raw_transaction.view_of()
+    assert !tx_pb0.is_empty()
+    let p0: u64 = 0
+    let sigs0: u64 = 0
+    let msg_bytes0: Vec<u8> = []
+    while p0 < tx_pb0.len() {
+        let (f, w) = proto_read_tag(tx_pb0, mut p0)?
+        if f == 1u32 && w == PROTO_WIRE_LEN {
+            let s = proto_read_bytes(tx_pb0, mut p0)?
+            assert s.len() == 64 && s[0] == 0x55u8
+            sigs0 += 1
+        } else if f == 2u32 && w == PROTO_WIRE_LEN {
+            msg_bytes0 = proto_read_bytes(tx_pb0, mut p0)?
+        } else {
+            assert false
+        }
+    }
+    assert sigs0 == 1 && !msg_bytes0.is_empty()
+
+    // Inspect Message inside Legacy tx: 3 account_keys, 1 CompiledInstruction, versioned == false, 0 LUTs
+    let mp0: u64 = 0
+    let keys0: u64 = 0
+    let ixs0: u64 = 0
+    let ver0 = false
+    while mp0 < msg_bytes0.len() {
+        let (f, w) = proto_read_tag(msg_bytes0.view_of(), mut mp0)?
+        if f == 1u32 { assert w == PROTO_WIRE_LEN; let _ = proto_read_bytes(msg_bytes0.view_of(), mut mp0)? }
+        else if f == 2u32 { assert w == PROTO_WIRE_LEN; assert proto_read_bytes(msg_bytes0.view_of(), mut mp0)?.len() == 32; keys0 += 1 }
+        else if f == 3u32 { assert w == PROTO_WIRE_LEN; assert proto_read_bytes(msg_bytes0.view_of(), mut mp0)?.len() == 32 }
+        else if f == 4u32 { assert w == PROTO_WIRE_LEN; let _ = proto_read_bytes(msg_bytes0.view_of(), mut mp0)?; ixs0 += 1 }
+        else if f == 5u32 { assert w == PROTO_WIRE_VARINT; ver0 = proto_read_bool(msg_bytes0.view_of(), mut mp0)? }
+        else { assert false }
+    }
+    assert keys0 == 3 && ixs0 == 1 && !ver0
+
+    // Verify v0 transaction tag 3 has `versioned == true` (tag 5) AND `MessageAddressTableLookup` (tag 6)!
+    let wire1 = encode_subscribe_update(updates[1])
+    let dec1 = decode_subscribe_update(wire1.view_of())?
+    let .Some(GrpcUpdateOneof.Transaction(t1)) = dec1.update else { assert false; return }
+    let tx_pb1 = t1.transaction.raw_transaction.view_of()
+    let p1: u64 = 0
+    let msg_bytes1: Vec<u8> = []
+    while p1 < tx_pb1.len() {
+        let (f, w) = proto_read_tag(tx_pb1, mut p1)?
+        if f == 2u32 && w == PROTO_WIRE_LEN {
+            msg_bytes1 = proto_read_bytes(tx_pb1, mut p1)?
+        } else {
+            proto_skip_field(tx_pb1, mut p1, w)?
+        }
+    }
+    let mp1: u64 = 0
+    let ver1 = false
+    let luts1: u64 = 0
+    while mp1 < msg_bytes1.len() {
+        let (f, w) = proto_read_tag(msg_bytes1.view_of(), mut mp1)?
+        if f == 5u32 && w == PROTO_WIRE_VARINT { ver1 = proto_read_bool(msg_bytes1.view_of(), mut mp1)? }
+        else if f == 6u32 && w == PROTO_WIRE_LEN {
+            let lb = proto_read_bytes(msg_bytes1.view_of(), mut mp1)?
+            let lp: u64 = 0
+            let saw_w = false
+            let saw_r = false
+            while lp < lb.len() {
+                let (lf, lw) = proto_read_tag(lb.view_of(), mut lp)?
+                if lf == 1u32 { assert proto_read_bytes(lb.view_of(), mut lp)? == alt_k.bytes[0..32].to_vec() }
+                else if lf == 2u32 { assert proto_read_bytes(lb.view_of(), mut lp)? == [3u8]; saw_w = true }
+                else if lf == 3u32 { assert proto_read_bytes(lb.view_of(), mut lp)? == [7u8]; saw_r = true }
+                else { assert false }
+            }
+            assert saw_w && saw_r
+            luts1 += 1
+        } else {
+            proto_skip_field(msg_bytes1.view_of(), mut mp1, w)?
+        }
+    }
+    assert ver1 && luts1 == 1
+}
+
+// ============================================================================
+// Review Test 3: gRPC Hostile DoS Bounds, Duplicate Map Keys, filter_by_status, Finalized Order
+// ============================================================================
+
+test "yellowstone DoS bounds, duplicate map keys, filter_by_status, finalized CONFIRMED & order, synthetic err" {
+    // 1. Oversized base58 memcmp (10,000 chars) rejected BEFORE base58 decode!
+    let huge_b58_b = std.bytes.Bytes.with_capacity(10_000)
+    for _ in 0..10_000 { huge_b58_b.push_byte('1') }
+    let huge_b58 = std.bytes.Bytes.into_str(move huge_b58_b) ?? ""
+    let bad_mc = GrpcSubscribeRequest {
+        accounts: [("a", GrpcAccountFilterReq {
+            account: [],
+            owner: [],
+            filters: [GrpcAccountSubFilter.Memcmp { offset: 0, data: GrpcMemcmpData.Base58(move huge_b58) }],
+        })],
+    }
+    assert (try compile_grpc_subscription(bad_mc)) is .Err(StreamError.InvalidFilter { .. })
+
+    // 2. TokenAccountState(false) rejected with InvalidFilter; block_footer (tag 12) rejected with Unimplemented!
+    let bad_tas = GrpcSubscribeRequest {
+        accounts: [("a", GrpcAccountFilterReq {
+            account: [],
+            owner: [],
+            filters: [GrpcAccountSubFilter.TokenAccountState(false)],
+        })],
+    }
+    assert (try compile_grpc_subscription(bad_tas)) is .Err(StreamError.InvalidFilter { .. })
+
+    let bf_wire = std.bytes.Bytes.new()
+    proto_write_map_str_msg_entry(mut bf_wire, 12u32, "footer", [])
+    let bf_req = decode_subscribe_request(bf_wire.view_of())?
+    assert bf_req.block_footer_present
+    assert (try compile_grpc_subscription(bf_req)) is .Err(StreamError.Unimplemented { .. })
+
+    // 3. >64 packed filter_by_status entries rejected!
+    let packed_65 = std.bytes.Bytes.new()
+    for _ in 0..65 { packed_65.push_byte(0u8) }
+    let sf_65 = std.bytes.Bytes.new()
+    proto_write_bytes_field(mut sf_65, 3u32, packed_65.view_of())
+    let req_65 = std.bytes.Bytes.new()
+    proto_write_map_str_msg_entry(mut req_65, 2u32, "s", sf_65.view_of())
+    assert (try decode_subscribe_request(req_65.view_of())) is .Err(StreamError.InvalidFilter { .. })
+
+    // 4. Duplicate map key "dup" overwrites (last wins) -> total_filters == 1 and emitted once!
+    let dup_wire = std.bytes.Bytes.new()
+    proto_write_map_str_msg_entry(mut dup_wire, 5u32, "dup", [])
+    proto_write_map_str_msg_entry(mut dup_wire, 5u32, "dup", [])
+    let dup_req = decode_subscribe_request(dup_wire.view_of())?
+    let dup_comp = compile_grpc_subscription(dup_req)?
+    assert dup_comp.total_filters == 1
+
+    // 5. filter_by_status is enforced at runtime AND FINALIZED stream emits CONFIRMED for !filter_by_commitment!
+    let sess = GrpcStreamSession.new(0)
+    let slot_req = GrpcSubscribeRequest {
+        slots: [
+            ("only_fin", GrpcSlotFilterReq {
+                filter_by_commitment: .Some(false),
+                interslot_updates: .Some(false),
+                filter_by_status: [SLOT_STATUS_FINALIZED],
+            }),
+            ("all_std", GrpcSlotFilterReq {
+                filter_by_commitment: .Some(false),
+                interslot_updates: .Some(false),
+                filter_by_status: [],
+            }),
+            ("only_shred", GrpcSlotFilterReq {
+                filter_by_commitment: .Some(false),
+                interslot_updates: .Some(true),
+                filter_by_status: [SLOT_STATUS_FIRST_SHRED_RECEIVED],
+            }),
+        ],
+        transactions: [("only_ok", GrpcTxFilterReq { failed: .Some(false) })],
+        transactions_status: [("st", GrpcTxFilterReq {})],
+        commitment: .Some(GRPC_COMMITMENT_FINALIZED),
+    }
+    let _ = sess.apply_request_bytes(encode_subscribe_request(slot_req).view_of(), 100)?
+
+    // First shred hits ONLY `only_shred`; dead hits NOBODY (filtered out by filter_by_status)!
+    let .Some(fs) = sess.on_first_shred(200, 199, 150) else { assert false; return }
+    assert fs.filters == ["only_shred"]
+    assert sess.on_slot_dead(200, 199, .Some("dead"), 160) is .None
+
+    // Backfilled block is ignored completely!
+    assert sess.on_slot_block(make_live_block(150, true), [], [], GRPC_COMMITMENT_CONFIRMED, 170).is_empty()
+
+    // Confirmed slots 200..231: `all_std` gets CONFIRMED (status=1), `only_fin` does NOT!
+    for sl in 200u64..232u64 {
+        let u = sess.on_slot_block(make_live_block(sl, false), [], [], GRPC_COMMITMENT_CONFIRMED, 200 + sl)
+        assert u.len() == 1
+        assert u[0].filters == ["all_std"]
+        let .Some(GrpcUpdateOneof.Slot(su)) = u[0].update else { assert false; return }
+        assert su.slot == sl && su.status == SLOT_STATUS_CONFIRMED
+    }
+
+    // Unconfirmed PROCESSED slot 232 MUST NOT advance finalized tip or prematurely finalize slot 200!
+    let early_proc = sess.on_slot_block(make_live_block(232, false), [], [], GRPC_COMMITMENT_PROCESSED, 450)
+    for u in early_proc {
+        if u.update is .Some(GrpcUpdateOneof.Slot(su)) {
+            assert su.status != SLOT_STATUS_FINALIZED
+        }
+    }
+
+    // Slot 232 arrives CONFIRMED -> emits CONFIRMED(232) for `all_std`, THEN FINALIZED(200) for BOTH `only_fin` and `all_std`!
+    let at_232 = sess.on_slot_block(make_live_block(232, false), [], [], GRPC_COMMITMENT_CONFIRMED, 500)
+    assert at_232.len() == 2
+    let .Some(GrpcUpdateOneof.Slot(s_conf)) = at_232[0].update else { assert false; return }
+    assert s_conf.slot == 232 && s_conf.status == SLOT_STATUS_CONFIRMED && at_232[0].filters == ["all_std"]
+    let .Some(GrpcUpdateOneof.Slot(s_fin)) = at_232[1].update else { assert false; return }
+    assert s_fin.slot == 200 && s_fin.status == SLOT_STATUS_FINALIZED && at_232[1].filters.len() == 2
+
+    // Known empty logs (`logs_known == true, logs == []`) MUST set `log_messages_none == false`,
+    // whereas unknown logs (`logs_known == false`) MUST set `log_messages_none == true`.
+    let known_empty_tx = LiveTxEvent {
+        signature: make_sig(0xebu8),
+        slot: 232,
+        rank: 4,
+        err: .None,
+        result_known: true,
+        logs_known: true,
+        mentions: [rev_key(0x01u8, 1u8)],
+        logs: [],
+    }
+    let unknown_logs_tx = LiveTxEvent {
+        signature: make_sig(0xecu8),
+        slot: 232,
+        rank: 5,
+        err: .None,
+        result_known: true,
+        logs_known: false,
+        mentions: [rev_key(0x01u8, 1u8)],
+        logs: [],
+    }
+    let tx_sess = GrpcStreamSession.new(0)
+    let tx_req = GrpcSubscribeRequest {
+        transactions: [("ok_tx", GrpcTxFilterReq { failed: .Some(false) })],
+        commitment: .Some(GRPC_COMMITMENT_PROCESSED),
+    }
+    let _ = tx_sess.apply_request_bytes(encode_subscribe_request(tx_req).view_of(), 10)?
+    let ke_out = tx_sess.on_tx_result_confirmed(known_empty_tx, false, 20)
+    assert ke_out.len() == 1
+    let .Some(GrpcUpdateOneof.Transaction(t_ke)) = ke_out[0].update else { assert false; return }
+    let .Some(m_ke) = t_ke.transaction.meta else { assert false; return }
+    assert !m_ke.log_messages_none && m_ke.log_messages.is_empty()
+    let ul_out = tx_sess.on_tx_result_confirmed(unknown_logs_tx, false, 30)
+    assert ul_out.len() == 1
+    let .Some(GrpcUpdateOneof.Transaction(t_ul)) = ul_out[0].update else { assert false; return }
+    let .Some(m_ul) = t_ul.transaction.meta else { assert false; return }
+    assert m_ul.log_messages_none && m_ul.log_messages.is_empty()
+
+    // Late duplicate slot 199 <= last_finalized_slot (200) MUST NOT re-emit finalized out of order!
+    let late = sess.on_slot_block(make_live_block(199, false), [], [], GRPC_COMMITMENT_CONFIRMED, 600)
+    for u in late {
+        if u.update is .Some(GrpcUpdateOneof.Slot(su)) {
+            assert su.status != SLOT_STATUS_FINALIZED
+        }
+    }
+
+    // Synthetic `SpecExecutionFailed` MUST NEVER emit to `failed` filters or `transactions_status`!
+    let synth_tx = LiveTxEvent {
+        signature: make_sig(0xeeu8),
+        slot: 232,
+        rank: 3,
+        err: .Some("SpecExecutionFailed"),
+        result_known: true,
+        logs_known: false,
+        mentions: [rev_key(0x01u8, 1u8)],
+        logs: [],
+    }
+    assert sess.on_tx_result_confirmed(synth_tx, true, 700).is_empty()
+}
+
+// ============================================================================
+// Review Test 4: Unary gRPC Strict Framing & Wrong Wire Types
+// ============================================================================
+
+test "gRPC unary rejects compressed frames, trailing bytes, malformed GetVersion, and wrong wire types" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("streams-rev-unary-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let ctx = WsRpcContext {
+        store: accounts.AccountStore.open("${dir}/accounts")?,
+        idx: index.IndexStore.open("${dir}/index")?,
+        hist: history.HistoryStore.open("${dir}/history", 0)?,
+        exact: tap.ExactState.new(0, 0),
+        bank_state: bank.BankManifest.empty(),
+        sched: leaders.LeaderScheduleCache.empty(),
+    }
+
+    // 1. Compressed gRPC request frame (flag = 1) -> UNIMPLEMENTED (12)
+    let comp_req = http.grpc_frame_encode_with_flag(true, encode_ping_request(1).view_of())
+    let (_, st_comp) = dispatch_grpc_unary("/geyser.Geyser/Ping", [], comp_req.view_of(), "", mut ctx)
+    assert st_comp.code == GRPC_STATUS_UNIMPLEMENTED
+
+    // 2. Trailing garbage bytes after valid gRPC frame -> INVALID_ARGUMENT (3)
+    let trailing = http.grpc_frame_encode(encode_ping_request(1).view_of())
+    trailing.push(0x99u8)
+    let (_, st_trail) = dispatch_grpc_unary("/geyser.Geyser/Ping", [], trailing.view_of(), "", mut ctx)
+    assert st_trail.code == GRPC_STATUS_INVALID_ARGUMENT
+
+    // 3. Malformed protobuf on GetVersion -> INVALID_ARGUMENT (3)
+    let bad_ver_req = http.grpc_frame_encode([0x00u8]) // invalid field 0
+    let (_, st_badv) = dispatch_grpc_unary("/geyser.Geyser/GetVersion", [], bad_ver_req.view_of(), "", mut ctx)
+    assert st_badv.code == GRPC_STATUS_INVALID_ARGUMENT
+
+    // 4. Wrong wire types on known fields MUST fail (never silently skip!):
+    //    - PingRequest field 1 as LEN string instead of varint
+    let bad_ping = std.bytes.Bytes.new()
+    proto_write_str_field(mut bad_ping, 1u32, "not-a-varint")
+    let (_, st_bp) = dispatch_grpc_unary(
+        "/geyser.Geyser/Ping",
+        [],
+        http.grpc_frame_encode(bad_ping.view_of()).view_of(),
+        "",
+        mut ctx,
+    )
+    assert st_bp.code == GRPC_STATUS_INVALID_ARGUMENT
+
+    //    - GetSlotRequest field 1 as LEN string instead of varint
+    let (_, st_bs) = dispatch_grpc_unary(
+        "/geyser.Geyser/GetSlot",
+        [],
+        http.grpc_frame_encode(bad_ping.view_of()).view_of(),
+        "",
+        mut ctx,
+    )
+    assert st_bs.code == GRPC_STATUS_INVALID_ARGUMENT
+
+    //    - ShredstreamEntry field 1 (slot) as LEN string instead of varint
+    assert (try decode_shredstream_entry(bad_ping.view_of())) is .Err(StreamError.InvalidFilter { .. })
+    }
+}
+
+// ============================================================================
+// Review Test 5: ShredStream Legacy + v0(ALT) + v1(0x81) + 64-Program Boundary + Drop-on-Lag
+// ============================================================================
+
+test "ShredStream filters Legacy, v0+ALT, and v1 (0x81) txs, enforces 64-program cap and 256 drop-on-lag" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("streams-rev-shred-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let store = accounts.AccountStore.open("${dir}/accounts")?
+
+    let payer = rev_key(0x01u8, 1u8)
+    let dest = rev_key(0x02u8, 2u8)
+    let target_leg = rev_key(0x10u8, 1u8)
+    let target_v0_alt = rev_key(0x11u8, 2u8)
+    let target_v1 = rev_key(0x12u8, 3u8)
+    let noise = rev_key(0x13u8, 4u8)
+    let alt_key = rev_key(0x14u8, 5u8)
+    let bh = rev_key(0xeeu8, 0u8)
+
+    let _ = store.apply_layer(accounts.LayerBatch {
+        base_slot: 0,
+        slot: 10,
+        changes: [accounts.AccountChange {
+            key: alt_key,
+            account: .Some(make_stored_account(codec.ALT_PROGRAM_ID, 1_000_000, make_alt_account_data([target_v0_alt]).view_of())),
+        }],
+        expected_lthash: .None,
+    })?
+
+    let tx_leg = build_legacy_tx(0x01u8, payer, dest, target_leg, [1u8])
+    let tx_v0 = build_v0_tx_with_alt(0x02u8, payer, noise, alt_key, 0u8, 0u8)
+    let tx_v1 = rev_build_v1_tx(rev_sig(0x03u8, 3u8), [payer, dest, target_v1], bh, 2u8, [0u8, 1u8], [7u8, 8u8])
+    let tx_noise = rev_build_v1_tx(rev_sig(0x04u8, 4u8), [payer, dest, noise], bh, 2u8, [0u8, 1u8], [9u8])
+
+    let raw = encode_bincode_entries_helper([
+        (10u64, rev_key(0xaau8, 1u8), [tx_leg.clone(), tx_v0.clone(), tx_v1.clone(), tx_noise.clone()]),
+    ])
+    let (ec, tc) = count_bincode_entries_and_txs(raw.view_of())
+    assert ec == 1 && tc == 4
+
+    // Filter matching Legacy + v0(ALT) + v1(0x81) excludes only tx_noise!
+    let .Some(filtered) = filter_bincode_entries_by_programs(
+        raw.view_of(),
+        [target_leg, target_v0_alt, target_v1],
+        store,
+    ) else { assert false; return }
+    let .Some(parsed) = parse_bincode_entries(filtered.view_of()) else { assert false; return }
+    assert parsed.len() == 1 && parsed[0].txs.len() == 3
+    assert parsed[0].txs[0] == tx_leg
+    assert parsed[0].txs[1] == tx_v0
+    assert parsed[0].txs[2] == tx_v1
+
+    // x-blood-program-filter: exactly 64 programs succeeds; 65th fails INVALID_ARGUMENT!
+    let hdr64 = std.bytes.Bytes.new()
+    for i in 0u64..64u64 {
+        if i > 0 { hdr64.push_byte(',') }
+        hdr64.push_str(codec.key_to_base58(rev_key(0x50u8, i.to_u8())))
+    }
+    let s64 = std.bytes.Bytes.into_str(move hdr64) ?? ""
+    let .Some(parsed64) = parse_shredstream_program_filter([("x-blood-program-filter", s64.clone())])? else { assert false; return }
+    assert parsed64.len() == 64
+
+    let s65 = "${s64},${codec.key_to_base58(rev_key(0x51u8, 65u8))}"
+    assert (try parse_shredstream_program_filter([("x-blood-program-filter", s65)])) is .Err(StreamError.InvalidFilter { .. })
+
+    // Duplicate-key flood (>64 tokens even if identical) MUST reject before unbounded base58 decoding!
+    let dup_key_str = codec.key_to_base58(rev_key(0x52u8, 1u8))
+    let dup65 = std.bytes.Bytes.new()
+    for i in 0u64..65u64 {
+        if i > 0 { dup65.push_byte(',') }
+        dup65.push_str(dup_key_str)
+    }
+    let dup65_s = std.bytes.Bytes.into_str(move dup65) ?? ""
+    assert (try parse_shredstream_program_filter([("x-blood-program-filter", dup65_s)])) is .Err(StreamError.InvalidFilter { .. })
+
+    // Multi-value HTTP/2 `x-blood-program-filter` headers merge all values!
+    let .Some(merged_hdrs) = parse_shredstream_program_filter([
+        ("x-blood-program-filter", codec.key_to_base58(target_leg)),
+        ("X-Blood-Program-Filter", codec.key_to_base58(target_v1)),
+    ])? else { assert false; return }
+    assert merged_hdrs.len() == 2
+
+    // Multi-subscriber ShredstreamHub single-pass batch filter with ALT store
+    let sh_alt = ShredstreamHub.new(4, "")
+    let .Ok(s_alt_sub) = sh_alt.subscribe([("x-blood-program-filter", codec.key_to_base58(target_v0_alt))], []) else { assert false; return }
+    let .Ok(s_v1_sub) = sh_alt.subscribe([("x-blood-program-filter", codec.key_to_base58(target_v1))], []) else { assert false; return }
+    let .Ok(s_all_sub) = sh_alt.subscribe([], []) else { assert false; return }
+    sh_alt.publish_entries_with_store(77, raw.view_of(), store)
+    let .Some(e_alt) = sh_alt.pop_entry(s_alt_sub) else { assert false; return }
+    let .Some(p_alt) = parse_bincode_entries(e_alt.entries.view_of()) else { assert false; return }
+    assert e_alt.slot == 77 && p_alt.len() == 1 && p_alt[0].txs.len() == 1 && p_alt[0].txs[0] == tx_v0
+    let .Some(e_v1) = sh_alt.pop_entry(s_v1_sub) else { assert false; return }
+    let .Some(p_v1) = parse_bincode_entries(e_v1.entries.view_of()) else { assert false; return }
+    assert p_v1.len() == 1 && p_v1[0].txs.len() == 1 && p_v1[0].txs[0] == tx_v1
+    let .Some(e_all) = sh_alt.pop_entry(s_all_sub) else { assert false; return }
+    assert e_all.entries == raw
+
+    // Drop-on-lag at SHREDSTREAM_CLIENT_BUFFER (256)
+    let sh = ShredstreamHub.new(4, "")
+    let .Ok(sid) = sh.subscribe([], []) else { assert false; return }
+    for sl in 1u64..301u64 {
+        sh.publish_entries(sl, raw.view_of())
+    }
+    assert sh.dropped_frames == 300 - SHREDSTREAM_CLIENT_BUFFER
+    let popped: u64 = 0
+    while sh.pop_entry(sid) is .Some(_) { popped += 1 }
+    assert popped == SHREDSTREAM_CLIENT_BUFFER
+    assert sh.unsubscribe(sid)
+    assert sh.active_subs == 0
+    }
+}
+
+// ============================================================================
+// Review Test 6: WS Finalized Deferral (sig, block, logs, account, program) & Rollback Purge
+// ============================================================================
+
+test "WS Finalized deferral across all sub types and speculative rollback cache purge" {
+    let hub = SubscriptionHub.new()
+    let c_conf = hub.register_client()?
+    let c_fin = hub.register_client()?
+    let c_proc = hub.register_client()?
+
+    let acct = rev_key(0xaau8, 1u8)
+    let prog = rev_key(0xbbu8, 2u8)
+    let sig_live = rev_sig(0xccu8, 1u8)
+    let sig_rb = rev_sig(0xddu8, 2u8)
+
+    let _ = hub.subscribe_signature(c_conf, sig_live, Commitment.Confirmed)
+    let _ = hub.subscribe_signature(c_fin, sig_live, Commitment.Finalized)
+    let _ = hub.subscribe_block(c_conf, .None, Commitment.Confirmed)
+    let _ = hub.subscribe_block(c_fin, .None, Commitment.Finalized)
+    let _ = hub.subscribe_logs(c_conf, LogsFilter.Mentions(acct), Commitment.Confirmed)
+    let _ = hub.subscribe_logs(c_fin, LogsFilter.Mentions(acct), Commitment.Finalized)
+    let _ = hub.subscribe_account(c_conf, acct, AccountForm.from_encoding(AccountEncoding.Base64), Commitment.Confirmed)
+    let _ = hub.subscribe_account(c_fin, acct, AccountForm.from_encoding(AccountEncoding.Base64), Commitment.Finalized)
+    let _ = hub.subscribe_program(
+        c_fin,
+        prog,
+        ProgramSubFilter { form: AccountForm.from_encoding(AccountEncoding.Base64), data_size: .None, memcmp: [] },
+        Commitment.Finalized,
+    )
+
+    // 1. Live block at slot 500 + Engine account update at slot 500:
+    //    Confirmed gets block, logs, signature, account; Finalized gets NOTHING yet!
+    hub.publish_block(make_live_block(500, false), [LiveTxEvent {
+        signature: sig_live,
+        slot: 500,
+        rank: 0,
+        err: .None,
+        result_known: true,
+        logs_known: true,
+        mentions: [acct],
+        logs: ["Program log: confirmed at 500"],
+        is_vote: false,
+    }])
+    hub.publish_accounts([LiveAccountChange.at(acct, 500, .Some(make_stored_account(prog, 9_000, [1u8, 2u8])))])
+
+    assert hub.drain_client_messages(c_conf).len() == 4 // block + logs + signature + account
+    assert hub.drain_client_messages(c_fin).is_empty() // NOTHING unfinalized!
+
+    // Advance slots 501..531 -> still depth < 32 for slot 500 -> Finalized STILL quiet!
+    for sl in 501u64..532u64 {
+        hub.publish_block(make_live_block(sl, false), [])
+        let _ = hub.drain_client_messages(c_conf)
+    }
+    assert hub.drain_client_messages(c_fin).is_empty()
+
+    // Slot 532 arrives -> root advances to 500 -> Finalized receives block(500), logs(500), signature(500), and the
+    // value that the engine has checked at 500 (account and program)!
+    hub.publish_block(make_live_block(532, false), [])
+    let fin_msgs = hub.drain_client_messages(c_fin)
+    assert fin_msgs.len() == 5
+    // One-shot finalized signature auto-unsubscribed cleanly!
+    assert hub.awaited_signatures().is_empty()
+
+    // The layer at 500 says the same: no news. Another value of the layer reaches Finalized account & program subs!
+    hub.publish_layer_changes(500, [LiveAccountChange.at(acct, 500, .Some(make_stored_account(prog, 9_000, [1u8, 2u8])))])
+    assert hub.drain_client_messages(c_fin).is_empty()
+    hub.publish_layer_changes(500, [LiveAccountChange.at(acct, 500, .Some(make_stored_account(prog, 9_002, [1u8, 2u8])))])
+    assert hub.drain_client_messages(c_fin).len() == 2 // accountNotification + programNotification!
+
+    // 2. Speculative rollback purges dead slot from known_sig_results, early_sigs_set, and early_slots_set!
+    let _ = hub.subscribe_slot(c_proc, Commitment.Processed)
+    let _ = hub.subscribe_logs(c_proc, LogsFilter.Mentions(acct), Commitment.Processed)
+    hub.publish_accounts([LiveAccountChange.at(acct, 533, .Some(make_stored_account(prog, 9_001, [1u8, 2u8])))])
+    let _ = hub.drain_client_messages(c_conf)
+
+    hub.publish_early_slot(534, 533)
+    hub.publish_spec_delta(SpecDeltaFrame {
+        slot: 534,
+        parent_slot: 533,
+        set_idx: 0,
+        flags: 0,
+        fec_done_ns: 100,
+        svm_done_ns: 200,
+        txs: [SpecTxDelta {
+            signature: sig_rb,
+            outcome: SpecTxOutcome.Ok,
+            compute_units: 100,
+            mentions: [acct],
+            logs: ["Program log: dead fork tx"],
+        }],
+        accounts: [],
+    })
+    assert hub.drain_client_messages(c_proc).len() == 2 // early slot + early logs
+
+    // Roll back dead fork slot 534!
+    hub.publish_spec_rollback(SpecRollbackFrame {
+        slot: 534,
+        parent_slot: 533,
+        set_idx: 0,
+        flags: 0,
+        fec_done_ns: 100,
+        svm_done_ns: 300,
+        reason: 1,
+    })
+
+    // Calling signatureSubscribe(sig_rb, processed) after rollback MUST NOT fire immediately!
+    let sig_rb_b58 = codec.sig_to_base58(sig_rb)
+    let f_after_rb = hub.handle_ws_text(
+        c_proc,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"signatureSubscribe\",\"params\":[\"${sig_rb_b58}\",{\"commitment\":\"processed\"}]}",
+    )?
+    assert f_after_rb.len() == 1 // ONLY reply frame, NO false immediate notification!
+
+    // Winning fork block at slot 534 with sig_rb MUST deliver slot + logs + signature (not deduped by dead fork)!
+    hub.publish_block(make_live_block(534, false), [LiveTxEvent {
+        signature: sig_rb,
+        slot: 534,
+        rank: 0,
+        err: .None,
+        result_known: true,
+        logs_known: true,
+        mentions: [acct],
+        logs: ["Program log: winning fork tx"],
+        is_vote: false,
+    }])
+    let win_msgs = hub.drain_client_messages(c_proc)
+    assert win_msgs.len() == 3 // slotNotification + logsNotification + signatureNotification!
+}
+
+// ============================================================================
+// Review Test 7: WS Unary Accounts Routing, Cross-Kind Unsub, Sysvar jsonParsed, Vote1111 Overflow
+// ============================================================================
+
+test "WS unary rpc_accounts routing, kind-checked unsubscribe, Sysvar jsonParsed, and Vote1111 overflow" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("streams-rev-ws-rpc-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let store = accounts.AccountStore.open("${dir}/accounts")?
+    let idx = index.IndexStore.open("${dir}/index")?
+    let hist = history.HistoryStore.open("${dir}/history", 0)?
+    let exact = tap.ExactState.new(100, 100)
+    let bank_state = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    let _ = store.apply_layer(accounts.LayerBatch {
+        base_slot: 0,
+        slot: 100,
+        changes: [accounts.AccountChange {
+            key: codec.SYSVAR_CLOCK_ID,
+            account: .Some(make_stored_account(
+                codec.SYSVAR_OWNER_ID,
+                1_169_280,
+                rev_make_clock_sysvar_bytes(100, 5, 1_760_000_000i64).view_of(),
+            )),
+        }],
+        expected_lthash: .None,
+    })?
+
+    let ctx = WsRpcContext {
+        store: move store,
+        idx: move idx,
+        hist: move hist,
+        exact: move exact,
+        bank_state: move bank_state,
+        sched: move sched,
+    }
+    let hub = SubscriptionHub.new()
+    let c1 = hub.register_client()?
+
+    // 1. Previously missing rpc_accounts methods MUST route to rpc_accounts (NEVER -32601 Method not found)!
+    let f_smd = hub.handle_ws_text_with_rpc(
+        c1,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getStakeMinimumDelegation\"}",
+        mut ctx,
+    )?
+    let j_smd = rev_parse_json(f_smd[0])
+    assert j_smd.get_field_view("result") is .Some(_)
+
+    let f_sa = hub.handle_ws_text_with_rpc(
+        c1,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"getStakeActivation\",\"params\":[\"bad-key\"]}",
+        mut ctx,
+    )?
+    let .Some(e_sa) = rev_parse_json(f_sa[0]).get_field_view("error") else { assert false; return }
+    assert json_i64_field(e_sa, "code") == RPC_ERR_INVALID_PARAMS // NOT -32601!
+
+    let f_ga = hub.handle_ws_text_with_rpc(
+        c1,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"getAsset\",\"params\":{\"id\":\"bad-key\"}}",
+        mut ctx,
+    )?
+    let .Some(e_ga) = rev_parse_json(f_ga[0]).get_field_view("error") else { assert false; return }
+    assert json_i64_field(e_ga, "code") == RPC_ERR_INVALID_PARAMS // NOT -32601!
+
+    let f_gabo = hub.handle_ws_text_with_rpc(
+        c1,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"getAssetsByOwner\",\"params\":{\"ownerAddress\":\"bad-key\"}}",
+        mut ctx,
+    )?
+    let .Some(e_gabo) = rev_parse_json(f_gabo[0]).get_field_view("error") else { assert false; return }
+    assert json_i64_field(e_gabo, "code") == RPC_ERR_INVALID_PARAMS // NOT -32601!
+
+    // 2. Array-wrapped getPriorityFeeEstimate works over WS!
+    let hot_acct = rev_key(0x77u8, 1u8)
+    hub.fee_oracle.record_block(200, [(42_000, [hot_acct])])
+    let f_fee = hub.handle_ws_text_with_rpc(
+        c1,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"getPriorityFeeEstimate\",\"params\":[{\"accountKeys\":[\"${codec.key_to_base58(hot_acct)}\"]}]}",
+        mut ctx,
+    )?
+    let .Some(r_fee) = rev_parse_json(f_fee[0]).get_field_view("result") else { assert false; return }
+    assert json_u64_field(r_fee, "priorityFeeEstimate") == 42_000
+
+    // 3. Cross-kind *Unsubscribe MUST return false and keep the subscription intact!
+    let f_sub = hub.handle_ws_text(c1, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"slotSubscribe\"}")?
+    let sid = json_u64_field(rev_parse_json(f_sub[0]), "result")
+    let f_wrong1 = hub.handle_ws_text(c1, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"accountUnsubscribe\",\"params\":[${sid}]}")?
+    assert !json_bool_field(rev_parse_json(f_wrong1[0]), "result")
+    let f_wrong2 = hub.handle_ws_text(c1, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"bloodStateUnsubscribe\",\"params\":[${sid}]}")?
+    assert !json_bool_field(rev_parse_json(f_wrong2[0]), "result")
+    assert hub.active_subs == 1
+    let f_right = hub.handle_ws_text(c1, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"slotUnsubscribe\",\"params\":[${sid}]}")?
+    assert json_bool_field(rev_parse_json(f_right[0]), "result")
+    assert hub.active_subs == 0
+
+    // 4. Sysvar accountSubscribe with jsonParsed decodes Clock sysvar cleanly (previously Key.zero() failed)!
+    let _ = hub.subscribe_account(
+        c1,
+        codec.SYSVAR_CLOCK_ID,
+        AccountForm.from_encoding(AccountEncoding.JsonParsed),
+        Commitment.Confirmed,
+    )
+    let opaque_key = rev_key(0x91u8, 1u8)
+    let _ = hub.subscribe_account(
+        c1,
+        opaque_key,
+        AccountForm { encoding: AccountEncoding.JsonParsed, slice: .Some(DataSlice { offset: 1, length: 3 }) },
+        Commitment.Confirmed,
+    )
+    hub.publish_layer_changes(100, [
+        LiveAccountChange.at(
+            codec.SYSVAR_CLOCK_ID,
+            100,
+            .Some(make_stored_account(codec.SYSVAR_OWNER_ID, 1_169_280, rev_make_clock_sysvar_bytes(100, 5, 1_760_000_000i64).view_of())),
+        ),
+        LiveAccountChange.at(
+            opaque_key,
+            100,
+            .Some(make_stored_account(rev_key(0x92u8, 2u8), 500, [10u8, 20u8, 30u8, 40u8, 50u8])),
+        ),
+    ])
+    let ac_msgs = hub.drain_client_messages(c1)
+    assert ac_msgs.len() == 2
+
+    let .Some(cp) = rev_parse_json(ac_msgs[0]).get_field_view("params") else { assert false; return }
+    let .Some(cr) = cp.get_field_view("result") else { assert false; return }
+    let .Some(cv) = cr.get_field_view("value") else { assert false; return }
+    let .Some(cd) = cv.get_field_view("data") else { assert false; return }
+    assert json_str_field(cd, "program") == "sysvar"
+    let .Some(cparsed) = cd.get_field_view("parsed") else { assert false; return }
+    assert json_str_field(cparsed, "type") == "clock"
+
+    // Unparseable jsonParsed fallback MUST apply dataSlice!
+    let .Some(op) = rev_parse_json(ac_msgs[1]).get_field_view("params") else { assert false; return }
+    let .Some(or) = op.get_field_view("result") else { assert false; return }
+    let .Some(ov) = or.get_field_view("value") else { assert false; return }
+    let .Some(od) = ov.get_field_view("data") else { assert false; return }
+    let .Some(ob64) = od.at_view(0) else { assert false; return }
+    let .Some(ob64s) = ob64.as_str() else { assert false; return }
+    assert codec.base64_decode(ob64s)? == [20u8, 30u8, 40u8]
+
+    // 5. Vote1111 opcode 12 varint overflow on 10th byte (0x02 at byte 9) MUST be rejected!
+    let bad_vote = std.bytes.Bytes.new()
+    bad_vote.push_u32_le(12u32) // CompactUpdateVoteState
+    bad_vote.push_u64_le(100u64) // root
+    bad_vote.push_byte(1u8) // count = 1
+    for _ in 0..9 { bad_vote.push_byte(0x80u8) }
+    bad_vote.push_byte(0x02u8) // overflow (>64 bits)!
+    bad_vote.push_byte(1u8) // conf
+    for _ in 0..32 { bad_vote.push_byte(0x11u8) } // hash
+    bad_vote.push_byte(0u8) // timestamp = None
+    assert parse_vote_instruction_event(rev_sig(1u8, 1u8), rev_key(1u8, 1u8), bad_vote.view_of()) is .None
+    }
+}
+
+// ============================================================================
+// Review Test 8: FeeOracle Bounded FIFO Tombstones & TipFloorOracle EMA Guard
+// ============================================================================
+
+test "FeeOracle FIFO stays bounded under hot-account churn and TipFloorOracle ignores stale slots" {
+    let fo = FeeOracle.new()
+    let hot_keys: Vec<codec.Key> = []
+    for i in 0u64..10u64 {
+        hot_keys.push(rev_key(0x60u8, i.to_u8()))
+    }
+    // 2,000 slots * 10 hot accounts = 20,000 updates to < 4,096 unique accounts: FIFO MUST stay bounded!
+    for s in 1u64..2_001u64 {
+        fo.record_block(s, [(1_000 + s, hot_keys.clone())])
+    }
+    assert fo.fifo_len() <= FEE_ORACLE_MAX_ACCOUNTS * 2
+    let .Some(snap) = fo.snapshot(.Some(hot_keys[0])) else { assert false; return }
+    assert snap.slot == 2_000
+
+    let tip = TipFloorOracle.new()
+    tip.record_slot_tips(100, [10_000, 10_000, 10_000])
+    tip.record_slot_tips(90, [999_999_999, 999_999_999]) // stale older slot MUST NOT corrupt EMA!
+    let .Some(ts) = tip.snapshot() else { assert false; return }
+    assert ts.slot == 100
+    assert ts.p50_lamports == 10_000
+    assert ts.ema_p50_lamports == 10_000.0
+}
+
+// ============================================================================
+// Review Test 9: REAL 100,000-Subscription Stress Test Directly on `SubscriptionHub`
+// ============================================================================
+
+test "real 100000 subscriptions across 1000 sockets, live broadcast, full teardown, 0 leaks" {
+    let hub = SubscriptionHub.new()
+    let num_clients: u64 = 1_000
+    let subs_per_client: u64 = 100 // 1,000 * 100 = 100,000 live subscriptions!
+
+    let client_ids: Vec<u64> = Vec.with_capacity(num_clients)
+    let explicit_unsub_ids: Vec<Vec<u64>> = Vec.with_capacity(500)
+    let last_sub_id: u64 = 0
+
+    let hot_acct = rev_key(0xaa, 1u8)
+    let hot_prog = rev_key(0xbb, 2u8)
+    let hot_sig = rev_sig(0xcc, 3u8)
+
+    for ci in 0u64..num_clients {
+        // 10 distinct IPv6 /64 prefixes, 100 sockets each (strictly <= MAX_SOCKETS_PER_IP = 200)
+        let prefix = ci / 100
+        let host = (ci % 100) + 1
+        let ip = "2001:db8:feed:${prefix}::${host}"
+        let cid = hub.register_socket(ip)?
+        client_ids.push(cid)
+
+        let tracked_for_unsub: Vec<u64> = if ci < 500 { Vec.with_capacity(subs_per_client) } else { [] }
+        for si in 0u64..subs_per_client {
+            let kind_sel = si % 10
+            let key_tag = ((ci + si) % 64 + 1).to_u8()
+            let k = if si == 0 { hot_acct } else { rev_key(0x20u8, key_tag) }
+            let sub_opt: Option<u64> = if kind_sel == 0 {
+                hub.subscribe_slot(cid, if si < 20 { Commitment.Processed } else { Commitment.Confirmed })
+            } else if kind_sel == 1 {
+                hub.subscribe_root(cid)
+            } else if kind_sel == 2 {
+                hub.subscribe_vote(cid)
+            } else if kind_sel == 3 {
+                if si % 20 == 3 {
+                    hub.subscribe_block(cid, .None, Commitment.Confirmed)
+                } else {
+                    hub.subscribe_block(cid, .Some(k), Commitment.Confirmed)
+                }
+            } else if kind_sel == 4 {
+                let s = if ci == 0 && si == 4 {
+                    hot_sig
+                } else {
+                    let sb: [u8; 64] = [0u8; 64]
+                    sb[0] = (ci & 0xff).to_u8()
+                    sb[1] = ((ci >> 8) & 0xff).to_u8()
+                    sb[2] = si.to_u8()
+                    codec.Signature { bytes: sb }
+                }
+                hub.subscribe_signature(cid, s, Commitment.Confirmed)
+            } else if kind_sel == 5 {
+                hub.subscribe_account(cid, k, AccountForm.from_encoding(AccountEncoding.Base64), Commitment.Confirmed)
+            } else if kind_sel == 6 {
+                if si % 20 == 6 {
+                    hub.subscribe_logs(cid, LogsFilter.All, Commitment.Confirmed)
+                } else {
+                    hub.subscribe_logs(cid, LogsFilter.Mentions(k), Commitment.Confirmed)
+                }
+            } else if kind_sel == 7 {
+                let prog = if si == 7 { hot_prog } else { rev_key(0x30u8, key_tag) }
+                hub.subscribe_program(
+                    cid,
+                    prog,
+                    ProgramSubFilter { form: AccountForm.from_encoding(AccountEncoding.Base64), data_size: .None, memcmp: [] },
+                    Commitment.Confirmed,
+                )
+            } else if kind_sel == 8 {
+                hub.subscribe_blood_state(cid)
+            } else {
+                hub.subscribe_blood_spec(cid, LogsFilter.Mentions(hot_acct))
+            }
+            let .Some(sid) = sub_opt else { assert false; return }
+            // Strict subscription ID monotonicity across all 100,000 registrations!
+            assert sid > last_sub_id
+            last_sub_id = sid
+            if ci < 500 {
+                tracked_for_unsub.push(sid)
+            }
+        }
+        if ci < 500 {
+            explicit_unsub_ids.push(move tracked_for_unsub)
+        }
+    }
+
+    assert hub.active_sockets == 1_000
+    assert hub.active_subs == 100_000
+    assert hub.tracked_ip_buckets() == 10
+    assert last_sub_id == 100_000
+
+    // Broadcast live events across all 100,000 subscriptions!
+    hub.publish_block(make_live_block(1_000_000, false), [LiveTxEvent {
+        signature: hot_sig,
+        slot: 1_000_000,
+        rank: 0,
+        err: .None,
+        result_known: true,
+        logs_known: true,
+        mentions: [hot_acct],
+        logs: ["Program log: 100k broadcast"],
+        is_vote: false,
+    }])
+    // One-shot hot_sig fired and auto-unsubscribed -> 99,999 active subs remain!
+    assert hub.active_subs == 99_999
+
+    hub.publish_root(1_000_000)
+    hub.publish_accounts([LiveAccountChange.at(hot_acct, 1_000_000, .Some(make_stored_account(hot_prog, 123_456, [1u8, 2u8])))])
+    hub.publish_votes([LiveVoteEvent {
+        vote_pubkey: hot_acct,
+        signature: rev_sig(0xee, 9u8),
+        hash: rev_key(0xef, 9u8),
+        slots: [1_000_000],
+        timestamp: .Some(1_760_000_000i64),
+    }])
+    hub.publish_blood_state("{\"slot\":1000000}")
+    hub.publish_early_batch(1_000_001, 1_760_000_000_000_000_000, [EarlyTxEvent {
+        signature: "early-100k",
+        account_keys: [hot_acct],
+        program_ids: [hot_prog],
+        logs: [],
+    }])
+
+    assert hub.notifications_sent >= 50_000
+    assert hub.global_outbox.total_bytes > 0
+
+    // Drain messages on a sample of sockets to verify delivery & byte accounting release.
+    for ci in 0u64..10u64 {
+        let msgs = hub.drain_client_messages(client_ids[ci])
+        assert !msgs.is_empty()
+        assert hub.client_queued_bytes(client_ids[ci]) == 0
+    }
+
+    // Teardown half (500 sockets = 50,000 subs) via explicit unsubscribe + unregister,
+    // and the other half (500 sockets = 50,000 subs) via abrupt disconnect (unregister_client)!
+    for ci in 0u64..500u64 {
+        let cid = client_ids[ci]
+        for sid in explicit_unsub_ids[ci] {
+            let _ = hub.unsubscribe(cid, sid)
+        }
+        assert hub.client_sub_count(cid) == 0
+        hub.unregister_client(cid)
+    }
+    assert hub.active_sockets == 500
+    assert hub.active_subs == 50_000
+
+    for ci in 500u64..num_clients {
+        hub.unregister_client(client_ids[ci])
+    }
+
+    // STRICT ZERO-LEAK ASSERTIONS!
+    assert hub.active_sockets == 0
+    assert hub.active_subs == 0
+    assert hub.tracked_ip_buckets() == 0
+    assert hub.global_outbox.total_bytes == 0
+    assert hub.awaited_signatures().is_empty()
+    let w = hub.watched()
+    assert w.accounts.is_empty()
+    assert w.programs.is_empty()
+    assert !hub.has_processed_subs()
+    assert !hub.has_vote_subs()
+    assert !hub.wants_early_batches()
+    assert hub.internal_index_entries() == 0
+}

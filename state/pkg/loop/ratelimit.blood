@@ -1,0 +1,494 @@
+/// IPv6 `/64`-aware token-bucket rate limiter with O(1) bounded LRU eviction and
+/// HashDoS-resistant bucket indexing, plus per-caller and global concurrency gates
+/// for quick vs long program queries.
+namespace evloop
+
+priv const NS_PER_SEC: u64 = 1_000_000_000
+priv const NONE_IDX: u64 = 18_446_744_073_709_551_615u64
+
+/// Default per-caller and global concurrency limits matching `state/src/rpc/programs.rs`.
+pub const QUICK_PER_CALLER: u64 = 8
+pub const QUICK_GLOBAL: u64 = 32
+pub const LONG_PER_CALLER: u64 = 1
+pub const LONG_GLOBAL: u64 = 4
+pub const PROGRAM_QUERY_TIMEOUT_NS: u64 = 30_000_000_000
+
+@derive(Copy, Eq)
+priv struct BucketEntry {
+    key: u64
+    tokens: u64
+    /// Fractional token remainder in `[0, NS_PER_SEC - 1]` (exact nanosecond accounting).
+    frac_ns: u64
+    last_ns: u64
+    prev: u64
+    next: u64
+}
+
+/// Bounded token-bucket rate limiter keyed by 8-byte caller buckets.
+///
+/// Properties:
+/// - Exact 128-bit nanosecond refill math (`std.u64.mul_wide` / `div_rem_wide`): zero
+///   floating-point drift and zero overflow even on extreme timestamps.
+/// - Keyed SipHash-1-3 map (`std.SecureMap`) protects against hash-collision DoS.
+/// - Strict O(1) LRU eviction caps memory at `max_buckets` entries regardless of how many
+///   distinct hostile IPs arrive.
+pub struct RateLimiter {
+    pub rps: u64
+    pub burst: u64
+    pub max_buckets: u64
+    priv index: std.SecureMap<u64, u64>
+    priv entries: Vec<BucketEntry>
+    priv head: u64
+    priv tail: u64
+}
+
+priv fn default_sip_key() -> std.crypto.SipKey {
+    // Non-trivial SipHash key; live servers may call `RateLimiter.new_random` or `new_seeded`.
+    std.crypto.SipKey.from_bytes([
+        0x73u8, 0x74u8, 0x61u8, 0x74u8, 0x65u8, 0x2du8, 0x62u8, 0x6cu8,
+        0x6fu8, 0x6fu8, 0x64u8, 0x2du8, 0x6cu8, 0x6fu8, 0x6fu8, 0x70u8,
+    ])
+}
+
+priv fn bucket_to_u64(b: [u8; 8]) -> u64 {
+    (b[0].to_u64() << 56)
+        | (b[1].to_u64() << 48)
+        | (b[2].to_u64() << 40)
+        | (b[3].to_u64() << 32)
+        | (b[4].to_u64() << 24)
+        | (b[5].to_u64() << 16)
+        | (b[6].to_u64() << 8)
+        | b[7].to_u64()
+}
+
+priv fn refill_bucket(mut entry: BucketEntry, rps: u64, burst: u64, now_ns: u64) {
+    if now_ns <= entry.last_ns {
+        return
+    }
+    let elapsed_ns = now_ns - entry.last_ns
+    entry.last_ns = now_ns
+    if rps == 0 || entry.tokens >= burst {
+        if entry.tokens >= burst {
+            entry.tokens = burst
+            entry.frac_ns = 0
+        }
+        return
+    }
+    // Exact 128-bit calculation: (elapsed_ns * rps + frac_ns) / NS_PER_SEC.
+    let prod = std.u64.mul_wide(elapsed_ns, rps)
+    let (lo, carry) = std.u64.add_carry(prod.lo, entry.frac_ns, 0)
+    let hi = prod.hi + carry
+    if hi >= NS_PER_SEC {
+        entry.tokens = burst
+        entry.frac_ns = 0
+        return
+    }
+    let (added, rem_ns) = try {
+        std.u64.div_rem_wide(std.u64.Wide { hi, lo }, NS_PER_SEC)?
+    } catch {
+        std.DivByZero { .. } => (burst, 0u64),
+        std.Overflow { .. } => (burst, 0u64),
+    }
+    let room = burst - entry.tokens
+    if added >= room {
+        entry.tokens = burst
+        entry.frac_ns = 0
+    } else {
+        entry.tokens += added
+        entry.frac_ns = rem_ns
+    }
+}
+
+priv fn lru_move_to_front(mut rl: RateLimiter, idx: u64) {
+    if idx == rl.head {
+        return
+    }
+    let p = rl.entries[idx].prev
+    let n = rl.entries[idx].next
+    if p != NONE_IDX {
+        rl.entries[p].next = n
+    }
+    if n != NONE_IDX {
+        rl.entries[n].prev = p
+    } else {
+        rl.tail = p
+    }
+    let old_head = rl.head
+    rl.entries[idx].prev = NONE_IDX
+    rl.entries[idx].next = old_head
+    if old_head != NONE_IDX {
+        rl.entries[old_head].prev = idx
+    } else {
+        rl.tail = idx
+    }
+    rl.head = idx
+}
+
+priv fn lru_link_new_head(mut rl: RateLimiter, idx: u64) {
+    let old_head = rl.head
+    rl.entries[idx].prev = NONE_IDX
+    rl.entries[idx].next = old_head
+    if old_head != NONE_IDX {
+        rl.entries[old_head].prev = idx
+    } else {
+        rl.tail = idx
+    }
+    rl.head = idx
+}
+
+/// Creates a bounded token-bucket rate limiter.
+pub fn RateLimiter.new(rps: u64, burst: u64, max_buckets: u64) -> RateLimiter {
+    RateLimiter.with_sip_key(rps, burst, max_buckets, default_sip_key())
+}
+
+/// Creates a bounded token-bucket rate limiter with an explicit 16-byte SipHash seed.
+pub fn RateLimiter.new_seeded(rps: u64, burst: u64, max_buckets: u64, seed: [u8; 16]) -> RateLimiter {
+    RateLimiter.with_sip_key(rps, burst, max_buckets, std.crypto.SipKey.from_bytes(seed))
+}
+
+/// Creates a bounded token-bucket rate limiter with a cryptographically random SipHash seed.
+pub fn RateLimiter.new_random(rps: u64, burst: u64, max_buckets: u64) -> RateLimiter needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(16)?
+    let seed: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        seed[i] = raw[i]
+    }
+    RateLimiter.new_seeded(rps, burst, max_buckets, seed)
+}
+
+priv fn RateLimiter.with_sip_key(rps: u64, burst: u64, max_buckets: u64, key: std.crypto.SipKey) -> RateLimiter {
+    let prealloc = std.num.min(max_buckets, 256)
+    RateLimiter {
+        rps
+        burst
+        max_buckets
+        index: std.SecureMap.with_key_and_capacity(key, prealloc)
+        entries: Vec.with_capacity(prealloc)
+        head: NONE_IDX
+        tail: NONE_IDX
+    }
+}
+
+/// Checks whether `bucket` has at least `cost` tokens at `now_ns`, deducting them if allowed.
+pub fn RateLimiter.allow(mut rl: RateLimiter, bucket: [u8; 8], now_ns: u64, cost: u64) -> bool {
+    if cost == 0 {
+        return true
+    }
+    if cost > rl.burst || rl.max_buckets == 0 {
+        return false
+    }
+    let key = bucket_to_u64(bucket)
+    if rl.index.get_cloned(key) is .Some(idx) {
+        refill_bucket(mut rl.entries[idx], rl.rps, rl.burst, now_ns)
+        lru_move_to_front(mut rl, idx)
+        if rl.entries[idx].tokens >= cost {
+            rl.entries[idx].tokens -= cost
+            return true
+        }
+        return false
+    }
+    // Cache miss: allocate a new entry or evict the least-recently-used tail entry in O(1).
+    let slot: u64 = if rl.entries.len() < rl.max_buckets {
+        let idx = rl.entries.len()
+        rl.entries.push(BucketEntry {
+            key
+            tokens: rl.burst - cost
+            frac_ns: 0
+            last_ns: now_ns
+            prev: NONE_IDX
+            next: NONE_IDX
+        })
+        lru_link_new_head(mut rl, idx)
+        idx
+    } else {
+        let victim = rl.tail
+        let old_key = rl.entries[victim].key
+        let _ = rl.index.remove(old_key)
+        rl.entries[victim].key = key
+        rl.entries[victim].tokens = rl.burst - cost
+        rl.entries[victim].frac_ns = 0
+        rl.entries[victim].last_ns = now_ns
+        lru_move_to_front(mut rl, victim)
+        victim
+    }
+    rl.index.insert(key, slot)
+    true
+}
+
+/// Returns the number of currently tracked IP buckets (always `<= max_buckets`).
+pub fn RateLimiter.bucket_count(rl: RateLimiter) -> u64 {
+    rl.entries.len()
+}
+
+/// Returns true if `bucket` is currently tracked in the rate limiter table.
+pub fn RateLimiter.contains(rl: RateLimiter, bucket: [u8; 8]) -> bool {
+    rl.index.contains(bucket_to_u64(bucket))
+}
+
+/// Returns the current available whole tokens for `bucket` at `now_ns` without consuming any.
+/// Unknown buckets report `burst` (full initial allowance), or `0` when `max_buckets == 0`.
+pub fn RateLimiter.remaining_tokens(mut rl: RateLimiter, bucket: [u8; 8], now_ns: u64) -> u64 {
+    if rl.max_buckets == 0 {
+        return 0
+    }
+    let key = bucket_to_u64(bucket)
+    let .Some(idx) = rl.index.get_cloned(key) else { return rl.burst }
+    refill_bucket(mut rl.entries[idx], rl.rps, rl.burst, now_ns)
+    rl.entries[idx].tokens
+}
+
+/// Drops all tracked buckets.
+pub fn RateLimiter.clear(mut rl: RateLimiter) {
+    rl.index.clear()
+    rl.entries.clear()
+    rl.head = NONE_IDX
+    rl.tail = NONE_IDX
+}
+
+/// Collapses an IPv6 address into an 8-byte bucket key.
+///
+/// Standard IPv6 addresses use their first 8 bytes (the `/64` network prefix) so one customer
+/// with a `/64` allocation shares a single rate-limit bucket (per `docs/rpc.md` Section 12).
+/// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) collapse to `ipv4_bucket([a, b, c, d])` so
+/// dual-stack listeners cannot bypass IPv4 rate limits or collide on an all-zero prefix.
+pub fn ipv6_slash64_bucket(ip: [u8; 16]) -> [u8; 8] {
+    let is_v4_mapped = ip[0] == 0
+        && ip[1] == 0
+        && ip[2] == 0
+        && ip[3] == 0
+        && ip[4] == 0
+        && ip[5] == 0
+        && ip[6] == 0
+        && ip[7] == 0
+        && ip[8] == 0
+        && ip[9] == 0
+        && ip[10] == 0xff
+        && ip[11] == 0xff
+    if is_v4_mapped {
+        return ipv4_bucket([ip[12], ip[13], ip[14], ip[15]])
+    }
+    [ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7]]
+}
+
+/// Encodes an IPv4 address into an 8-byte bucket key disjoint from global IPv6 `/64` prefixes.
+pub fn ipv4_bucket(ip: [u8; 4]) -> [u8; 8] {
+    [0u8, 0u8, 0xffu8, 0xffu8, ip[0], ip[1], ip[2], ip[3]]
+}
+
+/// Maps a `std.sys.IpAddr` directly to its canonical 8-byte rate-limit bucket key.
+pub fn ip_addr_bucket(addr: std.sys.IpAddr) -> [u8; 8] {
+    match addr {
+        .V4(v4) => ipv4_bucket(v4.octets()),
+        .V6(v6) => ipv6_slash64_bucket(v6.octets()),
+    }
+}
+
+/// Thread-safe shared handle to a `RateLimiter`.
+pub linear struct SharedRateLimiter {
+    priv inner: std.sync.Shared<std.sync.Mutex<RateLimiter>>
+}
+
+pub fn SharedRateLimiter.new(rps: u64, burst: u64, max_buckets: u64) -> SharedRateLimiter {
+    SharedRateLimiter {
+        inner: std.sync.Shared.new_mutex(RateLimiter.new(rps, burst, max_buckets))
+    }
+}
+
+pub fn SharedRateLimiter.from_limiter(move rl: RateLimiter) -> SharedRateLimiter {
+    SharedRateLimiter {
+        inner: std.sync.Shared.new_mutex(move rl)
+    }
+}
+
+pub fn SharedRateLimiter.share(s: SharedRateLimiter) -> SharedRateLimiter {
+    SharedRateLimiter { inner: s.inner.share() }
+}
+
+pub fn SharedRateLimiter.allow(s: SharedRateLimiter, bucket: [u8; 8], now_ns: u64, cost: u64) -> bool {
+    s.inner.with_mutex { rl => rl.allow(bucket, now_ns, cost) }
+}
+
+pub fn SharedRateLimiter.bucket_count(s: SharedRateLimiter) -> u64 {
+    s.inner.with_mutex { rl => rl.bucket_count() }
+}
+
+pub fn SharedRateLimiter.release(move s: SharedRateLimiter) {
+    let SharedRateLimiter { inner } = move s
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Per-caller and global concurrency gate (bounded to at most `max_global` active caller entries).
+///
+/// Mirrors `Turns` in `state/src/rpc/programs.rs`: enforces both a per-caller cap (`max_per_caller`)
+/// and a global cap (`max_global`), immediately pruning idle caller entries when their active count
+/// drops to zero so the map can never grow beyond `max_global` entries.
+pub struct ConcurrencyGate {
+    pub max_per_caller: u64
+    pub max_global: u64
+    priv active: u64
+    priv by_caller: std.SecureMap<u64, u64>
+}
+
+pub fn ConcurrencyGate.new(max_per_caller: u64, max_global: u64) -> ConcurrencyGate {
+    ConcurrencyGate {
+        max_per_caller
+        max_global
+        active: 0
+        by_caller: std.SecureMap.with_key(default_sip_key())
+    }
+}
+
+/// Attempts to acquire one concurrency slot for `caller`. Returns `true` if granted.
+pub fn ConcurrencyGate.try_acquire(mut g: ConcurrencyGate, caller: [u8; 8]) -> bool {
+    if g.max_per_caller == 0 || g.max_global == 0 {
+        return false
+    }
+    if g.active >= g.max_global {
+        return false
+    }
+    let key = bucket_to_u64(caller)
+    let cur = g.by_caller.get_cloned(key) ?? 0
+    if cur >= g.max_per_caller {
+        return false
+    }
+    g.by_caller.insert(key, cur + 1)
+    g.active += 1
+    true
+}
+
+/// Acquires one concurrency slot for `caller`, or fails with `LoopError.LimitExceeded`.
+pub fn ConcurrencyGate.acquire(mut g: ConcurrencyGate, caller: [u8; 8]) fails { LoopError } {
+    if !g.try_acquire(caller) {
+        fail LoopError.LimitExceeded { msg: "concurrency limit exceeded" }
+    }
+}
+
+/// Releases one concurrency slot held by `caller`. Returns `false` if `caller` held no slot.
+pub fn ConcurrencyGate.release(mut g: ConcurrencyGate, caller: [u8; 8]) -> bool {
+    let key = bucket_to_u64(caller)
+    let .Some(cur) = g.by_caller.get_cloned(key) else { return false }
+    if cur <= 1 {
+        let _ = g.by_caller.remove(key)
+    } else {
+        g.by_caller.insert(key, cur - 1)
+    }
+    if g.active > 0 {
+        g.active -= 1
+    }
+    true
+}
+
+pub fn ConcurrencyGate.active_global(g: ConcurrencyGate) -> u64 {
+    g.active
+}
+
+pub fn ConcurrencyGate.active_for(g: ConcurrencyGate, caller: [u8; 8]) -> u64 {
+    g.by_caller.get_cloned(bucket_to_u64(caller)) ?? 0
+}
+
+pub fn ConcurrencyGate.tracked_callers(g: ConcurrencyGate) -> u64 {
+    g.by_caller.len()
+}
+
+/// Query tier classification for `getProgramAccounts` / list scans (`state/src/rpc/programs.rs`).
+@derive(Copy, Eq, Show)
+pub enum QueryTier {
+    Quick
+    Long
+}
+
+/// Two-tier per-caller + global concurrency gate matching `Looks` in `state/src/rpc/programs.rs`:
+/// - `quick`: 8 per caller, 32 global
+/// - `long`: 1 per caller, 4 global
+pub struct ProgramQueryGates {
+    pub quick: ConcurrencyGate
+    pub long: ConcurrencyGate
+}
+
+pub fn ProgramQueryGates.new() -> ProgramQueryGates {
+    ProgramQueryGates {
+        quick: ConcurrencyGate.new(QUICK_PER_CALLER, QUICK_GLOBAL)
+        long: ConcurrencyGate.new(LONG_PER_CALLER, LONG_GLOBAL)
+    }
+}
+
+pub fn ProgramQueryGates.with_limits(
+    quick_per_caller: u64,
+    quick_global: u64,
+    long_per_caller: u64,
+    long_global: u64,
+) -> ProgramQueryGates {
+    ProgramQueryGates {
+        quick: ConcurrencyGate.new(quick_per_caller, quick_global)
+        long: ConcurrencyGate.new(long_per_caller, long_global)
+    }
+}
+
+pub fn ProgramQueryGates.try_acquire(mut g: ProgramQueryGates, tier: QueryTier, caller: [u8; 8]) -> bool {
+    match tier {
+        .Quick => g.quick.try_acquire(caller),
+        .Long => g.long.try_acquire(caller),
+    }
+}
+
+pub fn ProgramQueryGates.acquire(mut g: ProgramQueryGates, tier: QueryTier, caller: [u8; 8]) fails { LoopError } {
+    match tier {
+        .Quick => g.quick.acquire(caller)?,
+        .Long => g.long.acquire(caller)?,
+    }
+}
+
+pub fn ProgramQueryGates.release(mut g: ProgramQueryGates, tier: QueryTier, caller: [u8; 8]) -> bool {
+    match tier {
+        .Quick => g.quick.release(caller),
+        .Long => g.long.release(caller),
+    }
+}
+
+/// Thread-safe shared handle to a `ConcurrencyGate` with linear RAII permits.
+pub linear struct SharedConcurrencyGate {
+    priv inner: std.sync.Shared<std.sync.Mutex<ConcurrencyGate>>
+}
+
+/// Linear permit guaranteeing a caller slot is always released on every exit path.
+pub linear struct ConcurrencyPermit {
+    pub caller: [u8; 8]
+    priv inner: std.sync.Shared<std.sync.Mutex<ConcurrencyGate>>
+}
+
+pub fn SharedConcurrencyGate.new(max_per_caller: u64, max_global: u64) -> SharedConcurrencyGate {
+    SharedConcurrencyGate {
+        inner: std.sync.Shared.new_mutex(ConcurrencyGate.new(max_per_caller, max_global))
+    }
+}
+
+pub fn SharedConcurrencyGate.share(g: SharedConcurrencyGate) -> SharedConcurrencyGate {
+    SharedConcurrencyGate { inner: g.inner.share() }
+}
+
+pub fn SharedConcurrencyGate.try_acquire(g: SharedConcurrencyGate, caller: [u8; 8]) -> Option<ConcurrencyPermit> {
+    let ok = g.inner.with_mutex { gate => gate.try_acquire(caller) }
+    if !ok {
+        return .None
+    }
+    .Some(ConcurrencyPermit { caller, inner: g.inner.share() })
+}
+
+pub fn SharedConcurrencyGate.active_global(g: SharedConcurrencyGate) -> u64 {
+    g.inner.with_mutex { gate => gate.active_global() }
+}
+
+pub fn SharedConcurrencyGate.active_for(g: SharedConcurrencyGate, caller: [u8; 8]) -> u64 {
+    g.inner.with_mutex { gate => gate.active_for(caller) }
+}
+
+pub fn SharedConcurrencyGate.release(move g: SharedConcurrencyGate) {
+    let SharedConcurrencyGate { inner } = move g
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn ConcurrencyPermit.release(move p: ConcurrencyPermit) {
+    let ConcurrencyPermit { caller, inner } = move p
+    let _ = inner.with_mutex { gate => gate.release(caller) }
+    std.sync.Shared.release_mutex(move inner)
+}

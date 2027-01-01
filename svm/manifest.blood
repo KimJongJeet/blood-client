@@ -811,7 +811,7 @@ priv fn mf_extract_vote_state_fields(data: [u8]) -> Option<(Option<Key>, Option<
     .Some((node_opt, .None, 0u16, 10_000u16, .None, .None))
 }
 
-/// Zero-allocation O(1) header + first-vote-account sanity check at `pos`, matching `state/src/manifest.rs`.
+/// Zero-allocation O(1) header + first-vote-account sanity check at `pos`, as the first version of `state/` had it.
 priv fn mf_quick_header_check(buf: [u8], pos: u64, min_epoch: u64) -> Option<u64> {
     let map_len = buf[pos].to_u64()
     if map_len == 0 || map_len > MF_MAX_EPOCH_MAP_LEN { return .None }
@@ -1072,7 +1072,7 @@ priv fn mf_has_exact_expected(best: view Option<MfParsedEpochMap>, expected_epoc
 }
 
 /// Scans unaligned offsets `start_pos..=end_pos` for a self-validated `VersionedEpochStakes` map.
-/// Uses the exact 4-byte-stepped 9-byte zero-run stride from `state/src/manifest.rs`.
+/// Uses the exact 4-byte-stepped 9-byte zero-run stride of the first version of `state/`.
 priv fn mf_scan_range(buf: [u8], start_pos: u64, end_pos: u64, expected_epoch: Option<u64>, sip: std.crypto.SipKey) -> Option<MfParsedEpochMap> {
     if start_pos > end_pos || end_pos + MF_MIN_MAP_BYTES > buf.len() { return .None }
 

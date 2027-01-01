@@ -97,7 +97,7 @@ function round2(n: number): number {
 }
 
 /**
- * Normalizes `/v1/alpenglow` payloads (both merged `state/src/http.rs` and direct `node/rotor.blood`
+ * Normalizes `/v1/alpenglow` payloads (both merged `state/app/routes.blood` and direct `node/rotor.blood`
  * schemas) strictly from live API fields with zero synthetic fallbacks or fabricated counts.
  */
 export function normalizeAlpenglowSnapshot(

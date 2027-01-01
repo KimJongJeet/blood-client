@@ -1,0 +1,1157 @@
+// Independent adversarial review & REAL AccountStore cross-package integration tests for `index`.
+namespace index
+
+priv fn rev_key_in_shard(shard: u64, seq: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = ((shard >> 2u64) & 0xffu64).to_u8()
+    b[1] = (((shard & 3u64) << 6u64) | ((seq >> 24u64) & 0x3fu64)).to_u8()
+    b[2] = ((seq >> 16u64) & 0xffu64).to_u8()
+    b[3] = ((seq >> 8u64) & 0xffu64).to_u8()
+    b[4] = (seq & 0xffu64).to_u8()
+    b[31] = ((seq * 29u64 + 11u64) & 0xffu64).to_u8()
+    codec.Key { bytes: b }
+}
+
+priv fn rev_colliding_key(shard: u64, tag: u8, suffix: u8) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = ((shard >> 2u64) & 0xffu64).to_u8()
+    b[1] = (((shard & 3u64) << 6u64) | (tag.to_u64() & 0x3fu64)).to_u8()
+    b[2] = 0xCAu8
+    b[3] = 0xFEu8
+    b[4] = 0xBAu8
+    b[5] = 0xBEu8
+    b[6] = 0x12u8
+    b[7] = 0x34u8
+    b[31] = suffix
+    codec.Key { bytes: b }
+}
+
+priv fn rev_token_acct(
+    program: codec.Key,
+    mint: codec.Key,
+    owner: codec.Key,
+    amount: u64,
+    delegate: Option<codec.Key>,
+    state: u8,
+    extra_tlv_bytes: u64,
+) -> codec.StoredAccount {
+    let space = if extra_tlv_bytes > 0 { 166u64 + extra_tlv_bytes } else { 165u64 }
+    let data = Vec.filled(space, 0u8)
+    for i in 0..32 {
+        data[i] = mint.bytes[i]
+        data[32 + i] = owner.bytes[i]
+    }
+    data[64] = (amount & 0xff).to_u8()
+    data[65] = ((amount >> 8) & 0xff).to_u8()
+    data[66] = ((amount >> 16) & 0xff).to_u8()
+    data[67] = ((amount >> 24) & 0xff).to_u8()
+    data[68] = ((amount >> 32) & 0xff).to_u8()
+    data[69] = ((amount >> 40) & 0xff).to_u8()
+    data[70] = ((amount >> 48) & 0xff).to_u8()
+    data[71] = ((amount >> 56) & 0xff).to_u8()
+    if delegate is .Some(del) {
+        data[72] = 1u8
+        for i in 0..32 {
+            data[76 + i] = del.bytes[i]
+        }
+    }
+    data[108] = state
+    if extra_tlv_bytes > 0 {
+        data[165] = 2u8 // Token-2022 AccountType::Account
+    }
+    codec.StoredAccount {
+        lamports: 2_039_280u64,
+        owner: program,
+        executable: false,
+        rent_epoch: 0u64,
+        data: move data,
+    }
+}
+
+priv fn rev_clock_acct(epoch: u64, now: i64) -> codec.StoredAccount {
+    let b = std.bytes.Bytes.with_capacity(40)
+    b.push_u64_le(1_000u64)
+    b.push_u64_le(0u64)
+    b.push_u64_le(epoch)
+    b.push_u64_le(epoch + 1u64)
+    b.push_u64_le(now.cast_unsigned())
+    codec.StoredAccount {
+        lamports: 1u64,
+        owner: codec.SYSVAR_OWNER_ID,
+        executable: false,
+        rent_epoch: 0u64,
+        data: std.bytes.Bytes.into_vec(move b),
+    }
+}
+
+priv fn rev_stake_acct(
+    kind: u32,
+    lamports: u64,
+    staker: codec.Key,
+    withdrawer: codec.Key,
+    lockup_time: i64,
+    lockup_epoch: u64,
+    custodian: codec.Key,
+) -> codec.StoredAccount {
+    let b = std.bytes.Bytes.with_capacity(200)
+    b.push_u32_le(kind)
+    b.push_u64_le(2_282_880u64)
+    b.push_bytes(staker.bytes)
+    b.push_bytes(withdrawer.bytes)
+    b.push_u64_le(lockup_time.cast_unsigned())
+    b.push_u64_le(lockup_epoch)
+    b.push_bytes(custodian.bytes)
+    while b.len() < 200 {
+        b.push_byte(0u8)
+    }
+    codec.StoredAccount {
+        lamports,
+        owner: codec.STAKE_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0u64,
+        data: std.bytes.Bytes.into_vec(move b),
+    }
+}
+
+priv fn rev_field_acct(program: codec.Key, offset: u64, addr: codec.Key, extra_len: u64) -> codec.StoredAccount {
+    let data = Vec.filled(offset + 32u64 + extra_len, 0x11u8)
+    for i in 0..32 {
+        data[offset + i] = addr.bytes[i]
+    }
+    codec.StoredAccount {
+        lamports: 5_000_000u64,
+        owner: program,
+        executable: false,
+        rent_epoch: 0u64,
+        data: move data,
+    }
+}
+
+/// Applies one synchronized layer to BOTH a real on-disk `accounts.AccountStore` (with exact LtHash)
+/// and a real `index.IndexStore` (`apply_changes`), reading exact pre-layer old rows from `store`.
+priv fn apply_sync_layer(
+    mut store: accounts.AccountStore,
+    mut idx: IndexStore,
+    base_slot: u64,
+    slot: u64,
+    updates: Vec<(codec.Key, Option<codec.StoredAccount>)>,
+) needs { std.sys.Fs } fails { accounts.AccountsError, IndexError } {
+    let keys: Vec<codec.Key> = Vec.with_capacity(updates.len())
+    for pair in updates {
+        keys.push(pair.0)
+    }
+    let (_, old_fetched) = store.get_many(keys.view_of())?
+
+    let old_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.with_capacity(updates.len())
+    let new_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.with_capacity(updates.len())
+    let acct_changes: Vec<accounts.AccountChange> = Vec.with_capacity(updates.len())
+
+    // Compute exact expected LtHash independently (deduplicating keys last-wins for updates).
+    let expected_lth = store.lthash()
+    let seen_old: Map<codec.Key, Option<codec.StoredAccount>> = Map.new()
+    let final_new: Map<codec.Key, Option<codec.StoredAccount>> = Map.new()
+    for i in 0..updates.len() {
+        let k = updates[i].0
+        if !seen_old.contains(k) {
+            seen_old.insert(k, clone_opt_account(old_fetched[i]))
+        }
+        let norm_new: Option<codec.StoredAccount> = match updates[i].1 {
+            .Some(a) => if a.lamports > 0u64 { .Some(clone_account(a)) } else { .None },
+            .None => .None,
+        }
+        final_new.insert(k, move norm_new)
+        old_rows.push((k, clone_opt_account(old_fetched[i])))
+        new_rows.push((k, clone_opt_account(updates[i].1)))
+        acct_changes.push(accounts.AccountChange {
+            key: k,
+            account: clone_opt_account(updates[i].1),
+        })
+    }
+
+    seen_old.for_each { k, old_opt =>
+        if old_opt is .Some(oa) {
+            if oa.lamports > 0u64 {
+                expected_lth.sub_account(k.bytes, oa.owner.bytes, oa.lamports, oa.executable, oa.data.view_of())
+            }
+        }
+        if final_new.get_view(k) is .Some(new_opt_view) {
+            if new_opt_view.to_owned() is .Some(na) {
+                if na.lamports > 0u64 {
+                    expected_lth.add_account(k.bytes, na.owner.bytes, na.lamports, na.executable, na.data.view_of())
+                }
+            }
+        }
+    }
+
+    let _ = store.apply_layer(accounts.LayerBatch {
+        base_slot,
+        slot,
+        changes: move acct_changes,
+        expected_lthash: .Some(accounts.clone_lthash(expected_lth)),
+    })?
+    idx.apply_changes(slot, old_rows, new_rows)?
+}
+
+/// Writes an initial set of accounts into the real `AccountStore` (partitioned across 1,024 shards)
+/// and commits the full base with exact SIMD-0215 LtHash, then applies them to `IndexStore`.
+priv fn init_real_base(
+    mut store: accounts.AccountStore,
+    mut idx: IndexStore,
+    slot: u64,
+    rows: Vec<(codec.Key, codec.StoredAccount)>,
+) needs { std.sys.Fs } fails { accounts.AccountsError, IndexError } {
+    let by_shard: Map<u64, Vec<(codec.Key, codec.StoredAccount)>> = Map.new()
+    let lth = hash.LtHash.identity()
+    let idx_new: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.with_capacity(rows.len())
+
+    for pair in rows {
+        let k = pair.0
+        let a = pair.1
+        if a.lamports > 0u64 {
+            lth.add_account(k.bytes, a.owner.bytes, a.lamports, a.executable, a.data.view_of())
+            let sh = accounts.key_shard(k)
+            by_shard.push_entry(sh, (k, clone_account(a)))
+            idx_new.push((k, .Some(clone_account(a))))
+        }
+    }
+
+    let shard_ids = by_shard.keys()
+    shard_ids.sort_u64()
+    for sh in shard_ids {
+        if by_shard.get_view(sh) is .Some(srows) {
+            let owned_rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.with_capacity(srows.len())
+            for r in srows.view_of() {
+                owned_rows.push((r.0, clone_account(r.1)))
+            }
+            store.write_base_shard(sh, owned_rows)?
+        }
+    }
+    store.commit_full_base(slot, lth)?
+    idx.apply_changes(slot, [], idx_new)?
+}
+
+test "FULL real on-disk AccountStore + IndexStore integration across base, layers, collisions, V2 pagination, fields, supply, rebuild, and restart" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("idx-real-acct-int-")?
+        defer tmp.close_quiet()
+
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+
+        let store = accounts.AccountStore.open(acct_dir)?
+        store.set_log_segment_cap(4_096u64)
+        let idx = IndexStore.open(idx_dir)?
+
+        let mint1 = rev_key_in_shard(10u64, 1u64)
+        let mint2 = rev_key_in_shard(10u64, 2u64)
+        let alice = rev_key_in_shard(11u64, 1u64)
+        let bob = rev_key_in_shard(11u64, 2u64)
+        let carol = rev_key_in_shard(11u64, 3u64)
+        let del1 = rev_key_in_shard(12u64, 1u64)
+        let del2 = rev_key_in_shard(12u64, 2u64)
+        let prog_a = rev_key_in_shard(13u64, 1u64)
+        let prog_b = rev_key_in_shard(13u64, 2u64)
+        let pool_mint = rev_key_in_shard(14u64, 1u64)
+        let pool_other = rev_key_in_shard(14u64, 2u64)
+
+        // Four colliding 8-byte prefix keys in shard 77!
+        let c1 = rev_colliding_key(77u64, 1u8, 1u8)
+        let c2 = rev_colliding_key(77u64, 1u8, 2u8)
+        let c3 = rev_colliding_key(77u64, 1u8, 3u8)
+        let c4 = rev_colliding_key(77u64, 1u8, 4u8)
+        assert key_prefix8(c1) == key_prefix8(c2)
+        assert key_prefix8(c2) == key_prefix8(c3)
+        assert key_prefix8(c3) == key_prefix8(c4)
+
+        let t_zero = rev_key_in_shard(20u64, 1u64)
+        let t_t22 = rev_key_in_shard(21u64, 1u64)
+        let f_pump = rev_key_in_shard(30u64, 1u64)
+        let f_clmm = rev_key_in_shard(31u64, 1u64)
+        let f_orca = rev_key_in_shard(32u64, 1u64)
+
+        // Supply fixtures: clock + named wallet + locked stake + named withdrawer + unlocked named-custodian stake.
+        let epoch: u64 = 1_100u64
+        let now: i64 = 1_800_000_000i64
+        let named_wallet = NON_CIRCULATING_ACCOUNTS[0]
+        let named_wd = NON_CIRCULATING_WITHDRAWERS[0]
+        let named_cust_only = NON_CIRCULATING_WITHDRAWERS[1]
+        let plain = rev_key_in_shard(40u64, 99u64)
+        let st_locked = rev_key_in_shard(41u64, 1u64)
+        let st_wd = rev_key_in_shard(41u64, 2u64)
+        let st_cust_unlocked = rev_key_in_shard(41u64, 3u64)
+
+        // 12 custom program accounts for multi-page V2 pagination tests across shards!
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (c1, rev_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint1, alice, 1_000u64, .Some(del1), 1u8, 0u64)),
+            (c2, rev_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint1, alice, 1_000u64, .Some(del1), 1u8, 0u64)),
+            (c3, rev_token_acct(codec.TOKEN_2022_PROGRAM_ID, mint2, bob, 500u64, .None, 2u8, 16u64)),
+            (c4, codec.StoredAccount { lamports: 5_000u64, owner: prog_b, executable: false, rent_epoch: 0u64, data: [0xABu8; 24].to_vec() }),
+            (t_zero, rev_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint1, alice, 0u64, .None, 1u8, 0u64)),
+            (t_t22, rev_token_acct(codec.TOKEN_2022_PROGRAM_ID, mint1, bob, 2_500u64, .Some(del2), 1u8, 24u64)),
+            (f_pump, rev_field_acct(PROG_PUMP_FEES, 80u64, pool_mint, 16u64)),
+            (f_clmm, rev_field_acct(PROG_RAYDIUM_CLMM, 73u64, pool_mint, 16u64)),
+            (f_orca, rev_field_acct(PROG_ORCA_WHIRLPOOL, 101u64, pool_other, 16u64)),
+            (codec.SYSVAR_CLOCK_ID, rev_clock_acct(epoch, now)),
+            (named_wallet, codec.StoredAccount { lamports: 1_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+            (st_locked, rev_stake_acct(2u32, 20_000u64, plain, plain, now + 100i64, 0u64, plain)),
+            (st_wd, rev_stake_acct(2u32, 300_000u64, plain, named_wd, now, epoch, plain)),
+            // Unlocked stake with historical named custodian ONLY -> MUST be circulating (Bug I2 regression)!
+            (st_cust_unlocked, rev_stake_acct(2u32, 9_000_000u64, plain, plain, now, epoch, named_cust_only)),
+        ]
+        for n in 1u64..=12u64 {
+            let pk = rev_key_in_shard(100u64 + n, n)
+            let pdata = Vec.filled(32u64, n.to_u8())
+            base_rows.push((pk, codec.StoredAccount { lamports: 10_000u64 + n, owner: prog_a, executable: false, rent_epoch: 0u64, data: move pdata }))
+        }
+
+        // Commit base at slot 1000.
+        init_real_base(mut store, mut idx, 1_000u64, base_rows)?
+        idx.set_total_supply(100_000_000u64)
+        assert store.verify_full_lthash()? == store.lthash()
+
+        // Verify initial supply against real AccountStore: 1_000 + 20_000 + 300_000 = 321_000 (st_cust_unlocked excluded!).
+        let sup0 = idx.compute_supply(store)?
+        assert sup0.slot == 1_000u64
+        assert sup0.non_circulating == 321_000u64
+        assert sup0.circulating == 100_000_000u64 - 321_000u64
+        assert sup0.non_circulating_accounts.len() == 216
+        assert !sup0.non_circulating_accounts.contains(st_cust_unlocked)
+
+        // Verify initial holders_by_mint against REAL AccountStore (including limit = u64::MAX regression for Bug I3!).
+        let h_max = idx.holders_by_mint(store, mint1, std.u64.MAX)?
+        assert h_max.len() == 4
+        assert h_max[0].0 == t_t22 && h_max[0].1 == 2_500u64
+        assert h_max[1].0 == c1 && h_max[1].1 == 1_000u64
+        assert h_max[2].0 == c2 && h_max[2].1 == 1_000u64
+        assert h_max[3].0 == t_zero && h_max[3].1 == 0u64
+
+        // Layer 1 (slot 1010): transfer, owner change, delegate change, amount->0, close colliding key c1,
+        // update 4 prog_a accounts (so changedSinceSlot = 1010 distinguishes them!), update f_orca field addr.
+        let p_upd1 = rev_key_in_shard(101u64, 1u64)
+        let p_upd2 = rev_key_in_shard(102u64, 2u64)
+        let p_upd3 = rev_key_in_shard(103u64, 3u64)
+        let p_new = rev_key_in_shard(115u64, 15u64)
+        apply_sync_layer(mut store, mut idx, 1_000u64, 1_010u64, [
+            // Close colliding key c1 -> c2 (same prefix8!) MUST stay live!
+            (c1, .None),
+            // Move c2 owner alice -> carol, change delegate del1 -> del2, amount 1000 -> 5000.
+            (c2, .Some(rev_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint1, carol, 5_000u64, .Some(del2), 1u8, 0u64))),
+            // Transfer t_t22 amount 2500 -> 0 and revoke delegate.
+            (t_t22, .Some(rev_token_acct(codec.TOKEN_2022_PROGRAM_ID, mint1, bob, 0u64, .None, 1u8, 24u64))),
+            // Transfer t_zero 0 -> 750 and delegate to del1.
+            (t_zero, .Some(rev_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint1, alice, 750u64, .Some(del1), 1u8, 0u64))),
+            // Update 3 existing prog_a accounts + open 1 new prog_a account at slot 1010.
+            (p_upd1, .Some(codec.StoredAccount { lamports: 55_001u64, owner: prog_a, executable: false, rent_epoch: 1u64, data: [0xF1u8; 32].to_vec() })),
+            (p_upd2, .Some(codec.StoredAccount { lamports: 55_002u64, owner: prog_a, executable: false, rent_epoch: 1u64, data: [0xF2u8; 32].to_vec() })),
+            (p_upd3, .Some(codec.StoredAccount { lamports: 55_003u64, owner: prog_a, executable: false, rent_epoch: 1u64, data: [0xF3u8; 32].to_vec() })),
+            (p_new, .Some(codec.StoredAccount { lamports: 55_015u64, owner: prog_a, executable: false, rent_epoch: 1u64, data: [0xFFu8; 32].to_vec() })),
+            // Change f_orca field address from pool_other -> pool_mint!
+            (f_orca, .Some(rev_field_acct(PROG_ORCA_WHIRLPOOL, 101u64, pool_mint, 16u64))),
+        ])?
+
+        // Layer 2 (slot 1020): reopen c1 under bob with mint2 & amount 9999, close c4 via 0-lamports,
+        // expire st_locked via Clock update!
+        apply_sync_layer(mut store, mut idx, 1_000u64, 1_020u64, [
+            (c1, .Some(rev_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint2, bob, 9_999u64, .Some(del1), 1u8, 0u64))),
+            (c4, .Some(codec.StoredAccount { lamports: 0u64, owner: prog_b, executable: false, rent_epoch: 0u64, data: [] })),
+            (codec.SYSVAR_CLOCK_ID, .Some(rev_clock_acct(epoch, now + 100i64))),
+        ])?
+
+        // Compact shard 77 (colliding keys!) + GC logs + save & reopen BOTH AccountStore AND IndexStore!
+        store.compact_shard(77u64)?
+        let _ = store.gc_log_segments()?
+        idx.save()?
+
+        let store2 = accounts.AccountStore.open(acct_dir)?
+        let idx2 = IndexStore.open(idx_dir)?
+        assert store2.exact_slot() == 1_020u64
+        assert idx2.slot == 1_020u64
+        assert store2.verify_full_lthash()? == store2.lthash()
+
+        // 1. tokens_by_owner against REAL reopened AccountStore:
+        let alice_toks = idx2.tokens_by_owner(store2, alice, .None, .None)?
+        assert alice_toks.len() == 1 && alice_toks[0].0 == t_zero
+        let bob_toks = idx2.tokens_by_owner(store2, bob, .None, .None)?
+        assert bob_toks.len() == 3 // c1 (mint2), c3 (mint2, T22), t_t22 (mint1, T22)
+        let bob_t22_m2 = idx2.tokens_by_owner(store2, bob, .Some(mint2), .Some(codec.TOKEN_2022_PROGRAM_ID))?
+        assert bob_t22_m2.len() == 1 && bob_t22_m2[0].0 == c3
+        let carol_toks = idx2.tokens_by_owner(store2, carol, .Some(mint1), .Some(codec.SPL_TOKEN_PROGRAM_ID))?
+        assert carol_toks.len() == 1 && carol_toks[0].0 == c2
+
+        // 2. tokens_by_delegate against REAL reopened AccountStore:
+        let d1_toks = idx2.tokens_by_delegate(store2, del1, .None, .None)?
+        assert d1_toks.len() == 2 // t_zero and reopened c1!
+        let d2_toks = idx2.tokens_by_delegate(store2, del2, .None, .None)?
+        assert d2_toks.len() == 1 && d2_toks[0].0 == c2
+
+        // 3. holders_by_mint against REAL reopened AccountStore:
+        let h_m1 = idx2.holders_by_mint(store2, mint1, 10u64)?
+        assert h_m1.len() == 3
+        assert h_m1[0].0 == c2 && h_m1[0].1 == 5_000u64
+        assert h_m1[1].0 == t_zero && h_m1[1].1 == 750u64
+        assert h_m1[2].0 == t_t22 && h_m1[2].1 == 0u64
+        let h_m2 = idx2.holders_by_mint(store2, mint2, 10u64)?
+        assert h_m2.len() == 2
+        assert h_m2[0].0 == c1 && h_m2[0].1 == 9_999u64
+        assert h_m2[1].0 == c3 && h_m2[1].1 == 500u64
+
+        // 4. Closed c4 removed from prog_b (zero ghost entries despite colliding prefix with c1, c2, c3!).
+        let (pb_rows, pb_next) = idx2.program_accounts(
+            store2,
+            ProgramQuery { program: prog_b, filters: [], limit: .None, pagination_key: .None, changed_since_slot: .None },
+        )?
+        assert pb_rows.is_empty() && pb_next.is_none()
+
+        // 5. fields acceleration on mainnet programs against REAL AccountStore!
+        let p_orca = idx2.program_accounts_v2(
+            store2,
+            ProgramV2Query {
+                program: PROG_ORCA_WHIRLPOOL,
+                filters: [AccountFilter.Memcmp { offset: 101u64, bytes: pool_mint.bytes.to_vec() }],
+                limit: .Some(10u64),
+                cursor: .None,
+                changed_since_slot: .None,
+            },
+        )?
+        assert p_orca.index_used == QueryIndexUsed.FieldIndex
+        assert p_orca.accounts.len() == 1 && p_orca.accounts[0].0 == f_orca
+
+        // Old pool_other value on f_orca MUST return empty!
+        let p_orca_old = idx2.program_accounts_v2(
+            store2,
+            ProgramV2Query {
+                program: PROG_ORCA_WHIRLPOOL,
+                filters: [AccountFilter.Memcmp { offset: 101u64, bytes: pool_other.bytes.to_vec() }],
+                limit: .Some(10u64),
+                cursor: .None,
+                changed_since_slot: .None,
+            },
+        )?
+        assert p_orca_old.index_used == QueryIndexUsed.FieldIndex
+        assert p_orca_old.accounts.is_empty()
+
+        let (clmm_rows, _) = idx2.program_accounts(
+            store2,
+            ProgramQuery {
+                program: PROG_RAYDIUM_CLMM,
+                filters: [AccountFilter.Memcmp { offset: 73u64, bytes: pool_mint.bytes.to_vec() }],
+                limit: .None,
+                pagination_key: .None,
+                changed_since_slot: .None,
+            },
+        )?
+        assert clmm_rows.len() == 1 && clmm_rows[0].0 == f_clmm
+
+        // 6. program_accounts_v2 pagination across pages (13 prog_a accounts in pages of 5 -> 5, 5, 3) +
+        //    changedSinceSlot + mismatched-filter cursor rejection against REAL AccountStore!
+        let all_pa: Vec<codec.Key> = []
+        let cur: Option<str> = .None
+        let page_cnt: u64 = 0u64
+        let saved_cur: Option<str> = .None
+        while true {
+            let pg = idx2.program_accounts_v2(
+                store2,
+                ProgramV2Query {
+                    program: prog_a,
+                    filters: [AccountFilter.DataSize { size: 32u64 }],
+                    limit: .Some(5u64),
+                    cursor: cur.clone(),
+                    changed_since_slot: .None,
+                },
+            )?
+            page_cnt += 1u64
+            if page_cnt == 1u64 {
+                saved_cur = pg.next_cursor.clone()
+            }
+            for pair in pg.accounts {
+                if !all_pa.is_empty() {
+                    assert key_gt(pair.0, all_pa[all_pa.len() - 1u64])
+                }
+                all_pa.push(pair.0)
+            }
+            if pg.next_cursor.is_none() {
+                break
+            }
+            cur = pg.next_cursor
+        }
+        assert page_cnt == 3u64
+        assert all_pa.len() == 13u64
+
+        // changedSinceSlot = 1010 returns ONLY the 4 accounts written at slot 1010 (persisted across save/open!).
+        let recent_pa = idx2.program_accounts_v2(
+            store2,
+            ProgramV2Query {
+                program: prog_a,
+                filters: [AccountFilter.DataSize { size: 32u64 }],
+                limit: .Some(10u64),
+                cursor: .None,
+                changed_since_slot: .Some(1_010u64),
+            },
+        )?
+        assert recent_pa.accounts.len() == 4u64
+        assert recent_pa.next_cursor.is_none()
+
+        // Mismatched filter cursor MUST be rejected against REAL AccountStore!
+        let bad_cur = try {
+            let _ = idx2.program_accounts_v2(
+                store2,
+                ProgramV2Query {
+                    program: prog_a,
+                    filters: [AccountFilter.DataSize { size: 64u64 }],
+                    limit: .Some(5u64),
+                    cursor: saved_cur,
+                    changed_since_slot: .None,
+                },
+            )?
+            false
+        } catch {
+            IndexError.InvalidFilter { .. } => true,
+            _ => false,
+        }
+        assert bad_cur
+
+        // 7. compute_supply after clock advanced: st_locked expired -> only named_wallet (1_000) + st_wd (300_000) = 301_000!
+        let sup1 = idx2.compute_supply(store2)?
+        assert sup1.slot == 1_020u64
+        assert sup1.non_circulating == 301_000u64
+        assert sup1.non_circulating_accounts.len() == 215
+        assert !sup1.non_circulating_accounts.contains(st_locked)
+        assert sup1.non_circulating_accounts.contains(st_wd)
+
+        // 8. REAL `IndexStore.rebuild_from_accounts` starting from a COMPLETELY EMPTY IndexStore (Bug I1 regression)!
+        let rebuilt = IndexStore.empty("")
+        rebuilt.set_total_supply(100_000_000u64)
+        rebuilt.rebuild_from_accounts(store2)?
+        assert rebuilt.slot == 1_020u64
+        assert rebuilt.parity_digest() == idx2.parity_digest()
+        let rebuilt_holders = rebuilt.holders_by_mint(store2, mint1, 10u64)?
+        assert rebuilt_holders.len() == 3
+        assert rebuilt_holders[0].0 == c2 && rebuilt_holders[0].1 == 5_000u64
+        let rebuilt_sup = rebuilt.compute_supply(store2)?
+        assert rebuilt_sup == sup1
+        let (rebuilt_orca, _) = rebuilt.program_accounts(
+            store2,
+            ProgramQuery {
+                program: PROG_ORCA_WHIRLPOOL,
+                filters: [AccountFilter.Memcmp { offset: 101u64, bytes: pool_mint.bytes.to_vec() }],
+                limit: .None,
+                pagination_key: .None,
+                changed_since_slot: .None,
+            },
+        )?
+        assert rebuilt_orca.len() == 1 && rebuilt_orca[0].0 == f_orca
+    }
+}
+
+test "LayerOverlay merge semantics against REAL on-disk AccountStore across all query APIs and supply" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("idx-real-overlay-")?
+        defer tmp.close_quiet()
+
+        let store = accounts.AccountStore.open(std.path.join(tmp.path(), "accounts"))?
+        let idx = IndexStore.open(std.path.join(tmp.path(), "index"))?
+
+        let mint = rev_key_in_shard(5u64, 1u64)
+        let alice = rev_key_in_shard(6u64, 1u64)
+        let bob = rev_key_in_shard(6u64, 2u64)
+        let del = rev_key_in_shard(6u64, 3u64)
+        let pool_a = rev_key_in_shard(7u64, 1u64)
+        let pool_b = rev_key_in_shard(7u64, 2u64)
+        let plain = rev_key_in_shard(8u64, 1u64)
+
+        let k1 = rev_colliding_key(90u64, 5u8, 1u8)
+        let k2 = rev_colliding_key(90u64, 5u8, 2u8)
+        let k3 = rev_colliding_key(90u64, 5u8, 3u8)
+        let kf = rev_key_in_shard(91u64, 1u64)
+        let k_stake = rev_key_in_shard(92u64, 1u64)
+
+        let epoch: u64 = 500u64
+        let now: i64 = 1_700_000_000i64
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k1, rev_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, alice, 100u64, .Some(del), 1u8, 0u64)),
+            (k2, rev_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, alice, 200u64, .None, 1u8, 0u64)),
+            (kf, rev_field_acct(PROG_PUMP_FEES, 80u64, pool_a, 8u64)),
+            (codec.SYSVAR_CLOCK_ID, rev_clock_acct(epoch, now)),
+            (k_stake, rev_stake_acct(2u32, 77_000u64, plain, plain, now + 10i64, 0u64, plain)),
+        ]
+        init_real_base(mut store, mut idx, 200u64, base_rows)?
+        idx.set_total_supply(1_000_000u64)
+
+        // Install slot-250 LayerOverlay WITHOUT mutating on-disk AccountStore:
+        // - k1 moves alice -> bob, delegate revoked, amount 100 -> 900
+        // - k2 untouched on disk in AccountStore!
+        // - k3 (same colliding prefix8!) opened under alice with amount 400 and delegate=del
+        // - kf field address moves pool_a -> pool_b
+        // - SysvarClock advances past k_stake lockup!
+        let ov_changes: Vec<(codec.Key, Option<codec.StoredAccount>)> = [
+            (k1, .Some(rev_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, bob, 900u64, .None, 1u8, 0u64))),
+            (k3, .Some(rev_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, alice, 400u64, .Some(del), 1u8, 0u64))),
+            (kf, .Some(rev_field_acct(PROG_PUMP_FEES, 80u64, pool_b, 8u64))),
+            (codec.SYSVAR_CLOCK_ID, .Some(rev_clock_acct(epoch, now + 10i64))),
+        ]
+        idx.set_layer_overlay(LayerOverlay.from_changes(250u64, ov_changes.view_of()))
+        assert idx.effective_slot() == 250u64
+
+        // Every query atomically combines overlay + untouched on-disk AccountStore!
+        let alice_res = idx.tokens_by_owner(store, alice, .None, .None)?
+        assert alice_res.len() == 2 && alice_res[0].0 == k2 && alice_res[1].0 == k3
+        let bob_res = idx.tokens_by_owner(store, bob, .None, .None)?
+        assert bob_res.len() == 1 && bob_res[0].0 == k1
+        let del_res = idx.tokens_by_delegate(store, del, .None, .None)?
+        assert del_res.len() == 1 && del_res[0].0 == k3
+        let hold_res = idx.holders_by_mint(store, mint, 10u64)?
+        assert hold_res.len() == 3
+        assert hold_res[0].0 == k1 && hold_res[0].1 == 900u64
+        assert hold_res[1].0 == k3 && hold_res[1].1 == 400u64
+        assert hold_res[2].0 == k2 && hold_res[2].1 == 200u64
+
+        // Field index sees pool_b (not pool_a) via overlay!
+        let (fb, _) = idx.program_accounts(
+            store,
+            ProgramQuery {
+                program: PROG_PUMP_FEES,
+                filters: [AccountFilter.Memcmp { offset: 80u64, bytes: pool_b.bytes.to_vec() }],
+                limit: .None,
+                pagination_key: .None,
+                changed_since_slot: .Some(250u64),
+            },
+        )?
+        assert fb.len() == 1 && fb[0].0 == kf
+        let (fa, _) = idx.program_accounts(
+            store,
+            ProgramQuery {
+                program: PROG_PUMP_FEES,
+                filters: [AccountFilter.Memcmp { offset: 80u64, bytes: pool_a.bytes.to_vec() }],
+                limit: .None,
+                pagination_key: .None,
+                changed_since_slot: .None,
+            },
+        )?
+        assert fa.is_empty()
+
+        // Supply sees overlay's advanced clock -> k_stake unlocked -> non_circulating == 0!
+        let sup_ov = idx.compute_supply(store)?
+        assert sup_ov.slot == 250u64
+        assert sup_ov.non_circulating == 0u64
+
+        // Clear overlay -> reverts cleanly to on-disk slot 200 (k_stake locked again = 77_000)!
+        idx.clear_layer_overlay()
+        assert idx.effective_slot() == 200u64
+        let sup_rev = idx.compute_supply(store)?
+        assert sup_rev.slot == 200u64
+        assert sup_rev.non_circulating == 77_000u64
+    }
+}
+
+test "rebuild_from_accounts preserves existing index atomically if AccountStore is corrupt" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("idx-rebuild-corrupt-")?
+        defer tmp.close_quiet()
+
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let store = accounts.AccountStore.open(acct_dir)?
+        let idx = IndexStore.empty("")
+
+        let prog = rev_key_in_shard(33u64, 1u64)
+        let k1 = rev_key_in_shard(33u64, 10u64)
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k1, codec.StoredAccount { lamports: 5_000u64, owner: prog, executable: false, rent_epoch: 0u64, data: [1u8, 2u8, 3u8, 4u8] }),
+        ]
+        init_real_base(mut store, mut idx, 500u64, base_rows)?
+        let digest_before = idx.parity_digest()
+
+        // Corrupt a byte inside the base shard page on disk.
+        let shard_path = std.path.join(acct_dir, accounts.base_shard_filename(33u64, 1u64))
+        let raw = std.sys.Fs.read(shard_path)?
+        raw[68] = raw[68] ^ 0x01u8
+        safe.write_atomic_durable(shard_path, raw.view_of())?
+
+        let failed = try {
+            idx.rebuild_from_accounts(store)?
+            false
+        } catch {
+            IndexError.Io { .. } => true,
+            _ => false,
+        }
+        assert failed
+        // Prior in-memory IndexStore state MUST remain intact after failed rebuild!
+        assert idx.slot == 500u64
+        assert idx.parity_digest() == digest_before
+    }
+}
+
+test "durable save/open tampering (descriptor bit-flip, slot mismatch, descriptor-less recovery, unsorted/zero-count BSIXF)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("idx-rev-persist-")?
+        defer tmp.close_quiet()
+
+        let dir = tmp.path()
+        let idx = IndexStore.open(dir)?
+        let prog = rev_key_in_shard(1u64, 1u64)
+        let k1 = rev_key_in_shard(2u64, 1u64)
+        let k2 = rev_key_in_shard(3u64, 1u64)
+        idx.apply_changes(
+            420u64,
+            [],
+            [
+                (k1, .Some(codec.StoredAccount { lamports: 100u64, owner: prog, executable: false, rent_epoch: 0u64, data: [7u8; 8].to_vec() })),
+                (k2, .Some(codec.StoredAccount { lamports: 200u64, owner: prog, executable: false, rent_epoch: 0u64, data: [8u8; 8].to_vec() })),
+            ],
+        )?
+        let expected_digest = idx.parity_digest()
+        idx.save()?
+
+        let desc_path = std.path.join(dir, INDEX_DESC_FILE)
+        let active_name = idx.active_snapshot_file()
+        let bin_path = std.path.join(dir, active_name)
+        let clean_desc = std.sys.Fs.read(desc_path)?
+        let clean_bin = std.sys.Fs.read(bin_path)?
+
+        // 1. Bit-flip in index.desc MUST fail open()!
+        let bad_desc = std.slice.to_vec(clean_desc.view_of())
+        bad_desc[12] = bad_desc[12] ^ 0x01u8
+        safe.write_atomic_durable(desc_path, bad_desc.view_of())?
+        let desc_flip_caught = try {
+            let _ = IndexStore.open(dir)?
+            false
+        } catch {
+            IndexError.Io { .. } => true,
+            _ => false,
+        }
+        assert desc_flip_caught
+
+        // 2. Legacy v1 backward-compatible tampering: descriptor slot mismatch, descriptor-less recovery,
+        //    and bit-flip rejection without descriptor!
+        let leg_dir = std.path.join(dir, "legacy_tamper")
+        std.sys.Fs.make_dir_all(leg_dir)?
+        let mem_idx = IndexStore.new_in_memory()
+        mem_idx.apply_changes(
+            420u64,
+            [],
+            [
+                (k1, .Some(codec.StoredAccount { lamports: 100u64, owner: prog, executable: false, rent_epoch: 0u64, data: [7u8; 8].to_vec() })),
+                (k2, .Some(codec.StoredAccount { lamports: 200u64, owner: prog, executable: false, rent_epoch: 0u64, data: [8u8; 8].to_vec() })),
+            ],
+        )?
+        let leg_bin = encode_index_snapshot(mem_idx)
+        let leg_bin_path = std.path.join(leg_dir, INDEX_BIN_A_FILE)
+        safe.write_atomic_durable(leg_bin_path, leg_bin.view_of())?
+        let mismatch_desc = safe.StoreDescriptor {
+            version: safe.DESCRIPTOR_VERSION,
+            exact_slot: 999u64,
+            base_slot: 999u64,
+            log_segment: 0u64,
+            log_end_offset: 0u64,
+            lthash_bytes: [],
+            files: [safe.checksum_entry(INDEX_BIN_A_FILE, leg_bin.view_of())],
+        }
+        safe.save_descriptor(leg_dir, INDEX_DESC_FILE, mismatch_desc)?
+        let slot_mismatch_caught = try {
+            let _ = IndexStore.open(leg_dir)?
+            false
+        } catch {
+            IndexError.Io { .. } => true,
+            _ => false,
+        }
+        assert slot_mismatch_caught
+
+        // 3. Missing index.desc + valid legacy index.a.bin recovers cleanly via embedded CRC32C!
+        std.sys.Fs.remove(std.path.join(leg_dir, INDEX_DESC_FILE))?
+        let rec_no_desc = IndexStore.open(leg_dir)?
+        assert rec_no_desc.slot == 420u64
+        assert rec_no_desc.parity_digest() == expected_digest
+
+        // 4. Missing index.desc + bit-flipped legacy index.a.bin MUST fail open()!
+        let bad_bin = std.slice.to_vec(leg_bin.view_of())
+        bad_bin[25] = bad_bin[25] ^ 0x04u8
+        safe.write_atomic_durable(leg_bin_path, bad_bin.view_of())?
+        let no_desc_corrupt = try {
+            let _ = IndexStore.open(leg_dir)?
+            false
+        } catch {
+            IndexError.Io { .. } => true,
+            _ => false,
+        }
+        assert no_desc_corrupt
+        let _ = bin_path
+        let _ = clean_bin
+
+        // 5. Crafted valid-CRC BSIX snapshot with unsorted prefix buckets MUST fail decode_index_snapshot!
+        let forged = std.bytes.Bytes.with_capacity(256)
+        forged.push_bytes(INDEX_FILE_MAGIC)
+        forged.push_u32_le(INDEX_FILE_VERSION)
+        forged.push_u64_le(10u64) // slot
+        forged.push_u64_le(0u64)  // total_supply
+        // owner_tokens: 2 buckets in DESCENDING order (k2 then k1 -> invalid!)
+        forged.push_u32_le(2u32)
+        forged.push_bytes(k2.bytes)
+        forged.push_u32_le(1u32)
+        forged.push_u64_le(1u64)
+        forged.push_u32_le(1u32)
+        forged.push_bytes(k1.bytes)
+        forged.push_u32_le(1u32)
+        forged.push_u64_le(1u64)
+        forged.push_u32_le(1u32)
+        // remaining 6 empty sections (delegate, program, mint, fields, prefix_keys, account_meta)
+        for _ in 0..6 {
+            forged.push_u32_le(0u32)
+        }
+        let forged_crc = hash.crc32c(forged.view_of())
+        forged.push_u32_le(forged_crc)
+        let unsorted_caught = try {
+            let _ = decode_index_snapshot(dir, forged.view_of())?
+            false
+        } catch {
+            IndexError.Io { .. } => true,
+            _ => false,
+        }
+        assert unsorted_caught
+
+        // 6. Crafted valid-CRC BSIX snapshot with zero-count PrefixCount entry MUST fail!
+        let forged_zero = std.bytes.Bytes.with_capacity(256)
+        forged_zero.push_bytes(INDEX_FILE_MAGIC)
+        forged_zero.push_u32_le(INDEX_FILE_VERSION)
+        forged_zero.push_u64_le(10u64)
+        forged_zero.push_u64_le(0u64)
+        forged_zero.push_u32_le(1u32)
+        forged_zero.push_bytes(k1.bytes)
+        forged_zero.push_u32_le(1u32)
+        forged_zero.push_u64_le(1u64)
+        forged_zero.push_u32_le(0u32) // zero count!
+        for _ in 0..6 {
+            forged_zero.push_u32_le(0u32)
+        }
+        let fz_crc = hash.crc32c(forged_zero.view_of())
+        forged_zero.push_u32_le(fz_crc)
+        let zero_cnt_caught = try {
+            let _ = decode_index_snapshot(dir, forged_zero.view_of())?
+            false
+        } catch {
+            IndexError.Io { .. } => true,
+            _ => false,
+        }
+        assert zero_cnt_caught
+
+        // 7. Crafted valid-CRC BSIX snapshot with mismatched prefix8 in prefix_keys MUST fail!
+        let forged_pk = std.bytes.Bytes.with_capacity(256)
+        forged_pk.push_bytes(INDEX_FILE_MAGIC)
+        forged_pk.push_u32_le(INDEX_FILE_VERSION)
+        forged_pk.push_u64_le(10u64)
+        forged_pk.push_u64_le(0u64)
+        for _ in 0..5 {
+            forged_pk.push_u32_le(0u32)
+        }
+        // prefix_keys bucket claims prefix8 = 0xdeadbeef but stores k1 whose prefix8 != 0xdeadbeef
+        forged_pk.push_u32_le(1u32)
+        forged_pk.push_u64_le(0xdead_beefu64)
+        forged_pk.push_u32_le(1u32)
+        forged_pk.push_bytes(k1.bytes)
+        forged_pk.push_u32_le(0u32) // account_meta
+        let fpk_crc = hash.crc32c(forged_pk.view_of())
+        forged_pk.push_u32_le(fpk_crc)
+        let mismatch_pk_caught = try {
+            let _ = decode_index_snapshot(dir, forged_pk.view_of())?
+            false
+        } catch {
+            IndexError.Io { .. } => true,
+            _ => false,
+        }
+        assert mismatch_pk_caught
+    }
+}
+
+test "filter contradictions, overflow bounds, and >10 MiB apply_changes rejection" {
+    let idx = IndexStore.new_in_memory()
+    let prog = rev_key_in_shard(50u64, 1u64)
+
+    // 1. Overlapping contradictory Memcmp filters short-circuit immediately!
+    let (u1, ks1) = idx.plan_program_query(
+        prog,
+        [
+            AccountFilter.Memcmp { offset: 10u64, bytes: [1u8, 2u8, 3u8, 4u8] },
+            AccountFilter.Memcmp { offset: 12u64, bytes: [9u8, 4u8] },
+        ],
+    )
+    assert u1 == QueryIndexUsed.EmptyShortCircuit && ks1.is_empty()
+
+    // 2. Memcmp extending past DataSize short-circuits immediately!
+    let (u2, ks2) = idx.plan_program_query(
+        prog,
+        [
+            AccountFilter.DataSize { size: 16u64 },
+            AccountFilter.Memcmp { offset: 14u64, bytes: [1u8, 2u8, 3u8] },
+        ],
+    )
+    assert u2 == QueryIndexUsed.EmptyShortCircuit && ks2.is_empty()
+
+    // 3. TokenAccountState paired with DataSize < 165 or == 355 short-circuits immediately!
+    let (u3, ks3) = idx.plan_program_query(
+        codec.SPL_TOKEN_PROGRAM_ID,
+        [
+            AccountFilter.DataSize { size: 82u64 },
+            AccountFilter.TokenAccountState { state: 1u8 },
+        ],
+    )
+    assert u3 == QueryIndexUsed.EmptyShortCircuit && ks3.is_empty()
+
+    // 4. Overflowing Memcmp offset + len short-circuits without u64 trap!
+    let (u4, ks4) = idx.plan_program_query(
+        prog,
+        [AccountFilter.Memcmp { offset: std.u64.MAX - 2u64, bytes: [1u8, 2u8, 3u8, 4u8] }],
+    )
+    assert u4 == QueryIndexUsed.EmptyShortCircuit && ks4.is_empty()
+
+    // 5. holders_by_mint_with_lookup with limit = std.u64.MAX does not trap on u64 overflow!
+    let mint = rev_key_in_shard(51u64, 1u64)
+    let owner = rev_key_in_shard(52u64, 1u64)
+    let tk = rev_key_in_shard(53u64, 1u64)
+    let ta = rev_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, owner, 42u64, .None, 1u8, 0u64)
+    idx.apply_changes(10u64, [], [(tk, .Some(clone_account(ta)))])?
+    let res_max = idx.holders_by_mint_with_lookup(mint, std.u64.MAX, { ks =>
+        let out: Vec<Option<codec.StoredAccount>> = []
+        for k in ks {
+            if k == tk {
+                out.push(.Some(clone_account(ta)))
+            } else {
+                out.push(.None)
+            }
+        }
+        out
+    })
+    assert res_max.len() == 1 && res_max[0].0 == tk && res_max[0].1 == 42u64
+
+    // 6. apply_changes rejects > 10 MiB account data cleanly with LimitExceeded!
+    let oversized_err = try {
+        idx.apply_changes(
+            20u64,
+            [],
+            [(rev_key_in_shard(54u64, 1u64), .Some(codec.StoredAccount {
+                lamports: 100u64,
+                owner: prog,
+                executable: false,
+                rent_epoch: 0u64,
+                data: Vec.filled(codec.MAX_ACCOUNT_DATA_LEN + 1u64, 0u8),
+            }))],
+        )?
+        false
+    } catch {
+        IndexError.LimitExceeded { .. } => true,
+        _ => false,
+    }
+    assert oversized_err
+}
+
+test ">1,024 accounts spanning multiple FETCH_BATCH_SIZE chunks on REAL on-disk AccountStore" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("idx-real-multibatch-")?
+        defer tmp.close_quiet()
+
+        let store = accounts.AccountStore.open(std.path.join(tmp.path(), "accounts"))?
+        let idx = IndexStore.open(std.path.join(tmp.path(), "index"))?
+
+        let mint = rev_key_in_shard(1u64, 1u64)
+        let whale = rev_key_in_shard(1u64, 2u64)
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.with_capacity(1_150u64)
+
+        // 1,150 token accounts spread across 16 shards (> FETCH_BATCH_SIZE = 1,024!).
+        for n in 1u64..=1_150u64 {
+            let sh = (n % 16u64) * 50u64
+            let k = rev_key_in_shard(sh, n)
+            let acct = rev_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, whale, n * 10u64, .None, 1u8, 0u64)
+            base_rows.push((k, move acct))
+        }
+        init_real_base(mut store, mut idx, 500u64, base_rows)?
+
+        // tokens_by_owner must cross the 1,024-key batch boundary cleanly and return all 1,150 sorted ascending.
+        let owned = idx.tokens_by_owner(store, whale, .Some(mint), .Some(codec.SPL_TOKEN_PROGRAM_ID))?
+        assert owned.len() == 1_150u64
+        for i in 1u64..owned.len() {
+            assert key_gt(owned[i].0, owned[i - 1u64].0)
+        }
+
+        // holders_by_mint with limit 1,150 crosses batch boundary and returns strictly descending amounts!
+        let holders = idx.holders_by_mint(store, mint, 1_150u64)?
+        assert holders.len() == 1_150u64
+        assert holders[0].1 == 11_500u64
+        assert holders[1_149].1 == 10u64
+        for i in 1u64..holders.len() {
+            assert holders[i - 1u64].1 > holders[i].1
+        }
+
+        // program_accounts_v2 paginates all 1,150 accounts in 2 pages (1,000 default + 150)!
+        let p1 = idx.program_accounts_v2(
+            store,
+            ProgramV2Query {
+                program: codec.SPL_TOKEN_PROGRAM_ID,
+                filters: [AccountFilter.Memcmp { offset: 32u64, bytes: whale.bytes.to_vec() }],
+                limit: .None,
+                cursor: .None,
+                changed_since_slot: .None,
+            },
+        )?
+        assert p1.index_used == QueryIndexUsed.OwnerTokens
+        assert p1.accounts.len() == 1_000u64
+        assert p1.next_cursor.is_some()
+
+        let p2 = idx.program_accounts_v2(
+            store,
+            ProgramV2Query {
+                program: codec.SPL_TOKEN_PROGRAM_ID,
+                filters: [AccountFilter.Memcmp { offset: 32u64, bytes: whale.bytes.to_vec() }],
+                limit: .None,
+                cursor: p1.next_cursor,
+                changed_since_slot: .None,
+            },
+        )?
+        assert p2.accounts.len() == 150u64
+        assert p2.next_cursor.is_none()
+        assert key_gt(p2.accounts[0].0, p1.accounts[999].0)
+
+        // Fresh empty IndexStore rebuilt from real on-disk 1,150-account store matches parity digest exactly!
+        let rebuilt = IndexStore.empty("")
+        rebuilt.rebuild_from_accounts(store)?
+        assert rebuilt.slot == 500u64
+        assert rebuilt.parity_digest() == idx.parity_digest()
+    }
+}
+
+test "regression BUG[G]: IndexStore double-buffering (index.a.bin/index.b.bin), crash between snapshot and desc, legacy index.bin compat, and SimDisk power-cut sweep" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("idx-reg-bugg-")?
+        defer tmp.close_quiet()
+
+        let dir = tmp.path()
+        let prog = rev_key_in_shard(5u64, 1u64)
+        let k1 = rev_key_in_shard(5u64, 10u64)
+        let k2 = rev_key_in_shard(5u64, 20u64)
+        let k3 = rev_key_in_shard(5u64, 30u64)
+        let a1 = codec.StoredAccount { lamports: 1_000u64, owner: prog, executable: false, rent_epoch: 0u64, data: [1u8; 16].to_vec() }
+        let a2 = codec.StoredAccount { lamports: 2_000u64, owner: prog, executable: false, rent_epoch: 0u64, data: [2u8; 16].to_vec() }
+        let a3 = codec.StoredAccount { lamports: 3_000u64, owner: prog, executable: false, rent_epoch: 0u64, data: [3u8; 16].to_vec() }
+
+        // 1. Append-only delta log saves + crash between idx_log append and index.desc commit!
+        let idx = IndexStore.open(dir)?
+        idx.apply_changes(10u64, [], [(k1, .Some(clone_account(a1)))])?
+        let d10 = idx.parity_digest()
+        idx.save()?
+        assert idx.active_snapshot_file() == idx_log_filename(0u64)
+        assert std.sys.Fs.exists(std.path.join(dir, idx_log_filename(0u64)))?
+
+        // Snapshot index.desc at slot 10 before saving slot 20 to idx_log_00000000.bin.
+        let desc_slot10 = std.sys.Fs.read(std.path.join(dir, INDEX_DESC_FILE))?
+
+        idx.apply_changes(20u64, [], [(k2, .Some(clone_account(a2)))])?
+        let d20 = idx.parity_digest()
+        idx.save()?
+
+        // Simulate power cut AFTER slot-20 delta frame was appended BEFORE index.desc updated!
+        // Open MUST truncate the uncommitted tail and cleanly recover slot 10!
+        safe.write_atomic_durable(std.path.join(dir, INDEX_DESC_FILE), desc_slot10.view_of())?
+        let rec_v1 = IndexStore.open(dir)?
+        assert rec_v1.slot == 10u64
+        assert rec_v1.parity_digest() == d10
+
+        // Saving again from recovered slot 10 appends slot 30 cleanly!
+        rec_v1.apply_changes(30u64, [], [(k3, .Some(clone_account(a3)))])?
+        let d30 = rec_v1.parity_digest()
+        rec_v1.save()?
+        let rec_v3 = IndexStore.open(dir)?
+        assert rec_v3.slot == 30u64
+        assert rec_v3.parity_digest() == d30
+
+        // 2. Legacy backward compatibility: pre-existing `index.bin` + `index.desc` referencing `index.bin`.
+        let legacy_dir = std.path.join(dir, "legacy")
+        std.sys.Fs.make_dir_all(legacy_dir)?
+        let leg_mem = IndexStore.new_in_memory()
+        leg_mem.apply_changes(10u64, [], [(k1, .Some(clone_account(a1)))])?
+        leg_mem.apply_changes(30u64, [], [(k3, .Some(clone_account(a3)))])?
+        let legacy_bytes = encode_index_snapshot(leg_mem)
+        safe.write_atomic_durable(std.path.join(legacy_dir, INDEX_BIN_FILE), legacy_bytes.view_of())?
+        let legacy_desc = safe.StoreDescriptor {
+            version: safe.DESCRIPTOR_VERSION,
+            exact_slot: 30u64,
+            base_slot: 30u64,
+            log_segment: 0u64,
+            log_end_offset: 0u64,
+            lthash_bytes: [],
+            files: [safe.checksum_entry(INDEX_BIN_FILE, legacy_bytes.view_of())],
+        }
+        safe.save_descriptor(legacy_dir, INDEX_DESC_FILE, legacy_desc)?
+        let opened_legacy = IndexStore.open(legacy_dir)?
+        assert opened_legacy.slot == 30u64
+        assert opened_legacy.parity_digest() == d30
+        // Next save upgrades cleanly to v2 (`BSIX` v2 shards + `index.desc`)!
+        opened_legacy.apply_changes(40u64, [], [(k2, .Some(clone_account(a2)))])?
+        let d40 = opened_legacy.parity_digest()
+        opened_legacy.save()?
+        let reopened_upgraded = IndexStore.open(legacy_dir)?
+        assert reopened_upgraded.slot == 40u64
+        assert reopened_upgraded.mem_prefix_keys_len() == 0u64
+        assert reopened_upgraded.mem_account_meta_len() == 0u64
+        assert reopened_upgraded.parity_digest_fs()? == d40
+        let _ = d20
+    }
+
+    // 3. Exhaustive `SimDisk` power-cut sweep across EVERY disk edge during `IndexStore.save()` (V1 -> V2).
+    let k1 = rev_key_in_shard(5u64, 1u64)
+    let k2 = rev_key_in_shard(5u64, 2u64)
+    let mint = rev_key_in_shard(6u64, 1u64)
+    let owner = rev_key_in_shard(7u64, 1u64)
+    let a1 = rev_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, owner, 100u64, .None, 1u8, 0u64)
+    let a2 = rev_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, owner, 999u64, .None, 1u8, 0u64)
+    let a3 = rev_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, owner, 500u64, .None, 1u8, 0u64)
+
+    let d1_ref = IndexStore.new_in_memory()
+    d1_ref.apply_changes(10u64, [(k1, .None)], [(k1, .Some(clone_account(a1)))])?
+    let dig1 = d1_ref.parity_digest()
+
+    let d2_ref = IndexStore.new_in_memory()
+    d2_ref.apply_changes(10u64, [(k1, .None)], [(k1, .Some(clone_account(a1)))])?
+    d2_ref.apply_changes(
+        20u64,
+        [(k1, .Some(clone_account(a1))), (k2, .None)],
+        [(k1, .Some(clone_account(a2))), (k2, .Some(clone_account(a3)))],
+    )?
+    let dig2 = d2_ref.parity_digest()
+
+    let total_edges: u64 = 0u64
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let ix = IndexStore.open("/idx")?
+        ix.apply_changes(10u64, [(k1, .None)], [(k1, .Some(clone_account(a1)))])?
+        ix.save()?
+        ix.apply_changes(
+            20u64,
+            [(k1, .Some(clone_account(a1))), (k2, .None)],
+            [(k1, .Some(clone_account(a2))), (k2, .Some(clone_account(a3)))],
+        )?
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+        ix.save()?
+        let out = std.sim.Disk.run(std.sim.SimOp.CutState)?
+        total_edges = match out { std.sim.SimOut.Cut { edges, .. } => edges, _ => 0u64 }
+    }
+    assert total_edges > 0u64
+
+    let e: u64 = 1u64
+    while e <= total_edges {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let ix = IndexStore.open("/idx")?
+            ix.apply_changes(10u64, [(k1, .None)], [(k1, .Some(clone_account(a1)))])?
+            ix.save()?
+            ix.apply_changes(
+                20u64,
+                [(k1, .Some(clone_account(a1))), (k2, .None)],
+                [(k1, .Some(clone_account(a2))), (k2, .Some(clone_account(a3)))],
+            )?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, ordered_volatile: true, subsector_tear: true })
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: e, before: true })?
+            let _ = try { ix.save()? } catch { _ => {} }
+            let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: 42u64 + e })?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+
+            let rec = IndexStore.open("/idx")?
+            assert (rec.slot == 10u64 && rec.parity_digest() == dig1)
+                || (rec.slot == 20u64 && rec.parity_digest() == dig2)
+        }
+        e += 1u64
+    }
+}

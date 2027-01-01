@@ -1,0 +1,838 @@
+/// Streaming POSIX/USTAR + GNU LongName + PAX tar reader and USTAR/PAX writer.
+namespace pack
+
+pub const TAR_BLOCK_SIZE: u64 = 512
+pub const TAR_MAX_META_SIZE: u64 = 1_048_576
+pub const TAR_MAX_PATH_LEN: u64 = 65_536
+pub const TAR_DEFAULT_MAX_ENTRY_SIZE: u64 = 17_179_869_184
+
+@derive(Eq, Show)
+pub struct TarEntryHeader {
+    pub path: str
+    pub size: u64
+    pub entry_type: u8
+    pub mode: u32
+    pub mtime: u64
+}
+
+/// Incremental streaming event emitted by `TarStreamReader.step`.
+@derive(Eq)
+pub enum TarEvent {
+    NeedMore
+    EntryStart { header: TarEntryHeader }
+    EntryData { from: u64, to: u64 }
+    EntryEnd
+    Eof
+}
+
+@derive(Copy, Eq)
+priv enum TarPhase {
+    Header
+    MetaData
+    MetaPad
+    EntryData
+    EntryPad
+    ZeroOne
+    Done
+}
+
+pub struct TarStreamReader {
+    pub offset: u64
+    pub finished: bool
+    priv phase: TarPhase
+    priv hdr_buf: [u8; 512]
+    priv hdr_have: u64
+    priv remaining: u64
+    priv pad_remaining: u64
+    priv meta_kind: u8
+    priv meta_buf: Vec<u8>
+    priv next_long_name: Option<str>
+    priv next_pax_path: Option<str>
+    priv next_pax_size: Option<u64>
+    priv next_pax_mtime: Option<u64>
+    priv global_pax_path: Option<str>
+    priv global_pax_size: Option<u64>
+    priv global_pax_mtime: Option<u64>
+    priv max_entry_size: u64
+}
+
+/// Creates a new streaming tar reader with default entry size cap (16 GiB).
+pub fn TarStreamReader.new() -> TarStreamReader {
+    TarStreamReader.with_max_entry_size(TAR_DEFAULT_MAX_ENTRY_SIZE)
+}
+
+/// Creates a new streaming tar reader with an explicit maximum single-entry size cap.
+pub fn TarStreamReader.with_max_entry_size(max_entry_size: u64) -> TarStreamReader {
+    TarStreamReader {
+        offset: 0
+        finished: false
+        phase: .Header
+        hdr_buf: [0u8; 512]
+        hdr_have: 0
+        remaining: 0
+        pad_remaining: 0
+        meta_kind: 0u8
+        meta_buf: []
+        next_long_name: .None
+        next_pax_path: .None
+        next_pax_size: .None
+        next_pax_mtime: .None
+        global_pax_path: .None
+        global_pax_size: .None
+        global_pax_mtime: .None
+        max_entry_size
+    }
+}
+
+/// Checks whether a tar entry path is safe against directory traversal and NUL injection.
+pub fn tar_path_is_safe(path: str) -> bool {
+    if path.is_empty() || path.len() > TAR_MAX_PATH_LEN {
+        return false
+    }
+    if path.byte(0) == '/' || path.byte(0) == '\\' {
+        return false
+    }
+    let seg_start: u64 = 0
+    for i in 0..=path.len() {
+        let at_end: bool = i == path.len()
+        let is_sep: bool = if at_end { true } else {
+            let b: u8 = path.byte(i)
+            if b == 0u8 { return false }
+            b == '/' || b == '\\'
+        }
+        if is_sep {
+            let seg_len: u64 = i - seg_start
+            if seg_len == 2 && path.byte(seg_start) == '.' && path.byte(seg_start + 1) == '.' {
+                return false
+            }
+            seg_start = i + 1
+        }
+    }
+    true
+}
+
+priv fn tar_padding(size: u64) -> u64 {
+    let rem: u64 = size & 511
+    if rem == 0 { 0 } else { 512 - rem }
+}
+
+priv fn tar_is_zero_block(blk: [u8; 512]) -> bool {
+    for i in 0..512 {
+        if blk[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tar_parse_octal(field: [u8]) -> u64 fails { PackError } {
+    let i: u64 = 0
+    while i < field.len() && (field[i] == ' ' || field[i] == 0u8) {
+        i += 1
+    }
+    if i == field.len() {
+        return 0
+    }
+    let acc: u64 = 0
+    while i < field.len() {
+        let b: u8 = field[i]
+        if b == 0u8 || b == ' ' {
+            // Stop at NUL; if space, remaining non-NUL bytes must also be spaces.
+            if b == ' ' {
+                i += 1
+                while i < field.len() && field[i] == ' ' {
+                    i += 1
+                }
+                if i < field.len() && field[i] != 0u8 {
+                    fail PackError.CorruptData { msg: "invalid trailing byte in tar octal field" }
+                }
+            }
+            break
+        }
+        if b < '0' || b > '7' {
+            fail PackError.CorruptData { msg: "invalid digit in tar octal field" }
+        }
+        let d: u64 = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 8 {
+            fail PackError.CorruptData { msg: "tar octal field overflow" }
+        }
+        acc = (acc * 8) + d
+        i += 1
+    }
+    acc
+}
+
+priv fn tar_parse_numeric(field: [u8], allow_negative_clamp_zero: bool) -> u64 fails { PackError } {
+    if field.len() == 0 {
+        return 0
+    }
+    let first: u8 = field[0]
+    if (first & 0x80u8) != 0u8 {
+        // GNU base-256 binary encoding.
+        if first == 0x80u8 {
+            let acc: u64 = 0
+            for i in 1..field.len() {
+                if (acc >> 56) != 0 {
+                    fail PackError.CorruptData { msg: "tar base-256 field overflow" }
+                }
+                acc = (acc << 8) | field[i].to_u64()
+            }
+            return acc
+        }
+        if first == 0xFFu8 && allow_negative_clamp_zero {
+            return 0
+        }
+        fail PackError.CorruptData { msg: "invalid tar base-256 numeric field" }
+    }
+    tar_parse_octal(field)?
+}
+
+priv fn tar_verify_checksum(blk: [u8; 512]) fails { PackError } {
+    let expected: u64 = tar_parse_octal(blk[148..156])?
+    let sum_u: u64 = 0
+    let sum_s: i64 = 0
+    for i in 0..512 {
+        let b: u8 = if i >= 148 && i < 156 { ' ' } else { blk[i] }
+        sum_u += b.to_u64()
+        sum_s += b.to_i8().to_i64()
+    }
+    if expected == sum_u {
+        return
+    }
+    if sum_s >= 0 && expected == sum_s.to_u64() {
+        return
+    }
+    fail PackError.CorruptData { msg: "tar header checksum mismatch" }
+}
+
+priv fn tar_cstr_slice(field: [u8]) -> [u8] from { field } {
+    let end: u64 = 0
+    while end < field.len() && field[end] != 0u8 {
+        end += 1
+    }
+    field[0..end]
+}
+
+priv fn tar_is_ustar_magic(blk: [u8; 512]) -> bool {
+    blk[257] == 'u'
+        && blk[258] == 's'
+        && blk[259] == 't'
+        && blk[260] == 'a'
+        && blk[261] == 'r'
+        && blk[262] == 0u8
+}
+
+priv fn tar_decode_utf8_no_nul(raw: [u8], msg: str) -> str fails { PackError } {
+    if raw.len() > TAR_MAX_PATH_LEN {
+        fail PackError.OutputLimit { limit: TAR_MAX_PATH_LEN }
+    }
+    for i in 0..raw.len() {
+        if raw[i] == 0u8 {
+            fail PackError.CorruptData { msg: msg.clone() }
+        }
+    }
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed => fail PackError.CorruptData { msg: msg.clone() }
+    }
+}
+
+priv fn tar_parse_decimal_u64(raw: [u8]) -> u64 fails { PackError } {
+    if raw.len() == 0 {
+        fail PackError.CorruptData { msg: "empty tar decimal field" }
+    }
+    let acc: u64 = 0
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        if b < '0' || b > '9' {
+            fail PackError.CorruptData { msg: "invalid digit in tar decimal field" }
+        }
+        let d: u64 = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 {
+            fail PackError.CorruptData { msg: "tar decimal field overflow" }
+        }
+        acc = (acc * 10) + d
+    }
+    acc
+}
+
+priv fn tar_parse_pax_mtime(raw: [u8]) -> u64 fails { PackError } {
+    if raw.len() == 0 {
+        fail PackError.CorruptData { msg: "empty pax mtime" }
+    }
+    let neg: bool = raw[0] == '-'
+    let body: [u8] = if neg { raw[1..] } else { raw }
+    if body.len() == 0 {
+        fail PackError.CorruptData { msg: "empty pax mtime" }
+    }
+    let dot: u64 = body.len()
+    for i in 0..body.len() {
+        if body[i] == '.' {
+            dot = i
+            break
+        }
+    }
+    if dot < body.len() {
+        if dot + 1 == body.len() {
+            fail PackError.CorruptData { msg: "empty fractional part in pax mtime" }
+        }
+        for j in (dot + 1)..body.len() {
+            let b: u8 = body[j]
+            if b < '0' || b > '9' {
+                fail PackError.CorruptData { msg: "invalid fractional digit in pax mtime" }
+            }
+        }
+    }
+    let whole: u64 = tar_parse_decimal_u64(body[0..dot])?
+    if neg { 0 } else { whole }
+}
+
+priv fn tar_apply_pax(
+    payload: [u8],
+    mut dst_path: Option<str>,
+    mut dst_size: Option<u64>,
+    mut dst_mtime: Option<u64>
+) fails { PackError } {
+    let pos: u64 = 0
+    let n: u64 = payload.len()
+    while pos < n {
+        // Parse `<length> <keyword>=<value>\n`
+        let sp: u64 = pos
+        while sp < n && payload[sp] != ' ' {
+            sp += 1
+        }
+        if sp == pos || sp >= n {
+            fail PackError.CorruptData { msg: "malformed pax record header" }
+        }
+        let rec_len: u64 = tar_parse_decimal_u64(payload[pos..sp])?
+        let min_len: u64 = (sp - pos) + 3
+        if rec_len < min_len || rec_len > n - pos {
+            fail PackError.CorruptData { msg: "pax record length out of bounds" }
+        }
+        let rec_end: u64 = pos + rec_len
+        if payload[rec_end - 1] != '\n' {
+            fail PackError.CorruptData { msg: "pax record missing trailing newline" }
+        }
+        let body: [u8] = payload[(sp + 1)..(rec_end - 1)]
+        let eq: u64 = 0
+        while eq < body.len() && body[eq] != '=' {
+            eq += 1
+        }
+        if eq == 0 || eq >= body.len() {
+            fail PackError.CorruptData { msg: "pax record missing key=value" }
+        }
+        let key: [u8] = body[0..eq]
+        let val: [u8] = body[(eq + 1)..]
+        if std.bytes.eq(key, b"path") {
+            let p: str = tar_decode_utf8_no_nul(val, "invalid pax path")?
+            dst_path = .Some(move p)
+        } else if std.bytes.eq(key, b"size") {
+            let sz: u64 = tar_parse_decimal_u64(val)?
+            dst_size = .Some(sz)
+        } else if std.bytes.eq(key, b"mtime") {
+            let mt: u64 = tar_parse_pax_mtime(val)?
+            dst_mtime = .Some(mt)
+        }
+        pos = rec_end
+    }
+}
+
+priv fn tar_fill_header_block(mut r: TarStreamReader, chunk: [u8], mut cursor: u64) -> bool {
+    let need: u64 = TAR_BLOCK_SIZE - r.hdr_have
+    let avail: u64 = chunk.len() - cursor
+    let take: u64 = if need < avail { need } else { avail }
+    for i in 0..take {
+        r.hdr_buf[r.hdr_have + i] = chunk[cursor + i]
+    }
+    r.hdr_have += take
+    cursor += take
+    r.offset += take
+    r.hdr_have == TAR_BLOCK_SIZE
+}
+
+priv fn tar_build_base_path(blk: [u8; 512]) -> str fails { PackError } {
+    let name_bytes: [u8] = tar_cstr_slice(blk[0..100])
+    let name_str: str = tar_decode_utf8_no_nul(name_bytes, "invalid tar entry name")?
+    if tar_is_ustar_magic(blk) {
+        let prefix_bytes: [u8] = tar_cstr_slice(blk[345..500])
+        if prefix_bytes.len() > 0 {
+            let prefix_str: str = tar_decode_utf8_no_nul(prefix_bytes, "invalid tar ustar prefix")?
+            let out = std.bytes.Bytes.with_capacity(prefix_str.len() + 1 + name_str.len())
+            out.push_str(prefix_str)
+            out.push_byte('/')
+            out.push_str(name_str)
+            return out.into_str() catch {
+                std.Malformed => fail PackError.CorruptData { msg: "invalid combined tar path" }
+            }
+        }
+    }
+    name_str
+}
+
+/// Advances the streaming tar reader over `chunk[cursor..]`, updating `cursor` and `r.offset`.
+/// Returns `EntryStart`, zero-copy `EntryData { from, to }` slices into `chunk`, `EntryEnd`,
+/// `NeedMore` when `chunk` is exhausted, or `Eof` on double-zero-block end-of-archive.
+pub fn TarStreamReader.step(mut r: TarStreamReader, chunk: [u8], mut cursor: u64) -> TarEvent fails { PackError } {
+    if cursor > chunk.len() {
+        fail PackError.CorruptData { msg: "tar stream cursor out of bounds" }
+    }
+    loop {
+        match r.phase {
+            .Header => {
+                if !tar_fill_header_block(mut r, chunk, mut cursor) {
+                    return TarEvent.NeedMore
+                }
+                r.hdr_have = 0
+                if tar_is_zero_block(r.hdr_buf) {
+                    r.phase = .ZeroOne
+                    continue
+                }
+                tar_verify_checksum(r.hdr_buf)?
+                let raw_mode: u64 = tar_parse_numeric(r.hdr_buf[100..108], false)?
+                if raw_mode > std.u32.MAX_U64 {
+                    fail PackError.CorruptData { msg: "tar mode field overflow" }
+                }
+                let mode: u32 = raw_mode.to_u32()
+                let raw_size: u64 = tar_parse_numeric(r.hdr_buf[124..136], false)?
+                let raw_mtime: u64 = tar_parse_numeric(r.hdr_buf[136..148], true)?
+                let typeflag: u8 = r.hdr_buf[156]
+
+                if typeflag == 'L' || typeflag == 'K' || typeflag == 'x' || typeflag == 'g' {
+                    if raw_size > TAR_MAX_META_SIZE {
+                        fail PackError.OutputLimit { limit: TAR_MAX_META_SIZE }
+                    }
+                    r.meta_kind = typeflag
+                    r.meta_buf.clear()
+                    r.meta_buf.reserve_u8(if raw_size > 4096 { 4096 } else { raw_size })
+                    r.remaining = raw_size
+                    r.pad_remaining = tar_padding(raw_size)
+                    r.phase = .MetaData
+                    continue
+                }
+
+                // Resolve effective path: PAX 'x' > GNU 'L' > PAX 'g' > USTAR prefix + name.
+                let next_pax_p = std.mem.take(mut r.next_pax_path)
+                let next_gnu_p = std.mem.take(mut r.next_long_name)
+                let next_pax_sz = std.mem.take(mut r.next_pax_size)
+                let next_pax_mt = std.mem.take(mut r.next_pax_mtime)
+
+                let final_path: str = if next_pax_p is .Some(p) {
+                    p
+                } else if next_gnu_p is .Some(p) {
+                    p
+                } else if r.global_pax_path is .Some(p) {
+                    p.clone()
+                } else {
+                    tar_build_base_path(r.hdr_buf)?
+                }
+                if final_path.is_empty() {
+                    fail PackError.CorruptData { msg: "empty tar entry path" }
+                }
+                if final_path.len() > TAR_MAX_PATH_LEN {
+                    fail PackError.OutputLimit { limit: TAR_MAX_PATH_LEN }
+                }
+                if !tar_path_is_safe(final_path) {
+                    fail PackError.CorruptData { msg: "unsafe tar entry path" }
+                }
+
+                let final_size: u64 = if next_pax_sz is .Some(s) {
+                    s
+                } else if r.global_pax_size is .Some(s) {
+                    s
+                } else {
+                    raw_size
+                }
+                if final_size > r.max_entry_size {
+                    fail PackError.OutputLimit { limit: r.max_entry_size }
+                }
+                if final_size > std.u64.MAX - TAR_BLOCK_SIZE {
+                    fail PackError.CorruptData { msg: "tar entry size overflow" }
+                }
+
+                let final_mtime: u64 = if next_pax_mt is .Some(m) {
+                    m
+                } else if r.global_pax_mtime is .Some(m) {
+                    m
+                } else {
+                    raw_mtime
+                }
+
+                let entry_type: u8 = if typeflag == 0u8 { '0' } else { typeflag }
+                r.remaining = final_size
+                r.pad_remaining = tar_padding(final_size)
+                r.phase = .EntryData
+                return TarEvent.EntryStart {
+                    header: TarEntryHeader {
+                        path: final_path
+                        size: final_size
+                        entry_type
+                        mode
+                        mtime: final_mtime
+                    }
+                }
+            }
+            .MetaData => {
+                if r.remaining > 0 {
+                    let avail: u64 = chunk.len() - cursor
+                    if avail == 0 {
+                        return TarEvent.NeedMore
+                    }
+                    let take: u64 = if r.remaining < avail { r.remaining } else { avail }
+                    r.meta_buf.push_bytes(chunk[cursor..(cursor + take)])
+                    cursor += take
+                    r.offset += take
+                    r.remaining -= take
+                    if r.remaining > 0 {
+                        return TarEvent.NeedMore
+                    }
+                }
+                if r.meta_kind == 'L' {
+                    let end: u64 = r.meta_buf.len()
+                    while end > 0 && r.meta_buf[end - 1] == 0u8 {
+                        end -= 1
+                    }
+                    let long_name: str = tar_decode_utf8_no_nul(r.meta_buf.view_of()[0..end], "invalid gnu longname")?
+                    if long_name.is_empty() {
+                        fail PackError.CorruptData { msg: "empty gnu longname" }
+                    }
+                    r.next_long_name = .Some(move long_name)
+                } else if r.meta_kind == 'x' {
+                    tar_apply_pax(r.meta_buf, mut r.next_pax_path, mut r.next_pax_size, mut r.next_pax_mtime)?
+                } else if r.meta_kind == 'g' {
+                    tar_apply_pax(r.meta_buf, mut r.global_pax_path, mut r.global_pax_size, mut r.global_pax_mtime)?
+                }
+                r.meta_buf.clear()
+                r.phase = .MetaPad
+                continue
+            }
+            .MetaPad => {
+                if r.pad_remaining > 0 {
+                    let avail: u64 = chunk.len() - cursor
+                    if avail == 0 {
+                        return TarEvent.NeedMore
+                    }
+                    let take: u64 = if r.pad_remaining < avail { r.pad_remaining } else { avail }
+                    cursor += take
+                    r.offset += take
+                    r.pad_remaining -= take
+                    if r.pad_remaining > 0 {
+                        return TarEvent.NeedMore
+                    }
+                }
+                r.phase = .Header
+                continue
+            }
+            .EntryData => {
+                if r.remaining == 0 {
+                    r.phase = .EntryPad
+                    return TarEvent.EntryEnd
+                }
+                let avail: u64 = chunk.len() - cursor
+                if avail == 0 {
+                    return TarEvent.NeedMore
+                }
+                let take: u64 = if r.remaining < avail { r.remaining } else { avail }
+                let from: u64 = cursor
+                let to: u64 = cursor + take
+                cursor = to
+                r.offset += take
+                r.remaining -= take
+                return TarEvent.EntryData { from, to }
+            }
+            .EntryPad => {
+                if r.pad_remaining > 0 {
+                    let avail: u64 = chunk.len() - cursor
+                    if avail == 0 {
+                        return TarEvent.NeedMore
+                    }
+                    let take: u64 = if r.pad_remaining < avail { r.pad_remaining } else { avail }
+                    cursor += take
+                    r.offset += take
+                    r.pad_remaining -= take
+                    if r.pad_remaining > 0 {
+                        return TarEvent.NeedMore
+                    }
+                }
+                r.phase = .Header
+                continue
+            }
+            .ZeroOne => {
+                if !tar_fill_header_block(mut r, chunk, mut cursor) {
+                    return TarEvent.NeedMore
+                }
+                r.hdr_have = 0
+                if !tar_is_zero_block(r.hdr_buf) {
+                    fail PackError.CorruptData { msg: "non-zero block after tar end marker" }
+                }
+                if r.next_long_name.is_some() || r.next_pax_path.is_some() || r.next_pax_size.is_some() || r.next_pax_mtime.is_some() {
+                    fail PackError.CorruptData { msg: "dangling tar extended header at EOF" }
+                }
+                r.finished = true
+                r.phase = .Done
+                return TarEvent.Eof
+            }
+            .Done => {
+                let avail: u64 = chunk.len() - cursor
+                r.offset += avail
+                cursor = chunk.len()
+                return TarEvent.Eof
+            }
+        }
+    }
+}
+
+/// Validates that the tar stream reached a complete double-zero-block EOF.
+pub fn TarStreamReader.finish(mut r: TarStreamReader) fails { PackError } {
+    if !r.finished {
+        fail PackError.Truncated
+    }
+}
+
+/// Feeds a chunk into `TarStreamReader` and dispatches streaming entry callbacks.
+pub fn TarStreamReader.push_with(
+    mut r: TarStreamReader,
+    chunk: [u8],
+    on_header: TarEntryHeader -> () fails E,
+    on_data: [u8] -> () fails E,
+    on_end: () -> () fails E
+) fails { PackError, E } {
+    let cursor: u64 = 0
+    loop {
+        match r.step(chunk, mut cursor)? {
+            .NeedMore => break
+            .EntryStart { header } => on_header(header)?
+            .EntryData { from, to } => on_data(chunk[from..to])?
+            .EntryEnd => on_end()?
+            .Eof => break
+        }
+    }
+}
+
+/// Reads all entries from a complete tar archive buffer into memory.
+pub fn tar_read_all(raw: [u8]) -> Vec<(TarEntryHeader, Vec<u8>)> fails { PackError } {
+    if raw.len() == 0 {
+        fail PackError.Truncated
+    }
+    let r = TarStreamReader.with_max_entry_size(raw.len())
+    let entries: Vec<(TarEntryHeader, Vec<u8>)> = []
+    let cur_hdr: Option<TarEntryHeader> = .None
+    let cur_data: Vec<u8> = []
+    let cursor: u64 = 0
+
+    loop {
+        match r.step(raw, mut cursor)? {
+            .NeedMore => fail PackError.Truncated
+            .EntryStart { header } => {
+                if header.size > raw.len() - cursor {
+                    fail PackError.Truncated
+                }
+                cur_data = Vec.with_capacity_u8(header.size)
+                cur_hdr = .Some(move header)
+            }
+            .EntryData { from, to } => {
+                cur_data.push_bytes(raw[from..to])
+            }
+            .EntryEnd => {
+                let maybe_hdr = std.mem.take(mut cur_hdr)
+                let data = std.mem.take(mut cur_data)
+                if maybe_hdr is .Some(hdr) {
+                    entries.push((move hdr, move data))
+                }
+            }
+            .Eof => break
+        }
+    }
+    r.finish()?
+    entries
+}
+
+priv fn tar_write_octal_field(mut hdr: [u8; 512], at: u64, width: u64, val: u64) {
+    // Writes `(width - 1)` zero-padded octal digits followed by NUL terminator.
+    let digits: u64 = width - 1
+    let v: u64 = val
+    let i: u64 = digits
+    let zero_ch: u8 = '0'
+    while i > 0 {
+        i -= 1
+        hdr[at + i] = zero_ch + (v & 7).to_u8()
+        v >>= 3
+    }
+    hdr[at + digits] = 0u8
+}
+
+priv fn tar_write_base256_field(mut hdr: [u8; 512], at: u64, width: u64, val: u64) {
+    hdr[at] = 0x80u8
+    let i: u64 = width
+    let v: u64 = val
+    while i > 1 {
+        i -= 1
+        hdr[at + i] = (v & 0xFF).to_u8()
+        v >>= 8
+    }
+}
+
+priv fn tar_write_raw_header(
+    mut out: std.bytes.Bytes,
+    name: [u8],
+    prefix: [u8],
+    size: u64,
+    entry_type: u8,
+    mode: u32,
+    mtime: u64
+) {
+    let hdr: [u8; 512] = [0u8; 512]
+    let name_len: u64 = if name.len() > 100 { 100 } else { name.len() }
+    for i in 0..name_len {
+        hdr[i] = name[i]
+    }
+    tar_write_octal_field(mut hdr, 100, 8, mode.to_u64())
+    tar_write_octal_field(mut hdr, 108, 8, 0)
+    tar_write_octal_field(mut hdr, 116, 8, 0)
+    // Standard octal size fits up to 8 GiB - 1 (0o77777777777); larger sizes use GNU base-256.
+    if size <= 8_589_934_591 {
+        tar_write_octal_field(mut hdr, 124, 12, size)
+    } else {
+        tar_write_base256_field(mut hdr, 124, 12, size)
+    }
+    if mtime <= 8_589_934_591 {
+        tar_write_octal_field(mut hdr, 136, 12, mtime)
+    } else {
+        tar_write_base256_field(mut hdr, 136, 12, mtime)
+    }
+    for i in 148..156 {
+        hdr[i] = ' '
+    }
+    hdr[156] = entry_type
+    // POSIX USTAR magic "ustar\0" and version "00".
+    hdr[257] = 'u'
+    hdr[258] = 's'
+    hdr[259] = 't'
+    hdr[260] = 'a'
+    hdr[261] = 'r'
+    hdr[262] = 0u8
+    hdr[263] = '0'
+    hdr[264] = '0'
+    tar_write_octal_field(mut hdr, 329, 8, 0)
+    tar_write_octal_field(mut hdr, 337, 8, 0)
+    let pref_len: u64 = if prefix.len() > 155 { 155 } else { prefix.len() }
+    for i in 0..pref_len {
+        hdr[345 + i] = prefix[i]
+    }
+    let chksum: u64 = 0
+    for i in 0..512 {
+        chksum += hdr[i].to_u64()
+    }
+    // Canonical 6-digit zero-padded octal + NUL + space.
+    tar_write_octal_field(mut hdr, 148, 7, chksum)
+    hdr[155] = ' '
+    out.push_bytes(hdr)
+}
+
+priv fn tar_push_zeros(mut out: std.bytes.Bytes, count: u64) {
+    let zeros: [u8; 512] = [0u8; 512]
+    let rem: u64 = count
+    while rem >= 512 {
+        out.push_bytes(zeros)
+        rem -= 512
+    }
+    if rem > 0 {
+        out.push_bytes(zeros[0..rem])
+    }
+}
+
+priv fn tar_append_pax_record(mut pax: std.bytes.Bytes, key: str, val: str) {
+    // Compute exact decimal record length including `<len> <key>=<val>\n`.
+    let body_len: u64 = 1 + key.len() + 1 + val.len() + 1
+    let digits: u64 = 1
+    let limit: u64 = 10
+    while body_len + digits >= limit {
+        digits += 1
+        limit *= 10
+    }
+    let total_len: u64 = body_len + digits
+    pax.push_u64(total_len)
+    pax.push_byte(' ')
+    pax.push_str(key)
+    pax.push_byte('=')
+    pax.push_str(val)
+    pax.push_byte('\n')
+}
+
+priv fn tar_find_ustar_split(path: str) -> Option<u64> {
+    if path.len() <= 100 || path.len() > 256 {
+        return .None
+    }
+    // Search for a '/' such that prefix <= 155 and suffix <= 100, both non-empty.
+    let best: Option<u64> = .None
+    for i in 1..(path.len() - 1) {
+        if path.byte(i) == '/' {
+            let pref_len: u64 = i
+            let name_len: u64 = path.len() - i - 1
+            if pref_len <= 155 && name_len <= 100 {
+                best = .Some(i)
+            }
+        }
+    }
+    best
+}
+
+priv fn tar_write_entry_impl(mut out: std.bytes.Bytes, path: str, entry_type: u8, mode: u32, mtime: u64, data: [u8]) {
+    let path_bytes: Vec<u8> = std.bytes.of_str(path)
+    let size: u64 = data.len()
+    let need_pax_size: bool = size > 8_589_934_591
+    let split = tar_find_ustar_split(path)
+    let need_pax_path: bool = path.len() > 100 && split.is_none()
+
+    if need_pax_path || need_pax_size {
+        let pax = std.bytes.Bytes.new()
+        if need_pax_path {
+            tar_append_pax_record(mut pax, "path", path)
+        }
+        if need_pax_size {
+            let sz_buf = std.bytes.Bytes.new()
+            sz_buf.push_u64(size)
+            let sz_str: str = sz_buf.into_str() ?? "0"
+            tar_append_pax_record(mut pax, "size", sz_str)
+        }
+        let pax_vec: Vec<u8> = pax.into_vec()
+        let pax_name: Vec<u8> = std.bytes.of_str("PaxHeader/entry")
+        tar_write_raw_header(mut out, pax_name, [], pax_vec.len(), 'x', 420u32, mtime)
+        out.push_bytes(pax_vec)
+        tar_push_zeros(mut out, tar_padding(pax_vec.len()))
+    }
+
+    if path.len() <= 100 {
+        tar_write_raw_header(mut out, path_bytes, [], size, entry_type, mode, mtime)
+    } else if split is .Some(sep) {
+        tar_write_raw_header(
+            mut out,
+            path_bytes.view_of()[(sep + 1)..],
+            path_bytes.view_of()[0..sep],
+            size,
+            entry_type,
+            mode,
+            mtime
+        )
+    } else {
+        // Fallback truncated UTF-8-safe USTAR name paired with PAX 'x' header above.
+        let safe_end: u64 = path.floor_char_boundary(100)
+        tar_write_raw_header(mut out, path_bytes.view_of()[0..safe_end], [], size, entry_type, mode, mtime)
+    }
+
+    out.push_bytes(data)
+    tar_push_zeros(mut out, tar_padding(size))
+}
+
+/// Writes a tar entry with custom metadata (`mode`, `mtime`, `entry_type`) in valid USTAR/PAX format.
+pub fn tar_write_entry_with_meta(mut out: std.bytes.Bytes, header: TarEntryHeader, data: [u8]) {
+    tar_write_entry_impl(mut out, header.path, header.entry_type, header.mode, header.mtime, data)
+}
+
+/// Writes a regular file entry (`mode 0644`, `mtime 0`) into a POSIX USTAR/PAX tar archive.
+pub fn tar_write_entry(mut out: std.bytes.Bytes, path: str, data: [u8]) {
+    tar_write_entry_impl(mut out, path, '0', 420u32, 0, data)
+}
+
+/// Appends the standard 1024-byte (double 512-byte zero block) tar end-of-archive marker.
+pub fn tar_finish(mut out: std.bytes.Bytes) {
+    tar_push_zeros(mut out, 1024)
+}

@@ -51,10 +51,10 @@ export const SOLANA_MERKLE_SHREDS_NODE_PREFIX = "\x01SOLANA_MERKLE_SHREDS_NODE";
 /** Solana 20-byte truncated Merkle branch step size (`STEP = 20` in `node/shred.blood`). */
 export const MERKLE_STEP_BYTES = 20;
 
-/** Canonical domain prefix for V2 full-field account state commitments (`state/src/proof.rs`). */
+/** Canonical domain prefix for V2 full-field account state commitments (`state/pkg/proof/tier2.blood`). */
 export const ACCOUNT_STATE_V2_DOMAIN = "BLOOD_ACCOUNT_STATE_V2";
 
-/** Canonical domain prefix for V2 non-repudiable Blood account receipts (`state/src/proof.rs`). */
+/** Canonical domain prefix for V2 non-repudiable Blood account receipts (`state/pkg/proof/tier2.blood`). */
 export const PROOF_RECEIPT_V2_DOMAIN = "BLOOD_PROOF_RECEIPT_V2";
 
 /** Solana Chained Merkle data shred wire size & header offsets (`node/shred.blood`). */
@@ -1145,7 +1145,7 @@ export async function verifyLeaderFecSeal(
   }
 }
 
-/** Full user-visible account fields bound into `BLOOD_ACCOUNT_STATE_V2` (`state/src/proof.rs`). */
+/** Full user-visible account fields bound into `BLOOD_ACCOUNT_STATE_V2` (`state/pkg/proof/tier2.blood`). */
 export interface AccountCommitmentV2Fields {
   pubkey: BytesInput;
   slot: U64Input;
@@ -1163,7 +1163,7 @@ export interface AccountCommitmentV2Fields {
 
 /**
  * Reconstructs `BLOOD_ACCOUNT_STATE_V2` (`accountHash`) byte-for-byte identical to
- * `state/src/proof.rs::compute_account_commitment_v2`:
+ * `state/pkg/proof/tier2.blood::compute_account_commitment_v2_full`:
  * `SHA-256("BLOOD_ACCOUNT_STATE_V2" || pubkey(32) || eff_slot(u64 LE) || exists(u8)`
  * `|| [if exists: acct.slot(u64 LE) || lamports(u64 LE) || owner(32) || executable(u8)`
  * `    || rent_epoch(u64 LE) || data_len(u64 LE) || data_sha256(32)]`
@@ -1254,7 +1254,7 @@ export async function computeAccountCommitmentV2(
   return sha256(buf);
 }
 
-/** Canonical structured fields bound into `BLOOD_PROOF_RECEIPT_V2` (`state/src/proof.rs`). */
+/** Canonical structured fields bound into `BLOOD_PROOF_RECEIPT_V2` (`state/pkg/proof/tier2.blood`). */
 export interface BloodProofReceiptV2Fields {
   pubkey: BytesInput;
   slot: U64Input;
@@ -1270,7 +1270,7 @@ export interface BloodProofReceiptV2Fields {
 
 /**
  * Deterministically serializes `BLOOD_PROOF_RECEIPT_V2` byte-for-byte identical to
- * `state/src/proof.rs::encode_account_receipt_v2`:
+ * `state/pkg/proof/tier2.blood::encode_account_receipt_v2`:
  * `"BLOOD_PROOF_RECEIPT_V2" || pubkey(32) || eff_slot(u64 LE) || account_hash(32)`
  * `|| sure(u8) || stale(u8) || anchor_slot(u64 LE) || anchor_block_id(32)`
  * `|| anchor_bank_hash(32) || has_last_write(u8) || [last_write_sig(64) if 1] || ts_ms(u64 LE)`

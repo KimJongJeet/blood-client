@@ -1,0 +1,685 @@
+/// Adversarial review regression suite for `tap`.
+/// Attacks BTAP v1/v2 decoding (all 7 frame types), `ExactState` (out-of-order blocks, stale blocks,
+/// fork rewinds across `exact_slot`, shard overflow, mixed doubt/exact batches, `list_read_slot`
+/// refusal under doubt, `T = X + 1500` vs `X + 1501`, epoch-boundary reward writes, all 5 rules),
+/// and `effects/judge.rs` (1-lamport imbalance, wide u64 conservation, failed tx non-payer mutations,
+/// read-only mutation, drained account taint propagation, validator accounts, queue pruning).
+namespace tap
+
+priv const RKA: codec.Key = codec.Key { bytes: [0x11u8; 32] }
+priv const RKB: codec.Key = codec.Key { bytes: [0x22u8; 32] }
+priv const RKC: codec.Key = codec.Key { bytes: [0x33u8; 32] }
+priv const RKD: codec.Key = codec.Key { bytes: [0x44u8; 32] }
+priv const RKE: codec.Key = codec.Key { bytes: [0x55u8; 32] }
+priv const RKF: codec.Key = codec.Key { bytes: [0x66u8; 32] }
+priv const R_RENT: codec.Rent = codec.Rent { lamports_per_byte: 2_575, times: 1.0 }
+priv const R_LEFT: u64 = 136 * 2_575
+
+priv fn rbh(slot: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    for i in 0..8 {
+        b[i] = ((slot >> (i * 8)) & 0xff).to_u8()
+    }
+    codec.Key { bytes: b }
+}
+
+priv fn rch(key: codec.Key, before: Stand, after: Stand, writable: bool) -> Change {
+    Change {
+        key,
+        before,
+        after,
+        writable,
+        only_pays: false,
+        is_drained: false,
+        made: false,
+    }
+}
+
+priv fn make_raw_btap(payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(BTAP_HEADER_LEN + payload.len())
+    out.push_u32_le(BTAP_MAGIC)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    out.view_of().to_vec()
+}
+
+// ============================================================================
+// 1. BTAP Hostile Wire Attacks (All 7 Frame Types)
+// ============================================================================
+
+test "review tap: BTAP rejects frame_len=0, >64MiB, u32::MAX tx_count, truncated payloads for all 7 types, and preserves negative block_time" {
+    // 1. frame_len = 0 -> Truncated
+    let f_zero = std.bytes.Bytes.new()
+    f_zero.push_u32_le(BTAP_MAGIC)
+    f_zero.push_u32_le(0u32)
+    assert (try decode_btap_frame(f_zero.view_of())) == .Err(TapError.Truncated)
+
+    // 2. frame_len = 67_108_865 (64 MiB + 1) -> FrameTooLarge
+    let f_over = std.bytes.Bytes.new()
+    f_over.push_u32_le(BTAP_MAGIC)
+    f_over.push_u32_le(67_108_865u32)
+    assert (try decode_btap_frame(f_over.view_of())) == .Err(TapError.FrameTooLarge { len: 67_108_865 })
+
+    // 3. frame_len = 67_108_864 (exact 64 MiB) with tiny buffer -> Truncated (zero 64 MiB alloc)
+    let f_exact_cap = std.bytes.Bytes.new()
+    f_exact_cap.push_u32_le(BTAP_MAGIC)
+    f_exact_cap.push_u32_le(67_108_864u32)
+    f_exact_cap.push_byte(BTAP_TYPE_BLOCK)
+    assert (try decode_btap_frame(f_exact_cap.view_of())) == .Err(TapError.Truncated)
+
+    // 4. Hostile tx_count = u32::MAX in BOTH Block (type 1) and EarlyBatch (type 3)
+    let blk_u32max = std.bytes.Bytes.from_vec(encode_btap_frame(TapFrame.Block {
+        slot: 1,
+        parent_slot: 0,
+        block_time: 0,
+        blockhash: rbh(1),
+        txs: [],
+    }))
+    blk_u32max.put_u32_le(BTAP_HEADER_LEN + 57, 0xffff_ffffu32)
+    assert (try decode_btap_frame(blk_u32max.view_of())) == .Err(TapError.Truncated)
+
+    let eb_u32max = std.bytes.Bytes.from_vec(encode_btap_frame(TapFrame.EarlyBatch {
+        slot: 2,
+        parent_slot: 1,
+        txs: [],
+    }))
+    eb_u32max.put_u32_le(BTAP_HEADER_LEN + 21, 0xffff_ffffu32)
+    assert (try decode_btap_frame(eb_u32max.view_of())) == .Err(TapError.Truncated)
+
+    // Hostile tx_len = u32::MAX inside a 1-tx Block
+    let blk_txlen = std.bytes.Bytes.from_vec(encode_btap_frame(TapFrame.Block {
+        slot: 3,
+        parent_slot: 2,
+        block_time: 0,
+        blockhash: rbh(3),
+        txs: [[1u8, 2u8, 3u8, 4u8]],
+    }))
+    blk_txlen.put_u32_le(BTAP_HEADER_LEN + BTAP_BLOCK_FIXED_PAYLOAD_LEN, 0xffff_ffffu32)
+    assert (try decode_btap_frame(blk_txlen.view_of())) == .Err(TapError.Truncated)
+
+    // 5. Negative and extreme i64 block_time roundtrip (i64::MIN, -1_700_000_000, -1, 0, i64::MAX)
+    let times: [i64; 5] = [std.i64.MIN, -1_700_000_000, -1, 0, std.i64.MAX]
+    for bt in times {
+        let orig = TapFrame.Block {
+            slot: 777,
+            parent_slot: 776,
+            block_time: bt,
+            blockhash: rbh(777),
+            txs: [[0x81u8, 0x01u8]],
+        }
+        let wire = encode_btap_frame(orig)
+        let (dec, consumed) = decode_btap_frame(wire.view_of())?
+        assert consumed == wire.len()
+        assert dec == orig
+    }
+
+    // 6. Exhaustive byte-by-byte wire truncation AND shrunken-frame_len truncation for ALL 7 types!
+    let proof_payload = encode_block_proof_payload(BlockProofData {
+        slot: 500,
+        parent_slot: 499,
+        made_ms: 123,
+        sig_count: 1,
+        leader: RKA,
+        block_id: RKB,
+        bank_hash: RKC,
+        last_blockhash: RKD,
+        fec_entries: [FecProofEntry { fec_root: RKE, fec_seal: codec.Signature { bytes: [0x77u8; 64] } }],
+    })
+    let shreds_payload = encode_block_shreds_payload(BlockShredsData {
+        slot: 500,
+        tick_fec_set_index: 1,
+        tick_shred_index_in_set: 0,
+        blockhash_offset: 104,
+        tick_shred_bytes: [1u8, 2u8, 3u8, 4u8],
+        tick_branch: [ShredBranchStep { is_right: 1u8, sibling: [0xaau8; 20] }],
+        data_shreds: [ShredProofRecord {
+            fec_set_index: 0,
+            shred_index_in_set: 0,
+            fec_root: RKA,
+            fec_seal: codec.Signature { bytes: [0xbbu8; 64] },
+            branch: [ShredBranchStep { is_right: 0u8, sibling: [0xccu8; 20] }],
+            shred_bytes: [9u8, 8u8, 7u8],
+        }],
+    })
+
+    let all_frames: Vec<Vec<u8>> = [
+        encode_btap_frame(TapFrame.Block { slot: 500, parent_slot: 499, block_time: -5, blockhash: rbh(500), txs: [[1u8, 2u8]] }),
+        encode_btap_frame(TapFrame.EarlySlot { slot: 500, parent_slot: 499 }),
+        encode_btap_frame(TapFrame.EarlyBatch { slot: 500, parent_slot: 499, txs: [[3u8, 4u8]] }),
+        encode_btap_frame(TapFrame.EarlyEntries {
+            slot: 500,
+            parent_slot: 499,
+            from_set: 0,
+            to_set: 1,
+            flags: BTAP_EARLY_FLAG_CONTIGUOUS,
+            first_shred_ns: 10,
+            fec_done_ns: 20,
+            entries: [5u8, 6u8, 7u8],
+        }),
+        encode_btap_frame(TapFrame.SlotAbort { slot: 500, parent_slot: 499, reason: BTAP_ABORT_SKIPPED }),
+        encode_btap_frame(TapFrame.BlockProof { slot: 500, payload: move proof_payload }),
+        encode_btap_frame(TapFrame.BlockShreds { slot: 500, payload: move shreds_payload }),
+    ]
+
+    for fbytes in all_frames {
+        let payload = fbytes.view_of()[BTAP_HEADER_LEN..fbytes.len()]
+        // Wire truncation at every single prefix byte.
+        for cut in 0..fbytes.len() {
+            assert (try decode_btap_frame(fbytes.view_of()[0..cut])) == .Err(TapError.Truncated)
+        }
+        // Shrunken frame_len truncation (valid outer frame_len, truncated inner payload!).
+        for pcut in 1..payload.len() {
+            let shrunk = make_raw_btap(payload[0..pcut])
+            assert (try decode_btap_frame(shrunk.view_of())) == .Err(TapError.Truncated)
+        }
+        // Trailing extra byte inside frame_len must also fail!
+        let extra = std.bytes.Bytes.with_capacity(payload.len() + 1)
+        extra.push_bytes(payload)
+        extra.push_byte(0xffu8)
+        let bloated = make_raw_btap(extra.view_of())
+        assert (try decode_btap_frame(bloated.view_of())) == .Err(TapError.Truncated)
+    }
+}
+
+// ============================================================================
+// 2. ExactState Adversarial Attacks (Out-of-order, Rewind, Overflow, Doubt, Lag, Epoch, 5 Rules)
+// ============================================================================
+
+test "review tap: ExactState out-of-order blocks, stale/malformed blocks never overflow shards, and fork rewind across exact_slot" {
+    let e = ExactState.new(200, 100)
+    e.set_touch_shard_max_for_test(2)
+
+    // Keys in the same shard (byte[7] == 7).
+    let s1 = codec.Key { bytes: [1u8, 0, 0, 0, 0, 0, 0, 7u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    let s2 = codec.Key { bytes: [2u8, 0, 0, 0, 0, 0, 0, 7u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    let s3 = codec.Key { bytes: [3u8, 0, 0, 0, 0, 0, 0, 7u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+
+    // Regression: stale blocks (slot <= exact_slot) and malformed blocks (slot <= parent_slot)
+    // MUST NOT pollute touch_shards, trigger touch_full, or advance tip_slot!
+    e.record_block(199, 198, rbh(199), [s1, s2, s3], true)
+    e.record_block(200, 199, rbh(200), [s1, s2, s3], true)
+    e.record_block(250, 250, rbh(250), [s1, s2, s3], true)
+    e.record_block(250, 260, rbh(250), [s1, s2, s3], true)
+    assert !e.is_touch_overflowed()
+    assert e.tip_slot == 200
+    assert e.contiguous_slot == 200
+
+    // Out-of-order block arrivals: 203 -> 202 -> 201!
+    e.record_block(203, 202, rbh(203), [RKC], true)
+    assert e.tip_slot == 203 && e.contiguous_slot == 200 && e.missing_block() == .Some(202)
+    e.record_block(202, 201, rbh(202), [RKB], true)
+    assert e.contiguous_slot == 200 && e.missing_block() == .Some(201)
+    e.record_block(201, 200, rbh(201), [RKA], true)
+    // Once 201 lands, C snaps cleanly to 203 and all 3 blocks' keys are marked touched!
+    assert e.contiguous_slot == 203 && e.missing_block() is .None
+    assert e.account_read_slot([RKD], .None, .None)? == 203
+    assert e.account_read_slot([RKA], .None, .None)? == 200
+    assert e.account_read_slot([RKB], .None, .None)? == 200
+    assert e.account_read_slot([RKC], .None, .None)? == 200
+
+    // Record ALT appends on 202 and 203, then partial rewind to 202.
+    let alt_tbl = RKF
+    e.record_table_append(202, alt_tbl, [RKD])
+    e.record_table_append(203, alt_tbl, [RKE])
+    assert e.appended_table_addresses(alt_tbl, 200) == [RKD, RKE]
+
+    e.rewind_fork(202)
+    assert e.tip_slot == 202 && e.contiguous_slot == 202
+    assert e.appended_table_addresses(alt_tbl, 200) == [RKD]
+    assert e.account_read_slot([RKC], .None, .None)? == 202 // 203 was rewound!
+    assert e.account_read_slot([RKB], .None, .None)? == 200 // 202 survived!
+
+    // Fork rewind ACROSS exact_slot (canonical_slot = 150 < exact_slot = 200):
+    // exact_slot is rooted and immutable, tip & C clamp to exact_slot = 200, all >200 touches & ALT appends dropped!
+    e.rewind_fork(150)
+    assert e.exact_slot == 200 && e.tip_slot == 200 && e.contiguous_slot == 200
+    assert e.appended_table_addresses(alt_tbl, 100).is_empty()
+    assert !e.is_touched(RKA) && !e.is_touched(RKB)
+
+    // Shard overflow marks ALL accounts touched (even in a different shard) and breaks `told`
+    // until a layer advances past the overflowing block.
+    e.record_block(201, 200, rbh(201), [s1, s2, s3], true)
+    assert e.is_touch_overflowed()
+    assert e.account_read_slot([RKD], .None, .None)? == 200 // RKD is in a totally different shard!
+    // While overflowed, `told` is false -> jumping to B = 205 > X = 200 is LayerFit.StartsOver!
+    assert e.layer_fit(205, 206) == LayerFit.StartsOver
+    // After layer covers 201, overflow clears cleanly!
+    let _ = e.step_layer(100, 201, [s1, s2, s3])
+    assert !e.is_touch_overflowed()
+}
+
+test "review tap: ExactState mixed doubt+exact refusal, list_read_slot refusal under doubt, lag 1500 vs 1501, epoch rewards, and all 5 rules" {
+    // 1. All 5 rules + mixed doubt/exact + list_read_slot refusal under doubt.
+    let e = ExactState.new(100, 100)
+    // Rule 2: same base 100 -> closes unlisted RKB.
+    let _ = e.step_layer(100, 200, [RKA, RKB])
+    let j_r2 = e.step_layer(100, 210, [RKA])
+    assert !j_r2.reset_all && j_r2.closed_keys == [RKB] && j_r2.doubt_keys.is_empty()
+    assert e.list_read_slot(.None, .None)? == 210
+
+    // Rule 1: link layer B == X (210) -> 0 closed, 0 doubt.
+    let j_r1 = e.step_layer(210, 220, [RKC])
+    assert !j_r1.reset_all && j_r1.closed_keys.is_empty() && j_r1.doubt_keys.is_empty()
+    assert e.list_read_slot(.None, .None)? == 220
+
+    // Rule 3: contiguous blocks told, new base B = 222 > X = 220 -> RKA touched at 221 goes in doubt (since=220).
+    e.record_block(221, 220, rbh(221), [RKA], true)
+    e.record_block(222, 221, rbh(222), [], true)
+    e.record_block(224, 222, rbh(224), [RKD], true)
+    let j_r3 = e.step_layer(222, 224, [RKC])
+    assert !j_r3.reset_all && j_r3.doubt_keys == [RKA]
+    assert !e.lists_exact()
+
+    // Mixing 1 in-doubt key (RKA @ 220) with 1 exact key (RKC @ 224) in either order MUST fail AccountInDoubt!
+    assert (try e.account_read_slot([RKA, RKC], .None, .None))
+        == .Err(ExactRefusal.AccountInDoubt { key: RKA, last_exact_slot: 220 })
+    assert (try e.account_read_slot([RKC, RKA], .None, .None))
+        == .Err(ExactRefusal.AccountInDoubt { key: RKA, last_exact_slot: 220 })
+    // Alone, RKA reads at 220 and RKC reads at 224!
+    assert e.account_read_slot([RKA], .None, .None)? == 220
+    assert e.account_read_slot([RKC], .None, .None)? == 224
+
+    // Regression: list_read_slot MUST refuse while ANY account is in doubt (`!lists_exact()`)!
+    assert (try e.list_read_slot(.None, .None))
+        == .Err(ExactRefusal.StaleExact { exact_slot: 224, tip: 224 })
+    // Once RKA is settled by link (210 -> 222), list_read_slot succeeds immediately!
+    assert e.settle_by_link(210, 222, [RKA], []) == .Some(1)
+    assert e.lists_exact()
+    assert e.list_read_slot(.None, .None)? == 224
+
+    // Rule 4: prev_base < B < X without told blocks.
+    let e4 = ExactState.new(100, 100)
+    let _ = e4.step_layer_with_changes(100, 200, [RKB], [RKB])
+    let _ = e4.step_layer_with_changes(100, 300, [RKB, RKC, RKD], [RKC, RKD])
+    let j_r4 = e4.step_layer(250, 310, [RKD])
+    assert !j_r4.reset_all && j_r4.closed_keys.is_empty() && j_r4.doubt_keys == [RKC]
+    assert (try e4.list_read_slot(.None, .None)) == .Err(ExactRefusal.StaleExact { exact_slot: 310, tip: 310 })
+
+    // Rule 5: gap without blocks -> reset_all = true.
+    let e5 = ExactState.new(100, 100)
+    let _ = e5.step_layer(100, 200, [RKA])
+    let j_r5 = e5.step_layer(250, 260, [RKB])
+    assert j_r5.reset_all && !e5.covers_all()
+    assert e5.account_read_slot([RKB], .None, .None)? == 260
+    assert (try e5.account_read_slot([RKA], .None, .None))
+        == .Err(ExactRefusal.AccountInDoubt { key: RKA, last_exact_slot: 0 })
+
+    // 2. Exact lag boundary: T = X + 1500 allowed vs T = X + 1501 -> StaleExact.
+    let elag = ExactState.new(5_000, 5_000)
+    elag.record_block(5_000 + 1_500, 5_000, rbh(6_500), [], true)
+    assert elag.account_read_slot([RKA], .None, .None)? == 6_500
+    assert elag.list_read_slot(.None, .None)? == 5_000
+    elag.record_block(5_000 + 1_501, 6_500, rbh(6_501), [], true)
+    assert (try elag.account_read_slot([RKA], .None, .None))
+        == .Err(ExactRefusal.StaleExact { exact_slot: 5_000, tip: 6_501 })
+    assert (try elag.list_read_slot(.None, .None))
+        == .Err(ExactRefusal.StaleExact { exact_slot: 5_000, tip: 6_501 })
+
+    // 3. Epoch-boundary reward slot runtime writes (exact 4,096-slot reward boundary + Rule 3 propagation).
+    let ep_start = SLOTS_PER_EPOCH * 5
+    assert epoch_began(ep_start - 1, ep_start)
+    assert epoch_began(ep_start, ep_start + 1)
+    assert epoch_began(ep_start + REWARD_SLOTS - 1, ep_start + REWARD_SLOTS)
+    assert !epoch_began(ep_start + REWARD_SLOTS, ep_start + REWARD_SLOTS + 1)
+
+    let eep = ExactState.new(ep_start - 2, ep_start - 2)
+    eep.register_account_owner(RKA, codec.STAKE_PROGRAM_ID)
+    eep.register_account_owner(RKB, codec.SYSTEM_PROGRAM_ID)
+    eep.record_block(ep_start - 1, ep_start - 2, rbh(1), [], true)
+    assert !eep.is_touched(RKA) && !eep.is_touched(RKB)
+    eep.record_block(ep_start, ep_start - 1, rbh(2), [], true)
+    eep.record_block(ep_start + 1, ep_start, rbh(3), [], true)
+    assert eep.is_touched(RKA) && !eep.is_touched(RKB)
+    assert eep.account_read_slot([RKA], .None, .None)? == ep_start - 2
+    assert eep.account_read_slot([RKB], .None, .None)? == ep_start + 1
+    // Rule 3 jump across epoch start without listing Stake account RKA MUST put RKA in doubt!
+    let j_ep = eep.step_layer(ep_start, ep_start + 1, [RKB])
+    assert !j_ep.reset_all && j_ep.doubt_keys == [RKA]
+    assert eep.doubt_slot(RKA) == .Some(ep_start - 2)
+}
+
+// ============================================================================
+// 3. Effects Judge & Processed Eligibility Adversarial Attacks
+// ============================================================================
+
+test "review tap: judge attacks (1-lamport imbalance, u64::MAX wide sum, failed tx non-payer/token mutation, read-only mutation, drained taint, validator accounts)" {
+    // 1. +1 and -1 lamport imbalance rejected even when end_stands match!
+    let plus1 = judge_engine_effects(EngineWindow {
+        start_slot: 100,
+        end_slot: 101,
+        rent: R_RENT,
+        begin_stands: [(RKA, .Some(Stand.sol(50_000))), (RKB, .Some(Stand.sol(10_000)))],
+        end_stands: [(RKA, .Some(Stand.sol(40_000))), (RKB, .Some(Stand.sol(15_001)))],
+        txs: [EngineTx.Told {
+            changes: [
+                rch(RKA, Stand.sol(50_000), Stand.sol(40_000), true),
+                rch(RKB, Stand.sol(10_000), Stand.sol(15_001), true),
+            ],
+            expected_fee: .Some(5_000),
+            reported_fee: 5_000,
+            fits: true,
+            failed_err: .None,
+        }],
+    })
+    assert plus1 == [false]
+
+    // Wide 128-bit sum prevents u64 wrap-around from hiding a 1-lamport imbalance!
+    let huge = std.u64.MAX - 10_000
+    let wrap_imbalance = judge_engine_effects(EngineWindow {
+        start_slot: 100,
+        end_slot: 101,
+        rent: R_RENT,
+        begin_stands: [(RKA, .Some(Stand.sol(huge))), (RKB, .Some(Stand.sol(20_000)))],
+        end_stands: [(RKA, .Some(Stand.sol(huge))), (RKB, .Some(Stand.sol(15_001)))],
+        txs: [EngineTx.Told {
+            changes: [
+                rch(RKA, Stand.sol(huge), Stand.sol(huge), true),
+                rch(RKB, Stand.sol(20_000), Stand.sol(15_001), true),
+            ],
+            expected_fee: .Some(5_000),
+            reported_fee: 5_000,
+            fits: true,
+            failed_err: .None,
+        }],
+    })
+    assert wrap_imbalance == [false]
+
+    // 2. Failed tx that mutated a non-payer account (both lamports AND token-only mutation)!
+    let failed_tok_lie = judge_engine_effects(EngineWindow {
+        start_slot: 100,
+        end_slot: 102,
+        rent: R_RENT,
+        begin_stands: [(RKA, .Some(Stand.sol(10_000))), (RKB, .Some(Stand.token(2_000, 1, 50)))],
+        end_stands: [(RKA, .Some(Stand.sol(5_000))), (RKB, .Some(Stand.token(2_000, 1, 50)))],
+        txs: [
+            EngineTx.Told {
+                changes: [
+                    rch(RKA, Stand.sol(10_000), Stand.sol(5_000), true),
+                    // Lamports unchanged, but token amount mutated on failed tx!
+                    rch(RKB, Stand.token(2_000, 1, 50), Stand.token(2_000, 1, 0), true),
+                ],
+                expected_fee: .Some(5_000),
+                reported_fee: 5_000,
+                fits: true,
+                failed_err: .Some("{\"InstructionError\":[0,{\"Custom\":7}]}"),
+            },
+            // Downstream tx built on the lied token balance (0) MUST also be rejected!
+            EngineTx.Told {
+                changes: [rch(RKB, Stand.token(2_000, 1, 0), Stand.token(2_000, 1, 50), true)],
+                expected_fee: .None,
+                reported_fee: 0,
+                fits: true,
+                failed_err: .None,
+            },
+        ],
+    })
+    assert failed_tok_lie == [false, false]
+
+    // Whitespace-padded zero-fee pre-execution error recognized cleanly.
+    assert is_zero_fee_tx_error("  \"AccountNotFound\" \n")
+    assert is_zero_fee_tx_error("  BlockhashNotFound  ")
+
+    // 3. Drained account tainting multiple prior fills when sweep recipient ends wrong by 1 lamport!
+    let drain_tx_changes: Vec<Change> = [
+        Change { key: RKC, before: Stand.sol(10), after: Stand.sol(9), writable: true, only_pays: true, is_drained: false, made: false },
+        Change { key: RKA, before: Stand.sol(R_LEFT + 12), after: Stand.sol(R_LEFT), writable: true, only_pays: false, is_drained: true, made: false },
+        Change { key: RKB, before: Stand.sol(1), after: Stand.sol(13), writable: true, only_pays: false, is_drained: false, made: false },
+    ]
+    let drain_taint = judge_engine_effects(EngineWindow {
+        start_slot: 100,
+        end_slot: 105,
+        rent: R_RENT,
+        begin_stands: [
+            (RKA, .Some(Stand.sol(R_LEFT))),
+            (RKB, .Some(Stand.sol(1))),
+            (RKC, .Some(Stand.sol(10))),
+            (RKD, .Some(Stand.sol(50))),
+            (RKE, .Some(Stand.sol(7))),
+        ],
+        // RKB ends at 14 instead of 13 -> taints drain tx AND BOTH prior fills into RKA!
+        // Independent RKE stays true!
+        end_stands: [
+            (RKA, .Some(Stand.sol(R_LEFT + 3))),
+            (RKB, .Some(Stand.sol(14))),
+            (RKC, .Some(Stand.sol(9))),
+            (RKD, .Some(Stand.sol(35))),
+            (RKE, .Some(Stand.sol(7))),
+        ],
+        txs: [
+            EngineTx.Told {
+                changes: [rch(RKD, Stand.sol(50), Stand.sol(45), true), rch(RKA, Stand.sol(R_LEFT), Stand.sol(R_LEFT + 5), true)],
+                expected_fee: .None, reported_fee: 0, fits: true, failed_err: .None,
+            },
+            EngineTx.Told {
+                changes: [rch(RKD, Stand.sol(45), Stand.sol(38), true), rch(RKA, Stand.sol(R_LEFT + 5), Stand.sol(R_LEFT + 12), true)],
+                expected_fee: .None, reported_fee: 0, fits: true, failed_err: .None,
+            },
+            EngineTx.Told {
+                changes: move drain_tx_changes,
+                expected_fee: .None, reported_fee: 0, fits: true, failed_err: .None,
+            },
+            EngineTx.Told {
+                changes: [rch(RKD, Stand.sol(38), Stand.sol(35), true), rch(RKA, Stand.sol(R_LEFT), Stand.sol(R_LEFT + 3), true)],
+                expected_fee: .None, reported_fee: 0, fits: true, failed_err: .None,
+            },
+            EngineTx.Told {
+                changes: [rch(RKE, Stand.sol(7), Stand.sol(7), true)],
+                expected_fee: .None, reported_fee: 0, fits: true, failed_err: .None,
+            },
+        ],
+    })
+    assert drain_taint == [false, false, false, true, true]
+
+    // 4. Validator vote/node/inflation/fee collector accounts disqualify `processed`,
+    //    read-only mutation disqualifies `processed`, while all 5 every-slot sysvars remain `Eligible`.
+    let exact = ExactState.new(200, 100)
+    let vote_k = codec.Key { bytes: [0x90u8; 32] }
+    let node_k = codec.Key { bytes: [0x91u8; 32] }
+    let infl_k = codec.Key { bytes: [0x92u8; 32] }
+    let fee_k = codec.Key { bytes: [0x93u8; 32] }
+    let v4 = Vec.filled(200, 0u8)
+    v4[0] = 3u8
+    for i in 0..32 {
+        v4[4 + i] = 0x91u8
+        v4[68 + i] = 0x92u8
+        v4[100 + i] = 0x93u8
+    }
+    exact.register_vote_account(vote_k, v4.view_of())
+
+    let bh = rbh(205)
+    for vk in [vote_k, node_k, infl_k, fee_k] {
+        let cand = ProcessedTxCandidate {
+            slot: 205,
+            engine_blockhash: bh,
+            recorded_blockhash: bh,
+            engine_reported: true,
+            all_alts_known: true,
+            expected_fee: 5_000,
+            reported_fee: 5_000,
+            failed_err: .None,
+            changes: [rch(RKA, Stand.sol(10_000), Stand.sol(5_000), true), rch(vk, Stand.sol(1), Stand.sol(1), false)],
+            retracted: false,
+        }
+        assert check_processed_eligibility(cand, exact) == ProcessedVerdict.NamesValidatorAccount { key: vk }
+    }
+
+    // Read-only account mutated on a succeeding tx -> ReadOnlyAccountMutated!
+    let ro_mut = ProcessedTxCandidate {
+        slot: 205,
+        engine_blockhash: bh,
+        recorded_blockhash: bh,
+        engine_reported: true,
+        all_alts_known: true,
+        expected_fee: 5_000,
+        reported_fee: 5_000,
+        failed_err: .None,
+        changes: [
+            rch(RKA, Stand.sol(10_000), Stand.sol(4_000), true),
+            rch(RKB, Stand.sol(100), Stand.sol(1_100), false), // writable = false!
+        ],
+        retracted: false,
+    }
+    assert check_processed_eligibility(ro_mut, exact) == ProcessedVerdict.ReadOnlyAccountMutated
+
+    // All 5 every-slot sysvars remain Eligible when named unchanged.
+    for sv in EVERY_SLOT_SYSVARS {
+        let sv_cand = ProcessedTxCandidate {
+            slot: 205,
+            engine_blockhash: bh,
+            recorded_blockhash: bh,
+            engine_reported: true,
+            all_alts_known: true,
+            expected_fee: 5_000,
+            reported_fee: 5_000,
+            failed_err: .None,
+            changes: [rch(RKA, Stand.sol(10_000), Stand.sol(5_000), true), rch(sv, Stand.sol(1), Stand.sol(1), false)],
+            retracted: false,
+        }
+        assert check_processed_eligibility(sv_cand, exact) == ProcessedVerdict.Eligible
+    }
+
+    // 5. EngineWaitingQueue prunes old retracted slots past ENGINE_TOLD_WITHIN_SLOTS.
+    let wq = EngineWaitingQueue.new(4096)
+    wq.put(EngineFrameHead { checked_up_to: 0, wrong_from: 0, version: 2, slot: 10 }, Vec.filled(8, 1u8))
+    wq.put(EngineFrameHead { checked_up_to: 0, wrong_from: 10, version: 2, slot: 11 }, Vec.filled(8, 1u8))
+    assert wq.is_retracted(10) && wq.is_retracted(11)
+    wq.put(EngineFrameHead { checked_up_to: 0, wrong_from: 0, version: 2, slot: 10 + ENGINE_TOLD_WITHIN_SLOTS + 5 }, Vec.filled(8, 1u8))
+    assert !wq.is_retracted(10) && !wq.is_retracted(11)
+}
+
+test "review tap: 31 Dec mainnet base-change replay (204 slots past new base 488_001_288, LAYERS_TO_STAY = 2)" {
+    // Replays docs/changes.md: old base 487_976_288, new base 488_001_288 (no layer ends there),
+    // last layer on old base ends 204 slots behind at 488_001_492, blocks touch all busy bot accounts.
+    let old_base: u64 = 487_976_288
+    let new_base: u64 = 488_001_288
+    let e = ExactState.new(old_base, old_base)
+    e.seed_full_accounts([RKD])
+    let prev: u64 = old_base
+
+    // Stable bot account RKA written at old_base + 500 and unchanged across two more layers before new_base.
+    // Recent bot account RKB changed at new_base - 100 (only 1 layer before new_base < LAYERS_TO_STAY).
+    // Post-base account RKC written at new_base + 204 (488_001_492).
+    let s1 = old_base + 500
+    e.record_block(s1, prev, rbh(s1), [RKA, RKB, RKC, RKD], true)
+    prev = s1
+    let _ = e.step_layer_with_changes(old_base, s1, [RKA, RKB], [RKA, RKB])
+
+    let s2 = new_base - 100
+    e.record_block(s2, prev, rbh(s2), [RKA, RKB, RKC, RKD], true)
+    prev = s2
+    let _ = e.step_layer_with_changes(old_base, s2, [RKA, RKB], [RKB])
+
+    let s3 = new_base + 204 // 488_001_492 (204 slots past new_base)
+    e.record_block(s3, prev, rbh(s3), [RKA, RKB, RKC, RKD], true)
+    prev = s3
+    let _ = e.step_layer_with_changes(old_base, s3, [RKA, RKB, RKC], [RKC])
+
+    assert LAYERS_TO_STAY == 2
+    assert e.layers_between(s1, new_base) == 2
+    assert e.layers_between(s2, new_base) == 1
+
+    // First layer on new_base (488_001_288 -> 488_001_700) lists only RKE:
+    // RKA (2 layers before new_base) and RKD (from old base) stay exact; ONLY RKB and RKC enter doubt!
+    let s4 = new_base + 412
+    e.record_block(s4, prev, rbh(s4), [RKA, RKB, RKC, RKD], true)
+    let j = e.step_layer_with_changes(new_base, s4, [RKE], [RKE])
+    assert !j.reset_all && j.closed_keys.is_empty() && j.doubt_keys == [RKB, RKC]
+    assert e.lost_count() == 2 && e.doubt_count() == 2
+    assert e.account_read_slot([RKA, RKD, RKE], .None, .None)? == s4
+    assert e.account_read_slot([RKB], .None, .None)? == s3
+    assert e.account_read_slot([RKC], .None, .None)? == s3
+}
+
+// ============================================================================
+// 4. Regression Tests: Touches.decode & BSHM Integer-Overflow Traps
+// ============================================================================
+
+test "review tap: Touches.decode rejects u64::MAX cnt overflow bombs and hostile counts without trapping" {
+    let base = Touches {
+        slot: 350_000_001,
+        parent: 350_000_000,
+        hash: [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+        unreadable: false,
+        keys: [RKA],
+        tables: [(RKB, [RKC])],
+        open: [(RKD, [0u8, 1u8, 2u8])],
+    }
+    let rk = base.row_key()
+    let enc = base.encode()
+    assert Touches.decode(rk, enc.view_of()) == .Some(base)
+
+    // Exact offset of `open[0].cnt`:
+    // header(32) + keys(32) + tables[0](tbl:32 + cnt:32 + addr:32 = 96) + open[0].tbl(32) = 192.
+    let open_cnt_off: u64 = 192
+    let hostile_cnts: [u64; 6] = [
+        std.u64.MAX,
+        std.u64.MAX - 1,
+        std.u64.MAX - 30,
+        std.u64.MAX - 31,
+        0x8000_0000_0000_0000u64,
+        33u64, // 1 byte past the single 32-byte open payload chunk
+    ]
+    for bad_cnt in hostile_cnts {
+        let mut_buf = std.bytes.Bytes.from_vec(enc.view_of().to_vec())
+        mut_buf.put_u64_le(open_cnt_off, bad_cnt)
+        assert Touches.decode(rk, mut_buf.view_of()) is .None
+    }
+
+    // Hostile key_count = u64::MAX, table_count = u64::MAX, and tables[0].cnt = u64::MAX.
+    let bad_kc = std.bytes.Bytes.from_vec(enc.view_of().to_vec())
+    bad_kc.put_u64_le(16, std.u64.MAX)
+    assert Touches.decode(rk, bad_kc.view_of()) is .None
+
+    let bad_tc = std.bytes.Bytes.from_vec(enc.view_of().to_vec())
+    bad_tc.put_u64_le(24, std.u64.MAX)
+    assert Touches.decode(rk, bad_tc.view_of()) is .None
+
+    let bad_tcnt = std.bytes.Bytes.from_vec(enc.view_of().to_vec())
+    bad_tcnt.put_u64_le(96, std.u64.MAX)
+    assert Touches.decode(rk, bad_tcnt.view_of()) is .None
+
+    // Valid open byte counts across 32-byte chunk boundaries roundtrip cleanly.
+    let valid_lens: [u64; 6] = [0, 1, 31, 32, 33, 64]
+    for n in valid_lens {
+        let idxs: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n { idxs.push((i & 0xff).to_u8()) }
+        let t = Touches {
+            slot: 99,
+            parent: 98,
+            hash: [0xaau8; 8],
+            unreadable: false,
+            keys: [],
+            tables: [],
+            open: [(RKA, move idxs)],
+        }
+        let raw = t.encode()
+        assert raw.len() % 32 == 0
+        assert Touches.decode(t.row_key(), raw.view_of()) == .Some(t)
+    }
+}
+
+test "review tap: ShmTapReader handles hostile write_seq near u64::MAX without seqlock overflow trap" {
+    let dcache_size: u64 = 512
+    let total = BSHM_DCACHE_OFFSET + dcache_size
+    let hostile_seqs: [u64; 3] = [
+        0x7fff_ffff_ffff_ffffu64,
+        0x8000_0000_0000_0000u64,
+        std.u64.MAX,
+    ]
+    for bad_seq in hostile_seqs {
+        let raw = std.bytes.Bytes.with_capacity(total)
+        for _ in 0..total { raw.push_byte(0u8) }
+        raw.put_u32_le(0, BSHM_MAGIC)
+        raw.put_u32_le(4, BSHM_VERSION)
+        raw.put_u32_le(8, BSHM_MCACHE_ENTRIES.to_u32())
+        raw.put_u32_le(12, dcache_size.to_u32())
+        raw.put_u64_le(16, bad_seq)
+        raw.put_u64_le(32, 1u64)
+
+        let ro = std.SharedReadMap.from_bytes(move raw)
+        let .Some(reader) = ShmTapReader.from_map(move ro, 0) else { assert false; return }
+        defer reader.close()
+        assert reader.try_pop()? is .None
+        assert reader.overruns >= 1
+    }
+}

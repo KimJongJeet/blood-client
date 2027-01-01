@@ -1,0 +1,623 @@
+/// Blocks, transactions, signatures, fees, epochs,
+/// votes, cluster, Blood extensions, and REST helper formatters.
+namespace rpc_chain
+
+// Preserved public Solana JSON-RPC error code constants
+pub const ERR_BLOCK_CLEANED_UP: i64 = -32001
+pub const ERR_BLOCK_NOT_AVAILABLE: i64 = -32004
+pub const ERR_SLOT_SKIPPED: i64 = -32007
+pub const ERR_UNSUPPORTED_VERSION: i64 = -32015
+pub const ERR_MIN_CONTEXT_SLOT: i64 = -32016
+
+// Additional standard JSON-RPC & Solana error code constants
+pub const ERR_SERVER_ERROR: i64 = -32000
+pub const ERR_NO_SNAPSHOT: i64 = -32008
+pub const ERR_INVALID_REQUEST: i64 = -32600
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601
+pub const ERR_INVALID_PARAMS: i64 = -32602
+pub const ERR_INTERNAL_ERROR: i64 = -32603
+pub const ERR_PARSE_ERROR: i64 = -32700
+
+// Solana & Blood RPC protocol constants
+pub const RPC_API_VERSION: str = "2.2.0"
+pub const BLOOD_SOLANA_CORE_VERSION: str = "2.2.0+blood-client-0.0.28"
+pub const MAINNET_GENESIS_HASH: str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+pub const RPC_PUBLIC_ENDPOINT: str = "https://rpc.bloodclient.app"
+pub const WS_PUBLIC_ENDPOINT: str = "wss://rpc.bloodclient.app"
+
+pub const FINALIZED_SLOT_LAG: u64 = 32
+pub const BLOCKHASH_LIFE: u64 = 150
+pub const MAX_GET_BLOCKS_RANGE: u64 = 500_000
+pub const MAX_SLOT_LEADERS_LIMIT: u64 = 5_000
+pub const MAX_FEE_ACCOUNTS: u64 = 128
+pub const MAX_STATUSES: u64 = 256
+pub const MAX_SIGNATURES_LIMIT: u64 = 1_000
+pub const MAX_CONFIRMATIONS: u64 = 31
+
+pub struct ChainRpcError {
+    pub code: i64
+    pub message: str
+    pub data: Option<codec.JsonValue>
+}
+
+pub fn ChainRpcError.new(code: i64, message: str) -> ChainRpcError {
+    ChainRpcError { code, message: message.clone(), data: .None }
+}
+
+pub fn ChainRpcError.params(message: str) -> ChainRpcError {
+    ChainRpcError { code: ERR_INVALID_PARAMS, message: message.clone(), data: .None }
+}
+
+pub fn ChainRpcError.with_data(code: i64, message: str, data: codec.JsonValue) -> ChainRpcError {
+    ChainRpcError { code, message: message.clone(), data: .Some(json_clone(data)) }
+}
+
+/// Result value alongside an optional `blood` sidecar object (e.g. `blood.unverifiedSignatures`
+/// or `blood.engine`) kept strictly outside `result` per `docs/rpc.md` Section 11.
+pub struct ChainRpcOutcome {
+    pub result: codec.JsonValue
+    pub blood: Option<codec.JsonValue>
+}
+
+pub fn ChainRpcOutcome.plain(result: codec.JsonValue) -> ChainRpcOutcome {
+    ChainRpcOutcome { result: json_clone(result), blood: .None }
+}
+
+priv fn plain_outcome(move result: codec.JsonValue) -> ChainRpcOutcome {
+    ChainRpcOutcome { result: move result, blood: .None }
+}
+
+/// Classifies chain/history JSON-RPC methods that may scan multi-block ranges, large signature
+/// lists, full epoch schedules, or full validator vote sets and should run off the main event loop
+/// On worker threads.
+pub fn is_long_chain_rpc_method(method: str) -> bool {
+    method == "getSignaturesForAddress"
+        || method == "getBlock"
+        || method == "getBlocks"
+        || method == "getBlocksWithLimit"
+        || method == "getLeaderSchedule"
+        || method == "getVoteAccounts"
+        || method == "getBlockProduction"
+        || method == "getRecentPerformanceSamples"
+        || method == "blood_getFundingAncestry"
+}
+
+/// Cluster node entry reported by `getClusterNodes`.
+pub struct ClusterNodeInfo {
+    pub pubkey: str
+    pub gossip: Option<str>
+    pub tpu: Option<str>
+    pub tpu_quic: Option<str>
+    pub rpc: Option<str>
+    pub pubsub: Option<str>
+    pub version: Option<str>
+    pub feature_set: Option<u64>
+    pub shred_version: Option<u64>
+}
+
+/// Optional runtime context enriching `rpc_chain` dispatch (Votor finality override, live fee oracle,
+/// Tier-1/Tier-2 proof signer & shred store, node identity, cluster nodes, optional wall-clock timestamp).
+pub struct ChainContext {
+    pub votor_finalized_slot: u64
+    pub now_unix_secs: Option<i64>
+    pub identity_pubkey: Option<str>
+    pub proof_signer: proof.ProofSigner
+    pub proof_store: Option<proof.ShredProofStore>
+    pub fee_oracle: FeeOracle
+    pub cluster_nodes: Vec<ClusterNodeInfo>
+    pub first_words: Option<tap.FirstWordStore> = .None
+    /// The prices of the newest blocks for the accounts that the question names, if somebody has taken them out already.
+    pub fee_prices: Vec<FeeBlockPrices> = []
+}
+
+pub fn ChainContext.default_ctx() -> ChainContext {
+    let default_seed: [u8; 32] = [0x42u8; 32]
+    ChainContext {
+        votor_finalized_slot: 0,
+        now_unix_secs: .None,
+        identity_pubkey: .None,
+        proof_signer: proof.ProofSigner.from_seed(default_seed),
+        proof_store: .None,
+        fee_oracle: FeeOracle.new(),
+        cluster_nodes: [],
+        first_words: .None,
+    }
+}
+
+pub fn ChainContext.identity_b58(ctx: ChainContext) -> str {
+    match ctx.identity_pubkey {
+        .Some(id) => if !id.is_empty() { id.clone() } else { ctx.proof_signer.pubkey_base58() },
+        .None => ctx.proof_signer.pubkey_base58(),
+    }
+}
+
+/// The main entry point of the package.
+pub fn dispatch_chain_method(
+    method: str,
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let outcome = dispatch_chain_method_with_ctx(
+        method,
+        params,
+        store,
+        mut hist,
+        exact,
+        bank_state,
+        sched,
+        ChainContext.default_ctx(),
+    )?
+    outcome.result
+}
+
+/// Dispatches a chain RPC method returning both `result` and any optional sidecar `blood` note.
+pub fn dispatch_chain_method_with_note(
+    method: str,
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+) -> ChainRpcOutcome needs { std.sys.Fs } fails { ChainRpcError } {
+    dispatch_chain_method_with_ctx(
+        method,
+        params,
+        store,
+        mut hist,
+        exact,
+        bank_state,
+        sched,
+        ChainContext.default_ctx(),
+    )?
+}
+
+priv fn is_known_chain_method(method: str) -> bool {
+    method == "getHealth"
+        || method == "getVersion"
+        || method == "getGenesisHash"
+        || method == "getIdentity"
+        || method == "getSlot"
+        || method == "getBlockHeight"
+        || method == "getEpochInfo"
+        || method == "getEpochSchedule"
+        || method == "getInflationGovernor"
+        || method == "getInflationRate"
+        || method == "getMaxRetransmitSlot"
+        || method == "getMaxShredInsertSlot"
+        || method == "getHighestSnapshotSlot"
+        || method == "minimumLedgerSlot"
+        || method == "getFirstAvailableBlock"
+        || method == "getTransactionCount"
+        || method == "getLatestBlockhash"
+        || method == "isBlockhashValid"
+        || method == "getFeeForMessage"
+        || method == "getRecentPrioritizationFees"
+        || method == "getPriorityFeeEstimate"
+        || method == "blood_getPriorityFees"
+        || method == "getRecentPerformanceSamples"
+        || method == "getBlock"
+        || method == "getBlocks"
+        || method == "getBlocksWithLimit"
+        || method == "getBlockTime"
+        || method == "getBlockCommitment"
+        || method == "getBlockProduction"
+        || method == "getTransaction"
+        || method == "getSignatureStatuses"
+        || method == "getSignaturesForAddress"
+        || method == "getSlotLeader"
+        || method == "getSlotLeaders"
+        || method == "getLeaderSchedule"
+        || method == "getVoteAccounts"
+        || method == "getClusterNodes"
+        || method == "blood_getSchedule"
+        || method == "blood_getLive"
+        || method == "blood_getExplorerOverview"
+        || method == "blood_getEpochValidators"
+        || method == "blood_getFundingAncestry"
+        || method == "blood_getTerminalSpoofs"
+        || method == "blood_getProof"
+}
+
+/// Full dispatcher with explicit `ChainContext` returning `(result, blood)`.
+pub fn dispatch_chain_method_with_ctx(
+    method: str,
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+    ctx: ChainContext,
+) -> ChainRpcOutcome needs { std.sys.Fs } fails { ChainRpcError } {
+    // Unsupported methods and unknown methods MUST refuse with `-32601` BEFORE
+    // checking `minContextSlot` or parameter types (`docs/rpc.md` Section 11).
+    if method == "getInflationReward" {
+        return plain_outcome(rpc_get_inflation_reward()?)
+    }
+    if !is_known_chain_method(method) {
+        fail ChainRpcError.new(ERR_METHOD_NOT_FOUND, "Method not found: ${method}")
+    }
+
+    // Global `minContextSlot` guard matching `state/src/rpc/chain.rs::check_min_context_slot`.
+    check_global_min_context_slot(params, hist, exact, bank_state, ctx)?
+
+    // Slot / Height / Epoch / Health / Version / Identity / Inflation / Ledger
+    if method == "getHealth" {
+        return plain_outcome(rpc_get_health(params))
+    }
+    if method == "getVersion" {
+        return plain_outcome(rpc_get_version(params))
+    }
+    if method == "getGenesisHash" {
+        return plain_outcome(rpc_get_genesis_hash(params)?)
+    }
+    if method == "getIdentity" {
+        return plain_outcome(rpc_get_identity(params, ctx)?)
+    }
+    if method == "getSlot" {
+        return plain_outcome(rpc_get_slot(params, hist, exact, bank_state, ctx)?)
+    }
+    if method == "getBlockHeight" {
+        return plain_outcome(rpc_get_block_height(params, hist, exact, bank_state, ctx)?)
+    }
+    if method == "getEpochInfo" {
+        return plain_outcome(rpc_get_epoch_info(params, hist, exact, bank_state, ctx)?)
+    }
+    if method == "getEpochSchedule" {
+        return plain_outcome(rpc_get_epoch_schedule(params, bank_state)?)
+    }
+    if method == "getInflationGovernor" {
+        return plain_outcome(rpc_get_inflation_governor(params, bank_state)?)
+    }
+    if method == "getInflationRate" {
+        return plain_outcome(rpc_get_inflation_rate(params, store, hist, exact, bank_state)?)
+    }
+    if method == "getInflationReward" {
+        return plain_outcome(rpc_get_inflation_reward()?)
+    }
+    if method == "getMaxRetransmitSlot" {
+        return plain_outcome(rpc_get_max_retransmit_slot(params, hist, exact, bank_state)?)
+    }
+    if method == "getMaxShredInsertSlot" {
+        return plain_outcome(rpc_get_max_shred_insert_slot(params, hist, exact, bank_state)?)
+    }
+    if method == "getHighestSnapshotSlot" {
+        return plain_outcome(rpc_get_highest_snapshot_slot(params, store, exact)?)
+    }
+    if method == "minimumLedgerSlot" {
+        return plain_outcome(rpc_minimum_ledger_slot(params, hist)?)
+    }
+    if method == "getFirstAvailableBlock" {
+        return plain_outcome(rpc_get_first_available_block(params, hist)?)
+    }
+    if method == "getTransactionCount" {
+        return plain_outcome(rpc_get_transaction_count(params, hist, exact, bank_state, ctx)?)
+    }
+
+    // Blockhashes & Fees
+    if method == "getLatestBlockhash" {
+        return plain_outcome(rpc_get_latest_blockhash(params, mut hist, exact, bank_state, ctx)?)
+    }
+    if method == "isBlockhashValid" {
+        return plain_outcome(rpc_is_blockhash_valid(params, mut hist, exact, bank_state, ctx)?)
+    }
+    if method == "getFeeForMessage" {
+        return plain_outcome(rpc_get_fee_for_message(params, store, mut hist, exact, bank_state, ctx)?)
+    }
+    if method == "getRecentPrioritizationFees" {
+        return plain_outcome(rpc_get_recent_prioritization_fees(params, mut hist, ctx)?)
+    }
+    if method == "getPriorityFeeEstimate" {
+        return plain_outcome(rpc_get_priority_fee_estimate(params, mut hist, ctx)?)
+    }
+    if method == "blood_getPriorityFees" {
+        return plain_outcome(rpc_blood_get_priority_fees(params, mut hist, ctx)?)
+    }
+    if method == "getRecentPerformanceSamples" {
+        return plain_outcome(rpc_get_recent_performance_samples(params, mut hist)?)
+    }
+
+    // Blocks
+    if method == "getBlock" {
+        return rpc_get_block(params, store, mut hist, exact, bank_state, ctx)?
+    }
+    if method == "getBlocks" {
+        return plain_outcome(rpc_get_blocks(params, mut hist, exact, bank_state, ctx)?)
+    }
+    if method == "getBlocksWithLimit" {
+        return plain_outcome(rpc_get_blocks_with_limit(params, mut hist, exact, bank_state, ctx)?)
+    }
+    if method == "getBlockTime" {
+        return plain_outcome(rpc_get_block_time(params, mut hist)?)
+    }
+    if method == "getBlockCommitment" {
+        return plain_outcome(rpc_get_block_commitment(params, hist, exact, bank_state, ctx)?)
+    }
+    if method == "getBlockProduction" {
+        return plain_outcome(rpc_get_block_production(params, mut hist, exact, bank_state, sched, ctx)?)
+    }
+
+    // Transactions & Signatures
+    if method == "getTransaction" {
+        return rpc_get_transaction(params, store, mut hist, exact, bank_state, ctx)?
+    }
+    if method == "getSignatureStatuses" {
+        return plain_outcome(rpc_get_signature_statuses(params, mut hist, exact, bank_state, ctx)?)
+    }
+    if method == "getSignaturesForAddress" {
+        return rpc_get_signatures_for_address(params, mut hist, exact, bank_state, ctx)?
+    }
+
+    // Leaders, Votes & Cluster
+    if method == "getSlotLeader" {
+        return plain_outcome(rpc_get_slot_leader(params, hist, exact, bank_state, sched, ctx)?)
+    }
+    if method == "getSlotLeaders" {
+        return plain_outcome(rpc_get_slot_leaders(params, bank_state, sched)?)
+    }
+    if method == "getLeaderSchedule" {
+        return plain_outcome(rpc_get_leader_schedule(params, hist, exact, bank_state, sched, ctx)?)
+    }
+    if method == "getVoteAccounts" {
+        return plain_outcome(rpc_get_vote_accounts(params, store, hist, exact, bank_state)?)
+    }
+    if method == "getClusterNodes" {
+        return plain_outcome(rpc_get_cluster_nodes(params, ctx)?)
+    }
+
+    // Blood Extensions
+    if method == "blood_getSchedule" {
+        return plain_outcome(rpc_blood_get_schedule(hist, exact, bank_state, sched))
+    }
+    if method == "blood_getLive" {
+        return plain_outcome(rpc_blood_get_live(mut hist, exact, bank_state, sched, ctx)?)
+    }
+    if method == "blood_getExplorerOverview" {
+        return plain_outcome(rpc_blood_get_explorer_overview(mut hist, exact, bank_state, sched, ctx)?)
+    }
+    if method == "blood_getEpochValidators" {
+        return plain_outcome(rpc_blood_get_epoch_validators(params, hist, exact, bank_state, ctx)?)
+    }
+    if method == "blood_getFundingAncestry" {
+        return plain_outcome(rpc_blood_get_funding_ancestry(params, mut hist)?)
+    }
+    if method == "blood_getTerminalSpoofs" {
+        return plain_outcome(rpc_blood_get_terminal_spoofs(params)?)
+    }
+    if method == "blood_getProof" {
+        return plain_outcome(rpc_blood_get_proof(params, store, mut hist, exact, bank_state, ctx)?)
+    }
+
+    fail ChainRpcError.new(ERR_METHOD_NOT_FOUND, "Method not found: ${method}")
+}
+
+/// Immutable-view chain RPC dispatcher allowing account-inspecting chain methods
+/// (`getVoteAccounts`, `getBlock` ALT resolution, `getTransaction` ALT resolution,
+/// `getFeeForMessage`, `getInflationRate`, `getHighestSnapshotSlot`, `blood_getProof`)
+/// to read from a lock-free `AccountSnapshotView` without holding `AccountStore`.
+/// Byte-for-byte identical in output and error codes to `dispatch_chain_method_with_ctx`.
+pub fn dispatch_chain_method_with_view(
+    method: str,
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+    ctx: ChainContext,
+) -> ChainRpcOutcome needs { std.sys.Fs } fails { ChainRpcError } {
+    if method == "getInflationReward" {
+        return plain_outcome(rpc_get_inflation_reward()?)
+    }
+    if !is_known_chain_method(method) {
+        fail ChainRpcError.new(ERR_METHOD_NOT_FOUND, "Method not found: ${method}")
+    }
+
+    check_global_min_context_slot(params, hist, exact, bank_state, ctx)?
+
+    // Slot / Height / Epoch / Health / Version / Identity / Inflation / Ledger
+    if method == "getHealth" {
+        return plain_outcome(rpc_get_health(params))
+    }
+    if method == "getVersion" {
+        return plain_outcome(rpc_get_version(params))
+    }
+    if method == "getGenesisHash" {
+        return plain_outcome(rpc_get_genesis_hash(params)?)
+    }
+    if method == "getIdentity" {
+        return plain_outcome(rpc_get_identity(params, ctx)?)
+    }
+    if method == "getSlot" {
+        return plain_outcome(rpc_get_slot(params, hist, exact, bank_state, ctx)?)
+    }
+    if method == "getBlockHeight" {
+        return plain_outcome(rpc_get_block_height(params, hist, exact, bank_state, ctx)?)
+    }
+    if method == "getEpochInfo" {
+        return plain_outcome(rpc_get_epoch_info(params, hist, exact, bank_state, ctx)?)
+    }
+    if method == "getEpochSchedule" {
+        return plain_outcome(rpc_get_epoch_schedule(params, bank_state)?)
+    }
+    if method == "getInflationGovernor" {
+        return plain_outcome(rpc_get_inflation_governor(params, bank_state)?)
+    }
+    if method == "getInflationRate" {
+        return plain_outcome(rpc_get_inflation_rate_view(params, acct_view, hist, exact, bank_state)?)
+    }
+    if method == "getInflationReward" {
+        return plain_outcome(rpc_get_inflation_reward()?)
+    }
+    if method == "getMaxRetransmitSlot" {
+        return plain_outcome(rpc_get_max_retransmit_slot(params, hist, exact, bank_state)?)
+    }
+    if method == "getMaxShredInsertSlot" {
+        return plain_outcome(rpc_get_max_shred_insert_slot(params, hist, exact, bank_state)?)
+    }
+    if method == "getHighestSnapshotSlot" {
+        return plain_outcome(rpc_get_highest_snapshot_slot_view(params, acct_view, exact)?)
+    }
+    if method == "minimumLedgerSlot" {
+        return plain_outcome(rpc_minimum_ledger_slot(params, hist)?)
+    }
+    if method == "getFirstAvailableBlock" {
+        return plain_outcome(rpc_get_first_available_block(params, hist)?)
+    }
+    if method == "getTransactionCount" {
+        return plain_outcome(rpc_get_transaction_count(params, hist, exact, bank_state, ctx)?)
+    }
+
+    // Blockhashes & Fees
+    if method == "getLatestBlockhash" {
+        return plain_outcome(rpc_get_latest_blockhash(params, mut hist, exact, bank_state, ctx)?)
+    }
+    if method == "isBlockhashValid" {
+        return plain_outcome(rpc_is_blockhash_valid(params, mut hist, exact, bank_state, ctx)?)
+    }
+    if method == "getFeeForMessage" {
+        return plain_outcome(rpc_get_fee_for_message_view(params, acct_view, mut hist, exact, bank_state, ctx)?)
+    }
+    if method == "getRecentPrioritizationFees" {
+        return plain_outcome(rpc_get_recent_prioritization_fees(params, mut hist, ctx)?)
+    }
+    if method == "getPriorityFeeEstimate" {
+        return plain_outcome(rpc_get_priority_fee_estimate(params, mut hist, ctx)?)
+    }
+    if method == "blood_getPriorityFees" {
+        return plain_outcome(rpc_blood_get_priority_fees(params, mut hist, ctx)?)
+    }
+    if method == "getRecentPerformanceSamples" {
+        return plain_outcome(rpc_get_recent_performance_samples(params, mut hist)?)
+    }
+
+    // Blocks
+    if method == "getBlock" {
+        return rpc_get_block_view(params, acct_view, mut hist, exact, bank_state, ctx)?
+    }
+    if method == "getBlocks" {
+        return plain_outcome(rpc_get_blocks(params, mut hist, exact, bank_state, ctx)?)
+    }
+    if method == "getBlocksWithLimit" {
+        return plain_outcome(rpc_get_blocks_with_limit(params, mut hist, exact, bank_state, ctx)?)
+    }
+    if method == "getBlockTime" {
+        return plain_outcome(rpc_get_block_time(params, mut hist)?)
+    }
+    if method == "getBlockCommitment" {
+        return plain_outcome(rpc_get_block_commitment(params, hist, exact, bank_state, ctx)?)
+    }
+    if method == "getBlockProduction" {
+        return plain_outcome(rpc_get_block_production(params, mut hist, exact, bank_state, sched, ctx)?)
+    }
+
+    // Transactions & Signatures
+    if method == "getTransaction" {
+        return rpc_get_transaction_view(params, acct_view, mut hist, exact, bank_state, ctx)?
+    }
+    if method == "getSignatureStatuses" {
+        return plain_outcome(rpc_get_signature_statuses(params, mut hist, exact, bank_state, ctx)?)
+    }
+    if method == "getSignaturesForAddress" {
+        return rpc_get_signatures_for_address(params, mut hist, exact, bank_state, ctx)?
+    }
+
+    // Leaders, Votes & Cluster
+    if method == "getSlotLeader" {
+        return plain_outcome(rpc_get_slot_leader(params, hist, exact, bank_state, sched, ctx)?)
+    }
+    if method == "getSlotLeaders" {
+        return plain_outcome(rpc_get_slot_leaders(params, bank_state, sched)?)
+    }
+    if method == "getLeaderSchedule" {
+        return plain_outcome(rpc_get_leader_schedule(params, hist, exact, bank_state, sched, ctx)?)
+    }
+    if method == "getVoteAccounts" {
+        return plain_outcome(rpc_get_vote_accounts_view(params, acct_view, hist, exact, bank_state)?)
+    }
+    if method == "getClusterNodes" {
+        return plain_outcome(rpc_get_cluster_nodes(params, ctx)?)
+    }
+
+    // Blood Extensions
+    if method == "blood_getSchedule" {
+        return plain_outcome(rpc_blood_get_schedule(hist, exact, bank_state, sched))
+    }
+    if method == "blood_getLive" {
+        return plain_outcome(rpc_blood_get_live(mut hist, exact, bank_state, sched, ctx)?)
+    }
+    if method == "blood_getExplorerOverview" {
+        return plain_outcome(rpc_blood_get_explorer_overview(mut hist, exact, bank_state, sched, ctx)?)
+    }
+    if method == "blood_getEpochValidators" {
+        return plain_outcome(rpc_blood_get_epoch_validators(params, hist, exact, bank_state, ctx)?)
+    }
+    if method == "blood_getFundingAncestry" {
+        return plain_outcome(rpc_blood_get_funding_ancestry(params, mut hist)?)
+    }
+    if method == "blood_getTerminalSpoofs" {
+        return plain_outcome(rpc_blood_get_terminal_spoofs(params)?)
+    }
+    if method == "blood_getProof" {
+        return plain_outcome(rpc_blood_get_proof_view(params, acct_view, mut hist, exact, bank_state, ctx)?)
+    }
+
+    fail ChainRpcError.new(ERR_METHOD_NOT_FOUND, "Method not found: ${method}")
+}
+
+/// Formats a complete JSON-RPC 2.0 response envelope (`{"jsonrpc":"2.0","id":...,"result":...,"blood"?:...}`
+/// or `{"jsonrpc":"2.0","id":...,"error":{...}}`).
+pub fn dispatch_chain_jsonrpc(
+    id: codec.JsonValue,
+    method: str,
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } {
+    let res = try dispatch_chain_method_with_ctx(
+        method,
+        params,
+        store,
+        mut hist,
+        exact,
+        bank_state,
+        sched,
+        ctx,
+    )
+    match res {
+        .Ok(outcome) => {
+            let fields: Vec<(str, codec.JsonValue)> = [
+                ("jsonrpc", .Str("2.0")),
+                ("id", json_clone(id)),
+                ("result", move outcome.result),
+            ]
+            if outcome.blood is .Some(note) {
+                fields.push(("blood", move note))
+            }
+            .Object(move fields)
+        },
+        .Err(err) => {
+            let err_fields: Vec<(str, codec.JsonValue)> = [
+                ("code", .Int(err.code)),
+                ("message", .Str(err.message)),
+            ]
+            if err.data is .Some(d) {
+                err_fields.push(("data", move d))
+            }
+            .Object([
+                ("jsonrpc", .Str("2.0")),
+                ("id", json_clone(id)),
+                ("error", .Object(move err_fields)),
+            ])
+        },
+    }
+}

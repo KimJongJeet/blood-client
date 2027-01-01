@@ -1,0 +1,415 @@
+/// Append-only durable index delta log (`idx_log_<seg:08>.bin`, `BSIL` v1).
+///
+/// Frame layout (`BSIL` v1):
+///   [0..4]       magic "BSIL"
+///   [4..8]       version u32 LE (= 1)
+///   [8..12]      frame_seq u32 LE (monotonic >= 1; used for per-shard compaction watermark replay)
+///   [12]         comp_flag u8 (0 = raw, 1 = pack.lz4_compress_prepended)
+///   [13..16]     reserved [u8; 3] (= 0)
+///   [16..24]     slot u64 LE
+///   [24..32]     total_supply u64 LE
+///   [32..36]     payload_len u32 LE
+///   [36..36+N]   payload (raw or LZ4-compressed):
+///                  op_count u32 LE, followed by `op_count` ops:
+///                  - prefix op (family 0,1,2,4): family u8 || list_key[32] || prefix8 u64 LE || delta i64 LE (49 B)
+///                  - mint op (family 3):         family u8 || mint[32] || amount u64 LE || prefix8 u64 LE || delta i64 LE (57 B)
+///   [36+N..40+N] crc32c u32 LE over [0..36+N]
+namespace index
+
+pub const IDX_LOG_MAGIC: [u8; 4] = [66u8, 83u8, 73u8, 76u8] // "BSIL"
+pub const IDX_LOG_VERSION: u32 = 1u32
+pub const IDX_LOG_HEADER_LEN: u64 = 36u64
+pub const IDX_LOG_TRAILER_LEN: u64 = 4u64
+pub const IDX_LOG_MIN_FRAME_LEN: u64 = 40u64
+pub const IDX_LOG_SEGMENT_CAP: u64 = 268_435_456u64 // rotate at 256 MiB
+/// Maximum delta ops packed into a single `BSIL` v1 frame (~15 MiB raw, safely below 256/512 MiB decode caps).
+pub const IDX_LOG_MAX_OPS_PER_FRAME: u64 = 262_144u64
+
+priv const IDX_LOG_COMP_RAW: u8 = 0u8
+priv const IDX_LOG_COMP_LZ4: u8 = 1u8
+priv const IDX_LOG_MAX_FRAME_PAYLOAD: u64 = 268_435_456u64
+priv const IDX_LOG_MAX_DECOMPRESSED_PAYLOAD: u64 = 536_870_912u64
+
+/// One incremental delta operation persisted in `idx_log_<seg:08>.bin`.
+@derive(Copy, Eq)
+pub struct DeltaLogOp {
+    pub family: u8
+    pub list_key: codec.Key
+    pub amount: u64
+    pub prefix8: u64
+    pub delta: i64
+}
+
+/// Canonical index delta log filename: `idx_log_<seg:08>.bin`.
+pub fn idx_log_filename(segment: u64) -> str {
+    "idx_log_${format_u64_padded(segment, 8u64)}.bin"
+}
+
+/// Parses segment ID from `idx_log_<seg>.bin`.
+pub fn parse_idx_log_filename(name: str) -> Option<u64> {
+    if !name.starts_with("idx_log_") || !name.ends_with(".bin") {
+        return .None
+    }
+    let body: str = name[8u64..(name.len() - 4u64)].clone()
+    if body.len() == 0u64 {
+        return .None
+    }
+    let seg: u64 = try {
+        std.num.parse_u64(body)?
+    } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    .Some(seg)
+}
+
+/// Encodes one `BSIL` v1 delta frame (LZ4-compressing the op payload whenever smaller).
+pub fn encode_delta_frame(
+    frame_seq: u32,
+    slot: u64,
+    total_supply: u64,
+    ops: [DeltaLogOp],
+) -> Vec<u8> {
+    let raw_payload = std.bytes.Bytes.with_capacity(4u64 + ops.len() * 52u64)
+    raw_payload.push_u32_le(ops.len().to_u32())
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let op: DeltaLogOp = ops[i]
+        raw_payload.push_byte(op.family)
+        raw_payload.push_bytes(op.list_key.bytes)
+        if op.family == INDEX_FAMILY_MINT {
+            raw_payload.push_u64_le(op.amount)
+        }
+        raw_payload.push_u64_le(op.prefix8)
+        raw_payload.push_u64_le(op.delta.cast_unsigned())
+        i += 1u64
+    }
+
+    let raw_slice: [u8] = raw_payload.view_of()
+    let use_lz4: bool = false
+    let compressed: Vec<u8> = Vec.new<u8>()
+    if raw_slice.len() >= 128u64 {
+        compressed = pack.lz4_compress_prepended(raw_slice)
+        if compressed.len() < raw_slice.len() {
+            use_lz4 = true
+        }
+    }
+    let payload: [u8] = if use_lz4 { compressed.view_of() } else { raw_slice }
+    let comp_flag: u8 = if use_lz4 { IDX_LOG_COMP_LZ4 } else { IDX_LOG_COMP_RAW }
+
+    let out = std.bytes.Bytes.with_capacity(IDX_LOG_HEADER_LEN + payload.len() + IDX_LOG_TRAILER_LEN)
+    out.push_byte(IDX_LOG_MAGIC[0])
+    out.push_byte(IDX_LOG_MAGIC[1])
+    out.push_byte(IDX_LOG_MAGIC[2])
+    out.push_byte(IDX_LOG_MAGIC[3])
+    out.push_u32_le(IDX_LOG_VERSION)
+    out.push_u32_le(frame_seq)
+    out.push_byte(comp_flag)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u64_le(slot)
+    out.push_u64_le(total_supply)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+
+    let crc: u32 = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes and CRC32C-verifies one `BSIL` v1 frame, returning `(frame_seq, slot, total_supply, ops)`.
+pub fn decode_delta_frame(raw: [u8]) -> (u32, u64, u64, Vec<DeltaLogOp>) fails { IndexError } {
+    if raw.len() < IDX_LOG_MIN_FRAME_LEN {
+        fail IndexError.Io { msg: "truncated index delta log frame" }
+    }
+    if raw[0] != IDX_LOG_MAGIC[0]
+        || raw[1] != IDX_LOG_MAGIC[1]
+        || raw[2] != IDX_LOG_MAGIC[2]
+        || raw[3] != IDX_LOG_MAGIC[3]
+    {
+        fail IndexError.Io { msg: "index delta log bad magic" }
+    }
+    let version: u32 = std.bytes.load_u32_le(raw, 4u64)
+    if version != IDX_LOG_VERSION {
+        fail IndexError.Io { msg: "index delta log unsupported version ${version}" }
+    }
+    let frame_seq: u32 = std.bytes.load_u32_le(raw, 8u64)
+    if frame_seq == 0u32 || frame_seq == 0xffff_ffffu32 {
+        fail IndexError.Io { msg: "index delta log invalid frame_seq ${frame_seq}" }
+    }
+    let comp_flag: u8 = raw[12]
+    if raw[13] != 0u8 || raw[14] != 0u8 || raw[15] != 0u8 {
+        fail IndexError.Io { msg: "index delta log non-zero reserved bytes" }
+    }
+    let slot: u64 = std.bytes.load_u64_le(raw, 16u64)
+    let total_supply: u64 = std.bytes.load_u64_le(raw, 24u64)
+    let payload_len: u64 = std.bytes.load_u32_le(raw, 32u64).to_u64()
+    if payload_len > IDX_LOG_MAX_FRAME_PAYLOAD {
+        fail IndexError.Io { msg: "index delta log payload length exceeds bound" }
+    }
+    let expected_total: u64 = IDX_LOG_HEADER_LEN + payload_len + IDX_LOG_TRAILER_LEN
+    if raw.len() != expected_total {
+        fail IndexError.Io { msg: "index delta log frame length mismatch" }
+    }
+    let payload_end: u64 = IDX_LOG_HEADER_LEN + payload_len
+    let stored_crc: u32 = std.bytes.load_u32_le(raw, payload_end)
+    let actual_crc: u32 = hash.crc32c(raw[0u64..payload_end])
+    if actual_crc != stored_crc {
+        fail IndexError.Io { msg: "index delta log frame CRC32C mismatch" }
+    }
+
+    let payload_raw: [u8] = raw[IDX_LOG_HEADER_LEN..payload_end]
+    let unpacked: Vec<u8> = if comp_flag == IDX_LOG_COMP_RAW {
+        std.slice.to_vec(payload_raw)
+    } else if comp_flag == IDX_LOG_COMP_LZ4 {
+        try {
+            pack.lz4_decompress_prepended(payload_raw, IDX_LOG_MAX_DECOMPRESSED_PAYLOAD)?
+        } catch {
+            _ => fail IndexError.Io { msg: "index delta log LZ4 decompression failed" },
+        }
+    } else {
+        fail IndexError.Io { msg: "index delta log unknown compression flag" }
+    }
+
+    let pv: [u8] = unpacked.view_of()
+    let plen: u64 = pv.len()
+    if plen < 4u64 {
+        fail IndexError.Io { msg: "truncated index delta log op_count" }
+    }
+    let op_count: u64 = std.bytes.load_u32_le(pv, 0u64).to_u64()
+    if op_count > (plen - 4u64) / 49u64 {
+        fail IndexError.Io { msg: "corrupt index delta log op_count exceeds payload" }
+    }
+    let ops: Vec<DeltaLogOp> = Vec.with_capacity(op_count)
+    let pos: u64 = 4u64
+    let i: u64 = 0u64
+    while i < op_count {
+        if pos >= plen {
+            fail IndexError.Io { msg: "truncated index delta log op family" }
+        }
+        let fam: u8 = pv[pos]
+        if fam >= INDEX_FAMILY_COUNT.to_u8() {
+            fail IndexError.Io { msg: "corrupt index delta log op family ${fam}" }
+        }
+        let need: u64 = if fam == INDEX_FAMILY_MINT { 57u64 } else { 49u64 }
+        if plen - pos < need {
+            fail IndexError.Io { msg: "truncated index delta log op body" }
+        }
+        let lk: codec.Key = read_key32_at(pv, pos + 1u64)
+        let amount: u64 = 0u64
+        let p8: u64 = 0u64
+        let delta: i64 = 0i64
+        if fam == INDEX_FAMILY_MINT {
+            amount = std.bytes.load_u64_le(pv, pos + 33u64)
+            p8 = std.bytes.load_u64_le(pv, pos + 41u64)
+            delta = std.bytes.load_i64_le(pv, pos + 49u64)
+        } else {
+            p8 = std.bytes.load_u64_le(pv, pos + 33u64)
+            delta = std.bytes.load_i64_le(pv, pos + 41u64)
+        }
+        ops.push(DeltaLogOp {
+            family: fam,
+            list_key: lk,
+            amount,
+            prefix8: p8,
+            delta,
+        })
+        pos += need
+        i += 1u64
+    }
+    if pos != plen {
+        fail IndexError.Io { msg: "trailing garbage bytes in index delta log payload" }
+    }
+
+    (frame_seq, slot, total_supply, move ops)
+}
+
+/// Computes streaming CRC32C + BLAKE3 checksum for a sealed `idx_log_<seg:08>.bin` segment.
+pub fn checksum_idx_log_segment(
+    dir: str,
+    segment: u64,
+    expected_len: u64,
+) -> safe.FileChecksumEntry needs { std.sys.Fs } fails { IndexError } {
+    let name: str = idx_log_filename(segment)
+    let path: str = std.path.join(dir, name)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_index_err("open idx_log for checksum", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail io_to_index_err("stat idx_log for checksum", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len != expected_len {
+        fail IndexError.Io { msg: "sealed idx_log length mismatch (${name})" }
+    }
+    compute_fd_checksum(fd, name, expected_len)?
+}
+
+/// Truncates any uncommitted tail past `expected_len` on an active index delta log before appending.
+pub fn truncate_stale_idx_log_tail_if_needed(
+    log_path: str,
+    expected_len: u64,
+) needs { std.sys.Fs } fails { IndexError } {
+    let exists: bool = try {
+        std.sys.Fs.exists(log_path)?
+    } catch {
+        e => fail io_to_index_err("idx_log exists", e),
+    }
+    if !exists {
+        return
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(log_path)?
+    } catch {
+        e => fail io_to_index_err("idx_log stat", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail IndexError.Io { msg: "idx_log is not a regular file (${log_path})" }
+    }
+    if st.len < expected_len {
+        fail IndexError.Io { msg: "idx_log shorter than committed offset (${log_path})" }
+    }
+    if st.len > expected_len {
+        try {
+            safe.truncate_log_tail(log_path, expected_len)?
+        } catch {
+            e => fail safe_err_to_index_err("idx_log truncate stale tail", e),
+        }
+    }
+}
+
+/// Removes orphan `idx_log_<seg>.bin` files with `seg >= min_orphan_seg` left by interrupted rotations.
+pub fn cleanup_orphan_idx_logs(dir: str, min_orphan_seg: u64) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        _ => return,
+    }
+    let removed: bool = false
+    for ent in entries {
+        if parse_idx_log_filename(ent.name) is .Some(seg) {
+            if seg >= min_orphan_seg {
+                let p: str = std.path.join(dir, ent.name)
+                let ok: bool = try {
+                    std.sys.Fs.remove(p)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if ok {
+                    removed = true
+                }
+            }
+        }
+    }
+    if removed {
+        let _ = try { safe.sync_dir(dir)? } catch { _ => {} }
+    }
+}
+
+/// Replays `[0 .. valid_len]` of `idx_log_<segment:08>.bin`, skipping any op already folded into
+/// its target `(family, shard)`'s `BSIX` v2 compaction watermark (`frame_seq <= shard_compacted_seq`).
+/// Returns `(max_frame_seq, max_slot, last_total_supply)`.
+pub fn replay_idx_log_segment(
+    dir: str,
+    segment: u64,
+    valid_len: u64,
+    shard_compacted_seq: [Vec<u32>],
+    mut delta_owner: Map<codec.Key, Map<u64, i64>>,
+    mut delta_delegate: Map<codec.Key, Map<u64, i64>>,
+    mut delta_program: Map<codec.Key, Map<u64, i64>>,
+    mut delta_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    mut delta_fields: Map<codec.Key, Map<u64, i64>>,
+) -> (u32, u64, u64) needs { std.sys.Fs } fails { IndexError } {
+    if valid_len == 0u64 {
+        return (0u32, 0u64, 0u64)
+    }
+    let path: str = std.path.join(dir, idx_log_filename(segment))
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_index_err("open idx_log for replay", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail io_to_index_err("stat idx_log for replay", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len < valid_len {
+        fail IndexError.Io { msg: "idx_log shorter than descriptor valid_len (${path})" }
+    }
+
+    let max_seq: u32 = 0u32
+    let last_slot: u64 = 0u64
+    let last_supply: u64 = 0u64
+    let pos: u64 = 0u64
+
+    while pos < valid_len {
+        if valid_len - pos < IDX_LOG_MIN_FRAME_LEN {
+            fail IndexError.Io { msg: "truncated idx_log frame header during replay" }
+        }
+        let hdr: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, pos, IDX_LOG_HEADER_LEN)?
+        } catch {
+            e => fail io_to_index_err("read idx_log frame header", e),
+        }
+        let hb: [u8] = hdr.view_of()
+        if hb[0] != IDX_LOG_MAGIC[0]
+            || hb[1] != IDX_LOG_MAGIC[1]
+            || hb[2] != IDX_LOG_MAGIC[2]
+            || hb[3] != IDX_LOG_MAGIC[3]
+        {
+            fail IndexError.Io { msg: "idx_log bad magic during replay" }
+        }
+        let payload_len: u64 = std.bytes.load_u32_le(hb, 32u64).to_u64()
+        if payload_len > IDX_LOG_MAX_FRAME_PAYLOAD {
+            fail IndexError.Io { msg: "idx_log payload exceeds bound during replay" }
+        }
+        let frame_len: u64 = IDX_LOG_HEADER_LEN + payload_len + IDX_LOG_TRAILER_LEN
+        if frame_len > valid_len - pos {
+            fail IndexError.Io { msg: "truncated idx_log frame payload during replay" }
+        }
+        let raw_frame: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, pos, frame_len)?
+        } catch {
+            e => fail io_to_index_err("read idx_log frame", e),
+        }
+        let (fseq, fslot, fsupply, ops) = decode_delta_frame(raw_frame.view_of())?
+        if fseq > max_seq {
+            max_seq = fseq
+        }
+        if fslot > last_slot {
+            last_slot = fslot
+        }
+        last_supply = fsupply
+
+        for op in ops {
+            let fi: u64 = op.family.to_u64()
+            let sh: u64 = index_shard_of_key(op.list_key)
+            let watermark: u32 = shard_compacted_seq[fi][sh]
+            if fseq > watermark {
+                if op.family == INDEX_FAMILY_OWNER {
+                    add_prefix_delta(mut delta_owner, op.list_key, op.prefix8, op.delta)
+                } else if op.family == INDEX_FAMILY_DELEGATE {
+                    add_prefix_delta(mut delta_delegate, op.list_key, op.prefix8, op.delta)
+                } else if op.family == INDEX_FAMILY_PROGRAM {
+                    add_prefix_delta(mut delta_program, op.list_key, op.prefix8, op.delta)
+                } else if op.family == INDEX_FAMILY_MINT {
+                    add_mint_delta(mut delta_mint, op.list_key, op.amount, op.prefix8, op.delta)
+                } else if op.family == INDEX_FAMILY_FIELDS {
+                    add_prefix_delta(mut delta_fields, op.list_key, op.prefix8, op.delta)
+                }
+            }
+        }
+        pos += frame_len
+    }
+
+    (max_seq, last_slot, last_supply)
+}

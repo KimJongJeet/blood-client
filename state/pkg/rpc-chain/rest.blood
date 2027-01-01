@@ -1,0 +1,714 @@
+/// REST endpoint JSON & status-code helper formatters matching `state/src/http.rs` and `state/src/rpc.rs`:
+/// - `/state/block/:slot`
+/// - `/state/tx/:sig`
+/// - `/state/signatures/:address`
+/// - `/state/statuses`
+/// - `/state/address/:address`
+/// - `/state/v1/{fees,live,slot}`
+/// - `/v1/{fees,live,slot,blockhash,overview,tx/:sig,block/:slot}`
+namespace rpc_chain
+
+priv const REST_DEFAULT_SIGS_LIMIT: u64 = 50
+priv const REST_MAX_SIGS_LIMIT: u64 = 1_000
+priv const REST_MAX_STATUSES_BATCH: u64 = 256
+
+/// REST response payload returned by `/state/*` and `/v1/*` formatters.
+pub struct RestResponse {
+    pub status: u16
+    pub body: codec.JsonValue
+    pub is_lasting: bool
+}
+
+priv fn rest_error(status: u16, message: str) -> RestResponse {
+    RestResponse {
+        status,
+        body: .Object([("error", .Str(message.clone()))]),
+        is_lasting: false,
+    }
+}
+
+priv fn rest_not_found(message: str) -> RestResponse {
+    RestResponse {
+        status: 404u16,
+        body: .Object([
+            ("found", .Bool(false)),
+            ("error", .Str(message.clone())),
+        ]),
+        is_lasting: false,
+    }
+}
+
+priv fn tx_exec_status_str(exec_verified: bool, err: Option<str>) -> str {
+    if !exec_verified {
+        "unknown"
+    } else if err is .None {
+        "ok"
+    } else {
+        "failed"
+    }
+}
+
+priv fn parse_u64_strict(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    try { .Some(std.num.parse_u64(trimmed)?) } catch { _ => .None }
+}
+
+// ============================================================================
+// `/state/block/:slot`
+// ============================================================================
+
+/// Formats `GET /state/block/:slot` matching `state/src/http.rs::handle_get_block`.
+/// NEVER emits `err: null` for unverified transactions.
+pub fn format_rest_state_block(
+    slot_str: str,
+    mut hist: history.HistoryStore,
+) -> RestResponse needs { std.sys.Fs } {
+    let .Some(slot) = parse_u64_strict(slot_str) else {
+        return rest_error(400u16, "invalid slot number")
+    }
+    let blk_res = try hist.get_block(slot)
+    let blk = match blk_res {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => return rest_error(404u16, "block not found"),
+        .Err(e) => return rest_error(500u16, "db error: ${e}"),
+    }
+
+    let sigs_arr: Vec<codec.JsonValue> = Vec.with_capacity(blk.txs.len())
+    let txs_arr: Vec<codec.JsonValue> = Vec.with_capacity(blk.txs.len())
+
+    for tx in blk.txs {
+        let sig_b58 = codec.sig_to_base58(tx.signature)
+        sigs_arr.push(.Str(sig_b58.clone()))
+
+        let res_state = hist.get_tx_result(slot, blk.blockhash, tx.rank)
+        let (exec_verified, err_opt): (bool, Option<str>) = match res_state {
+            .Unknown => (false, .None),
+            .Ok => (true, .None),
+            .Err { err_json } => (true, .Some(err_json)),
+        }
+        let status_s = tx_exec_status_str(
+            exec_verified,
+            match err_opt { .Some(s) => .Some(s.clone()), .None => .None },
+        )
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("signature", .Str(sig_b58)),
+            ("execVerified", .Bool(exec_verified)),
+            ("status", .Str(status_s)),
+        ]
+        if exec_verified {
+            fields.push(("err", err_option_to_json(err_opt)))
+        }
+        txs_arr.push(.Object(move fields))
+    }
+
+    RestResponse {
+        status: 200u16,
+        body: .Object([
+            ("found", .Bool(true)),
+            ("slot", .Uint(blk.slot)),
+            ("blockhash", .Str(codec.key_to_base58(blk.blockhash))),
+            ("parentSlot", .Uint(blk.parent_slot)),
+            ("blockTime", .Int(blk.block_time ?? 0i64)),
+            ("txCount", .Uint(blk.total_tx_count.to_u64())),
+            ("signatures", .Array(move sigs_arr)),
+            ("transactions", .Array(move txs_arr)),
+        ]),
+        is_lasting: false,
+    }
+}
+
+// ============================================================================
+// `/state/tx/:sig`
+// ============================================================================
+
+/// Formats `GET /state/tx/:sig` matching `state/src/http.rs::handle_get_tx`.
+/// NEVER emits `err: null` for unverified transactions.
+pub fn format_rest_state_tx(
+    sig_str: str,
+    mut hist: history.HistoryStore,
+) -> RestResponse needs { std.sys.Fs } {
+    let .Some(sig) = opt_sig_from_str(sig_str.trim()) else {
+        return rest_error(400u16, "invalid transaction signature")
+    }
+    let tx_res = try hist.get_tx_by_sig(sig, true)
+    let (tx_slot, tx_rec) = match tx_res {
+        .Ok(.Some(pair)) => pair,
+        .Ok(.None) => return rest_error(404u16, "transaction not found"),
+        .Err(e) => return rest_error(500u16, "db error: ${e}"),
+    }
+    let blk_res = try hist.get_block(tx_slot)
+    let blk = match blk_res {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => return rest_error(404u16, "transaction not found"),
+        .Err(e) => return rest_error(500u16, "db error: ${e}"),
+    }
+
+    let res_state = hist.get_tx_result(tx_slot, blk.blockhash, tx_rec.rank)
+    let (exec_verified, err_opt): (bool, Option<str>) = match res_state {
+        .Unknown => (false, .None),
+        .Ok => (true, .None),
+        .Err { err_json } => (true, .Some(err_json)),
+    }
+    let status_s = tx_exec_status_str(
+        exec_verified,
+        match err_opt { .Some(s) => .Some(s.clone()), .None => .None },
+    )
+
+    let unpaid = if exec_verified {
+        match err_opt {
+            .Some(s) => is_unpaid_tx_err(s),
+            .None => false,
+        }
+    } else {
+        false
+    }
+    let eff_fee_opt: Option<u64> = if exec_verified && !unpaid {
+        let eff_res = try hist.get_effects(tx_slot, tx_rec.rank)
+        match eff_res {
+            .Ok(.Some(eff)) => {
+                if eff.verified {
+                    let same_err = match (err_opt, eff.err_json) {
+                        (.None, .None) => true,
+                        (.Some(a), .Some(b)) => a.trim() == b.trim(),
+                        _ => false,
+                    }
+                    if same_err { .Some(eff.fee) } else { .None }
+                } else {
+                    .None
+                }
+            },
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+
+    let fee: u64 = if unpaid { 0u64 } else { eff_fee_opt ?? codec.SIGNATURE_FEE_LAMPORTS }
+    let signers_arr: Vec<codec.JsonValue> = []
+    let programs_arr: Vec<codec.JsonValue> = []
+    if (try codec.parse_transaction(tx_rec.raw_tx.view_of())) is .Ok(parsed) {
+        if !unpaid && (eff_fee_opt is .None) {
+            let (tot, _) = codec.tx_compute_budget_fee(parsed)
+            fee = tot
+        }
+        for sk in codec.tx_signers(parsed) {
+            signers_arr.push(.Str(codec.key_to_base58(sk)))
+        }
+        for pk in codec.tx_invoked_programs(parsed) {
+            programs_arr.push(.Str(codec.key_to_base58(pk)))
+        }
+    }
+
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("found", .Bool(true)),
+        ("slot", .Uint(tx_slot)),
+        ("blockTime", .Int(blk.block_time ?? 0i64)),
+        ("fee", .Uint(fee)),
+        ("execVerified", .Bool(exec_verified)),
+        ("status", .Str(status_s)),
+    ]
+    if exec_verified {
+        fields.push(("err", err_option_to_json(err_opt)))
+    }
+    fields.push(("rawBase64", .Str(codec.base64_encode(tx_rec.raw_tx.view_of()))))
+    fields.push(("signers", .Array(move signers_arr)))
+    fields.push(("programs", .Array(move programs_arr)))
+
+    RestResponse {
+        status: 200u16,
+        body: .Object(move fields),
+        is_lasting: false,
+    }
+}
+
+// ============================================================================
+// `/state/signatures/:address` & `/state/address/:address`
+// ============================================================================
+
+priv fn build_state_signature_items(
+    addr: codec.Key,
+    before: Option<codec.Signature>,
+    until: Option<codec.Signature>,
+    limit: u64,
+    mut hist: history.HistoryStore,
+) -> Vec<codec.JsonValue> needs { std.sys.Fs } fails { history.HistoryError } {
+    let page = hist.signatures_for_address_include_unverified(addr, before, until, limit)?
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(page.entries.len())
+    for e in page.entries {
+        let status_s = tx_exec_status_str(
+            e.confirmed,
+            match e.err_json { .Some(s) => .Some(s.clone()), .None => .None },
+        )
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("signature", .Str(codec.sig_to_base58(e.signature))),
+            ("slot", .Uint(e.slot)),
+            ("execVerified", .Bool(e.confirmed)),
+            ("status", .Str(status_s)),
+        ]
+        if e.confirmed {
+            fields.push(("err", err_option_to_json(e.err_json)))
+        }
+        fields.push(("memo", json_opt_str(e.memo)))
+        fields.push(("blockTime", .Int(e.block_time ?? 0i64)))
+        fields.push(("confirmationStatus", .Str("confirmed")))
+        out.push(.Object(move fields))
+    }
+    out
+}
+
+/// Formats `GET /state/signatures/:address` matching `state/src/http.rs::handle_get_signatures`.
+pub fn format_rest_state_signatures(
+    addr_str: str,
+    before_opt: Option<str>,
+    until_opt: Option<str>,
+    limit_opt: Option<u64>,
+    exact: tap.ExactState,
+    mut hist: history.HistoryStore,
+) -> RestResponse needs { std.sys.Fs } {
+    let .Some(addr) = opt_pubkey_from_str(addr_str.trim()) else {
+        return rest_error(400u16, "invalid Solana address")
+    }
+    let before: Option<codec.Signature> = match before_opt {
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() {
+                .None
+            } else {
+                let .Some(sig) = opt_sig_from_str(trimmed) else {
+                    return rest_error(400u16, "invalid before signature")
+                }
+                .Some(sig)
+            }
+        },
+        .None => .None,
+    }
+    let until: Option<codec.Signature> = match until_opt {
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() {
+                .None
+            } else {
+                let .Some(sig) = opt_sig_from_str(trimmed) else {
+                    return rest_error(400u16, "invalid until signature")
+                }
+                .Some(sig)
+            }
+        },
+        .None => .None,
+    }
+    let limit = std.num.min(limit_opt ?? REST_DEFAULT_SIGS_LIMIT, REST_MAX_SIGS_LIMIT)
+
+    let sigs_res = try build_state_signature_items(addr, before, until, limit, mut hist)
+    let sigs = match sigs_res {
+        .Ok(v) => v,
+        .Err(history.HistoryError.InvalidCursor { msg }) => return rest_error(400u16, msg),
+        .Err(e) => return rest_error(500u16, "db error: ${e}"),
+    }
+
+    let head = std.num.max(hist.tip_slot(), exact.exact_slot)
+    let indexed_since: codec.JsonValue = if exact.exact_slot > 0 { .Uint(exact.exact_slot) } else { .Null }
+
+    RestResponse {
+        status: 200u16,
+        body: .Object([
+            ("slot", .Uint(head)),
+            ("complete", .Bool(false)),
+            ("indexedSince", move indexed_since),
+            ("signatures", .Array(move sigs)),
+        ]),
+        is_lasting: false,
+    }
+}
+
+/// Formats `GET /state/address/:address` matching `state/src/http.rs::handle_get_address`.
+pub fn format_rest_state_address(
+    addr_str: str,
+    before_opt: Option<str>,
+    until_opt: Option<str>,
+    limit_opt: Option<u64>,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+    mut hist: history.HistoryStore,
+) -> RestResponse needs { std.sys.Fs } {
+    let trimmed_addr = addr_str.trim()
+    let .Some(addr) = opt_pubkey_from_str(trimmed_addr) else {
+        return rest_error(400u16, "invalid Solana address")
+    }
+    let before: Option<codec.Signature> = match before_opt {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() {
+                .None
+            } else {
+                let .Some(sig) = opt_sig_from_str(t) else {
+                    return rest_error(400u16, "invalid before signature")
+                }
+                .Some(sig)
+            }
+        },
+        .None => .None,
+    }
+    let until: Option<codec.Signature> = match until_opt {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() {
+                .None
+            } else {
+                let .Some(sig) = opt_sig_from_str(t) else {
+                    return rest_error(400u16, "invalid until signature")
+                }
+                .Some(sig)
+            }
+        },
+        .None => .None,
+    }
+    let limit = std.num.min(limit_opt ?? REST_DEFAULT_SIGS_LIMIT, REST_MAX_SIGS_LIMIT)
+
+    let sigs_res = try build_state_signature_items(addr, before, until, limit, mut hist)
+    let sigs = match sigs_res {
+        .Ok(v) => v,
+        .Err(history.HistoryError.InvalidCursor { msg }) => return rest_error(400u16, msg),
+        .Err(e) => return rest_error(500u16, "db error: ${e}"),
+    }
+
+    let head = std.num.max(hist.tip_slot(), exact.exact_slot)
+    let indexed_since: codec.JsonValue = if exact.exact_slot > 0 { .Uint(exact.exact_slot) } else { .Null }
+
+    // Build account lookup summary without guessing unknown or stale state.
+    let tip = std.num.max(hist.tip_slot(), exact.tip_slot)
+    let fresh_exact = exact.exact_slot > 0 && tip.saturating_sub(exact.exact_slot) <= tap.MAX_EXACT_LAG_SLOTS
+    let acct_slot_res = try exact.account_read_slot([addr], .None, .None)
+    let (known, acct_slot, sure) = if fresh_exact {
+        match acct_slot_res {
+            .Ok(s) => (true, s, !exact.is_touched(addr) && exact.contiguous_slot >= tip),
+            .Err(_) => (false, exact.exact_slot, false),
+        }
+    } else {
+        (false, exact.exact_slot, false)
+    }
+    let acc_opt: Option<codec.StoredAccount> = if known {
+        try { store.get(addr)? } catch { _ => .None }
+    } else {
+        .None
+    }
+    let acct_json: codec.JsonValue = match acc_opt {
+        .Some(acc) => {
+            if acc.lamports > 0 {
+                .Object([
+                    ("slot", .Uint(acct_slot)),
+                    ("known", .Bool(known)),
+                    ("sure", .Bool(sure)),
+                    ("found", .Bool(true)),
+                    ("lamports", .Uint(acc.lamports)),
+                    ("owner", .Str(codec.key_to_base58(acc.owner))),
+                    ("executable", .Bool(acc.executable)),
+                    ("rentEpoch", .Uint(codec.normalize_rent_epoch(acc.rent_epoch))),
+                    ("dataLen", .Uint(acc.data.len())),
+                    ("dataBase64", .Str(codec.base64_encode(acc.data.view_of()))),
+                ])
+            } else {
+                .Object([
+                    ("slot", .Uint(acct_slot)),
+                    ("known", .Bool(known)),
+                    ("sure", .Bool(sure)),
+                    ("found", .Bool(false)),
+                ])
+            }
+        },
+        .None => .Object([
+            ("slot", .Uint(acct_slot)),
+            ("known", .Bool(known)),
+            ("sure", .Bool(sure)),
+            ("found", .Bool(false)),
+        ]),
+    }
+
+    RestResponse {
+        status: 200u16,
+        body: .Object([
+            ("slot", .Uint(head)),
+            ("address", .Str(trimmed_addr.clone())),
+            ("account", move acct_json),
+            ("complete", .Bool(false)),
+            ("indexedSince", move indexed_since),
+            ("signatures", .Array(move sigs)),
+        ]),
+        is_lasting: false,
+    }
+}
+
+// ============================================================================
+// `POST /state/statuses`
+// ============================================================================
+
+/// Formats `POST /state/statuses` matching `state/src/http.rs::handle_post_statuses`.
+pub fn format_rest_state_statuses(
+    tokens: [str],
+    exact: tap.ExactState,
+    mut hist: history.HistoryStore,
+) -> RestResponse needs { std.sys.Fs } {
+    if tokens.len() > REST_MAX_STATUSES_BATCH {
+        return rest_error(400u16, "too many signatures (max ${REST_MAX_STATUSES_BATCH})")
+    }
+
+    let max_slot = std.num.max(hist.tip_slot(), exact.exact_slot)
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(tokens.len())
+
+    for tok in tokens {
+        let trimmed = tok.trim()
+        let found = false
+        let tx_slot: u64 = 0
+        let exec_verified = false
+        let status_s: str = "not_found"
+        let err_opt: Option<str> = .None
+
+        if opt_sig_from_str(trimmed) is .Some(sig) {
+            if (try hist.get_tx_by_sig(sig, true)) is .Ok(.Some((s, tx_rec))) {
+                if hist.blockhash_at(s) is .Some(bh) {
+                    found = true
+                    tx_slot = s
+                    if s > max_slot {
+                        max_slot = s
+                    }
+                    match hist.get_tx_result(s, bh, tx_rec.rank) {
+                        .Unknown => {
+                            exec_verified = false
+                            status_s = "unknown"
+                        },
+                        .Ok => {
+                            exec_verified = true
+                            status_s = "ok"
+                        },
+                        .Err { err_json } => {
+                            exec_verified = true
+                            status_s = "failed"
+                            err_opt = .Some(err_json)
+                        },
+                    }
+                }
+            }
+        }
+
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("signature", .Str(trimmed.clone())),
+            ("found", .Bool(found)),
+            ("slot", .Uint(tx_slot)),
+            ("execVerified", .Bool(exec_verified)),
+            ("status", .Str(status_s)),
+        ]
+        if exec_verified {
+            fields.push(("err", err_option_to_json(err_opt)))
+        }
+        fields.push(("confirmationStatus", .Str("confirmed")))
+        out.push(.Object(move fields))
+    }
+
+    RestResponse {
+        status: 200u16,
+        body: .Object([
+            ("slot", .Uint(max_slot)),
+            ("statuses", .Array(move out)),
+        ]),
+        is_lasting: false,
+    }
+}
+
+// ============================================================================
+// `/v1/*` and `/state/v1/*` Formatters (`slot`, `fees`, `live`, `blockhash`, `overview`, `tx/:sig`, `block/:slot`)
+// ============================================================================
+
+/// Formats `GET /v1/slot` and `GET /state/v1/slot`.
+pub fn format_rest_v1_slot(
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> RestResponse {
+    let slot = resolve_tip_slot(hist, exact, bank_state)
+    if slot == 0 {
+        return rest_error(503u16, "Live slot unavailable")
+    }
+    RestResponse {
+        status: 200u16,
+        body: .Object([
+            ("slot", .Uint(slot)),
+            ("source", .Str("blood-state")),
+        ]),
+        is_lasting: false,
+    }
+}
+
+/// Formats `GET /v1/fees` and `GET /state/v1/fees`.
+pub fn format_rest_v1_fees(
+    account_opt: Option<str>,
+    mut hist: history.HistoryStore,
+    ctx: ChainContext,
+) -> RestResponse needs { std.sys.Fs } {
+    let params: codec.JsonValue = match account_opt {
+        .Some(a) => {
+            let trimmed = a.trim()
+            if trimmed.is_empty() { .Array([]) } else { .Array([.Str(trimmed.clone())]) }
+        },
+        .None => .Array([]),
+    }
+    let res = try rpc_blood_get_priority_fees(params, mut hist, ctx)
+    match res {
+        .Ok(val) => RestResponse { status: 200u16, body: move val, is_lasting: false },
+        .Err(e) => {
+            let st: u16 = if e.code == ERR_INVALID_PARAMS { 400u16 } else { 503u16 }
+            rest_error(st, e.message)
+        },
+    }
+}
+
+/// Formats `GET /v1/live` and `GET /state/v1/live`.
+pub fn format_rest_v1_live(
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+    ctx: ChainContext,
+) -> RestResponse needs { std.sys.Fs } {
+    let res = try rpc_blood_get_live(mut hist, exact, bank_state, sched, ctx)
+    match res {
+        .Ok(val) => RestResponse { status: 200u16, body: move val, is_lasting: false },
+        .Err(e) => rest_error(503u16, e.message),
+    }
+}
+
+/// Formats `GET /v1/blockhash`.
+pub fn format_rest_v1_blockhash(
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> RestResponse needs { std.sys.Fs } {
+    let res = try rpc_get_latest_blockhash(.Array([]), mut hist, exact, bank_state, ctx)
+    match res {
+        .Ok(val) => RestResponse { status: 200u16, body: move val, is_lasting: false },
+        .Err(e) => rest_error(503u16, e.message),
+    }
+}
+
+/// Formats `GET /v1/overview`.
+pub fn format_rest_v1_overview(
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+    ctx: ChainContext,
+) -> RestResponse needs { std.sys.Fs } {
+    let res = try rpc_blood_get_explorer_overview(mut hist, exact, bank_state, sched, ctx)
+    match res {
+        .Ok(val) => RestResponse { status: 200u16, body: move val, is_lasting: false },
+        .Err(e) => rest_error(503u16, e.message),
+    }
+}
+
+/// Formats `GET /v1/tx/:sig` (sets `is_lasting = true` iff finalized and permanently complete).
+pub fn format_rest_v1_tx(
+    sig_str: str,
+    encoding_opt: Option<str>,
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> RestResponse needs { std.sys.Fs } {
+    let trimmed = sig_str.trim()
+    if opt_sig_from_str(trimmed) is .None {
+        return rest_error(400u16, "Invalid transaction signature")
+    }
+    let enc: str = match encoding_opt {
+        .Some(e) => {
+            let te = e.trim()
+            if te.is_empty() { "json" } else { te.clone() }
+        },
+        .None => "json",
+    }
+    let params: codec.JsonValue = .Array([
+        .Str(trimmed.clone()),
+        .Object([
+            ("encoding", .Str(enc)),
+            ("maxSupportedTransactionVersion", .Uint(255)),
+        ]),
+    ])
+    let res = try rpc_get_transaction(params, store, mut hist, exact, bank_state, ctx)
+    match res {
+        .Ok(outcome) => {
+            if outcome.result is .Null {
+                return rest_not_found("transaction not found")
+            }
+            let finalized = chain_slot_for(.Finalized, hist, exact, bank_state, ctx)
+            let tx_slot = match json_get_cloned(outcome.result, "slot") {
+                .Some(sv) => sv.as_u64() ?? 0u64,
+                .None => 0u64,
+            }
+            let lasting = tx_slot > 0 && is_lasting_response(outcome.result, tx_slot, finalized)
+            RestResponse {
+                status: 200u16,
+                body: move outcome.result,
+                is_lasting: lasting,
+            }
+        },
+        .Err(e) => {
+            let st: u16 = if e.code == ERR_INVALID_PARAMS { 400u16 } else { 500u16 }
+            rest_error(st, e.message)
+        },
+    }
+}
+
+/// Formats `GET /v1/block/:slot` (sets `is_lasting = true` iff finalized and permanently complete).
+pub fn format_rest_v1_block(
+    slot_str: str,
+    tx_details_opt: Option<str>,
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> RestResponse needs { std.sys.Fs } {
+    let .Some(slot) = parse_u64_strict(slot_str) else {
+        return rest_error(400u16, "Invalid slot number")
+    }
+    let details: str = match tx_details_opt {
+        .Some(d) => {
+            let td = d.trim()
+            if td.is_empty() { "full" } else { td.clone() }
+        },
+        .None => "full",
+    }
+    let params: codec.JsonValue = .Array([
+        .Uint(slot),
+        .Object([
+            ("transactionDetails", .Str(details)),
+            ("maxSupportedTransactionVersion", .Uint(255)),
+        ]),
+    ])
+    let res = try rpc_get_block(params, store, mut hist, exact, bank_state, ctx)
+    match res {
+        .Ok(outcome) => {
+            if outcome.result is .Null {
+                return rest_not_found("block not found")
+            }
+            let finalized = chain_slot_for(.Finalized, hist, exact, bank_state, ctx)
+            let lasting = is_lasting_response(outcome.result, slot, finalized)
+            RestResponse {
+                status: 200u16,
+                body: move outcome.result,
+                is_lasting: lasting,
+            }
+        },
+        .Err(e) => {
+            if e.code == ERR_INVALID_PARAMS {
+                return rest_error(400u16, e.message)
+            }
+            if e.code == ERR_BLOCK_CLEANED_UP || e.code == ERR_BLOCK_NOT_AVAILABLE || e.code == ERR_SLOT_SKIPPED {
+                return rest_not_found(e.message)
+            }
+            rest_error(500u16, e.message)
+        },
+    }
+}

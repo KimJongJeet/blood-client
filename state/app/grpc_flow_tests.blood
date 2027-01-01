@@ -1,0 +1,137 @@
+namespace state_app
+
+/// The frames of `wire` as (kind, flags, stream, length), and the bytes of all data frames.
+priv fn flow_frames(wire: [u8]) -> (Vec<(u8, u8, u32, u64)>, Vec<u8>) {
+    let out: Vec<(u8, u8, u32, u64)> = []
+    let data = std.bytes.Bytes.new()
+    let at: u64 = 0u64
+    while at + 9u64 <= wire.len() {
+        let n = (std.bytes.load_u32_be(wire, at) >> 8u32).to_u64()
+        let kind = wire[at + 3u64]
+        out.push((kind, wire[at + 4u64], std.bytes.load_u32_be(wire, at + 5u64), n))
+        if kind == http.H2_FRAME_DATA { data.push_bytes(wire[(at + 9u64)..(at + 9u64 + n)]) }
+        at += 9u64 + n
+    }
+    (move out, data.into_vec())
+}
+
+priv fn flow_window(more: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(more)
+    b.into_vec()
+}
+
+priv fn flow_first_window(size: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(http.H2_SETTINGS_INITIAL_WINDOW_SIZE)
+    b.push_u32_be(size)
+    b.into_vec()
+}
+
+test "grpc flow: a client with the usual window never gets more than it has room for" {
+    let s = H2Sender.new()
+    s.open(1u32)
+    let message = Vec.filled(100_000u64, 7u8)
+    let outbox = std.bytes.Bytes.new()
+    s.send(1u32, message.view_of(), mut outbox)
+    let (frames, data) = flow_frames(outbox.view_of())
+    assert data.len() == 65_535u64
+    for f in frames {
+        assert f.0 == http.H2_FRAME_DATA && f.1 == 0u8 && f.2 == 1u32
+        assert f.3 <= 16_384u64
+    }
+    assert s.waiting(1u32) == 100_005u64 - 65_535u64
+
+    // Room on the connection alone is not enough, and neither is room on the stream alone.
+    let second = std.bytes.Bytes.new()
+    assert s.widen(0u32, flow_window(1_000_000u32).view_of())
+    s.send_on(mut second)
+    assert second.is_empty()
+    assert s.widen(1u32, flow_window(10u32).view_of())
+    s.send_on(mut second)
+    let (_, ten) = flow_frames(second.view_of())
+    assert ten.len() == 10u64
+    assert s.widen(1u32, flow_window(1_000_000u32).view_of())
+    s.send_on(mut second)
+    let (_, rest) = flow_frames(second.view_of())
+    assert rest.len() == 100_005u64 - 65_535u64
+    assert s.waiting(1u32) == 0u64
+
+    // Everything came, in order: the five bytes before the message, then the message.
+    let whole = std.bytes.Bytes.new()
+    whole.push_bytes(data.view_of())
+    whole.push_bytes(rest.view_of())
+    assert whole.view_of().to_vec() == http.grpc_frame_encode(message.view_of())
+}
+
+test "grpc flow: the end of a stream waits for its data, and another stream goes on" {
+    let s = H2Sender.new()
+    assert s.take_settings(flow_first_window(20u32).view_of())
+    s.open(1u32)
+    s.open(3u32)
+    let outbox = std.bytes.Bytes.new()
+    let end = mt_encode_grpc_trailers_only(1u32, 8u32, "too slow")
+    s.send(1u32, Vec.filled(30u64, 1u8).view_of(), mut outbox)
+    s.finish(1u32, end.view_of(), mut outbox)
+    // After the end nothing more is taken.
+    s.send(1u32, Vec.filled(30u64, 1u8).view_of(), mut outbox)
+    s.send(3u32, Vec.filled(5u64, 3u8).view_of(), mut outbox)
+    let (frames, _) = flow_frames(outbox.view_of())
+    assert frames.len() == 2u64
+    assert frames[0].2 == 1u32 && frames[0].3 == 20u64
+    assert frames[1].2 == 3u32 && frames[1].3 == 10u64
+    assert s.open_streams() == 2u64
+
+    // A wider first window counts for the open streams too.
+    let later = std.bytes.Bytes.new()
+    assert s.take_settings(flow_first_window(65_535u32).view_of())
+    s.send_on(mut later)
+    let (more, _) = flow_frames(later.view_of())
+    assert more.len() == 2u64
+    assert more[0].0 == http.H2_FRAME_DATA && more[0].3 == 15u64
+    assert more[1].0 == http.H2_FRAME_HEADERS && (more[1].1 & http.H2_FLAG_END_STREAM) != 0u8
+    assert s.open_streams() == 1u64
+}
+
+test "grpc flow: a smaller first window can make a window negative, and nothing leaves until it is not" {
+    let s = H2Sender.new()
+    s.open(1u32)
+    let outbox = std.bytes.Bytes.new()
+    s.send(1u32, Vec.filled(995u64, 1u8).view_of(), mut outbox)
+    assert s.take_settings(flow_first_window(500u32).view_of())
+    let later = std.bytes.Bytes.new()
+    s.send(1u32, Vec.filled(1u64, 2u8).view_of(), mut later)
+    assert later.is_empty() && s.waiting(1u32) == 6u64
+    assert s.widen(1u32, flow_window(500u32).view_of())
+    s.send_on(mut later)
+    assert later.is_empty()
+    assert s.widen(1u32, flow_window(6u32).view_of())
+    s.send_on(mut later)
+    assert s.waiting(1u32) == 0u64
+}
+
+test "grpc flow: an answer that is written already counts too, and a window that is too wide is refused" {
+    let s = H2Sender.new()
+    let answer = mt_encode_grpc_frames(5u32, Vec.filled(40_000u64, 9u8).view_of(), true, 0u32, "")
+    let outbox = std.bytes.Bytes.new()
+    s.send_answer(5u32, answer.view_of(), mut outbox)
+    let (frames, data) = flow_frames(outbox.view_of())
+    assert data.len() == 40_005u64
+    assert frames[0].0 == http.H2_FRAME_HEADERS
+    assert frames[1].3 == 16_384u64 && frames[2].3 == 16_384u64
+    assert frames[frames.len() - 1u64].0 == http.H2_FRAME_HEADERS
+    assert s.open_streams() == 0u64
+    // 40,005 of the 65,535 bytes are gone.
+    s.open(7u32)
+    let second = std.bytes.Bytes.new()
+    s.send(7u32, Vec.filled(40_000u64, 9u8).view_of(), mut second)
+    let (_, part) = flow_frames(second.view_of())
+    assert part.len() == 25_530u64
+    // All of it is gone now: the widest window there is still fits, one byte more does not.
+    assert !s.widen(0u32, flow_window(0u32).view_of())
+    assert s.widen(0u32, flow_window(2_147_483_647u32).view_of())
+    assert !s.widen(0u32, flow_window(1u32).view_of())
+    // A client that has gone leaves nothing behind.
+    s.forget(7u32)
+    assert s.open_streams() == 0u64
+}

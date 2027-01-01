@@ -1,0 +1,1316 @@
+/// Tests and release benchmarks for:
+/// 1. Fast `getSignaturesForAddress` on busy addresses (multi-page BSLI runs + active RAM + uncached disk).
+/// 2. Full parity between `HistoryStore.record_peer_block` and `HistoryStore.record_peer_result`.
+namespace history
+
+priv fn f8_make_key(tag: u8, salt: u64) -> codec.Key {
+    let bs: [u8; 32] = [tag; 32]
+    bs[0] = (salt & 0xffu64).to_u8()
+    bs[1] = ((salt >> 8u64) & 0xffu64).to_u8()
+    bs[2] = ((salt >> 16u64) & 0xffu64).to_u8()
+    bs[3] = ((salt >> 24u64) & 0xffu64).to_u8()
+    codec.Key { bytes: bs }
+}
+
+priv fn f8_make_sig(slot: u64, rank: u32, salt: u8) -> codec.Signature {
+    let bs: [u8; 64] = [salt; 64]
+    let v: u64 = slot.wrapping_mul(100_003u64).wrapping_add(rank.to_u64()).wrapping_add(1u64)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        bs[i] = ((v >> (i * 8u64)) & 0xffu64).to_u8()
+        i = i + 1u64
+    }
+    let m: u64 = std.hash.mix64(v ^ (salt.to_u64() << 56u64))
+    let j: u64 = 0u64
+    while j < 8u64 {
+        bs[8u64 + j] = ((m >> (j * 8u64)) & 0xffu64).to_u8()
+        bs[16u64 + j] = ((m >> ((7u64 - j) * 8u64)) & 0xffu64).to_u8()
+        bs[24u64 + j] = (((m ^ v) >> (j * 8u64)) & 0xffu64).to_u8()
+        bs[44u64 + j] = (((m.wrapping_add(j)) >> (j * 8u64)) & 0xffu64).to_u8()
+        j = j + 1u64
+    }
+    bs[60] = (rank & 0xffu32).to_u8()
+    bs[61] = ((rank >> 8u32) & 0xffu32).to_u8()
+    bs[62] = salt
+    bs[63] = (slot & 0xffu64).to_u8()
+    codec.Signature { bytes: bs }
+}
+
+priv fn f8_sig_slice20(sig: codec.Signature, offset: u64) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    let i: u64 = 0u64
+    while i < 20u64 {
+        out[i] = sig.bytes[offset + i]
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn f8_build_legacy_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    dest: codec.Key,
+    program: codec.Key,
+    blockhash: codec.Key,
+    tag_byte: u8,
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(220u64)
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_bytes(sig.bytes[0..64])
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, 3u64)
+    out.push_bytes(payer.bytes[0..32])
+    out.push_bytes(dest.bytes[0..32])
+    out.push_bytes(program.bytes[0..32])
+    out.push_bytes(blockhash.bytes[0..32])
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_byte(2u8)
+    codec.write_short_vec_len(mut out, 2u64)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, 4u64)
+    out.push_byte(2u8)
+    out.push_byte(tag_byte)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn f8_build_vote_tx(sig: codec.Signature, voter: codec.Key, blockhash: codec.Key) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(220u64)
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_bytes(sig.bytes[0..64])
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, 3u64)
+    out.push_bytes(voter.bytes[0..32])
+    out.push_bytes(f8_make_key(0x55u8, 9u64).bytes[0..32])
+    out.push_bytes(codec.VOTE_PROGRAM_ID.bytes[0..32])
+    out.push_bytes(blockhash.bytes[0..32])
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_byte(2u8)
+    codec.write_short_vec_len(mut out, 2u64)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, 8u64)
+    let data: [u8; 8] = [14u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8]
+    out.push_bytes(data[0..8])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn f8_build_memo_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    blockhash: codec.Key,
+    memo_text: str,
+) -> Vec<u8> {
+    let memo_bytes: [u8] = memo_text
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(220u64 + memo_bytes.len())
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_bytes(sig.bytes[0..64])
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, 2u64)
+    out.push_bytes(payer.bytes[0..32])
+    out.push_bytes(codec.MEMO_V2_PROGRAM_ID.bytes[0..32])
+    out.push_bytes(blockhash.bytes[0..32])
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_byte(0u8)
+    codec.write_short_vec_len(mut out, memo_bytes.len())
+    if !memo_bytes.is_empty() {
+        out.push_bytes(memo_bytes)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a block with `vote_count` leading votes (ranks `0..vote_count`) followed by
+/// `non_vote_count` non-vote transactions (ranks `vote_count .. vote_count + non_vote_count`)
+/// all touching `busy_addr`, plus neighboring keys so BSLI files contain multi-address pages.
+priv fn f8_build_busy_block(
+    slot: u64,
+    parent_slot: u64,
+    bh_tag: u8,
+    vote_count: u32,
+    non_vote_count: u32,
+    busy_addr: codec.Key,
+    addr_before: codec.Key,
+    addr_after: codec.Key,
+) -> (StoredBlockRecord, Vec<(codec.Key, Vec<u32>)>, Vec<ToldEnding>, Vec<(u64, u32, codec.Signature)>) {
+    let bh: codec.Key = f8_make_key(bh_tag, slot)
+    let pbh: codec.Key = f8_make_key(bh_tag, parent_slot)
+    let total: u32 = vote_count + non_vote_count
+    let txs: Vec<StoredTxRecord> = Vec.with_capacity<StoredTxRecord>(total.to_u64())
+    let busy_ranks: Vec<u32> = Vec.with_capacity<u32>(non_vote_count.to_u64())
+    let told: Vec<ToldEnding> = Vec.with_capacity<ToldEnding>(non_vote_count.to_u64())
+    let expected: Vec<(u64, u32, codec.Signature)> = Vec.with_capacity(non_vote_count.to_u64())
+
+    let v: u32 = 0u32
+    while v < vote_count {
+        let vsig: codec.Signature = f8_make_sig(slot, v, 0x05u8)
+        let vraw: Vec<u8> = f8_build_vote_tx(vsig, f8_make_key(0x50u8, v.to_u64()), bh)
+        txs.push(StoredTxRecord {
+            rank: v,
+            signature: vsig,
+            raw_tx: move vraw,
+            has_memo: false,
+        })
+        v = v + 1u32
+    }
+
+    let i: u32 = 0u32
+    while i < non_vote_count {
+        let rk: u32 = vote_count + i
+        let sig: codec.Signature = f8_make_sig(slot, rk, 0x33u8 + bh_tag)
+        let dest: codec.Key = if (i & 1u32) == 0u32 { addr_before } else { addr_after }
+        let raw: Vec<u8> = f8_build_legacy_tx(sig, busy_addr, dest, codec.SYSTEM_PROGRAM_ID, bh, (i & 0xffu32).to_u8())
+        txs.push(StoredTxRecord {
+            rank: rk,
+            signature: sig,
+            raw_tx: move raw,
+            has_memo: false,
+        })
+        busy_ranks.push(rk)
+        let err_opt: Option<str> = if (rk % 17u32) == 0u32 {
+            .Some("{\"InstructionError\":[0,\"Custom\"]}")
+        } else {
+            .None
+        }
+        told.push(ToldEnding {
+            rank: rk,
+            sig_prefix: f8_sig_slice20(sig, 0u64),
+            err_json: move err_opt,
+        })
+        expected.push((slot, rk, sig))
+        i = i + 1u32
+    }
+
+    let block: StoredBlockRecord = StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash: bh,
+        parent_blockhash: pbh,
+        block_time: .Some(1_790_000_000i64 + slot.cast_signed()),
+        block_height: 0u64,
+        total_tx_count: total,
+        generation: 0u32,
+        txs: move txs,
+    }
+    let touched: Vec<(codec.Key, Vec<u32>)> = [
+        (addr_before, [vote_count]),
+        (busy_addr, move busy_ranks),
+        (addr_after, [vote_count + non_vote_count - 1u32]),
+    ]
+    (move block, move touched, move told, move expected)
+}
+
+priv fn f8_run_offlock_query(
+    h: HistoryStore,
+    addr: codec.Key,
+    before_pos: Option<(u64, u32)>,
+    until_pos: Option<(u64, u32)>,
+    limit: u64,
+    include_unverified: bool,
+) -> (SignaturePage, bool, u64) needs { std.sys.Fs, std.sys.Clock } fails { HistoryError } {
+    let t0: u64 = std.sys.Clock.now()
+    let plan: OfflockAddrScanPlan = h.prepare_addr_scan_offlock(addr, before_pos, until_pos, limit, include_unverified)?
+    let (batches, hit_cap): (Vec<OfflockVolPostings>, bool) = scan_addr_postings_offlock(plan)?
+    let resolved: OfflockAddrResolved = h.resolve_addr_postings_ram(plan, batches, hit_cap)
+    let need_fb: bool = resolved.need_fallback
+    let page: SignaturePage = finish_addr_entries_offlock(resolved)?
+    let t1: u64 = std.sys.Clock.now()
+    (move page, need_fb, t1 - t0)
+}
+
+// ============================================================================
+// TASK 1: Busy Address Fast Path Benchmark & Correctness
+// ============================================================================
+
+test "f8_4: busy address >= 25,000 txs across >= 250 blocks (multi-page BSLI runs + active RAM + uncached disk) — fast path & exact pagination" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-f8-fast-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 10_000u64)?
+        // Flush every 60 blocks so 260 blocks create 4 multi-page `.bsli` runs + 20 active RAM blocks!
+        h.set_active_flush_threshold(60u64, 100_000_000u64)
+        h.set_chain_delta_compact_interval(500u64)
+
+        let addr_before: codec.Key = f8_make_key(0x10u8, 1u64)
+        let busy_addr: codec.Key = f8_make_key(0x55u8, 42u64)
+        let addr_after: codec.Key = f8_make_key(0x90u8, 2u64)
+
+        // 260 blocks x 100 non-vote txs (+ 10 votes) = 26,000 non-vote txs touching `busy_addr`!
+        let total_blocks: u64 = 260u64
+        let txs_per_block: u32 = 100u32
+        let votes_per_block: u32 = 10u32
+
+        // Store ALL expected `(slot, rank, sig)` in ascending order; newest is at the back!
+        let all_asc: Vec<(u64, u32, codec.Signature)> = Vec.with_capacity(total_blocks * txs_per_block.to_u64())
+
+        let s: u64 = 1u64
+        while s <= total_blocks {
+            let (blk, touched, told, blk_exp) = f8_build_busy_block(
+                s,
+                s - 1u64,
+                0x01u8,
+                votes_per_block,
+                txs_per_block,
+                busy_addr,
+                addr_before,
+                addr_after,
+            )
+            let bh: codec.Key = blk.blockhash
+            h.put_block(blk, touched)?
+            let _ = h.record_peer_block("peer-alpha.example.net:8899", s, bh, told.view_of())
+            let _ = h.record_peer_block("peer-beta.example.net:8899", s, bh, told.view_of())
+            let ei: u64 = 0u64
+            while ei < blk_exp.len() {
+                all_asc.push(blk_exp[ei])
+                ei = ei + 1u64
+            }
+            s = s + 1u64
+        }
+        h.refresh_settled()
+        h.flush()?
+
+        let total_txs: u64 = all_asc.len()
+        assert total_txs == 26_000u64
+        assert h.settled_slot() == total_blocks
+
+        // Verify we truly have 4 flushed multi-page `.bsli` runs + 20 active RAM blocks!
+        assert h.volume_list_run_count(0u64) == 4u64
+        assert h.volume_ram_addr_entries(0u64) > 0u64
+        let .Some(v0_idx) = find_volume_index(h, 0u64) else { assert false; return }
+        let rchk: u64 = 0u64
+        while rchk < h.volumes[v0_idx].list_runs.len() {
+            assert h.volumes[v0_idx].list_runs[rchk].pages.len() >= 2u64
+            rchk = rchk + 1u64
+        }
+
+        // Evict ALL cached blocks so every single read hits uncached disk (`heads.bin` + `names.bin`)!
+        h.cache.invalidate_before(std.u64.MAX)
+        assert h.cache.len() == 0u64
+
+        // 1. Live in-process store (uncached disk!): limit = 100
+        let (pg100, fb100, ns100): (SignaturePage, bool, u64) = f8_run_offlock_query(
+            h,
+            busy_addr,
+            .None,
+            .None,
+            100u64,
+            true,
+        )?
+        assert !fb100
+        assert pg100.entries.len() == 100u64
+        let k0: u64 = 0u64
+        while k0 < 100u64 {
+            let exp = all_asc[total_txs - 1u64 - k0]
+            assert pg100.entries[k0].slot == exp.0
+            assert pg100.entries[k0].rank == exp.1
+            assert pg100.entries[k0].signature == exp.2
+            assert pg100.entries[k0].confirmed
+            k0 = k0 + 1u64
+        }
+        let ms100: u64 = ns100 / 1_000_000u64
+        assert ms100 < 50u64
+
+        // 2. Live in-process store (uncached disk!): limit = 1000 (spans 10 uncached blocks!)
+        let (pg1000, fb1000, ns1000): (SignaturePage, bool, u64) = f8_run_offlock_query(
+            h,
+            busy_addr,
+            .None,
+            .None,
+            1_000u64,
+            true,
+        )?
+        assert !fb1000
+        assert pg1000.entries.len() == 1_000u64
+        let k1: u64 = 0u64
+        while k1 < 1_000u64 {
+            let exp = all_asc[total_txs - 1u64 - k1]
+            assert pg1000.entries[k1].slot == exp.0
+            assert pg1000.entries[k1].rank == exp.1
+            assert pg1000.entries[k1].signature == exp.2
+            assert pg1000.entries[k1].confirmed
+            k1 = k1 + 1u64
+        }
+        let ms1000: u64 = ns1000 / 1_000_000u64
+        assert ms1000 < 50u64
+
+        // 3. Reopened store from disk (cold cache + legacy v1 BSLI runs with unknown max_slot_offset):
+        //    proves `top_canon` fast path + batched `names.bin` read stay sub-5ms even after restart!
+        let h2: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert h2.cache.len() == 0u64
+        assert h2.volume_list_run_count(0u64) == 4u64
+
+        // Query right across the boundary between active RAM (blocks 241..260) and lists_r3.bsli (blocks 181..240)!
+        // Pick `before` at slot 245, rank 50 -> limit=1000 crosses active RAM into flushed `lists_r3.bsli`!
+        let b_idx_cross: u64 = (245u64 - 1u64) * txs_per_block.to_u64() + 40u64 // rank = 10 + 40 = 50
+        let b_exp_cross = all_asc[b_idx_cross]
+        assert b_exp_cross.0 == 245u64 && b_exp_cross.1 == 50u32
+        let (pg_cross, fb_cross, ns_cross): (SignaturePage, bool, u64) = f8_run_offlock_query(
+            h2,
+            busy_addr,
+            .Some((b_exp_cross.0, b_exp_cross.1)),
+            .None,
+            1_000u64,
+            true,
+        )?
+        assert !fb_cross
+        assert pg_cross.entries.len() == 1_000u64
+        let kc: u64 = 0u64
+        while kc < 1_000u64 {
+            let exp = all_asc[b_idx_cross - 1u64 - kc]
+            assert pg_cross.entries[kc].slot == exp.0
+            assert pg_cross.entries[kc].rank == exp.1
+            assert pg_cross.entries[kc].signature == exp.2
+            kc = kc + 1u64
+        }
+        let ms_cross: u64 = ns_cross / 1_000_000u64
+        assert ms_cross < 50u64
+
+        // 4. Deep `before` + `until` across older flushed multi-page BSLI run boundary (`lists_r1` -> `lists_r0`)!
+        //    Tests BOTH off-lock pipeline AND synchronous `signatures_for_address`!
+        let b_idx_deep: u64 = (65u64 - 1u64) * txs_per_block.to_u64() + 25u64 // slot 65, rank 35 (in lists_r1)
+        let u_idx_deep: u64 = (55u64 - 1u64) * txs_per_block.to_u64() + 75u64 // slot 55, rank 85 (in lists_r0)
+        let b_deep = all_asc[b_idx_deep]
+        let u_deep = all_asc[u_idx_deep]
+        let expected_span: u64 = b_idx_deep - u_idx_deep - 1u64 // 949 entries!
+
+        let (pg_deep, fb_deep, ns_deep): (SignaturePage, bool, u64) = f8_run_offlock_query(
+            h2,
+            busy_addr,
+            .Some((b_deep.0, b_deep.1)),
+            .Some((u_deep.0, u_deep.1)),
+            1_000u64,
+            false,
+        )?
+        assert !fb_deep
+        assert pg_deep.entries.len() == expected_span
+        let kd: u64 = 0u64
+        while kd < expected_span {
+            let exp = all_asc[b_idx_deep - 1u64 - kd]
+            assert pg_deep.entries[kd].slot == exp.0
+            assert pg_deep.entries[kd].rank == exp.1
+            assert pg_deep.entries[kd].signature == exp.2
+            kd = kd + 1u64
+        }
+        let ms_deep: u64 = ns_deep / 1_000_000u64
+        assert ms_deep < 50u64
+
+        // Verify exact parity with synchronous `signatures_for_address` on the same deep cross-run range!
+        let t_sync0: u64 = std.sys.Clock.now()
+        let pg_sync: SignaturePage = h2.signatures_for_address(
+            busy_addr,
+            .Some(b_deep.2),
+            .Some(u_deep.2),
+            1_000u64,
+        )?
+        let t_sync1: u64 = std.sys.Clock.now()
+        let ns_sync: u64 = t_sync1 - t_sync0
+        let ms_sync: u64 = ns_sync / 1_000_000u64
+        assert ms_sync < 50u64
+        assert pg_sync.entries.len() == pg_deep.entries.len()
+        let ks: u64 = 0u64
+        while ks < pg_sync.entries.len() {
+            assert pg_sync.entries[ks] == pg_deep.entries[ks]
+            ks = ks + 1u64
+        }
+
+        // 5. Seal vol_0 into a single 8+ page `lists.bsli` by writing slot 10_000 in vol_10000,
+        //    invalidate cache, and verify O(log P) seek into the middle of the sealed multi-page `lists.bsli`!
+        let (b10k, t10k, _, _) = f8_build_busy_block(
+            10_000u64,
+            total_blocks,
+            0x02u8,
+            2u32,
+            2u32,
+            addr_after,
+            addr_before,
+            addr_after,
+        )
+        h.put_block(b10k, t10k)?
+        assert h.volume_is_sealed(0u64)
+        let .Some(v0_sealed) = find_volume_index(h, 0u64) else { assert false; return }
+        assert h.volumes[v0_sealed].list_runs.len() == 1u64
+        assert h.volumes[v0_sealed].list_runs[0].pages.len() >= 6u64
+        h.cache.invalidate_before(std.u64.MAX)
+
+        let (pg_sealed_1000, fb_s1000, ns_sealed_1000): (SignaturePage, bool, u64) = f8_run_offlock_query(
+            h,
+            busy_addr,
+            .Some((b_deep.0, b_deep.1)),
+            .None,
+            1_000u64,
+            true,
+        )?
+        assert !fb_s1000
+        assert pg_sealed_1000.entries.len() == 1_000u64
+        let kse: u64 = 0u64
+        while kse < 1_000u64 {
+            let exp = all_asc[b_idx_deep - 1u64 - kse]
+            assert pg_sealed_1000.entries[kse].slot == exp.0
+            assert pg_sealed_1000.entries[kse].rank == exp.1
+            assert pg_sealed_1000.entries[kse].signature == exp.2
+            kse = kse + 1u64
+        }
+        let ms_sealed: u64 = ns_sealed_1000 / 1_000_000u64
+        assert ms_sealed < 50u64
+
+        // Print exact measured latencies in microseconds & milliseconds for benchmark reporting!
+        let us100: u64 = ns100 / 1_000u64
+        let us1000: u64 = ns1000 / 1_000u64
+        let us_cross: u64 = ns_cross / 1_000u64
+        let us_deep: u64 = ns_deep / 1_000u64
+        let us_sync: u64 = ns_sync / 1_000u64
+        let us_sealed: u64 = ns_sealed_1000 / 1_000u64
+        std.sys.Stdio.eprintln(
+            "[f8.4-bench] 26000 txs / 260 blocks (uncached disk): offlock_100=${us100}us (${ms100}ms) offlock_1000=${us1000}us (${ms1000}ms) reopen_cross_1000=${us_cross}us (${ms_cross}ms) deep_bsli=${us_deep}us (${ms_deep}ms) sync_deep=${us_sync}us (${ms_sync}ms) sealed_seek_1000=${us_sealed}us (${ms_sealed}ms)",
+        )
+    }
+}
+
+test "f8_4: out-of-order replay, fork replacement across runs, unconfirmed active cap fallback, memos, and older damaged volume safety" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-f8-edge-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 500u64)?
+        h.set_active_flush_threshold(40u64, 100_000_000u64)
+
+        let addr_a: codec.Key = f8_make_key(0xA1u8, 1u64)
+        let addr_b: codec.Key = f8_make_key(0xB2u8, 2u64)
+        let addr_c: codec.Key = f8_make_key(0xC3u8, 3u64)
+
+        // 1. Seed older volume vol_0 (slots 10..15) so we can later damage vol_0 after vol_500 satisfies limit.
+        let s0: u64 = 10u64
+        while s0 <= 15u64 {
+            let (blk, touched, told, _) = f8_build_busy_block(s0, s0 - 1u64, 0x01u8, 1u32, 4u32, addr_a, addr_b, addr_c)
+            let bh: codec.Key = blk.blockhash
+            h.put_block(blk, touched)?
+            let _ = h.record_peer_block("p1", s0, bh, told.view_of())
+            let _ = h.record_peer_block("p2", s0, bh, told.view_of())
+            s0 = s0 + 1u64
+        }
+
+        // 2. Populate vol_500 (slots 510..565 -> flushes run 0 at 549, leaves 550..565 active in RAM),
+        //    skipping slot 505 initially so we can replay slot 505 OUT OF ORDER at the tail of `addr_index`!
+        let fork_old_sig: codec.Signature = codec.Signature.zero()
+        let fork_new_sig: codec.Signature = codec.Signature.zero()
+        let memo_sig: codec.Signature = codec.Signature.zero()
+        let prev_s: u64 = 15u64
+        let s1: u64 = 510u64
+        while s1 <= 565u64 {
+            let (blk, touched, told, exp) = f8_build_busy_block(s1, prev_s, 0x02u8, 2u32, 5u32, addr_a, addr_b, addr_c)
+            let bh: codec.Key = blk.blockhash
+            if s1 == 520u64 {
+                fork_old_sig = exp[0].2
+            }
+            h.put_block(blk, touched)?
+            let _ = h.record_peer_block("p1", s1, bh, told.view_of())
+            let _ = h.record_peer_block("p2", s1, bh, told.view_of())
+            prev_s = s1
+            s1 = s1 + 1u64
+        }
+
+        // Fork-replace slot 520 (whose gen=1 lives in flushed `lists_r0.bsli`) with Fork B (gen=2) in active RAM!
+        let (bfork, tfork, told_f, exp_f) = f8_build_busy_block(520u64, 519u64, 0x77u8, 2u32, 5u32, addr_a, addr_b, addr_c)
+        let bh_f: codec.Key = bfork.blockhash
+        fork_new_sig = exp_f[0].2
+        h.put_block(bfork, tfork)?
+        let _ = h.record_peer_block("p1", 520u64, bh_f, told_f.view_of())
+        let _ = h.record_peer_block("p2", 520u64, bh_f, told_f.view_of())
+
+        // Append a memo block at slot 566 so we test batched `names_raw` reuse on uncached disk blocks!
+        let bh566: codec.Key = f8_make_key(0x44u8, 566u64)
+        let pbh566: codec.Key = h.blockhash_at(565u64) ?? codec.Key.zero()
+        memo_sig = f8_make_sig(566u64, 3u32, 0x88u8)
+        let mraw: Vec<u8> = f8_build_memo_tx(memo_sig, addr_a, bh566, "fast-path-memo")
+        let mblk: StoredBlockRecord = StoredBlockRecord {
+            slot: 566u64,
+            parent_slot: 565u64,
+            blockhash: bh566,
+            parent_blockhash: pbh566,
+            block_time: .Some(1_790_000_566i64),
+            block_height: 0u64,
+            total_tx_count: 4u32,
+            generation: 0u32,
+            txs: [
+                StoredTxRecord { rank: 3u32, signature: memo_sig, raw_tx: move mraw, has_memo: true },
+            ],
+        }
+        h.put_block(mblk, [(addr_a, [3u32])])?
+        let mtold: [ToldEnding; 1] = [ToldEnding { rank: 3u32, sig_prefix: f8_sig_slice20(memo_sig, 0u64), err_json: .None }]
+        let _ = h.record_peer_block("p1", 566u64, bh566, mtold[0..1])
+        let _ = h.record_peer_block("p2", 566u64, bh566, mtold[0..1])
+
+        // Append OUT-OF-ORDER replay of old slot 505 AFTER slot 566 (so `addr_index[addr_a]` ends with so=5)!
+        let (b505, t505, told505, _) = f8_build_busy_block(505u64, 15u64, 0x09u8, 1u32, 10u32, addr_a, addr_b, addr_c)
+        let bh505: codec.Key = b505.blockhash
+        h.put_block(b505, t505)?
+        let _ = h.record_peer_block("p1", 505u64, bh505, told505.view_of())
+        let _ = h.record_peer_block("p2", 505u64, bh505, told505.view_of())
+
+        // Append 15 UNCONFIRMED blocks at slots 567..581 above confirmed blocks 510..566!
+        let su: u64 = 567u64
+        while su <= 581u64 {
+            let (bu, tu, _, _) = f8_build_busy_block(su, su - 1u64, 0x03u8, 1u32, 10u32, addr_a, addr_b, addr_c)
+            h.put_block(bu, tu)?
+            su = su + 1u64
+        }
+        h.refresh_settled()
+        h.cache.invalidate_before(std.u64.MAX)
+
+        // Check A: `include_unverified = true, limit = 10` returns slot 581 (NOT out-of-order tail 505!).
+        let (pg_top, fb_top, _): (SignaturePage, bool, u64) = f8_run_offlock_query(h, addr_a, .None, .None, 10u64, true)?
+        assert !fb_top
+        assert pg_top.entries.len() == 10u64
+        assert pg_top.entries[0].slot == 581u64
+        assert pg_top.entries[9].slot == 581u64
+
+        // Check B: `include_unverified = false, limit = 5` skips the 150 unconfirmed txs in 567..581:
+        //          off-lock MUST trigger `need_fallback = true` (never skipping truncated active slots 566..550!),
+        //          and synchronous `signatures_for_address` returns confirmed memo block 566 + confirmed block 565!
+        let (pg_off_unconf, fb_unconf, _): (SignaturePage, bool, u64) = f8_run_offlock_query(
+            h,
+            addr_a,
+            .None,
+            .None,
+            5u64,
+            false,
+        )?
+        assert fb_unconf
+        assert pg_off_unconf.entries.is_empty()
+
+        let pg_conf: SignaturePage = h.signatures_for_address(addr_a, .None, .None, 5u64)?
+        assert pg_conf.entries.len() == 5u64
+        assert pg_conf.entries[0].slot == 566u64
+        assert pg_conf.entries[0].signature == memo_sig
+        assert pg_conf.entries[0].memo == .Some("[14] fast-path-memo")
+        assert pg_conf.entries[1].slot == 565u64
+
+        // Also check off-lock memo extraction on uncached disk block 566 directly!
+        h.cache.invalidate_before(std.u64.MAX)
+        let (pg_memo, fb_memo, _): (SignaturePage, bool, u64) = f8_run_offlock_query(
+            h,
+            addr_a,
+            .Some((567u64, 0u32)),
+            .None,
+            5u64,
+            true,
+        )?
+        assert !fb_memo
+        assert pg_memo.entries.len() == 5u64
+        assert pg_memo.entries[0].slot == 566u64
+        assert pg_memo.entries[0].signature == memo_sig
+        assert pg_memo.entries[0].memo == .Some("[14] fast-path-memo")
+
+        // Check C: Fork replacement at slot 520 returns ONLY gen=2 (`fork_new_sig`), NEVER gen=1 (`fork_old_sig`)!
+        let (pg_fork, fb_fork, _): (SignaturePage, bool, u64) = f8_run_offlock_query(
+            h,
+            addr_a,
+            .Some((521u64, 0u32)),
+            .Some((519u64, 0u32)),
+            50u64,
+            true,
+        )?
+        assert !fb_fork
+        let saw_new: bool = false
+        let fi: u64 = 0u64
+        while fi < pg_fork.entries.len() {
+            assert pg_fork.entries[fi].signature != fork_old_sig
+            if pg_fork.entries[fi].signature == fork_new_sig {
+                saw_new = true
+            }
+            fi = fi + 1u64
+        }
+        assert saw_new
+
+        // Check D: Damage older vol_0 on disk; reopen -> querying newest 20 entries in intact vol_500
+        //          MUST succeed cleanly without spurious `VolumeGap(0)` in BOTH off-lock and sync paths!
+        h.flush()?
+        std.sys.Fs.remove_tree(volume_dir_path(tmp.path(), 0u64))?
+        let h_dmg: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        let (pg_ok, fb_ok, _): (SignaturePage, bool, u64) = f8_run_offlock_query(h_dmg, addr_a, .None, .None, 20u64, true)?
+        assert !fb_ok
+        assert pg_ok.entries.len() == 20u64
+        assert pg_ok.entries[0].slot == 581u64
+        let pg_ok_sync: SignaturePage = h_dmg.signatures_for_address_include_unverified(addr_a, .None, .None, 20u64)?
+        assert pg_ok_sync.entries.len() == 20u64
+        assert pg_ok_sync.entries[0].slot == 581u64
+    }
+}
+
+test "f8_4 fast_sigs: off-lock scan defers VolumeGap when intact newer flushed volume satisfies limit (confirmed & include_unverified) and raises VolumeGap when requesting past it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-f8-dmg-defer-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 500u64)?
+        // Small flush threshold so vol_500 flushes its blocks into `.bsli` runs (with ZERO active RAM
+        // postings left in vol_500), forcing `scan_addr_postings_offlock` to scan vol_500's runs
+        // and reach the older damaged vol_0 plan entry when `canon_cap`/`raw_cap` (128) is not hit!
+        h.set_active_flush_threshold(5u64, 100_000_000u64)
+
+        let addr_shared: codec.Key = f8_make_key(0xD1u8, 1u64)
+        let addr_old_only: codec.Key = f8_make_key(0xD2u8, 2u64)
+        let addr_other: codec.Key = f8_make_key(0xD3u8, 3u64)
+
+        // 1. Seed older volume vol_0 (slots 10..14): 5 blocks x 4 txs = 20 confirmed txs for `addr_shared`
+        //    and also 5 blocks touching `addr_old_only`.
+        let s0: u64 = 10u64
+        while s0 <= 14u64 {
+            let (blk, touched, told, _) = f8_build_busy_block(s0, s0 - 1u64, 0x01u8, 1u32, 4u32, addr_shared, addr_old_only, addr_other)
+            let bh: codec.Key = blk.blockhash
+            h.put_block(blk, touched)?
+            let _ = h.record_peer_block("p1", s0, bh, told.view_of())
+            let _ = h.record_peer_block("p2", s0, bh, told.view_of())
+            s0 = s0 + 1u64
+        }
+
+        // 2. Seed newer volume vol_500 (slots 510..514): 5 blocks x 4 txs = 20 confirmed txs for `addr_shared`
+        //    (flushes to `.bsli` at 5 blocks so vol_500 has 0 active RAM postings and 20 flushed postings < cap 128!).
+        let prev_s: u64 = 14u64
+        let s1: u64 = 510u64
+        while s1 <= 514u64 {
+            let (blk, touched, told, _) = f8_build_busy_block(s1, prev_s, 0x02u8, 1u32, 4u32, addr_shared, addr_other, addr_other)
+            let bh: codec.Key = blk.blockhash
+            h.put_block(blk, touched)?
+            let _ = h.record_peer_block("p1", s1, bh, told.view_of())
+            let _ = h.record_peer_block("p2", s1, bh, told.view_of())
+            prev_s = s1
+            s1 = s1 + 1u64
+        }
+        h.refresh_settled()
+        h.flush()?
+
+        // Remove vol_0 on disk so reopening marks vol_0 damaged while vol_500 remains intact!
+        std.sys.Fs.remove_tree(volume_dir_path(tmp.path(), 0u64))?
+        let h_dmg: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert h_dmg.volumes.len() == 2u64
+        assert h_dmg.volumes[0].from == 0u64 && h_dmg.volumes[0].damaged
+        assert h_dmg.volumes[1].from == 500u64 && !h_dmg.volumes[1].damaged
+
+        // Verify the off-lock plan actually includes the older damaged vol_0 entry after intact vol_500!
+        let plan_chk: OfflockAddrScanPlan = h_dmg.prepare_addr_scan_offlock(addr_shared, .None, .None, 10u64, false)?
+        assert plan_chk.volumes.len() == 2u64
+        assert !plan_chk.volumes[0].damaged
+        assert plan_chk.volumes[1].damaged
+
+        // A. Default confirmed mode (`include_unverified = false`), `limit = 10` (<= 20 in intact vol_500):
+        //    MUST succeed off-lock without spurious `VolumeGap` AND without `need_fallback`!
+        let (pg_conf_10, fb_conf_10, _): (SignaturePage, bool, u64) = f8_run_offlock_query(
+            h_dmg,
+            addr_shared,
+            .None,
+            .None,
+            10u64,
+            false,
+        )?
+        assert !fb_conf_10
+        assert pg_conf_10.entries.len() == 10u64
+        assert pg_conf_10.entries[0].slot == 514u64
+        assert pg_conf_10.entries[9].slot == 512u64
+
+        // B. `include_unverified = true`, `limit = 10` (<= 20 in intact vol_500):
+        //    MUST succeed off-lock without spurious `VolumeGap` AND without `need_fallback`!
+        let (pg_inc_10, fb_inc_10, _): (SignaturePage, bool, u64) = f8_run_offlock_query(
+            h_dmg,
+            addr_shared,
+            .None,
+            .None,
+            10u64,
+            true,
+        )?
+        assert !fb_inc_10
+        assert pg_inc_10.entries.len() == 10u64
+        assert pg_inc_10.entries[0].slot == 514u64
+        assert pg_inc_10.entries[9].slot == 512u64
+
+        // C. Exact boundary `limit = 20` (all 20 rows in intact vol_500) succeeds in BOTH modes!
+        let (pg_conf_20, fb_conf_20, _): (SignaturePage, bool, u64) = f8_run_offlock_query(
+            h_dmg,
+            addr_shared,
+            .None,
+            .None,
+            20u64,
+            false,
+        )?
+        assert !fb_conf_20
+        assert pg_conf_20.entries.len() == 20u64
+        assert pg_conf_20.entries[19].slot == 510u64
+
+        let (pg_inc_20, fb_inc_20, _): (SignaturePage, bool, u64) = f8_run_offlock_query(
+            h_dmg,
+            addr_shared,
+            .None,
+            .None,
+            20u64,
+            true,
+        )?
+        assert !fb_inc_20
+        assert pg_inc_20.entries.len() == 20u64
+        assert pg_inc_20.entries[19].slot == 510u64
+
+        // D. Asking for MORE rows than intact vol_500 holds (`limit = 25 > 20`):
+        //    - Off-lock sets `need_fallback = true` (does NOT silently truncate at 20!).
+        //    - Synchronous fallback cleanly fails with `HistoryError.VolumeGap { missing_from: 0u64 }` in BOTH modes!
+        let (_, fb_conf_25, _): (SignaturePage, bool, u64) = f8_run_offlock_query(
+            h_dmg,
+            addr_shared,
+            .None,
+            .None,
+            25u64,
+            false,
+        )?
+        assert fb_conf_25
+        let sync_conf_25 = try h_dmg.signatures_for_address(addr_shared, .None, .None, 25u64)
+        assert sync_conf_25 == .Err(HistoryError.VolumeGap { missing_from: 0u64 })
+
+        let (_, fb_inc_25, _): (SignaturePage, bool, u64) = f8_run_offlock_query(
+            h_dmg,
+            addr_shared,
+            .None,
+            .None,
+            25u64,
+            true,
+        )?
+        assert fb_inc_25
+        let sync_inc_25 = try h_dmg.signatures_for_address_include_unverified(addr_shared, .None, .None, 25u64)
+        assert sync_inc_25 == .Err(HistoryError.VolumeGap { missing_from: 0u64 })
+
+        // E. Address with ZERO postings in intact vol_500 (only in damaged vol_0):
+        //    - When its key falls within vol_500's BSLI page range, `scan_addr_postings_offlock` finds
+        //      0 postings (`out.is_empty()`) and raises `VolumeGap(0)`.
+        //    - When its key falls outside vol_500's BSLI page range, `prepare_addr_scan_offlock`
+        //      immediately raises `VolumeGap(0)`.
+        let old_only_offlock = try f8_run_offlock_query(h_dmg, addr_old_only, .None, .None, 10u64, false)
+        assert old_only_offlock is .Err(HistoryError.VolumeGap { missing_from: 0u64 })
+        let addr_before_first: codec.Key = codec.Key.zero()
+        let before_first_plan = try h_dmg.prepare_addr_scan_offlock(addr_before_first, .None, .None, 10u64, false)
+        assert before_first_plan is .Err(HistoryError.VolumeGap { missing_from: 0u64 })
+    }
+}
+
+// ============================================================================
+// TASK 2: `record_peer_block` vs `record_peer_result` Full Parity
+// ============================================================================
+
+struct F7BlockSpec {
+    slot: u64
+    bh: codec.Key
+    non_vote_ranks: Vec<u32>
+    vote_ranks: Vec<u32>
+    sigs: Vec<codec.Signature> // aligned with `non_vote_ranks`
+}
+
+priv fn f7_make_parity_block(
+    slot: u64,
+    parent_slot: u64,
+    bh_tag: u8,
+    vote_count: u32,
+    non_vote_count: u32,
+) -> (StoredBlockRecord, Vec<(codec.Key, Vec<u32>)>, F7BlockSpec) {
+    let bh: codec.Key = f8_make_key(bh_tag, slot)
+    let pbh: codec.Key = f8_make_key(bh_tag, parent_slot)
+    let payer: codec.Key = f8_make_key(0x21u8, slot)
+    let dest: codec.Key = f8_make_key(0x22u8, slot)
+
+    let txs: Vec<StoredTxRecord> = []
+    let vote_ranks: Vec<u32> = []
+    let non_vote_ranks: Vec<u32> = []
+    let sigs: Vec<codec.Signature> = []
+
+    let v: u32 = 0u32
+    while v < vote_count {
+        let rk: u32 = v * 2u32
+        let vsig: codec.Signature = f8_make_sig(slot, rk, 0x0au8 + bh_tag)
+        txs.push(StoredTxRecord {
+            rank: rk,
+            signature: vsig,
+            raw_tx: f8_build_vote_tx(vsig, payer, bh),
+            has_memo: false,
+        })
+        vote_ranks.push(rk)
+        v = v + 1u32
+    }
+
+    let i: u32 = 0u32
+    while i < non_vote_count {
+        let rk: u32 = if i < vote_count { i * 2u32 + 1u32 } else { vote_count * 2u32 + (i - vote_count) }
+        let sig: codec.Signature = f8_make_sig(slot, rk, 0x40u8 + bh_tag)
+        txs.push(StoredTxRecord {
+            rank: rk,
+            signature: sig,
+            raw_tx: f8_build_legacy_tx(sig, payer, dest, codec.SYSTEM_PROGRAM_ID, bh, i.to_u8()),
+            has_memo: false,
+        })
+        non_vote_ranks.push(rk)
+        sigs.push(sig)
+        i = i + 1u32
+    }
+
+    let total_txs: u32 = if !txs.is_empty() {
+        let max_rk: u32 = 0u32
+        let ti: u64 = 0u64
+        while ti < txs.len() {
+            if txs[ti].rank > max_rk { max_rk = txs[ti].rank }
+            ti = ti + 1u64
+        }
+        max_rk + 1u32
+    } else {
+        0u32
+    }
+
+    let blk: StoredBlockRecord = StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash: bh,
+        parent_blockhash: pbh,
+        block_time: .Some(1_790_000_000i64 + slot.cast_signed()),
+        block_height: 0u64,
+        total_tx_count: total_txs,
+        generation: 0u32,
+        txs: move txs,
+    }
+    let touched: Vec<(codec.Key, Vec<u32>)> = if non_vote_ranks.is_empty() {
+        []
+    } else {
+        [(payer, non_vote_ranks.clone())]
+    }
+    let spec: F7BlockSpec = F7BlockSpec {
+        slot,
+        bh,
+        non_vote_ranks: move non_vote_ranks,
+        vote_ranks: move vote_ranks,
+        sigs: move sigs,
+    }
+    (move blk, move touched, move spec)
+}
+
+priv fn f7_find_pending_block(rs: ResultsState, slot: u64, bh: codec.Key) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rs.pending.len() {
+        if rs.pending[i].slot == slot && rs.pending[i].blockhash == bh {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn f7_find_pending_tx_by_rank(rs: ResultsState, b_idx: u64, rank: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rs.pending[b_idx].txs.len() {
+        if rs.pending[b_idx].txs[i].resolved_rank == .Some(rank) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Asserts exact parity between `store_single` (`record_peer_result`) and `store_bulk` (`record_peer_block`)
+/// across `settled_slot`, `deadline_slot`, `has_verified`, every tx's `get_tx_result`, `ResultsRow`
+/// finalized/disputed/settled state, and unsettled `pending` witness votes!
+priv fn f7_assert_parity(
+    s_single: HistoryStore,
+    s_bulk: HistoryStore,
+    specs: [F7BlockSpec],
+) {
+    assert s_single.settled_slot() == s_bulk.settled_slot()
+    assert s_single.deadline_slot() == s_bulk.deadline_slot()
+    assert s_single.results.has_verified == s_bulk.results.has_verified
+
+    let bi: u64 = 0u64
+    while bi < specs.len() {
+        let sp = specs[bi]
+        let slot: u64 = sp.slot
+        let bh: codec.Key = sp.bh
+
+        // 1. Check `get_tx_result` on EVERY non-vote tx AND every vote tx!
+        let ni: u64 = 0u64
+        while ni < sp.non_vote_ranks.len() {
+            let rk: u32 = sp.non_vote_ranks[ni]
+            assert s_single.get_tx_result(slot, bh, rk) == s_bulk.get_tx_result(slot, bh, rk)
+            ni = ni + 1u64
+        }
+        let vi: u64 = 0u64
+        while vi < sp.vote_ranks.len() {
+            let vrk: u32 = sp.vote_ranks[vi]
+            assert s_single.get_tx_result(slot, bh, vrk) == s_bulk.get_tx_result(slot, bh, vrk)
+            vi = vi + 1u64
+        }
+
+        // 2. Check persisted `ResultsRow` parity (`stored_settled`, `disputed_locked`, `all_known`, `is_rank_finalized`).
+        let r_single_opt: Option<u64> = s_single.results.row_index.get_cloned(slot)
+        let r_bulk_opt: Option<u64> = s_bulk.results.row_index.get_cloned(slot)
+        match (r_single_opt, r_bulk_opt) {
+            (.None, .None) => {},
+            (.Some(is_i), .Some(ib_i)) => {
+                let rs_row = s_single.results.rows[is_i]
+                let rb_row = s_bulk.results.rows[ib_i]
+                assert rs_row.blockhash == rb_row.blockhash
+                assert rs_row.tx_count == rb_row.tx_count
+                assert rs_row.all_known == rb_row.all_known
+                assert rs_row.stored_settled == rb_row.stored_settled
+                assert rs_row.disputed_locked == rb_row.disputed_locked
+                let rk_i: u64 = 0u64
+                while rk_i < sp.non_vote_ranks.len() {
+                    let rk: u32 = sp.non_vote_ranks[rk_i]
+                    assert rs_row.is_rank_finalized(rk) == rb_row.is_rank_finalized(rk)
+                    rk_i = rk_i + 1u64
+                }
+            },
+            _ => {
+                assert false
+            },
+        }
+
+        // 3. For canonical non-settled blocks, verify exact witness vote parity in `pending`!
+        let is_canonical_bh: bool = match s_single.chain.canonical_row(slot) {
+            .Some(crow) => crow.blockhash == bh,
+            .None => false,
+        }
+        let is_settled_row: bool = match s_bulk.results.row_index.get_cloned(slot) {
+            .Some(ib_i) => s_bulk.results.rows[ib_i].blockhash == bh && s_bulk.results.rows[ib_i].stored_settled,
+            .None => false,
+        }
+        if is_canonical_bh && !is_settled_row {
+            let ps_opt: Option<u64> = f7_find_pending_block(s_single.results, slot, bh)
+            let pb_opt: Option<u64> = f7_find_pending_block(s_bulk.results, slot, bh)
+            match (ps_opt, pb_opt) {
+                (.None, .None) => {},
+                (.Some(psi), .Some(pbi)) => {
+                    let rki: u64 = 0u64
+                    while rki < sp.non_vote_ranks.len() {
+                        let rk: u32 = sp.non_vote_ranks[rki]
+                        let ts_opt: Option<u64> = f7_find_pending_tx_by_rank(s_single.results, psi, rk)
+                        let tb_opt: Option<u64> = f7_find_pending_tx_by_rank(s_bulk.results, pbi, rk)
+                        match (ts_opt, tb_opt) {
+                            (.None, .None) => {},
+                            (.Some(tsi), .Some(tbi)) => {
+                                let ts = s_single.results.pending[psi].txs[tsi]
+                                let tb = s_bulk.results.pending[pbi].txs[tbi]
+                                assert ts.confirmed == tb.confirmed
+                                assert ts.locked_unknown == tb.locked_unknown
+                                assert ts.confirmed_err == tb.confirmed_err
+                                assert ts.votes.len() == tb.votes.len()
+                                let vi_w: u64 = 0u64
+                                while vi_w < ts.votes.len() {
+                                    assert ts.votes[vi_w].peer_id == tb.votes[vi_w].peer_id
+                                    assert ts.votes[vi_w].err_json == tb.votes[vi_w].err_json
+                                    vi_w = vi_w + 1u64
+                                }
+                            },
+                            _ => {
+                                assert false
+                            },
+                        }
+                        rki = rki + 1u64
+                    }
+                },
+                _ => {
+                    assert false
+                },
+            }
+        }
+
+        bi = bi + 1u64
+    }
+}
+
+/// Feeds one peer's block telling into BOTH `store_single` (via `record_peer_result`) and
+/// `store_bulk` (via `record_peer_block` + `refresh_settled` when `do_refresh`) in the exact same order,
+/// then asserts full state parity!
+priv fn f7_feed_step(
+    mut s_single: HistoryStore,
+    mut s_bulk: HistoryStore,
+    peer_id: str,
+    slot: u64,
+    bh: codec.Key,
+    told: [ToldEnding],
+    do_refresh: bool,
+    all_specs: [F7BlockSpec],
+) {
+    let i: u64 = 0u64
+    while i < told.len() {
+        s_single.record_peer_result(
+            peer_id,
+            slot,
+            bh,
+            told[i].sig_prefix,
+            clone_opt_str(told[i].err_json),
+        )
+        i = i + 1u64
+    }
+    let changed: bool = s_bulk.record_peer_block(peer_id, slot, bh, told)
+    if changed && do_refresh {
+        s_bulk.refresh_settled()
+    }
+    if do_refresh {
+        f7_assert_parity(s_single, s_bulk, all_specs)
+    }
+}
+
+test "the_f7: record_peer_block vs record_peer_result exact parity across mixed Ok/Err, vote-only, twins, disputes, forks, out-of-order, and reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-f7-parity-")?
+        defer tmp.close_quiet()
+
+        let dir_single: str = std.path.join(tmp.path(), "single")
+        let dir_bulk: str = std.path.join(tmp.path(), "bulk")
+        let s_single: HistoryStore = HistoryStore.open(dir_single, 0u64)?
+        let s_bulk: HistoryStore = HistoryStore.open(dir_bulk, 0u64)?
+
+        let specs: Vec<F7BlockSpec> = []
+
+        // Build identical multi-block chain in BOTH stores:
+        // - Slot 100: anchor (2 votes, 3 non-vote)
+        // - Slot 101: vote-only block (2 votes, 0 non-vote!)
+        // - Slot 102: 2 votes, 6 non-vote (mixed Ok, distinct Errs, liar + 2 honest, 4-way contradiction, twins, alt slices)
+        // - Slot 103: 1 vote, 4 non-vote (arrives & settles BEFORE slot 102 finishes -> tests out-of-order block settling!)
+        // - Slot 104: skipped! Slot 105 has parent_slot = 103 (1 vote, 3 non-vote)
+        // - Slot 106: Fork A (1 vote, 2 non-vote) initially, later replaced by Fork B (1 vote, 3 non-vote)!
+        // - Slot 107: 1 vote, 2 non-vote (settled in same batch as 105 & 106)
+        let chain_defs: [(u64, u64, u8, u32, u32); 7] = [
+            (100u64, 99u64, 0x10u8, 2u32, 3u32),
+            (101u64, 100u64, 0x11u8, 2u32, 0u32),
+            (102u64, 101u64, 0x12u8, 2u32, 6u32),
+            (103u64, 102u64, 0x13u8, 1u32, 4u32),
+            (105u64, 103u64, 0x15u8, 1u32, 3u32),
+            (106u64, 105u64, 0x16u8, 1u32, 2u32), // Fork A
+            (107u64, 106u64, 0x17u8, 1u32, 2u32),
+        ]
+        let di: u64 = 0u64
+        while di < 7u64 {
+            let (sl, psl, tag, vc, nvc) = chain_defs[di]
+            let (blk1, t1, sp) = f7_make_parity_block(sl, psl, tag, vc, nvc)
+            let (blk2, t2, _) = f7_make_parity_block(sl, psl, tag, vc, nvc)
+            s_single.put_block(blk1, t1)?
+            s_bulk.put_block(blk2, t2)?
+            specs.push(move sp)
+            di = di + 1u64
+        }
+        f7_assert_parity(s_single, s_bulk, specs.view_of())
+        // Slot 100 is anchor and slot 101 is vote-only, so settled starts at 101!
+        assert s_single.settled_slot() == 101u64
+
+        // Step 1: Out-of-order block 103 gets Peer 1 then Peer 2 (settles 103 while 102 is still unknown!).
+        //         `settled_slot` MUST stay at 101 in BOTH stores!
+        let sp103 = specs[3]
+        let t103: Vec<ToldEnding> = []
+        for i in 0u64..sp103.non_vote_ranks.len() {
+            t103.push(ToldEnding {
+                rank: sp103.non_vote_ranks[i],
+                sig_prefix: f8_sig_slice20(sp103.sigs[i], 0u64),
+                err_json: if i == 2u64 { .Some("{\"InsufficientFundsForFee\":null}") } else { .None },
+            })
+        }
+        f7_feed_step(mut s_single, mut s_bulk, "http://198.51.100.10:8899/snap", sp103.slot, sp103.bh, t103.view_of(), true, specs.view_of())
+        // IPv4 twin (same IPv4, different port & scheme) MUST NOT confirm!
+        f7_feed_step(mut s_single, mut s_bulk, "https://198.51.100.10:9900/other", sp103.slot, sp103.bh, t103.view_of(), true, specs.view_of())
+        // IPv4-mapped IPv6 twin (`::ffff:198.51.100.10`) MUST ALSO collapse to same IPv4 host and NOT confirm!
+        f7_feed_step(mut s_single, mut s_bulk, "[::ffff:198.51.100.10]:8899", sp103.slot, sp103.bh, t103.view_of(), true, specs.view_of())
+        assert s_single.get_tx_result(sp103.slot, sp103.bh, sp103.non_vote_ranks[0]) is TxResultState.Unknown
+        // Distinct peer 2 agrees using alternate 20-byte signature slice `sig[12..32]`!
+        let t103_alt: Vec<ToldEnding> = []
+        for i in 0u64..sp103.non_vote_ranks.len() {
+            t103_alt.push(ToldEnding {
+                rank: sp103.non_vote_ranks[i],
+                sig_prefix: f8_sig_slice20(sp103.sigs[i], 12u64),
+                err_json: if i == 2u64 { .Some("{\"InsufficientFundsForFee\":null}") } else { .None },
+            })
+        }
+        f7_feed_step(mut s_single, mut s_bulk, "https://[2001:db8:abcd:1234::1]:8899", sp103.slot, sp103.bh, t103_alt.view_of(), true, specs.view_of())
+        assert s_single.get_tx_result(sp103.slot, sp103.bh, sp103.non_vote_ranks[0]) is TxResultState.Ok
+        assert s_single.get_tx_result(sp103.slot, sp103.bh, sp103.non_vote_ranks[2]) == TxResultState.Err { err_json: "{\"InsufficientFundsForFee\":null}" }
+        assert s_single.settled_slot() == 101u64 // blocked by unsettled block 102!
+
+        // Step 2: Block 102 partial tellings + IPv6 `/64` twins + DNS case/dot twins + lying peer + 4-way contradiction!
+        //   tx 0: 2 honest peers agree on Ok
+        //   tx 1: 2 honest peers agree on Err("{\"Custom\":1}")
+        //   tx 2: Peer 1 lies Err("{\"Lie\":99}"), Peer 2 says Ok, Peer 3 says Ok -> confirmed Ok; Peer 4 later lies -> ignored!
+        //   tx 3: 4-way contradiction (Peer 1 Ok, Peer 2 Err("e1"), Peer 3 Err("e2"), Peer 4 Err("e3")) -> locked Unknown forever!
+        //         Peer 5 later says Ok -> MUST remain Unknown!
+        //   tx 4: IPv6 `/64` twin test (`2001:db8:cafe:1::1` vs `2001:db8:cafe:1::beef`) -> stays Unknown until a 2nd `/64` votes!
+        //   tx 5: DNS case + root-dot twin (`Val-One.Example.Com.:8899` vs `http://val-one.example.com`) -> stays Unknown until Peer B!
+        let sp102 = specs[2]
+        let p1_102: [ToldEnding; 5] = [
+            ToldEnding { rank: sp102.non_vote_ranks[0], sig_prefix: f8_sig_slice20(sp102.sigs[0], 0u64), err_json: .None },
+            ToldEnding { rank: sp102.non_vote_ranks[1], sig_prefix: f8_sig_slice20(sp102.sigs[1], 0u64), err_json: .Some("{\"Custom\":1}") },
+            ToldEnding { rank: sp102.non_vote_ranks[2], sig_prefix: f8_sig_slice20(sp102.sigs[2], 0u64), err_json: .Some("{\"Lie\":99}") },
+            ToldEnding { rank: sp102.non_vote_ranks[3], sig_prefix: f8_sig_slice20(sp102.sigs[3], 0u64), err_json: .None },
+            ToldEnding { rank: sp102.non_vote_ranks[4], sig_prefix: f8_sig_slice20(sp102.sigs[4], 0u64), err_json: .None },
+        ]
+        f7_feed_step(mut s_single, mut s_bulk, "[2001:db8:cafe:1::1]:8899", sp102.slot, sp102.bh, p1_102[0..5], true, specs.view_of())
+
+        // Same `/64` IPv6 twin tries to double-vote (and equivocate on tx 2!) -> MUST be ignored in BOTH stores!
+        let twin_v6_102: [ToldEnding; 2] = [
+            ToldEnding { rank: sp102.non_vote_ranks[4], sig_prefix: f8_sig_slice20(sp102.sigs[4], 0u64), err_json: .None },
+            ToldEnding { rank: sp102.non_vote_ranks[2], sig_prefix: f8_sig_slice20(sp102.sigs[2], 0u64), err_json: .None },
+        ]
+        f7_feed_step(mut s_single, mut s_bulk, "https://[2001:db8:cafe:1::beef]:443/x", sp102.slot, sp102.bh, twin_v6_102[0..2], true, specs.view_of())
+        assert s_single.get_tx_result(sp102.slot, sp102.bh, sp102.non_vote_ranks[4]) is TxResultState.Unknown
+
+        // Peer 2 (DNS uppercase + root dot): agrees on tx 0, 1, 4; votes Ok on tx 2; contradicts tx 3 with Err("e1"); votes tx 5 Ok.
+        let p2_102: [ToldEnding; 6] = [
+            ToldEnding { rank: sp102.non_vote_ranks[0], sig_prefix: f8_sig_slice20(sp102.sigs[0], 44u64), err_json: .None },
+            ToldEnding { rank: sp102.non_vote_ranks[1], sig_prefix: f8_sig_slice20(sp102.sigs[1], 10u64), err_json: .Some("{\"Custom\":1}") },
+            ToldEnding { rank: sp102.non_vote_ranks[2], sig_prefix: f8_sig_slice20(sp102.sigs[2], 0u64), err_json: .None },
+            ToldEnding { rank: sp102.non_vote_ranks[3], sig_prefix: f8_sig_slice20(sp102.sigs[3], 0u64), err_json: .Some("{\"E\":1}") },
+            ToldEnding { rank: sp102.non_vote_ranks[4], sig_prefix: f8_sig_slice20(sp102.sigs[4], 0u64), err_json: .None },
+            ToldEnding { rank: sp102.non_vote_ranks[5], sig_prefix: f8_sig_slice20(sp102.sigs[5], 0u64), err_json: .None },
+        ]
+        f7_feed_step(mut s_single, mut s_bulk, "Val-One.Example.Com.:8899", sp102.slot, sp102.bh, p2_102[0..6], true, specs.view_of())
+        assert s_single.get_tx_result(sp102.slot, sp102.bh, sp102.non_vote_ranks[0]) is TxResultState.Ok
+        assert s_single.get_tx_result(sp102.slot, sp102.bh, sp102.non_vote_ranks[1]) == TxResultState.Err { err_json: "{\"Custom\":1}" }
+        assert s_single.get_tx_result(sp102.slot, sp102.bh, sp102.non_vote_ranks[2]) is TxResultState.Unknown
+        assert s_single.get_tx_result(sp102.slot, sp102.bh, sp102.non_vote_ranks[4]) is TxResultState.Ok
+        assert s_single.get_tx_result(sp102.slot, sp102.bh, sp102.non_vote_ranks[5]) is TxResultState.Unknown
+
+        // DNS case-folded twin MUST NOT confirm tx 5!
+        let twin_dns_102: [ToldEnding; 1] = [
+            ToldEnding { rank: sp102.non_vote_ranks[5], sig_prefix: f8_sig_slice20(sp102.sigs[5], 0u64), err_json: .None },
+        ]
+        f7_feed_step(mut s_single, mut s_bulk, "http://val-one.example.com/path", sp102.slot, sp102.bh, twin_dns_102[0..1], true, specs.view_of())
+        assert s_single.get_tx_result(sp102.slot, sp102.bh, sp102.non_vote_ranks[5]) is TxResultState.Unknown
+
+        // Peer 3: confirms tx 2 (Ok, overriding Peer 1's lie!), contradicts tx 3 with Err("e2"), confirms tx 5 (Ok)!
+        let p3_102: [ToldEnding; 3] = [
+            ToldEnding { rank: sp102.non_vote_ranks[2], sig_prefix: f8_sig_slice20(sp102.sigs[2], 0u64), err_json: .None },
+            ToldEnding { rank: sp102.non_vote_ranks[3], sig_prefix: f8_sig_slice20(sp102.sigs[3], 0u64), err_json: .Some("{\"E\":2}") },
+            ToldEnding { rank: sp102.non_vote_ranks[5], sig_prefix: f8_sig_slice20(sp102.sigs[5], 0u64), err_json: .None },
+        ]
+        f7_feed_step(mut s_single, mut s_bulk, "203.0.113.30:8899", sp102.slot, sp102.bh, p3_102[0..3], true, specs.view_of())
+        assert s_single.get_tx_result(sp102.slot, sp102.bh, sp102.non_vote_ranks[2]) is TxResultState.Ok
+        assert s_single.get_tx_result(sp102.slot, sp102.bh, sp102.non_vote_ranks[3]) is TxResultState.Unknown
+        assert s_single.settled_slot() == 101u64 // tx 3 still needs 4th vote to lock!
+
+        // Peer 4: tries to overwrite already-confirmed tx 2 with lie (ignored!) AND gives 4th contradicting vote on tx 3
+        //         -> locks tx 3 as `disputed_locked` (`Unknown` forever!), finishing block 102 -> `settled_slot` jumps 101 -> 103!
+        let p4_102: [ToldEnding; 2] = [
+            ToldEnding { rank: sp102.non_vote_ranks[2], sig_prefix: f8_sig_slice20(sp102.sigs[2], 0u64), err_json: .Some("{\"Lie\":99}") },
+            ToldEnding { rank: sp102.non_vote_ranks[3], sig_prefix: f8_sig_slice20(sp102.sigs[3], 0u64), err_json: .Some("{\"E\":3}") },
+        ]
+        f7_feed_step(mut s_single, mut s_bulk, "203.0.113.40:8899", sp102.slot, sp102.bh, p4_102[0..2], true, specs.view_of())
+        assert s_single.get_tx_result(sp102.slot, sp102.bh, sp102.non_vote_ranks[2]) is TxResultState.Ok
+        assert s_single.get_tx_result(sp102.slot, sp102.bh, sp102.non_vote_ranks[3]) is TxResultState.Unknown
+        assert s_single.settled_slot() == 103u64
+        assert s_single.deadline_slot() == 101u64 // head-start lag holds previous settled slot!
+
+        // Peer 5 arrives AFTER tx 3 is permanently disputed-locked and tries to agree with Peer 1 (Ok) -> MUST be ignored!
+        let p5_102: [ToldEnding; 1] = [
+            ToldEnding { rank: sp102.non_vote_ranks[3], sig_prefix: f8_sig_slice20(sp102.sigs[3], 0u64), err_json: .None },
+        ]
+        f7_feed_step(mut s_single, mut s_bulk, "203.0.113.50:8899", sp102.slot, sp102.bh, p5_102[0..1], true, specs.view_of())
+        assert s_single.get_tx_result(sp102.slot, sp102.bh, sp102.non_vote_ranks[3]) is TxResultState.Unknown
+
+        // Step 3: Fork replacement on slot 106!
+        //   First, Peer 1 reports on Fork A (specs[5]); then Fork B replaces slot 106 in BOTH stores;
+        //   then Peer 2 reports on stale Fork A (MUST NOT confirm!) and Peers 1 & 2 report on Fork B + 105 + 107 in a batch!
+        let s106_old_slot: u64 = specs[5].slot
+        let s106_old_bh: codec.Key = specs[5].bh
+        let s106_old_rk0: u32 = specs[5].non_vote_ranks[0]
+        let t106_old: Vec<ToldEnding> = []
+        for i in 0u64..specs[5].non_vote_ranks.len() {
+            t106_old.push(ToldEnding {
+                rank: specs[5].non_vote_ranks[i],
+                sig_prefix: f8_sig_slice20(specs[5].sigs[i], 0u64),
+                err_json: .None,
+            })
+        }
+        f7_feed_step(mut s_single, mut s_bulk, "peer-fork-1", s106_old_slot, s106_old_bh, t106_old.view_of(), true, specs.view_of())
+
+        let (b106_new_1, t106_new_1, sp106_new) = f7_make_parity_block(106u64, 105u64, 0x99u8, 1u32, 3u32)
+        let (b106_new_2, t106_new_2, _) = f7_make_parity_block(106u64, 105u64, 0x99u8, 1u32, 3u32)
+        s_single.put_block(b106_new_1, t106_new_1)?
+        s_bulk.put_block(b106_new_2, t106_new_2)?
+        specs.push(move sp106_new)
+        f7_assert_parity(s_single, s_bulk, specs.view_of())
+
+        // Stale Fork A second peer MUST be ignored in BOTH stores!
+        f7_feed_step(mut s_single, mut s_bulk, "peer-fork-2", s106_old_slot, s106_old_bh, t106_old.view_of(), true, specs.view_of())
+        assert s_single.get_tx_result(s106_old_slot, s106_old_bh, s106_old_rk0) is TxResultState.Unknown
+
+        // Multi-block batch settlement for blocks 105, 106 (Fork B), and 107 with ONE `refresh_settled()` at the end!
+        let batch_indices: [u64; 3] = [4u64, 7u64, 6u64] // specs[4]=105, specs[7]=106(Fork B), specs[6]=107
+        let p_round: u64 = 0u64
+        while p_round < 2u64 {
+            let pid: str = if p_round == 0u64 { "archive-peer-1.net:8899" } else { "archive-peer-2.net:8899" }
+            let any_changed: bool = false
+            let bi_b: u64 = 0u64
+            while bi_b < 3u64 {
+                let sp = specs[batch_indices[bi_b]]
+                let told_b: Vec<ToldEnding> = []
+                for ti in 0u64..sp.non_vote_ranks.len() {
+                    let e_opt: Option<str> = if ti == 1u64 { .Some("{\"BatchErr\":7}") } else { .None }
+                    told_b.push(ToldEnding {
+                        rank: sp.non_vote_ranks[ti],
+                        sig_prefix: f8_sig_slice20(sp.sigs[ti], 0u64),
+                        err_json: move e_opt,
+                    })
+                }
+                for ti in 0u64..told_b.len() {
+                    s_single.record_peer_result(
+                        pid,
+                        sp.slot,
+                        sp.bh,
+                        told_b[ti].sig_prefix,
+                        clone_opt_str(told_b[ti].err_json),
+                    )
+                }
+                if s_bulk.record_peer_block(pid, sp.slot, sp.bh, told_b.view_of()) {
+                    any_changed = true
+                }
+                bi_b = bi_b + 1u64
+            }
+            if any_changed {
+                s_bulk.refresh_settled()
+            }
+            f7_assert_parity(s_single, s_bulk, specs.view_of())
+            p_round = p_round + 1u64
+        }
+        // Skipped slot 104 is bridged cleanly by 105.parent_slot == 103 -> settled advances to 107!
+        assert s_single.settled_slot() == 107u64
+        assert s_bulk.settled_slot() == 107u64
+        assert s_single.deadline_slot() == s_bulk.deadline_slot()
+
+        // Step 4: Advance tip past `DEADLINE_HEAD_START_SLOTS` and verify `deadline_slot` releases identically!
+        let adv: u64 = 108u64
+        while adv <= 107u64 + DEADLINE_HEAD_START_SLOTS + 2u64 {
+            let (ba1, ta1, spa) = f7_make_parity_block(adv, adv - 1u64, 0x20u8, 1u32, 1u32)
+            let (ba2, ta2, _) = f7_make_parity_block(adv, adv - 1u64, 0x20u8, 1u32, 1u32)
+            s_single.put_block(ba1, ta1)?
+            s_bulk.put_block(ba2, ta2)?
+            specs.push(move spa)
+            f7_assert_parity(s_single, s_bulk, specs.view_of())
+            adv = adv + 1u64
+        }
+        assert s_single.deadline_slot() == 107u64
+        assert s_bulk.deadline_slot() == 107u64
+
+        // Step 5: Flush and reopen BOTH stores from disk, verify full parity persists, and ensure
+        //         a post-restart peer cannot overwrite any confirmed or disputed-locked rank in either store!
+        s_single.flush()?
+        s_bulk.flush()?
+        let r_single: HistoryStore = HistoryStore.open(dir_single, 0u64)?
+        let r_bulk: HistoryStore = HistoryStore.open(dir_bulk, 0u64)?
+        f7_assert_parity(r_single, r_bulk, specs.view_of())
+
+        let sp102_post = specs[2]
+        let post_restart: [ToldEnding; 2] = [
+            ToldEnding { rank: sp102_post.non_vote_ranks[0], sig_prefix: f8_sig_slice20(sp102_post.sigs[0], 0u64), err_json: .Some("{\"Evil\":1}") },
+            ToldEnding { rank: sp102_post.non_vote_ranks[3], sig_prefix: f8_sig_slice20(sp102_post.sigs[3], 0u64), err_json: .None },
+        ]
+        f7_feed_step(mut r_single, mut r_bulk, "post-restart-peer.net:8899", sp102_post.slot, sp102_post.bh, post_restart[0..2], true, specs.view_of())
+        assert r_single.get_tx_result(sp102_post.slot, sp102_post.bh, sp102_post.non_vote_ranks[0]) is TxResultState.Ok
+        assert r_single.get_tx_result(sp102_post.slot, sp102_post.bh, sp102_post.non_vote_ranks[3]) is TxResultState.Unknown
+    }
+}

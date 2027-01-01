@@ -68,10 +68,10 @@ test("an answer is its result, or what is wrong with the question, and a long on
 });
 
 test("every name on the page is a method that our server knows, once", () => {
-  const server = readFileSync(resolve(ROOT, "state/src/rpc.rs"), "utf8");
+  const server = /SUPPORTED_HTTP_METHODS: [^=]+= \[([^\]]+)\]/.exec(readFileSync(resolve(ROOT, "state/app/rpc_router.blood"), "utf8"))![1];
   assert.equal(new Set(METHODS.map(({ name }) => name)).size, 71);
   assert.equal(METHODS.length, 71);
-  for (const { name } of METHODS) assert.ok([" =>", " | "].some((after) => server.includes(`"${name}"${after}`)), `${name} is not in state/src/rpc.rs`);
+  for (const { name } of METHODS) assert.ok(server.includes(`"${name}",`), `${name} is not in state/app/rpc_router.blood`);
   assert.deepEqual(METHODS.filter(sends).map(({ name }) => name).sort(), ["sendBundle", "sendJitoTransaction", "sendTransaction"]);
   const of = (name: string) => METHODS.find((method) => method.name === name)!;
   assert.deepEqual(of("getSlot").params(""), []);

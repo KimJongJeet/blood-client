@@ -13,10 +13,10 @@ const CHAPTERS = "src/components/docs/chapters";
 const pages = [...readdirSync(resolve(WEB, CHAPTERS)).filter((name) => name.endsWith(".tsx")).map((name) => `${CHAPTERS}/${name}`), "src/lib/docs/chapters.ts", "src/lib/road.ts"];
 
 test("every method that our server answers is in the docs, and no other", () => {
-  const server = read("../state/src/rpc.rs");
-  const arms = [...server.matchAll(/^ {12}((?:\| )?"[A-Za-z][A-Za-z0-9_]*"(?: \| "[A-Za-z][A-Za-z0-9_]*")*)(?: if [^\n]*)?(?: => |\n| =>)/gm)];
-  const answered = new Set(arms.flatMap(([, names]) => [...names.matchAll(/"([^"]+)"/g)].map(([, name]) => name)).filter((name) => /^(get|send|simulate|is|minimum|blood_)/.test(name)));
-  assert.ok(answered.size > 60, `only ${answered.size} methods were found in state/src/rpc.rs`);
+  const list = /SUPPORTED_HTTP_METHODS: \[str; (\d+)\] = \[([^\]]+)\]/.exec(read("../state/app/rpc_router.blood"))!;
+  const answered = new Set([...list[2].matchAll(/"([^"]+)"/g)].map(([, name]) => name));
+  assert.equal(answered.size, Number(list[1]));
+  assert.ok(answered.size > 60, `only ${answered.size} methods were found in state/app/rpc_router.blood`);
 
   const page = read(`${CHAPTERS}/BloodRpcApi.tsx`);
   const missing = [...answered].filter((name) => !page.includes(name));

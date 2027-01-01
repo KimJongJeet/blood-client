@@ -1,0 +1,669 @@
+/// Transaction wire decoding, raw message slicing, RFC 8032 Ed25519 signature verification,
+/// static account-lock sanitization, Jito tip scanning, URL parsing, and JSON utilities.
+namespace send
+
+pub const MAX_BASE64_TX_CHARS: u64 = 5_600
+pub const MAX_BASE58_TX_CHARS: u64 = 5_800
+pub const JITO_BUNDLE_ID_HEX_LEN: u64 = 64
+
+// ---------------------------------------------------------------------------
+// JSON Helpers (strict, ownership-safe, zero panics)
+// ---------------------------------------------------------------------------
+
+/// Deep-clones a `codec.JsonValue`.
+pub fn clone_json(v: codec.JsonValue) -> codec.JsonValue {
+    match v {
+        .Null => codec.JsonValue.Null,
+        .Bool(b) => codec.JsonValue.Bool(b),
+        .Int(n) => codec.JsonValue.Int(n),
+        .Uint(n) => codec.JsonValue.Uint(n),
+        .Float(f) => codec.JsonValue.Float(f),
+        .Str(s) => codec.JsonValue.Str(s.clone()),
+        .Array(items) => {
+            let out: Vec<codec.JsonValue> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(clone_json(items[i]))
+            }
+            codec.JsonValue.Array(move out)
+        },
+        .Object(fields) => {
+            let out: Vec<(str, codec.JsonValue)> = Vec.with_capacity(fields.len())
+            for i in 0..fields.len() {
+                out.push((fields[i].0.clone(), clone_json(fields[i].1)))
+            }
+            codec.JsonValue.Object(move out)
+        },
+    }
+}
+
+pub fn json_obj_get(obj: codec.JsonValue, key: str) -> Option<codec.JsonValue> {
+    match obj.get_field_view(key) {
+        .Some(v) => .Some(clone_json(v)),
+        .None => .None,
+    }
+}
+
+pub fn json_arr_get(arr: codec.JsonValue, idx: u64) -> Option<codec.JsonValue> {
+    match arr.at_view(idx) {
+        .Some(v) => .Some(clone_json(v)),
+        .None => .None,
+    }
+}
+
+pub fn json_is_object(v: codec.JsonValue) -> bool {
+    v is .Object(_)
+}
+
+pub fn json_is_array(v: codec.JsonValue) -> bool {
+    v is .Array(_)
+}
+
+pub fn json_array_len(v: codec.JsonValue) -> Option<u64> {
+    match v {
+        .Array(items) => .Some(items.len()),
+        _ => .None,
+    }
+}
+
+pub fn json_str_field(obj: codec.JsonValue, key: str) -> Option<str> {
+    match obj.get_field_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn json_bool_field(obj: codec.JsonValue, key: str) -> Option<bool> {
+    match obj.get_field_view(key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+pub fn json_u64_field(obj: codec.JsonValue, key: str) -> Option<u64> {
+    match obj.get_field_view(key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn json_obj_get_any(obj: codec.JsonValue, k1: str, k2: str) -> Option<codec.JsonValue> {
+    if json_obj_get(obj, k1) is .Some(v) {
+        return .Some(move v)
+    }
+    json_obj_get(obj, k2)
+}
+
+pub fn json_str_field_any(obj: codec.JsonValue, k1: str, k2: str) -> Option<str> {
+    if json_str_field(obj, k1) is .Some(s) {
+        return .Some(move s)
+    }
+    json_str_field(obj, k2)
+}
+
+pub fn json_u64_any(obj: codec.JsonValue, keys: [str]) -> Option<u64> {
+    for k in keys {
+        if json_u64_field(obj, k) is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+/// Reads an optional boolean field from a config object; returns `-32602` if present and non-null with wrong type.
+pub fn parse_opt_bool(cfg: Option<codec.JsonValue>, key: str, default_val: bool) -> bool fails { SendError } {
+    let .Some(obj) = cfg else { return default_val }
+    let .Some(val) = obj.get_field_view(key) else { return default_val }
+    if val.is_null() { return default_val }
+    let .Some(b) = val.as_bool() else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid parameter '$key': expected boolean", data: .None }
+    }
+    b
+}
+
+/// Reads an optional boolean field preserving explicit presence (`.None` when omitted or null).
+pub fn parse_opt_bool_present(cfg: Option<codec.JsonValue>, key: str) -> Option<bool> fails { SendError } {
+    let .Some(obj) = cfg else { return .None }
+    let .Some(val) = obj.get_field_view(key) else { return .None }
+    if val.is_null() { return .None }
+    let .Some(b) = val.as_bool() else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid parameter '$key': expected boolean", data: .None }
+    }
+    .Some(b)
+}
+
+/// Reads an optional `u64` field from a config object; returns `-32602` if present and non-null with wrong type.
+pub fn parse_opt_u64(cfg: Option<codec.JsonValue>, key: str) -> Option<u64> fails { SendError } {
+    let .Some(obj) = cfg else { return .None }
+    let .Some(val) = obj.get_field_view(key) else { return .None }
+    if val.is_null() { return .None }
+    let .Some(n) = val.as_u64() else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid parameter '$key': expected unsigned integer", data: .None }
+    }
+    .Some(n)
+}
+
+/// Reads an optional commitment field; validates `"processed"`, `"confirmed"`, or `"finalized"`.
+pub fn parse_opt_commitment(cfg: Option<codec.JsonValue>, key: str) -> Option<str> fails { SendError } {
+    let .Some(obj) = cfg else { return .None }
+    let .Some(val) = obj.get_field_view(key) else { return .None }
+    if val.is_null() { return .None }
+    let .Some(s) = val.as_str() else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid parameter '$key': expected commitment string", data: .None }
+    }
+    if s == "processed" || s == "confirmed" || s == "finalized" {
+        return .Some(move s)
+    }
+    fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid commitment '$s': expected processed, confirmed, or finalized", data: .None }
+}
+
+/// Reads an optional transaction encoding (`"base64"` or `"base58"`); rejects all other types/values with `-32602`.
+pub fn parse_opt_tx_encoding(cfg: Option<codec.JsonValue>) -> Option<str> fails { SendError } {
+    let .Some(obj) = cfg else { return .None }
+    let .Some(val) = obj.get_field_view("encoding") else { return .None }
+    if val.is_null() { return .None }
+    let .Some(s) = val.as_str() else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Unsupported encoding: use \"base64\" or \"base58\"", data: .None }
+    }
+    if s == "base64" || s == "base58" {
+        return .Some(move s)
+    }
+    fail SendError { code: ERR_INVALID_PARAMS, message: "Unsupported encoding: use \"base64\" or \"base58\"", data: .None }
+}
+
+/// Merges fields of `override_obj` into a clone of `base_obj`, overwriting matching keys in place.
+pub fn merge_json_objects(base_obj: codec.JsonValue, override_obj: codec.JsonValue) -> codec.JsonValue {
+    let fields: Vec<(str, codec.JsonValue)> = match base_obj {
+        .Object(fs) => {
+            let out: Vec<(str, codec.JsonValue)> = Vec.with_capacity(fs.len())
+            for i in 0..fs.len() {
+                out.push((fs[i].0.clone(), clone_json(fs[i].1)))
+            }
+            out
+        },
+        _ => [],
+    }
+    if override_obj is .Object(ovs) {
+        for i in 0..ovs.len() {
+            let k = ovs[i].0
+            let replaced = false
+            for j in 0..fields.len() {
+                if fields[j].0 == k {
+                    fields[j] = (k.clone(), clone_json(ovs[i].1))
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                fields.push((k.clone(), clone_json(ovs[i].1)))
+            }
+        }
+    }
+    codec.JsonValue.Object(move fields)
+}
+
+/// Lowercases ASCII bytes of `s`.
+pub fn to_ascii_lower(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b | 0x20u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Case-insensitive substring check on ASCII strings.
+pub fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let h = to_ascii_lower(haystack)
+    let n = to_ascii_lower(needle)
+    let hb: [u8] = h
+    let nb: [u8] = n
+    std.bytes.find(hb, 0, hb.len(), nb) < hb.len()
+}
+
+/// Sanitizes error text by replacing control characters and capping length at 240 bytes.
+pub fn sanitize_error_message(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(std.num.min(bytes.len(), 240))
+    let count: u64 = 0
+    for b in bytes {
+        if count >= 240 { break }
+        if b < 0x20 || b == 0x7f {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        count += 1
+    }
+    let s = (std.bytes.Bytes.into_str(move out) ?? "").trim().clone()
+    if s.is_empty() { "RPC request failed" } else { s }
+}
+
+// ---------------------------------------------------------------------------
+// Wire Transaction Decoding & Exact Message Slicing
+// ---------------------------------------------------------------------------
+
+priv fn validate_wire_length(bytes: [u8]) fails { SendError } {
+    if bytes.is_empty() {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Transaction size must be between 1 and 1232 bytes", data: .None }
+    }
+    let is_v1 = bytes[0] == codec.TX_V1_PREFIX
+    let max_bytes = if is_v1 { codec.MAX_V1_TX_BYTES } else { codec.MAX_LEGACY_TX_BYTES }
+    if bytes.len() > max_bytes {
+        let msg = if is_v1 {
+            "Version 1 transaction size must be between 1 and 4096 bytes"
+        } else {
+            "Transaction size must be between 1 and 1232 bytes"
+        }
+        fail SendError { code: ERR_INVALID_PARAMS, message: msg, data: .None }
+    }
+}
+
+priv fn decode_b64_wire(encoded: str) -> Vec<u8> fails { SendError } {
+    if encoded.is_empty() || encoded.len() > MAX_BASE64_TX_CHARS {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid base64 transaction payload", data: .None }
+    }
+    let bytes = try {
+        codec.base64_decode(encoded)?
+    } catch {
+        _ => fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid base64 transaction payload", data: .None },
+    }
+    validate_wire_length(bytes.view_of())?
+    bytes
+}
+
+priv fn decode_b58_wire(encoded: str) -> Vec<u8> fails { SendError } {
+    if encoded.is_empty() || encoded.len() > MAX_BASE58_TX_CHARS {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid base58 transaction payload", data: .None }
+    }
+    let bytes = try {
+        codec.base58_decode(encoded)?
+    } catch {
+        _ => fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid base58 transaction payload", data: .None },
+    }
+    validate_wire_length(bytes.view_of())?
+    bytes
+}
+
+priv fn wire_parses_cleanly(wire: [u8]) -> bool {
+    let parsed = try codec.parse_transaction(wire)
+    parsed is .Ok(_)
+}
+
+/// Decodes a base64 (default or explicit) or base58 Solana wire transaction and enforces
+/// `MAX_LEGACY_TX_BYTES = 1232` (legacy/v0) or `MAX_V1_TX_BYTES = 4096` (v1 `0x81`).
+pub fn decode_tx_wire(encoded: str, explicit_encoding: Option<str>) -> Vec<u8> fails { SendError } {
+    let trimmed = encoded.trim()
+    if trimmed.is_empty() {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Transaction must be a non-empty encoded string", data: .None }
+    }
+    match explicit_encoding {
+        .Some(enc) => {
+            if enc == "base64" {
+                return decode_b64_wire(trimmed)?
+            }
+            if enc == "base58" {
+                return decode_b58_wire(trimmed)?
+            }
+            fail SendError { code: ERR_INVALID_PARAMS, message: "Unsupported encoding: use \"base64\" or \"base58\"", data: .None }
+        },
+        .None => {
+            let b64_res = try decode_b64_wire(trimmed)
+            if b64_res is .Ok(b64) {
+                if wire_parses_cleanly(b64.view_of()) {
+                    return b64
+                }
+            }
+            let b58_res = try decode_b58_wire(trimmed)
+            if b58_res is .Ok(b58) {
+                if wire_parses_cleanly(b58.view_of()) {
+                    return b58
+                }
+            }
+            fail SendError { code: ERR_INVALID_PARAMS, message: "Unable to decode Solana transaction (base64 or base58)", data: .None }
+        },
+    }
+}
+
+/// Parses raw wire bytes into a `codec.ParsedTx`, mapping any `CodecError` to `-32602`.
+pub fn parse_tx_wire(raw: [u8]) -> codec.ParsedTx fails { SendError } {
+    validate_wire_length(raw)?
+    try {
+        codec.parse_transaction(raw)?
+    } catch {
+        codec.CodecError.InvalidTx { msg } => fail SendError { code: ERR_INVALID_PARAMS, message: msg.clone(), data: .None },
+        codec.CodecError.Truncated { .. } => fail SendError { code: ERR_INVALID_PARAMS, message: "Truncated Solana transaction payload", data: .None },
+        _ => fail SendError { code: ERR_INVALID_PARAMS, message: "Malformed Solana transaction payload", data: .None },
+    }
+}
+
+/// Extracts the primary (first) transaction signature and rejects all-zero signatures with `-32602`.
+pub fn extract_first_tx_signature(raw: [u8]) -> codec.Signature fails { SendError } {
+    let tx = parse_tx_wire(raw)?
+    if tx.signatures.is_empty() {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Transaction contains no signatures", data: .None }
+    }
+    let sig = tx.signatures[0]
+    let non_zero = false
+    for b in sig.bytes {
+        if b != 0 {
+            non_zero = true
+            break
+        }
+    }
+    if !non_zero {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Transaction must have a non-zero first signature", data: .None }
+    }
+    sig
+}
+
+/// Returns the `(start, end)` byte range inside `raw` containing the exact serialized Solana
+/// message bytes signed by every required signer:
+/// - Legacy & Version 0: `raw[short_vec_len_bytes + sig_count * 64 .. raw.len()]`
+/// - SIMD-0385 Version 1 (`0x81`): `raw[0 .. raw.len() - num_required_signatures * 64]`
+pub fn tx_message_byte_range(raw: [u8], tx: codec.ParsedTx) -> (u64, u64) fails { SendError } {
+    let n_sigs = tx.num_required_signatures.to_u64()
+    if n_sigs == 0 || tx.signatures.len() != n_sigs || tx.account_keys.len() < n_sigs {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Malformed Solana transaction signature header", data: .None }
+    }
+    let sig_bytes = n_sigs * 64
+    if tx.version == codec.TX_VERSION_V1 {
+        if raw.len() <= sig_bytes || raw[0] != codec.TX_V1_PREFIX {
+            fail SendError { code: ERR_INVALID_PARAMS, message: "Malformed SIMD-0385 v1 transaction layout", data: .None }
+        }
+        return (0u64, raw.len() - sig_bytes)
+    }
+    let r = std.bytes.Reader.new(raw)
+    let wire_sig_count = try {
+        codec.read_short_vec_len(mut r)?
+    } catch {
+        _ => fail SendError { code: ERR_INVALID_PARAMS, message: "Malformed Solana transaction signature count", data: .None },
+    }
+    if wire_sig_count != n_sigs {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Signature count mismatch in transaction header", data: .None }
+    }
+    let msg_start = r.pos() + sig_bytes
+    if msg_start >= raw.len() {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Truncated Solana transaction message", data: .None }
+    }
+    (msg_start, raw.len())
+}
+
+/// Real RFC 8032 Ed25519 verification (`hash.ed25519_verify`) of EVERY required signer's signature
+/// over the exact raw serialized message bytes (Legacy, Version 0, AND SIMD-0385 Version 1 trailing signatures).
+/// Returns `SendError { code: -32003 (`ERR_SIG_VERIFY_FAILED`), ... }` if ANY required signature fails.
+pub fn verify_tx_signatures(raw: [u8]) -> codec.ParsedTx fails { SendError } {
+    let tx = parse_tx_wire(raw)?
+    let (msg_start, msg_end) = tx_message_byte_range(raw, tx)?
+    let msg = raw[msg_start..msg_end]
+    let n_sigs = tx.num_required_signatures.to_u64()
+    for i in 0..n_sigs {
+        let pubkey = tx.account_keys[i].bytes
+        let sig = tx.signatures[i].bytes
+        if !hash.ed25519_verify(pubkey, msg, sig) {
+            fail SendError {
+                code: ERR_SIG_VERIFY_FAILED,
+                message: "Transaction signature verification failure",
+                data: .None,
+            }
+        }
+    }
+    tx
+}
+
+/// Validates static account-lock constraints matching Solana runtime sanitization:
+/// - No duplicate static account keys (`AccountLoadedTwice`)
+/// - Total static + ALT-loaded account locks <= `MAX_ACCOUNT_LOCKS` (64)
+/// - Every instruction `program_id_index` and account index is in bounds, and `program_id_index` is not the fee payer (index 0)
+pub fn validate_tx_account_locks(tx: codec.ParsedTx) -> Option<str> {
+    let static_count = tx.account_keys.len()
+    if static_count == 0 {
+        return .Some("SanitizeFailure")
+    }
+    // Check for duplicate static keys (O(n^2) with n <= 64 -> at most 2016 comparisons).
+    for i in 0..static_count {
+        for j in (i + 1)..static_count {
+            if tx.account_keys[i] == tx.account_keys[j] {
+                return .Some("AccountLoadedTwice")
+            }
+        }
+    }
+    // Compute total loaded account count including ALT writable + readonly indexes.
+    // Enforce non-empty ALT entries and reject duplicate table indexes within the same lookup.
+    let total_keys = static_count
+    for alt in tx.address_table_lookups {
+        let w_len = alt.writable_indexes.len()
+        let r_len = alt.readonly_indexes.len()
+        if w_len == 0 && r_len == 0 {
+            return .Some("SanitizeFailure")
+        }
+        for i in 0..w_len {
+            let wi = alt.writable_indexes[i]
+            for j in (i + 1)..w_len {
+                if wi == alt.writable_indexes[j] { return .Some("AccountLoadedTwice") }
+            }
+            for j in 0..r_len {
+                if wi == alt.readonly_indexes[j] { return .Some("AccountLoadedTwice") }
+            }
+        }
+        for i in 0..r_len {
+            let ri = alt.readonly_indexes[i]
+            for j in (i + 1)..r_len {
+                if ri == alt.readonly_indexes[j] { return .Some("AccountLoadedTwice") }
+            }
+        }
+        total_keys = total_keys.saturating_add(w_len)
+        total_keys = total_keys.saturating_add(r_len)
+    }
+    if total_keys > codec.MAX_ACCOUNT_LOCKS {
+        return .Some("TooManyAccountLocks")
+    }
+    // Validate instruction program and account indices against total account key space.
+    for ix in tx.instructions {
+        let pidx = ix.program_id_index.to_u64()
+        if pidx >= static_count {
+            return .Some("SanitizeFailure")
+        }
+        if pidx == 0 {
+            return .Some("InvalidProgramForExecution")
+        }
+        for a in ix.accounts {
+            if a.to_u64() >= total_keys {
+                return .Some("SanitizeFailure")
+            }
+        }
+    }
+    .None
+}
+
+/// Returns `true` if any static account key in `raw` matches one of the 8 official Jito mainnet tip accounts.
+pub fn tx_contains_jito_tip(raw: [u8]) -> bool {
+    let .Ok(tx) = try codec.parse_transaction(raw) else { return false }
+    for key in tx.account_keys {
+        if is_jito_tip_account(key) {
+            return true
+        }
+    }
+    false
+}
+
+/// Encodes `wire_txs` into the binary `POST /market/rpc/simulate-bundle` payload format:
+/// `count: u8`, followed by `count` entries of `(tx_len: u32 LE, tx_bytes)`.
+pub fn encode_simulate_bundle_payload(wire_txs: [Vec<u8>]) -> Vec<u8> {
+    let count = std.num.min(wire_txs.len(), 255)
+    let total: u64 = 1
+    for i in 0..count {
+        total = total.saturating_add(4 + wire_txs[i].len())
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_byte(count.to_u8())
+    for i in 0..count {
+        out.push_u32_le(wire_txs[i].len().to_u32())
+        out.push_bytes(wire_txs[i].view_of())
+    }
+    out.into_vec()
+}
+
+/// Returns `true` iff `s` is a valid 64-character hexadecimal Jito bundle ID.
+pub fn is_valid_jito_bundle_id(s: str) -> bool {
+    if s.len() != JITO_BUNDLE_ID_HEX_LEN {
+        return false
+    }
+    let raw: [u8] = s
+    for b in raw {
+        let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !is_hex {
+            return false
+        }
+    }
+    true
+}
+
+/// Normalizes a Jito region hint (`"ams"`, `"london"`, `"newyork"`, `"fra"`, `"tyo"`, etc.).
+pub fn normalize_jito_region_hint(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let lower = to_ascii_lower(trimmed)
+    if lower == "ams" || lower == "amsterdam" {
+        return .Some("amsterdam")
+    }
+    if lower == "lon" || lower == "lhr" || lower == "london" {
+        return .Some("london")
+    }
+    if lower == "fra" || lower == "frankfurt" {
+        return .Some("frankfurt")
+    }
+    if lower == "ny" || lower == "nyc" || lower == "ewr" || lower == "new-york" || lower == "new_york" || lower == "newyork" {
+        return .Some("ny")
+    }
+    if lower == "tyo" || lower == "nrt" || lower == "hnd" || lower == "tok" || lower == "tokyo" {
+        return .Some("tokyo")
+    }
+    .Some(move lower)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP URL Parsing & Client POST Wrapper
+// ---------------------------------------------------------------------------
+
+pub struct ParsedHttpUrl {
+    pub is_https: bool
+    pub host: str
+    pub port: u16
+    pub base_path: str
+}
+
+priv fn parse_port_u16(slice: [u8]) -> Option<u16> {
+    if slice.is_empty() || slice.len() > 5 { return .None }
+    let acc: u64 = 0
+    for b in slice {
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    if acc == 0 || acc > 65_535 { return .None }
+    .Some(acc.to_u16())
+}
+
+/// Parses an `http://` or `https://` base URL into `(is_https, host, port, base_path)`.
+/// Supports IPv4 literals, `localhost`, bracketed IPv6 (`[::1]`), and domain hostnames.
+pub fn parse_http_url(url: str) -> ParsedHttpUrl fails { SendError } {
+    let trimmed = url.trim()
+    let raw: [u8] = trimmed
+    for b in raw {
+        if b <= 0x20 || b == 0x7f {
+            fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid character in URL", data: .None }
+        }
+    }
+    let is_https = false
+    let rest_start: u64 = 0
+    if raw.len() >= 8 && raw[0..8].eq(b"https://") {
+        is_https = true
+        rest_start = 8
+    } else if raw.len() >= 7 && raw[0..7].eq(b"http://") {
+        is_https = false
+        rest_start = 7
+    } else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "URL must start with http:// or https://", data: .None }
+    }
+    let slash = std.bytes.find_byte(raw, rest_start, raw.len(), '/')
+    let authority = raw[rest_start..slash]
+    if authority.is_empty() {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "URL missing host", data: .None }
+    }
+
+    let default_port: u16 = if is_https { 443u16 } else { 80u16 }
+    let host_bytes: [u8] = authority
+    let port: u16 = default_port
+
+    if authority[0] == '[' {
+        let close = std.bytes.find_byte(authority, 1, authority.len(), ']')
+        if close >= authority.len() || close == 1 {
+            fail SendError { code: ERR_INVALID_PARAMS, message: "Malformed IPv6 host in URL", data: .None }
+        }
+        host_bytes = authority[1..close]
+        if close + 1 < authority.len() {
+            if authority[close + 1] != ':' {
+                fail SendError { code: ERR_INVALID_PARAMS, message: "Malformed IPv6 port in URL", data: .None }
+            }
+            let .Some(p) = parse_port_u16(authority[(close + 2)..authority.len()]) else {
+                fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid port in URL", data: .None }
+            }
+            port = p
+        }
+    } else {
+        let colon = std.bytes.find_byte(authority, 0, authority.len(), ':')
+        if colon < authority.len() {
+            host_bytes = authority[0..colon]
+            let .Some(p) = parse_port_u16(authority[(colon + 1)..authority.len()]) else {
+                fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid port in URL", data: .None }
+            }
+            port = p
+        }
+    }
+
+    if host_bytes.is_empty() {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Empty host in URL", data: .None }
+    }
+    let host = try { std.bytes.to_str(host_bytes)? } catch {
+        _ => fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid UTF-8 in URL host", data: .None },
+    }
+
+    let path_end = raw.len()
+    while path_end > slash && raw[path_end - 1] == '/' {
+        path_end -= 1
+    }
+    let base_path = if slash < path_end {
+        try { std.bytes.to_str(raw[slash..path_end])? } catch {
+            _ => fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid UTF-8 in URL path", data: .None },
+        }
+    } else {
+        ""
+    }
+
+    ParsedHttpUrl { is_https, host: move host, port, base_path: move base_path }
+}
+
+/// Posts `body` to `base_url + path` over `http.http_client_post`.
+pub fn http_post_url(
+    base_url: str,
+    path: str,
+    body: [u8],
+    headers: Vec<(str, str)>,
+) -> http.HttpResponse needs { std.sys.Net } fails { http.HttpError } {
+    let parsed = match try parse_http_url(base_url) {
+        .Ok(p) => p,
+        .Err(e) => fail http.HttpError.Malformed { msg: e.message },
+    }
+    let full_path = if parsed.base_path.is_empty() {
+        if path.is_empty() { "/" } else { path.clone() }
+    } else {
+        "${parsed.base_path}$path"
+    }
+    http.http_client_post(parsed.host, parsed.port, full_path, body, headers)?
+}

@@ -1,0 +1,1227 @@
+/// (`state_app`) integration, engine stand-in, and audit regression tests.
+/// Kept strictly in `*_tests.blood` so release builds (`blood build state_app.main --release`)
+/// exclude all test code and test-only helpers cleanly.
+namespace state_app
+
+test "app: /state/health exposes effects LastWindow and heal silent/silentNow/asBefore/absentCorrected (6ab6dd5, 2f320cd, d0eca0f, a9ee2b5)" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bs_m7_health")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        let s = StateServer.open(cfg)?
+
+        // A6: sync `StateServer.open` anchors `last_window` at real startup clock (not `0u64`)!
+        assert s.last_window.recorded_at_ns > 0u64
+        let live_now_ns = std.sys.Clock.now()
+        let h_boot = parse_json_body(s.handle_http_request(make_req("GET", "/state/health", "", [], []), false, live_now_ns + 50_000_000u64, 1000u64))
+        if json_field(h_boot, "effects") is .Some(ev) {
+            assert json_field(ev, "from") is .Some(v) && v.as_u64() == .Some(0u64)
+            assert json_field(ev, "to") is .Some(v) && v.as_u64() == .Some(0u64)
+            assert json_field(ev, "transactions") is .Some(v) && v.as_u64() == .Some(0u64)
+            assert json_field(ev, "told") is .Some(v) && v.as_u64() == .Some(0u64)
+            assert json_field(ev, "ageSeconds") is .Some(.Float(ag)) && ag >= 0.04 && ag < 60.0
+        } else {
+            assert false
+        }
+
+        let ka = test_key(0x71u8, 1u64)
+        let kb = test_key(0x72u8, 2u64)
+        let kc = test_key(0x73u8, 3u64)
+        let kd = test_key(0x74u8, 4u64)
+
+        let acct_a = codec.StoredAccount { lamports: 1_111u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }
+        let acct_b = codec.StoredAccount { lamports: 2_222u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }
+        let acct_c = codec.StoredAccount { lamports: 3_333u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }
+
+        let lth = hash.LtHash.identity()
+        lth.add_account(ka.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_111u64, false, [])
+        lth.add_account(kb.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 2_222u64, false, [])
+        s.rpc_ctx.store.write_base_shard(accounts.key_shard(ka), [(ka, accounts.clone_stored_account(acct_a))])?
+        s.rpc_ctx.store.write_base_shard(accounts.key_shard(kb), [(kb, accounts.clone_stored_account(acct_b))])?
+        s.rpc_ctx.store.commit_full_base(100u64, lth)?
+        s.rpc_ctx.exact = tap.ExactState.new(100u64, 100u64)
+        s.rpc_ctx.exact.seed_full_accounts([ka, kb])
+
+        // 1. Initial `/state/health`: `effects` is `[0, 0, 0, 0]` with `ageSeconds > 0.0` (6ab6dd5)!
+        let h0 = parse_json_body(s.handle_http_request(make_req("GET", "/state/health", "", [], []), false, 5_000_000u64, 1000u64))
+        let eff0 = json_field(h0, "effects")
+        assert eff0 is .Some(_)
+        if eff0 is .Some(ev) {
+            assert json_field(ev, "from") is .Some(v) && v.as_u64() == .Some(0u64)
+            assert json_field(ev, "to") is .Some(v) && v.as_u64() == .Some(0u64)
+            assert json_field(ev, "transactions") is .Some(v) && v.as_u64() == .Some(0u64)
+            assert json_field(ev, "told") is .Some(v) && v.as_u64() == .Some(0u64)
+            assert json_field(ev, "ageSeconds") is .Some(.Float(ag)) && ag > 0.0
+        }
+
+        // 2. Record a judged transaction window [100, 104] (4 txs, 4 told) -> `/state/health` reports it!
+        s.note_effects_window(100u64, 104u64, 4u64, 4u64, 10_000_000u64)
+        let h1 = parse_json_body(s.handle_http_request(make_req("GET", "/state/health", "", [], []), false, 60_000_000u64, 1050u64))
+        if json_field(h1, "effects") is .Some(ev) {
+            assert json_field(ev, "from") is .Some(v) && v.as_u64() == .Some(100u64)
+            assert json_field(ev, "to") is .Some(v) && v.as_u64() == .Some(104u64)
+            assert json_field(ev, "transactions") is .Some(v) && v.as_u64() == .Some(4u64)
+            assert json_field(ev, "told") is .Some(v) && v.as_u64() == .Some(4u64)
+            assert json_field(ev, "ageSeconds") is .Some(.Float(ag)) && ag > 0.0
+        } else {
+            assert false
+        }
+
+        // 3. Apply layer (100 -> 200) adding C = 3_333 and listing unchanged A = 1_111 (`asBefore == 1`)!
+        let _ = s.rpc_ctx.store.apply_layer(accounts.LayerBatch {
+            base_slot: 100u64,
+            slot: 200u64,
+            changes: [
+                accounts.AccountChange { key: ka, account: .Some(accounts.clone_stored_account(acct_a)) },
+                accounts.AccountChange { key: kc, account: .Some(accounts.clone_stored_account(acct_c)) },
+            ],
+            expected_lthash: .None,
+        })?
+        let rep200 = s.rpc_ctx.exact.step_layer_exact(100u64, 200u64, [ka, kc], [], [kc], false)
+        assert rep200.as_before == 1u64
+
+        // 4. Overlook A (row_slot 100 < newest 200) on `POST /state/accounts`:
+        //    MUST still return A with lamports 1_111 AND increment `heal.absentCorrected` to 1!
+        assert s.rpc_ctx.store.overlook_for_tests(ka) is .None
+        let body_str = "${codec.key_to_base58(ka)}\n${codec.key_to_base58(kb)}\n${codec.key_to_base58(kd)}"
+        let r_post = s.handle_http_request(make_req("POST", "/state/accounts", "", [], std.bytes.of_str(body_str)), true, 70_000_000u64, 1060u64)
+        assert r_post.status == 200u16
+        let pj = parse_json_body(r_post)
+        assert json_field(pj, "exactSlot") is .Some(v) && v.as_u64() == .Some(200u64)
+        if json_field(pj, "accounts") is .Some(.Array(items)) {
+            assert items.len() == 3u64
+            // A recovered by second plain read!
+            assert json_field(items[0], "exact") is .Some(.Bool(true))
+            assert json_field(items[0], "account") is .Some(.Object(_))
+            if json_field(items[0], "account") is .Some(aa) {
+                assert json_field(aa, "lamports") is .Some(lv) && lv.as_u64() == .Some(1_111u64)
+            }
+            // B present!
+            if json_field(items[1], "account") is .Some(ab) {
+                assert json_field(ab, "lamports") is .Some(lv) && lv.as_u64() == .Some(2_222u64)
+            }
+            // D genuinely absent!
+            assert json_field(items[2], "account") is .Some(.Null)
+        } else {
+            assert false
+        }
+
+        // 5. Overlook C (row_slot 200 == newest 200): MUST recover C, NOT increment `absentCorrected`!
+        assert s.rpc_ctx.store.overlook_for_tests(kc) is .None
+        let r_post_c = s.handle_http_request(make_req("POST", "/state/accounts", "", [], std.bytes.of_str(codec.key_to_base58(kc))), true, 71_000_000u64, 1061u64)
+        assert r_post_c.status == 200u16
+        let pjc = parse_json_body(r_post_c)
+        if json_field(pjc, "accounts") is .Some(.Array(items)) {
+            if json_field(items[0], "account") is .Some(ac) {
+                assert json_field(ac, "lamports") is .Some(lv) && lv.as_u64() == .Some(3_333u64)
+            } else { assert false }
+        } else { assert false }
+
+        // 6. Verify `/state/health` reports `heal.{absentCorrected: 1, asBefore: 1, silent: 0, silentNow: 0}`!
+        let h2 = parse_json_body(s.handle_http_request(make_req("GET", "/state/health", "", [], []), false, 80_000_000u64, 1070u64))
+        if json_field(h2, "heal") is .Some(hv) {
+            assert json_field(hv, "exactSlot") is .Some(v) && v.as_u64() == .Some(200u64)
+            assert json_field(hv, "absentCorrected") is .Some(v) && v.as_u64() == .Some(1u64)
+            assert json_field(hv, "asBefore") is .Some(v) && v.as_u64() == .Some(1u64)
+            assert json_field(hv, "silent") is .Some(v) && v.as_u64() == .Some(0u64)
+            assert json_field(hv, "silentNow") is .Some(v) && v.as_u64() == .Some(0u64)
+        } else {
+            assert false
+        }
+    }
+}
+
+test "app: StateServer shutdown_leave_prints + restart reuses PRINTS1, clears stale fingerprints.bsfp on crash, and rejects prints without matching exact_state.bin (6ab6dd5 + A3)" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_m7_prints_srv")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let state_dir = std.path.join(tmp.path(), "state")
+        let snap_path = std.path.join(tmp.path(), "snapshot-30000-11111111111111111111111111111111.tar.zst")
+        let l1_path = std.path.join(tmp.path(), "incremental-snapshot-30000-30010-22222222222222222222222222222222.tar.zst")
+        let l2_path = std.path.join(tmp.path(), "incremental-snapshot-30000-30020-33333333333333333333333333333333.tar.zst")
+
+        let k1 = test_key(0x81u8, 1u64)
+        let k2 = test_key(0x82u8, 2u64)
+        let k3 = test_key(0x83u8, 3u64)
+
+        let base_accts: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: k1, lamports: 1_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"a1".to_vec() },
+            TestSnapAcct { key: k2, lamports: 2_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"a2".to_vec() },
+            TestSnapAcct { key: k3, lamports: 3_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"a3".to_vec() },
+        ]
+        std.sys.Fs.write(snap_path, build_real_full_snapshot_zst(30_000u64, test_key(0x90u8, 1u64), base_accts.view_of())?)?
+
+        let l1_changes: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: k1, lamports: 1_500u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"a1-v1".to_vec() },
+            TestSnapAcct { key: k2, lamports: 2_500u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"a2-v1".to_vec() },
+        ]
+        let l1_full: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: k1, lamports: 1_500u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"a1-v1".to_vec() },
+            TestSnapAcct { key: k2, lamports: 2_500u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"a2-v1".to_vec() },
+            TestSnapAcct { key: k3, lamports: 3_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"a3".to_vec() },
+        ]
+        std.sys.Fs.write(l1_path, build_real_incremental_layer_zst(30_000u64, 30_010u64, test_key(0x90u8, 2u64), l1_changes.view_of(), l1_full.view_of())?)?
+
+        // Layer 2 keeps k1 identical to Layer 1 (should skip via restored PRINTS1!) and updates k2.
+        let l2_changes: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: k1, lamports: 1_500u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"a1-v1".to_vec() },
+            TestSnapAcct { key: k2, lamports: 9_999u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"a2-v2".to_vec() },
+        ]
+        let l2_full: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: k1, lamports: 1_500u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"a1-v1".to_vec() },
+            TestSnapAcct { key: k2, lamports: 9_999u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"a2-v2".to_vec() },
+            TestSnapAcct { key: k3, lamports: 3_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"a3".to_vec() },
+        ]
+        std.sys.Fs.write(l2_path, build_real_incremental_layer_zst(30_000u64, 30_020u64, test_key(0x90u8, 3u64), l2_changes.view_of(), l2_full.view_of())?)?
+
+        let _ = run_fastload_streaming(snap_path, state_dir, [], .None, 2u64, .None)?
+        let cfg = ServerConfig.default_with_dir(state_dir)
+        let accts_dir = std.path.join(state_dir, "accounts")
+        let prints_file = std.path.join(accts_dir, accounts.PRINTS_FILE)
+        let fp_bsfp = std.path.join(accts_dir, accounts.FINGERPRINT_FILE)
+        let exact_file = std.path.join(state_dir, tap.EXACT_META_FILE)
+
+        let s1 = StateServer.open(cfg)?
+        let _ = s1.apply_layer_file(l1_path, 30_000u64)?
+        assert s1.shutdown_leave_prints()
+        assert !s1.shutdown_leave_prints()
+        assert std.sys.Fs.exists(prints_file)?
+
+        // Reopen: `last-layer` is consumed once and Layer 2 skips unchanged k1!
+        let s2 = StateServer.open(cfg)?
+        assert !std.sys.Fs.exists(prints_file)?
+        assert s2.rpc_ctx.store.fingerprint_count() == 2u64
+        let rep2 = s2.apply_layer_file(l2_path, 30_000u64)?
+        assert rep2.slot == 30_020u64
+        assert s2.rpc_ctx.store.fingerprint_skips() >= 1u64
+        // `apply_layer_file` wrote `fingerprints.bsfp` on disk; simulate CRASH without `shutdown_leave_prints`!
+        assert std.sys.Fs.exists(fp_bsfp)?
+        assert !std.sys.Fs.exists(prints_file)?
+
+        // A3 Case 1: Crash restart without `last-layer` MUST clear stale `fingerprints.bsfp` and NEVER reuse it!
+        let s_crash = StateServer.open(cfg)?
+        assert s_crash.rpc_ctx.store.fingerprint_count() == 0u64
+        assert !std.sys.Fs.exists(fp_bsfp)?
+        assert s_crash.rpc_ctx.exact.exact_slot == 30_020u64
+
+        // A3 Case 2: Valid `last-layer` present, but `exact_state.bin` missing -> MUST reject & remove `last-layer`!
+        assert s2.shutdown_leave_prints()
+        assert std.sys.Fs.exists(prints_file)?
+        let _ = try std.sys.Fs.remove(exact_file)
+        let s_no_meta = StateServer.open(cfg)?
+        assert !std.sys.Fs.exists(prints_file)?
+        assert s_no_meta.rpc_ctx.store.fingerprint_count() == 0u64
+        assert s_no_meta.rpc_ctx.exact.exact_slot == 30_020u64
+
+        // A3 Case 3: Corrupt `last-layer` on disk -> `StateServer.open` discards fingerprints cleanly and still boots!
+        safe.write_atomic_durable(prints_file, b"PRINTS1\0corrupt-garbage")?
+        let s3 = StateServer.open(cfg)?
+        assert !std.sys.Fs.exists(prints_file)?
+        assert s3.rpc_ctx.store.fingerprint_count() == 0u64
+        assert s3.rpc_ctx.exact.exact_slot == 30_020u64
+    }
+}
+
+// ============================================================================
+// Engine Stand-In Test (Rule 3): Concurrent 50-100 Key `POST /state/accounts`
+// Rapid Bursts Over Live Multi-Threaded Server + BTAP Blocks + Live Layer
+// ============================================================================
+
+priv linear struct M7EngineBurstArg {
+    worker_id: u64
+    port: u16
+    existing_b58: Vec<str>
+    absent_b58: Vec<str>
+    existing_base_lamports: Vec<u64>
+    mod_idx: u64
+    mod_new_lamports: u64
+    rounds: u64
+}
+
+priv struct M7EngineBurstReport {
+    requests_ok: u64
+    keys_verified: u64
+    false_empty: u64
+    value_errors: u64
+    http_errors: u64
+    /// Accounts of which the server did not say that it is sure.
+    unknown: u64 = 0u64
+}
+
+priv fn engine_burst_worker(move arg: M7EngineBurstArg) -> M7EngineBurstReport needs { std.sys.Net } {
+    let M7EngineBurstArg {
+        worker_id,
+        port,
+        existing_b58,
+        absent_b58,
+        existing_base_lamports,
+        mod_idx,
+        mod_new_lamports,
+        rounds,
+    } = move arg
+    let ok_reqs: u64 = 0u64
+    let keys_ok: u64 = 0u64
+    let false_empty: u64 = 0u64
+    let val_errs: u64 = 0u64
+    let http_errs: u64 = 0u64
+    let unknown: u64 = 0u64
+
+    let conn_res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))
+    let .Ok(fd) = move conn_res else {
+        return M7EngineBurstReport { requests_ok: 0u64, keys_verified: 0u64, false_empty: 0u64, value_errors: 0u64, http_errors: rounds }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let inbox = std.bytes.Bytes.with_capacity(65_536u64)
+
+    let n_exist = existing_b58.len()
+    let n_abs = absent_b58.len()
+
+    for r in 0u64..rounds {
+        // Alternate batch sizes between 50 and 100 keys (50, 65, 80, 95, 100) per Rule 3!
+        let batch_n: u64 = 50u64 + ((r * 15u64 + worker_id * 10u64) % 51u64)
+        let body = std.bytes.Bytes.with_capacity(batch_n * 48u64)
+        let pick_kind: Vec<u8> = Vec.with_capacity(batch_n)
+        let pick_idx: Vec<u64> = Vec.with_capacity(batch_n)
+
+        for k in 0u64..batch_n {
+            if k > 0u64 { body.push_byte(10u8) }
+            // Mix ~85% existing accounts + ~15% genuinely absent accounts!
+            if (k % 7u64) == 6u64 && n_abs > 0u64 {
+                let ai = (k + r + worker_id) % n_abs
+                body.push_str(absent_b58[ai])
+                pick_kind.push(0u8)
+                pick_idx.push(ai)
+            } else {
+                let ei = (k * 3u64 + r + worker_id) % n_exist
+                body.push_str(existing_b58[ei])
+                pick_kind.push(1u8)
+                pick_idx.push(ei)
+            }
+        }
+
+        let resp_opt = ka_request(
+            fd,
+            mut inbox,
+            port,
+            "POST",
+            "/state/accounts",
+            body.view_of(),
+            [("content-type", "text/plain; charset=utf-8")],
+        )
+        let .Some(resp) = move resp_opt else {
+            http_errs += 1u64
+            continue
+        }
+        if resp.status != 200u16 {
+            http_errs += 1u64
+            continue
+        }
+        let j = rev_json(resp)
+        let ex_slot: u64 = match json_field(j, "exactSlot") {
+            .Some(v) => v.as_u64() ?? 0u64,
+            .None => 0u64,
+        }
+        let .Some(.Array(items)) = json_field(j, "accounts") else {
+            http_errs += 1u64
+            continue
+        }
+        if items.len() != batch_n || ex_slot == 0u64 {
+            http_errs += 1u64
+            continue
+        }
+        ok_reqs += 1u64
+        for k in 0u64..batch_n {
+            let item = items[k]
+            let item_slot = match json_field(item, "slot") {
+                .Some(sv) => sv.as_u64() ?? 0u64,
+                .None => 0u64,
+            }
+            if item_slot < ex_slot {
+                val_errs += 1u64
+            }
+            let is_known = match json_field(item, "known") {
+                .Some(.Bool(known)) => known,
+                _ => false,
+            }
+            if !is_known { unknown += 1u64 }
+            if pick_kind[k] == 1u8 {
+                let ei = pick_idx[k]
+                let acct_val = json_field(item, "account")
+                match acct_val {
+                    .Some(.Object(_)) => {
+                        if acct_val is .Some(ao) {
+                            let lam = match json_field(ao, "lamports") {
+                                .Some(lv) => lv.as_u64() ?? 0u64,
+                                .None => 0u64,
+                            }
+                            let expected = if ei == mod_idx && ex_slot >= 40_005u64 {
+                                mod_new_lamports
+                            } else {
+                                existing_base_lamports[ei]
+                            }
+                            if lam != expected {
+                                val_errs += 1u64
+                            } else {
+                                keys_ok += 1u64
+                            }
+                        }
+                    },
+                    _ => {
+                        false_empty += 1u64
+                    },
+                }
+            } else {
+                // Genuinely absent key must stay null!
+                if json_field(item, "account") is .Some(.Null) {
+                    keys_ok += 1u64
+                } else {
+                    val_errs += 1u64
+                }
+            }
+        }
+    }
+
+    M7EngineBurstReport {
+        requests_ok: ok_reqs,
+        keys_verified: keys_ok,
+        false_empty,
+        value_errors: val_errs,
+        http_errors: http_errs,
+        unknown,
+    }
+}
+
+priv linear struct M7EngineCoordArg {
+    port_rx: std.sync.Receiver<u16>
+    stop_flag: evloop.StopFlag
+    existing_b58: Vec<str>
+    absent_b58: Vec<str>
+    existing_base_lamports: Vec<u64>
+    mod_idx: u64
+    mod_new_lamports: u64
+    layer1_path: str
+    layer1_lthash: str
+    tap_frames: Vec<Vec<u8>>
+}
+
+priv struct M7EngineCoordReport {
+    total_reqs_ok: u64
+    total_keys_verified: u64
+    total_false_empty: u64
+    total_val_errors: u64
+    total_http_errors: u64
+    health_ok: bool
+    layer_applied: bool
+    total_unknown: u64 = 0u64
+}
+
+priv fn http_post_raw(port: u16, path: str, body: [u8]) -> u16 needs { std.sys.Net } {
+    let conn_res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))
+    let .Ok(fd) = move conn_res else { return 0u16 }
+    defer std.sys.Net.close_quiet(move fd)
+    let inbox = std.bytes.Bytes.with_capacity(4_096u64)
+    match ka_request(fd, mut inbox, port, "POST", path, body, [("content-type", "application/octet-stream")]) {
+        .Some(resp) => resp.status,
+        .None => 0u16,
+    }
+}
+
+priv fn engine_coord(move arg: M7EngineCoordArg) -> M7EngineCoordReport needs { std.sys.Fs, std.sys.Net, std.sys.Threads } {
+    let M7EngineCoordArg {
+        port_rx,
+        stop_flag,
+        existing_b58,
+        absent_b58,
+        existing_base_lamports,
+        mod_idx,
+        mod_new_lamports,
+        layer1_path,
+        layer1_lthash,
+        tap_frames,
+    } = move arg
+
+    let port: u16 = match port_rx.recv_timeout(10_000_000_000u64) {
+        .Ok(p) => p,
+        .Err(_) => 0u16,
+    }
+    port_rx.release()
+    if port == 0u16 {
+        let _ = stop_flag.trigger_once()
+        stop_flag.release()
+        return M7EngineCoordReport {
+            total_reqs_ok: 0u64, total_keys_verified: 0u64, total_false_empty: 0u64,
+            total_val_errors: 0u64, total_http_errors: 1u64, health_ok: false, layer_applied: false,
+        }
+    }
+
+    // Spawn 3 concurrent engine stand-in workers hammering `POST /state/accounts` (50-100 keys/req)!
+    let workers: Vec<std.sys.Thread<M7EngineBurstReport>> = Vec.new_linear()
+    for wid in 0u64..3u64 {
+        let eb_copy: Vec<str> = Vec.with_capacity(existing_b58.len())
+        for i in 0u64..existing_b58.len() { eb_copy.push(existing_b58[i].clone()) }
+        let ab_copy: Vec<str> = Vec.with_capacity(absent_b58.len())
+        for i in 0u64..absent_b58.len() { ab_copy.push(absent_b58[i].clone()) }
+        let warg = M7EngineBurstArg {
+            worker_id: wid,
+            port,
+            existing_b58: move eb_copy,
+            absent_b58: move ab_copy,
+            existing_base_lamports: existing_base_lamports.view_of().to_vec(),
+            mod_idx,
+            mod_new_lamports,
+            rounds: 25u64,
+        }
+        match std.sys.Thread.spawn(
+            move warg,
+            std.sys.Thread.Options { name: .Some("m7-eng-${wid}"), stack_bytes: .None },
+            engine_burst_worker,
+        ) {
+            .Ok(t) => workers.push_linear(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let M7EngineBurstArg { .. } = move ret
+            },
+        }
+    }
+
+    // Concurrently stream BTAP blocks and trigger live incremental layer via `POST /tap/layer`!
+    for i in 0u64..tap_frames.len() {
+        let _ = http_post_raw(port, "/tap", tap_frames[i].view_of())
+        if i == 2u64 {
+            let trig_body = "{\"path\":\"${layer1_path}\",\"baseSlot\":40000}"
+            let _ = http_post_raw(port, "/tap/layer", std.bytes.of_str(trig_body).view_of())
+        }
+        own_sleep_ms(5u64)
+    }
+
+    let layer_applied: bool = poll_health_exact_slot(port, 40_005u64, layer1_lthash, 10_000u64).is_some()
+
+    // Check `/state/health` exposes `effects` (`LastWindow`) and `heal` fields live!
+    let (hst, hj) = rev_http_get_json(port, "/state/health")
+    let health_ok: bool = hst == 200u16
+        && json_field(hj, "effects") is .Some(ev)
+        && json_field(ev, "from") is .Some(_)
+        && json_field(ev, "to") is .Some(_)
+        && json_field(ev, "transactions") is .Some(_)
+        && json_field(ev, "told") is .Some(_)
+        && json_field(ev, "ageSeconds") is .Some(.Float(ag)) && ag > 0.0
+        && json_field(hj, "heal") is .Some(hv)
+        && json_field(hv, "silent") is .Some(_)
+        && json_field(hv, "silentNow") is .Some(_)
+        && json_field(hv, "asBefore") is .Some(_)
+        && json_field(hv, "absentCorrected") is .Some(ac) && ac.as_u64() == .Some(0u64)
+
+    let total_reqs_ok: u64 = 0u64
+    let total_keys_verified: u64 = 0u64
+    let total_false_empty: u64 = 0u64
+    let total_val_errors: u64 = 0u64
+    let total_http_errors: u64 = 0u64
+    let total_unknown: u64 = 0u64
+    workers.drain_with { move th =>
+        let r = th.join()
+        total_reqs_ok += r.requests_ok
+        total_keys_verified += r.keys_verified
+        total_false_empty += r.false_empty
+        total_val_errors += r.value_errors
+        total_http_errors += r.http_errors
+        total_unknown += r.unknown
+    }
+
+    let _ = stop_flag.trigger_once()
+    stop_flag.release()
+
+    M7EngineCoordReport {
+        total_reqs_ok,
+        total_keys_verified,
+        total_false_empty,
+        total_val_errors,
+        total_http_errors,
+        health_ok,
+        layer_applied,
+        total_unknown,
+    }
+}
+
+test "app: live engine stand-in POST /state/accounts 50-100 key bursts concurrently with blocks and layers (Rule 3 + d0eca0f + 6ab6dd5)" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_m7_engine_burst")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let state_dir = std.path.join(tmp.path(), "state")
+        let snap_path = std.path.join(tmp.path(), "snapshot-40000-11111111111111111111111111111111.tar.zst")
+        let l1_path = std.path.join(tmp.path(), "incremental-snapshot-40000-40005-22222222222222222222222222222222.tar.zst")
+
+        let base_accts: Vec<TestSnapAcct> = Vec.with_capacity(110u64)
+        let existing_b58: Vec<str> = Vec.with_capacity(110u64)
+        let existing_lams: Vec<u64> = Vec.with_capacity(110u64)
+        for i in 0u64..110u64 {
+            let k = test_key(0x61u8, i + 1u64)
+            let lam = 5_000_000u64 + i * 1_000u64
+            base_accts.push(TestSnapAcct {
+                key: k,
+                lamports: lam,
+                owner: codec.SYSTEM_PROGRAM_ID,
+                executable: false,
+                data: b"eng-payload".to_vec(),
+            })
+            existing_b58.push(codec.key_to_base58(k))
+            existing_lams.push(lam)
+        }
+        let absent_b58: Vec<str> = Vec.with_capacity(20u64)
+        for i in 0u64..20u64 {
+            absent_b58.push(codec.key_to_base58(test_key(0x69u8, i + 1u64)))
+        }
+
+        let bh_init = test_key(0x6au8, 1u64)
+        let bh_l1 = test_key(0x6au8, 2u64)
+        std.sys.Fs.write(snap_path, build_real_full_snapshot_zst(40_000u64, bh_init, base_accts.view_of())?)?
+
+        let mod_idx: u64 = 5u64
+        let mod_key = base_accts[mod_idx].key
+        let mod_new_lamports: u64 = 99_999_000u64
+        let l1_changes: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: mod_key, lamports: mod_new_lamports, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"eng-updated".to_vec() },
+        ]
+        let l1_full: Vec<TestSnapAcct> = Vec.with_capacity(base_accts.len())
+        for i in 0u64..base_accts.len() {
+            if i == mod_idx {
+                l1_full.push(TestSnapAcct { key: mod_key, lamports: mod_new_lamports, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"eng-updated".to_vec() })
+            } else {
+                l1_full.push(TestSnapAcct {
+                    key: base_accts[i].key,
+                    lamports: base_accts[i].lamports,
+                    owner: base_accts[i].owner,
+                    executable: base_accts[i].executable,
+                    data: base_accts[i].data.view_of().to_vec(),
+                })
+            }
+        }
+        std.sys.Fs.write(l1_path, build_real_incremental_layer_zst(40_000u64, 40_005u64, bh_l1, l1_changes.view_of(), l1_full.view_of())?)?
+        let l1_lt = hash.LtHash.identity()
+        for i in 0u64..l1_full.len() {
+            l1_lt.add_account(l1_full[i].key.bytes, l1_full[i].owner.bytes, l1_full[i].lamports, l1_full[i].executable, l1_full[i].data.view_of())
+        }
+        let l1_lthash_hex = proof.encode_hex(l1_lt.checksum())
+
+        let tap_frames: Vec<Vec<u8>> = Vec.with_capacity(6u64)
+        for off in 1u64..=6u64 {
+            let sl = 40_000u64 + off
+            tap_frames.push(tap.encode_btap_frame(tap.TapFrame.Block {
+                slot: sl,
+                parent_slot: sl - 1u64,
+                block_time: 1_767_180_000i64 + off.to_i64(),
+                blockhash: test_key(0x6bu8, sl),
+                txs: [],
+            }))
+        }
+
+        let _ = run_fastload_streaming(snap_path, state_dir, [], .None, 2u64, .None)?
+        let cfg = ServerConfig.default_with_dir(state_dir)
+        cfg.host = "127.0.0.1"
+        cfg.port = 0u16
+        cfg.rpc_rate_limit_rps = 10_000u64
+        cfg.rpc_rate_limit_burst = 10_000u64
+        let server = StateServer.open(cfg)?
+
+        let stop_flag = evloop.StopFlag.new()
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+        defer port_ch.release()
+        let port_tx = port_ch.sink()
+        let port_rx = port_ch.with_receiver { r => r.share() }
+
+        let coord_arg = M7EngineCoordArg {
+            port_rx: move port_rx,
+            stop_flag: stop_flag.share(),
+            existing_b58: move existing_b58,
+            absent_b58: move absent_b58,
+            existing_base_lamports: move existing_lams,
+            mod_idx,
+            mod_new_lamports,
+            layer1_path: l1_path.clone(),
+            layer1_lthash: l1_lthash_hex,
+            tap_frames: move tap_frames,
+        }
+        let coord_th = match std.sys.Thread.spawn(
+            move coord_arg,
+            std.sys.Thread.Options { name: .Some("m7-eng-coord"), stack_bytes: .None },
+            engine_coord,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let M7EngineCoordArg { port_rx: r, stop_flag: sf, .. } = move ret
+                r.release()
+                sf.release()
+                port_tx.release()
+                stop_flag.release()
+                assert false
+                return
+            },
+        }
+
+        let srv_res = try run_server_loop_with_control(mut server, stop_flag, .Some(move port_tx))
+        stop_flag.release()
+        let rep = coord_th.join()
+
+        assert srv_res.is_ok()
+        assert rep.total_reqs_ok == 75u64
+        assert rep.total_keys_verified >= 4_500u64
+        assert rep.total_false_empty == 0u64
+        assert rep.total_val_errors == 0u64
+        assert rep.total_http_errors == 0u64
+        // Before a layer, while it is taken in and after it: there is no moment in which the server is unsure of everything.
+        assert rep.total_unknown == 0u64
+        assert rep.health_ok
+        assert rep.layer_applied
+
+        // Verify clean shutdown persisted both `last-layer` fingerprints and `exact_state.bin`!
+        let prints_file = std.path.join(std.path.join(state_dir, "accounts"), accounts.PRINTS_FILE)
+        let exact_file = std.path.join(state_dir, tap.EXACT_META_FILE)
+        assert std.sys.Fs.exists(prints_file)?
+        assert std.sys.Fs.exists(exact_file)?
+    }
+}
+
+// ============================================================================
+// Audit Regression Tests
+// ============================================================================
+
+priv fn make_test_meta_view(move ex: tap.ExactState, head_slot: u64, absent_base: u64) -> LiveMetaView {
+    let exact_slot = ex.exact_slot
+    let base_slot = ex.base_slot
+    let lost_count = ex.lost_count()
+    let exact_covers_all = ex.covers_all()
+    let exact_lists_exact = ex.lists_exact()
+    let exact_missing_block = ex.missing_block()
+    let exact_step_count = ex.step_count()
+    let exact_contiguous_slot = ex.contiguous_slot
+    let exact_full_slot = ex.full_slot_value()
+    let heal_counters = ex.heal_counters()
+    LiveMetaView {
+        exact: move ex,
+        bank_state: bank.BankManifest.empty(),
+        head_slot,
+        exact_slot,
+        base_slot,
+        tip_slot: head_slot,
+        first_slot: 0u64,
+        settled_slot: 0u64,
+        deadline_slot: 0u64,
+        block_height: 0u64,
+        tx_count_total: 0u64,
+        latest_blockhash: .None,
+        recent_blocks: [],
+        snapshot_status: "ready",
+        snapshot_last_error: .None,
+        snapshot_accounts_loaded: 2u64,
+        snapshot_bytes_loaded: 0u64,
+        blocks_ingested: 0u64,
+        txs_ingested: 0u64,
+        identity_b58: "",
+        lost_count,
+        exact_covers_all,
+        exact_lists_exact,
+        exact_missing_block,
+        exact_step_count,
+        exact_contiguous_slot,
+        exact_full_slot,
+        heal_counters,
+        absent_corrected: absent_base,
+        last_window: tap.LastWindow.empty(1u64),
+    }
+}
+
+test "audit A4 & A5: handle_state_post_accounts_mt increments shared absent_corrected and refuses false sure=true on front_ahead hole" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bs_m7_a4_a5")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let accts_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "indexes")
+        let store = accounts.AccountStore.open(accts_dir)?
+        let idx = index.IndexStore.open(idx_dir)?
+
+        let ka = test_key(0xa1u8, 1u64)
+        let kb = test_key(0xa2u8, 2u64)
+        let kc = test_key(0xa3u8, 3u64)
+
+        let acct_a = codec.StoredAccount { lamports: 11_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: b"a".to_vec() }
+        let acct_b = codec.StoredAccount { lamports: 22_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: b"b".to_vec() }
+        let acct_c = codec.StoredAccount { lamports: 33_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: b"c".to_vec() }
+
+        let lth = hash.LtHash.identity()
+        lth.add_account(ka.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 11_000u64, false, b"a")
+        lth.add_account(kb.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 22_000u64, false, b"b")
+        store.write_base_shard(accounts.key_shard(ka), [(ka, accounts.clone_stored_account(acct_a))])?
+        store.write_base_shard(accounts.key_shard(kb), [(kb, accounts.clone_stored_account(acct_b))])?
+        store.commit_full_base(100u64, lth)?
+
+        // Layer (100 -> 105) writes kc (row_slot == 105); ka and kb stay at base row_slot 100.
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 100u64,
+            slot: 105u64,
+            changes: [accounts.AccountChange { key: kc, account: .Some(accounts.clone_stored_account(acct_c)) }],
+            expected_lthash: .None,
+        })?
+
+        let sv = StoreViews {
+            acct_view: store.view(),
+            idx_view: idx.snapshot_view(),
+            lthash_hex: proof.encode_hex(store.lthash().checksum()),
+        }
+        let stores_cell = evloop.PublishedCell.new(move sv)
+        defer stores_cell.release()
+
+        // --- Part A5: `meta_cell` is STILL at S1 = 100 with a missing-block hole at 103 (`101, 102, 104`),
+        //     while `stores_cell` is ahead at S2 = 105 (`front_ahead`)!
+        let ex_hole = tap.ExactState.new(100u64, 100u64)
+        ex_hole.record_block(101u64, 100u64, test_key(0xabu8, 101u64), [], true)
+        ex_hole.record_block(102u64, 101u64, test_key(0xabu8, 102u64), [], true)
+        ex_hole.record_block(104u64, 103u64, test_key(0xabu8, 104u64), [], true)
+        assert ex_hole.missing_block() == .Some(103u64)
+        assert ex_hole.contiguous_slot == 102u64
+
+        let meta_cell = evloop.PublishedCell.new(make_test_meta_view(move ex_hole, 104u64, 2u64))
+        defer meta_cell.release()
+        let absent_mt = evloop.AtomicCounter.new(0u64)
+        defer absent_mt.release()
+
+        let body_ab = "${codec.key_to_base58(ka)}\n${codec.key_to_base58(kc)}"
+        let resp_ahead = handle_state_post_accounts_mt(
+            make_req("POST", "/state/accounts", "", [], std.bytes.of_str(body_ab)),
+            true,
+            stores_cell,
+            meta_cell,
+            absent_mt,
+        )
+        assert resp_ahead.status == 200u16
+        let ja = parse_json_body(resp_ahead)
+        assert json_field(ja, "exactSlot") is .Some(v) && v.as_u64() == .Some(105u64)
+        if json_field(ja, "accounts") is .Some(.Array(items)) {
+            assert items.len() == 2u64
+            // MUST NOT falsely claim `sure = true`, `exact = true`, or `known = true` from stale S1 `mv.exact`!
+            assert json_field(items[0], "sure") is .Some(.Bool(false))
+            assert json_field(items[0], "exact") is .Some(.Bool(false))
+            assert json_field(items[0], "known") is .Some(.Bool(false))
+            assert json_field(items[0], "stale") is .Some(.Bool(true))
+            assert json_field(items[1], "sure") is .Some(.Bool(false))
+            assert json_field(items[1], "exact") is .Some(.Bool(false))
+        } else {
+            assert false
+        }
+
+        // --- Part A4: Swap `meta_cell` to matching slot 105; overlook older row `ka` (slot 100 < 105)
+        //     -> MUST recover `ka` AND increment `absent_mt` to 1!
+        let ex_105 = tap.ExactState.new(105u64, 100u64)
+        meta_cell.swap(make_test_meta_view(move ex_105, 105u64, 2u64))
+
+        let resp_ov_old = handle_state_post_accounts_mt_with_overlook(
+            make_req("POST", "/state/accounts", "", [], std.bytes.of_str(body_ab)),
+            true,
+            stores_cell,
+            meta_cell,
+            absent_mt,
+            .Some(ka),
+        )
+        assert resp_ov_old.status == 200u16
+        assert absent_mt.load() == 1u64
+        let jo = parse_json_body(resp_ov_old)
+        if json_field(jo, "accounts") is .Some(.Array(items)) {
+            assert json_field(items[0], "exact") is .Some(.Bool(true))
+            assert json_field(items[0], "sure") is .Some(.Bool(true))
+            if json_field(items[0], "account") is .Some(ao) {
+                assert json_field(ao, "lamports") is .Some(lv) && lv.as_u64() == .Some(11_000u64)
+            } else { assert false }
+        } else { assert false }
+
+        // Overlook newest-layer row `kc` (slot 105 == newest 105): recovers `kc`, MUST NOT increment `absent_mt`!
+        let resp_ov_new = handle_state_post_accounts_mt_with_overlook(
+            make_req("POST", "/state/accounts", "", [], std.bytes.of_str(codec.key_to_base58(kc))),
+            true,
+            stores_cell,
+            meta_cell,
+            absent_mt,
+            .Some(kc),
+        )
+        assert resp_ov_new.status == 200u16
+        assert absent_mt.load() == 1u64
+
+        // Combined `/state/health` `absentCorrected` equals `absent_base (2) + absent_mt (1) == 3`!
+        let mv_ref = meta_cell.load()
+        let health_j = mv_ref.with { mv =>
+            the_build_state_health_json(
+                105u64,
+                mv.exact_slot,
+                mv.base_slot,
+                mv.exact_full_slot,
+                mv.exact_contiguous_slot,
+                mv.tip_slot,
+                mv.lost_count,
+                mv.exact_covers_all,
+                mv.exact_lists_exact,
+                mv.exact_missing_block,
+                mv.exact_step_count,
+                "",
+                mv.snapshot_status,
+                mv.snapshot_last_error,
+                mv.snapshot_accounts_loaded,
+                mv.snapshot_bytes_loaded,
+                mv.blocks_ingested,
+                mv.txs_ingested,
+                streams.WsStats { clients: 0u64, subscriptions: 0u64, notifications_sent: 0u64, told_slot: 0u64 },
+                mv.heal_counters,
+                mv.absent_corrected.saturating_add(absent_mt.load()),
+                mv.last_window,
+                2_000_000u64,
+            )
+        }
+        std.sync.Shared.release(move mv_ref)
+        if json_field(health_j, "heal") is .Some(hv) {
+            assert json_field(hv, "absentCorrected") is .Some(v) && v.as_u64() == .Some(3u64)
+        } else {
+            assert false
+        }
+    }
+}
+
+test "ExactMirror propagates lost accounts into LiveMetaView and RPC refuses lost accounts with -32016" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bs_m7_mirror_lost")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let accts_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "indexes")
+        let store = accounts.AccountStore.open(accts_dir)?
+        let idx = index.IndexStore.open(idx_dir)?
+
+        let ka = test_key(0xb1u8, 1u64)
+        let kb = test_key(0xb2u8, 2u64)
+        let kc = test_key(0xb3u8, 3u64)
+        let acct_a = codec.StoredAccount { lamports: 1_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }
+        let acct_b = codec.StoredAccount { lamports: 2_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }
+
+        let lth = hash.LtHash.identity()
+        lth.add_account(ka.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_000u64, false, [])
+        lth.add_account(kb.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 2_000u64, false, [])
+        store.write_base_shard(accounts.key_shard(ka), [(ka, accounts.clone_stored_account(acct_a))])?
+        store.write_base_shard(accounts.key_shard(kb), [(kb, accounts.clone_stored_account(acct_b))])?
+        store.commit_full_base(100u64, lth)?
+
+        // Drive authoritative `exact` into a real doubt on `ka` (gap 100 -> 200..210 where block 150 wrote `ka`).
+        let exact = tap.ExactState.new(100u64, 100u64)
+        exact.seed_full_accounts([ka, kb])
+        exact.record_block(150u64, 100u64, test_key(0xbau8, 150u64), [ka], true)
+        exact.record_block(210u64, 150u64, test_key(0xbau8, 210u64), [], true)
+        let rep = exact.step_layer_exact(200u64, 210u64, [kc], [], [kc], false)
+        assert rep.lost == 1u64
+        assert exact.is_in_doubt(ka)
+        assert !exact.is_in_doubt(kb)
+
+        // Sync `ExactMirror` from authoritative `exact` and verify generation bumps on change and stays O(1) when unchanged!
+        let mirror = ExactMirror.new(exact.exact_slot, exact.base_slot, exact.full_slot_value(), exact.tip_slot)
+        let gen0 = mirror.generation
+        assert mirror.sync_lost(exact)
+        assert mirror.generation == gen0 + 1u64
+        // Second sync with identical state MUST be a no-op (does not bump generation)!
+        assert !mirror.sync_lost(exact)
+        assert mirror.generation == gen0 + 1u64
+
+        // Publish into `meta_cell` and verify reader sees `mv.exact.is_in_doubt(ka) == true`!
+        let built = mirror.build_exact_state()
+        assert built.is_in_doubt(ka)
+        assert built.doubt_slot(ka) == .Some(100u64)
+        assert !built.is_in_doubt(kb)
+
+        let sv = StoreViews {
+            acct_view: store.view(),
+            idx_view: idx.snapshot_view(),
+            lthash_hex: proof.encode_hex(store.lthash().checksum()),
+        }
+        let stores_cell = evloop.PublishedCell.new(move sv)
+        defer stores_cell.release()
+        let meta_cell = evloop.PublishedCell.new(make_test_meta_view(move built, 210u64, 0u64))
+        defer meta_cell.release()
+
+        // Mixing in-doubt `ka` with exact `kb` in `getMultipleAccounts` via `eval_accounts_rpc_worker` MUST fail with `-32016`!
+        let params: codec.JsonValue = .Array([
+            .Array([.Str(codec.key_to_base58(ka)), .Str(codec.key_to_base58(kb))]),
+            .Object([("encoding", .Str("base64"))]),
+        ])
+        let (rpc_resp, _) = eval_accounts_rpc_worker(.Uint(1u64), "getMultipleAccounts", params, stores_cell, meta_cell)
+        if json_field(rpc_resp, "error") is .Some(err_obj) {
+            assert json_field(err_obj, "code") is .Some(cv) && cv.as_i64() == .Some(rpc_accounts.ERR_NOT_EXACT)
+        } else {
+            assert false
+        }
+
+        // Single lost account with `since == 0` MUST also fail `getAccountInfo` with `-32016`!
+        exact.set_lost_entry(ka, 0u64)
+        assert mirror.sync_lost(exact)
+        let rebuilt = mirror.build_exact_state()
+        meta_cell.swap(make_test_meta_view(move rebuilt, 210u64, 0u64))
+        let one_params: codec.JsonValue = .Array([
+            .Str(codec.key_to_base58(ka)),
+            .Object([("encoding", .Str("base64"))]),
+        ])
+        let (one_resp, _) = eval_accounts_rpc_worker(.Uint(2u64), "getAccountInfo", one_params, stores_cell, meta_cell)
+        if json_field(one_resp, "error") is .Some(err_obj) {
+            assert json_field(err_obj, "code") is .Some(cv) && cv.as_i64() == .Some(rpc_accounts.ERR_NOT_EXACT)
+        } else {
+            assert false
+        }
+    }
+}
+
+priv linear struct M7OffloopCoordArg {
+    port_rx: std.sync.Receiver<u16>
+    stop_flag: evloop.StopFlag
+    l1_path: str
+    l1_lthash: str
+    l2_path: str
+    l2_lthash: str
+    bad_layer_path: str
+    ka_b58: str
+    kt_b58: str
+    kc_b58: str
+}
+
+priv struct M7OffloopCoordReport {
+    l1_ok: bool
+    l2_ok: bool
+    ka_alive_after_l2: bool
+    kt_closed_after_l2: bool
+    kc_updated_after_l2: bool
+    bad_err_exposed: bool
+}
+
+priv fn offloop_coord(move arg: M7OffloopCoordArg) -> M7OffloopCoordReport needs { std.sys.Net } {
+    let M7OffloopCoordArg {
+        port_rx,
+        stop_flag,
+        l1_path,
+        l1_lthash,
+        l2_path,
+        l2_lthash,
+        bad_layer_path,
+        ka_b58,
+        kt_b58,
+        kc_b58,
+    } = move arg
+
+    let port: u16 = match port_rx.recv_timeout(10_000_000_000u64) {
+        .Ok(p) => p,
+        .Err(_) => 0u16,
+    }
+    port_rx.release()
+    if port == 0u16 {
+        let _ = stop_flag.trigger_once()
+        stop_flag.release()
+        return M7OffloopCoordReport {
+            l1_ok: false, l2_ok: false, ka_alive_after_l2: false,
+            kt_closed_after_l2: false, kc_updated_after_l2: false, bad_err_exposed: false,
+        }
+    }
+
+    // Trigger Layer 1 (50000 -> 50010): lists pre-existing `ka` unchanged, closes `kt` (0 lamports), creates `kc`.
+    let trig1 = "{\"path\":\"${l1_path}\",\"baseSlot\":50000}"
+    let _ = http_post_raw(port, "/tap/layer", std.bytes.of_str(trig1).view_of())
+    let l1_ok = poll_health_exact_slot(port, 50_010u64, l1_lthash, 10_000u64).is_some()
+
+    // Trigger Layer 2 (50000 -> 50020): SILENT about `ka`, repeats unchanged 0-lamport tombstone `kt` (fp-skipped!), updates `kc`.
+    let trig2 = "{\"path\":\"${l2_path}\",\"baseSlot\":50000}"
+    let _ = http_post_raw(port, "/tap/layer", std.bytes.of_str(trig2).view_of())
+    let l2_ok = poll_health_exact_slot(port, 50_020u64, l2_lthash, 10_000u64).is_some()
+
+    // Verify `ka` stayed ALIVE (not closed by 2nd silent layer!), `kt` stayed CLOSED (not resurrected!), `kc` updated!
+    let ka_alive: bool = false
+    let kt_closed: bool = false
+    let kc_updated: bool = false
+    let (st_a, ja) = rev_http_get_json(port, "/state/account/${ka_b58}")
+    if st_a == 200u16 {
+        if json_field(ja, "exact") is .Some(.Bool(true)) {
+            if json_field(ja, "account") is .Some(ao) {
+                if json_field(ao, "lamports") is .Some(lv) && lv.as_u64() == .Some(10_000u64) {
+                    ka_alive = true
+                }
+            }
+        }
+    }
+    let (st_t, jt) = rev_http_get_json(port, "/state/account/${kt_b58}")
+    if st_t == 200u16 {
+        if json_field(jt, "exact") is .Some(.Bool(true)) && json_field(jt, "account") is .Some(.Null) {
+            kt_closed = true
+        }
+    }
+    let (st_c, jc) = rev_http_get_json(port, "/state/account/${kc_b58}")
+    if st_c == 200u16 {
+        if json_field(jc, "account") is .Some(co) {
+            if json_field(co, "lamports") is .Some(lv) && lv.as_u64() == .Some(99_000u64) {
+                kc_updated = true
+            }
+        }
+    }
+
+    // Trigger corrupt/refused layer -> `/state/health` MUST expose `lastError`!
+    let trig_bad = "{\"path\":\"${bad_layer_path}\",\"baseSlot\":50000}"
+    let _ = http_post_raw(port, "/tap/layer", std.bytes.of_str(trig_bad).view_of())
+    let bad_err_exposed: bool = false
+    for _ in 0u64..80u64 {
+        let (hst, hj) = rev_http_get_json(port, "/state/health")
+        if hst == 200u16 {
+            if json_field(hj, "snapshot") is .Some(sv) {
+                if json_field(sv, "lastError") is .Some(.Str(es)) && !es.is_empty() {
+                    if json_field(hj, "heal") is .Some(hv) {
+                        if json_field(hv, "lastError") is .Some(.Str(hes)) && !hes.is_empty() {
+                            bad_err_exposed = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        own_sleep_ms(25u64)
+    }
+
+    let _ = stop_flag.trigger_once()
+    stop_flag.release()
+
+    M7OffloopCoordReport {
+        l1_ok,
+        l2_ok,
+        ka_alive_after_l2: ka_alive,
+        kt_closed_after_l2: kt_closed,
+        kc_updated_after_l2: kc_updated,
+        bad_err_exposed,
+    }
+}
+
+test "audit A1, A2 & apply_one_layer_offloop preserves full accounts across 2nd silent layer, keeps fp-skipped tombstones closed, writes exact_state.bin, and exposes refused-layer lastError" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_m7_a1_a2_offloop")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let state_dir = std.path.join(tmp.path(), "state")
+        let snap_path = std.path.join(tmp.path(), "snapshot-50000-11111111111111111111111111111111.tar.zst")
+        let l1_path = std.path.join(tmp.path(), "incremental-snapshot-50000-50010-22222222222222222222222222222222.tar.zst")
+        let l2_path = std.path.join(tmp.path(), "incremental-snapshot-50000-50020-33333333333333333333333333333333.tar.zst")
+        let bad_path = std.path.join(tmp.path(), "incremental-snapshot-50000-50030-44444444444444444444444444444444.tar.zst")
+
+        let ka = test_key(0xc1u8, 1u64)
+        let kt = test_key(0xc2u8, 2u64)
+        let kc = test_key(0xc3u8, 3u64)
+
+        // Base snapshot 50000: ka = 10_000 (stays unchanged!), kt = 20_000 (closed in L1, repeated 0-lamport in L2!).
+        let base_accts: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: ka, lamports: 10_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"base-a".to_vec() },
+            TestSnapAcct { key: kt, lamports: 20_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"base-t".to_vec() },
+        ]
+        std.sys.Fs.write(snap_path, build_real_full_snapshot_zst(50_000u64, test_key(0xc9u8, 1u64), base_accts.view_of())?)?
+
+        // Layer 1 (50000 -> 50010): lists unchanged `ka`, closes `kt` (lamports == 0), creates `kc = 30_000`.
+        let l1_changes: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: ka, lamports: 10_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"base-a".to_vec() },
+            TestSnapAcct { key: kt, lamports: 0u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] },
+            TestSnapAcct { key: kc, lamports: 30_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"c-v1".to_vec() },
+        ]
+        let l1_full: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: ka, lamports: 10_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"base-a".to_vec() },
+            TestSnapAcct { key: kc, lamports: 30_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"c-v1".to_vec() },
+        ]
+        std.sys.Fs.write(l1_path, build_real_incremental_layer_zst(50_000u64, 50_010u64, test_key(0xc9u8, 2u64), l1_changes.view_of(), l1_full.view_of())?)?
+        let l1_lt = hash.LtHash.identity()
+        for i in 0u64..l1_full.len() {
+            l1_lt.add_account(l1_full[i].key.bytes, l1_full[i].owner.bytes, l1_full[i].lamports, l1_full[i].executable, l1_full[i].data.view_of())
+        }
+        let l1_hex = proof.encode_hex(l1_lt.checksum())
+
+        // Layer 2 (50000 -> 50020): SILENT about `ka`! Repeats 0-lamport tombstone `kt` (fingerprint-skipped!), updates `kc = 99_000`!
+        let l2_changes: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: kt, lamports: 0u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] },
+            TestSnapAcct { key: kc, lamports: 99_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"c-v2".to_vec() },
+        ]
+        let l2_full: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: ka, lamports: 10_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"base-a".to_vec() },
+            TestSnapAcct { key: kc, lamports: 99_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"c-v2".to_vec() },
+        ]
+        std.sys.Fs.write(l2_path, build_real_incremental_layer_zst(50_000u64, 50_020u64, test_key(0xc9u8, 3u64), l2_changes.view_of(), l2_full.view_of())?)?
+        let l2_lt = hash.LtHash.identity()
+        for i in 0u64..l2_full.len() {
+            l2_lt.add_account(l2_full[i].key.bytes, l2_full[i].owner.bytes, l2_full[i].lamports, l2_full[i].executable, l2_full[i].data.view_of())
+        }
+        let l2_hex = proof.encode_hex(l2_lt.checksum())
+
+        // Corrupt layer file for refusal visibility!
+        std.sys.Fs.write(bad_path, b"not-a-valid-zstd-tar-archive")?
+
+        let _ = run_fastload_streaming(snap_path, state_dir, [], .None, 2u64, .None)?
+        // Remove `exact_state.bin` written by fastload so we prove `apply_one_layer_offloop` writes it itself!
+        let exact_file = std.path.join(state_dir, tap.EXACT_META_FILE)
+        let _ = try std.sys.Fs.remove(exact_file)
+
+        let cfg = ServerConfig.default_with_dir(state_dir)
+        cfg.host = "127.0.0.1"
+        cfg.port = 0u16
+        cfg.rpc_rate_limit_rps = 10_000u64
+        cfg.rpc_rate_limit_burst = 10_000u64
+        let server = StateServer.open(cfg)?
+
+        let stop_flag = evloop.StopFlag.new()
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+        defer port_ch.release()
+        let port_tx = port_ch.sink()
+        let port_rx = port_ch.with_receiver { r => r.share() }
+
+        let coord_arg = M7OffloopCoordArg {
+            port_rx: move port_rx,
+            stop_flag: stop_flag.share(),
+            l1_path: l1_path.clone(),
+            l1_lthash: l1_hex,
+            l2_path: l2_path.clone(),
+            l2_lthash: l2_hex,
+            bad_layer_path: bad_path.clone(),
+            ka_b58: codec.key_to_base58(ka),
+            kt_b58: codec.key_to_base58(kt),
+            kc_b58: codec.key_to_base58(kc),
+        }
+        let coord_th = match std.sys.Thread.spawn(
+            move coord_arg,
+            std.sys.Thread.Options { name: .Some("m7-offloop-coord"), stack_bytes: .None },
+            offloop_coord,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let M7OffloopCoordArg { port_rx: r, stop_flag: sf, .. } = move ret
+                r.release()
+                sf.release()
+                port_tx.release()
+                stop_flag.release()
+                assert false
+                return
+            },
+        }
+
+        let srv_res = try run_server_loop_with_control(mut server, stop_flag, .Some(move port_tx))
+        stop_flag.release()
+        let rep = coord_th.join()
+
+        assert srv_res.is_ok()
+        assert rep.l1_ok
+        assert rep.l2_ok
+        assert rep.ka_alive_after_l2
+        assert rep.kt_closed_after_l2
+        assert rep.kc_updated_after_l2
+        assert rep.bad_err_exposed
+
+        // Verify `exact_state.bin` exists and restores exact_slot == 50_020 with 0 doubts and `ka` NOT closed!
+        assert std.sys.Fs.exists(exact_file)?
+        let restored_opt = tap.load_exact_meta(state_dir)
+        assert restored_opt is .Some(_)
+        if restored_opt is .Some(ex) {
+            assert ex.exact_slot == 50_020u64
+            assert ex.last_layer_slot() == 50_020u64
+            assert ex.doubt_count() == 0u64
+            assert !ex.is_in_doubt(ka)
+            assert !ex.is_in_doubt(kt)
+        }
+    }
+}

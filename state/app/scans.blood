@@ -1,0 +1,204 @@
+namespace state_app
+
+// Lists of whole programs: `getProgramAccounts` and its V2. They are looked for account by account, and for a program like Token-2022 that
+// takes minutes. So they have threads of their own, nobody else waits for them, and there are the same limits as in the Rust state
+// (`state/src/rpc/programs.rs`): a quick look is open to everybody, a long one needs a turn, and none takes more than half a minute.
+
+/// So many accounts of a program that are looked at, and so many bytes that fit, are a quick look.
+const SCAN_QUICK_LOOKS: u64 = 250_000u64
+const SCAN_QUICK_BYTES: u64 = 16_777_216u64
+/// So many looks run at once, for one caller and for all of them together. The others wait for their turn.
+const SCAN_QUICK_EACH: u64 = 6u64
+const SCAN_LONG_EACH: u64 = 1u64
+const SCAN_LONG_AT_ONCE: u64 = 4u64
+const SCAN_LOOK_NS: u64 = 30_000_000_000u64
+const SCAN_TURN_NS: u64 = 30_000_000_000u64
+/// Four of them can be busy with long looks.
+const SCAN_WORKERS: u64 = 12u64
+const SCAN_QUEUE_CAP: u64 = 256u64
+
+const SCAN_NO_TURN_MSG: str = "too many lists of whole programs at once; ask again when your last ones are done"
+
+fn is_scan_rpc_method(method: str) -> bool {
+    method == "getProgramAccounts" || method == "getProgramAccountsV2"
+}
+
+/// How far a question may go. A batch has one of these for all its lists.
+struct ScanLeave {
+    /// The question has a turn for a long look.
+    long: bool
+    /// It has waited for its turn for too long.
+    refused: bool
+    until_ns: u64
+    /// Comes back true if a quick look was not enough.
+    wants_long: bool
+}
+
+fn ScanLeave.quick(now_ns: u64) -> ScanLeave {
+    ScanLeave { long: false, refused: false, until_ns: now_ns + SCAN_LOOK_NS, wants_long: false }
+}
+
+/// What a look is told after each batch.
+fn ScanLeave.look_on(mut l: ScanLeave, v2: bool, looked: u64, rows: u64, bytes: u64, now_ns: u64) -> index.LookOn {
+    if !l.long && (looked >= SCAN_QUICK_LOOKS || bytes >= SCAN_QUICK_BYTES) {
+        // Some clients take a page without accounts for the end, so a page looks on until it has one.
+        if v2 && rows > 0u64 && bytes < SCAN_QUICK_BYTES { return index.LookOn.Enough }
+        l.wants_long = true
+        return index.LookOn.Refuse { msg: SCAN_NO_TURN_MSG }
+    }
+    if now_ns < l.until_ns { return index.LookOn.Go }
+    if v2 { index.LookOn.Enough } else { index.LookOn.Refuse { msg: rpc_accounts.LOOK_TOO_LONG_MSG } }
+}
+
+priv fn scan_rpc_worker(
+    id: codec.JsonValue,
+    method: str,
+    params: codec.JsonValue,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    mut leave: ScanLeave,
+) -> (codec.JsonValue, str) needs { std.sys.Fs, std.sys.Clock } {
+    let v2 = method == "getProgramAccountsV2"
+    for attempt in 0u64..2u64 {
+        if leave.refused { return (make_rpc_error(id, rpc_accounts.ERR_LIMIT_EXCEEDED, SCAN_NO_TURN_MSG, .None), "blood-state") }
+        let (ver, sv_ref) = stores_cell.load_versioned()
+        // The state is let go before the look begins: the writer needs its copies back, and a new one costs it a quarter of a second.
+        let mv_ref = meta_cell.load()
+        let asked = mv_ref.with { mv => try rpc_accounts.program_question_of(params, v2, mv.exact) }
+        std.sync.Shared.release(move mv_ref)
+        let question = match move asked {
+            .Ok(q) => move q,
+            .Err(err) => {
+                std.sync.Shared.release(move sv_ref)
+                return (make_rpc_error(id, err.code, err.message, err.data), "blood-state")
+            },
+        }
+        let found = sv_ref.with { sv =>
+            try rpc_accounts.answer_program_question(question, sv.acct_view, sv.idx_view, { looked, rows, bytes =>
+                leave.look_on(v2, looked, rows, bytes, std.sys.Clock.now())
+            })
+        }
+        std.sync.Shared.release(move sv_ref)
+        match move found {
+            .Ok(ar) => return (make_rpc_result(id, ar.result, ar.blood_note), "blood-state"),
+            .Err(err) => {
+                if attempt == 0u64 && err.code == ERR_INTERNAL_ERROR && stores_cell.version() != ver { continue }
+                return (make_rpc_error(id, err.code, err.message, err.data), "blood-state")
+            },
+        }
+    }
+    (make_rpc_error(id, ERR_INTERNAL_ERROR, "accounts rpc retry exhausted", .None), "blood-state")
+}
+
+/// Who is looking and who waits. One for all threads of the lists.
+struct ScanDesk {
+    quick: Vec<[u8; 8]>
+    long: Vec<[u8; 8]>
+    waiting: Vec<WaitingScan>
+}
+
+struct WaitingScan {
+    job: AsyncHttpJob
+    caller: [u8; 8]
+    long: bool
+    since_ns: u64
+}
+
+fn ScanDesk.new() -> ScanDesk {
+    ScanDesk { quick: [], long: [], waiting: [] }
+}
+
+priv fn times_in(list: [[u8; 8]], caller: [u8; 8]) -> u64 {
+    let n: u64 = 0u64
+    for one in list {
+        if one == caller { n += 1u64 }
+    }
+    n
+}
+
+/// Takes a place if there is one.
+fn ScanDesk.start(mut d: ScanDesk, caller: [u8; 8], long: bool) -> bool {
+    if long {
+        if d.long.len() >= SCAN_LONG_AT_ONCE || times_in(d.long.view_of(), caller) >= SCAN_LONG_EACH { return false }
+        d.long.push(caller)
+    } else {
+        if times_in(d.quick.view_of(), caller) >= SCAN_QUICK_EACH { return false }
+        d.quick.push(caller)
+    }
+    true
+}
+
+fn ScanDesk.end(mut d: ScanDesk, caller: [u8; 8], long: bool) {
+    let list = if long { std.mem.replace(mut d.long, []) } else { std.mem.replace(mut d.quick, []) }
+    let left: Vec<[u8; 8]> = []
+    let gone = false
+    for one in list {
+        if !gone && one == caller { gone = true } else { left.push(one) }
+    }
+    if long { d.long = move left } else { d.quick = move left }
+}
+
+/// The first one that has its turn now, with `true`, or that has waited for too long.
+fn ScanDesk.next(mut d: ScanDesk, now_ns: u64) -> Option<(WaitingScan, bool)> {
+    for i in 0u64..d.waiting.len() {
+        let late = now_ns >= d.waiting[i].since_ns + SCAN_TURN_NS
+        let caller = d.waiting[i].caller
+        let long = d.waiting[i].long
+        if !late && !d.start(caller, long) { continue }
+        match try d.waiting.remove(i) {
+            .Ok(w) => return .Some((move w, !late)),
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
+
+/// Takes the lists out of their queue, one after the other.
+priv fn scan_worker_entry(move arg: ScanWorkerArg) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads, std.sys.Stdio } {
+    let ScanWorkerArg { query, desk } = move arg
+    defer std.sync.Shared.release_mutex(move desk)
+    let handled: u64 = 0u64
+    loop {
+        if query.stop_flag.is_stopped() { break }
+        let turn = desk.with_mutex { mut d => d.next(std.sys.Clock.now()) }
+        let .Some((w, granted)) = move turn else {
+            let .Some(job) = query.rx.recv_timeout(MT_WORKER_RECV_NS).ok() else {
+                if query.rx.is_closed() { break }
+                continue
+            }
+            let (caller, _) = resolve_rate_limit_with_proxy(job.req.headers, job.req.peer_ip, job.is_unix, query.cfg.send_key, query.cfg.trust_proxy)
+            let since_ns = job.now_ns
+            // It starts in the next round if its caller has not too many lists already.
+            let asked = WaitingScan { job: move job, caller, long: false, since_ns }
+            desk.with_mutex { mut d => d.waiting.push(move asked) }
+            continue
+        }
+        let leave = ScanLeave.quick(std.sys.Clock.now())
+        leave.long = w.long
+        leave.refused = !granted
+        let resp = answer_query_job(query, w.job, mut leave)
+        if granted { desk.with_mutex { mut d => d.end(w.caller, w.long) } }
+        if leave.wants_long && !w.long && granted {
+            w.long = true
+            w.since_ns = std.sys.Clock.now()
+            desk.with_mutex { mut d => d.waiting.push(move w) }
+            continue
+        }
+        query.stats.record_completed()
+        handled += 1u64
+        let _ = query.reply_tx.send(AsyncHttpReply { conn_id: w.job.conn_id, fd: w.job.fd, response: move resp, want_ka: w.job.want_ka })
+    }
+    release_query_worker_arg(move query)
+    handled
+}
+
+priv linear struct ScanWorkerArg {
+    query: QueryWorkerArg
+    desk: std.sync.Shared<std.sync.Mutex<ScanDesk>>
+}
+
+priv fn release_scan_worker_arg(move arg: ScanWorkerArg) {
+    let ScanWorkerArg { query, desk } = move arg
+    release_query_worker_arg(move query)
+    std.sync.Shared.release_mutex(move desk)
+}

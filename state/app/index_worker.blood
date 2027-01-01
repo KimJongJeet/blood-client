@@ -1,0 +1,133 @@
+/// Sorts the index of the newest transactions beside the writer (`pkg/history/index_runs.blood`).
+///
+/// The writer asks for it after a million transactions. It takes five seconds, and all the writer notices of it is the end: the last blocks
+/// are copied into the new logs, and they get their names.
+namespace state_app
+
+/// How often the sorter looks whether it has been asked.
+priv const INDEX_LOOK_EVERY_NS: u64 = 200_000_000
+/// The writer waits only when no more than this is left to copy. A block adds 300 KB.
+priv const INDEX_REST_BYTES: u64 = 1_000_000
+priv const INDEX_MOST_ROUNDS: u64 = 8
+
+priv linear struct IndexWorkerArg {
+    stop_flag: evloop.StopFlag
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+priv fn release_index_worker_arg(move arg: IndexWorkerArg) {
+    let IndexWorkerArg { stop_flag, hist_lock, hist_write_lock } = move arg
+    stop_flag.release()
+    std.sync.Shared.release_mutex(move hist_lock)
+    std.sync.Shared.release_mutex(move hist_write_lock)
+}
+
+priv fn start_index_worker(
+    stop_flag: evloop.StopFlag,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let arg = IndexWorkerArg {
+        stop_flag: stop_flag.share(),
+        hist_lock: hist_lock.share(),
+        hist_write_lock: hist_write_lock.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("index-sorter"), stack_bytes: .None },
+        index_worker_entry,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            release_index_worker_arg(move ret)
+            .None
+        },
+    }
+}
+
+priv fn index_worker_entry(move arg: IndexWorkerArg) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let IndexWorkerArg { stop_flag, hist_lock, hist_write_lock } = move arg
+    defer stop_flag.release()
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move hist_write_lock)
+
+    let runs: u64 = 0u64
+    while !stop_flag.is_stopped() {
+        let asked = hist_lock.with_mutex { mut hist => hist.next_index_run() }
+        if move asked is .Some(run) {
+            sort_beside_the_writer(run, hist_lock, hist_write_lock)
+            runs += 1u64
+        } else {
+            sleep_ns_interruptible(INDEX_LOOK_EVERY_NS, stop_flag)
+        }
+    }
+    runs
+}
+
+/// Sorts one run, puts it in its place and says how long the writer had to wait for that.
+priv fn sort_beside_the_writer(
+    run: history.IndexRun,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let began = std.sys.Clock.now()
+    let held_ms: u64 = 0u64
+    let vol_from = run.vol_from()
+    let why: Option<history.HistoryError> = try {
+        let files = history.sort_index_run(run)?
+        follow_the_writer(mut files, vol_from, hist_lock)?
+        let changed = hist_write_lock.with_mutex { _ =>
+            let held = std.sys.Clock.now()
+            let res = try change_the_logs(move files, vol_from, hist_lock)
+            held_ms = millis_since(held)
+            move res
+        }
+        match move changed {
+            // The old index in memory is thrown away here, where nobody waits for it.
+            .Ok(old) => { let _ = move old },
+            .Err(e) => fail e,
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if why is .Some(e) {
+        hist_lock.with_mutex { mut hist => hist.give_up_index_run(run) }
+        std.sys.Stdio.eprintln("the index of vol_$vol_from could not be sorted, the next block asks for it again: ${e}")
+        return
+    }
+    let took_ms = millis_since(began)
+    std.sys.Stdio.eprintln("the index of ${run.txs()} transactions is sorted: vol=$vol_from took_ms=$took_ms writer_waited_ms=$held_ms")
+}
+
+/// Copies what the writer has added meanwhile, until hardly anything is left.
+priv fn follow_the_writer(
+    mut files: history.IndexRunFiles,
+    vol_from: u64,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+) needs { std.sys.Fs } fails { history.HistoryError } {
+    for _ in 0u64..INDEX_MOST_ROUNDS {
+        let .Some(lens) = hist_lock.with_mutex { hist => hist.log_lengths(vol_from) } else {
+            return
+        }
+        if files.left_to_copy(lens) < INDEX_REST_BYTES {
+            return
+        }
+        files.follow(lens)?
+    }
+}
+
+/// The writer waits while this runs: the caller holds its lock.
+priv fn change_the_logs(
+    move files: history.IndexRunFiles,
+    vol_from: u64,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+) -> history.DroppedActiveMaps needs { std.sys.Fs } fails { history.HistoryError } {
+    let .Some(now) = hist_lock.with_mutex { hist => hist.volume_numbers(vol_from) } else {
+        fail history.HistoryError.VolumeGap { missing_from: vol_from }
+    }
+    files.follow(now.log_lengths())?
+    files.put_in_place(now)?
+    hist_lock.with_mutex { mut hist => hist.take_index_run(move files) }
+}

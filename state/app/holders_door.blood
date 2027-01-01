@@ -1,0 +1,467 @@
+namespace state_app
+
+// `GET /state/holders/<mint>`: who holds a coin, the largest first, and how much of it lies in pools, in locks and at dead addresses. With a
+// lock comes until when its coins are locked.
+//
+// `holders.blood` counts. A count is right until the next layer comes, half a minute to one, so it is kept that long, and every page is a
+// part of it. It is made in a thread of its own that goes on if whoever asks does not wait for the end, so nobody waits twice for a coin that
+// takes long.
+
+/// All counts that are kept have so many owners together. Each takes 48 bytes.
+const HOLDERS_KEPT: u64 = 8_000_000u64
+/// A small count takes as much room as one with so many.
+const HOLDERS_LEAST_ROOM: u64 = 1_000u64
+/// What is counted while the list is in doubt is kept for so many times as long as that took, up to `HOLDERS_DOUBT_NS`.
+const HOLDERS_DOUBT_TIMES: u64 = 10u64
+const HOLDERS_DOUBT_NS: u64 = 30_000_000_000u64
+/// A count that took so long is shown while the next one is made, up to `HOLDERS_SLOW_KEPT_NS` after it was made itself. Its slot says how old
+/// it is.
+const HOLDERS_SLOW_NS: u64 = 500_000_000u64
+const HOLDERS_SLOW_KEPT_NS: u64 = 3_600_000_000_000u64
+/// So many coins are counted at the same time. A coin with few accounts takes a moment and does not wait for the big ones, it has places of its
+/// own.
+const HOLDERS_AT_ONCE: u64 = 4u64
+const HOLDERS_FEW: u64 = 20_000u64
+const HOLDERS_FEW_AT_ONCE: u64 = 16u64
+/// So long somebody waits for a count.
+const HOLDERS_WAIT_NS: u64 = 3_600_000_000u64
+const HOLDERS_LOOK_NS: u64 = 4_000_000u64
+
+const HOLDERS_ROWS: u64 = 1_000u64
+const HOLDERS_MOST_ROWS: u64 = 10_000u64
+const HOLDERS_MOST_OWNERS: u64 = 100u64
+
+const HOLDERS_LOADING_MSG: str = "the state is still loading"
+const HOLDERS_BUSY_MSG: str = "too many lists are counted at this moment, ask again in some seconds"
+const HOLDERS_NO_MINT_MSG: str = "there is no such mint"
+const HOLDERS_OWNERS_MSG: str = "owners must be up to 100 addresses with commas between them"
+const HOLDERS_AFTER_MSG: str = "after must be the next of another page"
+
+/// The part of the list that somebody asks for.
+priv enum HoldersPart {
+    /// So many rows as the limit says, from behind the last one of another page on.
+    Rows { after: Option<(u64, codec.Key)> }
+    /// So many holders, from this rank on. What stands between them comes in addition.
+    Ranks { from: u64 }
+    Owners { owners: Vec<codec.Key> }
+}
+
+priv fn holders_part(query: str) -> Result<HoldersPart, str> {
+    if http.query_param_decoded(query, "owners") is .Some(text) && !text.trim().is_empty() {
+        let owners: Vec<codec.Key> = []
+        for one in text.split(",") {
+            match try codec.key_from_base58(one.trim()) {
+                .Ok(key) => owners.push(key),
+                .Err(_) => return .Err(HOLDERS_OWNERS_MSG),
+            }
+        }
+        if owners.len() > HOLDERS_MOST_OWNERS { return .Err(HOLDERS_OWNERS_MSG) }
+        return .Ok(.Owners { owners: move owners })
+    }
+    if http.query_param_decoded(query, "after") is .Some(text) && !text.trim().is_empty() {
+        let parts: Vec<str> = []
+        for one in text.trim().split("-") {
+            parts.push(one.clone())
+        }
+        if parts.len() != 2u64 { return .Err(HOLDERS_AFTER_MSG) }
+        let .Some(amount) = parse_u64_opt(parts[0]) else { return .Err(HOLDERS_AFTER_MSG) }
+        let .Ok(owner) = try codec.key_from_base58(parts[1]) else { return .Err(HOLDERS_AFTER_MSG) }
+        return .Ok(.Rows { after: .Some((amount, owner)) })
+    }
+    if http.query_param(query, "from") is .Some(text) && !text.trim().is_empty() {
+        let .Some(from) = parse_u64_opt(text.trim()) else { return .Err("invalid from") }
+        return .Ok(.Ranks { from })
+    }
+    .Ok(.Rows { after: .None })
+}
+
+/// A count that is kept.
+priv linear struct KeptCount {
+    mint: codec.Key
+    count: std.sync.Shared<HolderCount>
+    slot: u64
+    room: u64
+    made_ns: u64
+    took_ns: u64
+    /// Set if the list was in doubt. Then it may be right before the next layer comes.
+    until_ns: Option<u64>
+    asked_ns: u64
+}
+
+/// Whether somebody still gets it when it is not the newest any more.
+priv fn stands_in(took_ns: u64, made_ns: u64, now_ns: u64) -> bool {
+    took_ns >= HOLDERS_SLOW_NS && now_ns.saturating_sub(made_ns) < HOLDERS_SLOW_KEPT_NS
+}
+
+/// The counts that are kept, and the coins that are counted right now.
+pub linear struct HolderCounts {
+    priv kept: Vec<KeptCount>
+    /// With each of them whether it has few accounts.
+    priv running: Vec<(codec.Key, bool)>
+    /// Those that count, and those that have finished since the last one was started.
+    priv threads: Vec<std.sys.Thread<()>>
+}
+
+pub fn HolderCounts.new() -> HolderCounts {
+    HolderCounts { kept: Vec.new_linear<KeptCount>(), running: [], threads: Vec.new_linear<std.sys.Thread<()>>() }
+}
+
+priv fn release_kept_count(move one: KeptCount) {
+    let KeptCount { count, .. } = move one
+    std.sync.Shared.release(move count)
+}
+
+pub fn release_holder_counts(move counts: HolderCounts) {
+    let HolderCounts { kept, running: _, threads } = move counts
+    kept.drain_with { move one => release_kept_count(move one) }
+    threads.drain_with { move t => t.join() }
+}
+
+/// At the end of the program, when nobody asks any more: waits for those that still count. Each of them holds the counts too, so only then
+/// nobody is left who would wait for himself.
+pub fn finish_holder_counts(move counts: std.sync.Shared<std.sync.Mutex<HolderCounts>>) {
+    let threads = counts.with_mutex { mut c => std.mem.replace(mut c.threads, Vec.new_linear<std.sys.Thread<()>>()) }
+    threads.drain_with { move t => t.join() }
+    std.sync.Shared.release_mutex_with(move counts, release_holder_counts)
+}
+
+priv fn HolderCounts.take_finished(mut c: HolderCounts) -> Vec<std.sys.Thread<()>> {
+    let all = std.mem.replace(mut c.threads, Vec.new_linear<std.sys.Thread<()>>())
+    let finished: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    all.drain_with { move t => if t.is_finished() { finished.push_linear(move t) } else { c.threads.push_linear(move t) } }
+    finished
+}
+
+/// The count that can be shown, and whether it is as good as a new one.
+priv fn HolderCounts.find(mut c: HolderCounts, mint: codec.Key, exact_slot: u64, now_ns: u64) -> Option<(std.sync.Shared<HolderCount>, bool)> {
+    for i in 0u64..c.kept.len() {
+        if c.kept[i].mint == mint {
+            c.kept[i].asked_ns = now_ns
+            let is_in_time = match c.kept[i].until_ns { .Some(until) => now_ns < until, .None => true }
+            let is_good = c.kept[i].slot >= exact_slot && is_in_time
+            if is_good || stands_in(c.kept[i].took_ns, c.kept[i].made_ns, now_ns) {
+                return .Some((c.kept[i].count.share(), is_good))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Whoever gets `true` counts this coin now.
+pub fn HolderCounts.begin(mut c: HolderCounts, mint: codec.Key, has_few: bool) -> bool {
+    let same_kind: u64 = 0u64
+    for one in c.running {
+        if one.0 == mint { return false }
+        if one.1 == has_few { same_kind += 1u64 }
+    }
+    if same_kind >= (if has_few { HOLDERS_FEW_AT_ONCE } else { HOLDERS_AT_ONCE }) { return false }
+    c.running.push((mint, has_few))
+    true
+}
+
+pub fn HolderCounts.end(mut c: HolderCounts, mint: codec.Key) {
+    c.running.retain { one => one.0 != mint }
+}
+
+priv fn HolderCounts.keep(mut c: HolderCounts, move next: KeptCount, now_ns: u64) {
+    let (mint, slot) = (next.mint, next.slot)
+    let room = next.room
+    let old = std.mem.replace(mut c.kept, Vec.new_linear<KeptCount>())
+    // Nobody gets the others any more.
+    let asked: Vec<(u64, u64)> = []
+    let left: Vec<KeptCount> = Vec.new_linear<KeptCount>()
+    old.drain_with { move one =>
+        if one.mint != mint && (one.slot >= slot || stands_in(one.took_ns, one.made_ns, now_ns)) {
+            room += one.room
+            asked.push((one.asked_ns, one.room))
+            left.push_linear(move one)
+        } else {
+            release_kept_count(move one)
+        }
+    }
+    // If they are too many, those go that nobody has asked for the longest.
+    let out_before: u64 = 0u64
+    if room > HOLDERS_KEPT {
+        asked.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal } }
+        for one in asked {
+            if room <= HOLDERS_KEPT { break }
+            room = room.saturating_sub(one.1)
+            out_before = one.0 + 1u64
+        }
+    }
+    left.drain_with { move one =>
+        if one.asked_ns < out_before { release_kept_count(move one) } else { c.kept.push_linear(move one) }
+    }
+    c.kept.push_linear(move next)
+}
+
+/// Whether the lists are right at the slot of these views, and the mint too.
+priv fn is_list_exact(sv: StoreViews, mv: LiveMetaView, mint: codec.Key) -> bool {
+    mv.exact_lists_exact && mv.exact_slot == sv.acct_view.slot && !mv.exact.is_in_doubt(mint)
+}
+
+priv linear struct CountArg {
+    mint: codec.Key
+    stores_cell: evloop.PublishedCell<StoreViews>
+    meta_cell: evloop.PublishedCell<LiveMetaView>
+    counts: std.sync.Shared<std.sync.Mutex<HolderCounts>>
+}
+
+priv fn count_entry(move arg: CountArg) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Stdio } {
+    let CountArg { mint, stores_cell, meta_cell, counts } = move arg
+    count_and_keep(mint, stores_cell, meta_cell, counts)
+    counts.with_mutex { mut c => c.end(mint) }
+    stores_cell.release()
+    meta_cell.release()
+    std.sync.Shared.release_mutex_with(move counts, release_holder_counts)
+}
+
+priv fn count_and_keep(
+    mint: codec.Key,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    counts: std.sync.Shared<std.sync.Mutex<HolderCounts>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Stdio } {
+    let began = std.sys.Clock.now()
+    // The files of a view can be gone if a newer one has taken its place meanwhile. Then the newer one is counted.
+    for attempt in 0u64..2u64 {
+        let (version, views) = stores_cell.load_versioned()
+        let meta = meta_cell.load()
+        let is_exact = views.with { sv => meta.with { mv => is_list_exact(sv, mv, mint) } }
+        std.sync.Shared.release(move meta)
+        let row = views.with { sv => try sv.acct_view.get(mint) }
+        let facts: Option<MintFacts> = match move row { .Ok(account) => mint_facts(account), .Err(_) => .None }
+        let .Some(known_mint) = facts else {
+            std.sync.Shared.release(move views)
+            return
+        }
+        let counted = count_holders(views, mint, known_mint, is_exact)
+        std.sync.Shared.release(move views)
+        match move counted {
+            .Ok(count) => {
+                let now = std.sys.Clock.now()
+                let took = now.saturating_sub(began)
+                let until: Option<u64> = if is_exact { .None } else { .Some(now + std.num.min(took.saturating_mul(HOLDERS_DOUBT_TIMES), HOLDERS_DOUBT_NS)) }
+                let kept = KeptCount {
+                    mint,
+                    slot: count.slot,
+                    room: std.num.max(count.owners.len(), HOLDERS_LEAST_ROOM),
+                    count: std.sync.Shared.new(move count),
+                    made_ns: now,
+                    took_ns: took,
+                    until_ns: until,
+                    asked_ns: now,
+                }
+                counts.with_mutex { mut c => c.keep(move kept, now) }
+                return
+            },
+            .Err(why) => {
+                if attempt == 0u64 && stores_cell.version() != version { continue }
+                std.sys.Stdio.eprintln("the holders of ${codec.key_to_base58(mint)} cannot be counted: ${why}")
+                return
+            },
+        }
+    }
+}
+
+/// The answer to `GET /state/holders/<mint>`.
+priv fn handle_rest_holders_counted(
+    mint_str: str,
+    query: str,
+    req_headers: [(str, str)],
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    counts: std.sync.Shared<std.sync.Mutex<HolderCounts>>,
+) -> http.HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Stdio } {
+    let .Ok(mint) = try codec.key_from_base58(mint_str.trim()) else {
+        return rest_error(400u16, "invalid mint", req_headers)
+    }
+    let part = match holders_part(query) {
+        .Ok(found) => move found,
+        .Err(why) => return rest_error(400u16, why, req_headers),
+    }
+    let limit: u64 = match http.query_param(query, "limit") {
+        .Some(text) => {
+            if text.trim().is_empty() { HOLDERS_ROWS }
+            else {
+                let .Some(said) = parse_u64_opt(text.trim()) else { return rest_error(400u16, "invalid limit", req_headers) }
+                std.num.max(1u64, std.num.min(said, HOLDERS_MOST_ROWS))
+            }
+        },
+        .None => HOLDERS_ROWS,
+    }
+    let meta = meta_cell.load()
+    let first_slot = meta.with { mv => mv.exact_slot }
+    std.sync.Shared.release(move meta)
+    if first_slot == 0u64 { return rest_error(503u16, HOLDERS_LOADING_MSG, req_headers) }
+
+    let began = std.sys.Clock.now()
+    let looked_at_mint = false
+    let has_few = false
+    loop {
+        let now = std.sys.Clock.now()
+        let meta = meta_cell.load()
+        let exact_slot = meta.with { mv => mv.exact_slot }
+        std.sync.Shared.release(move meta)
+        let found = counts.with_mutex { mut c => c.find(mint, exact_slot, now) }
+        if move found is .Some((count, is_good)) {
+            if !is_good { start_count(mint, false, stores_cell, meta_cell, counts) }
+            let (meta, views) = load_consistent_mt_views(meta_cell, stores_cell)
+            let page = views.with { sv => meta.with { mv => count.with { c => holders_page(sv, mv, mint, c, part, limit) } } }
+            std.sync.Shared.release(move meta)
+            std.sync.Shared.release(move views)
+            std.sync.Shared.release(move count)
+            return match move page {
+                .Some(payload) => rest_json_response(200u16, payload, "no-store", req_headers),
+                .None => rest_error(500u16, "the accounts of the owners cannot be read", req_headers),
+            }
+        }
+        if !looked_at_mint {
+            looked_at_mint = true
+            let views = stores_cell.load()
+            let row = views.with { sv => try sv.acct_view.get(mint) }
+            has_few = views.with { sv =>
+                match try sv.idx_view.mint_entries(mint, HOLDERS_FEW, 0u64) { .Ok(entries) => !entries.is_cut, .Err(_) => false }
+            }
+            std.sync.Shared.release(move views)
+            match move row {
+                .Ok(account) => if mint_facts(account).is_none() { return rest_error(404u16, HOLDERS_NO_MINT_MSG, req_headers) },
+                .Err(_) => return rest_error(500u16, "account store read error", req_headers),
+            }
+        }
+        start_count(mint, has_few, stores_cell, meta_cell, counts)
+        if now.saturating_sub(began) > HOLDERS_WAIT_NS { return rest_error(503u16, HOLDERS_BUSY_MSG, req_headers) }
+        std.sys.Clock.sleep(std.time.nanos(HOLDERS_LOOK_NS))
+    }
+}
+
+/// Counts a coin in a thread of its own, unless that is being done already.
+priv fn start_count(
+    mint: codec.Key,
+    has_few: bool,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    counts: std.sync.Shared<std.sync.Mutex<HolderCounts>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Stdio } {
+    let is_mine = counts.with_mutex { mut c => c.begin(mint, has_few) }
+    if !is_mine { return }
+    let finished = counts.with_mutex { mut c => c.take_finished() }
+    finished.drain_with { move t => t.join() }
+    let arg = CountArg { mint, stores_cell: stores_cell.share(), meta_cell: meta_cell.share(), counts: counts.share() }
+    match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("holders"), stack_bytes: .None }, count_entry) {
+        .Ok(t) => counts.with_mutex { mut c => c.threads.push_linear(move t) },
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => count_entry(move ret),
+    }
+}
+
+priv fn holders_text(n: u64) -> codec.JsonValue { .Str(codec.format_u64(n)) }
+
+/// The part of a count that is asked for, with what the accounts of the owners say now. `.None` if these cannot be read.
+priv fn holders_page(
+    sv: StoreViews,
+    mv: LiveMetaView,
+    mint: codec.Key,
+    count: HolderCount,
+    part: HoldersPart,
+    limit: u64,
+) -> Option<codec.JsonValue> needs { std.sys.Fs, std.sys.Threads } {
+    let known = known_owners()
+    let end = count.owners.len()
+    let from: u64 = end
+    let to: u64 = end
+    let owners: Vec<codec.Key> = []
+    let places: Vec<Option<u64>> = []
+    match part {
+        .Rows { after } => {
+            from = match after { .Some((amount, owner)) => count.place_behind(amount, owner), .None => 0u64 }
+            to = from + limit
+        },
+        .Ranks { from: rank } => {
+            let before = rank.saturating_sub(1u64)
+            from = count.place_behind_rank(before)
+            to = count.place_behind_rank(before.saturating_add(limit))
+        },
+        .Owners { owners: asked } => {
+            places = count.places(asked.view_of())
+            for owner in asked { owners.push(owner) }
+        },
+    }
+    to = std.num.min(std.num.min(to, from + HOLDERS_MOST_ROWS), end)
+    for place in from..to {
+        owners.push(count.owners[place].owner)
+        places.push(.Some(place))
+    }
+    let next: codec.JsonValue = if from < to && to < end {
+        .Str("${count.owners[to - 1u64].amount}-${codec.key_to_base58(count.owners[to - 1u64].owner)}")
+    } else {
+        .Null
+    }
+    let rows = match try sv.acct_view.read_many_with_front_parallel(owners.view_of()) {
+        .Ok(found) => move found,
+        .Err(_) => return .None,
+    }
+    let is_whole = mv.exact.covers_all()
+    let shown: Vec<codec.JsonValue> = Vec.with_capacity(owners.len())
+    for i in 0u64..owners.len() {
+        let owner = owners[i]
+        let lamports: u64 = match rows[i] { .Some(row) => row.lamports, .None => 0u64 }
+        let what: u8 = match places[i] {
+            // A count does not look at the accounts of all wallets, there are too many.
+            .Some(place) => if count.owners[place].what == WALLET { what_with_key(rows[i]) } else { count.owners[place].what },
+            .None => what_is(owner, rows[i], known.view_of()),
+        }
+        let kind = kind_of(what, known.view_of())
+        let program: codec.JsonValue = match rows[i] {
+            .Some(row) => if row.lamports > 0u64 { .Str(codec.key_to_base58(row.owner)) } else { .Null },
+            .None => .Null,
+        }
+        let rank: codec.JsonValue = match places[i] {
+            .Some(place) => match count.rank(place) { .Some(r) => .Uint(r), .None => .Null },
+            .None => .Null,
+        }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("owner", .Str(codec.key_to_base58(owner))),
+            ("amount", holders_text(match places[i] { .Some(place) => count.owners[place].amount, .None => 0u64 })),
+            ("accounts", .Uint(match places[i] { .Some(place) => count.owners[place].accounts.to_u64(), .None => 0u64 })),
+            ("wallet", .Bool(kind == HolderKind.Wallet)),
+            ("program", move program),
+            ("rank", move rank),
+            // Nobody knows them if they are in doubt at this moment.
+            ("lamports", if is_whole && !mv.exact.is_in_doubt(owner) { .Uint(lamports) } else { .Null }),
+            ("kind", .Str(holder_kind_name(kind))),
+            ("name", match name_of(what, known.view_of()) { .Some(name) => .Str(name), .None => .Null }),
+        ]
+        if kind == HolderKind.Locked {
+            // What the contract of the lock says. Everything is null if we cannot read it.
+            let terms = count.terms.lookup(owner)
+            fields.push(("until", match terms { .Some(t) => match t.until { .Some(at) => .Uint(at), .None => .Null }, .None => .Null }))
+            fields.push(("from", match terms { .Some(t) => match t.from { .Some(at) => .Uint(at), .None => .Null }, .None => .Null }))
+            fields.push(("cancelable", match terms { .Some(t) => match t.cancelable { .Some(can) => .Bool(can), .None => .Null }, .None => .Null }))
+            fields.push(("contract", match terms { .Some(t) => .Str(codec.key_to_base58(t.contract)), .None => .Null }))
+        }
+        shown.push(.Object(move fields))
+    }
+    let top: Vec<(str, codec.JsonValue)> = []
+    for t in 0u64..4u64 {
+        top.push((codec.format_u64(TOP[t]), holders_text(count.top[t])))
+    }
+    .Some(.Object([
+        ("mint", .Str(codec.key_to_base58(mint))),
+        ("slot", .Uint(count.slot)),
+        ("complete", .Bool(count.complete)),
+        ("stoppedAt", match count.stopped_at { .Some(n) => .Uint(n), .None => .Null }),
+        ("decimals", .Uint(count.decimals.to_u64())),
+        ("supply", holders_text(count.supply)),
+        ("holderCount", .Uint(count.holders())),
+        ("accountCount", match count.accounts { .Some(n) => .Uint(n), .None => .Null }),
+        ("top", .Object(move top)),
+        ("pools", holders_text(count.pools)),
+        ("locked", holders_text(count.locked)),
+        ("burned", holders_text(count.burned)),
+        ("withheld", holders_text(count.withheld)),
+        ("missing", holders_text(count.missing)),
+        ("holders", .Array(move shown)),
+        ("next", move next),
+    ]))
+}

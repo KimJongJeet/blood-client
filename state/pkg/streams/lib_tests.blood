@@ -1,0 +1,1338 @@
+/// Comprehensive tests for WebSocket SubscriptionHub (all 20 subscribe/unsubscribe methods,
+/// ordering invariants, register-before-lookup signatureSubscribe, monotonic & deduped
+/// account/program pushes, ALT-resolved logsSubscribe + logsUnknown, strict filter validation,
+/// IPv6 /64 socket limits, 64 MiB slow-reader cutoff, Vote1111, oracles, and 12,000-sub stress).
+namespace streams
+
+priv fn make_key(tag: u8) -> codec.Key {
+    codec.Key { bytes: [tag; 32] }
+}
+
+priv fn make_sig(tag: u8) -> codec.Signature {
+    codec.Signature { bytes: [tag; 64] }
+}
+
+priv fn make_stored_account(owner: codec.Key, lamports: u64, data: [u8]) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports,
+        owner,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: data.to_vec(),
+    }
+}
+
+priv fn make_spl_token_bytes(mint: codec.Key, owner: codec.Key, amount: u64, state: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(165)
+    out.push_bytes(mint.bytes[0..32])
+    out.push_bytes(owner.bytes[0..32])
+    out.push_u64_le(amount)
+    for _ in 0..36 { out.push_byte(0u8) }
+    out.push_byte(state)
+    for _ in 0..56 { out.push_byte(0u8) }
+    out.into_vec()
+}
+
+priv fn make_spl_mint_bytes(decimals: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(82)
+    for _ in 0..44 { out.push_byte(0u8) }
+    out.push_byte(decimals)
+    out.push_byte(1u8) // is_initialized = true
+    for _ in 0..36 { out.push_byte(0u8) }
+    out.into_vec()
+}
+
+priv fn parse_json_str(s: str) -> codec.JsonValue {
+    let raw: [u8] = s
+    let .Ok(v) = try codec.json_parse(raw) else {
+        assert false
+        return codec.JsonValue.Null
+    }
+    v
+}
+
+priv fn json_u64_field(v: codec.JsonValue, field: str) -> u64 {
+    let .Some(f) = v.get_field_view(field) else { assert false; return 0 }
+    let .Some(n) = f.as_u64() else { assert false; return 0 }
+    n
+}
+
+priv fn json_i64_field(v: codec.JsonValue, field: str) -> i64 {
+    let .Some(f) = v.get_field_view(field) else { assert false; return 0 }
+    let .Some(n) = f.as_i64() else { assert false; return 0 }
+    n
+}
+
+priv fn json_str_field(v: codec.JsonValue, field: str) -> str {
+    let .Some(f) = v.get_field_view(field) else { assert false; return "" }
+    let .Some(s) = f.as_str() else { assert false; return "" }
+    s
+}
+
+priv fn json_bool_field(v: codec.JsonValue, field: str) -> bool {
+    let .Some(f) = v.get_field_view(field) else { assert false; return false }
+    let .Some(b) = f.as_bool() else { assert false; return false }
+    b
+}
+
+priv fn build_legacy_tx(sig_tag: u8, payer: codec.Key, dest: codec.Key, prog: codec.Key, ix_data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1u8) // 1 signature
+    for _ in 0..64 { out.push_byte(sig_tag) }
+    out.push_byte(1u8) // num_required_signatures
+    out.push_byte(0u8) // num_readonly_signed
+    out.push_byte(1u8) // num_readonly_unsigned
+    out.push_byte(3u8) // 3 static keys
+    out.push_bytes(payer.bytes[0..32])
+    out.push_bytes(dest.bytes[0..32])
+    out.push_bytes(prog.bytes[0..32])
+    for _ in 0..32 { out.push_byte(0xeeu8) } // blockhash
+    out.push_byte(1u8) // 1 ix
+    out.push_byte(2u8) // program_id_index
+    out.push_byte(2u8) // 2 accounts
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, ix_data.len())
+    out.push_bytes(ix_data)
+    out.into_vec()
+}
+
+priv fn build_v0_tx_with_alt(
+    sig_tag: u8,
+    payer: codec.Key,
+    prog: codec.Key,
+    alt_key: codec.Key,
+    w_idx: u8,
+    r_idx: u8,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1u8) // 1 sig
+    for _ in 0..64 { out.push_byte(sig_tag) }
+    out.push_byte(0x80u8) // v0 prefix
+    out.push_byte(1u8) // num_required_signatures
+    out.push_byte(0u8) // num_readonly_signed
+    out.push_byte(1u8) // num_readonly_unsigned
+    out.push_byte(2u8) // 2 static keys
+    out.push_bytes(payer.bytes[0..32])
+    out.push_bytes(prog.bytes[0..32])
+    for _ in 0..32 { out.push_byte(0xddu8) } // blockhash
+    out.push_byte(1u8) // 1 ix
+    out.push_byte(1u8) // program_id_index
+    out.push_byte(1u8) // 1 account
+    out.push_byte(0u8)
+    out.push_byte(1u8) // 1B data
+    out.push_byte(0x42u8)
+    // 1 address table lookup
+    out.push_byte(1u8)
+    out.push_bytes(alt_key.bytes[0..32])
+    out.push_byte(1u8) // 1 writable idx
+    out.push_byte(w_idx)
+    out.push_byte(1u8) // 1 readonly idx
+    out.push_byte(r_idx)
+    out.into_vec()
+}
+
+priv fn make_alt_account_data(keys: [codec.Key]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(56 + keys.len() * 32)
+    for _ in 0..56 { out.push_byte(0u8) }
+    for k in keys {
+        out.push_bytes(k.bytes[0..32])
+    }
+    out.into_vec()
+}
+
+priv fn make_live_block(slot: u64, is_backfill: bool) -> LiveBlockEvent {
+    LiveBlockEvent {
+        slot,
+        parent_slot: slot.saturating_sub(1),
+        blockhash: codec.key_to_base58(make_key(0x55u8)),
+        parent_blockhash: codec.key_to_base58(make_key(0x44u8)),
+        block_time: .Some(1_760_000_000i64),
+        block_height: .Some(slot.saturating_sub(10)),
+        tx_count: 1,
+        signatures: [],
+        is_backfill,
+    }
+}
+
+// ============================================================================
+// Test 1: All 20 WebSocket Subscribe / Unsubscribe Methods Roundtrip
+// ============================================================================
+
+test "all 20 websocket subscribe and unsubscribe methods roundtrip" {
+    let hub = SubscriptionHub.new()
+    assert hub.active_sockets == 0
+    assert hub.active_subs == 0
+
+    let c1 = hub.register_socket("198.51.100.10")?
+    let c2 = hub.register_socket("198.51.100.11")?
+    assert hub.active_sockets == 2
+
+    let pk = codec.key_to_base58(make_key(0x11u8))
+    let prog = codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)
+    let sig = codec.sig_to_base58(make_sig(0x22u8))
+
+    let sub_reqs: Vec<(str, str)> = [
+        ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"slotSubscribe\",\"params\":[{\"commitment\":\"processed\"}]}", "slotUnsubscribe"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"rootSubscribe\"}", "rootUnsubscribe"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"voteSubscribe\"}", "voteUnsubscribe"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"blockSubscribe\",\"params\":[\"all\"]}", "blockUnsubscribe"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"signatureSubscribe\",\"params\":[\"${sig}\",{\"commitment\":\"confirmed\"}]}", "signatureUnsubscribe"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"accountSubscribe\",\"params\":[\"${pk}\",{\"encoding\":\"base64\"}]}", "accountUnsubscribe"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"logsSubscribe\",\"params\":[{\"mentions\":[\"${pk}\"]}]}", "logsUnsubscribe"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"programSubscribe\",\"params\":[\"${prog}\",{\"encoding\":\"base64\",\"filters\":[{\"dataSize\":165}]}]}", "programUnsubscribe"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"bloodStateSubscribe\"}", "bloodStateUnsubscribe"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"bloodSpecSubscribe\",\"params\":[{\"mentions\":[\"${pk}\"]}]}", "bloodSpecUnsubscribe"),
+    ]
+
+    let sub_ids: Vec<(u64, str)> = []
+    for pair in sub_reqs {
+        let frames = hub.handle_ws_text(c1, pair.0)?
+        assert frames.len() == 1
+        let parsed = parse_json_str(frames[0])
+        let sid = json_u64_field(parsed, "result")
+        assert sid > 0
+        sub_ids.push((sid, pair.1.clone()))
+    }
+    assert hub.active_subs == 10
+    assert hub.client_sub_count(c1) == 10
+    assert hub.has_processed_subs()
+    assert hub.has_vote_subs()
+    assert hub.wants_early_batches()
+
+    // Cross-client unsubscribe MUST fail (return false) and leave all 10 subs intact.
+    let cross_frames = hub.handle_ws_text(
+        c2,
+        "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"slotUnsubscribe\",\"params\":[${sub_ids[0].0}]}",
+    )?
+    assert !json_bool_field(parse_json_str(cross_frames[0]), "result")
+    assert hub.active_subs == 10
+
+    // Unsubscribe all 10 via their exact corresponding *Unsubscribe methods.
+    for pair in sub_ids {
+        let unsub_req = "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"${pair.1}\",\"params\":[${pair.0}]}"
+        let f1 = hub.handle_ws_text(c1, unsub_req)?
+        assert json_bool_field(parse_json_str(f1[0]), "result")
+        // Second unsubscribe on same ID MUST return false!
+        let f2 = hub.handle_ws_text(c1, unsub_req)?
+        assert !json_bool_field(parse_json_str(f2[0]), "result")
+    }
+    assert hub.active_subs == 0
+    assert !hub.has_processed_subs()
+    assert !hub.has_vote_subs()
+    assert !hub.wants_early_batches()
+
+    hub.unregister_client(c1)
+    hub.unregister_client(c2)
+    assert hub.active_sockets == 0
+    assert hub.tracked_ip_buckets() == 0
+}
+
+// ============================================================================
+// Test 2: Sub-ID Reply ALWAYS Before First Notification + Auto-Unsubscribe
+// ============================================================================
+
+test "sub id reply always emitted before immediate signatureNotification and bloodStateNotification" {
+    let hub = SubscriptionHub.new()
+    let c1 = hub.register_client()?
+
+    // 1. Seed already-known verified signature (with structured InstructionError).
+    let sig = make_sig(0x7au8)
+    let sig_b58 = codec.sig_to_base58(sig)
+    hub.record_known_signature(
+        sig,
+        321_000_000,
+        .Some("{\"InstructionError\":[0,{\"Custom\":42}]}"),
+        true,
+        true,
+    )
+
+    let frames = hub.handle_ws_text(
+        c1,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"sig-1\",\"method\":\"signatureSubscribe\",\"params\":[\"${sig_b58}\",{\"commitment\":\"confirmed\"}]}",
+    )?
+    // Frame 0 MUST be JSON-RPC reply with sub_id; Frame 1 MUST be signatureNotification!
+    assert frames.len() == 2
+    let reply = parse_json_str(frames[0])
+    assert json_str_field(reply, "id") == "sig-1"
+    let sub_id = json_u64_field(reply, "result")
+    assert sub_id > 0
+
+    let notif = parse_json_str(frames[1])
+    assert json_str_field(notif, "method") == "signatureNotification"
+    let .Some(params) = notif.get_field_view("params") else { assert false; return }
+    assert json_u64_field(params, "subscription") == sub_id
+    let .Some(res) = params.get_field_view("result") else { assert false; return }
+    let .Some(ctx) = res.get_field_view("context") else { assert false; return }
+    assert json_u64_field(ctx, "slot") == 321_000_000
+    let .Some(val) = res.get_field_view("value") else { assert false; return }
+    let .Some(err_v) = val.get_field_view("err") else { assert false; return }
+    assert err_v.get_field_view("InstructionError") is .Some(_)
+
+    // Auto-unsubscribed immediately: 0 lingering subscriptions!
+    assert hub.active_subs == 0
+    assert hub.awaited_signatures().is_empty()
+    let unsub = hub.handle_ws_text(
+        c1,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"sig-u\",\"method\":\"signatureUnsubscribe\",\"params\":[${sub_id}]}",
+    )?
+    assert !json_bool_field(parse_json_str(unsub[0]), "result")
+
+    // 2. bloodStateSubscribe with pre-published snapshot: reply BEFORE initial bloodStateNotification!
+    hub.publish_blood_state("{\"slot\":500,\"blockhash\":\"bh-500\"}")
+    let bs_frames = hub.handle_ws_text(
+        c1,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"bs-1\",\"method\":\"bloodStateSubscribe\"}",
+    )?
+    assert bs_frames.len() == 2
+    let bs_reply = parse_json_str(bs_frames[0])
+    let bs_id = json_u64_field(bs_reply, "result")
+    let bs_notif = parse_json_str(bs_frames[1])
+    assert json_str_field(bs_notif, "method") == "bloodStateNotification"
+    let .Some(bp) = bs_notif.get_field_view("params") else { assert false; return }
+    assert json_u64_field(bp, "subscription") == bs_id
+    let .Some(br) = bp.get_field_view("result") else { assert false; return }
+    assert json_u64_field(br, "slot") == 500
+    assert hub.active_subs == 1
+
+    hub.unregister_client(c1)
+    assert hub.active_subs == 0
+}
+
+// ============================================================================
+// Test 3: signatureSubscribe Register-Before-Lookup with Real HistoryStore
+// ============================================================================
+
+test "signatureSubscribe register-before-lookup against real HistoryStore and unverified refusal" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("streams-sig-hist-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let store = accounts.AccountStore.open("${dir}/accounts")?
+    let idx = index.IndexStore.open("${dir}/index")?
+    let hist = history.HistoryStore.open("${dir}/history", 0)?
+    let exact = tap.ExactState.new(100, 100)
+    let bank_state = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    let sig_verified = make_sig(0x31u8)
+    let sig_unverified = make_sig(0x32u8)
+    let payer = make_key(0x01u8)
+    let dest = make_key(0x02u8)
+    let bh = make_key(0x99u8)
+
+    let raw_v = build_legacy_tx(0x31u8, payer, dest, codec.SYSTEM_PROGRAM_ID, [1u8, 2u8])
+    let raw_u = build_legacy_tx(0x32u8, payer, dest, codec.SYSTEM_PROGRAM_ID, [3u8, 4u8])
+
+    let blk = history.StoredBlockRecord {
+        slot: 200,
+        parent_slot: 199,
+        blockhash: bh,
+        parent_blockhash: make_key(0x98u8),
+        block_time: .Some(1_760_000_200i64),
+        block_height: 190,
+        total_tx_count: 2,
+        generation: 1,
+        txs: [
+            history.StoredTxRecord { rank: 0, signature: sig_verified, raw_tx: move raw_v, has_memo: false },
+            history.StoredTxRecord { rank: 1, signature: sig_unverified, raw_tx: move raw_u, has_memo: false },
+        ],
+    }
+    hist.put_block(blk, [(payer, [0u32, 1u32])])?
+
+    // 2-peer quorum confirms ONLY sig_verified (rank 0), leaving sig_unverified (rank 1) Unknown!
+    let pref: [u8; 20] = [0u8; 20]
+    for i in 0..20 { pref[i] = sig_verified.bytes[i] }
+    hist.record_peer_result("peer-a", 200, bh, pref, .None)
+    hist.record_peer_result("peer-b", 200, bh, pref, .None)
+
+    let ctx = WsRpcContext {
+        store: move store,
+        idx: move idx,
+        hist: move hist,
+        exact: move exact,
+        bank_state: move bank_state,
+        sched: move sched,
+    }
+    let hub = SubscriptionHub.new()
+    let c1 = hub.register_client()?
+
+    // 1. Verified tx: immediate [reply, signatureNotification] and auto-unsubscribed!
+    let sv_b58 = codec.sig_to_base58(sig_verified)
+    let f_ok = hub.handle_ws_text_with_rpc(
+        c1,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"signatureSubscribe\",\"params\":[\"${sv_b58}\",{\"commitment\":\"confirmed\"}]}",
+        mut ctx,
+    )?
+    assert f_ok.len() == 2
+    let sid_ok = json_u64_field(parse_json_str(f_ok[0]), "result")
+    let notif_ok = parse_json_str(f_ok[1])
+    assert json_str_field(notif_ok, "method") == "signatureNotification"
+    let .Some(p_ok) = notif_ok.get_field_view("params") else { assert false; return }
+    assert json_u64_field(p_ok, "subscription") == sid_ok
+    assert hub.active_subs == 0
+
+    // 2. Unverified tx: MUST NOT fire immediately! Stays registered until confirmed!
+    let su_b58 = codec.sig_to_base58(sig_unverified)
+    let f_unv = hub.handle_ws_text_with_rpc(
+        c1,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"signatureSubscribe\",\"params\":[\"${su_b58}\",{\"commitment\":\"confirmed\"}]}",
+        mut ctx,
+    )?
+    assert f_unv.len() == 1
+    assert hub.active_subs == 1
+    assert hub.drain_client_messages(c1).is_empty()
+
+    // Now publish real confirmation result -> fires once and auto-unsubscribes!
+    hub.publish_signature_result(sig_unverified, 200, .None)
+    let msgs = hub.drain_client_messages(c1)
+    assert msgs.len() == 1
+    assert json_str_field(parse_json_str(msgs[0]), "method") == "signatureNotification"
+    assert hub.active_subs == 0
+
+    // Re-publishing same signature MUST NOT fire again!
+    hub.publish_signature_result(sig_unverified, 200, .None)
+    assert hub.drain_client_messages(c1).is_empty()
+
+    // 3. Also test unary RPC dispatch over WS (`getHealth` + routed `rpc_accounts`/`rpc_chain` calls).
+    let health_f = hub.handle_ws_text_with_rpc(
+        c1,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"h\",\"method\":\"getHealth\"}",
+        mut ctx,
+    )?
+    assert health_f.len() == 1
+    assert json_str_field(parse_json_str(health_f[0]), "result") == "ok"
+    }
+}
+
+// ============================================================================
+// Test 4: accountSubscribe & programSubscribe Monotonic Slot, Dedup, Encodings
+// ============================================================================
+
+test "accountSubscribe and programSubscribe monotonic slot, dedup, rollback, closed, and encodings" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("streams-accts-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let store = accounts.AccountStore.open("${dir}/accounts")?
+
+    let key_a = make_key(0xa1u8)
+    let key_b = make_key(0xb2u8)
+    let key_tok = make_key(0xc3u8)
+    let mint = make_key(0xd4u8)
+    let wallet = make_key(0xe5u8)
+    let prog = make_key(0x99u8)
+
+    // Store SPL Mint (6 decimals) in AccountStore so jsonParsed resolves decimals.
+    let mint_row = make_stored_account(codec.SPL_TOKEN_PROGRAM_ID, 1_461_600, make_spl_mint_bytes(6u8).view_of())
+    let batch = accounts.LayerBatch {
+        base_slot: 0,
+        slot: 100,
+        changes: [accounts.AccountChange { key: mint, account: .Some(move mint_row) }],
+        expected_lthash: .None,
+    }
+    let _ = store.apply_layer(batch)?
+
+    let hub = SubscriptionHub.new()
+    let c1 = hub.register_client()?
+
+    let sub_conf = hub.subscribe_account(c1, key_a, AccountForm.from_encoding(AccountEncoding.Base64), Commitment.Confirmed) ?? 0
+    let sub_proc = hub.subscribe_account(c1, key_a, AccountForm.from_encoding(AccountEncoding.Base64), Commitment.Processed) ?? 0
+    assert sub_conf > 0 && sub_proc > 0
+
+    // 1. Engine pushes (slot=110, lamports=10) -> both Confirmed & Processed hear it.
+    hub.publish_accounts([LiveAccountChange.at(key_a, 110, .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 10, [])))])
+    assert hub.drain_client_messages(c1).len() == 2
+
+    // 2. Identical consecutive Engine value at slot=111 -> DEDUPED (0 messages)!
+    hub.publish_accounts([LiveAccountChange.at(key_a, 111, .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 10, [])))])
+    assert hub.drain_client_messages(c1).is_empty()
+
+    // 3. Older layer slot=105 < 110 -> NEVER pushed after newer slot!
+    hub.publish_layer_changes(105, [LiveAccountChange.at(key_a, 105, .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 10, [])))])
+    assert hub.drain_client_messages(c1).is_empty()
+
+    // 4. Exact layer slot=120 >= 110 confirms the ahead engine value ONCE!
+    hub.publish_layer_changes(120, [LiveAccountChange.at(key_a, 120, .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 10, [])))])
+    let m120 = hub.drain_client_messages(c1)
+    assert m120.len() == 2
+
+    // 5. Subsequent layer slot=121 with identical value -> DEDUPED (0 messages)!
+    hub.publish_layer_changes(121, [LiveAccountChange.at(key_a, 121, .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 10, [])))])
+    assert hub.drain_client_messages(c1).is_empty()
+
+    // 6. Early speculative delta at slot=125 -> ONLY Processed hears it (within 32 slots of engine 111)!
+    hub.publish_spec_delta(SpecDeltaFrame {
+        slot: 125,
+        parent_slot: 124,
+        set_idx: 0,
+        flags: 0,
+        fec_done_ns: 1000,
+        svm_done_ns: 1500,
+        txs: [],
+        accounts: [SpecAccountDelta {
+            pubkey: key_a,
+            owner: codec.SYSTEM_PROGRAM_ID,
+            lamports: 25,
+            executable: false,
+            data: [],
+        }],
+    })
+    let m125 = hub.drain_client_messages(c1)
+    assert m125.len() == 1
+    let .Some(p125) = parse_json_str(m125[0]).get_field_view("params") else { assert false; return }
+    assert json_u64_field(p125, "subscription") == sub_proc
+
+    // Engine at slot=122 (< early 125, >= layer 121) -> ONLY Confirmed hears it!
+    hub.publish_accounts([LiveAccountChange.at(key_a, 122, .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 22, [])))])
+    let m122 = hub.drain_client_messages(c1)
+    assert m122.len() == 1
+    let .Some(p122) = parse_json_str(m122[0]).get_field_view("params") else { assert false; return }
+    assert json_u64_field(p122, "subscription") == sub_conf
+
+    // Spec rollback of slot 125 -> resets early watermark to parent 124, so engine 124 reaches BOTH!
+    hub.publish_spec_rollback(SpecRollbackFrame {
+        slot: 125,
+        parent_slot: 124,
+        set_idx: 0,
+        flags: 0,
+        fec_done_ns: 1,
+        svm_done_ns: 2,
+        reason: 1,
+    })
+    hub.publish_accounts([LiveAccountChange.at(key_a, 124, .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 24, [])))])
+    assert hub.drain_client_messages(c1).len() == 2
+
+    // Layer 130 advances layer slot -> older engine 128 MUST be rejected!
+    hub.publish_layer_changes(130, [LiveAccountChange.at(key_a, 130, .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 30, [])))])
+    assert hub.drain_client_messages(c1).len() == 2
+    hub.publish_accounts([LiveAccountChange.at(key_a, 128, .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 28, [])))])
+    assert hub.drain_client_messages(c1).is_empty()
+
+    // 7. Closed account belongs to NO program, while accountSubscribe receives lamports=0, System owner!
+    let sub_prog = hub.subscribe_program(
+        c1,
+        prog,
+        ProgramSubFilter {
+            form: AccountForm { encoding: AccountEncoding.Base64, slice: .Some(DataSlice { offset: 2, length: 3 }) },
+            data_size: .Some(6),
+            memcmp: [MemcmpFilter { offset: 0, bytes: [1u8, 2u8] }],
+        },
+        Commitment.Confirmed,
+    ) ?? 0
+    let sub_b = hub.subscribe_account(c1, key_b, AccountForm.from_encoding(AccountEncoding.Base64), Commitment.Confirmed) ?? 0
+    assert sub_prog > 0 && sub_b > 0
+
+    // Live update matching full data [1,2,3,4,5,6] -> programNotification slices to [3,4,5] while space == 6!
+    hub.publish_layer_changes(140, [
+        LiveAccountChange.at(key_b, 140, .Some(make_stored_account(prog, 500, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]))),
+    ])
+    let m140 = hub.drain_client_messages(c1)
+    assert m140.len() == 2
+    let prog_msg = parse_json_str(m140[1])
+    assert json_str_field(prog_msg, "method") == "programNotification"
+    let .Some(pp) = prog_msg.get_field_view("params") else { assert false; return }
+    let .Some(pr) = pp.get_field_view("result") else { assert false; return }
+    let .Some(pv) = pr.get_field_view("value") else { assert false; return }
+    let .Some(pacc) = pv.get_field_view("account") else { assert false; return }
+    assert json_u64_field(pacc, "space") == 6
+    let .Some(pdata) = pacc.get_field_view("data") else { assert false; return }
+    let .Some(b64_el) = pdata.at_view(0) else { assert false; return }
+    let .Some(b64_str) = b64_el.as_str() else { assert false; return }
+    let dec_slice = codec.base64_decode(b64_str)?
+    assert dec_slice == [3u8, 4u8, 5u8]
+
+    // Closing key_b -> ONLY accountNotification fires (with lamports=0), NEVER programNotification!
+    hub.publish_layer_changes(141, [LiveAccountChange.at(key_b, 141, .None)])
+    let m141 = hub.drain_client_messages(c1)
+    assert m141.len() == 1
+    assert json_str_field(parse_json_str(m141[0]), "method") == "accountNotification"
+
+    // 8. base64+zstd and jsonParsed SPL Token with mint decimals from AccountStore!
+    let _ = hub.subscribe_account(c1, key_tok, AccountForm.from_encoding(AccountEncoding.Base64Zstd), Commitment.Confirmed)
+    let _ = hub.subscribe_account(c1, key_tok, AccountForm.from_encoding(AccountEncoding.JsonParsed), Commitment.Confirmed)
+    let tok_bytes = make_spl_token_bytes(mint, wallet, 9_876_543, 1u8)
+    hub.publish_accounts_with_store(
+        store,
+        [LiveAccountChange.at(key_tok, 150, .Some(make_stored_account(codec.SPL_TOKEN_PROGRAM_ID, 2_039_280, tok_bytes.view_of())))],
+    )
+    let mtok = hub.drain_client_messages(c1)
+    assert mtok.len() == 2
+
+    // Verify zstd roundtrip
+    let .Some(zp) = parse_json_str(mtok[0]).get_field_view("params") else { assert false; return }
+    let .Some(zr) = zp.get_field_view("result") else { assert false; return }
+    let .Some(zv) = zr.get_field_view("value") else { assert false; return }
+    let .Some(zd) = zv.get_field_view("data") else { assert false; return }
+    let .Some(zenc) = zd.at_view(1) else { assert false; return }
+    assert zenc.as_str() == .Some("base64+zstd")
+    let .Some(zb64) = zd.at_view(0) else { assert false; return }
+    let .Some(zb64s) = zb64.as_str() else { assert false; return }
+    let zraw = codec.base64_decode(zb64s)?
+    let unz = pack.zstd_decompress(zraw.view_of(), 4096)?
+    assert unz == tok_bytes
+
+    // Verify jsonParsed SPL Token with 6 decimals -> uiAmountString == "9.876543"
+    let .Some(jp) = parse_json_str(mtok[1]).get_field_view("params") else { assert false; return }
+    let .Some(jr) = jp.get_field_view("result") else { assert false; return }
+    let .Some(jv) = jr.get_field_view("value") else { assert false; return }
+    let .Some(jd) = jv.get_field_view("data") else { assert false; return }
+    assert json_str_field(jd, "program") == "spl-token"
+    let .Some(jparsed) = jd.get_field_view("parsed") else { assert false; return }
+    let .Some(jinfo) = jparsed.get_field_view("info") else { assert false; return }
+    let .Some(jamt) = jinfo.get_field_view("tokenAmount") else { assert false; return }
+    assert json_str_field(jamt, "amount") == "9876543"
+    assert json_u64_field(jamt, "decimals") == 6
+    assert json_str_field(jamt, "uiAmountString") == "9.876543"
+    }
+}
+
+// ============================================================================
+// Test 5: logsSubscribe ALT Mentions, logsUnknown, Unknown-Result Skip, No Backfill
+// ============================================================================
+
+test "logsSubscribe matches ALT mentions, emits logsUnknown, skips unknown results and backfills" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("streams-logs-alt-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let store = accounts.AccountStore.open("${dir}/accounts")?
+    let hist = history.HistoryStore.open("${dir}/history", 0)?
+
+    let payer = make_key(0x01u8)
+    let prog = make_key(0x02u8)
+    let alt_live = make_key(0x10u8)
+    let alt_closed = make_key(0x11u8)
+    let resolved_w = make_key(0x21u8)
+    let resolved_r = make_key(0x22u8)
+    let resolved_closed = make_key(0x23u8)
+
+    // Store live ALT in AccountStore and closed ALT in HistoryStore!
+    let alt_acc = make_stored_account(codec.ALT_PROGRAM_ID, 1_000_000, make_alt_account_data([resolved_w, resolved_r]).view_of())
+    let _ = store.apply_layer(accounts.LayerBatch {
+        base_slot: 0,
+        slot: 50,
+        changes: [accounts.AccountChange { key: alt_live, account: .Some(move alt_acc) }],
+        expected_lthash: .None,
+    })?
+    hist.save_closed_alt(alt_closed, [resolved_closed])?
+
+    // Parse v0 transactions using both live ALT and closed ALT -> resolve_tx_mentions MUST find all keys!
+    let raw_v0_live = build_v0_tx_with_alt(0x41u8, payer, prog, alt_live, 0u8, 1u8)
+    let parsed_live = codec.parse_transaction(raw_v0_live.view_of())?
+    let mentions_live = resolve_tx_mentions(parsed_live, store, hist)
+
+    let raw_v0_closed = build_v0_tx_with_alt(0x42u8, payer, prog, alt_closed, 0u8, 0u8)
+    let parsed_closed = codec.parse_transaction(raw_v0_closed.view_of())?
+    let mentions_closed = resolve_tx_mentions(parsed_closed, store, hist)
+
+    let hub = SubscriptionHub.new()
+    let c_alt_r = hub.register_client()?
+    let c_alt_c = hub.register_client()?
+    let c_all = hub.register_client()?
+    let c_votes = hub.register_client()?
+
+    let _ = hub.subscribe_logs(c_alt_r, LogsFilter.Mentions(resolved_r), Commitment.Confirmed)
+    let _ = hub.subscribe_logs(c_alt_c, LogsFilter.Mentions(resolved_closed), Commitment.Confirmed)
+    let _ = hub.subscribe_logs(c_all, LogsFilter.All, Commitment.Confirmed)
+    let _ = hub.subscribe_logs(c_votes, LogsFilter.AllWithVotes, Commitment.Confirmed)
+
+    let tx_known_logs = LiveTxEvent {
+        signature: make_sig(0x41u8),
+        slot: 500,
+        rank: 0,
+        err: .None,
+        result_known: true,
+        logs_known: true,
+        mentions: move mentions_live,
+        logs: ["Program log: alt swap ok"],
+        is_vote: false,
+    }
+    let tx_logs_unknown = LiveTxEvent {
+        signature: make_sig(0x42u8),
+        slot: 500,
+        rank: 1,
+        err: .None,
+        result_known: true,
+        logs_known: false,
+        mentions: move mentions_closed,
+        logs: [],
+        is_vote: false,
+    }
+    let tx_result_unknown = LiveTxEvent {
+        signature: make_sig(0x43u8),
+        slot: 500,
+        rank: 2,
+        err: .None,
+        result_known: false,
+        logs_known: false,
+        mentions: [resolved_r, resolved_closed],
+        logs: [],
+        is_vote: false,
+    }
+    let tx_vote = LiveTxEvent {
+        signature: make_sig(0x44u8),
+        slot: 500,
+        rank: 3,
+        err: .None,
+        result_known: true,
+        logs_known: true,
+        mentions: [codec.VOTE_PROGRAM_ID],
+        logs: ["Program log: vote"],
+        is_vote: true,
+    }
+
+    hub.publish_block(make_live_block(500, false), [move tx_known_logs, move tx_logs_unknown, move tx_result_unknown, move tx_vote])
+
+    // 1. Live ALT mention matched tx_known_logs (and skipped tx_result_unknown!).
+    let m_r = hub.drain_client_messages(c_alt_r)
+    assert m_r.len() == 1
+    let j_r = parse_json_str(m_r[0])
+    assert json_str_field(j_r, "method") == "logsNotification"
+    let .Some(pr) = j_r.get_field_view("params") else { assert false; return }
+    assert pr.get_field_view("blood") is .None
+
+    // 2. Closed ALT mention matched tx_logs_unknown -> MUST emit `"logs": []` AND `"blood": {"logsUnknown": true}`!
+    let m_c = hub.drain_client_messages(c_alt_c)
+    assert m_c.len() == 1
+    let j_c = parse_json_str(m_c[0])
+    let .Some(pc) = j_c.get_field_view("params") else { assert false; return }
+    let .Some(blood_obj) = pc.get_field_view("blood") else { assert false; return }
+    assert json_bool_field(blood_obj, "logsUnknown")
+    let .Some(rc) = pc.get_field_view("result") else { assert false; return }
+    let .Some(vc) = rc.get_field_view("value") else { assert false; return }
+    let .Some(lc) = vc.get_field_view("logs") else { assert false; return }
+    assert lc == codec.JsonValue.Array([])
+
+    // 3. All gets 2 non-vote verified txs; AllWithVotes gets 3 (skips unknown-result tx!).
+    assert hub.drain_client_messages(c_all).len() == 2
+    assert hub.drain_client_messages(c_votes).len() == 3
+
+    // 4. Backfilled block OR missed older block (slot 499 <= 500) MUST NEVER be re-emitted!
+    let backfill_tx = LiveTxEvent {
+        signature: make_sig(0x45u8),
+        slot: 499,
+        rank: 0,
+        err: .None,
+        result_known: true,
+        logs_known: true,
+        mentions: [resolved_r],
+        logs: ["Program log: late backfill"],
+        is_vote: false,
+    }
+    hub.publish_block(make_live_block(499, false), [backfill_tx])
+    hub.publish_block(make_live_block(505, true), [LiveTxEvent {
+        signature: make_sig(0x46u8),
+        slot: 505,
+        rank: 0,
+        err: .None,
+        result_known: true,
+        logs_known: true,
+        mentions: [resolved_r],
+        logs: ["Program log: explicit backfill"],
+        is_vote: false,
+    }])
+    assert hub.drain_client_messages(c_alt_r).is_empty()
+    assert hub.drain_client_messages(c_all).is_empty()
+    }
+}
+
+// ============================================================================
+// Test 6: programSubscribe Strict Filter Validation (-32602)
+// ============================================================================
+
+test "programSubscribe filter validation rejects invalid filters with -32602" {
+    let hub = SubscriptionHub.new()
+    let c1 = hub.register_client()?
+    let prog = codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)
+
+    // 1. >8 filters rejected (-32602)
+    let nine_filters = "[{\"dataSize\":165},{\"memcmp\":{\"offset\":0,\"bytes\":\"1\"}},{\"memcmp\":{\"offset\":1,\"bytes\":\"1\"}},{\"memcmp\":{\"offset\":2,\"bytes\":\"1\"}},{\"memcmp\":{\"offset\":3,\"bytes\":\"1\"}},{\"memcmp\":{\"offset\":4,\"bytes\":\"1\"}},{\"memcmp\":{\"offset\":5,\"bytes\":\"1\"}},{\"memcmp\":{\"offset\":6,\"bytes\":\"1\"}},{\"memcmp\":{\"offset\":7,\"bytes\":\"1\"}}]"
+    let f_nine = hub.handle_ws_text(
+        c1,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"programSubscribe\",\"params\":[\"${prog}\",{\"filters\":${nine_filters}}]}",
+    )?
+    let .Some(e1) = parse_json_str(f_nine[0]).get_field_view("error") else { assert false; return }
+    assert json_i64_field(e1, "code") == RPC_ERR_INVALID_PARAMS
+
+    // 2. 129-byte memcmp (base64) rejected (-32602), 128-byte allowed!
+    let b129 = codec.base64_encode(Vec.filled(129, 0xabu8).view_of())
+    let f_129 = hub.handle_ws_text(
+        c1,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"programSubscribe\",\"params\":[\"${prog}\",{\"filters\":[{\"memcmp\":{\"offset\":0,\"bytes\":\"${b129}\",\"encoding\":\"base64\"}}]}]}",
+    )?
+    let .Some(e2) = parse_json_str(f_129[0]).get_field_view("error") else { assert false; return }
+    assert json_i64_field(e2, "code") == RPC_ERR_INVALID_PARAMS
+
+    let b128 = codec.base64_encode(Vec.filled(128, 0x55u8).view_of())
+    let f_128 = hub.handle_ws_text(
+        c1,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"programSubscribe\",\"params\":[\"${prog}\",{\"filters\":[{\"memcmp\":{\"offset\":0,\"bytes\":\"${b128}\",\"encoding\":\"base64\"}}]}]}",
+    )?
+    assert json_u64_field(parse_json_str(f_128[0]), "result") > 0
+
+    // 3. Invalid encoding, invalid base58, conflicting dataSize, unknown field, half dataSlice -> ALL -32602!
+    let bad_reqs: Vec<str> = [
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"programSubscribe\",\"params\":[\"${prog}\",{\"filters\":[{\"memcmp\":{\"offset\":0,\"bytes\":\"11\",\"encoding\":\"hex\"}}]}]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"programSubscribe\",\"params\":[\"${prog}\",{\"filters\":[{\"memcmp\":{\"offset\":0,\"bytes\":\"0OIl\"}}]}]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"programSubscribe\",\"params\":[\"${prog}\",{\"filters\":[{\"dataSize\":165},{\"dataSize\":82}]}]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"programSubscribe\",\"params\":[\"${prog}\",{\"filters\":[{\"memcmp\":{\"offset\":0,\"bytes\":\"1\",\"extra\":true}}]}]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"programSubscribe\",\"params\":[\"${prog}\",{\"dataSlice\":{\"offset\":4}}]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"programSubscribe\",\"params\":[\"not-a-valid-pubkey\"]}",
+    ]
+    for req in bad_reqs {
+        let resp = hub.handle_ws_text(c1, req)?
+        let .Some(err) = parse_json_str(resp[0]).get_field_view("error") else { assert false; return }
+        assert json_i64_field(err, "code") == RPC_ERR_INVALID_PARAMS
+    }
+    assert hub.active_subs == 1
+}
+
+// ============================================================================
+// Test 7: Resource Limits (128 Subs, 200 Sockets/IPv6 /64, 16 Batch, 16 RPC, 64 KiB Frame)
+// ============================================================================
+
+test "ws resource limits: 128 subs, 200 sockets per IPv6 /64, 16 batch, 16 concurrent RPC, 64 KiB frame" {
+    let hub = SubscriptionHub.new()
+
+    // 1. 200 sockets from 200 DIFFERENT IPv6 hosts in the SAME /64 share 1 bucket!
+    let v6_clients: Vec<u64> = []
+    for i in 0..MAX_SOCKETS_PER_IP {
+        let hex_suffix = codec.format_u64(i + 1)
+        let cid = hub.register_socket("2001:db8:cafe:1234::${hex_suffix}")?
+        v6_clients.push(cid)
+    }
+    assert hub.tracked_ip_buckets() == 1
+    assert hub.active_sockets == MAX_SOCKETS_PER_IP
+
+    // 201st socket from SAME /64 MUST fail with SocketLimitExceeded!
+    let over = try hub.register_socket("[2001:db8:cafe:1234:ffff::9999]:443")
+    assert over is .Err(StreamError.SocketLimitExceeded)
+
+    // Different /64 MUST succeed!
+    let other_v6 = hub.register_socket("2001:db8:cafe:5678::1")?
+    assert hub.tracked_ip_buckets() == 2
+
+    // IPv4-mapped IPv6 `::ffff:192.0.2.7` MUST share the exact bucket with `192.0.2.7`!
+    assert peer_ip_bucket("::ffff:192.0.2.7") == peer_ip_bucket("192.0.2.7:8899")
+
+    // 2. 128 subs limit (-32005 on 129th)
+    for i in 0..MAX_SUBS_PER_SOCKET {
+        let f = hub.handle_ws_text(
+            other_v6,
+            "{\"jsonrpc\":\"2.0\",\"id\":${i},\"method\":\"slotSubscribe\"}",
+        )?
+        assert json_u64_field(parse_json_str(f[0]), "result") > 0
+    }
+    assert hub.client_sub_count(other_v6) == MAX_SUBS_PER_SOCKET
+    let f129 = hub.handle_ws_text(
+        other_v6,
+        "{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"slotSubscribe\"}",
+    )?
+    let .Some(e129) = parse_json_str(f129[0]).get_field_view("error") else { assert false; return }
+    assert json_i64_field(e129, "code") == RPC_ERR_SUB_LIMIT
+
+    // 3. Batch JSON-RPC: empty -> -32600, 16 -> ok, 17 -> -32600, parse error -> -32700, >64 KiB -> -32600!
+    let c_batch = v6_clients[0]
+    let f_empty = hub.handle_ws_text(c_batch, "[]")?
+    let .Some(ee) = parse_json_str(f_empty[0]).get_field_view("error") else { assert false; return }
+    assert json_i64_field(ee, "code") == RPC_ERR_INVALID_REQUEST
+
+    let f_parse = hub.handle_ws_text(c_batch, "{broken-json")?
+    let .Some(ep) = parse_json_str(f_parse[0]).get_field_view("error") else { assert false; return }
+    assert json_i64_field(ep, "code") == RPC_ERR_PARSE
+
+    let b16 = std.bytes.Bytes.new()
+    b16.push_byte('[')
+    for i in 0..16 {
+        if i > 0 { b16.push_byte(',') }
+        b16.push_str("{\"jsonrpc\":\"2.0\",\"id\":${i},\"method\":\"slotSubscribe\"}")
+    }
+    b16.push_byte(']')
+    let f_16 = hub.handle_ws_text(c_batch, std.bytes.Bytes.into_str(move b16) ?? "")?
+    let parsed_16 = parse_json_str(f_16[0])
+    assert parsed_16 is codec.JsonValue.Array(_)
+    assert hub.client_sub_count(c_batch) == 16
+
+    let b17 = std.bytes.Bytes.new()
+    b17.push_byte('[')
+    for i in 0..17 {
+        if i > 0 { b17.push_byte(',') }
+        b17.push_str("{\"jsonrpc\":\"2.0\",\"id\":${i},\"method\":\"slotSubscribe\"}")
+    }
+    b17.push_byte(']')
+    let f_17 = hub.handle_ws_text(c_batch, std.bytes.Bytes.into_str(move b17) ?? "")?
+    let .Some(e17) = parse_json_str(f_17[0]).get_field_view("error") else { assert false; return }
+    assert json_i64_field(e17, "code") == RPC_ERR_INVALID_REQUEST
+
+    let big_bytes = std.bytes.Bytes.with_capacity(MAX_WS_FRAME_BYTES + 16)
+    for _ in 0..(MAX_WS_FRAME_BYTES + 16) { big_bytes.push_byte('a') }
+    let f_big = hub.handle_ws_text(c_batch, std.bytes.Bytes.into_str(move big_bytes) ?? "")?
+    let .Some(ebig) = parse_json_str(f_big[0]).get_field_view("error") else { assert false; return }
+    assert json_i64_field(ebig, "code") == RPC_ERR_INVALID_REQUEST
+
+    // 4. 16 concurrent unary RPCs admitted; 17th refused until 1 finishes and is popped!
+    for _ in 0..MAX_WS_CONCURRENT_RPC {
+        assert hub.begin_unary_rpc(c_batch, 64)
+    }
+    assert !hub.begin_unary_rpc(c_batch, 64)
+    hub.complete_unary_rpc(c_batch, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"ok\"}")?
+    // Still 16 in flight while reply waits in outbox (outbox.rs invariant)!
+    assert !hub.begin_unary_rpc(c_batch, 64)
+    assert hub.pop_client_message(c_batch) is .Some(_)
+    // Still held while in_hand (sending on wire)!
+    assert !hub.begin_unary_rpc(c_batch, 64)
+    hub.ack_client_sent(c_batch)
+    // Now 15 in flight -> 16th slot is free again!
+    assert hub.begin_unary_rpc(c_batch, 64)
+
+    // Cleanup all sockets and verify zero leak!
+    for cid in v6_clients { hub.unregister_client(cid) }
+    hub.unregister_client(other_v6)
+    assert hub.active_sockets == 0
+    assert hub.active_subs == 0
+    assert hub.tracked_ip_buckets() == 0
+    assert hub.global_outbox.total_bytes == 0
+}
+
+// ============================================================================
+// Test 8: 64 MiB Slow-Reader Cutoff + Global Pressure Squeeze (Zero Silent Drops!)
+// ============================================================================
+
+test "slow reader 64 MiB cutoff, global pressure squeeze, and zero silent drops" {
+    let hub = SubscriptionHub.new()
+    let slow = hub.register_client()?
+    let fast = hub.register_client()?
+
+    // 1. One giant 8 MiB payload repeated: fits up to 64 MiB, then trips SlowReaderCutoff!
+    let chunk_b = std.bytes.Bytes.with_capacity(8_388_608)
+    for _ in 0..8_388_608 { chunk_b.push_byte('b') }
+    let chunk = std.bytes.Bytes.into_str(move chunk_b) ?? ""
+
+    let accepted: u64 = 0
+    let hit_cutoff = false
+    for _ in 0..16 {
+        let res = try hub.send_to_client(slow, chunk)
+        if res is .Ok(()) {
+            accepted += 1
+        } else {
+            assert res is .Err(StreamError.SlowReaderCutoff)
+            hit_cutoff = true
+            break
+        }
+    }
+    assert hit_cutoff
+    // 7 * (8 MiB + 128) = 56 MiB + 896 B <= 64 MiB; 8th would exceed 64 MiB -> immediate cutoff!
+    assert accepted == 7
+    assert hub.is_client_cutoff(slow)
+    assert hub.client_queued_bytes(slow) == 7 * (8_388_608 + OUTBOX_PER_MESSAGE_OVERHEAD)
+
+    // Once cutoff, NEVER silently drops or accepts another message!
+    let after_cut = try hub.send_to_client(slow, "small")
+    assert after_cut is .Err(StreamError.SlowReaderCutoff)
+
+    // Fast reader reading each message immediately NEVER hits cutoff (even with 10x 8 MiB)!
+    for _ in 0..10 {
+        hub.send_to_client(fast, chunk)?
+        let got = hub.pop_client_message(fast)
+        assert got is .Some(_)
+        hub.ack_client_sent(fast)
+    }
+    assert !hub.is_client_cutoff(fast)
+    assert hub.client_queued_bytes(fast) == 0
+
+    // Unregistering slow reader MUST return global_outbox.total_bytes to 0!
+    hub.unregister_client(slow)
+    hub.unregister_client(fast)
+    assert hub.global_outbox.total_bytes == 0
+
+    // 2. Global outbox pressure squeezes idle reader above LITTLE (16 MiB) while fast reader flows!
+    let global = GlobalOutboxTracker.with_limits(100_000, 10_000)
+    let idle_q = SocketOutbox.new(64_000)
+    let fast_q = SocketOutbox.new(64_000)
+    let msg_6k_b = std.bytes.Bytes.with_capacity(6_000)
+    for _ in 0..6_000 { msg_6k_b.push_byte('x') }
+    let msg_6k = std.bytes.Bytes.into_str(move msg_6k_b) ?? ""
+
+    // Under normal load, idle holds 2 * 6 KiB = 12 KiB (> 10 KiB pressure cap, < 64 KiB cap).
+    idle_q.try_send(mut global, msg_6k)?
+    idle_q.try_send(mut global, msg_6k)?
+    assert !idle_q.is_cutoff()
+
+    // Push global past pressure_limit (100_000): fast reader stays empty and succeeds, idle cuts off!
+    global.total_bytes += 100_000
+    fast_q.try_send(mut global, msg_6k)?
+    let _ = fast_q.pop_next(mut global)
+    fast_q.ack_sent(mut global)
+    assert !fast_q.is_cutoff()
+
+    let idle_res = try idle_q.try_send(mut global, "one-more")
+    assert idle_res is .Err(StreamError.SlowReaderCutoff)
+    assert idle_q.is_cutoff()
+
+    // Single message > max_bytes on empty queue succeeds (`outbox.rs` invariant)!
+    let single_q = SocketOutbox.new(1_000)
+    let single_g = GlobalOutboxTracker.new()
+    single_q.try_send(mut single_g, msg_6k)?
+    assert single_q.pop_next(mut single_g) is .Some(_)
+    single_q.ack_sent(mut single_g)
+    assert single_g.total_bytes == 0
+}
+
+// ============================================================================
+// Test 9: Vote1111 Decoding, LowestFees, FeeOracle, TipFloorOracle
+// ============================================================================
+
+test "vote1111 decoding, lowest fees, fee oracle, and tip floor oracle" {
+    // 1. Build real Vote(2) instruction and extract via extract_votes_from_raw_tx
+    let vote_acct = make_key(0x51u8)
+    let hash_k = make_key(0x52u8)
+    let ix = std.bytes.Bytes.new()
+    ix.push_u32_le(2u32) // Vote opcode
+    ix.push_u64_le(2u64) // 2 slots
+    ix.push_u64_le(487_900_030u64)
+    ix.push_u64_le(487_900_031u64)
+    ix.push_bytes(hash_k.bytes[0..32])
+    ix.push_byte(1u8) // Some(timestamp)
+    ix.push_u64_le(1_760_001_000u64)
+
+    let raw_vote_tx = build_legacy_tx(0x61u8, vote_acct, make_key(0x53u8), codec.VOTE_PROGRAM_ID, ix.view_of())
+    let votes = extract_votes_from_raw_tx(raw_vote_tx.view_of())
+    assert votes.len() == 1
+    assert votes[0].vote_pubkey == vote_acct
+    assert votes[0].hash == hash_k
+    assert votes[0].slots == [487_900_030u64, 487_900_031u64]
+    assert votes[0].timestamp == .Some(1_760_001_000i64)
+
+    let hub = SubscriptionHub.new()
+    let c1 = hub.register_client()?
+    let _ = hub.subscribe_vote(c1)
+    hub.publish_votes(votes.view_of())
+    let vmsgs = hub.drain_client_messages(c1)
+    assert vmsgs.len() == 1
+    assert json_str_field(parse_json_str(vmsgs[0]), "method") == "voteNotification"
+
+    // 2. LowestFees exact parity with state/src/events/lowest_fees.rs
+    let lf = LowestFees.new()
+    let busy = make_key(1u8)
+    let quiet = make_key(2u8)
+    let other = make_key(3u8)
+    let untouched = make_key(4u8)
+    lf.record_block(100, [(900, [busy]), (500, [busy, quiet]), (0, [other])])
+    lf.record_block(102, [(70, [quiet]), (80, [busy])])
+    lf.record_block(103, [])
+    lf.record_block(101, [(1, [busy])])
+
+    let r_empty = lf.for_accounts([])
+    assert r_empty.len() == 2 && r_empty[0].0 == 100 && r_empty[0].1 == 0 && r_empty[1].0 == 102 && r_empty[1].1 == 70
+    let r_busy = lf.for_accounts([busy])
+    assert r_busy[0].1 == 500 && r_busy[1].1 == 80
+    let r_pair = lf.for_accounts([quiet, other])
+    assert r_pair[0].1 == 500 && r_pair[1].1 == 70
+    let r_un = lf.for_accounts([untouched])
+    assert r_un[0].1 == 0 && r_un[1].1 == 70
+
+    // 150-slot rolling cap
+    let lf2 = LowestFees.new()
+    for s in 0..400 {
+        lf2.record_block(s, [(s, [])])
+    }
+    let all_lf = lf2.for_accounts([])
+    assert all_lf.len() == 150
+    assert all_lf[0].0 == 250 && all_lf[149].0 == 399
+
+    // 3. FeeOracle & TipFloorOracle
+    hub.fee_oracle.record_block(600, [(10_000, [busy]), (50_000, [busy]), (90_000, [quiet])])
+    let fee_f = hub.handle_ws_text(
+        c1,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"fee\",\"method\":\"getPriorityFeeEstimate\",\"params\":{\"accountKeys\":[\"${codec.key_to_base58(busy)}\"]}}",
+    )?
+    let .Some(fr) = parse_json_str(fee_f[0]).get_field_view("result") else { assert false; return }
+    assert json_u64_field(fr, "slot") == 600
+    assert json_str_field(fr, "source") == "blood-state"
+
+    hub.tip_oracle.record_slot_tips(600, [1_000, 5_000, 10_000, 50_000, 100_000])
+    let .Some(tsnap) = hub.tip_oracle.snapshot() else { assert false; return }
+    assert tsnap.slot == 600 && tsnap.p50_lamports == 10_000
+}
+
+// ============================================================================
+// Test 10: Stress Test — 12,000 Subscriptions Registered & Torn Down Cleanly
+// ============================================================================
+
+test "stress test: 12000 subscriptions registered, published, and torn down with zero leaks" {
+    let hub = SubscriptionHub.new()
+    let client_ids: Vec<u64> = []
+    let num_clients: u64 = 100
+    let subs_per_client: u64 = 120 // 100 * 120 = 12,000 subscriptions!
+
+    for ci in 0..num_clients {
+        let ip = "10.0.${ci / 50}.${(ci % 50) + 1}"
+        let cid = hub.register_socket(ip)?
+        client_ids.push(cid)
+        for si in 0..subs_per_client {
+            let bucket = si % 6
+            let key_tag = ((ci + si) % 250 + 1).to_u8()
+            if bucket == 0 {
+                assert hub.subscribe_slot(cid, Commitment.Confirmed) is .Some(_)
+            } else if bucket == 1 {
+                assert hub.subscribe_account(
+                    cid,
+                    make_key(key_tag),
+                    AccountForm.from_encoding(AccountEncoding.Base64),
+                    Commitment.Confirmed,
+                ) is .Some(_)
+            } else if bucket == 2 {
+                assert hub.subscribe_logs(cid, LogsFilter.Mentions(make_key(key_tag)), Commitment.Confirmed) is .Some(_)
+            } else if bucket == 3 {
+                assert hub.subscribe_program(
+                    cid,
+                    make_key(key_tag),
+                    ProgramSubFilter { form: AccountForm.from_encoding(AccountEncoding.Base64), data_size: .None, memcmp: [] },
+                    Commitment.Confirmed,
+                ) is .Some(_)
+            } else if bucket == 4 {
+                let sig_bytes: [u8; 64] = [0u8; 64]
+                sig_bytes[0] = ci.to_u8()
+                sig_bytes[1] = si.to_u8()
+                assert hub.subscribe_signature(cid, codec.Signature { bytes: sig_bytes }, Commitment.Confirmed) is .Some(_)
+            } else {
+                assert hub.subscribe_root(cid) is .Some(_)
+            }
+        }
+    }
+
+    assert hub.active_sockets == 100
+    assert hub.active_subs == 12_000
+
+    // Publish a live block + account update across all 12,000 subscriptions!
+    hub.publish_block(make_live_block(900_000, false), [LiveTxEvent {
+        signature: make_sig(0xf1u8),
+        slot: 900_000,
+        rank: 0,
+        err: .None,
+        result_known: true,
+        logs_known: true,
+        mentions: [make_key(5u8)],
+        logs: ["Program log: stress"],
+        is_vote: false,
+    }])
+    hub.publish_accounts([LiveAccountChange.at(make_key(5u8), 900_000, .Some(make_stored_account(make_key(5u8), 777, [1u8, 2u8])))])
+    assert hub.notifications_sent > 0
+
+    // Tear down all 100 clients -> ZERO leaked clients, subs, IP buckets, watches, or outbox bytes!
+    for cid in client_ids {
+        hub.unregister_client(cid)
+    }
+    assert hub.active_sockets == 0
+    assert hub.active_subs == 0
+    assert hub.tracked_ip_buckets() == 0
+    assert hub.global_outbox.total_bytes == 0
+    assert hub.awaited_signatures().is_empty()
+    let w = hub.watched()
+    assert w.accounts.is_empty()
+    assert w.programs.is_empty()
+
+    // Second wave verifies arena slot recycling (bounded memory across churn)!
+    let wave2: Vec<u64> = []
+    for ci in 0..num_clients {
+        let cid = hub.register_socket("10.1.0.${(ci % 50) + 1}")?
+        wave2.push(cid)
+        assert hub.subscribe_slot(cid, Commitment.Processed) is .Some(_)
+    }
+    assert hub.active_sockets == 100
+    assert hub.active_subs == 100
+    for cid in wave2 { hub.unregister_client(cid) }
+    assert hub.active_sockets == 0
+    assert hub.active_subs == 0
+    assert !hub.has_processed_subs()
+}
+
+// ============================================================================
+// Test 11: publish_layer with ExactState Doubt + LiveAccountChange.of_engine
+// ============================================================================
+
+test "publish_layer skips accounts in doubt and LiveAccountChange.of_engine guards rent_epoch" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("streams-doubt-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+
+    let key_exempt = make_key(0x11u8)
+    let key_old_rent = make_key(0x22u8)
+    let key_new = make_key(0x33u8)
+
+    let store = accounts.AccountStore.open("${dir}/accounts")?
+    let old_rent_acc = codec.StoredAccount {
+        lamports: 1_000,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 361u64, // NOT u64::MAX -> engine cannot guess rent_epoch!
+        data: [],
+    }
+    let _ = store.apply_layer(accounts.LayerBatch {
+        base_slot: 0,
+        slot: 100,
+        changes: [
+            accounts.AccountChange { key: key_exempt, account: .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 100, [])) },
+            accounts.AccountChange { key: key_old_rent, account: .Some(move old_rent_acc) },
+        ],
+        expected_lthash: .None,
+    })?
+
+    // LiveAccountChange.of_engine:
+    // - existing exempt account -> Some(rent_epoch == u64::MAX)
+    // - existing non-exempt account (rent_epoch == 361) -> None!
+    // - brand-new account (not in store) -> Some(rent_epoch == u64::MAX)
+    // - closed account (lamports == 0) -> Some(rent_epoch == 0)
+    let c_ex = LiveAccountChange.of_engine(store, key_exempt, 110, .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 200, [])))
+    assert c_ex is .Some(_)
+    if c_ex is .Some(v) { assert v.rent_epoch == std.u64.MAX }
+    assert LiveAccountChange.of_engine(store, key_old_rent, 110, .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 200, []))) is .None
+    let c_new = LiveAccountChange.of_engine(store, key_new, 110, .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 50, [])))
+    assert c_new is .Some(_)
+    if c_new is .Some(v) { assert v.rent_epoch == std.u64.MAX }
+    let c_closed = LiveAccountChange.of_engine(store, key_old_rent, 110, .None)
+    assert c_closed is .Some(_)
+    if c_closed is .Some(v) { assert v.rent_epoch == 0 && v.lamports == 0 }
+
+    // Account in doubt in ExactState is skipped by publish_layer until settled!
+    let exact = tap.ExactState.new(100, 100)
+    exact.record_block(101, 100, make_key(0xaa), [key_exempt], true)
+    exact.record_block(102, 101, make_key(0xbb), [key_new], true)
+    // Layer (101, 102] skips block 101's write to key_exempt -> key_exempt is in doubt!
+    let _ = exact.step_layer(101, 102, [key_new])
+    assert exact.is_in_doubt(key_exempt)
+
+    let hub = SubscriptionHub.new()
+    let c1 = hub.register_client()?
+    let _ = hub.subscribe_account(c1, key_exempt, AccountForm.from_encoding(AccountEncoding.Base64), Commitment.Confirmed)
+    let _ = store.apply_layer(accounts.LayerBatch {
+        base_slot: 100,
+        slot: 102,
+        changes: [accounts.AccountChange { key: key_new, account: .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 500, [])) }],
+        expected_lthash: .None,
+    })?
+    hub.publish_layer(store, exact, [key_exempt, key_new])
+    assert hub.drain_client_messages(c1).is_empty()
+    }
+}
+
+// ============================================================================
+// Test 12: blockSubscribe, Early Slot Dedup, rootSubscribe, and bloodSpecSubscribe Trust Window
+// ============================================================================
+
+test "blockSubscribe mentions, early slot dedup, root advance, and bloodSpecSubscribe trust window" {
+    let hub = SubscriptionHub.new()
+    let c_blk_all = hub.register_client()?
+    let c_blk_m = hub.register_client()?
+    let c_slot_p = hub.register_client()?
+    let c_root = hub.register_client()?
+    let c_spec = hub.register_client()?
+
+    let watched = make_key(0xaa)
+    let other = make_key(0xbb)
+    let _ = hub.subscribe_block(c_blk_all, .None, Commitment.Confirmed)
+    let _ = hub.subscribe_block(c_blk_m, .Some(watched), Commitment.Confirmed)
+    let _ = hub.subscribe_slot(c_slot_p, Commitment.Processed)
+    let _ = hub.subscribe_root(c_root)
+    let _ = hub.subscribe_blood_spec(c_spec, LogsFilter.Mentions(watched))
+
+    // 1. Early slot pushes to Processed slotSubscribe; subsequent publish_block for SAME slot MUST NOT duplicate!
+    hub.publish_early_slot(500, 499)
+    assert hub.drain_client_messages(c_slot_p).len() == 1
+    hub.publish_block(make_live_block(500, false), [LiveTxEvent {
+        signature: make_sig(0x10),
+        slot: 500,
+        rank: 0,
+        err: .None,
+        result_known: true,
+        logs_known: true,
+        mentions: [watched, other, watched], // duplicate mentions deduped!
+        logs: ["Program log: matched"],
+        is_vote: false,
+    }])
+    assert hub.drain_client_messages(c_slot_p).is_empty() // deduped!
+    assert hub.drain_client_messages(c_blk_all).len() == 1
+    let bm = hub.drain_client_messages(c_blk_m)
+    assert bm.len() == 1
+    assert json_str_field(parse_json_str(bm[0]), "method") == "blockNotification"
+    // rootNotification advanced to 500 - 32 = 468!
+    let rmsgs = hub.drain_client_messages(c_root)
+    assert rmsgs.len() == 1
+    let .Some(rp) = parse_json_str(rmsgs[0]).get_field_view("params") else { assert false; return }
+    assert json_u64_field(rp, "result") == 468
+
+    // 2. bloodSpecSubscribe `seen` filters non-matching txs and emits matching signatures
+    hub.publish_early_batch(501, 1_760_000_000_000_000_000, [
+        EarlyTxEvent { signature: "sig-noise", account_keys: [other], program_ids: [codec.SYSTEM_PROGRAM_ID], logs: [] },
+        EarlyTxEvent { signature: "sig-hit", account_keys: [watched], program_ids: [codec.SPL_TOKEN_PROGRAM_ID], logs: [] },
+    ])
+    let sm1 = hub.drain_client_messages(c_spec)
+    assert sm1.len() == 1
+    let .Some(sp1) = parse_json_str(sm1[0]).get_field_view("params") else { assert false; return }
+    let .Some(sr1) = sp1.get_field_view("result") else { assert false; return }
+    assert json_str_field(sr1, "kind") == "seen"
+
+    // 3. bloodSpecSubscribe delta before verified bank hash -> status="unknown", accounts=[]!
+    let spec_delta = SpecDeltaFrame {
+        slot: 600,
+        parent_slot: 599,
+        set_idx: 0,
+        flags: 0,
+        fec_done_ns: 1_000,
+        svm_done_ns: 2_000,
+        txs: [SpecTxDelta {
+            signature: make_sig(0x77),
+            outcome: SpecTxOutcome.Ok,
+            compute_units: 450,
+            mentions: [watched],
+            logs: ["Program log: paid"],
+        }],
+        accounts: [SpecAccountDelta {
+            pubkey: watched,
+            owner: codec.SYSTEM_PROGRAM_ID,
+            lamports: 99,
+            executable: false,
+            data: [],
+        }],
+    }
+    hub.publish_spec_delta(spec_delta)
+    let sm2 = hub.drain_client_messages(c_spec)
+    assert sm2.len() == 1
+    let .Some(sp2) = parse_json_str(sm2[0]).get_field_view("params") else { assert false; return }
+    let .Some(sr2) = sp2.get_field_view("result") else { assert false; return }
+    assert json_u64_field(sr2, "accountCount") == 0 // untrusted engine -> accounts suppressed!
+
+    // Once engine bank hash checked at 600, slot 600 + 32 IS trusted -> status="ok", accounts=[watched]!
+    hub.publish_accounts([LiveAccountChange.at(other, 600, .None)])
+    let trusted_delta = SpecDeltaFrame {
+        slot: 600 + EARLY_TRUST_SLOTS,
+        parent_slot: 599 + EARLY_TRUST_SLOTS,
+        set_idx: 0,
+        flags: 0,
+        fec_done_ns: 1_000,
+        svm_done_ns: 2_000,
+        txs: [SpecTxDelta {
+            signature: make_sig(0x78),
+            outcome: SpecTxOutcome.Ok,
+            compute_units: 450,
+            mentions: [watched],
+            logs: ["Program log: paid"],
+        }],
+        accounts: [SpecAccountDelta {
+            pubkey: watched,
+            owner: codec.SYSTEM_PROGRAM_ID,
+            lamports: 99,
+            executable: false,
+            data: [],
+        }],
+    }
+    hub.publish_spec_delta(trusted_delta)
+    let sm3 = hub.drain_client_messages(c_spec)
+    assert sm3.len() == 1
+    let .Some(sp3) = parse_json_str(sm3[0]).get_field_view("params") else { assert false; return }
+    let .Some(sr3) = sp3.get_field_view("result") else { assert false; return }
+    assert json_u64_field(sr3, "accountCount") == 1
+}
+

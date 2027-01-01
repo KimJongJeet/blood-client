@@ -1,0 +1,79 @@
+/// Unit tests for address tables that got longer after the exact slot.
+namespace tap
+
+priv const TABLE: codec.Key = codec.Key { bytes: [0x71u8; 32] }
+priv const T1: codec.Key = codec.Key { bytes: [0x11u8; 32] }
+priv const T2: codec.Key = codec.Key { bytes: [0x12u8; 32] }
+priv const T3: codec.Key = codec.Key { bytes: [0x13u8; 32] }
+priv const T4: codec.Key = codec.Key { bytes: [0x14u8; 32] }
+
+priv fn th(slot: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = (slot & 0xff).to_u8()
+    b[1] = ((slot >> 8) & 0xff).to_u8()
+    b[2] = 9u8
+    codec.Key { bytes: b }
+}
+
+priv fn asks(indexes: [u8]) -> OpenLookup {
+    OpenLookup { table: TABLE, indexes: indexes.to_vec() }
+}
+
+test "tables: an index behind the end counts everything that was appended since, and stays open without enough of it" {
+    let e = ExactState.new(200, 100)
+    e.record_block(201, 200, th(201), [], true)
+    e.record_table_append(201, TABLE, [T3, T4])
+
+    assert e.name_lookup(asks([0u8]), [T1, T2], 200) == .Some([T1])
+    // Index 2 is T3 or, if the first append failed, something later: both count.
+    assert e.name_lookup(asks([1u8, 2u8]), [T1, T2], 200) == .Some([T2, T3, T4])
+    assert e.name_lookup(asks([4u8]), [T1, T2], 200) == .None
+    // As of slot 201 the table has them already.
+    assert e.name_lookup(asks([4u8]), [T1, T2, T3, T4], 201) == .None
+    assert e.name_lookup(asks([3u8]), [T1, T2, T3, T4], 201) == .Some([T4])
+}
+
+test "tables: a block stays open until a layer brings the table, then the chain goes on" {
+    let e = ExactState.new(200, 100)
+    e.record_block(201, 200, th(201), [T1], true)
+    e.record_block(202, 201, th(202), [T1], false)
+    e.keep_open_block(OpenBlock { slot: 202, parent_slot: 201, blockhash: th(202), lookups: [asks([1u8])], keys: [] })
+    e.record_block(203, 202, th(203), [T2], true)
+    assert e.contiguous_slot == 201
+    assert e.open_tables() == [TABLE]
+    assert e.heal_counters().unclear_blocks == 1
+
+    // The store does not have the table. Nothing changes.
+    let nothing: Map<codec.Key, (u64, Vec<codec.Key>)> = Map.new()
+    assert e.name_open_blocks(nothing).is_empty()
+    assert e.contiguous_slot == 201 && e.heal_counters().unclear_blocks == 1
+
+    // The layer of slot 203 has it.
+    let layer: Map<codec.Key, (u64, Vec<codec.Key>)> = Map.new()
+    layer.insert(TABLE, (203, [T3, T4]))
+    let named = e.name_open_blocks(layer)
+    assert named.len() == 1 && named[0].slot == 202 && named[0].keys == [T4]
+    assert e.contiguous_slot == 203 && e.heal_counters().unclear_blocks == 0
+    assert e.account_read_slot([T4], .None, .None)? == 200
+    assert e.account_read_slot([T3], .None, .None)? == 203
+}
+
+test "tables: what a transaction tries to append is read from its instructions" {
+    let data: Vec<u8> = [2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    for i in 0u64..32u64 { data.push(T1.bytes[i]) }
+    for i in 0u64..32u64 { data.push(T2.bytes[i]) }
+    let ptx = codec.ParsedTx {
+        version: 0u8,
+        signatures: [],
+        num_required_signatures: 1u8,
+        num_readonly_signed: 0u8,
+        num_readonly_unsigned: 1u8,
+        account_keys: [T4, TABLE, codec.ALT_PROGRAM_ID],
+        recent_blockhash: th(1),
+        instructions: [codec.CompiledInstruction { program_id_index: 2u8, accounts: [1u8, 0u8], data: move data }],
+        address_table_lookups: [],
+        raw_len: 0u64,
+    }
+    let got = appended_tables_of(ptx)
+    assert got.len() == 1 && got[0].0 == TABLE && got[0].1 == [T1, T2]
+}

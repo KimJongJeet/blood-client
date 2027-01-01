@@ -324,7 +324,7 @@ async function branchOfSet(block: BuiltBlock, fecIndex: number): Promise<Uint8Ar
   return branch20B;
 }
 
-/** The block proof that `state/src/proof.rs` gives out. */
+/** The block proof that `state/pkg/proof/` gives out. */
 async function proveBlock(block: BuiltBlock): Promise<BloodProofBundle> {
   const fecIndex = block.sets.length - 1;
   const { fecRoot, fecSeal, branches } = block.sets[fecIndex];
@@ -376,7 +376,7 @@ async function proveWithShreds(
   };
 }
 
-/** The transaction proof that `state/src/proof.rs` gives out: from the end of the batch before to its last byte. */
+/** The transaction proof that `state/pkg/proof/` gives out: from the end of the batch before to its last byte. */
 async function proveTransaction(
   block: BuiltBlock,
   transaction: Pick<SignedTransaction, "bytes" | "id">,
@@ -390,7 +390,7 @@ async function proveTransaction(
   throw new Error("The transaction is not in this block.");
 }
 
-/** A real compressed account, one that waits in a queue, and a small tree, as state/src/rpc/compressed.rs tells them. */
+/** A real compressed account, one that waits in a queue, and a small tree, as state/pkg/compressed/ tells them. */
 async function compressedAccounts(): Promise<any> {
   return JSON.parse(await readFile(new URL("./fixtures/compressed-accounts.json", import.meta.url), "utf8"));
 }
@@ -1820,7 +1820,7 @@ test("COMPRESSED ACCOUNT: the roots of a tree are read out of its account, and o
   assert.notEqual(encodeBase58(computeCompressedAccountHash(waiting)), waiting.hash);
 });
 
-test("CROSS-LANGUAGE PARITY: BLOOD_ACCOUNT_STATE_V2 and BLOOD_PROOF_RECEIPT_V2 match state/src/proof.rs bit-for-bit", async () => {
+test("CROSS-LANGUAGE PARITY: BLOOD_ACCOUNT_STATE_V2 and BLOOD_PROOF_RECEIPT_V2 match state/pkg/proof/ bit-for-bit", async () => {
   const pubkey = new Uint8Array(32).fill(0x01);
   const owner = new Uint8Array(32).fill(0x02);
   const dataSha = await sha256(new TextEncoder().encode("blood-v2-vector"));
@@ -1861,7 +1861,7 @@ test("CROSS-LANGUAGE PARITY: BLOOD_ACCOUNT_STATE_V2 and BLOOD_PROOF_RECEIPT_V2 m
   );
 });
 
-test("CROSS-LANGUAGE PROOFS: what state/src/http.rs serves at /v1/proof/* holds with the served authorities pinned", async () => {
+test("CROSS-LANGUAGE PROOFS: what state/app/ serves at /v1/proof/* holds with the served authorities pinned", async () => {
   const file = new URL("./fixtures/served-proofs.json", import.meta.url);
   const { epoch, ...proofs } = JSON.parse(await readFile(file, "utf8"));
   const trustedLeaders: string[] = epoch.validators.map((v: { nodePubkey: string }) => v.nodePubkey);

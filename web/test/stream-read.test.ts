@@ -309,7 +309,7 @@ test("parseWsNotification decodes slot, block, signature notifications, acks, er
   assert.equal(slotEv.payload.root, 487260268);
   assert.match(slotEv.summary, /Slot #487,260,300/);
 
-  // blockNotification (Solana / state/src/events.rs nested result.context.slot + result.value.block format)
+  // blockNotification (Solana's nested result.context.slot + result.value.block format)
   const nestedBlockEv = parseWsNotification(
     JSON.stringify({
       jsonrpc: "2.0",

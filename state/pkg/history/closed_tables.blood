@@ -1,0 +1,63 @@
+/// Address tables that are closed. Old transactions still name accounts through them, so what they had stays with the history.
+namespace history
+
+/// Where the next closed tables go: the end of `alts.bin` of the newest volume.
+pub struct ClosedTablesPlan {
+    priv path: str
+    priv vol_from: u64
+    priv len: u64
+    priv crc: u32
+}
+
+/// The caller holds the writer's lock from here until `take_closed_tables`.
+pub fn HistoryStore.plan_closed_tables(h: HistoryStore) -> Option<ClosedTablesPlan> {
+    if h.volumes.is_empty() { return .None }
+    let last = h.volumes.len() - 1u64
+    if h.volumes[last].damaged { return .None }
+    .Some(ClosedTablesPlan {
+        path: std.path.join(volume_dir_path(h.dir, h.volumes[last].from), "alts.bin"),
+        vol_from: h.volumes[last].from,
+        len: h.volumes[last].alts_len,
+        crc: h.volumes[last].alts_crc,
+    })
+}
+
+/// All of them with one write. Gives the length and the checksum of the file. A table has 256 addresses at most.
+pub fn write_closed_tables(
+    p: ClosedTablesPlan,
+    tables: [(codec.Key, Vec<codec.Key>)],
+) -> (u64, u32) needs { std.sys.Fs } fails { HistoryError } {
+    let frames: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_096u64)
+    for i in 0u64..tables.len() {
+        if tables[i].1.len() > MAX_ALT_KEYS { continue }
+        let frame = encode_alt_frame(tables[i].0, tables[i].1.clone())
+        frames.push_bytes(frame.view_of())
+    }
+    let (_, len, crc) = volume_append_file(p.path, p.len, p.crc, frames.view_of())?
+    (len, crc)
+}
+
+/// Takes the written tables into memory.
+pub fn HistoryStore.take_closed_tables(
+    mut h: HistoryStore,
+    p: ClosedTablesPlan,
+    tables: [(codec.Key, Vec<codec.Key>)],
+    end: (u64, u32),
+) {
+    let .Some(vidx) = find_volume_index(h, p.vol_from) else { return }
+    h.volumes[vidx].alts_len = end.0
+    h.volumes[vidx].alts_crc = end.1
+    for i in 0u64..tables.len() {
+        if tables[i].1.len() > MAX_ALT_KEYS { continue }
+        h.volumes[vidx].closed_alts.insert(tables[i].0, tables[i].1.clone())
+    }
+}
+
+/// Those of `wanted` that are closed, with their addresses.
+pub fn HistoryStore.closed_tables_among(h: HistoryStore, wanted: [codec.Key]) -> Map<codec.Key, Vec<codec.Key>> {
+    let out: Map<codec.Key, Vec<codec.Key>> = Map.new()
+    for i in 0u64..wanted.len() {
+        if h.get_closed_alt(wanted[i]) is .Some(addresses) { out.insert(wanted[i], move addresses) }
+    }
+    out
+}

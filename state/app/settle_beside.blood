@@ -1,0 +1,239 @@
+// Accounts in doubt that somebody else knows: our own engine, or the server beside this one.
+//
+// When all peers make their full snapshot at the same slot, nobody has a layer that leads there: what was written in the last blocks before it, and not
+// again since, is in no layer at all. Our engine has run these blocks like all others. The old server reads the whole full snapshot for the sake of these
+// accounts, which takes more than half an hour. What they say is not believed here: it counts only if the sum of all accounts is the chain's own with it.
+namespace state_app
+
+/// The engine takes no more in one question.
+priv const ENGINE_AT_ONCE: u64 = 100
+/// How often it is asked for what it has not told yet, on the same base.
+priv const ENGINE_ROUNDS: u64 = 5
+/// If it does not know half of the first ones, it is not asked for the others.
+priv const ENGINE_FIRST: u64 = 500
+
+priv const BESIDE_AT_ONCE: u64 = 400
+priv const BESIDE_TIMEOUT_MS: u64 = 10_000
+
+/// The accounts that an answer of `POST /state/accounts` has for `wanted`, added to `out`. False if it is not sure of every one of them, or if it is
+/// of a later slot than `slot`: then one of them may have been written after it.
+priv fn take_beside(told: codec.JsonValue, wanted: [codec.Key], slot: u64, mut out: Vec<accounts.AccountChange>) -> bool {
+    let .Some(exact_val) = told.get_field_view("exactSlot") else { return false }
+    let .Some(exact_slot) = exact_val.as_u64() else { return false }
+    if exact_slot > slot { return false }
+    let .Some(.Array(rows)) = told.get_field_view("accounts") else { return false }
+    if rows.len() != wanted.len() { return false }
+    for i in 0u64..rows.len() {
+        let .Some(right_at) = beside_number(rows[i], "slot") else { return false }
+        let is_exact = match rows[i].get_field_view("exact") {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        }
+        if !is_exact || right_at < exact_slot { return false }
+        let .Some(found) = rows[i].get_field_view("account") else { return false }
+        if found is .Null {
+            out.push(accounts.AccountChange { key: wanted[i], account: .None })
+            continue
+        }
+        let .Some(account) = account_beside(found) else { return false }
+        out.push(accounts.AccountChange { key: wanted[i], account: .Some(move account) })
+    }
+    true
+}
+
+/// What our engine says of accounts in doubt, as of the slot where the layers begin. Whatever was not written after it is the same for every layer that does
+/// not list it, so a word stays good until the sum proves all of them. The engine forgets what nobody names for some minutes: it has to be asked soon.
+pub struct EngineWords {
+    pub base_slot: u64 = 0
+    pub rounds: u64 = 0
+    pub rows: Map<codec.Key, Option<codec.StoredAccount>> = Map.new()
+}
+
+/// Takes over what an answer of `POST /market/rpc/accounts` has for `wanted`: what the engine is sure of and has not seen written after the base.
+pub fn EngineWords.take(mut w: EngineWords, told: codec.JsonValue, wanted: [codec.Key]) -> bool {
+    let .Some(.Array(rows)) = told.get_field_view("accounts") else { return false }
+    if rows.len() != wanted.len() { return false }
+    for i in 0u64..rows.len() {
+        let is_sure = beside_bool(rows[i], "known") && beside_bool(rows[i], "sure") && !beside_bool(rows[i], "stale") && !beside_bool(rows[i], "truncated")
+        let changed = beside_number(rows[i], "changedSlot") ?? 0u64
+        if !is_sure || changed == 0u64 || changed > w.base_slot { continue }
+        let .Some(found) = rows[i].get_field_view("account") else { continue }
+        if found is .Null {
+            w.rows.insert(wanted[i], .None)
+        } else if account_beside(found) is .Some(account) {
+            w.rows.insert(wanted[i], .Some(move account))
+        }
+    }
+    true
+}
+
+/// Asks the engine for those of `wanted` that it has not told yet.
+pub fn EngineWords.learn(
+    mut w: EngineWords,
+    engine: rpc_chain.HistoryOlderClient,
+    wanted: [codec.Key],
+    base_slot: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if w.base_slot != base_slot {
+        w.base_slot = base_slot
+        w.rounds = 0u64
+        w.rows = Map.new()
+    }
+    let open: Vec<codec.Key> = []
+    for i in 0u64..wanted.len() { if !w.rows.contains(wanted[i]) { open.push(wanted[i]) } }
+    if open.is_empty() || w.rounds >= ENGINE_ROUNDS || !engine.is_enabled() { return }
+    w.rounds += 1u64
+    let before = w.rows.len()
+    let at: u64 = 0
+    while at < open.len() {
+        // It has forgotten them already.
+        if at >= ENGINE_FIRST && (w.rows.len() - before) * 2u64 < at {
+            w.rounds = ENGINE_ROUNDS
+            return
+        }
+        let end = std.num.min(at + ENGINE_AT_ONCE, open.len())
+        let .Some(told) = ask_for_accounts(engine, "/market/rpc/accounts", open.view_of()[at..end]) else { return }
+        if !w.take(told, open.view_of()[at..end]) { return }
+        at = end
+    }
+}
+
+/// All of `wanted`, if the engine has told every one of them.
+pub fn EngineWords.all_of(w: EngineWords, wanted: [codec.Key]) -> Option<Vec<accounts.AccountChange>> {
+    if wanted.is_empty() { return .None }
+    for i in 0u64..wanted.len() { if !w.rows.contains(wanted[i]) { return .None } }
+    let out: Vec<accounts.AccountChange> = Vec.with_capacity(wanted.len())
+    for i in 0u64..wanted.len() {
+        let .Some(row) = w.rows.get_view(wanted[i]) else { return .None }
+        out.push(accounts.AccountChange { key: wanted[i], account: index.clone_opt_account(row) })
+    }
+    .Some(move out)
+}
+
+/// The accounts of `beside`, those that are there and those that are closed.
+priv fn settled_by_beside(beside: Map<codec.Key, bool>, changes: [accounts.AccountChange]) -> (Vec<codec.Key>, Vec<codec.Key>) {
+    let (there, closed): (Vec<codec.Key>, Vec<codec.Key>) = ([], [])
+    for i in 0u64..changes.len() {
+        if !beside.contains(changes[i].key) { continue }
+        if changes[i].account is .Some(_) { there.push(changes[i].key) } else { closed.push(changes[i].key) }
+    }
+    (move there, move closed)
+}
+
+priv fn beside_bool(row: codec.JsonValue, name: str) -> bool {
+    match row.get_field_view(name) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn beside_number(row: codec.JsonValue, name: str) -> Option<u64> {
+    let .Some(v) = row.get_field_view(name) else { return .None }
+    v.as_u64()
+}
+
+priv fn account_beside(v: codec.JsonValue) -> Option<codec.StoredAccount> {
+    let .Some(lamports) = beside_number(v, "lamports") else { return .None }
+    let .Some(.Str(owner_text)) = v.get_field_view("owner") else { return .None }
+    let .Ok(owner) = try codec.key_from_base58(owner_text) else { return .None }
+    let .Some(.Bool(executable)) = v.get_field_view("executable") else { return .None }
+    let .Some(.Str(data_text)) = v.get_field_view("dataBase64") else { return .None }
+    let .Ok(data) = try codec.base64_decode(data_text) else { return .None }
+    .Some(codec.StoredAccount { lamports, owner, executable, rent_epoch: u64.MAX, data: move data })
+}
+
+priv fn ask_for_accounts(
+    of: rpc_chain.HistoryOlderClient,
+    path: str,
+    keys: [codec.Key],
+) -> Option<codec.JsonValue> needs { std.sys.Net, std.sys.Poll } {
+    let body: Vec<u8> = []
+    for i in 0u64..keys.len() {
+        body.push_str(codec.key_to_base58(keys[i]))
+        body.push_byte('\n')
+    }
+    let .Ok(answer) = try of.http_exchange("POST", path, body.view_of(), [("content-type", "text/plain")], "accounts in doubt") else { return .None }
+    if answer.status != 200u16 { return .None }
+    let .Ok(told) = try codec.json_parse(answer.body.view_of()) else { return .None }
+    .Some(move told)
+}
+
+/// What the server beside this one says of all of `wanted`, as of `slot` or a little before it. None if it is not sure of one of them.
+priv fn accounts_beside(
+    older: rpc_chain.HistoryOlderClient,
+    wanted: [codec.Key],
+    slot: u64,
+) -> Option<Vec<accounts.AccountChange>> needs { std.sys.Net, std.sys.Poll } {
+    if !older.is_enabled() || wanted.is_empty() { return .None }
+    let out: Vec<accounts.AccountChange> = Vec.with_capacity(wanted.len())
+    let at: u64 = 0
+    while at < wanted.len() {
+        let end = std.num.min(at + BESIDE_AT_ONCE, wanted.len())
+        let .Some(told) = ask_for_accounts(older, "/state/accounts", wanted[at..end]) else { return .None }
+        if !take_beside(told, wanted[at..end], slot, mut out) { return .None }
+        at = end
+    }
+    .Some(move out)
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+priv fn beside_key(n: u8) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = n
+    codec.Key { bytes: b }
+}
+
+priv fn beside_answer(text: str) -> codec.JsonValue fails { codec.CodecError } {
+    codec.json_parse(std.bytes.of_str(text).view_of())?
+}
+
+test "beside: accounts count that are right at the exact slot, there or closed" {
+    let wanted: [codec.Key; 2] = [beside_key(1), beside_key(2)]
+    let told = beside_answer("{\"slot\":120,\"exactSlot\":100,\"accounts\":[{\"slot\":100,\"known\":true,\"exact\":true,\"account\":{\"lamports\":7,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":3,\"dataBase64\":\"AQID\"}},{\"slot\":100,\"known\":true,\"exact\":true,\"account\":null}]}")?
+    let out: Vec<accounts.AccountChange> = []
+    assert take_beside(told, wanted, 100, mut out)
+    assert out.len() == 2
+    assert out[0].key == wanted[0] && out[1].key == wanted[1]
+    let .Some(first) = out[0].account else { assert false; return }
+    assert first.lamports == 7 && first.data.len() == 3 && first.data[2] == 3
+    assert out[1].account is .None
+
+    let beside: Map<codec.Key, bool> = Map.new()
+    beside.insert(wanted[0], true)
+    beside.insert(wanted[1], true)
+    let (there, closed) = settled_by_beside(beside, out.view_of())
+    assert there.len() == 1 && there[0] == wanted[0]
+    assert closed.len() == 1 && closed[0] == wanted[1]
+}
+
+test "beside: the engine's word counts for what it is sure of and has not seen written since the base, and is kept" {
+    let wanted: [codec.Key; 4] = [beside_key(1), beside_key(2), beside_key(3), beside_key(4)]
+    let words = EngineWords { base_slot: 100 }
+    let told = beside_answer("{\"slot\":150,\"accounts\":[{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":90,\"account\":{\"lamports\":7,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":0,\"dataBase64\":\"\"}},{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":95,\"account\":null},{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":101,\"account\":null},{\"slot\":150,\"known\":false,\"sure\":false,\"stale\":false,\"changedSlot\":0,\"account\":null}]}")?
+    assert words.take(told, wanted)
+    assert words.rows.len() == 2
+    assert words.all_of(wanted) is .None
+    let .Some(both) = words.all_of(wanted[0..2]) else { assert false; return }
+    assert both.len() == 2 && both[1].account is .None
+    let .Some(first) = both[0].account else { assert false; return }
+    assert first.lamports == 7
+    assert words.all_of([]) is .None
+}
+
+test "beside: an answer that is not sure of one account, is of a later slot or is short does not count" {
+    let wanted: [codec.Key; 1] = [beside_key(1)]
+    let out: Vec<accounts.AccountChange> = []
+    // Right at a slot before the exact one: that is what an account in doubt looks like there.
+    let doubt = beside_answer("{\"slot\":120,\"exactSlot\":100,\"accounts\":[{\"slot\":90,\"known\":true,\"exact\":true,\"account\":null}]}")?
+    assert !take_beside(doubt, wanted, 100, mut out)
+    let unsure = beside_answer("{\"slot\":120,\"exactSlot\":100,\"accounts\":[{\"slot\":100,\"known\":true,\"exact\":false,\"account\":null}]}")?
+    assert !take_beside(unsure, wanted, 100, mut out)
+    let later = beside_answer("{\"slot\":120,\"exactSlot\":101,\"accounts\":[{\"slot\":101,\"known\":true,\"exact\":true,\"account\":null}]}")?
+    assert !take_beside(later, wanted, 100, mut out)
+    let short = beside_answer("{\"slot\":120,\"exactSlot\":100,\"accounts\":[]}")?
+    assert !take_beside(short, wanted, 100, mut out)
+    assert out.is_empty()
+}

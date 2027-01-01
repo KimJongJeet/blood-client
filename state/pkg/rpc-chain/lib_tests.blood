@@ -1,0 +1,543 @@
+/// Core end-to-end test helpers and tests for chain/slot/height/epoch/blockhash/block/inflation RPC methods.
+namespace rpc_chain
+
+// ============================================================================
+// Shared Test Helpers (Real `HistoryStore` + `AccountStore` + Wire Tx Builders)
+// ============================================================================
+
+priv fn make_test_stores(base: str) -> (accounts.AccountStore, history.HistoryStore) needs { std.sys.Fs } {
+    let store = try { accounts.AccountStore.open("${base}/acct")? } catch { _ => accounts.AccountStore.empty(base) }
+    let hist = try { history.HistoryStore.open("${base}/hist", 0)? } catch { _ => history.HistoryStore.empty(base) }
+    (move store, move hist)
+}
+
+priv fn test_key(seed: u8) -> codec.Key {
+    let b: [u8; 32] = [seed; 32]
+    b[0] = seed
+    b[31] = seed ^ 0x5au8
+    codec.Key { bytes: b }
+}
+
+priv fn test_hash(slot: u64) -> codec.Key {
+    let b: [u8; 32] = [7u8; 32]
+    std.bytes.store_u64_le_slice(mut b, 0, slot)
+    codec.Key { bytes: b }
+}
+
+priv fn test_sig(slot: u64, idx: u8) -> codec.Signature {
+    let b: [u8; 64] = [idx + 1u8; 64]
+    std.bytes.store_u64_le_slice(mut b, 0, slot)
+    b[8] = idx
+    codec.Signature { bytes: b }
+}
+
+priv fn sig_prefix20(sig: codec.Signature) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..20 { out[i] = sig.bytes[i] }
+    out
+}
+
+/// Builds a valid legacy wire transaction invoking `program` with `ix_accounts` and `ix_data`.
+priv fn build_legacy_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    extra_keys: [codec.Key],
+    num_ro_unsigned: u8,
+    bh: codec.Key,
+    program_idx: u8,
+    ix_accounts: [u8],
+    ix_data: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1u8) // 1 signature
+    out.push_bytes(sig.bytes)
+    out.push_byte(1u8) // numRequiredSignatures
+    out.push_byte(0u8) // numReadonlySignedAccounts
+    out.push_byte(num_ro_unsigned)
+    let key_count = 1u64 + extra_keys.len()
+    out.push_byte(key_count.to_u8())
+    out.push_bytes(payer.bytes)
+    for k in extra_keys {
+        out.push_bytes(k.bytes)
+    }
+    out.push_bytes(bh.bytes)
+    out.push_byte(1u8) // 1 instruction
+    out.push_byte(program_idx)
+    out.push_byte(ix_accounts.len().to_u8())
+    out.push_bytes(ix_accounts)
+    codec.write_short_vec_len(mut out, ix_data.len())
+    out.push_bytes(ix_data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a valid v0 wire transaction with one ALT lookup (`writable_idxs`, `readonly_idxs`).
+priv fn build_v0_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    program: codec.Key,
+    bh: codec.Key,
+    alt_key: codec.Key,
+    writable_idxs: [u8],
+    readonly_idxs: [u8],
+    ix_program_idx: u8,
+    ix_accounts: [u8],
+    ix_data: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1u8) // 1 signature
+    out.push_bytes(sig.bytes)
+    out.push_byte(0x80u8) // v0 prefix
+    out.push_byte(1u8) // numRequiredSignatures
+    out.push_byte(0u8) // numReadonlySignedAccounts
+    out.push_byte(1u8) // numReadonlyUnsignedAccounts (`program`)
+    out.push_byte(2u8) // 2 static keys: [payer, program]
+    out.push_bytes(payer.bytes)
+    out.push_bytes(program.bytes)
+    out.push_bytes(bh.bytes)
+    out.push_byte(1u8) // 1 instruction
+    out.push_byte(ix_program_idx)
+    out.push_byte(ix_accounts.len().to_u8())
+    out.push_bytes(ix_accounts)
+    codec.write_short_vec_len(mut out, ix_data.len())
+    out.push_bytes(ix_data)
+    out.push_byte(1u8) // 1 address table lookup
+    out.push_bytes(alt_key.bytes)
+    out.push_byte(writable_idxs.len().to_u8())
+    out.push_bytes(writable_idxs)
+    out.push_byte(readonly_idxs.len().to_u8())
+    out.push_bytes(readonly_idxs)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a valid SIMD-0385 Version 1 (`0x81`) wire transaction with System transfer + priority fee.
+priv fn build_v1_transfer_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    dest: codec.Key,
+    bh: codec.Key,
+    lamports: u64,
+    priority_fee: u64,
+    cu_limit: u32,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x81u8) // v1 prefix
+    out.push_byte(1u8) // numRequiredSignatures
+    out.push_byte(0u8) // numReadonlySigned
+    out.push_byte(1u8) // numReadonlyUnsigned (System program)
+    out.push_u32_le(0b111u32) // config_mask: priority_fee + cu_limit
+    out.push_bytes(bh.bytes)
+    out.push_byte(1u8) // 1 instruction
+    out.push_byte(3u8) // 3 static keys: payer, dest, System
+    out.push_bytes(payer.bytes)
+    out.push_bytes(dest.bytes)
+    out.push_bytes(codec.SYSTEM_PROGRAM_ID.bytes)
+    out.push_u64_le(priority_fee)
+    out.push_u32_le(cu_limit)
+    // Ix header: program_idx=2, acct_len=2, data_len=12
+    out.push_byte(2u8)
+    out.push_byte(2u8)
+    out.push_u16_le(12u16)
+    // Ix accounts + data (System::Transfer)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_u32_le(2u32)
+    out.push_u64_le(lamports)
+    // Trailing signature (last 64 bytes!)
+    out.push_bytes(sig.bytes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds System::Transfer instruction data (`tag=2u32, lamports: u64 LE`).
+priv fn system_transfer_data(lamports: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12)
+    out.push_u32_le(2u32)
+    out.push_u64_le(lamports)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a live ALT `StoredAccount` with `addrs` placed starting at offset 56.
+priv fn make_alt_account(addrs: [codec.Key]) -> codec.StoredAccount {
+    let out = std.bytes.Bytes.with_capacity(56 + addrs.len() * 32)
+    for _ in 0u64..56 { out.push_byte(0u8) }
+    for k in addrs { out.push_bytes(k.bytes) }
+    codec.StoredAccount {
+        lamports: 1_500_000,
+        owner: codec.ALT_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0,
+        data: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+priv fn put_empty_block(
+    mut hist: history.HistoryStore,
+    slot: u64,
+    parent_slot: u64,
+    block_time: i64,
+    total_tx_count: u32,
+) needs { std.sys.Fs } {
+    let blk = history.StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash: test_hash(slot),
+        parent_blockhash: test_hash(parent_slot),
+        block_time: .Some(block_time),
+        block_height: 0,
+        total_tx_count,
+        generation: 0,
+        txs: [],
+    }
+    let _ = try hist.put_block(blk, [])
+}
+
+priv fn confirm_tx_2_peers(
+    mut hist: history.HistoryStore,
+    slot: u64,
+    sig: codec.Signature,
+    err_json: Option<str>,
+) {
+    let bh = test_hash(slot)
+    let pfx = sig_prefix20(sig)
+    let e1: Option<str> = match err_json { .Some(s) => .Some(s.clone()), .None => .None }
+    let e2: Option<str> = match err_json { .Some(s) => .Some(s.clone()), .None => .None }
+    hist.record_peer_result("peer-alpha", slot, bh, pfx, e1)
+    hist.record_peer_result("peer-beta", slot, bh, pfx, e2)
+}
+
+priv fn json_field(v: codec.JsonValue, key: str) -> codec.JsonValue {
+    json_get_cloned(v, key) ?? .Null
+}
+
+// ============================================================================
+// Tests: Health, Version, Genesis, Identity, Inflation, Slot, Deadline, Blocks
+// ============================================================================
+
+test "rpc_chain interface skeleton compiles" {
+    let e = ChainRpcError.new(ERR_SLOT_SKIPPED, "skipped")
+    assert e.code == -32007
+}
+
+test "health version genesis identity epoch_schedule inflation_reward" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-basics-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let exact = tap.ExactState.new(0, 0)
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    // getHealth
+    let h = try { dispatch_chain_method("getHealth", .Array([]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert h == .Str("ok")
+
+    // getVersion
+    let v = try { dispatch_chain_method("getVersion", .Array([]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(v, "solana-core") == .Str("2.2.0+blood-client-0.0.28")
+    assert json_field(v, "feature-set") == .Uint(0)
+    assert json_field(v, "blood-svm") == .Bool(true)
+
+    // getGenesisHash
+    let gh = try { dispatch_chain_method("getGenesisHash", .Array([]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert gh == .Str("5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d")
+    let gh_bad = try dispatch_chain_method("getGenesisHash", .Array([.Uint(1)]), store, mut hist, exact, bmanifest, sched)
+    assert gh_bad is .Err(_)
+    if gh_bad is .Err(e) { assert e.code == -32602 }
+
+    // getIdentity
+    let id_val = try { dispatch_chain_method("getIdentity", .Array([]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(id_val, "identity") is .Str(_)
+
+    // getEpochSchedule
+    let es_val = try { dispatch_chain_method("getEpochSchedule", .Array([]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(es_val, "slotsPerEpoch") == .Uint(432_000)
+    assert json_field(es_val, "warmup") == .Bool(false)
+
+    // getInflationGovernor & getInflationRate
+    let gov = try { dispatch_chain_method("getInflationGovernor", .Array([]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(gov, "initial") == .Float(0.08)
+    assert json_field(gov, "terminal") == .Float(0.015)
+    assert json_field(gov, "foundationTerm") == .Float(7.0)
+
+    let rate = try { dispatch_chain_method("getInflationRate", .Array([]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(rate, "epoch") == .Uint(0)
+    assert json_field(rate, "total") is .Float(_)
+
+    // getInflationReward MUST ALWAYS refuse with -32601
+    let rw = try dispatch_chain_method("getInflationReward", .Array([.Array([])]), store, mut hist, exact, bmanifest, sched)
+    assert rw is .Err(_)
+    if rw is .Err(e) { assert e.code == -32601 }
+
+    // getHighestSnapshotSlot refuses -32008 when no snapshot
+    let hs = try dispatch_chain_method("getHighestSnapshotSlot", .Array([]), store, mut hist, exact, bmanifest, sched)
+    assert hs is .Err(_)
+    if hs is .Err(e) { assert e.code == -32008 }
+
+    let exact_snap = tap.ExactState.new(500_000, 500_000)
+    let hs_ok = try { dispatch_chain_method("getHighestSnapshotSlot", .Array([]), store, mut hist, exact_snap, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(hs_ok, "full") == .Uint(500_000)
+    assert json_field(hs_ok, "incremental") == .Null
+    }
+}
+
+test "getSlot processed confirmed finalized and minContextSlot" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-slot-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    let tip: u64 = 10_000
+    put_empty_block(mut hist, tip - 1, tip - 2, 1_700_000_000, 5)
+    put_empty_block(mut hist, tip, tip - 1, 1_700_000_001, 5)
+    let exact = tap.ExactState.new(tip - 10, tip - 10)
+
+    let s_proc = try { dispatch_chain_method("getSlot", .Array([.Object([("commitment", .Str("processed"))])]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    let s_conf = try { dispatch_chain_method("getSlot", .Array([.Object([("commitment", .Str("confirmed"))])]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    let s_fin = try { dispatch_chain_method("getSlot", .Array([.Object([("commitment", .Str("finalized"))])]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+
+    assert s_proc == .Uint(10_000)
+    assert s_conf == .Uint(10_000)
+    assert s_fin == .Uint(10_000 - 32)
+
+    // minContextSlot > T refuses with -32016 and data.contextSlot = T
+    let min_err = try dispatch_chain_method("getSlot", .Array([.Object([("minContextSlot", .Uint(10_001))])]), store, mut hist, exact, bmanifest, sched)
+    assert min_err is .Err(_)
+    if min_err is .Err(e) {
+        assert e.code == -32016
+        assert e.data == .Some(.Object([("contextSlot", .Uint(10_000))]))
+    }
+
+    // minContextSlot > finalized with commitment=finalized refuses with contextSlot = T - 32
+    let fin_err = try dispatch_chain_method(
+        "getSlot",
+        .Array([.Object([("commitment", .Str("finalized")), ("minContextSlot", .Uint(9_990))])]),
+        store, mut hist, exact, bmanifest, sched,
+    )
+    assert fin_err is .Err(_)
+    if fin_err is .Err(e) {
+        assert e.code == -32016
+        assert e.data == .Some(.Object([("contextSlot", .Uint(9_968))]))
+    }
+
+    // Max retransmit / shred insert / ledger slots
+    let mr = try { dispatch_chain_method("getMaxRetransmitSlot", .Array([]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    let ms = try { dispatch_chain_method("getMaxShredInsertSlot", .Array([]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    let ml = try { dispatch_chain_method("minimumLedgerSlot", .Array([]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    let fa = try { dispatch_chain_method("getFirstAvailableBlock", .Array([]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert mr == .Uint(10_000)
+    assert ms == .Uint(10_000)
+    assert ml == .Uint(9_999)
+    assert fa == .Uint(9_999)
+    }
+}
+
+test "deadline slot governs getBlockHeight getEpochInfo isBlockhashValid while getLatestBlockhash names newest" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-deadline-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    hist.set_deadline_head_start_slots(0)
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    let base_slot: u64 = 487_770_000
+    let _ = try hist.note_bank_anchor(base_slot, 465_768_880, 573_000_000)
+    // Record 5 vote-only blocks (all immediately settled -> settled_slot = base_slot + 5)
+    for i in 1u64..6 {
+        put_empty_block(mut hist, base_slot + i, base_slot + i - 1, 1_798_000_000 + i.to_i64(), 10)
+    }
+
+    // Record 3 newer blocks with unverified non-vote transactions -> tip = base_slot + 8, settled_slot = base_slot + 5
+    let payer = test_key(1)
+    let dest = test_key(2)
+    let sig6 = test_sig(base_slot + 6, 0)
+    let sig7 = test_sig(base_slot + 7, 0)
+    let sig8 = test_sig(base_slot + 8, 0)
+    let sigs_arr: [codec.Signature; 3] = [sig6, sig7, sig8]
+    for off in 0u64..3 {
+        let s = base_slot + 6 + off
+        let raw = build_legacy_tx(sigs_arr[off], payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(s - 1), 2, [0, 1], system_transfer_data(1000).view_of())
+        let blk = history.StoredBlockRecord {
+            slot: s,
+            parent_slot: s - 1,
+            blockhash: test_hash(s),
+            parent_blockhash: test_hash(s - 1),
+            block_time: .Some(1_798_000_010 + off.to_i64()),
+            block_height: 0,
+            total_tx_count: 1,
+            generation: 0,
+            txs: [history.StoredTxRecord { rank: 0, signature: sigs_arr[off], raw_tx: move raw, has_memo: false }],
+        }
+        let _ = try hist.put_block(blk, [(payer, [0u32])])
+    }
+
+    assert hist.tip_slot() == base_slot + 8
+    assert hist.settled_slot() == base_slot + 5
+    assert hist.deadline_slot() == base_slot + 5
+
+    let exact = tap.ExactState.new(base_slot, base_slot)
+
+    // `getBlockHeight` and `getEpochInfo` MUST speak for `deadline_slot` (`base_slot + 5`) even for `processed` / `confirmed`!
+    let bh_proc = try { dispatch_chain_method("getBlockHeight", .Array([.Object([("commitment", .Str("processed"))])]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert bh_proc == .Uint(465_768_885)
+
+    let ei = try { dispatch_chain_method("getEpochInfo", .Array([]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(ei, "absoluteSlot") == .Uint(base_slot + 5)
+    assert json_field(ei, "blockHeight") == .Uint(465_768_885)
+    assert json_field(ei, "transactionCount") == .Uint(573_000_050)
+
+    // `minContextSlot` above `deadline_slot` refuses with `contextSlot = deadline_slot`
+    let min_bh = try dispatch_chain_method("getBlockHeight", .Array([.Object([("minContextSlot", .Uint(base_slot + 6))])]), store, mut hist, exact, bmanifest, sched)
+    assert min_bh is .Err(_)
+    if min_bh is .Err(e) {
+        assert e.code == -32016
+        assert e.data == .Some(.Object([("contextSlot", .Uint(base_slot + 5))]))
+    }
+
+    // `isBlockhashValid` speaks for `deadline_slot` and considers newer blocks (slot + 8) valid!
+    let valid_new = try {
+        dispatch_chain_method("isBlockhashValid", .Array([.Str(codec.key_to_base58(test_hash(base_slot + 8)))]), store, mut hist, exact, bmanifest, sched)?
+    } catch { _ => .Null }
+    assert json_field(json_field(valid_new, "context"), "slot") == .Uint(base_slot + 5)
+    assert json_field(valid_new, "value") == .Bool(true)
+
+    // `getLatestBlockhash` names newest recorded block (`base_slot + 8`) with `lastValidBlockHeight = height + 150`!
+    let latest = try { dispatch_chain_method("getLatestBlockhash", .Array([]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert json_field(json_field(latest, "context"), "slot") == .Uint(base_slot + 8)
+    let lv = json_field(latest, "value")
+    assert json_field(lv, "blockhash") == .Str(codec.key_to_base58(test_hash(base_slot + 8)))
+    assert json_field(lv, "lastValidBlockHeight") == .Uint(465_768_888 + 150)
+
+    // Confirm all 3 txs via 2 peers -> deadline advances to `base_slot + 8`!
+    confirm_tx_2_peers(mut hist, base_slot + 6, sig6, .None)
+    confirm_tx_2_peers(mut hist, base_slot + 7, sig7, .None)
+    confirm_tx_2_peers(mut hist, base_slot + 8, sig8, .None)
+    let bh_after = try { dispatch_chain_method("getBlockHeight", .Array([]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert bh_after == .Uint(465_768_888)
+    }
+}
+
+test "getBlock error codes -32001 -32004 -32007 and getBlocks hole refusal" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-blocks-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    // 100..102 contiguous, 103..104 skipped (105 parent=102), 107..109 missing hole (110 parent=109), 110..112 contiguous
+    let ep: u64 = 1_129 * 432_000
+    put_empty_block(mut hist, ep + 100, ep + 99, 1_798_000_100, 0)
+    put_empty_block(mut hist, ep + 101, ep + 100, 1_798_000_101, 0)
+    put_empty_block(mut hist, ep + 102, ep + 101, 1_798_000_102, 0)
+    put_empty_block(mut hist, ep + 105, ep + 102, 1_798_000_105, 0)
+    put_empty_block(mut hist, ep + 106, ep + 105, 1_798_000_106, 0)
+    put_empty_block(mut hist, ep + 110, ep + 109, 1_798_000_110, 0)
+    put_empty_block(mut hist, ep + 111, ep + 110, 1_798_000_111, 0)
+    put_empty_block(mut hist, ep + 112, ep + 111, 1_798_000_112, 0)
+
+    let exact = tap.ExactState.new(ep + 100, ep + 100)
+
+    // Cleaned up (< first_slot): -32001
+    let r_old = try dispatch_chain_method("getBlock", .Array([.Uint(ep + 99)]), store, mut hist, exact, bmanifest, sched)
+    assert r_old is .Err(_)
+    if r_old is .Err(e) { assert e.code == -32001 }
+
+    // Skipped (103, 104 passed over by 105): -32007
+    let r_skip = try dispatch_chain_method("getBlock", .Array([.Uint(ep + 103)]), store, mut hist, exact, bmanifest, sched)
+    assert r_skip is .Err(_)
+    if r_skip is .Err(e) { assert e.code == -32007 }
+
+    // Missing hole (108): -32004
+    let r_miss = try dispatch_chain_method("getBlock", .Array([.Uint(ep + 108)]), store, mut hist, exact, bmanifest, sched)
+    assert r_miss is .Err(_)
+    if r_miss is .Err(e) { assert e.code == -32004 }
+
+    // Ahead of tip (113): -32004
+    let r_ahead = try dispatch_chain_method("getBlock", .Array([.Uint(ep + 113)]), store, mut hist, exact, bmanifest, sched)
+    assert r_ahead is .Err(_)
+    if r_ahead is .Err(e) { assert e.code == -32004 }
+
+    // getBlockTime on recorded slot, slot 0 genesis, skipped, and cleaned up
+    let bt_ok = try { dispatch_chain_method("getBlockTime", .Array([.Uint(ep + 105)]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert bt_ok == .Int(1_798_000_105)
+    let bt_gen = try { dispatch_chain_method("getBlockTime", .Array([.Uint(0)]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert bt_gen == .Int(1_584_368_940)
+    let bt_skip = try dispatch_chain_method("getBlockTime", .Array([.Uint(ep + 104)]), store, mut hist, exact, bmanifest, sched)
+    if bt_skip is .Err(e) { assert e.code == -32007 } else { assert false }
+
+    // getBlock omits `rewards` field
+    let blk_none = try {
+        dispatch_chain_method("getBlock", .Array([.Uint(ep + 105), .Object([("transactionDetails", .Str("none"))])]), store, mut hist, exact, bmanifest, sched)?
+    } catch { _ => .Null }
+    assert json_get_cloned(blk_none, "rewards") is .None
+    assert json_field(blk_none, "parentSlot") == .Uint(ep + 102)
+    assert json_field(blk_none, "previousBlockhash") == .Str(codec.key_to_base58(test_hash(ep + 102)))
+
+    // getBlocks succeeds on whole range [100, 106] (including skipped 103..104)
+    let blks_ok = try { dispatch_chain_method("getBlocks", .Array([.Uint(ep + 100), .Uint(ep + 106)]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert blks_ok == .Array([.Uint(ep + 100), .Uint(ep + 101), .Uint(ep + 102), .Uint(ep + 105), .Uint(ep + 106)])
+
+    // getBlocks refuses across missing hole [100, 112] with -32004 and firstMissingSlot/lastMissingSlot!
+    let blks_hole = try dispatch_chain_method("getBlocks", .Array([.Uint(ep + 100), .Uint(ep + 112)]), store, mut hist, exact, bmanifest, sched)
+    assert blks_hole is .Err(_)
+    if blks_hole is .Err(e) {
+        assert e.code == -32004
+        assert e.data == .Some(.Object([
+            ("firstMissingSlot", .Uint(ep + 107)),
+            ("lastMissingSlot", .Uint(ep + 109)),
+        ]))
+    }
+
+    // getBlocks range > 500,000 refuses -32602
+    let blks_wide = try dispatch_chain_method("getBlocks", .Array([.Uint(1), .Uint(500_002)]), store, mut hist, exact, bmanifest, sched)
+    assert blks_wide is .Err(_)
+    if blks_wide is .Err(e) { assert e.code == -32602 }
+
+    // getBlocksWithLimit
+    let lim_ok = try { dispatch_chain_method("getBlocksWithLimit", .Array([.Uint(ep + 101), .Uint(4)]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    assert lim_ok == .Array([.Uint(ep + 101), .Uint(ep + 102), .Uint(ep + 105), .Uint(ep + 106)])
+    let lim_hole = try dispatch_chain_method("getBlocksWithLimit", .Array([.Uint(ep + 101), .Uint(5)]), store, mut hist, exact, bmanifest, sched)
+    if lim_hole is .Err(e) { assert e.code == -32004 } else { assert false }
+    }
+}
+
+test "getRecentPerformanceSamples emits whole minutes and drops hole minutes" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-perf-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+    let exact = tap.ExactState.new(0, 0)
+
+    // 4 minutes of 6 blocks each (10 seconds apart), skipping one block in minute 3 to create a hole!
+    let base_slot: u64 = 10_000
+    let base_time: i64 = 1_798_000_020 // aligned to 60s boundary = 1_798_000_020 - 20 = 1_798_000_000? Let's use exact multiple:
+    let aligned: i64 = 1_798_000_020 - (1_798_000_020 % 60)
+    let prev = base_slot - 1
+    for step in 0u64..24 {
+        let s = base_slot + step
+        if step == 15 {
+            // Missing block in minute 3 -> creates hole between step 14 and step 16!
+            prev = s
+            continue
+        }
+        put_empty_block(mut hist, s, prev, aligned + step.to_i64() * 10, 10)
+        prev = s
+    }
+
+    let samples = try { dispatch_chain_method("getRecentPerformanceSamples", .Array([]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
+    // Minute 0 (partial start) omitted, minute 1 (steps 6..11) is complete, minute 2 (steps 12..17) has hole -> dropped, minute 3 (steps 18..23) incomplete!
+    assert json_array_len(samples) == .Some(1)
+    let s0 = json_at_cloned(samples, 0) ?? .Null
+    assert json_field(s0, "numTransactions") == .Uint(60)
+    assert json_field(s0, "numSlots") == .Uint(6)
+    assert json_field(s0, "samplePeriodSecs") == .Int(60)
+
+    // Limit > 720 refused with -32602
+    let bad_lim = try dispatch_chain_method("getRecentPerformanceSamples", .Array([.Uint(721)]), store, mut hist, exact, bmanifest, sched)
+    if bad_lim is .Err(e) { assert e.code == -32602 } else { assert false }
+    }
+}

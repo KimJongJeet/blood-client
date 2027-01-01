@@ -1,0 +1,145 @@
+/// Snapshot BankFields manifest parser, VersionedEpochStakes, BBLS v1 validator sets,
+/// status cache decoder, blockhash queue, fees, inflation, and epoch schedule.
+namespace bank
+
+pub const BBLS_MAGIC: [u8; 4] = b"BBLS"
+pub const BBLS_VERSION: u8 = 1
+pub const BBLS_HEADER_LEN: u64 = 17
+pub const BBLS_RECORD_LEN: u64 = 120
+
+pub const ACCOUNTS_LTHASH_ELEMENTS: u64 = 1_024
+pub const ACCOUNTS_LTHASH_BYTES: u64 = 2_048
+pub const MAX_MANIFEST_BYTES: u64 = 536_870_912
+pub const MAX_EPOCH_MAP_LEN: u64 = 16
+pub const MAX_VOTE_ACCOUNTS: u64 = 20_000
+pub const MAX_VOTE_ACCOUNT_DATA_LEN: u64 = 1_048_576
+pub const DEFAULT_SLOTS_PER_EPOCH: u64 = 432_000
+pub const DEFAULT_SLOTS_PER_YEAR: f64 = 78_892_314.984
+
+pub enum BankError {
+    NotYet { what: str }
+    MalformedManifest { msg: str }
+    MalformedStatusCache { msg: str }
+    MalformedBbls { msg: str }
+}
+
+@derive(Copy, Eq)
+pub struct EpochSchedule {
+    pub slots_per_epoch: u64
+    pub leader_schedule_slot_offset: u64
+    pub warmup: bool
+    pub first_normal_epoch: u64
+    pub first_normal_slot: u64
+}
+
+@derive(Copy)
+pub struct InflationGovernor {
+    pub initial: f64
+    pub terminal: f64
+    pub taper: f64
+    pub foundation: f64
+    pub foundation_term: f64
+}
+
+@derive(Copy)
+pub struct InflationRate {
+    pub total: f64
+    pub validator: f64
+    pub foundation: f64
+    pub epoch: u64
+}
+
+@derive(Copy, Eq)
+pub struct EpochVoteStake {
+    pub vote_pubkey: codec.Key
+    pub node_pubkey: codec.Key
+    pub stake: u64
+    pub bls_pubkey: Option<[u8; 48]>
+}
+
+pub struct StatusCacheEntry {
+    pub blockhash: codec.Key
+    pub slot: u64
+    pub sig_prefix: [u8; 20]
+    pub err_json: Option<str>
+}
+
+pub struct ManifestHeader {
+    pub slot: u64
+    pub parent_slot: u64
+    pub epoch: u64
+    pub block_height: u64
+    pub blockhash: codec.Key
+    pub bank_hash: codec.Key
+    pub parent_bank_hash: codec.Key
+    pub capitalization: u64
+    pub transaction_count: u64
+    pub lamports_per_signature: u64
+    pub ticks_per_slot: u64
+    pub slots_per_year: f64
+    pub epoch_schedule: EpochSchedule
+    pub inflation: InflationGovernor
+    pub header_end_offset: u64
+}
+
+pub struct BankManifest {
+    pub slot: u64
+    pub parent_slot: u64
+    pub epoch: u64
+    pub block_height: u64
+    pub blockhash: codec.Key
+    pub parent_bank_hash: codec.Key
+    pub capitalization: u64
+    pub transaction_count: u64
+    pub lamports_per_signature: u64
+    pub epoch_schedule: EpochSchedule
+    pub inflation: InflationGovernor
+    pub accounts_lthash: Option<hash.LtHash>
+    pub epoch_stakes: Vec<(u64, Vec<EpochVoteStake>)>
+}
+
+pub fn BankManifest.empty() -> BankManifest {
+    BankManifest {
+        slot: 0,
+        parent_slot: 0,
+        epoch: 0,
+        block_height: 0,
+        blockhash: codec.Key.zero(),
+        parent_bank_hash: codec.Key.zero(),
+        capitalization: 0,
+        transaction_count: 0,
+        lamports_per_signature: 5_000,
+        epoch_schedule: EpochSchedule {
+            slots_per_epoch: 432_000,
+            leader_schedule_slot_offset: 432_000,
+            warmup: false,
+            first_normal_epoch: 0,
+            first_normal_slot: 0,
+        },
+        inflation: InflationGovernor {
+            initial: 0.08,
+            terminal: 0.015,
+            taper: 0.15,
+            foundation: 0.05,
+            foundation_term: 7.0,
+        },
+        accounts_lthash: .None,
+        epoch_stakes: [],
+    }
+}
+
+pub fn parse_manifest(raw: [u8]) -> BankManifest fails { BankError } {
+    parse_manifest_impl(raw)?
+}
+
+pub fn encode_bbls_v1(epoch: u64, validators: [EpochVoteStake]) -> Vec<u8> {
+    encode_bbls_v1_impl(epoch, validators)
+}
+
+pub fn decode_bbls_v1(raw: [u8]) -> (u64, Vec<EpochVoteStake>) fails { BankError } {
+    decode_bbls_v1_impl(raw)?
+}
+
+pub fn parse_status_cache(raw: [u8]) -> Vec<StatusCacheEntry> fails { BankError } {
+    parse_status_cache_impl(raw)?
+}

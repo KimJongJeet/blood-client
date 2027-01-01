@@ -1,0 +1,303 @@
+/// The thread `proof-files`: it puts what proves the blocks into the folder `leaves` of the database and brings it back after a restart.
+///
+/// A block brings two messages, a small record and 1 to 2.5 MB of leaves. The tap writer keeps the record in memory and hands both bodies
+/// over here, so that no file is ever written on its thread or under a lock. The leaves stay in memory as well until their file is there:
+/// a disk that is busy for some seconds makes no proof late. Files that leave the window of the proof store go a few per block. A write that
+/// fails costs that one proof: it is counted, and said once a minute at most.
+namespace state_app
+
+/// Bodies that may wait for this thread, two for a block. At five blocks a second that is 25 seconds of messages: 200 MB as a rule, 320 MB
+/// at most, and the same again for the leaves that stay in memory meanwhile.
+priv const PROOF_JOBS_CAP: u64 = 256
+/// Files that go for each block, and for each turn without one.
+priv const PROOF_FILES_DROPPED_PER_BLOCK: u64 = 8
+priv const PROOF_FILES_DROPPED_PER_TURN: u64 = 64
+/// Records that are read back between two looks at the queue.
+priv const PROOF_RECORDS_PER_TURN: u64 = 64
+priv const PROOF_WAIT_WHILE_BUSY_NS: u64 = 2_000_000
+priv const PROOF_WAIT_NS: u64 = 50_000_000
+priv const PROOF_SAY_AGAIN_NS: u64 = 60_000_000_000
+
+/// The body of one message about the proof of a block.
+priv enum ProofFileJob {
+    Record { slot: u64, body: Vec<u8> }
+    Leaves { slot: u64, body: Vec<u8> }
+}
+
+/// The stored form of the body of a `BLOCK_PROOF` message, `.None` if it is not one.
+priv fn stored_block_proof_of(slot: u64, body: [u8]) -> Option<proof.StoredBlockProof> {
+    let .Ok(parsed) = try tap.parse_block_proof(slot, body) else { return .None }
+    let fec_sets: Vec<proof.FecSetProof> = Vec.with_capacity(parsed.fec_entries.len())
+    for i in 0u64..parsed.fec_entries.len() {
+        fec_sets.push(proof.FecSetProof {
+            fec_root: parsed.fec_entries[i].fec_root.bytes,
+            fec_seal: parsed.fec_entries[i].fec_seal.bytes,
+        })
+    }
+    .Some(proof.StoredBlockProof {
+        slot: parsed.slot,
+        parent_slot: parsed.parent_slot,
+        made_ms: parsed.made_ms,
+        sig_count: parsed.sig_count,
+        leader: parsed.leader.bytes,
+        block_id: parsed.block_id.bytes,
+        bank_hash: parsed.bank_hash.bytes,
+        last_blockhash: parsed.last_blockhash.bytes,
+        fec_sets: move fec_sets,
+    })
+}
+
+/// What the thread knows of its folder.
+priv struct ProofFolder {
+    dir: str
+    /// Slots with at least one file.
+    slots: std.BTreeSet<u64>
+    /// Slots whose record is still to be read back, the newest at the end.
+    to_read: Vec<u64>
+    newest: u64
+    max_slots: u64
+    failed: u64
+    last_error: str
+    said_at_ns: u64
+}
+
+fn ProofFolder.first_kept(f: ProofFolder) -> u64 {
+    f.newest.saturating_add(1).saturating_sub(f.max_slots)
+}
+
+priv fn ProofFolder.note_failure(mut f: ProofFolder, what: str) {
+    f.failed += 1u64
+    f.last_error = what.clone()
+}
+
+/// Makes the folder if it is not there, lists it once and clears what was left half written. `tip` is the newest slot the database knows of.
+fn ProofFolder.open(dir: str, max_slots: u64, tip: u64) -> ProofFolder needs { std.sys.Fs } {
+    let f = ProofFolder {
+        dir: dir.clone(),
+        slots: std.BTreeSet.new<u64>(),
+        to_read: Vec.new<u64>(),
+        newest: tip,
+        max_slots,
+        failed: 0u64,
+        last_error: "",
+        said_at_ns: 0u64,
+    }
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) { f.note_failure("cannot make the folder: ${e}") }
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(found) => move found,
+        .Err(e) => {
+            f.note_failure("cannot list the folder: ${e}")
+            return f
+        },
+    }
+    let records: Vec<u64> = []
+    for i in 0u64..entries.len() {
+        match proof.read_proof_file_name(entries[i].name) {
+            .Leaves { slot } => { let _ = f.slots.insert(slot) },
+            .Record { slot } => {
+                let _ = f.slots.insert(slot)
+                records.push(slot)
+            },
+            .HalfWritten => {
+                if (try std.sys.Fs.remove(std.path.join(dir, entries[i].name))) is .Err(e) { f.note_failure("cannot remove a file: ${e}") }
+            },
+            .Other => {},
+        }
+    }
+    if f.slots.last_cloned() is .Some(last) { f.newest = std.num.max(f.newest, last) }
+    records.sort()
+    f.to_read = move records
+    f
+}
+
+/// Removes the files of at most `most` slots that left the window.
+fn ProofFolder.drop_old(mut f: ProofFolder, most: u64) needs { std.sys.Fs } {
+    let first_kept = f.first_kept()
+    for _ in 0u64..most {
+        let .Some(first) = f.slots.first_cloned() else { return }
+        if first >= first_kept { return }
+        let _ = f.slots.remove(first)
+        if (try proof.remove_proof_files(f.dir, first)) is .Err(e) { f.note_failure("cannot remove a file: ${e}") }
+    }
+}
+
+fn ProofFolder.has_old(f: ProofFolder) -> bool {
+    match f.slots.first_cloned() {
+        .Some(first) => first < f.first_kept(),
+        .None => false,
+    }
+}
+
+/// Reads the next records back, the newest first, and puts them into the store.
+fn ProofFolder.read_back(
+    mut f: ProofFolder,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) needs { std.sys.Fs } {
+    let first_kept = f.first_kept()
+    let found: Vec<(proof.StoredBlockProof, bool)> = []
+    for _ in 0u64..PROOF_RECORDS_PER_TURN {
+        let .Ok(slot) = try f.to_read.pop() else { break }
+        if slot < first_kept {
+            // Those before it are older still.
+            f.to_read.clear()
+            break
+        }
+        let .Some(body) = proof.read_record_file(f.dir, slot) else { continue }
+        let .Some(rec) = stored_block_proof_of(slot, body.view_of()) else { continue }
+        let has_leaves = (try std.sys.Fs.exists(proof.leaves_file_path(f.dir, slot))) is .Ok(true)
+        found.push((move rec, has_leaves))
+    }
+    if found.is_empty() { return }
+    chain_lock.with_mutex { mut cm =>
+        for i in 0u64..found.len() {
+            let slot = found[i].0.slot
+            if slot < cm.proof_store.first_kept_slot(cm.proof_store.latest_slot()) { continue }
+            if !cm.proof_store.has_block_proof(slot) { let _ = cm.proof_store.put_block_proof(found[i].0) }
+            if found[i].1 && !cm.proof_store.has_leaves(slot) { let _ = cm.proof_store.note_leaves_file(slot) }
+        }
+    }
+}
+
+/// Writes the file with the leaves of `slot`. False if they are older than the window, malformed, or cannot be written.
+priv fn ProofFolder.write_leaves(mut f: ProofFolder, slot: u64, body: [u8]) -> bool needs { std.sys.Fs } {
+    if slot < f.first_kept() { return false }
+    if (try tap.parse_block_shreds(slot, body)) is .Err(_) {
+        f.note_failure("the leaves of slot ${slot} are malformed")
+        return false
+    }
+    f.newest = std.num.max(f.newest, slot)
+    match try proof.write_leaves_file(f.dir, slot, proof.leaves_with_slot(slot, body)) {
+        .Ok(_) => {
+            let _ = f.slots.insert(slot)
+            true
+        },
+        .Err(e) => {
+            f.note_failure("cannot write leaves: ${e}")
+            false
+        },
+    }
+}
+
+/// Takes one body: writes its file, and for leaves tells the store that they are there.
+fn ProofFolder.take(
+    mut f: ProofFolder,
+    job: ProofFileJob,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) needs { std.sys.Fs } {
+    match job {
+        .Record { slot, body } => {
+            if slot < f.first_kept() { return }
+            match try proof.write_record_file(f.dir, slot, body.view_of()) {
+                .Ok(_) => { let _ = f.slots.insert(slot) },
+                .Err(e) => f.note_failure("cannot write a record: ${e}"),
+            }
+            f.newest = std.num.max(f.newest, slot)
+        },
+        .Leaves { slot, body } => {
+            let written = f.write_leaves(slot, body.view_of())
+            // From here on the file answers, or nothing does. The copy in memory goes after the lock.
+            let _in_memory = chain_lock.with_mutex { mut cm =>
+                if written { cm.proof_store.note_leaves_file(slot) } else { cm.proof_store.forget_leaves_in_memory(slot) }
+            }
+            if written { f.drop_old(PROOF_FILES_DROPPED_PER_BLOCK) }
+        },
+    }
+}
+
+/// Says once a minute at most how many proofs were not stored, and why the last one was not.
+priv fn ProofFolder.say_failures(mut f: ProofFolder, missed: evloop.AtomicCounter) needs { std.sys.Clock, std.sys.Stdio } {
+    if f.failed == 0u64 && missed.load() == 0u64 { return }
+    let now_ns = std.sys.Clock.now()
+    if f.said_at_ns != 0u64 && now_ns.saturating_sub(f.said_at_ns) < PROOF_SAY_AGAIN_NS { return }
+    let not_taken = missed.swap(0u64)
+    let why = if f.last_error.is_empty() { "" } else { " (${f.last_error})" }
+    std.sys.Stdio.eprintln("proof-files: failed=${f.failed}${why} not_taken=${not_taken}")
+    f.failed = 0u64
+    f.last_error = ""
+    f.said_at_ns = now_ns
+}
+
+priv linear struct ProofFilesArg {
+    dir: str
+    jobs: std.sync.Receiver<ProofFileJob>
+    missed: evloop.AtomicCounter
+    stop_flag: evloop.StopFlag
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>
+}
+
+priv fn release_proof_files_arg(move arg: ProofFilesArg) {
+    let ProofFilesArg { dir: _, jobs, missed, stop_flag, chain_lock } = move arg
+    jobs.release()
+    missed.release()
+    stop_flag.release()
+    std.sync.Shared.release_mutex(move chain_lock)
+}
+
+priv fn proof_files_entry(move arg: ProofFilesArg) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let ProofFilesArg { dir, jobs, missed, stop_flag, chain_lock } = move arg
+    defer jobs.release()
+    defer missed.release()
+    defer stop_flag.release()
+    defer std.sync.Shared.release_mutex(move chain_lock)
+
+    let (max_slots, tip) = chain_lock.with_mutex { cm =>
+        (cm.proof_store.max_slots, std.num.max(cm.proof_store.indexed_slot, cm.proof_store.latest_slot()))
+    }
+    let folder = ProofFolder.open(dir, max_slots, tip)
+    let taken: u64 = 0u64
+    loop {
+        if stop_flag.is_stopped() { break }
+        let busy = !folder.to_read.is_empty() || folder.has_old()
+        match jobs.recv_timeout(if busy { PROOF_WAIT_WHILE_BUSY_NS } else { PROOF_WAIT_NS }) {
+            .Ok(job) => {
+                folder.take(job, chain_lock)
+                taken += 1u64
+            },
+            .Err(.Timeout) => {},
+            .Err(.Closed) => break,
+        }
+        if !folder.to_read.is_empty() {
+            folder.read_back(chain_lock)
+        } else if folder.has_old() {
+            folder.drop_old(PROOF_FILES_DROPPED_PER_TURN)
+        }
+        folder.say_failures(missed)
+    }
+    // What still waits belongs to the last blocks: the next start would miss them.
+    while jobs.try_recv() is .Ok(job) {
+        folder.take(job, chain_lock)
+        taken += 1u64
+    }
+    taken
+}
+
+/// Starts the thread for the database in `state_dir` and tells the store where its leaves are from now on.
+priv fn start_proof_files(
+    state_dir: str,
+    move jobs: std.sync.Receiver<ProofFileJob>,
+    missed: evloop.AtomicCounter,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let dir = std.path.join(state_dir, proof.LEAVES_DIR_NAME)
+    chain_lock.with_mutex { mut cm => cm.proof_store.leaves_dir = dir.clone() }
+    let arg = ProofFilesArg {
+        dir: move dir,
+        jobs: move jobs,
+        missed: missed.share(),
+        stop_flag: stop_flag.share(),
+        chain_lock: chain_lock.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("proof-files"), stack_bytes: .None },
+        proof_files_entry,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            std.sys.Stdio.eprintln("proof-files: the thread did not start, no proofs are stored")
+            release_proof_files_arg(move ret)
+            .None
+        },
+    }
+}

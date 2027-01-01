@@ -1,0 +1,197 @@
+/// Indexed binary min-heap timer scheduler with O(log n) schedule, reschedule, cancel, and pop.
+namespace evloop
+
+@derive(Copy, Eq)
+priv struct TimerNode {
+    deadline_ns: u64
+    seq: u64
+    id: u64
+}
+
+/// Ordered timer scheduler keyed by arbitrary `u64` timer IDs.
+///
+/// Maintains an indexed min-heap ordered by `(deadline_ns, seq)` with zero tombstone leaks:
+/// - `schedule(deadline_ns, id)`: O(log n); updates deadline in place if `id` is already armed.
+/// - `cancel(id)`: O(log n); removes immediately so `next_deadline()` is always O(1) and exact.
+/// - `next_deadline()`: O(1).
+/// - `pop_expired(now_ns)`: O(k log n), returning expired IDs in ascending deadline order.
+pub struct TimerWheel {
+    pub count: u64
+    priv heap: Vec<TimerNode>
+    priv pos: std.SecureMap<u64, u64>
+    priv next_seq: u64
+}
+
+priv fn timer_node_before(a: TimerNode, b: TimerNode) -> bool {
+    if a.deadline_ns != b.deadline_ns {
+        return a.deadline_ns < b.deadline_ns
+    }
+    a.seq < b.seq
+}
+
+priv fn timer_swap(mut tw: TimerWheel, i: u64, j: u64) {
+    if i == j { return }
+    let a_id = tw.heap[i].id
+    let b_id = tw.heap[j].id
+    tw.heap.swap(i, j)
+    tw.pos.insert(a_id, j)
+    tw.pos.insert(b_id, i)
+}
+
+priv fn timer_sift_up(mut tw: TimerWheel, start: u64) {
+    let idx = start
+    while idx > 0 {
+        let parent = (idx - 1) / 2
+        if timer_node_before(tw.heap[idx], tw.heap[parent]) {
+            timer_swap(mut tw, idx, parent)
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn timer_sift_down(mut tw: TimerWheel, start: u64) {
+    let n = tw.heap.len()
+    let idx = start
+    while true {
+        let left = idx * 2 + 1
+        if left >= n { break }
+        let smallest = left
+        let right = left + 1
+        if right < n && timer_node_before(tw.heap[right], tw.heap[left]) {
+            smallest = right
+        }
+        if timer_node_before(tw.heap[smallest], tw.heap[idx]) {
+            timer_swap(mut tw, idx, smallest)
+            idx = smallest
+        } else {
+            break
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn next_timer_seq(cur: u64) -> u64 {
+    cur + 1
+}
+
+/// Creates an empty timer scheduler.
+pub fn TimerWheel.new() -> TimerWheel {
+    TimerWheel {
+        count: 0
+        heap: []
+        pos: std.SecureMap.with_key(default_sip_key())
+        next_seq: 0
+    }
+}
+
+/// Schedules `id` to expire at `deadline_ns`.
+/// If `id` is already scheduled, updates its deadline in place in O(log n).
+pub fn TimerWheel.schedule(mut tw: TimerWheel, deadline_ns: u64, id: u64) {
+    let seq = tw.next_seq
+    tw.next_seq = next_timer_seq(tw.next_seq)
+    if tw.pos.get_cloned(id) is .Some(idx) {
+        tw.heap[idx] = TimerNode { deadline_ns, seq, id }
+        timer_sift_up(mut tw, idx)
+        let after_up = tw.pos.get_cloned(id) ?? idx
+        timer_sift_down(mut tw, after_up)
+        return
+    }
+    let idx = tw.heap.len()
+    tw.heap.push(TimerNode { deadline_ns, seq, id })
+    tw.pos.insert(id, idx)
+    timer_sift_up(mut tw, idx)
+    tw.count = tw.heap.len()
+}
+
+/// Returns the earliest armed deadline in nanoseconds, or `.None` if no timers are scheduled.
+pub fn TimerWheel.next_deadline(tw: TimerWheel) -> Option<u64> {
+    if tw.heap.is_empty() {
+        return .None
+    }
+    .Some(tw.heap[0].deadline_ns)
+}
+
+/// Returns nanoseconds remaining until the earliest deadline (`0` if already due), or `.None` if empty.
+pub fn TimerWheel.time_until_next(tw: TimerWheel, now_ns: u64) -> Option<u64> {
+    let .Some(dl) = tw.next_deadline() else { return .None }
+    if dl <= now_ns { .Some(0) } else { .Some(dl - now_ns) }
+}
+
+/// Pops a single timer whose deadline is `<= now_ns`, returning its ID or `.None`.
+pub fn TimerWheel.pop_one_expired(mut tw: TimerWheel, now_ns: u64) -> Option<u64> {
+    if tw.heap.is_empty() || tw.heap[0].deadline_ns > now_ns {
+        return .None
+    }
+    let id = tw.heap[0].id
+    let _ = tw.pos.remove(id)
+    let last_idx = tw.heap.len() - 1
+    if last_idx == 0 {
+        tw.heap.truncate(0)
+    } else {
+        let last = tw.heap[last_idx]
+        tw.heap[0] = last
+        tw.pos.insert(last.id, 0)
+        tw.heap.truncate(last_idx)
+        timer_sift_down(mut tw, 0)
+    }
+    tw.count = tw.heap.len()
+    .Some(id)
+}
+
+/// Pops all timers with `deadline_ns <= now_ns` in ascending `(deadline_ns, schedule_order)`.
+pub fn TimerWheel.pop_expired(mut tw: TimerWheel, now_ns: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    while tw.pop_one_expired(now_ns) is .Some(id) {
+        out.push(id)
+    }
+    out
+}
+
+/// Cancels timer `id` in O(log n). Returns `true` if it was armed and removed, `false` otherwise.
+pub fn TimerWheel.cancel(mut tw: TimerWheel, id: u64) -> bool {
+    let .Some(idx) = tw.pos.remove(id) else { return false }
+    let last_idx = tw.heap.len() - 1
+    if idx == last_idx {
+        tw.heap.truncate(last_idx)
+    } else {
+        let moved = tw.heap[last_idx]
+        tw.heap[idx] = moved
+        tw.pos.insert(moved.id, idx)
+        tw.heap.truncate(last_idx)
+        timer_sift_up(mut tw, idx)
+        let after_up = tw.pos.get_cloned(moved.id) ?? idx
+        timer_sift_down(mut tw, after_up)
+    }
+    tw.count = tw.heap.len()
+    true
+}
+
+/// Returns the number of currently armed timers.
+pub fn TimerWheel.len(tw: TimerWheel) -> u64 {
+    tw.count
+}
+
+/// Returns true if no timers are armed.
+pub fn TimerWheel.is_empty(tw: TimerWheel) -> bool {
+    tw.count == 0
+}
+
+/// Returns true if timer `id` is currently armed.
+pub fn TimerWheel.contains(tw: TimerWheel, id: u64) -> bool {
+    tw.pos.contains(id)
+}
+
+/// Returns the armed deadline for `id`, or `.None` if not armed.
+pub fn TimerWheel.deadline_of(tw: TimerWheel, id: u64) -> Option<u64> {
+    let .Some(idx) = tw.pos.get_cloned(id) else { return .None }
+    .Some(tw.heap[idx].deadline_ns)
+}
+
+/// Removes all armed timers.
+pub fn TimerWheel.clear(mut tw: TimerWheel) {
+    tw.heap.clear()
+    tw.pos.clear()
+    tw.count = 0
+}

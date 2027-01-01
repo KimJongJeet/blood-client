@@ -1,0 +1,1252 @@
+/// JSON-RPC 2.0 single & batch dispatcher (up to 100 calls), strict RFC/Solana validation,
+/// `Content-Encoding: zstd` decompression & `Accept-Encoding: zstd` compression, explicit routing
+/// across `rpc_accounts`, `rpc_chain`, `send`, `compressed`, and `proof` (preserving all `blood`
+/// sidecar notes), read-only `GET /rpc?m=...` 0-RTT handler, and `x-blood-proof` attachment.
+namespace state_app
+
+pub const MAX_BATCH_SIZE: u64 = 100
+pub const MAX_RPC_BODY_BYTES: u64 = 2_097_152
+pub const MAX_RPC_METHOD_LEN: u64 = 64
+pub const ZSTD_MIN_RESPONSE_BYTES: u64 = 1_024
+pub const RPC_API_VERSION: str = "2.2.0"
+pub const BLOOD_SOLANA_CORE_VERSION: str = "2.2.0+blood-client-0.0.28"
+pub const RPC_PUBLIC_ENDPOINT: str = "https://rpc.bloodclient.app"
+pub const WS_PUBLIC_ENDPOINT: str = "wss://rpc.bloodclient.app"
+pub const MAINNET_GENESIS_HASH: str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+
+pub const ERR_PARSE_ERROR: i64 = -32700
+pub const ERR_INVALID_REQUEST: i64 = -32600
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601
+pub const ERR_INVALID_PARAMS: i64 = -32602
+pub const ERR_INTERNAL_ERROR: i64 = -32603
+pub const ERR_SERVER_ERROR: i64 = -32000
+pub const ERR_BLOCK_CLEANED_UP: i64 = -32001
+pub const ERR_SEND_PREFLIGHT: i64 = -32002
+pub const ERR_SIG_VERIFY: i64 = -32003
+pub const ERR_BLOCK_NOT_AVAILABLE: i64 = -32004
+pub const ERR_RATE_LIMITED: i64 = -32005
+pub const ERR_SLOT_SKIPPED: i64 = -32007
+pub const ERR_NO_SNAPSHOT: i64 = -32008
+pub const ERR_UNSUPPORTED_VERSION: i64 = -32015
+pub const ERR_NOT_EXACT: i64 = -32016
+
+/// Classification of every Solana & Blood JSON-RPC 2.0 method to its owning workspace package.
+@derive(Copy, Eq)
+pub enum RpcTarget {
+    Accounts
+    Chain
+    Send
+    Compressed
+    Proof
+    ExplicitlyRefused
+    WsSubscription
+    Unknown
+}
+
+/// Complete list of supported HTTP JSON-RPC 2.0 methods advertised on `GET /` / `GET /rpc`.
+pub const SUPPORTED_HTTP_METHODS: [str; 72] = [
+    "getHealth",
+    "getVersion",
+    "getGenesisHash",
+    "getMinimumBalanceForRentExemption",
+    "getSlot",
+    "getSlotLeader",
+    "getSlotLeaders",
+    "getLeaderSchedule",
+    "getVoteAccounts",
+    "getBlockHeight",
+    "getEpochInfo",
+    "getEpochSchedule",
+    "getLatestBlockhash",
+    "isBlockhashValid",
+    "getFeeForMessage",
+    "getTransactionCount",
+    "getInflationGovernor",
+    "getInflationRate",
+    "getSupply",
+    "getStakeMinimumDelegation",
+    "getStakeActivation",
+    "getClusterNodes",
+    "getRecentPerformanceSamples",
+    "getMaxRetransmitSlot",
+    "getMaxShredInsertSlot",
+    "getBlockCommitment",
+    "getBlockProduction",
+    "getBlocksWithLimit",
+    "getIdentity",
+    "minimumLedgerSlot",
+    "getHighestSnapshotSlot",
+    "getBalance",
+    "getAccountInfo",
+    "getMultipleAccounts",
+    "getProgramAccounts",
+    "getProgramAccountsV2",
+    "getTokenAccountsByOwner",
+    "getTokenAccountsByDelegate",
+    "getTokenAccountBalance",
+    "getTokenSupply",
+    "getTokenLargestAccounts",
+    "getSignaturesForAddress",
+    "getSignatureStatuses",
+    "getTransaction",
+    "getBlock",
+    "getBlockTime",
+    "getBlocks",
+    "getFirstAvailableBlock",
+    "getPriorityFeeEstimate",
+    "getRecentPrioritizationFees",
+    "sendTransaction",
+    "simulateTransaction",
+    "sendBundle",
+    "sendJitoTransaction",
+    "simulateBundle",
+    "getBundleStatuses",
+    "getInflightBundleStatuses",
+    "getTipAccounts",
+    "getTipFloor",
+    "getAsset",
+    "getAssetsByOwner",
+    "blood_getPriorityFees",
+    "blood_getSchedule",
+    "blood_getLive",
+    "blood_getExplorerOverview",
+    "blood_getFundingAncestry",
+    "blood_getTerminalSpoofs",
+    "blood_getProof",
+    "blood_getEpochValidators",
+    "getCompressedAccount",
+    "getCompressedAccountProof",
+    "blood_verifyGroth16",
+]
+
+/// All 20 WebSocket subscribe/unsubscribe methods routed to `streams.SubscriptionHub`.
+pub const WS_SUBSCRIPTION_METHODS: [str; 20] = [
+    "slotSubscribe",
+    "slotUnsubscribe",
+    "rootSubscribe",
+    "rootUnsubscribe",
+    "voteSubscribe",
+    "voteUnsubscribe",
+    "blockSubscribe",
+    "blockUnsubscribe",
+    "signatureSubscribe",
+    "signatureUnsubscribe",
+    "accountSubscribe",
+    "accountUnsubscribe",
+    "logsSubscribe",
+    "logsUnsubscribe",
+    "programSubscribe",
+    "programUnsubscribe",
+    "bloodStateSubscribe",
+    "bloodStateUnsubscribe",
+    "bloodSpecSubscribe",
+    "bloodSpecUnsubscribe",
+]
+
+/// Routes EVERY ONE of the 72 supported HTTP methods, 2 explicitly refused methods
+/// (`getInflationReward`, `getLargestAccounts`), and 20 WebSocket subscription methods
+/// to its authoritative workspace package.
+pub fn classify_rpc_method(method: str) -> RpcTarget {
+    // Explicitly refused per docs/rpc.md Section 11 (must always return -32601).
+    if method == "getInflationReward" || method == "getLargestAccounts" {
+        return .ExplicitlyRefused
+    }
+
+    // The package: `rpc_accounts` (16 methods)
+    if method == "getBalance"
+        || method == "getAccountInfo"
+        || method == "getMultipleAccounts"
+        || method == "getProgramAccounts"
+        || method == "getProgramAccountsV2"
+        || method == "getTokenAccountsByOwner"
+        || method == "getTokenAccountsByDelegate"
+        || method == "getTokenAccountBalance"
+        || method == "getTokenSupply"
+        || method == "getTokenLargestAccounts"
+        || method == "getSupply"
+        || method == "getMinimumBalanceForRentExemption"
+        || method == "getStakeActivation"
+        || method == "getStakeMinimumDelegation"
+        || method == "getAsset"
+        || method == "getAssetsByOwner"
+    {
+        return .Accounts
+    }
+
+    // The package: `rpc_chain` (42 methods)
+    if method == "getHealth"
+        || method == "getVersion"
+        || method == "getGenesisHash"
+        || method == "getSlot"
+        || method == "getSlotLeader"
+        || method == "getSlotLeaders"
+        || method == "getLeaderSchedule"
+        || method == "getVoteAccounts"
+        || method == "getBlockHeight"
+        || method == "getEpochInfo"
+        || method == "getEpochSchedule"
+        || method == "getLatestBlockhash"
+        || method == "isBlockhashValid"
+        || method == "getFeeForMessage"
+        || method == "getTransactionCount"
+        || method == "getInflationGovernor"
+        || method == "getInflationRate"
+        || method == "getClusterNodes"
+        || method == "getRecentPerformanceSamples"
+        || method == "getMaxRetransmitSlot"
+        || method == "getMaxShredInsertSlot"
+        || method == "getBlockCommitment"
+        || method == "getBlockProduction"
+        || method == "getBlocksWithLimit"
+        || method == "getIdentity"
+        || method == "minimumLedgerSlot"
+        || method == "getHighestSnapshotSlot"
+        || method == "getSignaturesForAddress"
+        || method == "getSignatureStatuses"
+        || method == "getTransaction"
+        || method == "getBlock"
+        || method == "getBlockTime"
+        || method == "getBlocks"
+        || method == "getFirstAvailableBlock"
+        || method == "getPriorityFeeEstimate"
+        || method == "getRecentPrioritizationFees"
+        || method == "blood_getPriorityFees"
+        || method == "blood_getSchedule"
+        || method == "blood_getLive"
+        || method == "blood_getExplorerOverview"
+        || method == "blood_getFundingAncestry"
+        || method == "blood_getTerminalSpoofs"
+    {
+        return .Chain
+    }
+
+    // The package: `send` (9 methods)
+    if method == "sendTransaction"
+        || method == "simulateTransaction"
+        || method == "simulateBundle"
+        || method == "sendBundle"
+        || method == "sendJitoTransaction"
+        || method == "getBundleStatuses"
+        || method == "getInflightBundleStatuses"
+        || method == "getTipAccounts"
+        || method == "getTipFloor"
+    {
+        return .Send
+    }
+
+    // The package: `compressed` (3 methods)
+    if method == "getCompressedAccount"
+        || method == "getCompressedAccountProof"
+        || method == "blood_verifyGroth16"
+    {
+        return .Compressed
+    }
+
+    // The package: `proof` (2 methods)
+    if method == "blood_getProof" || method == "blood_getEpochValidators" {
+        return .Proof
+    }
+
+    // The package: `streams` (20 WebSocket subscribe/unsubscribe methods)
+    for ws_m in WS_SUBSCRIPTION_METHODS {
+        if method == ws_m {
+            return .WsSubscription
+        }
+    }
+
+    .Unknown
+}
+
+/// Returns `true` for mutating JSON-RPC write methods that MUST be rejected with HTTP 405 on `GET /rpc`.
+pub fn is_write_rpc_method(method: str) -> bool {
+    method == "sendTransaction" || method == "sendBundle" || method == "sendJitoTransaction"
+}
+
+/// Decodes an incoming HTTP request body honoring `Content-Encoding: zstd` (and `identity`)
+/// with strict `max_bytes` caps on BOTH compressed and decompressed sizes.
+pub fn decode_request_body_checked(
+    req: http.HttpRequest,
+    max_bytes: u64,
+) -> Result<Vec<u8>, (u16, str)> {
+    if req.body.len() > max_bytes {
+        return .Err((413u16, "Request body exceeds maximum allowed size"))
+    }
+    let enc_opt = http.header_get(req.headers, "content-encoding")
+    let .Some(enc_raw) = enc_opt else {
+        return .Ok(req.body.view_of().to_vec())
+    }
+    let enc = enc_raw.trim()
+    if enc.is_empty() || http.ascii_eq_ignore_case(enc, b"identity") {
+        return .Ok(req.body.view_of().to_vec())
+    }
+    if http.ascii_eq_ignore_case(enc, b"zstd") {
+        if req.body.is_empty() {
+            return .Err((400u16, "Empty zstd Content-Encoding body"))
+        }
+        match try pack.zstd_decompress(req.body.view_of(), max_bytes) {
+            .Ok(decomp) => return .Ok(decomp.view_of().to_vec()),
+            .Err(pack.PackError.OutputLimit { .. }) => {
+                return .Err((413u16, "Decompressed request body exceeds maximum allowed size"))
+            },
+            .Err(_) => {
+                return .Err((400u16, "Invalid zstd Content-Encoding body"))
+            },
+        }
+    }
+    .Err((415u16, "Unsupported Content-Encoding: only identity and zstd are supported"))
+}
+
+// ---------------------------------------------------------------------------
+// JSON Value Helpers & Standard JSON-RPC 2.0 Envelope Constructors
+// ---------------------------------------------------------------------------
+
+pub fn clone_json(v: codec.JsonValue) -> codec.JsonValue {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Int(n),
+        .Uint(u) => .Uint(u),
+        .Float(f) => .Float(f),
+        .Str(s) => .Str(s.clone()),
+        .Array(items) => {
+            let out: Vec<codec.JsonValue> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                out.push(clone_json(items[i]))
+            }
+            .Array(move out)
+        },
+        .Object(fields) => {
+            let out: Vec<(str, codec.JsonValue)> = Vec.with_capacity(fields.len())
+            for i in 0u64..fields.len() {
+                out.push((fields[i].0.clone(), clone_json(fields[i].1)))
+            }
+            .Object(move out)
+        },
+    }
+}
+
+pub fn json_field(v: codec.JsonValue, key: str) -> Option<codec.JsonValue> {
+    match v.get_field_view(key) {
+        .Some(fv) => .Some(clone_json(fv)),
+        .None => .None,
+    }
+}
+
+pub fn json_index(v: codec.JsonValue, idx: u64) -> Option<codec.JsonValue> {
+    match v.at_view(idx) {
+        .Some(iv) => .Some(clone_json(iv)),
+        .None => .None,
+    }
+}
+
+pub fn make_rpc_result(id: codec.JsonValue, result: codec.JsonValue, blood: Option<codec.JsonValue>) -> codec.JsonValue {
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("jsonrpc", .Str("2.0")),
+        ("id", clone_json(id)),
+        ("result", clone_json(result)),
+    ]
+    if blood is .Some(b) {
+        fields.push(("blood", clone_json(b)))
+    }
+    .Object(move fields)
+}
+
+pub fn make_rpc_error(
+    id: codec.JsonValue,
+    code: i64,
+    message: str,
+    data: Option<codec.JsonValue>,
+) -> codec.JsonValue {
+    let err_fields: Vec<(str, codec.JsonValue)> = [
+        ("code", .Int(code)),
+        ("message", .Str(message.clone())),
+    ]
+    if data is .Some(d) {
+        err_fields.push(("data", clone_json(d)))
+    }
+    .Object([
+        ("jsonrpc", .Str("2.0")),
+        ("id", clone_json(id)),
+        ("error", .Object(move err_fields)),
+    ])
+}
+
+pub fn json_to_bytes(val: codec.JsonValue) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    codec.json_write(val, mut buf)
+    buf.into_vec()
+}
+
+pub fn is_valid_rpc_id(v: codec.JsonValue) -> bool {
+    match v {
+        .Null | .Int(_) | .Uint(_) | .Float(_) | .Str(_) => true,
+        _ => false,
+    }
+}
+
+priv struct RpcDispatchResult {
+    response: codec.JsonValue
+    source: str
+    proof_tier: Option<str>
+}
+
+pub fn chain_method_source(method: str) -> str {
+    if method == "getHealth" || method == "getVersion" {
+        "blood-node"
+    } else {
+        "blood-state"
+    }
+}
+
+pub fn merge_batch_sources(sources: [str]) -> str {
+    if sources.is_empty() { return "blood-state" }
+    let first = sources[0]
+    for i in 1u64..sources.len() {
+        if sources[i] != first {
+            return "mixed"
+        }
+    }
+    first.clone()
+}
+
+/// Validates one JSON-RPC 2.0 request object (`jsonrpc == "2.0"`, valid `id` or omitted -> `null`
+/// matching `state/src/rpc.rs::validate_rpc_item`, non-empty `<= 64`-byte string `method`,
+/// optional array/object/null `params`) and dispatches it cleanly without affecting batch peers.
+pub fn dispatch_rpc_item(
+    mut s: StateServer,
+    item: codec.JsonValue,
+    header_wants_proof: bool,
+    now_ms: u64,
+) -> (codec.JsonValue, str, Option<str>) needs { std.sys.Fs, std.sys.Net } {
+    if !(item is .Object(_)) {
+        return (
+            make_rpc_error(.Null, ERR_INVALID_REQUEST, "Invalid Request: request must be a JSON object", .None),
+            "blood-state",
+            .None,
+        )
+    }
+
+    // Validate `id` first so valid ids echo back even on other validation errors.
+    // Missing `id` (notification) normalizes to `null`, matching `state/src/rpc.rs::validate_rpc_item`.
+    let id: codec.JsonValue = match json_field(item, "id") {
+        .None => .Null,
+        .Some(v) => {
+            if is_valid_rpc_id(v) {
+                move v
+            } else {
+                return (
+                    make_rpc_error(.Null, ERR_INVALID_REQUEST, "Invalid Request: id must be a string, number, or null", .None),
+                    "blood-state",
+                    .None,
+                )
+            }
+        },
+    }
+
+    // Validate `"jsonrpc": "2.0"`.
+    let version_ok = match json_field(item, "jsonrpc") {
+        .Some(.Str(ver)) => ver == "2.0",
+        _ => false,
+    }
+    if !version_ok {
+        return (
+            make_rpc_error(id, ERR_INVALID_REQUEST, "jsonrpc must be \"2.0\"", .None),
+            "blood-state",
+            .None,
+        )
+    }
+
+    // Validate non-empty string `"method"` (<= 64 bytes, matching `state/src/rpc.rs:7558`).
+    let method: str = match json_field(item, "method") {
+        .Some(.Str(m)) => {
+            if m.is_empty() || m.len() > MAX_RPC_METHOD_LEN {
+                return (
+                    make_rpc_error(id, ERR_INVALID_REQUEST, "Invalid Request: method must be a non-empty string", .None),
+                    "blood-state",
+                    .None,
+                )
+            }
+            move m
+        },
+        _ => {
+            return (
+                make_rpc_error(id, ERR_INVALID_REQUEST, "Invalid Request: method must be a non-empty string", .None),
+                "blood-state",
+                .None,
+            )
+        },
+    }
+
+    // Validate `"params"` (must be omitted, null, array, or object — never scalar!).
+    let params: codec.JsonValue = match json_field(item, "params") {
+        .None => .Array([]),
+        .Some(.Null) => .Array([]),
+        .Some(.Array(items)) => .Array(move items),
+        .Some(.Object(fields)) => .Object(move fields),
+        .Some(_) => {
+            return (
+                make_rpc_error(id, ERR_INVALID_PARAMS, "Invalid params: expected array or object", .None),
+                "blood-state",
+                .None,
+            )
+        },
+    }
+
+    let want_proof = header_wants_proof || proof.params_want_blood_proof(params)
+    let res = dispatch_rpc_method(mut s, id, method, params, want_proof, now_ms)
+    (move res.response, move res.source, move res.proof_tier)
+}
+
+/// Core method dispatcher routing every Solana/Blood JSON-RPC 2.0 method to its exact package,
+/// preserving sibling `blood` sidecar metadata from `rpc_accounts`, `rpc_chain`, and `send`.
+priv fn dispatch_rpc_method(
+    mut s: StateServer,
+    id: codec.JsonValue,
+    method: str,
+    params: codec.JsonValue,
+    want_proof: bool,
+    now_ms: u64,
+) -> RpcDispatchResult needs { std.sys.Fs, std.sys.Net } {
+    let target = classify_rpc_method(method)
+
+    match target {
+        .ExplicitlyRefused => {
+            let msg = if method == "getLargestAccounts" {
+                "getLargestAccounts is not available on this node: it does not order the accounts by their lamports"
+            } else if method == "getInflationReward" {
+                "getInflationReward is not available on this node: rewards are not in the blocks that it records"
+            } else {
+                "Method not found: $method"
+            }
+            return RpcDispatchResult {
+                response: make_rpc_error(id, ERR_METHOD_NOT_FOUND, msg, .None),
+                source: "blood-state",
+                proof_tier: .None,
+            }
+        },
+        .Unknown | .WsSubscription => {
+            return RpcDispatchResult {
+                response: make_rpc_error(id, ERR_METHOD_NOT_FOUND, "Method not found: $method", .None),
+                source: "blood-state",
+                proof_tier: .None,
+            }
+        },
+        .Accounts => {
+            let ctx_min = s.light_chain_context(now_ms)
+            if (try rpc_chain.check_global_min_context_slot(
+                clone_json(params),
+                s.rpc_ctx.hist,
+                s.rpc_ctx.exact,
+                s.rpc_ctx.bank_state,
+                ctx_min,
+            )) is .Err(min_err) {
+                return RpcDispatchResult {
+                    response: make_rpc_error(clone_json(id), min_err.code, min_err.message, min_err.data),
+                    source: "blood-state",
+                    proof_tier: .None,
+                }
+            }
+            let res = try rpc_accounts.dispatch_accounts_method_ex(
+                method,
+                clone_json(params),
+                s.rpc_ctx.store,
+                s.rpc_ctx.idx,
+                s.rpc_ctx.exact,
+                s.rpc_ctx.bank_state,
+            )
+            let base_resp: codec.JsonValue = match move res {
+                .Ok(ar) => make_rpc_result(clone_json(id), ar.result, ar.blood_note),
+                .Err(err) => make_rpc_error(clone_json(id), err.code, err.message, err.data),
+            }
+            return maybe_attach_proof(mut s, method, params, move base_resp, "blood-state", want_proof, now_ms)
+        },
+        .Chain => {
+            let needs_full_ctx = method == "getRecentPrioritizationFees"
+                || method == "getPriorityFeeEstimate"
+                || method == "blood_getPriorityFees"
+                || method == "blood_getLive"
+                || method == "blood_getExplorerOverview"
+                || method == "blood_getProof"
+            let ctx = if needs_full_ctx {
+                s.chain_context(now_ms)
+            } else {
+                s.light_chain_context(now_ms)
+            }
+            let res = try rpc_chain.dispatch_chain_method_with_ctx(
+                method,
+                clone_json(params),
+                s.rpc_ctx.store,
+                mut s.rpc_ctx.hist,
+                s.rpc_ctx.exact,
+                s.rpc_ctx.bank_state,
+                s.rpc_ctx.sched,
+                ctx,
+            )
+            let (base_resp, source): (codec.JsonValue, str) = match move res {
+                .Ok(out) => (make_rpc_result(clone_json(id), out.result, out.blood), chain_method_source(method)),
+                .Err(err) => (make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state"),
+            }
+            return maybe_attach_proof(mut s, method, params, move base_resp, source, want_proof, now_ms)
+        },
+        .Send => {
+            let res = try s.send_engine.dispatch(
+                method,
+                clone_json(params),
+                s.rpc_ctx.store,
+                s.rpc_ctx.exact,
+                now_ms,
+            )
+            return match move res {
+                .Ok(out) => RpcDispatchResult {
+                    response: make_rpc_result(id, out.result, out.blood),
+                    source: out.source,
+                    proof_tier: .None,
+                },
+                .Err(err) => RpcDispatchResult {
+                    response: make_rpc_error(id, err.code, err.message, err.data),
+                    source: "blood-jito",
+                    proof_tier: .None,
+                },
+            }
+        },
+        .Compressed => {
+            let res = try compressed.dispatch_compressed_method_mut(
+                method,
+                clone_json(params),
+                mut s.zk,
+            )
+            return match move res {
+                .Ok(val) => RpcDispatchResult {
+                    response: make_rpc_result(id, val, .None),
+                    source: "blood-zk",
+                    proof_tier: .None,
+                },
+                .Err(err) => {
+                    let code: i64 = match err {
+                        .InvalidParams { .. } => ERR_INVALID_PARAMS,
+                        .NotFound => ERR_NOT_EXACT,
+                        .NotReadYet => ERR_NOT_EXACT,
+                        .InvalidTreeAccount { .. } => ERR_SERVER_ERROR,
+                        .NotYet { .. } => ERR_METHOD_NOT_FOUND,
+                    }
+                    RpcDispatchResult {
+                        response: make_rpc_error(id, code, err.message(), .None),
+                        source: "blood-zk",
+                        proof_tier: .None,
+                    }
+                },
+            }
+        },
+        .Proof => {
+            return dispatch_proof_rpc(mut s, id, method, params, now_ms)
+        },
+    }
+}
+
+/// Dispatches `blood_getEpochValidators` and `blood_getProof` directly against `proof`.
+priv fn dispatch_proof_rpc(
+    mut s: StateServer,
+    id: codec.JsonValue,
+    method: str,
+    params: codec.JsonValue,
+    now_ms: u64,
+) -> RpcDispatchResult needs { std.sys.Fs } {
+    if method == "blood_getEpochValidators" {
+        let req_epoch: Option<u64> = .None
+        let req_limit: Option<u64> = .None
+        let cfg_opt: Option<codec.JsonValue> = if params is .Object(_) {
+            .Some(clone_json(params))
+        } else {
+            json_index(params, 0)
+        }
+        if cfg_opt is .Some(cfg) {
+            if cfg is .Object(_) {
+                if json_field(cfg, "epoch") is .Some(ev) && !ev.is_null() {
+                    let .Some(ep) = ev.as_u64() else {
+                        return RpcDispatchResult {
+                            response: make_rpc_error(id, ERR_INVALID_PARAMS, "epoch must be an unsigned integer", .None),
+                            source: "blood-proof",
+                            proof_tier: .None,
+                        }
+                    }
+                    req_epoch = .Some(ep)
+                }
+                if json_field(cfg, "limit") is .Some(lv) && !lv.is_null() {
+                    let .Some(lim) = lv.as_u64() else {
+                        return RpcDispatchResult {
+                            response: make_rpc_error(id, ERR_INVALID_PARAMS, "limit must be an unsigned integer", .None),
+                            source: "blood-proof",
+                            proof_tier: .None,
+                        }
+                    }
+                    req_limit = .Some(lim)
+                }
+            } else if !cfg.is_null() {
+                if cfg.as_u64() is .Some(ep) {
+                    req_epoch = .Some(ep)
+                } else {
+                    return RpcDispatchResult {
+                        response: make_rpc_error(id, ERR_INVALID_PARAMS, "Expected config object for blood_getEpochValidators", .None),
+                        source: "blood-proof",
+                        proof_tier: .None,
+                    }
+                }
+            }
+        }
+        let val = build_proof_epoch_json(s, req_epoch, req_limit)
+        return RpcDispatchResult {
+            response: make_rpc_result(id, val, .None),
+            source: "blood-proof",
+            proof_tier: .None,
+        }
+    }
+
+    // `blood_getProof`: accepts `{ "block": <slot|"latest"> }`, `{ "tx": "<sig>" }`,
+    // `{ "account": "<pubkey>" }`, or `["block", slot]`, `["tx", sig]`, `["account", pubkey]`.
+    let kind: str = ""
+    let arg_val: Option<codec.JsonValue> = .None
+    if params is .Object(_) {
+        if json_field(params, "block") is .Some(v) {
+            kind = "block"
+            arg_val = .Some(move v)
+        } else if json_field(params, "tx") is .Some(v) {
+            kind = "tx"
+            arg_val = .Some(move v)
+        } else if json_field(params, "account") is .Some(v) {
+            kind = "account"
+            arg_val = .Some(move v)
+        }
+    } else if params is .Array(items) && items.len() >= 2u64 {
+        if items[0].as_str() is .Some(k) {
+            kind = move k
+            arg_val = .Some(clone_json(items[1]))
+        }
+    }
+
+    if kind == "block" {
+        let block_res = match arg_val {
+            .Some(.Str(sv)) => {
+                if http.ascii_eq_ignore_case(sv.trim(), b"latest") {
+                    try proof.prove_newest_block_v3(s.proof_store, "block", s.active_bls)
+                } else {
+                    match parse_u64_opt(sv.trim()) {
+                        .Some(slot) => try proof.prove_block_v3(s.proof_store, slot, "block", s.active_bls),
+                        .None => {
+                            return RpcDispatchResult {
+                                response: make_rpc_error(id, ERR_INVALID_PARAMS, "Invalid block slot for blood_getProof", .None),
+                                source: "blood-proof",
+                                proof_tier: .None,
+                            }
+                        },
+                    }
+                }
+            },
+            .Some(v) => {
+                let .Some(slot) = v.as_u64() else {
+                    return RpcDispatchResult {
+                        response: make_rpc_error(id, ERR_INVALID_PARAMS, "Invalid block slot for blood_getProof", .None),
+                        source: "blood-proof",
+                        proof_tier: .None,
+                    }
+                }
+                try proof.prove_block_v3(s.proof_store, slot, "block", s.active_bls)
+            },
+            .None => {
+                return RpcDispatchResult {
+                    response: make_rpc_error(id, ERR_INVALID_PARAMS, "Missing block slot", .None),
+                    source: "blood-proof",
+                    proof_tier: .None,
+                }
+            },
+        }
+        return match move block_res {
+            .Ok(val) => RpcDispatchResult {
+                response: make_rpc_result(id, val, .None),
+                source: "blood-proof",
+                proof_tier: .Some(proof.PROOF_TIER_L1),
+            },
+            .Err(err) => RpcDispatchResult {
+                response: make_rpc_error(id, proof.proof_error_rpc_code(err), proof_error_message(err), .None),
+                source: "blood-proof",
+                proof_tier: .None,
+            },
+        }
+    }
+
+    if kind == "tx" {
+        let .Some(.Str(sig_s)) = arg_val else {
+            return RpcDispatchResult {
+                response: make_rpc_error(id, ERR_INVALID_PARAMS, "Invalid tx signature for blood_getProof", .None),
+                source: "blood-proof",
+                proof_tier: .None,
+            }
+        }
+        let .Ok(sig) = try codec.sig_from_base58(sig_s.trim()) else {
+            return RpcDispatchResult {
+                response: make_rpc_error(id, ERR_INVALID_PARAMS, "Invalid base58 tx signature", .None),
+                source: "blood-proof",
+                proof_tier: .None,
+            }
+        }
+        let tx_res = try proof.prove_tx_with_store(sig, s.proof_store, mut s.rpc_ctx.hist, s.active_bls)
+        return match move tx_res {
+            .Ok(val) => RpcDispatchResult {
+                response: make_rpc_result(id, val, .None),
+                source: "blood-proof",
+                proof_tier: .Some(proof.PROOF_TIER_L1),
+            },
+            .Err(err) => RpcDispatchResult {
+                response: make_rpc_error(id, proof.proof_error_rpc_code(err), proof_error_message(err), .None),
+                source: "blood-proof",
+                proof_tier: .None,
+            },
+        }
+    }
+
+    if kind == "account" {
+        let .Some(.Str(pk_s)) = arg_val else {
+            return RpcDispatchResult {
+                response: make_rpc_error(id, ERR_INVALID_PARAMS, "Invalid account pubkey for blood_getProof", .None),
+                source: "blood-proof",
+                proof_tier: .None,
+            }
+        }
+        let .Ok(pk) = try codec.key_from_base58(pk_s.trim()) else {
+            return RpcDispatchResult {
+                response: make_rpc_error(id, ERR_INVALID_PARAMS, "Invalid base58 account pubkey", .None),
+                source: "blood-proof",
+                proof_tier: .None,
+            }
+        }
+        let acct_state = s.read_exact_account_state(pk)
+        let anchor_store = clone_proof_store_window(s.proof_store, acct_state.slot)
+        let acct_res = try proof.prove_account_tier2_json(
+            s.proof_signer,
+            pk,
+            acct_state,
+            anchor_store,
+            s.active_bls,
+            now_ms,
+        )
+        return match move acct_res {
+            .Ok(val) => RpcDispatchResult {
+                response: make_rpc_result(id, val, .None),
+                source: "blood-proof",
+                proof_tier: .Some(proof.PROOF_TIER_ATTESTATION),
+            },
+            .Err(err) => RpcDispatchResult {
+                response: make_rpc_error(id, proof.proof_error_rpc_code(err), proof_error_message(err), .None),
+                source: "blood-proof",
+                proof_tier: .None,
+            },
+        }
+    }
+
+    RpcDispatchResult {
+        response: make_rpc_error(
+            id,
+            ERR_INVALID_PARAMS,
+            "blood_getProof requires kind \"block\", \"tx\", or \"account\"",
+            .None,
+        ),
+        source: "blood-proof",
+        proof_tier: .None,
+    }
+}
+
+/// Attaches Tier-1 L1 cryptographic proof or Tier-2 signed account attestation receipt when requested
+/// via `x-blood-proof: 1` / `true` header or `{ "bloodProof": true }` parameter.
+priv fn maybe_attach_proof(
+    mut s: StateServer,
+    method: str,
+    params: codec.JsonValue,
+    move response: codec.JsonValue,
+    source: str,
+    want_proof: bool,
+    now_ms: u64,
+) -> RpcDispatchResult needs { std.sys.Fs } {
+    if !want_proof || !proof.method_supports_attached_proof(method) {
+        return RpcDispatchResult { response: move response, source: source.clone(), proof_tier: .None }
+    }
+    if json_field(response, "error") is .Some(_) {
+        return RpcDispatchResult { response: move response, source: source.clone(), proof_tier: .None }
+    }
+
+    let proof_pair: Option<(codec.JsonValue, str)> = .None
+
+    if method == "getBalance" || method == "getAccountInfo" {
+        if json_index(params, 0) is .Some(.Str(pk_s)) {
+            if (try codec.key_from_base58(pk_s.trim())) is .Ok(pk) {
+                let st = s.read_exact_account_state(pk)
+                let anchor_store = clone_proof_store_window(s.proof_store, st.slot)
+                if (try proof.prove_account_tier2_json(s.proof_signer, pk, st, anchor_store, s.active_bls, now_ms)) is .Ok(pv) {
+                    proof_pair = .Some((move pv, proof.PROOF_TIER_ATTESTATION))
+                }
+            }
+        }
+    } else if method == "getMultipleAccounts" {
+        if json_index(params, 0) is .Some(.Array(pk_items)) {
+            let receipts: Vec<codec.JsonValue> = []
+            let all_ok = true
+            for i in 0u64..pk_items.len() {
+                if pk_items[i].as_str() is .Some(pk_s) {
+                    if (try codec.key_from_base58(pk_s.trim())) is .Ok(pk) {
+                        let st = s.read_exact_account_state(pk)
+                        let anchor_store = clone_proof_store_window(s.proof_store, st.slot)
+                        if (try proof.prove_account_tier2_json(s.proof_signer, pk, st, anchor_store, s.active_bls, now_ms)) is .Ok(pv) {
+                            receipts.push(move pv)
+                        } else {
+                            all_ok = false
+                            break
+                        }
+                    } else {
+                        all_ok = false
+                        break
+                    }
+                } else {
+                    all_ok = false
+                    break
+                }
+            }
+            if all_ok && !receipts.is_empty() {
+                let batch_proof = proof.build_multiple_accounts_proof_json(s.proof_signer, move receipts)
+                proof_pair = .Some((move batch_proof, proof.PROOF_TIER_ATTESTATION))
+            }
+        }
+    } else if method == "getTransaction" {
+        if json_index(params, 0) is .Some(.Str(sig_s)) {
+            if (try codec.sig_from_base58(sig_s.trim())) is .Ok(sig) {
+                if (try proof.prove_tx_with_store(sig, s.proof_store, mut s.rpc_ctx.hist, s.active_bls)) is .Ok(pv) {
+                    proof_pair = .Some((move pv, proof.PROOF_TIER_L1))
+                }
+            }
+        }
+    } else if method == "getBlock" {
+        if json_index(params, 0) is .Some(sv) {
+            if sv.as_u64() is .Some(slot) {
+                if (try proof.prove_block_v3(s.proof_store, slot, "block", s.active_bls)) is .Ok(pv) {
+                    proof_pair = .Some((move pv, proof.PROOF_TIER_L1))
+                }
+            }
+        }
+    } else if method == "getLatestBlockhash" || method == "getSlot" {
+        let kind = if method == "getLatestBlockhash" { "blockhash" } else { "block" }
+        let slot_hint = extract_result_slot_hint(response)
+        if slot_hint is .Some(slot) {
+            if (try proof.prove_block_v3(s.proof_store, slot, kind, s.active_bls)) is .Ok(pv) {
+                proof_pair = .Some((move pv, proof.PROOF_TIER_L1))
+            }
+        }
+    }
+
+    let (attached, tier) = proof.attach_proof_to_rpc_response(response, want_proof, proof_pair)
+    RpcDispatchResult {
+        response: move attached,
+        source: source.clone(),
+        proof_tier: move tier,
+    }
+}
+
+priv fn extract_result_slot_hint(resp: codec.JsonValue) -> Option<u64> {
+    let .Some(res) = json_field(resp, "result") else { return .None }
+    if res.as_u64() is .Some(u) {
+        return .Some(u)
+    }
+    if json_field(res, "context") is .Some(ctx) {
+        if json_field(ctx, "slot") is .Some(sv) {
+            if sv.as_u64() is .Some(u) {
+                return .Some(u)
+            }
+        }
+    }
+    if json_field(res, "slot") is .Some(sv) {
+        if sv.as_u64() is .Some(u) {
+            return .Some(u)
+        }
+    }
+    .None
+}
+
+/// Human-readable message for a `proof.ProofError`.
+pub fn proof_error_message(err: proof.ProofError) -> str {
+    match err {
+        .NotYet { what } => "Not implemented yet: $what",
+        .NotFound { msg } => msg.clone(),
+        .IncompleteShreds { slot } => proof.format_no_proof_slot_msg(slot, true),
+        .AccountUnknown { pubkey } => {
+            let pk = codec.key_to_base58(pubkey)
+            "Account state for $pk is not known exactly yet"
+        },
+        .VerificationFailed { msg } => msg.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP JSON-RPC 2.0 Entrypoints (`POST` Single/Batch & `GET` 0-RTT / Info)
+// ---------------------------------------------------------------------------
+
+/// Builds the exact `204 No Content` CORS preflight response matching `state/src/rpc.rs::handle_rpc_options`.
+pub fn rpc_options_preflight() -> http.HttpResponse {
+    let resp = http.cors_preflight_response()
+    http.header_set(mut resp.headers, "x-blood-source", "blood-state")
+    http.header_set(mut resp.headers, "x-blood-rpc-calls", "0")
+    http.header_set(mut resp.headers, "x-blood-latency-ms", "0")
+    resp
+}
+
+pub fn build_rpc_http_response(
+    status: u16,
+    move body: Vec<u8>,
+    source: str,
+    cache_control: str,
+    proof_tier: Option<str>,
+    always_vary: bool,
+    req_headers: [(str, str)],
+) -> http.HttpResponse {
+    let resp = http.HttpResponse.json(status, move body)
+    http.apply_rpc_cors_headers(mut resp)
+    http.header_set(mut resp.headers, "cache-control", cache_control)
+    http.header_set(mut resp.headers, "x-blood-source", source)
+    http.header_set(mut resp.headers, "x-blood-rpc-calls", "0")
+    http.header_set(mut resp.headers, "x-blood-latency-ms", "0.00")
+    if always_vary {
+        http.header_set(mut resp.headers, "vary", "Accept-Encoding")
+    }
+    if proof_tier is .Some(t) {
+        http.set_blood_proof_tier(mut resp, t)
+    }
+    http.apply_zstd_if_accepted(req_headers, mut resp, ZSTD_MIN_RESPONSE_BYTES)
+    resp
+}
+
+/// Handles `POST /`, `POST /rpc`, and `POST /state/rpc` for single requests and batches up to 100 calls.
+/// Supports `Content-Encoding: zstd` decompression and `Accept-Encoding: zstd` compression, and
+/// enforces per-call batch rate-limit charging (`calls - 1` extra tokens on top of the HTTP request token).
+pub fn handle_rpc_post(
+    mut s: StateServer,
+    req: http.HttpRequest,
+    exempt_rate_limit: bool,
+    bucket: [u8; 8],
+    now_ns: u64,
+    now_ms: u64,
+) -> http.HttpResponse needs { std.sys.Fs, std.sys.Net } {
+    let decoded_body = match decode_request_body_checked(req, MAX_RPC_BODY_BYTES) {
+        .Ok(b) => move b,
+        .Err((st, msg)) => {
+            let rpc_code = if st == 413u16 { ERR_INVALID_REQUEST } else { ERR_PARSE_ERROR }
+            let err_body = json_to_bytes(make_rpc_error(.Null, rpc_code, msg, .None))
+            return build_rpc_http_response(st, move err_body, "blood-state", "no-store", .None, false, req.headers)
+        },
+    }
+
+    let parsed = match try codec.json_parse(decoded_body.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            let err_body = json_to_bytes(make_rpc_error(.Null, ERR_PARSE_ERROR, "Parse error", .None))
+            return build_rpc_http_response(200u16, move err_body, "blood-state", "no-store", .None, false, req.headers)
+        },
+    }
+
+    let header_wants_proof = http.wants_blood_proof(req.headers)
+
+    match move parsed {
+        .Array(items) => {
+            if items.is_empty() {
+                let err_body = json_to_bytes(make_rpc_error(.Null, ERR_INVALID_REQUEST, "Empty JSON-RPC batch", .None))
+                return build_rpc_http_response(200u16, move err_body, "blood-state", "no-store", .None, false, req.headers)
+            }
+            if items.len() > MAX_BATCH_SIZE {
+                let err_body = json_to_bytes(make_rpc_error(
+                    .Null,
+                    ERR_INVALID_REQUEST,
+                    "Batch size exceeds limit of 100 requests",
+                    .None,
+                ))
+                return build_rpc_http_response(200u16, move err_body, "blood-state", "no-store", .None, false, req.headers)
+            }
+            // Charge remaining `items.len() - 1` calls against the caller's token bucket (1 already charged at HTTP layer).
+            if !exempt_rate_limit && items.len() > 1u64 {
+                let extra_cost = items.len() - 1u64
+                if !s.rate_limiter.allow(bucket, now_ns, extra_cost) {
+                    return build_rate_limit_429(req.headers)
+                }
+            }
+
+            let out_arr: Vec<codec.JsonValue> = Vec.with_capacity(items.len())
+            let sources: Vec<str> = Vec.with_capacity(items.len())
+            let batch_tier: Option<str> = .None
+            for i in 0u64..items.len() {
+                let (resp_val, src, tier) = dispatch_rpc_item(mut s, items[i], header_wants_proof, now_ms)
+                sources.push(move src)
+                if batch_tier is .None && tier is .Some(t) {
+                    batch_tier = .Some(move t)
+                }
+                out_arr.push(move resp_val)
+            }
+            let merged_source = merge_batch_sources(sources.view_of())
+            let raw = json_to_bytes(.Array(move out_arr))
+            build_rpc_http_response(200u16, move raw, merged_source, "no-store", batch_tier, false, req.headers)
+        },
+        other => {
+            let (resp_val, src, tier) = dispatch_rpc_item(mut s, other, header_wants_proof, now_ms)
+            let raw = json_to_bytes(resp_val)
+            build_rpc_http_response(200u16, move raw, src, "no-store", tier, false, req.headers)
+        },
+    }
+}
+
+pub fn parse_query_rpc_id(raw_opt: Option<str>) -> codec.JsonValue {
+    let .Some(raw) = raw_opt else { return .Int(1i64) }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Int(1i64) }
+    let parsed_opt: Option<i64> = try std.num.parse_i64(trimmed)
+    if parsed_opt is .Some(n) {
+        return .Int(n)
+    }
+    .Str(trimmed.clone())
+}
+
+pub fn get_rpc_cache_control(method: str, want_proof: bool) -> str {
+    if want_proof {
+        return "no-store"
+    }
+    if method == "getHealth"
+        || method == "getVersion"
+        || method == "getGenesisHash"
+        || method == "getMinimumBalanceForRentExemption"
+        || method == "getTipAccounts"
+    {
+        return "public, max-age=60"
+    }
+    if method == "getLatestBlockhash" {
+        return "public, max-age=1, stale-while-revalidate=2"
+    }
+    if method == "getPriorityFeeEstimate"
+        || method == "getRecentPrioritizationFees"
+        || method == "blood_getPriorityFees"
+        || method == "blood_getLive"
+        || method == "blood_getExplorerOverview"
+    {
+        return "public, max-age=1, stale-while-revalidate=3"
+    }
+    if method == "blood_getSchedule" || method == "blood_getEpochValidators" {
+        return "public, max-age=5, stale-while-revalidate=30"
+    }
+    "no-store"
+}
+
+/// Handles `GET /`, `GET /rpc`, and `GET /state/rpc`:
+/// - Without `?m=...`: returns the JSON capability summary matching `state/src/rpc.rs`.
+/// - With `?m=<method>&p=<json>&id=<id>` (or `&params=<json>`): rejects write methods with HTTP 405,
+///   dispatches read-only methods.
+pub fn handle_rpc_get(
+    mut s: StateServer,
+    req: http.HttpRequest,
+    now_ms: u64,
+) -> http.HttpResponse needs { std.sys.Fs, std.sys.Net } {
+    let method_opt = http.query_param_decoded(req.query, "m")
+    let .Some(method_raw) = method_opt else {
+        return handle_rpc_capabilities(req.headers)
+    }
+    let method = method_raw.trim().clone()
+    if method.is_empty() {
+        return handle_rpc_capabilities(req.headers)
+    }
+
+    let id = parse_query_rpc_id(http.query_param_decoded(req.query, "id"))
+
+    if is_write_rpc_method(method) {
+        let body = json_to_bytes(make_rpc_error(
+            id,
+            ERR_INVALID_REQUEST,
+            "Mutating JSON-RPC write methods require HTTP POST",
+            .None,
+        ))
+        let resp = build_rpc_http_response(405u16, move body, "blood-state", "no-store", .None, false, req.headers)
+        http.header_set(mut resp.headers, "allow", "POST, OPTIONS")
+        return resp
+    }
+
+    let target = classify_rpc_method(method)
+    if target is .ExplicitlyRefused | .Unknown | .WsSubscription {
+        let body = json_to_bytes(make_rpc_error(id, ERR_METHOD_NOT_FOUND, "Method not found: $method", .None))
+        return build_rpc_http_response(200u16, move body, "blood-state", "no-store", .None, false, req.headers)
+    }
+
+    let raw_params_opt: Option<str> = match http.query_param_decoded(req.query, "p") {
+        .Some(v) => .Some(move v),
+        .None => http.query_param_decoded(req.query, "params"),
+    }
+    let params: codec.JsonValue = match raw_params_opt {
+        .None => .Array([]),
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                .Array([])
+            } else {
+                match try codec.json_parse(std.bytes.of_str(trimmed).view_of()) {
+                    .Ok(.Array(items)) => .Array(move items),
+                    .Ok(.Object(fields)) => .Object(move fields),
+                    .Ok(.Null) => .Array([]),
+                    _ => {
+                        let err_body = json_to_bytes(make_rpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            "Query parameter 'p' must be a JSON array or object",
+                            .None,
+                        ))
+                        return build_rpc_http_response(200u16, move err_body, "blood-state", "no-store", .None, false, req.headers)
+                    },
+                }
+            }
+        },
+    }
+
+    let want_proof = http.wants_blood_proof(req.headers) || proof.params_want_blood_proof(params)
+    let out = dispatch_rpc_method(mut s, id, method, params, want_proof, now_ms)
+    let cc = if json_field(out.response, "error") is .Some(_) {
+        "no-store"
+    } else {
+        get_rpc_cache_control(method, want_proof)
+    }
+    let raw = json_to_bytes(out.response)
+    build_rpc_http_response(200u16, move raw, out.source, cc, out.proof_tier, true, req.headers)
+}
+
+/// Returns the service capability summary for `GET /`, `GET /rpc`, and `GET /state/rpc`.
+pub fn handle_rpc_capabilities(req_headers: [(str, str)]) -> http.HttpResponse {
+    let methods: Vec<codec.JsonValue> = Vec.with_capacity(72)
+    for m in SUPPORTED_HTTP_METHODS {
+        methods.push(.Str(m.clone()))
+    }
+    let ws_subs: Vec<codec.JsonValue> = [
+        .Str("slotSubscribe"),
+        .Str("blockSubscribe"),
+        .Str("signatureSubscribe"),
+        .Str("accountSubscribe"),
+        .Str("logsSubscribe"),
+        .Str("programSubscribe"),
+        .Str("bloodStateSubscribe"),
+    ]
+    let payload: codec.JsonValue = .Object([
+        ("ok", .Bool(true)),
+        ("service", .Str("blood-rpc")),
+        ("endpoint", .Str(RPC_PUBLIC_ENDPOINT)),
+        ("websocket", .Str(WS_PUBLIC_ENDPOINT)),
+        ("zeroRpc", .Bool(true)),
+        ("protocol", .Str("JSON-RPC 2.0")),
+        ("version", .Str(BLOOD_SOLANA_CORE_VERSION)),
+        ("maxBatchSize", .Uint(MAX_BATCH_SIZE)),
+        ("methods", .Array(move methods)),
+        ("wsSubscriptions", .Array(move ws_subs)),
+    ])
+    build_rpc_http_response(200u16, json_to_bytes(payload), "blood-state", "public, max-age=60", .None, true, req_headers)
+}
+
+/// Builds the exact HTTP 429 JSON-RPC `-32005` rate-limit response matching `state/src/http.rs`.
+pub fn build_rate_limit_429(req_headers: [(str, str)]) -> http.HttpResponse {
+    let body = json_to_bytes(make_rpc_error(.Null, ERR_RATE_LIMITED, "Rate limit exceeded. Slow down and retry.", .None))
+    let resp = build_rpc_http_response(429u16, move body, "blood-state", "no-store", .None, false, req_headers)
+    http.header_set(mut resp.headers, "retry-after", "1")
+    resp
+}

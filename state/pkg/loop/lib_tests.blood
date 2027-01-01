@@ -1,0 +1,837 @@
+/// Comprehensive test suite for `evloop`.
+/// Covers bounded FIFO wraparound and rejection, indexed min-heap timer ordering and cancel,
+/// exact nanosecond token-bucket refill, IPv6 `/64` collapsing, O(1) LRU bucket eviction under
+/// 10,000 hostile IPs, quick/long concurrency gates, epoch retirement safety under overlapping
+/// readers, poller/waker/shutdown event-loop integration, bounded cross-thread channels,
+/// multi-threaded worker bus, and bounded `std.tasks` dispatch.
+namespace evloop
+
+// ============================================================================
+// 1. BoundedQueue<T> tests
+// ============================================================================
+
+test "BoundedQueue skeleton and basic FIFO operations" {
+    let q = BoundedQueue.new<u64>(4)
+    assert q.cap() == 4
+    assert q.len() == 0
+    assert q.is_empty()
+    assert !q.is_full()
+    assert !q.is_closed()
+    assert q.pop() is .None
+    assert q.peek_view() is .None
+
+    q.push(10)?
+    q.push(20)?
+    q.push(30)?
+    assert q.len() == 3
+    assert !q.is_empty()
+    assert !q.is_full()
+    if q.peek_view() is .Some(front) {
+        assert front == 10
+    } else {
+        assert false
+    }
+
+    q.push(40)?
+    assert q.len() == 4
+    assert q.is_full()
+
+    // Pushing past capacity fails with LoopError.QueueFull.
+    let full_err = try {
+        q.push(50)?
+        false
+    } catch {
+        LoopError.QueueFull => true,
+        LoopError.QueueClosed => false,
+        LoopError.Timeout => false,
+        LoopError.NotYet { .. } => false,
+        LoopError.LimitExceeded { .. } => false,
+    }
+    assert full_err
+    assert q.len() == 4
+
+    // try_push preserves rejected item ownership.
+    match move q.try_push(99) {
+        .Ok(_) => assert false,
+        .Err((err, back)) => {
+            assert err == LoopError.QueueFull
+            assert back == 99
+        },
+    }
+
+    assert q.pop() == .Some(10)
+    assert q.pop() == .Some(20)
+    assert q.len() == 2
+    assert !q.is_full()
+    assert q.pop() == .Some(30)
+    assert q.pop() == .Some(40)
+    assert q.pop() is .None
+    assert q.is_empty()
+}
+
+test "BoundedQueue wraparound stays FIFO with bounded backing memory" {
+    let q = BoundedQueue.new<u64>(8)
+    // Prime with 5 items so head and tail continuously wrap across boundary.
+    let next_push: u64 = 0
+    let next_pop: u64 = 0
+    for _ in 0..5 {
+        q.push(next_push)?
+        next_push += 1
+    }
+    for _ in 0..50_000 {
+        q.push(next_push)?
+        next_push += 1
+        q.push(next_push)?
+        next_push += 1
+        q.push(next_push)?
+        next_push += 1
+        assert q.is_full()
+
+        let a = q.pop()
+        let b = q.pop()
+        let c = q.pop()
+        assert a == .Some(next_pop)
+        next_pop += 1
+        assert b == .Some(next_pop)
+        next_pop += 1
+        assert c == .Some(next_pop)
+        next_pop += 1
+    }
+    assert q.len() == 5
+    // Backing buffer must stay tightly bounded (zero unbounded growth over 150,000 pushes).
+    assert q.backing_capacity() <= 64
+
+    let tail = q.drain()
+    assert q.is_empty()
+    assert tail.len() == 5
+    for i in 0..5 {
+        assert tail[i] == next_pop + i
+    }
+}
+
+test "BoundedQueue close rejects pushes with QueueClosed while allowing FIFO drain" {
+    let q = BoundedQueue.new<str>(3)
+    q.push("alpha")?
+    q.push("beta")?
+    q.push("gamma")?
+    assert q.is_full()
+
+    q.close()
+    assert q.is_closed()
+
+    // Even when full, closed queue reports QueueClosed (not QueueFull).
+    let closed_err = try {
+        q.push("delta")?
+        false
+    } catch {
+        LoopError.QueueClosed => true,
+        LoopError.QueueFull => false,
+        LoopError.Timeout => false,
+        LoopError.NotYet { .. } => false,
+        LoopError.LimitExceeded { .. } => false,
+    }
+    assert closed_err
+
+    // Existing items remain readable via drain_into and drain in FIFO order.
+    let partial: Vec<str> = []
+    assert q.drain_into(mut partial, 2) == 2
+    assert partial.len() == 2
+    assert partial[0] == "alpha"
+    assert partial[1] == "beta"
+    assert q.len() == 1
+
+    let rest = q.drain()
+    assert rest.len() == 1
+    assert rest[0] == "gamma"
+    assert q.is_empty()
+    assert q.pop() is .None
+
+    // Zero-capacity queue always rejects pushes without trapping.
+    let zero_q = BoundedQueue.new<u64>(0)
+    assert zero_q.cap() == 0
+    assert zero_q.is_full()
+    assert zero_q.is_empty()
+    match move zero_q.try_push(1) {
+        .Ok(_) => assert false,
+        .Err((err, back)) => {
+            assert err == LoopError.QueueFull
+            assert back == 1
+        },
+    }
+    zero_q.close()
+    match move zero_q.try_push(2) {
+        .Ok(_) => assert false,
+        .Err((err, back)) => {
+            assert err == LoopError.QueueClosed
+            assert back == 2
+        },
+    }
+}
+
+// ============================================================================
+// 2. TimerWheel tests
+// ============================================================================
+
+test "TimerWheel orders deadlines, breaks ties FIFO, cancels and reschedules in O(log n)" {
+    let tw = TimerWheel.new()
+    assert tw.is_empty()
+    assert tw.len() == 0
+    assert tw.next_deadline() is .None
+    assert tw.time_until_next(100) is .None
+    assert !tw.cancel(1)
+
+    tw.schedule(500, 1)
+    tw.schedule(100, 2)
+    tw.schedule(300, 3)
+    tw.schedule(100, 4)
+    tw.schedule(200, 5)
+    assert tw.len() == 5
+    assert tw.count == 5
+    assert tw.next_deadline() == .Some(100)
+    assert tw.time_until_next(40) == .Some(60)
+    assert tw.time_until_next(150) == .Some(0)
+    assert tw.contains(3)
+    assert tw.deadline_of(3) == .Some(300)
+
+    // Cancel root (id=2) and middle node (id=3).
+    assert tw.cancel(2)
+    assert !tw.cancel(2)
+    assert !tw.contains(2)
+    assert tw.len() == 4
+    assert tw.next_deadline() == .Some(100)
+
+    assert tw.cancel(3)
+    assert tw.len() == 3
+
+    // Reschedule id=1 from 500 earlier to 50 -> becomes new root.
+    tw.schedule(50, 1)
+    assert tw.len() == 3
+    assert tw.next_deadline() == .Some(50)
+    assert tw.deadline_of(1) == .Some(50)
+
+    // Reschedule id=1 later to 250 -> id=4 (100) becomes root again.
+    tw.schedule(250, 1)
+    assert tw.next_deadline() == .Some(100)
+
+    assert tw.pop_expired(99).is_empty()
+    let batch1 = tw.pop_expired(200)
+    assert batch1.len() == 2
+    assert batch1[0] == 4
+    assert batch1[1] == 5
+    assert tw.len() == 1
+    assert tw.next_deadline() == .Some(250)
+
+    let batch2 = tw.pop_expired(250)
+    assert batch2.len() == 1
+    assert batch2[0] == 1
+    assert tw.is_empty()
+    assert tw.next_deadline() is .None
+}
+
+@overflow(wrap)
+priv fn test_lcg_next(x: u64, i: u64) -> u64 {
+    (x * 6364136223846793005u64 + 1442695040888963407u64) ^ (x >> 17) ^ i
+}
+
+test "TimerWheel handles extreme deadlines, sparse large IDs, and heavy churn" {
+    let tw = TimerWheel.new()
+    let max_u64 = std.u64.MAX
+    tw.schedule(max_u64, max_u64)
+    tw.schedule(0, 0)
+
+    // Insert 400 pseudo-shuffled deadlines with sparse IDs.
+    let x: u64 = 0x1234_5678_9abc_def1
+    for i in 1u64..401u64 {
+        x = test_lcg_next(x, i)
+        let dl = 1000u64 + (x % 50_000u64)
+        let id = i * 1_000_003u64
+        tw.schedule(dl, id)
+    }
+    assert tw.len() == 402
+
+    // Cancel every 3rd sparse timer.
+    let cancelled: u64 = 0
+    for i in 1u64..401u64 {
+        if i % 3 == 0 {
+            let id = i * 1_000_003u64
+            assert tw.cancel(id)
+            cancelled += 1
+        }
+    }
+    assert tw.len() == 402 - cancelled
+
+    // Pop everything up to max_u64 - 1 and verify non-decreasing deadlines.
+    let prev_dl: u64 = 0
+    let popped: u64 = 0
+    while tw.next_deadline() is .Some(dl) {
+        if dl == max_u64 { break }
+        assert dl >= prev_dl
+        prev_dl = dl
+        let got = tw.pop_one_expired(dl)
+        assert got is .Some(_)
+        popped += 1
+    }
+    assert popped == 401 - cancelled
+    assert tw.len() == 1
+    assert tw.next_deadline() == .Some(max_u64)
+    let final_ids = tw.pop_expired(max_u64)
+    assert final_ids.len() == 1
+    assert final_ids[0] == max_u64
+    assert tw.is_empty()
+}
+
+// ============================================================================
+// 3. RateLimiter, IPv6 /64 collapsing, hostile IP eviction, ConcurrencyGate
+// ============================================================================
+
+test "ipv6_slash64_bucket collapses same /64 and isolates different /64 and IPv4" {
+    // Two hosts inside the same customer /64 (2001:0db8:85a3:0042::/64).
+    let v6_a: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0x85, 0xa3, 0x00, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
+    let v6_b: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0x85, 0xa3, 0x00, 0x42, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88]
+    // Different customer /64 (2001:0db8:85a3:0043::/64).
+    let v6_c: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0x85, 0xa3, 0x00, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
+
+    let ba = ipv6_slash64_bucket(v6_a)
+    let bb = ipv6_slash64_bucket(v6_b)
+    let bc = ipv6_slash64_bucket(v6_c)
+    assert ba == bb
+    assert ba != bc
+    assert ba == [0x20u8, 0x01, 0x0d, 0xb8, 0x85, 0xa3, 0x00, 0x42]
+
+    // Shared rate-limit bucket across the /64 prevents address-rotation bypass.
+    let rl = RateLimiter.new(10, 3, 64)
+    assert rl.allow(ba, 0, 1)
+    assert rl.allow(bb, 0, 1)
+    assert rl.allow(ba, 0, 1)
+    assert !rl.allow(bb, 0, 1)
+    // Different /64 still has its full burst.
+    assert rl.allow(bc, 0, 3)
+    assert rl.bucket_count() == 2
+
+    // IPv4-mapped IPv6 ::ffff:203.0.113.5 matches ipv4_bucket([203, 0, 113, 5]).
+    let v4_mapped: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 203, 0, 113, 5]
+    let v4_direct = ipv4_bucket([203, 0, 113, 5])
+    let v4_other = ipv4_bucket([203, 0, 113, 6])
+    assert ipv6_slash64_bucket(v4_mapped) == v4_direct
+    assert v4_direct != v4_other
+    assert v4_direct != ba
+}
+
+test "RateLimiter exact nanosecond refill accumulates sub-token increments without drift or overflow" {
+    let rl = RateLimiter.new(10, 10, 64)
+    let ip = ipv4_bucket([198, 51, 100, 1])
+
+    // Exhaust full burst of 10 at t = 0.
+    assert rl.allow(ip, 0, 10)
+    assert !rl.allow(ip, 0, 1)
+
+    // 10 rps = 1 token per 100_000_000 ns. Poll every 10 ms (0.1 token per step).
+    // First 9 steps (10ms..90ms) must all be denied; step 10 (100ms) must accumulate exact 1.0 token.
+    for step in 1u64..10u64 {
+        assert !rl.allow(ip, step * 10_000_000u64, 1)
+    }
+    assert rl.allow(ip, 100_000_000u64, 1)
+    assert !rl.allow(ip, 100_000_000u64, 1)
+
+    // Non-monotonic / backwards timestamp must never underflow or grant tokens.
+    assert !rl.allow(ip, 50_000_000u64, 1)
+
+    // Extreme timestamp jump must saturate cleanly to burst without 64-bit overflow.
+    let huge_t = std.u64.MAX - 1000u64
+    assert rl.remaining_tokens(ip, huge_t) == 10
+    assert rl.allow(ip, huge_t, 10)
+    assert !rl.allow(ip, huge_t, 1)
+
+    // Cost above burst is always denied without modifying bucket state; cost 0 always succeeds.
+    assert !rl.allow(ip, huge_t, 11)
+    assert rl.allow(ip, huge_t, 0)
+}
+
+test "RateLimiter evicts LRU buckets cleanly under 10,000 hostile random IPs" {
+    let max_b: u64 = 256
+    let rl = RateLimiter.new(100, 5, max_b)
+
+    // Keep one hot legitimate IP active throughout the flood.
+    let hot_ip = ipv4_bucket([10, 0, 0, 1])
+    assert rl.allow(hot_ip, 1_000, 5)
+    assert !rl.allow(hot_ip, 1_000, 1)
+
+    // Flood with 10,000 distinct hostile IPs while refreshing hot_ip periodically.
+    for i in 0u64..10_000u64 {
+        let b0 = ((i >> 24) & 0xff).to_u8()
+        let b1 = ((i >> 16) & 0xff).to_u8()
+        let b2 = ((i >> 8) & 0xff).to_u8()
+        let b3 = (i & 0xff).to_u8()
+        let hostile = [0x26u8, 0x06, 0x47, 0x00, b0, b1, b2, b3]
+        assert rl.allow(hostile, 1_000 + i, 1)
+        // Map size must NEVER exceed max_buckets.
+        assert rl.bucket_count() <= max_b
+
+        // Keep hot_ip in MRU half every 100 hostile arrivals.
+        if i % 100 == 0 {
+            // Still rate-limited at same second (only ~100ns elapsed), proving hot_ip was NOT evicted!
+            assert !rl.allow(hot_ip, 1_000 + i, 1)
+        }
+    }
+
+    assert rl.bucket_count() == max_b
+    assert rl.contains(hot_ip)
+    // Early hostile IP #0 must have been evicted long ago.
+    assert !rl.contains([0x26u8, 0x06, 0x47, 0x00, 0, 0, 0, 0])
+}
+
+test "RateLimiter edge capacities 0 and 1, ip_addr_bucket, and new_random" {
+    // max_buckets == 0 denies any positive cost and stores zero buckets.
+    let rl0 = RateLimiter.new(100, 10, 0)
+    assert rl0.allow(ipv4_bucket([1, 2, 3, 4]), 0, 0)
+    assert !rl0.allow(ipv4_bucket([1, 2, 3, 4]), 0, 1)
+    assert rl0.bucket_count() == 0
+
+    // max_buckets == 1 exercises single-node LRU head==tail eviction cleanly.
+    let rl1 = RateLimiter.new(10, 2, 1)
+    let a = ipv4_bucket([1, 1, 1, 1])
+    let b = ipv4_bucket([2, 2, 2, 2])
+    assert rl1.allow(a, 0, 2)
+    assert !rl1.allow(a, 0, 1)
+    assert rl1.bucket_count() == 1
+    assert rl1.allow(b, 0, 1)
+    assert rl1.bucket_count() == 1
+    assert rl1.contains(b)
+    assert !rl1.contains(a)
+    rl1.clear()
+    assert rl1.bucket_count() == 0
+
+    // ip_addr_bucket parses and collapses std.sys.IpAddr V4 and V6 cleanly.
+    let v4 = std.sys.IpAddr.parse("203.0.113.42")?
+    let v6_1 = std.sys.IpAddr.parse("2001:db8:cafe:1234::1")?
+    let v6_2 = std.sys.IpAddr.parse("2001:db8:cafe:1234:abcd:ef01:2345:6789")?
+    assert ip_addr_bucket(v4) == ipv4_bucket([203, 0, 113, 42])
+    assert ip_addr_bucket(v6_1) == ip_addr_bucket(v6_2)
+
+    provide { std.sys.Host } {
+        let rand_rl = RateLimiter.new_random(50, 4, 16)?
+        assert rand_rl.allow(ip_addr_bucket(v6_1), 0, 4)
+        assert !rand_rl.allow(ip_addr_bucket(v6_2), 0, 1)
+    }
+}
+
+test "ConcurrencyGate and ProgramQueryGates enforce quick and long limits with zero caller leak" {
+    let gates = ProgramQueryGates.new()
+    let c1 = ipv4_bucket([1, 1, 1, 1])
+    let c2 = ipv4_bucket([2, 2, 2, 2])
+    let c3 = ipv4_bucket([3, 3, 3, 3])
+    let c4 = ipv4_bucket([4, 4, 4, 4])
+    let c5 = ipv4_bucket([5, 5, 5, 5])
+
+    // Long tier: 1 per caller, 4 global.
+    assert gates.try_acquire(.Long, c1)
+    assert !gates.try_acquire(.Long, c1)
+    assert gates.try_acquire(.Long, c2)
+    assert gates.try_acquire(.Long, c3)
+    assert gates.try_acquire(.Long, c4)
+    // Global limit 4 reached -> 5th caller refused.
+    assert !gates.try_acquire(.Long, c5)
+    assert gates.long.active_global() == 4
+    assert gates.long.tracked_callers() == 4
+
+    // Release c2 -> c5 can now acquire.
+    assert gates.release(.Long, c2)
+    assert !gates.release(.Long, c2)
+    assert gates.long.active_for(c2) == 0
+    assert gates.try_acquire(.Long, c5)
+
+    // Quick tier: 8 per caller, 32 global.
+    for _ in 0..8 {
+        assert gates.try_acquire(.Quick, c1)
+    }
+    assert !gates.try_acquire(.Quick, c1)
+    for _ in 0..8 {
+        assert gates.try_acquire(.Quick, c2)
+        assert gates.try_acquire(.Quick, c3)
+        assert gates.try_acquire(.Quick, c4)
+    }
+    assert gates.quick.active_global() == 32
+    assert !gates.try_acquire(.Quick, c5)
+
+    // Release all quick slots -> tracked_callers drops back to 0 (no idle leak).
+    for _ in 0..8 {
+        assert gates.release(.Quick, c1)
+        assert gates.release(.Quick, c2)
+        assert gates.release(.Quick, c3)
+        assert gates.release(.Quick, c4)
+    }
+    assert gates.quick.active_global() == 0
+    assert gates.quick.tracked_callers() == 0
+}
+
+// ============================================================================
+// 4. EpochReclaimer & SharedEpochReclaimer tests
+// ============================================================================
+
+test "EpochReclaimer prevents deletion until all readers from older epochs exit" {
+    let r = EpochReclaimer.new()
+    assert r.current_epoch == 1
+    assert r.active_readers() == 0
+    assert r.pending_count() == 0
+    assert r.reclaim_ready().is_empty()
+
+    // Reader A1 and A2 pin at epoch 1.
+    let e_a1 = r.enter()
+    let e_a2 = r.enter()
+    assert e_a1 == 1
+    assert e_a2 == 1
+    assert r.active_readers() == 2
+
+    // Writer swaps pointer and retires old shard & log at epoch 1 (epoch advances to 2).
+    r.retire("shard_001.base.v1")
+    assert r.current_epoch == 2
+    assert r.pending_count() == 1
+    assert r.reclaim_ready().is_empty()
+
+    // Reader B pins at epoch 2 (does NOT observe shard_001.base.v1).
+    let e_b = r.enter()
+    assert e_b == 2
+    assert r.active_readers() == 3
+
+    // Writer retires another file at epoch 2 (epoch advances to 3).
+    r.retire("changelog_002.log")
+    assert r.current_epoch == 3
+    assert r.pending_count() == 2
+    assert r.reclaim_ready().is_empty()
+
+    // Reader C pins at epoch 3.
+    let guard_c = r.pin()
+    assert guard_c.epoch == 3
+    assert r.active_readers() == 4
+
+    // First epoch-1 reader exits -> second epoch-1 reader STILL blocks everything!
+    r.exit(e_a1)
+    assert r.active_readers() == 3
+    assert r.reclaim_ready().is_empty()
+
+    // Second epoch-1 reader exits -> min active epoch is now 2!
+    // shard_001.base.v1 (retire_epoch 1 < 2) MUST be reclaimed,
+    // while changelog_002.log (retire_epoch 2 >= 2) MUST remain protected for Reader B!
+    r.exit(e_a2)
+    assert r.active_readers() == 2
+    let ready1 = r.reclaim_ready()
+    assert ready1.len() == 1
+    assert ready1[0] == "shard_001.base.v1"
+    assert r.pending_count() == 1
+
+    // Reader B exits -> min active epoch is now 3 (Reader C still active).
+    // changelog_002.log (retire_epoch 2 < 3) is now reclaimed even with Reader C active!
+    r.exit(e_b)
+    assert r.active_readers() == 1
+    let ready2 = r.reclaim_ready()
+    assert ready2.len() == 1
+    assert ready2[0] == "changelog_002.log"
+    assert r.pending_count() == 0
+
+    // Unpinning guard_c twice is safe & idempotent; extra exit never underflows.
+    r.unpin(mut guard_c)
+    r.unpin(mut guard_c)
+    r.exit(999)
+    assert r.active_readers() == 0
+
+    // Retiring a batch while idle is immediately reclaimable.
+    r.retire_batch(["seg_a.log", "seg_b.log"])
+    let ready3 = r.reclaim_ready()
+    assert ready3.len() == 2
+    assert ready3[0] == "seg_a.log"
+    assert ready3[1] == "seg_b.log"
+    assert r.pending_count() == 0
+}
+
+// ============================================================================
+// 5. EventLoop, Poller, Waker, Signals, Channels, WorkerBus, and std.tasks
+// ============================================================================
+
+test "EventLoop integrates Poll.Test, TimerWheel, Waker, and Signals.Test shutdown" {
+    provide { std.sys.Poll.Test, std.sys.Signals.Test } {
+        let ev = EventLoop.open()?
+        defer { let _ = try ev.close() }
+
+        let watcher = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+        defer { let _ = try std.sys.Signals.close(move watcher) }
+
+        ev.register(7, 700, std.sys.Interest.of(.Readable))?
+        ev.schedule_timer(1_000, 11)
+        ev.schedule_timer(2_500, 22)
+
+        assert ev.next_timeout_ns(400, .Some(5_000)) == .Some(600)
+        assert ev.next_timeout_ns(400, .Some(200)) == .Some(200)
+
+        // Inject socket readiness and advance manual clock to 1_000.
+        std.sys.test_poll_ready(mut ev.poller, 7, std.sys.ReadySet.of(.Readable))?
+        let turn1 = ev.poll_once_at(1_000, .Some(5_000))?
+        assert turn1.events.len() == 1
+        assert turn1.events[0].token.raw == 700
+        assert turn1.events[0].readable
+        assert turn1.expired_timers.len() == 1
+        assert turn1.expired_timers[0] == 11
+        assert !turn1.stopping
+
+        // Inject SIGTERM -> check_signal latches graceful shutdown and drops timeout to 0.
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        assert ev.check_signal(watcher)
+        assert ev.is_stopping()
+        assert ev.next_timeout_ns(1_100, .Some(60_000)) == .Some(0)
+
+        let turn2 = ev.poll_once_at(2_500, .Some(60_000))?
+        assert turn2.stopping
+        assert turn2.expired_timers.len() == 1
+        assert turn2.expired_timers[0] == 22
+    }
+}
+
+priv fn square_worker(move ep: WorkerEndpoint<u64, u64>) {
+    ep.run_loop { move x => x * x }
+}
+
+test "WorkerBus and EventLoop live Waker wake immediately across OS threads" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let ev = EventLoop.open()?
+        defer { let _ = try ev.close() }
+
+        let bus = WorkerBus.new<u64, u64>(32)
+        defer bus.close()
+
+        for wid in 0u64..2u64 {
+            let ep = bus.endpoint_with_waker(wid, ev.waker())
+            match std.sys.Thread.spawn(move ep, WorkerBus.thread_options("sq", wid), square_worker) {
+                .Ok(t) => bus.attach(move t),
+                .Err(std.sys.Thread.SpawnError { arg: returned, .. }) => {
+                    returned.release()
+                    assert false
+                },
+            }
+        }
+        assert bus.worker_count() == 2
+
+        let count: u64 = 24
+        for i in 1u64..=count {
+            bus.submit(i)?
+        }
+
+        let got: Vec<u64> = []
+        let saw_wake = false
+        let deadline = std.sys.Clock.now() + 2_000_000_000
+        while got.len() < count && std.sys.Clock.now() < deadline {
+            let turn = ev.poll_once(.Some(100_000_000))?
+            if turn.woken { saw_wake = true }
+            let _ = bus.drain_results(mut got)
+        }
+        assert got.len() == count
+        assert saw_wake
+
+        // Sum of squares 1^2 + ... + 24^2 = 24 * 25 * 49 / 6 = 4900.
+        let sum: u64 = 0
+        for v in got { sum += v }
+        assert sum == 4900
+    }
+}
+
+priv linear struct EpochReaderJob {
+    reclaimer: SharedEpochReclaimer
+    barrier_in: std.sync.Sink<u64>
+    release_rx: std.sync.Receiver<u64>
+}
+
+priv fn epoch_reader_worker(move job: EpochReaderJob) {
+    let EpochReaderJob { reclaimer, barrier_in, release_rx } = move job
+    let guard = reclaimer.enter()
+    let _ = barrier_in.send(guard.epoch)
+    let _ = try release_rx.recv()
+    guard.exit()
+    barrier_in.release()
+    release_rx.release()
+    reclaimer.release()
+}
+
+test "SharedEpochReclaimer protects retired files across concurrent OS reader threads" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let rec = SharedEpochReclaimer.new()
+        defer rec.release()
+
+        let entered = BoundedDispatch.new<u64>(4)
+        defer entered.release()
+        let go_exit = BoundedDispatch.new<u64>(4)
+        defer go_exit.release()
+
+        let spawned: Option<std.sys.Thread<()>> = go_exit.with_receiver { rx =>
+            let job = EpochReaderJob {
+                reclaimer: rec.share()
+                barrier_in: entered.sink()
+                release_rx: rx.share()
+            }
+            match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, epoch_reader_worker) {
+                .Ok(t) => .Some(move t),
+                .Err(std.sys.Thread.SpawnError { arg: returned, .. }) => {
+                    let EpochReaderJob { reclaimer: rr, barrier_in: bb, release_rx: xx } = move returned
+                    bb.release()
+                    xx.release()
+                    rr.release()
+                    .None
+                },
+            }
+        }
+        let .Some(t1) = move spawned else {
+            assert false
+            return
+        }
+
+        // Wait until worker thread is pinned at epoch 1.
+        let ep1 = (try entered.recv()).ok() ?? 0
+        let active_during = rec.active_readers()
+
+        // Retire a file while worker thread holds epoch 1 -> must NOT be reclaimed yet.
+        rec.retire("live_base_shard_0042.bin")
+        let premature = rec.reclaim_ready()
+        let pending_during = rec.pending_count()
+
+        // Allow worker thread to exit epoch 1 and always join linear thread handle.
+        let sent_ok = (try go_exit.send(1)).is_ok()
+        t1.join()
+
+        assert ep1 == 1
+        assert active_during == 1
+        assert premature.is_empty()
+        assert pending_during == 1
+        assert sent_ok
+        assert rec.active_readers() == 0
+
+        // Now retired file is safely reclaimable.
+        let ready = rec.reclaim_ready()
+        assert ready.len() == 1
+        assert ready[0] == "live_base_shard_0042.bin"
+    }
+}
+
+test "BoundedDispatch enforces capacity, timeout, and closed errors" {
+    let ch = BoundedDispatch.new<u64>(2)
+    defer ch.release()
+    assert ch.cap() == 2
+
+    ch.try_send(100)?
+    ch.try_send(200)?
+    let full = try {
+        ch.try_send(300)?
+        false
+    } catch {
+        LoopError.QueueFull => true,
+        LoopError.QueueClosed => false,
+        LoopError.Timeout => false,
+        LoopError.NotYet { .. } => false,
+        LoopError.LimitExceeded { .. } => false,
+    }
+    assert full
+    assert ch.try_send_or_return(300) == .Some(300)
+
+    assert ch.try_recv() == .Some(100)
+    assert ch.recv()? == 200
+    assert ch.try_recv() is .None
+
+    let timed_out = try {
+        let _ = ch.recv_timeout(1_000_000)?
+        false
+    } catch {
+        LoopError.Timeout => true,
+        LoopError.QueueClosed => false,
+        LoopError.QueueFull => false,
+        LoopError.NotYet { .. } => false,
+        LoopError.LimitExceeded { .. } => false,
+    }
+    assert timed_out
+
+    ch.close()
+    assert ch.is_closed()
+    let closed_send = try {
+        ch.try_send(400)?
+        false
+    } catch {
+        LoopError.QueueClosed => true,
+        LoopError.QueueFull => false,
+        LoopError.Timeout => false,
+        LoopError.NotYet { .. } => false,
+        LoopError.LimitExceeded { .. } => false,
+    }
+    assert closed_send
+}
+
+test "std.tasks bounded dispatch helpers execute deterministically and concurrently" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let out = run_bounded(16, 4) { i => i * 3 + 1 }?
+        assert out.len() == 16
+        for i in 0u64..16u64 {
+            assert out[i] == i * 3 + 1
+        }
+
+        let empty_out = run_bounded(0, 4) { i => i }?
+        assert empty_out.is_empty()
+
+        let bad_width = try {
+            let _ = run_bounded(4, 0) { i => i }?
+            false
+        } catch {
+            LoopError.LimitExceeded { .. } => true,
+            LoopError.QueueFull => false,
+            LoopError.QueueClosed => false,
+            LoopError.Timeout => false,
+            LoopError.NotYet { .. } => false,
+        }
+        assert bad_width
+
+        let all_ok: Result<Vec<u64>, str> = run_bounded_all(8, 3) { i => .Ok(i + 10) }?
+        match all_ok {
+            .Ok(xs) => {
+                assert xs.len() == 8
+                assert xs[7] == 17
+            },
+            .Err(_) => assert false,
+        }
+
+        let all_err: Result<Vec<u64>, u64> = run_bounded_all(6, 2) { i =>
+            if i == 3 { .Err(404u64) } else { .Ok(i) }
+        }?
+        match all_err {
+            .Ok(_) => assert false,
+            .Err(code) => assert code == 404,
+        }
+
+        let counter = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move counter)
+        run_bounded_unordered(12, 3) { i =>
+            let _ = counter.with { a => a.fetch_add(i + 1, std.sync.Ordering.Relaxed) }
+        }?
+        let sum = counter.with { a => a.load(std.sync.Ordering.Acquire) }
+        assert sum == 78
+    }
+
+    provide { std.tasks.PoolTasks } {
+        let shared_rl = SharedRateLimiter.new(1000, 20, 64)
+        defer shared_rl.release()
+        let shared_gate = SharedConcurrencyGate.new(2, 4)
+        defer shared_gate.release()
+
+        let results = run_bounded(32, 4) { i => i * i }?
+        assert results.len() == 32
+        assert results[31] == 961
+
+        let caller = ipv4_bucket([192, 0, 2, 10])
+        let p1 = shared_gate.try_acquire(caller)
+        let p2 = shared_gate.try_acquire(caller)
+        let p3 = shared_gate.try_acquire(caller)
+        assert p1 is .Some(_)
+        assert p2 is .Some(_)
+        assert p3 is .None
+        assert shared_gate.active_for(caller) == 2
+        if move p1 is .Some(g) { g.release() }
+        if move p2 is .Some(g) { g.release() }
+        if move p3 is .Some(g) { g.release() }
+        assert shared_gate.active_global() == 0
+
+        assert shared_rl.allow(caller, 0, 20)
+        assert !shared_rl.allow(caller, 0, 1)
+    }
+}

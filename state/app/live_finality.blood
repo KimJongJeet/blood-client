@@ -1,0 +1,953 @@
+/// Dedicated `"finality-poller"` background OS thread and frozen-epoch `BBLS` v1 node pusher.
+///
+/// Self-contained module designed for zero-conflict Lead integration into `app/threads.blood`:
+/// - Polls read-only `GET <NODE_URL>/finality` (with 404-only fallback to `GET <NODE_URL>/live`
+///   reading `finality.slot`), never sending `x-send-key` on read-only endpoints.
+/// - Pushes canonical `BBLS` v1 epoch validator sets to `POST <NODE_URL>/internal/votor-epoch`
+///   with optional `x-send-key` (NEVER logging `SEND_KEY`), enforcing Blood Node frame limits.
+/// - Maintains a lock-free shared `votor_finalized_slot: std.sync.Shared<std.sync.Atomic<u64>>`
+///   via monotonic `fetch_max` CAS updates.
+/// - Emits coalesced `FinalityNotify` onto a `evloop.WakingSink<FinalityNotify>` whenever finality
+///   advances, retrying on full channels so advances are never silently dropped.
+/// - Cleanly integrates with `evloop.StopFlag` so shutdown completes promptly (`<= 1 s` even
+///   against hanging/blackhole TCP peers).
+namespace state_app
+
+pub const FINALITY_POLL_INTERVAL_MS: u64 = 100
+pub const FINALITY_RETRY_INTERVAL_MS: u64 = 1_000
+pub const FINALITY_HTTP_TIMEOUT_MS: u64 = 1_500
+pub const FINALITY_CONNECT_TIMEOUT_MS: u64 = 400
+pub const FINALITY_MAX_RESPONSE_BYTES: u64 = 1_048_576
+
+/// Blood Node limits enforced prior to `POST /internal/votor-epoch`.
+pub const VOTOR_EPOCH_MAX_VALIDATORS: u64 = 8_192
+pub const VOTOR_EPOCH_MAX_FRAME_BYTES: u64 = 1_048_576
+
+/// Production cadence defaults for the background epoch BLS scanner loop.
+pub const BLS_SCAN_DEFAULT_INTERVAL_MS: u64 = 1_000
+pub const BLS_SCAN_RETRY_BACKOFF_MS: u64 = 5_000
+pub const BLS_SCAN_REPUSH_INTERVAL_MS: u64 = 15_000
+
+priv const FINALITY_POLL_SLICE_NS: u64 = 15_000_000 // 15 ms -> responsive stop_flag wakeups
+priv const FINALITY_IO_WAIT_SLICE_NS: u64 = 5_000_000 // 5 ms
+
+// ============================================================================
+// 1. Shared Atomic Finality Watermark & Cross-Thread Notification
+// ============================================================================
+
+/// Cross-thread finality advancement event emitted by `"finality-poller"` onto a waking sink.
+pub struct FinalityNotify {
+    pub slot: u64
+    pub info: rpc_chain.FinalityInfo
+}
+
+/// Lock-free shared monotonic `votor_finalized_slot` backed by `std.sync.Shared<std.sync.Atomic<u64>>`.
+pub linear struct VotorFinality {
+    pub slot: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// Creates a new `VotorFinality` watermark initialized to `initial`.
+pub fn VotorFinality.new(initial: u64) -> VotorFinality {
+    VotorFinality {
+        slot: std.sync.Shared.new_atomic(initial),
+    }
+}
+
+/// Clones the shared handle by bumping its atomic refcount.
+pub fn VotorFinality.share(f: VotorFinality) -> VotorFinality {
+    VotorFinality { slot: f.slot.share() }
+}
+
+/// Loads the current Votor-finalized slot with `Acquire` ordering.
+pub fn VotorFinality.load(f: VotorFinality) -> u64 {
+    f.slot.with { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+/// Monotonically advances the watermark via `fetch_max` CAS semantics.
+/// Returns `true` iff the stored slot strictly increased (`prev < candidate`).
+pub fn VotorFinality.advance(f: VotorFinality, candidate: u64) -> bool {
+    if candidate == 0u64 {
+        return false
+    }
+    f.slot.with { a =>
+        let cur = a.load(std.sync.Ordering.Acquire)
+        while candidate > cur {
+            let (actual, ok) = a.compare_exchange(
+                cur,
+                candidate,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Acquire,
+            )
+            if ok {
+                return true
+            }
+            cur = actual
+        }
+        false
+    }
+}
+
+/// Resolves the authoritative finalized slot for `head_slot` against this atomic watermark
+/// (`e285a77`: `max(min(votor_finalized, head_slot), head_slot.saturating_sub(32))`).
+pub fn VotorFinality.resolve(f: VotorFinality, head_slot: u64) -> u64 {
+    rpc_chain.resolve_finalized_slot_votor(head_slot, f.load())
+}
+
+/// Releases this shared atomic handle.
+pub fn VotorFinality.release(move f: VotorFinality) {
+    let VotorFinality { slot } = move f
+    std.sync.Shared.release_atomic(move slot)
+}
+
+/// Applies one `FinalityNotify` onto `SubscriptionHub` via `FinalityRootTracker`, notifying
+/// `rootSubscribe` and flushing deferred `Commitment.Finalized` subscriptions in ascending order.
+pub fn apply_finality_notify(
+    mut tracker: streams.FinalityRootTracker,
+    mut hub: streams.SubscriptionHub,
+    note: FinalityNotify,
+) {
+    hub.publish_final_with_tracker(mut tracker, note.slot)
+}
+
+// ============================================================================
+// 2. Interruptible Bounded-Timeout Node HTTP Helpers (NEVER logs `SEND_KEY`)
+// ============================================================================
+
+priv fn is_eintr_io_err(e: std.sys.IoError) -> bool {
+    if e.is_interrupted() {
+        return true
+    }
+    e.kind is .Other { code } && code == std.os.EINTR
+}
+
+priv fn finality_resolve_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    if host == "localhost" {
+        return .Some(std.sys.SocketAddr.localhost(port))
+    }
+    match try std.sys.SocketAddr.parse_ip(host, port) {
+        .Ok(addr) => .Some(addr),
+        .Err(_) => .None,
+    }
+}
+
+/// Validates and parses an internal Blood Node HTTP URL.
+/// Rejects `https://`, queries (`?`), fragments (`#`), userinfo (`@`), and control characters.
+pub fn parse_finality_node_url(node_url: str) -> Option<send.ParsedHttpUrl> {
+    let raw_all: [u8] = node_url
+    if raw_all.is_empty() {
+        return .None
+    }
+    for i in 0u64..raw_all.len() {
+        let b = raw_all[i]
+        if b < 0x20u8 || b == 0x7fu8 || b == '?' || b == '#' || b == '@' {
+            return .None
+        }
+    }
+    let trimmed = node_url.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let .Ok(parsed) = try send.parse_http_url(trimmed) else { return .None }
+    if parsed.is_https || parsed.host.is_empty() || parsed.port == 0u16 {
+        return .None
+    }
+    .Some(move parsed)
+}
+
+/// Formats an RFC 9110 `Host` header value, bracketing IPv6 literals (`[::1]:port`).
+pub fn format_finality_host_header(host: str, port: u16) -> str {
+    let hb: [u8] = host
+    let is_ipv6 = std.bytes.find_byte(hb, 0u64, hb.len(), ':') < hb.len()
+    if is_ipv6 {
+        if port == 80u16 { "[${host}]" } else { "[${host}]:${port}" }
+    } else {
+        if port == 80u16 { host.clone() } else { "${host}:${port}" }
+    }
+}
+
+priv fn finality_sleep_ms_interruptible(ms: u64, stop_flag: evloop.StopFlag) {
+    let remaining_ns = ms.saturating_mul(1_000_000u64)
+    let wf = std.sync.WaitFlag.new()
+    defer wf.close()
+    while remaining_ns > 0u64 {
+        if stop_flag.is_stopped() {
+            return
+        }
+        let step = std.num.min(remaining_ns, FINALITY_POLL_SLICE_NS)
+        let _ = wf.wait_timeout(step)
+        remaining_ns = remaining_ns.saturating_sub(step)
+    }
+}
+
+priv fn finality_join_path(base_path: str, path: str) -> str {
+    if base_path.is_empty() {
+        if path.is_empty() { "/" } else { path.clone() }
+    } else {
+        "${base_path}$path"
+    }
+}
+
+/// Non-blocking TCP connect bounded by `min(deadline_ns, now + FINALITY_CONNECT_TIMEOUT_MS)`
+/// that retries `EINTR` and aborts promptly when `stop_flag` triggers.
+priv fn connect_interruptible_deadline(
+    addr: std.sys.SocketAddr,
+    deadline_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stop_flag.is_stopped() {
+        return .None
+    }
+    let now0 = std.sys.Clock.now()
+    if now0 >= deadline_ns {
+        return .None
+    }
+    let conn_cap_ns = now0.saturating_add(FINALITY_CONNECT_TIMEOUT_MS.saturating_mul(1_000_000u64))
+    let conn_deadline_ns = std.num.min(deadline_ns, conn_cap_ns)
+
+    loop {
+        if stop_flag.is_stopped() || std.sys.Clock.now() >= conn_deadline_ns {
+            return .None
+        }
+        match try std.sys.Net.connect_start(addr) {
+            .Ok(.Connected { fd }) => {
+                if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                }
+                return .Some(move fd)
+            },
+            .Ok(.InProgress { fd }) => {
+                let .Ok(poller) = (try std.sys.Poll.open()) else {
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                }
+                if (try std.sys.Poll.register_fd(
+                    mut poller,
+                    std.os.Fd.borrow(fd),
+                    std.sys.Token { raw: 1u64 },
+                    std.sys.Interest.of(.Writable),
+                )).is_err() {
+                    let _ = try std.sys.Poll.close(mut poller)
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                }
+                let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+                loop {
+                    if stop_flag.is_stopped() {
+                        let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+                        let _ = try std.sys.Poll.close(mut poller)
+                        std.sys.Net.close_quiet(move fd)
+                        return .None
+                    }
+                    let now = std.sys.Clock.now()
+                    if now >= conn_deadline_ns {
+                        let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+                        let _ = try std.sys.Poll.close(mut poller)
+                        std.sys.Net.close_quiet(move fd)
+                        return .None
+                    }
+                    let wait_ns = std.num.min(conn_deadline_ns - now, FINALITY_POLL_SLICE_NS)
+                    ready.clear()
+                    let n = match try std.sys.Poll.wait(mut poller, mut ready, .Some(wait_ns)) {
+                        .Ok(k) => k,
+                        .Err(e) => {
+                            if is_eintr_io_err(e) {
+                                continue
+                            }
+                            let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+                            let _ = try std.sys.Poll.close(mut poller)
+                            std.sys.Net.close_quiet(move fd)
+                            return .None
+                        },
+                    }
+                    if n > 0u64 {
+                        let _ = try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))
+                        let _ = try std.sys.Poll.close(mut poller)
+                        if (try std.sys.Net.connect_finish(fd)).is_err() {
+                            std.sys.Net.close_quiet(move fd)
+                            return .None
+                        }
+                        if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+                            std.sys.Net.close_quiet(move fd)
+                            return .None
+                        }
+                        return .Some(move fd)
+                    }
+                }
+            },
+            .Err(e) => {
+                if is_eintr_io_err(e) {
+                    continue
+                }
+                return .None
+            },
+        }
+    }
+}
+
+/// Interruptible HTTP/1.1 request to `node_url + path` bounded by an absolute monotonic `deadline_ns`.
+/// Sends `x-send-key` ONLY when `send_key` is non-empty and NEVER logs `send_key`.
+priv fn node_http_request_deadline(
+    node_url: str,
+    method: str,
+    path: str,
+    body: [u8],
+    content_type: Option<str>,
+    send_key: str,
+    stop_flag: evloop.StopFlag,
+    deadline_ns: u64,
+) -> Option<http.HttpResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stop_flag.is_stopped() || std.sys.Clock.now() >= deadline_ns {
+        return .None
+    }
+    let .Some(parsed) = parse_finality_node_url(node_url) else { return .None }
+    let .Some(addr) = finality_resolve_addr(parsed.host, parsed.port) else { return .None }
+
+    let .Some(fd) = connect_interruptible_deadline(addr, deadline_ns, stop_flag) else {
+        return .None
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let headers: Vec<(str, str)> = []
+    if content_type is .Some(ct) {
+        headers.push(("content-type", ct.clone()))
+    }
+    if !send_key.is_empty() {
+        headers.push(("x-send-key", send_key.clone()))
+    }
+    let full_path = finality_join_path(parsed.base_path, path)
+    let host_hdr = format_finality_host_header(parsed.host, parsed.port)
+    let wire = http.encode_http_request_host(method, host_hdr, full_path, headers, body, false)
+    let tx_buf = std.bytes.Bytes.from_vec(move wire)
+    let sent: u64 = 0u64
+    let wf = std.sync.WaitFlag.new()
+    defer wf.close()
+
+    while sent < tx_buf.len() {
+        if stop_flag.is_stopped() {
+            return .None
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return .None
+        }
+        match try std.sys.Net.send_from(fd, tx_buf, sent) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .None
+                }
+                sent += n
+            },
+            .Err(e) => {
+                if is_eintr_io_err(e) {
+                    continue
+                }
+                if e.kind is .WouldBlock {
+                    let wait_ns = std.num.min(deadline_ns - now, FINALITY_IO_WAIT_SLICE_NS)
+                    let _ = wf.wait_timeout(wait_ns)
+                    continue
+                }
+                return .None
+            },
+        }
+    }
+
+    let max_inbox_bytes = FINALITY_MAX_RESPONSE_BYTES.saturating_add(http.MAX_HEADER_BYTES)
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let headers_complete = false
+    let header_scan_pos: u64 = 0u64
+
+    loop {
+        if !headers_complete && !inbox.is_empty() {
+            let scan_from = header_scan_pos.saturating_sub(3u64)
+            let scan_end = std.num.min(inbox.len(), http.MAX_HEADER_BYTES)
+            let found = std.bytes.find(inbox.view_of(), scan_from, scan_end, b"\r\n\r\n")
+            if found < scan_end {
+                headers_complete = true
+            } else {
+                if inbox.len() >= http.MAX_HEADER_BYTES {
+                    return .None
+                }
+                header_scan_pos = scan_end
+            }
+        }
+        if headers_complete {
+            match try http.parse_http_response(inbox.view_of(), FINALITY_MAX_RESPONSE_BYTES) {
+                .Ok(.Some((resp, _))) => return .Some(move resp),
+                .Ok(.None) => {},
+                .Err(_) => return .None,
+            }
+        }
+        if inbox.len() >= max_inbox_bytes {
+            return .None
+        }
+        if stop_flag.is_stopped() {
+            return .None
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return .None
+        }
+        let want = std.num.min(16_384u64, max_inbox_bytes - inbox.len())
+        match try std.sys.Net.recv_upto(fd, mut inbox, want) {
+            .Ok(got) => {
+                if got == 0u64 {
+                    if inbox.is_empty() {
+                        return .None
+                    }
+                    return match try http.parse_http_response_eof(inbox.view_of(), FINALITY_MAX_RESPONSE_BYTES) {
+                        .Ok(resp) => .Some(move resp),
+                        .Err(_) => .None,
+                    }
+                }
+            },
+            .Err(e) => {
+                if is_eintr_io_err(e) {
+                    continue
+                }
+                if e.kind is .WouldBlock {
+                    let wait_ns = std.num.min(deadline_ns - now, FINALITY_IO_WAIT_SLICE_NS)
+                    let _ = wf.wait_timeout(wait_ns)
+                    continue
+                }
+                return .None
+            },
+        }
+    }
+}
+
+/// Polls read-only `GET <NODE_URL>/finality` once, falling back to `GET <NODE_URL>/live`
+/// (reading nested `finality.slot`) strictly when `/finality` returns HTTP 404.
+/// Both requests share a single total `timeout_ms` deadline, and read-only GETs never transmit
+/// `x-send-key` (reserved strictly for `POST /internal/votor-epoch`).
+/// Returns `.Some(FinalityInfo)` iff a proven finalized `slot > 0` was returned.
+pub fn poll_node_finality_info_once(
+    node_url: str,
+    _send_key: str,
+    stop_flag: evloop.StopFlag,
+    timeout_ms: u64,
+) -> Option<rpc_chain.FinalityInfo> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let eff_timeout_ms = if timeout_ms > 0u64 { timeout_ms } else { FINALITY_HTTP_TIMEOUT_MS }
+    let deadline_ns = std.sys.Clock.now().saturating_add(eff_timeout_ms.saturating_mul(1_000_000u64))
+
+    let resp_opt = node_http_request_deadline(
+        node_url,
+        "GET",
+        "/finality",
+        [],
+        .None,
+        "",
+        stop_flag,
+        deadline_ns,
+    )
+    let .Some(resp) = move resp_opt else {
+        return .None
+    }
+    if resp.status == 200u16 {
+        let .Ok(val) = try codec.json_parse(resp.body.view_of()) else { return .None }
+        return rpc_chain.parse_finality_page_info(val)
+    }
+    if resp.status != 404u16 {
+        return .None
+    }
+
+    // Fallback strictly on 404 for older nodes serving finality only on `/live`.
+    let .Some(live_resp) = node_http_request_deadline(
+        node_url,
+        "GET",
+        "/live",
+        [],
+        .None,
+        "",
+        stop_flag,
+        deadline_ns,
+    ) else {
+        return .None
+    }
+    if live_resp.status != 200u16 {
+        return .None
+    }
+    let .Ok(live_val) = try codec.json_parse(live_resp.body.view_of()) else { return .None }
+    rpc_chain.parse_live_final_info(live_val)
+}
+
+/// Convenience wrapper returning only the proven finalized `slot > 0` from one poll attempt.
+pub fn poll_node_finality_once(
+    node_url: str,
+    send_key: str,
+    stop_flag: evloop.StopFlag,
+    timeout_ms: u64,
+) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match poll_node_finality_info_once(node_url, send_key, stop_flag, timeout_ms) {
+        .Some(info) => .Some(info.slot),
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// 3. Dedicated `"finality-poller"` Background OS Thread
+// ============================================================================
+
+/// Configuration for the `"finality-poller"` thread.
+pub struct FinalityPollConfig {
+    pub node_url: str
+    pub send_key: str
+    pub poll_interval_ms: u64
+    pub retry_interval_ms: u64
+    pub timeout_ms: u64
+}
+
+pub fn FinalityPollConfig.default_for(node_url: str, send_key: str) -> FinalityPollConfig {
+    FinalityPollConfig {
+        node_url: node_url.clone(),
+        send_key: send_key.clone(),
+        poll_interval_ms: FINALITY_POLL_INTERVAL_MS,
+        retry_interval_ms: FINALITY_RETRY_INTERVAL_MS,
+        timeout_ms: FINALITY_HTTP_TIMEOUT_MS,
+    }
+}
+
+priv linear struct FinalityPollerArg {
+    cfg: FinalityPollConfig
+    votor_finalized: VotorFinality
+    stop_flag: evloop.StopFlag
+    notify_tx: Option<evloop.WakingSink<FinalityNotify>>
+}
+
+priv fn release_finality_poller_arg(move arg: FinalityPollerArg) {
+    let FinalityPollerArg { cfg: _, votor_finalized, stop_flag, notify_tx } = move arg
+    votor_finalized.release()
+    stop_flag.release()
+    match move notify_tx {
+        .Some(tx) => tx.release(),
+        .None => {},
+    }
+}
+
+priv fn finality_poller_entry(move arg: FinalityPollerArg) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let FinalityPollerArg { cfg, votor_finalized, stop_flag, notify_tx } = move arg
+    defer votor_finalized.release()
+    defer stop_flag.release()
+    defer {
+        match move notify_tx {
+            .Some(tx) => tx.release(),
+            .None => {},
+        }
+    }
+
+    let advances: u64 = 0u64
+    let pending_notify: Option<FinalityNotify> = .None
+    let poll_ms = if cfg.poll_interval_ms > 0u64 { cfg.poll_interval_ms } else { FINALITY_POLL_INTERVAL_MS }
+    let retry_ms = if cfg.retry_interval_ms > 0u64 { cfg.retry_interval_ms } else { FINALITY_RETRY_INTERVAL_MS }
+    let timeout_ms = if cfg.timeout_ms > 0u64 { cfg.timeout_ms } else { FINALITY_HTTP_TIMEOUT_MS }
+
+    loop {
+        if stop_flag.is_stopped() {
+            break
+        }
+        // Retry any previously coalesced notification before polling so full channels never drop slots.
+        if pending_notify is .Some(note) {
+            if notify_tx is .Some(tx) {
+                match tx.try_send(FinalityNotify { slot: note.slot, info: note.info.duplicate() }) {
+                    .Ok(_) => { pending_notify = .None },
+                    .Err(.Full { .. }) => {},
+                    .Err(_) => { pending_notify = .None },
+                }
+            } else {
+                pending_notify = .None
+            }
+        }
+        match poll_node_finality_info_once(cfg.node_url, cfg.send_key, stop_flag, timeout_ms) {
+            .Some(info) => {
+                let slot = info.slot
+                if votor_finalized.advance(slot) {
+                    advances += 1u64
+                    if notify_tx is .Some(tx) {
+                        match tx.try_send(FinalityNotify { slot, info: move info }) {
+                            .Ok(_) => { pending_notify = .None },
+                            .Err(.Full { item }) => { pending_notify = .Some(move item) },
+                            .Err(_) => { pending_notify = .None },
+                        }
+                    }
+                }
+                finality_sleep_ms_interruptible(poll_ms, stop_flag)
+            },
+            .None => {
+                let wait_ms = if pending_notify.is_some() { std.num.min(poll_ms, retry_ms) } else { retry_ms }
+                finality_sleep_ms_interruptible(wait_ms, stop_flag)
+            },
+        }
+    }
+    advances
+}
+
+/// Spawns the dedicated `"finality-poller"` background OS thread, returning `.Some(thread)`
+/// when `cfg.node_url` is non-empty. Ready to drop into `app/threads.blood`'s `worker_threads`.
+pub fn spawn_live_finality_poller(
+    cfg: FinalityPollConfig,
+    votor_finalized: VotorFinality,
+    stop_flag: evloop.StopFlag,
+    move notify_tx: Option<evloop.WakingSink<FinalityNotify>>,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if cfg.node_url.is_empty() {
+        match move notify_tx {
+            .Some(tx) => tx.release(),
+            .None => {},
+        }
+        return .None
+    }
+    let arg = FinalityPollerArg {
+        cfg: FinalityPollConfig {
+            node_url: cfg.node_url.clone(),
+            send_key: cfg.send_key.clone(),
+            poll_interval_ms: cfg.poll_interval_ms,
+            retry_interval_ms: cfg.retry_interval_ms,
+            timeout_ms: cfg.timeout_ms,
+        },
+        votor_finalized: votor_finalized.share(),
+        stop_flag: stop_flag.share(),
+        notify_tx: move notify_tx,
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("finality-poller"), stack_bytes: .None },
+        finality_poller_entry,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            release_finality_poller_arg(move ret)
+            .None
+        },
+    }
+}
+
+/// Managed standalone `LiveFinalityPoller` pairing `VotorFinality`, `evloop.StopFlag`, and thread.
+pub linear struct LiveFinalityPoller {
+    pub votor_finalized: VotorFinality
+    pub stop_flag: evloop.StopFlag
+    priv thread: Option<std.sys.Thread<u64>>
+}
+
+/// Starts a standalone `LiveFinalityPoller` targeting `cfg.node_url`.
+pub fn LiveFinalityPoller.start(
+    cfg: FinalityPollConfig,
+    initial_slot: u64,
+    move notify_tx: Option<evloop.WakingSink<FinalityNotify>>,
+) -> LiveFinalityPoller needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let votor = VotorFinality.new(initial_slot)
+    let stop = evloop.StopFlag.new()
+    let t = spawn_live_finality_poller(cfg, votor, stop, move notify_tx)
+    LiveFinalityPoller {
+        votor_finalized: move votor,
+        stop_flag: move stop,
+        thread: move t,
+    }
+}
+
+/// Returns the current Votor-finalized slot watermark.
+pub fn LiveFinalityPoller.current_slot(p: LiveFinalityPoller) -> u64 {
+    p.votor_finalized.load()
+}
+
+/// Resolves the authoritative finalized slot for `head_slot`.
+pub fn LiveFinalityPoller.resolve(p: LiveFinalityPoller, head_slot: u64) -> u64 {
+    p.votor_finalized.resolve(head_slot)
+}
+
+/// Signals stop, joins `"finality-poller"`, releases handles, and returns the final watermark.
+pub fn LiveFinalityPoller.stop_and_join(move p: LiveFinalityPoller) -> u64 {
+    let LiveFinalityPoller { votor_finalized, stop_flag, thread } = move p
+    stop_flag.trigger()
+    match move thread {
+        .Some(t) => { let _ = t.join() },
+        .None => {},
+    }
+    let last = votor_finalized.load()
+    votor_finalized.release()
+    stop_flag.release()
+    last
+}
+
+// ============================================================================
+// 4. Frozen Epoch `BBLS` v1 Node Push & Background Scanner
+// ============================================================================
+
+/// Pushes a canonical `BBLS` v1 epoch BLS validator set to `POST <NODE_URL>/internal/votor-epoch`.
+/// Enforces Blood Node limits (`<= 8,192` validators, `<= 1 MiB` frame), sends `x-send-key` when
+/// `send_key` is non-empty, and NEVER logs `send_key`.
+pub fn push_votor_epoch_bbls(
+    node_url: str,
+    send_key: str,
+    set: leaders.EpochBlsSet,
+    stop_flag: evloop.StopFlag,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if set.validators.is_empty() || set.validators.len() > VOTOR_EPOCH_MAX_VALIDATORS {
+        return false
+    }
+    let frame = set.encode_bbls_v1()
+    if frame.len() > VOTOR_EPOCH_MAX_FRAME_BYTES {
+        return false
+    }
+    let eff_timeout_ms = if timeout_ms > 0u64 { timeout_ms } else { FINALITY_HTTP_TIMEOUT_MS }
+    let deadline_ns = std.sys.Clock.now().saturating_add(eff_timeout_ms.saturating_mul(1_000_000u64))
+    let .Some(resp) = node_http_request_deadline(
+        node_url,
+        "POST",
+        "/internal/votor-epoch",
+        frame.view_of(),
+        .Some("application/octet-stream"),
+        send_key,
+        stop_flag,
+        deadline_ns,
+    ) else {
+        return false
+    }
+    resp.status >= 200u16 && resp.status < 300u16
+}
+
+/// Scans `bls_store` (always honoring chain-frozen manifest sets above today's live vote accounts)
+/// And pushes the `BBLS` v1 frame to `POST <NODE_URL>/internal/votor-epoch`, returning
+/// `(scanned_set_opt, push_succeeded)` so callers observe push status cleanly.
+pub fn scan_and_push_vote_accounts_bls_checked(
+    mut bls_store: leaders.EpochBlsStore,
+    live_votes: [(codec.Key, codec.StoredAccount)],
+    epoch: u64,
+    node_url: str,
+    send_key: str,
+    stop_flag: evloop.StopFlag,
+) -> (Option<leaders.EpochBlsSet>, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let set = bls_store.scan_vote_accounts_for_bls(epoch, live_votes, codec.VOTE_PROGRAM_ID)
+    if set.validators.is_empty() {
+        return (.None, false)
+    }
+    let ok = push_votor_epoch_bbls(node_url, send_key, set, stop_flag, FINALITY_HTTP_TIMEOUT_MS)
+    (.Some(move set), ok)
+}
+
+/// Scans `bls_store` and pushes the `BBLS` v1 frame to `POST <NODE_URL>/internal/votor-epoch`,
+/// returning `.Some(set)` only when the push succeeded (use `scan_and_push_vote_accounts_bls_checked`
+/// to inspect the scanned set independently of push success).
+pub fn scan_and_push_vote_accounts_bls(
+    mut bls_store: leaders.EpochBlsStore,
+    live_votes: [(codec.Key, codec.StoredAccount)],
+    epoch: u64,
+    node_url: str,
+    send_key: str,
+    stop_flag: evloop.StopFlag,
+) -> Option<leaders.EpochBlsSet> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (set_opt, ok) = scan_and_push_vote_accounts_bls_checked(
+        mut bls_store,
+        live_votes,
+        epoch,
+        node_url,
+        send_key,
+        stop_flag,
+    )
+    if ok { move set_opt } else { .None }
+}
+
+/// Shared state driven by the background epoch BLS scanner loop (`78556a7`: `run_bls_scanner_loop`).
+pub struct BlsScannerState {
+    pub epoch: u64
+    pub bls_store: leaders.EpochBlsStore
+    pub active_bls: Option<leaders.EpochBlsSet>
+    pub live_votes: Vec<(codec.Key, codec.StoredAccount)>
+}
+
+priv linear struct BlsScannerArg {
+    state: std.sync.Shared<std.sync.Mutex<BlsScannerState>>
+    node_url: str
+    send_key: str
+    interval_ms: u64
+    repush_interval_ms: u64
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_bls_scanner_arg(move arg: BlsScannerArg) {
+    let BlsScannerArg { state, node_url: _, send_key: _, interval_ms: _, repush_interval_ms: _, stop_flag } = move arg
+    std.sync.Shared.release_mutex(move state)
+    stop_flag.release()
+}
+
+priv fn bls_scanner_entry(move arg: BlsScannerArg) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let BlsScannerArg { state, node_url, send_key, interval_ms, repush_interval_ms, stop_flag } = move arg
+    defer std.sync.Shared.release_mutex(move state)
+    defer stop_flag.release()
+
+    let pushes: u64 = 0u64
+    let last_pushed_epoch: Option<u64> = .None
+    let last_pushed_root: Option<[u8; 32]> = .None
+    let last_push_ns: u64 = 0u64
+
+    let poll_ms: u64 = if interval_ms > 0u64 { interval_ms } else { BLS_SCAN_DEFAULT_INTERVAL_MS }
+    let retry_ms: u64 = if interval_ms > 0u64 {
+        std.num.min(BLS_SCAN_RETRY_BACKOFF_MS, std.num.max(interval_ms, interval_ms.saturating_mul(2u64)))
+    } else {
+        BLS_SCAN_RETRY_BACKOFF_MS
+    }
+    let repush_ms: u64 = if repush_interval_ms > 0u64 {
+        repush_interval_ms
+    } else if interval_ms > 0u64 {
+        std.num.min(BLS_SCAN_REPUSH_INTERVAL_MS, std.num.max(interval_ms.saturating_mul(5u64), 100u64))
+    } else {
+        BLS_SCAN_REPUSH_INTERVAL_MS
+    }
+    let repush_ns: u64 = repush_ms.saturating_mul(1_000_000u64)
+
+    loop {
+        if stop_flag.is_stopped() {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+
+        // Compare 32-byte roots directly under lock without cloning validator Vecs.
+        let (cur_epoch, need_scan, need_push) = state.with_mutex { st =>
+            let ep = st.epoch
+            let frozen_root = st.bls_store.get_frozen_epoch_bls_root(ep)
+            let active_root: Option<[u8; 32]> = match st.active_bls {
+                .Some(a) => {
+                    if a.epoch == ep && !a.validators.is_empty() {
+                        .Some(a.epoch_validator_set_root)
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+            let scan_needed = active_root.is_none()
+                || (frozen_root is .Some(fr) && active_root != .Some(fr))
+            let repush_due = active_root.is_some()
+                && (last_pushed_epoch != .Some(ep)
+                    || last_pushed_root != active_root
+                    || now_ns.saturating_sub(last_push_ns) >= repush_ns)
+            (ep, scan_needed, scan_needed || repush_due)
+        }
+
+        if need_scan {
+            // Scan AND install `st.active_bls` atomically under lock (guarded by `st.epoch == cur_epoch`
+            // and no newer frozen root) so `/v1/proof/epoch` serves frozen keys immediately even while
+            // the Blood Node is unreachable, with zero stale-epoch overwrite race.
+            let set_opt: Option<leaders.EpochBlsSet> = state.with_mutex { mut st =>
+                if st.epoch != cur_epoch {
+                    return .None
+                }
+                let s = st.bls_store.scan_vote_accounts_for_bls(
+                    cur_epoch,
+                    st.live_votes.view_of(),
+                    codec.VOTE_PROGRAM_ID,
+                )
+                if s.validators.is_empty() {
+                    return .None
+                }
+                let latest_frozen = st.bls_store.get_frozen_epoch_bls_root(cur_epoch)
+                let superseded = match latest_frozen {
+                    .Some(fr) => fr != s.epoch_validator_set_root,
+                    .None => false,
+                }
+                if !superseded {
+                    st.active_bls = .Some(s.duplicate())
+                }
+                .Some(move s)
+            }
+            if set_opt is .Some(bls_set) {
+                let root = bls_set.epoch_validator_set_root
+                if push_votor_epoch_bbls(node_url, send_key, bls_set, stop_flag, FINALITY_HTTP_TIMEOUT_MS) {
+                    last_pushed_epoch = .Some(cur_epoch)
+                    last_pushed_root = .Some(root)
+                    last_push_ns = std.sys.Clock.now()
+                    pushes += 1u64
+                    finality_sleep_ms_interruptible(poll_ms, stop_flag)
+                } else {
+                    last_pushed_root = .None
+                    finality_sleep_ms_interruptible(retry_ms, stop_flag)
+                }
+            } else {
+                finality_sleep_ms_interruptible(retry_ms, stop_flag)
+            }
+        } else if need_push {
+            // Clone active validator set only when actually pushing / periodically re-pushing
+            // to recover a restarted Blood Node.
+            let push_opt: Option<leaders.EpochBlsSet> = state.with_mutex { st =>
+                if st.epoch != cur_epoch {
+                    return .None
+                }
+                match st.active_bls {
+                    .Some(a) => {
+                        if a.epoch == cur_epoch && !a.validators.is_empty() {
+                            .Some(a.duplicate())
+                        } else {
+                            .None
+                        }
+                    },
+                    .None => .None,
+                }
+            }
+            if push_opt is .Some(bls_set) {
+                let root = bls_set.epoch_validator_set_root
+                if push_votor_epoch_bbls(node_url, send_key, bls_set, stop_flag, FINALITY_HTTP_TIMEOUT_MS) {
+                    last_pushed_epoch = .Some(cur_epoch)
+                    last_pushed_root = .Some(root)
+                    last_push_ns = std.sys.Clock.now()
+                    pushes += 1u64
+                    finality_sleep_ms_interruptible(poll_ms, stop_flag)
+                } else {
+                    finality_sleep_ms_interruptible(retry_ms, stop_flag)
+                }
+            } else {
+                finality_sleep_ms_interruptible(retry_ms, stop_flag)
+            }
+        } else {
+            finality_sleep_ms_interruptible(poll_ms, stop_flag)
+        }
+    }
+    pushes
+}
+
+/// Spawns the background epoch BLS scanner loop with an explicit periodic re-push
+/// cadence `repush_interval_ms` (`0` selects default scaling / 15 s production cadence).
+pub fn spawn_bls_scanner_thread_with_repush(
+    state: std.sync.Shared<std.sync.Mutex<BlsScannerState>>,
+    node_url: str,
+    send_key: str,
+    interval_ms: u64,
+    repush_interval_ms: u64,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if node_url.is_empty() {
+        return .None
+    }
+    let arg = BlsScannerArg {
+        state: state.share(),
+        node_url: node_url.clone(),
+        send_key: send_key.clone(),
+        interval_ms,
+        repush_interval_ms,
+        stop_flag: stop_flag.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("bls-scanner"), stack_bytes: .None },
+        bls_scanner_entry,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            release_bls_scanner_arg(move ret)
+            .None
+        },
+    }
+}
+
+/// Spawns the background epoch BLS scanner loop: whenever a layer/manifest writes
+/// frozen BLS keys differing from `active_bls`, it installs them immediately and pushes the
+/// `BBLS` v1 table to `<node_url>/internal/votor-epoch` without restart, re-pushing periodically
+/// so restarted Blood Nodes recover cleanly.
+pub fn spawn_bls_scanner_thread(
+    state: std.sync.Shared<std.sync.Mutex<BlsScannerState>>,
+    node_url: str,
+    send_key: str,
+    interval_ms: u64,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    spawn_bls_scanner_thread_with_repush(state, node_url, send_key, interval_ms, 0u64, stop_flag)
+}

@@ -1,0 +1,392 @@
+/// Tests for validator peer selection, link-layer detection (`base -> new_base`),
+/// forged snapshot rejection, two-peer status-cache agreement, and range-resume offset state machine.
+namespace snapshot
+
+priv fn valid_hash_b58(seed: u8) -> str {
+    let bytes: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        bytes[i] = std.u8.wrapping_add(seed, (i * 7).to_u8())
+    }
+    if bytes[0] == 0u8 { bytes[0] = 1u8 }
+    codec.key_to_base58(codec.Key { bytes })
+}
+
+priv fn make_full_offer(
+    peer: str,
+    url: str,
+    slot: u64,
+    hash_str: str,
+    total_bytes: u64,
+    speed_mbps: f64,
+    rtt_ms: f64,
+    configured: bool,
+    letdowns: u32,
+) -> SnapshotOffer {
+    let fname = "snapshot-$slot-$hash_str.tar.zst"
+    SnapshotOffer {
+        peer: peer.clone(),
+        url: url.clone(),
+        filename: fname,
+        is_incremental: false,
+        base_slot: .None,
+        slot,
+        hash_str: hash_str.clone(),
+        total_bytes,
+        speed_mbps,
+        rtt_ms,
+        etag: .Some("\"etag-$slot\""),
+        configured,
+        letdowns,
+        last_used_ms: 0,
+    }
+}
+
+priv fn make_layer_offer(
+    peer: str,
+    url: str,
+    base: u64,
+    slot: u64,
+    hash_str: str,
+    total_bytes: u64,
+    speed_mbps: f64,
+    rtt_ms: f64,
+    last_used_ms: u64,
+) -> SnapshotOffer {
+    let fname = "incremental-snapshot-$base-$slot-$hash_str.tar.zst"
+    SnapshotOffer {
+        peer: peer.clone(),
+        url: url.clone(),
+        filename: fname,
+        is_incremental: true,
+        base_slot: .Some(base),
+        slot,
+        hash_str: hash_str.clone(),
+        total_bytes,
+        speed_mbps,
+        rtt_ms,
+        etag: .None,
+        configured: false,
+        letdowns: 0,
+        last_used_ms,
+    }
+}
+
+test "pick_best_full_offer enforces speed floor, freshness, letdowns, and rejects forged offers" {
+    let h1 = valid_hash_b58(11)
+    let h2 = valid_hash_b58(22)
+    let h3 = valid_hash_b58(33)
+
+    let offers: Vec<SnapshotOffer> = []
+    // 1. Forged future slot beyond chain_tip_slot (488_170_000 > 487_800_000) -> MUST BE REJECTED!
+    offers.push(make_full_offer("liar-future", "http://10.0.0.1:8899/s", 488_170_000, h1, 130_000_000_000, 900.0, 1.0, false, 0))
+    // 2. Forged non-32B hash -> MUST BE REJECTED!
+    offers.push(SnapshotOffer {
+        peer: "liar-hash",
+        url: "http://10.0.0.2:8899/s",
+        filename: "snapshot-487790000-ShortHash.tar.zst",
+        is_incremental: false,
+        base_slot: .None,
+        slot: 487_790_000,
+        hash_str: "ShortHash",
+        total_bytes: 130_000_000_000,
+        speed_mbps: 900.0,
+        rtt_ms: 1.0,
+        etag: .None,
+        configured: true,
+        letdowns: 0,
+        last_used_ms: 0,
+    })
+    // 3. Forged slot mismatch between struct and filename -> MUST BE REJECTED!
+    let mismatch = make_full_offer("liar-slot", "http://10.0.0.3:8899/s", 487_790_000, h1, 130_000_000_000, 900.0, 1.0, true, 0)
+    mismatch.slot = 487_795_000
+    offers.push(move mismatch)
+    // 4. Too slow (below 15.0 MB/s floor) -> MUST BE REJECTED!
+    offers.push(make_full_offer("slow-peer", "http://10.0.0.4:8899/s", 487_799_000, h1, 130_000_000_000, 4.5, 2.0, true, 0))
+    // 5. Fast peer with 1 letdown (penalized behind 0-letdown peer)
+    offers.push(make_full_offer("flaky-peer", "http://10.0.0.5:8899/s", 487_798_000, h2, 130_000_000_000, 400.0, 3.0, false, 1))
+    // 6. Stale fast peer (> FRESH_SLOT_WINDOW behind 487_795_000)
+    offers.push(make_full_offer("stale-peer", "http://10.0.0.6:8899/s", 487_700_000, h2, 130_000_000_000, 500.0, 1.0, false, 0))
+    // 7. Honest fresh fast peer A (45 MB/s)
+    offers.push(make_full_offer("honest-a", "http://10.0.0.7:8899/s", 487_795_000, h3, 130_000_000_000, 45.0, 8.0, false, 0))
+    // 8. Honest fresh faster peer B (120 MB/s)
+    offers.push(make_full_offer("honest-b", "http://10.0.0.8:8899/s", 487_794_000, h3, 130_000_000_000, 120.0, 12.0, false, 0))
+
+    let .Some(winner) = pick_best_full_offer(offers.view_of(), 487_500_000, 487_800_000, 15.0) else {
+        assert false
+        return
+    }
+    assert winner.peer == "honest-b"
+    assert winner.slot == 487_794_000
+
+    // If speed floor exceeds all honest peers (even flaky=400 and stale=500), returns .None!
+    assert pick_best_full_offer(offers.view_of(), 487_500_000, 487_800_000, 600.0).is_none()
+}
+
+test "filter_confirmed_full_offers enforces two-host quorum and drops tiny decoy snapshots" {
+    let h_good = valid_hash_b58(41)
+    let h_fake = valid_hash_b58(42)
+    let h_tiny = valid_hash_b58(43)
+
+    let offers: Vec<SnapshotOffer> = []
+    // Two distinct hosts confirm honest 130 GB snapshot
+    offers.push(make_full_offer("p1", "http://198.51.100.1:8899/s", 500_000, h_good, 130_000_000_000, 80.0, 10.0, false, 0))
+    offers.push(make_full_offer("p2", "http://198.51.100.2:8899/s", 500_000, h_good, 132_000_000_000, 90.0, 12.0, false, 0))
+    // Same host under two ports advertising fake snapshot -> NOT two independent hosts -> DROPPED!
+    offers.push(make_full_offer("sybil1", "http://203.0.113.9:8899/s", 500_100, h_fake, 130_000_000_000, 200.0, 2.0, false, 0))
+    offers.push(make_full_offer("sybil2", "http://203.0.113.9:8900/s", 500_100, h_fake, 130_000_000_000, 200.0, 2.0, false, 0))
+    // Two hosts colluding on a tiny 0.3 GB decoy while median is 130 GB -> DROPPED (< median / 2)!
+    offers.push(make_full_offer("tiny1", "http://192.0.2.1:8899/s", 500_200, h_tiny, 300_000_000, 500.0, 1.0, false, 0))
+    offers.push(make_full_offer("tiny2", "http://192.0.2.2:8899/s", 500_200, h_tiny, 300_000_000, 500.0, 1.0, false, 0))
+    // Extra honest third host so median is ~130 GB
+    offers.push(make_full_offer("p3", "http://198.51.100.3:8899/s", 500_000, h_good, 128_000_000_000, 70.0, 15.0, false, 0))
+
+    let confirmed = filter_confirmed_full_offers(offers.view_of(), 501_000)
+    assert confirmed.len() == 3
+    for i in 0..confirmed.len() {
+        assert confirmed[i].hash_str == h_good
+    }
+}
+
+test "filter_confirmed_full_offers defeats 10-Sybil 1 MiB decoy flood while preserving honest multi-peer size jitter" {
+    let slot: u64 = 499_999_999
+    let h_honest = valid_hash_b58(51)
+    let h_sybil = valid_hash_b58(52)
+    let honest_size: u64 = 136_000_000_000
+
+    // Attack A: 10 colluding distinct-IP Sybils advertising IDENTICAL 1 MiB decoy (9999 MB/s!)
+    // vs 2 honest peers advertising the real 136 GB snapshot.
+    let offers_10: Vec<SnapshotOffer> = []
+    for i in 0u64..10u64 {
+        let url = "http://198.51.100.${10 + i}:8899/snapshot-$slot-$h_sybil.tar.zst"
+        offers_10.push(make_full_offer("sybil-$i", url, slot, h_sybil, 1_048_576, 9_999.0, 1.0, false, 0))
+    }
+    offers_10.push(make_full_offer("honest-1", "http://192.0.2.30:8899/s", slot, h_honest, honest_size, 400.0, 15.0, false, 0))
+    offers_10.push(make_full_offer("honest-2", "http://192.0.2.31:8899/s", slot, h_honest, honest_size, 420.0, 14.0, false, 0))
+
+    let kept_10 = filter_confirmed_full_offers(offers_10.view_of(), slot)
+    assert kept_10.len() == 2
+    assert kept_10[0].hash_str == h_honest && kept_10[0].total_bytes == honest_size
+    assert kept_10[1].hash_str == h_honest && kept_10[1].total_bytes == honest_size
+
+    let .Some(best) = pick_best_full_offer(kept_10.view_of(), 0, slot, 0.0) else {
+        assert false
+        return
+    }
+    assert best.hash_str == h_honest
+    assert best.total_bytes == honest_size
+
+    // Attack B: 5 distinct colluding pairs (10 Sybils total) advertising 5 different tiny 1..5 MiB decoys
+    // vs 2 honest 136 GB peers -> ALL 10 Sybils dropped!
+    let offers_multi_decoy: Vec<SnapshotOffer> = []
+    for g in 0u64..5u64 {
+        let hg = valid_hash_b58((100 + g).to_u8())
+        let sz = (g + 1) * 1_048_576
+        offers_multi_decoy.push(make_full_offer("d-${g}a", "http://198.51.100.${50 + g * 2}:8899/s", slot, hg, sz, 9_999.0, 1.0, false, 0))
+        offers_multi_decoy.push(make_full_offer("d-${g}b", "http://198.51.100.${51 + g * 2}:8899/s", slot, hg, sz, 9_999.0, 1.0, false, 0))
+    }
+    offers_multi_decoy.push(make_full_offer("honest-a", "http://192.0.2.40:8899/s", slot, h_honest, 136_000_000_000, 300.0, 10.0, false, 0))
+    offers_multi_decoy.push(make_full_offer("honest-b", "http://192.0.2.41:8899/s", slot, h_honest, 128_000_000_000, 320.0, 12.0, false, 0))
+    let kept_multi = filter_confirmed_full_offers(offers_multi_decoy.view_of(), slot)
+    assert kept_multi.len() == 2
+    assert kept_multi[0].hash_str == h_honest && kept_multi[1].hash_str == h_honest
+
+    // Legitimate size jitter across two honest confirmed groups (e.g. zstd level 19 = 95 GB vs level 1 = 136 GB)
+    // plus one single liar claiming 1 PB inside the 136 GB group -> lower-median prevents baseline inflation!
+    let h_honest2 = valid_hash_b58(53)
+    let offers_jitter: Vec<SnapshotOffer> = []
+    offers_jitter.push(make_full_offer("j1", "http://192.0.2.60:8899/s", slot, h_honest, 136_000_000_000, 200.0, 10.0, false, 0))
+    offers_jitter.push(make_full_offer("j2", "http://192.0.2.61:8899/s", slot, h_honest, 132_000_000_000, 210.0, 10.0, false, 0))
+    // Single liar joining honest group with absurd 1 PB size must NOT inflate baseline!
+    offers_jitter.push(make_full_offer("liar-big", "http://203.0.113.77:8899/s", slot, h_honest, 1_000_000_000_000_000, 50.0, 10.0, false, 0))
+    // Second legitimate confirmed group at 95 GB (>= 136 GB / 2) MUST survive!
+    offers_jitter.push(make_full_offer("j3", "http://192.0.2.62:8899/s", slot - 100, h_honest2, 95_000_000_000, 250.0, 8.0, false, 0))
+    offers_jitter.push(make_full_offer("j4", "http://192.0.2.63:8899/s", slot - 100, h_honest2, 98_000_000_000, 260.0, 8.0, false, 0))
+    let kept_jitter = filter_confirmed_full_offers(offers_jitter.view_of(), slot)
+    let saw_h2: u64 = 0
+    for i in 0..kept_jitter.len() {
+        if kept_jitter[i].hash_str == h_honest2 { saw_h2 += 1 }
+    }
+    assert saw_h2 == 2
+}
+
+test "pick_best_layer_offer detects link layer base->new_base, follows newest base, and rejects forged layers" {
+    let h1 = valid_hash_b58(61)
+    let h2 = valid_hash_b58(62)
+    let h3 = valid_hash_b58(63)
+    let h4 = valid_hash_b58(64)
+
+    // Scenario A: Standing at current_base=100_000, exact_slot=120_000, tip=125_000.
+    // Peers offer:
+    // - ordinary follow on base 100_000 -> 120_400
+    // - LINK layer 100_000 -> 120_500 (bridging to new_base 120_500!)
+    // - new-base layer 120_500 -> 120_800
+    // - forged future layer 100_000 -> 999_999 (ahead of tip -> rejected!)
+    // - stale older base 80_000 -> 120_900 (regresses base -> ignored!)
+    let offers_a: Vec<SnapshotOffer> = []
+    offers_a.push(make_layer_offer("follow", "http://p1:8899/a", 100_000, 120_400, h1, 300_000_000, 50.0, 5.0, 10))
+    offers_a.push(make_layer_offer("linker", "http://p2:8899/b", 100_000, 120_500, h2, 310_000_000, 40.0, 8.0, 20))
+    offers_a.push(make_layer_offer("newbase", "http://p3:8899/c", 120_500, 120_800, h3, 20_000_000, 100.0, 3.0, 5))
+    offers_a.push(make_layer_offer("forged", "http://p4:8899/d", 100_000, 999_999, h4, 300_000_000, 500.0, 1.0, 0))
+    offers_a.push(make_layer_offer("oldbase", "http://p5:8899/e", 80_000, 120_900, h4, 900_000_000, 200.0, 2.0, 0))
+
+    let .Some(sel_a) = pick_best_layer_offer(offers_a.view_of(), 100_000, 120_000, 125_000, 10.0) else {
+        assert false
+        return
+    }
+    assert sel_a.is_link
+    assert sel_a.fit == LayerFit.LinkLayer
+    assert sel_a.next_base == .Some(120_500)
+    assert sel_a.offer.peer == "linker"
+    assert sel_a.offer.base_slot == .Some(100_000)
+    assert sel_a.offer.slot == 120_500
+
+    let .Some(link_only) = detect_link_layer(offers_a.view_of(), 100_000, 120_000, 125_000, 10.0) else {
+        assert false
+        return
+    }
+    assert link_only.peer == "linker"
+
+    // Scenario B: After applying link layer (now exact_slot=120_500, base=100_000 or 120_500),
+    // the new-base layer 120_500 -> 120_800 starts right at exact_slot -> ExactFollow!
+    let .Some(sel_b) = pick_best_layer_offer(offers_a.view_of(), 100_000, 120_500, 125_000, 10.0) else {
+        assert false
+        return
+    }
+    assert !sel_b.is_link
+    assert sel_b.fit == LayerFit.ExactFollow
+    assert sel_b.offer.peer == "newbase"
+    assert sel_b.offer.base_slot == .Some(120_500)
+    assert sel_b.offer.slot == 120_800
+
+    // Scenario C: No link layer exists, peers offer base 100_000 -> 120_400 vs jump 120_500 -> 120_800.
+    // ExactFollow on current base MUST beat JumpToNewBase to avoid leaving accounts in doubt!
+    let offers_c: Vec<SnapshotOffer> = []
+    offers_c.push(make_layer_offer("follow", "http://p1:8899/a", 100_000, 120_400, h1, 300_000_000, 40.0, 10.0, 10))
+    offers_c.push(make_layer_offer("jump", "http://p3:8899/c", 120_500, 120_800, h3, 20_000_000, 150.0, 2.0, 0))
+    let .Some(sel_c) = pick_best_layer_offer(offers_c.view_of(), 100_000, 120_000, 125_000, 10.0) else {
+        assert false
+        return
+    }
+    assert sel_c.fit == LayerFit.ExactFollow
+    assert sel_c.offer.peer == "follow"
+
+    // Scenario D: No peer has base 100_000 anymore; two newer bases exist (110_000 and 120_500).
+    // Must pick the NEWEST base (120_500) whose layers are smallest!
+    let offers_d: Vec<SnapshotOffer> = []
+    offers_d.push(make_layer_offer("mid", "http://p1:8899/a", 110_000, 120_900, h1, 200_000_000, 80.0, 4.0, 0))
+    offers_d.push(make_layer_offer("newest", "http://p2:8899/b", 120_500, 120_800, h2, 25_000_000, 60.0, 6.0, 0))
+    let .Some(sel_d) = pick_best_layer_offer(offers_d.view_of(), 100_000, 120_000, 125_000, 10.0) else {
+        assert false
+        return
+    }
+    assert sel_d.fit == LayerFit.JumpToNewBase
+    assert sel_d.next_base == .Some(120_500)
+    assert sel_d.offer.peer == "newest"
+}
+
+test "DownloadResumeState range-resume offset state machine, seam verification, speed floor, and backoff" {
+    let h = valid_hash_b58(77)
+    let offer = make_full_offer("p1", "http://p1:8899/snap", 500_000, h, 100_000_000, 50.0, 5.0, true, 0)
+    let st = DownloadResumeState.new(offer, 10.0) // 10 MiB/s speed floor
+
+    // 1. Fresh download starts at offset 0 without Range header.
+    let req0 = st.next_request_range()
+    assert req0.from_offset == 0 && !req0.use_range_header && req0.if_range_etag.is_none()
+
+    // 2. Receive 200 OK and stream 20 MiB in 1s (20 MiB/s >= 10 MiB/s floor -> Continue).
+    let act0 = st.on_response_headers(200u16, .Some(100_000_000), .None, .None, .Some("\"etag-500000\""))
+    assert act0 == ResumeResponseAction.StreamFrom { offset: 0, verify_seam_until: 0 }
+    assert st.advance_bytes(20_971_520, 1_000) == DownloadStep.Continue
+    st.mark_synced()
+    assert st.safe_bytes == 20_971_520
+
+    // 3. Simulate another 5 MiB written but NOT fsynced before crash; restore from note!
+    let restored = DownloadResumeState.resume_from_note(
+        st.name,
+        st.url,
+        .Some("\"etag-500000\""),
+        100_000_000,
+        20_971_520,
+        26_214_400, // actual .part on disk was larger than safe_bytes!
+        10.0,
+    )
+    assert restored.written_bytes == 20_971_520
+    assert restored.safe_bytes == 20_971_520
+
+    // 4. Resume request starts 64 KiB before written_bytes with strong If-Range ETag!
+    let req1 = restored.next_request_range()
+    assert req1.use_range_header
+    assert req1.from_offset == 20_971_520 - DOWNLOAD_SEAM_BYTES
+    assert req1.verify_seam_until == 20_971_520
+    assert req1.if_range_etag == .Some("\"etag-500000\"")
+
+    // Weak ETag `W/...` MUST NOT be sent in If-Range.
+    let weak_st = DownloadResumeState.resume_from_note(
+        st.name, st.url, .Some("W/\"weak\""), 100_000_000, 1_000_000, 1_000_000, 10.0,
+    )
+    let weak_req = weak_st.next_request_range()
+    assert weak_req.use_range_header && weak_req.if_range_etag.is_none()
+
+    // 5. Parse Content-Range and validate 206 response + ETag mismatch + seam check.
+    let cr_str = "bytes ${req1.from_offset}-99999999/100000000"
+    let .Some((cr_start, cr_total)) = parse_content_range(cr_str) else { assert false; return }
+    assert cr_start == req1.from_offset && cr_total == 100_000_000
+    assert parse_content_range("bytes 50-10/100").is_none()
+    assert parse_content_range("items 0-10/100").is_none()
+
+    let act1 = restored.on_response_headers(206u16, .None, .Some(cr_start), .Some(cr_total), .Some("\"etag-500000\""))
+    assert act1 == ResumeResponseAction.StreamFrom { offset: req1.from_offset, verify_seam_until: 20_971_520 }
+    // Changed ETag -> PeerGone!
+    assert restored.on_response_headers(206u16, .None, .Some(cr_start), .Some(cr_total), .Some("\"etag-OTHER\"")) == ResumeResponseAction.PeerGone
+    // 404 / 416 -> PeerGone!
+    assert restored.on_response_headers(404u16, .None, .None, .None, .None) == ResumeResponseAction.PeerGone
+    assert restored.on_response_headers(416u16, .None, .None, .None, .None) == ResumeResponseAction.PeerGone
+
+    assert verify_resume_seam(b"seam-bytes-match", b"seam-bytes-match")
+    assert !verify_resume_seam(b"seam-bytes-match", b"seam-bytes-DIFF!")
+
+    // 6. Speed floor violation (1 MiB in 2s = 0.5 MiB/s < 10 MiB/s -> Slow!)
+    assert restored.advance_bytes(1_048_576, 2_000) == DownloadStep.Slow
+
+    // 7. Interruption backoff, progress reset, switch peer, and give up.
+    assert restored.on_interruption(0, true, false) == InterruptionAction.RetryAfterMs { wait_ms: 500 }
+    assert restored.on_interruption(0, false, false) == InterruptionAction.RetryAfterMs { wait_ms: 1_000 }
+    assert restored.on_interruption(0, false, false) == InterruptionAction.RetryAfterMs { wait_ms: 2_000 }
+    // Good progress (>= 16 MiB, not slow) resets break count back to 1!
+    assert restored.on_interruption(DEFAULT_PROGRESS_RESET_BYTES, false, false) == InterruptionAction.RetryAfterMs { wait_ms: 500 }
+    // Peer gone immediately requests SwitchPeer!
+    assert restored.on_interruption(0, false, true) == InterruptionAction.SwitchPeer
+
+    // 8. Exact completion reaches Whole; extra bytes return Gone!
+    let remaining = restored.total_bytes - restored.written_bytes
+    assert restored.advance_bytes(remaining + 1, 1_000) == DownloadStep.Gone
+    assert restored.advance_bytes(remaining, 1_000) == DownloadStep.Whole
+    assert restored.completed
+}
+
+test "agree_status_cache_two_peers requires two independent hosts and matching error outcomes" {
+    let bh = test_key(0xaa, 1)
+    let sig1: [u8; 20] = [1u8; 20]
+    let sig2: [u8; 20] = [2u8; 20]
+    let sig3: [u8; 20] = [3u8; 20]
+
+    let a: Vec<bank.StatusCacheEntry> = []
+    a.push(bank.StatusCacheEntry { blockhash: bh, slot: 500, sig_prefix: sig1, err_json: .None })
+    a.push(bank.StatusCacheEntry { blockhash: bh, slot: 500, sig_prefix: sig2, err_json: .Some("{\"InstructionError\":[0,{\"Custom\":1}]}") })
+    a.push(bank.StatusCacheEntry { blockhash: bh, slot: 500, sig_prefix: sig3, err_json: .None })
+
+    let b: Vec<bank.StatusCacheEntry> = []
+    b.push(bank.StatusCacheEntry { blockhash: bh, slot: 500, sig_prefix: sig1, err_json: .None })
+    b.push(bank.StatusCacheEntry { blockhash: bh, slot: 500, sig_prefix: sig2, err_json: .Some("{\"InstructionError\":[0,{\"Custom\":1}]}") })
+    // Disagreement on sig3 (peer B claims AccountNotFound!)
+    b.push(bank.StatusCacheEntry { blockhash: bh, slot: 500, sig_prefix: sig3, err_json: .Some("\"AccountNotFound\"") })
+
+    // Same host on different ports MUST be rejected (not a second opinion!).
+    assert agree_status_cache_two_peers("http://127.0.0.1:8899", a.view_of(), "http://127.0.0.1:8900", b.view_of()).is_empty()
+
+    // Two distinct hosts agree on sig1 and sig2, reject sig3!
+    let agreed = agree_status_cache_two_peers("http://198.51.100.1:8899", a.view_of(), "http://198.51.100.2:8899", b.view_of())
+    assert agreed.len() == 2
+    assert std.bytes.eq(agreed[0].sig_prefix, sig1) && agreed[0].err_json.is_none()
+    assert std.bytes.eq(agreed[1].sig_prefix, sig2) && agreed[1].err_json == .Some("{\"InstructionError\":[0,{\"Custom\":1}]}")
+}

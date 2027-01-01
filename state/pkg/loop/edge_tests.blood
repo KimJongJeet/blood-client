@@ -1,0 +1,975 @@
+/// Adversarial review test suite for `evloop`.
+namespace evloop
+
+test "review evloop: BoundedQueue cap=0, cap=1, u64::MAX cap, wraparound, and close semantics" {
+    // 1. cap = 0
+    let q0 = BoundedQueue.new<u64>(0)
+    assert q0.cap() == 0 && q0.len() == 0 && q0.is_empty() && q0.is_full()
+    assert q0.pop() is .None && q0.peek_view() is .None
+    assert (try q0.push(1)) == .Err(LoopError.QueueFull)
+    q0.close()
+    assert (try q0.push(1)) == .Err(LoopError.QueueClosed)
+
+    // 2. cap = 1 heavy wraparound
+    let q1 = BoundedQueue.new<u64>(1)
+    for i in 0u64..10_000u64 {
+        q1.push(i)?
+        assert q1.is_full() && q1.len() == 1
+        assert (try q1.push(i + 1)) == .Err(LoopError.QueueFull)
+        assert q1.pop() == .Some(i)
+        assert q1.is_empty()
+    }
+    assert q1.backing_capacity() <= 16
+
+    // 3. cap = u64::MAX must NOT OOM on creation!
+    let qmax = BoundedQueue.new<u64>(std.u64.MAX)
+    assert qmax.cap() == std.u64.MAX
+    qmax.push(7)?
+    assert qmax.pop() == .Some(7)
+
+    // 4. clear() preserves closed state; drain_into(0) and drain_into(u64::MAX) safe
+    let qc = BoundedQueue.new<u64>(4)
+    qc.push(1)?; qc.push(2)?; qc.push(3)?
+    qc.close()
+    let dst: Vec<u64> = []
+    assert qc.drain_into(mut dst, 0) == 0 && qc.len() == 3
+    assert qc.drain_into(mut dst, std.u64.MAX) == 3 && qc.is_empty()
+    assert dst == [1u64, 2u64, 3u64]
+    qc.clear()
+    assert qc.is_closed()
+    assert (try qc.push(4)) == .Err(LoopError.QueueClosed)
+}
+
+test "review evloop: TimerWheel duplicate IDs, non-existent cancel, u64::MAX deadline, and 0 deadline" {
+    let tw = TimerWheel.new()
+    assert !tw.cancel(0) && !tw.cancel(std.u64.MAX)
+
+    // Duplicate ID rescheduled earlier, later, and same deadline in single-element & multi-element wheel
+    tw.schedule(100, 1)
+    tw.schedule(50, 1)
+    assert tw.len() == 1 && tw.next_deadline() == .Some(50)
+    tw.schedule(200, 1)
+    assert tw.len() == 1 && tw.next_deadline() == .Some(200)
+    tw.schedule(200, 1)
+    assert tw.len() == 1 && tw.next_deadline() == .Some(200)
+
+    // u64::MAX and 0 deadlines together
+    tw.schedule(std.u64.MAX, 99)
+    tw.schedule(0, 77)
+    assert tw.len() == 3
+    assert tw.next_deadline() == .Some(0)
+    assert tw.time_until_next(0) == .Some(0)
+    assert tw.time_until_next(std.u64.MAX) == .Some(0)
+
+    assert tw.pop_expired(0) == [77u64]
+    assert tw.next_deadline() == .Some(200)
+    assert tw.cancel(1) && !tw.cancel(1)
+    assert tw.next_deadline() == .Some(std.u64.MAX)
+    assert tw.time_until_next(0) == .Some(std.u64.MAX)
+    assert tw.pop_expired(std.u64.MAX - 1).is_empty()
+    assert tw.pop_expired(std.u64.MAX) == [99u64]
+    assert tw.is_empty()
+}
+
+test "review evloop: RateLimiter zero rps, burst=0, backward clock, extreme rps/time, and IPv6 /64" {
+    let ip = ipv4_bucket([10, 20, 30, 40])
+
+    // 1. rps = 0, burst = 3: consumes burst once and NEVER refills even at u64::MAX
+    let rl_zrps = RateLimiter.new(0, 3, 16)
+    assert rl_zrps.allow(ip, 100, 3)
+    assert !rl_zrps.allow(ip, 100, 1)
+    assert !rl_zrps.allow(ip, std.u64.MAX, 1)
+    assert rl_zrps.remaining_tokens(ip, std.u64.MAX) == 0
+
+    // 2. burst = 0: denies every positive cost, allows cost = 0
+    let rl_zburst = RateLimiter.new(1000, 0, 16)
+    assert rl_zburst.allow(ip, 0, 0)
+    assert !rl_zburst.allow(ip, 0, 1)
+    assert !rl_zburst.allow(ip, 10_000_000_000, 1)
+
+    // 3. max_buckets = 0: denies positive cost AND remaining_tokens must be 0!
+    let rl_zbuck = RateLimiter.new(100, 10, 0)
+    assert !rl_zbuck.allow(ip, 0, 1)
+    assert rl_zbuck.remaining_tokens(ip, 0) == 0
+
+    // 4. Backward clock jumps never underflow or grant tokens
+    let rl_back = RateLimiter.new(10, 5, 16)
+    assert rl_back.allow(ip, 1_000_000_000, 5)
+    assert !rl_back.allow(ip, 1_000_000_000, 1)
+    assert !rl_back.allow(ip, 500_000_000, 1)
+    assert !rl_back.allow(ip, 0, 1)
+    assert rl_back.remaining_tokens(ip, 0) == 0
+    // Moving forward from original last_ns (1s -> 1.1s) restores 1 token cleanly
+    assert rl_back.allow(ip, 1_100_000_000, 1)
+
+    // 5. Extreme rps = u64::MAX and elapsed = u64::MAX (128-bit overflow resilience)
+    let rl_max = RateLimiter.new(std.u64.MAX, 100, 16)
+    assert rl_max.allow(ip, 0, 100)
+    assert !rl_max.allow(ip, 0, 1)
+    assert rl_max.allow(ip, std.u64.MAX, 100)
+    assert !rl_max.allow(ip, std.u64.MAX, std.u64.MAX)
+
+    // 6. IPv6 /64 same-prefix collision and eviction fairness
+    let v6_1: [u8; 16] = [0x2a, 0x00, 0x14, 0x50, 0x40, 0x01, 0x08, 0x1a, 0, 0, 0, 0, 0, 0, 0x20, 0x0e]
+    let v6_2: [u8; 16] = [0x2a, 0x00, 0x14, 0x50, 0x40, 0x01, 0x08, 0x1a, 0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4]
+    assert ipv6_slash64_bucket(v6_1) == ipv6_slash64_bucket(v6_2)
+    let v4_mapped: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 20, 30, 40]
+    assert ipv6_slash64_bucket(v4_mapped) == ip
+}
+
+test "review evloop: EpochReclaimer double-exit, overlapping epochs, empty batch, and u64::MAX epoch" {
+    let r = EpochReclaimer.new()
+
+    // 1. Double unpin on guard1 while guard2 holds the SAME epoch must NOT prematurely unpin guard2!
+    let g1 = r.pin()
+    let g2 = r.pin()
+    assert g1.epoch == g2.epoch && r.active_readers() == 2
+    r.retire("f1.base")
+    r.unpin(mut g1)
+    r.unpin(mut g1) // idempotent double-exit!
+    assert r.active_readers() == 1
+    assert r.reclaim_ready().is_empty() // guard2 STILL protects f1.base!
+    r.unpin(mut g2)
+    assert r.active_readers() == 0
+    assert r.reclaim_ready() == ["f1.base"]
+
+    // 2. Raw exit on 0 readers and bogus epochs never underflows
+    r.exit(0)
+    r.exit(1)
+    r.exit(std.u64.MAX)
+    assert r.active_readers() == 0
+
+    // 3. Empty retire_batch must NOT advance epoch or break state
+    let ep_before = r.current_epoch
+    r.retire_batch([])
+    assert r.current_epoch == ep_before
+
+    // 4. Overlapping epochs (5 readers across 5 epochs exiting out-of-order)
+    let e1 = r.enter(); r.retire("e1")
+    let e2 = r.enter(); r.retire("e2")
+    let e3 = r.enter(); r.retire("e3")
+    let e4 = r.enter(); r.retire("e4")
+    let e5 = r.enter(); r.retire("e5")
+    r.exit(e3)
+    r.exit(e5)
+    assert r.reclaim_ready().is_empty() // e1 still blocks all
+    r.exit(e1)
+    assert r.reclaim_ready() == ["e1"] // e2 now oldest -> only e1 freed
+    r.exit(e2)
+    assert r.reclaim_ready() == ["e2", "e3"] // e4 now oldest -> e2 & e3 freed!
+    r.exit(e4)
+    assert r.reclaim_ready() == ["e4", "e5"]
+    assert r.active_readers() == 0 && r.pending_count() == 0
+
+    // 5. Hostile current_epoch == u64::MAX must NOT trap on advance_epoch / retire and still protects pinned readers!
+    r.current_epoch = std.u64.MAX
+    let _ = r.advance_epoch()
+    let max_pin = r.pin()
+    r.retire("edge.bin")
+    assert r.reclaim_ready().is_empty()
+    r.unpin(mut max_pin)
+    assert r.reclaim_ready() == ["edge.bin"]
+}
+
+// ============================================================================
+// Adversarial Review Tests: PublishedCell, WakingChannel/WakingSink,
+// StopFlag, AtomicCounter, BackpressureStats
+// ============================================================================
+
+priv struct RevPubSnap {
+    writer_id: u64
+    seq: u64
+    checksum: u64
+}
+
+priv fn rev_make_pub_snap(writer_id: u64, seq: u64) -> RevPubSnap {
+    RevPubSnap {
+        writer_id,
+        seq,
+        checksum: (writer_id * 0x9e37_79b9u64) ^ (seq * 0xbf58_476du64) ^ 0x55aa_55aau64,
+    }
+}
+
+priv fn rev_check_pub_snap(s: RevPubSnap) -> bool {
+    s.checksum == ((s.writer_id * 0x9e37_79b9u64) ^ (s.seq * 0xbf58_476du64) ^ 0x55aa_55aau64)
+}
+
+priv linear struct RevPubWriterArg {
+    cell: PublishedCell<RevPubSnap>
+    barrier: std.sync.Shared<std.sync.Barrier>
+    writer_id: u64
+    swaps: u64
+}
+
+priv fn rev_pub_writer(move arg: RevPubWriterArg) {
+    let RevPubWriterArg { cell, barrier, writer_id, swaps } = move arg
+    barrier.with { b => let _ = b.wait() }
+    for seq in 1u64..=swaps {
+        cell.swap(rev_make_pub_snap(writer_id, seq))
+    }
+    std.sync.Shared.release(move barrier)
+    cell.release()
+}
+
+priv linear struct RevPubReaderArg {
+    cell: PublishedCell<RevPubSnap>
+    barrier: std.sync.Shared<std.sync.Barrier>
+    iters: u64
+}
+
+priv fn rev_pub_reader(move arg: RevPubReaderArg) -> bool {
+    let RevPubReaderArg { cell, barrier, iters } = move arg
+    barrier.with { b => let _ = b.wait() }
+    let prev_v: u64 = 1
+    let ok = true
+    for _ in 0u64..iters {
+        // Lock-free Acquire version() poll followed by load_versioned():
+        // Release/Acquire guarantee: loaded version MUST be >= version observed beforehand!
+        let v_poll = cell.version()
+        let (v_load, snap) = cell.load_versioned()
+        let valid = snap.with { s => rev_check_pub_snap(s) }
+        std.sync.Shared.release(move snap)
+        if !valid || v_poll < prev_v || v_load < v_poll {
+            ok = false
+            break
+        }
+        prev_v = v_load
+    }
+    std.sync.Shared.release(move barrier)
+    cell.release()
+    ok
+}
+
+test "review m6 evloop: PublishedCell multi-writer Release/Acquire monotonicity and out-of-lock drop re-entry proof" {
+    // 1. Out-of-lock drop proof: linear payload drop closure re-enters cell.load() and cell.version()!
+    //    If swap_returning_old / swap_shared dropped inside slot mutex, re-entry would trap/deadlock!
+    let c0 = PublishedCell.from_shared(std.sync.Shared.new(std.sync.Mutex.new(100u64)))
+    assert c0.version() == 1
+    let c1 = c0.share()
+    let old0 = c0.swap_shared(std.sync.Shared.new(std.sync.Mutex.new(200u64)))
+    assert c0.version() == 2
+    let reentered_val: u64 = 0
+    std.sync.Shared.release_with(move old0, { move m =>
+        let _ = std.sync.Mutex.into_inner(move m)
+        assert c1.version() == 2
+        let cur = c1.load()
+        reentered_val = cur.with { cm => cm.with { v => v } }
+        std.sync.Shared.release_with(move cur, { move m2 => let _ = std.sync.Mutex.into_inner(move m2) })
+    })
+    assert reentered_val == 200u64
+
+    // Release c0 while c1 still exists -> drop_value MUST NOT fire until c1 also releases!
+    let drop_hits = AtomicCounter.new(0u64)
+    defer drop_hits.release()
+    c0.release_with { move m =>
+        let _ = std.sync.Mutex.into_inner(move m)
+        let _ = drop_hits.inc()
+    }
+    assert drop_hits.load() == 0
+    c1.release_with { move m =>
+        let _ = std.sync.Mutex.into_inner(move m)
+        let _ = drop_hits.inc()
+    }
+    assert drop_hits.load() == 1
+
+    // 2. Concurrent stress: 2 writers (500 swaps each = 1000 swaps) + 4 readers (20,000 iters each)
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let cell = PublishedCell.new(rev_make_pub_snap(0u64, 0u64))
+        defer cell.release()
+        let barrier = std.sync.Shared.new(std.sync.Barrier.new(6u64))
+        defer std.sync.Shared.release(move barrier)
+
+        let writers: Vec<std.sys.Thread<()>> = Vec.new_linear()
+        let readers: Vec<std.sys.Thread<bool>> = Vec.new_linear()
+        let ok_spawn = true
+
+        for wid in 1u64..=2u64 {
+            let warg = RevPubWriterArg {
+                cell: cell.share(),
+                barrier: barrier.share(),
+                writer_id: wid,
+                swaps: 500u64,
+            }
+            match std.sys.Thread.spawn(
+                move warg,
+                std.sys.Thread.Options { name: .Some("rev-pw-$wid"), stack_bytes: .None },
+                rev_pub_writer,
+            ) {
+                .Ok(t) => writers.push_linear(move t),
+                .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                    let RevPubWriterArg { cell: cc, barrier: bb, writer_id: _, swaps: _ } = move ret
+                    std.sync.Shared.release(move bb)
+                    cc.release()
+                    ok_spawn = false
+                },
+            }
+        }
+        for rid in 0u64..4u64 {
+            let rarg = RevPubReaderArg {
+                cell: cell.share(),
+                barrier: barrier.share(),
+                iters: 20_000u64,
+            }
+            match std.sys.Thread.spawn(
+                move rarg,
+                std.sys.Thread.Options { name: .Some("rev-pr-$rid"), stack_bytes: .None },
+                rev_pub_reader,
+            ) {
+                .Ok(t) => readers.push_linear(move t),
+                .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                    let RevPubReaderArg { cell: cc, barrier: bb, iters: _ } = move ret
+                    std.sync.Shared.release(move bb)
+                    cc.release()
+                    ok_spawn = false
+                },
+            }
+        }
+
+        writers.drain_with { move t => t.join() }
+        let all_readers_ok = true
+        readers.drain_with { move t =>
+            if !t.join() { all_readers_ok = false }
+        }
+        assert ok_spawn
+        assert all_readers_ok
+        assert cell.version() == 1001u64
+    }
+}
+
+priv linear struct RevReleaseUnblockArg {
+    sink: WakingSink<u64>
+    entered: std.sync.Shared<std.sync.Latch>
+}
+
+priv fn rev_release_unblock_worker(move arg: RevReleaseUnblockArg) -> u64 {
+    let RevReleaseUnblockArg { sink, entered } = move arg
+    entered.with { l => l.count_down() }
+    let ret = match move sink.send(999u64) {
+        .Ok(_) => 0u64,
+        .Err(std.sync.SendError.Closed { item }) => item,
+        .Err(std.sync.SendError.Full { item }) => item + 10_000u64,
+    }
+    std.sync.Shared.release(move entered)
+    sink.release()
+    ret
+}
+
+priv linear struct RevLinBlockedArg {
+    sink: WakingSink<std.sync.Mutex<u64>>
+    entered: std.sync.Shared<std.sync.Latch>
+}
+
+priv fn rev_lin_blocked_worker(move arg: RevLinBlockedArg) -> u64 {
+    let RevLinBlockedArg { sink, entered } = move arg
+    entered.with { l => l.count_down() }
+    let ret = match move sink.send(std.sync.Mutex.new(888u64)) {
+        .Ok(_) => 0u64,
+        .Err(std.sync.SendError.Closed { item }) => std.sync.Mutex.into_inner(move item),
+        .Err(std.sync.SendError.Full { item }) => std.sync.Mutex.into_inner(move item) + 10_000u64,
+    }
+    std.sync.Shared.release(move entered)
+    sink.release()
+    ret
+}
+
+priv linear struct RevPingPongArg {
+    req_rx: std.sync.Receiver<u64>
+    resp_sink: WakingSink<u64>
+}
+
+priv fn rev_ping_pong_worker(move arg: RevPingPongArg) -> u64 {
+    let RevPingPongArg { req_rx, resp_sink } = move arg
+    let count: u64 = 0
+    while true {
+        match (try req_rx.recv()) {
+            .Ok(v) => {
+                if resp_sink.send(v + 1u64).is_ok() {
+                    count += 1
+                } else {
+                    break
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    req_rx.release()
+    resp_sink.release()
+    count
+}
+
+test "review m6 evloop: WakingChannel release closes live sinks, linear error paths, and 250x no-lost-wakeup ping-pong" {
+    // 1. WakingChannel.release MUST close the channel even when a WakingSink is still alive!
+    let ch_rel = WakingChannel.new<u64>(4, .None)
+    let live_sink = ch_rel.sink()
+    ch_rel.release()
+    match move live_sink.try_send(42u64) {
+        .Ok(_) => assert false,
+        .Err(std.sync.SendError.Closed { item }) => assert item == 42u64,
+        .Err(std.sync.SendError.Full { .. }) => assert false,
+    }
+    live_sink.release()
+
+    // 2. WakingChannel.release MUST unblock a background thread blocked in WakingSink.send (no deadlock!)
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let ch_blk = WakingChannel.new<u64>(1, .None)
+        let s_fill = ch_blk.sink()
+        assert s_fill.try_send(1u64).is_ok()
+        s_fill.release()
+
+        let entered = std.sync.Shared.new(std.sync.Latch.new(1u64))
+        defer std.sync.Shared.release(move entered)
+        let barg = RevReleaseUnblockArg { sink: ch_blk.sink(), entered: entered.share() }
+        let t_opt: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(
+            move barg,
+            std.sys.Thread.Options { name: .Some("rev-rel-ub"), stack_bytes: .None },
+            rev_release_unblock_worker,
+        ) {
+            .Ok(t) => .Some(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let RevReleaseUnblockArg { sink: s, entered: e } = move ret
+                std.sync.Shared.release(move e)
+                s.release()
+                .None
+            },
+        }
+        let .Some(bt) = move t_opt else { assert false; ch_blk.release(); return }
+        entered.with { l => l.wait() }
+        let nap = std.sync.WaitFlag.new()
+        let _ = nap.wait_timeout(2_000_000u64)
+        nap.close()
+        // Release WITHOUT calling ch_blk.close() first -> MUST close and unblock worker!
+        ch_blk.release()
+        assert bt.join() == 999u64
+    }
+
+    // 3. Linear (?Discard) cleanup across ALL error paths: Full, Closed try_send, Closed blocked send, close_drain, recv_timeout
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let lch = WakingChannel.new<std.sync.Mutex<u64>>(1, .None)
+        let ls = lch.sink()
+        // Empty recv_timeout -> Timeout
+        match move lch.recv_timeout(1_000_000u64) {
+            .Ok(m) => { let _ = std.sync.Mutex.into_inner(move m); assert false },
+            .Err(std.sync.RecvTimeoutError.Timeout) => (),
+            .Err(std.sync.RecvTimeoutError.Closed) => assert false,
+        }
+
+        // Fill cap=1
+        match move ls.try_send(std.sync.Mutex.new(10u64)) {
+            .Ok(_) => (),
+            .Err(std.sync.SendError.Full { item }) => { let _ = std.sync.Mutex.into_inner(move item); assert false },
+            .Err(std.sync.SendError.Closed { item }) => { let _ = std.sync.Mutex.into_inner(move item); assert false },
+        }
+        // Full try_send returns linear item cleanly
+        match move ls.try_send(std.sync.Mutex.new(20u64)) {
+            .Ok(_) => assert false,
+            .Err(std.sync.SendError.Full { item }) => assert std.sync.Mutex.into_inner(move item) == 20u64,
+            .Err(std.sync.SendError.Closed { item }) => { let _ = std.sync.Mutex.into_inner(move item); assert false },
+        }
+
+        // Blocked linear send unblocked by close_drain!
+        let entered = std.sync.Shared.new(std.sync.Latch.new(1u64))
+        defer std.sync.Shared.release(move entered)
+        let larg = RevLinBlockedArg { sink: ls.share(), entered: entered.share() }
+        let lt_opt: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(
+            move larg,
+            std.sys.Thread.Options { name: .Some("rev-lin-ub"), stack_bytes: .None },
+            rev_lin_blocked_worker,
+        ) {
+            .Ok(t) => .Some(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let RevLinBlockedArg { sink: s, entered: e } = move ret
+                std.sync.Shared.release(move e)
+                s.release()
+                .None
+            },
+        }
+        let .Some(lt) = move lt_opt else {
+            assert false
+            ls.release()
+            lch.close_drain { move m => let _ = std.sync.Mutex.into_inner(move m) }
+            return
+        }
+        entered.with { l => l.wait() }
+        let nap = std.sync.WaitFlag.new()
+        let _ = nap.wait_timeout(2_000_000u64)
+        nap.close()
+
+        let drained_sum: u64 = 0
+        lch.close_drain { move m => drained_sum += std.sync.Mutex.into_inner(move m) }
+        assert drained_sum == 10u64
+        assert lt.join() == 888u64
+
+        // Post-close try_send & send on remaining sink return Closed with linear item
+        match move ls.try_send(std.sync.Mutex.new(30u64)) {
+            .Ok(_) => assert false,
+            .Err(std.sync.SendError.Closed { item }) => assert std.sync.Mutex.into_inner(move item) == 30u64,
+            .Err(std.sync.SendError.Full { item }) => { let _ = std.sync.Mutex.into_inner(move item); assert false },
+        }
+        match move ls.send(std.sync.Mutex.new(40u64)) {
+            .Ok(_) => assert false,
+            .Err(std.sync.SendError.Closed { item }) => assert std.sync.Mutex.into_inner(move item) == 40u64,
+            .Err(std.sync.SendError.Full { item }) => { let _ = std.sync.Mutex.into_inner(move item); assert false },
+        }
+        ls.release()
+    }
+
+    // 4. 250x tight cross-thread ping-pong with real std.sys.Poll (2s timeout per turn; zero lost wakeups!)
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let waker = std.sys.Poller.waker(mut poller, std.sys.WAKE_TOKEN)?
+
+        let req_ch = WakingChannel.new<u64>(4, .None)
+        let resp_ch = WakingChannel.new<u64>(4, .Some(move waker))
+        let req_tx = req_ch.sink()
+        let req_rx = req_ch.with_receiver { rx => rx.share() }
+        let arg = RevPingPongArg { req_rx: move req_rx, resp_sink: resp_ch.sink() }
+        let wt_opt: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(
+            move arg,
+            std.sys.Thread.Options { name: .Some("rev-pp"), stack_bytes: .None },
+            rev_ping_pong_worker,
+        ) {
+            .Ok(t) => .Some(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let RevPingPongArg { req_rx: r, resp_sink: s } = move ret
+                r.release()
+                s.release()
+                .None
+            },
+        }
+        let .Some(wt) = move wt_opt else {
+            assert false
+            req_tx.release()
+            req_ch.release()
+            resp_ch.release()
+            return
+        }
+
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        let poll_ok = true
+        let rounds_ok = true
+        let t0 = std.sync.wait_clock_ns()
+        for round in 1u64..=250u64 {
+            if !req_tx.send(round).is_ok() {
+                rounds_ok = false
+                break
+            }
+            let got: u64 = 0
+            while true {
+                match resp_ch.try_recv() {
+                    .Ok(v) => { got = v; break },
+                    .Err(std.sync.TryRecvError.Empty) => {
+                        events.clear()
+                        if (try std.sys.Poll.wait(mut poller, mut events, .Some(2_000_000_000u64))) is .Err(_) {
+                            poll_ok = false
+                            break
+                        }
+                    },
+                    .Err(std.sync.TryRecvError.Closed) => {
+                        rounds_ok = false
+                        break
+                    },
+                }
+            }
+            if !poll_ok || !rounds_ok || got != round + 1u64 {
+                rounds_ok = false
+                break
+            }
+        }
+        let elapsed_ns = std.sync.wait_clock_ns() - t0
+        req_tx.close()
+        req_tx.release()
+        req_ch.release()
+        resp_ch.release()
+        let worker_done = wt.join()
+        assert poll_ok && rounds_ok
+        assert worker_done == 250u64
+        // Even a single lost wakeup would add 2,000 ms!
+        assert elapsed_ns < 1_000_000_000u64
+    }
+
+    // 5. Sending/closing WakingSink AFTER owning Poller is closed MUST NOT trap!
+    provide { std.sys.Host } {
+        let poller = std.sys.Poll.open()?
+        let waker = match (try std.sys.Poller.waker(mut poller, std.sys.WAKE_TOKEN)) {
+            .Ok(w) => move w,
+            .Err(err) => {
+                let _ = try std.sys.Poll.close(mut poller)
+                fail err
+            },
+        }
+        let ch = WakingChannel.new<u64>(4, .Some(move waker))
+        let s = ch.sink()
+        let close_res = try std.sys.Poll.close(mut poller)
+        let sent_ok = s.try_send(123u64).is_ok()
+        s.close()
+        s.release()
+        ch.release()
+        let _ = close_res?
+        assert sent_ok
+    }
+}
+
+priv linear struct RevStopRaceArg {
+    stop: StopFlag
+    barrier: std.sync.Shared<std.sync.Barrier>
+}
+
+priv fn rev_stop_race_worker(move arg: RevStopRaceArg) -> u64 {
+    let RevStopRaceArg { stop, barrier } = move arg
+    barrier.with { b => let _ = b.wait() }
+    let won: u64 = if stop.trigger_once() { 1u64 } else { 0u64 }
+    std.sync.Shared.release(move barrier)
+    stop.release()
+    won
+}
+
+priv linear struct RevDecMaxArg {
+    dec_cnt: AtomicCounter
+    max_cnt: AtomicCounter
+    barrier: std.sync.Shared<std.sync.Barrier>
+    tid: u64
+}
+
+priv fn rev_dec_max_worker(move arg: RevDecMaxArg) -> (u64, bool) {
+    let RevDecMaxArg { dec_cnt, max_cnt, barrier, tid } = move arg
+    barrier.with { b => let _ = b.wait() }
+    let decs: u64 = 0
+    for _ in 0u64..100u64 {
+        let before = dec_cnt.load()
+        if before > 0u64 {
+            // Note: dec_saturating returns post-decrement value; we count via final check + non-wrap
+            let _ = dec_cnt.dec_saturating()
+        } else {
+            let v = dec_cnt.dec_saturating()
+            if v != 0u64 { decs = 999_999u64 }
+        }
+    }
+    let prev_m: u64 = 0
+    let mono_ok = true
+    for k in 1u64..=100u64 {
+        let cand: u64 = if tid == 3u64 && k == 100u64 { std.u64.MAX } else { tid * 1000u64 + k }
+        let m = max_cnt.update_max(cand)
+        if m < cand || m < prev_m { mono_ok = false }
+        prev_m = m
+    }
+    std.sync.Shared.release(move barrier)
+    dec_cnt.release()
+    max_cnt.release()
+    (decs, mono_ok)
+}
+
+test "review m6 evloop: StopFlag 8-thread trigger_once uniqueness and AtomicCounter dec_saturating/update_max races" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // 1. 8-thread trigger_once race across 20 rounds -> EXACTLY 1 winner every round!
+        for _ in 0u64..20u64 {
+            let stop = StopFlag.new()
+            let barrier = std.sync.Shared.new(std.sync.Barrier.new(8u64))
+            let threads: Vec<std.sys.Thread<u64>> = Vec.new_linear()
+            let ok_spawn = true
+            for tid in 0u64..8u64 {
+                let arg = RevStopRaceArg { stop: stop.share(), barrier: barrier.share() }
+                match std.sys.Thread.spawn(
+                    move arg,
+                    std.sys.Thread.Options { name: .Some("rev-st-$tid"), stack_bytes: .None },
+                    rev_stop_race_worker,
+                ) {
+                    .Ok(t) => threads.push_linear(move t),
+                    .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                        let RevStopRaceArg { stop: st, barrier: b } = move ret
+                        std.sync.Shared.release(move b)
+                        st.release()
+                        ok_spawn = false
+                    },
+                }
+            }
+            let winners: u64 = 0
+            threads.drain_with { move t => winners += t.join() }
+            assert ok_spawn
+            assert winners == 1u64
+            assert stop.is_stopped()
+            std.sync.Shared.release(move barrier)
+            stop.release()
+        }
+
+        // 2. 4-thread dec_saturating (from 100, 400 attempts) + update_max up to u64::MAX
+        let dec_cnt = AtomicCounter.new(100u64)
+        defer dec_cnt.release()
+        let max_cnt = AtomicCounter.new(0u64)
+        defer max_cnt.release()
+        let barrier = std.sync.Shared.new(std.sync.Barrier.new(4u64))
+        defer std.sync.Shared.release(move barrier)
+
+        let threads: Vec<std.sys.Thread<(u64, bool)>> = Vec.new_linear()
+        let ok_spawn = true
+        for tid in 0u64..4u64 {
+            let arg = RevDecMaxArg {
+                dec_cnt: dec_cnt.share(),
+                max_cnt: max_cnt.share(),
+                barrier: barrier.share(),
+                tid,
+            }
+            match std.sys.Thread.spawn(
+                move arg,
+                std.sys.Thread.Options { name: .Some("rev-dm-$tid"), stack_bytes: .None },
+                rev_dec_max_worker,
+            ) {
+                .Ok(t) => threads.push_linear(move t),
+                .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                    let RevDecMaxArg { dec_cnt: d, max_cnt: m, barrier: b, tid: _ } = move ret
+                    std.sync.Shared.release(move b)
+                    d.release()
+                    m.release()
+                    ok_spawn = false
+                },
+            }
+        }
+        let all_ok = true
+        threads.drain_with { move t =>
+            let (err_flag, mono) = t.join()
+            if err_flag != 0u64 || !mono { all_ok = false }
+        }
+        assert ok_spawn && all_ok
+        assert dec_cnt.load() == 0u64
+        assert max_cnt.load() == std.u64.MAX
+
+        // 3. BackpressureStats saturating completed-at-zero never wraps in_flight or corrupts high_water
+        let bp = BackpressureStats.new()
+        bp.record_completed()
+        bp.record_completed()
+        let s0 = bp.snapshot()
+        assert s0.completed == 2u64 && s0.in_flight == 0u64 && s0.high_water == 0u64
+        bp.release()
+    }
+}
+
+priv linear struct RevBpProdArg {
+    sink: WakingSink<u64>
+    stats: BackpressureStats
+    barrier: std.sync.Shared<std.sync.Barrier>
+    n: u64
+}
+
+priv fn rev_bp_producer(move arg: RevBpProdArg) {
+    let RevBpProdArg { sink, stats, barrier, n } = move arg
+    barrier.with { b => let _ = b.wait() }
+    for i in 0u64..n {
+        if sink.send(i).is_ok() {
+            stats.record_enqueued()
+        }
+    }
+    std.sync.Shared.release(move barrier)
+    sink.release()
+    stats.release()
+}
+
+priv linear struct RevBpConsArg {
+    rx: std.sync.Receiver<u64>
+    stats: BackpressureStats
+    barrier: std.sync.Shared<std.sync.Barrier>
+}
+
+priv fn rev_bp_consumer(move arg: RevBpConsArg) -> u64 {
+    let RevBpConsArg { rx, stats, barrier } = move arg
+    barrier.with { b => let _ = b.wait() }
+    let got: u64 = 0
+    while true {
+        match (try rx.recv()) {
+            .Ok(_) => {
+                stats.record_completed()
+                got += 1
+            },
+            .Err(_) => break,
+        }
+    }
+    std.sync.Shared.release(move barrier)
+    rx.release()
+    stats.release()
+    got
+}
+
+priv linear struct RevChCloseWakeArg {
+    ch: WakingChannel<u64>
+    ready: std.sync.Shared<std.sync.Latch>
+}
+
+priv fn rev_ch_close_waker(move arg: RevChCloseWakeArg) -> u64 {
+    let RevChCloseWakeArg { ch, ready } = move arg
+    ready.with { l => l.wait() }
+    let nap = std.sync.WaitFlag.new()
+    let _ = nap.wait_timeout(8_000_000u64)
+    nap.close()
+    let closed_ns = std.sync.wait_clock_ns()
+    ch.close()
+    ch.release()
+    std.sync.Shared.release(move ready)
+    closed_ns
+}
+
+priv linear struct RevRxWaitArg {
+    rx: std.sync.Receiver<u64>
+    ready: std.sync.Shared<std.sync.Latch>
+}
+
+priv fn rev_rx_waiter(move arg: RevRxWaitArg) -> bool {
+    let RevRxWaitArg { rx, ready } = move arg
+    ready.with { l => l.count_down() }
+    let closed = (try rx.recv()) is .Err(_)
+    rx.release()
+    std.sync.Shared.release(move ready)
+    closed
+}
+
+test "review m6 evloop: BackpressureStats zero in_flight drift across 4P4C producer-consumer races and WakingChannel.close Poll wakeup" {
+    // 1. 4 producers x 10,000 items calling send() -> record_enqueued() racing 4 consumers calling recv() -> record_completed()
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let ch = WakingChannel.new<u64>(16, .None)
+        let stats = BackpressureStats.new()
+        let barrier = std.sync.Shared.new(std.sync.Barrier.new(8u64))
+
+        let prods: Vec<std.sys.Thread<()>> = Vec.new_linear()
+        let conss: Vec<std.sys.Thread<u64>> = Vec.new_linear()
+        let ok_spawn = true
+
+        for pid in 0u64..4u64 {
+            let parg = RevBpProdArg {
+                sink: ch.sink(),
+                stats: stats.share(),
+                barrier: barrier.share(),
+                n: 10_000u64,
+            }
+            match std.sys.Thread.spawn(
+                move parg,
+                std.sys.Thread.Options { name: .Some("rev-bpp-$pid"), stack_bytes: .None },
+                rev_bp_producer,
+            ) {
+                .Ok(t) => prods.push_linear(move t),
+                .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                    let RevBpProdArg { sink: s, stats: st, barrier: b, n: _ } = move ret
+                    std.sync.Shared.release(move b)
+                    s.release()
+                    st.release()
+                    ok_spawn = false
+                },
+            }
+        }
+        for cid in 0u64..4u64 {
+            let rx = ch.with_receiver { r => r.share() }
+            let carg = RevBpConsArg {
+                rx: move rx,
+                stats: stats.share(),
+                barrier: barrier.share(),
+            }
+            match std.sys.Thread.spawn(
+                move carg,
+                std.sys.Thread.Options { name: .Some("rev-bpc-$cid"), stack_bytes: .None },
+                rev_bp_consumer,
+            ) {
+                .Ok(t) => conss.push_linear(move t),
+                .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                    let RevBpConsArg { rx: r, stats: st, barrier: b } = move ret
+                    std.sync.Shared.release(move b)
+                    r.release()
+                    st.release()
+                    ok_spawn = false
+                },
+            }
+        }
+
+        prods.drain_with { move t => t.join() }
+        ch.close()
+        let total_got: u64 = 0
+        conss.drain_with { move t => total_got += t.join() }
+        ch.release()
+        std.sync.Shared.release(move barrier)
+
+        let snap = stats.snapshot()
+        let direct_in_flight = stats.in_flight.load()
+        stats.release()
+
+        assert ok_spawn
+        assert total_got == 40_000u64
+        assert snap.enqueued == 40_000u64
+        assert snap.completed == 40_000u64
+        assert snap.in_flight == 0u64
+        assert direct_in_flight == 0u64
+        assert snap.high_water <= 40_000u64
+    }
+
+    // 2. WakingChannel.close() wakes a parked live std.sys.Poll.wait in < 5ms!
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let waker = std.sys.Poller.waker(mut poller, std.sys.WAKE_TOKEN)?
+        let ch = WakingChannel.new<u64>(8, .Some(move waker))
+        let ready = std.sync.Shared.new(std.sync.Latch.new(1u64))
+        defer std.sync.Shared.release(move ready)
+
+        let carg = RevChCloseWakeArg { ch: move ch, ready: ready.share() }
+        let ct_opt: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(
+            move carg,
+            std.sys.Thread.Options { name: .Some("rev-ch-cls"), stack_bytes: .None },
+            rev_ch_close_waker,
+        ) {
+            .Ok(t) => .Some(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let RevChCloseWakeArg { ch: c, ready: r } = move ret
+                c.release()
+                std.sync.Shared.release(move r)
+                .None
+            },
+        }
+        let .Some(ct) = move ct_opt else { assert false; return }
+
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        ready.with { l => l.count_down() }
+        let w_res = try std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000_000u64))
+        let woke_ns = std.sync.wait_clock_ns()
+        let closed_ns = ct.join()
+
+        let n = w_res?
+        assert n >= 1
+        let lat_ns = if woke_ns >= closed_ns { woke_ns - closed_ns } else { 0u64 }
+        assert lat_ns < 5_000_000u64
+    }
+
+    // 3. WakingChannel.release() with BOTH a live shared Receiver and a live WakingSink closes & unblocks both!
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let ch = WakingChannel.new<u64>(4, .None)
+        let sink = ch.sink()
+        let rx = ch.with_receiver { r => r.share() }
+        let ready = std.sync.Shared.new(std.sync.Latch.new(1u64))
+        let arg = RevRxWaitArg { rx: move rx, ready: ready.share() }
+        let t_opt: Option<std.sys.Thread<bool>> = match std.sys.Thread.spawn(
+            move arg,
+            std.sys.Thread.Options { name: .Some("rev-rx-w"), stack_bytes: .None },
+            rev_rx_waiter,
+        ) {
+            .Ok(t) => .Some(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let RevRxWaitArg { rx: r, ready: rd } = move ret
+                r.release()
+                std.sync.Shared.release(move rd)
+                .None
+            },
+        }
+        let .Some(rt) = move t_opt else {
+            assert false
+            sink.release()
+            ch.release()
+            std.sync.Shared.release(move ready)
+            return
+        }
+        ready.with { l => l.wait() }
+        let nap = std.sync.WaitFlag.new()
+        let _ = nap.wait_timeout(2_000_000u64)
+        nap.close()
+        ch.release()
+        let send_closed = (move sink.try_send(77u64)) is .Err(std.sync.SendError.Closed { .. })
+        sink.release()
+        let rx_closed = rt.join()
+        std.sync.Shared.release(move ready)
+        assert send_closed
+        assert rx_closed
+    }
+}

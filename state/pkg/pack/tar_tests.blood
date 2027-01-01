@@ -1,0 +1,315 @@
+namespace pack
+
+priv fn test_tar_make_block(
+    name: [u8],
+    size_field: [u8],
+    mtime_field: [u8],
+    typeflag: u8,
+    magic: [u8],
+    prefix: [u8]
+) -> [u8; 512] {
+    let hdr: [u8; 512] = [0u8; 512]
+    for i in 0..name.len() { hdr[i] = name[i] }
+    let mode_s: [u8; 8] = b"0000644\x00"
+    for i in 0..8 { hdr[100 + i] = mode_s[i] }
+    let zero8: [u8; 8] = b"0000000\x00"
+    for i in 0..8 {
+        hdr[108 + i] = zero8[i]
+        hdr[116 + i] = zero8[i]
+    }
+    for i in 0..size_field.len() { hdr[124 + i] = size_field[i] }
+    for i in 0..mtime_field.len() { hdr[136 + i] = mtime_field[i] }
+    for i in 148..156 { hdr[i] = ' ' }
+    hdr[156] = typeflag
+    for i in 0..magic.len() { hdr[257 + i] = magic[i] }
+    for i in 0..prefix.len() { hdr[345 + i] = prefix[i] }
+
+    let sum: u64 = 0
+    for i in 0..512 { sum += hdr[i].to_u64() }
+    let zero_ch: u8 = '0'
+    let v: u64 = sum
+    let k: u64 = 6
+    while k > 0 {
+        k -= 1
+        hdr[148 + k] = zero_ch + (v & 7).to_u8()
+        v >>= 3
+    }
+    hdr[154] = 0u8
+    hdr[155] = ' '
+    hdr
+}
+
+test "tar write and read_all roundtrip including boundary sizes and long paths" {
+    // Empty archive (double zero block only)
+    let empty_b = std.bytes.Bytes.new()
+    tar_finish(mut empty_b)
+    let empty_entries = tar_read_all(empty_b.view_of())?
+    assert empty_entries.len() == 0
+
+    let buf = std.bytes.Bytes.new()
+    tar_write_entry(mut buf, "empty.txt", [])
+    tar_write_entry(mut buf, "a/b.txt", b"hello")
+    let exact512: Vec<u8> = Vec.filled<u8>(512, 0x33u8)
+    tar_write_entry(mut buf, "exact512.bin", exact512)
+    let over513: Vec<u8> = Vec.filled<u8>(513, 0x44u8)
+    tar_write_entry(mut buf, "over513.bin", over513)
+
+    // Path > 100 bytes that fits in USTAR prefix + name (<= 155 + 1 + <= 100)
+    let ustar_long: str = "accounts/epoch-000123/shard-dir-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sub-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/312345678.999999"
+    assert ustar_long.len() > 100 && ustar_long.len() < 255
+    tar_write_entry(mut buf, ustar_long, b"ustar-split-ok")
+
+    // Path > 260 bytes with > 100-char filename -> requires PAX 'x' extended header!
+    let pax_long_b = std.bytes.Bytes.new()
+    pax_long_b.push_str("deep/")
+    for _ in 0..140 { pax_long_b.push_byte('x') }
+    pax_long_b.push_byte('/')
+    for _ in 0..130 { pax_long_b.push_byte('y') }
+    pax_long_b.push_str(".bin")
+    let pax_long: str = pax_long_b.into_str()?
+    assert pax_long.len() > 270
+    tar_write_entry(mut buf, pax_long, b"pax-long-ok")
+
+    tar_finish(mut buf)
+    let raw = buf.into_vec()
+
+    let entries = tar_read_all(raw)?
+    assert entries.len() == 6
+    assert entries[0].0.path == "empty.txt" && entries[0].0.size == 0 && entries[0].1.len() == 0
+    assert entries[1].0.path == "a/b.txt" && std.bytes.eq(entries[1].1, b"hello")
+    assert entries[2].0.path == "exact512.bin" && std.bytes.eq(entries[2].1, exact512)
+    assert entries[3].0.path == "over513.bin" && std.bytes.eq(entries[3].1, over513)
+    assert entries[4].0.path == ustar_long && std.bytes.eq(entries[4].1, b"ustar-split-ok")
+    assert entries[5].0.path == pax_long && std.bytes.eq(entries[5].1, b"pax-long-ok")
+
+    // Stream 1 byte at a time AND 7 bytes at a time -> identical entries!
+    for step_sz in [1u64, 7u64, 513u64] {
+        let r = TarStreamReader.new()
+        let got_paths: Vec<str> = []
+        let got_sizes: Vec<u64> = []
+        let got_data: Vec<Vec<u8>> = []
+        let cur: Vec<u8> = []
+        let p: u64 = 0
+        while p < raw.len() {
+            let e: u64 = if p + step_sz < raw.len() { p + step_sz } else { raw.len() }
+            let chunk: [u8] = raw.view_of()[p..e]
+            let c: u64 = 0
+            loop {
+                match r.step(chunk, mut c)? {
+                    .NeedMore => break
+                    .EntryStart { header } => {
+                        got_paths.push(header.path)
+                        got_sizes.push(header.size)
+                        cur = []
+                    }
+                    .EntryData { from, to } => cur.push_bytes(chunk[from..to])
+                    .EntryEnd => got_data.push(std.mem.take(mut cur))
+                    .Eof => break
+                }
+            }
+            p = e
+        }
+        r.finish()?
+        assert r.finished && r.offset == raw.len()
+        assert got_paths.len() == 6
+        for i in 0..6 {
+            assert got_paths[i] == entries[i].0.path
+            assert got_sizes[i] == entries[i].0.size
+            assert std.bytes.eq(got_data[i], entries[i].1)
+        }
+    }
+}
+
+test "tar GNU LongName, PAX global+per-entry, base-256 size, and V7 typeflag" {
+    let raw = std.bytes.Bytes.new()
+
+    // 1. GNU LongName 'L' entry (125-char path) + V7 entry (typeflag = 0) + base-256 size (6 bytes)
+    let long_name: str = "gnu_dir_0123456789_0123456789_0123456789_0123456789/gnu_file_0123456789_0123456789_0123456789_0123456789.dat"
+    let ln_bytes: Vec<u8> = std.bytes.of_str(long_name)
+    ln_bytes.push(0u8)
+    let ln_sz_oct: [u8; 12] = b"00000000155\x00" // 0o155 == 109
+    assert ln_bytes.len() == 109
+    let h_long = test_tar_make_block(b"././@LongLink", ln_sz_oct, b"00000000000\x00", 'L', b"ustar  \x00", [])
+    raw.push_bytes(h_long)
+    raw.push_bytes(ln_bytes)
+    let pad_l: Vec<u8> = Vec.filled<u8>(512 - 109, 0u8)
+    raw.push_bytes(pad_l)
+
+    // Base-256 size = 6, negative base-256 mtime (clamped to 0), V7 typeflag 0
+    let b256_size: [u8; 12] = [0x80u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6u8]
+    let b256_neg_mt: [u8; 12] = [0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFEu8]
+    let h_entry1 = test_tar_make_block(b"truncated", b256_size, b256_neg_mt, 0u8, [], [])
+    raw.push_bytes(h_entry1)
+    raw.push_bytes(b"hello!")
+    let pad1: Vec<u8> = Vec.filled<u8>(512 - 6, 0u8)
+    raw.push_bytes(pad1)
+
+    // 2. PAX global 'g' sets mtime=1700000000; next entry inherits it; second entry overrides via PAX 'x'
+    let pax_g: [u8; 20] = b"20 mtime=1700000000\n"
+    let h_pax_g = test_tar_make_block(b"pax_global", b"00000000024\x00", b"00000000000\x00", 'g', b"ustar\x0000", [])
+    raw.push_bytes(h_pax_g)
+    raw.push_bytes(pax_g)
+    let pad_g: Vec<u8> = Vec.filled<u8>(512 - 20, 0u8)
+    raw.push_bytes(pad_g)
+
+    let h_entry2 = test_tar_make_block(b"inherits.txt", b"00000000003\x00", b"00000000001\x00", '0', b"ustar\x0000", [])
+    raw.push_bytes(h_entry2)
+    raw.push_bytes(b"abc")
+    let pad2: Vec<u8> = Vec.filled<u8>(512 - 3, 0u8)
+    raw.push_bytes(pad2)
+
+    let pax_x_real = std.bytes.Bytes.new()
+    pax_x_real.push_str("16 path=pax.bin\n")
+    pax_x_real.push_str("10 size=4\n")
+    pax_x_real.push_str("14 mtime=99.5\n")
+    let pax_x_vec = pax_x_real.into_vec()
+    assert pax_x_vec.len() == 40 // 0o50
+    let h_pax_x = test_tar_make_block(b"pax_local", b"00000000050\x00", b"00000000000\x00", 'x', b"ustar\x0000", [])
+    raw.push_bytes(h_pax_x)
+    raw.push_bytes(pax_x_vec)
+    let pad_x: Vec<u8> = Vec.filled<u8>(512 - 40, 0u8)
+    raw.push_bytes(pad_x)
+
+    // Header size=0 overridden by PAX size=4!
+    let h_entry3 = test_tar_make_block(b"ignored_name", b"00000000000\x00", b"00000000000\x00", '0', b"ustar\x0000", [])
+    raw.push_bytes(h_entry3)
+    raw.push_bytes(b"WXYZ")
+    let pad3: Vec<u8> = Vec.filled<u8>(512 - 4, 0u8)
+    raw.push_bytes(pad3)
+
+    tar_finish(mut raw)
+    let out = tar_read_all(raw.view_of())?
+    assert out.len() == 3
+    assert out[0].0.path == long_name
+    assert out[0].0.entry_type == '0'
+    assert out[0].0.mtime == 0
+    assert std.bytes.eq(out[0].1, b"hello!")
+
+    assert out[1].0.path == "inherits.txt"
+    assert out[1].0.mtime == 1_700_000_000
+    assert std.bytes.eq(out[1].1, b"abc")
+
+    assert out[2].0.path == "pax.bin"
+    assert out[2].0.size == 4
+    assert out[2].0.mtime == 99
+    assert std.bytes.eq(out[2].1, b"WXYZ")
+}
+
+test "tar hostile headers, missing EOF markers, checksum, and path safety" {
+    // Build a valid tar first
+    let b = std.bytes.Bytes.new()
+    tar_write_entry(mut b, "version", b"1.2.0")
+    tar_finish(mut b)
+    let good = b.into_vec()
+
+    // Empty -> Truncated
+    assert (try tar_read_all([])) is .Err(.Truncated)
+    // Missing end marker (no zero blocks) -> Truncated
+    assert (try tar_read_all(good.view_of()[0..(good.len() - 1024)])) is .Err(.Truncated)
+    // Half end marker (only one 512-byte zero block) -> Truncated
+    assert (try tar_read_all(good.view_of()[0..(good.len() - 512)])) is .Err(.Truncated)
+
+    // Non-zero block after single zero block -> CorruptData
+    let bad_eof = good.clone()
+    bad_eof[good.len() - 512] = 0x42u8
+    assert (try tar_read_all(bad_eof)) is .Err(.CorruptData { .. })
+
+    // Corrupted checksum -> CorruptData
+    let bad_ck = good.clone()
+    bad_ck[0] = 'X'
+    assert (try tar_read_all(bad_ck)) is .Err(.CorruptData { .. })
+
+    // Hostile huge size in header (7 GiB in a 1536-byte buffer) -> OutputLimit without allocating!
+    let huge_buf = std.bytes.Bytes.new()
+    let h_huge = test_tar_make_block(b"bomb.bin", b"70000000000\x00", b"00000000000\x00", '0', b"ustar\x0000", [])
+    huge_buf.push_bytes(h_huge)
+    tar_finish(mut huge_buf)
+    assert (try tar_read_all(huge_buf.view_of())) is .Err(.OutputLimit { .. })
+
+    // Hostile huge GNU LongName metadata (> 1 MiB) -> OutputLimit
+    let huge_meta = std.bytes.Bytes.new()
+    let h_hmeta = test_tar_make_block(b"././@LongLink", b"00010000000\x00", b"00000000000\x00", 'L', b"ustar  \x00", [])
+    huge_meta.push_bytes(h_hmeta)
+    tar_finish(mut huge_meta)
+    assert (try tar_read_all(huge_meta.view_of())) is .Err(.OutputLimit { limit: TAR_MAX_META_SIZE })
+
+    // Path safety checks
+    assert tar_path_is_safe("accounts/312345.0")
+    assert tar_path_is_safe("snapshots/100/100")
+    assert !tar_path_is_safe("")
+    assert !tar_path_is_safe("/etc/passwd")
+    assert !tar_path_is_safe("../escape")
+    assert !tar_path_is_safe("accounts/../../escape")
+    assert !tar_path_is_safe("accounts/..")
+
+    // Dangling GNU LongName 'L' right before EOF -> CorruptData
+    let dangling = std.bytes.Bytes.new()
+    let h_d = test_tar_make_block(b"././@LongLink", b"00000000005\x00", b"00000000000\x00", 'L', b"ustar  \x00", [])
+    dangling.push_bytes(h_d)
+    dangling.push_bytes(b"abc\x00\x00")
+    let pad_d: Vec<u8> = Vec.filled<u8>(512 - 5, 0u8)
+    dangling.push_bytes(pad_d)
+    tar_finish(mut dangling)
+    assert (try tar_read_all(dangling.view_of())) is .Err(.CorruptData { .. })
+
+    // Malformed PAX records (missing newline, bad length, embedded NUL, bad mtime)
+    let bad_pax = std.bytes.Bytes.new()
+    let h_bp = test_tar_make_block(b"pax", b"00000000014\x00", b"00000000000\x00", 'x', b"ustar\x0000", [])
+    bad_pax.push_bytes(h_bp)
+    bad_pax.push_bytes(b"12 path=a\x00b\n") // 12 bytes (0o14) with interior NUL
+    let pad_bp: Vec<u8> = Vec.filled<u8>(512 - 12, 0u8)
+    bad_pax.push_bytes(pad_bp)
+    let h_bp_file = test_tar_make_block(b"f", b"00000000000\x00", b"00000000000\x00", '0', b"ustar\x0000", [])
+    bad_pax.push_bytes(h_bp_file)
+    tar_finish(mut bad_pax)
+    assert (try tar_read_all(bad_pax.view_of())) is .Err(.CorruptData { .. })
+}
+
+test "tar cross-check real GNU tar --format=gnu, posix, and ustar archives" {
+    let want_long_path: str = "ggggggggggggggggggggggggggggggggggggggggggggggggggggggg/hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh.bin"
+    let want_ustar_path: str = "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu/vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv.txt"
+
+    // 1. Real GNU tar --format=gnu (10 KiB with GNU 'L' LongName + trailing zero blocks)
+    let gnu_zst = pack_hex(
+        "28b52ffd600027650500d2071a1b80b73ac066696825c63e12c282b28ab18e6d2ba38445616710800c80014324c188631cb85f43e44456ced2ef206c4482912cc54daa52b5cfddc602bb749726dbafa62ffb285021bd54208c694c642559d2996c67aacf644dff5f29f6ff69e8c3bd864e905042011900fd0f7a40011548c31aca698082a17000425d026980b0150ae0ce00d90007081306cefb07545d20e1c0c93440d9507800c20f4072e001ac1ae058b98c998012"
+    )?
+    let gnu_raw = zstd_decompress(gnu_zst, 65_536)?
+    assert gnu_raw.len() == 10_240
+    let gnu_entries = tar_read_all(gnu_raw)?
+    assert gnu_entries.len() == 1
+    assert gnu_entries[0].0.path == want_long_path
+    assert std.bytes.eq(gnu_entries[0].1, b"real-gnu-tar-longname-payload!")
+
+    // 2. Real GNU tar --format=posix (10 KiB with PAX 'x' path + fractional mtime/atime/ctime)
+    let pax_zst = pack_hex(
+        "28b52ffd6000279d0600120a211f70b5d50190c6cdc0d5186895844e1f7a7583d9966c955bf2793da6d73d410600843e28058d406fe908e34141b2276a22444a3f49f09826f9d17d528cbfda0eacc6beadf5ba23b15bc72a5afa1d73475be42d86b99cf3201a92022285d988b378f557d993693471f4ea89afcc8d255ecb6b7515ffaa14fbff82c1c847e81790680103c21e002821e78134aca19c0628180a0720d409a406f480062b0f003103a401ea5313728e00140810c8b31785af08007e8165c0af82b21ee010403860e04473409d012e9d1564c17000fceb0458"
+    )?
+    let pax_raw = zstd_decompress(pax_zst, 65_536)?
+    assert pax_raw.len() == 10_240
+    let pax_entries = tar_read_all(pax_raw)?
+    assert pax_entries.len() == 1
+    assert pax_entries[0].0.path == want_long_path
+    assert pax_entries[0].0.mtime == 1_798_680_027
+    assert std.bytes.eq(pax_entries[0].1, b"real-gnu-tar-longname-payload!")
+
+    // 3. Real GNU tar --format=ustar (10 KiB with USTAR prefix + name split) + push_with callback API
+    let ustar_zst = pack_hex(
+        "28b52ffd60002775030002c5111790a73a1656ae75f16a849a994384481192d045db1dd01401c21ad461d7280a09b135865ac4fc9c507b83df6c5d7b3ec04731f3463ca6a01254e282d74332cdffdb154e4010010e00d005f000e43a58971e90320049000243e100b05500a40198054c562c0390fa27c002"
+    )?
+    let ustar_raw = zstd_decompress(ustar_zst, 65_536)?
+    let r = TarStreamReader.new()
+    let seen_paths: Vec<str> = []
+    let seen_data: Vec<u8> = []
+    let ends: u64 = 0
+    r.push_with(
+        ustar_raw,
+        { h => seen_paths.push(h.path.clone()) },
+        { d => seen_data.push_bytes(d) },
+        { => ends += 1 }
+    )?
+    r.finish()?
+    assert seen_paths.len() == 1
+    assert seen_paths[0] == want_ustar_path
+    assert ends == 1
+    assert std.bytes.eq(seen_data, b"real-ustar-prefix-payload!")
+}

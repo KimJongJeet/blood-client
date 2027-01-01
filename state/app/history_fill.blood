@@ -1,0 +1,425 @@
+/// Completes the own history from the server beside this one (`HISTORY_OLDER_URL`).
+///
+/// A program that starts again never hears how the transactions of about 500 blocks ended: the peers tell it for the last 300 blocks and the
+/// engine for its last 400. The blocks themselves are read again, so their transactions stand there without an ending and without balances.
+/// These threads look for them behind the tip, ask the other server for their blocks and write down what it says. The newest come first.
+namespace state_app
+
+/// Up to here the peers and the judge still bring what is missing by themselves.
+priv const FILL_BEHIND_TIP: u64 = 1_500
+priv const FILL_THREADS: u64 = 4
+/// So many slots a thread takes at once.
+priv const FILL_PART: u64 = 16
+/// A block that lacks fewer than this is not worth the question. Of some transactions the engine tells nothing, and nobody else either.
+priv const FILL_FEW: u64 = 8
+priv const FILL_TIMEOUT_MS: u64 = 10_000
+priv const FILL_LOOK_EVERY_NS: u64 = 5_000_000_000
+priv const FILL_REST_NS: u64 = 10_000_000_000
+priv const FILL_TRIES: u64 = 3
+priv const FILL_SAY_EVERY_NS: u64 = 60_000_000_000
+/// The other server has counted two witnesses for every ending that it tells, so its word counts for both of them.
+priv const FILL_WITNESS: str = "older-history"
+priv const FILL_WITNESS_AGAIN: str = "older-history-again"
+
+/// Everything from `low` to `high` has been given out.
+priv struct FillPlan {
+    low: u64
+    high: u64
+    looked: u64
+    asked: u64
+    endings: u64
+    balances: u64
+    refused: u64
+    said_ns: u64
+}
+
+priv struct FillOutcome {
+    asked: bool
+    endings: u64
+    balances: u64
+    failed: bool
+}
+
+priv linear struct FillArg {
+    older: rpc_chain.HistoryOlderClient
+    plan_lock: std.sync.Shared<std.sync.Mutex<FillPlan>>
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_fill_arg(move arg: FillArg) {
+    let FillArg { older: _, plan_lock, hist_lock, hist_write_lock, stop_flag } = move arg
+    std.sync.Shared.release_mutex(move plan_lock)
+    std.sync.Shared.release_mutex(move hist_lock)
+    std.sync.Shared.release_mutex(move hist_write_lock)
+    stop_flag.release()
+}
+
+/// Starts the threads into `into`. Without an older server there is nobody to ask, and none starts.
+priv fn start_history_fill(
+    older: rpc_chain.HistoryOlderClient,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    stop_flag: evloop.StopFlag,
+    mut into: Vec<std.sys.Thread<u64>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    if !older.is_enabled() {
+        return
+    }
+    let plan_lock = std.sync.Shared.new_mutex(FillPlan {
+        low: 0u64,
+        high: 0u64,
+        looked: 0u64,
+        asked: 0u64,
+        endings: 0u64,
+        balances: 0u64,
+        refused: 0u64,
+        said_ns: std.sys.Clock.now(),
+    })
+    defer std.sync.Shared.release_mutex(move plan_lock)
+    for i in 0u64..FILL_THREADS {
+        let arg = FillArg {
+            older: rpc_chain.HistoryOlderClient.with_timeout_ms(older.base_url, FILL_TIMEOUT_MS),
+            plan_lock: plan_lock.share(),
+            hist_lock: hist_lock.share(),
+            hist_write_lock: hist_write_lock.share(),
+            stop_flag: stop_flag.share(),
+        }
+        match std.sys.Thread.spawn(
+            move arg,
+            std.sys.Thread.Options { name: .Some("history-fill-${i}"), stack_bytes: .None },
+            fill_entry,
+        ) {
+            .Ok(t) => into.push_linear(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => release_fill_arg(move ret),
+        }
+    }
+}
+
+priv fn fill_entry(
+    move arg: FillArg,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let FillArg { older, plan_lock, hist_lock, hist_write_lock, stop_flag } = move arg
+    defer std.sync.Shared.release_mutex(move plan_lock)
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move hist_write_lock)
+    defer stop_flag.release()
+
+    let looked: u64 = 0u64
+    while !stop_flag.is_stopped() {
+        let slots = fill_next_slots(plan_lock, hist_lock)
+        if slots.is_empty() {
+            let _ = lr_sleep_interruptible(FILL_LOOK_EVERY_NS, stop_flag)
+            continue
+        }
+        for i in 0u64..slots.len() {
+            // The newest first, in a part as well.
+            let slot = slots[slots.len() - 1u64 - i]
+            let tries: u64 = 0u64
+            while !stop_flag.is_stopped() {
+                let got = fill_block(slot, older, hist_lock, hist_write_lock)
+                tries += 1u64
+                let is_over = !got.failed || tries >= FILL_TRIES
+                if is_over {
+                    looked += 1u64
+                    fill_count(plan_lock, got)
+                    break
+                }
+                let _ = lr_sleep_interruptible(FILL_REST_NS, stop_flag)
+            }
+        }
+    }
+    looked
+}
+
+/// Adds up what was done, and says it once a minute if there was anything.
+priv fn fill_count(
+    plan_lock: std.sync.Shared<std.sync.Mutex<FillPlan>>,
+    got: FillOutcome,
+) needs { std.sys.Clock, std.sys.Stdio } {
+    let now_ns = std.sys.Clock.now()
+    let line: Option<str> = plan_lock.with_mutex { mut p =>
+        p.looked += 1u64
+        if got.asked { p.asked += 1u64 }
+        if got.failed { p.refused += 1u64 }
+        p.endings += got.endings
+        p.balances += got.balances
+        if now_ns < p.said_ns.saturating_add(FILL_SAY_EVERY_NS) {
+            return .None
+        }
+        let said: Option<str> = if p.asked > 0u64 {
+            .Some("history completed from the server beside this one: blocks_looked_at=${p.looked} asked=${p.asked} endings=${p.endings} balances=${p.balances} refused=${p.refused} from=${p.low} to=${p.high}")
+        } else {
+            .None
+        }
+        p.looked = 0u64
+        p.asked = 0u64
+        p.endings = 0u64
+        p.balances = 0u64
+        p.refused = 0u64
+        p.said_ns = now_ns
+        move said
+    }
+    if line is .Some(l) {
+        std.sys.Stdio.eprintln(l)
+    }
+}
+
+/// The next blocks to look at: what has come behind the tip since the last time, otherwise the ones before everything that was looked at.
+priv fn fill_next_slots(
+    plan_lock: std.sync.Shared<std.sync.Mutex<FillPlan>>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+) -> Vec<u64> {
+    let (first, tip) = hist_lock.with_mutex { h => (h.first_available_slot(), h.tip_slot()) }
+    if first == 0u64 || tip <= FILL_BEHIND_TIP || tip - FILL_BEHIND_TIP < first {
+        return []
+    }
+    let newest = tip - FILL_BEHIND_TIP
+    let (from, to): (u64, u64) = plan_lock.with_mutex { mut p =>
+        if p.high == 0u64 {
+            p.high = newest
+            p.low = newest + 1u64
+        }
+        if p.high < newest {
+            let from_new = p.high + 1u64
+            p.high = std.num.min(newest, p.high + FILL_PART)
+            (from_new, p.high)
+        } else if p.low > first {
+            let to_old = p.low - 1u64
+            p.low = std.num.max(first, std.u64.saturating_sub(p.low, FILL_PART))
+            (p.low, to_old)
+        } else {
+            (0u64, 0u64)
+        }
+    }
+    if to == 0u64 {
+        return []
+    }
+    hist_lock.with_mutex { h =>
+        match try h.blocks_in_range(from, to, FILL_PART) {
+            .Ok(slots) => move slots,
+            .Err(_) => [],
+        }
+    }
+}
+
+priv fn fill_block(
+    slot: u64,
+    older: rpc_chain.HistoryOlderClient,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+) -> FillOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Threads } {
+    let nothing = FillOutcome { asked: false, endings: 0u64, balances: 0u64, failed: false }
+    let known: Option<codec.Key> = hist_lock.with_mutex { h =>
+        if !h.keeps_effects_of(slot) {
+            return .None
+        }
+        match h.block_meta_at(slot) {
+            .Some((_, bh, _)) => .Some(bh),
+            .None => .None,
+        }
+    }
+    let .Some(blockhash) = known else { return nothing }
+    let .Some(blk) = eng_load_block_offlock(slot, blockhash, hist_lock) else { return nothing }
+
+    // 1. What is missing.
+    let ranks: Vec<u32> = Vec.with_capacity(blk.txs.len())
+    for ti in 0u64..blk.txs.len() {
+        ranks.push(blk.txs[ti].rank)
+    }
+    let (has_ending, has_balances, probe_opt) = hist_lock.with_mutex { h =>
+        let ended: Vec<bool> = Vec.with_capacity(ranks.len())
+        for i in 0u64..ranks.len() {
+            ended.push(!(h.get_tx_result(slot, blockhash, ranks[i]) is .Unknown))
+        }
+        let (present, probe) = h.prepare_slot_effects_exist_check(slot, ranks.view_of())
+        (move ended, move present, move probe)
+    }
+    if move probe_opt is .Some(probe) {
+        history.probe_slot_effects_bsei_offlock(probe, ranks.view_of(), mut has_balances)
+    }
+    let missing: u64 = 0u64
+    for i in 0u64..ranks.len() {
+        if !has_ending[i] || !has_balances[i] {
+            missing += 1u64
+        }
+    }
+    if missing < FILL_FEW {
+        return nothing
+    }
+
+    // 2. What the other server says about this block.
+    let form: codec.JsonValue = .Object([
+        ("encoding", .Str("base64")),
+        ("transactionDetails", .Str("full")),
+        ("rewards", .Bool(false)),
+        ("maxSupportedTransactionVersion", .Uint(1u64)),
+        ("commitment", .Str("confirmed")),
+    ])
+    let told = match try older.call_jsonrpc("getBlock", .Array([.Uint(slot), move form])) {
+        .Ok(out) => move out,
+        .Err(e) => {
+            // A block that it does not have is no failure.
+            return FillOutcome {
+                asked: true,
+                endings: 0u64,
+                balances: 0u64,
+                failed: e.code == rpc_chain.ERR_OLDER_HISTORY_UNAVAILABLE,
+            }
+        },
+    }
+    let asked_only = FillOutcome { asked: true, endings: 0u64, balances: 0u64, failed: false }
+    let is_same = match told.result.get_field_view("blockhash") {
+        .Some(.Str(s)) => s == codec.key_to_base58(blockhash),
+        _ => false,
+    }
+    if !is_same {
+        return asked_only
+    }
+    let .Some(.Array(theirs)) = told.result.get_field_view("transactions") else { return asked_only }
+    let place_of: Map<str, u64> = Map.with_capacity(theirs.len())
+    for i in 0u64..theirs.len() {
+        if fill_text_of(theirs[i]) is .Some(text) {
+            place_of.insert(move text, i)
+        }
+    }
+
+    // 3. Only what is missing is taken from it.
+    let endings: Vec<history.ToldEnding> = []
+    let balances: Vec<(u64, u32, history.TxEffect)> = []
+    for i in 0u64..ranks.len() {
+        if has_ending[i] && has_balances[i] {
+            continue
+        }
+        let text = codec.base64_encode(blk.txs[i].raw_tx.view_of())
+        let .Some(place) = place_of.get_cloned(text) else { continue }
+        let .Some(meta) = theirs[place].get_field_view("meta") else { continue }
+        if !(meta is .Object(_)) {
+            continue
+        }
+        let err_json: Option<str> = match meta.get_field_view("err") {
+            .Some(.Null) | .None => .None,
+            .Some(e) => .Some(codec.json_to_str(e)),
+        }
+        if !has_ending[i] {
+            endings.push(history.ToldEnding {
+                rank: ranks[i],
+                sig_prefix: eng_sig_prefix20(blk.txs[i].signature),
+                err_json: eng_clone_opt_str(err_json),
+            })
+        }
+        if !has_balances[i] {
+            if fill_effect_of(meta, eng_clone_opt_str(err_json)) is .Some(eff) {
+                balances.push((slot, ranks[i], move eff))
+            }
+        }
+    }
+
+    // 4. The endings first: balances count only where the ending is known.
+    if !endings.is_empty() {
+        let is_new = hist_lock.with_mutex { mut h =>
+            let once = h.record_peer_block(FILL_WITNESS, slot, blockhash, endings.view_of())
+            let again = h.record_peer_block(FILL_WITNESS_AGAIN, slot, blockhash, endings.view_of())
+            once || again
+        }
+        if is_new {
+            fill_write_endings(hist_lock, hist_write_lock)
+        }
+    }
+    let wrote: u64 = 0u64
+    if !balances.is_empty() {
+        let one_slot: [u64; 1] = [slot]
+        let (n, needs_meta, _) = eng_flush_persist_chunk(one_slot, balances.view_of(), hist_lock, hist_write_lock)
+        wrote = n
+        if needs_meta {
+            let _ = eng_flush_pending_effects_meta_sync(hist_lock, hist_write_lock)
+        }
+    }
+    FillOutcome { asked: true, endings: endings.len(), balances: wrote, failed: false }
+}
+
+priv fn fill_write_endings(
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+) needs { std.sys.Fs } {
+    hist_write_lock.with_mutex { _ =>
+        let pending = hist_lock.with_mutex { mut h => h.prepare_settled_sync_offlock() }
+        if (try history.flush_pending_history_sync_offlock(move pending)) is .Ok(fin) {
+            hist_lock.with_mutex { mut h =>
+                let _ = h.finish_history_sync(fin)
+            }
+        }
+    }
+}
+
+/// The whole transaction as the other server writes it, in base64. The own bytes give the same text, whatever version it is.
+priv fn fill_text_of(entry: codec.JsonValue) -> Option<str> {
+    let .Some(.Array(parts)) = entry.get_field_view("transaction") else { return .None }
+    if parts.is_empty() {
+        return .None
+    }
+    match parts[0] {
+        .Str(text) => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn fill_numbers(v: codec.JsonValue, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if v.get_field_view(name) is .Some(.Array(xs)) {
+        for i in 0u64..xs.len() {
+            if xs[i].as_u64() is .Some(n) {
+                out.push(n)
+            }
+        }
+    }
+    out
+}
+
+priv fn fill_text_field(v: codec.JsonValue, name: str) -> Option<str> {
+    match v.get_field_view(name) {
+        .Some(.Null) | .None => .None,
+        .Some(x) => .Some(codec.json_to_str(x)),
+    }
+}
+
+/// `meta` of an answer as the history keeps it. `.None` when the other server has no balances of it either.
+priv fn fill_effect_of(meta: codec.JsonValue, move err_json: Option<str>) -> Option<history.TxEffect> {
+    let before = fill_numbers(meta, "preBalances")
+    let after = fill_numbers(meta, "postBalances")
+    if before.is_empty() || before.len() != after.len() {
+        return .None
+    }
+    let .Some(fee_field) = meta.get_field_view("fee") else { return .None }
+    let .Some(fee) = fee_field.as_u64() else { return .None }
+    let log_messages: Option<Vec<str>> = match meta.get_field_view("logMessages") {
+        .Some(.Array(xs)) => {
+            let lines: Vec<str> = Vec.with_capacity(xs.len())
+            for i in 0u64..xs.len() {
+                if xs[i] is .Str(l) {
+                    lines.push(l.clone())
+                }
+            }
+            .Some(move lines)
+        },
+        _ => .None,
+    }
+    let compute_units: Option<u64> = match meta.get_field_view("computeUnitsConsumed") {
+        .Some(n) => n.as_u64(),
+        .None => .None,
+    }
+    .Some(history.TxEffect {
+        fee,
+        err_json: move err_json,
+        pre_balances: move before,
+        post_balances: move after,
+        pre_token_balances_json: fill_text_field(meta, "preTokenBalances") ?? "[]",
+        post_token_balances_json: fill_text_field(meta, "postTokenBalances") ?? "[]",
+        log_messages: move log_messages,
+        inner_instructions_json: fill_text_field(meta, "innerInstructions"),
+        compute_units,
+        return_data_json: fill_text_field(meta, "returnData"),
+        verified: true,
+    })
+}

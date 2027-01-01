@@ -1,0 +1,1019 @@
+// Independent adversarial review tests for `accounts`.
+namespace accounts
+
+priv fn rev_key(shard: u64, seq: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = ((shard >> 2u64) & 0xffu64).to_u8()
+    b[1] = (((shard & 3u64) << 6u64) | ((seq >> 24u64) & 0x3fu64)).to_u8()
+    b[2] = ((seq >> 16u64) & 0xffu64).to_u8()
+    b[3] = ((seq >> 8u64) & 0xffu64).to_u8()
+    b[4] = (seq & 0xffu64).to_u8()
+    b[31] = ((seq * 53u64 + 7u64) & 0xffu64).to_u8()
+    codec.Key { bytes: b }
+}
+
+priv fn rev_acct(lamports: u64, owner_tag: u8, executable: bool, rent_epoch: u64, data: Vec<u8>) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports,
+        owner: codec.Key { bytes: [owner_tag; 32] },
+        executable,
+        rent_epoch,
+        data: std.slice.to_vec(data.view_of()),
+    }
+}
+
+priv fn rev_pattern(len: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push(((i & 0xffu64).to_u8()).wrapping_add(seed))
+        i += 1u64
+    }
+    out
+}
+
+priv fn rev_lthash(rows: [(codec.Key, codec.StoredAccount)]) -> hash.LtHash {
+    let h: hash.LtHash = hash.LtHash.identity()
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if rows[i].1.lamports > 0u64 {
+            h.add_account(
+                rows[i].0.bytes,
+                rows[i].1.owner.bytes,
+                rows[i].1.lamports,
+                rows[i].1.executable,
+                rows[i].1.data.view_of(),
+            )
+        }
+        i += 1u64
+    }
+    h
+}
+
+test "BSBA unsorted and sorted duplicate rows, zero-lamport overrides, and shard bounds" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-rev-dups-")?
+        defer tmp.close_quiet()
+
+        let store: AccountStore = AccountStore.open(tmp.path())?
+
+        // Shard 0: unsorted rows with duplicate live->live, live->0-lamport, 0-lamport->live.
+        let k0_a = rev_key(0u64, 10u64)
+        let k0_b = rev_key(0u64, 20u64)
+        let k0_c = rev_key(0u64, 30u64)
+        let k0_a_final = rev_acct(2222u64, 2u8, true, 5u64, rev_pattern(32u64, 2u8))
+        let k0_c_final = rev_acct(3333u64, 3u8, false, 6u64, rev_pattern(48u64, 3u8))
+
+        let shard0_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k0_c, rev_acct(0u64, 3u8, false, 1u64, rev_pattern(16u64, 1u8))),
+            (k0_a, rev_acct(1111u64, 1u8, false, 1u64, rev_pattern(16u64, 1u8))),
+            (k0_b, rev_acct(9999u64, 9u8, false, 2u64, rev_pattern(16u64, 9u8))),
+            (k0_a, clone_stored_account(k0_a_final)),
+            (k0_b, rev_acct(0u64, 9u8, false, 3u64, Vec.new<u8>())),
+            (k0_c, clone_stored_account(k0_c_final)),
+        ]
+        store.write_base_shard(0u64, shard0_rows)?
+
+        // Shard 1023: already-sorted duplicate keys (exercises need_sort == false && has_dups_or_zero == true).
+        let k1023_a = rev_key(1023u64, 1u64)
+        let k1023_b = rev_key(1023u64, 2u64)
+        let k1023_a_final = rev_acct(7777u64, 7u8, true, 9u64, rev_pattern(64u64, 7u8))
+        let shard1023_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k1023_a, rev_acct(100u64, 1u8, false, 1u64, Vec.new<u8>())),
+            (k1023_a, clone_stored_account(k1023_a_final)),
+            (k1023_b, rev_acct(500u64, 2u8, false, 1u64, Vec.new<u8>())),
+            (k1023_b, rev_acct(0u64, 2u8, false, 1u64, Vec.new<u8>())),
+        ]
+        store.write_base_shard(1023u64, shard1023_rows)?
+
+        // Out-of-range shard 1024 rejected cleanly.
+        let bad_shard = try {
+            store.write_base_shard(1024u64, [])?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert bad_shard
+
+        let live_expected: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k0_a, clone_stored_account(k0_a_final)),
+            (k0_c, clone_stored_account(k0_c_final)),
+            (k1023_a, clone_stored_account(k1023_a_final)),
+        ]
+        let exp_lth = rev_lthash(live_expected.view_of())
+        store.commit_full_base(500u64, exp_lth)?
+        assert store.verify_full_lthash()? == exp_lth
+
+        // Reopen and verify exact surviving keys and absence of 0-lamport overridden keys.
+        let reopened = AccountStore.open(tmp.path())?
+        assert reopened.verify_full_lthash()? == exp_lth
+        if reopened.get(k0_a)? is .Some(g) { assert stored_account_eq(g, k0_a_final) } else { assert false }
+        assert reopened.get(k0_b)? is .None
+        if reopened.get(k0_c)? is .Some(g) { assert stored_account_eq(g, k0_c_final) } else { assert false }
+        if reopened.get(k1023_a)? is .Some(g) { assert stored_account_eq(g, k1023_a_final) } else { assert false }
+        assert reopened.get(k1023_b)? is .None
+    }
+}
+
+test "16 KiB exact page boundaries, exact 10 MiB payload, and >10 MiB rejection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-rev-bounds-")?
+        defer tmp.close_quiet()
+
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        let shard: u64 = 17u64
+
+        // Construct exact boundary rows:
+        // - 192 zero-data rows (192 * 85 = 16,320 B <= 16,384) on page 0
+        // - 1 row of exact 16,384 B (data = 16,299 B) on page 1
+        // - 1 row of 16,385 B (data = 16,300 B, BASE_PAGE_BYTES + 1) on page 2
+        // - 2 rows of 8,192 B each (data = 8,107 B, sum = exact 16,384 B) on page 3
+        // - 1 row of exact 10 MiB (10,485,760 B) on page 4
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+        let i: u64 = 0u64
+        while i < 192u64 {
+            rows.push((rev_key(shard, 1u64 + i), rev_acct(1000u64 + i, 1u8, false, i, Vec.new<u8>())))
+            i += 1u64
+        }
+        let k_exact16k = rev_key(shard, 500u64)
+        let a_exact16k = rev_acct(20_000u64, 2u8, false, 10u64, rev_pattern(16_299u64, 11u8))
+        let k_over16k = rev_key(shard, 501u64)
+        let a_over16k = rev_acct(20_001u64, 2u8, true, 11u64, rev_pattern(16_300u64, 22u8))
+        let k_half_a = rev_key(shard, 502u64)
+        let a_half_a = rev_acct(20_002u64, 3u8, false, 12u64, rev_pattern(8_107u64, 33u8))
+        let k_half_b = rev_key(shard, 503u64)
+        let a_half_b = rev_acct(20_003u64, 3u8, false, 13u64, rev_pattern(8_107u64, 44u8))
+        let k_10mb_base = rev_key(shard, 504u64)
+        let a_10mb_base = rev_acct(50_000_000u64, 4u8, false, 14u64, Vec.filled(codec.MAX_ACCOUNT_DATA_LEN, 0x5au8))
+
+        rows.push((k_exact16k, clone_stored_account(a_exact16k)))
+        rows.push((k_over16k, clone_stored_account(a_over16k)))
+        rows.push((k_half_a, clone_stored_account(a_half_a)))
+        rows.push((k_half_b, clone_stored_account(a_half_b)))
+        rows.push((k_10mb_base, clone_stored_account(a_10mb_base)))
+
+        // Reject > 10 MiB (10,485,761 bytes) in write_base_shard cleanly.
+        let oversized_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (rev_key(shard, 900u64), rev_acct(100u64, 1u8, false, 1u64, Vec.filled(codec.MAX_ACCOUNT_DATA_LEN + 1u64, 1u8))),
+        ]
+        let base_oversized_rejected = try {
+            store.write_base_shard(shard, oversized_rows)?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert base_oversized_rejected
+
+        let exp_lth = rev_lthash(rows.view_of())
+        store.write_base_shard(shard, rows)?
+        assert store.shard_page_count(shard) == 5u64
+        store.commit_full_base(100u64, exp_lth)?
+        assert store.verify_full_lthash()? == exp_lth
+
+        // Reject > 10 MiB in apply_layer (even when lamports == 0 and duplicated with a valid entry!)
+        // with zero state mutation.
+        let k_log_bad = rev_key(shard, 600u64)
+        let layer_oversized_rejected = try {
+            let _ = store.apply_layer(LayerBatch {
+                base_slot: 100u64,
+                slot: 110u64,
+                changes: [
+                    AccountChange { key: k_log_bad, account: .Some(rev_acct(0u64, 1u8, false, 0u64, Vec.filled(codec.MAX_ACCOUNT_DATA_LEN + 1u64, 2u8))) },
+                    AccountChange { key: k_log_bad, account: .None },
+                ],
+                expected_lthash: .None,
+            })?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert layer_oversized_rejected
+        assert store.exact_slot() == 100u64
+
+        // Accept exact 10 MiB account in Change Log (`apply_layer`) + verify across reopen!
+        let k_10mb_log = rev_key(shard, 601u64)
+        let a_10mb_log = rev_acct(99_000_000u64, 5u8, true, 15u64, Vec.filled(codec.MAX_ACCOUNT_DATA_LEN, 0xa5u8))
+        let exp_lth2 = clone_lthash(exp_lth)
+        exp_lth2.add_account(k_10mb_log.bytes, a_10mb_log.owner.bytes, a_10mb_log.lamports, a_10mb_log.executable, a_10mb_log.data.view_of())
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 110u64,
+            changes: [AccountChange { key: k_10mb_log, account: .Some(clone_stored_account(a_10mb_log)) }],
+            expected_lthash: .Some(clone_lthash(exp_lth2)),
+        })?
+
+        let reopened = AccountStore.open(tmp.path())?
+        assert reopened.exact_slot() == 110u64
+        assert reopened.verify_full_lthash()? == exp_lth2
+        if reopened.get(k_exact16k)? is .Some(g) { assert stored_account_eq(g, a_exact16k) } else { assert false }
+        if reopened.get(k_over16k)? is .Some(g) { assert stored_account_eq(g, a_over16k) } else { assert false }
+        if reopened.get(k_half_a)? is .Some(g) { assert stored_account_eq(g, a_half_a) } else { assert false }
+        if reopened.get(k_half_b)? is .Some(g) { assert stored_account_eq(g, a_half_b) } else { assert false }
+        if reopened.get(k_10mb_base)? is .Some(g) { assert g.data.len() == codec.MAX_ACCOUNT_DATA_LEN } else { assert false }
+        if reopened.get(k_10mb_log)? is .Some(g) { assert g.data.len() == codec.MAX_ACCOUNT_DATA_LEN } else { assert false }
+    }
+}
+
+test "apply_layer LtHash mismatch causes zero disk/descriptor/RAM mutation and allows clean retry" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-rev-nomut-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        let k1 = rev_key(10u64, 1u64)
+        let k2 = rev_key(10u64, 2u64)
+        let a1 = rev_acct(10_000u64, 1u8, false, 1u64, rev_pattern(64u64, 1u8))
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = [(k1, clone_stored_account(a1))]
+        let base_lth = rev_lthash(base_rows.view_of())
+        store.write_base_shard(10u64, base_rows)?
+        store.commit_full_base(100u64, base_lth)?
+
+        // First valid layer creates log_00000000.bin.
+        let a2 = rev_acct(20_000u64, 2u8, false, 2u64, rev_pattern(80u64, 2u8))
+        let lth110 = clone_lthash(base_lth)
+        lth110.add_account(k2.bytes, a2.owner.bytes, a2.lamports, a2.executable, a2.data.view_of())
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 110u64,
+            changes: [AccountChange { key: k2, account: .Some(clone_stored_account(a2)) }],
+            expected_lthash: .Some(clone_lthash(lth110)),
+        })?
+
+        // Snapshot exact disk bytes of descriptor and log_0 before bad layer.
+        let desc_path = std.path.join(tmp.path(), DESCRIPTOR_FILE)
+        let log_path = std.path.join(tmp.path(), log_segment_filename(0u64))
+        let desc_before = std.sys.Fs.read(desc_path)?
+        let log_before = std.sys.Fs.read(log_path)?
+        let fp_count_before = store.fingerprint_count()
+
+        // Duplicate keys in bad batch + wrong expected_lthash (1-bit flipped).
+        let bad_lth = clone_lthash(lth110)
+        bad_lth.limbs[0] = bad_lth.limbs[0] ^ 1u16
+        let refused = try {
+            let _ = store.apply_layer(LayerBatch {
+                base_slot: 100u64,
+                slot: 120u64,
+                changes: [
+                    AccountChange { key: k1, account: .None },
+                    AccountChange { key: k2, account: .Some(rev_acct(999u64, 9u8, true, 9u64, rev_pattern(100u64, 9u8))) },
+                    AccountChange { key: k2, account: .Some(rev_acct(888u64, 8u8, false, 8u64, rev_pattern(100u64, 8u8))) },
+                ],
+                expected_lthash: .Some(bad_lth),
+            })?
+            false
+        } catch {
+            AccountsError.LtHashMismatch { .. } => true,
+            _ => false,
+        }
+        assert refused
+
+        // Byte-for-byte disk & RAM identity after refused layer!
+        let desc_after = std.sys.Fs.read(desc_path)?
+        let log_after = std.sys.Fs.read(log_path)?
+        assert std.bytes.eq(desc_before.view_of(), desc_after.view_of())
+        assert std.bytes.eq(log_before.view_of(), log_after.view_of())
+        assert store.exact_slot() == 110u64
+        assert store.fingerprint_count() == fp_count_before
+        assert store.verify_full_lthash()? == lth110
+
+        // Duplicate keys reverting to original value (k1 -> modified -> original a1) in valid batch is a no-op!
+        let noop_rep = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 120u64,
+            changes: [
+                AccountChange { key: k1, account: .None },
+                AccountChange { key: k1, account: .Some(clone_stored_account(a1)) },
+            ],
+            expected_lthash: .Some(clone_lthash(lth110)),
+        })?
+        assert noop_rep.changed_count == 0u64
+        assert noop_rep.closed_count == 0u64
+        assert std.sys.Fs.stat(log_path)?.len == log_before.len()
+        assert store.exact_slot() == 120u64
+        assert store.verify_full_lthash()? == lth110
+    }
+}
+
+test "crash-tail recovery at offset 0 and mid-record, plus compact_shard -> layer -> reopen watermark" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-rev-crash-wm-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        let k1 = rev_key(55u64, 1u64)
+        let k2 = rev_key(55u64, 2u64)
+        let a1_v0 = rev_acct(1000u64, 1u8, false, 1u64, rev_pattern(64u64, 1u8))
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = [(k1, clone_stored_account(a1_v0))]
+        let base_lth = rev_lthash(base_rows.view_of())
+        store.write_base_shard(55u64, base_rows)?
+        store.commit_full_base(100u64, base_lth)?
+
+        // Case 1: Crash during VERY FIRST layer when descriptor still says log_end_offset == 0.
+        let log0_path = std.path.join(tmp.path(), log_segment_filename(0u64))
+        let partial_bytes = rev_pattern(256u64, 0xeeu8)
+        let _ = safe.append_and_sync(log0_path, partial_bytes.view_of())?
+        assert std.sys.Fs.stat(log0_path)?.len == 256u64
+
+        let rec0 = AccountStore.open(tmp.path())?
+        assert std.sys.Fs.stat(log0_path)?.len == 0u64
+        assert rec0.exact_slot() == 100u64
+        assert rec0.verify_full_lthash()? == base_lth
+
+        // Layer 1 closes k1 via 0-lamport StoredAccount with non-empty data (normalized to tombstone).
+        let _ = rec0.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 110u64,
+            changes: [
+                AccountChange { key: k1, account: .Some(rev_acct(0u64, 1u8, false, 99u64, rev_pattern(32u64, 5u8))) },
+            ],
+            expected_lthash: .Some(hash.LtHash.identity()),
+        })?
+        assert rec0.get(k1)? is .None
+
+        // Compact shard 55 while it has ZERO surviving live rows -> writes 60-byte watermark marker!
+        rec0.compact_shard(55u64)?
+        assert rec0.shard_page_count(55u64) == 0u64
+        assert rec0.verify_full_lthash()? == hash.LtHash.identity()
+
+        // Reopen immediately after empty-marker compaction: k1 MUST stay closed!
+        let rec1 = AccountStore.open(tmp.path())?
+        assert rec1.get(k1)? is .None
+        assert rec1.verify_full_lthash()? == hash.LtHash.identity()
+
+        // Layer 2 AFTER empty-marker compaction reopens k1 AND opens k2 in the SAME compacted shard!
+        let a1_v2 = rev_acct(55_555u64, 5u8, true, 120u64, rev_pattern(128u64, 55u8))
+        let a2_v1 = rev_acct(66_666u64, 6u8, false, 120u64, rev_pattern(96u64, 66u8))
+        let lth120 = rev_lthash([(k1, clone_stored_account(a1_v2)), (k2, clone_stored_account(a2_v1))])
+        let _ = rec1.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 120u64,
+            changes: [
+                AccountChange { key: k1, account: .Some(clone_stored_account(a1_v2)) },
+                AccountChange { key: k2, account: .Some(clone_stored_account(a2_v1)) },
+            ],
+            expected_lthash: .Some(clone_lthash(lth120)),
+        })?
+
+        // Append a half-written BSCL header (50 bytes) as a crash tail past log_end_offset!
+        let valid_end = std.sys.Fs.stat(log0_path)?.len
+        let half_rec: Vec<u8> = [66u8, 83u8, 67u8, 76u8, 1u8, 0u8, 0u8, 0u8]
+        for _ in 0..42 {
+            half_rec.push(0x33u8)
+        }
+        let _ = safe.append_and_sync(log0_path, half_rec.view_of())?
+        assert std.sys.Fs.stat(log0_path)?.len == valid_end + 50u64
+
+        // Reopen: truncates crash tail AND replays Layer 2 cleanly past the shard-55 watermark!
+        let rec2 = AccountStore.open(tmp.path())?
+        assert std.sys.Fs.stat(log0_path)?.len == valid_end
+        assert rec2.exact_slot() == 120u64
+        assert rec2.verify_full_lthash()? == lth120
+        if rec2.get(k1)? is .Some(g1) { assert stored_account_eq(g1, a1_v2) } else { assert false }
+        if rec2.get(k2)? is .Some(g2) { assert stored_account_eq(g2, a2_v1) } else { assert false }
+    }
+}
+
+test "gc_log_segments preserves sealed log files for pinned EpochReclaimer readers across overlapping epochs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-rev-gc-pin-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        store.set_log_segment_cap(350u64)
+        store.commit_full_base(100u64, hash.LtHash.identity())?
+
+        let k1 = rev_key(3u64, 1u64)
+        let k2 = rev_key(4u64, 1u64)
+        let k3 = rev_key(5u64, 1u64)
+        let a1_v1 = rev_acct(100u64, 1u8, false, 1u64, rev_pattern(180u64, 1u8))
+        let a2_v1 = rev_acct(200u64, 2u8, false, 1u64, rev_pattern(180u64, 2u8))
+
+        // Slot 101 writes k1=v1 and k2=v1 into log_0.
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 101u64,
+            changes: [
+                AccountChange { key: k1, account: .Some(clone_stored_account(a1_v1)) },
+                AccountChange { key: k2, account: .Some(clone_stored_account(a2_v1)) },
+            ],
+            expected_lthash: .None,
+        })?
+
+        // Pin Reader 1 at slot 101 (directly references log_00000000.bin!).
+        let (view101, guard101) = store.pin_view()
+
+        // Slot 102 rotates to log_1 and overwrites k1=v2 (making log_0 <= 50% live!).
+        let a1_v2 = rev_acct(1111u64, 1u8, true, 2u64, rev_pattern(220u64, 11u8))
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 102u64,
+            changes: [AccountChange { key: k1, account: .Some(clone_stored_account(a1_v2)) }],
+            expected_lthash: .None,
+        })?
+
+        // Slot 103 rotates to log_2 and writes k3=v1.
+        let a3_v1 = rev_acct(3333u64, 3u8, false, 3u64, rev_pattern(220u64, 33u8))
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 103u64,
+            changes: [AccountChange { key: k3, account: .Some(clone_stored_account(a3_v1)) }],
+            expected_lthash: .None,
+        })?
+
+        // Run GC while view101 is still pinned: log_0 is retired, NOT deleted yet!
+        let retired = store.gc_log_segments()?
+        assert retired >= 1u64
+        let log0_path = std.path.join(tmp.path(), log_segment_filename(0u64))
+        assert std.sys.Fs.exists(log0_path)?
+        assert store.pending_retired_count() >= 1u64
+
+        // Pin Reader 2 AFTER log_0 was retired (higher epoch than log_0's retirement epoch).
+        let (view103, guard103) = store.pin_view()
+
+        // Compact shard 3 (retires nothing from base, drops k1 from log_1 -> GC retires log_1 at view103's epoch).
+        store.compact_shard(3u64)?
+        let _ = store.gc_log_segments()?
+        let log1_path = std.path.join(tmp.path(), log_segment_filename(1u64))
+        assert std.sys.Fs.exists(log1_path)?
+
+        // Reader 1 STILL reads exact slot-101 values from log_0 without NotFound!
+        if view101.get(k1)? is .Some(g) { assert stored_account_eq(g, a1_v1) } else { assert false }
+        if view101.get(k2)? is .Some(g) { assert stored_account_eq(g, a2_v1) } else { assert false }
+        assert view101.get(k3)? is .None
+
+        // Reader 2 STILL reads exact slot-103 values from log_1/log_2!
+        if view103.get(k1)? is .Some(g) { assert stored_account_eq(g, a1_v2) } else { assert false }
+        if view103.get(k2)? is .Some(g) { assert stored_account_eq(g, a2_v1) } else { assert false }
+        if view103.get(k3)? is .Some(g) { assert stored_account_eq(g, a3_v1) } else { assert false }
+
+        // Unpin Reader 1 -> log_0 (retired before Reader 2 pinned) is reclaimed immediately, while log_1 stays for Reader 2!
+        store.unpin_view(mut guard101)
+        let reclaimed_part = store.reclaim_retired_files()
+        assert reclaimed_part >= 1u64
+        assert !std.sys.Fs.exists(log0_path)?
+        assert std.sys.Fs.exists(log1_path)?
+        if view103.get(k1)? is .Some(g) { assert stored_account_eq(g, a1_v2) } else { assert false }
+
+        // Unpin Reader 2 -> log_1 is reclaimed and pending queue empties!
+        store.unpin_view(mut guard103)
+        let reclaimed_rest = store.reclaim_retired_files()
+        assert reclaimed_rest >= 1u64
+        assert !std.sys.Fs.exists(log1_path)?
+        assert store.pending_retired_count() == 0u64
+        assert store.verify_full_lthash()? == store.lthash()
+    }
+}
+
+test "bit-flips in base page header (reserved, row_count, comp_flag), base flags, log record, and descriptor" {
+    provide { std.sys.Host } {
+        // 1. Base page header bit-flips (reserved byte & row_count LSB) MUST be caught even on row-0 lookup!
+        let tmp_pg = std.r#test.TempDir.with_prefix("acct-rev-pgflip-")?
+        defer tmp_pg.close_quiet()
+
+        let store = AccountStore.open(tmp_pg.path())?
+        let sh: u64 = 25u64
+        let k0 = rev_key(sh, 10u64)
+        let k1 = rev_key(sh, 20u64)
+        let k2 = rev_key(sh, 30u64)
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k0, rev_acct(100u64, 1u8, false, 1u64, rev_pattern(40u64, 1u8))),
+            (k1, rev_acct(200u64, 2u8, false, 2u64, rev_pattern(40u64, 2u8))),
+            (k2, rev_acct(300u64, 3u8, false, 3u64, rev_pattern(40u64, 3u8))),
+        ]
+        let lth = rev_lthash(rows.view_of())
+        store.write_base_shard(sh, rows)?
+        store.commit_full_base(100u64, lth)?
+
+        let shard_path = std.path.join(tmp_pg.path(), base_shard_filename(sh, 1u64))
+        let clean_bytes = std.sys.Fs.read(shard_path)?
+
+        // 1a. Flip bit in page 0 reserved byte (offset 56 + 1 = 57).
+        let flip_res = std.slice.to_vec(clean_bytes.view_of())
+        flip_res[57] = flip_res[57] ^ 0x01u8
+        safe.write_atomic_durable(shard_path, flip_res.view_of())?
+        let caught_res = try {
+            let _ = store.get(k0)?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert caught_res
+
+        // 1b. Flip bit in page 0 row_count (offset 56 + 4 = 60, reducing 3 -> 1) and query BOTH row 0
+        //     and a key sharing k0's 8-byte prefix that sorts strictly before k0 (triggers page 0 read)!
+        let flip_rc = std.slice.to_vec(clean_bytes.view_of())
+        flip_rc[60] = flip_rc[60] ^ 0x02u8
+        safe.write_atomic_durable(shard_path, flip_rc.view_of())?
+        let caught_rc_row0 = try {
+            let _ = store.get(k0)?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert caught_rc_row0
+        let k0_before_bytes: [u8; 32] = k0.bytes
+        k0_before_bytes[31] = 0u8
+        let k0_same_prefix_before = codec.Key { bytes: k0_before_bytes }
+        assert key_prefix_u64_be(k0_same_prefix_before) == key_prefix_u64_be(k0)
+        assert compare_keys(k0_same_prefix_before, k0) is std.Ordering.Less
+        let caught_rc_before = try {
+            let _ = store.get(k0_same_prefix_before)?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert caught_rc_before
+
+        // 1c. Flip bit in page 0 comp_flag (offset 56).
+        let flip_cf = std.slice.to_vec(clean_bytes.view_of())
+        flip_cf[56] = flip_cf[56] ^ 0x01u8
+        safe.write_atomic_durable(shard_path, flip_cf.view_of())?
+        let caught_cf = try {
+            let _ = store.get(k0)?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert caught_cf
+
+        // 1d. Flip bit in base shard header flags (offset 12) + recompute dir_crc32c -> still rejected on open!
+        let bad_flags = std.slice.to_vec(clean_bytes.view_of())
+        bad_flags[12] = 1u8
+        let idx_off = std.bytes.load_u64_le(bad_flags.view_of(), 24u64)
+        let crc_pos = bad_flags.len() - 4u64
+        let new_crc = hash.crc32c_update(0u32, bad_flags.view_of()[0u64..56u64])
+        new_crc = hash.crc32c_update(new_crc, bad_flags.view_of()[idx_off..crc_pos])
+        let crc_slice = bad_flags.slice_mut(crc_pos, crc_pos + 4u64)
+        std.bytes.store_u32_le_slice(mut crc_slice, 0u64, new_crc)
+        safe.write_atomic_durable(shard_path, bad_flags.view_of())?
+        let caught_flags = try {
+            let _ = AccountStore.open(tmp_pg.path())?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert caught_flags
+
+        // Restore clean shard file and verify store opens again cleanly.
+        safe.write_atomic_durable(shard_path, clean_bytes.view_of())?
+        let clean_open = AccountStore.open(tmp_pg.path())?
+        assert clean_open.verify_full_lthash()? == lth
+
+        // 2. Active log record bit-flip caught BOTH on live get() AND on reopen!
+        let k_log = rev_key(sh, 40u64)
+        let _ = clean_open.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 105u64,
+            changes: [AccountChange { key: k_log, account: .Some(rev_acct(500u64, 4u8, false, 4u64, rev_pattern(64u64, 4u8))) }],
+            expected_lthash: .None,
+        })?
+        let log_path = std.path.join(tmp_pg.path(), log_segment_filename(0u64))
+        let clean_log = std.sys.Fs.read(log_path)?
+        let bad_log = std.slice.to_vec(clean_log.view_of())
+        bad_log[50] = bad_log[50] ^ 0x10u8 // flip lamports byte in BSCL header
+        safe.write_atomic_durable(log_path, bad_log.view_of())?
+
+        let live_log_flip = try {
+            let _ = clean_open.get(k_log)?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert live_log_flip
+
+        let open_log_flip = try {
+            let _ = AccountStore.open(tmp_pg.path())?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert open_log_flip
+
+        // Restore clean log for descriptor tampering checks.
+        safe.write_atomic_durable(log_path, clean_log.view_of())?
+
+        // 3. Crafted BSCL record with unknown flag bits / reserved bytes / closed-with-data rejected even with valid CRC!
+        let forged_buf = std.bytes.Bytes.new()
+        let _ = encode_log_record_into(mut forged_buf, 10u64, k_log, .None)?
+        let forged_vec = std.bytes.Bytes.into_vec(move forged_buf)
+        forged_vec[5] = forged_vec[5] | 0x04u8 // unknown flag bit
+        let f_end = forged_vec.len() - 4u64
+        let f_crc = hash.crc32c(forged_vec.view_of()[0u64..f_end])
+        let f_crc_sl = forged_vec.slice_mut(f_end, f_end + 4u64)
+        std.bytes.store_u32_le_slice(mut f_crc_sl, 0u64, f_crc)
+        let caught_unknown_flag = try {
+            let _ = decode_log_record(forged_vec.view_of())?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert caught_unknown_flag
+
+        // 4. Descriptor bit-flip AND structural tampering (duplicate shard, sealed seg >= active seg).
+        let desc_path = std.path.join(tmp_pg.path(), DESCRIPTOR_FILE)
+        let clean_desc_bytes = std.sys.Fs.read(desc_path)?
+        let flipped_desc = std.slice.to_vec(clean_desc_bytes.view_of())
+        flipped_desc[10] = flipped_desc[10] ^ 0x01u8
+        safe.write_atomic_durable(desc_path, flipped_desc.view_of())?
+        let caught_desc_flip = try {
+            let _ = AccountStore.open(tmp_pg.path())?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert caught_desc_flip
+
+        // 4b. Structural tampering: duplicate base shard entry inside a valid-CRC descriptor!
+        let parsed_desc = safe.decode_descriptor(clean_desc_bytes.view_of())?
+        let dup_files: Vec<safe.FileChecksumEntry> = Vec.new<safe.FileChecksumEntry>()
+        dup_files.push(clone_checksum_entry(parsed_desc.files[0]))
+        dup_files.push(clone_checksum_entry(parsed_desc.files[0]))
+        let dup_desc = safe.StoreDescriptor {
+            version: parsed_desc.version,
+            exact_slot: parsed_desc.exact_slot,
+            base_slot: parsed_desc.base_slot,
+            log_segment: parsed_desc.log_segment,
+            log_end_offset: parsed_desc.log_end_offset,
+            lthash_bytes: std.slice.to_vec(parsed_desc.lthash_bytes.view_of()),
+            files: move dup_files,
+        }
+        safe.save_descriptor(tmp_pg.path(), DESCRIPTOR_FILE, dup_desc)?
+        let caught_dup_shard = try {
+            let _ = AccountStore.open(tmp_pg.path())?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert caught_dup_shard
+
+        // 4c. Structural tampering: sealed log segment id >= active log_segment!
+        let bad_seg_files: Vec<safe.FileChecksumEntry> = Vec.new<safe.FileChecksumEntry>()
+        bad_seg_files.push(clone_checksum_entry(parsed_desc.files[0]))
+        bad_seg_files.push(safe.checksum_entry(log_segment_filename(parsed_desc.log_segment), clean_log.view_of()))
+        let bad_seg_desc = safe.StoreDescriptor {
+            version: parsed_desc.version,
+            exact_slot: parsed_desc.exact_slot,
+            base_slot: parsed_desc.base_slot,
+            log_segment: parsed_desc.log_segment,
+            log_end_offset: parsed_desc.log_end_offset,
+            lthash_bytes: std.slice.to_vec(parsed_desc.lthash_bytes.view_of()),
+            files: move bad_seg_files,
+        }
+        safe.save_descriptor(tmp_pg.path(), DESCRIPTOR_FILE, bad_seg_desc)?
+        let caught_bad_seg = try {
+            let _ = AccountStore.open(tmp_pg.path())?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert caught_bad_seg
+    }
+}
+
+test "failed save_descriptor rolls back uncommitted log tail (in-place and rotated) so live retry succeeds" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-rev-rollback-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        store.set_log_segment_cap(400u64)
+        store.commit_full_base(100u64, hash.LtHash.identity())?
+
+        let k1 = rev_key(8u64, 1u64)
+        let k2 = rev_key(8u64, 2u64)
+        let k3 = rev_key(8u64, 3u64)
+        let a1 = rev_acct(1_000u64, 1u8, false, 1u64, rev_pattern(64u64, 1u8))
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 110u64,
+            changes: [AccountChange { key: k1, account: .Some(clone_stored_account(a1)) }],
+            expected_lthash: .None,
+        })?
+
+        let desc_path = std.path.join(tmp.path(), DESCRIPTOR_FILE)
+        let log0_path = std.path.join(tmp.path(), log_segment_filename(0u64))
+        let log1_path = std.path.join(tmp.path(), log_segment_filename(1u64))
+        let log0_len_before = std.sys.Fs.stat(log0_path)?.len
+
+        // Case 1: In-place append rollback. Block rename onto accounts.desc with a directory!
+        std.sys.Fs.remove(desc_path)?
+        std.sys.Fs.make_dir_all(desc_path)?
+
+        let a2 = rev_acct(2_000u64, 2u8, false, 2u64, rev_pattern(64u64, 2u8))
+        let failed_inplace = try {
+            let _ = store.apply_layer(LayerBatch {
+                base_slot: 100u64,
+                slot: 120u64,
+                changes: [AccountChange { key: k2, account: .Some(clone_stored_account(a2)) }],
+                expected_lthash: .None,
+            })?
+            false
+        } catch {
+            AccountsError.Io { .. } => true,
+            _ => false,
+        }
+        assert failed_inplace
+        // Uncommitted tail MUST have been rolled back to exact pre-layer length!
+        assert std.sys.Fs.stat(log0_path)?.len == log0_len_before
+        assert store.exact_slot() == 110u64
+        assert store.get(k2)? is .None
+
+        // Clear blocker -> live retry on SAME AccountStore MUST succeed!
+        std.sys.Fs.remove_tree(desc_path)?
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 120u64,
+            changes: [AccountChange { key: k2, account: .Some(clone_stored_account(a2)) }],
+            expected_lthash: .None,
+        })?
+        assert store.exact_slot() == 120u64
+        assert store.verify_full_lthash()? == store.lthash()
+
+        // Case 2: Rotated-segment rollback. Force rotation to log_00000001.bin while descriptor commit fails!
+        std.sys.Fs.remove(desc_path)?
+        std.sys.Fs.make_dir_all(desc_path)?
+        let a3 = rev_acct(3_000u64, 3u8, true, 3u64, rev_pattern(256u64, 3u8))
+        let failed_rot = try {
+            let _ = store.apply_layer(LayerBatch {
+                base_slot: 100u64,
+                slot: 130u64,
+                changes: [AccountChange { key: k3, account: .Some(clone_stored_account(a3)) }],
+                expected_lthash: .None,
+            })?
+            false
+        } catch {
+            AccountsError.Io { .. } => true,
+            _ => false,
+        }
+        assert failed_rot
+        // Newly created uncommitted log_00000001.bin MUST have been removed on rollback!
+        assert !std.sys.Fs.exists(log1_path)?
+        assert store.exact_slot() == 120u64
+
+        // Clear blocker -> live retry on SAME AccountStore rotates cleanly and persists!
+        std.sys.Fs.remove_tree(desc_path)?
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 130u64,
+            changes: [AccountChange { key: k3, account: .Some(clone_stored_account(a3)) }],
+            expected_lthash: .None,
+        })?
+        assert std.sys.Fs.exists(log1_path)?
+        assert store.exact_slot() == 130u64
+        assert store.verify_full_lthash()? == store.lthash()
+
+        let reopened = AccountStore.open(tmp.path())?
+        assert reopened.exact_slot() == 130u64
+        assert reopened.verify_full_lthash()? == store.lthash()
+        if reopened.get(k3)? is .Some(g3) { assert stored_account_eq(g3, a3) } else { assert false }
+    }
+}
+
+test "regression BUG[A]: orphan future log segments after rotation crash cleaned on open and truncated on live rotation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-reg-buga-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        store.set_log_segment_cap(220u64)
+        let k1 = rev_key(1u64, 1u64)
+        let k2 = rev_key(1u64, 2u64)
+        let k3 = rev_key(1u64, 3u64)
+        let a1 = rev_acct(1_000u64, 1u8, false, 1u64, rev_pattern(40u64, 7u8))
+        let a2 = rev_acct(2_000u64, 1u8, false, 2u64, rev_pattern(120u64, 9u8))
+        let a3 = rev_acct(3_000u64, 2u8, true, 3u64, rev_pattern(140u64, 11u8))
+
+        store.commit_full_base(10u64, hash.LtHash.identity())?
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 10u64,
+            slot: 11u64,
+            changes: [AccountChange { key: k1, account: .Some(clone_stored_account(a1)) }],
+            expected_lthash: .None,
+        })?
+
+        // 1. Simulate crash after rotation wrote `log_00000001.bin` and `log_00000004.bin` before `accounts.desc` renamed.
+        let orphan1 = std.path.join(tmp.path(), log_segment_filename(1u64))
+        let orphan4 = std.path.join(tmp.path(), log_segment_filename(4u64))
+        std.sys.Fs.write(orphan1, std.slice.to_vec(b"orphan-rotated-segment-bytes-from-crash"))?
+        std.sys.Fs.write(orphan4, std.slice.to_vec(b"orphan-future-segment-4"))?
+        assert std.sys.Fs.exists(orphan1)?
+        assert std.sys.Fs.exists(orphan4)?
+
+        // Reopen MUST unlink all orphan future segments (`seg > desc.log_segment`).
+        let s2 = AccountStore.open(tmp.path())?
+        s2.set_log_segment_cap(220u64)
+        assert !std.sys.Fs.exists(orphan1)?
+        assert !std.sys.Fs.exists(orphan4)?
+        assert s2.exact_slot() == 11u64
+
+        // Next layer rotates into segment 1 cleanly without `unexpected log end offset`.
+        let _ = s2.apply_layer(LayerBatch {
+            base_slot: 10u64,
+            slot: 12u64,
+            changes: [AccountChange { key: k2, account: .Some(clone_stored_account(a2)) }],
+            expected_lthash: .None,
+        })?
+        assert s2.exact_slot() == 12u64
+        assert s2.verify_full_lthash()? == s2.lthash()
+
+        // 2. Live rotation defense: even if a stale `log_00000002.bin` exists while live, rotating into segment 2 truncates it cleanly.
+        let stale2 = std.path.join(tmp.path(), log_segment_filename(2u64))
+        std.sys.Fs.write(stale2, std.slice.to_vec(b"stale-preexisting-segment-2-garbage"))?
+        let _ = s2.apply_layer(LayerBatch {
+            base_slot: 10u64,
+            slot: 13u64,
+            changes: [AccountChange { key: k3, account: .Some(clone_stored_account(a3)) }],
+            expected_lthash: .None,
+        })?
+        assert s2.exact_slot() == 13u64
+        assert s2.verify_full_lthash()? == s2.lthash()
+
+        // Reopen final state and verify all 3 accounts + full LtHash match identically.
+        let s3 = AccountStore.open(tmp.path())?
+        assert s3.exact_slot() == 13u64
+        assert s3.verify_full_lthash()? == s2.lthash()
+        if s3.get(k1)? is .Some(g1) { assert stored_account_eq(g1, a1) } else { assert false }
+        if s3.get(k2)? is .Some(g2) { assert stored_account_eq(g2, a2) } else { assert false }
+        if s3.get(k3)? is .Some(g3) { assert stored_account_eq(g3, a3) } else { assert false }
+    }
+}
+
+test "regression BUG[A]: SimDisk power-cut sweep across log-segment rotation recovers and rotates cleanly" {
+    let k1 = rev_key(2u64, 1u64)
+    let k2 = rev_key(2u64, 2u64)
+    let k3 = rev_key(2u64, 3u64)
+    let a1 = rev_acct(1_000u64, 1u8, false, 1u64, rev_pattern(64u64, 1u8))
+    let a2 = rev_acct(2_000u64, 2u8, false, 2u64, rev_pattern(160u64, 2u8))
+    let a3 = rev_acct(3_000u64, 3u8, true, 3u64, rev_pattern(160u64, 3u8))
+
+    let total_edges: u64 = 0u64
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let s = AccountStore.open("/rot")?
+        s.set_log_segment_cap(200u64)
+        s.commit_full_base(10u64, hash.LtHash.identity())?
+        let _ = s.apply_layer(LayerBatch {
+            base_slot: 10u64,
+            slot: 11u64,
+            changes: [AccountChange { key: k1, account: .Some(clone_stored_account(a1)) }],
+            expected_lthash: .None,
+        })?
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+        let _ = s.apply_layer(LayerBatch {
+            base_slot: 10u64,
+            slot: 12u64,
+            changes: [AccountChange { key: k2, account: .Some(clone_stored_account(a2)) }],
+            expected_lthash: .None,
+        })?
+        let out = std.sim.Disk.run(std.sim.SimOp.CutState)?
+        total_edges = match out { std.sim.SimOut.Cut { edges, .. } => edges, _ => 0u64 }
+    }
+    assert total_edges > 0u64
+
+    let edge: u64 = 1u64
+    while edge <= total_edges {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let s = AccountStore.open("/rot")?
+            s.set_log_segment_cap(200u64)
+            s.commit_full_base(10u64, hash.LtHash.identity())?
+            let _ = s.apply_layer(LayerBatch {
+                base_slot: 10u64,
+                slot: 11u64,
+                changes: [AccountChange { key: k1, account: .Some(clone_stored_account(a1)) }],
+                expected_lthash: .None,
+            })?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, ordered_volatile: true, subsector_tear: true })
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: edge, before: true })?
+            let _ = try {
+                let _ = s.apply_layer(LayerBatch {
+                    base_slot: 10u64,
+                    slot: 12u64,
+                    changes: [AccountChange { key: k2, account: .Some(clone_stored_account(a2)) }],
+                    expected_lthash: .None,
+                })?
+            } catch {
+                _ => {},
+            }
+            let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: 77u64 + edge })?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+
+            // Reopen and apply a follow-up rotating layer: MUST succeed at every single cut edge!
+            let rec = AccountStore.open("/rot")?
+            rec.set_log_segment_cap(200u64)
+            assert rec.exact_slot() == 11u64 || rec.exact_slot() == 12u64
+            assert rec.verify_full_lthash()? == rec.lthash()
+            let next_slot = rec.exact_slot() + 1u64
+            let _ = rec.apply_layer(LayerBatch {
+                base_slot: 10u64,
+                slot: next_slot,
+                changes: [AccountChange { key: k3, account: .Some(clone_stored_account(a3)) }],
+                expected_lthash: .None,
+            })?
+            assert rec.exact_slot() == next_slot
+            assert rec.verify_full_lthash()? == rec.lthash()
+        }
+        edge += 1u64
+    }
+}
+
+test "regression BUG[E]: transient EIO during append_and_sync fsync or save_descriptor rolls back cleanly without wedging live AccountStore" {
+    let k1 = rev_key(2u64, 1u64)
+    let k2 = rev_key(2u64, 2u64)
+    let k3 = rev_key(2u64, 3u64)
+    let a1 = rev_acct(1_000u64, 1u8, false, 1u64, [1u8, 2u8])
+    let a2 = rev_acct(2_000u64, 1u8, false, 2u64, [3u8, 4u8])
+    let a3 = rev_acct(3_000u64, 2u8, false, 3u64, rev_pattern(180u64, 5u8))
+
+    // Sweep eio_at across 1..40 on BOTH offset-0 first layer AND non-zero / rotating layer!
+    let pe_op: u64 = 1u64
+    while pe_op <= 40u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let s = AccountStore.open("/pe")?
+            s.commit_full_base(10u64, hash.LtHash.identity())?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: pe_op, space: 0u64 })
+            let failed_first: bool = try {
+                let _ = s.apply_layer(LayerBatch {
+                    base_slot: 10u64,
+                    slot: 11u64,
+                    changes: [AccountChange { key: k1, account: .Some(clone_stored_account(a1)) }],
+                    expected_lthash: .None,
+                })?
+                false
+            } catch {
+                _ => true,
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            if failed_first {
+                // Live retry on SAME handle MUST succeed without AccountsError.Corrupt!
+                let _ = s.apply_layer(LayerBatch {
+                    base_slot: 10u64,
+                    slot: 12u64,
+                    changes: [AccountChange { key: k2, account: .Some(clone_stored_account(a2)) }],
+                    expected_lthash: .None,
+                })?
+                assert s.exact_slot() == 12u64
+                assert s.verify_full_lthash()? == s.lthash()
+                let rec = AccountStore.open("/pe")?
+                assert rec.exact_slot() == 12u64
+                assert rec.verify_full_lthash()? == s.lthash()
+            }
+        }
+        pe_op += 1u64
+    }
+
+    // Also sweep eio_at across 1..40 on a non-zero offset & rotating apply_layer!
+    let rot_op: u64 = 1u64
+    while rot_op <= 40u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let s = AccountStore.open("/pe_rot")?
+            s.set_log_segment_cap(180u64)
+            s.commit_full_base(10u64, hash.LtHash.identity())?
+            let _ = s.apply_layer(LayerBatch {
+                base_slot: 10u64,
+                slot: 11u64,
+                changes: [AccountChange { key: k1, account: .Some(clone_stored_account(a1)) }],
+                expected_lthash: .None,
+            })?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: rot_op, space: 0u64 })
+            let failed_rot: bool = try {
+                let _ = s.apply_layer(LayerBatch {
+                    base_slot: 10u64,
+                    slot: 12u64,
+                    changes: [AccountChange { key: k3, account: .Some(clone_stored_account(a3)) }],
+                    expected_lthash: .None,
+                })?
+                false
+            } catch {
+                _ => true,
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            if failed_rot {
+                let _ = s.apply_layer(LayerBatch {
+                    base_slot: 10u64,
+                    slot: 13u64,
+                    changes: [AccountChange { key: k2, account: .Some(clone_stored_account(a2)) }],
+                    expected_lthash: .None,
+                })?
+                assert s.exact_slot() == 13u64
+                assert s.verify_full_lthash()? == s.lthash()
+                let rec = AccountStore.open("/pe_rot")?
+                assert rec.exact_slot() == 13u64
+                assert rec.verify_full_lthash()? == s.lthash()
+            }
+        }
+        rot_op += 1u64
+    }
+}

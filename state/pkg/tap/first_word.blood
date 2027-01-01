@@ -1,0 +1,390 @@
+// Ported from state/src/effects/first_word.rs and commits 7043844, 65d3f8a, ca2eb5e.
+/// In-memory store of how transactions of the newest blocks ended and what they did, by the
+/// first word of our own engine before 2-peer results and layer judging arrive.
+namespace tap
+
+/// Fast zstd compression level for short-lived first-word effects (`first_word.rs::PACKING = 1`).
+pub const FIRST_WORD_PACKING: i32 = 1
+/// Maximum age (in slots) of retained first-word blocks (`effects.rs::TOLD_WITHIN = 2_000`).
+pub const FIRST_WORD_TOLD_WITHIN: u64 = ENGINE_TOLD_WITHIN_SLOTS
+priv const FIRST_WORD_MAX_UNPACK_BYTES: u64 = 67_108_864
+
+/// Effects of a single block, either chain-checked over `window = .Some((after, up_to))`
+/// or unverified engine first words (`window = .None`) (`effects.rs::Effects`).
+pub struct BlockEffects {
+    /// Two exact slots between which everything fits; `.None` while only our engine says it.
+    pub window: Option<(u64, u64)>
+    pub effects: Vec<BresEffect>
+}
+
+priv struct FirstWordBlock {
+    blockhash: codec.Key
+    /// Sorted by transaction `place` (block rank): `(rank, err_json)`.
+    endings: Vec<(u32, Option<str>)>
+    /// Zstd-packed `BresEffect`s for transactions with known decimals; cleared once `slot <= judged_slot`.
+    did: Option<Vec<u8>>
+}
+
+priv fn clone_first_word_block(b: FirstWordBlock) -> FirstWordBlock {
+    let ends: Vec<(u32, Option<str>)> = Vec.with_capacity(b.endings.len())
+    for pair in b.endings {
+        ends.push((pair.0, clone_opt_str_tap(pair.1)))
+    }
+    let did_copy: Option<Vec<u8>> = match b.did {
+        .Some(bs) => .Some(bs.view_of().to_vec()),
+        .None => .None,
+    }
+    FirstWordBlock { blockhash: b.blockhash, endings: move ends, did: move did_copy }
+}
+
+/// Thread-safe-ready in-memory store holding engine first words, `judged_slot`,
+/// `engine_wrong` trust signal, and `take_back` retraction ranges.
+pub struct FirstWordStore {
+    priv blocks: Map<u64, FirstWordBlock>
+    /// Inclusive slot ranges `(from, to)` retracted by the engine (`wrong_from..=slot`).
+    priv taken_back: Vec<(u64, u64)>
+    priv judged_slot: u64
+    priv engine_wrong: bool
+}
+
+pub fn FirstWordStore.new() -> FirstWordStore {
+    FirstWordStore {
+        blocks: Map.new(),
+        taken_back: [],
+        judged_slot: 0u64,
+        engine_wrong: false,
+    }
+}
+
+/// Number of newest blocks currently retained in memory (`<= FIRST_WORD_TOLD_WITHIN`).
+pub fn FirstWordStore.block_count(s: FirstWordStore) -> u64 {
+    s.blocks.len()
+}
+
+pub fn FirstWordStore.clone_store(s: FirstWordStore) -> FirstWordStore {
+    let blocks: Map<u64, FirstWordBlock> = Map.with_capacity(s.blocks.len())
+    for slot in s.blocks.keys_view() {
+        if s.blocks.get_view(slot) is .Some(b) {
+            blocks.insert(slot, clone_first_word_block(b))
+        }
+    }
+    FirstWordStore {
+        blocks: move blocks,
+        taken_back: s.taken_back.view_of().to_vec(),
+        judged_slot: s.judged_slot,
+        engine_wrong: s.engine_wrong,
+    }
+}
+
+/// Clones ONLY the specific requested `slots` (plus trust metadata) so per-RPC query workers
+/// Never copy all 2,000 retained blocks under lock.
+pub fn FirstWordStore.clone_slots(s: FirstWordStore, slots: [u64]) -> FirstWordStore {
+    let blocks: Map<u64, FirstWordBlock> = Map.with_capacity(slots.len())
+    for i in 0u64..slots.len() {
+        let slot = slots[i]
+        if !blocks.contains(slot) {
+            if s.blocks.get_view(slot) is .Some(b) {
+                blocks.insert(slot, clone_first_word_block(b))
+            }
+        }
+    }
+    FirstWordStore {
+        blocks: move blocks,
+        taken_back: s.taken_back.view_of().to_vec(),
+        judged_slot: s.judged_slot,
+        engine_wrong: s.engine_wrong,
+    }
+}
+
+/// Clones ONLY the lightweight `(rank, err)` endings (omitting packed `did` effect bytes)
+/// for the requested `slots`, used by `getSignatureStatuses`.
+pub fn FirstWordStore.clone_endings_for_slots(s: FirstWordStore, slots: [u64]) -> FirstWordStore {
+    let blocks: Map<u64, FirstWordBlock> = Map.with_capacity(slots.len())
+    for i in 0u64..slots.len() {
+        let slot = slots[i]
+        if !blocks.contains(slot) {
+            if s.blocks.get_view(slot) is .Some(b) {
+                let ends: Vec<(u32, Option<str>)> = Vec.with_capacity(b.endings.len())
+                for pair in b.endings {
+                    ends.push((pair.0, clone_opt_str_tap(pair.1)))
+                }
+                blocks.insert(slot, FirstWordBlock {
+                    blockhash: b.blockhash,
+                    endings: move ends,
+                    did: .None,
+                })
+            }
+        }
+    }
+    FirstWordStore {
+        blocks: move blocks,
+        taken_back: s.taken_back.view_of().to_vec(),
+        judged_slot: s.judged_slot,
+        engine_wrong: s.engine_wrong,
+    }
+}
+
+/// Highest slot up to which transaction effects have been held against the chain.
+pub fn FirstWordStore.judged_slot(s: FirstWordStore) -> u64 {
+    s.judged_slot
+}
+
+/// Advances `judged_slot` monotonically and clears packed first-word `did` for all blocks
+/// `<= judged_slot` so checked store effects replace unverified engine words.
+pub fn FirstWordStore.set_judged_slot(mut s: FirstWordStore, slot: u64) {
+    if slot > s.judged_slot {
+        s.judged_slot = slot
+    }
+    let to_clear: Vec<u64> = []
+    for bslot in s.blocks.keys_view() {
+        if bslot <= s.judged_slot {
+            to_clear.push(bslot)
+        }
+    }
+    for bslot in to_clear {
+        if s.blocks.get_view(bslot) is .Some(old) {
+            if old.did is .Some(_) {
+                let updated = clone_first_word_block(old)
+                updated.did = .None
+                s.blocks.insert(bslot, move updated)
+            }
+        }
+    }
+}
+
+/// Shared trust signal: true when a layer disagreed with the engine.
+pub fn FirstWordStore.is_engine_wrong(s: FirstWordStore) -> bool {
+    s.engine_wrong
+}
+
+/// Sets the shared engine trust flag (`set_engine_wrong(true)` immediately refuses `first_effects`).
+pub fn FirstWordStore.set_engine_wrong(mut s: FirstWordStore, wrong: bool) {
+    s.engine_wrong = wrong
+}
+
+/// Records validated `RanTx` entries for `(slot, blockhash)`, honoring `taken_back`, `judged_slot`,
+/// and `FIRST_WORD_TOLD_WITHIN` bounded retention (`first_word.rs::Words::put`).
+pub fn FirstWordStore.put_block_words(
+    mut s: FirstWordStore,
+    slot: u64,
+    blockhash: codec.Key,
+    ran: [RanTx],
+) fails { TapError } {
+    for rng in s.taken_back {
+        if slot >= rng.0 && slot <= rng.1 {
+            return
+        }
+    }
+
+    let endings: Vec<(u32, Option<str>)> = Vec.with_capacity(ran.len())
+    let did_list: Vec<BresEffect> = Vec.with_capacity(ran.len())
+    for r in ran {
+        endings.push((r.effect.place, clone_opt_str_tap(r.effect.err)))
+        if r.knows_decimals() {
+            did_list.push(clone_bres_effect(r.effect))
+        }
+    }
+    endings.sort_unstable_by { a, b =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+    }
+    did_list.sort_unstable_by { a, b =>
+        if a.place < b.place { Ordering.Less } else if a.place > b.place { Ordering.Greater } else { Ordering.Equal }
+    }
+
+    let did_opt: Option<Vec<u8>> = if slot <= s.judged_slot {
+        .None
+    } else {
+        let raw_did = encode_bres_effects_list(did_list.view_of())
+        let packed = try {
+            pack.zstd_compress(raw_did.view_of(), FIRST_WORD_PACKING)?
+        } catch {
+            _ => fail TapError.NotYet { what: "failed to pack first-word block effects" },
+        }
+        .Some(move packed)
+    }
+
+    s.blocks.insert(slot, FirstWordBlock {
+        blockhash,
+        endings: move endings,
+        did: move did_opt,
+    })
+
+    // Clear `did` on any block already at or below `judged_slot`.
+    if s.judged_slot > 0u64 {
+        let clear_slots: Vec<u64> = []
+        for bslot in s.blocks.keys_view() {
+            if bslot <= s.judged_slot {
+                clear_slots.push(bslot)
+            }
+        }
+        for bslot in clear_slots {
+            if s.blocks.get_view(bslot) is .Some(old) {
+                if old.did is .Some(_) {
+                    let updated = clone_first_word_block(old)
+                    updated.did = .None
+                    s.blocks.insert(bslot, move updated)
+                }
+            }
+        }
+    }
+
+    // Prune blocks and retractions older than `slot - FIRST_WORD_TOLD_WITHIN` (`2_000`).
+    let oldest = slot.saturating_sub(FIRST_WORD_TOLD_WITHIN)
+    let drop_slots: Vec<u64> = []
+    for bslot in s.blocks.keys_view() {
+        if bslot < oldest {
+            drop_slots.push(bslot)
+        }
+    }
+    for bslot in drop_slots {
+        let _ = s.blocks.remove(bslot)
+    }
+    let kept_tb: Vec<(u64, u64)> = []
+    for rng in s.taken_back {
+        if rng.1 >= oldest {
+            kept_tb.push(rng)
+        }
+    }
+    s.taken_back = move kept_tb
+}
+
+/// Reads what the engine says of `block`, stores its endings and packed effects, and returns the
+/// validated transactions (`first_word.rs::StateDb::hear`).
+pub fn FirstWordStore.hear(
+    mut s: FirstWordStore,
+    block: JustRun,
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    exact: ExactState,
+    registry: RuntimePayeeRegistry,
+) -> Option<(u64, codec.Key, Vec<RanTx>)> needs { std.sys.Fs } fails { TapError } {
+    let heard = block.read(store, mut hist, exact, registry)?
+    if heard is .Some((slot, bh, ran)) {
+        s.put_block_words(slot, bh, ran.view_of())?
+        return .Some((slot, bh, move ran))
+    }
+    .None
+}
+
+/// Looks up how transaction at `place` in `(slot, blockhash)` ended by the word of the engine:
+/// - `.None`: engine has not told of this block, wrong blockhash, retracted, or unsure of tx.
+/// - `.Some(.None)`: engine says transaction succeeded (`Ok`).
+/// - `.Some(.Some(err_json))`: engine says transaction failed with `err_json`.
+pub fn FirstWordStore.first_word(
+    s: FirstWordStore,
+    slot: u64,
+    blockhash: codec.Key,
+    place: u32,
+) -> Option<Option<str>> {
+    let .Some(said) = s.blocks.get_view(slot) else { return .None }
+    if said.blockhash != blockhash {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = said.endings.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let p = said.endings[mid].0
+        if p == place {
+            return .Some(clone_opt_str_tap(said.endings[mid].1))
+        }
+        if p < place {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Returns unpacked engine first-word effects for `(slot, blockhash)` (`window = .None`).
+/// Refuses (returns `.None`) while `s.engine_wrong == true`, once `slot <= s.judged_slot`,
+/// on blockhash mismatch, or if retracted/absent (`first_word.rs::StateDb::first_effects`).
+pub fn FirstWordStore.first_effects(
+    s: FirstWordStore,
+    slot: u64,
+    blockhash: codec.Key,
+) -> Option<BlockEffects> fails { TapError } {
+    if s.engine_wrong || slot <= s.judged_slot {
+        return .None
+    }
+    let .Some(said) = s.blocks.get_view(slot) else { return .None }
+    if said.blockhash != blockhash {
+        return .None
+    }
+    let .Some(packed) = said.did else {
+        return .None
+    }
+    let body = try {
+        pack.zstd_decompress(packed.view_of(), FIRST_WORD_MAX_UNPACK_BYTES)?
+    } catch {
+        _ => fail TapError.NotYet { what: "failed to unpack first-word block effects" },
+    }
+    let effects = decode_bres_effects_list(body.view_of())?
+    .Some(BlockEffects { window: .None, effects: move effects })
+}
+
+/// Looks up one transaction's unverified engine `BresEffect` at `place` in `(slot, blockhash)`.
+pub fn FirstWordStore.first_effect_for_rank(
+    s: FirstWordStore,
+    slot: u64,
+    blockhash: codec.Key,
+    place: u32,
+) -> Option<BresEffect> fails { TapError } {
+    let .Some(be) = s.first_effects(slot, blockhash)? else { return .None }
+    let lo: u64 = 0u64
+    let hi: u64 = be.effects.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let p = be.effects[mid].place
+        if p == place {
+            return .Some(clone_bres_effect(be.effects[mid]))
+        }
+        if p < place {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Retracts all blocks in the inclusive range `from_slot..=to_slot` (both stored and still in flight)
+/// (`first_word.rs::StateDb::take_back`).
+pub fn FirstWordStore.take_back(mut s: FirstWordStore, from_slot: u64, to_slot: u64) {
+    if from_slot > to_slot {
+        return
+    }
+    let drop_slots: Vec<u64> = []
+    for bslot in s.blocks.keys_view() {
+        if bslot >= from_slot && bslot <= to_slot {
+            drop_slots.push(bslot)
+        }
+    }
+    for bslot in drop_slots {
+        let _ = s.blocks.remove(bslot)
+    }
+    s.taken_back.push((from_slot, to_slot))
+}
+
+/// Processes one fetched engine block (matching `listen.rs::keep_asking`):
+/// - Retracts `wrong_from..=slot` from `s` if `wrong_from > 0`.
+/// - Puts `(head, packed)` into `queue`.
+/// - Emits `.Some(JustRun)` only when `slot > newest` and not retracted by its own word.
+pub fn FirstWordStore.apply_fetched_block(
+    mut s: FirstWordStore,
+    mut queue: EngineWaitingQueue,
+    move fetched: FetchedEngineBlock,
+    newest: u64,
+) -> Option<JustRun> {
+    let head = fetched.head
+    if head.wrong_from > 0u64 {
+        s.take_back(head.wrong_from, head.slot)
+    }
+    queue.put(head, move fetched.packed)
+    if head.slot > newest && (head.wrong_from == 0u64 || head.slot < head.wrong_from) {
+        .Some(JustRun.new(head.slot, move fetched.raw))
+    } else {
+        .None
+    }
+}

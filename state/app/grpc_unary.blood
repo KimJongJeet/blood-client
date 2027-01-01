@@ -1,0 +1,63 @@
+/// Answers the unary Geyser calls that depend on a commitment, by the same rules as the JSON-RPC.
+namespace state_app
+
+/// The block that an answer speaks of.
+@derive(Copy, Eq)
+struct GrpcUnaryBlock {
+    slot: u64
+    blockhash: Option<codec.Key>
+    /// 0: not known.
+    height: u64
+}
+
+/// `finalized` is the newest block that is final. `processed` and `confirmed` are the head, as in the JSON-RPC.
+fn grpc_unary_block(mv: LiveMetaView, commitment: i32, root_slot: u64) -> Option<GrpcUnaryBlock> {
+    if commitment != streams.GRPC_COMMITMENT_FINALIZED {
+        return .Some(GrpcUnaryBlock { slot: mv.head_slot, blockhash: mv.latest_blockhash, height: mv.block_height })
+    }
+    let final_slot = rpc_chain.resolve_finalized_slot_votor(mv.head_slot, root_slot)
+    let .Some(b) = find_recent_block_at_or_below(mv.recent_blocks.view_of(), final_slot) else { return .None }
+    if b.slot.saturating_add(MT_BLOCKHASH_MAX_LAG) < final_slot { return .None }
+    let known: Option<codec.Key> = if b.blockhash == codec.Key.zero() { .None } else { .Some(b.blockhash) }
+    .Some(GrpcUnaryBlock { slot: b.slot, blockhash: known, height: b.block_height })
+}
+
+/// The answer to `GetSlot`, `GetBlockHeight` or `GetLatestBlockhash`, or the status that refuses it.
+fn grpc_unary_answer(path: str, request: [u8], mv: LiveMetaView, root_slot: u64) -> Result<Vec<u8>, (u32, str)> {
+    let .Ok(named) = try streams.decode_commitment_request(request) else {
+        return .Err((streams.GRPC_STATUS_INVALID_ARGUMENT, "invalid request"))
+    }
+    let commitment = named ?? streams.GRPC_COMMITMENT_PROCESSED
+    if commitment < streams.GRPC_COMMITMENT_PROCESSED || commitment > streams.GRPC_COMMITMENT_FINALIZED {
+        return .Err((streams.GRPC_STATUS_INVALID_ARGUMENT, "unknown commitment level ${commitment}"))
+    }
+    if path == "/geyser.Geyser/GetSlot" {
+        let slot = if commitment == streams.GRPC_COMMITMENT_FINALIZED {
+            rpc_chain.resolve_finalized_slot_votor(mv.head_slot, root_slot)
+        } else {
+            mv.head_slot
+        }
+        return .Ok(streams.encode_get_slot_response(slot))
+    }
+    let .Some(block) = grpc_unary_block(mv, commitment, root_slot) else {
+        return .Err((streams.GRPC_STATUS_UNAVAILABLE, "the newest final block is not known"))
+    }
+    if path == "/geyser.Geyser/GetBlockHeight" {
+        if block.height == 0u64 { return .Err((streams.GRPC_STATUS_UNAVAILABLE, "block height unavailable")) }
+        return .Ok(streams.encode_get_block_height_response(block.height))
+    }
+    let .Some(blockhash) = block.blockhash else {
+        return .Err((streams.GRPC_STATUS_UNAVAILABLE, "latest blockhash unavailable"))
+    }
+    // Without its height nobody can say how long it is valid.
+    if block.height == 0u64 { return .Err((streams.GRPC_STATUS_UNAVAILABLE, "latest blockhash unavailable")) }
+    .Ok(streams.encode_get_latest_blockhash_response(streams.GrpcLatestBlockhashResp {
+        slot: block.slot,
+        blockhash: codec.key_to_base58(blockhash),
+        last_valid_block_height: block.height.saturating_add(150u64),
+    }))
+}
+
+fn grpc_version_text() -> str {
+    "{\"version\":{\"package\":\"blood-state-yellowstone-grpc\",\"proto\":\"yellowstone-grpc-v1\",\"solana\":\"${BLOOD_SOLANA_CORE_VERSION}\",\"version\":\"1.0.0\"}}"
+}

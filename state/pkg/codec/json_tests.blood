@@ -1,0 +1,197 @@
+namespace codec
+
+test "format_u64 and format_i64 match itoa across boundaries" {
+    assert format_u64(0u64) == "0"
+    assert format_u64(1u64) == "1"
+    assert format_u64(42u64) == "42"
+    assert format_u64(1_000_000_000u64) == "1000000000"
+    assert format_u64(std.u64.MAX) == "18446744073709551615"
+
+    assert format_i64(0i64) == "0"
+    assert format_i64(1i64) == "1"
+    assert format_i64(-1i64) == "-1"
+    assert format_i64(-32602i64) == "-32602"
+    assert format_i64(std.i64.MAX) == "9223372036854775807"
+    assert format_i64(std.i64.MIN) == "-9223372036854775808"
+}
+
+test "format_f64_ryu matches ryu 1.0 exact shortest round-trip output" {
+    assert format_f64_ryu(0.0) == "0.0"
+    assert format_f64_ryu(std.f64.from_bits(0x8000_0000_0000_0000u64)) == "-0.0"
+    assert format_f64_ryu(1.0) == "1.0"
+    assert format_f64_ryu(-1.0) == "-1.0"
+    assert format_f64_ryu(100.0) == "100.0"
+    assert format_f64_ryu(0.1) == "0.1"
+    assert format_f64_ryu(0.2) == "0.2"
+    assert format_f64_ryu(0.3) == "0.3"
+    assert format_f64_ryu(1.234) == "1.234"
+    assert format_f64_ryu(0.0001) == "0.0001"
+    assert format_f64_ryu(0.00001) == "0.00001"
+    assert format_f64_ryu(0.00001234) == "0.00001234"
+    assert format_f64_ryu(9.999999999999999e-6) == "9.999999999999999e-6"
+    assert format_f64_ryu(0.000001) == "1e-6"
+    assert format_f64_ryu(1.5e-7) == "1.5e-7"
+    assert format_f64_ryu(9999999999999998.0) == "9999999999999998.0"
+    assert format_f64_ryu(1000000000000000.0) == "1000000000000000.0"
+    assert format_f64_ryu(1e16) == "1e16"
+    assert format_f64_ryu(-1e16) == "-1e16"
+    assert format_f64_ryu(1.234e33) == "1.234e33"
+    assert format_f64_ryu(std.f64.from_bits(1u64)) == "5e-324"
+    assert format_f64_ryu(std.f64.from_bits(0x7fef_ffff_ffff_ffffu64)) == "1.7976931348623157e308"
+
+    // Non-finite special values match ryu::Buffer::format
+    let nan_val = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+    let pos_inf = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    let neg_inf = std.f64.from_bits(0xfff0_0000_0000_0000u64)
+    assert format_f64_ryu(nan_val) == "NaN"
+    assert format_f64_ryu(pos_inf) == "inf"
+    assert format_f64_ryu(neg_inf) == "-inf"
+
+    // JSON formatting turns non-finite floats into null (matching serde_json)
+    assert format_f64_json(nan_val) == "null"
+    assert format_f64_json(pos_inf) == "null"
+    assert format_f64_json(neg_inf) == "null"
+    assert format_f64_json(9.876543) == "9.876543"
+
+    // Exact round-trip property across tricky floats
+    let samples: Vec<f64> = [
+        0.0, 0.1, 0.2, 0.3, 0.1 + 0.2, 1.0 / 3.0, 2.0 / 3.0,
+        9.876543, 0.0000123456789, 1e-5, 1e-6, 999999999999999.0,
+        1e15, 1e16, -123456.789012345,
+        std.f64.from_bits(1u64),
+        std.f64.from_bits(0x0010_0000_0000_0000u64), // MIN_POSITIVE normal
+        std.f64.from_bits(0x7fef_ffff_ffff_ffffu64), // MAX
+    ]
+    for x in samples {
+        let s = format_f64_ryu(x)
+        let parsed = try std.num.parse_f64(s)
+        assert parsed == .Ok(x)
+    }
+}
+
+test "format_ui_amount_string trims trailing zeros and matches Solana RPC" {
+    assert format_ui_amount_string(0u64, 0u8) == "0"
+    assert format_ui_amount_string(0u64, 9u8) == "0"
+    assert format_ui_amount_string(42u64, 0u8) == "42"
+    assert format_ui_amount_string(1_000_000u64, 6u8) == "1"
+    assert format_ui_amount_string(1_500_000u64, 6u8) == "1.5"
+    assert format_ui_amount_string(25_000_000_000u64, 9u8) == "25"
+    assert format_ui_amount_string(1u64, 6u8) == "0.000001"
+    assert format_ui_amount_string(100u64, 6u8) == "0.0001"
+    assert format_ui_amount_string(50u64, 2u8) == "0.5"
+    assert format_ui_amount_string(9_876_543u64, 6u8) == "9.876543"
+    assert format_ui_amount_string(std.u64.MAX, 9u8) == "18446744073.709551615"
+    assert format_ui_amount_string(1u64, 18u8) == "0.000000000000000001"
+    assert format_ui_amount_string(1000u64, 18u8) == "0.000000000000001"
+}
+
+test "json_parse and json_write preserve exact field order, numbers, and escapes" {
+    let input = "{\"z\":18446744073709551615,\"a\":-9223372036854775808,\"m\":-0,\"f\":0.1,\"b\":[true,false,null],\"s\":\"hi\\n\\t\\\"\\\\\\u0000\\u001f\\u00e9\\ud83d\\ude80\"}"
+    let parsed = try json_parse(std.bytes.of_str(input).view_of())
+    let .Ok(val) = parsed else { assert false; return }
+
+    // Check field order and exact numeric variants
+    let .Some(z) = val.get_field_view("z") else { assert false; return }
+    assert z.as_u64() == .Some(std.u64.MAX)
+
+    let .Some(a) = val.get_field_view("a") else { assert false; return }
+    assert a.as_i64() == .Some(std.i64.MIN)
+
+    let .Some(m) = val.get_field_view("m") else { assert false; return }
+    assert m is .Float
+    let .Some(mf) = m.as_f64() else { assert false; return }
+    assert std.f64.to_bits(mf) == 0x8000_0000_0000_0000u64
+
+    let .Some(s) = val.get_field_view("s") else { assert false; return }
+    assert s.as_str() == .Some("hi\n\t\"\\\u{0}\u{1f}é🚀")
+
+    // Exact serialization preserves field order z, a, m, f, b, s and canonical escapes
+    let rendered = json_to_str(val)
+    assert rendered == "{\"z\":18446744073709551615,\"a\":-9223372036854775808,\"m\":-0.0,\"f\":0.1,\"b\":[true,false,null],\"s\":\"hi\\n\\t\\\"\\\\\\u0000\\u001f\u{e9}\u{1f680}\"}"
+
+    // Round-trip the rendered JSON
+    let reparsed = try json_parse(std.bytes.of_str(rendered).view_of())
+    assert reparsed == .Ok(val)
+
+    // Non-finite Float writes as null
+    let obj = JsonValue.Object([
+        ("nan", JsonValue.Float(std.f64.from_bits(0x7ff8_0000_0000_0000u64))),
+        ("inf", JsonValue.Float(std.f64.from_bits(0x7ff0_0000_0000_0000u64))),
+        ("ok", JsonValue.Int(-32602i64)),
+    ])
+    assert json_to_str(obj) == "{\"nan\":null,\"inf\":null,\"ok\":-32602}"
+
+    // Huge integer > u64::MAX promotes cleanly to finite f64
+    let huge = try json_parse(b"18446744073709551616")
+    let .Ok(hv) = huge else { assert false; return }
+    assert hv is .Float
+}
+
+test "json_parse rejects malformed, truncated, surrogate-broken, invalid-utf8, and deeply nested inputs" {
+    let bad_cases: Vec<str> = [
+        "",
+        "   ",
+        "true false",
+        "[1,]",
+        "{\"a\":1,}",
+        "{1:2}",
+        "{\"a\"}",
+        "{\"a\":}",
+        "[1 2]",
+        "01",
+        "-01",
+        "+1",
+        ".5",
+        "1.",
+        "1e",
+        "1e+",
+        "1e309",
+        "-1e309",
+        "-",
+        "\"unterminated",
+        "\"bad\nctrl\"",
+        "\"bad\\x20\"",
+        "\"\\u12\"",
+        "\"\\ud800\"",
+        "\"\\udc00\"",
+        "\"\\ud83d\\u0041\"",
+        "nul",
+        "tru",
+        "fals",
+        "NaN",
+        "Infinity",
+    ]
+    for bad in bad_cases {
+        let res = try json_parse(std.bytes.of_str(bad).view_of())
+        assert res is .Err
+    }
+
+    // Control escape round-trip including \b and \f
+    let ctrl_str = JsonValue.Str("\u{8}\u{c}\n\r\t\"\\")
+    assert json_to_str(ctrl_str) == "\"\\b\\f\\n\\r\\t\\\"\\\\\""
+    assert (try json_parse(b"\"\\b\\f\\n\\r\\t\\\"\\\\\\/\"")) == .Ok(JsonValue.Str("\u{8}\u{c}\n\r\t\"\\/"))
+
+    // Invalid raw UTF-8 inside JSON string fails with InvalidUtf8 at exact offset (multi-byte prefix)
+    let bad_utf8: Vec<u8> = [0x22u8, 0x61u8, 0x62u8, 0x63u8, 0xffu8, 0x22u8]
+    assert (try json_parse(bad_utf8.view_of())) == .Err(CodecError.InvalidUtf8 { at: 4 })
+    // Overlong UTF-8 and UTF-8 surrogate rejected
+    let overlong_utf8: Vec<u8> = [0x22u8, 0xc0u8, 0xafu8, 0x22u8]
+    assert (try json_parse(overlong_utf8.view_of())) == .Err(CodecError.InvalidUtf8 { at: 1 })
+    let surr_utf8: Vec<u8> = [0x22u8, 0xedu8, 0xa0u8, 0x80u8, 0x22u8]
+    assert (try json_parse(surr_utf8.view_of())) == .Err(CodecError.InvalidUtf8 { at: 1 })
+
+    // Depth 128 succeeds; depth 129 fails cleanly without stack overflow
+    let ok_deep = std.bytes.Bytes.new()
+    for _ in 0..128 { ok_deep.push_byte('[') }
+    for _ in 0..128 { ok_deep.push_byte(']') }
+    assert (try json_parse(ok_deep.view_of())) is .Ok
+
+    let too_deep = std.bytes.Bytes.new()
+    for _ in 0..129 { too_deep.push_byte('[') }
+    for _ in 0..129 { too_deep.push_byte(']') }
+    assert (try json_parse(too_deep.view_of())) is .Err
+
+    let hostile_deep = std.bytes.Bytes.new()
+    for _ in 0..4096 { hostile_deep.push_byte('[') }
+    assert (try json_parse(hostile_deep.view_of())) is .Err
+}

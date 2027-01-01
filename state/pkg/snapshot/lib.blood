@@ -1,0 +1,127 @@
+/// Solana AppendVec parser, one-pass fastload builder, validator snapshot verification,
+/// peer selection & range-resume state machine, and incremental snapshot layer extractor.
+namespace snapshot
+
+pub const STORE_META_OVERHEAD: u64 = 136
+pub const APPEND_VEC_ALIGNMENT: u64 = 8
+
+/// Maximum permitted uncompressed tar stream size for in-memory snapshot extraction (4 GiB).
+pub const DEFAULT_MAX_UNPACKED_BYTES: u64 = 4_294_967_296
+/// Maximum permitted `snapshots/status_cache` entry size (512 MiB, matching `state/src/snapshot/results.rs`).
+pub const STATUS_CACHE_MAX_BYTES: u64 = 536_870_912
+/// Maximum permitted `version` entry size inside a snapshot archive.
+pub const MAX_VERSION_FILE_BYTES: u64 = 1_024
+
+@derive(Eq)
+pub enum SnapshotError {
+    NotYet { what: str }
+    CorruptArchive { msg: str }
+    BadAppendVec { msg: str }
+    HashMismatch { expected: [u8; 32], actual: [u8; 32] }
+    Io { msg: str }
+}
+
+@derive(Copy, Eq)
+pub struct AppendVecHeader {
+    pub write_version: u64
+    pub data_len: u64
+    pub pubkey: codec.Key
+    pub lamports: u64
+    pub rent_epoch: u64
+    pub owner: codec.Key
+    pub executable: bool
+}
+
+@derive(Eq)
+pub struct AppendVecRecord {
+    pub header: AppendVecHeader
+    pub data: Vec<u8>
+}
+
+@derive(Copy, Eq)
+pub struct AppendVecReport {
+    pub accounts_parsed: u64
+    pub bytes_consumed: u64
+    pub stopped_at_zero_padding: bool
+    pub stopped_at_invalid_record: bool
+}
+
+@derive(Eq)
+pub struct SnapshotFileName {
+    pub is_incremental: bool
+    pub base_slot: Option<u64>
+    pub slot: u64
+    pub hash_str: str
+    pub compression: str
+}
+
+pub struct SnapshotLoadReport {
+    pub slot: u64
+    pub base_slot: Option<u64>
+    pub accounts_loaded: u64
+    pub lthash: hash.LtHash
+    pub manifest: bank.BankManifest
+}
+
+/// Rounds `size` up to the next multiple of `APPEND_VEC_ALIGNMENT` (8 bytes), saturating cleanly near `u64::MAX`.
+pub fn align_up_8(size: u64) -> u64 {
+    if size > std.u64.MAX - 7u64 {
+        return 0xffff_ffff_ffff_fff8u64
+    }
+    (size + 7) & 0xffff_ffff_ffff_fff8u64
+}
+
+/// Computes the total 8-byte-aligned footprint of one AppendVec record with `data_len` payload bytes,
+/// saturating cleanly near `u64::MAX`.
+pub fn calculate_stored_size(data_len: u64) -> u64 {
+    if data_len > std.u64.MAX - STORE_META_OVERHEAD {
+        return 0xffff_ffff_ffff_fff8u64
+    }
+    align_up_8(STORE_META_OVERHEAD + data_len)
+}
+
+/// Parses all valid records from an Agave AppendVec byte buffer, stopping at EOF, trailing zero padding,
+/// or corrupt/truncated record boundaries and reporting exact stop conditions in `AppendVecReport`.
+pub fn parse_appendvec(raw: [u8]) -> (Vec<AppendVecRecord>, AppendVecReport) fails { SnapshotError } {
+    parse_appendvec_impl(raw)?
+}
+
+/// Extracts `(label_slot, file_id)` from a snapshot tar entry path matching `accounts/<label>.<id>`.
+pub fn parse_appendvec_path_slot(path: str) -> Option<(u64, u64)> {
+    parse_appendvec_path_slot_impl(path)
+}
+
+/// Parses a Solana full or incremental snapshot filename (or URL/path containing one).
+pub fn parse_snapshot_filename(name: str) -> Option<SnapshotFileName> {
+    parse_snapshot_filename_impl(name)
+}
+
+/// Pure in-memory full snapshot extraction pipeline: detects compression (zstd, bzip2, or raw tar),
+/// streams through tar + AppendVec parsers, deduplicates records by `(label, write_version, file_seq, offset)`,
+/// parses `snapshots/<slot>/<slot>`, computes SIMD-0215 `LtHash`, and verifies against the manifest.
+pub fn extract_full_snapshot_accounts(
+    archive_bytes: [u8],
+) -> (Vec<(codec.Key, codec.StoredAccount)>, bank.BankManifest, hash.LtHash) fails { SnapshotError } {
+    extract_full_snapshot_accounts_impl(archive_bytes)?
+}
+
+/// One-pass full snapshot loader: extracts, deduplicates, verifies `LtHash` against manifest,
+/// partitions accounts across all 1,024 shards sorted by pubkey ascending, commits base shards to
+/// `accounts.AccountStore`, and populates `index.IndexStore`.
+pub fn load_full_snapshot_bytes(
+    archive_bytes: [u8],
+    mut store: accounts.AccountStore,
+    mut idx: index.IndexStore,
+) -> SnapshotLoadReport needs { std.sys.Fs } fails { SnapshotError } {
+    load_full_snapshot_bytes_impl(archive_bytes, mut store, mut idx)?
+}
+
+/// Incremental snapshot layer loader: streams and deduplicates all records (preserving 0-lamport
+/// closed account tombstones as `Option.None`), verifies manifest slot > `base_slot`, and builds
+/// `accounts.LayerBatch` carrying `expected_lthash: manifest.accounts_lthash`.
+pub fn load_incremental_layer_bytes(
+    archive_bytes: [u8],
+    base_slot: u64,
+) -> (accounts.LayerBatch, bank.BankManifest) fails { SnapshotError } {
+    load_incremental_layer_bytes_impl(archive_bytes, base_slot)?
+}

@@ -1,0 +1,363 @@
+/// Pure-Blood LZ4 block and 4-byte-LE prepended-size compressor & bounds-checked decoder,
+/// with zero-allocation buffer-reusing `*_into` variants for 16 KiB shard pages.
+namespace pack
+
+priv const LZ4_MIN_MATCH: u64 = 4
+priv const LZ4_LAST_LITERALS: u64 = 5
+priv const LZ4_MF_LIMIT: u64 = 12
+priv const LZ4_MAX_DISTANCE: u64 = 65_535
+priv const LZ4_HASH_SIZE: u64 = 4096
+priv const LZ4_HASH_PRIME: u32 = 2_654_435_761u32
+
+@inline(always) @overflow(wrap)
+priv fn lz4_hash4(input: [u8], pos: u64) -> u64 {
+    let v: u32 = std.bytes.load_u32_le(input, pos)
+    (v.wrapping_mul(LZ4_HASH_PRIME) >> 20).to_u64()
+}
+
+priv fn lz4_write_extra_len(mut out: Vec<u8>, extra: u64) {
+    let rem: u64 = extra
+    while rem >= 255 {
+        out.push(255u8)
+        rem -= 255
+    }
+    out.push(rem.to_u8())
+}
+
+priv fn lz4_emit_last_literals(input: [u8], from: u64, mut out: Vec<u8>) {
+    let lit_len: u64 = input.len() - from
+    if lit_len == 0 {
+        return
+    }
+    if lit_len >= 15 {
+        out.push(0xF0u8)
+        lz4_write_extra_len(mut out, lit_len - 15)
+    } else {
+        out.push((lit_len << 4).to_u8())
+    }
+    out.push_bytes(input[from..])
+}
+
+/// Compresses `input` into a standard LZ4 raw block, appending compressed bytes directly to `out`.
+/// Call `out.clear()` beforehand to reuse a scratch buffer across pages without reallocating.
+@overflow(wrap)
+pub fn lz4_compress_block_into(input: [u8], mut out: Vec<u8>) {
+    let n: u64 = input.len()
+    if n == 0 {
+        return
+    }
+    out.reserve_u8(n + (n / 255) + 16)
+    if n < LZ4_MF_LIMIT {
+        lz4_emit_last_literals(input, 0, mut out)
+        return
+    }
+
+    // Store (pos + 1) so 0u32 acts as the empty-slot sentinel (fast zero-initialized table).
+    let table: [u32; 4096] = [0u32; 4096]
+    let match_limit: u64 = n - LZ4_LAST_LITERALS
+    let mf_limit: u64 = n - LZ4_MF_LIMIT
+
+    table[lz4_hash4(input, 0)] = 1u32
+    let anchor: u64 = 0
+    let ip: u64 = 1
+
+    while ip <= mf_limit {
+        // Find a match using LZ4's accelerating step on incompressible runs.
+        let found: bool = false
+        let candidate: u64 = 0
+        let find_match_attempts: u64 = 64
+
+        loop {
+            let step: u64 = find_match_attempts >> 6
+            let next_ip: u64 = ip + step
+            let h: u64 = lz4_hash4(input, ip)
+            let prev: u32 = table[h]
+            if ip < 0xFFFF_FFFE {
+                table[h] = (ip + 1).to_u32()
+            }
+            if prev != 0u32 {
+                let cand: u64 = (prev - 1u32).to_u64()
+                if ip > cand && (ip - cand) <= LZ4_MAX_DISTANCE
+                    && std.bytes.load_u32_le(input, cand) == std.bytes.load_u32_le(input, ip) {
+                    candidate = cand
+                    found = true
+                    break
+                }
+            }
+            find_match_attempts += 1
+            if next_ip > mf_limit {
+                ip = next_ip
+                break
+            }
+            ip = next_ip
+        }
+
+        if !found {
+            break
+        }
+
+        // Extend match backwards where possible.
+        while ip > anchor && candidate > 0 && input[ip - 1] == input[candidate - 1] {
+            ip -= 1
+            candidate -= 1
+        }
+
+        let lit_len: u64 = ip - anchor
+        let offset: u64 = ip - candidate
+
+        // Extend match forwards 8 bytes at a time up to match_limit (preserving at least 5 trailing literals).
+        let match_len: u64 = LZ4_MIN_MATCH
+        while ip + match_len + 8 <= match_limit {
+            let diff: u64 = std.bytes.load_u64_le(input, candidate + match_len)
+                ^ std.bytes.load_u64_le(input, ip + match_len)
+            if diff != 0u64 {
+                match_len += diff.trailing_zeros() >> 3
+                break
+            }
+            match_len += 8
+        }
+        while ip + match_len < match_limit && input[candidate + match_len] == input[ip + match_len] {
+            match_len += 1
+        }
+
+        let ml_base: u64 = match_len - LZ4_MIN_MATCH
+        let lit_tok: u8 = if lit_len >= 15 { 15u8 } else { lit_len.to_u8() }
+        let ml_tok: u8 = if ml_base >= 15 { 15u8 } else { ml_base.to_u8() }
+        out.push((lit_tok << 4) | ml_tok)
+
+        if lit_len >= 15 {
+            lz4_write_extra_len(mut out, lit_len - 15)
+        }
+        if lit_len > 0 {
+            out.push_bytes(input[anchor..ip])
+        }
+
+        // 2-byte little-endian match offset.
+        out.push_u16_le(offset.to_u16())
+
+        if ml_base >= 15 {
+            lz4_write_extra_len(mut out, ml_base - 15)
+        }
+
+        ip += match_len
+        anchor = ip
+
+        // Index ip - 2 to improve match density on consecutive matches.
+        if ip <= mf_limit && ip >= 2 && (ip - 2) < 0xFFFF_FFFE {
+            table[lz4_hash4(input, ip - 2)] = (ip - 1).to_u32()
+        }
+    }
+
+    lz4_emit_last_literals(input, anchor, mut out)
+}
+
+/// Compresses `input` into a standard LZ4 raw block using a 4096-entry hash table.
+pub fn lz4_compress_block(input: [u8]) -> Vec<u8> {
+    let n: u64 = input.len()
+    if n == 0 {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(n + (n / 255) + 16)
+    lz4_compress_block_into(input, mut out)
+    out
+}
+
+/// Decompresses a standard raw LZ4 block with strict bounds checking and `max_out` cap,
+/// appending decompressed bytes to `out` (call `out.clear()` first to reuse a scratch buffer).
+/// On error, `out` is truncated back to its initial length.
+@overflow(wrap)
+pub fn lz4_decompress_block_into(input: [u8], max_out: u64, mut out: Vec<u8>) fails { PackError } {
+    let n: u64 = input.len()
+    if n == 0 {
+        return
+    }
+    let start_len: u64 = out.len()
+    let init_cap: u64 = if n < max_out {
+        if n > 65_536 { 65_536 } else { n }
+    } else {
+        if max_out > 65_536 { 65_536 } else { max_out }
+    }
+    out.reserve_u8(init_cap)
+    let in_pos: u64 = 0
+
+    while in_pos < n {
+        let token: u8 = input[in_pos]
+        in_pos += 1
+
+        // Decode literal length.
+        let lit_len: u64 = (token >> 4).to_u64()
+        if lit_len == 15 {
+            loop {
+                if in_pos >= n {
+                    out.truncate(start_len)
+                    fail PackError.Truncated
+                }
+                let b: u64 = input[in_pos].to_u64()
+                in_pos += 1
+                let produced: u64 = out.len() - start_len
+                let room: u64 = max_out - produced
+                if lit_len > room || b > room - lit_len {
+                    out.truncate(start_len)
+                    fail PackError.OutputLimit { limit: max_out }
+                }
+                lit_len += b
+                if b != 255 {
+                    break
+                }
+            }
+        }
+        let produced_lit: u64 = out.len() - start_len
+        if lit_len > max_out - produced_lit {
+            out.truncate(start_len)
+            fail PackError.OutputLimit { limit: max_out }
+        }
+        if lit_len > n - in_pos {
+            out.truncate(start_len)
+            fail PackError.Truncated
+        }
+        if lit_len > 0 {
+            out.push_bytes(input[in_pos..(in_pos + lit_len)])
+            in_pos += lit_len
+        }
+
+        // End of block: last sequence contains literals only (match-length nibble must be 0).
+        if in_pos == n {
+            if (token & 0x0Fu8) != 0u8 {
+                out.truncate(start_len)
+                fail PackError.Truncated
+            }
+            break
+        }
+
+        // Decode 2-byte LE match offset.
+        if n - in_pos < 2 {
+            out.truncate(start_len)
+            fail PackError.Truncated
+        }
+        let offset: u64 = std.bytes.load_u16_le(input, in_pos).to_u64()
+        in_pos += 2
+        let produced_m: u64 = out.len() - start_len
+        if offset == 0 || offset > produced_m {
+            out.truncate(start_len)
+            fail PackError.CorruptData { msg: "invalid lz4 match offset" }
+        }
+
+        // Decode match length (min 4).
+        let match_len: u64 = (token & 0x0Fu8).to_u64() + LZ4_MIN_MATCH
+        if (token & 0x0Fu8) == 15u8 {
+            loop {
+                if in_pos >= n {
+                    out.truncate(start_len)
+                    fail PackError.Truncated
+                }
+                let b: u64 = input[in_pos].to_u64()
+                in_pos += 1
+                let room: u64 = max_out - produced_m
+                if match_len > room || b > room - match_len {
+                    out.truncate(start_len)
+                    fail PackError.OutputLimit { limit: max_out }
+                }
+                match_len += b
+                if b != 255 {
+                    break
+                }
+            }
+        }
+        if match_len > max_out - produced_m {
+            out.truncate(start_len)
+            fail PackError.OutputLimit { limit: max_out }
+        }
+
+        // Copy match directly into uninitialized spare capacity (bulk memcpy when non-overlapping,
+        // fast RLE fill for offset == 1, and overlapping pattern copy for 1 < offset < match_len).
+        let _ = out.write_spare_u8(match_len, |mut w| {
+            if offset == 1 {
+                w.fill(w.last_byte(), match_len)
+            } else {
+                w.copy_within(offset, match_len)
+            }
+        })
+    }
+}
+
+/// Decompresses a standard raw LZ4 block with strict bounds checking and `max_out` cap.
+pub fn lz4_decompress_block(input: [u8], max_out: u64) -> Vec<u8> fails { PackError } {
+    let n: u64 = input.len()
+    if n == 0 {
+        return []
+    }
+    let init_cap: u64 = if n < max_out {
+        if n > 65_536 { 65_536 } else { n }
+    } else {
+        if max_out > 65_536 { 65_536 } else { max_out }
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(init_cap)
+    lz4_decompress_block_into(input, max_out, mut out)?
+    out
+}
+
+/// Compresses `input` with a 4-byte little-endian uncompressed length prefix followed by the LZ4 block,
+/// appending directly into `out` (call `out.clear()` first to reuse a scratch buffer).
+pub fn lz4_compress_prepended_into(input: [u8], mut out: Vec<u8>) {
+    let n: u64 = input.len()
+    out.reserve_u8(4 + n + (n / 255) + 16)
+    out.push_u32_le(n.to_u32())
+    lz4_compress_block_into(input, mut out)
+}
+
+/// Compresses `input` with a 4-byte little-endian uncompressed length prefix followed by the LZ4 block.
+pub fn lz4_compress_prepended(input: [u8]) -> Vec<u8> {
+    let n: u64 = input.len()
+    let out: Vec<u8> = Vec.with_capacity_u8(4 + n + (n / 255) + 16)
+    lz4_compress_prepended_into(input, mut out)
+    out
+}
+
+/// Decompresses a 4-byte-LE prepended-size LZ4 block into `out` (appending; call `out.clear()` first
+/// to reuse a scratch buffer), checking the declared size against `max_out` before allocation and
+/// verifying the exact decompressed length. On error, `out` is truncated back to its initial length.
+pub fn lz4_decompress_prepended_into(input: [u8], max_out: u64, mut out: Vec<u8>) fails { PackError } {
+    if input.len() < 4 {
+        fail PackError.Truncated
+    }
+    let expected: u64 = std.bytes.load_u32_le(input, 0).to_u64()
+    if expected > max_out {
+        fail PackError.OutputLimit { limit: max_out }
+    }
+    let start_len: u64 = out.len()
+    let body_len: u64 = input.len() - 4
+    let safe_cap: u64 = if body_len < 16_384 { body_len * 4 } else { 65_536 }
+    let pre_cap: u64 = if expected < safe_cap { expected } else { safe_cap }
+    out.reserve_u8(pre_cap)
+    lz4_decompress_block_into(input[4..], expected, mut out) catch {
+        PackError.OutputLimit { .. } => {
+            if expected < max_out {
+                fail PackError.CorruptData { msg: "lz4 decompressed length mismatch" }
+            }
+            fail PackError.OutputLimit { limit: max_out }
+        }
+        err => fail err
+    }
+    if out.len() - start_len != expected {
+        out.truncate(start_len)
+        fail PackError.CorruptData { msg: "lz4 decompressed length mismatch" }
+    }
+}
+
+/// Decompresses a 4-byte-LE prepended-size LZ4 block, checking the declared size against `max_out`
+/// before allocation and verifying the exact decompressed length.
+pub fn lz4_decompress_prepended(input: [u8], max_out: u64) -> Vec<u8> fails { PackError } {
+    if input.len() < 4 {
+        fail PackError.Truncated
+    }
+    let expected: u64 = std.bytes.load_u32_le(input, 0).to_u64()
+    if expected > max_out {
+        fail PackError.OutputLimit { limit: max_out }
+    }
+    let body_len: u64 = input.len() - 4
+    let safe_cap: u64 = if body_len < 16_384 { body_len * 4 } else { 65_536 }
+    let init_cap: u64 = if expected < safe_cap { expected } else { safe_cap }
+    let out: Vec<u8> = Vec.with_capacity_u8(init_cap)
+    lz4_decompress_prepended_into(input, max_out, mut out)?
+    out
+}

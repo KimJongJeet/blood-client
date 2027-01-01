@@ -1,0 +1,183 @@
+/// Tests for RFC 8032 Ed25519 key derivation, deterministic signing, strict verification,
+/// malleability / non-canonical / small-order rejection, and `std.crypto` parity.
+namespace hash
+
+priv fn ed_hex_32(s: str) -> [u8; 32] fails { std.Malformed } {
+    let raw = std.enc.hex_decode_vec(s)?
+    assert raw.len() == 32
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+priv fn ed_hex_64(s: str) -> [u8; 64] fails { std.Malformed } {
+    let raw = std.enc.hex_decode_vec(s)?
+    assert raw.len() == 64
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64 { out[i] = raw[i] }
+    out
+}
+
+test "ed25519 matches official RFC 8032 section 7.1 test vectors (Tests 1, 2, 3, and SHA(abc))" {
+    // RFC 8032 Section 7.1 TEST 1 (empty message)
+    let sk1 = ed_hex_32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
+    let pk1 = ed_hex_32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")?
+    let sig1 = ed_hex_64("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")?
+    let kp1 = ed25519_from_seed(sk1)
+    assert std.bytes.eq(kp1.pubkey, pk1)
+    assert std.bytes.eq(ed25519_sign(kp1, b""), sig1)
+    assert ed25519_verify(pk1, b"", sig1)
+    assert !ed25519_verify(pk1, b"x", sig1)
+
+    // RFC 8032 Section 7.1 TEST 2 (1-byte message 0x72)
+    let sk2 = ed_hex_32("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")?
+    let pk2 = ed_hex_32("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")?
+    let msg2: [u8; 1] = [0x72]
+    let sig2 = ed_hex_64("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")?
+    let kp2 = ed25519_from_seed(sk2)
+    assert std.bytes.eq(kp2.pubkey, pk2)
+    assert std.bytes.eq(ed25519_sign(kp2, msg2), sig2)
+    assert ed25519_verify(pk2, msg2, sig2)
+
+    // RFC 8032 Section 7.1 TEST 3 (2-byte message 0xaf82)
+    let sk3 = ed_hex_32("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")?
+    let pk3 = ed_hex_32("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")?
+    let msg3: [u8; 2] = [0xaf, 0x82]
+    let sig3 = ed_hex_64("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a")?
+    let kp3 = ed25519_from_seed(sk3)
+    assert std.bytes.eq(kp3.pubkey, pk3)
+    assert std.bytes.eq(ed25519_sign(kp3, msg3), sig3)
+    assert ed25519_verify(pk3, msg3, sig3)
+
+    // RFC 8032 Section 7.1 TEST SHA(abc) (64-byte message = SHA-512("abc"))
+    let sk4 = ed_hex_32("833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42")?
+    let pk4 = ed_hex_32("ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf")?
+    let msg4 = sha512(b"abc")
+    let sig4 = ed_hex_64("dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704")?
+    let kp4 = ed25519_from_seed(sk4)
+    assert std.bytes.eq(kp4.pubkey, pk4)
+    assert std.bytes.eq(ed25519_sign(kp4, msg4), sig4)
+    assert ed25519_verify(pk4, msg4, sig4)
+
+    // PreparedKey matches ed25519_sign byte-for-byte on all vectors
+    let prep4 = Ed25519PreparedKey.from_seed(sk4)
+    assert std.bytes.eq(prep4.pubkey, pk4)
+    assert std.bytes.eq(ed25519_sign_prepared(prep4, msg4), sig4)
+}
+
+test "ed25519 strictly rejects S >= L malleability, non-canonical R/A, and small-order public keys" {
+    let seed: [u8; 32] = [7u8; 32]
+    let kp = ed25519_from_seed(seed)
+    let msg: [u8; 5] = [1, 2, 3, 4, 5]
+    let good = ed25519_sign(kp, msg)
+    assert ed25519_verify(kp.pubkey, msg, good)
+
+    // 1. S + L malleability MUST be rejected
+    let order: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+        0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+    ]
+    let malleable = good
+    let carry: u32 = 0
+    for i in 0u64..32 {
+        carry += malleable[32 + i].to_u32() + order[i].to_u32()
+        malleable[32 + i] = (carry & 0xff).to_u8()
+        carry = carry >> 8
+    }
+    assert !ed25519_verify(kp.pubkey, msg, malleable)
+
+    // 2. S == L and S == 0xff..ff MUST be rejected
+    let s_eq_l = good
+    for i in 0u64..32 { s_eq_l[32 + i] = order[i] }
+    assert !ed25519_verify(kp.pubkey, msg, s_eq_l)
+    let s_max = good
+    for i in 32u64..64 { s_max[i] = 0xff }
+    assert !ed25519_verify(kp.pubkey, msg, s_max)
+
+    // 3. Non-canonical R (y == p = 2^255 - 19, and R = (0, 1) with sign bit 1) MUST be rejected
+    let noncanon_r = good
+    noncanon_r[0] = 0xed
+    for i in 1u64..31 { noncanon_r[i] = 0xff }
+    noncanon_r[31] = 0x7f
+    assert !ed25519_verify(kp.pubkey, msg, noncanon_r)
+
+    let neg_zero_r = good
+    for i in 0u64..32 { neg_zero_r[i] = 0 }
+    neg_zero_r[0] = 1
+    neg_zero_r[31] = 0x80
+    assert !ed25519_verify(kp.pubkey, msg, neg_zero_r)
+
+    // 4. All 8 Ed25519 small-order torsion public keys (order 1, 2, 4, 8) MUST be rejected
+    let small_order_hex: [str; 8] = [
+        "0100000000000000000000000000000000000000000000000000000000000000", // (0, 1) order 1
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // (0, -1) order 2
+        "0000000000000000000000000000000000000000000000000000000000000000", // (sqrt(-1), 0) order 4
+        "0000000000000000000000000000000000000000000000000000000000000080", // (-sqrt(-1), 0) order 4
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a", // order 8
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa", // order 8
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", // order 8
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85", // order 8
+    ]
+    let zero_sig: [u8; 64] = [0u8; 64]
+    zero_sig[0] = 1
+    for pk_hex in small_order_hex {
+        let low_pk = ed_hex_32(pk_hex)?
+        assert !ed25519_verify(low_pk, msg, zero_sig)
+        assert !ed25519_verify(low_pk, msg, good)
+    }
+
+    // 5. Non-canonical public key encodings (y == p, y == p + 1, (0, 1) with sign bit 1) MUST be rejected
+    let noncanon_pk_hex: [str; 3] = [
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // y == p
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // y == p + 1
+        "0100000000000000000000000000000000000000000000000000000000000080", // (0, 1) negative zero
+    ]
+    for pk_hex in noncanon_pk_hex {
+        let bad_pk = ed_hex_32(pk_hex)?
+        assert !ed25519_verify(bad_pk, msg, good)
+        assert !ed25519_verify(bad_pk, msg, zero_sig)
+    }
+
+    // 6. Wrong-length signature slice rejected
+    assert !ed25519_verify_slice(kp.pubkey, msg, good[0..63])
+}
+
+test "ed25519 matches std.crypto across randomized keys, messages, and 1-bit corruptions" (seed: u64) {
+    let dice = std.rand.seeded(seed + 42)
+    for _ in 0u64..20 {
+        let sk: [u8; 32] = [0; 32]
+        for i in 0u64..32 { sk[i] = dice.below(256).to_u8() }
+        let msg: Vec<u8> = []
+        for _ in 0..dice.below(256) { msg.push(dice.below(256).to_u8()) }
+
+        let kp = ed25519_from_seed(sk)
+        assert kp.pubkey == std.crypto.ed25519_public(sk)
+        let sig = ed25519_sign(kp, msg)
+        assert sig == std.crypto.ed25519_sign_bytes(sk, msg)
+        assert ed25519_verify(kp.pubkey, msg, sig)
+
+        // Flip 1 bit in pubkey
+        let bad_pk = kp.pubkey
+        let at_pk = dice.below(32)
+        bad_pk[at_pk] = bad_pk[at_pk] ^ (1u8 << dice.below(8).to_u8())
+        assert !ed25519_verify(bad_pk, msg, sig)
+        assert ed25519_verify(bad_pk, msg, sig) == (std.crypto.ed25519_verify_bytes(bad_pk, msg, sig) == .Valid)
+
+        // Flip 1 bit in R and S halves
+        for half in 0u64..2 {
+            let bad_sig = sig
+            let at_s = half * 32 + dice.below(32)
+            bad_sig[at_s] = bad_sig[at_s] ^ (1u8 << dice.below(8).to_u8())
+            assert !ed25519_verify(kp.pubkey, msg, bad_sig)
+            assert ed25519_verify(kp.pubkey, msg, bad_sig) == (std.crypto.ed25519_verify_bytes(kp.pubkey, msg, bad_sig) == .Valid)
+        }
+
+        // Flip 1 bit in message
+        if msg.len() > 0 {
+            let at_m = dice.below(msg.len())
+            msg[at_m] = msg[at_m] ^ 1
+            assert !ed25519_verify(kp.pubkey, msg, sig)
+        }
+    }
+}

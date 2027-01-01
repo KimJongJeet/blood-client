@@ -1,0 +1,1297 @@
+/// End-to-end test suite for `state_app` (`blood-state` main server binary):
+/// - Complete environment configuration (`ServerConfig.from_env()` across all 37+ env vars)
+/// - CLI subcommands (`serve --snapshot`, `fastload`, `health`, `--version`, `--help`)
+/// - ALL 80 HTTP routes (zero 404 on required paths, exact 404/405/403/204 status codes,
+///   constant-time `SEND_KEY` protection, `/state/health` `"lost"` doubt counter)
+/// - JSON-RPC 2.0 single & batch up to 100 (>100 refused, mixed batch isolation,
+///   `-32700`/`-32600`/`-32601`/`-32602`, explicit refusal of `getInflationReward` & `getLargestAccounts`,
+///   `GET /rpc?m=...` 0-RTT & write-method 405, `x-blood-proof` header & tier header)
+/// - Real Solana full snapshot & incremental layer tar+zstd loading, BTAP ingestion (`Block`,
+///   `BlockProof`, `BlockShreds`), authenticated JSON & binary `BS01` `/state/seed`, `fastload`
+/// - Live loopback TCP & Unix domain socket HTTP/1.1, RFC 6455 WebSocket, HTTP/2 `h2c` gRPC
+///   (`GRPC_X_TOKEN` enforcement), `Accept-Encoding: zstd` compression, CORS `OPTIONS`,
+///   rate limit 429 (including IPv6 `/64` prefix sharing), and Tier-2 proof 503 -> 200 verification!
+namespace state_app
+
+// ---------------------------------------------------------------------------
+// Deterministic Test Fixtures (Keys, Legacy Tx, Real Solana Snapshots & Layers)
+// ---------------------------------------------------------------------------
+
+priv fn app_test_key(tag: u8, id: u8) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = tag
+    b[1] = id
+    for i in 2u64..32u64 {
+        b[i] = ((tag.to_u64() * 31u64 + id.to_u64() * 7u64 + i * 13u64) & 0xffu64).to_u8()
+    }
+    codec.Key { bytes: b }
+}
+
+priv fn app_test_sig(tag: u8) -> codec.Signature {
+    let b: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        b[i] = ((tag.to_u64() * 19u64 + i * 11u64 + 3u64) & 0xffu64).to_u8()
+    }
+    codec.Signature { bytes: b }
+}
+
+/// Builds a valid Solana legacy wire transaction (1 signature, 2 accounts: payer + recipient,
+/// 1 instruction referencing System Program) parseable by `codec.parse_transaction`.
+priv fn make_test_legacy_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    recipient: codec.Key,
+    blockhash: codec.Key,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    // short_vec(1 signature)
+    out.push_byte(1u8)
+    out.push_bytes(sig.bytes)
+    // MessageHeader: num_required_sigs=1, num_ro_signed=0, num_ro_unsigned=1
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    // short_vec(3 account keys): payer (writable signer), recipient (writable), system program (ro)
+    out.push_byte(3u8)
+    out.push_bytes(payer.bytes)
+    out.push_bytes(recipient.bytes)
+    out.push_bytes(codec.SYSTEM_PROGRAM_ID.bytes)
+    // recent_blockhash (32B)
+    out.push_bytes(blockhash.bytes)
+    // short_vec(1 instruction): program_id_index=2, accounts=[0, 1], data=[2,0,0,0, 1,0,0,0,0,0,0,0]
+    out.push_byte(1u8)
+    out.push_byte(2u8)
+    out.push_byte(2u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_byte(4u8)
+    out.push_byte(2u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.into_vec()
+}
+
+/// Builds a valid 165-byte SPL Token account payload for `(mint, owner, amount)`.
+priv fn make_spl_token_data(mint: codec.Key, owner: codec.Key, amount: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(165)
+    out.push_bytes(mint.bytes)       // 0..32: mint
+    out.push_bytes(owner.bytes)      // 32..64: owner
+    out.push_u64_le(amount)          // 64..72: amount
+    for _ in 72u64..108u64 {
+        out.push_byte(0u8)
+    }
+    out.push_byte(1u8)               // 108: state = Initialized
+    for _ in 109u64..165u64 {
+        out.push_byte(0u8)
+    }
+    out.into_vec()
+}
+
+priv struct TestSnapAcct {
+    key: codec.Key
+    lamports: u64
+    owner: codec.Key
+    executable: bool
+    data: Vec<u8>
+}
+
+/// Builds a real tar+zstd Solana full snapshot archive consumable by `StateServer.load_snapshot_file`
+/// and `run_fastload`, with exact SIMD-0215 `LtHash`, `BankManifest`, and epoch vote stakes.
+priv fn build_real_full_snapshot_zst(
+    slot: u64,
+    blockhash: codec.Key,
+    accts: [TestSnapAcct],
+) -> Vec<u8> fails { pack.PackError } {
+    let av = std.bytes.Bytes.with_capacity(4096)
+    let lt = hash.LtHash.identity()
+    let cap: u64 = 0
+    for i in 0u64..accts.len() {
+        let a = accts[i]
+        let rec = snapshot.encode_appendvec_record(
+            i + 1u64,
+            a.key,
+            a.lamports,
+            0u64,
+            a.owner,
+            a.executable,
+            [0u8; 32],
+            a.data.view_of(),
+        )
+        av.push_bytes(rec.view_of())
+        if a.lamports > 0u64 {
+            cap = std.u64.wrapping_add(cap, a.lamports)
+            lt.add_account(a.key.bytes, a.owner.bytes, a.lamports, a.executable, a.data.view_of())
+        }
+    }
+
+    let m = bank.BankManifest.empty()
+    m.slot = slot
+    m.parent_slot = slot.saturating_sub(1u64)
+    let ep = bank.epoch_of_slot(m.epoch_schedule, slot)
+    m.epoch = ep
+    m.block_height = slot
+    m.blockhash = blockhash
+    m.parent_bank_hash = app_test_key(0xbf, 1)
+    m.capitalization = cap
+    m.transaction_count = 42_000u64
+    m.lamports_per_signature = 5_000u64
+    m.accounts_lthash = .Some(hash.LtHash { limbs: lt.limbs })
+    let v1 = bank.EpochVoteStake {
+        vote_pubkey: app_test_key(0xa1, 1),
+        node_pubkey: app_test_key(0xb1, 1),
+        stake: 80_000_000_000u64,
+        bls_pubkey: .None,
+    }
+    let v2 = bank.EpochVoteStake {
+        vote_pubkey: app_test_key(0xa2, 2),
+        node_pubkey: app_test_key(0xb2, 2),
+        stake: 20_000_000_000u64,
+        bls_pubkey: .None,
+    }
+    m.epoch_stakes.push((ep, [v1, v2]))
+    let manifest_bytes = bank.encode_test_manifest(m)
+
+    let tar = std.bytes.Bytes.with_capacity(16_384)
+    pack.tar_write_entry(mut tar, "version", b"1.2.0\n")
+    pack.tar_write_entry(mut tar, "snapshots/$slot/$slot", manifest_bytes.view_of())
+    pack.tar_write_entry(mut tar, "accounts/${slot}.1", av.view_of())
+    pack.tar_finish(mut tar)
+    pack.zstd_compress(tar.view_of(), 1)?
+}
+
+/// Builds a real tar+zstd Solana incremental snapshot layer archive anchored at `base_slot`.
+priv fn build_real_incremental_layer_zst(
+    base_slot: u64,
+    slot: u64,
+    blockhash: codec.Key,
+    changes: [TestSnapAcct],
+    final_full_accts: [TestSnapAcct],
+) -> Vec<u8> fails { pack.PackError } {
+    let av = std.bytes.Bytes.with_capacity(4096)
+    for i in 0u64..changes.len() {
+        let a = changes[i]
+        let rec = snapshot.encode_appendvec_record(
+            100u64 + i,
+            a.key,
+            a.lamports,
+            0u64,
+            a.owner,
+            a.executable,
+            [0u8; 32],
+            a.data.view_of(),
+        )
+        av.push_bytes(rec.view_of())
+    }
+
+    let lt = hash.LtHash.identity()
+    let cap: u64 = 0
+    for i in 0u64..final_full_accts.len() {
+        let a = final_full_accts[i]
+        if a.lamports > 0u64 {
+            cap = std.u64.wrapping_add(cap, a.lamports)
+            lt.add_account(a.key.bytes, a.owner.bytes, a.lamports, a.executable, a.data.view_of())
+        }
+    }
+
+    let m = bank.BankManifest.empty()
+    m.slot = slot
+    m.parent_slot = slot.saturating_sub(1u64)
+    m.epoch = bank.epoch_of_slot(m.epoch_schedule, slot)
+    m.block_height = slot
+    m.blockhash = blockhash
+    m.parent_bank_hash = app_test_key(0xbf, 2)
+    m.capitalization = cap
+    m.transaction_count = 42_500u64
+    m.lamports_per_signature = 5_000u64
+    m.accounts_lthash = .Some(hash.LtHash { limbs: lt.limbs })
+    let manifest_bytes = bank.encode_test_manifest(m)
+
+    let tar = std.bytes.Bytes.with_capacity(16_384)
+    pack.tar_write_entry(mut tar, "version", b"1.2.0\n")
+    pack.tar_write_entry(mut tar, "snapshots/$slot/$slot", manifest_bytes.view_of())
+    pack.tar_write_entry(mut tar, "accounts/${slot}.1", av.view_of())
+    pack.tar_finish(mut tar)
+    pack.zstd_compress(tar.view_of(), 1)?
+}
+
+priv fn make_req(
+    method: str,
+    path: str,
+    query: str,
+    headers: [(str, str)],
+    body: [u8],
+) -> http.HttpRequest {
+    let hdrs: Vec<(str, str)> = Vec.with_capacity(headers.len())
+    for i in 0u64..headers.len() {
+        hdrs.push((headers[i].0.clone(), headers[i].1.clone()))
+    }
+    http.HttpRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        headers: move hdrs,
+        body: body.to_vec(),
+        keep_alive: false,
+        peer_ip: "127.0.0.1",
+    }
+}
+
+priv fn parse_json_body(resp: http.HttpResponse) -> codec.JsonValue {
+    match try codec.json_parse(resp.body.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            .Null
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Environment Configuration & Constant-Time Auth Tests
+// ---------------------------------------------------------------------------
+
+test "ServerConfig reads all 37+ environment variables and validates constant-time secrets" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_DIR", "/var/lib/blood-state-custom")
+        std.sys.Env.Test.set("STATE_HOST", "0.0.0.0")
+        std.sys.Env.Test.set("STATE_PORT", "9898")
+        std.sys.Env.Test.set("STATE_UNIX_SOCKET", "/tmp/blood-state.sock")
+        std.sys.Env.Test.set("STATE_GRPC_ADDR", "127.0.0.1:10101")
+        std.sys.Env.Test.set("STATE_GRPC_UNIX_SOCKET", "/tmp/blood-grpc.sock")
+        std.sys.Env.Test.set("BTAP_SHM_PATH", "/dev/shm/custom_btap")
+        std.sys.Env.Test.set("GRPC_X_TOKEN", "grpc-secret-tok-99")
+        std.sys.Env.Test.set("SEND_KEY", "send-secret-key-42")
+        std.sys.Env.Test.set("NODE_URL", "http://127.0.0.1:8899")
+        std.sys.Env.Test.set("HISTORY_FREE_GB", "120")
+        std.sys.Env.Test.set("SNAPSHOT_URL", "https://snap.example.com/full.tar.zst")
+        std.sys.Env.Test.set("SNAPSHOT_PEERS", "http://p1:8899, http://p2:8899")
+        std.sys.Env.Test.set("SNAPSHOT_AUTO", "0")
+        std.sys.Env.Test.set("SNAPSHOT_LAYER_DIR", "/mnt/layers")
+        std.sys.Env.Test.set("SNAPSHOT_LAYER_PAUSE", "25.5")
+        std.sys.Env.Test.set("SNAPSHOT_MIN_SPEED_MBPS", "85")
+        std.sys.Env.Test.set("STATE_HEAL", "false")
+        std.sys.Env.Test.set("STATE_RESULTS", "0")
+        std.sys.Env.Test.set("STATE_EFFECTS", "false")
+        std.sys.Env.Test.set("STATE_COMPRESSED", "off")
+        std.sys.Env.Test.set("STATE_TAP_EARLY", "0")
+        std.sys.Env.Test.set("STATE_SPEC_RING_PATH", "/dev/shm/spec_ring")
+        std.sys.Env.Test.set("STATE_BACKFILL_INDEXES", "1")
+        std.sys.Env.Test.set("STATE_CACHE_MB", "4096")
+        std.sys.Env.Test.set("STATE_SHREDSTREAM_MAX_SUBS", "250")
+        std.sys.Env.Test.set("BLOOD_RPC_RATE_LIMIT_RPS", "75")
+        std.sys.Env.Test.set("BLOOD_RPC_RATE_LIMIT_BURST", "150")
+        std.sys.Env.Test.set("BLOOD_PROOF_SIGNING_SEED", "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+        std.sys.Env.Test.set("BLOOD_PROOF_SIGNER_KEY_FILE", "/etc/blood/proof.key")
+        std.sys.Env.Test.set("BLOOD_SVM_BIN", "/opt/blood/blood-svm")
+        std.sys.Env.Test.set("JITO_UUID", "uuid-1234-5678")
+        std.sys.Env.Test.set("JITO_REGIONS", "ny,ams,tokyo")
+        std.sys.Env.Test.set("JITO_TIMEOUT_MS", "2500")
+        std.sys.Env.Test.set("JITO_WRITE_TIMEOUT_MS", "3500")
+        std.sys.Env.Test.set("JITO_COOLDOWN_MS", "45000")
+        std.sys.Env.Test.set("JITO_BAM_ENABLED", "false")
+
+        let cfg = ServerConfig.from_env()
+        assert cfg.state_dir == "/var/lib/blood-state-custom"
+        assert cfg.host == "0.0.0.0"
+        assert cfg.port == 9898u16
+        assert cfg.unix_socket == "/tmp/blood-state.sock"
+        assert cfg.grpc_addr == "127.0.0.1:10101"
+        assert cfg.grpc_unix_socket == "/tmp/blood-grpc.sock"
+        assert cfg.btap_shm_path == "/dev/shm/custom_btap"
+        assert cfg.grpc_x_token == "grpc-secret-tok-99"
+        assert cfg.send_key == "send-secret-key-42"
+        assert cfg.node_url == "http://127.0.0.1:8899"
+        assert cfg.history_free_gb == 120u64
+        assert cfg.snapshot_url == "https://snap.example.com/full.tar.zst"
+        assert cfg.snapshot_peers.len() == 2u64
+        assert cfg.snapshot_peers[0] == "http://p1:8899"
+        assert cfg.snapshot_peers[1] == "http://p2:8899"
+        assert !cfg.snapshot_auto
+        assert cfg.snapshot_layer_dir == "/mnt/layers"
+        assert cfg.snapshot_layer_pause_secs == 25.5
+        assert cfg.snapshot_min_speed_mbps == 85.0
+        assert !cfg.state_heal
+        assert !cfg.state_results
+        assert !cfg.state_effects
+        assert !cfg.state_compressed
+        assert !cfg.state_tap_early
+        assert cfg.spec_ring_path == "/dev/shm/spec_ring"
+        assert cfg.state_backfill_indexes
+        assert cfg.state_cache_mb == 4096u64
+        assert cfg.shredstream_max_subs == 250u64
+        assert cfg.rpc_rate_limit_rps == 75u64
+        assert cfg.rpc_rate_limit_burst == 150u64
+        assert cfg.proof_signing_seed == "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+        assert cfg.proof_signer_key_file == "/etc/blood/proof.key"
+        assert cfg.svm_bin == "/opt/blood/blood-svm"
+        assert cfg.jito_uuid == "uuid-1234-5678"
+        assert cfg.jito_regions.len() == 3u64
+        assert cfg.jito_regions[0] == "ny" && cfg.jito_regions[2] == "tokyo"
+        assert cfg.jito_timeout_ms == 2500u64
+        assert cfg.jito_write_timeout_ms == 3500u64
+        assert cfg.jito_cooldown_ms == 45000u64
+        assert !cfg.jito_bam_enabled
+
+        let send_cfg = cfg.to_send_config()
+        assert send_cfg.node_url == "http://127.0.0.1:8899"
+        assert send_cfg.send_key == "send-secret-key-42"
+        assert send_cfg.jito_uuid == "uuid-1234-5678"
+
+        let jito_cfg = cfg.to_jito_config()
+        assert jito_cfg.uuid == .Some("uuid-1234-5678")
+        assert jito_cfg.regions.len() == 3u64
+        assert jito_cfg.request_timeout_ms == 2500u64
+        assert jito_cfg.write_timeout_ms == 3500u64
+
+        // Constant-time secret checks
+        assert constant_time_secret_eq("abc123", "abc123")
+        assert !constant_time_secret_eq("abc123", "abc124")
+        assert !constant_time_secret_eq("abc123", "abc12")
+        assert is_send_key_authorized([("X-Send-Key", "send-secret-key-42")], cfg.send_key)
+        assert !is_send_key_authorized([("X-Send-Key", "wrong")], cfg.send_key)
+        assert !is_send_key_authorized([], cfg.send_key)
+        assert is_grpc_token_authorized([("x-token", "grpc-secret-tok-99")], cfg.grpc_x_token)
+        assert !is_grpc_token_authorized([("x-token", "nope")], cfg.grpc_x_token)
+        assert !is_grpc_token_authorized([], cfg.grpc_x_token)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. CLI Argument Parsing Tests
+// ---------------------------------------------------------------------------
+
+test "CLI argument parser supports serve, --snapshot, fastload, health, --version, --help" {
+    assert parse_cli_args(["--version"]) == .Ok(.Version)
+    assert parse_cli_args(["--help"]) == .Ok(.Help)
+    assert parse_cli_args(["fastload", "--file", "/tmp/snap.tar.zst", "--out", "/tmp/out"])
+        == .Ok(.Fastload { file: "/tmp/snap.tar.zst", out_dir: "/tmp/out", layer_paths: [], btap_path: .None, threads: 16u64, tmp_dir: .None })
+    assert parse_cli_args(["fastload", "--file", "/tmp/snap.tar.zst", "--out", "/tmp/out", "--threads", "8", "--tmp", "/tmp/scratch"])
+        == .Ok(.Fastload { file: "/tmp/snap.tar.zst", out_dir: "/tmp/out", layer_paths: [], btap_path: .None, threads: 8u64, tmp_dir: .Some("/tmp/scratch") })
+    assert parse_cli_args(["fastload", "--file", "/tmp/snap.tar.zst", "--out", "/tmp/out", "--threads", "0"]) is .Err(_)
+    assert parse_cli_args(["health", "--host", "127.0.0.1", "--port", "8890"])
+        == .Ok(.Health { host: .Some("127.0.0.1"), port: .Some(8890u16), unix: .None })
+    assert parse_cli_args([
+        "serve",
+        "--snapshot",
+        "/tmp/s.tar.zst",
+        "--dir",
+        "/tmp/db",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8900",
+        "--unix",
+        "/tmp/http.sock",
+        "--grpc-addr",
+        "127.0.0.1:10000",
+        "--grpc-unix",
+        "/tmp/grpc.sock",
+    ]) == .Ok(.Serve {
+        snapshot_path: .Some("/tmp/s.tar.zst"),
+        dir_override: .Some("/tmp/db"),
+        host_override: .Some("0.0.0.0"),
+        port_override: .Some(8900u16),
+        unix_override: .Some("/tmp/http.sock"),
+        grpc_addr_override: .Some("127.0.0.1:10000"),
+        grpc_unix_override: .Some("/tmp/grpc.sock"),
+        layer_paths: [],
+        btap_path: .None,
+    })
+    assert parse_cli_args(["fastload"]) is .Err(_)
+    assert parse_cli_args(["--bogus-flag"]) is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// 3. ALL 80 HTTP Routes + Status Codes (404, 405, 403, 204) + `/state/health` `"lost"`
+// ---------------------------------------------------------------------------
+
+test "all 80 HTTP routes resolve cleanly with zero 404s, exact 404/405/403/204 status codes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bs_routes")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.send_key = "route-test-send-key"
+        let s = StateServer.open(cfg)?
+
+        // Pre-ingest one real block + tx so parameterized `/block/:slot`, `/tx/:sig`, `/trace/:sig`
+        // return live non-404 responses (200 and 422), proving route matching cleanly.
+        let slot: u64 = 500_000_010
+        let bh = app_test_key(0x55, 1)
+        let payer = app_test_key(0x11, 1)
+        let recipient = app_test_key(0x22, 2)
+        let mint = app_test_key(0x33, 3)
+        let sig = app_test_sig(7)
+        let raw_tx = make_test_legacy_tx(sig, payer, recipient, bh)
+        s.ingest_btap_frame(tap.TapFrame.Block {
+            slot,
+            parent_slot: slot - 1u64,
+            block_time: 1_770_000_000i64,
+            blockhash: bh,
+            txs: [move raw_tx],
+        })?
+
+        let pk_b58 = codec.key_to_base58(payer)
+        let mint_b58 = codec.key_to_base58(mint)
+        let sig_b58 = codec.sig_to_base58(sig)
+        let slot_s = codec.format_u64(slot)
+        let rpc_health_body = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getHealth\"}".to_vec()
+        let auth_hdrs: Vec<(str, str)> = [("x-send-key", "route-test-send-key")]
+
+        // --- A. 3 JSON-RPC routes: `/`, `/rpc`, `/state/rpc` ---
+        let rpc_paths: [str; 3] = ["/", "/rpc", "/state/rpc"]
+        for p in rpc_paths {
+            let r_get = s.handle_http_request(make_req("GET", p, "", [], []), false, 100u64, 1000u64)
+            assert r_get.status == 200u16
+            let r_post = s.handle_http_request(make_req("POST", p, "", [], rpc_health_body.view_of().to_vec()), false, 100u64, 1000u64)
+            assert r_post.status == 200u16
+            let r_opt = s.handle_http_request(make_req("OPTIONS", p, "", [], []), false, 100u64, 1000u64)
+            assert r_opt.status == 204u16
+            assert r_opt.header("access-control-allow-origin") == .Some("*")
+            let r_put = s.handle_http_request(make_req("PUT", p, "", [], []), false, 100u64, 1000u64)
+            assert r_put.status == 405u16
+        }
+
+        // --- B. 2 WebSocket routes: `/ws`, `/state/ws` ---
+        let ws_paths: [str; 2] = ["/ws", "/state/ws"]
+        for p in ws_paths {
+            let r_plain = s.handle_http_request(make_req("GET", p, "", [], []), false, 100u64, 1000u64)
+            assert r_plain.status == 426u16
+            let r_upg = s.handle_http_request(
+                make_req(
+                    "GET",
+                    p,
+                    "",
+                    [("upgrade", "websocket"), ("connection", "Upgrade"), ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="), ("sec-websocket-version", "13")],
+                    [],
+                ),
+                false,
+                100u64,
+                1000u64,
+            )
+            assert r_upg.status == 101u16
+            let r_post = s.handle_http_request(make_req("POST", p, "", [], []), false, 100u64, 1000u64)
+            assert r_post.status == 405u16
+        }
+
+        // --- C. 15 `/state/*` REST routes ---
+        // 1. `/state/health` (must include `"lost"` integer field!)
+        let h_resp = s.handle_http_request(make_req("GET", "/state/health", "", [], []), false, 100u64, 1000u64)
+        assert h_resp.status == 200u16
+        let h_json = parse_json_body(h_resp)
+        assert h_json.get_field_view("lost") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert s.handle_http_request(make_req("POST", "/state/health", "", [], []), false, 100u64, 1000u64).status == 405u16
+
+        // 2-11. Public `/state/*` GET & POST routes
+        assert s.handle_http_request(make_req("GET", "/state/account/$pk_b58", "", [], []), false, 100u64, 1000u64).status == 200u16
+        assert s.handle_http_request(make_req("POST", "/state/accounts", "", [], std.bytes.of_str(pk_b58)), false, 100u64, 1000u64).status == 200u16
+        assert s.handle_http_request(make_req("GET", "/state/address/$pk_b58", "", [], []), false, 100u64, 1000u64).status == 200u16
+        assert s.handle_http_request(make_req("GET", "/state/block/$slot_s", "", [], []), false, 100u64, 1000u64).status == 200u16
+        assert s.handle_http_request(make_req("GET", "/state/holders/$mint_b58", "", [], []), false, 100u64, 1000u64).status == 503u16
+        assert s.handle_http_request(make_req("GET", "/state/schedule", "", [], []), false, 100u64, 1000u64).status == 200u16
+        assert s.handle_http_request(make_req("GET", "/state/signatures/$pk_b58", "", [], []), false, 100u64, 1000u64).status == 200u16
+        assert s.handle_http_request(make_req("POST", "/state/statuses", "", [], std.bytes.of_str(sig_b58)), false, 100u64, 1000u64).status == 200u16
+        assert s.handle_http_request(make_req("GET", "/state/tokens/$pk_b58", "", [], []), false, 100u64, 1000u64).status == 200u16
+        assert s.handle_http_request(make_req("GET", "/state/tx/$sig_b58", "", [], []), false, 100u64, 1000u64).status == 200u16
+
+        // 12-15. Protected `SEND_KEY` routes: unauthenticated & wrong key -> 403, valid key -> 200/202, wrong method -> 405
+        let protected: [str; 4] = [
+            "/state/seed",
+            "/state/snapshot/start",
+            "/state/backfill-indexes",
+            "/state/schedule/refresh",
+        ]
+        for p in protected {
+            assert s.handle_http_request(make_req("POST", p, "", [], b"{\"slot\":1,\"accounts\":[]}".to_vec()), false, 100u64, 1000u64).status == 403u16
+            assert s.handle_http_request(make_req("POST", p, "", [("x-send-key", "wrong-key")], b"{\"slot\":1,\"accounts\":[]}".to_vec()), false, 100u64, 1000u64).status == 403u16
+            assert s.handle_http_request(make_req("GET", p, "", auth_hdrs.view_of().to_vec(), []), false, 100u64, 1000u64).status == 405u16
+        }
+        assert s.handle_http_request(make_req("POST", "/state/seed", "", auth_hdrs.view_of().to_vec(), b"{\"slot\":1,\"accounts\":[]}".to_vec()), false, 100u64, 1000u64).status == 200u16
+        assert s.handle_http_request(make_req("POST", "/state/snapshot/start", "", auth_hdrs.view_of().to_vec(), []), false, 100u64, 1000u64).status == 202u16
+        assert s.handle_http_request(make_req("POST", "/state/backfill-indexes", "", auth_hdrs.view_of().to_vec(), []), false, 100u64, 1000u64).status == 202u16
+        assert s.handle_http_request(make_req("POST", "/state/schedule/refresh", "", auth_hdrs.view_of().to_vec(), []), false, 100u64, 1000u64).status == 200u16
+
+        // --- D. 7 Jito REST & `/api/v1/*` routes ---
+        assert s.handle_http_request(make_req("GET", "/state/jito/tips", "", [], []), false, 100u64, 1000u64).status == 200u16
+        assert s.handle_http_request(make_req("POST", "/state/jito/tips", "", [], []), false, 100u64, 1000u64).status == 405u16
+        let jito_post_paths: [str; 6] = [
+            "/state/jito/bundles",
+            "/state/jito/inflight",
+            "/state/jito/statuses",
+            "/state/jito/transactions",
+            "/api/v1/bundles",
+            "/api/v1/transactions",
+        ]
+        for jp in jito_post_paths {
+            let r_j = s.handle_http_request(make_req("POST", jp, "", auth_hdrs.view_of().to_vec(), b"{}".to_vec()), false, 100u64, 1000u64)
+            assert r_j.status != 404u16 && r_j.status != 405u16
+            assert s.handle_http_request(make_req("GET", jp, "", [], []), false, 100u64, 1000u64).status == 405u16
+        }
+
+        // --- E. ALL 22 `/v1/*` + ALL 22 `/state/v1/*` mirrors (44 routes) ---
+        let v1_get_200: [str; 17] = [
+            "/v1/slot",
+            "/v1/blockhash",
+            "/v1/fees",
+            "/v1/tip-floor",
+            "/v1/schedule",
+            "/v1/live",
+            "/v1/overview",
+            "/v1/tx/$sig_b58",
+            "/v1/block/$slot_s",
+            "/v1/shreds",
+            "/v1/spec/status",
+            "/v1/physics",
+            "/v1/physics/$slot_s",
+            "/v1/alpenglow",
+            "/v1/bankhash",
+            "/v1/proof/epoch",
+            "/v1/zk/status",
+        ]
+        for vp in v1_get_200 {
+            let r1 = s.handle_http_request(make_req("GET", vp, "", [], []), false, 100u64, 1000u64)
+            assert r1.status == 200u16
+            let r2 = s.handle_http_request(make_req("GET", "/state$vp", "", [], []), false, 100u64, 1000u64)
+            assert r2.status == 200u16
+            assert s.handle_http_request(make_req("POST", vp, "", [], []), false, 100u64, 1000u64).status == 405u16
+        }
+        // Remaining 5 `/v1/*` + `/state/v1/*` routes (`trace/:sig`, `trace/replay`, `proof/block/:slot`, `proof/tx/:sig`, `proof/account/:pubkey`)
+        assert s.handle_http_request(make_req("GET", "/v1/trace/$sig_b58", "", [], []), false, 100u64, 1000u64).status == 422u16
+        assert s.handle_http_request(make_req("GET", "/state/v1/trace/$sig_b58", "", [], []), false, 100u64, 1000u64).status == 422u16
+        assert s.handle_http_request(make_req("POST", "/v1/trace/replay", "", [], b"{\"transaction\":\"abc\"}".to_vec()), false, 100u64, 1000u64).status == 503u16
+        assert s.handle_http_request(make_req("POST", "/state/v1/trace/replay", "", [], b"{\"transaction\":\"abc\"}".to_vec()), false, 100u64, 1000u64).status == 503u16
+        assert s.handle_http_request(make_req("GET", "/v1/trace/replay", "", [], []), false, 100u64, 1000u64).status == 405u16
+        assert s.handle_http_request(make_req("GET", "/v1/proof/account/$pk_b58", "", [], []), false, 100u64, 1000u64).status == 503u16
+        assert s.handle_http_request(make_req("GET", "/state/v1/proof/account/$pk_b58", "", [], []), false, 100u64, 1000u64).status == 503u16
+        // For `proof/block/:slot` and `proof/tx/:sig`: invalid param gives 400 (proving route matched, never 404 "not found"!)
+        assert s.handle_http_request(make_req("GET", "/v1/proof/block/not-a-slot", "", [], []), false, 100u64, 1000u64).status == 400u16
+        assert s.handle_http_request(make_req("GET", "/state/v1/proof/block/not-a-slot", "", [], []), false, 100u64, 1000u64).status == 400u16
+        assert s.handle_http_request(make_req("GET", "/v1/proof/tx/not-a-sig", "", [], []), false, 100u64, 1000u64).status == 400u16
+        assert s.handle_http_request(make_req("GET", "/state/v1/proof/tx/not-a-sig", "", [], []), false, 100u64, 1000u64).status == 400u16
+
+        // --- F. ALL 9 legacy aliases ---
+        let legacy_paths: [str; 9] = [
+            "/live",
+            "/blockhash",
+            "/market/rpc/epoch",
+            "/market/rpc/fees",
+            "/market/explorer/overview",
+            "/physics",
+            "/physics/$slot_s",
+            "/alpenglow",
+            "/market/bankhash",
+        ]
+        for lp in legacy_paths {
+            let r_leg = s.handle_http_request(make_req("GET", lp, "", [], []), false, 100u64, 1000u64)
+            assert r_leg.status == 200u16
+        }
+
+        // --- G. Unknown route -> 404 ---
+        let r_404 = s.handle_http_request(make_req("GET", "/nonexistent/route/path", "", [], []), false, 100u64, 1000u64)
+        assert r_404.status == 404u16
+        let j_404 = parse_json_body(r_404)
+        assert j_404.get_field_view("error") is .Some(ev) && ev.as_str() == .Some("not found")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. JSON-RPC 2.0 Single & Batch (<=100, >100, Isolation, Error Codes, Methods)
+// ---------------------------------------------------------------------------
+
+test "JSON-RPC 2.0 classification, single & batch up to 100, >100 refused, mixed isolation, error codes" {
+    provide { std.sys.Host } {
+        // Verify ALL 72 HTTP methods route to a real workspace package, ALL 20 WS methods classify
+        // as WsSubscription, and getInflationReward / getLargestAccounts are ExplicitlyRefused.
+        for m in SUPPORTED_HTTP_METHODS {
+            let t = classify_rpc_method(m)
+            assert t is .Accounts | .Chain | .Send | .Compressed | .Proof
+        }
+        for wm in WS_SUBSCRIPTION_METHODS {
+            assert classify_rpc_method(wm) == .WsSubscription
+        }
+        assert classify_rpc_method("getInflationReward") == .ExplicitlyRefused
+        assert classify_rpc_method("getLargestAccounts") == .ExplicitlyRefused
+        assert classify_rpc_method("totallyFakeMethod") == .Unknown
+
+        let tmp = std.test.TempDir.with_prefix("bs_rpc")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let s = StateServer.open(ServerConfig.default_with_dir(tmp.path()))?
+
+        // 1. Invalid JSON -> -32700
+        let r_parse = s.handle_http_request(make_req("POST", "/rpc", "", [], b"{bad json".to_vec()), false, 100u64, 1000u64)
+        assert r_parse.status == 200u16
+        let j_parse = parse_json_body(r_parse)
+        assert j_parse.get_field_view("error") is .Some(e) && e.get_field_view("code") is .Some(c) && c.as_i64() == .Some(-32700i64)
+
+        // 2. Wrong jsonrpc version -> -32600 (echoing valid id)
+        let r_ver = s.handle_http_request(
+            make_req("POST", "/", "", [], b"{\"jsonrpc\":\"1.0\",\"id\":7,\"method\":\"getHealth\"}".to_vec()),
+            false,
+            100u64,
+            1000u64,
+        )
+        let j_ver = parse_json_body(r_ver)
+        assert j_ver.get_field_view("id") is .Some(idv) && idv.as_u64() == .Some(7u64)
+        assert j_ver.get_field_view("error") is .Some(e) && e.get_field_view("code") is .Some(c) && c.as_i64() == .Some(-32600i64)
+
+        // 3. Invalid id type (bool) -> -32600 with id: null
+        let r_badid = s.handle_http_request(
+            make_req("POST", "/", "", [], b"{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"getHealth\"}".to_vec()),
+            false,
+            100u64,
+            1000u64,
+        )
+        let j_badid = parse_json_body(r_badid)
+        assert j_badid.get_field_view("id") is .Some(.Null)
+        assert j_badid.get_field_view("error") is .Some(e) && e.get_field_view("code") is .Some(c) && c.as_i64() == .Some(-32600i64)
+
+        // 4. Empty batch [] -> -32600
+        let r_empty = s.handle_http_request(make_req("POST", "/", "", [], b"[]".to_vec()), false, 100u64, 1000u64)
+        let j_empty = parse_json_body(r_empty)
+        assert j_empty.get_field_view("error") is .Some(e) && e.get_field_view("code") is .Some(c) && c.as_i64() == .Some(-32600i64)
+
+        // 5. Unknown method + explicitly refused getInflationReward & getLargestAccounts -> -32601
+        let refused_list: [str; 3] = ["unknownRpcMethod", "getInflationReward", "getLargestAccounts"]
+        for rm in refused_list {
+            let body_s = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"$rm\"}"
+            let rr = s.handle_http_request(make_req("POST", "/state/rpc", "", [], std.bytes.of_str(body_s)), false, 100u64, 1000u64)
+            let jr = parse_json_body(rr)
+            assert jr.get_field_view("error") is .Some(e) && e.get_field_view("code") is .Some(c) && c.as_i64() == .Some(-32601i64)
+        }
+
+        // 6. Wrong param type (scalar params) -> -32602
+        let r_param = s.handle_http_request(
+            make_req("POST", "/", "", [], b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"getSlot\",\"params\":123}".to_vec()),
+            false,
+            100u64,
+            1000u64,
+        )
+        let j_param = parse_json_body(r_param)
+        assert j_param.get_field_view("error") is .Some(e) && e.get_field_view("code") is .Some(c) && c.as_i64() == .Some(-32602i64)
+
+        // 7. Batch of exactly 100 calls succeeds with 100 ordered results!
+        let b100 = std.bytes.Bytes.with_capacity(6000)
+        b100.push_byte('[')
+        for i in 0u64..100u64 {
+            if i > 0u64 { b100.push_byte(',') }
+            b100.push_str("{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"getHealth\"}")
+        }
+        b100.push_byte(']')
+        let r_100 = s.handle_http_request(make_req("POST", "/rpc", "", [], b100.into_vec()), false, 100u64, 1000u64)
+        assert r_100.status == 200u16
+        let j_100 = parse_json_body(r_100)
+        let .Array(arr100) = j_100 else { assert false; return }
+        assert arr100.len() == 100u64
+        assert arr100[0].get_field_view("result") is .Some(v0) && v0.as_str() == .Some("ok")
+        assert arr100[99].get_field_view("id") is .Some(v99) && v99.as_u64() == .Some(99u64)
+
+        // 8. Batch of 101 calls MUST be refused with -32600!
+        let b101 = std.bytes.Bytes.with_capacity(6200)
+        b101.push_byte('[')
+        for i in 0u64..101u64 {
+            if i > 0u64 { b101.push_byte(',') }
+            b101.push_str("{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"getHealth\"}")
+        }
+        b101.push_byte(']')
+        let r_101 = s.handle_http_request(make_req("POST", "/rpc", "", [], b101.into_vec()), false, 100u64, 1000u64)
+        let j_101 = parse_json_body(r_101)
+        assert j_101.get_field_view("error") is .Some(e) && e.get_field_view("code") is .Some(c) && c.as_i64() == .Some(-32600i64)
+
+        // 9. Mixed valid + invalid batch isolation: one bad call never spoils the others!
+        let mixed = b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getHealth\"},{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"getHealth\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"getInflationReward\"},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"getSlot\",\"params\":\"bad\"},{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"getGenesisHash\"}]".to_vec()
+        let r_mix = s.handle_http_request(make_req("POST", "/", "", [], mixed), false, 100u64, 1000u64)
+        let j_mix = parse_json_body(r_mix)
+        let .Array(m_arr) = j_mix else { assert false; return }
+        assert m_arr.len() == 5u64
+        assert m_arr[0].get_field_view("result") is .Some(v) && v.as_str() == .Some("ok")
+        assert m_arr[1].get_field_view("error") is .Some(e) && e.get_field_view("code") is .Some(c) && c.as_i64() == .Some(-32600i64)
+        assert m_arr[2].get_field_view("error") is .Some(e) && e.get_field_view("code") is .Some(c) && c.as_i64() == .Some(-32601i64)
+        assert m_arr[3].get_field_view("error") is .Some(e) && e.get_field_view("code") is .Some(c) && c.as_i64() == .Some(-32602i64)
+        assert m_arr[4].get_field_view("result") is .Some(v) && v.as_str() == .Some(MAINNET_GENESIS_HASH)
+
+        // 10. `GET /rpc?m=...` 0-RTT read-only vs write-method HTTP 405
+        let r_gok = s.handle_http_request(make_req("GET", "/rpc", "m=getHealth&id=77", [], []), false, 100u64, 1000u64)
+        assert r_gok.status == 200u16
+        let j_gok = parse_json_body(r_gok)
+        assert j_gok.get_field_view("id") is .Some(idv) && idv.as_u64() == .Some(77u64)
+        assert j_gok.get_field_view("result") is .Some(rv) && rv.as_str() == .Some("ok")
+
+        let r_gw = s.handle_http_request(make_req("GET", "/rpc", "m=sendTransaction", [], []), false, 100u64, 1000u64)
+        assert r_gw.status == 405u16
+        assert r_gw.header("allow") == .Some("POST, OPTIONS")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Full Snapshot, Incremental Layer, BTAP Frames, Seed (JSON+BS01), Fastload & Doubt `"lost"`
+// ---------------------------------------------------------------------------
+
+test "end-to-end snapshot loading, incremental layer, BTAP ingestion, /state/seed, fastload, and lost count" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_e2e")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let db_dir = tmp.join("db")?
+        let fast_dir = tmp.join("fast")?
+        let snap_path = tmp.join("snapshot-1000.tar.zst")?
+        let layer_path = tmp.join("layer-1000-1005.tar.zst")?
+
+        let k_alice = app_test_key(0x10, 1)
+        let k_bob = app_test_key(0x10, 2)
+        let k_tok_acct = app_test_key(0x10, 3)
+        let k_mint = app_test_key(0x20, 1)
+        let bh_1000 = app_test_key(0x40, 1)
+        let bh_1005 = app_test_key(0x40, 2)
+
+        let tok_data = make_spl_token_data(k_mint, k_alice, 987_654u64)
+        let snap_accts: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: k_alice, lamports: 5_000_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"alice-data".to_vec() },
+            TestSnapAcct { key: k_bob, lamports: 2_000_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] },
+            TestSnapAcct { key: k_tok_acct, lamports: 2_039_280u64, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, data: tok_data.view_of().to_vec() },
+        ]
+        let snap_zst = build_real_full_snapshot_zst(1000u64, bh_1000, snap_accts.view_of())?
+        std.sys.Fs.write(snap_path, snap_zst)?
+
+        // 1. Test standalone `run_fastload`
+        let fl_rep = run_fastload(snap_path, fast_dir)?
+        assert fl_rep.slot == 1000u64
+        assert fl_rep.accounts_loaded == 3u64
+
+        // 2. Open StateServer & load full snapshot via `load_snapshot_file`
+        let cfg = ServerConfig.default_with_dir(db_dir)
+        cfg.send_key = "seed-auth-key"
+        let s = StateServer.open(cfg)?
+        let load_rep = s.load_snapshot_file(snap_path)?
+        assert load_rep.slot == 1000u64
+        assert load_rep.accounts_loaded == 3u64
+        assert s.rpc_ctx.exact.exact_slot == 1000u64
+        assert !s.rpc_ctx.sched.leaders.is_empty()
+
+        // `/state/health` reports snapshotReady=true, snapshotSlot=1000, lost=0
+        let hr = parse_json_body(s.handle_http_request(make_req("GET", "/state/health", "", [], []), false, 100u64, 5000u64))
+        assert hr.get_field_view("snapshotReady") is .Some(.Bool(true))
+        assert hr.get_field_view("snapshotSlot") is .Some(sv) && sv.as_u64() == .Some(1000u64)
+        assert hr.get_field_view("lost") is .Some(lv) && lv.as_u64() == .Some(0u64)
+
+        // `/state/account/:alice` returns real loaded account with exact=true, known=true
+        let alice_b58 = codec.key_to_base58(k_alice)
+        let bob_b58 = codec.key_to_base58(k_bob)
+        let ar = parse_json_body(s.handle_http_request(make_req("GET", "/state/account/$alice_b58", "", [], []), false, 100u64, 5000u64))
+        assert ar.get_field_view("known") is .Some(.Bool(true))
+        assert ar.get_field_view("exact") is .Some(.Bool(true))
+        assert ar.get_field_view("account") is .Some(av) && av.get_field_view("lamports") is .Some(lm) && lm.as_u64() == .Some(5_000_000_000u64)
+
+        // `/state/tokens/:alice` returns the indexed SPL token account!
+        let tr = parse_json_body(s.handle_http_request(make_req("GET", "/state/tokens/$alice_b58", "", [], []), false, 100u64, 5000u64))
+        assert tr.get_field_view("total") is .Some(tv) && tv.as_u64() == .Some(1u64)
+
+        // `/v1/proof/account/:alice` returns HTTP 200 + verified Tier-2 receipt!
+        let pr_resp = s.handle_http_request(make_req("GET", "/v1/proof/account/$alice_b58", "", [], []), false, 100u64, 5000u64)
+        assert pr_resp.status == 200u16
+        assert pr_resp.header("x-blood-proof-tier") == .Some(proof.PROOF_TIER_ATTESTATION)
+        let pr_json = parse_json_body(pr_resp)
+        let signer_key = codec.key_from_base58(s.proof_signer.pubkey_base58())?
+        let vres = proof.verify_tier2_account_proof_json(
+            pr_json,
+            .Some(k_alice),
+            .Some([signer_key]),
+            .None,
+            false,
+        )
+        assert vres.valid
+
+        // 3. Apply real incremental layer (update Alice to 6 SOL, close Bob to 0 lamports!)
+        let layer_changes: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: k_alice, lamports: 6_000_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"alice-v2".to_vec() },
+            TestSnapAcct { key: k_bob, lamports: 0u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] },
+        ]
+        let final_accts: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: k_alice, lamports: 6_000_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"alice-v2".to_vec() },
+            TestSnapAcct { key: k_tok_acct, lamports: 2_039_280u64, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, data: tok_data.view_of().to_vec() },
+        ]
+        let layer_zst = build_real_incremental_layer_zst(1000u64, 1005u64, bh_1005, layer_changes.view_of(), final_accts.view_of())?
+        std.sys.Fs.write(layer_path, layer_zst)?
+        let lrep = s.apply_layer_file(layer_path, 1000u64)?
+        assert lrep.slot == 1005u64
+        assert s.rpc_ctx.exact.exact_slot == 1005u64
+
+        let ar2 = parse_json_body(s.handle_http_request(make_req("GET", "/state/account/$alice_b58", "", [], []), false, 100u64, 6000u64))
+        assert ar2.get_field_view("account") is .Some(av) && av.get_field_view("lamports") is .Some(lm) && lm.as_u64() == .Some(6_000_000_000u64)
+        let br2 = parse_json_body(s.handle_http_request(make_req("GET", "/state/account/$bob_b58", "", [], []), false, 100u64, 6000u64))
+        assert br2.get_field_view("account") is .Some(.Null)
+
+        // 4. Ingest BTAP BlockProof + BlockShreds and verify `/v1/bankhash` reports blockFooter.present=true
+        let bp_payload = tap.encode_block_proof_payload(tap.BlockProofData {
+            slot: 1005u64,
+            parent_slot: 1004u64,
+            made_ms: 6000u64,
+            sig_count: 1u64,
+            leader: app_test_key(0xb1, 1),
+            block_id: app_test_key(0xc1, 1),
+            bank_hash: app_test_key(0xd1, 1),
+            last_blockhash: bh_1005,
+            fec_entries: [],
+        })
+        s.ingest_btap_frame(tap.TapFrame.BlockProof { slot: 1005u64, payload: move bp_payload })?
+        let bs_payload = tap.encode_block_shreds_payload(tap.BlockShredsData {
+            slot: 1005u64,
+            tick_fec_set_index: 0u32,
+            tick_shred_index_in_set: 0u32,
+            blockhash_offset: 0u32,
+            tick_shred_bytes: b"tick".to_vec(),
+            tick_branch: [],
+            data_shreds: [],
+        })
+        s.ingest_btap_frame(tap.TapFrame.BlockShreds { slot: 1005u64, payload: move bs_payload })?
+        assert s.proof_store.proofs_count() == 1u64
+        let bh_json = parse_json_body(s.handle_http_request(make_req("GET", "/v1/bankhash", "", [], []), false, 100u64, 6000u64))
+        assert bh_json.get_field_view("blockFooter") is .Some(bf) && bf.get_field_view("present") is .Some(.Bool(true))
+
+        // 5. Test authenticated `POST /state/seed` with BOTH JSON and binary `BS01` payloads!
+        let k_seed_json = app_test_key(0x70, 1)
+        let k_seed_bin = app_test_key(0x70, 2)
+        let sj_b58 = codec.key_to_base58(k_seed_json)
+        let sb_b58 = codec.key_to_base58(k_seed_bin)
+        let sys_b58 = codec.key_to_base58(codec.SYSTEM_PROGRAM_ID)
+        let seed_json_str = "{\"slot\":1006,\"accounts\":[{\"pubkey\":\"$sj_b58\",\"lamports\":123456,\"owner\":\"$sys_b58\",\"executable\":false,\"dataBase64\":\"aGVsbG8=\"}]}"
+        let r_sj = s.handle_http_request(
+            make_req("POST", "/state/seed", "", [("x-send-key", "seed-auth-key"), ("content-type", "application/json")], std.bytes.of_str(seed_json_str)),
+            false,
+            100u64,
+            7000u64,
+        )
+        assert r_sj.status == 200u16
+        let sj_acct = parse_json_body(s.handle_http_request(make_req("GET", "/state/account/$sj_b58", "", [], []), false, 100u64, 7000u64))
+        assert sj_acct.get_field_view("account") is .Some(av) && av.get_field_view("lamports") is .Some(lm) && lm.as_u64() == .Some(123456u64)
+
+        // Binary `BS01` seed payload
+        let bin_buf = std.bytes.Bytes.with_capacity(128)
+        bin_buf.push_bytes(b"BS01")
+        bin_buf.push_u64_le(1007u64)
+        bin_buf.push_u16_le(1u16)
+        bin_buf.push_bytes(k_seed_bin.bytes)
+        bin_buf.push_byte(1u8) // present = 1
+        bin_buf.push_bytes(codec.SYSTEM_PROGRAM_ID.bytes)
+        bin_buf.push_u64_le(777_888u64)
+        bin_buf.push_byte(0u8) // executable = false
+        bin_buf.push_u32_le(3u32)
+        bin_buf.push_bytes(b"xyz")
+        let r_sb = s.handle_http_request(
+            make_req("POST", "/state/seed", "", [("x-send-key", "seed-auth-key")], bin_buf.into_vec()),
+            false,
+            100u64,
+            7000u64,
+        )
+        assert r_sb.status == 200u16
+        let sb_acct = parse_json_body(s.handle_http_request(make_req("GET", "/state/account/$sb_b58", "", [], []), false, 100u64, 7000u64))
+        assert sb_acct.get_field_view("account") is .Some(av) && av.get_field_view("lamports") is .Some(lm) && lm.as_u64() == .Some(777_888u64)
+
+        // Verify `"lost"` increments in `/state/health` when an account enters doubt via a layer gap!
+        // `s.exact.exact_slot` is 1007 after the two seed steps; record contiguous blocks 1008 (touching
+        // `k_doubt`) and 1009 (touching `k_alice`), then step a layer `(base=1008, slot=1009)` that
+        // omits `k_doubt`: `k_doubt` was written in the gap `(1007, 1008]` -> placed in `lost`!
+        let k_doubt = app_test_key(0x99, 9)
+        s.rpc_ctx.exact.record_block(1008u64, 1007u64, app_test_key(0x41, 1), [k_doubt], true)
+        s.rpc_ctx.exact.record_block(1009u64, 1008u64, app_test_key(0x41, 2), [k_alice], true)
+        let _ = s.rpc_ctx.exact.step_layer(1008u64, 1009u64, [k_alice])
+        let hr_lost = parse_json_body(s.handle_http_request(make_req("GET", "/state/health", "", [], []), false, 100u64, 8000u64))
+        assert hr_lost.get_field_view("lost") is .Some(lv) && lv.as_u64() == .Some(1u64)
+        assert s.rpc_ctx.exact.doubt_count() == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Live Loopback TCP Server: REST, RPC, Proof 503->200, Zstd, CORS, Rate Limit 429 + IPv6 /64
+// ---------------------------------------------------------------------------
+
+priv fn clone_hdr_pairs(headers: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(headers.len())
+    for i in 0u64..headers.len() {
+        out.push((headers[i].0.clone(), headers[i].1.clone()))
+    }
+    out
+}
+
+priv fn live_tcp_req(
+    tcp_srv: http.HttpServer,
+    tcp_port: u16,
+    mut server: StateServer,
+    method: str,
+    path: str,
+    headers: [(str, str)],
+    body: [u8],
+) -> http.HttpResponse needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks } fails { http.HttpError } {
+    let m_own = method.clone()
+    let p_own = path.clone()
+    let h_own = clone_hdr_pairs(headers)
+    let b_own = body.to_vec()
+    scope {
+        let t = fork {
+            http.http_client_request(
+                "127.0.0.1",
+                tcp_port,
+                m_own.clone(),
+                p_own.clone(),
+                b_own.view_of(),
+                clone_hdr_pairs(h_own.view_of()),
+                MAX_HTTP_BODY_BYTES,
+            )?
+        }
+        let ok = serve_one_http_on(tcp_srv, mut server, "127.0.0.1", false)
+        let resp = t.join()?
+        assert ok
+        resp
+    }
+}
+
+test "live loopback TCP server: REST, RPC, proof 503->200, zstd, CORS, rate limit 429 + IPv6 /64, snapshot load" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bs_live_tcp")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let db_dir = tmp.join("db")?
+        let snap_path = tmp.join("snap-2000.tar.zst")?
+
+        let k_user = app_test_key(0x5a, 7)
+        let user_b58 = codec.key_to_base58(k_user)
+        let bh_2000 = app_test_key(0x5b, 1)
+        let snap_zst = build_real_full_snapshot_zst(
+            2000u64,
+            bh_2000,
+            [TestSnapAcct { key: k_user, lamports: 9_876_543_210u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: b"live-tcp-account".to_vec() }],
+        )?
+        std.sys.Fs.write(snap_path, snap_zst)?
+
+        let cfg = ServerConfig.default_with_dir(db_dir)
+        cfg.send_key = "live-send-key"
+        cfg.rpc_rate_limit_rps = 1u64
+        cfg.rpc_rate_limit_burst = 2u64
+        let server = StateServer.open(cfg)?
+
+        let tcp_srv = http.HttpServer.bind_tcp("127.0.0.1", 0u16, MAX_HTTP_BODY_BYTES)?
+        defer http.HttpServer.close(move tcp_srv)
+        let tcp_port = tcp_srv.port
+        assert tcp_port > 0u16
+
+        // 1. Live TCP: `GET /state/health` -> 200 with `"lost": 0`
+        let r_health = live_tcp_req(tcp_srv, tcp_port, mut server, "GET", "/state/health", [], [])?
+        assert r_health.status == 200u16
+        let j_health = parse_json_body(r_health)
+        assert j_health.get_field_view("lost") is .Some(lv) && lv.as_u64() == .Some(0u64)
+
+        // 2. Live TCP: `GET /v1/proof/account/:pubkey` BEFORE snapshot -> HTTP 503!
+        let r_p503 = live_tcp_req(tcp_srv, tcp_port, mut server, "GET", "/v1/proof/account/$user_b58", [], [])?
+        assert r_p503.status == 503u16
+
+        // 3. Live TCP: `POST /` & `POST /state/rpc`
+        let r_rpc1 = live_tcp_req(
+            tcp_srv,
+            tcp_port,
+            mut server,
+            "POST",
+            "/",
+            [("content-type", "application/json")],
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getHealth\"}",
+        )?
+        assert r_rpc1.status == 200u16
+        assert parse_json_body(r_rpc1).get_field_view("result") is .Some(rv) && rv.as_str() == .Some("ok")
+
+        let r_rpc2 = live_tcp_req(
+            tcp_srv,
+            tcp_port,
+            mut server,
+            "POST",
+            "/state/rpc",
+            [("content-type", "application/json")],
+            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"getGenesisHash\"}",
+        )?
+        assert r_rpc2.status == 200u16
+        assert parse_json_body(r_rpc2).get_field_view("result") is .Some(rv) && rv.as_str() == .Some(MAINNET_GENESIS_HASH)
+
+        // 4. Live TCP: `OPTIONS /rpc` CORS preflight -> 204 + Access-Control-Allow-Origin: *
+        let r_cors = live_tcp_req(tcp_srv, tcp_port, mut server, "OPTIONS", "/rpc", [], [])?
+        assert r_cors.status == 204u16
+        assert r_cors.header("access-control-allow-origin") == .Some("*")
+
+        // 5. Live TCP: `Accept-Encoding: zstd` on `GET /` (capabilities JSON > 1,024 bytes) -> real zstd!
+        let r_zstd = live_tcp_req(tcp_srv, tcp_port, mut server, "GET", "/", [("accept-encoding", "zstd")], [])?
+        assert r_zstd.status == 200u16
+        assert r_zstd.header("content-encoding") == .Some("zstd")
+        let decomp = pack.zstd_decompress(r_zstd.body.view_of(), 1_048_576u64)?
+        let cap_json = codec.json_parse(decomp.view_of())?
+        assert cap_json.get_field_view("service") is .Some(sv) && sv.as_str() == .Some("blood-rpc")
+
+        // 6. Live TCP: Rate limit 429 & IPv6 `/64` prefix sharing (burst = 2)!
+        //    Calls 1 & 2 from `2001:db8:abcd:1234::1` & `::2` succeed; call 3 from `2001:db8:abcd:1234::ffff`
+        //    (SAME /64!) MUST get HTTP 429 + JSON-RPC -32005 + Retry-After: 1!
+        let rpc_ping = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getHealth\"}"
+        let rl1 = live_tcp_req(tcp_srv, tcp_port, mut server, "POST", "/rpc", [("x-forwarded-for", "2001:db8:abcd:1234::1")], rpc_ping)?
+        assert rl1.status == 200u16
+        let rl2 = live_tcp_req(tcp_srv, tcp_port, mut server, "POST", "/rpc", [("x-forwarded-for", "2001:db8:abcd:1234::2")], rpc_ping)?
+        assert rl2.status == 200u16
+        let rl3 = live_tcp_req(tcp_srv, tcp_port, mut server, "POST", "/rpc", [("x-forwarded-for", "2001:db8:abcd:1234::ffff")], rpc_ping)?
+        assert rl3.status == 429u16
+        assert rl3.header("retry-after") == .Some("1")
+        let j429 = parse_json_body(rl3)
+        assert j429.get_field_view("error") is .Some(e) && e.get_field_view("code") is .Some(c) && c.as_i64() == .Some(-32005i64)
+
+        // Different `/64` (`2001:db8:abcd:5678::1`) still passes!
+        let r_other64 = live_tcp_req(tcp_srv, tcp_port, mut server, "POST", "/rpc", [("x-forwarded-for", "2001:db8:abcd:5678::1")], rpc_ping)?
+        assert r_other64.status == 200u16
+
+        // 7. Load snapshot into live server -> `GET /state/account/:user` & `GET /v1/proof/account/:user` over TCP!
+        let _ = server.load_snapshot_file(snap_path)?
+        let r_acct = live_tcp_req(tcp_srv, tcp_port, mut server, "GET", "/state/account/$user_b58", [], [])?
+        assert r_acct.status == 200u16
+        let j_acct = parse_json_body(r_acct)
+        assert j_acct.get_field_view("known") is .Some(.Bool(true))
+        assert j_acct.get_field_view("account") is .Some(av) && av.get_field_view("lamports") is .Some(lm) && lm.as_u64() == .Some(9_876_543_210u64)
+
+        let r_p200 = live_tcp_req(tcp_srv, tcp_port, mut server, "GET", "/v1/proof/account/$user_b58", [], [])?
+        assert r_p200.status == 200u16
+        assert r_p200.header("x-blood-proof-tier") == .Some(proof.PROOF_TIER_ATTESTATION)
+        let live_signer_key = codec.key_from_base58(server.proof_signer.pubkey_base58())?
+        let v_live = proof.verify_tier2_account_proof_json(
+            parse_json_body(r_p200),
+            .Some(k_user),
+            .Some([live_signer_key]),
+            .None,
+            false,
+        )
+        assert v_live.valid
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Live Loopback WebSocket, Unix Domain Socket HTTP/1.1 & HTTP/2 gRPC (`GRPC_X_TOKEN`)
+// ---------------------------------------------------------------------------
+
+test "live loopback WebSocket, Unix domain socket HTTP/1.1, and HTTP/2 gRPC GRPC_X_TOKEN server" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bs_live_wug")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let db_dir = tmp.join("db")?
+        let unix_http_path = tmp.join("state.sock")?
+        let snap_path = tmp.join("snap-2000.tar.zst")?
+
+        let k_user = app_test_key(0x5c, 9)
+        let snap_zst = build_real_full_snapshot_zst(
+            2000u64,
+            app_test_key(0x5d, 1),
+            [TestSnapAcct { key: k_user, lamports: 1_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] }],
+        )?
+        std.sys.Fs.write(snap_path, snap_zst)?
+
+        let cfg = ServerConfig.default_with_dir(db_dir)
+        cfg.send_key = "live-send-key"
+        cfg.grpc_x_token = "live-grpc-token"
+        let server = StateServer.open(cfg)?
+        let _ = server.load_snapshot_file(snap_path)?
+
+        // 1. Live TCP RFC 6455 WebSocket upgrade on `/ws` + JSON-RPC Text + Close!
+        let ws_srv = http.HttpServer.bind_tcp("127.0.0.1", 0u16, MAX_HTTP_BODY_BYTES)?
+        defer http.HttpServer.close(move ws_srv)
+        let ws_port = ws_srv.port
+        scope {
+            let t = fork {
+                run_ws_client_check(ws_port)
+            }
+            let ok = serve_one_http_on(ws_srv, mut server, "127.0.0.1", false)
+            let joined = t.join()
+            assert ok
+            assert joined == .Ok(true)
+        }
+
+        // 2. Live Unix Domain Socket HTTP/1.1 (`GET /state/health` & `POST /state/rpc`)!
+        let unix_srv = http.HttpServer.bind_unix(unix_http_path, MAX_HTTP_BODY_BYTES)?
+        defer http.HttpServer.close(move unix_srv)
+        let r_ux = scope {
+            let t = fork {
+                http.http_unix_get(unix_http_path, "/state/health", [("x-send-key", "live-send-key")])?
+            }
+            let ok = serve_one_http_on(unix_srv, mut server, "unix", true)
+            let resp = t.join()?
+            assert ok
+            resp
+        }
+        assert r_ux.status == 200u16
+        assert parse_json_body(r_ux).get_field_view("snapshotSlot") is .Some(sv) && sv.as_u64() == .Some(2000u64)
+
+        // 3. Live HTTP/2 `h2c` gRPC listener enforcing `GRPC_X_TOKEN` (16 UNAUTHENTICATED vs 0 OK)!
+        let grpc_srv = http.HttpServer.bind_tcp("127.0.0.1", 0u16, MAX_HTTP_BODY_BYTES)?
+        defer http.HttpServer.close(move grpc_srv)
+        let grpc_port = grpc_srv.port
+        scope {
+            let t = fork {
+                run_grpc_client_check(grpc_port)
+            }
+            let handled = serve_one_grpc_on(grpc_srv, mut server)
+            let joined = t.join()
+            assert handled == 2u64
+            assert joined == .Ok(true)
+        }
+    }
+}
+
+priv fn serve_one_http_on(
+    srv: http.HttpServer,
+    mut s: StateServer,
+    peer: str,
+    is_unix: bool,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let .Ok(cfd) = try srv.accept_blocking() else { return false }
+    defer std.sys.Net.close_quiet(move cfd)
+    let _ = serve_http_or_ws_conn(mut s, cfd, peer, is_unix)
+    true
+}
+
+priv fn serve_one_grpc_on(
+    srv: http.HttpServer,
+    mut s: StateServer,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let .Ok(cfd) = try srv.accept_blocking() else { return 0u64 }
+    defer std.sys.Net.close_quiet(move cfd)
+    serve_grpc_h2_conn(mut s, cfd)
+}
+
+priv fn run_ws_client_check(tcp_port: u16) -> bool needs { std.sys.Net } {
+    let cli = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(tcp_port), .Some(std.os.Timespec { sec: 5, nsec: 0 })) {
+        .Ok(c) => move c,
+        .Err(_) => return false,
+    }
+    defer std.sys.Net.close_quiet(move cli)
+
+    let upg = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    if (try http.write_all_fd(cli, upg)) is .Err(_) { return false }
+
+    let cli_in = std.bytes.Bytes.new()
+    let got_101 = false
+    while !got_101 {
+        let n = match try std.sys.Net.recv_upto(cli, mut cli_in, 4096u64) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if n == 0u64 { return false }
+        if (try http.parse_http_response(cli_in.view_of(), 4096u64)) is .Ok(.Some((resp, cons))) {
+            cli_in.consume(cons)
+            if resp.status != 101u16 { return false }
+            if resp.header("sec-websocket-accept") != .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") { return false }
+            got_101 = true
+        }
+    }
+
+    let req_frame = http.ws_encode_masked_frame(
+        http.WsFrame {
+            fin: true,
+            opcode: http.WS_OP_TEXT,
+            masked: true,
+            payload: b"{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"getHealth\"}".to_vec(),
+        },
+        [0x12u8, 0x34u8, 0x56u8, 0x78u8],
+    )
+    if (try http.write_all_fd(cli, req_frame)) is .Err(_) { return false }
+
+    let got_reply = false
+    for _ in 0..100 {
+        if (try http.ws_parse_frame(cli_in.view_of(), http.MAX_WS_FRAME_BYTES)) is .Ok(.Some((ws_rep, ws_cons))) {
+            cli_in.consume(ws_cons)
+            if ws_rep.opcode != http.WS_OP_TEXT { return false }
+            let .Ok(ws_json) = try codec.json_parse(ws_rep.payload.view_of()) else { return false }
+            if !(ws_json.get_field_view("id") is .Some(iv) && iv.as_u64() == .Some(42u64)) { return false }
+            if !(ws_json.get_field_view("result") is .Some(rv) && rv.as_str() == .Some("ok")) { return false }
+            got_reply = true
+            break
+        }
+        let n = match try std.sys.Net.recv_upto(cli, mut cli_in, 4096u64) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if n == 0u64 { return false }
+    }
+    if !got_reply { return false }
+
+    let close_frame = http.ws_encode_masked_frame(
+        http.WsFrame { fin: true, opcode: http.WS_OP_CLOSE, masked: true, payload: [] },
+        [0xaa, 0xbb, 0xcc, 0xdd],
+    )
+    let _ = try http.write_all_fd(cli, close_frame)
+    true
+}
+
+priv fn run_grpc_client_check(grpc_port: u16) -> bool needs { std.sys.Net } {
+    let gcli = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(grpc_port), .Some(std.os.Timespec { sec: 5, nsec: 0 })) {
+        .Ok(c) => move c,
+        .Err(_) => return false,
+    }
+    defer std.sys.Net.close_quiet(move gcli)
+
+    let wire = std.bytes.Bytes.new()
+    wire.push_str(http.H2_CLIENT_PREFACE)
+    wire.push_bytes(http.h2_encode_settings([(http.H2_SETTINGS_MAX_FRAME_SIZE, 65_536u32)]))
+    wire.push_bytes(http.h2_encode_frame(http.H2Frame {
+        frame_type: http.H2_FRAME_HEADERS,
+        flags: http.H2_FLAG_END_HEADERS | http.H2_FLAG_END_STREAM,
+        stream_id: 1u32,
+        payload: http.hpack_encode_headers([
+            (":method", "POST"),
+            (":scheme", "http"),
+            (":path", "/geyser.Geyser/GetSlot"),
+            ("content-type", "application/grpc"),
+        ]),
+    }))
+    wire.push_bytes(http.h2_encode_frame(http.H2Frame {
+        frame_type: http.H2_FRAME_HEADERS,
+        flags: http.H2_FLAG_END_HEADERS | http.H2_FLAG_END_STREAM,
+        stream_id: 3u32,
+        payload: http.hpack_encode_headers([
+            (":method", "POST"),
+            (":scheme", "http"),
+            (":path", "/geyser.Geyser/GetSlot"),
+            ("content-type", "application/grpc"),
+            ("x-token", "live-grpc-token"),
+        ]),
+    }))
+    wire.push_bytes(http.h2_encode_goaway(3u32, 0u32, []))
+    if (try http.write_all_fd(gcli, wire.view_of())) is .Err(_) { return false }
+
+    let g_in = std.bytes.Bytes.new()
+    let got_s1_status: Option<str> = .None
+    let got_s3_status: Option<str> = .None
+    let got_s3_data = false
+    for _ in 0..200 {
+        if got_s1_status is .Some(_) && got_s3_status is .Some(_) { break }
+        let n = match try std.sys.Net.recv_upto(gcli, mut g_in, 8192u64) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if n == 0u64 { break }
+        while (try http.h2_parse_frame(g_in.view_of())) is .Ok(.Some((f, cons))) {
+            g_in.consume(cons)
+            if f.frame_type == http.H2_FRAME_HEADERS {
+                if (try http.h2_extract_headers_block(f)) is .Ok(blk) {
+                    if (try http.hpack_decode_headers(blk)) is .Ok(hdrs) {
+                        if http.header_get(hdrs, "grpc-status") is .Some(st) {
+                            if f.stream_id == 1u32 { got_s1_status = .Some(st.clone()) }
+                            if f.stream_id == 3u32 { got_s3_status = .Some(st.clone()) }
+                        }
+                    }
+                }
+            } else if f.frame_type == http.H2_FRAME_DATA && f.stream_id == 3u32 {
+                if (try http.h2_extract_data_payload(f)) is .Ok(dp) {
+                    if (try http.grpc_frame_decode(dp.view_of())) is .Ok(.Some((proto_msg, _))) {
+                        if proto_msg.len() == 3u64
+                            && proto_msg[0] == 0x08u8
+                            && proto_msg[1] == 0xd0u8
+                            && proto_msg[2] == 0x0fu8
+                        {
+                            got_s3_data = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    got_s1_status == .Some("16") && got_s3_status == .Some("0") && got_s3_data
+}

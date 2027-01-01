@@ -1,0 +1,1896 @@
+/// Preflight validation, `simulateTransaction`, `simulateBundle`, `sendTransaction`,
+/// and Jito JSON-RPC method handlers (`sendBundle`, `sendJitoTransaction`,
+/// `getBundleStatuses`, `getInflightBundleStatuses`, `getTipAccounts`, `getTipFloor`).
+namespace send
+
+pub const BLOCKHASH_LIFE: u64 = 150
+pub const BLOCKS_LOOKED_AT: u64 = 1_000
+pub const PREFLIGHT_BEHIND_SLOTS: u64 = 8
+pub const MAX_SIMULATE_ACCOUNTS: u64 = 100
+pub const RPC_API_VERSION: str = "2.2.0"
+
+// ---------------------------------------------------------------------------
+// Exact Local Chain Oracle View (layers cleanly over AccountStore + ExactState)
+// ---------------------------------------------------------------------------
+
+/// Recorded blockhash age in blocks relative to the current chain tip.
+@derive(Copy, Eq)
+pub enum BlockhashAge {
+    /// Blockhash was observed `blocks` blocks behind tip (0 = newest block, valid if `<= 150`).
+    Blocks(u64)
+    /// Blockhash not found within lookback window (may be newer than tip or a durable nonce).
+    Unknown
+}
+
+/// Recorded landed transaction status in local history (for preflight `AlreadyProcessed`
+/// and `getBundleStatuses` cross-verification).
+pub struct LocalTxStatus {
+    pub signature: codec.Signature
+    pub slot: u64
+    pub err_json: Option<str>
+    pub exec_verified: bool
+}
+
+/// Optional exact local chain oracle for preflight & simulation account resolution.
+/// Every account entry here represents exact known state at `exact_slot` (`None` = known absent/closed).
+/// Any address NOT in `exact_accounts` is unknown unless `AccountStore` + `ExactState` proves it exact.
+pub struct LocalChainView {
+    pub tip_slot: u64
+    pub exact_slot: u64
+    /// The newest blockhash, and the last block height at which it counts.
+    pub latest_blockhash: Option<(codec.Key, u64)>
+    /// How many blocks old each of them is.
+    pub blockhashes: Vec<(codec.Key, u64)>
+    pub exact_accounts: Vec<(codec.Key, Option<codec.StoredAccount>)>
+    pub landed_txs: Vec<LocalTxStatus>
+}
+
+pub fn LocalChainView.empty() -> LocalChainView {
+    LocalChainView {
+        tip_slot: 0,
+        exact_slot: 0,
+        latest_blockhash: .None,
+        blockhashes: [],
+        exact_accounts: [],
+        landed_txs: [],
+    }
+}
+
+pub fn LocalChainView.duplicate(v: LocalChainView) -> LocalChainView {
+    let bhs: Vec<(codec.Key, u64)> = Vec.with_capacity(v.blockhashes.len())
+    for e in v.blockhashes { bhs.push((e.0, e.1)) }
+    let accts: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.with_capacity(v.exact_accounts.len())
+    for e in v.exact_accounts {
+        let copy_a: Option<codec.StoredAccount> = match e.1 {
+            .Some(a) => .Some(clone_stored_account(a)),
+            .None => .None,
+        }
+        accts.push((e.0, move copy_a))
+    }
+    let landed: Vec<LocalTxStatus> = Vec.with_capacity(v.landed_txs.len())
+    for tx in v.landed_txs {
+        let ej: Option<str> = match tx.err_json {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        }
+        landed.push(LocalTxStatus {
+            signature: tx.signature,
+            slot: tx.slot,
+            err_json: move ej,
+            exec_verified: tx.exec_verified,
+        })
+    }
+    LocalChainView {
+        tip_slot: v.tip_slot,
+        exact_slot: v.exact_slot,
+        latest_blockhash: v.latest_blockhash,
+        blockhashes: move bhs,
+        exact_accounts: move accts,
+        landed_txs: move landed,
+    }
+}
+
+pub fn LocalChainView.set_exact_account(mut v: LocalChainView, key: codec.Key, acct: Option<codec.StoredAccount>) {
+    let owned: Option<codec.StoredAccount> = match acct {
+        .Some(a) => .Some(clone_stored_account(a)),
+        .None => .None,
+    }
+    for i in 0..v.exact_accounts.len() {
+        if v.exact_accounts[i].0 == key {
+            v.exact_accounts[i] = (key, move owned)
+            return
+        }
+    }
+    v.exact_accounts.push((key, move owned))
+}
+
+pub fn LocalChainView.set_blockhash_age(mut v: LocalChainView, bh: codec.Key, age_blocks: u64) {
+    for i in 0..v.blockhashes.len() {
+        if v.blockhashes[i].0 == bh {
+            v.blockhashes[i] = (bh, age_blocks)
+            return
+        }
+    }
+    v.blockhashes.push((bh, age_blocks))
+}
+
+pub fn LocalChainView.record_landed_tx(
+    mut v: LocalChainView,
+    signature: codec.Signature,
+    slot: u64,
+    err_json: Option<str>,
+    exec_verified: bool,
+) {
+    let ej: Option<str> = match err_json {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    v.landed_txs.push(LocalTxStatus { signature, slot, err_json: move ej, exec_verified })
+}
+
+pub fn LocalChainView.lookup_blockhash_age(v: LocalChainView, bh: codec.Key) -> BlockhashAge {
+    for entry in v.blockhashes {
+        if entry.0 == bh {
+            return .Blocks(entry.1)
+        }
+    }
+    .Unknown
+}
+
+pub fn LocalChainView.lookup_landed_tx(v: LocalChainView, sig: codec.Signature) -> Option<LocalTxStatus> {
+    for tx in v.landed_txs {
+        if tx.signature == sig {
+            return .Some(LocalTxStatus {
+                signature: tx.signature,
+                slot: tx.slot,
+                err_json: match tx.err_json { .Some(s) => .Some(s.clone()), .None => .None },
+                exec_verified: tx.exec_verified,
+            })
+        }
+    }
+    .None
+}
+
+/// Exactness-preserving account lookup:
+/// - Returns `.Some(.Some(acct))` if account is KNOWN to exist with exact state.
+/// - Returns `.Some(.None)` if account is KNOWN not to exist (or 0 lamports) at an exact slot.
+/// - Returns `.None` if exact state CANNOT be determined (never guesses!).
+priv fn clone_stored_account(a: codec.StoredAccount) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports: a.lamports,
+        owner: a.owner,
+        executable: a.executable,
+        rent_epoch: a.rent_epoch,
+        data: a.data.clone(),
+    }
+}
+
+priv fn lookup_exact_account_at_slot(
+    key: codec.Key,
+    min_slot: u64,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+    local: Option<LocalChainView>,
+) -> Option<Option<codec.StoredAccount>> needs { std.sys.Fs } {
+    if local is .Some(lv) {
+        for entry in lv.exact_accounts {
+            if entry.0 == key {
+                return match entry.1 {
+                    .Some(acct) => {
+                        if acct.lamports == 0 {
+                            .Some(.None)
+                        } else {
+                            .Some(.Some(clone_stored_account(acct)))
+                        }
+                    },
+                    .None => .Some(.None),
+                }
+            }
+        }
+    }
+    // Check ExactState + AccountStore only when AccountStore holds a loaded snapshot
+    // aligned with ExactState AND `ExactState` proves `key` is untouched/exact all the way
+    // up to `tip = max(exact.tip_slot, exact.exact_slot)` (and not stale relative to `min_slot`).
+    // If `key` was touched in `(X, tip]`, is in doubt (`lost` / `< X`), lies behind a missing-block
+    // hole (`C < tip`), or lies more than 1,500 slots behind `min_slot`, return `.None` (unsure)
+    // so we NEVER falsely reject or serve stale/in-doubt state!
+    if store.exact_slot() > 0u64 && store.exact_slot() == exact.exact_slot {
+        let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+        if min_slot > exact.exact_slot && (min_slot - exact.exact_slot) > 1_500u64 {
+            return .None
+        }
+        let keys_arr: [codec.Key; 1] = [key]
+        let slot_res = try exact.account_read_slot(keys_arr, .None, .None)
+        if slot_res is .Ok(read_slot) && read_slot >= tip {
+            let acct_res = try store.get(key)
+            if acct_res is .Ok(found) {
+                return match move found {
+                    .Some(acct) => {
+                        if acct.lamports == 0 { .Some(.None) } else { .Some(.Some(move acct)) }
+                    },
+                    .None => .Some(.None),
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn lookup_exact_account(
+    key: codec.Key,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+    local: Option<LocalChainView>,
+) -> Option<Option<codec.StoredAccount>> needs { std.sys.Fs } {
+    lookup_exact_account_at_slot(key, 0u64, store, exact, local)
+}
+
+// ---------------------------------------------------------------------------
+// Solana Preflight Error Words & Structured `-32002` Refusal
+// ---------------------------------------------------------------------------
+
+priv fn hex_u64_lower(n: u64) -> str {
+    let hex_chars: [u8; 16] = b"0123456789abcdef"
+    if n == 0 { return "0x0" }
+    let digits: Vec<u8> = []
+    let v = n
+    while v > 0 {
+        digits.push(hex_chars[v & 0x0f])
+        v = v >> 4
+    }
+    let out = std.bytes.Bytes.with_capacity(2 + digits.len())
+    out.push_str("0x")
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits[i])
+    }
+    std.bytes.Bytes.into_str(move out) ?? "0x0"
+}
+
+/// Converts a Solana JSON transaction error value into the exact human message phrase
+/// matching `state/src/rpc/preflight.rs` and Agave/Solana RPC.
+pub fn solana_error_words(err: codec.JsonValue) -> str {
+    if json_obj_get(err, "InstructionError") is .Some(ix_err) {
+        if ix_err is .Array(items) && items.len() == 2 {
+            let idx_str = codec.json_to_str(items[0])
+            let sub = solana_error_words(items[1])
+            return "Error processing Instruction $idx_str: $sub"
+        }
+    }
+    if json_obj_get(err, "Custom") is .Some(code_val) {
+        if code_val.as_u64() is .Some(code) {
+            let hx = hex_u64_lower(code)
+            return "custom program error: $hx"
+        }
+    }
+    if err.as_str() is .Some(name) {
+        if name == "AccountNotFound" { return "Attempt to debit an account but found no record of a prior credit." }
+        if name == "ProgramAccountNotFound" { return "Attempt to load a program that does not exist" }
+        if name == "InsufficientFundsForFee" { return "Insufficient funds for fee" }
+        if name == "InvalidAccountForFee" { return "This account may not be used to pay transaction fees" }
+        if name == "AlreadyProcessed" { return "This transaction has already been processed" }
+        if name == "BlockhashNotFound" { return "Blockhash not found" }
+        if name == "AccountLoadedTwice" { return "Account loaded twice" }
+        if name == "TooManyAccountLocks" { return "Too many account locks" }
+        if name == "SanitizeFailure" { return "Transaction failed to sanitize accounts offsets correctly" }
+        if name == "InvalidProgramForExecution" { return "This program may not be used for executing instructions" }
+        if name == "InvalidArgument" { return "invalid program argument" }
+        if name == "InvalidInstructionData" { return "invalid instruction data" }
+        if name == "InvalidAccountData" { return "invalid account data for instruction" }
+        if name == "InsufficientFunds" { return "insufficient funds for instruction" }
+        if name == "IncorrectProgramId" { return "incorrect program id for instruction" }
+        if name == "MissingRequiredSignature" { return "missing required signature for instruction" }
+        if name == "AccountAlreadyInitialized" { return "instruction requires an uninitialized account" }
+        if name == "UninitializedAccount" { return "instruction requires an initialized account" }
+        if name == "NotEnoughAccountKeys" { return "insufficient account keys for instruction" }
+        if name == "MissingAccount" { return "An account required by the instruction is missing" }
+        if name == "ComputationalBudgetExceeded" { return "Computational budget exceeded" }
+        if name == "ProgramFailedToComplete" { return "Program failed to complete" }
+    }
+    codec.json_to_str(err)
+}
+
+/// Builds a Solana-compatible `-32002` (`ERR_SEND_PREFLIGHT`) refusal with structured `data` and `logs`.
+pub fn preflight_refusal(err_val: codec.JsonValue, trial: codec.JsonValue) -> SendError {
+    let words = solana_error_words(err_val)
+    let logs = match json_obj_get(trial, "logs") {
+        .Some(v) => if json_is_array(v) { v } else { codec.JsonValue.Array([]) },
+        .None => codec.JsonValue.Array([]),
+    }
+    let loaded_size = json_u64_any(trial, ["loadedAccountsDataSize", "loaded_accounts_data_size"]) ?? 0u64
+    let units = json_u64_any(trial, ["unitsConsumed", "units_consumed"]) ?? 0u64
+    let ret_data = json_obj_get(trial, "returnData") ?? (json_obj_get(trial, "return_data") ?? codec.JsonValue.Null)
+
+    let data_obj = codec.JsonValue.Object([
+        ("accounts", codec.JsonValue.Null),
+        ("err", clone_json(err_val)),
+        ("innerInstructions", codec.JsonValue.Null),
+        ("loadedAccountsDataSize", codec.JsonValue.Uint(loaded_size)),
+        ("logs", move logs),
+        ("replacementBlockhash", codec.JsonValue.Null),
+        ("returnData", move ret_data),
+        ("unitsConsumed", codec.JsonValue.Uint(units)),
+    ])
+
+    SendError {
+        code: ERR_SEND_PREFLIGHT,
+        message: "Transaction simulation failed: $words",
+        data: .Some(move data_obj),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blood SVM Simulator HTTP Transport Helpers
+// ---------------------------------------------------------------------------
+
+priv fn simulator_base_url(cfg: SendConfig) -> Option<str> {
+    let sb = cfg.svm_bin.trim()
+    if !sb.is_empty() && (sb.starts_with("http://") || sb.starts_with("https://")) {
+        return .Some(trim_trailing_slashes(sb))
+    }
+    let nu = cfg.node_url.trim()
+    if !nu.is_empty() {
+        return .Some(trim_trailing_slashes(nu))
+    }
+    .None
+}
+
+priv fn post_node_json(
+    base_url: str,
+    send_key: str,
+    path: str,
+    content_type: str,
+    body: [u8],
+    with_send_key: bool,
+) -> Option<codec.JsonValue> needs { std.sys.Net } {
+    if base_url.is_empty() { return .None }
+    let headers: Vec<(str, str)> = [("content-type", content_type.clone())]
+    if with_send_key && !send_key.is_empty() {
+        headers.push(("x-send-key", send_key.clone()))
+    }
+    let .Ok(resp) = try http_post_url(base_url, path, body, headers) else {
+        return .None
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .None
+    }
+    match try codec.json_parse(resp.body.view_of()) {
+        .Ok(v) => .Some(move v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn post_node_ok(
+    base_url: str,
+    send_key: str,
+    path: str,
+    content_type: str,
+    body: [u8],
+    with_send_key: bool,
+) -> bool needs { std.sys.Net } {
+    if base_url.is_empty() { return false }
+    let headers: Vec<(str, str)> = [("content-type", content_type.clone())]
+    if with_send_key && !send_key.is_empty() {
+        headers.push(("x-send-key", send_key.clone()))
+    }
+    let .Ok(resp) = try http_post_url(base_url, path, body, headers) else {
+        return false
+    }
+    resp.status >= 200u16 && resp.status < 300u16
+}
+
+/// Returns `true` iff the Blood SVM engine ran the simulation to completion (matching `state/src/rpc.rs`).
+pub fn simulation_ran(sim: codec.JsonValue) -> bool {
+    if json_bool_field(sim, "sure") == .Some(true) {
+        return true
+    }
+    let lacks_nothing = match json_obj_get(sim, "missing") {
+        .Some(v) => json_array_len(v) == .Some(0),
+        .None => false,
+    }
+    lacks_nothing && json_bool_field(sim, "doubt") == .Some(false)
+}
+
+/// Formats the refusal reason when the Blood SVM engine could not run the simulation.
+pub fn simulation_refusal_message(sim: codec.JsonValue) -> str {
+    if json_obj_get(sim, "missing") is .Some(mval) {
+        if mval is .Array(items) && !items.is_empty() {
+            let out = std.bytes.Bytes.new()
+            out.push_str("Simulation needs accounts that are not known here yet: ")
+            let shown: u64 = 0
+            for item in items {
+                if shown >= 4 { break }
+                if item.as_str() is .Some(addr) {
+                    if shown > 0 { out.push_str(", ") }
+                    out.push_str(addr)
+                    shown += 1
+                }
+            }
+            if shown > 0 {
+                return std.bytes.Bytes.into_str(move out) ?? "The transaction calls something that cannot be simulated here"
+            }
+        }
+    }
+    "The transaction calls something that cannot be simulated here"
+}
+
+/// Builds the Blood SVM simulation URI path with optional `inner=1` and `after=<k1>,<k2>,...`.
+pub fn simulation_path(page: str, want_inner: bool, keys: [codec.Key]) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(page)
+    let has_q = false
+    if want_inner {
+        buf.push_str("?inner=1")
+        has_q = true
+    }
+    if !keys.is_empty() {
+        buf.push_str(if has_q { "&after=" } else { "?after=" })
+        for i in 0..keys.len() {
+            if i > 0 { buf.push_byte(',') }
+            buf.push_str(codec.key_to_base58(keys[i]))
+        }
+    }
+    std.bytes.Bytes.into_str(move buf) ?? page.clone()
+}
+
+/// Returns the index of the first failing transaction in a bundle response, if any.
+pub fn failed_in_bundle(sim: codec.JsonValue, max_txs: u64) -> Option<u64> {
+    let named = json_u64_any(sim, ["failedIndex", "failed_index"])
+    let first_err: Option<u64> = match json_obj_get(sim, "results") {
+        .Some(.Array(items)) => {
+            let scan_limit = std.num.min(items.len(), max_txs)
+            let found: Option<u64> = .None
+            for i in 0..scan_limit {
+                let ev = json_obj_get(items[i], "err") ?? codec.JsonValue.Null
+                if !ev.is_null() {
+                    found = .Some(i)
+                    break
+                }
+            }
+            found
+        },
+        _ => .None,
+    }
+    match (named, first_err) {
+        (.Some(nf), .Some(fe)) => .Some(std.num.min(nf, fe)),
+        (.Some(nf), .None) => .Some(nf),
+        (.None, .Some(fe)) => .Some(fe),
+        (.None, .None) => .None,
+    }
+}
+
+/// Returns `true` iff the engine has run the whole bundle of `count` transactions:
+/// it ends at the first transaction that fails, and without a failure runs all `count`.
+pub fn bundle_ran(sim: codec.JsonValue, count: u64) -> bool {
+    let .Some(.Array(items)) = json_obj_get(sim, "results") else { return false }
+    match failed_in_bundle(sim, count) {
+        .Some(fi) => {
+            if fi >= items.len() || fi >= count {
+                return false
+            }
+            let ev = json_obj_get(items[fi], "err") ?? codec.JsonValue.Null
+            !ev.is_null()
+        },
+        .None => items.len() == count,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preflight Engine (`preflight_check`)
+// ---------------------------------------------------------------------------
+
+/// Result of `preflight_check`: explicitly distinguishes proven-OK from unsure so callers
+/// never confuse an unsure preflight with a verified `err: null` simulation!
+pub enum PreflightOutcome {
+    SureOk { slot: u64, units_consumed: u64, trial: codec.JsonValue }
+    Unsure { reason: str }
+}
+
+/// Runs full preflight validation on raw wire bytes `wire`:
+/// 1. Wire parsing & size cap (1232B legacy/v0, 4096B v1)
+/// 2. Real RFC 8032 Ed25519 signature verification (`-32003` on bad sig)
+/// 3. Duplicate static account lock & sanitization checks (`-32002`)
+/// 4. Already-processed check against local landed history (`-32002` `AlreadyProcessed`)
+/// 5. Blockhash recency check (`age > 150` -> `-32002` `BlockhashNotFound`)
+/// 6. Fee payer existence, ownership, & balance >= fee ONLY when exact state is known (`-32002`)
+/// 7. Blood SVM simulator check (`POST {sim_url}/market/rpc/simulate`) when configured:
+///    - Fails `-32002` with logs when simulator is fresh (`slot + 8 >= tip`), `sure: true`, and `err != null`.
+///    - Returns `PreflightOutcome.SureOk` ONLY when simulator is fresh, `sure: true`, and `err == null`.
+///    - Returns `PreflightOutcome.Unsure` otherwise (NEVER faking `SureOk`!).
+pub fn preflight_check_with_chain(
+    wire: [u8],
+    cfg: SendConfig,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+    local: Option<LocalChainView>,
+) -> PreflightOutcome needs { std.sys.Fs, std.sys.Net } fails { SendError } {
+    // 1 & 2. Parse wire format and verify EVERY required Ed25519 signature.
+    let tx = verify_tx_signatures(wire)?
+
+    // 3. Duplicate static account locks and bounds sanitization.
+    if validate_tx_account_locks(tx) is .Some(lock_err) {
+        fail preflight_refusal(codec.JsonValue.Str(lock_err), codec.JsonValue.Null)
+    }
+
+    // 4 & 5. Already-processed and expired blockhash checks from known local chain state.
+    let tip_slot: u64 = exact.tip_slot
+    if local is .Some(lv) {
+        if lv.tip_slot > tip_slot { tip_slot = lv.tip_slot }
+        if !tx.signatures.is_empty() {
+            if lv.lookup_landed_tx(tx.signatures[0]) is .Some(_) {
+                fail preflight_refusal(codec.JsonValue.Str("AlreadyProcessed"), codec.JsonValue.Null)
+            }
+        }
+        if lv.lookup_blockhash_age(tx.recent_blockhash) is .Blocks(age) {
+            if age > BLOCKHASH_LIFE {
+                fail preflight_refusal(codec.JsonValue.Str("BlockhashNotFound"), codec.JsonValue.Null)
+            }
+        }
+    }
+
+    // 6. Fee payer existence, system ownership, & balance >= fee (ONLY when exact state is known!).
+    let fee_payer = tx.account_keys[0]
+    let (total_fee, _) = codec.tx_compute_budget_fee(tx)
+    if lookup_exact_account(fee_payer, store, exact, local) is .Some(exact_payer) {
+        match exact_payer {
+            .None => {
+                fail preflight_refusal(codec.JsonValue.Str("AccountNotFound"), codec.JsonValue.Null)
+            },
+            .Some(payer_acct) => {
+                // On Solana, a fee payer must be non-executable and owned by SystemProgram
+                // with empty data (or an 80-byte durable nonce account).
+                if payer_acct.executable
+                    || payer_acct.owner != codec.SYSTEM_PROGRAM_ID
+                    || (!payer_acct.data.is_empty() && payer_acct.data.len() != 80)
+                {
+                    fail preflight_refusal(codec.JsonValue.Str("InvalidAccountForFee"), codec.JsonValue.Null)
+                }
+                if payer_acct.lamports < total_fee {
+                    fail preflight_refusal(codec.JsonValue.Str("InsufficientFundsForFee"), codec.JsonValue.Null)
+                }
+            },
+        }
+    }
+
+    // 7. Forward to Blood SVM simulator endpoint when configured.
+    let .Some(sim_url) = simulator_base_url(cfg) else {
+        return .Unsure { reason: "simulator endpoint not configured" }
+    }
+    let .Some(trial) = post_node_json(sim_url, cfg.send_key, "/market/rpc/simulate", "application/octet-stream", wire, true) else {
+        return .Unsure { reason: "simulator endpoint unreachable or non-2xx" }
+    }
+    let trial_slot_opt = json_u64_field(trial, "slot")
+    let is_fresh = match trial_slot_opt {
+        .Some(slot) => tip_slot == 0 || slot.saturating_add(PREFLIGHT_BEHIND_SLOTS) >= tip_slot,
+        .None => false,
+    }
+    let is_sure = json_bool_field(trial, "sure") == .Some(true)
+    if !is_fresh || !is_sure {
+        return .Unsure { reason: "simulator stale or unsure" }
+    }
+    let err_val = json_obj_get(trial, "err") ?? codec.JsonValue.Null
+    if !err_val.is_null() {
+        // Re-check if the transaction landed right as simulation ran.
+        if local is .Some(lv) && !tx.signatures.is_empty() {
+            if lv.lookup_landed_tx(tx.signatures[0]) is .Some(_) {
+                fail preflight_refusal(codec.JsonValue.Str("AlreadyProcessed"), trial)
+            }
+        }
+        fail preflight_refusal(err_val, trial)
+    }
+
+    let units = json_u64_any(trial, ["unitsConsumed", "units_consumed"]) ?? 0u64
+    .SureOk { slot: trial_slot_opt ?? tip_slot, units_consumed: units, trial: move trial }
+}
+
+/// For a transaction that is in a block already.
+pub fn already_processed() -> SendError {
+    preflight_refusal(codec.JsonValue.Str("AlreadyProcessed"), codec.JsonValue.Null)
+}
+
+/// Convenience wrapper for `preflight_check` without an extra `LocalChainView`.
+pub fn preflight_check(
+    wire: [u8],
+    cfg: SendConfig,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+) -> PreflightOutcome needs { std.sys.Fs, std.sys.Net } fails { SendError } {
+    preflight_check_with_chain(wire, cfg, store, exact, .None)?
+}
+
+// ---------------------------------------------------------------------------
+// Account Config Parsing & Formatting for `simulateTransaction` / `simulateBundle`
+// ---------------------------------------------------------------------------
+
+pub struct SimulatedAccountsConfig {
+    pub keys: Vec<codec.Key>
+    pub encoding: str
+}
+
+priv fn parse_accounts_config_obj(val: codec.JsonValue) -> SimulatedAccountsConfig fails { SendError } {
+    if !json_is_object(val) {
+        fail SendError {
+            code: ERR_INVALID_PARAMS,
+            message: "accounts must be an object with addresses and an optional encoding",
+            data: .None,
+        }
+    }
+    let enc = match json_obj_get(val, "encoding") {
+        .None => "base64",
+        .Some(ev) => {
+            if ev.is_null() {
+                "base64"
+            } else {
+                match ev.as_str() {
+                    .Some(s) => {
+                        if s == "base64" || s == "base64+zstd" || s == "jsonParsed" {
+                            move s
+                        } else if s == "base58" || s == "binary" {
+                            fail SendError { code: ERR_INVALID_PARAMS, message: "base58 encoding not supported", data: .None }
+                        } else {
+                            fail SendError {
+                                code: ERR_INVALID_PARAMS,
+                                message: "Unsupported encoding: use base64, base64+zstd, or jsonParsed",
+                                data: .None,
+                            }
+                        }
+                    },
+                    .None => fail SendError {
+                        code: ERR_INVALID_PARAMS,
+                        message: "Unsupported encoding: use base64, base64+zstd, or jsonParsed",
+                        data: .None,
+                    },
+                }
+            }
+        },
+    }
+    let .Some(addr_val) = json_obj_get(val, "addresses") else {
+        fail SendError {
+            code: ERR_INVALID_PARAMS,
+            message: "accounts.addresses must be an array of Solana addresses",
+            data: .None,
+        }
+    }
+    let keys: Vec<codec.Key> = match addr_val {
+        .Array(items) => {
+            if items.len() > MAX_SIMULATE_ACCOUNTS {
+                fail SendError { code: ERR_INVALID_PARAMS, message: "Too many accounts provided; max 100", data: .None }
+            }
+            let out: Vec<codec.Key> = Vec.with_capacity(items.len())
+            for item in items {
+                let .Some(s) = item.as_str() else {
+                    fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid Solana address in accounts.addresses", data: .None }
+                }
+                let k = try {
+                    codec.key_from_base58(s)?
+                } catch {
+                    _ => fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid Solana address in accounts.addresses", data: .None },
+                }
+                out.push(k)
+            }
+            out
+        },
+        _ => fail SendError {
+            code: ERR_INVALID_PARAMS,
+            message: "accounts.addresses must be an array of Solana addresses",
+            data: .None,
+        },
+    }
+    SimulatedAccountsConfig { keys: move keys, encoding: move enc }
+}
+
+priv fn parse_simulated_account_json(raw: codec.JsonValue) -> Option<codec.StoredAccount> {
+    if raw.is_null() { return .None }
+    let lamports = json_u64_field(raw, "lamports")?
+    let owner_str = json_str_field(raw, "owner")?
+    let .Ok(owner) = try codec.key_from_base58(owner_str) else { return .None }
+    let executable = json_bool_field(raw, "executable") ?? false
+    let .Some(data_b64) = json_str_field(raw, "dataBase64") else { return .None }
+    let .Ok(data) = try codec.base64_decode(data_b64) else { return .None }
+    .Some(codec.StoredAccount {
+        lamports,
+        owner,
+        executable,
+        rent_epoch: std.u64.MAX,
+        data: move data,
+    })
+}
+
+priv fn encode_account_json(acct: codec.StoredAccount, encoding: str) -> codec.JsonValue {
+    let b64 = codec.base64_encode(acct.data.view_of())
+    let enc_label = if encoding == "jsonParsed" || encoding == "base64+zstd" { "base64" } else { encoding }
+    codec.JsonValue.Object([
+        ("data", codec.JsonValue.Array([
+            codec.JsonValue.Str(move b64),
+            codec.JsonValue.Str(enc_label.clone()),
+        ])),
+        ("executable", codec.JsonValue.Bool(acct.executable)),
+        ("lamports", codec.JsonValue.Uint(acct.lamports)),
+        ("owner", codec.JsonValue.Str(codec.key_to_base58(acct.owner))),
+        ("rentEpoch", codec.JsonValue.Uint(codec.normalize_rent_epoch(acct.rent_epoch))),
+        ("space", codec.JsonValue.Uint(acct.data.len())),
+    ])
+}
+
+/// Encodes a non-existent account for Jito bundle account lists (which contain no `null` items):
+/// `{ lamports: 0, data: ["", "base64"], owner: SystemProgram, executable: false, rentEpoch: 0, space: 0 }`.
+priv fn encode_nobody_account_json(encoding: str) -> codec.JsonValue {
+    let enc_label = if encoding == "jsonParsed" || encoding == "base64+zstd" { "base64" } else { encoding }
+    codec.JsonValue.Object([
+        ("data", codec.JsonValue.Array([
+            codec.JsonValue.Str(""),
+            codec.JsonValue.Str(enc_label.clone()),
+        ])),
+        ("executable", codec.JsonValue.Bool(false)),
+        ("lamports", codec.JsonValue.Uint(0u64)),
+        ("owner", codec.JsonValue.Str(codec.key_to_base58(codec.SYSTEM_PROGRAM_ID))),
+        ("rentEpoch", codec.JsonValue.Uint(0u64)),
+        ("space", codec.JsonValue.Uint(0u64)),
+    ])
+}
+
+priv fn key_bytes_cmp(a: codec.Key, b: codec.Key) -> i32 {
+    for i in 0u64..32u64 {
+        if a.bytes[i] < b.bytes[i] { return -1i32 }
+        if a.bytes[i] > b.bytes[i] { return 1i32 }
+    }
+    0i32
+}
+
+priv fn sort_and_dedup_keys(raw: [codec.Key]) -> Vec<codec.Key> {
+    let sorted: Vec<codec.Key> = Vec.with_capacity(raw.len())
+    for k in raw { sorted.push(k) }
+    let n = sorted.len()
+    if n > 1u64 {
+        for i in 1u64..n {
+            let key = sorted[i]
+            let j = i
+            while j > 0u64 && key_bytes_cmp(sorted[j - 1], key) > 0i32 {
+                sorted[j] = sorted[j - 1]
+                j -= 1
+            }
+            sorted[j] = key
+        }
+    }
+    let out: Vec<codec.Key> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if i == 0u64 || sorted[i] != sorted[i - 1] {
+            out.push(sorted[i])
+        }
+    }
+    out
+}
+
+priv fn find_sorted_key_index(sorted: [codec.Key], target: codec.Key) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cmp = key_bytes_cmp(sorted[mid], target)
+        if cmp == 0i32 {
+            return .Some(mid)
+        } else if cmp < 0i32 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Resolves caller-requested accounts in caller order using what the engine `told` for each key.
+/// Accounts untouched by the run (`known != true` and `moved != true`) are read ONLY from exact
+/// local chain state; accounts marked `moved: true` or not known exactly locally are refused cleanly.
+priv fn resolve_simulated_accounts(
+    told_opt: Option<Vec<codec.JsonValue>>,
+    wanted: SimulatedAccountsConfig,
+    slot: u64,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+    local: Option<LocalChainView>,
+    empty_as_nobody: bool,
+) -> codec.JsonValue needs { std.sys.Fs } fails { SendError } {
+    if wanted.keys.is_empty() {
+        return codec.JsonValue.Array([])
+    }
+    let .Some(told_items) = told_opt else {
+        fail SendError {
+            code: ERR_SERVER_ERROR,
+            message: "The engine does not tell how the accounts stand after the run",
+            data: .None,
+        }
+    }
+    if told_items.len() != wanted.keys.len() {
+        fail SendError {
+            code: ERR_SERVER_ERROR,
+            message: "The engine does not tell how the accounts stand after the run",
+            data: .None,
+        }
+    }
+    let out_accts: Vec<codec.JsonValue> = Vec.with_capacity(wanted.keys.len())
+    for i in 0..wanted.keys.len() {
+        let told = told_items[i]
+        if json_bool_field(told, "known") == .Some(true) {
+            let acct_raw = json_obj_get(told, "account") ?? codec.JsonValue.Null
+            if acct_raw.is_null() {
+                out_accts.push(if empty_as_nobody {
+                    encode_nobody_account_json(wanted.encoding)
+                } else {
+                    codec.JsonValue.Null
+                })
+            } else {
+                let .Some(parsed_acct) = parse_simulated_account_json(acct_raw) else {
+                    fail SendError {
+                        code: ERR_SERVER_ERROR,
+                        message: "Malformed account state returned by simulation engine",
+                        data: .None,
+                    }
+                }
+                out_accts.push(encode_account_json(parsed_acct, wanted.encoding))
+            }
+        } else {
+            // Local copy is from before the run: never substitute it for an account the run moved.
+            if json_bool_field(told, "moved") == .Some(true) {
+                fail SendError {
+                    code: ERR_SERVER_ERROR,
+                    message: "An account is too large to be shown after the run",
+                    data: .None,
+                }
+            }
+            // Engine says transaction did not touch this account: look up exact local chain state only.
+            let .Some(exact_acct) = lookup_exact_account_at_slot(wanted.keys[i], slot, store, exact, local) else {
+                fail SendError {
+                    code: ERR_ACCOUNT_STALE,
+                    message: "Requested account state is not known exactly",
+                    data: .Some(codec.JsonValue.Object([("contextSlot", codec.JsonValue.Uint(slot))])),
+                }
+            }
+            match exact_acct {
+                .Some(a) => out_accts.push(encode_account_json(a, wanted.encoding)),
+                .None => out_accts.push(if empty_as_nobody {
+                    encode_nobody_account_json(wanted.encoding)
+                } else {
+                    codec.JsonValue.Null
+                }),
+            }
+        }
+    }
+    codec.JsonValue.Array(move out_accts)
+}
+
+/// Output of a send/simulate RPC method carrying the clean JSON-RPC `result` AND optional
+/// sibling `blood` metadata object (which NEVER goes inside `result`, per `docs/rpc.md` §11).
+pub struct RpcMethodOutput {
+    pub result: codec.JsonValue
+    pub blood: Option<codec.JsonValue>
+    pub source: str
+}
+
+/// Formats a full JSON-RPC 2.0 success envelope, placing any `blood` note beside `result`.
+pub fn format_rpc_success_envelope(id: codec.JsonValue, out: RpcMethodOutput) -> codec.JsonValue {
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("jsonrpc", codec.JsonValue.Str("2.0")),
+        ("id", clone_json(id)),
+        ("result", clone_json(out.result)),
+    ]
+    if out.blood is .Some(b) {
+        fields.push(("blood", clone_json(b)))
+    }
+    codec.JsonValue.Object(move fields)
+}
+
+/// Formats a full JSON-RPC 2.0 error envelope from a `SendError`.
+pub fn format_rpc_error_envelope(id: codec.JsonValue, err: SendError) -> codec.JsonValue {
+    let err_fields: Vec<(str, codec.JsonValue)> = [
+        ("code", codec.JsonValue.Int(err.code)),
+        ("message", codec.JsonValue.Str(err.message.clone())),
+    ]
+    if err.data is .Some(d) {
+        err_fields.push(("data", clone_json(d)))
+    }
+    codec.JsonValue.Object([
+        ("jsonrpc", codec.JsonValue.Str("2.0")),
+        ("id", clone_json(id)),
+        ("error", codec.JsonValue.Object(move err_fields)),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// `simulateTransaction`
+// ---------------------------------------------------------------------------
+
+pub fn simulate_transaction(
+    params: codec.JsonValue,
+    cfg: SendConfig,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+    local: Option<LocalChainView>,
+) -> RpcMethodOutput needs { std.sys.Fs, std.sys.Net } fails { SendError } {
+    let .Some(encoded_val) = json_arr_get(params, 0) else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Transaction must be a non-empty encoded string", data: .None }
+    }
+    let .Some(encoded_raw) = encoded_val.as_str() else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Transaction must be a non-empty encoded string", data: .None }
+    }
+    let encoded = encoded_raw.trim()
+    if encoded.is_empty() {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Transaction must be a non-empty encoded string", data: .None }
+    }
+
+    let cfg_opt: Option<codec.JsonValue> = match json_arr_get(params, 1) {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else if json_is_object(v) {
+                .Some(move v)
+            } else {
+                fail SendError { code: ERR_INVALID_PARAMS, message: "Optional config parameter must be an object", data: .None }
+            }
+        },
+    }
+
+    let explicit_encoding = parse_opt_tx_encoding(cfg_opt)?
+    let sig_verify = parse_opt_bool(cfg_opt, "sigVerify", false)?
+    let replace_bh = parse_opt_bool(cfg_opt, "replaceRecentBlockhash", false)?
+    let want_inner = parse_opt_bool(cfg_opt, "innerInstructions", false)?
+    let min_context_slot = parse_opt_u64(cfg_opt, "minContextSlot")?
+    let _commitment = parse_opt_commitment(cfg_opt, "commitment")?
+
+    // Solana spec & docs/rpc.md §7: sigVerify + replaceRecentBlockhash MUST fail with -32602!
+    if sig_verify && replace_bh {
+        fail SendError {
+            code: ERR_INVALID_PARAMS,
+            message: "sigVerify may not be used with replaceRecentBlockhash",
+            data: .None,
+        }
+    }
+
+    let wanted: Option<SimulatedAccountsConfig> = match cfg_opt {
+        .Some(c) => match json_obj_get(c, "accounts") {
+            .None => .None,
+            .Some(av) => if av.is_null() { .None } else { .Some(parse_accounts_config_obj(av)?) },
+        },
+        .None => .None,
+    }
+
+    let wire = decode_tx_wire(encoded, explicit_encoding)?
+    if sig_verify {
+        let _ = verify_tx_signatures(wire.view_of())?
+    } else {
+        let _ = parse_tx_wire(wire.view_of())?
+    }
+
+    let .Some(sim_url) = simulator_base_url(cfg) else {
+        fail SendError { code: ERR_SERVER_ERROR, message: "Blood SVM simulation engine unavailable", data: .None }
+    }
+
+    let sim_path = match wanted {
+        .Some(w) => simulation_path("/market/rpc/simulate", want_inner, w.keys.view_of()),
+        .None => simulation_path("/market/rpc/simulate", want_inner, []),
+    }
+
+    // The engine pulls what it lacks by itself before it answers, and its word stands.
+    // Nothing is ever written into the engine for a simulation.
+    let .Some(sim) = post_node_json(sim_url, cfg.send_key, sim_path, "application/octet-stream", wire.view_of(), true) else {
+        fail SendError { code: ERR_SERVER_ERROR, message: "Blood SVM simulation engine unavailable", data: .None }
+    }
+
+    if !simulation_ran(sim) {
+        fail SendError { code: ERR_SERVER_ERROR, message: simulation_refusal_message(sim), data: .None }
+    }
+
+    let fallback_slot = match local {
+        .Some(lv) => if lv.tip_slot > exact.tip_slot { lv.tip_slot } else { exact.tip_slot },
+        .None => exact.tip_slot,
+    }
+    let slot = json_u64_field(sim, "slot") ?? fallback_slot
+
+    if min_context_slot is .Some(min_slot) && slot < min_slot {
+        fail SendError {
+            code: ERR_ACCOUNT_STALE,
+            message: "Minimum context slot has not been reached",
+            data: .Some(codec.JsonValue.Object([("contextSlot", codec.JsonValue.Uint(slot))])),
+        }
+    }
+
+    let err_val = json_obj_get(sim, "err") ?? codec.JsonValue.Null
+    let logs = match json_obj_get(sim, "logs") {
+        .Some(v) => if json_is_array(v) { v } else { codec.JsonValue.Array([]) },
+        .None => codec.JsonValue.Array([]),
+    }
+    let units = json_u64_any(sim, ["unitsConsumed", "units_consumed"]) ?? 0u64
+    let loaded_size = json_u64_any(sim, ["loadedAccountsDataSize", "loaded_accounts_data_size"]) ?? 0u64
+    let return_data = json_obj_get(sim, "returnData") ?? (json_obj_get(sim, "return_data") ?? codec.JsonValue.Null)
+
+    // Post-execution accounts: NEVER guess `null` for an unknown account or substitute stale state for a moved one!
+    let accounts_val = match wanted {
+        .None => codec.JsonValue.Null,
+        .Some(w) => {
+            if w.keys.is_empty() {
+                codec.JsonValue.Array([])
+            } else if !err_val.is_null() {
+                let nulls: Vec<codec.JsonValue> = Vec.with_capacity(w.keys.len())
+                for _ in 0..w.keys.len() { nulls.push(codec.JsonValue.Null) }
+                codec.JsonValue.Array(move nulls)
+            } else {
+                let told_opt: Option<Vec<codec.JsonValue>> = match json_obj_get(sim, "after") {
+                    .Some(.Array(items)) => .Some(move items),
+                    _ => .None,
+                }
+                resolve_simulated_accounts(told_opt, w, slot, store, exact, local, false)?
+            }
+        },
+    }
+
+    let val_fields: Vec<(str, codec.JsonValue)> = [
+        ("err", move err_val),
+        ("logs", move logs),
+        ("accounts", move accounts_val),
+    ]
+    if replace_bh {
+        if local is .Some(lv) {
+            if lv.latest_blockhash is .Some((bh, last_valid_height)) {
+                val_fields.push(("replacementBlockhash", codec.JsonValue.Object([
+                    ("blockhash", codec.JsonValue.Str(codec.key_to_base58(bh))),
+                    ("lastValidBlockHeight", codec.JsonValue.Uint(last_valid_height)),
+                ])))
+            }
+        }
+    }
+    val_fields.push(("unitsConsumed", codec.JsonValue.Uint(units)))
+    val_fields.push(("returnData", move return_data))
+    val_fields.push(("loadedAccountsDataSize", codec.JsonValue.Uint(loaded_size)))
+    if want_inner {
+        let inner = match json_obj_get_any(sim, "innerInstructions", "inner_instructions") {
+            .Some(v) => if json_is_array(v) { v } else { codec.JsonValue.Array([]) },
+            .None => codec.JsonValue.Array([]),
+        }
+        val_fields.push(("innerInstructions", move inner))
+    }
+
+    let result = codec.JsonValue.Object([
+        ("context", codec.JsonValue.Object([
+            ("apiVersion", codec.JsonValue.Str(RPC_API_VERSION)),
+            ("slot", codec.JsonValue.Uint(slot)),
+        ])),
+        ("value", codec.JsonValue.Object(move val_fields)),
+    ])
+
+    RpcMethodOutput { result: move result, blood: .None, source: "blood-svm" }
+}
+
+// ---------------------------------------------------------------------------
+// `simulateBundle`
+// ---------------------------------------------------------------------------
+
+/// Requested accounts before and after each transaction in a bundle.
+pub struct BundleAccountsConfig {
+    pub before: Vec<Option<SimulatedAccountsConfig>>
+    pub after: Vec<Option<SimulatedAccountsConfig>>
+    /// Sorted, deduplicated union of all requested accounts; sent via `?after=<k1>,<k2>,...`.
+    pub keys: Vec<codec.Key>
+}
+
+/// Reads `transactionEncoding` (Jito name) or `encoding` for `simulateBundle`.
+priv fn parse_opt_bundle_tx_encoding(cfg: Option<codec.JsonValue>) -> Option<str> fails { SendError } {
+    let .Some(obj) = cfg else { return .None }
+    let val_opt: Option<codec.JsonValue> = match json_obj_get(obj, "transactionEncoding") {
+        .Some(v) => if v.is_null() { json_obj_get(obj, "encoding") } else { .Some(move v) },
+        .None => json_obj_get(obj, "encoding"),
+    }
+    let .Some(val) = val_opt else { return .None }
+    if val.is_null() { return .None }
+    let .Some(s) = val.as_str() else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Unsupported encoding: use \"base64\" or \"base58\"", data: .None }
+    }
+    if s == "base64" || s == "base58" {
+        return .Some(move s)
+    }
+    fail SendError { code: ERR_INVALID_PARAMS, message: "Unsupported encoding: use \"base64\" or \"base58\"", data: .None }
+}
+
+priv fn parse_bundle_accounts_side(
+    cfg_obj: codec.JsonValue,
+    field_name: str,
+    tx_count: u64,
+) -> Vec<Option<SimulatedAccountsConfig>> fails { SendError } {
+    let raw_opt = json_obj_get(cfg_obj, field_name)
+    let is_absent = match raw_opt {
+        .None => true,
+        .Some(v) => v.is_null(),
+    }
+    if is_absent {
+        let none_list: Vec<Option<SimulatedAccountsConfig>> = Vec.with_capacity(tx_count)
+        for _ in 0..tx_count { none_list.push(.None) }
+        return none_list
+    }
+    let .Some(raw) = raw_opt else { return [] }
+    let .Array(items) = raw else {
+        fail SendError {
+            code: ERR_INVALID_PARAMS,
+            message: "$field_name must be an array with one entry for each transaction",
+            data: .None,
+        }
+    }
+    if items.len() != tx_count {
+        fail SendError {
+            code: ERR_INVALID_PARAMS,
+            message: "$field_name must be an array with one entry for each transaction",
+            data: .None,
+        }
+    }
+    let out: Vec<Option<SimulatedAccountsConfig>> = Vec.with_capacity(tx_count)
+    for place in 0..tx_count {
+        let item = items[place]
+        if item.is_null() {
+            out.push(.None)
+        } else {
+            let parsed = try {
+                parse_accounts_config_obj(item)?
+            } catch {
+                SendError { code, message, data } => fail SendError {
+                    code,
+                    message: "$field_name[$place]: $message",
+                    data,
+                },
+            }
+            out.push(.Some(move parsed))
+        }
+    }
+    out
+}
+
+priv fn parse_bundle_accounts_config(
+    cfg_obj: codec.JsonValue,
+    tx_count: u64,
+) -> BundleAccountsConfig fails { SendError } {
+    let before = parse_bundle_accounts_side(cfg_obj, "preExecutionAccountsConfigs", tx_count)?
+    let after = parse_bundle_accounts_side(cfg_obj, "postExecutionAccountsConfigs", tx_count)?
+    let raw_keys: Vec<codec.Key> = []
+    for i in 0..before.len() {
+        if before[i] is .Some(w) {
+            for k in w.keys { raw_keys.push(k) }
+        }
+    }
+    for i in 0..after.len() {
+        if after[i] is .Some(w) {
+            for k in w.keys { raw_keys.push(k) }
+        }
+    }
+    let keys = sort_and_dedup_keys(raw_keys.view_of())
+    if keys.len() > MAX_SIMULATE_ACCOUNTS {
+        fail SendError {
+            code: ERR_INVALID_PARAMS,
+            message: "Too many accounts provided; max 100",
+            data: .None,
+        }
+    }
+    BundleAccountsConfig { before: move before, after: move after, keys: move keys }
+}
+
+/// Picks the accounts requested by `asked` in caller order from the engine's `sorted_keys`-ordered array.
+priv fn pick_bundle_accounts(
+    sorted_keys: [codec.Key],
+    told_val: codec.JsonValue,
+    asked: SimulatedAccountsConfig,
+) -> Option<Vec<codec.JsonValue>> {
+    if asked.keys.is_empty() {
+        return .Some([])
+    }
+    let .Array(told_items) = told_val else { return .None }
+    if told_items.len() != sorted_keys.len() {
+        return .None
+    }
+    let picked: Vec<codec.JsonValue> = Vec.with_capacity(asked.keys.len())
+    for k in asked.keys {
+        let .Some(idx) = find_sorted_key_index(sorted_keys, k) else { return .None }
+        picked.push(clone_json(told_items[idx]))
+    }
+    .Some(move picked)
+}
+
+pub fn simulate_bundle(
+    params: codec.JsonValue,
+    cfg: SendConfig,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+    local: Option<LocalChainView>,
+) -> RpcMethodOutput needs { std.sys.Fs, std.sys.Net } fails { SendError } {
+    let raw_txs_val: codec.JsonValue = codec.JsonValue.Null
+    let merged_cfg: codec.JsonValue = codec.JsonValue.Object([])
+
+    match params {
+        .Array(arr) => {
+            let second_cfg: Option<codec.JsonValue> = if arr.len() > 1 {
+                if arr[1].is_null() {
+                    .None
+                } else if json_is_object(arr[1]) {
+                    .Some(clone_json(arr[1]))
+                } else {
+                    fail SendError { code: ERR_INVALID_PARAMS, message: "Optional config parameter must be an object", data: .None }
+                }
+            } else {
+                .None
+            }
+            if arr.is_empty() {
+                fail SendError {
+                    code: ERR_INVALID_PARAMS,
+                    message: "Expected [{ encodedTransactions: string[] }, config?] or [string[], config?]",
+                    data: .None,
+                }
+            }
+            if json_is_object(arr[0]) {
+                let .Some(txs) = json_obj_get(arr[0], "encodedTransactions") else {
+                    fail SendError {
+                        code: ERR_INVALID_PARAMS,
+                        message: "Expected [{ encodedTransactions: string[] }, config?] or [string[], config?]",
+                        data: .None,
+                    }
+                }
+                if !json_is_array(txs) {
+                    fail SendError {
+                        code: ERR_INVALID_PARAMS,
+                        message: "Expected [{ encodedTransactions: string[] }, config?] or [string[], config?]",
+                        data: .None,
+                    }
+                }
+                raw_txs_val = move txs
+                merged_cfg = match second_cfg {
+                    .Some(sec) => merge_json_objects(arr[0], sec),
+                    .None => clone_json(arr[0]),
+                }
+            } else if json_is_array(arr[0]) {
+                raw_txs_val = clone_json(arr[0])
+                merged_cfg = second_cfg ?? codec.JsonValue.Object([])
+            } else {
+                fail SendError {
+                    code: ERR_INVALID_PARAMS,
+                    message: "Expected [{ encodedTransactions: string[] }, config?] or [string[], config?]",
+                    data: .None,
+                }
+            }
+        },
+        .Object(_) => {
+            let .Some(txs) = json_obj_get(params, "encodedTransactions") else {
+                fail SendError {
+                    code: ERR_INVALID_PARAMS,
+                    message: "Expected [{ encodedTransactions: string[] }, config?] or [string[], config?]",
+                    data: .None,
+                }
+            }
+            if !json_is_array(txs) {
+                fail SendError {
+                    code: ERR_INVALID_PARAMS,
+                    message: "Expected [{ encodedTransactions: string[] }, config?] or [string[], config?]",
+                    data: .None,
+                }
+            }
+            raw_txs_val = move txs
+            merged_cfg = clone_json(params)
+        },
+        _ => fail SendError {
+            code: ERR_INVALID_PARAMS,
+            message: "Expected [{ encodedTransactions: string[] }, config?] or [string[], config?]",
+            data: .None,
+        },
+    }
+
+    let .Array(raw_txs) = raw_txs_val else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Bundle must contain between 1 and 5 transactions", data: .None }
+    }
+    if raw_txs.is_empty() || raw_txs.len() > MAX_BUNDLE_TXS {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Bundle must contain between 1 and 5 transactions", data: .None }
+    }
+
+    let cfg_opt: Option<codec.JsonValue> = .Some(clone_json(merged_cfg))
+    let explicit_encoding = parse_opt_bundle_tx_encoding(cfg_opt)?
+    let skip_sig_verify = parse_opt_bool_present(cfg_opt, "skipSigVerify")?
+    let sig_verify_flag = parse_opt_bool(cfg_opt, "sigVerify", false)?
+    let replace_bh = parse_opt_bool(cfg_opt, "replaceRecentBlockhash", false)?
+    let want_inner = parse_opt_bool(cfg_opt, "innerInstructions", false)?
+
+    // Reject conflicting sigVerify / replaceRecentBlockhash combinations.
+    if replace_bh && (sig_verify_flag || skip_sig_verify == .Some(false)) {
+        fail SendError {
+            code: ERR_INVALID_PARAMS,
+            message: "sigVerify may not be used with replaceRecentBlockhash",
+            data: .None,
+        }
+    }
+    // Jito's node verifies signatures by default unless `skipSigVerify: true`.
+    let do_sig_verify = skip_sig_verify != .Some(true)
+
+    let wanted = parse_bundle_accounts_config(merged_cfg, raw_txs.len())?
+
+    // Decode and structurally parse every bundle transaction first.
+    let wire_txs: Vec<Vec<u8>> = Vec.with_capacity(raw_txs.len())
+    let tx_sigs: Vec<Option<str>> = Vec.with_capacity(raw_txs.len())
+    for i in 0..raw_txs.len() {
+        let .Some(raw_str) = raw_txs[i].as_str() else {
+            fail SendError {
+                code: ERR_INVALID_PARAMS,
+                message: "Bundle transaction[$i] must be a non-empty encoded string",
+                data: .None,
+            }
+        }
+        let trimmed = raw_str.trim()
+        if trimmed.is_empty() {
+            fail SendError {
+                code: ERR_INVALID_PARAMS,
+                message: "Bundle transaction[$i] must be a non-empty encoded string",
+                data: .None,
+            }
+        }
+        let wire = try {
+            decode_tx_wire(trimmed, explicit_encoding)?
+        } catch {
+            SendError { code, message, data } => fail SendError {
+                code,
+                message: "Bundle transaction[$i]: $message",
+                data,
+            },
+        }
+        let _ = parse_tx_wire(wire.view_of())?
+        let sig_opt: Option<str> = match try extract_first_tx_signature(wire.view_of()) {
+            .Ok(sig) => .Some(codec.sig_to_base58(sig)),
+            .Err(_) => .None,
+        }
+        tx_sigs.push(move sig_opt)
+        wire_txs.push(move wire)
+    }
+
+    // Verify all required Ed25519 signatures unless explicitly skipped.
+    if do_sig_verify {
+        for i in 0..wire_txs.len() {
+            let _ = verify_tx_signatures(wire_txs[i].view_of())?
+        }
+    }
+
+    let .Some(sim_url) = simulator_base_url(cfg) else {
+        fail SendError { code: ERR_SERVER_ERROR, message: "Blood SVM simulation engine unavailable", data: .None }
+    }
+
+    let sim_path = simulation_path("/market/rpc/simulate-bundle", want_inner, wanted.keys.view_of())
+    let payload = encode_simulate_bundle_payload(wire_txs.view_of())
+
+    // The engine pulls what it lacks by itself before it answers, and its word stands.
+    // Nothing is ever written into the engine for a simulation.
+    let .Some(sim) = post_node_json(sim_url, cfg.send_key, sim_path, "application/octet-stream", payload.view_of(), true) else {
+        fail SendError { code: ERR_SERVER_ERROR, message: "Blood SVM simulation engine unavailable", data: .None }
+    }
+
+    if !simulation_ran(sim) {
+        fail SendError { code: ERR_SERVER_ERROR, message: simulation_refusal_message(sim), data: .None }
+    }
+    if !bundle_ran(sim, wire_txs.len()) {
+        fail SendError { code: ERR_SERVER_ERROR, message: "The engine has not run the whole bundle", data: .None }
+    }
+
+    let .Some(.Array(raw_results)) = json_obj_get(sim, "results") else {
+        fail SendError { code: ERR_SERVER_ERROR, message: "The engine has not run the whole bundle", data: .None }
+    }
+
+    let fallback_slot = match local {
+        .Some(lv) => if lv.tip_slot > exact.tip_slot { lv.tip_slot } else { exact.tip_slot },
+        .None => exact.tip_slot,
+    }
+    let slot = json_u64_field(sim, "slot") ?? fallback_slot
+    let failed_index = failed_in_bundle(sim, wire_txs.len())
+    let effective_len = match failed_index {
+        .Some(fi) => fi + 1,
+        .None => raw_results.len(),
+    }
+
+    let replacement_bh: Option<codec.JsonValue> = if replace_bh {
+        if local is .Some(lv) {
+            if lv.latest_blockhash is .Some((bh, last_valid_height)) {
+                .Some(codec.JsonValue.Object([
+                    ("blockhash", codec.JsonValue.Str(codec.key_to_base58(bh))),
+                    ("lastValidBlockHeight", codec.JsonValue.Uint(last_valid_height)),
+                ]))
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let sim_before = json_obj_get(sim, "before") ?? codec.JsonValue.Null
+    let results_out: Vec<codec.JsonValue> = Vec.with_capacity(effective_len)
+    let computed_cu: u64 = 0
+    let accounts_left_out = false
+
+    for i in 0..effective_len {
+        let item = raw_results[i]
+        let err_val = json_obj_get(item, "err") ?? codec.JsonValue.Null
+        let has_failed = !err_val.is_null()
+        let logs = match json_obj_get(item, "logs") {
+            .Some(v) => if json_is_array(v) { v } else { codec.JsonValue.Array([]) },
+            .None => codec.JsonValue.Array([]),
+        }
+        let cu = json_u64_any(item, ["unitsConsumed", "units_consumed"]) ?? 0u64
+        computed_cu = computed_cu.saturating_add(cu)
+        let loaded = json_u64_any(item, ["loadedAccountsDataSize", "loaded_accounts_data_size"]) ?? 0u64
+        let return_data = json_obj_get(item, "returnData") ?? (json_obj_get(item, "return_data") ?? codec.JsonValue.Null)
+        let inner = if want_inner {
+            match json_obj_get_any(item, "innerInstructions", "inner_instructions") {
+                .Some(v) => if json_is_array(v) { v } else { codec.JsonValue.Array([]) },
+                .None => codec.JsonValue.Array([]),
+            }
+        } else {
+            codec.JsonValue.Null
+        }
+
+        // Pre-execution accounts: tx 0 sees top-level `before`; tx i>0 sees what tx i-1 left in `after`.
+        let pre_val = codec.JsonValue.Null
+        if i < wanted.before.len() {
+            if wanted.before[i] is .Some(asked) {
+                let before_src = if i == 0 {
+                    clone_json(sim_before)
+                } else {
+                    json_obj_get(raw_results[i - 1], "after") ?? codec.JsonValue.Null
+                }
+                let picked = pick_bundle_accounts(wanted.keys.view_of(), before_src, asked)
+                match try resolve_simulated_accounts(picked, asked, slot, store, exact, local, true) {
+                    .Ok(accts) => pre_val = move accts,
+                    .Err(_) => accounts_left_out = true,
+                }
+            }
+        }
+
+        // Post-execution accounts: nothing comes after a transaction that fails.
+        let post_val = codec.JsonValue.Null
+        if !has_failed && i < wanted.after.len() {
+            if wanted.after[i] is .Some(asked) {
+                let after_src = json_obj_get(item, "after") ?? codec.JsonValue.Null
+                let picked = pick_bundle_accounts(wanted.keys.view_of(), after_src, asked)
+                match try resolve_simulated_accounts(picked, asked, slot, store, exact, local, true) {
+                    .Ok(accts) => post_val = move accts,
+                    .Err(_) => accounts_left_out = true,
+                }
+            }
+        }
+
+        let tx_fields: Vec<(str, codec.JsonValue)> = [
+            ("err", clone_json(err_val)),
+            ("logs", move logs),
+            ("unitsConsumed", codec.JsonValue.Uint(cu)),
+            ("loadedAccountsDataSize", codec.JsonValue.Uint(loaded)),
+            ("returnData", move return_data),
+            ("innerInstructions", move inner),
+            ("preExecutionAccounts", move pre_val),
+            ("postExecutionAccounts", move post_val),
+        ]
+        if replacement_bh is .Some(rb) {
+            tx_fields.push(("replacementBlockhash", clone_json(rb)))
+        }
+
+        results_out.push(codec.JsonValue.Object(move tx_fields))
+    }
+
+    let total_cu = json_u64_any(sim, ["totalUnitsConsumed", "total_units_consumed"]) ?? computed_cu
+
+    let summary = match failed_index {
+        .None => codec.JsonValue.Str("succeeded"),
+        .Some(fi) => {
+            let tx_err = json_obj_get(raw_results[fi], "err") ?? codec.JsonValue.Str("failed")
+            let tx_sig_camel = match tx_sigs[fi] {
+                .Some(s) => codec.JsonValue.Str(s.clone()),
+                .None => codec.JsonValue.Null,
+            }
+            let tx_sig_snake = match tx_sigs[fi] {
+                .Some(s) => codec.JsonValue.Str(s.clone()),
+                .None => codec.JsonValue.Null,
+            }
+            codec.JsonValue.Object([
+                ("failed", codec.JsonValue.Object([
+                    ("error", codec.JsonValue.Object([
+                        ("TransactionFailure", codec.JsonValue.Array([
+                            codec.JsonValue.Uint(fi),
+                            move tx_err,
+                        ])),
+                    ])),
+                    ("txSignature", move tx_sig_camel),
+                    ("tx_signature", move tx_sig_snake),
+                ])),
+            ])
+        },
+    }
+
+    let result = codec.JsonValue.Object([
+        ("context", codec.JsonValue.Object([
+            ("apiVersion", codec.JsonValue.Str("blood-svm")),
+            ("slot", codec.JsonValue.Uint(slot)),
+        ])),
+        ("value", codec.JsonValue.Object([
+            ("summary", move summary),
+            ("transactionResults", codec.JsonValue.Array(move results_out)),
+            ("totalUnitsConsumed", codec.JsonValue.Uint(total_cu)),
+        ])),
+    ])
+
+    let blood_note: Option<codec.JsonValue> = if accounts_left_out {
+        .Some(codec.JsonValue.Object([("accountsLeftOut", codec.JsonValue.Bool(true))]))
+    } else {
+        .None
+    }
+
+    RpcMethodOutput { result: move result, blood: move blood_note, source: "blood-svm" }
+}
+
+// ---------------------------------------------------------------------------
+// `sendTransaction`
+// ---------------------------------------------------------------------------
+
+pub fn send_transaction(
+    params: codec.JsonValue,
+    cfg: SendConfig,
+    mut relay: JitoRelay,
+    mut tracker: BundleTracker,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+    local: Option<LocalChainView>,
+    now_ms: u64,
+) -> RpcMethodOutput needs { std.sys.Fs, std.sys.Net } fails { SendError } {
+    let .Some(encoded_val) = json_arr_get(params, 0) else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Transaction must be a non-empty encoded string", data: .None }
+    }
+    let .Some(encoded_raw) = encoded_val.as_str() else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Transaction must be a non-empty encoded string", data: .None }
+    }
+    let encoded = encoded_raw.trim()
+    if encoded.is_empty() {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Transaction must be a non-empty encoded string", data: .None }
+    }
+
+    let cfg_opt: Option<codec.JsonValue> = match json_arr_get(params, 1) {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else if json_is_object(v) {
+                .Some(move v)
+            } else {
+                fail SendError { code: ERR_INVALID_PARAMS, message: "Optional config parameter must be an object", data: .None }
+            }
+        },
+    }
+
+    let encoding = parse_opt_tx_encoding(cfg_opt)? ?? "base64"
+    let skip_preflight = parse_opt_bool(cfg_opt, "skipPreflight", false)?
+    let use_jito = parse_opt_bool(cfg_opt, "jito", false)?
+    let bundle_only = parse_opt_bool(cfg_opt, "bundleOnly", false)?
+    let _max_retries = parse_opt_u64(cfg_opt, "maxRetries")?
+    let _min_ctx = parse_opt_u64(cfg_opt, "minContextSlot")?
+    let _preflight_commit = parse_opt_commitment(cfg_opt, "preflightCommitment")?
+
+    let preferred_region: Option<str> = match cfg_opt {
+        .Some(c) => {
+            let raw_r = json_str_field_any(c, "jitoRegion", "region")
+            match raw_r {
+                .Some(s) => normalize_jito_region_hint(s),
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+
+    let wire = decode_tx_wire(encoded, .Some(encoding.clone()))?
+    let first_sig = extract_first_tx_signature(wire.view_of())?
+    let sig_b58 = codec.sig_to_base58(first_sig)
+
+    // Preflight BEFORE any network send: a refused request must NEVER be sent!
+    if !skip_preflight {
+        let _ = preflight_check_with_chain(wire.view_of(), cfg, store, exact, local)?
+    }
+
+    // MEV-protected bundle-only path: route EXCLUSIVELY to Jito, NEVER to public `/send`!
+    if bundle_only {
+        let (jito_sig, res) = relay.send_jito_transaction(encoded, .Some(encoding), true, preferred_region, now_ms)?
+        if res.bundle_id is .Some(bid) {
+            tracker.track(bid, [sig_b58.clone()])
+        }
+        let sig_ok = try codec.sig_from_base58(jito_sig)
+        let returned = if sig_ok is .Ok(_) { jito_sig } else { sig_b58 }
+        return RpcMethodOutput { result: codec.JsonValue.Str(move returned), blood: .None, source: "blood-jito" }
+    }
+
+    let node_base = trim_trailing_slashes(cfg.node_url)
+    let auto_jito_tip = tx_contains_jito_tip(wire.view_of())
+
+    // Dual-rail (`jito: true` OR auto-detected Jito tip): send BOTH public + Jito.
+    // A request accepted by EITHER rail MUST return the signature (never report a sent tx as refused!).
+    if use_jito || auto_jito_tip {
+        let public_ok = if !node_base.is_empty() {
+            post_node_ok(node_base, cfg.send_key, "/send", "application/octet-stream", wire.view_of(), true)
+        } else {
+            false
+        }
+        let jito_res = try relay.send_jito_transaction(encoded, .Some(encoding), false, preferred_region, now_ms)
+        if public_ok {
+            return RpcMethodOutput { result: codec.JsonValue.Str(move sig_b58), blood: .None, source: "blood-quic" }
+        }
+        if jito_res is .Ok((jito_sig, _)) {
+            let sig_ok = try codec.sig_from_base58(jito_sig)
+        let returned = if sig_ok is .Ok(_) { jito_sig } else { sig_b58 }
+            return RpcMethodOutput { result: codec.JsonValue.Str(move returned), blood: .None, source: "blood-jito" }
+        }
+        fail SendError {
+            code: ERR_SEND_PREFLIGHT,
+            message: "Transaction rejected by both Blood QUIC courier and Jito relay",
+            data: .None,
+        }
+    }
+
+    // Standard single-hop public path: `POST {node_url}/send` with `x-send-key`.
+    if post_node_ok(node_base, cfg.send_key, "/send", "application/octet-stream", wire.view_of(), true) {
+        return RpcMethodOutput { result: codec.JsonValue.Str(move sig_b58), blood: .None, source: "blood-quic" }
+    }
+    fail SendError {
+        code: ERR_SEND_PREFLIGHT,
+        message: "Blood Node QUIC courier did not accept the transaction",
+        data: .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Jito JSON-RPC Method Handlers
+// ---------------------------------------------------------------------------
+
+pub fn handle_rpc_get_tip_accounts() -> RpcMethodOutput {
+    let arr: Vec<codec.JsonValue> = Vec.with_capacity(8)
+    for tip in JITO_TIP_ACCOUNTS {
+        arr.push(codec.JsonValue.Str(tip.clone()))
+    }
+    RpcMethodOutput { result: codec.JsonValue.Array(move arr), blood: .None, source: "blood-jito" }
+}
+
+pub fn handle_rpc_get_tip_floor(oracle: TipFloorOracle, fallback_slot: u64) -> RpcMethodOutput {
+    let snap = oracle.snapshot(fallback_slot)
+    RpcMethodOutput { result: snap.to_json(), blood: .None, source: "blood-jito" }
+}
+
+pub fn handle_rpc_send_bundle(
+    params: codec.JsonValue,
+    mut relay: JitoRelay,
+    mut tracker: BundleTracker,
+    now_ms: u64,
+) -> RpcMethodOutput needs { std.sys.Net } fails { SendError } {
+    let .Some(first) = json_arr_get(params, 0) else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "params[0] must be an array of 1 to 5 signed transactions", data: .None }
+    }
+    let .Array(raw_txs) = first else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "params[0] must be an array of 1 to 5 signed transactions", data: .None }
+    }
+    if raw_txs.is_empty() || raw_txs.len() > MAX_BUNDLE_TXS {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "params[0] must be an array of 1 to 5 signed transactions", data: .None }
+    }
+
+    let cfg_opt: Option<codec.JsonValue> = match json_arr_get(params, 1) {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else if json_is_object(v) {
+                .Some(move v)
+            } else {
+                fail SendError { code: ERR_INVALID_PARAMS, message: "Optional config parameter must be an object", data: .None }
+            }
+        },
+    }
+    let encoding = parse_opt_tx_encoding(cfg_opt)? ?? "base58"
+    let preferred_region: Option<str> = match cfg_opt {
+        .Some(c) => match json_str_field_any(c, "jitoRegion", "region") {
+            .Some(s) => normalize_jito_region_hint(s),
+            .None => .None,
+        },
+        .None => .None,
+    }
+
+    let encoded_txs: Vec<str> = Vec.with_capacity(raw_txs.len())
+    let signatures: Vec<str> = Vec.with_capacity(raw_txs.len())
+    for i in 0..raw_txs.len() {
+        let .Some(raw_str) = raw_txs[i].as_str() else {
+            fail SendError {
+                code: ERR_INVALID_PARAMS,
+                message: "Bundle transaction[$i] must be a non-empty encoded string",
+                data: .None,
+            }
+        }
+        let trimmed = raw_str.trim()
+        if trimmed.is_empty() {
+            fail SendError {
+                code: ERR_INVALID_PARAMS,
+                message: "Bundle transaction[$i] must be a non-empty encoded string",
+                data: .None,
+            }
+        }
+        let wire = decode_tx_wire(trimmed, .Some(encoding.clone()))?
+        let sig = extract_first_tx_signature(wire.view_of())?
+        encoded_txs.push(trimmed.clone())
+        signatures.push(codec.sig_to_base58(sig))
+    }
+
+    let (bundle_id, _) = relay.send_bundle(encoded_txs.view_of(), .Some(encoding), preferred_region, now_ms)?
+    if is_valid_jito_bundle_id(bundle_id) {
+        tracker.track(bundle_id, move signatures)
+    }
+    RpcMethodOutput { result: codec.JsonValue.Str(move bundle_id), blood: .None, source: "blood-jito" }
+}
+
+pub fn handle_rpc_send_jito_transaction(
+    params: codec.JsonValue,
+    mut relay: JitoRelay,
+    mut tracker: BundleTracker,
+    now_ms: u64,
+) -> RpcMethodOutput needs { std.sys.Net } fails { SendError } {
+    let .Some(encoded_val) = json_arr_get(params, 0) else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Transaction must be a non-empty encoded string", data: .None }
+    }
+    let .Some(encoded_raw) = encoded_val.as_str() else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Transaction must be a non-empty encoded string", data: .None }
+    }
+    let encoded = encoded_raw.trim()
+    if encoded.is_empty() {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Transaction must be a non-empty encoded string", data: .None }
+    }
+
+    let cfg_opt: Option<codec.JsonValue> = match json_arr_get(params, 1) {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else if json_is_object(v) {
+                .Some(move v)
+            } else {
+                fail SendError { code: ERR_INVALID_PARAMS, message: "Optional config parameter must be an object", data: .None }
+            }
+        },
+    }
+    let encoding = parse_opt_tx_encoding(cfg_opt)? ?? "base64"
+    let bundle_only = parse_opt_bool(cfg_opt, "bundleOnly", false)?
+    let preferred_region: Option<str> = match cfg_opt {
+        .Some(c) => match json_str_field_any(c, "jitoRegion", "region") {
+            .Some(s) => normalize_jito_region_hint(s),
+            .None => .None,
+        },
+        .None => .None,
+    }
+
+    let wire = decode_tx_wire(encoded, .Some(encoding.clone()))?
+    let first_sig = extract_first_tx_signature(wire.view_of())?
+    let sig_b58 = codec.sig_to_base58(first_sig)
+
+    let (jito_sig, res) = relay.send_jito_transaction(encoded, .Some(encoding), bundle_only, preferred_region, now_ms)?
+    if res.bundle_id is .Some(bid) {
+        tracker.track(bid, [sig_b58.clone()])
+    }
+    let sig_ok = try codec.sig_from_base58(jito_sig)
+    let returned = if sig_ok is .Ok(_) { jito_sig } else { sig_b58 }
+    RpcMethodOutput { result: codec.JsonValue.Str(move returned), blood: .None, source: "blood-jito" }
+}
+
+priv fn parse_rpc_bundle_id_list(params: codec.JsonValue) -> Vec<str> fails { SendError } {
+    let .Some(first) = json_arr_get(params, 0) else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "params[0] must be an array of 1 to 5 Jito bundle IDs", data: .None }
+    }
+    let .Array(items) = first else {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "params[0] must be an array of 1 to 5 Jito bundle IDs", data: .None }
+    }
+    if items.is_empty() || items.len() > MAX_BUNDLE_STATUS_IDS {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "params[0] must be an array of 1 to 5 Jito bundle IDs", data: .None }
+    }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for item in items {
+        let .Some(s) = item.as_str() else {
+            fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid Jito bundle ID", data: .None }
+        }
+        if !is_valid_jito_bundle_id(s) {
+            fail SendError { code: ERR_INVALID_PARAMS, message: "Invalid Jito bundle ID", data: .None }
+        }
+        out.push(move s)
+    }
+    out
+}
+
+pub fn handle_rpc_get_bundle_statuses(
+    params: codec.JsonValue,
+    mut relay: JitoRelay,
+    tracker: BundleTracker,
+    local: Option<LocalChainView>,
+    now_ms: u64,
+) -> RpcMethodOutput needs { std.sys.Net } fails { SendError } {
+    let bundle_ids = parse_rpc_bundle_id_list(params)?
+    let res = relay.get_bundle_statuses(bundle_ids.view_of(), now_ms)?
+
+    let context_slot = match json_obj_get(res.result, "context") {
+        .Some(ctx) => json_u64_field(ctx, "slot") ?? 0u64,
+        .None => 0u64,
+    }
+    let merged_values: Vec<codec.JsonValue> = []
+    let found_ids: Vec<str> = []
+
+    if json_obj_get(res.result, "value") is .Some(v) {
+        if v is .Array(items) {
+            for item in items {
+                if item.is_null() { continue }
+                if json_str_field(item, "bundle_id") is .Some(bid) {
+                    found_ids.push(to_ascii_lower(bid))
+                }
+                merged_values.push(clone_json(item))
+            }
+        }
+    }
+
+    // Cross-verify any missing tracked bundles against local landed history.
+    let synthesized = false
+    if local is .Some(lv) {
+        for bid in bundle_ids {
+            let norm = to_ascii_lower(bid)
+            let already = false
+            for f in found_ids {
+                if f == norm { already = true; break }
+            }
+            if already { continue }
+            let .Some(sigs) = tracker.get(bid) else { continue }
+            let all_landed = true
+            let max_slot: u64 = 0
+            let first_err: Option<codec.JsonValue> = .None
+            for s in sigs {
+                let .Ok(sig_parsed) = try codec.sig_from_base58(s) else { all_landed = false; break }
+                let .Some(st) = lv.lookup_landed_tx(sig_parsed) else { all_landed = false; break }
+                if !st.exec_verified { all_landed = false; break }
+                if st.slot > max_slot { max_slot = st.slot }
+                if first_err is .None {
+                    if st.err_json is .Some(ej) {
+                        let parsed_e = match try codec.json_parse(std.bytes.of_str(ej)) {
+                            .Ok(ev) => ev,
+                            .Err(_) => codec.JsonValue.Str(move ej),
+                        }
+                        first_err = .Some(move parsed_e)
+                    }
+                }
+            }
+            if all_landed {
+                if max_slot > context_slot { context_slot = max_slot }
+                let err_field = match first_err {
+                    .None => codec.JsonValue.Object([("Ok", codec.JsonValue.Null)]),
+                    .Some(e) => codec.JsonValue.Object([("Err", move e)]),
+                }
+                let sig_vals: Vec<codec.JsonValue> = Vec.with_capacity(sigs.len())
+                for s in sigs { sig_vals.push(codec.JsonValue.Str(s.clone())) }
+                merged_values.push(codec.JsonValue.Object([
+                    ("bundle_id", codec.JsonValue.Str(bid.clone())),
+                    ("transactions", codec.JsonValue.Array(move sig_vals)),
+                    ("slot", codec.JsonValue.Uint(max_slot)),
+                    ("confirmation_status", codec.JsonValue.Str("confirmed")),
+                    ("err", move err_field),
+                ]))
+                found_ids.push(move norm)
+                synthesized = true
+            }
+        }
+    }
+
+    let source = if synthesized && found_ids.len() == merged_values.len() { "blood-state" } else { "blood-jito" }
+    let result = codec.JsonValue.Object([
+        ("context", codec.JsonValue.Object([("slot", codec.JsonValue.Uint(context_slot))])),
+        ("value", codec.JsonValue.Array(move merged_values)),
+    ])
+    RpcMethodOutput { result: move result, blood: .None, source }
+}
+
+pub fn handle_rpc_get_inflight_bundle_statuses(
+    params: codec.JsonValue,
+    mut relay: JitoRelay,
+    now_ms: u64,
+) -> RpcMethodOutput needs { std.sys.Net } fails { SendError } {
+    let bundle_ids = parse_rpc_bundle_id_list(params)?
+    let res = relay.get_inflight_bundle_statuses(bundle_ids.view_of(), now_ms)?
+    RpcMethodOutput { result: move res.result, blood: .None, source: "blood-jito" }
+}

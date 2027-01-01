@@ -1,0 +1,125 @@
+/// Ordered Votor finality notifications (`publish_final`)
+/// and live-root calculation for `SubscriptionHub`.
+///
+/// Kept in a dedicated file (`pkg/streams/the_finality.blood`) so the Lead can wire
+/// `FinalityRootTracker` + `SubscriptionHub.publish_final_with_tracker` without merge conflicts.
+namespace streams
+
+/// Bounded recent-block ring capacity matching `state/src/events.rs::recent_blocks`.
+pub const FINALITY_RECENT_BLOCKS_CAP: u64 = 32
+
+/// Maximum slot reorg distance behind the newest tracked live slot that `record_block` treats as
+/// a genuine fork replacement rather than a stale/out-of-order backfill slot.
+pub const FINALITY_FORK_TRIM_WINDOW: u64 = 8
+
+/// Tracks the newest live block slots in strictly ascending order so that when Votor finalizes
+/// a later slot, every unnotified earlier finalized block is emitted to `rootSubscribe` in order,
+/// and none twice (`e285a77`: `state/src/events.rs::SubscriptionHub::publish_final`).
+pub struct FinalityRootTracker {
+    priv recent_blocks: std.VecDeque<u64>
+    priv last_finalized_slot: u64
+}
+
+/// Creates an empty `FinalityRootTracker`.
+pub fn FinalityRootTracker.new() -> FinalityRootTracker {
+    FinalityRootTracker {
+        recent_blocks: std.VecDeque.with_capacity(FINALITY_RECENT_BLOCKS_CAP),
+        last_finalized_slot: 0u64,
+    }
+}
+
+/// Returns how many recent block slots are currently buffered awaiting finality.
+pub fn FinalityRootTracker.len(t: FinalityRootTracker) -> u64 {
+    t.recent_blocks.len()
+}
+
+/// Records a block slot, ignoring historical backfill (`is_backfill == true`).
+pub fn FinalityRootTracker.record_live_block(
+    mut t: FinalityRootTracker,
+    slot: u64,
+    is_backfill: bool,
+) {
+    if is_backfill {
+        return
+    }
+    t.record_block(slot)
+}
+
+/// Records a newly completed live block slot, guarding against stale/out-of-order slots while
+/// allowing genuine chain fork replacements near the tip (`<= FINALITY_FORK_TRIM_WINDOW` behind
+/// newest and strictly above both `oldest` and `last_finalized_slot`), and capping buffered length
+/// at `FINALITY_RECENT_BLOCKS_CAP` (32).
+pub fn FinalityRootTracker.record_block(mut t: FinalityRootTracker, slot: u64) {
+    if slot == 0u64 || slot <= t.last_finalized_slot {
+        return
+    }
+    if t.recent_blocks.back() is .Some(newest) {
+        if slot == newest {
+            return
+        }
+        if slot < newest {
+            if t.recent_blocks.front() is .Some(oldest) {
+                if slot < oldest {
+                    return
+                }
+            }
+            if newest.saturating_sub(slot) > FINALITY_FORK_TRIM_WINDOW {
+                return
+            }
+            while !t.recent_blocks.is_empty() {
+                let .Some(tail) = t.recent_blocks.back() else { break }
+                if tail >= slot {
+                    let _ = t.recent_blocks.pop_back()
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    while t.recent_blocks.len() >= FINALITY_RECENT_BLOCKS_CAP {
+        let _ = t.recent_blocks.pop_front()
+    }
+    t.recent_blocks.push_back(slot)
+}
+
+/// Returns the current monotonic finalized/rooted slot known to `hub`.
+pub fn SubscriptionHub.last_root(hub: SubscriptionHub) -> u64 {
+    hub.last_root_slot
+}
+
+/// Computes the `slotNotification` `"root"` field for `slot`, honoring both Votor finality
+/// (`hub.last_root_slot`) and the 32-slot fallback floor without ever exceeding `slot`
+/// (`e285a77`: `slot.saturating_sub(32).max(inner.last_root_slot.min(slot))`).
+pub fn SubscriptionHub.slot_notification_root(hub: SubscriptionHub, slot: u64) -> u64 {
+    let lag_root = slot.saturating_sub(FINALIZED_DEPTH_SLOTS)
+    let proven_root = std.num.min(hub.last_root_slot, slot)
+    std.num.max(lag_root, proven_root)
+}
+
+/// Tells `rootSubscribe` (and flushes deferred `Commitment.Finalized` block, logs, and signature
+/// subscriptions on `hub`) every recorded block `<= slot` in strictly ascending order, followed by
+/// `slot` itself, never emitting any slot twice.
+pub fn SubscriptionHub.publish_final_with_tracker(
+    mut hub: SubscriptionHub,
+    mut tracker: FinalityRootTracker,
+    slot: u64,
+) {
+    if slot == 0u64 || slot <= tracker.last_finalized_slot {
+        return
+    }
+    tracker.last_finalized_slot = slot
+    let ready: Vec<u64> = []
+    loop {
+        let .Some(front) = tracker.recent_blocks.front() else { break }
+        if front <= slot {
+            let _ = tracker.recent_blocks.pop_front()
+            ready.push(front)
+        } else {
+            break
+        }
+    }
+    for i in 0u64..ready.len() {
+        hub.publish_root(ready[i])
+    }
+    hub.publish_root(slot)
+}

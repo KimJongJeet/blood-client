@@ -1,0 +1,638 @@
+/// Validator vote accounts, leader schedule, and cluster node RPC methods:
+/// `getVoteAccounts`, `getSlotLeader`, `getSlotLeaders`, `getLeaderSchedule`, `getClusterNodes`.
+namespace rpc_chain
+
+priv const DEFAULT_DELINQUENT_SLOTS: u64 = 128
+priv const CREDITS_TOLD: u64 = 5
+priv const MAX_VOTE_ENTRIES: u64 = 1_024
+priv const MAX_CREDITS_ENTRIES: u64 = 4_096
+priv const PRIOR_VOTERS_BYTES: u64 = 32 * 48 + 8 + 1
+
+// ============================================================================
+// VoteState Bincode Decoder (Versions 1, 3, and 4 — `state/src/rpc/native.rs`)
+// ============================================================================
+
+pub struct ParsedVoteState {
+    pub node: codec.Key
+    pub commission_bps: u16
+    pub last_vote: u64
+    pub root: Option<u64>
+    pub credits: Vec<(u64, u64, u64)>
+}
+
+pub fn ParsedVoteState.percent(v: ParsedVoteState) -> u64 {
+    let pct = (v.commission_bps.to_u64() + 99) / 100
+    if pct > 255 { 255 } else { pct }
+}
+
+priv fn vote_read_key(mut r: std.bytes.Reader) -> Option<codec.Key> {
+    let .Some(bs) = r.take(32) else { return .None }
+    let res = try codec.Key.from_slice(bs, 0)
+    match res {
+        .Ok(k) => .Some(k),
+        .Err(_) => .None,
+    }
+}
+
+/// Parses Solana VoteState bincode bytes (V1 tag=1, V3 tag=2, V4 tag=3).
+/// Returns `.None` for V0 (tag=0), unknown future tags (>= 4), or truncated data.
+pub fn parse_vote_state(data: [u8]) -> Option<ParsedVoteState> {
+    let r = std.bytes.Reader.new(data)
+    let .Some(ver) = r.u32_le() else { return .None }
+    if ver == 0 || ver > 3 {
+        return .None
+    }
+    let .Some(node) = vote_read_key(mut r) else { return .None }
+    let .Some(_withdrawer) = vote_read_key(mut r) else { return .None }
+
+    let commission_bps: u16 = 0u16
+    if ver == 3 {
+        // V4: collectors (64) + commissions (4) + pending_rewards (8) + Option<[u8; 48]>
+        let .Some(_) = r.take(64) else { return .None }
+        let .Some(infl_bps) = r.u16_le() else { return .None }
+        let .Some(_rev_bps) = r.u16_le() else { return .None }
+        commission_bps = infl_bps
+        let .Some(_pending) = r.u64_le() else { return .None }
+        let .Some(has_bls) = r.u8() else { return .None }
+        if has_bls == 1 {
+            let .Some(_) = r.take(48) else { return .None }
+        } else if has_bls != 0 {
+            return .None
+        }
+    } else {
+        // V1 & V3: commission u8
+        let .Some(comm_u8) = r.u8() else { return .None }
+        commission_bps = comm_u8.to_u16() * 100u16
+    }
+
+    // Votes list
+    let .Some(vote_count) = r.u64_le() else { return .None }
+    let entry_sz: u64 = if ver == 1 { 12 } else { 13 }
+    if vote_count > MAX_VOTE_ENTRIES || vote_count * entry_sz > r.remaining() {
+        return .None
+    }
+    let last_vote: u64 = 0
+    for _ in 0u64..vote_count {
+        if ver >= 2 {
+            let .Some(_latency) = r.u8() else { return .None }
+        }
+        let .Some(vslot) = r.u64_le() else { return .None }
+        let .Some(_conf) = r.u32_le() else { return .None }
+        last_vote = vslot
+    }
+
+    // Optional root slot
+    let .Some(has_root) = r.u8() else { return .None }
+    let root: Option<u64> = if has_root == 0 {
+        .None
+    } else if has_root == 1 {
+        let .Some(rs) = r.u64_le() else { return .None }
+        .Some(rs)
+    } else {
+        return .None
+    }
+
+    // Authorized voters map: `u64 len` + `(epoch: u64, key: 32)` entries
+    let .Some(voters_len) = r.u64_le() else { return .None }
+    if voters_len > MAX_VOTE_ENTRIES || voters_len * 40 > r.remaining() {
+        return .None
+    }
+    let .Some(_) = r.take(voters_len * 40) else { return .None }
+
+    // Prior voters ring buffer (present in V1 & V3 only, removed in V4); ends with `is_empty: bool`.
+    if ver < 3 {
+        let .Some(prior_bs) = r.take(PRIOR_VOTERS_BYTES) else { return .None }
+        if prior_bs[32 * 48 + 8] > 1u8 {
+            return .None
+        }
+    }
+
+    // Epoch credits: `u64 len` + `(epoch: u64, credits: u64, prev_credits: u64)` entries
+    let .Some(credits_len) = r.u64_le() else { return .None }
+    if credits_len > MAX_CREDITS_ENTRIES || credits_len * 24 > r.remaining() {
+        return .None
+    }
+    let credits: Vec<(u64, u64, u64)> = Vec.with_capacity(credits_len)
+    for _ in 0u64..credits_len {
+        let .Some(ep) = r.u64_le() else { return .None }
+        let .Some(end_c) = r.u64_le() else { return .None }
+        let .Some(beg_c) = r.u64_le() else { return .None }
+        credits.push((ep, end_c, beg_c))
+    }
+
+    // Last timestamp `(slot: u64, timestamp: i64)` (16 bytes)
+    let .Some(_) = r.take(16) else { return .None }
+
+    .Some(ParsedVoteState {
+        node,
+        commission_bps,
+        last_vote,
+        root,
+        credits: move credits,
+    })
+}
+
+// ============================================================================
+// Epoch Stakes & Schedule Cache Lookup Helpers
+// ============================================================================
+
+pub fn epoch_stakes_for(bank_state: bank.BankManifest, epoch: u64) -> Option<Vec<bank.EpochVoteStake>> {
+    for i in 0u64..bank_state.epoch_stakes.len() {
+        if bank_state.epoch_stakes[i].0 == epoch {
+            let src = bank_state.epoch_stakes[i].1
+            let out: Vec<bank.EpochVoteStake> = Vec.with_capacity(src.len())
+            for j in 0u64..src.len() {
+                out.push(src[j])
+            }
+            return .Some(move out)
+        }
+    }
+    .None
+}
+
+pub fn total_stake_for_epoch(bank_state: bank.BankManifest, epoch: u64) -> u64 {
+    if epoch_stakes_for(bank_state, epoch) is .Some(stakes) {
+        let sum: u64 = 0
+        for st in stakes { sum = sum.saturating_add(st.stake) }
+        return sum
+    }
+    0u64
+}
+
+pub fn resolve_schedule_for_epoch(
+    epoch: u64,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+) -> leaders.LeaderScheduleCache {
+    if !sched.leaders.is_empty() && sched.epoch == epoch {
+        let copy: Vec<codec.Key> = Vec.with_capacity(sched.leaders.len())
+        for k in sched.leaders { copy.push(k) }
+        return leaders.LeaderScheduleCache.from_turns(sched.epoch, sched.first_slot, move copy)
+    }
+    if epoch_stakes_for(bank_state, epoch) is .Some(stakes) {
+        if !stakes.is_empty() {
+            let es = effective_epoch_schedule(bank_state)
+            let first_slot = bank.first_slot_in_epoch(es, epoch)
+            let spe = bank.slots_in_epoch(es, epoch)
+            return leaders.LeaderScheduleCache.from_epoch(epoch, first_slot, spe, stakes.view_of())
+        }
+    }
+    leaders.LeaderScheduleCache.empty()
+}
+
+// ============================================================================
+// `getVoteAccounts` (`state/src/rpc/votes.rs`)
+// ============================================================================
+
+priv struct VoteAccountsSetup {
+    slot: u64
+    vote_filter: Option<codec.Key>
+    delinquent_slots: u64
+    stakes: Vec<bank.EpochVoteStake>
+    electing_map: Map<codec.Key, bool>
+}
+
+priv fn prepare_vote_accounts_query(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> VoteAccountsSetup fails { ChainRpcError } {
+    let _ = commitment_param(params, 0)?
+    let cfg = json_at_cloned(params, 0)
+
+    let vote_filter: Option<codec.Key> = match cfg {
+        .Some(c) => match json_get_cloned(c, "votePubkey") {
+            .None => .None,
+            .Some(.Null) => .None,
+            .Some(v) => .Some(pubkey_param(.Some(v), "votePubkey must be an address in base58")?),
+        },
+        .None => .None,
+    }
+
+    let delinquent_slots: u64 = match cfg {
+        .Some(c) => match json_get_cloned(c, "delinquentSlotDistance") {
+            .None => DEFAULT_DELINQUENT_SLOTS,
+            .Some(.Null) => DEFAULT_DELINQUENT_SLOTS,
+            .Some(v) => {
+                let .Some(n) = v.as_u64() else {
+                    fail ChainRpcError.params("delinquentSlotDistance must be a non-negative integer")
+                }
+                n
+            },
+        },
+        .None => DEFAULT_DELINQUENT_SLOTS,
+    }
+
+    let keep_unstaked = parse_bool_option(cfg, "keepUnstakedDelinquents", false)?
+    if keep_unstaked {
+        fail ChainRpcError.params("keepUnstakedDelinquents is not available on this node: it knows the validators with stake")
+    }
+
+    let slot = exact.exact_slot
+    let tip = std.num.max(resolve_tip_slot(hist, exact, bank_state), slot)
+    if slot == 0 || tip.saturating_sub(slot) > tap.MAX_EXACT_LAG_SLOTS {
+        fail ChainRpcError {
+            code: ERR_MIN_CONTEXT_SLOT,
+            message: "the vote accounts are not known at a recent slot",
+            data: .Some(.Object([
+                ("exactSlot", .Uint(slot)),
+                ("tip", .Uint(tip)),
+            ])),
+        }
+    }
+
+    let es = effective_epoch_schedule(bank_state)
+    let epoch = bank.epoch_of_slot(es, slot)
+    let stakes_opt = epoch_stakes_for(bank_state, epoch + 1)
+    let electing_opt = epoch_stakes_for(bank_state, epoch)
+    let (.Some(stakes), .Some(electing_list)) = (stakes_opt, electing_opt) else {
+        fail ChainRpcError {
+            code: ERR_MIN_CONTEXT_SLOT,
+            message: "the stakes of this epoch are not known yet",
+            data: .Some(.Object([
+                ("exactSlot", .Uint(slot)),
+                ("tip", .Uint(tip)),
+            ])),
+        }
+    }
+
+    let electing_map: Map<codec.Key, bool> = Map.with_capacity(electing_list.len())
+    for e in electing_list {
+        electing_map.insert(e.vote_pubkey, true)
+    }
+
+    VoteAccountsSetup {
+        slot,
+        vote_filter,
+        delinquent_slots,
+        stakes: move stakes,
+        electing_map: move electing_map,
+    }
+}
+
+priv fn absorb_vote_account_row(
+    entry: bank.EpochVoteStake,
+    acc_opt: Option<codec.StoredAccount>,
+    slot: u64,
+    delinquent_slots: u64,
+    electing_map: Map<codec.Key, bool>,
+    mut current_arr: Vec<codec.JsonValue>,
+    mut delinquent_arr: Vec<codec.JsonValue>,
+    mut unknown_arr: Vec<codec.JsonValue>,
+) {
+    // A closed vote account does not count any more.
+    let .Some(acc) = acc_opt else {
+        return
+    }
+    if acc.lamports == 0 {
+        return
+    }
+
+    let .Some(vs) = parse_vote_state(acc.data.view_of()) else {
+        unknown_arr.push(.Str(codec.key_to_base58(entry.vote_pubkey)))
+        return
+    }
+
+    let credits_start = vs.credits.len().saturating_sub(CREDITS_TOLD)
+    let credits_json: Vec<codec.JsonValue> = []
+    for ci in credits_start..vs.credits.len() {
+        let c = vs.credits[ci]
+        credits_json.push(.Array([.Uint(c.0), .Uint(c.1), .Uint(c.2)]))
+    }
+
+    let obj: codec.JsonValue = .Object([
+        ("votePubkey", .Str(codec.key_to_base58(entry.vote_pubkey))),
+        ("nodePubkey", .Str(codec.key_to_base58(vs.node))),
+        ("activatedStake", .Uint(entry.stake)),
+        ("epochVoteAccount", .Bool(electing_map.contains(entry.vote_pubkey))),
+        ("commission", .Uint(vs.percent())),
+        ("inflationRewardsCommissionBps", .Uint(vs.commission_bps.to_u64())),
+        ("lastVote", .Uint(vs.last_vote)),
+        ("epochCredits", .Array(move credits_json)),
+        ("rootSlot", .Uint(vs.root ?? 0u64)),
+    ])
+
+    let voted = vs.last_vote > slot.saturating_sub(delinquent_slots)
+    if voted {
+        current_arr.push(move obj)
+    } else {
+        delinquent_arr.push(move obj)
+    }
+}
+
+pub fn rpc_get_vote_accounts(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let setup = prepare_vote_accounts_query(params, hist, exact, bank_state)?
+
+    let current_arr: Vec<codec.JsonValue> = []
+    let delinquent_arr: Vec<codec.JsonValue> = []
+    let unknown_arr: Vec<codec.JsonValue> = []
+
+    for i in 0u64..setup.stakes.len() {
+        let entry = setup.stakes[i]
+        if entry.stake == 0 {
+            continue
+        }
+        if setup.vote_filter is .Some(want) && want != entry.vote_pubkey {
+            continue
+        }
+
+        let is_exact_at_slot = if exact.is_in_doubt(entry.vote_pubkey) {
+            false
+        } else {
+            match (try exact.account_read_slot([entry.vote_pubkey], .None, .None)) {
+                .Ok(s) => s >= setup.slot,
+                .Err(_) => false,
+            }
+        }
+        if !is_exact_at_slot {
+            unknown_arr.push(.Str(codec.key_to_base58(entry.vote_pubkey)))
+            continue
+        }
+
+        let acc_opt = try { store.get(entry.vote_pubkey)? } catch {
+            _ => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "account store error"),
+        }
+        absorb_vote_account_row(
+            entry,
+            acc_opt,
+            setup.slot,
+            setup.delinquent_slots,
+            setup.electing_map,
+            mut current_arr,
+            mut delinquent_arr,
+            mut unknown_arr,
+        )
+    }
+
+    let out_fields: Vec<(str, codec.JsonValue)> = [
+        ("current", .Array(move current_arr)),
+        ("delinquent", .Array(move delinquent_arr)),
+    ]
+    if !unknown_arr.is_empty() {
+        out_fields.push(("unknownVoteAccounts", .Array(move unknown_arr)))
+    }
+    .Object(move out_fields)
+}
+
+pub fn rpc_get_vote_accounts_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let setup = prepare_vote_accounts_query(params, hist, exact, bank_state)?
+
+    let current_arr: Vec<codec.JsonValue> = []
+    let delinquent_arr: Vec<codec.JsonValue> = []
+    let unknown_arr: Vec<codec.JsonValue> = []
+
+    for i in 0u64..setup.stakes.len() {
+        let entry = setup.stakes[i]
+        if entry.stake == 0 {
+            continue
+        }
+        if setup.vote_filter is .Some(want) && want != entry.vote_pubkey {
+            continue
+        }
+
+        let is_exact_at_slot = if exact.is_in_doubt(entry.vote_pubkey) {
+            false
+        } else {
+            match (try exact.account_read_slot([entry.vote_pubkey], .None, .None)) {
+                .Ok(s) => s >= setup.slot,
+                .Err(_) => false,
+            }
+        }
+        if !is_exact_at_slot {
+            unknown_arr.push(.Str(codec.key_to_base58(entry.vote_pubkey)))
+            continue
+        }
+
+        let acc_opt = try { acct_view.get(entry.vote_pubkey)? } catch {
+            _ => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "account store error"),
+        }
+        absorb_vote_account_row(
+            entry,
+            acc_opt,
+            setup.slot,
+            setup.delinquent_slots,
+            setup.electing_map,
+            mut current_arr,
+            mut delinquent_arr,
+            mut unknown_arr,
+        )
+    }
+
+    let out_fields: Vec<(str, codec.JsonValue)> = [
+        ("current", .Array(move current_arr)),
+        ("delinquent", .Array(move delinquent_arr)),
+    ]
+    if !unknown_arr.is_empty() {
+        out_fields.push(("unknownVoteAccounts", .Array(move unknown_arr)))
+    }
+    .Object(move out_fields)
+}
+
+// ============================================================================
+// Leader Schedule Methods (`getSlotLeader`, `getSlotLeaders`, `getLeaderSchedule`)
+// ============================================================================
+
+pub fn rpc_get_slot_leader(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+    ctx: ChainContext,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let at = answer_slot(params, 0, hist, exact, bank_state, ctx)?
+    let tip = resolve_tip_slot(hist, exact, bank_state)
+    if tip == 0 && (at.finalized || sched.leaders.is_empty()) {
+        fail ChainRpcError.new(ERR_SERVER_ERROR, "Live slot unavailable")
+    }
+    let slot = if tip > 0 { at.slot } else { sched.first_slot }
+    if sched.leader_at(slot) is .Some(leader) {
+        return .Str(codec.key_to_base58(leader))
+    }
+    let es = effective_epoch_schedule(bank_state)
+    let epoch = bank.epoch_of_slot(es, slot)
+    let resolved = resolve_schedule_for_epoch(epoch, bank_state, sched)
+    if resolved.leader_at(slot) is .Some(leader) {
+        return .Str(codec.key_to_base58(leader))
+    }
+    fail ChainRpcError.new(ERR_SERVER_ERROR, "Leader schedule unavailable for current slot")
+}
+
+pub fn rpc_get_slot_leaders(
+    params: codec.JsonValue,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let start_slot = slot_param(params, 0, "startSlot must be a non-negative integer")?
+    let limit = slot_param(params, 1, "limit must be an integer between 1 and 5000")?
+    if limit == 0 || limit > MAX_SLOT_LEADERS_LIMIT {
+        fail ChainRpcError.params("Invalid limit: must be between 1 and 5000")
+    }
+    if start_slot > std.u64.MAX - limit {
+        fail ChainRpcError.params("startSlot + limit overflow")
+    }
+
+    let es = effective_epoch_schedule(bank_state)
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(limit)
+    let cached_ep: Option<u64> = .None
+    let cached_sched = leaders.LeaderScheduleCache.empty()
+
+    for i in 0u64..limit {
+        let s = start_slot + i
+        if sched.leader_at(s) is .Some(leader) {
+            out.push(.Str(codec.key_to_base58(leader)))
+            continue
+        }
+        let ep = bank.epoch_of_slot(es, s)
+        if cached_ep != .Some(ep) {
+            cached_sched = resolve_schedule_for_epoch(ep, bank_state, sched)
+            cached_ep = .Some(ep)
+        }
+        if cached_sched.leader_at(s) is .Some(leader) {
+            out.push(.Str(codec.key_to_base58(leader)))
+        } else {
+            break
+        }
+    }
+
+    if out.is_empty() {
+        fail ChainRpcError.params("Invalid slot range: leader schedule unavailable")
+    }
+    .Array(move out)
+}
+
+pub fn rpc_get_leader_schedule(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+    ctx: ChainContext,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let slot_opt: Option<u64> = .None
+    let cfg_opt: Option<codec.JsonValue> = .None
+
+    match json_at_cloned(params, 0) {
+        .None => {
+            cfg_opt = json_at_cloned(params, 1)
+        },
+        .Some(.Null) => {
+            cfg_opt = json_at_cloned(params, 1)
+        },
+        .Some(v) => {
+            if v is .Object(_) {
+                if json_at_cloned(params, 1) is .Some(more) {
+                    if !(more is .Null) {
+                        fail ChainRpcError.params("Unexpected second parameter after config object")
+                    }
+                }
+                cfg_opt = .Some(move v)
+            } else {
+                let .Some(s) = v.as_u64() else {
+                    fail ChainRpcError.params("First parameter must be a slot number, null, or config object")
+                }
+                slot_opt = .Some(s)
+                cfg_opt = json_at_cloned(params, 1)
+            }
+        },
+    }
+
+    let identity_filter: Option<codec.Key> = .None
+    let commitment = CommitmentLevel.Confirmed
+    if cfg_opt is .Some(cv) {
+        if !(cv is .Null) {
+            if !(cv is .Object(_)) {
+                fail ChainRpcError.params("Optional config parameter must be an object")
+            }
+            commitment = parse_commitment_from_value(.Some(json_clone(cv)))?
+            let min_cs = parse_min_context_slot_from_config(.Some(json_clone(cv)))?
+            let tip_at = chain_slot_for(commitment, hist, exact, bank_state, ctx)
+            let _ = (AnswerSlot { slot: tip_at, finalized: commitment == .Finalized, min_context_slot: min_cs }).check()?
+            if json_get_cloned(cv, "identity") is .Some(idv) {
+                if !(idv is .Null) {
+                    identity_filter = .Some(pubkey_param(.Some(idv), "Invalid identity pubkey")?)
+                }
+            }
+        }
+    }
+
+    let tip_known = resolve_tip_slot(hist, exact, bank_state)
+    if tip_known == 0 && (slot_opt is .None) && (commitment == .Finalized || sched.leaders.is_empty()) {
+        return .Null
+    }
+    let target_slot: u64 = match slot_opt {
+        .Some(s) => s,
+        .None => if tip_known > 0 { chain_slot_for(commitment, hist, exact, bank_state, ctx) } else { sched.first_slot },
+    }
+
+    let es = effective_epoch_schedule(bank_state)
+    let epoch = bank.epoch_of_slot(es, target_slot)
+    let resolved = resolve_schedule_for_epoch(epoch, bank_state, sched)
+    if resolved.leaders.is_empty() {
+        return .Null
+    }
+
+    let by_leader = resolved.leader_schedule_map(identity_filter)
+    let keys = by_leader.keys()
+    keys.sort_by({ a, b =>
+        for i in 0u64..32 {
+            if a.bytes[i] < b.bytes[i] { return .Less }
+            if a.bytes[i] > b.bytes[i] { return .Greater }
+        }
+        .Equal
+    })
+
+    let fields: Vec<(str, codec.JsonValue)> = Vec.with_capacity(keys.len())
+    for k in keys {
+        if by_leader.get_view(k) is .Some(slots) {
+            let s_arr: Vec<codec.JsonValue> = Vec.with_capacity(slots.len())
+            for s in slots {
+                s_arr.push(.Uint(s))
+            }
+            fields.push((codec.key_to_base58(k), .Array(move s_arr)))
+        }
+    }
+    .Object(move fields)
+}
+
+// ============================================================================
+// `getClusterNodes`
+// ============================================================================
+
+pub fn rpc_get_cluster_nodes(
+    params: codec.JsonValue,
+    ctx: ChainContext,
+) -> codec.JsonValue fails { ChainRpcError } {
+    no_params(params, "getClusterNodes")?
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(ctx.cluster_nodes.len())
+
+    for i in 0u64..ctx.cluster_nodes.len() {
+        let n = ctx.cluster_nodes[i]
+        out.push(.Object([
+            ("pubkey", .Str(n.pubkey.clone())),
+            ("gossip", json_opt_str(n.gossip)),
+            ("tpu", json_opt_str(n.tpu)),
+            ("tpuQuic", json_opt_str(n.tpu_quic)),
+            ("rpc", json_opt_str(n.rpc)),
+            ("pubsub", json_opt_str(n.pubsub)),
+            ("version", json_opt_str(n.version)),
+            ("featureSet", json_opt_u64(n.feature_set)),
+            ("shredVersion", json_opt_u64(n.shred_version)),
+        ]))
+    }
+
+    .Array(move out)
+}

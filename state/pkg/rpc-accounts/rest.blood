@@ -1,0 +1,492 @@
+/// REST JSON response formatters for `/state/account/:pubkey`, `/state/accounts`,
+/// `/state/tokens/:owner`, and `/state/holders/:mint`.
+/// Reference: `state/src/http.rs` and `state/src/rpc/holders.rs`.
+namespace rpc_accounts
+
+pub const REST_MAX_ACCOUNTS_BATCH: u64 = 1_000
+pub const REST_MAX_ACCOUNTS_BYTES: u64 = 33_554_432 // 32 MiB
+pub const REST_DEFAULT_TOKENS_LIMIT: u64 = 1_000
+pub const REST_MAX_TOKENS_LIMIT: u64 = 50_000 // matches MAX_LIST_ACCOUNTS / http.rs MAX_TOKENS_LIMIT
+pub const REST_DEFAULT_HOLDERS_LIMIT: u64 = 1_000
+pub const REST_MAX_HOLDERS_LIMIT: u64 = 10_000
+
+priv fn format_rest_account_lookup(
+    key: codec.Key,
+    acct_opt: Option<codec.StoredAccount>,
+    exact: tap.ExactState,
+) -> codec.JsonValue {
+    let live_opt = filter_live_account(acct_opt)
+    let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+    let c_slot = std.num.max(exact.contiguous_slot, exact.exact_slot)
+    let in_doubt = exact.is_in_doubt(key)
+    let doubt_since = exact.doubt_slot(key)
+    let touched = exact.is_touched(key)
+    let covers = exact.covers_all()
+    let has_snap = exact.exact_slot > 0u64
+    let is_exact = if !has_snap {
+        false
+    } else if in_doubt {
+        match doubt_since {
+            .Some(s) => s > 0u64,
+            .None => false,
+        }
+    } else {
+        covers
+    }
+    let known = is_exact || live_opt.is_some()
+    let slot: u64 = if !has_snap {
+        0u64
+    } else if in_doubt {
+        doubt_since ?? 0u64
+    } else if touched {
+        exact.exact_slot
+    } else {
+        c_slot
+    }
+    let sure = is_exact && !in_doubt && !touched && c_slot >= tip
+    let partial = has_snap && !covers
+
+    let acct_json: codec.JsonValue = match live_opt {
+        .Some(a) => codec.JsonValue.Object([
+            ("dataBase64", codec.JsonValue.Str(codec.base64_encode(a.data.view_of()))),
+            ("executable", codec.JsonValue.Bool(a.executable)),
+            ("lamports", codec.JsonValue.Uint(a.lamports)),
+            ("owner", codec.JsonValue.Str(codec.key_to_base58(a.owner))),
+            ("space", codec.JsonValue.Uint(a.data.len())),
+        ]),
+        .None => codec.JsonValue.Null,
+    }
+
+    codec.JsonValue.Object([
+        ("account", move acct_json),
+        ("changedSlot", codec.JsonValue.Null),
+        ("exact", codec.JsonValue.Bool(is_exact)),
+        ("known", codec.JsonValue.Bool(known)),
+        ("partial", codec.JsonValue.Bool(partial)),
+        ("slot", codec.JsonValue.Uint(slot)),
+        ("stale", codec.JsonValue.Bool(touched)),
+        ("sure", codec.JsonValue.Bool(sure)),
+    ])
+}
+
+/// Formats `GET /state/account/:pubkey` JSON response matching `AccountLookupResponse`.
+pub fn format_rest_account(
+    key: codec.Key,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+) -> codec.JsonValue needs { std.sys.Fs } fails { RpcError } {
+    let acct_opt = try {
+        store.get(key)?
+    } catch {
+        e => fail map_accounts_error(e),
+    }
+    format_rest_account_lookup(key, acct_opt, exact)
+}
+
+/// Formats `POST /state/accounts` JSON response matching `AccountsBatchResponse`.
+/// Rejects batches > 1000 pubkeys or > 32 MiB total account data with `-32602`.
+/// Unparseable pubkey strings remain unknown entries (`known: false`, `account: null`), matching `http.rs`.
+pub fn format_rest_accounts(
+    pubkeys: [str],
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+) -> codec.JsonValue needs { std.sys.Fs } fails { RpcError } {
+    if pubkeys.len() > REST_MAX_ACCOUNTS_BATCH {
+        fail err_invalid_params("too many pubkeys (max 1000)")
+    }
+    let decoded_opts: Vec<Option<codec.Key>> = Vec.with_capacity(pubkeys.len())
+    let valid_keys: Vec<codec.Key> = []
+    for raw in pubkeys {
+        let key_opt: Option<codec.Key> = try {
+            .Some(codec.key_from_base58(raw)?)
+        } catch {
+            _ => .None,
+        }
+        if key_opt is .Some(k) {
+            valid_keys.push(k)
+        }
+        decoded_opts.push(key_opt)
+    }
+
+    let (_, fetched) = if valid_keys.is_empty() {
+        let empty_fetched: Vec<Option<codec.StoredAccount>> = []
+        (exact.exact_slot, move empty_fetched)
+    } else {
+        try {
+            store.get_many(valid_keys.view_of())?
+        } catch {
+            e => fail map_accounts_error(e),
+        }
+    }
+
+    let total_bytes: u64 = 0
+    let valid_idx: u64 = 0
+    let items: Vec<codec.JsonValue> = Vec.with_capacity(pubkeys.len())
+    for opt in decoded_opts {
+        match opt {
+            .Some(k) => {
+                let row = filter_live_account(clone_opt_stored_account(fetched[valid_idx]))
+                valid_idx += 1
+                if row is .Some(a) {
+                    let dlen = a.data.len()
+                    if dlen > REST_MAX_ACCOUNTS_BYTES || total_bytes > REST_MAX_ACCOUNTS_BYTES - dlen {
+                        fail err_invalid_params("these accounts have more than 32 MB of data, ask for fewer at once")
+                    }
+                    total_bytes += dlen
+                    items.push(format_rest_account_lookup(k, .Some(move a), exact))
+                } else {
+                    items.push(format_rest_account_lookup(k, .None, exact))
+                }
+            },
+            .None => {
+                items.push(codec.JsonValue.Object([
+                    ("account", codec.JsonValue.Null),
+                    ("changedSlot", codec.JsonValue.Null),
+                    ("exact", codec.JsonValue.Bool(false)),
+                    ("known", codec.JsonValue.Bool(false)),
+                    ("partial", codec.JsonValue.Bool(false)),
+                    ("slot", codec.JsonValue.Uint(exact.exact_slot)),
+                    ("stale", codec.JsonValue.Bool(false)),
+                    ("sure", codec.JsonValue.Bool(false)),
+                ]))
+            },
+        }
+    }
+
+    let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+    codec.JsonValue.Object([
+        ("accounts", codec.JsonValue.Array(move items)),
+        ("exactSlot", codec.JsonValue.Uint(exact.exact_slot)),
+        ("slot", codec.JsonValue.Uint(tip)),
+    ])
+}
+
+/// Formats `GET /state/tokens/:owner` JSON response matching `TokensResponse` (sorted by amount DESC, pubkey ASC).
+pub fn format_rest_tokens(
+    owner: codec.Key,
+    mint_filter: Option<codec.Key>,
+    program_filter: Option<codec.Key>,
+    limit_opt: Option<u64>,
+    store: accounts.AccountStore,
+    idx: index.IndexStore,
+    exact: tap.ExactState,
+) -> codec.JsonValue needs { std.sys.Fs } fails { RpcError } {
+    let limit = std.num.min(limit_opt ?? REST_DEFAULT_TOKENS_LIMIT, REST_MAX_TOKENS_LIMIT)
+    let slot = exact.exact_slot
+    let tip = std.num.max(exact.tip_slot, slot)
+    let whole = exact.exact_slot > 0u64 && exact.lists_exact()
+
+    let pairs = try {
+        idx.tokens_by_owner(store, owner, mint_filter, program_filter)?
+    } catch {
+        index.IndexError.LimitExceeded { msg: _ } => {
+            // Match state/src/http.rs::read_owner_tokens: too many token accounts -> total: null, complete: false.
+            return codec.JsonValue.Object([
+                ("complete", codec.JsonValue.Bool(false)),
+                ("exactSlot", codec.JsonValue.Uint(slot)),
+                ("slot", codec.JsonValue.Uint(slot)),
+                ("tip", codec.JsonValue.Uint(tip)),
+                ("tokens", codec.JsonValue.Array([])),
+                ("total", codec.JsonValue.Null),
+            ])
+        },
+        e => fail map_index_error(e),
+    }
+
+    let entries: Vec<(codec.Key, codec.TokenAccountMeta, codec.StoredAccount)> = []
+    for pair in pairs {
+        if pair.1.lamports == 0u64 {
+            continue
+        }
+        if codec.parse_token_account_meta(pair.1.owner, pair.1.data.view_of()) is .Some(meta) {
+            if meta.owner == owner {
+                entries.push((pair.0, meta, clone_stored_account(pair.1)))
+            }
+        }
+    }
+
+    let total = entries.len()
+    entries.sort_by { a, b =>
+        if a.1.amount > b.1.amount {
+            Ordering.Less
+        } else if a.1.amount < b.1.amount {
+            Ordering.Greater
+        } else {
+            index.compare_keys(a.0, b.0)
+        }
+    }
+
+    let take_n = std.num.min(entries.len(), limit)
+    let mints_seen: Set<codec.Key> = Set.new()
+    let mints: Vec<codec.Key> = []
+    for i in 0..take_n {
+        if mints_seen.insert(entries[i].1.mint) {
+            mints.push(entries[i].1.mint)
+        }
+    }
+    // Parse mint decimals independently of timed-unit Clock resolution (matching state/src/http.rs:3982).
+    let mint_decimals: Map<codec.Key, u8> = Map.with_capacity(mints.len())
+    if !mints.is_empty() {
+        let (_, mrows) = try {
+            store.get_many(mints.view_of())?
+        } catch {
+            e => fail map_accounts_error(e),
+        }
+        for i in 0..mints.len() {
+            if mrows[i] is .Some(macct) {
+                if parse_spl_mint_decimals(macct) is .Some(dec) {
+                    mint_decimals.insert(mints[i], dec)
+                }
+            } else if mints[i] == codec.WRAPPED_SOL_MINT {
+                mint_decimals.insert(mints[i], 9u8)
+            }
+        }
+    }
+    let units_map = if store.exact_slot() == slot {
+        resolve_units_for_list(store, mints.view_of())?
+    } else {
+        let (plain_only, _) = resolve_plain_and_timed_mints(store, mints.view_of())?
+        move plain_only
+    }
+    let owner_b58 = codec.key_to_base58(owner)
+
+    let tokens_json: Vec<codec.JsonValue> = Vec.with_capacity(take_n)
+    for i in 0..take_n {
+        let key = entries[i].0
+        let meta = entries[i].1
+        let acct = entries[i].2
+        let acct_exact = exact.exact_slot > 0u64 && exact.covers_all()
+        let acct_slot = if !acct_exact {
+            slot
+        } else if exact.doubt_slot(key) is .Some(ds) {
+            std.num.min(ds, slot)
+        } else {
+            slot
+        }
+        let dec_val: codec.JsonValue = match mint_decimals.lookup(meta.mint) {
+            .Some(d) => codec.JsonValue.Uint(d.to_u64()),
+            .None => codec.JsonValue.Null,
+        }
+        let ui_str_val: codec.JsonValue = match units_map.lookup(meta.mint) {
+            .Some(u) => {
+                if u.is_plain() || acct_slot == slot {
+                    codec.JsonValue.Str(u.text(meta.amount))
+                } else {
+                    codec.JsonValue.Null
+                }
+            },
+            .None => codec.JsonValue.Null,
+        }
+        tokens_json.push(codec.JsonValue.Object([
+            ("amount", codec.JsonValue.Str(codec.format_u64(meta.amount))),
+            ("dataBase64", codec.JsonValue.Str(codec.base64_encode(acct.data.view_of()))),
+            ("decimals", move dec_val),
+            ("exact", codec.JsonValue.Bool(acct_exact)),
+            ("lamports", codec.JsonValue.Uint(acct.lamports)),
+            ("mint", codec.JsonValue.Str(codec.key_to_base58(meta.mint))),
+            ("owner", codec.JsonValue.Str(owner_b58.clone())),
+            ("program", codec.JsonValue.Str(codec.key_to_base58(acct.owner))),
+            ("pubkey", codec.JsonValue.Str(codec.key_to_base58(key))),
+            ("slot", codec.JsonValue.Uint(acct_slot)),
+            ("uiAmountString", move ui_str_val),
+        ]))
+    }
+
+    let complete = whole && total == tokens_json.len()
+    codec.JsonValue.Object([
+        ("complete", codec.JsonValue.Bool(complete)),
+        ("exactSlot", codec.JsonValue.Uint(slot)),
+        ("slot", codec.JsonValue.Uint(slot)),
+        ("tip", codec.JsonValue.Uint(tip)),
+        ("tokens", codec.JsonValue.Array(move tokens_json)),
+        ("total", codec.JsonValue.Uint(total)),
+    ])
+}
+
+priv struct OwnerAgg {
+    owner: codec.Key
+    amount: u64
+    accounts: u32
+}
+
+/// Formats `GET /state/holders/:mint` JSON response matching `rpc/holders.rs::Holders`.
+pub fn format_rest_holders(
+    mint: codec.Key,
+    limit_opt: Option<u64>,
+    store: accounts.AccountStore,
+    idx: index.IndexStore,
+    exact: tap.ExactState,
+) -> codec.JsonValue needs { std.sys.Fs } fails { RpcError } {
+    if exact.exact_slot == 0u64 {
+        fail RpcError.new(ERR_NO_SNAPSHOT, "the state is still loading")
+    }
+    let limit = std.num.max(std.num.min(limit_opt ?? REST_DEFAULT_HOLDERS_LIMIT, REST_MAX_HOLDERS_LIMIT), 1u64)
+    let slot = exact.exact_slot
+
+    let mint_acct_opt = try {
+        store.get(mint)?
+    } catch {
+        e => fail map_accounts_error(e),
+    }
+    let .Some(mint_acct) = filter_live_account(mint_acct_opt) else {
+        fail err_invalid_params("there is no such mint")
+    }
+    let .Some(parsed_mint) = parse_spl_mint_account(mint_acct.owner, mint_acct.data.view_of()) else {
+        fail err_invalid_params("there is no such mint")
+    }
+    if !parsed_mint.is_initialized {
+        fail err_invalid_params("there is no such mint")
+    }
+
+    let raw_holders = try {
+        idx.holders_by_mint(store, mint, index.MAX_LIST_ACCOUNTS + 1u64)?
+    } catch {
+        e => fail map_index_error(e),
+    }
+
+    let truncated = raw_holders.len() > index.MAX_LIST_ACCOUNTS
+    let process_n = if truncated { index.MAX_LIST_ACCOUNTS } else { raw_holders.len() }
+    let account_count = process_n
+    let by_owner: Map<codec.Key, (u64, u32)> = Map.new()
+    // Include fees already harvested into the Token-2022 mint's `transferFeeConfig` (kind 1, offset 64).
+    let withheld_total: u64 = mint_withheld_fee(mint_acct.owner, mint_acct.data.view_of())
+    let burned_total: u64 = 0
+    let counted_total: u64 = 0
+    let sum_overflow = false
+
+    for i in 0..process_n {
+        let amt = raw_holders[i].1
+        let acct = raw_holders[i].2
+        let acct_fee = token_account_withheld_fee(acct.owner, acct.data.view_of())
+        let next_withheld = try { std.u64.checked_add(withheld_total, acct_fee)? } catch {
+            std.Overflow => { sum_overflow = true; std.u64.MAX },
+        }
+        withheld_total = next_withheld
+        if codec.parse_token_account_meta(acct.owner, acct.data.view_of()) is .Some(meta) {
+            if amt > 0u64 {
+                let next_counted = try { std.u64.checked_add(counted_total, amt)? } catch {
+                    std.Overflow => { sum_overflow = true; std.u64.MAX },
+                }
+                counted_total = next_counted
+                if meta.owner == codec.INCINERATOR_ID || meta.owner == codec.SYSTEM_PROGRAM_ID {
+                    burned_total = burned_total.saturating_add(amt)
+                } else {
+                    let prev = by_owner.lookup(meta.owner) ?? (0u64, 0u32)
+                    by_owner.insert(meta.owner, (prev.0.saturating_add(amt), prev.1 + 1u32))
+                }
+            }
+        }
+    }
+
+    let owners: Vec<OwnerAgg> = Vec.with_capacity(by_owner.len())
+    by_owner.for_each { owner_k, pair =>
+        owners.push(OwnerAgg { owner: owner_k, amount: pair.0, accounts: pair.1 })
+    }
+    owners.sort_by { a, b =>
+        if a.amount > b.amount {
+            Ordering.Less
+        } else if a.amount < b.amount {
+            Ordering.Greater
+        } else {
+            index.compare_keys(a.owner, b.owner)
+        }
+    }
+
+    let top_10: u64 = 0
+    let top_50: u64 = 0
+    let top_100: u64 = 0
+    let top_1000: u64 = 0
+    for i in 0..owners.len() {
+        let amt = owners[i].amount
+        if i < 10 { top_10 = top_10.saturating_add(amt) }
+        if i < 50 { top_50 = top_50.saturating_add(amt) }
+        if i < 100 { top_100 = top_100.saturating_add(amt) }
+        if i < 1000 { top_1000 = top_1000.saturating_add(amt) }
+    }
+
+    let take_n = std.num.min(owners.len(), limit)
+    let page_owner_keys: Vec<codec.Key> = Vec.with_capacity(take_n)
+    for i in 0..take_n {
+        page_owner_keys.push(owners[i].owner)
+    }
+    let (_, owner_accts) = if page_owner_keys.is_empty() {
+        let empty_owners: Vec<Option<codec.StoredAccount>> = []
+        (slot, move empty_owners)
+    } else {
+        try {
+            store.get_many(page_owner_keys.view_of())?
+        } catch {
+            e => fail map_accounts_error(e),
+        }
+    }
+
+    let rows_json: Vec<codec.JsonValue> = Vec.with_capacity(take_n)
+    for i in 0..take_n {
+        let h = owners[i]
+        let (is_wallet, prog_val, lam_val, kind_str): (bool, codec.JsonValue, codec.JsonValue, str) = match filter_live_account(clone_opt_stored_account(owner_accts[i])) {
+            .Some(oa) => {
+                let w = oa.owner == codec.SYSTEM_PROGRAM_ID
+                (
+                    w,
+                    codec.JsonValue.Str(codec.key_to_base58(oa.owner)),
+                    codec.JsonValue.Uint(oa.lamports),
+                    if w { "wallet" } else { "program" },
+                )
+            },
+            .None => (true, codec.JsonValue.Null, codec.JsonValue.Uint(0u64), "wallet"),
+        }
+        rows_json.push(codec.JsonValue.Object([
+            ("accounts", codec.JsonValue.Uint(h.accounts.to_u64())),
+            ("amount", codec.JsonValue.Str(codec.format_u64(h.amount))),
+            ("kind", codec.JsonValue.Str(kind_str)),
+            ("lamports", move lam_val),
+            ("name", codec.JsonValue.Null),
+            ("owner", codec.JsonValue.Str(codec.key_to_base58(h.owner))),
+            ("program", move prog_val),
+            ("rank", codec.JsonValue.Uint(i + 1)),
+            ("wallet", codec.JsonValue.Bool(is_wallet)),
+        ]))
+    }
+
+    let next_val: codec.JsonValue = if take_n > 0 && take_n < owners.len() {
+        let last = owners[take_n - 1]
+        codec.JsonValue.Str("${codec.format_u64(last.amount)}-${codec.key_to_base58(last.owner)}")
+    } else {
+        codec.JsonValue.Null
+    }
+
+    let accounted = try { std.u64.checked_add(counted_total, withheld_total)? } catch {
+        std.Overflow => { sum_overflow = true; std.u64.MAX },
+    }
+    let missing = parsed_mint.supply.saturating_sub(accounted)
+    let is_complete = exact.lists_exact() && !truncated && !sum_overflow && accounted == parsed_mint.supply
+    let stopped_at_val: codec.JsonValue = if truncated {
+        codec.JsonValue.Uint(index.MAX_LIST_ACCOUNTS)
+    } else {
+        codec.JsonValue.Null
+    }
+
+    codec.JsonValue.Object([
+        ("accountCount", codec.JsonValue.Uint(account_count)),
+        ("burned", codec.JsonValue.Str(codec.format_u64(burned_total))),
+        ("complete", codec.JsonValue.Bool(is_complete)),
+        ("decimals", codec.JsonValue.Uint(parsed_mint.decimals.to_u64())),
+        ("holderCount", codec.JsonValue.Uint(owners.len())),
+        ("holders", codec.JsonValue.Array(move rows_json)),
+        ("locked", codec.JsonValue.Str("0")),
+        ("mint", codec.JsonValue.Str(codec.key_to_base58(mint))),
+        ("missing", codec.JsonValue.Str(codec.format_u64(missing))),
+        ("next", move next_val),
+        ("pools", codec.JsonValue.Str("0")),
+        ("slot", codec.JsonValue.Uint(slot)),
+        ("stoppedAt", move stopped_at_val),
+        ("supply", codec.JsonValue.Str(codec.format_u64(parsed_mint.supply))),
+        ("top", codec.JsonValue.Object([
+            ("10", codec.JsonValue.Str(codec.format_u64(top_10))),
+            ("50", codec.JsonValue.Str(codec.format_u64(top_50))),
+            ("100", codec.JsonValue.Str(codec.format_u64(top_100))),
+            ("1000", codec.JsonValue.Str(codec.format_u64(top_1000))),
+        ])),
+        ("withheld", codec.JsonValue.Str(codec.format_u64(withheld_total))),
+    ])
+}

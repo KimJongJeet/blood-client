@@ -1,0 +1,776 @@
+/// Exact Solana 20-byte-truncated SHA-256 shred Merkle tree, `blockIdBranch` proofs,
+/// Chained Merkle data shred parsing, and `BTAP_TYPE_BLOCK_SHREDS = 7` wire codec.
+namespace proof
+
+/// Domain separator for Solana shred Merkle leaves (`node/shred.blood::shred_leaf_hash`).
+priv const SOLANA_MERKLE_SHREDS_LEAF_PREFIX: [u8; 26] = b"\x00SOLANA_MERKLE_SHREDS_LEAF"
+
+/// Domain separator for Solana shred Merkle internal nodes (`node/shred.blood::tree_node`).
+priv const SOLANA_MERKLE_SHREDS_NODE_PREFIX: [u8; 26] = b"\x01SOLANA_MERKLE_SHREDS_NODE"
+
+priv const HEX_DIGITS: [u8; 16] = b"0123456789abcdef"
+
+// ============================================================================
+// Hex & Seed Encoding Helpers
+// ============================================================================
+
+/// Encodes `bytes` as lowercase hexadecimal text.
+pub fn encode_hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i].to_u64()
+        out.push_byte(HEX_DIGITS[b >> 4])
+        out.push_byte(HEX_DIGITS[b & 0x0f])
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// Decodes a hexadecimal string (with optional `0x` / `0X` prefix and surrounding ASCII whitespace).
+pub fn decode_hex(s: str) -> Option<Vec<u8>> {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && is_ascii_ws(s.byte(start)) { start += 1 }
+    while end > start && is_ascii_ws(s.byte(end - 1)) { end -= 1 }
+    if end - start >= 2 && s.byte(start) == '0' && (s.byte(start + 1) == 'x' || s.byte(start + 1) == 'X') {
+        start += 2
+    }
+    let hex_len = end - start
+    if (hex_len & 1) != 0 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(hex_len / 2)
+    let i: u64 = 0
+    while i < hex_len {
+        let .Some(hi) = hex_nibble(s.byte(start + i)) else { return .None }
+        let .Some(lo) = hex_nibble(s.byte(start + i + 1)) else { return .None }
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    .Some(move out)
+}
+
+/// Decodes a 32-byte Ed25519 seed from either 64 hex chars or Base58.
+pub fn decode_seed_str(s: str) -> Option<[u8; 32]> {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && is_ascii_ws(s.byte(start)) { start += 1 }
+    while end > start && is_ascii_ws(s.byte(end - 1)) { end -= 1 }
+    let trimmed = s[start..end].clone()
+    if trimmed.len() == 64 {
+        let .Some(raw) = decode_hex(trimmed) else { return .None }
+        if raw.len() == 32 {
+            return .Some(slice_to_bytes32(raw.view_of(), 0))
+        }
+        return .None
+    }
+    let dec = try codec.base58_decode(trimmed)
+    let .Ok(raw) = dec else { return .None }
+    if raw.len() != 32 {
+        return .None
+    }
+    .Some(slice_to_bytes32(raw.view_of(), 0))
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn slice_to_bytes20(src: [u8], at: u64) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..20 {
+        out[i] = src[at + i]
+    }
+    out
+}
+
+priv fn slice_to_bytes32(src: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32 {
+        out[i] = src[at + i]
+    }
+    out
+}
+
+priv fn slice_to_bytes64(src: [u8], at: u64) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0u64..64 {
+        out[i] = src[at + i]
+    }
+    out
+}
+
+priv fn copy_slice_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn is_zero_32(a: [u8; 32]) -> bool {
+    for i in 0u64..32 {
+        if a[i] != 0u8 { return false }
+    }
+    true
+}
+
+priv fn bytes_eq_slice(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// ============================================================================
+// Solana 20-Byte-Truncated SHA-256 Shred Merkle Tree
+// ============================================================================
+
+/// Exact Solana shred Merkle leaf hash (`node/shred.blood::shred_leaf_hash`):
+/// `SHA256("\x00SOLANA_MERKLE_SHREDS_LEAF" || payload)`.
+pub fn shred_leaf_hash(payload: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(SOLANA_MERKLE_SHREDS_LEAF_PREFIX)
+    h.update(payload)
+    h.finish()
+}
+
+/// First 20 bytes (`MERKLE_STEP_BYTES`) of `shred_leaf_hash(payload)`.
+pub fn shred_leaf_hash_20(payload: [u8]) -> [u8; 20] {
+    let full = shred_leaf_hash(payload)
+    slice_to_bytes20(full, 0)
+}
+
+/// Exact Solana shred Merkle internal node (`node/shred.blood::tree_node`):
+/// `SHA256("\x01SOLANA_MERKLE_SHREDS_NODE" || left[0..20] || right[0..20])`.
+pub fn shred_merkle_node(left: [u8], right: [u8]) -> [u8; 32] requires left.len >= 20 && right.len >= 20 {
+    let h = std.crypto.Sha256.new()
+    h.update(SOLANA_MERKLE_SHREDS_NODE_PREFIX)
+    h.update(left[0..MERKLE_STEP_BYTES])
+    h.update(right[0..MERKLE_STEP_BYTES])
+    h.finish()
+}
+
+/// First 20 bytes (`MERKLE_STEP_BYTES`) of `shred_merkle_node(left20, right20)`.
+pub fn shred_merkle_node_20(left20: [u8; 20], right20: [u8; 20]) -> [u8; 20] {
+    let full = shred_merkle_node(left20, right20)
+    slice_to_bytes20(full, 0)
+}
+
+/// One step in a 20-byte-truncated SHA-256 Merkle inclusion branch (`fecRoot ∈ blockId` or shred -> `fecRoot`).
+@derive(Copy, Eq)
+pub struct MerkleBranchStep {
+    pub sibling: [u8; 20]
+    /// `true` if `sibling` is hashed on the RIGHT (`node(cur, sibling)`), `false` if on the LEFT.
+    pub is_right: bool
+}
+
+/// Complete bottom-up 20-byte-truncated SHA-256 Merkle tree (level 0 = leaves, final level = `[root]`).
+pub struct MerkleTree20 {
+    pub levels: Vec<Vec<[u8; 32]>>
+    pub root: [u8; 32]
+}
+
+/// Builds the full Solana 20-byte-truncated SHA-256 Merkle tree over `leaves`.
+/// Odd trailing nodes at any level are paired with themselves (`node(x, x)`), matching
+/// `node/shred.blood` and `state/src/proof.rs` byte-for-byte.
+pub fn build_merkle_tree_20(leaves: [[u8; 32]]) -> MerkleTree20 {
+    if leaves.is_empty() {
+        return MerkleTree20 { levels: [], root: [0u8; 32] }
+    }
+    let level0: Vec<[u8; 32]> = Vec.with_capacity(leaves.len())
+    for i in 0u64..leaves.len() {
+        level0.push(leaves[i])
+    }
+    let levels: Vec<Vec<[u8; 32]>> = []
+    levels.push(move level0)
+
+    while levels[levels.len() - 1].len() > 1 {
+        let prev_idx = levels.len() - 1
+        let prev_len = levels[prev_idx].len()
+        let above: Vec<[u8; 32]> = Vec.with_capacity((prev_len + 1) / 2)
+        let i: u64 = 0
+        while i < prev_len {
+            let left = levels[prev_idx][i]
+            let right = if i + 1 < prev_len { levels[prev_idx][i + 1] } else { left }
+            above.push(shred_merkle_node(left, right))
+            i += 2
+        }
+        levels.push(move above)
+    }
+    let root = levels[levels.len() - 1][0]
+    MerkleTree20 { levels: move levels, root }
+}
+
+/// Extracts the exact 20-byte-sibling Merkle branch for `leaf_index` from a built `MerkleTree20`.
+pub fn extract_merkle_branch(tree: MerkleTree20, leaf_index: u64) -> Option<Vec<MerkleBranchStep>> {
+    if tree.levels.is_empty() || leaf_index >= tree.levels[0].len() {
+        return .None
+    }
+    let num_steps = tree.levels.len() - 1
+    let branch: Vec<MerkleBranchStep> = Vec.with_capacity(num_steps)
+    let idx = leaf_index
+    for lvl in 0u64..num_steps {
+        let lvl_len = tree.levels[lvl].len()
+        let is_left = (idx & 1) == 0
+        let sib_idx = if is_left {
+            if idx + 1 < lvl_len { idx + 1 } else { idx }
+        } else {
+            idx - 1
+        }
+        let sib = slice_to_bytes20(tree.levels[lvl][sib_idx], 0)
+        branch.push(MerkleBranchStep { sibling: sib, is_right: is_left })
+        idx = idx >> 1
+    }
+    .Some(move branch)
+}
+
+/// Computes the 20-byte-truncated SHA-256 Merkle root over `leaves` (odd trailing node paired with itself).
+pub fn compute_shred_merkle_root(leaves: [[u8; 32]]) -> [u8; 32] {
+    let tree = build_merkle_tree_20(leaves)
+    tree.root
+}
+
+/// Builds the 20-byte-truncated SHA-256 Merkle inclusion branch and root for `leaf_index` in `leaves`.
+pub fn build_shred_merkle_branch(
+    leaves: [[u8; 32]],
+    leaf_index: u64,
+) -> Option<(Vec<MerkleBranchStep>, [u8; 32])> {
+    if leaves.is_empty() || leaf_index >= leaves.len() {
+        return .None
+    }
+    let tree = build_merkle_tree_20(leaves)
+    let root = tree.root
+    let .Some(branch) = extract_merkle_branch(tree, leaf_index) else { return .None }
+    .Some((move branch, root))
+}
+
+/// Walks a 20-byte-truncated SHA-256 Merkle branch from `leaf`, returning the reconstructed 32-byte root.
+pub fn verify_block_id_branch(leaf: [u8; 32], branch: [MerkleBranchStep]) -> [u8; 32] {
+    let cur = leaf
+    for i in 0u64..branch.len() {
+        let step = branch[i]
+        cur = if step.is_right {
+            shred_merkle_node(cur, step.sibling)
+        } else {
+            shred_merkle_node(step.sibling, cur)
+        }
+    }
+    cur
+}
+
+/// Returns `true` iff `leaf` + `branch` reconstructs `expected_root` under the 20-byte-truncated shred tree.
+pub fn verify_merkle_branch(
+    leaf: [u8; 32],
+    branch: [MerkleBranchStep],
+    expected_root: [u8; 32],
+) -> bool {
+    verify_block_id_branch(leaf, branch) == expected_root
+}
+
+/// Computes the parent-tie trailing leaf matching `node/shred.blood::block_id`:
+/// `SHA256(parent_slot_le(8) || parent_block_id(32) || fec_count_u32_le(4))`.
+pub fn parent_tie_leaf(parent_slot: u64, parent_id: [u8; 32], fec_count: u32) -> [u8; 32] {
+    let buf = std.bytes.Bytes.with_capacity(44)
+    buf.push_u64_le(parent_slot)
+    buf.push_bytes(parent_id)
+    buf.push_u32_le(fec_count)
+    hash.sha256(buf.view_of())
+}
+
+/// Computes `block_id` matching `node/shred.blood::block_id(fec_roots, parent_slot, parent_id)`.
+pub fn compute_block_id_with_parent(
+    fec_roots: [[u8; 32]],
+    parent_slot: u64,
+    parent_id: [u8; 32],
+) -> [u8; 32] {
+    let leaves: Vec<[u8; 32]> = Vec.with_capacity(fec_roots.len() + 1)
+    for i in 0u64..fec_roots.len() {
+        leaves.push(fec_roots[i])
+    }
+    leaves.push(parent_tie_leaf(parent_slot, parent_id, fec_roots.len().to_u32()))
+    compute_shred_merkle_root(leaves.view_of())
+}
+
+/// Number of Merkle levels in a `block_id` tree over `fec_count` FEC sets plus the parent-tie leaf.
+pub fn block_id_tree_levels(fec_count: u64) -> u64 {
+    let levels: u64 = 0
+    let nodes = fec_count.saturating_add(1)
+    while nodes > 1 {
+        levels += 1
+        nodes = (nodes + 1) / 2
+    }
+    levels
+}
+
+// ============================================================================
+// Block Proof & Shred Leaf DTOs (`BTAP_TYPE_BLOCK_PROOF = 6` & `BLOCK_SHREDS = 7`)
+// ============================================================================
+
+/// One FEC set Merkle root and its leader Ed25519 signature (`fec_seal`).
+@derive(Copy, Eq)
+pub struct FecSetProof {
+    pub fec_root: [u8; 32]
+    pub fec_seal: [u8; 64]
+}
+
+/// Rolling block proof record decoded from `BTAP_TYPE_BLOCK_PROOF = 6`.
+@derive(Eq)
+pub struct StoredBlockProof {
+    pub slot: u64
+    pub parent_slot: u64
+    pub made_ms: u64
+    pub sig_count: u64
+    pub leader: [u8; 32]
+    pub block_id: [u8; 32]
+    pub bank_hash: [u8; 32]
+    pub last_blockhash: [u8; 32]
+    pub fec_sets: Vec<FecSetProof>
+}
+
+pub fn StoredBlockProof.duplicate(p: StoredBlockProof) -> StoredBlockProof {
+    let sets: Vec<FecSetProof> = Vec.with_capacity(p.fec_sets.len())
+    for i in 0u64..p.fec_sets.len() {
+        sets.push(p.fec_sets[i])
+    }
+    StoredBlockProof {
+        slot: p.slot,
+        parent_slot: p.parent_slot,
+        made_ms: p.made_ms,
+        sig_count: p.sig_count,
+        leader: p.leader,
+        block_id: p.block_id,
+        bank_hash: p.bank_hash,
+        last_blockhash: p.last_blockhash,
+        fec_sets: move sets,
+    }
+}
+
+/// One authenticated data shred leaf decoded from `BTAP_TYPE_BLOCK_SHREDS = 7`.
+@derive(Eq)
+pub struct StoredDataShredLeaf {
+    pub fec_set_index: u32
+    pub shred_index_in_set: u32
+    pub fec_root: [u8; 32]
+    pub fec_seal: [u8; 64]
+    pub branch: Vec<MerkleBranchStep>
+    pub shred_bytes: Vec<u8>
+}
+
+/// Decoded `BTAP_TYPE_BLOCK_SHREDS = 7` shred-leaf set persisted per slot.
+@derive(Eq)
+pub struct ShredLeafSet {
+    pub slot: u64
+    pub tick_fec_set_index: u32
+    pub tick_shred_index_in_set: u32
+    pub blockhash_offset: u32
+    pub tick_shred_bytes: Vec<u8>
+    pub tick_branch: Vec<MerkleBranchStep>
+    pub data_shreds: Vec<StoredDataShredLeaf>
+}
+
+/// Verifies a leader's Ed25519 signature over a single FEC set Merkle root.
+pub fn verify_fec_set_seal(leader: [u8; 32], fec: FecSetProof) -> bool {
+    if is_zero_32(leader) {
+        return false
+    }
+    hash.ed25519_verify(leader, fec.fec_root, fec.fec_seal)
+}
+
+/// Verifies that `record` has at least one FEC set and that `record.leader` validly signed EVERY FEC set root.
+pub fn verify_all_fec_seals(record: StoredBlockProof) -> bool {
+    if record.fec_sets.is_empty() || is_zero_32(record.leader) {
+        return false
+    }
+    for i in 0u64..record.fec_sets.len() {
+        if !hash.ed25519_verify(record.leader, record.fec_sets[i].fec_root, record.fec_sets[i].fec_seal) {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolves and verifies the 20-byte-truncated `blockIdBranch` proving `record.fec_sets[fec_index].fec_root ∈ record.block_id`.
+/// Returns `(branch, verified, tree_mode)`.
+pub fn resolve_fec_block_id_branch(
+    record: StoredBlockProof,
+    parent_id_opt: Option<[u8; 32]>,
+    fec_index: u64,
+) -> (Vec<MerkleBranchStep>, bool, str) {
+    if fec_index >= record.fec_sets.len() {
+        return ([], false, "no_fec_sets")
+    }
+    let fec = record.fec_sets[fec_index]
+    let roots: Vec<[u8; 32]> = Vec.with_capacity(record.fec_sets.len())
+    for i in 0u64..record.fec_sets.len() {
+        roots.push(record.fec_sets[i].fec_root)
+    }
+
+    if parent_id_opt is .Some(parent_id) {
+        let parent_leaves: Vec<[u8; 32]> = Vec.with_capacity(roots.len() + 1)
+        for i in 0u64..roots.len() {
+            parent_leaves.push(roots[i])
+        }
+        parent_leaves.push(parent_tie_leaf(record.parent_slot, parent_id, roots.len().to_u32()))
+        if build_shred_merkle_branch(parent_leaves.view_of(), fec_index) is .Some((br, root)) {
+            if root == record.block_id && verify_block_id_branch(fec.fec_root, br.view_of()) == record.block_id {
+                return (move br, true, "shred_merkle_20_parent_tied")
+            }
+        }
+    }
+
+    if build_shred_merkle_branch(roots.view_of(), fec_index) is .Some((br, root)) {
+        let ok = root == record.block_id && verify_block_id_branch(fec.fec_root, br.view_of()) == record.block_id
+        if ok {
+            return (move br, true, "shred_merkle_20")
+        }
+        if record.block_id == fec.fec_root {
+            return ([], true, "direct_fec_root")
+        }
+        return (move br, false, "shred_merkle_20_unmatched_parent_leaf")
+    }
+
+    ([], false, "no_fec_sets")
+}
+
+// ============================================================================
+// Solana Chained Merkle Data Shred Parsing (`node/shred.blood` parity)
+// ============================================================================
+
+/// Parsed header and slice bounds of a raw Solana Merkle data shred (`0x80..=0xbf`).
+@derive(Copy, Eq)
+pub struct SolanaDataShredMeta {
+    pub variant: u8
+    pub proof_steps: u64
+    pub proof_off: u64
+    pub chained: bool
+    pub max_data_end: u64
+    pub slot: u64
+    pub parent_offset: u16
+    pub shred_index: u32
+    pub shred_index_in_set: u32
+    pub fec_set_index: u32
+    pub flags: u8
+    pub data_end: u64
+}
+
+/// Parses and validates a raw Solana Merkle data shred (`1203` bytes or `proof_off` bytes).
+pub fn parse_solana_data_shred_meta(raw: [u8]) -> Option<SolanaDataShredMeta> {
+    if raw.len() < SHRED_DATA_HEADER_LEN {
+        return .None
+    }
+    let variant = raw[SHRED_SEAL_LEN]
+    let kind_nibble = variant & 0xf0u8
+    let proof_steps = (variant & 0x0fu8).to_u64()
+    let branch_bytes = proof_steps * MERKLE_STEP_BYTES
+
+    let (proof_off, chained): (u64, bool) = if kind_nibble == 0x80u8 {
+        if branch_bytes > SHRED_SIZE { return .None }
+        (SHRED_SIZE - branch_bytes, false)
+    } else if kind_nibble == 0x90u8 {
+        if branch_bytes > SHRED_SIZE { return .None }
+        (SHRED_SIZE - branch_bytes, true)
+    } else if kind_nibble == 0xb0u8 {
+        if 64 + branch_bytes > SHRED_SIZE { return .None }
+        (SHRED_SIZE - 64 - branch_bytes, true)
+    } else {
+        return .None
+    }
+
+    let min_proof_off = SHRED_DATA_HEADER_LEN + (if chained { 32u64 } else { 0u64 })
+    if proof_off < min_proof_off {
+        return .None
+    }
+    if raw.len() != SHRED_SIZE && raw.len() != proof_off {
+        return .None
+    }
+    let max_data_end = if chained { proof_off - 32 } else { proof_off }
+    let slot = std.bytes.load_u64_le(raw, 65)
+    let shred_index = std.bytes.load_u32_le(raw, 73)
+    let fec_set_index = std.bytes.load_u32_le(raw, 79)
+    let parent_offset = std.bytes.load_u16_le(raw, 83)
+    let flags = raw[85]
+    let data_end = std.bytes.load_u16_le(raw, 86).to_u64()
+    if data_end < SHRED_DATA_HEADER_LEN || data_end > max_data_end {
+        return .None
+    }
+    let place = shred_index % SHRED_SET_SIZE.to_u32()
+    if fec_set_index != shred_index - place {
+        return .None
+    }
+    .Some(SolanaDataShredMeta {
+        variant,
+        proof_steps,
+        proof_off,
+        chained,
+        max_data_end,
+        slot,
+        parent_offset,
+        shred_index,
+        shred_index_in_set: place,
+        fec_set_index,
+        flags,
+        data_end,
+    })
+}
+
+/// Parses a raw Solana Merkle data shred in EITHER full/trimmed wire layout (`raw[0..64]` seal)
+/// OR leaf-slice layout (`bytes[64..proof_off]`, `raw[0]` variant). Returns `(meta, is_leaf_slice)`.
+pub fn parse_solana_data_shred_any(raw: [u8]) -> Option<(SolanaDataShredMeta, bool)> {
+    if parse_solana_data_shred_meta(raw) is .Some(meta) {
+        return .Some((meta, false))
+    }
+    if raw.len() < SHRED_DATA_HEADER_LEN - SHRED_SEAL_LEN {
+        return .None
+    }
+    let variant = raw[0]
+    let kind_nibble = variant & 0xf0u8
+    let proof_steps = (variant & 0x0fu8).to_u64()
+    let branch_bytes = proof_steps * MERKLE_STEP_BYTES
+
+    let (proof_off, chained): (u64, bool) = if kind_nibble == 0x80u8 {
+        if branch_bytes > SHRED_SIZE { return .None }
+        (SHRED_SIZE - branch_bytes, false)
+    } else if kind_nibble == 0x90u8 {
+        if branch_bytes > SHRED_SIZE { return .None }
+        (SHRED_SIZE - branch_bytes, true)
+    } else if kind_nibble == 0xb0u8 {
+        if 64 + branch_bytes > SHRED_SIZE { return .None }
+        (SHRED_SIZE - 64 - branch_bytes, true)
+    } else {
+        return .None
+    }
+
+    if proof_off < SHRED_SEAL_LEN {
+        return .None
+    }
+    let expected_leaf_len = proof_off - SHRED_SEAL_LEN
+    if raw.len() != expected_leaf_len {
+        return .None
+    }
+    let min_proof_off = SHRED_DATA_HEADER_LEN + (if chained { 32u64 } else { 0u64 })
+    if proof_off < min_proof_off {
+        return .None
+    }
+    let max_data_end = if chained { proof_off - 32 } else { proof_off }
+    let slot = std.bytes.load_u64_le(raw, 1)
+    let shred_index = std.bytes.load_u32_le(raw, 9)
+    let fec_set_index = std.bytes.load_u32_le(raw, 15)
+    let parent_offset = std.bytes.load_u16_le(raw, 19)
+    let flags = raw[21]
+    let data_end = std.bytes.load_u16_le(raw, 22).to_u64()
+    if data_end < SHRED_DATA_HEADER_LEN || data_end > max_data_end {
+        return .None
+    }
+    let place = shred_index % SHRED_SET_SIZE.to_u32()
+    if fec_set_index != shred_index - place {
+        return .None
+    }
+    .Some((
+        SolanaDataShredMeta {
+            variant,
+            proof_steps,
+            proof_off,
+            chained,
+            max_data_end,
+            slot,
+            parent_offset,
+            shred_index,
+            shred_index_in_set: place,
+            fec_set_index,
+            flags,
+            data_end,
+        },
+        true,
+    ))
+}
+
+/// Verified whole 1203-byte Chained Merkle data shred with derived FEC index, chained root, and FEC root.
+@derive(Copy, Eq)
+pub struct VerifiedWholeShred {
+    pub meta: SolanaDataShredMeta
+    pub fec_index: u64
+    pub header_seal: [u8; 64]
+    pub chained_root: [u8; 32]
+    pub fec_root: [u8; 32]
+}
+
+/// Validates a whole 1203-byte Chained Merkle data shred matching `node/shred.blood::read_shred`
+/// and `@bloodclient/verify::readWholeDataShred` byte-for-byte, and follows its 6-step Merkle proof.
+pub fn read_whole_data_shred(raw: [u8]) -> Option<VerifiedWholeShred> {
+    if raw.len() != SHRED_SIZE {
+        return .None
+    }
+    let .Some(meta) = parse_solana_data_shred_meta(raw) else { return .None }
+    if !meta.chained || meta.proof_steps != SHRED_TREE_STEPS {
+        return .None
+    }
+    if meta.shred_index.to_u64() >= MAX_DATA_SHREDS
+        || meta.parent_offset == 0
+        || meta.parent_offset.to_u64() > meta.slot
+    {
+        return .None
+    }
+    let ends_part = (meta.flags & SHRED_ENDS_PART) != 0
+    let ends_block = (meta.flags & SHRED_ENDS_BLOCK) != 0
+    if ends_part && meta.shred_index_in_set != (SHRED_SET_SIZE - 1).to_u32() {
+        return .None
+    }
+    if ends_block && !ends_part {
+        return .None
+    }
+    let root = shred_leaf_hash(raw[SHRED_SEAL_LEN..meta.proof_off])
+    for step in 0u64..SHRED_TREE_STEPS {
+        let at = meta.proof_off + step * MERKLE_STEP_BYTES
+        let other = raw[at..(at + MERKLE_STEP_BYTES)]
+        let bit = (meta.shred_index_in_set.to_u64() >> step) & 1
+        root = if bit == 0 {
+            shred_merkle_node(root, other)
+        } else {
+            shred_merkle_node(other, root)
+        }
+    }
+    .Some(VerifiedWholeShred {
+        meta,
+        fec_index: meta.fec_set_index.to_u64() / SHRED_SET_SIZE,
+        header_seal: slice_to_bytes64(raw, 0),
+        chained_root: slice_to_bytes32(raw, meta.proof_off - 32),
+        fec_root: root,
+    })
+}
+
+/// Decodes the shared `BTAP_TYPE_BLOCK_SHREDS = 7` wire payload into a `ShredLeafSet`.
+/// Enforces strict bounds on every length before allocation (zero panics on hostile inputs).
+pub fn parse_shred_leaf_set_payload(raw: [u8]) -> Option<ShredLeafSet> {
+    let r = std.bytes.Reader.new(raw)
+    let .Some(slot) = r.u64_le() else { return .None }
+    let .Some(tick_fec_set_index) = r.u32_le() else { return .None }
+    let .Some(tick_shred_index_in_set) = r.u32_le() else { return .None }
+    let .Some(blockhash_offset) = r.u32_le() else { return .None }
+    let .Some(tick_shred_len_u16) = r.u16_le() else { return .None }
+    let tick_shred_len = tick_shred_len_u16.to_u64()
+    if tick_shred_len > SHRED_SIZE || tick_shred_len > r.remaining() {
+        return .None
+    }
+    let .Some(tick_slice) = r.take(tick_shred_len) else { return .None }
+    let tick_shred_bytes = copy_slice_vec(tick_slice)
+
+    let .Some(tick_branch_len_u8) = r.u8() else { return .None }
+    let tick_branch_len = tick_branch_len_u8.to_u64()
+    if tick_branch_len > 32 || tick_branch_len * (1 + MERKLE_STEP_BYTES) > r.remaining() {
+        return .None
+    }
+    let tick_branch: Vec<MerkleBranchStep> = Vec.with_capacity(tick_branch_len)
+    for _ in 0u64..tick_branch_len {
+        let .Some(ir) = r.u8() else { return .None }
+        let .Some(sib) = r.take(MERKLE_STEP_BYTES) else { return .None }
+        tick_branch.push(MerkleBranchStep {
+            sibling: slice_to_bytes20(sib, 0),
+            is_right: ir != 0,
+        })
+    }
+
+    let .Some(num_data_u16) = r.u16_le() else { return .None }
+    let num_data = num_data_u16.to_u64()
+    if num_data > MAX_DATA_SHREDS {
+        return .None
+    }
+    let min_per_shred: u64 = 4 + 4 + 32 + 64 + 1 + 2
+    if num_data * min_per_shred > r.remaining() {
+        return .None
+    }
+    let cap = if num_data > 4096 { 4096u64 } else { num_data }
+    let data_shreds: Vec<StoredDataShredLeaf> = Vec.with_capacity(cap)
+    for _ in 0u64..num_data {
+        let .Some(fec_set_index) = r.u32_le() else { return .None }
+        let .Some(shred_index_in_set) = r.u32_le() else { return .None }
+        let .Some(fr_slice) = r.take(32) else { return .None }
+        let fec_root = slice_to_bytes32(fr_slice, 0)
+        let .Some(fs_slice) = r.take(64) else { return .None }
+        let fec_seal = slice_to_bytes64(fs_slice, 0)
+        let .Some(br_len_u8) = r.u8() else { return .None }
+        let br_len = br_len_u8.to_u64()
+        if br_len > 32 || br_len * (1 + MERKLE_STEP_BYTES) > r.remaining() {
+            return .None
+        }
+        let branch: Vec<MerkleBranchStep> = Vec.with_capacity(br_len)
+        for _ in 0u64..br_len {
+            let .Some(ir) = r.u8() else { return .None }
+            let .Some(sib) = r.take(MERKLE_STEP_BYTES) else { return .None }
+            branch.push(MerkleBranchStep {
+                sibling: slice_to_bytes20(sib, 0),
+                is_right: ir != 0,
+            })
+        }
+        let .Some(shred_len_u16) = r.u16_le() else { return .None }
+        let shred_len = shred_len_u16.to_u64()
+        if shred_len > SHRED_SIZE || shred_len > r.remaining() {
+            return .None
+        }
+        let .Some(sb_slice) = r.take(shred_len) else { return .None }
+        let shred_bytes = copy_slice_vec(sb_slice)
+        data_shreds.push(StoredDataShredLeaf {
+            fec_set_index,
+            shred_index_in_set,
+            fec_root,
+            fec_seal,
+            branch: move branch,
+            shred_bytes: move shred_bytes,
+        })
+    }
+
+    if r.remaining() != 0 {
+        return .None
+    }
+
+    .Some(ShredLeafSet {
+        slot,
+        tick_fec_set_index,
+        tick_shred_index_in_set,
+        blockhash_offset,
+        tick_shred_bytes: move tick_shred_bytes,
+        tick_branch: move tick_branch,
+        data_shreds: move data_shreds,
+    })
+}
+
+/// Encodes a `ShredLeafSet` into the exact `BTAP_TYPE_BLOCK_SHREDS = 7` wire payload.
+pub fn encode_shred_leaf_set_payload(rec: ShredLeafSet) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(rec.slot)
+    out.push_u32_le(rec.tick_fec_set_index)
+    out.push_u32_le(rec.tick_shred_index_in_set)
+    out.push_u32_le(rec.blockhash_offset)
+    out.push_u16_le(rec.tick_shred_bytes.len().to_u16())
+    out.push_bytes(rec.tick_shred_bytes.view_of())
+    out.push_byte(rec.tick_branch.len().to_u8())
+    for i in 0u64..rec.tick_branch.len() {
+        let st = rec.tick_branch[i]
+        out.push_byte(if st.is_right { 1u8 } else { 0u8 })
+        out.push_bytes(st.sibling)
+    }
+    out.push_u16_le(rec.data_shreds.len().to_u16())
+    for i in 0u64..rec.data_shreds.len() {
+        let ds = rec.data_shreds[i]
+        out.push_u32_le(ds.fec_set_index)
+        out.push_u32_le(ds.shred_index_in_set)
+        out.push_bytes(ds.fec_root)
+        out.push_bytes(ds.fec_seal)
+        out.push_byte(ds.branch.len().to_u8())
+        for j in 0u64..ds.branch.len() {
+            let st = ds.branch[j]
+            out.push_byte(if st.is_right { 1u8 } else { 0u8 })
+            out.push_bytes(st.sibling)
+        }
+        out.push_u16_le(ds.shred_bytes.len().to_u16())
+        out.push_bytes(ds.shred_bytes.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

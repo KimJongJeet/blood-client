@@ -4,7 +4,7 @@
 # Supports standalone local operation and Docker container execution:
 #   bloodclient verify      Headless P2P slot/shred/Ed25519/PoH verification telemetry
 #   bloodclient replay      Blood sBPF VM replay runner or test suite
-#   bloodclient state       Boot blood-state Level 3 NVMe RocksDB state engine
+#   bloodclient state       Start the database and its RPC (state/)
 #   bloodclient edge        Boot blood-edge Push-Edge & Regional Write-Relay
 #   bloodclient bench       Reproducible RPC & REST latency benchmark
 #   bloodclient amm-verify  Verify byte-reproducible mainnet Blood AMM sBPF v3 ELF
@@ -30,7 +30,7 @@ Usage:
 Commands:
   verify [--duration SEC]        Start headless blood-node and print live slot/shred/Ed25519/PoH telemetry
   replay [--test]                Run Blood SVM sBPF replay binary (or --test to run svm/blood.sh test)
-  state                          Boot blood-state Level 3 NVMe engine
+  state [serve|fastload|health]  Start the database and its RPC, or load a snapshot into it (state/README.md)
   edge                           Boot blood-edge Push-Edge & Regional Write-Relay
   bench [URL] [--runs N]         Run reproducible RPC & /v1 latency benchmark (default: https://node.bloodclient.app/state/rpc)
   amm-verify [--rpc URL]         Build Blood AMM sBPF v3 ELF and sha256-verify against mainnet program
@@ -220,14 +220,13 @@ cmd_state() {
   local state_bin=""
   if ! state_bin="$(find_bin "${BLOOD_STATE_BIN:-}" \
     "/usr/local/bin/blood-state" \
-    "${REPO_ROOT:+${REPO_ROOT}/state/target/release/blood-state}" \
-    "${REPO_ROOT:+${REPO_ROOT}/state/target/debug/blood-state}" \
+    "${STATE_WORK:-${HOME:-/tmp}/.cache/blood-state/main}/bin/blood-state" \
     "$(command -v blood-state 2>/dev/null || true)")"; then
     cat >&2 <<'EOF'
 blood-state binary not found.
 
-Build from source on Linux (with liburing-dev installed):
-  cargo build --release --manifest-path state/Cargo.toml --features io-uring
+Build it on Linux, with Blood 0.0.28:
+  bash state/blood.sh build
 EOF
     exit 1
   fi
@@ -236,7 +235,7 @@ EOF
     "${state_bin}" \
     "${STATE_HOST:-127.0.0.1}" \
     "${STATE_PORT:-8090}" \
-    "${STATE_DIR:-/data/level3/rocksdb}" \
+    "${STATE_DIR:-/data/db}" \
     "${NODE_URL:-http://127.0.0.1:8080}"
   exec "${state_bin}" "$@"
 }

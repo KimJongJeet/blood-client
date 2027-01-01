@@ -1,0 +1,182 @@
+namespace state_app
+
+/// The window of a client that has not said otherwise (RFC 9113, 6.9.2).
+pub const H2_FIRST_WINDOW: i64 = 65_535
+/// No window is wider (RFC 9113, 6.9.1).
+pub const H2_WIDEST_WINDOW: i64 = 2_147_483_647
+/// So much of a gRPC connection waits for the socket at most. The rest waits in the queue of its stream,
+/// which ends a stream that reads too slowly, and says so.
+pub const GRPC_SOCKET_AHEAD_BYTES: u64 = 4_194_304
+
+/// The time of day: what the gRPC streams write into `created_at`. (`Clock.now` counts from the start of the
+/// machine.)
+pub fn clock_wall_ns() -> u64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    if t.ns > 0i64 { t.ns.to_u64() } else { 0u64 }
+}
+
+/// What one HTTP/2 stream still has to get.
+priv struct H2StreamOut {
+    sid: u32
+    window: i64
+    data: std.bytes.Bytes
+    /// So much of `data` is sent.
+    at: u64
+    trailers: Option<Vec<u8>>
+}
+
+/// Sends the answers of one HTTP/2 connection no faster than its client allows: a client ends the whole
+/// connection when more comes than its windows have room for, or a frame above 16 KiB.
+pub struct H2Sender {
+    window: i64
+    first_window: i64
+    streams: Vec<H2StreamOut>
+}
+
+pub fn H2Sender.new() -> H2Sender {
+    H2Sender { window: H2_FIRST_WINDOW, first_window: H2_FIRST_WINDOW, streams: [] }
+}
+
+priv fn h2_out_index(s: H2Sender, sid: u32) -> Option<u64> {
+    for i in 0u64..s.streams.len() {
+        if s.streams[i].sid == sid { return .Some(i) }
+    }
+    .None
+}
+
+/// The client has opened stream `sid`.
+pub fn H2Sender.open(mut s: H2Sender, sid: u32) {
+    if h2_out_index(s, sid) is .Some(_) { return }
+    let window = s.first_window
+    s.streams.push(H2StreamOut { sid, window, data: std.bytes.Bytes.new(), at: 0u64, trailers: .None })
+}
+
+/// Nobody reads stream `sid` any more.
+pub fn H2Sender.forget(mut s: H2Sender, sid: u32) {
+    if h2_out_index(s, sid) is .Some(i) {
+        let _ = try s.streams.swap_remove(i)
+    }
+}
+
+/// The number of streams that are open or still have something to get.
+pub fn H2Sender.open_streams(s: H2Sender) -> u64 {
+    s.streams.len()
+}
+
+/// So many bytes of stream `sid` wait for room.
+pub fn H2Sender.waiting(s: H2Sender, sid: u32) -> u64 {
+    match h2_out_index(s, sid) {
+        .Some(i) => s.streams[i].data.len() - s.streams[i].at,
+        .None => 0u64,
+    }
+}
+
+/// Takes the settings of the client. `false`: they break the protocol.
+pub fn H2Sender.take_settings(mut s: H2Sender, payload: [u8]) -> bool {
+    let .Ok(pairs) = try http.h2_parse_settings(payload) else { return false }
+    for pair in pairs {
+        if pair.0 == http.H2_SETTINGS_INITIAL_WINDOW_SIZE {
+            let next = pair.1.to_i64()
+            let more = next - s.first_window
+            s.first_window = next
+            // Counts for the open streams too, and can make their windows negative (6.9.2).
+            for i in 0u64..s.streams.len() {
+                s.streams[i].window += more
+                if s.streams[i].window > H2_WIDEST_WINDOW { return false }
+            }
+        }
+    }
+    true
+}
+
+/// The client has room for more, on stream `sid` or (0) on the whole connection. `false`: that breaks the
+/// protocol.
+pub fn H2Sender.widen(mut s: H2Sender, sid: u32, payload: [u8]) -> bool {
+    let .Ok(more) = try http.h2_parse_window_update(payload) else { return false }
+    if sid == 0u32 {
+        s.window += more.to_i64()
+        return s.window <= H2_WIDEST_WINDOW
+    }
+    // Of a stream that has just ended an update may still come.
+    let .Some(i) = h2_out_index(s, sid) else { return true }
+    s.streams[i].window += more.to_i64()
+    s.streams[i].window <= H2_WIDEST_WINDOW
+}
+
+/// Sends what stream `i` has and the windows have room for. `true`: the stream has ended and is gone.
+priv fn h2_send_waiting(mut s: H2Sender, i: u64, mut outbox: std.bytes.Bytes) -> bool {
+    let sid = s.streams[i].sid
+    loop {
+        let from = s.streams[i].at
+        let left = s.streams[i].data.len() - from
+        let room = std.num.min(s.window, s.streams[i].window)
+        if left == 0u64 || room <= 0i64 { break }
+        let n = std.num.min(std.num.min(left, room.to_u64()), http.H2_DEFAULT_MAX_FRAME_SIZE)
+        outbox.push_u24_be(n.to_u32())
+        outbox.push_byte(http.H2_FRAME_DATA)
+        outbox.push_byte(0u8)
+        outbox.push_u32_be(sid)
+        outbox.push_bytes(s.streams[i].data.view_range(from, from + n))
+        s.streams[i].at = from + n
+        s.streams[i].window -= n.to_i64()
+        s.window -= n.to_i64()
+    }
+    if s.streams[i].at < s.streams[i].data.len() { return false }
+    s.streams[i].data.clear()
+    s.streams[i].at = 0u64
+    if s.streams[i].trailers is .Some(end) {
+        outbox.push_bytes(end.view_of())
+    } else {
+        return false
+    }
+    let _ = try s.streams.swap_remove(i)
+    true
+}
+
+/// Sends one gRPC message to stream `sid`, or as much of it as there is room for. The rest follows.
+pub fn H2Sender.send(mut s: H2Sender, sid: u32, message: [u8], mut outbox: std.bytes.Bytes) {
+    let .Some(i) = h2_out_index(s, sid) else { return }
+    if s.streams[i].trailers is .Some(_) { return }
+    s.streams[i].data.push_bytes(http.grpc_frame_encode(message).view_of())
+    let _ = h2_send_waiting(mut s, i, mut outbox)
+}
+
+/// Ends stream `sid` with the frame `trailers`, after everything that it still has to get.
+pub fn H2Sender.finish(mut s: H2Sender, sid: u32, trailers: [u8], mut outbox: std.bytes.Bytes) {
+    let .Some(i) = h2_out_index(s, sid) else {
+        outbox.push_bytes(trailers)
+        return
+    }
+    if s.streams[i].trailers is .Some(_) { return }
+    s.streams[i].trailers = .Some(trailers.to_vec())
+    let _ = h2_send_waiting(mut s, i, mut outbox)
+}
+
+/// Sends an answer that is written as frames already: a head, data and trailers.
+pub fn H2Sender.send_answer(mut s: H2Sender, sid: u32, frames: [u8], mut outbox: std.bytes.Bytes) {
+    s.open(sid)
+    let .Some(i) = h2_out_index(s, sid) else { return }
+    let at: u64 = 0u64
+    while at + http.H2_FRAME_HEADER_LEN <= frames.len() {
+        let body = at + http.H2_FRAME_HEADER_LEN
+        let end = std.num.min(body + (std.bytes.load_u32_be(frames, at) >> 8u32).to_u64(), frames.len())
+        if frames[at + 3u64] == http.H2_FRAME_DATA {
+            s.streams[i].data.push_bytes(frames[body..end])
+        } else if (frames[at + 4u64] & http.H2_FLAG_END_STREAM) != 0u8 {
+            s.streams[i].trailers = .Some(frames[at..end].to_vec())
+        } else {
+            outbox.push_bytes(frames[at..end])
+        }
+        at = end
+    }
+    let _ = h2_send_waiting(mut s, i, mut outbox)
+}
+
+/// Sends what there is room for since the client has read on.
+pub fn H2Sender.send_on(mut s: H2Sender, mut outbox: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    while i < s.streams.len() {
+        // Another stream takes the place of one that has ended.
+        if !h2_send_waiting(mut s, i, mut outbox) { i += 1u64 }
+    }
+}

@@ -1,0 +1,94 @@
+/// The light copy that stands in while a thread judges a layer.
+namespace tap
+
+priv const SA: codec.Key = codec.Key { bytes: [0x21u8; 32] }
+priv const SB: codec.Key = codec.Key { bytes: [0x22u8; 32] }
+priv const SC: codec.Key = codec.Key { bytes: [0x23u8; 32] }
+priv const SD: codec.Key = codec.Key { bytes: [0x24u8; 32] }
+priv const STABLE: codec.Key = codec.Key { bytes: [0x25u8; 32] }
+
+priv fn sh(slot: u64) -> codec.Key {
+    let b: [u8; 32] = [7u8; 32]
+    b[0] = (slot & 0xff).to_u8()
+    codec.Key { bytes: b }
+}
+
+priv fn a_block(slot: u64, parent_slot: u64, keys: [codec.Key], move unnamed: Vec<OpenLookup>) -> ChainNews {
+    ChainNews.Block {
+        of: BlockNews {
+            slot,
+            parent_slot,
+            blockhash: sh(slot),
+            written_keys: keys.to_vec(),
+            is_complete: unnamed.is_empty(),
+            appended: if slot == 204u64 { [(STABLE, [SC, SD])] } else { [] },
+            unnamed: move unnamed,
+        },
+    }
+}
+
+/// Everything that the readers' view takes from it.
+priv fn seen(e: ExactState) -> str {
+    let missing = e.missing_block() ?? 0u64
+    let h = e.heal_counters()
+    "${e.exact_slot} ${e.base_slot} ${e.contiguous_slot} ${e.tip_slot} ${e.lost_count()} ${e.covers_all()} ${e.lists_exact()} $missing ${e.step_count()} ${e.full_slot_value()} ${h.accounts} ${h.changed} ${h.unclear_blocks}"
+}
+
+priv fn read_at(e: ExactState, key: codec.Key) -> u64 {
+    match try e.account_read_slot([key], .None, .None) {
+        .Ok(at) => at,
+        .Err(_) => 0u64,
+    }
+}
+
+test "stand-in: a layer that is judged on the side leaves the same as one that is judged in its place" {
+    let here = ExactState.new(200, 100)
+    let away = ExactState.new(200, 100)
+    let early: Vec<ChainNews> = [a_block(201, 200, [SA], []), a_block(202, 201, [SB], []), a_block(203, 202, [SA, SC], [])]
+    let late: Vec<ChainNews> = [
+        a_block(204, 203, [SB], []),
+        a_block(205, 204, [SD], [OpenLookup { table: STABLE, indexes: [1u8] }]),
+        a_block(206, 205, [SA], []),
+    ]
+    for i in 0u64..early.len() {
+        here.hear(early[i])
+        away.hear(early[i])
+    }
+
+    // On the side: the stand-in answers like the real one, and goes on hearing.
+    let light = away.stand_in()
+    assert seen(light) == seen(away)
+    let _ = away.step_layer(100, 203, [SA, SB, SC])
+    for i in 0u64..late.len() { light.hear(late[i]) }
+    assert light.exact_slot == 200 && light.tip_slot == 206 && light.contiguous_slot == 204
+    for i in 0u64..late.len() { away.hear(late[i]) }
+
+    // In its place: the blocks are there before the layer is.
+    for i in 0u64..late.len() { here.hear(late[i]) }
+    assert seen(light) == seen(here)
+    let _ = here.step_layer(100, 203, [SA, SB, SC])
+
+    assert seen(away) == seen(here)
+    assert away.exact_slot == 203 && away.contiguous_slot == 204 && away.heal_counters().unclear_blocks == 1
+    for k in [SA, SB, SC, SD] { assert read_at(away, k) == read_at(here, k) }
+    assert away.encode_meta() == here.encode_meta()
+
+    // The table is long enough now. Both name the block, and the chain goes on.
+    let tables: Map<codec.Key, (u64, Vec<codec.Key>)> = Map.new()
+    tables.insert(STABLE, (203, []))
+    assert away.name_open_blocks(tables).len() == 1 && here.name_open_blocks(tables).len() == 1
+    assert away.contiguous_slot == 206 && seen(away) == seen(here)
+}
+
+test "stand-in: a fork that is given up is given up in both" {
+    let e = ExactState.new(200, 100)
+    e.hear(a_block(201, 200, [SA], []))
+    let light = e.stand_in()
+    let news: Vec<ChainNews> = [a_block(202, 201, [SB], []), ChainNews.Rewind { parent_slot: 201 }, a_block(203, 201, [SC], [])]
+    for i in 0u64..news.len() {
+        light.hear(news[i])
+        e.hear(news[i])
+    }
+    assert seen(light) == seen(e)
+    assert e.tip_slot == 203 && e.contiguous_slot == 203 && read_at(e, SB) == 203 && read_at(e, SC) == 200
+}

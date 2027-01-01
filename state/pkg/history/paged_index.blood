@@ -1,0 +1,2549 @@
+/// Disk-backed 16 KiB-paged sorted volume index formats (`BSGI` v1, `BSLI` v1, `BSEI` v1),
+/// compact in-RAM page tables, embedded 10-bit/key Bloom filter, and k-way streaming mergers.
+///
+/// Shared page envelope (12 bytes):
+///   [0]      compression u8 (`0` = raw, `1` = `pack.lz4_compress_prepended`)
+///   [1..4]   reserved [u8; 3] (`0, 0, 0`)
+///   [4..8]   row_count u32 LE (`>= 1`)
+///   [8..12]  page_crc32c u32 LE over header bytes `[0..8]` + payload bytes
+///
+/// `BSGI` v1 (`sigs.bsgi` / `sigs_r<k>.bsgi`):
+///   - Sorted by `(sig_prefix8 ASC, slot_offset DESC, generation DESC, rank ASC)`.
+///   - 24 bytes/entry: `sig_prefix8(8) || slot_offset(4) || rank(4) || tx_idx(4) || generation(4)`.
+///   - Layout: Header(8: `"BSGI"`, v1) | Pages | PageDir(`page_count * 20B`) | Bloom(`bloom_len`) | Footer(48B).
+///   - Footer(48B): `entry_count(8) || page_count(8) || index_offset(8) || bloom_offset(8) || bloom_len(8) || dir_crc32c(4) || "BSGI"(4)`.
+///   - `dir_crc32c` covers `Header(8) || PageDir || Bloom || Footer[0..40]`.
+///
+/// `BSLI` v1 (`lists.bsli` / `lists_r<k>.bsli`):
+///   - Sorted by `(addr[32] ASC, slot_offset DESC, generation DESC)`.
+///   - Prefix-compressed `addr[32]` groups inside 16 KiB pages:
+///     `addr[32] || posting_count(4) || [slot_offset(4) || generation(4) || rank_count(4) || ranks[rank_count * 4]]`.
+///   - Hot addresses cleanly span multiple consecutive 16 KiB pages.
+///   - Layout: Header(8: `"BSLI"`, v1) | Pages | PageDir(`page_count * 20B`) | Footer(32B).
+///   - Footer(32B): `entry_count(8) || page_count(8) || index_offset(8) || dir_crc32c(4) || "BSLI"(4)`.
+///
+/// `BSEI` v1 (`effects.bsei` / `effects_r<k>.bsei`):
+///   - Sorted ascending by unique `effect_key(slot_offset, rank): u64`.
+///   - 56 bytes/entry: `effect_key(8) || offset(8) || len(4) || generation(4) || blockhash(32)`.
+///   - Layout: Header(8: `"BSEI"`, v1) | Pages | PageDir(`page_count * 20B`) | Footer(32B).
+///   - Footer(32B): `entry_count(8) || page_count(8) || index_offset(8) || dir_crc32c(4) || "BSEI"(4)`.
+namespace history
+
+pub const PAGED_INDEX_PAGE_BYTES: u64 = 16_384u64
+pub const PAGED_INDEX_VERSION: u32 = 1u32
+
+pub const BSGI_MAGIC: [u8; 4] = [66u8, 83u8, 71u8, 73u8] // "BSGI"
+pub const BSLI_MAGIC: [u8; 4] = [66u8, 83u8, 76u8, 73u8] // "BSLI"
+pub const BSEI_MAGIC: [u8; 4] = [66u8, 83u8, 69u8, 73u8] // "BSEI"
+
+priv const PAGED_COMP_RAW: u8 = 0u8
+priv const PAGED_COMP_LZ4: u8 = 1u8
+
+priv const PAGED_HEADER_LEN: u64 = 8u64
+priv const PAGED_PAGE_HEADER_LEN: u64 = 12u64
+priv const PAGED_DIR_ENTRY_LEN: u64 = 20u64
+priv const BSGI_FOOTER_LEN: u64 = 48u64
+priv const BSLI_FOOTER_LEN: u64 = 32u64
+priv const BSEI_FOOTER_LEN: u64 = 32u64
+
+priv const BSGI_ENTRY_LEN: u64 = 24u64
+priv const BSEI_ENTRY_LEN: u64 = 56u64
+
+priv const BSGI_BLOOM_BITS_PER_KEY: u64 = 10u64
+priv const BSGI_BLOOM_PROBES: u64 = 7u64
+priv const BSGI_BLOOM_MIN_BYTES: u64 = 8u64
+priv const BSGI_BLOOM_SEED_XOR: u64 = 0x9e37_79b9_7f4a_7c15u64
+
+priv const PAGED_MAX_PAGES: u64 = 16_777_216u64
+priv const PAGED_MAX_BLOOM_BYTES: u64 = 268_435_456u64
+priv const PAGED_MAX_PAGE_STORED_LEN: u64 = 16_777_216u64
+priv const PAGED_MAX_PAGE_UNCOMPRESSED_LEN: u64 = 33_554_432u64
+priv const PAGED_WRITE_FLUSH_BYTES: u64 = 262_144u64
+
+// ============================================================================
+// Public Page Directory & In-RAM Metadata Types
+// ============================================================================
+
+/// Compact 20-byte logical page directory entry for `BSGI` (~682 txs/page).
+@derive(Copy, Eq)
+pub struct SigPageEntry {
+    pub first_prefix8: u64
+    pub offset: u64
+    pub stored_len: u32
+}
+
+/// Compact in-RAM metadata for one `BSGI` file (page directory + embedded Bloom filter).
+pub struct PagedSigIndexMeta {
+    pub file_name: str
+    pub file_len: u64
+    pub dir_crc32c: u32
+    pub entry_count: u64
+    pub pages: Vec<SigPageEntry>
+    pub bloom: Vec<u8>
+}
+
+/// Compact 20-byte logical page directory entry for `BSLI`.
+@derive(Copy, Eq)
+pub struct ListPageEntry {
+    pub first_addr_prefix8: u64
+    pub offset: u64
+    pub stored_len: u32
+}
+
+/// Compact in-RAM metadata for one `BSLI` file (page directory + slot_offset range).
+pub struct PagedListIndexMeta {
+    pub file_name: str
+    pub file_len: u64
+    pub dir_crc32c: u32
+    pub entry_count: u64
+    pub min_slot_offset: u32
+    pub max_slot_offset: u32
+    pub pages: Vec<ListPageEntry>
+}
+
+/// Compact 20-byte logical page directory entry for `BSEI`.
+@derive(Copy, Eq)
+pub struct EffectPageEntry {
+    pub first_key: u64
+    pub offset: u64
+    pub stored_len: u32
+}
+
+/// Compact in-RAM metadata for one `BSEI` file (page directory only).
+pub struct PagedEffectIndexMeta {
+    pub file_name: str
+    pub file_len: u64
+    pub dir_crc32c: u32
+    pub entry_count: u64
+    pub pages: Vec<EffectPageEntry>
+}
+
+/// Pair used internally when streaming/merging `(addr, posting)` tuples.
+pub struct AddrPostingRow {
+    pub addr: codec.Key
+    pub posting: AddrPosting
+}
+
+/// Pair used internally when streaming/merging `(effect_key, EffectLoc)` tuples.
+@derive(Copy, Eq)
+pub struct EffectIndexRow {
+    pub key: u64
+    pub loc: EffectLoc
+}
+
+pub fn clone_paged_sig_meta(m: PagedSigIndexMeta) -> PagedSigIndexMeta {
+    PagedSigIndexMeta {
+        file_name: m.file_name.clone(),
+        file_len: m.file_len,
+        dir_crc32c: m.dir_crc32c,
+        entry_count: m.entry_count,
+        pages: m.pages.clone(),
+        bloom: m.bloom.clone(),
+    }
+}
+
+pub fn clone_paged_list_meta(m: PagedListIndexMeta) -> PagedListIndexMeta {
+    PagedListIndexMeta {
+        file_name: m.file_name.clone(),
+        file_len: m.file_len,
+        dir_crc32c: m.dir_crc32c,
+        entry_count: m.entry_count,
+        min_slot_offset: m.min_slot_offset,
+        max_slot_offset: m.max_slot_offset,
+        pages: m.pages.clone(),
+    }
+}
+
+pub fn clone_paged_effect_meta(m: PagedEffectIndexMeta) -> PagedEffectIndexMeta {
+    PagedEffectIndexMeta {
+        file_name: m.file_name.clone(),
+        file_len: m.file_len,
+        dir_crc32c: m.dir_crc32c,
+        entry_count: m.entry_count,
+        pages: m.pages.clone(),
+    }
+}
+
+// ============================================================================
+// Shared Low-Level Helpers (Key Comparison, Bloom Filter, Page Envelope)
+// ============================================================================
+
+/// Big-endian first 8 bytes of a 32-byte address, monotonic with lexicographical byte order.
+pub fn addr_prefix8_be(addr: codec.Key) -> u64 {
+    std.bytes.load_u64_be(addr.bytes, 0u64)
+}
+
+pub fn cmp_addr_key(a: codec.Key, b: codec.Key) -> std.Ordering {
+    std.bytes.cmp(a.bytes, b.bytes)
+}
+
+priv fn magic4_eq(buf: [u8], off: u64, expected: [u8; 4]) -> bool {
+    if off + 4u64 > buf.len() {
+        return false
+    }
+    buf[off] == expected[0]
+        && buf[off + 1u64] == expected[1]
+        && buf[off + 2u64] == expected[2]
+        && buf[off + 3u64] == expected[3]
+}
+
+priv fn bsgi_bloom_size_bytes(key_count: u64) -> u64 {
+    if key_count == 0u64 {
+        return 0u64
+    }
+    let bits: u64 = key_count.saturating_mul(BSGI_BLOOM_BITS_PER_KEY)
+    let bytes: u64 = (bits.saturating_add(7u64)) / 8u64
+    if bytes < BSGI_BLOOM_MIN_BYTES {
+        BSGI_BLOOM_MIN_BYTES
+    } else if bytes > PAGED_MAX_BLOOM_BYTES {
+        PAGED_MAX_BLOOM_BYTES
+    } else {
+        bytes
+    }
+}
+
+/// Inserts `sig_prefix8` into a 10-bit/key double-hashed Bloom filter using `std.hash.mix64`.
+pub fn bsgi_bloom_insert(mut bloom: Vec<u8>, sig_prefix8: u64) {
+    let nbytes: u64 = bloom.len()
+    if nbytes == 0u64 {
+        return
+    }
+    let nbits: u64 = nbytes * 8u64
+    let h1: u64 = std.hash.mix64(sig_prefix8)
+    let h2: u64 = std.hash.mix64(h1 ^ BSGI_BLOOM_SEED_XOR) | 1u64
+    let k: u64 = 0u64
+    while k < BSGI_BLOOM_PROBES {
+        let bit_idx: u64 = h1.wrapping_add(k.wrapping_mul(h2)) % nbits
+        let byte_idx: u64 = bit_idx >> 3u64
+        let mask: u8 = 1u8 << (bit_idx & 7u64).to_u8()
+        bloom[byte_idx] = bloom[byte_idx] | mask
+        k = k + 1u64
+    }
+}
+
+/// Tests whether `sig_prefix8` may be present in `bloom` (zero false negatives, >99% rejection on misses).
+pub fn bsgi_bloom_may_contain(bloom: [u8], sig_prefix8: u64) -> bool {
+    let nbytes: u64 = bloom.len()
+    if nbytes == 0u64 {
+        return false
+    }
+    let nbits: u64 = nbytes * 8u64
+    let h1: u64 = std.hash.mix64(sig_prefix8)
+    let h2: u64 = std.hash.mix64(h1 ^ BSGI_BLOOM_SEED_XOR) | 1u64
+    let k: u64 = 0u64
+    while k < BSGI_BLOOM_PROBES {
+        let bit_idx: u64 = h1.wrapping_add(k.wrapping_mul(h2)) % nbits
+        let byte_idx: u64 = bit_idx >> 3u64
+        let mask: u8 = 1u8 << (bit_idx & 7u64).to_u8()
+        if (bloom[byte_idx] & mask) == 0u8 {
+            return false
+        }
+        k = k + 1u64
+    }
+    true
+}
+
+/// Encodes one page (12-byte header with `page_crc32c` + raw or LZ4-prepended payload) into `out`
+/// and returns its total `stored_len`.
+priv fn append_encoded_page(mut out: std.bytes.Bytes, row_count: u32, raw_page: [u8]) -> u32 {
+    let compressed: Vec<u8> = pack.lz4_compress_prepended(raw_page)
+    let use_lz4: bool = compressed.len() < raw_page.len()
+    let payload: [u8] = if use_lz4 { compressed.view_of() } else { raw_page }
+    let comp_flag: u8 = if use_lz4 { PAGED_COMP_LZ4 } else { PAGED_COMP_RAW }
+    let hdr_prefix: [u8; 8] = [comp_flag, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    std.bytes.store_u32_le_slice(mut hdr_prefix, 4u64, row_count)
+    let page_crc: u32 = hash.crc32c_update(0u32, hdr_prefix[0..8])
+    page_crc = hash.crc32c_update(page_crc, payload)
+
+    out.push_bytes(hdr_prefix[0..8])
+    out.push_u32_le(page_crc)
+    if !payload.is_empty() {
+        out.push_bytes(payload)
+    }
+    (PAGED_PAGE_HEADER_LEN + payload.len()).to_u32()
+}
+
+/// Verifies `page_crc32c` and decompresses (if LZ4) a single encoded page slice.
+priv fn decode_paged_block(page_raw: [u8]) -> (u32, Vec<u8>) fails { HistoryError } {
+    if page_raw.len() < PAGED_PAGE_HEADER_LEN {
+        fail HistoryError.Corrupt { msg: "paged index page shorter than 12-byte header" }
+    }
+    let comp_flag: u8 = page_raw[0]
+    if page_raw[1] != 0u8 || page_raw[2] != 0u8 || page_raw[3] != 0u8 {
+        fail HistoryError.Corrupt { msg: "paged index non-zero reserved header bytes" }
+    }
+    let row_count: u32 = std.bytes.load_u32_le(page_raw, 4u64)
+    if row_count == 0u32 {
+        fail HistoryError.Corrupt { msg: "paged index zero row_count" }
+    }
+    let expected_crc: u32 = std.bytes.load_u32_le(page_raw, 8u64)
+    let payload: [u8] = page_raw[PAGED_PAGE_HEADER_LEN..page_raw.len()]
+    let actual_crc: u32 = hash.crc32c_update(0u32, page_raw[0u64..8u64])
+    actual_crc = hash.crc32c_update(actual_crc, payload)
+    if actual_crc != expected_crc {
+        fail HistoryError.Corrupt { msg: "paged index page crc32c mismatch" }
+    }
+    if comp_flag == PAGED_COMP_RAW {
+        return (row_count, std.slice.to_vec(payload))
+    }
+    if comp_flag == PAGED_COMP_LZ4 {
+        let decompressed: Vec<u8> = try {
+            pack.lz4_decompress_prepended(payload, PAGED_MAX_PAGE_UNCOMPRESSED_LEN)?
+        } catch {
+            _ => fail HistoryError.Corrupt { msg: "paged index lz4 decompress failed" },
+        }
+        return (row_count, move decompressed)
+    }
+    fail HistoryError.Corrupt { msg: "paged index unknown compression flag" }
+}
+
+priv fn flush_write_buf(staged: std.sys.AtomicFile, mut wbuf: std.bytes.Bytes) needs { std.sys.Fs } fails { HistoryError } {
+    if wbuf.is_empty() {
+        return
+    }
+    try {
+        std.sys.AtomicFile.write_all(staged, wbuf.view_of())?
+    } catch {
+        e => fail io_err_to_history("paged index write_all", e),
+    }
+    wbuf.clear()
+}
+
+priv fn maybe_flush_write_buf(staged: std.sys.AtomicFile, mut wbuf: std.bytes.Bytes) needs { std.sys.Fs } fails { HistoryError } {
+    if wbuf.len() >= PAGED_WRITE_FLUSH_BYTES {
+        flush_write_buf(staged, mut wbuf)?
+    }
+}
+
+priv fn read_exact_from_fd(fd: std.os.Fd, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { HistoryError } {
+    if len == 0u64 {
+        return []
+    }
+    try {
+        std.sys.Fs.read_exact_at(fd, offset, len)?
+    } catch {
+        e => fail io_err_to_history("paged index read_exact_at", e),
+    }
+}
+
+// ============================================================================
+// 1. `BSGI` v1 (Sorted Paged Signature Prefix Index + 10-bit/key Bloom Filter)
+// ============================================================================
+
+pub fn cmp_sig_index_entry(a: SigIndexEntry, b: SigIndexEntry) -> std.Ordering {
+    if a.sig_prefix8 < b.sig_prefix8 { return std.Ordering.Less }
+    if a.sig_prefix8 > b.sig_prefix8 { return std.Ordering.Greater }
+    if a.slot_offset > b.slot_offset { return std.Ordering.Less }
+    if a.slot_offset < b.slot_offset { return std.Ordering.Greater }
+    if a.generation > b.generation { return std.Ordering.Less }
+    if a.generation < b.generation { return std.Ordering.Greater }
+    if a.rank < b.rank { return std.Ordering.Less }
+    if a.rank > b.rank { return std.Ordering.Greater }
+    if a.tx_idx < b.tx_idx { return std.Ordering.Less }
+    if a.tx_idx > b.tx_idx { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+priv fn flatten_sig_map_sorted(sig_index: std.Map<u64, Vec<SigIndexEntry>>) -> Vec<SigIndexEntry> {
+    let vals: [Vec<SigIndexEntry>] = sig_index.values_view()
+    let total: u64 = 0u64
+    let vi: u64 = 0u64
+    while vi < vals.len() {
+        total = total + vals[vi].len()
+        vi = vi + 1u64
+    }
+    let out: Vec<SigIndexEntry> = Vec.with_capacity<SigIndexEntry>(total)
+    vi = 0u64
+    while vi < vals.len() {
+        let list: [SigIndexEntry] = vals[vi].view_of()
+        let j: u64 = 0u64
+        while j < list.len() {
+            out.push(list[j])
+            j = j + 1u64
+        }
+        vi = vi + 1u64
+    }
+    out.sort_by(cmp_sig_index_entry)
+    out
+}
+
+priv fn decode_bsgi_page_entries(page_raw: [u8]) -> Vec<SigIndexEntry> fails { HistoryError } {
+    let (row_count_u32, raw): (u32, Vec<u8>) = decode_paged_block(page_raw)?
+    let row_count: u64 = row_count_u32.to_u64()
+    if raw.len() != row_count * BSGI_ENTRY_LEN {
+        fail HistoryError.Corrupt { msg: "bsgi page decoded byte length mismatch" }
+    }
+    let view: [u8] = raw.view_of()
+    let entries: Vec<SigIndexEntry> = Vec.with_capacity<SigIndexEntry>(row_count)
+    let i: u64 = 0u64
+    while i < row_count {
+        let off: u64 = i * BSGI_ENTRY_LEN
+        entries.push(SigIndexEntry {
+            sig_prefix8: std.bytes.load_u64_le(view, off),
+            slot_offset: std.bytes.load_u32_le(view, off + 8u64),
+            rank: std.bytes.load_u32_le(view, off + 12u64),
+            tx_idx: std.bytes.load_u32_le(view, off + 16u64),
+            generation: std.bytes.load_u32_le(view, off + 20u64),
+        })
+        i = i + 1u64
+    }
+    entries
+}
+
+/// Page-by-page streaming cursor over a `BSGI` file (holds at most 1 decoded 16 KiB page in RAM).
+struct BsgiRunCursor {
+    path: str
+    pages: Vec<SigPageEntry>
+    next_page: u64
+    buf: Vec<SigIndexEntry>
+    pos: u64
+}
+
+priv fn BsgiRunCursor.new(path: str, pages: Vec<SigPageEntry>) -> BsgiRunCursor {
+    BsgiRunCursor {
+        path: path.clone(),
+        pages: pages.clone(),
+        next_page: 0u64,
+        buf: [],
+        pos: 0u64,
+    }
+}
+
+priv fn BsgiRunCursor.peek(mut c: BsgiRunCursor) -> Option<SigIndexEntry> needs { std.sys.Fs } fails { HistoryError } {
+    while c.pos >= c.buf.len() {
+        if c.next_page >= c.pages.len() {
+            return .None
+        }
+        let pe: SigPageEntry = c.pages[c.next_page]
+        c.next_page = c.next_page + 1u64
+        let raw_page: Vec<u8> = read_slice_at(c.path, pe.offset, pe.stored_len.to_u64())?
+        c.buf = decode_bsgi_page_entries(raw_page.view_of())?
+        c.pos = 0u64
+    }
+    .Some(c.buf[c.pos])
+}
+
+priv fn BsgiRunCursor.advance(mut c: BsgiRunCursor) {
+    if c.pos < c.buf.len() {
+        c.pos = c.pos + 1u64
+    }
+}
+
+priv fn bsgi_heap_less(a: u64, b: u64, heads: Vec<SigIndexEntry>) -> bool {
+    let ord: std.Ordering = cmp_sig_index_entry(heads[a], heads[b])
+    if ord is std.Ordering.Less {
+        true
+    } else if ord is std.Ordering.Greater {
+        false
+    } else {
+        a < b
+    }
+}
+
+priv fn bsgi_heap_sift_up(mut heap: Vec<u64>, start_idx: u64, heads: Vec<SigIndexEntry>) {
+    let idx: u64 = start_idx
+    while idx > 0u64 {
+        let parent: u64 = (idx - 1u64) / 2u64
+        if bsgi_heap_less(heap[idx], heap[parent], heads) {
+            let tmp: u64 = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn bsgi_heap_sift_down(mut heap: Vec<u64>, start_idx: u64, heads: Vec<SigIndexEntry>) {
+    let idx: u64 = start_idx
+    let n: u64 = heap.len()
+    while true {
+        let left: u64 = idx * 2u64 + 1u64
+        if left >= n {
+            break
+        }
+        let best: u64 = left
+        let right: u64 = left + 1u64
+        if right < n && bsgi_heap_less(heap[right], heap[left], heads) {
+            best = right
+        }
+        if bsgi_heap_less(heap[best], heap[idx], heads) {
+            let tmp: u64 = heap[idx]
+            heap[idx] = heap[best]
+            heap[best] = tmp
+            idx = best
+        } else {
+            break
+        }
+    }
+}
+
+/// Writes a compacted `BSGI` v1 file by O(N log K) k-way streaming merge of `run_paths`/`run_metas`
+/// plus the active in-RAM `sig_index` map. Durably commits via `AtomicFile.commit_durable`.
+pub fn write_merged_bsgi(
+    out_path: str,
+    file_name: str,
+    run_paths: Vec<str>,
+    run_metas: Vec<PagedSigIndexMeta>,
+    sig_index: std.Map<u64, Vec<SigIndexEntry>>,
+) -> PagedSigIndexMeta needs { std.sys.Fs } fails { HistoryError } {
+    let active_sorted: Vec<SigIndexEntry> = flatten_sig_map_sorted(sig_index)
+    let active_pos: u64 = 0u64
+
+    let est_entries: u64 = active_sorted.len()
+    let cursors: Vec<BsgiRunCursor> = Vec.with_capacity<BsgiRunCursor>(run_metas.len())
+    let ri: u64 = 0u64
+    while ri < run_metas.len() && ri < run_paths.len() {
+        est_entries = est_entries.saturating_add(run_metas[ri].entry_count)
+        if !run_metas[ri].pages.is_empty() {
+            cursors.push(BsgiRunCursor.new(run_paths[ri], run_metas[ri].pages))
+        }
+        ri = ri + 1u64
+    }
+
+    let bloom_bytes: u64 = bsgi_bloom_size_bytes(est_entries)
+    let bloom: Vec<u8> = Vec.filled(bloom_bytes, 0u8)
+
+    let staged: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(out_path, 420u32)?
+    } catch {
+        e => fail io_err_to_history("write_merged_bsgi create", e),
+    }
+
+    let pages_dir: Vec<SigPageEntry> = []
+    let entry_count: u64 = 0u64
+    let file_len: u64 = 0u64
+    let dir_crc: u32 = 0u32
+
+    let write_err: Option<HistoryError> = try {
+        let header: [u8; 8] = [
+            BSGI_MAGIC[0], BSGI_MAGIC[1], BSGI_MAGIC[2], BSGI_MAGIC[3],
+            0u8, 0u8, 0u8, 0u8,
+        ]
+        std.bytes.store_u32_le_slice(mut header, 4u64, PAGED_INDEX_VERSION)
+
+        let wbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAGED_WRITE_FLUSH_BYTES + 32_768u64)
+        wbuf.push_bytes(header[0..8])
+        let cur_offset: u64 = PAGED_HEADER_LEN
+
+        let page_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAGED_INDEX_PAGE_BYTES + BSGI_ENTRY_LEN)
+        let page_rows: u32 = 0u32
+        let page_first_pfx: u64 = 0u64
+        let has_prev: bool = false
+        let zero_entry: SigIndexEntry = SigIndexEntry {
+            sig_prefix8: 0u64,
+            slot_offset: 0u32,
+            rank: 0u32,
+            tx_idx: 0u32,
+            generation: 0u32,
+        }
+        let prev_entry: SigIndexEntry = zero_entry
+
+        // Initialize min-heap over stream 0 (active_sorted) and streams 1..=cursors.len().
+        let num_streams: u64 = 1u64 + cursors.len()
+        let heads: Vec<SigIndexEntry> = Vec.filled(num_streams, zero_entry)
+        let heap: Vec<u64> = Vec.with_capacity<u64>(num_streams)
+        if active_pos < active_sorted.len() {
+            heads[0] = active_sorted[active_pos]
+            heap.push(0u64)
+            bsgi_heap_sift_up(mut heap, heap.len() - 1u64, heads)
+        }
+        let ci: u64 = 0u64
+        while ci < cursors.len() {
+            let cand_opt: Option<SigIndexEntry> = cursors[ci].peek()?
+            if cand_opt is .Some(cand) {
+                let sid: u64 = ci + 1u64
+                heads[sid] = cand
+                heap.push(sid)
+                bsgi_heap_sift_up(mut heap, heap.len() - 1u64, heads)
+            }
+            ci = ci + 1u64
+        }
+
+        while !heap.is_empty() {
+            let best_sid: u64 = heap[0]
+            let best_entry: SigIndexEntry = heads[best_sid]
+
+            // Advance `best_sid` and rebalance heap root.
+            let still_live: bool = if best_sid == 0u64 {
+                active_pos = active_pos + 1u64
+                if active_pos < active_sorted.len() {
+                    heads[0] = active_sorted[active_pos]
+                    true
+                } else {
+                    false
+                }
+            } else {
+                let cidx: u64 = best_sid - 1u64
+                cursors[cidx].advance()
+                match cursors[cidx].peek()? {
+                    .Some(nxt) => {
+                        heads[best_sid] = nxt
+                        true
+                    },
+                    .None => false,
+                }
+            }
+            if still_live {
+                bsgi_heap_sift_down(mut heap, 0u64, heads)
+            } else {
+                let last_idx: u64 = heap.len() - 1u64
+                heap[0] = heap[last_idx]
+                try { let _ = heap.remove_copy(last_idx)? } catch { std.NotFound => {} }
+                if !heap.is_empty() {
+                    bsgi_heap_sift_down(mut heap, 0u64, heads)
+                }
+            }
+
+            // Skip exact duplicates if any occurred during retry/merge.
+            if has_prev && best_entry == prev_entry {
+                continue
+            }
+            has_prev = true
+            prev_entry = best_entry
+
+            if page_rows == 0u32 {
+                page_first_pfx = best_entry.sig_prefix8
+            }
+            page_buf.push_u64_le(best_entry.sig_prefix8)
+            page_buf.push_u32_le(best_entry.slot_offset)
+            page_buf.push_u32_le(best_entry.rank)
+            page_buf.push_u32_le(best_entry.tx_idx)
+            page_buf.push_u32_le(best_entry.generation)
+            page_rows = page_rows + 1u32
+            entry_count = entry_count + 1u64
+            bsgi_bloom_insert(mut bloom, best_entry.sig_prefix8)
+
+            if page_buf.len() >= PAGED_INDEX_PAGE_BYTES {
+                let stored_len: u32 = append_encoded_page(mut wbuf, page_rows, page_buf.view_of())
+                pages_dir.push(SigPageEntry {
+                    first_prefix8: page_first_pfx,
+                    offset: cur_offset,
+                    stored_len,
+                })
+                cur_offset = cur_offset + stored_len.to_u64()
+                page_buf.clear()
+                page_rows = 0u32
+                maybe_flush_write_buf(staged, mut wbuf)?
+            }
+        }
+
+        if page_rows > 0u32 {
+            let stored_len: u32 = append_encoded_page(mut wbuf, page_rows, page_buf.view_of())
+            pages_dir.push(SigPageEntry {
+                first_prefix8: page_first_pfx,
+                offset: cur_offset,
+                stored_len,
+            })
+            cur_offset = cur_offset + stored_len.to_u64()
+            page_buf.clear()
+        }
+
+        // If deduplication reduced entry_count to 0, drop bloom bytes cleanly.
+        if entry_count == 0u64 && !bloom.is_empty() {
+            bloom = []
+        }
+
+        let index_offset: u64 = cur_offset
+        let page_count: u64 = pages_dir.len()
+        let dir_bytes_len: u64 = page_count * PAGED_DIR_ENTRY_LEN
+        let bloom_offset: u64 = index_offset + dir_bytes_len
+        let actual_bloom_len: u64 = bloom.len()
+
+        // Compute `dir_crc32c` over Header(8) || PageDir || Bloom || Footer[0..40].
+        dir_crc = hash.crc32c_update(0u32, header[0..8])
+        let dir_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dir_bytes_len)
+        let pi: u64 = 0u64
+        while pi < page_count {
+            let pe: SigPageEntry = pages_dir[pi]
+            dir_buf.push_u64_le(pe.first_prefix8)
+            dir_buf.push_u64_le(pe.offset)
+            dir_buf.push_u32_le(pe.stored_len)
+            pi = pi + 1u64
+        }
+        if !dir_buf.is_empty() {
+            dir_crc = hash.crc32c_update(dir_crc, dir_buf.view_of())
+            wbuf.push_bytes(dir_buf.view_of())
+            maybe_flush_write_buf(staged, mut wbuf)?
+        }
+        if actual_bloom_len > 0u64 {
+            dir_crc = hash.crc32c_update(dir_crc, bloom.view_of())
+            flush_write_buf(staged, mut wbuf)?
+            try {
+                std.sys.AtomicFile.write_all(staged, bloom.view_of())?
+            } catch {
+                e => fail io_err_to_history("write_merged_bsgi write bloom", e),
+            }
+        }
+
+        let footer_prefix: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+        footer_prefix.push_u64_le(entry_count)
+        footer_prefix.push_u64_le(page_count)
+        footer_prefix.push_u64_le(index_offset)
+        footer_prefix.push_u64_le(bloom_offset)
+        footer_prefix.push_u64_le(actual_bloom_len)
+        dir_crc = hash.crc32c_update(dir_crc, footer_prefix.view_of())
+
+        wbuf.push_bytes(footer_prefix.view_of())
+        wbuf.push_u32_le(dir_crc)
+        wbuf.push_bytes(BSGI_MAGIC[0..4])
+        flush_write_buf(staged, mut wbuf)?
+
+        file_len = bloom_offset + actual_bloom_len + BSGI_FOOTER_LEN
+        .None
+    } catch {
+        err => .Some(err),
+    }
+
+    if write_err is .Some(err) {
+        std.sys.AtomicFile.abort(move staged)
+        fail err
+    }
+
+    try {
+        std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable)?
+    } catch {
+        e => fail io_err_to_history("write_merged_bsgi commit", e),
+    }
+
+    PagedSigIndexMeta {
+        file_name: file_name.clone(),
+        file_len,
+        dir_crc32c: dir_crc,
+        entry_count,
+        pages: move pages_dir,
+        bloom: move bloom,
+    }
+}
+
+/// Opens a `BSGI` v1 file reading ONLY its 8B header, 48B footer, page directory, and Bloom filter,
+/// verifying `dir_crc32c` and page bounds (zero page-data reads!).
+pub fn open_bsgi_meta(
+    path: str,
+    file_name: str,
+    expected_len: u64,
+    expected_crc: u32,
+) -> PagedSigIndexMeta needs { std.sys.Fs } fails { HistoryError } {
+    if expected_len < PAGED_HEADER_LEN + BSGI_FOOTER_LEN {
+        fail HistoryError.Corrupt { msg: "bsgi file too short: ${path}" }
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_err_to_history("open_bsgi_meta open", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail io_err_to_history("open_bsgi_meta stat", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len != expected_len {
+        fail HistoryError.Corrupt { msg: "bsgi file stat/length mismatch: ${path}" }
+    }
+
+    let hdr: Vec<u8> = read_exact_from_fd(fd, 0u64, PAGED_HEADER_LEN)?
+    if !magic4_eq(hdr.view_of(), 0u64, BSGI_MAGIC) {
+        fail HistoryError.Corrupt { msg: "bsgi bad header magic: ${path}" }
+    }
+    let ver: u32 = std.bytes.load_u32_le(hdr.view_of(), 4u64)
+    if ver != PAGED_INDEX_VERSION {
+        fail HistoryError.Corrupt { msg: "bsgi unsupported version: ${path}" }
+    }
+
+    let footer_off: u64 = expected_len - BSGI_FOOTER_LEN
+    let ftr: Vec<u8> = read_exact_from_fd(fd, footer_off, BSGI_FOOTER_LEN)?
+    let fv: [u8] = ftr.view_of()
+    if !magic4_eq(fv, 44u64, BSGI_MAGIC) {
+        fail HistoryError.Corrupt { msg: "bsgi bad footer magic: ${path}" }
+    }
+    let entry_count: u64 = std.bytes.load_u64_le(fv, 0u64)
+    let page_count: u64 = std.bytes.load_u64_le(fv, 8u64)
+    let index_offset: u64 = std.bytes.load_u64_le(fv, 16u64)
+    let bloom_offset: u64 = std.bytes.load_u64_le(fv, 24u64)
+    let bloom_len: u64 = std.bytes.load_u64_le(fv, 32u64)
+    let stored_crc: u32 = std.bytes.load_u32_le(fv, 40u64)
+
+    if stored_crc != expected_crc {
+        fail HistoryError.Corrupt { msg: "bsgi dir_crc32c mismatch with descriptor: ${path}" }
+    }
+    if page_count > PAGED_MAX_PAGES || bloom_len > PAGED_MAX_BLOOM_BYTES {
+        fail HistoryError.Corrupt { msg: "bsgi header bounds exceeded: ${path}" }
+    }
+    let dir_bytes_len: u64 = page_count * PAGED_DIR_ENTRY_LEN
+    if index_offset < PAGED_HEADER_LEN || index_offset > footer_off {
+        fail HistoryError.Corrupt { msg: "bsgi invalid index_offset: ${path}" }
+    }
+    if dir_bytes_len > footer_off - index_offset || bloom_offset != index_offset + dir_bytes_len {
+        fail HistoryError.Corrupt { msg: "bsgi invalid bloom_offset: ${path}" }
+    }
+    if bloom_len > footer_off - bloom_offset || bloom_offset + bloom_len != footer_off {
+        fail HistoryError.Corrupt { msg: "bsgi invalid bloom_len: ${path}" }
+    }
+    if (entry_count == 0u64) != (page_count == 0u64) {
+        fail HistoryError.Corrupt { msg: "bsgi entry_count/page_count invariant violation: ${path}" }
+    }
+    if (entry_count == 0u64) != (bloom_len == 0u64) {
+        fail HistoryError.Corrupt { msg: "bsgi entry_count/bloom_len invariant violation: ${path}" }
+    }
+
+    let dir_raw: Vec<u8> = read_exact_from_fd(fd, index_offset, dir_bytes_len)?
+    let bloom_raw: Vec<u8> = read_exact_from_fd(fd, bloom_offset, bloom_len)?
+
+    let calc_crc: u32 = hash.crc32c_update(0u32, hdr.view_of())
+    if !dir_raw.is_empty() {
+        calc_crc = hash.crc32c_update(calc_crc, dir_raw.view_of())
+    }
+    if !bloom_raw.is_empty() {
+        calc_crc = hash.crc32c_update(calc_crc, bloom_raw.view_of())
+    }
+    calc_crc = hash.crc32c_update(calc_crc, fv[0u64..40u64])
+    if calc_crc != stored_crc {
+        fail HistoryError.Corrupt { msg: "bsgi dir_crc32c verification failed: ${path}" }
+    }
+
+    let pages: Vec<SigPageEntry> = Vec.with_capacity<SigPageEntry>(page_count)
+    let dv: [u8] = dir_raw.view_of()
+    let prev_end: u64 = PAGED_HEADER_LEN
+    let prev_pfx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < page_count {
+        let off_d: u64 = i * PAGED_DIR_ENTRY_LEN
+        let pfx: u64 = std.bytes.load_u64_le(dv, off_d)
+        let poff: u64 = std.bytes.load_u64_le(dv, off_d + 8u64)
+        let plen: u32 = std.bytes.load_u32_le(dv, off_d + 16u64)
+        let plen64: u64 = plen.to_u64()
+        if plen64 < PAGED_PAGE_HEADER_LEN || plen64 > PAGED_MAX_PAGE_STORED_LEN {
+            fail HistoryError.Corrupt { msg: "bsgi page stored_len out of bounds: ${path}" }
+        }
+        if poff < prev_end || poff > index_offset || plen64 > index_offset - poff {
+            fail HistoryError.Corrupt { msg: "bsgi page offset out of bounds: ${path}" }
+        }
+        if i > 0u64 && pfx < prev_pfx {
+            fail HistoryError.Corrupt { msg: "bsgi page directory unsorted: ${path}" }
+        }
+        prev_end = poff + plen64
+        prev_pfx = pfx
+        pages.push(SigPageEntry {
+            first_prefix8: pfx,
+            offset: poff,
+            stored_len: plen,
+        })
+        i = i + 1u64
+    }
+
+    PagedSigIndexMeta {
+        file_name: file_name.clone(),
+        file_len: expected_len,
+        dir_crc32c: stored_crc,
+        entry_count,
+        pages: move pages,
+        bloom: move bloom_raw,
+    }
+}
+
+/// Checks the embedded 10-bit/key Bloom filter and binary-searches `meta.pages` in pure RAM,
+/// returning ONLY the 0–2 `SigPageEntry` coordinates that can contain `sig_prefix8`.
+pub fn bsgi_matching_pages_for_prefix(
+    meta: PagedSigIndexMeta,
+    sig_prefix8: u64,
+) -> Vec<SigPageEntry> {
+    let n_pages: u64 = meta.pages.len()
+    if n_pages == 0u64 {
+        return []
+    }
+    if !bsgi_bloom_may_contain(meta.bloom.view_of(), sig_prefix8) {
+        return []
+    }
+    if sig_prefix8 < meta.pages[0].first_prefix8 {
+        return []
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n_pages
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if meta.pages[mid].first_prefix8 < sig_prefix8 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let start_page: u64 = if lo > 0u64 { lo - 1u64 } else { 0u64 }
+    let out: Vec<SigPageEntry> = []
+    let p: u64 = start_page
+    while p < n_pages && meta.pages[p].first_prefix8 <= sig_prefix8 {
+        out.push(meta.pages[p])
+        p = p + 1u64
+    }
+    out
+}
+
+/// Reads ONLY the pre-selected `pages` from `path` (100% off `hist_lock`) and returns all matching
+/// `SigIndexEntry` rows for `sig_prefix8` in descending `(slot_offset DESC, generation DESC, rank ASC)` order.
+pub fn bsgi_lookup_pages_offlock(
+    path: str,
+    pages: [SigPageEntry],
+    sig_prefix8: u64,
+) -> Vec<SigIndexEntry> needs { std.sys.Fs } fails { HistoryError } {
+    if pages.is_empty() {
+        return []
+    }
+    let out: Vec<SigIndexEntry> = []
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_err_to_history("bsgi_lookup open", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let p: u64 = 0u64
+    while p < pages.len() {
+        let pe: SigPageEntry = pages[p]
+        let raw_page: Vec<u8> = read_exact_from_fd(fd, pe.offset, pe.stored_len.to_u64())?
+        let entries: Vec<SigIndexEntry> = decode_bsgi_page_entries(raw_page.view_of())?
+        let en: u64 = entries.len()
+        let elo: u64 = 0u64
+        let ehi: u64 = en
+        while elo < ehi {
+            let emid: u64 = elo + (ehi - elo) / 2u64
+            if entries[emid].sig_prefix8 < sig_prefix8 {
+                elo = emid + 1u64
+            } else {
+                ehi = emid
+            }
+        }
+        let ei: u64 = elo
+        while ei < en && entries[ei].sig_prefix8 == sig_prefix8 {
+            out.push(entries[ei])
+            ei = ei + 1u64
+        }
+        if ei < en && entries[ei].sig_prefix8 > sig_prefix8 {
+            break
+        }
+        p = p + 1u64
+    }
+    out
+}
+
+/// Looks up all `SigIndexEntry` rows matching `sig_prefix8` in a `BSGI` file.
+/// Checks the embedded 10-bit/key Bloom filter FIRST (0 disk reads on >99% of misses!),
+/// then binary-searches `meta.pages` (stepping left/right if `sig_prefix8` spans adjacent pages)
+/// for 1-2 `pread`s. Returned entries are ordered newest `(slot_offset DESC, generation DESC, rank ASC)` first.
+pub fn bsgi_lookup(
+    path: str,
+    meta: PagedSigIndexMeta,
+    sig_prefix8: u64,
+) -> Vec<SigIndexEntry> needs { std.sys.Fs } fails { HistoryError } {
+    let matched: Vec<SigPageEntry> = bsgi_matching_pages_for_prefix(meta, sig_prefix8)
+    bsgi_lookup_pages_offlock(path, matched.view_of(), sig_prefix8)?
+}
+
+// ============================================================================
+// 2. `BSLI` v1 (Sorted Paged Address Posting Lists, Multi-Page Hot Addresses)
+// ============================================================================
+
+priv fn cmp_addr_posting_row(a: AddrPostingRow, b: AddrPostingRow) -> std.Ordering {
+    let kc: std.Ordering = cmp_addr_key(a.addr, b.addr)
+    if !(kc is std.Ordering.Equal) {
+        return kc
+    }
+    if a.posting.slot_offset > b.posting.slot_offset { return std.Ordering.Less }
+    if a.posting.slot_offset < b.posting.slot_offset { return std.Ordering.Greater }
+    if a.posting.generation > b.posting.generation { return std.Ordering.Less }
+    if a.posting.generation < b.posting.generation { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+priv fn clone_addr_posting(p: AddrPosting) -> AddrPosting {
+    AddrPosting {
+        slot_offset: p.slot_offset,
+        generation: p.generation,
+        ranks: p.ranks.clone(),
+    }
+}
+
+priv fn flatten_addr_map_sorted(addr_index: std.Map<codec.Key, Vec<AddrPosting>>) -> Vec<AddrPostingRow> {
+    let keys: Vec<codec.Key> = addr_index.keys()
+    keys.sort_by(cmp_addr_key)
+    let out: Vec<AddrPostingRow> = []
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let addr: codec.Key = keys[ki]
+        match addr_index.get_view(addr) {
+            .Some(list) => {
+                let postings: Vec<AddrPosting> = Vec.with_capacity<AddrPosting>(list.len())
+                let pi: u64 = 0u64
+                while pi < list.len() {
+                    let rks: Vec<u32> = list[pi].ranks.clone()
+                    rks.sort()
+                    rks.reverse()
+                    postings.push(AddrPosting {
+                        slot_offset: list[pi].slot_offset,
+                        generation: list[pi].generation,
+                        ranks: move rks,
+                    })
+                    pi = pi + 1u64
+                }
+                postings.sort_by(cmp_posting_desc)
+                let pj: u64 = 0u64
+                while pj < postings.len() {
+                    out.push(AddrPostingRow {
+                        addr,
+                        posting: clone_addr_posting(postings[pj]),
+                    })
+                    pj = pj + 1u64
+                }
+            },
+            .None => {},
+        }
+        ki = ki + 1u64
+    }
+    out
+}
+
+/// Decodes all prefix-compressed `addr[32]` groups inside a single `BSLI` page into flat rows.
+priv fn decode_bsli_page_rows(page_raw: [u8]) -> Vec<AddrPostingRow> fails { HistoryError } {
+    let (group_count_u32, raw): (u32, Vec<u8>) = decode_paged_block(page_raw)?
+    let group_count: u64 = group_count_u32.to_u64()
+    let view: [u8] = raw.view_of()
+    let n: u64 = view.len()
+    let pos: u64 = 0u64
+    let out: Vec<AddrPostingRow> = []
+
+    let gi: u64 = 0u64
+    while gi < group_count {
+        if n - pos < 36u64 {
+            fail HistoryError.Corrupt { msg: "bsli page group header truncated" }
+        }
+        let addr: codec.Key = try {
+            codec.Key.from_slice(view, pos)?
+        } catch {
+            _ => fail HistoryError.Corrupt { msg: "bsli page group key" },
+        }
+        let pcount: u64 = std.bytes.load_u32_le(view, pos + 32u64).to_u64()
+        if pcount == 0u64 {
+            fail HistoryError.Corrupt { msg: "bsli page zero posting_count" }
+        }
+        pos = pos + 36u64
+        if pcount * 12u64 > n - pos {
+            fail HistoryError.Corrupt { msg: "bsli page postings truncated" }
+        }
+        let pi: u64 = 0u64
+        while pi < pcount {
+            if n - pos < 12u64 {
+                fail HistoryError.Corrupt { msg: "bsli page posting header truncated" }
+            }
+            let slot_offset: u32 = std.bytes.load_u32_le(view, pos)
+            let generation: u32 = std.bytes.load_u32_le(view, pos + 4u64)
+            let rcount: u64 = std.bytes.load_u32_le(view, pos + 8u64).to_u64()
+            pos = pos + 12u64
+            if rcount * 4u64 > n - pos {
+                fail HistoryError.Corrupt { msg: "bsli page ranks truncated" }
+            }
+            let ranks: Vec<u32> = Vec.with_capacity<u32>(rcount)
+            let ri: u64 = 0u64
+            while ri < rcount {
+                ranks.push(std.bytes.load_u32_le(view, pos + ri * 4u64))
+                ri = ri + 1u64
+            }
+            pos = pos + rcount * 4u64
+            out.push(AddrPostingRow {
+                addr,
+                posting: AddrPosting { slot_offset, generation, ranks: move ranks },
+            })
+            pi = pi + 1u64
+        }
+        gi = gi + 1u64
+    }
+    if pos != n {
+        fail HistoryError.Corrupt { msg: "bsli page trailing bytes" }
+    }
+    out
+}
+
+/// Decodes ONLY postings matching `target_addr` from a single `BSLI` page.
+/// Returns `(matching_postings, saw_greater_addr)` so callers know immediately when to stop scanning.
+priv fn decode_bsli_page_for_addr(
+    page_raw: [u8],
+    target_addr: codec.Key,
+    max_slot_offset_opt: Option<u32>,
+) -> (Vec<AddrPosting>, bool) fails { HistoryError } {
+    let (group_count_u32, raw): (u32, Vec<u8>) = decode_paged_block(page_raw)?
+    let group_count: u64 = group_count_u32.to_u64()
+    let view: [u8] = raw.view_of()
+    let n: u64 = view.len()
+    let pos: u64 = 0u64
+    let matched: Vec<AddrPosting> = []
+    let saw_greater: bool = false
+
+    let gi: u64 = 0u64
+    while gi < group_count {
+        if n - pos < 36u64 {
+            fail HistoryError.Corrupt { msg: "bsli page group header truncated" }
+        }
+        let addr: codec.Key = try {
+            codec.Key.from_slice(view, pos)?
+        } catch {
+            _ => fail HistoryError.Corrupt { msg: "bsli page group key" },
+        }
+        let pcount: u64 = std.bytes.load_u32_le(view, pos + 32u64).to_u64()
+        if pcount == 0u64 {
+            fail HistoryError.Corrupt { msg: "bsli page zero posting_count" }
+        }
+        pos = pos + 36u64
+        if pcount * 12u64 > n - pos {
+            fail HistoryError.Corrupt { msg: "bsli page postings truncated" }
+        }
+
+        let ord: std.Ordering = cmp_addr_key(addr, target_addr)
+        if ord is std.Ordering.Greater {
+            saw_greater = true
+            break
+        }
+        let want: bool = ord is std.Ordering.Equal
+        let pi: u64 = 0u64
+        while pi < pcount {
+            if n - pos < 12u64 {
+                fail HistoryError.Corrupt { msg: "bsli page posting header truncated" }
+            }
+            let slot_offset: u32 = std.bytes.load_u32_le(view, pos)
+            let generation: u32 = std.bytes.load_u32_le(view, pos + 4u64)
+            let rcount: u64 = std.bytes.load_u32_le(view, pos + 8u64).to_u64()
+            pos = pos + 12u64
+            if rcount * 4u64 > n - pos {
+                fail HistoryError.Corrupt { msg: "bsli page ranks truncated" }
+            }
+            if want {
+                let keep: bool = match max_slot_offset_opt {
+                    .Some(max_so) => slot_offset <= max_so,
+                    .None => true,
+                }
+                if keep {
+                    let ranks: Vec<u32> = Vec.with_capacity<u32>(rcount)
+                    let ri: u64 = 0u64
+                    while ri < rcount {
+                        ranks.push(std.bytes.load_u32_le(view, pos + ri * 4u64))
+                        ri = ri + 1u64
+                    }
+                    matched.push(AddrPosting { slot_offset, generation, ranks: move ranks })
+                }
+            }
+            pos = pos + rcount * 4u64
+            pi = pi + 1u64
+        }
+        gi = gi + 1u64
+    }
+    (matched, saw_greater)
+}
+
+/// Page-by-page streaming cursor over a `BSLI` file for k-way merge.
+struct BsliRunCursor {
+    path: str
+    pages: Vec<ListPageEntry>
+    next_page: u64
+    buf: Vec<AddrPostingRow>
+    pos: u64
+}
+
+priv fn BsliRunCursor.new(path: str, pages: Vec<ListPageEntry>) -> BsliRunCursor {
+    BsliRunCursor {
+        path: path.clone(),
+        pages: pages.clone(),
+        next_page: 0u64,
+        buf: [],
+        pos: 0u64,
+    }
+}
+
+priv fn BsliRunCursor.has_next(mut c: BsliRunCursor) -> bool needs { std.sys.Fs } fails { HistoryError } {
+    while c.pos >= c.buf.len() {
+        if c.next_page >= c.pages.len() {
+            return false
+        }
+        let pe: ListPageEntry = c.pages[c.next_page]
+        c.next_page = c.next_page + 1u64
+        let raw_page: Vec<u8> = read_slice_at(c.path, pe.offset, pe.stored_len.to_u64())?
+        c.buf = decode_bsli_page_rows(raw_page.view_of())?
+        c.pos = 0u64
+    }
+    true
+}
+
+priv fn BsliRunCursor.advance(mut c: BsliRunCursor) {
+    if c.pos < c.buf.len() {
+        c.pos = c.pos + 1u64
+    }
+}
+
+priv fn BsliRunCursor.peek_key(c: BsliRunCursor) -> (codec.Key, u32, u32) {
+    let idx: u64 = c.pos
+    let p_slot: u32 = c.buf[idx].posting.slot_offset
+    let p_gen: u32 = c.buf[idx].posting.generation
+    (c.buf[idx].addr, p_slot, p_gen)
+}
+
+priv fn BsliRunCursor.peek_ranks(c: BsliRunCursor) -> Vec<u32> {
+    let idx: u64 = c.pos
+    c.buf[idx].posting.ranks.clone()
+}
+
+priv fn addr_row_key(row: AddrPostingRow) -> (codec.Key, u32, u32) {
+    (row.addr, row.posting.slot_offset, row.posting.generation)
+}
+
+priv fn addr_row_ranks(row: AddrPostingRow) -> Vec<u32> {
+    row.posting.ranks.clone()
+}
+
+priv fn patch_u32_le_bytes(mut buf: std.bytes.Bytes, off: u64, val: u32) {
+    buf.put_u32_le(off, val)
+}
+
+priv fn merge_ranks_desc(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let all: Vec<u32> = Vec.with_capacity<u32>(a.len() + b.len())
+    let i: u64 = 0u64
+    while i < a.len() {
+        all.push(a[i])
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < b.len() {
+        all.push(b[j])
+        j = j + 1u64
+    }
+    all.sort()
+    all.reverse()
+    let out: Vec<u32> = Vec.with_capacity<u32>(all.len())
+    let k: u64 = 0u64
+    while k < all.len() {
+        if k == 0u64 || all[k] != all[k - 1u64] {
+            out.push(all[k])
+        }
+        k = k + 1u64
+    }
+    out
+}
+
+priv fn bsli_heap_less(
+    a: u64,
+    b: u64,
+    head_addr: Vec<codec.Key>,
+    head_slot: Vec<u32>,
+    head_gen: Vec<u32>,
+) -> bool {
+    let kc: std.Ordering = cmp_addr_key(head_addr[a], head_addr[b])
+    if kc is std.Ordering.Less { return true }
+    if kc is std.Ordering.Greater { return false }
+    if head_slot[a] > head_slot[b] { return true }
+    if head_slot[a] < head_slot[b] { return false }
+    if head_gen[a] > head_gen[b] { return true }
+    if head_gen[a] < head_gen[b] { return false }
+    a < b
+}
+
+priv fn bsli_heap_sift_up(
+    mut heap: Vec<u64>,
+    start_idx: u64,
+    head_addr: Vec<codec.Key>,
+    head_slot: Vec<u32>,
+    head_gen: Vec<u32>,
+) {
+    let idx: u64 = start_idx
+    while idx > 0u64 {
+        let parent: u64 = (idx - 1u64) / 2u64
+        if bsli_heap_less(heap[idx], heap[parent], head_addr, head_slot, head_gen) {
+            let tmp: u64 = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn bsli_heap_sift_down(
+    mut heap: Vec<u64>,
+    start_idx: u64,
+    head_addr: Vec<codec.Key>,
+    head_slot: Vec<u32>,
+    head_gen: Vec<u32>,
+) {
+    let idx: u64 = start_idx
+    let n: u64 = heap.len()
+    while true {
+        let left: u64 = idx * 2u64 + 1u64
+        if left >= n {
+            break
+        }
+        let best: u64 = left
+        let right: u64 = left + 1u64
+        if right < n && bsli_heap_less(heap[right], heap[left], head_addr, head_slot, head_gen) {
+            best = right
+        }
+        if bsli_heap_less(heap[best], heap[idx], head_addr, head_slot, head_gen) {
+            let tmp: u64 = heap[idx]
+            heap[idx] = heap[best]
+            heap[best] = tmp
+            idx = best
+        } else {
+            break
+        }
+    }
+}
+
+/// Writes a compacted `BSLI` v1 file by O(N log K) k-way streaming merge of `run_paths`/`run_metas`
+/// plus the active in-RAM `addr_index` map. Hot addresses seamlessly span consecutive 16 KiB pages.
+pub fn write_merged_bsli(
+    out_path: str,
+    file_name: str,
+    run_paths: Vec<str>,
+    run_metas: Vec<PagedListIndexMeta>,
+    addr_index: std.Map<codec.Key, Vec<AddrPosting>>,
+) -> PagedListIndexMeta needs { std.sys.Fs } fails { HistoryError } {
+    let active_sorted: Vec<AddrPostingRow> = flatten_addr_map_sorted(addr_index)
+    let active_pos: u64 = 0u64
+
+    let cursors: Vec<BsliRunCursor> = Vec.with_capacity<BsliRunCursor>(run_metas.len())
+    let ri: u64 = 0u64
+    while ri < run_metas.len() && ri < run_paths.len() {
+        if !run_metas[ri].pages.is_empty() {
+            cursors.push(BsliRunCursor.new(run_paths[ri], run_metas[ri].pages))
+        }
+        ri = ri + 1u64
+    }
+
+    let staged: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(out_path, 420u32)?
+    } catch {
+        e => fail io_err_to_history("write_merged_bsli create", e),
+    }
+
+    let pages_dir: Vec<ListPageEntry> = []
+    let entry_count: u64 = 0u64
+    let file_len: u64 = 0u64
+    let dir_crc: u32 = 0u32
+    let min_so: u32 = std.u32.MAX
+    let max_so: u32 = 0u32
+    let has_any_so: bool = false
+
+    let write_err: Option<HistoryError> = try {
+        let header: [u8; 8] = [
+            BSLI_MAGIC[0], BSLI_MAGIC[1], BSLI_MAGIC[2], BSLI_MAGIC[3],
+            0u8, 0u8, 0u8, 0u8,
+        ]
+        std.bytes.store_u32_le_slice(mut header, 4u64, PAGED_INDEX_VERSION)
+
+        let wbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAGED_WRITE_FLUSH_BYTES + 32_768u64)
+        wbuf.push_bytes(header[0..8])
+        let cur_offset: u64 = PAGED_HEADER_LEN
+
+        let page_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAGED_INDEX_PAGE_BYTES + 512u64)
+        let page_group_count: u32 = 0u32
+        let page_first_addr: codec.Key = codec.Key.zero()
+        let has_cur_group: bool = false
+        let cur_group_addr: codec.Key = codec.Key.zero()
+        let cur_group_count_off: u64 = 0u64
+        let cur_group_posting_count: u32 = 0u32
+
+        let num_streams: u64 = 1u64 + cursors.len()
+        let head_addr: Vec<codec.Key> = Vec.filled(num_streams, codec.Key.zero())
+        let head_slot: Vec<u32> = Vec.filled(num_streams, 0u32)
+        let head_gen: Vec<u32> = Vec.filled(num_streams, 0u32)
+        let heap: Vec<u64> = Vec.with_capacity<u64>(num_streams)
+
+        if active_pos < active_sorted.len() {
+            let (aa, aslot, agen): (codec.Key, u32, u32) = addr_row_key(active_sorted[active_pos])
+            head_addr[0] = aa
+            head_slot[0] = aslot
+            head_gen[0] = agen
+            heap.push(0u64)
+            bsli_heap_sift_up(mut heap, heap.len() - 1u64, head_addr, head_slot, head_gen)
+        }
+        let ci: u64 = 0u64
+        while ci < cursors.len() {
+            if cursors[ci].has_next()? {
+                let (ca, cslot, cgen): (codec.Key, u32, u32) = cursors[ci].peek_key()
+                let sid: u64 = ci + 1u64
+                head_addr[sid] = ca
+                head_slot[sid] = cslot
+                head_gen[sid] = cgen
+                heap.push(sid)
+                bsli_heap_sift_up(mut heap, heap.len() - 1u64, head_addr, head_slot, head_gen)
+            }
+            ci = ci + 1u64
+        }
+
+        while !heap.is_empty() {
+            let first_sid: u64 = heap[0]
+            let best_addr: codec.Key = head_addr[first_sid]
+            let best_slot: u32 = head_slot[first_sid]
+            let best_gen: u32 = head_gen[first_sid]
+            let merged_ranks: Vec<u32> = []
+            let first_taken: bool = false
+
+            // Pop and coalesce ALL streams at the heap root matching `(best_addr, best_slot, best_gen)`.
+            while !heap.is_empty() {
+                let sid: u64 = heap[0]
+                if head_addr[sid] != best_addr || head_slot[sid] != best_slot || head_gen[sid] != best_gen {
+                    break
+                }
+                let rks: Vec<u32> = if sid == 0u64 {
+                    let r: Vec<u32> = addr_row_ranks(active_sorted[active_pos])
+                    active_pos = active_pos + 1u64
+                    if active_pos < active_sorted.len() {
+                        let (aa, aslot, agen): (codec.Key, u32, u32) = addr_row_key(active_sorted[active_pos])
+                        head_addr[0] = aa
+                        head_slot[0] = aslot
+                        head_gen[0] = agen
+                        bsli_heap_sift_down(mut heap, 0u64, head_addr, head_slot, head_gen)
+                    } else {
+                        let last_idx: u64 = heap.len() - 1u64
+                        heap[0] = heap[last_idx]
+                        try { let _ = heap.remove_copy(last_idx)? } catch { std.NotFound => {} }
+                        if !heap.is_empty() {
+                            bsli_heap_sift_down(mut heap, 0u64, head_addr, head_slot, head_gen)
+                        }
+                    }
+                    r
+                } else {
+                    let cidx: u64 = sid - 1u64
+                    let r: Vec<u32> = cursors[cidx].peek_ranks()
+                    cursors[cidx].advance()
+                    if cursors[cidx].has_next()? {
+                        let (ca, cslot, cgen): (codec.Key, u32, u32) = cursors[cidx].peek_key()
+                        head_addr[sid] = ca
+                        head_slot[sid] = cslot
+                        head_gen[sid] = cgen
+                        bsli_heap_sift_down(mut heap, 0u64, head_addr, head_slot, head_gen)
+                    } else {
+                        let last_idx: u64 = heap.len() - 1u64
+                        heap[0] = heap[last_idx]
+                        try { let _ = heap.remove_copy(last_idx)? } catch { std.NotFound => {} }
+                        if !heap.is_empty() {
+                            bsli_heap_sift_down(mut heap, 0u64, head_addr, head_slot, head_gen)
+                        }
+                    }
+                    r
+                }
+                if !first_taken {
+                    merged_ranks = rks
+                    first_taken = true
+                } else {
+                    merged_ranks = merge_ranks_desc(merged_ranks, rks)
+                }
+            }
+
+            let posting_bytes: u64 = 12u64 + merged_ranks.len() * 4u64
+            let same_group: bool = has_cur_group && cur_group_addr == best_addr
+            let needed_bytes: u64 = if same_group { posting_bytes } else { 36u64 + posting_bytes }
+
+            if page_group_count > 0u32 && page_buf.len() + needed_bytes > PAGED_INDEX_PAGE_BYTES {
+                // Close current group and flush current 16 KiB page before continuing!
+                patch_u32_le_bytes(mut page_buf, cur_group_count_off, cur_group_posting_count)
+                let stored_len: u32 = append_encoded_page(mut wbuf, page_group_count, page_buf.view_of())
+                pages_dir.push(ListPageEntry {
+                    first_addr_prefix8: addr_prefix8_be(page_first_addr),
+                    offset: cur_offset,
+                    stored_len,
+                })
+                cur_offset = cur_offset + stored_len.to_u64()
+                page_buf.clear()
+                page_group_count = 0u32
+                has_cur_group = false
+                cur_group_posting_count = 0u32
+                same_group = false
+                maybe_flush_write_buf(staged, mut wbuf)?
+            }
+
+            if !same_group {
+                if has_cur_group {
+                    patch_u32_le_bytes(mut page_buf, cur_group_count_off, cur_group_posting_count)
+                }
+                if page_group_count == 0u32 {
+                    page_first_addr = best_addr
+                }
+                page_buf.push_bytes(best_addr.bytes[0..32])
+                cur_group_count_off = page_buf.len()
+                page_buf.push_u32_le(0u32)
+                cur_group_addr = best_addr
+                cur_group_posting_count = 0u32
+                has_cur_group = true
+                page_group_count = page_group_count + 1u32
+            }
+
+            if !has_any_so || best_slot < min_so {
+                min_so = best_slot
+            }
+            if !has_any_so || best_slot > max_so {
+                max_so = best_slot
+            }
+            has_any_so = true
+            page_buf.push_u32_le(best_slot)
+            page_buf.push_u32_le(best_gen)
+            page_buf.push_u32_le(merged_ranks.len().to_u32())
+            let rki: u64 = 0u64
+            while rki < merged_ranks.len() {
+                page_buf.push_u32_le(merged_ranks[rki])
+                rki = rki + 1u64
+            }
+            cur_group_posting_count = cur_group_posting_count + 1u32
+            entry_count = entry_count + 1u64
+        }
+
+        if has_cur_group && page_group_count > 0u32 {
+            patch_u32_le_bytes(mut page_buf, cur_group_count_off, cur_group_posting_count)
+            let stored_len: u32 = append_encoded_page(mut wbuf, page_group_count, page_buf.view_of())
+            pages_dir.push(ListPageEntry {
+                first_addr_prefix8: addr_prefix8_be(page_first_addr),
+                offset: cur_offset,
+                stored_len,
+            })
+            cur_offset = cur_offset + stored_len.to_u64()
+            page_buf.clear()
+        }
+
+        let index_offset: u64 = cur_offset
+        let page_count: u64 = pages_dir.len()
+        let dir_bytes_len: u64 = page_count * PAGED_DIR_ENTRY_LEN
+
+        dir_crc = hash.crc32c_update(0u32, header[0..8])
+        let dir_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dir_bytes_len)
+        let pi: u64 = 0u64
+        while pi < page_count {
+            let pe: ListPageEntry = pages_dir[pi]
+            dir_buf.push_u64_le(pe.first_addr_prefix8)
+            dir_buf.push_u64_le(pe.offset)
+            dir_buf.push_u32_le(pe.stored_len)
+            pi = pi + 1u64
+        }
+        if !dir_buf.is_empty() {
+            dir_crc = hash.crc32c_update(dir_crc, dir_buf.view_of())
+            wbuf.push_bytes(dir_buf.view_of())
+            maybe_flush_write_buf(staged, mut wbuf)?
+        }
+
+        let footer_prefix: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+        footer_prefix.push_u64_le(entry_count)
+        footer_prefix.push_u64_le(page_count)
+        footer_prefix.push_u64_le(index_offset)
+        dir_crc = hash.crc32c_update(dir_crc, footer_prefix.view_of())
+
+        wbuf.push_bytes(footer_prefix.view_of())
+        wbuf.push_u32_le(dir_crc)
+        wbuf.push_bytes(BSLI_MAGIC[0..4])
+        flush_write_buf(staged, mut wbuf)?
+
+        file_len = index_offset + dir_bytes_len + BSLI_FOOTER_LEN
+        .None
+    } catch {
+        err => .Some(err),
+    }
+
+    if write_err is .Some(err) {
+        std.sys.AtomicFile.abort(move staged)
+        fail err
+    }
+
+    try {
+        std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable)?
+    } catch {
+        e => fail io_err_to_history("write_merged_bsli commit", e),
+    }
+
+    PagedListIndexMeta {
+        file_name: file_name.clone(),
+        file_len,
+        dir_crc32c: dir_crc,
+        entry_count,
+        min_slot_offset: if has_any_so { min_so } else { 0u32 },
+        max_slot_offset: if has_any_so { max_so } else { 0u32 },
+        pages: move pages_dir,
+    }
+}
+
+/// Opens a `BSLI` v1 file reading ONLY its 8B header, 32B footer, and page directory,
+/// verifying `dir_crc32c` and page bounds.
+pub fn open_bsli_meta(
+    path: str,
+    file_name: str,
+    expected_len: u64,
+    expected_crc: u32,
+) -> PagedListIndexMeta needs { std.sys.Fs } fails { HistoryError } {
+    if expected_len < PAGED_HEADER_LEN + BSLI_FOOTER_LEN {
+        fail HistoryError.Corrupt { msg: "bsli file too short: ${path}" }
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_err_to_history("open_bsli_meta open", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail io_err_to_history("open_bsli_meta stat", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len != expected_len {
+        fail HistoryError.Corrupt { msg: "bsli file stat/length mismatch: ${path}" }
+    }
+
+    let hdr: Vec<u8> = read_exact_from_fd(fd, 0u64, PAGED_HEADER_LEN)?
+    if !magic4_eq(hdr.view_of(), 0u64, BSLI_MAGIC) {
+        fail HistoryError.Corrupt { msg: "bsli bad header magic: ${path}" }
+    }
+    let ver: u32 = std.bytes.load_u32_le(hdr.view_of(), 4u64)
+    if ver != PAGED_INDEX_VERSION {
+        fail HistoryError.Corrupt { msg: "bsli unsupported version: ${path}" }
+    }
+
+    let footer_off: u64 = expected_len - BSLI_FOOTER_LEN
+    let ftr: Vec<u8> = read_exact_from_fd(fd, footer_off, BSLI_FOOTER_LEN)?
+    let fv: [u8] = ftr.view_of()
+    if !magic4_eq(fv, 28u64, BSLI_MAGIC) {
+        fail HistoryError.Corrupt { msg: "bsli bad footer magic: ${path}" }
+    }
+    let entry_count: u64 = std.bytes.load_u64_le(fv, 0u64)
+    let page_count: u64 = std.bytes.load_u64_le(fv, 8u64)
+    let index_offset: u64 = std.bytes.load_u64_le(fv, 16u64)
+    let stored_crc: u32 = std.bytes.load_u32_le(fv, 24u64)
+
+    if stored_crc != expected_crc {
+        fail HistoryError.Corrupt { msg: "bsli dir_crc32c mismatch with descriptor: ${path}" }
+    }
+    if page_count > PAGED_MAX_PAGES {
+        fail HistoryError.Corrupt { msg: "bsli page_count out of bounds: ${path}" }
+    }
+    let dir_bytes_len: u64 = page_count * PAGED_DIR_ENTRY_LEN
+    if index_offset < PAGED_HEADER_LEN || index_offset > footer_off
+        || dir_bytes_len > footer_off - index_offset
+        || index_offset + dir_bytes_len != footer_off
+    {
+        fail HistoryError.Corrupt { msg: "bsli invalid index_offset/dir_len: ${path}" }
+    }
+    if (entry_count == 0u64) != (page_count == 0u64) {
+        fail HistoryError.Corrupt { msg: "bsli entry_count/page_count invariant violation: ${path}" }
+    }
+
+    let dir_raw: Vec<u8> = read_exact_from_fd(fd, index_offset, dir_bytes_len)?
+    let calc_crc: u32 = hash.crc32c_update(0u32, hdr.view_of())
+    if !dir_raw.is_empty() {
+        calc_crc = hash.crc32c_update(calc_crc, dir_raw.view_of())
+    }
+    calc_crc = hash.crc32c_update(calc_crc, fv[0u64..24u64])
+    if calc_crc != stored_crc {
+        fail HistoryError.Corrupt { msg: "bsli dir_crc32c verification failed: ${path}" }
+    }
+
+    let pages: Vec<ListPageEntry> = Vec.with_capacity<ListPageEntry>(page_count)
+    let dv: [u8] = dir_raw.view_of()
+    let prev_end: u64 = PAGED_HEADER_LEN
+    let prev_pfx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < page_count {
+        let off_d: u64 = i * PAGED_DIR_ENTRY_LEN
+        let pfx: u64 = std.bytes.load_u64_le(dv, off_d)
+        let poff: u64 = std.bytes.load_u64_le(dv, off_d + 8u64)
+        let plen: u32 = std.bytes.load_u32_le(dv, off_d + 16u64)
+        let plen64: u64 = plen.to_u64()
+        if plen64 < PAGED_PAGE_HEADER_LEN || plen64 > PAGED_MAX_PAGE_STORED_LEN {
+            fail HistoryError.Corrupt { msg: "bsli page stored_len out of bounds: ${path}" }
+        }
+        if poff < prev_end || poff > index_offset || plen64 > index_offset - poff {
+            fail HistoryError.Corrupt { msg: "bsli page offset out of bounds: ${path}" }
+        }
+        if i > 0u64 && pfx < prev_pfx {
+            fail HistoryError.Corrupt { msg: "bsli page directory unsorted: ${path}" }
+        }
+        prev_end = poff + plen64
+        prev_pfx = pfx
+        pages.push(ListPageEntry {
+            first_addr_prefix8: pfx,
+            offset: poff,
+            stored_len: plen,
+        })
+        i = i + 1u64
+    }
+
+    PagedListIndexMeta {
+        file_name: file_name.clone(),
+        file_len: expected_len,
+        dir_crc32c: stored_crc,
+        entry_count,
+        min_slot_offset: 0u32,
+        max_slot_offset: if entry_count == 0u64 { 0u32 } else { std.u32.MAX },
+        pages: move pages,
+    }
+}
+
+/// Computes the starting page index for binary search of `addr` in `BSLI` `meta.pages`.
+/// Returns `.None` if `addr` cannot possibly exist in `meta`.
+pub fn bsli_start_page_for_addr(meta: PagedListIndexMeta, addr: codec.Key) -> Option<u64> {
+    let n_pages: u64 = meta.pages.len()
+    if n_pages == 0u64 {
+        return .None
+    }
+    let target_pfx: u64 = addr_prefix8_be(addr)
+    if target_pfx < meta.pages[0].first_addr_prefix8 {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n_pages
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if meta.pages[mid].first_addr_prefix8 < target_pfx {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let start_page: u64 = if lo > 0u64 { lo - 1u64 } else { 0u64 }
+    .Some(start_page)
+}
+
+/// Returns ONLY the contiguous slice of `ListPageEntry`s in `meta.pages` that can possibly
+/// contain `addr` (typically 1–3 entries = 20–60 bytes instead of cloning the whole directory).
+pub fn bsli_matching_pages_for_addr(meta: PagedListIndexMeta, addr: codec.Key) -> Vec<ListPageEntry> {
+    let .Some(sp) = bsli_start_page_for_addr(meta, addr) else {
+        return []
+    }
+    let target_pfx: u64 = addr_prefix8_be(addr)
+    let out: Vec<ListPageEntry> = []
+    let p: u64 = sp
+    while p < meta.pages.len() {
+        let pe: ListPageEntry = meta.pages[p]
+        if pe.first_addr_prefix8 > target_pfx {
+            break
+        }
+        out.push(pe)
+        p = p + 1u64
+    }
+    out
+}
+
+/// Peeks ONLY the first `(addr, first_slot_offset)` stored at offset 0 of a decoded `BSLI` page
+/// so multi-page hot-address cursors can binary-search directly to `(target_addr, max_slot_offset)`.
+priv fn peek_bsli_page_first_key(page_raw: [u8]) -> (codec.Key, u32) fails { HistoryError } {
+    let (_group_count_u32, raw): (u32, Vec<u8>) = decode_paged_block(page_raw)?
+    let view: [u8] = raw.view_of()
+    if view.len() < 48u64 {
+        fail HistoryError.Corrupt { msg: "bsli page first group truncated" }
+    }
+    let addr: codec.Key = try {
+        codec.Key.from_slice(view, 0u64)?
+    } catch {
+        _ => fail HistoryError.Corrupt { msg: "bsli page first key" },
+    }
+    let pcount: u32 = std.bytes.load_u32_le(view, 32u64)
+    if pcount == 0u32 {
+        fail HistoryError.Corrupt { msg: "bsli page zero posting_count" }
+    }
+    let first_so: u32 = std.bytes.load_u32_le(view, 36u64)
+    (addr, first_so)
+}
+
+/// Returns `true` when `(page_addr, page_so)` strictly precedes `(target_addr, eff_max_so)`
+/// in `BSLI` sort order (`addr ASC, slot_offset DESC`).
+priv fn bsli_key_before_target(
+    page_addr: codec.Key,
+    page_so: u32,
+    target_addr: codec.Key,
+    eff_max_so: u32,
+) -> bool {
+    let ord: std.Ordering = cmp_addr_key(page_addr, target_addr)
+    if ord is std.Ordering.Less {
+        return true
+    }
+    if ord is std.Ordering.Greater {
+        return false
+    }
+    page_so > eff_max_so
+}
+
+/// Streaming cursor over a single `BSLI` file for one address: yields one 16 KiB page of
+/// `AddrPosting`s at a time in descending `(slot_offset DESC, generation DESC)` order,
+/// jumping in O(log P) directly to `max_slot_offset_opt` when an address spans many pages
+/// and stopping immediately once limit/until is reached!
+pub struct BsliAddrCursor {
+    path: str
+    addr: codec.Key
+    target_pfx: u64
+    max_slot_offset_opt: Option<u32>
+    pages: Vec<ListPageEntry>
+    next_page: u64
+    seek_needed: bool
+    done: bool
+}
+
+pub fn BsliAddrCursor.from_pages(
+    path: str,
+    addr: codec.Key,
+    max_slot_offset_opt: Option<u32>,
+    move pages: Vec<ListPageEntry>,
+) -> BsliAddrCursor {
+    let is_empty: bool = pages.is_empty()
+    let seek_needed: bool = pages.len() > 1u64
+    BsliAddrCursor {
+        path: path.clone(),
+        addr,
+        target_pfx: addr_prefix8_be(addr),
+        max_slot_offset_opt,
+        pages: move pages,
+        next_page: 0u64,
+        seek_needed,
+        done: is_empty,
+    }
+}
+
+pub fn BsliAddrCursor.open(
+    path: str,
+    meta: PagedListIndexMeta,
+    addr: codec.Key,
+    max_slot_offset_opt: Option<u32>,
+) -> BsliAddrCursor {
+    let matched_pages: Vec<ListPageEntry> = bsli_matching_pages_for_addr(meta, addr)
+    BsliAddrCursor.from_pages(path, addr, max_slot_offset_opt, move matched_pages)
+}
+
+priv fn BsliAddrCursor.next_page_postings_with_fd(
+    mut c: BsliAddrCursor,
+    fd: std.os.Fd,
+) -> Option<Vec<AddrPosting>> needs { std.sys.Fs } fails { HistoryError } {
+    if c.done || c.next_page >= c.pages.len() {
+        c.done = true
+        return .None
+    }
+
+    if c.seek_needed {
+        c.seek_needed = false
+        let pe0: ListPageEntry = c.pages[0]
+        if pe0.first_addr_prefix8 > c.target_pfx {
+            c.done = true
+            return .None
+        }
+        c.next_page = 1u64
+        let raw0: Vec<u8> = read_exact_from_fd(fd, pe0.offset, pe0.stored_len.to_u64())?
+        let (matched0, saw_greater0): (Vec<AddrPosting>, bool) = decode_bsli_page_for_addr(
+            raw0.view_of(),
+            c.addr,
+            c.max_slot_offset_opt,
+        )?
+        if saw_greater0 {
+            c.done = true
+        }
+        if !matched0.is_empty() {
+            return .Some(matched0)
+        }
+        if c.done || c.next_page >= c.pages.len() {
+            c.done = true
+            return .None
+        }
+
+        // `pages[0]` had no match (e.g. `max_slot_offset_opt` is deeper in a multi-page hot
+        // address, or `pages[0]` only held a prefix-colliding smaller key). Jump in O(log P)!
+        if c.pages.len() > 2u64 {
+            let eff_max_so: u32 = match c.max_slot_offset_opt {
+                .Some(m) => m,
+                .None => std.u32.MAX,
+            }
+            let last: u64 = c.pages.len() - 1u64
+            let pe_last: ListPageEntry = c.pages[last]
+            let raw_last: Vec<u8> = read_exact_from_fd(fd, pe_last.offset, pe_last.stored_len.to_u64())?
+            let (last_addr, last_so): (codec.Key, u32) = peek_bsli_page_first_key(raw_last.view_of())?
+            if bsli_key_before_target(last_addr, last_so, c.addr, eff_max_so) {
+                // Every page `1..last-1` precedes `(c.addr, eff_max_so)`: only `pages[last]` can match!
+                c.next_page = c.pages.len()
+                c.done = true
+                let (matched_last, _): (Vec<AddrPosting>, bool) = decode_bsli_page_for_addr(
+                    raw_last.view_of(),
+                    c.addr,
+                    c.max_slot_offset_opt,
+                )?
+                if !matched_last.is_empty() {
+                    return .Some(matched_last)
+                }
+                return .None
+            }
+
+            let lo: u64 = 1u64
+            let hi: u64 = last
+            while lo < hi {
+                let mid: u64 = lo + (hi - lo) / 2u64
+                let pem: ListPageEntry = c.pages[mid]
+                let raw_mid: Vec<u8> = read_exact_from_fd(fd, pem.offset, pem.stored_len.to_u64())?
+                let (m_addr, m_so): (codec.Key, u32) = peek_bsli_page_first_key(raw_mid.view_of())?
+                if bsli_key_before_target(m_addr, m_so, c.addr, eff_max_so) {
+                    lo = mid + 1u64
+                } else {
+                    hi = mid
+                }
+            }
+            c.next_page = if lo > 1u64 { lo - 1u64 } else { 1u64 }
+        }
+    }
+
+    while !c.done {
+        if c.next_page >= c.pages.len() {
+            c.done = true
+            return .None
+        }
+        let pe: ListPageEntry = c.pages[c.next_page]
+        if pe.first_addr_prefix8 > c.target_pfx {
+            c.done = true
+            return .None
+        }
+        c.next_page = c.next_page + 1u64
+        let raw_page: Vec<u8> = read_exact_from_fd(fd, pe.offset, pe.stored_len.to_u64())?
+        let (matched, saw_greater): (Vec<AddrPosting>, bool) = decode_bsli_page_for_addr(
+            raw_page.view_of(),
+            c.addr,
+            c.max_slot_offset_opt,
+        )?
+        if saw_greater {
+            c.done = true
+        }
+        if !matched.is_empty() {
+            return .Some(matched)
+        }
+    }
+    .None
+}
+
+/// Reads the next page's postings for `addr` (returns `.None` when no more pages can contain `addr`).
+pub fn BsliAddrCursor.next_page_postings(mut c: BsliAddrCursor) -> Option<Vec<AddrPosting>> needs { std.sys.Fs } fails { HistoryError } {
+    if c.done || c.next_page >= c.pages.len() {
+        c.done = true
+        return .None
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(c.path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_err_to_history("BsliAddrCursor open", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    c.next_page_postings_with_fd(fd)?
+}
+
+/// Buffered per-posting lazy stream over one `BSLI` run for a single address.
+/// Holds at most 1 decoded 16 KiB page in RAM and loads the next page only on demand,
+/// enabling O(limit) multi-run k-way pagination for hot addresses across active runs!
+pub struct BsliAddrStream {
+    cursor: BsliAddrCursor
+    buf: Vec<AddrPosting>
+    pos: u64
+    exhausted: bool
+}
+
+pub fn BsliAddrStream.from_pages(
+    path: str,
+    addr: codec.Key,
+    max_slot_offset_opt: Option<u32>,
+    move pages: Vec<ListPageEntry>,
+) -> BsliAddrStream {
+    BsliAddrStream {
+        cursor: BsliAddrCursor.from_pages(path, addr, max_slot_offset_opt, move pages),
+        buf: [],
+        pos: 0u64,
+        exhausted: false,
+    }
+}
+
+pub fn BsliAddrStream.open(
+    path: str,
+    meta: PagedListIndexMeta,
+    addr: codec.Key,
+    max_slot_offset_opt: Option<u32>,
+) -> BsliAddrStream {
+    BsliAddrStream {
+        cursor: BsliAddrCursor.open(path, meta, addr, max_slot_offset_opt),
+        buf: [],
+        pos: 0u64,
+        exhausted: false,
+    }
+}
+
+pub fn BsliAddrStream.peek_key(mut s: BsliAddrStream) -> Option<(u32, u32)> needs { std.sys.Fs } fails { HistoryError } {
+    while s.pos >= s.buf.len() {
+        if s.exhausted {
+            return .None
+        }
+        match s.cursor.next_page_postings()? {
+            .Some(page) => {
+                s.buf = page
+                s.pos = 0u64
+            },
+            .None => {
+                s.exhausted = true
+                return .None
+            },
+        }
+    }
+    .Some((s.buf[s.pos].slot_offset, s.buf[s.pos].generation))
+}
+
+pub fn BsliAddrStream.take_next(mut s: BsliAddrStream) -> Option<AddrPosting> needs { std.sys.Fs } fails { HistoryError } {
+    if s.peek_key()? is .None {
+        return .None
+    }
+    let so: u32 = s.buf[s.pos].slot_offset
+    let gen: u32 = s.buf[s.pos].generation
+    let rks: Vec<u32> = std.mem.replace(mut s.buf[s.pos].ranks, [])
+    s.pos = s.pos + 1u64
+    .Some(AddrPosting { slot_offset: so, generation: gen, ranks: move rks })
+}
+
+/// Binary-searches straight to `addr`'s first matching page in `BSLI`, reads ONLY pages containing `addr`,
+/// and returns all matching `AddrPosting`s (with `slot_offset <= max_slot_offset_opt`) in DESC order.
+pub fn bsli_read_addr_postings(
+    path: str,
+    meta: PagedListIndexMeta,
+    addr: codec.Key,
+    max_slot_offset_opt: Option<u32>,
+) -> Vec<AddrPosting> needs { std.sys.Fs } fails { HistoryError } {
+    let cursor: BsliAddrCursor = BsliAddrCursor.open(path, meta, addr, max_slot_offset_opt)
+    if cursor.done {
+        return []
+    }
+    let out: Vec<AddrPosting> = []
+
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_err_to_history("bsli_read_addr_postings open", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    while cursor.next_page_postings_with_fd(fd)? is .Some(matched) {
+        let mi: u64 = 0u64
+        while mi < matched.len() {
+            let so: u32 = matched[mi].slot_offset
+            let gen: u32 = matched[mi].generation
+            let rks: Vec<u32> = std.mem.replace(mut matched[mi].ranks, [])
+            out.push(AddrPosting { slot_offset: so, generation: gen, ranks: move rks })
+            mi = mi + 1u64
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 3. `BSEI` v1 (Sorted Paged Effects Offset Index — 1 `pread` per `get_effects`)
+// ============================================================================
+
+priv fn cmp_effect_index_row(a: EffectIndexRow, b: EffectIndexRow) -> std.Ordering {
+    if a.key < b.key { return std.Ordering.Less }
+    if a.key > b.key { return std.Ordering.Greater }
+    if a.loc.generation > b.loc.generation { return std.Ordering.Less }
+    if a.loc.generation < b.loc.generation { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+priv fn flatten_effects_map_sorted(effects_index: std.Map<u64, EffectLoc>) -> Vec<EffectIndexRow> {
+    let ks: [u64] = effects_index.keys_view()
+    let vs: [EffectLoc] = effects_index.values_view()
+    let out: Vec<EffectIndexRow> = Vec.with_capacity<EffectIndexRow>(ks.len())
+    let i: u64 = 0u64
+    while i < ks.len() && i < vs.len() {
+        out.push(EffectIndexRow { key: ks[i], loc: vs[i] })
+        i = i + 1u64
+    }
+    out.sort_by(cmp_effect_index_row)
+    out
+}
+
+priv fn decode_bsei_page_rows(page_raw: [u8]) -> Vec<EffectIndexRow> fails { HistoryError } {
+    let (row_count_u32, raw): (u32, Vec<u8>) = decode_paged_block(page_raw)?
+    let row_count: u64 = row_count_u32.to_u64()
+    if raw.len() != row_count * BSEI_ENTRY_LEN {
+        fail HistoryError.Corrupt { msg: "bsei page decoded byte length mismatch" }
+    }
+    let view: [u8] = raw.view_of()
+    let out: Vec<EffectIndexRow> = Vec.with_capacity<EffectIndexRow>(row_count)
+    let i: u64 = 0u64
+    while i < row_count {
+        let off: u64 = i * BSEI_ENTRY_LEN
+        let key: u64 = std.bytes.load_u64_le(view, off)
+        let foff: u64 = std.bytes.load_u64_le(view, off + 8u64)
+        let flen: u32 = std.bytes.load_u32_le(view, off + 16u64)
+        let gen: u32 = std.bytes.load_u32_le(view, off + 20u64)
+        let bh: codec.Key = try {
+            codec.Key.from_slice(view, off + 24u64)?
+        } catch {
+            _ => fail HistoryError.Corrupt { msg: "bsei page blockhash" },
+        }
+        out.push(EffectIndexRow {
+            key,
+            loc: EffectLoc { offset: foff, len: flen, generation: gen, blockhash: bh },
+        })
+        i = i + 1u64
+    }
+    out
+}
+
+struct BseiRunCursor {
+    path: str
+    pages: Vec<EffectPageEntry>
+    next_page: u64
+    buf: Vec<EffectIndexRow>
+    pos: u64
+}
+
+priv fn BseiRunCursor.new(path: str, pages: Vec<EffectPageEntry>) -> BseiRunCursor {
+    BseiRunCursor {
+        path: path.clone(),
+        pages: pages.clone(),
+        next_page: 0u64,
+        buf: [],
+        pos: 0u64,
+    }
+}
+
+priv fn BseiRunCursor.peek(mut c: BseiRunCursor) -> Option<EffectIndexRow> needs { std.sys.Fs } fails { HistoryError } {
+    while c.pos >= c.buf.len() {
+        if c.next_page >= c.pages.len() {
+            return .None
+        }
+        let pe: EffectPageEntry = c.pages[c.next_page]
+        c.next_page = c.next_page + 1u64
+        let raw_page: Vec<u8> = read_slice_at(c.path, pe.offset, pe.stored_len.to_u64())?
+        c.buf = decode_bsei_page_rows(raw_page.view_of())?
+        c.pos = 0u64
+    }
+    .Some(c.buf[c.pos])
+}
+
+priv fn BseiRunCursor.advance(mut c: BseiRunCursor) {
+    if c.pos < c.buf.len() {
+        c.pos = c.pos + 1u64
+    }
+}
+
+priv fn bsei_heap_less(a: u64, b: u64, heads: Vec<EffectIndexRow>) -> bool {
+    if heads[a].key < heads[b].key { return true }
+    if heads[a].key > heads[b].key { return false }
+    // Older cursors (0..cursors.len()-1) come before active (cursors.len()) so newer wins on equal generation!
+    a < b
+}
+
+priv fn bsei_heap_sift_up(mut heap: Vec<u64>, start_idx: u64, heads: Vec<EffectIndexRow>) {
+    let idx: u64 = start_idx
+    while idx > 0u64 {
+        let parent: u64 = (idx - 1u64) / 2u64
+        if bsei_heap_less(heap[idx], heap[parent], heads) {
+            let tmp: u64 = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn bsei_heap_sift_down(mut heap: Vec<u64>, start_idx: u64, heads: Vec<EffectIndexRow>) {
+    let idx: u64 = start_idx
+    let n: u64 = heap.len()
+    while true {
+        let left: u64 = idx * 2u64 + 1u64
+        if left >= n {
+            break
+        }
+        let best: u64 = left
+        let right: u64 = left + 1u64
+        if right < n && bsei_heap_less(heap[right], heap[left], heads) {
+            best = right
+        }
+        if bsei_heap_less(heap[best], heap[idx], heads) {
+            let tmp: u64 = heap[idx]
+            heap[idx] = heap[best]
+            heap[best] = tmp
+            idx = best
+        } else {
+            break
+        }
+    }
+}
+
+/// Writes a compacted `BSEI` v1 file by O(N log K) k-way streaming merge of `run_paths`/`run_metas`
+/// plus the active in-RAM `effects_index` map. Deduplicates keys keeping highest generation
+/// (and newest run on equal generation) so every `effect_key` is unique and needs 1 `pread`.
+pub fn write_merged_bsei(
+    out_path: str,
+    file_name: str,
+    run_paths: Vec<str>,
+    run_metas: Vec<PagedEffectIndexMeta>,
+    effects_index: std.Map<u64, EffectLoc>,
+) -> PagedEffectIndexMeta needs { std.sys.Fs } fails { HistoryError } {
+    let active_sorted: Vec<EffectIndexRow> = flatten_effects_map_sorted(effects_index)
+    let active_pos: u64 = 0u64
+
+    let cursors: Vec<BseiRunCursor> = Vec.with_capacity<BseiRunCursor>(run_metas.len())
+    let ri: u64 = 0u64
+    while ri < run_metas.len() && ri < run_paths.len() {
+        if !run_metas[ri].pages.is_empty() {
+            cursors.push(BseiRunCursor.new(run_paths[ri], run_metas[ri].pages))
+        }
+        ri = ri + 1u64
+    }
+
+    let staged: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(out_path, 420u32)?
+    } catch {
+        e => fail io_err_to_history("write_merged_bsei create", e),
+    }
+
+    let pages_dir: Vec<EffectPageEntry> = []
+    let entry_count: u64 = 0u64
+    let file_len: u64 = 0u64
+    let dir_crc: u32 = 0u32
+
+    let write_err: Option<HistoryError> = try {
+        let header: [u8; 8] = [
+            BSEI_MAGIC[0], BSEI_MAGIC[1], BSEI_MAGIC[2], BSEI_MAGIC[3],
+            0u8, 0u8, 0u8, 0u8,
+        ]
+        std.bytes.store_u32_le_slice(mut header, 4u64, PAGED_INDEX_VERSION)
+
+        let wbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAGED_WRITE_FLUSH_BYTES + 32_768u64)
+        wbuf.push_bytes(header[0..8])
+        let cur_offset: u64 = PAGED_HEADER_LEN
+
+        let page_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAGED_INDEX_PAGE_BYTES + BSEI_ENTRY_LEN)
+        let page_rows: u32 = 0u32
+        let page_first_key: u64 = 0u64
+
+        let zero_row: EffectIndexRow = EffectIndexRow {
+            key: 0u64,
+            loc: EffectLoc { offset: 0u64, len: 0u32, generation: 0u32, blockhash: codec.Key.zero() },
+        }
+        let active_sid: u64 = cursors.len()
+        let num_streams: u64 = active_sid + 1u64
+        let heads: Vec<EffectIndexRow> = Vec.filled(num_streams, zero_row)
+        let heap: Vec<u64> = Vec.with_capacity<u64>(num_streams)
+
+        let ci: u64 = 0u64
+        while ci < cursors.len() {
+            let cand_opt: Option<EffectIndexRow> = cursors[ci].peek()?
+            if cand_opt is .Some(cand) {
+                heads[ci] = cand
+                heap.push(ci)
+                bsei_heap_sift_up(mut heap, heap.len() - 1u64, heads)
+            }
+            ci = ci + 1u64
+        }
+        if active_pos < active_sorted.len() {
+            heads[active_sid] = active_sorted[active_pos]
+            heap.push(active_sid)
+            bsei_heap_sift_up(mut heap, heap.len() - 1u64, heads)
+        }
+
+        while !heap.is_empty() {
+            let min_key: u64 = heads[heap[0]].key
+            let chosen_set: bool = false
+            let chosen_loc: EffectLoc = zero_row.loc
+
+            // Pop ALL entries with `key == min_key` in ascending stream priority order:
+            // older runs (0..k-1) -> newer runs -> active (k); highest generation (and newest on tie) wins!
+            while !heap.is_empty() && heads[heap[0]].key == min_key {
+                let sid: u64 = heap[0]
+                let loc: EffectLoc = heads[sid].loc
+                if !chosen_set || loc.generation >= chosen_loc.generation {
+                    chosen_set = true
+                    chosen_loc = loc
+                }
+                let still_live: bool = if sid == active_sid {
+                    active_pos = active_pos + 1u64
+                    if active_pos < active_sorted.len() {
+                        heads[active_sid] = active_sorted[active_pos]
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    cursors[sid].advance()
+                    match cursors[sid].peek()? {
+                        .Some(nxt) => {
+                            heads[sid] = nxt
+                            true
+                        },
+                        .None => false,
+                    }
+                }
+                if still_live {
+                    bsei_heap_sift_down(mut heap, 0u64, heads)
+                } else {
+                    let last_idx: u64 = heap.len() - 1u64
+                    heap[0] = heap[last_idx]
+                    try { let _ = heap.remove_copy(last_idx)? } catch { std.NotFound => {} }
+                    if !heap.is_empty() {
+                        bsei_heap_sift_down(mut heap, 0u64, heads)
+                    }
+                }
+            }
+
+            if page_rows == 0u32 {
+                page_first_key = min_key
+            }
+            page_buf.push_u64_le(min_key)
+            page_buf.push_u64_le(chosen_loc.offset)
+            page_buf.push_u32_le(chosen_loc.len)
+            page_buf.push_u32_le(chosen_loc.generation)
+            page_buf.push_bytes(chosen_loc.blockhash.bytes[0..32])
+            page_rows = page_rows + 1u32
+            entry_count = entry_count + 1u64
+
+            if page_buf.len() >= PAGED_INDEX_PAGE_BYTES {
+                let stored_len: u32 = append_encoded_page(mut wbuf, page_rows, page_buf.view_of())
+                pages_dir.push(EffectPageEntry {
+                    first_key: page_first_key,
+                    offset: cur_offset,
+                    stored_len,
+                })
+                cur_offset = cur_offset + stored_len.to_u64()
+                page_buf.clear()
+                page_rows = 0u32
+                maybe_flush_write_buf(staged, mut wbuf)?
+            }
+        }
+
+        if page_rows > 0u32 {
+            let stored_len: u32 = append_encoded_page(mut wbuf, page_rows, page_buf.view_of())
+            pages_dir.push(EffectPageEntry {
+                first_key: page_first_key,
+                offset: cur_offset,
+                stored_len,
+            })
+            cur_offset = cur_offset + stored_len.to_u64()
+            page_buf.clear()
+        }
+
+        let index_offset: u64 = cur_offset
+        let page_count: u64 = pages_dir.len()
+        let dir_bytes_len: u64 = page_count * PAGED_DIR_ENTRY_LEN
+
+        dir_crc = hash.crc32c_update(0u32, header[0..8])
+        let dir_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dir_bytes_len)
+        let pi: u64 = 0u64
+        while pi < page_count {
+            let pe: EffectPageEntry = pages_dir[pi]
+            dir_buf.push_u64_le(pe.first_key)
+            dir_buf.push_u64_le(pe.offset)
+            dir_buf.push_u32_le(pe.stored_len)
+            pi = pi + 1u64
+        }
+        if !dir_buf.is_empty() {
+            dir_crc = hash.crc32c_update(dir_crc, dir_buf.view_of())
+            wbuf.push_bytes(dir_buf.view_of())
+            maybe_flush_write_buf(staged, mut wbuf)?
+        }
+
+        let footer_prefix: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+        footer_prefix.push_u64_le(entry_count)
+        footer_prefix.push_u64_le(page_count)
+        footer_prefix.push_u64_le(index_offset)
+        dir_crc = hash.crc32c_update(dir_crc, footer_prefix.view_of())
+
+        wbuf.push_bytes(footer_prefix.view_of())
+        wbuf.push_u32_le(dir_crc)
+        wbuf.push_bytes(BSEI_MAGIC[0..4])
+        flush_write_buf(staged, mut wbuf)?
+
+        file_len = index_offset + dir_bytes_len + BSEI_FOOTER_LEN
+        .None
+    } catch {
+        err => .Some(err),
+    }
+
+    if write_err is .Some(err) {
+        std.sys.AtomicFile.abort(move staged)
+        fail err
+    }
+
+    try {
+        std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable)?
+    } catch {
+        e => fail io_err_to_history("write_merged_bsei commit", e),
+    }
+
+    PagedEffectIndexMeta {
+        file_name: file_name.clone(),
+        file_len,
+        dir_crc32c: dir_crc,
+        entry_count,
+        pages: move pages_dir,
+    }
+}
+
+/// Opens a `BSEI` v1 file reading ONLY its 8B header, 32B footer, and page directory,
+/// verifying `dir_crc32c` and strictly ascending page keys.
+pub fn open_bsei_meta(
+    path: str,
+    file_name: str,
+    expected_len: u64,
+    expected_crc: u32,
+) -> PagedEffectIndexMeta needs { std.sys.Fs } fails { HistoryError } {
+    if expected_len < PAGED_HEADER_LEN + BSEI_FOOTER_LEN {
+        fail HistoryError.Corrupt { msg: "bsei file too short: ${path}" }
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_err_to_history("open_bsei_meta open", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail io_err_to_history("open_bsei_meta stat", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len != expected_len {
+        fail HistoryError.Corrupt { msg: "bsei file stat/length mismatch: ${path}" }
+    }
+
+    let hdr: Vec<u8> = read_exact_from_fd(fd, 0u64, PAGED_HEADER_LEN)?
+    if !magic4_eq(hdr.view_of(), 0u64, BSEI_MAGIC) {
+        fail HistoryError.Corrupt { msg: "bsei bad header magic: ${path}" }
+    }
+    let ver: u32 = std.bytes.load_u32_le(hdr.view_of(), 4u64)
+    if ver != PAGED_INDEX_VERSION {
+        fail HistoryError.Corrupt { msg: "bsei unsupported version: ${path}" }
+    }
+
+    let footer_off: u64 = expected_len - BSEI_FOOTER_LEN
+    let ftr: Vec<u8> = read_exact_from_fd(fd, footer_off, BSEI_FOOTER_LEN)?
+    let fv: [u8] = ftr.view_of()
+    if !magic4_eq(fv, 28u64, BSEI_MAGIC) {
+        fail HistoryError.Corrupt { msg: "bsei bad footer magic: ${path}" }
+    }
+    let entry_count: u64 = std.bytes.load_u64_le(fv, 0u64)
+    let page_count: u64 = std.bytes.load_u64_le(fv, 8u64)
+    let index_offset: u64 = std.bytes.load_u64_le(fv, 16u64)
+    let stored_crc: u32 = std.bytes.load_u32_le(fv, 24u64)
+
+    if stored_crc != expected_crc {
+        fail HistoryError.Corrupt { msg: "bsei dir_crc32c mismatch with descriptor: ${path}" }
+    }
+    if page_count > PAGED_MAX_PAGES {
+        fail HistoryError.Corrupt { msg: "bsei page_count out of bounds: ${path}" }
+    }
+    let dir_bytes_len: u64 = page_count * PAGED_DIR_ENTRY_LEN
+    if index_offset < PAGED_HEADER_LEN || index_offset > footer_off
+        || dir_bytes_len > footer_off - index_offset
+        || index_offset + dir_bytes_len != footer_off
+    {
+        fail HistoryError.Corrupt { msg: "bsei invalid index_offset/dir_len: ${path}" }
+    }
+    if (entry_count == 0u64) != (page_count == 0u64) {
+        fail HistoryError.Corrupt { msg: "bsei entry_count/page_count invariant violation: ${path}" }
+    }
+
+    let dir_raw: Vec<u8> = read_exact_from_fd(fd, index_offset, dir_bytes_len)?
+    let calc_crc: u32 = hash.crc32c_update(0u32, hdr.view_of())
+    if !dir_raw.is_empty() {
+        calc_crc = hash.crc32c_update(calc_crc, dir_raw.view_of())
+    }
+    calc_crc = hash.crc32c_update(calc_crc, fv[0u64..24u64])
+    if calc_crc != stored_crc {
+        fail HistoryError.Corrupt { msg: "bsei dir_crc32c verification failed: ${path}" }
+    }
+
+    let pages: Vec<EffectPageEntry> = Vec.with_capacity<EffectPageEntry>(page_count)
+    let dv: [u8] = dir_raw.view_of()
+    let prev_end: u64 = PAGED_HEADER_LEN
+    let prev_key: u64 = 0u64
+    let i: u64 = 0u64
+    while i < page_count {
+        let off_d: u64 = i * PAGED_DIR_ENTRY_LEN
+        let fkey: u64 = std.bytes.load_u64_le(dv, off_d)
+        let poff: u64 = std.bytes.load_u64_le(dv, off_d + 8u64)
+        let plen: u32 = std.bytes.load_u32_le(dv, off_d + 16u64)
+        let plen64: u64 = plen.to_u64()
+        if plen64 < PAGED_PAGE_HEADER_LEN || plen64 > PAGED_MAX_PAGE_STORED_LEN {
+            fail HistoryError.Corrupt { msg: "bsei page stored_len out of bounds: ${path}" }
+        }
+        if poff < prev_end || poff > index_offset || plen64 > index_offset - poff {
+            fail HistoryError.Corrupt { msg: "bsei page offset out of bounds: ${path}" }
+        }
+        if i > 0u64 && fkey <= prev_key {
+            fail HistoryError.Corrupt { msg: "bsei page directory not strictly ascending: ${path}" }
+        }
+        prev_end = poff + plen64
+        prev_key = fkey
+        pages.push(EffectPageEntry {
+            first_key: fkey,
+            offset: poff,
+            stored_len: plen,
+        })
+        i = i + 1u64
+    }
+
+    PagedEffectIndexMeta {
+        file_name: file_name.clone(),
+        file_len: expected_len,
+        dir_crc32c: stored_crc,
+        entry_count,
+        pages: move pages,
+    }
+}
+
+/// Looks up one `effect_key(slot_offset, rank)` in a `BSEI` v1 file with at most 1 `pread`.
+pub fn bsei_lookup(
+    path: str,
+    meta: PagedEffectIndexMeta,
+    key: u64,
+) -> Option<EffectLoc> needs { std.sys.Fs } fails { HistoryError } {
+    let .Some(page_idx) = bsei_page_of(meta, key) else { return .None }
+    let rows: Vec<EffectIndexRow> = bsei_read_page(path, meta, page_idx)?
+    bsei_row_in(rows.view_of(), key)
+}
+
+/// The only page that can hold `key`: the last one that does not begin behind it.
+pub fn bsei_page_of(meta: PagedEffectIndexMeta, key: u64) -> Option<u64> {
+    let n_pages: u64 = meta.pages.len()
+    if n_pages == 0u64 || key < meta.pages[0].first_key {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n_pages
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if meta.pages[mid].first_key <= key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .Some(lo - 1u64)
+}
+
+pub fn bsei_read_page(
+    path: str,
+    meta: PagedEffectIndexMeta,
+    page_idx: u64,
+) -> Vec<EffectIndexRow> needs { std.sys.Fs } fails { HistoryError } {
+    let pe: EffectPageEntry = meta.pages[page_idx]
+    let raw_page: Vec<u8> = read_slice_at(path, pe.offset, pe.stored_len.to_u64())?
+    decode_bsei_page_rows(raw_page.view_of())?
+}
+
+pub fn bsei_row_in(rows: [EffectIndexRow], key: u64) -> Option<EffectLoc> {
+    let lo: u64 = 0u64
+    let hi: u64 = rows.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let k: u64 = rows[mid].key
+        if k == key {
+            return .Some(rows[mid].loc)
+        }
+        if k < key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}

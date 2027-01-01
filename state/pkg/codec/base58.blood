@@ -1,0 +1,240 @@
+// Adapted from node/base58.blood with full variable-length decode, exact leading-zero checks, and 64-byte signatures.
+/// Bitcoin/Solana Base58 encoder and decoder for arbitrary byte slices, 32-byte keys, and 64-byte signatures.
+namespace codec
+
+priv const B58_ALPHABET: [u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+priv fn b58_digit_value(c: u8) -> u8 {
+    if c >= '1' && c <= '9' { return c - '1' }
+    if c >= 'A' && c <= 'H' { return 9 + (c - 'A') }
+    if c >= 'J' && c <= 'N' { return 17 + (c - 'J') }
+    if c >= 'P' && c <= 'Z' { return 22 + (c - 'P') }
+    if c >= 'a' && c <= 'k' { return 33 + (c - 'a') }
+    if c >= 'm' && c <= 'z' { return 44 + (c - 'm') }
+    255u8
+}
+
+/// 58 to the power of 5. A rest below it and another word of 32 bits fit into 64 bits, so whole words are divided and five digits come
+/// out of every round.
+priv const B58_FIVE: u64 = 656_356_768u64
+
+/// Encodes `bytes` into canonical Bitcoin/Solana Base58, preserving one `'1'` per leading zero byte.
+pub fn base58_encode(bytes: [u8]) -> str {
+    if bytes.is_empty() {
+        return ""
+    }
+    let zeros: u64 = 0
+    while zeros < bytes.len() && bytes[zeros] == 0 {
+        zeros += 1
+    }
+    let rem = bytes.len() - zeros
+    // The number in words of 32 bits, the highest first. The first word holds what does not fill one.
+    let words: Vec<u64> = Vec.with_capacity(rem / 4 + 1)
+    let at = zeros
+    let odd = rem % 4
+    if odd > 0 {
+        let word: u64 = 0
+        for _ in 0..odd {
+            word = (word << 8) | bytes[at].to_u64()
+            at += 1
+        }
+        words.push(word)
+    }
+    while at < bytes.len() {
+        words.push(
+            (bytes[at].to_u64() << 24) | (bytes[at + 1].to_u64() << 16) | (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64(),
+        )
+        at += 4
+    }
+    let digits: Vec<u8> = Vec.with_capacity(rem.saturating_mul(138) / 100 + 6)
+    let from: u64 = 0
+    while from < words.len() {
+        let left: u64 = 0
+        for i in from..words.len() {
+            let now = (left << 32) | words[i]
+            words[i] = now / B58_FIVE
+            left = now % B58_FIVE
+        }
+        while from < words.len() && words[from] == 0 {
+            from += 1
+        }
+        for _ in 0..5 {
+            digits.push((left % 58).to_u8())
+            left = left / 58
+        }
+    }
+    // The last round fills up with zeros that do not belong to the number.
+    let i = digits.len()
+    while i > 0 && digits[i - 1] == 0 {
+        i -= 1
+    }
+    let out = std.bytes.Bytes.with_capacity(zeros + i)
+    for _ in 0..zeros {
+        out.push_byte('1')
+    }
+    while i > 0 {
+        i -= 1
+        out.push_byte(B58_ALPHABET[digits[i].to_u64()])
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Decodes a Base58 string into raw bytes, preserving leading `'1'`s as leading zero bytes.
+pub fn base58_decode(s: str) -> Vec<u8> fails { CodecError } {
+    let n = s.len()
+    if n == 0 {
+        return []
+    }
+    for i in 0..n {
+        if b58_digit_value(s.byte(i)) == 255u8 {
+            fail CodecError.InvalidBase58 { at: i }
+        }
+    }
+    let zeros: u64 = 0
+    while zeros < n && s.byte(zeros) == '1' {
+        zeros += 1
+    }
+    let rem = n - zeros
+    let est_bytes = if rem == 0 { 0 } else { (rem * 733) / 1000 + 1 }
+    let bytes_le: Vec<u8> = Vec.with_capacity(est_bytes)
+    for idx in zeros..n {
+        let carry = b58_digit_value(s.byte(idx)).to_u32()
+        for j in 0..bytes_le.len() {
+            carry += bytes_le[j].to_u32() * 58
+            bytes_le[j] = (carry & 0xff).to_u8()
+            carry = carry >> 8
+        }
+        while carry > 0 {
+            bytes_le.push((carry & 0xff).to_u8())
+            carry = carry >> 8
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(zeros + bytes_le.len())
+    for _ in 0..zeros {
+        out.push(0u8)
+    }
+    let i = bytes_le.len()
+    while i > 0 {
+        i -= 1
+        out.push(bytes_le[i])
+    }
+    out
+}
+
+/// Decodes a Base58 string into an exact 32-byte Solana `Key`.
+/// Rejects non-Base58 characters (`InvalidBase58`), overflow past 32 bytes (`Overflow`),
+/// and decoded lengths shorter than 32 bytes (`InvalidBase58`).
+pub fn key_from_base58(s: str) -> Key fails { CodecError } {
+    let n = s.len()
+    for i in 0..n {
+        if b58_digit_value(s.byte(i)) == 255u8 {
+            fail CodecError.InvalidBase58 { at: i }
+        }
+    }
+    if n == 0 {
+        fail CodecError.InvalidBase58 { at: 0 }
+    }
+    let zeros: u64 = 0
+    while zeros < n && s.byte(zeros) == '1' {
+        zeros += 1
+    }
+    if zeros == n {
+        if zeros == 32 { return Key.zero() }
+        if zeros > 32 { fail CodecError.Overflow }
+        fail CodecError.InvalidBase58 { at: n }
+    }
+    if zeros >= 32 {
+        fail CodecError.Overflow
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let used: u64 = 0
+    for idx in zeros..n {
+        let carry = b58_digit_value(s.byte(idx)).to_u32()
+        for k in 0..used {
+            let at = 31 - k
+            carry += out[at].to_u32() * 58
+            out[at] = (carry & 0xff).to_u8()
+            carry = carry >> 8
+        }
+        while carry > 0 {
+            if used >= 32 {
+                fail CodecError.Overflow
+            }
+            used += 1
+            out[32 - used] = (carry & 0xff).to_u8()
+            carry = carry >> 8
+        }
+    }
+    let total = zeros + used
+    if total > 32 {
+        fail CodecError.Overflow
+    }
+    if total < 32 {
+        fail CodecError.InvalidBase58 { at: n }
+    }
+    Key { bytes: out }
+}
+
+/// Encodes a 32-byte Solana `Key` into canonical Base58.
+pub fn key_to_base58(k: Key) -> str {
+    base58_encode(k.bytes[0..32])
+}
+
+/// Decodes a Base58 string into an exact 64-byte Solana `Signature`.
+/// Rejects non-Base58 characters (`InvalidBase58`), overflow past 64 bytes (`Overflow`),
+/// and decoded lengths shorter than 64 bytes (`InvalidBase58`).
+pub fn sig_from_base58(s: str) -> Signature fails { CodecError } {
+    let n = s.len()
+    for i in 0..n {
+        if b58_digit_value(s.byte(i)) == 255u8 {
+            fail CodecError.InvalidBase58 { at: i }
+        }
+    }
+    if n == 0 {
+        fail CodecError.InvalidBase58 { at: 0 }
+    }
+    let zeros: u64 = 0
+    while zeros < n && s.byte(zeros) == '1' {
+        zeros += 1
+    }
+    if zeros == n {
+        if zeros == 64 { return Signature.zero() }
+        if zeros > 64 { fail CodecError.Overflow }
+        fail CodecError.InvalidBase58 { at: n }
+    }
+    if zeros >= 64 {
+        fail CodecError.Overflow
+    }
+    let out: [u8; 64] = [0u8; 64]
+    let used: u64 = 0
+    for idx in zeros..n {
+        let carry = b58_digit_value(s.byte(idx)).to_u32()
+        for k in 0..used {
+            let at = 63 - k
+            carry += out[at].to_u32() * 58
+            out[at] = (carry & 0xff).to_u8()
+            carry = carry >> 8
+        }
+        while carry > 0 {
+            if used >= 64 {
+                fail CodecError.Overflow
+            }
+            used += 1
+            out[64 - used] = (carry & 0xff).to_u8()
+            carry = carry >> 8
+        }
+    }
+    let total = zeros + used
+    if total > 64 {
+        fail CodecError.Overflow
+    }
+    if total < 64 {
+        fail CodecError.InvalidBase58 { at: n }
+    }
+    Signature { bytes: out }
+}
+
+/// Encodes a 64-byte Solana `Signature` into canonical Base58.
+pub fn sig_to_base58(s: Signature) -> str {
+    base58_encode(s.bytes[0..64])
+}

@@ -1,0 +1,2308 @@
+/// (`streams`) test suite porting every behavior, wire detail, refusal reason,
+/// and test case from `origin/main` commits:
+/// - `2901516` (feat(state): the gRPC streams tell everything that was asked for, and say why when they cannot)
+/// - `93a13c5` (test(state): hold what a running state streams against the answers of its RPC)
+/// - `1e12569` (fix(state): slotSubscribe tells a slot when it begins, not when its block is complete)
+/// Plus Row D finality hook verification (`SubscriptionHub.publish_final`).
+namespace streams
+
+priv const THE_FIRST: u64 = 1_000u64
+priv const THE_CUSTOM_1_JSON: str = "{\"InstructionError\":[0,{\"Custom\":1}]}"
+priv const CURVES_B58: str = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+priv const JITO_TIP_1: str = "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5"
+priv const JITO_TIP_2: str = "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe"
+
+priv fn the_payer() -> codec.Key { make_key(1u8) }
+priv fn the_shop() -> codec.Key { make_key(2u8) }
+priv fn the_dex() -> codec.Key { make_key(3u8) }
+
+priv fn custom_1_bincode() -> Vec<u8> {
+    [8u8, 0u8, 0u8, 0u8, 0u8, 25u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+}
+
+priv fn transfer_raw(n: u16, to: codec.Key) -> Vec<u8> {
+    let raw = build_legacy_tx(9u8, the_payer(), to, codec.SYSTEM_PROGRAM_ID, [1u8, 2u8, 3u8, 4u8])
+    raw[1] = (n & 0xffu16).to_u8()
+    raw[2] = ((n >> 8) & 0xffu16).to_u8()
+    raw
+}
+
+priv fn transfer_sig(n: u16) -> codec.Signature {
+    let raw = transfer_raw(n, the_shop())
+    let bytes: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 { bytes[i] = raw[1u64 + i] }
+    codec.Signature { bytes }
+}
+
+priv fn vote_raw() -> Vec<u8> {
+    // 4-byte TowerSync (14) discriminant in instruction data so `codec.tx_is_vote` returns true.
+    build_legacy_tx(8u8, make_key(8u8), make_key(88u8), codec.VOTE_PROGRAM_ID, [14u8, 0u8, 0u8, 0u8])
+}
+
+priv fn build_v1_tx_with_config(
+    sig_tag: u8,
+    payer: codec.Key,
+    dest: codec.Key,
+    prog: codec.Key,
+    priority_fee: u64,
+    cu_limit: u32,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(codec.TX_V1_PREFIX)
+    out.push_byte(1u8) // num_req_sigs
+    out.push_byte(0u8) // num_ro_signed
+    out.push_byte(1u8) // num_ro_unsigned
+    out.push_u32_le(0b00111u32) // bit0+bit1 = priority_fee present, bit2 = compute_unit_limit present
+    out.push_bytes(make_key(0xeeu8).bytes[0..32]) // recent_blockhash
+    out.push_byte(1u8) // 1 ix
+    out.push_byte(3u8) // 3 static keys
+    out.push_bytes(payer.bytes[0..32])
+    out.push_bytes(dest.bytes[0..32])
+    out.push_bytes(prog.bytes[0..32])
+    out.push_u64_le(priority_fee)
+    out.push_u32_le(cu_limit)
+    // ix header: prog_idx=2, acct_len=2, data_len=3
+    out.push_byte(2u8)
+    out.push_byte(2u8)
+    out.push_u16_le(3u16)
+    // ix body
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_bytes([7u8, 8u8, 9u8])
+    // trailing signature
+    for _ in 0..64 { out.push_byte(sig_tag) }
+    out.into_vec()
+}
+
+priv fn the_acct(pubkey_tag: u8, owner: codec.Key, lamports: u64, data: [u8]) -> LiveAccountChange {
+    LiveAccountChange {
+        pubkey: make_key(pubkey_tag),
+        slot: THE_FIRST + 1u64,
+        lamports,
+        owner,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: data.to_vec(),
+    }
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.is_empty() { return true }
+    std.bytes.find(hb, 0, hb.len(), nb) < hb.len()
+}
+
+/// Records a block into `HistoryStore` (stripping votes from stored txs while preserving block ranks)
+/// and publishes it to `GrpcStreamManager` (keeping all txs including votes for live streams),
+/// mirroring `state/src/tap.rs::prepare_and_persist_block`.
+priv fn the_record_block(
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    mut mgr: GrpcStreamManager,
+    mut hub: SubscriptionHub,
+    slot: u64,
+    parent_slot: u64,
+    raw_txs: [Vec<u8>],
+    now_ns: u64,
+) needs { std.sys.Fs } {
+    let bh = make_key((slot & 0xffu64).to_u8())
+    let pbh = hist.blockhash_at(parent_slot) ?? codec.Key.zero()
+    let parent_height = hist.block_height_at(parent_slot)
+    let height: u64 = match parent_height {
+        .Some(h) => h + 1u64,
+        .None => slot.saturating_sub(50u64),
+    }
+
+    let stored_txs: Vec<history.StoredTxRecord> = []
+    let addr_ranks: Map<codec.Key, Vec<u32>> = Map.new()
+    let stream_txs: Vec<LiveTxEvent> = []
+    let want_txs = hub.wants_transactions()
+
+    for i in 0u64..raw_txs.len() {
+        let raw = raw_txs[i]
+        let .Ok(parsed) = try codec.parse_transaction(raw.view_of()) else { continue }
+        if parsed.signatures.is_empty() { continue }
+        let sig = parsed.signatures[0]
+        let is_vote = codec.tx_is_vote(parsed)
+        let mentions = resolve_tx_mentions(parsed, store, hist)
+        if want_txs {
+            stream_txs.push(LiveTxEvent {
+                signature: sig,
+                slot,
+                rank: i.to_u32(),
+                err: .None,
+                result_known: false,
+                logs_known: false,
+                mentions: mentions.clone(),
+                logs: [],
+                is_vote,
+                raw_tx: raw.clone(),
+            })
+        }
+        if !is_vote {
+            stored_txs.push(history.StoredTxRecord {
+                rank: i.to_u32(),
+                signature: sig,
+                raw_tx: raw.clone(),
+                has_memo: false,
+            })
+            for k in mentions {
+                let idx = addr_ranks.ensure(k, [])
+                addr_ranks.push_at(idx, i.to_u32())
+            }
+        }
+    }
+
+    let postings: Vec<(codec.Key, Vec<u32>)> = []
+    for k in addr_ranks.keys() {
+        if addr_ranks.remove(k) is .Some(rs) {
+            postings.push((k, move rs))
+        }
+    }
+
+    let block_time: i64 = 1_800_000_000i64 + slot.to_i64()
+    let _ = try hist.put_block(history.StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash: bh,
+        parent_blockhash: pbh,
+        block_time: .Some(block_time),
+        block_height: height,
+        total_tx_count: raw_txs.len().to_u32(),
+        generation: 1u32,
+        txs: move stored_txs,
+    }, postings)
+
+    let parent_bh_str: str = match hist.blockhash_at(parent_slot) {
+        .Some(k) => codec.key_to_base58(k),
+        .None => "",
+    }
+    let live_blk = LiveBlockEvent {
+        slot,
+        parent_slot,
+        blockhash: codec.key_to_base58(bh),
+        parent_blockhash: move parent_bh_str,
+        block_time: .Some(block_time),
+        block_height: hist.block_height_at(slot),
+        tx_count: raw_txs.len().to_u32(),
+        signatures: [],
+        is_backfill: false,
+    }
+    let ends = mgr.slots_made_final(live_blk.slot)
+    let hashes = the_hashes(ends.view_of(), hist)
+    mgr.publish_recorded_block(mut hub, live_blk, stream_txs.view_of(), want_txs, hashes, now_ns)
+}
+
+priv fn confirm_2peer(mut hist: history.HistoryStore, slot: u64, sig: codec.Signature, err: Option<str>) {
+    let .Some(bh) = hist.blockhash_at(slot) else { assert false; return }
+    let pref: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 { pref[i] = sig.bytes[i] }
+    let _ = hist.record_peer_result("10.0.0.1", slot, bh, pref, clone_opt_str(err))
+    let _ = hist.record_peer_result("10.0.0.2", slot, bh, pref, clone_opt_str(err))
+}
+
+priv fn the_refusal(
+    mut mgr: GrpcStreamManager,
+    mut hub: SubscriptionHub,
+    req: GrpcSubscribeRequest,
+) -> GrpcStatus {
+    let .Ok(sid) = mgr.open_stream(mut hub, .None, THE_FIRST, 1_000_000_000u64) else {
+        assert false
+        return GrpcStatus.ok()
+    }
+    match mgr.send_request(mut hub, sid, encode_subscribe_request(req).view_of(), 0u64, 1_000_000_000u64) {
+        .Ok(()) => {
+            mgr.close_stream(mut hub, sid)
+            assert false
+            GrpcStatus.ok()
+        },
+        .Err(st) => move st,
+    }
+}
+
+// ============================================================================
+// Test 1: Solana TransactionError / InstructionError Bincode Roundtrip
+// ============================================================================
+
+test "2901516: error_in_bincode roundtrips all 39 TransactionError and 54 InstructionError variants" {
+    // All 38 non-InstructionError TransactionError variants (30, 31, 35 carry 1-byte index = 7).
+    for disc in 0u32..39u32 {
+        if disc == 8u32 { continue }
+        let raw = std.bytes.Bytes.new()
+        raw.push_u32_le(disc)
+        if disc == 30u32 || disc == 31u32 || disc == 35u32 {
+            raw.push_byte(7u8)
+        }
+        let .Some(json_s) = bincode_to_error_json(raw.view_of()) else { assert false; return }
+        let .Some(back) = error_in_bincode(json_s) else { assert false; return }
+        assert back == raw.into_vec()
+    }
+
+    // All 54 InstructionError variants at instruction index 5 (Custom=25 with [1,2,3,4], BorshIoError=44 with "no").
+    for ix_disc in 0u32..54u32 {
+        let raw = std.bytes.Bytes.new()
+        raw.push_u32_le(8u32)
+        raw.push_byte(5u8)
+        raw.push_u32_le(ix_disc)
+        if ix_disc == 25u32 {
+            raw.push_bytes([1u8, 2u8, 3u8, 4u8])
+        } else if ix_disc == 44u32 {
+            raw.push_u64_le(2u64)
+            raw.push_bytes(b"no")
+        }
+        let .Some(json_s) = bincode_to_error_json(raw.view_of()) else { assert false; return }
+        let .Some(back) = error_in_bincode(json_s) else { assert false; return }
+        assert back == raw.into_vec()
+    }
+
+    // BorshIoError without text encodes empty 8-byte zero length.
+    let .Some(without_text) = error_in_bincode("{\"InstructionError\":[0,\"BorshIoError\"]}") else { assert false; return }
+    assert without_text == [8u8, 0u8, 0u8, 0u8, 0u8, 44u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    // CUSTOM_1 matches exact 13 bytes.
+    assert error_in_bincode(THE_CUSTOM_1_JSON) == .Some(custom_1_bincode())
+
+    // Unknown and malformed errors return None.
+    let bads: Vec<str> = [
+        "{\"InstructionError\":[0,\"Never\"]}",
+        "{\"InstructionError\":[300,\"InvalidArgument\"]}",
+        "",
+        "null",
+        "{}",
+        "\"Never\"",
+        "\"DuplicateInstruction\"",
+    ]
+    for bad in bads {
+        assert error_in_bincode(bad) is .None
+    }
+}
+
+// ============================================================================
+// Test 2: Per-Address CPU Work Budget (`budget.rs`)
+// ============================================================================
+
+test "2901516: GrpcBudget allows 4s burst, half-time payback, and forgets idle addresses" {
+    let sec: u64 = 1_000_000_000u64
+    let ms: u64 = 1_000_000u64
+    let start: u64 = 100u64 * sec
+    let budget = GrpcBudget.default_budget()
+
+    // 1. an_address_may_work_for_a_while_and_then_half_of_the_time
+    assert budget.count(.Some(1u64), 4u64 * sec, start)
+    assert !budget.count(.Some(1u64), ms, start)
+    // Another address & local (None) are independent.
+    assert budget.count(.Some(2u64), 4u64 * sec, start)
+    assert budget.count(.None, sec, start)
+    // 2s later: debt paid back 1s (3.001s left), adding 2s exceeds 4s.
+    assert !budget.count(.Some(1u64), 2u64 * sec, start + 2u64 * sec)
+    // Steady 0.5s work per 1s wall time runs forever (100 iterations).
+    for n in 0u64..100u64 {
+        assert budget.count(.Some(1u64), sec / 2u64, start + (20u64 + n) * sec)
+    }
+    // Address 2 works 1s/s starting at start+20s (debt decayed to 0): 0..=6 fit (0.5s net/step), step 7 fails!
+    let first_fail: Option<u64> = .None
+    for n in 0u64..100u64 {
+        if !budget.count(.Some(2u64), sec, start + (20u64 + n) * sec) {
+            first_fail = .Some(n)
+            break
+        }
+    }
+    assert first_fail == .Some(7u64)
+
+    // 2. addresses_that_owe_nothing_are_forgotten
+    let budget2 = GrpcBudget.default_budget()
+    for n in 0u64..GRPC_BUDGET_FEW {
+        let w: u64 = if n < 10u64 { 2u64 * sec } else { sec / 2u64 }
+        let _ = budget2.count(.Some(n), w, start)
+    }
+    let _ = budget2.count(.None, sec, start + 2u64 * sec)
+    assert budget2.tracked_addresses() == 11u64
+}
+
+// ============================================================================
+// Test 3: Large Block (1,501 txs), Ordering, Vote Rank, & Tx Filters
+// ============================================================================
+
+test "2901516: large block of 1501 txs comes whole in order and tx filters match accurately" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("m7-grpc-large-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let store = accounts.AccountStore.open("${dir}/accounts")?
+    let hist = history.HistoryStore.open("${dir}/history", 0)?
+    let hub = SubscriptionHub.new()
+    let mgr = GrpcStreamManager.new()
+
+    the_record_block(store, mut hist, mut mgr, mut hub, THE_FIRST, THE_FIRST - 1u64, [], 1_000_000_000u64)
+
+    let .Ok(c1) = mgr.open_stream(mut hub, .None, THE_FIRST, 2_000_000_000u64) else { assert false; return }
+    let req1 = GrpcSubscribeRequest {
+        transactions: [("all", GrpcTxFilterReq {})],
+        blocks: [
+            ("whole", GrpcBlockFilterReq {}),
+            ("shop", GrpcBlockFilterReq { account_include: [codec.key_to_base58(the_shop())] }),
+            ("empty", GrpcBlockFilterReq { include_transactions: .Some(false) }),
+        ],
+        blocks_meta: ["meta"],
+        slots: [("slots", GrpcSlotFilterReq {})],
+    }
+    assert mgr.send_request(mut hub, c1, encode_subscribe_request(req1).view_of(), 0u64, 2_000_000_000u64) is .Ok(())
+
+    // 1,500 transfers (0..5 to SHOP, rest to DEX) + vote inserted at rank 1 = 1,501 txs!
+    let raws: Vec<Vec<u8>> = Vec.with_capacity(1_501)
+    for n in 0u64..1_500u64 {
+        if n == 1u64 {
+            raws.push(vote_raw())
+        }
+        let dest = if n < 5u64 { the_shop() } else { the_dex() }
+        raws.push(transfer_raw(n.to_u16(), dest))
+    }
+    the_record_block(store, mut hist, mut mgr, mut hub, THE_FIRST + 1u64, THE_FIRST, raws.view_of(), 3_000_000_000u64)
+
+    let .Ok(told) = mgr.drain_updates(mut hub, c1) else { assert false; return }
+    // 1,501 transactions + 3 blocks ("empty", "shop", "whole") + 1 block_meta + 2 slots (PROCESSED, CONFIRMED)
+    assert told.len() == 1_507u64
+
+    for place in 0u64..1_501u64 {
+        assert told[place].created_at is .Some(_)
+        assert told[place].filters == ["all"]
+        let .Some(GrpcUpdateOneof.Transaction(tx)) = told[place].update else { assert false; return }
+        assert tx.slot == THE_FIRST + 1u64
+        assert tx.transaction.index == place
+        assert tx.transaction.is_vote == (place == 1u64)
+        assert tx.transaction.meta is .None
+        assert tx.transaction.signature == raws[place][1..65].to_vec()
+    }
+
+    // Verify first transaction's protobuf encoding roundtrips cleanly!
+    let .Some(GrpcUpdateOneof.Transaction(first_tx)) = told[0].update else { assert false; return }
+    assert !first_tx.transaction.raw_transaction.is_empty()
+    let wire0 = encode_subscribe_update(told[0])
+    let dec0 = decode_subscribe_update(wire0.view_of())?
+    assert dec0.created_at is .Some(_)
+    let .Some(GrpcUpdateOneof.Transaction(dec_first)) = dec0.update else { assert false; return }
+    assert dec_first.transaction.signature == transfer_sig(0u16).bytes[0..64].to_vec()
+
+    // Blocks sorted alphabetically by filter name: ("empty", 0), ("shop", 5), ("whole", 1501)
+    let expected_names: [str; 3] = ["empty", "shop", "whole"]
+    let expected_counts: [u64; 3] = [0u64, 5u64, 1_501u64]
+    for bi in 0u64..3u64 {
+        let u = told[1_501u64 + bi]
+        assert u.filters.len() == 1u64 && u.filters[0] == expected_names[bi]
+        let .Some(GrpcUpdateOneof.Block(blk)) = u.update else { assert false; return }
+        assert blk.slot == THE_FIRST + 1u64
+        assert blk.parent_slot == THE_FIRST
+        assert blk.executed_transaction_count == 1_501u64
+        assert blk.blockhash == codec.key_to_base58(make_key(((THE_FIRST + 1u64) & 0xffu64).to_u8()))
+        assert blk.parent_blockhash == codec.key_to_base58(make_key((THE_FIRST & 0xffu64).to_u8()))
+        assert blk.block_time == .Some(1_800_000_000i64 + (THE_FIRST + 1u64).to_i64())
+        assert blk.transactions.len() == expected_counts[bi]
+    }
+
+    // BlockMeta at index 1504
+    let .Some(GrpcUpdateOneof.BlockMeta(bm)) = told[1_504].update else { assert false; return }
+    assert bm.slot == THE_FIRST + 1u64 && bm.executed_transaction_count == 1_501u64
+
+    // Slot statuses at 1505 & 1506: PROCESSED then CONFIRMED
+    let .Some(GrpcUpdateOneof.Slot(s0)) = told[1_505].update else { assert false; return }
+    let .Some(GrpcUpdateOneof.Slot(s1)) = told[1_506].update else { assert false; return }
+    assert s0.slot == THE_FIRST + 1u64 && s0.status == SLOT_STATUS_PROCESSED
+    assert s1.slot == THE_FIRST + 1u64 && s1.status == SLOT_STATUS_CONFIRMED
+    mgr.close_stream(mut hub, c1)
+
+    // 2. transactions_come_by_what_is_in_them
+    let .Ok(c2) = mgr.open_stream(mut hub, .None, THE_FIRST + 1u64, 4_000_000_000u64) else { assert false; return }
+    let payer_b58 = codec.key_to_base58(the_payer())
+    let shop_b58 = codec.key_to_base58(the_shop())
+    let dex_b58 = codec.key_to_base58(the_dex())
+    let req2 = GrpcSubscribeRequest {
+        transactions: [
+            ("votes", GrpcTxFilterReq { vote: .Some(true) }),
+            ("others", GrpcTxFilterReq { vote: .Some(false) }),
+            ("one", GrpcTxFilterReq { signature: .Some(codec.sig_to_base58(transfer_sig(1u16))) }),
+            ("shop or dex", GrpcTxFilterReq { account_include: [shop_b58.clone(), dex_b58.clone()] }),
+            ("not to the shop", GrpcTxFilterReq { account_exclude: [shop_b58.clone()] }),
+            ("payer and dex", GrpcTxFilterReq { account_required: [payer_b58.clone(), dex_b58.clone()] }),
+            ("nobody", GrpcTxFilterReq { account_include: [payer_b58.clone()], account_exclude: [payer_b58.clone()] }),
+        ],
+    }
+    assert mgr.send_request(mut hub, c2, encode_subscribe_request(req2).view_of(), 0u64, 4_000_000_000u64) is .Ok(())
+    the_record_block(
+        store,
+        mut hist,
+        mut mgr,
+        mut hub,
+        THE_FIRST + 2u64,
+        THE_FIRST + 1u64,
+        [transfer_raw(0u16, the_shop()), transfer_raw(1u16, the_dex()), vote_raw()],
+        5_000_000_000u64,
+    )
+    let .Ok(tx_upds) = mgr.drain_updates(mut hub, c2) else { assert false; return }
+    assert tx_upds.len() == 3u64
+    assert tx_upds[0].filters == ["others", "shop or dex"]
+    assert tx_upds[1].filters == ["not to the shop", "one", "others", "payer and dex", "shop or dex"]
+    assert tx_upds[2].filters == ["not to the shop", "votes"]
+    mgr.close_stream(mut hub, c2)
+    assert hub.stats().clients == 0u64
+    }
+}
+
+// ============================================================================
+// Test 4: Transaction Results & Effects Only Told When Known
+// ============================================================================
+
+test "2901516: transaction results and full effects (tokens, inner ixs, logs, return data) told only when known" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("m7-grpc-results-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let store = accounts.AccountStore.open("${dir}/accounts")?
+    let hist = history.HistoryStore.open("${dir}/history", 0)?
+    let hub = SubscriptionHub.new()
+    let mgr = GrpcStreamManager.new()
+
+    the_record_block(store, mut hist, mut mgr, mut hub, THE_FIRST, THE_FIRST - 1u64, [], 1_000_000_000u64)
+
+    let .Ok(cid) = mgr.open_stream(mut hub, .None, THE_FIRST, 2_000_000_000u64) else { assert false; return }
+    let req = GrpcSubscribeRequest {
+        transactions: [
+            ("now", GrpcTxFilterReq { failed: .None }),
+            ("good", GrpcTxFilterReq { failed: .Some(false) }),
+            ("bad", GrpcTxFilterReq { failed: .Some(true) }),
+        ],
+        transactions_status: [
+            ("status", GrpcTxFilterReq { failed: .None }),
+            ("bad status", GrpcTxFilterReq { failed: .Some(true) }),
+        ],
+    }
+    assert mgr.send_request(mut hub, cid, encode_subscribe_request(req).view_of(), 0u64, 2_000_000_000u64) is .Ok(())
+    assert hub.wants_transactions() && hub.wants_results()
+
+    let slot = THE_FIRST + 1u64
+    the_record_block(
+        store,
+        mut hist,
+        mut mgr,
+        mut hub,
+        slot,
+        THE_FIRST,
+        [vote_raw(), transfer_raw(0u16, the_shop()), transfer_raw(1u16, the_shop()), transfer_raw(2u16, the_shop()), transfer_raw(3u16, the_shop())],
+        3_000_000_000u64,
+    )
+    // Next block at slot + 40 with parent = slot so nothing is missing and depth >= 32.
+    the_record_block(store, mut hist, mut mgr, mut hub, slot + 40u64, slot, [], 4_000_000_000u64)
+
+    let .Ok(now_upds) = mgr.drain_updates(mut hub, cid) else { assert false; return }
+    assert now_upds.len() == 5u64
+    for u in now_upds {
+        assert u.filters == ["now"]
+        let .Some(GrpcUpdateOneof.Transaction(t)) = u.update else { assert false; return }
+        assert t.transaction.meta is .None
+    }
+
+    // Before 2-peer results arrive, tell_new_grpc_results emits nothing and told stays at THE_FIRST!
+    let told: u64 = THE_FIRST
+    tell_new_grpc_results(store, mut hist, slot + 40u64, mut mgr, mut hub, mut told, 5_000_000_000u64)
+    let .Ok(none_yet) = mgr.drain_updates(mut hub, cid) else { assert false; return }
+    assert none_yet.is_empty() && told == THE_FIRST
+
+    // 2 peers confirm txs 0 (ok), 1 (CUSTOM_1), 2 (ok); tx 3 (rank 4) stays UNKNOWN!
+    confirm_2peer(mut hist, slot, transfer_sig(0u16), .None)
+    confirm_2peer(mut hist, slot, transfer_sig(1u16), .Some(THE_CUSTOM_1_JSON))
+    confirm_2peer(mut hist, slot, transfer_sig(2u16), .None)
+
+    // Attach verified full effect ONLY to tx 0 (rank 1 in block, after vote at rank 0).
+    let dex_b58 = codec.key_to_base58(the_dex())
+    let payer_b58 = codec.key_to_base58(the_payer())
+    let spl_b58 = codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)
+    let pre_tok = "[{\"accountIndex\":1,\"mint\":\"${dex_b58}\",\"owner\":\"${payer_b58}\",\"programId\":\"${spl_b58}\",\"uiTokenAmount\":{\"amount\":\"1500000\",\"decimals\":6,\"uiAmount\":1.5,\"uiAmountString\":\"1.5\"}}]"
+    let inner_j = "[{\"index\":0,\"instructions\":[{\"programIdIndex\":2,\"accounts\":[0,1],\"data\":\"${codec.base58_encode([7u8])}\",\"stackHeight\":2},{\"programIdIndex\":2,\"accounts\":[1],\"data\":\"${codec.base58_encode([8u8, 9u8])}\",\"stackHeight\":3}]}]"
+    let ret_b64 = codec.base64_encode(b"back")
+    let ret_j = "{\"programId\":\"${dex_b58}\",\"data\":[\"${ret_b64}\",\"base64\"]}"
+    hist.put_effects(slot, 1u32, history.TxEffect {
+        fee: 5_000u64,
+        err_json: .None,
+        pre_balances: [10_000_000u64, 1u64, 1u64],
+        post_balances: [9_994_000u64, 1_001u64, 1u64],
+        pre_token_balances_json: move pre_tok,
+        post_token_balances_json: "[]",
+        log_messages: .Some(["Program log: paid"]),
+        inner_instructions_json: .Some(move inner_j),
+        compute_units: .Some(150u64),
+        return_data_json: .Some(move ret_j),
+        verified: true,
+    })?
+
+    // Note: in HistoryStore, tx 3 (rank 4) is still unknown, so settled_slot stops before `slot`
+    // unless a block has settled_slot >= slot (or all stored ranks confirmed/locked).
+    // Let's also verify directly that `build_grpc_results_block` skips rank 4 (unknown) even when
+    // told directly, and emits ranks 1, 2, 3 with exact metas!
+    let .Some((res_blk, res_txs)) = build_grpc_results_block(store, mut hist, slot) else { assert false; return }
+    assert res_txs.len() == 3u64 // rank 4 (unknown) strictly omitted!
+    mgr.publish_results_block(mut hub, res_blk, res_txs.view_of(), 6_000_000_000u64)
+
+    let .Ok(results) = mgr.drain_updates(mut hub, cid) else { assert false; return }
+    assert results.len() == 6u64 // (tx, status) x 3
+
+    // Verify exact order, filter names, ranks, bincode errors, and protobuf roundtrip!
+    let metas: Vec<GrpcTxMeta> = []
+    let check_filters: [Vec<str>; 6] = [
+        ["good"],
+        ["status"],
+        ["bad"],
+        ["bad status", "status"],
+        ["good"],
+        ["status"],
+    ]
+    let check_ranks: [u64; 6] = [1u64, 1u64, 2u64, 2u64, 3u64, 3u64]
+    let check_failed: [bool; 6] = [false, false, true, true, false, false]
+
+    for i in 0u64..6u64 {
+        let wire = encode_subscribe_update(results[i])
+        let dec = decode_subscribe_update(wire.view_of())?
+        assert dec.filters == check_filters[i]
+        if i % 2u64 == 0u64 {
+            let .Some(GrpcUpdateOneof.Transaction(tu)) = dec.update else { assert false; return }
+            assert tu.transaction.index == check_ranks[i]
+            let .Some(m) = tu.transaction.meta else { assert false; return }
+            if check_failed[i] {
+                assert m.err_bincode == .Some(custom_1_bincode())
+            } else {
+                assert m.err is .None && m.err_bincode is .None
+            }
+            metas.push(move m)
+        } else {
+            let .Some(GrpcUpdateOneof.TransactionStatus(ts)) = dec.update else { assert false; return }
+            assert ts.slot == slot && ts.index == check_ranks[i]
+            assert ts.signature == transfer_sig((check_ranks[i] - 1u64).to_u16()).bytes[0..64].to_vec()
+            if check_failed[i] {
+                assert ts.err_bincode == .Some(custom_1_bincode())
+            } else {
+                assert ts.err is .None && ts.err_bincode is .None
+            }
+        }
+    }
+
+    // Verify full effect meta on rank 1 (`metas[0]`)!
+    let m0 = metas[0]
+    assert m0.fee == 5_000u64 && m0.compute_units_consumed == .Some(150u64)
+    assert m0.pre_balances == [10_000_000u64, 1u64, 1u64]
+    assert m0.post_balances == [9_994_000u64, 1_001u64, 1u64]
+    assert m0.pre_token_balances.len() == 1u64 && m0.post_token_balances.is_empty()
+    let tb0 = m0.pre_token_balances[0]
+    assert tb0.account_index == 1u32 && tb0.mint == dex_b58 && tb0.owner == payer_b58 && tb0.program_id == spl_b58
+    let .Some(ua0) = tb0.ui_token_amount else { assert false; return }
+    assert ua0.amount == "1500000" && ua0.ui_amount_string == "1.5" && ua0.decimals == 6u32
+    assert ua0.ui_amount() == 1.5
+    assert m0.inner_instructions.len() == 1u64 && !m0.inner_instructions_none
+    assert m0.inner_instructions[0].index == 0u32 && m0.inner_instructions[0].instructions.len() == 2u64
+    assert m0.inner_instructions[0].instructions[0].stack_height == .Some(2u32) && m0.inner_instructions[0].instructions[0].data.len() == 1u64
+    assert m0.inner_instructions[0].instructions[1].stack_height == .Some(3u32) && m0.inner_instructions[0].instructions[1].data.len() == 2u64
+    assert m0.log_messages == ["Program log: paid"] && !m0.log_messages_none
+    let .Some(rd0) = m0.return_data else { assert false; return }
+    assert !m0.return_data_none && rd0.data == b"back".to_vec()
+
+    // Of the others (ranks 2 & 3), only the result is known -> all `*_none` flags true, no balances/CU!
+    for mi in 1u64..metas.len() {
+        assert metas[mi].inner_instructions_none && metas[mi].log_messages_none && metas[mi].return_data_none
+        assert metas[mi].pre_balances.is_empty() && metas[mi].compute_units_consumed is .None
+    }
+
+    // Now confirm rank 4 too so settled_slot advances, and verify tell_new_grpc_results tells once & advances told!
+    confirm_2peer(mut hist, slot, transfer_sig(3u16), .None)
+    tell_new_grpc_results(store, mut hist, slot + 40u64, mut mgr, mut hub, mut told, 7_000_000_000u64)
+    assert told == slot + 8u64 // (slot + 40) - 32
+    let .Ok(first_told) = mgr.drain_updates(mut hub, cid) else { assert false; return }
+    assert first_told.len() == 8u64 // 4 confirmed non-vote txs x 2
+    // Second call tells nothing!
+    tell_new_grpc_results(store, mut hist, slot + 40u64, mut mgr, mut hub, mut told, 8_000_000_000u64)
+    let .Ok(second_told) = mgr.drain_updates(mut hub, cid) else { assert false; return }
+    assert second_told.is_empty() && told == slot + 8u64
+
+    mgr.close_stream(mut hub, cid)
+    }
+}
+
+// ============================================================================
+// Test 5: Account Filters, Data Slices, and Monotonic Write Versions
+// ============================================================================
+
+test "2901516: accounts match datasize/memcmp/lamports/token_account_state/slices and rise in write_version" {
+    let hub = SubscriptionHub.new_at_us(1_700_000_000_000_000u64)
+    let mgr = GrpcStreamManager.new()
+
+    let dex_b58 = codec.key_to_base58(the_dex())
+    let .Ok(cid) = mgr.open_stream(mut hub, .None, THE_FIRST, 1_000_000_000u64) else { assert false; return }
+    let req = GrpcSubscribeRequest {
+        accounts: [
+            ("dex", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [] }),
+            ("five", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [GrpcAccountSubFilter.Datasize(5u64)] }),
+            ("2 at 1", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [GrpcAccountSubFilter.Memcmp { offset: 1u64, data: GrpcMemcmpData.Bytes([2u8]) }] }),
+            ("base58", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [GrpcAccountSubFilter.Memcmp { offset: 0u64, data: GrpcMemcmpData.Base58(codec.base58_encode([1u8, 2u8])) }] }),
+            ("base64", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [GrpcAccountSubFilter.Memcmp { offset: 3u64, data: GrpcMemcmpData.Base64("BAU=") }] }),
+            ("poor", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [GrpcAccountSubFilter.Lamports(GrpcLamportsCmp.Lt(100u64)), GrpcAccountSubFilter.Lamports(GrpcLamportsCmp.Ne(50u64))] }),
+            ("rich", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [GrpcAccountSubFilter.Lamports(GrpcLamportsCmp.Gt(100u64))] }),
+            ("coin", GrpcAccountFilterReq { account: [codec.key_to_base58(make_key(4u8))], owner: [], filters: [GrpcAccountSubFilter.TokenAccountState(true)] }),
+            ("both", GrpcAccountFilterReq { account: [codec.key_to_base58(make_key(1u8)), codec.key_to_base58(make_key(3u8))], owner: [dex_b58.clone()], filters: [] }),
+        ],
+        accounts_data_slice: [
+            DataSlice { offset: 0u64, length: 1u64 },
+            DataSlice { offset: 3u64, length: 2u64 },
+            DataSlice { offset: 5u64, length: 9u64 },
+        ],
+    }
+    assert mgr.send_request(mut hub, cid, encode_subscribe_request(req).view_of(), 0u64, 1_000_000_000u64) is .Ok(())
+
+    let coin = Vec.filled(165, 0u8)
+    coin[108] = 1u8
+    let uninit_coin = Vec.filled(165, 0u8)
+    mgr.publish_accounts(mut hub, [
+        the_acct(1u8, the_dex(), 100u64, [1u8, 2u8, 3u8, 4u8, 5u8]),
+        the_acct(2u8, the_dex(), 50u64, [1u8]),
+        the_acct(3u8, the_shop(), 1_000u64, [1u8, 2u8, 3u8, 4u8, 5u8]),
+        the_acct(4u8, codec.SPL_TOKEN_PROGRAM_ID, 1u64, coin.view_of()),
+        the_acct(5u8, the_dex(), 101u64, []),
+        the_acct(4u8, codec.SPL_TOKEN_PROGRAM_ID, 1u64, uninit_coin.view_of()),
+    ], false, 2_000_000_000u64)
+
+    let .Ok(upds) = mgr.drain_updates(mut hub, cid) else { assert false; return }
+    assert upds.len() == 4u64
+
+    let exp_keys: [u8; 4] = [1u8, 2u8, 4u8, 5u8]
+    let exp_filters: [Vec<str>; 4] = [
+        ["2 at 1", "base58", "base64", "both", "dex", "five"],
+        ["dex"],
+        ["coin"],
+        ["dex", "rich"],
+    ]
+    let exp_data: [Vec<u8>; 4] = [
+        [1u8, 4u8, 5u8],
+        [1u8],
+        Vec.filled(12, 0u8),
+        [],
+    ]
+    for i in 0u64..4u64 {
+        assert upds[i].filters == exp_filters[i]
+        let .Some(GrpcUpdateOneof.Account(au)) = upds[i].update else { assert false; return }
+        assert au.slot == THE_FIRST + 1u64 && !au.is_startup
+        let .Some(ai) = au.account else { assert false; return }
+        assert ai.pubkey[0] == exp_keys[i]
+        assert ai.rent_epoch == std.u64.MAX
+        assert ai.data == exp_data[i]
+    }
+    mgr.close_stream(mut hub, cid)
+
+    // 2. a_later_update_of_an_account_has_a_higher_version
+    let .Ok(s_one) = mgr.open_stream(mut hub, .None, THE_FIRST, 3_000_000_000u64) else { assert false; return }
+    let .Ok(s_other) = mgr.open_stream(mut hub, .None, THE_FIRST, 3_000_000_000u64) else { assert false; return }
+    let req_one = GrpcSubscribeRequest {
+        accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [] })],
+        commitment: .Some(GRPC_COMMITMENT_PROCESSED),
+    }
+    let req_other = GrpcSubscribeRequest {
+        accounts: [("a", GrpcAccountFilterReq { account: [], owner: [codec.key_to_base58(the_shop())], filters: [] })],
+        commitment: .Some(GRPC_COMMITMENT_CONFIRMED),
+    }
+    assert mgr.send_request(mut hub, s_one, encode_subscribe_request(req_one).view_of(), 0u64, 3_000_000_000u64) is .Ok(())
+    assert mgr.send_request(mut hub, s_other, encode_subscribe_request(req_other).view_of(), 0u64, 3_000_000_000u64) is .Ok(())
+
+    for lam in 1u64..4u64 {
+        mgr.publish_accounts(mut hub, [the_acct(1u8, the_dex(), lam, []), the_acct(2u8, the_shop(), lam, [])], false, 4_000_000_000u64 + lam)
+    }
+    let .Ok(u_one) = mgr.drain_updates(mut hub, s_one) else { assert false; return }
+    let .Ok(u_other) = mgr.drain_updates(mut hub, s_other) else { assert false; return }
+    assert u_one.len() == 3u64 && u_other.len() == 3u64
+    let .Some(GrpcUpdateOneof.Account(a0)) = u_one[0].update else { assert false; return }
+    let .Some(ai0) = a0.account else { assert false; return }
+    let first_v = ai0.write_version
+    for i in 0u64..3u64 {
+        let .Some(GrpcUpdateOneof.Account(ao)) = u_one[i].update else { assert false; return }
+        let .Some(aio) = ao.account else { assert false; return }
+        assert aio.lamports == i + 1u64 && aio.write_version == first_v + i * 2u64
+        let .Some(GrpcUpdateOneof.Account(at)) = u_other[i].update else { assert false; return }
+        let .Some(ait) = at.account else { assert false; return }
+        assert ait.lamports == i + 1u64 && ait.write_version == first_v + i * 2u64 + 1u64
+    }
+    mgr.close_stream(mut hub, s_one)
+    mgr.close_stream(mut hub, s_other)
+
+    // A later hub starting at a later microsecond timestamp begins strictly above first_v + 5!
+    let later_hub = SubscriptionHub.new_at_us(1_700_000_001_000_000u64)
+    let later_mgr = GrpcStreamManager.new()
+    let .Ok(s_later) = later_mgr.open_stream(mut later_hub, .None, THE_FIRST, 5_000_000_000u64) else { assert false; return }
+    assert later_mgr.send_request(mut later_hub, s_later, encode_subscribe_request(req_one).view_of(), 0u64, 5_000_000_000u64) is .Ok(())
+    later_mgr.publish_accounts(mut later_hub, [the_acct(1u8, the_dex(), 9u64, [])], false, 5_000_000_001u64)
+    let .Ok(u_later) = later_mgr.drain_updates(mut later_hub, s_later) else { assert false; return }
+    let .Some(GrpcUpdateOneof.Account(al)) = u_later[0].update else { assert false; return }
+    let .Some(ail) = al.account else { assert false; return }
+    assert ail.write_version > first_v + 5u64
+    later_mgr.close_stream(mut later_hub, s_later)
+}
+
+// ============================================================================
+// Test 6: Explicit Refusal for Every Unserved or Invalid Request
+// ============================================================================
+
+test "2901516: every unserved or invalid gRPC subscription is refused with exact code and reason" {
+    let hub = SubscriptionHub.new()
+    let mgr = GrpcStreamManager.new()
+    let dex_b58 = codec.key_to_base58(the_dex())
+
+    let many_slots: Vec<(str, GrpcSlotFilterReq)> = Vec.with_capacity(1_001)
+    for i in 0u64..1_001u64 {
+        many_slots.push((codec.format_u64(i), GrpcSlotFilterReq {}))
+    }
+    let huge_b58_b = std.bytes.Bytes.with_capacity(100_000)
+    for _ in 0u64..100_000u64 { huge_b58_b.push_byte(50u8) }
+    let huge_b58 = std.bytes.Bytes.into_str(move huge_b58_b) ?? ""
+
+    // All 22 InvalidArgument cases (exact messages from `state/src/grpc/stream_tests.rs`).
+    let wrong_cases: Vec<(GrpcSubscribeRequest, str)> = [
+        (GrpcSubscribeRequest { commitment: .Some(3i32) }, "commitment"),
+        (GrpcSubscribeRequest { slots: move many_slots }, "1001 filters"),
+        (GrpcSubscribeRequest { accounts: [("a", GrpcAccountFilterReq { account: [], owner: [], filters: [] })] }, "filter \"a\""),
+        (GrpcSubscribeRequest { accounts: [("a", GrpcAccountFilterReq { account: ["not an address"], owner: [], filters: [] })] }, "not an address"),
+        (GrpcSubscribeRequest { accounts: [("a", GrpcAccountFilterReq { account: [], owner: ["not an address"], filters: [] })] }, "not an address"),
+        (GrpcSubscribeRequest { accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [GrpcAccountSubFilter.Empty] })] }, "kind of filter"),
+        (GrpcSubscribeRequest { accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [GrpcAccountSubFilter.Datasize(10u64), GrpcAccountSubFilter.Datasize(10u64)] })] }, "two sizes"),
+        (GrpcSubscribeRequest { accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [GrpcAccountSubFilter.TokenAccountState(false)] })] }, "token_account_state"),
+        (GrpcSubscribeRequest { accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [GrpcAccountSubFilter.EmptyLamports] })] }, "lamports"),
+        (GrpcSubscribeRequest { accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [GrpcAccountSubFilter.EmptyMemcmp] })] }, "memcmp"),
+        (GrpcSubscribeRequest { accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [GrpcAccountSubFilter.Memcmp { offset: 0u64, data: GrpcMemcmpData.Base58("0OIl") }] })] }, "memcmp"),
+        (GrpcSubscribeRequest { accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [GrpcAccountSubFilter.Memcmp { offset: 0u64, data: GrpcMemcmpData.Base64("?") }] })] }, "memcmp"),
+        (GrpcSubscribeRequest { accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [GrpcAccountSubFilter.Memcmp { offset: 0u64, data: GrpcMemcmpData.Bytes(Vec.filled(129, 0u8)) }] })] }, "128 bytes"),
+        (GrpcSubscribeRequest { accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [GrpcAccountSubFilter.Memcmp { offset: 0u64, data: GrpcMemcmpData.Base58(move huge_b58) }] })] }, "128 bytes"),
+        (GrpcSubscribeRequest { transactions: [("t", GrpcTxFilterReq { signature: .Some("x") })] }, "no signature"),
+        (GrpcSubscribeRequest { transactions: [("t", GrpcTxFilterReq { account_include: ["not an address"] })] }, "not an address"),
+        (GrpcSubscribeRequest { transactions: [("t", GrpcTxFilterReq { account_exclude: ["not an address"] })] }, "not an address"),
+        (GrpcSubscribeRequest { transactions: [("t", GrpcTxFilterReq { account_required: ["not an address"] })] }, "not an address"),
+        (GrpcSubscribeRequest { blocks: [("b", GrpcBlockFilterReq { account_include: ["not an address"] })] }, "not an address"),
+        (GrpcSubscribeRequest { accounts_data_slice: [DataSlice { offset: 0u64, length: 5u64 }, DataSlice { offset: 4u64, length: 5u64 }] }, "overlap"),
+        (GrpcSubscribeRequest { accounts_data_slice: [DataSlice { offset: 5u64, length: 5u64 }, DataSlice { offset: 0u64, length: 5u64 }] }, "out of order"),
+        (GrpcSubscribeRequest { accounts_data_slice: [DataSlice { offset: std.u64.MAX, length: 1u64 }] }, "accounts_data_slice"),
+    ]
+    for pair in move wrong_cases {
+        let st = the_refusal(mut mgr, mut hub, pair.0)
+        assert st.code == GRPC_STATUS_INVALID_ARGUMENT
+        assert str_contains(st.message, pair.1)
+    }
+
+    // All 13 Unimplemented cases!
+    let unimpl_cases: Vec<(GrpcSubscribeRequest, str)> = [
+        (GrpcSubscribeRequest { from_slot: .Some(5u64) }, "from_slot"),
+        (GrpcSubscribeRequest { entries_present: true }, "ShredstreamProxy"),
+        (GrpcSubscribeRequest { block_footer_present: true }, "block footers"),
+        (GrpcSubscribeRequest { transactions: [("t", GrpcTxFilterReq { vote: .Some(true), failed: .Some(false) })] }, "vote"),
+        (GrpcSubscribeRequest { transactions_status: [("t", GrpcTxFilterReq { vote: .Some(true) })] }, "vote"),
+        (GrpcSubscribeRequest { blocks: [("b", GrpcBlockFilterReq { include_accounts: .Some(true) })] }, "accounts"),
+        (GrpcSubscribeRequest { blocks: [("b", GrpcBlockFilterReq { include_entries: .Some(true) })] }, "entries"),
+        (GrpcSubscribeRequest { accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [], nonempty_txn_signature: .Some(true) })] }, "transaction"),
+        (GrpcSubscribeRequest { accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [], cuckoo_accounts_filter_present: true })] }, "cuckoo"),
+        (GrpcSubscribeRequest { transactions: [("t", GrpcTxFilterReq { cuckoo_account_include_present: true })] }, "cuckoo"),
+        (GrpcSubscribeRequest { transactions: [("t", GrpcTxFilterReq { token_accounts: .Some(1i32) })] }, "token_accounts"),
+        (GrpcSubscribeRequest { blocks: [("b", GrpcBlockFilterReq { cuckoo_account_include_present: true })] }, "cuckoo"),
+        (GrpcSubscribeRequest { slots: [("s", GrpcSlotFilterReq { filter_by_status: [SLOT_STATUS_COMPLETED] })] }, "completed"),
+    ]
+    for pair in move unimpl_cases {
+        let st = the_refusal(mut mgr, mut hub, pair.0)
+        assert st.code == GRPC_STATUS_UNIMPLEMENTED
+        assert str_contains(st.message, pair.1)
+    }
+
+    // Zero lingering clients or watches after all refusals!
+    assert hub.stats().clients == 0u64
+    assert hub.internal_index_entries() == 0u64
+
+    // Also verify `/geyser.Geyser/SubscribeReplayInfo` unary returns first_available == None!
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-replay-info-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let ctx = WsRpcContext {
+            store: accounts.AccountStore.open("${dir}/accounts")?,
+            idx: index.IndexStore.open("${dir}/index")?,
+            hist: history.HistoryStore.open("${dir}/history", 0)?,
+            exact: tap.ExactState.new(0, 0),
+            bank_state: bank.BankManifest.empty(),
+            sched: leaders.LeaderScheduleCache.empty(),
+        }
+        let (framed, st) = dispatch_grpc_unary("/geyser.Geyser/SubscribeReplayInfo", [], http.grpc_frame_encode([]).view_of(), "", mut ctx)
+        assert st.code == GRPC_STATUS_OK
+        let .Some((pay, _)) = http.grpc_frame_decode(framed.view_of())? else { assert false; return }
+        assert decode_subscribe_replay_info_response(pay.view_of())? is .None
+    }
+}
+
+// ============================================================================
+// Test 7: Finality Over Fork, Slot Filter States, and Missed Late Blocks
+// ============================================================================
+
+priv fn short_updates(upds: [GrpcSubscribeUpdate]) -> Vec<(u32, u64, i32)> {
+    let out: Vec<(u32, u64, i32)> = Vec.with_capacity(upds.len())
+    for u in upds {
+        match u.update {
+            .Some(.Slot(s)) => out.push(('s', s.slot, s.status)),
+            .Some(.BlockMeta(m)) => out.push(('m', m.slot, 0i32)),
+            .Some(.Account(a)) => out.push(('a', a.slot, 0i32)),
+            _ => assert false,
+        }
+    }
+    out
+}
+
+priv fn slot_statuses(upds: [GrpcSubscribeUpdate]) -> Vec<(u64, i32)> {
+    let out: Vec<(u64, i32)> = Vec.with_capacity(upds.len())
+    for u in upds {
+        let .Some(GrpcUpdateOneof.Slot(s)) = u.update else { assert false; return out }
+        out.push((s.slot, s.status))
+    }
+    out
+}
+
+test "2901516: 32-slot finality drops abandoned forks, slot filters gate states, missed late blocks delivered once" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("m7-grpc-fin-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let store = accounts.AccountStore.open("${dir}/accounts")?
+    let hist = history.HistoryStore.open("${dir}/history", 0)?
+    let hub = SubscriptionHub.new()
+    let mgr = GrpcStreamManager.new()
+
+    the_record_block(store, mut hist, mut mgr, mut hub, THE_FIRST, THE_FIRST - 1u64, [], 1_000_000_000u64)
+
+    // 1. final_is_what_the_chain_has_kept_for_32_slots
+    let dex_b58 = codec.key_to_base58(the_dex())
+    let .Ok(c_early) = mgr.open_stream(mut hub, .None, THE_FIRST, 2_000_000_000u64) else { assert false; return }
+    let .Ok(c_late) = mgr.open_stream(mut hub, .None, THE_FIRST, 2_000_000_000u64) else { assert false; return }
+    let req_early = GrpcSubscribeRequest {
+        commitment: .Some(GRPC_COMMITMENT_PROCESSED),
+        slots: [("s", GrpcSlotFilterReq {})],
+        blocks_meta: ["m"],
+        accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [] })],
+    }
+    let req_late = GrpcSubscribeRequest {
+        commitment: .Some(GRPC_COMMITMENT_FINALIZED),
+        slots: [("s", GrpcSlotFilterReq {})],
+        blocks_meta: ["m"],
+        accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [] })],
+    }
+    assert mgr.send_request(mut hub, c_early, encode_subscribe_request(req_early).view_of(), 0u64, 2_000_000_000u64) is .Ok(())
+    assert mgr.send_request(mut hub, c_late, encode_subscribe_request(req_late).view_of(), 0u64, 2_000_000_000u64) is .Ok(())
+
+    let one = THE_FIRST + 1u64
+    let left = THE_FIRST + 2u64
+    let two = THE_FIRST + 3u64
+    the_record_block(store, mut hist, mut mgr, mut hub, one, THE_FIRST, [], 3_000_000_000u64)
+    mgr.publish_accounts(mut hub, [the_acct(1u8, the_dex(), 1u64, [])], false, 3_100_000_000u64)
+    // Chain abandons `left` (1002) because `two` (1003) has parent `one` (1001)!
+    the_record_block(store, mut hist, mut mgr, mut hub, left, one, [], 3_200_000_000u64)
+    the_record_block(store, mut hist, mut mgr, mut hub, two, one, [], 3_300_000_000u64)
+
+    let .Ok(u_e1) = mgr.drain_updates(mut hub, c_early) else { assert false; return }
+    assert short_updates(u_e1.view_of()) == [
+        ('m', one, 0i32), ('s', one, SLOT_STATUS_PROCESSED), ('s', one, SLOT_STATUS_CONFIRMED),
+        ('a', one, 0i32),
+        ('m', left, 0i32), ('s', left, SLOT_STATUS_PROCESSED), ('s', left, SLOT_STATUS_CONFIRMED),
+        ('m', two, 0i32), ('s', two, SLOT_STATUS_PROCESSED), ('s', two, SLOT_STATUS_CONFIRMED),
+    ]
+    let .Ok(u_l1) = mgr.drain_updates(mut hub, c_late) else { assert false; return }
+    assert short_updates(u_l1.view_of()) == [
+        ('s', one, SLOT_STATUS_PROCESSED), ('s', one, SLOT_STATUS_CONFIRMED),
+        ('s', left, SLOT_STATUS_PROCESSED), ('s', left, SLOT_STATUS_CONFIRMED),
+        ('s', two, SLOT_STATUS_PROCESSED), ('s', two, SLOT_STATUS_CONFIRMED),
+    ]
+
+    let tip = left + 32u64
+    the_record_block(store, mut hist, mut mgr, mut hub, tip, two, [], 4_000_000_000u64)
+    let .Ok(u_e2) = mgr.drain_updates(mut hub, c_early) else { assert false; return }
+    assert short_updates(u_e2.view_of()) == [
+        ('m', tip, 0i32), ('s', tip, SLOT_STATUS_PROCESSED), ('s', tip, SLOT_STATUS_CONFIRMED),
+        ('s', one, SLOT_STATUS_FINALIZED),
+    ]
+    let .Ok(u_l2) = mgr.drain_updates(mut hub, c_late) else { assert false; return }
+    // `left` was abandoned -> skipped! `one` finalizes together with its buffered account!
+    assert short_updates(u_l2.view_of()) == [
+        ('s', tip, SLOT_STATUS_PROCESSED), ('s', tip, SLOT_STATUS_CONFIRMED),
+        ('m', one, 0i32), ('s', one, SLOT_STATUS_FINALIZED), ('a', one, 0i32),
+    ]
+
+    the_record_block(store, mut hist, mut mgr, mut hub, tip + 1u64, tip, [], 4_100_000_000u64)
+    let .Ok(u_l3) = mgr.drain_updates(mut hub, c_late) else { assert false; return }
+    assert short_updates(u_l3.view_of()) == [
+        ('s', tip + 1u64, SLOT_STATUS_PROCESSED), ('s', tip + 1u64, SLOT_STATUS_CONFIRMED),
+        ('m', two, 0i32), ('s', two, SLOT_STATUS_FINALIZED),
+    ]
+    mgr.close_stream(mut hub, c_early)
+    mgr.close_stream(mut hub, c_late)
+
+    // 2. a_slot_filter_says_which_states_it_wants
+    let base = tip + 1u64
+    let .Ok(s0) = mgr.open_stream(mut hub, .None, base, 5_000_000_000u64) else { assert false; return }
+    let .Ok(s1) = mgr.open_stream(mut hub, .None, base, 5_000_000_000u64) else { assert false; return }
+    let .Ok(s2) = mgr.open_stream(mut hub, .None, base, 5_000_000_000u64) else { assert false; return }
+    let .Ok(s3) = mgr.open_stream(mut hub, .None, base, 5_000_000_000u64) else { assert false; return }
+    assert mgr.send_request(mut hub, s0, encode_subscribe_request(GrpcSubscribeRequest { commitment: .Some(GRPC_COMMITMENT_PROCESSED), slots: [("s", GrpcSlotFilterReq {})] }).view_of(), 0u64, 5_000_000_000u64) is .Ok(())
+    assert mgr.send_request(mut hub, s1, encode_subscribe_request(GrpcSubscribeRequest { commitment: .Some(GRPC_COMMITMENT_CONFIRMED), slots: [("s", GrpcSlotFilterReq { filter_by_commitment: .Some(true) })] }).view_of(), 0u64, 5_000_000_000u64) is .Ok(())
+    assert mgr.send_request(mut hub, s2, encode_subscribe_request(GrpcSubscribeRequest { commitment: .Some(GRPC_COMMITMENT_FINALIZED), slots: [("s", GrpcSlotFilterReq { filter_by_commitment: .Some(true), interslot_updates: .Some(true) })] }).view_of(), 0u64, 5_000_000_000u64) is .Ok(())
+    assert mgr.send_request(mut hub, s3, encode_subscribe_request(GrpcSubscribeRequest { commitment: .Some(GRPC_COMMITMENT_PROCESSED), slots: [("s", GrpcSlotFilterReq { interslot_updates: .Some(true) })] }).view_of(), 0u64, 5_000_000_000u64) is .Ok(())
+
+    let sl = base + 1u64
+    mgr.publish_early_slot(mut hub, sl, base, 5_100_000_000u64)
+    the_record_block(store, mut hist, mut mgr, mut hub, sl, base, [], 5_200_000_000u64)
+    mgr.publish_spec_rollback(mut hub, SpecRollbackFrame {
+        slot: sl + 1u64,
+        parent_slot: sl,
+        set_idx: 0u32,
+        flags: 0u8,
+        fec_done_ns: 0u64,
+        svm_done_ns: 0u64,
+        reason: 1u8,
+    }, 5_300_000_000u64)
+    the_record_block(store, mut hist, mut mgr, mut hub, sl + 32u64, sl, [], 5_400_000_000u64)
+
+    let .Ok(t0) = mgr.drain_updates(mut hub, s0) else { assert false; return }
+    let .Ok(t1) = mgr.drain_updates(mut hub, s1) else { assert false; return }
+    let .Ok(t2) = mgr.drain_updates(mut hub, s2) else { assert false; return }
+    let .Ok(t3) = mgr.drain_updates(mut hub, s3) else { assert false; return }
+
+    let .Some(GrpcUpdateOneof.Slot(dead_s)) = t3[3].update else { assert false; return }
+    assert dead_s.slot == sl + 1u64 && dead_s.parent == .Some(sl) && dead_s.dead_error == .Some("skipped")
+
+    assert slot_statuses(t0.view_of()) == [(sl, SLOT_STATUS_PROCESSED), (sl, SLOT_STATUS_CONFIRMED), (sl + 32u64, SLOT_STATUS_PROCESSED), (sl + 32u64, SLOT_STATUS_CONFIRMED), (sl, SLOT_STATUS_FINALIZED)]
+    assert slot_statuses(t1.view_of()) == [(sl, SLOT_STATUS_CONFIRMED), (sl + 32u64, SLOT_STATUS_CONFIRMED)]
+    assert slot_statuses(t2.view_of()) == [(sl, SLOT_STATUS_FINALIZED)]
+    assert slot_statuses(t3.view_of()) == [(sl, SLOT_STATUS_FIRST_SHRED_RECEIVED), (sl, SLOT_STATUS_PROCESSED), (sl, SLOT_STATUS_CONFIRMED), (sl + 1u64, SLOT_STATUS_DEAD), (sl + 32u64, SLOT_STATUS_PROCESSED), (sl + 32u64, SLOT_STATUS_CONFIRMED), (sl, SLOT_STATUS_FINALIZED)]
+    mgr.close_stream(mut hub, s0)
+    mgr.close_stream(mut hub, s1)
+    mgr.close_stream(mut hub, s2)
+    mgr.close_stream(mut hub, s3)
+
+    // 3. a_block_that_was_missed_is_told_late_but_only_once
+    let since_m = sl + 32u64
+    let .Ok(cm) = mgr.open_stream(mut hub, .None, since_m, 6_000_000_000u64) else { assert false; return }
+    assert mgr.send_request(mut hub, cm, encode_subscribe_request(GrpcSubscribeRequest { slots: [("s", GrpcSlotFilterReq { filter_by_commitment: .Some(true) })] }).view_of(), 0u64, 6_000_000_000u64) is .Ok(())
+    the_record_block(store, mut hist, mut mgr, mut hub, since_m + 3u64, since_m + 2u64, [], 6_100_000_000u64)
+    the_record_block(store, mut hist, mut mgr, mut hub, since_m + 1u64, since_m, [], 6_200_000_000u64)
+    the_record_block(store, mut hist, mut mgr, mut hub, since_m + 2u64, since_m + 1u64, [], 6_300_000_000u64)
+    // Missed before stream began (`<= since_m`) -> must NOT be emitted!
+    the_record_block(store, mut hist, mut mgr, mut hub, since_m - 1u64, since_m - 2u64, [], 6_400_000_000u64)
+    let .Ok(um) = mgr.drain_updates(mut hub, cm) else { assert false; return }
+    assert slot_statuses(um.view_of()) == [(since_m + 3u64, SLOT_STATUS_PROCESSED), (since_m + 1u64, SLOT_STATUS_PROCESSED), (since_m + 2u64, SLOT_STATUS_PROCESSED)]
+    mgr.close_stream(mut hub, cm)
+    }
+}
+
+// ============================================================================
+// Test 8: Slow Reader Cutoff, Work Budget, 200-Stream Cap, Half-Close, Filter Swap
+// ============================================================================
+
+test "2901516: slow reader cutoff without gaps, work budget, 200-stream IP cap, half-close, and filter swap" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("m7-grpc-limits-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let store = accounts.AccountStore.open("${dir}/accounts")?
+    let hist = history.HistoryStore.open("${dir}/history", 0)?
+    let hub = SubscriptionHub.new()
+    let mgr = GrpcStreamManager.new()
+    let dex_b58 = codec.key_to_base58(the_dex())
+
+    the_record_block(store, mut hist, mut mgr, mut hub, THE_FIRST, THE_FIRST - 1u64, [], 1_000_000_000u64)
+
+    // 1. a_client_that_does_not_keep_up_is_sent_away_with_the_reason
+    let .Ok(slow) = mgr.open_stream(mut hub, .None, THE_FIRST, 2_000_000_000u64) else { assert false; return }
+    let req_dex = GrpcSubscribeRequest {
+        accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [] })],
+    }
+    assert mgr.send_request(mut hub, slow, encode_subscribe_request(req_dex).view_of(), 0u64, 2_000_000_000u64) is .Ok(())
+    assert hub.watches_program(the_dex())
+
+    let big_8mib = Vec.filled(8_388_608, 7u8)
+    for k in 0u64..20u64 {
+        mgr.publish_accounts(mut hub, [the_acct(k.to_u8(), the_dex(), 1u64, big_8mib.view_of())], false, 2_000_000_000u64 + k)
+    }
+    let got: Vec<u8> = []
+    let why = GrpcStatus.ok()
+    loop {
+        match mgr.pop_update(mut hub, slow) {
+            .Ok(.Some(u)) => {
+                let .Some(GrpcUpdateOneof.Account(a)) = u.update else { assert false; return }
+                let .Some(ai) = a.account else { assert false; return }
+                got.push(ai.pubkey[0])
+            },
+            .Ok(.None) => { assert false; break },
+            .Err(st) => { why = move st; break },
+        }
+    }
+    assert why.code == GRPC_STATUS_RESOURCE_EXHAUSTED && str_contains(why.message, "too much waits")
+    assert got.len() >= 1u64 && got.len() < 20u64
+    for i in 0u64..got.len() { assert got[i] == i.to_u8() } // zero gaps!
+    mgr.close_stream(mut hub, slow)
+    assert hub.stats().clients == 0u64 && !hub.watches_programs() && hub.global_outbox.total_bytes == 0u64
+
+    // 2. a_client_whose_filters_take_too_much_work_is_sent_away_with_the_reason
+    let zero_mgr = GrpcStreamManager.with_budget(GrpcBudget.new(0u64))
+    let .Ok(busy) = zero_mgr.open_stream(mut hub, .None, THE_FIRST, 3_000_000_000u64) else { assert false; return }
+    let busy_res = zero_mgr.send_request(
+        mut hub,
+        busy,
+        encode_subscribe_request(GrpcSubscribeRequest { slots: [("s", GrpcSlotFilterReq {})] }).view_of(),
+        1u64, // 1 ns > 0 ns budget
+        3_000_000_000u64,
+    )
+    let .Err(busy_err) = busy_res else { assert false; return }
+    assert busy_err.code == GRPC_STATUS_RESOURCE_EXHAUSTED && str_contains(busy_err.message, "too much work")
+    assert hub.stats().clients == 0u64
+
+    // 3. one_address_gets_only_so_many_streams (200 cap per IP)
+    let sids: Vec<u64> = Vec.with_capacity(MAX_SOCKETS_PER_IP)
+    for _ in 0u64..MAX_SOCKETS_PER_IP {
+        let .Ok(sid) = mgr.open_stream(mut hub, .Some("203.0.113.7"), THE_FIRST, 4_000_000_000u64) else { assert false; return }
+        sids.push(sid)
+    }
+    let .Err(cap_err) = mgr.open_stream(mut hub, .Some("203.0.113.7"), THE_FIRST, 4_000_000_000u64) else { assert false; return }
+    assert cap_err.code == GRPC_STATUS_RESOURCE_EXHAUSTED && cap_err.message == "too many streams from one address"
+    let .Ok(other_ip) = mgr.open_stream(mut hub, .Some("203.0.113.8"), THE_FIRST, 4_000_000_000u64) else { assert false; return }
+    if (try sids.pop()) is .Ok(dropped) {
+        mgr.close_stream(mut hub, dropped)
+    }
+    let .Ok(reopened) = mgr.open_stream(mut hub, .Some("203.0.113.7"), THE_FIRST, 4_000_000_000u64) else { assert false; return }
+    mgr.close_stream(mut hub, reopened)
+    mgr.close_stream(mut hub, other_ip)
+    for sid in sids { mgr.close_stream(mut hub, sid) }
+    assert hub.stats().clients == 0u64 && hub.tracked_ip_buckets() == 0u64
+
+    // 4. a_client_that_has_nothing_more_to_ask_still_listens
+    let .Ok(hc) = mgr.open_stream(mut hub, .None, THE_FIRST, 5_000_000_000u64) else { assert false; return }
+    assert mgr.send_request(mut hub, hc, encode_subscribe_request(GrpcSubscribeRequest { blocks_meta: ["m"] }).view_of(), 0u64, 5_000_000_000u64) is .Ok(())
+    assert mgr.send_request(mut hub, hc, encode_subscribe_request(GrpcSubscribeRequest { ping: .Some(1i32) }).view_of(), 0u64, 5_000_000_001u64) is .Ok(())
+    mgr.close_client_send(hc)
+    let .Ok(.Some(pong_u)) = mgr.pop_update(mut hub, hc) else { assert false; return }
+    assert pong_u.update == .Some(GrpcUpdateOneof.Pong(1i32))
+    the_record_block(store, mut hist, mut mgr, mut hub, THE_FIRST + 1u64, THE_FIRST, [], 5_000_000_002u64)
+    let .Ok(.Some(bm_u)) = mgr.pop_update(mut hub, hc) else { assert false; return }
+    let .Some(GrpcUpdateOneof.BlockMeta(bm)) = bm_u.update else { assert false; return }
+    assert bm.slot == THE_FIRST + 1u64
+    mgr.close_stream(mut hub, hc)
+
+    // 5. a_stream_can_ask_for_something_else (dynamic filter replacement + watch refcounts)
+    let .Ok(w1) = mgr.open_stream(mut hub, .None, THE_FIRST + 1u64, 6_000_000_000u64) else { assert false; return }
+    let .Ok(w2) = mgr.open_stream(mut hub, .None, THE_FIRST + 1u64, 6_000_000_000u64) else { assert false; return }
+    let k1 = make_key(1u8)
+    let k2 = make_key(2u8)
+    let req_k1 = GrpcSubscribeRequest { accounts: [("a", GrpcAccountFilterReq { account: [codec.key_to_base58(k1)], owner: [], filters: [] })] }
+    let req_k2 = GrpcSubscribeRequest { accounts: [("a", GrpcAccountFilterReq { account: [codec.key_to_base58(k2)], owner: [], filters: [] })] }
+    assert mgr.send_request(mut hub, w1, encode_subscribe_request(req_k1).view_of(), 0u64, 6_000_000_000u64) is .Ok(())
+    assert mgr.send_request(mut hub, w2, encode_subscribe_request(req_k1).view_of(), 0u64, 6_000_000_000u64) is .Ok(())
+    assert hub.watches_account(k1) && !hub.watches_programs()
+
+    // Switch w1 from k1 to k2 -> both k1 (by w2) and k2 (by w1) watched!
+    assert mgr.send_request(mut hub, w1, encode_subscribe_request(req_k2).view_of(), 0u64, 6_000_000_001u64) is .Ok(())
+    assert hub.watches_account(k1) && hub.watches_account(k2)
+
+    mgr.publish_accounts(mut hub, [the_acct(1u8, the_dex(), 1u64, []), the_acct(2u8, the_dex(), 1u64, [])], false, 6_000_000_002u64)
+    let .Ok(uw1) = mgr.drain_updates(mut hub, w1) else { assert false; return }
+    let .Ok(uw2) = mgr.drain_updates(mut hub, w2) else { assert false; return }
+    assert uw1.len() == 1u64 && uw2.len() == 1u64
+    let .Some(GrpcUpdateOneof.Account(aw1)) = uw1[0].update else { assert false; return }
+    let .Some(GrpcUpdateOneof.Account(aw2)) = uw2[0].update else { assert false; return }
+    assert aw1.account is .Some(_) && aw2.account is .Some(_)
+    if aw1.account is .Some(a) { assert a.pubkey[0] == 2u8 }
+    if aw2.account is .Some(a) { assert a.pubkey[0] == 1u8 }
+
+    // Sending empty SubscribeRequest clears w2's watch completely!
+    assert mgr.send_request(mut hub, w2, encode_subscribe_request(GrpcSubscribeRequest.empty()).view_of(), 0u64, 6_000_000_003u64) is .Ok(())
+    assert !hub.watches_account(k1) && !hub.wants_transactions() && !hub.wants_results()
+    mgr.close_stream(mut hub, w1)
+    mgr.close_stream(mut hub, w2)
+    assert hub.stats().clients == 0u64 && hub.internal_index_entries() == 0u64
+    }
+}
+
+// ============================================================================
+// Test 9: Stream-vs-RPC Parity (`running_tests.rs`, wrong == [0; 8])
+// ============================================================================
+
+/// Decodes a `solana.storage.ConfirmedBlock.Transaction` protobuf message from a gRPC stream
+/// into the canonical JSON-RPC `getBlock` transaction object (`running_tests.rs::transaction`).
+priv fn stream_tx_to_rpc_json(info: GrpcUpdateTransactionInfo) -> codec.JsonValue fails { StreamError } {
+    let raw = info.raw_transaction.view_of()
+    let sigs: Vec<codec.JsonValue> = []
+    let msg_bytes: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let (f, w) = proto_read_tag(raw, mut pos)?
+        if f == 1u32 && w == PROTO_WIRE_LEN {
+            let sb = proto_read_bytes(raw, mut pos)?
+            sigs.push(codec.JsonValue.Str(codec.base58_encode(sb.view_of())))
+        } else if f == 2u32 && w == PROTO_WIRE_LEN {
+            msg_bytes = proto_read_bytes(raw, mut pos)?
+        } else {
+            proto_skip_field(raw, mut pos, w)?
+        }
+    }
+
+    let req_sigs: u64 = 0
+    let ro_signed: u64 = 0
+    let ro_unsigned: u64 = 0
+    let acct_keys: Vec<codec.JsonValue> = []
+    let rbh: str = ""
+    let ixs: Vec<codec.JsonValue> = []
+    let versioned = false
+    let lookups: Vec<codec.JsonValue> = []
+    let has_config = false
+    let cfg_pf: Option<u64> = .None
+    let cfg_cu: Option<u64> = .None
+    let cfg_ds: Option<u64> = .None
+    let cfg_hs: Option<u64> = .None
+
+    let mp: u64 = 0
+    let mv = msg_bytes.view_of()
+    while mp < mv.len() {
+        let (f, w) = proto_read_tag(mv, mut mp)?
+        if f == 1u32 && w == PROTO_WIRE_LEN {
+            let hb = proto_read_bytes(mv, mut mp)?
+            let hp: u64 = 0
+            let hv = hb.view_of()
+            while hp < hv.len() {
+                let (hf, hw) = proto_read_tag(hv, mut hp)?
+                if hf == 1u32 { req_sigs = proto_read_varint(hv, mut hp)? }
+                else if hf == 2u32 { ro_signed = proto_read_varint(hv, mut hp)? }
+                else if hf == 3u32 { ro_unsigned = proto_read_varint(hv, mut hp)? }
+                else { proto_skip_field(hv, mut hp, hw)? }
+            }
+        } else if f == 2u32 && w == PROTO_WIRE_LEN {
+            let kb = proto_read_bytes(mv, mut mp)?
+            acct_keys.push(codec.JsonValue.Str(codec.base58_encode(kb.view_of())))
+        } else if f == 3u32 && w == PROTO_WIRE_LEN {
+            let bb = proto_read_bytes(mv, mut mp)?
+            rbh = codec.base58_encode(bb.view_of())
+        } else if f == 4u32 && w == PROTO_WIRE_LEN {
+            let ib = proto_read_bytes(mv, mut mp)?
+            let pidx: u64 = 0
+            let iaccts: Vec<codec.JsonValue> = []
+            let idata: Vec<u8> = []
+            let ip: u64 = 0
+            let iv = ib.view_of()
+            while ip < iv.len() {
+                let (jf, jw) = proto_read_tag(iv, mut ip)?
+                if jf == 1u32 { pidx = proto_read_varint(iv, mut ip)? }
+                else if jf == 2u32 {
+                    let ab = proto_read_bytes(iv, mut ip)?
+                    for a in ab { iaccts.push(codec.JsonValue.Uint(a.to_u64())) }
+                } else if jf == 3u32 { idata = proto_read_bytes(iv, mut ip)? }
+                else { proto_skip_field(iv, mut ip, jw)? }
+            }
+            ixs.push(codec.JsonValue.Object([
+                ("programIdIndex", codec.JsonValue.Uint(pidx)),
+                ("accounts", codec.JsonValue.Array(move iaccts)),
+                ("data", codec.JsonValue.Str(codec.base58_encode(idata.view_of()))),
+            ]))
+        } else if f == 5u32 && w == PROTO_WIRE_VARINT {
+            versioned = proto_read_bool(mv, mut mp)?
+        } else if f == 6u32 && w == PROTO_WIRE_LEN {
+            let lb = proto_read_bytes(mv, mut mp)?
+            let lkey: str = ""
+            let lw: Vec<codec.JsonValue> = []
+            let lr: Vec<codec.JsonValue> = []
+            let lp: u64 = 0
+            let lv = lb.view_of()
+            while lp < lv.len() {
+                let (lf, lw2) = proto_read_tag(lv, mut lp)?
+                if lf == 1u32 { lkey = codec.base58_encode(proto_read_bytes(lv, mut lp)?.view_of()) }
+                else if lf == 2u32 { for x in proto_read_bytes(lv, mut lp)? { lw.push(codec.JsonValue.Uint(x.to_u64())) } }
+                else if lf == 3u32 { for x in proto_read_bytes(lv, mut lp)? { lr.push(codec.JsonValue.Uint(x.to_u64())) } }
+                else { proto_skip_field(lv, mut lp, lw2)? }
+            }
+            lookups.push(codec.JsonValue.Object([
+                ("accountKey", codec.JsonValue.Str(move lkey)),
+                ("writableIndexes", codec.JsonValue.Array(move lw)),
+                ("readonlyIndexes", codec.JsonValue.Array(move lr)),
+            ]))
+        } else if f == 7u32 && w == PROTO_WIRE_LEN {
+            has_config = true
+            let cb = proto_read_bytes(mv, mut mp)?
+            let cp: u64 = 0
+            let cv = cb.view_of()
+            while cp < cv.len() {
+                let (cf, cw) = proto_read_tag(cv, mut cp)?
+                if cf == 1u32 { cfg_pf = .Some(proto_read_varint(cv, mut cp)?) }
+                else if cf == 2u32 { cfg_cu = .Some(proto_read_varint(cv, mut cp)?) }
+                else if cf == 3u32 { cfg_ds = .Some(proto_read_varint(cv, mut cp)?) }
+                else if cf == 4u32 { cfg_hs = .Some(proto_read_varint(cv, mut cp)?) }
+                else { proto_skip_field(cv, mut cp, cw)? }
+            }
+        } else {
+            proto_skip_field(mv, mut mp, w)?
+        }
+    }
+
+    let msg_fields: Vec<(str, codec.JsonValue)> = [
+        ("header", codec.JsonValue.Object([
+            ("numRequiredSignatures", codec.JsonValue.Uint(req_sigs)),
+            ("numReadonlySignedAccounts", codec.JsonValue.Uint(ro_signed)),
+            ("numReadonlyUnsignedAccounts", codec.JsonValue.Uint(ro_unsigned)),
+        ])),
+        ("accountKeys", codec.JsonValue.Array(move acct_keys)),
+        ("recentBlockhash", codec.JsonValue.Str(move rbh)),
+        ("instructions", codec.JsonValue.Array(move ixs)),
+    ]
+    let version_val: codec.JsonValue = if has_config {
+        msg_fields.push(("transactionConfig", codec.JsonValue.Object([
+            ("priorityFee", match cfg_pf { .Some(v) => codec.JsonValue.Uint(v), .None => codec.JsonValue.Null }),
+            ("computeUnitLimit", match cfg_cu { .Some(v) => codec.JsonValue.Uint(v), .None => codec.JsonValue.Null }),
+            ("loadedAccountsDataSizeLimit", match cfg_ds { .Some(v) => codec.JsonValue.Uint(v), .None => codec.JsonValue.Null }),
+            ("heapSize", match cfg_hs { .Some(v) => codec.JsonValue.Uint(v), .None => codec.JsonValue.Null }),
+        ])))
+        codec.JsonValue.Uint(1u64)
+    } else if versioned {
+        msg_fields.push(("addressTableLookups", codec.JsonValue.Array(move lookups)))
+        codec.JsonValue.Uint(0u64)
+    } else {
+        codec.JsonValue.Str("legacy")
+    }
+
+    codec.JsonValue.Object([
+        ("version", move version_val),
+        ("transaction", codec.JsonValue.Object([
+            ("signatures", codec.JsonValue.Array(move sigs)),
+            ("message", codec.JsonValue.Object(move msg_fields)),
+        ])),
+    ])
+}
+
+/// Converts a gRPC `GrpcTxMeta` into the canonical RPC meta JSON shape (`running_tests.rs::meta`).
+priv fn stream_meta_to_rpc_json(m: GrpcTxMeta) -> codec.JsonValue {
+    let pre_b: Vec<codec.JsonValue> = []
+    for v in m.pre_balances { pre_b.push(codec.JsonValue.Uint(v)) }
+    let post_b: Vec<codec.JsonValue> = []
+    for v in m.post_balances { post_b.push(codec.JsonValue.Uint(v)) }
+
+    let pre_tb: Vec<codec.JsonValue> = []
+    for tb in m.pre_token_balances { pre_tb.push(token_balance_to_json(tb)) }
+    let post_tb: Vec<codec.JsonValue> = []
+    for tb in m.post_token_balances { post_tb.push(token_balance_to_json(tb)) }
+
+    let inner_v: codec.JsonValue = if m.inner_instructions_none {
+        codec.JsonValue.Null
+    } else {
+        let groups: Vec<codec.JsonValue> = []
+        for g in m.inner_instructions {
+            let calls: Vec<codec.JsonValue> = []
+            for c in g.instructions {
+                let ca: Vec<codec.JsonValue> = []
+                for a in c.accounts { ca.push(codec.JsonValue.Uint(a.to_u64())) }
+                calls.push(codec.JsonValue.Object([
+                    ("programIdIndex", codec.JsonValue.Uint(c.program_id_index.to_u64())),
+                    ("accounts", codec.JsonValue.Array(move ca)),
+                    ("data", codec.JsonValue.Str(codec.base58_encode(c.data.view_of()))),
+                    ("stackHeight", match c.stack_height { .Some(sh) => codec.JsonValue.Uint(sh.to_u64()), .None => codec.JsonValue.Null }),
+                ]))
+            }
+            groups.push(codec.JsonValue.Object([
+                ("index", codec.JsonValue.Uint(g.index.to_u64())),
+                ("instructions", codec.JsonValue.Array(move calls)),
+            ]))
+        }
+        codec.JsonValue.Array(move groups)
+    }
+
+    let logs_v: codec.JsonValue = if m.log_messages_none {
+        codec.JsonValue.Null
+    } else {
+        let ls: Vec<codec.JsonValue> = []
+        for l in m.log_messages { ls.push(codec.JsonValue.Str(l.clone())) }
+        codec.JsonValue.Array(move ls)
+    }
+
+    let lw: Vec<codec.JsonValue> = []
+    for k in m.loaded_writable { lw.push(codec.JsonValue.Str(codec.base58_encode(k.view_of()))) }
+    let lr: Vec<codec.JsonValue> = []
+    for k in m.loaded_readonly { lr.push(codec.JsonValue.Str(codec.base58_encode(k.view_of()))) }
+
+    let err_v: codec.JsonValue = match m.err_bincode {
+        .Some(b) => codec.JsonValue.Str(codec.base64_encode(b.view_of())),
+        .None => codec.JsonValue.Null,
+    }
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("err", move err_v),
+        ("fee", codec.JsonValue.Uint(m.fee)),
+        ("preBalances", codec.JsonValue.Array(move pre_b)),
+        ("postBalances", codec.JsonValue.Array(move post_b)),
+        ("preTokenBalances", codec.JsonValue.Array(move pre_tb)),
+        ("postTokenBalances", codec.JsonValue.Array(move post_tb)),
+        ("innerInstructions", move inner_v),
+        ("logMessages", move logs_v),
+    ]
+    if m.compute_units_consumed is .Some(cu) {
+        fields.push(("computeUnitsConsumed", codec.JsonValue.Uint(cu)))
+    }
+    if m.return_data is .Some(rd) {
+        fields.push(("returnData", codec.JsonValue.Object([
+            ("programId", codec.JsonValue.Str(codec.base58_encode(rd.program_id.view_of()))),
+            ("data", codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.base64_encode(rd.data.view_of())),
+                codec.JsonValue.Str("base64"),
+            ])),
+        ])))
+    }
+    fields.push(("loadedAddresses", codec.JsonValue.Object([
+        ("writable", codec.JsonValue.Array(move lw)),
+        ("readonly", codec.JsonValue.Array(move lr)),
+    ])))
+    codec.JsonValue.Object(move fields)
+}
+
+priv fn token_balance_to_json(tb: GrpcTokenBalance) -> codec.JsonValue {
+    let ua = tb.ui_token_amount ?? GrpcUiTokenAmount.from_f64(0.0, 0u32, "0", "0")
+    let ui_val: codec.JsonValue = if ua.ui_amount() > 1e-15 {
+        codec.JsonValue.Float(ua.ui_amount())
+    } else {
+        codec.JsonValue.Null
+    }
+    codec.JsonValue.Object([
+        ("accountIndex", codec.JsonValue.Uint(tb.account_index.to_u64())),
+        ("mint", codec.JsonValue.Str(tb.mint.clone())),
+        ("owner", codec.JsonValue.Str(tb.owner.clone())),
+        ("programId", codec.JsonValue.Str(tb.program_id.clone())),
+        ("uiTokenAmount", codec.JsonValue.Object([
+            ("amount", codec.JsonValue.Str(ua.amount.clone())),
+            ("decimals", codec.JsonValue.Uint(ua.decimals.to_u64())),
+            ("uiAmount", move ui_val),
+            ("uiAmountString", codec.JsonValue.Str(ua.ui_amount_string.clone())),
+        ])),
+    ])
+}
+
+/// Normalizes an RPC `getBlock` transaction JSON entry into the exact canonical shape
+/// produced by `stream_tx_to_rpc_json` + `stream_meta_to_rpc_json` (`running_tests.rs::from_rpc`).
+priv fn normalize_rpc_tx(rpc_tx: codec.JsonValue, include_meta: bool) -> codec.JsonValue {
+    let version_v = match rpc_tx.get_field_view("version") {
+        .Some(v) => clone_json(v),
+        .None => codec.JsonValue.Str("legacy"),
+    }
+    let tx_obj = match rpc_tx.get_field_view("transaction") {
+        .Some(t) => {
+            let sigs = match t.get_field_view("signatures") { .Some(s) => clone_json(s), .None => codec.JsonValue.Array([]) }
+            let msg = match t.get_field_view("message") {
+                .Some(codec.JsonValue.Object(mfields)) => {
+                    let nf: Vec<(str, codec.JsonValue)> = []
+                    for mf in mfields {
+                        if mf.0 == "instructions" {
+                            if mf.1 is codec.JsonValue.Array(ixs) {
+                                let nixs: Vec<codec.JsonValue> = []
+                                for ix in ixs {
+                                    if ix is codec.JsonValue.Object(ifields) {
+                                        let kept: Vec<(str, codec.JsonValue)> = []
+                                        for f in ifields {
+                                            if f.0 != "stackHeight" {
+                                                kept.push((f.0.clone(), clone_json(f.1)))
+                                            }
+                                        }
+                                        nixs.push(codec.JsonValue.Object(move kept))
+                                    }
+                                }
+                                nf.push(("instructions", codec.JsonValue.Array(move nixs)))
+                            }
+                        } else {
+                            nf.push((mf.0.clone(), clone_json(mf.1)))
+                        }
+                    }
+                    codec.JsonValue.Object(move nf)
+                },
+                _ => codec.JsonValue.Null,
+            }
+            codec.JsonValue.Object([("signatures", move sigs), ("message", move msg)])
+        },
+        .None => codec.JsonValue.Null,
+    }
+    if !include_meta {
+        return codec.JsonValue.Object([
+            ("version", move version_v),
+            ("transaction", move tx_obj),
+        ])
+    }
+    let meta_v: codec.JsonValue = match rpc_tx.get_field_view("meta") {
+        .Some(codec.JsonValue.Object(mfields)) => {
+            let nf: Vec<(str, codec.JsonValue)> = []
+            for mf in mfields {
+                if mf.0 == "status" { continue }
+                if mf.0 == "err" {
+                    if mf.1.is_null() {
+                        nf.push(("err", codec.JsonValue.Null))
+                    } else {
+                        let es = codec.json_to_str(mf.1)
+                        let .Some(ebin) = error_in_bincode(es) else { assert false; return codec.JsonValue.Null }
+                        nf.push(("err", codec.JsonValue.Str(codec.base64_encode(ebin.view_of()))))
+                    }
+                } else {
+                    nf.push((mf.0.clone(), clone_json(mf.1)))
+                }
+            }
+            codec.JsonValue.Object(move nf)
+        },
+        _ => codec.JsonValue.Null,
+    }
+    codec.JsonValue.Object([
+        ("version", move version_v),
+        ("transaction", move tx_obj),
+        ("meta", move meta_v),
+    ])
+}
+
+/// Computes `[ending, balances, rest]` BLAKE3-64 fingerprints for `GrpcTxMeta` (`running_tests.rs::prints`).
+priv fn meta_prints(m: GrpcTxMeta) -> [u64; 3] {
+    let ending = GrpcTxMeta {
+        err: clone_opt_str(m.err),
+        fee: m.fee,
+        pre_balances: [],
+        post_balances: [],
+        log_messages: [],
+        log_messages_none: false,
+        loaded_writable: [],
+        loaded_readonly: [],
+        compute_units_consumed: .None,
+        err_bincode: match m.err_bincode { .Some(b) => .Some(b.clone()), .None => .None },
+    }
+    let balances = GrpcTxMeta {
+        err: .None,
+        fee: 0u64,
+        pre_balances: m.pre_balances.clone(),
+        post_balances: m.post_balances.clone(),
+        log_messages: [],
+        log_messages_none: false,
+        loaded_writable: [],
+        loaded_readonly: [],
+        compute_units_consumed: .None,
+        pre_token_balances: clone_token_balances_vec(m.pre_token_balances.view_of()),
+        post_token_balances: clone_token_balances_vec(m.post_token_balances.view_of()),
+    }
+    let rest = GrpcTxMeta {
+        err: .None,
+        fee: 0u64,
+        pre_balances: [],
+        post_balances: [],
+        log_messages: m.log_messages.clone(),
+        log_messages_none: m.log_messages_none,
+        loaded_writable: m.loaded_writable.clone(),
+        loaded_readonly: m.loaded_readonly.clone(),
+        compute_units_consumed: m.compute_units_consumed,
+        inner_instructions_none: m.inner_instructions_none,
+        return_data_none: m.return_data_none,
+        inner_instructions: clone_inner_instructions_vec(m.inner_instructions.view_of()),
+        return_data: clone_return_data_opt(m.return_data),
+    }
+    let h0 = hash.blake3(encode_tx_meta_msg(ending).view_of())
+    let h1 = hash.blake3(encode_tx_meta_msg(balances).view_of())
+    let h2 = hash.blake3(encode_tx_meta_msg(rest).view_of())
+    [std.bytes.load_u64_le(h0[0..32], 0), std.bytes.load_u64_le(h1[0..32], 0), std.bytes.load_u64_le(h2[0..32], 0)]
+}
+
+test "93a13c5: streamed blocks, transactions, results, finals, and accounts match JSON-RPC answers" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("m7-grpc-parity-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let store = accounts.AccountStore.open("${dir}/accounts")?
+    let idx = index.IndexStore.open("${dir}/index")?
+    let hist = history.HistoryStore.open("${dir}/history", 0)?
+    let exact = tap.ExactState.new(THE_FIRST, THE_FIRST)
+    let bank_state = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    let curves_prog = codec.key_from_base58(CURVES_B58)?
+    let tip1 = codec.key_from_base58(JITO_TIP_1)?
+    let tip2 = codec.key_from_base58(JITO_TIP_2)?
+    let alt_key = make_key(0xcau8)
+    let alt_w = make_key(0xcbu8)
+    let alt_r = make_key(0xccu8)
+    let curve_acct1 = make_key(0xd1u8)
+    let curve_acct2 = make_key(0xd2u8)
+
+    // Seed ALT + initial accounts in AccountStore at THE_FIRST.
+    let _ = store.apply_layer(accounts.LayerBatch {
+        base_slot: 0u64,
+        slot: THE_FIRST,
+        changes: [
+            accounts.AccountChange {
+                key: alt_key,
+                account: .Some(make_stored_account(codec.ALT_PROGRAM_ID, 1_000_000u64, make_alt_account_data([alt_w, alt_r]).view_of())),
+            },
+            accounts.AccountChange {
+                key: curve_acct1,
+                account: .Some(make_stored_account(curves_prog, 500_000u64, [1u8, 2u8, 3u8, 4u8])),
+            },
+            accounts.AccountChange {
+                key: tip1,
+                account: .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 10_000_000u64, [])),
+            },
+        ],
+        expected_lthash: .None,
+    })?
+
+    let hub = SubscriptionHub.new_at_us(1_700_000_000_000_000u64)
+    let mgr = GrpcStreamManager.new()
+
+    // Anchor initial block THE_FIRST.
+    the_record_block(store, mut hist, mut mgr, mut hub, THE_FIRST, THE_FIRST - 1u64, [], 1_000_000_000u64)
+
+    // Open the exact 5 concurrent subscriptions from `state/src/grpc/running_tests.rs`!
+    // 1. `now`: all txs, whole blocks, block metas, slots (filter_by_commitment=false, interslot_updates=true)
+    let .Ok(s_now) = mgr.open_stream(mut hub, .None, THE_FIRST, 2_000_000_000u64) else { assert false; return }
+    assert mgr.send_request(mut hub, s_now, encode_subscribe_request(GrpcSubscribeRequest {
+        transactions: [("all", GrpcTxFilterReq {})],
+        blocks: [("whole", GrpcBlockFilterReq {})],
+        blocks_meta: ["meta"],
+        slots: [("slots", GrpcSlotFilterReq { filter_by_commitment: .Some(false), interslot_updates: .Some(true) })],
+    }).view_of(), 0u64, 2_000_000_000u64) is .Ok(())
+
+    // 2. `engine` (`PROCESSED`): good/bad txs + status
+    let .Ok(s_eng) = mgr.open_stream(mut hub, .None, THE_FIRST, 2_000_000_000u64) else { assert false; return }
+    assert mgr.send_request(mut hub, s_eng, encode_subscribe_request(GrpcSubscribeRequest {
+        transactions: [("good", GrpcTxFilterReq { failed: .Some(false) }), ("bad", GrpcTxFilterReq { failed: .Some(true) })],
+        transactions_status: [("status", GrpcTxFilterReq {})],
+        commitment: .Some(GRPC_COMMITMENT_PROCESSED),
+    }).view_of(), 0u64, 2_000_000_000u64) is .Ok(())
+
+    // 3. `results` (`CONFIRMED`): good/bad txs + status
+    let .Ok(s_res) = mgr.open_stream(mut hub, .None, THE_FIRST, 2_000_000_000u64) else { assert false; return }
+    assert mgr.send_request(mut hub, s_res, encode_subscribe_request(GrpcSubscribeRequest {
+        transactions: [("good", GrpcTxFilterReq { failed: .Some(false) }), ("bad", GrpcTxFilterReq { failed: .Some(true) })],
+        transactions_status: [("status", GrpcTxFilterReq {})],
+        commitment: .Some(GRPC_COMMITMENT_CONFIRMED),
+    }).view_of(), 0u64, 2_000_000_000u64) is .Ok(())
+
+    // 4. `finals` (`FINALIZED`): block metas + slots (filter_by_commitment=true, interslot_updates=false)
+    let .Ok(s_fin) = mgr.open_stream(mut hub, .None, THE_FIRST, 2_000_000_000u64) else { assert false; return }
+    assert mgr.send_request(mut hub, s_fin, encode_subscribe_request(GrpcSubscribeRequest {
+        blocks_meta: ["meta"],
+        slots: [("slots", GrpcSlotFilterReq { filter_by_commitment: .Some(true), interslot_updates: .Some(false) })],
+        commitment: .Some(GRPC_COMMITMENT_FINALIZED),
+    }).view_of(), 0u64, 2_000_000_000u64) is .Ok(())
+
+    // 5. `accounts`: curves (owner=CURVES) + tips (account=JITO_TIP_ACCOUNTS)
+    let .Ok(s_acc) = mgr.open_stream(mut hub, .None, THE_FIRST, 2_000_000_000u64) else { assert false; return }
+    assert mgr.send_request(mut hub, s_acc, encode_subscribe_request(GrpcSubscribeRequest {
+        accounts: [
+            ("curves", GrpcAccountFilterReq { account: [], owner: [CURVES_B58], filters: [] }),
+            ("tips", GrpcAccountFilterReq { account: [JITO_TIP_1, JITO_TIP_2], owner: [], filters: [] }),
+        ],
+    }).view_of(), 0u64, 2_000_000_000u64) is .Ok(())
+
+    // Drive 40 consecutive slots (1001..=1040) with Legacy, v0+ALT, v1 (0x81), votes, effects, and account updates!
+    let dex_b58 = codec.key_to_base58(the_dex())
+    let payer_b58 = codec.key_to_base58(the_payer())
+    let spl_b58 = codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)
+    let told_cursor: u64 = THE_FIRST
+
+    for step in 1u64..41u64 {
+        let slot = THE_FIRST + step
+        let parent = slot - 1u64
+        let t_ns = 3_000_000_000u64 + step * 400_000_000u64
+        mgr.publish_early_slot(mut hub, slot, parent, t_ns)
+
+        if step <= 6u64 {
+            let tx_leg = transfer_raw((step * 10u64).to_u16(), the_shop())
+            let tx_v0 = build_v0_tx_with_alt((0x40u64 + step).to_u8(), the_payer(), the_dex(), alt_key, 0u8, 1u8)
+            let tx_v1 = build_v1_tx_with_config((0x80u64 + step).to_u8(), the_payer(), the_dex(), codec.SYSTEM_PROGRAM_ID, 25_000u64, 120_000u32)
+            let tx_vote = vote_raw()
+            the_record_block(store, mut hist, mut mgr, mut hub, slot, parent, [tx_vote, tx_leg.clone(), tx_v0.clone(), tx_v1.clone()], t_ns + 50_000_000u64)
+
+            // Confirm all 3 non-vote txs via 2-peer quorum: rank 1 ok (with full effect), rank 2 failed (CUSTOM_1), rank 3 ok (no effect).
+            let sig_leg = codec.parse_transaction(tx_leg.view_of())?.signatures[0]
+            let sig_v0 = codec.parse_transaction(tx_v0.view_of())?.signatures[0]
+            let sig_v1 = codec.parse_transaction(tx_v1.view_of())?.signatures[0]
+            confirm_2peer(mut hist, slot, sig_leg, .None)
+            confirm_2peer(mut hist, slot, sig_v0, .Some(THE_CUSTOM_1_JSON))
+            confirm_2peer(mut hist, slot, sig_v1, .None)
+
+            let pre_tok = "[{\"accountIndex\":1,\"mint\":\"${dex_b58}\",\"owner\":\"${payer_b58}\",\"programId\":\"${spl_b58}\",\"uiTokenAmount\":{\"amount\":\"2500000\",\"decimals\":6,\"uiAmount\":2.5,\"uiAmountString\":\"2.5\"}}]"
+            let inner_j = "[{\"index\":0,\"instructions\":[{\"programIdIndex\":2,\"accounts\":[0,1],\"data\":\"${codec.base58_encode([5u8, 6u8])}\",\"stackHeight\":2}]}]"
+            let ret_b64 = codec.base64_encode(b"ok")
+            let ret_j = "{\"programId\":\"${dex_b58}\",\"data\":[\"${ret_b64}\",\"base64\"]}"
+            hist.put_effects(slot, 1u32, history.TxEffect {
+                fee: 5_000u64,
+                err_json: .None,
+                pre_balances: [50_000_000u64, 1_000u64, 1u64],
+                post_balances: [49_990_000u64, 6_000u64, 1u64],
+                pre_token_balances_json: move pre_tok,
+                post_token_balances_json: "[]",
+                log_messages: .Some(["Program log: parity step ${step}"]),
+                inner_instructions_json: .Some(move inner_j),
+                compute_units: .Some(3_400u64),
+                return_data_json: .Some(move ret_j),
+                verified: true,
+            })?
+        } else {
+            the_record_block(store, mut hist, mut mgr, mut hub, slot, parent, [], t_ns + 50_000_000u64)
+        }
+
+        // Update curve & tip accounts in BOTH AccountStore and gRPC stream (at newest exact slot!).
+        if step == 10u64 || step == 20u64 || step == 40u64 {
+            let new_c1 = make_stored_account(curves_prog, 500_000u64 + step * 1_000u64, [step.to_u8(), 2u8, 3u8, 4u8])
+            let new_c2 = make_stored_account(curves_prog, 800_000u64 + step, [9u8, step.to_u8()])
+            let new_t1 = make_stored_account(codec.SYSTEM_PROGRAM_ID, 10_000_000u64 + step * 5_000u64, [])
+            let new_t2_closed: Option<codec.StoredAccount> = if step == 40u64 { .None } else { .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 1_000u64, [])) }
+            let _ = store.apply_layer(accounts.LayerBatch {
+                base_slot: store.exact_slot,
+                slot,
+                changes: [
+                    accounts.AccountChange { key: curve_acct1, account: .Some(make_stored_account(curves_prog, 500_000u64 + step * 1_000u64, [step.to_u8(), 2u8, 3u8, 4u8])) },
+                    accounts.AccountChange { key: curve_acct2, account: .Some(make_stored_account(curves_prog, 800_000u64 + step, [9u8, step.to_u8()])) },
+                    accounts.AccountChange { key: tip1, account: .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 10_000_000u64 + step * 5_000u64, [])) },
+                    accounts.AccountChange { key: tip2, account: move new_t2_closed },
+                ],
+                expected_lthash: .None,
+            })?
+            exact = tap.ExactState.new(slot, slot)
+            mgr.publish_accounts(mut hub, [
+                LiveAccountChange.at(curve_acct1, slot, .Some(move new_c1)),
+                LiveAccountChange.at(curve_acct2, slot, .Some(move new_c2)),
+                LiveAccountChange.at(tip1, slot, .Some(move new_t1)),
+                LiveAccountChange.at(tip2, slot, if step == 40u64 { .None } else { .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 1_000u64, [])) }),
+            ], false, t_ns + 80_000_000u64)
+        }
+    }
+
+    // Publish confirmed results through `tell_new_grpc_results`!
+    tell_new_grpc_results(store, mut hist, THE_FIRST + 40u64, mut mgr, mut hub, mut told_cursor, 50_000_000_000u64)
+
+    // Collect and cross-check all 8 invariants from `state/src/grpc/running_tests.rs`!
+    let out_of_order: u64 = 0
+    let other_parts: u64 = 0
+    let other: u64 = 0
+    let other_status: u64 = 0
+    let differ: u64 = 0
+    let other_accounts: u64 = 0
+    let old_versions: u64 = 0
+    let twice: u64 = 0
+
+    // --- 1. `now` stream vs JSON-RPC `getBlock` ---
+    let .Ok(now_upds) = mgr.drain_updates(mut hub, s_now) else { assert false; return }
+    let parts: Vec<GrpcUpdateTransactionInfo> = []
+    let whole_blocks: Vec<GrpcUpdateBlock> = []
+    let metas: Vec<GrpcUpdateBlockMeta> = []
+    let saw_first_shred: u64 = 0
+    let saw_processed: u64 = 0
+    let saw_confirmed: u64 = 0
+    let saw_finalized: u64 = 0
+
+    for u in move now_upds {
+        match u.update {
+            .Some(.Transaction(t)) => {
+                if t.transaction.index != parts.len() { out_of_order += 1u64 }
+                parts.push(move t.transaction)
+            },
+            .Some(.Block(b)) => {
+                if b.transactions != parts { other_parts += 1u64 }
+                parts = []
+                if b.slot <= THE_FIRST + 6u64 {
+                    whole_blocks.push(move b)
+                }
+            },
+            .Some(.BlockMeta(m)) => metas.push(move m),
+            .Some(.Slot(s)) => {
+                if s.status == SLOT_STATUS_FIRST_SHRED_RECEIVED { saw_first_shred += 1u64 }
+                else if s.status == SLOT_STATUS_PROCESSED { saw_processed += 1u64 }
+                else if s.status == SLOT_STATUS_CONFIRMED { saw_confirmed += 1u64 }
+                else if s.status == SLOT_STATUS_FINALIZED { saw_finalized += 1u64 }
+            },
+            _ => {},
+        }
+    }
+    assert saw_first_shred == 40u64 && saw_processed == 40u64 && saw_confirmed == 40u64 && saw_finalized == 8u64
+    assert whole_blocks.len() == 6u64
+
+    let get_block_cfg = codec.JsonValue.Object([
+        ("encoding", codec.JsonValue.Str("json")),
+        ("maxSupportedTransactionVersion", codec.JsonValue.Uint(1u64)),
+        ("rewards", codec.JsonValue.Bool(false)),
+    ])
+    for blk in whole_blocks {
+        let rpc_blk = rpc_chain.dispatch_chain_method(
+            "getBlock",
+            codec.JsonValue.Array([codec.JsonValue.Uint(blk.slot), clone_json(get_block_cfg)]),
+            store,
+            mut hist,
+            exact,
+            bank_state,
+            sched,
+        )?
+        let bh_ok = match rpc_blk.get_field_view("blockhash") { .Some(v) => v.as_str() == .Some(blk.blockhash.clone()), .None => false }
+        let pbh_ok = match rpc_blk.get_field_view("previousBlockhash") { .Some(v) => v.as_str() == .Some(blk.parent_blockhash.clone()), .None => false }
+        let ps_ok = match rpc_blk.get_field_view("parentSlot") { .Some(v) => v.as_u64() == .Some(blk.parent_slot), .None => false }
+        let bt_ok = match (rpc_blk.get_field_view("blockTime"), blk.block_time) {
+            (.Some(v), .Some(bt)) => v.as_i64() == .Some(bt),
+            _ => false,
+        }
+        let bht_ok = match (rpc_blk.get_field_view("blockHeight"), blk.block_height) {
+            (.Some(v), .Some(bh)) => v.as_u64() == .Some(bh),
+            (.Some(v), .None) => v.is_null(),
+            (.None, .None) => true,
+            _ => false,
+        }
+        let non_votes: Vec<GrpcUpdateTransactionInfo> = []
+        for tx in blk.transactions {
+            if !tx.is_vote {
+                let wire = encode_tx_info_msg(tx)
+                non_votes.push(decode_tx_info_msg(wire.view_of())?)
+            }
+        }
+        let .Some(codec.JsonValue.Array(rpc_txs)) = rpc_blk.get_field_view("transactions") else { assert false; return }
+        if !bh_ok || !pbh_ok || !ps_ok || !bt_ok || !bht_ok || non_votes.len() != rpc_txs.len() {
+            other += 1u64
+        } else {
+            for ti in 0u64..non_votes.len() {
+                let stream_j = stream_tx_to_rpc_json(non_votes[ti])?
+                let rpc_j = normalize_rpc_tx(rpc_txs[ti], false)
+                if stream_j != rpc_j { other += 1u64 }
+            }
+        }
+    }
+
+    // --- 2. `engine` (`PROCESSED`) & `results` (`CONFIRMED`) vs JSON-RPC `getBlock` ---
+    let .Ok(eng_upds) = mgr.drain_updates(mut hub, s_eng) else { assert false; return }
+    let eng_seen: Map<str, [u64; 3]> = Map.new()
+    for u in eng_upds {
+        if u.update is .Some(.Transaction(t)) {
+            let sig_s = codec.base58_encode(t.transaction.signature.view_of())
+            let .Some(m) = t.transaction.meta else { assert false; return }
+            if eng_seen.contains(sig_s) { twice += 1u64 }
+            eng_seen.insert(move sig_s, meta_prints(m))
+        }
+    }
+    assert eng_seen.len() == 18u64
+
+    let .Ok(res_upds) = mgr.drain_updates(mut hub, s_res) else { assert false; return }
+    let last_sig: Option<Vec<u8>> = .None
+    let last_err: Option<Vec<u8>> = .None
+    let told_by_slot: Map<u64, Vec<GrpcUpdateTransactionInfo>> = Map.new()
+    let certain_checked: u64 = 0
+    for u in move res_upds {
+        match u.update {
+            .Some(.Transaction(t)) => {
+                let .Some(m) = t.transaction.meta else { assert false; return }
+                let is_bad_filter = u.filters == ["bad"]
+                if is_bad_filter != (m.err is .Some(_)) { other_status += 1u64 }
+                last_sig = .Some(t.transaction.signature.clone())
+                last_err = match m.err_bincode { .Some(b) => .Some(b.clone()), .None => .None }
+                let sig_s = codec.base58_encode(t.transaction.signature.view_of())
+                if eng_seen.get_cloned(sig_s) is .Some(p_eng) {
+                    if p_eng != meta_prints(m) { differ += 1u64 }
+                }
+                certain_checked += 1u64
+                let bi = told_by_slot.ensure(t.slot, [])
+                told_by_slot.push_at(bi, move t.transaction)
+            },
+            .Some(.TransactionStatus(st)) => {
+                if last_sig != .Some(st.signature) || last_err != st.err_bincode {
+                    other_status += 1u64
+                }
+                last_sig = .None
+                last_err = .None
+            },
+            _ => {},
+        }
+    }
+    assert certain_checked == 18u64 // 6 blocks x 3 non-vote txs
+
+    for slot in told_by_slot.keys_view() {
+        let .Some(streamed) = told_by_slot.get_view(slot) else { continue }
+        let rpc_blk = rpc_chain.dispatch_chain_method(
+            "getBlock",
+            codec.JsonValue.Array([codec.JsonValue.Uint(slot), clone_json(get_block_cfg)]),
+            store,
+            mut hist,
+            exact,
+            bank_state,
+            sched,
+        )?
+        let .Some(codec.JsonValue.Array(rpc_txs)) = rpc_blk.get_field_view("transactions") else { assert false; return }
+        assert streamed.len() == rpc_txs.len()
+        for i in 0u64..streamed.len() {
+            let info = streamed[i]
+            let own_base = stream_tx_to_rpc_json(info)?
+            let .Some(m) = info.meta else { assert false; return }
+            let own_meta = stream_meta_to_rpc_json(m)
+            let own_fields: Vec<(str, codec.JsonValue)> = []
+            match move own_base {
+                .Object(fs) => {
+                    for pair in move fs { own_fields.push(move pair) }
+                },
+                _ => assert false,
+            }
+            own_fields.push(("meta", move own_meta))
+            let own = codec.JsonValue.Object(move own_fields)
+            let ans = normalize_rpc_tx(rpc_txs[i], true)
+            if own != ans { differ += 1u64 }
+        }
+    }
+
+    // --- 3. `finals` (`FINALIZED`) matches prefix of `metas`, strictly rising slots, all FINALIZED ---
+    let .Ok(fin_upds) = mgr.drain_updates(mut hub, s_fin) else { assert false; return }
+    let final_metas: Vec<GrpcUpdateBlockMeta> = []
+    let final_slots: Vec<(u64, i32)> = []
+    for u in move fin_upds {
+        match u.update {
+            .Some(.BlockMeta(m)) => final_metas.push(move m),
+            .Some(.Slot(s)) => final_slots.push((s.slot, s.status)),
+            _ => {},
+        }
+    }
+    assert final_metas.len() == 8u64 && final_slots.len() == 8u64
+    for i in 0u64..final_metas.len() {
+        assert final_metas[i] == metas[i]
+        assert final_slots[i].1 == SLOT_STATUS_FINALIZED
+        if i > 0u64 { assert final_slots[i - 1u64].0 < final_slots[i].0 }
+    }
+
+    // --- 4. `accounts` vs JSON-RPC `getMultipleAccounts` ---
+    let .Ok(acc_upds) = mgr.drain_updates(mut hub, s_acc) else { assert false; return }
+    let newest_ver: Map<str, u64> = Map.new()
+    let newest_info: Map<str, (u64, GrpcUpdateAccountInfo)> = Map.new()
+    for u in move acc_upds {
+        let .Some(GrpcUpdateOneof.Account(a)) = u.update else { continue }
+        let .Some(info) = a.account else { continue }
+        let pk_s = codec.base58_encode(info.pubkey.view_of())
+        if newest_ver.get_cloned(pk_s) is .Some(prev_v) {
+            if prev_v >= info.write_version { old_versions += 1u64 }
+        }
+        newest_ver.insert(pk_s.clone(), info.write_version)
+        newest_info.insert(move pk_s, (a.slot, move info))
+    }
+    let acc_keys: Vec<str> = newest_info.keys()
+    assert acc_keys.len() == 4u64
+    let rpc_keys_arr: Vec<codec.JsonValue> = []
+    for k in acc_keys { rpc_keys_arr.push(codec.JsonValue.Str(k.clone())) }
+    let rpc_accts = rpc_accounts.dispatch_accounts_method(
+        "getMultipleAccounts",
+        codec.JsonValue.Array([
+            codec.JsonValue.Array(move rpc_keys_arr),
+            codec.JsonValue.Object([("encoding", codec.JsonValue.Str("base64"))]),
+        ]),
+        store,
+        idx,
+        exact,
+        bank_state,
+    )?
+    let .Some(codec.JsonValue.Array(rpc_vals)) = rpc_accts.get_field_view("value") else { assert false; return }
+    for i in 0u64..acc_keys.len() {
+        let .Some(entry) = newest_info.get_view(acc_keys[i]) else { assert false; return }
+        let info = entry.1
+        let now_v = rpc_vals[i]
+        let is_gone = info.lamports == 0u64 && now_v.is_null()
+        if !is_gone {
+            let lam_ok = match now_v.get_field_view("lamports") { .Some(v) => v.as_u64() == .Some(info.lamports), .None => false }
+            let own_ok = match now_v.get_field_view("owner") { .Some(v) => v.as_str() == .Some(codec.base58_encode(info.owner.view_of())), .None => false }
+            let data_ok = match now_v.get_field_view("data") {
+                .Some(d) => match d.at_view(0) { .Some(v) => v.as_str() == .Some(codec.base64_encode(info.data.view_of())), .None => false },
+                .None => false,
+            }
+            if !lam_ok || !own_ok || !data_ok { other_accounts += 1u64 }
+        }
+    }
+
+    // THE 8-ZERO PARITY ASSERTION FROM `93a13c5`!
+    assert out_of_order == 0u64
+    assert other_parts == 0u64
+    assert other == 0u64
+    assert other_status == 0u64
+    assert differ == 0u64
+    assert other_accounts == 0u64
+    assert old_versions == 0u64
+    assert twice == 0u64
+    let wrong: [u64; 8] = [out_of_order, other_parts, other, other_status, differ, other_accounts, old_versions, twice]
+    assert wrong == [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+
+    mgr.close_stream(mut hub, s_now)
+    mgr.close_stream(mut hub, s_eng)
+    mgr.close_stream(mut hub, s_res)
+    mgr.close_stream(mut hub, s_fin)
+    mgr.close_stream(mut hub, s_acc)
+    assert hub.stats().clients == 0u64 && hub.internal_index_entries() == 0u64
+    }
+}
+
+// ============================================================================
+// Test 10: slotSubscribe Tells a Slot When It Begins (Processed Default)
+// ============================================================================
+
+test "1e12569: slotSubscribe defaults to Processed (first shred) and notifies at slot start without double-emitting" {
+    let hub = SubscriptionHub.new()
+    let c_def = hub.register_client()?
+    let c_explicit = hub.register_client()?
+
+    // 1. Parser contract (`state/src/ws.rs` in `1e12569`):
+    //    [], [null], [{}], [{"commitment": null}], [{"commitment": "processed"}] -> ALL Processed!
+    let proc_reqs: Vec<str> = [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"slotSubscribe\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"slotSubscribe\",\"params\":[]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"slotSubscribe\",\"params\":[null]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"slotSubscribe\",\"params\":[{}]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"slotSubscribe\",\"params\":[{\"commitment\":null}]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"slotSubscribe\",\"params\":[{\"commitment\":\"processed\"}]}",
+    ]
+    let proc_ids: Vec<u64> = []
+    for req in proc_reqs {
+        let frames = hub.handle_ws_text(c_def, req)?
+        assert frames.len() == 1u64
+        let sid = json_u64_field(parse_json_str(frames[0]), "result")
+        assert hub.subscription_commitment(c_def, sid) == .Some(Commitment.Processed)
+        proc_ids.push(sid)
+    }
+    assert hub.has_processed_subs()
+
+    // Explicit "confirmed" and "finalized" stay != Processed!
+    let f_conf = hub.handle_ws_text(c_explicit, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"slotSubscribe\",\"params\":[{\"commitment\":\"confirmed\"}]}")?
+    let sid_conf = json_u64_field(parse_json_str(f_conf[0]), "result")
+    assert hub.subscription_commitment(c_explicit, sid_conf) == .Some(Commitment.Confirmed)
+
+    let f_fin = hub.handle_ws_text(c_explicit, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"slotSubscribe\",\"params\":[{\"commitment\":\"finalized\"}]}")?
+    let sid_fin = json_u64_field(parse_json_str(f_fin[0]), "result")
+    assert hub.subscription_commitment(c_explicit, sid_fin) == .Some(Commitment.Finalized)
+
+    // Keep one default sub (id 0) and drop the rest to check clean 1-per-slot delivery timing.
+    for i in 1u64..proc_ids.len() {
+        assert hub.unsubscribe(c_def, proc_ids[i])
+    }
+
+    // 2. Live timing: slot 500 begins (first shred arrives) -> default slotSubscribe hears it IMMEDIATELY!
+    //    Confirmed/Finalized slotSubscribe hears NOTHING yet!
+    hub.publish_early_slot(500u64, 499u64)
+    let early_def = hub.drain_client_messages(c_def)
+    assert early_def.len() == 1u64
+    let n500 = parse_json_str(early_def[0])
+    assert json_str_field(n500, "method") == "slotNotification"
+    let .Some(p500) = n500.get_field_view("params") else { assert false; return }
+    let .Some(r500) = p500.get_field_view("result") else { assert false; return }
+    assert json_u64_field(r500, "slot") == 500u64 && json_u64_field(r500, "parent") == 499u64
+    assert hub.drain_client_messages(c_explicit).is_empty()
+
+    // Duplicate publish_early_slot(500, 499) MUST NOT double-emit!
+    hub.publish_early_slot(500u64, 499u64)
+    assert hub.drain_client_messages(c_def).is_empty()
+
+    // Block 500 completes -> default slotSubscribe MUST NOT double-emit; explicit Confirmed/Finalized hears it now!
+    hub.publish_block(make_live_block(500u64, false), [])
+    assert hub.drain_client_messages(c_def).is_empty()
+    assert hub.drain_client_messages(c_explicit).len() == 2u64
+
+    // Rollback of slot 501 clears early dedup so replacement slot 501 DOES emit!
+    hub.publish_early_slot(501u64, 500u64)
+    assert hub.drain_client_messages(c_def).len() == 1u64
+    hub.publish_spec_rollback(SpecRollbackFrame {
+        slot: 501u64,
+        parent_slot: 500u64,
+        set_idx: 0u32,
+        flags: 0u8,
+        fec_done_ns: 0u64,
+        svm_done_ns: 0u64,
+        reason: 1u8,
+    })
+    hub.publish_early_slot(501u64, 500u64)
+    assert hub.drain_client_messages(c_def).len() == 1u64
+
+    hub.unregister_client(c_def)
+    hub.unregister_client(c_explicit)
+    assert hub.active_sockets == 0u64 && hub.internal_index_entries() == 0u64
+}
+
+// ============================================================================
+// Test 11: SubscriptionHub.publish_final
+// ============================================================================
+
+test "row-d hook: publish_final notifies every newly finalized block in ascending order without duplicates" {
+    let hub = SubscriptionHub.new()
+    let c_root = hub.register_client()?
+    let c_slot = hub.register_client()?
+    let _ = hub.subscribe_root(c_root)
+    let _ = hub.subscribe_slot(c_slot, Commitment.Processed)
+
+    // Record blocks 503, 505, 506 (normal 32-slot depth puts root at 474).
+    hub.publish_block(make_live_block(503u64, false), [])
+    hub.publish_block(make_live_block(505u64, false), [])
+    hub.publish_block(make_live_block(506u64, false), [])
+    let _ = hub.drain_client_messages(c_root)
+    let _ = hub.drain_client_messages(c_slot)
+
+    // Votes prove 505 is final -> finalizes 503 then 505 in order; calling publish_final(505) again emits nothing!
+    hub.publish_final(505u64)
+    hub.publish_final(505u64)
+    let roots = hub.drain_client_messages(c_root)
+    assert roots.len() == 2u64
+    let .Some(p0) = parse_json_str(roots[0]).get_field_view("params") else { assert false; return }
+    let .Some(p1) = parse_json_str(roots[1]).get_field_view("params") else { assert false; return }
+    assert json_u64_field(p0, "result") == 503u64
+    assert json_u64_field(p1, "result") == 505u64
+
+    // Early slot 507 now advertises `root == 505` (proven finality, not 507 - 32 = 475)!
+    hub.publish_early_slot(507u64, 506u64)
+    let sm = hub.drain_client_messages(c_slot)
+    assert sm.len() == 1u64
+    let .Some(sp) = parse_json_str(sm[0]).get_field_view("params") else { assert false; return }
+    let .Some(sr) = sp.get_field_view("result") else { assert false; return }
+    assert json_u64_field(sr, "slot") == 507u64 && json_u64_field(sr, "root") == 505u64
+
+    hub.unregister_client(c_root)
+    hub.unregister_client(c_slot)
+    assert hub.active_sockets == 0u64 && hub.internal_index_entries() == 0u64
+}
+
+// ============================================================================
+// Test 12 (Review Regressions): Ping+Commitment, later_slots Cleanup,
+//          Healthy Single Large Block, and Event-Fanout Budget Cutoff
+// ============================================================================
+
+test "review: ping with commitment preserves filters, watches, and address room" {
+    let hub = SubscriptionHub.new()
+    let mgr = GrpcStreamManager.new()
+    let dex_b58 = codec.key_to_base58(the_dex())
+
+    let .Ok(sid) = mgr.open_stream(mut hub, .Some("198.51.100.10"), 100u64, 1_000_000_000u64) else { assert false; return }
+    let sub_req = GrpcSubscribeRequest {
+        accounts: [("dex", GrpcAccountFilterReq { account: [], owner: [dex_b58], filters: [] })],
+        commitment: .Some(GRPC_COMMITMENT_CONFIRMED),
+    }
+    assert mgr.send_request(mut hub, sid, encode_subscribe_request(sub_req).view_of(), 0u64, 1_000_000_000u64) is .Ok(())
+    assert hub.watches_program(the_dex())
+    let held_before = hub.global_outbox.total_bytes
+    assert held_before == GRPC_PER_ADDRESS_BYTES
+
+    // Ping carrying commitment (and even block_footer) MUST reply Pong without altering active filters or watches!
+    let ping_req = GrpcSubscribeRequest {
+        commitment: .Some(GRPC_COMMITMENT_FINALIZED),
+        block_footer_present: true,
+        ping: .Some(77i32),
+    }
+    assert mgr.send_request(mut hub, sid, encode_subscribe_request(ping_req).view_of(), 0u64, 2_000_000_000u64) is .Ok(())
+    assert hub.watches_program(the_dex())
+
+    let .Ok(.Some(pong_u)) = mgr.pop_update(mut hub, sid) else { assert false; return }
+    assert pong_u.update == .Some(GrpcUpdateOneof.Pong(77i32))
+    assert hub.global_outbox.total_bytes == held_before
+
+    // Active CONFIRMED account filter survived ping intact!
+    mgr.publish_accounts(mut hub, [the_acct(1u8, the_dex(), 55u64, [])], false, 3_000_000_000u64)
+    let .Ok(upds) = mgr.drain_updates(mut hub, sid) else { assert false; return }
+    assert upds.len() == 1u64
+    assert upds[0].filters == ["dex"]
+
+    mgr.close_stream(mut hub, sid)
+    assert hub.stats().clients == 0u64 && !hub.watches_programs() && hub.global_outbox.total_bytes == 0u64
+}
+
+test "review: on_slot_dead clears later_slots and commitment downgrade strips finalized accounts" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("m7-later-slots-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let hist = history.HistoryStore.open("${dir}/history", 0)?
+    let dex_b58 = codec.key_to_base58(the_dex())
+
+    // 1. on_slot_dead evicts both buffered block and buffered finalized accounts from later_slots.
+    let s1 = GrpcStreamSession.with_since(100u64, 1_000_000_000u64)
+    let fin_req = GrpcSubscribeRequest {
+        accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [] })],
+        slots: [("s", GrpcSlotFilterReq { interslot_updates: .Some(true) })],
+        blocks_meta: ["bm"],
+        commitment: .Some(GRPC_COMMITMENT_FINALIZED),
+    }
+    assert s1.apply_request_bytes(encode_subscribe_request(fin_req).view_of(), 1_000_000_000u64)? is .None
+
+    let blk101 = make_live_block(101u64, false)
+    let bh101 = codec.key_from_base58(blk101.blockhash)?
+    hist.put_block(history.StoredBlockRecord {
+        slot: 101u64,
+        parent_slot: 100u64,
+        blockhash: bh101,
+        parent_blockhash: make_key(0x10u8),
+        block_time: blk101.block_time,
+        block_height: blk101.block_height ?? 101u64,
+        total_tx_count: 0u32,
+        generation: 1u32,
+        txs: [],
+    }, [])?
+    let ends_101: Vec<u64> = []
+    s1.add_slots_made_final(101u64, mut ends_101)
+    let hashes_101 = the_hashes(ends_101.view_of(), hist)
+    let _ = s1.on_recorded_block(blk101, [], false, hashes_101, 1_100_000_000u64)
+    let _ = s1.on_account_updates_versioned([the_acct(9u8, the_dex(), 100u64, [])], 1u64, false, 1_200_000_000u64)
+    // Mark slot 101 dead -> must evict slot 101 from later_slots!
+    let dead_u = s1.on_slot_dead(101u64, 100u64, .Some("orphaned"), 1_300_000_000u64)
+    assert dead_u is .Some(_)
+
+    // Advance tip past 101 + 32 = 133 -> slot 101 must NEVER emit BlockMeta, Account, or FINALIZED!
+    let blk133 = make_live_block(133u64, false)
+    let bh133 = codec.key_from_base58(blk133.blockhash)?
+    hist.put_block(history.StoredBlockRecord {
+        slot: 133u64,
+        parent_slot: 132u64,
+        blockhash: bh133,
+        parent_blockhash: make_key(0x11u8),
+        block_time: blk133.block_time,
+        block_height: blk133.block_height ?? 133u64,
+        total_tx_count: 0u32,
+        generation: 1u32,
+        txs: [],
+    }, [])?
+    let ends_133: Vec<u64> = []
+    s1.add_slots_made_final(133u64, mut ends_133)
+    let hashes_133 = the_hashes(ends_133.view_of(), hist)
+    let at_133 = s1.on_recorded_block(blk133, [], false, hashes_133, 1_400_000_000u64)
+    for u in at_133 {
+        match u.update {
+            .Some(.BlockMeta(bm)) => assert bm.slot != 101u64,
+            .Some(.Account(a)) => assert a.slot != 101u64,
+            .Some(.Slot(sl)) => assert !(sl.slot == 101u64 && sl.status == SLOT_STATUS_FINALIZED),
+            _ => {},
+        }
+    }
+
+    // 2. Switching FINALIZED -> PROCESSED strips .Accounts from later_slots while keeping .Block
+    //    only when !s.active.slots.is_empty().
+    let s2 = GrpcStreamSession.with_since(200u64, 2_000_000_000u64)
+    assert s2.apply_request_bytes(encode_subscribe_request(fin_req).view_of(), 2_000_000_000u64)? is .None
+    let blk201 = make_live_block(201u64, false)
+    let bh201 = codec.key_from_base58(blk201.blockhash)?
+    hist.put_block(history.StoredBlockRecord {
+        slot: 201u64,
+        parent_slot: 200u64,
+        blockhash: bh201,
+        parent_blockhash: make_key(0x12u8),
+        block_time: blk201.block_time,
+        block_height: blk201.block_height ?? 201u64,
+        total_tx_count: 0u32,
+        generation: 1u32,
+        txs: [],
+    }, [])?
+    let ends_201: Vec<u64> = []
+    s2.add_slots_made_final(201u64, mut ends_201)
+    let hashes_201 = the_hashes(ends_201.view_of(), hist)
+    let _ = s2.on_recorded_block(blk201, [], false, hashes_201, 2_100_000_000u64)
+    let acct201 = LiveAccountChange.at(make_key(0x44u8), 201u64, .Some(make_stored_account(the_dex(), 777u64, [])))
+    let _ = s2.on_account_updates_versioned([acct201], 10u64, false, 2_200_000_000u64)
+
+    // Downgrade to PROCESSED keeping a slot filter + account filter: buffered .Accounts MUST be stripped,
+    // while .Block stays so slot 201 still emits SLOT_STATUS_FINALIZED at 233!
+    let proc_with_slots = GrpcSubscribeRequest {
+        accounts: [("a", GrpcAccountFilterReq { account: [], owner: [dex_b58], filters: [] })],
+        slots: [("s", GrpcSlotFilterReq {})],
+        commitment: .Some(GRPC_COMMITMENT_PROCESSED),
+    }
+    assert s2.apply_request_bytes(encode_subscribe_request(proc_with_slots).view_of(), 2_300_000_000u64)? is .None
+
+    let blk233 = make_live_block(233u64, false)
+    let bh233 = codec.key_from_base58(blk233.blockhash)?
+    hist.put_block(history.StoredBlockRecord {
+        slot: 233u64,
+        parent_slot: 232u64,
+        blockhash: bh233,
+        parent_blockhash: make_key(0x13u8),
+        block_time: blk233.block_time,
+        block_height: blk233.block_height ?? 233u64,
+        total_tx_count: 0u32,
+        generation: 1u32,
+        txs: [],
+    }, [])?
+    let ends_233: Vec<u64> = []
+    s2.add_slots_made_final(233u64, mut ends_233)
+    let hashes_233 = the_hashes(ends_233.view_of(), hist)
+    let at_233 = s2.on_recorded_block(blk233, [], false, hashes_233, 2_400_000_000u64)
+    let saw_201_final = false
+    for u in at_233 {
+        match u.update {
+            .Some(.Account(_)) => assert false, // buffered FINALIZED account must have been stripped!
+            .Some(.Slot(sl)) => {
+                if sl.slot == 201u64 && sl.status == SLOT_STATUS_FINALIZED {
+                    saw_201_final = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert saw_201_final
+    }
+}
+
+test "review: healthy reader watching addresses accepts a single large update exceeding outbox cap" {
+    let hub = SubscriptionHub.new()
+    let mgr = GrpcStreamManager.new()
+    // Tight 4 KiB per-stream cap, easily larger than 1 watched address (128 B) but much smaller than 16 KiB payload!
+    mgr.outbox_cap_per_stream = 4_096u64
+    let dex_b58 = codec.key_to_base58(the_dex())
+
+    let .Ok(sid) = mgr.open_stream(mut hub, .Some("198.51.100.20"), 100u64, 1_000_000_000u64) else { assert false; return }
+    let sub_req = GrpcSubscribeRequest {
+        accounts: [("dex", GrpcAccountFilterReq { account: [], owner: [dex_b58], filters: [] })],
+    }
+    assert mgr.send_request(mut hub, sid, encode_subscribe_request(sub_req).view_of(), 0u64, 1_000_000_000u64) is .Ok(())
+    assert hub.global_outbox.total_bytes == GRPC_PER_ADDRESS_BYTES
+
+    // First huge 16 KiB update arrives while queue is empty (before = 128 <= 4096) -> MUST succeed!
+    let big_16k = Vec.filled(16_384u64, 0xabu8)
+    mgr.publish_accounts(mut hub, [the_acct(1u8, the_dex(), 10u64, big_16k.view_of())], false, 1_100_000_000u64)
+    let .Ok(drained1) = mgr.drain_updates(mut hub, sid) else { assert false; return }
+    assert drained1.len() == 1u64
+
+    // Healthy reader drained it -> queue is empty again, so another huge 16 KiB update ALSO succeeds!
+    mgr.publish_accounts(mut hub, [the_acct(2u8, the_dex(), 20u64, big_16k.view_of())], false, 1_200_000_000u64)
+    // Now reader does NOT drain and a second update arrives while before > 4096 -> cut off as slow reader!
+    mgr.publish_accounts(mut hub, [the_acct(3u8, the_dex(), 30u64, big_16k.view_of())], false, 1_300_000_000u64)
+    let .Ok(.Some(u2)) = mgr.pop_update(mut hub, sid) else { assert false; return }
+    let .Some(GrpcUpdateOneof.Account(a2)) = u2.update else { assert false; return }
+    let .Some(ai2) = a2.account else { assert false; return }
+    assert ai2.lamports == 20u64
+    let .Err(cut_err) = mgr.pop_update(mut hub, sid) else { assert false; return }
+    assert cut_err.code == GRPC_STATUS_RESOURCE_EXHAUSTED && str_contains(cut_err.message, "too much waits")
+
+    mgr.close_stream(mut hub, sid)
+    assert hub.stats().clients == 0u64 && hub.global_outbox.total_bytes == 0u64
+}
+
+test "review: GrpcBudget cuts off stream during event fan-out and via charge_stream_work" {
+    let hub = SubscriptionHub.new()
+    // Tight 250 ns budget: 2 single-account filter evaluations (200 ns) pass, 3rd (300 ns > 250 ns) cuts off!
+    let mgr = GrpcStreamManager.with_budget(GrpcBudget.new(250u64))
+    let dex_b58 = codec.key_to_base58(the_dex())
+
+    let .Ok(s1) = mgr.open_stream(mut hub, .Some("198.51.100.30"), 100u64, 1_000_000_000u64) else { assert false; return }
+    let sub_req = GrpcSubscribeRequest {
+        accounts: [("dex", GrpcAccountFilterReq { account: [], owner: [dex_b58.clone()], filters: [] })],
+    }
+    assert mgr.send_request(mut hub, s1, encode_subscribe_request(sub_req).view_of(), 0u64, 1_000_000_000u64) is .Ok(())
+    assert hub.watches_program(the_dex())
+
+    mgr.publish_accounts(mut hub, [the_acct(1u8, the_dex(), 1u64, [])], false, 1_000_000_000u64)
+    mgr.publish_accounts(mut hub, [the_acct(2u8, the_dex(), 2u64, [])], false, 1_000_000_000u64)
+    // 3rd publish exceeds 250 ns budget -> marks stream cut off with "too much work" and unwatches on hub!
+    mgr.publish_accounts(mut hub, [the_acct(3u8, the_dex(), 3u64, [])], false, 1_000_000_000u64)
+    assert !hub.watches_program(the_dex())
+
+    // Prior 2 updates drain cleanly with zero gaps, then pop_update returns RESOURCE_EXHAUSTED ("too much work")!
+    let .Ok(.Some(_)) = mgr.pop_update(mut hub, s1) else { assert false; return }
+    let .Ok(.Some(_)) = mgr.pop_update(mut hub, s1) else { assert false; return }
+    let .Err(work_err) = mgr.pop_update(mut hub, s1) else { assert false; return }
+    assert work_err.code == GRPC_STATUS_RESOURCE_EXHAUSTED && str_contains(work_err.message, "too much work")
+    mgr.close_stream(mut hub, s1)
+
+    // Explicit `charge_stream_work` also cuts off a stream cleanly on budget overflow.
+    let .Ok(s2) = mgr.open_stream(mut hub, .Some("198.51.100.31"), 100u64, 2_000_000_000u64) else { assert false; return }
+    assert mgr.send_request(mut hub, s2, encode_subscribe_request(sub_req).view_of(), 0u64, 2_000_000_000u64) is .Ok(())
+    assert mgr.charge_stream_work(mut hub, s2, 200u64, 2_000_000_000u64)
+    assert !mgr.charge_stream_work(mut hub, s2, 100u64, 2_000_000_000u64)
+    assert !hub.watches_program(the_dex())
+    let .Err(work_err2) = mgr.pop_update(mut hub, s2) else { assert false; return }
+    assert work_err2.code == GRPC_STATUS_RESOURCE_EXHAUSTED && str_contains(work_err2.message, "too much work")
+    mgr.close_stream(mut hub, s2)
+    assert hub.stats().clients == 0u64 && hub.global_outbox.total_bytes == 0u64
+}
+
+/// The blocks of the chain at `slots`, as the server asks the history for them.
+priv fn the_hashes(slots: [u64], hist: history.HistoryStore) -> Map<u64, codec.Key> {
+    let out: Map<u64, codec.Key> = Map.new()
+    for slot in slots {
+        if hist.blockhash_at(slot) is .Some(h) { out.insert(slot, h) }
+    }
+    out
+}

@@ -1,0 +1,252 @@
+/// Unit tests for `SubscriptionHub` Votor finality delivery:
+/// - Ordered `publish_final_with_tracker` emitting `[503, 505]` once each when 505 is finalized,
+/// - Deferred `Finalized` `signatureSubscribe`, `blockSubscribe`, and `logsSubscribe` firing
+///   immediately on Votor proof (1-2 slots behind tip),
+/// - Fresh hub low-slot `slotSubscribe` saturating `root` to `0` without underflow,
+/// - `slot_notification_root` advancing with Votor `last_root_slot` while clamped to `slot`,
+/// - Backfill/stale out-of-order protection, fork trim, cap (32) eviction, zero/regressive roots.
+namespace streams
+
+priv fn m7s_block(slot: u64) -> LiveBlockEvent {
+    LiveBlockEvent {
+        slot,
+        parent_slot: slot.saturating_sub(1u64),
+        blockhash: codec.key_to_base58(codec.Key { bytes: [(slot & 0xffu64).to_u8(); 32] }),
+        parent_blockhash: codec.key_to_base58(codec.Key { bytes: [((slot.saturating_sub(1u64)) & 0xffu64).to_u8(); 32] }),
+        block_time: .Some(1_798_000_000i64 + slot.to_i64()),
+        block_height: .Some(slot),
+        tx_count: 0u32,
+        signatures: [],
+        is_backfill: false,
+    }
+}
+
+priv fn m7s_parse_result(frame: str) -> codec.JsonValue {
+    let .Ok(v) = try codec.json_parse(std.bytes.of_str(frame).view_of()) else { return .Null }
+    let .Some(params) = v.get_field_view("params") else { return .Null }
+    let .Some(res) = params.get_field_view("result") else { return .Null }
+    let out = std.bytes.Bytes.new()
+    codec.json_write(res, mut out)
+    match try codec.json_parse(out.view_of()) {
+        .Ok(parsed) => parsed,
+        .Err(_) => .Null,
+    }
+}
+
+test "streams finality e285a77: votes for 505 finalize 503 with it in ascending order and none twice" {
+    let hub = SubscriptionHub.new()
+    let tracker = FinalityRootTracker.new()
+    let c1 = hub.register_socket("127.0.0.1")?
+    assert hub.subscribe_root(c1).is_some()
+
+    // Baseline root 500 via publish_root(500).
+    hub.publish_root(500u64)
+    let init_msgs = hub.drain_client_messages(c1)
+    assert init_msgs.len() == 1u64
+    assert m7s_parse_result(init_msgs[0]) == .Uint(500u64)
+
+    // Blocks 503, 505, 506 arrive (each < 500 + 32 so 32-slot fallback emits nothing yet).
+    let b503 = m7s_block(503u64)
+    let b505 = m7s_block(505u64)
+    let b506 = m7s_block(506u64)
+    tracker.record_block(503u64)
+    hub.publish_block(b503, [])
+    tracker.record_block(505u64)
+    hub.publish_block(b505, [])
+    tracker.record_block(506u64)
+    hub.publish_block(b506, [])
+    assert hub.drain_client_messages(c1).is_empty()
+
+    // The votes for 505 finalize 503 with it: each block is told, in order, and none twice.
+    hub.publish_final_with_tracker(mut tracker, 505u64)
+    hub.publish_final_with_tracker(mut tracker, 505u64)
+
+    let frames = hub.drain_client_messages(c1)
+    assert frames.len() == 2u64
+    assert m7s_parse_result(frames[0]) == .Uint(503u64)
+    assert m7s_parse_result(frames[1]) == .Uint(505u64)
+    assert hub.drain_client_messages(c1).is_empty()
+    assert tracker.len() == 1u64 // 506 still awaiting finality
+
+    // Finalizing 506 emits 506 once and empties the tracker.
+    hub.publish_final_with_tracker(mut tracker, 506u64)
+    let f2 = hub.drain_client_messages(c1)
+    assert f2.len() == 1u64
+    assert m7s_parse_result(f2[0]) == .Uint(506u64)
+    assert tracker.len() == 0u64
+
+    // `slot_notification_root` reflects Votor finality (506) clamped to slot and floored at slot-32.
+    assert hub.slot_notification_root(507u64) == 506u64
+    assert hub.slot_notification_root(504u64) == 504u64
+    assert hub.slot_notification_root(600u64) == 568u64
+}
+
+test "streams finality 21981e5: low slot saturates root to 0 on fresh hub and Finalized signatureSubscribe fires at 1-2 slots" {
+    // 1. Exact case from commit 21981e5 (`state/src/events.rs`):
+    //    Block 100 -> root 68 (1 notification), then fresh hub for slot < 32 (block 10 -> root 0).
+    let hub1 = SubscriptionHub.new()
+    let c1 = hub1.register_socket("127.0.0.1")?
+    assert hub1.subscribe_slot(c1, Commitment.Confirmed).is_some()
+    hub1.publish_block(m7s_block(100u64), [])
+    let m1 = hub1.drain_client_messages(c1)
+    assert m1.len() == 1u64
+    let r1 = m7s_parse_result(m1[0])
+    assert r1.get_field_view("parent") is .Some(pv) && pv.as_u64() == .Some(99u64)
+    assert r1.get_field_view("root") is .Some(rv) && rv.as_u64() == .Some(68u64)
+    assert r1.get_field_view("slot") is .Some(sv) && sv.as_u64() == .Some(100u64)
+    assert hub1.stats().notifications_sent == 1u64
+
+    // Slot < 32 saturates root to 0 without underflow on a fresh SubscriptionHub.
+    let hub2 = SubscriptionHub.new()
+    let c2 = hub2.register_socket("127.0.0.1")?
+    assert hub2.subscribe_slot(c2, Commitment.Confirmed).is_some()
+    hub2.publish_block(m7s_block(10u64), [])
+    let m2 = hub2.drain_client_messages(c2)
+    assert m2.len() == 1u64
+    let r2 = m7s_parse_result(m2[0])
+    assert r2.get_field_view("parent") is .Some(pv2) && pv2.as_u64() == .Some(9u64)
+    assert r2.get_field_view("root") is .Some(rv2) && rv2.as_u64() == .Some(0u64)
+    assert r2.get_field_view("slot") is .Some(sv2) && sv2.as_u64() == .Some(10u64)
+
+    // 2. Finalized `signatureSubscribe` fires as soon as Votor proves block 500_098 (only 2 slots behind 500_100)!
+    let hub3 = SubscriptionHub.new()
+    let tracker3 = FinalityRootTracker.new()
+    let c3 = hub3.register_socket("127.0.0.1")?
+    let sig = codec.Signature { bytes: [0xabu8; 64] }
+    assert hub3.subscribe_signature(c3, sig, Commitment.Finalized).is_some()
+
+    let tx_ev = LiveTxEvent {
+        signature: sig,
+        slot: 500_098u64,
+        err: .None,
+        result_known: true,
+        mentions: [],
+        logs: [],
+    }
+    tracker3.record_block(500_098u64)
+    hub3.publish_block(m7s_block(500_098u64), [tx_ev])
+    tracker3.record_block(500_099u64)
+    hub3.publish_block(m7s_block(500_099u64), [])
+    tracker3.record_block(500_100u64)
+    hub3.publish_block(m7s_block(500_100u64), [])
+    // Still waiting because 32-slot lag is only 500_068 < 500_098.
+    assert hub3.drain_client_messages(c3).is_empty()
+
+    // Votor finality proof arrives for 500_098 (2 slots behind tip 500_100): fires immediately!
+    hub3.publish_final_with_tracker(mut tracker3, 500_098u64)
+    let sig_msgs = hub3.drain_client_messages(c3)
+    assert sig_msgs.len() == 1u64
+    let sig_res = m7s_parse_result(sig_msgs[0])
+    let .Some(ctx) = sig_res.get_field_view("context") else { assert false; return }
+    assert ctx.get_field_view("slot") is .Some(cs) && cs.as_u64() == .Some(500_098u64)
+}
+
+test "streams finality backfill/stale guards, fork trim, cap eviction, zero/regressive roots, and Finalized block+logs flush" {
+    // 1. Backfill and stale out-of-order slots must NOT wipe live buffered blocks, while near-tip forks trim cleanly.
+    let hub = SubscriptionHub.new()
+    let tracker = FinalityRootTracker.new()
+    let c_root = hub.register_socket("127.0.0.1")?
+    assert hub.subscribe_root(c_root).is_some()
+
+    tracker.record_live_block(503u64, false)
+    tracker.record_live_block(505u64, false)
+    tracker.record_live_block(506u64, false)
+    assert tracker.len() == 3u64
+
+    // Backfill slot (even within window) is ignored completely.
+    tracker.record_live_block(504u64, true)
+    assert tracker.len() == 3u64
+
+    // Stale slot strictly below oldest (`490 < 503`) is ignored completely.
+    tracker.record_block(490u64)
+    assert tracker.len() == 3u64
+
+    // Duplicate tip slot is a no-op.
+    tracker.record_block(506u64)
+    assert tracker.len() == 3u64
+
+    // Genuine near-tip fork replacement (`504`, distance 2 <= FINALITY_FORK_TRIM_WINDOW) trims `[505, 506]` -> `[503, 504]`.
+    tracker.record_block(504u64)
+    assert tracker.len() == 2u64
+
+    // Zero root is ignored without mutating hub or tracker.
+    hub.publish_final_with_tracker(mut tracker, 0u64)
+    assert tracker.len() == 2u64
+    assert hub.drain_client_messages(c_root).is_empty()
+
+    // Finalizing 504 emits `[503, 504]`; regressive roots (`502`, `504`) and post-finality stale records are ignored.
+    hub.publish_final_with_tracker(mut tracker, 504u64)
+    let root_f = hub.drain_client_messages(c_root)
+    assert root_f.len() == 2u64
+    assert m7s_parse_result(root_f[0]) == .Uint(503u64)
+    assert m7s_parse_result(root_f[1]) == .Uint(504u64)
+    assert tracker.len() == 0u64
+
+    hub.publish_final_with_tracker(mut tracker, 502u64)
+    hub.publish_final_with_tracker(mut tracker, 504u64)
+    assert hub.drain_client_messages(c_root).is_empty()
+    tracker.record_block(504u64)
+    tracker.record_block(500u64)
+    assert tracker.len() == 0u64
+
+    // 2. Far-behind out-of-order slot (`newest - slot > FINALITY_FORK_TRIM_WINDOW`) and cap (32) eviction.
+    let hub_cap = SubscriptionHub.new()
+    let tracker_cap = FinalityRootTracker.new()
+    let c_cap = hub_cap.register_socket("127.0.0.1")?
+    assert hub_cap.subscribe_root(c_cap).is_some()
+
+    // Push 40 ascending blocks (`1000..1040`) -> capped at 32 (`1008..1039`).
+    for s in 1000u64..1040u64 {
+        tracker_cap.record_block(s)
+    }
+    assert tracker_cap.len() == FINALITY_RECENT_BLOCKS_CAP
+
+    // Stale slot `1015` (distance 24 > 8 behind 1039) must NOT wipe the 24 newer blocks!
+    tracker_cap.record_block(1015u64)
+    assert tracker_cap.len() == FINALITY_RECENT_BLOCKS_CAP
+
+    hub_cap.publish_final_with_tracker(mut tracker_cap, 1039u64)
+    let cap_msgs = hub_cap.drain_client_messages(c_cap)
+    assert cap_msgs.len() == FINALITY_RECENT_BLOCKS_CAP
+    assert m7s_parse_result(cap_msgs[0]) == .Uint(1008u64)
+    assert m7s_parse_result(cap_msgs[FINALITY_RECENT_BLOCKS_CAP - 1u64]) == .Uint(1039u64)
+    assert tracker_cap.len() == 0u64
+
+    // 3. Deferred `Commitment.Finalized` `blockSubscribe` and `logsSubscribe` flush immediately on Votor proof!
+    let hub_bl = SubscriptionHub.new()
+    let tracker_bl = FinalityRootTracker.new()
+    let c_blk = hub_bl.register_socket("127.0.0.1")?
+    let c_log = hub_bl.register_socket("127.0.0.1")?
+    let prog = codec.Key { bytes: [0x55u8; 32] }
+    assert hub_bl.subscribe_block(c_blk, .None, Commitment.Finalized).is_some()
+    assert hub_bl.subscribe_logs(c_log, LogsFilter.Mentions(prog), Commitment.Finalized).is_some()
+
+    let tx_with_logs = LiveTxEvent {
+        signature: codec.Signature { bytes: [0x77u8; 64] },
+        slot: 600_050u64,
+        err: .None,
+        result_known: true,
+        mentions: [prog],
+        logs: ["Program log: votor finalized"],
+    }
+    let blk50 = m7s_block(600_050u64)
+    blk50.tx_count = 1u32
+    tracker_bl.record_block(600_050u64)
+    hub_bl.publish_block(blk50, [tx_with_logs])
+    tracker_bl.record_block(600_051u64)
+    hub_bl.publish_block(m7s_block(600_051u64), [])
+    // Neither Finalized subscription fires yet (32-slot lag is 600_019 < 600_050).
+    assert hub_bl.drain_client_messages(c_blk).is_empty()
+    assert hub_bl.drain_client_messages(c_log).is_empty()
+
+    // Votor finality proof arrives for 600_050 (1 slot behind tip 600_051): both flush immediately!
+    hub_bl.publish_final_with_tracker(mut tracker_bl, 600_050u64)
+    let blk_msgs = hub_bl.drain_client_messages(c_blk)
+    let log_msgs = hub_bl.drain_client_messages(c_log)
+    assert blk_msgs.len() == 1u64
+    assert log_msgs.len() == 1u64
+    let blk_ctx = m7s_parse_result(blk_msgs[0]).get_field_view("context")
+    assert blk_ctx is .Some(bc) && bc.get_field_view("slot") is .Some(bs) && bs.as_u64() == .Some(600_050u64)
+    let log_ctx = m7s_parse_result(log_msgs[0]).get_field_view("context")
+    assert log_ctx is .Some(lc) && lc.get_field_view("slot") is .Some(ls) && ls.as_u64() == .Some(600_050u64)
+}

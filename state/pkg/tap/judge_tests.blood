@@ -1,0 +1,718 @@
+/// Unit tests for Engine Effects Judge (all 5 rules of `state/src/effects/judge.rs`),
+/// 0-fee pre-execution errors, `docs/rpc.md` Section 2 `processed` eligibility rules
+/// (including validator account exclusion and every-slot sysvar allowance), and `BRES` retraction.
+namespace tap
+
+priv const JA: codec.Key = codec.Key { bytes: [0xA1u8; 32] }
+priv const JB: codec.Key = codec.Key { bytes: [0xB2u8; 32] }
+priv const JC: codec.Key = codec.Key { bytes: [0xC3u8; 32] }
+priv const JD: codec.Key = codec.Key { bytes: [0xD4u8; 32] } // read-only
+priv const JE: codec.Key = codec.Key { bytes: [0xE5u8; 32] }
+priv const J_RENT: codec.Rent = codec.Rent { lamports_per_byte: 2_575, times: 1.0 }
+priv const J_LEFT: u64 = 136 * 2_575
+
+priv fn j_coins(amount: u64) -> Stand {
+    Stand { lamports: 2, purse: 1, amount }
+}
+
+priv fn ch(key: codec.Key, before: Stand, after: Stand) -> Change {
+    Change {
+        key,
+        before,
+        after,
+        writable: key != JD,
+        only_pays: false,
+        is_drained: false,
+        made: false,
+    }
+}
+
+priv fn tx_told(changes: [Change]) -> EngineTx {
+    let out: Vec<Change> = Vec.with_capacity(changes.len())
+    for c in changes { out.push(c) }
+    EngineTx.Told { changes: move out, expected_fee: .None, reported_fee: 0, fits: true, failed_err: .None }
+}
+
+priv fn tx_unfit(changes: [Change]) -> EngineTx {
+    let out: Vec<Change> = Vec.with_capacity(changes.len())
+    for c in changes { out.push(c) }
+    EngineTx.Told { changes: move out, expected_fee: .None, reported_fee: 0, fits: false, failed_err: .None }
+}
+
+priv fn tx_made(changes: [Change]) -> EngineTx {
+    let out: Vec<Change> = Vec.with_capacity(changes.len())
+    for c in changes {
+        let m = c
+        m.made = true
+        out.push(m)
+    }
+    EngineTx.Told { changes: move out, expected_fee: .None, reported_fee: 0, fits: true, failed_err: .None }
+}
+
+priv fn tx_tips(changes: [Change]) -> EngineTx {
+    let out: Vec<Change> = Vec.with_capacity(changes.len())
+    for i in 0..changes.len() {
+        let c = changes[i]
+        if i == 0 { c.only_pays = true }
+        if c.after.lamports == J_LEFT { c.is_drained = true }
+        out.push(c)
+    }
+    EngineTx.Told { changes: move out, expected_fee: .None, reported_fee: 0, fits: true, failed_err: .None }
+}
+
+priv fn clone_engine_tx(tx: EngineTx) -> EngineTx {
+    match tx {
+        .Told { changes, expected_fee, reported_fee, fits, failed_err } => {
+            let cs: Vec<Change> = Vec.with_capacity(changes.len())
+            for c in changes { cs.push(c) }
+            let ferr: Option<str> = match failed_err { .Some(s) => .Some(s.clone()), .None => .None }
+            EngineTx.Told { changes: move cs, expected_fee, reported_fee, fits, failed_err: move ferr }
+        }
+        .Missed { writable_keys } => {
+            let ks: Vec<codec.Key> = Vec.with_capacity(writable_keys.len())
+            for k in writable_keys { ks.push(k) }
+            EngineTx.Missed { writable_keys: move ks }
+        }
+        .PaidFailed { payer, fee, err_json } => {
+            EngineTx.PaidFailed { payer, fee, err_json: err_json.clone() }
+        }
+    }
+}
+
+priv fn run_judge(
+    begin: [(codec.Key, Stand)],
+    txs: [EngineTx],
+    end: [(codec.Key, Stand)],
+) -> Verdict {
+    let b_opt: Vec<(codec.Key, Option<Stand>)> = Vec.with_capacity(begin.len())
+    for pair in begin { b_opt.push((pair.0, .Some(pair.1))) }
+    let e_opt: Vec<(codec.Key, Option<Stand>)> = Vec.with_capacity(end.len())
+    for pair in end { e_opt.push((pair.0, .Some(pair.1))) }
+    let owned_txs: Vec<EngineTx> = Vec.with_capacity(txs.len())
+    for tx in txs { owned_txs.push(clone_engine_tx(tx)) }
+    judge_engine_window(EngineWindow {
+        start_slot: 100,
+        end_slot: 104,
+        rent: J_RENT,
+        begin_stands: move b_opt,
+        end_stands: move e_opt,
+        txs: move owned_txs,
+    })
+}
+
+test "judge Rule 1: valid conservation through window [X, S] and broken/torn balance chain detection" {
+    let v_ok = run_judge(
+        [(JA, Stand.sol(10)), (JB, Stand.sol(1)), (JC, Stand.sol(5))],
+        [
+            tx_told([ch(JA, Stand.sol(10), Stand.sol(7)), ch(JB, Stand.sol(1), Stand.sol(4))]),
+            tx_told([ch(JC, Stand.sol(5), Stand.sol(5))]),
+            tx_told([ch(JA, Stand.sol(7), Stand.sol(7)), ch(JB, Stand.sol(4), Stand.sol(2))]),
+        ],
+        [(JA, Stand.sol(7)), (JB, Stand.sol(2)), (JC, Stand.sol(5))],
+    )
+    assert v_ok.counts == [true, true, true] && v_ok.torn == 0 && v_ok.ended_otherwise == 0
+
+    // JB ends at 3 instead of 2 -> txs touching JB fail, independent JC still counts!
+    let v_end = run_judge(
+        [(JA, Stand.sol(10)), (JB, Stand.sol(1)), (JC, Stand.sol(5))],
+        [
+            tx_told([ch(JA, Stand.sol(10), Stand.sol(7)), ch(JB, Stand.sol(1), Stand.sol(4))]),
+            tx_told([ch(JC, Stand.sol(5), Stand.sol(5))]),
+            tx_told([ch(JA, Stand.sol(7), Stand.sol(7)), ch(JB, Stand.sol(4), Stand.sol(2))]),
+        ],
+        [(JA, Stand.sol(7)), (JB, Stand.sol(3)), (JC, Stand.sol(5))],
+    )
+    assert v_end.counts == [false, true, false] && v_end.torn == 0 && v_end.ended_otherwise == 1
+
+    // Torn balance chain mid-window: JB jumps from 2 to 4 between tx0 and tx2 -> neither JB tx counts!
+    let v_torn = run_judge(
+        [(JA, Stand.sol(10)), (JB, Stand.sol(1))],
+        [
+            tx_told([ch(JA, Stand.sol(10), Stand.sol(9)), ch(JB, Stand.sol(1), Stand.sol(2))]),
+            tx_told([ch(JA, Stand.sol(9), Stand.sol(8))]),
+            tx_told([ch(JB, Stand.sol(4), Stand.sol(5))]),
+        ],
+        [(JA, Stand.sol(8)), (JB, Stand.sol(5))],
+    )
+    assert v_torn.counts == [false, true, false] && v_torn.torn == 1 && v_torn.ended_otherwise == 0
+}
+
+test "judge Rule 2: fee-only failed tx rule and 0-fee pre-execution errors" {
+    // All 5 Solana pre-execution zero-fee errors recognized (quoted and bare).
+    assert is_zero_fee_tx_error("\"AccountNotFound\"")
+    assert is_zero_fee_tx_error("InsufficientFundsForFee")
+    assert is_zero_fee_tx_error("\"InvalidAccountForFee\"")
+    assert is_zero_fee_tx_error("AlreadyProcessed")
+    assert is_zero_fee_tx_error("\"BlockhashNotFound\"")
+    assert !is_zero_fee_tx_error("{\"InstructionError\":[0,{\"Custom\":1}]}")
+
+    // PaidFailed with InstructionError deducts exact fee (3) and leaves nothing in doubt.
+    let v_paid = run_judge(
+        [(JA, Stand.sol(10)), (JB, Stand.sol(1))],
+        [
+            tx_told([ch(JA, Stand.sol(10), Stand.sol(9)), ch(JB, Stand.sol(1), Stand.sol(2))]),
+            EngineTx.PaidFailed { payer: JA, fee: 3, err_json: "{\"InstructionError\":[0,\"Custom\"]}" },
+            tx_told([ch(JA, Stand.sol(6), Stand.sol(0)), ch(JB, Stand.sol(2), Stand.sol(8))]),
+        ],
+        [(JA, Stand.sol(0)), (JB, Stand.sol(8))],
+    )
+    assert v_paid.counts == [true, true, true] && v_paid.torn == 0
+
+    // PaidFailed with AccountNotFound deducts 0 fee (even if nominal fee=5000).
+    let v_zero = run_judge(
+        [(JA, Stand.sol(10)), (JB, Stand.sol(1))],
+        [
+            EngineTx.PaidFailed { payer: JA, fee: 5_000, err_json: "\"AccountNotFound\"" },
+            tx_told([ch(JA, Stand.sol(10), Stand.sol(8)), ch(JB, Stand.sol(1), Stand.sol(3))]),
+        ],
+        [(JA, Stand.sol(8)), (JB, Stand.sol(3))],
+    )
+    assert v_zero.counts == [true, true] && v_zero.torn == 0
+
+    // Engine claims a failed tx transferred funds to JB -> tx1 itself is rejected (false),
+    // yet fee-only advancement keeps surrounding tx0 & tx2 valid!
+    let failed_lying = EngineTx.Told {
+        changes: [ch(JA, Stand.sol(10_000), Stand.sol(4_000)), ch(JB, Stand.sol(100), Stand.sol(1_100))],
+        expected_fee: .Some(5_000),
+        reported_fee: 5_000,
+        fits: true,
+        failed_err: .Some("{\"InstructionError\":[0,{\"Custom\":1}]}"),
+    }
+    let counts = judge_engine_effects(EngineWindow {
+        start_slot: 100,
+        end_slot: 102,
+        rent: J_RENT,
+        begin_stands: [(JA, .Some(Stand.sol(10_000))), (JB, .Some(Stand.sol(100)))],
+        end_stands: [(JA, .Some(Stand.sol(4_000))), (JB, .Some(Stand.sol(1_100)))],
+        txs: [
+            move failed_lying,
+            tx_told([ch(JA, Stand.sol(5_000), Stand.sol(4_000)), ch(JB, Stand.sol(100), Stand.sol(1_100))]),
+        ],
+    })
+    assert counts == [false, true]
+}
+
+test "judge Rule 3: drained account (Jito tips), rent-left sweep, and single-coin sweep propagation" {
+    // Jito tip sweep: JC pays fee and ends otherwise (block fees), JA drained to J_LEFT -> tip proven by JB!
+    let counts_tip_ok = run_judge(
+        [(JA, Stand.sol(J_LEFT + 9)), (JB, Stand.sol(1)), (JC, Stand.sol(5)), (JE, Stand.sol(3))],
+        [
+            tx_told([ch(JA, Stand.sol(J_LEFT + 9), Stand.sol(J_LEFT + 10))]),
+            tx_tips([
+                ch(JC, Stand.sol(5), Stand.sol(4)),
+                ch(JA, Stand.sol(J_LEFT + 10), Stand.sol(J_LEFT)),
+                ch(JB, Stand.sol(1), Stand.sol(11)),
+                ch(JE, Stand.sol(3), Stand.sol(3)),
+            ]),
+            tx_told([ch(JA, Stand.sol(J_LEFT), Stand.sol(J_LEFT + 2))]),
+        ],
+        [(JA, Stand.sol(J_LEFT + 2)), (JB, Stand.sol(11)), (JC, Stand.sol(40)), (JE, Stand.sol(3))],
+    ).counts
+    assert counts_tip_ok == [true, false, true]
+
+    // If recipient JB ended wrong (12 instead of 11), the prior tip into JA is invalidated too!
+    let counts_tip_bad = run_judge(
+        [(JA, Stand.sol(J_LEFT + 9)), (JB, Stand.sol(1)), (JC, Stand.sol(5)), (JE, Stand.sol(3))],
+        [
+            tx_told([ch(JA, Stand.sol(J_LEFT + 9), Stand.sol(J_LEFT + 10))]),
+            tx_tips([
+                ch(JC, Stand.sol(5), Stand.sol(4)),
+                ch(JA, Stand.sol(J_LEFT + 10), Stand.sol(J_LEFT)),
+                ch(JB, Stand.sol(1), Stand.sol(11)),
+                ch(JE, Stand.sol(3), Stand.sol(3)),
+            ]),
+            tx_told([ch(JA, Stand.sol(J_LEFT), Stand.sol(J_LEFT + 2))]),
+        ],
+        [(JA, Stand.sol(J_LEFT + 2)), (JB, Stand.sol(12)), (JC, Stand.sol(40)), (JE, Stand.sol(3))],
+    ).counts
+    assert counts_tip_bad == [false, false, true]
+
+    // Single coin left (amount == 1) propagates failure backward; amount == 2 does not!
+    let sold_one_bad = run_judge(
+        [(JA, j_coins(9)), (JB, j_coins(6)), (JC, j_coins(1))],
+        [
+            tx_told([ch(JA, j_coins(9), j_coins(8)), ch(JB, j_coins(6), j_coins(7))]),
+            tx_told([ch(JB, j_coins(7), j_coins(1)), ch(JC, j_coins(1), j_coins(7))]),
+        ],
+        [(JA, j_coins(8)), (JB, j_coins(1)), (JC, j_coins(8))],
+    ).counts
+    assert sold_one_bad == [false, false]
+
+    let sold_two_bad = run_judge(
+        [(JA, j_coins(9)), (JB, j_coins(7)), (JC, j_coins(1))],
+        [
+            tx_told([ch(JA, j_coins(9), j_coins(8)), ch(JB, j_coins(7), j_coins(8))]),
+            tx_told([ch(JB, j_coins(8), j_coins(2)), ch(JC, j_coins(1), j_coins(7))]),
+        ],
+        [(JA, j_coins(8)), (JB, j_coins(2)), (JC, j_coins(8))],
+    ).counts
+    assert sold_two_bad == [true, false]
+}
+
+test "judge Rule 4: burned and minted token conservation fixed-point check" {
+    // Valid transfer then burn: all count.
+    let ok = run_judge(
+        [(JA, j_coins(0)), (JB, j_coins(10))],
+        [
+            tx_told([ch(JB, j_coins(10), j_coins(4)), ch(JA, j_coins(0), j_coins(6))]),
+            tx_told([ch(JA, j_coins(6), j_coins(6))]),
+            tx_made([ch(JA, j_coins(6), j_coins(0))]),
+        ],
+        [(JA, j_coins(0)), (JB, j_coins(4))],
+    ).counts
+    assert ok == [true, true, true]
+
+    // Mint then burn in the same window -> neither counts (nothing proves how many were minted & burned)!
+    let mint_burn = run_judge(
+        [(JA, j_coins(0))],
+        [
+            tx_made([ch(JA, j_coins(0), j_coins(6))]),
+            tx_made([ch(JA, j_coins(6), j_coins(0))]),
+        ],
+        [(JA, j_coins(0))],
+    ).counts
+    assert mint_burn == [false, false]
+
+    // Missed tx before burn -> burn invalidated!
+    let missed_burn = run_judge(
+        [(JA, j_coins(6))],
+        [
+            EngineTx.Missed { writable_keys: [JA] },
+            tx_made([ch(JA, j_coins(9), j_coins(1))]),
+        ],
+        [(JA, j_coins(1))],
+    ).counts
+    assert missed_burn == [false, false]
+}
+
+test "judge Rule 5: emptying an account in doubt taints transaction and downstream outputs" {
+    // Missed tx moves funds between JA & JB; emptying JA into JB could cancel opposite errors,
+    // so tx0, tx1, and tx2 are ALL rejected while independent tx3 after JB settles still counts!
+    let missed_empty = run_judge(
+        [(JA, Stand.sol(100)), (JB, Stand.sol(205)), (JC, Stand.sol(1))],
+        [
+            EngineTx.Missed { writable_keys: [JA, JB] },
+            tx_told([ch(JB, Stand.sol(205), Stand.sol(200))]),
+            tx_told([ch(JA, Stand.sol(100), Stand.sol(0)), ch(JB, Stand.sol(200), Stand.sol(300))]),
+            tx_told([ch(JB, Stand.sol(300), Stand.sol(290)), ch(JC, Stand.sol(1), Stand.sol(11))]),
+        ],
+        [(JA, Stand.sol(0)), (JB, Stand.sol(290)), (JC, Stand.sol(11))],
+    ).counts
+    assert missed_empty == [false, false, false, true]
+
+    // Same when tx0 is Unfit instead of Missed!
+    let unfit_empty = run_judge(
+        [(JA, Stand.sol(100)), (JB, Stand.sol(205)), (JC, Stand.sol(1))],
+        [
+            tx_unfit([ch(JA, Stand.sol(100), Stand.sol(100)), ch(JB, Stand.sol(205), Stand.sol(205))]),
+            tx_told([ch(JB, Stand.sol(205), Stand.sol(200))]),
+            tx_told([ch(JA, Stand.sol(100), Stand.sol(0)), ch(JB, Stand.sol(200), Stand.sol(300))]),
+            tx_told([ch(JB, Stand.sol(300), Stand.sol(290)), ch(JC, Stand.sol(1), Stand.sol(11))]),
+        ],
+        [(JA, Stand.sol(0)), (JB, Stand.sol(290)), (JC, Stand.sol(11))],
+    ).counts
+    assert unfit_empty == [false, false, false, true]
+
+    // Partial transfer out of an in-doubt account does NOT empty it -> tx1 counts!
+    let partial = run_judge(
+        [(JA, Stand.sol(9)), (JB, Stand.sol(5))],
+        [
+            EngineTx.Missed { writable_keys: [JA, JB] },
+            tx_told([ch(JA, Stand.sol(9), Stand.sol(5)), ch(JB, Stand.sol(5), Stand.sol(9))]),
+        ],
+        [(JA, Stand.sol(5)), (JB, Stand.sol(9))],
+    ).counts
+    assert partial == [false, true]
+}
+
+test "processed eligibility: blockhash match, ALTs known, validator exclusion, sysvar allowance, zero-fee, retraction" {
+    let exact = ExactState.new(200, 100)
+    let vote_acct = codec.Key { bytes: [0x40u8; 32] }
+    let node_acct = codec.Key { bytes: [0x41u8; 32] }
+    let vdata = Vec.filled(64, 0u8)
+    vdata[0] = 2u8
+    for i in 0..32 { vdata[4 + i] = 0x41u8 }
+    exact.register_vote_account(vote_acct, vdata.view_of())
+
+    let block_bh = codec.Key { bytes: [0x77u8; 32] }
+    let good_changes: Vec<Change> = [
+        ch(JA, Stand.sol(10_000), Stand.sol(4_000)),
+        ch(JB, Stand.sol(100), Stand.sol(1_100)),
+        // Naming Clock sysvar is explicitly allowed per docs/rpc.md Section 2!
+        ch(EVERY_SLOT_SYSVARS[0], Stand.sol(1), Stand.sol(1)),
+    ]
+    let ok_cand = ProcessedTxCandidate {
+        slot: 205,
+        engine_blockhash: block_bh,
+        recorded_blockhash: block_bh,
+        engine_reported: true,
+        all_alts_known: true,
+        expected_fee: 5_000,
+        reported_fee: 5_000,
+        failed_err: .None,
+        changes: move good_changes,
+        retracted: false,
+    }
+    assert check_processed_eligibility(ok_cand, exact) == ProcessedVerdict.Eligible
+
+    // Validator identity / vote account disqualifies `processed`!
+    let val_cand = ProcessedTxCandidate {
+        slot: 205,
+        engine_blockhash: block_bh,
+        recorded_blockhash: block_bh,
+        engine_reported: true,
+        all_alts_known: true,
+        expected_fee: 5_000,
+        reported_fee: 5_000,
+        failed_err: .None,
+        changes: [ch(JA, Stand.sol(10_000), Stand.sol(5_000)), ch(node_acct, Stand.sol(100), Stand.sol(100))],
+        retracted: false,
+    }
+    assert check_processed_eligibility(val_cand, exact) == ProcessedVerdict.NamesValidatorAccount { key: node_acct }
+
+    // Blockhash mismatch, unknown ALT, retracted block, unbalanced lamports, failed tx touching non-payer.
+    let bh_bad = ProcessedTxCandidate {
+        slot: 205,
+        engine_blockhash: codec.Key { bytes: [0x88u8; 32] },
+        recorded_blockhash: block_bh,
+        engine_reported: true,
+        all_alts_known: true,
+        expected_fee: 5_000,
+        reported_fee: 5_000,
+        failed_err: .None,
+        changes: [ch(JA, Stand.sol(10_000), Stand.sol(5_000))],
+        retracted: false,
+    }
+    assert check_processed_eligibility(bh_bad, exact) == ProcessedVerdict.BlockhashMismatch
+
+    let alt_bad = ProcessedTxCandidate {
+        slot: 205,
+        engine_blockhash: block_bh,
+        recorded_blockhash: block_bh,
+        engine_reported: true,
+        all_alts_known: false,
+        expected_fee: 5_000,
+        reported_fee: 5_000,
+        failed_err: .None,
+        changes: [ch(JA, Stand.sol(10_000), Stand.sol(5_000))],
+        retracted: false,
+    }
+    assert check_processed_eligibility(alt_bad, exact) == ProcessedVerdict.UnknownAlt
+
+    let retr_bad = ProcessedTxCandidate {
+        slot: 205,
+        engine_blockhash: block_bh,
+        recorded_blockhash: block_bh,
+        engine_reported: true,
+        all_alts_known: true,
+        expected_fee: 5_000,
+        reported_fee: 5_000,
+        failed_err: .None,
+        changes: [ch(JA, Stand.sol(10_000), Stand.sol(5_000))],
+        retracted: true,
+    }
+    assert check_processed_eligibility(retr_bad, exact) == ProcessedVerdict.BlockRetracted
+
+    // Failed tx with 0-fee BlockhashNotFound: eligible only when fee == 0 and no balance changed.
+    let zero_ok = ProcessedTxCandidate {
+        slot: 205,
+        engine_blockhash: block_bh,
+        recorded_blockhash: block_bh,
+        engine_reported: true,
+        all_alts_known: true,
+        expected_fee: 5_000,
+        reported_fee: 0,
+        failed_err: .Some("\"BlockhashNotFound\""),
+        changes: [ch(JA, Stand.sol(10_000), Stand.sol(10_000))],
+        retracted: false,
+    }
+    assert check_processed_eligibility(zero_ok, exact) == ProcessedVerdict.Eligible
+
+    // BRES head parsing + EngineWaitingQueue retraction via wrong_from.
+    let head_buf = std.bytes.Bytes.new()
+    head_buf.push_u64_le(90)
+    head_buf.push_u64_le(101)
+    head_buf.push_u32_le(BRES_MAGIC)
+    head_buf.push_byte(2u8)
+    head_buf.push_u64_le(105)
+    let h = parse_engine_frame_head(head_buf.view_of())?
+    assert h.checked_up_to == 90 && h.wrong_from == 101 && h.version == 2 && h.slot == 105
+
+    let wq = EngineWaitingQueue.new(30)
+    wq.put(EngineFrameHead { checked_up_to: 0, wrong_from: 0, version: 2, slot: 1 }, Vec.filled(10, 7u8))
+    wq.put(EngineFrameHead { checked_up_to: 0, wrong_from: 0, version: 2, slot: 2 }, Vec.filled(10, 7u8))
+    wq.put(EngineFrameHead { checked_up_to: 0, wrong_from: 0, version: 2, slot: 3 }, Vec.filled(10, 7u8))
+    assert wq.slots() == [1u64, 2u64, 3u64]
+    wq.put(EngineFrameHead { checked_up_to: 0, wrong_from: 0, version: 2, slot: 4 }, Vec.filled(10, 7u8))
+    assert wq.slots() == [2u64, 3u64, 4u64] // bounded at 30 bytes!
+    wq.put(EngineFrameHead { checked_up_to: 0, wrong_from: 3, version: 2, slot: 5 }, Vec.filled(10, 7u8))
+    assert wq.slots() == [2u64] && wq.is_retracted(3) && wq.is_retracted(4) && wq.is_retracted(5)
+}
+
+test "judge: rent-left sweep (current 2575 & legacy 6960) vs non-rent balance, and strict lamport fee conservation" {
+    // Both current rent (128 * 2575) and legacy rent (128 * 6960) behave like emptied accounts!
+    for left in [0u64, 128u64 * 2_575, (128u64 + 40) * 2_575, 128u64 * 6_960] {
+        let ok = run_judge(
+            [(JA, Stand.sol(9)), (JB, Stand.sol(left + 5)), (JC, Stand.sol(1))],
+            [
+                tx_told([ch(JA, Stand.sol(9), Stand.sol(8)), ch(JB, Stand.sol(left + 5), Stand.sol(left + 6))]),
+                tx_told([ch(JB, Stand.sol(left + 6), Stand.sol(left)), ch(JC, Stand.sol(1), Stand.sol(7))]),
+            ],
+            [(JA, Stand.sol(8)), (JB, Stand.sol(left)), (JC, Stand.sol(7))],
+        ).counts
+        assert ok == [true, true]
+
+        let bad = run_judge(
+            [(JA, Stand.sol(9)), (JB, Stand.sol(left + 5)), (JC, Stand.sol(1))],
+            [
+                tx_told([ch(JA, Stand.sol(9), Stand.sol(8)), ch(JB, Stand.sol(left + 5), Stand.sol(left + 6))]),
+                tx_told([ch(JB, Stand.sol(left + 6), Stand.sol(left)), ch(JC, Stand.sol(1), Stand.sol(7))]),
+            ],
+            [(JA, Stand.sol(8)), (JB, Stand.sol(left)), (JC, Stand.sol(8))],
+        ).counts
+        assert bad == [false, false]
+    }
+
+    // Non-rent residual (128 * 2575 + 1) does NOT propagate failure backward to tx0!
+    let non_rent: u64 = 128 * 2_575 + 1
+    let partial = run_judge(
+        [(JA, Stand.sol(9)), (JB, Stand.sol(non_rent + 5)), (JC, Stand.sol(1))],
+        [
+            tx_told([ch(JA, Stand.sol(9), Stand.sol(8)), ch(JB, Stand.sol(non_rent + 5), Stand.sol(non_rent + 6))]),
+            tx_told([ch(JB, Stand.sol(non_rent + 6), Stand.sol(non_rent)), ch(JC, Stand.sol(1), Stand.sol(7))]),
+        ],
+        [(JA, Stand.sol(8)), (JB, Stand.sol(non_rent)), (JC, Stand.sol(8))],
+    ).counts
+    assert partial == [true, false]
+
+    // Strict conservation: 1-lamport discrepancy (`sum(before) != sum(after) + fee`) rejects tx even if chain matches!
+    let unbalanced = judge_engine_effects(EngineWindow {
+        start_slot: 100,
+        end_slot: 101,
+        rent: J_RENT,
+        begin_stands: [(JA, .Some(Stand.sol(90_000)))],
+        end_stands: [(JA, .Some(Stand.sol(84_999)))],
+        txs: [EngineTx.Told {
+            changes: [ch(JA, Stand.sol(90_000), Stand.sol(84_999))],
+            expected_fee: .Some(5_000),
+            reported_fee: 5_000,
+            fits: true,
+            failed_err: .None,
+        }],
+    })
+    assert unbalanced == [false]
+}
+
+priv fn j_stands(stands: [(codec.Key, u64)]) -> Map<codec.Key, Stand> {
+    let out: Map<codec.Key, Stand> = Map.with_capacity(stands.len())
+    for one in stands { out.insert(one.0, Stand.sol(one.1)) }
+    out
+}
+
+priv fn j_met(stands: [(codec.Key, u64)]) -> Judge {
+    let j = Judge.new(J_RENT)
+    for one in stands { j.meet(one.0, .Some(Stand.sol(one.1))) }
+    j
+}
+
+priv fn sols(key: codec.Key, before: u64, after: u64) -> Change {
+    ch(key, Stand.sol(before), Stand.sol(after))
+}
+
+test "judge: a transaction whose ending nobody has settled costs only itself" {
+    let j = j_met([(JA, 10), (JB, 1), (JC, 5)])
+    j.hear([sols(JA, 10, 7), sols(JB, 1, 4)], true)
+    j.hear_unsettled([sols(JA, 7, 5), sols(JB, 4, 6)], 0, true)
+    j.hear([sols(JA, 5, 4), sols(JB, 6, 7), sols(JC, 5, 5)], true)
+    assert j.verdict(j_stands([(JA, 4), (JB, 7), (JC, 5)])).counts == [true, false, true]
+
+    // It did not end like that, and nobody was emptied since: the chain shows it, and what came before it does not count either.
+    let other = j_met([(JA, 10), (JB, 1), (JC, 5)])
+    other.hear([sols(JA, 10, 7), sols(JB, 1, 4)], true)
+    other.hear_unsettled([sols(JA, 7, 5), sols(JB, 4, 6)], 0, true)
+    other.hear([sols(JA, 5, 4), sols(JB, 6, 7)], true)
+    other.hear([sols(JC, 5, 5)], true)
+    assert other.verdict(j_stands([(JA, 6), (JB, 5), (JC, 5)])).counts == [false, false, false, true]
+}
+
+test "judge: behind an unsettled ending nothing counts up to where two mistakes can have made up for each other" {
+    // A is emptied into B, and both can be wrong by the same amount since the second one.
+    let j = j_met([(JA, 100), (JB, 205), (JC, 1)])
+    j.hear([sols(JA, 100, 99), sols(JB, 205, 206)], true)
+    j.hear_unsettled([sols(JA, 99, 90), sols(JB, 206, 215)], 0, true)
+    j.hear([sols(JB, 215, 210), sols(JC, 1, 6)], true)
+    j.hear([sols(JA, 90, 0), sols(JB, 210, 300)], true)
+    j.hear([sols(JB, 300, 290), sols(JC, 6, 16)], true)
+    assert j.verdict(j_stands([(JA, 0), (JB, 290), (JC, 16)])).counts == [true, false, false, false, true]
+
+    // The same, but it has given something to C as well, and C ends as it was told: so it has gone through.
+    let sure = j_met([(JA, 100), (JB, 205), (JC, 1)])
+    sure.hear_unsettled([sols(JA, 100, 90), sols(JB, 205, 210), sols(JC, 1, 6)], 0, true)
+    sure.hear([sols(JB, 210, 205), sols(JC, 6, 11)], true)
+    sure.hear([sols(JA, 90, 0), sols(JB, 205, 295)], true)
+    assert sure.verdict(j_stands([(JA, 0), (JB, 295), (JC, 11)])).counts == [false, true, true]
+
+    // The engine says that it has failed. If it has not, nobody knows what it has written.
+    let failed = j_met([(JA, 100), (JB, 205), (JC, 1)])
+    failed.hear_unsettled([sols(JA, 100, 95), sols(JB, 205, 205)], 5, false)
+    failed.hear([sols(JB, 205, 200), sols(JC, 1, 6)], true)
+    failed.hear([sols(JA, 95, 0), sols(JB, 200, 295)], true)
+    failed.hear([sols(JC, 6, 6)], true)
+    assert failed.verdict(j_stands([(JA, 0), (JB, 295), (JC, 6)])).counts == [false, false, false, true]
+
+    // Whoever has only paid the fee has paid it however it ended.
+    let paid = j_met([(JA, 100), (JB, 205)])
+    paid.hear_unsettled([sols(JA, 100, 95), sols(JB, 205, 205)], 5, true)
+    paid.hear([sols(JA, 95, 0), sols(JB, 205, 300)], true)
+    assert paid.verdict(j_stands([(JA, 0), (JB, 300)])).counts == [false, true]
+}
+
+test "judge: a second unsettled ending can take back the mistake of the first one, so nothing counts between them" {
+    // Both have failed on the chain. In the end everything is as it was told, but B had 205 in between, and not 215.
+    let j = j_met([(JA, 100), (JB, 205), (JC, 1)])
+    j.hear_unsettled([sols(JA, 100, 90), sols(JB, 205, 215)], 0, true)
+    j.hear([sols(JB, 215, 214), sols(JC, 1, 2)], true)
+    j.hear_unsettled([sols(JA, 90, 100), sols(JB, 214, 204)], 0, true)
+    j.hear([sols(JB, 204, 203), sols(JC, 2, 3)], true)
+    assert j.verdict(j_stands([(JA, 100), (JB, 203), (JC, 3)])).counts == [false, false, false, true]
+}
+
+test "judge: a single account in doubt that is emptied is proven by those that got it" {
+    let j = j_met([(JA, 100), (JB, 205), (JC, 1)])
+    j.miss([JA])
+    j.hear([sols(JA, 90, 80), sols(JC, 1, 11)], true)
+    j.hear([sols(JA, 80, 0), sols(JB, 205, 285)], true)
+    assert j.verdict(j_stands([(JA, 0), (JB, 285), (JC, 11)])).counts == [false, true, true]
+
+    // They end otherwise, so it can have had something else as well.
+    let bad = j_met([(JA, 100), (JB, 205), (JC, 1)])
+    bad.miss([JA])
+    bad.hear([sols(JA, 90, 80), sols(JC, 1, 11)], true)
+    bad.hear([sols(JA, 80, 0), sols(JB, 205, 285)], true)
+    assert bad.verdict(j_stands([(JA, 0), (JB, 286), (JC, 11)])).counts == [false, false, false]
+}
+
+test "judge: accounts that are said to have nothing cannot make up for each other, but for one that has something" {
+    let j = j_met([(JA, 0), (JE, 0), (JB, 5), (JC, 1)])
+    j.miss([JA, JE])
+    j.hear([sols(JA, 0, 0), sols(JE, 0, 0), sols(JB, 5, 4), sols(JC, 1, 2)], true)
+    assert j.verdict(j_stands([(JA, 0), (JE, 0), (JB, 4), (JC, 2)])).counts == [false, true]
+
+    // B can have paid something to A in the first one, and got it back in the last one.
+    let back = j_met([(JA, 0), (JB, 5), (JC, 1)])
+    back.miss([JA, JB])
+    back.hear([sols(JB, 5, 4), sols(JC, 1, 2)], true)
+    back.hear([sols(JA, 0, 0), sols(JB, 4, 4)], true)
+    back.hear([sols(JB, 4, 3), sols(JC, 2, 3)], true)
+    assert back.verdict(j_stands([(JA, 0), (JB, 3), (JC, 3)])).counts == [false, false, false, true]
+}
+
+test "judge: behind a tear an account counts again" {
+    let j = j_met([(JA, 10), (JB, 1)])
+    j.hear([sols(JA, 10, 9), sols(JB, 1, 2)], true)
+    j.hear([sols(JA, 9, 9)], true)
+    j.hear([sols(JB, 4, 5)], true)
+    j.hear([sols(JB, 5, 6), sols(JA, 9, 8)], true)
+    let v = j.verdict(j_stands([(JA, 8), (JB, 6)]))
+    assert v.counts == [false, true, false, true] && v.torn == 1 && v.ended_otherwise == 0
+}
+
+/// The next number of a row that is the same each time.
+priv fn j_next(mut seed: u64) -> u64 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    seed
+}
+
+/// Moves everything that `a` has to `b`, and what `c` has as well if `more`, or a part of what `a` has. It fails if there is too little.
+priv fn j_run(mut has: Vec<u64>, a: u64, b: u64, c: u64, sweeps: bool, more: bool, part: u64) -> bool {
+    if !sweeps {
+        if has[a] < part { return false }
+        has[a] = has[a] - part
+        has[b] = has[b] + part
+        return true
+    }
+    has[b] = has[b] + has[a]
+    has[a] = 0
+    if more {
+        has[b] = has[b] + has[c]
+        has[c] = 0
+    }
+    true
+}
+
+test "judge: in small worlds where endings and words are missing nothing counts that was not so on the chain" {
+    let seed: u64 = 88_172_645_463_325_252
+    let keys: [codec.Key; 6] = [JA, JB, JC, JE, codec.Key { bytes: [0xF6u8; 32] }, codec.Key { bytes: [0x17u8; 32] }]
+    let counted: u64 = 0
+    let settled: u64 = 0
+    for _ in 0u64..12_000u64 {
+        let truth: Vec<u64> = []
+        let ours: Vec<u64> = []
+        let j = Judge.new(J_RENT)
+        for i in 0u64..6u64 {
+            let has: u64 = if j_next(mut seed) % 3 == 0 { 0 } else { 1_000_000 + j_next(mut seed) % 1_000_000_007 }
+            truth.push(has)
+            ours.push(has)
+            j.meet(keys[i], .Some(Stand.sol(has)))
+        }
+        let told: Vec<Vec<Change>> = []
+        let real: Vec<Vec<Change>> = []
+        // In every second world everybody moves the same sum, so that one mistake can take back another one by chance.
+        let is_even = j_next(mut seed) % 2 == 0
+        let many: u64 = if is_even { 3 } else { 6 }
+        for _ in 0u64..14u64 {
+            // Now and then the engine hears how all accounts are.
+            if j_next(mut seed) % 12 == 0 { for i in 0u64..6u64 { ours[i] = truth[i] } }
+            let a = j_next(mut seed) % many
+            let b = (a + 1 + j_next(mut seed) % (many - 1)) % many
+            let c = (a + 1 + j_next(mut seed) % (many - 1)) % many
+            while c == a || c == b { c = (c + 1) % many }
+            let sweeps = j_next(mut seed) % 3 == 0
+            let more = j_next(mut seed) % 2 == 0
+            let part = if is_even { 100_000_000 } else { 1 + j_next(mut seed) % 400_000_000 }
+            let dice = j_next(mut seed) % 10
+            let is_settled = dice > 2
+            let named: Vec<u64> = [a, b, c]
+            let was: Vec<Change> = []
+            let so: Vec<Change> = []
+            for i in named { was.push(sols(keys[i], ours[i], 0)); so.push(sols(keys[i], truth[i], 0)) }
+            let went = if !is_settled && j_next(mut seed) % 4 == 0 { false } else { j_run(mut truth, a, b, c, sweeps, more, part) }
+            let ran = if !is_settled && j_next(mut seed) % 4 == 0 { false } else { j_run(mut ours, a, b, c, sweeps, more, part) }
+            for i in 0u64..3u64 {
+                was[i].after = Stand.sol(ours[named[i]])
+                so[i].after = Stand.sol(truth[named[i]])
+            }
+            if !is_settled {
+                if dice == 0 { j.miss([keys[a], keys[b], keys[c]]) } else { j.hear_unsettled(was.view_of(), 0, ran) }
+                was.clear()
+            } else if !went {
+                if ran { j.pay(keys[a], 0); was.clear() } else {
+                    settled += 1
+                    for i in 1u64..3u64 { was[i].writable = false }
+                    was[0].only_pays = true
+                    j.hear(was.view_of(), true)
+                }
+            } else {
+                settled += 1
+                j.hear(was.view_of(), ran)
+            }
+            told.push(move was)
+            real.push(move so)
+        }
+        let ends: Map<codec.Key, Stand> = Map.new()
+        for i in 0u64..6u64 { ends.insert(keys[i], Stand.sol(truth[i])) }
+        let v = j.verdict(ends)
+        assert v.counts.len() == 14
+        for n in 0u64..14u64 {
+            if !v.counts[n] || told[n].is_empty() { continue }
+            counted += 1
+            for i in 0u64..3u64 {
+                assert told[n][i].before == real[n][i].before && told[n][i].after == real[n][i].after
+            }
+        }
+    }
+    assert settled > 80_000
+    assert counted * 10 > settled
+}

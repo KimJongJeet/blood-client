@@ -1,0 +1,710 @@
+/// Light Protocol state compression trees (V1 ConcurrentMerkleTree & V2 BatchedMerkleTree),
+/// Poseidon inclusion proofs, `getCompressedAccount`, `getCompressedAccountProof`, `blood_verifyGroth16`, and `/v1/zk/status`.
+namespace compressed
+
+/// Maximum newest compressed accounts retained in `ZkState` for `/v1/zk/status`.
+priv const ZK_MAX_REMEMBERED_NEWEST: u64 = 50
+
+/// Maximum active newest compressed accounts listed in `/v1/zk/status`.
+priv const ZK_STATUS_NAMED_NEWEST: u64 = 8
+
+pub enum CompressedError {
+    NotYet { what: str }
+    NotReadYet
+    NotFound
+    InvalidParams { msg: str }
+    InvalidTreeAccount { msg: str }
+}
+
+/// Human-readable RPC error message for `CompressedError`, matching `state/src/rpc/compressed.rs`.
+pub fn CompressedError.message(e: CompressedError) -> str {
+    match e {
+        .NotYet { what } => "Not implemented yet: $what",
+        .NotReadYet => NOT_READ,
+        .NotFound => "Our node does not know this compressed account.",
+        .InvalidParams { msg } => msg.clone(),
+        .InvalidTreeAccount { msg } => msg.clone(),
+    }
+}
+
+pub struct CompressedAccount {
+    pub hash: [u8; 32]
+    pub address: Option<[u8; 32]>
+    pub owner: codec.Key
+    pub lamports: u64
+    pub tree: codec.Key
+    pub leaf_index: u32
+    pub seq: u64
+    pub slot_created: u64
+    pub data_hash: Option<[u8; 32]>
+    pub discriminator: Option<[u8; 8]>
+    pub data: Vec<u8>
+}
+
+pub fn CompressedAccount.duplicate(a: CompressedAccount) -> CompressedAccount {
+    let data_copy = Vec.with_capacity<u8>(a.data.len())
+    for i in 0..a.data.len() { data_copy.push(a.data[i]) }
+    CompressedAccount {
+        hash: a.hash,
+        address: a.address,
+        owner: a.owner,
+        lamports: a.lamports,
+        tree: a.tree,
+        leaf_index: a.leaf_index,
+        seq: a.seq,
+        slot_created: a.slot_created,
+        data_hash: a.data_hash,
+        discriminator: a.discriminator,
+        data: move data_copy,
+    }
+}
+
+pub struct CompressedProof {
+    pub hash: [u8; 32]
+    pub root: [u8; 32]
+    pub leaf_index: u32
+    pub tree: codec.Key
+    pub root_seq: u64
+    pub proof: Vec<[u8; 32]>
+}
+
+/// Detailed lookup classification distinguishing active, spent/nullified, and unknown accounts.
+pub enum AccountLookup {
+    Here {
+        account: CompressedAccount
+        queue: Option<codec.Key>
+        signature: Option<codec.Signature>
+        has_seq: bool
+    }
+    Spent {
+        slot: Option<u64>
+        signature: Option<codec.Signature>
+    }
+    Unknown
+}
+
+priv struct StoredCompressedEntry {
+    account: CompressedAccount
+    queue: Option<codec.Key>
+    signature: Option<codec.Signature>
+    has_seq: bool
+    spent: bool
+}
+
+priv struct SpentRecord {
+    slot: Option<u64>
+    signature: Option<codec.Signature>
+}
+
+@derive(Copy)
+priv struct AddressTip {
+    slot: u64
+    tx_place: u32
+    hash: [u8; 32]
+}
+
+@derive(Copy)
+priv struct NewestEntry {
+    slot: u64
+    hash: [u8; 32]
+}
+
+pub struct ZkState {
+    pub indexed_slots: u64
+    pub ready: bool
+    priv from_slot: u64
+    priv up_to_slot: u64
+    priv tx_read: u64
+    priv tx_unread: u64
+    priv made_count: u64
+    priv spent_count: u64
+    priv newest: Vec<NewestEntry>
+    priv entries: Vec<StoredCompressedEntry>
+    priv by_hash: std.Map<codec.Key, u64>
+    priv by_address: std.Map<codec.Key, AddressTip>
+    priv spent_hashes: std.Map<codec.Key, SpentRecord>
+    priv trees: Vec<MerkleTree>
+    priv tree_index: std.Map<codec.Key, u64>
+    priv tree_snapshots: std.Map<codec.Key, TreeRootSnapshot>
+    priv seen_since_slot: Option<u64>
+    priv seen_blocks: u64
+    priv seen_txs: u64
+    priv seen_newest_slot: Option<u64>
+    priv seen_newest_sig: Option<codec.Signature>
+    priv groth16_checks: u64
+    priv groth16_valid: u64
+    priv pair_hasher: fn([u8; 32], [u8; 32]) -> Option<[u8; 32]>
+    priv multi_hasher: fn(Vec<[u8; 32]>) -> Option<[u8; 32]>
+}
+
+/// Creates a new `ZkState` wired to production `hash.poseidon_hash`.
+pub fn ZkState.new() -> ZkState {
+    ZkState.new_with_hashers(poseidon_combine, poseidon_hash_many)
+}
+
+/// Creates a `ZkState` with configurable 2-to-1 and multi-input hashers (for unit testing
+/// structural invariants independently of Wave-1 Poseidon availability).
+pub fn ZkState.new_with_hashers(
+    pair_hasher: fn([u8; 32], [u8; 32]) -> Option<[u8; 32]>,
+    multi_hasher: fn(Vec<[u8; 32]>) -> Option<[u8; 32]>,
+) -> ZkState {
+    ZkState {
+        indexed_slots: 0,
+        ready: false,
+        from_slot: 0,
+        up_to_slot: 0,
+        tx_read: 0,
+        tx_unread: 0,
+        made_count: 0,
+        spent_count: 0,
+        newest: [],
+        entries: [],
+        by_hash: std.Map.new<codec.Key, u64>(),
+        by_address: std.Map.new<codec.Key, AddressTip>(),
+        spent_hashes: std.Map.new<codec.Key, SpentRecord>(),
+        trees: [],
+        tree_index: std.Map.new<codec.Key, u64>(),
+        tree_snapshots: std.Map.new<codec.Key, TreeRootSnapshot>(),
+        seen_since_slot: .None,
+        seen_blocks: 0,
+        seen_txs: 0,
+        seen_newest_slot: .None,
+        seen_newest_sig: .None,
+        groth16_checks: 0,
+        groth16_valid: 0,
+        pair_hasher,
+        multi_hasher,
+    }
+}
+
+/// Marks the compressed account indexer as synchronized over `[from_slot, up_to_slot]`.
+pub fn ZkState.mark_synced(mut z: ZkState, from_slot: u64, up_to_slot: u64) {
+    if !z.ready || from_slot < z.from_slot { z.from_slot = from_slot }
+    if up_to_slot > z.up_to_slot { z.up_to_slot = up_to_slot }
+    if up_to_slot > z.indexed_slots { z.indexed_slots = up_to_slot }
+    z.ready = true
+}
+
+/// Returns the current context slot for compressed RPC answers.
+pub fn ZkState.context_slot(z: ZkState) -> u64 {
+    if z.up_to_slot > z.indexed_slots { z.up_to_slot } else { z.indexed_slots }
+}
+
+/// Registers a local sparse `MerkleTree` of `height` (`1..=32`) for `tree`, returning its empty root.
+pub fn ZkState.register_tree(mut z: ZkState, tree: codec.Key, height: u32) -> [u8; 32] fails { CompressedError } {
+    let mt = MerkleTree.new_with_hasher(height, z.pair_hasher)?
+    let root = mt.root()
+    match z.tree_index.lookup(tree) {
+        .Some(idx) => {
+            z.trees[idx] = move mt
+        }
+        .None => {
+            let idx = z.trees.len()
+            z.trees.push(move mt)
+            z.tree_index.insert(tree, idx)
+        }
+    }
+    root
+}
+
+/// Parses and stores an on-chain Light Protocol V1/V2 tree account snapshot (rejects spoofed authority).
+pub fn ZkState.observe_tree_account(
+    mut z: ZkState,
+    tree: codec.Key,
+    slot: u64,
+    account: codec.StoredAccount,
+) -> TreeRootSnapshot fails { CompressedError } {
+    let _hdr = extract_onchain_tree_root(account.owner.bytes, account.data)?
+    let name: str = match canonical_tree_name(tree.bytes) {
+        .Some(n) => n,
+        .None => {
+            let b58 = encode_key_b58(tree)
+            if b58.len() >= 4 { b58[0..4].clone() } else { b58.clone() }
+        }
+    }
+    let snap = build_tree_snapshot_from_account(name, tree, "unknown", slot, account)
+    let ret = snap.duplicate()
+    z.tree_snapshots.insert(tree, move snap)
+    if slot > z.indexed_slots { z.indexed_slots = slot }
+    ret
+}
+
+/// Counts Light-Protocol-touching transactions in a block for `/v1/zk/status` (`seen`).
+pub fn ZkState.observe_block(mut z: ZkState, slot: u64, parsed_txs: [codec.ParsedTx]) {
+    if z.seen_since_slot is .None {
+        z.seen_since_slot = .Some(slot)
+    }
+    z.seen_blocks += 1
+    let last_sig: Option<codec.Signature> = .None
+    for i in 0..parsed_txs.len() {
+        let touches_light = false
+        for k in 0..parsed_txs[i].account_keys.len() {
+            if is_light_program(parsed_txs[i].account_keys[k].bytes) {
+                touches_light = true
+                break
+            }
+        }
+        if touches_light {
+            z.seen_txs += 1
+            if parsed_txs[i].signatures.len() > 0 {
+                last_sig = .Some(parsed_txs[i].signatures[0])
+            }
+        }
+    }
+    if last_sig is .Some(sig) {
+        z.seen_newest_slot = .Some(slot)
+        z.seen_newest_sig = .Some(sig)
+    }
+    if slot > z.indexed_slots { z.indexed_slots = slot }
+}
+
+/// Records one Groth16 verification outcome for `/v1/zk/status`.
+pub fn ZkState.record_groth16_check(mut z: ZkState, valid: bool) {
+    z.groth16_checks += 1
+    if valid { z.groth16_valid += 1 }
+}
+
+/// Applies parsed `LightEvents` from a transaction at `(slot, tx_place)`:
+/// - Marks every nullified input hash in `events.spent` as spent/closed (and zeroes its leaf if tracked).
+/// - Indexes every newly created account by `hash` and by optional `address` (keeping newest `(slot, tx_place)`).
+/// - Updates any registered local `MerkleTree` for `made.tree`.
+pub fn ZkState.apply_events(
+    mut z: ZkState,
+    slot: u64,
+    tx_place: u32,
+    signature: Option<codec.Signature>,
+    events: LightEvents,
+) fails { CompressedError } {
+    // 1. Nullify spent input hashes first.
+    for i in 0..events.spent.len() {
+        let spent_hash = events.spent[i]
+        let sk = codec.Key { bytes: spent_hash }
+        z.spent_hashes.insert(sk, SpentRecord { slot: .Some(slot), signature })
+        if z.by_hash.lookup(sk) is .Some(idx) {
+            if !z.entries[idx].spent {
+                z.entries[idx].spent = true
+                let tree_key = z.entries[idx].account.tree
+                let leaf_idx = z.entries[idx].account.leaf_index
+                if z.tree_index.lookup(tree_key) is .Some(t_idx) {
+                    let _ = try { z.trees[t_idx].update_leaf(leaf_idx, EMPTY_LEAF_HASH)? } catch {
+                        CompressedError.NotFound => EMPTY_LEAF_HASH,
+                        e => fail e,
+                    }
+                }
+            }
+        }
+        z.spent_count += 1
+    }
+
+    // 2. Index newly created compressed accounts.
+    for i in 0..events.made.len() {
+        let m_hash = events.made[i].hash
+        let m_leaf = events.made[i].leaf
+        let m_tree = events.made[i].tree
+        let m_queue = events.made[i].queue
+        let m_seq = events.made[i].seq
+        let m_owner = events.made[i].contents.owner
+        let m_lamports = events.made[i].contents.lamports
+        let m_address = events.made[i].contents.address
+
+        let (m_data_hash, m_disc, m_data): (Option<[u8; 32]>, Option<[u8; 8]>, Vec<u8>) =
+            match events.made[i].contents.data {
+                .Some(d) => {
+                    let copy = Vec.with_capacity<u8>(d.bytes.len())
+                    for b in 0..d.bytes.len() { copy.push(d.bytes[b]) }
+                    (.Some(d.hash), .Some(d.discriminator), move copy)
+                }
+                .None => (.None, .None, []),
+            }
+
+        let acct = CompressedAccount {
+            hash: m_hash,
+            address: m_address,
+            owner: m_owner,
+            lamports: m_lamports,
+            tree: m_tree,
+            leaf_index: m_leaf,
+            seq: m_seq ?? 0,
+            slot_created: slot,
+            data_hash: m_data_hash,
+            discriminator: m_disc,
+            data: move m_data,
+        }
+
+        let hk = codec.Key { bytes: m_hash }
+        let already_spent = z.spent_hashes.contains(hk)
+        let entry_idx = z.entries.len()
+        z.entries.push(StoredCompressedEntry {
+            account: move acct,
+            queue: m_queue,
+            signature,
+            has_seq: m_seq is .Some(_),
+            spent: already_spent,
+        })
+        z.by_hash.insert(hk, entry_idx)
+
+        if m_address is .Some(addr) {
+            let ak = codec.Key { bytes: addr }
+            let should_update = match z.by_address.lookup(ak) {
+                .None => true,
+                .Some(prev) => slot > prev.slot || (slot == prev.slot && tx_place >= prev.tx_place),
+            }
+            if should_update {
+                z.by_address.insert(ak, AddressTip { slot, tx_place, hash: m_hash })
+            }
+        }
+
+        // Update local MerkleTree if registered for `m_tree`.
+        if z.tree_index.lookup(m_tree) is .Some(t_idx) {
+            let leaf_to_write = if already_spent { EMPTY_LEAF_HASH } else { m_hash }
+            let _ = z.trees[t_idx].set_leaf(m_leaf, leaf_to_write)?
+        }
+
+        z.made_count += 1
+        insert_newest_entry(mut z.newest, slot, m_hash)
+    }
+
+    z.tx_read += 1
+    if !z.ready || slot < z.from_slot { z.from_slot = slot }
+    if slot > z.up_to_slot { z.up_to_slot = slot }
+    if slot > z.indexed_slots { z.indexed_slots = slot }
+    z.ready = true
+}
+
+priv fn insert_newest_entry(mut newest: Vec<NewestEntry>, slot: u64, hash: [u8; 32]) {
+    let pos: u64 = 0
+    while pos < newest.len() && newest[pos].slot >= slot {
+        pos += 1
+    }
+    newest.push(NewestEntry { slot, hash })
+    let i = newest.len() - 1
+    while i > pos {
+        let prev = newest[i - 1]
+        newest[i] = prev
+        i -= 1
+    }
+    newest[pos] = NewestEntry { slot, hash }
+    if newest.len() > ZK_MAX_REMEMBERED_NEWEST {
+        newest.truncate(ZK_MAX_REMEMBERED_NEWEST)
+    }
+}
+
+/// Parses Light Protocol events from `calls` and updates `z`.
+/// Returns `true` if parsed and indexed, or `false` if unread (incrementing `tx_unread`).
+pub fn ZkState.ingest_calls(
+    mut z: ZkState,
+    slot: u64,
+    tx_place: u32,
+    signature: Option<codec.Signature>,
+    calls: [LightCall],
+) -> bool fails { CompressedError } {
+    let .Some(events) = parse_light_events_with(calls, z.multi_hasher) else {
+        z.tx_unread += 1
+        if !z.ready || slot < z.from_slot { z.from_slot = slot }
+        if slot > z.up_to_slot { z.up_to_slot = slot }
+        if slot > z.indexed_slots { z.indexed_slots = slot }
+        z.ready = true
+        return false
+    }
+    z.apply_events(slot, tx_place, signature, events)?
+    true
+}
+
+/// Directly inserts a pre-verified compressed account into `z` (also updating its registered `MerkleTree`).
+pub fn ZkState.insert_account(
+    mut z: ZkState,
+    account: CompressedAccount,
+    signature: Option<codec.Signature>,
+) fails { CompressedError } {
+    let slot = account.slot_created
+    let hash = account.hash
+    let leaf = account.leaf_index
+    let tree = account.tree
+    let address = account.address
+    let hk = codec.Key { bytes: hash }
+    let already_spent = z.spent_hashes.contains(hk)
+
+    // Update registered MerkleTree FIRST (atomic on failure) before mutating ZkState maps.
+    if z.tree_index.lookup(tree) is .Some(t_idx) {
+        let leaf_to_write = if already_spent { EMPTY_LEAF_HASH } else { hash }
+        let _ = z.trees[t_idx].set_leaf(leaf, leaf_to_write)?
+    }
+
+    let entry_idx = z.entries.len()
+    z.entries.push(StoredCompressedEntry {
+        account: account.duplicate(),
+        queue: .None,
+        signature,
+        has_seq: true,
+        spent: already_spent,
+    })
+    z.by_hash.insert(hk, entry_idx)
+
+    if address is .Some(addr) {
+        let ak = codec.Key { bytes: addr }
+        let should_update = match z.by_address.lookup(ak) {
+            .None => true,
+            .Some(prev) => slot >= prev.slot,
+        }
+        if should_update {
+            z.by_address.insert(ak, AddressTip { slot, tx_place: 0, hash })
+        }
+    }
+
+    z.made_count += 1
+    insert_newest_entry(mut z.newest, slot, hash)
+    if !z.ready || slot < z.from_slot { z.from_slot = slot }
+    if slot > z.up_to_slot { z.up_to_slot = slot }
+    if slot > z.indexed_slots { z.indexed_slots = slot }
+    z.ready = true
+}
+
+/// Marks a compressed account hash as spent/nullified and zeroes its leaf in any tracked tree.
+pub fn ZkState.nullify_hash(
+    mut z: ZkState,
+    account_hash: [u8; 32],
+    slot: u64,
+    signature: Option<codec.Signature>,
+) fails { CompressedError } {
+    let hk = codec.Key { bytes: account_hash }
+    z.spent_hashes.insert(hk, SpentRecord { slot: .Some(slot), signature })
+    if z.by_hash.lookup(hk) is .Some(idx) {
+        if !z.entries[idx].spent {
+            z.entries[idx].spent = true
+            let tree_key = z.entries[idx].account.tree
+            let leaf_idx = z.entries[idx].account.leaf_index
+            if z.tree_index.lookup(tree_key) is .Some(t_idx) {
+                let _ = try { z.trees[t_idx].update_leaf(leaf_idx, EMPTY_LEAF_HASH)? } catch {
+                    CompressedError.NotFound => EMPTY_LEAF_HASH,
+                    e => fail e,
+                }
+            }
+        }
+    }
+    z.spent_count += 1
+    if slot > z.up_to_slot { z.up_to_slot = slot }
+    if slot > z.indexed_slots { z.indexed_slots = slot }
+}
+
+/// Resolves the newest account hash for a compressed `address`, if known.
+pub fn ZkState.resolve_address_hash(z: ZkState, address: [u8; 32]) -> Option<[u8; 32]> {
+    let tip = z.by_address.lookup(codec.Key { bytes: address })?
+    .Some(tip.hash)
+}
+
+/// Full lookup classifying an account as active (`Here`), nullified (`Spent`), or `Unknown`.
+pub fn ZkState.lookup_account_detail(
+    z: ZkState,
+    hash_opt: Option<[u8; 32]>,
+    addr_opt: Option<[u8; 32]>,
+) -> AccountLookup {
+    let hash: [u8; 32] = match hash_opt {
+        .Some(h) => h,
+        .None => match addr_opt {
+            .Some(addr) => match z.resolve_address_hash(addr) {
+                .Some(h) => h,
+                .None => return .Unknown,
+            }
+            .None => return .Unknown,
+        }
+    }
+    let hk = codec.Key { bytes: hash }
+    if z.spent_hashes.lookup(hk) is .Some(rec) {
+        return .Spent { slot: rec.slot, signature: rec.signature }
+    }
+    let .Some(idx) = z.by_hash.lookup(hk) else { return .Unknown }
+    if z.entries[idx].spent {
+        return .Spent { slot: .None, signature: .None }
+    }
+    if hash_opt is .Some(_) && addr_opt is .Some(want_addr) {
+        match z.entries[idx].account.address {
+            .Some(actual_addr) => {
+                if !std.bytes.eq(actual_addr, want_addr) {
+                    return .Unknown
+                }
+            }
+            .None => return .Unknown,
+        }
+    }
+    .Here {
+        account: z.entries[idx].account.duplicate(),
+        queue: z.entries[idx].queue,
+        signature: z.entries[idx].signature,
+        has_seq: z.entries[idx].has_seq,
+    }
+}
+
+/// Looks up an active compressed account by `hash` or `address`.
+/// Fails `CompressedError.NotReadYet` if `!z.ready`; returns `.None` if spent or unknown.
+pub fn ZkState.get_compressed_account(
+    z: ZkState,
+    hash_opt: Option<[u8; 32]>,
+    addr_opt: Option<[u8; 32]>,
+) -> Option<CompressedAccount> fails { CompressedError } {
+    if !z.ready {
+        fail CompressedError.NotReadYet
+    }
+    if hash_opt is .None && addr_opt is .None {
+        fail CompressedError.InvalidParams { msg: "Expected at least one of hash or address" }
+    }
+    match z.lookup_account_detail(hash_opt, addr_opt) {
+        .Here { account, .. } => .Some(move account),
+        .Spent { .. } => .None,
+        .Unknown => .None,
+    }
+}
+
+/// Builds and verifies a Merkle inclusion proof for an active compressed account hash.
+/// Fails `CompressedError.NotReadYet` if `!z.ready`, or `CompressedError.NotFound` if unknown/spent/untracked.
+pub fn ZkState.get_compressed_account_proof(
+    z: ZkState,
+    account_hash: [u8; 32],
+) -> CompressedProof fails { CompressedError } {
+    if !z.ready {
+        fail CompressedError.NotReadYet
+    }
+    let hk = codec.Key { bytes: account_hash }
+    if z.spent_hashes.contains(hk) {
+        fail CompressedError.NotFound
+    }
+    let .Some(idx) = z.by_hash.lookup(hk) else {
+        fail CompressedError.NotFound
+    }
+    if z.entries[idx].spent {
+        fail CompressedError.NotFound
+    }
+    let tree_key = z.entries[idx].account.tree
+    let leaf_index = z.entries[idx].account.leaf_index
+    let .Some(t_idx) = z.tree_index.lookup(tree_key) else {
+        fail CompressedError.NotFound
+    }
+    let siblings = z.trees[t_idx].proof_for(leaf_index)?
+    let root = z.trees[t_idx].root()
+    if !z.trees[t_idx].verify_proof(account_hash, leaf_index, siblings) {
+        fail CompressedError.InvalidTreeAccount { msg: "proof_does_not_lead_to_root" }
+    }
+    CompressedProof {
+        hash: account_hash,
+        root,
+        leaf_index,
+        tree: tree_key,
+        root_seq: z.trees[t_idx].seq,
+        proof: move siblings,
+    }
+}
+
+/// Dispatches `getCompressedAccount`, `getCompressedAccountProof`, and `blood_verifyGroth16`.
+pub fn dispatch_compressed_method(
+    method: str,
+    params: codec.JsonValue,
+    z: ZkState,
+) -> codec.JsonValue fails { CompressedError } {
+    let (res, _) = dispatch_compressed_core(method, params, z)?
+    res
+}
+
+/// Mutable variant of `dispatch_compressed_method` that also records `blood_verifyGroth16` counters on `z`.
+pub fn dispatch_compressed_method_mut(
+    method: str,
+    params: codec.JsonValue,
+    mut z: ZkState,
+) -> codec.JsonValue fails { CompressedError } {
+    let (res, groth16_valid_opt) = dispatch_compressed_core(method, params, z)?
+    if groth16_valid_opt is .Some(valid) {
+        z.record_groth16_check(valid)
+    }
+    res
+}
+
+/// Renders the exact JSON payload for `GET /v1/zk/status` (and `/state/v1/zk/status`),
+/// matching `ZkWatcher::status_json` in `state/src/zk.rs`.
+pub fn zk_status_json(z: ZkState) -> codec.JsonValue {
+    let canonical = canonical_trees()
+    let trees_json: Vec<codec.JsonValue> = []
+    let seen_canonical = std.Map.new<codec.Key, bool>()
+
+    for i in 0..canonical.len() {
+        let (cname, cbytes, ckind) = canonical[i]
+        let ck = codec.Key { bytes: cbytes }
+        seen_canonical.insert(ck, true)
+        match z.tree_snapshots.get_view(ck) {
+            .Some(snap) => trees_json.push(tree_snapshot_to_json(snap.duplicate())),
+            .None => {
+                let empty_snap = build_tree_snapshot_missing(cname, ck, ckind)
+                trees_json.push(tree_snapshot_to_json(empty_snap))
+            }
+        }
+    }
+
+    z.tree_snapshots.for_each { k, snap =>
+        if !seen_canonical.contains(k) {
+            trees_json.push(tree_snapshot_to_json(snap.duplicate()))
+        }
+    }
+
+    let compressed_accounts_json: codec.JsonValue = if !z.ready {
+        .Object([
+            ("readable", .Bool(false)),
+            ("why", .Str(NOT_READ)),
+        ])
+    } else {
+        let newest_json: Vec<codec.JsonValue> = []
+        for i in 0..z.newest.len() {
+            if newest_json.len() >= ZK_STATUS_NAMED_NEWEST { break }
+            let h = z.newest[i].hash
+            match z.lookup_account_detail(.Some(h), .None) {
+                .Here { account, signature, .. } => {
+                    newest_json.push(.Object([
+                        ("hash", .Str(encode_bytes32_b58(h))),
+                        ("address", match account.address { .Some(a) => .Str(encode_bytes32_b58(a)), .None => .Null }),
+                        ("owner", .Str(encode_key_b58(account.owner))),
+                        ("tree", .Str(encode_key_b58(account.tree))),
+                        ("leafIndex", .Uint(account.leaf_index.to_u64())),
+                        ("slot", .Uint(account.slot_created)),
+                        ("signature", match signature { .Some(s) => .Str(encode_sig_b58(s)), .None => .Null }),
+                    ]))
+                }
+                _ => {}
+            }
+        }
+        .Object([
+            ("readable", .Bool(true)),
+            ("sinceSlot", .Uint(z.from_slot)),
+            ("upToSlot", .Uint(z.up_to_slot)),
+            ("transactionsRead", .Uint(z.tx_read)),
+            ("transactionsNotRead", .Uint(z.tx_unread)),
+            ("made", .Uint(z.made_count)),
+            ("spent", .Uint(z.spent_count)),
+            ("newest", .Array(move newest_json)),
+        ])
+    }
+
+    let seen_json: codec.JsonValue = match z.seen_since_slot {
+        .Some(since) => .Object([
+            ("sinceSlot", .Uint(since)),
+            ("blocks", .Uint(z.seen_blocks)),
+            ("transactions", .Uint(z.seen_txs)),
+            ("newestSlot", match z.seen_newest_slot { .Some(s) => .Uint(s), .None => .Null }),
+            ("newestSignature", match z.seen_newest_sig { .Some(sig) => .Str(encode_sig_b58(sig)), .None => .Null }),
+        ]),
+        .None => .Null,
+    }
+
+    .Object([
+        ("ok", .Bool(true)),
+        ("slot", .Uint(z.context_slot())),
+        ("watchedPrograms", .Object([
+            ("lightSystem", .Str(encode_bytes32_b58(LIGHT_SYSTEM_PROGRAM_ID))),
+            ("accountCompression", .Str(encode_bytes32_b58(ACCOUNT_COMPRESSION_PROGRAM_ID))),
+            ("compressedToken", .Str(encode_bytes32_b58(LIGHT_COMPRESSED_TOKEN_PROGRAM_ID))),
+        ])),
+        ("trees", .Array(move trees_json)),
+        ("compressedAccounts", move compressed_accounts_json),
+        ("seen", move seen_json),
+        ("groth16", .Object([
+            ("curve", .Str("BN254")),
+            ("checks", .Uint(z.groth16_checks)),
+            ("valid", .Uint(z.groth16_valid)),
+        ])),
+    ])
+}

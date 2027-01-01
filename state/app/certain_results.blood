@@ -1,0 +1,233 @@
+/// Tells what has become of the transactions of the judged blocks (`logsSubscribe` at confirmed and finalized, and the
+/// gRPC streams that ask how a transaction ended): as soon as the judge knows, in the order of the chain, each block
+/// once. Nothing is told that the peers have not agreed on.
+namespace state_app
+
+/// So many told blocks may wait for the main loop. The next one waits until the clients have taken them, but no longer
+/// than `CERTAIN_LONGEST_PAUSE_NS`, so that one slow client does not hold up the others.
+const CERTAIN_BLOCKS_AHEAD: u64 = 4u64
+const CERTAIN_LONGEST_PAUSE_NS: u64 = 150_000_000u64
+const CERTAIN_LOOK_AGAIN_MS: i64 = 2i64
+/// A main loop that has no room for so long is in trouble. Then the block is given up, and counted as lost.
+const CERTAIN_LONGEST_WAIT_NS: u64 = 60_000_000_000u64
+/// Blocks further back than this are no news to anybody.
+const CERTAIN_OLDEST_BLOCKS: u64 = 2_000u64
+
+/// How much of a window has been told.
+@derive(Copy, Eq)
+pub struct CertainTold {
+    pub blocks: u64
+    /// Blocks that could not be read or handed over.
+    pub lost: u64
+}
+
+/// The result of a transaction without what only the engine could have said about it.
+fn stream_event_of_result(
+    slot: u64,
+    rank: u32,
+    signature: codec.Signature,
+    raw_tx: [u8],
+    parsed: codec.ParsedTx,
+    keys: [codec.Key],
+    loaded_writable: [codec.Key],
+    loaded_readonly: [codec.Key],
+    move err: Option<str>,
+) -> streams.LiveTxEvent {
+    let seen: Set<codec.Key> = Set.with_capacity(keys.len())
+    let mentions: Vec<codec.Key> = Vec.with_capacity(keys.len())
+    for k in keys {
+        if seen.insert(k) { mentions.push(k) }
+    }
+    let (base_fee, _) = codec.tx_compute_budget_fee(parsed)
+    let fee = tap.paid_tx_fee(base_fee, eng_clone_opt_str(err))
+    streams.LiveTxEvent {
+        signature,
+        slot,
+        rank,
+        err: move err,
+        result_known: true,
+        logs_known: false,
+        mentions: move mentions,
+        logs: [],
+        is_vote: codec.tx_is_vote(parsed),
+        raw_tx: raw_tx.to_vec(),
+        fee,
+        loaded_writable: loaded_writable.to_vec(),
+        loaded_readonly: loaded_readonly.to_vec(),
+    }
+}
+
+/// Waits until the clients have taken the blocks before this one, then hands it over. `false`: it was not taken.
+fn eng_hand_over_certain(
+    tx: evloop.WakingSink<EngineResultsNotify>,
+    move note: EngineResultsNotify,
+    stats: Option<EngineListenerStats>,
+    stop_flag: Option<evloop.StopFlag>,
+) -> bool needs { std.sys.Clock } {
+    let began_ns = std.sys.Clock.now()
+    if stats is .Some(st) {
+        while st.certain_told.load().saturating_sub(st.certain_taken.load()) >= CERTAIN_BLOCKS_AHEAD {
+            if eng_opt_stopped(stop_flag) { return false }
+            if std.sys.Clock.now().saturating_sub(began_ns) >= CERTAIN_LONGEST_PAUSE_NS { break }
+            std.sys.Clock.sleep(std.time.millis(CERTAIN_LOOK_AGAIN_MS))
+        }
+    }
+    let waiting: Option<EngineResultsNotify> = .Some(move note)
+    loop {
+        let next: Option<EngineResultsNotify> = .None
+        std.mem.swap(mut next, mut waiting)
+        let .Some(item) = move next else { return false }
+        match tx.try_send(move item) {
+            .Ok(_) => {
+                if stats is .Some(st) { let _ = st.certain_told.inc() }
+                return true
+            },
+            .Err(.Full { item: back }) => { waiting = .Some(move back) },
+            .Err(_) => return false,
+        }
+        if eng_opt_stopped(stop_flag) || std.sys.Clock.now().saturating_sub(began_ns) >= CERTAIN_LONGEST_WAIT_NS {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(CERTAIN_LOOK_AGAIN_MS))
+    }
+    false
+}
+
+/// Tells the blocks in `(after, up_to]` that are not told yet. `packed_blocks` and `counts` are the word of the judge:
+/// where it holds, a result comes with everything that the engine said, else with the error alone.
+priv fn eng_tell_certain_window(
+    after: u64,
+    up_to: u64,
+    packed_blocks: [JudgedPackedBlock],
+    counts: [bool],
+    new_view: accounts.AccountSnapshotView,
+    prev_view: accounts.AccountSnapshotView,
+    mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>,
+    notify_tx: Option<evloop.WakingSink<EngineResultsNotify>>,
+    stats: Option<EngineListenerStats>,
+    stop_flag: Option<evloop.StopFlag>,
+    votor_finalized_slot: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+    mut dedup: EngJudgeWindowDedup,
+) -> CertainTold needs { std.sys.Fs, std.sys.Clock } {
+    let told = CertainTold { blocks: 0u64, lost: 0u64 }
+    let .Some(tx) = notify_tx else { return told }
+    let from = std.num.max(after, up_to.saturating_sub(CERTAIN_OLDEST_BLOCKS))
+    let rows: Vec<(u64, codec.Key)> = hist_lock.with_mutex { h =>
+        let out: Vec<(u64, codec.Key)> = []
+        for slot in from + 1u64..up_to + 1u64 {
+            if h.block_meta_at(slot) is .Some((_, blockhash, _)) { out.push((slot, blockhash)) }
+        }
+        move out
+    }
+    let pi: u64 = 0u64
+    for row in rows {
+        let (slot, blockhash) = row
+        if eng_opt_stopped(stop_flag) { break }
+        if dedup.has_emitted_certain(slot) { continue }
+        let is_told = waiting_lock.with_mutex { w => w.has_emitted_certain(slot, blockhash) }
+        if is_told {
+            dedup.mark_emitted_certain(slot)
+            continue
+        }
+        dedup.mark_emitted_certain(slot)
+        // While nobody listens the blocks only count as told.
+        if stats is .Some(st) {
+            if st.results_wanted.load() == 0u64 { continue }
+        }
+        while pi < packed_blocks.len() && packed_blocks[pi].slot < slot { pi += 1u64 }
+        let effects: Map<u32, tap.BresEffect> = if pi < packed_blocks.len() && packed_blocks[pi].slot == slot {
+            eng_counted_effects(packed_blocks[pi], counts)
+        } else {
+            Map.new()
+        }
+        let .Some(blk) = eng_load_block_offlock(slot, blockhash, hist_lock) else {
+            told.lost += 1u64
+            continue
+        }
+        let endings: Vec<history.TxResultState> = hist_lock.with_mutex { h =>
+            let out: Vec<history.TxResultState> = Vec.with_capacity(blk.txs.len())
+            for t in blk.txs { out.push(h.get_tx_result(slot, blockhash, t.rank)) }
+            move out
+        }
+        let txs: Vec<streams.LiveTxEvent> = Vec.with_capacity(blk.txs.len())
+        for ti in 0u64..blk.txs.len() {
+            let stx = blk.txs[ti]
+            let effect = effects.remove(stx.rank)
+            let err: Option<str> = match endings[ti] {
+                .Unknown => {
+                    if effect is .None { continue }
+                    .None
+                },
+                .Ok => .None,
+                .Err { err_json } => .Some(err_json.clone()),
+            }
+            let .Some((parsed, keys, lw, lr)) = eng_resolve_tx_keys_dual_view(
+                stx.raw_tx.view_of(),
+                new_view,
+                prev_view,
+                hist_lock,
+                mut alt_cache,
+            ) else { continue }
+            if effect is .Some(eff) {
+                txs.push(stream_event_of_effect(
+                    slot,
+                    stx.rank,
+                    stx.signature,
+                    stx.raw_tx.view_of(),
+                    codec.tx_is_vote(parsed),
+                    keys.view_of(),
+                    lw.view_of(),
+                    lr.view_of(),
+                    eff,
+                ))
+            } else {
+                txs.push(stream_event_of_result(
+                    slot,
+                    stx.rank,
+                    stx.signature,
+                    stx.raw_tx.view_of(),
+                    parsed,
+                    keys.view_of(),
+                    lw.view_of(),
+                    lr.view_of(),
+                    move err,
+                ))
+            }
+        }
+        if txs.is_empty() { continue }
+        let votor_fin: u64 = match votor_finalized_slot {
+            .Some(vf) => vf.with { a => a.load(std.sync.Ordering.Acquire) },
+            .None => 0u64,
+        }
+        let tip = hist_lock.with_mutex { h => h.tip_slot() }
+        let note = EngineResultsNotify.CertainBlock {
+            slot,
+            is_finalized: slot <= resolve_results_finalized_slot(tip, votor_fin),
+            block: eng_build_live_block_event(blk),
+            txs: move txs,
+        }
+        if eng_hand_over_certain(tx, move note, stats, stop_flag) {
+            told.blocks += 1u64
+        } else if !eng_opt_stopped(stop_flag) {
+            told.lost += 1u64
+        }
+    }
+    told
+}
+
+/// What the engine said about the transactions of a block, as far as the judge found it right, by their places.
+priv fn eng_counted_effects(block: JudgedPackedBlock, counts: [bool]) -> Map<u32, tap.BresEffect> {
+    let out: Map<u32, tap.BresEffect> = Map.new()
+    let .Ok(unpacked) = try pack.zstd_decompress(block.packed_effects.view_of(), ENGINE_MAX_HTTP_BODY_BYTES) else { return out }
+    let .Ok(effects) = try tap.decode_bres_effects_list(unpacked.view_of()) else { return out }
+    let n = std.num.min(effects.len(), block.judge_indices.len())
+    for i in 0u64..n {
+        let at = block.judge_indices[i]
+        if at < counts.len() && counts[at] {
+            out.insert(effects[i].place, tap.clone_bres_effect(effects[i]))
+        }
+    }
+    out
+}

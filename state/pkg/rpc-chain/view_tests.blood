@@ -1,0 +1,846 @@
+/// Tests: `is_long_chain_rpc_method`, `dispatch_chain_method_with_view`,
+/// byte-for-byte JSON/sidecar/error parity with `dispatch_chain_method_with_ctx`,
+/// immutable snapshot-view isolation, and hot-path audit regression coverage.
+namespace rpc_chain
+
+priv fn v_arr_len(v: view codec.JsonValue) -> u64 {
+    match v {
+        .Array(items) => items.len(),
+        _ => 0u64,
+    }
+}
+
+priv fn v_opt_json_str(opt: Option<codec.JsonValue>) -> Option<str> {
+    match opt {
+        .Some(v) => .Some(codec.json_to_str(v)),
+        .None => .None,
+    }
+}
+
+priv fn v_make_feature_acct(slot: u64) -> codec.StoredAccount {
+    let out = std.bytes.Bytes.with_capacity(9)
+    out.push_byte(1u8)
+    out.push_u64_le(slot)
+    codec.StoredAccount {
+        lamports: 1_000_000,
+        owner: codec.FEATURE_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0,
+        data: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+priv fn v_make_nonce_acct(auth: codec.Key, bh: codec.Key) -> codec.StoredAccount {
+    let out = std.bytes.Bytes.with_capacity(80)
+    out.push_u32_le(1u32) // version = Current
+    out.push_u32_le(1u32) // state = Initialized
+    out.push_bytes(auth.bytes)
+    out.push_bytes(bh.bytes)
+    out.push_u64_le(5_000u64)
+    codec.StoredAccount {
+        lamports: 1_447_680,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0,
+        data: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+priv fn v_make_vote_v4_acct(node: codec.Key, comm_bps: u16, last_vote: u64, root: u64) -> codec.StoredAccount {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u32_le(3u32) // V4
+    out.push_bytes(node.bytes)
+    out.push_bytes(node.bytes) // withdrawer
+    out.push_bytes(node.bytes) // inflation collector
+    out.push_bytes(node.bytes) // block rev collector
+    out.push_u16_le(comm_bps)
+    out.push_u16_le(10_000u16)
+    out.push_u64_le(0u64) // pending_rewards
+    out.push_byte(0u8) // no bls pubkey
+    out.push_u64_le(1u64) // 1 vote
+    out.push_byte(1u8) // latency
+    out.push_u64_le(last_vote)
+    out.push_u32_le(1u32) // confirmation count
+    out.push_byte(1u8) // Some(root)
+    out.push_u64_le(root)
+    out.push_u64_le(0u64) // 0 authorized voters
+    out.push_u64_le(1u64) // 1 epoch credit
+    out.push_u64_le(10u64)
+    out.push_u64_le(5_000u64)
+    out.push_u64_le(4_000u64)
+    out.push_u64_le(last_vote) // last_timestamp.slot
+    out.push_u64_le(1_750_000_000u64) // last_timestamp.timestamp
+    codec.StoredAccount {
+        lamports: 5_000_000,
+        owner: codec.VOTE_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0,
+        data: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+priv fn v_seed_accounts(
+    store_dir: str,
+    slot: u64,
+    rows: [(codec.Key, codec.StoredAccount)],
+) -> accounts.AccountStore needs { std.sys.Fs } fails { accounts.AccountsError } {
+    let store = accounts.AccountStore.open(store_dir)?
+    let lt = hash.LtHash.identity()
+    let by_shard: Map<u64, Vec<(codec.Key, codec.StoredAccount)>> = Map.new()
+    for pair in rows {
+        let k = pair.0
+        let a = pair.1
+        if a.lamports > 0u64 {
+            lt.add_account(k.bytes, a.owner.bytes, a.lamports, a.executable, a.data.view_of())
+            let sh = accounts.key_shard(k)
+            let b = by_shard.get_cloned(sh) ?? []
+            b.push((k, codec.StoredAccount {
+                lamports: a.lamports,
+                owner: a.owner,
+                executable: a.executable,
+                rent_epoch: a.rent_epoch,
+                data: a.data.view_of().to_vec(),
+            }))
+            by_shard.insert(sh, move b)
+        }
+    }
+    for sh in by_shard.keys_view() {
+        if by_shard.get_cloned(sh) is .Some(srows) {
+            srows.sort_by({ a, b =>
+                for i in 0u64..32 {
+                    if a.0.bytes[i] < b.0.bytes[i] { return .Less }
+                    if a.0.bytes[i] > b.0.bytes[i] { return .Greater }
+                }
+                .Equal
+            })
+            store.write_base_shard(sh, srows)?
+        }
+    }
+    store.commit_full_base(slot, lt)?
+    move store
+}
+
+/// Builds a base64-encoded legacy Solana message (for `getFeeForMessage`), optionally starting with
+/// `SystemProgram::AdvanceNonceAccount` targeting `nonce_key`.
+priv fn v_build_b64_message(payer: codec.Key, second: codec.Key, bh: codec.Key, advance_nonce: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1u8) // numRequiredSignatures
+    out.push_byte(0u8) // numReadonlySigned
+    out.push_byte(1u8) // numReadonlyUnsigned (System)
+    out.push_byte(3u8) // 3 keys: [payer, second, System]
+    out.push_bytes(payer.bytes)
+    out.push_bytes(second.bytes)
+    out.push_bytes(codec.SYSTEM_PROGRAM_ID.bytes)
+    out.push_bytes(bh.bytes)
+    out.push_byte(1u8) // 1 instruction
+    out.push_byte(2u8) // program_idx = System
+    if advance_nonce {
+        out.push_byte(3u8) // accounts: [nonce=1, recentBh=2, auth=0]
+        out.push_byte(1u8)
+        out.push_byte(2u8)
+        out.push_byte(0u8)
+        out.push_byte(4u8) // data len = 4
+        out.push_u32_le(4u32) // AdvanceNonceAccount tag = 4
+    } else {
+        out.push_byte(2u8) // accounts: [payer=0, dest=1]
+        out.push_byte(0u8)
+        out.push_byte(1u8)
+        out.push_byte(12u8) // data len = 12
+        out.push_u32_le(2u32) // Transfer
+        out.push_u64_le(1_000u64)
+    }
+    codec.base64_encode(out.view_of())
+}
+
+priv fn assert_chain_view_matches_ctx(
+    method: str,
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    acct_view: accounts.AccountSnapshotView,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+    ctx: ChainContext,
+) needs { std.sys.Fs } {
+    let p_ctx = json_clone(params)
+    let p_view = json_clone(params)
+    let res_ctx = try dispatch_chain_method_with_ctx(method, p_ctx, store, mut hist, exact, bank_state, sched, ctx)
+    let res_view = try dispatch_chain_method_with_view(method, p_view, acct_view, mut hist, exact, bank_state, sched, ctx)
+    match (res_ctx, res_view) {
+        (.Ok(a), .Ok(b)) => {
+            assert codec.json_to_str(a.result) == codec.json_to_str(b.result)
+            assert v_opt_json_str(a.blood) == v_opt_json_str(b.blood)
+        },
+        (.Err(ea), .Err(eb)) => {
+            assert ea.code == eb.code
+            assert ea.message == eb.message
+            assert v_opt_json_str(ea.data) == v_opt_json_str(eb.data)
+        },
+        _ => {
+            assert false
+        },
+    }
+}
+
+test "view: is_long_chain_rpc_method classifies every short and long method accurately" {
+    // All 9 long chain methods
+    assert is_long_chain_rpc_method("getSignaturesForAddress")
+    assert is_long_chain_rpc_method("getBlock")
+    assert is_long_chain_rpc_method("getBlocks")
+    assert is_long_chain_rpc_method("getBlocksWithLimit")
+    assert is_long_chain_rpc_method("getLeaderSchedule")
+    assert is_long_chain_rpc_method("getVoteAccounts")
+    assert is_long_chain_rpc_method("getBlockProduction")
+    assert is_long_chain_rpc_method("getRecentPerformanceSamples")
+    assert is_long_chain_rpc_method("blood_getFundingAncestry")
+
+    // All 36 short / unsupported chain methods
+    let short_methods: [str; 36] = [
+        "getHealth",
+        "getVersion",
+        "getGenesisHash",
+        "getIdentity",
+        "getSlot",
+        "getBlockHeight",
+        "getEpochInfo",
+        "getEpochSchedule",
+        "getInflationGovernor",
+        "getInflationRate",
+        "getInflationReward",
+        "getMaxRetransmitSlot",
+        "getMaxShredInsertSlot",
+        "getHighestSnapshotSlot",
+        "minimumLedgerSlot",
+        "getFirstAvailableBlock",
+        "getTransactionCount",
+        "getLatestBlockhash",
+        "isBlockhashValid",
+        "getFeeForMessage",
+        "getRecentPrioritizationFees",
+        "getPriorityFeeEstimate",
+        "blood_getPriorityFees",
+        "getBlockTime",
+        "getBlockCommitment",
+        "getTransaction",
+        "getSignatureStatuses",
+        "getSlotLeader",
+        "getSlotLeaders",
+        "getClusterNodes",
+        "blood_getSchedule",
+        "blood_getLive",
+        "blood_getExplorerOverview",
+        "blood_getEpochValidators",
+        "blood_getTerminalSpoofs",
+        "blood_getProof",
+    ]
+    for m in short_methods {
+        assert !is_long_chain_rpc_method(m)
+    }
+
+    // Account and unknown methods
+    assert !is_long_chain_rpc_method("getBalance")
+    assert !is_long_chain_rpc_method("getProgramAccounts")
+    assert !is_long_chain_rpc_method("")
+    assert !is_long_chain_rpc_method("unknownMethod")
+}
+
+test "view: dispatch_chain_method_with_view byte-for-byte parity across all account-reading and chain methods" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-chain-view-parity-")?
+        defer tmp.close_quiet()
+
+        let ep_slots: u64 = 64u64
+        let ep_start: u64 = 640u64 // epoch 10
+        let base_slot: u64 = ep_start + 5u64
+        let tip_slot: u64 = ep_start + 10u64
+
+        let payer = test_key(0x11u8)
+        let dest = test_key(0x12u8)
+        let alt_live = test_key(0x21u8)
+        let alt_closed = test_key(0x22u8)
+        let alt_target_w = test_key(0x23u8)
+        let alt_target_r = test_key(0x24u8)
+        let nonce_k = test_key(0x31u8)
+        let nonce_bh = test_hash(12_345u64)
+        let vote_ok = test_key(0x41u8)
+        let node_ok = test_key(0x42u8)
+        let vote_del = test_key(0x43u8)
+        let node_del = test_key(0x44u8)
+
+        let full_infl_key = try { codec.key_from_base58("7XRJcS5Ud5vxGB54JbK9N2vBZVwnwdBNeJW1ibRgD9gx")? } catch { _ => test_key(0x99u8) }
+        let simd_350_key = try { codec.key_from_base58("iBRL5RuWhw4yqaAZu96RUULHckHTZAoe2b77qaV38JZ")? } catch { _ => test_key(0x98u8) }
+
+        let store = v_seed_accounts("${tmp.path()}/acct", tip_slot, [
+            (payer, codec.StoredAccount { lamports: 50_000_000, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0, data: [] }),
+            (alt_live, make_alt_account([alt_target_w, alt_target_r])),
+            (nonce_k, v_make_nonce_acct(payer, nonce_bh)),
+            (vote_ok, v_make_vote_v4_acct(node_ok, 500u16, tip_slot - 1u64, tip_slot - 3u64)),
+            (vote_del, v_make_vote_v4_acct(node_del, 1_000u16, base_slot, base_slot - 2u64)),
+            (full_infl_key, v_make_feature_acct(ep_start - 128u64)),
+            (simd_350_key, v_make_feature_acct(ep_start - 32u64)),
+        ])?
+
+        let hist = try { history.HistoryStore.open("${tmp.path()}/hist", 0)? } catch { _ => history.HistoryStore.empty(tmp.path()) }
+        let _ = try hist.save_closed_alt(alt_closed, [alt_target_w, alt_target_r])
+
+        // Populate canonical chain from base_slot..=tip_slot (skipping base_slot + 2)
+        put_empty_block(mut hist, base_slot, base_slot - 1u64, 1_750_000_000i64, 1u32)
+        put_empty_block(mut hist, base_slot + 1u64, base_slot, 1_750_000_001i64, 1u32)
+
+        // Rich block at base_slot + 3 (parent = base_slot + 1 -> base_slot + 2 skipped!)
+        // Contains 6 transactions: legacy, 3 v0 sharing `alt_live` (exercises per-block ALT cache!),
+        // 1 v0 using `alt_closed`, and 1 v1 (`0x81`).
+        let rich_slot = base_slot + 3u64
+        let rich_bh = test_hash(rich_slot)
+        let sig_leg = test_sig(rich_slot, 0u8)
+        let sig_v0_a = test_sig(rich_slot, 1u8)
+        let sig_v0_b = test_sig(rich_slot, 2u8)
+        let sig_v0_c = test_sig(rich_slot, 3u8)
+        let sig_v0_closed = test_sig(rich_slot, 4u8)
+        let sig_v1 = test_sig(rich_slot, 5u8)
+
+        let raw_leg = build_legacy_tx(sig_leg, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1u8, test_hash(base_slot + 1u64), 2u8, [0u8, 1u8], system_transfer_data(10_000u64).view_of())
+        let raw_v0_a = build_v0_tx(sig_v0_a, payer, codec.SYSTEM_PROGRAM_ID, test_hash(base_slot + 1u64), alt_live, [0u8], [1u8], 1u8, [0u8, 2u8], system_transfer_data(20_000u64).view_of())
+        let raw_v0_b = build_v0_tx(sig_v0_b, payer, codec.SYSTEM_PROGRAM_ID, test_hash(base_slot + 1u64), alt_live, [0u8], [1u8], 1u8, [0u8, 2u8], system_transfer_data(30_000u64).view_of())
+        let raw_v0_c = build_v0_tx(sig_v0_c, payer, codec.SYSTEM_PROGRAM_ID, test_hash(base_slot + 1u64), alt_live, [0u8], [1u8], 1u8, [0u8, 2u8], system_transfer_data(40_000u64).view_of())
+        let raw_v0_closed = build_v0_tx(sig_v0_closed, payer, codec.SYSTEM_PROGRAM_ID, test_hash(base_slot + 1u64), alt_closed, [0u8], [1u8], 1u8, [0u8, 2u8], system_transfer_data(50_000u64).view_of())
+        let raw_v1 = build_v1_transfer_tx(sig_v1, payer, dest, test_hash(base_slot + 1u64), 60_000u64, 5_000u64, 200_000u32)
+
+        let rich_blk = history.StoredBlockRecord {
+            slot: rich_slot,
+            parent_slot: base_slot + 1u64,
+            blockhash: rich_bh,
+            parent_blockhash: test_hash(base_slot + 1u64),
+            block_time: .Some(1_750_000_005i64),
+            block_height: 0u64,
+            total_tx_count: 6u32,
+            generation: 0u32,
+            txs: [
+                history.StoredTxRecord { rank: 0u32, signature: sig_leg, raw_tx: move raw_leg, has_memo: false },
+                history.StoredTxRecord { rank: 1u32, signature: sig_v0_a, raw_tx: move raw_v0_a, has_memo: false },
+                history.StoredTxRecord { rank: 2u32, signature: sig_v0_b, raw_tx: move raw_v0_b, has_memo: false },
+                history.StoredTxRecord { rank: 3u32, signature: sig_v0_c, raw_tx: move raw_v0_c, has_memo: false },
+                history.StoredTxRecord { rank: 4u32, signature: sig_v0_closed, raw_tx: move raw_v0_closed, has_memo: false },
+                history.StoredTxRecord { rank: 5u32, signature: sig_v1, raw_tx: move raw_v1, has_memo: false },
+            ],
+        }
+        let addr_refs: Vec<(codec.Key, Vec<u32>)> = [
+            (payer, [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]),
+            (dest, [0u32, 5u32]),
+            (alt_target_w, [1u32, 2u32, 3u32, 4u32]),
+        ]
+        let _ = try hist.put_block(rich_blk, addr_refs)
+
+        // Confirm all 6 txs by 2 peers + record verified TxEffect on rank 1 (`sig_v0_a`)
+        confirm_tx_2_peers(mut hist, rich_slot, sig_leg, .None)
+        confirm_tx_2_peers(mut hist, rich_slot, sig_v0_a, .None)
+        confirm_tx_2_peers(mut hist, rich_slot, sig_v0_b, .None)
+        confirm_tx_2_peers(mut hist, rich_slot, sig_v0_c, .None)
+        confirm_tx_2_peers(mut hist, rich_slot, sig_v0_closed, .None)
+        confirm_tx_2_peers(mut hist, rich_slot, sig_v1, .None)
+        let eff1 = history.TxEffect {
+            fee: 5_000u64,
+            err_json: .None,
+            pre_balances: [50_000_000u64, 1u64, 100_000u64, 100_000u64],
+            post_balances: [49_975_000u64, 1u64, 120_000u64, 100_000u64],
+            pre_token_balances_json: "[]",
+            post_token_balances_json: "[]",
+            log_messages: .Some(["Program 11111111111111111111111111111111 invoke [1]", "Program 11111111111111111111111111111111 success"]),
+            inner_instructions_json: .Some("[]"),
+            compute_units: .Some(150u64),
+            return_data_json: .None,
+            verified: true,
+        }
+        let _ = try hist.put_effects(rich_slot, 1u32, eff1)
+
+        put_empty_block(mut hist, rich_slot + 1u64, rich_slot, 1_750_000_006i64, 1u32)
+        put_empty_block(mut hist, tip_slot, rich_slot + 1u64, 1_750_000_007i64, 1u32)
+        hist.note_bank_anchor(base_slot, 600u64, 50_000u64)?
+
+        let exact = tap.ExactState.new(tip_slot, tip_slot)
+        exact.seed_full_accounts([payer, alt_live, nonce_k, vote_ok, vote_del, full_infl_key, simd_350_key])
+
+        let stakes: Vec<bank.EpochVoteStake> = [
+            bank.EpochVoteStake { vote_pubkey: vote_ok, node_pubkey: node_ok, stake: 100_000_000u64, bls_pubkey: .None },
+            bank.EpochVoteStake { vote_pubkey: vote_del, node_pubkey: node_del, stake: 50_000_000u64, bls_pubkey: .None },
+        ]
+        let stakes2: Vec<bank.EpochVoteStake> = [
+            bank.EpochVoteStake { vote_pubkey: vote_ok, node_pubkey: node_ok, stake: 100_000_000u64, bls_pubkey: .None },
+            bank.EpochVoteStake { vote_pubkey: vote_del, node_pubkey: node_del, stake: 50_000_000u64, bls_pubkey: .None },
+        ]
+        let bank_state = bank.BankManifest.empty()
+        bank_state.slot = tip_slot
+        bank_state.epoch = 10u64
+        bank_state.block_height = 605u64
+        bank_state.blockhash = test_hash(tip_slot)
+        bank_state.lamports_per_signature = 5_000u64
+        bank_state.epoch_schedule = bank.EpochSchedule {
+            slots_per_epoch: ep_slots,
+            leader_schedule_slot_offset: ep_slots,
+            warmup: false,
+            first_normal_epoch: 0u64,
+            first_normal_slot: 0u64,
+        }
+        bank_state.inflation = bank.InflationGovernor {
+            initial: 0.08,
+            terminal: 0.015,
+            taper: 0.15,
+            foundation: 0.05,
+            foundation_term: 7.0,
+        }
+        bank_state.epoch_stakes = [
+            (10u64, move stakes),
+            (11u64, move stakes2),
+        ]
+
+        let sched = leaders.LeaderScheduleCache.from_epoch(
+            10u64,
+            ep_start,
+            ep_slots,
+            bank_state.epoch_stakes[0].1.view_of(),
+        )
+        let ctx = ChainContext.default_ctx()
+        ctx.votor_finalized_slot = tip_slot
+        ctx.now_unix_secs = .Some(1_750_000_008i64)
+
+        let acct_view = store.view()
+
+        // 1. Account-reading methods: getBlock (all detail modes + encodings + errors)
+        assert_chain_view_matches_ctx("getBlock", .Array([.Uint(rich_slot), .Object([("encoding", .Str("jsonParsed")), ("transactionDetails", .Str("full")), ("maxSupportedTransactionVersion", .Uint(1u64))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getBlock", .Array([.Uint(rich_slot), .Object([("encoding", .Str("json")), ("transactionDetails", .Str("accounts")), ("maxSupportedTransactionVersion", .Uint(1u64))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getBlock", .Array([.Uint(rich_slot), .Object([("transactionDetails", .Str("signatures"))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getBlock", .Array([.Uint(rich_slot), .Object([("transactionDetails", .Str("none"))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getBlock", .Array([.Uint(rich_slot)]), store, acct_view, mut hist, exact, bank_state, sched, ctx) // v0/v1 rejected without maxSupportedTransactionVersion
+        assert_chain_view_matches_ctx("getBlock", .Array([.Uint(base_slot + 2u64)]), store, acct_view, mut hist, exact, bank_state, sched, ctx) // skipped slot -32007
+
+        // Verify `blood` sidecar on `getBlock` & `is_lasting_response` zero-clone check
+        let blk_out = dispatch_chain_method_with_view("getBlock", .Array([.Uint(rich_slot), .Object([("encoding", .Str("jsonParsed")), ("maxSupportedTransactionVersion", .Uint(1u64))])]), acct_view, mut hist, exact, bank_state, sched, ctx)?
+        assert blk_out.blood is .Some(_)
+        assert !is_lasting_response(blk_out.result, rich_slot, rich_slot - 1u64)
+
+        // 2. Account-reading methods: getTransaction (legacy, v0 live ALT, v0 closed ALT, v1, base64, base64+zstd, missing)
+        assert_chain_view_matches_ctx("getTransaction", .Array([.Str(codec.sig_to_base58(sig_leg)), .Object([("encoding", .Str("jsonParsed")), ("maxSupportedTransactionVersion", .Uint(1u64))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getTransaction", .Array([.Str(codec.sig_to_base58(sig_v0_a)), .Object([("encoding", .Str("jsonParsed")), ("maxSupportedTransactionVersion", .Uint(1u64))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getTransaction", .Array([.Str(codec.sig_to_base58(sig_v0_closed)), .Object([("encoding", .Str("json")), ("maxSupportedTransactionVersion", .Uint(1u64))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getTransaction", .Array([.Str(codec.sig_to_base58(sig_v1)), .Object([("encoding", .Str("json")), ("maxSupportedTransactionVersion", .Uint(1u64))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getTransaction", .Array([.Str(codec.sig_to_base58(sig_v0_a)), .Object([("encoding", .Str("base64+zstd")), ("maxSupportedTransactionVersion", .Uint(1u64))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getTransaction", .Array([.Str(codec.sig_to_base58(test_sig(999_999u64, 0u8)))]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+
+        // 3. Account-reading methods: getVoteAccounts (all, votePubkey filter, custom delinquentSlotDistance, invalid param)
+        assert_chain_view_matches_ctx("getVoteAccounts", .Array([]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getVoteAccounts", .Array([.Object([("votePubkey", .Str(codec.key_to_base58(vote_ok)))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getVoteAccounts", .Array([.Object([("delinquentSlotDistance", .Uint(2u64))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getVoteAccounts", .Array([.Object([("keepUnstakedDelinquents", .Bool(true))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+
+        // 4. Account-reading methods: getFeeForMessage (recent bh, durable nonce match, durable nonce mismatch, invalid base64)
+        let msg_recent = v_build_b64_message(payer, dest, test_hash(tip_slot), false)
+        let msg_nonce_ok = v_build_b64_message(payer, nonce_k, nonce_bh, true)
+        let msg_nonce_bad = v_build_b64_message(payer, nonce_k, test_hash(77_777u64), true)
+        assert_chain_view_matches_ctx("getFeeForMessage", .Array([.Str(msg_recent)]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getFeeForMessage", .Array([.Str(msg_nonce_ok)]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getFeeForMessage", .Array([.Str(msg_nonce_bad)]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getFeeForMessage", .Array([.Str("!!!not-base64!!!")]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+
+        // 5. Account-reading methods: getInflationRate, getHighestSnapshotSlot, blood_getProof (account, block, tx, epoch)
+        assert_chain_view_matches_ctx("getInflationRate", .Array([]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getHighestSnapshotSlot", .Array([]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("blood_getProof", .Array([.Str(codec.key_to_base58(payer))]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("blood_getProof", .Array([.Uint(rich_slot)]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("blood_getProof", .Array([.Str(codec.sig_to_base58(sig_v0_a))]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("blood_getProof", .Array([.Object([("type", .Str("epoch")), ("epoch", .Uint(10u64))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+
+        // 6. Hot-path & non-account chain methods: getSignatureStatuses (no config obj + with config),
+        //    getSignaturesForAddress (limit/before/includeUnverified), getBlocks, getLeaderSchedule,
+        //    getBlockProduction, getSlot, getEpochInfo, getLatestBlockhash, isBlockhashValid, getInflationReward, unknown
+        assert_chain_view_matches_ctx(
+            "getSignatureStatuses",
+            .Array([.Array([.Str(codec.sig_to_base58(sig_leg)), .Str(codec.sig_to_base58(sig_v0_a)), .Str(codec.sig_to_base58(test_sig(999u64, 0u8)))])]),
+            store, acct_view, mut hist, exact, bank_state, sched, ctx,
+        )
+        assert_chain_view_matches_ctx(
+            "getSignatureStatuses",
+            .Array([.Array([.Str(codec.sig_to_base58(sig_v0_a))]), .Object([("searchTransactionHistory", .Bool(true))])]),
+            store, acct_view, mut hist, exact, bank_state, sched, ctx,
+        )
+        assert_chain_view_matches_ctx(
+            "getSignaturesForAddress",
+            .Array([.Str(codec.key_to_base58(payer)), .Object([("limit", .Uint(3u64))])]),
+            store, acct_view, mut hist, exact, bank_state, sched, ctx,
+        )
+        assert_chain_view_matches_ctx(
+            "getSignaturesForAddress",
+            .Array([.Str(codec.key_to_base58(payer)), .Object([("before", .Str(codec.sig_to_base58(sig_v1))), ("limit", .Uint(2u64))])]),
+            store, acct_view, mut hist, exact, bank_state, sched, ctx,
+        )
+        assert_chain_view_matches_ctx("getBlocks", .Array([.Uint(base_slot), .Uint(tip_slot)]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getBlocksWithLimit", .Array([.Uint(base_slot), .Uint(3u64)]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getLeaderSchedule", .Array([.Uint(ep_start)]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getBlockProduction", .Array([]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getSlot", .Array([]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getEpochInfo", .Array([]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getLatestBlockhash", .Array([]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("isBlockhashValid", .Array([.Str(codec.key_to_base58(rich_bh))]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getInflationReward", .Array([.Array([.Str(codec.key_to_base58(vote_ok))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("unknownChainMethod", .Array([]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getSlot", .Array([.Object([("minContextSlot", .Uint(tip_slot + 50u64))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+    }
+}
+
+test "view: dispatch_chain_method_with_view observes immutable AccountSnapshotView across layer updates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-chain-view-iso-")?
+        defer tmp.close_quiet()
+
+        let slot1: u64 = 700u64
+        let slot2: u64 = 701u64
+        let payer = test_key(0x51u8)
+        let nonce_k = test_key(0x52u8)
+        let bh1 = test_hash(11_111u64)
+        let bh2 = test_hash(22_222u64)
+
+        let nonce1 = v_make_nonce_acct(payer, bh1)
+        let store = v_seed_accounts("${tmp.path()}/acct", slot1, [
+            (nonce_k, codec.StoredAccount {
+                lamports: nonce1.lamports,
+                owner: nonce1.owner,
+                executable: nonce1.executable,
+                rent_epoch: nonce1.rent_epoch,
+                data: nonce1.data.view_of().to_vec(),
+            }),
+        ])?
+        let hist = try { history.HistoryStore.open("${tmp.path()}/hist", 0)? } catch { _ => history.HistoryStore.empty(tmp.path()) }
+        put_empty_block(mut hist, slot1, slot1 - 1u64, 1_750_000_000i64, 0u32)
+
+        let exact1 = tap.ExactState.new(slot1, slot1)
+        exact1.seed_full_accounts([nonce_k])
+        let bank_state = bank.BankManifest.empty()
+        bank_state.slot = slot1
+        bank_state.lamports_per_signature = 5_000u64
+        let sched = leaders.LeaderScheduleCache.empty()
+        let ctx = ChainContext.default_ctx()
+
+        let v1 = store.view()
+
+        // Mutate `store` at slot2 so `nonce_k` now stores `bh2` instead of `bh1`.
+        let nonce2 = v_make_nonce_acct(payer, bh2)
+        let lt = store.lthash()
+        lt.sub_account(nonce_k.bytes, nonce1.owner.bytes, nonce1.lamports, nonce1.executable, nonce1.data.view_of())
+        lt.add_account(nonce_k.bytes, nonce2.owner.bytes, nonce2.lamports, nonce2.executable, nonce2.data.view_of())
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: slot1,
+            slot: slot2,
+            changes: [accounts.AccountChange { key: nonce_k, account: .Some(move nonce2) }],
+            expected_lthash: .Some(lt),
+        })?
+
+        let v2 = store.view()
+        let exact2 = tap.ExactState.new(slot2, slot1)
+        exact2.seed_full_accounts([nonce_k])
+        put_empty_block(mut hist, slot2, slot1, 1_750_000_001i64, 0u32)
+
+        let msg_bh1 = v_build_b64_message(payer, nonce_k, bh1, true)
+        let msg_bh2 = v_build_b64_message(payer, nonce_k, bh2, true)
+
+        // Old view `v1` still validates `bh1` (5000 lamports) and rejects `bh2` (null).
+        let r_v1_bh1 = dispatch_chain_method_with_view("getFeeForMessage", .Array([.Str(msg_bh1.clone())]), v1, mut hist, exact1, bank_state, sched, ctx)?
+        let r_v1_bh2 = dispatch_chain_method_with_view("getFeeForMessage", .Array([.Str(msg_bh2.clone())]), v1, mut hist, exact1, bank_state, sched, ctx)?
+        assert r_v1_bh1.result.get_field_view("value").get()?.as_u64().get()? == 5_000u64
+        assert r_v1_bh2.result.get_field_view("value").get()?.is_null()
+
+        // New view `v2` rejects `bh1` (null) and validates `bh2` (5000 lamports).
+        let r_v2_bh1 = dispatch_chain_method_with_view("getFeeForMessage", .Array([.Str(msg_bh1)]), v2, mut hist, exact2, bank_state, sched, ctx)?
+        let r_v2_bh2 = dispatch_chain_method_with_view("getFeeForMessage", .Array([.Str(msg_bh2)]), v2, mut hist, exact2, bank_state, sched, ctx)?
+        assert r_v2_bh1.result.get_field_view("value").get()?.is_null()
+        assert r_v2_bh2.result.get_field_view("value").get()?.as_u64().get()? == 5_000u64
+    }
+}
+
+test "view: per-block ALT cache (.None, closed tombstoned ALT, OOB index) matches uncached getTransaction byte-for-byte" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-chain-alt-cache-")?
+        defer tmp.close_quiet()
+
+        let slot1: u64 = 800u64
+        let slot2: u64 = 801u64
+        let blk_slot: u64 = 802u64
+
+        let payer = test_key(0x61u8)
+        let alt_live = test_key(0x62u8)
+        let alt_closed_tomb = test_key(0x63u8)
+        let alt_closed_only = test_key(0x64u8)
+        let alt_missing = test_key(0x65u8)
+        let target_w = test_key(0x66u8)
+        let target_r = test_key(0x67u8)
+        let closed_w = test_key(0x68u8)
+        let closed_r = test_key(0x69u8)
+
+        let live_alt_acct = make_alt_account([target_w, target_r])
+        let tomb_alt_acct = make_alt_account([closed_w, closed_r])
+        let store = v_seed_accounts("${tmp.path()}/acct", slot1, [
+            (payer, codec.StoredAccount { lamports: 50_000_000, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0, data: [] }),
+            (alt_live, codec.StoredAccount {
+                lamports: live_alt_acct.lamports,
+                owner: live_alt_acct.owner,
+                executable: live_alt_acct.executable,
+                rent_epoch: live_alt_acct.rent_epoch,
+                data: live_alt_acct.data.view_of().to_vec(),
+            }),
+            (alt_closed_tomb, codec.StoredAccount {
+                lamports: tomb_alt_acct.lamports,
+                owner: tomb_alt_acct.owner,
+                executable: tomb_alt_acct.executable,
+                rent_epoch: tomb_alt_acct.rent_epoch,
+                data: tomb_alt_acct.data.view_of().to_vec(),
+            }),
+        ])?
+
+        // Tombstone `alt_closed_tomb` in AccountStore at slot2 (simulating a closed ALT that still
+        // lives in HistoryStore's closed-ALT archive!).
+        let lt2 = store.lthash()
+        lt2.sub_account(alt_closed_tomb.bytes, tomb_alt_acct.owner.bytes, tomb_alt_acct.lamports, tomb_alt_acct.executable, tomb_alt_acct.data.view_of())
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: slot1,
+            slot: slot2,
+            changes: [accounts.AccountChange { key: alt_closed_tomb, account: .None }],
+            expected_lthash: .Some(lt2),
+        })?
+
+        let hist = try { history.HistoryStore.open("${tmp.path()}/hist", 0)? } catch { _ => history.HistoryStore.empty(tmp.path()) }
+        let _ = try hist.save_closed_alt(alt_closed_tomb, [closed_w, closed_r])
+        let _ = try hist.save_closed_alt(alt_closed_only, [closed_w, closed_r])
+        put_empty_block(mut hist, slot2, slot1, 1_760_000_000i64, 0u32)
+
+        let bh_prev = test_hash(slot2)
+        let s0 = test_sig(blk_slot, 0u8) // missing ALT #1 (populates cached .None)
+        let s1 = test_sig(blk_slot, 1u8) // missing ALT #2 (hits cached .None!)
+        let s2 = test_sig(blk_slot, 2u8) // closed tombstoned ALT #1 (falls back to HistoryStore, caches .Some)
+        let s3 = test_sig(blk_slot, 3u8) // closed tombstoned ALT #2 (hits cached .Some!)
+        let s4 = test_sig(blk_slot, 4u8) // live ALT with OOB index 99 (must NOT poison cache!)
+        let s5 = test_sig(blk_slot, 5u8) // live ALT with valid [0], [1] (must resolve via cached live ALT!)
+        let s6 = test_sig(blk_slot, 6u8) // closed-only ALT (absent from AccountStore, present in HistoryStore)
+
+        let txs: Vec<history.StoredTxRecord> = [
+            history.StoredTxRecord { rank: 0u32, signature: s0, raw_tx: build_v0_tx(s0, payer, codec.SYSTEM_PROGRAM_ID, bh_prev, alt_missing, [0u8], [], 1u8, [0u8, 2u8], system_transfer_data(1_000u64).view_of()), has_memo: false },
+            history.StoredTxRecord { rank: 1u32, signature: s1, raw_tx: build_v0_tx(s1, payer, codec.SYSTEM_PROGRAM_ID, bh_prev, alt_missing, [0u8], [], 1u8, [0u8, 2u8], system_transfer_data(2_000u64).view_of()), has_memo: false },
+            history.StoredTxRecord { rank: 2u32, signature: s2, raw_tx: build_v0_tx(s2, payer, codec.SYSTEM_PROGRAM_ID, bh_prev, alt_closed_tomb, [0u8], [1u8], 1u8, [0u8, 2u8], system_transfer_data(3_000u64).view_of()), has_memo: false },
+            history.StoredTxRecord { rank: 3u32, signature: s3, raw_tx: build_v0_tx(s3, payer, codec.SYSTEM_PROGRAM_ID, bh_prev, alt_closed_tomb, [0u8], [1u8], 1u8, [0u8, 2u8], system_transfer_data(4_000u64).view_of()), has_memo: false },
+            history.StoredTxRecord { rank: 4u32, signature: s4, raw_tx: build_v0_tx(s4, payer, codec.SYSTEM_PROGRAM_ID, bh_prev, alt_live, [99u8], [], 1u8, [0u8, 2u8], system_transfer_data(5_000u64).view_of()), has_memo: false },
+            history.StoredTxRecord { rank: 5u32, signature: s5, raw_tx: build_v0_tx(s5, payer, codec.SYSTEM_PROGRAM_ID, bh_prev, alt_live, [0u8], [1u8], 1u8, [0u8, 2u8], system_transfer_data(6_000u64).view_of()), has_memo: false },
+            history.StoredTxRecord { rank: 6u32, signature: s6, raw_tx: build_v0_tx(s6, payer, codec.SYSTEM_PROGRAM_ID, bh_prev, alt_closed_only, [0u8], [1u8], 1u8, [0u8, 2u8], system_transfer_data(7_000u64).view_of()), has_memo: false },
+        ]
+        let _ = try hist.put_block(
+            history.StoredBlockRecord {
+                slot: blk_slot,
+                parent_slot: slot2,
+                blockhash: test_hash(blk_slot),
+                parent_blockhash: bh_prev,
+                block_time: .Some(1_760_000_002i64),
+                block_height: 1u64,
+                total_tx_count: 7u32,
+                generation: 0u32,
+                txs: move txs,
+            },
+            [(payer, [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32])],
+        )
+        let sigs: [codec.Signature; 7] = [s0, s1, s2, s3, s4, s5, s6]
+        for sg in sigs {
+            confirm_tx_2_peers(mut hist, blk_slot, sg, .None)
+        }
+
+        let exact = tap.ExactState.new(blk_slot, slot2)
+        exact.seed_full_accounts([payer, alt_live])
+        let bank_state = bank.BankManifest.empty()
+        bank_state.slot = blk_slot
+        let sched = leaders.LeaderScheduleCache.empty()
+        let ctx = ChainContext.default_ctx()
+        ctx.votor_finalized_slot = blk_slot
+        let acct_view = store.view()
+
+        // 1. `getBlock` ctx vs view parity across full/json, full/jsonParsed, and accounts/json.
+        assert_chain_view_matches_ctx("getBlock", .Array([.Uint(blk_slot), .Object([("encoding", .Str("json")), ("transactionDetails", .Str("full")), ("maxSupportedTransactionVersion", .Uint(0u64))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getBlock", .Array([.Uint(blk_slot), .Object([("encoding", .Str("jsonParsed")), ("transactionDetails", .Str("full")), ("maxSupportedTransactionVersion", .Uint(0u64))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        assert_chain_view_matches_ctx("getBlock", .Array([.Uint(blk_slot), .Object([("encoding", .Str("json")), ("transactionDetails", .Str("accounts")), ("maxSupportedTransactionVersion", .Uint(0u64))])]), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+
+        // 2. Compare EVERY tx inside cached `getBlock` against uncached `getTransaction` (both json & jsonParsed)!
+        for enc in ["json", "jsonParsed"] {
+            let blk_res = dispatch_chain_method_with_view(
+                "getBlock",
+                .Array([.Uint(blk_slot), .Object([("encoding", .Str(enc.clone())), ("transactionDetails", .Str("full")), ("maxSupportedTransactionVersion", .Uint(0u64))])]),
+                acct_view, mut hist, exact, bank_state, sched, ctx,
+            )?
+            let blk_txs = blk_res.result.get_field_view("transactions").get()?
+            assert v_arr_len(blk_txs) == 7u64
+            for i in 0u64..7u64 {
+                let tx_params: codec.JsonValue = .Array([.Str(codec.sig_to_base58(sigs[i])), .Object([("encoding", .Str(enc.clone())), ("maxSupportedTransactionVersion", .Uint(0u64))])])
+                assert_chain_view_matches_ctx("getTransaction", json_clone(tx_params), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+                let uncached = dispatch_chain_method_with_view("getTransaction", tx_params, acct_view, mut hist, exact, bank_state, sched, ctx)?
+                let b_entry = blk_txs.at_view(i).get()?
+                let b_tx = b_entry.get_field_view("transaction").get()?
+                let u_tx = uncached.result.get_field_view("transaction").get()?
+                assert codec.json_to_str(b_tx) == codec.json_to_str(u_tx)
+                let b_meta = b_entry.get_field_view("meta").get()?
+                let u_meta = uncached.result.get_field_view("meta").get()?
+                assert codec.json_to_str(b_meta) == codec.json_to_str(u_meta)
+            }
+
+            // Explicit behavioral assertions on cached hits & OOB non-poisoning (`json` carries `loadedAddresses`):
+            if enc == "json" {
+                let m0 = blk_txs.at_view(0).get()?.get_field_view("meta").get()?
+                let m1 = blk_txs.at_view(1).get()?.get_field_view("meta").get()?
+                assert m0.get_field_view("loadedAddresses") is .None
+                assert m1.get_field_view("loadedAddresses") is .None
+
+                let la2 = blk_txs.at_view(2).get()?.get_field_view("meta").get()?.get_field_view("loadedAddresses").get()?
+                let la3 = blk_txs.at_view(3).get()?.get_field_view("meta").get()?.get_field_view("loadedAddresses").get()?
+                assert la2.get_field_view("writable").get()?.at_view(0).get()?.as_str().get()? == codec.key_to_base58(closed_w)
+                assert la3.get_field_view("writable").get()?.at_view(0).get()?.as_str().get()? == codec.key_to_base58(closed_w)
+                assert la3.get_field_view("readonly").get()?.at_view(0).get()?.as_str().get()? == codec.key_to_base58(closed_r)
+
+                let m4 = blk_txs.at_view(4).get()?.get_field_view("meta").get()?
+                let la5 = blk_txs.at_view(5).get()?.get_field_view("meta").get()?.get_field_view("loadedAddresses").get()?
+                let la6 = blk_txs.at_view(6).get()?.get_field_view("meta").get()?.get_field_view("loadedAddresses").get()?
+                assert m4.get_field_view("loadedAddresses") is .None
+                assert la5.get_field_view("writable").get()?.at_view(0).get()?.as_str().get()? == codec.key_to_base58(target_w)
+                assert la5.get_field_view("readonly").get()?.at_view(0).get()?.as_str().get()? == codec.key_to_base58(target_r)
+                assert la6.get_field_view("writable").get()?.at_view(0).get()?.as_str().get()? == codec.key_to_base58(closed_w)
+            }
+        }
+    }
+}
+
+test "view: getSignaturesForAddress cursor, until, unverified refusal, and error parity" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-chain-gfa-parity-")?
+        defer tmp.close_quiet()
+
+        let payer = test_key(0x71u8)
+        let dest = test_key(0x72u8)
+        let only_unver = test_key(0x73u8)
+        let store = v_seed_accounts("${tmp.path()}/acct", 904u64, [
+            (payer, codec.StoredAccount { lamports: 50_000_000, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0, data: [] }),
+        ])?
+        let hist = try { history.HistoryStore.open("${tmp.path()}/hist", 0)? } catch { _ => history.HistoryStore.empty(tmp.path()) }
+
+        // 4 blocks 901..=904; tx in slot 902 is left UNVERIFIED (0 peer confirmations) while 901, 903, 904 are 2-peer confirmed.
+        let s901 = test_sig(901u64, 1u8)
+        let s902 = test_sig(902u64, 1u8)
+        let s903 = test_sig(903u64, 1u8)
+        let s904 = test_sig(904u64, 1u8)
+        let slot_sigs: [(u64, codec.Signature, bool); 4] = [
+            (901u64, s901, true),
+            (902u64, s902, false),
+            (903u64, s903, true),
+            (904u64, s904, true),
+        ]
+        put_empty_block(mut hist, 900u64, 899u64, 1_765_000_000i64, 0u32)
+        for item in slot_sigs {
+            let sl = item.0
+            let sg = item.1
+            let conf = item.2
+            let target_k = if sl == 902u64 { only_unver } else { dest }
+            let raw = build_legacy_tx(sg, payer, [target_k, codec.SYSTEM_PROGRAM_ID], 1u8, test_hash(sl - 1u64), 2u8, [0u8, 1u8], system_transfer_data(1_000u64).view_of())
+            let _ = try hist.put_block(
+                history.StoredBlockRecord {
+                    slot: sl,
+                    parent_slot: sl - 1u64,
+                    blockhash: test_hash(sl),
+                    parent_blockhash: test_hash(sl - 1u64),
+                    block_time: .Some(1_765_000_000i64 + (sl - 900u64).to_i64()),
+                    block_height: sl - 900u64,
+                    total_tx_count: 1u32,
+                    generation: 0u32,
+                    txs: [history.StoredTxRecord { rank: 0u32, signature: sg, raw_tx: move raw, has_memo: false }],
+                },
+                [(payer, [0u32]), (target_k, [0u32])],
+            )
+            if conf {
+                confirm_tx_2_peers(mut hist, sl, sg, .None)
+            } else {
+                // 4 contradicting peers (`RESULTS_MOST_PEERS = 4`) disputed-lock `s902` so
+                // `settled_slot` advances past 902 to 904 while `s902` stays permanently Unknown!
+                let pfx = sig_prefix20(sg)
+                hist.record_peer_result("peer-1", sl, test_hash(sl), pfx, .None)
+                hist.record_peer_result("peer-2", sl, test_hash(sl), pfx, .Some("\"ErrA\""))
+                hist.record_peer_result("peer-3", sl, test_hash(sl), pfx, .Some("\"ErrB\""))
+                hist.record_peer_result("peer-4", sl, test_hash(sl), pfx, .Some("\"ErrC\""))
+            }
+        }
+
+        let exact = tap.ExactState.new(904u64, 904u64)
+        exact.seed_full_accounts([payer])
+        let bank_state = bank.BankManifest.empty()
+        bank_state.slot = 904u64
+        let sched = leaders.LeaderScheduleCache.empty()
+        let ctx = ChainContext.default_ctx()
+        ctx.votor_finalized_slot = 904u64
+        let acct_view = store.view()
+        let addr_s = codec.key_to_base58(payer)
+
+        // 1. Default scan (`until == None`, non-empty verified list) returns 3 verified entries + `blood.unverifiedSignatures`!
+        let p_default: codec.JsonValue = .Array([.Str(addr_s.clone())])
+        assert_chain_view_matches_ctx("getSignaturesForAddress", json_clone(p_default), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        let r_def = dispatch_chain_method_with_view("getSignaturesForAddress", p_default, acct_view, mut hist, exact, bank_state, sched, ctx)?
+        assert v_arr_len(r_def.result) == 3u64
+        assert r_def.blood is .Some(_)
+
+        // 2. Address whose ONLY tx is unverified (`says_never_used`) MUST refuse `-32016` identically!
+        let p_only_u: codec.JsonValue = .Array([.Str(codec.key_to_base58(only_unver))])
+        assert_chain_view_matches_ctx("getSignaturesForAddress", json_clone(p_only_u), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        let e_only_u = try {
+            let _ = dispatch_chain_method_with_view("getSignaturesForAddress", p_only_u, acct_view, mut hist, exact, bank_state, sched, ctx)?
+            assert false
+            ChainRpcError.new(0, "")
+        } catch {
+            e => move e,
+        }
+        assert e_only_u.code == ERR_MIN_CONTEXT_SLOT
+
+        // 3. `includeUnverified: true` succeeds with all 4 entries (including `s902` with `execVerified: false`).
+        let p_inc: codec.JsonValue = .Array([.Str(addr_s.clone()), .Object([("includeUnverified", .Bool(true))])])
+        assert_chain_view_matches_ctx("getSignaturesForAddress", json_clone(p_inc), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        let r_inc = dispatch_chain_method_with_view("getSignaturesForAddress", p_inc, acct_view, mut hist, exact, bank_state, sched, ctx)?
+        assert v_arr_len(r_inc.result) == 4u64
+        assert r_inc.blood is .None
+
+        // 4. `before: s904, until: s902` stops right before s902 -> returns [s903] cleanly without refusal!
+        let p_clean_win: codec.JsonValue = .Array([
+            .Str(addr_s.clone()),
+            .Object([("before", .Str(codec.sig_to_base58(s904))), ("until", .Str(codec.sig_to_base58(s902)))]),
+        ])
+        assert_chain_view_matches_ctx("getSignaturesForAddress", json_clone(p_clean_win), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        let r_win = dispatch_chain_method_with_view("getSignaturesForAddress", p_clean_win, acct_view, mut hist, exact, bank_state, sched, ctx)?
+        assert v_arr_len(r_win.result) == 1u64
+        assert r_win.result.at_view(0).get()?.get_field_view("signature").get()?.as_str().get()? == codec.sig_to_base58(s903)
+
+        // 5. `before: s904, until: s901` spans unverified s902 with `until` set -> MUST refuse `-32016` identically!
+        let p_span_u: codec.JsonValue = .Array([
+            .Str(addr_s.clone()),
+            .Object([("before", .Str(codec.sig_to_base58(s904))), ("until", .Str(codec.sig_to_base58(s901)))]),
+        ])
+        assert_chain_view_matches_ctx("getSignaturesForAddress", json_clone(p_span_u), store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        let e_span_u = try {
+            let _ = dispatch_chain_method_with_view("getSignaturesForAddress", p_span_u, acct_view, mut hist, exact, bank_state, sched, ctx)?
+            assert false
+            ChainRpcError.new(0, "")
+        } catch {
+            e => move e,
+        }
+        assert e_span_u.code == ERR_MIN_CONTEXT_SLOT
+
+        // 6. Unknown `before`, invalid `before`/`until`, out-of-range `limit`, invalid address, `minContextSlot` ahead -> exact error parity!
+        let unknown_sig = codec.sig_to_base58(test_sig(99_999u64, 9u8))
+        let err_cases: [codec.JsonValue; 7] = [
+            .Array([.Str(addr_s.clone()), .Object([("before", .Str(move unknown_sig))])]),
+            .Array([.Str(addr_s.clone()), .Object([("before", .Str("not-a-sig"))])]),
+            .Array([.Str(addr_s.clone()), .Object([("until", .Str("not-a-sig"))])]),
+            .Array([.Str(addr_s.clone()), .Object([("limit", .Uint(0u64))])]),
+            .Array([.Str(addr_s.clone()), .Object([("limit", .Uint(1_001u64))])]),
+            .Array([.Str("bad-address")]),
+            .Array([.Str(addr_s.clone()), .Object([("minContextSlot", .Uint(999u64))])]),
+        ]
+        for ec in err_cases {
+            assert_chain_view_matches_ctx("getSignaturesForAddress", ec, store, acct_view, mut hist, exact, bank_state, sched, ctx)
+        }
+    }
+}

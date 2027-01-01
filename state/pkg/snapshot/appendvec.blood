@@ -1,0 +1,526 @@
+/// Solana / Agave binary AppendVec parser (`accounts/<label>.<id>`), streaming chunk parser,
+/// path parsers (`accounts/<label>.<id>`, `snapshots/<slot>/<slot>`, `snapshots/status_cache`),
+/// and exact 136-byte record encoder.
+namespace snapshot
+
+priv const OFF_WRITE_VERSION: u64 = 0
+priv const OFF_DATA_LEN: u64 = 8
+priv const OFF_PUBKEY: u64 = 16
+priv const OFF_LAMPORTS: u64 = 48
+priv const OFF_RENT_EPOCH: u64 = 56
+priv const OFF_OWNER: u64 = 64
+priv const OFF_EXECUTABLE: u64 = 96
+priv const OFF_OBSOLETE_HASH: u64 = 104
+
+@derive(Copy, Eq)
+priv enum HeaderDecode {
+    Record(AppendVecHeader)
+    ZeroPadding
+    Invalid
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    let s = std.u64.checked_add(a, b) catch { std.Overflow => return .None }
+    .Some(s)
+}
+
+priv fn copy_key_at(buf: [u8], off: u64) -> codec.Key {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = buf[off + i]
+    }
+    codec.Key { bytes: out }
+}
+
+priv fn key_is_zero(k: codec.Key) -> bool {
+    for i in 0..32 {
+        if k.bytes[i] != 0u8 { return false }
+    }
+    true
+}
+
+priv fn slice_is_all_zero(buf: [u8]) -> bool {
+    for i in 0..buf.len() {
+        if buf[i] != 0u8 { return false }
+    }
+    true
+}
+
+/// Decodes one 136-byte Agave AppendVec metadata header at `buf[off..off + 136]`.
+priv fn decode_appendvec_header(buf: [u8], off: u64) -> HeaderDecode {
+    let write_version = std.bytes.load_u64_le(buf, off + OFF_WRITE_VERSION)
+    let data_len = std.bytes.load_u64_le(buf, off + OFF_DATA_LEN)
+    let pubkey = copy_key_at(buf, off + OFF_PUBKEY)
+    let lamports = std.bytes.load_u64_le(buf, off + OFF_LAMPORTS)
+    let raw_rent_epoch = std.bytes.load_u64_le(buf, off + OFF_RENT_EPOCH)
+    let owner = copy_key_at(buf, off + OFF_OWNER)
+    let executable_byte = buf[off + OFF_EXECUTABLE]
+
+    // Trailing unused AppendVec capacity is zero-filled.
+    // SystemProgram (`[0u8; 32]`) has non-zero lamports (>= 1), non-zero owner (NativeLoader),
+    // executable = true, and data ("system_program"), while real closed tombstones have a
+    // non-zero `pubkey`, so checking all fields together never false-positives.
+    if key_is_zero(pubkey)
+        && lamports == 0
+        && key_is_zero(owner)
+        && data_len == 0
+        && executable_byte == 0u8
+        && raw_rent_epoch == 0
+    {
+        return HeaderDecode.ZeroPadding
+    }
+
+    // Reject oversized account payloads (> 10 MiB) or non-boolean executable flags.
+    if data_len > codec.MAX_ACCOUNT_DATA_LEN || executable_byte > 1u8 {
+        return HeaderDecode.Invalid
+    }
+
+    HeaderDecode.Record(AppendVecHeader {
+        write_version,
+        data_len,
+        pubkey,
+        lamports,
+        rent_epoch: codec.normalize_rent_epoch(raw_rent_epoch),
+        owner,
+        executable: executable_byte == 1u8,
+    })
+}
+
+/// Scans `raw` from start to finish, collecting all valid `AppendVecRecord`s and reporting
+/// exact stop status (EOF, zero padding, or invalid/truncated record).
+priv fn parse_appendvec_impl(raw: [u8]) -> (Vec<AppendVecRecord>, AppendVecReport) fails { SnapshotError } {
+    let records: Vec<AppendVecRecord> = []
+    let report = AppendVecReport {
+        accounts_parsed: 0,
+        bytes_consumed: 0,
+        stopped_at_zero_padding: false,
+        stopped_at_invalid_record: false,
+    }
+    let offset: u64 = 0
+    let total = raw.len()
+
+    while offset < total {
+        if total - offset < STORE_META_OVERHEAD {
+            if slice_is_all_zero(raw[offset..total]) {
+                report.stopped_at_zero_padding = true
+            } else {
+                report.stopped_at_invalid_record = true
+            }
+            break
+        }
+
+        let header_end = offset + STORE_META_OVERHEAD
+        let hdr = match decode_appendvec_header(raw, offset) {
+            .Record(h) => h
+            .ZeroPadding => {
+                report.stopped_at_zero_padding = true
+                break
+            }
+            .Invalid => {
+                report.stopped_at_invalid_record = true
+                break
+            }
+        }
+
+        if total - header_end < hdr.data_len {
+            report.stopped_at_invalid_record = true
+            break
+        }
+
+        let data_end = header_end + hdr.data_len
+        let payload: Vec<u8> = Vec.with_capacity_u8(hdr.data_len)
+        if hdr.data_len > 0 {
+            payload.push_bytes(raw[header_end..data_end])
+        }
+        records.push(AppendVecRecord { header: hdr, data: move payload })
+        report.accounts_parsed += 1
+
+        let stored_size = calculate_stored_size(hdr.data_len)
+        let .Some(next) = checked_add_u64(offset, stored_size) else {
+            report.bytes_consumed = data_end
+            break
+        }
+        if next <= total {
+            offset = next
+            report.bytes_consumed = offset
+        } else {
+            // Exact record payload fit up to EOF without full 8-byte alignment padding.
+            report.bytes_consumed = data_end
+            if data_end < total && !slice_is_all_zero(raw[data_end..total]) {
+                report.stopped_at_invalid_record = true
+            }
+            break
+        }
+    }
+
+    (move records, report)
+}
+
+/// Strictly parses an AppendVec buffer, failing with `SnapshotError.BadAppendVec` on any corrupt
+/// header, oversized `data_len`, invalid `executable` byte, truncated record, or non-zero trailing
+/// garbage. Trailing zero-filled unused AppendVec capacity is accepted cleanly.
+pub fn parse_appendvec_strict(raw: [u8]) -> (Vec<AppendVecRecord>, AppendVecReport) fails { SnapshotError } {
+    let (records, report) = parse_appendvec_impl(raw)?
+    if report.stopped_at_invalid_record {
+        fail SnapshotError.BadAppendVec {
+            msg: "corrupt or truncated AppendVec record after ${report.accounts_parsed} records at byte ${report.bytes_consumed}"
+        }
+    }
+    if !report.stopped_at_zero_padding && report.bytes_consumed < raw.len() {
+        if !slice_is_all_zero(raw[report.bytes_consumed..]) {
+            fail SnapshotError.BadAppendVec {
+                msg: "non-zero trailing bytes in AppendVec at byte ${report.bytes_consumed}"
+            }
+        }
+    }
+    (move records, report)
+}
+
+/// Returns `(whole_bytes, stopped_permanently)` for the leading complete aligned records in `buf`,
+/// matching `state/src/appendvec.rs::whole_records_len`.
+pub fn whole_records_len(buf: [u8]) -> (u64, bool) {
+    let offset: u64 = 0
+    let total = buf.len()
+    while offset < total && total - offset >= STORE_META_OVERHEAD {
+        let hdr = match decode_appendvec_header(buf, offset) {
+            .Record(h) => h
+            .ZeroPadding => return (offset, true)
+            .Invalid => return (offset, true)
+        }
+        let stored_size = calculate_stored_size(hdr.data_len)
+        if total - offset < stored_size {
+            break
+        }
+        offset += stored_size
+    }
+    (offset, false)
+}
+
+/// Incremental streaming parser for one AppendVec tar entry. Buffers at most one incomplete record
+/// across chunk boundaries while tracking exact byte offsets for in-archive deduplication.
+pub struct AppendVecStreamParser {
+    pub file_offset: u64
+    pub accounts_parsed: u64
+    pub stopped_zero: bool
+    priv buf: Vec<u8>
+}
+
+pub fn AppendVecStreamParser.new() -> AppendVecStreamParser {
+    AppendVecStreamParser {
+        file_offset: 0,
+        accounts_parsed: 0,
+        stopped_zero: false,
+        buf: [],
+    }
+}
+
+pub fn AppendVecStreamParser.reset(mut p: AppendVecStreamParser) {
+    p.file_offset = 0
+    p.accounts_parsed = 0
+    p.stopped_zero = false
+    p.buf.clear()
+}
+
+/// Feeds `chunk` into the streaming AppendVec parser and appends every complete aligned record
+/// as `(record_byte_offset, AppendVecRecord)` into `out`.
+pub fn AppendVecStreamParser.push_into(
+    mut p: AppendVecStreamParser,
+    chunk: [u8],
+    mut out: Vec<(u64, AppendVecRecord)>,
+) fails { SnapshotError } {
+    if p.stopped_zero || chunk.is_empty() {
+        return
+    }
+    p.buf.push_bytes(chunk)
+
+    let pos: u64 = 0
+    let total = p.buf.len()
+    while total - pos >= STORE_META_OVERHEAD {
+        let hdr = match decode_appendvec_header(p.buf.view_of(), pos) {
+            .Record(h) => h
+            .ZeroPadding => {
+                p.stopped_zero = true
+                p.buf.clear()
+                return
+            }
+            .Invalid => {
+                let at = p.file_offset + pos
+                fail SnapshotError.BadAppendVec {
+                    msg: "invalid AppendVec header at byte offset $at"
+                }
+            }
+        }
+        let stored_size = calculate_stored_size(hdr.data_len)
+        if total - pos < stored_size {
+            // Wait for more bytes (or let `finish_into` handle an exact unpadded EOF record).
+            break
+        }
+        let data_start = pos + STORE_META_OVERHEAD
+        let data_end = data_start + hdr.data_len
+        let payload: Vec<u8> = Vec.with_capacity_u8(hdr.data_len)
+        if hdr.data_len > 0 {
+            payload.push_bytes(p.buf.view_of()[data_start..data_end])
+        }
+        let rec_offset = p.file_offset + pos
+        out.push((rec_offset, AppendVecRecord { header: hdr, data: move payload }))
+        p.accounts_parsed += 1
+        pos += stored_size
+    }
+
+    if pos > 0 {
+        if pos == total {
+            p.buf.clear()
+        } else {
+            let rem = total - pos
+            let next_buf: Vec<u8> = Vec.with_capacity_u8(rem)
+            next_buf.push_bytes(p.buf.view_of()[pos..total])
+            p.buf = move next_buf
+        }
+        p.file_offset += pos
+    }
+}
+
+/// Finalizes one AppendVec stream at tar entry EOF, emitting a final unpadded record if present
+/// and rejecting truncated headers or truncated payloads with `SnapshotError.BadAppendVec`.
+pub fn AppendVecStreamParser.finish_into(
+    mut p: AppendVecStreamParser,
+    mut out: Vec<(u64, AppendVecRecord)>,
+) fails { SnapshotError } {
+    if p.stopped_zero || p.buf.is_empty() {
+        p.buf.clear()
+        return
+    }
+    let total = p.buf.len()
+    if total < STORE_META_OVERHEAD {
+        if slice_is_all_zero(p.buf.view_of()) {
+            p.stopped_zero = true
+            p.buf.clear()
+            return
+        }
+        fail SnapshotError.BadAppendVec {
+            msg: "truncated AppendVec header ($total bytes) at byte offset ${p.file_offset}"
+        }
+    }
+
+    let hdr = match decode_appendvec_header(p.buf.view_of(), 0) {
+        .Record(h) => h
+        .ZeroPadding => {
+            p.stopped_zero = true
+            p.buf.clear()
+            return
+        }
+        .Invalid => {
+            fail SnapshotError.BadAppendVec {
+                msg: "invalid AppendVec header at EOF byte offset ${p.file_offset}"
+            }
+        }
+    }
+
+    let data_start = STORE_META_OVERHEAD
+    if total - data_start < hdr.data_len {
+        fail SnapshotError.BadAppendVec {
+            msg: "truncated AppendVec payload at byte offset ${p.file_offset}: need ${hdr.data_len}, have ${total - data_start}"
+        }
+    }
+    let data_end = data_start + hdr.data_len
+    if data_end < total && !slice_is_all_zero(p.buf.view_of()[data_end..total]) {
+        fail SnapshotError.BadAppendVec {
+            msg: "non-zero trailing alignment bytes in AppendVec at byte offset ${p.file_offset + data_end}"
+        }
+    }
+
+    let payload: Vec<u8> = Vec.with_capacity_u8(hdr.data_len)
+    if hdr.data_len > 0 {
+        payload.push_bytes(p.buf.view_of()[data_start..data_end])
+    }
+    out.push((p.file_offset, AppendVecRecord { header: hdr, data: move payload }))
+    p.accounts_parsed += 1
+    p.file_offset += total
+    p.buf.clear()
+}
+
+/// Encodes one account record in exact Agave 136-byte AppendVec binary format + 8-byte alignment
+/// zero padding.
+pub fn encode_appendvec_record(
+    write_version: u64,
+    pubkey: codec.Key,
+    lamports: u64,
+    rent_epoch: u64,
+    owner: codec.Key,
+    executable: bool,
+    obsolete_hash: [u8; 32],
+    data: [u8],
+) -> Vec<u8> {
+    let stored_size = calculate_stored_size(data.len())
+    let out = std.bytes.Bytes.with_capacity(stored_size)
+    out.push_u64_le(write_version)
+    out.push_u64_le(data.len())
+    out.push_bytes(pubkey.bytes)
+    out.push_u64_le(lamports)
+    out.push_u64_le(rent_epoch)
+    out.push_bytes(owner.bytes)
+    out.push_byte(if executable { 1u8 } else { 0u8 })
+    // 7 bytes repr(C) alignment padding
+    for _ in 0..7 { out.push_byte(0u8) }
+    // 32 bytes ObsoleteAccountHash
+    out.push_bytes(obsolete_hash)
+    // Account data payload
+    out.push_bytes(data)
+    // 0..7 bytes trailing 8-byte alignment zero padding
+    while out.len() < stored_size {
+        out.push_byte(0u8)
+    }
+    out.into_vec()
+}
+
+// ============================================================================
+// Snapshot Tar Entry Path Parsers
+// ============================================================================
+
+/// Normalizes backslashes to `/` and strips leading `./` and `/` prefixes from a tar path.
+priv fn normalize_tar_rel_path(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let norm = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        norm.push_byte(if b == '\\' { '/' } else { b })
+    }
+    let s = norm.into_str() ?? ""
+    let start: u64 = 0
+    let n = s.len()
+    loop {
+        if start + 2 <= n && s.byte(start) == '.' && s.byte(start + 1) == '/' {
+            start += 2
+            continue
+        }
+        if start < n && s.byte(start) == '/' {
+            start += 1
+            continue
+        }
+        break
+    }
+    if start == 0 {
+        return s
+    }
+    let tail = std.bytes.Bytes.with_capacity(n - start)
+    for i in start..n {
+        tail.push_byte(s.byte(i))
+    }
+    tail.into_str() ?? ""
+}
+
+/// Checks that a tar entry path contains no NUL byte and no `..` traversal segment.
+pub fn snapshot_tar_path_is_safe(path: str) -> bool {
+    let n = path.len()
+    if n == 0 || n > pack.TAR_MAX_PATH_LEN { return false }
+    let seg_start: u64 = 0
+    for i in 0..=n {
+        let at_end = i == n
+        let is_sep = if at_end { true } else {
+            let b = path.byte(i)
+            if b == 0u8 { return false }
+            b == '/' || b == '\\'
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2 && path.byte(seg_start) == '.' && path.byte(seg_start + 1) == '.' {
+                return false
+            }
+            seg_start = i + 1
+        }
+    }
+    true
+}
+
+/// Parses a non-empty strict ASCII unsigned decimal `u64` from `s[from..to]`.
+priv fn parse_decimal_u64_range(s: str, from: u64, to: u64) -> Option<u64> {
+    if from >= to || to > s.len() { return .None }
+    let acc: u64 = 0
+    for i in from..to {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = (acc * 10) + d
+    }
+    .Some(acc)
+}
+
+priv fn str_starts_with_bytes(s: str, prefix: [u8]) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix[i] { return false }
+    }
+    true
+}
+
+/// Extracts `(label_slot, file_id)` from `accounts/<label>.<id>` (rejecting invalid paths,
+/// subdirectories, non-numeric segments, traversal segments, and overflows).
+priv fn parse_appendvec_path_slot_impl(path: str) -> Option<(u64, u64)> {
+    if !snapshot_tar_path_is_safe(path) { return .None }
+    let rel = normalize_tar_rel_path(path)
+    if !str_starts_with_bytes(rel, b"accounts/") { return .None }
+    let start: u64 = 9 // "accounts/".len()
+    let n = rel.len()
+    if start >= n { return .None }
+
+    let dot: u64 = n
+    for i in start..n {
+        let b = rel.byte(i)
+        if b == '/' { return .None }
+        if b == '.' {
+            if dot != n { return .None } // more than one '.'
+            dot = i
+        }
+    }
+    if dot == n || dot == start || dot + 1 >= n {
+        return .None
+    }
+    let label = parse_decimal_u64_range(rel, start, dot)?
+    let file_id = parse_decimal_u64_range(rel, dot + 1, n)?
+    .Some((label, file_id))
+}
+
+/// Extracts `<slot>` from `snapshots/<slot>/<slot>` inside a Solana snapshot tar archive.
+pub fn parse_manifest_path_slot(path: str) -> Option<u64> {
+    if !snapshot_tar_path_is_safe(path) { return .None }
+    let rel = normalize_tar_rel_path(path)
+    if !str_starts_with_bytes(rel, b"snapshots/") { return .None }
+    let start: u64 = 10 // "snapshots/".len()
+    let n = rel.len()
+    if start >= n { return .None }
+
+    let slash: u64 = n
+    for i in start..n {
+        if rel.byte(i) == '/' {
+            if slash != n { return .None } // extra nested path
+            slash = i
+        }
+    }
+    if slash == n || slash == start || slash + 1 >= n {
+        return .None
+    }
+    let dir_slot = parse_decimal_u64_range(rel, start, slash)?
+    let file_slot = parse_decimal_u64_range(rel, slash + 1, n)?
+    if dir_slot != file_slot { return .None }
+    // Ensure exact canonical string equality (e.g. reject `snapshots/0123/123`).
+    let dir_len = slash - start
+    let file_len = n - (slash + 1)
+    if dir_len != file_len { return .None }
+    for i in 0..dir_len {
+        if rel.byte(start + i) != rel.byte(slash + 1 + i) { return .None }
+    }
+    .Some(dir_slot)
+}
+
+/// Returns true if `path` refers to `snapshots/status_cache` inside a snapshot tar archive.
+pub fn is_status_cache_path(path: str) -> bool {
+    if !snapshot_tar_path_is_safe(path) { return false }
+    normalize_tar_rel_path(path) == "snapshots/status_cache"
+}
+
+/// Returns true if `path` refers to the top-level `version` file inside a snapshot tar archive.
+pub fn is_version_path(path: str) -> bool {
+    if !snapshot_tar_path_is_safe(path) { return false }
+    normalize_tar_rel_path(path) == "version"
+}

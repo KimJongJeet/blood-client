@@ -1,0 +1,751 @@
+/// Native Solana program `jsonParsed` decoders matching Solana's Agave 4.5 decoder byte-for-byte:
+/// Sysvars (all 11), System Nonce, Stake, Vote (V1/V3/V4), BPF Loader Upgradeable,
+/// Address Lookup Table, and Config (`validatorInfo`).
+/// Reference: `state/src/rpc/native.rs` and `state/src/rpc/native_accounts.jsonl`.
+namespace rpc_accounts
+
+priv const SLOTS_IN_HISTORY: u64 = 1_048_576 // 1024 * 1024
+priv const BUFFER_HEAD: u64 = 37
+priv const PROGRAM_DATA_HEAD: u64 = 45
+priv const TABLE_HEAD: u64 = 56
+
+priv const NATIVE_B58_ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+priv fn const_native_key(text: str) -> codec.Key {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit: u64 = 0
+        for k in 0..58 {
+            if NATIVE_B58_ALPHABET.byte(k) == c {
+                digit = k
+                break
+            }
+        }
+        for k in 0..32 {
+            let at = 31 - k
+            let sum = out[at].to_u64() * 58 + digit
+            out[at] = (sum & 0xff).to_u8()
+            digit = sum >> 8
+        }
+    }
+    codec.Key { bytes: out }
+}
+
+pub const VALIDATOR_INFO_ID: codec.Key = const_native_key("Va1idator1nfo111111111111111111111111111111")
+
+// ============================================================================
+// Bounds-Checked Bincode Cursor Helpers
+// ============================================================================
+
+priv fn bc_u8(data: [u8], mut pos: u64) -> Option<u8> {
+    if pos >= data.len() { return .None }
+    let v = data[pos]
+    pos += 1
+    .Some(v)
+}
+
+priv fn bc_bool(data: [u8], mut pos: u64) -> Option<bool> {
+    let .Some(b) = bc_u8(data, mut pos) else { return .None }
+    if b == 0u8 { .Some(false) } else if b == 1u8 { .Some(true) } else { .None }
+}
+
+priv fn bc_u16(data: [u8], mut pos: u64) -> Option<u16> {
+    if pos > data.len() || data.len() - pos < 2 { return .None }
+    let v = std.bytes.load_u16_le(data, pos)
+    pos += 2
+    .Some(v)
+}
+
+priv fn bc_u32(data: [u8], mut pos: u64) -> Option<u32> {
+    if pos > data.len() || data.len() - pos < 4 { return .None }
+    let v = std.bytes.load_u32_le(data, pos)
+    pos += 4
+    .Some(v)
+}
+
+priv fn bc_u64(data: [u8], mut pos: u64) -> Option<u64> {
+    if pos > data.len() || data.len() - pos < 8 { return .None }
+    let v = std.bytes.load_u64_le(data, pos)
+    pos += 8
+    .Some(v)
+}
+
+priv fn bc_i64(data: [u8], mut pos: u64) -> Option<i64> {
+    if pos > data.len() || data.len() - pos < 8 { return .None }
+    let v = std.bytes.load_i64_le(data, pos)
+    pos += 8
+    .Some(v)
+}
+
+priv fn bc_f64(data: [u8], mut pos: u64) -> Option<f64> {
+    let .Some(bits) = bc_u64(data, mut pos) else { return .None }
+    .Some(std.f64.from_bits(bits))
+}
+
+priv fn bc_key(data: [u8], mut pos: u64) -> Option<codec.Key> {
+    if pos > data.len() || data.len() - pos < 32 { return .None }
+    let bytes: [u8; 32] = [0u8; 32]
+    for i in 0..32 { bytes[i] = data[pos + i] }
+    pos += 32
+    .Some(codec.Key { bytes })
+}
+
+priv fn bc_opt_key(data: [u8], mut pos: u64) -> Option<Option<codec.Key>> {
+    let .Some(tag) = bc_u8(data, mut pos) else { return .None }
+    if tag == 0u8 {
+        .Some(.None)
+    } else if tag == 1u8 {
+        let .Some(k) = bc_key(data, mut pos) else { return .None }
+        .Some(.Some(k))
+    } else {
+        .None
+    }
+}
+
+priv fn bc_opt_u64(data: [u8], mut pos: u64) -> Option<Option<u64>> {
+    let .Some(tag) = bc_u8(data, mut pos) else { return .None }
+    if tag == 0u8 {
+        .Some(.None)
+    } else if tag == 1u8 {
+        let .Some(v) = bc_u64(data, mut pos) else { return .None }
+        .Some(.Some(v))
+    } else {
+        .None
+    }
+}
+
+priv fn bc_str(data: [u8], mut pos: u64) -> Option<str> {
+    let .Some(len) = bc_u64(data, mut pos) else { return .None }
+    if len > data.len() - pos { return .None }
+    let raw = data[pos..pos + len]
+    pos += len
+    if !std.bytes.is_valid_utf8(raw) { return .None }
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(raw)
+    try {
+        .Some(std.bytes.Bytes.into_str(move out)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn fee_calculator_json(lamports: u64) -> codec.JsonValue {
+    codec.JsonValue.Object([
+        ("lamportsPerSignature", codec.JsonValue.Str(codec.format_u64(lamports))),
+    ])
+}
+
+// ============================================================================
+// Sysvars (All 11)
+// ============================================================================
+
+priv fn decode_sysvar(key: codec.Key, data: [u8]) -> Option<(str, codec.JsonValue)> {
+    let pos: u64 = 0
+    if key == codec.SYSVAR_CLOCK_ID {
+        let .Some(slot) = bc_u64(data, mut pos) else { return .None }
+        let .Some(epoch_start) = bc_i64(data, mut pos) else { return .None }
+        let .Some(epoch) = bc_u64(data, mut pos) else { return .None }
+        let .Some(schedule_epoch) = bc_u64(data, mut pos) else { return .None }
+        let .Some(now) = bc_i64(data, mut pos) else { return .None }
+        return .Some(("clock", codec.JsonValue.Object([
+            ("epoch", codec.JsonValue.Uint(epoch)),
+            ("epochStartTimestamp", codec.JsonValue.Int(epoch_start)),
+            ("leaderScheduleEpoch", codec.JsonValue.Uint(schedule_epoch)),
+            ("slot", codec.JsonValue.Uint(slot)),
+            ("unixTimestamp", codec.JsonValue.Int(now)),
+        ])))
+    }
+    if key == codec.SYSVAR_EPOCH_SCHEDULE_ID {
+        let .Some(slots) = bc_u64(data, mut pos) else { return .None }
+        let .Some(offset) = bc_u64(data, mut pos) else { return .None }
+        let .Some(warmup) = bc_bool(data, mut pos) else { return .None }
+        let .Some(first_epoch) = bc_u64(data, mut pos) else { return .None }
+        let .Some(first_slot) = bc_u64(data, mut pos) else { return .None }
+        return .Some(("epochSchedule", codec.JsonValue.Object([
+            ("firstNormalEpoch", codec.JsonValue.Uint(first_epoch)),
+            ("firstNormalSlot", codec.JsonValue.Uint(first_slot)),
+            ("leaderScheduleSlotOffset", codec.JsonValue.Uint(offset)),
+            ("slotsPerEpoch", codec.JsonValue.Uint(slots)),
+            ("warmup", codec.JsonValue.Bool(warmup)),
+        ])))
+    }
+    if key == codec.SYSVAR_EPOCH_REWARDS_ID {
+        let .Some(height) = bc_u64(data, mut pos) else { return .None }
+        let .Some(partitions) = bc_u64(data, mut pos) else { return .None }
+        let .Some(parent_hash) = bc_key(data, mut pos) else { return .None }
+        if data.len() - pos < 16 { return .None }
+        let total_points = format_u128_le(data, pos)
+        pos += 16
+        let .Some(total_rewards) = bc_u64(data, mut pos) else { return .None }
+        let .Some(distributed_rewards) = bc_u64(data, mut pos) else { return .None }
+        let .Some(active) = bc_bool(data, mut pos) else { return .None }
+        return .Some(("epochRewards", codec.JsonValue.Object([
+            ("active", codec.JsonValue.Bool(active)),
+            ("distributedRewards", codec.JsonValue.Str(codec.format_u64(distributed_rewards))),
+            ("distributionStartingBlockHeight", codec.JsonValue.Uint(height)),
+            ("numPartitions", codec.JsonValue.Uint(partitions)),
+            ("parentBlockhash", codec.JsonValue.Str(codec.key_to_base58(parent_hash))),
+            ("totalPoints", codec.JsonValue.Str(move total_points)),
+            ("totalRewards", codec.JsonValue.Str(codec.format_u64(total_rewards))),
+        ])))
+    }
+    if key == codec.SYSVAR_FEES_ID {
+        let .Some(lamports) = bc_u64(data, mut pos) else { return .None }
+        return .Some(("fees", codec.JsonValue.Object([
+            ("feeCalculator", fee_calculator_json(lamports)),
+        ])))
+    }
+    if key == codec.SYSVAR_LAST_RESTART_SLOT_ID {
+        let .Some(slot) = bc_u64(data, mut pos) else { return .None }
+        return .Some(("lastRestartSlot", codec.JsonValue.Object([
+            ("lastRestartSlot", codec.JsonValue.Uint(slot)),
+        ])))
+    }
+    if key == codec.SYSVAR_RECENT_BLOCKHASHES_ID {
+        let .Some(count) = bc_u64(data, mut pos) else { return .None }
+        if count > (data.len() - pos) / 40 { return .None }
+        let items: Vec<codec.JsonValue> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let .Some(bh) = bc_key(data, mut pos) else { return .None }
+            let .Some(lamports) = bc_u64(data, mut pos) else { return .None }
+            items.push(codec.JsonValue.Object([
+                ("blockhash", codec.JsonValue.Str(codec.key_to_base58(bh))),
+                ("feeCalculator", fee_calculator_json(lamports)),
+            ]))
+        }
+        return .Some(("recentBlockhashes", codec.JsonValue.Array(move items)))
+    }
+    if key == codec.SYSVAR_RENT_ID {
+        // Requires 8-byte lamports_per_byte + 9 trailing bytes (exemption_threshold f64 + burn_percent u8).
+        if data.len() < 17 { return .None }
+        let lamports = std.bytes.load_u64_le(data, 0)
+        return .Some(("rent", codec.JsonValue.Object([
+            ("lamportsPerByte", codec.JsonValue.Str(codec.format_u64(lamports))),
+        ])))
+    }
+    if key == codec.SYSVAR_REWARDS_ID {
+        let .Some(point_value) = bc_f64(data, mut pos) else { return .None }
+        let .Some(_) = bc_f64(data, mut pos) else { return .None }
+        let pv_json = if codec.is_finite_f64(point_value) {
+            codec.JsonValue.Float(point_value)
+        } else {
+            codec.JsonValue.Null
+        }
+        return .Some(("rewards", codec.JsonValue.Object([
+            ("validatorPointValue", move pv_json),
+        ])))
+    }
+    if key == codec.SYSVAR_SLOT_HASHES_ID {
+        let .Some(count) = bc_u64(data, mut pos) else { return .None }
+        if count > (data.len() - pos) / 40 { return .None }
+        let items: Vec<codec.JsonValue> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let .Some(slot) = bc_u64(data, mut pos) else { return .None }
+            let .Some(h) = bc_key(data, mut pos) else { return .None }
+            items.push(codec.JsonValue.Object([
+                ("hash", codec.JsonValue.Str(codec.key_to_base58(h))),
+                ("slot", codec.JsonValue.Uint(slot)),
+            ]))
+        }
+        return .Some(("slotHashes", codec.JsonValue.Array(move items)))
+    }
+    if key == codec.SYSVAR_SLOT_HISTORY_ID {
+        let .Some(opt_tag) = bc_u8(data, mut pos) else { return .None }
+        if opt_tag != 1u8 { return .None }
+        let .Some(word_count) = bc_u64(data, mut pos) else { return .None }
+        let needed_words = SLOTS_IN_HISTORY / 64 // 16_384
+        if word_count < needed_words || word_count > (data.len() - pos) / 8 {
+            return .None
+        }
+        let words_start = pos
+        pos += word_count * 8
+        let .Some(bit_count) = bc_u64(data, mut pos) else { return .None }
+        let .Some(next_slot) = bc_u64(data, mut pos) else { return .None }
+        if bit_count < SLOTS_IN_HISTORY {
+            return .None
+        }
+        let bits = std.bytes.Bytes.with_capacity(SLOTS_IN_HISTORY)
+        for w_idx in 0..needed_words {
+            let w = std.bytes.load_u64_le(data, words_start + w_idx * 8)
+            for b in 0..64 {
+                bits.push_byte(if ((w >> b) & 1u64) == 1u64 { '1' } else { '0' })
+            }
+        }
+        let bits_str = std.bytes.Bytes.into_str(move bits) ?? ""
+        return .Some(("slotHistory", codec.JsonValue.Object([
+            ("bits", codec.JsonValue.Str(move bits_str)),
+            ("nextSlot", codec.JsonValue.Uint(next_slot)),
+        ])))
+    }
+    if key == codec.SYSVAR_STAKE_HISTORY_ID {
+        let .Some(count) = bc_u64(data, mut pos) else { return .None }
+        if count > (data.len() - pos) / 32 { return .None }
+        let items: Vec<codec.JsonValue> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let .Some(epoch) = bc_u64(data, mut pos) else { return .None }
+            let .Some(effective) = bc_u64(data, mut pos) else { return .None }
+            let .Some(activating) = bc_u64(data, mut pos) else { return .None }
+            let .Some(deactivating) = bc_u64(data, mut pos) else { return .None }
+            items.push(codec.JsonValue.Object([
+                ("epoch", codec.JsonValue.Uint(epoch)),
+                ("stakeHistory", codec.JsonValue.Object([
+                    ("activating", codec.JsonValue.Uint(activating)),
+                    ("deactivating", codec.JsonValue.Uint(deactivating)),
+                    ("effective", codec.JsonValue.Uint(effective)),
+                ])),
+            ]))
+        }
+        return .Some(("stakeHistory", codec.JsonValue.Array(move items)))
+    }
+    .None
+}
+
+// ============================================================================
+// System Nonce
+// ============================================================================
+
+priv fn decode_nonce(data: [u8]) -> Option<(str, codec.JsonValue)> {
+    let pos: u64 = 0
+    let .Some(version) = bc_u32(data, mut pos) else { return .None }
+    let .Some(state) = bc_u32(data, mut pos) else { return .None }
+    let .Some(authority) = bc_key(data, mut pos) else { return .None }
+    let .Some(blockhash) = bc_key(data, mut pos) else { return .None }
+    let .Some(lamports) = bc_u64(data, mut pos) else { return .None }
+    if version > 1u32 || state != 1u32 {
+        return .None
+    }
+    .Some(("initialized", codec.JsonValue.Object([
+        ("authority", codec.JsonValue.Str(codec.key_to_base58(authority))),
+        ("blockhash", codec.JsonValue.Str(codec.key_to_base58(blockhash))),
+        ("feeCalculator", fee_calculator_json(lamports)),
+    ])))
+}
+
+// ============================================================================
+// Stake Program
+// ============================================================================
+
+priv fn decode_stake(data: [u8]) -> Option<(str, codec.JsonValue)> {
+    let pos: u64 = 0
+    let .Some(tag) = bc_u32(data, mut pos) else { return .None }
+    if tag == 0u32 {
+        return .Some(("uninitialized", codec.JsonValue.Null))
+    }
+    if tag == 3u32 {
+        return .Some(("rewardsPool", codec.JsonValue.Null))
+    }
+    if tag != 1u32 && tag != 2u32 {
+        return .None
+    }
+    let .Some(reserve) = bc_u64(data, mut pos) else { return .None }
+    let .Some(staker) = bc_key(data, mut pos) else { return .None }
+    let .Some(withdrawer) = bc_key(data, mut pos) else { return .None }
+    let .Some(lockup_time) = bc_i64(data, mut pos) else { return .None }
+    let .Some(lockup_epoch) = bc_u64(data, mut pos) else { return .None }
+    let .Some(custodian) = bc_key(data, mut pos) else { return .None }
+
+    let stake_val: codec.JsonValue = if tag == 1u32 {
+        codec.JsonValue.Null
+    } else {
+        let .Some(voter) = bc_key(data, mut pos) else { return .None }
+        let .Some(lamports) = bc_u64(data, mut pos) else { return .None }
+        let .Some(act_epoch) = bc_u64(data, mut pos) else { return .None }
+        let .Some(deact_epoch) = bc_u64(data, mut pos) else { return .None }
+        let .Some(_reserved) = bc_u64(data, mut pos) else { return .None }
+        let .Some(credits_obs) = bc_u64(data, mut pos) else { return .None }
+        let .Some(_flags) = bc_u8(data, mut pos) else { return .None }
+        codec.JsonValue.Object([
+            ("creditsObserved", codec.JsonValue.Uint(credits_obs)),
+            ("delegation", codec.JsonValue.Object([
+                ("activationEpoch", codec.JsonValue.Str(codec.format_u64(act_epoch))),
+                ("deactivationEpoch", codec.JsonValue.Str(codec.format_u64(deact_epoch))),
+                ("stake", codec.JsonValue.Str(codec.format_u64(lamports))),
+                ("voter", codec.JsonValue.Str(codec.key_to_base58(voter))),
+            ])),
+        ])
+    }
+
+    let meta_json = codec.JsonValue.Object([
+        ("authorized", codec.JsonValue.Object([
+            ("staker", codec.JsonValue.Str(codec.key_to_base58(staker))),
+            ("withdrawer", codec.JsonValue.Str(codec.key_to_base58(withdrawer))),
+        ])),
+        ("lockup", codec.JsonValue.Object([
+            ("custodian", codec.JsonValue.Str(codec.key_to_base58(custodian))),
+            ("epoch", codec.JsonValue.Uint(lockup_epoch)),
+            ("unixTimestamp", codec.JsonValue.Int(lockup_time)),
+        ])),
+        ("rentExemptReserve", codec.JsonValue.Str(codec.format_u64(reserve))),
+    ])
+
+    let kind = if tag == 1u32 { "initialized" } else { "delegated" }
+    .Some((kind, codec.JsonValue.Object([
+        ("meta", move meta_json),
+        ("stake", move stake_val),
+    ])))
+}
+
+// ============================================================================
+// Vote Program (V1, V3, V4)
+// ============================================================================
+
+priv fn decode_vote(key: codec.Key, data: [u8]) -> Option<(str, codec.JsonValue)> {
+    let pos: u64 = 0
+    let .Some(version) = bc_u32(data, mut pos) else { return .None }
+    if version == 0u32 || version > 3u32 {
+        return .None
+    }
+
+    let .Some(node) = bc_key(data, mut pos) else { return .None }
+    let .Some(withdrawer) = bc_key(data, mut pos) else { return .None }
+
+    let collector_inf: codec.Key = key
+    let collector_rev: codec.Key = node
+    let comm_inf_bps: u16 = 0u16
+    let comm_rev_bps: u16 = 10_000u16
+    let pending_rewards: u64 = 0u64
+    let bls_key_b58: Option<str> = .None
+
+    if version == 3u32 {
+        // V4
+        let .Some(c0) = bc_key(data, mut pos) else { return .None }
+        let .Some(c1) = bc_key(data, mut pos) else { return .None }
+        let .Some(b0) = bc_u16(data, mut pos) else { return .None }
+        let .Some(b1) = bc_u16(data, mut pos) else { return .None }
+        let .Some(pr) = bc_u64(data, mut pos) else { return .None }
+        let .Some(bls_tag) = bc_u8(data, mut pos) else { return .None }
+        if bls_tag == 1u8 {
+            if data.len() - pos < 48 { return .None }
+            let bls_slice = data[pos..pos + 48]
+            pos += 48
+            bls_key_b58 = .Some(codec.base58_encode(bls_slice))
+        } else if bls_tag != 0u8 {
+            return .None
+        }
+        collector_inf = c0
+        collector_rev = c1
+        comm_inf_bps = b0
+        comm_rev_bps = b1
+        pending_rewards = pr
+    } else {
+        // V1 (tag 1) or V3 (tag 2)
+        let .Some(comm_pct) = bc_u8(data, mut pos) else { return .None }
+        comm_inf_bps = comm_pct.to_u16() * 100u16
+        comm_rev_bps = 10_000u16
+    }
+
+    // Votes list
+    let .Some(vote_count) = bc_u64(data, mut pos) else { return .None }
+    let vote_elem_size: u64 = if version == 1u32 { 12u64 } else { 13u64 }
+    if vote_count > (data.len() - pos) / vote_elem_size { return .None }
+    let votes_json: Vec<codec.JsonValue> = Vec.with_capacity(vote_count)
+    for _ in 0..vote_count {
+        let latency: u8 = if version == 1u32 {
+            0u8
+        } else {
+            let .Some(l) = bc_u8(data, mut pos) else { return .None }
+            l
+        }
+        let .Some(slot) = bc_u64(data, mut pos) else { return .None }
+        let .Some(conf_count) = bc_u32(data, mut pos) else { return .None }
+        votes_json.push(codec.JsonValue.Object([
+            ("confirmationCount", codec.JsonValue.Uint(conf_count.to_u64())),
+            ("latency", codec.JsonValue.Uint(latency.to_u64())),
+            ("slot", codec.JsonValue.Uint(slot)),
+        ]))
+    }
+
+    // rootSlot: Option<u64>
+    let .Some(root_opt) = bc_opt_u64(data, mut pos) else { return .None }
+
+    // authorizedVoters: BTreeMap<u64, Key> (last-write-wins deduplication, sorted by epoch ascending)
+    let .Some(voter_count) = bc_u64(data, mut pos) else { return .None }
+    if voter_count > (data.len() - pos) / 40 { return .None }
+    let voters_map: Map<u64, codec.Key> = Map.with_capacity(voter_count)
+    for _ in 0..voter_count {
+        let .Some(ep) = bc_u64(data, mut pos) else { return .None }
+        let .Some(vk) = bc_key(data, mut pos) else { return .None }
+        voters_map.insert(ep, vk)
+    }
+    let voter_epochs: Vec<u64> = Vec.with_capacity(voters_map.len())
+    for ep in voters_map.keys_view() {
+        voter_epochs.push(ep)
+    }
+    voter_epochs.sort_u64()
+    let voters_json: Vec<codec.JsonValue> = Vec.with_capacity(voter_epochs.len())
+    for ep in voter_epochs {
+        if voters_map.lookup(ep) is .Some(vk) {
+            voters_json.push(codec.JsonValue.Object([
+                ("authorizedVoter", codec.JsonValue.Str(codec.key_to_base58(vk))),
+                ("epoch", codec.JsonValue.Uint(ep)),
+            ]))
+        }
+    }
+
+    // Skip `_prior_voters` for V1 and V3: 32 * (Key(32) + u64(8) + u64(8)) + u64(8) + bool(1) = 1545 bytes.
+    if version != 3u32 {
+        let prior_array_bytes: u64 = 32 * 48 + 8 // 1544 bytes
+        if data.len() - pos < prior_array_bytes + 1 { return .None }
+        pos += prior_array_bytes
+        let .Some(_is_empty) = bc_bool(data, mut pos) else { return .None }
+    }
+
+    // epochCredits: Vec<(u64, u64, u64)>
+    let .Some(credit_count) = bc_u64(data, mut pos) else { return .None }
+    if credit_count > (data.len() - pos) / 24 { return .None }
+    let credits_json: Vec<codec.JsonValue> = Vec.with_capacity(credit_count)
+    for _ in 0..credit_count {
+        let .Some(ep) = bc_u64(data, mut pos) else { return .None }
+        let .Some(end_c) = bc_u64(data, mut pos) else { return .None }
+        let .Some(prev_c) = bc_u64(data, mut pos) else { return .None }
+        credits_json.push(codec.JsonValue.Object([
+            ("credits", codec.JsonValue.Str(codec.format_u64(end_c))),
+            ("epoch", codec.JsonValue.Uint(ep)),
+            ("previousCredits", codec.JsonValue.Str(codec.format_u64(prev_c))),
+        ]))
+    }
+
+    // lastTimestamp: (u64, i64)
+    let .Some(ts_slot) = bc_u64(data, mut pos) else { return .None }
+    let .Some(ts_time) = bc_i64(data, mut pos) else { return .None }
+
+    // commission percent = div_ceil(comm_inf_bps, 100).min(255)
+    let comm_ceil = (comm_inf_bps.to_u64() + 99u64) / 100u64
+    let comm_pct: u64 = if comm_ceil > 255u64 { 255u64 } else { comm_ceil }
+
+    let bls_val: codec.JsonValue = match bls_key_b58 {
+        .Some(s) => codec.JsonValue.Str(move s),
+        .None => codec.JsonValue.Null,
+    }
+    let root_val: codec.JsonValue = match root_opt {
+        .Some(r) => codec.JsonValue.Uint(r),
+        .None => codec.JsonValue.Null,
+    }
+
+    .Some(("vote", codec.JsonValue.Object([
+        ("authorizedVoters", codec.JsonValue.Array(move voters_json)),
+        ("authorizedWithdrawer", codec.JsonValue.Str(codec.key_to_base58(withdrawer))),
+        ("blockRevenueCollector", codec.JsonValue.Str(codec.key_to_base58(collector_rev))),
+        ("blockRevenueCommissionBps", codec.JsonValue.Uint(comm_rev_bps.to_u64())),
+        ("blsPubkeyCompressed", move bls_val),
+        ("commission", codec.JsonValue.Uint(comm_pct)),
+        ("epochCredits", codec.JsonValue.Array(move credits_json)),
+        ("inflationRewardsCollector", codec.JsonValue.Str(codec.key_to_base58(collector_inf))),
+        ("inflationRewardsCommissionBps", codec.JsonValue.Uint(comm_inf_bps.to_u64())),
+        ("lastTimestamp", codec.JsonValue.Object([
+            ("slot", codec.JsonValue.Uint(ts_slot)),
+            ("timestamp", codec.JsonValue.Int(ts_time)),
+        ])),
+        ("nodePubkey", codec.JsonValue.Str(codec.key_to_base58(node))),
+        ("pendingDelegatorRewards", codec.JsonValue.Str(codec.format_u64(pending_rewards))),
+        ("priorVoters", codec.JsonValue.Array([])),
+        ("rootSlot", move root_val),
+        ("votes", codec.JsonValue.Array(move votes_json)),
+    ])))
+}
+
+// ============================================================================
+// BPF Loader Upgradeable
+// ============================================================================
+
+priv fn decode_bpf_upgradeable(data: [u8]) -> Option<(str, codec.JsonValue)> {
+    let pos: u64 = 0
+    let .Some(tag) = bc_u32(data, mut pos) else { return .None }
+    if tag == 0u32 {
+        return .Some(("uninitialized", codec.JsonValue.Null))
+    }
+    if tag == 1u32 {
+        let .Some(auth_opt) = bc_opt_key(data, mut pos) else { return .None }
+        if data.len() < BUFFER_HEAD { return .None }
+        let code_b64 = codec.base64_encode(data[BUFFER_HEAD..data.len()])
+        let auth_val: codec.JsonValue = match auth_opt {
+            .Some(k) => codec.JsonValue.Str(codec.key_to_base58(k)),
+            .None => codec.JsonValue.Null,
+        }
+        return .Some(("buffer", codec.JsonValue.Object([
+            ("authority", move auth_val),
+            ("data", codec.JsonValue.Array([
+                codec.JsonValue.Str(move code_b64),
+                codec.JsonValue.Str("base64"),
+            ])),
+        ])))
+    }
+    if tag == 2u32 {
+        let .Some(program_data) = bc_key(data, mut pos) else { return .None }
+        return .Some(("program", codec.JsonValue.Object([
+            ("programData", codec.JsonValue.Str(codec.key_to_base58(program_data))),
+        ])))
+    }
+    if tag == 3u32 {
+        let .Some(slot) = bc_u64(data, mut pos) else { return .None }
+        let .Some(auth_opt) = bc_opt_key(data, mut pos) else { return .None }
+        if data.len() < PROGRAM_DATA_HEAD { return .None }
+        let code_b64 = codec.base64_encode(data[PROGRAM_DATA_HEAD..data.len()])
+        let auth_val: codec.JsonValue = match auth_opt {
+            .Some(k) => codec.JsonValue.Str(codec.key_to_base58(k)),
+            .None => codec.JsonValue.Null,
+        }
+        return .Some(("programData", codec.JsonValue.Object([
+            ("authority", move auth_val),
+            ("data", codec.JsonValue.Array([
+                codec.JsonValue.Str(move code_b64),
+                codec.JsonValue.Str("base64"),
+            ])),
+            ("slot", codec.JsonValue.Uint(slot)),
+        ])))
+    }
+    .None
+}
+
+// ============================================================================
+// Address Lookup Table
+// ============================================================================
+
+priv fn decode_lookup_table(data: [u8]) -> Option<(str, codec.JsonValue)> {
+    let pos: u64 = 0
+    let .Some(tag) = bc_u32(data, mut pos) else { return .None }
+    if tag == 0u32 {
+        return .Some(("uninitialized", codec.JsonValue.Null))
+    }
+    if tag != 1u32 {
+        return .None
+    }
+    let .Some(deactivation_slot) = bc_u64(data, mut pos) else { return .None }
+    let .Some(last_extended_slot) = bc_u64(data, mut pos) else { return .None }
+    let .Some(start_index) = bc_u8(data, mut pos) else { return .None }
+    let .Some(authority_opt) = bc_opt_key(data, mut pos) else { return .None }
+    let .Some(_padding) = bc_u16(data, mut pos) else { return .None }
+    if data.len() < TABLE_HEAD {
+        return .None
+    }
+    let addr_bytes = data.len() - TABLE_HEAD
+    if addr_bytes % 32 != 0 {
+        return .None
+    }
+    let count = addr_bytes / 32
+    let addrs: Vec<codec.JsonValue> = Vec.with_capacity(count)
+    for i in 0..count {
+        let off = TABLE_HEAD + i * 32
+        let k_bytes: [u8; 32] = [0u8; 32]
+        for j in 0..32 { k_bytes[j] = data[off + j] }
+        addrs.push(codec.JsonValue.Str(codec.key_to_base58(codec.Key { bytes: k_bytes })))
+    }
+    let info: Vec<(str, codec.JsonValue)> = [
+        ("addresses", codec.JsonValue.Array(move addrs)),
+    ]
+    if authority_opt is .Some(auth) {
+        info.push(("authority", codec.JsonValue.Str(codec.key_to_base58(auth))))
+    }
+    info.push(("deactivationSlot", codec.JsonValue.Str(codec.format_u64(deactivation_slot))))
+    info.push(("lastExtendedSlot", codec.JsonValue.Str(codec.format_u64(last_extended_slot))))
+    info.push(("lastExtendedSlotStartIndex", codec.JsonValue.Uint(start_index.to_u64())))
+    .Some(("lookupTable", codec.JsonValue.Object(move info)))
+}
+
+// ============================================================================
+// Config Program (`validatorInfo`)
+// ============================================================================
+
+priv fn decode_validator_info(data: [u8]) -> Option<(str, codec.JsonValue)> {
+    let r = std.bytes.Reader.new(data)
+    let count = try { codec.read_short_vec_len(mut r)? } catch { _ => return .None }
+    let pos = r.pos()
+    if count == 0 || count > (data.len() - pos) / 33 {
+        return .None
+    }
+    let keys_json: Vec<codec.JsonValue> = Vec.with_capacity(count)
+    let first_key = codec.Key.zero()
+    for idx in 0..count {
+        let .Some(k) = bc_key(data, mut pos) else { return .None }
+        let .Some(signer) = bc_bool(data, mut pos) else { return .None }
+        if idx == 0 {
+            first_key = k
+        }
+        keys_json.push(codec.JsonValue.Object([
+            ("pubkey", codec.JsonValue.Str(codec.key_to_base58(k))),
+            ("signer", codec.JsonValue.Bool(signer)),
+        ]))
+    }
+    if first_key != VALIDATOR_INFO_ID {
+        return .None
+    }
+    let .Some(text) = bc_str(data, mut pos) else { return .None }
+    let text_bytes = std.bytes.of_str(text)
+    let config_data = try {
+        codec.json_parse(text_bytes.view_of())?
+    } catch {
+        _ => return .None,
+    }
+    .Some(("validatorInfo", codec.JsonValue.Object([
+        ("configData", move config_data),
+        ("keys", codec.JsonValue.Array(move keys_json)),
+    ])))
+}
+
+// ============================================================================
+// Native Program Dispatch Entrypoint
+// ============================================================================
+
+/// Decodes a native Solana program account into `{ "parsed": ..., "program": ..., "space": N }`.
+/// Returns `.None` if the account is empty, unknown, or cannot be parsed cleanly.
+pub fn decode_native_json_parsed(
+    key: codec.Key,
+    owner: codec.Key,
+    data: [u8],
+) -> Option<codec.JsonValue> {
+    if data.is_empty() {
+        return .None
+    }
+    let (program, words_opt): (str, Option<(str, codec.JsonValue)>) = if owner == codec.SYSVAR_OWNER_ID {
+        ("sysvar", decode_sysvar(key, data))
+    } else if owner == codec.SYSTEM_PROGRAM_ID {
+        ("nonce", decode_nonce(data))
+    } else if owner == codec.STAKE_PROGRAM_ID {
+        ("stake", decode_stake(data))
+    } else if owner == codec.VOTE_PROGRAM_ID {
+        ("vote", decode_vote(key, data))
+    } else if owner == codec.BPF_LOADER_UPGRADEABLE {
+        ("bpf-upgradeable-loader", decode_bpf_upgradeable(data))
+    } else if owner == codec.ALT_PROGRAM_ID {
+        ("address-lookup-table", decode_lookup_table(data))
+    } else if owner == codec.CONFIG_PROGRAM_ID {
+        ("config", decode_validator_info(data))
+    } else if key == codec.Key.zero() && (
+        owner == codec.SYSVAR_CLOCK_ID
+        || owner == codec.SYSVAR_RENT_ID
+        || owner == codec.SYSVAR_EPOCH_SCHEDULE_ID
+        || owner == codec.SYSVAR_EPOCH_REWARDS_ID
+        || owner == codec.SYSVAR_FEES_ID
+        || owner == codec.SYSVAR_LAST_RESTART_SLOT_ID
+        || owner == codec.SYSVAR_RECENT_BLOCKHASHES_ID
+        || owner == codec.SYSVAR_REWARDS_ID
+        || owner == codec.SYSVAR_SLOT_HASHES_ID
+        || owner == codec.SYSVAR_SLOT_HISTORY_ID
+        || owner == codec.SYSVAR_STAKE_HISTORY_ID
+    ) {
+        // Convenience for callers passing a specific sysvar ID directly to 3-arg `parse_account_json_parsed`.
+        ("sysvar", decode_sysvar(owner, data))
+    } else {
+        return .None
+    }
+
+    let .Some((kind, info)) = words_opt else {
+        return .None
+    }
+    let parsed = if info.is_null() {
+        codec.JsonValue.Object([
+            ("type", codec.JsonValue.Str(kind)),
+        ])
+    } else {
+        codec.JsonValue.Object([
+            ("info", move info),
+            ("type", codec.JsonValue.Str(kind)),
+        ])
+    }
+    .Some(codec.JsonValue.Object([
+        ("parsed", move parsed),
+        ("program", codec.JsonValue.Str(program)),
+        ("space", codec.JsonValue.Uint(data.len())),
+    ]))
+}

@@ -1,0 +1,735 @@
+/// Per-socket & global WebSocket outbox backpressure engine (`state/src/events/outbox.rs`)
+/// plus rolling `LowestFees` (`state/src/events/lowest_fees.rs`), `FeeOracle`, and `TipFloorOracle`.
+///
+/// Slow-reader invariant (`docs/rpc.md` Section 8):
+/// NEVER drop single messages in silence. Once a socket's queued outbox would exceed
+/// `MAX_OUTBOX_BYTES` (64 MiB), or `GLOBAL_PRESSURE_SOCKET_CAP` (16 MiB) while total queued
+/// bytes across all sockets exceed `GLOBAL_OUTBOX_PRESSURE_BYTES` (4 GiB), the socket is
+/// permanently marked `cutoff = true` (`StreamError.SlowReaderCutoff`) so the server disconnects
+/// it cleanly with WebSocket close code 1008 (`POLICY`).
+namespace streams
+
+/// Global outbox pressure threshold across all connected sockets (4 GiB).
+pub const GLOBAL_OUTBOX_PRESSURE_BYTES: u64 = 4_294_967_296
+/// Per-socket cap applied when total queued bytes exceed `GLOBAL_OUTBOX_PRESSURE_BYTES` (16 MiB).
+pub const GLOBAL_PRESSURE_SOCKET_CAP: u64 = 16_777_216
+/// Fixed per-message accounting overhead (matches `state/src/events/outbox.rs`).
+pub const OUTBOX_PER_MESSAGE_OVERHEAD: u64 = 128
+
+/// Rolling slot window for `LowestFees` and `FeeOracle`.
+pub const FEE_ORACLE_WINDOW_SLOTS: u64 = 150
+/// Rolling recent-slot window for smooth median priority-fee tiers.
+pub const FEE_ORACLE_TIER_WINDOW_SLOTS: u64 = 20
+/// Maximum tracked writable accounts in `FeeOracle` before O(1) FIFO eviction.
+pub const FEE_ORACLE_MAX_ACCOUNTS: u64 = 4_096
+/// Rolling slot window for `TipFloorOracle`.
+pub const TIP_ORACLE_WINDOW_SLOTS: u64 = 30
+
+// ============================================================================
+// Global & Per-Socket Outbox Backpressure
+// ============================================================================
+
+/// Tracks total queued outbound bytes across all active WebSocket sockets.
+pub struct GlobalOutboxTracker {
+    pub total_bytes: u64
+    pub pressure_limit: u64
+    pub pressure_socket_cap: u64
+}
+
+pub fn GlobalOutboxTracker.new() -> GlobalOutboxTracker {
+    GlobalOutboxTracker {
+        total_bytes: 0,
+        pressure_limit: GLOBAL_OUTBOX_PRESSURE_BYTES,
+        pressure_socket_cap: GLOBAL_PRESSURE_SOCKET_CAP,
+    }
+}
+
+pub fn GlobalOutboxTracker.with_limits(pressure_limit: u64, pressure_socket_cap: u64) -> GlobalOutboxTracker {
+    GlobalOutboxTracker {
+        total_bytes: 0,
+        pressure_limit,
+        pressure_socket_cap,
+    }
+}
+
+pub fn GlobalOutboxTracker.under_pressure(g: GlobalOutboxTracker, added_bytes: u64) -> bool {
+    g.total_bytes.saturating_add(added_bytes) > g.pressure_limit
+}
+
+priv struct OutboxMessage {
+    text: str
+    accounted_bytes: u64
+    holds_rpc_slot: bool
+}
+
+/// Per-socket bounded outbound message queue with exact byte accounting, global pressure
+/// squeeze, unary RPC concurrency slot tracking (`MAX_WS_CONCURRENT_RPC = 16`), and
+/// strict no-silent-drop slow-reader cutoff.
+pub struct SocketOutbox {
+    pub max_bytes: u64
+    pub queued_bytes: u64
+    pub cutoff: bool
+    pub closed: bool
+    pub in_flight_rpc: u64
+    pub max_concurrent_rpc: u64
+    priv queue: std.VecDeque<OutboxMessage>
+    priv in_hand_bytes: u64
+    priv in_hand_holds_rpc: bool
+}
+
+pub fn SocketOutbox.new(max_bytes: u64) -> SocketOutbox {
+    SocketOutbox {
+        max_bytes,
+        queued_bytes: 0,
+        cutoff: false,
+        closed: false,
+        in_flight_rpc: 0,
+        max_concurrent_rpc: MAX_WS_CONCURRENT_RPC,
+        queue: std.VecDeque.new(),
+        in_hand_bytes: 0,
+        in_hand_holds_rpc: false,
+    }
+}
+
+pub fn SocketOutbox.len(o: SocketOutbox) -> u64 {
+    o.queue.len()
+}
+
+pub fn SocketOutbox.is_empty(o: SocketOutbox) -> bool {
+    o.queue.is_empty()
+}
+
+pub fn SocketOutbox.is_cutoff(o: SocketOutbox) -> bool {
+    o.cutoff
+}
+
+/// Effective byte cap for this socket given current global outbox pressure.
+priv fn effective_socket_cap(o: SocketOutbox, g: GlobalOutboxTracker, added_bytes: u64) -> u64 {
+    if g.under_pressure(added_bytes) {
+        std.num.min(o.max_bytes, g.pressure_socket_cap)
+    } else {
+        o.max_bytes
+    }
+}
+
+/// Releases whatever message was most recently handed to the socket writer (`in_hand`).
+priv fn release_in_hand(mut o: SocketOutbox, mut g: GlobalOutboxTracker) {
+    if o.in_hand_bytes > 0 {
+        o.queued_bytes = o.queued_bytes.saturating_sub(o.in_hand_bytes)
+        g.total_bytes = g.total_bytes.saturating_sub(o.in_hand_bytes)
+        o.in_hand_bytes = 0
+    }
+    if o.in_hand_holds_rpc {
+        o.in_flight_rpc = o.in_flight_rpc.saturating_sub(1)
+        o.in_hand_holds_rpc = false
+    }
+}
+
+/// Enqueues one subscription notification or outbound text frame into `o`.
+///
+/// Rules:
+/// - If `o` is already closed or `cutoff`, immediately fails `StreamError.SlowReaderCutoff`.
+/// - One single oversized message is permitted when `o.queued_bytes == 0` so a fast reader can
+///   still receive a giant block notification (`outbox.rs` invariant).
+/// - Otherwise, if `o.queued_bytes + bytes > effective_cap`, marks `o.cutoff = true` and fails
+///   `StreamError.SlowReaderCutoff`. NEVER drops a single message silently!
+pub fn SocketOutbox.try_send(
+    mut o: SocketOutbox,
+    mut g: GlobalOutboxTracker,
+    text: str,
+) fails { StreamError } {
+    if o.closed || o.cutoff {
+        o.cutoff = true
+        fail StreamError.SlowReaderCutoff
+    }
+    let bytes = text.len().saturating_add(OUTBOX_PER_MESSAGE_OVERHEAD)
+    let limit = effective_socket_cap(o, g, bytes)
+    if o.queued_bytes > 0 && (bytes > limit || o.queued_bytes > limit - bytes) {
+        o.cutoff = true
+        fail StreamError.SlowReaderCutoff
+    }
+    o.queued_bytes = o.queued_bytes.saturating_add(bytes)
+    g.total_bytes = g.total_bytes.saturating_add(bytes)
+    o.queue.push_back(OutboxMessage {
+        text: text.clone(),
+        accounted_bytes: bytes,
+        holds_rpc_slot: false,
+    })
+}
+
+/// Checks whether there is room to accept an inbound unary RPC question of `req_bytes`
+/// without exceeding per-socket / global outbox caps or `MAX_WS_CONCURRENT_RPC`.
+pub fn SocketOutbox.can_accept_rpc(o: SocketOutbox, g: GlobalOutboxTracker, req_bytes: u64) -> bool {
+    if o.closed || o.cutoff {
+        return false
+    }
+    if o.in_flight_rpc >= o.max_concurrent_rpc {
+        return false
+    }
+    let bytes = req_bytes.saturating_add(OUTBOX_PER_MESSAGE_OVERHEAD)
+    let limit = effective_socket_cap(o, g, bytes)
+    if o.queued_bytes == 0 {
+        return true
+    }
+    bytes <= limit && o.queued_bytes <= limit - bytes
+}
+
+/// Reserves one concurrent unary RPC slot (`in_flight_rpc < max_concurrent_rpc`).
+pub fn SocketOutbox.acquire_rpc_slot(mut o: SocketOutbox) -> bool {
+    if o.closed || o.cutoff || o.in_flight_rpc >= o.max_concurrent_rpc {
+        return false
+    }
+    o.in_flight_rpc += 1
+    true
+}
+
+/// Releases a concurrent unary RPC slot if a request finished without queuing an answer.
+pub fn SocketOutbox.release_rpc_slot(mut o: SocketOutbox) {
+    o.in_flight_rpc = o.in_flight_rpc.saturating_sub(1)
+}
+
+/// Enqueues a unary RPC answer whose concurrency slot stays held until the socket finishes
+/// sending it (`an_answer_keeps_the_place_of_its_question_until_it_is_taken` in `outbox.rs`).
+pub fn SocketOutbox.enqueue_answer(
+    mut o: SocketOutbox,
+    mut g: GlobalOutboxTracker,
+    text: str,
+    holds_rpc_slot: bool,
+) fails { StreamError } {
+    if o.closed || o.cutoff {
+        if holds_rpc_slot {
+            o.in_flight_rpc = o.in_flight_rpc.saturating_sub(1)
+        }
+        fail StreamError.SlowReaderCutoff
+    }
+    let bytes = text.len().saturating_add(OUTBOX_PER_MESSAGE_OVERHEAD)
+    // Under global pressure, large unanswered replies also trip cutoff if socket already exceeds LITTLE.
+    if g.under_pressure(bytes) && o.queued_bytes > g.pressure_socket_cap {
+        if holds_rpc_slot {
+            o.in_flight_rpc = o.in_flight_rpc.saturating_sub(1)
+        }
+        o.cutoff = true
+        fail StreamError.SlowReaderCutoff
+    }
+    o.queued_bytes = o.queued_bytes.saturating_add(bytes)
+    g.total_bytes = g.total_bytes.saturating_add(bytes)
+    o.queue.push_back(OutboxMessage {
+        text: text.clone(),
+        accounted_bytes: bytes,
+        holds_rpc_slot,
+    })
+}
+
+/// Pops the next queued frame for transmission. Its byte accounting and RPC permit stay held
+/// in `in_hand` until the next `pop_next` or `ack_sent` call (matching `outbox.rs`).
+pub fn SocketOutbox.pop_next(mut o: SocketOutbox, mut g: GlobalOutboxTracker) -> Option<str> {
+    release_in_hand(mut o, mut g)
+    let .Some(msg) = o.queue.pop_front() else {
+        return .None
+    }
+    o.in_hand_bytes = msg.accounted_bytes
+    o.in_hand_holds_rpc = msg.holds_rpc_slot
+    .Some(move msg.text)
+}
+
+/// Marks the currently transmitting `in_hand` message as fully flushed to the peer,
+/// immediately releasing its byte quota and RPC concurrency slot.
+pub fn SocketOutbox.ack_sent(mut o: SocketOutbox, mut g: GlobalOutboxTracker) {
+    release_in_hand(mut o, mut g)
+}
+
+/// Pops and immediately acknowledges all currently queued messages in FIFO order.
+pub fn SocketOutbox.drain_all(mut o: SocketOutbox, mut g: GlobalOutboxTracker) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(o.queue.len())
+    while o.pop_next(mut g) is .Some(msg) {
+        out.push(move msg)
+    }
+    o.ack_sent(mut g)
+    out
+}
+
+/// Closes the outbox and returns ALL held bytes to `g.total_bytes` (zero byte leak).
+pub fn SocketOutbox.close_and_release(mut o: SocketOutbox, mut g: GlobalOutboxTracker) {
+    release_in_hand(mut o, mut g)
+    while o.queue.pop_front() is .Some(msg) {
+        o.queued_bytes = o.queued_bytes.saturating_sub(msg.accounted_bytes)
+        g.total_bytes = g.total_bytes.saturating_sub(msg.accounted_bytes)
+        if msg.holds_rpc_slot {
+            o.in_flight_rpc = o.in_flight_rpc.saturating_sub(1)
+        }
+    }
+    if o.queued_bytes > 0 {
+        g.total_bytes = g.total_bytes.saturating_sub(o.queued_bytes)
+        o.queued_bytes = 0
+    }
+    o.in_flight_rpc = 0
+    o.closed = true
+}
+
+// ============================================================================
+// LowestFees (150-slot rolling ring, exact match to state/src/events/lowest_fees.rs)
+// ============================================================================
+
+priv struct LowestFeeBlock {
+    slot: u64
+    lowest: u64
+    of_accounts: Map<codec.Key, u64>
+}
+
+/// Tracks the lowest priority-fee price per compute unit (micro-lamports) globally and per
+/// written account across the last 150 blocks.
+pub struct LowestFees {
+    priv blocks: std.VecDeque<LowestFeeBlock>
+}
+
+pub fn LowestFees.new() -> LowestFees {
+    LowestFees { blocks: std.VecDeque.new() }
+}
+
+/// Records `(cu_price_micro_lamports, written_keys)` for every transaction in `slot`.
+/// Empty blocks and out-of-order / duplicate older slots are ignored.
+pub fn LowestFees.record_block(mut lf: LowestFees, slot: u64, fees: [(u64, Vec<codec.Key>)]) {
+    if fees.is_empty() {
+        return
+    }
+    if lf.blocks.back() is .Some(newest) {
+        if newest.slot >= slot {
+            return
+        }
+    }
+    let lowest = fees[0].0
+    for i in 1..fees.len() {
+        if fees[i].0 < lowest {
+            lowest = fees[i].0
+        }
+    }
+    let raw_accounts: Map<codec.Key, u64> = Map.new()
+    for i in 0..fees.len() {
+        let price = fees[i].0
+        let accts = fees[i].1
+        for k in accts {
+            if raw_accounts.get_cloned(k) is .Some(prev) {
+                if price < prev {
+                    raw_accounts.insert(k, price)
+                }
+            } else {
+                raw_accounts.insert(k, price)
+            }
+        }
+    }
+    let of_accounts: Map<codec.Key, u64> = Map.new()
+    for k in raw_accounts.keys_view() {
+        if raw_accounts.get_cloned(k) is .Some(p) && p > lowest {
+            of_accounts.insert(k, p)
+        }
+    }
+    lf.blocks.push_back(LowestFeeBlock {
+        slot,
+        lowest,
+        of_accounts: move of_accounts,
+    })
+    while lf.blocks.len() > FEE_ORACLE_WINDOW_SLOTS {
+        let _ = lf.blocks.pop_front()
+    }
+}
+
+/// Returns `(slot, min_priority_fee)` oldest-first for a transaction writing all `accounts`.
+pub fn LowestFees.for_accounts(lf: LowestFees, accounts: [codec.Key]) -> Vec<(u64, u64)> {
+    let n = lf.blocks.len()
+    let out: Vec<(u64, u64)> = Vec.with_capacity(n)
+    for i in 0..n {
+        if lf.blocks.get(i) is .Some(blk) {
+            let price = blk.lowest
+            for k in accounts {
+                if blk.of_accounts.get_cloned(k) is .Some(p) && p > price {
+                    price = p
+                }
+            }
+            out.push((blk.slot, price))
+        }
+    }
+    out
+}
+
+// ============================================================================
+// FeeOracle & TipFloorOracle (in-process priority fee + Jito tip quantiles)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct FeeOracleSlot {
+    pub slot: u64
+    pub p25: u64
+    pub p50: u64
+    pub p75: u64
+    pub p90: u64
+    pub p99: u64
+    pub paid_txs: u32
+}
+
+pub struct FeeOracleSnapshot {
+    pub slot: u64
+    pub samples: u64
+    pub p25: u64
+    pub p50: u64
+    pub p75: u64
+    pub p90: u64
+    pub p99: u64
+    pub recent: Vec<FeeOracleSlot>
+}
+
+priv fn percentile_sorted(sorted: [u64], pct: u64) -> u64 {
+    if sorted.is_empty() {
+        return 0
+    }
+    let n = sorted.len()
+    let ceil_div = (n.saturating_mul(pct).saturating_add(99)) / 100
+    let rank = ceil_div.saturating_sub(1)
+    let idx = std.num.min(rank, n - 1)
+    sorted[idx]
+}
+
+priv fn build_fee_slot(slot: u64, move paid_fees: Vec<u64>) -> FeeOracleSlot {
+    let paid_txs: u32 = if paid_fees.len() > 0xffff_ffffu64 { 0xffff_ffffu32 } else { paid_fees.len().to_u32() }
+    if paid_fees.is_empty() {
+        return FeeOracleSlot { slot, p25: 0, p50: 0, p75: 0, p90: 0, p99: 0, paid_txs: 0 }
+    }
+    paid_fees.sort_u64()
+    FeeOracleSlot {
+        slot,
+        p25: percentile_sorted(paid_fees.view_of(), 25),
+        p50: percentile_sorted(paid_fees.view_of(), 50),
+        p75: percentile_sorted(paid_fees.view_of(), 75),
+        p90: percentile_sorted(paid_fees.view_of(), 90),
+        p99: percentile_sorted(paid_fees.view_of(), 99),
+        paid_txs,
+    }
+}
+
+priv fn snapshot_from_fee_ring(ring: std.VecDeque<FeeOracleSlot>) -> Option<FeeOracleSnapshot> {
+    let .Some(last) = ring.back() else { return .None }
+    let latest_slot = last.slot
+    let n = ring.len()
+    let recent: Vec<FeeOracleSlot> = Vec.with_capacity(n)
+    for i in 0..n {
+        if ring.get(i) is .Some(rec) {
+            recent.push(FeeOracleSlot {
+                slot: rec.slot,
+                p25: rec.p25,
+                p50: rec.p50,
+                p75: rec.p75,
+                p90: rec.p90,
+                p99: rec.p99,
+                paid_txs: rec.paid_txs,
+            })
+        }
+    }
+    let tier_samples: u64 = 0
+    let p25s: Vec<u64> = Vec.with_capacity(FEE_ORACLE_TIER_WINDOW_SLOTS)
+    let p50s: Vec<u64> = Vec.with_capacity(FEE_ORACLE_TIER_WINDOW_SLOTS)
+    let p75s: Vec<u64> = Vec.with_capacity(FEE_ORACLE_TIER_WINDOW_SLOTS)
+    let p90s: Vec<u64> = Vec.with_capacity(FEE_ORACLE_TIER_WINDOW_SLOTS)
+    let p99s: Vec<u64> = Vec.with_capacity(FEE_ORACLE_TIER_WINDOW_SLOTS)
+
+    let count: u64 = 0
+    let idx = n
+    while idx > 0 && count < FEE_ORACLE_TIER_WINDOW_SLOTS {
+        idx -= 1
+        count += 1
+        let rec = recent[idx]
+        if rec.paid_txs == 0 {
+            continue
+        }
+        tier_samples = tier_samples.saturating_add(rec.paid_txs.to_u64())
+        p25s.push(rec.p25)
+        p50s.push(rec.p50)
+        p75s.push(rec.p75)
+        p90s.push(rec.p90)
+        p99s.push(rec.p99)
+    }
+    p25s.sort_u64()
+    p50s.sort_u64()
+    p75s.sort_u64()
+    p90s.sort_u64()
+    p99s.sort_u64()
+    .Some(FeeOracleSnapshot {
+        slot: latest_slot,
+        samples: tier_samples,
+        p25: percentile_sorted(p25s.view_of(), 50),
+        p50: percentile_sorted(p50s.view_of(), 50),
+        p75: percentile_sorted(p75s.view_of(), 50),
+        p90: percentile_sorted(p90s.view_of(), 50),
+        p99: percentile_sorted(p99s.view_of(), 50),
+        recent: move recent,
+    })
+}
+
+priv struct AccountFeeEntry {
+    slots: std.VecDeque<FeeOracleSlot>
+    gen: u64
+}
+
+pub struct FeeOracle {
+    pub lowest: LowestFees
+    priv global_slots: std.VecDeque<FeeOracleSlot>
+    priv accounts: Map<codec.Key, AccountFeeEntry>
+    priv account_fifo: std.VecDeque<(codec.Key, u64)>
+    priv next_gen: u64
+}
+
+pub fn FeeOracle.new() -> FeeOracle {
+    FeeOracle {
+        lowest: LowestFees.new(),
+        global_slots: std.VecDeque.new(),
+        accounts: Map.new(),
+        account_fifo: std.VecDeque.new(),
+        next_gen: 1,
+    }
+}
+
+priv fn prune_fee_oracle_tombstones(mut fo: FeeOracle, max_steps: u64) {
+    for _ in 0..max_steps {
+        let .Some(front) = fo.account_fifo.front() else { break }
+        let fk = front.0
+        let fg = front.1
+        if fo.accounts.get_view(fk) is .Some(entry) && entry.gen == fg {
+            break
+        }
+        let _ = fo.account_fifo.pop_front()
+    }
+}
+
+priv fn compact_fee_oracle_fifo_if_bloated(mut fo: FeeOracle) {
+    if fo.account_fifo.len() <= FEE_ORACLE_MAX_ACCOUNTS * 2 {
+        return
+    }
+    let live: std.VecDeque<(codec.Key, u64)> = std.VecDeque.with_capacity(fo.accounts.len())
+    while fo.account_fifo.pop_front() is .Some((k, g)) {
+        if fo.accounts.get_view(k) is .Some(entry) && entry.gen == g {
+            live.push_back((k, g))
+        }
+    }
+    fo.account_fifo = move live
+}
+
+pub fn FeeOracle.fifo_len(fo: FeeOracle) -> u64 {
+    fo.account_fifo.len()
+}
+
+pub fn FeeOracle.record_block(mut fo: FeeOracle, slot: u64, fees: [(u64, Vec<codec.Key>)]) {
+    fo.lowest.record_block(slot, fees)
+    let paid_global: Vec<u64> = Vec.with_capacity(fees.len())
+    let per_account: Map<codec.Key, Vec<u64>> = Map.new()
+
+    for i in 0..fees.len() {
+        let cu_price = fees[i].0
+        if cu_price == 0 {
+            continue
+        }
+        paid_global.push(cu_price)
+        let seen: Map<codec.Key, bool> = Map.new()
+        for k in fees[i].1 {
+            if !seen.contains(k) {
+                seen.insert(k, true)
+                let idx = per_account.ensure(k, [])
+                per_account.push_at(idx, cu_price)
+            }
+        }
+    }
+
+    let global_rec = build_fee_slot(slot, move paid_global)
+    let push_global = true
+    if fo.global_slots.back() is .Some(back) {
+        if back.slot == slot {
+            let _ = fo.global_slots.pop_back()
+            fo.global_slots.push_back(global_rec)
+            push_global = false
+        } else if slot < back.slot {
+            push_global = false
+        }
+    }
+    if push_global {
+        fo.global_slots.push_back(global_rec)
+        while fo.global_slots.len() > FEE_ORACLE_WINDOW_SLOTS {
+            let _ = fo.global_slots.pop_front()
+        }
+    }
+
+    let acct_keys = per_account.keys()
+    for k in acct_keys {
+        let .Some(vals) = per_account.remove(k) else { continue }
+        let rec = build_fee_slot(slot, move vals)
+        let gen = fo.next_gen
+        fo.next_gen = if gen == std.u64.MAX { 1 } else { gen + 1 }
+
+        if fo.accounts.remove(k) is .Some(existing) {
+            existing.gen = gen
+            let push_a = true
+            if existing.slots.back() is .Some(back) {
+                if back.slot == slot {
+                    let _ = existing.slots.pop_back()
+                    existing.slots.push_back(rec)
+                    push_a = false
+                } else if slot < back.slot {
+                    push_a = false
+                }
+            }
+            if push_a {
+                existing.slots.push_back(rec)
+                while existing.slots.len() > FEE_ORACLE_WINDOW_SLOTS {
+                    let _ = existing.slots.pop_front()
+                }
+            }
+            fo.accounts.insert(k, move existing)
+            fo.account_fifo.push_back((k, gen))
+            prune_fee_oracle_tombstones(mut fo, 2)
+            compact_fee_oracle_fifo_if_bloated(mut fo)
+        } else {
+            while fo.accounts.len() >= FEE_ORACLE_MAX_ACCOUNTS {
+                let .Some((old_k, old_g)) = fo.account_fifo.pop_front() else {
+                    fo.accounts.clear()
+                    break
+                }
+                if fo.accounts.get_view(old_k) is .Some(entry) {
+                    if entry.gen == old_g {
+                        let _ = fo.accounts.remove(old_k)
+                    }
+                }
+            }
+            prune_fee_oracle_tombstones(mut fo, 4)
+            let slots: std.VecDeque<FeeOracleSlot> = std.VecDeque.new()
+            slots.push_back(rec)
+            fo.accounts.insert(k, AccountFeeEntry { slots: move slots, gen })
+            fo.account_fifo.push_back((k, gen))
+            compact_fee_oracle_fifo_if_bloated(mut fo)
+        }
+    }
+}
+
+pub fn FeeOracle.snapshot(fo: FeeOracle, account: Option<codec.Key>) -> Option<FeeOracleSnapshot> {
+    match account {
+        .None => snapshot_from_fee_ring(fo.global_slots),
+        .Some(k) => {
+            let .Some(entry) = fo.accounts.get_view(k) else { return .None }
+            snapshot_from_fee_ring(entry.slots)
+        },
+    }
+}
+
+@derive(Copy)
+pub struct TipFloorSnapshot {
+    pub slot: u64
+    pub slots: u64
+    pub samples: u64
+    pub p25_lamports: u64
+    pub p50_lamports: u64
+    pub p75_lamports: u64
+    pub p95_lamports: u64
+    pub p99_lamports: u64
+    pub ema_p50_lamports: f64
+}
+
+@derive(Copy)
+priv struct TipSlotRecord {
+    slot: u64
+    samples: u32
+    p25: u64
+    p50: u64
+    p75: u64
+    p95: u64
+    p99: u64
+}
+
+pub struct TipFloorOracle {
+    priv slots: std.VecDeque<TipSlotRecord>
+    priv ema_p50_lamports: f64
+}
+
+pub fn TipFloorOracle.new() -> TipFloorOracle {
+    TipFloorOracle { slots: std.VecDeque.new(), ema_p50_lamports: 0.0 }
+}
+
+priv fn tip_pct(sorted: [u64], pct: u64) -> u64 {
+    if sorted.is_empty() { return 0 }
+    sorted[((sorted.len() - 1).saturating_mul(pct)) / 100]
+}
+
+pub fn TipFloorOracle.record_slot_tips(mut t: TipFloorOracle, slot: u64, tips: [u64]) {
+    let sorted: Vec<u64> = []
+    for v in tips {
+        if v > 0 { sorted.push(v) }
+    }
+    if sorted.is_empty() { return }
+    if t.slots.back() is .Some(back) {
+        if slot < back.slot {
+            return
+        }
+    }
+    sorted.sort_u64()
+    let sc: u32 = if sorted.len() > 0xffff_ffffu64 { 0xffff_ffffu32 } else { sorted.len().to_u32() }
+    let rec = TipSlotRecord {
+        slot,
+        samples: sc,
+        p25: tip_pct(sorted.view_of(), 25),
+        p50: tip_pct(sorted.view_of(), 50),
+        p75: tip_pct(sorted.view_of(), 75),
+        p95: tip_pct(sorted.view_of(), 95),
+        p99: tip_pct(sorted.view_of(), 99),
+    }
+    let push = true
+    if t.slots.back() is .Some(back) {
+        if back.slot == slot {
+            let _ = t.slots.pop_back()
+            t.slots.push_back(rec)
+            push = false
+        }
+    }
+    if push {
+        t.slots.push_back(rec)
+        while t.slots.len() > TIP_ORACLE_WINDOW_SLOTS {
+            let _ = t.slots.pop_front()
+        }
+    }
+    if t.ema_p50_lamports == 0.0 {
+        t.ema_p50_lamports = rec.p50.to_f64()
+    } else {
+        t.ema_p50_lamports = t.ema_p50_lamports * 0.8 + rec.p50.to_f64() * 0.2
+    }
+}
+
+pub fn TipFloorOracle.snapshot(t: TipFloorOracle) -> Option<TipFloorSnapshot> {
+    let .Some(last) = t.slots.back() else { return .None }
+    let n = t.slots.len()
+    let p25s: Vec<u64> = Vec.with_capacity(n)
+    let p50s: Vec<u64> = Vec.with_capacity(n)
+    let p75s: Vec<u64> = Vec.with_capacity(n)
+    let p95s: Vec<u64> = Vec.with_capacity(n)
+    let p99s: Vec<u64> = Vec.with_capacity(n)
+    let samples: u64 = 0
+    for i in 0..n {
+        if t.slots.get(i) is .Some(r) {
+            p25s.push(r.p25)
+            p50s.push(r.p50)
+            p75s.push(r.p75)
+            p95s.push(r.p95)
+            p99s.push(r.p99)
+            samples = samples.saturating_add(r.samples.to_u64())
+        }
+    }
+    p25s.sort_u64()
+    p50s.sort_u64()
+    p75s.sort_u64()
+    p95s.sort_u64()
+    p99s.sort_u64()
+    let mid = n / 2
+    .Some(TipFloorSnapshot {
+        slot: last.slot,
+        slots: n,
+        samples,
+        p25_lamports: p25s[mid],
+        p50_lamports: p50s[mid],
+        p75_lamports: p75s[mid],
+        p95_lamports: p95s[mid],
+        p99_lamports: p99s[mid],
+        ema_p50_lamports: t.ema_p50_lamports,
+    })
+}

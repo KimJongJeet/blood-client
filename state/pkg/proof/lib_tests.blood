@@ -1,0 +1,541 @@
+/// Unit tests for Solana 20-byte-truncated shred Merkle trees, `ShredLeafSet` wire codec,
+/// rolling `ShredProofStore` pruning (`MAX_STORED_PROOF_SLOTS = 20_000`), epoch validators,
+/// and `x-blood-proof` header/response attachment.
+namespace proof
+
+priv fn make_dummy_block_proof(leader_seed: [u8; 32], slot: u64, parent_slot: u64) -> StoredBlockProof {
+    let kp = hash.ed25519_from_seed(leader_seed)
+    let tag = std.bytes.Bytes.new()
+    tag.push_str("dummy-blk-")
+    tag.push_u64(slot)
+    let block_id = hash.sha256(tag.view_of())
+    let fec_seal = hash.ed25519_sign(kp, block_id)
+    StoredBlockProof {
+        slot,
+        parent_slot,
+        made_ms: 1_770_000_000_000 + slot,
+        sig_count: 1,
+        leader: kp.pubkey,
+        block_id,
+        bank_hash: hash.sha256(block_id),
+        last_blockhash: hash.sha256(fec_seal),
+        fec_sets: [FecSetProof { fec_root: block_id, fec_seal }],
+    }
+}
+
+test "merkle 20-byte domain separation and exact branch verification across odd and even sizes" {
+    // Domain separation: leaf != node != raw sha256.
+    let payload = b"solana-shred-payload-test-data-0123456789"
+    let leaf = shred_leaf_hash(payload)
+    let raw = hash.sha256(payload)
+    assert leaf != raw
+    let leaf20 = shred_leaf_hash_20(payload)
+    for i in 0u64..20 {
+        assert leaf20[i] == leaf[i]
+    }
+    let n_ab = shred_merkle_node(leaf, raw)
+    let n_ba = shred_merkle_node(raw, leaf)
+    assert n_ab != n_ba
+    // Only the first 20 bytes of each child affect the internal node hash.
+    let leaf_tail_mod = leaf
+    leaf_tail_mod[20] = leaf_tail_mod[20] ^ 0xffu8
+    leaf_tail_mod[31] = leaf_tail_mod[31] ^ 0x55u8
+    assert shred_merkle_node(leaf, raw) == shred_merkle_node(leaf_tail_mod, raw)
+    // Flipping any bit in bytes 0..20 MUST change the internal node hash.
+    let leaf_head_mod = leaf
+    leaf_head_mod[19] = leaf_head_mod[19] ^ 0x01u8
+    assert shred_merkle_node(leaf, raw) != shred_merkle_node(leaf_head_mod, raw)
+
+    // Test trees of sizes 1, 2, 3, 5, 6, 7, 16, 64.
+    let sizes: [u64; 8] = [1, 2, 3, 5, 6, 7, 16, 64]
+    for s_i in 0u64..8 {
+        let count = sizes[s_i]
+        let leaves: Vec<[u8; 32]> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("FEC-")
+            buf.push_u64(count)
+            buf.push_byte('-')
+            buf.push_u64(i)
+            leaves.push(shred_leaf_hash(buf.view_of()))
+        }
+        let tree = build_merkle_tree_20(leaves.view_of())
+        assert tree.root == compute_shred_merkle_root(leaves.view_of())
+        for i in 0u64..count {
+            let .Some(branch) = extract_merkle_branch(tree, i) else {
+                assert false
+                return
+            }
+            assert verify_merkle_branch(leaves[i], branch.view_of(), tree.root)
+            assert verify_block_id_branch(leaves[i], branch.view_of()) == tree.root
+
+            let .Some((br2, root2)) = build_shred_merkle_branch(leaves.view_of(), i) else {
+                assert false
+                return
+            }
+            assert root2 == tree.root
+            assert br2.len() == branch.len()
+
+            // 1-bit tamper on leaf (byte 0, bit 7) MUST be rejected.
+            let tampered = leaves[i]
+            tampered[0] = tampered[0] ^ 0x80u8
+            assert !verify_merkle_branch(tampered, branch.view_of(), tree.root)
+
+            // 1-bit tamper on sibling or direction bit MUST be rejected when branch non-empty.
+            if !branch.is_empty() {
+                let bad_sib: Vec<MerkleBranchStep> = Vec.with_capacity(branch.len())
+                for k in 0u64..branch.len() { bad_sib.push(branch[k]) }
+                bad_sib[0].sibling[0] = bad_sib[0].sibling[0] ^ 0x01u8
+                assert !verify_merkle_branch(leaves[i], bad_sib.view_of(), tree.root)
+            }
+        }
+        assert extract_merkle_branch(tree, count) is .None
+    }
+}
+
+test "parent-tied block_id matches node/shred.blood and verifies every FEC root" {
+    let parent_slot: u64 = 380_000_000
+    let parent_id = hash.sha256(b"parent-block-id")
+    let fec_roots: Vec<[u8; 32]> = Vec.with_capacity(5)
+    for i in 0u8..5 {
+        let tag: [u8; 4] = ['F', 'E', 'C', i]
+        fec_roots.push(hash.sha256(tag))
+    }
+    let block_id = compute_block_id_with_parent(fec_roots.view_of(), parent_slot, parent_id)
+    assert block_id_tree_levels(5) == 3
+
+    let leaves: Vec<[u8; 32]> = Vec.with_capacity(6)
+    for i in 0u64..5 { leaves.push(fec_roots[i]) }
+    leaves.push(parent_tie_leaf(parent_slot, parent_id, 5))
+
+    for i in 0u64..5 {
+        let .Some((branch, computed)) = build_shred_merkle_branch(leaves.view_of(), i) else {
+            assert false
+            return
+        }
+        assert computed == block_id
+        assert branch.len() == 3
+        assert verify_merkle_branch(fec_roots[i], branch.view_of(), block_id)
+        let mut_leaf = fec_roots[i]
+        mut_leaf[10] = mut_leaf[10] ^ 0x01u8
+        assert !verify_merkle_branch(mut_leaf, branch.view_of(), block_id)
+    }
+
+    // Wrong parent_id MUST change block_id.
+    let bad_parent = parent_id
+    bad_parent[31] = bad_parent[31] ^ 0x01u8
+    assert compute_block_id_with_parent(fec_roots.view_of(), parent_slot, bad_parent) != block_id
+}
+
+test "ShredLeafSet BTAP_TYPE_BLOCK_SHREDS binary round-trip and hostile truncation rejection" {
+    let step = MerkleBranchStep { sibling: [0xab; 20], is_right: true }
+    let leaf = StoredDataShredLeaf {
+        fec_set_index: 32,
+        shred_index_in_set: 4,
+        fec_root: [0x11; 32],
+        fec_seal: [0x22; 64],
+        branch: [step, MerkleBranchStep { sibling: [0xcd; 20], is_right: false }],
+        shred_bytes: [0x96, 1, 2, 3, 4, 5],
+    }
+    let rec = ShredLeafSet {
+        slot: 450_000_123,
+        tick_fec_set_index: 160,
+        tick_shred_index_in_set: 0,
+        blockhash_offset: 104,
+        tick_shred_bytes: [0x96, 9, 8, 7],
+        tick_branch: [step],
+        data_shreds: [move leaf],
+    }
+    let wire = encode_shred_leaf_set_payload(rec)
+    let .Some(decoded) = parse_shred_leaf_set_payload(wire.view_of()) else {
+        assert false
+        return
+    }
+    assert decoded == rec
+
+    // Every truncated prefix and any trailing garbage byte MUST be rejected.
+    assert parse_shred_leaf_set_payload([]) is .None
+    assert parse_shred_leaf_set_payload(wire.view_of()[0..(wire.len() - 1)]) is .None
+    assert parse_shred_leaf_set_payload(wire.view_of()[0..15]) is .None
+    let with_trailing = copy_slice_vec(wire.view_of())
+    with_trailing.push(0x00)
+    assert parse_shred_leaf_set_payload(with_trailing.view_of()) is .None
+}
+
+test "ShredProofStore rolling 20,000-slot retention window and NoProofInfo retry semantics" {
+    assert MAX_STORED_PROOF_SLOTS == 20_000
+    let seed = [0x31u8; 32]
+
+    // 1. Fast small-cap rolling prune check (`max_slots = 4`).
+    let small = ShredProofStore.with_max_slots(4)
+    for slot in 100u64..104 {
+        let pruned = small.put_block_proof(make_dummy_block_proof(seed, slot, slot - 1))
+        assert pruned == 0
+        let _ = small.put_shred_leaves_bytes(slot, [slot.to_u8()])
+    }
+    assert small.proofs_count() == 4
+    assert small.shred_leaves_count() == 4
+    // Inserting slot 104 shifts window to [101..=104], pruning slot 100 from BOTH maps.
+    let p1 = small.put_block_proof(make_dummy_block_proof(seed, 104, 103))
+    assert p1 == 1
+    assert small.proofs_count() == 4
+    assert small.get_block_proof(100) is .None
+    assert small.get_shred_leaves_bytes(100) is .None
+    assert small.get_block_proof(101) is .Some(_)
+    assert small.get_block_proof(104) is .Some(_)
+
+    // Jumping ahead to slot 200 prunes 101..=104 (4 entries).
+    let p2 = small.put_block_proof(make_dummy_block_proof(seed, 200, 199))
+    assert p2 == 4
+    assert small.proofs_count() == 1
+    assert small.shred_leaves_count() == 0
+    assert small.get_block_proof(200) is .Some(_)
+
+    // 2. Default 20,000-slot window boundary test.
+    let prod = ShredProofStore.new()
+    assert prod.max_slots == 20_000
+    let _ = prod.put_block_proof(make_dummy_block_proof(seed, 500, 499))
+    let _ = prod.put_shred_leaves_bytes(500, b"leaves-500")
+    let _ = prod.put_block_proof(make_dummy_block_proof(seed, 501, 500))
+    let _ = prod.put_shred_leaves_bytes(501, b"leaves-501")
+    // Slot 20_499 has window [500..=20_499] -> slot 500 stays.
+    let pruned_edge = prod.put_block_proof(make_dummy_block_proof(seed, 20_499, 20_498))
+    assert pruned_edge == 0
+    assert prod.get_block_proof(500) is .Some(_)
+    // Slot 20_500 has window [501..=20_500] -> slot 500 pruned, slot 501 kept.
+    let pruned_over = prod.put_block_proof(make_dummy_block_proof(seed, 20_500, 20_499))
+    assert pruned_over == 1
+    assert prod.get_block_proof(500) is .None
+    assert prod.get_shred_leaves_bytes(500) is .None
+    assert prod.get_block_proof(501) is .Some(_)
+    assert prod.get_shred_leaves_bytes(501) is .Some(_)
+
+    // 3. `NoProofInfo` retry calculation and overflow safety.
+    let info_future = NoProofInfo.of(prod, 20_510)
+    assert info_future.retry_ms == .Some(5_000)
+    assert info_future.message() == "The proof of slot 20510 is not stored yet"
+    let info_recent = NoProofInfo.of(prod, 20_500 - PROOF_CAN_COME + 1)
+    assert info_recent.retry_ms == .Some(1_000)
+    let info_old = NoProofInfo.of(prod, 20_500 - PROOF_CAN_COME)
+    assert info_old.retry_ms is .None
+    let info_max = NoProofInfo.of(prod, std.u64.MAX)
+    assert info_max.retry_ms == .Some(std.u64.MAX)
+}
+
+test "epoch validators SIMD-0357 ordering, frozen stake cross-check, and JSON output" {
+    let e1 = EpochValidatorEntry {
+        vote_pubkey: codec.Key { bytes: [1u8; 32] },
+        node_pubkey: codec.Key { bytes: [101u8; 32] },
+        stake: 50,
+        bls_pubkey: .Some([11u8; 48]),
+    }
+    let e2 = EpochValidatorEntry {
+        vote_pubkey: codec.Key { bytes: [2u8; 32] },
+        node_pubkey: codec.Key { bytes: [102u8; 32] },
+        stake: 300,
+        bls_pubkey: .None,
+    }
+    let e3 = EpochValidatorEntry {
+        vote_pubkey: codec.Key { bytes: [3u8; 32] },
+        node_pubkey: codec.Key { bytes: [103u8; 32] },
+        stake: 50,
+        bls_pubkey: .Some([13u8; 48]),
+    }
+    let e4 = EpochValidatorEntry {
+        vote_pubkey: codec.Key { bytes: [4u8; 32] },
+        node_pubkey: codec.Key { bytes: [104u8; 32] },
+        stake: 0,
+        bls_pubkey: .Some([14u8; 48]),
+    }
+    let entries: Vec<EpochValidatorEntry> = [e1, e2, e3, e4]
+    let set = collect_epoch_bls_validators(1129, entries.view_of())
+    assert set.total_stake == 400
+    assert set.bls_stake == 100
+    assert set.total_validators == 3
+    assert set.validators.len() == 2
+    // Tie-break on equal stake (50 == 50) is bls_pubkey ASC: [11; 48] before [13; 48].
+    assert set.validators[0].vote_pubkey == e1.vote_pubkey
+    assert set.validators[1].vote_pubkey == e3.vote_pubkey
+
+    let raw_stakes: Vec<(codec.Key, codec.Key, u64)> = [
+        (e1.vote_pubkey, e1.node_pubkey, e1.stake),
+        (e2.vote_pubkey, e2.node_pubkey, e2.stake),
+        (e3.vote_pubkey, e3.node_pubkey, e3.stake),
+        (e4.vote_pubkey, e4.node_pubkey, e4.stake),
+    ]
+    let expected_root = set.epoch_validator_set_root
+    let .Some(known) = EpochValidators.from_frozen(1129, raw_stakes.view_of(), .Some(set)) else {
+        assert false
+        return
+    }
+    // Leader-schedule order: stake DESC, vote_pubkey DESC -> e2 (300), e3 (50, pk=3), e1 (50, pk=1).
+    assert known.stakes.len() == 3
+    assert known.stakes[0].0 == e2.vote_pubkey
+    assert known.stakes[1].0 == e3.vote_pubkey
+    assert known.stakes[2].0 == e1.vote_pubkey
+    assert known.total_stake() == 400
+    assert known.bls_stake_bps() == .Some(2_500)
+    assert known.bls_root() == .Some(expected_root)
+
+    // Wrong epoch or mismatched stake BLS set MUST be discarded against frozen stakes.
+    let wrong_epoch = collect_epoch_bls_validators(1130, entries.view_of())
+    let .Some(k_wrong_ep) = EpochValidators.from_frozen(1129, raw_stakes.view_of(), .Some(wrong_epoch)) else {
+        assert false
+        return
+    }
+    assert k_wrong_ep.bls is .None
+    assert k_wrong_ep.bls_stake_bps() is .None
+
+    // Mainnet-scale stake bps arithmetic (500M SOL / 600M SOL = 8333 bps, no u64 overflow).
+    let big_entries: Vec<EpochValidatorEntry> = [
+        EpochValidatorEntry {
+            vote_pubkey: codec.Key { bytes: [10u8; 32] },
+            node_pubkey: codec.Key { bytes: [110u8; 32] },
+            stake: 500_000_000_000_000_000,
+            bls_pubkey: .Some([21u8; 48]),
+        },
+        EpochValidatorEntry {
+            vote_pubkey: codec.Key { bytes: [11u8; 32] },
+            node_pubkey: codec.Key { bytes: [111u8; 32] },
+            stake: 100_000_000_000_000_000,
+            bls_pubkey: .None,
+        },
+    ]
+    let big_json = build_epoch_validators_json(900, 600_000_000_000_000_000, big_entries.view_of())
+    assert big_json.get_field_view("ok") == .Some(.Bool(true))
+    assert big_json.get_field_view("epoch") == .Some(.Uint(900))
+    assert big_json.get_field_view("totalStakeLamports") == .Some(.Uint(600_000_000_000_000_000))
+    assert big_json.get_field_view("blsStakeLamports") == .Some(.Uint(500_000_000_000_000_000))
+    assert big_json.get_field_view("blsStakeCoverageBps") == .Some(.Uint(8_333))
+    assert big_json.get_field_view("totalValidators") == .Some(.Uint(2))
+    assert big_json.get_field_view("blsValidatorCount") == .Some(.Uint(1))
+    assert big_json.get_field_view("maxStoredProofSlots") == .Some(.Uint(20_000))
+
+    // Full `/v1/proof/epoch` JSON with ProofSigner & store counts.
+    let signer = ProofSigner.from_seed([0x55u8; 32])
+    let full_json = build_epoch_validators_proof_json(
+        signer,
+        .Some(1129),
+        .Some(known),
+        42,
+        .Some(487_846_104),
+        .Some(2),
+    )
+    assert full_json.get_field_view("attestationPubkey") == .Some(.Str(signer.pubkey_base58()))
+    assert full_json.get_field_view("proofsStoredCount") == .Some(.Uint(42))
+    assert full_json.get_field_view("latestProofSlot") == .Some(.Uint(487_846_104))
+    match full_json.get_field_view("validators") {
+        .Some(.Array(rows)) => assert rows.len() == 2,
+        _ => assert false,
+    }
+}
+
+test "x-blood-proof header parsing and JSON-RPC proof attachment rules" {
+    assert headers_want_blood_proof([("x-blood-proof", "true")])
+    assert headers_want_blood_proof([("X-Blood-Proof", " TRUE ")])
+    assert headers_want_blood_proof([("X-BLOOD-PROOF", "1")])
+    assert !headers_want_blood_proof([("x-blood-proof", "false")])
+    assert !headers_want_blood_proof([("x-blood-proof", "0")])
+    assert !headers_want_blood_proof([("content-type", "application/json")])
+
+    assert params_want_blood_proof(.Object([("bloodProof", .Bool(true))]))
+    assert params_want_blood_proof(.Array([.Str("abc"), .Object([("bloodProof", .Bool(true))])]))
+    assert !params_want_blood_proof(.Array([.Str("abc"), .Object([("bloodProof", .Bool(false))])]))
+
+    let sample_l1: codec.JsonValue = .Object([
+        ("proofVersion", .Uint(3)),
+        ("tier", .Str(PROOF_TIER_L1)),
+        ("lastBlockhash", .Str("BH_MATCH")),
+    ])
+    let sample_t2: codec.JsonValue = .Object([
+        ("proofVersion", .Uint(2)),
+        ("tier", .Str(PROOF_TIER_ATTESTATION)),
+    ])
+
+    let opt_l1: Option<(codec.JsonValue, str)> = .Some((move sample_l1, PROOF_TIER_L1))
+    let opt_t2: Option<(codec.JsonValue, str)> = .Some((move sample_t2, PROOF_TIER_ATTESTATION))
+
+    // 1. Not requested -> untouched, no tier header.
+    let rpc_acct: codec.JsonValue = .Object([
+        ("jsonrpc", .Str("2.0")),
+        ("id", .Uint(1)),
+        ("result", .Object([
+            ("context", .Object([("slot", .Uint(100))])),
+            ("value", .Uint(500)),
+        ])),
+    ])
+    let (out_no, tier_no) = attach_proof_to_rpc_response(rpc_acct, false, opt_t2)
+    assert tier_no is .None
+    assert out_no.get_field_view("bloodProof") is .None
+    match out_no.get_field_view("result") {
+        .Some(r) => assert r.get_field_view("bloodProof") is .None,
+        .None => assert false,
+    }
+
+    // 2. Requested on object result -> attaches inside `result.bloodProof` with Tier-2 header.
+    let (out_t2, tier_t2) = attach_proof_to_rpc_response(rpc_acct, true, opt_t2)
+    assert tier_t2 == .Some(PROOF_TIER_ATTESTATION)
+    match out_t2.get_field_view("result") {
+        .Some(r) => assert r.get_field_view("bloodProof") is .Some(_),
+        .None => assert false,
+    }
+
+    // 3. Requested on scalar result (`getSlot`) -> attaches at top-level `bloodProof` with Tier-1 header.
+    let rpc_slot: codec.JsonValue = .Object([
+        ("jsonrpc", .Str("2.0")),
+        ("id", .Uint(2)),
+        ("result", .Uint(1000)),
+    ])
+    let (out_slot, tier_slot) = attach_proof_to_rpc_response(rpc_slot, true, opt_l1)
+    assert tier_slot == .Some(PROOF_TIER_L1)
+    assert out_slot.get_field_view("bloodProof") is .Some(_)
+
+    // 4. Fork safety: `getLatestBlockhash` answered a DIFFERENT blockhash than the proof -> refused!
+    let rpc_bh_mismatch: codec.JsonValue = .Object([
+        ("jsonrpc", .Str("2.0")),
+        ("id", .Uint(3)),
+        ("result", .Object([
+            ("context", .Object([("slot", .Uint(1000))])),
+            ("value", .Object([("blockhash", .Str("BH_OTHER_FORK"))])),
+        ])),
+    ])
+    let (out_mis, tier_mis) = attach_proof_to_rpc_response(rpc_bh_mismatch, true, opt_l1)
+    assert tier_mis is .None
+    match out_mis.get_field_view("result") {
+        .Some(r) => assert r.get_field_view("bloodProof") is .None,
+        .None => assert false,
+    }
+
+    // 5. Error response -> NEVER attaches a proof or tier header.
+    let rpc_err: codec.JsonValue = .Object([
+        ("jsonrpc", .Str("2.0")),
+        ("id", .Uint(4)),
+        ("error", .Object([("code", .Int(-32004)), ("message", .Str("not available"))])),
+    ])
+    let (_, tier_err) = attach_proof_to_rpc_response(rpc_err, true, opt_l1)
+    assert tier_err is .None
+}
+
+test "prove_block_json and prove_tx_json refuse cleanly without holes" {
+    let hist = history.HistoryStore.empty("/tmp/nonexistent")
+    hist.free_gb_floor = 1
+    hist.first_slot = 1_000
+    hist.tip_slot = 2_000
+    hist.settled_slot = 1_900
+    hist.deadline_slot = 1_300
+    let recent = try prove_block_json(1_950, hist)
+    match recent {
+        .Err(e) => {
+            assert e == ProofError.IncompleteShreds { slot: 1_950 }
+            assert proof_error_http_status(e) == 404
+            assert proof_error_rpc_code(e) == -32004
+        }
+        .Ok(_) => assert false,
+    }
+    let aged = try prove_block_json(1_500, hist)
+    match aged {
+        .Err(e) => {
+            assert e is .NotFound { .. }
+            assert proof_error_http_status(e) == 404
+            assert proof_error_rpc_code(e) == -32004
+        }
+        .Ok(_) => assert false,
+    }
+    let tx_res = try prove_tx_json(codec.Signature.zero(), hist)
+    match tx_res {
+        .Err(e) => {
+            assert e is .NotFound { .. }
+            assert proof_error_http_status(e) == 404
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+test "hex codec, ProofSigner.from_seed_str, and duplicate BLS/node exclusion" {
+    assert encode_hex([0x00, 0x0f, 0xa5, 0xff]) == "000fa5ff"
+    assert decode_hex("  0x000FA5ff \n") == .Some([0x00, 0x0f, 0xa5, 0xff])
+    assert decode_hex("0XdeadBEEF") == .Some([0xde, 0xad, 0xbe, 0xef])
+    assert decode_hex("abc") is .None
+    assert decode_hex("zzzz") is .None
+
+    // RFC 8032 Section 7.1 Test 1 seed -> exact public key.
+    let .Some(s_hex) = ProofSigner.from_seed_str("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60") else {
+        assert false
+        return
+    }
+    assert encode_hex(s_hex.pubkey()) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    let b58_seed = codec.key_to_base58(codec.Key { bytes: s_hex.keypair.seed })
+    let .Some(s_b58) = ProofSigner.from_seed_str(b58_seed) else {
+        assert false
+        return
+    }
+    assert s_b58.pubkey() == s_hex.pubkey()
+    assert ProofSigner.from_seed_str("not-a-valid-seed") is .None
+
+    // Duplicate BLS key or duplicate node identity MUST both be excluded from `EpochBlsSet` (Agave parity).
+    let dup_entries: Vec<EpochValidatorEntry> = [
+        EpochValidatorEntry {
+            vote_pubkey: codec.Key { bytes: [1u8; 32] },
+            node_pubkey: codec.Key { bytes: [10u8; 32] },
+            stake: 500,
+            bls_pubkey: .Some([0xaa; 48]),
+        },
+        EpochValidatorEntry {
+            vote_pubkey: codec.Key { bytes: [2u8; 32] },
+            node_pubkey: codec.Key { bytes: [20u8; 32] },
+            stake: 400,
+            bls_pubkey: .Some([0xaa; 48]), // duplicate BLS key with #1
+        },
+        EpochValidatorEntry {
+            vote_pubkey: codec.Key { bytes: [3u8; 32] },
+            node_pubkey: codec.Key { bytes: [30u8; 32] },
+            stake: 300,
+            bls_pubkey: .Some([0xbb; 48]),
+        },
+        EpochValidatorEntry {
+            vote_pubkey: codec.Key { bytes: [4u8; 32] },
+            node_pubkey: codec.Key { bytes: [30u8; 32] }, // duplicate node_pubkey with #3
+            stake: 200,
+            bls_pubkey: .Some([0xcc; 48]),
+        },
+        EpochValidatorEntry {
+            vote_pubkey: codec.Key { bytes: [5u8; 32] },
+            node_pubkey: codec.Key { bytes: [50u8; 32] },
+            stake: 100,
+            bls_pubkey: .Some([0xdd; 48]), // unique BLS & unique node -> kept!
+        },
+    ]
+    let bls = collect_epoch_bls_validators(900, dup_entries.view_of())
+    assert bls.validators.len() == 1
+    assert bls.validators[0].vote_pubkey == codec.Key { bytes: [5u8; 32] }
+    assert bls.bls_stake == 100
+
+    // Epoch annotation boundary check (exact `432_000`-slot epoch window).
+    let single_val: Vec<EpochValidatorEntry> = [
+        EpochValidatorEntry {
+            vote_pubkey: codec.Key { bytes: [1u8; 32] },
+            node_pubkey: codec.Key { bytes: [2u8; 32] },
+            stake: 5,
+            bls_pubkey: .Some([3u8; 48]),
+        },
+    ]
+    let set1129 = collect_epoch_bls_validators(1129, single_val.view_of())
+    let set_opt: Option<EpochBlsSet> = .Some(set1129)
+    let slots_check: [(u64, bool); 4] = [
+        (1129 * DEFAULT_SLOTS_PER_EPOCH - 1, false),
+        (1129 * DEFAULT_SLOTS_PER_EPOCH, true),
+        (1130 * DEFAULT_SLOTS_PER_EPOCH - 1, true),
+        (1130 * DEFAULT_SLOTS_PER_EPOCH, false),
+    ]
+    for i in 0u64..4 {
+        let unv: Vec<(str, codec.JsonValue)> = []
+        note_epoch_on_unverified(mut unv, set_opt, slots_check[i].0)
+        let has_epoch = !unv.is_empty()
+        assert has_epoch == slots_check[i].1
+    }
+
+    // Multiple-accounts Tier-2 wrapper check.
+    let multi = build_multiple_accounts_proof_json(s_hex, [.Object([("slot", .Uint(10))])])
+    assert multi.get_field_view("tier") == .Some(.Str(PROOF_TIER_ATTESTATION))
+    assert multi.get_field_view("kind") == .Some(.Str("multipleAccounts"))
+}

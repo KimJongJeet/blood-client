@@ -1,0 +1,624 @@
+/// Public cross-package interfaces for `index`:
+/// - `BSIX` v2 shard constants, partition function, `IndexPageEntry`, `IndexShardMeta`
+/// - `build_index_shard_from_spill`, `install_prebuilt_shards`, `compact_one_shard`, `flush_deltas`
+/// - Thread-safe `IndexSnapshotView` (`Portable + Shareable`) + all 6 streaming view query methods.
+namespace index
+
+pub const INDEX_SHARDS: u64 = 64u64
+pub const INDEX_FAMILY_OWNER: u8 = 0u8
+pub const INDEX_FAMILY_DELEGATE: u8 = 1u8
+pub const INDEX_FAMILY_PROGRAM: u8 = 2u8
+pub const INDEX_FAMILY_MINT: u8 = 3u8
+pub const INDEX_FAMILY_FIELDS: u8 = 4u8
+pub const INDEX_FAMILY_COUNT: u64 = 5u64
+
+/// Maps any 32-byte index list key (`owner`, `delegate`, `program`, `mint`, `field_key`)
+/// to its sorted partition shard `0..63` (top 6 bits, preserving lexicographic order).
+pub fn index_shard_of_key(k: codec.Key) -> u64 {
+    (k.bytes[0] >> 2u8).to_u64()
+}
+
+/// Compact in-RAM directory entry for one 16 KiB LZ4 page of a `BSIX` v2 index shard.
+@derive(Copy, Eq)
+pub struct IndexPageEntry {
+    pub first_key_prefix: u64
+    pub first_entry_sort: u64
+    pub offset: u64
+    pub stored_len: u32
+}
+
+/// Metadata and compact in-RAM page directory for one disk-backed `BSIX` v2 index shard.
+pub struct IndexShardMeta {
+    pub family: u8
+    pub shard: u64
+    pub generation: u64
+    pub file_name: str
+    pub file_len: u64
+    pub entry_count: u64
+    pub checksum: safe.FileChecksumEntry
+    pub pages: Vec<IndexPageEntry>
+}
+
+/// Builds one sorted `BSIX` v2 index shard from a raw spill file using constant <= 48 MiB RAM
+/// (in-RAM sort when `<= 32 MiB`, external multi-run k-way merge when `> 32 MiB`).
+pub fn build_index_shard_from_spill(
+    dir: str,
+    family: u8,
+    shard_id: u64,
+    generation: u64,
+    slot: u64,
+    spill_path: str,
+    tmp_dir: str,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    build_index_shard_from_spill_with_run_cap(
+        dir,
+        family,
+        shard_id,
+        generation,
+        slot,
+        spill_path,
+        tmp_dir,
+        SPILL_DEFAULT_RUN_CAP_BYTES,
+    )?
+}
+
+/// Installs prebuilt `BSIX` v2 shards atomically, clearing all in-RAM deltas and old logs,
+/// committing `index.desc` (with `total_supply` encoded as 8-byte LE in `lthash_bytes`),
+/// and removing superseded old files.
+pub fn IndexStore.install_prebuilt_shards(
+    mut idx: IndexStore,
+    slot: u64,
+    total_supply: u64,
+    move shards: Vec<IndexShardMeta>,
+) needs { std.sys.Fs } fails { IndexError } {
+    install_prebuilt_shards_impl(mut idx, slot, total_supply, move shards)?
+}
+
+/// Background single-shard compaction: stream-merges existing `BSIX` v2 shard with in-RAM deltas
+/// for `(family, shard_id)` -> atomic `gen + 1` shard -> commits `index.desc` -> clears those deltas
+/// -> unlinks superseded shard file. Returns `true` if compaction occurred.
+pub fn IndexStore.compact_one_shard(
+    mut idx: IndexStore,
+    family: u8,
+    shard_id: u64,
+) -> bool needs { std.sys.Fs } fails { IndexError } {
+    compact_one_shard_impl(mut idx, family, shard_id)?
+}
+
+/// Concurrent-safe variant of `compact_one_shard`: commits the new `gen + 1` shard and `index.desc`
+/// WITHOUT unlinking the superseded shard/log files yet, returning their paths so the caller can
+/// reclaim them safely only after every concurrent `IndexSnapshotView` reader drains!
+pub fn IndexStore.compact_one_shard_defer_unlink(
+    mut idx: IndexStore,
+    family: u8,
+    shard_id: u64,
+) -> Option<Vec<str>> needs { std.sys.Fs } fails { IndexError } {
+    compact_one_shard_defer_unlink_impl(mut idx, family, shard_id)?
+}
+
+/// Durably appends ONLY the uncommitted delta frame (`BSIL` v1) to `idx_log_<seg:08>.bin` + `fsync`
+/// and atomically commits `index.desc`.
+pub fn IndexStore.flush_deltas(mut idx: IndexStore) needs { std.sys.Fs } fails { IndexError } {
+    flush_deltas_impl(mut idx)?
+}
+
+const MINT_ENTRIES_AT_ONCE: u64 = 4_096u64
+
+/// Lightweight read-only snapshot view of `IndexStore` shareable across worker threads via `std.sync.Shared`.
+pub struct IndexSnapshotView {
+    pub dir: str
+    pub slot: u64
+    pub total_supply: u64
+    priv shards: Vec<Vec<Option<IndexShardMeta>>>
+    priv delta_owner_tokens: Map<codec.Key, Map<u64, i64>>
+    priv delta_delegate_tokens: Map<codec.Key, Map<u64, i64>>
+    priv delta_program_accounts: Map<codec.Key, Map<u64, i64>>
+    priv delta_mint_holders: Map<codec.Key, Map<MintHolderKey, i64>>
+    priv delta_fields: Map<codec.Key, Map<u64, i64>>
+    priv overlay: Option<LayerOverlay>
+    // In-memory fallback tables (empty for disk-backed v2 stores!).
+    priv base_owner_tokens: Vec<PrefixBucket>
+    priv base_delegate_tokens: Vec<PrefixBucket>
+    priv base_program_accounts: Vec<PrefixBucket>
+    priv base_mint_holders: Vec<MintBucket>
+    priv base_fields: Vec<PrefixBucket>
+    /// How far the indexes had come when this view was made (`renewed_view.blood`).
+    priv version: u64 = 0u64
+}
+
+/// Captures a lightweight immutable snapshot view of `IndexStore` for concurrent worker-thread queries.
+pub fn IndexStore.snapshot_view(idx: IndexStore) -> IndexSnapshotView {
+    let ov_copy: Option<LayerOverlay> = match idx.overlay {
+        .Some(ov) => .Some(clone_layer_overlay(ov)),
+        .None => .None,
+    }
+    let keep_mem: bool = idx.dir.is_empty() || idx.is_legacy_v1
+    IndexSnapshotView {
+        dir: idx.dir.clone(),
+        slot: idx.effective_slot(),
+        total_supply: idx.total_supply,
+        shards: clone_shards_table(idx.shards.view_of()),
+        delta_owner_tokens: clone_delta_prefix_map(idx.delta_owner_tokens),
+        delta_delegate_tokens: clone_delta_prefix_map(idx.delta_delegate_tokens),
+        delta_program_accounts: clone_delta_prefix_map(idx.delta_program_accounts),
+        delta_mint_holders: clone_delta_mint_map(idx.delta_mint_holders),
+        delta_fields: clone_delta_prefix_map(idx.delta_fields),
+        overlay: move ov_copy,
+        base_owner_tokens: if keep_mem { clone_prefix_buckets(idx.base_owner_tokens.view_of()) } else { [] },
+        base_delegate_tokens: if keep_mem { clone_prefix_buckets(idx.base_delegate_tokens.view_of()) } else { [] },
+        base_program_accounts: if keep_mem { clone_prefix_buckets(idx.base_program_accounts.view_of()) } else { [] },
+        base_mint_holders: if keep_mem { clone_mint_buckets(idx.base_mint_holders.view_of()) } else { [] },
+        base_fields: if keep_mem { clone_prefix_buckets(idx.base_fields.view_of()) } else { [] },
+        version: idx.version,
+    }
+}
+
+/// Diagnostic: number of in-memory `base_*` buckets on `IndexSnapshotView` (MUST be 0 for disk-backed v2 stores!).
+/// How many token accounts the index knows, without what came after its files were written.
+pub fn IndexSnapshotView.token_accounts(v: IndexSnapshotView) -> u64 {
+    let n: u64 = 0u64
+    let of_mints = INDEX_FAMILY_MINT.to_u64()
+    for sh in 0u64..v.shards[of_mints].len() {
+        if v.shards[of_mints][sh] is .Some(m) { n += m.entry_count }
+    }
+    n
+}
+
+pub fn IndexSnapshotView.mem_base_buckets_len(v: IndexSnapshotView) -> u64 {
+    v.base_owner_tokens.len()
+        + v.base_delegate_tokens.len()
+        + v.base_program_accounts.len()
+        + v.base_mint_holders.len()
+        + v.base_fields.len()
+}
+
+pub fn IndexSnapshotView.tokens_by_owner(
+    v: IndexSnapshotView,
+    acct_view: accounts.AccountSnapshotView,
+    owner: codec.Key,
+    mint_filter: Option<codec.Key>,
+    program_filter: Option<codec.Key>,
+) -> Vec<(codec.Key, codec.StoredAccount)> needs { std.sys.Fs } fails { IndexError } {
+    let empty_pages: [IndexPageEntry; 0] = []
+    let sh: u64 = index_shard_of_key(owner)
+    let fname: str = match v.shards[INDEX_FAMILY_OWNER.to_u64()][sh] {
+        .Some(m) => m.file_name,
+        .None => "",
+    }
+    let pages: [IndexPageEntry] = match v.shards[INDEX_FAMILY_OWNER.to_u64()][sh] {
+        .Some(m) => m.pages.view_of(),
+        .None => empty_pages,
+    }
+    let (rows, _) = exec_tokens_by_owner_streaming(
+        v.dir,
+        fname,
+        pages,
+        v.base_owner_tokens.view_of(),
+        v.delta_owner_tokens,
+        v.overlay,
+        owner,
+        mint_filter,
+        program_filter,
+        { items => resolve_prefix_batch_view(acct_view, items, v.overlay)? },
+    )?
+    rows
+}
+
+pub fn IndexSnapshotView.tokens_by_delegate(
+    v: IndexSnapshotView,
+    acct_view: accounts.AccountSnapshotView,
+    delegate: codec.Key,
+    mint_filter: Option<codec.Key>,
+    program_filter: Option<codec.Key>,
+) -> Vec<(codec.Key, codec.StoredAccount)> needs { std.sys.Fs } fails { IndexError } {
+    let empty_pages: [IndexPageEntry; 0] = []
+    let sh: u64 = index_shard_of_key(delegate)
+    let fname: str = match v.shards[INDEX_FAMILY_DELEGATE.to_u64()][sh] {
+        .Some(m) => m.file_name,
+        .None => "",
+    }
+    let pages: [IndexPageEntry] = match v.shards[INDEX_FAMILY_DELEGATE.to_u64()][sh] {
+        .Some(m) => m.pages.view_of(),
+        .None => empty_pages,
+    }
+    let (rows, _) = exec_tokens_by_delegate_streaming(
+        v.dir,
+        fname,
+        pages,
+        v.base_delegate_tokens.view_of(),
+        v.delta_delegate_tokens,
+        v.overlay,
+        delegate,
+        mint_filter,
+        program_filter,
+        { items => resolve_prefix_batch_view(acct_view, items, v.overlay)? },
+    )?
+    rows
+}
+
+pub fn IndexSnapshotView.holders_by_mint(
+    v: IndexSnapshotView,
+    acct_view: accounts.AccountSnapshotView,
+    mint: codec.Key,
+    limit: u64,
+) -> Vec<(codec.Key, u64, codec.StoredAccount)> needs { std.sys.Fs } fails { IndexError } {
+    let empty_pages: [IndexPageEntry; 0] = []
+    let sh: u64 = index_shard_of_key(mint)
+    let fname: str = match v.shards[INDEX_FAMILY_MINT.to_u64()][sh] {
+        .Some(m) => m.file_name,
+        .None => "",
+    }
+    let pages: [IndexPageEntry] = match v.shards[INDEX_FAMILY_MINT.to_u64()][sh] {
+        .Some(m) => m.pages.view_of(),
+        .None => empty_pages,
+    }
+    let (rows, _) = exec_holders_by_mint_streaming(
+        v.dir,
+        fname,
+        pages,
+        v.base_mint_holders.view_of(),
+        v.delta_mint_holders,
+        v.overlay,
+        mint,
+        limit,
+        { p8s =>
+            try {
+                accounts.AccountSnapshotView.get_many_by_prefix8(acct_view, p8s)?
+            } catch {
+                e => fail accounts_err_to_index_err(e),
+            }
+        },
+    )?
+    rows
+}
+
+/// What the index by mint says about a coin, the largest amounts first.
+pub struct MintEntries {
+    pub items: Vec<StreamMintItem>
+    /// So many of them have something in them. The empty ones come behind.
+    pub filled: u64
+    /// There are more of those with something in them. They were not looked at.
+    pub is_cut: bool
+    /// All empty ones, also those that are not among `items`. `.None` if nobody counted them to the end.
+    pub empty: Option<u64>
+}
+
+/// Goes through the entries of a coin: at most `most` with something in them and as many empty ones, of which `keep_empty` are kept.
+pub fn IndexSnapshotView.mint_entries(
+    v: IndexSnapshotView,
+    mint: codec.Key,
+    most: u64,
+    keep_empty: u64,
+) -> MintEntries needs { std.sys.Fs } fails { IndexError } {
+    let empty_pages: [IndexPageEntry; 0] = []
+    let sh: u64 = index_shard_of_key(mint)
+    let fname: str = match v.shards[INDEX_FAMILY_MINT.to_u64()][sh] {
+        .Some(m) => m.file_name,
+        .None => "",
+    }
+    let pages: [IndexPageEntry] = match v.shards[INDEX_FAMILY_MINT.to_u64()][sh] {
+        .Some(m) => m.pages.view_of(),
+        .None => empty_pages,
+    }
+    let cursor = MintStreamCursor.open(v.dir, fname, pages, v.base_mint_holders.view_of(), v.delta_mint_holders, v.overlay, mint)?
+    defer cursor.close()
+
+    let items: Vec<StreamMintItem> = []
+    let batch: Vec<StreamMintItem> = Vec.with_capacity(MINT_ENTRIES_AT_ONCE)
+    let filled: u64 = 0u64
+    let empty: u64 = 0u64
+    while true {
+        mint_cursor_next_batch(mut cursor, pages, MINT_ENTRIES_AT_ONCE, mut batch)?
+        if batch.is_empty() {
+            break
+        }
+        for it in batch {
+            if it.amount > 0u64 {
+                if filled == most {
+                    return MintEntries { items: move items, filled, is_cut: true, empty: .None }
+                }
+                filled += 1u64
+                items.push(it)
+            } else {
+                if empty == most {
+                    return MintEntries { items: move items, filled, is_cut: false, empty: .None }
+                }
+                empty += 1u64
+                if empty <= keep_empty {
+                    items.push(it)
+                }
+            }
+        }
+    }
+    MintEntries { items: move items, filled, is_cut: false, empty: .Some(empty) }
+}
+
+/// The token accounts behind some entries of a coin. An entry that an older version of an account has left behind finds nothing.
+pub fn IndexSnapshotView.accounts_of_mint_entries(
+    v: IndexSnapshotView,
+    acct_view: accounts.AccountSnapshotView,
+    mint: codec.Key,
+    items: [StreamMintItem],
+) -> Vec<(codec.Key, u64, codec.StoredAccount)> needs { std.sys.Fs } fails { IndexError } {
+    let p8s: Vec<u64> = Vec.with_capacity(items.len())
+    for it in items {
+        if it.from_base_delta {
+            p8s.push(it.prefix8)
+        }
+    }
+    let fetched: Vec<(codec.Key, codec.StoredAccount)> = if p8s.is_empty() {
+        []
+    } else {
+        try {
+            accounts.AccountSnapshotView.get_many_by_prefix8(acct_view, p8s.view_of())?
+        } catch {
+            e => fail accounts_err_to_index_err(e),
+        }
+    }
+    let seen: Set<codec.Key> = Set.new()
+    let out: Vec<(codec.Key, u64, codec.StoredAccount)> = Vec.with_capacity(items.len())
+    let _ = absorb_resolved_mint_batch(items, move fetched, v.overlay, mint, 0xffffffffffffffffu64, mut seen, mut out)
+    out
+}
+
+pub fn IndexSnapshotView.program_accounts(
+    v: IndexSnapshotView,
+    acct_view: accounts.AccountSnapshotView,
+    query: ProgramQuery,
+) -> (Vec<(codec.Key, codec.StoredAccount)>, Option<codec.Key>) needs { std.sys.Fs } fails { IndexError } {
+    v.program_accounts_within(acct_view, query, { _looked, _rows, _bytes => LookOn.Go })?
+}
+
+/// `program_accounts` as long as `look_on` says so (`exec_program_accounts_looking`).
+pub fn IndexSnapshotView.program_accounts_within(
+    v: IndexSnapshotView,
+    acct_view: accounts.AccountSnapshotView,
+    query: ProgramQuery,
+    look_on: (u64, u64, u64) -> LookOn,
+) -> (Vec<(codec.Key, codec.StoredAccount)>, Option<codec.Key>) needs { std.sys.Fs } fails { IndexError } {
+    validate_program_query(query.program, query.filters.view_of())?
+    let is_paginated = query.limit.is_some() || query.pagination_key.is_some()
+    let page_limit = if is_paginated { effective_v2_limit(query.limit)? } else { MAX_LIST_ACCOUNTS }
+
+    let (rows, next_key, _, _) = exec_program_accounts_looking(
+        v.dir,
+        v.shards.view_of(),
+        v.base_owner_tokens.view_of(),
+        v.base_delegate_tokens.view_of(),
+        v.base_program_accounts.view_of(),
+        v.base_mint_holders.view_of(),
+        v.base_fields.view_of(),
+        v.delta_owner_tokens,
+        v.delta_delegate_tokens,
+        v.delta_program_accounts,
+        v.delta_mint_holders,
+        v.delta_fields,
+        v.overlay,
+        query.program,
+        query.filters.view_of(),
+        query.pagination_key,
+        query.changed_since_slot,
+        is_paginated,
+        page_limit,
+        { items => resolve_prefix_batch_view(acct_view, items, v.overlay)? },
+        { k =>
+            if v.overlay is .Some(ov) {
+                if ov.changed.contains(k) {
+                    return ov.slot
+                }
+            }
+            accounts.AccountSnapshotView.key_changed_slot(acct_view, k)
+        },
+        look_on,
+    )?
+    (move rows, next_key)
+}
+
+pub fn IndexSnapshotView.program_accounts_v2(
+    v: IndexSnapshotView,
+    acct_view: accounts.AccountSnapshotView,
+    query: ProgramV2Query,
+) -> ProgramV2Page needs { std.sys.Fs } fails { IndexError } {
+    v.program_accounts_v2_within(acct_view, query, { _looked, _rows, _bytes => LookOn.Go })?
+}
+
+/// A page that ends early if `look_on` says so (`exec_program_accounts_looking`).
+pub fn IndexSnapshotView.program_accounts_v2_within(
+    v: IndexSnapshotView,
+    acct_view: accounts.AccountSnapshotView,
+    query: ProgramV2Query,
+    look_on: (u64, u64, u64) -> LookOn,
+) -> ProgramV2Page needs { std.sys.Fs } fails { IndexError } {
+    validate_program_query(query.program, query.filters.view_of())?
+    let page_limit = effective_v2_limit(query.limit)?
+    let fhash = compute_filter_hash(query.program, query.filters.view_of(), query.changed_since_slot)
+
+    let after_key: Option<codec.Key> = .None
+    let page_before_slot: Option<u64> = .None
+    let cur_slot = v.slot
+    if query.cursor is .Some(cursor_str) {
+        if cursor_str.len() > 0 {
+            let decoded = PaginationCursor.decode(cursor_str)?
+            if !digest32_eq(decoded.filter_hash, fhash) {
+                fail IndexError.InvalidFilter { msg: "paginationKey does not match query filters" }
+            }
+            after_key = .Some(decoded.last_key)
+            if decoded.slot != cur_slot {
+                page_before_slot = .Some(decoded.slot)
+            }
+        }
+    }
+
+    let (rows, next_key, index_used, _) = exec_program_accounts_looking(
+        v.dir,
+        v.shards.view_of(),
+        v.base_owner_tokens.view_of(),
+        v.base_delegate_tokens.view_of(),
+        v.base_program_accounts.view_of(),
+        v.base_mint_holders.view_of(),
+        v.base_fields.view_of(),
+        v.delta_owner_tokens,
+        v.delta_delegate_tokens,
+        v.delta_program_accounts,
+        v.delta_mint_holders,
+        v.delta_fields,
+        v.overlay,
+        query.program,
+        query.filters.view_of(),
+        after_key,
+        query.changed_since_slot,
+        true,
+        page_limit,
+        { items => resolve_prefix_batch_view(acct_view, items, v.overlay)? },
+        { k =>
+            if v.overlay is .Some(ov) {
+                if ov.changed.contains(k) {
+                    return ov.slot
+                }
+            }
+            accounts.AccountSnapshotView.key_changed_slot(acct_view, k)
+        },
+        look_on,
+    )?
+
+    let next_cursor: Option<str> = match next_key {
+        .Some(last) => .Some(PaginationCursor.encode(PaginationCursor {
+            slot: cur_slot,
+            last_key: last,
+            filter_hash: fhash,
+        })),
+        .None => .None,
+    }
+    ProgramV2Page {
+        accounts: move rows,
+        next_cursor,
+        slot: cur_slot,
+        page_before_slot,
+        index_used,
+    }
+}
+
+/// `compute_supply` in three steps, so that the middle one can be done on many threads (`app/supply_count.blood`). First the clock that
+/// decides about the locks, and where every stake account lies.
+pub fn IndexSnapshotView.supply_begin(
+    v: IndexSnapshotView,
+    acct_view: accounts.AccountSnapshotView,
+) -> (u64, i64, Vec<StreamPrefixItem>) needs { std.sys.Fs } fails { IndexError } {
+    let clock_keys: [codec.Key; 1] = [codec.SYSVAR_CLOCK_ID]
+    let clock_res = fetch_exact_keys_with_overlay_view(acct_view, v.overlay, clock_keys)?
+    let .Some(clock_acct) = clock_res[0] else {
+        fail IndexError.Io { msg: "SysvarClock account is missing" }
+    }
+    let .Some((epoch, now)) = parse_clock_epoch_and_time(clock_acct.data.view_of()) else {
+        fail IndexError.Io { msg: "SysvarClock account data is truncated" }
+    }
+
+    let empty_pages: [IndexPageEntry; 0] = []
+    let sh: u64 = index_shard_of_key(codec.STAKE_PROGRAM_ID)
+    let fname: str = match v.shards[INDEX_FAMILY_PROGRAM.to_u64()][sh] {
+        .Some(m) => m.file_name,
+        .None => "",
+    }
+    let pages: [IndexPageEntry] = match v.shards[INDEX_FAMILY_PROGRAM.to_u64()][sh] {
+        .Some(m) => m.pages.view_of(),
+        .None => empty_pages,
+    }
+    let cursor = PrefixStreamCursor.open(
+        v.dir,
+        fname,
+        pages,
+        v.base_program_accounts.view_of(),
+        v.delta_program_accounts,
+        v.overlay,
+        INDEX_FAMILY_PROGRAM,
+        codec.STAKE_PROGRAM_ID,
+        0u64,
+    )?
+    defer cursor.close()
+    let all: Vec<StreamPrefixItem> = []
+    let batch: Vec<StreamPrefixItem> = Vec.with_capacity(STREAM_PREFIX_BATCH_SIZE)
+    while true {
+        prefix_cursor_next_batch(mut cursor, pages, STREAM_PREFIX_BATCH_SIZE, mut batch)?
+        if batch.is_empty() {
+            break
+        }
+        for i in 0u64..batch.len() {
+            all.push(batch[i])
+        }
+    }
+    (epoch, now, move all)
+}
+
+/// Then which of `items` are locked, with their lamports.
+pub fn IndexSnapshotView.supply_part(
+    v: IndexSnapshotView,
+    acct_view: accounts.AccountSnapshotView,
+    items: [StreamPrefixItem],
+    epoch: u64,
+    now: i64,
+) -> Vec<(codec.Key, u64)> needs { std.sys.Fs } fails { IndexError } {
+    let out: Vec<(codec.Key, u64)> = []
+    let resolved = resolve_prefix_batch_view(acct_view, items, v.overlay)?
+    for i in 0u64..resolved.len() {
+        let acct = resolved[i].1
+        if acct.lamports > 0u64 && acct.owner == codec.STAKE_PROGRAM_ID {
+            if parse_stake_meta(acct.data.view_of()) is .Some(meta) {
+                if is_non_circulating_stake(meta, epoch, now) {
+                    out.push((resolved[i].0, acct.lamports))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// And the sum of them with the accounts that are named one by one.
+pub fn IndexSnapshotView.supply_end(
+    v: IndexSnapshotView,
+    acct_view: accounts.AccountSnapshotView,
+    slot: u64,
+    total: u64,
+    locked: [(codec.Key, u64)],
+) -> SupplyBreakdown needs { std.sys.Fs } fails { IndexError } {
+    let kept: Map<codec.Key, u64> = Map.with_capacity(NON_CIRCULATING_ACCOUNT_COUNT + locked.len())
+    let named = fetch_exact_keys_with_overlay_view(acct_view, v.overlay, NON_CIRCULATING_ACCOUNTS)?
+    for i in 0u64..NON_CIRCULATING_ACCOUNT_COUNT {
+        let lamports: u64 = match named[i] {
+            .Some(a) => a.lamports,
+            .None => 0u64,
+        }
+        kept.insert(NON_CIRCULATING_ACCOUNTS[i], lamports)
+    }
+    for i in 0u64..locked.len() {
+        kept.insert(locked[i].0, locked[i].1)
+    }
+    finalize_supply_breakdown(slot, total, kept)
+}
+
+pub fn IndexSnapshotView.compute_supply(
+    v: IndexSnapshotView,
+    acct_view: accounts.AccountSnapshotView,
+) -> SupplyBreakdown needs { std.sys.Fs } fails { IndexError } {
+    let empty_pages: [IndexPageEntry; 0] = []
+    let sh: u64 = index_shard_of_key(codec.STAKE_PROGRAM_ID)
+    let fname: str = match v.shards[INDEX_FAMILY_PROGRAM.to_u64()][sh] {
+        .Some(m) => m.file_name,
+        .None => "",
+    }
+    let pages: [IndexPageEntry] = match v.shards[INDEX_FAMILY_PROGRAM.to_u64()][sh] {
+        .Some(m) => m.pages.view_of(),
+        .None => empty_pages,
+    }
+    exec_compute_supply_streaming(
+        v.dir,
+        v.slot,
+        v.total_supply,
+        fname,
+        pages,
+        v.base_program_accounts.view_of(),
+        v.delta_program_accounts,
+        v.overlay,
+        { ks => fetch_exact_keys_with_overlay_view(acct_view, v.overlay, ks)? },
+        { items => resolve_prefix_batch_view(acct_view, items, v.overlay)? },
+    )?
+}

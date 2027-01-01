@@ -1,0 +1,562 @@
+// Ported from state/src/heal.rs.
+/// Heal loop planner: follows newest base, prioritizes link layers, throttles downloads at 8 MB/s average
+/// (faster when `FAR_BEHIND = 500` slots behind or mending a missing block), waits `PATIENCE = 1_000` slots
+/// before accepting a doubt-inducing layer from another base, and filters out-of-range gossip offers.
+namespace tap
+
+/// Average download rate cap: 8 MB/s.
+pub const HEAL_BYTES_PER_SECOND: u64 = 8_000_000
+/// Peers ahead by more than 500 slots trigger immediate catch-up (subject to shortest pause).
+pub const HEAL_FAR_BEHIND_SLOTS: u64 = 500
+/// Wait up to 1,000 slots before accepting an off-base layer that could leave accounts in doubt.
+pub const HEAL_PATIENCE_SLOTS: u64 = 1_000
+/// Minimum interval between stepping back to an older base to settle doubts (15 minutes).
+pub const HEAL_STEP_BACK_EVERY_MS: u64 = 900_000
+/// Minimum pause between downloads even during catch-up (20 seconds).
+pub const HEAL_SHORTEST_PAUSE_MS: u64 = 20_000
+/// Default pause between normal heal rounds (40 seconds).
+pub const HEAL_PAUSE_DEFAULT_MS: u64 = 40_000
+/// Number of recent link archives retained on disk.
+pub const HEAL_LINKS_KEPT: u64 = 8
+/// Maximum slot distance behind our own chain for stranger/gossip offers.
+pub const HEAL_STRANGERS_BEHIND_SLOTS: u64 = 5_000
+/// Wait before starting over when `!covers_all` (5 minutes).
+pub const HEAL_GIVE_UP_MS: u64 = 300_000
+/// Wait before requesting a new full snapshot when `covers_all` is true (30 minutes).
+pub const HEAL_HOLD_ON_MS: u64 = 1_800_000
+/// Default look interval (5 seconds).
+pub const HEAL_LOOK_MS: u64 = 5_000
+/// Minimum acceptable peer transfer rate (1 MB/s).
+pub const HEAL_SLOWEST_BYTES_PER_SEC: u64 = 1_000_000
+
+/// Parsed `incremental-snapshot-<base>-<slot>-<hash>.tar.zst` archive name.
+@derive(Eq)
+pub struct LayerName {
+    pub base: u64
+    pub slot: u64
+    pub hash: str
+}
+
+/// Origin of a candidate layer offer (local disk or remote validator peer).
+@derive(Eq)
+pub enum OfferSource {
+    Disk { path: str }
+    Peer { label: str, url: str }
+}
+
+/// One candidate incremental snapshot layer offer.
+@derive(Eq)
+pub struct LayerOffer {
+    pub name: LayerName
+    pub source: OfferSource
+}
+
+pub fn LayerOffer.label(o: LayerOffer) -> str {
+    match o.source {
+        .Disk { .. } => "disk",
+        .Peer { label, .. } => label.clone(),
+    }
+}
+
+priv fn clone_offer(o: LayerOffer) -> LayerOffer {
+    let source = match o.source {
+        .Disk { path } => OfferSource.Disk { path: path.clone() },
+        .Peer { label, url } => OfferSource.Peer { label: label.clone(), url: url.clone() },
+    }
+    LayerOffer {
+        name: LayerName { base: o.name.base, slot: o.name.slot, hash: o.name.hash.clone() },
+        source: move source,
+    }
+}
+
+pub fn LayerOffer.is_disk(o: LayerOffer) -> bool {
+    match o.source {
+        .Disk { .. } => true,
+        .Peer { .. } => false,
+    }
+}
+
+/// Per-peer usage and exponential-backoff state.
+@derive(Copy, Eq)
+pub struct PeerRecord {
+    pub last_used_ms: Option<u64>
+    pub failures: u32
+    pub leave_until_ms: u64
+}
+
+pub fn PeerRecord.fresh() -> PeerRecord {
+    PeerRecord { last_used_ms: .None, failures: 0, leave_until_ms: 0 }
+}
+
+/// Action planned by `HealPlanner.plan` for the current round.
+@derive(Eq)
+pub enum HealAction {
+    Download { offer: LayerOffer, is_link: bool, start_over: bool }
+    Wait { wait_ms: u64, reason: str }
+    RequestFullSnapshot { exact_slot: u64 }
+}
+
+/// Pure deterministic state machine for `state/src/heal.rs` download selection and throttling.
+pub struct HealPlanner {
+    pub pause_ms: u64
+    pub next_allowed_ms: u64
+    pub last_download_ms: Option<u64>
+    pub stepped_back_ms: Option<u64>
+    pub look_ms: u64
+    pub give_up_ms: u64
+    pub hold_on_ms: u64
+    pub stranded_slot: u64
+    priv peers: Map<str, PeerRecord>
+    priv nothing_follows_slot: u64
+    priv nothing_follows_waited_ms: u64
+    priv nothing_follows_seen_ms: Option<u64>
+}
+
+pub fn HealPlanner.new() -> HealPlanner {
+    HealPlanner.with_pause(HEAL_PAUSE_DEFAULT_MS)
+}
+
+pub fn HealPlanner.with_pause(pause_ms: u64) -> HealPlanner {
+    HealPlanner {
+        pause_ms,
+        next_allowed_ms: 0,
+        last_download_ms: .None,
+        stepped_back_ms: .None,
+        look_ms: HEAL_LOOK_MS,
+        give_up_ms: HEAL_GIVE_UP_MS,
+        hold_on_ms: HEAL_HOLD_ON_MS,
+        stranded_slot: 0,
+        peers: Map.new(),
+        nothing_follows_slot: 0,
+        nothing_follows_waited_ms: 0,
+        nothing_follows_seen_ms: .None,
+    }
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+priv fn is_valid_b58_hash32(text: str) -> bool {
+    if text.is_empty() || text.len() > 44 { return false }
+    let decoded = try { codec.base58_decode(text)? } catch {
+        _ => return false,
+    }
+    decoded.len() == 32
+}
+
+priv fn strip_prefix(s: str, prefix: str) -> Option<str> {
+    if s.len() < prefix.len() { return .None }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return .None }
+    }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+priv fn strip_suffix(s: str, suffix: str) -> Option<str> {
+    if s.len() < suffix.len() { return .None }
+    let start = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if s.byte(start + i) != suffix.byte(i) { return .None }
+    }
+    .Some(s[0..start].clone())
+}
+
+priv fn find_byte_in_str(s: str, target: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+/// Strictly parses `incremental-snapshot-<base>-<slot>-<hash>.tar.zst` (`base < slot`, 32B Base58 hash).
+pub fn parse_incremental_name(file: str) -> Option<LayerName> {
+    let .Some(body1) = strip_prefix(file, "incremental-snapshot-") else { return .None }
+    let .Some(body) = strip_suffix(body1, ".tar.zst") else { return .None }
+    let .Some(d1) = find_byte_in_str(body, '-') else { return .None }
+    let base_s = body[0..d1]
+    let rest1 = body[d1 + 1..body.len()]
+    let .Some(d2) = find_byte_in_str(rest1, '-') else { return .None }
+    let slot_s = rest1[0..d2]
+    let hash_s = rest1[d2 + 1..rest1.len()]
+    if find_byte_in_str(hash_s, '-') is .Some(_) { return .None }
+    let .Some(base) = parse_u64_strict(base_s) else { return .None }
+    let .Some(slot) = parse_u64_strict(slot_s) else { return .None }
+    if base >= slot || !is_valid_b58_hash32(hash_s) { return .None }
+    .Some(LayerName { base, slot, hash: hash_s.clone() })
+}
+
+/// Strictly parses `snapshot-<slot>-<hash>.tar.zst` (32B Base58 hash).
+pub fn parse_full_name(file: str) -> Option<(u64, str)> {
+    let .Some(body1) = strip_prefix(file, "snapshot-") else { return .None }
+    let .Some(body) = strip_suffix(body1, ".tar.zst") else { return .None }
+    let .Some(d1) = find_byte_in_str(body, '-') else { return .None }
+    let slot_s = body[0..d1]
+    let hash_s = body[d1 + 1..body.len()]
+    if find_byte_in_str(hash_s, '-') is .Some(_) { return .None }
+    let .Some(slot) = parse_u64_strict(slot_s) else { return .None }
+    if !is_valid_b58_hash32(hash_s) { return .None }
+    .Some((slot, hash_s.clone()))
+}
+
+/// Formats `LayerName` back into its canonical Solana archive filename.
+pub fn LayerName.to_filename(n: LayerName) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("incremental-snapshot-")
+    b.push_str(codec.format_u64(n.base))
+    b.push_byte('-')
+    b.push_str(codec.format_u64(n.slot))
+    b.push_byte('-')
+    b.push_str(n.hash)
+    b.push_str(".tar.zst")
+    try { std.bytes.to_str(b.view_of())? } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+/// Filters stranger/gossip offers against our own chain tip `newest_slot`, rejecting fabricated future
+/// or stale offers (`> HEAL_STRANGERS_BEHIND_SLOTS` behind) while retaining links leading to valid bases.
+pub fn filter_offers_of_now(offers: [LayerOffer], newest_slot: u64) -> Vec<LayerOffer> {
+    if newest_slot == 0 { return [] }
+    let valid_bases: Map<u64, bool> = Map.new()
+    for o in offers {
+        if o.name.slot <= newest_slot && o.name.slot.saturating_add(HEAL_STRANGERS_BEHIND_SLOTS) >= newest_slot {
+            valid_bases.insert(o.name.base, true)
+        }
+    }
+    let out: Vec<LayerOffer> = []
+    for o in offers {
+        let is_now = o.name.slot <= newest_slot && o.name.slot.saturating_add(HEAL_STRANGERS_BEHIND_SLOTS) >= newest_slot
+        if is_now || valid_bases.contains(o.name.slot) {
+            out.push(clone_offer(o))
+        }
+    }
+    out
+}
+
+priv fn offer_leads_on(exact_slot: u64, link: LayerName, offers: [LayerOffer]) -> bool {
+    if exact_slot == 0 { return false }
+    for next in offers {
+        if next.name.base == link.slot && next.name.slot > link.slot {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes the base on which the planner currently stands: `exact_slot` if a link led there or a peer
+/// already builds on `exact_slot`, otherwise `exact.base_slot`.
+pub fn HealPlanner.stand_base(exact: ExactState, offers: [LayerOffer]) -> u64 {
+    for o in offers {
+        if o.name.base == exact.exact_slot || (o.name.slot == exact.exact_slot && o.is_disk()) {
+            return exact.exact_slot
+        }
+    }
+    exact.base_slot
+}
+
+pub fn HealPlanner.can_step_back(p: HealPlanner, now_ms: u64) -> bool {
+    match p.stepped_back_ms {
+        .None => true,
+        .Some(at) => now_ms >= at && now_ms - at >= HEAL_STEP_BACK_EVERY_MS,
+    }
+}
+
+pub fn HealPlanner.is_urgent(exact: ExactState) -> bool {
+    exact.exact_slot == 0
+        || exact.missing_block() is .Some(_)
+        || exact.tip_slot > exact.exact_slot.saturating_add(2 * HEAL_FAR_BEHIND_SLOTS)
+}
+
+pub fn HealPlanner.mends(exact: ExactState, name: LayerName) -> bool {
+    exact.exact_slot == 0
+        || name.slot > exact.exact_slot.saturating_add(HEAL_FAR_BEHIND_SLOTS)
+        || (exact.missing_block() is .Some(m) && m <= name.slot)
+}
+
+priv fn peer_is_resting(p: HealPlanner, offer: LayerOffer, now_ms: u64) -> bool {
+    if offer.is_disk() { return false }
+    if p.peers.get_cloned(offer.label()) is .Some(rec) {
+        return rec.leave_until_ms > now_ms
+    }
+    false
+}
+
+/// Returns higher priority score for peers that have rested longer (never used = highest).
+priv fn peer_rested_rank(p: HealPlanner, offer: LayerOffer) -> (bool, u64) {
+    if offer.is_disk() { return (true, std.u64.MAX) }
+    match p.peers.get_cloned(offer.label()) {
+        .None => (true, std.u64.MAX),
+        .Some(rec) => match rec.last_used_ms {
+            .None => (true, std.u64.MAX),
+            .Some(used) => (false, std.u64.MAX - used),
+        }
+    }
+}
+
+/// Compares candidate offer `a` against current best `b` using `heal.rs::choose` ordering.
+/// Returns true if `a` strictly beats `b`.
+priv fn offer_beats(
+    p: HealPlanner,
+    exact_slot: u64,
+    stand: u64,
+    doubt: Option<u64>,
+    offers: [LayerOffer],
+    a: LayerOffer,
+    a_fit: LayerFit,
+    b: LayerOffer,
+    b_fit: LayerFit,
+) -> bool {
+    let af = a_fit.rank()
+    let bf = b_fit.rank()
+    if af != bf { return af > bf }
+
+    let a_leads = offer_leads_on(exact_slot, a.name, offers)
+    let b_leads = offer_leads_on(exact_slot, b.name, offers)
+
+    let a_goes_on = a.name.base >= stand || a_leads
+    let b_goes_on = b.name.base >= stand || b_leads
+    if a_goes_on != b_goes_on { return a_goes_on }
+
+    let a_settles = match doubt { .Some(d) => a.name.base <= d, .None => false }
+    let b_settles = match doubt { .Some(d) => b.name.base <= d, .None => false }
+    if a_settles != b_settles { return a_settles }
+
+    if a_leads != b_leads { return a_leads }
+    if a.name.base != b.name.base { return a.name.base > b.name.base }
+    if a.name.slot != b.name.slot { return a.name.slot > b.name.slot }
+
+    let a_disk = a.is_disk()
+    let b_disk = b.is_disk()
+    if a_disk != b_disk { return a_disk }
+
+    let (a_never, a_rest) = peer_rested_rank(p, a)
+    let (b_never, b_rest) = peer_rested_rank(p, b)
+    if a_never != b_never { return a_never }
+    a_rest > b_rest
+}
+
+/// Selects the best eligible offer following `exact`, matching `state/src/heal.rs::choose` verbatim.
+pub fn HealPlanner.choose_offer(
+    p: HealPlanner,
+    exact: ExactState,
+    offers: [LayerOffer],
+    now_ms: u64,
+    ignore_fit: bool,
+) -> Option<LayerOffer> {
+    let stand = HealPlanner.stand_base(exact, offers)
+    let doubt: Option<u64> = if ignore_fit {
+        .None
+    } else {
+        match exact.oldest_doubt() {
+            .Some(d) => .Some(std.num.min(d, stand.saturating_sub(1))),
+            .None => .None,
+        }
+    }
+    let goes_on_stand: u64 = if ignore_fit || (doubt is .Some(_) && p.can_step_back(now_ms)) { 0u64 } else { stand }
+
+    let best: Option<(LayerOffer, LayerFit)> = .None
+    for o in offers {
+        if o.name.slot <= exact.exact_slot { continue }
+        if peer_is_resting(p, o, now_ms) { continue }
+        let fit = if ignore_fit { LayerFit.Clean } else { exact.layer_fit(o.name.base, o.name.slot) }
+        if fit == LayerFit.StartsOver { continue }
+        match best {
+            .None => best = .Some((clone_offer(o), fit)),
+            .Some((cur_o, cur_fit)) => {
+                if offer_beats(p, exact.exact_slot, goes_on_stand, doubt, offers, o, fit, cur_o, cur_fit) {
+                    best = .Some((clone_offer(o), fit))
+                }
+            }
+        }
+    }
+    match best {
+        .Some((o, _)) => .Some(o),
+        .None => .None,
+    }
+}
+
+/// Returns true if the planner should wait rather than immediately taking `offer`
+/// (e.g., waiting up to `PATIENCE = 1_000` slots for a link or followed-base layer).
+pub fn HealPlanner.can_wait(
+    p: HealPlanner,
+    exact: ExactState,
+    offer: LayerOffer,
+    offers: [LayerOffer],
+    now_ms: u64,
+) -> bool {
+    let is_early = offer.name.slot <= exact.exact_slot.saturating_add(HEAL_PATIENCE_SLOTS)
+    let leads_on = offer_leads_on(exact.exact_slot, offer.name, offers)
+    let stand = HealPlanner.stand_base(exact, offers)
+    if !leads_on && offer.name.base < stand {
+        let settles = match exact.oldest_doubt() {
+            .Some(d) => offer.name.base <= d,
+            .None => false,
+        }
+        if !(settles && p.can_step_back(now_ms)) {
+            return is_early
+        }
+    }
+    match exact.layer_fit(offer.name.base, offer.name.slot) {
+        .Clean => false,
+        .StartsOver => false,
+        .Above => is_early,
+        .Below => is_early,
+        .Beside => {
+            let has_link = false
+            let has_followed_peer = false
+            for other in offers {
+                if other.is_disk() && other.name.slot == offer.name.base {
+                    has_link = true
+                }
+                if !other.is_disk() && exact.has_followed(other.name.base) {
+                    has_followed_peer = true
+                }
+            }
+            is_early && !has_link && has_followed_peer
+        }
+    }
+}
+
+priv fn count_refusal_ms(mut p: HealPlanner, exact_slot: u64, now_ms: u64) -> u64 {
+    let waited: u64 = if p.nothing_follows_slot == exact_slot {
+        match p.nothing_follows_seen_ms {
+            .Some(seen) => {
+                let delta = if now_ms >= seen { now_ms - seen } else { 0u64 }
+                let capped = std.num.min(delta, p.look_ms.saturating_mul(12))
+                p.nothing_follows_waited_ms.saturating_add(capped)
+            }
+            .None => 0u64,
+        }
+    } else {
+        0u64
+    }
+    p.nothing_follows_slot = exact_slot
+    p.nothing_follows_waited_ms = waited
+    p.nothing_follows_seen_ms = .Some(now_ms)
+    waited
+}
+
+/// Plans the next heal action at `now_ms` given `exact` state and available `offers`.
+pub fn HealPlanner.plan(
+    mut p: HealPlanner,
+    exact: ExactState,
+    offers: [LayerOffer],
+    now_ms: u64,
+) -> HealAction {
+    let chosen = p.choose_offer(exact, offers, now_ms, false)
+    if chosen is .Some(offer) && p.can_wait(exact, offer, offers, now_ms) {
+        return HealAction.Wait { wait_ms: p.look_ms, reason: "waiting for link or followed base within patience" }
+    }
+
+    let start_over = false
+    if chosen is .None {
+        let has_newer = false
+        for o in offers {
+            if o.name.slot > exact.exact_slot && !peer_is_resting(p, o, now_ms) {
+                has_newer = true
+                break
+            }
+        }
+        if has_newer {
+            let waited = count_refusal_ms(mut p, exact.exact_slot, now_ms)
+            if exact.covers_all() {
+                let is_bare = exact.exact_slot == exact.base_slot
+                let patience = if is_bare { p.give_up_ms } else { p.hold_on_ms }
+                if waited >= patience {
+                    p.stranded_slot = exact.exact_slot
+                    return HealAction.RequestFullSnapshot { exact_slot: exact.exact_slot }
+                }
+                return HealAction.Wait { wait_ms: p.look_ms, reason: "no layer follows exact slot; holding full state" }
+            }
+            if waited >= p.give_up_ms {
+                start_over = true
+                chosen = p.choose_offer(exact, offers, now_ms, true)
+            } else {
+                return HealAction.Wait { wait_ms: p.look_ms, reason: "no layer follows exact slot yet" }
+            }
+        }
+    }
+
+    let .Some(offer) = chosen else {
+        return HealAction.Wait { wait_ms: p.look_ms, reason: "no newer layer offer" }
+    }
+
+    let is_link = offer_leads_on(exact.exact_slot, offer.name, offers)
+    let is_quick = is_link || offer.is_disk()
+    if now_ms < p.next_allowed_ms && !is_quick {
+        let rested = match p.last_download_ms {
+            .None => true,
+            .Some(at) => now_ms >= at && now_ms - at >= HEAL_SHORTEST_PAUSE_MS,
+        }
+        if !(rested && HealPlanner.mends(exact, offer.name)) {
+            return HealAction.Wait {
+                wait_ms: p.next_allowed_ms - now_ms,
+                reason: "throttled to 8 MB/s average budget",
+            }
+        }
+    }
+
+    HealAction.Download { offer, is_link, start_over }
+}
+
+/// Records a completed download and updates the 8 MB/s average download throttle budget,
+/// peer rotation timestamp, and step-back cooldown.
+pub fn HealPlanner.record_download(
+    mut p: HealPlanner,
+    offer: LayerOffer,
+    bytes: u64,
+    began_ms: u64,
+    is_link: bool,
+    stepped_back: bool,
+) {
+    if stepped_back {
+        p.stepped_back_ms = .Some(began_ms)
+    }
+    p.stranded_slot = 0
+    if !offer.is_disk() {
+        p.last_download_ms = .Some(began_ms)
+        p.peers.insert(offer.label(), PeerRecord { last_used_ms: .Some(began_ms), failures: 0, leave_until_ms: 0 })
+        // Throttle: `bytes / 8 MB/s` in milliseconds, capped at `10 * pause_ms`.
+        let paid_ms = (bytes.saturating_mul(1_000)) / HEAL_BYTES_PER_SECOND
+        let cap_ms = began_ms.saturating_add(p.pause_ms.saturating_mul(10))
+        let base_ms = std.num.max(p.next_allowed_ms, began_ms).saturating_add(paid_ms)
+        p.next_allowed_ms = std.num.min(base_ms, cap_ms)
+    }
+    if !is_link {
+        let min_next = began_ms.saturating_add(p.pause_ms)
+        if min_next > p.next_allowed_ms {
+            p.next_allowed_ms = min_next
+        }
+    }
+}
+
+/// Records a failed fetch from `peer_label`, applying exponential backoff (`look_ms * 2^min(failures, 7)`).
+pub fn HealPlanner.record_failure(mut p: HealPlanner, peer_label: str, now_ms: u64) {
+    let cur = p.peers.get_cloned(peer_label) ?? PeerRecord.fresh()
+    let shift: u64 = if cur.failures > 7u32 { 7u64 } else { cur.failures.to_u64() }
+    let backoff_ms = p.look_ms.saturating_mul(1u64 << shift)
+    p.peers.insert(peer_label.clone(), PeerRecord {
+        last_used_ms: .Some(now_ms),
+        failures: cur.failures.saturating_add(1u32),
+        leave_until_ms: now_ms.saturating_add(backoff_ms),
+    })
+}
+
+/// Returns true if a download achieving `bytes` in `elapsed_ms` is below `HEAL_SLOWEST_BYTES_PER_SEC` (1 MB/s).
+pub fn is_download_too_slow(bytes: u64, elapsed_ms: u64) -> bool {
+    if elapsed_ms == 0 { return false }
+    // `bytes * 1000 < HEAL_SLOWEST_BYTES_PER_SEC * elapsed_ms` without overflow via wide mul.
+    let lhs = std.u64.mul_wide(bytes, 1_000u64)
+    let rhs = std.u64.mul_wide(HEAL_SLOWEST_BYTES_PER_SEC, elapsed_ms)
+    lhs.hi < rhs.hi || (lhs.hi == rhs.hi && lhs.lo < rhs.lo)
+}

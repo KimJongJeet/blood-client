@@ -1,0 +1,248 @@
+/// 64-bit random-seed SipHash-2-4 fingerprint cache (`BSFP` v1) of the last layer's accounts.
+///
+/// Persisted atomically on disk across restarts (`fingerprints.bsfp`) so unchanged rows in the
+/// next incremental layer are skipped without disk reads (`docs/storage.md` Section 4).
+namespace accounts
+
+pub const FINGERPRINT_FILE: str = "fingerprints.bsfp"
+pub const FINGERPRINT_MAGIC: [u8; 4] = [66u8, 83u8, 70u8, 80u8] // "BSFP"
+pub const FINGERPRINT_VERSION: u32 = 1u32
+pub const MAX_FINGERPRINT_ENTRIES: u64 = 4_000_000u64
+
+priv const FP_HEADER_LEN: u64 = 40u64
+priv const FP_ENTRY_LEN: u64 = 40u64
+priv const FP_TRAILER_LEN: u64 = 4u64
+priv const FP_MAX_FILE_BYTES: u64 = 200_000_000u64
+
+/// In-memory 64-bit fingerprint cache keyed by pubkey, bound to `slot`.
+pub struct FingerprintCache {
+    pub seed: [u8; 16]
+    pub slot: u64
+    pub entries: Map<codec.Key, u64>
+}
+
+/// Generates a fresh 16-byte SipHash-2-4 random seed using `/dev/urandom` via `std.sys.Fs`,
+/// falling back to BLAKE3 over `std.sys.Fs.temp_seed` + `dir` when `/dev/urandom` is unavailable.
+pub fn generate_fingerprint_seed(dir: str) -> [u8; 16] needs { std.sys.Fs } {
+    let from_urandom: Option<[u8; 16]> = try {
+        let fd: std.os.Fd = std.sys.Fs.open("/dev/urandom", std.sys.OpenHow.ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let buf = std.bytes.Bytes.with_capacity(16u64)
+        let attempts: u64 = 0u64
+        while buf.len() < 16u64 && attempts < 8u64 {
+            let n: u64 = std.sys.Fs.read_some(fd, mut buf)?
+            if n == 0u64 {
+                break
+            }
+            attempts += 1u64
+        }
+        if buf.len() >= 16u64 {
+            let view: [u8] = buf.view_of()
+            let seed: [u8; 16] = [0u8; 16]
+            let i: u64 = 0u64
+            while i < 16u64 {
+                seed[i] = view[i]
+                i += 1u64
+            }
+            .Some(seed)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+
+    match from_urandom {
+        .Some(seed) => seed,
+        .None => {
+            let (pid, seq): (i32, u64) = std.sys.Fs.temp_seed("bsfp-seed")
+            let material = std.bytes.Bytes.with_capacity(32u64 + dir.len())
+            material.push_u32_le(pid.to_u32())
+            material.push_u64_le(seq)
+            material.push_str(dir)
+            let digest: [u8; 32] = hash.blake3(material.view_of())
+            let seed: [u8; 16] = [0u8; 16]
+            let i: u64 = 0u64
+            while i < 16u64 {
+                seed[i] = digest[i]
+                i += 1u64
+            }
+            seed
+        },
+    }
+}
+
+pub fn FingerprintCache.new(seed: [u8; 16], slot: u64) -> FingerprintCache {
+    FingerprintCache {
+        seed,
+        slot,
+        entries: Map.new<codec.Key, u64>(),
+    }
+}
+
+/// Computes the 64-bit SipHash-2-4 fingerprint of an account state (`None` or 0 lamports = closed).
+pub fn compute_account_fingerprint(
+    seed: [u8; 16],
+    key: codec.Key,
+    account: Option<codec.StoredAccount>,
+) -> u64 {
+    match account {
+        .Some(acc) => {
+            if acc.lamports == 0u64 {
+                let buf: [u8; 33] = [0u8; 33]
+                buf[0] = 0u8
+                let i: u64 = 0u64
+                while i < 32u64 {
+                    buf[1u64 + i] = key.bytes[i]
+                    i += 1u64
+                }
+                return hash.siphash24(seed, buf)
+            }
+            let data_len: u64 = acc.data.len()
+            let buf = std.bytes.Bytes.with_capacity(90u64 + data_len)
+            buf.push_byte(1u8)
+            buf.push_bytes(key.bytes)
+            buf.push_u64_le(acc.lamports)
+            buf.push_bytes(acc.owner.bytes)
+            buf.push_byte(if acc.executable { 1u8 } else { 0u8 })
+            buf.push_u64_le(acc.rent_epoch)
+            buf.push_u64_le(data_len)
+            if data_len > 0u64 {
+                buf.push_bytes(acc.data.view_of())
+            }
+            hash.siphash24(seed, buf.view_of())
+        },
+        .None => {
+            let buf: [u8; 33] = [0u8; 33]
+            buf[0] = 0u8
+            let i: u64 = 0u64
+            while i < 32u64 {
+                buf[1u64 + i] = key.bytes[i]
+                i += 1u64
+            }
+            hash.siphash24(seed, buf)
+        },
+    }
+}
+
+/// Encodes `FingerprintCache` into `BSFP` v1 binary format with trailing CRC32C.
+pub fn encode_fingerprints(cache: FingerprintCache) -> Vec<u8> {
+    let count: u64 = cache.entries.len()
+    let out = std.bytes.Bytes.with_capacity(FP_HEADER_LEN + count * FP_ENTRY_LEN + FP_TRAILER_LEN)
+    out.push_byte(FINGERPRINT_MAGIC[0])
+    out.push_byte(FINGERPRINT_MAGIC[1])
+    out.push_byte(FINGERPRINT_MAGIC[2])
+    out.push_byte(FINGERPRINT_MAGIC[3])
+    out.push_u32_le(FINGERPRINT_VERSION)
+    out.push_u64_le(cache.slot)
+    out.push_bytes(cache.seed)
+    out.push_u64_le(count)
+
+    let keys_view: [codec.Key] = cache.entries.keys_view()
+    let vals_view: [u64] = cache.entries.values_view()
+    let i: u64 = 0u64
+    while i < count {
+        out.push_bytes(keys_view[i].bytes)
+        out.push_u64_le(vals_view[i])
+        i += 1u64
+    }
+
+    let crc: u32 = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes and validates a `BSFP` v1 fingerprint cache. Returns `.None` if corrupt or malformed.
+pub fn decode_fingerprints(raw: [u8]) -> Option<FingerprintCache> {
+    let total: u64 = raw.len()
+    if total < FP_HEADER_LEN + FP_TRAILER_LEN {
+        return .None
+    }
+    if raw[0] != FINGERPRINT_MAGIC[0]
+        || raw[1] != FINGERPRINT_MAGIC[1]
+        || raw[2] != FINGERPRINT_MAGIC[2]
+        || raw[3] != FINGERPRINT_MAGIC[3]
+    {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 4u64) != FINGERPRINT_VERSION {
+        return .None
+    }
+    let slot: u64 = std.bytes.load_u64_le(raw, 8u64)
+    let seed: [u8; 16] = [0u8; 16]
+    let s_i: u64 = 0u64
+    while s_i < 16u64 {
+        seed[s_i] = raw[16u64 + s_i]
+        s_i += 1u64
+    }
+    let count: u64 = std.bytes.load_u64_le(raw, 32u64)
+    if count > MAX_FINGERPRINT_ENTRIES {
+        return .None
+    }
+    let payload_end: u64 = FP_HEADER_LEN + count * FP_ENTRY_LEN
+    if payload_end + FP_TRAILER_LEN != total {
+        return .None
+    }
+    let stored_crc: u32 = std.bytes.load_u32_le(raw, payload_end)
+    let computed_crc: u32 = hash.crc32c(raw[0u64..payload_end])
+    if computed_crc != stored_crc {
+        return .None
+    }
+
+    let entries: Map<codec.Key, u64> = Map.with_capacity<codec.Key, u64>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = FP_HEADER_LEN + i * FP_ENTRY_LEN
+        let kb: [u8; 32] = [0u8; 32]
+        let b: u64 = 0u64
+        while b < 32u64 {
+            kb[b] = raw[off + b]
+            b += 1u64
+        }
+        let fp: u64 = std.bytes.load_u64_le(raw, off + 32u64)
+        entries.insert(codec.Key { bytes: kb }, fp)
+        i += 1u64
+    }
+
+    .Some(FingerprintCache {
+        seed,
+        slot,
+        entries: move entries,
+    })
+}
+
+/// Durably persists `cache` to `<dir>/fingerprints.bsfp`.
+pub fn save_fingerprint_cache(dir: str, cache: FingerprintCache) needs { std.sys.Fs } fails { AccountsError } {
+    let encoded: Vec<u8> = encode_fingerprints(cache)
+    let path: str = std.path.join(dir, FINGERPRINT_FILE)
+    try {
+        safe.write_atomic_durable(path, encoded.view_of())?
+    } catch {
+        e => fail safe_to_accounts_error("save_fingerprint_cache", e),
+    }
+}
+
+/// Loads `<dir>/fingerprints.bsfp` if present, valid, and matching `expected_slot`.
+/// Never fails `open()` on missing/stale/corrupt cache — returns `.None` so caller starts fresh.
+pub fn load_fingerprint_cache(dir: str, expected_slot: u64) -> Option<FingerprintCache> needs { std.sys.Fs } {
+    let path: str = std.path.join(dir, FINGERPRINT_FILE)
+    let raw_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, FP_MAX_FILE_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let raw: std.bytes.Bytes = match raw_opt {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    match decode_fingerprints(raw.view_of()) {
+        .Some(cache) => {
+            if cache.slot == expected_slot {
+                .Some(move cache)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}

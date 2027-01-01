@@ -1,0 +1,149 @@
+namespace streams
+
+priv fn gr_account(tag: u8, slot: u64, lamports: u64) -> LiveAccountChange {
+    let a = the_acct(tag, the_dex(), lamports, [])
+    a.slot = slot
+    a
+}
+
+priv fn gr_open(mut mgr: GrpcStreamManager, mut hub: SubscriptionHub, req: GrpcSubscribeRequest, since: u64) -> u64 {
+    let .Ok(id) = mgr.open_stream(mut hub, .None, since, 1_000_000_000u64) else { return 0u64 }
+    let .Ok(()) = mgr.send_request(mut hub, id, encode_subscribe_request(req).view_of(), 0u64, 1_000_000_000u64) else { return 0u64 }
+    id
+}
+
+priv fn gr_accounts_req(commitment: i32) -> GrpcSubscribeRequest {
+    GrpcSubscribeRequest {
+        accounts: [("dex", GrpcAccountFilterReq { account: [], owner: [codec.key_to_base58(the_dex())], filters: [] })],
+        commitment: .Some(commitment),
+    }
+}
+
+priv fn gr_status_req(commitment: i32) -> GrpcSubscribeRequest {
+    GrpcSubscribeRequest {
+        transactions_status: [("all", GrpcTxFilterReq { failed: .None })],
+        commitment: .Some(commitment),
+    }
+}
+
+priv fn gr_txs_req(failed: Option<bool>, commitment: i32) -> GrpcSubscribeRequest {
+    GrpcSubscribeRequest {
+        transactions: [("all", GrpcTxFilterReq { failed })],
+        commitment: .Some(commitment),
+    }
+}
+
+/// The accounts that wait for a stream, as (slot, lamports).
+priv fn gr_told(mut mgr: GrpcStreamManager, mut hub: SubscriptionHub, id: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let .Ok(updates) = mgr.drain_updates(mut hub, id) else { return out }
+    for u in updates {
+        if u.update is .Some(GrpcUpdateOneof.Account(a)) {
+            if a.account is .Some(info) { out.push((a.slot, info.lamports)) }
+        }
+    }
+    out
+}
+
+test "grpc rules: what the engine is sure of goes to processed and confirmed at once, and nobody gets an older value later" {
+    let hub = SubscriptionHub.new_at_us(1_700_000_000_000_000u64)
+    let mgr = GrpcStreamManager.new()
+    let processed = gr_open(mut mgr, mut hub, gr_accounts_req(GRPC_COMMITMENT_PROCESSED), 1_000u64)
+    let confirmed = gr_open(mut mgr, mut hub, gr_accounts_req(GRPC_COMMITMENT_CONFIRMED), 1_000u64)
+    let finalized = gr_open(mut mgr, mut hub, gr_accounts_req(GRPC_COMMITMENT_FINALIZED), 1_000u64)
+    assert processed > 0u64 && confirmed > 0u64 && finalized > 0u64
+
+    mgr.publish_account_values(mut hub, [gr_account(1u8, 1_010u64, 5u64)], GrpcAccountsFrom.Sure, 2_000_000_000u64)
+    assert gr_told(mut mgr, mut hub, processed) == [(1_010u64, 5u64)]
+    assert gr_told(mut mgr, mut hub, confirmed) == [(1_010u64, 5u64)]
+    assert gr_told(mut mgr, mut hub, finalized).is_empty()
+
+    // An older value, whoever tells it, comes too late.
+    mgr.publish_account_values(mut hub, [gr_account(1u8, 1_009u64, 4u64)], GrpcAccountsFrom.Sure, 2_000_000_000u64)
+    mgr.publish_account_values(mut hub, [gr_account(1u8, 1_005u64, 3u64)], GrpcAccountsFrom.Layer, 2_000_000_000u64)
+    assert gr_told(mut mgr, mut hub, processed).is_empty()
+    assert gr_told(mut mgr, mut hub, confirmed).is_empty()
+
+    // Before the layer nothing counts any more, and its own values are exact.
+    mgr.publish_account_values(mut hub, [gr_account(2u8, 1_004u64, 9u64)], GrpcAccountsFrom.Checked, 2_000_000_000u64)
+    assert gr_told(mut mgr, mut hub, confirmed).is_empty()
+    mgr.publish_account_values(mut hub, [gr_account(1u8, 1_010u64, 6u64), gr_account(2u8, 1_010u64, 7u64)], GrpcAccountsFrom.Layer, 2_000_000_000u64)
+    assert gr_told(mut mgr, mut hub, confirmed) == [(1_010u64, 6u64), (1_010u64, 7u64)]
+
+    // Accounts that no stream watches cost nothing.
+    let other = the_acct(3u8, the_shop(), 1u64, [])
+    mgr.publish_account_values(mut hub, [move other], GrpcAccountsFrom.Sure, 2_000_000_000u64)
+    assert mgr.told_ahead.is_empty()
+}
+
+test "grpc rules: a stream is pinged every 15 seconds, also a busy one, unless something waits for it" {
+    let hub = SubscriptionHub.new()
+    let mgr = GrpcStreamManager.new()
+    let id = gr_open(mut mgr, mut hub, gr_accounts_req(GRPC_COMMITMENT_PROCESSED), 1_000u64)
+    let first: u64 = 1_000_000_000u64
+    mgr.send_pings(mut hub, first + 14_999_000_000u64)
+    assert mgr.pop_update(mut hub, id) is .Ok(.None)
+    // Something has just been told and read: the ping comes all the same.
+    mgr.publish_account_values(mut hub, [gr_account(1u8, 1_010u64, 5u64)], GrpcAccountsFrom.Sure, first + 14_999_500_000u64)
+    mgr.send_pings(mut hub, first + 15_000_000_000u64)
+    assert gr_told(mut mgr, mut hub, id).len() == 1u64
+    mgr.send_pings(mut hub, first + 15_000_000_000u64)
+    let .Ok(.Some(ping)) = mgr.pop_update(mut hub, id) else { assert false; return }
+    assert ping.filters.is_empty() && ping.update == .Some(GrpcUpdateOneof.Ping)
+    mgr.send_pings(mut hub, first + 16_000_000_000u64)
+    assert mgr.pop_update(mut hub, id) is .Ok(.None)
+    mgr.send_pings(mut hub, first + 30_000_000_000u64)
+    assert mgr.pop_update(mut hub, id) is .Ok(.Some(_))
+}
+
+test "grpc rules: a certain result of a block before the subscription still goes to confirmed, not to processed" {
+    let hub = SubscriptionHub.new()
+    let mgr = GrpcStreamManager.new()
+    let processed = gr_open(mut mgr, mut hub, gr_status_req(GRPC_COMMITMENT_PROCESSED), 1_000u64)
+    let confirmed = gr_open(mut mgr, mut hub, gr_status_req(GRPC_COMMITMENT_CONFIRMED), 1_000u64)
+    let raw = transfer_raw(1u16, the_shop())
+    let result = LiveTxEvent {
+        signature: transfer_sig(1u16),
+        slot: 990u64,
+        rank: 0u32,
+        err: .None,
+        result_known: true,
+        logs_known: true,
+        mentions: [the_payer(), the_shop()],
+        logs: ["Program 11111111111111111111111111111111 success"],
+        raw_tx: move raw,
+    }
+    mgr.publish_engine_results_block(mut hub, 990u64, [move result], false, false, StreamPassResult.empty(), 2_000_000_000u64)
+    assert mgr.pop_update(mut hub, processed) is .Ok(.None)
+    assert mgr.pop_update(mut hub, confirmed) is .Ok(.Some(_))
+}
+
+test "grpc rules: only a stream that asks how transactions ended wants that at once" {
+    let hub = SubscriptionHub.new()
+    let mgr = GrpcStreamManager.new()
+    let _ = gr_open(mut mgr, mut hub, gr_txs_req(.None, GRPC_COMMITMENT_PROCESSED), 1_000u64)
+    let _ = gr_open(mut mgr, mut hub, gr_txs_req(.Some(true), GRPC_COMMITMENT_CONFIRMED), 1_000u64)
+    assert !mgr.wants_at_once()
+    let id = gr_open(mut mgr, mut hub, gr_txs_req(.Some(false), GRPC_COMMITMENT_PROCESSED), 1_000u64)
+    assert mgr.wants_at_once()
+    mgr.close_stream(mut hub, id)
+    assert !mgr.wants_at_once()
+}
+
+test "grpc rules: a block that comes a second time is told once, and another block of the same slot is told too" {
+    let hub = SubscriptionHub.new_at_us(1_700_000_000_000_000u64)
+    let mgr = GrpcStreamManager.new()
+    let id = gr_open(mut mgr, mut hub, GrpcSubscribeRequest { blocks_meta: ["all"], commitment: .Some(GRPC_COMMITMENT_PROCESSED) }, 1_000u64)
+    assert id > 0u64
+    let hashes: Map<u64, codec.Key> = Map.new()
+    let first = make_live_block(1_001u64, false)
+    for _ in 0u64..2u64 { mgr.publish_recorded_block(mut hub, first, [], true, hashes, 2_000_000_000u64) }
+    let .Ok(once) = mgr.drain_updates(mut hub, id) else { assert false; return }
+    assert once.len() == 1u64
+
+    let other = make_live_block(1_001u64, false)
+    other.blockhash = "another"
+    mgr.publish_recorded_block(mut hub, other, [], true, hashes, 2_100_000_000u64)
+    let .Ok(more) = mgr.drain_updates(mut hub, id) else { assert false; return }
+    assert more.len() == 1u64
+}

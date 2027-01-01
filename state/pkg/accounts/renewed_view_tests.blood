@@ -1,0 +1,304 @@
+// A renewed view says the same as a new one, however old it was and whatever happened in between.
+namespace accounts
+
+priv fn holds_key(list: [codec.Key], k: codec.Key) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == k { return true }
+    }
+    false
+}
+
+priv fn same_views(a: AccountSnapshotView, b: AccountSnapshotView) -> bool {
+    if a.slot != b.slot || a.base_slot != b.base_slot || a.lthash != b.lthash || a.version != b.version { return false }
+    if a.log_index.len() != b.log_index.len() || a.log_prefix_index.len() != b.log_prefix_index.len() { return false }
+    let ks = a.log_index.keys_view()
+    let vs = a.log_index.values_view()
+    for i in 0u64..ks.len() {
+        if b.log_index.get_cloned(ks[i]) is .Some(loc) {
+            if loc != vs[i] { return false }
+        } else { return false }
+    }
+    let ps = a.log_prefix_index.keys_view()
+    let ls = a.log_prefix_index.values_view()
+    for i in 0u64..ps.len() {
+        if b.log_prefix_index.get_view(ps[i]) is .Some(list) {
+            if list.len() != ls[i].len() { return false }
+            for j in 0u64..list.len() {
+                if !holds_key(ls[i].view_of(), list[j]) { return false }
+            }
+        } else { return false }
+    }
+    if a.shards.len() != b.shards.len() { return false }
+    for i in 0u64..a.shards.len() {
+        let same = match a.shards[i] {
+            .Some(m) => match b.shards[i] {
+                .Some(n) => m.file_name == n.file_name && m.pages.len() == n.pages.len() && m.generation == n.generation,
+                .None => false,
+            },
+            .None => b.shards[i].is_none(),
+        }
+        if !same { return false }
+    }
+    let fronts = match a.layer_front {
+        .Some(f) => match b.layer_front {
+            .Some(g) => f.slot == g.slot && f.overlay.len() == g.overlay.len() && f.front_prefix_index.len() == g.front_prefix_index.len(),
+            .None => false,
+        },
+        .None => b.layer_front.is_none(),
+    }
+    fronts
+}
+
+priv fn next_random(mut state: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    state >> 32u64
+}
+
+test "renewed views: the same as a new one after layers, folded shards and dropped log files, however old the view was" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-renewed-")?
+        defer tmp.close_quiet()
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        store.set_log_segment_cap(1500u64)
+
+        let keys: Vec<codec.Key> = []
+        for i in 0u64..12u64 {
+            let rows: Vec<(codec.Key, codec.StoredAccount)> = []
+            for r in 0u64..3u64 {
+                // Two of the three begin with the same eight bytes.
+                let k = if r < 2u64 { make_colliding_prefix_key(i * 61u64, r + 1u64) } else { make_key_in_shard(i * 61u64, 9u64) }
+                keys.push(k)
+                if r != 1u64 { rows.push((k, make_account(1_000u64 + i, 3u8, false, 1u64, make_compressible_data(90u64, i.to_u8())))) }
+            }
+            rows.sort_by { a, b => compare_keys(a.0, b.0) }
+            let _ = store.write_base_shard(i * 61u64, rows)?
+        }
+        let base = compute_base_shards_lthash(tmp.path(), store.shards.view_of())?
+        store.commit_full_base(1000u64, base)?
+
+        let rng: u64 = 77u64
+        let views: Vec<AccountSnapshotView> = [store.view()]
+        // One reader for all of it. It has room for some of the accounts only.
+        let recent = RecentReads.new(20_000u64)
+        let renewed: u64 = 0u64
+        for step in 1u64..=90u64 {
+            let what = next_random(mut rng) % 5u64
+            if what < 3u64 {
+                let changes: Vec<AccountChange> = []
+                for _ in 0u64..7u64 {
+                    let k = keys[next_random(mut rng) % keys.len()]
+                    let is_gone = next_random(mut rng) % 4u64 == 0u64
+                    let acc = make_account(1u64 + next_random(mut rng) % 9_000u64, 5u8, false, 1u64, make_pseudo_random_data(next_random(mut rng) % 200u64, rng))
+                    changes.push(AccountChange { key: k, account: if is_gone { .None } else { .Some(move acc) } })
+                }
+                let _ = store.apply_layer(LayerBatch { base_slot: 1000u64, slot: 1000u64 + step, changes: move changes, expected_lthash: .None })?
+            } else if what == 3u64 {
+                store.compact_shard((next_random(mut rng) % 12u64) * 61u64)?
+            } else {
+                let _ = store.gc_log_segments_with_threshold(if step % 2u64 == 0u64 { 0u64 } else { 60u64 })?
+            }
+
+            // One of the views at hand, some of them many steps old, is brought up to date.
+            let at = next_random(mut rng) % views.len()
+            let old = views.swap_remove(at)?
+            assert store.can_renew(old)
+            assert bring_up_to_date(store, mut old)
+            assert same_views(old, store.view())
+            for i in 0u64..keys.len() {
+                let said = old.get(keys[i])?
+                let held = store.get(keys[i])?
+                for _ in 0u64..2u64 { assert option_account_norm_eq(old.get_recent(keys[i], mut recent)?, held) }
+                match held {
+                    .Some(h) => {
+                        let same = match said { .Some(s) => stored_account_eq(s, h), .None => false }
+                        assert same
+                    },
+                    .None => { assert said.is_none() },
+                }
+            }
+            renewed += 1u64
+            views.push(move old)
+            if views.len() < 6u64 { views.push(store.view()) }
+        }
+        assert renewed == 90u64
+        assert recent.new_rows.len() > 0u64 && recent.new_bytes <= 10_000u64
+    }
+}
+
+test "recent reads: a row is there as long as the account stands where it was read, and a large one is never kept" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-recent-")?
+        defer tmp.close_quiet()
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        let small = make_key_in_shard(5u64, 1u64)
+        let large = make_key_in_shard(5u64, 2u64)
+        let nobody = make_key_in_shard(5u64, 3u64)
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (small, make_account(7u64, 1u8, false, 1u64, make_compressible_data(40u64, 1u8))),
+            (large, make_account(8u64, 1u8, false, 1u64, make_compressible_data(900u64, 1u8))),
+        ]
+        rows.sort_by { a, b => compare_keys(a.0, b.0) }
+        let lth = lthash_of_pairs(rows.view_of())
+        store.write_base_shard(5u64, rows)?
+        store.commit_full_base(100u64, lth)?
+
+        let recent = RecentReads.new(64_000u64)
+        let first = store.view()
+        assert option_account_norm_eq(first.get_recent(small, mut recent)?, store.get(small)?)
+        assert option_account_norm_eq(first.get_recent(large, mut recent)?, store.get(large)?)
+        assert first.get_recent(nobody, mut recent)?.is_none()
+        // That there is no such account is kept too.
+        assert recent.new_rows.contains(small) && recent.new_rows.contains(nobody) && !recent.new_rows.contains(large)
+        assert first.changed_by(small) is .None
+
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 101u64,
+            changes: [
+                AccountChange { key: small, account: .Some(make_account(9u64, 1u8, false, 1u64, make_compressible_data(40u64, 1u8))) },
+                AccountChange { key: nobody, account: .Some(make_account(3u64, 1u8, false, 1u64, make_compressible_data(4u64, 1u8))) },
+            ],
+            expected_lthash: .None,
+        })?
+        let second = store.view()
+        let now = second.get_recent(small, mut recent)?
+        assert now is .Some(a) && a.lamports == 9u64
+        assert second.get_recent(nobody, mut recent)? is .Some(_)
+        assert second.changed_by(small) == .Some(101u64)
+        // Who still holds the older view gets what that one says.
+        let before = first.get_recent(small, mut recent)?
+        assert before is .Some(a) && a.lamports == 7u64
+
+        store.compact_shard(5u64)?
+        let _ = store.apply_layer(LayerBatch { base_slot: 100u64, slot: 102u64, changes: [AccountChange { key: small, account: .None }], expected_lthash: .None })?
+        let third = store.view()
+        assert third.get_recent(small, mut recent)?.is_none()
+        assert third.changed_by(small) == .Some(102u64)
+        assert option_account_norm_eq(third.get_recent(nobody, mut recent)?, store.get(nobody)?)
+    }
+}
+
+test "renewed views: a view that is too old, or older than a new main file, is made anew" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-renewed-old-")?
+        defer tmp.close_quiet()
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        let k = make_key_in_shard(5u64, 1u64)
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = [(k, make_account(7u64, 1u8, false, 1u64, make_compressible_data(40u64, 1u8)))]
+        let lth = lthash_of_pairs(rows.view_of())
+        store.write_base_shard(5u64, rows)?
+        store.commit_full_base(100u64, lth)?
+
+        let first = store.view()
+        let second_at: u64 = 0u64
+        for i in 1u64..=8u64 {
+            let _ = store.apply_layer(LayerBatch {
+                base_slot: 100u64,
+                slot: 100u64 + i,
+                changes: [
+                    AccountChange { key: make_key_in_shard(9u64, i), account: .Some(make_account(i, 1u8, false, 1u64, make_compressible_data(40u64, 2u8))) },
+                    AccountChange { key: make_key_in_shard(9u64, i + 100u64), account: .Some(make_account(i, 1u8, false, 1u64, make_compressible_data(40u64, 3u8))) },
+                ],
+                expected_lthash: .None,
+            })?
+            if i == 6u64 { second_at = store.version }
+        }
+        // Sixteen changes, and only the last four are kept: those of the last two layers, never half a layer.
+        forget_old_log_changes(mut store, 8u64)
+        assert store.log_changes.len() == 4u64
+        assert store.views_since == second_at
+        assert !store.can_renew(first)
+        assert same_views(store.renewed_view(move first), store.view())
+
+        let before = store.view()
+        assert store.can_renew(before)
+        let row: Vec<(codec.Key, codec.StoredAccount)> = [(k, make_account(8u64, 1u8, false, 1u64, make_compressible_data(40u64, 1u8)))]
+        let new_lth = lthash_of_pairs(row.view_of())
+        store.write_base_shard(5u64, row)?
+        assert store.can_renew(before)
+        store.commit_full_base(200u64, new_lth)?
+        assert !store.can_renew(before)
+        let v = store.renewed_view(move before)
+        assert same_views(v, store.view())
+        assert v.base_slot() == 200u64
+        let got = v.get(k)?
+        assert got is .Some(_)
+        if got is .Some(g) { assert g.lamports == 8u64 }
+    }
+}
+
+test "renewed views: while a layer is on its way to the disk the view shows it, and afterwards the log does" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-renewed-front-")?
+        defer tmp.close_quiet()
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        let k = make_key_in_shard(5u64, 1u64)
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = [(k, make_account(7u64, 1u8, false, 1u64, make_compressible_data(40u64, 1u8)))]
+        let lth = lthash_of_pairs(rows.view_of())
+        store.write_base_shard(5u64, rows)?
+        store.commit_full_base(100u64, lth)?
+
+        let spare = store.view()
+        let front: Map<codec.Key, Option<codec.StoredAccount>> = Map.new()
+        front.insert(k, .Some(make_account(9u64, 1u8, false, 1u64, make_compressible_data(40u64, 1u8))))
+        store.publish_layer_front(101u64, store.lthash(), move front)
+        let shown = store.renewed_view(move spare)
+        assert same_views(shown, store.view())
+        assert shown.slot() == 101u64
+        let got = shown.get(k)?
+        assert got is .Some(_)
+        if got is .Some(g) { assert g.lamports == 9u64 }
+
+        store.layer_front = .None
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 101u64,
+            changes: [AccountChange { key: k, account: .Some(make_account(9u64, 1u8, false, 1u64, make_compressible_data(40u64, 1u8))) }],
+            expected_lthash: .None,
+        })?
+        let kept = store.renewed_view(move shown)
+        assert same_views(kept, store.view())
+        assert kept.layer_front.is_none() && kept.log_index.len() == 1u64
+    }
+}
+
+test "folding: after a restart the round goes on at the shard that was written the fewest times, and full log files that are dead are dropped" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-fold-")?
+        defer tmp.close_quiet()
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        store.set_log_segment_cap(400u64)
+        let all_rows: Vec<(codec.Key, codec.StoredAccount)> = []
+        for sh in 0u64..BASE_SHARDS {
+            let rows: Vec<(codec.Key, codec.StoredAccount)> = [(make_key_in_shard(sh, 1u64), make_account(7u64, 1u8, false, 1u64, make_compressible_data(40u64, 1u8)))]
+            all_rows.push((rows[0].0, clone_stored_account(rows[0].1)))
+            store.write_base_shard(sh, rows)?
+        }
+        store.commit_full_base(100u64, lthash_of_pairs(all_rows.view_of()))?
+        for i in 1u64..=4u64 {
+            let changes: Vec<AccountChange> = []
+            for sh in 0u64..3u64 {
+                changes.push(AccountChange { key: make_key_in_shard(sh, 1u64), account: .Some(make_account(7u64 + i, 1u8, false, 1u64, make_pseudo_random_data(120u64, i * 10u64 + sh))) })
+            }
+            let _ = store.apply_layer(LayerBatch { base_slot: 100u64, slot: 100u64 + i, changes: move changes, expected_lthash: .None })?
+        }
+        let long = store.log_bytes()
+        assert long > 1_000u64
+        assert store.least_written_shard() == 0u64
+        store.compact_shard(0u64)?
+        store.compact_shard(1u64)?
+        assert store.least_written_shard() == 2u64
+        let reopened: AccountStore = AccountStore.open(tmp.path())?
+        assert reopened.least_written_shard() == 2u64
+        assert reopened.log_bytes() == long
+
+        // The files of the first three layers hold only what was written again later.
+        let dropped = store.gc_log_segments_with_threshold(0u64)?
+        assert dropped >= 3u64
+        assert store.log_bytes() < long
+        store.compact_shard(2u64)?
+        let _ = store.gc_log_segments_with_threshold(0u64)?
+        assert store.log_bytes() == 0u64
+        assert store.verify_full_lthash()? == store.lthash()
+    }
+}

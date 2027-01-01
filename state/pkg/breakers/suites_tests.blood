@@ -1,0 +1,96 @@
+/// Adversarial breaker tests for `breakers`.
+namespace breakers
+
+test "prefix-8 collision breaker: 8 keys sharing 0xDEADBEEF_CAFEBABE across base, log, tombstones, LayerFront, compaction, multi-page shards, and BSIX v2" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("brk-m6-pfx8-")?
+        defer tmp.close_quiet()
+
+        let rep: BreakerReport = run_m6_prefix8_collision_breakers(tmp.path())
+        assert rep.suite == "the_prefix8_collisions"
+        assert rep.failures == 0u64
+        assert rep.notes.is_empty()
+        assert rep.iterations >= 23u64
+    }
+}
+
+test "concurrency breaker: 4 OS readers + 1 OS writer hammering PublishedCell and SharedEpochReclaimer across 500 retired paths" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let rep: BreakerReport = run_m6_concurrency_breakers()
+        assert rep.suite == "the_concurrency"
+        assert rep.failures == 0u64
+        assert rep.notes.is_empty()
+        assert rep.iterations >= 16u64
+    }
+}
+
+test "streaming snapshot breaker: hostile .tar.zst archives on disk never accepted and never mutate AccountStore" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("brk-m6-stream-")?
+        defer tmp.close_quiet()
+
+        let rep: BreakerReport = run_m6_streaming_breakers(tmp.path())
+        assert rep.suite == "the_streaming"
+        assert rep.failures == 0u64
+        assert rep.notes.is_empty()
+        assert rep.iterations >= 64u64
+    }
+}
+
+test "streaming strict gate: fails only on NotYet pre-merge and passes with zero failures post-merge" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("brk-m6-strict-")?
+        defer tmp.close_quiet()
+
+        let rep: BreakerReport = run_m6_streaming_breakers_with_mode(tmp.path(), true)
+        assert rep.suite == "streaming_strict"
+        assert rep.iterations >= 64u64
+        assert rep.failures == 0u64
+        assert rep.notes.is_empty()
+    }
+}
+
+test "index spill and off-loop layer prepare breaker: hostile spills, BSIX v2 lifecycle/corruption, and lying layers rejected cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("brk-m6-spill-")?
+        defer tmp.close_quiet()
+
+        let rep: BreakerReport = run_m6_spill_and_prepare_breakers(tmp.path(), false)
+        assert rep.suite == "the_spill_prepare"
+        assert rep.failures == 0u64
+        assert rep.notes.is_empty()
+        assert rep.iterations >= 18u64
+
+        let strict_rep: BreakerReport = run_m6_spill_and_prepare_breakers(std.path.join(tmp.path(), "strict"), true)
+        assert strict_rep.suite == "spill_prepare_strict"
+        assert strict_rep.iterations >= 18u64
+        assert strict_rep.failures == 0u64
+        assert strict_rep.notes.is_empty()
+    }
+}
+
+test "large-scale history breaker: 64 blocks across 7 volumes with forks, sealed BSGI/BSLI/BSEI corruption, crash tails, corrupt vol.desc, and VolumeGap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("brk-m6-hist-")?
+        defer tmp.close_quiet()
+
+        let rep: BreakerReport = run_m6_history_breakers(tmp.path())
+        assert rep.suite == "the_history_volumes"
+        assert rep.failures == 0u64
+        assert rep.notes.is_empty()
+        assert rep.iterations >= 24u64
+    }
+}
+
+test "unified run_all_m6_breakers aggregates all 5 adversarial suites cleanly" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("brk-m6-all-")?
+        defer tmp.close_quiet()
+
+        let rep: BreakerReport = run_all_m6_breakers(tmp.path(), true)
+        assert rep.suite == "all_breakers_strict"
+        assert rep.failures == 0u64
+        assert rep.notes.is_empty()
+        assert rep.iterations >= 145u64
+    }
+}

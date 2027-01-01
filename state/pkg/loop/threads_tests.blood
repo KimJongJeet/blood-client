@@ -1,0 +1,925 @@
+/// Multi-threaded test suite for `evloop` primitives:
+/// - `PublishedCell<T>` concurrent stress (4 readers x 50,000 loads vs 1 writer x 500 swaps)
+/// - `WakingChannel<T>` + `WakingSink<T>` live `std.sys.Poll` sub-5ms cross-thread wakeup
+/// - `StopFlag` cross-thread Release/Acquire visibility
+/// - `AtomicCounter` & `BackpressureStats` concurrent contention and edge cases
+namespace evloop
+
+// ============================================================================
+// 1. PublishedCell<T> tests
+// ============================================================================
+
+priv struct SnapPayload {
+    ver: u64
+    tag: u64
+    words: Vec<u64>
+}
+
+priv fn make_snap_payload(ver: u64) -> SnapPayload {
+    let words: Vec<u64> = Vec.with_capacity(32)
+    let base = ver * 1000u64
+    for i in 0u64..32u64 {
+        words.push(base + i)
+    }
+    SnapPayload {
+        ver,
+        tag: ver ^ 0xa5a5_5a5a_f0f0_0f0fu64,
+        words: move words,
+    }
+}
+
+priv fn verify_snap_payload(p: SnapPayload) -> bool {
+    if p.tag != (p.ver ^ 0xa5a5_5a5a_f0f0_0f0fu64) {
+        return false
+    }
+    if p.words.len() != 32 {
+        return false
+    }
+    let base = p.ver * 1000u64
+    p.words[0] == base && p.words[15] == base + 15 && p.words[31] == base + 31
+}
+
+test "PublishedCell basics, version tracking, detached snapshots, and linear payloads" {
+    let cell = PublishedCell.new(make_snap_payload(0))
+    assert cell.version() == 1
+
+    let (v0, s0) = cell.load_versioned()
+    assert v0 == 1
+    assert s0.with { p => p.ver == 0 && verify_snap_payload(p) }
+
+    // Swap multiple times while keeping `s0` pinned -> s0 stays intact and uncorrupted.
+    cell.swap(make_snap_payload(1))
+    assert cell.version() == 2
+    let old1 = cell.swap_returning_old(make_snap_payload(2))
+    assert cell.version() == 3
+    assert old1.with { p => p.ver == 1 && verify_snap_payload(p) }
+    std.sync.Shared.release(move old1)
+
+    let shared_cell = cell.share()
+    let s2 = shared_cell.load()
+    assert s2.with { p => p.ver == 2 && verify_snap_payload(p) }
+
+    // Releasing all PublishedCell handles while readers still hold `s0` and `s2` is safe.
+    shared_cell.release()
+    cell.release()
+
+    assert s0.with { p => p.ver == 0 && verify_snap_payload(p) }
+    assert s2.with { p => p.ver == 2 && verify_snap_payload(p) }
+    std.sync.Shared.release(move s0)
+    std.sync.Shared.release(move s2)
+
+    // Linear (?Discard + Portable + Shareable) payload lifecycle via swap_returning_old and release_with.
+    let drops = AtomicCounter.new(0u64)
+    defer drops.release()
+
+    let lin_cell = PublishedCell.new(std.sync.Mutex.new(10u64))
+    let old_lin = lin_cell.swap_returning_old(std.sync.Mutex.new(20u64))
+    assert drops.load() == 0
+    std.sync.Shared.release_with(move old_lin, { move m =>
+        let inner = std.sync.Mutex.into_inner(move m)
+        assert inner == 10u64
+        let _ = drops.inc()
+    })
+    assert drops.load() == 1
+    let peek_lin = lin_cell.load()
+    assert peek_lin.with { m => m.with { v => v } } == 20u64
+    lin_cell.release_with { move m =>
+        let inner = std.sync.Mutex.into_inner(move m)
+        assert inner == 20u64
+        let _ = drops.inc()
+    }
+    // Still held by peek_lin -> drop closure must not have fired yet!
+    assert drops.load() == 1
+    std.sync.Shared.release_with(move peek_lin, { move m =>
+        let inner = std.sync.Mutex.into_inner(move m)
+        assert inner == 20u64
+        let _ = drops.inc()
+    })
+    assert drops.load() == 2
+}
+
+priv linear struct PublishedReaderArg {
+    cell: PublishedCell<SnapPayload>
+    barrier: std.sync.Shared<std.sync.Barrier>
+    loads: u64
+}
+
+@derive(Copy, Eq)
+priv struct PublishedReaderResult {
+    ok: bool
+    loads_done: u64
+    last_ver: u64
+    transitions: u64
+}
+
+priv fn published_reader_worker(move arg: PublishedReaderArg) -> PublishedReaderResult {
+    let PublishedReaderArg { cell, barrier, loads } = move arg
+    barrier.with { b => let _ = b.wait() }
+
+    let prev_ver: u64 = 0
+    let prev_cell_ver: u64 = 1
+    let transitions: u64 = 0
+    let ok = true
+
+    for _ in 0u64..loads {
+        let snap = cell.load()
+        let (cur_ver, valid) = snap.with { p => (p.ver, verify_snap_payload(p)) }
+        std.sync.Shared.release(move snap)
+        let cur_cell_ver = cell.version()
+
+        if !valid {
+            ok = false
+            break
+        }
+        if cur_ver < prev_ver {
+            ok = false
+            break
+        }
+        if cur_cell_ver < prev_cell_ver || cur_cell_ver < cur_ver + 1u64 {
+            ok = false
+            break
+        }
+        if cur_ver > prev_ver {
+            transitions += 1
+            prev_ver = cur_ver
+        }
+        prev_cell_ver = cur_cell_ver
+    }
+
+    std.sync.Shared.release(move barrier)
+    cell.release()
+    PublishedReaderResult {
+        ok,
+        loads_done: loads,
+        last_ver: prev_ver,
+        transitions,
+    }
+}
+
+priv linear struct PublishedWriterArg {
+    cell: PublishedCell<SnapPayload>
+    barrier: std.sync.Shared<std.sync.Barrier>
+    swaps: u64
+}
+
+priv fn published_writer_worker(move arg: PublishedWriterArg) -> u64 {
+    let PublishedWriterArg { cell, barrier, swaps } = move arg
+    barrier.with { b => let _ = b.wait() }
+
+    for v in 1u64..=swaps {
+        cell.swap(make_snap_payload(v))
+    }
+    let final_v = cell.version()
+    std.sync.Shared.release(move barrier)
+    cell.release()
+    final_v
+}
+
+test "PublishedCell concurrent stress: 4 readers x 50,000 loads vs 1 writer x 500 swaps" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let cell = PublishedCell.new(make_snap_payload(0))
+        defer cell.release()
+
+        let barrier = std.sync.Shared.new(std.sync.Barrier.new(5u64))
+        defer std.sync.Shared.release(move barrier)
+
+        let readers: Vec<std.sys.Thread<PublishedReaderResult>> = Vec.new_linear()
+        let spawned_all = true
+        for rid in 0u64..4u64 {
+            let arg = PublishedReaderArg {
+                cell: cell.share(),
+                barrier: barrier.share(),
+                loads: 50_000u64,
+            }
+            match std.sys.Thread.spawn(
+                move arg,
+                std.sys.Thread.Options { name: .Some("pub-rd-$rid"), stack_bytes: .None },
+                published_reader_worker,
+            ) {
+                .Ok(t) => readers.push_linear(move t),
+                .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                    let PublishedReaderArg { cell: c, barrier: b, loads: _ } = move ret
+                    std.sync.Shared.release(move b)
+                    c.release()
+                    spawned_all = false
+                },
+            }
+        }
+
+        let writer_arg = PublishedWriterArg {
+            cell: cell.share(),
+            barrier: barrier.share(),
+            swaps: 500u64,
+        }
+        let writer_opt: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(
+            move writer_arg,
+            std.sys.Thread.Options { name: .Some("pub-wr"), stack_bytes: .None },
+            published_writer_worker,
+        ) {
+            .Ok(t) => .Some(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let PublishedWriterArg { cell: c, barrier: b, swaps: _ } = move ret
+                std.sync.Shared.release(move b)
+                c.release()
+                spawned_all = false
+                .None
+            },
+        }
+
+        let writer_final_ver: u64 = match move writer_opt {
+            .Some(wt) => wt.join(),
+            .None => 0u64,
+        }
+
+        let results: Vec<PublishedReaderResult> = []
+        readers.drain_with { move t =>
+            results.push(t.join())
+        }
+
+        assert spawned_all
+        assert writer_final_ver == 501u64
+        assert cell.version() == 501u64
+        assert results.len() == 4
+        for r in results {
+            assert r.ok
+            assert r.loads_done == 50_000u64
+            assert r.last_ver <= 500u64
+        }
+
+        let final_snap = cell.load()
+        assert final_snap.with { p => p.ver == 500u64 && verify_snap_payload(p) }
+        std.sync.Shared.release(move final_snap)
+    }
+}
+
+// ============================================================================
+// 2. WakingChannel<T> & WakingSink<T> tests
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct WakeMsg {
+    seq: u64
+    sent_ns: u64
+}
+
+priv linear struct DelayedWakeArg {
+    sink: WakingSink<WakeMsg>
+    ready: std.sync.Shared<std.sync.Latch>
+    delay_ns: u64
+    seq: u64
+    use_try_send: bool
+}
+
+priv fn delayed_wake_sender(move arg: DelayedWakeArg) -> bool {
+    let DelayedWakeArg { sink, ready, delay_ns, seq, use_try_send } = move arg
+    ready.with { l => l.wait() }
+    if delay_ns > 0u64 {
+        let nap = std.sync.WaitFlag.new()
+        let _ = nap.wait_timeout(delay_ns)
+        nap.close()
+    }
+    let sent_ns = std.sync.wait_clock_ns()
+    let msg = WakeMsg { seq, sent_ns }
+    let ok = if use_try_send {
+        sink.try_send(msg).is_ok()
+    } else {
+        sink.send(msg).is_ok()
+    }
+    std.sync.Shared.release(move ready)
+    sink.release()
+    ok
+}
+
+test "WakingChannel wakes real std.sys.Poll.wait in < 5ms instead of 5s timeout" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+
+        let waker = std.sys.Poller.waker(mut poller, std.sys.WAKE_TOKEN)?
+        let ch = WakingChannel.new<WakeMsg>(64, .Some(move waker))
+        defer ch.release()
+
+        // Case A: Background thread sends immediately once main enters 5s Poll.wait.
+        let latch_a = std.sync.Shared.new(std.sync.Latch.new(1u64))
+        defer std.sync.Shared.release(move latch_a)
+        let arg_a = DelayedWakeArg {
+            sink: ch.sink(),
+            ready: latch_a.share(),
+            delay_ns: 0u64,
+            seq: 101u64,
+            use_try_send: false,
+        }
+        let thread_a: Option<std.sys.Thread<bool>> = match std.sys.Thread.spawn(
+            move arg_a,
+            std.sys.Thread.Options { name: .Some("wake-a"), stack_bytes: .None },
+            delayed_wake_sender,
+        ) {
+            .Ok(t) => .Some(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let DelayedWakeArg { sink: s, ready: r, delay_ns: _, seq: _, use_try_send: _ } = move ret
+                std.sync.Shared.release(move r)
+                s.release()
+                .None
+            },
+        }
+        let .Some(ta) = move thread_a else {
+            assert false
+            return
+        }
+
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
+        let t0 = std.sync.wait_clock_ns()
+        latch_a.with { l => l.count_down() }
+        let wait_a = try std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000_000u64))
+        let t1 = std.sync.wait_clock_ns()
+        let sent_ok_a = ta.join()
+
+        assert sent_ok_a
+        let n_a = wait_a?
+        assert n_a >= 1
+        let saw_wake_a = false
+        for ev in events {
+            if ev.token.raw == std.sys.WAKE_TOKEN.raw {
+                saw_wake_a = true
+            }
+        }
+        assert saw_wake_a
+        let total_a_ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
+        // Must wake in < 5ms (definitely NOT 5,000,000,000 ns!).
+        assert total_a_ns < 5_000_000u64
+
+        match ch.try_recv() {
+            .Ok(msg) => {
+                assert msg.seq == 101u64
+                let wake_lat_ns = if t1 >= msg.sent_ns { t1 - msg.sent_ns } else { 0u64 }
+                assert wake_lat_ns < 5_000_000u64
+            },
+            .Err(_) => assert false,
+        }
+        assert ch.len() == 0
+
+        // Case B: Main is parked inside 5s Poll.wait for ~15ms before worker calls try_send.
+        let latch_b = std.sync.Shared.new(std.sync.Latch.new(1u64))
+        defer std.sync.Shared.release(move latch_b)
+        let arg_b = DelayedWakeArg {
+            sink: ch.sink(),
+            ready: latch_b.share(),
+            delay_ns: 15_000_000u64,
+            seq: 202u64,
+            use_try_send: true,
+        }
+        let thread_b: Option<std.sys.Thread<bool>> = match std.sys.Thread.spawn(
+            move arg_b,
+            std.sys.Thread.Options { name: .Some("wake-b"), stack_bytes: .None },
+            delayed_wake_sender,
+        ) {
+            .Ok(t) => .Some(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let DelayedWakeArg { sink: s, ready: r, delay_ns: _, seq: _, use_try_send: _ } = move ret
+                std.sync.Shared.release(move r)
+                s.release()
+                .None
+            },
+        }
+        let .Some(tb) = move thread_b else {
+            assert false
+            return
+        }
+
+        events.clear()
+        let tb0 = std.sync.wait_clock_ns()
+        latch_b.with { l => l.count_down() }
+        let wait_b = try std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000_000u64))
+        let tb1 = std.sync.wait_clock_ns()
+        let sent_ok_b = tb.join()
+
+        assert sent_ok_b
+        let n_b = wait_b?
+        assert n_b >= 1
+        let saw_wake_b = false
+        for ev in events {
+            if ev.token.raw == std.sys.WAKE_TOKEN.raw {
+                saw_wake_b = true
+            }
+        }
+        assert saw_wake_b
+        // Total wait should be ~15ms, nowhere near 5s.
+        let total_b_ns = if tb1 >= tb0 { tb1 - tb0 } else { 0u64 }
+        assert total_b_ns < 500_000_000u64
+
+        let drained: Vec<WakeMsg> = []
+        assert ch.drain(mut drained) == 1u64
+        assert drained.len() == 1
+        assert drained[0].seq == 202u64
+        let wake_lat_b_ns = if tb1 >= drained[0].sent_ns { tb1 - drained[0].sent_ns } else { 0u64 }
+        assert wake_lat_b_ns < 5_000_000u64
+    }
+}
+
+priv linear struct MultiProdArg {
+    sink: WakingSink<u64>
+    start_val: u64
+    count: u64
+}
+
+priv fn multi_prod_worker(move arg: MultiProdArg) -> u64 {
+    let MultiProdArg { sink, start_val, count } = move arg
+    let sent: u64 = 0
+    for i in 0u64..count {
+        if sink.send(start_val + i).is_ok() {
+            sent += 1
+        }
+    }
+    sink.release()
+    sent
+}
+
+test "WakingChannel backpressure, close semantics, cap clamping, and multi-sink fan-in" {
+    // 1. cap == 0 clamps to strictly bounded cap == 1 without waker.
+    let ch0 = WakingChannel.new<u64>(0, .None)
+    defer ch0.release()
+    assert ch0.cap() == 1
+    let s0 = ch0.sink()
+    defer s0.release()
+    assert s0.try_send(7u64).is_ok()
+    match move s0.try_send(8u64) {
+        .Ok(_) => assert false,
+        .Err(std.sync.SendError.Full { item }) => assert item == 8u64,
+        .Err(std.sync.SendError.Closed { .. }) => assert false,
+    }
+    assert ch0.len() == 1
+    assert ch0.try_recv().ok() == .Some(7u64)
+    match ch0.try_recv() {
+        .Ok(_) => assert false,
+        .Err(std.sync.TryRecvError.Empty) => (),
+        .Err(std.sync.TryRecvError.Closed) => assert false,
+    }
+
+    // 2. Full / Closed errors preserve ownership and Poll.Test counts wakeups only on .Ok(_).
+    provide { std.sys.Poll.Test } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let waker = std.sys.Poller.waker(mut poller, std.sys.WAKE_TOKEN)?
+        let w_probe = waker.share()
+        defer w_probe.release()
+
+        let ch = WakingChannel.new<u64>(2, .Some(move waker))
+        defer ch.release()
+        let s1 = ch.sink()
+        let s2 = s1.share()
+        defer s1.release()
+        defer s2.release()
+
+        assert s1.try_send(10u64).is_ok()
+        assert s2.try_send(20u64).is_ok()
+        let sig_after_two = w_probe.signal_count()
+        assert sig_after_two >= 1u64
+
+        // Failed try_send when full must NOT fire spurious extra wakeups.
+        match move s1.try_send(30u64) {
+            .Ok(_) => assert false,
+            .Err(std.sync.SendError.Full { item }) => assert item == 30u64,
+            .Err(std.sync.SendError.Closed { .. }) => assert false,
+        }
+        assert w_probe.signal_count() == sig_after_two
+
+        let out: Vec<u64> = []
+        assert ch.drain(mut out) == 2u64
+        assert out == [10u64, 20u64]
+        assert ch.is_empty()
+
+        ch.close()
+        assert ch.is_closed()
+        match move s2.send(40u64) {
+            .Ok(_) => assert false,
+            .Err(std.sync.SendError.Closed { item }) => assert item == 40u64,
+            .Err(std.sync.SendError.Full { .. }) => assert false,
+        }
+        match ch.try_recv() {
+            .Ok(_) => assert false,
+            .Err(std.sync.TryRecvError.Closed) => (),
+            .Err(std.sync.TryRecvError.Empty) => assert false,
+        }
+    }
+
+    // 3. Multi-producer OS-thread fan-in via WakingSink.share() + live EventLoop wakeup.
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let ev = EventLoop.open()?
+        defer { let _ = try ev.close() }
+
+        let ch = WakingChannel.new<u64>(32, .Some(ev.waker()))
+        defer ch.release()
+
+        let base_sink = ch.sink()
+        let threads: Vec<std.sys.Thread<u64>> = Vec.new_linear()
+        let ok_spawn = true
+        for pid in 0u64..4u64 {
+            let arg = MultiProdArg {
+                sink: base_sink.share(),
+                start_val: pid * 100u64 + 1u64,
+                count: 100u64,
+            }
+            match std.sys.Thread.spawn(
+                move arg,
+                std.sys.Thread.Options { name: .Some("wprod-$pid"), stack_bytes: .None },
+                multi_prod_worker,
+            ) {
+                .Ok(t) => threads.push_linear(move t),
+                .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                    let MultiProdArg { sink: s, start_val: _, count: _ } = move ret
+                    s.release()
+                    ok_spawn = false
+                },
+            }
+        }
+        base_sink.release()
+
+        let received: Vec<u64> = Vec.with_capacity(400)
+        let saw_wake = false
+        let poll_ok = true
+        let deadline = std.sys.Clock.now() + 2_000_000_000u64
+        while received.len() < 400u64 && std.sys.Clock.now() < deadline {
+            match (try ev.poll_once(.Some(50_000_000u64))) {
+                .Ok(turn) => {
+                    if turn.woken { saw_wake = true }
+                },
+                .Err(_) => {
+                    poll_ok = false
+                    break
+                },
+            }
+            let _ = ch.drain(mut received)
+        }
+
+        let total_sent: u64 = 0
+        threads.drain_with { move t => total_sent += t.join() }
+
+        assert ok_spawn
+        assert poll_ok
+        assert total_sent == 400u64
+        assert received.len() == 400u64
+        assert saw_wake
+
+        // Sum of 1..=400 = 400 * 401 / 2 = 80,200.
+        let sum: u64 = 0
+        for v in received { sum += v }
+        assert sum == 80_200u64
+    }
+}
+
+// ============================================================================
+// 3. StopFlag multi-thread tests
+// ============================================================================
+
+priv linear struct StopWorkerArg {
+    stop: StopFlag
+    payload: AtomicCounter
+    started: std.sync.Shared<std.sync.Latch>
+    finished: AtomicCounter
+}
+
+priv fn stop_flag_worker(move arg: StopWorkerArg) -> bool {
+    let StopWorkerArg { stop, payload, started, finished } = move arg
+    started.with { l => l.count_down() }
+    let nap = std.sync.WaitFlag.new()
+    while !stop.is_stopped() {
+        let _ = nap.wait_timeout(200_000u64)
+    }
+    nap.close()
+    // Release/Acquire guarantee: payload written before stop.trigger() MUST be visible here.
+    let seen = payload.load()
+    let _ = finished.inc()
+    stop.release()
+    payload.release()
+    std.sync.Shared.release(move started)
+    finished.release()
+    seen == 0xdead_beefu64
+}
+
+test "StopFlag multi-thread Release/Acquire visibility and trigger_once" {
+    let f = StopFlag.new()
+    assert !f.is_stopped()
+    assert f.trigger_once()
+    assert f.is_stopped()
+    assert !f.trigger_once()
+    f.trigger()
+    assert f.is_stopped()
+    f.release()
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let stop = StopFlag.new()
+        defer stop.release()
+        let payload = AtomicCounter.new(0u64)
+        defer payload.release()
+        let started = std.sync.Shared.new(std.sync.Latch.new(4u64))
+        defer std.sync.Shared.release(move started)
+        let finished = AtomicCounter.new(0u64)
+        defer finished.release()
+
+        let threads: Vec<std.sys.Thread<bool>> = Vec.new_linear()
+        let spawned = true
+        for wid in 0u64..4u64 {
+            let arg = StopWorkerArg {
+                stop: stop.share(),
+                payload: payload.share(),
+                started: started.share(),
+                finished: finished.share(),
+            }
+            match std.sys.Thread.spawn(
+                move arg,
+                std.sys.Thread.Options { name: .Some("stop-$wid"), stack_bytes: .None },
+                stop_flag_worker,
+            ) {
+                .Ok(t) => threads.push_linear(move t),
+                .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                    let StopWorkerArg { stop: st, payload: p, started: s, finished: fnsh } = move ret
+                    st.release()
+                    p.release()
+                    std.sync.Shared.release(move s)
+                    fnsh.release()
+                    spawned = false
+                },
+            }
+        }
+
+        // Wait deterministically on the Latch until all 4 workers have started.
+        started.with { l => l.wait() }
+        assert finished.load() == 0u64
+
+        // Publish payload BEFORE triggering stop -> all workers must observe 0xdead_beef.
+        payload.store(0xdead_beefu64)
+        assert stop.trigger_once()
+
+        let all_ok = true
+        threads.drain_with { move t =>
+            if !t.join() { all_ok = false }
+        }
+        assert spawned
+        assert all_ok
+        assert finished.load() == 4u64
+    }
+}
+
+// ============================================================================
+// 4. AtomicCounter & BackpressureStats multi-thread tests
+// ============================================================================
+
+priv linear struct CounterStressArg {
+    counter: AtomicCounter
+    stats: BackpressureStats
+    barrier: std.sync.Shared<std.sync.Barrier>
+    iters: u64
+}
+
+priv fn counter_stress_worker(move arg: CounterStressArg) {
+    let CounterStressArg { counter, stats, barrier, iters } = move arg
+    barrier.with { b => let _ = b.wait() }
+
+    for i in 0u64..iters {
+        let _ = counter.inc()
+        let _ = counter.add(3u64)
+        stats.record_enqueued()
+        if i % 4u64 == 0u64 {
+            stats.record_rejected_full()
+        }
+        if i % 20u64 == 0u64 {
+            stats.record_rejected_closed()
+        }
+        stats.record_completed()
+    }
+
+    std.sync.Shared.release(move barrier)
+    counter.release()
+    stats.release()
+}
+
+test "AtomicCounter and BackpressureStats edge cases and multi-thread contention" {
+    // Edge cases: initial value, store, inc, add, saturating dec at 0, update_max, swap, wraparound.
+    let c = AtomicCounter.new(10u64)
+    assert c.load() == 10u64
+    c.store(0u64)
+    assert c.load() == 0u64
+    assert c.dec_saturating() == 0u64
+    assert c.inc() == 1u64
+    assert c.add(9u64) == 10u64
+    assert c.dec_saturating() == 9u64
+    assert c.update_max(50u64) == 50u64
+    assert c.update_max(20u64) == 50u64
+    assert c.swap(7u64) == 50u64
+    assert c.load() == 7u64
+    c.store(std.u64.MAX)
+    // Wrapping add on u64::MAX must NOT trap!
+    assert c.inc() == 0u64
+    c.release()
+
+    // Multi-thread contention: 4 threads x 5,000 iterations.
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let counter = AtomicCounter.new(0u64)
+        defer counter.release()
+        let stats = BackpressureStats.new()
+        defer stats.release()
+        let barrier = std.sync.Shared.new(std.sync.Barrier.new(4u64))
+        defer std.sync.Shared.release(move barrier)
+
+        let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+        let spawned = true
+        for tid in 0u64..4u64 {
+            let arg = CounterStressArg {
+                counter: counter.share(),
+                stats: stats.share(),
+                barrier: barrier.share(),
+                iters: 5_000u64,
+            }
+            match std.sys.Thread.spawn(
+                move arg,
+                std.sys.Thread.Options { name: .Some("cnt-$tid"), stack_bytes: .None },
+                counter_stress_worker,
+            ) {
+                .Ok(t) => threads.push_linear(move t),
+                .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                    let CounterStressArg { counter: cc, stats: ss, barrier: bb, iters: _ } = move ret
+                    std.sync.Shared.release(move bb)
+                    cc.release()
+                    ss.release()
+                    spawned = false
+                },
+            }
+        }
+        threads.drain_with { move t => t.join() }
+
+        assert spawned
+        // 4 threads * 5,000 * (1 + 3) = 80,000 exact!
+        assert counter.load() == 80_000u64
+
+        let snap = stats.snapshot()
+        assert snap.enqueued == 20_000u64
+        assert snap.completed == 20_000u64
+        assert snap.rejected_full == 5_000u64
+        assert snap.rejected_closed == 1_000u64
+        assert snap.in_flight == 0u64
+        assert snap.high_water >= 1u64 && snap.high_water <= 20_000u64
+    }
+}
+
+priv linear struct BlockedSendArg {
+    sink: WakingSink<u64>
+    entered: std.sync.Shared<std.sync.Latch>
+    val: u64
+}
+
+priv fn blocked_sender_worker(move arg: BlockedSendArg) -> u64 {
+    let BlockedSendArg { sink, entered, val } = move arg
+    entered.with { l => l.count_down() }
+    let returned = match move sink.send(val) {
+        .Ok(_) => 0u64,
+        .Err(std.sync.SendError.Closed { item }) => item,
+        .Err(std.sync.SendError.Full { item }) => item + 10_000u64,
+    }
+    std.sync.Shared.release(move entered)
+    sink.release()
+    returned
+}
+
+priv linear struct SinkCloseWakeArg {
+    sink: WakingSink<u64>
+    ready: std.sync.Shared<std.sync.Latch>
+}
+
+priv fn sink_close_waker_worker(move arg: SinkCloseWakeArg) -> u64 {
+    let SinkCloseWakeArg { sink, ready } = move arg
+    ready.with { l => l.wait() }
+    let nap = std.sync.WaitFlag.new()
+    let _ = nap.wait_timeout(10_000_000u64)
+    nap.close()
+    let closed_ns = std.sync.wait_clock_ns()
+    sink.close()
+    std.sync.Shared.release(move ready)
+    sink.release()
+    closed_ns
+}
+
+test "WakingChannel blocked send unblocks on close, WakingSink.close wakes Poll, and close_drain drops linear items" {
+    // 1. Linear (?Discard) payload drained via close_drain with zero leaks.
+    let lin_ch = WakingChannel.new<std.sync.Mutex<u64>>(4, .None)
+    let lin_sink = lin_ch.sink()
+    match move lin_sink.try_send(std.sync.Mutex.new(11u64)) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Full { item }) => {
+            let _ = std.sync.Mutex.into_inner(move item)
+            assert false
+        },
+        .Err(std.sync.SendError.Closed { item }) => {
+            let _ = std.sync.Mutex.into_inner(move item)
+            assert false
+        },
+    }
+    match move lin_sink.try_send(std.sync.Mutex.new(22u64)) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Full { item }) => {
+            let _ = std.sync.Mutex.into_inner(move item)
+            assert false
+        },
+        .Err(std.sync.SendError.Closed { item }) => {
+            let _ = std.sync.Mutex.into_inner(move item)
+            assert false
+        },
+    }
+    assert lin_ch.len() == 2u64
+    lin_sink.release()
+    let sum_drained: u64 = 0
+    lin_ch.close_drain { move m =>
+        sum_drained += std.sync.Mutex.into_inner(move m)
+    }
+    assert sum_drained == 33u64
+
+    // 2. Blocked WakingSink.send on a full channel returns SendError.Closed with item when ch.close() runs.
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let ch = WakingChannel.new<u64>(1, .None)
+        defer ch.release()
+        let filler = ch.sink()
+        assert filler.try_send(1u64).is_ok()
+        filler.release()
+        // Channel stays open after one-shot sink release (anchor keeps it open).
+        assert !ch.is_closed()
+
+        let entered = std.sync.Shared.new(std.sync.Latch.new(1u64))
+        defer std.sync.Shared.release(move entered)
+        let barg = BlockedSendArg {
+            sink: ch.sink(),
+            entered: entered.share(),
+            val: 777u64,
+        }
+        let bt_opt: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(
+            move barg,
+            std.sys.Thread.Options { name: .Some("blk-snd"), stack_bytes: .None },
+            blocked_sender_worker,
+        ) {
+            .Ok(t) => .Some(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let BlockedSendArg { sink: s, entered: e, val: _ } = move ret
+                std.sync.Shared.release(move e)
+                s.release()
+                .None
+            },
+        }
+        let .Some(bt) = move bt_opt else {
+            assert false
+            return
+        }
+
+        entered.with { l => l.wait() }
+        // Brief pause on WaitFlag so worker parks inside full send(), then close to wake it.
+        let pause = std.sync.WaitFlag.new()
+        let _ = pause.wait_timeout(2_000_000u64)
+        pause.close()
+        ch.close()
+        let returned_item = bt.join()
+        assert returned_item == 777u64
+        assert ch.try_recv().ok() == .Some(1u64)
+    }
+
+    // 3. WakingSink.close() wakes a parked live std.sys.Poll.wait in < 5ms.
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let waker = std.sys.Poller.waker(mut poller, std.sys.WAKE_TOKEN)?
+        let ch = WakingChannel.new<u64>(8, .Some(move waker))
+        defer ch.release()
+
+        let latch = std.sync.Shared.new(std.sync.Latch.new(1u64))
+        defer std.sync.Shared.release(move latch)
+        let carg = SinkCloseWakeArg {
+            sink: ch.sink(),
+            ready: latch.share(),
+        }
+        let ct_opt: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(
+            move carg,
+            std.sys.Thread.Options { name: .Some("sink-cls"), stack_bytes: .None },
+            sink_close_waker_worker,
+        ) {
+            .Ok(t) => .Some(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let SinkCloseWakeArg { sink: s, ready: r } = move ret
+                std.sync.Shared.release(move r)
+                s.release()
+                .None
+            },
+        }
+        let .Some(ct) = move ct_opt else {
+            assert false
+            return
+        }
+
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        latch.with { l => l.count_down() }
+        let w_res = try std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000_000u64))
+        let woke_ns = std.sync.wait_clock_ns()
+        let closed_ns = ct.join()
+
+        let n = w_res?
+        assert n >= 1
+        assert ch.is_closed()
+        let lat_ns = if woke_ns >= closed_ns { woke_ns - closed_ns } else { 0u64 }
+        assert lat_ns < 5_000_000u64
+    }
+}

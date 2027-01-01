@@ -1,0 +1,194 @@
+/// Counts the supply that is not in circulation beside the questions for it.
+///
+/// It takes a look at each of the 1.3 million stake accounts: on one thread that was two and a half minutes, and by then the answer was too
+/// old to be given. Here many threads look, the last count is kept, and a question gets that one with the slot that it belongs to.
+namespace state_app
+
+priv const SUPPLY_THREADS: u64 = 12
+priv const SUPPLY_BATCH: u64 = 1_024
+/// About every four minutes. An answer may be 1,500 slots old.
+priv const SUPPLY_AGAIN_SLOTS: u64 = 1_000
+priv const SUPPLY_LOOK_EVERY_NS: u64 = 2_000_000_000
+
+priv linear struct SupplyArg {
+    stores_cell: evloop.PublishedCell<StoreViews>
+    meta_cell: evloop.PublishedCell<LiveMetaView>
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>
+    stop_flag: evloop.StopFlag
+}
+
+priv linear struct SupplyPartArg {
+    stores: std.sync.Shared<StoreViews>
+    items: Vec<index.StreamPrefixItem>
+    epoch: u64
+    now: i64
+    stop_flag: evloop.StopFlag
+}
+
+priv struct SupplyPartOut {
+    locked: Vec<(codec.Key, u64)>
+    is_whole: bool
+}
+
+priv fn release_supply_arg(move arg: SupplyArg) {
+    let SupplyArg { stores_cell, meta_cell, chain_lock, stop_flag } = move arg
+    stores_cell.release()
+    meta_cell.release()
+    std.sync.Shared.release_mutex(move chain_lock)
+    stop_flag.release()
+}
+
+priv fn start_supply_counter(
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let arg = SupplyArg {
+        stores_cell: stores_cell.share(),
+        meta_cell: meta_cell.share(),
+        chain_lock: chain_lock.share(),
+        stop_flag: stop_flag.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("supply-counter"), stack_bytes: .None },
+        supply_entry,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            release_supply_arg(move ret)
+            .None
+        },
+    }
+}
+
+priv fn supply_entry(move arg: SupplyArg) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let SupplyArg { stores_cell, meta_cell, chain_lock, stop_flag } = move arg
+    defer stores_cell.release()
+    defer meta_cell.release()
+    defer std.sync.Shared.release_mutex(move chain_lock)
+    defer stop_flag.release()
+
+    let counts: u64 = 0u64
+    let last_slot: u64 = 0u64
+    while !stop_flag.is_stopped() {
+        if !lr_sleep_interruptible(SUPPLY_LOOK_EVERY_NS, stop_flag) {
+            break
+        }
+        let mv_ref = meta_cell.load()
+        let (slot, tip, is_exact) = mv_ref.with { mv => (mv.exact.exact_slot, mv.exact.tip_slot, mv.exact.lists_exact()) }
+        std.sync.Shared.release(move mv_ref)
+        let is_recent = slot > 0u64 && tip <= slot.saturating_add(tap.MAX_EXACT_LAG_SLOTS)
+        if !is_recent || !is_exact || (last_slot > 0u64 && slot < last_slot + SUPPLY_AGAIN_SLOTS) {
+            continue
+        }
+        let began = std.sys.Clock.now()
+        let stores = stores_cell.load()
+        let count_opt = count_supply(stores, stores_cell, stop_flag)
+        std.sync.Shared.release(move stores)
+        if move count_opt is .Some(count) {
+            let (at, away) = (count.slot, count.non_circulating)
+            chain_lock.with_mutex { mut cm => cm.cached_supply = .Some(move count) }
+            last_slot = at
+            counts += 1u64
+            std.sys.Stdio.eprintln("the supply is counted: slot=${at} not_in_circulation=${away} took_ms=${millis_since(began)}")
+        } else {
+            // The bank of this slot is not known yet, or an account could not be read: the next layer brings both.
+            let _ = lr_sleep_interruptible(SUPPLY_LOOK_EVERY_NS, stop_flag)
+        }
+    }
+    counts
+}
+
+priv fn count_supply(
+    stores: std.sync.Shared<StoreViews>,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    stop_flag: evloop.StopFlag,
+) -> Option<CachedSupply> needs { std.sys.Fs, std.sys.Threads } {
+    let slot = stores.with { sv => sv.idx_view.slot }
+    if slot == 0u64 {
+        return .None
+    }
+    let begun = stores.with { sv => try sv.idx_view.supply_begin(sv.acct_view) }
+    let .Ok((epoch, now, items)) = move begun else { return .None }
+
+    let each = items.len() / SUPPLY_THREADS + 1u64
+    let threads: Vec<std.sys.Thread<SupplyPartOut>> = Vec.new_linear<std.sys.Thread<SupplyPartOut>>()
+    let outs: Vec<SupplyPartOut> = []
+    let from: u64 = 0u64
+    while from < items.len() {
+        let to = std.num.min(items.len(), from + each)
+        let arg = SupplyPartArg {
+            stores: stores.share(),
+            items: items[from..to].to_vec(),
+            epoch,
+            now,
+            stop_flag: stop_flag.share(),
+        }
+        match std.sys.Thread.spawn(
+            move arg,
+            std.sys.Thread.Options { name: .Some("supply-part"), stack_bytes: .None },
+            supply_part_entry,
+        ) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => outs.push(supply_part_entry(move ret)),
+        }
+        from = to
+    }
+    threads.drain_with { move t => outs.push(t.join()) }
+
+    let locked: Vec<(codec.Key, u64)> = []
+    for i in 0u64..outs.len() {
+        if !outs[i].is_whole {
+            return .None
+        }
+        for j in 0u64..outs[i].locked.len() {
+            locked.push(outs[i].locked[j])
+        }
+    }
+    // The total comes from the layer's own bank, a moment after the layer's accounts: it is read at the end.
+    let last = stores_cell.load()
+    let (last_slot, total) = last.with { sv => (sv.idx_view.slot, sv.idx_view.total_supply) }
+    std.sync.Shared.release(move last)
+    if last_slot != slot || total == 0u64 {
+        return .None
+    }
+    let done = stores.with { sv => try sv.idx_view.supply_end(sv.acct_view, slot, total, locked.view_of()) }
+    let .Ok(sum) = move done else { return .None }
+    let names: Vec<str> = Vec.with_capacity(sum.non_circulating_accounts.len())
+    for i in 0u64..sum.non_circulating_accounts.len() {
+        names.push(codec.key_to_base58(sum.non_circulating_accounts[i]))
+    }
+    .Some(CachedSupply {
+        slot,
+        total,
+        non_circulating: sum.non_circulating,
+        non_circulating_accounts: move names,
+    })
+}
+
+priv fn supply_part_entry(move arg: SupplyPartArg) -> SupplyPartOut needs { std.sys.Fs } {
+    let SupplyPartArg { stores, items, epoch, now, stop_flag } = move arg
+    defer std.sync.Shared.release(move stores)
+    defer stop_flag.release()
+    let locked: Vec<(codec.Key, u64)> = []
+    let from: u64 = 0u64
+    while from < items.len() {
+        if stop_flag.is_stopped() {
+            return SupplyPartOut { locked: [], is_whole: false }
+        }
+        let to = std.num.min(items.len(), from + SUPPLY_BATCH)
+        let part = stores.with { sv => try sv.idx_view.supply_part(sv.acct_view, items[from..to], epoch, now) }
+        match move part {
+            .Ok(found) => {
+                for i in 0u64..found.len() {
+                    locked.push(found[i])
+                }
+            },
+            .Err(_) => return SupplyPartOut { locked: [], is_whole: false },
+        }
+        from = to
+    }
+    SupplyPartOut { locked: move locked, is_whole: true }
+}

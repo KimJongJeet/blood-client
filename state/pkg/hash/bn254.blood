@@ -1,0 +1,1410 @@
+// Source: svm/crypto_ext.blood (adapted with strict EIP-197 bn254_pairing_check matching state/src/zk.rs)
+/// Pure-Blood BN254 (`alt_bn128`) Fp / Fp2 / Fp6 / Fp12 / G1 / G2 arithmetic, optimal Ate pairing,
+/// G1/G2 point compression & decompression, and Circomlib/Agave BN254 Fr x^5 Poseidon hash (1..=12 inputs).
+namespace hash
+
+// ============================================================================
+// Section 1: 256-bit Unsigned & CIOS Montgomery Modular Arithmetic
+// ============================================================================
+
+priv const U256_ZERO: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+priv const U256_ONE: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+
+@inline(always)
+priv fn u256_is_zero(a: [u64; 4]) -> bool {
+    (a[0] | a[1] | a[2] | a[3]) == 0
+}
+
+@inline(always)
+priv fn u256_eq(a: [u64; 4], b: [u64; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+@inline(always)
+priv fn u256_ge(a: [u64; 4], b: [u64; 4]) -> bool {
+    if a[3] != b[3] { return a[3] > b[3] }
+    if a[2] != b[2] { return a[2] > b[2] }
+    if a[1] != b[1] { return a[1] > b[1] }
+    a[0] >= b[0]
+}
+
+@inline(always)
+priv fn u256_gt(a: [u64; 4], b: [u64; 4]) -> bool {
+    if a[3] != b[3] { return a[3] > b[3] }
+    if a[2] != b[2] { return a[2] > b[2] }
+    if a[1] != b[1] { return a[1] > b[1] }
+    a[0] > b[0]
+}
+
+@inline(always) @overflow(wrap)
+priv fn u64_adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let (s, c) = std.u64.carrying_add(a, b, carry != 0)
+    (s, if c { 1u64 } else { 0u64 })
+}
+
+@inline(always) @overflow(wrap)
+priv fn u64_sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+    let (d, w) = std.u64.borrowing_sub(a, b, borrow != 0)
+    (d, if w { 1u64 } else { 0u64 })
+}
+
+@inline(always) @overflow(wrap)
+priv fn u64_mac(acc: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let p = a.mul_wide(b)
+    let (lo1, c1) = std.u64.carrying_add(p.lo, acc, false)
+    let (lo2, c2) = std.u64.carrying_add(lo1, carry, false)
+    let hi = p.hi + (if c1 { 1u64 } else { 0u64 }) + (if c2 { 1u64 } else { 0u64 })
+    (lo2, hi)
+}
+
+@inline(always) @overflow(wrap)
+priv fn u256_add_raw(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let (s0, c) = u64_adc(a[0], b[0], 0)
+    let (s1, c) = u64_adc(a[1], b[1], c)
+    let (s2, c) = u64_adc(a[2], b[2], c)
+    let (s3, c) = u64_adc(a[3], b[3], c)
+    ([s0, s1, s2, s3], c)
+}
+
+@inline(always) @overflow(wrap)
+priv fn u256_sub_raw(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let (d0, w) = u64_sbb(a[0], b[0], 0)
+    let (d1, w) = u64_sbb(a[1], b[1], w)
+    let (d2, w) = u64_sbb(a[2], b[2], w)
+    let (d3, w) = u64_sbb(a[3], b[3], w)
+    ([d0, d1, d2, d3], w)
+}
+
+priv fn u256_from_be(b: [u8], at: u64) -> [u64; 4] {
+    [
+        std.bytes.load_u64_be(b, at + 24),
+        std.bytes.load_u64_be(b, at + 16),
+        std.bytes.load_u64_be(b, at + 8),
+        std.bytes.load_u64_be(b, at),
+    ]
+}
+
+priv fn u256_from_le(b: [u8], at: u64) -> [u64; 4] {
+    [
+        std.bytes.load_u64_le(b, at),
+        std.bytes.load_u64_le(b, at + 8),
+        std.bytes.load_u64_le(b, at + 16),
+        std.bytes.load_u64_le(b, at + 24),
+    ]
+}
+
+priv fn u256_store_be(mut out: [u8], at: u64, x: [u64; 4]) {
+    std.bytes.store_u64_le_slice(mut out, at, x[3].swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, at + 8, x[2].swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, at + 16, x[1].swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, at + 24, x[0].swap_bytes())
+}
+
+priv fn u256_store_le(mut out: [u8], at: u64, x: [u64; 4]) {
+    std.bytes.store_u64_le_slice(mut out, at, x[0])
+    std.bytes.store_u64_le_slice(mut out, at + 8, x[1])
+    std.bytes.store_u64_le_slice(mut out, at + 16, x[2])
+    std.bytes.store_u64_le_slice(mut out, at + 24, x[3])
+}
+
+@inline(always) @overflow(wrap)
+priv fn mod_add(a: [u64; 4], b: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let (s, c) = u256_add_raw(a, b)
+    if c != 0 || u256_ge(s, m) { u256_sub_raw(s, m).0 } else { s }
+}
+
+@inline(always) @overflow(wrap)
+priv fn mod_sub(a: [u64; 4], b: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let (d, w) = u256_sub_raw(a, b)
+    if w != 0 { u256_add_raw(d, m).0 } else { d }
+}
+
+@inline(always)
+priv fn mod_neg(a: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    if u256_is_zero(a) { U256_ZERO } else { u256_sub_raw(m, a).0 }
+}
+
+@overflow(wrap)
+priv fn mont_mul(a: [u64; 4], b: [u64; 4], m: [u64; 4], inv: u64) -> [u64; 4] {
+    let t0: u64 = 0
+    let t1: u64 = 0
+    let t2: u64 = 0
+    let t3: u64 = 0
+    let t4: u64 = 0
+    for i in 0..4 {
+        let ai = a[i]
+        let (n0, c) = u64_mac(t0, ai, b[0], 0)
+        let (n1, c) = u64_mac(t1, ai, b[1], c)
+        let (n2, c) = u64_mac(t2, ai, b[2], c)
+        let (n3, c) = u64_mac(t3, ai, b[3], c)
+        let (n4, t5) = u64_adc(t4, c, 0)
+
+        let u = n0 * inv
+        let (_, k) = u64_mac(n0, u, m[0], 0)
+        let (r0, k) = u64_mac(n1, u, m[1], k)
+        let (r1, k) = u64_mac(n2, u, m[2], k)
+        let (r2, k) = u64_mac(n3, u, m[3], k)
+        let (r3, c2) = u64_adc(n4, k, 0)
+        t0 = r0
+        t1 = r1
+        t2 = r2
+        t3 = r3
+        t4 = t5 + c2
+    }
+    let res = [t0, t1, t2, t3]
+    if t4 != 0 || u256_ge(res, m) { u256_sub_raw(res, m).0 } else { res }
+}
+
+priv fn mont_pow(base: [u64; 4], exp: [u64; 4], m: [u64; 4], inv: u64, r1: [u64; 4]) -> [u64; 4] {
+    let res = r1
+    let started = false
+    let limb: u64 = 4
+    while limb > 0 {
+        limb -= 1
+        let w = exp[limb]
+        let bit: u64 = 64
+        while bit > 0 {
+            bit -= 1
+            let set = ((w >> bit) & 1) == 1
+            if started {
+                res = mont_mul(res, res, m, inv)
+                if set { res = mont_mul(res, base, m, inv) }
+            } else if set {
+                res = base
+                started = true
+            }
+        }
+    }
+    res
+}
+
+// ============================================================================
+// Section 2: BN254 (`alt_bn128`) Fp / Fp2 / Fp6 / Fp12 / G1 / G2 / Pairing / Compression
+// ============================================================================
+
+priv const BN_Q: [u64; 4] = [0x3c208c16d87cfd47, 0x97816a916871ca8d, 0xb85045b68181585d, 0x30644e72e131a029]
+priv const BN_Q_INV: u64 = 0x87d20782e4866389
+priv const BN_Q_R1: [u64; 4] = [0xd35d438dc58f0d9d, 0x0a78eb28f5c70b3d, 0x666ea36f7879462c, 0x0e0a77c19a07df2f]
+priv const BN_Q_R2: [u64; 4] = [0xf32cfc5b538afa89, 0xb5e71911d44501fb, 0x47ab1eff0a417ff6, 0x06d89f71cab8351f]
+priv const BN_Q_M2: [u64; 4] = [0x3c208c16d87cfd45, 0x97816a916871ca8d, 0xb85045b68181585d, 0x30644e72e131a029]
+priv const BN_Q_SQRT_EXP: [u64; 4] = [0x4f082305b61f3f52, 0x65e05aa45a1c72a3, 0x6e14116da0605617, 0x0c19139cb84c680a]
+priv const BN_Q_HALF: [u64; 4] = [0x9e10460b6c3e7ea3, 0xcbc0b548b438e546, 0xdc2822db40c0ac2e, 0x183227397098d014]
+priv const BN_Q_TWO_INV: [u64; 4] = [0x87bee7d24f060572, 0xd0fd2add2f1c6ae5, 0x8f5f7492fcfd4f44, 0x1f37631a3d9cbfac]
+
+priv const BN_R: [u64; 4] = [0x43e1f593f0000001, 0x2833e84879b97091, 0xb85045b68181585d, 0x30644e72e131a029]
+priv const BN_R_INV: u64 = 0xc2e1f593efffffff
+priv const BN_R_R1: [u64; 4] = [0xac96341c4ffffffb, 0x36fc76959f60cd29, 0x666ea36f7879462e, 0x0e0a77c19a07df2f]
+priv const BN_R_R2: [u64; 4] = [0x1bb8e645ae216da7, 0x53fe3ab1e35c59e3, 0x8c49833d53bb8085, 0x0216d0b17f4e44a5]
+priv const BN_R_M2: [u64; 4] = [0x43e1f593efffffff, 0x2833e84879b97091, 0xb85045b68181585d, 0x30644e72e131a029]
+
+priv const BN_G1_B: [u64; 4] = [0x7a17caa950ad28d7, 0x1f6ac17ae15521b9, 0x334bea4e696bd284, 0x2a1f6744ce179d8e]
+priv const BN_G2_B_C0: [u64; 4] = [0x3bf938e377b802a8, 0x020b1b273633535d, 0x26b7edf049755260, 0x2514c6324384a86d]
+priv const BN_G2_B_C1: [u64; 4] = [0x38e7ecccd1dcff67, 0x65f0b37d93ce0d3e, 0xd749d0dd22ac00aa, 0x0141b9ce4a688d4d]
+
+priv const BN_TWIST_Q_X_C0: [u64; 4] = [0xb5773b104563ab30, 0x347f91c8a9aa6454, 0x7a007127242e0991, 0x1956bcd8118214ec]
+priv const BN_TWIST_Q_X_C1: [u64; 4] = [0x6e849f1ea0aa4757, 0xaa1c7b6d89f89141, 0xb6e713cdfae0ca3a, 0x26694fbb4e82ebc3]
+priv const BN_TWIST_Q_Y_C0: [u64; 4] = [0xe4bbdd0c2936b629, 0xbb30f162e133bacb, 0x31a9d1b6f9645366, 0x253570bea500f8dd]
+priv const BN_TWIST_Q_Y_C1: [u64; 4] = [0xa1d77ce45ffe77c7, 0x07affd117826d1db, 0x6d16bd27bb7edc6b, 0x2c87200285defecc]
+
+priv const BN_F6_C1_1_C0: [u64; 4] = [0xb5773b104563ab30, 0x347f91c8a9aa6454, 0x7a007127242e0991, 0x1956bcd8118214ec]
+priv const BN_F6_C1_1_C1: [u64; 4] = [0x6e849f1ea0aa4757, 0xaa1c7b6d89f89141, 0xb6e713cdfae0ca3a, 0x26694fbb4e82ebc3]
+priv const BN_F6_C2_1_C0: [u64; 4] = [0x7361d77f843abe92, 0xa5bb2bd3273411fb, 0x9c941f314b3e2399, 0x15df9cddbb9fd3ec]
+priv const BN_F6_C2_1_C1: [u64; 4] = [0x5dddfd154bd8c949, 0x62cb29a5a4445b60, 0x37bc870a0c7dd2b9, 0x24830a9d3171f0fd]
+priv const BN_F12_C1_1_C0: [u64; 4] = [0xaf9ba69633144907, 0xca6b1d7387afb78a, 0x11bded5ef08a2087, 0x02f34d751a1f3a7c]
+priv const BN_F12_C1_1_C1: [u64; 4] = [0xa222ae234c492d72, 0xd00f02a4565de15b, 0xdc2ff3a253dfc926, 0x10a75716b3899551]
+
+priv const BN_F6_C1_2_C0: [u64; 4] = [0x3350c88e13e80b9c, 0x7dce557cdb5e56b9, 0x6001b4b8b615564a, 0x2682e617020217e0]
+priv const BN_F6_C2_2_C0: [u64; 4] = [0x71930c11d782e155, 0xa6bb947cffbe3323, 0xaa303344d4741444, 0x2c3b3f0d26594943]
+priv const BN_F12_C1_2_C0: [u64; 4] = [0xca8d800500fa1bf2, 0xf0c5d61468b39769, 0x0e201271ad0d4418, 0x04290f65bad856e6]
+
+priv const BN_F6_C1_3_C0: [u64; 4] = [0xc9af22f716ad6bad, 0xb311782a4aa662b2, 0x19eeaf64e248c7f4, 0x20273e77e3439f82]
+priv const BN_F6_C1_3_C1: [u64; 4] = [0xacc02860f7ce93ac, 0x3933d5817ba76b4c, 0x69e6188b446c8467, 0x0a46036d4417cc55]
+priv const BN_F6_C2_3_C0: [u64; 4] = [0x448a93a57b6762df, 0xbfd62df528fdeadf, 0xd858f5d00e9bd47a, 0x06b03d4d3476ec58]
+priv const BN_F6_C2_3_C1: [u64; 4] = [0x2b19daf4bcc936d1, 0xa1a54e7a56f4299f, 0xb533eee05adeaef1, 0x170c812b84dda0b2]
+priv const BN_F12_C1_3_C0: [u64; 4] = [0x365316184e46d97d, 0x0af7129ed4c96d9f, 0x659da72fca1009b5, 0x08116d8983a20d23]
+priv const BN_F12_C1_3_C1: [u64; 4] = [0xb1df4af7c39c1939, 0x3d9f02878a73bf7f, 0x9b2220928caf0ae0, 0x26684515eff054a6]
+
+priv const BN_X: u64 = 4965661367192848881
+priv const BN_SIX_X_SQUARED: [u64; 4] = [17887900258952609094, 8020209761171036667, 0, 0]
+
+priv const BN_ATE_LOOP_COUNT: [i8; 65] = [
+    0, 0, 0, 1, 0, 1, 0, -1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 0, 0, 1, 0, -1, 0, 0, 0,
+    0, -1, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, -1, 0, 1, 0, -1, 0, 0, 0, -1, 0,
+    -1, 0, 0, 0, 1, 0, 1, 1,
+]
+
+@inline(always)
+priv fn bn_fp_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mod_add(a, b, BN_Q) }
+@inline(always)
+priv fn bn_fp_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mod_sub(a, b, BN_Q) }
+@inline(always)
+priv fn bn_fp_neg(a: [u64; 4]) -> [u64; 4] { mod_neg(a, BN_Q) }
+@inline(always)
+priv fn bn_fp_dbl(a: [u64; 4]) -> [u64; 4] { mod_add(a, a, BN_Q) }
+@inline(always)
+priv fn bn_fp_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mont_mul(a, b, BN_Q, BN_Q_INV) }
+@inline(always)
+priv fn bn_fp_sqr(a: [u64; 4]) -> [u64; 4] { mont_mul(a, a, BN_Q, BN_Q_INV) }
+@inline(always)
+priv fn bn_fp_to(a: [u64; 4]) -> [u64; 4] { mont_mul(a, BN_Q_R2, BN_Q, BN_Q_INV) }
+@inline(always)
+priv fn bn_fp_from(a: [u64; 4]) -> [u64; 4] { mont_mul(a, U256_ONE, BN_Q, BN_Q_INV) }
+
+priv fn bn_fp_inv(a: [u64; 4]) -> [u64; 4] {
+    if u256_is_zero(a) { return U256_ZERO }
+    mont_pow(a, BN_Q_M2, BN_Q, BN_Q_INV, BN_Q_R1)
+}
+
+priv fn bn_fp_sqrt(a: [u64; 4]) -> Option<[u64; 4]> {
+    if u256_is_zero(a) { return .Some(U256_ZERO) }
+    let r = mont_pow(a, BN_Q_SQRT_EXP, BN_Q, BN_Q_INV, BN_Q_R1)
+    if u256_eq(bn_fp_sqr(r), a) { .Some(r) } else { .None }
+}
+
+/// BN254 `Fp2 = Fp[u] / (u^2 + 1)`.
+@derive(Copy, Eq)
+priv struct BnFp2 {
+    c0: [u64; 4]
+    c1: [u64; 4]
+}
+
+priv const BN_FP2_ZERO: BnFp2 = BnFp2 { c0: U256_ZERO, c1: U256_ZERO }
+priv const BN_FP2_ONE: BnFp2 = BnFp2 { c0: BN_Q_R1, c1: U256_ZERO }
+priv const BN_G2_B: BnFp2 = BnFp2 { c0: BN_G2_B_C0, c1: BN_G2_B_C1 }
+
+@inline(always)
+priv fn bn_fp2_is_zero(a: BnFp2) -> bool { u256_is_zero(a.c0) && u256_is_zero(a.c1) }
+
+@inline(always)
+priv fn bn_fp2_add(a: BnFp2, b: BnFp2) -> BnFp2 {
+    BnFp2 { c0: bn_fp_add(a.c0, b.c0), c1: bn_fp_add(a.c1, b.c1) }
+}
+
+@inline(always)
+priv fn bn_fp2_sub(a: BnFp2, b: BnFp2) -> BnFp2 {
+    BnFp2 { c0: bn_fp_sub(a.c0, b.c0), c1: bn_fp_sub(a.c1, b.c1) }
+}
+
+@inline(always)
+priv fn bn_fp2_neg(a: BnFp2) -> BnFp2 {
+    BnFp2 { c0: bn_fp_neg(a.c0), c1: bn_fp_neg(a.c1) }
+}
+
+@inline(always)
+priv fn bn_fp2_dbl(a: BnFp2) -> BnFp2 {
+    BnFp2 { c0: bn_fp_dbl(a.c0), c1: bn_fp_dbl(a.c1) }
+}
+
+@inline(always)
+priv fn bn_fp2_conj(a: BnFp2) -> BnFp2 {
+    BnFp2 { c0: a.c0, c1: bn_fp_neg(a.c1) }
+}
+
+@inline(always)
+priv fn bn_fp2_mul_fp(a: BnFp2, k: [u64; 4]) -> BnFp2 {
+    BnFp2 { c0: bn_fp_mul(a.c0, k), c1: bn_fp_mul(a.c1, k) }
+}
+
+@inline(always)
+priv fn bn_fp2_mul(a: BnFp2, b: BnFp2) -> BnFp2 {
+    let v0 = bn_fp_mul(a.c0, b.c0)
+    let v1 = bn_fp_mul(a.c1, b.c1)
+    let c0 = bn_fp_sub(v0, v1)
+    let c1 = bn_fp_sub(bn_fp_sub(bn_fp_mul(bn_fp_add(a.c0, a.c1), bn_fp_add(b.c0, b.c1)), v0), v1)
+    BnFp2 { c0, c1 }
+}
+
+@inline(always)
+priv fn bn_fp2_sqr(a: BnFp2) -> BnFp2 {
+    let c0 = bn_fp_mul(bn_fp_add(a.c0, a.c1), bn_fp_sub(a.c0, a.c1))
+    let c1 = bn_fp_dbl(bn_fp_mul(a.c0, a.c1))
+    BnFp2 { c0, c1 }
+}
+
+@inline(always)
+priv fn bn_fp2_mul_xi(a: BnFp2) -> BnFp2 {
+    let a0_2 = bn_fp_dbl(a.c0)
+    let a0_8 = bn_fp_dbl(bn_fp_dbl(a0_2))
+    let a0_9 = bn_fp_add(a0_8, a.c0)
+    let a1_2 = bn_fp_dbl(a.c1)
+    let a1_8 = bn_fp_dbl(bn_fp_dbl(a1_2))
+    let a1_9 = bn_fp_add(a1_8, a.c1)
+    BnFp2 { c0: bn_fp_sub(a0_9, a.c1), c1: bn_fp_add(a1_9, a.c0) }
+}
+
+priv fn bn_fp2_inv(a: BnFp2) -> Option<BnFp2> {
+    if bn_fp2_is_zero(a) { return .None }
+    let norm = bn_fp_add(bn_fp_sqr(a.c0), bn_fp_sqr(a.c1))
+    if u256_is_zero(norm) { return .None }
+    let inv_norm = bn_fp_inv(norm)
+    .Some(BnFp2 { c0: bn_fp_mul(a.c0, inv_norm), c1: bn_fp_mul(bn_fp_neg(a.c1), inv_norm) })
+}
+
+priv fn bn_fp2_sqrt(a: BnFp2) -> Option<BnFp2> {
+    if u256_is_zero(a.c1) {
+        if u256_is_zero(a.c0) { return .Some(BN_FP2_ZERO) }
+        if bn_fp_sqrt(a.c0) is .Some(r) {
+            return .Some(BnFp2 { c0: r, c1: U256_ZERO })
+        }
+        let r = bn_fp_sqrt(bn_fp_neg(a.c0))?
+        return .Some(BnFp2 { c0: U256_ZERO, c1: r })
+    }
+    let norm = bn_fp_add(bn_fp_sqr(a.c0), bn_fp_sqr(a.c1))
+    let delta = bn_fp_sqrt(norm)?
+    let x0_sq = bn_fp_mul(bn_fp_add(a.c0, delta), BN_Q_TWO_INV)
+    let x0 = match bn_fp_sqrt(x0_sq) {
+        .Some(r) => r,
+        .None => bn_fp_sqrt(bn_fp_mul(bn_fp_sub(a.c0, delta), BN_Q_TWO_INV))?,
+    }
+    if u256_is_zero(x0) { return .None }
+    let x1 = bn_fp_mul(a.c1, bn_fp_inv(bn_fp_dbl(x0)))
+    let res = BnFp2 { c0: x0, c1: x1 }
+    if bn_fp2_sqr(res) == a { .Some(res) } else { .None }
+}
+
+priv fn bn_fp2_is_neg(a: BnFp2) -> bool {
+    let c1 = bn_fp_from(a.c1)
+    if !u256_is_zero(c1) { return u256_gt(c1, BN_Q_HALF) }
+    let c0 = bn_fp_from(a.c0)
+    u256_gt(c0, BN_Q_HALF)
+}
+
+/// BN254 `Fp6 = Fp2[v] / (v^3 - xi)` where `xi = 9 + u`.
+priv struct BnFp6 {
+    c0: BnFp2
+    c1: BnFp2
+    c2: BnFp2
+}
+
+priv fn bn_fp6_zero() -> BnFp6 { BnFp6 { c0: BN_FP2_ZERO, c1: BN_FP2_ZERO, c2: BN_FP2_ZERO } }
+priv fn bn_fp6_one() -> BnFp6 { BnFp6 { c0: BN_FP2_ONE, c1: BN_FP2_ZERO, c2: BN_FP2_ZERO } }
+
+priv fn bn_fp6_eq(a: BnFp6, b: BnFp6) -> bool {
+    a.c0 == b.c0 && a.c1 == b.c1 && a.c2 == b.c2
+}
+
+priv fn bn_fp6_add(a: BnFp6, b: BnFp6) -> BnFp6 {
+    BnFp6 { c0: bn_fp2_add(a.c0, b.c0), c1: bn_fp2_add(a.c1, b.c1), c2: bn_fp2_add(a.c2, b.c2) }
+}
+
+priv fn bn_fp6_sub(a: BnFp6, b: BnFp6) -> BnFp6 {
+    BnFp6 { c0: bn_fp2_sub(a.c0, b.c0), c1: bn_fp2_sub(a.c1, b.c1), c2: bn_fp2_sub(a.c2, b.c2) }
+}
+
+priv fn bn_fp6_neg(a: BnFp6) -> BnFp6 {
+    BnFp6 { c0: bn_fp2_neg(a.c0), c1: bn_fp2_neg(a.c1), c2: bn_fp2_neg(a.c2) }
+}
+
+priv fn bn_fp6_mul_by_v(a: BnFp6) -> BnFp6 {
+    BnFp6 { c0: bn_fp2_mul_xi(a.c2), c1: a.c0, c2: a.c1 }
+}
+
+priv fn bn_fp6_mul(a: BnFp6, b: BnFp6) -> BnFp6 {
+    let v0 = bn_fp2_mul(a.c0, b.c0)
+    let v1 = bn_fp2_mul(a.c1, b.c1)
+    let v2 = bn_fp2_mul(a.c2, b.c2)
+    let c0 = bn_fp2_add(
+        v0,
+        bn_fp2_mul_xi(bn_fp2_sub(bn_fp2_sub(bn_fp2_mul(bn_fp2_add(a.c1, a.c2), bn_fp2_add(b.c1, b.c2)), v1), v2)),
+    )
+    let c1 = bn_fp2_add(
+        bn_fp2_sub(bn_fp2_sub(bn_fp2_mul(bn_fp2_add(a.c0, a.c1), bn_fp2_add(b.c0, b.c1)), v0), v1),
+        bn_fp2_mul_xi(v2),
+    )
+    let c2 = bn_fp2_add(
+        bn_fp2_sub(bn_fp2_sub(bn_fp2_mul(bn_fp2_add(a.c0, a.c2), bn_fp2_add(b.c0, b.c2)), v0), v2),
+        v1,
+    )
+    BnFp6 { c0, c1, c2 }
+}
+
+priv fn bn_fp6_mul_by_01(a: BnFp6, b0: BnFp2, b1: BnFp2) -> BnFp6 {
+    let aa = bn_fp2_mul(a.c0, b0)
+    let bb = bn_fp2_mul(a.c1, b1)
+    let t1 = bn_fp2_add(bn_fp2_mul_xi(bn_fp2_sub(bn_fp2_mul(b1, bn_fp2_add(a.c1, a.c2)), bb)), aa)
+    let t2 = bn_fp2_sub(bn_fp2_sub(bn_fp2_mul(bn_fp2_add(b0, b1), bn_fp2_add(a.c0, a.c1)), aa), bb)
+    let t3 = bn_fp2_add(bn_fp2_sub(bn_fp2_mul(b0, bn_fp2_add(a.c0, a.c2)), aa), bb)
+    BnFp6 { c0: t1, c1: t2, c2: t3 }
+}
+
+priv fn bn_fp6_inv(a: BnFp6) -> Option<BnFp6> {
+    let t0 = bn_fp2_sub(bn_fp2_sqr(a.c0), bn_fp2_mul_xi(bn_fp2_mul(a.c1, a.c2)))
+    let t1 = bn_fp2_sub(bn_fp2_mul_xi(bn_fp2_sqr(a.c2)), bn_fp2_mul(a.c0, a.c1))
+    let t2 = bn_fp2_sub(bn_fp2_sqr(a.c1), bn_fp2_mul(a.c0, a.c2))
+    let norm = bn_fp2_add(bn_fp2_mul(a.c0, t0), bn_fp2_mul_xi(bn_fp2_add(bn_fp2_mul(a.c2, t1), bn_fp2_mul(a.c1, t2))))
+    let inv_norm = bn_fp2_inv(norm)?
+    .Some(BnFp6 { c0: bn_fp2_mul(t0, inv_norm), c1: bn_fp2_mul(t1, inv_norm), c2: bn_fp2_mul(t2, inv_norm) })
+}
+
+priv fn bn_fp6_frobenius(a: BnFp6, power: u64) -> BnFp6 {
+    if power == 1 {
+        let c0 = bn_fp2_conj(a.c0)
+        let c1 = bn_fp2_mul(bn_fp2_conj(a.c1), BnFp2 { c0: BN_F6_C1_1_C0, c1: BN_F6_C1_1_C1 })
+        let c2 = bn_fp2_mul(bn_fp2_conj(a.c2), BnFp2 { c0: BN_F6_C2_1_C0, c1: BN_F6_C2_1_C1 })
+        return BnFp6 { c0, c1, c2 }
+    }
+    if power == 2 {
+        let c0 = a.c0
+        let c1 = bn_fp2_mul_fp(a.c1, BN_F6_C1_2_C0)
+        let c2 = bn_fp2_mul_fp(a.c2, BN_F6_C2_2_C0)
+        return BnFp6 { c0, c1, c2 }
+    }
+    let c0 = bn_fp2_conj(a.c0)
+    let c1 = bn_fp2_mul(bn_fp2_conj(a.c1), BnFp2 { c0: BN_F6_C1_3_C0, c1: BN_F6_C1_3_C1 })
+    let c2 = bn_fp2_mul(bn_fp2_conj(a.c2), BnFp2 { c0: BN_F6_C2_3_C0, c1: BN_F6_C2_3_C1 })
+    BnFp6 { c0, c1, c2 }
+}
+
+/// BN254 `Fp12 = Fp6[w] / (w^2 - v)`.
+priv struct BnFp12 {
+    c0: BnFp6
+    c1: BnFp6
+}
+
+priv fn bn_fp12_one() -> BnFp12 { BnFp12 { c0: bn_fp6_one(), c1: bn_fp6_zero() } }
+
+priv fn bn_fp12_clone(a: BnFp12) -> BnFp12 {
+    BnFp12 {
+        c0: BnFp6 { c0: a.c0.c0, c1: a.c0.c1, c2: a.c0.c2 },
+        c1: BnFp6 { c0: a.c1.c0, c1: a.c1.c1, c2: a.c1.c2 },
+    }
+}
+
+priv fn bn_fp12_is_one(a: BnFp12) -> bool {
+    bn_fp6_eq(a.c0, bn_fp6_one()) && bn_fp6_eq(a.c1, bn_fp6_zero())
+}
+
+priv fn bn_fp12_conj(a: BnFp12) -> BnFp12 {
+    BnFp12 {
+        c0: BnFp6 { c0: a.c0.c0, c1: a.c0.c1, c2: a.c0.c2 },
+        c1: bn_fp6_neg(a.c1),
+    }
+}
+
+priv fn bn_fp12_mul(a: BnFp12, b: BnFp12) -> BnFp12 {
+    let v0 = bn_fp6_mul(a.c0, b.c0)
+    let v1 = bn_fp6_mul(a.c1, b.c1)
+    let c0 = bn_fp6_add(v0, bn_fp6_mul_by_v(v1))
+    let c1 = bn_fp6_sub(bn_fp6_sub(bn_fp6_mul(bn_fp6_add(a.c0, a.c1), bn_fp6_add(b.c0, b.c1)), v0), v1)
+    BnFp12 { c0, c1 }
+}
+
+priv fn bn_fp12_sqr(a: BnFp12) -> BnFp12 {
+    let ab = bn_fp6_mul(a.c0, a.c1)
+    let c0 = bn_fp6_sub(
+        bn_fp6_sub(bn_fp6_mul(bn_fp6_add(a.c0, a.c1), bn_fp6_add(a.c0, bn_fp6_mul_by_v(a.c1))), ab),
+        bn_fp6_mul_by_v(ab),
+    )
+    let c1 = bn_fp6_add(ab, ab)
+    BnFp12 { c0, c1 }
+}
+
+priv fn bn_fp12_mul_by_034(f: BnFp12, c0: BnFp2, c3: BnFp2, c4: BnFp2) -> BnFp12 {
+    let a = BnFp6 {
+        c0: bn_fp2_mul(f.c0.c0, c0),
+        c1: bn_fp2_mul(f.c0.c1, c0),
+        c2: bn_fp2_mul(f.c0.c2, c0),
+    }
+    let b = bn_fp6_mul_by_01(f.c1, c3, c4)
+    let e = bn_fp6_mul_by_01(bn_fp6_add(f.c0, f.c1), bn_fp2_add(c0, c3), c4)
+    let out_c1 = bn_fp6_sub(e, bn_fp6_add(a, b))
+    let out_c0 = bn_fp6_add(bn_fp6_mul_by_v(b), a)
+    BnFp12 { c0: out_c0, c1: out_c1 }
+}
+
+priv fn bn_fp12_inv(a: BnFp12) -> Option<BnFp12> {
+    let norm = bn_fp6_sub(bn_fp6_mul(a.c0, a.c0), bn_fp6_mul_by_v(bn_fp6_mul(a.c1, a.c1)))
+    let inv_norm = bn_fp6_inv(norm)?
+    .Some(BnFp12 { c0: bn_fp6_mul(a.c0, inv_norm), c1: bn_fp6_mul(bn_fp6_neg(a.c1), inv_norm) })
+}
+
+priv fn bn_fp12_frobenius(a: BnFp12, power: u64) -> BnFp12 {
+    let c0 = bn_fp6_frobenius(a.c0, power)
+    let c1_raw = bn_fp6_frobenius(a.c1, power)
+    if power == 2 {
+        let k = BN_F12_C1_2_C0
+        let c1 = BnFp6 {
+            c0: bn_fp2_mul_fp(c1_raw.c0, k),
+            c1: bn_fp2_mul_fp(c1_raw.c1, k),
+            c2: bn_fp2_mul_fp(c1_raw.c2, k),
+        }
+        return BnFp12 { c0, c1 }
+    }
+    let k = if power == 1 {
+        BnFp2 { c0: BN_F12_C1_1_C0, c1: BN_F12_C1_1_C1 }
+    } else {
+        BnFp2 { c0: BN_F12_C1_3_C0, c1: BN_F12_C1_3_C1 }
+    }
+    let c1 = BnFp6 {
+        c0: bn_fp2_mul(c1_raw.c0, k),
+        c1: bn_fp2_mul(c1_raw.c1, k),
+        c2: bn_fp2_mul(c1_raw.c2, k),
+    }
+    BnFp12 { c0, c1 }
+}
+
+priv fn bn_fp12_exp_by_neg_x(f: BnFp12) -> BnFp12 {
+    let res = bn_fp12_clone(f)
+    let bit: u64 = 62
+    while bit > 0 {
+        bit -= 1
+        res = bn_fp12_sqr(res)
+        if ((BN_X >> bit) & 1) == 1 {
+            res = bn_fp12_mul(res, f)
+        }
+    }
+    bn_fp12_conj(res)
+}
+
+// ---------- BN254 G1 ----------
+
+priv struct BnG1Aff {
+    x: [u64; 4]
+    y: [u64; 4]
+    inf: bool
+}
+
+priv struct BnG1Jac {
+    x: [u64; 4]
+    y: [u64; 4]
+    z: [u64; 4]
+    inf: bool
+}
+
+priv fn bn_g1_aff_inf() -> BnG1Aff { BnG1Aff { x: U256_ZERO, y: U256_ZERO, inf: true } }
+priv fn bn_g1_jac_inf() -> BnG1Jac { BnG1Jac { x: U256_ZERO, y: BN_Q_R1, z: U256_ZERO, inf: true } }
+
+priv fn bn_g1_from_aff(p: BnG1Aff) -> BnG1Jac {
+    if p.inf { bn_g1_jac_inf() } else { BnG1Jac { x: p.x, y: p.y, z: BN_Q_R1, inf: false } }
+}
+
+priv fn bn_g1_jac_double(p: BnG1Jac) -> BnG1Jac {
+    if p.inf || u256_is_zero(p.y) { return bn_g1_jac_inf() }
+    let a = bn_fp_sqr(p.x)
+    let b = bn_fp_sqr(p.y)
+    let c = bn_fp_sqr(b)
+    let xb = bn_fp_add(p.x, b)
+    let d = bn_fp_dbl(bn_fp_sub(bn_fp_sub(bn_fp_sqr(xb), a), c))
+    let e = bn_fp_add(bn_fp_dbl(a), a)
+    let f = bn_fp_sqr(e)
+    let x3 = bn_fp_sub(f, bn_fp_dbl(d))
+    let c8 = bn_fp_dbl(bn_fp_dbl(bn_fp_dbl(c)))
+    let y3 = bn_fp_sub(bn_fp_mul(e, bn_fp_sub(d, x3)), c8)
+    let z3 = bn_fp_dbl(bn_fp_mul(p.y, p.z))
+    BnG1Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn bn_g1_jac_add(p: BnG1Jac, q: BnG1Jac) -> BnG1Jac {
+    if p.inf { return BnG1Jac { x: q.x, y: q.y, z: q.z, inf: q.inf } }
+    if q.inf { return BnG1Jac { x: p.x, y: p.y, z: p.z, inf: p.inf } }
+    let z1z1 = bn_fp_sqr(p.z)
+    let z2z2 = bn_fp_sqr(q.z)
+    let u1 = bn_fp_mul(p.x, z2z2)
+    let u2 = bn_fp_mul(q.x, z1z1)
+    let s1 = bn_fp_mul(p.y, bn_fp_mul(q.z, z2z2))
+    let s2 = bn_fp_mul(q.y, bn_fp_mul(p.z, z1z1))
+    let h = bn_fp_sub(u2, u1)
+    let r = bn_fp_sub(s2, s1)
+    if u256_is_zero(h) {
+        if u256_is_zero(r) { return bn_g1_jac_double(p) }
+        return bn_g1_jac_inf()
+    }
+    let hh = bn_fp_sqr(h)
+    let hhh = bn_fp_mul(h, hh)
+    let v = bn_fp_mul(u1, hh)
+    let x3 = bn_fp_sub(bn_fp_sub(bn_fp_sqr(r), hhh), bn_fp_dbl(v))
+    let y3 = bn_fp_sub(bn_fp_mul(r, bn_fp_sub(v, x3)), bn_fp_mul(s1, hhh))
+    let z3 = bn_fp_mul(bn_fp_mul(p.z, q.z), h)
+    BnG1Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn bn_g1_to_aff(p: BnG1Jac) -> BnG1Aff {
+    if p.inf || u256_is_zero(p.z) { return bn_g1_aff_inf() }
+    let zi = bn_fp_inv(p.z)
+    let zi2 = bn_fp_sqr(zi)
+    let zi3 = bn_fp_mul(zi2, zi)
+    BnG1Aff { x: bn_fp_mul(p.x, zi2), y: bn_fp_mul(p.y, zi3), inf: false }
+}
+
+priv fn bn_g1_mul_scalar(p: BnG1Aff, s: [u64; 4]) -> BnG1Aff {
+    if p.inf || u256_is_zero(s) { return bn_g1_aff_inf() }
+    let base = bn_g1_from_aff(p)
+    let acc = bn_g1_jac_inf()
+    let limb: u64 = 4
+    while limb > 0 {
+        limb -= 1
+        let w = s[limb]
+        let bit: u64 = 64
+        while bit > 0 {
+            bit -= 1
+            acc = bn_g1_jac_double(acc)
+            if ((w >> bit) & 1) == 1 {
+                acc = bn_g1_jac_add(acc, base)
+            }
+        }
+    }
+    bn_g1_to_aff(acc)
+}
+
+@derive(Copy, Eq)
+priv enum BnFlag { Plain, Negative, Infinity, Invalid }
+
+@inline(always)
+priv fn bn_take_flag(mut y: [u64; 4]) -> BnFlag {
+    let flag = y[3] >> 62
+    y[3] = y[3] & 0x3fff_ffff_ffff_ffff
+    match flag {
+        0 => .Plain,
+        1 => .Infinity,
+        2 => .Negative,
+        _ => .Invalid,
+    }
+}
+
+priv fn bn_g1_read(bytes: [u8], at: u64, le: bool) -> Option<([u64; 4], [u64; 4], bool)> {
+    let x = if le { u256_from_le(bytes, at) } else { u256_from_be(bytes, at) }
+    let y = if le { u256_from_le(bytes, at + 32) } else { u256_from_be(bytes, at + 32) }
+    if u256_is_zero(x) && u256_is_zero(y) { return .Some((x, y, true)) }
+    let flag = bn_take_flag(mut y)
+    if flag == .Invalid || u256_ge(x, BN_Q) || u256_ge(y, BN_Q) { return .None }
+    .Some((x, y, flag == .Infinity))
+}
+
+priv fn bn_g1_decode(bytes: [u8], at: u64, le: bool) -> Option<BnG1Aff> {
+    let (x, y, infinity) = bn_g1_read(bytes, at, le)?
+    if infinity { return .Some(bn_g1_aff_inf()) }
+    let xm = bn_fp_to(x)
+    let ym = bn_fp_to(y)
+    let lhs = bn_fp_sqr(ym)
+    let rhs = bn_fp_add(bn_fp_mul(bn_fp_sqr(xm), xm), BN_G1_B)
+    if !u256_eq(lhs, rhs) { return .None }
+    .Some(BnG1Aff { x: xm, y: ym, inf: false })
+}
+
+/// Strict EIP-197 big-endian G1 decode (rejects top-bit flags and coordinates `>= q`).
+priv fn bn_g1_decode_be_strict(bytes: [u8], at: u64) -> Option<BnG1Aff> {
+    let x = u256_from_be(bytes, at)
+    let y = u256_from_be(bytes, at + 32)
+    if u256_is_zero(x) && u256_is_zero(y) { return .Some(bn_g1_aff_inf()) }
+    if u256_ge(x, BN_Q) || u256_ge(y, BN_Q) { return .None }
+    let xm = bn_fp_to(x)
+    let ym = bn_fp_to(y)
+    let lhs = bn_fp_sqr(ym)
+    let rhs = bn_fp_add(bn_fp_mul(bn_fp_sqr(xm), xm), BN_G1_B)
+    if !u256_eq(lhs, rhs) { return .None }
+    .Some(BnG1Aff { x: xm, y: ym, inf: false })
+}
+
+priv fn bn_g1_encode(p: BnG1Aff, le: bool) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    if p.inf { return out }
+    let x = bn_fp_from(p.x)
+    let y = bn_fp_from(p.y)
+    if le {
+        u256_store_le(mut out, 0, x)
+        u256_store_le(mut out, 32, y)
+    } else {
+        u256_store_be(mut out, 0, x)
+        u256_store_be(mut out, 32, y)
+    }
+    out
+}
+
+// ---------- BN254 G2 ----------
+
+priv struct BnG2Aff {
+    x: BnFp2
+    y: BnFp2
+    inf: bool
+}
+
+priv struct BnG2Jac {
+    x: BnFp2
+    y: BnFp2
+    z: BnFp2
+    inf: bool
+}
+
+priv struct BnG2Hom {
+    x: BnFp2
+    y: BnFp2
+    z: BnFp2
+}
+
+priv fn bn_g2_aff_inf() -> BnG2Aff { BnG2Aff { x: BN_FP2_ZERO, y: BN_FP2_ZERO, inf: true } }
+priv fn bn_g2_jac_inf() -> BnG2Jac { BnG2Jac { x: BN_FP2_ZERO, y: BN_FP2_ONE, z: BN_FP2_ZERO, inf: true } }
+
+priv fn bn_g2_neg(p: BnG2Aff) -> BnG2Aff {
+    if p.inf { bn_g2_aff_inf() } else { BnG2Aff { x: p.x, y: bn_fp2_neg(p.y), inf: false } }
+}
+
+priv fn bn_g2_from_aff(p: BnG2Aff) -> BnG2Jac {
+    if p.inf { bn_g2_jac_inf() } else { BnG2Jac { x: p.x, y: p.y, z: BN_FP2_ONE, inf: false } }
+}
+
+priv fn bn_g2_jac_double(p: BnG2Jac) -> BnG2Jac {
+    if p.inf || bn_fp2_is_zero(p.y) { return bn_g2_jac_inf() }
+    let a = bn_fp2_sqr(p.x)
+    let b = bn_fp2_sqr(p.y)
+    let c = bn_fp2_sqr(b)
+    let xb = bn_fp2_add(p.x, b)
+    let d = bn_fp2_dbl(bn_fp2_sub(bn_fp2_sub(bn_fp2_sqr(xb), a), c))
+    let e = bn_fp2_add(bn_fp2_dbl(a), a)
+    let f = bn_fp2_sqr(e)
+    let x3 = bn_fp2_sub(f, bn_fp2_dbl(d))
+    let c8 = bn_fp2_dbl(bn_fp2_dbl(bn_fp2_dbl(c)))
+    let y3 = bn_fp2_sub(bn_fp2_mul(e, bn_fp2_sub(d, x3)), c8)
+    let z3 = bn_fp2_dbl(bn_fp2_mul(p.y, p.z))
+    BnG2Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn bn_g2_jac_add(p: BnG2Jac, q: BnG2Jac) -> BnG2Jac {
+    if p.inf { return BnG2Jac { x: q.x, y: q.y, z: q.z, inf: q.inf } }
+    if q.inf { return BnG2Jac { x: p.x, y: p.y, z: p.z, inf: p.inf } }
+    let z1z1 = bn_fp2_sqr(p.z)
+    let z2z2 = bn_fp2_sqr(q.z)
+    let u1 = bn_fp2_mul(p.x, z2z2)
+    let u2 = bn_fp2_mul(q.x, z1z1)
+    let s1 = bn_fp2_mul(p.y, bn_fp2_mul(q.z, z2z2))
+    let s2 = bn_fp2_mul(q.y, bn_fp2_mul(p.z, z1z1))
+    let h = bn_fp2_sub(u2, u1)
+    let r = bn_fp2_sub(s2, s1)
+    if bn_fp2_is_zero(h) {
+        if bn_fp2_is_zero(r) { return bn_g2_jac_double(p) }
+        return bn_g2_jac_inf()
+    }
+    let hh = bn_fp2_sqr(h)
+    let hhh = bn_fp2_mul(h, hh)
+    let v = bn_fp2_mul(u1, hh)
+    let x3 = bn_fp2_sub(bn_fp2_sub(bn_fp2_sqr(r), hhh), bn_fp2_dbl(v))
+    let y3 = bn_fp2_sub(bn_fp2_mul(r, bn_fp2_sub(v, x3)), bn_fp2_mul(s1, hhh))
+    let z3 = bn_fp2_mul(bn_fp2_mul(p.z, q.z), h)
+    BnG2Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn bn_g2_to_aff(p: BnG2Jac) -> BnG2Aff {
+    if p.inf || bn_fp2_is_zero(p.z) { return bn_g2_aff_inf() }
+    let .Some(zi) = bn_fp2_inv(p.z) else { return bn_g2_aff_inf() }
+    let zi2 = bn_fp2_sqr(zi)
+    let zi3 = bn_fp2_mul(zi2, zi)
+    BnG2Aff { x: bn_fp2_mul(p.x, zi2), y: bn_fp2_mul(p.y, zi3), inf: false }
+}
+
+priv fn bn_g2_mul_scalar(p: BnG2Aff, s: [u64; 4]) -> BnG2Aff {
+    if p.inf || u256_is_zero(s) { return bn_g2_aff_inf() }
+    let base = bn_g2_from_aff(p)
+    let acc = bn_g2_jac_inf()
+    let limb: u64 = 4
+    while limb > 0 {
+        limb -= 1
+        let w = s[limb]
+        let bit: u64 = 64
+        while bit > 0 {
+            bit -= 1
+            acc = bn_g2_jac_double(acc)
+            if ((w >> bit) & 1) == 1 {
+                acc = bn_g2_jac_add(acc, base)
+            }
+        }
+    }
+    bn_g2_to_aff(acc)
+}
+
+priv fn bn_g2_psi(q: BnG2Aff) -> BnG2Aff {
+    if q.inf { return bn_g2_aff_inf() }
+    let tx = BnFp2 { c0: BN_TWIST_Q_X_C0, c1: BN_TWIST_Q_X_C1 }
+    let ty = BnFp2 { c0: BN_TWIST_Q_Y_C0, c1: BN_TWIST_Q_Y_C1 }
+    BnG2Aff {
+        x: bn_fp2_mul(bn_fp2_conj(q.x), tx),
+        y: bn_fp2_mul(bn_fp2_conj(q.y), ty),
+        inf: false,
+    }
+}
+
+priv fn bn_g2_in_subgroup(q: BnG2Aff) -> bool {
+    if q.inf { return true }
+    let lhs = bn_g2_mul_scalar(q, BN_SIX_X_SQUARED)
+    let rhs = bn_g2_psi(q)
+    lhs.inf == rhs.inf && lhs.x == rhs.x && lhs.y == rhs.y
+}
+
+priv fn bn_g2_read(bytes: [u8], at: u64, le: bool) -> Option<(BnFp2, BnFp2, bool)> {
+    let x0: [u64; 4] = U256_ZERO
+    let x1: [u64; 4] = U256_ZERO
+    let y0: [u64; 4] = U256_ZERO
+    let y1: [u64; 4] = U256_ZERO
+    if le {
+        x0 = u256_from_le(bytes, at)
+        x1 = u256_from_le(bytes, at + 32)
+        y0 = u256_from_le(bytes, at + 64)
+        y1 = u256_from_le(bytes, at + 96)
+    } else {
+        x1 = u256_from_be(bytes, at)
+        x0 = u256_from_be(bytes, at + 32)
+        y1 = u256_from_be(bytes, at + 64)
+        y0 = u256_from_be(bytes, at + 96)
+    }
+    if u256_is_zero(x0) && u256_is_zero(x1) && u256_is_zero(y0) && u256_is_zero(y1) {
+        return .Some((BN_FP2_ZERO, BN_FP2_ZERO, true))
+    }
+    let flag = bn_take_flag(mut y1)
+    if flag == .Invalid || u256_ge(x0, BN_Q) || u256_ge(x1, BN_Q) || u256_ge(y0, BN_Q) || u256_ge(y1, BN_Q) {
+        return .None
+    }
+    .Some((BnFp2 { c0: x0, c1: x1 }, BnFp2 { c0: y0, c1: y1 }, flag == .Infinity))
+}
+
+priv fn bn_g2_decode(bytes: [u8], at: u64, le: bool, check_subgroup: bool) -> Option<BnG2Aff> {
+    let (x, y, infinity) = bn_g2_read(bytes, at, le)?
+    if infinity { return .Some(bn_g2_aff_inf()) }
+    let xm = BnFp2 { c0: bn_fp_to(x.c0), c1: bn_fp_to(x.c1) }
+    let ym = BnFp2 { c0: bn_fp_to(y.c0), c1: bn_fp_to(y.c1) }
+    let lhs = bn_fp2_sqr(ym)
+    let rhs = bn_fp2_add(bn_fp2_mul(bn_fp2_sqr(xm), xm), BN_G2_B)
+    if lhs != rhs { return .None }
+    let pt = BnG2Aff { x: xm, y: ym, inf: false }
+    if check_subgroup && !bn_g2_in_subgroup(pt) { return .None }
+    .Some(pt)
+}
+
+/// Strict EIP-197 big-endian G2 decode (rejects top-bit flags, coordinates `>= q`, off-curve, and off-subgroup).
+priv fn bn_g2_decode_be_strict(bytes: [u8], at: u64) -> Option<BnG2Aff> {
+    let x1 = u256_from_be(bytes, at)
+    let x0 = u256_from_be(bytes, at + 32)
+    let y1 = u256_from_be(bytes, at + 64)
+    let y0 = u256_from_be(bytes, at + 96)
+    if u256_is_zero(x0) && u256_is_zero(x1) && u256_is_zero(y0) && u256_is_zero(y1) {
+        return .Some(bn_g2_aff_inf())
+    }
+    if u256_ge(x0, BN_Q) || u256_ge(x1, BN_Q) || u256_ge(y0, BN_Q) || u256_ge(y1, BN_Q) {
+        return .None
+    }
+    let xm = BnFp2 { c0: bn_fp_to(x0), c1: bn_fp_to(x1) }
+    let ym = BnFp2 { c0: bn_fp_to(y0), c1: bn_fp_to(y1) }
+    let lhs = bn_fp2_sqr(ym)
+    let rhs = bn_fp2_add(bn_fp2_mul(bn_fp2_sqr(xm), xm), BN_G2_B)
+    if lhs != rhs { return .None }
+    let pt = BnG2Aff { x: xm, y: ym, inf: false }
+    if !bn_g2_in_subgroup(pt) { return .None }
+    .Some(pt)
+}
+
+priv fn bn_g2_encode(p: BnG2Aff, le: bool) -> [u8; 128] {
+    let out: [u8; 128] = [0u8; 128]
+    if p.inf { return out }
+    let x0 = bn_fp_from(p.x.c0)
+    let x1 = bn_fp_from(p.x.c1)
+    let y0 = bn_fp_from(p.y.c0)
+    let y1 = bn_fp_from(p.y.c1)
+    if le {
+        u256_store_le(mut out, 0, x0)
+        u256_store_le(mut out, 32, x1)
+        u256_store_le(mut out, 64, y0)
+        u256_store_le(mut out, 96, y1)
+    } else {
+        u256_store_be(mut out, 0, x1)
+        u256_store_be(mut out, 32, x0)
+        u256_store_be(mut out, 64, y1)
+        u256_store_be(mut out, 96, y0)
+    }
+    out
+}
+
+// ---------- BN254 Optimal Ate Pairing ----------
+
+priv fn bn_line_double(mut r: BnG2Hom) -> (BnFp2, BnFp2, BnFp2) {
+    let a = bn_fp2_mul_fp(bn_fp2_mul(r.x, r.y), BN_Q_TWO_INV)
+    let b = bn_fp2_sqr(r.y)
+    let c = bn_fp2_sqr(r.z)
+    let c3 = bn_fp2_add(bn_fp2_dbl(c), c)
+    let e = bn_fp2_mul(BN_G2_B, c3)
+    let f = bn_fp2_add(bn_fp2_dbl(e), e)
+    let g = bn_fp2_mul_fp(bn_fp2_add(b, f), BN_Q_TWO_INV)
+    let h = bn_fp2_sub(bn_fp2_sqr(bn_fp2_add(r.y, r.z)), bn_fp2_add(b, c))
+    let i = bn_fp2_sub(e, b)
+    let j = bn_fp2_sqr(r.x)
+    let e_sq = bn_fp2_sqr(e)
+
+    r.x = bn_fp2_mul(a, bn_fp2_sub(b, f))
+    r.y = bn_fp2_sub(bn_fp2_sqr(g), bn_fp2_add(bn_fp2_dbl(e_sq), e_sq))
+    r.z = bn_fp2_mul(b, h)
+
+    (bn_fp2_neg(h), bn_fp2_add(bn_fp2_dbl(j), j), i)
+}
+
+priv fn bn_line_add(mut r: BnG2Hom, q: BnG2Aff) -> (BnFp2, BnFp2, BnFp2) {
+    let theta = bn_fp2_sub(r.y, bn_fp2_mul(q.y, r.z))
+    let lambda = bn_fp2_sub(r.x, bn_fp2_mul(q.x, r.z))
+    let c = bn_fp2_sqr(theta)
+    let d = bn_fp2_sqr(lambda)
+    let e = bn_fp2_mul(lambda, d)
+    let f = bn_fp2_mul(r.z, c)
+    let g = bn_fp2_mul(r.x, d)
+    let h = bn_fp2_sub(bn_fp2_add(e, f), bn_fp2_dbl(g))
+
+    r.x = bn_fp2_mul(lambda, h)
+    r.y = bn_fp2_sub(bn_fp2_mul(theta, bn_fp2_sub(g, h)), bn_fp2_mul(e, r.y))
+    r.z = bn_fp2_mul(r.z, e)
+    let j = bn_fp2_sub(bn_fp2_mul(theta, q.x), bn_fp2_mul(lambda, q.y))
+
+    (lambda, bn_fp2_neg(theta), j)
+}
+
+priv fn bn_ell(f: BnFp12, c0: BnFp2, c1: BnFp2, c2: BnFp2, p: BnG1Aff) -> BnFp12 {
+    bn_fp12_mul_by_034(f, bn_fp2_mul_fp(c0, p.y), bn_fp2_mul_fp(c1, p.x), c2)
+}
+
+priv fn bn_final_exponentiation(f: BnFp12) -> Option<BnFp12> {
+    let f1 = bn_fp12_conj(f)
+    let f2 = bn_fp12_inv(f)?
+    let r = bn_fp12_mul(f1, f2)
+    let r_f2 = bn_fp12_frobenius(r, 2)
+    let r = bn_fp12_mul(r_f2, r)
+
+    let y0 = bn_fp12_exp_by_neg_x(r)
+    let y1 = bn_fp12_sqr(y0)
+    let y2 = bn_fp12_sqr(y1)
+    let y3 = bn_fp12_mul(y2, y1)
+    let y4 = bn_fp12_exp_by_neg_x(y3)
+    let y5 = bn_fp12_sqr(y4)
+    let y6 = bn_fp12_exp_by_neg_x(y5)
+    let y3_inv = bn_fp12_conj(y3)
+    let y6_inv = bn_fp12_conj(y6)
+    let y7 = bn_fp12_mul(y6_inv, y4)
+    let y8 = bn_fp12_mul(y7, y3_inv)
+    let y9 = bn_fp12_mul(y8, y1)
+    let y10 = bn_fp12_mul(y8, y4)
+    let y11 = bn_fp12_mul(y10, r)
+    let y12 = bn_fp12_frobenius(y9, 1)
+    let y13 = bn_fp12_mul(y12, y11)
+    let y8_f2 = bn_fp12_frobenius(y8, 2)
+    let y14 = bn_fp12_mul(y8_f2, y13)
+    let r_inv = bn_fp12_conj(r)
+    let y15 = bn_fp12_frobenius(bn_fp12_mul(r_inv, y9), 3)
+    .Some(bn_fp12_mul(y15, y14))
+}
+
+priv fn bn_eval_multi_pairing(ps: [BnG1Aff], qs: [BnG2Aff], neg_qs: [BnG2Aff], mut rs: [BnG2Hom]) -> Option<bool> {
+    if ps.len() == 0 { return .Some(true) }
+    let f = bn_fp12_one()
+    let k: u64 = 64
+    while k > 0 {
+        k -= 1
+        if k != 63 { f = bn_fp12_sqr(f) }
+        for j in 0..ps.len() {
+            let (c0, c1, c2) = bn_line_double(mut rs[j])
+            f = bn_ell(f, c0, c1, c2, ps[j])
+        }
+        let bit = BN_ATE_LOOP_COUNT[k]
+        if bit == 1 {
+            for j in 0..ps.len() {
+                let (c0, c1, c2) = bn_line_add(mut rs[j], qs[j])
+                f = bn_ell(f, c0, c1, c2, ps[j])
+            }
+        } else if bit == -1 {
+            for j in 0..ps.len() {
+                let (c0, c1, c2) = bn_line_add(mut rs[j], neg_qs[j])
+                f = bn_ell(f, c0, c1, c2, ps[j])
+            }
+        }
+    }
+    for j in 0..ps.len() {
+        let q1 = bn_g2_psi(qs[j])
+        let (c0, c1, c2) = bn_line_add(mut rs[j], q1)
+        f = bn_ell(f, c0, c1, c2, ps[j])
+        let q2 = bn_g2_neg(bn_g2_psi(q1))
+        let (d0, d1, d2) = bn_line_add(mut rs[j], q2)
+        f = bn_ell(f, d0, d1, d2, ps[j])
+    }
+    let final_val = bn_final_exponentiation(f)?
+    .Some(bn_fp12_is_one(final_val))
+}
+
+/// Public BN254 `G1_ADD`.
+pub fn alt_bn128_g1_add(input: [u8], le: bool) -> Option<[u8; 64]> {
+    if le {
+        if input.len() != 128 { return .None }
+    } else if input.len() > 128 {
+        return .None
+    }
+    let buf: [u8; 128] = [0u8; 128]
+    for i in 0..input.len() { buf[i] = input[i] }
+    let p = bn_g1_decode(buf, 0, le)?
+    let q = bn_g1_decode(buf, 64, le)?
+    let sum = bn_g1_to_aff(bn_g1_jac_add(bn_g1_from_aff(p), bn_g1_from_aff(q)))
+    .Some(bn_g1_encode(sum, le))
+}
+
+/// Public BN254 `G1_MUL`.
+pub fn alt_bn128_g1_mul(input: [u8], le: bool) -> Option<[u8; 64]> {
+    if le {
+        if input.len() != 96 { return .None }
+    } else if input.len() > 96 {
+        return .None
+    }
+    let buf: [u8; 96] = [0u8; 96]
+    for i in 0..input.len() { buf[i] = input[i] }
+    let p = bn_g1_decode(buf, 0, le)?
+    let s = if le { u256_from_le(buf, 64) } else { u256_from_be(buf, 64) }
+    let prod = bn_g1_mul_scalar(p, s)
+    .Some(bn_g1_encode(prod, le))
+}
+
+/// Public BN254 `G2_ADD` (exact 256-byte input).
+pub fn alt_bn128_g2_add(input: [u8], le: bool) -> Option<[u8; 128]> {
+    if input.len() != 256 { return .None }
+    let p = bn_g2_decode(input, 0, le, false)?
+    let q = bn_g2_decode(input, 128, le, false)?
+    let sum = bn_g2_to_aff(bn_g2_jac_add(bn_g2_from_aff(p), bn_g2_from_aff(q)))
+    .Some(bn_g2_encode(sum, le))
+}
+
+/// Public BN254 `G2_MUL` (exact 160-byte input).
+pub fn alt_bn128_g2_mul(input: [u8], le: bool) -> Option<[u8; 128]> {
+    if input.len() != 160 { return .None }
+    let p = bn_g2_decode(input, 0, le, true)?
+    let s = if le { u256_from_le(input, 128) } else { u256_from_be(input, 128) }
+    let prod = bn_g2_mul_scalar(p, s)
+    .Some(bn_g2_encode(prod, le))
+}
+
+/// Public BN254 multi-pairing check matching Solana `sol_alt_bn128_group_op` (`input.len() % 192 == 0`).
+pub fn alt_bn128_pairing(input: [u8], le: bool) -> Option<[u8; 32]> {
+    if input.len() % 192 != 0 { return .None }
+    let count = input.len() / 192
+    let ps: Vec<BnG1Aff> = Vec.with_capacity<BnG1Aff>(count)
+    let qs: Vec<BnG2Aff> = Vec.with_capacity<BnG2Aff>(count)
+    let neg_qs: Vec<BnG2Aff> = Vec.with_capacity<BnG2Aff>(count)
+    let rs: Vec<BnG2Hom> = Vec.with_capacity<BnG2Hom>(count)
+
+    for i in 0..count {
+        let off = i * 192
+        let g1 = bn_g1_decode(input, off, le)?
+        let g2 = bn_g2_decode(input, off + 64, le, true)?
+        if !g1.inf && !g2.inf {
+            let nq = bn_g2_neg(g2)
+            let hom = BnG2Hom { x: g2.x, y: g2.y, z: BN_FP2_ONE }
+            ps.push(move g1)
+            qs.push(move g2)
+            neg_qs.push(move nq)
+            rs.push(move hom)
+        }
+    }
+
+    let ok = bn_eval_multi_pairing(ps, qs, neg_qs, mut rs.slice_mut(0, rs.len()))?
+    let out: [u8; 32] = [0u8; 32]
+    if ok {
+        if le { out[0] = 1 } else { out[31] = 1 }
+    }
+    .Some(out)
+}
+
+/// Strict EIP-197 BN254 optimal Ate multi-pairing check over concatenated 192-byte BE `(G1(64) || G2(128))` pairs,
+/// matching `state/src/zk.rs::bn254_pairing_check_be`.
+pub fn bn254_pairing_check(input: [u8]) -> bool fails { HashError } {
+    if input.len() % 192 != 0 {
+        fail HashError.InvalidInput { msg: "BN254 pairing input length must be a multiple of 192 bytes" }
+    }
+    let count = input.len() / 192
+    let ps: Vec<BnG1Aff> = Vec.with_capacity<BnG1Aff>(count)
+    let qs: Vec<BnG2Aff> = Vec.with_capacity<BnG2Aff>(count)
+    let neg_qs: Vec<BnG2Aff> = Vec.with_capacity<BnG2Aff>(count)
+    let rs: Vec<BnG2Hom> = Vec.with_capacity<BnG2Hom>(count)
+
+    for i in 0..count {
+        let off = i * 192
+        let .Some(g1) = bn_g1_decode_be_strict(input, off) else {
+            fail HashError.InvalidInput { msg: "invalid BN254 G1 point" }
+        }
+        let .Some(g2) = bn_g2_decode_be_strict(input, off + 64) else {
+            fail HashError.InvalidInput { msg: "invalid BN254 G2 point or subgroup" }
+        }
+        if !g1.inf && !g2.inf {
+            let nq = bn_g2_neg(g2)
+            let hom = BnG2Hom { x: g2.x, y: g2.y, z: BN_FP2_ONE }
+            ps.push(move g1)
+            qs.push(move g2)
+            neg_qs.push(move nq)
+            rs.push(move hom)
+        }
+    }
+
+    let .Some(ok) = bn_eval_multi_pairing(ps, qs, neg_qs, mut rs.slice_mut(0, rs.len())) else {
+        fail HashError.InvalidInput { msg: "BN254 final exponentiation failed" }
+    }
+    ok
+}
+
+// ---------- BN254 Compression & Decompression ----------
+
+priv fn bn_all_zero(b: [u8]) -> bool {
+    for x in b { if x != 0 { return false } }
+    true
+}
+
+pub fn alt_bn128_g1_compress(input: [u8], le: bool) -> Option<[u8; 32]> {
+    if input.len() != 64 { return .None }
+    if bn_all_zero(input) { return .Some([0u8; 32]) }
+    let (x, y, infinity) = bn_g1_read(input, 0, le)?
+    let out: [u8; 32] = [0u8; 32]
+    let top: u64 = if le { 31 } else { 0 }
+    if infinity { out[top] = 0x40; return .Some(out) }
+    if le { u256_store_le(mut out, 0, x) } else { u256_store_be(mut out, 0, x) }
+    if u256_gt(y, BN_Q_HALF) { out[top] = out[top] | 0x80 }
+    .Some(out)
+}
+
+pub fn alt_bn128_g1_decompress(input: [u8], le: bool) -> Option<[u8; 64]> {
+    if input.len() != 32 { return .None }
+    if bn_all_zero(input) { return .Some([0u8; 64]) }
+    let buf: [u8; 32] = [0u8; 32]
+    for i in 0..32 { buf[i] = input[i] }
+    let flag_idx: u64 = if le { 31 } else { 0 }
+    let flags = buf[flag_idx] & 0xc0
+    if flags == 0xc0 { return .None }
+    buf[flag_idx] = buf[flag_idx] & 0x3f
+    let x = if le { u256_from_le(buf, 0) } else { u256_from_be(buf, 0) }
+    if u256_ge(x, BN_Q) { return .None }
+    if flags == 0x40 { return .Some([0u8; 64]) }
+    let xm = bn_fp_to(x)
+    let rhs = bn_fp_add(bn_fp_mul(bn_fp_sqr(xm), xm), BN_G1_B)
+    let ym_raw = bn_fp_sqrt(rhs)?
+    let y_std = bn_fp_from(ym_raw)
+    let want_neg = flags == 0x80
+    let ym = if u256_gt(y_std, BN_Q_HALF) != want_neg { bn_fp_neg(ym_raw) } else { ym_raw }
+    .Some(bn_g1_encode(BnG1Aff { x: xm, y: ym, inf: false }, le))
+}
+
+pub fn alt_bn128_g2_compress(input: [u8], le: bool) -> Option<[u8; 64]> {
+    if input.len() != 128 { return .None }
+    if bn_all_zero(input) { return .Some([0u8; 64]) }
+    let (x, y, infinity) = bn_g2_read(input, 0, le)?
+    let out: [u8; 64] = [0u8; 64]
+    let top: u64 = if le { 63 } else { 0 }
+    if infinity { out[top] = 0x40; return .Some(out) }
+    let y_neg = if !u256_is_zero(y.c1) { u256_gt(y.c1, BN_Q_HALF) } else { u256_gt(y.c0, BN_Q_HALF) }
+    if le {
+        u256_store_le(mut out, 0, x.c0)
+        u256_store_le(mut out, 32, x.c1)
+    } else {
+        u256_store_be(mut out, 0, x.c1)
+        u256_store_be(mut out, 32, x.c0)
+    }
+    if y_neg { out[top] = out[top] | 0x80 }
+    .Some(out)
+}
+
+pub fn alt_bn128_g2_decompress(input: [u8], le: bool) -> Option<[u8; 128]> {
+    if input.len() != 64 { return .None }
+    if bn_all_zero(input) { return .Some([0u8; 128]) }
+    let buf: [u8; 64] = [0u8; 64]
+    for i in 0..64 { buf[i] = input[i] }
+    let flag_idx: u64 = if le { 63 } else { 0 }
+    let flags = buf[flag_idx] & 0xc0
+    if flags == 0xc0 { return .None }
+    buf[flag_idx] = buf[flag_idx] & 0x3f
+    let x0 = if le { u256_from_le(buf, 0) } else { u256_from_be(buf, 32) }
+    let x1 = if le { u256_from_le(buf, 32) } else { u256_from_be(buf, 0) }
+    if u256_ge(x0, BN_Q) || u256_ge(x1, BN_Q) { return .None }
+    if flags == 0x40 { return .Some([0u8; 128]) }
+    let xm = BnFp2 { c0: bn_fp_to(x0), c1: bn_fp_to(x1) }
+    let rhs = bn_fp2_add(bn_fp2_mul(bn_fp2_sqr(xm), xm), BN_G2_B)
+    let ym_raw = bn_fp2_sqrt(rhs)?
+    let want_neg = flags == 0x80
+    let ym = if bn_fp2_is_neg(ym_raw) != want_neg { bn_fp2_neg(ym_raw) } else { ym_raw }
+    .Some(bn_g2_encode(BnG2Aff { x: xm, y: ym, inf: false }, le))
+}
+
+// ============================================================================
+// Section 3: BN254 Poseidon Hash (Circomlib / Agave `sol_poseidon` / Light)
+// ============================================================================
+
+@inline(always)
+priv fn bn_fr_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mod_add(a, b, BN_R) }
+@inline(always)
+priv fn bn_fr_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mont_mul(a, b, BN_R, BN_R_INV) }
+@inline(always)
+priv fn bn_fr_sqr(a: [u64; 4]) -> [u64; 4] { mont_mul(a, a, BN_R, BN_R_INV) }
+@inline(always)
+priv fn bn_fr_to(a: [u64; 4]) -> [u64; 4] { mont_mul(a, BN_R_R2, BN_R, BN_R_INV) }
+@inline(always)
+priv fn bn_fr_from(a: [u64; 4]) -> [u64; 4] { mont_mul(a, U256_ONE, BN_R, BN_R_INV) }
+
+priv fn bn_fr_inv(a: [u64; 4]) -> [u64; 4] {
+    if u256_is_zero(a) { return U256_ZERO }
+    mont_pow(a, BN_R_M2, BN_R, BN_R_INV, BN_R_R1)
+}
+
+@inline(always)
+priv fn bn_fr_sbox5(x: [u64; 4]) -> [u64; 4] {
+    let x2 = bn_fr_sqr(x)
+    let x4 = bn_fr_sqr(x2)
+    bn_fr_mul(x4, x)
+}
+
+priv const POSEIDON_FULL_ROUNDS: u64 = 8
+priv const POSEIDON_PARTIAL_ROUNDS: [u64; 12] = [56, 57, 56, 60, 60, 63, 64, 63, 60, 66, 60, 65]
+priv const POSEIDON_AT: [u64; 12] = [0, 132, 336, 608, 973, 1417, 1963, 2603, 3323, 4103, 5038, 5998]
+
+@budget(max_steps: 200_000_000)
+priv const POSEIDON: [[u64; 4]; 7116] = poseidon_constants()
+
+@derive(Copy)
+priv struct Grain {
+    low: u64
+    high: u64
+    out: u64
+    count: u64
+}
+
+priv fn grain_new(width: u64, full: u64, partial: u64) -> Grain {
+    let low: u64 = 0
+    let high: u64 = 0
+    let at: u64 = 0
+    for (value, bits) in [(1u64, 2u64), (0, 4), (254, 12), (width, 12), (full, 10), (partial, 10), (0x3fff_ffff, 30)] {
+        for i in 0..bits {
+            let bit = (value >> (bits - 1 - i)) & 1
+            if at < 64 { low = low | (bit << at) } else { high = high | (bit << (at - 64)) }
+            at += 1
+        }
+    }
+    for _ in 0..10 {
+        let next = grain_next(low, high)
+        low = (low >> 16) | (high << 48)
+        high = next
+    }
+    Grain { low, high, out: 0, count: 0 }
+}
+
+priv fn grain_next(low: u64, high: u64) -> u64 {
+    ((low >> 62) ^ (high << 2) ^ (low >> 51) ^ (high << 13) ^ (low >> 38) ^ (low >> 23) ^ (low >> 13) ^ low) & 0xffff
+}
+
+priv const GRAIN_OUT: [u8; 256] = grain_out()
+
+priv fn grain_out() -> [u8; 256] {
+    let all = [0u8; 256]
+    for byte in 0u64..256 {
+        let out: u64 = 0
+        let count: u64 = 0
+        for pair in 0u64..4 {
+            let two = byte >> (2 * pair)
+            if (two & 1) == 1 {
+                out = (out << 1) | ((two >> 1) & 1)
+                count += 1
+            }
+        }
+        all[byte] = ((count << 4) | out).to_u8()
+    }
+    all
+}
+
+priv fn Grain.draw(mut g: Grain) -> [u64; 4] {
+    let (low, high, out, count) = (g.low, g.high, g.out, g.count)
+    let number = U256_ZERO
+    for half in 0u64..8 {
+        let bits: u64 = if half == 0 { 30 } else { 32 }
+        while count < bits {
+            let next = grain_next(low, high)
+            low = (low >> 16) | (high << 48)
+            high = next
+            let older = GRAIN_OUT[next & 0xff].to_u64()
+            let newer = GRAIN_OUT[next >> 8].to_u64()
+            out = (((out << (older >> 4)) | (older & 15)) << (newer >> 4)) | (newer & 15)
+            count += (older >> 4) + (newer >> 4)
+        }
+        count -= bits
+        let word = 3 - half / 2
+        number[word] = (number[word] << 32) | ((out >> count) & ((1 << bits) - 1))
+    }
+    g = Grain { low, high, out, count }
+    number
+}
+
+priv fn poseidon_constants() -> [[u64; 4]; 7116] {
+    let all: [[u64; 4]; 7116] = [U256_ZERO; 7116]
+    let at: u64 = 0
+    let places: [u64; 818] = [0; 818]
+    let count: u64 = 0
+    for n in 1u64..=12 {
+        let width = n + 1
+        let partial = POSEIDON_PARTIAL_ROUNDS[n - 1]
+        let g = grain_new(width, POSEIDON_FULL_ROUNDS, partial)
+        for _ in 0..(POSEIDON_FULL_ROUNDS + partial) * width {
+            let number = g.draw()
+            while u256_ge(number, BN_R) { number = g.draw() }
+            all[at] = bn_fr_to(number)
+            at += 1
+        }
+        let drawn: [[u64; 4]; 26] = [U256_ZERO; 26]
+        for i in 0..2 * width { drawn[i] = bn_fr_to(g.draw()) }
+        for i in 0..width * width {
+            all[at] = bn_fr_add(drawn[i / width], drawn[width + i % width])
+            places[count] = at
+            count += 1
+            at += 1
+        }
+    }
+
+    let before: [[u64; 4]; 818] = [U256_ZERO; 818]
+    let product = BN_R_R1
+    for i in 0..count {
+        before[i] = product
+        product = bn_fr_mul(product, all[places[i]])
+    }
+    let inverse = bn_fr_inv(product)
+    while count > 0 {
+        count -= 1
+        let sum = all[places[count]]
+        all[places[count]] = bn_fr_mul(inverse, before[count])
+        inverse = bn_fr_mul(inverse, sum)
+    }
+    all
+}
+
+/// Poseidon hash over 1..=12 BN254 Fr elements (32 bytes each) with configurable endianness.
+pub fn poseidon_hash_slice(inputs: [[u8; 32]], little_endian: bool) -> [u8; 32] fails { HashError } {
+    let n = inputs.len()
+    if n == 0 || n > 12 {
+        fail HashError.InvalidInput { msg: "Poseidon requires between 1 and 12 inputs" }
+    }
+    let state: [[u64; 4]; 13] = [U256_ZERO; 13]
+    for i in 0..n {
+        let v = if little_endian { u256_from_le(inputs[i], 0) } else { u256_from_be(inputs[i], 0) }
+        if u256_ge(v, BN_R) {
+            fail HashError.InvalidInput { msg: "Poseidon input >= BN254 scalar field order r" }
+        }
+        state[i + 1] = bn_fr_to(v)
+    }
+
+    let width = n + 1
+    let half = POSEIDON_FULL_ROUNDS / 2
+    let partial = POSEIDON_PARTIAL_ROUNDS[n - 1]
+    let at = POSEIDON_AT[n - 1]
+    let matrix = at + (2 * half + partial) * width
+    for round in 0..2 * half + partial {
+        let full = round < half || round >= half + partial
+        for i in 0..width {
+            state[i] = bn_fr_add(state[i], POSEIDON[at + i])
+            if i == 0 || full { state[i] = bn_fr_sbox5(state[i]) }
+        }
+        at += width
+        let next: [[u64; 4]; 13] = [U256_ZERO; 13]
+        for i in 0..width {
+            let sum = U256_ZERO
+            for j in 0..width { sum = bn_fr_add(sum, bn_fr_mul(POSEIDON[matrix + i * width + j], state[j])) }
+            next[i] = sum
+        }
+        state = next
+    }
+
+    let digest = bn_fr_from(state[0])
+    let out: [u8; 32] = [0u8; 32]
+    if little_endian { u256_store_le(mut out, 0, digest) } else { u256_store_be(mut out, 0, digest) }
+    out
+}
+
+/// Poseidon hash (Circomlib / Agave BN254 Fr x^5, big-endian) over 1..=12 32-byte inputs.
+pub fn poseidon_hash(inputs: Vec<[u8; 32]>) -> [u8; 32] fails { HashError } {
+    poseidon_hash_slice(inputs, false)?
+}

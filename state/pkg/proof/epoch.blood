@@ -1,0 +1,818 @@
+/// Epoch validator proof payloads (`/v1/proof/epoch` & `blood_getEpochValidators`),
+/// Alpenglow Votor BLS validator set root (`BLOOD_VOTOR_VAL_V1`), and `x-blood-proof`
+/// HTTP header & JSON-RPC proof attachment helpers.
+namespace proof
+
+// ============================================================================
+// Epoch Validator Set & Alpenglow Votor BLS Merkle Root (`state/src/manifest.rs`)
+// ============================================================================
+
+/// One active validator carrying a 48-byte compressed BLS12-381 public key,
+/// ordered in SIMD-0357 stake-rank order (`stake DESC, bls_pubkey ASC`).
+@derive(Copy, Eq)
+pub struct EpochBlsValidator {
+    pub vote_pubkey: codec.Key
+    pub node_pubkey: codec.Key
+    pub stake: u64
+    pub bls_pubkey: [u8; 48]
+}
+
+/// Complete Alpenglow Votor BLS validator set and deterministic SHA-256 Merkle root for one epoch.
+@derive(Eq)
+pub struct EpochBlsSet {
+    pub epoch: u64
+    pub total_stake: u64
+    pub bls_stake: u64
+    pub total_validators: u64
+    pub validators: Vec<EpochBlsValidator>
+    pub epoch_validator_set_root: [u8; 32]
+}
+
+pub fn EpochBlsSet.duplicate(s: EpochBlsSet) -> EpochBlsSet {
+    let vals: Vec<EpochBlsValidator> = Vec.with_capacity(s.validators.len())
+    for i in 0u64..s.validators.len() {
+        vals.push(s.validators[i])
+    }
+    EpochBlsSet {
+        epoch: s.epoch,
+        total_stake: s.total_stake,
+        bls_stake: s.bls_stake,
+        total_validators: s.total_validators,
+        validators: move vals,
+        epoch_validator_set_root: s.epoch_validator_set_root,
+    }
+}
+
+/// One epoch validator stake entry (with optional 48-byte BLS pubkey).
+@derive(Copy, Eq)
+pub struct EpochValidatorEntry {
+    pub vote_pubkey: codec.Key
+    pub node_pubkey: codec.Key
+    pub stake: u64
+    pub bls_pubkey: Option<[u8; 48]>
+}
+
+/// Frozen epoch validators sorted in leader-schedule order (`stake DESC, vote_pubkey DESC`)
+/// alongside an optional validated `EpochBlsSet`.
+@derive(Eq)
+pub struct EpochValidators {
+    pub stakes: Vec<(codec.Key, codec.Key, u64)>
+    pub bls: Option<EpochBlsSet>
+}
+
+priv fn cmp_bytes32(a: [u8; 32], b: [u8; 32]) -> Ordering {
+    for i in 0u64..32 {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    .Equal
+}
+
+priv fn cmp_bytes48(a: [u8; 48], b: [u8; 48]) -> Ordering {
+    for i in 0u64..48 {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    .Equal
+}
+
+/// Computes the deterministic 32-byte SHA-256 Merkle root (`epoch_validator_set_root`) over
+/// SIMD-0357 stake-ranked `validators` for `epoch` (matching `state/src/manifest.rs` byte-for-byte).
+pub fn compute_epoch_validator_set_root(epoch: u64, validators: [EpochBlsValidator]) -> [u8; 32] {
+    let epoch_le: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut epoch_le, 0, epoch)
+    if validators.is_empty() {
+        let h = std.crypto.Sha256.new()
+        h.update(b"BLOOD_VOTOR_EMPTY_V1")
+        h.update(epoch_le)
+        return h.finish()
+    }
+    let level: Vec<[u8; 32]> = Vec.with_capacity(validators.len())
+    for rank in 0u64..validators.len() {
+        let v = validators[rank]
+        let h = std.crypto.Sha256.new()
+        h.update(b"\x00BLOOD_VOTOR_VAL_V1")
+        h.update(epoch_le)
+        let rank_le: [u8; 4] = [0u8; 4]
+        std.bytes.store_u32_le_slice(mut rank_le, 0, rank.to_u32())
+        h.update(rank_le)
+        h.update(v.vote_pubkey.bytes)
+        h.update(v.node_pubkey.bytes)
+        let stake_le: [u8; 8] = [0u8; 8]
+        std.bytes.store_u64_le_slice(mut stake_le, 0, v.stake)
+        h.update(stake_le)
+        h.update(v.bls_pubkey)
+        level.push(h.finish())
+    }
+    while level.len() > 1 {
+        let above: Vec<[u8; 32]> = Vec.with_capacity((level.len() + 1) / 2)
+        let i: u64 = 0
+        while i < level.len() {
+            let left = level[i]
+            let right = if i + 1 < level.len() { level[i + 1] } else { left }
+            let h = std.crypto.Sha256.new()
+            h.update(b"\x01BLOOD_VOTOR_NODE_V1")
+            h.update(left)
+            h.update(right)
+            above.push(h.finish())
+            i += 2
+        }
+        level = move above
+    }
+    level[0]
+}
+
+/// Builds a canonical SIMD-0357 ranked `EpochBlsSet` (deduping vote pubkeys, excluding duplicate
+/// BLS pubkeys or node identities, sorting `(stake DESC, bls_pubkey ASC)`).
+pub fn collect_epoch_bls_validators(epoch: u64, entries: [EpochValidatorEntry]) -> EpochBlsSet {
+    let total_stake: u64 = 0
+    let total_validators: u64 = 0
+    let zero_key = codec.Key.zero()
+    let raw_bls: Vec<EpochBlsValidator> = []
+
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.stake == 0 || e.vote_pubkey == zero_key || e.node_pubkey == zero_key {
+            continue
+        }
+        total_stake = total_stake.saturating_add(e.stake)
+        total_validators += 1
+        if e.bls_pubkey is .Some(bls_pk) {
+            let non_zero = false
+            for b_i in 0u64..48 {
+                if bls_pk[b_i] != 0u8 {
+                    non_zero = true
+                    break
+                }
+            }
+            if non_zero {
+                raw_bls.push(EpochBlsValidator {
+                    vote_pubkey: e.vote_pubkey,
+                    node_pubkey: e.node_pubkey,
+                    stake: e.stake,
+                    bls_pubkey: bls_pk,
+                })
+            }
+        }
+    }
+
+    // Deduplicate by vote_pubkey keeping highest stake.
+    raw_bls.sort_by({ a, b =>
+        let c = cmp_bytes32(a.vote_pubkey.bytes, b.vote_pubkey.bytes)
+        if c != .Equal {
+            c
+        } else if b.stake > a.stake {
+            .Greater
+        } else if b.stake < a.stake {
+            .Less
+        } else {
+            .Equal
+        }
+    })
+    let deduped: Vec<EpochBlsValidator> = Vec.with_capacity(raw_bls.len())
+    for i in 0u64..raw_bls.len() {
+        if deduped.is_empty() || deduped[deduped.len() - 1].vote_pubkey != raw_bls[i].vote_pubkey {
+            deduped.push(raw_bls[i])
+        }
+    }
+
+    // Exclude validators whose BLS pubkey or node pubkey appears more than once (Agave parity).
+    let kept: Vec<EpochBlsValidator> = Vec.with_capacity(deduped.len())
+    for i in 0u64..deduped.len() {
+        let v = deduped[i]
+        let bls_dup = false
+        let node_dup = false
+        for j in 0u64..deduped.len() {
+            if i == j { continue }
+            if deduped[j].bls_pubkey == v.bls_pubkey { bls_dup = true }
+            if deduped[j].node_pubkey == v.node_pubkey { node_dup = true }
+        }
+        if !bls_dup && !node_dup {
+            kept.push(v)
+        }
+    }
+
+    // SIMD-0357 rank ordering: stake DESC, bls_pubkey ASC.
+    kept.sort_by({ a, b =>
+        if b.stake > a.stake {
+            .Greater
+        } else if b.stake < a.stake {
+            .Less
+        } else {
+            cmp_bytes48(a.bls_pubkey, b.bls_pubkey)
+        }
+    })
+
+    let bls_stake: u64 = 0
+    for i in 0u64..kept.len() {
+        bls_stake = bls_stake.saturating_add(kept[i].stake)
+    }
+    let root = compute_epoch_validator_set_root(epoch, kept.view_of())
+    EpochBlsSet {
+        epoch,
+        total_stake,
+        bls_stake,
+        total_validators,
+        validators: move kept,
+        epoch_validator_set_root: root,
+    }
+}
+
+/// Converts a `leaders.EpochBlsSet` into a `proof.EpochBlsSet`.
+pub fn epoch_bls_set_from_leaders(ls: leaders.EpochBlsSet) -> EpochBlsSet {
+    let vals: Vec<EpochBlsValidator> = Vec.with_capacity(ls.validators.len())
+    for i in 0u64..ls.validators.len() {
+        let v = ls.validators[i]
+        vals.push(EpochBlsValidator {
+            vote_pubkey: v.vote_pubkey,
+            node_pubkey: v.node_pubkey,
+            stake: v.stake,
+            bls_pubkey: v.bls_pubkey,
+        })
+    }
+    EpochBlsSet {
+        epoch: ls.epoch,
+        total_stake: ls.total_stake,
+        bls_stake: ls.bls_stake,
+        total_validators: ls.total_validators,
+        validators: move vals,
+        epoch_validator_set_root: ls.epoch_validator_set_root,
+    }
+}
+
+@derive(Copy, Eq, Ord)
+priv struct ProofFrozenStakeTriple {
+    vote_pubkey: codec.Key
+    node_pubkey: codec.Key
+    stake: u64
+}
+
+priv fn build_frozen_stake_index(
+    stakes: [(codec.Key, codec.Key, u64)],
+) -> std.BTreeSet<ProofFrozenStakeTriple> {
+    let idx: std.BTreeSet<ProofFrozenStakeTriple> = std.BTreeSet.new()
+    for i in 0u64..stakes.len() {
+        let row = stakes[i]
+        let _ = idx.insert(ProofFrozenStakeTriple {
+            vote_pubkey: row.0,
+            node_pubkey: row.1,
+            stake: row.2,
+        })
+    }
+    idx
+}
+
+priv fn bls_set_matches_frozen_stakes(
+    set: EpochBlsSet,
+    epoch: u64,
+    stake_index: std.BTreeSet<ProofFrozenStakeTriple>,
+) -> bool {
+    if set.epoch != epoch || set.validators.is_empty() {
+        return false
+    }
+    for i in 0u64..set.validators.len() {
+        let v = set.validators[i]
+        let probe = ProofFrozenStakeTriple {
+            vote_pubkey: v.vote_pubkey,
+            node_pubkey: v.node_pubkey,
+            stake: v.stake,
+        }
+        if !stake_index.contains(probe) {
+            return false
+        }
+    }
+    true
+}
+
+/// Builds an `EpochValidators` record from frozen stake rows prioritizing the chain-frozen
+/// manifest BLS set (`frozen_bls`) strictly above any live-scanned `active_bls` or `cached_bls`
+/// (`78556a7`: `state/src/proof.rs::EpochValidators::read`).
+pub fn EpochValidators.from_frozen_resolved(
+    epoch: u64,
+    raw_stakes: [(codec.Key, codec.Key, u64)],
+    frozen_bls: Option<EpochBlsSet>,
+    active_bls: Option<EpochBlsSet>,
+    cached_bls: Option<EpochBlsSet>,
+) -> Option<EpochValidators> {
+    let stakes: Vec<(codec.Key, codec.Key, u64)> = []
+    for i in 0u64..raw_stakes.len() {
+        if raw_stakes[i].2 > 0 {
+            stakes.push(raw_stakes[i])
+        }
+    }
+    if stakes.is_empty() {
+        return .None
+    }
+    stakes.sort_by({ a, b =>
+        if b.2 > a.2 {
+            .Greater
+        } else if b.2 < a.2 {
+            .Less
+        } else {
+            cmp_bytes32(b.0.bytes, a.0.bytes)
+        }
+    })
+
+    let validated_bls: Option<EpochBlsSet> = .None
+    if frozen_bls.is_some() || active_bls.is_some() || cached_bls.is_some() {
+        let stake_index = build_frozen_stake_index(stakes.view_of())
+        if frozen_bls is .Some(set) {
+            if bls_set_matches_frozen_stakes(set, epoch, stake_index) {
+                validated_bls = .Some(set.duplicate())
+            }
+        }
+        if validated_bls is .None {
+            if active_bls is .Some(set) {
+                if bls_set_matches_frozen_stakes(set, epoch, stake_index) {
+                    validated_bls = .Some(set.duplicate())
+                }
+            }
+        }
+        if validated_bls is .None {
+            if cached_bls is .Some(set) {
+                if bls_set_matches_frozen_stakes(set, epoch, stake_index) {
+                    validated_bls = .Some(set.duplicate())
+                }
+            }
+        }
+    }
+
+    .Some(EpochValidators {
+        stakes: move stakes,
+        bls: move validated_bls,
+    })
+}
+
+/// Reads `EpochValidators` for `epoch` directly from a `leaders.EpochBlsStore`, matching
+/// `state/src/proof.rs::EpochValidators::read(&db, epoch, active)`: the chain-frozen
+/// BLS set always wins over `active`, which wins over an unmarked cached set.
+pub fn EpochValidators.read_from_bls_store(
+    store: leaders.EpochBlsStore,
+    epoch: u64,
+    active: Option<EpochBlsSet>,
+) -> Option<EpochValidators> {
+    let .Some(raw_stakes) = store.get_epoch_vote_stakes(epoch) else {
+        return .None
+    }
+    let frozen_opt: Option<EpochBlsSet> = match store.get_frozen_epoch_bls_set(epoch) {
+        .Some(f) => .Some(epoch_bls_set_from_leaders(f)),
+        .None => .None,
+    }
+    let cached_opt: Option<EpochBlsSet> = match store.get_epoch_bls_set(epoch) {
+        .Some(c) => .Some(epoch_bls_set_from_leaders(c)),
+        .None => .None,
+    }
+    EpochValidators.from_frozen_resolved(epoch, raw_stakes.view_of(), frozen_opt, active, cached_opt)
+}
+
+/// Builds an `EpochValidators` record from frozen stake rows and an optional `EpochBlsSet`
+/// (verifying that every BLS entry matches the frozen stake set, matching `state/src/proof.rs`).
+pub fn EpochValidators.from_frozen(
+    epoch: u64,
+    raw_stakes: [(codec.Key, codec.Key, u64)],
+    candidate_bls: Option<EpochBlsSet>,
+) -> Option<EpochValidators> {
+    EpochValidators.from_frozen_resolved(epoch, raw_stakes, candidate_bls, .None, .None)
+}
+
+pub fn EpochValidators.total_stake(ev: EpochValidators) -> u64 {
+    let sum: u64 = 0
+    for i in 0u64..ev.stakes.len() {
+        sum = sum.saturating_add(ev.stakes[i].2)
+    }
+    sum
+}
+
+/// Exact 128-bit intermediate `floor(a * b / d)` without overflowing `u64`.
+priv fn mul_div_u64(a: u64, b: u64, d: u64) -> u64 {
+    if d == 0 || a == 0 || b == 0 {
+        return 0
+    }
+    let a_lo = a & 0xffff_ffffu64
+    let a_hi = a >> 32
+    let b_lo = b & 0xffff_ffffu64
+    let b_hi = b >> 32
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+    let mid = (p0 >> 32) + (p1 & 0xffff_ffffu64) + (p2 & 0xffff_ffffu64)
+    let lo = (p0 & 0xffff_ffffu64) | (mid << 32)
+    let hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+    if hi >= d {
+        return std.u64.MAX
+    }
+    let rem = hi
+    let quot: u64 = 0
+    for shift in 0u64..64 {
+        let bit = (lo >> (63 - shift)) & 1
+        let carry = rem >> 63
+        rem = (rem << 1) | bit
+        quot = quot << 1
+        if carry != 0 || rem >= d {
+            rem = rem.wrapping_sub(d)
+            quot = quot | 1
+        }
+    }
+    quot
+}
+
+pub fn EpochValidators.bls_stake_bps(ev: EpochValidators) -> Option<u64> {
+    let .Some(set) = ev.bls else { return .None }
+    let tot = ev.total_stake()
+    if tot == 0 {
+        return .Some(0)
+    }
+    .Some(mul_div_u64(set.bls_stake, 10_000, tot))
+}
+
+pub fn EpochValidators.bls_root(ev: EpochValidators) -> Option<[u8; 32]> {
+    let .Some(set) = ev.bls else { return .None }
+    if set.validators.is_empty() {
+        return .None
+    }
+    .Some(set.epoch_validator_set_root)
+}
+
+/// Annotates `unverified` with `epoch` and `epochValidatorSetRoot` ONLY if `epoch_bls` matches
+/// the epoch of `slot` (`state/src/proof.rs::note_epoch`).
+priv fn note_epoch_on_unverified(
+    mut unverified: Vec<(str, codec.JsonValue)>,
+    epoch_bls: Option<EpochBlsSet>,
+    slot: u64,
+) {
+    let epoch = slot / DEFAULT_SLOTS_PER_EPOCH
+    let .Some(set) = epoch_bls else { return }
+    if set.epoch != epoch {
+        return
+    }
+    unverified.push(("epoch", .Uint(epoch)))
+    unverified.push((
+        "epochValidatorSetRoot",
+        .Str(codec.key_to_base58(codec.Key { bytes: set.epoch_validator_set_root })),
+    ))
+}
+
+/// Builds the `/v1/proof/epoch` & `blood_getEpochValidators` JSON payload directly from
+/// `(epoch, total_stake, validators)` (standalone convenience form).
+pub fn build_epoch_validators_json(
+    epoch: u64,
+    total_stake: u64,
+    validators: [EpochValidatorEntry],
+) -> codec.JsonValue {
+    let bls_set = collect_epoch_bls_validators(epoch, validators)
+    let raw_stakes: Vec<(codec.Key, codec.Key, u64)> = Vec.with_capacity(validators.len())
+    for i in 0u64..validators.len() {
+        let v = validators[i]
+        if v.stake > 0 {
+            raw_stakes.push((v.vote_pubkey, v.node_pubkey, v.stake))
+        }
+    }
+    let known = EpochValidators.from_frozen(epoch, raw_stakes.view_of(), .Some(move bls_set))
+    build_epoch_validators_json_inner(.None, .Some(epoch), .Some(total_stake), known, 0, .None, .None)
+}
+
+/// Builds the full `/v1/proof/epoch` & `blood_getEpochValidators` JSON payload including
+/// `ProofSigner` attestation pubkey, `ShredProofStore` count/latest slot, and optional `limit`,
+/// matching `state/src/proof.rs::build_epoch_validators_json` byte-for-byte.
+pub fn build_epoch_validators_proof_json(
+    signer: ProofSigner,
+    epoch: Option<u64>,
+    known: Option<EpochValidators>,
+    proofs_stored_count: u64,
+    latest_proof_slot: Option<u64>,
+    limit: Option<u64>,
+) -> codec.JsonValue {
+    build_epoch_validators_json_inner(
+        .Some(signer),
+        epoch,
+        .None,
+        known,
+        proofs_stored_count,
+        latest_proof_slot,
+        limit,
+    )
+}
+
+priv fn build_epoch_validators_json_inner(
+    signer_opt: Option<ProofSigner>,
+    epoch: Option<u64>,
+    total_stake_override: Option<u64>,
+    known: Option<EpochValidators>,
+    proofs_stored_count: u64,
+    latest_proof_slot: Option<u64>,
+    limit: Option<u64>,
+) -> codec.JsonValue {
+    let val_rows: Vec<codec.JsonValue> = []
+    let root_opt: Option<[u8; 32]> = .None
+    let total_stake_opt: Option<u64> = total_stake_override
+    let bls_stake_opt: Option<u64> = .None
+    let bls_bps_opt: Option<u64> = .None
+    let total_val_opt: Option<u64> = .None
+    let bls_count_opt: Option<u64> = .None
+
+    if known is .Some(ev) {
+        let computed_total = ev.total_stake()
+        if total_stake_opt is .None {
+            total_stake_opt = .Some(computed_total)
+        }
+        total_val_opt = .Some(ev.stakes.len())
+        root_opt = ev.bls_root()
+        if ev.bls is .Some(set) {
+            bls_stake_opt = .Some(set.bls_stake)
+            bls_count_opt = .Some(set.validators.len())
+            let denom = total_stake_opt ?? computed_total
+            if denom > 0 {
+                bls_bps_opt = .Some(mul_div_u64(set.bls_stake, 10_000, denom))
+            } else {
+                bls_bps_opt = .Some(0)
+            }
+        }
+        let max_rows = match limit {
+            .Some(l) => std.num.min(l, ev.stakes.len()),
+            .None => ev.stakes.len(),
+        }
+        for rank in 0u64..max_rows {
+            let (vote, node, stake) = ev.stakes[rank]
+            let row_fields: Vec<(str, codec.JsonValue)> = []
+            if ev.bls is .Some(set) {
+                for b_rank in 0u64..set.validators.len() {
+                    if set.validators[b_rank].vote_pubkey == vote {
+                        let bk = set.validators[b_rank].bls_pubkey
+                        row_fields.push(("blsPubkeyBase58", .Str(codec.base58_encode(bk))))
+                        row_fields.push(("blsPubkeyHex", .Str(encode_hex(bk))))
+                        row_fields.push(("blsRank", .Uint(b_rank)))
+                        break
+                    }
+                }
+            }
+            row_fields.push(("nodePubkey", .Str(codec.key_to_base58(node))))
+            row_fields.push(("rank", .Uint(rank)))
+            row_fields.push(("stake", .Uint(stake)))
+            row_fields.push(("votePubkey", .Str(codec.key_to_base58(vote))))
+            val_rows.push(.Object(move row_fields))
+        }
+    }
+
+    let epoch_json: codec.JsonValue = match epoch { .Some(e) => .Uint(e), .None => .Null }
+    let root_b58: codec.JsonValue = match root_opt {
+        .Some(r) => .Str(codec.key_to_base58(codec.Key { bytes: r })),
+        .None => .Null,
+    }
+    let root_hex: codec.JsonValue = match root_opt {
+        .Some(r) => .Str(encode_hex(r)),
+        .None => .Null,
+    }
+    let total_stake_json: codec.JsonValue = match total_stake_opt { .Some(v) => .Uint(v), .None => .Null }
+    let bls_stake_json: codec.JsonValue = match bls_stake_opt { .Some(v) => .Uint(v), .None => .Null }
+    let bls_bps_json: codec.JsonValue = match bls_bps_opt { .Some(v) => .Uint(v), .None => .Null }
+    let total_val_json: codec.JsonValue = match total_val_opt { .Some(v) => .Uint(v), .None => .Null }
+    let bls_count_json: codec.JsonValue = match bls_count_opt { .Some(v) => .Uint(v), .None => .Null }
+    let att_pk_json: codec.JsonValue = match signer_opt {
+        .Some(s) => .Str(s.pubkey_base58()),
+        .None => .Null,
+    }
+    let latest_slot_json: codec.JsonValue = match latest_proof_slot { .Some(s) => .Uint(s), .None => .Null }
+
+    .Object([
+        ("attestationAlgorithm", .Str("Ed25519")),
+        ("attestationPubkey", move att_pk_json),
+        ("blsStakeCoverageBps", move bls_bps_json),
+        ("blsStakeLamports", move bls_stake_json),
+        ("blsValidatorCount", move bls_count_json),
+        ("epoch", move epoch_json),
+        ("epochValidatorSetRoot", move root_b58),
+        ("epochValidatorSetRootHex", move root_hex),
+        ("latestProofSlot", move latest_slot_json),
+        ("maxStoredProofSlots", .Uint(MAX_STORED_PROOF_SLOTS)),
+        ("ok", .Bool(true)),
+        ("ordering", .Str("SIMD-0357 (stake DESC, bls_pubkey ASC)")),
+        ("proofsStoredCount", .Uint(proofs_stored_count)),
+        ("totalStakeLamports", move total_stake_json),
+        ("totalValidators", move total_val_json),
+        ("validators", .Array(move val_rows)),
+    ])
+}
+
+// ============================================================================
+// `x-blood-proof` Header Parsing & JSON-RPC Response Proof Attachment
+// ============================================================================
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn trim_ascii_str(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && is_ascii_ws(s.byte(start)) { start += 1 }
+    while end > start && is_ascii_ws(s.byte(end - 1)) { end -= 1 }
+    s[start..end].clone()
+}
+
+/// Returns `true` iff HTTP headers contain `x-blood-proof: 1` or `x-blood-proof: true` (case-insensitive).
+pub fn headers_want_blood_proof(headers: [(str, str)]) -> bool {
+    for i in 0u64..headers.len() {
+        if ascii_eq_ignore_case(headers[i].0, PROOF_HEADER_REQUEST) {
+            let val = trim_ascii_str(headers[i].1)
+            if val == "1" || ascii_eq_ignore_case(val, "true") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` iff JSON-RPC `params` opt in via `{ "bloodProof": true }` (object or any array element).
+pub fn params_want_blood_proof(params: codec.JsonValue) -> bool {
+    match params {
+        .Object(_) => match params.get_field_view("bloodProof") {
+            .Some(v) => v.as_bool() == .Some(true),
+            .None => false,
+        },
+        .Array(items) => {
+            for i in 0u64..items.len() {
+                if items[i].get_field_view("bloodProof") is .Some(v) {
+                    if v.as_bool() == .Some(true) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` for dedicated proof/ZK RPC methods that return proof payloads directly as `result`.
+pub fn is_dedicated_proof_method(method: str) -> bool {
+    method == "blood_getProof"
+        || method == "blood_getEpochValidators"
+        || method == "getCompressedAccountProof"
+        || method == "blood_verifyGroth16"
+}
+
+/// Returns `true` for JSON-RPC methods eligible for `bloodProof` attachment (`state/src/rpc.rs`).
+pub fn method_supports_attached_proof(method: str) -> bool {
+    method == "getBalance"
+        || method == "getAccountInfo"
+        || method == "getMultipleAccounts"
+        || method == "getTransaction"
+        || method == "getBlock"
+        || method == "getLatestBlockhash"
+        || method == "getSlot"
+}
+
+/// Wraps a batch of Tier-2 account receipts for `getMultipleAccounts` (`state/src/rpc.rs`).
+pub fn build_multiple_accounts_proof_json(
+    signer: ProofSigner,
+    move receipts: Vec<codec.JsonValue>,
+) -> codec.JsonValue {
+    .Object([
+        ("accounts", .Array(move receipts)),
+        ("kind", .Str("multipleAccounts")),
+        ("tier", .Str(PROOF_TIER_ATTESTATION)),
+        ("unverified", .Object([
+            ("attestationPubkey", .Str(signer.pubkey_base58())),
+            ("l1BoundaryNote", .Str(L1_BOUNDARY_NOTE)),
+        ])),
+    ])
+}
+
+/// Extracts `result.value.blockhash` or `result.blockhash` from a JSON-RPC response, if present.
+priv fn extract_answered_blockhash(res_val: codec.JsonValue) -> Option<str> {
+    if res_val.get_field_view("value") is .Some(val_obj) {
+        if val_obj.get_field_view("blockhash") is .Some(bh_v) {
+            if bh_v.as_str() is .Some(s) {
+                return .Some(move s)
+            }
+        }
+    }
+    if res_val.get_field_view("blockhash") is .Some(bh_v) {
+        if bh_v.as_str() is .Some(s) {
+            return .Some(move s)
+        }
+    }
+    .None
+}
+
+priv fn clone_json_value(v: codec.JsonValue) -> codec.JsonValue {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Int(n),
+        .Uint(u) => .Uint(u),
+        .Float(f) => .Float(f),
+        .Str(s) => .Str(s.clone()),
+        .Array(items) => {
+            let out: Vec<codec.JsonValue> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                out.push(clone_json_value(items[i]))
+            }
+            .Array(move out)
+        }
+        .Object(fields) => {
+            let out: Vec<(str, codec.JsonValue)> = Vec.with_capacity(fields.len())
+            for i in 0u64..fields.len() {
+                out.push((fields[i].0.clone(), clone_json_value(fields[i].1)))
+            }
+            .Object(move out)
+        }
+    }
+}
+
+/// Attaches a proof to a JSON-RPC response ONLY when `want_proof` is `true` (requested via
+/// `x-blood-proof` header or `bloodProof: true` param), the response has no `error` and has a
+/// `result`, and (for Tier-1 blockhash answers) the proof's `lastBlockhash` matches the answered
+/// blockhash (`docs/rpc.md` Section 10 & `state/src/rpc.rs`).
+///
+/// Inserts `"bloodProof"` inside `result` when `result` is a JSON object, or alongside `result`
+/// at the top level when `result` is scalar (such as `getSlot`).
+/// Returns `(response, x_blood_proof_tier_header_value)`.
+pub fn attach_proof_to_rpc_response(
+    response: codec.JsonValue,
+    want_proof: bool,
+    proof_opt: Option<(codec.JsonValue, str)>,
+) -> (codec.JsonValue, Option<str>) {
+    if !want_proof {
+        return (clone_json_value(response), .None)
+    }
+    let .Some((proof_val, tier)) = proof_opt else {
+        return (clone_json_value(response), .None)
+    }
+    let .Object(top_fields) = response else {
+        return (clone_json_value(response), .None)
+    }
+
+    // Refuse attachment if response contains a non-null `error` or lacks `result`.
+    let result_idx: Option<u64> = .None
+    for i in 0u64..top_fields.len() {
+        let k = top_fields[i].0
+        if k == "error" && !top_fields[i].1.is_null() {
+            return (clone_json_value(response), .None)
+        }
+        if k == "result" {
+            result_idx = .Some(i)
+        }
+    }
+    let .Some(r_idx) = result_idx else {
+        return (clone_json_value(response), .None)
+    }
+
+    // Fork safety: if the RPC result names a blockhash, a Tier-1 proof MUST carry that exact `lastBlockhash`.
+    if tier == PROOF_TIER_L1 {
+        if extract_answered_blockhash(top_fields[r_idx].1) is .Some(answered_bh) {
+            let proof_bh_match = match proof_val.get_field_view("lastBlockhash") {
+                .Some(v) => v.as_str() == .Some(answered_bh),
+                .None => false,
+            }
+            if !proof_bh_match {
+                return (clone_json_value(response), .None)
+            }
+        }
+    }
+
+    let out_fields: Vec<(str, codec.JsonValue)> = Vec.with_capacity(top_fields.len() + 1)
+    let attached_inside_result = false
+    for i in 0u64..top_fields.len() {
+        if i == r_idx {
+            match top_fields[i].1 {
+                .Object(res_fields) => {
+                    let new_res: Vec<(str, codec.JsonValue)> = Vec.with_capacity(res_fields.len() + 1)
+                    let replaced = false
+                    for j in 0u64..res_fields.len() {
+                        if res_fields[j].0 == "bloodProof" {
+                            new_res.push(("bloodProof", clone_json_value(proof_val)))
+                            replaced = true
+                        } else {
+                            new_res.push((res_fields[j].0.clone(), clone_json_value(res_fields[j].1)))
+                        }
+                    }
+                    if !replaced {
+                        new_res.push(("bloodProof", clone_json_value(proof_val)))
+                    }
+                    out_fields.push((top_fields[i].0.clone(), .Object(move new_res)))
+                    attached_inside_result = true
+                }
+                _ => {
+                    out_fields.push((top_fields[i].0.clone(), clone_json_value(top_fields[i].1)))
+                }
+            }
+        } else {
+            out_fields.push((top_fields[i].0.clone(), clone_json_value(top_fields[i].1)))
+        }
+    }
+    if !attached_inside_result {
+        out_fields.push(("bloodProof", clone_json_value(proof_val)))
+    }
+
+    (.Object(move out_fields), .Some(tier.clone()))
+}

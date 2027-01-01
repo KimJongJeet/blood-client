@@ -1,0 +1,838 @@
+/// Multithreaded and REST wiring for `HISTORY_OLDER_URL` historical fallback.
+///
+/// Key invariants:
+/// - Main `std.sys.Poll` event loop NEVER blocks on upstream network I/O. When `HISTORY_OLDER_URL`
+///   is enabled, `getFirstAvailableBlock` is routed off the inline fast path onto the worker pool.
+/// - Every upstream call to `HISTORY_OLDER_URL` runs strictly OFF `hist_lock`, `chain_lock`, and
+///   released `PublishedCell` views with a strict <= 2,000 ms end-to-end deadline.
+/// - `POST /state/accounts` runs lock-free on the main loop fast path so engine-shaped batch
+///   lookups (50-100 keys/request) never wait for worker pools or older-history I/O.
+namespace state_app
+
+/// Parses a NUL-separated `/proc/self/environ` byte buffer for `key`.
+pub fn parse_proc_environ_var(raw: [u8], key: str) -> Option<str> {
+    let kb: [u8] = key
+    let klen = kb.len()
+    if klen == 0u64 {
+        return .None
+    }
+    let n = raw.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = pos
+        while end < n && raw[end] != 0u8 {
+            end += 1u64
+        }
+        let entry_len = end - pos
+        if entry_len > klen && raw[pos + klen] == '=' {
+            let matched = true
+            for i in 0u64..klen {
+                if raw[pos + i] != kb[i] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                let val_bytes = raw[(pos + klen + 1u64)..end]
+                return match try std.bytes.to_str(val_bytes) {
+                    .Ok(s) => .Some(move s),
+                    .Err(_) => .None,
+                }
+            }
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    .None
+}
+
+/// Reads `HISTORY_OLDER_URL` from the current process environment via `std.sys.Env`.
+pub fn read_history_older_url_env() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HISTORY_OLDER_URL") {
+        .Some(v) => rpc_chain.normalize_history_older_url(v),
+        .None => "",
+    }
+}
+
+/// Compatibility stub retained for callers that already receive `history_older_url` via `ServerConfig`.
+pub fn read_history_older_url_from_proc_env() -> str needs { std.sys.Fs } {
+    ""
+}
+
+/// Returns true iff `method` must bypass the inline lock-free main loop when `HISTORY_OLDER_URL`
+/// is enabled (all other older-fallback methods already run on worker pools).
+pub fn should_route_older_offloop(method: str, older_enabled: bool) -> bool {
+    older_enabled && (method == "getFirstAvailableBlock" || method == "minimumLedgerSlot")
+}
+
+/// Returns true iff `method` has `HISTORY_OLDER_URL` fallback behavior.
+pub fn is_older_fallback_rpc_method(method: str) -> bool {
+    method == "getFirstAvailableBlock"
+        || method == "getTransaction"
+        || method == "getSignatureStatuses"
+        || method == "getBlock"
+        || method == "getBlockTime"
+        || method == "getSignaturesForAddress"
+        || method == "getBlocks"
+        || method == "getBlocksWithLimit"
+        || method == "minimumLedgerSlot"
+}
+
+/// Runs the multi-threaded `StateServer` with an explicit `HistoryOlderClient`, `StopFlag`,
+/// and bound-port notification channel (for deterministic loopback integration tests).
+pub fn run_server_loop_with_older(
+    mut s: StateServer,
+    older: rpc_chain.HistoryOlderClient,
+    stop_flag: evloop.StopFlag,
+    move ready_port_tx: Option<std.sync.Sink<u16>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Threads } fails { AppError } {
+    run_multithreaded_server_with_older(mut s, older, .Some(stop_flag.share()), move ready_port_tx)?
+}
+
+// ============================================================================
+// Worker-Pool Off-Lock Evaluation of JSON-RPC Historical Fallback Methods
+// ============================================================================
+
+/// Evaluates any of the 6 `HISTORY_OLDER_URL` JSON-RPC methods on a worker thread.
+/// Returns `.None` when `!older.is_enabled()` or `method` is not an older-fallback method.
+/// NEVER holds `hist_lock`, `chain_lock`, or `PublishedCell` views across upstream TCP I/O.
+pub fn eval_chain_method_with_older(
+    id: codec.JsonValue,
+    method: str,
+    params: codec.JsonValue,
+    want_proof: bool,
+    now_ms: u64,
+    votor_finalized_slot: u64,
+    proof_signer: proof.ProofSigner,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    sched_cell: evloop.PublishedCell<EpochStaticView>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    first_words_lock: std.sync.Shared<std.sync.Mutex<tap.FirstWordStore>>,
+    older: rpc_chain.HistoryOlderClient,
+) -> Option<(codec.JsonValue, str, Option<str>)> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if !older.is_enabled() || !is_older_fallback_rpc_method(method) {
+        return .None
+    }
+
+    // 1. `getFirstAvailableBlock` -> always comes from the older server when configured.
+    if method == "getFirstAvailableBlock" {
+        let res = try rpc_chain.older_get_first_available_block(params, older)
+        return .Some(match move res {
+            .Ok(out) => (make_rpc_result(clone_json(id), out.result, out.blood), chain_method_source(method), .None),
+            .Err(err) => (make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None),
+        })
+    }
+
+    if method == "minimumLedgerSlot" {
+        let res: Result<rpc_chain.ChainRpcOutcome, rpc_chain.ChainRpcError> = match try rpc_chain.no_params(params, method) {
+            .Ok(_) => try older.call_jsonrpc(method, .Array([])),
+            .Err(e) => .Err(move e),
+        }
+        return .Some(match move res {
+            .Ok(out) => (make_rpc_result(clone_json(id), out.result, out.blood), chain_method_source(method), .None),
+            .Err(err) => (make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None),
+        })
+    }
+
+    // A list of blocks that begins before the own first one comes whole from the older server, which has the later ones too.
+    if method == "getBlocks" || method == "getBlocksWithLimit" {
+        let start = match try rpc_chain.slot_param(params, 0u64, "startSlot must be a non-negative integer") {
+            .Ok(sl) => sl,
+            .Err(err) => return .Some((make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None)),
+        }
+        let is_own = hist_lock.with_mutex { hist =>
+            rpc_chain.history_has_local_blocks(hist) && start >= hist.first_available_slot()
+        }
+        if is_own {
+            return .None
+        }
+        return .Some(match try older.call_jsonrpc(method, params) {
+            .Ok(out) => (make_rpc_result(clone_json(id), out.result, out.blood), chain_method_source(method), .None),
+            .Err(err) => (make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None),
+        })
+    }
+
+    // 2. `getBlockTime` -> local if present & `>= local_first`, else forward verbatim to older.
+    if method == "getBlockTime" {
+        let req_slot = match try rpc_chain.slot_param(params, 0u64, "slot must be a non-negative integer") {
+            .Ok(sl) => sl,
+            .Err(err) => return .Some((make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None)),
+        }
+        let (has_local, local_first, meta_opt): (bool, u64, Option<(u64, codec.Key, Option<i64>)>) =
+            hist_lock.with_mutex { hist =>
+                (
+                    rpc_chain.history_has_local_blocks(hist),
+                    hist.first_available_slot(),
+                    hist.block_meta_at(req_slot),
+                )
+            }
+        if !has_local || req_slot < local_first || meta_opt.is_none() {
+            let res = try rpc_chain.older_forward_get_block_time(params, older)
+            return .Some(match move res {
+                .Ok(out) => (make_rpc_result(clone_json(id), out.result, out.blood), chain_method_source(method), .None),
+                .Err(err) => (make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None),
+            })
+        }
+        let .Some((_, _, bt_opt)) = meta_opt else {
+            return .Some((make_rpc_result(clone_json(id), .Null, .None), chain_method_source(method), .None))
+        }
+        let val: codec.JsonValue = match bt_opt {
+            .Some(t) => if t > 0i64 { .Int(t) } else { .Null },
+            .None => .Null,
+        }
+        return .Some((make_rpc_result(clone_json(id), val, .None), chain_method_source(method), .None))
+    }
+
+    // 3. `getTransaction` -> local if present; if missing/evicted locally, forward verbatim to older.
+    if method == "getTransaction" {
+        if (try rpc_chain.validate_get_transaction_params_null(params)) is .Err(err) {
+            return .Some((make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None))
+        }
+        let req_sig_opt: Option<codec.Signature> = match params.at_view(0u64) {
+            .Some(.Str(s)) => match try codec.sig_from_base58(s) {
+                .Ok(sig) => .Some(sig),
+                .Err(_) => .None,
+            },
+            _ => .None,
+        }
+        let .Some(req_sig) = req_sig_opt else {
+            return .Some((make_rpc_error(clone_json(id), ERR_INVALID_PARAMS, "Invalid transaction signature", .None), "blood-state", .None))
+        }
+
+        let resolved_slot_opt: Option<u64> = match try resolve_sig_offlock(hist_lock, req_sig, true) {
+            .Ok(.Some((tx_slot, _, _, _, _))) => .Some(tx_slot),
+            .Ok(.None) => .None,
+            .Err(he) => return .Some((make_rpc_error(clone_json(id), ERR_INTERNAL_ERROR, "history read error: ${he}", .None), "blood-state", .None)),
+        }
+
+        let .Some(tx_slot) = resolved_slot_opt else {
+            let res = try rpc_chain.older_forward_get_transaction(params, older)
+            return .Some(match move res {
+                .Ok(out) => (make_rpc_result(clone_json(id), out.result, out.blood), chain_method_source(method), .None),
+                .Err(err) => (make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None),
+            })
+        }
+
+        // Pre-warm cold block completely off `hist_lock`.
+        let dref_opt = hist_lock.with_mutex { h => h.prepare_block_read_offlock(tx_slot) }
+        if dref_opt is .Some(dref) {
+            if (try history.unpack_block_from_disk_ref_offlock(dref)) is .Ok(unpacked_blk) {
+                hist_lock.with_mutex { mut h => h.cache_unpacked_block(move unpacked_blk) }
+            }
+        }
+
+        let commitment_is_final = match try rpc_chain.commitment_param(params, 1u64) {
+            .Ok(c) => c == .Finalized,
+            .Err(_) => false,
+        }
+        let ctx = build_worker_chain_ctx(chain_lock, proof_signer, false, now_ms, votor_finalized_slot)
+        let tx_slots_one: [u64; 1] = [tx_slot]
+        ctx.first_words = .Some(first_words_lock.with_mutex { fw => fw.clone_slots(tx_slots_one) })
+        let (mv_ref, sv_ref) = load_consistent_mt_views(meta_cell, stores_cell)
+        let (local_res, is_canonical_unfinalized): (Result<rpc_chain.ChainRpcOutcome, rpc_chain.ChainRpcError>, bool) =
+            sv_ref.with { sv =>
+                mv_ref.with { mv =>
+                    let bm = clone_bank_manifest_header(mv.bank_state)
+                    hist_lock.with_mutex { mut hist =>
+                        let meta_present = hist.block_meta_at(tx_slot).is_some()
+                        let finalized = rpc_chain.chain_slot_for(.Finalized, hist, mv.exact, bm, ctx)
+                        let unfin = meta_present && commitment_is_final && tx_slot > finalized
+                        let r = try rpc_chain.rpc_get_transaction_view(
+                            clone_json(params),
+                            sv.acct_view,
+                            mut hist,
+                            mv.exact,
+                            bm,
+                            ctx,
+                        )
+                        (move r, unfin)
+                    }
+                }
+            }
+        std.sync.Shared.release(move mv_ref)
+        std.sync.Shared.release(move sv_ref)
+
+        match move local_res {
+            .Ok(out) => {
+                if (out.result is .Null) && !is_canonical_unfinalized {
+                    let older_res = try rpc_chain.older_forward_get_transaction(params, older)
+                    return .Some(match move older_res {
+                        .Ok(oout) => (make_rpc_result(clone_json(id), oout.result, oout.blood), chain_method_source(method), .None),
+                        .Err(err) => (make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None),
+                    })
+                }
+                let base_resp = make_rpc_result(clone_json(id), out.result, out.blood)
+                let src = chain_method_source(method)
+                if want_proof && proof.method_supports_attached_proof(method) && (json_field(base_resp, "error") is .None) {
+                    return .Some(attach_proof_worker(method, params, move base_resp, src, now_ms, stores_cell, meta_cell, hist_lock, chain_lock))
+                }
+                return .Some((move base_resp, move src, .None))
+            },
+            .Err(err) => {
+                if err.code == rpc_chain.ERR_BLOCK_CLEANED_UP || err.code == rpc_chain.ERR_BLOCK_NOT_AVAILABLE {
+                    let older_res = try rpc_chain.older_forward_get_transaction(params, older)
+                    return .Some(match move older_res {
+                        .Ok(oout) => (make_rpc_result(clone_json(id), oout.result, oout.blood), chain_method_source(method), .None),
+                        .Err(oerr) => (make_rpc_error(clone_json(id), oerr.code, oerr.message, oerr.data), "blood-state", .None),
+                    })
+                }
+                return .Some((make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None))
+            },
+        }
+    }
+
+    // 4. `getSignatureStatuses` -> ONLY when `searchTransactionHistory: true`, splice missing sigs from older.
+    if method == "getSignatureStatuses" {
+        let (sigs, include, search_hist) = match try rpc_chain.parse_get_signature_statuses_params(params) {
+            .Ok(triple) => move triple,
+            .Err(err) => return .Some((make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None)),
+        }
+        if !search_hist {
+            return .None
+        }
+
+        let resolved: Vec<Option<(u64, codec.Key, u32)>> = Vec.with_capacity(sigs.len())
+        let local_present: Vec<bool> = Vec.with_capacity(sigs.len())
+        for si in 0u64..sigs.len() {
+            match try resolve_sig_offlock(hist_lock, sigs[si], true) {
+                .Ok(.Some((sl, bh, rk, _, _))) => {
+                    resolved.push(.Some((sl, bh, rk)))
+                    local_present.push(true)
+                },
+                .Ok(.None) => {
+                    resolved.push(.None)
+                    local_present.push(false)
+                },
+                .Err(he) => return .Some((make_rpc_error(clone_json(id), ERR_INTERNAL_ERROR, "history read error: ${he}", .None), "blood-state", .None)),
+            }
+        }
+
+        let ctx = build_worker_chain_ctx(chain_lock, proof_signer, false, now_ms, votor_finalized_slot)
+        let res_slots: Vec<u64> = []
+        for si in 0u64..resolved.len() {
+            if resolved[si] is .Some((sl, _, _)) {
+                res_slots.push(sl)
+            }
+        }
+        if !res_slots.is_empty() {
+            ctx.first_words = .Some(first_words_lock.with_mutex { fw => fw.clone_endings_for_slots(res_slots.view_of()) })
+        }
+        let mv_ref = meta_cell.load()
+        let (local_res, local_settled, local_tip): (Result<codec.JsonValue, rpc_chain.ChainRpcError>, u64, u64) =
+            mv_ref.with { mv =>
+                let bm = clone_bank_manifest_header(mv.bank_state)
+                hist_lock.with_mutex { hist =>
+                    let r = try rpc_chain.finish_get_signature_statuses_ram(
+                        sigs.view_of(),
+                        resolved.view_of(),
+                        include,
+                        hist,
+                        mv.exact,
+                        bm,
+                        ctx,
+                    )
+                    (move r, hist.settled_slot(), rpc_chain.resolve_tip_slot(hist, mv.exact, bm))
+                }
+            }
+        std.sync.Shared.release(move mv_ref)
+
+        let local_val = match move local_res {
+            .Ok(v) => move v,
+            .Err(err) => return .Some((make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None)),
+        }
+
+        let merged_res = try rpc_chain.older_splice_signature_statuses(
+            params,
+            sigs.view_of(),
+            local_present.view_of(),
+            include,
+            true,
+            move local_val,
+            local_settled,
+            local_tip,
+            older,
+        )
+        return .Some(match move merged_res {
+            .Ok(val) => (make_rpc_result(clone_json(id), val, .None), chain_method_source(method), .None),
+            .Err(err) => (make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None),
+        })
+    }
+
+    // 5. `getBlock` -> if `< local first_available_slot` OR not present locally, forward verbatim to older.
+    if method == "getBlock" {
+        let (req_slot, commitment) = match try rpc_chain.validate_older_get_block_params(params) {
+            .Ok(pair) => pair,
+            .Err(err) => return .Some((make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None)),
+        }
+
+        let ctx = build_worker_chain_ctx(chain_lock, proof_signer, false, now_ms, votor_finalized_slot)
+        let blk_slots_one: [u64; 1] = [req_slot]
+        ctx.first_words = .Some(first_words_lock.with_mutex { fw => fw.clone_slots(blk_slots_one) })
+        let mv_ref = meta_cell.load()
+        let (has_local, local_first, has_meta, local_finalized, dref_opt): (bool, u64, bool, u64, Option<history.BlockDiskRef>) =
+            mv_ref.with { mv =>
+                let bm = clone_bank_manifest_header(mv.bank_state)
+                hist_lock.with_mutex { hist =>
+                    let hl = rpc_chain.history_has_local_blocks(hist)
+                    let lf = hist.first_available_slot()
+                    let hm = hist.block_meta_at(req_slot).is_some()
+                    let fin = rpc_chain.chain_slot_for(.Finalized, hist, mv.exact, bm, ctx)
+                    let dr: Option<history.BlockDiskRef> = if hl && req_slot >= lf && hm {
+                        hist.prepare_block_read_offlock(req_slot)
+                    } else {
+                        .None
+                    }
+                    (hl, lf, hm, fin, move dr)
+                }
+            }
+        std.sync.Shared.release(move mv_ref)
+
+        if !has_local || req_slot < local_first {
+            let res = try rpc_chain.older_forward_get_block(params, older)
+            return .Some(match move res {
+                .Ok(out) => (make_rpc_result(clone_json(id), out.result, out.blood), chain_method_source(method), .None),
+                .Err(err) => (make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None),
+            })
+        }
+
+        if commitment == .Finalized && req_slot > local_finalized && has_meta {
+            let err = rpc_chain.block_not_available_err(req_slot)
+            return .Some((make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None))
+        }
+
+        if !has_meta {
+            let res = try rpc_chain.older_forward_get_block(params, older)
+            return .Some(match move res {
+                .Ok(out) => (make_rpc_result(clone_json(id), out.result, out.blood), chain_method_source(method), .None),
+                .Err(err) => (make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None),
+            })
+        }
+
+        if dref_opt is .Some(dref) {
+            if (try history.unpack_block_from_disk_ref_offlock(dref)) is .Ok(unpacked_blk) {
+                hist_lock.with_mutex { mut h => h.cache_unpacked_block(move unpacked_blk) }
+            }
+        }
+
+        let (mv_ref2, sv_ref) = load_consistent_mt_views(meta_cell, stores_cell)
+        let snap_res = mv_ref2.with { mv =>
+            let bm = clone_bank_manifest_header(mv.bank_state)
+            hist_lock.with_mutex { mut hist =>
+                try rpc_chain.prepare_get_block_view_snapshot(
+                    clone_json(params),
+                    mut hist,
+                    mv.exact,
+                    bm,
+                    ctx,
+                )
+            }
+        }
+        let local_res: Result<rpc_chain.ChainRpcOutcome, rpc_chain.ChainRpcError> = match move snap_res {
+            .Ok(snap) => {
+                let tables = snap.tables()
+                let closed = if tables.is_empty() { Map.new() } else { hist_lock.with_mutex { h => h.closed_tables_among(tables.view_of()) } }
+                sv_ref.with { sv => try rpc_chain.format_get_block_view_offlock(snap, closed, sv.acct_view) }
+            },
+            .Err(e) => .Err(move e),
+        }
+        std.sync.Shared.release(move mv_ref2)
+        std.sync.Shared.release(move sv_ref)
+
+        match move local_res {
+            .Ok(out) => {
+                let base_resp = make_rpc_result(clone_json(id), out.result, out.blood)
+                let src = chain_method_source(method)
+                if want_proof && proof.method_supports_attached_proof(method) && (json_field(base_resp, "error") is .None) {
+                    return .Some(attach_proof_worker(method, params, move base_resp, src, now_ms, stores_cell, meta_cell, hist_lock, chain_lock))
+                }
+                return .Some((move base_resp, move src, .None))
+            },
+            .Err(err) => {
+                if err.code == rpc_chain.ERR_BLOCK_CLEANED_UP
+                    || err.code == rpc_chain.ERR_BLOCK_NOT_AVAILABLE
+                    || err.code == rpc_chain.ERR_SLOT_SKIPPED
+                {
+                    let res = try rpc_chain.older_forward_get_block(params, older)
+                    return .Some(match move res {
+                        .Ok(oout) => (make_rpc_result(clone_json(id), oout.result, oout.blood), chain_method_source(method), .None),
+                        .Err(oerr) => (make_rpc_error(clone_json(id), oerr.code, oerr.message, oerr.data), "blood-state", .None),
+                    })
+                }
+                return .Some((make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None))
+            },
+        }
+    }
+
+    // 6. `getSignaturesForAddress` -> own entries first (`>= local_first`), then older (`< local_first`).
+    if method == "getSignaturesForAddress" {
+        let parsed = match try rpc_chain.parse_sigs_for_addr_params(params) {
+            .Ok(p) => move p,
+            .Err(err) => return .Some((make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None)),
+        }
+
+        let before_slot_opt: Option<u64> = match parsed.before {
+            .Some(bsig) => match try resolve_sig_offlock(hist_lock, bsig, true) {
+                .Ok(.Some((sl, _, _, _, _))) => .Some(sl),
+                .Ok(.None) => .None,
+                .Err(he) => return .Some((make_rpc_error(clone_json(id), ERR_INTERNAL_ERROR, "history read error: ${he}", .None), "blood-state", .None)),
+            },
+            .None => .None,
+        }
+        let until_slot_opt: Option<u64> = match parsed.until {
+            .Some(usig) => match try resolve_sig_offlock(hist_lock, usig, true) {
+                .Ok(.Some((sl, _, _, _, _))) => .Some(sl),
+                .Ok(.None) => .None,
+                .Err(he) => return .Some((make_rpc_error(clone_json(id), ERR_INTERNAL_ERROR, "history read error: ${he}", .None), "blood-state", .None)),
+            },
+            .None => .None,
+        }
+
+        let ctx = build_worker_chain_ctx(chain_lock, proof_signer, false, now_ms, votor_finalized_slot)
+        let mv_ref = meta_cell.load()
+        let meta_res: Result<(bool, u64, u64), rpc_chain.ChainRpcError> = mv_ref.with { mv =>
+            let bm = clone_bank_manifest_header(mv.bank_state)
+            hist_lock.with_mutex { hist =>
+                try {
+                    let at = rpc_chain.answer_slot(clone_json(params), 1u64, hist, mv.exact, bm, ctx)?
+                    (rpc_chain.history_has_local_blocks(hist), hist.first_available_slot(), at.slot)
+                }
+            }
+        }
+        std.sync.Shared.release(move mv_ref)
+
+        let (has_local, local_first, at_slot) = match move meta_res {
+            .Ok(triple) => triple,
+            .Err(err) => return .Some((make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None)),
+        }
+
+        let before_is_local = match before_slot_opt {
+            .Some(bslot) => has_local && bslot >= local_first,
+            .None => false,
+        }
+        let until_is_local = match until_slot_opt {
+            .Some(uslot) => has_local && uslot >= local_first,
+            .None => false,
+        }
+        let max_slot_cap: Option<u64> = if has_local && at_slot < local_first {
+            .Some(at_slot)
+        } else {
+            .None
+        }
+
+        let (local_entries, local_blood): (Vec<codec.JsonValue>, Option<codec.JsonValue>) =
+            if !has_local || ((parsed.before is .Some(_)) && !before_is_local) {
+                ([], .None)
+            } else {
+                // Fast off-lock scan when `before` and `until` are `.None`, else full local query.
+                let mv_ref2 = meta_cell.load()
+                let prep_res = mv_ref2.with { mv =>
+                    let bm = clone_bank_manifest_header(mv.bank_state)
+                    hist_lock.with_mutex { hist =>
+                        try rpc_chain.prepare_get_signatures_for_address_offlock(
+                            clone_json(params),
+                            hist,
+                            mv.exact,
+                            bm,
+                            ctx,
+                        )
+                    }
+                }
+                let offlock_outcome: Option<Result<rpc_chain.ChainRpcOutcome, rpc_chain.ChainRpcError>> = match move prep_res {
+                    .Err(e) => .Some(.Err(move e)),
+                    .Ok(.None) => .None,
+                    .Ok(.Some(prep)) => {
+                        match try history.scan_addr_postings_offlock(prep.plan) {
+                            .Err(history.HistoryError.VolumeGap { missing_from }) => .Some(.Err(rpc_chain.block_hole_err(missing_from, missing_from))),
+                            .Err(he) => .Some(.Err(rpc_chain.ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${he}"))),
+                            .Ok((batches, hit_cap)) => {
+                                let resolved = hist_lock.with_mutex { hist =>
+                                    hist.resolve_addr_postings_ram(prep.plan, batches, hit_cap)
+                                }
+                                if resolved.need_fallback {
+                                    .None
+                                } else {
+                                    match try history.finish_addr_entries_offlock(resolved) {
+                                        .Err(he) => .Some(.Err(rpc_chain.ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${he}"))),
+                                        .Ok(page) => match try rpc_chain.format_get_signatures_for_address_offlock(prep, page) {
+                                            .Ok(.Some(out)) => .Some(.Ok(move out)),
+                                            .Ok(.None) => .None,
+                                            .Err(ce) => .Some(.Err(move ce)),
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    },
+                }
+
+                let local_res: Result<rpc_chain.ChainRpcOutcome, rpc_chain.ChainRpcError> = match move offlock_outcome {
+                    .Some(r) => move r,
+                    .None => {
+                        let sv_ref = stores_cell.load()
+                        let sc_ref = sched_cell.load()
+                        let r = sv_ref.with { sv =>
+                            mv_ref2.with { mv =>
+                                sc_ref.with { sc =>
+                                    let bm = clone_bank_manifest_header(mv.bank_state)
+                                    hist_lock.with_mutex { mut hist =>
+                                        try rpc_chain.dispatch_chain_method_with_view(
+                                            method,
+                                            clone_json(params),
+                                            sv.acct_view,
+                                            mut hist,
+                                            mv.exact,
+                                            bm,
+                                            sc.sched,
+                                            ctx,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        std.sync.Shared.release(move sc_ref)
+                        std.sync.Shared.release(move sv_ref)
+                        move r
+                    },
+                }
+                std.sync.Shared.release(move mv_ref2)
+
+                match move local_res {
+                    .Ok(out) => {
+                        let xs: Vec<codec.JsonValue> = match move out.result {
+                            .Array(arr) => move arr,
+                            _ => [],
+                        }
+                        (move xs, move out.blood)
+                    },
+                    .Err(err) => return .Some((make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None)),
+                }
+            }
+
+        // Completely off-lock: stitch older signatures strictly `< local_first`.
+        let stitched_res = try rpc_chain.older_stitch_signatures_for_address(
+            parsed.addr,
+            params,
+            move local_entries,
+            move local_blood,
+            has_local,
+            local_first,
+            max_slot_cap,
+            parsed.before,
+            before_is_local,
+            parsed.until,
+            until_is_local,
+            parsed.limit,
+            older,
+        )
+        return .Some(match move stitched_res {
+            .Ok(out) => (make_rpc_result(clone_json(id), out.result, out.blood), chain_method_source(method), .None),
+            .Err(err) => (make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state", .None),
+        })
+    }
+
+    .None
+}
+
+// ============================================================================
+// Multithreaded REST Handlers (`/state/signatures`, `/state/tx`, `/state/block`)
+// ============================================================================
+
+/// Worker-pool handler for `GET /state/signatures/:address` with `HISTORY_OLDER_URL` stitching.
+pub fn handle_mt_state_get_signatures(
+    addr_str: str,
+    query: str,
+    req_headers: [(str, str)],
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    older: rpc_chain.HistoryOlderClient,
+) -> http.HttpResponse needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    match mt_signatures_with_older(addr_str, query, stores_cell, meta_cell, hist_lock, older) {
+        .Ok((status, body)) => rest_json_response(status, body, "no-store", req_headers),
+        .Err((status, why)) => rest_error(status, why, req_headers),
+    }
+}
+
+/// The transactions of an address, those of the older server behind our own, as `GET /state/signatures/:address` says them.
+pub fn mt_signatures_with_older(
+    addr_str: str,
+    query: str,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    older: rpc_chain.HistoryOlderClient,
+) -> Result<(u16, codec.JsonValue), (u16, str)> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let .Ok(addr) = try codec.key_from_base58(addr_str.trim()) else {
+        return .Err((400u16, "invalid Solana address"))
+    }
+    let (limit, before, until) = match parse_signatures_query(query) {
+        .Ok(q) => q,
+        .Err(msg) => return .Err((400u16, msg)),
+    }
+
+    let before_slot_opt: Option<u64> = match before {
+        .Some(bsig) => match try resolve_sig_offlock(hist_lock, bsig, true) {
+            .Ok(.Some((sl, _, _, _, _))) => .Some(sl),
+            .Ok(.None) => .None,
+            .Err(_) => return .Err((500u16, "history signatures query failed")),
+        },
+        .None => .None,
+    }
+    let until_slot_opt: Option<u64> = match until {
+        .Some(usig) => match try resolve_sig_offlock(hist_lock, usig, true) {
+            .Ok(.Some((sl, _, _, _, _))) => .Some(sl),
+            .Ok(.None) => .None,
+            .Err(_) => return .Err((500u16, "history signatures query failed")),
+        },
+        .None => .None,
+    }
+
+    let (mv_ref, sv_ref) = load_consistent_mt_views(meta_cell, stores_cell)
+    let snap_slot = sv_ref.with { sv => sv.acct_view.slot() }
+    let head_slot = mv_ref.with { mv => mv.head_slot }
+    std.sync.Shared.release(move mv_ref)
+    std.sync.Shared.release(move sv_ref)
+
+    let (has_local, local_first): (bool, u64) = hist_lock.with_mutex { hist =>
+        (rpc_chain.history_has_local_blocks(hist), hist.first_available_slot())
+    }
+    let before_is_local = match before_slot_opt {
+        .Some(bslot) => has_local && bslot >= local_first,
+        .None => false,
+    }
+    let until_is_local = match until_slot_opt {
+        .Some(uslot) => has_local && uslot >= local_first,
+        .None => false,
+    }
+
+    let local_entries: Vec<codec.JsonValue> = if !has_local || ((before is .Some(_)) && !before_is_local) || limit == 0u64 {
+        []
+    } else {
+        let page_res = hist_lock.with_mutex { mut hist =>
+            try hist.signatures_for_address_include_unverified(addr, before, until, limit)
+        }
+        match move page_res {
+            .Ok(page) => sig_entries_to_json(page.entries.view_of()),
+            .Err(history.HistoryError.InvalidCursor { msg }) => return .Err((400u16, msg)),
+            .Err(_) => return .Err((500u16, "history signatures query failed")),
+        }
+    }
+
+    let local_indexed_since: Option<u64> = if has_local { .Some(local_first) } else if snap_slot > 0u64 { .Some(snap_slot) } else { .None }
+    let rest_res = rpc_chain.older_stitch_rest_signatures(
+        addr,
+        move local_entries,
+        head_slot,
+        local_indexed_since,
+        has_local,
+        local_first,
+        before,
+        before_is_local,
+        until,
+        until_is_local,
+        limit,
+        older,
+    )
+    .Ok((rest_res.status, rest_res.body))
+}
+
+/// Forwards REST `GET /state/tx/:sig` or `GET /state/block/:slot` to `HISTORY_OLDER_URL` off-lock.
+/// Never returns 404 when the older server fails/times out (returns 502/504 clear error).
+pub fn forward_mt_rest_older(
+    rel_path: str,
+    label: str,
+    req_headers: [(str, str)],
+    older: rpc_chain.HistoryOlderClient,
+) -> http.HttpResponse needs { std.sys.Net, std.sys.Poll } {
+    let resp = match try older.get_rest(rel_path, label) {
+        .Ok(r) => move r,
+        .Err(e) => return rest_error(e.http_status(), e.message(), req_headers),
+    }
+    if resp.status == 200u16 || resp.status == 400u16 || resp.status == 404u16 {
+        match try codec.json_parse(resp.body.view_of()) {
+            .Ok(val) => return rest_json_response(resp.status, val, "no-store", req_headers),
+            .Err(_) => return rest_error(502u16, "older history service returned malformed JSON (${label})", req_headers),
+        }
+    }
+    rest_error(502u16, "older history service returned HTTP ${resp.status} (${label})", req_headers)
+}
+
+/// Single-threaded REST `GET /state/signatures/:address` helper with `HISTORY_OLDER_URL` stitching
+/// (uses Net-only transport so `StateServer.handle_http_request` keeps its `{ Fs, Net }` signature).
+pub fn handle_state_get_signatures_sync_with_older(
+    mut s: StateServer,
+    addr_str: str,
+    query: str,
+    req_headers: [(str, str)],
+) -> http.HttpResponse needs { std.sys.Fs, std.sys.Net } {
+    let older = rpc_chain.HistoryOlderClient.from_url(s.config.history_older_url)
+
+    let .Ok(addr) = try codec.key_from_base58(addr_str.trim()) else {
+        return rest_error(400u16, "invalid Solana address", req_headers)
+    }
+    let (limit, before, until) = match parse_signatures_query(query) {
+        .Ok(q) => q,
+        .Err(msg) => return rest_error(400u16, msg, req_headers),
+    }
+
+    if !older.is_enabled() {
+        let page = match try s.rpc_ctx.hist.signatures_for_address_include_unverified(addr, before, until, limit) {
+            .Ok(p) => p,
+            .Err(history.HistoryError.InvalidCursor { msg }) => return rest_error(400u16, msg, req_headers),
+            .Err(_) => return rest_error(500u16, "history signatures query failed", req_headers),
+        }
+        let snap = s.rpc_ctx.store.exact_slot()
+        let indexed_since: codec.JsonValue = if snap > 0u64 { .Uint(snap) } else { .Null }
+        let payload: codec.JsonValue = .Object([
+            ("slot", .Uint(s.head_slot())),
+            ("complete", .Bool(false)),
+            ("indexedSince", move indexed_since),
+            ("signatures", .Array(sig_entries_to_json(page.entries.view_of()))),
+        ])
+        return rest_json_response(200u16, payload, "no-store", req_headers)
+    }
+
+    let has_local = rpc_chain.history_has_local_blocks(s.rpc_ctx.hist)
+    let local_first = s.rpc_ctx.hist.first_available_slot()
+    let before_is_local = false
+    if before is .Some(bsig) && has_local {
+        if (try s.rpc_ctx.hist.find_tx_slot_and_rank(bsig, true)) is .Ok(.Some((bslot, _, _))) {
+            before_is_local = bslot >= local_first
+        }
+    }
+    let until_is_local = false
+    if until is .Some(usig) && has_local {
+        if (try s.rpc_ctx.hist.find_tx_slot_and_rank(usig, true)) is .Ok(.Some((uslot, _, _))) {
+            until_is_local = uslot >= local_first
+        }
+    }
+
+    let local_entries: Vec<codec.JsonValue> = if !has_local || ((before is .Some(_)) && !before_is_local) || limit == 0u64 {
+        []
+    } else {
+        match try s.rpc_ctx.hist.signatures_for_address_include_unverified(addr, before, until, limit) {
+            .Ok(page) => sig_entries_to_json(page.entries.view_of()),
+            .Err(history.HistoryError.InvalidCursor { msg }) => return rest_error(400u16, msg, req_headers),
+            .Err(_) => return rest_error(500u16, "history signatures query failed", req_headers),
+        }
+    }
+
+    let snap = s.rpc_ctx.store.exact_slot()
+    let local_indexed_since: Option<u64> = if has_local { .Some(local_first) } else if snap > 0u64 { .Some(snap) } else { .None }
+    let rest_res = rpc_chain.older_stitch_rest_signatures_net(
+        addr,
+        move local_entries,
+        s.head_slot(),
+        local_indexed_since,
+        has_local,
+        local_first,
+        before,
+        before_is_local,
+        until,
+        until_is_local,
+        limit,
+        older,
+    )
+    rest_json_response(rest_res.status, rest_res.body, "no-store", req_headers)
+}

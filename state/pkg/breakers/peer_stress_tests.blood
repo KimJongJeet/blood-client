@@ -1,0 +1,167 @@
+/// Adversarial tests for `breakers` Breaker Agent #3 (`breakers-peer`):
+/// Lying validator snapshot peers, contradictory status caches, lying Range-resume peers,
+/// lying engine effects, lying leader shred proofs, forged transactions, 100,000-subscription
+/// & 1,000+ socket bounded teardown, 64 MiB slow-reader `WsOutbox` cut-off, IPv6 `/64` Sybil
+/// floods, BTAP 256-block `BoundedQueue` bursts, HTTP smuggling, WS >64 KiB, and HPACK `0x20` bombs.
+namespace breakers
+
+test "lying validator snapshot peer suite passes all snapshot, slot, 1-lamport steal, decoy, status-cache, and resume attacks" {
+    let r = drill_lying_snapshot_peers()
+    assert r.iterations >= 25
+    assert r.failures == 0
+}
+
+test "lying engine effects, lying leader shred proofs, Tier-2 receipts, and forged wire transactions all rejected" {
+    let r = drill_lying_engine_and_shred_proofs()
+    assert r.iterations >= 25
+    assert r.failures == 0
+}
+
+test "100,000-subscription across 1,000+ sockets enforces 128-sub/socket and 200-socket/IPv6-/64 caps with zero teardown leaks" {
+    let stats = run_bounded_sub_flood(100_000)
+    assert stats.peak_active_subs >= 100_000
+    assert stats.peak_active_sockets >= 1_201
+    assert stats.subs_rejected_socket_cap == 12
+    assert stats.sockets_rejected_ip_cap == 20
+    assert stats.leaked_sockets == 0
+    assert stats.leaked_subs == 0
+    assert stats.leaked_timers == 0
+    assert stats.leaked_caller_buckets == 0
+    assert stats.leaked_topic_entries == 0
+}
+
+test "real streams.SubscriptionHub 100,000-subscription flood, live block/account/slot notifications, 64 MiB outbox cutoff, IPv6 /64 200-socket cap, and zero leaks" {
+    let st = run_streams_hub_100k_flood(100_000)
+    assert st.peak_active_subs >= 100_000
+    assert st.peak_active_sockets >= 1_201
+    assert st.notifications_sent_total > 0
+    assert st.live_slot_notif_ok
+    assert st.live_block_notif_ok
+    assert st.live_logs_notif_ok
+    assert st.live_sig_notif_ok
+    assert st.live_account_notif_ok
+    assert st.subs_rejected_socket_cap == 12
+    assert st.ws_sub_limit_err_ok
+    assert st.sockets_rejected_ip_cap == 20
+    assert st.outbox_cutoff_at_64mib
+    assert st.outbox_cutoff_bytes == streams.MAX_OUTBOX_BYTES
+    assert st.outbox_reclaimed_zero
+    assert st.cross_client_unsub_rejected
+    assert st.leaked_sockets == 0
+    assert st.leaked_subs == 0
+    assert st.leaked_ip_buckets == 0
+    assert st.leaked_outbox_bytes == 0
+    assert st.leaked_watched_accounts == 0
+    assert st.leaked_watched_programs == 0
+    assert st.leaked_awaited_sigs == 0
+}
+
+test "network flood bounds: 64 MiB WsOutbox slow-reader cut-off, IPv6 /64 10k+20k Sybil, BTAP 256-block queue, HTTP smuggling, WS >64 KiB, HPACK 0x20 bomb" {
+    let r = drill_sub_and_network_floods(100_000)
+    assert r.iterations >= 18
+    assert r.failures == 0
+}
+
+test "unified run_peer_and_flood_drills entrypoint runs full lying-peer and 100,000-sub flood suite cleanly" {
+    let r = run_peer_and_flood_drills(100_000)
+    assert r.suite == "peer_and_flood_drills"
+    assert r.iterations >= 68
+    assert r.failures == 0
+}
+
+test "disk-backed lying-peer drills: AccountStore 1-lamport full+layer steal and HistoryStore contradictory status caches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("breakers-peer-disk-")?
+        defer tmp.close_quiet()
+
+        let r = run_disk_backed_lying_peer_drills(tmp.path())
+        assert r.iterations >= 6
+        assert r.failures == 0
+    }
+}
+
+test "send preflight & simulate reject lying signatures, expired blockhash, duplicate tx, unfunded payer, and conflicting sigVerify+replaceRecentBlockhash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("breakers-peer-send-")?
+        defer tmp.close_quiet()
+
+        let store = accounts.AccountStore.open(std.path.join(tmp.path(), "acct"))?
+        let exact = tap.ExactState.new(500_000, 490_000)
+        let cfg = send.SendConfig.empty()
+
+        let seed = [0x4bu8; 32]
+        let kp = hash.ed25519_from_seed(seed)
+        let payer = codec.Key { bytes: kp.pubkey }
+        let bh_fresh = codec.Key { bytes: hash.sha256(b"fresh-bh") }
+        let bh_stale = codec.Key { bytes: hash.sha256(b"stale-bh") }
+
+        let good_tx = build_signed_wire_tx(seed, 0u8, codec.MEMO_V2_PROGRAM_ID.bytes, bh_fresh.bytes, b"preflight-ok")
+        let stale_tx = build_signed_wire_tx(seed, 0u8, codec.MEMO_V2_PROGRAM_ID.bytes, bh_stale.bytes, b"preflight-stale")
+        let bad_sig_tx = copy_vec_u8(good_tx.view_of())
+        bad_sig_tx[5] = bad_sig_tx[5] ^ 0x80u8
+
+        // 1. Bad Ed25519 signature -> -32003 (ERR_SIG_VERIFY_FAILED).
+        let r_bad_sig = try send.preflight_check_with_chain(bad_sig_tx.view_of(), cfg, store, exact, .None)
+        assert match r_bad_sig { .Err(e) => e.code == send.ERR_SIG_VERIFY_FAILED, _ => false }
+
+        // 2. Expired blockhash (age 151 > 150) -> -32002 (BlockhashNotFound).
+        let lv = send.LocalChainView.empty()
+        lv.tip_slot = 500_100
+        lv.exact_slot = 500_000
+        lv.set_blockhash_age(bh_stale, 151)
+        lv.set_blockhash_age(bh_fresh, 5)
+        let r_stale = try send.preflight_check_with_chain(stale_tx.view_of(), cfg, store, exact, .Some(lv.duplicate()))
+        assert match r_stale { .Err(e) => e.code == send.ERR_SEND_PREFLIGHT, _ => false }
+
+        // 3. Fee payer known absent -> -32002 (AccountNotFound).
+        let lv_absent = lv.duplicate()
+        lv_absent.set_exact_account(payer, .None)
+        let r_absent = try send.preflight_check_with_chain(good_tx.view_of(), cfg, store, exact, .Some(lv_absent))
+        assert match r_absent { .Err(e) => e.code == send.ERR_SEND_PREFLIGHT, _ => false }
+
+        // 4. Fee payer known with 4_999 lamports (< 5_000 fee) -> -32002 (InsufficientFundsForFee).
+        let lv_poor = lv.duplicate()
+        lv_poor.set_exact_account(payer, .Some(codec.StoredAccount {
+            lamports: 4_999,
+            owner: codec.SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: std.u64.MAX,
+            data: [],
+        }))
+        let r_poor = try send.preflight_check_with_chain(good_tx.view_of(), cfg, store, exact, .Some(lv_poor))
+        assert match r_poor { .Err(e) => e.code == send.ERR_SEND_PREFLIGHT, _ => false }
+
+        // 5. Already landed tx -> -32002 (AlreadyProcessed).
+        let lv_dup = lv.duplicate()
+        let good_sig = send.extract_first_tx_signature(good_tx.view_of())?
+        lv_dup.record_landed_tx(good_sig, 500_050, .None, true)
+        let r_dup = try send.preflight_check_with_chain(good_tx.view_of(), cfg, store, exact, .Some(lv_dup))
+        assert match r_dup { .Err(e) => e.code == send.ERR_SEND_PREFLIGHT, _ => false }
+
+        // 6. Unknown fee payer with no simulator -> MUST return PreflightOutcome.Unsure (never guesses SureOk!).
+        let r_unsure = send.preflight_check_with_chain(good_tx.view_of(), cfg, store, exact, .Some(lv.duplicate()))?
+        assert r_unsure is send.PreflightOutcome.Unsure { .. }
+
+        // 7. Conflicting simulateTransaction flags (`sigVerify: true` + `replaceRecentBlockhash: true`) -> -32602!
+        let sim_params = codec.JsonValue.Array([
+            .Str(codec.base64_encode(good_tx.view_of())),
+            .Object([
+                ("encoding", .Str("base64")),
+                ("sigVerify", .Bool(true)),
+                ("replaceRecentBlockhash", .Bool(true)),
+            ]),
+        ])
+        let r_sim_conflict = try send.simulate_transaction(sim_params, cfg, store, exact, .Some(lv))
+        assert match r_sim_conflict { .Err(e) => e.code == send.ERR_INVALID_PARAMS, _ => false }
+    }
+}
+
+test "adversarial audit diagnostics: verify documented findings on snapshot Sybils, IPv6/case host_of_peer, manifest-stripped LtHash, and history alternate-slice dispute bypass" {
+    let r = drill_lying_snapshot_peers()
+    assert r.failures == 0
+    for n in r.notes {
+        assert n.starts_with("AUDIT FINDING") || n.starts_with("BUG")
+    }
+    // All 6 lying-peer, Sybil, IPv6 /64, strict LtHash, and dispute-bypass probes must report zero open findings.
+    assert r.notes.len() == 0
+}

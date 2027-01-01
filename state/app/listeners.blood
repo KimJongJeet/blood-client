@@ -1,0 +1,426 @@
+namespace state_app
+
+// Everybody who listens: WebSockets, gRPC streams and the entries of blocks. They have a thread and a loop of their
+// own, so a block that has to be told to many never keeps a question waiting.
+
+/// The most who can listen at a time.
+const MAX_LISTENERS: u64 = 20_000
+/// How many can be on their way from the thread of the questions to this one.
+const NEW_LISTENERS_CAP: u64 = 1_024
+
+/// A request to become a WebSocket: who asks, its key, and the answer if there is no place.
+struct WsWish {
+    peer: str
+    key: str
+    refusal: Vec<u8>
+}
+
+/// What has been told, on its way out. Other threads have made it out of thousands of small pieces, and giving those back takes as long as
+/// telling it. So a thread of its own does that.
+priv enum SpentNotes {
+    Blocks { notes: Vec<HubNotify> }
+    Results { notes: Vec<EngineResultsNotify> }
+}
+
+/// So many can wait there. When it is full the thread of the listeners gives them back itself.
+priv const SPENT_AT_ONCE: u64 = 256
+/// Results that are certain are a minute old already. So many blocks of them wait here while there is something new to tell.
+priv const CERTAIN_WAITING: u64 = 600
+
+priv fn spent_entry(move rx: std.sync.Receiver<SpentNotes>) {
+    while (try rx.recv()) is .Ok(one) { let _ = move one }
+    rx.release()
+}
+
+/// What the health says about the WebSockets.
+priv struct ListenerCounts {
+    ws: streams.WsStats
+}
+
+priv linear struct ListenersArg {
+    poller: std.sys.Poller
+    stop_flag: evloop.StopFlag
+    hub: streams.SubscriptionHub
+    shredstream: streams.ShredstreamHub
+    x_token: str
+    first_slot: u64
+    arrivals: evloop.WakingChannel<MtLiveConn>
+    blocks: evloop.WakingChannel<HubNotify>
+    early: evloop.WakingChannel<SpecLiveEvent>
+    pushes: evloop.WakingChannel<EngineAccountPush>
+    finals: evloop.WakingChannel<FinalityNotify>
+    results: evloop.WakingChannel<EngineResultsNotify>
+    meta_cell: evloop.PublishedCell<LiveMetaView>
+    watched_cell: evloop.PublishedCell<streams.Watched>
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>
+    listening: std.sync.Shared<std.sync.Atomic<u64>>
+    counts: std.sync.Shared<std.sync.Mutex<ListenerCounts>>
+    eng_stats: EngineListenerStats
+}
+
+priv fn release_listeners_arg(move arg: ListenersArg) needs { std.sys.Poll } {
+    let ListenersArg {
+        poller, stop_flag, hub: _, shredstream: _, x_token: _, first_slot: _,
+        arrivals, blocks, early, pushes, finals, results, meta_cell, watched_cell, hist_lock, listening, counts, eng_stats,
+    } = move arg
+    let _ = try std.sys.Poll.close(mut poller)
+    stop_flag.release()
+    arrivals.release()
+    blocks.release()
+    early.release()
+    pushes.release()
+    finals.release()
+    results.release()
+    meta_cell.release()
+    watched_cell.release()
+    std.sync.Shared.release_mutex(move hist_lock)
+    std.sync.Shared.release_atomic(move listening)
+    std.sync.Shared.release_mutex(move counts)
+    eng_stats.release()
+}
+
+/// Sends a connection that is a WebSocket from now on to the thread of the listeners.
+priv fn hand_over(move conn: MtLiveConn, mut poller: std.sys.Poller, arrivals: evloop.WakingSink<MtLiveConn>) needs { std.sys.Net, std.sys.Poll } {
+    let fd = conn.fd
+    let _ = try std.sys.Poll.deregister(mut poller, fd)
+    if arrivals.try_send(move conn).is_err() { close_raw_fd(fd) }
+}
+
+/// A connection that only asks has nothing to give back but its place.
+priv fn close_http_conn(move conn: MtLiveConn, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Poll.deregister(mut poller, conn.fd)
+    close_raw_fd(conn.fd)
+}
+
+/// Answers the request of a new WebSocket. `false`: the connection is over.
+priv fn welcome_ws(mut conn: MtLiveConn, mut hub: streams.SubscriptionHub, watched_cell: evloop.PublishedCell<streams.Watched>) -> bool {
+    let .Some(wish) = std.mem.replace(mut conn.ws_wish, .None) else { return false }
+    match try hub.register_socket(wish.peer) {
+        .Ok(id) => {
+            conn.ws_client_id = id
+            conn.outbox.push_bytes(http.ws_upgrade_response_bytes(wish.key).view_of())
+            if conn.inbox.is_empty() { return true }
+            let is_alive = mt_process_ws_conn(mut conn, mut hub)
+            sync_watched_targets_cell(hub, watched_cell)
+            is_alive
+        },
+        .Err(_) => {
+            conn.outbox.push_bytes(wish.refusal.view_of())
+            conn.closing_after_flush = true
+            true
+        },
+    }
+}
+
+priv fn listeners_entry(move arg: ListenersArg) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads } {
+    let ListenersArg {
+        poller, stop_flag, hub, shredstream, x_token, first_slot,
+        arrivals, blocks, early, pushes, finals, results, meta_cell, watched_cell, hist_lock, listening, counts, eng_stats,
+    } = move arg
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    defer stop_flag.release()
+    defer arrivals.release()
+    defer blocks.release()
+    defer early.release()
+    defer pushes.release()
+    defer finals.release()
+    defer results.release()
+    defer meta_cell.release()
+    defer watched_cell.release()
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_atomic(move listening)
+    defer std.sync.Shared.release_mutex(move counts)
+    defer eng_stats.release()
+
+    let read_interest = std.sys.Interest.of(.Readable)
+    let conns: std.Map<i32, MtLiveConn> = std.Map.new()
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(128)
+    let ws_count: u64 = 0u64
+    let grpc_count: u64 = 0u64
+    let grpc_mgr = streams.GrpcStreamManager.new()
+    let tracker = streams.StreamResultsTracker.new(first_slot)
+    let last_ping_ns: u64 = std.sys.Clock.now()
+    // Whether anybody waits for certain results, as the judge knows it, and how many blocks of them the clients have
+    // not taken yet.
+    let results_wanted = true
+    let certain_open: u64 = 0u64
+    let certain: std.VecDeque<EngineResultsNotify> = std.VecDeque.new()
+    let told: u64 = 0u64
+    let spent_ch = std.sync.Channel.new<SpentNotes>(SPENT_AT_ONCE)
+    let spent_tx = spent_ch.sink()
+    let spent_rx = spent_ch.with_receiver { r => r.share() }
+    let sweeper: Option<std.sys.Thread<()>> = match std.sys.Thread.spawn(
+        move spent_rx,
+        std.sys.Thread.Options { name: .Some("spent"), stack_bytes: .None },
+        spent_entry,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: rx, .. }) => {
+            rx.release()
+            .None
+        },
+    }
+
+    loop {
+        if stop_flag.is_stopped() { break }
+        let _ = try std.sys.Poll.wait(mut poller, mut ready, .Some(if certain.is_empty() { MT_POLL_TICK_NS } else { 0u64 }))
+        if stop_flag.is_stopped() { break }
+        let now_ns = std.sys.Clock.now()
+        let wall_ns = clock_wall_ns()
+
+        for i in 0u64..ready.len() {
+            let tok = ready[i].token.raw
+            if tok >= MT_FIRST_CONN_TOKEN && tok != std.sys.WAKE_TOKEN.raw {
+                let cfd = (tok - MT_FIRST_CONN_TOKEN).to_i32()
+                let .Some(conn) = conns.remove(cfd) else { continue }
+                let keep = true
+                if conn.has_pending_write() {
+                    keep = mt_conn_nb_flush(mut conn, mut poller, now_ns)
+                }
+                if keep && !conn.closing_after_flush {
+                    let read_ok = mt_conn_nb_read(mut conn, now_ns)
+                    if !conn.inbox.is_empty() {
+                        if conn.mode == .WebSocket {
+                            keep = mt_process_ws_conn(mut conn, mut hub)
+                            sync_watched_targets_cell(hub, watched_cell)
+                        } else {
+                            conn.grpc.process_inbox(
+                                mut conn.inbox,
+                                mut conn.outbox,
+                                x_token,
+                                conn.peer_ip,
+                                meta_cell,
+                                mut hub,
+                                mut grpc_mgr,
+                                mut shredstream,
+                                watched_cell,
+                                wall_ns,
+                            )
+                            if conn.grpc.closed { conn.closing_after_flush = true }
+                        }
+                    }
+                    if !read_ok && !conn.has_pending_write() {
+                        keep = false
+                    } else if !read_ok {
+                        conn.closing_after_flush = true
+                    }
+                }
+                if keep && conn.has_pending_write() {
+                    keep = mt_conn_nb_flush(mut conn, mut poller, now_ns)
+                }
+                if keep {
+                    conns.insert(cfd, move conn)
+                } else {
+                    if conn.mode == .WebSocket { ws_count = ws_count.saturating_sub(1u64) } else { grpc_count = grpc_count.saturating_sub(1u64) }
+                    mt_close_conn(move conn, mut hub, mut grpc_mgr, mut shredstream, watched_cell, mut poller)
+                }
+            }
+        }
+        ready.clear()
+
+        // Those who have come since the last round.
+        let fresh: Vec<MtLiveConn> = []
+        let _ = arrivals.drain(mut fresh)
+        while (try fresh.pop()) is .Ok(conn) {
+            let cfd = conn.fd
+            let ctok = std.sys.Token { raw: cfd.to_u64() + MT_FIRST_CONN_TOKEN }
+            if conns.len() >= MAX_LISTENERS || (try std.sys.Poll.register(mut poller, cfd, ctok, read_interest)) is .Err(_) {
+                close_raw_fd(cfd)
+                continue
+            }
+            conn.want_write = false
+            let is_grpc = conn.mode == .GrpcH2
+            if (is_grpc || welcome_ws(mut conn, mut hub, watched_cell)) && mt_conn_nb_flush(mut conn, mut poller, now_ns) {
+                conns.insert(cfd, move conn)
+                if is_grpc { grpc_count += 1u64 } else { ws_count += 1u64 }
+            } else {
+                mt_close_conn(move conn, mut hub, mut grpc_mgr, mut shredstream, watched_cell, mut poller)
+            }
+        }
+        if told != ws_count + grpc_count {
+            told = ws_count + grpc_count
+            listening.with { a => a.store(told, std.sync.Ordering.Release) }
+        }
+
+        // The judge builds the certain results only while somebody waits for them.
+        let wants_results = hub.wants_logs() || (grpc_count > 0u64 && grpc_mgr.wants_results())
+        if wants_results != results_wanted {
+            results_wanted = wants_results
+            eng_stats.results_wanted.store(if wants_results { 1u64 } else { 0u64 })
+        }
+
+        let notes: Vec<HubNotify> = []
+        let _ = blocks.drain(mut notes)
+        for ni in 0u64..notes.len() {
+            match notes[ni] {
+                .Block { slot: _, blk, txs, votes, fee_slot, fee_samples } => {
+                    hub.fee_oracle.record_block(fee_slot, fee_samples.view_of())
+                    hub.publish_block(blk, txs.view_of())
+                    if !votes.is_empty() {
+                        hub.publish_votes(votes.view_of())
+                    }
+                    if grpc_count > 0u64 {
+                        let hashes: Map<u64, codec.Key> = Map.new()
+                        let ends = grpc_mgr.slots_made_final(blk.slot)
+                        if !ends.is_empty() {
+                            hist_lock.with_mutex { h =>
+                                for end in ends {
+                                    if h.blockhash_at(end) is .Some(bh) { hashes.insert(end, bh) }
+                                }
+                            }
+                        }
+                        grpc_mgr.publish_recorded_block(mut hub, blk, txs.view_of(), !txs.is_empty(), hashes, wall_ns)
+                    }
+                },
+                .EarlySlot { slot, parent_slot } => {
+                    hub.publish_early_slot(slot, parent_slot)
+                    if grpc_count > 0u64 {
+                        grpc_mgr.publish_early_slot(mut hub, slot, parent_slot, wall_ns)
+                    }
+                },
+                .EarlyEntries { slot, entries } => {
+                    shredstream.publish_entries(slot, entries.view_of())
+                },
+                .Layer { slot, changes } => {
+                    hub.publish_layer_changes(slot, changes.view_of())
+                    if grpc_count > 0u64 {
+                        grpc_mgr.publish_account_values(mut hub, changes.view_of(), streams.GrpcAccountsFrom.Layer, wall_ns)
+                    }
+                },
+            }
+        }
+        if !notes.is_empty() { let _ = spent_tx.try_send(.Blocks { notes: move notes }) }
+        let early_evs: Vec<SpecLiveEvent> = []
+        let _ = early.drain(mut early_evs)
+        for ei in 0u64..early_evs.len() {
+            apply_spec_live_event(mut hub, early_evs[ei])
+        }
+        let account_evs: Vec<EngineAccountPush> = []
+        let _ = pushes.drain(mut account_evs)
+        for ai in 0u64..account_evs.len() {
+            let push_ev = account_evs[ai]
+            if grpc_count > 0u64 && !push_ev.changes.is_empty() {
+                let from = if push_ev.is_checked { streams.GrpcAccountsFrom.Checked } else { streams.GrpcAccountsFrom.Sure }
+                grpc_mgr.publish_account_values(mut hub, push_ev.changes.view_of(), from, wall_ns)
+            }
+            apply_engine_account_push(mut hub, push_ev)
+        }
+        let final_evs: Vec<FinalityNotify> = []
+        let _ = finals.drain(mut final_evs)
+        for fi in 0u64..final_evs.len() {
+            hub.publish_final(final_evs[fi].slot)
+        }
+        let result_evs: Vec<EngineResultsNotify> = []
+        if certain.len() < CERTAIN_WAITING { let _ = results.drain(mut result_evs) }
+        let told_now: Vec<EngineResultsNotify> = []
+        for ev in move result_evs {
+            if ev is .CertainBlock { .. } {
+                certain.push_back(move ev)
+                continue
+            }
+            match ev {
+                .AtOnceBlock { slot, txs, sig_errs, places, .. } => {
+                    if !tracker.already_passed(slot) {
+                        let wanted = hub.wants_at_once_ws() || (grpc_count > 0u64 && grpc_mgr.wants_at_once())
+                        if !wanted {
+                            tracker.note_unwanted(slot)
+                        } else {
+                            let empty_skip = streams.StreamPassResult.empty()
+                            tracker.record_at_once(slot, places.view_of())
+                            if grpc_count > 0u64 {
+                                grpc_mgr.publish_engine_results_block(mut hub, slot, txs.view_of(), true, false, empty_skip, wall_ns)
+                            }
+                            hub.publish_result_logs(slot, txs.view_of(), true, false, empty_skip)
+                            hub.publish_at_once_signatures(slot, sig_errs.view_of())
+                        }
+                    }
+                },
+                _ => {},
+            }
+            told_now.push(move ev)
+        }
+        // One block of these in a round, so that what is new never waits for more than one of them.
+        if certain.pop_front() is .Some(ev) {
+            if ev is .CertainBlock { slot, is_finalized, txs, .. } {
+                certain_open += 1u64
+                let skip_proc = tracker.pass(slot)
+                hub.publish_result_logs(slot, txs.view_of(), false, is_finalized, skip_proc)
+                if grpc_count > 0u64 {
+                    grpc_mgr.publish_engine_results_block(mut hub, slot, txs.view_of(), false, is_finalized, skip_proc, wall_ns)
+                }
+            }
+            told_now.push(move ev)
+        }
+        if !told_now.is_empty() { let _ = spent_tx.try_send(.Results { notes: move told_now }) }
+
+        // What waits for each of them goes out, as far as its socket takes it.
+        if now_ns.saturating_sub(last_ping_ns) >= 1_000_000_000u64 {
+            last_ping_ns = now_ns
+            grpc_mgr.send_pings(mut hub, wall_ns)
+        }
+        let is_taken = true
+        let fds = conns.keys()
+        for fi in 0u64..fds.len() {
+            let cfd = fds[fi]
+            let .Some(conn) = conns.remove(cfd) else { continue }
+            let keep = true
+            if conn.mode == .WebSocket {
+                if conn.ws_client_id > 0u64 {
+                    if hub.is_client_cutoff(conn.ws_client_id) {
+                        keep = false
+                    } else {
+                        let pushed = hub.drain_client_messages(conn.ws_client_id)
+                        for pi in 0u64..pushed.len() {
+                            let wire = http.ws_encode_text(pushed[pi])
+                            if conn.outbox.len() + wire.len() > MAX_WS_OUTBOX_FLUSH_BYTES {
+                                keep = false
+                                break
+                            }
+                            conn.outbox.push_bytes(wire.view_of())
+                        }
+                        if keep && conn.has_pending_write() {
+                            keep = mt_conn_nb_flush(mut conn, mut poller, now_ns)
+                        }
+                    }
+                }
+            } else {
+                // As long as the socket takes everything, up to one full queue.
+                let has_more = false
+                for _ in 0u64..16u64 {
+                    has_more = mt_flush_grpc_conn_streams(mut conn, mut hub, mut grpc_mgr, mut shredstream)
+                    if conn.has_pending_write() {
+                        keep = mt_conn_nb_flush(mut conn, mut poller, now_ns)
+                    }
+                    if !keep || !has_more || conn.has_pending_write() { break }
+                }
+                if has_more { is_taken = false }
+            }
+            if keep {
+                if conn.has_pending_write() { is_taken = false }
+                conns.insert(cfd, move conn)
+            } else {
+                if conn.mode == .WebSocket { ws_count = ws_count.saturating_sub(1u64) } else { grpc_count = grpc_count.saturating_sub(1u64) }
+                mt_close_conn(move conn, mut hub, mut grpc_mgr, mut shredstream, watched_cell, mut poller)
+            }
+        }
+        // The judge sends on as soon as the clients have taken what it told.
+        if certain_open > 0u64 && is_taken {
+            let _ = eng_stats.certain_taken.add(certain_open)
+            certain_open = 0u64
+        }
+        let now_ws = hub.stats()
+        counts.with_mutex { mut c => c.ws = now_ws }
+    }
+
+    let open_fds = conns.keys()
+    for i in 0u64..open_fds.len() {
+        if conns.remove(open_fds[i]) is .Some(conn) {
+            mt_close_conn(move conn, mut hub, mut grpc_mgr, mut shredstream, watched_cell, mut poller)
+        }
+    }
+    spent_tx.close()
+    match move sweeper { .Some(t) => t.join(), .None => {} }
+    spent_tx.release()
+    spent_ch.release()
+    told
+}

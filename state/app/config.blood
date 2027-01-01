@@ -1,0 +1,786 @@
+/// Complete environment configuration for `blood-state` (`state_app`).
+/// Preserves every environment variable name, default, parsing rule, and bound from the legacy
+/// Rust `state/src/` service, plus clean fallback aliases (`DATA_DIR`, `RPC_BIND`, `RPC_UNIX_SOCKET`,
+/// `GRPC_BIND`, `SHREDSTREAM_BIND`, `TRUST_PROXY`) so the Blood binary is a 100% drop-in replacement.
+namespace state_app
+
+pub const DEFAULT_STATE_DIR: str = "/data/level3/rocksdb"
+pub const DEFAULT_STATE_HOST: str = "127.0.0.1"
+pub const DEFAULT_STATE_PORT: u16 = 8090
+pub const DEFAULT_NODE_URL: str = "http://127.0.0.1:8080"
+pub const DEFAULT_HISTORY_FREE_GB: u64 = 200
+pub const DEFAULT_SNAPSHOT_LAYER_PAUSE_SECS: f64 = 40.0
+pub const DEFAULT_SNAPSHOT_MIN_SPEED_MBPS: f64 = 15.0
+pub const DEFAULT_SPEC_RING_PATH: str = "/dev/shm/bloodclient/spec-v1.ring"
+pub const DEFAULT_STATE_CACHE_MB: u64 = 4096
+pub const DEFAULT_STATE_HOT_CACHE_MB: u64 = 512
+pub const DEFAULT_STATE_OWNER_TOKEN_CACHE_MB: u64 = 128
+pub const DEFAULT_FASTLOAD_CACHE_MB: u64 = 1024
+pub const DEFAULT_SHREDSTREAM_MAX_SUBS: u64 = 64
+pub const DEFAULT_RPC_RATE_LIMIT_RPS: u64 = 500
+pub const DEFAULT_RPC_RATE_LIMIT_BURST: u64 = 1000
+pub const RATE_LIMIT_MAX_BUCKETS: u64 = 16_384
+pub const DEFAULT_BLOOD_SVM_BIN: str = "/opt/bloodclient/svm"
+pub const DEFAULT_TRACE_MAX_CONCURRENCY: u64 = 8
+pub const DEFAULT_TRACE_MAX_QUEUE: u64 = 32
+pub const DEFAULT_TRACE_QUEUE_WAIT_MS: u64 = 15_000
+pub const DEFAULT_LONG_QUERY_WORKERS: u64 = 4
+pub const DEFAULT_SHORT_HISTORY_WORKERS: u64 = 2
+pub const DEFAULT_VERIFY_WORKERS: u64 = 4
+
+pub const MIN_JITO_TIMEOUT_MS: u64 = 250
+pub const MAX_JITO_TIMEOUT_MS: u64 = 60_000
+pub const MIN_JITO_WRITE_TIMEOUT_MS: u64 = 100
+pub const MAX_JITO_WRITE_TIMEOUT_MS: u64 = 30_000
+pub const MIN_JITO_COOLDOWN_MS: u64 = 100
+pub const MAX_JITO_COOLDOWN_MS: u64 = 60_000
+
+/// Full runtime configuration populated from environment variables and optional CLI overrides.
+pub struct ServerConfig {
+    // Storage & network listeners
+    pub state_dir: str
+    pub host: str
+    pub port: u16
+    pub unix_socket: str
+    pub grpc_addr: str
+    pub grpc_unix_socket: str
+    pub shredstream_addr: str
+    pub trust_proxy: bool
+    pub btap_shm_path: str
+    pub grpc_x_token: str
+    pub send_key: str
+    pub node_url: str
+    pub history_older_url: str
+    pub history_free_gb: u64
+    pub worker_threads: u64
+    pub long_query_workers: u64
+    pub short_history_workers: u64
+    pub fastload_cache_mb: u64
+
+    // Snapshot & layer healing
+    pub snapshot_url: str
+    pub snapshot_peers: Vec<str>
+    pub snapshot_auto: bool
+    pub snapshot_force: bool
+    pub snapshot_layer_dir: str
+    pub snapshot_layer_pause_secs: f64
+    pub snapshot_min_speed_mbps: f64
+    pub snapshot_file: str
+    pub snapshot_dir: str
+    pub snapshot_keep_file: bool
+
+    // Background worker feature flags & cache sizing
+    pub state_heal: bool
+    pub state_results: bool
+    pub state_effects: bool
+    pub state_compressed: bool
+    pub state_tap_early: bool
+    pub spec_ring_path: str
+    pub state_backfill_indexes: bool
+    pub state_cache_mb: u64
+    pub state_hot_cache_mb: u64
+    pub state_owner_token_cache_mb: u64
+    pub state_pin_index_filter: bool
+    pub state_direct_reads: bool
+    pub state_direct_io_compaction: bool
+    pub shredstream_max_subs: u64
+
+    // Shared node-process environment settings (validated at startup)
+    pub verify_workers: u64
+    pub gossip_port: u16
+    pub tvu_port: u16
+
+    // Rate limiting, proof signer, and SVM trace runtime
+    pub rpc_rate_limit_rps: u64
+    pub rpc_rate_limit_burst: u64
+    pub proof_signing_seed: str
+    pub proof_signer_key_file: str
+    pub svm_bin: str
+    pub trace_max_concurrency: u64
+    pub trace_max_queue: u64
+    pub trace_queue_wait_ms: u64
+
+    // Jito Block Engine & BAM relay settings
+    pub jito_uuid: str
+    pub jito_regions: Vec<str>
+    pub jito_timeout_ms: u64
+    pub jito_write_timeout_ms: u64
+    pub jito_cooldown_ms: u64
+    pub jito_bam_enabled: bool
+}
+
+priv fn env_trimmed(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return .None }
+    let t = raw.trim().clone()
+    if t.is_empty() { .None } else { .Some(move t) }
+}
+
+priv fn env_str_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    env_trimmed(name) ?? fallback.clone()
+}
+
+priv fn env_str_primary_or_alias(primary: str, alias: str, fallback: str) -> str needs { std.sys.Env } {
+    match env_trimmed(primary) {
+        .Some(v) => move v,
+        .None => env_trimmed(alias) ?? fallback.clone(),
+    }
+}
+
+pub fn parse_u16_opt(s: str) -> Option<u16> {
+    try {
+        .Some(std.num.parse_u16(s)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn env_u16_or(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
+    let .Some(s) = env_trimmed(name) else { return fallback }
+    parse_u16_opt(s) ?? fallback
+}
+
+priv fn env_u64_or(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(s) = env_trimmed(name) else { return fallback }
+    parse_u64_opt(s) ?? fallback
+}
+
+priv fn env_u64_pos_or(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let v = env_u64_or(name, fallback)
+    if v > 0u64 { v } else { fallback }
+}
+
+priv fn env_u64_range_or(name: str, min_val: u64, max_val: u64, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(s) = env_trimmed(name) else { return fallback }
+    let .Some(v) = parse_u64_opt(s) else { return fallback }
+    if v >= min_val && v <= max_val { v } else { fallback }
+}
+
+pub const MIN_RPC_RATE_LIMIT_RPS_F64: f64 = 0.0001
+pub const MAX_RPC_RATE_LIMIT_RPS: u64 = 1_000_000_000u64
+
+/// Shared strict parser for positive finite rate strings (`BLOOD_RPC_RATE_LIMIT_RPS` and
+/// `BLOOD_RPC_RATE_LIMIT_BURST`), enforcing `min_f <= v <= max_u64` identically across
+/// `ServerConfig.from_env` and `validate_and_describe_startup_env`.
+pub fn parse_rate_u64_strict(raw: str, min_f: f64, max_u64: u64) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if parse_u64_opt(s) is .Some(v) {
+        if v > 0u64 && v <= max_u64 && v.to_f64() >= min_f {
+            return .Some(v)
+        }
+        return .None
+    }
+    match try std.num.parse_f64(s) {
+        .Ok(v) => {
+            if v == v && v >= min_f && v <= max_u64.to_f64() {
+                let floored = v.to_u64()
+                .Some(if floored > 0u64 { floored } else { 1u64 })
+            } else {
+                .None
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Parses a positive finite integer or float string (matching `state/src/http.rs` `f64` rate limit parsing)
+/// into a `>= 1` `u64`, falling back on invalid, NaN, infinite, zero, or out-of-range inputs.
+priv fn env_rate_u64_or(name: str, min_f: f64, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(s) = env_trimmed(name) else { return fallback }
+    parse_rate_u64_strict(s, min_f, MAX_RPC_RATE_LIMIT_RPS) ?? fallback
+}
+
+priv fn env_f64_or(name: str, fallback: f64) -> f64 needs { std.sys.Env } {
+    let .Some(s) = env_trimmed(name) else { return fallback }
+    match try std.num.parse_f64(s) {
+        .Ok(v) => if v == v && v >= 0.0 && v < 1.0e18 { v } else { fallback },
+        .Err(_) => fallback,
+    }
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b | 0x20u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Parses a default-false boolean env flag (`"1"`, `"true"`, `"yes"`, `"on"` enable it).
+priv fn env_bool_default_false(name: str) -> bool needs { std.sys.Env } {
+    let .Some(s) = env_trimmed(name) else { return false }
+    let low = ascii_lower_str(s)
+    low == "1" || low == "true" || low == "yes" || low == "on"
+}
+
+/// Parses a default-true boolean env flag (`"0"`, `"false"`, `"no"`, `"off"` disable it).
+priv fn env_bool_default_true(name: str) -> bool needs { std.sys.Env } {
+    let .Some(s) = env_trimmed(name) else { return true }
+    let low = ascii_lower_str(s)
+    !(low == "0" || low == "false" || low == "no" || low == "off")
+}
+
+/// Splits a comma / semicolon / whitespace delimited env list into non-empty trimmed items.
+pub fn split_env_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs: [u8] = raw
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (bs[i] == ',' || bs[i] == ';' || bs[i] == ' ' || bs[i] == '\t' || bs[i] == '\n' || bs[i] == '\r') {
+            i += 1
+        }
+        let start = i
+        while i < n && !(bs[i] == ',' || bs[i] == ';' || bs[i] == ' ' || bs[i] == '\t' || bs[i] == '\n' || bs[i] == '\r') {
+            i += 1
+        }
+        if i > start {
+            out.push(raw[start..i].clone())
+        }
+    }
+    out
+}
+
+pub fn trim_trailing_slash_str(s: str) -> str {
+    let bs: [u8] = s
+    let end = bs.len()
+    while end > 0u64 && bs[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// Resolves shorthand Jito region codes (`ams`, `ny`, `tokyo`, `lon`, `fra`) to full URLs while
+/// preserving explicit `http://` / `https://` base URLs with trailing slashes stripped.
+pub fn resolve_jito_region_url(raw: str) -> str {
+    let trimmed = trim_trailing_slash_str(raw.trim().clone())
+    let low = ascii_lower_str(trimmed)
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return move trimmed
+    }
+    if low == "amsterdam" || low == "ams" { return send.JITO_REGIONS[0].clone() }
+    if low == "london" || low == "lon" { return send.JITO_REGIONS[1].clone() }
+    if low == "frankfurt" || low == "fra" { return send.JITO_REGIONS[2].clone() }
+    if low == "ny" || low == "newyork" || low == "new-york" { return send.JITO_REGIONS[3].clone() }
+    if low == "tokyo" || low == "tyo" { return send.JITO_REGIONS[4].clone() }
+    move trimmed
+}
+
+priv fn default_jito_regions_vec() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(5)
+    for r in send.JITO_REGIONS {
+        out.push(r.clone())
+    }
+    out
+}
+
+priv fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+/// Splits `host:port` or `[ipv6]:port` into `(host, port)`.
+pub fn parse_bind_host_port(addr: str) -> Option<(str, u16)> {
+    let t = addr.trim()
+    if t.is_empty() { return .None }
+    let bs: [u8] = t
+    let colon: u64 = bs.len()
+    let i = bs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == ':' {
+            colon = i
+            break
+        }
+    }
+    if colon == 0u64 || colon + 1u64 >= bs.len() { return .None }
+    let host_raw = t[0u64..colon].clone()
+    let host = if host_raw.len() >= 2u64 && host_raw.byte(0) == '[' && host_raw.byte(host_raw.len() - 1) == ']' {
+        host_raw[1u64..(host_raw.len() - 1)].clone()
+    } else {
+        move host_raw
+    }
+    let port_str = t[(colon + 1u64)..bs.len()].clone()
+    let .Some(port) = parse_u16_opt(port_str) else { return .None }
+    .Some((move host, port))
+}
+
+/// Constructs a clean default `ServerConfig` rooted at `state_dir` without reading OS env vars.
+pub fn ServerConfig.default_with_dir(state_dir: str) -> ServerConfig {
+    ServerConfig {
+        state_dir: state_dir.clone(),
+        host: DEFAULT_STATE_HOST,
+        port: DEFAULT_STATE_PORT,
+        unix_socket: "",
+        grpc_addr: "",
+        grpc_unix_socket: "",
+        shredstream_addr: "",
+        trust_proxy: true,
+        btap_shm_path: "",
+        grpc_x_token: "",
+        send_key: "",
+        node_url: "",
+        history_older_url: "",
+        history_free_gb: DEFAULT_HISTORY_FREE_GB,
+        worker_threads: 0u64,
+        long_query_workers: DEFAULT_LONG_QUERY_WORKERS,
+        short_history_workers: DEFAULT_SHORT_HISTORY_WORKERS,
+        fastload_cache_mb: DEFAULT_FASTLOAD_CACHE_MB,
+
+        snapshot_url: "",
+        snapshot_peers: [],
+        snapshot_auto: false,
+        snapshot_force: false,
+        snapshot_layer_dir: "",
+        snapshot_layer_pause_secs: DEFAULT_SNAPSHOT_LAYER_PAUSE_SECS,
+        snapshot_min_speed_mbps: DEFAULT_SNAPSHOT_MIN_SPEED_MBPS,
+        snapshot_file: "",
+        snapshot_dir: "",
+        snapshot_keep_file: false,
+
+        state_heal: true,
+        state_results: true,
+        state_effects: true,
+        state_compressed: true,
+        state_tap_early: false,
+        spec_ring_path: DEFAULT_SPEC_RING_PATH,
+        state_backfill_indexes: false,
+        state_cache_mb: DEFAULT_STATE_CACHE_MB,
+        state_hot_cache_mb: DEFAULT_STATE_HOT_CACHE_MB,
+        state_owner_token_cache_mb: DEFAULT_STATE_OWNER_TOKEN_CACHE_MB,
+        state_pin_index_filter: false,
+        state_direct_reads: false,
+        state_direct_io_compaction: false,
+        shredstream_max_subs: DEFAULT_SHREDSTREAM_MAX_SUBS,
+        verify_workers: DEFAULT_VERIFY_WORKERS,
+        gossip_port: 0u16,
+        tvu_port: 0u16,
+
+        rpc_rate_limit_rps: DEFAULT_RPC_RATE_LIMIT_RPS,
+        rpc_rate_limit_burst: DEFAULT_RPC_RATE_LIMIT_BURST,
+        proof_signing_seed: "",
+        proof_signer_key_file: "",
+        svm_bin: DEFAULT_BLOOD_SVM_BIN,
+        trace_max_concurrency: DEFAULT_TRACE_MAX_CONCURRENCY,
+        trace_max_queue: DEFAULT_TRACE_MAX_QUEUE,
+        trace_queue_wait_ms: DEFAULT_TRACE_QUEUE_WAIT_MS,
+
+        jito_uuid: "",
+        jito_regions: default_jito_regions_vec(),
+        jito_timeout_ms: send.DEFAULT_JITO_REQUEST_TIMEOUT_MS,
+        jito_write_timeout_ms: send.DEFAULT_JITO_WRITE_TIMEOUT_MS,
+        jito_cooldown_ms: send.DEFAULT_JITO_RATE_LIMIT_COOLDOWN_MS,
+        jito_bam_enabled: true,
+    }
+}
+
+/// Deep-clones a `ServerConfig`.
+pub fn ServerConfig.duplicate(c: ServerConfig) -> ServerConfig {
+    ServerConfig {
+        state_dir: c.state_dir.clone(),
+        host: c.host.clone(),
+        port: c.port,
+        unix_socket: c.unix_socket.clone(),
+        grpc_addr: c.grpc_addr.clone(),
+        grpc_unix_socket: c.grpc_unix_socket.clone(),
+        shredstream_addr: c.shredstream_addr.clone(),
+        trust_proxy: c.trust_proxy,
+        btap_shm_path: c.btap_shm_path.clone(),
+        grpc_x_token: c.grpc_x_token.clone(),
+        send_key: c.send_key.clone(),
+        node_url: c.node_url.clone(),
+        history_older_url: c.history_older_url.clone(),
+        history_free_gb: c.history_free_gb,
+        worker_threads: c.worker_threads,
+        long_query_workers: c.long_query_workers,
+        short_history_workers: c.short_history_workers,
+        fastload_cache_mb: c.fastload_cache_mb,
+
+        snapshot_url: c.snapshot_url.clone(),
+        snapshot_peers: clone_str_vec(c.snapshot_peers.view_of()),
+        snapshot_auto: c.snapshot_auto,
+        snapshot_force: c.snapshot_force,
+        snapshot_layer_dir: c.snapshot_layer_dir.clone(),
+        snapshot_layer_pause_secs: c.snapshot_layer_pause_secs,
+        snapshot_min_speed_mbps: c.snapshot_min_speed_mbps,
+        snapshot_file: c.snapshot_file.clone(),
+        snapshot_dir: c.snapshot_dir.clone(),
+        snapshot_keep_file: c.snapshot_keep_file,
+
+        state_heal: c.state_heal,
+        state_results: c.state_results,
+        state_effects: c.state_effects,
+        state_compressed: c.state_compressed,
+        state_tap_early: c.state_tap_early,
+        spec_ring_path: c.spec_ring_path.clone(),
+        state_backfill_indexes: c.state_backfill_indexes,
+        state_cache_mb: c.state_cache_mb,
+        state_hot_cache_mb: c.state_hot_cache_mb,
+        state_owner_token_cache_mb: c.state_owner_token_cache_mb,
+        state_pin_index_filter: c.state_pin_index_filter,
+        state_direct_reads: c.state_direct_reads,
+        state_direct_io_compaction: c.state_direct_io_compaction,
+        shredstream_max_subs: c.shredstream_max_subs,
+        verify_workers: c.verify_workers,
+        gossip_port: c.gossip_port,
+        tvu_port: c.tvu_port,
+
+        rpc_rate_limit_rps: c.rpc_rate_limit_rps,
+        rpc_rate_limit_burst: c.rpc_rate_limit_burst,
+        proof_signing_seed: c.proof_signing_seed.clone(),
+        proof_signer_key_file: c.proof_signer_key_file.clone(),
+        svm_bin: c.svm_bin.clone(),
+        trace_max_concurrency: c.trace_max_concurrency,
+        trace_max_queue: c.trace_max_queue,
+        trace_queue_wait_ms: c.trace_queue_wait_ms,
+
+        jito_uuid: c.jito_uuid.clone(),
+        jito_regions: clone_str_vec(c.jito_regions.view_of()),
+        jito_timeout_ms: c.jito_timeout_ms,
+        jito_write_timeout_ms: c.jito_write_timeout_ms,
+        jito_cooldown_ms: c.jito_cooldown_ms,
+        jito_bam_enabled: c.jito_bam_enabled,
+    }
+}
+
+/// Resolves the snapshot download directory (`SNAPSHOT_DIR` or `<parent(state_dir)>/snapshot`).
+pub fn ServerConfig.resolved_snapshot_dir(c: ServerConfig) -> str {
+    if !c.snapshot_dir.is_empty() {
+        return c.snapshot_dir.clone()
+    }
+    if (try std.path.parent(c.state_dir)) is .Ok(parent) {
+        if !parent.is_empty() {
+            return std.path.join(parent, "snapshot")
+        }
+    }
+    std.path.join(c.state_dir, "snapshot")
+}
+
+/// Resolves the incremental layer directory (`SNAPSHOT_LAYER_DIR` or `<parent(state_dir)>/layers`).
+pub fn ServerConfig.resolved_layer_dir(c: ServerConfig) -> str {
+    if !c.snapshot_layer_dir.is_empty() {
+        return c.snapshot_layer_dir.clone()
+    }
+    if (try std.path.parent(c.state_dir)) is .Ok(parent) {
+        if !parent.is_empty() {
+            return std.path.join(parent, "layers")
+        }
+    }
+    std.path.join(c.state_dir, "layers")
+}
+
+/// Reads ALL environment variables preserved from legacy Rust `state/src/` plus clean fallback aliases.
+pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } {
+    let state_dir = env_str_primary_or_alias("STATE_DIR", "DATA_DIR", DEFAULT_STATE_DIR)
+
+    let default_host: str = DEFAULT_STATE_HOST
+    let default_port: u16 = DEFAULT_STATE_PORT
+    if env_trimmed("RPC_BIND") is .Some(bind_s) {
+        if parse_bind_host_port(bind_s) is .Some((bh, bp)) {
+            default_host = move bh
+            default_port = bp
+        }
+    }
+    let host = env_str_or("STATE_HOST", default_host)
+    let port = env_u16_or("STATE_PORT", default_port)
+    let unix_socket = env_str_primary_or_alias("STATE_UNIX_SOCKET", "RPC_UNIX_SOCKET", "")
+    let grpc_addr = env_str_primary_or_alias("STATE_GRPC_ADDR", "GRPC_BIND", "")
+    let grpc_unix_socket = env_str_or("STATE_GRPC_UNIX_SOCKET", "")
+    let shredstream_addr = env_str_or("SHREDSTREAM_BIND", "")
+    let trust_proxy = env_bool_default_true("TRUST_PROXY")
+    let btap_shm_path = env_str_or("BTAP_SHM_PATH", "")
+    let grpc_x_token = env_str_or("GRPC_X_TOKEN", "")
+    let send_key = env_str_or("SEND_KEY", "")
+    let node_url = env_str_or("NODE_URL", DEFAULT_NODE_URL)
+    let history_older_url = match env_trimmed("HISTORY_OLDER_URL") {
+        .Some(u) => trim_trailing_slash_str(u),
+        .None => "",
+    }
+    let history_free_gb = env_u64_or("HISTORY_FREE_GB", DEFAULT_HISTORY_FREE_GB)
+    let worker_threads = env_u64_or("TOKIO_WORKER_THREADS", 0u64)
+    let long_query_workers = env_u64_range_or("STATE_LONG_WORKERS", 1u64, 32u64, DEFAULT_LONG_QUERY_WORKERS)
+    let short_history_workers = env_u64_range_or("STATE_SHORT_WORKERS", 1u64, 16u64, DEFAULT_SHORT_HISTORY_WORKERS)
+    let fastload_cache_mb = env_u64_pos_or("FASTLOAD_CACHE_MB", DEFAULT_FASTLOAD_CACHE_MB)
+
+    let snapshot_url = env_str_or("SNAPSHOT_URL", "")
+    let snapshot_peers = match env_trimmed("SNAPSHOT_PEERS") {
+        .Some(raw) => split_env_list(raw),
+        .None => [],
+    }
+    let snapshot_auto = env_bool_default_false("SNAPSHOT_AUTO")
+    let snapshot_force = env_bool_default_false("SNAPSHOT_FORCE")
+    let snapshot_layer_dir = env_str_or("SNAPSHOT_LAYER_DIR", "")
+    let raw_pause = env_f64_or("SNAPSHOT_LAYER_PAUSE", DEFAULT_SNAPSHOT_LAYER_PAUSE_SECS)
+    let snapshot_layer_pause_secs = if raw_pause >= 1.0 && raw_pause <= 3600.0 {
+        raw_pause
+    } else {
+        DEFAULT_SNAPSHOT_LAYER_PAUSE_SECS
+    }
+    let raw_min_speed = env_f64_or("SNAPSHOT_MIN_SPEED_MBPS", DEFAULT_SNAPSHOT_MIN_SPEED_MBPS)
+    let snapshot_min_speed_mbps = if raw_min_speed > 0.0 {
+        raw_min_speed
+    } else {
+        DEFAULT_SNAPSHOT_MIN_SPEED_MBPS
+    }
+    let snapshot_file = env_str_or("SNAPSHOT_FILE", "")
+    let snapshot_dir = env_str_or("SNAPSHOT_DIR", "")
+    let snapshot_keep_file = env_bool_default_false("SNAPSHOT_KEEP_FILE")
+
+    let state_heal = env_bool_default_true("STATE_HEAL")
+    let state_results = env_bool_default_true("STATE_RESULTS")
+    let state_effects = env_bool_default_true("STATE_EFFECTS")
+    let state_compressed = env_bool_default_true("STATE_COMPRESSED")
+    let state_tap_early = env_bool_default_false("STATE_TAP_EARLY")
+    let spec_ring_path = env_str_or("STATE_SPEC_RING_PATH", DEFAULT_SPEC_RING_PATH)
+    let state_backfill_indexes = env_bool_default_false("STATE_BACKFILL_INDEXES")
+    let state_cache_mb = env_u64_or("STATE_CACHE_MB", DEFAULT_STATE_CACHE_MB)
+    let state_hot_cache_mb = env_u64_pos_or("STATE_HOT_CACHE_MB", DEFAULT_STATE_HOT_CACHE_MB)
+    let default_owner_tok_mb: u64 = if state_hot_cache_mb >= 2048u64 { 512u64 } else { 128u64 }
+    let state_owner_token_cache_mb = env_u64_pos_or("STATE_OWNER_TOKEN_CACHE_MB", default_owner_tok_mb)
+    let state_pin_index_filter = env_bool_default_false("STATE_PIN_INDEX_FILTER")
+    let state_direct_reads = env_bool_default_false("STATE_DIRECT_READS")
+    let state_direct_io_compaction = env_bool_default_false("STATE_DIRECT_IO_COMPACTION")
+    let shredstream_max_subs = env_u64_pos_or("STATE_SHREDSTREAM_MAX_SUBS", DEFAULT_SHREDSTREAM_MAX_SUBS)
+    let verify_workers = env_u64_or("VERIFY_WORKERS", DEFAULT_VERIFY_WORKERS)
+    let gossip_port = env_u16_or("GOSSIP_PORT", 0u16)
+    let tvu_port = env_u16_or("TVU_PORT", 0u16)
+
+    let rps = env_rate_u64_or("BLOOD_RPC_RATE_LIMIT_RPS", MIN_RPC_RATE_LIMIT_RPS_F64, DEFAULT_RPC_RATE_LIMIT_RPS)
+    let default_burst = rps.saturating_mul(2u64)
+    let burst = env_rate_u64_or("BLOOD_RPC_RATE_LIMIT_BURST", 1.0, default_burst)
+
+    let proof_signing_seed = env_str_or("BLOOD_PROOF_SIGNING_SEED", "")
+    let proof_signer_key_file = env_str_or("BLOOD_PROOF_SIGNER_KEY_FILE", "")
+    let svm_bin = env_str_or("BLOOD_SVM_BIN", DEFAULT_BLOOD_SVM_BIN)
+    let trace_max_concurrency = env_u64_pos_or("BLOOD_TRACE_MAX_CONCURRENCY", DEFAULT_TRACE_MAX_CONCURRENCY)
+    let trace_max_queue = env_u64_or("BLOOD_TRACE_MAX_QUEUE", DEFAULT_TRACE_MAX_QUEUE)
+    let trace_queue_wait_ms = env_u64_pos_or("BLOOD_TRACE_QUEUE_WAIT_MS", DEFAULT_TRACE_QUEUE_WAIT_MS)
+
+    let jito_uuid = env_str_or("JITO_UUID", "")
+    let jito_regions: Vec<str> = match env_trimmed("JITO_REGIONS") {
+        .Some(raw) => {
+            let parsed = split_env_list(raw)
+            let cleaned: Vec<str> = Vec.with_capacity(parsed.len())
+            for item in parsed {
+                let s = trim_trailing_slash_str(item)
+                if !s.is_empty() { cleaned.push(move s) }
+            }
+            if cleaned.is_empty() { default_jito_regions_vec() } else { move cleaned }
+        },
+        .None => default_jito_regions_vec(),
+    }
+    let jito_timeout_ms = env_u64_range_or(
+        "JITO_TIMEOUT_MS",
+        MIN_JITO_TIMEOUT_MS,
+        MAX_JITO_TIMEOUT_MS,
+        send.DEFAULT_JITO_REQUEST_TIMEOUT_MS,
+    )
+    let jito_write_timeout_ms = env_u64_range_or(
+        "JITO_WRITE_TIMEOUT_MS",
+        MIN_JITO_WRITE_TIMEOUT_MS,
+        MAX_JITO_WRITE_TIMEOUT_MS,
+        send.DEFAULT_JITO_WRITE_TIMEOUT_MS,
+    )
+    let jito_cooldown_ms = env_u64_range_or(
+        "JITO_COOLDOWN_MS",
+        MIN_JITO_COOLDOWN_MS,
+        MAX_JITO_COOLDOWN_MS,
+        send.DEFAULT_JITO_RATE_LIMIT_COOLDOWN_MS,
+    )
+    let jito_bam_enabled = env_bool_default_true("JITO_BAM_ENABLED")
+
+    ServerConfig {
+        state_dir: move state_dir,
+        host: move host,
+        port,
+        unix_socket: move unix_socket,
+        grpc_addr: move grpc_addr,
+        grpc_unix_socket: move grpc_unix_socket,
+        shredstream_addr: move shredstream_addr,
+        trust_proxy,
+        btap_shm_path: move btap_shm_path,
+        grpc_x_token: move grpc_x_token,
+        send_key: move send_key,
+        node_url: move node_url,
+        history_older_url: move history_older_url,
+        history_free_gb,
+        worker_threads,
+        long_query_workers,
+        short_history_workers,
+        fastload_cache_mb,
+
+        snapshot_url: move snapshot_url,
+        snapshot_peers: move snapshot_peers,
+        snapshot_auto,
+        snapshot_force,
+        snapshot_layer_dir: move snapshot_layer_dir,
+        snapshot_layer_pause_secs,
+        snapshot_min_speed_mbps,
+        snapshot_file: move snapshot_file,
+        snapshot_dir: move snapshot_dir,
+        snapshot_keep_file,
+
+        state_heal,
+        state_results,
+        state_effects,
+        state_compressed,
+        state_tap_early,
+        spec_ring_path: move spec_ring_path,
+        state_backfill_indexes,
+        state_cache_mb,
+        state_hot_cache_mb,
+        state_owner_token_cache_mb,
+        state_pin_index_filter,
+        state_direct_reads,
+        state_direct_io_compaction,
+        shredstream_max_subs,
+        verify_workers,
+        gossip_port,
+        tvu_port,
+
+        rpc_rate_limit_rps: rps,
+        rpc_rate_limit_burst: burst,
+        proof_signing_seed: move proof_signing_seed,
+        proof_signer_key_file: move proof_signer_key_file,
+        svm_bin: move svm_bin,
+        trace_max_concurrency,
+        trace_max_queue,
+        trace_queue_wait_ms,
+
+        jito_uuid: move jito_uuid,
+        jito_regions: move jito_regions,
+        jito_timeout_ms,
+        jito_write_timeout_ms,
+        jito_cooldown_ms,
+        jito_bam_enabled,
+    }
+}
+
+/// Converts `ServerConfig` into a `send.SendConfig` for `send.SendEngine` / `send.dispatch_send_method`.
+pub fn ServerConfig.to_send_config(c: ServerConfig) -> send.SendConfig {
+    send.SendConfig {
+        node_url: c.node_url.clone(),
+        send_key: c.send_key.clone(),
+        jito_uuid: c.jito_uuid.clone(),
+        svm_bin: c.svm_bin.clone(),
+    }
+}
+
+/// Converts `ServerConfig` into a `send.JitoConfig` preserving region order, resolving region
+/// shorthands to full Block Engine URLs, and carrying UUID, timeouts, and cooldown.
+pub fn ServerConfig.to_jito_config(c: ServerConfig) -> send.JitoConfig {
+    let regs: Vec<str> = if c.jito_regions.is_empty() {
+        default_jito_regions_vec()
+    } else {
+        let out: Vec<str> = Vec.with_capacity(c.jito_regions.len())
+        for i in 0u64..c.jito_regions.len() {
+            out.push(resolve_jito_region_url(c.jito_regions[i]))
+        }
+        move out
+    }
+    let uuid_opt: Option<str> = if c.jito_uuid.trim().is_empty() {
+        .None
+    } else {
+        .Some(c.jito_uuid.trim().clone())
+    }
+    send.JitoConfig {
+        regions: move regs,
+        uuid: move uuid_opt,
+        request_timeout_ms: c.jito_timeout_ms,
+        write_timeout_ms: c.jito_write_timeout_ms,
+        rate_limit_cooldown_ms: c.jito_cooldown_ms,
+        error_cooldown_ms: send.DEFAULT_JITO_ERROR_COOLDOWN_MS,
+        bam_enabled: c.jito_bam_enabled,
+    }
+}
+
+/// Initializes the Tier-2 Ed25519 `proof.ProofSigner` following `state/src/proof.rs` precedence:
+/// 1. `BLOOD_PROOF_SIGNING_SEED` (64-char hex or Base58 32-byte seed)
+/// 2. `BLOOD_PROOF_SIGNER_KEY_FILE` (32 raw bytes or 64 hex / Base58 text)
+/// 3. Persisted `<state_dir>/proof_signer.key` or deterministic SHA-256 fallback seed.
+pub fn ServerConfig.build_proof_signer(c: ServerConfig) -> proof.ProofSigner needs { std.sys.Fs } {
+    if !c.proof_signing_seed.trim().is_empty() {
+        if proof.ProofSigner.from_seed_str(c.proof_signing_seed) is .Some(signer) {
+            return signer
+        }
+    }
+    if !c.proof_signer_key_file.trim().is_empty() {
+        if load_signer_from_key_file(c.proof_signer_key_file) is .Some(signer) {
+            return signer
+        }
+    }
+    if !c.state_dir.is_empty() {
+        let local_key_path = std.path.join(c.state_dir, "proof_signer.key")
+        if load_signer_from_key_file(local_key_path) is .Some(signer) {
+            return signer
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(64 + c.state_dir.len())
+    buf.push_str("BLOOD_STATE_PROOF_SIGNER_V1:")
+    buf.push_str(c.state_dir)
+    let seed = hash.sha256(buf.view_of())
+    proof.ProofSigner.from_seed(seed)
+}
+
+priv fn load_signer_from_key_file(path: str) -> Option<proof.ProofSigner> needs { std.sys.Fs } {
+    let raw_res = try std.sys.Fs.read_regular_bounded(path, 1_024u64)
+    let .Ok(bs) = raw_res else { return .None }
+    let slice = bs.view_of()
+    if slice.len() == 32u64 {
+        let seed: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            seed[i] = slice[i]
+        }
+        return .Some(proof.ProofSigner.from_seed(seed))
+    }
+    if (try std.bytes.to_str(slice)) is .Ok(text) {
+        return proof.ProofSigner.from_seed_str(text)
+    }
+    .None
+}
+
+/// Constant-time secret equality check (delegating to `send.constant_time_eq`).
+pub fn constant_time_secret_eq(provided: str, expected: str) -> bool {
+    send.constant_time_eq(provided, expected)
+}
+
+/// Verifies `X-Send-Key` header in constant time when `expected_key` is configured.
+/// Returns `true` if authorized (or `expected_key` is empty), `false` if missing or mismatched.
+pub fn is_send_key_authorized(headers: [(str, str)], expected_key: str) -> bool {
+    if expected_key.is_empty() {
+        return true
+    }
+    let .Some(provided) = http.header_get(headers, "x-send-key") else {
+        return false
+    }
+    constant_time_secret_eq(provided, expected_key)
+}
+
+/// Verifies `GRPC_X_TOKEN` metadata header (`x-token`) in constant time when `expected_token` is set.
+pub fn is_grpc_token_authorized(headers: [(str, str)], expected_token: str) -> bool {
+    if expected_token.is_empty() {
+        return true
+    }
+    let .Some(provided) = http.header_get(headers, "x-token") else {
+        return false
+    }
+    constant_time_secret_eq(provided, expected_token)
+}

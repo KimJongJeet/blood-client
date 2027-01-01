@@ -1,0 +1,313 @@
+/// Agave bincode `BankSlotDelta` (`snapshots/status_cache`) decoder and exact Solana
+/// `TransactionError` / `InstructionError` JSON formatter (matching `state/src/results.rs`).
+namespace bank
+
+priv const MAX_STATUS_CACHE_SLOTS: u64 = 4_096
+priv const MAX_STATUS_CACHE_HASHES_PER_SLOT: u64 = 65_536
+priv const MAX_STATUS_CACHE_ENTRIES: u64 = 2_000_000
+priv const MAX_BORSH_IO_ERROR_TEXT_LEN: u64 = 1_024
+
+priv const MIN_DELTA_BYTES: u64 = 17
+priv const MIN_HASH_STATUS_BYTES: u64 = 48
+priv const MIN_CACHE_ITEM_BYTES: u64 = 24
+
+priv fn copy_20(src: [u8], off: u64) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        out[i] = src[off + i]
+    }
+    out
+}
+
+priv fn tx_error_unit_name(code: u32) -> Option<str> {
+    match code {
+        0 => .Some("AccountInUse")
+        1 => .Some("AccountLoadedTwice")
+        2 => .Some("AccountNotFound")
+        3 => .Some("ProgramAccountNotFound")
+        4 => .Some("InsufficientFundsForFee")
+        5 => .Some("InvalidAccountForFee")
+        6 => .Some("AlreadyProcessed")
+        7 => .Some("BlockhashNotFound")
+        9 => .Some("CallChainTooDeep")
+        10 => .Some("MissingSignatureForFee")
+        11 => .Some("InvalidAccountIndex")
+        12 => .Some("SignatureFailure")
+        13 => .Some("InvalidProgramForExecution")
+        14 => .Some("SanitizeFailure")
+        15 => .Some("ClusterMaintenance")
+        16 => .Some("AccountBorrowOutstanding")
+        17 => .Some("WouldExceedMaxBlockCostLimit")
+        18 => .Some("UnsupportedVersion")
+        19 => .Some("InvalidWritableAccount")
+        20 => .Some("WouldExceedMaxAccountCostLimit")
+        21 => .Some("WouldExceedAccountDataBlockLimit")
+        22 => .Some("TooManyAccountLocks")
+        23 => .Some("AddressLookupTableNotFound")
+        24 => .Some("InvalidAddressLookupTableOwner")
+        25 => .Some("InvalidAddressLookupTableData")
+        26 => .Some("InvalidAddressLookupTableIndex")
+        27 => .Some("InvalidRentPayingAccount")
+        28 => .Some("WouldExceedMaxVoteCostLimit")
+        29 => .Some("WouldExceedAccountDataTotalLimit")
+        32 => .Some("MaxLoadedAccountsDataSizeExceeded")
+        33 => .Some("InvalidLoadedAccountsDataSizeLimit")
+        34 => .Some("ResanitizationNeeded")
+        36 => .Some("UnbalancedTransaction")
+        37 => .Some("ProgramCacheHitMaxLimit")
+        38 => .Some("CommitCancelled")
+        _ => .None
+    }
+}
+
+priv fn ix_error_unit_name(code: u32) -> Option<str> {
+    match code {
+        0 => .Some("GenericError")
+        1 => .Some("InvalidArgument")
+        2 => .Some("InvalidInstructionData")
+        3 => .Some("InvalidAccountData")
+        4 => .Some("AccountDataTooSmall")
+        5 => .Some("InsufficientFunds")
+        6 => .Some("IncorrectProgramId")
+        7 => .Some("MissingRequiredSignature")
+        8 => .Some("AccountAlreadyInitialized")
+        9 => .Some("UninitializedAccount")
+        10 => .Some("UnbalancedInstruction")
+        11 => .Some("ModifiedProgramId")
+        12 => .Some("ExternalAccountLamportSpend")
+        13 => .Some("ExternalAccountDataModified")
+        14 => .Some("ReadonlyLamportChange")
+        15 => .Some("ReadonlyDataModified")
+        16 => .Some("DuplicateAccountIndex")
+        17 => .Some("ExecutableModified")
+        18 => .Some("RentEpochModified")
+        19 => .Some("NotEnoughAccountKeys")
+        20 => .Some("AccountDataSizeChanged")
+        21 => .Some("AccountNotExecutable")
+        22 => .Some("AccountBorrowFailed")
+        23 => .Some("AccountBorrowOutstanding")
+        24 => .Some("DuplicateAccountOutOfSync")
+        26 => .Some("InvalidError")
+        27 => .Some("ExecutableDataModified")
+        28 => .Some("ExecutableLamportChange")
+        29 => .Some("ExecutableAccountNotRentExempt")
+        30 => .Some("UnsupportedProgramId")
+        31 => .Some("CallDepth")
+        32 => .Some("MissingAccount")
+        33 => .Some("ReentrancyNotAllowed")
+        34 => .Some("MaxSeedLengthExceeded")
+        35 => .Some("InvalidSeeds")
+        36 => .Some("InvalidRealloc")
+        37 => .Some("ComputationalBudgetExceeded")
+        38 => .Some("PrivilegeEscalation")
+        39 => .Some("ProgramEnvironmentSetupFailure")
+        40 => .Some("ProgramFailedToComplete")
+        41 => .Some("ProgramFailedToCompile")
+        42 => .Some("Immutable")
+        43 => .Some("IncorrectAuthority")
+        45 => .Some("AccountNotRentExempt")
+        46 => .Some("InvalidAccountOwner")
+        47 => .Some("ArithmeticOverflow")
+        48 => .Some("UnsupportedSysvar")
+        49 => .Some("IllegalOwner")
+        50 => .Some("MaxAccountsDataAllocationsExceeded")
+        51 => .Some("MaxAccountsExceeded")
+        52 => .Some("MaxInstructionTraceLengthExceeded")
+        53 => .Some("BuiltinProgramsMustConsumeComputeUnits")
+        _ => .None
+    }
+}
+
+/// Appends the JSON representation of a bincode `InstructionError` starting at `pos` into `out`.
+priv fn decode_instruction_error_into(
+    raw: [u8],
+    mut pos: u64,
+    mut out: std.bytes.Bytes,
+) fails { BankError } {
+    let .Some(code) = cur_read_u32_le(raw, mut pos) else {
+        fail BankError.MalformedStatusCache { msg: "truncated InstructionError discriminant" }
+    }
+    if code == 25 {
+        let .Some(custom_code) = cur_read_u32_le(raw, mut pos) else {
+            fail BankError.MalformedStatusCache { msg: "truncated InstructionError::Custom code" }
+        }
+        out.push_str("{\"Custom\":")
+        out.push_u64(custom_code.to_u64())
+        out.push_byte('}')
+        return
+    }
+    if code == 44 {
+        // Older validators write a bincode `String` (u64 LE len <= 1024 + UTF-8 bytes) after tag 44;
+        // newer validators serialize `BorshIoError` as a unit variant with no trailing text.
+        if raw.len() - pos >= 8 {
+            let text_len = std.bytes.load_u64_le(raw, pos)
+            if text_len <= MAX_BORSH_IO_ERROR_TEXT_LEN && raw.len() - pos - 8 >= text_len {
+                let text_start = pos + 8
+                let text_end = text_start + text_len
+                let slice = raw[text_start..text_end]
+                if std.bytes.is_valid_utf8(slice) {
+                    pos = text_end
+                    out.push_str("{\"BorshIoError\":")
+                    std.json.push_str_bytes(mut out, slice)
+                    out.push_byte('}')
+                    return
+                }
+            }
+        }
+        out.push_str("\"BorshIoError\"")
+        return
+    }
+    let .Some(name) = ix_error_unit_name(code) else {
+        fail BankError.MalformedStatusCache { msg: "unknown InstructionError variant" }
+    }
+    out.push_byte('"')
+    out.push_str(name)
+    out.push_byte('"')
+}
+
+/// Decodes one bincode `TransactionError` starting at `pos` into its exact Solana JSON string.
+pub fn decode_transaction_error_json(raw: [u8], mut pos: u64) -> str fails { BankError } {
+    let .Some(code) = cur_read_u32_le(raw, mut pos) else {
+        fail BankError.MalformedStatusCache { msg: "truncated TransactionError discriminant" }
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    if code == 8 {
+        let .Some(ix_idx) = cur_read_u8(raw, mut pos) else {
+            fail BankError.MalformedStatusCache { msg: "truncated InstructionError index" }
+        }
+        out.push_str("{\"InstructionError\":[")
+        out.push_u64(ix_idx.to_u64())
+        out.push_byte(',')
+        decode_instruction_error_into(raw, mut pos, mut out)?
+        out.push_str("]}")
+    } else if code == 30 {
+        let .Some(ix_idx) = cur_read_u8(raw, mut pos) else {
+            fail BankError.MalformedStatusCache { msg: "truncated DuplicateInstruction index" }
+        }
+        out.push_str("{\"DuplicateInstruction\":")
+        out.push_u64(ix_idx.to_u64())
+        out.push_byte('}')
+    } else if code == 31 {
+        let .Some(acct_idx) = cur_read_u8(raw, mut pos) else {
+            fail BankError.MalformedStatusCache { msg: "truncated InsufficientFundsForRent account_index" }
+        }
+        out.push_str("{\"InsufficientFundsForRent\":{\"account_index\":")
+        out.push_u64(acct_idx.to_u64())
+        out.push_str("}}")
+    } else if code == 35 {
+        let .Some(acct_idx) = cur_read_u8(raw, mut pos) else {
+            fail BankError.MalformedStatusCache { msg: "truncated ProgramExecutionTemporarilyRestricted account_index" }
+        }
+        out.push_str("{\"ProgramExecutionTemporarilyRestricted\":{\"account_index\":")
+        out.push_u64(acct_idx.to_u64())
+        out.push_str("}}")
+    } else {
+        let .Some(name) = tx_error_unit_name(code) else {
+            fail BankError.MalformedStatusCache { msg: "unknown TransactionError variant" }
+        }
+        out.push_byte('"')
+        out.push_str(name)
+        out.push_byte('"')
+    }
+    out.into_str() catch {
+        _ => fail BankError.MalformedStatusCache { msg: "invalid UTF-8 in formatted TransactionError JSON" }
+    }
+}
+
+/// Decodes Agave's bincode `snapshots/status_cache` (`Vec<BankSlotDelta>`), returning all rooted
+/// slot entries with exact Solana JSON error formatting and strict bounds checking.
+priv fn parse_status_cache_impl(raw: [u8]) -> Vec<StatusCacheEntry> fails { BankError } {
+    let pos: u64 = 0
+    let .Some(num_deltas) = cur_read_u64_le(raw, mut pos) else {
+        fail BankError.MalformedStatusCache { msg: "truncated status cache delta count" }
+    }
+    if num_deltas > MAX_STATUS_CACHE_SLOTS {
+        fail BankError.MalformedStatusCache { msg: "status cache slot delta count exceeds limit" }
+    }
+    let .Some(min_deltas_bytes) = checked_mul(num_deltas, MIN_DELTA_BYTES) else {
+        fail BankError.MalformedStatusCache { msg: "status cache delta count overflow" }
+    }
+    if raw.len() - pos < min_deltas_bytes {
+        fail BankError.MalformedStatusCache { msg: "status cache truncated before delta entries" }
+    }
+
+    let out: Vec<StatusCacheEntry> = []
+    for _ in 0..num_deltas {
+        let .Some(slot) = cur_read_u64_le(raw, mut pos) else {
+            fail BankError.MalformedStatusCache { msg: "truncated status cache slot" }
+        }
+        let .Some(is_root_byte) = cur_read_u8(raw, mut pos) else {
+            fail BankError.MalformedStatusCache { msg: "truncated status cache is_root flag" }
+        }
+        if is_root_byte > 1 {
+            fail BankError.MalformedStatusCache { msg: "invalid status cache is_root bool byte" }
+        }
+        let is_root = is_root_byte == 1
+
+        let .Some(num_hashes) = cur_read_u64_le(raw, mut pos) else {
+            fail BankError.MalformedStatusCache { msg: "truncated status cache hash list length" }
+        }
+        if num_hashes > MAX_STATUS_CACHE_HASHES_PER_SLOT {
+            fail BankError.MalformedStatusCache { msg: "status cache hash count exceeds limit" }
+        }
+        let .Some(min_hashes_bytes) = checked_mul(num_hashes, MIN_HASH_STATUS_BYTES) else {
+            fail BankError.MalformedStatusCache { msg: "status cache hash count overflow" }
+        }
+        if raw.len() - pos < min_hashes_bytes {
+            fail BankError.MalformedStatusCache { msg: "status cache truncated in hash entries" }
+        }
+
+        for _ in 0..num_hashes {
+            let .Some(blockhash) = cur_read_key(raw, mut pos) else {
+                fail BankError.MalformedStatusCache { msg: "truncated status cache blockhash" }
+            }
+            let .Some(_status_index) = cur_read_u64_le(raw, mut pos) else {
+                fail BankError.MalformedStatusCache { msg: "truncated status cache status_index" }
+            }
+            let .Some(num_entries) = cur_read_u64_le(raw, mut pos) else {
+                fail BankError.MalformedStatusCache { msg: "truncated status cache entry count" }
+            }
+            if num_entries > MAX_STATUS_CACHE_ENTRIES {
+                fail BankError.MalformedStatusCache { msg: "status cache entry count exceeds limit" }
+            }
+            let .Some(min_items_bytes) = checked_mul(num_entries, MIN_CACHE_ITEM_BYTES) else {
+                fail BankError.MalformedStatusCache { msg: "status cache entry count overflow" }
+            }
+            if raw.len() - pos < min_items_bytes {
+                fail BankError.MalformedStatusCache { msg: "status cache truncated in cache entries" }
+            }
+
+            for _ in 0..num_entries {
+                if raw.len() - pos < MIN_CACHE_ITEM_BYTES {
+                    fail BankError.MalformedStatusCache { msg: "truncated status cache key/result entry" }
+                }
+                let sig_prefix = copy_20(raw, pos)
+                pos += 20
+                let .Some(result_tag) = cur_read_u32_le(raw, mut pos) else {
+                    fail BankError.MalformedStatusCache { msg: "truncated status cache result tag" }
+                }
+                let err_json: Option<str> = match result_tag {
+                    0 => .None
+                    1 => .Some(decode_transaction_error_json(raw, mut pos)?)
+                    _ => fail BankError.MalformedStatusCache { msg: "invalid status cache result tag" }
+                }
+                if is_root {
+                    if out.len() >= MAX_STATUS_CACHE_ENTRIES {
+                        fail BankError.MalformedStatusCache { msg: "status cache total entry limit exceeded" }
+                    }
+                    out.push(StatusCacheEntry {
+                        blockhash,
+                        slot,
+                        sig_prefix,
+                        err_json: move err_json,
+                    })
+                }
+            }
+        }
+    }
+
+    if pos != raw.len() {
+        fail BankError.MalformedStatusCache { msg: "trailing bytes after status cache" }
+    }
+    out
+}

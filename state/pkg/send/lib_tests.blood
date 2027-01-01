@@ -1,0 +1,1227 @@
+/// Comprehensive tests for `send`:
+/// - Real RFC 8032 Ed25519 signed Legacy, Version 0 (with ALT), and SIMD-0385 Version 1 (`0x81` trailing sigs)
+/// - Multi-signer verification, tampered message/signature/malleable S+L rejection -> `-32003`
+/// - `sigVerify: true` + `replaceRecentBlockhash: true` -> `-32602`
+/// - Wire size caps (`1232` legacy/v0, `4096` v1), base64 (default/explicit) and base58 decoding
+/// - Preflight checks (duplicate account locks, fee payer exact existence/owner/balance, blockhash age > 150, already processed, SVM failure `-32002` with logs, unsure passthrough vs strict refusal)
+/// - `simulateTransaction` (exactness refusal, `minContextSlot` `-32016`, `accounts` resolution, `sigVerify`)
+/// - `simulateBundle` (>5 txs -> `-32602`, >100 pre/post accounts -> `-32602`, default sig verify vs `skipSigVerify: true`, stop-on-first-failure, exactness refusal emitting whole-list `null` + `blood` sibling note)
+/// - `sendTransaction` (preflight refusal guaranteeing ZERO `/send` calls, `skipPreflight: true`, `bundleOnly: true` routing ONLY to Jito, `jito: true` dual rail, live loopback wire forwarding + `x-send-key`)
+namespace send
+
+// ---------------------------------------------------------------------------
+// Test Helpers: Real Ed25519 Transaction Builders (Legacy, v0, v1) & Mock HTTP
+// ---------------------------------------------------------------------------
+
+priv fn dummy_store() -> accounts.AccountStore {
+    accounts.AccountStore.empty("")
+}
+
+priv fn make_kp(tag: u8) -> hash.Ed25519Keypair {
+    let seed: [u8; 32] = [tag; 32]
+    hash.ed25519_from_seed(seed)
+}
+
+priv fn key_from_kp(kp: hash.Ed25519Keypair) -> codec.Key {
+    codec.Key { bytes: kp.pubkey }
+}
+
+/// Builds a genuinely RFC 8032 Ed25519-signed Legacy Solana wire transaction.
+priv fn build_signed_legacy_tx(
+    signers: [hash.Ed25519Keypair],
+    extra_keys: [codec.Key],
+    num_ro_signed: u8,
+    num_ro_unsigned: u8,
+    blockhash: codec.Key,
+    ixs: [(u8, Vec<u8>, Vec<u8>)],
+) -> Vec<u8> {
+    let msg = std.bytes.Bytes.new()
+    msg.push_byte(signers.len().to_u8())
+    msg.push_byte(num_ro_signed)
+    msg.push_byte(num_ro_unsigned)
+    let total_keys = signers.len() + extra_keys.len()
+    codec.write_short_vec_len(mut msg, total_keys)
+    for kp in signers { msg.push_bytes(kp.pubkey[0..32]) }
+    for k in extra_keys { msg.push_bytes(k.bytes[0..32]) }
+    msg.push_bytes(blockhash.bytes[0..32])
+    codec.write_short_vec_len(mut msg, ixs.len())
+    for ix in ixs {
+        msg.push_byte(ix.0)
+        codec.write_short_vec_len(mut msg, ix.1.len())
+        msg.push_bytes(ix.1.view_of())
+        codec.write_short_vec_len(mut msg, ix.2.len())
+        msg.push_bytes(ix.2.view_of())
+    }
+    let msg_bytes = msg.into_vec()
+
+    let wire = std.bytes.Bytes.new()
+    codec.write_short_vec_len(mut wire, signers.len())
+    for kp in signers {
+        let sig = hash.ed25519_sign(kp, msg_bytes.view_of())
+        wire.push_bytes(sig[0..64])
+    }
+    wire.push_bytes(msg_bytes.view_of())
+    wire.into_vec()
+}
+
+/// Builds a genuinely RFC 8032 Ed25519-signed Version 0 (`0x80`) Solana wire transaction with ALTs.
+priv fn build_signed_v0_tx(
+    signers: [hash.Ed25519Keypair],
+    extra_keys: [codec.Key],
+    num_ro_signed: u8,
+    num_ro_unsigned: u8,
+    blockhash: codec.Key,
+    ixs: [(u8, Vec<u8>, Vec<u8>)],
+    lookups: [(codec.Key, Vec<u8>, Vec<u8>)],
+) -> Vec<u8> {
+    let msg = std.bytes.Bytes.new()
+    msg.push_byte(0x80u8)
+    msg.push_byte(signers.len().to_u8())
+    msg.push_byte(num_ro_signed)
+    msg.push_byte(num_ro_unsigned)
+    let total_keys = signers.len() + extra_keys.len()
+    codec.write_short_vec_len(mut msg, total_keys)
+    for kp in signers { msg.push_bytes(kp.pubkey[0..32]) }
+    for k in extra_keys { msg.push_bytes(k.bytes[0..32]) }
+    msg.push_bytes(blockhash.bytes[0..32])
+    codec.write_short_vec_len(mut msg, ixs.len())
+    for ix in ixs {
+        msg.push_byte(ix.0)
+        codec.write_short_vec_len(mut msg, ix.1.len())
+        msg.push_bytes(ix.1.view_of())
+        codec.write_short_vec_len(mut msg, ix.2.len())
+        msg.push_bytes(ix.2.view_of())
+    }
+    codec.write_short_vec_len(mut msg, lookups.len())
+    for lk in lookups {
+        msg.push_bytes(lk.0.bytes[0..32])
+        codec.write_short_vec_len(mut msg, lk.1.len())
+        msg.push_bytes(lk.1.view_of())
+        codec.write_short_vec_len(mut msg, lk.2.len())
+        msg.push_bytes(lk.2.view_of())
+    }
+    let msg_bytes = msg.into_vec()
+
+    let wire = std.bytes.Bytes.new()
+    codec.write_short_vec_len(mut wire, signers.len())
+    for kp in signers {
+        let sig = hash.ed25519_sign(kp, msg_bytes.view_of())
+        wire.push_bytes(sig[0..64])
+    }
+    wire.push_bytes(msg_bytes.view_of())
+    wire.into_vec()
+}
+
+/// Builds a genuinely RFC 8032 Ed25519-signed SIMD-0385 Version 1 (`0x81`, trailing signatures) wire transaction.
+priv fn build_signed_v1_tx(
+    signers: [hash.Ed25519Keypair],
+    extra_keys: [codec.Key],
+    num_ro_signed: u8,
+    num_ro_unsigned: u8,
+    config_mask: u32,
+    blockhash: codec.Key,
+    priority_fee: Option<u64>,
+    cu_limit: Option<u32>,
+    ixs: [(u8, Vec<u8>, Vec<u8>)],
+) -> Vec<u8> {
+    let msg = std.bytes.Bytes.new()
+    msg.push_byte(codec.TX_V1_PREFIX)
+    msg.push_byte(signers.len().to_u8())
+    msg.push_byte(num_ro_signed)
+    msg.push_byte(num_ro_unsigned)
+    msg.push_u32_le(config_mask)
+    msg.push_bytes(blockhash.bytes[0..32])
+    msg.push_byte(ixs.len().to_u8())
+    msg.push_byte((signers.len() + extra_keys.len()).to_u8())
+    for kp in signers { msg.push_bytes(kp.pubkey[0..32]) }
+    for k in extra_keys { msg.push_bytes(k.bytes[0..32]) }
+    if priority_fee is .Some(v) { msg.push_u64_le(v) }
+    if cu_limit is .Some(v) { msg.push_u32_le(v) }
+    for ix in ixs {
+        msg.push_byte(ix.0)
+        msg.push_byte(ix.1.len().to_u8())
+        msg.push_u16_le(ix.2.len().to_u16())
+    }
+    for ix in ixs {
+        msg.push_bytes(ix.1.view_of())
+        msg.push_bytes(ix.2.view_of())
+    }
+    let msg_bytes = msg.into_vec()
+
+    let wire = std.bytes.Bytes.with_capacity(msg_bytes.len() + signers.len() * 64)
+    wire.push_bytes(msg_bytes.view_of())
+    for kp in signers {
+        let sig = hash.ed25519_sign(kp, msg_bytes.view_of())
+        wire.push_bytes(sig[0..64])
+    }
+    wire.into_vec()
+}
+
+priv struct RecordedReq {
+    method: str
+    path: str
+    query: str
+    send_key: Option<str>
+    jito_auth: Option<str>
+    body: Vec<u8>
+}
+
+/// Serves requests on `server` until a request arrives with path `"/__stop"`,
+/// returning all non-stop requests received.
+priv fn serve_until_stop(
+    server: http.HttpServer,
+    handler: http.HttpRequest -> http.HttpResponse,
+) -> Vec<RecordedReq> needs { std.sys.Net } {
+    let recorded: Vec<RecordedReq> = []
+    for _ in 0..64 {
+        let stop = false
+        let served = try server.serve_once_net({ req =>
+            if req.path == "/__stop" {
+                stop = true
+                return http.HttpResponse.json(200u16, b"{\"stopped\":true}".to_vec())
+            }
+            recorded.push(RecordedReq {
+                method: req.method.clone(),
+                path: req.path.clone(),
+                query: req.query.clone(),
+                send_key: req.header("x-send-key"),
+                jito_auth: req.header(JITO_AUTH_HEADER),
+                body: req.body.clone(),
+            })
+            handler(req)
+        })
+        if served.is_err() || stop { break }
+    }
+    recorded
+}
+
+priv fn stop_mock_server(port: u16) needs { std.sys.Net } {
+    let _ = try http.http_client_post("127.0.0.1", port, "/__stop", b"", [])
+}
+
+// ---------------------------------------------------------------------------
+// 1. Skeleton Preservation + Real Ed25519 Signature Verification (Legacy, v0, v1)
+// ---------------------------------------------------------------------------
+
+test "send interface skeleton compiles and preserves constants" {
+    let cfg = SendConfig.empty()
+    assert cfg.node_url == ""
+    assert cfg.send_key == ""
+    assert cfg.jito_uuid == ""
+    assert cfg.svm_bin == ""
+    assert ERR_SEND_PREFLIGHT == -32002
+    assert ERR_SIG_VERIFY_FAILED == -32003
+    assert MAX_BUNDLE_TXS == 5
+}
+
+test "verify_tx_signatures accepts real Ed25519 signed legacy, v0, and v1 transactions and rejects tampering with -32003" {
+    let kp1 = make_kp(0x11u8)
+    let kp2 = make_kp(0x22u8)
+    let dest = codec.Key { bytes: [0x33u8; 32] }
+    let bh = codec.Key { bytes: [0xabu8; 32] }
+    let alt_key = codec.Key { bytes: [0xcdu8; 32] }
+
+    // 1) Multi-signer Legacy transaction
+    let legacy = build_signed_legacy_tx(
+        [kp1, kp2],
+        [dest, codec.SYSTEM_PROGRAM_ID],
+        0u8,
+        1u8,
+        bh,
+        [(3u8, [0u8, 2u8], [2u8, 0u8, 0u8, 0u8, 100u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])],
+    )
+    let parsed_leg = verify_tx_signatures(legacy.view_of())?
+    assert parsed_leg.version == codec.TX_VERSION_LEGACY
+    assert parsed_leg.num_required_signatures == 2u8
+
+    // Tamper 1 bit in message of legacy tx -> -32003
+    let bad_leg_msg = legacy.clone()
+    let last_idx = bad_leg_msg.len() - 1
+    bad_leg_msg[last_idx] = bad_leg_msg[last_idx] ^ 0x01u8
+    let err_lm = try verify_tx_signatures(bad_leg_msg.view_of())
+    assert err_lm is .Err(SendError { code: -32003, .. })
+
+    // Tamper 2nd signer's signature in legacy tx -> -32003 (must check ALL required signers!)
+    let bad_leg_sig2 = legacy.clone()
+    bad_leg_sig2[1 + 64 + 10] = bad_leg_sig2[1 + 64 + 10] ^ 0x80u8
+    let err_ls2 = try verify_tx_signatures(bad_leg_sig2.view_of())
+    assert err_ls2 is .Err(SendError { code: -32003, .. })
+
+    // 2) Version 0 (`0x80`) transaction with Address Table Lookup
+    let v0 = build_signed_v0_tx(
+        [kp1, kp2],
+        [dest, codec.SYSTEM_PROGRAM_ID],
+        1u8,
+        1u8,
+        bh,
+        [(3u8, [0u8, 2u8], [1u8, 2u8, 3u8])],
+        [(alt_key, [0u8, 1u8], [2u8])],
+    )
+    let parsed_v0 = verify_tx_signatures(v0.view_of())?
+    assert parsed_v0.version == codec.TX_VERSION_V0
+    assert parsed_v0.address_table_lookups.len() == 1
+
+    // Tamper ALT lookup index byte at end of v0 message -> -32003
+    let bad_v0 = v0.clone()
+    let v0_end = bad_v0.len() - 1
+    bad_v0[v0_end] = bad_v0[v0_end] ^ 0x01u8
+    let err_v0 = try verify_tx_signatures(bad_v0.view_of())
+    assert err_v0 is .Err(SendError { code: -32003, .. })
+
+    // 3) SIMD-0385 Version 1 (`0x81`) transaction with trailing signatures & priority fee
+    let v1 = build_signed_v1_tx(
+        [kp1, kp2],
+        [dest, codec.SYSTEM_PROGRAM_ID],
+        0u8,
+        1u8,
+        0x07u32, // priority_fee (bits 0+1) + compute_unit_limit (bit 2)
+        bh,
+        .Some(25_000u64),
+        .Some(200_000u32),
+        [(3u8, [0u8, 2u8], [9u8, 8u8, 7u8, 6u8])],
+    )
+    let parsed_v1 = verify_tx_signatures(v1.view_of())?
+    assert parsed_v1.version == codec.TX_VERSION_V1
+    assert parsed_v1.priority_fee_lamports == 25_000u64
+    assert parsed_v1.num_required_signatures == 2u8
+
+    // Tamper priority fee byte inside v1 message -> -32003
+    let bad_v1_msg = v1.clone()
+    bad_v1_msg[42 + 4 * 32] = bad_v1_msg[42 + 4 * 32] ^ 0x01u8
+    let err_v1m = try verify_tx_signatures(bad_v1_msg.view_of())
+    assert err_v1m is .Err(SendError { code: -32003, .. })
+
+    // Tamper trailing signature #2 of v1 tx -> -32003
+    let bad_v1_sig = v1.clone()
+    let v1_last = bad_v1_sig.len() - 5
+    bad_v1_sig[v1_last] = bad_v1_sig[v1_last] ^ 0x40u8
+    let err_v1s = try verify_tx_signatures(bad_v1_sig.view_of())
+    assert err_v1s is .Err(SendError { code: -32003, .. })
+
+    // 4) Base64 & Base58 decode roundtrip + wire size limit enforcement (1232B legacy, 4096B v1)
+    let b64 = codec.base64_encode(v1.view_of())
+    let b58 = codec.base58_encode(legacy.view_of())
+    assert decode_tx_wire(b64, .Some("base64"))?.view_of().eq(v1.view_of())
+    assert decode_tx_wire(b58, .Some("base58"))?.view_of().eq(legacy.view_of())
+    assert decode_tx_wire(b64, .None)?.view_of().eq(v1.view_of())
+    assert decode_tx_wire(b58, .None)?.view_of().eq(legacy.view_of())
+
+    // Oversized legacy (> 1232B) rejected with -32602
+    let big_legacy: Vec<u8> = Vec.filled(1_233, 1u8)
+    let big_leg_b64 = codec.base64_encode(big_legacy.view_of())
+    let err_big_leg = try decode_tx_wire(big_leg_b64, .Some("base64"))
+    assert err_big_leg is .Err(SendError { code: -32602, .. })
+
+    // Valid large v1 (> 1232B and <= 4096B) accepted!
+    let big_data: Vec<u8> = Vec.filled(1_500, 0x5au8)
+    let big_v1 = build_signed_v1_tx(
+        [kp1],
+        [codec.SYSTEM_PROGRAM_ID],
+        0u8,
+        1u8,
+        0u32,
+        bh,
+        .None,
+        .None,
+        [(1u8, [0u8], move big_data)],
+    )
+    assert big_v1.len() > 1_232 && big_v1.len() <= 4_096
+    let parsed_big_v1 = verify_tx_signatures(big_v1.view_of())?
+    assert parsed_big_v1.version == codec.TX_VERSION_V1
+
+    // Oversized v1 (> 4096B) rejected with -32602
+    let huge_v1: Vec<u8> = Vec.filled(4_097, 0u8)
+    huge_v1[0] = codec.TX_V1_PREFIX
+    let err_huge_v1 = try decode_tx_wire(codec.base64_encode(huge_v1.view_of()), .Some("base64"))
+    assert err_huge_v1 is .Err(SendError { code: -32602, .. })
+}
+
+// ---------------------------------------------------------------------------
+// 2. `simulateTransaction`: `sigVerify` + `replaceRecentBlockhash` -> -32602,
+//    real Ed25519 check, exactness refusal, minContextSlot -> -32016
+// ---------------------------------------------------------------------------
+
+test "simulateTransaction rejects sigVerify+replaceRecentBlockhash (-32602) and bad sig (-32003)" {
+    provide { std.sys.Host } {
+        let kp = make_kp(0x31u8)
+        let bh = codec.Key { bytes: [0x44u8; 32] }
+        let wire = build_signed_legacy_tx([kp], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let b64 = codec.base64_encode(wire.view_of())
+
+        let params_conflict = codec.JsonValue.Array([
+            codec.JsonValue.Str(b64.clone()),
+            codec.JsonValue.Object([
+                ("encoding", codec.JsonValue.Str("base64")),
+                ("sigVerify", codec.JsonValue.Bool(true)),
+                ("replaceRecentBlockhash", codec.JsonValue.Bool(true)),
+            ]),
+        ])
+        let res_conflict = try dispatch_send_method(
+            "simulateTransaction",
+            params_conflict,
+            SendConfig.empty(),
+            dummy_store(),
+            tap.ExactState.new(100, 100),
+        )
+        assert res_conflict is .Err(SendError { code: -32602, .. })
+
+        // Tampered signature with sigVerify: true -> -32003 (before even needing simulator)
+        let bad_wire = wire.clone()
+        bad_wire[10] = bad_wire[10] ^ 0xffu8
+        let params_bad_sig = codec.JsonValue.Array([
+            codec.JsonValue.Str(codec.base64_encode(bad_wire.view_of())),
+            codec.JsonValue.Object([
+                ("encoding", codec.JsonValue.Str("base64")),
+                ("sigVerify", codec.JsonValue.Bool(true)),
+            ]),
+        ])
+        let res_bad_sig = try dispatch_send_method(
+            "simulateTransaction",
+            params_bad_sig,
+            SendConfig.empty(),
+            dummy_store(),
+            tap.ExactState.new(100, 100),
+        )
+        assert res_bad_sig is .Err(SendError { code: -32003, .. })
+
+        // Valid signature with unconfigured simulator -> refuses cleanly (-32000), NEVER guesses err: null!
+        let params_no_sim = codec.JsonValue.Array([
+            codec.JsonValue.Str(b64),
+            codec.JsonValue.Object([
+                ("encoding", codec.JsonValue.Str("base64")),
+                ("sigVerify", codec.JsonValue.Bool(true)),
+            ]),
+        ])
+        let res_no_sim = try dispatch_send_method(
+            "simulateTransaction",
+            params_no_sim,
+            SendConfig.empty(),
+            dummy_store(),
+            tap.ExactState.new(100, 100),
+        )
+        assert res_no_sim is .Err(SendError { code: -32000, .. })
+    }
+}
+
+test "simulateTransaction enforces minContextSlot (-32016) and never guesses unknown accounts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let server = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move server)
+        let port = server.port
+
+        let kp = make_kp(0x32u8)
+        let touched = codec.Key { bytes: [0xa1u8; 32] }
+        let known_local = codec.Key { bytes: [0xa2u8; 32] }
+        let unknown_acct = codec.Key { bytes: [0xa3u8; 32] }
+        let bh = codec.Key { bytes: [0x55u8; 32] }
+        let wire = build_signed_legacy_tx([kp], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let b64 = codec.base64_encode(wire.view_of())
+
+        let owner_b58 = codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)
+        let sim_resp_body = "{\"slot\":420000007,\"sure\":true,\"doubt\":false,\"err\":null,\"logs\":[\"Program log: ok\"],\"unitsConsumed\":320,\"loadedAccountsDataSize\":128,\"returnData\":null,\"missing\":[],\"stale\":[],\"after\":[{\"known\":true,\"account\":{\"lamports\":77,\"owner\":\"$owner_b58\",\"executable\":false,\"dataBase64\":\"AQID\"}},{\"known\":false,\"account\":null}]}"
+
+        let cfg = SendConfig {
+            node_url: "http://127.0.0.1:$port",
+            send_key: "sim-key",
+            jito_uuid: "",
+            svm_bin: "",
+        }
+        let local = LocalChainView.empty()
+        local.tip_slot = 420_000_007
+        local.exact_slot = 420_000_007
+        local.set_exact_account(known_local, .Some(codec.StoredAccount {
+            lamports: 5_000_000,
+            owner: codec.SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            data: [],
+        }))
+
+        scope {
+            let t = fork {
+                serve_until_stop(server, { _req =>
+                    http.HttpResponse.json(200u16, std.bytes.of_str(sim_resp_body))
+                })
+            }
+
+            // 1) Touched (from engine) + untouched (from exact local chain) succeeds with exact data!
+            let params_ok = codec.JsonValue.Array([
+                codec.JsonValue.Str(b64.clone()),
+                codec.JsonValue.Object([
+                    ("encoding", codec.JsonValue.Str("base64")),
+                    ("sigVerify", codec.JsonValue.Bool(true)),
+                    ("minContextSlot", codec.JsonValue.Uint(420_000_007)),
+                    ("accounts", codec.JsonValue.Object([
+                        ("encoding", codec.JsonValue.Str("base64")),
+                        ("addresses", codec.JsonValue.Array([
+                            codec.JsonValue.Str(codec.key_to_base58(touched)),
+                            codec.JsonValue.Str(codec.key_to_base58(known_local)),
+                        ])),
+                    ])),
+                ]),
+            ])
+            let res_ok = try simulate_transaction(params_ok, cfg, dummy_store(), tap.ExactState.new(420_000_007, 420_000_000), .Some(local.duplicate()))
+
+            // 2) Unknown untouched account MUST refuse (-32016), NEVER guessing null!
+            let params_unknown = codec.JsonValue.Array([
+                codec.JsonValue.Str(b64.clone()),
+                codec.JsonValue.Object([
+                    ("encoding", codec.JsonValue.Str("base64")),
+                    ("accounts", codec.JsonValue.Object([
+                        ("addresses", codec.JsonValue.Array([
+                            codec.JsonValue.Str(codec.key_to_base58(touched)),
+                            codec.JsonValue.Str(codec.key_to_base58(unknown_acct)),
+                        ])),
+                    ])),
+                ]),
+            ])
+            let res_unknown = try simulate_transaction(params_unknown, cfg, dummy_store(), tap.ExactState.new(420_000_007, 420_000_000), .Some(local.duplicate()))
+
+            // 3) minContextSlot > slot refuses with -32016 and data.contextSlot == 420000007
+            let params_min = codec.JsonValue.Array([
+                codec.JsonValue.Str(b64),
+                codec.JsonValue.Object([
+                    ("encoding", codec.JsonValue.Str("base64")),
+                    ("minContextSlot", codec.JsonValue.Uint(420_000_008)),
+                ]),
+            ])
+            let res_min = try simulate_transaction(params_min, cfg, dummy_store(), tap.ExactState.new(420_000_007, 420_000_000), .Some(local.duplicate()))
+
+            stop_mock_server(port)
+            let reqs = t.join()?
+            assert reqs.len() == 3
+            assert reqs[0].send_key == .Some("sim-key")
+
+            let out_ok = res_ok?
+            let val_ok = json_obj_get(out_ok.result, "value") ?? codec.JsonValue.Null
+            assert (json_obj_get(val_ok, "err") ?? codec.JsonValue.Bool(true)).is_null()
+            assert json_u64_field(val_ok, "unitsConsumed") == .Some(320u64)
+            let accts_ok = json_obj_get(val_ok, "accounts") ?? codec.JsonValue.Null
+            assert json_array_len(accts_ok) == .Some(2u64)
+            assert json_u64_field(json_arr_get(accts_ok, 0) ?? codec.JsonValue.Null, "lamports") == .Some(77u64)
+            assert json_u64_field(json_arr_get(accts_ok, 1) ?? codec.JsonValue.Null, "lamports") == .Some(5_000_000u64)
+
+            assert res_unknown is .Err(SendError { code: -32016, .. })
+
+            let .Err(min_err) = res_min else { assert false; return }
+            assert min_err.code == -32016
+            assert json_u64_field(min_err.data ?? codec.JsonValue.Null, "contextSlot") == .Some(420_000_007u64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `preflight_check`: duplicate locks, exact fee payer, blockhash age,
+//    already processed, and SVM refusal with logs
+// ---------------------------------------------------------------------------
+
+test "preflight_check enforces duplicate locks, exact fee payer balance, expired blockhash, and already processed" {
+    provide { std.sys.Host } {
+        let kp = make_kp(0x41u8)
+        let payer = key_from_kp(kp)
+        let bh_fresh = codec.Key { bytes: [0x61u8; 32] }
+        let bh_expired = codec.Key { bytes: [0x62u8; 32] }
+        let bh_unknown = codec.Key { bytes: [0x63u8; 32] }
+
+        // 1) Duplicate static account keys -> -32002 AccountLoadedTwice
+        let dup_wire = build_signed_legacy_tx([kp], [payer, codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh_fresh, [])
+        let dup_res = try preflight_check(dup_wire.view_of(), SendConfig.empty(), dummy_store(), tap.ExactState.new(500, 500))
+        let .Err(dup_err) = dup_res else { assert false; return }
+        assert dup_err.code == ERR_SEND_PREFLIGHT
+        assert json_str_field(dup_err.data ?? codec.JsonValue.Null, "err") == .Some("AccountLoadedTwice")
+
+        // 2) Valid tx with local exact chain oracle
+        let ok_wire = build_signed_legacy_tx([kp], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh_fresh, [])
+        let parsed_ok = codec.parse_transaction(ok_wire.view_of())?
+
+        let local = LocalChainView.empty()
+        local.tip_slot = 500
+        local.exact_slot = 500
+        local.set_blockhash_age(bh_fresh, 150)     // exactly at BLOCKHASH_LIFE -> still valid
+        local.set_blockhash_age(bh_expired, 151)   // > BLOCKHASH_LIFE -> BlockhashNotFound
+
+        // 2a) Fee payer known absent (None) -> AccountNotFound (-32002)
+        local.set_exact_account(payer, .None)
+        let res_no_payer = try preflight_check_with_chain(ok_wire.view_of(), SendConfig.empty(), dummy_store(), tap.ExactState.new(500, 500), .Some(local.duplicate()))
+        let .Err(err_np) = res_no_payer else { assert false; return }
+        assert err_np.code == ERR_SEND_PREFLIGHT
+        assert json_str_field(err_np.data ?? codec.JsonValue.Null, "err") == .Some("AccountNotFound")
+
+        // 2b) Fee payer has insufficient funds (4999 < 5000 lamports fee) -> InsufficientFundsForFee (-32002)
+        local.set_exact_account(payer, .Some(codec.StoredAccount {
+            lamports: 4_999,
+            owner: codec.SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            data: [],
+        }))
+        let res_low = try preflight_check_with_chain(ok_wire.view_of(), SendConfig.empty(), dummy_store(), tap.ExactState.new(500, 500), .Some(local.duplicate()))
+        let .Err(err_low) = res_low else { assert false; return }
+        assert err_low.code == ERR_SEND_PREFLIGHT
+        assert json_str_field(err_low.data ?? codec.JsonValue.Null, "err") == .Some("InsufficientFundsForFee")
+
+        // 2c) Fee payer owned by non-System program -> InvalidAccountForFee (-32002)
+        local.set_exact_account(payer, .Some(codec.StoredAccount {
+            lamports: 1_000_000,
+            owner: codec.SPL_TOKEN_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            data: [],
+        }))
+        let res_bad_owner = try preflight_check_with_chain(ok_wire.view_of(), SendConfig.empty(), dummy_store(), tap.ExactState.new(500, 500), .Some(local.duplicate()))
+        let .Err(err_bo) = res_bad_owner else { assert false; return }
+        assert err_bo.code == ERR_SEND_PREFLIGHT
+        assert json_str_field(err_bo.data ?? codec.JsonValue.Null, "err") == .Some("InvalidAccountForFee")
+
+        // 2d) Fee payer funded & system-owned: fresh blockhash (age 150) passes local checks -> Unsure (no sim configured)
+        local.set_exact_account(payer, .Some(codec.StoredAccount {
+            lamports: 5_000,
+            owner: codec.SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            data: [],
+        }))
+        let res_ok = preflight_check_with_chain(ok_wire.view_of(), SendConfig.empty(), dummy_store(), tap.ExactState.new(500, 500), .Some(local.duplicate()))?
+        assert res_ok is .Unsure { .. }
+
+        // 2e) Expired blockhash (age 151 > 150) -> BlockhashNotFound (-32002)
+        let exp_wire = build_signed_legacy_tx([kp], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh_expired, [])
+        let res_exp = try preflight_check_with_chain(exp_wire.view_of(), SendConfig.empty(), dummy_store(), tap.ExactState.new(500, 500), .Some(local.duplicate()))
+        let .Err(err_exp) = res_exp else { assert false; return }
+        assert err_exp.code == ERR_SEND_PREFLIGHT
+        assert json_str_field(err_exp.data ?? codec.JsonValue.Null, "err") == .Some("BlockhashNotFound")
+
+        // 2f) Unknown blockhash (could be durable nonce or block ahead) -> NOT refused!
+        let unk_wire = build_signed_legacy_tx([kp], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh_unknown, [])
+        let res_unk = preflight_check_with_chain(unk_wire.view_of(), SendConfig.empty(), dummy_store(), tap.ExactState.new(500, 500), .Some(local.duplicate()))?
+        assert res_unk is .Unsure { .. }
+
+        // 2g) Already processed signature -> AlreadyProcessed (-32002)
+        local.record_landed_tx(parsed_ok.signatures[0], 499, .None, true)
+        let res_dup_sig = try preflight_check_with_chain(ok_wire.view_of(), SendConfig.empty(), dummy_store(), tap.ExactState.new(500, 500), .Some(local.duplicate()))
+        let .Err(err_ds) = res_dup_sig else { assert false; return }
+        assert err_ds.code == ERR_SEND_PREFLIGHT
+        assert json_str_field(err_ds.data ?? codec.JsonValue.Null, "err") == .Some("AlreadyProcessed")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `simulateBundle`: >5 txs, >100 pre/post accounts, sigVerify vs skipSigVerify,
+//    stop-on-first-failure, and exactness refusal with `blood` sibling note
+// ---------------------------------------------------------------------------
+
+test "simulateBundle validates limits (>5 txs, >100 pre/post accounts), sigVerify, stop-on-first-failure, and exactness blood note" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let kp = make_kp(0x51u8)
+        let bh1 = codec.Key { bytes: [0x71u8; 32] }
+        let bh2 = codec.Key { bytes: [0x72u8; 32] }
+        let bh3 = codec.Key { bytes: [0x73u8; 32] }
+        let tx1 = build_signed_legacy_tx([kp], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh1, [])
+        let tx2 = build_signed_legacy_tx([kp], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh2, [])
+        let tx3 = build_signed_legacy_tx([kp], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh3, [])
+        let b64_1 = codec.base64_encode(tx1.view_of())
+        let b64_2 = codec.base64_encode(tx2.view_of())
+        let b64_3 = codec.base64_encode(tx3.view_of())
+
+        // 1) > 5 transactions -> -32602
+        let six_txs = codec.JsonValue.Array([
+            codec.JsonValue.Str(b64_1.clone()),
+            codec.JsonValue.Str(b64_2.clone()),
+            codec.JsonValue.Str(b64_3.clone()),
+            codec.JsonValue.Str(b64_1.clone()),
+            codec.JsonValue.Str(b64_2.clone()),
+            codec.JsonValue.Str(b64_3.clone()),
+        ])
+        let res_six = try simulate_bundle(
+            codec.JsonValue.Array([codec.JsonValue.Object([("encodedTransactions", move six_txs)])]),
+            SendConfig.empty(),
+            dummy_store(),
+            tap.ExactState.new(100, 100),
+            .None,
+        )
+        assert res_six is .Err(SendError { code: -32602, .. })
+
+        // 2) > 100 preExecutionAccountsConfigs addresses -> -32602
+        let too_many_addrs: Vec<codec.JsonValue> = Vec.with_capacity(101)
+        let sample_addr = codec.key_to_base58(codec.SYSTEM_PROGRAM_ID)
+        for _ in 0u64..101u64 {
+            too_many_addrs.push(codec.JsonValue.Str(sample_addr.clone()))
+        }
+        let res_pre_101 = try simulate_bundle(
+            codec.JsonValue.Array([
+                codec.JsonValue.Object([
+                    ("encodedTransactions", codec.JsonValue.Array([codec.JsonValue.Str(b64_1.clone())])),
+                    ("preExecutionAccountsConfigs", codec.JsonValue.Array([
+                        codec.JsonValue.Object([("addresses", codec.JsonValue.Array(move too_many_addrs))]),
+                    ])),
+                ]),
+            ]),
+            SendConfig.empty(),
+            dummy_store(),
+            tap.ExactState.new(100, 100),
+            .None,
+        )
+        assert res_pre_101 is .Err(SendError { code: -32602, .. })
+
+        // 3) > 100 distinct postExecutionAccountsConfigs across 2 txs (60 + 41 = 101 unique) -> -32602
+        let addrs_60: Vec<codec.JsonValue> = Vec.with_capacity(60)
+        for i in 0u8..60u8 {
+            let b: [u8; 32] = [i + 1u8; 32]
+            addrs_60.push(codec.JsonValue.Str(codec.key_to_base58(codec.Key { bytes: b })))
+        }
+        let addrs_41: Vec<codec.JsonValue> = Vec.with_capacity(41)
+        for i in 0u8..41u8 {
+            let b: [u8; 32] = [61u8 + i; 32]
+            addrs_41.push(codec.JsonValue.Str(codec.key_to_base58(codec.Key { bytes: b })))
+        }
+        let res_post_101 = try simulate_bundle(
+            codec.JsonValue.Array([
+                codec.JsonValue.Object([
+                    ("encodedTransactions", codec.JsonValue.Array([
+                        codec.JsonValue.Str(b64_1.clone()),
+                        codec.JsonValue.Str(b64_2.clone()),
+                    ])),
+                    ("postExecutionAccountsConfigs", codec.JsonValue.Array([
+                        codec.JsonValue.Object([("addresses", codec.JsonValue.Array(move addrs_60))]),
+                        codec.JsonValue.Object([("addresses", codec.JsonValue.Array(move addrs_41))]),
+                    ])),
+                ]),
+            ]),
+            SendConfig.empty(),
+            dummy_store(),
+            tap.ExactState.new(100, 100),
+            .None,
+        )
+        assert res_post_101 is .Err(SendError { code: -32602, .. })
+
+        // 4) Bad signature fails with -32003 by default (unless skipSigVerify: true)
+        let bad_tx = tx1.clone()
+        bad_tx[12] = bad_tx[12] ^ 0x55u8
+        let res_bad_sig = try simulate_bundle(
+            codec.JsonValue.Array([codec.JsonValue.Object([
+                ("encodedTransactions", codec.JsonValue.Array([codec.JsonValue.Str(codec.base64_encode(bad_tx.view_of()))])),
+            ])]),
+            SendConfig.empty(),
+            dummy_store(),
+            tap.ExactState.new(100, 100),
+            .None,
+        )
+        assert res_bad_sig is .Err(SendError { code: -32003, .. })
+
+        // 5) Live loopback mock Blood SVM verifying stop-on-first-failure + exactness blood note!
+        let server = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move server)
+        let port = server.port
+        let cfg = SendConfig {
+            node_url: "http://127.0.0.1:$port",
+            send_key: "",
+            jito_uuid: "",
+            svm_bin: "",
+        }
+
+        let known_pk = codec.Key { bytes: [0x91u8; 32] }
+        let unknown_pk = codec.Key { bytes: [0x92u8; 32] }
+        let local = LocalChainView.empty()
+        local.tip_slot = 320_000_500
+        local.exact_slot = 320_000_500
+        local.set_exact_account(known_pk, .Some(codec.StoredAccount {
+            lamports: 9_000,
+            owner: codec.SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            data: [],
+        }))
+
+        // Mock simulator:
+        // - If payload has 3 txs: returns tx0 ok, tx1 FAILED (Custom: 42), plus stray tx2 ok -> must stop at tx1!
+        // - If payload has 1 tx: returns tx0 ok without postExecutionAccounts -> preExecution with unknown_pk -> whole list null + blood note!
+        let resp_fail_bundle = "{\"slot\":320000500,\"sure\":true,\"failedIndex\":1,\"totalUnitsConsumed\":650,\"results\":[{\"err\":null,\"logs\":[\"tx0 ok\"],\"unitsConsumed\":500},{\"err\":{\"InstructionError\":[0,{\"Custom\":42}]},\"logs\":[\"tx1 fail\"],\"unitsConsumed\":150},{\"err\":null,\"logs\":[\"should be truncated\"],\"unitsConsumed\":999}]}"
+        let resp_ok_one = "{\"slot\":320000500,\"sure\":true,\"failedIndex\":null,\"totalUnitsConsumed\":400,\"results\":[{\"err\":null,\"logs\":[\"tx0 ok\"],\"unitsConsumed\":400}]}"
+
+        scope {
+            let t = fork {
+                serve_until_stop(server, { req =>
+                    // First byte of binary bundle body is tx count!
+                    let count = if !req.body.is_empty() { req.body[0] } else { 0u8 }
+                    if count == 3u8 {
+                        http.HttpResponse.json(200u16, std.bytes.of_str(resp_fail_bundle))
+                    } else {
+                        http.HttpResponse.json(200u16, std.bytes.of_str(resp_ok_one))
+                    }
+                })
+            }
+
+            // 5a) 3-tx bundle stops strictly at first failing tx (index 1 -> only 2 transactionResults!)
+            let params_stop = codec.JsonValue.Array([
+                codec.JsonValue.Object([
+                    ("encodedTransactions", codec.JsonValue.Array([
+                        codec.JsonValue.Str(b64_1.clone()),
+                        codec.JsonValue.Str(b64_2.clone()),
+                        codec.JsonValue.Str(b64_3),
+                    ])),
+                ]),
+            ])
+            let res_stop = try simulate_bundle(params_stop, cfg, dummy_store(), tap.ExactState.new(320_000_500, 320_000_000), .Some(local.duplicate()))
+
+            // 5b) skipSigVerify: true allows unsigned/bad-sig tx + exactness refusal makes whole
+            //     preExecutionAccounts & postExecutionAccounts `null` AND sets sibling `blood` note!
+            let params_exact = codec.JsonValue.Array([
+                codec.JsonValue.Object([
+                    ("encodedTransactions", codec.JsonValue.Array([
+                        codec.JsonValue.Str(codec.base64_encode(bad_tx.view_of())),
+                    ])),
+                    ("skipSigVerify", codec.JsonValue.Bool(true)),
+                    ("preExecutionAccountsConfigs", codec.JsonValue.Array([
+                        codec.JsonValue.Object([
+                            ("addresses", codec.JsonValue.Array([
+                                codec.JsonValue.Str(codec.key_to_base58(known_pk)),
+                                codec.JsonValue.Str(codec.key_to_base58(unknown_pk)),
+                            ])),
+                        ]),
+                    ])),
+                    ("postExecutionAccountsConfigs", codec.JsonValue.Array([
+                        codec.JsonValue.Object([
+                            ("addresses", codec.JsonValue.Array([
+                                codec.JsonValue.Str(codec.key_to_base58(known_pk)),
+                            ])),
+                        ]),
+                    ])),
+                ]),
+            ])
+            let res_exact = try simulate_bundle(params_exact, cfg, dummy_store(), tap.ExactState.new(320_000_500, 320_000_000), .Some(local.duplicate()))
+
+            stop_mock_server(port)
+            let reqs = t.join()?
+            assert reqs.len() == 2
+
+            let out_stop = res_stop?
+            let val_stop = json_obj_get(out_stop.result, "value") ?? codec.JsonValue.Null
+            let tx_res = json_obj_get(val_stop, "transactionResults") ?? codec.JsonValue.Null
+            assert json_array_len(tx_res) == .Some(2u64)
+            let summary = json_obj_get(val_stop, "summary") ?? codec.JsonValue.Null
+            let failed_obj = json_obj_get(summary, "failed") ?? codec.JsonValue.Null
+            let err_obj = json_obj_get(failed_obj, "error") ?? codec.JsonValue.Null
+            let tf = json_obj_get(err_obj, "TransactionFailure") ?? codec.JsonValue.Null
+            assert (json_arr_get(tf, 0) ?? codec.JsonValue.Null).as_u64() == .Some(1u64)
+            assert out_stop.blood is .None
+
+            let out_exact = res_exact?
+            let val_ex = json_obj_get(out_exact.result, "value") ?? codec.JsonValue.Null
+            let r0 = json_arr_get(json_obj_get(val_ex, "transactionResults") ?? codec.JsonValue.Null, 0) ?? codec.JsonValue.Null
+            // WHOLE lists must be null (never partial!)
+            assert (json_obj_get(r0, "preExecutionAccounts") ?? codec.JsonValue.Bool(true)).is_null()
+            assert (json_obj_get(r0, "postExecutionAccounts") ?? codec.JsonValue.Bool(true)).is_null()
+            // `blood` note sits BESIDE `result` (never inside `result`!)
+            assert json_obj_get(out_exact.result, "blood") is .None
+            let env = format_rpc_success_envelope(codec.JsonValue.Uint(9), out_exact)
+            let blood_obj = json_obj_get(env, "blood") ?? codec.JsonValue.Null
+            assert json_bool_field(blood_obj, "accountsLeftOut") == .Some(true)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `sendTransaction`: preflight refusal -> ZERO sends, `skipPreflight: true`,
+//    `bundleOnly: true` -> Jito ONLY, `jito: true` -> public + Jito
+// ---------------------------------------------------------------------------
+
+test "sendTransaction enforces zero sends on preflight refusal, skipPreflight forwarding, bundleOnly Jito-only, and jito dual-rail" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let node_srv = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move node_srv)
+        let node_port = node_srv.port
+
+        let jito_srv = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move jito_srv)
+        let jito_port = jito_srv.port
+
+        let kp = make_kp(0x61u8)
+        let bh = codec.Key { bytes: [0x88u8; 32] }
+        let wire = build_signed_legacy_tx([kp], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let parsed = codec.parse_transaction(wire.view_of())?
+        let expected_sig = codec.sig_to_base58(parsed.signatures[0])
+        let tx_b64 = codec.base64_encode(wire.view_of())
+        let tx_b58 = codec.base58_encode(wire.view_of())
+
+        let sim_fail_body = "{\"slot\":487770300,\"sure\":true,\"err\":{\"InstructionError\":[2,{\"Custom\":6001}]},\"logs\":[\"Program log: slippage\"],\"unitsConsumed\":1500,\"returnData\":null}"
+        let bid_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+        let cfg = SendConfig {
+            node_url: "http://127.0.0.1:$node_port",
+            send_key: "top-send-secret",
+            jito_uuid: "my-jito-uuid",
+            svm_bin: "",
+        }
+        let jcfg = JitoConfig.with_regions(["http://127.0.0.1:$jito_port"], .Some("my-jito-uuid"))
+        let relay = JitoRelay.new(jcfg)?
+        let engine = SendEngine.new(cfg, move relay)
+
+        scope {
+            let t_node = fork {
+                serve_until_stop(node_srv, { req =>
+                    if req.path == "/market/rpc/simulate" {
+                        return http.HttpResponse.json(200u16, std.bytes.of_str(sim_fail_body))
+                    }
+                    if req.path == "/send" {
+                        return http.HttpResponse.json(200u16, b"{\"ok\":true}".to_vec())
+                    }
+                    http.HttpResponse.json(404u16, b"{\"error\":\"not found\"}".to_vec())
+                })
+            }
+            let t_jito = fork {
+                serve_until_stop(jito_srv, { req =>
+                    let resp = http.HttpResponse.json(
+                        200u16,
+                        std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"$expected_sig\"}"),
+                    )
+                    if http.query_param(req.query, "bundleOnly") == .Some("true") {
+                        http.header_set(mut resp.headers, JITO_BUNDLE_ID_HEADER, bid_hex)
+                    }
+                    resp
+                })
+            }
+
+            // 1) Preflight failure returns -32002 with logs & exact Solana message -> ZERO `/send` calls!
+            let res_refused = try engine.dispatch(
+                "sendTransaction",
+                codec.JsonValue.Array([codec.JsonValue.Str(tx_b64.clone())]),
+                dummy_store(),
+                tap.ExactState.new(487_770_300, 487_770_000),
+                100u64,
+            )
+
+            // 2) `skipPreflight: true` (base58) forwards exact raw wire bytes + `x-send-key` to `/send`!
+            let res_pub = try engine.dispatch(
+                "sendTransaction",
+                codec.JsonValue.Array([
+                    codec.JsonValue.Str(tx_b58),
+                    codec.JsonValue.Object([
+                        ("encoding", codec.JsonValue.Str("base58")),
+                        ("skipPreflight", codec.JsonValue.Bool(true)),
+                    ]),
+                ]),
+                dummy_store(),
+                tap.ExactState.new(487_770_300, 487_770_000),
+                200u64,
+            )
+
+            // 3) `bundleOnly: true` + `skipPreflight: true` routes EXCLUSIVELY to Jito (NEVER public `/send`!)
+            let res_bo = try engine.dispatch(
+                "sendTransaction",
+                codec.JsonValue.Array([
+                    codec.JsonValue.Str(tx_b64.clone()),
+                    codec.JsonValue.Object([
+                        ("encoding", codec.JsonValue.Str("base64")),
+                        ("skipPreflight", codec.JsonValue.Bool(true)),
+                        ("bundleOnly", codec.JsonValue.Bool(true)),
+                    ]),
+                ]),
+                dummy_store(),
+                tap.ExactState.new(487_770_300, 487_770_000),
+                300u64,
+            )
+
+            // 4) `jito: true` + `skipPreflight: true` sends to BOTH public `/send` AND Jito!
+            let res_dual = try engine.dispatch(
+                "sendTransaction",
+                codec.JsonValue.Array([
+                    codec.JsonValue.Str(tx_b64),
+                    codec.JsonValue.Object([
+                        ("encoding", codec.JsonValue.Str("base64")),
+                        ("skipPreflight", codec.JsonValue.Bool(true)),
+                        ("jito", codec.JsonValue.Bool(true)),
+                    ]),
+                ]),
+                dummy_store(),
+                tap.ExactState.new(487_770_300, 487_770_000),
+                400u64,
+            )
+
+            stop_mock_server(node_port)
+            stop_mock_server(jito_port)
+            let node_join = t_node.join()
+            let jito_join = t_jito.join()
+            let node_reqs = node_join?
+            let jito_reqs = jito_join?
+
+            let .Err(pre_err) = res_refused else { assert false; return }
+            assert pre_err.code == ERR_SEND_PREFLIGHT
+            assert pre_err.message == "Transaction simulation failed: Error processing Instruction 2: custom program error: 0x1771"
+            let pre_data = pre_err.data ?? codec.JsonValue.Null
+            assert json_u64_field(pre_data, "unitsConsumed") == .Some(1_500u64)
+            let logs = json_obj_get(pre_data, "logs") ?? codec.JsonValue.Null
+            assert (json_arr_get(logs, 0) ?? codec.JsonValue.Null).as_str() == .Some("Program log: slippage")
+
+            let out_pub = res_pub?
+            assert out_pub.result.as_str() == .Some(expected_sig.clone())
+            assert out_pub.source == "blood-quic"
+
+            let out_bo = res_bo?
+            assert out_bo.result.as_str() == .Some(expected_sig.clone())
+            assert out_bo.source == "blood-jito"
+            // Tracker recorded the x-bundle-id returned by Jito!
+            let tracked_sigs = engine.tracker.get(bid_hex)
+            assert tracked_sigs is .Some(_)
+
+            let out_dual = res_dual?
+            assert out_dual.result.as_str() == .Some(expected_sig.clone())
+
+            // Verify EXACT node traffic:
+            // - 1 `/market/rpc/simulate` (from step 1; ZERO `/send` from step 1 and ZERO `/send` from step 3!)
+            // - 2 `/send` calls total (step 2 public + step 4 dual-rail), both with exact wire bytes & `x-send-key`!
+            let sim_count: u64 = 0
+            let send_count: u64 = 0
+            for r in node_reqs {
+                if r.path == "/market/rpc/simulate" {
+                    sim_count += 1
+                    assert r.send_key == .Some("top-send-secret")
+                    assert r.body.view_of().eq(wire.view_of())
+                } else if r.path == "/send" {
+                    send_count += 1
+                    assert r.send_key == .Some("top-send-secret")
+                    assert r.body.view_of().eq(wire.view_of())
+                }
+            }
+            assert sim_count == 1
+            assert send_count == 2
+
+            // Verify EXACT Jito traffic:
+            // - 2 calls total: step 3 (`bundleOnly=true`) + step 4 (`jito: true`), both with `x-jito-auth: my-jito-uuid`!
+            assert jito_reqs.len() == 2
+            assert jito_reqs[0].path == "/api/v1/transactions"
+            assert jito_reqs[0].query == "bundleOnly=true"
+            assert jito_reqs[0].jito_auth == .Some("my-jito-uuid")
+            assert jito_reqs[1].path == "/api/v1/transactions"
+            assert jito_reqs[1].query == ""
+            assert jito_reqs[1].jito_auth == .Some("my-jito-uuid")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Strict Type Checking (-32602), Malleable/Zero Sigs, Dual-Rail Non-Refusal,
+//    Separate `svm_bin` HTTP Endpoint, and `replaceRecentBlockhash`
+// ---------------------------------------------------------------------------
+
+test "strict parameter type validation (-32602), unknown method (-32601), zero sig, and Ed25519 S+L malleability rejection" {
+    provide { std.sys.Host } {
+        let kp = make_kp(0x91u8)
+        let bh = codec.Key { bytes: [0x12u8; 32] }
+        let wire = build_signed_legacy_tx([kp], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let b64 = codec.base64_encode(wire.view_of())
+
+        // 1) Ed25519 S + L malleability rejected with -32003
+        let order: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+            0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+        ]
+        let mall = wire.clone()
+        let carry: u32 = 0
+        for i in 0u64..32u64 {
+            carry += mall[1 + 32 + i].to_u32() + order[i].to_u32()
+            mall[1 + 32 + i] = (carry & 0xff).to_u8()
+            carry = carry >> 8
+        }
+        assert (try verify_tx_signatures(mall.view_of())) is .Err(SendError { code: -32003, .. })
+
+        // 2) All-zero first signature rejected with -32602 on sendTransaction even with skipPreflight: true
+        let zero_sig_wire = wire.clone()
+        for i in 1u64..65u64 { zero_sig_wire[i] = 0u8 }
+        let res_zero = try dispatch_send_method(
+            "sendTransaction",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.base64_encode(zero_sig_wire.view_of())),
+                codec.JsonValue.Object([("skipPreflight", codec.JsonValue.Bool(true))]),
+            ]),
+            SendConfig.empty(),
+            dummy_store(),
+            tap.ExactState.new(1, 1),
+        )
+        assert res_zero is .Err(SendError { code: -32602, .. })
+
+        // 3) Wrong parameter types MUST return -32602 (never silently fall back to defaults)
+        let bad_send_params = [
+            codec.JsonValue.Array([codec.JsonValue.Str(b64.clone()), codec.JsonValue.Object([("skipPreflight", codec.JsonValue.Str("true"))])]),
+            codec.JsonValue.Array([codec.JsonValue.Str(b64.clone()), codec.JsonValue.Object([("jito", codec.JsonValue.Uint(1))])]),
+            codec.JsonValue.Array([codec.JsonValue.Str(b64.clone()), codec.JsonValue.Object([("bundleOnly", codec.JsonValue.Str("yes"))])]),
+            codec.JsonValue.Array([codec.JsonValue.Str(b64.clone()), codec.JsonValue.Object([("encoding", codec.JsonValue.Str("json"))])]),
+            codec.JsonValue.Array([codec.JsonValue.Str(b64.clone()), codec.JsonValue.Array([])]),
+        ]
+        for p in bad_send_params {
+            let r = try dispatch_send_method("sendTransaction", p, SendConfig.empty(), dummy_store(), tap.ExactState.new(1, 1))
+            assert r is .Err(SendError { code: -32602, .. })
+        }
+
+        // 4) simulateTransaction wrong types & base58 accounts encoding rejected with -32602
+        let bad_sim_params = [
+            codec.JsonValue.Array([codec.JsonValue.Str(b64.clone()), codec.JsonValue.Object([("sigVerify", codec.JsonValue.Uint(1))])]),
+            codec.JsonValue.Array([codec.JsonValue.Str(b64.clone()), codec.JsonValue.Object([("minContextSlot", codec.JsonValue.Int(-1))])]),
+            codec.JsonValue.Array([codec.JsonValue.Str(b64.clone()), codec.JsonValue.Object([("commitment", codec.JsonValue.Str("bogus"))])]),
+            codec.JsonValue.Array([codec.JsonValue.Str(b64.clone()), codec.JsonValue.Object([("accounts", codec.JsonValue.Object([
+                ("encoding", codec.JsonValue.Str("base58")),
+                ("addresses", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(codec.SYSTEM_PROGRAM_ID))])),
+            ]))])]),
+        ]
+        for p in bad_sim_params {
+            let r = try dispatch_send_method("simulateTransaction", p, SendConfig.empty(), dummy_store(), tap.ExactState.new(1, 1))
+            assert r is .Err(SendError { code: -32602, .. })
+        }
+
+        // 5) simulateBundle empty array & replaceRecentBlockhash + skipSigVerify: false -> -32602
+        let r_empty_b = try dispatch_send_method(
+            "simulateBundle",
+            codec.JsonValue.Array([codec.JsonValue.Object([("encodedTransactions", codec.JsonValue.Array([]))])]),
+            SendConfig.empty(),
+            dummy_store(),
+            tap.ExactState.new(1, 1),
+        )
+        assert r_empty_b is .Err(SendError { code: -32602, .. })
+
+        let r_conf_b = try dispatch_send_method(
+            "simulateBundle",
+            codec.JsonValue.Array([codec.JsonValue.Object([
+                ("encodedTransactions", codec.JsonValue.Array([codec.JsonValue.Str(b64)])),
+                ("replaceRecentBlockhash", codec.JsonValue.Bool(true)),
+                ("skipSigVerify", codec.JsonValue.Bool(false)),
+            ])]),
+            SendConfig.empty(),
+            dummy_store(),
+            tap.ExactState.new(1, 1),
+        )
+        assert r_conf_b is .Err(SendError { code: -32602, .. })
+
+        // 6) Unknown method -> -32601
+        let r_unk = try dispatch_send_method("doesNotExist", codec.JsonValue.Array([]), SendConfig.empty(), dummy_store(), tap.ExactState.new(1, 1))
+        assert r_unk is .Err(SendError { code: -32601, .. })
+    }
+}
+
+test "dual-rail sendTransaction never reports a sent tx as refused when one rail fails, and svm_bin separates sim from node" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let svm_srv = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move svm_srv)
+        let svm_port = svm_srv.port
+
+        let node_srv = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move node_srv)
+        let node_port = node_srv.port
+
+        let jito_srv = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move jito_srv)
+        let jito_port = jito_srv.port
+
+        let kp = make_kp(0x99u8)
+        let bh = codec.Key { bytes: [0x22u8; 32] }
+        let rep_bh = codec.Key { bytes: [0x33u8; 32] }
+        let wire = build_signed_legacy_tx([kp], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let parsed = codec.parse_transaction(wire.view_of())?
+        let sig_b58 = codec.sig_to_base58(parsed.signatures[0])
+        let tx_b64 = codec.base64_encode(wire.view_of())
+
+        let cfg = SendConfig {
+            node_url: "http://127.0.0.1:$node_port",
+            send_key: "sk-dual",
+            jito_uuid: "",
+            svm_bin: "http://127.0.0.1:$svm_port",
+        }
+        let jcfg = JitoConfig.with_regions(["http://127.0.0.1:$jito_port"], .None)
+        let engine = SendEngine.new(cfg, JitoRelay.new(jcfg)?)
+        let local = LocalChainView.empty()
+        local.tip_slot = 500_000
+        local.latest_blockhash = .Some((rep_bh, 499_150))
+        engine.local_chain = .Some(move local)
+
+        scope {
+            // SVM simulator returns SureOk for `/market/rpc/simulate` and incomplete bundle for `/market/rpc/simulate-bundle`.
+            let t_svm = fork {
+                serve_until_stop(svm_srv, { req =>
+                    if req.path == "/market/rpc/simulate-bundle" {
+                        // Incomplete: 1 result for a 2-tx bundle with failedIndex: null -> MUST refuse!
+                        return http.HttpResponse.json(200u16, b"{\"slot\":500000,\"sure\":true,\"failedIndex\":null,\"results\":[{\"err\":null,\"logs\":[],\"unitsConsumed\":100}]}".to_vec())
+                    }
+                    http.HttpResponse.json(200u16, b"{\"slot\":500000,\"sure\":true,\"doubt\":false,\"err\":null,\"logs\":[\"ok\"],\"unitsConsumed\":210,\"loadedAccountsDataSize\":64,\"returnData\":null,\"missing\":[],\"stale\":[]}".to_vec())
+                })
+            }
+            // Node `/send` returns 503 (rejects) -> Jito accepts, so dual-rail MUST return sig (never "refused"!).
+            let t_node = fork {
+                serve_until_stop(node_srv, { _req =>
+                    http.HttpResponse.json(503u16, b"{\"ok\":false}".to_vec())
+                })
+            }
+            let t_jito = fork {
+                serve_until_stop(jito_srv, { _req =>
+                    http.HttpResponse.json(200u16, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"$sig_b58\"}"))
+                })
+            }
+
+            // 1) simulateTransaction with replaceRecentBlockhash: true routes to `svm_bin` and includes replacementBlockhash
+            let r_sim = try engine.dispatch(
+                "simulateTransaction",
+                codec.JsonValue.Array([
+                    codec.JsonValue.Str(tx_b64.clone()),
+                    codec.JsonValue.Object([("replaceRecentBlockhash", codec.JsonValue.Bool(true))]),
+                ]),
+                dummy_store(),
+                tap.ExactState.new(500_000, 500_000),
+                100u64,
+            )
+
+            // 2) Incomplete simulateBundle MUST refuse (-32000), never claim success!
+            let r_inc_bundle = try engine.dispatch(
+                "simulateBundle",
+                codec.JsonValue.Array([codec.JsonValue.Object([
+                    ("encodedTransactions", codec.JsonValue.Array([
+                        codec.JsonValue.Str(tx_b64.clone()),
+                        codec.JsonValue.Str(tx_b64.clone()),
+                    ])),
+                ])]),
+                dummy_store(),
+                tap.ExactState.new(500_000, 500_000),
+                150u64,
+            )
+
+            // 3) Dual-rail sendTransaction (`jito: true`, preflight via `svm_bin` passes SureOk, node returns 503, Jito returns 200 OK)
+            //    MUST return the signature!
+            let r_dual = try engine.dispatch(
+                "sendTransaction",
+                codec.JsonValue.Array([
+                    codec.JsonValue.Str(tx_b64),
+                    codec.JsonValue.Object([("jito", codec.JsonValue.Bool(true))]),
+                ]),
+                dummy_store(),
+                tap.ExactState.new(500_000, 500_000),
+                200u64,
+            )
+
+            stop_mock_server(svm_port)
+            stop_mock_server(node_port)
+            stop_mock_server(jito_port)
+            let j_svm = t_svm.join()
+            let j_node = t_node.join()
+            let j_jito = t_jito.join()
+            let svm_reqs = j_svm?
+            let node_reqs = j_node?
+            let jito_reqs = j_jito?
+
+            let sim_out = r_sim?
+            let sim_val = json_obj_get(sim_out.result, "value") ?? codec.JsonValue.Null
+            let rep_obj = json_obj_get(sim_val, "replacementBlockhash") ?? codec.JsonValue.Null
+            assert json_str_field(rep_obj, "blockhash") == .Some(codec.key_to_base58(rep_bh))
+            assert json_u64_field(rep_obj, "lastValidBlockHeight") == .Some(499_150u64)
+
+            assert r_inc_bundle is .Err(SendError { code: -32000, .. })
+
+            let dual_out = r_dual?
+            assert dual_out.result.as_str() == .Some(sig_b58)
+            assert dual_out.source == "blood-jito"
+
+            // svm_bin received 3 calls (simulateTransaction + simulateBundle + sendTransaction preflight)
+            assert svm_reqs.len() == 3
+            // node received 1 call (`/send`)
+            assert node_reqs.len() == 1 && node_reqs[0].path == "/send"
+            // jito received 1 call (`/api/v1/transactions`)
+            assert jito_reqs.len() == 1 && jito_reqs[0].path == "/api/v1/transactions"
+        }
+    }
+}

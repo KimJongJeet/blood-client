@@ -1,0 +1,130 @@
+// A view of the store holds a copy of everything that is kept in memory: the page directories of all shards and the index of the log, more than a
+// gigabyte on mainnet. A new view is needed several times a minute. So the last one that nobody reads any more is kept, and only what
+// changed since it was made is copied into it.
+namespace accounts
+
+/// So many changes of the log's index are remembered. A view that is older than the oldest of them is copied as a whole.
+pub const LOG_CHANGES_KEPT: u64 = 2_000_000u64
+
+/// The directory of `shard` is another one now.
+priv fn note_shard_changed(mut s: AccountStore, shard: u64) {
+    s.version += 1u64
+    if s.shard_versions.is_empty() { s.shard_versions = make_zero_gens() }
+    s.shard_versions[shard] = s.version
+}
+
+/// The index of the log says something else about `key` now. It belongs to the version that was begun last.
+priv fn note_log_key_changed(mut s: AccountStore, key: codec.Key) {
+    s.log_changes.push((s.version, key))
+}
+
+/// Everything is another one now: no older view can be renewed.
+priv fn note_all_changed(mut s: AccountStore) {
+    s.version += 1u64
+    s.views_since = s.version
+    s.log_changes.clear()
+}
+
+priv fn forget_old_log_changes(mut s: AccountStore, keep: u64) {
+    let n = s.log_changes.len()
+    if n <= keep { return }
+    let cut = n - keep / 2u64
+    let gone = s.log_changes[cut - 1u64].0
+    // The changes of one version stay together.
+    while cut < n && s.log_changes[cut].0 == gone { cut += 1u64 }
+    let kept: Vec<(u64, codec.Key)> = s.log_changes.view_of()[cut..n].to_vec()
+    s.log_changes = move kept
+    s.views_since = std.num.max(s.views_since, gone)
+}
+
+/// The place of the first change that a view of `version` does not know.
+priv fn first_log_change_after(changes: [(u64, codec.Key)], version: u64) -> u64 {
+    let low = 0u64
+    let high = changes.len()
+    while low < high {
+        let mid = (low + high) / 2u64
+        if changes[mid].0 <= version { low = mid + 1u64 } else { high = mid }
+    }
+    low
+}
+
+pub fn AccountSnapshotView.version(v: AccountSnapshotView) -> u64 { v.version }
+
+/// Whether everything is still noted that has changed since the view was made.
+pub fn AccountStore.can_renew(s: AccountStore, v: AccountSnapshotView) -> bool {
+    v.version > 0u64 && v.version >= s.views_since && v.version <= s.version && v.dir == s.dir
+}
+
+/// Copies what has changed since `v` was made. False: it still is not what the store says, and a new view has to be made.
+priv fn bring_up_to_date(s: AccountStore, mut v: AccountSnapshotView) -> bool {
+    let from = v.version
+    for sh in 0u64..s.shard_versions.len() {
+        if s.shard_versions[sh] > from {
+            v.shards[sh] = match s.shards[sh] {
+                .Some(m) => .Some(clone_base_shard_meta(m)),
+                .None => .None,
+            }
+        }
+    }
+    let first = first_log_change_after(s.log_changes.view_of(), from)
+    for i in first..s.log_changes.len() {
+        let k = s.log_changes[i].1
+        match s.log_index.get_cloned(k) {
+            .Some(loc) => { v.log_index.insert(k, loc) },
+            .None => { let _ = v.log_index.remove(k) },
+        }
+        let p = key_prefix_u64_be(k)
+        match s.log_prefix_index.get_view(p) {
+            .Some(list) => { v.log_prefix_index.insert(p, std.slice.to_vec(list.view_of())) },
+            .None => { let _ = v.log_prefix_index.remove(p) },
+        }
+    }
+    if v.log_index.len() != s.log_index.len() || v.log_prefix_index.len() != s.log_prefix_index.len() {
+        return false
+    }
+    v.layer_front = match s.layer_front {
+        .Some(lf) => .Some(clone_layer_front(lf)),
+        .None => .None,
+    }
+    v.slot = match s.layer_front {
+        .Some(lf) => lf.slot,
+        .None => s.exact_slot,
+    }
+    v.base_slot = s.base_slot
+    v.lthash = s.lthash()
+    v.version = s.version
+    true
+}
+
+/// The same as `view`, made from an older view that nobody reads any more.
+pub fn AccountStore.renewed_view(s: AccountStore, move old: AccountSnapshotView) -> AccountSnapshotView {
+    let v = move old
+    if s.can_renew(v) && bring_up_to_date(s, mut v) { v } else { s.view() }
+}
+
+/// `pin_view`, made from an older view where there is one.
+pub fn AccountStore.pin_renewed_view(mut s: AccountStore, move old: Option<AccountSnapshotView>) -> (AccountSnapshotView, evloop.EpochGuard) {
+    let guard: evloop.EpochGuard = s.reclaimer.pin()
+    let v: AccountSnapshotView = match move old {
+        .Some(o) => s.renewed_view(move o),
+        .None => s.view(),
+    }
+    (move v, guard)
+}
+
+/// How much of the log is read when the store is opened.
+pub fn AccountStore.log_bytes(s: AccountStore) -> u64 {
+    let sum = s.active_log_offset
+    let sealed = s.sealed_log_files.values_view()
+    for i in 0u64..sealed.len() { sum += sealed[i].len }
+    sum
+}
+
+/// The shard that was written the fewest times: there the round through all shards goes on after a restart.
+pub fn AccountStore.least_written_shard(s: AccountStore) -> u64 {
+    let best = 0u64
+    for sh in 1u64..s.shard_gens.len() {
+        if s.shard_gens[sh] < s.shard_gens[best] { best = sh }
+    }
+    best
+}

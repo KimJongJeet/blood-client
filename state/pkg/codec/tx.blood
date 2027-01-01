@@ -1,0 +1,593 @@
+// Adapted from svm/transaction.blood, state/src/solana.rs, and state/src/types.rs.
+/// Solana wire transaction parser (Legacy, Version 0 with ALTs, SIMD-0385 Version 1 `0x81`),
+/// writability demotion, ComputeBudget fee computation, SPL/Token-2022 account metadata, and Rent sysvar.
+namespace codec
+
+/// Ensures `need` bytes are available in `r` AND stay within `[start_pos, max_end]` before allocation.
+priv fn tx_check_budget(r: std.bytes.Reader, max_end: u64, need: u64, limit_msg: str) fails { CodecError } {
+    let rem = r.remaining()
+    if need > rem {
+        fail CodecError.Truncated { need, have: rem }
+    }
+    let pos = r.pos()
+    if pos > max_end || need > max_end - pos {
+        fail CodecError.InvalidTx { msg: limit_msg.clone() }
+    }
+}
+
+/// Parses a SIMD-0385 Version 1 transaction (`0x81` prefix, max 4,096 bytes, trailing signatures) from `r`.
+priv fn parse_v1_transaction_prefix(mut r: std.bytes.Reader) -> ParsedTx fails { CodecError } {
+    let start_pos = r.pos()
+    let max_end = start_pos.saturating_add(MAX_V1_TX_BYTES)
+    let prefix = read_bincode_u8(mut r)?
+    if prefix != TX_V1_PREFIX {
+        fail CodecError.InvalidTx { msg: "missing v1 prefix" }
+    }
+
+    let num_req_sigs_u8 = read_bincode_u8(mut r)?
+    let num_ro_signed_u8 = read_bincode_u8(mut r)?
+    let num_ro_unsigned_u8 = read_bincode_u8(mut r)?
+
+    let config_mask = read_bincode_u32(mut r)?
+    if config_mask > 0x1fu32 || (config_mask & 1u32) != ((config_mask >> 1) & 1u32) {
+        fail CodecError.InvalidTx { msg: "invalid v1 config mask" }
+    }
+
+    let recent_blockhash = read_bincode_key(mut r)?
+    let ix_count = read_bincode_u8(mut r)?.to_u64()
+    let static_count = read_bincode_u8(mut r)?.to_u64()
+
+    let num_req_sigs = num_req_sigs_u8.to_u64()
+    let num_ro_signed = num_ro_signed_u8.to_u64()
+    let num_ro_unsigned = num_ro_unsigned_u8.to_u64()
+
+    if num_req_sigs == 0
+        || static_count > MAX_ACCOUNT_LOCKS
+        || num_ro_signed >= num_req_sigs
+        || num_req_sigs + num_ro_unsigned > static_count
+    {
+        fail CodecError.InvalidTx { msg: "invalid v1 header account counts" }
+    }
+
+    let keys_need = static_count * 32
+    tx_check_budget(r, max_end, keys_need, "v1 transaction exceeds 4096 bytes")?
+    let account_keys: Vec<Key> = Vec.with_capacity(static_count)
+    for _ in 0..static_count {
+        account_keys.push(read_bincode_key(mut r)?)
+    }
+
+    let priority_fee_lamports: u64 = if (config_mask & 1u32) != 0 {
+        tx_check_budget(r, max_end, 8, "v1 transaction exceeds 4096 bytes")?
+        read_bincode_u64(mut r)?
+    } else {
+        0u64
+    }
+    let compute_unit_limit: Option<u32> = if ((config_mask >> 2) & 1u32) != 0 {
+        tx_check_budget(r, max_end, 4, "v1 transaction exceeds 4096 bytes")?
+        .Some(read_bincode_u32(mut r)?)
+    } else {
+        .None
+    }
+    let loaded_accounts_data_size_limit: Option<u32> = if ((config_mask >> 3) & 1u32) != 0 {
+        tx_check_budget(r, max_end, 4, "v1 transaction exceeds 4096 bytes")?
+        .Some(read_bincode_u32(mut r)?)
+    } else {
+        .None
+    }
+    let heap_size: Option<u32> = if ((config_mask >> 4) & 1u32) != 0 {
+        tx_check_budget(r, max_end, 4, "v1 transaction exceeds 4096 bytes")?
+        .Some(read_bincode_u32(mut r)?)
+    } else {
+        .None
+    }
+
+    let headers_need = ix_count * 4
+    tx_check_budget(r, max_end, headers_need, "v1 transaction exceeds 4096 bytes")?
+    let .Some(ix_headers_slice) = r.take(headers_need) else {
+        fail CodecError.Truncated { need: headers_need, have: r.remaining() }
+    }
+    let ix_headers = copy_slice_to_vec(ix_headers_slice)
+
+    let instructions: Vec<CompiledInstruction> = Vec.with_capacity(ix_count)
+    for i in 0..ix_count {
+        let off = i * 4
+        let program_id_index = ix_headers[off]
+        let acct_len = ix_headers[off + 1].to_u64()
+        let data_len = std.bytes.load_u16_le(ix_headers.view_of(), off + 2).to_u64()
+        tx_check_budget(r, max_end, acct_len, "v1 transaction exceeds 4096 bytes")?
+        let .Some(acct_slice) = r.take(acct_len) else {
+            fail CodecError.Truncated { need: acct_len, have: r.remaining() }
+        }
+        let accounts = copy_slice_to_vec(acct_slice)
+        tx_check_budget(r, max_end, data_len, "v1 transaction exceeds 4096 bytes")?
+        let .Some(data_slice) = r.take(data_len) else {
+            fail CodecError.Truncated { need: data_len, have: r.remaining() }
+        }
+        let data = copy_slice_to_vec(data_slice)
+        instructions.push(CompiledInstruction {
+            program_id_index,
+            accounts: move accounts,
+            data: move data,
+        })
+    }
+
+    let sigs_need = num_req_sigs * 64
+    tx_check_budget(r, max_end, sigs_need, "v1 transaction exceeds 4096 bytes")?
+    let signatures: Vec<Signature> = Vec.with_capacity(num_req_sigs)
+    for _ in 0..num_req_sigs {
+        signatures.push(read_bincode_sig(mut r)?)
+    }
+
+    let raw_len = r.pos() - start_pos
+    if raw_len > MAX_V1_TX_BYTES {
+        fail CodecError.InvalidTx { msg: "v1 transaction exceeds 4096 bytes" }
+    }
+
+    ParsedTx {
+        version: TX_VERSION_V1,
+        signatures: move signatures,
+        num_required_signatures: num_req_sigs_u8,
+        num_readonly_signed: num_ro_signed_u8,
+        num_readonly_unsigned: num_ro_unsigned_u8,
+        account_keys: move account_keys,
+        recent_blockhash,
+        instructions: move instructions,
+        address_table_lookups: [],
+        raw_len,
+        priority_fee_lamports,
+        compute_unit_limit,
+        loaded_accounts_data_size_limit,
+        heap_size,
+    }
+}
+
+/// Parses a legacy, v0, or v1 wire transaction from `r` without requiring EOF (useful inside Entry streams).
+pub fn parse_transaction_prefix(mut r: std.bytes.Reader) -> ParsedTx fails { CodecError } {
+    let start_pos = r.pos()
+    let .Some(peek) = r.peek_u8() else {
+        fail CodecError.Truncated { need: 1, have: 0 }
+    }
+    if peek == TX_V1_PREFIX {
+        return parse_v1_transaction_prefix(mut r)?
+    }
+
+    let max_end = start_pos.saturating_add(MAX_LEGACY_TX_BYTES)
+    let sig_count = read_short_vec_len(mut r)?
+    if sig_count == 0 || sig_count > 127 {
+        fail CodecError.InvalidTx { msg: "invalid signature count" }
+    }
+    let sigs_need = sig_count * 64
+    tx_check_budget(r, max_end, sigs_need, "transaction exceeds 1232 bytes")?
+    let signatures: Vec<Signature> = Vec.with_capacity(sig_count)
+    for _ in 0..sig_count {
+        signatures.push(read_bincode_sig(mut r)?)
+    }
+
+    let first_msg_byte = read_bincode_u8(mut r)?
+    let version = TX_VERSION_LEGACY
+    let num_req_sigs_u8 = first_msg_byte
+    if (first_msg_byte & 0x80u8) != 0 {
+        let ver = first_msg_byte & 0x7fu8
+        if ver != 0 {
+            fail CodecError.InvalidTx { msg: "unsupported transaction version" }
+        }
+        version = TX_VERSION_V0
+        num_req_sigs_u8 = read_bincode_u8(mut r)?
+    }
+
+    let num_ro_signed_u8 = read_bincode_u8(mut r)?
+    let num_ro_unsigned_u8 = read_bincode_u8(mut r)?
+
+    let num_req_sigs = num_req_sigs_u8.to_u64()
+    let num_ro_signed = num_ro_signed_u8.to_u64()
+    let num_ro_unsigned = num_ro_unsigned_u8.to_u64()
+
+    if num_req_sigs == 0 || num_req_sigs != sig_count || num_ro_signed >= num_req_sigs {
+        fail CodecError.InvalidTx { msg: "invalid transaction header" }
+    }
+
+    let static_count = read_short_vec_len(mut r)?
+    if num_req_sigs + num_ro_unsigned > static_count {
+        fail CodecError.InvalidTx { msg: "readonly unsigned exceeds static account count" }
+    }
+    let keys_need = static_count * 32
+    tx_check_budget(r, max_end, keys_need, "transaction exceeds 1232 bytes")?
+    let account_keys: Vec<Key> = Vec.with_capacity(static_count)
+    for _ in 0..static_count {
+        account_keys.push(read_bincode_key(mut r)?)
+    }
+
+    tx_check_budget(r, max_end, 32, "transaction exceeds 1232 bytes")?
+    let recent_blockhash = read_bincode_key(mut r)?
+
+    let ix_count = read_short_vec_len(mut r)?
+    tx_check_budget(r, max_end, ix_count * 3, "transaction exceeds 1232 bytes")?
+    let instructions: Vec<CompiledInstruction> = Vec.with_capacity(ix_count)
+    for _ in 0..ix_count {
+        tx_check_budget(r, max_end, 1, "transaction exceeds 1232 bytes")?
+        let program_id_index = read_bincode_u8(mut r)?
+        let acct_len = read_short_vec_len(mut r)?
+        tx_check_budget(r, max_end, acct_len, "transaction exceeds 1232 bytes")?
+        let .Some(acct_slice) = r.take(acct_len) else {
+            fail CodecError.Truncated { need: acct_len, have: r.remaining() }
+        }
+        let accounts = copy_slice_to_vec(acct_slice)
+        let data_len = read_short_vec_len(mut r)?
+        tx_check_budget(r, max_end, data_len, "transaction exceeds 1232 bytes")?
+        let .Some(data_slice) = r.take(data_len) else {
+            fail CodecError.Truncated { need: data_len, have: r.remaining() }
+        }
+        let data = copy_slice_to_vec(data_slice)
+        instructions.push(CompiledInstruction {
+            program_id_index,
+            accounts: move accounts,
+            data: move data,
+        })
+    }
+
+    let address_table_lookups: Vec<AddressTableLookup> = []
+    if version == TX_VERSION_V0 {
+        let lookup_count = read_short_vec_len(mut r)?
+        tx_check_budget(r, max_end, lookup_count * 34, "transaction exceeds 1232 bytes")?
+        address_table_lookups = Vec.with_capacity(lookup_count)
+        for _ in 0..lookup_count {
+            tx_check_budget(r, max_end, 32, "transaction exceeds 1232 bytes")?
+            let account_key = read_bincode_key(mut r)?
+            let w_len = read_short_vec_len(mut r)?
+            tx_check_budget(r, max_end, w_len, "transaction exceeds 1232 bytes")?
+            let .Some(w_slice) = r.take(w_len) else {
+                fail CodecError.Truncated { need: w_len, have: r.remaining() }
+            }
+            let writable_indexes = copy_slice_to_vec(w_slice)
+            let r_len = read_short_vec_len(mut r)?
+            tx_check_budget(r, max_end, r_len, "transaction exceeds 1232 bytes")?
+            let .Some(r_slice) = r.take(r_len) else {
+                fail CodecError.Truncated { need: r_len, have: r.remaining() }
+            }
+            let readonly_indexes = copy_slice_to_vec(r_slice)
+            address_table_lookups.push(AddressTableLookup {
+                account_key,
+                writable_indexes: move writable_indexes,
+                readonly_indexes: move readonly_indexes,
+            })
+        }
+    }
+
+    let raw_len = r.pos() - start_pos
+    if raw_len > MAX_LEGACY_TX_BYTES {
+        fail CodecError.InvalidTx { msg: "transaction exceeds 1232 bytes" }
+    }
+
+    ParsedTx {
+        version,
+        signatures: move signatures,
+        num_required_signatures: num_req_sigs_u8,
+        num_readonly_signed: num_ro_signed_u8,
+        num_readonly_unsigned: num_ro_unsigned_u8,
+        account_keys: move account_keys,
+        recent_blockhash,
+        instructions: move instructions,
+        address_table_lookups: move address_table_lookups,
+        raw_len,
+    }
+}
+
+/// Decodes a raw Solana wire transaction (Legacy, Version 0 with address table lookups, or Version 1 `0x81`).
+/// Enforces size limits (`1,232` bytes for legacy/v0, `4,096` bytes for v1), canonical compact-u16,
+/// checked lengths against remaining bytes, and zero trailing bytes.
+pub fn parse_transaction(raw: [u8]) -> ParsedTx fails { CodecError } {
+    if raw.is_empty() {
+        fail CodecError.Truncated { need: 1, have: 0 }
+    }
+    let max_len = if raw[0] == TX_V1_PREFIX { MAX_V1_TX_BYTES } else { MAX_LEGACY_TX_BYTES }
+    if raw.len() > max_len {
+        fail CodecError.InvalidTx { msg: "transaction exceeds maximum wire size" }
+    }
+    let r = std.bytes.Reader.new(raw)
+    let tx = parse_transaction_prefix(mut r)?
+    if r.remaining() != 0 {
+        fail CodecError.InvalidTx { msg: "trailing bytes in transaction" }
+    }
+    tx
+}
+
+/// Returns true if `tx` is a versioned transaction (v0 or v1).
+pub fn tx_is_versioned(tx: ParsedTx) -> bool {
+    tx.version != TX_VERSION_LEGACY
+}
+
+/// Returns `.None` for legacy transactions, or `.Some(0)` / `.Some(1)` for versioned transactions.
+pub fn tx_version_opt(tx: ParsedTx) -> Option<u8> {
+    if tx.version == TX_VERSION_LEGACY { .None } else { .Some(tx.version) }
+}
+
+/// Returns true if the instruction data discriminant is a validator consensus vote instruction:
+/// Vote(2), UpdateVoteState(6), VoteSwitch(8), UpdateVoteStateSwitch(9),
+/// CompactUpdateVoteState(12), CompactUpdateVoteStateSwitch(13), TowerSync(14), TowerSyncSwitch(15).
+priv fn is_vote_instruction_data(data: [u8]) -> bool {
+    if data.len() < 4 {
+        return false
+    }
+    let disc = std.bytes.load_u32_le(data, 0)
+    disc == 2u32 || disc == 6u32 || disc == 8u32 || disc == 9u32 || (disc >= 12u32 && disc <= 15u32)
+}
+
+/// Returns true if `tx` consists exclusively of validator vote instructions (plus optional ComputeBudget).
+/// Non-vote VoteProgram instructions (such as Withdraw or Authorize) return false.
+pub fn tx_is_vote(tx: ParsedTx) -> bool {
+    let votes: u64 = 0
+    let key_count = tx.account_keys.len()
+    for ix in tx.instructions {
+        let pidx = ix.program_id_index.to_u64()
+        if pidx >= key_count {
+            return false
+        }
+        let prog = tx.account_keys[pidx]
+        if prog == VOTE_PROGRAM_ID && is_vote_instruction_data(ix.data.view_of()) {
+            votes += 1
+        } else if prog == COMPUTE_BUDGET_PROGRAM_ID {
+            // ComputeBudget instructions may accompany vote instructions.
+        } else {
+            return false
+        }
+    }
+    votes > 0
+}
+
+/// Returns the deduplicated list of effectively writable static account keys of `tx`,
+/// respecting Solana's 31 reserved read-only keys and demoting invoked program accounts
+/// unless `BPF_LOADER_UPGRADEABLE` is also referenced in the transaction.
+pub fn tx_writable_static_keys(tx: ParsedTx) -> Vec<Key> {
+    let static_count = tx.account_keys.len()
+    let num_req_sigs = tx.num_required_signatures.to_u64()
+    let num_ro_signed = tx.num_readonly_signed.to_u64()
+    let num_ro_unsigned = tx.num_readonly_unsigned.to_u64()
+
+    let writable_signed_end = if num_ro_signed <= num_req_sigs { num_req_sigs - num_ro_signed } else { 0 }
+    let writable_unsigned_end = if num_ro_unsigned <= static_count { static_count - num_ro_unsigned } else { 0 }
+
+    let has_upgradeable_loader = false
+    for k in tx.account_keys {
+        if k == BPF_LOADER_UPGRADEABLE {
+            has_upgradeable_loader = true
+            break
+        }
+    }
+
+    let invoked: Vec<bool> = Vec.filled(static_count, false)
+    for ix in tx.instructions {
+        let pidx = ix.program_id_index.to_u64()
+        if pidx < static_count {
+            invoked[pidx] = true
+        }
+    }
+
+    let out: Vec<Key> = []
+    for i in 0..static_count {
+        let raw_w = if i < num_req_sigs {
+            i < writable_signed_end
+        } else {
+            i < writable_unsigned_end
+        }
+        if !raw_w {
+            continue
+        }
+        let key = tx.account_keys[i]
+        if is_reserved_key(key) {
+            continue
+        }
+        if !has_upgradeable_loader && invoked[i] {
+            continue
+        }
+        let already = false
+        for existing in out {
+            if existing == key {
+                already = true
+                break
+            }
+        }
+        if !already {
+            out.push(key)
+        }
+    }
+    out
+}
+
+/// Returns the static signer keys (`account_keys[0..num_required_signatures]`).
+pub fn tx_signers(tx: ParsedTx) -> Vec<Key> {
+    let n = tx.num_required_signatures.to_u64()
+    let limit = if n < tx.account_keys.len() { n } else { tx.account_keys.len() }
+    let out: Vec<Key> = Vec.with_capacity(limit)
+    for i in 0..limit {
+        out.push(tx.account_keys[i])
+    }
+    out
+}
+
+/// Returns deduplicated top-level invoked program keys.
+pub fn tx_invoked_programs(tx: ParsedTx) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let key_count = tx.account_keys.len()
+    for ix in tx.instructions {
+        let pidx = ix.program_id_index.to_u64()
+        if pidx < key_count {
+            let prog = tx.account_keys[pidx]
+            let seen = false
+            for existing in out {
+                if existing == prog {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                out.push(prog)
+            }
+        }
+    }
+    out
+}
+
+/// Computes `ceil(micro_lamports_per_cu * cu_limit / 1_000_000)` saturating at `u64::MAX`.
+priv fn priority_fee_lamports(micro_lamports_per_cu: u64, cu_limit: u64) -> u64 {
+    if micro_lamports_per_cu == 0 || cu_limit == 0 {
+        return 0
+    }
+    let (share, rem): (u64, u64) = try {
+        std.u64.div_rem_wide(std.u64.mul_wide(micro_lamports_per_cu, cu_limit), 1_000_000u64)?
+    } catch {
+        std.DivByZero { .. } => (std.u64.MAX, 0u64),
+        std.Overflow { .. } => (std.u64.MAX, 0u64),
+    }
+    if rem > 0 && share < std.u64.MAX { share + 1 } else { share }
+}
+
+/// Computes `(total_fee_lamports, priority_fee_lamports)` for a parsed transaction
+/// (legacy, v0 with ComputeBudget instructions, or v1 with header priority fee).
+/// Includes signature fees for Ed25519 / Secp256k1 / Secp256r1 precompiles.
+pub fn tx_compute_budget_fee(tx: ParsedTx) -> (u64, u64) {
+    let sigs = tx.num_required_signatures.to_u64()
+    let key_count = tx.account_keys.len()
+
+    if tx.version == TX_VERSION_V1 {
+        for ix in tx.instructions {
+            let pidx = ix.program_id_index.to_u64()
+            if pidx < key_count {
+                let prog = tx.account_keys[pidx]
+                if is_precompile_program(prog) && !ix.data.is_empty() {
+                    sigs = sigs.saturating_add(ix.data[0].to_u64())
+                }
+            }
+        }
+        let base_fee = sigs.saturating_mul(SIGNATURE_FEE_LAMPORTS)
+        let prio = tx.priority_fee_lamports
+        return (base_fee.saturating_add(prio), prio)
+    }
+
+    let default_cu: u64 = 0
+    let cu_limit_override: Option<u64> = .None
+    let cu_price: u64 = 0
+
+    for ix in tx.instructions {
+        let pidx = ix.program_id_index.to_u64()
+        if pidx >= key_count {
+            continue
+        }
+        let prog = tx.account_keys[pidx]
+        default_cu = default_cu.saturating_add(if is_native_program(prog) { 3_000u64 } else { 200_000u64 })
+        if is_precompile_program(prog) && !ix.data.is_empty() {
+            sigs = sigs.saturating_add(ix.data[0].to_u64())
+        } else if prog == COMPUTE_BUDGET_PROGRAM_ID && !ix.data.is_empty() {
+            let tag = ix.data[0]
+            if tag == 2u8 && ix.data.len() >= 5 {
+                let lim = std.bytes.load_u32_le(ix.data.view_of(), 1).to_u64()
+                cu_limit_override = .Some(lim)
+            } else if tag == 3u8 && ix.data.len() >= 9 {
+                cu_price = std.bytes.load_u64_le(ix.data.view_of(), 1)
+            }
+        }
+    }
+
+    let base_fee = sigs.saturating_mul(SIGNATURE_FEE_LAMPORTS)
+    let capped_default = if default_cu < MAX_COMPUTE_UNITS { default_cu } else { MAX_COMPUTE_UNITS }
+    let raw_limit = cu_limit_override ?? capped_default
+    let effective_limit = if raw_limit < MAX_COMPUTE_UNITS { raw_limit } else { MAX_COMPUTE_UNITS }
+    let prio = priority_fee_lamports(cu_price, effective_limit)
+    (base_fee.saturating_add(prio), prio)
+}
+
+// ============================================================================
+// SPL Token & Token-2022 Account Meta (165-byte base layout)
+// ============================================================================
+
+priv fn key_unchecked(data: [u8], at: u64) -> Key {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = data[at + i]
+    }
+    Key { bytes: out }
+}
+
+/// Parses SPL Token or Token-2022 token account metadata (165-byte base layout).
+/// Rejects non-token owners, accounts shorter than 165 bytes, uninitialized/invalid states,
+/// Token-2022 mints with TLV extensions (`data[165] == 1`), and invalid COption tags (e.g. 355B multisigs).
+pub fn parse_token_account_meta(owner_prog: Key, data: [u8]) -> Option<TokenAccountMeta> {
+    let program_tag: u8 = if owner_prog == SPL_TOKEN_PROGRAM_ID {
+        TOKEN_PROGRAM_TAG_SPL
+    } else if owner_prog == TOKEN_2022_PROGRAM_ID {
+        TOKEN_PROGRAM_TAG_2022
+    } else {
+        return .None
+    }
+
+    if data.len() < SPL_TOKEN_ACCOUNT_SPACE {
+        return .None
+    }
+
+    let state = data[108]
+    if state == 0 || state > 2 {
+        return .None
+    }
+
+    // Reject Token-2022 Mint accounts with TLV extensions (AccountType::Mint == 1 at byte 165).
+    if program_tag == TOKEN_PROGRAM_TAG_2022 && data.len() > SPL_TOKEN_ACCOUNT_SPACE && data[165] == 1 {
+        return .None
+    }
+
+    // Validate SPL COption tags (0 or 1) to reject 355-byte Multisigs and malformed payloads.
+    let delegate_opt = std.bytes.load_u32_le(data, 72)
+    let is_native_opt = std.bytes.load_u32_le(data, 109)
+    let close_auth_opt = std.bytes.load_u32_le(data, 129)
+    if delegate_opt > 1u32 || is_native_opt > 1u32 || close_auth_opt > 1u32 {
+        return .None
+    }
+
+    let mint = key_unchecked(data, 0)
+    let owner = key_unchecked(data, 32)
+    let amount = std.bytes.load_u64_le(data, 64)
+    let delegate: Option<Key> = if delegate_opt == 1u32 { .Some(key_unchecked(data, 76)) } else { .None }
+    let is_native: Option<u64> = if is_native_opt == 1u32 { .Some(std.bytes.load_u64_le(data, 113)) } else { .None }
+    let delegated_amount = std.bytes.load_u64_le(data, 121)
+    let close_authority: Option<Key> = if close_auth_opt == 1u32 { .Some(key_unchecked(data, 133)) } else { .None }
+
+    .Some(TokenAccountMeta {
+        mint,
+        owner,
+        amount,
+        delegate,
+        state,
+        is_native,
+        delegated_amount,
+        close_authority,
+        program_tag,
+    })
+}
+
+// ============================================================================
+// Rent Sysvar (dynamic, never hardcoded)
+// ============================================================================
+
+priv const ACCOUNT_STORAGE_OVERHEAD: u64 = 128
+
+/// Parses Solana's `SysvarRent` account data (`lamports_per_byte: u64 LE`, `times: f64 LE`).
+/// Returns `.None` if truncated (< 16 bytes), `lamports_per_byte == 0`, or `times` is non-finite / <= 0.
+pub fn parse_rent_sysvar(data: [u8]) -> Option<Rent> {
+    if data.len() < 16 {
+        return .None
+    }
+    let lamports_per_byte = std.bytes.load_u64_le(data, 0)
+    let times = std.f64.from_bits(std.bytes.load_u64_le(data, 8))
+    if lamports_per_byte == 0 || !is_finite_f64(times) || times <= 0.0 {
+        return .None
+    }
+    .Some(Rent { lamports_per_byte, times })
+}
+
+/// Computes the rent-exempt minimum balance: `(128 + data_len) * lamports_per_byte * times`.
+pub fn Rent.minimum_balance(r: Rent, data_len: u64) -> u64 {
+    let once = data_len.saturating_add(ACCOUNT_STORAGE_OVERHEAD).saturating_mul(r.lamports_per_byte)
+    if r.times == 1.0 {
+        once
+    } else {
+        (once.to_f64() * r.times).to_u64()
+    }
+}

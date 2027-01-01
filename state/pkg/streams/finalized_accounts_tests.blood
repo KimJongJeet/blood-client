@@ -1,0 +1,65 @@
+namespace streams
+
+priv fn fa_value(key: codec.Key, slot: u64, lamports: u64) -> LiveAccountChange {
+    LiveAccountChange.at(key, slot, .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, lamports, [])))
+}
+
+test "finalized accounts: a checked value is told when the root gets to it, each once and in its order" {
+    let key = make_key(0xa1u8)
+    let hub = SubscriptionHub.new()
+    let cid = hub.register_client()?
+    let form = AccountForm.from_encoding(AccountEncoding.Base64)
+    let confirmed = hub.subscribe_account(cid, key, form, Commitment.Confirmed) ?? 0u64
+    let finalized = hub.subscribe_account(cid, key, form, Commitment.Finalized) ?? 0u64
+    assert confirmed > 0u64 && finalized > 0u64
+    hub.publish_root(100u64)
+
+    hub.publish_accounts([fa_value(key, 101u64, 5u64)])
+    hub.publish_accounts([fa_value(key, 102u64, 6u64)])
+    assert extract_heard(hub.drain_client_messages(cid).view_of()) == [(confirmed, 101u64, 5u64), (confirmed, 102u64, 6u64)]
+    hub.publish_root(101u64)
+    assert extract_heard(hub.drain_client_messages(cid).view_of()) == [(finalized, 101u64, 5u64)]
+    hub.publish_root(105u64)
+    assert extract_heard(hub.drain_client_messages(cid).view_of()) == [(finalized, 102u64, 6u64)]
+    hub.publish_root(106u64)
+    assert hub.drain_client_messages(cid).is_empty()
+    assert hub.values_for_root.is_empty() && hub.values_for_root_bytes == 0u64
+
+    // The layer says the same again: that is no news at finalized.
+    hub.publish_layer_changes(103u64, [fa_value(key, 103u64, 6u64)])
+    assert extract_heard(hub.drain_client_messages(cid).view_of()) == [(confirmed, 103u64, 6u64)]
+
+    // What a newer layer has overtaken is not told any more.
+    hub.publish_accounts([fa_value(key, 110u64, 7u64)])
+    hub.publish_layer_changes(112u64, [fa_value(key, 112u64, 8u64)])
+    let _ = hub.drain_client_messages(cid)
+    hub.publish_root(113u64)
+    for heard in extract_heard(hub.drain_client_messages(cid).view_of()) {
+        assert heard.2 != 7u64
+    }
+}
+
+test "finalized accounts: what is not checked never waits for the root, and nothing waits for nobody" {
+    let key = make_key(0xa2u8)
+    let hub = SubscriptionHub.new()
+    let cid = hub.register_client()?
+    let form = AccountForm.from_encoding(AccountEncoding.Base64)
+    let _ = hub.subscribe_account(cid, key, form, Commitment.Confirmed)
+    hub.publish_root(100u64)
+    hub.publish_accounts([fa_value(key, 101u64, 5u64)])
+    assert hub.values_for_root.is_empty()
+
+    let finalized = hub.subscribe_account(cid, key, form, Commitment.Finalized) ?? 0u64
+    hub.publish_sure_accounts([fa_value(key, 102u64, 6u64)])
+    assert hub.values_for_root.is_empty()
+    hub.publish_accounts([fa_value(key, 103u64, 9u64)])
+    assert hub.values_for_root.len() == 1u64
+    let _ = hub.drain_client_messages(cid)
+    hub.publish_root(104u64)
+    assert extract_heard(hub.drain_client_messages(cid).view_of()) == [(finalized, 103u64, 9u64)]
+
+    // Without room the value is left to the next layer.
+    hub.values_for_root_bytes = VALUES_FOR_ROOT_MAX_BYTES
+    hub.publish_accounts([fa_value(key, 106u64, 11u64)])
+    assert hub.values_for_root.is_empty()
+}

@@ -146,7 +146,7 @@ function loadScheduleRoute(): Promise<ScheduleRouteExports> {
   return routeModPromise;
 }
 
-/** Builds a `BSCH` v1 binary frame matching `node/schedule.blood` and `state/src/schedule.rs`. */
+/** Builds a `BSCH` v1 binary frame matching `node/schedule.blood` and `state/pkg/leaders/bsch.blood`. */
 function buildBschFrame(options: {
   magic?: string;
   version?: number;
@@ -683,7 +683,7 @@ test("facts.ts, QuicWritePath.tsx, and Limits.tsx lock Prophet QUIC manifest doc
       `QuicWritePath.tsx must preserve <Part id="${partId}">`,
     );
   }
-  for (const token of ["state/src/schedule.rs", "108,000", "ChaCha20", "SOCKET_DOOR_FORWARD", "UPCOMING_MAX", "SCHEDULE_MAX"]) {
+  for (const token of ["state/pkg/leaders/schedule.blood", "108,000", "ChaCha20", "SOCKET_DOOR_FORWARD", "UPCOMING_MAX", "SCHEDULE_MAX"]) {
     assert.ok(chapterSrc.includes(token), `QuicWritePath.tsx must document ${token}`);
   }
 

@@ -1,0 +1,197 @@
+/// Transaction-written and runtime-written inspection helpers on `ExactState`
+/// Supporting engine-backed account reads.
+namespace tap
+
+/// Per-account exactness and post-`X` write status for engine-backed account queries.
+@derive(Copy, Eq)
+pub struct ExactAccountInfo {
+    pub exact: bool
+    pub known: bool
+    pub touched: bool
+    /// Newest recorded block strictly after `exact_slot` with a transaction that could have written
+    /// the account, provided nothing outside transactions could have written it (never every-slot
+    /// sysvars, validator vote/identity/collector accounts, epoch-start owners across epoch start,
+    /// or `INCINERATOR_ID`).
+    pub written: Option<u64>
+}
+
+/// Returns the newest recorded block slot strictly after `exact_slot` in which a transaction could
+/// have written `key`, or `.None` if no snapshot is loaded, touch tracking overflowed, or no
+/// post-`X` block touched `key`.
+pub fn ExactState.written_slot(e: ExactState, key: codec.Key) -> Option<u64> {
+    if e.exact_slot == 0u64 || e.touch_full {
+        return .None
+    }
+    if e.touch_shards[shard_idx(key)].get_cloned(key) is .Some(slot) && slot > e.exact_slot {
+        return .Some(slot)
+    }
+    .None
+}
+
+/// Returns true if the Solana runtime could have written `key` after `exact_slot` without a
+/// transaction (one of the 5 every-slot sysvars, a registered vote/identity/collector account,
+/// or an epoch-start owner across an epoch start / 4,096 reward slots).
+pub fn ExactState.is_of_runtime(e: ExactState, key: codec.Key, row_owner: Option<codec.Key>) -> bool {
+    if e.exact_slot == 0u64 {
+        return false
+    }
+    let tip = std.num.max(e.tip_slot, e.exact_slot)
+    if tip <= e.exact_slot {
+        return false
+    }
+    if is_every_slot_sysvar(key) || e.runtime.contains(key) {
+        return true
+    }
+    if epoch_began(e.exact_slot, tip) {
+        if row_owner is .Some(owner) && is_epoch_start_owner(owner) {
+            return true
+        }
+        if e.account_owners.get_cloned(key) is .Some(owner) && is_epoch_start_owner(owner) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the newest recorded block slot strictly after `exact_slot` with a transaction write to
+/// `key`, filtered to exclude runtime-written accounts and `INCINERATOR_ID` (which the runtime
+/// burns at the end of each block).
+pub fn ExactState.written_by_tx(e: ExactState, key: codec.Key, row_owner: Option<codec.Key>) -> Option<u64> {
+    let .Some(slot) = e.written_slot(key) else {
+        return .None
+    }
+    if e.is_of_runtime(key, row_owner) || key == codec.INCINERATOR_ID {
+        return .None
+    }
+    .Some(slot)
+}
+
+/// Inspects `key` at the current `ExactState` view to determine exactness, known-ness, touch
+/// status, and transaction-only `written` slot (matching `state/src/db.rs::read_exact`).
+pub fn ExactState.inspect_account_for_now(
+    e: ExactState,
+    key: codec.Key,
+    has_live_row: bool,
+    row_owner: Option<codec.Key>,
+) -> ExactAccountInfo {
+    let since = e.lost.get_cloned(key)
+    let exact = exact_account_known_at_x(e, key)
+    let known = exact || has_live_row
+    let raw_written = e.written_slot(key)
+    let is_rt = e.is_of_runtime(key, row_owner)
+    let touched = since.is_some() || e.touch_full || raw_written.is_some() || is_rt
+    let written: Option<u64> = match raw_written {
+        .Some(slot) => if !is_rt && key != codec.INCINERATOR_ID { .Some(slot) } else { .None },
+        .None => .None,
+    }
+    ExactAccountInfo { exact, known, touched, written }
+}
+
+/// Deep-clones an `ExactState` snapshot so concurrent readers can inspect exactness outside a lock.
+pub fn ExactState.clone_state(e: ExactState) -> ExactState {
+    let steps_out: Vec<Step> = Vec.with_capacity(e.steps.len())
+    for st in e.steps {
+        steps_out.push(st)
+    }
+    let shards_out: Vec<Map<codec.Key, u64>> = Vec.with_capacity(e.touch_shards.len())
+    for sh in e.touch_shards {
+        shards_out.push(clone_key_u64_map(sh))
+    }
+    let cb_out: Map<u64, Vec<ChainBlock>> = Map.with_capacity(e.chain_blocks.len())
+    for sl in e.chain_blocks.keys_view() {
+        if e.chain_blocks.lookup(sl) is .Some(v) {
+            let v_copy: Vec<ChainBlock> = Vec.with_capacity(v.len())
+            for item in v {
+                v_copy.push(ChainBlock {
+                    parent: item.parent,
+                    blockhash: item.blockhash,
+                    complete: item.complete,
+                    keys: item.keys.view_of().to_vec(),
+                })
+            }
+            cb_out.insert(sl, move v_copy)
+        }
+    }
+    let cc_out: Map<u64, Vec<ChainEdge>> = Map.with_capacity(e.chain_children.len())
+    for sl in e.chain_children.keys_view() {
+        if e.chain_children.lookup(sl) is .Some(v) {
+            let v_copy: Vec<ChainEdge> = Vec.with_capacity(v.len())
+            for item in v {
+                v_copy.push(item)
+            }
+            cc_out.insert(sl, move v_copy)
+        }
+    }
+    let cr_out: Map<u64, bool> = Map.with_capacity(e.chain_reached.len())
+    for sl in e.chain_reached.keys_view() {
+        cr_out.insert(sl, true)
+    }
+    let owners_out: Map<codec.Key, codec.Key> = Map.with_capacity(e.account_owners.len())
+    for k in e.account_owners.keys_view() {
+        if e.account_owners.get_cloned(k) is .Some(o) {
+            owners_out.insert(k, o)
+        }
+    }
+    let left_out: Vec<LastLayer> = Vec.with_capacity(e.left_layers.len())
+    for ll in e.left_layers {
+        left_out.push(clone_last_layer(ll))
+    }
+    let app_out: Map<codec.Key, Vec<(u64, codec.Key)>> = Map.with_capacity(e.appended_tables.len())
+    for k in e.appended_tables.keys_view() {
+        if e.appended_tables.lookup(k) is .Some(v) {
+            let v_copy: Vec<(u64, codec.Key)> = Vec.with_capacity(v.len())
+            for item in v {
+                v_copy.push(item)
+            }
+            app_out.insert(k, move v_copy)
+        }
+    }
+    let unf_layers_out: Vec<Step> = Vec.with_capacity(e.unfinished_layers.len())
+    for st in e.unfinished_layers {
+        unf_layers_out.push(st)
+    }
+    let ex_example: Option<str> = match e.heal_untold_example {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    ExactState {
+        exact_slot: e.exact_slot,
+        base_slot: e.base_slot,
+        contiguous_slot: e.contiguous_slot,
+        tip_slot: e.tip_slot,
+        copy_generation: e.copy_generation,
+        copy_blocks: e.copy_blocks,
+        full_slot: e.full_slot,
+        first_slot: e.first_slot,
+        steps: move steps_out,
+        lost: clone_key_u64_map(e.lost),
+        touch_shards: move shards_out,
+        touch_shard_max: e.touch_shard_max,
+        touch_full: e.touch_full,
+        chain_blocks: move cb_out,
+        chain_children: move cc_out,
+        chain_reached: move cr_out,
+        runtime: clone_key_bool_map(e.runtime),
+        account_owners: move owners_out,
+        account_slot: clone_key_u64_map(e.account_slot),
+        closed_accounts: clone_key_bool_map(e.closed_accounts),
+        last_layer: clone_last_layer(e.last_layer),
+        left_layers: move left_out,
+        appended_tables: move app_out,
+        open_blocks: [],
+        opened: clone_key_u64_map(e.opened),
+        untold: clone_key_bool_map(e.untold),
+        silenced: clone_key_bool_map(e.silenced),
+        silenced_checked: e.silenced_checked,
+        heal_accounts: e.heal_accounts,
+        heal_changed: e.heal_changed,
+        heal_closed_total: e.heal_closed_total,
+        heal_silent_total: e.heal_silent_total,
+        heal_silent_now: e.heal_silent_now,
+        heal_as_before: e.heal_as_before,
+        heal_untold_total: e.heal_untold_total,
+        heal_untold_example: move ex_example,
+        unfinished_layers: move unf_layers_out,
+        unfinished_keys: clone_key_u64_map(e.unfinished_keys),
+    }
+}

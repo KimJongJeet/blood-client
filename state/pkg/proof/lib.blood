@@ -1,0 +1,212 @@
+/// Tier-1 L1 cryptographic block/tx shred Merkle proofs (V3),
+/// Tier-2 Ed25519 signed fraud-provable account attestation receipts (V2),
+/// epoch validator proof payloads, and `x-blood-proof` RPC attachment helpers.
+namespace proof
+
+/// Explicit Tier-1 proof label for independently verifiable L1 block/blockhash/tx proofs.
+pub const PROOF_TIER_L1: str = "L1_CRYPTOGRAPHIC_PROOF"
+
+/// Explicit Tier-2 proof label for fraud-provable account/balance attestations.
+pub const PROOF_TIER_ATTESTATION: str = "FRAUD_PROVABLE_ATTESTATION"
+
+/// Account attestation receipt schema version (Tier 2).
+pub const PROOF_VERSION_V2: u64 = 2
+
+/// Block and transaction shred Merkle proof schema version (Tier 1).
+pub const PROOF_VERSION_V3: u64 = 3
+
+/// Explicit SIMD-0215 boundary disclosure attached to every Tier-2 account/balance proof.
+pub const L1_BOUNDARY_NOTE: str = "SIMD-0215 AccountsLtHash is an additive homomorphic lattice hash without sublinear account inclusion proofs; verified via Tier-1 L1 block anchor + last-write tx + non-repudiable Blood Ed25519 receipt"
+
+/// Solana shred Merkle branch truncation width (first 20 bytes of SHA-256).
+pub const MERKLE_STEP_BYTES: u64 = 20
+
+/// Solana Chained Merkle data shred wire length.
+pub const SHRED_SIZE: u64 = 1203
+
+/// Ed25519 leader seal prefix length on every wire shred.
+pub const SHRED_SEAL_LEN: u64 = 64
+
+/// Data shred header length (64B seal + 24B common/data header).
+pub const SHRED_DATA_HEADER_LEN: u64 = 88
+
+/// Number of data shreds per FEC set.
+pub const SHRED_SET_SIZE: u64 = 32
+
+/// Merkle tree depth for a 64-leaf FEC set (32 data + 32 coding shreds).
+pub const SHRED_TREE_STEPS: u64 = 6
+
+/// Maximum data shreds allowed in a Solana block.
+pub const MAX_DATA_SHREDS: u64 = 32_768
+
+/// Data shred flag marking the last shred of an entry batch (`DATA_COMPLETE_SHRED`).
+pub const SHRED_ENDS_PART: u8 = 0x40
+
+/// Data shred flag marking the last shred of a slot (`LAST_SHRED_IN_SLOT`).
+pub const SHRED_ENDS_BLOCK: u8 = 0x80
+
+/// Rolling proof store slot retention window (matches `state/src/db.rs::MAX_STORED_PROOF_SLOTS`).
+pub const MAX_STORED_PROOF_SLOTS: u64 = 20_000
+
+/// Maximum slots behind an account's exact slot to search for a Tier-1 L1 block anchor.
+pub const MAX_ANCHOR_STEPS_BACK: u64 = 32
+
+/// How many slots after a block its shred proof may still arrive before treating it as absent.
+pub const PROOF_CAN_COME: u64 = 150
+
+/// Maximum slots behind the newest proof slot scanned by `prove_newest_block_v3`.
+pub const MAX_PROOF_STEPS_BACK: u64 = 1_500
+
+/// JavaScript `Number.MAX_SAFE_INTEGER` (`2^53 - 1`): u64 values strictly above this are encoded
+/// as canonical decimal strings in Tier-2 account proofs (`docs/rpc.md` Section 5).
+pub const JS_MAX_SAFE_INT: u64 = 9_007_199_254_740_991
+
+/// Request header name enabling proof attachment on JSON-RPC calls.
+pub const PROOF_HEADER_REQUEST: str = "x-blood-proof"
+
+/// Response header name reporting the attached proof tier.
+pub const PROOF_HEADER_TIER: str = "x-blood-proof-tier"
+
+/// Default mainnet slots per epoch for epoch annotation on proofs.
+pub const DEFAULT_SLOTS_PER_EPOCH: u64 = 432_000
+
+@derive(Eq)
+pub enum ProofError {
+    NotYet { what: str }
+    NotFound { msg: str }
+    IncompleteShreds { slot: u64 }
+    AccountUnknown { pubkey: codec.Key }
+    VerificationFailed { msg: str }
+}
+
+/// Maps a `ProofError` to its HTTP status code (`docs/rpc.md` Section 10: 404 for missing/incomplete
+/// block/tx proofs, 503 for unknown account state).
+pub fn proof_error_http_status(err: ProofError) -> u16 {
+    match err {
+        .NotFound { .. } => 404,
+        .IncompleteShreds { .. } => 404,
+        .AccountUnknown { .. } => 503,
+        .VerificationFailed { .. } => 422,
+        .NotYet { .. } => 501,
+    }
+}
+
+/// Maps a `ProofError` to its Solana JSON-RPC error code (`docs/rpc.md` Sections 10 & 11:
+/// `-32004` block/proof unavailable, `-32016` account state not known exactly).
+pub fn proof_error_rpc_code(err: ProofError) -> i64 {
+    match err {
+        .NotFound { .. } => -32004,
+        .IncompleteShreds { .. } => -32004,
+        .AccountUnknown { .. } => -32016,
+        .VerificationFailed { .. } => -32602,
+        .NotYet { .. } => -32601,
+    }
+}
+
+/// Non-repudiable Ed25519 signer for Tier-2 (`FRAUD_PROVABLE_ATTESTATION`) account receipts.
+@derive(Copy, Eq)
+pub struct ProofSigner {
+    pub keypair: hash.Ed25519Keypair
+}
+
+/// Constructs a `ProofSigner` from an explicit 32-byte RFC 8032 Ed25519 seed.
+pub fn ProofSigner.from_seed(seed: [u8; 32]) -> ProofSigner {
+    ProofSigner { keypair: hash.ed25519_from_seed(seed) }
+}
+
+/// Constructs a `ProofSigner` from a 64-char hex string or 32-byte Base58 seed string.
+pub fn ProofSigner.from_seed_str(seed_text: str) -> Option<ProofSigner> {
+    let .Some(seed) = decode_seed_str(seed_text) else { return .None }
+    .Some(ProofSigner.from_seed(seed))
+}
+
+/// Returns the 32-byte Ed25519 attestation public key.
+pub fn ProofSigner.pubkey(s: ProofSigner) -> [u8; 32] {
+    s.keypair.pubkey
+}
+
+/// Returns the Base58-encoded Ed25519 attestation public key.
+pub fn ProofSigner.pubkey_base58(s: ProofSigner) -> str {
+    codec.key_to_base58(codec.Key { bytes: s.keypair.pubkey })
+}
+
+/// Signs a canonical `BLOOD_PROOF_RECEIPT_V2` payload by hashing with SHA-256 and signing the digest.
+/// Returns `(payload_hash = SHA256(full_v2_payload), ed25519_sign(seed, payload_hash))`.
+pub fn ProofSigner.sign_receipt_v2(s: ProofSigner, full_v2_payload: [u8]) -> ([u8; 32], [u8; 64]) {
+    let payload_hash = hash.sha256(full_v2_payload)
+    let sig = hash.ed25519_sign(s.keypair, payload_hash)
+    (payload_hash, sig)
+}
+
+/// Compact signed Tier-2 V2 account receipt bound to `(pubkey, slot, commitment)`.
+@derive(Copy, Eq)
+pub struct AccountReceipt {
+    pub version: u64
+    pub slot: u64
+    pub pubkey: codec.Key
+    pub commitment: [u8; 32]
+    pub signature: [u8; 64]
+    pub signer_pubkey: [u8; 32]
+}
+
+/// Computes the deterministic `BLOOD_ACCOUNT_STATE_V2` SHA-256 commitment for `(pubkey, slot, account)`
+/// using `account_slot = slot`, `sure = true`, `stale = false` (matching exact Tier-2 reads).
+pub fn compute_account_commitment_v2(
+    pubkey: codec.Key,
+    slot: u64,
+    account: Option<codec.StoredAccount>,
+) -> [u8; 32] {
+    let (commitment, _) = compute_account_commitment_v2_full(pubkey, slot, account, slot, true, false)
+    commitment
+}
+
+/// Signs an exact `BLOOD_PROOF_RECEIPT_V2` Tier-2 `AccountReceipt` over `(pubkey, slot, account)`.
+pub fn sign_account_receipt(
+    signer: ProofSigner,
+    pubkey: codec.Key,
+    slot: u64,
+    account: Option<codec.StoredAccount>,
+) -> AccountReceipt fails { ProofError } {
+    sign_account_receipt_impl(signer, pubkey, slot, account)?
+}
+
+/// Cryptographically verifies an `AccountReceipt` by rebuilding `BLOOD_ACCOUNT_STATE_V2` and
+/// `BLOOD_PROOF_RECEIPT_V2` from scratch and checking the Ed25519 signature over the rebuilt digest.
+pub fn verify_account_receipt(receipt: AccountReceipt, account: Option<codec.StoredAccount>) -> bool {
+    verify_account_receipt_impl(receipt, account)
+}
+
+/// Attempts to build a Tier-1 V3 block proof from `history.HistoryStore` alone.
+/// Because `HistoryStore` does not carry leader-signed FEC roots or shred leaves (those live in
+/// `ShredProofStore`), this strictly refuses with `ProofError.IncompleteShreds` or `ProofError.NotFound`
+/// rather than emitting a proof with a hole (`docs/rpc.md` Section 10).
+/// Call `prove_block_v3`, `prove_block_checked_history`, or `prove_block_from_artifacts` with a
+/// `ShredProofStore` or verified shred artifacts to emit a complete Tier-1 V3 proof.
+pub fn prove_block_json(slot: u64, hist: history.HistoryStore) -> codec.JsonValue fails { ProofError } {
+    if hist.tip_slot > 0 {
+        if slot < hist.first_slot {
+            fail ProofError.NotFound {
+                msg: format_no_proof_slot_msg(slot, false),
+            }
+        }
+        if slot.saturating_add(PROOF_CAN_COME) <= hist.tip_slot {
+            fail ProofError.NotFound {
+                msg: format_no_proof_slot_msg(slot, false),
+            }
+        }
+    }
+    fail ProofError.IncompleteShreds { slot }
+}
+
+/// Attempts to build a Tier-1 V3 transaction proof from `history.HistoryStore` alone.
+/// Refuses cleanly with `ProofError.NotFound` when no shred proof store is attached; use
+/// `prove_tx_with_store` (which queries `history.HistoryStore.get_tx_by_sig` and `ShredProofStore`),
+/// `prove_tx_v3`, or `prove_tx_from_artifacts` to generate a complete Tier-1 V3 transaction proof.
+pub fn prove_tx_json(sig: codec.Signature, _hist: history.HistoryStore) -> codec.JsonValue fails { ProofError } {
+    let sig_b58 = codec.sig_to_base58(sig)
+    let out = std.bytes.Bytes.new()
+    out.push_str("No shred proof store attached for transaction ")
+    out.push_str(sig_b58)
+    let msg = std.bytes.Bytes.into_str(move out) ?? "No shred proof store attached for transaction"
+    fail ProofError.NotFound { msg }
+}

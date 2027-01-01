@@ -1,0 +1,295 @@
+// Ported from commits 7043844, 65d3f8a, and ca2eb5e (`state/src/rpc/{transactions,blocks,signatures}.rs`).
+/// Engine first-word resolution for `getTransaction`, `getBlock`, `getSignatureStatuses`,
+/// and `is_lasting_response_with_judged`.
+namespace rpc_chain
+
+/// Returns true if a transaction's execution result is certain enough to serve under
+/// `commitment: "finalized"`: either 2 peers confirmed its outcome
+/// OR the block is older than `ENGINE_TOLD_WITHIN_SLOTS` (`2_000`) behind `indexed_slot`.
+pub fn is_tx_result_certain(
+    res_state: history.TxResultState,
+    tx_slot: u64,
+    indexed_slot: u64,
+) -> bool {
+    !(res_state is .Unknown) || tx_slot.saturating_add(tap.ENGINE_TOLD_WITHIN_SLOTS) <= indexed_slot
+}
+
+/// Builds the sidecar `blood.engine` note:
+/// - `transactions == 0` -> `.None`
+/// - `window = .Some((after, up_to))` -> `{"engine": {"transactions": n, "balancesCheckedBetweenSlots": [after, up_to]}}`
+/// - `window = .None` (unverified engine first word) -> `{"engine": {"transactions": n, "balancesCheckedBetweenSlots": null}}`
+pub fn build_engine_note(
+    transactions: u64,
+    window: Option<(u64, u64)>,
+) -> Option<codec.JsonValue> {
+    if transactions == 0u64 {
+        return .None
+    }
+    let checked_val: codec.JsonValue = match window {
+        .Some((after, up_to)) => .Array([.Uint(after), .Uint(up_to)]),
+        .None => .Null,
+    }
+    .Some(.Object([
+        ("engine", .Object([
+            ("transactions", .Uint(transactions)),
+            ("balancesCheckedBetweenSlots", move checked_val),
+        ])),
+    ]))
+}
+
+/// Checks whether a block or transaction response is permanently immutable,
+/// accounting for `judged`: engine-only balances (`slot > judged`) are NOT cached forever.
+pub fn is_lasting_response_with_judged(
+    answer: codec.JsonValue,
+    slot: u64,
+    finalized: u64,
+    judged: u64,
+) -> bool {
+    if slot > finalized || (answer is .Null) {
+        return false
+    }
+    if answer.get_field_view("previousBlockhash") is .Some(.Str(pbh)) {
+        if pbh == "11111111111111111111111111111111" {
+            return false
+        }
+    }
+    if answer.get_field_view("blockHeight") is .Some(.Null) {
+        return false
+    }
+    if answer.get_field_view("blockTime") is .Some(.Null) {
+        return false
+    }
+    if answer.get_field_view("meta") is .Some(m) {
+        if !meta_is_lasting_with_judged(m, slot, finalized, judged) {
+            return false
+        }
+    }
+    if answer.get_field_view("transactions") is .Some(.Array(txs)) {
+        for i in 0u64..txs.len() {
+            if txs[i].get_field_view("meta") is .Some(tm) {
+                if !meta_is_lasting_with_judged(tm, slot, finalized, judged) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn meta_is_lasting_with_judged(
+    meta: codec.JsonValue,
+    slot: u64,
+    finalized: u64,
+    judged: u64,
+) -> bool {
+    if meta is .Null {
+        return false
+    }
+    let is_told = slot <= judged && meta_has_balances(meta)
+    is_told || slot.saturating_add(tap.ENGINE_TOLD_WITHIN_SLOTS) <= finalized
+}
+
+/// Formats a `processed` signature status from the engine's first word if available.
+/// Returns `.None` if `ctx.first_words` has no word for `(tx_slot, blockhash, tx_rank)`.
+pub fn lookup_first_word_status(
+    ctx: ChainContext,
+    tx_slot: u64,
+    blockhash: codec.Key,
+    tx_rank: u32,
+) -> Option<codec.JsonValue> {
+    let .Some(fw) = ctx.first_words else {
+        return .None
+    }
+    let .Some(err_opt) = fw.first_word(tx_slot, blockhash, tx_rank) else {
+        return .None
+    }
+    let err_val = err_option_to_json(err_opt)
+    let status_val: codec.JsonValue = if err_val is .Null {
+        .Object([("Ok", .Null)])
+    } else {
+        .Object([("Err", json_clone(err_val))])
+    }
+    .Some(.Object([
+        ("slot", .Uint(tx_slot)),
+        ("confirmations", .Uint(0u64)),
+        ("confirmationStatus", .Str("processed")),
+        ("status", move status_val),
+        ("err", move err_val),
+    ]))
+}
+
+priv fn bres_err_to_result_state(err: Option<str>) -> history.TxResultState {
+    match err {
+        .None => history.TxResultState.Ok,
+        .Some(s) => history.TxResultState.Err { err_json: s.clone() },
+    }
+}
+
+/// Resolves `(effective_result_state, effect_opt, checked_window)` for one transaction:
+/// - Checked store effects ALWAYS take priority over engine first words (and require 2-peer result).
+/// - With `commitment == .Finalized`, engine first words are NEVER returned.
+/// - Otherwise (non-finalized, no checked effects, `!is_engine_wrong`, `tx_slot > judged_slot`),
+///   engine first words supply `effect` (and result when 2 peers have not yet confirmed), with
+///   `checked_window = .None` so `blood.engine.balancesCheckedBetweenSlots` is `null`.
+pub fn resolve_tx_with_first_word(
+    ctx: ChainContext,
+    mut hist: history.HistoryStore,
+    commitment: CommitmentLevel,
+    tx_slot: u64,
+    parent_slot: u64,
+    blockhash: codec.Key,
+    tx_rank: u32,
+    move res_state: history.TxResultState,
+) -> (history.TxResultState, Option<history.TxEffect>, Option<(u64, u64)>) needs { std.sys.Fs } {
+    let checked_eff: Option<history.TxEffect> = try { hist.get_effects(tx_slot, tx_rank)? } catch {
+        _ => .None,
+    }
+    let window_checked: Option<(u64, u64)> = .Some((parent_slot, tx_slot))
+
+    if (checked_eff is .Some(_)) || commitment == .Finalized {
+        let eff_out: Option<history.TxEffect> = if !(res_state is .Unknown) {
+            move checked_eff
+        } else {
+            .None
+        }
+        return (move res_state, move eff_out, window_checked)
+    }
+
+    if ctx.first_words is .Some(fw) {
+        let fw_eff_opt: Option<tap.BresEffect> = match try fw.first_effect_for_rank(tx_slot, blockhash, tx_rank) {
+            .Ok(opt) => move opt,
+            .Err(_) => .None,
+        }
+        if fw_eff_opt is .Some(be) {
+            let eff_res = if res_state is .Unknown {
+                bres_err_to_result_state(be.err)
+            } else {
+                move res_state
+            }
+            let tx_eff = be.to_history_tx_effect(true)
+            return (move eff_res, .Some(move tx_eff), .None)
+        }
+    }
+
+    (move res_state, .None, window_checked)
+}
+
+/// Resolves per-transaction `(results, effects, checked_window)` for an entire block.
+pub fn resolve_block_txs_with_first_word(
+    ctx: ChainContext,
+    mut hist: history.HistoryStore,
+    commitment: CommitmentLevel,
+    slot: u64,
+    parent_slot: u64,
+    blockhash: codec.Key,
+    txs: [history.StoredTxRecord],
+) -> (Vec<history.TxResultState>, Vec<Option<history.TxEffect>>, Option<(u64, u64)>) needs { std.sys.Fs } {
+    let n = txs.len()
+    let tx_results: Vec<history.TxResultState> = Vec.with_capacity(n)
+    let ranks: Vec<u32> = Vec.with_capacity(n)
+    let any_checked = false
+
+    for i in 0u64..n {
+        tx_results.push(hist.get_tx_result(slot, blockhash, txs[i].rank))
+        ranks.push(txs[i].rank)
+    }
+    let checked_effects: Vec<Option<history.TxEffect>> = hist.get_effects_of(slot, ranks.view_of())
+    for i in 0u64..n {
+        if checked_effects[i] is .Some(_) {
+            any_checked = true
+        }
+    }
+
+    let window_checked: Option<(u64, u64)> = .Some((parent_slot, slot))
+    if any_checked || commitment == .Finalized {
+        // Mask out checked effects for any tx without 2-peer result.
+        let final_effects: Vec<Option<history.TxEffect>> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            if tx_results[i] is .Unknown {
+                final_effects.push(.None)
+            } else {
+                final_effects.push(clone_opt_tx_effect(checked_effects[i]))
+            }
+        }
+        return (move tx_results, move final_effects, window_checked)
+    }
+
+    if ctx.first_words is .Some(fw) {
+        let be_opt: Option<tap.BlockEffects> = match try fw.first_effects(slot, blockhash) {
+            .Ok(opt) => move opt,
+            .Err(_) => .None,
+        }
+        if be_opt is .Some(be) {
+            let by_place: Map<u32, u64> = Map.with_capacity(be.effects.len())
+            for ei in 0u64..be.effects.len() {
+                by_place.insert(be.effects[ei].place, ei)
+            }
+            let out_results: Vec<history.TxResultState> = Vec.with_capacity(n)
+            let out_effects: Vec<Option<history.TxEffect>> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let rk = txs[i].rank
+                let peer_rs = clone_tx_result_state(tx_results[i])
+                if by_place.get_cloned(rk) is .Some(ei) {
+                    let bres = be.effects[ei]
+                    let eff_rs = if peer_rs is .Unknown {
+                        bres_err_to_result_state(bres.err)
+                    } else {
+                        move peer_rs
+                    }
+                    out_results.push(move eff_rs)
+                    out_effects.push(.Some(bres.to_history_tx_effect(true)))
+                } else {
+                    out_results.push(move peer_rs)
+                    out_effects.push(.None)
+                }
+            }
+            return (move out_results, move out_effects, .None)
+        }
+    }
+
+    let empty_effects: Vec<Option<history.TxEffect>> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        empty_effects.push(.None)
+    }
+    (move tx_results, move empty_effects, window_checked)
+}
+
+priv fn clone_tx_result_state(r: history.TxResultState) -> history.TxResultState {
+    match r {
+        .Unknown => .Unknown,
+        .Ok => .Ok,
+        .Err { err_json } => .Err { err_json: err_json.clone() },
+    }
+}
+
+priv fn clone_opt_tx_effect(opt: Option<history.TxEffect>) -> Option<history.TxEffect> {
+    match opt {
+        .None => .None,
+        .Some(e) => {
+            let err_c: Option<str> = match e.err_json { .Some(s) => .Some(s.clone()), .None => .None }
+            let logs_c: Option<Vec<str>> = match e.log_messages {
+                .Some(ls) => {
+                    let out: Vec<str> = Vec.with_capacity(ls.len())
+                    for l in ls { out.push(l.clone()) }
+                    .Some(move out)
+                },
+                .None => .None,
+            }
+            let inner_c: Option<str> = match e.inner_instructions_json { .Some(s) => .Some(s.clone()), .None => .None }
+            let ret_c: Option<str> = match e.return_data_json { .Some(s) => .Some(s.clone()), .None => .None }
+            .Some(history.TxEffect {
+                fee: e.fee,
+                err_json: move err_c,
+                pre_balances: e.pre_balances.view_of().to_vec(),
+                post_balances: e.post_balances.view_of().to_vec(),
+                pre_token_balances_json: e.pre_token_balances_json.clone(),
+                post_token_balances_json: e.post_token_balances_json.clone(),
+                log_messages: move logs_c,
+                inner_instructions_json: move inner_c,
+                compute_units: e.compute_units,
+                return_data_json: move ret_c,
+                verified: e.verified,
+            })
+        },
+    }
+}

@@ -40,7 +40,7 @@ const NEW_CHAPTER_SPECS: Record<
   "svm-state": {
     file: "src/components/docs/chapters/SvmAndState.tsx",
     component: "SvmAndState",
-    parts: ["tiers", "sbpf", "rocksdb", "ingestion", "hydration"],
+    parts: ["tiers", "sbpf", "database", "ingestion", "hydration"],
   },
   "rpc-api": {
     file: "src/components/docs/chapters/BloodRpcApi.tsx",
@@ -168,7 +168,7 @@ test("groups(), beside(), hrefOf(), and search() work seamlessly across all 19 c
   const expectedSearchHits: ReadonlyArray<readonly [query: string, expectedHrefPrefix: string]> = [
     ["quic", "/docs/quic"],
     ["tls", "/docs/quic"],
-    ["rocksdb", "/docs/svm-state"],
+    ["database", "/docs/svm-state"],
     ["nvme", "/docs/svm-state"],
     ["appendvec", "/docs/svm-state"],
     ["geyser", "/docs/rpc-api"],

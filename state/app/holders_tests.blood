@@ -1,0 +1,532 @@
+namespace state_app
+
+// Who holds a coin, on small stores: the cases of the Rust server, and what is special to this one.
+
+const HELD_MINT_BYTE: u8 = 0x81u8
+const HELD_PUMP: str = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+const HELD_DBC_SIGNER: str = "FhVo3mqL8PW5pH5U2CN4XE33DokiyZnUwuGpH2hmHLuM"
+const HELD_INCINERATOR: str = "1nc1nerator11111111111111111111111111111111"
+const HELD_CURVE_BEGINS: u64 = 0x17b7f83760d8ac60u64
+
+/// Three contracts of locks as they are on mainnet, without the zeros at their end.
+/// 12HmowcNbEwnc37UfZMYB5dahjZ4aeBR3DQ7cLscAFgG: every two weeks a part, and the sender can cancel it.
+const HELD_STREAM: str = "BAAAAAAAAAAEB2ltagAAAAAAAAAAAAAAAAAAAAAAAAAAB0tNbAAAAAAAAAAAAAAAADsACGoV0BmbTneXRp/FzflLNeK64WWsIxnX5i5LU1qrR1IS63XqL2Mx9dGQSoR/r6NA2bXmx/HUZ3XfFGVWkKBb8KbAs5wyfIPiV6r8sqnzptIFWjJGAadQ3wEViCgWkU6nMaJht1y7EkUL1jqOSHgQ+Q/CB3aZ6aGYWyk7Gm2kEKqhqwFV0wUswbRfgdcd5k3i/pNneq3ViZSeOpfhrKOFJhKgFevRyJq1gebmTfp1GJmc+PyAuwssTZWWBGn+jUHl5R1mQ0ba9Ai8PKVNKf8XMsMfSRvbApBNvbh6jHDCLXzX82MHtLfIGgeAL4dGCeE7SuWdeljjwAZ0DYpY1wQA4IHSzawAAAAAAAAAAAAAXI9CPjsACGoV0BmbTneXRp/FzflLNeK64WWsIxnX5i5LU1qrR1IS63XqL2Mx9dGQSoR/r6NA2bXmx/HUZ3XfFGVWkKAAAAAAAAAAAAAAAAAAAAAAAAAAAAdpbWoAAAAAAACKXXhFYwEAdRIAAAAAAHdiwHkOqg0AB2ltagAAAAAAAAAAAAAAAAEAAAAAAUoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAdRIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaIkJAYCy5g4A"
+const HELD_STREAM_LEN: u64 = 1_104u64
+/// 13ETWrVsQWQMKnZJA3EgMdHdwXZKGJW3LpBGhJ3bryoT: some at the start, then 24 parts. Nobody can cancel it.
+const HELD_JUPITER: str = "9He3BEl0h8PHpPrqUncUeB6FP4WLbZCQ9Tx9bDz0nnWozgkfJgs/8dkRuVkyBiM307IYnJVM2t5UjdwjI5PPI+2xn1s6J1PbDX+ePX2H6+uP7wwqkwDQ6kGhTlmE99CL6bRb/ph9ATSNeXLGjYFQ9emNcr98DqdJJIbqxuzBYrJH8C/viqWg+f8AAAAAAAAAALWjagAAAAAAjScAAAAAAFUVfgVRHgAAcSx1wIYCAAAYAAAAAAAAAAAAAAAAAAAAABnJaAAA"
+const HELD_JUPITER_LEN: u64 = 296u64
+/// ADofYDfy11veDTM5YDpxsdZ2YPQHam76gwwNz8Lm5ep: three parts, a year between them.
+const HELD_VESTING: str = "ZJVCil/IgPEkKNL50ayF77Lkw+wvBVy7wGVUP8Q8/VUW7QZHr+Y3+sv3Iq5N+CyoxSFr8wfz1z8bX3ngtm63DB+CsZtcAtyFAGC3mGyIAAD3M4toAAAAADNxMW4AAAAAAwAAALO4bWoAAAAAITPsTmwAAAAAITNxMW4AAAAAIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/"
+const HELD_VESTING_LEN: u64 = 324u64
+
+priv fn held_mint() -> codec.Key { codec.Key { bytes: [HELD_MINT_BYTE; 32] } }
+
+priv fn held_known(address: str) -> codec.Key {
+    match try codec.key_from_base58(address) {
+        .Ok(key) => key,
+        .Err(_) => { assert false; codec.SYSTEM_PROGRAM_ID },
+    }
+}
+
+/// The n-th of the addresses that somebody can have a key for, or of the others.
+priv fn held_address(has_key: bool, n: u64) -> codec.Key {
+    let left = n
+    let i: u64 = 1u64
+    loop {
+        let raw = std.bytes.Bytes.with_capacity(8u64)
+        raw.push_u64_le(i)
+        let key = codec.Key { bytes: std.crypto.sha256(raw.view_of()) }
+        if hash.is_on_curve(key.bytes) == has_key {
+            if left == 0u64 { return key }
+            left -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn held_wallet(n: u64) -> codec.Key { held_address(true, n) }
+
+priv fn held_nth(n: u8) -> codec.Key { codec.Key { bytes: [n; 32] } }
+
+priv fn held_row(owner: codec.Key, lamports: u64, move data: Vec<u8>) -> codec.StoredAccount {
+    codec.StoredAccount { lamports, owner, executable: false, rent_epoch: 0u64, data: move data }
+}
+
+priv fn held_put_number(mut data: Vec<u8>, at: u64, number: u64) {
+    for i in 0u64..8u64 {
+        data[at + i] = ((number >> (8u64 * i)) & 0xffu64).to_u8()
+    }
+}
+
+priv fn held_put_key(mut data: Vec<u8>, at: u64, key: codec.Key) {
+    for i in 0u64..32u64 {
+        data[at + i] = key.bytes[i]
+    }
+}
+
+/// A token account of the coin.
+priv fn held_token(owner: codec.Key, amount: u64) -> codec.StoredAccount {
+    let data = Vec.filled(165u64, 0u8)
+    held_put_key(mut data, 0u64, held_mint())
+    held_put_key(mut data, 32u64, owner)
+    held_put_number(mut data, 64u64, amount)
+    data[108] = 1u8
+    held_row(codec.SPL_TOKEN_PROGRAM_ID, 1u64, move data)
+}
+
+/// Token accounts with these owners and amounts. The first has the address with ones.
+priv fn held_tokens(held: [(codec.Key, u64)]) -> Vec<(codec.Key, codec.StoredAccount)> {
+    let out: Vec<(codec.Key, codec.StoredAccount)> = []
+    for i in 0u64..held.len() {
+        out.push((held_nth((i + 1u64).to_u8()), held_token(held[i].0, held[i].1)))
+    }
+    out
+}
+
+/// The accounts of a pool of pump.fun, and of a program that names its vaults.
+priv fn held_curve() -> codec.StoredAccount {
+    let data = Vec.filled(49u64, 0u8)
+    for i in 0u64..8u64 {
+        data[i] = ((HELD_CURVE_BEGINS >> (56u64 - 8u64 * i)) & 0xffu64).to_u8()
+    }
+    held_row(held_known(HELD_PUMP), 1u64, move data)
+}
+
+priv fn held_naming(program: str, mint_at: u64, vault_at: u64, vault: codec.Key) -> codec.StoredAccount {
+    let data = Vec.filled(300u64, 0u8)
+    held_put_key(mut data, mint_at, held_mint())
+    held_put_key(mut data, vault_at, vault)
+    held_row(held_known(program), 1u64, move data)
+}
+
+/// One of the contracts with other numbers and flags at some places.
+priv fn held_contract(program: str, numbers: [(u64, u64)], flags: [(u64, u8)]) -> codec.StoredAccount {
+    let (code, len) = if program == STREAMFLOW { (HELD_STREAM, HELD_STREAM_LEN) } else if program == JUPITER_LOCK { (HELD_JUPITER, HELD_JUPITER_LEN) } else { (HELD_VESTING, HELD_VESTING_LEN) }
+    let data: Vec<u8> = match try codec.base64_decode(code) { .Ok(raw) => move raw, .Err(_) => { assert false; [] } }
+    while data.len() < len { data.push(0u8) }
+    for one in numbers { held_put_number(mut data, one.0, one.1) }
+    for one in flags { data[one.0] = one.1 }
+    held_row(held_known(program), 1u64, move data)
+}
+
+/// A store with a full snapshot of these accounts.
+priv fn held_views(
+    dir: str,
+    slot: u64,
+    rows: [(codec.Key, codec.StoredAccount)],
+) -> std.sync.Shared<StoreViews> needs { std.sys.Fs } fails { accounts.AccountsError, index.IndexError, std.sys.IoError } {
+    let acct_dir = std.path.join(dir, "accounts")
+    let idx_dir = std.path.join(dir, "index")
+    std.sys.Fs.make_dir_all(acct_dir)?
+    std.sys.Fs.make_dir_all(idx_dir)?
+    let store = accounts.AccountStore.open(acct_dir)?
+    let idx = index.IndexStore.open(idx_dir)?
+    let by_shard: Map<u64, Vec<(codec.Key, codec.StoredAccount)>> = Map.new()
+    let lth = hash.LtHash.identity()
+    for i in 0u64..rows.len() {
+        let one = rows[i].1
+        lth.add_account(rows[i].0.bytes, one.owner.bytes, one.lamports, one.executable, one.data.view_of())
+        let shard = accounts.key_shard(rows[i].0)
+        let bucket: Vec<(codec.Key, codec.StoredAccount)> = match by_shard.remove(shard) { .Some(had) => move had, .None => [] }
+        bucket.push((rows[i].0, accounts.clone_stored_account(one)))
+        by_shard.insert(shard, move bucket)
+    }
+    for shard in by_shard.keys() {
+        if by_shard.remove(shard) is .Some(bucket) {
+            store.write_base_shard(shard, bucket)?
+        }
+    }
+    store.commit_full_base(slot, lth)?
+    idx.rebuild_from_rows(slot, rows)
+    std.sync.Shared.new(StoreViews { acct_view: store.view(), idx_view: idx.snapshot_view(), lthash_hex: "" })
+}
+
+/// A mint without anything special.
+priv fn held_plain(supply: u64) -> MintFacts { MintFacts { decimals: 6u8, supply, fees: .None } }
+
+priv fn held_count_with(rows: [(codec.Key, codec.StoredAccount)], facts: MintFacts) -> HolderCount needs { std.sys.Fs, std.sys.Env, std.sys.Threads } fails { accounts.AccountsError, index.IndexError, std.sys.IoError } {
+    let tmp = std.test.TempDir.with_prefix("bs_held")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let views = held_views(tmp.path(), 100u64, rows)?
+    let counted = count_holders(views, held_mint(), facts, true)
+    std.sync.Shared.release(move views)
+    match move counted {
+        .Ok(count) => move count,
+        .Err(_) => { assert false; empty_count_for_tests() },
+    }
+}
+
+priv fn held_find(c: HolderCount, owner: codec.Key) -> Holder {
+    for one in c.owners {
+        if one.owner == owner { return one }
+    }
+    assert false
+    c.owners[0]
+}
+
+test "holders: an address is on the curve or a program signs for it" {
+    for wallet in ["11111111111111111111111111111111", "83astBRguLMdt2h5U1Tpdq5tjFoJ6noeGwaY3mDLVcri", "PLaT9j1G4fh8iKeeevYCtmSy6yt1ZTdRCmDgjd9QAeE", "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump", "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"] {
+        assert hash.is_on_curve(held_known(wallet).bytes)
+    }
+    for signer in ["FhVo3mqL8PW5pH5U2CN4XE33DokiyZnUwuGpH2hmHLuM", "HLnpSz9h2S4hiLQ43rnSD9XkcUThA7B8hQMKmDaiTLcC", "WLHv2UAZm6z4KyaaELi5pjdbJh6RESMva1Rnn8pJVVh", "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1", "GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL", "8Powm9KNp8mpiY1mRWXLyu4pNPGL45VcuPLr6kT3gKxA"] {
+        assert !hash.is_on_curve(held_known(signer).bytes)
+    }
+    // The sign bit says nothing about it.
+    let signed = held_known("83astBRguLMdt2h5U1Tpdq5tjFoJ6noeGwaY3mDLVcri").bytes
+    signed[31] = signed[31] ^ 0x80u8
+    assert hash.is_on_curve(signed)
+}
+
+test "holders: the accounts of an owner count together and the largest owner comes first" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (a, b, c, d) = (held_wallet(0u64), held_wallet(1u64), held_wallet(2u64), held_wallet(3u64))
+        let count = held_count_with(held_tokens([(a, 5u64), (b, 10u64), (a, 7u64), (c, 10u64), (a, 0u64), (d, 0u64), (d, 3u64)]), held_plain(35u64))?
+        let is_b_first = std.bytes.cmp(b.bytes, c.bytes) is std.Ordering.Less
+        assert count.owners.len() == 4u64
+        assert count.owners[0].owner == a && count.owners[0].amount == 12u64 && count.owners[0].accounts == 2u32
+        assert count.owners[1].owner == (if is_b_first { b } else { c }) && count.owners[2].owner == (if is_b_first { c } else { b })
+        assert count.owners[3].owner == d && count.owners[3].amount == 3u64 && count.owners[3].accounts == 1u32
+        assert count.slot == 100u64 && count.complete && count.stopped_at is .None
+        assert count.holders() == 4u64 && count.accounts == .Some(7u64) && count.top == [35u64; 4]
+        assert count.pools == 0u64 && count.locked == 0u64 && count.burned == 0u64
+        // What is not there cannot be found, and what is too much shows too.
+        let count = held_count_with(held_tokens([(a, 5u64), (b, 10u64)]), held_plain(16u64))?
+        assert !count.complete && count.missing == 1u64 && count.withheld == 0u64
+        let count = held_count_with(held_tokens([(a, 5u64), (b, 10u64)]), held_plain(14u64))?
+        assert !count.complete && count.missing == 0u64
+    }
+}
+
+test "holders: what lies in a pool, a lock or at a dead address is held by nobody" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (curve, unknown, contract, amm_pool, amm_signer) = (held_address(false, 0u64), held_address(false, 1u64), held_address(false, 2u64), held_address(false, 3u64), held_address(false, 4u64))
+        let (locked, other) = (held_address(false, 5u64), held_address(false, 6u64))
+        let (a, b) = (held_wallet(0u64), held_wallet(1u64))
+        let (signer, dead) = (held_known(HELD_DBC_SIGNER), held_known(HELD_INCINERATOR))
+        let rows = held_tokens([(signer, 500u64), (curve, 300u64), (amm_signer, 100u64), (dead, 50u64), (codec.SYSTEM_PROGRAM_ID, 25u64), (a, 20u64), (unknown, 10u64), (b, 5u64)])
+        // The locked coins of Streamflow are in a token account that owns itself, and so are those of others.
+        rows.push((locked, held_token(locked, 200u64)))
+        rows.push((other, held_token(other, 7u64)))
+        rows.push((contract, held_naming(STREAMFLOW, 177u64, 209u64, locked)))
+        rows.push((amm_pool, held_naming(OUR_AMM, 48u64, 112u64, held_nth(3u8))))
+        rows.push((curve, held_curve()))
+        rows.push((unknown, held_row(held_nth(0x77u8), 1u64, [1u8])))
+        // That somebody has sent something to the address of a wallet or to one without a key changes nothing.
+        rows.push((a, held_row(codec.SYSTEM_PROGRAM_ID, 8u64, [])))
+        rows.push((signer, held_row(codec.SYSTEM_PROGRAM_ID, 9u64, [])))
+        let count = held_count_with(rows, held_plain(1_217u64))?
+        let known = known_owners()
+        let expected: [(codec.Key, u64, HolderKind, str); 10] = [
+            (signer, 500u64, .Pool, "Meteora DBC"), (curve, 300u64, .Pool, "pump.fun"), (locked, 200u64, .Locked, "Streamflow"), (amm_signer, 100u64, .Pool, "Blood AMM"),
+            (dead, 50u64, .Burned, "Incinerator"), (codec.SYSTEM_PROGRAM_ID, 25u64, .Burned, "System Program"), (a, 20u64, .Wallet, ""), (unknown, 10u64, .Program, ""),
+            (other, 7u64, .Program, ""), (b, 5u64, .Wallet, ""),
+        ]
+        assert count.owners.len() == 10u64
+        for i in 0u64..10u64 {
+            let one = count.owners[i]
+            assert one.owner == expected[i].0 && one.amount == expected[i].1 && kind_of(one.what, known) == expected[i].2
+            assert (name_of(one.what, known) ?? "") == expected[i].3
+        }
+        assert count.pools == 900u64 && count.locked == 200u64 && count.burned == 75u64 && count.complete
+        assert count.holders() == 4u64 && count.top == [42u64; 4]
+        for i in 0u64..6u64 { assert count.rank(i) is .None }
+        for i in 6u64..10u64 { assert count.rank(i) == .Some(i - 5u64) }
+        let behind: [(u64, u64); 6] = [(0u64, 0u64), (1u64, 7u64), (2u64, 8u64), (4u64, 10u64), (5u64, 10u64), (0xffffffffffffffffu64, 10u64)]
+        for one in behind { assert count.place_behind_rank(one.0) == one.1 }
+        let places = count.places([b, held_wallet(7u64), curve, b])
+        assert places[0] == .Some(9u64) && places[1] is .None && places[2] == .Some(1u64) && places[3] == .Some(9u64)
+        // Behind an owner that has sold since then the list goes on where it was.
+        assert count.place_behind(200u64, locked) == 3u64 && count.place_behind(6u64, a) == 9u64 && count.place_behind(0u64, a) == 10u64
+    }
+}
+
+priv fn held_says(program: str, numbers: [(u64, u64)], flags: [(u64, u8)]) -> (Option<u64>, Option<u64>, Option<bool>) {
+    match lock_terms(held_nth(7u8), held_contract(program, numbers, flags)) {
+        .Some(terms) => { assert terms.contract == held_nth(7u8); (terms.from, terms.until, terms.cancelable) },
+        .None => { assert false; (Option<u64>.None, Option<u64>.None, Option<bool>.None) },
+    }
+}
+
+test "holders: the contract of a lock says when its coins become free" {
+    let (begin, first, end) = (1_785_555_207u64, Option<u64>.Some(1_786_764_807u64), Option<u64>.Some(1_817_004_807u64))
+    let (yes, no) = (Option<bool>.Some(true), Option<bool>.Some(false))
+    assert held_says(STREAMFLOW, [], []) == (first, end, yes)
+    // Something comes at the cliff already, or everything.
+    assert held_says(STREAMFLOW, [(449u64, 5u64)], []) == (Option<u64>.Some(begin), end, yes)
+    assert held_says(STREAMFLOW, [(441u64, 1_817_004_807u64), (449u64, 5u64)], []) == (end, end, yes)
+    assert held_says(STREAMFLOW, [], [(457u64, 0u8)]) == (first, end, no)
+    // The recipient can cancel it, or the sender can change the rate.
+    assert held_says(STREAMFLOW, [], [(457u64, 0u8), (458u64, 1u8)]) == (first, end, yes)
+    assert held_says(STREAMFLOW, [], [(457u64, 0u8), (540u64, 1u8)]) == (first, end, yes)
+    let early = Option<u64>.Some(1_800_000_000u64)
+    assert held_says(STREAMFLOW, [(25u64, 1_800_000_000u64)], []) == (early, early, yes)
+    // A break, and an end in half a million years: that is what those have who free the coins by the rate.
+    assert held_says(STREAMFLOW, [(672u64, 1_800_000_000u64)], []) == (Option<u64>.None, Option<u64>.None, yes)
+    assert held_says(STREAMFLOW, [(680u64, 60u64)], []) == (Option<u64>.None, Option<u64>.None, yes)
+    assert held_says(STREAMFLOW, [(33u64, 16_501_759_493_023u64)], []) == (Option<u64>.None, Option<u64>.None, yes)
+
+    let (begin, end) = (1_789_113_600u64, Option<u64>.Some(1_851_321_600u64))
+    assert held_says(JUPITER_LOCK, [], []) == (Option<u64>.Some(begin), end, no)
+    assert held_says(JUPITER_LOCK, [(160u64, 0u64)], []) == (Option<u64>.Some(begin + 2_592_000u64), end, no)
+    assert held_says(JUPITER_LOCK, [(168u64, 0u64)], []) == (Option<u64>.Some(begin), Option<u64>.Some(begin), no)
+    assert held_says(JUPITER_LOCK, [(176u64, 0xffffffffffffffffu64)], [(138u64, 3u8)]) == (Option<u64>.None, Option<u64>.None, yes)
+    assert held_says(JUPITER_LOCK, [(200u64, 1_800_000_000u64)], []) == (early, early, no)
+
+    let end = Option<u64>.Some(1_848_734_003u64)
+    assert held_says(TOKEN_VESTING, [], []) == (Option<u64>.Some(1_785_575_603u64), end, Option<bool>.None)
+    assert held_says(TOKEN_VESTING, [], [(96u64, 0u8)]) == (end, end, Option<bool>.None)
+
+    let short = held_contract(STREAMFLOW, [], [])
+    short.data.truncate(600u64)
+    assert lock_terms(held_nth(7u8), short) is .None
+    assert lock_terms(held_nth(7u8), held_row(held_known(OUR_AMM), 1u64, Vec.filled(1_104u64, 1u8))) is .None
+}
+
+test "holders: a count has what the contracts of its locks say" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (stream, vault, lock, other, vesting) = (held_address(false, 0u64), held_address(false, 1u64), held_address(false, 2u64), held_address(false, 3u64), held_address(false, 4u64))
+        let rows = held_tokens([(lock, 30u64), (other, 20u64), (vesting, 10u64), (held_wallet(0u64), 5u64)])
+        rows.push((vault, held_token(vault, 40u64)))
+        let of_stream = held_contract(STREAMFLOW, [], [])
+        held_put_key(mut of_stream.data, 177u64, held_mint())
+        held_put_key(mut of_stream.data, 209u64, vault)
+        rows.push((stream, move of_stream))
+        let of_lock = held_contract(JUPITER_LOCK, [], [])
+        held_put_key(mut of_lock.data, 40u64, held_mint())
+        rows.push((lock, move of_lock))
+        // Somebody has sent the coins to a lock of another coin.
+        rows.push((other, held_contract(JUPITER_LOCK, [], [])))
+        let of_vesting = held_contract(TOKEN_VESTING, [], [])
+        held_put_key(mut of_vesting.data, 40u64, held_mint())
+        rows.push((vesting, move of_vesting))
+        let count = held_count_with(rows, held_plain(105u64))?
+        assert count.locked == 100u64 && count.holders() == 1u64 && count.complete && count.terms.len() == 3u64
+        let expected: [(codec.Key, codec.Key, u64); 3] = [(vault, stream, 1_817_004_807u64), (lock, lock, 1_851_321_600u64), (vesting, vesting, 1_848_734_003u64)]
+        for one in expected {
+            if count.terms.lookup(one.0) is .Some(terms) {
+                assert terms.contract == one.1 && terms.until == .Some(one.2)
+            } else {
+                assert false
+            }
+        }
+        assert count.terms.lookup(other) is .None && count.terms.lookup(stream) is .None
+    }
+}
+
+test "holders: nobody makes a wallet look like a pool" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (curve, empty, other, nothing) = (held_address(false, 0u64), held_address(false, 1u64), held_address(false, 2u64), held_address(false, 3u64))
+        let (person, given_away) = (held_wallet(0u64), held_wallet(1u64))
+        let pump = held_known(HELD_PUMP)
+        let rows = held_tokens([(curve, 10u64), (empty, 10u64), (other, 10u64), (nothing, 10u64), (person, 10u64), (given_away, 10u64)])
+        rows.push((curve, held_curve()))
+        // An address can be given to the program without its doing, but then nothing stands in its account.
+        rows.push((empty, held_row(pump, 1u64, Vec.filled(49u64, 0u8))))
+        // An account of the program that is no curve.
+        rows.push((other, held_row(pump, 1u64, Vec.filled(49u64, 9u8))))
+        rows.push((person, held_row(codec.SYSTEM_PROGRAM_ID, 5u64, [])))
+        // Whoever has the key can still send away what lies here.
+        rows.push((given_away, held_curve()))
+        let count = held_count_with(rows, held_plain(60u64))?
+        assert count.pools == 10u64 && count.holders() == 5u64 && count.top[0] == 50u64
+        let known = known_owners()
+        assert name_of(held_find(count, curve).what, known) == .Some("pump.fun")
+        for one in [empty, other, nothing] { assert held_find(count, one).what == PROGRAM }
+        // The same for those who hold nothing of it, and here the accounts of the wallets are looked at too.
+        assert name_of(what_is(curve, .Some(held_curve()), known), known) == .Some("pump.fun")
+        assert what_is(empty, .Some(held_row(pump, 1u64, Vec.filled(49u64, 0u8))), known) == PROGRAM
+        assert what_is(nothing, .None, known) == PROGRAM
+        assert what_is(person, .Some(held_row(codec.SYSTEM_PROGRAM_ID, 5u64, [])), known) == WALLET
+        assert what_is(given_away, .Some(held_curve()), known) == PROGRAM
+        assert name_of(what_is(held_known(HELD_DBC_SIGNER), .None, known), known) == .Some("Meteora DBC")
+    }
+}
+
+test "holders: the accounts that own vaults begin with the names of their kinds" {
+    let kinds: [(str, str); 10] = [
+        ("pump.fun", "BondingCurve"), ("PumpSwap", "Pool"), ("Raydium CLMM", "PoolState"), ("Meteora DLMM", "LbPair"), ("Meteora DAMM v1", "Vault"),
+        ("Orca Whirlpool", "Whirlpool"), ("Moonshot", "CurveAccount"), ("Jupiter Lock", "VestingEscrow"), ("Token vesting", "Vesting"), ("pump.fun fees", "BuybackVault"),
+    ]
+    let known = known_owners()
+    // Nobody is missing: every address in the table could be read.
+    assert known.len() == 38u64
+    let named: u64 = 0u64
+    for one in known {
+        // How Magna calls them is not known.
+        if one.begins != 0u64 && one.name != "Magna" {
+            assert named < 10u64 && one.name == kinds[named].0
+            let hashed = std.crypto.sha256(std.bytes.of_str("account:${kinds[named].1}"))
+            assert one.begins == std.bytes.load_u64_be(hashed[0u64..8u64], 0u64)
+            named += 1u64
+        }
+    }
+    assert named == 10u64
+}
+
+test "holders: whoever gets the fees of pump.fun is a holder with a name" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let vault = held_address(false, 0u64)
+        let theirs = held_known("62qc2CNXwrYqQScmEdiZFFAnJR262PxWEuNQtxfafNgV")
+        let rows = held_tokens([(vault, 9u64), (theirs, 8u64), (held_wallet(0u64), 7u64)])
+        let data = Vec.filled(8u64, 0u8)
+        for i in 0u64..8u64 { data[i] = ((0x99a64790b3bd89fbu64 >> (56u64 - 8u64 * i)) & 0xffu64).to_u8() }
+        rows.push((vault, held_row(held_known("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"), 1u64, move data)))
+        let count = held_count_with(rows, held_plain(24u64))?
+        let known = known_owners()
+        for i in 0u64..2u64 {
+            assert kind_of(count.owners[i].what, known) == HolderKind.Program && name_of(count.owners[i].what, known) == .Some("pump.fun fees")
+        }
+        assert kind_of(count.owners[2].what, known) == HolderKind.Wallet && name_of(count.owners[2].what, known) is .None
+        assert count.holders() == 3u64 && count.top[0] == 24u64 && count.rank(0u64) == .Some(1u64)
+    }
+}
+
+test "holders: pools and locks stand between the ranks too" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let held: Vec<(codec.Key, u64)> = []
+        for n in 0u64..12u64 { held.push((held_wallet(n), 100u64 - n)) }
+        held.push((held_known(HELD_DBC_SIGNER), 1_000u64))
+        held.push((held_known(HELD_INCINERATOR), 98u64))
+        let count = held_count_with(held_tokens(held), held_plain(1_000u64 + 98u64 + 1_134u64))?
+        assert count.complete && count.holders() == 12u64
+        // 100 to 91, and all.
+        assert count.top == [955u64, 1_134u64, 1_134u64, 1_134u64]
+        assert count.rank(0u64) is .None && count.rank(1u64) == .Some(1u64) && count.rank(2u64) == .Some(2u64)
+        for rank in 1u64..13u64 { assert count.rank(count.place_behind_rank(rank) - 1u64) == .Some(rank) }
+        assert count.place_behind_rank(0u64) == 0u64
+    }
+}
+
+priv fn held_with_fee(owner: codec.Key, amount: u64, fee: u64) -> codec.StoredAccount {
+    let row = held_token(owner, amount)
+    row.owner = codec.TOKEN_2022_PROGRAM_ID
+    // The kind of the account, then what is added: the fee that it has kept.
+    for one in [2u8, 2u8, 0u8, 8u8, 0u8] { row.data.push(one) }
+    for i in 0u64..8u64 { row.data.push(((fee >> (8u64 * i)) & 0xffu64).to_u8()) }
+    row
+}
+
+test "holders: fees that nobody has collected yet are not missing" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (a, b, c) = (held_wallet(0u64), held_wallet(1u64), held_wallet(2u64))
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = [(held_nth(1u8), held_with_fee(a, 10u64, 1u64)), (held_nth(2u8), held_with_fee(b, 5u64, 2u64)), (held_nth(3u8), held_with_fee(c, 0u64, 4u64))]
+        let expected: [(u64, bool, u64, u64); 3] = [(28u64, true, 13u64, 0u64), (30u64, false, 13u64, 2u64), (21u64, true, 6u64, 0u64)]
+        for one in expected {
+            // If the rest is in the mint, nobody looks into the empty accounts.
+            let in_mint: u64 = if one.0 == 21u64 { 3u64 } else { 6u64 }
+            let count = held_count_with(rows, MintFacts { decimals: 6u8, supply: one.0, fees: .Some(in_mint) })?
+            assert count.owners.len() == 2u64 && count.owners[0].owner == a && count.owners[1].owner == b && count.top[0] == 15u64
+            assert count.complete == one.1 && count.withheld == one.2 && count.missing == one.3
+        }
+        // A coin without fees has no excuse.
+        let count = held_count_with(held_tokens([(a, 10u64)]), held_plain(12u64))?
+        assert !count.complete && count.withheld == 0u64 && count.missing == 2u64
+    }
+}
+
+priv fn held_entries(views: std.sync.Shared<StoreViews>, most: u64) -> index.MintEntries needs { std.sys.Fs } {
+    let found = views.with { sv => try sv.idx_view.mint_entries(held_mint(), most, 10u64) }
+    match move found {
+        .Ok(entries) => move entries,
+        .Err(_) => { assert false; index.MintEntries { items: [], filled: 0u64, is_cut: false, empty: .None } },
+    }
+}
+
+test "holders: many accounts are read side by side, and an entry that an older version has left behind counts for nothing" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = []
+        let supply: u64 = 0u64
+        for n in 0u64..3_000u64 {
+            let raw = std.bytes.Bytes.with_capacity(8u64)
+            raw.push_u64_le(n + 1_000_000u64)
+            let key = codec.Key { bytes: std.crypto.sha256(raw.view_of()) }
+            raw.push_u64_le(1u64)
+            // Two accounts for every owner.
+            let half = std.bytes.Bytes.with_capacity(8u64)
+            half.push_u64_le(n / 2u64)
+            let owner = codec.Key { bytes: std.crypto.sha256(half.view_of()) }
+            let amount: u64 = if n % 7u64 == 0u64 { 0u64 } else { n + 1u64 }
+            supply += amount
+            rows.push((key, held_token(owner, amount)))
+        }
+        let count = held_count_with(rows, held_plain(supply))?
+        assert count.complete && count.missing == 0u64 && count.accounts == .Some(3_000u64)
+        assert count.owners.len() == 1_500u64
+        let again: u64 = 0u64
+        let held: u64 = 0u64
+        for i in 0u64..count.owners.len() {
+            again += count.owners[i].amount
+            held += count.owners[i].accounts.to_u64()
+            if i > 0u64 { assert count.owners[i - 1u64].amount >= count.owners[i].amount }
+        }
+        assert again == supply && held == 3_000u64 - 429u64
+
+        // The index still has the amounts of yesterday for two of the accounts.
+        let tmp = std.test.TempDir.with_prefix("bs_held_left")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (a, b) = (held_wallet(0u64), held_wallet(1u64))
+        let views = held_views(tmp.path(), 100u64, held_tokens([(a, 5u64), (b, 10u64)]))?
+        let entries = held_entries(views, 10u64)
+        assert entries.filled == 2u64 && !entries.is_cut && entries.empty == .Some(0u64)
+        let left: Vec<index.StreamMintItem> = []
+        for one in entries.items { left.push(one) }
+        left.push(index.StreamMintItem { amount: 900u64, prefix8: left[0].prefix8, from_base_delta: true, from_overlay: false })
+        let read = read_all_held(views, held_mint(), move left)
+        assert read.failed is .None && read.rows.len() == 2u64
+        // Of too many only the largest are looked at.
+        let entries = held_entries(views, 1u64)
+        assert entries.is_cut && entries.filled == 1u64 && entries.empty is .None && entries.items[0].amount == 10u64
+        std.sync.Shared.release(move views)
+    }
+}
+
+test "holders: the part of the list that somebody asks for" {
+    let (a, b) = (codec.key_to_base58(held_wallet(0u64)), codec.key_to_base58(held_wallet(1u64)))
+    assert holders_part("") is .Ok(.Rows { after: .None })
+    assert holders_part("limit=5") is .Ok(.Rows { after: .None })
+    assert holders_part("from=7&limit=5") is .Ok(.Ranks { from: 7u64 })
+    if holders_part("after=12-${a}") is .Ok(.Rows { after: .Some(at) }) {
+        assert at.0 == 12u64 && at.1 == held_wallet(0u64)
+    } else {
+        assert false
+    }
+    if holders_part("owners=${a},%20${b}") is .Ok(.Owners { owners }) {
+        assert owners.len() == 2u64 && owners[1] == held_wallet(1u64)
+    } else {
+        assert false
+    }
+    for wrong in ["after=5", "after=x-y", "owners=a,b", "from=x"] {
+        assert holders_part(wrong) is .Err(_)
+    }
+    let many = a.clone()
+    for _ in 0u64..100u64 { many = "${many},${a}" }
+    assert holders_part("owners=${many}") is .Err(_)
+}
+
+priv fn empty_count_for_tests() -> HolderCount {
+    HolderCount {
+        slot: 0u64, decimals: 0u8, supply: 0u64, complete: false, stopped_at: .None, accounts: .None, owners: [], aside: [], terms: Map.new(),
+        top: [0u64; 4], pools: 0u64, locked: 0u64, burned: 0u64, withheld: 0u64, missing: 0u64,
+    }
+}
+
+priv fn numbered_coin(n: u8) -> codec.Key { codec.Key { bytes: [n; 32] } }
+
+test "holders: a coin with few accounts does not wait for the big ones" {
+    let counts = HolderCounts.new()
+    for n in 0u8..4u8 {
+        assert counts.begin(numbered_coin(n), false)
+    }
+    assert !counts.begin(numbered_coin(4u8), false)
+    assert counts.begin(numbered_coin(5u8), true)
+    // Nobody counts a coin twice at the same time, however many places are free.
+    assert !counts.begin(numbered_coin(5u8), true)
+    assert !counts.begin(numbered_coin(0u8), true)
+    counts.end(numbered_coin(0u8))
+    assert counts.begin(numbered_coin(4u8), false)
+    for n in 6u8..21u8 {
+        assert counts.begin(numbered_coin(n), true)
+    }
+    assert !counts.begin(numbered_coin(21u8), true)
+    release_holder_counts(move counts)
+}

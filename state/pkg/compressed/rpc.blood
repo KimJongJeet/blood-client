@@ -1,0 +1,555 @@
+/// JSON-RPC dispatch for Light Protocol compressed account methods (`getCompressedAccount`,
+/// `getCompressedAccountProof`), `blood_verifyGroth16`, and `/v1/zk/status` JSON rendering.
+namespace compressed
+
+// ============================================================================
+// JSON Construction & Lookup Helpers over `codec.JsonValue`
+// ============================================================================
+
+priv fn json_obj_get_idx(fields: Vec<(str, codec.JsonValue)>, key: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].0 == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn json_as_str_opt(val: codec.JsonValue) -> Option<str> {
+    match val {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+priv fn json_is_null(val: codec.JsonValue) -> bool {
+    val is .Null
+}
+
+/// Parses `{ hash?, address? }`, `[{ hash?, address? }]`, or `["<hash>"]` selectors,
+/// matching `parse_compressed_account_selector` in `state/src/rpc.rs`.
+pub fn parse_compressed_account_selector(
+    params: codec.JsonValue,
+) -> (Option<[u8; 32]>, Option<[u8; 32]>) fails { CompressedError } {
+    match params {
+        .Object(fields) => parse_selector_object(fields)?,
+        .Array(items) => {
+            if items.len() == 0 {
+                fail CompressedError.InvalidParams { msg: "Expected { hash?, address? } or [<hash>]" }
+            }
+            match items[0] {
+                .Str(s) => {
+                    let .Some(h) = decode_pubkey_or_hex32(s) else {
+                        fail CompressedError.InvalidParams { msg: "Invalid compressed account hash" }
+                    }
+                    (.Some(h), .None)
+                }
+                .Object(fields) => parse_selector_object(fields)?,
+                _ => fail CompressedError.InvalidParams { msg: "Expected { hash?, address? } or [<hash>]" },
+            }
+        }
+        _ => fail CompressedError.InvalidParams { msg: "Expected { hash?, address? } or [<hash>]" },
+    }
+}
+
+priv fn parse_selector_object(
+    fields: Vec<(str, codec.JsonValue)>,
+) -> (Option<[u8; 32]>, Option<[u8; 32]>) fails { CompressedError } {
+    let hash_opt: Option<[u8; 32]> = match json_obj_get_idx(fields, "hash") {
+        .Some(idx) => {
+            if json_is_null(fields[idx].1) {
+                .None
+            } else {
+                let .Some(s) = json_as_str_opt(fields[idx].1) else {
+                    fail CompressedError.InvalidParams { msg: "hash must be a base58 or hex string" }
+                }
+                let .Some(h) = decode_pubkey_or_hex32(s) else {
+                    fail CompressedError.InvalidParams { msg: "Invalid 32-byte compressed account hash" }
+                }
+                .Some(h)
+            }
+        }
+        .None => .None,
+    }
+
+    let addr_opt: Option<[u8; 32]> = match json_obj_get_idx(fields, "address") {
+        .Some(idx) => {
+            if json_is_null(fields[idx].1) {
+                .None
+            } else {
+                let .Some(s) = json_as_str_opt(fields[idx].1) else {
+                    fail CompressedError.InvalidParams { msg: "address must be a base58 or hex string" }
+                }
+                let .Some(a) = decode_pubkey_or_hex32(s) else {
+                    fail CompressedError.InvalidParams { msg: "Invalid 32-byte compressed account address" }
+                }
+                .Some(a)
+            }
+        }
+        .None => .None,
+    }
+
+    if hash_opt is .None && addr_opt is .None {
+        fail CompressedError.InvalidParams { msg: "Expected at least one of hash or address" }
+    }
+    (hash_opt, addr_opt)
+}
+
+/// Converts a `CompressedAccount` plus optional queue/signature metadata into Light Protocol's
+/// exact JSON structure matching `Account::to_json` in `state/src/zk/accounts.rs`.
+pub fn compressed_account_to_json(
+    acct: CompressedAccount,
+    queue: Option<codec.Key>,
+    signature: Option<codec.Signature>,
+    has_seq: bool,
+) -> codec.JsonValue {
+    let addr_json: codec.JsonValue = match acct.address {
+        .Some(a) => .Str(encode_bytes32_b58(a)),
+        .None => .Null,
+    }
+    let data_json: codec.JsonValue = match acct.discriminator {
+        .Some(disc) => {
+            let disc_u64 = std.bytes.load_u64_le(disc, 0)
+            let dh = acct.data_hash ?? EMPTY_LEAF_HASH
+            .Object([
+                ("discriminator", .Uint(disc_u64)),
+                ("discriminatorHex", .Str(encode_hex(disc))),
+                ("data", .Str(encode_b64(acct.data))),
+                ("dataHash", .Str(encode_bytes32_b58(dh))),
+            ])
+        }
+        .None => .Null,
+    }
+    let queue_json: codec.JsonValue = match queue {
+        .Some(q) => .Str(encode_key_b58(q)),
+        .None => .Null,
+    }
+    let seq_json: codec.JsonValue = if has_seq { .Uint(acct.seq) } else { .Null }
+    let sig_json: codec.JsonValue = match signature {
+        .Some(sig) => .Str(encode_sig_b58(sig)),
+        .None => .Null,
+    }
+
+    .Object([
+        ("hash", .Str(encode_bytes32_b58(acct.hash))),
+        ("address", move addr_json),
+        ("owner", .Str(encode_key_b58(acct.owner))),
+        ("lamports", .Uint(acct.lamports)),
+        ("data", move data_json),
+        ("tree", .Str(encode_key_b58(acct.tree))),
+        ("queue", move queue_json),
+        ("leafIndex", .Uint(acct.leaf_index.to_u64())),
+        ("seq", move seq_json),
+        ("slotCreated", .Uint(acct.slot_created)),
+        ("signature", move sig_json),
+    ])
+}
+
+/// Converts a `CompressedProof` into the exact JSON structure of `getCompressedAccountProof`:
+/// `{ context: { apiVersion, slot }, value: { hash, leafIndex, merkleTree, proof, root, rootSeq } }`.
+pub fn compressed_proof_to_json(proof: CompressedProof, slot: u64) -> codec.JsonValue {
+    let nodes = Vec.with_capacity<codec.JsonValue>(proof.proof.len())
+    for i in 0..proof.proof.len() {
+        nodes.push(.Str(encode_bytes32_b58(proof.proof[i])))
+    }
+    let value: codec.JsonValue = .Object([
+        ("hash", .Str(encode_bytes32_b58(proof.hash))),
+        ("leafIndex", .Uint(proof.leaf_index.to_u64())),
+        ("merkleTree", .Str(encode_key_b58(proof.tree))),
+        ("proof", .Array(move nodes)),
+        ("root", .Str(encode_bytes32_b58(proof.root))),
+        ("rootSeq", .Uint(proof.root_seq)),
+    ])
+    .Object([
+        ("context", .Object([
+            ("apiVersion", .Str(RPC_API_VERSION)),
+            ("slot", .Uint(slot)),
+        ])),
+        ("value", move value),
+    ])
+}
+
+/// Converts a `TreeRootSnapshot` into the exact camelCase JSON structure of `/v1/zk/status`.
+pub fn tree_snapshot_to_json(snap: TreeRootSnapshot) -> codec.JsonValue {
+    let root_b58: codec.JsonValue = match snap.root {
+        .Some(r) => .Str(encode_bytes32_b58(r)),
+        .None => .Null,
+    }
+    let root_hex: codec.JsonValue = match snap.root {
+        .Some(r) => .Str(encode_hex(r)),
+        .None => .Null,
+    }
+    let onchain_root_b58: codec.JsonValue = match snap.root {
+        .Some(r) => .Str(encode_bytes32_b58(r)),
+        .None => .Null,
+    }
+    let onchain_root_hex: codec.JsonValue = match snap.root {
+        .Some(r) => .Str(encode_hex(r)),
+        .None => .Null,
+    }
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("name", .Str(snap.name.clone())),
+        ("tree", .Str(encode_key_b58(snap.tree))),
+        ("kind", .Str(snap.kind.clone())),
+        ("treeVersion", match snap.tree_version { .Some(v) => .Str(v.clone()), .None => .Null }),
+        ("height", match snap.height { .Some(h) => .Uint(h.to_u64()), .None => .Null }),
+        ("canopyDepth", match snap.canopy_depth { .Some(cd) => .Uint(cd.to_u64()), .None => .Null }),
+        ("presentInStateDb", .Bool(snap.present_in_state_db)),
+        ("slot", .Uint(snap.slot)),
+        ("lamports", .Uint(snap.lamports)),
+        ("dataLen", .Uint(snap.data_len)),
+        ("owner", match snap.owner { .Some(o) => .Str(encode_key_b58(o)), .None => .Null }),
+        ("root", move root_b58),
+        ("rootHex", move root_hex),
+        ("onchainRoot", move onchain_root_b58),
+        ("onchainRootHex", move onchain_root_hex),
+        ("seq", match snap.seq { .Some(s) => .Uint(s), .None => .Null }),
+        ("leafCount", match snap.leaf_count { .Some(lc) => .Uint(lc), .None => .Null }),
+        ("nextIndex", match snap.leaf_count { .Some(lc) => .Uint(lc), .None => .Null }),
+        ("currentRootIndex", match snap.current_root_index { .Some(i) => .Uint(i), .None => .Null }),
+        ("rootHistoryCapacity", match snap.root_history_capacity { .Some(c) => .Uint(c), .None => .Null }),
+        ("rootSource", .Str(snap.root_source.clone())),
+    ]
+    if snap.parse_error is .Some(err) {
+        fields.push(("parseError", .Str(err.clone())))
+    }
+    .Object(move fields)
+}
+
+// ============================================================================
+// `blood_verifyGroth16` Request Validation & Delegation to `hash`
+// ============================================================================
+
+priv fn groth16_outcome_json(
+    valid: bool,
+    protocol: str,
+    pairing_checks: u64,
+    public_inputs_count: u64,
+    err_opt: Option<str>,
+) -> codec.JsonValue {
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("valid", .Bool(valid)),
+        ("curve", .Str("BN254")),
+        ("protocol", .Str(protocol.clone())),
+        ("pairingChecks", .Uint(pairing_checks)),
+        ("publicInputsCount", .Uint(public_inputs_count)),
+        ("verifyUs", .Uint(0)),
+    ]
+    if err_opt is .Some(msg) {
+        fields.push(("error", .Str(msg.clone())))
+    }
+    .Object(move fields)
+}
+
+priv fn handle_blood_verify_groth16(params: codec.JsonValue) -> (codec.JsonValue, bool) fails { CompressedError } {
+    match params {
+        .Object(fields) => verify_groth16_object(fields)?,
+        .Array(items) => {
+            if items.len() == 0 {
+                fail CompressedError.InvalidParams {
+                    msg: "Expected { proof: {a,b,c}, vk: {alpha,beta,gamma,delta,ic}, publicInputs: [...] } or { pairingInputHex }",
+                }
+            }
+            match items[0] {
+                .Object(fields) => verify_groth16_object(fields)?,
+                _ => fail CompressedError.InvalidParams {
+                    msg: "Expected { proof: {a,b,c}, vk: {alpha,beta,gamma,delta,ic}, publicInputs: [...] } or { pairingInputHex }",
+                },
+            }
+        }
+        _ => fail CompressedError.InvalidParams {
+            msg: "Expected { proof: {a,b,c}, vk: {alpha,beta,gamma,delta,ic}, publicInputs: [...] } or { pairingInputHex }",
+        },
+    }
+}
+
+priv fn verify_groth16_object(fields: Vec<(str, codec.JsonValue)>) -> (codec.JsonValue, bool) fails { CompressedError } {
+    // Mode 1: Raw EIP-197 BN254 multi-pairing check (`pairingInputHex` / `pairing_input_hex`).
+    let pairing_idx: Option<u64> = match json_obj_get_idx(fields, "pairingInputHex") {
+        .Some(i) => .Some(i),
+        .None => json_obj_get_idx(fields, "pairing_input_hex"),
+    }
+    if pairing_idx is .Some(idx) {
+        let .Some(hex_str) = json_as_str_opt(fields[idx].1) else {
+            fail CompressedError.InvalidParams { msg: "Invalid hex in pairingInputHex" }
+        }
+        if hex_str.trim().len() > 192 * 32 * 2 + 2 {
+            fail CompressedError.InvalidParams { msg: "pairingInputHex exceeds maximum 32 pairing pairs" }
+        }
+        let .Some(raw) = decode_hex(hex_str) else {
+            fail CompressedError.InvalidParams { msg: "Invalid hex in pairingInputHex" }
+        }
+        if raw.len() > 192 * 32 {
+            fail CompressedError.InvalidParams { msg: "pairingInputHex exceeds maximum 32 pairing pairs" }
+        }
+        let pairs_count = raw.len() / 192
+        if raw.len() % 192 != 0 {
+            return (
+                groth16_outcome_json(
+                    false,
+                    "EIP-197-Pairing",
+                    pairs_count,
+                    0,
+                    .Some("BN254 pairing input length must be a multiple of 192 bytes"),
+                ),
+                false,
+            )
+        }
+        let valid: bool = try { hash.bn254_pairing_check(raw)? } catch {
+            hash.HashError.NotYet { what } => fail CompressedError.NotYet { what },
+            hash.HashError.InvalidInput { msg } => {
+                return (groth16_outcome_json(false, "EIP-197-Pairing", pairs_count, 0, .Some(msg)), false)
+            }
+            hash.HashError.VerificationFailed => false,
+            hash.HashError.InvalidKey | hash.HashError.InvalidSignature => {
+                return (
+                    groth16_outcome_json(false, "EIP-197-Pairing", pairs_count, 0, .Some("BN254 pairing verification error")),
+                    false,
+                )
+            }
+        }
+        return (groth16_outcome_json(valid, "EIP-197-Pairing", pairs_count, 0, .None), valid)
+    }
+
+    // Mode 2: Full structured BN254 Groth16 verification.
+    let .Some(proof_idx) = json_obj_get_idx(fields, "proof") else {
+        fail CompressedError.InvalidParams { msg: "Missing proof object { a, b, c }" }
+    }
+    let vk_idx_opt: Option<u64> = match json_obj_get_idx(fields, "vk") {
+        .Some(i) => .Some(i),
+        .None => json_obj_get_idx(fields, "verifyingKey"),
+    }
+    let .Some(vk_idx) = vk_idx_opt else {
+        fail CompressedError.InvalidParams { msg: "Missing vk object { alpha, beta, gamma, delta, ic }" }
+    }
+
+    let proof_bytes = match fields[proof_idx].1 {
+        .Object(pf) => extract_groth16_proof_bytes(pf)?,
+        _ => fail CompressedError.InvalidParams { msg: "Missing proof object { a, b, c }" },
+    }
+    let (vk_bytes, ic_len) = match fields[vk_idx].1 {
+        .Object(vf) => extract_groth16_vk_bytes(vf)?,
+        _ => fail CompressedError.InvalidParams { msg: "Missing vk object { alpha, beta, gamma, delta, ic }" },
+    }
+
+    let pub_idx_opt: Option<u64> = match json_obj_get_idx(fields, "publicInputs") {
+        .Some(i) => .Some(i),
+        .None => json_obj_get_idx(fields, "public_inputs"),
+    }
+    let public_inputs: Vec<[u8; 32]> = match pub_idx_opt {
+        .Some(pi) => match fields[pi].1 {
+            .Array(arr) => extract_public_inputs(arr)?,
+            .Null => [],
+            _ => fail CompressedError.InvalidParams { msg: "publicInputs must be an array of 32-byte scalars" },
+        }
+        .None => [],
+    }
+    let pub_count = public_inputs.len()
+
+    if ic_len != pub_count + 1 {
+        return (
+            groth16_outcome_json(
+                false,
+                "Groth16",
+                4,
+                pub_count,
+                .Some("IC length must equal publicInputs.len() + 1"),
+            ),
+            false,
+        )
+    }
+
+    for i in 0..pub_count {
+        if !is_canonical_bn254_fr(public_inputs[i]) {
+            return (
+                groth16_outcome_json(
+                    false,
+                    "Groth16",
+                    4,
+                    pub_count,
+                    .Some("publicInputs element >= BN254 scalar field order r"),
+                ),
+                false,
+            )
+        }
+    }
+
+    let valid: bool = try { hash.groth16_verify(vk_bytes, proof_bytes, public_inputs)? } catch {
+        hash.HashError.NotYet { what } => fail CompressedError.NotYet { what },
+        hash.HashError.InvalidInput { msg } => {
+            return (groth16_outcome_json(false, "Groth16", 4, pub_count, .Some(msg)), false)
+        }
+        hash.HashError.VerificationFailed => false,
+        hash.HashError.InvalidKey | hash.HashError.InvalidSignature => {
+            return (
+                groth16_outcome_json(false, "Groth16", 4, pub_count, .Some("Groth16 verification error")),
+                false,
+            )
+        }
+    }
+    (groth16_outcome_json(valid, "Groth16", 4, pub_count, .None), valid)
+}
+
+priv fn extract_groth16_proof_bytes(pf: Vec<(str, codec.JsonValue)>) -> Vec<u8> fails { CompressedError } {
+    let .Some(a_idx) = json_obj_get_idx(pf, "a") else {
+        fail CompressedError.InvalidParams { msg: "Invalid 64-byte proof.a" }
+    }
+    let .Some(b_idx) = json_obj_get_idx(pf, "b") else {
+        fail CompressedError.InvalidParams { msg: "Invalid 128-byte proof.b" }
+    }
+    let .Some(c_idx) = json_obj_get_idx(pf, "c") else {
+        fail CompressedError.InvalidParams { msg: "Invalid 64-byte proof.c" }
+    }
+    let .Some(a) = decode_crypto_bytes_len(pf[a_idx].1, 64) else {
+        fail CompressedError.InvalidParams { msg: "Invalid 64-byte proof.a" }
+    }
+    let .Some(b) = decode_crypto_bytes_len(pf[b_idx].1, 128) else {
+        fail CompressedError.InvalidParams { msg: "Invalid 128-byte proof.b" }
+    }
+    let .Some(c) = decode_crypto_bytes_len(pf[c_idx].1, 64) else {
+        fail CompressedError.InvalidParams { msg: "Invalid 64-byte proof.c" }
+    }
+    let out = Vec.with_capacity<u8>(256)
+    out.append_move(move a)
+    out.append_move(move b)
+    out.append_move(move c)
+    out
+}
+
+priv fn extract_groth16_vk_bytes(vf: Vec<(str, codec.JsonValue)>) -> (Vec<u8>, u64) fails { CompressedError } {
+    let .Some(al_idx) = json_obj_get_idx(vf, "alpha") else {
+        fail CompressedError.InvalidParams { msg: "Invalid 64-byte vk.alpha" }
+    }
+    let .Some(be_idx) = json_obj_get_idx(vf, "beta") else {
+        fail CompressedError.InvalidParams { msg: "Invalid 128-byte vk.beta" }
+    }
+    let .Some(ga_idx) = json_obj_get_idx(vf, "gamma") else {
+        fail CompressedError.InvalidParams { msg: "Invalid 128-byte vk.gamma" }
+    }
+    let .Some(de_idx) = json_obj_get_idx(vf, "delta") else {
+        fail CompressedError.InvalidParams { msg: "Invalid 128-byte vk.delta" }
+    }
+    let .Some(ic_idx) = json_obj_get_idx(vf, "ic") else {
+        fail CompressedError.InvalidParams { msg: "Missing vk.ic array" }
+    }
+    let .Some(alpha) = decode_crypto_bytes_len(vf[al_idx].1, 64) else {
+        fail CompressedError.InvalidParams { msg: "Invalid 64-byte vk.alpha" }
+    }
+    let .Some(beta) = decode_crypto_bytes_len(vf[be_idx].1, 128) else {
+        fail CompressedError.InvalidParams { msg: "Invalid 128-byte vk.beta" }
+    }
+    let .Some(gamma) = decode_crypto_bytes_len(vf[ga_idx].1, 128) else {
+        fail CompressedError.InvalidParams { msg: "Invalid 128-byte vk.gamma" }
+    }
+    let .Some(delta) = decode_crypto_bytes_len(vf[de_idx].1, 128) else {
+        fail CompressedError.InvalidParams { msg: "Invalid 128-byte vk.delta" }
+    }
+    let ic_bytes: Vec<u8> = match vf[ic_idx].1 {
+        .Array(arr) => {
+            if arr.len() == 0 || arr.len() > 65 {
+                fail CompressedError.InvalidParams { msg: "vk.ic length must be between 1 and 65" }
+            }
+            let buf = Vec.with_capacity<u8>(arr.len() * 64)
+            for i in 0..arr.len() {
+                let .Some(pt) = decode_crypto_bytes_len(arr[i], 64) else {
+                    fail CompressedError.InvalidParams { msg: "Invalid 64-byte G1 point in vk.ic" }
+                }
+                buf.append_move(move pt)
+            }
+            buf
+        }
+        _ => fail CompressedError.InvalidParams { msg: "Missing vk.ic array" },
+    }
+    let ic_len = ic_bytes.len() / 64
+    let out = Vec.with_capacity<u8>(448 + ic_bytes.len())
+    out.append_move(move alpha)
+    out.append_move(move beta)
+    out.append_move(move gamma)
+    out.append_move(move delta)
+    out.append_move(move ic_bytes)
+    (move out, ic_len)
+}
+
+priv fn extract_public_inputs(arr: Vec<codec.JsonValue>) -> Vec<[u8; 32]> fails { CompressedError } {
+    if arr.len() > 64 {
+        fail CompressedError.InvalidParams { msg: "publicInputs exceeds maximum 64 elements" }
+    }
+    let out = Vec.with_capacity<[u8; 32]>(arr.len())
+    for i in 0..arr.len() {
+        let .Some(raw) = decode_crypto_bytes_len(arr[i], 32) else {
+            fail CompressedError.InvalidParams { msg: "Invalid 32-byte BE scalar in publicInputs" }
+        }
+        let scalar: [u8; 32] = [0u8; 32]
+        for k in 0..32 { scalar[k] = raw[k] }
+        out.push(scalar)
+    }
+    out
+}
+
+/// Core RPC dispatcher shared by read-only `dispatch_compressed_method` and mutable `dispatch_compressed_method_mut`.
+priv fn dispatch_compressed_core(
+    method: str,
+    params: codec.JsonValue,
+    z: ZkState,
+) -> (codec.JsonValue, Option<bool>) fails { CompressedError } {
+    if method == "getCompressedAccount" {
+        let (hash_opt, addr_opt) = parse_compressed_account_selector(params)?
+        if !z.ready {
+            fail CompressedError.NotReadYet
+        }
+        let ctx_slot = z.context_slot()
+        match z.lookup_account_detail(hash_opt, addr_opt) {
+            .Here { account, queue, signature, has_seq } => {
+                let slot = if account.slot_created > ctx_slot { account.slot_created } else { ctx_slot }
+                let val = compressed_account_to_json(account, queue, signature, has_seq)
+                return (
+                    .Object([
+                        ("context", .Object([
+                            ("apiVersion", .Str(RPC_API_VERSION)),
+                            ("slot", .Uint(slot)),
+                        ])),
+                        ("value", move val),
+                    ]),
+                    .None,
+                )
+            }
+            .Spent { .. } => {
+                return (
+                    .Object([
+                        ("context", .Object([
+                            ("apiVersion", .Str(RPC_API_VERSION)),
+                            ("slot", .Uint(ctx_slot)),
+                        ])),
+                        ("value", .Null),
+                    ]),
+                    .None,
+                )
+            }
+            .Unknown => fail CompressedError.NotFound,
+        }
+    }
+
+    if method == "getCompressedAccountProof" {
+        let (hash_opt, addr_opt) = parse_compressed_account_selector(params)?
+        if !z.ready {
+            fail CompressedError.NotReadYet
+        }
+        let target_hash: [u8; 32] = match hash_opt {
+            .Some(h) => h,
+            .None => match addr_opt {
+                .Some(addr) => match z.resolve_address_hash(addr) {
+                    .Some(h) => h,
+                    .None => fail CompressedError.NotFound,
+                }
+                .None => fail CompressedError.InvalidParams { msg: "Expected at least one of hash or address" },
+            }
+        }
+        let proof = z.get_compressed_account_proof(target_hash)?
+        return (compressed_proof_to_json(proof, z.context_slot()), .None)
+    }
+
+    if method == "blood_verifyGroth16" {
+        let (out, valid) = handle_blood_verify_groth16(params)?
+        return (move out, .Some(valid))
+    }
+
+    fail CompressedError.InvalidParams { msg: "Unsupported compressed RPC method" }
+}

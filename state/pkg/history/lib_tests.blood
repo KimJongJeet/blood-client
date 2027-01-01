@@ -1,0 +1,1310 @@
+namespace history
+
+// ============================================================================
+// Test Fixture Builders (Real Solana Legacy / V0 / V1 / Vote / Memo Wire Txs)
+// ============================================================================
+
+priv fn make_key(tag: u8, salt: u64) -> codec.Key {
+    let bs: [u8; 32] = [tag; 32]
+    bs[0] = (salt & 0xffu64).to_u8()
+    bs[1] = ((salt >> 8u64) & 0xffu64).to_u8()
+    bs[2] = ((salt >> 16u64) & 0xffu64).to_u8()
+    bs[3] = ((salt >> 24u64) & 0xffu64).to_u8()
+    codec.Key { bytes: bs }
+}
+
+priv fn make_sig(slot: u64, rank: u32, salt: u8) -> codec.Signature {
+    let bs: [u8; 64] = [salt; 64]
+    let v: u64 = slot * 1000u64 + rank.to_u64() + 1u64
+    for i in 0u64..8u64 {
+        bs[i] = ((v >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    bs[60] = (rank & 0xffu32).to_u8()
+    bs[61] = ((rank >> 8u32) & 0xffu32).to_u8()
+    bs[62] = salt
+    bs[63] = (slot & 0xffu64).to_u8()
+    codec.Signature { bytes: bs }
+}
+
+priv fn sig_prefix20(sig: codec.Signature) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        out[i] = sig.bytes[i]
+    }
+    out
+}
+
+/// Builds a valid Legacy Solana wire transaction (1 signature, 1 instruction).
+priv fn build_legacy_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    dest: codec.Key,
+    program: codec.Key,
+    blockhash: codec.Key,
+    ix_data: [u8],
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_bytes(sig.bytes[0..64])
+    // Message header: 1 req sig, 0 ro signed, 1 ro unsigned (program)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    // Account keys: [payer, dest, program]
+    codec.write_short_vec_len(mut out, 3u64)
+    out.push_bytes(payer.bytes[0..32])
+    out.push_bytes(dest.bytes[0..32])
+    out.push_bytes(program.bytes[0..32])
+    // Recent blockhash
+    out.push_bytes(blockhash.bytes[0..32])
+    // 1 instruction
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_byte(2u8) // program_id_index
+    codec.write_short_vec_len(mut out, 2u64)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, ix_data.len())
+    if !ix_data.is_empty() {
+        out.push_bytes(ix_data)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a valid Solana Vote transaction (TowerSync discriminant 14).
+priv fn build_vote_tx(sig: codec.Signature, voter: codec.Key, blockhash: codec.Key) -> Vec<u8> {
+    let data: [u8; 8] = [14u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8]
+    build_legacy_tx(sig, voter, make_key(0x55u8, 9u64), codec.VOTE_PROGRAM_ID, blockhash, data[0..8])
+}
+
+/// Builds a valid Version 0 Solana transaction with 2 signatures (multi-sig) and 1 ALT lookup.
+priv fn build_v0_multisig_tx(
+    sig0: codec.Signature,
+    sig1: codec.Signature,
+    payer: codec.Key,
+    cosigner: codec.Key,
+    program: codec.Key,
+    alt_key: codec.Key,
+    blockhash: codec.Key,
+    ix_data: [u8],
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    codec.write_short_vec_len(mut out, 2u64)
+    out.push_bytes(sig0.bytes[0..64])
+    out.push_bytes(sig1.bytes[0..64])
+    // V0 prefix byte `0x80`
+    out.push_byte(0x80u8)
+    // Header: 2 req sigs, 0 ro signed, 1 ro unsigned
+    out.push_byte(2u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    // 3 static keys
+    codec.write_short_vec_len(mut out, 3u64)
+    out.push_bytes(payer.bytes[0..32])
+    out.push_bytes(cosigner.bytes[0..32])
+    out.push_bytes(program.bytes[0..32])
+    // Blockhash
+    out.push_bytes(blockhash.bytes[0..32])
+    // 1 instruction
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_byte(2u8)
+    codec.write_short_vec_len(mut out, 2u64)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, ix_data.len())
+    if !ix_data.is_empty() {
+        out.push_bytes(ix_data)
+    }
+    // 1 address table lookup
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_bytes(alt_key.bytes[0..32])
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_byte(0u8)
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_byte(1u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a valid SIMD-0385 Version 1 (`0x81` prefix, trailing signatures) Solana transaction.
+priv fn build_v1_memo_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    blockhash: codec.Key,
+    memo_text: str,
+) -> Vec<u8> {
+    let memo_bytes: [u8] = memo_text
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(codec.TX_V1_PREFIX) // 0x81
+    out.push_byte(1u8)                // num_required_signatures
+    out.push_byte(0u8)                // num_readonly_signed
+    out.push_byte(1u8)                // num_readonly_unsigned
+    out.push_u32_le(0u32)             // config_mask = 0
+    out.push_bytes(blockhash.bytes[0..32])
+    out.push_byte(1u8)                // ix_count = 1
+    out.push_byte(2u8)                // static_count = 2
+    out.push_bytes(payer.bytes[0..32])
+    out.push_bytes(codec.MEMO_V2_PROGRAM_ID.bytes[0..32])
+    // Instruction header: prog_idx(1), acct_len(1), data_len(2 LE)
+    out.push_byte(1u8)
+    out.push_byte(1u8)
+    out.push_u16_le(memo_bytes.len().to_u16())
+    // Instruction accounts + data
+    out.push_byte(0u8)
+    out.push_bytes(memo_bytes)
+    // Trailing signature (last 64 * 1 bytes)
+    out.push_bytes(sig.bytes[0..64])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn confirm_two_peers(
+    mut h: HistoryStore,
+    slot: u64,
+    blockhash: codec.Key,
+    sig: codec.Signature,
+    err_json: Option<str>,
+) {
+    let pfx: [u8; 20] = sig_prefix20(sig)
+    h.record_peer_result("validator-1", slot, blockhash, pfx, clone_opt_str(err_json))
+    h.record_peer_result("validator-2", slot, blockhash, pfx, err_json)
+}
+
+priv fn make_simple_block(
+    slot: u64,
+    parent_slot: u64,
+    bh_tag: u8,
+    addr_a: codec.Key,
+    addr_b: codec.Key,
+) -> (StoredBlockRecord, Vec<(codec.Key, Vec<u32>)>, codec.Signature, codec.Signature) {
+    let bh: codec.Key = make_key(bh_tag, slot)
+    let pbh: codec.Key = make_key(bh_tag, parent_slot)
+    let sig_vote: codec.Signature = make_sig(slot, 0u32, 0x10u8 + bh_tag)
+    let sig_tx1: codec.Signature = make_sig(slot, 1u32, 0x20u8 + bh_tag)
+    let sig_tx2: codec.Signature = make_sig(slot, 4u32, 0x30u8 + bh_tag)
+
+    let raw_vote: Vec<u8> = build_vote_tx(sig_vote, make_key(0x99u8, slot), bh)
+    let data1: [u8; 4] = [2u8, 0u8, 0u8, 0u8]
+    let raw_tx1: Vec<u8> = build_legacy_tx(sig_tx1, addr_a, addr_b, codec.SYSTEM_PROGRAM_ID, bh, data1[0..4])
+    let data2: [u8; 4] = [3u8, 0u8, 0u8, 0u8]
+    let raw_tx2: Vec<u8> = build_legacy_tx(sig_tx2, addr_b, addr_a, codec.SYSTEM_PROGRAM_ID, bh, data2[0..4])
+
+    let block: StoredBlockRecord = StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash: bh,
+        parent_blockhash: pbh,
+        block_time: .Some(1_790_000_000i64 + slot.cast_signed()),
+        block_height: 0u64,
+        total_tx_count: 5u32,
+        generation: 0u32,
+        txs: [
+            StoredTxRecord { rank: 0u32, signature: sig_vote, raw_tx: raw_vote, has_memo: false },
+            StoredTxRecord { rank: 1u32, signature: sig_tx1, raw_tx: raw_tx1, has_memo: false },
+            StoredTxRecord { rank: 4u32, signature: sig_tx2, raw_tx: raw_tx2, has_memo: false },
+        ],
+    }
+    // Include vote rank 0 in touched_addrs to verify vote ranks are filtered out cleanly!
+    let touched: Vec<(codec.Key, Vec<u32>)> = [
+        (addr_a, [0u32, 1u32, 4u32]),
+        (addr_b, [4u32]),
+    ]
+    (block, touched, sig_tx1, sig_tx2)
+}
+
+priv fn slice_contains_bytes(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false
+    }
+    let limit: u64 = haystack.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < needle.len() {
+            if haystack[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "history interface skeleton compiles" {
+    assert VOLUME_SLOTS == 100_000
+    assert UNPACKED_BLOCK_CACHE_CAP == 48
+}
+
+test "put/get block strips votes, preserves ranks, stores uncompressed names.bin + zstd bodies.bin, and recovers Legacy/V0/V1/memo txs byte-for-byte" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-pack-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        let bh: codec.Key = make_key(0xAAu8, 500u64)
+        let pbh: codec.Key = make_key(0xAAu8, 499u64)
+        let payer: codec.Key = make_key(0x11u8, 1u64)
+        let cosigner: codec.Key = make_key(0x12u8, 2u64)
+        let dest: codec.Key = make_key(0x13u8, 3u64)
+        let alt_key: codec.Key = make_key(0x14u8, 4u64)
+
+        let sig_vote0: codec.Signature = make_sig(500u64, 0u32, 0x01u8)
+        let sig_leg: codec.Signature = make_sig(500u64, 1u32, 0x02u8)
+        let sig_v0_0: codec.Signature = make_sig(500u64, 2u32, 0x03u8)
+        let sig_v0_1: codec.Signature = make_sig(500u64, 2u32, 0x93u8)
+        let sig_vote3: codec.Signature = make_sig(500u64, 3u32, 0x04u8)
+        let sig_v1: codec.Signature = make_sig(500u64, 4u32, 0x05u8)
+
+        let raw_vote0: Vec<u8> = build_vote_tx(sig_vote0, make_key(0x50u8, 1u64), bh)
+        let leg_data: [u8; 6] = [2u8, 0u8, 0u8, 0u8, 42u8, 99u8]
+        let raw_leg: Vec<u8> = build_legacy_tx(sig_leg, payer, dest, codec.SYSTEM_PROGRAM_ID, bh, leg_data[0..6])
+        let v0_data: [u8; 5] = [7u8, 8u8, 9u8, 10u8, 11u8]
+        let raw_v0: Vec<u8> = build_v0_multisig_tx(sig_v0_0, sig_v0_1, payer, cosigner, codec.SYSTEM_PROGRAM_ID, alt_key, bh, v0_data[0..5])
+        let raw_vote3: Vec<u8> = build_vote_tx(sig_vote3, make_key(0x51u8, 2u64), bh)
+        let raw_v1: Vec<u8> = build_v1_memo_tx(sig_v1, payer, bh, "hello blood")
+
+        let block: StoredBlockRecord = StoredBlockRecord {
+            slot: 500u64,
+            parent_slot: 499u64,
+            blockhash: bh,
+            parent_blockhash: pbh,
+            block_time: .Some(1_790_000_500i64),
+            block_height: 450u64,
+            total_tx_count: 5u32,
+            generation: 0u32,
+            txs: [
+                StoredTxRecord { rank: 0u32, signature: sig_vote0, raw_tx: raw_vote0, has_memo: false },
+                StoredTxRecord { rank: 1u32, signature: sig_leg, raw_tx: raw_leg.clone(), has_memo: false },
+                StoredTxRecord { rank: 2u32, signature: sig_v0_0, raw_tx: raw_v0.clone(), has_memo: false },
+                StoredTxRecord { rank: 3u32, signature: sig_vote3, raw_tx: raw_vote3, has_memo: false },
+                StoredTxRecord { rank: 4u32, signature: sig_v1, raw_tx: raw_v1.clone(), has_memo: false },
+            ],
+        }
+        h.put_block(block, [(payer, [0u32, 1u32, 2u32, 3u32, 4u32])])?
+
+        // Verify raw on-disk files: names.bin has UNCOMPRESSED 64-byte signatures (3 primary + 1 extra multi-sig = 256 bytes)!
+        let vdir: str = volume_dir_path(tmp.path(), 0u64)
+        let names_disk: Vec<u8> = std.sys.Fs.read(std.path.join(vdir, "names.bin"))?
+        assert names_disk.len() == 256u64
+        assert slice_contains_bytes(names_disk.view_of(), sig_leg.bytes[0..64])
+        assert slice_contains_bytes(names_disk.view_of(), sig_v0_0.bytes[0..64])
+        assert slice_contains_bytes(names_disk.view_of(), sig_v0_1.bytes[0..64])
+        assert slice_contains_bytes(names_disk.view_of(), sig_v1.bytes[0..64])
+        assert !slice_contains_bytes(names_disk.view_of(), sig_vote0.bytes[0..64])
+
+        // Verify bodies.bin starts with RFC 8878 Zstd frame magic (0x28 0xB5 0x2F 0xFD) and stripped signatures aren't inside it.
+        let bodies_disk: Vec<u8> = std.sys.Fs.read(std.path.join(vdir, "bodies.bin"))?
+        assert bodies_disk.len() >= 4u64
+        assert bodies_disk[0] == 0x28u8
+        assert bodies_disk[1] == 0xb5u8
+        assert bodies_disk[2] == 0x2fu8
+        assert bodies_disk[3] == 0xfdu8
+
+        // Unpack and verify byte-for-byte recovery, exact ranks, and automatic memo detection.
+        let .Some(got) = h.get_block(500u64)? else { assert false; return }
+        assert got.slot == 500u64
+        assert got.total_tx_count == 5u32
+        assert got.generation == 1u32
+        assert got.txs.len() == 3u64
+        assert got.txs[0].rank == 1u32
+        assert got.txs[0].signature == sig_leg
+        assert got.txs[0].raw_tx == raw_leg
+        assert !got.txs[0].has_memo
+
+        assert got.txs[1].rank == 2u32
+        assert got.txs[1].signature == sig_v0_0
+        assert got.txs[1].raw_tx == raw_v0
+        assert !got.txs[1].has_memo
+
+        assert got.txs[2].rank == 4u32
+        assert got.txs[2].signature == sig_v1
+        assert got.txs[2].raw_tx == raw_v1
+        assert got.txs[2].has_memo
+
+        // Votes are NOT stored in sig index.
+        assert h.get_tx_by_sig(sig_vote0, true)? is .None
+        assert h.get_tx_by_sig(sig_vote3, true)? is .None
+
+        // Non-vote txs resolve with exact rank and bytes.
+        let .Some((s1, tx1)) = h.get_tx_by_sig(sig_v1, true)? else { assert false; return }
+        assert s1 == 500u64
+        assert tx1.rank == 4u32
+        assert tx1.raw_tx == raw_v1
+
+        // Vote-only block still exists with 0 stored non-vote txs!
+        let bh501: codec.Key = make_key(0xAAu8, 501u64)
+        let vote_only_sig: codec.Signature = make_sig(501u64, 0u32, 0x77u8)
+        let vote_only: StoredBlockRecord = StoredBlockRecord {
+            slot: 501u64,
+            parent_slot: 500u64,
+            blockhash: bh501,
+            parent_blockhash: bh,
+            block_time: .Some(1_790_000_501i64),
+            block_height: 451u64,
+            total_tx_count: 1u32,
+            generation: 0u32,
+            txs: [StoredTxRecord { rank: 0u32, signature: vote_only_sig, raw_tx: build_vote_tx(vote_only_sig, payer, bh501), has_memo: false }],
+        }
+        h.put_block(vote_only, [])?
+        let .Some(got501) = h.get_block(501u64)? else { assert false; return }
+        assert got501.total_tx_count == 1u32
+        assert got501.txs.is_empty()
+
+        // Reopen from disk and verify exact recovery!
+        let h2: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        let .Some(got2) = h2.get_block(500u64)? else { assert false; return }
+        assert got2.txs.len() == 3u64
+        assert got2.txs[0].raw_tx == raw_leg
+        assert got2.txs[1].raw_tx == raw_v0
+        assert got2.txs[2].raw_tx == raw_v1
+    }
+}
+
+test "48-block unpacked LRU cache serves repeated reads and evicts LRU on 49th block" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-lru-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+        let sigs0: Vec<codec.Signature> = []
+
+        // Put 50 blocks (slots 1000..1049).
+        let s: u64 = 1000u64
+        while s < 1050u64 {
+            let (blk, touched, s1, s2) = make_simple_block(s, s - 1u64, 0x01u8, a, b)
+            if s == 1000u64 {
+                sigs0.push(s1)
+                sigs0.push(s2)
+            }
+            h.put_block(blk, touched)?
+            s = s + 1u64
+        }
+
+        // First read of slot 1000 is a miss; repeated tx lookups in the same block hit cache!
+        assert h.cache_hits() == 0u64
+        assert h.cache_misses() == 0u64
+        let _ = h.get_block(1000u64)?
+        assert h.cache_misses() == 1u64
+        assert h.cache_hits() == 0u64
+
+        let .Some((_, _)) = h.get_tx_by_sig(sigs0[0], true)? else { assert false; return }
+        let .Some((_, _)) = h.get_tx_by_sig(sigs0[1], true)? else { assert false; return }
+        let _ = h.get_block(1000u64)?
+        assert h.cache_misses() == 1u64
+        assert h.cache_hits() == 3u64
+
+        // Fill remaining 47 slots of the 48-block cache (slots 1001..1047 -> 47 misses).
+        let k: u64 = 1001u64
+        while k < 1048u64 {
+            let _ = h.get_block(k)?
+            k = k + 1u64
+        }
+        assert h.cache_misses() == 48u64
+
+        // Touch slot 1000 again so slot 1001 becomes the LRU victim!
+        let _ = h.get_block(1000u64)?
+        assert h.cache_hits() == 4u64
+        assert h.cache_misses() == 48u64
+
+        // Reading 49th distinct block (slot 1048) evicts slot 1001!
+        let _ = h.get_block(1048u64)?
+        assert h.cache_misses() == 49u64
+
+        // Slot 1000 is STILL cached (hit!), while slot 1001 was evicted (miss!).
+        let _ = h.get_block(1000u64)?
+        assert h.cache_hits() == 5u64
+        assert h.cache_misses() == 49u64
+
+        let _ = h.get_block(1001u64)?
+        assert h.cache_misses() == 50u64
+    }
+}
+
+test "8-byte signature prefix collision handling verifies all 64 bytes against names.bin" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-coll-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        let payer: codec.Key = make_key(0x21u8, 1u64)
+        let dest: codec.Key = make_key(0x22u8, 2u64)
+
+        // Three distinct 64-byte signatures with the EXACT SAME first 8 bytes!
+        let base_bytes: [u8; 64] = [0x42u8; 64]
+        base_bytes[0] = 0xdeu8
+        base_bytes[1] = 0xadu8
+        base_bytes[2] = 0xbeu8
+        base_bytes[3] = 0xefu8
+        base_bytes[4] = 0x11u8
+        base_bytes[5] = 0x22u8
+        base_bytes[6] = 0x33u8
+        base_bytes[7] = 0x44u8
+
+        let b1: [u8; 64] = base_bytes
+        b1[63] = 0x01u8
+        let sig1: codec.Signature = codec.Signature { bytes: b1 }
+
+        let b2: [u8; 64] = base_bytes
+        b2[63] = 0x02u8
+        let sig2: codec.Signature = codec.Signature { bytes: b2 }
+
+        let b3: [u8; 64] = base_bytes
+        b3[63] = 0x03u8
+        let sig3: codec.Signature = codec.Signature { bytes: b3 }
+
+        let b_missing: [u8; 64] = base_bytes
+        b_missing[63] = 0x99u8
+        let sig_missing: codec.Signature = codec.Signature { bytes: b_missing }
+
+        assert sig_prefix8(sig1) == sig_prefix8(sig2)
+        assert sig_prefix8(sig2) == sig_prefix8(sig3)
+        assert sig_prefix8(sig3) == sig_prefix8(sig_missing)
+
+        let bh1: codec.Key = make_key(0x01u8, 200u64)
+        let bh2: codec.Key = make_key(0x02u8, 201u64)
+        let d1: [u8; 2] = [1u8, 1u8]
+        let d2: [u8; 2] = [2u8, 2u8]
+        let d3: [u8; 2] = [3u8, 3u8]
+        let raw1: Vec<u8> = build_legacy_tx(sig1, payer, dest, codec.SYSTEM_PROGRAM_ID, bh1, d1[0..2])
+        let raw2: Vec<u8> = build_legacy_tx(sig2, payer, dest, codec.SYSTEM_PROGRAM_ID, bh1, d2[0..2])
+        let raw3: Vec<u8> = build_legacy_tx(sig3, payer, dest, codec.SYSTEM_PROGRAM_ID, bh2, d3[0..2])
+
+        h.put_block(StoredBlockRecord {
+            slot: 200u64,
+            parent_slot: 199u64,
+            blockhash: bh1,
+            parent_blockhash: make_key(0x01u8, 199u64),
+            block_time: .Some(1_790_000_200i64),
+            block_height: 200u64,
+            total_tx_count: 2u32,
+            generation: 0u32,
+            txs: [
+                StoredTxRecord { rank: 0u32, signature: sig1, raw_tx: raw1.clone(), has_memo: false },
+                StoredTxRecord { rank: 1u32, signature: sig2, raw_tx: raw2.clone(), has_memo: false },
+            ],
+        }, [(payer, [0u32, 1u32])])?
+
+        h.put_block(StoredBlockRecord {
+            slot: 201u64,
+            parent_slot: 200u64,
+            blockhash: bh2,
+            parent_blockhash: bh1,
+            block_time: .Some(1_790_000_201i64),
+            block_height: 201u64,
+            total_tx_count: 1u32,
+            generation: 0u32,
+            txs: [
+                StoredTxRecord { rank: 0u32, signature: sig3, raw_tx: raw3.clone(), has_memo: false },
+            ],
+        }, [(payer, [0u32])])?
+
+        // Verify all 3 colliding prefixes resolve to their exact transaction, and 4th returns .None!
+        let .Some((s1, t1)) = h.get_tx_by_sig(sig1, true)? else { assert false; return }
+        assert s1 == 200u64 && t1.rank == 0u32 && t1.raw_tx == raw1
+        let .Some((s2, t2)) = h.get_tx_by_sig(sig2, true)? else { assert false; return }
+        assert s2 == 200u64 && t2.rank == 1u32 && t2.raw_tx == raw2
+        let .Some((s3, t3)) = h.get_tx_by_sig(sig3, true)? else { assert false; return }
+        assert s3 == 201u64 && t3.rank == 0u32 && t3.raw_tx == raw3
+        assert h.get_tx_by_sig(sig_missing, true)? is .None
+
+        // Reopen from disk and re-verify!
+        let h2: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        let .Some((r1, rt1)) = h2.get_tx_by_sig(sig1, true)? else { assert false; return }
+        assert r1 == 200u64 && rt1.raw_tx == raw1
+        let .Some((r2, rt2)) = h2.get_tx_by_sig(sig2, true)? else { assert false; return }
+        assert r2 == 200u64 && rt2.raw_tx == raw2
+        assert h2.get_tx_by_sig(sig_missing, true)? is .None
+    }
+}
+
+test "fork block replacement increments generation and prevents stale fork tx, list, result, and effect leaks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-fork-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        let addr_a: codec.Key = make_key(0xA1u8, 1u64)
+        let addr_b: codec.Key = make_key(0xB2u8, 2u64)
+
+        // Generation 1 at slot 100: touches BOTH addr_a and addr_b.
+        let (blk_old, touched_old, sig_old_1, sig_old_2) = make_simple_block(100u64, 99u64, 0x01u8, addr_a, addr_b)
+        let bh_old: codec.Key = blk_old.blockhash
+        h.put_block(blk_old, touched_old)?
+        confirm_two_peers(mut h, 100u64, bh_old, sig_old_1, .None)
+        confirm_two_peers(mut h, 100u64, bh_old, sig_old_2, .None)
+        h.put_effects(100u64, 1u32, TxEffect {
+            fee: 5_000u64,
+            err_json: .None,
+            pre_balances: [100_000u64],
+            post_balances: [95_000u64],
+            pre_token_balances_json: "[]",
+            post_token_balances_json: "[]",
+            log_messages: .None,
+            inner_instructions_json: .None,
+            compute_units: .Some(1200u64),
+            return_data_json: .None,
+            verified: true,
+        })?
+
+        assert h.get_tx_result(100u64, bh_old, 1u32) == TxResultState.Ok
+        assert h.get_effects(100u64, 1u32)? is .Some(_)
+
+        // Generation 2 replaces slot 100 with a new fork blockhash touching ONLY addr_a!
+        let bh_new: codec.Key = make_key(0x77u8, 100u64)
+        let sig_new: codec.Signature = make_sig(100u64, 1u32, 0x88u8)
+        let nd: [u8; 4] = [9u8, 9u8, 9u8, 9u8]
+        let raw_new: Vec<u8> = build_legacy_tx(sig_new, addr_a, addr_a, codec.SYSTEM_PROGRAM_ID, bh_new, nd[0..4])
+        h.put_block(StoredBlockRecord {
+            slot: 100u64,
+            parent_slot: 99u64,
+            blockhash: bh_new,
+            parent_blockhash: make_key(0x01u8, 99u64),
+            block_time: .Some(1_790_000_100i64),
+            block_height: 0u64,
+            total_tx_count: 2u32,
+            generation: 0u32,
+            txs: [StoredTxRecord { rank: 1u32, signature: sig_new, raw_tx: raw_new.clone(), has_memo: false }],
+        }, [(addr_a, [1u32])])?
+
+        // Old fork block, txs, results, effects, and address entries MUST NOT leak!
+        let .Some(got) = h.get_block(100u64)? else { assert false; return }
+        assert got.generation == 2u32
+        assert got.blockhash == bh_new
+        assert got.txs.len() == 1u64
+        assert got.txs[0].signature == sig_new
+
+        assert h.get_tx_by_sig(sig_old_1, true)? is .None
+        assert h.get_tx_by_sig(sig_old_2, true)? is .None
+        let .Some((s_new, tx_new)) = h.get_tx_by_sig(sig_new, true)? else { assert false; return }
+        assert s_new == 100u64 && tx_new.raw_tx == raw_new
+
+        assert h.get_tx_result(100u64, bh_old, 1u32) == TxResultState.Unknown
+        assert h.get_tx_result(100u64, bh_new, 1u32) == TxResultState.Unknown
+        assert h.get_effects(100u64, 1u32)? is .None
+
+        confirm_two_peers(mut h, 100u64, bh_new, sig_new, .None)
+        let page_a: SignaturePage = h.signatures_for_address(addr_a, .None, .None, 10u64)?
+        assert page_a.entries.len() == 1u64
+        assert page_a.entries[0].signature == sig_new
+        let page_b: SignaturePage = h.signatures_for_address(addr_b, .None, .None, 10u64)?
+        assert page_b.entries.is_empty()
+
+        // Parent-link fork abandonment: 101 -> 100, 102 -> 101, then canonical 103 -> 100 leaves 101 & 102 behind!
+        let (b101, t101, s101_1, _) = make_simple_block(101u64, 100u64, 0x02u8, addr_a, addr_b)
+        let (b102, t102, _, _) = make_simple_block(102u64, 101u64, 0x02u8, addr_a, addr_b)
+        let (b103, t103, s103_1, s103_2) = make_simple_block(103u64, 100u64, 0x03u8, addr_a, addr_b)
+        let bh103: codec.Key = b103.blockhash
+        h.put_block(b101, t101)?
+        h.put_block(b102, t102)?
+        h.put_block(b103, t103)?
+        confirm_two_peers(mut h, 103u64, bh103, s103_1, .None)
+        confirm_two_peers(mut h, 103u64, bh103, s103_2, .None)
+
+        assert h.slot_state(101u64) == SlotState.Skipped
+        assert h.slot_state(102u64) == SlotState.Skipped
+        assert h.slot_state(103u64) == SlotState.Recorded
+        assert h.get_block(101u64)? is .None
+        assert h.get_tx_by_sig(s101_1, true)? is .None
+        let range: Vec<u64> = h.blocks_in_range(100u64, 103u64, 10u64)?
+        assert range == [100u64, 103u64]
+    }
+}
+
+test "2-peer results quorum, MOST_PEERS=4 contradiction cap, blockhash fork check, settled/deadline progression, and persistence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-res-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+        let err_custom1: str = "{\"InstructionError\":[0,{\"Custom\":1}]}"
+
+        // Block 1000 with 4 non-vote txs (ranks 0, 1, 2, 3).
+        let bh: codec.Key = make_key(0x44u8, 1000u64)
+        let wrong_bh: codec.Key = make_key(0x99u8, 1000u64)
+        let s0: codec.Signature = make_sig(1000u64, 0u32, 1u8)
+        let s1: codec.Signature = make_sig(1000u64, 1u32, 2u8)
+        let s2: codec.Signature = make_sig(1000u64, 2u32, 3u8)
+        let s3: codec.Signature = make_sig(1000u64, 3u32, 4u8)
+        let d: [u8; 2] = [1u8, 2u8]
+        h.put_block(StoredBlockRecord {
+            slot: 1000u64,
+            parent_slot: 999u64,
+            blockhash: bh,
+            parent_blockhash: make_key(0x44u8, 999u64),
+            block_time: .Some(1_790_001_000i64),
+            block_height: 900u64,
+            total_tx_count: 4u32,
+            generation: 0u32,
+            txs: [
+                StoredTxRecord { rank: 0u32, signature: s0, raw_tx: build_legacy_tx(s0, a, b, codec.SYSTEM_PROGRAM_ID, bh, d[0..2]), has_memo: false },
+                StoredTxRecord { rank: 1u32, signature: s1, raw_tx: build_legacy_tx(s1, a, b, codec.SYSTEM_PROGRAM_ID, bh, d[0..2]), has_memo: false },
+                StoredTxRecord { rank: 2u32, signature: s2, raw_tx: build_legacy_tx(s2, a, b, codec.SYSTEM_PROGRAM_ID, bh, d[0..2]), has_memo: false },
+                StoredTxRecord { rank: 3u32, signature: s3, raw_tx: build_legacy_tx(s3, a, b, codec.SYSTEM_PROGRAM_ID, bh, d[0..2]), has_memo: false },
+            ],
+        }, [(a, [0u32, 1u32, 2u32, 3u32])])?
+
+        // Matching `state/src/results.rs::settled_slot`, the very first recorded block above 0 anchors `settled_slot`.
+        assert h.settled_slot() == 1000u64
+        assert h.get_tx_result(1000u64, bh, 0u32) == TxResultState.Unknown
+
+        // 1 peer (even reporting twice!) -> STILL Unknown!
+        h.record_peer_result("peer-1", 1000u64, bh, sig_prefix20(s0), .None)
+        h.record_peer_result("peer-1", 1000u64, bh, sig_prefix20(s0), .None)
+        assert h.get_tx_result(1000u64, bh, 0u32) == TxResultState.Unknown
+
+        // 2nd distinct agreeing peer -> Confirmed Ok!
+        h.record_peer_result("peer-2", 1000u64, bh, sig_prefix20(s0), .None)
+        assert h.get_tx_result(1000u64, bh, 0u32) == TxResultState.Ok
+        // Wrong blockhash ALWAYS returns Unknown!
+        assert h.get_tx_result(1000u64, wrong_bh, 0u32) == TxResultState.Unknown
+
+        // Rank 1: 2 peers contradict, 3rd peer decides Err!
+        h.record_peer_result("peer-1", 1000u64, bh, sig_prefix20(s1), .None)
+        h.record_peer_result("peer-2", 1000u64, bh, sig_prefix20(s1), .Some(err_custom1.clone()))
+        assert h.get_tx_result(1000u64, bh, 1u32) == TxResultState.Unknown
+        h.record_peer_result("peer-3", 1000u64, bh, sig_prefix20(s1), .Some(err_custom1.clone()))
+        assert h.get_tx_result(1000u64, bh, 1u32) == TxResultState.Err { err_json: err_custom1.clone() }
+
+        // Rank 2: 2 peers agree on same deduped error string!
+        h.record_peer_result("peer-1", 1000u64, bh, sig_prefix20(s2), .Some(err_custom1.clone()))
+        h.record_peer_result("peer-2", 1000u64, bh, sig_prefix20(s2), .Some(err_custom1.clone()))
+        assert h.get_tx_result(1000u64, bh, 2u32) == TxResultState.Err { err_json: err_custom1.clone() }
+
+        // Rank 3: >= 4 distinct peers contradict -> permanently stays Unknown even if 5th peer arrives!
+        h.record_peer_result("peer-1", 1000u64, bh, sig_prefix20(s3), .None)
+        h.record_peer_result("peer-2", 1000u64, bh, sig_prefix20(s3), .Some("\"AccountInUse\""))
+        h.record_peer_result("peer-3", 1000u64, bh, sig_prefix20(s3), .Some("\"AccountNotFound\""))
+        h.record_peer_result("peer-4", 1000u64, bh, sig_prefix20(s3), .Some(err_custom1.clone()))
+        assert h.get_tx_result(1000u64, bh, 3u32) == TxResultState.Unknown
+        // 5th peer matches peer-1 -> STILL Unknown because >= MOST_PEERS (4) already contradicted!
+        h.record_peer_result("peer-5", 1000u64, bh, sig_prefix20(s3), .None)
+        assert h.get_tx_result(1000u64, bh, 3u32) == TxResultState.Unknown
+
+        // Now block 1000 is fully resolved (3 confirmed + 1 disputed-locked) -> settled_slot == 1000!
+        assert h.settled_slot() == 1000u64
+        assert h.deadline_slot() == 1000u64
+
+        // Add block 1001 (unsettled) and block 1002 (settled): settled stays at 1000 until 1001 settles!
+        let (b1001, t1001, s1001_1, s1001_2) = make_simple_block(1001u64, 1000u64, 0x05u8, a, b)
+        let bh1001: codec.Key = b1001.blockhash
+        let (b1002, t1002, s1002_1, s1002_2) = make_simple_block(1002u64, 1001u64, 0x05u8, a, b)
+        let bh1002: codec.Key = b1002.blockhash
+        h.put_block(b1001, t1001)?
+        h.put_block(b1002, t1002)?
+        confirm_two_peers(mut h, 1002u64, bh1002, s1002_1, .None)
+        confirm_two_peers(mut h, 1002u64, bh1002, s1002_2, .None)
+        assert h.settled_slot() == 1000u64
+
+        confirm_two_peers(mut h, 1001u64, bh1001, s1001_1, .None)
+        confirm_two_peers(mut h, 1001u64, bh1001, s1001_2, .None)
+        // Settled jumps 1000 -> 1002, while deadline holds at 1000!
+        assert h.settled_slot() == 1002u64
+        assert h.deadline_slot() == 1000u64
+        h.advance_deadline()
+        assert h.deadline_slot() == 1002u64
+
+        // Give up after 700 slots (`RESULTS_GIVEN_UP_SLOTS = 700`):
+        let (b1003, t1003, _, _) = make_simple_block(1003u64, 1002u64, 0x06u8, a, b) // left unsettled
+        let (b1004, t1004, s1004_1, s1004_2) = make_simple_block(1004u64, 1003u64, 0x06u8, a, b)
+        let bh1004: codec.Key = b1004.blockhash
+        let (b1704, t1704, _, _) = make_simple_block(1704u64, 1703u64, 0x06u8, a, b)
+        h.put_block(b1003, t1003)?
+        h.put_block(b1004, t1004)?
+        confirm_two_peers(mut h, 1004u64, bh1004, s1004_1, .None)
+        confirm_two_peers(mut h, 1004u64, bh1004, s1004_2, .None)
+        assert h.settled_slot() == 1002u64
+        // At tip = 1704, given_up = 1704 - 700 = 1004 -> passes over unsettled 1003 and reaches 1004!
+        h.put_block(b1704, t1704)?
+        assert h.settled_slot() == 1004u64
+
+        // Persist and reopen: all compact results & settled_slot survive!
+        h.flush()?
+        let h2: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert h2.get_tx_result(1000u64, bh, 0u32) == TxResultState.Ok
+        assert h2.get_tx_result(1000u64, bh, 1u32) == TxResultState.Err { err_json: err_custom1.clone() }
+        assert h2.get_tx_result(1000u64, bh, 2u32) == TxResultState.Err { err_json: err_custom1 }
+        assert h2.get_tx_result(1000u64, bh, 3u32) == TxResultState.Unknown
+        assert h2.get_tx_result(1000u64, wrong_bh, 0u32) == TxResultState.Unknown
+        assert h2.settled_slot() == 1004u64
+    }
+}
+
+test "multi-volume signatures_for_address traverses before/until/limit across volumes, excludes unverified, extracts memos, and refuses unknown before" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-multivol-")?
+        defer tmp.close_quiet()
+
+        // 10 slots per volume -> slots 100..=135 span 4 volumes: [100, 110, 120, 130]!
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 10u64)?
+        let addr_a: codec.Key = make_key(0xA1u8, 1u64)
+        let addr_b: codec.Key = make_key(0xB2u8, 2u64)
+
+        let expected_confirmed_sigs: Vec<codec.Signature> = []
+        let expected_unverified_count: u64 = 0u64
+        let sig_at_125_r1: codec.Signature = codec.Signature.zero()
+        let sig_at_108_r4: codec.Signature = codec.Signature.zero()
+
+        let slot: u64 = 100u64
+        while slot <= 135u64 {
+            let bh: codec.Key = make_key(0x33u8, slot)
+            let s1: codec.Signature = make_sig(slot, 1u32, 0x11u8)
+            let s2: codec.Signature = make_sig(slot, 4u32, 0x22u8)
+            let raw1: Vec<u8> = if slot == 120u64 {
+                build_v1_memo_tx(s1, addr_a, bh, "vol-memo")
+            } else {
+                let dd: [u8; 2] = [1u8, 0u8]
+                build_legacy_tx(s1, addr_a, addr_b, codec.SYSTEM_PROGRAM_ID, bh, dd[0..2])
+            }
+            let dd2: [u8; 2] = [2u8, 0u8]
+            let raw2: Vec<u8> = build_legacy_tx(s2, addr_a, addr_b, codec.SYSTEM_PROGRAM_ID, bh, dd2[0..2])
+
+            h.put_block(StoredBlockRecord {
+                slot,
+                parent_slot: slot - 1u64,
+                blockhash: bh,
+                parent_blockhash: make_key(0x33u8, slot - 1u64),
+                block_time: .Some(1_790_000_000i64 + slot.cast_signed()),
+                block_height: 0u64,
+                total_tx_count: 5u32,
+                generation: 0u32,
+                txs: [
+                    StoredTxRecord { rank: 1u32, signature: s1, raw_tx: raw1, has_memo: false },
+                    StoredTxRecord { rank: 4u32, signature: s2, raw_tx: raw2, has_memo: false },
+                ],
+            }, [(addr_a, [1u32, 4u32]), (addr_b, [4u32])])?
+
+            // Leave slot 115 rank 4 and slot 125 rank 4 UNVERIFIED; confirm all others!
+            confirm_two_peers(mut h, slot, bh, s1, .None)
+            if slot == 115u64 || slot == 125u64 {
+                expected_unverified_count = expected_unverified_count + 1u64
+            } else {
+                let err_opt: Option<str> = if slot == 112u64 { .Some("\"InsufficientFundsForFee\"") } else { .None }
+                confirm_two_peers(mut h, slot, bh, s2, err_opt)
+            }
+            if slot == 125u64 {
+                sig_at_125_r1 = s1
+            }
+            if slot == 108u64 {
+                sig_at_108_r4 = s2
+            }
+            slot = slot + 1u64
+        }
+        h.flush()?
+
+        assert h.volume_count() == 4u64
+        assert h.volume_starts() == [100u64, 110u64, 120u64, 130u64]
+
+        // Full query across all 4 volumes: 36 * 2 - 2 unverified = 70 confirmed entries, 2 unverified!
+        let full: SignaturePage = h.signatures_for_address(addr_a, .None, .None, 200u64)?
+        assert full.entries.len() == 70u64
+        assert full.unverified_signatures.len() == expected_unverified_count
+
+        // Only the 1 memo block (slot 120) should have been unpacked during the 70-tx scan!
+        assert h.cache_misses() == 1u64
+
+        // Verify strict descending `(slot, rank)` order, zero duplicates, memo on slot 120, error on slot 112.
+        let saw_memo: bool = false
+        let saw_err: bool = false
+        let i: u64 = 0u64
+        while i < full.entries.len() {
+            let e: SignatureEntry = full.entries[i]
+            assert e.confirmed
+            if i > 0u64 {
+                let prev: SignatureEntry = full.entries[i - 1u64]
+                assert prev.slot > e.slot || (prev.slot == e.slot && prev.rank > e.rank)
+            }
+            if e.slot == 120u64 && e.rank == 1u32 {
+                assert e.memo == .Some("[8] vol-memo")
+                saw_memo = true
+            }
+            if e.slot == 112u64 && e.rank == 4u32 {
+                assert e.err_json == .Some("\"InsufficientFundsForFee\"")
+                saw_err = true
+            }
+            expected_confirmed_sigs.push(e.signature)
+            i = i + 1u64
+        }
+        assert saw_memo
+        assert saw_err
+
+        // Paginate in pages of 7 across volume boundaries -> exact same 70 signatures, zero dups, zero gaps!
+        let paginated: Vec<codec.Signature> = []
+        let cursor: Option<codec.Signature> = .None
+        while true {
+            let pg: SignaturePage = h.signatures_for_address(addr_a, cursor, .None, 7u64)?
+            if pg.entries.is_empty() {
+                break
+            }
+            let j: u64 = 0u64
+            while j < pg.entries.len() {
+                paginated.push(pg.entries[j].signature)
+                j = j + 1u64
+            }
+            cursor = .Some(pg.entries[pg.entries.len() - 1u64].signature)
+        }
+        assert paginated == expected_confirmed_sigs
+
+        // Bounded range with `before` and `until` across volume boundaries (vol_120 -> vol_110 -> vol_100):
+        let ranged: SignaturePage = h.signatures_for_address(addr_a, .Some(sig_at_125_r1), .Some(sig_at_108_r4), 100u64)?
+        assert !ranged.entries.is_empty()
+        assert ranged.entries[0].slot == 124u64 && ranged.entries[0].rank == 4u32
+        let last_r: SignatureEntry = ranged.entries[ranged.entries.len() - 1u64]
+        assert last_r.slot == 109u64 && last_r.rank == 1u32
+
+        // Unknown `before` cursor MUST be refused with `InvalidCursor`!
+        let bogus_sig: codec.Signature = make_sig(999_999u64, 0u32, 0xffu8)
+        let bad_cursor: bool = try {
+            let _ = h.signatures_for_address(addr_a, .Some(bogus_sig), .None, 10u64)?
+            false
+        } catch {
+            HistoryError.InvalidCursor { .. } => true,
+            _ => false,
+        }
+        assert bad_cursor
+
+        // Reopen from disk and verify sealed + active volumes return the exact same 70 entries!
+        let h2: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert h2.volume_starts() == [100u64, 110u64, 120u64, 130u64]
+        let full2: SignaturePage = h2.signatures_for_address(addr_a, .None, .None, 200u64)?
+        assert full2.entries.len() == 70u64
+        assert full2.unverified_signatures.len() == expected_unverified_count
+    }
+}
+
+test "missing or damaged middle volume logs warning, opens cleanly, updates first_slot, and refuses VolumeGap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-gap-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 10u64)?
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+
+        // Populate 3 volumes: vol_100, vol_110, vol_120.
+        let slot: u64 = 100u64
+        while slot <= 125u64 {
+            let (blk, touched, s1, s2) = make_simple_block(slot, slot - 1u64, 0x09u8, a, b)
+            let bh: codec.Key = blk.blockhash
+            h.put_block(blk, touched)?
+            confirm_two_peers(mut h, slot, bh, s1, .None)
+            confirm_two_peers(mut h, slot, bh, s2, .None)
+            slot = slot + 1u64
+        }
+        h.flush()?
+
+        // Delete middle volume vol_110 completely on disk!
+        std.sys.Fs.remove_tree(volume_dir_path(tmp.path(), 110u64))?
+
+        // Store MUST open cleanly WITHOUT failing, log warnings, and update first_slot to 120!
+        let h2: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert !h2.warnings().is_empty()
+        assert h2.first_available_slot() == 120u64
+        assert h2.slot_state(125u64) == SlotState.Recorded
+        assert h2.slot_state(115u64) == SlotState.Missing
+        assert h2.slot_state(105u64) == SlotState.CleanedUp
+        assert h2.get_block(125u64)? is .Some(_)
+        assert h2.get_block(115u64)? is .None
+        assert h2.get_block(105u64)? is .None
+
+        // Query satisfied entirely within intact vol_120 succeeds!
+        let small: SignaturePage = h2.signatures_for_address(a, .None, .None, 3u64)?
+        assert small.entries.len() == 3u64
+
+        // Query crossing into missing vol_110 MUST fail with VolumeGap { missing_from: 110 } — NEVER silently skip to vol_100!
+        let got_gap: bool = try {
+            let _ = h2.signatures_for_address(a, .None, .None, 50u64)?
+            false
+        } catch {
+            HistoryError.VolumeGap { missing_from } => missing_from == 110u64,
+            _ => false,
+        }
+        assert got_gap
+
+        // Now corrupt 1 byte in vol_120/bodies.bin and verify open catches bit-flip via CRC32C without crashing!
+        let bpath: str = std.path.join(volume_dir_path(tmp.path(), 120u64), "bodies.bin")
+        let bbytes: Vec<u8> = std.sys.Fs.read(bpath)?
+        bbytes[0] = bbytes[0] ^ 0xffu8
+        std.sys.Fs.write(bpath, bbytes)?
+
+        let h3: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert h3.warnings().len() >= 2u64
+        assert h3.get_block(125u64)? is .None
+    }
+}
+
+test "SlotState, blocks_in_range hole detection, and block_height_at with bank anchors and skipped slots" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-chain-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+
+        // Anchor at slot 1000 -> height 700, tx_count 50_000.
+        h.note_bank_anchor(1000u64, 700u64, 50_000u64)?
+        assert h.block_height_at(1000u64) == .Some(700u64)
+
+        // Blocks: 1001 (parent 1000), 1004 (parent 1001 -> 1002 & 1003 skipped!), 1005 (parent 1004).
+        let (b1, t1, _, _) = make_simple_block(1001u64, 1000u64, 0x01u8, a, b)
+        let (b4, t4, _, _) = make_simple_block(1004u64, 1001u64, 0x01u8, a, b)
+        let (b5, t5, _, _) = make_simple_block(1005u64, 1004u64, 0x01u8, a, b)
+        h.put_block(b1, t1)?
+        h.put_block(b4, t4)?
+        h.put_block(b5, t5)?
+
+        assert h.slot_state(950u64) == SlotState.CleanedUp
+        assert h.slot_state(1001u64) == SlotState.Recorded
+        assert h.slot_state(1002u64) == SlotState.Skipped
+        assert h.slot_state(1003u64) == SlotState.Skipped
+        assert h.slot_state(1004u64) == SlotState.Recorded
+        assert h.slot_state(1006u64) == SlotState.Missing
+
+        assert h.block_height_at(1001u64) == .Some(701u64)
+        assert h.block_height_at(1002u64) == .Some(701u64) // skipped slot inherits parent height!
+        assert h.block_height_at(1003u64) == .Some(701u64)
+        assert h.block_height_at(1004u64) == .Some(702u64)
+        assert h.block_height_at(1005u64) == .Some(703u64)
+        assert h.block_height_at(1006u64) == .None
+
+        let range_ok: Vec<u64> = h.blocks_in_range(1001u64, 1005u64, 10u64)?
+        assert range_ok == [1001u64, 1004u64, 1005u64]
+
+        // Introduce a missing-block hole (1006..1009 missing; 1010 has parent 1009):
+        let (b10, t10, _, _) = make_simple_block(1010u64, 1009u64, 0x01u8, a, b)
+        h.put_block(b10, t10)?
+        assert h.slot_state(1007u64) == SlotState.Missing
+        assert h.block_height_at(1010u64) == .None // hole cuts height!
+
+        // blocks_in_range MUST refuse ranges containing a missing-block hole!
+        let hole_refused: bool = try {
+            let _ = h.blocks_in_range(1001u64, 1010u64, 20u64)?
+            false
+        } catch {
+            HistoryError.VolumeGap { missing_from } => missing_from == 1006u64,
+            _ => false,
+        }
+        assert hole_refused
+    }
+}
+
+test "layers: what was counted already costs one record, and only corrected heights have all rows written again" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-layer-anchor-")?
+        defer tmp.close_quiet()
+        let h: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+        h.note_bank_anchor(1000u64, 700u64, 50_000u64)?
+        for s in 1001u64..1011u64 {
+            let (block, touched, _, _) = make_simple_block(s, s - 1u64, 0x01u8, a, b)
+            h.put_block(block, touched)?
+        }
+
+        let same = h.prepare_layer_anchor_offlock(1005u64, 705u64, h.transaction_count_at(1005u64) ?? 0u64)?
+        assert same is .Delta { .. }
+        let _ = h.finish_history_sync(flush_pending_history_sync_offlock(move same)?)
+
+        // After a hole nobody knows the heights, until a layer says one.
+        for s in 1020u64..1023u64 {
+            let (block, touched, _, _) = make_simple_block(s, s - 1u64, 0x01u8, a, b)
+            h.put_block(block, touched)?
+        }
+        assert h.block_height_at(1022u64) is .None
+        let told = h.prepare_layer_anchor_offlock(1021u64, 719u64, 60_000u64)?
+        assert told is .Meta { .. }
+        let _ = h.finish_history_sync(flush_pending_history_sync_offlock(move told)?)
+        assert h.block_height_at(1020u64) == .Some(718u64) && h.block_height_at(1022u64) == .Some(720u64)
+
+        let next = h.prepare_layer_anchor_offlock(1022u64, 720u64, h.transaction_count_at(1022u64) ?? 0u64)?
+        assert next is .Delta { .. }
+        let _ = h.finish_history_sync(flush_pending_history_sync_offlock(move next)?)
+
+        let again: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert again.block_height_at(1010u64) == .Some(710u64)
+        assert again.block_height_at(1020u64) == .Some(718u64) && again.block_height_at(1022u64) == .Some(720u64)
+        assert again.transaction_count_at(1022u64) == h.transaction_count_at(1022u64)
+    }
+}
+
+test "closed ALT persistence survives reopen and older volume eviction, then drops with its volume" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-alt-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 10u64)?
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+        let alt_addr: codec.Key = make_key(0xC3u8, 99u64)
+        let alt_keys: Vec<codec.Key> = [make_key(0xD1u8, 1u64), make_key(0xD2u8, 2u64), make_key(0xD3u8, 3u64)]
+
+        // Populate vol_100 and vol_110; close ALT while vol_110 is newest!
+        let s: u64 = 100u64
+        while s <= 115u64 {
+            let (blk, touched, _, _) = make_simple_block(s, s - 1u64, 0x04u8, a, b)
+            h.put_block(blk, touched)?
+            s = s + 1u64
+        }
+        h.save_closed_alt(alt_addr, alt_keys.clone())?
+        assert h.get_closed_alt(alt_addr) == .Some(alt_keys.clone())
+
+        // Continue into vol_120 and vol_130.
+        while s <= 135u64 {
+            let (blk, touched, _, _) = make_simple_block(s, s - 1u64, 0x04u8, a, b)
+            h.put_block(blk, touched)?
+            s = s + 1u64
+        }
+
+        // Reopen: closed ALT persists!
+        let h2: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert h2.get_closed_alt(alt_addr) == .Some(alt_keys.clone())
+
+        // Evict vol_100 -> ALT was stored in vol_110 so it STILL resolves!
+        assert h2.drop_oldest_volume()? == .Some(110u64)
+        assert h2.get_closed_alt(alt_addr) == .Some(alt_keys.clone())
+
+        // Evict vol_110 -> all blocks at or before closing are gone, so ALT goes with vol_110!
+        assert h2.drop_oldest_volume()? == .Some(120u64)
+        assert h2.get_closed_alt(alt_addr) is .None
+
+        let h3: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert h3.get_closed_alt(alt_addr) is .None
+    }
+}
+
+test "24h effects store drops oldest effects (>8 volumes) before evicting packed blocks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-eff-")?
+        defer tmp.close_quiet()
+
+        // 10 volumes: vol_100 .. vol_190 (volume_slots = 10), floor = 50 GiB.
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(tmp.path(), 50u64, 10u64)?
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+
+        let v: u64 = 0u64
+        while v < 10u64 {
+            let slot: u64 = 100u64 + v * 10u64
+            let (blk, touched, _, _) = make_simple_block(slot, slot - 1u64, 0x07u8, a, b)
+            h.put_block(blk, touched)?
+            h.put_effects(slot, 1u32, TxEffect {
+                fee: 5_000u64 + v,
+                err_json: if v == 0u64 { .Some("\"InstructionError\"") } else { .None },
+                pre_balances: [1_000_000u64, 500_000u64],
+                post_balances: [995_000u64, 500_000u64],
+                pre_token_balances_json: "[{\"accountIndex\":1}]",
+                post_token_balances_json: "[{\"accountIndex\":1}]",
+                log_messages: .Some(["Program 11111111111111111111111111111111 invoke [1]", "Program success"]),
+                inner_instructions_json: .Some("[]"),
+                compute_units: .Some(1500u64 + v),
+                return_data_json: .Some("{\"data\":[\"AA==\",\"base64\"]}"),
+                verified: true,
+            })?
+            v = v + 1u64
+        }
+        assert h.volume_count() == 10u64
+
+        // Reopen and verify all TxEffect fields survived zstd persistence!
+        let h2: HistoryStore = HistoryStore.open(tmp.path(), 50u64)?
+        let .Some(e0) = h2.get_effects(100u64, 1u32)? else { assert false; return }
+        assert e0.fee == 5_000u64
+        assert e0.err_json == .Some("\"InstructionError\"")
+        assert e0.pre_balances == [1_000_000u64, 500_000u64]
+        assert e0.post_balances == [995_000u64, 500_000u64]
+        assert e0.compute_units == .Some(1500u64)
+        assert e0.verified
+
+        // Low free space: 1st eviction drops ONLY vol_100 effects (>8 newest volumes), keeping vol_100 blocks intact!
+        assert h2.evict_oldest_volume_with_free_bytes(1024u64)?
+        assert h2.volume_count() == 10u64
+        assert h2.get_effects(100u64, 1u32)? is .None
+        assert h2.get_block(100u64)? is .Some(_)
+        assert h2.get_effects(110u64, 1u32)? is .Some(_)
+
+        // 2nd eviction drops ONLY vol_110 effects!
+        assert h2.evict_oldest_volume_with_free_bytes(1024u64)?
+        assert h2.volume_count() == 10u64
+        assert h2.get_effects(110u64, 1u32)? is .None
+        assert h2.get_block(110u64)? is .Some(_)
+        assert h2.get_effects(120u64, 1u32)? is .Some(_)
+
+        // 3rd eviction: only newest 8 volumes have effects -> now evicts entire vol_100 & advances first_slot to 110!
+        assert h2.evict_oldest_volume_with_free_bytes(1024u64)?
+        assert h2.volume_count() == 9u64
+        assert h2.first_available_slot() == 110u64
+        assert h2.get_block(100u64)? is .None
+        assert h2.slot_state(100u64) == SlotState.CleanedUp
+        assert !std.sys.Fs.exists(volume_dir_path(tmp.path(), 100u64))?
+    }
+}
+
+test "volume eviction honors safe.file_link_count hard-link guard and real safe.available_bytes_for_user" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-evict-")?
+        defer tmp.close_quiet()
+
+        // Huge free_gb_floor (10_000_000 GiB) guarantees real `safe.available_bytes_for_user` < floor!
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(tmp.path(), 10_000_000u64, 10u64)?
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+
+        let slot: u64 = 100u64
+        while slot <= 125u64 {
+            let (blk, touched, _, _) = make_simple_block(slot, slot - 1u64, 0x08u8, a, b)
+            h.put_block(blk, touched)?
+            slot = slot + 1u64
+        }
+        assert h.volume_starts() == [100u64, 110u64, 120u64]
+
+        // Create hard links to all files in vol_100/ simulating a hard-linked snapshot copy!
+        let backup_dir: str = std.path.join(tmp.path(), "hardlink_backup")
+        std.sys.Fs.make_dir_all(backup_dir)?
+        let v100_dir: str = volume_dir_path(tmp.path(), 100u64)
+        let files: Vec<std.sys.DirEntry> = std.sys.Fs.list(v100_dir)?
+        let fi: u64 = 0u64
+        while fi < files.len() {
+            let src: str = std.path.join(v100_dir, files[fi].name)
+            let dst: str = std.path.join(backup_dir, files[fi].name)
+            std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str(dst))?
+            fi = fi + 1u64
+        }
+
+        // Eviction MUST refuse while hard links pin vol_100's disk space!
+        assert !h.evict_oldest_volume_if_needed()?
+        assert h.volume_starts() == [100u64, 110u64, 120u64]
+        assert !h.warnings().is_empty()
+
+        // Remove the hard-linked backup -> nlink returns to 1 -> eviction now succeeds!
+        std.sys.Fs.remove_tree(backup_dir)?
+        assert h.evict_oldest_volume_if_needed()?
+        assert h.volume_starts() == [110u64, 120u64]
+        assert h.first_available_slot() == 110u64
+        assert !std.sys.Fs.exists(v100_dir)?
+
+        // Late put_block for evicted slot 105 MUST NOT resurrect vol_100!
+        let (late_blk, late_touched, _, _) = make_simple_block(105u64, 104u64, 0x08u8, a, b)
+        h.put_block(late_blk, late_touched)?
+        assert h.volume_starts() == [110u64, 120u64]
+        assert h.get_block(105u64)? is .None
+
+        // Reopen confirms eviction and first_slot persisted durably!
+        let h2: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert h2.volume_starts() == [110u64, 120u64]
+        assert h2.first_available_slot() == 110u64
+        assert h2.slot_state(105u64) == SlotState.CleanedUp
+        assert h2.slot_state(110u64) == SlotState.Recorded
+        assert h2.get_block(110u64)? is .Some(_)
+    }
+}
+
+test "crash tail truncation recovery and orphan volume cleanup on reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-crash-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 10u64)?
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+        let (blk, touched, sig1, _) = make_simple_block(100u64, 99u64, 0x05u8, a, b)
+        let expected_raw: Vec<u8> = blk.txs[1].raw_tx.clone()
+        h.put_block(blk, touched)?
+
+        // Simulate crash leaving uncommitted trailing garbage bytes in heads.bin, names.bin, bodies.bin
+        // AND an orphan directory vol_9990 from an interrupted write/eviction!
+        let vdir: str = volume_dir_path(tmp.path(), 100u64)
+        let garbage: [u8; 17] = [0xdeu8; 17]
+        let _ = safe.append_and_sync(std.path.join(vdir, "heads.bin"), garbage[0..17])?
+        let _ = safe.append_and_sync(std.path.join(vdir, "names.bin"), garbage[0..17])?
+        let _ = safe.append_and_sync(std.path.join(vdir, "bodies.bin"), garbage[0..17])?
+
+        let orphan_dir: str = volume_dir_path(tmp.path(), 9990u64)
+        std.sys.Fs.make_dir_all(orphan_dir)?
+        let _ = safe.append_and_sync(std.path.join(orphan_dir, "heads.bin"), garbage[0..17])?
+
+        // Reopen truncates uncommitted crash tails via `safe.truncate_log_tail` and cleans up orphan vol_9990!
+        let h2: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        assert h2.warnings().is_empty()
+        assert !std.sys.Fs.exists(orphan_dir)?
+        let .Some((s, tx)) = h2.get_tx_by_sig(sig1, true)? else { assert false; return }
+        assert s == 100u64
+        assert tx.raw_tx == expected_raw
+    }
+}
+
+test "late block into sealed older volume, pre-block peer results, search_history flag, and unparseable raw tx fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-edge-")?
+        defer tmp.close_quiet()
+
+        let h: HistoryStore = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 10u64)?
+        let a: codec.Key = make_key(0xA1u8, 1u64)
+        let b: codec.Key = make_key(0xB2u8, 2u64)
+
+        // Write blocks in vol_100 (100, 101) and far newer vol_500 (500) so vol_100 is sealed
+        // and vol_100 is > 300 slots behind tip!
+        let (b100, t100, s100_1, s100_2) = make_simple_block(100u64, 99u64, 0x01u8, a, b)
+        let bh100: codec.Key = b100.blockhash
+        let (b500, t500, s500_1, s500_2) = make_simple_block(500u64, 499u64, 0x02u8, a, b)
+        let bh500: codec.Key = b500.blockhash
+        h.put_block(b100, t100)?
+        h.put_block(b500, t500)?
+        confirm_two_peers(mut h, 100u64, bh100, s100_1, .None)
+        confirm_two_peers(mut h, 100u64, bh100, s100_2, .None)
+        confirm_two_peers(mut h, 500u64, bh500, s500_1, .None)
+        confirm_two_peers(mut h, 500u64, bh500, s500_2, .None)
+
+        // `search_history = false` skips old vol_100 (> 300 slots behind tip), `search_history = true` finds it!
+        assert h.get_tx_by_sig(s500_1, false)? is .Some(_)
+        assert h.get_tx_by_sig(s100_1, false)? is .None
+        assert h.get_tx_by_sig(s100_1, true)? is .Some(_)
+
+        // Record 2-peer results for slot 105 BEFORE late block 105 arrives!
+        let bh105: codec.Key = make_key(0x55u8, 105u64)
+        let sig105: codec.Signature = make_sig(105u64, 2u32, 0x44u8)
+        let opaque_future_tx: Vec<u8> = [0x99u8, 0x01u8, 0x02u8, 0x03u8, 0xfeu8, 0xedu8]
+        confirm_two_peers(mut h, 105u64, bh105, sig105, .None)
+
+        // Now deliver late block 105 into ALREADY-SEALED vol_100 with an opaque future-version raw tx!
+        h.put_block(StoredBlockRecord {
+            slot: 105u64,
+            parent_slot: 100u64,
+            blockhash: bh105,
+            parent_blockhash: bh100,
+            block_time: .Some(1_790_000_105i64),
+            block_height: 0u64,
+            total_tx_count: 3u32,
+            generation: 0u32,
+            txs: [StoredTxRecord { rank: 2u32, signature: sig105, raw_tx: opaque_future_tx.clone(), has_memo: false }],
+        }, [(a, [2u32])])?
+
+        // Pre-block 2-peer quorum reconciled immediately on put_block!
+        assert h.get_tx_result(105u64, bh105, 2u32) == TxResultState.Ok
+        let .Some((s_late, tx_late)) = h.get_tx_by_sig(sig105, true)? else { assert false; return }
+        assert s_late == 105u64 && tx_late.rank == 2u32 && tx_late.raw_tx == opaque_future_tx
+
+        // Verify descending order includes late block 105 cleanly after reopen (mixed BSGS/BLSS + delta frames)!
+        let h2: HistoryStore = HistoryStore.open(tmp.path(), 0u64)?
+        let page: SignaturePage = h2.signatures_for_address(a, .None, .None, 10u64)?
+        assert page.entries.len() == 5u64
+        assert page.entries[0].slot == 500u64
+        assert page.entries[1].slot == 500u64
+        assert page.entries[2].slot == 105u64
+        assert page.entries[3].slot == 100u64
+        assert page.entries[4].slot == 100u64
+
+        // free_gb_floor = 0 never evicts even with 0 simulated free bytes!
+        assert !h2.evict_oldest_volume_with_free_bytes(0u64)?
+        assert h2.volume_count() == 2u64
+    }
+}

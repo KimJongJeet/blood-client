@@ -1,0 +1,7 @@
+/// What the unary Geyser calls need from the hub.
+namespace streams
+
+/// The newest block that is final, as the subscribers have heard it.
+pub fn SubscriptionHub.root_slot(hub: SubscriptionHub) -> u64 {
+    hub.last_root_slot
+}

@@ -1,0 +1,612 @@
+/// Append-only Change Log (`BSCL` v1) + in-RAM key->location map + per-segment live-byte tracking.
+///
+/// Segment filenames: `log_<seg:08>.bin`.
+/// Record layout (101-byte fixed header + variable data + 4-byte CRC32C trailer):
+///   [0..4]     magic "BSCL"
+///   [4]        version u8 (= 1)
+///   [5]        flags u8 (bit 0 = closed tombstone, bit 1 = LZ4-compressed data)
+///   [6..8]     reserved [u8; 2]
+///   [8..16]    slot u64 LE
+///   [16..48]   key [u8; 32]
+///   [48..56]   lamports u64 LE
+///   [56..88]   owner [u8; 32]
+///   [88]       executable u8 (0 or 1)
+///   [89..97]   rent_epoch u64 LE
+///   [97..101]  stored_data_len u32 LE
+///   [101..101+N] payload (raw or pack.lz4_compress_prepended)
+///   [101+N..105+N] crc32c u32 LE over [0..101+N]
+namespace accounts
+
+pub const LOG_RECORD_MAGIC: [u8; 4] = [66u8, 83u8, 67u8, 76u8] // "BSCL"
+pub const LOG_RECORD_VERSION: u8 = 1u8
+pub const DEFAULT_LOG_SEGMENT_CAP: u64 = 1_073_741_824u64 // 1 GiB production cap
+pub const DEFAULT_GC_LIVE_RATIO_PCT: u64 = 50u64
+
+priv const LOG_HEADER_LEN: u64 = 101u64
+priv const LOG_TRAILER_LEN: u64 = 4u64
+priv const LOG_MIN_RECORD_LEN: u64 = 105u64
+priv const LOG_FLAG_CLOSED: u8 = 1u8
+priv const LOG_FLAG_LZ4: u8 = 2u8
+priv const LOG_MAX_STORED_DATA_LEN: u64 = 11_000_000u64
+priv const LOG_LZ4_MIN_DATA_LEN: u64 = 64u64
+
+/// In-RAM location of the newest Change Log version of an account key.
+@derive(Copy, Eq)
+pub struct LogLoc {
+    pub segment: u64
+    pub offset: u64
+    pub len: u32
+    pub closed: bool
+    pub slot: u64
+}
+
+/// Live-byte and total-byte accounting for one Change Log segment file.
+@derive(Copy, Eq)
+pub struct LogSegmentStats {
+    pub segment: u64
+    pub total_bytes: u64
+    pub live_bytes: u64
+    pub total_entries: u64
+    pub live_entries: u64
+}
+
+/// Canonical change-log segment filename: `log_<seg:08>.bin`.
+pub fn log_segment_filename(segment: u64) -> str {
+    let seg_str: str = format_u64_padded(segment, 8u64)
+    "log_${seg_str}.bin"
+}
+
+/// Parses `segment` ID from `log_<seg>.bin`.
+pub fn parse_log_segment_filename(name: str) -> Option<u64> {
+    if !name.starts_with("log_") || !name.ends_with(".bin") {
+        return .None
+    }
+    let body: str = name[4u64..(name.len() - 4u64)].clone()
+    if body.len() == 0u64 {
+        return .None
+    }
+    let seg: u64 = try {
+        std.num.parse_u64(body)?
+    } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    .Some(seg)
+}
+
+/// Encodes one account change (live update or closed tombstone) into `out`, returning record byte length.
+pub fn encode_log_record_into(
+    mut out: std.bytes.Bytes,
+    slot: u64,
+    key: codec.Key,
+    account: Option<codec.StoredAccount>,
+) -> u32 fails { AccountsError } {
+    let start_pos: u64 = out.len()
+    out.push_byte(LOG_RECORD_MAGIC[0])
+    out.push_byte(LOG_RECORD_MAGIC[1])
+    out.push_byte(LOG_RECORD_MAGIC[2])
+    out.push_byte(LOG_RECORD_MAGIC[3])
+    out.push_byte(LOG_RECORD_VERSION)
+
+    match account {
+        .Some(acc) => {
+            if acc.lamports == 0u64 {
+                // Normalize 0-lamport account to closed tombstone.
+                out.push_byte(LOG_FLAG_CLOSED)
+                out.push_byte(0u8)
+                out.push_byte(0u8)
+                out.push_u64_le(slot)
+                out.push_bytes(key.bytes)
+                out.push_u64_le(0u64)
+                out.push_bytes(codec.Key.zero().bytes)
+                out.push_byte(0u8)
+                out.push_u64_le(0u64)
+                out.push_u32_le(0u32)
+            } else {
+                let raw_data: [u8] = acc.data.view_of()
+                if raw_data.len() > codec.MAX_ACCOUNT_DATA_LEN {
+                    fail AccountsError.Corrupt { msg: "log record data exceeds 10 MiB limit" }
+                }
+                let use_lz4: bool = false
+                let compressed: Vec<u8> = Vec.new<u8>()
+                if raw_data.len() >= LOG_LZ4_MIN_DATA_LEN {
+                    compressed = pack.lz4_compress_prepended(raw_data)
+                    if compressed.len() < raw_data.len() {
+                        use_lz4 = true
+                    }
+                }
+                let payload: [u8] = if use_lz4 { compressed.view_of() } else { raw_data }
+                let flags: u8 = if use_lz4 { LOG_FLAG_LZ4 } else { 0u8 }
+                out.push_byte(flags)
+                out.push_byte(0u8)
+                out.push_byte(0u8)
+                out.push_u64_le(slot)
+                out.push_bytes(key.bytes)
+                out.push_u64_le(acc.lamports)
+                out.push_bytes(acc.owner.bytes)
+                out.push_byte(if acc.executable { 1u8 } else { 0u8 })
+                out.push_u64_le(acc.rent_epoch)
+                out.push_u32_le(payload.len().to_u32())
+                if payload.len() > 0u64 {
+                    out.push_bytes(payload)
+                }
+            }
+        },
+        .None => {
+            out.push_byte(LOG_FLAG_CLOSED)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_u64_le(slot)
+            out.push_bytes(key.bytes)
+            out.push_u64_le(0u64)
+            out.push_bytes(codec.Key.zero().bytes)
+            out.push_byte(0u8)
+            out.push_u64_le(0u64)
+            out.push_u32_le(0u32)
+        },
+    }
+
+    let crc: u32 = hash.crc32c(out.view_of()[start_pos..out.len()])
+    out.push_u32_le(crc)
+    (out.len() - start_pos).to_u32()
+}
+
+/// What a record says about its account, once every check of it has passed. `lamports` is 0 if the account is closed.
+@derive(Copy)
+priv struct LogRecordHead {
+    slot: u64
+    key: codec.Key
+    lamports: u64
+    payload_end: u64
+    is_lz4: bool
+}
+
+/// Checks a whole record without unpacking the account in it.
+priv fn check_log_record(raw: [u8]) -> LogRecordHead fails { AccountsError } {
+    if raw.len() < LOG_MIN_RECORD_LEN {
+        fail AccountsError.Corrupt { msg: "truncated change log record" }
+    }
+    if raw[0] != LOG_RECORD_MAGIC[0]
+        || raw[1] != LOG_RECORD_MAGIC[1]
+        || raw[2] != LOG_RECORD_MAGIC[2]
+        || raw[3] != LOG_RECORD_MAGIC[3]
+    {
+        fail AccountsError.Corrupt { msg: "change log record bad magic" }
+    }
+    if raw[4] != LOG_RECORD_VERSION {
+        fail AccountsError.Corrupt { msg: "change log record unsupported version" }
+    }
+    let flags: u8 = raw[5]
+    if (flags & (0xffu8 ^ (LOG_FLAG_CLOSED | LOG_FLAG_LZ4))) != 0u8 {
+        fail AccountsError.Corrupt { msg: "change log record unknown flags" }
+    }
+    if raw[6] != 0u8 || raw[7] != 0u8 {
+        fail AccountsError.Corrupt { msg: "change log record non-zero reserved bytes" }
+    }
+    let slot: u64 = std.bytes.load_u64_le(raw, 8u64)
+    let stored_data_len: u64 = std.bytes.load_u32_le(raw, 97u64).to_u64()
+    if stored_data_len > LOG_MAX_STORED_DATA_LEN {
+        fail AccountsError.Corrupt { msg: "change log record data length exceeds bound" }
+    }
+    let expected_total: u64 = LOG_HEADER_LEN + stored_data_len + LOG_TRAILER_LEN
+    if raw.len() != expected_total {
+        fail AccountsError.Corrupt { msg: "change log record length mismatch" }
+    }
+
+    let payload_end: u64 = LOG_HEADER_LEN + stored_data_len
+    let stored_crc: u32 = std.bytes.load_u32_le(raw, payload_end)
+    let computed_crc: u32 = hash.crc32c(raw[0u64..payload_end])
+    if computed_crc != stored_crc {
+        fail AccountsError.Corrupt { msg: "change log record CRC32C mismatch" }
+    }
+
+    let key_bytes: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        key_bytes[i] = raw[16u64 + i]
+        i += 1u64
+    }
+    let key = codec.Key { bytes: key_bytes }
+
+    let is_closed = (flags & LOG_FLAG_CLOSED) != 0u8
+    if is_closed && stored_data_len != 0u64 {
+        fail AccountsError.Corrupt { msg: "closed change log record carries non-empty data" }
+    }
+    let lamports: u64 = if is_closed { 0u64 } else { std.bytes.load_u64_le(raw, 48u64) }
+    if lamports > 0u64 && raw[88] > 1u8 {
+        fail AccountsError.Corrupt { msg: "invalid executable flag in change log record" }
+    }
+    LogRecordHead { slot, key, lamports, payload_end, is_lz4: (flags & LOG_FLAG_LZ4) != 0u8 }
+}
+
+/// Decodes and validates a single `BSCL` v1 log record from `raw`, returning `(slot, key, Option<StoredAccount>)`.
+pub fn decode_log_record(raw: [u8]) -> (u64, codec.Key, Option<codec.StoredAccount>) fails { AccountsError } {
+    let head = check_log_record(raw)?
+    let LogRecordHead { slot, key, lamports, payload_end, is_lz4 } = head
+    if lamports == 0u64 {
+        return (slot, key, .None)
+    }
+    let owner_bytes: [u8; 32] = [0u8; 32]
+    let j: u64 = 0u64
+    while j < 32u64 {
+        owner_bytes[j] = raw[56u64 + j]
+        j += 1u64
+    }
+    let exec_byte: u8 = raw[88]
+    let rent_epoch: u64 = std.bytes.load_u64_le(raw, 89u64)
+    let data_slice: [u8] = raw[LOG_HEADER_LEN..payload_end]
+    let data: Vec<u8> = if is_lz4 {
+        try {
+            pack.lz4_decompress_prepended(data_slice, codec.MAX_ACCOUNT_DATA_LEN)?
+        } catch {
+            _ => fail AccountsError.Corrupt { msg: "change log record LZ4 decompression failed" },
+        }
+    } else {
+        if payload_end - LOG_HEADER_LEN > codec.MAX_ACCOUNT_DATA_LEN {
+            fail AccountsError.Corrupt { msg: "change log raw data length exceeds 10 MiB" }
+        }
+        std.slice.to_vec(data_slice)
+    }
+
+    let acc = codec.StoredAccount {
+        lamports,
+        owner: codec.Key { bytes: owner_bytes },
+        executable: exec_byte == 1u8,
+        rent_epoch,
+        data: move data,
+    }
+    (slot, key, .Some(move acc))
+}
+
+/// Reads and decodes one Change Log record in a single `pread` (`read_exact_at`).
+pub fn read_log_record_at(
+    dir: str,
+    loc: LogLoc,
+) -> Option<codec.StoredAccount> needs { std.sys.Fs } fails { AccountsError } {
+    if loc.closed {
+        return .None
+    }
+    let path: str = std.path.join(dir, log_segment_filename(loc.segment))
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_accounts_error("open log segment for get", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read_exact_at(fd, loc.offset, loc.len.to_u64())?
+    } catch {
+        e => fail io_to_accounts_error("pread log record", e),
+    }
+    let (_slot, _key, acc_opt): (u64, codec.Key, Option<codec.StoredAccount>) = decode_log_record(raw.view_of())?
+    acc_opt
+}
+
+/// Reads and decodes multiple Change Log records within a single `segment`, opening the segment FD once.
+/// Adjacent duplicate `(offset, len)` entries reuse the previously decoded account without extra `pread`s.
+pub fn read_log_records_in_segment(
+    dir: str,
+    segment: u64,
+    locs: [(u64, u32)],
+) -> Vec<Option<codec.StoredAccount>> needs { std.sys.Fs } fails { AccountsError } {
+    let n: u64 = locs.len()
+    let out: Vec<Option<codec.StoredAccount>> = Vec.with_capacity<Option<codec.StoredAccount>>(n)
+    if n == 0u64 {
+        return out
+    }
+    let path: str = std.path.join(dir, log_segment_filename(segment))
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_accounts_error("open log segment for batch get", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let has_prev: bool = false
+    let prev_off: u64 = 0u64
+    let prev_len: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let (off, rec_len): (u64, u32) = locs[i]
+        if has_prev && off == prev_off && rec_len == prev_len {
+            out.push(clone_option_account(out[i - 1u64]))
+        } else {
+            let raw: Vec<u8> = try {
+                std.sys.Fs.read_exact_at(fd, off, rec_len.to_u64())?
+            } catch {
+                e => fail io_to_accounts_error("pread log record batch", e),
+            }
+            let (_slot, _key, acc_opt): (u64, codec.Key, Option<codec.StoredAccount>) =
+                decode_log_record(raw.view_of())?
+            out.push(move acc_opt)
+            has_prev = true
+            prev_off = off
+            prev_len = rec_len
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Streams and visits live Change Log records in a single `segment`, opening the segment FD once
+/// with O(1) memory overhead.
+pub fn visit_log_records_in_segment(
+    dir: str,
+    segment: u64,
+    items: [(u64, u32, codec.Key)],
+    visit: (codec.Key, codec.StoredAccount) -> () fails E,
+) needs { std.sys.Fs } fails { AccountsError, E } {
+    let n: u64 = items.len()
+    if n == 0u64 {
+        return
+    }
+    let path: str = std.path.join(dir, log_segment_filename(segment))
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_accounts_error("open log segment for scan", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let i: u64 = 0u64
+    while i < n {
+        let (off, rec_len, key): (u64, u32, codec.Key) = items[i]
+        let raw: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, off, rec_len.to_u64())?
+        } catch {
+            e => fail io_to_accounts_error("pread log record scan", e),
+        }
+        let (_slot, _k, acc_opt): (u64, codec.Key, Option<codec.StoredAccount>) =
+            decode_log_record(raw.view_of())?
+        if acc_opt is .Some(acc) {
+            if acc.lamports > 0u64 {
+                visit(key, acc)?
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Reads the exact raw record bytes at `loc` (used by log-segment GC to re-append live rows verbatim).
+pub fn read_log_record_raw(
+    dir: str,
+    loc: LogLoc,
+) -> Vec<u8> needs { std.sys.Fs } fails { AccountsError } {
+    let path: str = std.path.join(dir, log_segment_filename(loc.segment))
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_accounts_error("open log segment for raw read", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read_exact_at(fd, loc.offset, loc.len.to_u64())?
+    } catch {
+        e => fail io_to_accounts_error("pread raw log record", e),
+    }
+    // Validate integrity before re-appending during GC.
+    let (_slot, _key, _acc): (u64, codec.Key, Option<codec.StoredAccount>) = decode_log_record(raw.view_of())?
+    raw
+}
+
+/// Computes a `safe.FileChecksumEntry` for a sealed Change Log segment of exact length `expected_len`.
+pub fn checksum_log_segment(
+    dir: str,
+    segment: u64,
+    expected_len: u64,
+) -> safe.FileChecksumEntry needs { std.sys.Fs } fails { AccountsError } {
+    let name: str = log_segment_filename(segment)
+    let path: str = std.path.join(dir, name)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_accounts_error("open log segment for checksum", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail io_to_accounts_error("stat log segment for checksum", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len != expected_len {
+        fail AccountsError.Corrupt { msg: "sealed log segment length mismatch" }
+    }
+
+    let crc: u32 = 0u32
+    let b3 = hash.Blake3.new()
+    let pos: u64 = 0u64
+    let chunk: u64 = 262_144u64
+    while pos < expected_len {
+        let want: u64 = if expected_len - pos > chunk { chunk } else { expected_len - pos }
+        let buf: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, pos, want)?
+        } catch {
+            e => fail io_to_accounts_error("read log segment for checksum", e),
+        }
+        crc = hash.crc32c_update(crc, buf.view_of())
+        b3.update(buf.view_of())
+        pos += want
+    }
+    safe.FileChecksumEntry {
+        name,
+        len: expected_len,
+        crc32c: crc,
+        blake3: b3.finalize(),
+    }
+}
+
+/// Records a newly indexed `LogLoc` into `log_index` and updates per-segment live/total counters.
+pub fn index_insert_log_loc(
+    mut log_index: Map<codec.Key, LogLoc>,
+    mut segments: Map<u64, LogSegmentStats>,
+    key: codec.Key,
+    loc: LogLoc,
+    add_to_total: bool,
+) {
+    // Ensure target segment stats entry exists.
+    let seg_stats: LogSegmentStats = match segments.get_cloned(loc.segment) {
+        .Some(st) => st,
+        .None => LogSegmentStats {
+            segment: loc.segment,
+            total_bytes: 0u64,
+            live_bytes: 0u64,
+            total_entries: 0u64,
+            live_entries: 0u64,
+        },
+    }
+    if add_to_total {
+        seg_stats.total_bytes = seg_stats.total_bytes + loc.len.to_u64()
+        seg_stats.total_entries = seg_stats.total_entries + 1u64
+    }
+    seg_stats.live_bytes = seg_stats.live_bytes + loc.len.to_u64()
+    seg_stats.live_entries = seg_stats.live_entries + 1u64
+    segments.insert(loc.segment, seg_stats)
+
+    // If this key previously had a live entry in some segment, subtract its dead bytes there.
+    let prev_opt: Option<LogLoc> = log_index.replace(key, loc)
+    if prev_opt is .Some(prev) {
+        if segments.get_cloned(prev.segment) is .Some(old_st) {
+            let st: LogSegmentStats = old_st
+            let plen: u64 = prev.len.to_u64()
+            st.live_bytes = if st.live_bytes >= plen { st.live_bytes - plen } else { 0u64 }
+            st.live_entries = if st.live_entries > 0u64 { st.live_entries - 1u64 } else { 0u64 }
+            segments.insert(prev.segment, st)
+        }
+    }
+}
+
+/// Removes a key from `log_index` (after `compact_shard` folds it into Base) and decrements its segment's live counters.
+pub fn index_remove_log_key(
+    mut log_index: Map<codec.Key, LogLoc>,
+    mut segments: Map<u64, LogSegmentStats>,
+    key: codec.Key,
+) {
+    let prev_opt: Option<LogLoc> = log_index.remove(key)
+    if prev_opt is .Some(prev) {
+        if segments.get_cloned(prev.segment) is .Some(old_st) {
+            let st: LogSegmentStats = old_st
+            let plen: u64 = prev.len.to_u64()
+            st.live_bytes = if st.live_bytes >= plen { st.live_bytes - plen } else { 0u64 }
+            st.live_entries = if st.live_entries > 0u64 { st.live_entries - 1u64 } else { 0u64 }
+            segments.insert(prev.segment, st)
+        }
+    }
+}
+
+/// So much of a segment is read at once when the store is opened. The log has tens of millions of small records.
+priv const LOG_PIECE_BYTES: u64 = 4_194_304u64
+
+/// At least `need` bytes from `pos` on, and as many more as come along.
+priv fn read_log_piece(fd: std.os.Fd, pos: u64, need: u64, valid_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { AccountsError } {
+    let want: u64 = std.num.min(std.num.max(need, LOG_PIECE_BYTES), valid_len - pos)
+    try {
+        std.sys.Fs.read_exact_at(fd, pos, want)?
+    } catch {
+        e => fail io_to_accounts_error("read log segment for replay", e),
+    }
+}
+
+/// The numbers of a segment after a newer record has taken the place of one of its records.
+priv fn without_log_record(st: LogSegmentStats, len: u64) -> LogSegmentStats {
+    LogSegmentStats {
+        segment: st.segment,
+        total_bytes: st.total_bytes,
+        live_bytes: st.live_bytes.saturating_sub(len),
+        total_entries: st.total_entries,
+        live_entries: st.live_entries.saturating_sub(1u64),
+    }
+}
+
+/// Replays one Change Log segment `[0 .. valid_len]` into `log_index` and `segments`,
+/// skipping any record already absorbed by its shard's compaction watermark `(compacted_log_seg, compacted_log_off)`.
+pub fn replay_log_segment(
+    dir: str,
+    segment: u64,
+    valid_len: u64,
+    shards: [Option<BaseShardMeta>],
+    mut log_index: Map<codec.Key, LogLoc>,
+    mut segments: Map<u64, LogSegmentStats>,
+) needs { std.sys.Fs } fails { AccountsError } {
+    if valid_len == 0u64 {
+        return
+    }
+    let path: str = std.path.join(dir, log_segment_filename(segment))
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_accounts_error("open log segment for replay", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail io_to_accounts_error("stat log segment for replay", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len < valid_len {
+        fail AccountsError.Corrupt { msg: "log segment shorter than descriptor valid_len" }
+    }
+
+    let own = LogSegmentStats {
+        segment,
+        total_bytes: valid_len,
+        live_bytes: 0u64,
+        total_entries: 0u64,
+        live_entries: 0u64,
+    }
+    // The piece of the file that is in memory, and where it begins.
+    let piece: Vec<u8> = []
+    let piece_at: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < valid_len {
+        if valid_len - pos < LOG_MIN_RECORD_LEN {
+            fail AccountsError.Corrupt { msg: "truncated record header during log replay" }
+        }
+        if pos + LOG_HEADER_LEN > piece_at + piece.len() {
+            piece = read_log_piece(fd, pos, LOG_HEADER_LEN, valid_len)?
+            piece_at = pos
+        }
+        let at: u64 = pos - piece_at
+        let stored_data_len: u64 = std.bytes.load_u32_le(piece.view_of(), at + 97u64).to_u64()
+        if stored_data_len > LOG_MAX_STORED_DATA_LEN {
+            fail AccountsError.Corrupt { msg: "log record data length exceeds bound during replay" }
+        }
+        let rec_len: u64 = LOG_HEADER_LEN + stored_data_len + LOG_TRAILER_LEN
+        if rec_len > valid_len - pos {
+            fail AccountsError.Corrupt { msg: "truncated record payload during log replay" }
+        }
+        if pos + rec_len > piece_at + piece.len() {
+            piece = read_log_piece(fd, pos, rec_len, valid_len)?
+            piece_at = pos
+        }
+        let begins: u64 = pos - piece_at
+        let head = check_log_record(piece.view_of()[begins..begins + rec_len])?
+        own.total_entries += 1u64
+
+        // Check shard compaction watermark: records older than the shard's compacted log position
+        // are already folded into the Base shard and must NOT resurrect stale values.
+        let already_compacted: bool = match shards[key_shard(head.key)] {
+            .Some(meta) => {
+                segment < meta.compacted_log_seg
+                    || (segment == meta.compacted_log_seg && pos < meta.compacted_log_off)
+            },
+            .None => false,
+        }
+        if !already_compacted {
+            own.live_bytes += rec_len
+            own.live_entries += 1u64
+            let loc = LogLoc { segment, offset: pos, len: rec_len.to_u32(), closed: head.lamports == 0u64, slot: head.slot }
+            if log_index.replace(head.key, loc) is .Some(prev) {
+                if prev.segment == segment {
+                    own = without_log_record(own, prev.len.to_u64())
+                } else if segments.get_cloned(prev.segment) is .Some(older) {
+                    segments.insert(prev.segment, without_log_record(older, prev.len.to_u64()))
+                }
+            }
+        }
+        pos += rec_len
+    }
+    segments.insert(segment, own)
+}

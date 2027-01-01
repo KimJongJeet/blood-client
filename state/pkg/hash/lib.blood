@@ -1,0 +1,45 @@
+/// SHA-256, SHA-512, Keccak-256, CRC32C, SipHash-2-4, BLAKE3 + 2048B XOF,
+/// SIMD-0215 LtHash, SIMD-0223 bank_hash, RFC 8032 Ed25519, Poseidon (BN254 Fr x^5),
+/// BN254 optimal Ate pairing, and Groth16 verification.
+namespace hash
+
+@derive(Eq, Show)
+pub enum HashError {
+    NotYet { what: str }
+    InvalidKey
+    InvalidSignature
+    InvalidInput { msg: str }
+    VerificationFailed
+}
+
+/// Computes FIPS 180-4 SHA-256 over `data`.
+pub fn sha256(data: [u8]) -> [u8; 32] {
+    std.crypto.sha256(data)
+}
+
+/// Computes FIPS 180-4 SHA-512 over `data`.
+pub fn sha512(data: [u8]) -> [u8; 64] {
+    std.crypto.sha512(data)
+}
+
+/// Computes Keccak-256 (pre-NIST padding, 0x01) over `data`.
+pub fn keccak256(data: [u8]) -> [u8; 32] {
+    std.crypto.keccak256(data)
+}
+
+/// Incremental Castagnoli CRC32C update starting from a previous checksum `crc` (pass `0` initially).
+/// Delegates to `std.hash.crc32c_from` (hardware-accelerated when supported by the target CPU).
+pub fn crc32c_update(crc: u32, data: [u8]) -> u32 {
+    std.hash.crc32c_from(crc, data)
+}
+
+/// Computes Castagnoli CRC32C (polynomial 0x82F63B78) over `data`.
+/// Delegates to `std.hash.crc32c` (hardware-accelerated when supported by the target CPU).
+pub fn crc32c(data: [u8]) -> u32 {
+    std.hash.crc32c(data)
+}
+
+/// Computes standard SipHash-2-4 with a 16-byte little-endian key over `data`.
+pub fn siphash24(key: [u8; 16], data: [u8]) -> u64 {
+    std.crypto.SipKey.from_bytes(key).hash24(data)
+}

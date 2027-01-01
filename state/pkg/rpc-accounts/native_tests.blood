@@ -1,0 +1,164 @@
+/// Golden-vector and boundary tests for all native Solana `jsonParsed` decoders:
+/// All 11 Sysvars, Nonce, Stake, Vote (V0..V4), BPF Loader Upgradeable, AddressLookupTable, Config.
+namespace rpc_accounts
+
+/// Order-independent deep JSON equality (with exact number/type checks).
+priv fn json_eq_unordered(a: codec.JsonValue, b: codec.JsonValue) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Uint(x), .Uint(y)) => x == y,
+        (.Int(x), .Uint(y)) => x >= 0 && x.to_u64() == y,
+        (.Uint(x), .Int(y)) => y >= 0 && x == y.to_u64(),
+        (.Float(x), .Float(y)) => {
+            if std.f64.is_nan(x) && std.f64.is_nan(y) {
+                true
+            } else {
+                std.f64.abs(x - y) <= 1e-12
+            }
+        },
+        (.Str(x), .Str(y)) => x == y,
+        (.Array(xs), .Array(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !json_eq_unordered(xs[i], ys[i]) { return false }
+            }
+            true
+        },
+        (.Object(xs), .Object(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for pair in xs {
+                let .Some(bv) = b.get_field_view(pair.0) else { return false }
+                if !json_eq_unordered(pair.1, bv) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn build_slot_history_bytes(words: u64, count: u64) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(1 + 8 + words * 8 + 16)
+    buf.push_byte(1u8) // Option::Some
+    buf.push_u64_le(words)
+    for w in 0..words {
+        buf.push_u64_le(if w == 1u64 { 6u64 } else { 0u64 }) // bits 65 and 66 set
+    }
+    buf.push_u64_le(count)
+    buf.push_u64_le(1_000u64) // next_slot
+    buf.view_of().to_vec()
+}
+
+test "all 53 Solana Agave 4.5 golden native_accounts.jsonl vectors match byte-for-byte" {
+    provide { std.sys.Host } {
+        // Golden vector fixture copied verbatim from `state/src/rpc/native_accounts.jsonl`.
+        let local_path = "pkg/rpc-accounts/fixtures/native_accounts.jsonl"
+        let path = if std.sys.Fs.exists(local_path)? {
+            local_path
+        } else {
+            "../state/src/rpc/native_accounts.jsonl"
+        }
+        let exists = std.sys.Fs.exists(path)?
+        assert exists
+        let content = std.sys.Fs.read_text(path)?
+        let bytes = std.bytes.of_str(content)
+        let raw = bytes.view_of()
+
+        let start: u64 = 0
+        let checked: u64 = 0
+        let n = raw.len()
+        while start < n {
+            let end = start
+            while end < n && raw[end] != '\n' {
+                end += 1
+            }
+            let line_end = if end > start && raw[end - 1] == '\r' { end - 1 } else { end }
+            if line_end > start {
+                let row = codec.json_parse(raw[start..line_end])?
+                let key_str = row.get_field_view("key").get()?.as_str().get()?
+                let owner_str = row.get_field_view("owner").get()?.as_str().get()?
+                let data_b64 = row.get_field_view("data").get()?.as_str().get()?
+                let expected = row.get_field_view("says").get()?
+
+                let key = codec.key_from_base58(key_str)?
+                let owner = codec.key_from_base58(owner_str)?
+                let data = codec.base64_decode(data_b64)?
+
+                let acct = codec.StoredAccount {
+                    lamports: 1u64,
+                    owner,
+                    executable: false,
+                    rent_epoch: std.u64.MAX,
+                    data: move data,
+                }
+                let empty_units: Map<codec.Key, TokenUnits> = Map.new()
+                let encoded = encode_account_value(
+                    key,
+                    acct,
+                    AccountEncoding.JsonParsed,
+                    .None,
+                    1u64,
+                    empty_units,
+                )?
+                let got_data = encoded.get_field_view("data").get()?
+                assert json_eq_unordered(got_data, expected)
+                checked += 1
+            }
+            start = end + 1
+        }
+        assert checked == 53u64
+    }
+}
+
+test "SysvarSlotHistory decodes 1,048,576-bit string and rejects short buffers" {
+    let ok_data = build_slot_history_bytes(16_384u64, 1_048_576u64)
+    let p = decode_native_json_parsed(codec.SYSVAR_SLOT_HISTORY_ID, codec.SYSVAR_OWNER_ID, ok_data.view_of()).get()?
+    assert p.get_field_view("program").get()?.as_str().get()? == "sysvar"
+    let inner = p.get_field_view("parsed").get()?
+    assert inner.get_field_view("type").get()?.as_str().get()? == "slotHistory"
+    let info = inner.get_field_view("info").get()?
+    assert info.get_field_view("nextSlot").get()?.as_u64().get()? == 1_000u64
+    let bits = info.get_field_view("bits").get()?.as_str().get()?
+    assert bits.len() == 1_048_576u64
+    assert bits.byte(64) == '0'
+    assert bits.byte(65) == '1'
+    assert bits.byte(66) == '1'
+    assert bits.byte(67) == '0'
+
+    // Too few words -> None
+    let short_words = build_slot_history_bytes(16_383u64, 1_048_576u64)
+    assert decode_native_json_parsed(codec.SYSVAR_SLOT_HISTORY_ID, codec.SYSVAR_OWNER_ID, short_words.view_of()) is .None
+
+    // Too small count -> None
+    let short_count = build_slot_history_bytes(16_384u64, 1_048_575u64)
+    assert decode_native_json_parsed(codec.SYSVAR_SLOT_HISTORY_ID, codec.SYSVAR_OWNER_ID, short_count.view_of()) is .None
+}
+
+test "parse_account_json_parsed 3-arg works for SysvarRent, Nonce, Stake, BPF, ALT, Config" {
+    // SysvarRent with 2575 lamports/byte
+    let rent_buf = std.bytes.Bytes.new()
+    rent_buf.push_u64_le(2_575u64)
+    rent_buf.push_u64_le(std.f64.to_bits(1.0))
+    rent_buf.push_byte(50u8)
+    let v_rent = parse_account_json_parsed(codec.SYSVAR_RENT_ID, rent_buf.view_of(), 100u64).get()?
+    assert v_rent.get_field_view("program").get()?.as_str().get()? == "sysvar"
+    let info = v_rent.get_field_view("parsed").get()?.get_field_view("info").get()?
+    assert info.get_field_view("lamportsPerByte").get()?.as_str().get()? == "2575"
+
+    // Stake uninitialized & rewardsPool
+    let st_uninit = std.bytes.Bytes.new()
+    st_uninit.push_u32_le(0u32)
+    let p0 = parse_account_json_parsed(codec.STAKE_PROGRAM_ID, st_uninit.view_of(), 100u64).get()?
+    assert p0.get_field_view("parsed").get()?.get_field_view("type").get()?.as_str().get()? == "uninitialized"
+    assert p0.get_field_view("parsed").get()?.get_field_view("info") is .None
+
+    let st_pool = std.bytes.Bytes.new()
+    st_pool.push_u32_le(3u32)
+    let p3 = parse_account_json_parsed(codec.STAKE_PROGRAM_ID, st_pool.view_of(), 100u64).get()?
+    assert p3.get_field_view("parsed").get()?.get_field_view("type").get()?.as_str().get()? == "rewardsPool"
+
+    // Empty system wallet -> None (falls back to base64)
+    let empty_bytes: [u8; 0] = []
+    assert parse_account_json_parsed(codec.SYSTEM_PROGRAM_ID, empty_bytes, 100u64) is .None
+}

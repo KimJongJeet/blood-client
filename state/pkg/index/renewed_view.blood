@@ -1,0 +1,270 @@
+// A view of the indexes holds a copy of everything that is kept in memory: the page directories of all shards and what was not folded into them
+// yet, millions of entries on mainnet. As with the accounts (`accounts/renewed_view.blood`) the last view that nobody reads any more is kept, and
+// only what changed since it was made is copied into it.
+namespace index
+
+/// So many changes are remembered. A view that is older than the oldest of them is copied as a whole.
+pub const INDEX_CHANGES_KEPT: u64 = 2_000_000u64
+
+/// One entry of a list that changed, or a whole list that was folded into its shard.
+@derive(Copy)
+pub struct IndexViewChange {
+    pub version: u64
+    pub family: u8
+    pub is_whole_list: bool
+    pub list_key: codec.Key
+    pub amount: u64
+    pub prefix8: u64
+}
+
+/// The entries that `unflushed_ops` names from `from` on have changed.
+priv fn note_index_ops(mut idx: IndexStore, from: u64) {
+    idx.version += 1u64
+    for i in from..idx.unflushed_ops.len() {
+        let op = idx.unflushed_ops[i]
+        idx.view_changes.push(IndexViewChange {
+            version: idx.version,
+            family: op.family,
+            is_whole_list: false,
+            list_key: op.list_key,
+            amount: op.amount,
+            prefix8: op.prefix8,
+        })
+    }
+    forget_old_index_changes(mut idx, INDEX_CHANGES_KEPT)
+}
+
+priv fn entries_left(table: Map<codec.Key, Map<u64, i64>>, lists: [codec.Key]) -> Vec<(codec.Key, u64, u64)> {
+    let out: Vec<(codec.Key, u64, u64)> = []
+    for k in lists {
+        if table.get_view(k) is .Some(list) { list.for_each { p8, _ => out.push((k, 0u64, p8)) } }
+    }
+    out
+}
+
+priv fn mint_entries_left(table: Map<codec.Key, Map<MintHolderKey, i64>>, lists: [codec.Key]) -> Vec<(codec.Key, u64, u64)> {
+    let out: Vec<(codec.Key, u64, u64)> = []
+    for k in lists {
+        if table.get_view(k) is .Some(list) { list.for_each { place, _ => out.push((k, place.amount, place.prefix8)) } }
+    }
+    out
+}
+
+/// The directory of the shard is another one now, and `lists` are in it, except for what changed while it was written.
+priv fn note_index_shard_folded(mut idx: IndexStore, family: u8, shard: u64, lists: [codec.Key]) {
+    idx.version += 1u64
+    if idx.shard_versions.is_empty() { idx.shard_versions = make_zero_index_u64_table() }
+    idx.shard_versions[family.to_u64()][shard] = idx.version
+    for i in 0u64..lists.len() {
+        idx.view_changes.push(IndexViewChange {
+            version: idx.version,
+            family,
+            is_whole_list: true,
+            list_key: lists[i],
+            amount: 0u64,
+            prefix8: 0u64,
+        })
+    }
+    let left: Vec<(codec.Key, u64, u64)> = if family == INDEX_FAMILY_MINT {
+        mint_entries_left(idx.delta_mint_holders, lists)
+    } else if family == INDEX_FAMILY_OWNER {
+        entries_left(idx.delta_owner_tokens, lists)
+    } else if family == INDEX_FAMILY_DELEGATE {
+        entries_left(idx.delta_delegate_tokens, lists)
+    } else if family == INDEX_FAMILY_PROGRAM {
+        entries_left(idx.delta_program_accounts, lists)
+    } else {
+        entries_left(idx.delta_fields, lists)
+    }
+    for i in 0u64..left.len() {
+        idx.view_changes.push(IndexViewChange {
+            version: idx.version,
+            family,
+            is_whole_list: false,
+            list_key: left[i].0,
+            amount: left[i].1,
+            prefix8: left[i].2,
+        })
+    }
+    forget_old_index_changes(mut idx, INDEX_CHANGES_KEPT)
+}
+
+/// Everything is another one now: no older view can be renewed.
+priv fn note_index_all_changed(mut idx: IndexStore) {
+    idx.version += 1u64
+    idx.views_since = idx.version
+    idx.view_changes.clear()
+}
+
+priv fn forget_old_index_changes(mut idx: IndexStore, keep: u64) {
+    let n = idx.view_changes.len()
+    if n <= keep { return }
+    let cut = n - keep / 2u64
+    let gone = idx.view_changes[cut - 1u64].version
+    // The changes of one version stay together.
+    while cut < n && idx.view_changes[cut].version == gone { cut += 1u64 }
+    let kept: Vec<IndexViewChange> = idx.view_changes.view_of()[cut..n].to_vec()
+    idx.view_changes = move kept
+    idx.views_since = std.num.max(idx.views_since, gone)
+}
+
+/// The place of the first change that a view of `version` does not know.
+priv fn first_index_change_after(changes: [IndexViewChange], version: u64) -> u64 {
+    let low = 0u64
+    let high = changes.len()
+    while low < high {
+        let mid = (low + high) / 2u64
+        if changes[mid].version <= version { low = mid + 1u64 } else { high = mid }
+    }
+    low
+}
+
+/// Makes `then` say about the entry what `now` says.
+priv fn renew_prefix_entry(now: Map<codec.Key, Map<u64, i64>>, mut then: Map<codec.Key, Map<u64, i64>>, c: IndexViewChange) {
+    let .Some(list) = now.get_view(c.list_key) else {
+        let _ = then.remove(c.list_key)
+        return
+    }
+    if c.is_whole_list {
+        // What the list holds now came after it was folded, and is told entry by entry.
+        let _ = then.remove(c.list_key)
+        return
+    }
+    let value: Option<i64> = list.lookup(c.prefix8)
+    let at = then.ensure(c.list_key, Map.new())
+    then.with_value_mut(at, { mut inner =>
+        match value {
+            .Some(d) => { inner.insert(c.prefix8, d) },
+            .None => { let _ = inner.remove(c.prefix8) },
+        }
+    })
+}
+
+/// Makes `then` say about the entry what `now` says.
+priv fn renew_mint_entry(now: Map<codec.Key, Map<MintHolderKey, i64>>, mut then: Map<codec.Key, Map<MintHolderKey, i64>>, c: IndexViewChange) {
+    let .Some(list) = now.get_view(c.list_key) else {
+        let _ = then.remove(c.list_key)
+        return
+    }
+    if c.is_whole_list {
+        let _ = then.remove(c.list_key)
+        return
+    }
+    let place = MintHolderKey { amount: c.amount, prefix8: c.prefix8 }
+    let value: Option<i64> = list.lookup(place)
+    let at = then.ensure(c.list_key, Map.new())
+    then.with_value_mut(at, { mut inner =>
+        match value {
+            .Some(d) => { inner.insert(place, d) },
+            .None => { let _ = inner.remove(place) },
+        }
+    })
+}
+
+pub fn IndexSnapshotView.version(v: IndexSnapshotView) -> u64 { v.version }
+
+/// Whether everything is still noted that has changed since the view was made. Indexes that stand in memory as a whole note nothing.
+pub fn IndexStore.can_renew(idx: IndexStore, v: IndexSnapshotView) -> bool {
+    !idx.dir.is_empty() && !idx.is_legacy_v1
+        && v.version > 0u64 && v.version >= idx.views_since && v.version <= idx.version && v.dir == idx.dir
+}
+
+/// Copies what has changed since `v` was made. False: it still is not what the indexes say, and a new view has to be made.
+priv fn bring_index_up_to_date(idx: IndexStore, mut v: IndexSnapshotView) -> bool {
+    let from = v.version
+    for fi in 0u64..idx.shard_versions.len() {
+        for si in 0u64..idx.shard_versions[fi].len() {
+            if idx.shard_versions[fi][si] > from {
+                v.shards[fi][si] = match idx.shards[fi][si] {
+                    .Some(m) => .Some(clone_index_shard_meta(m)),
+                    .None => .None,
+                }
+            }
+        }
+    }
+    let first = first_index_change_after(idx.view_changes.view_of(), from)
+    for i in first..idx.view_changes.len() {
+        let c = idx.view_changes[i]
+        if c.family == INDEX_FAMILY_MINT {
+            renew_mint_entry(idx.delta_mint_holders, mut v.delta_mint_holders, c)
+        } else if c.family == INDEX_FAMILY_OWNER {
+            renew_prefix_entry(idx.delta_owner_tokens, mut v.delta_owner_tokens, c)
+        } else if c.family == INDEX_FAMILY_DELEGATE {
+            renew_prefix_entry(idx.delta_delegate_tokens, mut v.delta_delegate_tokens, c)
+        } else if c.family == INDEX_FAMILY_PROGRAM {
+            renew_prefix_entry(idx.delta_program_accounts, mut v.delta_program_accounts, c)
+        } else {
+            renew_prefix_entry(idx.delta_fields, mut v.delta_fields, c)
+        }
+    }
+    if v.delta_mint_holders.len() != idx.delta_mint_holders.len()
+        || v.delta_owner_tokens.len() != idx.delta_owner_tokens.len()
+        || v.delta_delegate_tokens.len() != idx.delta_delegate_tokens.len()
+        || v.delta_program_accounts.len() != idx.delta_program_accounts.len()
+        || v.delta_fields.len() != idx.delta_fields.len()
+    {
+        return false
+    }
+    v.slot = idx.effective_slot()
+    v.total_supply = idx.total_supply
+    v.overlay = match idx.overlay {
+        .Some(ov) => .Some(clone_layer_overlay(ov)),
+        .None => .None,
+    }
+    v.version = idx.version
+    true
+}
+
+/// The same as `snapshot_view`, made from an older view that nobody reads any more.
+pub fn IndexStore.renewed_view(idx: IndexStore, move old: IndexSnapshotView) -> IndexSnapshotView {
+    let v = move old
+    if idx.can_renew(v) && bring_index_up_to_date(idx, mut v) { v } else { idx.snapshot_view() }
+}
+
+priv fn count_prefix_entries(table: Map<codec.Key, Map<u64, i64>>, family: u8, mut counts: Vec<u64>) {
+    let lists = table.keys_view()
+    let entries = table.values_view()
+    for i in 0u64..lists.len() {
+        counts[family.to_u64() * INDEX_SHARDS + index_shard_of_key(lists[i])] += entries[i].len()
+    }
+}
+
+/// How many entries every shard has that are not folded into it yet, family after family.
+priv fn waiting_entries(idx: IndexStore) -> Vec<u64> {
+    let counts: Vec<u64> = Vec.filled(INDEX_FAMILY_COUNT * INDEX_SHARDS, 0u64)
+    count_prefix_entries(idx.delta_owner_tokens, INDEX_FAMILY_OWNER, mut counts)
+    count_prefix_entries(idx.delta_delegate_tokens, INDEX_FAMILY_DELEGATE, mut counts)
+    count_prefix_entries(idx.delta_program_accounts, INDEX_FAMILY_PROGRAM, mut counts)
+    count_prefix_entries(idx.delta_fields, INDEX_FAMILY_FIELDS, mut counts)
+    let mints = idx.delta_mint_holders.keys_view()
+    let holders = idx.delta_mint_holders.values_view()
+    for i in 0u64..mints.len() {
+        counts[INDEX_FAMILY_MINT.to_u64() * INDEX_SHARDS + index_shard_of_key(mints[i])] += holders[i].len()
+    }
+    counts
+}
+
+/// A shard with so many pages is worth it with twice as many entries as an empty one.
+priv const PAGES_LIKE_NOTHING: u64 = 4_096u64
+
+/// The shard that should be folded next: many entries wait for it, and its file is not long. Gives its family, its number, its entries, and those of
+/// all shards together.
+pub fn IndexStore.shard_to_fold(idx: IndexStore) -> (u8, u64, u64, u64) {
+    let counts = waiting_entries(idx)
+    let best = 0u64
+    let best_worth = 0u64
+    let all = 0u64
+    for i in 0u64..counts.len() {
+        all += counts[i]
+        let pages: u64 = match idx.shards[i / INDEX_SHARDS][i % INDEX_SHARDS] {
+            .Some(m) => m.pages.len(),
+            .None => 0u64,
+        }
+        let worth = counts[i] * PAGES_LIKE_NOTHING / (pages + PAGES_LIKE_NOTHING)
+        if worth > best_worth {
+            best = i
+            best_worth = worth
+        }
+    }
+    ((best / INDEX_SHARDS).to_u8(), best % INDEX_SHARDS, counts[best], all)
+}

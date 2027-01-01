@@ -1,0 +1,671 @@
+/// Tests: exhaustive validation of all 25 server startup environment variables,
+/// invalid startup refusal with clear single-line errors, RocksDB & shared-node notices, strict
+/// `SEND_KEY` redaction, `HISTORY_OLDER_URL` validation, `STATE_HOT_CACHE_MB` / `STATE_SHREDSTREAM_MAX_SUBS`
+/// wiring, 64 GiB memory ceiling enforcement, and non-root write-path isolation.
+namespace state_app
+
+priv fn test_str_contains(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let hn = hb.len()
+    let nn = nb.len()
+    if nn == 0u64 { return true }
+    if nn > hn { return false }
+    let limit = hn - nn + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..nn {
+            if hb[i + j] != nb[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn assert_startup_env_fails_with(expected_var: str) needs { std.sys.Env } {
+    let cfg = ServerConfig.from_env()
+    match try validate_and_describe_startup_env(cfg) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            let msg = err.message()
+            assert test_str_contains(msg, expected_var)
+            assert !test_str_contains(msg, "\n")
+        },
+    }
+}
+
+test "env: all 25 server env vars valid active, RocksDB notices, shared-node notices & hot cache wiring" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_HOST", "127.0.0.1")
+        std.sys.Env.Test.set("STATE_PORT", "8090")
+        std.sys.Env.Test.set("STATE_DIR", "/data/level3/blood-state")
+        std.sys.Env.Test.set("STATE_CACHE_MB", "4096")
+        std.sys.Env.Test.set("STATE_HOT_CACHE_MB", "6144")
+        std.sys.Env.Test.set("STATE_DIRECT_READS", "true")
+        std.sys.Env.Test.set("STATE_DIRECT_IO_COMPACTION", "1")
+        std.sys.Env.Test.set("STATE_PIN_INDEX_FILTER", "false")
+        std.sys.Env.Test.set("STATE_UNIX_SOCKET", "/run/bloodclient/state.sock")
+        std.sys.Env.Test.set("STATE_GRPC_UNIX_SOCKET", "/run/bloodclient/grpc.sock")
+        std.sys.Env.Test.set("STATE_TAP_EARLY", "true")
+        std.sys.Env.Test.set("STATE_SPEC_RING_PATH", "/dev/shm/bloodclient/spec-v1.ring")
+        std.sys.Env.Test.set("STATE_SHREDSTREAM_MAX_SUBS", "128")
+        std.sys.Env.Test.set("BTAP_SHM_PATH", "/dev/shm/bloodclient/btap-v3.shm")
+        std.sys.Env.Test.set("NODE_URL", "http://127.0.0.1:8080/")
+        std.sys.Env.Test.set("SNAPSHOT_AUTO", "1")
+        std.sys.Env.Test.set("SNAPSHOT_PEERS", "http://10.0.0.1:8899, 10.0.0.2:8899, [::1]:8899")
+        std.sys.Env.Test.set("VERIFY_WORKERS", "6")
+        std.sys.Env.Test.set("BLOOD_RPC_RATE_LIMIT_RPS", "750")
+        std.sys.Env.Test.set("BLOOD_SVM_BIN", "/opt/bloodclient/svm")
+        std.sys.Env.Test.set("JITO_BAM_ENABLED", "true")
+        std.sys.Env.Test.set("GOSSIP_PORT", "8001")
+        std.sys.Env.Test.set("TVU_PORT", "8002")
+        std.sys.Env.Test.set("SEND_KEY", "prod-secret-key-do-not-ever-log-991188227733")
+        std.sys.Env.Test.set("HISTORY_OLDER_URL", "http://127.0.0.1:8091///")
+
+        let cfg = ServerConfig.from_env()
+        assert cfg.host == "127.0.0.1"
+        assert cfg.port == 8090u16
+        assert cfg.state_dir == "/data/level3/blood-state"
+        assert cfg.state_cache_mb == 4096u64
+        assert cfg.state_hot_cache_mb == 6144u64
+        assert cfg.state_direct_reads
+        assert cfg.state_direct_io_compaction
+        assert !cfg.state_pin_index_filter
+        assert cfg.unix_socket == "/run/bloodclient/state.sock"
+        assert cfg.grpc_unix_socket == "/run/bloodclient/grpc.sock"
+        assert cfg.state_tap_early
+        assert cfg.spec_ring_path == "/dev/shm/bloodclient/spec-v1.ring"
+        assert cfg.shredstream_max_subs == 128u64
+        assert cfg.btap_shm_path == "/dev/shm/bloodclient/btap-v3.shm"
+        assert cfg.snapshot_auto
+        assert cfg.snapshot_peers.len() == 3u64
+        assert cfg.verify_workers == 6u64
+        assert cfg.rpc_rate_limit_rps == 750u64
+        assert cfg.svm_bin == "/opt/bloodclient/svm"
+        assert cfg.jito_bam_enabled
+        assert cfg.gossip_port == 8001u16
+        assert cfg.tvu_port == 8002u16
+        assert cfg.history_older_url == "http://127.0.0.1:8091"
+
+        let rep = match try validate_and_describe_startup_env(cfg) {
+            .Ok(r) => move r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+
+        // All 25 env vars explicitly tracked
+        assert rep.entries.len() == 25u64
+        let names: [str; 25] = [
+            "STATE_HOST",
+            "STATE_PORT",
+            "STATE_DIR",
+            "STATE_CACHE_MB",
+            "STATE_HOT_CACHE_MB",
+            "STATE_DIRECT_READS",
+            "STATE_DIRECT_IO_COMPACTION",
+            "STATE_PIN_INDEX_FILTER",
+            "STATE_UNIX_SOCKET",
+            "STATE_GRPC_UNIX_SOCKET",
+            "STATE_TAP_EARLY",
+            "STATE_SPEC_RING_PATH",
+            "STATE_SHREDSTREAM_MAX_SUBS",
+            "BTAP_SHM_PATH",
+            "NODE_URL",
+            "SNAPSHOT_AUTO",
+            "SNAPSHOT_PEERS",
+            "VERIFY_WORKERS",
+            "BLOOD_RPC_RATE_LIMIT_RPS",
+            "BLOOD_SVM_BIN",
+            "JITO_BAM_ENABLED",
+            "GOSSIP_PORT",
+            "TVU_PORT",
+            "SEND_KEY",
+            "HISTORY_OLDER_URL",
+        ]
+        for i in 0u64..25u64 {
+            let entry_opt = rep.find_entry(names[i])
+            assert entry_opt is .Some(_)
+            if entry_opt is .Some(e) {
+                assert e.is_set
+            }
+        }
+
+        // Hot cache wired directly to STATE_HOT_CACHE_MB (6144 MiB)
+        assert rep.hot_cache_bytes == 6144u64 * 1_048_576u64
+        assert rep.hot_cache_max_entries == 6144u64 * 256u64
+
+        // ShredstreamHub respects STATE_SHREDSTREAM_MAX_SUBS
+        let sh = streams.ShredstreamHub.new(cfg.shredstream_max_subs, "")
+        assert sh.max_subs == 128u64
+
+        // All 4 RocksDB knobs + 3 shared-node knobs + SEND_KEY + HISTORY_OLDER_URL produce notices
+        let summary = rep.format_summary()
+        assert test_str_contains(summary, "STATE_CACHE_MB=4096")
+        assert test_str_contains(summary, "STATE_DIRECT_READS=true")
+        assert test_str_contains(summary, "STATE_DIRECT_IO_COMPACTION=true")
+        assert test_str_contains(summary, "STATE_PIN_INDEX_FILTER=false")
+        assert test_str_contains(summary, "VERIFY_WORKERS=6")
+        assert test_str_contains(summary, "GOSSIP_PORT=8001")
+        assert test_str_contains(summary, "TVU_PORT=8002")
+        assert test_str_contains(summary, "SEND_KEY=configured (redacted)")
+        assert test_str_contains(summary, "HISTORY_OLDER_URL=http://127.0.0.1:8091")
+        assert test_str_contains(summary, "BLOOD_SVM_BIN=/opt/bloodclient/svm")
+        assert test_str_contains(summary, "NODE_URL HTTP")
+        assert test_str_contains(summary, "JITO_BAM_ENABLED=true")
+
+        // Strict SEND_KEY redaction across summary, notices, and every entry
+        assert !test_str_contains(summary, "prod-secret-key")
+        assert !test_str_contains(summary, "991188227733")
+        for i in 0u64..rep.entries.len() {
+            assert !test_str_contains(rep.entries[i].effective, "prod-secret-key")
+            assert !test_str_contains(rep.entries[i].notice, "prod-secret-key")
+        }
+        for i in 0u64..rep.notices.len() {
+            assert !test_str_contains(rep.notices[i], "prod-secret-key")
+        }
+    }
+}
+
+test "env: invalid values for active, RocksDB, and shared-node env vars fail startup cleanly" {
+    // 1. STATE_HOST invalid IP
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_HOST", "not-an-ip-address")
+        assert_startup_env_fails_with("STATE_HOST")
+    }
+    // 2. STATE_PORT zero / non-numeric / overflow
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_PORT", "0")
+        assert_startup_env_fails_with("STATE_PORT")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_PORT", "abc")
+        assert_startup_env_fails_with("STATE_PORT")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_PORT", "70000")
+        assert_startup_env_fails_with("STATE_PORT")
+    }
+    // 3. STATE_CACHE_MB garbage / negative / exceeds 64 GiB ceiling (0 is allowed on RocksDB legacy knob)
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_CACHE_MB", "abc")
+        assert_startup_env_fails_with("STATE_CACHE_MB")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_CACHE_MB", "-1")
+        assert_startup_env_fails_with("STATE_CACHE_MB")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_CACHE_MB", "100000")
+        assert_startup_env_fails_with("STATE_CACHE_MB")
+    }
+    // 4. STATE_HOT_CACHE_MB garbage / zero / exceeds 64 GiB ceiling; 48 GiB caps at 32 GiB with notice
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_HOT_CACHE_MB", "-5")
+        assert_startup_env_fails_with("STATE_HOT_CACHE_MB")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_HOT_CACHE_MB", "70000")
+        assert_startup_env_fails_with("STATE_HOT_CACHE_MB")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_HOT_CACHE_MB", "49152")
+        let cfg = ServerConfig.from_env()
+        let rep = match try validate_and_describe_startup_env(cfg) {
+            .Ok(r) => move r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert rep.hot_cache_bytes == MAX_HOT_CACHE_MB * 1_048_576u64
+        assert test_str_contains(rep.format_summary(), "capped at 32768 MiB")
+    }
+    // 5. RocksDB booleans refuse garbage
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_DIRECT_READS", "maybe")
+        assert_startup_env_fails_with("STATE_DIRECT_READS")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_DIRECT_IO_COMPACTION", "2")
+        assert_startup_env_fails_with("STATE_DIRECT_IO_COMPACTION")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_PIN_INDEX_FILTER", "sometimes")
+        assert_startup_env_fails_with("STATE_PIN_INDEX_FILTER")
+    }
+    // 6. Active booleans refuse garbage
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_TAP_EARLY", "yep")
+        assert_startup_env_fails_with("STATE_TAP_EARLY")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SNAPSHOT_AUTO", "invalid_bool")
+        assert_startup_env_fails_with("SNAPSHOT_AUTO")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("JITO_BAM_ENABLED", "definitely")
+        assert_startup_env_fails_with("JITO_BAM_ENABLED")
+    }
+    // 7. STATE_SHREDSTREAM_MAX_SUBS zero / garbage / absurdly huge
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_SHREDSTREAM_MAX_SUBS", "0")
+        assert_startup_env_fails_with("STATE_SHREDSTREAM_MAX_SUBS")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_SHREDSTREAM_MAX_SUBS", "many")
+        assert_startup_env_fails_with("STATE_SHREDSTREAM_MAX_SUBS")
+    }
+    // 8. BLOOD_RPC_RATE_LIMIT_RPS zero / negative / NaN / garbage
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOOD_RPC_RATE_LIMIT_RPS", "0")
+        assert_startup_env_fails_with("BLOOD_RPC_RATE_LIMIT_RPS")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOOD_RPC_RATE_LIMIT_RPS", "-10")
+        assert_startup_env_fails_with("BLOOD_RPC_RATE_LIMIT_RPS")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOOD_RPC_RATE_LIMIT_RPS", "NaN")
+        assert_startup_env_fails_with("BLOOD_RPC_RATE_LIMIT_RPS")
+    }
+    // 9. NODE_URL and SNAPSHOT_PEERS malformed
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("NODE_URL", "ftp://127.0.0.1:8080")
+        assert_startup_env_fails_with("NODE_URL")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("NODE_URL", "http://127.0.0.1:99999")
+        assert_startup_env_fails_with("NODE_URL")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SNAPSHOT_PEERS", "http://good:8899, ftp://bad:8899")
+        assert_startup_env_fails_with("SNAPSHOT_PEERS")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SNAPSHOT_PEERS", "10.0.0.1:99999")
+        assert_startup_env_fails_with("SNAPSHOT_PEERS")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SNAPSHOT_PEERS", "10.0.0.1:")
+        assert_startup_env_fails_with("SNAPSHOT_PEERS")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SNAPSHOT_PEERS", "::1")
+        assert_startup_env_fails_with("SNAPSHOT_PEERS")
+    }
+    // 10. BLOOD_SVM_BIN relative or traversal
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOOD_SVM_BIN", "relative/svm")
+        assert_startup_env_fails_with("BLOOD_SVM_BIN")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOOD_SVM_BIN", "/opt/../etc/passwd")
+        assert_startup_env_fails_with("BLOOD_SVM_BIN")
+    }
+    // 11. Shared node vars: VERIFY_WORKERS / GOSSIP_PORT / TVU_PORT + port collision
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("VERIFY_WORKERS", "999")
+        assert_startup_env_fails_with("VERIFY_WORKERS")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("GOSSIP_PORT", "notaport")
+        assert_startup_env_fails_with("GOSSIP_PORT")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("TVU_PORT", "70000")
+        assert_startup_env_fails_with("TVU_PORT")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("GOSSIP_PORT", "8001")
+        std.sys.Env.Test.set("TVU_PORT", "8001")
+        assert_startup_env_fails_with("TVU_PORT")
+    }
+}
+
+test "env: HISTORY_OLDER_URL validation, self-loop guard & SEND_KEY error redaction" {
+    // Valid HISTORY_OLDER_URL (strips trailing slashes)
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HISTORY_OLDER_URL", "http://127.0.0.1:8091/")
+        let cfg = ServerConfig.from_env()
+        assert cfg.history_older_url == "http://127.0.0.1:8091"
+        let rep = match try validate_and_describe_startup_env(cfg) {
+            .Ok(r) => move r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let e = rep.find_entry("HISTORY_OLDER_URL")
+        assert e is .Some(_)
+        if e is .Some(entry) {
+            assert entry.effective == "http://127.0.0.1:8091"
+        }
+    }
+    // Case-insensitive HTTP:// scheme accepted both at startup and by HistoryOlderClient
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HISTORY_OLDER_URL", "HTTP://127.0.0.1:8091/")
+        let cfg = ServerConfig.from_env()
+        let rep = match try validate_and_describe_startup_env(cfg) {
+            .Ok(r) => move r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert rep.find_entry("HISTORY_OLDER_URL") is .Some(_)
+        assert rpc_chain.HistoryOlderClient.from_url(cfg.history_older_url).validate().is_ok()
+    }
+    // Invalid HISTORY_OLDER_URL scheme / https:// (unsupported over raw TCP) / query / missing host
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HISTORY_OLDER_URL", "ws://127.0.0.1:8091")
+        assert_startup_env_fails_with("HISTORY_OLDER_URL")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HISTORY_OLDER_URL", "https://127.0.0.1:8091")
+        assert_startup_env_fails_with("HISTORY_OLDER_URL")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HISTORY_OLDER_URL", "HTTPS://127.0.0.1:8091")
+        assert_startup_env_fails_with("HISTORY_OLDER_URL")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HISTORY_OLDER_URL", "http://127.0.0.1:8091?bad=1")
+        assert_startup_env_fails_with("HISTORY_OLDER_URL")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HISTORY_OLDER_URL", "http://")
+        assert_startup_env_fails_with("HISTORY_OLDER_URL")
+    }
+    // Self-forwarding loop prevention
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_HOST", "127.0.0.1")
+        std.sys.Env.Test.set("STATE_PORT", "8090")
+        std.sys.Env.Test.set("HISTORY_OLDER_URL", "http://127.0.0.1:8090/")
+        assert_startup_env_fails_with("HISTORY_OLDER_URL")
+    }
+    // SEND_KEY invalid control character error NEVER echoes secret bytes
+    provide { std.sys.Env.Test } {
+        let leak_sentinel = "ULTRA_SECRET_TOKEN_774411"
+        std.sys.Env.Test.set("SEND_KEY", "${leak_sentinel}\nheader-inject")
+        let cfg = ServerConfig.from_env()
+        match try validate_and_describe_startup_env(cfg) {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                let msg = err.message()
+                assert test_str_contains(msg, "SEND_KEY")
+                assert test_str_contains(msg, "redacted")
+                assert !test_str_contains(msg, leak_sentinel)
+                assert !test_str_contains(msg, "header-inject")
+            },
+        }
+    }
+}
+
+test "env: non-root write path checks reject /etc, /usr, /root, traversal, and disallowed sockets" {
+    // STATE_DIR refuses /etc, /usr, /root, /, and '..' traversal
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_DIR", "/etc/blood-state")
+        assert_startup_env_fails_with("STATE_DIR")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_DIR", "/usr/local/blood-state")
+        assert_startup_env_fails_with("STATE_DIR")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_DIR", "/root/blood-state")
+        assert_startup_env_fails_with("STATE_DIR")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_DIR", "/data/../etc/blood")
+        assert_startup_env_fails_with("STATE_DIR")
+    }
+
+    // STATE_UNIX_SOCKET and STATE_GRPC_UNIX_SOCKET refuse /etc, /usr, /root, /run/other, and duplicates
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_UNIX_SOCKET", "/etc/rpc.sock")
+        assert_startup_env_fails_with("STATE_UNIX_SOCKET")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_UNIX_SOCKET", "/run/systemd/rpc.sock")
+        assert_startup_env_fails_with("STATE_UNIX_SOCKET")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_GRPC_UNIX_SOCKET", "/root/grpc.sock")
+        assert_startup_env_fails_with("STATE_GRPC_UNIX_SOCKET")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_UNIX_SOCKET", "/run/bloodclient/same.sock")
+        std.sys.Env.Test.set("STATE_GRPC_UNIX_SOCKET", "/run/bloodclient/same.sock")
+        assert_startup_env_fails_with("STATE_GRPC_UNIX_SOCKET")
+    }
+
+    // STATE_SPEC_RING_PATH and BTAP_SHM_PATH refuse /etc, /usr, /root, /dev/sda, and disallowed dirs
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_SPEC_RING_PATH", "/etc/spec.ring")
+        assert_startup_env_fails_with("STATE_SPEC_RING_PATH")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_SPEC_RING_PATH", "/dev/shm/other-app/spec.ring")
+        assert_startup_env_fails_with("STATE_SPEC_RING_PATH")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BTAP_SHM_PATH", "/dev/sda")
+        assert_startup_env_fails_with("BTAP_SHM_PATH")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BTAP_SHM_PATH", "/usr/share/btap.shm")
+        assert_startup_env_fails_with("BTAP_SHM_PATH")
+    }
+
+    // Allowed non-root write paths (STATE_DIR, /run/bloodclient, /dev/shm/bloodclient, /tmp) succeed
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_DIR", "/tmp/blood-m7-test-dir")
+        std.sys.Env.Test.set("STATE_UNIX_SOCKET", "/tmp/blood-m7-test-dir/rpc.sock")
+        std.sys.Env.Test.set("STATE_GRPC_UNIX_SOCKET", "/run/bloodclient/grpc.sock")
+        std.sys.Env.Test.set("STATE_SPEC_RING_PATH", "/dev/shm/bloodclient/spec-v1.ring")
+        std.sys.Env.Test.set("BTAP_SHM_PATH", "/dev/shm/bloodclient/tap.shm")
+        let cfg = ServerConfig.from_env()
+        let rep = match try validate_and_describe_startup_env(cfg) {
+            .Ok(r) => move r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert rep.entries.len() == 25u64
+    }
+}
+
+test "env: clean empty defaults, float RPS, zero node ports, IPv6 host & IPv6 self-loop guard" {
+    // 1. Completely empty environment uses safe defaults with zero spurious notices
+    provide { std.sys.Env.Test } {
+        let cfg = ServerConfig.from_env()
+        let rep = match try validate_and_describe_startup_env(cfg) {
+            .Ok(r) => move r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert rep.entries.len() == 25u64
+        assert rep.notices.len() == 0u64
+        assert rep.hot_cache_bytes == DEFAULT_STATE_HOT_CACHE_MB * 1_048_576u64
+        let sk = rep.find_entry("SEND_KEY")
+        assert sk is .Some(_)
+        if sk is .Some(e) {
+            assert !e.is_set
+            assert e.effective == "unset"
+        }
+    }
+
+    // 2. Float BLOOD_RPC_RATE_LIMIT_RPS, GOSSIP_PORT=0 + TVU_PORT=0, and IPv6 STATE_HOST + HISTORY_OLDER_URL
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_HOST", "::1")
+        std.sys.Env.Test.set("STATE_PORT", "8090")
+        std.sys.Env.Test.set("BLOOD_RPC_RATE_LIMIT_RPS", "12.5")
+        std.sys.Env.Test.set("GOSSIP_PORT", "0")
+        std.sys.Env.Test.set("TVU_PORT", "0")
+        std.sys.Env.Test.set("HISTORY_OLDER_URL", "http://[::1]:8091/")
+        let cfg = ServerConfig.from_env()
+        assert cfg.rpc_rate_limit_rps == 12u64
+        assert cfg.history_older_url == "http://[::1]:8091"
+        let rep = match try validate_and_describe_startup_env(cfg) {
+            .Ok(r) => move r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert rep.entries.len() == 25u64
+    }
+
+    // 3. Infinite rate limit refused cleanly
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOOD_RPC_RATE_LIMIT_RPS", "inf")
+        assert_startup_env_fails_with("BLOOD_RPC_RATE_LIMIT_RPS")
+    }
+
+    // 4. IPv6 HISTORY_OLDER_URL self-loop refused cleanly
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_HOST", "::1")
+        std.sys.Env.Test.set("STATE_PORT", "8090")
+        std.sys.Env.Test.set("HISTORY_OLDER_URL", "http://[::1]:8090")
+        assert_startup_env_fails_with("HISTORY_OLDER_URL")
+    }
+}
+
+test "env: double-slash paths, bare peers, localhost, cache=0, on-bool, rate alignment, CLI overrides, svm & bam" {
+    // 1. Double-slash forbidden system path `//etc/blood` is refused!
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_DIR", "//etc/blood")
+        assert_startup_env_fails_with("STATE_DIR")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_UNIX_SOCKET", "///etc//rpc.sock")
+        assert_startup_env_fails_with("STATE_UNIX_SOCKET")
+    }
+
+    // 2. Double-slash under allowed dir `/run/bloodclient//state.sock`, bare SNAPSHOT_PEERS,
+    //    STATE_HOST=localhost, STATE_CACHE_MB=0, STATE_TAP_EARLY=on, and rate=0.0001 all accepted!
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_HOST", "localhost")
+        std.sys.Env.Test.set("STATE_DIR", "/tmp/blood-h-fix")
+        std.sys.Env.Test.set("STATE_UNIX_SOCKET", "/run/bloodclient//state.sock")
+        std.sys.Env.Test.set("STATE_GRPC_UNIX_SOCKET", "/run/bloodclient//grpc.sock")
+        std.sys.Env.Test.set("SNAPSHOT_PEERS", "10.0.0.1,[::1],validator.example.com")
+        std.sys.Env.Test.set("STATE_CACHE_MB", "0")
+        std.sys.Env.Test.set("STATE_TAP_EARLY", "on")
+        std.sys.Env.Test.set("BLOOD_RPC_RATE_LIMIT_RPS", "0.0001")
+        std.sys.Env.Test.set("BLOOD_SVM_BIN", "http://127.0.0.1:9099")
+        std.sys.Env.Test.set("JITO_BAM_ENABLED", "false")
+
+        let cfg = ServerConfig.from_env()
+        assert cfg.host == "localhost"
+        assert cfg.state_cache_mb == 0u64
+        assert cfg.state_tap_early
+        assert cfg.rpc_rate_limit_rps == 1u64
+        assert cfg.snapshot_peers.len() == 3u64
+        assert !cfg.jito_bam_enabled
+
+        // Verify JITO_BAM_ENABLED wires into send.JitoConfig & send.JitoRelay!
+        let jcfg = cfg.to_jito_config()
+        assert !jcfg.bam_enabled
+        let jrelay = match try send.JitoRelay.new(jcfg) {
+            .Ok(r) => move r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert !jrelay.bam_enabled
+        assert !jrelay.status(100u64).bam_enabled
+
+        let rep = match try validate_and_describe_startup_env(cfg) {
+            .Ok(r) => move r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert rep.entries.len() == 25u64
+        let te = rep.find_entry("STATE_TAP_EARLY")
+        assert te is .Some(e) && e.effective == "true"
+        let cm = rep.find_entry("STATE_CACHE_MB")
+        assert cm is .Some(e) && e.effective == "0 MiB (not applicable)"
+        let rps_e = rep.find_entry("BLOOD_RPC_RATE_LIMIT_RPS")
+        assert rps_e is .Some(e) && e.effective == "1 rps"
+        // HTTP simulator URL for BLOOD_SVM_BIN does not emit local-path delegation notice
+        let svm_e = rep.find_entry("BLOOD_SVM_BIN")
+        assert svm_e is .Some(e) && e.notice == ""
+        let bam_e = rep.find_entry("JITO_BAM_ENABLED")
+        assert bam_e is .Some(e) && e.effective == "false" && test_str_contains(e.notice, "JitoConfig.bam_enabled")
+    }
+
+    // 3. Shared BLOOD_RPC_RATE_LIMIT_RPS parser rejects sub-threshold 0.00001 consistently
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOOD_RPC_RATE_LIMIT_RPS", "0.00001")
+        assert_startup_env_fails_with("BLOOD_RPC_RATE_LIMIT_RPS")
+    }
+
+    // 4. Case-insensitive STATE_HOST=LocalHost accepted, while [localhost] IPv6 bracket rejected
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_HOST", "LocalHost")
+        let cfg = ServerConfig.from_env()
+        let rep = try validate_and_describe_startup_env(cfg)
+        assert rep is .Ok(_)
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SNAPSHOT_PEERS", "[localhost]:8899")
+        assert_startup_env_fails_with("SNAPSHOT_PEERS")
+    }
+
+    // 5. CLI overrides (--dir, --unix, --grpc-unix, --host, --port) succeed even when raw env had old/invalid values
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_DIR", "/etc/old-forbidden")
+        std.sys.Env.Test.set("STATE_UNIX_SOCKET", "/etc/old-forbidden/rpc.sock")
+        std.sys.Env.Test.set("STATE_GRPC_UNIX_SOCKET", "/root/old-forbidden/grpc.sock")
+        std.sys.Env.Test.set("STATE_HOST", "invalid-env-host")
+        std.sys.Env.Test.set("STATE_PORT", "0")
+
+        let cfg = ServerConfig.from_env()
+        // Simulate main.blood CLI overrides applied before validate_and_describe_startup_env(cfg)
+        cfg.state_dir = "/tmp/blood-cli-override"
+        cfg.unix_socket = "/tmp/blood-cli-override/rpc.sock"
+        cfg.grpc_unix_socket = "/tmp/blood-cli-override/grpc.sock"
+        cfg.host = "localhost"
+        cfg.port = 18090u16
+
+        let rep = match try validate_and_describe_startup_env(cfg) {
+            .Ok(r) => move r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert rep.entries.len() == 25u64
+        let de = rep.find_entry("STATE_DIR")
+        assert de is .Some(e) && e.effective == "/tmp/blood-cli-override"
+        let ue = rep.find_entry("STATE_UNIX_SOCKET")
+        assert ue is .Some(e) && e.effective == "/tmp/blood-cli-override/rpc.sock"
+    }
+
+    // 6. Local BLOOD_SVM_BIN path emits honest startup delegation notice
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOOD_SVM_BIN", "/opt/bloodclient/svm")
+        let cfg = ServerConfig.from_env()
+        let rep = match try validate_and_describe_startup_env(cfg) {
+            .Ok(r) => move r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert test_str_contains(rep.format_summary(), "BLOOD_SVM_BIN=/opt/bloodclient/svm")
+        assert test_str_contains(rep.format_summary(), "NODE_URL HTTP")
+    }
+}

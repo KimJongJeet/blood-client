@@ -1,0 +1,1032 @@
+// Comprehensive tests for `index`:
+// - Full lifecycle across all 4+1 secondary indexes & Section 9.2 parity hash-sum verification
+// - 8-byte account prefix collision handling (zero false positives / zero false negatives)
+// - LayerOverlay (Layer-in-Front merge semantics)
+// - Query engine refusals, limits (>50k accounts / >64 MiB), filters, and V2 cursor pagination
+// - Durable persistence (`save` / `open`) and checksum/truncation corruption detection
+namespace index
+
+priv fn mk_key(b0: u8, b31: u8) -> codec.Key {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0] = b0
+    bytes[31] = b31
+    codec.Key { bytes }
+}
+
+priv fn mk_colliding_key(prefix_seed: u8, suffix_byte: u8) -> codec.Key {
+    let bytes: [u8; 32] = [0u8; 32]
+    for i in 0..8 {
+        bytes[i] = prefix_seed
+    }
+    bytes[31] = suffix_byte
+    codec.Key { bytes }
+}
+
+priv fn mk_prog_acct(program: codec.Key, lamports: u64, data: Vec<u8>) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports,
+        owner: program,
+        executable: false,
+        rent_epoch: 0u64,
+        data: data.view_of().to_vec(),
+    }
+}
+
+priv fn mk_token_acct(
+    program: codec.Key,
+    mint: codec.Key,
+    owner: codec.Key,
+    amount: u64,
+    delegate: Option<codec.Key>,
+    state: u8,
+) -> codec.StoredAccount {
+    let data = Vec.filled(165, 0u8)
+    for i in 0..32 {
+        data[i] = mint.bytes[i]
+        data[32 + i] = owner.bytes[i]
+    }
+    data[64] = (amount & 0xff).to_u8()
+    data[65] = ((amount >> 8) & 0xff).to_u8()
+    data[66] = ((amount >> 16) & 0xff).to_u8()
+    data[67] = ((amount >> 24) & 0xff).to_u8()
+    data[68] = ((amount >> 32) & 0xff).to_u8()
+    data[69] = ((amount >> 40) & 0xff).to_u8()
+    data[70] = ((amount >> 48) & 0xff).to_u8()
+    data[71] = ((amount >> 56) & 0xff).to_u8()
+    if delegate is .Some(del) {
+        data[72] = 1u8
+        for i in 0..32 {
+            data[76 + i] = del.bytes[i]
+        }
+    }
+    data[108] = state
+    codec.StoredAccount {
+        lamports: 2_039_280u64,
+        owner: program,
+        executable: false,
+        rent_epoch: 0u64,
+        data: move data,
+    }
+}
+
+priv fn lookup_from_map(
+    store: Map<codec.Key, codec.StoredAccount>,
+    keys: [codec.Key],
+) -> Vec<Option<codec.StoredAccount>> {
+    let out: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(keys.len())
+    for k in keys {
+        match store.get_view(k) {
+            .Some(v) => out.push(.Some(clone_account(v.to_owned()))),
+            .None => out.push(.None),
+        }
+    }
+    out
+}
+
+priv fn apply_to_both(
+    mut idx: IndexStore,
+    mut store: Map<codec.Key, codec.StoredAccount>,
+    slot: u64,
+    updates: Vec<(codec.Key, Option<codec.StoredAccount>)>,
+) fails { IndexError } {
+    let old_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.with_capacity(updates.len())
+    let new_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.with_capacity(updates.len())
+    for pair in updates {
+        let k = pair.0
+        let old_opt: Option<codec.StoredAccount> = match store.get_view(k) {
+            .Some(v) => .Some(clone_account(v.to_owned())),
+            .None => .None,
+        }
+        old_rows.push((k, move old_opt))
+        match pair.1 {
+            .Some(na) => {
+                if na.lamports > 0 {
+                    store.insert(k, clone_account(na))
+                } else {
+                    let _ = store.remove(k)
+                }
+                new_rows.push((k, .Some(clone_account(na))))
+            },
+            .None => {
+                let _ = store.remove(k)
+                new_rows.push((k, .None))
+            },
+        }
+    }
+    idx.apply_changes(slot, old_rows, new_rows)?
+}
+
+priv fn rebuild_parity_from_map(slot: u64, store: Map<codec.Key, codec.StoredAccount>) -> IndexParityDigest {
+    let rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.with_capacity(store.len())
+    store.for_each { k, v =>
+        rows.push((k, clone_account(v)))
+    }
+    let fresh = IndexStore.new_in_memory()
+    fresh.rebuild_from_rows(slot, rows.view_of())
+    fresh.parity_digest()
+}
+
+test "index interface skeleton constants intact" {
+    assert MAX_LIST_ACCOUNTS == 50_000
+    assert MAX_LIST_BYTES == 67_108_864
+    assert MAX_PROGRAM_FILTERS == 8
+    assert MAX_MEMCMP_BYTES == 128
+}
+
+test "full lifecycle open, update, owner change, amount=0, close, reopen matches brute-force parity" {
+    let idx = IndexStore.new_in_memory()
+    let store: Map<codec.Key, codec.StoredAccount> = Map.new()
+
+    let prog_a = mk_key(0x50u8, 1u8)
+    let prog_b = mk_key(0x50u8, 2u8)
+    let mint1 = mk_key(0x60u8, 1u8)
+    let mint2 = mk_key(0x60u8, 2u8)
+    let alice = mk_key(0x70u8, 1u8)
+    let bob = mk_key(0x70u8, 2u8)
+    let del1 = mk_key(0x80u8, 1u8)
+    let del2 = mk_key(0x80u8, 2u8)
+    let field_addr1 = mk_key(0x90u8, 1u8)
+    let field_addr2 = mk_key(0x90u8, 2u8)
+
+    let t1 = mk_key(1u8, 1u8)
+    let t2 = mk_key(2u8, 2u8)
+    let t3 = mk_key(3u8, 3u8)
+    let t4 = mk_key(4u8, 4u8)
+    let p1 = mk_key(5u8, 5u8)
+    let f1 = mk_key(6u8, 6u8)
+    let sys1 = mk_key(7u8, 7u8)
+
+    let fd1 = Vec.filled(120, 0u8)
+    for j in 0..32 {
+        fd1[80 + j] = field_addr1.bytes[j]
+    }
+
+    // Slot 100: open accounts across all indexes (including Token-2022, delegate, amount=0, SystemProgram).
+    apply_to_both(mut idx, mut store, 100u64, [
+        (t1, .Some(mk_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint1, alice, 500u64, .Some(del1), 1u8))),
+        (t2, .Some(mk_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint1, alice, 0u64, .None, 1u8))),
+        (t3, .Some(mk_token_acct(codec.TOKEN_2022_PROGRAM_ID, mint1, bob, 900u64, .Some(del1), 1u8))),
+        (t4, .Some(mk_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint2, alice, 250u64, .Some(del2), 2u8))),
+        (p1, .Some(mk_prog_acct(prog_a, 5_000u64, [1u8, 2u8, 3u8, 4u8]))),
+        (f1, .Some(mk_prog_acct(PROG_PUMP_FEES, 5_000u64, fd1))),
+        (sys1, .Some(mk_prog_acct(codec.SYSTEM_PROGRAM_ID, 9_999u64, []))),
+    ])?
+
+    assert idx.parity_digest() == rebuild_parity_from_map(100u64, store)
+
+    // Verify holders_by_mint ordering: (amount DESC, pubkey ASC) including amount=0.
+    let h1 = idx.holders_by_mint_with_lookup(mint1, 10u64, { ks => lookup_from_map(store, ks) })
+    assert h1.len() == 3
+    assert h1[0].0 == t3 && h1[0].1 == 900u64
+    assert h1[1].0 == t1 && h1[1].1 == 500u64
+    assert h1[2].0 == t2 && h1[2].1 == 0u64
+
+    // Top-2 limit returns strictly the top 2.
+    let h1_top2 = idx.holders_by_mint_with_lookup(mint1, 2u64, { ks => lookup_from_map(store, ks) })
+    assert h1_top2.len() == 2
+    assert h1_top2[0].0 == t3 && h1_top2[1].0 == t1
+
+    // Verify tokens_by_owner with and without mint / program filters.
+    let alice_all = idx.tokens_by_owner_with_lookup(alice, .None, .None, { ks => lookup_from_map(store, ks) })?
+    assert alice_all.len() == 3
+    let alice_m1 = idx.tokens_by_owner_with_lookup(alice, .Some(mint1), .None, { ks => lookup_from_map(store, ks) })?
+    assert alice_m1.len() == 2
+    let bob_t22 = idx.tokens_by_owner_with_lookup(bob, .None, .Some(codec.TOKEN_2022_PROGRAM_ID), { ks => lookup_from_map(store, ks) })?
+    assert bob_t22.len() == 1 && bob_t22[0].0 == t3
+
+    // Verify tokens_by_delegate.
+    let del1_accts = idx.tokens_by_delegate_with_lookup(del1, .None, .None, { ks => lookup_from_map(store, ks) })?
+    assert del1_accts.len() == 2
+    assert del1_accts[0].0 == t1 && del1_accts[1].0 == t3
+
+    // Compact into sorted Base before slot 200 deltas.
+    idx.compact_to_base()
+    assert idx.parity_digest() == rebuild_parity_from_map(100u64, store)
+
+    // Slot 200: token owner change (t1: alice->bob), amount update (t1: 500->0, t2: 0->1200),
+    // delegate revoke (t3: del1->None), program owner change (p1: prog_a->prog_b),
+    // field address change (f1: field_addr1->field_addr2), close t4 via None, close sys1 via 0 lamports.
+    let fd2 = Vec.filled(120, 0u8)
+    for j in 0..32 {
+        fd2[80 + j] = field_addr2.bytes[j]
+    }
+    apply_to_both(mut idx, mut store, 200u64, [
+        (t1, .Some(mk_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint1, bob, 0u64, .Some(del2), 1u8))),
+        (t2, .Some(mk_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint1, alice, 1_200u64, .None, 1u8))),
+        (t3, .Some(mk_token_acct(codec.TOKEN_2022_PROGRAM_ID, mint1, bob, 900u64, .None, 1u8))),
+        (t4, .None),
+        (p1, .Some(mk_prog_acct(prog_b, 5_000u64, [9u8, 9u8]))),
+        (f1, .Some(mk_prog_acct(PROG_PUMP_FEES, 5_000u64, fd2))),
+        (sys1, .Some(mk_prog_acct(codec.SYSTEM_PROGRAM_ID, 0u64, []))),
+    ])?
+
+    assert idx.parity_digest() == rebuild_parity_from_map(200u64, store)
+
+    // Check no stale ghost entries remain!
+    let alice_after = idx.tokens_by_owner_with_lookup(alice, .None, .None, { ks => lookup_from_map(store, ks) })?
+    assert alice_after.len() == 1 && alice_after[0].0 == t2
+    let del1_after = idx.tokens_by_delegate_with_lookup(del1, .None, .None, { ks => lookup_from_map(store, ks) })?
+    assert del1_after.is_empty()
+    let del2_after = idx.tokens_by_delegate_with_lookup(del2, .None, .None, { ks => lookup_from_map(store, ks) })?
+    assert del2_after.len() == 1 && del2_after[0].0 == t1
+    let h2 = idx.holders_by_mint_with_lookup(mint1, 10u64, { ks => lookup_from_map(store, ks) })
+    assert h2.len() == 3
+    assert h2[0].0 == t2 && h2[0].1 == 1_200u64
+    assert h2[1].0 == t3 && h2[1].1 == 900u64
+    assert h2[2].0 == t1 && h2[2].1 == 0u64
+    let (pa_rows, _) = idx.program_accounts_with_lookup(
+        ProgramQuery { program: prog_a, filters: [], limit: .None, pagination_key: .None, changed_since_slot: .None },
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert pa_rows.is_empty()
+    let (pb_rows, _) = idx.program_accounts_with_lookup(
+        ProgramQuery { program: prog_b, filters: [], limit: .None, pagination_key: .None, changed_since_slot: .None },
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert pb_rows.len() == 1 && pb_rows[0].0 == p1
+
+    // Slot 300: close t1 with 0 lamports, reopen t4 with new owner bob and new amount, reopen p1 under prog_a.
+    apply_to_both(mut idx, mut store, 300u64, [
+        (t1, .Some(mk_prog_acct(codec.SPL_TOKEN_PROGRAM_ID, 0u64, []))),
+        (t4, .Some(mk_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint1, bob, 1_200u64, .None, 1u8))),
+        (p1, .Some(mk_prog_acct(prog_a, 8_000u64, [1u8, 2u8, 3u8]))),
+    ])?
+
+    assert idx.parity_digest() == rebuild_parity_from_map(300u64, store)
+
+    // Tie-break check: t2 and t4 both have amount 1_200; t2 < t4 by pubkey ASC.
+    let h3 = idx.holders_by_mint_with_lookup(mint1, 10u64, { ks => lookup_from_map(store, ks) })
+    assert h3.len() == 3
+    assert h3[0].0 == t2 && h3[0].1 == 1_200u64
+    assert h3[1].0 == t4 && h3[1].1 == 1_200u64
+    assert h3[2].0 == t3 && h3[2].1 == 900u64
+
+    idx.compact_to_base()
+    assert idx.parity_digest() == rebuild_parity_from_map(300u64, store)
+}
+
+test "8-byte prefix collisions yield zero false positives and zero false negatives across updates and closes" {
+    let idx = IndexStore.new_in_memory()
+    let store: Map<codec.Key, codec.StoredAccount> = Map.new()
+
+    // Three distinct 32-byte keys with IDENTICAL first 8 bytes!
+    let k1 = mk_colliding_key(0xABu8, 1u8)
+    let k2 = mk_colliding_key(0xABu8, 2u8)
+    let k3 = mk_colliding_key(0xABu8, 3u8)
+    assert key_prefix8(k1) == key_prefix8(k2)
+    assert key_prefix8(k2) == key_prefix8(k3)
+
+    let prog_a = mk_key(0x41u8, 1u8)
+    let prog_b = mk_key(0x41u8, 2u8)
+    let mint = mk_key(0x42u8, 1u8)
+    let alice = mk_key(0x43u8, 1u8)
+    let bob = mk_key(0x43u8, 2u8)
+
+    // k1 & k2 are token accounts of alice with SAME mint & SAME amount; k3 belongs to prog_b.
+    apply_to_both(mut idx, mut store, 10u64, [
+        (k1, .Some(mk_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, alice, 500u64, .None, 1u8))),
+        (k2, .Some(mk_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, alice, 500u64, .None, 1u8))),
+        (k3, .Some(mk_prog_acct(prog_b, 1_000u64, [42u8; 16].to_vec()))),
+    ])?
+
+    // Querying prog_b MUST return ONLY k3 (zero false positives from k1, k2 sharing prefix8!).
+    let (pb, _) = idx.program_accounts_with_lookup(
+        ProgramQuery { program: prog_b, filters: [], limit: .None, pagination_key: .None, changed_since_slot: .None },
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert pb.len() == 1 && pb[0].0 == k3
+
+    // Querying alice MUST return both k1 and k2 (never k3!).
+    let alice_t = idx.tokens_by_owner_with_lookup(alice, .None, .None, { ks => lookup_from_map(store, ks) })?
+    assert alice_t.len() == 2 && alice_t[0].0 == k1 && alice_t[1].0 == k2
+
+    // Holders tie-break with colliding prefix8: k1 < k2 by full 32-byte pubkey!
+    let hs = idx.holders_by_mint_with_lookup(mint, 10u64, { ks => lookup_from_map(store, ks) })
+    assert hs.len() == 2 && hs[0].0 == k1 && hs[1].0 == k2
+
+    // Close k1 -> k2 MUST still be returned (zero false negatives from removing shared prefix8!).
+    apply_to_both(mut idx, mut store, 20u64, [
+        (k1, .None),
+    ])?
+    let alice_after_close = idx.tokens_by_owner_with_lookup(alice, .None, .None, { ks => lookup_from_map(store, ks) })?
+    assert alice_after_close.len() == 1 && alice_after_close[0].0 == k2
+    let hs_after = idx.holders_by_mint_with_lookup(mint, 10u64, { ks => lookup_from_map(store, ks) })
+    assert hs_after.len() == 1 && hs_after[0].0 == k2
+
+    // Reopen k1 under prog_a and move k2 to bob; verify zero leaks and exact parity.
+    apply_to_both(mut idx, mut store, 30u64, [
+        (k1, .Some(mk_prog_acct(prog_a, 2_000u64, [7u8; 8].to_vec()))),
+        (k2, .Some(mk_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, bob, 750u64, .None, 1u8))),
+    ])?
+    assert idx.tokens_by_owner_with_lookup(alice, .None, .None, { ks => lookup_from_map(store, ks) })?.is_empty()
+    let bob_t = idx.tokens_by_owner_with_lookup(bob, .None, .None, { ks => lookup_from_map(store, ks) })?
+    assert bob_t.len() == 1 && bob_t[0].0 == k2
+    let (pa, _) = idx.program_accounts_with_lookup(
+        ProgramQuery { program: prog_a, filters: [], limit: .None, pagination_key: .None, changed_since_slot: .None },
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert pa.len() == 1 && pa[0].0 == k1
+    assert idx.parity_digest() == rebuild_parity_from_map(30u64, store)
+}
+
+test "LayerOverlay enforces Layer-in-Front merge semantics over colliding prefixes and untouched base" {
+    let idx = IndexStore.new_in_memory()
+    let store: Map<codec.Key, codec.StoredAccount> = Map.new()
+
+    let mint = mk_key(0x55u8, 1u8)
+    let alice = mk_key(0x56u8, 1u8)
+    let bob = mk_key(0x56u8, 2u8)
+    let k1 = mk_colliding_key(0xCDu8, 1u8)
+    let k2 = mk_colliding_key(0xCDu8, 2u8)
+    let k3 = mk_colliding_key(0xCDu8, 3u8)
+
+    apply_to_both(mut idx, mut store, 100u64, [
+        (k1, .Some(mk_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, alice, 100u64, .None, 1u8))),
+        (k2, .Some(mk_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, alice, 200u64, .None, 1u8))),
+    ])?
+    idx.compact_to_base()
+
+    // In-flight layer at slot 150:
+    // - k1 changes owner alice->bob and amount 100->999
+    // - k2 is untouched
+    // - k3 is newly opened under alice with amount 500 (same prefix8!)
+    let ov_changes: Vec<(codec.Key, Option<codec.StoredAccount>)> = [
+        (k1, .Some(mk_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, bob, 999u64, .None, 1u8))),
+        (k3, .Some(mk_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, alice, 500u64, .None, 1u8))),
+    ]
+    let ov = LayerOverlay.from_changes(150u64, ov_changes.view_of())
+    idx.set_layer_overlay(move ov)
+    assert idx.effective_slot() == 150u64
+
+    // NOTE: `store` still has the OLD slot-100 values (k1=alice/100, k3 absent)!
+    // Readers MUST see the slot-150 overlay atomically!
+    let alice_ov = idx.tokens_by_owner_with_lookup(alice, .None, .None, { ks => lookup_from_map(store, ks) })?
+    assert alice_ov.len() == 2
+    assert alice_ov[0].0 == k2
+    assert alice_ov[1].0 == k3
+
+    let bob_ov = idx.tokens_by_owner_with_lookup(bob, .None, .None, { ks => lookup_from_map(store, ks) })?
+    assert bob_ov.len() == 1 && bob_ov[0].0 == k1
+
+    let holders_ov = idx.holders_by_mint_with_lookup(mint, 10u64, { ks => lookup_from_map(store, ks) })
+    assert holders_ov.len() == 3
+    assert holders_ov[0].0 == k1 && holders_ov[0].1 == 999u64
+    assert holders_ov[1].0 == k3 && holders_ov[1].1 == 500u64
+    assert holders_ov[2].0 == k2 && holders_ov[2].1 == 200u64
+
+    // changed_since_slot = 150 returns ONLY k1 and k3 (not untouched k2 from slot 100)!
+    let (changed_rows, _) = idx.program_accounts_with_lookup(
+        ProgramQuery {
+            program: codec.SPL_TOKEN_PROGRAM_ID,
+            filters: [AccountFilter.Memcmp { offset: 0u64, bytes: mint.bytes.to_vec() }],
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .Some(150u64),
+        },
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert changed_rows.len() == 2
+    assert changed_rows[0].0 == k1 && changed_rows[1].0 == k3
+
+    // Now clear overlay -> immediately reverts cleanly to slot 100!
+    idx.clear_layer_overlay()
+    assert idx.effective_slot() == 100u64
+    let alice_reverted = idx.tokens_by_owner_with_lookup(alice, .None, .None, { ks => lookup_from_map(store, ks) })?
+    assert alice_reverted.len() == 2 && alice_reverted[0].0 == k1 && alice_reverted[1].0 == k2
+}
+
+test "query refusals: unfiltered token programs, SystemProgram, >8 filters, >128B memcmp, invalid token state" {
+    let idx = IndexStore.new_in_memory()
+    let store: Map<codec.Key, codec.StoredAccount> = Map.new()
+    let prog = mk_key(0x31u8, 1u8)
+
+    // 1. Unfiltered SPL Token -> UnfilteredTokenProgram
+    let spl_refused = try {
+        let _ = idx.program_accounts_with_lookup(
+            ProgramQuery { program: codec.SPL_TOKEN_PROGRAM_ID, filters: [], limit: .None, pagination_key: .None, changed_since_slot: .None },
+            { ks => lookup_from_map(store, ks) },
+        )?
+        false
+    } catch {
+        IndexError.UnfilteredTokenProgram => true,
+        other => fail other,
+    }
+    assert spl_refused
+
+    // 2. Unfiltered Token-2022 -> UnfilteredTokenProgram
+    let t22_refused = try {
+        let _ = idx.program_accounts_with_lookup(
+            ProgramQuery { program: codec.TOKEN_2022_PROGRAM_ID, filters: [], limit: .None, pagination_key: .None, changed_since_slot: .None },
+            { ks => lookup_from_map(store, ks) },
+        )?
+        false
+    } catch {
+        IndexError.UnfilteredTokenProgram => true,
+        other => fail other,
+    }
+    assert t22_refused
+
+    // 3. SystemProgram -> InvalidFilter
+    let sys_refused = try {
+        let _ = idx.program_accounts_with_lookup(
+            ProgramQuery { program: codec.SYSTEM_PROGRAM_ID, filters: [], limit: .None, pagination_key: .None, changed_since_slot: .None },
+            { ks => lookup_from_map(store, ks) },
+        )?
+        false
+    } catch {
+        IndexError.InvalidFilter { msg: _ } => true,
+        other => fail other,
+    }
+    assert sys_refused
+
+    // 4. > 8 filters (9 filters) -> InvalidFilter
+    let nine_filters: Vec<AccountFilter> = []
+    for _ in 0..9 {
+        nine_filters.push(AccountFilter.DataSize { size: 16u64 })
+    }
+    let too_many_filters = try {
+        let _ = idx.program_accounts_with_lookup(
+            ProgramQuery { program: prog, filters: move nine_filters, limit: .None, pagination_key: .None, changed_since_slot: .None },
+            { ks => lookup_from_map(store, ks) },
+        )?
+        false
+    } catch {
+        IndexError.InvalidFilter { msg: _ } => true,
+        other => fail other,
+    }
+    assert too_many_filters
+
+    // 5. > 128-byte Memcmp (129 bytes) -> InvalidFilter
+    let too_long_memcmp = try {
+        let _ = idx.program_accounts_with_lookup(
+            ProgramQuery {
+                program: prog,
+                filters: [AccountFilter.Memcmp { offset: 0u64, bytes: Vec.filled(129, 1u8) }],
+                limit: .None,
+                pagination_key: .None,
+                changed_since_slot: .None,
+            },
+            { ks => lookup_from_map(store, ks) },
+        )?
+        false
+    } catch {
+        IndexError.InvalidFilter { msg: _ } => true,
+        other => fail other,
+    }
+    assert too_long_memcmp
+
+    // 6. Invalid TokenAccountState (state = 3) -> InvalidFilter
+    let bad_state = try {
+        let _ = idx.program_accounts_with_lookup(
+            ProgramQuery {
+                program: codec.SPL_TOKEN_PROGRAM_ID,
+                filters: [AccountFilter.TokenAccountState { state: 3u8 }],
+                limit: .None,
+                pagination_key: .None,
+                changed_since_slot: .None,
+            },
+            { ks => lookup_from_map(store, ks) },
+        )?
+        false
+    } catch {
+        IndexError.InvalidFilter { msg: _ } => true,
+        other => fail other,
+    }
+    assert bad_state
+}
+
+test "filters evaluate DataSize, full-data Memcmp (overflow safe), and TokenAccountState (0, 1, 2)" {
+    let idx = IndexStore.new_in_memory()
+    let store: Map<codec.Key, codec.StoredAccount> = Map.new()
+
+    let prog = mk_key(0x21u8, 1u8)
+    let mint = mk_key(0x22u8, 1u8)
+    let owner = mk_key(0x23u8, 1u8)
+
+    let k_uninit = mk_key(1u8, 1u8)
+    let k_init = mk_key(2u8, 2u8)
+    let k_frozen = mk_key(3u8, 3u8)
+    let k_t22_ext = mk_key(4u8, 4u8)
+    let k_t22_mint = mk_key(5u8, 5u8)
+    let k_t22_multi = mk_key(6u8, 6u8)
+    let k_custom = mk_key(7u8, 7u8)
+
+    let d_ext = Vec.filled(180, 0u8)
+    d_ext[108] = 1u8
+    d_ext[165] = 2u8 // Token-2022 AccountType::Account
+    let d_mint_ext = Vec.filled(180, 0u8)
+    d_mint_ext[108] = 1u8
+    d_mint_ext[165] = 1u8 // Token-2022 AccountType::Mint (NOT a token account!)
+    let d_multi = Vec.filled(355, 0u8)
+    d_multi[108] = 1u8
+    d_multi[165] = 2u8 // 355-byte multisig (NOT a token account!)
+
+    let d_custom = Vec.filled(64, 0u8)
+    d_custom[40] = 0xDEu8
+    d_custom[41] = 0xADu8
+    d_custom[42] = 0xBEu8
+    d_custom[43] = 0xEFu8
+
+    apply_to_both(mut idx, mut store, 50u64, [
+        (k_uninit, .Some(mk_token_acct(codec.TOKEN_2022_PROGRAM_ID, mint, owner, 0u64, .None, 0u8))),
+        (k_init, .Some(mk_token_acct(codec.TOKEN_2022_PROGRAM_ID, mint, owner, 10u64, .None, 1u8))),
+        (k_frozen, .Some(mk_token_acct(codec.TOKEN_2022_PROGRAM_ID, mint, owner, 20u64, .None, 2u8))),
+        (k_t22_ext, .Some(mk_prog_acct(codec.TOKEN_2022_PROGRAM_ID, 1_000u64, d_ext))),
+        (k_t22_mint, .Some(mk_prog_acct(codec.TOKEN_2022_PROGRAM_ID, 1_000u64, d_mint_ext))),
+        (k_t22_multi, .Some(mk_prog_acct(codec.TOKEN_2022_PROGRAM_ID, 1_000u64, d_multi))),
+        (k_custom, .Some(mk_prog_acct(prog, 1_000u64, d_custom))),
+    ])?
+
+    // TokenAccountState 0 (uninitialized), 1 (initialized), 2 (frozen).
+    let (r0, _) = idx.program_accounts_with_lookup(
+        ProgramQuery { program: codec.TOKEN_2022_PROGRAM_ID, filters: [AccountFilter.TokenAccountState { state: 0u8 }], limit: .None, pagination_key: .None, changed_since_slot: .None },
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert r0.len() == 1 && r0[0].0 == k_uninit
+
+    let (r1, _) = idx.program_accounts_with_lookup(
+        ProgramQuery { program: codec.TOKEN_2022_PROGRAM_ID, filters: [AccountFilter.TokenAccountState { state: 1u8 }], limit: .None, pagination_key: .None, changed_since_slot: .None },
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert r1.len() == 2 && r1[0].0 == k_init && r1[1].0 == k_t22_ext
+
+    let (r2, _) = idx.program_accounts_with_lookup(
+        ProgramQuery { program: codec.TOKEN_2022_PROGRAM_ID, filters: [AccountFilter.TokenAccountState { state: 2u8 }], limit: .None, pagination_key: .None, changed_since_slot: .None },
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert r2.len() == 1 && r2[0].0 == k_frozen
+
+    // Memcmp at deep offset 40 against FULL data + overflow-safe u64::MAX offset.
+    let (rc, _) = idx.program_accounts_with_lookup(
+        ProgramQuery {
+            program: prog,
+            filters: [
+                AccountFilter.DataSize { size: 64u64 },
+                AccountFilter.Memcmp { offset: 40u64, bytes: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8] },
+            ],
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .None,
+        },
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert rc.len() == 1 && rc[0].0 == k_custom
+
+    let (r_ovf, _) = idx.program_accounts_with_lookup(
+        ProgramQuery {
+            program: prog,
+            filters: [AccountFilter.Memcmp { offset: std.u64.MAX, bytes: [1u8] }],
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .None,
+        },
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert r_ovf.is_empty()
+}
+
+test "unpaginated limits refuse >50,000 accounts and >64 MiB data without silent truncation" {
+    let prog_big = mk_key(0xAAu8, 1u8)
+    let idx_bytes = IndexStore.new_in_memory()
+    let store_bytes: Map<codec.Key, codec.StoredAccount> = Map.new()
+
+    // 65 accounts x 1,048,576 bytes (1 MiB) = 65 MiB > 64 MiB (67,108,864 bytes)!
+    let updates: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+    for i in 1u64..=65u64 {
+        let kb: [u8; 32] = [0u8; 32]
+        kb[0] = i.to_u8()
+        let k = codec.Key { bytes: kb }
+        updates.push((k, .Some(mk_prog_acct(prog_big, 100u64, Vec.filled(1_048_576, 1u8)))))
+    }
+    apply_to_both(mut idx_bytes, mut store_bytes, 10u64, updates)?
+
+    let exceeded_64mb = try {
+        let _ = idx_bytes.program_accounts_with_lookup(
+            ProgramQuery { program: prog_big, filters: [], limit: .None, pagination_key: .None, changed_since_slot: .None },
+            { ks => lookup_from_map(store_bytes, ks) },
+        )?
+        false
+    } catch {
+        IndexError.LimitExceeded { msg: _ } => true,
+        other => fail other,
+    }
+    assert exceeded_64mb
+
+    // Paginated V2 cleanly splits 65 MiB into 2 pages (64 MiB on page 1, 1 MiB on page 2)!
+    let page1 = idx_bytes.program_accounts_v2_with_lookup(
+        ProgramV2Query { program: prog_big, filters: [], limit: .Some(1_000u64), cursor: .None, changed_since_slot: .None },
+        { ks => lookup_from_map(store_bytes, ks) },
+    )?
+    assert page1.accounts.len() == 64
+    assert page1.next_cursor.is_some()
+    let page2 = idx_bytes.program_accounts_v2_with_lookup(
+        ProgramV2Query { program: prog_big, filters: [], limit: .Some(1_000u64), cursor: page1.next_cursor, changed_since_slot: .None },
+        { ks => lookup_from_map(store_bytes, ks) },
+    )?
+    assert page2.accounts.len() == 1
+    assert page2.next_cursor.is_none()
+
+    // >50,000 account limit check (tested at real MAX_LIST_ACCOUNTS = 50,000 with 50,001 tiny accounts!).
+    let prog_many = mk_key(0xABu8, 2u8)
+    let rows_many: Vec<(codec.Key, codec.StoredAccount)> = Vec.with_capacity(50_001)
+    let tiny = mk_prog_acct(prog_many, 1u64, [1u8])
+    for i in 0u64..50_001u64 {
+        let kb: [u8; 32] = [0u8; 32]
+        kb[0] = ((i >> 16) & 0xff).to_u8()
+        kb[1] = ((i >> 8) & 0xff).to_u8()
+        kb[2] = (i & 0xff).to_u8()
+        rows_many.push((codec.Key { bytes: kb }, clone_account(tiny)))
+    }
+    let idx_many = IndexStore.new_in_memory()
+    idx_many.rebuild_from_rows(20u64, rows_many.view_of())
+
+    // Fast lookup closure returning the tiny account for any requested key.
+    let exceeded_50k = try {
+        let _ = idx_many.program_accounts_with_lookup(
+            ProgramQuery { program: prog_many, filters: [], limit: .None, pagination_key: .None, changed_since_slot: .None },
+            { ks =>
+                let res: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(ks.len())
+                for _ in ks {
+                    res.push(.Some(clone_account(tiny)))
+                }
+                res
+            },
+        )?
+        false
+    } catch {
+        IndexError.LimitExceeded { msg: _ } => true,
+        other => fail other,
+    }
+    assert exceeded_50k
+}
+
+test "getProgramAccountsV2 paginates strictly by pubkey, tracks changedSinceSlot, and rejects mismatched-filter cursors" {
+    let idx = IndexStore.new_in_memory()
+    let store: Map<codec.Key, codec.StoredAccount> = Map.new()
+    let prog = mk_key(0x99u8, 1u8)
+
+    // 10 accounts at slot 100, 5 more accounts at slot 200.
+    let batch1: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+    for n in 1u8..=10u8 {
+        batch1.push((mk_key(n, n), .Some(mk_prog_acct(prog, 100u64, [n; 16].to_vec()))))
+    }
+    apply_to_both(mut idx, mut store, 100u64, batch1)?
+
+    let batch2: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+    for n in 11u8..=15u8 {
+        batch2.push((mk_key(n, n), .Some(mk_prog_acct(prog, 100u64, [n; 16].to_vec()))))
+    }
+    apply_to_both(mut idx, mut store, 200u64, batch2)?
+
+    // Walk ALL 15 accounts in pages of 4 -> expect 4, 4, 4, 3 in strictly ascending key order.
+    let collected: Vec<codec.Key> = []
+    let cursor: Option<str> = .None
+    let pages: u64 = 0
+    let saved_page1_cursor: Option<str> = .None
+
+    while true {
+        let page = idx.program_accounts_v2_with_lookup(
+            ProgramV2Query {
+                program: prog,
+                filters: [AccountFilter.DataSize { size: 16u64 }],
+                limit: .Some(4u64),
+                cursor: cursor.clone(),
+                changed_since_slot: .None,
+            },
+            { ks => lookup_from_map(store, ks) },
+        )?
+        pages += 1
+        assert page.accounts.len() <= 4
+        if pages == 1 {
+            saved_page1_cursor = page.next_cursor.clone()
+        }
+        for pair in page.accounts {
+            if !collected.is_empty() {
+                assert key_gt(pair.0, collected[collected.len() - 1])
+            }
+            collected.push(pair.0)
+        }
+        if page.next_cursor.is_none() {
+            break
+        }
+        cursor = page.next_cursor
+    }
+    assert pages == 4
+    assert collected.len() == 15
+
+    // Reusing page 1's cursor with DIFFERENT filters MUST be rejected!
+    let mismatch_filter_rejected = try {
+        let _ = idx.program_accounts_v2_with_lookup(
+            ProgramV2Query {
+                program: prog,
+                filters: [AccountFilter.DataSize { size: 32u64 }],
+                limit: .Some(4u64),
+                cursor: saved_page1_cursor.clone(),
+                changed_since_slot: .None,
+            },
+            { ks => lookup_from_map(store, ks) },
+        )?
+        false
+    } catch {
+        IndexError.InvalidFilter { msg: _ } => true,
+        other => fail other,
+    }
+    assert mismatch_filter_rejected
+
+    // Reusing cursor with DIFFERENT changed_since_slot MUST also be rejected!
+    let mismatch_slot_rejected = try {
+        let _ = idx.program_accounts_v2_with_lookup(
+            ProgramV2Query {
+                program: prog,
+                filters: [AccountFilter.DataSize { size: 16u64 }],
+                limit: .Some(4u64),
+                cursor: saved_page1_cursor.clone(),
+                changed_since_slot: .Some(150u64),
+            },
+            { ks => lookup_from_map(store, ks) },
+        )?
+        false
+    } catch {
+        IndexError.InvalidFilter { msg: _ } => true,
+        other => fail other,
+    }
+    assert mismatch_slot_rejected
+
+    // changed_since_slot = 150 returns ONLY the 5 accounts from slot 200 (11..=15).
+    let recent = idx.program_accounts_v2_with_lookup(
+        ProgramV2Query {
+            program: prog,
+            filters: [AccountFilter.DataSize { size: 16u64 }],
+            limit: .Some(10u64),
+            cursor: .None,
+            changed_since_slot: .Some(150u64),
+        },
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert recent.accounts.len() == 5
+    assert recent.accounts[0].0 == mk_key(11u8, 11u8)
+    assert recent.accounts[4].0 == mk_key(15u8, 15u8)
+    assert recent.next_cursor.is_none()
+
+    // Advancing slot before using saved_page1_cursor populates `page_before_slot`.
+    apply_to_both(mut idx, mut store, 250u64, [
+        (mk_key(16u8, 16u8), .Some(mk_prog_acct(prog, 100u64, [16u8; 16].to_vec()))),
+    ])?
+    let after_slot_bump = idx.program_accounts_v2_with_lookup(
+        ProgramV2Query {
+            program: prog,
+            filters: [AccountFilter.DataSize { size: 16u64 }],
+            limit: .Some(4u64),
+            cursor: saved_page1_cursor,
+            changed_since_slot: .None,
+        },
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert after_slot_bump.slot == 250u64
+    assert after_slot_bump.page_before_slot == .Some(200u64)
+}
+
+test "durable save and open persist all indexes across restart and reject corrupt or truncated index.bin" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-index-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "index")
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+
+        // Fresh open on empty directory succeeds with slot 0 and zero in-RAM prefix_keys/account_meta.
+        let idx = IndexStore.open(dir)?
+        assert idx.slot == 0u64
+        assert idx.mem_prefix_keys_len() == 0u64
+        assert idx.mem_account_meta_len() == 0u64
+
+        let acct_store = accounts.AccountStore.open(acct_dir)?
+        let mint = mk_key(0x71u8, 1u8)
+        let alice = mk_key(0x72u8, 1u8)
+        let del = mk_key(0x73u8, 1u8)
+        let f_addr = mk_key(0x74u8, 1u8)
+        let k1 = mk_colliding_key(0xEEu8, 1u8)
+        let k2 = mk_colliding_key(0xEEu8, 2u8)
+        let kf = mk_key(0x75u8, 1u8)
+
+        let fd = Vec.filled(120, 0u8)
+        for j in 0..32 {
+            fd[80 + j] = f_addr.bytes[j]
+        }
+
+        let a1 = mk_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, alice, 42_000u64, .Some(del), 1u8)
+        let a2 = mk_token_acct(codec.TOKEN_2022_PROGRAM_ID, mint, alice, 99_000u64, .None, 1u8)
+        let af = mk_prog_acct(PROG_PUMP_FEES, 5_000u64, fd)
+
+        let _ = acct_store.apply_layer(accounts.LayerBatch {
+            base_slot: 0u64,
+            slot: 777u64,
+            changes: [
+                accounts.AccountChange { key: k1, account: .Some(clone_account(a1)) },
+                accounts.AccountChange { key: k2, account: .Some(clone_account(a2)) },
+                accounts.AccountChange { key: kf, account: .Some(clone_account(af)) },
+            ],
+            expected_lthash: .None,
+        })?
+        idx.apply_changes(777u64, [], [
+            (k1, .Some(move a1)),
+            (k2, .Some(move a2)),
+            (kf, .Some(move af)),
+        ])?
+        idx.set_total_supply(123_456_789u64)
+        assert idx.mem_prefix_keys_len() == 0u64
+        assert idx.mem_account_meta_len() == 0u64
+
+        let digest_before = idx.parity_digest()
+        idx.save()?
+
+        // Reopen from disk and verify exact state, zero RAM prefix_keys/meta, parity digest, and queries.
+        let reopened = IndexStore.open(dir)?
+        assert reopened.slot == 777u64
+        assert reopened.total_supply == 123_456_789u64
+        assert reopened.mem_prefix_keys_len() == 0u64
+        assert reopened.mem_account_meta_len() == 0u64
+        assert reopened.parity_digest() == digest_before
+
+        let hs = reopened.holders_by_mint(acct_store, mint, 10u64)?
+        assert hs.len() == 2 && hs[0].0 == k2 && hs[0].1 == 99_000u64 && hs[1].0 == k1 && hs[1].1 == 42_000u64
+
+        let fpage = reopened.program_accounts_v2(
+            acct_store,
+            ProgramV2Query {
+                program: PROG_PUMP_FEES,
+                filters: [AccountFilter.Memcmp { offset: 80u64, bytes: f_addr.bytes.to_vec() }],
+                limit: .Some(10u64),
+                cursor: .None,
+                changed_since_slot: .Some(777u64),
+            },
+        )?
+        assert fpage.index_used == QueryIndexUsed.FieldIndex
+        assert fpage.accounts.len() == 1 && fpage.accounts[0].0 == kf
+
+        let d_rows = reopened.tokens_by_delegate(acct_store, del, .None, .None)?
+        assert d_rows.len() == 1 && d_rows[0].0 == k1
+
+        // Flip 1 bit in active delta-log file -> open MUST fail with checksum mismatch!
+        let bin_path = std.path.join(dir, idx.active_snapshot_file())
+        let bytes = std.sys.Fs.read(bin_path)?
+        assert bytes.len() > 20
+        bytes[10] = bytes[10] ^ 0x01u8
+        std.sys.Fs.write(bin_path, bytes)?
+
+        let corrupt_failed = try {
+            let _ = IndexStore.open(dir)?
+            false
+        } catch {
+            IndexError.Io { msg: _ } => true,
+            other => fail other,
+        }
+        assert corrupt_failed
+
+        // Truncate active delta-log file below descriptor log_end_offset -> open MUST fail with truncation error!
+        let trunc: Vec<u8> = [66u8, 83u8, 73u8, 76u8, 1u8, 0u8, 0u8, 0u8]
+        std.sys.Fs.write(bin_path, trunc)?
+        let trunc_failed = try {
+            let _ = IndexStore.open(dir)?
+            false
+        } catch {
+            IndexError.Io { msg: _ } => true,
+            other => fail other,
+        }
+        assert trunc_failed
+    }
+}
+
+test "program_accounts routes token queries to OwnerTokens, MintHolders, DelegateTokens, and short-circuits contradictions" {
+    let idx = IndexStore.new_in_memory()
+    let store: Map<codec.Key, codec.StoredAccount> = Map.new()
+
+    let mint = mk_key(0x61u8, 1u8)
+    let alice = mk_key(0x62u8, 1u8)
+    let bob = mk_key(0x62u8, 2u8)
+    let del = mk_key(0x63u8, 1u8)
+
+    let updates: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+    // 10 accounts of mint owned by bob; 1 account of mint owned by alice & delegated to del.
+    for n in 1u8..=10u8 {
+        updates.push((mk_key(n, n), .Some(mk_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, bob, n.to_u64() * 10u64, .None, 1u8))))
+    }
+    let special = mk_key(20u8, 20u8)
+    updates.push((special, .Some(mk_token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, alice, 777u64, .Some(del), 1u8))))
+    apply_to_both(mut idx, mut store, 100u64, updates)?
+
+    // 1. Mint-only memcmp@0 -> MintHolders
+    let (r_mint, _, u_mint) = idx.program_accounts_with_limits_lookup(
+        ProgramQuery {
+            program: codec.SPL_TOKEN_PROGRAM_ID,
+            filters: [AccountFilter.Memcmp { offset: 0u64, bytes: mint.bytes.to_vec() }],
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .None,
+        },
+        MAX_LIST_ACCOUNTS,
+        MAX_LIST_BYTES,
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert u_mint == QueryIndexUsed.MintHolders
+    assert r_mint.len() == 11
+
+    // 2. Owner-only memcmp@32 -> OwnerTokens
+    let (r_owner, _, u_owner) = idx.program_accounts_with_limits_lookup(
+        ProgramQuery {
+            program: codec.SPL_TOKEN_PROGRAM_ID,
+            filters: [AccountFilter.Memcmp { offset: 32u64, bytes: alice.bytes.to_vec() }],
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .None,
+        },
+        MAX_LIST_ACCOUNTS,
+        MAX_LIST_BYTES,
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert u_owner == QueryIndexUsed.OwnerTokens
+    assert r_owner.len() == 1 && r_owner[0].0 == special
+
+    // 3. Mint@0 + Owner@32 picks the shorter index (OwnerTokens has 1 vs MintHolders has 11!)
+    let (r_both, _, u_both) = idx.program_accounts_with_limits_lookup(
+        ProgramQuery {
+            program: codec.SPL_TOKEN_PROGRAM_ID,
+            filters: [
+                AccountFilter.Memcmp { offset: 0u64, bytes: mint.bytes.to_vec() },
+                AccountFilter.Memcmp { offset: 32u64, bytes: alice.bytes.to_vec() },
+            ],
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .None,
+        },
+        MAX_LIST_ACCOUNTS,
+        MAX_LIST_BYTES,
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert u_both == QueryIndexUsed.OwnerTokens
+    assert r_both.len() == 1 && r_both[0].0 == special
+
+    // 4. Delegate memcmp (36 bytes at offset 72: [1,0,0,0] || delegate) -> DelegateTokens
+    let del_bytes: Vec<u8> = [1u8, 0u8, 0u8, 0u8]
+    del_bytes.push_bytes(del.bytes)
+    let (r_del, _, u_del) = idx.program_accounts_with_limits_lookup(
+        ProgramQuery {
+            program: codec.SPL_TOKEN_PROGRAM_ID,
+            filters: [AccountFilter.Memcmp { offset: 72u64, bytes: move del_bytes }],
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .None,
+        },
+        MAX_LIST_ACCOUNTS,
+        MAX_LIST_BYTES,
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert u_del == QueryIndexUsed.DelegateTokens
+    assert r_del.len() == 1 && r_del[0].0 == special
+
+    // 5. Contradictory DataSize filters -> EmptyShortCircuit
+    let (r_empty, _, u_empty) = idx.program_accounts_with_limits_lookup(
+        ProgramQuery {
+            program: codec.SPL_TOKEN_PROGRAM_ID,
+            filters: [
+                AccountFilter.DataSize { size: 165u64 },
+                AccountFilter.DataSize { size: 82u64 },
+            ],
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .None,
+        },
+        MAX_LIST_ACCOUNTS,
+        MAX_LIST_BYTES,
+        { ks => lookup_from_map(store, ks) },
+    )?
+    assert u_empty == QueryIndexUsed.EmptyShortCircuit
+    assert r_empty.is_empty()
+
+    // 6. Malformed pagination cursors and limit == 0 are cleanly refused.
+    let bad_cursor = try {
+        let _ = PaginationCursor.decode("not-a-valid-cursor-0OIl")?
+        false
+    } catch {
+        IndexError.InvalidFilter { msg: _ } => true,
+        other => fail other,
+    }
+    assert bad_cursor
+
+    let zero_limit = try {
+        let _ = idx.program_accounts_v2_with_lookup(
+            ProgramV2Query {
+                program: codec.SPL_TOKEN_PROGRAM_ID,
+                filters: [AccountFilter.DataSize { size: 165u64 }],
+                limit: .Some(0u64),
+                cursor: .None,
+                changed_since_slot: .None,
+            },
+            { ks => lookup_from_map(store, ks) },
+        )?
+        false
+    } catch {
+        IndexError.InvalidFilter { msg: _ } => true,
+        other => fail other,
+    }
+    assert zero_limit
+}

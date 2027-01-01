@@ -1,0 +1,63 @@
+/// Top-level wiring tests for `breakers` — `lib.blood`: verifies that
+/// `run_parser_fuzz`, `run_crash_recovery_drill`, `run_sub_flood_drill`, and `run_all_breakers`
+/// delegate cleanly to the real adversarial implementations with zero remaining stubs.
+namespace breakers
+
+test "lib.blood run_parser_fuzz delegates cleanly to real fuzz_all_parsers" {
+    let r0 = run_parser_fuzz(1, 0)
+    assert r0.suite == "parser_fuzz"
+    assert r0.iterations == 0
+    assert r0.failures == 0
+    assert r0.notes.is_empty()
+
+    let r = run_parser_fuzz(0x51a7_e001u64, 550)
+    assert r.suite == "parser_fuzz"
+    assert r.iterations == 550
+    assert r.failures == 0
+    assert r.notes.len() == 11
+}
+
+test "lib.blood run_crash_recovery_drill delegates cleanly to real run_storage_fault_drills_in_dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("brk-lib-crash-")?
+        defer tmp.close_quiet()
+
+        let r0 = run_crash_recovery_drill(tmp.path(), 0)
+        assert r0.suite == "crash_recovery"
+        assert r0.iterations == 0
+        assert r0.failures == 0
+
+        let r = run_crash_recovery_drill(tmp.path(), 16)
+        assert r.suite == "crash_recovery"
+        assert r.failures == 0
+        assert r.iterations >= 350
+        for n in r.notes {
+            assert n != "not yet"
+        }
+    }
+}
+
+test "lib.blood run_sub_flood_drill delegates cleanly to real lying-peer and streams.SubscriptionHub flood drills" {
+    let r = run_sub_flood_drill(2_000)
+    assert r.suite == "sub_flood"
+    assert r.failures == 0
+    assert r.iterations >= 75
+    for n in r.notes {
+        assert n != "not yet"
+    }
+}
+
+test "lib.blood run_all_breakers_with_counts aggregates all 3 adversarial suites cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("brk-lib-all-")?
+        defer tmp.close_quiet()
+
+        let r = run_all_breakers_with_counts(tmp.path(), 0x1337_b100du64, 220, 12, 2_000)
+        assert r.suite == "all_breakers"
+        assert r.failures == 0
+        assert r.iterations >= 650
+        for n in r.notes {
+            assert n != "not yet"
+        }
+    }
+}

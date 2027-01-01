@@ -1,0 +1,902 @@
+// Source: svm/lthash.blood (adapted with base58 helper from node/base58.blood and lattice helpers from state/src/lattice.rs)
+/// Pure-Blood BLAKE3 + BLAKE3 XOF (arbitrary-length & 2,048-byte) and Solana SIMD-0215 `LtHash`
+/// + SIMD-0223 `bank_hash`.
+/// Uses `std.hash.Blake3` / `std.hash.blake3_subtree_cv` for multi-chunk hashing,
+/// 8-way SIMD (`std.simd.u32x8`) for 2,048-byte XOF expansion, and `std.simd.u16x16`
+/// for 1,024-limb homomorphic lattice arithmetic.
+namespace hash
+
+priv const B3_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]
+
+
+priv const B3_CHUNK_START: u32 = 1
+priv const B3_CHUNK_END: u32 = 2
+priv const B3_PARENT: u32 = 4
+priv const B3_ROOT: u32 = 8
+
+priv const B3_BLOCK_LEN: u64 = 64
+priv const B3_CHUNK_LEN: u64 = 1024
+
+/// Number of `u16` elements in a Solana SIMD-0215 `AccountsLtHash` (2,048 bytes).
+pub const LTHASH_LIMBS: u64 = 1024
+pub const LTHASH_BYTES: u64 = 2048
+
+/// Manifest scan window from the end of a Solana snapshot manifest (`state/src/lattice.rs::TAIL`).
+priv const LTHASH_MANIFEST_TAIL: u64 = 16_384
+/// Maximum candidate parts for `lthash_which_add_up` GF(2) linear solver (`state/src/lattice.rs::MOST_PARTS`).
+pub const LTHASH_MOST_PARTS: u64 = 960
+
+priv const B58_ALPHABET: [u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+// ============================================================================
+// Streaming BLAKE3 (backed by native std.hash.Blake3)
+// ============================================================================
+
+/// Streaming BLAKE3 hasher with arbitrary-length XOF output and zero heap allocations.
+pub struct Blake3 {
+    pub total_bytes: u64
+    priv inner: std.hash.Blake3
+}
+
+pub fn Blake3.new() -> Blake3 {
+    Blake3 {
+        total_bytes: 0
+        inner: std.hash.Blake3.new()
+    }
+}
+
+@overflow(wrap)
+pub fn Blake3.update(mut h: Blake3, data: [u8]) {
+    h.total_bytes = h.total_bytes + data.len()
+    h.inner.update(data)
+}
+
+/// Finalizes the standard 32-byte BLAKE3 digest.
+pub fn Blake3.finalize(h: Blake3) -> [u8; 32] {
+    h.inner.finish()
+}
+
+/// Finalizes arbitrary-length BLAKE3 XOF output into `out`.
+pub fn Blake3.finalize_xof_into(h: Blake3, mut out: [u8]) {
+    if out.len() > 0 {
+        h.inner.finish_into(mut out)
+    }
+}
+
+/// One-shot 32-byte BLAKE3 hash.
+pub fn blake3(data: [u8]) -> [u8; 32] {
+    std.hash.blake3(data)
+}
+
+/// One-shot BLAKE3 XOF producing `len` output bytes.
+pub fn blake3_xof(data: [u8], len: u64) -> Vec<u8> {
+    let h = std.hash.Blake3.new()
+    h.update(data)
+    let out = Vec.filled<u8>(len, 0)
+    if len > 0 {
+        h.finish_into(mut out.slice_mut(0, len))
+    }
+    out
+}
+
+// ============================================================================
+// Fast Single-Chunk & Subtree-Accelerated BLAKE3 Root + 8-Way SIMD XOF for LtHash
+// ============================================================================
+
+@inline(always) @overflow(wrap)
+priv fn b3_g(mut s: [u32; 16], a: u64, b: u64, c: u64, d: u64, mx: u32, my: u32) {
+    s[a] = s[a] + s[b] + mx
+    s[d] = (s[d] ^ s[a]).rotate_right(16)
+    s[c] = s[c] + s[d]
+    s[b] = (s[b] ^ s[c]).rotate_right(12)
+    s[a] = s[a] + s[b] + my
+    s[d] = (s[d] ^ s[a]).rotate_right(8)
+    s[c] = s[c] + s[d]
+    s[b] = (s[b] ^ s[c]).rotate_right(7)
+}
+
+@inline(always) @overflow(wrap)
+priv fn b3_round(mut s: [u32; 16], m: [u32; 16]) {
+    b3_g(mut s, 0, 4, 8, 12, m[0], m[1])
+    b3_g(mut s, 1, 5, 9, 13, m[2], m[3])
+    b3_g(mut s, 2, 6, 10, 14, m[4], m[5])
+    b3_g(mut s, 3, 7, 11, 15, m[6], m[7])
+    b3_g(mut s, 0, 5, 10, 15, m[8], m[9])
+    b3_g(mut s, 1, 6, 11, 12, m[10], m[11])
+    b3_g(mut s, 2, 7, 8, 13, m[12], m[13])
+    b3_g(mut s, 3, 4, 9, 14, m[14], m[15])
+}
+
+@inline(always)
+priv fn b3_permute(m: [u32; 16]) -> [u32; 16] {
+    [m[2], m[6], m[3], m[10], m[7], m[0], m[4], m[13], m[1], m[11], m[12], m[5], m[9], m[14], m[15], m[8]]
+}
+
+@overflow(wrap)
+priv fn b3_compress_cv(cv: [u32; 8], block_words: [u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 8] {
+    let state: [u32; 16] = [
+        cv[0], cv[1], cv[2], cv[3],
+        cv[4], cv[5], cv[6], cv[7],
+        B3_IV[0], B3_IV[1], B3_IV[2], B3_IV[3],
+        counter.to_u32(), (counter >> 32).to_u32(), block_len, flags,
+    ]
+    let m = block_words
+    b3_round(mut state, m)
+    m = b3_permute(m)
+    b3_round(mut state, m)
+    m = b3_permute(m)
+    b3_round(mut state, m)
+    m = b3_permute(m)
+    b3_round(mut state, m)
+    m = b3_permute(m)
+    b3_round(mut state, m)
+    m = b3_permute(m)
+    b3_round(mut state, m)
+    m = b3_permute(m)
+    b3_round(mut state, m)
+
+    [
+        state[0] ^ state[8], state[1] ^ state[9], state[2] ^ state[10], state[3] ^ state[11],
+        state[4] ^ state[12], state[5] ^ state[13], state[6] ^ state[14], state[7] ^ state[15],
+    ]
+}
+
+@inline(always)
+priv fn b3_words_from_le(block: [u8; 64]) -> [u32; 16] {
+    [
+        std.bytes.load_u32_le(block, 0), std.bytes.load_u32_le(block, 4),
+        std.bytes.load_u32_le(block, 8), std.bytes.load_u32_le(block, 12),
+        std.bytes.load_u32_le(block, 16), std.bytes.load_u32_le(block, 20),
+        std.bytes.load_u32_le(block, 24), std.bytes.load_u32_le(block, 28),
+        std.bytes.load_u32_le(block, 32), std.bytes.load_u32_le(block, 36),
+        std.bytes.load_u32_le(block, 40), std.bytes.load_u32_le(block, 44),
+        std.bytes.load_u32_le(block, 48), std.bytes.load_u32_le(block, 52),
+        std.bytes.load_u32_le(block, 56), std.bytes.load_u32_le(block, 60),
+    ]
+}
+
+priv struct B3Output {
+    input_cv: [u32; 8]
+    block_words: [u32; 16]
+    block_len: u32
+    flags: u32
+}
+
+priv fn b3_parent_output(left: [u32; 8], right: [u32; 8]) -> B3Output {
+    let words: [u32; 16] = [
+        left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7],
+        right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7],
+    ]
+    B3Output { input_cv: B3_IV, block_words: words, block_len: B3_BLOCK_LEN.to_u32(), flags: B3_PARENT }
+}
+
+priv struct B3Chunk {
+    cv: [u32; 8]
+    chunk_counter: u64
+    block: [u8; 64]
+    block_len: u64
+    blocks_compressed: u64
+}
+
+priv fn b3_chunk_new(chunk_counter: u64) -> B3Chunk {
+    B3Chunk {
+        cv: B3_IV
+        chunk_counter
+        block: [0u8; 64]
+        block_len: 0
+        blocks_compressed: 0
+    }
+}
+
+priv fn b3_chunk_start_flag(c: B3Chunk) -> u32 { if c.blocks_compressed == 0 { B3_CHUNK_START } else { 0 } }
+
+@overflow(wrap)
+priv fn b3_chunk_update(mut c: B3Chunk, data: [u8]) {
+    let pos: u64 = 0
+    let n = data.len()
+    while pos < n {
+        if c.block_len == B3_BLOCK_LEN {
+            c.cv = b3_compress_cv(c.cv, b3_words_from_le(c.block), c.chunk_counter, B3_BLOCK_LEN.to_u32(), b3_chunk_start_flag(c))
+            c.blocks_compressed += 1
+            c.block = [0u8; 64]
+            c.block_len = 0
+        }
+        let want = B3_BLOCK_LEN - c.block_len
+        let take = std.num.min(want, n - pos)
+        let k: u64 = 0
+        while k + 8 <= take {
+            std.bytes.store_u64_le_slice(mut c.block, c.block_len + k, std.bytes.load_u64_le(data, pos + k))
+            k += 8
+        }
+        while k < take {
+            c.block[c.block_len + k] = data[pos + k]
+            k += 1
+        }
+        c.block_len += take
+        pos += take
+    }
+}
+
+priv fn b3_chunk_output(c: B3Chunk) -> B3Output {
+    B3Output {
+        input_cv: c.cv
+        block_words: b3_words_from_le(c.block)
+        block_len: c.block_len.to_u32()
+        flags: b3_chunk_start_flag(c) | B3_CHUNK_END
+    }
+}
+
+@inline(always)
+priv fn b3_pack_tail(executable: bool, owner: [u8; 32], pubkey: [u8; 32]) -> [u8; 65] {
+    let tail: [u8; 65] = [0u8; 65]
+    tail[0] = if executable { 1u8 } else { 0u8 }
+    std.bytes.store_u64_le_slice(mut tail, 1, std.bytes.load_u64_le(owner, 0))
+    std.bytes.store_u64_le_slice(mut tail, 9, std.bytes.load_u64_le(owner, 8))
+    std.bytes.store_u64_le_slice(mut tail, 17, std.bytes.load_u64_le(owner, 16))
+    std.bytes.store_u64_le_slice(mut tail, 25, std.bytes.load_u64_le(owner, 24))
+    std.bytes.store_u64_le_slice(mut tail, 33, std.bytes.load_u64_le(pubkey, 0))
+    std.bytes.store_u64_le_slice(mut tail, 41, std.bytes.load_u64_le(pubkey, 8))
+    std.bytes.store_u64_le_slice(mut tail, 49, std.bytes.load_u64_le(pubkey, 16))
+    std.bytes.store_u64_le_slice(mut tail, 57, std.bytes.load_u64_le(pubkey, 24))
+    tail
+}
+
+@overflow(wrap)
+priv fn b3_copy_bytes_into(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, count: u64) {
+    let k: u64 = 0
+    while k + 8 <= count {
+        std.bytes.store_u64_le_slice(mut dst, dst_off + k, std.bytes.load_u64_le(src, src_off + k))
+        k += 8
+    }
+    while k < count {
+        dst[dst_off + k] = src[src_off + k]
+        k += 1
+    }
+}
+
+priv fn b3_push_subtree_cv(mut stack: [[u32; 8]; 54], mut stack_len: u64, new_cv: [u32; 8], total_units: u64) {
+    let cv = new_cv
+    let t = total_units
+    while (t & 1) == 0 {
+        stack_len -= 1
+        cv = std.hash.blake3_parent_cv(stack[stack_len], cv)
+        t = t >> 1
+    }
+    stack[stack_len] = cv
+    stack_len += 1
+}
+
+/// Computes the BLAKE3 root output node for a Solana account payload
+/// (`lamports_u64_le || data || executable_u8 || owner_32B || pubkey_32B`).
+/// Uses a zero-stack-overhead single-chunk fast path for `data.len() <= 951` (99%+ of accounts)
+/// and `std.hash.blake3_subtree_cv` (8 KiB SIMD subtrees) for larger accounts.
+priv fn b3_account_root(pubkey: [u8; 32], owner: [u8; 32], lamports: u64, executable: bool, data: [u8]) -> B3Output {
+    let dlen = data.len()
+    let tail = b3_pack_tail(executable, owner, pubkey)
+    if dlen <= 951 {
+        let c = b3_chunk_new(0)
+        let lam: [u8; 8] = [0u8; 8]
+        std.bytes.store_u64_le_slice(mut lam, 0, lamports)
+        b3_chunk_update(mut c, lam)
+        b3_chunk_update(mut c, data)
+        b3_chunk_update(mut c, tail)
+        return b3_chunk_output(c)
+    }
+
+    // Multi-chunk account: total length >= 1,025 bytes (>= 2 chunks).
+    if dlen < 1016 {
+        let c0: [u8; 1024] = [0u8; 1024]
+        std.bytes.store_u64_le_slice(mut c0, 0, lamports)
+        b3_copy_bytes_into(mut c0, 8, data, 0, dlen)
+        let tail_in_c0 = 1016 - dlen
+        b3_copy_bytes_into(mut c0, 8 + dlen, tail, 0, tail_in_c0)
+        let left_cv = std.hash.blake3_chunk_cv(c0, 0)
+        let right_cv = std.hash.blake3_chunk_cv(tail[tail_in_c0..65], 1)
+        return b3_parent_output(left_cv, right_cv)
+    }
+
+    let cv_stack: [[u32; 8]; 54] = [[0u32; 8]; 54]
+    let cv_stack_len: u64 = 0
+
+    // Chunk 0: 8-byte lamports || data[0..1016]
+    let c0: [u8; 1024] = [0u8; 1024]
+    std.bytes.store_u64_le_slice(mut c0, 0, lamports)
+    b3_copy_bytes_into(mut c0, 8, data, 0, 1016)
+    b3_push_subtree_cv(mut cv_stack, mut cv_stack_len, std.hash.blake3_chunk_cv(c0, 0), 1)
+
+    let pos: u64 = 1016
+    let chunk_counter: u64 = 1
+
+    // Align chunk_counter to a multiple of 8 so we can dispatch 8 KiB SIMD subtrees.
+    while (chunk_counter & 7) != 0 && dlen - pos >= B3_CHUNK_LEN {
+        let cv = std.hash.blake3_chunk_cv(data[pos..(pos + B3_CHUNK_LEN)], chunk_counter)
+        chunk_counter += 1
+        b3_push_subtree_cv(mut cv_stack, mut cv_stack_len, cv, chunk_counter)
+        pos += B3_CHUNK_LEN
+    }
+
+    // Hash 8-chunk (8 KiB) subtrees in parallel via std.hash.blake3_subtree_cv.
+    while dlen - pos >= 8192 {
+        let cv = std.hash.blake3_subtree_cv(data[pos..(pos + 8192)], chunk_counter)
+        chunk_counter += 8
+        b3_push_subtree_cv(mut cv_stack, mut cv_stack_len, cv, chunk_counter >> 3)
+        pos += 8192
+    }
+
+    // Hash remaining full 1,024-byte chunks of data.
+    while dlen - pos >= B3_CHUNK_LEN {
+        let cv = std.hash.blake3_chunk_cv(data[pos..(pos + B3_CHUNK_LEN)], chunk_counter)
+        chunk_counter += 1
+        b3_push_subtree_cv(mut cv_stack, mut cv_stack_len, cv, chunk_counter)
+        pos += B3_CHUNK_LEN
+    }
+
+    // Finalize remaining data[pos..dlen] || tail[0..65] (65..=1088 bytes).
+    let rem = dlen - pos
+    let right_cv: [u32; 8] = [0u32; 8]
+    if rem + 65 > B3_CHUNK_LEN {
+        let take_tail = B3_CHUNK_LEN - rem
+        let c_full: [u8; 1024] = [0u8; 1024]
+        b3_copy_bytes_into(mut c_full, 0, data, pos, rem)
+        b3_copy_bytes_into(mut c_full, rem, tail, 0, take_tail)
+        let cv = std.hash.blake3_chunk_cv(c_full, chunk_counter)
+        chunk_counter += 1
+        b3_push_subtree_cv(mut cv_stack, mut cv_stack_len, cv, chunk_counter)
+        right_cv = std.hash.blake3_chunk_cv(tail[take_tail..65], chunk_counter)
+    } else {
+        let c_last: [u8; 1024] = [0u8; 1024]
+        b3_copy_bytes_into(mut c_last, 0, data, pos, rem)
+        b3_copy_bytes_into(mut c_last, rem, tail, 0, 65)
+        right_cv = std.hash.blake3_chunk_cv(c_last[0..(rem + 65)], chunk_counter)
+    }
+
+    let idx = cv_stack_len - 1
+    while idx > 0 {
+        right_cv = std.hash.blake3_parent_cv(cv_stack[idx], right_cv)
+        idx -= 1
+    }
+    b3_parent_output(cv_stack[0], right_cv)
+}
+
+@inline(always) @overflow(wrap)
+priv fn b3_g8(
+    mut s: [simd<u32, 8>; 16],
+    a: u64, b: u64, c: u64, d: u64,
+    mx: simd<u32, 8>, my: simd<u32, 8>,
+) {
+    s[a] = s[a] + s[b] + mx
+    s[d] = std.simd.u32x8.rotate_right(s[d] ^ s[a], 16u32)
+    s[c] = s[c] + s[d]
+    s[b] = std.simd.u32x8.rotate_right(s[b] ^ s[c], 12u32)
+    s[a] = s[a] + s[b] + my
+    s[d] = std.simd.u32x8.rotate_right(s[d] ^ s[a], 8u32)
+    s[c] = s[c] + s[d]
+    s[b] = std.simd.u32x8.rotate_right(s[b] ^ s[c], 7u32)
+}
+
+@inline(always) @overflow(wrap)
+priv fn b3_round8(mut s: [simd<u32, 8>; 16], m: [simd<u32, 8>; 16]) {
+    b3_g8(mut s, 0, 4, 8, 12, m[0], m[1])
+    b3_g8(mut s, 1, 5, 9, 13, m[2], m[3])
+    b3_g8(mut s, 2, 6, 10, 14, m[4], m[5])
+    b3_g8(mut s, 3, 7, 11, 15, m[6], m[7])
+    b3_g8(mut s, 0, 5, 10, 15, m[8], m[9])
+    b3_g8(mut s, 1, 6, 11, 12, m[10], m[11])
+    b3_g8(mut s, 2, 7, 8, 13, m[12], m[13])
+    b3_g8(mut s, 3, 4, 9, 14, m[14], m[15])
+}
+
+@inline(always) @overflow(wrap)
+priv fn b3_compress8_rounds(mut s: [simd<u32, 8>; 16], m0: [simd<u32, 8>; 16]) {
+    b3_round8(mut s, m0)
+    let m1: [simd<u32, 8>; 16] = [m0[2], m0[6], m0[3], m0[10], m0[7], m0[0], m0[4], m0[13], m0[1], m0[11], m0[12], m0[5], m0[9], m0[14], m0[15], m0[8]]
+    b3_round8(mut s, m1)
+    let m2: [simd<u32, 8>; 16] = [m1[2], m1[6], m1[3], m1[10], m1[7], m1[0], m1[4], m1[13], m1[1], m1[11], m1[12], m1[5], m1[9], m1[14], m1[15], m1[8]]
+    b3_round8(mut s, m2)
+    let m3: [simd<u32, 8>; 16] = [m2[2], m2[6], m2[3], m2[10], m2[7], m2[0], m2[4], m2[13], m2[1], m2[11], m2[12], m2[5], m2[9], m2[14], m2[15], m2[8]]
+    b3_round8(mut s, m3)
+    let m4: [simd<u32, 8>; 16] = [m3[2], m3[6], m3[3], m3[10], m3[7], m3[0], m3[4], m3[13], m3[1], m3[11], m3[12], m3[5], m3[9], m3[14], m3[15], m3[8]]
+    b3_round8(mut s, m4)
+    let m5: [simd<u32, 8>; 16] = [m4[2], m4[6], m4[3], m4[10], m4[7], m4[0], m4[4], m4[13], m4[1], m4[11], m4[12], m4[5], m4[9], m4[14], m4[15], m4[8]]
+    b3_round8(mut s, m5)
+    let m6: [simd<u32, 8>; 16] = [m5[2], m5[6], m5[3], m5[10], m5[7], m5[0], m5[4], m5[13], m5[1], m5[11], m5[12], m5[5], m5[9], m5[14], m5[15], m5[8]]
+    b3_round8(mut s, m6)
+}
+
+/// Expands a BLAKE3 root node to 2,048 bytes (1,024 `u16` limbs) using 8-way SIMD (`u32x8`),
+/// returning the fresh limb array.
+@overflow(wrap)
+priv fn b3_xof8_limbs(o: B3Output) -> [u16; 1024] {
+    let limbs: [u16; 1024] = [0u16; 1024]
+    let cv_v: [simd<u32, 8>; 8] = [
+        std.simd.u32x8.splat(o.input_cv[0]), std.simd.u32x8.splat(o.input_cv[1]),
+        std.simd.u32x8.splat(o.input_cv[2]), std.simd.u32x8.splat(o.input_cv[3]),
+        std.simd.u32x8.splat(o.input_cv[4]), std.simd.u32x8.splat(o.input_cv[5]),
+        std.simd.u32x8.splat(o.input_cv[6]), std.simd.u32x8.splat(o.input_cv[7]),
+    ]
+    let m0: [simd<u32, 8>; 16] = [
+        std.simd.u32x8.splat(o.block_words[0]), std.simd.u32x8.splat(o.block_words[1]),
+        std.simd.u32x8.splat(o.block_words[2]), std.simd.u32x8.splat(o.block_words[3]),
+        std.simd.u32x8.splat(o.block_words[4]), std.simd.u32x8.splat(o.block_words[5]),
+        std.simd.u32x8.splat(o.block_words[6]), std.simd.u32x8.splat(o.block_words[7]),
+        std.simd.u32x8.splat(o.block_words[8]), std.simd.u32x8.splat(o.block_words[9]),
+        std.simd.u32x8.splat(o.block_words[10]), std.simd.u32x8.splat(o.block_words[11]),
+        std.simd.u32x8.splat(o.block_words[12]), std.simd.u32x8.splat(o.block_words[13]),
+        std.simd.u32x8.splat(o.block_words[14]), std.simd.u32x8.splat(o.block_words[15]),
+    ]
+    let iv0 = std.simd.u32x8.splat(B3_IV[0])
+    let iv1 = std.simd.u32x8.splat(B3_IV[1])
+    let iv2 = std.simd.u32x8.splat(B3_IV[2])
+    let iv3 = std.simd.u32x8.splat(B3_IV[3])
+    let zero = std.simd.u32x8.splat(0u32)
+    let blen = std.simd.u32x8.splat(o.block_len)
+    let flg = std.simd.u32x8.splat(o.flags | B3_ROOT)
+
+    let batch: u64 = 0
+    while batch < 4 {
+        let base_ctr = (batch * 8).to_u32()
+        let ctr = std.simd.u32x8.from_array([
+            base_ctr, base_ctr + 1u32, base_ctr + 2u32, base_ctr + 3u32,
+            base_ctr + 4u32, base_ctr + 5u32, base_ctr + 6u32, base_ctr + 7u32,
+        ])
+        let s: [simd<u32, 8>; 16] = [
+            cv_v[0], cv_v[1], cv_v[2], cv_v[3], cv_v[4], cv_v[5], cv_v[6], cv_v[7],
+            iv0, iv1, iv2, iv3, ctr, zero, blen, flg,
+        ]
+        b3_compress8_rounds(mut s, m0)
+        let base_limb = batch * 256
+        let w: u64 = 0
+        while w < 8 {
+            let lo = std.simd.u32x8.to_array(s[w] ^ s[w + 8])
+            let hi = std.simd.u32x8.to_array(s[w + 8] ^ cv_v[w])
+            let lane: u64 = 0
+            while lane < 8 {
+                let off = base_limb + lane * 32
+                let lw = lo[lane]
+                limbs[off + 2 * w] = (lw & 0xffffu32).to_u16()
+                limbs[off + 2 * w + 1] = (lw >> 16).to_u16()
+                let hw = hi[lane]
+                limbs[off + 16 + 2 * w] = (hw & 0xffffu32).to_u16()
+                limbs[off + 16 + 2 * w + 1] = (hw >> 16).to_u16()
+                lane += 1
+            }
+            w += 1
+        }
+        batch += 1
+    }
+    limbs
+}
+
+/// Expands a BLAKE3 root node to 2,048 bytes via 8-way SIMD (`u32x8`) and adds the limbs
+/// directly into `h.limbs` modulo 65,536 without an intermediate `[u16; 1024]` copy.
+@overflow(wrap)
+priv fn b3_xof8_mix_in(mut h: LtHash, o: B3Output) {
+    let cv_v: [simd<u32, 8>; 8] = [
+        std.simd.u32x8.splat(o.input_cv[0]), std.simd.u32x8.splat(o.input_cv[1]),
+        std.simd.u32x8.splat(o.input_cv[2]), std.simd.u32x8.splat(o.input_cv[3]),
+        std.simd.u32x8.splat(o.input_cv[4]), std.simd.u32x8.splat(o.input_cv[5]),
+        std.simd.u32x8.splat(o.input_cv[6]), std.simd.u32x8.splat(o.input_cv[7]),
+    ]
+    let m0: [simd<u32, 8>; 16] = [
+        std.simd.u32x8.splat(o.block_words[0]), std.simd.u32x8.splat(o.block_words[1]),
+        std.simd.u32x8.splat(o.block_words[2]), std.simd.u32x8.splat(o.block_words[3]),
+        std.simd.u32x8.splat(o.block_words[4]), std.simd.u32x8.splat(o.block_words[5]),
+        std.simd.u32x8.splat(o.block_words[6]), std.simd.u32x8.splat(o.block_words[7]),
+        std.simd.u32x8.splat(o.block_words[8]), std.simd.u32x8.splat(o.block_words[9]),
+        std.simd.u32x8.splat(o.block_words[10]), std.simd.u32x8.splat(o.block_words[11]),
+        std.simd.u32x8.splat(o.block_words[12]), std.simd.u32x8.splat(o.block_words[13]),
+        std.simd.u32x8.splat(o.block_words[14]), std.simd.u32x8.splat(o.block_words[15]),
+    ]
+    let iv0 = std.simd.u32x8.splat(B3_IV[0])
+    let iv1 = std.simd.u32x8.splat(B3_IV[1])
+    let iv2 = std.simd.u32x8.splat(B3_IV[2])
+    let iv3 = std.simd.u32x8.splat(B3_IV[3])
+    let zero = std.simd.u32x8.splat(0u32)
+    let blen = std.simd.u32x8.splat(o.block_len)
+    let flg = std.simd.u32x8.splat(o.flags | B3_ROOT)
+
+    let batch: u64 = 0
+    while batch < 4 {
+        let base_ctr = (batch * 8).to_u32()
+        let ctr = std.simd.u32x8.from_array([
+            base_ctr, base_ctr + 1u32, base_ctr + 2u32, base_ctr + 3u32,
+            base_ctr + 4u32, base_ctr + 5u32, base_ctr + 6u32, base_ctr + 7u32,
+        ])
+        let s: [simd<u32, 8>; 16] = [
+            cv_v[0], cv_v[1], cv_v[2], cv_v[3], cv_v[4], cv_v[5], cv_v[6], cv_v[7],
+            iv0, iv1, iv2, iv3, ctr, zero, blen, flg,
+        ]
+        b3_compress8_rounds(mut s, m0)
+        let base_limb = batch * 256
+        let w: u64 = 0
+        while w < 8 {
+            let lo = std.simd.u32x8.to_array(s[w] ^ s[w + 8])
+            let hi = std.simd.u32x8.to_array(s[w + 8] ^ cv_v[w])
+            let lane: u64 = 0
+            while lane < 8 {
+                let off = base_limb + lane * 32
+                let lw = lo[lane]
+                h.limbs[off + 2 * w] = h.limbs[off + 2 * w] + (lw & 0xffffu32).to_u16()
+                h.limbs[off + 2 * w + 1] = h.limbs[off + 2 * w + 1] + (lw >> 16).to_u16()
+                let hw = hi[lane]
+                h.limbs[off + 16 + 2 * w] = h.limbs[off + 16 + 2 * w] + (hw & 0xffffu32).to_u16()
+                h.limbs[off + 16 + 2 * w + 1] = h.limbs[off + 16 + 2 * w + 1] + (hw >> 16).to_u16()
+                lane += 1
+            }
+            w += 1
+        }
+        batch += 1
+    }
+}
+
+/// Expands a BLAKE3 root node to 2,048 bytes via 8-way SIMD (`u32x8`) and subtracts the limbs
+/// directly from `h.limbs` modulo 65,536 without an intermediate `[u16; 1024]` copy.
+@overflow(wrap)
+priv fn b3_xof8_mix_out(mut h: LtHash, o: B3Output) {
+    let cv_v: [simd<u32, 8>; 8] = [
+        std.simd.u32x8.splat(o.input_cv[0]), std.simd.u32x8.splat(o.input_cv[1]),
+        std.simd.u32x8.splat(o.input_cv[2]), std.simd.u32x8.splat(o.input_cv[3]),
+        std.simd.u32x8.splat(o.input_cv[4]), std.simd.u32x8.splat(o.input_cv[5]),
+        std.simd.u32x8.splat(o.input_cv[6]), std.simd.u32x8.splat(o.input_cv[7]),
+    ]
+    let m0: [simd<u32, 8>; 16] = [
+        std.simd.u32x8.splat(o.block_words[0]), std.simd.u32x8.splat(o.block_words[1]),
+        std.simd.u32x8.splat(o.block_words[2]), std.simd.u32x8.splat(o.block_words[3]),
+        std.simd.u32x8.splat(o.block_words[4]), std.simd.u32x8.splat(o.block_words[5]),
+        std.simd.u32x8.splat(o.block_words[6]), std.simd.u32x8.splat(o.block_words[7]),
+        std.simd.u32x8.splat(o.block_words[8]), std.simd.u32x8.splat(o.block_words[9]),
+        std.simd.u32x8.splat(o.block_words[10]), std.simd.u32x8.splat(o.block_words[11]),
+        std.simd.u32x8.splat(o.block_words[12]), std.simd.u32x8.splat(o.block_words[13]),
+        std.simd.u32x8.splat(o.block_words[14]), std.simd.u32x8.splat(o.block_words[15]),
+    ]
+    let iv0 = std.simd.u32x8.splat(B3_IV[0])
+    let iv1 = std.simd.u32x8.splat(B3_IV[1])
+    let iv2 = std.simd.u32x8.splat(B3_IV[2])
+    let iv3 = std.simd.u32x8.splat(B3_IV[3])
+    let zero = std.simd.u32x8.splat(0u32)
+    let blen = std.simd.u32x8.splat(o.block_len)
+    let flg = std.simd.u32x8.splat(o.flags | B3_ROOT)
+
+    let batch: u64 = 0
+    while batch < 4 {
+        let base_ctr = (batch * 8).to_u32()
+        let ctr = std.simd.u32x8.from_array([
+            base_ctr, base_ctr + 1u32, base_ctr + 2u32, base_ctr + 3u32,
+            base_ctr + 4u32, base_ctr + 5u32, base_ctr + 6u32, base_ctr + 7u32,
+        ])
+        let s: [simd<u32, 8>; 16] = [
+            cv_v[0], cv_v[1], cv_v[2], cv_v[3], cv_v[4], cv_v[5], cv_v[6], cv_v[7],
+            iv0, iv1, iv2, iv3, ctr, zero, blen, flg,
+        ]
+        b3_compress8_rounds(mut s, m0)
+        let base_limb = batch * 256
+        let w: u64 = 0
+        while w < 8 {
+            let lo = std.simd.u32x8.to_array(s[w] ^ s[w + 8])
+            let hi = std.simd.u32x8.to_array(s[w + 8] ^ cv_v[w])
+            let lane: u64 = 0
+            while lane < 8 {
+                let off = base_limb + lane * 32
+                let lw = lo[lane]
+                h.limbs[off + 2 * w] = h.limbs[off + 2 * w] - (lw & 0xffffu32).to_u16()
+                h.limbs[off + 2 * w + 1] = h.limbs[off + 2 * w + 1] - (lw >> 16).to_u16()
+                let hw = hi[lane]
+                h.limbs[off + 16 + 2 * w] = h.limbs[off + 16 + 2 * w] - (hw & 0xffffu32).to_u16()
+                h.limbs[off + 16 + 2 * w + 1] = h.limbs[off + 16 + 2 * w + 1] - (hw >> 16).to_u16()
+                lane += 1
+            }
+            w += 1
+        }
+        batch += 1
+    }
+}
+
+// ============================================================================
+// Private Base58 Helper (adapted from node/base58.blood for LtHash.name / in_manifest)
+// ============================================================================
+
+priv fn b58_encode_bytes(bytes: [u8]) -> str {
+    let digits: Vec<u8> = Vec.with_capacity(44)
+    for b in bytes {
+        let carry = b.to_u32()
+        for i in 0..digits.len() {
+            carry += digits[i].to_u32() << 8
+            digits[i] = (carry % 58).to_u8()
+            carry = carry / 58
+        }
+        while carry > 0 {
+            digits.push((carry % 58).to_u8())
+            carry = carry / 58
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(44)
+    for b in bytes {
+        if b != 0 { break }
+        out.push_byte('1')
+    }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(B58_ALPHABET[digits[i].to_u64()])
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn b58_decode_32(text: str) -> Option<[u8; 32]> {
+    let raw = std.bytes.of_str(text)
+    if raw.len() < 32 || raw.len() > 44 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for c in raw {
+        let digit = std.bytes.find_byte(B58_ALPHABET, 0, 58, c)
+        if digit == 58 { return .None }
+        let carry = digit.to_u32()
+        for back in 0..32 {
+            carry += out[31 - back].to_u32() * 58
+            out[31 - back] = (carry & 0xff).to_u8()
+            carry = carry >> 8
+        }
+        if carry > 0 { return .None }
+    }
+    // Check leading '1' count matches leading zero bytes (canonical encoding).
+    let lead_ones: u64 = 0
+    for c in raw {
+        if c != '1' { break }
+        lead_ones += 1
+    }
+    let lead_zeros: u64 = 0
+    for b in out {
+        if b != 0 { break }
+        lead_zeros += 1
+    }
+    if lead_ones != lead_zeros { return .None }
+    .Some(out)
+}
+
+// ============================================================================
+// Solana SIMD-0215 `AccountsLtHash` & SIMD-0223 `bank_hash`
+// ============================================================================
+
+/// Solana SIMD-0215 `AccountsLtHash`: homomorphic lattice hash of 1,024 `u16` elements (2,048 bytes)
+/// under element-wise addition/subtraction modulo 65,536.
+@derive(Eq)
+pub struct LtHash {
+    pub limbs: [u16; 1024]
+}
+
+/// Additive identity element (all zero limbs).
+pub fn LtHash.identity() -> LtHash {
+    LtHash { limbs: [0u16; 1024] }
+}
+
+/// Decodes a 2,048-byte little-endian `LtHash`.
+pub fn LtHash.from_bytes(raw: [u8]) -> LtHash fails { HashError } {
+    if raw.len() != LTHASH_BYTES {
+        fail HashError.InvalidInput { msg: "LtHash requires exactly 2048 bytes" }
+    }
+    let limbs: [u16; 1024] = [0u16; 1024]
+    let i: u64 = 0
+    while i < LTHASH_LIMBS {
+        let v = std.simd.u16x16.load(raw, i * 2)
+        std.simd.u16x16.store_slice(v, mut limbs, i)
+        i += 16
+    }
+    LtHash { limbs }
+}
+
+/// Encodes an `LtHash` to 2,048 little-endian bytes.
+pub fn LtHash.to_bytes(h: LtHash) -> Vec<u8> {
+    let out = Vec.filled<u8>(LTHASH_BYTES, 0)
+    let dst = out.slice_mut(0, LTHASH_BYTES)
+    let i: u64 = 0
+    while i < LTHASH_LIMBS {
+        let v = std.simd.u16x16.load_slice(h.limbs, i)
+        std.simd.u16x16.store(v, mut dst, i * 2)
+        i += 16
+    }
+    out
+}
+
+/// Computes the SIMD-0215 lattice hash of a single Solana account.
+/// Zero-lamport accounts hash to the identity element; live accounts hash
+/// `BLAKE3_XOF_2048(lamports_u64_le || data || executable_u8 || owner_32B || pubkey_32B)`
+/// interpreted as `1024 x u16` little-endian limbs.
+pub fn LtHash.hash_account(pubkey: [u8; 32], owner: [u8; 32], lamports: u64, executable: bool, data: [u8]) -> LtHash {
+    if lamports == 0 { return LtHash.identity() }
+    let root = b3_account_root(pubkey, owner, lamports, executable, data)
+    LtHash { limbs: b3_xof8_limbs(root) }
+}
+
+/// Mixes `other` into `h` via element-wise wrapping addition modulo 65,536 using 256-bit SIMD (`u16x16`).
+@overflow(wrap)
+pub fn LtHash.mix_in(mut h: LtHash, other: LtHash) {
+    let i: u64 = 0
+    while i < LTHASH_LIMBS {
+        let a = std.simd.u16x16.load_slice(h.limbs, i)
+        let b = std.simd.u16x16.load_slice(other.limbs, i)
+        std.simd.u16x16.store_slice(a + b, mut h.limbs, i)
+        i += 16
+    }
+}
+
+/// Removes `other` from `h` via element-wise wrapping subtraction modulo 65,536 using 256-bit SIMD (`u16x16`).
+@overflow(wrap)
+pub fn LtHash.mix_out(mut h: LtHash, other: LtHash) {
+    let i: u64 = 0
+    while i < LTHASH_LIMBS {
+        let a = std.simd.u16x16.load_slice(h.limbs, i)
+        let b = std.simd.u16x16.load_slice(other.limbs, i)
+        std.simd.u16x16.store_slice(a - b, mut h.limbs, i)
+        i += 16
+    }
+}
+
+/// Convenience helper: hashes one account and mixes it directly into `h.limbs` without an intermediate copy.
+pub fn LtHash.add_account(mut h: LtHash, pubkey: [u8; 32], owner: [u8; 32], lamports: u64, executable: bool, data: [u8]) {
+    if lamports == 0 { return }
+    let root = b3_account_root(pubkey, owner, lamports, executable, data)
+    b3_xof8_mix_in(mut h, root)
+}
+
+/// Convenience helper: hashes one account and mixes it directly out of `h.limbs` without an intermediate copy.
+pub fn LtHash.sub_account(mut h: LtHash, pubkey: [u8; 32], owner: [u8; 32], lamports: u64, executable: bool, data: [u8]) {
+    if lamports == 0 { return }
+    let root = b3_account_root(pubkey, owner, lamports, executable, data)
+    b3_xof8_mix_out(mut h, root)
+}
+
+/// Computes the 32-byte BLAKE3 checksum of the 2,048 little-endian limb bytes.
+pub fn LtHash.checksum(h: LtHash) -> [u8; 32] {
+    let raw: [u8; 2048] = [0u8; 2048]
+    let i: u64 = 0
+    while i < LTHASH_LIMBS {
+        let v = std.simd.u16x16.load_slice(h.limbs, i)
+        std.simd.u16x16.store(v, mut raw, i * 2)
+        i += 16
+    }
+    std.hash.blake3(raw)
+}
+
+/// Base58-encoded BLAKE3 checksum matching the hash in Solana snapshot filenames (`Lattice::name`).
+pub fn LtHash.name(h: LtHash) -> str {
+    b58_encode_bytes(h.checksum())
+}
+
+/// Scans the trailing 16 KiB of a Solana snapshot manifest in reverse for the 2,048-byte `LtHash`
+/// whose BLAKE3 checksum equals `wanted`.
+pub fn LtHash.in_manifest_checksum(manifest: [u8], wanted: [u8; 32]) -> Option<LtHash> {
+    let n = manifest.len()
+    if n < LTHASH_BYTES { return .None }
+    let start = if n > LTHASH_MANIFEST_TAIL { n - LTHASH_MANIFEST_TAIL } else { 0 }
+    let pos = n - LTHASH_BYTES
+    while true {
+        let slice = manifest[pos..pos + LTHASH_BYTES]
+        if std.bytes.eq(std.hash.blake3(slice), wanted) {
+            let limbs: [u16; 1024] = [0u16; 1024]
+            let i: u64 = 0
+            while i < LTHASH_LIMBS {
+                let v = std.simd.u16x16.load(slice, i * 2)
+                std.simd.u16x16.store_slice(v, mut limbs, i)
+                i += 16
+            }
+            return .Some(LtHash { limbs })
+        }
+        if pos == start { break }
+        pos -= 1
+    }
+    .None
+}
+
+/// Scans the trailing 16 KiB of a Solana snapshot manifest for the `LtHash` named by base58 `hash_name`.
+pub fn LtHash.in_manifest(manifest: [u8], hash_name: str) -> Option<LtHash> {
+    let wanted = b58_decode_32(hash_name)?
+    LtHash.in_manifest_checksum(manifest, wanted)
+}
+
+/// Computes the lowest bit of each of the 1,024 limbs packed into 16 `u64` words.
+priv fn lthash_low_bits(h: LtHash) -> [u64; 16] {
+    let out: [u64; 16] = [0u64; 16]
+    let w: u64 = 0
+    while w < 16 {
+        let bits: u64 = 0
+        let j: u64 = 64
+        while j > 0 {
+            j -= 1
+            bits = (bits << 1) | (h.limbs[w * 64 + j].to_u64() & 1)
+        }
+        out[w] = bits
+        w += 1
+    }
+    out
+}
+
+priv struct Gf2Row {
+    bits: [u64; 16]
+    mask: [u64; 15]
+}
+
+priv fn gf2_xor(mut a: Gf2Row, b: Gf2Row) {
+    let i: u64 = 0
+    while i < 16 {
+        a.bits[i] = a.bits[i] ^ b.bits[i]
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 15 {
+        a.mask[j] = a.mask[j] ^ b.mask[j]
+        j += 1
+    }
+}
+
+priv fn gf2_reduce(solved_pivots: [u64], solved_rows: [Gf2Row], mut row: Gf2Row) {
+    let k: u64 = 0
+    let count = solved_pivots.len()
+    while k < count {
+        let bit = solved_pivots[k]
+        if ((row.bits[bit / 64] >> (bit % 64)) & 1) == 1 {
+            gf2_xor(mut row, solved_rows[k])
+        }
+        k += 1
+    }
+}
+
+/// Finds which subset of `parts` (up to `LTHASH_MOST_PARTS` = 960) sums to `sum` modulo 65,536,
+/// solving the 1,024-equation GF(2) system over LSBs and verifying the exact 16-bit sum.
+pub fn lthash_which_add_up(sum: LtHash, parts: [LtHash]) -> Option<Vec<u64>> {
+    let n = parts.len()
+    if n > LTHASH_MOST_PARTS { return .None }
+    let pivots: Vec<u64> = Vec.with_capacity<u64>(n)
+    let rows: Vec<Gf2Row> = Vec.with_capacity<Gf2Row>(n)
+    let i: u64 = 0
+    while i < n {
+        let row = Gf2Row { bits: lthash_low_bits(parts[i]), mask: [0u64; 15] }
+        row.mask[i / 64] = 1u64 << (i % 64)
+        gf2_reduce(pivots, rows, mut row)
+        let pivot: u64 = LTHASH_LIMBS
+        let w: u64 = 0
+        while w < 16 {
+            if row.bits[w] != 0 {
+                pivot = w * 64 + row.bits[w].trailing_zeros()
+                break
+            }
+            w += 1
+        }
+        if pivot == LTHASH_LIMBS { return .None }
+        pivots.push(pivot)
+        rows.push(move row)
+        i += 1
+    }
+    let rest = Gf2Row { bits: lthash_low_bits(sum), mask: [0u64; 15] }
+    gf2_reduce(pivots, rows, mut rest)
+    let chosen: Vec<u64> = []
+    let check = LtHash.identity()
+    let j: u64 = 0
+    while j < n {
+        if ((rest.mask[j / 64] >> (j % 64)) & 1) == 1 {
+            chosen.push(j)
+            check.mix_in(parts[j])
+        }
+        j += 1
+    }
+    if check == sum { .Some(move chosen) } else { .None }
+}
+
+/// Computes the SIMD-0223 bank hash (post-Accounts-Delta-Hash removal):
+/// `SHA-256(SHA-256(parent_bank_hash || sig_count_u64_le || last_blockhash) || lthash.checksum())`.
+pub fn bank_hash_simd0223(parent_bank_hash: [u8; 32], sig_count: u64, last_blockhash: [u8; 32], lthash: LtHash) -> [u8; 32] {
+    let sig_bytes: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut sig_bytes, 0, sig_count)
+
+    let inner = std.crypto.Sha256.new()
+    inner.update(parent_bank_hash)
+    inner.update(sig_bytes)
+    inner.update(last_blockhash)
+    let base_hash = inner.finish()
+
+    let outer = std.crypto.Sha256.new()
+    outer.update(base_hash)
+    outer.update(lthash.checksum())
+    outer.finish()
+}

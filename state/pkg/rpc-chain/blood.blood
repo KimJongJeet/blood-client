@@ -1,0 +1,778 @@
+/// Blood Client extension RPC methods:
+/// `blood_getSchedule`, `blood_getLive`, `blood_getExplorerOverview`, `blood_getEpochValidators`,
+/// `blood_getFundingAncestry`, `blood_getTerminalSpoofs`, `blood_getProof`.
+namespace rpc_chain
+
+priv const ANCESTRY_MAX_HOPS: u64 = 6
+priv const ANCESTRY_SCAN_LIMIT: u64 = 64
+
+// ============================================================================
+// `blood_getSchedule`
+// ============================================================================
+
+pub fn build_schedule_status_json(
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+) -> codec.JsonValue {
+    let tip = resolve_tip_slot(hist, exact, bank_state)
+    let es = effective_epoch_schedule(bank_state)
+    let epoch = if !sched.leaders.is_empty() {
+        sched.epoch
+    } else if tip > 0 {
+        bank.epoch_of_slot(es, tip)
+    } else {
+        bank_state.epoch
+    }
+    let first_slot = if !sched.leaders.is_empty() {
+        sched.first_slot
+    } else {
+        bank.first_slot_in_epoch(es, epoch)
+    }
+    let slots_in_ep = if !sched.leaders.is_empty() {
+        sched.slots_per_epoch()
+    } else {
+        bank.slots_in_epoch(es, epoch)
+    }
+    let ready = !sched.leaders.is_empty()
+    let total_stake = total_stake_for_epoch(bank_state, epoch)
+
+    .Object([
+        ("ready", .Bool(ready)),
+        ("strict", .Bool(ready)),
+        ("epoch", .Uint(epoch)),
+        ("firstSlot", .Uint(first_slot)),
+        ("currentSlot", .Uint(tip)),
+        ("slotsInEpoch", .Uint(slots_in_ep)),
+        ("leaderTurns", .Uint(sched.leaders.len())),
+        ("totalStakeLamports", .Uint(total_stake)),
+        ("source", .Str("blood-state")),
+        ("accuracyBps", .Uint(if ready { 10_000u64 } else { 0u64 })),
+    ])
+}
+
+pub fn rpc_blood_get_schedule(
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+) -> codec.JsonValue {
+    build_schedule_status_json(hist, exact, bank_state, sched)
+}
+
+// ============================================================================
+// `blood_getLive` & `blood_getExplorerOverview`
+// ============================================================================
+
+pub fn rpc_blood_get_live(
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let slot = resolve_tip_slot(hist, exact, bank_state)
+    let es = effective_epoch_schedule(bank_state)
+    let epoch = bank.epoch_of_slot(es, slot)
+    let slot_index = bank.slot_index_in_epoch(es, slot)
+    let slots_in_epoch = bank.slots_in_epoch(es, epoch)
+
+    let bh_info = resolve_latest_blockhash(mut hist, slot, bank_state, ctx, true)?
+    let blockhash_val: codec.JsonValue = match bh_info {
+        .Some(info) => .Str(codec.key_to_base58(info.blockhash)),
+        .None => .Null,
+    }
+    let last_valid_val: codec.JsonValue = match bh_info {
+        .Some(info) => .Uint(info.last_valid_block_height),
+        .None => .Null,
+    }
+
+    let height_opt = hist.block_height_at(hist.tip_slot())
+    let fees_val = build_live_fees_summary(mut hist, ctx)
+    let ready = !sched.leaders.is_empty()
+
+    .Object([
+        ("slot", .Uint(slot)),
+        ("blockHeight", json_opt_u64(height_opt)),
+        ("epoch", .Uint(epoch)),
+        ("slotIndex", .Uint(slot_index)),
+        ("slotsInEpoch", .Uint(slots_in_epoch)),
+        ("blockhash", move blockhash_val),
+        ("lastValidBlockHeight", move last_valid_val),
+        ("fees", move fees_val),
+        ("schedule", .Object([
+            ("ready", .Bool(ready)),
+            ("strict", .Bool(ready)),
+            ("epoch", .Uint(if ready { sched.epoch } else { epoch })),
+            ("source", .Str("blood-state")),
+            ("accuracyBps", .Uint(if ready { 10_000u64 } else { 0u64 })),
+        ])),
+        ("live", .Null),
+        ("overview", .Null),
+    ])
+}
+
+pub fn rpc_blood_get_explorer_overview(
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let slot = resolve_tip_slot(hist, exact, bank_state)
+    let es = effective_epoch_schedule(bank_state)
+    let epoch = bank.epoch_of_slot(es, slot)
+    let slot_index = bank.slot_index_in_epoch(es, slot)
+    let slots_in_epoch = bank.slots_in_epoch(es, epoch)
+
+    let bh_info = resolve_latest_blockhash(mut hist, slot, bank_state, ctx, true)?
+    let blockhash_val: codec.JsonValue = match bh_info {
+        .Some(info) => .Str(codec.key_to_base58(info.blockhash)),
+        .None => .Null,
+    }
+    let last_valid_val: codec.JsonValue = match bh_info {
+        .Some(info) => .Uint(info.last_valid_block_height),
+        .None => .Null,
+    }
+    let fees_val = build_live_fees_summary(mut hist, ctx)
+    let sched_val = build_schedule_status_json(hist, exact, bank_state, sched)
+
+    .Object([
+        ("slot", .Uint(slot)),
+        ("blockHeight", json_opt_u64(hist.block_height_at(slot))),
+        ("transactionCount", json_opt_u64(hist.transaction_count_at(slot))),
+        ("epoch", .Uint(epoch)),
+        ("slotIndex", .Uint(slot_index)),
+        ("slotsInEpoch", .Uint(slots_in_epoch)),
+        ("firstAvailableSlot", .Uint(hist.first_available_slot())),
+        ("exactSlot", .Uint(exact.exact_slot)),
+        ("settledSlot", .Uint(hist.settled_slot())),
+        ("deadlineSlot", .Uint(hist.deadline_slot())),
+        ("blockhash", move blockhash_val),
+        ("lastValidBlockHeight", move last_valid_val),
+        ("fees", move fees_val),
+        ("schedule", move sched_val),
+        ("source", .Str("blood-state")),
+    ])
+}
+
+// ============================================================================
+// `blood_getEpochValidators`
+// ============================================================================
+
+priv fn build_epoch_validators_for(
+    epoch_opt: Option<u64>,
+    limit_opt: Option<u64>,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue {
+    let tip = resolve_tip_slot(hist, exact, bank_state)
+    let es = effective_epoch_schedule(bank_state)
+    let eff_epoch: Option<u64> = match epoch_opt {
+        .Some(e) => .Some(e),
+        .None => if tip > 0 { .Some(bank.epoch_of_slot(es, tip)) } else if bank_state.epoch > 0 { .Some(bank_state.epoch) } else { .None },
+    }
+
+    let known: Option<proof.EpochValidators> = match eff_epoch {
+        .Some(ep) => {
+            match epoch_stakes_for(bank_state, ep) {
+                .Some(stakes) => {
+                    let entries: Vec<proof.EpochValidatorEntry> = Vec.with_capacity(stakes.len())
+                    let raw_stakes: Vec<(codec.Key, codec.Key, u64)> = Vec.with_capacity(stakes.len())
+                    for st in stakes {
+                        entries.push(proof.EpochValidatorEntry {
+                            vote_pubkey: st.vote_pubkey,
+                            node_pubkey: st.node_pubkey,
+                            stake: st.stake,
+                            bls_pubkey: st.bls_pubkey,
+                        })
+                        if st.stake > 0 {
+                            raw_stakes.push((st.vote_pubkey, st.node_pubkey, st.stake))
+                        }
+                    }
+                    let bls_set = proof.collect_epoch_bls_validators(ep, entries.view_of())
+                    let bls_opt: Option<proof.EpochBlsSet> = if !bls_set.validators.is_empty() {
+                        .Some(move bls_set)
+                    } else {
+                        .None
+                    }
+                    proof.EpochValidators.from_frozen(ep, raw_stakes.view_of(), bls_opt)
+                },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+
+    let (proofs_cnt, latest_proof): (u64, Option<u64>) = match ctx.proof_store {
+        .Some(ps) => {
+            let ls = ps.latest_slot()
+            (ps.proofs_count(), if ls > 0 { .Some(ls) } else { .None })
+        },
+        .None => (0u64, .None),
+    }
+
+    proof.build_epoch_validators_proof_json(
+        ctx.proof_signer,
+        eff_epoch,
+        known,
+        proofs_cnt,
+        latest_proof,
+        limit_opt,
+    )
+}
+
+pub fn rpc_blood_get_epoch_validators(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let epoch_opt: Option<u64> = .None
+    let limit_opt: Option<u64> = .None
+
+    let cfg_opt: Option<codec.JsonValue> = match params {
+        .Null => .None,
+        .Object(_) => .Some(json_clone(params)),
+        .Array(_) => match json_at_cloned(params, 0) {
+            .None => .None,
+            .Some(.Null) => .None,
+            .Some(v) => {
+                if v is .Object(_) {
+                    .Some(move v)
+                } else {
+                    let .Some(ep) = v.as_u64() else {
+                        fail ChainRpcError.params("Optional param must be an epoch u64 or { epoch?, limit? } object")
+                    }
+                    epoch_opt = .Some(ep)
+                    .None
+                }
+            },
+        },
+        _ => fail ChainRpcError.params("Optional param must be an epoch u64 or { epoch?, limit? } object"),
+    }
+
+    if cfg_opt is .Some(cfg) {
+        if json_get_cloned(cfg, "epoch") is .Some(ev) {
+            if !(ev is .Null) {
+                let .Some(ep) = ev.as_u64() else {
+                    fail ChainRpcError.params("epoch must be a non-negative integer")
+                }
+                epoch_opt = .Some(ep)
+            }
+        }
+        if json_get_cloned(cfg, "limit") is .Some(lv) {
+            if !(lv is .Null) {
+                let .Some(l) = lv.as_u64() else {
+                    fail ChainRpcError.params("limit must be a non-negative integer")
+                }
+                limit_opt = .Some(l)
+            }
+        }
+    }
+
+    build_epoch_validators_for(epoch_opt, limit_opt, hist, exact, bank_state, ctx)
+}
+
+// ============================================================================
+// `blood_getFundingAncestry` & `blood_getTerminalSpoofs`
+// ============================================================================
+
+/// Inspects a transaction's System transfer / createAccount instructions to find direct SOL funding
+/// edges involving `target` (`(funder, recipient, lamports)`).
+priv fn find_sol_transfer_edges(
+    raw: [u8],
+    target: codec.Key,
+) -> (Option<(codec.Key, u64)>, Vec<(codec.Key, u64)>) {
+    let incoming_funder: Option<(codec.Key, u64)> = .None
+    let funded_children: Vec<(codec.Key, u64)> = []
+
+    let parsed_res = try codec.parse_transaction(raw)
+    let .Ok(parsed) = parsed_res else {
+        return (.None, move funded_children)
+    }
+    let keys = parsed.account_keys
+    for ix in parsed.instructions {
+        let pidx = ix.program_id_index.to_u64()
+        if pidx >= keys.len() || keys[pidx] != codec.SYSTEM_PROGRAM_ID {
+            continue
+        }
+        if ix.data.len() < 12 || ix.accounts.len() < 2 {
+            continue
+        }
+        let tag = std.bytes.load_u32_le(ix.data.view_of(), 0)
+        // CreateAccount (0), Transfer (2), or TransferWithSeed (11): lamports at offset 4.
+        let src_dst_opt: Option<(u64, u64)> = if tag == 0u32 || tag == 2u32 {
+            .Some((ix.accounts[0].to_u64(), ix.accounts[1].to_u64()))
+        } else if tag == 11u32 && ix.accounts.len() >= 3 {
+            .Some((ix.accounts[0].to_u64(), ix.accounts[2].to_u64()))
+        } else {
+            .None
+        }
+        if src_dst_opt is .Some((s_idx, d_idx)) {
+            if s_idx < keys.len() && d_idx < keys.len() {
+                let src = keys[s_idx]
+                let dst = keys[d_idx]
+                let lamports = std.bytes.load_u64_le(ix.data.view_of(), 4)
+                if lamports > 0 {
+                    if dst == target && src != target {
+                        if incoming_funder is .None {
+                            incoming_funder = .Some((src, lamports))
+                        }
+                    } else if src == target && dst != target {
+                        funded_children.push((dst, lamports))
+                    }
+                }
+            }
+        }
+    }
+    (incoming_funder, move funded_children)
+}
+
+pub fn rpc_blood_get_funding_ancestry(
+    params: codec.JsonValue,
+    mut hist: history.HistoryStore,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let .Some(wallet_str) = extract_address_param(params, ["address", "wallet"]) else {
+        fail ChainRpcError.params("Expected [<wallet>] or { address: <wallet> }")
+    }
+    let .Some(start_key) = opt_pubkey_from_str(wallet_str) else {
+        fail ChainRpcError.params("Expected [<wallet>] or { address: <wallet> }")
+    }
+
+    let funding_chain: Vec<codec.JsonValue> = []
+    let funded_children: Vec<codec.JsonValue> = []
+    let visited: Map<codec.Key, bool> = Map.new()
+    visited.insert(start_key, true)
+
+    // Collect direct funded children of `start_key` and walk up to `ANCESTRY_MAX_HOPS` ancestors.
+    let cur = start_key
+    let hop: u64 = 0
+    while hop < ANCESTRY_MAX_HOPS {
+        let page_res = try hist.signatures_for_address_include_unverified(cur, .None, .None, ANCESTRY_SCAN_LIMIT)
+        let .Ok(page) = page_res else { break }
+        if page.entries.is_empty() {
+            break
+        }
+        // Scan oldest-first to find initial funder; for hop 0 also collect children.
+        let found_funder: Option<(codec.Key, u64, u64, codec.Signature)> = .None
+        let idx = page.entries.len()
+        while idx > 0 {
+            idx -= 1
+            let entry = page.entries[idx]
+            let tx_res = try hist.get_tx_by_sig(entry.signature, true)
+            if tx_res is .Ok(.Some((_, tx_rec))) {
+                let (inc, kids) = find_sol_transfer_edges(tx_rec.raw_tx.view_of(), cur)
+                if hop == 0 {
+                    for kid in kids {
+                        funded_children.push(.Object([
+                            ("address", .Str(codec.key_to_base58(kid.0))),
+                            ("lamports", .Uint(kid.1)),
+                            ("slot", .Uint(entry.slot)),
+                            ("signature", .Str(codec.sig_to_base58(entry.signature))),
+                        ]))
+                    }
+                }
+                if found_funder is .None {
+                    if inc is .Some((funder_k, lamports)) {
+                        found_funder = .Some((funder_k, lamports, entry.slot, entry.signature))
+                    }
+                }
+            }
+        }
+        let .Some((funder_k, lamports, fslot, fsig)) = found_funder else { break }
+        if visited.contains(funder_k) {
+            break
+        }
+        visited.insert(funder_k, true)
+        funding_chain.push(.Object([
+            ("address", .Str(codec.key_to_base58(funder_k))),
+            ("lamports", .Uint(lamports)),
+            ("slot", .Uint(fslot)),
+            ("signature", .Str(codec.sig_to_base58(fsig))),
+        ]))
+        cur = funder_k
+        hop += 1
+    }
+
+    let hops = funding_chain.len()
+    let root_funder: codec.JsonValue = if hops > 0 {
+        json_clone(funding_chain[hops - 1])
+    } else {
+        .Null
+    }
+
+    .Object([
+        ("address", .Str(wallet_str)),
+        ("label", .Null),
+        ("labelKind", .Null),
+        ("hops", .Uint(hops)),
+        ("fundingChain", .Array(move funding_chain)),
+        ("fundedChildren", .Array(move funded_children)),
+        ("rootFunder", move root_funder),
+        ("source", .Str("blood-state")),
+    ])
+}
+
+pub fn rpc_blood_get_terminal_spoofs(
+    params: codec.JsonValue,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let .Some(addr) = extract_address_param(params, ["address", "wallet", "mint"]) else {
+        fail ChainRpcError.params("Expected [<wallet>] or { address: <wallet> }")
+    }
+    .Object([
+        ("address", .Str(addr)),
+        ("primaryTerminal", .Null),
+        ("terminals", .Array([])),
+        ("spoofs", .Array([])),
+        ("totalMaskedTrades", .Uint(0)),
+        ("caughtSpoofing", .Bool(false)),
+        ("source", .Str("blood-state")),
+    ])
+}
+
+// ============================================================================
+// `blood_getProof` (`docs/rpc.md` Section 10 & `state/src/rpc.rs::rpc_blood_get_proof`)
+// ============================================================================
+
+priv fn proof_err_to_rpc_err(e: proof.ProofError) -> ChainRpcError {
+    let code = proof.proof_error_rpc_code(e)
+    match e {
+        .NotFound { msg } => ChainRpcError.new(code, msg),
+        .IncompleteShreds { slot } => ChainRpcError.new(
+            code,
+            proof.format_no_proof_slot_msg(slot, true),
+        ),
+        .AccountUnknown { pubkey } => ChainRpcError {
+            code,
+            message: "Account state is not known exactly",
+            data: .Some(.Object([("pubkey", .Str(codec.key_to_base58(pubkey)))])),
+        },
+        .VerificationFailed { msg } => ChainRpcError.new(code, msg),
+        .NotYet { what } => ChainRpcError.new(code, what),
+    }
+}
+
+priv struct ParsedProofParams {
+    resolved_type: str
+    slot_opt: Option<u64>
+    sig_opt: Option<str>
+    pubkey_opt: Option<str>
+    address_opt: Option<str>
+    epoch_opt: Option<u64>
+    limit_opt: Option<u64>
+}
+
+priv fn parse_blood_proof_params(params: codec.JsonValue) -> ParsedProofParams fails { ChainRpcError } {
+    let first: Option<codec.JsonValue> = match params {
+        .Null => .None,
+        .Object(_) => .Some(json_clone(params)),
+        .Array(_) => json_at_cloned(params, 0),
+        _ => fail ChainRpcError.params("Invalid blood_getProof parameters"),
+    }
+
+    let proof_type: Option<str> = .None
+    let slot_opt: Option<u64> = .None
+    let sig_opt: Option<str> = .None
+    let pubkey_opt: Option<str> = .None
+    let address_opt: Option<str> = .None
+    let epoch_opt: Option<u64> = .None
+    let limit_opt: Option<u64> = .None
+
+    if first is .Some(arg) {
+        if arg is .Null {
+            // default block proof
+        } else if arg.as_u64() is .Some(s) {
+            proof_type = .Some("block")
+            slot_opt = .Some(s)
+        } else if arg.as_str() is .Some(s) {
+            if opt_sig_from_str(s) is .Some(_) {
+                proof_type = .Some("tx")
+                sig_opt = .Some(s)
+            } else if opt_pubkey_from_str(s) is .Some(_) {
+                proof_type = .Some("account")
+                pubkey_opt = .Some(s)
+            } else {
+                fail ChainRpcError.params("Expected slot u64, base58 signature/pubkey, or proof query object")
+            }
+        } else if arg is .Object(_) {
+            if json_get_cloned(arg, "type") is .Some(tv) {
+                if !(tv is .Null) {
+                    let .Some(t) = tv.as_str() else {
+                        fail ChainRpcError.params("type must be a string")
+                    }
+                    proof_type = .Some(to_ascii_lower(t.trim()))
+                }
+            } else if json_get_cloned(arg, "kind") is .Some(kv) {
+                if !(kv is .Null) {
+                    let .Some(t) = kv.as_str() else {
+                        fail ChainRpcError.params("kind must be a string")
+                    }
+                    proof_type = .Some(to_ascii_lower(t.trim()))
+                }
+            }
+            if json_get_cloned(arg, "slot") is .Some(sv) {
+                if !(sv is .Null) {
+                    let .Some(s) = sv.as_u64() else {
+                        fail ChainRpcError.params("slot must be a non-negative integer")
+                    }
+                    slot_opt = .Some(s)
+                }
+            }
+            if json_get_cloned(arg, "signature") is .Some(sgv) {
+                if !(sgv is .Null) {
+                    let .Some(s) = sgv.as_str() else {
+                        fail ChainRpcError.params("signature must be a base58 string")
+                    }
+                    sig_opt = .Some(s)
+                }
+            } else if json_get_cloned(arg, "sig") is .Some(sgv) {
+                if !(sgv is .Null) {
+                    let .Some(s) = sgv.as_str() else {
+                        fail ChainRpcError.params("sig must be a base58 string")
+                    }
+                    sig_opt = .Some(s)
+                }
+            }
+            if json_get_cloned(arg, "pubkey") is .Some(pkv) {
+                if !(pkv is .Null) {
+                    let .Some(s) = pkv.as_str() else {
+                        fail ChainRpcError.params("pubkey must be a base58 string")
+                    }
+                    pubkey_opt = .Some(s)
+                }
+            } else if json_get_cloned(arg, "account") is .Some(pkv) {
+                if !(pkv is .Null) {
+                    let .Some(s) = pkv.as_str() else {
+                        fail ChainRpcError.params("account must be a base58 string")
+                    }
+                    pubkey_opt = .Some(s)
+                }
+            }
+            if json_get_cloned(arg, "address") is .Some(av) {
+                if !(av is .Null) {
+                    let .Some(s) = av.as_str() else {
+                        fail ChainRpcError.params("address must be a base58 string")
+                    }
+                    address_opt = .Some(s)
+                }
+            }
+            if json_get_cloned(arg, "epoch") is .Some(ev) {
+                if !(ev is .Null) {
+                    let .Some(e) = ev.as_u64() else {
+                        fail ChainRpcError.params("epoch must be a non-negative integer")
+                    }
+                    epoch_opt = .Some(e)
+                }
+            }
+            if json_get_cloned(arg, "limit") is .Some(lv) {
+                if !(lv is .Null) {
+                    let .Some(l) = lv.as_u64() else {
+                        fail ChainRpcError.params("limit must be a non-negative integer")
+                    }
+                    limit_opt = .Some(l)
+                }
+            }
+        } else {
+            fail ChainRpcError.params("Invalid blood_getProof parameters")
+        }
+    }
+
+    let resolved_type: str = match proof_type {
+        .Some(t) => t,
+        .None => if sig_opt is .Some(_) {
+            "tx"
+        } else if pubkey_opt is .Some(_) {
+            "account"
+        } else if epoch_opt is .Some(_) {
+            "epoch"
+        } else {
+            "block"
+        },
+    }
+
+    ParsedProofParams {
+        resolved_type,
+        slot_opt,
+        sig_opt,
+        pubkey_opt,
+        address_opt,
+        epoch_opt,
+        limit_opt,
+    }
+}
+
+priv fn resolve_account_proof_target(
+    p: ParsedProofParams,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> (codec.Key, u64) fails { ChainRpcError } {
+    let addr_str: str = match p.pubkey_opt {
+        .Some(s) => s,
+        .None => match p.address_opt {
+            .Some(s) => s,
+            .None => fail ChainRpcError.params("Missing account pubkey"),
+        },
+    }
+    let .Some(key) = opt_pubkey_from_str(addr_str) else {
+        fail ChainRpcError.params("Invalid account pubkey")
+    }
+    let tip = resolve_tip_slot(hist, exact, bank_state)
+    if exact.exact_slot == 0 {
+        fail ChainRpcError.new(ERR_NO_SNAPSHOT, "No snapshot")
+    }
+    if tip.saturating_sub(exact.exact_slot) > tap.MAX_EXACT_LAG_SLOTS {
+        fail exact_refusal_to_rpc_err(
+            tap.ExactRefusal.StaleExact { exact_slot: exact.exact_slot, tip },
+            exact,
+            tip,
+        )
+    }
+    let read_slot_res = try exact.account_read_slot([key], .None, .None)
+    let read_slot = match read_slot_res {
+        .Ok(s) => s,
+        .Err(refusal) => fail exact_refusal_to_rpc_err(refusal, exact, tip),
+    }
+    (key, read_slot)
+}
+
+priv fn finish_account_proof_json(
+    key: codec.Key,
+    read_slot: u64,
+    move raw_acc_opt: Option<codec.StoredAccount>,
+    exact: tap.ExactState,
+    ctx: ChainContext,
+) -> codec.JsonValue {
+    let acc_opt: Option<codec.StoredAccount> = match move raw_acc_opt {
+        .Some(acc) => if acc.lamports > 0 { .Some(move acc) } else { .None },
+        .None => .None,
+    }
+    let ts_ms = match ctx.now_unix_secs {
+        .Some(sec) => if sec > 0 { sec.to_u64().saturating_mul(1_000) } else { 0u64 },
+        .None => 0u64,
+    }
+    proof.build_tier2_account_proof_json(
+        ctx.proof_signer,
+        key,
+        acc_opt,
+        read_slot,
+        exact.exact_slot,
+        .None,
+        .None,
+        ctx.proof_store,
+        .None,
+        ts_ms,
+    )
+}
+
+priv fn dispatch_non_account_proof(
+    p: ParsedProofParams,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    if p.resolved_type == "epoch" || p.resolved_type == "validators" {
+        return build_epoch_validators_for(p.epoch_opt, p.limit_opt, hist, exact, bank_state, ctx)
+    }
+
+    if p.resolved_type == "block" || p.resolved_type == "blockhash" {
+        let kind: str = if p.resolved_type == "blockhash" { "blockhash" } else { "block" }
+        match ctx.proof_store {
+            .Some(ps) => {
+                let res = match p.slot_opt {
+                    .Some(s) => try proof.prove_block_v3(ps, s, kind, .None),
+                    .None => try proof.prove_newest_block_v3(ps, kind, .None),
+                }
+                match res {
+                    .Ok(val) => return val,
+                    .Err(e) => fail proof_err_to_rpc_err(e),
+                }
+            },
+            .None => {
+                let target_slot = p.slot_opt ?? resolve_tip_slot(hist, exact, bank_state)
+                let res = try proof.prove_block_json(target_slot, hist)
+                match res {
+                    .Ok(val) => return val,
+                    .Err(e) => fail proof_err_to_rpc_err(e),
+                }
+            },
+        }
+    }
+
+    if p.resolved_type == "tx" || p.resolved_type == "transaction" {
+        let .Some(sig_str) = p.sig_opt else {
+            fail ChainRpcError.params("Missing transaction signature")
+        }
+        let .Some(sig) = opt_sig_from_str(sig_str) else {
+            fail ChainRpcError.params("Invalid transaction signature")
+        }
+        let tx_opt = try { hist.get_tx_by_sig(sig, true)? } catch {
+            e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+        }
+        if tx_opt is .None {
+            return .Null
+        }
+        match ctx.proof_store {
+            .Some(ps) => {
+                let res = try proof.prove_tx_with_store(sig, ps, mut hist, .None)
+                match res {
+                    .Ok(val) => return val,
+                    .Err(e) => fail proof_err_to_rpc_err(e),
+                }
+            },
+            .None => {
+                let res = try proof.prove_tx_json(sig, hist)
+                match res {
+                    .Ok(val) => return val,
+                    .Err(e) => fail proof_err_to_rpc_err(e),
+                }
+            },
+        }
+    }
+
+    fail ChainRpcError.params("Unsupported proof type: use block, tx, account, or epoch")
+}
+
+pub fn rpc_blood_get_proof(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let p = parse_blood_proof_params(params)?
+    if p.resolved_type == "account" || p.resolved_type == "balance" {
+        let (key, read_slot) = resolve_account_proof_target(p, hist, exact, bank_state)?
+        let raw_acc_opt = try { store.get(key)? } catch {
+            _ => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "account store error"),
+        }
+        return finish_account_proof_json(key, read_slot, move raw_acc_opt, exact, ctx)
+    }
+    dispatch_non_account_proof(p, mut hist, exact, bank_state, ctx)?
+}
+
+pub fn rpc_blood_get_proof_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let p = parse_blood_proof_params(params)?
+    if p.resolved_type == "account" || p.resolved_type == "balance" {
+        let (key, read_slot) = resolve_account_proof_target(p, hist, exact, bank_state)?
+        let raw_acc_opt = try { acct_view.get(key)? } catch {
+            _ => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "account store error"),
+        }
+        return finish_account_proof_json(key, read_slot, move raw_acc_opt, exact, ctx)
+    }
+    dispatch_non_account_proof(p, mut hist, exact, bank_state, ctx)?
+}

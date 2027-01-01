@@ -1,0 +1,634 @@
+/// Unit tests for `BTAP` v1/v2 wire frame codec (types 1..=7), `BSHM` v3 shared-memory seqlock reader
+/// (including odd/torn reads, lapped slots, writer epoch restarts, overrun recovery, live mmap, and
+/// 256-block bounded queue backpressure), and `BSPEC` v1 speculative frames.
+namespace tap
+
+priv fn test_key(fill: u8) -> codec.Key {
+    codec.Key { bytes: [fill; 32] }
+}
+
+priv fn test_sig(fill: u8) -> codec.Signature {
+    codec.Signature { bytes: [fill; 64] }
+}
+
+priv fn make_shm_buffer(dcache_size: u64, epoch: u64) -> std.bytes.Bytes {
+    let total = BSHM_DCACHE_OFFSET + dcache_size
+    let raw = std.bytes.Bytes.with_capacity(total)
+    for _ in 0..total { raw.push_byte(0u8) }
+    raw.put_u32_le(0, BSHM_MAGIC)
+    raw.put_u32_le(4, BSHM_VERSION)
+    raw.put_u32_le(8, BSHM_MCACHE_ENTRIES.to_u32())
+    raw.put_u32_le(12, dcache_size.to_u32())
+    raw.put_u64_le(16, 0)
+    raw.put_u64_le(24, 0)
+    raw.put_u64_le(32, epoch)
+    raw
+}
+
+priv fn shm_write_frame(
+    mut raw: std.bytes.Bytes,
+    dcache_size: u64,
+    seq: u64,
+    dcache_head: u64,
+    frame_type: u32,
+    slot: u64,
+    written_ns: u64,
+    frame: [u8],
+) -> u64 {
+    let aligned = (frame.len() + 7) & 0xffff_ffff_ffff_fff8u64
+    let off = if dcache_head + aligned > dcache_size { 0u64 } else { dcache_head }
+    for i in 0..frame.len() {
+        raw.set(BSHM_DCACHE_OFFSET + off + i, frame[i])
+    }
+    let moff = BSHM_MCACHE_OFFSET + (seq & BSHM_MCACHE_MASK) * BSHM_MCACHE_ENTRY_BYTES
+    raw.put_u64_le(moff, seq * 2 + 2)
+    raw.put_u32_le(moff + 8, frame_type)
+    raw.put_u32_le(moff + 12, frame.len().to_u32())
+    raw.put_u64_le(moff + 16, off)
+    raw.put_u64_le(moff + 24, slot)
+    raw.put_u64_le(moff + 32, written_ns)
+
+    let next_head = off + aligned
+    raw.put_u64_le(16, seq + 1)
+    raw.put_u64_le(24, next_head)
+    next_head
+}
+
+test "tap interface skeleton compiles" {
+    let e = ExactState.new(100, 50)
+    assert e.exact_slot == 100
+}
+
+test "BTAP roundtrip for all 7 frame types including negative block_time and concatenated streams" {
+    let tx1: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let tx2: Vec<u8> = [0x81u8, 0x01u8, 0xaau8]
+    let f1 = TapFrame.Block {
+        slot: 487_700_001,
+        parent_slot: 487_700_000,
+        block_time: -42,
+        blockhash: test_key(0xAB),
+        txs: [tx1.view_of().to_vec(), tx2.view_of().to_vec()],
+    }
+    let f2 = TapFrame.EarlySlot { slot: 487_700_002, parent_slot: 487_700_001 }
+    let f3 = TapFrame.EarlyBatch {
+        slot: 487_700_002,
+        parent_slot: 487_700_001,
+        txs: [tx1.view_of().to_vec()],
+    }
+    let f4 = TapFrame.EarlyEntries {
+        slot: 487_700_002,
+        parent_slot: 487_700_001,
+        from_set: 3,
+        to_set: 5,
+        flags: BTAP_EARLY_FLAG_FEC_RECOVERED | BTAP_EARLY_FLAG_ENDS_BLOCK,
+        first_shred_ns: 100_000_000,
+        fec_done_ns: 100_250_000,
+        entries: [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8],
+    }
+    let f5 = TapFrame.SlotAbort {
+        slot: 487_700_003,
+        parent_slot: 487_700_002,
+        reason: BTAP_ABORT_ORPHANED,
+    }
+
+    let proof_data = BlockProofData {
+        slot: 487_700_001,
+        parent_slot: 487_700_000,
+        made_ms: 1_770_000_000_123,
+        sig_count: 99,
+        leader: test_key(0x11),
+        block_id: test_key(0x22),
+        bank_hash: test_key(0x33),
+        last_blockhash: test_key(0x44),
+        fec_entries: [
+            FecProofEntry { fec_root: test_key(0x55), fec_seal: test_sig(0x66) },
+            FecProofEntry { fec_root: test_key(0x77), fec_seal: test_sig(0x88) },
+        ],
+    }
+    let proof_payload = encode_block_proof_payload(proof_data)
+    let f6 = TapFrame.BlockProof { slot: 487_700_001, payload: proof_payload.view_of().to_vec() }
+
+    let shreds_data = BlockShredsData {
+        slot: 487_700_001,
+        tick_fec_set_index: 12,
+        tick_shred_index_in_set: 31,
+        blockhash_offset: 88,
+        tick_shred_bytes: [0xdeu8, 0xadu8, 0xbeu8, 0xefu8],
+        tick_branch: [ShredBranchStep { is_right: 1u8, sibling: [0x33u8; 20] }],
+        data_shreds: [ShredProofRecord {
+            fec_set_index: 0,
+            shred_index_in_set: 2,
+            fec_root: test_key(0x99),
+            fec_seal: test_sig(0xaa),
+            branch: [ShredBranchStep { is_right: 0u8, sibling: [0x44u8; 20] }],
+            shred_bytes: [0x01u8, 0x02u8, 0x03u8],
+        }],
+    }
+    let shreds_payload = encode_block_shreds_payload(shreds_data)
+    let f7 = TapFrame.BlockShreds { slot: 487_700_001, payload: shreds_payload.view_of().to_vec() }
+
+    // Encode all 7 frames and concatenate into one continuous stream buffer.
+    let b1 = encode_btap_frame(f1)
+    let b2 = encode_btap_frame(f2)
+    let b3 = encode_btap_frame(f3)
+    let b4 = encode_btap_frame(f4)
+    let b5 = encode_btap_frame(f5)
+    let b6 = encode_btap_frame(f6)
+    let b7 = encode_btap_frame(f7)
+
+    assert tap_frame_type(b1.view_of()) == BTAP_TYPE_BLOCK
+    assert tap_frame_slot(b1.view_of()) == 487_700_001
+    assert tap_frame_type(b2.view_of()) == BTAP_TYPE_EARLY_SLOT
+    assert b2.len() == BTAP_HEADER_LEN + BTAP_EARLY_SLOT_PAYLOAD_LEN
+    assert b5.len() == BTAP_HEADER_LEN + BTAP_SLOT_ABORT_PAYLOAD_LEN
+    assert b6.len() == BTAP_HEADER_LEN + BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN + 2 * BTAP_BLOCK_PROOF_FEC_ENTRY_LEN
+
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(b1.view_of())
+    stream.push_bytes(b2.view_of())
+    stream.push_bytes(b3.view_of())
+    stream.push_bytes(b4.view_of())
+    stream.push_bytes(b5.view_of())
+    stream.push_bytes(b6.view_of())
+    stream.push_bytes(b7.view_of())
+    let raw = stream.view_of()
+
+    let off: u64 = 0
+    let (d1, n1) = decode_btap_frame(raw[off..raw.len()])?
+    assert d1 == f1 && n1 == b1.len()
+    off += n1
+
+    let (d2, n2) = decode_btap_frame(raw[off..raw.len()])?
+    assert d2 == f2 && n2 == b2.len()
+    off += n2
+
+    let (d3, n3) = decode_btap_frame(raw[off..raw.len()])?
+    assert d3 == f3 && n3 == b3.len()
+    off += n3
+
+    let (d4, n4) = decode_btap_frame(raw[off..raw.len()])?
+    assert d4 == f4 && n4 == b4.len()
+    off += n4
+
+    let (d5, n5) = decode_btap_frame(raw[off..raw.len()])?
+    assert d5 == f5 && n5 == b5.len()
+    off += n5
+
+    let (d6, n6) = decode_btap_frame(raw[off..raw.len()])?
+    assert d6 == f6 && n6 == b6.len()
+    off += n6
+
+    let (d7, n7) = decode_btap_frame(raw[off..raw.len()])?
+    assert d7 == f7 && n7 == b7.len()
+    off += n7
+    assert off == raw.len()
+
+    // Structured BlockProof and BlockShreds roundtrip verification.
+    let parsed_proof = parse_block_proof(487_700_001, proof_payload.view_of())?
+    assert parsed_proof == proof_data
+    let parsed_shreds = parse_block_shreds(487_700_001, shreds_payload.view_of())?
+    assert parsed_shreds == shreds_data
+
+    // Explicit EarlyBatch set_idx wire compatibility with node/tap.blood.
+    let eb = encode_early_batch_frame(900, 899, 77u32, [tx1.view_of().to_vec()])
+    assert decode_early_batch_set_idx(eb.view_of())? == 77u32
+    let (deb, deb_n) = decode_btap_frame(eb.view_of())?
+    assert deb_n == eb.len()
+    assert deb == TapFrame.EarlyBatch { slot: 900, parent_slot: 899, txs: [tx1] }
+}
+
+test "BTAP rejects bad magic, >64MiB frame_len, unknown types, truncation, and hostile tx_count" {
+    // 1. Short header -> Truncated
+    let r_short = try decode_btap_frame([0x42u8, 0x54u8, 0x41u8])
+    assert r_short == .Err(TapError.Truncated)
+
+    // 2. Bad magic -> BadMagic
+    let bad_magic = std.bytes.Bytes.new()
+    bad_magic.push_u32_le(0xdead_beefu32)
+    bad_magic.push_u32_le(17u32)
+    for _ in 0..17 { bad_magic.push_byte(0u8) }
+    assert (try decode_btap_frame(bad_magic.view_of())) == .Err(TapError.BadMagic)
+
+    // 3. Oversized frame_len (> 64 MiB) -> FrameTooLarge
+    let too_big = std.bytes.Bytes.new()
+    too_big.push_u32_le(BTAP_MAGIC)
+    too_big.push_u32_le((MAX_BTAP_FRAME_BYTES + 1).to_u32())
+    assert (try decode_btap_frame(too_big.view_of())) == .Err(TapError.FrameTooLarge { len: MAX_BTAP_FRAME_BYTES + 1 })
+
+    // 4. Zero frame_len -> Truncated
+    let zero_len = std.bytes.Bytes.new()
+    zero_len.push_u32_le(BTAP_MAGIC)
+    zero_len.push_u32_le(0u32)
+    assert (try decode_btap_frame(zero_len.view_of())) == .Err(TapError.Truncated)
+
+    // 5. Unknown frame types (0 and 8) -> UnknownFrameType
+    for bad_kind in [0u8, 8u8, 255u8] {
+        let uk = std.bytes.Bytes.new()
+        uk.push_u32_le(BTAP_MAGIC)
+        uk.push_u32_le(1u32)
+        uk.push_byte(bad_kind)
+        assert (try decode_btap_frame(uk.view_of())) == .Err(TapError.UnknownFrameType { kind: bad_kind })
+    }
+
+    // 6. Hostile tx_count = 0xFFFF_FFFF in tiny Block frame must fail Truncated without OOM!
+    let hostile = encode_btap_frame(TapFrame.Block {
+        slot: 10,
+        parent_slot: 9,
+        block_time: 1_700_000_000,
+        blockhash: test_key(1),
+        txs: [],
+    })
+    let hb = std.bytes.Bytes.from_vec(move hostile)
+    hb.put_u32_le(BTAP_HEADER_LEN + 57, 0xffff_ffffu32)
+    assert (try decode_btap_frame(hb.view_of())) == .Err(TapError.Truncated)
+
+    // 7. Truncating any byte of a valid Block, EarlyEntries, or BlockProof fails Truncated.
+    let valid_block = encode_btap_frame(TapFrame.Block {
+        slot: 55,
+        parent_slot: 54,
+        block_time: 0,
+        blockhash: test_key(2),
+        txs: [[1u8, 2u8, 3u8]],
+    })
+    for cut in 0..valid_block.len() {
+        assert (try decode_btap_frame(valid_block.view_of()[0..cut])) == .Err(TapError.Truncated)
+    }
+
+    // 8. BlockProof with fec_count > 4096 fails FrameTooLarge.
+    let bad_proof = std.bytes.Bytes.with_capacity(BTAP_HEADER_LEN + BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN)
+    for _ in 0..(BTAP_HEADER_LEN + BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN) { bad_proof.push_byte(0u8) }
+    bad_proof.put_u32_le(0, BTAP_MAGIC)
+    bad_proof.put_u32_le(4, BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN.to_u32())
+    bad_proof.set(8, BTAP_TYPE_BLOCK_PROOF)
+    bad_proof.put_u32_le(8 + 161, 4_097u32)
+    let res_bp = try decode_btap_frame(bad_proof.view_of())
+    assert res_bp is .Err(TapError.FrameTooLarge { .. })
+}
+
+test "BSHM v3 reader decodes frames, handles odd seqlock, torn/lapped read, and invalid headers" {
+    let dcache_size: u64 = 512
+    let epoch1: u64 = 0x1122_3344_5566_7788u64
+    let raw = make_shm_buffer(dcache_size, epoch1)
+
+    let f0_bytes = encode_btap_frame(TapFrame.EarlySlot { slot: 500, parent_slot: 499 })
+    let f1_bytes = encode_btap_frame(TapFrame.EarlyBatch {
+        slot: 500,
+        parent_slot: 499,
+        txs: [Vec.filled(140, 0x77u8)],
+    })
+    let f2_bytes = encode_btap_frame(TapFrame.Block {
+        slot: 500,
+        parent_slot: 499,
+        block_time: 1_798_585_000,
+        blockhash: test_key(0xAA),
+        txs: [],
+    })
+
+    let head: u64 = 0
+    head = shm_write_frame(mut raw, dcache_size, 0, head, BTAP_TYPE_EARLY_SLOT.to_u32(), 500, 1000, f0_bytes.view_of())
+    head = shm_write_frame(mut raw, dcache_size, 1, head, BTAP_TYPE_EARLY_BATCH.to_u32(), 500, 2000, f1_bytes.view_of())
+    let _ = shm_write_frame(mut raw, dcache_size, 2, head, BTAP_TYPE_BLOCK.to_u32(), 500, 3000, f2_bytes.view_of())
+
+    let ro = std.SharedReadMap.from_bytes(move raw)
+    let .Some(reader) = ShmTapReader.from_map(move ro, 0) else { assert false; return }
+    defer reader.close()
+
+    let .Some(p0) = reader.try_pop()? else { assert false; return }
+    assert p0.seq == 0 && p0.slot == 500 && p0.written_ns == 1000
+    assert p0.frame == TapFrame.EarlySlot { slot: 500, parent_slot: 499 }
+
+    let .Some(p1) = reader.try_pop()? else { assert false; return }
+    assert p1.seq == 1 && p1.frame_type == BTAP_TYPE_EARLY_BATCH.to_u32()
+
+    let .Some(p2) = reader.try_pop()? else { assert false; return }
+    assert p2.seq == 2 && p2.frame_type == BTAP_TYPE_BLOCK.to_u32()
+    assert p2.frame == TapFrame.Block {
+        slot: 500,
+        parent_slot: 499,
+        block_time: 1_798_585_000,
+        blockhash: test_key(0xAA),
+        txs: [],
+    }
+    assert reader.try_pop()? is .None
+    assert reader.overruns == 0 && reader.torn_reads == 0
+
+    // Odd seqlock (write-in-progress = seq*2 + 1) must be ignored without advancing next_seq.
+    let raw_odd = make_shm_buffer(512, 1)
+    let _ = shm_write_frame(mut raw_odd, 512, 0, 0, BTAP_TYPE_EARLY_SLOT.to_u32(), 10, 55, f0_bytes.view_of())
+    raw_odd.put_u64_le(BSHM_MCACHE_OFFSET, 1u64) // odd!
+    let .Some(r_odd) = ShmTapReader.from_map(std.SharedReadMap.from_bytes(move raw_odd), 0) else { assert false; return }
+    defer r_odd.close()
+    assert r_odd.try_pop()? is .None
+    assert r_odd.next_seq == 0 && r_odd.torn_reads == 1
+
+    // Lapped slot (seqlock > want_lock) detects torn/lapped read and jumps cleanly to write_seq.
+    let raw_lap = make_shm_buffer(512, 1)
+    let _ = shm_write_frame(mut raw_lap, 512, 0, 0, BTAP_TYPE_EARLY_SLOT.to_u32(), 10, 55, f0_bytes.view_of())
+    raw_lap.put_u64_le(BSHM_MCACHE_OFFSET, 514u64) // writer lapped mcache entry 0!
+    raw_lap.put_u64_le(16, 5u64)
+    let .Some(r_lap) = ShmTapReader.from_map(std.SharedReadMap.from_bytes(move raw_lap), 0) else { assert false; return }
+    defer r_lap.close()
+    assert r_lap.try_pop()? is .None
+    assert r_lap.next_seq == 5 && r_lap.torn_reads >= 1 && r_lap.overruns >= 1
+
+    // Bad BSHM magic or version is rejected cleanly.
+    let bad_hdr = make_shm_buffer(512, 1)
+    bad_hdr.put_u32_le(0, 0x1234_5678u32)
+    match ShmTapReader.from_map(std.SharedReadMap.from_bytes(move bad_hdr), 0) {
+        .None => {}
+        .Some(bad_r) => {
+            bad_r.close()
+            assert false
+        }
+    }
+}
+
+test "BSHM v3 live mmap handles dcache wraparound, writer epoch restart, ring overrun, and 256-block bounded queue" {
+    provide { std.sys.Host } {
+    let path = "/tmp/blood_tap_shm_test_v3.ring"
+    let dcache_size: u64 = 256
+    let total = BSHM_DCACHE_OFFSET + dcache_size
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, total)?
+    let rw = std.sys.mmap_shm_rw_fd(fd)?
+    defer {
+        let _ = try rw.close()
+        let _ = try std.sys.Fs.remove(path)
+    }
+    let rw_h = rw.handle()
+
+    // Initialize BSHM v3 header with epoch = 100 and tight 256B dcache to force real wrap-around!
+    if rw_h.try_pin() is .Some(pin) {
+        let _ = pin.zero(0, BSHM_DCACHE_OFFSET)
+        let _ = pin.store_u32_le(0, BSHM_MAGIC)
+        let _ = pin.store_u32_le(4, BSHM_VERSION)
+        let _ = pin.store_u32_le(8, BSHM_MCACHE_ENTRIES.to_u32())
+        let _ = pin.store_u32_le(12, dcache_size.to_u32())
+        let _ = pin.store_u64_le(16, 0)
+        let _ = pin.store_u64_le(24, 0)
+        let _ = pin.store_u64_le(32, 100)
+        pin.fence_release()
+        pin.release()
+    }
+
+    let .Some(reader) = ShmTapReader.open_from(path, true) else { assert false; return }
+    defer reader.close()
+    assert reader.writer_epoch == 100
+    assert reader.queue.cap() == SHM_BLOCK_QUEUE_CAP
+
+    // Helper closure-free inline publish of 3 frames where frame 2 wraps dcache back to offset 0!
+    let dhead: u64 = 0
+    let w0 = encode_btap_frame(TapFrame.EarlySlot { slot: 500, parent_slot: 499 })
+    let w1 = encode_btap_frame(TapFrame.EarlyBatch { slot: 500, parent_slot: 499, txs: [Vec.filled(140, 0x77u8)] })
+    let w2 = encode_btap_frame(TapFrame.Block { slot: 500, parent_slot: 499, block_time: 1_798_585_000, blockhash: test_key(0xAA), txs: [] })
+
+    // Publish seq 0 and seq 1, read both live, THEN publish seq 2 which wraps dcache to offset 0!
+    for idx in 0..2u64 {
+        let frame = if idx == 0 { w0.view_of() } else { w1.view_of() }
+        let ftype = if idx == 0 { BTAP_TYPE_EARLY_SLOT.to_u32() } else { BTAP_TYPE_EARLY_BATCH.to_u32() }
+        let aligned = (frame.len() + 7) & 0xffff_ffff_ffff_fff8u64
+        if dhead + aligned > dcache_size { dhead = 0 }
+        let moff = BSHM_MCACHE_OFFSET + (idx & BSHM_MCACHE_MASK) * BSHM_MCACHE_ENTRY_BYTES
+        if rw_h.try_pin() is .Some(pin) {
+            let _ = pin.store_u64_le(moff, idx * 2 + 1)
+            pin.fence_release()
+            let i: u64 = 0
+            while i < frame.len() {
+                let word: u64 = 0
+                let rem = std.num.min(8, frame.len() - i)
+                for b in 0..rem { word |= frame[i + b].to_u64() << (b * 8) }
+                let _ = pin.store_u64_le(BSHM_DCACHE_OFFSET + dhead + i, word)
+                i += 8
+            }
+            let _ = pin.store_u32_le(moff + 8, ftype)
+            let _ = pin.store_u32_le(moff + 12, frame.len().to_u32())
+            let _ = pin.store_u64_le(moff + 16, dhead)
+            let _ = pin.store_u64_le(moff + 24, 500)
+            let _ = pin.store_u64_le(moff + 32, idx * 1000)
+            pin.fence_release()
+            let _ = pin.store_u64_le(moff, idx * 2 + 2)
+            dhead += aligned
+            let _ = pin.store_u64_le(24, dhead)
+            pin.fence_release()
+            let _ = pin.store_u64_le(16, idx + 1)
+            pin.fence_release()
+            pin.release()
+        }
+    }
+    let .Some(r0) = reader.try_pop()? else { assert false; return }
+    assert r0.seq == 0 && r0.frame == TapFrame.EarlySlot { slot: 500, parent_slot: 499 }
+    let .Some(r1) = reader.try_pop()? else { assert false; return }
+    assert r1.seq == 1 && r1.frame_type == BTAP_TYPE_EARLY_BATCH.to_u32()
+
+    // Now publish seq 2 -> wraps dcache_head back to offset 0!
+    let aligned2 = (w2.len() + 7) & 0xffff_ffff_ffff_fff8u64
+    assert dhead + aligned2 > dcache_size
+    dhead = 0
+    let moff2 = BSHM_MCACHE_OFFSET + 2 * BSHM_MCACHE_ENTRY_BYTES
+    if rw_h.try_pin() is .Some(pin) {
+        let _ = pin.store_u64_le(moff2, 2 * 2 + 1)
+        pin.fence_release()
+        let i: u64 = 0
+        while i < w2.len() {
+            let word: u64 = 0
+            let rem = std.num.min(8, w2.len() - i)
+            for b in 0..rem { word |= w2[i + b].to_u64() << (b * 8) }
+            let _ = pin.store_u64_le(BSHM_DCACHE_OFFSET + i, word)
+            i += 8
+        }
+        let _ = pin.store_u32_le(moff2 + 8, BTAP_TYPE_BLOCK.to_u32())
+        let _ = pin.store_u32_le(moff2 + 12, w2.len().to_u32())
+        let _ = pin.store_u64_le(moff2 + 16, 0)
+        let _ = pin.store_u64_le(moff2 + 24, 500)
+        let _ = pin.store_u64_le(moff2 + 32, 2000)
+        pin.fence_release()
+        let _ = pin.store_u64_le(moff2, 2 * 2 + 2)
+        dhead = aligned2
+        let _ = pin.store_u64_le(24, dhead)
+        pin.fence_release()
+        let _ = pin.store_u64_le(16, 3)
+        pin.fence_release()
+        pin.release()
+    }
+    let .Some(r2) = reader.try_pop()? else { assert false; return }
+    assert r2.seq == 2 && r2.frame == TapFrame.Block { slot: 500, parent_slot: 499, block_time: 1_798_585_000, blockhash: test_key(0xAA), txs: [] }
+    assert reader.overruns == 0
+
+    // Second live ring with 64 KiB dcache to test >256 overrun recovery, bounded 256 queue, and epoch restart.
+    let path2 = "/tmp/blood_tap_shm_test_v3_queue.ring"
+    let dcache2: u64 = 65_536
+    let fd2 = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path2), .ReadWriteCreate, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd2)
+    std.sys.Fs.truncate(fd2, BSHM_DCACHE_OFFSET + dcache2)?
+    let rw2 = std.sys.mmap_shm_rw_fd(fd2)?
+    defer {
+        let _ = try rw2.close()
+        let _ = try std.sys.Fs.remove(path2)
+    }
+    let rw2_h = rw2.handle()
+
+    if rw2_h.try_pin() is .Some(pin) {
+        let _ = pin.zero(0, BSHM_DCACHE_OFFSET)
+        let _ = pin.store_u32_le(0, BSHM_MAGIC)
+        let _ = pin.store_u32_le(4, BSHM_VERSION)
+        let _ = pin.store_u32_le(8, BSHM_MCACHE_ENTRIES.to_u32())
+        let _ = pin.store_u32_le(12, dcache2.to_u32())
+        let _ = pin.store_u64_le(16, 0)
+        let _ = pin.store_u64_le(24, 0)
+        let _ = pin.store_u64_le(32, 100)
+        pin.fence_release()
+        pin.release()
+    }
+
+    let .Some(reader2) = ShmTapReader.open_from(path2, true) else { assert false; return }
+    defer reader2.close()
+
+    let dhead2: u64 = 0
+    for seq in 0..300u64 {
+        let frame = encode_btap_frame(TapFrame.EarlySlot { slot: 1_000 + seq, parent_slot: 999 + seq })
+        let aligned = (frame.len() + 7) & 0xffff_ffff_ffff_fff8u64
+        if dhead2 + aligned > dcache2 { dhead2 = 0 }
+        let moff = BSHM_MCACHE_OFFSET + (seq & BSHM_MCACHE_MASK) * BSHM_MCACHE_ENTRY_BYTES
+        if rw2_h.try_pin() is .Some(pin) {
+            let _ = pin.store_u64_le(moff, seq * 2 + 1)
+            pin.fence_release()
+            let i: u64 = 0
+            while i < frame.len() {
+                let word: u64 = 0
+                let rem = std.num.min(8, frame.len() - i)
+                for b in 0..rem { word |= frame[i + b].to_u64() << (b * 8) }
+                let _ = pin.store_u64_le(BSHM_DCACHE_OFFSET + dhead2 + i, word)
+                i += 8
+            }
+            let _ = pin.store_u32_le(moff + 8, BTAP_TYPE_EARLY_SLOT.to_u32())
+            let _ = pin.store_u32_le(moff + 12, frame.len().to_u32())
+            let _ = pin.store_u64_le(moff + 16, dhead2)
+            let _ = pin.store_u64_le(moff + 24, 1_000 + seq)
+            let _ = pin.store_u64_le(moff + 32, seq * 10)
+            pin.fence_release()
+            let _ = pin.store_u64_le(moff, seq * 2 + 2)
+            dhead2 += aligned
+            let _ = pin.store_u64_le(24, dhead2)
+            pin.fence_release()
+            let _ = pin.store_u64_le(16, seq + 1)
+            pin.fence_release()
+            pin.release()
+        }
+    }
+
+    // Draining fills bounded 256 queue cleanly after skipping 44 lapped entries.
+    let drained = reader2.drain_into_queue(300)
+    assert drained == 256
+    assert reader2.overruns == 44
+    assert reader2.queued_len() == 256
+
+    // Publish 5 more frames while queue is full -> non-blocking drop counted in `queue_drops`!
+    for seq in 300..305u64 {
+        let frame = encode_btap_frame(TapFrame.EarlySlot { slot: 1_000 + seq, parent_slot: 999 + seq })
+        let aligned = (frame.len() + 7) & 0xffff_ffff_ffff_fff8u64
+        if dhead2 + aligned > dcache2 { dhead2 = 0 }
+        let moff = BSHM_MCACHE_OFFSET + (seq & BSHM_MCACHE_MASK) * BSHM_MCACHE_ENTRY_BYTES
+        if rw2_h.try_pin() is .Some(pin) {
+            let _ = pin.store_u64_le(moff, seq * 2 + 1)
+            pin.fence_release()
+            let i: u64 = 0
+            while i < frame.len() {
+                let word: u64 = 0
+                let rem = std.num.min(8, frame.len() - i)
+                for b in 0..rem { word |= frame[i + b].to_u64() << (b * 8) }
+                let _ = pin.store_u64_le(BSHM_DCACHE_OFFSET + dhead2 + i, word)
+                i += 8
+            }
+            let _ = pin.store_u32_le(moff + 8, BTAP_TYPE_EARLY_SLOT.to_u32())
+            let _ = pin.store_u32_le(moff + 12, frame.len().to_u32())
+            let _ = pin.store_u64_le(moff + 16, dhead2)
+            let _ = pin.store_u64_le(moff + 24, 1_000 + seq)
+            let _ = pin.store_u64_le(moff + 32, seq * 10)
+            pin.fence_release()
+            let _ = pin.store_u64_le(moff, seq * 2 + 2)
+            dhead2 += aligned
+            let _ = pin.store_u64_le(24, dhead2)
+            pin.fence_release()
+            let _ = pin.store_u64_le(16, seq + 1)
+            pin.fence_release()
+            pin.release()
+        }
+    }
+    let drained_more = reader2.drain_into_queue(10)
+    assert drained_more == 0
+    assert reader2.queue_drops == 5
+    assert reader2.queued_len() == 256
+
+    let .Some(first_q) = reader2.pop_queued() else { assert false; return }
+    assert first_q.seq == 44 && first_q.slot == 1_044
+
+    // Simulate writer restart with new epoch = 200 and write_seq = 7.
+    if rw2_h.try_pin() is .Some(pin) {
+        let _ = pin.store_u64_le(16, 7)
+        let _ = pin.store_u64_le(32, 200)
+        pin.fence_release()
+        pin.release()
+    }
+    assert reader2.try_pop()? is .None
+    assert reader2.writer_epoch == 200
+    assert reader2.next_seq == 7
+    assert reader2.epoch_restarts == 1
+    }
+}
+
+test "BSPEC v1 delta and 51-byte rollback roundtrip plus log failure extraction" {
+    let delta = SpecFrame.Delta(SpecDeltaFrame {
+        slot: 487_900_100,
+        parent_slot: 487_900_099,
+        set_idx: 3,
+        flags: 0x05,
+        fec_done_ns: 1_000_000,
+        svm_done_ns: 1_450_000,
+        txs: [
+            SpecTxDelta {
+                signature: test_sig(0x11),
+                outcome: SpecTxOutcome.Ok,
+                compute_units: 25_000,
+                logs: ["Program 11111111111111111111111111111111 invoke [1]", "Program 11111111111111111111111111111111 success"],
+            },
+            SpecTxDelta {
+                signature: test_sig(0x22),
+                outcome: SpecTxOutcome.Failed { reason: .Some("custom program error: 0x1") },
+                compute_units: 9_000,
+                logs: ["Program 11111111111111111111111111111111 failed: custom program error: 0x1"],
+            },
+            SpecTxDelta {
+                signature: test_sig(0x33),
+                outcome: SpecTxOutcome.Unknown,
+                compute_units: 0,
+                logs: [],
+            },
+        ],
+        accounts: [SpecAccountDelta {
+            pubkey: test_key(0x55),
+            owner: codec.SYSTEM_PROGRAM_ID,
+            lamports: 1_234_567,
+            executable: false,
+            data: [9u8, 8u8, 7u8],
+        }],
+    })
+    let enc_d = encode_spec_frame(delta)
+    let dec_d = decode_spec_frame(enc_d.view_of())?
+    assert dec_d == delta
+
+    let rb = SpecFrame.Rollback(SpecRollbackFrame {
+        slot: 487_900_101,
+        parent_slot: 487_900_100,
+        set_idx: 0,
+        flags: 2,
+        fec_done_ns: 2_000_000,
+        svm_done_ns: 2_100_000,
+        reason: 2,
+    })
+    let enc_rb = encode_spec_frame(rb)
+    assert enc_rb.len() == BSPEC_MIN_FRAME_BYTES
+    assert decode_spec_frame(enc_rb.view_of())? == rb
+    assert (try decode_spec_frame(enc_rb.view_of()[0..50])) == .Err(TapError.Truncated)
+    assert extract_real_error_from_logs(["Program log: ok"]) is .None
+}

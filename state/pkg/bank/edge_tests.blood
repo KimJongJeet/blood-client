@@ -1,0 +1,415 @@
+/// Independent adversarial review & regression tests for `bank`,
+/// cross-checked against `state/src/manifest.rs` and `state/src/results.rs`.
+namespace bank
+
+priv fn rev_key(tag: u8, id: u8) -> codec.Key {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0] = tag
+    bytes[1] = id
+    bytes[31] = tag ^ id ^ 0xa5u8
+    codec.Key { bytes }
+}
+
+priv fn rev_bls(seed: u8) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0..48 {
+        out[i] = std.u8.wrapping_add(seed, i.to_u8())
+    }
+    out
+}
+
+priv fn rev_raw_bbls(epoch: u64, version: u8, records: [(codec.Key, codec.Key, u64, [u8; 48])]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(BBLS_HEADER_LEN + records.len() * BBLS_RECORD_LEN)
+    out.push_bytes(BBLS_MAGIC)
+    out.push_byte(version)
+    out.push_u64_le(epoch)
+    out.push_u32_le(records.len().to_u32())
+    for i in 0..records.len() {
+        out.push_bytes(records[i].0.bytes)
+        out.push_bytes(records[i].1.bytes)
+        out.push_u64_le(records[i].2)
+        out.push_bytes(records[i].3)
+    }
+    out.into_vec()
+}
+
+priv fn rev_single_status_cache(is_root: bool, err_bytes: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_u64_le(1) // num_deltas
+    out.push_u64_le(487_790_500) // slot
+    out.push_byte(if is_root { 1u8 } else { 0u8 })
+    out.push_u64_le(1) // num_hashes
+    out.push_bytes(rev_key(0x77, 1).bytes)
+    out.push_u64_le(0) // status_index
+    out.push_u64_le(1) // num_entries
+    out.push_bytes([0x42u8; 20])
+    out.push_u32_le(1u32) // Err
+    out.push_bytes(err_bytes)
+    out.into_vec()
+}
+
+test "hostile u64::MAX counts fail cleanly across manifest, epoch_stakes, status_cache, and BBLS" {
+    // 1. Manifest header: hard_forks_len = u64::MAX
+    let huge_hf = std.bytes.Bytes.with_capacity(256)
+    huge_hf.push_u64_le(1)
+    huge_hf.push_byte(0u8)
+    huge_hf.push_u64_le(0)
+    huge_hf.push_u64_le(300) // max_age
+    huge_hf.push_u64_le(0)   // ancestors
+    huge_hf.push_bytes([0x11u8; 64])
+    huge_hf.push_u64_le(10)  // parent_slot
+    huge_hf.push_u64_le(std.u64.MAX) // hard_forks_len = u64::MAX
+    assert (try parse_manifest(huge_hf.view_of())).is_err()
+
+    // 2. Manifest header: max_age = 0 and max_age = u64::MAX
+    let bad_age = std.bytes.Bytes.with_capacity(64)
+    bad_age.push_u64_le(1)
+    bad_age.push_byte(0u8)
+    bad_age.push_u64_le(0)
+    bad_age.push_u64_le(0) // max_age = 0
+    assert (try parse_manifest(bad_age.view_of())).is_err()
+
+    // 3. Status cache: num_hashes = u64::MAX and num_entries = u64::MAX
+    let huge_hashes = std.bytes.Bytes.with_capacity(64)
+    huge_hashes.push_u64_le(1)
+    huge_hashes.push_u64_le(100)
+    huge_hashes.push_byte(1u8)
+    huge_hashes.push_u64_le(std.u64.MAX)
+    assert (try parse_status_cache(huge_hashes.view_of())).is_err()
+
+    let huge_entries = std.bytes.Bytes.with_capacity(128)
+    huge_entries.push_u64_le(1)
+    huge_entries.push_u64_le(100)
+    huge_entries.push_byte(1u8)
+    huge_entries.push_u64_le(1)
+    huge_entries.push_bytes([0x55u8; 32])
+    huge_entries.push_u64_le(0)
+    huge_entries.push_u64_le(std.u64.MAX)
+    assert (try parse_status_cache(huge_entries.view_of())).is_err()
+
+    // 4. Status cache: count > MAX_STATUS_CACHE_SLOTS (4097)
+    let over_slots = std.bytes.Bytes.with_capacity(32)
+    over_slots.push_u64_le(4_097)
+    assert (try parse_status_cache(over_slots.view_of())).is_err()
+
+    // 5. VersionedEpochStakes: huge stake_delegations_len, stake_history_len, nodes_len, vote_vec_len, auth_len
+    let base_map = encode_epoch_stakes_map_bytes([
+        (1_129u64, [EpochVoteStake {
+            vote_pubkey: rev_key(0xa1, 1),
+            node_pubkey: rev_key(0x20, 1),
+            stake: 1_000_000,
+            bls_pubkey: .None,
+        }]),
+    ])
+    // Verify baseline passes first
+    assert (try parse_manifest_epoch_stakes(base_map.view_of(), .Some(1_129))).is_ok()
+
+    // Corrupt map_len = u64::MAX
+    let mut_map_len = std.bytes.Bytes.from_vec(base_map.clone())
+    mut_map_len.put_u64_le(0, std.u64.MAX)
+    assert (try parse_manifest_epoch_stakes(mut_map_len.view_of(), .Some(1_129))).is_err()
+
+    // Corrupt data_len = u64::MAX (at offset 28 + 32 + 8 + 8 = 76)
+    let mut_data_len = std.bytes.Bytes.from_vec(base_map.clone())
+    mut_data_len.put_u64_le(76, std.u64.MAX)
+    assert (try parse_manifest_epoch_stakes(mut_data_len.view_of(), .Some(1_129))).is_err()
+
+    // Corrupt variant = 1 (at offset 16)
+    let mut_variant = std.bytes.Bytes.from_vec(base_map.clone())
+    mut_variant.put_u32_le(16, 1u32)
+    assert (try parse_manifest_epoch_stakes(mut_variant.view_of(), .Some(1_129))).is_err()
+
+    // 6. BBLS v1 count = MAX_VOTE_ACCOUNTS + 1
+    let over_bbls = std.bytes.Bytes.with_capacity(BBLS_HEADER_LEN)
+    over_bbls.push_bytes(BBLS_MAGIC)
+    over_bbls.push_byte(BBLS_VERSION)
+    over_bbls.push_u64_le(900)
+    over_bbls.push_u32_le((MAX_VOTE_ACCOUNTS + 1).to_u32())
+    assert (try decode_bbls_v1(over_bbls.view_of())).is_err()
+}
+
+test "VersionedEpochStakes multi-epoch Checksum #1 and #2 mismatches reject entire map" {
+    // Multi-epoch map where epoch 1128 is intact and epoch 1129 has Checksum #1 or #2 off by 1.
+    let valid_two = build_custom_epoch_map([1128u64, 1129u64], 0, 105, 0, 0)
+    let ok = parse_manifest_epoch_stakes(valid_two.view_of(), .Some(1129))?
+    assert ok.0.len() == 2
+
+    // Checksum #1 mismatch (+1)
+    let bad_c1 = build_custom_epoch_map([1128u64, 1129u64], 0, 105, 1, 0)
+    assert (try parse_manifest_epoch_stakes(bad_c1.view_of(), .Some(1129))).is_err()
+
+    // Checksum #2 mismatch (+1 while Checksum #1 matches)
+    let bad_c2 = build_custom_epoch_map([1128u64, 1129u64], 0, 105, 0, 1)
+    assert (try parse_manifest_epoch_stakes(bad_c2.view_of(), .Some(1129))).is_err()
+
+    // Duplicate epoch number in the same map must be rejected
+    let dup_ep = build_custom_epoch_map([1129u64, 1129u64], 0, 105, 0, 0)
+    assert (try parse_manifest_epoch_stakes(dup_ep.view_of(), .Some(1129))).is_err()
+
+    // Non-zero stake_delegations with bogus stride (e.g. 50 bytes) fails Checksum #1/#2
+    let bad_stride = build_custom_epoch_map([1129u64], 3, 50, 0, 0)
+    assert (try parse_manifest_epoch_stakes(bad_stride.view_of(), .Some(1129))).is_err()
+}
+
+test "status_cache rejects invalid UTF-8 in BorshIoError, huge lengths, unknown discriminants, and corrupt non-root" {
+    // 1. Invalid UTF-8 bytes after BorshIoError (code 44):
+    //    - parse_status_cache MUST fail because invalid UTF-8 string bytes are left unconsumed (trailing bytes)
+    let bad_utf8_err: Vec<u8> = [
+        8u8, 0, 0, 0, // TransactionError::InstructionError
+        0u8,          // ix index 0
+        44u8, 0, 0, 0, // InstructionError::BorshIoError
+        4u8, 0, 0, 0, 0, 0, 0, 0, // string len = 4
+        0xffu8, 0xfeu8, 0x80u8, 0x81u8, // invalid UTF-8
+    ]
+    let sc_bad_utf8 = rev_single_status_cache(true, bad_utf8_err.view_of())
+    assert (try parse_status_cache(sc_bad_utf8.view_of())).is_err()
+
+    // Direct decode_transaction_error_json matches state/src/results.rs: falls back to unit "BorshIoError"
+    // without consuming the invalid UTF-8 payload (so pos stays at 9 < 21).
+    let pos_u: u64 = 0
+    let j_u = decode_transaction_error_json(bad_utf8_err.view_of(), mut pos_u)?
+    assert j_u == "{\"InstructionError\":[0,\"BorshIoError\"]}"
+    assert pos_u == 9
+
+    // 2. BorshIoError with huge declared string length (u64::MAX and 1025 > MAX_BORSH_IO_ERROR_TEXT_LEN)
+    let huge_borsh = std.bytes.Bytes.with_capacity(24)
+    huge_borsh.push_u32_le(8u32)
+    huge_borsh.push_byte(0u8)
+    huge_borsh.push_u32_le(44u32)
+    huge_borsh.push_u64_le(std.u64.MAX)
+    let sc_huge_borsh = rev_single_status_cache(true, huge_borsh.view_of())
+    assert (try parse_status_cache(sc_huge_borsh.view_of())).is_err()
+
+    let over_borsh = std.bytes.Bytes.with_capacity(1100)
+    over_borsh.push_u32_le(8u32)
+    over_borsh.push_byte(0u8)
+    over_borsh.push_u32_le(44u32)
+    over_borsh.push_u64_le(1_025)
+    for _ in 0..1_025 { over_borsh.push_byte('A') }
+    let sc_over_borsh = rev_single_status_cache(true, over_borsh.view_of())
+    assert (try parse_status_cache(sc_over_borsh.view_of())).is_err()
+
+    // 3. Valid BorshIoError with control characters (NUL, LF, CR, TAB, quote, backslash) produces valid escaped JSON
+    let ctrl_borsh = std.bytes.Bytes.with_capacity(32)
+    ctrl_borsh.push_u32_le(8u32)
+    ctrl_borsh.push_byte(2u8)
+    ctrl_borsh.push_u32_le(44u32)
+    let ctrl_msg: [u8; 6] = [0x00u8, 0x0au8, 0x0du8, 0x09u8, 0x22u8, 0x5cu8]
+    ctrl_borsh.push_u64_le(6)
+    ctrl_borsh.push_bytes(ctrl_msg)
+    let sc_ctrl = rev_single_status_cache(true, ctrl_borsh.view_of())
+    let parsed_ctrl = parse_status_cache(sc_ctrl.view_of())?
+    assert parsed_ctrl.len() == 1
+    let .Some(ctrl_json) = parsed_ctrl[0].err_json else { assert false; return }
+    // Must parse cleanly as strict RFC 8259 JSON via codec.json_parse!
+    assert (try codec.json_parse(ctrl_json)).is_ok()
+
+    // 4. Unknown TransactionError & InstructionError discriminants (including u32::MAX)
+    let bad_tx_codes: [u32; 4] = [39u32, 40u32, 255u32, std.u32.MAX]
+    for i in 0..4 {
+        let e = std.bytes.Bytes.with_capacity(4)
+        e.push_u32_le(bad_tx_codes[i])
+        let sc = rev_single_status_cache(true, e.view_of())
+        assert (try parse_status_cache(sc.view_of())).is_err()
+        // Corrupt non-root delta must ALSO fail closed!
+        let sc_nr = rev_single_status_cache(false, e.view_of())
+        assert (try parse_status_cache(sc_nr.view_of())).is_err()
+    }
+
+    let bad_ix_codes: [u32; 4] = [54u32, 55u32, 255u32, std.u32.MAX]
+    for i in 0..4 {
+        let e = std.bytes.Bytes.with_capacity(9)
+        e.push_u32_le(8u32)
+        e.push_byte(0u8)
+        e.push_u32_le(bad_ix_codes[i])
+        let sc = rev_single_status_cache(true, e.view_of())
+        assert (try parse_status_cache(sc.view_of())).is_err()
+    }
+
+    // 5. Empty status cache (0 deltas) succeeds; 1 trailing byte fails
+    let empty_sc: [u8; 8] = [0u8; 8]
+    assert parse_status_cache(empty_sc)?.is_empty()
+    let empty_trailing: [u8; 9] = [0u8; 9]
+    assert (try parse_status_cache(empty_trailing)).is_err()
+}
+
+test "BBLS v1 rejects duplicate vote/node/bls pubkeys, unsorted input, stake overflow, wrong version, and trailing bytes" {
+    let v1 = rev_key(0x01, 1)
+    let v2 = rev_key(0x01, 2)
+    let n1 = rev_key(0x02, 1)
+    let n2 = rev_key(0x02, 2)
+    let b1 = rev_bls(0x10) // b1 < b2
+    let b2 = rev_bls(0x20)
+
+    // Baseline valid sorted frame passes: stake DESC (200 > 100)
+    let good = rev_raw_bbls(950, BBLS_VERSION, [
+        (v1, n1, 200u64, b2),
+        (v2, n2, 100u64, b1),
+    ])
+    let dec_good = decode_bbls_v1(good.view_of())?
+    assert dec_good.0 == 950 && dec_good.1.len() == 2
+
+    // Equal stake tie-break valid: b1 < b2 (ASC)
+    let good_tie = rev_raw_bbls(950, BBLS_VERSION, [
+        (v1, n1, 200u64, b1),
+        (v2, n2, 200u64, b2),
+    ])
+    assert (try decode_bbls_v1(good_tie.view_of())).is_ok()
+
+    // REGRESSION: Duplicate vote_pubkey -> MUST fail
+    let dup_vote = rev_raw_bbls(950, BBLS_VERSION, [
+        (v1, n1, 200u64, b1),
+        (v1, n2, 100u64, b2),
+    ])
+    assert (try decode_bbls_v1(dup_vote.view_of())).is_err()
+
+    // REGRESSION: Duplicate node_pubkey -> MUST fail
+    let dup_node = rev_raw_bbls(950, BBLS_VERSION, [
+        (v1, n1, 200u64, b1),
+        (v2, n1, 100u64, b2),
+    ])
+    assert (try decode_bbls_v1(dup_node.view_of())).is_err()
+
+    // REGRESSION: Duplicate bls_pubkey (even across different stakes!) -> MUST fail
+    let dup_bls = rev_raw_bbls(950, BBLS_VERSION, [
+        (v1, n1, 200u64, b1),
+        (v2, n2, 100u64, b1),
+    ])
+    assert (try decode_bbls_v1(dup_bls.view_of())).is_err()
+
+    // REGRESSION: Unsorted stakes (ascending instead of descending) -> MUST fail
+    let unsorted_stake = rev_raw_bbls(950, BBLS_VERSION, [
+        (v1, n1, 100u64, b1),
+        (v2, n2, 200u64, b2),
+    ])
+    assert (try decode_bbls_v1(unsorted_stake.view_of())).is_err()
+
+    // REGRESSION: Equal stake with wrong BLS tie-break (b2 > b1 instead of ASC) -> MUST fail
+    let unsorted_tie = rev_raw_bbls(950, BBLS_VERSION, [
+        (v1, n1, 200u64, b2),
+        (v2, n2, 200u64, b1),
+    ])
+    assert (try decode_bbls_v1(unsorted_tie.view_of())).is_err()
+
+    // REGRESSION: Total stake u64 overflow -> MUST fail
+    let overflow_stake = rev_raw_bbls(950, BBLS_VERSION, [
+        (v1, n1, std.u64.MAX, b1),
+        (v2, n2, 1u64, b2),
+    ])
+    assert (try decode_bbls_v1(overflow_stake.view_of())).is_err()
+
+    // Wrong versions (0, 2, 255) and trailing byte
+    assert (try decode_bbls_v1(rev_raw_bbls(950, 0u8, [(v1, n1, 200u64, b1)]).view_of())).is_err()
+    assert (try decode_bbls_v1(rev_raw_bbls(950, 2u8, [(v1, n1, 200u64, b1)]).view_of())).is_err()
+    assert (try decode_bbls_v1(rev_raw_bbls(950, 255u8, [(v1, n1, 200u64, b1)]).view_of())).is_err()
+
+    let trailing = std.bytes.Bytes.from_vec(good.clone())
+    trailing.push_byte(0x00u8)
+    assert (try decode_bbls_v1(trailing.view_of())).is_err()
+
+    // Deterministic tie-breaking in encode_bbls_v1 when same vote_pubkey appears with equal stake
+    let dup_a = EpochVoteStake { vote_pubkey: v1, node_pubkey: n1, stake: 500, bls_pubkey: .Some(b1) }
+    let dup_b = EpochVoteStake { vote_pubkey: v1, node_pubkey: n2, stake: 500, bls_pubkey: .Some(b2) }
+    let enc_ab = encode_bbls_v1(950, [dup_a, dup_b])
+    let enc_ba = encode_bbls_v1(950, [dup_b, dup_a])
+    assert enc_ab.view_of().eq(enc_ba.view_of())
+
+    // Cross-check 3-validator (odd-leaf) Merkle root matches exact SHA-256 domain separation & odd-leaf duplication
+    let v3 = rev_key(0x01, 3)
+    let n3 = rev_key(0x02, 3)
+    let b3 = rev_bls(0x30)
+    let three: [EpochVoteStake; 3] = [
+        EpochVoteStake { vote_pubkey: v1, node_pubkey: n1, stake: 300, bls_pubkey: .Some(b1) },
+        EpochVoteStake { vote_pubkey: v2, node_pubkey: n2, stake: 200, bls_pubkey: .Some(b2) },
+        EpochVoteStake { vote_pubkey: v3, node_pubkey: n3, stake: 100, bls_pubkey: .Some(b3) },
+    ]
+    let got_root = compute_epoch_validator_set_root(950, three)
+    // Manually compute leaves 0, 1, 2 -> parent(L0, L1), parent(L2, L2) -> root
+    let leaves: Vec<[u8; 32]> = []
+    for r in 0..3 {
+        let lb = std.bytes.Bytes.with_capacity(152)
+        lb.push_byte(0u8)
+        lb.push_bytes(b"BLOOD_VOTOR_VAL_V1")
+        lb.push_u64_le(950)
+        lb.push_u32_le(r.to_u32())
+        lb.push_bytes(three[r].vote_pubkey.bytes)
+        lb.push_bytes(three[r].node_pubkey.bytes)
+        lb.push_u64_le(three[r].stake)
+        let .Some(bk) = three[r].bls_pubkey else { assert false; return }
+        lb.push_bytes(bk)
+        leaves.push(hash.sha256(lb.view_of()))
+    }
+    let p01_buf = std.bytes.Bytes.with_capacity(84)
+    p01_buf.push_byte(1u8)
+    p01_buf.push_bytes(b"BLOOD_VOTOR_NODE_V1")
+    p01_buf.push_bytes(leaves[0])
+    p01_buf.push_bytes(leaves[1])
+    let p01 = hash.sha256(p01_buf.view_of())
+
+    let p22_buf = std.bytes.Bytes.with_capacity(84)
+    p22_buf.push_byte(1u8)
+    p22_buf.push_bytes(b"BLOOD_VOTOR_NODE_V1")
+    p22_buf.push_bytes(leaves[2])
+    p22_buf.push_bytes(leaves[2])
+    let p22 = hash.sha256(p22_buf.view_of())
+
+    let root_buf = std.bytes.Bytes.with_capacity(84)
+    root_buf.push_byte(1u8)
+    root_buf.push_bytes(b"BLOOD_VOTOR_NODE_V1")
+    root_buf.push_bytes(p01)
+    root_buf.push_bytes(p22)
+    let want_root = hash.sha256(root_buf.view_of())
+    assert got_root.eq(want_root)
+}
+
+test "AccountsLtHash tail false-positive prevention, genesis parent_slot check, and hash.LtHash parity" {
+    // 1. REGRESSION: A corrupted 1-epoch VersionedEpochStakes map (length ~2,500B, starting with
+    //    map_len = 1u64 LE -> byte 0x01!) directly after the BankFields header MUST NOT be falsely
+    //    extracted as an AccountsLtHash!
+    let hdr_raw = build_synthetic_header(487_728_100, 487_728_099, 1_129, 465_720_000, 640_158_366_309_134_576, DEFAULT_SLOTS_PER_YEAR, true, true, false)
+    let hdr = parse_manifest_header(hdr_raw.view_of(), .Some(487_728_100))?
+
+    // Build a 1-epoch VersionedEpochStakes map padded with 12 stake_delegations (~2,400B) and corrupt Checksum #1 (+1).
+    let corrupt_stakes = build_custom_epoch_map([1_129u64], 12, 105, 1, 0)
+    assert corrupt_stakes.len() > ACCOUNTS_LTHASH_BYTES && corrupt_stakes.len() < 4_096
+    assert corrupt_stakes[0] == 1u8 // map_len = 1 LE!
+
+    let m_corrupt = std.bytes.Bytes.with_capacity(hdr.header_end_offset + corrupt_stakes.len())
+    m_corrupt.push_bytes(hdr_raw.view_of()[..hdr.header_end_offset])
+    m_corrupt.push_bytes(corrupt_stakes.view_of())
+    let parsed_corrupt = parse_manifest(m_corrupt.view_of())?
+    assert parsed_corrupt.epoch_stakes.is_empty()
+    assert parsed_corrupt.accounts_lthash == .None
+
+    // 2. Arbitrary 2,500-byte [0, 1, ...] tail directly after header -> MUST NOT falsely extract AccountsLtHash
+    let m_zero_one = std.bytes.Bytes.with_capacity(hdr.header_end_offset + 2_500)
+    m_zero_one.push_bytes(hdr_raw.view_of()[..hdr.header_end_offset])
+    m_zero_one.push_byte(0u8)
+    m_zero_one.push_byte(1u8)
+    for _ in 0..2_498 { m_zero_one.push_byte(0x7au8) }
+    let parsed_zo = parse_manifest(m_zero_one.view_of())?
+    assert parsed_zo.accounts_lthash == .None
+
+    // 3. Oversized (> 16 KiB) buffer passed to parse_accounts_lthash_tail -> MUST return .None
+    let huge_tail = std.bytes.Bytes.with_capacity(20_000)
+    huge_tail.push_byte(1u8)
+    for _ in 0..19_999 { huge_tail.push_byte(0x33u8) }
+    assert parse_accounts_lthash_tail(huge_tail.view_of()) == .None
+
+    // 4. Genesis slot == 0 requires parent_slot == 0 (slot=0, parent_slot=1 must fail)
+    let good_gen = build_synthetic_header(0, 0, 0, 0, 1_000_000_000, DEFAULT_SLOTS_PER_YEAR, true, true, false)
+    assert (try parse_manifest_header(good_gen.view_of(), .Some(0))).is_ok()
+    let bad_gen = build_synthetic_header(0, 1, 0, 0, 1_000_000_000, DEFAULT_SLOTS_PER_YEAR, true, true, false)
+    assert (try parse_manifest_header(bad_gen.view_of(), .Some(0))).is_err()
+
+    // 5. Parity between bank.lthash_checksum and real hash.LtHash.checksum / hash.blake3
+    let limbs: [u16; 1024] = [0u16; 1024]
+    for i in 0..1024 {
+        limbs[i] = ((i * 53 + 7) & 0xffff).to_u16()
+    }
+    let lt = hash.LtHash { limbs }
+    let c1 = lthash_checksum(lt.clone())
+    let c2 = lt.checksum()
+    let c3 = hash.blake3(lt.to_bytes().view_of())
+    assert c1.eq(c2) && c1.eq(c3)
+}

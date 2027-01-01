@@ -1,0 +1,953 @@
+// Ported from state/src/effects/judge.rs, state/src/effects/window.rs, state/src/effects/listen.rs, and docs/rpc.md Section 2.
+/// Engine effects verifier implementing all 5 rules of `effects/judge.rs`:
+/// 1. Balance & token conservation through window `[X, S]` (continuous pre/post chain anchored at both exact endpoints).
+/// 2. Exact fee-only failed transaction rule (including 0-fee pre-execution errors: AccountNotFound,
+///    InsufficientFundsForFee, InvalidAccountForFee, AlreadyProcessed, BlockhashNotFound).
+/// 3. Drained / rent-left / single-coin account propagation.
+/// 4. Burned / minted token conservation (fixed-point burn check).
+/// 5. Doubt: a transaction that nobody told, or whose ending nobody has settled, can leave wrong sums in its accounts, too much in one
+///    and as much too little in another. They only stay hidden where one of two accounts in doubt is emptied, so nothing counts
+///    there, nor between there and where the doubt began. A doubt that the next exact slot clears is none.
+/// Also implements `docs/rpc.md` Section 2 `processed` eligibility rules and `BRES` block retraction.
+namespace tap
+
+priv const JUDGE_LAMPORTS: u8 = 1
+priv const JUDGE_TOKENS: u8 = 2
+priv const JUDGE_ALL: u8 = 3
+/// Two mistakes can have made up for each other further on.
+priv const JUDGE_MIXED: u8 = 4
+/// How often the doubts are looked at again. Real windows need two to five rounds.
+priv const JUDGE_MOST_ROUNDS: u64 = 12
+priv const JUDGE_MORE_BYTES: u64 = 128
+priv const JUDGE_OLD_PRICE: u64 = 6_960
+pub const BRES_MAGIC: u32 = 0x5345_5242u32 // "BRES" LE
+pub const ENGINE_TOLD_WITHIN_SLOTS: u64 = 2_000
+
+/// What an account holds at one instant: lamports, plus token account `(purse, amount)`.
+@derive(Copy, Eq)
+pub struct Stand {
+    pub lamports: u64
+    /// Non-zero fingerprint of `(mint, owner, token_program)`; `0` if not a token account.
+    pub purse: u64
+    pub amount: u64
+}
+
+pub fn Stand.empty() -> Stand {
+    Stand { lamports: 0, purse: 0, amount: 0 }
+}
+
+pub fn Stand.sol(lamports: u64) -> Stand {
+    Stand { lamports, purse: 0, amount: 0 }
+}
+
+pub fn Stand.token(lamports: u64, purse: u64, amount: u64) -> Stand {
+    Stand { lamports, purse, amount }
+}
+
+/// What one transaction changed on one account.
+@derive(Copy, Eq)
+pub struct Change {
+    pub key: codec.Key
+    pub before: Stand
+    pub after: Stand
+    /// Whether the transaction had write permission on this account.
+    pub writable: bool
+    /// Account at most paid the transaction fee (never sent or received other lamports).
+    pub only_pays: bool
+    /// Account was drained down to a fixed floor (e.g. Jito tip sweep down to rent).
+    pub is_drained: bool
+    /// Coins of this account's mint were minted or burned in this transaction.
+    pub made: bool
+}
+
+/// One transaction inside an `EngineWindow`.
+@derive(Eq)
+pub enum EngineTx {
+    /// Engine reported pre/post changes.
+    /// - If `expected_fee` is `.Some(fee)`, verifies exact lamport conservation
+    ///   `sum(before) == sum(after) + eff_fee` and `reported_fee == eff_fee`.
+    /// - If `failed_err` is `.Some(err)`, enforces the fee-only failed tx rule (with 0 fee for pre-exec errors).
+    Told {
+        changes: Vec<Change>
+        expected_fee: Option<u64>
+        reported_fee: u64
+        fits: bool
+        failed_err: Option<str>
+    }
+    /// Engine said nothing about this transaction; it may have written `writable_keys`.
+    Missed {
+        writable_keys: Vec<codec.Key>
+    }
+    /// Two peers confirmed this transaction failed (engine was silent or disagreed).
+    /// Pays `0` for pre-execution errors (`AccountNotFound`, etc.), else `fee` from `payer`.
+    PaidFailed {
+        payer: codec.Key
+        fee: u64
+        err_json: str
+    }
+}
+
+/// All inputs required to judge the engine's reported transaction effects over `[start_slot, end_slot]`.
+pub struct EngineWindow {
+    pub start_slot: u64
+    pub end_slot: u64
+    pub rent: codec.Rent
+    pub begin_stands: Vec<(codec.Key, Option<Stand>)>
+    pub end_stands: Vec<(codec.Key, Option<Stand>)>
+    pub txs: Vec<EngineTx>
+}
+
+/// Complete verdict produced by `Judge` / `judge_engine_window`.
+@derive(Eq)
+pub struct Verdict {
+    pub counts: Vec<bool>
+    pub accounts: u64
+    pub torn: u64
+    pub ended_otherwise: u64
+    pub other_sum: u64 = 0
+}
+
+priv struct JudgeAccount {
+    now: Option<Stand>
+    /// Nobody knows what it had at the start.
+    is_new: bool
+    /// Its sums do not follow each other somewhere.
+    is_torn: bool
+    /// It does not end like the chain, or nobody knows how it ends.
+    ends_wrong: bool
+}
+
+/// How much is known of a transaction.
+@derive(Copy, Eq)
+priv enum JudgeKind {
+    /// Told, and it has ended like that on the chain.
+    Fits
+    /// Told, but nobody has settled how it ended.
+    Unsettled
+    /// Nobody told it, or what was told is wrong.
+    Unfit
+}
+
+@derive(Copy, Eq)
+priv struct JudgeStep {
+    account: u64
+    writable: bool
+    only_pays: bool
+    moved: bool
+    made: bool
+    had_none: u8
+    has_none: u8
+    swept: u8
+    /// The account does not go on from what it had.
+    torn: bool
+    /// What was there before does not lead to what is there afterwards.
+    is_cut: bool
+    /// What it has afterwards hangs on how the transaction ended.
+    hangs: bool
+    /// From here on the account can have wrong sums.
+    source: bool
+    in_doubt: bool
+    /// Two mistakes can have made up for each other here.
+    mixed: bool
+    unproven: u8
+}
+
+@derive(Copy, Eq)
+priv struct JudgeTx {
+    end: u64
+    kind: JudgeKind
+    /// The engine says that it went through.
+    says_ok: bool
+    /// Nobody has settled its ending, but it is proven that it went through.
+    is_vouched: bool
+    /// It burns coins of which nobody knows where they came from.
+    is_burned: bool
+}
+
+/// Stateful judge implementing all 5 rules of `state/src/effects/judge.rs`.
+pub struct Judge {
+    priv price: u64
+    priv numbers: Map<codec.Key, u64>
+    priv accounts: Vec<JudgeAccount>
+    priv steps: Vec<JudgeStep>
+    priv txs: Vec<JudgeTx>
+}
+
+priv fn judge_bits(lamports: bool, coins: bool) -> u8 {
+    let l: u8 = if lamports { JUDGE_LAMPORTS } else { 0u8 }
+    let c: u8 = if coins { JUDGE_TOKENS } else { 0u8 }
+    l | c
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let trimmed = s.trim()
+    if trimmed.len() >= 2 && trimmed.byte(0) == '"' && trimmed.byte(trimmed.len() - 1) == '"' {
+        trimmed[1..trimmed.len() - 1].clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+/// Returns true if `err_json` is one of the 5 Solana pre-execution errors where no fee was charged (`fee == 0`):
+/// `AccountNotFound`, `InsufficientFundsForFee`, `InvalidAccountForFee`, `AlreadyProcessed`, `BlockhashNotFound`.
+pub fn is_zero_fee_tx_error(err_json: str) -> bool {
+    let clean = strip_quotes(err_json)
+    clean == "AccountNotFound"
+        || clean == "InsufficientFundsForFee"
+        || clean == "InvalidAccountForFee"
+        || clean == "AlreadyProcessed"
+        || clean == "BlockhashNotFound"
+}
+
+/// Whether a transaction with `err_json` (or without error) has paid its fee.
+pub fn has_paid_tx_fee(err_json: Option<str>) -> bool {
+    match err_json {
+        .Some(s) => !is_zero_fee_tx_error(s),
+        .None => true,
+    }
+}
+
+/// Effective fee paid by a transaction: `0` when Solana rejected the payer pre-execution, else `expected_fee`.
+pub fn paid_tx_fee(expected_fee: u64, err_json: Option<str>) -> u64 {
+    if has_paid_tx_fee(err_json) { expected_fee } else { 0u64 }
+}
+
+/// Exact 128-bit sum of lamports to avoid overflow on large accounts.
+priv fn sum_lamports_wide(changes: [Change], use_after: bool) -> std.u64.Wide {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for c in changes {
+        let v = if use_after { c.after.lamports } else { c.before.lamports }
+        let (next_lo, carry) = std.u64.add_carry(lo, v, 0u64)
+        lo = next_lo
+        hi += carry
+    }
+    std.u64.Wide { hi, lo }
+}
+
+priv fn wide_add_u64(w: std.u64.Wide, v: u64) -> std.u64.Wide {
+    let (lo, carry) = std.u64.add_carry(w.lo, v, 0u64)
+    std.u64.Wide { hi: w.hi + carry, lo }
+}
+
+priv fn wide_eq(a: std.u64.Wide, b: std.u64.Wide) -> bool {
+    a.hi == b.hi && a.lo == b.lo
+}
+
+pub fn Judge.new(rent: codec.Rent) -> Judge {
+    let diff = rent.minimum_balance(1).saturating_sub(rent.minimum_balance(0))
+    let price = if diff > 0 { diff } else { 1u64 }
+    Judge {
+        price,
+        numbers: Map.new(),
+        accounts: [],
+        steps: [],
+        txs: [],
+    }
+}
+
+/// Introduces an account with its exact `Stand` at the start of the window (`.None` if unknown).
+pub fn Judge.meet(mut j: Judge, key: codec.Key, stand: Option<Stand>) {
+    let idx = j.accounts.len()
+    j.numbers.insert(key, idx)
+    let is_new = stand is .None
+    j.accounts.push(JudgeAccount { now: stand, is_new, is_torn: false, ends_wrong: false })
+}
+
+priv fn make_step(j: Judge, account: u64, change: Change) -> JudgeStep {
+    let moved = judge_bits(change.before.lamports != change.after.lamports, change.before.amount != change.after.amount)
+    let lam = change.after.lamports
+    let is_rent_cur = (lam % j.price == 0) && (lam / j.price >= JUDGE_MORE_BYTES)
+    let is_rent_old = (lam % JUDGE_OLD_PRICE == 0) && (lam / JUDGE_OLD_PRICE >= JUDGE_MORE_BYTES)
+    let has_rent = lam == 0 || is_rent_cur || is_rent_old
+    let swept = moved & judge_bits(has_rent, change.after.amount <= 1)
+    let final_swept = if change.is_drained { swept | JUDGE_LAMPORTS } else { swept }
+    let moved_tokens = (moved & JUDGE_TOKENS) != 0
+    JudgeStep {
+        account,
+        writable: change.writable,
+        only_pays: change.only_pays,
+        moved: moved_tokens,
+        made: change.made && moved_tokens,
+        had_none: judge_bits(change.before.lamports == 0, change.before.amount == 0),
+        has_none: judge_bits(change.after.lamports == 0, change.after.amount == 0),
+        swept: final_swept,
+        torn: false,
+        is_cut: false,
+        hangs: false,
+        source: false,
+        in_doubt: false,
+        mixed: false,
+        unproven: 0u8,
+    }
+}
+
+/// Feeds one transaction reported by the engine into the judge.
+pub fn Judge.hear(mut j: Judge, changes: [Change], fits: bool) {
+    judge_tell(mut j, changes, if fits { JudgeKind.Fits } else { JudgeKind.Unfit }, true, 0u64)
+}
+
+/// Feeds a transaction that the engine has told, with the right sums and the right `fee`, and of which nobody has settled how it
+/// ended. It never counts itself. But either everything has happened as it was told, or nothing but the fee, so what
+/// comes before it is still tied to what comes behind it.
+pub fn Judge.hear_unsettled(mut j: Judge, changes: [Change], fee: u64, says_ok: bool) {
+    judge_tell(mut j, changes, JudgeKind.Unsettled, says_ok, fee)
+}
+
+priv fn judge_tell(mut j: Judge, changes: [Change], kind: JudgeKind, says_ok: bool, fee: u64) {
+    for ci in 0..changes.len() {
+        let c = changes[ci]
+        let .Some(number) = j.numbers.get_cloned(c.key) else { continue }
+        c.is_drained = c.is_drained && kind == JudgeKind.Fits
+        let torn = false
+        if j.accounts[number].now is .Some(now) && now != c.before {
+            torn = true
+            j.accounts[number].is_torn = true
+        }
+        j.accounts[number].now = .Some(c.after)
+        let st = make_step(j, number, c)
+        st.torn = torn
+        if c.writable && kind == JudgeKind.Unfit {
+            st.is_cut = true
+            st.source = true
+        }
+        if c.writable && kind == JudgeKind.Unsettled {
+            // Whoever pays has paid the fee however it ended.
+            let only_fee = ci == 0
+                && c.before.lamports >= fee
+                && c.before.lamports - fee == c.after.lamports
+                && c.before.purse == c.after.purse
+                && c.before.amount == c.after.amount
+            st.hangs = !says_ok || (c.before != c.after && !only_fee)
+            st.source = st.hangs
+        }
+        j.steps.push(st)
+        if c.is_drained {
+            // Drained account starts a fresh tracked segment; prior balance is proven by sweep recipients.
+            j.meet(c.key, .Some(c.after))
+        }
+    }
+    j.txs.push(JudgeTx { end: j.steps.len(), kind, says_ok, is_vouched: false, is_burned: false })
+}
+
+/// Feeds a transaction that the engine omitted, marking all `keys` as unknown / writable.
+pub fn Judge.miss(mut j: Judge, keys: [codec.Key]) {
+    for key in keys {
+        let .Some(account) = j.numbers.get_cloned(key) else { continue }
+        j.accounts[account].now = .None
+        j.steps.push(JudgeStep {
+            account,
+            writable: true,
+            only_pays: false,
+            moved: false,
+            made: false,
+            had_none: 0u8,
+            has_none: 0u8,
+            swept: 0u8,
+            torn: false,
+            is_cut: true,
+            hangs: false,
+            source: true,
+            in_doubt: false,
+            mixed: false,
+            unproven: 0u8,
+        })
+    }
+    j.txs.push(JudgeTx { end: j.steps.len(), kind: JudgeKind.Unfit, says_ok: false, is_vouched: false, is_burned: false })
+}
+
+/// Feeds a confirmed failed transaction where only `payer` paid `fee` (or `0` for pre-exec errors).
+pub fn Judge.pay(mut j: Judge, payer: codec.Key, fee: u64) {
+    let .Some(number) = j.numbers.get_cloned(payer) else {
+        j.miss([payer])
+        return
+    }
+    let .Some(before) = j.accounts[number].now else {
+        j.miss([payer])
+        return
+    }
+    if before.lamports < fee {
+        j.miss([payer])
+        return
+    }
+    let after = Stand { lamports: before.lamports - fee, purse: before.purse, amount: before.amount }
+    let change = Change {
+        key: payer,
+        before,
+        after,
+        writable: true,
+        only_pays: true,
+        is_drained: false,
+        made: false,
+    }
+    j.hear([change], true)
+}
+
+/// Rule 5, forwards: who can have wrong sums, and where two mistakes can have made up for each other. A mistake stays with its
+/// account until that is emptied, and then it goes to the others of that transaction. A single account in doubt that is
+/// emptied is proven by them. Two can cancel each other, unless all of them are said to have had nothing: then none of them
+/// can have had less than was said.
+priv fn judge_look_ahead(mut j: Judge) {
+    let in_doubt: Vec<bool> = Vec.with_capacity(j.accounts.len())
+    for a in j.accounts {
+        in_doubt.push(a.is_new)
+    }
+    let begin: u64 = 0
+    for ti in 0..j.txs.len() {
+        let tx = j.txs[ti]
+        let doubtful: u64 = 0
+        let empties = false
+        let had_some = false
+        for si in begin..tx.end {
+            let st = j.steps[si]
+            if st.torn { in_doubt[st.account] = true }
+            let d = in_doubt[st.account]
+            j.steps[si].in_doubt = d
+            j.steps[si].mixed = false
+            if d && st.writable {
+                doubtful += 1
+                if (st.swept | (st.has_none & JUDGE_LAMPORTS)) != 0 { empties = true }
+                if (st.had_none & JUDGE_LAMPORTS) == 0 { had_some = true }
+            }
+        }
+        let mixes = empties && doubtful > 1 && had_some
+        for si in begin..tx.end {
+            let st = j.steps[si]
+            if !st.writable { continue }
+            if st.in_doubt && (mixes || (st.hangs && !tx.is_vouched)) { j.steps[si].mixed = true }
+            if empties || st.source { in_doubt[st.account] = true }
+        }
+        begin = tx.end
+    }
+}
+
+/// Rules 1, 2, 3, backwards: what the next exact slot proves. `unproven` of each step is what it does not prove behind it.
+priv fn judge_look_back(mut j: Judge) -> Vec<bool> {
+    let open: Vec<u8> = Vec.with_capacity(j.accounts.len())
+    for a in j.accounts {
+        open.push(if a.ends_wrong { JUDGE_ALL } else { 0u8 })
+    }
+    let counts: Vec<bool> = Vec.filled(j.txs.len(), false)
+    let num = j.txs.len()
+    while num > 0 {
+        num -= 1
+        let begin: u64 = if num == 0 { 0u64 } else { j.txs[num - 1].end }
+        let tx = j.txs[num]
+        let fits = tx.kind == JudgeKind.Fits && !tx.is_burned
+        let lost: u8 = if tx.kind == JudgeKind.Unfit || tx.is_burned { JUDGE_ALL } else { 0u8 }
+        for si in begin..tx.end {
+            let st = j.steps[si]
+            let acc = st.account
+            if !st.in_doubt && !st.source {
+                open[acc] = open[acc] & (st.has_none ^ 0xffu8)
+            }
+            let unproven = open[acc]
+            j.steps[si].unproven = unproven
+            // Where an account does not go on from what it had, nobody knows what it had in front of that transaction.
+            if unproven != 0 || st.mixed || st.torn {
+                fits = false
+            }
+            if st.writable && !st.only_pays {
+                lost = lost | unproven
+            }
+            if st.made {
+                lost = lost | JUDGE_TOKENS
+            }
+        }
+        counts[num] = fits
+        for si in begin..tx.end {
+            let st = j.steps[si]
+            let acc = st.account
+            if st.is_cut {
+                open[acc] = JUDGE_ALL
+            } else {
+                if st.mixed {
+                    open[acc] = open[acc] | JUDGE_MIXED
+                }
+                if !fits {
+                    let emptied = if st.in_doubt { st.swept | (st.has_none & JUDGE_LAMPORTS) } else { st.swept }
+                    open[acc] = open[acc] | (emptied & lost)
+                    if emptied != 0 && (lost & JUDGE_MIXED) != 0 {
+                        open[acc] = open[acc] | JUDGE_MIXED
+                    }
+                }
+            }
+            if !st.in_doubt {
+                // In front of the first doubt there was no mistake that another one could have made up for.
+                open[acc] = open[acc] & ((st.had_none | JUDGE_MIXED) ^ 0xffu8)
+            }
+            if st.torn {
+                open[acc] = JUDGE_ALL
+            }
+        }
+    }
+    counts
+}
+
+/// Rule 4: forward fixed-point pass disqualifying token burns whose coin provenance is unproven.
+priv fn judge_put_out_burns(mut j: Judge, counts: [bool]) -> bool {
+    let open: Vec<bool> = Vec.filled(j.accounts.len(), false)
+    let begin: u64 = 0
+    let found = false
+    for ti in 0..j.txs.len() {
+        let end = j.txs[ti].end
+        let c = counts[ti]
+        for si in begin..end {
+            let st = j.steps[si]
+            let acc = st.account
+            if (st.had_none & JUDGE_TOKENS) != 0 {
+                open[acc] = false
+            }
+            if st.made && ((st.swept & JUDGE_TOKENS) != 0) && (open[acc] || st.in_doubt) && c {
+                j.txs[ti].is_burned = true
+                found = true
+            }
+            if st.made || (st.moved && !c) {
+                open[acc] = true
+            }
+        }
+        begin = end
+    }
+    found
+}
+
+/// Takes back every doubt that the next exact slot has cleared, and says whether there was one. An account that is proven right behind
+/// a transaction has no mistake from it. And a transaction of which nobody has settled the ending has gone through as it was
+/// told if one account that it has changed, and that was in no doubt before, is proven right behind it.
+priv fn judge_clear_doubts(mut j: Judge) -> bool {
+    let cleared = false
+    let begin: u64 = 0
+    for ti in 0..j.txs.len() {
+        let tx = j.txs[ti]
+        if tx.kind != JudgeKind.Fits {
+            let vouched = false
+            if tx.kind == JudgeKind.Unsettled && tx.says_ok && !tx.is_vouched {
+                for si in begin..tx.end {
+                    let st = j.steps[si]
+                    if st.hangs && !st.in_doubt && !st.torn && st.unproven == 0 {
+                        vouched = true
+                        break
+                    }
+                }
+            }
+            if vouched {
+                j.txs[ti].is_vouched = true
+                cleared = true
+            }
+            for si in begin..tx.end {
+                if j.steps[si].source && (vouched || j.steps[si].unproven == 0) {
+                    j.steps[si].source = false
+                    cleared = true
+                }
+            }
+        }
+        begin = tx.end
+    }
+    cleared
+}
+
+/// Finalizes the window against `end_stands` (what the chain actually holds at `end_slot`)
+/// and returns the complete `Verdict`.
+pub fn Judge.verdict(mut j: Judge, end_stands: Map<codec.Key, Stand>) -> Verdict {
+    let torn: u64 = 0
+    for a in j.accounts {
+        if a.is_torn { torn += 1 }
+    }
+    let ended_otherwise: u64 = 0
+    let tracked_keys = j.numbers.len()
+    for k in j.numbers.keys_view() {
+        if j.numbers.get_cloned(k) is .Some(number) {
+            let end_opt = end_stands.get_cloned(k)
+            let is_right = match (j.accounts[number].now, end_opt) {
+                (.Some(now), .Some(end_s)) => now == end_s,
+                _ => false,
+            }
+            if !j.accounts[number].is_torn && !is_right {
+                ended_otherwise += 1
+            }
+            if !is_right {
+                j.accounts[number].ends_wrong = true
+            }
+        }
+    }
+    let counts: Vec<bool> = []
+    for _ in 0..JUDGE_MOST_ROUNDS {
+        for ti in 0..j.txs.len() {
+            j.txs[ti].is_burned = false
+        }
+        judge_look_ahead(mut j)
+        counts = judge_look_back(mut j)
+        while judge_put_out_burns(mut j, counts.view_of()) {
+            counts = judge_look_back(mut j)
+        }
+        if !judge_clear_doubts(mut j) { break }
+    }
+    Verdict { counts: move counts, accounts: tracked_keys, torn, ended_otherwise }
+}
+
+/// Evaluates an `EngineWindow` under all 5 rules of `effects/judge.rs`, returning the full `Verdict`.
+pub fn judge_engine_window(window: EngineWindow) -> Verdict {
+    let judge = Judge.new(window.rent)
+    for pair in window.begin_stands {
+        judge.meet(pair.0, pair.1)
+    }
+    // Any key named in `end_stands` or in a tx that was not in `begin_stands` is introduced as `.None` (unknown).
+    for pair in window.end_stands {
+        if !judge.numbers.contains(pair.0) {
+            judge.meet(pair.0, .None)
+        }
+    }
+    for tx in window.txs {
+        match tx {
+            .Told { changes, .. } => {
+                for c in changes {
+                    if !judge.numbers.contains(c.key) {
+                        judge.meet(c.key, .None)
+                    }
+                }
+            }
+            .Missed { writable_keys } => {
+                for k in writable_keys {
+                    if !judge.numbers.contains(k) {
+                        judge.meet(k, .None)
+                    }
+                }
+            }
+            .PaidFailed { payer, .. } => {
+                if !judge.numbers.contains(payer) {
+                    judge.meet(payer, .None)
+                }
+            }
+        }
+    }
+
+    let masked_false: Vec<bool> = Vec.with_capacity(window.txs.len())
+    let other_sum: u64 = 0
+    for tx in window.txs {
+        match tx {
+            .Told { changes, expected_fee, reported_fee, fits, failed_err } => {
+                let effective_fits = fits
+                let is_failed = failed_err is .Some(_)
+                let eff_fee_opt: Option<u64> = match failed_err {
+                    .Some(err_s) => if is_zero_fee_tx_error(err_s) {
+                        .Some(0u64)
+                    } else {
+                        expected_fee
+                    },
+                    .None => expected_fee,
+                }
+                if eff_fee_opt is .Some(req_fee) {
+                    let sum_before = sum_lamports_wide(changes.view_of(), false)
+                    let sum_after_plus_fee = wide_add_u64(sum_lamports_wide(changes.view_of(), true), req_fee)
+                    if reported_fee != req_fee || !wide_eq(sum_before, sum_after_plus_fee) {
+                        effective_fits = false
+                        other_sum += 1
+                    }
+                }
+                if is_failed {
+                    let fee_to_pay = eff_fee_opt ?? reported_fee
+                    let valid_failed = effective_fits && !changes.is_empty()
+                    if valid_failed {
+                        let p = changes[0]
+                        if p.before.lamports < fee_to_pay
+                            || p.before.lamports - fee_to_pay != p.after.lamports
+                            || p.before.purse != p.after.purse
+                            || p.before.amount != p.after.amount
+                        {
+                            valid_failed = false
+                        }
+                        for i in 1..changes.len() {
+                            if changes[i].before != changes[i].after {
+                                valid_failed = false
+                                break
+                            }
+                        }
+                    }
+                    if !valid_failed {
+                        // Engine lied about a failed tx: advance payer by exact fee so nothing is left in doubt,
+                        // but mask this tx's own engine output as `false`.
+                        if !changes.is_empty() {
+                            judge.pay(changes[0].key, fee_to_pay)
+                        } else {
+                            judge.miss([])
+                        }
+                        masked_false.push(true)
+                    } else {
+                        let norm: Vec<Change> = Vec.with_capacity(changes.len())
+                        for i in 0..changes.len() {
+                            let c = changes[i]
+                            if i == 0 {
+                                c.only_pays = true
+                            } else {
+                                c.writable = false
+                            }
+                            norm.push(c)
+                        }
+                        judge.hear(norm.view_of(), true)
+                        masked_false.push(false)
+                    }
+                } else {
+                    judge.hear(changes.view_of(), effective_fits)
+                    masked_false.push(false)
+                }
+            }
+            .Missed { writable_keys } => {
+                judge.miss(writable_keys.view_of())
+                masked_false.push(false)
+            }
+            .PaidFailed { payer, fee, err_json } => {
+                let eff_fee = if is_zero_fee_tx_error(err_json) { 0u64 } else { fee }
+                judge.pay(payer, eff_fee)
+                masked_false.push(false)
+            }
+        }
+    }
+
+    let end_map: Map<codec.Key, Stand> = Map.with_capacity(window.end_stands.len())
+    for pair in window.end_stands {
+        if pair.1 is .Some(s) {
+            end_map.insert(pair.0, s)
+        }
+    }
+
+    let v = judge.verdict(end_map)
+    v.other_sum = other_sum
+    for i in 0..v.counts.len() {
+        if i < masked_false.len() && masked_false[i] {
+            v.counts[i] = false
+        }
+    }
+    v
+}
+
+/// Evaluates an `EngineWindow` under all 5 rules of `effects/judge.rs`, returning per-transaction validity flags.
+pub fn judge_engine_effects(window: EngineWindow) -> Vec<bool> {
+    judge_engine_window(window).counts
+}
+
+// ============================================================================
+// `docs/rpc.md` Section 2: `processed` Eligibility & Engine Block Retraction
+// ============================================================================
+
+/// Candidate transaction evaluated for immediate `processed` status from our own engine.
+pub struct ProcessedTxCandidate {
+    pub slot: u64
+    pub engine_blockhash: codec.Key
+    pub recorded_blockhash: codec.Key
+    pub engine_reported: bool
+    pub all_alts_known: bool
+    pub expected_fee: u64
+    pub reported_fee: u64
+    pub failed_err: Option<str>
+    pub changes: Vec<Change>
+    /// True if the engine later retracted this block (`wrong_from > 0 && wrong_from <= slot`).
+    pub retracted: bool
+}
+
+/// Eligibility verdict for reporting an engine transaction immediately as `processed`.
+@derive(Copy, Eq)
+pub enum ProcessedVerdict {
+    Eligible
+    EngineSilent
+    BlockhashMismatch
+    UnknownAlt
+    FeeMismatch
+    UnbalancedLamports
+    FailedTxChangedAccount
+    ReadOnlyAccountMutated
+    NamesValidatorAccount { key: codec.Key }
+    BlockRetracted
+}
+
+/// Checks ALL `docs/rpc.md` Section 2 eligibility rules before trusting the engine's word as `processed`:
+/// 1. Block was not retracted afterwards by the engine.
+/// 2. Engine reported the transaction at all.
+/// 3. Engine's blockhash matches the recorded block of that slot.
+/// 4. All Address Lookup Tables of the transaction are known.
+/// 5. Transaction names no validator account (vote account, node identity, fee/reward collector);
+///    every-slot sysvars are explicitly NOT a reason to disqualify.
+/// 6. Fee matches expected fee (`0` for pre-execution zero-fee errors) and `sum(before) == sum(after) + fee`.
+/// 7. Read-only accounts never change; if failed, changes nothing except the payer's lamports by exactly the fee.
+pub fn check_processed_eligibility(cand: ProcessedTxCandidate, exact: ExactState) -> ProcessedVerdict {
+    if cand.retracted {
+        return ProcessedVerdict.BlockRetracted
+    }
+    if !cand.engine_reported {
+        return ProcessedVerdict.EngineSilent
+    }
+    if cand.engine_blockhash != cand.recorded_blockhash {
+        return ProcessedVerdict.BlockhashMismatch
+    }
+    if !cand.all_alts_known {
+        return ProcessedVerdict.UnknownAlt
+    }
+    for c in cand.changes {
+        // Non-mutable reserved keys (such as System Program, named by uninitialized vote accounts)
+        // Are never paid by the runtime without a transaction.
+        if !codec.is_reserved_key(c.key) && exact.is_runtime_validator_account(c.key) {
+            return ProcessedVerdict.NamesValidatorAccount { key: c.key }
+        }
+    }
+    let eff_fee = match cand.failed_err {
+        .Some(err_s) => if is_zero_fee_tx_error(err_s) { 0u64 } else { cand.expected_fee },
+        .None => cand.expected_fee,
+    }
+    if cand.reported_fee != eff_fee {
+        return ProcessedVerdict.FeeMismatch
+    }
+    let sum_before = sum_lamports_wide(cand.changes.view_of(), false)
+    let sum_after_plus_fee = wide_add_u64(sum_lamports_wide(cand.changes.view_of(), true), eff_fee)
+    if !wide_eq(sum_before, sum_after_plus_fee) {
+        return ProcessedVerdict.UnbalancedLamports
+    }
+    if cand.failed_err is .Some(_) {
+        if cand.changes.is_empty() {
+            return ProcessedVerdict.FailedTxChangedAccount
+        }
+        let payer = cand.changes[0]
+        if payer.before.lamports < eff_fee
+            || payer.before.lamports - eff_fee != payer.after.lamports
+            || payer.before.purse != payer.after.purse
+            || payer.before.amount != payer.after.amount
+        {
+            return ProcessedVerdict.FailedTxChangedAccount
+        }
+        for i in 1..cand.changes.len() {
+            if cand.changes[i].before != cand.changes[i].after {
+                return ProcessedVerdict.FailedTxChangedAccount
+            }
+        }
+    } else {
+        for c in cand.changes {
+            if !c.writable && c.before != c.after {
+                return ProcessedVerdict.ReadOnlyAccountMutated
+            }
+        }
+    }
+    ProcessedVerdict.Eligible
+}
+
+/// Decoded header of an engine `BRES` block frame (`state/src/effects/frame.rs::Head`).
+@derive(Copy, Eq)
+pub struct EngineFrameHead {
+    pub checked_up_to: u64
+    pub wrong_from: u64
+    pub version: u8
+    pub slot: u64
+}
+
+/// Parses the 29-byte header of an engine `BRES` block frame (`checked_up_to[8] | wrong_from[8] | "BRES" | ver[1] | slot[8]`).
+pub fn parse_engine_frame_head(raw: [u8]) -> EngineFrameHead fails { TapError } {
+    if raw.len() < 29 {
+        fail TapError.Truncated
+    }
+    let checked_up_to = std.bytes.load_u64_le(raw, 0)
+    let wrong_from = std.bytes.load_u64_le(raw, 8)
+    if std.bytes.load_u32_le(raw, 16) != BRES_MAGIC {
+        fail TapError.BadMagic
+    }
+    let version = raw[20]
+    if version != 1u8 && version != 2u8 {
+        fail TapError.UnknownFrameType { kind: version }
+    }
+    let slot = std.bytes.load_u64_le(raw, 21)
+    EngineFrameHead { checked_up_to, wrong_from, version, slot }
+}
+
+/// Bounded waiting buffer for engine blocks that honors `wrong_from` retractions and byte/slot caps
+/// (matching `state/src/effects/listen.rs::put`).
+pub struct EngineWaitingQueue {
+    pub max_bytes: u64
+    priv total_bytes: u64
+    priv frames: Map<u64, Vec<u8>>
+    priv retracted_slots: Map<u64, bool>
+}
+
+pub fn EngineWaitingQueue.new(max_bytes: u64) -> EngineWaitingQueue {
+    EngineWaitingQueue {
+        max_bytes,
+        total_bytes: 0,
+        frames: Map.new(),
+        retracted_slots: Map.new(),
+    }
+}
+
+/// Inserts a packed engine block, dropping any blocks at `>= head.wrong_from` (if non-zero),
+/// pruning blocks older than `head.slot - ENGINE_TOLD_WITHIN_SLOTS`, and evicting oldest blocks above `max_bytes`.
+pub fn EngineWaitingQueue.put(mut q: EngineWaitingQueue, head: EngineFrameHead, move packed: Vec<u8>) {
+    let slot = head.slot
+    if q.frames.remove(slot) is .Some(old) {
+        q.total_bytes = q.total_bytes.saturating_sub(old.len())
+    }
+    let _ = q.retracted_slots.remove(slot)
+    q.total_bytes = q.total_bytes.saturating_add(packed.len())
+    q.frames.insert(slot, move packed)
+
+    if head.wrong_from > 0 {
+        let drop_slots: Vec<u64> = []
+        for s in q.frames.keys_view() {
+            if s >= head.wrong_from {
+                drop_slots.push(s)
+            }
+        }
+        for s in drop_slots {
+            if q.frames.remove(s) is .Some(old) {
+                q.total_bytes = q.total_bytes.saturating_sub(old.len())
+            }
+            q.retracted_slots.insert(s, true)
+        }
+    }
+
+    let cutoff = slot.saturating_sub(ENGINE_TOLD_WITHIN_SLOTS)
+    let old_slots: Vec<u64> = []
+    for s in q.frames.keys_view() {
+        if s < cutoff {
+            old_slots.push(s)
+        }
+    }
+    for s in old_slots {
+        if q.frames.remove(s) is .Some(old) {
+            q.total_bytes = q.total_bytes.saturating_sub(old.len())
+        }
+    }
+    let old_retracted: Vec<u64> = []
+    for s in q.retracted_slots.keys_view() {
+        if s < cutoff {
+            old_retracted.push(s)
+        }
+    }
+    for s in old_retracted {
+        let _ = q.retracted_slots.remove(s)
+    }
+
+    while q.total_bytes > q.max_bytes && !q.frames.is_empty() {
+        let min_s: u64 = std.u64.MAX
+        for s in q.frames.keys_view() {
+            if s < min_s { min_s = s }
+        }
+        if q.frames.remove(min_s) is .Some(old) {
+            q.total_bytes = q.total_bytes.saturating_sub(old.len())
+        } else {
+            break
+        }
+    }
+}
+
+pub fn EngineWaitingQueue.contains(q: EngineWaitingQueue, slot: u64) -> bool {
+    q.frames.contains(slot)
+}
+
+pub fn EngineWaitingQueue.is_retracted(q: EngineWaitingQueue, slot: u64) -> bool {
+    q.retracted_slots.contains(slot)
+}
+
+pub fn EngineWaitingQueue.slots(q: EngineWaitingQueue) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(q.frames.len())
+    for s in q.frames.keys_view() {
+        out.push(s)
+    }
+    out.sort_unstable_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    out
+}

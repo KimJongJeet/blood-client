@@ -9,7 +9,8 @@ const read = (folder, before = "") =>
   Object.fromEntries(readdirSync(join(ROOT, folder)).filter((name) => /\.(blood|rs|ts)$/.test(name)).map((name) => [before + name, readFileSync(join(ROOT, folder, name), "utf8").replaceAll("\r\n", "\n")]));
 const node = read("node");
 const files = { ...node };
-for (const folder of ["amm/", "svm/", "state/src/", "web/src/lib/"]) Object.assign(files, read(folder, folder));
+const packages = readdirSync(join(ROOT, "state/pkg")).map((name) => `state/pkg/${name}/`);
+for (const folder of ["amm/", "svm/", "state/app/", ...packages, "web/src/lib/"]) Object.assign(files, read(folder, folder));
 // These are programs of their own, with constants of the same names as the node's.
 const ALONE = ["dig_main.blood", "shelf_main.blood", "shelf_keeper.blood"];
 const source = Object.entries(node).filter(([name]) => !ALONE.includes(name)).map(([, text]) => text).join("\n");

@@ -1,0 +1,485 @@
+namespace codec
+
+priv fn test_build_legacy_tx(
+    sigs: [Signature],
+    num_ro_signed: u8,
+    num_ro_unsigned: u8,
+    keys: [Key],
+    blockhash: Key,
+    ixs: [(u8, Vec<u8>, Vec<u8>)],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_short_vec_len(mut out, sigs.len())
+    for s in sigs { out.push_bytes(s.bytes[0..64]) }
+    out.push_byte(sigs.len().to_u8())
+    out.push_byte(num_ro_signed)
+    out.push_byte(num_ro_unsigned)
+    write_short_vec_len(mut out, keys.len())
+    for k in keys { out.push_bytes(k.bytes[0..32]) }
+    out.push_bytes(blockhash.bytes[0..32])
+    write_short_vec_len(mut out, ixs.len())
+    for ix in ixs {
+        out.push_byte(ix.0)
+        write_short_vec_len(mut out, ix.1.len())
+        out.push_bytes(ix.1.view_of())
+        write_short_vec_len(mut out, ix.2.len())
+        out.push_bytes(ix.2.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn test_build_v0_tx(
+    sigs: [Signature],
+    num_ro_signed: u8,
+    num_ro_unsigned: u8,
+    keys: [Key],
+    blockhash: Key,
+    ixs: [(u8, Vec<u8>, Vec<u8>)],
+    lookups: [(Key, Vec<u8>, Vec<u8>)],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_short_vec_len(mut out, sigs.len())
+    for s in sigs { out.push_bytes(s.bytes[0..64]) }
+    out.push_byte(0x80u8)
+    out.push_byte(sigs.len().to_u8())
+    out.push_byte(num_ro_signed)
+    out.push_byte(num_ro_unsigned)
+    write_short_vec_len(mut out, keys.len())
+    for k in keys { out.push_bytes(k.bytes[0..32]) }
+    out.push_bytes(blockhash.bytes[0..32])
+    write_short_vec_len(mut out, ixs.len())
+    for ix in ixs {
+        out.push_byte(ix.0)
+        write_short_vec_len(mut out, ix.1.len())
+        out.push_bytes(ix.1.view_of())
+        write_short_vec_len(mut out, ix.2.len())
+        out.push_bytes(ix.2.view_of())
+    }
+    write_short_vec_len(mut out, lookups.len())
+    for lk in lookups {
+        out.push_bytes(lk.0.bytes[0..32])
+        write_short_vec_len(mut out, lk.1.len())
+        out.push_bytes(lk.1.view_of())
+        write_short_vec_len(mut out, lk.2.len())
+        out.push_bytes(lk.2.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn test_build_v1_tx(
+    sigs: [Signature],
+    num_ro_signed: u8,
+    num_ro_unsigned: u8,
+    config_mask: u32,
+    keys: [Key],
+    blockhash: Key,
+    priority_fee: Option<u64>,
+    cu_limit: Option<u32>,
+    loaded_limit: Option<u32>,
+    heap_size: Option<u32>,
+    ixs: [(u8, Vec<u8>, Vec<u8>)],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(TX_V1_PREFIX)
+    out.push_byte(sigs.len().to_u8())
+    out.push_byte(num_ro_signed)
+    out.push_byte(num_ro_unsigned)
+    out.push_u32_le(config_mask)
+    out.push_bytes(blockhash.bytes[0..32])
+    out.push_byte(ixs.len().to_u8())
+    out.push_byte(keys.len().to_u8())
+    for k in keys { out.push_bytes(k.bytes[0..32]) }
+    if priority_fee is .Some(v) { out.push_u64_le(v) }
+    if cu_limit is .Some(v) { out.push_u32_le(v) }
+    if loaded_limit is .Some(v) { out.push_u32_le(v) }
+    if heap_size is .Some(v) { out.push_u32_le(v) }
+    for ix in ixs {
+        out.push_byte(ix.0)
+        out.push_byte(ix.1.len().to_u8())
+        out.push_u16_le(ix.2.len().to_u16())
+    }
+    for ix in ixs {
+        out.push_bytes(ix.1.view_of())
+        out.push_bytes(ix.2.view_of())
+    }
+    for s in sigs { out.push_bytes(s.bytes[0..64]) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "parse_transaction decodes legacy and v0 transactions with address table lookups" {
+    let payer = Key { bytes: [0x11u8; 32] }
+    let dest = Key { bytes: [0x22u8; 32] }
+    let bh = Key { bytes: [0xaau8; 32] }
+    let sig = Signature { bytes: [0x77u8; 64] }
+
+    // Legacy transfer
+    let raw_legacy = test_build_legacy_tx(
+        [sig],
+        0u8,
+        1u8,
+        [payer, dest, SYSTEM_PROGRAM_ID],
+        bh,
+        [(2u8, [0u8, 1u8], [2u8, 0u8, 0u8, 0u8, 100u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])],
+    )
+    let .Ok(tx) = try parse_transaction(raw_legacy.view_of()) else { assert false; return }
+    assert tx.version == TX_VERSION_LEGACY
+    assert !tx_is_versioned(tx)
+    assert tx_version_opt(tx) is .None
+    assert tx.signatures.len() == 1
+    assert tx.signatures[0] == sig
+    assert tx.num_required_signatures == 1u8
+    assert tx.account_keys.len() == 3
+    assert tx.recent_blockhash == bh
+    assert tx.instructions.len() == 1
+    assert tx.instructions[0].program_id_index == 2u8
+    assert tx.address_table_lookups.is_empty()
+    assert tx.raw_len == raw_legacy.len()
+    assert tx_signers(tx) == [payer]
+    assert tx_invoked_programs(tx) == [SYSTEM_PROGRAM_ID]
+    assert tx_writable_static_keys(tx) == [payer, dest]
+    assert tx_compute_budget_fee(tx) == (5_000u64, 0u64)
+    assert !tx_is_vote(tx)
+
+    // v0 with ALT lookup
+    let alt = Key { bytes: [0x99u8; 32] }
+    let raw_v0 = test_build_v0_tx(
+        [sig],
+        0u8,
+        1u8,
+        [payer, MEMO_V2_PROGRAM_ID],
+        bh,
+        [(1u8, [0u8, 2u8], [0x68u8, 0x69u8])],
+        [(alt, [0u8, 3u8], [1u8, 2u8, 5u8])],
+    )
+    let .Ok(tx0) = try parse_transaction(raw_v0.view_of()) else { assert false; return }
+    assert tx0.version == TX_VERSION_V0
+    assert tx_is_versioned(tx0)
+    assert tx_version_opt(tx0) == .Some(0u8)
+    assert tx0.address_table_lookups.len() == 1
+    assert tx0.address_table_lookups[0].account_key == alt
+    assert tx0.address_table_lookups[0].writable_indexes == [0u8, 3u8]
+    assert tx0.address_table_lookups[0].readonly_indexes == [1u8, 2u8, 5u8]
+    assert tx0.raw_len == raw_v0.len()
+}
+
+test "parse_transaction decodes SIMD-0385 v1 transactions, trailing signatures, 4096B max, and config_mask" {
+    let payer = Key { bytes: [0x51u8; 32] }
+    let ro_signer = Key { bytes: [0x52u8; 32] }
+    let rw_other = Key { bytes: [0x53u8; 32] }
+    let custom_prog = Key { bytes: [0x54u8; 32] }
+    let bh = Key { bytes: [0xbbu8; 32] }
+    let sig1 = Signature { bytes: [0x11u8; 64] }
+    let sig2 = Signature { bytes: [0x22u8; 64] }
+
+    // All 5 config_mask bits (0x1f), 2 trailing sigs, custom_prog demoted, ED25519 adds 2 precompile sigs
+    let raw_v1 = test_build_v1_tx(
+        [sig1, sig2],
+        1u8,
+        1u8,
+        0x1fu32,
+        [payer, ro_signer, rw_other, custom_prog, ED25519_PROGRAM_ID],
+        bh,
+        .Some(7_500u64),
+        .Some(300_000u32),
+        .Some(1_048_576u32),
+        .Some(65_536u32),
+        [
+            (3u8, [0u8, 2u8], [9u8, 8u8, 7u8]),
+            (4u8, [], [2u8, 0u8]),
+        ],
+    )
+    let .Ok(tx1) = try parse_transaction(raw_v1.view_of()) else { assert false; return }
+    assert tx1.version == TX_VERSION_V1
+    assert tx_is_versioned(tx1)
+    assert tx_version_opt(tx1) == .Some(1u8)
+    assert tx1.signatures.len() == 2
+    assert tx1.signatures[0] == sig1
+    assert tx1.signatures[1] == sig2
+    assert tx1.priority_fee_lamports == 7_500u64
+    assert tx1.compute_unit_limit == .Some(300_000u32)
+    assert tx1.loaded_accounts_data_size_limit == .Some(1_048_576u32)
+    assert tx1.heap_size == .Some(65_536u32)
+    assert tx1.raw_len == raw_v1.len()
+
+    // Writability: payer + rw_other only (ro_signer is ro-signed, custom_prog invoked & demoted, ED25519 reserved)
+    assert tx_writable_static_keys(tx1) == [payer, rw_other]
+    // Fee: (2 tx sigs + 2 ed25519 sigs) * 5_000 + 7_500 = 27_500
+    assert tx_compute_budget_fee(tx1) == (27_500u64, 7_500u64)
+
+    // Exact 4,096-byte v1 transaction succeeds; 4,097-byte rejected
+    // Overhead: 42 header + 2*32 keys + 4 ix_header + 1 acct + 64 sig = 175 bytes -> max memo = 4096 - 175 = 3921
+    let max_memo: Vec<u8> = Vec.filled(3_921u64, 'A')
+    let exact_4096 = test_build_v1_tx(
+        [sig1],
+        0u8,
+        1u8,
+        0x00u32,
+        [payer, MEMO_V2_PROGRAM_ID],
+        bh,
+        .None,
+        .None,
+        .None,
+        .None,
+        [(1u8, [0u8], move max_memo)],
+    )
+    assert exact_4096.len() == MAX_V1_TX_BYTES
+    let .Ok(tx_max) = try parse_transaction(exact_4096.view_of()) else { assert false; return }
+    assert tx_max.instructions[0].data.len() == 3_921u64
+    assert tx_compute_budget_fee(tx_max) == (5_000u64, 0u64)
+
+    let over_memo: Vec<u8> = Vec.filled(3_922u64, 'B')
+    let over_4096 = test_build_v1_tx(
+        [sig1],
+        0u8,
+        1u8,
+        0x00u32,
+        [payer, MEMO_V2_PROGRAM_ID],
+        bh,
+        .None,
+        .None,
+        .None,
+        .None,
+        [(1u8, [0u8], move over_memo)],
+    )
+    assert over_4096.len() == MAX_V1_TX_BYTES + 1
+    assert (try parse_transaction(over_4096.view_of())) is .Err
+}
+
+test "parse_transaction_prefix reads consecutive legacy, v0, and v1 transactions from one stream" {
+    let payer = Key { bytes: [0x31u8; 32] }
+    let bh = Key { bytes: [0xccu8; 32] }
+    let sig = Signature { bytes: [0x55u8; 64] }
+
+    let raw_leg = test_build_legacy_tx([sig], 0u8, 1u8, [payer, MEMO_V2_PROGRAM_ID], bh, [(1u8, [0u8], [1u8])])
+    let raw_v0 = test_build_v0_tx([sig], 0u8, 1u8, [payer, MEMO_V2_PROGRAM_ID], bh, [(1u8, [0u8], [2u8])], [])
+    let raw_v1 = test_build_v1_tx([sig], 0u8, 1u8, 0x00u32, [payer, MEMO_V2_PROGRAM_ID], bh, .None, .None, .None, .None, [(1u8, [0u8], [3u8])])
+
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(raw_leg.view_of())
+    stream.push_bytes(raw_v0.view_of())
+    stream.push_bytes(raw_v1.view_of())
+
+    let r = std.bytes.Reader.new(stream.view_of())
+    let .Ok(t1) = try parse_transaction_prefix(mut r) else { assert false; return }
+    let .Ok(t2) = try parse_transaction_prefix(mut r) else { assert false; return }
+    let .Ok(t3) = try parse_transaction_prefix(mut r) else { assert false; return }
+    assert r.remaining() == 0
+    assert t1.version == TX_VERSION_LEGACY
+    assert t2.version == TX_VERSION_V0
+    assert t3.version == TX_VERSION_V1
+}
+
+test "tx_is_vote distinguishes consensus vote instructions from vote withdrawals and mixed txs" {
+    let voter = Key { bytes: [0x41u8; 32] }
+    let bh = Key { bytes: [0xddu8; 32] }
+    let sig = Signature { bytes: [0x66u8; 64] }
+
+    // All 8 vote discriminants: 2, 6, 8, 9, 12, 13, 14, 15
+    let vote_discs: Vec<u32> = [2u32, 6u32, 8u32, 9u32, 12u32, 13u32, 14u32, 15u32]
+    for d in vote_discs {
+        let data = std.bytes.Bytes.new()
+        data.push_u32_le(d)
+        let raw = test_build_legacy_tx(
+            [sig],
+            0u8,
+            2u8,
+            [voter, VOTE_PROGRAM_ID, COMPUTE_BUDGET_PROGRAM_ID],
+            bh,
+            [(2u8, [], [2u8, 0x10u8, 0x27u8, 0u8, 0u8]), (1u8, [0u8], std.bytes.Bytes.into_vec(move data))],
+        )
+        let .Ok(tx) = try parse_transaction(raw.view_of()) else { assert false; return }
+        assert tx_is_vote(tx)
+    }
+
+    // VoteProgram::Withdraw (discriminant 3) is NOT a vote-only tx
+    let withdraw = std.bytes.Bytes.new()
+    withdraw.push_u32_le(3u32)
+    let raw_w = test_build_legacy_tx(
+        [sig],
+        0u8,
+        1u8,
+        [voter, VOTE_PROGRAM_ID],
+        bh,
+        [(1u8, [0u8], std.bytes.Bytes.into_vec(move withdraw))],
+    )
+    let .Ok(tx_w) = try parse_transaction(raw_w.view_of()) else { assert false; return }
+    assert !tx_is_vote(tx_w)
+
+    // Vote + System transfer is NOT vote-only
+    let tower = std.bytes.Bytes.new()
+    tower.push_u32_le(14u32)
+    let raw_mix = test_build_legacy_tx(
+        [sig],
+        0u8,
+        2u8,
+        [voter, VOTE_PROGRAM_ID, SYSTEM_PROGRAM_ID],
+        bh,
+        [(1u8, [0u8], std.bytes.Bytes.into_vec(move tower)), (2u8, [0u8], [2u8, 0u8, 0u8, 0u8])],
+    )
+    let .Ok(tx_mix) = try parse_transaction(raw_mix.view_of()) else { assert false; return }
+    assert !tx_is_vote(tx_mix)
+
+    // Empty instructions -> false
+    let raw_empty = test_build_legacy_tx([sig], 0u8, 0u8, [voter], bh, [])
+    let .Ok(tx_empty) = try parse_transaction(raw_empty.view_of()) else { assert false; return }
+    assert !tx_is_vote(tx_empty)
+}
+
+test "tx_writable_static_keys demotes reserved keys and invoked programs unless BPF_LOADER_UPGRADEABLE present" {
+    let payer = Key { bytes: [0x61u8; 32] }
+    let prog = Key { bytes: [0x62u8; 32] }
+    let bh = Key { bytes: [0xeeu8; 32] }
+    let sig = Signature { bytes: [0x88u8; 64] }
+
+    // Header marks ALL keys writable (num_ro_signed=0, num_ro_unsigned=0):
+    // SYSVAR_CLOCK_ID and SYSTEM_PROGRAM_ID are reserved -> demoted;
+    // prog is invoked without BPF_LOADER_UPGRADEABLE -> demoted.
+    let raw1 = test_build_legacy_tx(
+        [sig],
+        0u8,
+        0u8,
+        [payer, SYSVAR_CLOCK_ID, SYSTEM_PROGRAM_ID, prog],
+        bh,
+        [(3u8, [0u8], [1u8])],
+    )
+    let .Ok(tx1) = try parse_transaction(raw1.view_of()) else { assert false; return }
+    assert tx_writable_static_keys(tx1) == [payer]
+
+    // With BPF_LOADER_UPGRADEABLE present, invoked `prog` stays writable while loader itself is reserved & demoted
+    let raw2 = test_build_legacy_tx(
+        [sig],
+        0u8,
+        0u8,
+        [payer, prog, BPF_LOADER_UPGRADEABLE],
+        bh,
+        [(1u8, [0u8], [1u8])],
+    )
+    let .Ok(tx2) = try parse_transaction(raw2.view_of()) else { assert false; return }
+    assert tx_writable_static_keys(tx2) == [payer, prog]
+}
+
+test "tx_compute_budget_fee computes exact priority fees, ceil division, default CU, and precompile sigs" {
+    let payer = Key { bytes: [0x71u8; 32] }
+    let custom_prog = Key { bytes: [0x72u8; 32] }
+    let bh = Key { bytes: [0xffu8; 32] }
+    let sig = Signature { bytes: [0x99u8; 64] }
+
+    // SetComputeUnitLimit(150_000) + SetComputeUnitPrice(100_001 micro-lamports/CU)
+    // Priority fee = ceil(150_000 * 100_001 / 1_000_000) = ceil(15_000_150_000 / 1_000_000) = 15_001 lamports
+    let set_lim = std.bytes.Bytes.new()
+    set_lim.push_byte(2u8)
+    set_lim.push_u32_le(150_000u32)
+
+    let set_price = std.bytes.Bytes.new()
+    set_price.push_byte(3u8)
+    set_price.push_u64_le(100_001u64)
+
+    let raw = test_build_legacy_tx(
+        [sig],
+        0u8,
+        2u8,
+        [payer, COMPUTE_BUDGET_PROGRAM_ID, custom_prog],
+        bh,
+        [
+            (1u8, [], std.bytes.Bytes.into_vec(move set_lim)),
+            (1u8, [], std.bytes.Bytes.into_vec(move set_price)),
+            (2u8, [0u8], [1u8]),
+        ],
+    )
+    let .Ok(tx) = try parse_transaction(raw.view_of()) else { assert false; return }
+    assert tx_compute_budget_fee(tx) == (20_001u64, 15_001u64)
+
+    // Default CU: 1 native ComputeBudget (3,000) + 1 non-native custom_prog (200,000) = 203,000 CU
+    // Price = 1_000_000 micro-lamports/CU -> priority = 203,000 lamports
+    let set_price2 = std.bytes.Bytes.new()
+    set_price2.push_byte(3u8)
+    set_price2.push_u64_le(1_000_000u64)
+    let raw_def = test_build_legacy_tx(
+        [sig],
+        0u8,
+        3u8,
+        [payer, COMPUTE_BUDGET_PROGRAM_ID, custom_prog, SECP256K1_PROGRAM_ID],
+        bh,
+        [
+            (1u8, [], std.bytes.Bytes.into_vec(move set_price2)),
+            (2u8, [0u8], [1u8]),
+            (3u8, [], [3u8, 0u8]), // 3 secp256k1 precompile sigs (+3_000 native CU => total default CU = 206_000)
+        ],
+    )
+    let .Ok(tx_def) = try parse_transaction(raw_def.view_of()) else { assert false; return }
+    // Base sigs = 1 + 3 = 4 -> 20_000; priority = 206_000; total = 226_000
+    assert tx_compute_budget_fee(tx_def) == (226_000u64, 206_000u64)
+}
+
+test "parse_transaction rejects malformed, truncated, trailing, unsupported, and hostile inputs" {
+    let payer = Key { bytes: [0x81u8; 32] }
+    let bh = Key { bytes: [0x12u8; 32] }
+    let sig = Signature { bytes: [0x34u8; 64] }
+
+    // Basic broken payloads
+    assert (try parse_transaction([])) is .Err
+    assert (try parse_transaction([0u8])) is .Err
+    assert (try parse_transaction([0x80u8, 0x00u8])) is .Err
+    assert (try parse_transaction([1u8, 0u8, 0u8, 0u8])) is .Err
+    assert (try parse_transaction([0x81u8, 1u8, 0u8, 0u8, 0u8])) is .Err
+
+    // Trailing byte on legacy tx rejected
+    let raw_leg = test_build_legacy_tx([sig], 0u8, 0u8, [payer], bh, [])
+    assert (try parse_transaction(raw_leg.view_of())) is .Ok
+    raw_leg.push(0x00u8)
+    assert (try parse_transaction(raw_leg.view_of())) is .Err
+
+    // Unsupported version byte 0x82 in message rejected
+    let bad_ver = std.bytes.Bytes.new()
+    bad_ver.push_byte(1u8)
+    bad_ver.push_bytes(sig.bytes[0..64])
+    bad_ver.push_byte(0x82u8)
+    bad_ver.push_bytes([1u8, 0u8, 0u8, 1u8])
+    bad_ver.push_bytes(payer.bytes[0..32])
+    bad_ver.push_bytes(bh.bytes[0..32])
+    bad_ver.push_byte(0u8)
+    assert (try parse_transaction(bad_ver.view_of())) is .Err
+
+    // Invalid v1 config_mask values (0x01, 0x02, 0x20, 0xffff_ffff) rejected
+    let bad_masks: Vec<u32> = [0x01u32, 0x02u32, 0x20u32, 0xffff_ffffu32]
+    for mask in bad_masks {
+        let bad_v1 = test_build_v1_tx([sig], 0u8, 0u8, 0x00u32, [payer], bh, .None, .None, .None, .None, [])
+        let mb = std.bytes.Bytes.from_vec(move bad_v1)
+        mb.put_u32_le(4, mask)
+        assert (try parse_transaction(mb.view_of())) is .Err
+    }
+
+    // Trailing byte on v1 tx rejected; truncated signature tail rejected
+    let v1_ok = test_build_v1_tx([sig], 0u8, 0u8, 0x00u32, [payer], bh, .None, .None, .None, .None, [])
+    let v1_len = v1_ok.len()
+    assert (try parse_transaction(v1_ok.view_of())) is .Ok
+    assert (try parse_transaction(v1_ok.view_range(0, v1_len - 1))) is .Err
+    v1_ok.push(0x00u8)
+    assert (try parse_transaction(v1_ok.view_of())) is .Err
+
+    // v1 with 0 signers or 65 static keys rejected
+    let v1_zero = test_build_v1_tx([sig], 0u8, 0u8, 0x00u32, [payer], bh, .None, .None, .None, .None, [])
+    v1_zero[1] = 0u8
+    assert (try parse_transaction(v1_zero.view_of())) is .Err
+
+    let too_many_keys: Vec<Key> = []
+    for i in 0..65 {
+        too_many_keys.push(Key { bytes: [i.to_u8(); 32] })
+    }
+    let v1_65 = test_build_v1_tx([sig], 0u8, 0u8, 0x00u32, too_many_keys.view_of(), bh, .None, .None, .None, .None, [])
+    assert (try parse_transaction(v1_65.view_of())) is .Err
+
+    // Hostile legacy tx claiming 65,535 keys on tiny buffer -> Truncated, no OOM!
+    let hostile = std.bytes.Bytes.new()
+    hostile.push_byte(1u8)
+    hostile.push_bytes(sig.bytes[0..64])
+    hostile.push_bytes([1u8, 0u8, 0u8])
+    write_short_vec_len(mut hostile, 65_535u64)
+    assert (try parse_transaction(hostile.view_of())) is .Err
+
+    // Legacy tx > 1,232 bytes rejected
+    let big_data: Vec<u8> = Vec.filled(1_150u64, 'Z')
+    let over_leg = test_build_legacy_tx([sig], 0u8, 1u8, [payer, MEMO_V2_PROGRAM_ID], bh, [(1u8, [0u8], move big_data)])
+    assert over_leg.len() > MAX_LEGACY_TX_BYTES
+    assert (try parse_transaction(over_leg.view_of())) is .Err
+}

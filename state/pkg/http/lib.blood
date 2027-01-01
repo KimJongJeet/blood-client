@@ -1,0 +1,1056 @@
+/// Non-blocking HTTP/1.1 server & client (keep-alive, chunked, zstd, TCP + Unix sockets),
+/// RFC 6455 WebSocket framing, and HTTP/2 (`h2c`) + HPACK + gRPC length-prefixed framing.
+namespace http
+
+pub const MAX_HEADER_BYTES: u64 = 16_384
+pub const MAX_WS_FRAME_BYTES: u64 = 65_536
+pub const MAX_HEADERS_COUNT: u64 = 128
+pub const MAX_CHUNK_LINE_BYTES: u64 = 1_024
+pub const MAX_CHUNKS: u64 = 65_536
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 33_554_432
+
+pub const HEADER_BLOOD_PROOF: str = "x-blood-proof"
+pub const HEADER_BLOOD_PROOF_TIER: str = "x-blood-proof-tier"
+pub const PROOF_TIER_L1: str = "L1_CRYPTOGRAPHIC_PROOF"
+pub const PROOF_TIER_ATTESTATION: str = "FRAUD_PROVABLE_ATTESTATION"
+
+pub enum HttpError {
+    NotYet { what: str }
+    Malformed { msg: str }
+    BodyTooLarge { limit: u64 }
+    FrameTooLarge { limit: u64 }
+    Io { msg: str }
+    Closed
+}
+
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    pub keep_alive: bool
+    pub peer_ip: str
+}
+
+pub struct HttpResponse {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+pub fn HttpResponse.json(status: u16, move body: Vec<u8>) -> HttpResponse {
+    HttpResponse { status, headers: [("content-type", "application/json")], body: move body }
+}
+
+pub struct WsFrame {
+    pub fin: bool
+    pub opcode: u8
+    pub masked: bool
+    pub payload: Vec<u8>
+}
+
+pub struct H2Frame {
+    pub frame_type: u8
+    pub flags: u8
+    pub stream_id: u32
+    pub payload: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// ASCII & Token Validation Helpers
+// ---------------------------------------------------------------------------
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b | 0x20 } else { b }
+}
+
+/// Case-insensitive ASCII byte-slice equality.
+pub fn ascii_eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+    }
+    true
+}
+
+/// RFC 9110 `tchar`: valid HTTP token character for methods and header field names.
+priv fn is_tchar(b: u8) -> bool {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+        return true
+    }
+    b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*'
+        || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+priv fn is_ows(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn trim_ows_range(buf: [u8], from: u64, to: u64) -> (u64, u64) {
+    let a = from
+    let b = to
+    while a < b && is_ows(buf[a]) { a += 1 }
+    while b > a && is_ows(buf[b - 1]) { b -= 1 }
+    (a, b)
+}
+
+priv fn bytes_to_str_checked(slice: [u8], what: str) -> str fails { HttpError } {
+    try {
+        std.bytes.to_str(slice)?
+    } catch {
+        std.Malformed { .. } => fail HttpError.Malformed { msg: what.clone() },
+    }
+}
+
+/// Converts ASCII bytes to a lowercased `str`, rejecting non-ASCII bytes.
+priv fn ascii_to_lower_str(slice: [u8], what: str) -> str fails { HttpError } {
+    let out = std.bytes.Bytes.with_capacity(slice.len())
+    for b in slice {
+        if b >= 0x80 { fail HttpError.Malformed { msg: what.clone() } }
+        out.push_byte(ascii_lower_byte(b))
+    }
+    bytes_to_str_checked(out.view_of(), what)?
+}
+
+/// Strict unsigned decimal parser (digits `'0'..'9'` only, no sign, overflow checked).
+priv fn parse_strict_dec_u64(slice: [u8]) -> Option<u64> {
+    if slice.is_empty() { return .None }
+    let acc: u64 = 0
+    for b in slice {
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        if acc > (std.u64.MAX - digit) / 10 { return .None }
+        acc = acc * 10 + digit
+    }
+    .Some(acc)
+}
+
+/// Strict unsigned hexadecimal parser for HTTP/1.1 chunk sizes (overflow checked).
+priv fn parse_strict_hex_u64(slice: [u8]) -> Option<u64> {
+    if slice.is_empty() { return .None }
+    let acc: u64 = 0
+    for b in slice {
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        if acc > (std.u64.MAX - digit) / 16 { return .None }
+        acc = acc * 16 + digit
+    }
+    .Some(acc)
+}
+
+/// Checks whether a comma-separated header value contains `token` (case-insensitive ASCII).
+priv fn comma_list_has_token(value: [u8], token: [u8]) -> bool {
+    let at: u64 = 0
+    while at < value.len() {
+        let comma = std.bytes.find_byte(value, at, value.len(), ',')
+        let (a, b) = trim_ows_range(value, at, comma)
+        if ascii_eq_ignore_case(value[a..b], token) { return true }
+        at = if comma < value.len() { comma + 1 } else { value.len() }
+    }
+    false
+}
+
+/// Rejects control characters (RFC 9110 §5.5: all CTL bytes except HTAB, plus DEL) in header values.
+priv fn validate_header_value_bytes(val: [u8]) fails { HttpError } {
+    for b in val {
+        if (b < 0x20 && b != '\t') || b == 0x7f {
+            fail HttpError.Malformed { msg: "illegal control byte in header value" }
+        }
+    }
+}
+
+priv fn is_valid_header_name(name: str) -> bool {
+    let bs: [u8] = name
+    if bs.is_empty() { return false }
+    for b in bs {
+        if !is_tchar(b) { return false }
+    }
+    true
+}
+
+priv fn is_valid_header_value(val: str) -> bool {
+    let bs: [u8] = val
+    for b in bs {
+        if (b < 0x20 && b != '\t') || b == 0x7f { return false }
+    }
+    true
+}
+
+priv fn sanitize_request_line_field(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for b in bs {
+        if b > 0x20 && b != 0x7f {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn sanitize_host_header(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for b in bs {
+        if b >= 0x20 && b != 0x7f {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Shared Header Block & Chunked Body Parsers
+// ---------------------------------------------------------------------------
+
+priv struct ParsedHeaders {
+    headers: Vec<(str, str)>
+    content_length: Option<u64>
+    is_chunked: bool
+    has_close: bool
+    has_keep_alive: bool
+}
+
+/// Parses RFC 9112 header lines from `head[start..head.len()]` with strict anti-smuggling checks:
+/// - Rejects obsolete line folding (`obs-fold`), whitespace before `:`, non-token header names,
+///   CR/LF/NUL in values, header count > `MAX_HEADERS_COUNT`.
+/// - Rejects duplicate `Content-Length`, malformed `Content-Length`, conflicting
+///   `Content-Length` + `Transfer-Encoding`, duplicate `Transfer-Encoding`, or unsupported
+///   `Transfer-Encoding` codings.
+priv fn parse_header_lines(head: [u8], start: u64) -> ParsedHeaders fails { HttpError } {
+    let headers: Vec<(str, str)> = []
+    let content_length: Option<u64> = .None
+    let seen_cl = false
+    let seen_te = false
+    let is_chunked = false
+    let has_close = false
+    let has_keep_alive = false
+
+    let pos = start
+    while pos < head.len() {
+        let line_end = std.bytes.find(head, pos, head.len(), b"\r\n")
+        if line_end == pos {
+            fail HttpError.Malformed { msg: "unexpected empty line in header block" }
+        }
+        // Reject obs-fold (header continuation starting with space/tab).
+        if is_ows(head[pos]) {
+            fail HttpError.Malformed { msg: "obsolete header line folding rejected" }
+        }
+        // Reject bare CR or LF inside header line.
+        for i in pos..line_end {
+            if head[i] == '\r' || head[i] == '\n' || head[i] == '\0' {
+                fail HttpError.Malformed { msg: "bare CR/LF/NUL in header line" }
+            }
+        }
+        let colon = std.bytes.find_byte(head, pos, line_end, ':')
+        if colon == line_end || colon == pos {
+            fail HttpError.Malformed { msg: "malformed header line missing colon or name" }
+        }
+        // Validate every byte of header name (strictly rejects whitespace before `:`).
+        for i in pos..colon {
+            if !is_tchar(head[i]) {
+                fail HttpError.Malformed { msg: "invalid character in header name" }
+            }
+        }
+        if headers.len() >= MAX_HEADERS_COUNT {
+            fail HttpError.Malformed { msg: "too many HTTP headers" }
+        }
+        let name_slice = head[pos..colon]
+        let (v_from, v_to) = trim_ows_range(head, colon + 1, line_end)
+        let val_slice = head[v_from..v_to]
+        validate_header_value_bytes(val_slice)?
+
+        let name = ascii_to_lower_str(name_slice, "invalid header name")?
+        let value = bytes_to_str_checked(val_slice, "invalid UTF-8 in header value")?
+
+        if name == "content-length" {
+            if seen_cl {
+                fail HttpError.Malformed { msg: "duplicate Content-Length header" }
+            }
+            if seen_te {
+                fail HttpError.Malformed { msg: "conflicting Content-Length and Transfer-Encoding" }
+            }
+            let .Some(cl) = parse_strict_dec_u64(val_slice) else {
+                fail HttpError.Malformed { msg: "invalid Content-Length value" }
+            }
+            seen_cl = true
+            content_length = .Some(cl)
+        } else if name == "transfer-encoding" {
+            if seen_cl {
+                fail HttpError.Malformed { msg: "conflicting Content-Length and Transfer-Encoding" }
+            }
+            if seen_te {
+                fail HttpError.Malformed { msg: "duplicate Transfer-Encoding header" }
+            }
+            if !ascii_eq_ignore_case(val_slice, b"chunked") {
+                fail HttpError.Malformed { msg: "unsupported or obfuscated Transfer-Encoding" }
+            }
+            seen_te = true
+            is_chunked = true
+        } else if name == "connection" {
+            if comma_list_has_token(val_slice, b"close") { has_close = true }
+            if comma_list_has_token(val_slice, b"keep-alive") { has_keep_alive = true }
+        }
+
+        headers.push((move name, move value))
+        pos = if line_end + 2 <= head.len() { line_end + 2 } else { head.len() }
+    }
+
+    ParsedHeaders {
+        headers: move headers
+        content_length
+        is_chunked
+        has_close
+        has_keep_alive
+    }
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body starting at `buf[body_start..]`.
+/// Returns `.None` if incomplete, `.Some((body, total_consumed))` when complete, or fails
+/// `BodyTooLarge` / `Malformed` immediately upon violation.
+priv fn decode_chunked_body(buf: [u8], body_start: u64, max_body: u64) -> Option<(Vec<u8>, u64)> fails { HttpError } {
+    let out = std.bytes.Bytes.new()
+    let pos = body_start
+    let chunks: u64 = 0
+
+    loop {
+        if chunks >= MAX_CHUNKS {
+            fail HttpError.Malformed { msg: "too many chunks in chunked body" }
+        }
+        let line_limit = std.num.min(buf.len(), pos + MAX_CHUNK_LINE_BYTES + 2)
+        let line_end = std.bytes.find(buf, pos, line_limit, b"\r\n")
+        if line_end == line_limit {
+            if buf.len() - pos > MAX_CHUNK_LINE_BYTES {
+                fail HttpError.Malformed { msg: "chunk size line too long" }
+            }
+            return .None
+        }
+        if line_end - pos > MAX_CHUNK_LINE_BYTES {
+            fail HttpError.Malformed { msg: "chunk size line too long" }
+        }
+        // Reject illegal control bytes inside chunk size line.
+        for i in pos..line_end {
+            let cb = buf[i]
+            if (cb < 0x20 && cb != '\t') || cb == 0x7f {
+                fail HttpError.Malformed { msg: "illegal byte in chunk size line" }
+            }
+        }
+        // Optional chunk extension begins at ';'. Trailing OWS is only permitted before ';' (RFC 9112 §7.1.1).
+        let semi = std.bytes.find_byte(buf, pos, line_end, ';')
+        let size_end = if semi < line_end {
+            let (_, trimmed_end) = trim_ows_range(buf, pos, semi)
+            trimmed_end
+        } else {
+            line_end
+        }
+        // Reject leading whitespace before hex digits (strict RFC 9112 §7.1.1).
+        if size_end == pos || is_ows(buf[pos]) {
+            fail HttpError.Malformed { msg: "invalid chunk size" }
+        }
+        let .Some(chunk_size) = parse_strict_hex_u64(buf[pos..size_end]) else {
+            fail HttpError.Malformed { msg: "invalid hexadecimal chunk size" }
+        }
+        pos = line_end + 2
+
+        if chunk_size == 0 {
+            // Terminal zero-size chunk: followed either directly by `\r\n` or by trailer lines + `\r\n\r\n`.
+            if pos + 2 <= buf.len() && buf[pos] == '\r' && buf[pos + 1] == '\n' {
+                return .Some((out.into_vec(), pos + 2))
+            }
+            if buf.len() - pos < 2 {
+                return .None
+            }
+            let trailer_limit = std.num.min(buf.len(), pos + MAX_HEADER_BYTES)
+            let trailer_end = std.bytes.find(buf, pos, trailer_limit, b"\r\n\r\n")
+            if trailer_end == trailer_limit {
+                if buf.len() - pos >= MAX_HEADER_BYTES {
+                    fail HttpError.Malformed { msg: "chunked trailers exceed MAX_HEADER_BYTES" }
+                }
+                return .None
+            }
+            if trailer_end + 4 - pos > MAX_HEADER_BYTES {
+                fail HttpError.Malformed { msg: "chunked trailers exceed MAX_HEADER_BYTES" }
+            }
+            // Validate trailer headers so they cannot smuggle framing headers.
+            let trailers = parse_header_lines(buf[0..trailer_end], pos)?
+            if trailers.content_length is .Some(_) || trailers.is_chunked {
+                fail HttpError.Malformed { msg: "framing header forbidden in chunked trailer" }
+            }
+            return .Some((out.into_vec(), trailer_end + 4))
+        }
+
+        // Enforce body limit BEFORE checking total availability or allocating.
+        if chunk_size > max_body || out.len() > max_body - chunk_size {
+            fail HttpError.BodyTooLarge { limit: max_body }
+        }
+        if buf.len() - pos < 2 || buf.len() - pos - 2 < chunk_size {
+            return .None
+        }
+        if buf[pos + chunk_size] != '\r' || buf[pos + chunk_size + 1] != '\n' {
+            fail HttpError.Malformed { msg: "missing CRLF after chunk payload" }
+        }
+        out.push_bytes(buf[pos..(pos + chunk_size)])
+        pos += chunk_size + 2
+        chunks += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Request Parser
+// ---------------------------------------------------------------------------
+
+/// Parses one complete HTTP/1.1 (or HTTP/1.0) request from `buf`, enforcing `MAX_HEADER_BYTES`
+/// and `max_body`. Returns `.None` when more bytes are needed, `.Some((req, bytes_consumed))`
+/// when a full request has been parsed (supporting pipelined requests back-to-back in `buf`),
+/// or fails `HttpError` on malformed/smuggled/oversized input.
+pub fn parse_http_request(buf: [u8], max_body: u64) -> Option<(HttpRequest, u64)> fails { HttpError } {
+    if buf.is_empty() { return .None }
+    let scan_end = std.num.min(buf.len(), MAX_HEADER_BYTES)
+    let header_end = std.bytes.find(buf, 0, scan_end, b"\r\n\r\n")
+    if header_end == scan_end {
+        if buf.len() >= MAX_HEADER_BYTES {
+            fail HttpError.FrameTooLarge { limit: MAX_HEADER_BYTES }
+        }
+        return .None
+    }
+    if header_end + 4 > MAX_HEADER_BYTES {
+        fail HttpError.FrameTooLarge { limit: MAX_HEADER_BYTES }
+    }
+
+    let head = buf[0..header_end]
+    let first_crlf = std.bytes.find(head, 0, head.len(), b"\r\n")
+    let req_line = head[0..first_crlf]
+    if req_line.is_empty() {
+        fail HttpError.Malformed { msg: "empty HTTP request line" }
+    }
+    for b in req_line {
+        if b == '\r' || b == '\n' || b == '\0' {
+            fail HttpError.Malformed { msg: "control byte in HTTP request line" }
+        }
+    }
+
+    // Request line: METHOD SP TARGET SP HTTP/1.x
+    let sp1 = std.bytes.find_byte(req_line, 0, req_line.len(), ' ')
+    if sp1 == 0 || sp1 >= req_line.len() {
+        fail HttpError.Malformed { msg: "malformed HTTP request line" }
+    }
+    let sp2 = std.bytes.find_byte(req_line, sp1 + 1, req_line.len(), ' ')
+    if sp2 == sp1 + 1 || sp2 >= req_line.len() {
+        fail HttpError.Malformed { msg: "malformed HTTP request line" }
+    }
+    // Reject extra spaces in request line.
+    if std.bytes.find_byte(req_line, sp2 + 1, req_line.len(), ' ') < req_line.len() {
+        fail HttpError.Malformed { msg: "unexpected extra space in HTTP request line" }
+    }
+
+    let method_bytes = req_line[0..sp1]
+    for b in method_bytes {
+        if !is_tchar(b) {
+            fail HttpError.Malformed { msg: "invalid HTTP method token" }
+        }
+    }
+    let target_bytes = req_line[(sp1 + 1)..sp2]
+    for b in target_bytes {
+        if b <= 0x20 || b == 0x7f {
+            fail HttpError.Malformed { msg: "invalid character in request target" }
+        }
+    }
+    let version_bytes = req_line[(sp2 + 1)..req_line.len()]
+    let is_http11 = if version_bytes.eq(b"HTTP/1.1") {
+        true
+    } else if version_bytes.eq(b"HTTP/1.0") {
+        false
+    } else {
+        fail HttpError.Malformed { msg: "unsupported HTTP version" }
+    }
+
+    // Split request target into path and query on first '?'.
+    let q_idx = std.bytes.find_byte(target_bytes, 0, target_bytes.len(), '?')
+    let path_bytes = target_bytes[0..q_idx]
+    if path_bytes.is_empty() {
+        fail HttpError.Malformed { msg: "empty request path" }
+    }
+    let query_bytes = if q_idx < target_bytes.len() {
+        target_bytes[(q_idx + 1)..target_bytes.len()]
+    } else {
+        target_bytes[0..0]
+    }
+
+    let method = bytes_to_str_checked(method_bytes, "invalid UTF-8 in HTTP method")?
+    let path = bytes_to_str_checked(path_bytes, "invalid UTF-8 in HTTP path")?
+    let query = bytes_to_str_checked(query_bytes, "invalid UTF-8 in HTTP query")?
+
+    let hdr_start = if first_crlf < head.len() { first_crlf + 2 } else { head.len() }
+    let parsed_hdrs = parse_header_lines(head, hdr_start)?
+
+    // RFC 9112 §6.1 anti-smuggling: reject Transfer-Encoding on HTTP/1.0 requests.
+    if !is_http11 && parsed_hdrs.is_chunked {
+        fail HttpError.Malformed { msg: "Transfer-Encoding forbidden in HTTP/1.0 request" }
+    }
+
+    // Keep-alive negotiation:
+    // - HTTP/1.1 defaults to keep-alive unless `Connection: close` is present.
+    // - HTTP/1.0 defaults to close unless `Connection: keep-alive` is present (and not `close`).
+    let keep_alive = if is_http11 {
+        !parsed_hdrs.has_close
+    } else {
+        parsed_hdrs.has_keep_alive && !parsed_hdrs.has_close
+    }
+
+    let body_start = header_end + 4
+    if parsed_hdrs.is_chunked {
+        let .Some((body, consumed)) = decode_chunked_body(buf, body_start, max_body)? else {
+            return .None
+        }
+        return .Some((
+            HttpRequest {
+                method: move method
+                path: move path
+                query: move query
+                headers: move parsed_hdrs.headers
+                body: move body
+                keep_alive
+                peer_ip: ""
+            },
+            consumed,
+        ))
+    }
+
+    if parsed_hdrs.content_length is .Some(cl) {
+        if cl > max_body {
+            fail HttpError.BodyTooLarge { limit: max_body }
+        }
+        if buf.len() - body_start < cl {
+            return .None
+        }
+        let body = buf[body_start..(body_start + cl)].to_vec()
+        return .Some((
+            HttpRequest {
+                method: move method
+                path: move path
+                query: move query
+                headers: move parsed_hdrs.headers
+                body: move body
+                keep_alive
+                peer_ip: ""
+            },
+            body_start + cl,
+        ))
+    }
+
+    .Some((
+        HttpRequest {
+            method: move method
+            path: move path
+            query: move query
+            headers: move parsed_hdrs.headers
+            body: []
+            keep_alive
+            peer_ip: ""
+        },
+        body_start,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Response Encoder & Parser
+// ---------------------------------------------------------------------------
+
+/// Standard HTTP/1.1 reason phrase for `status`.
+pub fn status_reason(status: u16) -> str {
+    match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        426 => "Upgrade Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Unknown",
+    }
+}
+
+priv fn has_crlf_or_nul(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b == '\r' || b == '\n' || b == '\0' { return true }
+    }
+    false
+}
+
+/// Encodes `resp` as an HTTP/1.1 wire response, adding `Content-Length` (when applicable and
+/// not already supplied) and `Connection: keep-alive` / `Connection: close` (when not already
+/// supplied, e.g. for `101 Switching Protocols`).
+pub fn encode_http_response(resp: HttpResponse, keep_alive: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256 + resp.body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status.to_u64())
+    out.push_byte(' ')
+    out.push_str(status_reason(resp.status))
+    out.push_str("\r\n")
+
+    let has_cl = false
+    let has_te = false
+    let has_conn = false
+
+    for (name, value) in resp.headers {
+        if !is_valid_header_name(name) || !is_valid_header_value(value) {
+            continue
+        }
+        if ascii_eq_ignore_case(name, b"content-length") { has_cl = true }
+        if ascii_eq_ignore_case(name, b"transfer-encoding") { has_te = true }
+        if ascii_eq_ignore_case(name, b"connection") { has_conn = true }
+        out.push_str(name)
+        out.push_str(": ")
+        out.push_str(value)
+        out.push_str("\r\n")
+    }
+
+    let bodyless_status = (resp.status >= 100 && resp.status < 200) || resp.status == 204 || resp.status == 304
+    if !has_cl && !has_te && !bodyless_status {
+        out.push_str("content-length: ")
+        out.push_u64(resp.body.len())
+        out.push_str("\r\n")
+    }
+    if !has_conn {
+        if keep_alive {
+            out.push_str("connection: keep-alive\r\n")
+        } else {
+            out.push_str("connection: close\r\n")
+        }
+    }
+    out.push_str("\r\n")
+    if !bodyless_status {
+        out.push_bytes(resp.body)
+    }
+    out.into_vec()
+}
+
+/// Encodes an HTTP/1.1 client request with an explicit `Host` header value.
+pub fn encode_http_request_host(
+    method: str,
+    host_header: str,
+    path: str,
+    headers: [(str, str)],
+    body: [u8],
+    keep_alive: bool,
+) -> Vec<u8> {
+    let clean_method = sanitize_request_line_field(method)
+    let raw_target = if path.is_empty() { "/" } else { path }
+    let clean_target = sanitize_request_line_field(raw_target)
+    let target = if clean_target.is_empty() { "/" } else { clean_target }
+    let clean_host = sanitize_host_header(host_header)
+    let out = std.bytes.Bytes.with_capacity(256 + body.len())
+    out.push_str(clean_method)
+    out.push_byte(' ')
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\n")
+
+    let has_host = false
+    let has_cl = false
+    let has_conn = false
+    for (name, value) in headers {
+        if !is_valid_header_name(name) || !is_valid_header_value(value) { continue }
+        if ascii_eq_ignore_case(name, b"host") { has_host = true }
+        if ascii_eq_ignore_case(name, b"content-length") { has_cl = true }
+        if ascii_eq_ignore_case(name, b"connection") { has_conn = true }
+        out.push_str(name)
+        out.push_str(": ")
+        out.push_str(value)
+        out.push_str("\r\n")
+    }
+    if !has_host {
+        out.push_str("Host: ")
+        out.push_str(clean_host)
+        out.push_str("\r\n")
+    }
+    if !has_cl && !body.is_empty() {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len())
+        out.push_str("\r\n")
+    }
+    if !has_conn {
+        if keep_alive {
+            out.push_str("Connection: keep-alive\r\n")
+        } else {
+            out.push_str("Connection: close\r\n")
+        }
+    }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// Encodes an HTTP/1.1 client request targeting `host:port`.
+pub fn encode_http_request(
+    method: str,
+    host: str,
+    port: u16,
+    path: str,
+    headers: [(str, str)],
+    body: [u8],
+    keep_alive: bool,
+) -> Vec<u8> {
+    let host_hdr = if port == 80 { host.clone() } else { "$host:$port" }
+    encode_http_request_host(method, host_hdr, path, headers, body, keep_alive)
+}
+
+/// Parses the HTTP/1.x status line and headers of a response.
+priv fn parse_response_head(buf: [u8]) -> Option<(u16, ParsedHeaders, u64)> fails { HttpError } {
+    if buf.is_empty() { return .None }
+    let scan_end = std.num.min(buf.len(), MAX_HEADER_BYTES)
+    let header_end = std.bytes.find(buf, 0, scan_end, b"\r\n\r\n")
+    if header_end == scan_end {
+        if buf.len() >= MAX_HEADER_BYTES {
+            fail HttpError.FrameTooLarge { limit: MAX_HEADER_BYTES }
+        }
+        return .None
+    }
+    if header_end + 4 > MAX_HEADER_BYTES {
+        fail HttpError.FrameTooLarge { limit: MAX_HEADER_BYTES }
+    }
+    let head = buf[0..header_end]
+    let first_crlf = std.bytes.find(head, 0, head.len(), b"\r\n")
+    let status_line = head[0..first_crlf]
+    for b in status_line {
+        if (b < 0x20 && b != '\t') || b == 0x7f {
+            fail HttpError.Malformed { msg: "control byte in HTTP status line" }
+        }
+    }
+    // Minimum status line: `HTTP/1.1 200` (12 bytes).
+    if status_line.len() < 12 {
+        fail HttpError.Malformed { msg: "truncated HTTP status line" }
+    }
+    if !status_line[0..8].eq(b"HTTP/1.1") && !status_line[0..8].eq(b"HTTP/1.0") {
+        fail HttpError.Malformed { msg: "unsupported HTTP response version" }
+    }
+    if status_line[8] != ' ' {
+        fail HttpError.Malformed { msg: "malformed HTTP status line" }
+    }
+    let .Some(code_u64) = parse_strict_dec_u64(status_line[9..12]) else {
+        fail HttpError.Malformed { msg: "invalid HTTP status code" }
+    }
+    if code_u64 < 100 || code_u64 > 599 {
+        fail HttpError.Malformed { msg: "HTTP status code out of range" }
+    }
+    if status_line.len() > 12 && status_line[12] != ' ' {
+        fail HttpError.Malformed { msg: "missing space after HTTP status code" }
+    }
+    let hdr_start = if first_crlf < head.len() { first_crlf + 2 } else { head.len() }
+    let parsed_hdrs = parse_header_lines(head, hdr_start)?
+    .Some((code_u64.to_u16(), move parsed_hdrs, header_end + 4))
+}
+
+/// Parses one complete HTTP/1.1 response whose framing is explicit (`Content-Length`,
+/// `Transfer-Encoding: chunked`, or bodyless 1xx/204/304 status).
+/// Returns `.None` when more bytes are needed (including close-delimited responses before EOF).
+pub fn parse_http_response(buf: [u8], max_body: u64) -> Option<(HttpResponse, u64)> fails { HttpError } {
+    let .Some((status, parsed_hdrs, body_start)) = parse_response_head(buf)? else {
+        return .None
+    }
+    let bodyless = (status >= 100 && status < 200) || status == 204 || status == 304
+    if bodyless {
+        return .Some((HttpResponse { status, headers: move parsed_hdrs.headers, body: [] }, body_start))
+    }
+    if parsed_hdrs.is_chunked {
+        let .Some((body, consumed)) = decode_chunked_body(buf, body_start, max_body)? else {
+            return .None
+        }
+        return .Some((HttpResponse { status, headers: move parsed_hdrs.headers, body: move body }, consumed))
+    }
+    if parsed_hdrs.content_length is .Some(cl) {
+        if cl > max_body {
+            fail HttpError.BodyTooLarge { limit: max_body }
+        }
+        if buf.len() - body_start < cl {
+            return .None
+        }
+        let body = buf[body_start..(body_start + cl)].to_vec()
+        return .Some((HttpResponse { status, headers: move parsed_hdrs.headers, body: move body }, body_start + cl))
+    }
+    // Close-delimited response: wait until EOF via `parse_http_response_eof`.
+    .None
+}
+
+/// Finalizes an HTTP/1.1 response once the peer has closed the connection (EOF), supporting
+/// close-delimited responses without `Content-Length` or `Transfer-Encoding`.
+pub fn parse_http_response_eof(buf: [u8], max_body: u64) -> HttpResponse fails { HttpError } {
+    if parse_http_response(buf, max_body)? is .Some((resp, _)) {
+        return resp
+    }
+    let .Some((status, parsed_hdrs, body_start)) = parse_response_head(buf)? else {
+        fail HttpError.Malformed { msg: "incomplete HTTP response headers before EOF" }
+    }
+    if parsed_hdrs.is_chunked {
+        fail HttpError.Malformed { msg: "truncated chunked HTTP response before EOF" }
+    }
+    if parsed_hdrs.content_length is .Some(_) {
+        fail HttpError.Malformed { msg: "truncated HTTP response body before EOF" }
+    }
+    let body_len = buf.len() - body_start
+    if body_len > max_body {
+        fail HttpError.BodyTooLarge { limit: max_body }
+    }
+    let body = buf[body_start..buf.len()].to_vec()
+    HttpResponse { status, headers: move parsed_hdrs.headers, body: move body }
+}
+
+// ---------------------------------------------------------------------------
+// Header, Query, CORS, Proof & Zstd Helpers
+// ---------------------------------------------------------------------------
+
+/// Case-insensitive header lookup returning the first matching value.
+pub fn header_get(headers: [(str, str)], name: str) -> Option<str> {
+    for (k, v) in headers {
+        if ascii_eq_ignore_case(k, name) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Case-insensitive header lookup returning all matching values in order.
+pub fn header_get_all(headers: [(str, str)], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, v) in headers {
+        if ascii_eq_ignore_case(k, name) {
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+/// Returns `true` if `headers` contains at least one header matching `name` (case-insensitive).
+pub fn header_has(headers: [(str, str)], name: str) -> bool {
+    for (k, _) in headers {
+        if ascii_eq_ignore_case(k, name) { return true }
+    }
+    false
+}
+
+/// Replaces the first case-insensitive match of `name` in `headers`, or appends `(name, value)`.
+pub fn header_set(mut headers: Vec<(str, str)>, name: str, value: str) {
+    for i in 0..headers.len() {
+        if ascii_eq_ignore_case(headers[i].0, name) {
+            headers[i] = (name.clone(), value.clone())
+            return
+        }
+    }
+    headers.push((name.clone(), value.clone()))
+}
+
+/// Case-insensitive header lookup on `HttpRequest`.
+pub fn HttpRequest.header(req: HttpRequest, name: str) -> Option<str> {
+    header_get(req.headers, name)
+}
+
+/// Case-insensitive header lookup on `HttpResponse`.
+pub fn HttpResponse.header(resp: HttpResponse, name: str) -> Option<str> {
+    header_get(resp.headers, name)
+}
+
+/// Extracts the raw value of query parameter `key` from `query` (e.g. `"a=1&b=2"`).
+pub fn query_param(query: str, key: str) -> Option<str> {
+    if query.is_empty() || key.is_empty() { return .None }
+    let q: [u8] = query
+    let at: u64 = 0
+    while at <= q.len() {
+        let amp = std.bytes.find_byte(q, at, q.len(), '&')
+        let eq = std.bytes.find_byte(q, at, amp, '=')
+        if q[at..eq].eq(key) {
+            let val_slice = if eq < amp { q[(eq + 1)..amp] } else { q[0..0] }
+            let val = try { std.bytes.to_str(val_slice)? } catch { std.Malformed { .. } => return .None }
+            return .Some(val)
+        }
+        if amp == q.len() { break }
+        at = amp + 1
+    }
+    .None
+}
+
+/// Extracts and percent-decodes query parameter `key` from `query` (treating `+` as space).
+pub fn query_param_decoded(query: str, key: str) -> Option<str> {
+    let .Some(raw) = query_param(query, key) else { return .None }
+    let decoded = try {
+        std.enc.percent_decode_form_bytes(raw)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    try {
+        .Some(std.bytes.to_str(decoded)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Standard CORS headers matching `state/src/http.rs` (`/state/*` and `/v1/*` routes).
+pub fn cors_headers() -> Vec<(str, str)> {
+    [
+        ("access-control-allow-origin", "*"),
+        ("access-control-allow-methods", "GET, POST, OPTIONS"),
+        ("access-control-allow-headers", "Content-Type, Authorization, X-Send-Key, X-Blood-Proof"),
+        ("access-control-expose-headers", "X-Blood-Cache, X-Blood-Source, X-Blood-Rpc-Calls, X-Blood-Latency-Ms, X-Blood-Proof-Tier"),
+    ]
+}
+
+/// Full CORS headers matching `state/src/rpc.rs` (JSON-RPC 2.0 routes).
+pub fn rpc_cors_headers() -> Vec<(str, str)> {
+    [
+        ("access-control-allow-origin", "*"),
+        ("access-control-allow-methods", "GET, POST, OPTIONS"),
+        ("access-control-allow-headers", "Content-Type, Authorization, X-Send-Key, solana-client, x-blood-bypass-cache, x-blood-after-write, x-blood-proof"),
+        ("access-control-expose-headers", "X-Blood-Cache, X-Blood-Source, X-Blood-Rpc-Calls, X-Blood-Latency-Ms, X-Blood-Edge-Cache, X-Blood-Edge-Colo, X-Blood-Origin-Ms, X-Blood-Edge-Ms, X-Blood-Write-Ts, X-Blood-Proof-Tier"),
+    ]
+}
+
+/// Attaches standard CORS headers to `resp`.
+pub fn apply_cors_headers(mut resp: HttpResponse) {
+    for (k, v) in cors_headers() {
+        header_set(mut resp.headers, k, v)
+    }
+}
+
+/// Attaches JSON-RPC CORS headers to `resp`.
+pub fn apply_rpc_cors_headers(mut resp: HttpResponse) {
+    for (k, v) in rpc_cors_headers() {
+        header_set(mut resp.headers, k, v)
+    }
+}
+
+/// Builds a `204 No Content` CORS preflight (`OPTIONS`) response.
+pub fn cors_preflight_response() -> HttpResponse {
+    let headers = rpc_cors_headers()
+    headers.push(("access-control-max-age", "86400"))
+    HttpResponse { status: 204, headers: move headers, body: [] }
+}
+
+/// Returns `true` iff the request carries `x-blood-proof: 1` or `x-blood-proof: true`
+/// (case-insensitive, matching `state/src/rpc.rs`).
+pub fn wants_blood_proof(headers: [(str, str)]) -> bool {
+    let .Some(val) = header_get(headers, HEADER_BLOOD_PROOF) else { return false }
+    let trimmed = val.trim()
+    trimmed == "1" || ascii_eq_ignore_case(trimmed, b"true")
+}
+
+/// Sets the `x-blood-proof-tier` response header (e.g. `PROOF_TIER_L1` or `PROOF_TIER_ATTESTATION`).
+pub fn set_blood_proof_tier(mut resp: HttpResponse, tier: str) {
+    header_set(mut resp.headers, HEADER_BLOOD_PROOF_TIER, tier)
+}
+
+/// Checks whether a `;q=...` quality parameter explicitly disables the coding (`q <= 0`).
+priv fn qvalue_is_zero(q: [u8]) -> bool {
+    let (a, b) = trim_ows_range(q, 0, q.len())
+    if a == b { return false }
+    let seen_digit = false
+    let any_nonzero = false
+    let seen_dot = false
+    for i in a..b {
+        let c = q[i]
+        if c >= '0' && c <= '9' {
+            seen_digit = true
+            if c != '0' { any_nonzero = true }
+        } else if c == '.' && !seen_dot {
+            seen_dot = true
+        } else {
+            return false
+        }
+    }
+    seen_digit && !any_nonzero
+}
+
+/// Returns `true` iff `Accept-Encoding` advertises `zstd` with non-zero quality (`q > 0`),
+/// matching `state/src/rpc.rs:accepts_zstd`.
+pub fn accepts_zstd(headers: [(str, str)]) -> bool {
+    for (k, v) in headers {
+        if !ascii_eq_ignore_case(k, b"accept-encoding") { continue }
+        let enc: [u8] = v
+        let at: u64 = 0
+        while at < enc.len() {
+            let comma = std.bytes.find_byte(enc, at, enc.len(), ',')
+            let part = enc[at..comma]
+            let semi = std.bytes.find_byte(part, 0, part.len(), ';')
+            let (ta, tb) = trim_ows_range(part, 0, semi)
+            if ascii_eq_ignore_case(part[ta..tb], b"zstd") {
+                let disabled = false
+                let p_at = if semi < part.len() { semi + 1 } else { part.len() }
+                while p_at < part.len() {
+                    let next_semi = std.bytes.find_byte(part, p_at, part.len(), ';')
+                    let (pa, pb) = trim_ows_range(part, p_at, next_semi)
+                    if pb - pa >= 2 && (part[pa] == 'q' || part[pa] == 'Q') && part[pa + 1] == '=' {
+                        if qvalue_is_zero(part[(pa + 2)..pb]) { disabled = true }
+                    }
+                    p_at = if next_semi < part.len() { next_semi + 1 } else { part.len() }
+                }
+                if !disabled { return true }
+            }
+            at = if comma < enc.len() { comma + 1 } else { enc.len() }
+        }
+    }
+    false
+}
+
+/// Compresses `resp.body` with zstd when the request accepts `zstd` and `resp.body.len() >= min_bytes`.
+/// Gracefully leaves `resp` uncompressed if compression fails, is already encoded, is a bodyless status,
+/// or does not shrink the payload. Updates existing `Content-Length` and preserves existing `Vary` tokens.
+pub fn apply_zstd_if_accepted(req_headers: [(str, str)], mut resp: HttpResponse, min_bytes: u64) {
+    let bodyless = (resp.status >= 100 && resp.status < 200) || resp.status == 204 || resp.status == 304
+    if bodyless || !accepts_zstd(req_headers) || resp.body.len() < min_bytes { return }
+    if header_has(resp.headers, "content-encoding") { return }
+    let compressed: Option<Vec<u8>> = try {
+        .Some(pack.zstd_compress(resp.body, 3)?)
+    } catch {
+        pack.PackError.NotYet { .. }
+        | pack.PackError.CorruptData { .. }
+        | pack.PackError.OutputLimit { .. }
+        | pack.PackError.WindowTooLarge { .. }
+        | pack.PackError.Truncated
+        | pack.PackError.Unsupported { .. } => .None,
+    }
+    if compressed is .Some(zbytes) && !zbytes.is_empty() && zbytes.len() < resp.body.len() {
+        let new_len = zbytes.len()
+        resp.body = move zbytes
+        header_set(mut resp.headers, "content-encoding", "zstd")
+        if header_has(resp.headers, "content-length") {
+            header_set(mut resp.headers, "content-length", "$new_len")
+        }
+        match header_get(resp.headers, "vary") {
+            .Some(existing) => {
+                if !comma_list_has_token(existing, b"accept-encoding") && !comma_list_has_token(existing, b"*") {
+                    header_set(mut resp.headers, "vary", "$existing, Accept-Encoding")
+                }
+            }
+            .None => header_set(mut resp.headers, "vary", "Accept-Encoding"),
+        }
+    }
+}

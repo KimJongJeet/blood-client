@@ -1,0 +1,873 @@
+// Ported from commits 2782b0e, 3290476, and 7043844
+// (`state/src/events/outbox.rs`, `state/src/events/ws.rs`, `state/src/grpc/results.rs`).
+/// Young-transaction streaming extensions for `logsSubscribe`, `signatureSubscribe`,
+/// Yellowstone gRPC `processed` results, and part-counted outbox delivery.
+namespace streams
+
+// ============================================================================
+// Part-Counted Outbox (`2782b0e`, `state/src/events/outbox.rs`)
+// ============================================================================
+
+/// Shared string-part pool with explicit reference counting so callers can verify
+/// that a queued part stays accounted until the reader actually takes and advances past it.
+pub struct PartRefPool {
+    priv next_id: u64
+    priv texts: Map<u64, str>
+    priv counts: Map<u64, u64>
+}
+
+pub fn PartRefPool.new() -> PartRefPool {
+    PartRefPool {
+        next_id: 1u64,
+        texts: Map.new(),
+        counts: Map.new(),
+    }
+}
+
+/// Allocates a new shared part with initial reference count `1`.
+pub fn PartRefPool.alloc(mut p: PartRefPool, text: str) -> u64 {
+    let id = p.next_id
+    p.next_id += 1u64
+    p.texts.insert(id, text.clone())
+    p.counts.insert(id, 1u64)
+    id
+}
+
+/// Increments the reference count of an existing part.
+pub fn PartRefPool.retain(mut p: PartRefPool, part_id: u64) -> bool {
+    let .Some(c) = p.counts.get_cloned(part_id) else { return false }
+    p.counts.insert(part_id, c.saturating_add(1u64))
+    true
+}
+
+/// Decrements the reference count of a part, freeing it once the count reaches `0`.
+pub fn PartRefPool.release(mut p: PartRefPool, part_id: u64) {
+    let .Some(c) = p.counts.get_cloned(part_id) else { return }
+    if c <= 1u64 {
+        let _ = p.counts.remove(part_id)
+        let _ = p.texts.remove(part_id)
+    } else {
+        p.counts.insert(part_id, c - 1u64)
+    }
+}
+
+/// Returns the current reference count of `part_id` (`0` once released everywhere).
+pub fn PartRefPool.ref_count(p: PartRefPool, part_id: u64) -> u64 {
+    p.counts.get_cloned(part_id) ?? 0u64
+}
+
+/// Returns the number of live parts with reference count `> 0`.
+pub fn PartRefPool.alive_count(p: PartRefPool) -> u64 {
+    p.counts.len()
+}
+
+/// Returns the text stored for `part_id` if still alive.
+pub fn PartRefPool.text_of(p: PartRefPool, part_id: u64) -> Option<str> {
+    p.texts.get_cloned(part_id)
+}
+
+priv struct PartOutboxItem {
+    part_id: u64
+    text: str
+    accounted_bytes: u64
+}
+
+/// Per-socket outbox that holds a reference to each queued and in-hand shared part
+/// (`send_part` / `try_recv` in `2782b0e`), releasing the in-hand part only on the next pop
+/// or close.
+pub struct PartAwareOutbox {
+    pub max_bytes: u64
+    pub queued_bytes: u64
+    pub cutoff: bool
+    pub closed: bool
+    priv queue: std.VecDeque<PartOutboxItem>
+    priv in_hand_part: Option<u64>
+    priv in_hand_bytes: u64
+}
+
+pub fn PartAwareOutbox.new(max_bytes: u64) -> PartAwareOutbox {
+    PartAwareOutbox {
+        max_bytes,
+        queued_bytes: 0u64,
+        cutoff: false,
+        closed: false,
+        queue: std.VecDeque.new(),
+        in_hand_part: .None,
+        in_hand_bytes: 0u64,
+    }
+}
+
+priv fn part_outbox_effective_cap(o: PartAwareOutbox, g: GlobalOutboxTracker, added_bytes: u64) -> u64 {
+    if g.under_pressure(added_bytes) {
+        std.num.min(o.max_bytes, g.pressure_socket_cap)
+    } else {
+        o.max_bytes
+    }
+}
+
+priv fn part_outbox_release_in_hand(
+    mut o: PartAwareOutbox,
+    mut g: GlobalOutboxTracker,
+    mut pool: PartRefPool,
+) {
+    if o.in_hand_part is .Some(pid) {
+        pool.release(pid)
+        o.in_hand_part = .None
+    }
+    if o.in_hand_bytes > 0u64 {
+        o.queued_bytes = o.queued_bytes.saturating_sub(o.in_hand_bytes)
+        g.total_bytes = g.total_bytes.saturating_sub(o.in_hand_bytes)
+        o.in_hand_bytes = 0u64
+    }
+}
+
+/// Enqueues a shared part into `o`, retaining a reference in `pool` until it is taken
+/// and superseded by the next `try_recv` (or `close_and_release`).
+pub fn PartAwareOutbox.send_part(
+    mut o: PartAwareOutbox,
+    mut g: GlobalOutboxTracker,
+    mut pool: PartRefPool,
+    part_id: u64,
+) fails { StreamError } {
+    if o.closed || o.cutoff {
+        o.cutoff = true
+        fail StreamError.SlowReaderCutoff
+    }
+    let .Some(text) = pool.text_of(part_id) else {
+        fail StreamError.InvalidFilter { msg: "unknown part id" }
+    }
+    let bytes = text.len().saturating_add(OUTBOX_PER_MESSAGE_OVERHEAD)
+    let limit = part_outbox_effective_cap(o, g, bytes)
+    if o.queued_bytes > 0u64 && (bytes > limit || o.queued_bytes > limit - bytes) {
+        o.cutoff = true
+        fail StreamError.SlowReaderCutoff
+    }
+    let _ = pool.retain(part_id)
+    o.queued_bytes = o.queued_bytes.saturating_add(bytes)
+    g.total_bytes = g.total_bytes.saturating_add(bytes)
+    o.queue.push_back(PartOutboxItem {
+        part_id,
+        text: move text,
+        accounted_bytes: bytes,
+    })
+}
+
+/// Pops the next queued part, releasing whatever part was previously in hand, and keeps
+/// the newly popped part retained in hand until the following `try_recv` or close.
+pub fn PartAwareOutbox.try_recv(
+    mut o: PartAwareOutbox,
+    mut g: GlobalOutboxTracker,
+    mut pool: PartRefPool,
+) -> Option<str> {
+    part_outbox_release_in_hand(mut o, mut g, mut pool)
+    let .Some(item) = o.queue.pop_front() else {
+        return .None
+    }
+    o.in_hand_part = .Some(item.part_id)
+    o.in_hand_bytes = item.accounted_bytes
+    .Some(move item.text)
+}
+
+/// Closes the outbox and releases every queued and in-hand part reference and byte count.
+pub fn PartAwareOutbox.close_and_release(
+    mut o: PartAwareOutbox,
+    mut g: GlobalOutboxTracker,
+    mut pool: PartRefPool,
+) {
+    part_outbox_release_in_hand(mut o, mut g, mut pool)
+    while o.queue.pop_front() is .Some(item) {
+        pool.release(item.part_id)
+        o.queued_bytes = o.queued_bytes.saturating_sub(item.accounted_bytes)
+        g.total_bytes = g.total_bytes.saturating_sub(item.accounted_bytes)
+    }
+    if o.queued_bytes > 0u64 {
+        g.total_bytes = g.total_bytes.saturating_sub(o.queued_bytes)
+        o.queued_bytes = 0u64
+    }
+    o.closed = true
+}
+
+// ============================================================================
+// Results Watermark & Dedup Tracker (`3290476`, `state/src/grpc/results.rs::Told`)
+// ============================================================================
+
+/// Result of advancing `StreamResultsTracker.pass(slot)`: tells whether a given tx rank in
+/// `slot` was already heard (or skipped as unwanted) by `processed` subscribers.
+pub struct StreamPassResult {
+    pub is_old: bool
+    priv places: Map<u32, bool>
+}
+
+pub fn StreamPassResult.empty() -> StreamPassResult {
+    StreamPassResult { is_old: false, places: Map.new() }
+}
+
+pub fn StreamPassResult.was_told(r: StreamPassResult, place: u32) -> bool {
+    r.is_old || r.places.contains(place)
+}
+
+/// Tracks what subscribers have heard:
+/// - `up_to`: everything certain has been told for all blocks `<= up_to`.
+/// - `at_once`: transaction ranks already told at once by the engine in blocks `> up_to`.
+/// - `unwanted`: highest slot where the engine ran a block while nobody wanted `processed`.
+pub struct StreamResultsTracker {
+    pub up_to: u64
+    priv at_once: Map<u64, Map<u32, bool>>
+    priv unwanted: u64
+}
+
+pub fn StreamResultsTracker.new(start_slot: u64) -> StreamResultsTracker {
+    StreamResultsTracker {
+        up_to: start_slot,
+        at_once: Map.new(),
+        unwanted: 0u64,
+    }
+}
+
+pub fn StreamResultsTracker.already_passed(t: StreamResultsTracker, slot: u64) -> bool {
+    slot <= t.up_to
+}
+
+pub fn StreamResultsTracker.note_unwanted(mut t: StreamResultsTracker, slot: u64) {
+    if slot > t.unwanted {
+        t.unwanted = slot
+    }
+}
+
+pub fn StreamResultsTracker.record_at_once(mut t: StreamResultsTracker, slot: u64, places: [u32]) {
+    let set: Map<u32, bool> = match t.at_once.remove(slot) {
+        .Some(existing) => move existing,
+        .None => Map.with_capacity(places.len()),
+    }
+    for p in places {
+        set.insert(p, true)
+    }
+    t.at_once.insert(slot, move set)
+}
+
+/// Advances `up_to` to `max(up_to, slot)`, prunes `at_once` entries `<= slot`, and returns a
+/// predicate indicating whether each tx rank in `slot` was already heard (or unwanted) by
+/// `processed` subscribers.
+pub fn StreamResultsTracker.pass(mut t: StreamResultsTracker, slot: u64) -> StreamPassResult {
+    if slot > t.up_to {
+        t.up_to = slot
+    }
+    let places_for_slot: Map<u32, bool> = t.at_once.remove(slot) ?? Map.new()
+    let keys = t.at_once.keys()
+    for k in keys {
+        if k < slot {
+            let _ = t.at_once.remove(k)
+        }
+    }
+    let is_old = slot <= t.unwanted
+    StreamPassResult {
+        is_old,
+        places: move places_for_slot,
+    }
+}
+
+// ============================================================================
+// WebSocket Hub Extensions
+// ============================================================================
+
+/// Returns `true` if any `logsSubscribe` subscription is currently active.
+pub fn SubscriptionHub.wants_logs(hub: SubscriptionHub) -> bool {
+    !hub.logs_all_subs.is_empty() || !hub.logs_mention_idx.is_empty()
+}
+
+/// Returns `true` if any WebSocket `logsSubscribe` or `signatureSubscribe` client is listening
+/// at `Commitment.Processed` (and therefore wants the engine's first word at once).
+pub fn SubscriptionHub.wants_at_once_ws(hub: SubscriptionHub) -> bool {
+    for sub in hub.logs_all_subs {
+        if sub.commitment == Commitment.Processed {
+            return true
+        }
+    }
+    for addr in hub.logs_mention_idx.keys_view() {
+        if hub.logs_mention_idx.get_cloned(addr) is .Some(bidx) {
+            for sub in hub.logs_mention_buckets[bidx] {
+                if sub.commitment == Commitment.Processed {
+                    return true
+                }
+            }
+        }
+    }
+    for sig in hub.signature_idx.keys_view() {
+        if hub.signature_idx.get_cloned(sig) is .Some(bidx) {
+            for sub in hub.signature_buckets[bidx] {
+                if sub.commitment == Commitment.Processed {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Formats one `logsNotification` JSON frame matching `2782b0e`:
+/// `{"jsonrpc":"2.0","method":"logsNotification","params":{"result":{"context":{"slot":...},"value":{"signature":...,"err":...,"logs":[...],"blood"?:{"logsUnknown":true}}},"subscription":...}}`.
+priv fn build_result_logs_notification(
+    sub_id: u64,
+    slot: u64,
+    tx: LiveTxEvent,
+) -> str {
+    let logs_arr: Vec<codec.JsonValue> = []
+    if tx.logs_known {
+        for l in tx.logs {
+            logs_arr.push(codec.JsonValue.Str(l.clone()))
+        }
+    }
+    let val_fields: Vec<(str, codec.JsonValue)> = [
+        ("signature", codec.JsonValue.Str(codec.sig_to_base58(tx.signature))),
+        ("err", err_opt_to_json(tx.err)),
+        ("logs", codec.JsonValue.Array(move logs_arr)),
+    ]
+    if !tx.logs_known {
+        val_fields.push(("blood", codec.JsonValue.Object([
+            ("logsUnknown", codec.JsonValue.Bool(true)),
+        ])))
+    }
+    let result_obj = codec.JsonValue.Object([
+        ("context", codec.JsonValue.Object([("slot", codec.JsonValue.Uint(slot))])),
+        ("value", codec.JsonValue.Object(move val_fields)),
+    ])
+    build_notification_json("logsNotification", codec.json_to_str(result_obj), sub_id)
+}
+
+/// Emits `logsNotification` frames for transactions whose execution result is known:
+/// - When `at_once == true`: delivers ONLY to `Commitment.Processed` subscribers.
+/// - When `at_once == false`: delivers to `Processed` (unless already heard at once / unwanted per
+///   `skip_processed`), `Confirmed`, and (if `is_finalized`) `Finalized`.
+/// - When `!tx.logs_known`, attaches `"blood": {"logsUnknown": true}` inside `params.result.value`.
+pub fn SubscriptionHub.publish_result_logs(
+    mut hub: SubscriptionHub,
+    slot: u64,
+    txs: [LiveTxEvent],
+    at_once: bool,
+    is_finalized: bool,
+    skip_processed: StreamPassResult,
+) {
+    if txs.is_empty() || !hub.wants_logs() {
+        return
+    }
+    let deliveries: Vec<(u64, str)> = []
+    for tx in txs {
+        if !tx.result_known {
+            continue
+        }
+        let proc_skipped = hub.early_sigs_set.contains(tx.signature) || (!at_once && skip_processed.was_told(tx.rank))
+        let seen_subs: Map<u64, bool> = Map.new()
+        let matched: Vec<(u64, u64)> = []
+
+        for sub in hub.logs_all_subs {
+            if !sub.include_votes && tx.is_vote {
+                continue
+            }
+            let allow = match sub.commitment {
+                .Processed => !proc_skipped,
+                .Confirmed => !at_once,
+                .Finalized => !at_once && is_finalized,
+            }
+            if allow && !seen_subs.contains(sub.sub_id) {
+                seen_subs.insert(sub.sub_id, true)
+                matched.push((sub.sub_id, sub.client_id))
+            }
+        }
+
+        for m in tx.mentions {
+            if hub.logs_mention_idx.get_cloned(m) is .Some(bidx) {
+                for sub in hub.logs_mention_buckets[bidx] {
+                    let allow = match sub.commitment {
+                        .Processed => !proc_skipped,
+                        .Confirmed => !at_once,
+                        .Finalized => !at_once && is_finalized,
+                    }
+                    if allow && !seen_subs.contains(sub.sub_id) {
+                        seen_subs.insert(sub.sub_id, true)
+                        matched.push((sub.sub_id, sub.client_id))
+                    }
+                }
+            }
+        }
+
+        for pair in matched {
+            deliveries.push((pair.1, build_result_logs_notification(pair.0, slot, tx)))
+        }
+    }
+    for pair in deliveries {
+        let _ = deliver_to_client(mut hub, pair.0, pair.1)
+    }
+}
+
+/// Fires and auto-unsubscribes ONLY `Commitment.Processed` `signatureSubscribe` clients when the
+/// Engine reports a transaction's outcome at once, leaving `Confirmed` and `Finalized`
+/// signature subscribers waiting for 2-peer confirmation.
+pub fn SubscriptionHub.publish_at_once_signatures(
+    mut hub: SubscriptionHub,
+    slot: u64,
+    sig_errs: [(codec.Signature, Option<str>)],
+) {
+    if sig_errs.is_empty() || hub.signature_idx.is_empty() {
+        return
+    }
+    let deliveries: Vec<(u64, str)> = []
+    for item in sig_errs {
+        let sig = item.0
+        let err_opt = item.1
+        if hub.signature_idx.get_cloned(sig) is .Some(bidx) {
+            let to_fire: Vec<(u64, u64)> = []
+            for sub in hub.signature_buckets[bidx] {
+                if sub.commitment == Commitment.Processed {
+                    to_fire.push((sub.client_id, sub.sub_id))
+                }
+            }
+            for pair in to_fire {
+                if hub.unsubscribe(pair.0, pair.1) {
+                    deliveries.push((
+                        pair.0,
+                        build_signature_notification(pair.1, slot, err_opt),
+                    ))
+                }
+            }
+        }
+    }
+    for pair in deliveries {
+        let _ = deliver_to_client(mut hub, pair.0, pair.1)
+    }
+}
+
+// ============================================================================
+// Yellowstone gRPC Result Stream Wrapper
+// ============================================================================
+
+/// Stateful gRPC result stream pairing a `GrpcStreamSession` with its join watermark `since_slot`
+/// so late `processed` subscribers never receive blocks that were already run before they arrived.
+pub struct GrpcResultStream {
+    pub session: GrpcStreamSession
+    pub since_slot: u64
+    pub outbox: Vec<GrpcSubscribeUpdate>
+}
+
+pub fn GrpcResultStream.new(move session: GrpcStreamSession, since_slot: u64) -> GrpcResultStream {
+    GrpcResultStream {
+        session: move session,
+        since_slot,
+        outbox: [],
+    }
+}
+
+/// Returns `true` if this stream asks for transaction execution results (`transactions` with
+/// `failed` set, or `transactions_status`).
+pub fn GrpcResultStream.wants_results(s: GrpcResultStream) -> bool {
+    if !s.session.active.transactions_status.is_empty() {
+        return true
+    }
+    for tf in s.session.active.transactions {
+        if tf.failed is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if this stream wants engine first-word results at once (`PROCESSED` + wants results).
+pub fn GrpcResultStream.wants_at_once(s: GrpcResultStream) -> bool {
+    s.session.active.commitment == GRPC_COMMITMENT_PROCESSED && s.wants_results()
+}
+
+/// Delivers one block's transaction results to this gRPC stream:
+/// - `PROCESSED`: skips blocks with `slot <= since_slot`, and on certain passes (`!at_once`)
+///   skips transactions already heard at once (`skip_processed.was_told(tx.rank)`).
+/// - `CONFIRMED` / `FINALIZED`: ignores `at_once` completely; `FINALIZED` requires `is_finalized`.
+pub fn GrpcResultStream.deliver_results_block(
+    mut s: GrpcResultStream,
+    slot: u64,
+    txs: [LiveTxEvent],
+    at_once: bool,
+    is_finalized: bool,
+    skip_processed: StreamPassResult,
+    now_ns: u64,
+) {
+    let is_proc = s.session.active.commitment == GRPC_COMMITMENT_PROCESSED
+    if is_proc {
+        if slot <= s.since_slot {
+            return
+        }
+    } else {
+        if at_once {
+            return
+        }
+        if s.session.active.commitment == GRPC_COMMITMENT_FINALIZED && !is_finalized {
+            return
+        }
+    }
+
+    for tx in txs {
+        if !tx.result_known {
+            continue
+        }
+        if is_proc && !at_once && skip_processed.was_told(tx.rank) {
+            continue
+        }
+        let updates = s.session.on_tx_result_confirmed(tx, is_finalized, now_ns)
+        for u in move updates {
+            s.outbox.push(move u)
+        }
+    }
+}
+
+/// Drains all queued `GrpcSubscribeUpdate` frames from this stream in FIFO order.
+pub fn GrpcResultStream.drain_updates(mut s: GrpcResultStream) -> Vec<GrpcSubscribeUpdate> {
+    let out: Vec<GrpcSubscribeUpdate> = []
+    while !s.outbox.is_empty() {
+        if (try s.outbox.remove(0u64)) is .Ok(u) {
+            out.push(move u)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+pub fn any_grpc_wants_results(streams: [GrpcResultStream]) -> bool {
+    for s in streams {
+        if s.wants_results() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn any_grpc_wants_at_once(streams: [GrpcResultStream]) -> bool {
+    for s in streams {
+        if s.wants_at_once() {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// High-Level Block-to-Stream Builders & Orchestrators
+// ============================================================================
+
+priv fn resolve_tx_loaded_addresses(
+    tx: codec.ParsedTx,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+) -> (Vec<codec.Key>, Vec<codec.Key>) needs { std.sys.Fs } {
+    if tx.address_table_lookups.is_empty() {
+        return ([], [])
+    }
+    let loaded_w: Vec<codec.Key> = []
+    let loaded_r: Vec<codec.Key> = []
+    for lookup in tx.address_table_lookups {
+        let table_keys = resolve_alt_entries(lookup.account_key, store, hist)
+        if table_keys.is_empty() {
+            return ([], [])
+        }
+        for w_idx in lookup.writable_indexes {
+            let idx = w_idx.to_u64()
+            if idx >= table_keys.len() {
+                return ([], [])
+            }
+            loaded_w.push(table_keys[idx])
+        }
+        for r_idx in lookup.readonly_indexes {
+            let idx = r_idx.to_u64()
+            if idx >= table_keys.len() {
+                return ([], [])
+            }
+            loaded_r.push(table_keys[idx])
+        }
+    }
+    (move loaded_w, move loaded_r)
+}
+
+/// Builds a `LiveTxEvent` from a verified engine `RanTx` and its recorded `StoredTxRecord`.
+pub fn build_live_tx_from_bres_effect(
+    slot: u64,
+    stx: history.StoredTxRecord,
+    rtx: tap.RanTx,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+) -> LiveTxEvent needs { std.sys.Fs } {
+    let eff = rtx.effect
+    let mentions = resolve_tx_mentions(rtx.parsed, store, hist)
+    let seen_m: Map<codec.Key, bool> = Map.with_capacity(mentions.len())
+    for k in mentions {
+        seen_m.insert(k, true)
+    }
+    for k in rtx.loaded_writable {
+        if !seen_m.contains(k) {
+            seen_m.insert(k, true)
+            mentions.push(k)
+        }
+    }
+    for k in rtx.loaded_readonly {
+        if !seen_m.contains(k) {
+            seen_m.insert(k, true)
+            mentions.push(k)
+        }
+    }
+    let is_vote = codec.tx_is_vote(rtx.parsed)
+    let pre_bal = eff.before.clone()
+    let post_bal = eff.balances_after()
+    let logs_known = eff.log is .Some(_)
+    let logs: Vec<str> = match eff.log {
+        .Some(ls) => {
+            let out: Vec<str> = Vec.with_capacity(ls.len())
+            for l in ls {
+                let s = try { std.text.from_utf8_slice(l.view_of())? } catch { _ => "" }
+                out.push(move s)
+            }
+            out
+        },
+        .None => [],
+    }
+    let err_c: Option<str> = match eff.err {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    LiveTxEvent {
+        signature: stx.signature,
+        slot,
+        rank: stx.rank,
+        err: move err_c,
+        result_known: true,
+        logs_known,
+        mentions: move mentions,
+        logs: move logs,
+        is_vote,
+        raw_tx: stx.raw_tx.clone(),
+        fee: eff.fee,
+        pre_balances: move pre_bal,
+        post_balances: move post_bal,
+        loaded_writable: rtx.loaded_writable.clone(),
+        loaded_readonly: rtx.loaded_readonly.clone(),
+        compute_units: .Some(eff.units),
+    }
+}
+
+/// Builds a `LiveTxEvent` from 2-peer `TxResultState` + optional verified `TxEffect`.
+/// Returns `.None` if `res_state` is `.Unknown` (never fabricates unknown outcomes).
+pub fn build_live_tx_from_history(
+    slot: u64,
+    stx: history.StoredTxRecord,
+    res_state: history.TxResultState,
+    eff_opt: Option<history.TxEffect>,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+) -> Option<LiveTxEvent> needs { std.sys.Fs } {
+    let err_opt: Option<str> = match res_state {
+        .Unknown => return .None,
+        .Ok => .None,
+        .Err { err_json } => .Some(err_json.clone()),
+    }
+    let parsed_res = try codec.parse_transaction(stx.raw_tx.view_of())
+    let mentions: Vec<codec.Key> = match parsed_res {
+        .Ok(p) => resolve_tx_mentions(p, store, hist),
+        .Err(_) => [],
+    }
+    let is_vote = match parsed_res {
+        .Ok(p) => codec.tx_is_vote(p),
+        .Err(_) => false,
+    }
+    let (loaded_writable, loaded_readonly): (Vec<codec.Key>, Vec<codec.Key>) = match parsed_res {
+        .Ok(p) => resolve_tx_loaded_addresses(p, store, hist),
+        .Err(_) => ([], []),
+    }
+    let fee: u64 = 0u64
+    let pre_bal: Vec<u64> = []
+    let post_bal: Vec<u64> = []
+    let logs: Vec<str> = []
+    let logs_known = false
+    let cu: Option<u64> = .None
+
+    if eff_opt is .Some(eff) {
+        fee = eff.fee
+        pre_bal = eff.pre_balances.clone()
+        post_bal = eff.post_balances.clone()
+        cu = eff.compute_units
+        if eff.log_messages is .Some(ls) {
+            logs_known = true
+            for l in ls {
+                logs.push(l.clone())
+            }
+        }
+    } else if parsed_res is .Ok(p) {
+        let (base_fee, _) = codec.tx_compute_budget_fee(p)
+        fee = tap.paid_tx_fee(base_fee, err_opt)
+    }
+
+    .Some(LiveTxEvent {
+        signature: stx.signature,
+        slot,
+        rank: stx.rank,
+        err: move err_opt,
+        result_known: true,
+        logs_known,
+        mentions: move mentions,
+        logs: move logs,
+        is_vote,
+        raw_tx: stx.raw_tx.clone(),
+        fee,
+        pre_balances: move pre_bal,
+        post_balances: move post_bal,
+        loaded_writable: move loaded_writable,
+        loaded_readonly: move loaded_readonly,
+        compute_units: cu,
+    })
+}
+
+/// Processes a block that our own engine has just run:
+/// 1. Always records the engine's first words into `first_words` even when no stream
+///    subscriber wants `processed` right now.
+/// 2. If nobody currently wants `processed` results, notes `tracker.note_unwanted(ran.slot)` so
+///    future `processed` subscribers will not receive this old block on the later certain pass.
+/// 3. Otherwise, streams all `knows_decimals()` transactions immediately to `Processed` gRPC
+///    result streams, `Processed` `logsSubscribe`, and `Processed` `signatureSubscribe`.
+pub fn tell_at_once_block(
+    block: tap.JustRun,
+    mut first_words: tap.FirstWordStore,
+    mut tracker: StreamResultsTracker,
+    mut hub: SubscriptionHub,
+    mut grpc_streams: Vec<GrpcResultStream>,
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    registry: tap.RuntimePayeeRegistry,
+    now_ns: u64,
+) needs { std.sys.Fs } {
+    // 1. Always read and keep the engine's first words for RPC (`getSignatureStatuses`, `getTransaction`, `getBlock`).
+    let heard_opt: Option<(u64, codec.Key, Vec<tap.RanTx>)> = match try first_words.hear(
+        block,
+        store,
+        mut hist,
+        exact,
+        registry,
+    ) {
+        .Ok(opt) => move opt,
+        .Err(_) => .None,
+    }
+    let .Some((slot, blockhash, ran_list)) = heard_opt else { return }
+
+    if tracker.already_passed(slot) {
+        return
+    }
+
+    let wanted = hub.wants_at_once_ws() || any_grpc_wants_at_once(grpc_streams.view_of())
+    if !wanted {
+        tracker.note_unwanted(slot)
+        return
+    }
+
+    let blk_opt = try { hist.get_block(slot)? } catch { _ => .None }
+    let .Some(blk) = blk_opt else { return }
+    if blk.blockhash != blockhash {
+        return
+    }
+
+    let by_rank: Map<u32, u64> = Map.with_capacity(blk.txs.len())
+    for i in 0u64..blk.txs.len() {
+        by_rank.insert(blk.txs[i].rank, i)
+    }
+
+    let live_txs: Vec<LiveTxEvent> = []
+    let sig_errs: Vec<(codec.Signature, Option<str>)> = []
+    let places: Vec<u32> = []
+
+    for rtx in ran_list {
+        if !rtx.knows_decimals() {
+            continue
+        }
+        let .Some(ti) = by_rank.get_cloned(rtx.effect.place) else { continue }
+        let stx = blk.txs[ti]
+        let err_c: Option<str> = match rtx.effect.err {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        }
+        sig_errs.push((stx.signature, move err_c))
+        places.push(stx.rank)
+        live_txs.push(build_live_tx_from_bres_effect(slot, stx, rtx, store, hist))
+    }
+
+    tracker.record_at_once(slot, places.view_of())
+    let empty_skip = StreamPassResult.empty()
+    for gi in 0u64..grpc_streams.len() {
+        grpc_streams[gi].deliver_results_block(
+            slot,
+            live_txs.view_of(),
+            true,
+            false,
+            empty_skip,
+            now_ns,
+        )
+    }
+    hub.publish_result_logs(slot, live_txs.view_of(), true, false, empty_skip)
+    hub.publish_at_once_signatures(slot, sig_errs.view_of())
+}
+
+/// Emits newly certain (settled, judged, finalized-depth) transaction results across all canonical
+/// Blocks after `tracker.up_to`.
+/// Returns the updated `tracker.up_to` slot.
+pub fn tell_new_certain_results(
+    mut tracker: StreamResultsTracker,
+    mut hub: SubscriptionHub,
+    mut grpc_streams: Vec<GrpcResultStream>,
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    judged_slot: u64,
+    now_ns: u64,
+) -> u64 needs { std.sys.Fs } {
+    let newest = hist.tip_slot()
+    let eff_judged = std.num.max(judged_slot, newest.saturating_sub(tap.ENGINE_TOLD_WITHIN_SLOTS))
+    let finalized_limit = newest.saturating_sub(FINALIZED_DEPTH_SLOTS)
+    let known = std.num.min(hist.settled_slot(), std.num.min(eff_judged, finalized_limit))
+
+    let wanted = hub.wants_logs() || any_grpc_wants_results(grpc_streams.view_of())
+    let up_to = tracker.up_to
+    if up_to > 0u64 && wanted && known > up_to {
+        let slots_res = try hist.blocks_in_range(up_to + 1u64, known, 10_000u64)
+        if slots_res is .Ok(slots) {
+            for slot in slots {
+                if !hub.wants_logs() && !any_grpc_wants_results(grpc_streams.view_of()) {
+                    break
+                }
+                let skip_proc = tracker.pass(slot)
+                let blk_opt = try { hist.get_block(slot)? } catch { _ => .None }
+                let .Some(blk) = blk_opt else { continue }
+
+                let live_txs: Vec<LiveTxEvent> = []
+                for i in 0u64..blk.txs.len() {
+                    let stx = blk.txs[i]
+                    let res_state = hist.get_tx_result(slot, blk.blockhash, stx.rank)
+                    if res_state is .Unknown {
+                        continue
+                    }
+                    let eff_opt: Option<history.TxEffect> = try { hist.get_effects(slot, stx.rank)? } catch {
+                        _ => .None,
+                    }
+                    if build_live_tx_from_history(slot, stx, res_state, eff_opt, store, hist) is .Some(ltx) {
+                        live_txs.push(move ltx)
+                    }
+                }
+
+                hub.publish_result_logs(slot, live_txs.view_of(), false, true, skip_proc)
+                for gi in 0u64..grpc_streams.len() {
+                    grpc_streams[gi].deliver_results_block(
+                        slot,
+                        live_txs.view_of(),
+                        false,
+                        true,
+                        skip_proc,
+                        now_ns,
+                    )
+                }
+            }
+        }
+    }
+
+    let _ = tracker.pass(known)
+    tracker.up_to
+}

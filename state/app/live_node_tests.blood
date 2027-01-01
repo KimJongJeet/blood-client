@@ -1,0 +1,1714 @@
+/// Comprehensive end-to-end TCP tests for `app/live_node.blood`:
+/// - Local ephemeral `127.0.0.1:0` TCP HTTP/1.1 stand-in Blood Node handling `GET /live`,
+///   `POST /internal/schedule` (`BSCH` v1), and `POST /internal/votor-epoch` (`BBLS` v1).
+/// - Verifies `GET /live` polling, 256-turn `BSCH` v1 push, SIMD-0357 `BBLS` v1 push, and exact
+///   `X-Send-Key` authentication header on all endpoints.
+/// - Verifies next-epoch transition across mainnet boundary `488,591,990 -> 488,592,000`
+///   (epoch `1130 -> 1131`, 1 Jan 12:27 UTC), including 256-turn straddling as soon as next-epoch
+///   stakes arrive and immediate epoch-1131 `BSCH` + `BBLS` promotion at slot `488,592,000`.
+/// - Verifies node HTTP 500 outage, uptime-drop silent restart, and full TCP listener shutdown +
+///   restart on the same port immediately re-push both `/internal/schedule` and `/internal/votor-epoch`.
+/// - Verifies `SEND_KEY` never appears in any error/status string, oversized `/live` responses
+///   are rejected strictly before allocation, `chain_lock` BLS fallback works, and `stop_flag`
+///   exits within `<= 1 s`.
+namespace state_app
+
+// ============================================================================
+// Deterministic Test Fixtures & Stand-In Blood Node TCP Server
+// ============================================================================
+
+priv fn ln_test_key(tag: u8, id: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = tag
+    b[1] = (id & 0xffu64).to_u8()
+    b[2] = ((id >> 8u64) & 0xffu64).to_u8()
+    for i in 3u64..32u64 {
+        b[i] = ((tag.to_u64() * 37u64 + id * 19u64 + i * 29u64 + 7u64) & 0xffu64).to_u8()
+    }
+    codec.Key { bytes: b }
+}
+
+priv fn ln_test_bls_pk(tag: u8, id: u64) -> [u8; 48] {
+    let b: [u8; 48] = [0u8; 48]
+    b[0] = 0x80u8 | (tag & 0x3fu8)
+    b[1] = (id & 0xffu64).to_u8()
+    for i in 2u64..48u64 {
+        b[i] = ((tag.to_u64() * 43u64 + id * 13u64 + i * 17u64 + 3u64) & 0xffu64).to_u8()
+    }
+    b
+}
+
+priv fn ln_make_epoch_stakes(
+    epoch_tag: u8,
+    count: u64,
+    with_bls: bool,
+) -> Vec<bank.EpochVoteStake> {
+    let out: Vec<bank.EpochVoteStake> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let vote_pk = ln_test_key(epoch_tag, i + 1u64)
+        let node_pk = ln_test_key(epoch_tag + 0x40u8, i + 1u64)
+        let stake = (count - i) * 1_000_000_000u64
+        let bls: Option<[u8; 48]> = if with_bls {
+            .Some(ln_test_bls_pk(epoch_tag, i + 1u64))
+        } else {
+            .None
+        }
+        out.push(bank.EpochVoteStake {
+            vote_pubkey: vote_pk,
+            node_pubkey: node_pk,
+            stake,
+            bls_pubkey: bls,
+        })
+    }
+    out
+}
+
+priv fn ln_build_test_cells(
+    slot: u64,
+    epoch: u64,
+    move epoch_stakes: Vec<(u64, Vec<bank.EpochVoteStake>)>,
+    move active_bls: Option<proof.EpochBlsSet>,
+) -> (
+    evloop.PublishedCell<LiveMetaView>,
+    evloop.PublishedCell<EpochStaticView>,
+    std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) {
+    let bm = bank.BankManifest.empty()
+    bm.slot = slot
+    bm.epoch = epoch
+    bm.epoch_stakes = move epoch_stakes
+
+    let sched = leaders.LeaderScheduleCache.empty()
+    if !bm.epoch_stakes.is_empty() {
+        let ep0 = bm.epoch_stakes[0].0
+        let first_s = bank.first_slot_in_epoch(bm.epoch_schedule, ep0)
+        let slots_ep = bank.slots_in_epoch(bm.epoch_schedule, ep0)
+        sched = leaders.LeaderScheduleCache.from_epoch(ep0, first_s, slots_ep, bm.epoch_stakes[0].1.view_of())
+    }
+
+    let send_cfg = send.SendConfig.empty()
+    let cm = ChainMetaState {
+        exact: tap.ExactState.new(slot, slot),
+        mirror: ExactMirror {
+            exact_slot: slot,
+            base_slot: slot,
+            full_slot: slot,
+            tip_slot: slot,
+            runtime_keys: [],
+            runtime_seen: Map.new(),
+            blocks_above_exact: [],
+            generation: 1u64,
+            spares: [],
+        },
+        bank_state: move bm,
+        sched: move sched,
+        active_bls: move active_bls,
+        recent_blocks: [],
+        fee_oracle: rpc_chain.FeeOracle.new(),
+        proof_signer: proof.ProofSigner.from_seed([0x55u8; 32]),
+        proof_store: proof.ShredProofStore.new(),
+        send_engine: send.SendEngine.new(send_cfg, send.JitoRelay.from_send_config(send_cfg)),
+        store_exact_slot: slot,
+        snapshot_status: "ready",
+        snapshot_last_error: .None,
+        snapshot_accounts_loaded: 0u64,
+        snapshot_bytes_loaded: 0u64,
+        first_slot: slot,
+        settled_slot: slot,
+        deadline_slot: slot,
+        hist_tip_slot: slot,
+        blocks_ingested: 0u64,
+        txs_ingested: 0u64,
+        early_slots_seen: 0u64,
+        early_batches_seen: 0u64,
+        early_entries_seen: 0u64,
+        slot_aborts_seen: 0u64,
+        cached_supply: .None,
+        absent_corrected_base: 0u64,
+        last_window: tap.LastWindow.empty(0u64),
+    }
+
+    let ev_stakes: Vec<(u64, Vec<bank.EpochVoteStake>)> = Vec.with_capacity(cm.bank_state.epoch_stakes.len())
+    for i in 0u64..cm.bank_state.epoch_stakes.len() {
+        ev_stakes.push((cm.bank_state.epoch_stakes[i].0, cm.bank_state.epoch_stakes[i].1.view_of().to_vec()))
+    }
+    let ev_sched = leaders.LeaderScheduleCache {
+        epoch: cm.sched.epoch,
+        first_slot: cm.sched.first_slot,
+        leaders: cm.sched.leaders.view_of().to_vec(),
+    }
+    let mv_bank = bank.BankManifest.empty()
+    mv_bank.slot = cm.bank_state.slot
+    mv_bank.epoch = cm.bank_state.epoch
+    mv_bank.epoch_schedule = cm.bank_state.epoch_schedule
+    let mv = LiveMetaView {
+        exact: tap.ExactState.new(slot, slot),
+        bank_state: move mv_bank,
+        head_slot: slot,
+        exact_slot: slot,
+        base_slot: slot,
+        tip_slot: slot,
+        first_slot: slot,
+        settled_slot: slot,
+        deadline_slot: slot,
+        block_height: 0u64,
+        tx_count_total: 0u64,
+        latest_blockhash: .None,
+        recent_blocks: [],
+        snapshot_status: "ready",
+        snapshot_last_error: .None,
+        snapshot_accounts_loaded: 0u64,
+        snapshot_bytes_loaded: 0u64,
+        blocks_ingested: 0u64,
+        txs_ingested: 0u64,
+        identity_b58: cm.proof_signer.pubkey_base58(),
+        lost_count: 0u64,
+        exact_covers_all: true,
+        exact_lists_exact: true,
+        exact_missing_block: .None,
+        exact_step_count: 0u64,
+        exact_contiguous_slot: slot,
+        exact_full_slot: slot,
+        heal_counters: tap.HealCounters {
+            accounts: 0u64,
+            changed: 0u64,
+            closed: 0u64,
+            silent: 0u64,
+            silent_now: 0u64,
+            as_before: 0u64,
+            untold: 0u64,
+            untold_example: .None,
+        },
+        absent_corrected: 0u64,
+        last_window: tap.LastWindow.empty(0u64),
+    }
+    let ev = EpochStaticView {
+        sched: move ev_sched,
+        epoch_stakes: move ev_stakes,
+    }
+    let meta_cell = evloop.PublishedCell.new(move mv)
+    let sched_cell = evloop.PublishedCell.new(move ev)
+    let chain_lock = std.sync.Shared.new_mutex(move cm)
+    (move meta_cell, move sched_cell, move chain_lock)
+}
+
+priv struct MockRecordedPush {
+    send_key: Option<str>
+    content_type: Option<str>
+    has_content_length: bool
+    body: Vec<u8>
+}
+
+priv fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv fn clone_recorded_push(p: MockRecordedPush) -> MockRecordedPush {
+    MockRecordedPush {
+        send_key: clone_opt_str(p.send_key),
+        content_type: clone_opt_str(p.content_type),
+        has_content_length: p.has_content_length,
+        body: p.body.view_of().to_vec(),
+    }
+}
+
+priv struct MockNodeState {
+    expected_send_key: str
+    live_slot: u64
+    live_block_slot: Option<u64>
+    live_uptime: u64
+    live_node_id: str
+    live_session: str
+    live_prophet_turns: u64
+    live_prophet_updates: u64
+    live_status: u16
+    schedule_status: u16
+    votor_status: u16
+    oversized_live_mode: u8
+    echo_key_in_error: bool
+
+    live_get_count: u64
+    live_get_keys: Vec<Option<str>>
+    schedule_pushes: Vec<MockRecordedPush>
+    schedule_error_hits: u64
+    votor_pushes: Vec<MockRecordedPush>
+    auth_rejects: u64
+}
+
+priv fn MockNodeState.new(expected_send_key: str, live_slot: u64) -> MockNodeState {
+    MockNodeState {
+        expected_send_key: expected_send_key.clone(),
+        live_slot,
+        live_block_slot: .None,
+        live_uptime: 100u64,
+        live_node_id: "BloodNodeTest1111111111111111111111111111111",
+        live_session: "boot-1",
+        live_prophet_turns: 0u64,
+        live_prophet_updates: 0u64,
+        live_status: 200u16,
+        schedule_status: 200u16,
+        votor_status: 200u16,
+        oversized_live_mode: 0u8,
+        echo_key_in_error: false,
+
+        live_get_count: 0u64,
+        live_get_keys: [],
+        schedule_pushes: [],
+        schedule_error_hits: 0u64,
+        votor_pushes: [],
+        auth_rejects: 0u64,
+    }
+}
+
+priv linear struct MockServerArg {
+    listener_raw_fd: i32
+    state: std.sync.Shared<std.sync.Mutex<MockNodeState>>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_mock_server_arg(move arg: MockServerArg) needs { std.sys.Net } {
+    let MockServerArg { listener_raw_fd, state, stop_flag } = move arg
+    if listener_raw_fd >= 0i32 {
+        let fd = std.os.from_raw(listener_raw_fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sync.Shared.release_mutex(move state)
+    stop_flag.release()
+}
+
+priv fn mock_handle_conn(
+    fd: std.os.Fd,
+    state: std.sync.Shared<std.sync.Mutex<MockNodeState>>,
+) needs { std.sys.Net } {
+    let inbox = std.bytes.Bytes.with_capacity(4_096u64)
+    let req_opt = match try http.read_http_request_fd(fd, mut inbox, "127.0.0.1", 2_097_152u64) {
+        .Ok(opt) => move opt,
+        .Err(_) => return,
+    }
+    let .Some(req) = move req_opt else { return }
+
+    let send_key_hdr = req.header("x-send-key")
+    let ct_hdr = req.header("content-type")
+    let has_cl = req.header("content-length") is .Some(_)
+
+    if req.method == "GET" && req.path == "/live" {
+        let (mode, status, body_str) = state.with_mutex { mut ms =>
+            ms.live_get_count += 1u64
+            ms.live_get_keys.push(clone_opt_str(send_key_hdr))
+            if ms.oversized_live_mode == 1u8 {
+                (1u8, 200u16, "")
+            } else if ms.oversized_live_mode == 2u8 {
+                (2u8, 200u16, "")
+            } else if ms.live_status != 200u16 {
+                let err_body = if ms.echo_key_in_error {
+                    let leaked = send_key_hdr ?? ""
+                    "{\"error\":\"node down\",\"echo\":\"${leaked}\"}"
+                } else {
+                    "{\"error\":\"node unavailable\"}"
+                }
+                (0u8, ms.live_status, move err_body)
+            } else {
+                let blk_slot = ms.live_block_slot ?? ms.live_slot
+                let blocks_json = if blk_slot > 0u64 {
+                    let bh_b58 = codec.key_to_base58(ln_test_key(0x99u8, 1u64))
+                    let leader_b58 = codec.key_to_base58(ln_test_key(0x21u8, 7u64))
+                    let parent_s = blk_slot.saturating_sub(1u64)
+                    "[[${blk_slot},\"${bh_b58}\",[1,\"${leader_b58}\",14],64,100,120,1750000000000,25,${parent_s}]]"
+                } else {
+                    "[]"
+                }
+                let json = "{\"me\":\"${ms.live_node_id}\",\"session\":\"${ms.live_session}\",\"up\":${ms.live_uptime},\"slot\":${ms.live_slot},\"prophet\":{\"turns\":${ms.live_prophet_turns},\"updates\":${ms.live_prophet_updates}},\"blocks\":${blocks_json}}"
+                (0u8, 200u16, move json)
+            }
+        }
+        if mode == 1u8 {
+            // Advertise an absurd Content-Length without sending a huge body to test pre-allocation rejection.
+            let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n"
+            let _ = try http.write_all_fd(fd, raw)
+            return
+        }
+        if mode == 2u8 {
+            // Close-delimited oversized body (8,192 bytes).
+            let raw = std.bytes.Bytes.with_capacity(8_300u64)
+            raw.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
+            for _ in 0u64..8_192u64 {
+                raw.push_byte('X')
+            }
+            let _ = try http.write_all_fd(fd, raw.view_of())
+            return
+        }
+        let resp = http.HttpResponse.json(status, std.bytes.of_str(body_str))
+        let _ = try http.write_all_fd(fd, http.encode_http_response(resp, false))
+        return
+    }
+
+    if req.method == "POST" && req.path == "/internal/schedule" {
+        if !has_cl {
+            let resp = http.HttpResponse.json(411u16, b"{}".to_vec())
+            let _ = try http.write_all_fd(fd, http.encode_http_response(resp, false))
+            return
+        }
+        let resp = state.with_mutex { mut ms =>
+            let provided = send_key_hdr ?? ""
+            if !ms.expected_send_key.is_empty() && provided != ms.expected_send_key {
+                ms.auth_rejects += 1u64
+                return http.HttpResponse.json(401u16, b"{}".to_vec())
+            }
+            if ms.schedule_status != 200u16 {
+                ms.schedule_error_hits += 1u64
+                let err_body = if ms.echo_key_in_error {
+                    "{\"error\":\"sched err\",\"echo\":\"${provided}\"}"
+                } else {
+                    "{\"error\":\"sched unavailable\"}"
+                }
+                return http.HttpResponse.json(ms.schedule_status, std.bytes.of_str(err_body))
+            }
+            match try leaders.decode_bsch_v1(req.body.view_of()) {
+                .Ok((ep, strict, turns)) => {
+                    ms.live_prophet_turns = turns.len()
+                    ms.live_prophet_updates += 1u64
+                    ms.schedule_pushes.push(MockRecordedPush {
+                        send_key: clone_opt_str(send_key_hdr),
+                        content_type: clone_opt_str(ct_hdr),
+                        has_content_length: has_cl,
+                        body: req.body.view_of().to_vec(),
+                    })
+                    let strict_s = if strict { "true" } else { "false" }
+                    let ack = "{\"ok\":true,\"epoch\":${ep},\"turns\":${turns.len()},\"strict\":${strict_s},\"updates\":${ms.live_prophet_updates}}"
+                    http.HttpResponse.json(200u16, std.bytes.of_str(ack))
+                },
+                .Err(_) => http.HttpResponse.json(400u16, b"{\"ok\":false}".to_vec()),
+            }
+        }
+        let _ = try http.write_all_fd(fd, http.encode_http_response(resp, false))
+        return
+    }
+
+    if req.method == "POST" && req.path == "/internal/votor-epoch" {
+        if !has_cl {
+            let resp = http.HttpResponse.json(411u16, b"{}".to_vec())
+            let _ = try http.write_all_fd(fd, http.encode_http_response(resp, false))
+            return
+        }
+        let resp = state.with_mutex { mut ms =>
+            let provided = send_key_hdr ?? ""
+            if !ms.expected_send_key.is_empty() && provided != ms.expected_send_key {
+                ms.auth_rejects += 1u64
+                return http.HttpResponse.json(401u16, b"{}".to_vec())
+            }
+            if ms.votor_status != 200u16 {
+                let err_body = if ms.echo_key_in_error {
+                    "{\"error\":\"votor err\",\"echo\":\"${provided}\"}"
+                } else {
+                    "{\"error\":\"votor unavailable\"}"
+                }
+                return http.HttpResponse.json(ms.votor_status, std.bytes.of_str(err_body))
+            }
+            match try bank.decode_bbls_v1(req.body.view_of()) {
+                .Ok((ep, vals)) => {
+                    if vals.is_empty() {
+                        return http.HttpResponse.json(400u16, b"{\"ok\":false}".to_vec())
+                    }
+                    ms.votor_pushes.push(MockRecordedPush {
+                        send_key: clone_opt_str(send_key_hdr),
+                        content_type: clone_opt_str(ct_hdr),
+                        has_content_length: has_cl,
+                        body: req.body.view_of().to_vec(),
+                    })
+                    let ack = "{\"ok\":true,\"epoch\":${ep},\"validators\":${vals.len()}}"
+                    http.HttpResponse.json(200u16, std.bytes.of_str(ack))
+                },
+                .Err(_) => http.HttpResponse.json(400u16, b"{\"ok\":false}".to_vec()),
+            }
+        }
+        let _ = try http.write_all_fd(fd, http.encode_http_response(resp, false))
+        return
+    }
+
+    let nf = http.HttpResponse.json(404u16, b"{\"error\":\"not found\"}".to_vec())
+    let _ = try http.write_all_fd(fd, http.encode_http_response(nf, false))
+}
+
+priv fn mock_server_entry(move arg: MockServerArg) -> u64 needs { std.sys.Net } {
+    let MockServerArg { listener_raw_fd, state, stop_flag } = move arg
+    let listener = std.os.from_raw(listener_raw_fd)
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Shared.release_mutex(move state)
+    defer stop_flag.release()
+
+    let served: u64 = 0u64
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    while !stop_flag.is_stopped() {
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(client) => {
+                let _ = try std.sys.Net.set_nonblocking(client, false)
+                mock_handle_conn(client, state)
+                std.sys.Net.close_quiet(move client)
+                served += 1u64
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    ln_wait_slice_ns(5_000_000u64)
+                } else {
+                    ln_wait_slice_ns(10_000_000u64)
+                }
+            },
+        }
+    }
+    served
+}
+
+priv fn ln_spawn_mock_node(
+    port: u16,
+    state: std.sync.Shared<std.sync.Mutex<MockNodeState>>,
+    stop_flag: evloop.StopFlag,
+) -> (u16, std.sys.Thread<u64>) needs { std.sys.Net, std.sys.Threads } fails { http.HttpError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 })?
+    } catch {
+        e => fail http.HttpError.Io { msg: "${e.kind}" },
+    }
+    let actual_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail http.HttpError.Io { msg: "${e.kind}" }
+        },
+    }
+    let arg = MockServerArg {
+        listener_raw_fd: std.os.into_raw(move listener),
+        state: state.share(),
+        stop_flag: stop_flag.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("mock-node"), stack_bytes: .None },
+        mock_server_entry,
+    ) {
+        .Ok(t) => (actual_port, move t),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            release_mock_server_arg(move ret)
+            fail http.HttpError.Io { msg: "failed spawning mock node thread" }
+        },
+    }
+}
+
+priv fn ln_wait_for_pushes(
+    state: std.sync.Shared<std.sync.Mutex<MockNodeState>>,
+    min_sched: u64,
+    min_votor: u64,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    loop {
+        let (sc, vc) = state.with_mutex { ms => (ms.schedule_pushes.len(), ms.votor_pushes.len()) }
+        if sc >= min_sched && vc >= min_votor {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        ln_wait_slice_ns(10_000_000u64)
+    }
+}
+
+priv fn ln_wait_for_live_gets(
+    state: std.sync.Shared<std.sync.Mutex<MockNodeState>>,
+    min_gets: u64,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    loop {
+        let cnt = state.with_mutex { ms => ms.live_get_count }
+        if cnt >= min_gets {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        ln_wait_slice_ns(10_000_000u64)
+    }
+}
+
+priv fn ln_fast_timing(max_body: u64) -> LiveNodeTiming {
+    LiveNodeTiming {
+        live_poll_ms: 80u64,
+        schedule_push_ms: 60_000u64,
+        connect_timeout_ms: 400u64,
+        io_timeout_ms: 1_500u64,
+        live_max_body_bytes: max_body,
+    }
+}
+
+// ============================================================================
+// Test 1: Empty NODE_URL returns None; URL & /live JSON parser validation
+// ============================================================================
+
+test "live-node returns None when NODE_URL is empty and validates URL and /live JSON parsing" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (meta_cell, sched_cell, chain_lock) = ln_build_test_cells(0u64, 0u64, [], .None)
+        let stop_flag = evloop.StopFlag.new()
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move chain_lock)
+        defer stop_flag.release()
+
+        let cfg_empty = ServerConfig.default_with_dir("")
+        cfg_empty.node_url = ""
+        match start_live_node_feeder(cfg_empty, meta_cell, sched_cell, chain_lock, stop_flag) {
+            .None => {},
+            .Some(t) => {
+                stop_flag.trigger()
+                let _ = t.join()
+                assert false
+            },
+        }
+
+        let cfg_ws = ServerConfig.default_with_dir("")
+        cfg_ws.node_url = "   \t  "
+        match start_live_node_feeder(cfg_ws, meta_cell, sched_cell, chain_lock, stop_flag) {
+            .None => {},
+            .Some(t) => {
+                stop_flag.trigger()
+                let _ = t.join()
+                assert false
+            },
+        }
+
+        // Valid NODE_URL forms.
+        let ep1 = parse_live_node_url("http://127.0.0.1:8080")
+        assert ep1 is .Ok(e) && e.host == "127.0.0.1" && e.port == 8080u16 && e.base_path == "" && e.path_for("/live") == "/live"
+
+        let ep2 = parse_live_node_url("http://127.0.0.1:4790/node/")
+        assert ep2 is .Ok(e) && e.host == "127.0.0.1" && e.port == 4790u16 && e.base_path == "/node" && e.path_for("/internal/schedule") == "/node/internal/schedule"
+
+        let ep3 = parse_live_node_url("http://localhost:8080/")
+        assert ep3 is .Ok(e) && e.host == "localhost" && e.port == 8080u16
+
+        let ep4 = parse_live_node_url("http://[::1]:8080")
+        assert ep4 is .Ok(e) && e.host == "::1" && e.port == 8080u16
+
+        let ep5 = parse_live_node_url("127.0.0.1:9090")
+        assert ep5 is .Ok(e) && e.host == "127.0.0.1" && e.port == 9090u16
+
+        // Rejected NODE_URL forms.
+        assert parse_live_node_url("https://127.0.0.1:8080") is .Err(_)
+        assert parse_live_node_url("http://user:pass@127.0.0.1:8080") is .Err(_)
+        assert parse_live_node_url("http://127.0.0.1:0") is .Err(_)
+        assert parse_live_node_url("http://127.0.0.1:8080?x=1") is .Err(_)
+        assert parse_live_node_url("http://127.0.0.1:8080\r\nX-Evil: 1") is .Err(_)
+
+        // Realistic Blood Node `/live` payload with tuple `blocks`, `block`, `up`, `me`, and `prophet`.
+        let leader_pk = ln_test_key(0x21u8, 7u64)
+        let leader_b58 = codec.key_to_base58(leader_pk)
+        let bh_b58 = codec.key_to_base58(ln_test_key(0x99u8, 1u64))
+        let live_json = "{\"me\":\"NodeId111\",\"up\":42,\"slot\":488591980,\"prophet\":{\"epoch\":1130,\"turns\":0,\"updates\":0},\"blocks\":[[488591988,\"${bh_b58}\",[1,\"${leader_b58}\",14],64,100,120,1750000000000,25,488591987]],\"block\":{\"slot\":488591990,\"phase\":\"passed\",\"leader\":[2,\"${leader_b58}\",14]}}"
+        let obs_res = parse_live_node_observation(live_json)
+        assert obs_res is .Ok(_)
+        let .Ok(obs) = move obs_res else { return }
+        assert obs.slot == 488_591_990u64
+        assert obs.uptime_secs == .Some(42u64)
+        assert obs.node_id == .Some("NodeId111")
+        assert obs.lacks_schedule
+        assert obs.prophet_turns == .Some(0u64)
+        assert obs.prophet_updates == .Some(0u64)
+        assert obs.blocks.len() == 2u64
+        assert obs.blocks[0].0 == 488_591_988u64 && obs.blocks[0].1 == leader_pk
+        assert obs.blocks[1].0 == 488_591_990u64 && obs.blocks[1].1 == leader_pk
+    }
+}
+
+// ============================================================================
+// Test 2: Production `start_live_node_feeder`: GET /live, 256-turn BSCH v1,
+//         BBLS v1, exact X-Send-Key header, and <= 1s clean shutdown
+// ============================================================================
+
+test "live-node polls GET /live, pushes 256-turn BSCH v1 and BBLS v1 with X-Send-Key, and exits <= 1s" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let secret_key = "live-node-send-key-exact-42a9"
+        let epoch: u64 = 1_130u64
+        let live_slot: u64 = 488_500_000u64 // well inside epoch 1130
+        let cur_turn: u64 = live_slot / 4u64
+        let stakes_1130 = ln_make_epoch_stakes(0x11u8, 4u64, true)
+        let expected_sched = leaders.compute_epoch_leader_schedule_checked(
+            epoch,
+            leaders.DEFAULT_SLOTS_PER_EPOCH,
+            epoch * leaders.DEFAULT_SLOTS_PER_EPOCH,
+            stakes_1130.view_of(),
+        )?
+
+        let (meta_cell, sched_cell, chain_lock) = ln_build_test_cells(
+            488_499_900u64,
+            epoch,
+            [(epoch, move stakes_1130)],
+            .None,
+        )
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+        let mock_stop = evloop.StopFlag.new()
+        defer mock_stop.release()
+        let mock_state = std.sync.Shared.new_mutex(MockNodeState.new(secret_key, live_slot))
+        defer std.sync.Shared.release_mutex(move mock_state)
+
+        let (port, mock_thread) = ln_spawn_mock_node(0u16, mock_state, mock_stop)?
+        defer {
+            mock_stop.trigger()
+            let _ = mock_thread.join()
+        }
+
+        let cfg = ServerConfig.default_with_dir("")
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = secret_key.clone()
+
+        // Invoke exact production entrypoint `start_live_node_feeder`.
+        let feeder_opt = start_live_node_feeder(cfg, meta_cell, sched_cell, chain_lock, stop_flag)
+        let .Some(feeder_thread) = move feeder_opt else {
+            assert false
+            return
+        }
+
+        let got_pushes = ln_wait_for_pushes(mock_state, 1u64, 1u64, 3_000u64)
+        // Let the feeder finish reading the 200 OK ack before stopping.
+        ln_wait_slice_ns(40_000_000u64)
+
+        // Verify stop_flag shuts down the thread cleanly within <= 1 s.
+        let t_stop0 = std.sys.Clock.now()
+        stop_flag.trigger()
+        let pushes_ok = feeder_thread.join()
+        let stop_elapsed_ms = std.sys.Clock.now().saturating_sub(t_stop0) / 1_000_000u64
+        assert got_pushes
+        assert stop_elapsed_ms <= 1_000u64
+        assert pushes_ok >= 2u64
+
+        let (live_gets, first_live_key, auth_rejects, sched_push, votor_push) = mock_state.with_mutex { ms =>
+            let k0: Option<str> = if ms.live_get_keys.is_empty() { .None } else { clone_opt_str(ms.live_get_keys[0]) }
+            (
+                ms.live_get_count,
+                move k0,
+                ms.auth_rejects,
+                clone_recorded_push(ms.schedule_pushes[0]),
+                clone_recorded_push(ms.votor_pushes[0]),
+            )
+        }
+
+        // Verify GET /live carried X-Send-Key and zero auth rejections occurred.
+        assert live_gets >= 1u64
+        assert first_live_key == .Some(secret_key.clone())
+        assert auth_rejects == 0u64
+
+        // Verify POST /internal/schedule carried exact X-Send-Key, Content-Length, and valid 256-turn BSCH v1!
+        assert sched_push.send_key == .Some(secret_key.clone())
+        assert sched_push.content_type == .Some("application/octet-stream")
+        assert sched_push.has_content_length
+        let (bsch_ep, bsch_strict, bsch_turns) = leaders.decode_bsch_v1(sched_push.body.view_of())?
+        assert bsch_ep == epoch
+        assert bsch_strict
+        assert bsch_turns.len() == 256u64
+        let .Some((exp_leader, exp_stake)) = expected_sched.leader_for_turn(cur_turn) else {
+            assert false
+            return
+        }
+        let found_cur = false
+        for i in 0u64..bsch_turns.len() {
+            if bsch_turns[i].0 == cur_turn {
+                assert bsch_turns[i].1 == exp_leader
+                assert bsch_turns[i].2 == exp_stake
+                found_cur = true
+            }
+        }
+        assert found_cur
+
+        // Verify POST /internal/votor-epoch carried exact X-Send-Key, Content-Length, and valid BBLS v1!
+        assert votor_push.send_key == .Some(secret_key.clone())
+        assert votor_push.content_type == .Some("application/octet-stream")
+        assert votor_push.has_content_length
+        let (bbls_ep, bbls_vals) = bank.decode_bbls_v1(votor_push.body.view_of())?
+        assert bbls_ep == epoch
+        assert bbls_vals.len() == 4u64
+        assert bbls_vals[0].stake == 4_000_000_000u64
+        assert bbls_vals[3].stake == 1_000_000_000u64
+    }
+}
+
+// ============================================================================
+// Test 3: Epoch boundary transition 488,591,990 -> 488,592,000 (epoch 1130 -> 1131)
+//         - Immediate straddling BSCH v1 push when next-epoch stakes arrive
+//         - Immediate epoch-1131 BSCH v1 + BBLS v1 push when slot crosses 488,592,000
+// ============================================================================
+
+test "live-node straddles epoch boundary 488591990->488592000 and pushes next-epoch BSCH and BBLS immediately" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let secret_key = "epoch-rollover-key-1131"
+        let ep_cur: u64 = 1_130u64
+        let ep_next: u64 = 1_131u64
+        let slot_before: u64 = 488_591_990u64 // epoch 1130, turn 122_147_997 (3 turns left!)
+        let slot_after: u64 = 488_592_000u64  // epoch 1131, turn 122_148_000 (first slot of epoch 1131!)
+        let last_turn_1130: u64 = 122_147_999u64
+        let first_turn_1131: u64 = 122_148_000u64
+
+        let stakes_1130 = ln_make_epoch_stakes(0x21u8, 3u64, true)
+        let stakes_1131 = ln_make_epoch_stakes(0x31u8, 4u64, true)
+
+        let exp_1130 = leaders.compute_epoch_leader_schedule_checked(
+            ep_cur,
+            leaders.DEFAULT_SLOTS_PER_EPOCH,
+            ep_cur * leaders.DEFAULT_SLOTS_PER_EPOCH,
+            stakes_1130.view_of(),
+        )?
+        let exp_1131 = leaders.compute_epoch_leader_schedule_checked(
+            ep_next,
+            leaders.DEFAULT_SLOTS_PER_EPOCH,
+            ep_next * leaders.DEFAULT_SLOTS_PER_EPOCH,
+            stakes_1131.view_of(),
+        )?
+
+        let init_stakes_1130 = stakes_1130.view_of().to_vec()
+        let (meta_cell, sched_cell, chain_lock) = ln_build_test_cells(
+            slot_before,
+            ep_cur,
+            [(ep_cur, move init_stakes_1130)],
+            .None,
+        )
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+        let mock_stop = evloop.StopFlag.new()
+        defer mock_stop.release()
+        let mock_state = std.sync.Shared.new_mutex(MockNodeState.new(secret_key, slot_before))
+        defer std.sync.Shared.release_mutex(move mock_state)
+
+        let (port, mock_thread) = ln_spawn_mock_node(0u16, mock_state, mock_stop)?
+        defer {
+            mock_stop.trigger()
+            let _ = mock_thread.join()
+        }
+
+        let cfg = ServerConfig.default_with_dir("")
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = secret_key.clone()
+
+        let feeder_opt = start_live_node_feeder_with_timing(
+            cfg,
+            meta_cell,
+            sched_cell,
+            chain_lock,
+            stop_flag,
+            ln_fast_timing(LIVE_MAX_BODY_BYTES),
+        )
+        let .Some(feeder_thread) = move feeder_opt else {
+            assert false
+            return
+        }
+        defer {
+            stop_flag.trigger()
+            let _ = feeder_thread.join()
+        }
+
+        // Phase 1: Only epoch 1130 stakes exist at slot 488,591,990.
+        assert ln_wait_for_pushes(mock_state, 1u64, 1u64, 3_000u64)
+        let (p1_sched, p1_votor) = mock_state.with_mutex { ms =>
+            (clone_recorded_push(ms.schedule_pushes[0]), clone_recorded_push(ms.votor_pushes[0]))
+        }
+        let (p1_ep, _, p1_turns) = leaders.decode_bsch_v1(p1_sched.body.view_of())?
+        assert p1_ep == ep_cur
+        assert p1_turns[p1_turns.len() - 1u64].0 == last_turn_1130
+        let (p1_bls_ep, p1_bls_vals) = bank.decode_bbls_v1(p1_votor.body.view_of())?
+        assert p1_bls_ep == ep_cur
+        assert p1_bls_vals.len() == 3u64
+
+        // Phase 2: Layer arrives with BOTH epoch 1130 and next-epoch 1131 stakes while slot is still 488,591,990!
+        let next_sc = leaders.LeaderScheduleCache.from_epoch(
+            ep_cur,
+            ep_cur * leaders.DEFAULT_SLOTS_PER_EPOCH,
+            leaders.DEFAULT_SLOTS_PER_EPOCH,
+            stakes_1130.view_of(),
+        )
+        sched_cell.swap(EpochStaticView {
+            sched: move next_sc,
+            epoch_stakes: [
+                (ep_cur, stakes_1130.view_of().to_vec()),
+                (ep_next, stakes_1131.view_of().to_vec()),
+            ],
+        })
+
+        // Must immediately push a 256-turn BSCH v1 straddling 1130 -> 1131 (without waiting 60s)!
+        assert ln_wait_for_pushes(mock_state, 2u64, 1u64, 2_000u64)
+        let (p2_sched, p2_votor_cnt) = mock_state.with_mutex { ms =>
+            (clone_recorded_push(ms.schedule_pushes[ms.schedule_pushes.len() - 1u64]), ms.votor_pushes.len())
+        }
+        // BBLS must NOT overwrite epoch 1130 prematurely before slot reaches 488,592,000!
+        assert p2_votor_cnt == 1u64
+        let (p2_ep, p2_strict, p2_turns) = leaders.decode_bsch_v1(p2_sched.body.view_of())?
+        assert p2_ep == ep_cur
+        assert p2_strict
+        assert p2_turns.len() == 256u64
+        let .Some((exp_last_1130, _)) = exp_1130.leader_for_turn(last_turn_1130) else { assert false; return }
+        let .Some((exp_first_1131, exp_stake_1131)) = exp_1131.leader_for_turn(first_turn_1131) else { assert false; return }
+        let saw_last_1130 = false
+        let saw_first_1131 = false
+        for i in 0u64..p2_turns.len() {
+            if p2_turns[i].0 == last_turn_1130 {
+                assert p2_turns[i].1 == exp_last_1130
+                saw_last_1130 = true
+            }
+            if p2_turns[i].0 == first_turn_1131 {
+                assert p2_turns[i].1 == exp_first_1131
+                assert p2_turns[i].2 == exp_stake_1131
+                saw_first_1131 = true
+            }
+        }
+        assert saw_last_1130 && saw_first_1131
+
+        // Phase 3: Network crosses epoch boundary -> slot 488,592,000 (epoch 1131)!
+        let before_s3 = mock_state.with_mutex { mut ms =>
+            ms.live_slot = slot_after
+            ms.live_uptime += 2u64
+            ms.schedule_pushes.len()
+        }
+        // Must IMMEDIATELY push epoch-1131 BSCH v1 AND epoch-1131 BBLS v1!
+        assert ln_wait_for_pushes(mock_state, before_s3 + 1u64, 2u64, 2_000u64)
+        let (p3_sched, p3_votor) = mock_state.with_mutex { ms =>
+            (
+                clone_recorded_push(ms.schedule_pushes[ms.schedule_pushes.len() - 1u64]),
+                clone_recorded_push(ms.votor_pushes[ms.votor_pushes.len() - 1u64]),
+            )
+        }
+        let (p3_ep, p3_strict, p3_turns) = leaders.decode_bsch_v1(p3_sched.body.view_of())?
+        assert p3_ep == ep_next
+        assert p3_strict
+        assert p3_turns.len() == 256u64
+        let saw_ep1131_turn = false
+        for i in 0u64..p3_turns.len() {
+            if p3_turns[i].0 == first_turn_1131 {
+                assert p3_turns[i].1 == exp_first_1131
+                saw_ep1131_turn = true
+            }
+        }
+        assert saw_ep1131_turn
+
+        let (p3_bls_ep, p3_bls_vals) = bank.decode_bbls_v1(p3_votor.body.view_of())?
+        assert p3_bls_ep == ep_next
+        assert p3_bls_vals.len() == 4u64
+        assert p3_bls_vals[0].bls_pubkey == .Some(ln_test_bls_pk(0x31u8, 1u64))
+    }
+}
+
+// ============================================================================
+// Test 4: Node outage (HTTP 500), silent uptime-drop restart, and full TCP
+//         disconnect + restart on same port all trigger immediate BSCH & BBLS re-push
+// ============================================================================
+
+test "live-node survives HTTP 500 outage, uptime-drop restart, and full TCP restart with immediate re-push" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let secret_key = "restart-recovery-key-77"
+        let epoch: u64 = 1_130u64
+        let live_slot: u64 = 488_510_000u64
+        let stakes = ln_make_epoch_stakes(0x41u8, 3u64, true)
+
+        let (meta_cell, sched_cell, chain_lock) = ln_build_test_cells(
+            live_slot,
+            epoch,
+            [(epoch, move stakes)],
+            .None,
+        )
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+        let mock_stop1 = evloop.StopFlag.new()
+        defer mock_stop1.release()
+        let mock_state = std.sync.Shared.new_mutex(MockNodeState.new(secret_key, live_slot))
+        defer std.sync.Shared.release_mutex(move mock_state)
+
+        let (port, mock_thread1) = ln_spawn_mock_node(0u16, mock_state, mock_stop1)?
+
+        let cfg = ServerConfig.default_with_dir("")
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = secret_key.clone()
+
+        let feeder_opt = start_live_node_feeder_with_timing(
+            cfg,
+            meta_cell,
+            sched_cell,
+            chain_lock,
+            stop_flag,
+            ln_fast_timing(LIVE_MAX_BODY_BYTES),
+        )
+        let .Some(feeder_thread) = move feeder_opt else {
+            mock_stop1.trigger()
+            let _ = mock_thread1.join()
+            assert false
+            return
+        }
+
+        // Initial startup push succeeds.
+        assert ln_wait_for_pushes(mock_state, 1u64, 1u64, 3_000u64)
+
+        // Phase A: HTTP 500 outage on `/live` for >= 2 polls, then node recovers.
+        let gets_before_500 = mock_state.with_mutex { mut ms =>
+            ms.live_status = 500u16
+            ms.live_get_count
+        }
+        assert ln_wait_for_live_gets(mock_state, gets_before_500 + 2u64, 2_000u64)
+        let (sc_a, vc_a) = mock_state.with_mutex { mut ms =>
+            ms.live_status = 200u16
+            ms.live_uptime = 1u64
+            ms.live_session = "boot-2"
+            ms.live_prophet_turns = 0u64
+            ms.live_prophet_updates = 0u64
+            (ms.schedule_pushes.len(), ms.votor_pushes.len())
+        }
+        assert ln_wait_for_pushes(mock_state, sc_a + 1u64, vc_a + 1u64, 2_000u64)
+
+        // Phase B: Instant restart between polls (zero failed polls, uptime drops 50 -> 1).
+        let (sc_b, vc_b) = mock_state.with_mutex { mut ms =>
+            ms.live_uptime = 50u64
+            (ms.schedule_pushes.len(), ms.votor_pushes.len())
+        }
+        let gets_at_50 = mock_state.with_mutex { ms => ms.live_get_count }
+        assert ln_wait_for_live_gets(mock_state, gets_at_50 + 2u64, 2_000u64)
+        mock_state.with_mutex { mut ms =>
+            ms.live_uptime = 1u64
+            ms.live_session = "boot-3"
+            ms.live_prophet_turns = 0u64
+            ms.live_prophet_updates = 0u64
+        }
+        assert ln_wait_for_pushes(mock_state, sc_b + 1u64, vc_b + 1u64, 2_000u64)
+
+        // Phase C: Real TCP socket shutdown (ECONNREFUSED outage) + fresh node restart on same port!
+        mock_stop1.trigger()
+        let _ = mock_thread1.join()
+        // Wait across ~250 ms while port is completely closed so feeder experiences ECONNREFUSED.
+        ln_wait_slice_ns(250_000_000u64)
+
+        let (sc_c, vc_c) = mock_state.with_mutex { mut ms =>
+            ms.live_uptime = 0u64
+            ms.live_session = "boot-4"
+            ms.live_prophet_turns = 0u64
+            ms.live_prophet_updates = 0u64
+            (ms.schedule_pushes.len(), ms.votor_pushes.len())
+        }
+        let mock_stop2 = evloop.StopFlag.new()
+        defer mock_stop2.release()
+        let spawn2 = try ln_spawn_mock_node(port, mock_state, mock_stop2)
+        let .Ok((port2, mock_thread2)) = move spawn2 else {
+            stop_flag.trigger()
+            let _ = feeder_thread.join()
+            assert false
+            return
+        }
+        defer {
+            mock_stop2.trigger()
+            let _ = mock_thread2.join()
+        }
+        assert port2 == port
+        let got_c = ln_wait_for_pushes(mock_state, sc_c + 1u64, vc_c + 1u64, 3_000u64)
+        // Allow the 200 OK ack of the final push to roundtrip before triggering stop.
+        ln_wait_slice_ns(40_000_000u64)
+
+        let t0 = std.sys.Clock.now()
+        stop_flag.trigger()
+        let total_ok = feeder_thread.join()
+        let elapsed_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000u64
+        assert got_c
+        assert elapsed_ms <= 1_000u64
+        assert total_ok >= 8u64
+
+        let (final_sc, final_vc, last_sched, last_votor) = mock_state.with_mutex { ms =>
+            (
+                ms.schedule_pushes.len(),
+                ms.votor_pushes.len(),
+                clone_recorded_push(ms.schedule_pushes[ms.schedule_pushes.len() - 1u64]),
+                clone_recorded_push(ms.votor_pushes[ms.votor_pushes.len() - 1u64]),
+            )
+        }
+        assert final_sc >= 4u64 && final_vc >= 4u64
+        assert last_sched.send_key == .Some(secret_key.clone())
+        assert last_votor.send_key == .Some(secret_key.clone())
+        let (re_ep, re_strict, re_turns) = leaders.decode_bsch_v1(last_sched.body.view_of())?
+        assert re_ep == epoch && re_strict && re_turns.len() == 256u64
+        let (re_bls_ep, re_bls_vals) = bank.decode_bbls_v1(last_votor.body.view_of())?
+        assert re_bls_ep == epoch && re_bls_vals.len() == 3u64
+    }
+}
+
+// ============================================================================
+// Test 5: Strict pre-allocation oversized `/live` rejection & zero SEND_KEY leakage
+// ============================================================================
+
+test "live-node rejects oversized /live responses safely and never leaks SEND_KEY in error strings" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let secret_key = "TOP_SECRET_SEND_KEY_DO_NOT_LOG_7f3a9c"
+        let epoch: u64 = 1_130u64
+        let live_slot: u64 = 488_520_000u64
+        let stakes = ln_make_epoch_stakes(0x51u8, 2u64, true)
+
+        let (meta_cell, sched_cell, chain_lock) = ln_build_test_cells(
+            live_slot,
+            epoch,
+            [(epoch, move stakes)],
+            .None,
+        )
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+        let mock_stop = evloop.StopFlag.new()
+        defer mock_stop.release()
+        let mock_state = std.sync.Shared.new_mutex(MockNodeState.new(secret_key, live_slot))
+        defer std.sync.Shared.release_mutex(move mock_state)
+
+        let (port, mock_thread) = ln_spawn_mock_node(0u16, mock_state, mock_stop)?
+        defer {
+            mock_stop.trigger()
+            let _ = mock_thread.join()
+        }
+
+        let ep = match parse_live_node_url("http://127.0.0.1:${port}") {
+            .Ok(e) => move e,
+            .Err(_) => { assert false; return },
+        }
+
+        // 1. Oversized Content-Length (99,999,999 bytes) rejected immediately BEFORE body allocation!
+        mock_state.with_mutex { mut ms => ms.oversized_live_mode = 1u8 }
+        let res_cl = try live_http_exchange(
+            ep,
+            "GET",
+            "/live",
+            "",
+            [],
+            secret_key,
+            4_096u64,
+            500u64,
+            1_000u64,
+            stop_flag,
+        )
+        assert res_cl is .Err(LiveHttpError.ResponseTooLarge { .. })
+        if res_cl is .Err(err) {
+            let msg = err.message()
+            assert !msg.contains(secret_key)
+        }
+
+        // 2. Close-delimited oversized body (8,192 bytes > 4,096 byte cap) rejected safely!
+        mock_state.with_mutex { mut ms => ms.oversized_live_mode = 2u8 }
+        let res_eof = try live_http_exchange(
+            ep,
+            "GET",
+            "/live",
+            "",
+            [],
+            secret_key,
+            4_096u64,
+            500u64,
+            1_000u64,
+            stop_flag,
+        )
+        assert res_eof is .Err(LiveHttpError.ResponseTooLarge { .. })
+        if res_eof is .Err(err) {
+            assert !err.message().contains(secret_key)
+        }
+
+        // 3. Parser-level size guard rejects oversized buffer cleanly.
+        let big_buf = Vec.filled(5_000u64, 0x20u8)
+        let parse_big = parse_live_node_observation_bounded(big_buf.view_of(), 4_096u64)
+        assert parse_big is .Err(_)
+
+        // 4. Even when a misconfigured server echoes X-Send-Key in a 500 error body, our
+        //    formatted error strings NEVER contain SEND_KEY!
+        mock_state.with_mutex { mut ms =>
+            ms.oversized_live_mode = 0u8
+            ms.live_status = 500u16
+            ms.echo_key_in_error = true
+        }
+        let res_500 = try live_http_exchange(
+            ep,
+            "GET",
+            "/live",
+            "",
+            [],
+            secret_key,
+            4_096u64,
+            500u64,
+            1_000u64,
+            stop_flag,
+        )
+        assert res_500 is .Ok(r) && r.status == 500u16
+        let status_err = format_live_http_status_error("GET", "/live", 500u16)
+        assert !status_err.contains(secret_key)
+        let sched_err = format_live_http_status_error("POST", "/internal/schedule", 401u16)
+        assert !sched_err.contains(secret_key)
+        let votor_err = format_live_http_status_error("POST", "/internal/votor-epoch", 403u16)
+        assert !votor_err.contains(secret_key)
+
+        // 5. Connect-failed error string never contains SEND_KEY.
+        let closed_srv = http.HttpServer.bind_tcp("127.0.0.1", 0u16, 4_096u64)?
+        let dead_port = closed_srv.port
+        http.HttpServer.close(move closed_srv)
+        let dead_ep = LiveNodeEndpoint { host: "127.0.0.1", port: dead_port, base_path: "" }
+        let res_dead = try live_http_exchange(
+            dead_ep,
+            "GET",
+            "/live",
+            "",
+            [],
+            secret_key,
+            4_096u64,
+            300u64,
+            500u64,
+            stop_flag,
+        )
+        assert res_dead is .Err(LiveHttpError.ConnectFailed { .. })
+        if res_dead is .Err(err) {
+            assert !err.message().contains(secret_key)
+        }
+
+        // 6. Live thread survives oversized `/live` responses and recovers cleanly once `/live` normalizes!
+        mock_state.with_mutex { mut ms =>
+            ms.oversized_live_mode = 1u8
+            ms.live_status = 200u16
+        }
+        let cfg = ServerConfig.default_with_dir("")
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = secret_key.clone()
+        let feeder_opt = start_live_node_feeder_with_timing(
+            cfg,
+            meta_cell,
+            sched_cell,
+            chain_lock,
+            stop_flag,
+            ln_fast_timing(4_096u64),
+        )
+        let .Some(feeder_thread) = move feeder_opt else {
+            assert false
+            return
+        }
+
+        let gets_over = mock_state.with_mutex { ms => ms.live_get_count }
+        let saw_over = ln_wait_for_live_gets(mock_state, gets_over + 2u64, 2_000u64)
+        // Zero pushes happened while `/live` was oversized.
+        let zero_pushes = mock_state.with_mutex { ms => ms.schedule_pushes.len() == 0u64 && ms.votor_pushes.len() == 0u64 }
+
+        // Restore normal `/live` response -> feeder immediately recovers and pushes both!
+        mock_state.with_mutex { mut ms => ms.oversized_live_mode = 0u8 }
+        let recovered = ln_wait_for_pushes(mock_state, 1u64, 1u64, 2_000u64)
+
+        let t0 = std.sys.Clock.now()
+        stop_flag.trigger()
+        let _ = feeder_thread.join()
+        let elapsed_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000u64
+        assert saw_over
+        assert zero_pushes
+        assert recovered
+        assert elapsed_ms <= 1_000u64
+    }
+}
+
+// ============================================================================
+// Test 6: `chain_lock` `active_bls` fallback & live BLS rotation push
+// ============================================================================
+
+test "live-node uses chain_lock active_bls fallback when epoch_stakes omit BLS keys and pushes updates" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let secret_key = "chain-bls-fallback-key"
+        let epoch: u64 = 1_130u64
+        let live_slot: u64 = 488_530_000u64
+
+        // `sched_cell.epoch_stakes` intentionally has `bls_pubkey: .None`.
+        let stakes_no_bls = ln_make_epoch_stakes(0x61u8, 3u64, false)
+        let bls_entries_v1: Vec<proof.EpochValidatorEntry> = [
+            proof.EpochValidatorEntry {
+                vote_pubkey: ln_test_key(0x61u8, 1u64),
+                node_pubkey: ln_test_key(0xa1u8, 1u64),
+                stake: 3_000_000_000u64,
+                bls_pubkey: .Some(ln_test_bls_pk(0x71u8, 1u64)),
+            },
+            proof.EpochValidatorEntry {
+                vote_pubkey: ln_test_key(0x61u8, 2u64),
+                node_pubkey: ln_test_key(0xa1u8, 2u64),
+                stake: 2_000_000_000u64,
+                bls_pubkey: .Some(ln_test_bls_pk(0x71u8, 2u64)),
+            },
+        ]
+        let bls_set_v1 = proof.collect_epoch_bls_validators(epoch, bls_entries_v1.view_of())
+
+        let (meta_cell, sched_cell, chain_lock) = ln_build_test_cells(
+            live_slot,
+            epoch,
+            [(epoch, move stakes_no_bls)],
+            .Some(move bls_set_v1),
+        )
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+        let mock_stop = evloop.StopFlag.new()
+        defer mock_stop.release()
+        let mock_state = std.sync.Shared.new_mutex(MockNodeState.new(secret_key, live_slot))
+        defer std.sync.Shared.release_mutex(move mock_state)
+
+        let (port, mock_thread) = ln_spawn_mock_node(0u16, mock_state, mock_stop)?
+        defer {
+            mock_stop.trigger()
+            let _ = mock_thread.join()
+        }
+
+        let cfg = ServerConfig.default_with_dir("")
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = secret_key.clone()
+
+        let feeder_opt = start_live_node_feeder_with_timing(
+            cfg,
+            meta_cell,
+            sched_cell,
+            chain_lock,
+            stop_flag,
+            ln_fast_timing(LIVE_MAX_BODY_BYTES),
+        )
+        let .Some(feeder_thread) = move feeder_opt else {
+            assert false
+            return
+        }
+        defer {
+            stop_flag.trigger()
+            let _ = feeder_thread.join()
+        }
+
+        assert ln_wait_for_pushes(mock_state, 1u64, 1u64, 3_000u64)
+        let v1_push = mock_state.with_mutex { ms => clone_recorded_push(ms.votor_pushes[0]) }
+        let (v1_ep, v1_vals) = bank.decode_bbls_v1(v1_push.body.view_of())?
+        assert v1_ep == epoch
+        assert v1_vals.len() == 2u64
+        assert v1_vals[0].bls_pubkey == .Some(ln_test_bls_pk(0x71u8, 1u64))
+
+        // Update `cm.active_bls` with a 3rd validator -> must trigger an immediate fresh BBLS push!
+        let bls_entries_v2: Vec<proof.EpochValidatorEntry> = [
+            proof.EpochValidatorEntry {
+                vote_pubkey: ln_test_key(0x61u8, 1u64),
+                node_pubkey: ln_test_key(0xa1u8, 1u64),
+                stake: 3_000_000_000u64,
+                bls_pubkey: .Some(ln_test_bls_pk(0x71u8, 1u64)),
+            },
+            proof.EpochValidatorEntry {
+                vote_pubkey: ln_test_key(0x61u8, 2u64),
+                node_pubkey: ln_test_key(0xa1u8, 2u64),
+                stake: 2_000_000_000u64,
+                bls_pubkey: .Some(ln_test_bls_pk(0x71u8, 2u64)),
+            },
+            proof.EpochValidatorEntry {
+                vote_pubkey: ln_test_key(0x61u8, 3u64),
+                node_pubkey: ln_test_key(0xa1u8, 3u64),
+                stake: 1_000_000_000u64,
+                bls_pubkey: .Some(ln_test_bls_pk(0x71u8, 3u64)),
+            },
+        ]
+        let bls_set_v2 = proof.collect_epoch_bls_validators(epoch, bls_entries_v2.view_of())
+        chain_lock.with_mutex { mut cm =>
+            cm.active_bls = .Some(move bls_set_v2)
+        }
+
+        assert ln_wait_for_pushes(mock_state, 1u64, 2u64, 2_000u64)
+        let v2_push = mock_state.with_mutex { ms =>
+            clone_recorded_push(ms.votor_pushes[ms.votor_pushes.len() - 1u64])
+        }
+        let (v2_ep, v2_vals) = bank.decode_bbls_v1(v2_push.body.view_of())?
+        assert v2_ep == epoch
+        assert v2_vals.len() == 3u64
+        assert v2_vals[2].bls_pubkey == .Some(ln_test_bls_pk(0x71u8, 3u64))
+    }
+}
+
+// ============================================================================
+// Test 7: Periodic rolling BSCH v1 push cadence within an epoch
+// ============================================================================
+
+test "live-node pushes rolling 256-turn BSCH v1 frames periodically on schedule cadence" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let secret_key = "periodic-rolling-key-12s"
+        let epoch: u64 = 1_130u64
+        let live_slot: u64 = 488_540_000u64
+        let stakes = ln_make_epoch_stakes(0x81u8, 3u64, true)
+
+        let (meta_cell, sched_cell, chain_lock) = ln_build_test_cells(
+            live_slot,
+            epoch,
+            [(epoch, move stakes)],
+            .None,
+        )
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+        let mock_stop = evloop.StopFlag.new()
+        defer mock_stop.release()
+        let mock_state = std.sync.Shared.new_mutex(MockNodeState.new(secret_key, live_slot))
+        defer std.sync.Shared.release_mutex(move mock_state)
+
+        let (port, mock_thread) = ln_spawn_mock_node(0u16, mock_state, mock_stop)?
+        defer {
+            mock_stop.trigger()
+            let _ = mock_thread.join()
+        }
+
+        let cfg = ServerConfig.default_with_dir("")
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = secret_key.clone()
+
+        let periodic_timing = LiveNodeTiming {
+            live_poll_ms: 80u64,
+            schedule_push_ms: 200u64,
+            connect_timeout_ms: 400u64,
+            io_timeout_ms: 1_500u64,
+            live_max_body_bytes: LIVE_MAX_BODY_BYTES,
+        }
+        let feeder_opt = start_live_node_feeder_with_timing(
+            cfg,
+            meta_cell,
+            sched_cell,
+            chain_lock,
+            stop_flag,
+            periodic_timing,
+        )
+        let .Some(feeder_thread) = move feeder_opt else {
+            assert false
+            return
+        }
+
+        // Wait for at least 3 periodic rolling BSCH pushes without any epoch change or restart!
+        let got_periodic = ln_wait_for_pushes(mock_state, 3u64, 1u64, 2_500u64)
+        stop_flag.trigger()
+        let _ = feeder_thread.join()
+        assert got_periodic
+
+        let third_push = mock_state.with_mutex { ms =>
+            clone_recorded_push(ms.schedule_pushes[ms.schedule_pushes.len() - 1u64])
+        }
+        assert third_push.send_key == .Some(secret_key.clone())
+        let (ep, strict, turns) = leaders.decode_bsch_v1(third_push.body.view_of())?
+        assert ep == epoch && strict && turns.len() == 256u64
+    }
+}
+
+// ============================================================================
+// Test 8 (Review Regression): Spoofed gossip `obs.slot` cannot trigger premature
+//         epoch-1131 BBLS overwrite while verified blocks are at 488,591,990
+// ============================================================================
+
+test "live-node isolates untrusted gossip slot so spoofed 488592000 cannot overwrite epoch-1130 BBLS" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let secret_key = "gossip-isolation-key-1130"
+        let ep_cur: u64 = 1_130u64
+        let ep_next: u64 = 1_131u64
+        let slot_before: u64 = 488_591_990u64
+        let slot_spoofed: u64 = 488_592_000u64
+
+        let stakes_1130 = ln_make_epoch_stakes(0x91u8, 3u64, true)
+        let stakes_1131 = ln_make_epoch_stakes(0x92u8, 4u64, true)
+
+        let (meta_cell, sched_cell, chain_lock) = ln_build_test_cells(
+            slot_before,
+            ep_cur,
+            [
+                (ep_cur, move stakes_1130),
+                (ep_next, move stakes_1131),
+            ],
+            .None,
+        )
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+        let mock_stop = evloop.StopFlag.new()
+        defer mock_stop.release()
+        let mock_state = std.sync.Shared.new_mutex(MockNodeState.new(secret_key, slot_before))
+        defer std.sync.Shared.release_mutex(move mock_state)
+
+        let (port, mock_thread) = ln_spawn_mock_node(0u16, mock_state, mock_stop)?
+        defer {
+            mock_stop.trigger()
+            let _ = mock_thread.join()
+        }
+
+        let cfg = ServerConfig.default_with_dir("")
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = secret_key.clone()
+
+        let feeder_opt = start_live_node_feeder_with_timing(
+            cfg,
+            meta_cell,
+            sched_cell,
+            chain_lock,
+            stop_flag,
+            ln_fast_timing(LIVE_MAX_BODY_BYTES),
+        )
+        let .Some(feeder_thread) = move feeder_opt else {
+            assert false
+            return
+        }
+        defer {
+            stop_flag.trigger()
+            let _ = feeder_thread.join()
+        }
+
+        // Wait for initial epoch-1130 BSCH + BBLS push.
+        assert ln_wait_for_pushes(mock_state, 1u64, 1u64, 3_000u64)
+
+        // Spoof untrusted gossip `"slot": 488592000` while verified `"blocks"` remain at 488591990!
+        let gets_before = mock_state.with_mutex { mut ms =>
+            ms.live_block_slot = .Some(slot_before)
+            ms.live_slot = slot_spoofed
+            ms.live_get_count
+        }
+        // Poll 4 times (~320 ms, well under 10 * 230 ms = 2.3 s clock-estimate window).
+        assert ln_wait_for_live_gets(mock_state, gets_before + 4u64, 2_000u64)
+
+        let (votor_cnt_spoof, last_votor_spoof, last_sched_spoof) = mock_state.with_mutex { ms =>
+            (
+                ms.votor_pushes.len(),
+                clone_recorded_push(ms.votor_pushes[ms.votor_pushes.len() - 1u64]),
+                clone_recorded_push(ms.schedule_pushes[ms.schedule_pushes.len() - 1u64]),
+            )
+        }
+        // Spoofed gossip MUST NOT trigger an epoch-1131 BBLS overwrite!
+        assert votor_cnt_spoof == 1u64
+        let (bls_ep_spoof, bls_vals_spoof) = bank.decode_bbls_v1(last_votor_spoof.body.view_of())?
+        assert bls_ep_spoof == ep_cur && bls_vals_spoof.len() == 3u64
+        let (sch_ep_spoof, _, _) = leaders.decode_bsch_v1(last_sched_spoof.body.view_of())?
+        assert sch_ep_spoof == ep_cur
+
+        // Once a verified block at 488,592,000 arrives, epoch-1131 BBLS promotes immediately!
+        mock_state.with_mutex { mut ms =>
+            ms.live_block_slot = .Some(slot_spoofed)
+        }
+        assert ln_wait_for_pushes(mock_state, 2u64, 2u64, 2_000u64)
+        let last_votor_real = mock_state.with_mutex { ms =>
+            clone_recorded_push(ms.votor_pushes[ms.votor_pushes.len() - 1u64])
+        }
+        let (bls_ep_real, bls_vals_real) = bank.decode_bbls_v1(last_votor_real.body.view_of())?
+        assert bls_ep_real == ep_next && bls_vals_real.len() == 4u64
+    }
+}
+
+// ============================================================================
+// Test 9 (Review Regression): Frozen `epoch_stakes` BLS table is NEVER
+//         overwritten by `cm.active_bls` (neither initial nor later mutation)
+// ============================================================================
+
+test "live-node never lets cm.active_bls overwrite a frozen epoch_stakes BLS table" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let secret_key = "frozen-bls-precedence-key"
+        let epoch: u64 = 1_130u64
+        let live_slot: u64 = 488_550_000u64
+
+        // Frozen epoch_stakes with 4 BLS validators (tag 0xa1).
+        let frozen_stakes = ln_make_epoch_stakes(0xa1u8, 4u64, true)
+
+        // Initial `cm.active_bls` with a different 2-validator set (tag 0xb1).
+        let active_v1 = proof.collect_epoch_bls_validators(epoch, [
+            proof.EpochValidatorEntry {
+                vote_pubkey: ln_test_key(0xb1u8, 1u64),
+                node_pubkey: ln_test_key(0xc1u8, 1u64),
+                stake: 9_000_000_000u64,
+                bls_pubkey: .Some(ln_test_bls_pk(0xb1u8, 1u64)),
+            },
+            proof.EpochValidatorEntry {
+                vote_pubkey: ln_test_key(0xb1u8, 2u64),
+                node_pubkey: ln_test_key(0xc1u8, 2u64),
+                stake: 8_000_000_000u64,
+                bls_pubkey: .Some(ln_test_bls_pk(0xb1u8, 2u64)),
+            },
+        ])
+
+        let (meta_cell, sched_cell, chain_lock) = ln_build_test_cells(
+            live_slot,
+            epoch,
+            [(epoch, move frozen_stakes)],
+            .Some(move active_v1),
+        )
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+        let mock_stop = evloop.StopFlag.new()
+        defer mock_stop.release()
+        let mock_state = std.sync.Shared.new_mutex(MockNodeState.new(secret_key, live_slot))
+        defer std.sync.Shared.release_mutex(move mock_state)
+
+        let (port, mock_thread) = ln_spawn_mock_node(0u16, mock_state, mock_stop)?
+        defer {
+            mock_stop.trigger()
+            let _ = mock_thread.join()
+        }
+
+        let cfg = ServerConfig.default_with_dir("")
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = secret_key.clone()
+
+        let feeder_opt = start_live_node_feeder_with_timing(
+            cfg,
+            meta_cell,
+            sched_cell,
+            chain_lock,
+            stop_flag,
+            ln_fast_timing(LIVE_MAX_BODY_BYTES),
+        )
+        let .Some(feeder_thread) = move feeder_opt else {
+            assert false
+            return
+        }
+        defer {
+            stop_flag.trigger()
+            let _ = feeder_thread.join()
+        }
+
+        assert ln_wait_for_pushes(mock_state, 1u64, 1u64, 3_000u64)
+        let p0 = mock_state.with_mutex { ms => clone_recorded_push(ms.votor_pushes[0]) }
+        let (ep0, vals0) = bank.decode_bbls_v1(p0.body.view_of())?
+        assert ep0 == epoch && vals0.len() == 4u64
+        assert vals0[0].bls_pubkey == .Some(ln_test_bls_pk(0xa1u8, 1u64))
+
+        // Mutate `cm.active_bls` to a brand-new root (3 validators, tag 0xb2) -> MUST NOT overwrite frozen table!
+        let active_v2 = proof.collect_epoch_bls_validators(epoch, [
+            proof.EpochValidatorEntry {
+                vote_pubkey: ln_test_key(0xb2u8, 1u64),
+                node_pubkey: ln_test_key(0xc2u8, 1u64),
+                stake: 7_000_000_000u64,
+                bls_pubkey: .Some(ln_test_bls_pk(0xb2u8, 1u64)),
+            },
+            proof.EpochValidatorEntry {
+                vote_pubkey: ln_test_key(0xb2u8, 2u64),
+                node_pubkey: ln_test_key(0xc2u8, 2u64),
+                stake: 6_000_000_000u64,
+                bls_pubkey: .Some(ln_test_bls_pk(0xb2u8, 2u64)),
+            },
+            proof.EpochValidatorEntry {
+                vote_pubkey: ln_test_key(0xb2u8, 3u64),
+                node_pubkey: ln_test_key(0xc2u8, 3u64),
+                stake: 5_000_000_000u64,
+                bls_pubkey: .Some(ln_test_bls_pk(0xb2u8, 3u64)),
+            },
+        ])
+        chain_lock.with_mutex { mut cm =>
+            cm.active_bls = .Some(move active_v2)
+        }
+
+        let gets_before = mock_state.with_mutex { ms => ms.live_get_count }
+        assert ln_wait_for_live_gets(mock_state, gets_before + 4u64, 2_000u64)
+
+        let votor_cnt = mock_state.with_mutex { ms => ms.votor_pushes.len() }
+        assert votor_cnt == 1u64
+    }
+}
+
+// ============================================================================
+// Test 10 (Review Regression): Non-2xx `POST /internal/schedule` does NOT spin
+//          at 0 ms — retries cleanly on `/live` poll ticks and recovers on 200
+// ============================================================================
+
+test "live-node non-2xx POST /internal/schedule retries on /live poll tick without 0ms spin loop" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let secret_key = "no-spin-retry-key"
+        let epoch: u64 = 1_130u64
+        let live_slot: u64 = 488_560_000u64
+        let stakes = ln_make_epoch_stakes(0x55u8, 3u64, true)
+
+        let (meta_cell, sched_cell, chain_lock) = ln_build_test_cells(
+            live_slot,
+            epoch,
+            [(epoch, move stakes)],
+            .None,
+        )
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+        let mock_stop = evloop.StopFlag.new()
+        defer mock_stop.release()
+        let mock_state = std.sync.Shared.new_mutex(MockNodeState.new(secret_key, live_slot))
+        defer std.sync.Shared.release_mutex(move mock_state)
+
+        let (port, mock_thread) = ln_spawn_mock_node(0u16, mock_state, mock_stop)?
+        defer {
+            mock_stop.trigger()
+            let _ = mock_thread.join()
+        }
+
+        let cfg = ServerConfig.default_with_dir("")
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = secret_key.clone()
+
+        let timing = LiveNodeTiming {
+            live_poll_ms: 80u64,
+            schedule_push_ms: 120u64,
+            connect_timeout_ms: 400u64,
+            io_timeout_ms: 1_500u64,
+            live_max_body_bytes: LIVE_MAX_BODY_BYTES,
+        }
+        let feeder_opt = start_live_node_feeder_with_timing(
+            cfg,
+            meta_cell,
+            sched_cell,
+            chain_lock,
+            stop_flag,
+            timing,
+        )
+        let .Some(feeder_thread) = move feeder_opt else {
+            assert false
+            return
+        }
+        defer {
+            stop_flag.trigger()
+            let _ = feeder_thread.join()
+        }
+
+        // Wait for initial successful push so `has_pushed_sched == true`.
+        assert ln_wait_for_pushes(mock_state, 1u64, 1u64, 3_000u64)
+
+        // Flip `POST /internal/schedule` to HTTP 500 and observe over ~350 ms (~4 `/live` ticks).
+        let gets_start = mock_state.with_mutex { mut ms =>
+            ms.schedule_status = 500u16
+            ms.schedule_error_hits = 0u64
+            ms.live_get_count
+        }
+        assert ln_wait_for_live_gets(mock_state, gets_start + 4u64, 2_000u64)
+
+        let (err_hits, gets_delta) = mock_state.with_mutex { ms =>
+            (ms.schedule_error_hits, ms.live_get_count.saturating_sub(gets_start))
+        }
+        // Must have retried cleanly on poll cadence (not a 0 ms tight loop of hundreds of POSTs!).
+        assert err_hits >= 1u64
+        assert err_hits <= gets_delta + 3u64
+
+        // Restore 200 OK -> next tick succeeds immediately!
+        let sc_before = mock_state.with_mutex { mut ms =>
+            ms.schedule_status = 200u16
+            ms.schedule_pushes.len()
+        }
+        assert ln_wait_for_pushes(mock_state, sc_before + 1u64, 1u64, 2_000u64)
+    }
+}

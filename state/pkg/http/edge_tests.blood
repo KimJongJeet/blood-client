@@ -1,0 +1,377 @@
+/// Independent adversarial review regression tests for `http`:
+/// HTTP/1.1 smuggling/splitting, real `pack.zstd_*` integration, RFC 6455 WebSocket attacks,
+/// and HTTP/2 + HPACK + gRPC attacks.
+namespace http
+
+priv fn expect_http_malformed_req(raw: [u8], max_body: u64) {
+    let ok = try {
+        let _ = parse_http_request(raw, max_body)?
+        false
+    } catch {
+        HttpError.Malformed { .. } => true,
+        _ => false,
+    }
+    assert ok
+}
+
+priv fn expect_http_malformed_resp(raw: [u8], max_body: u64) {
+    let ok = try {
+        let _ = parse_http_response(raw, max_body)?
+        false
+    } catch {
+        HttpError.Malformed { .. } => true,
+        _ => false,
+    }
+    assert ok
+}
+
+test "HTTP/1.1 smuggling, CL/chunk overflows, huge headers, bare LF, NUL/CTL, and splitting" {
+    // 1. Duplicate Content-Length (mixed case, identical or differing) and CL+TE combinations.
+    expect_http_malformed_req("POST /rpc HTTP/1.1\r\nContent-Length: 4\r\ncontent-length: 4\r\n\r\ntest", 1024)
+    expect_http_malformed_req("POST /rpc HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\ntesttest", 1024)
+    expect_http_malformed_req("POST /rpc HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 1024)
+    expect_http_malformed_req("POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n", 1024)
+    expect_http_malformed_req("POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 1024)
+
+    // 2. Negative, empty, comma-listed, and u64-overflow Content-Length.
+    expect_http_malformed_req("POST /rpc HTTP/1.1\r\nContent-Length: -5\r\n\r\n", 1024)
+    expect_http_malformed_req("POST /rpc HTTP/1.1\r\nContent-Length: -0\r\n\r\n", 1024)
+    expect_http_malformed_req("POST /rpc HTTP/1.1\r\nContent-Length: \r\n\r\n", 1024)
+    expect_http_malformed_req("POST /rpc HTTP/1.1\r\nContent-Length: 5, 5\r\n\r\nhello", 1024)
+    expect_http_malformed_req("POST /rpc HTTP/1.1\r\nContent-Length: 18446744073709551616\r\n\r\n", 1024)
+    expect_http_malformed_req("POST /rpc HTTP/1.1\r\nContent-Length: 99999999999999999999999999\r\n\r\n", 1024)
+
+    // 3. Chunk-size attacks: FFFFFFFFFFFFFFFF (u64::MAX -> BodyTooLarge), > u64::MAX (Malformed),
+    //    leading space, trailing space without ';', missing CRLF after chunk payload, >1KiB chunk line.
+    let fff_over = try {
+        let _ = parse_http_request("POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF\r\n", 1024)?
+        false
+    } catch {
+        HttpError.BodyTooLarge { limit } => limit == 1024,
+        _ => false,
+    }
+    assert fff_over
+    expect_http_malformed_req("POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n", 1024)
+    expect_http_malformed_req("POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n 4\r\nWiki\r\n0\r\n\r\n", 1024)
+    expect_http_malformed_req("POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4 \r\nWiki\r\n0\r\n\r\n", 1024)
+    expect_http_malformed_req("POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWikiXX0\r\n\r\n", 1024)
+    let long_chunk = std.bytes.Bytes.with_capacity(MAX_CHUNK_LINE_BYTES + 128)
+    long_chunk.push_str("POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1;")
+    for _ in 0..(MAX_CHUNK_LINE_BYTES + 16) { long_chunk.push_byte('a') }
+    long_chunk.push_str("\r\nx\r\n0\r\n\r\n")
+    expect_http_malformed_req(long_chunk.view_of(), 1024)
+
+    // 4. Exact MAX_HEADER_BYTES (16 KiB) boundary: 16384 succeeds, 16385 fails FrameTooLarge.
+    let prefix = "GET / HTTP/1.1\r\nX-Pad: "
+    let suffix = "\r\n\r\n"
+    let exact_hdr = std.bytes.Bytes.with_capacity(MAX_HEADER_BYTES)
+    exact_hdr.push_str(prefix)
+    let pad_n = MAX_HEADER_BYTES - prefix.len() - suffix.len()
+    for _ in 0..pad_n { exact_hdr.push_byte('a') }
+    exact_hdr.push_str(suffix)
+    assert exact_hdr.len() == MAX_HEADER_BYTES
+    assert parse_http_request(exact_hdr.view_of(), 1024)? is .Some(_)
+
+    let over_hdr = std.bytes.Bytes.with_capacity(MAX_HEADER_BYTES + 1)
+    over_hdr.push_str(prefix)
+    for _ in 0..(pad_n + 1) { over_hdr.push_byte('a') }
+    over_hdr.push_str(suffix)
+    assert over_hdr.len() == MAX_HEADER_BYTES + 1
+    let hdr_too_large = try {
+        let _ = parse_http_request(over_hdr.view_of(), 1024)?
+        false
+    } catch {
+        HttpError.FrameTooLarge { limit } => limit == MAX_HEADER_BYTES,
+        _ => false,
+    }
+    assert hdr_too_large
+
+    // 5. Bare LF, NUL bytes, and VT/FF/DEL CTL bytes in request path, headers, and response status line.
+    expect_http_malformed_req("GET /a\x00b HTTP/1.1\r\nHost: x\r\n\r\n", 1024)
+    expect_http_malformed_req("GET /a?k=1\x002 HTTP/1.1\r\nHost: x\r\n\r\n", 1024)
+    expect_http_malformed_req("GET / HTTP/1.1\r\nX-A: val\x00ue\r\n\r\n", 1024)
+    expect_http_malformed_req("GET / HTTP/1.1\r\nX-A: val\x0bue\r\n\r\n", 1024)
+    expect_http_malformed_req("GET / HTTP/1.1\r\nX-A: val\x0cue\r\n\r\n", 1024)
+    expect_http_malformed_req("GET / HTTP/1.1\r\nX-A: val\x7fue\r\n\r\n", 1024)
+    expect_http_malformed_req("GET / HTTP/1.1\r\nHost: a\nTransfer-Encoding: chunked\r\n\r\n", 1024)
+    expect_http_malformed_resp("HTTP/1.1 200 OK\nX-Injected: evil\r\nContent-Length: 0\r\n\r\n", 1024)
+    expect_http_malformed_resp("HTTP/1.1 200 O\x00K\r\nContent-Length: 0\r\n\r\n", 1024)
+
+    // 6. Response splitting and request splitting protection on encoders.
+    let split_resp = HttpResponse {
+        status: 200,
+        headers: [
+            ("content-type", "application/json"),
+            ("x-evil", "ok\r\nSet-Cookie: pwn=1"),
+            ("x-bad: name", "1"),
+            ("x-ctl", "a\x0bb"),
+            ("x-ok", "clean"),
+        ],
+        body: b"{}".to_vec(),
+    }
+    let resp_wire = encode_http_response(split_resp, true)
+    let .Some((parsed_r, _)) = parse_http_response(resp_wire, 1024)? else { assert false; return }
+    assert parsed_r.header("set-cookie") is .None
+    assert parsed_r.header("x-evil") is .None
+    assert parsed_r.header("x-ctl") is .None
+    assert parsed_r.header("x-ok") == .Some("clean")
+
+    let split_req_wire = encode_http_request_host(
+        "GET",
+        "127.0.0.1\r\nX-Split: yes",
+        "/v1/slot\r\nX-Path-Split: yes",
+        [("x-bad", "1\r\n2"), ("x-good", "ok")],
+        [],
+        false,
+    )
+    let .Some((parsed_q, _)) = parse_http_request(split_req_wire, 1024)? else { assert false; return }
+    assert parsed_q.header("x-split") is .None
+    assert parsed_q.header("x-path-split") is .None
+    assert parsed_q.header("x-bad") is .None
+    assert parsed_q.header("x-good") == .Some("ok")
+
+    // 7. MAX_HEADERS_COUNT boundary: 128 headers succeed, 129 fail Malformed.
+    let hdr128 = std.bytes.Bytes.with_capacity(4096)
+    hdr128.push_str("GET / HTTP/1.1\r\n")
+    for i in 0u64..MAX_HEADERS_COUNT {
+        hdr128.push_str("X-H")
+        hdr128.push_u64(i)
+        hdr128.push_str(": 1\r\n")
+    }
+    hdr128.push_str("\r\n")
+    assert parse_http_request(hdr128.view_of(), 1024)? is .Some(_)
+
+    let hdr129 = std.bytes.Bytes.with_capacity(4096)
+    hdr129.push_str("GET / HTTP/1.1\r\n")
+    for i in 0u64..(MAX_HEADERS_COUNT + 1) {
+        hdr129.push_str("X-H")
+        hdr129.push_u64(i)
+        hdr129.push_str(": 1\r\n")
+    }
+    hdr129.push_str("\r\n")
+    expect_http_malformed_req(hdr129.view_of(), 1024)
+
+    // 8. Client request splitting rejection (before even touching the network!).
+    provide { std.sys.Host } {
+        let bad_path = try {
+            let _ = http_client_get("127.0.0.1", 1, "/a\r\nX-Split: 1", [])?
+            false
+        } catch {
+            HttpError.Malformed { .. } => true,
+            _ => false,
+        }
+        assert bad_path
+
+        let bad_hdr = try {
+            let _ = http_client_get("127.0.0.1", 1, "/ok", [("X-Evil", "1\r\nInjected: 2")])?
+            false
+        } catch {
+            HttpError.Malformed { .. } => true,
+            _ => false,
+        }
+        assert bad_hdr
+    }
+}
+
+test "apply_zstd_if_accepted compresses with real pack.zstd and roundtrips via pack.zstd_decompress" {
+    // Build a realistic compressible Solana JSON-RPC payload (~4 KiB).
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    raw.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"context\":{\"slot\":333000123},\"value\":[")
+    for i in 0u64..64u64 {
+        if i > 0 { raw.push_byte(',') }
+        raw.push_str("{\"lamports\":2039280,\"owner\":\"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA\",\"executable\":false}")
+    }
+    raw.push_str("]}}")
+    let orig_body = raw.into_vec()
+    let orig_len = orig_body.len()
+    assert orig_len > 2048
+
+    let req_hdrs: Vec<(str, str)> = [("accept-encoding", "gzip, zstd;q=0.9")]
+    let resp = HttpResponse {
+        status: 200,
+        headers: [
+            ("content-type", "application/json"),
+            ("content-length", "$orig_len"),
+            ("vary", "Origin"),
+        ],
+        body: orig_body.clone(),
+    }
+
+    apply_zstd_if_accepted(req_hdrs, mut resp, 256)
+    assert resp.header("content-encoding") == .Some("zstd")
+    assert resp.header("vary") == .Some("Origin, Accept-Encoding")
+    assert resp.body.len() < orig_len
+    assert resp.header("content-length") == .Some("${resp.body.len()}")
+
+    // Decompress with REAL pack.zstd_decompress and verify byte-for-byte identity!
+    let decompressed = pack.zstd_decompress(resp.body, orig_len * 2)?
+    assert decompressed == orig_body
+
+    // Wire roundtrip through encode_http_response -> parse_http_response preserves updated Content-Length!
+    let wire = encode_http_response(resp, true)
+    let .Some((wire_parsed, consumed)) = parse_http_response(wire, 65_536)? else { assert false; return }
+    assert consumed == wire.len()
+    assert wire_parsed.header("content-encoding") == .Some("zstd")
+    let wire_decompressed = pack.zstd_decompress(wire_parsed.body, orig_len * 2)?
+    assert wire_decompressed == orig_body
+
+    // Calling apply_zstd_if_accepted a second time must NOT double-compress!
+    let compressed_len = wire_parsed.body.len()
+    apply_zstd_if_accepted(req_hdrs, mut wire_parsed, 1)
+    assert wire_parsed.body.len() == compressed_len
+
+    // Disabled q=0 and bodyless 204 must remain uncompressed.
+    let resp_disabled = HttpResponse.json(200, orig_body.clone())
+    apply_zstd_if_accepted([("Accept-Encoding", "zstd;q=0")], mut resp_disabled, 1)
+    assert resp_disabled.header("content-encoding") is .None
+    assert resp_disabled.body == orig_body
+
+    let resp_204 = HttpResponse { status: 204, headers: [], body: orig_body.clone() }
+    apply_zstd_if_accepted(req_hdrs, mut resp_204, 1)
+    assert resp_204.header("content-encoding") is .None
+}
+
+test "WebSocket attacks (all RSV bits, fragmented controls, >64KiB, early unmasked, non-canonical lengths)" {
+    // All 3 RSV bits individually and combined
+    let rsv_cases: [[u8; 2]; 4] = [[0xC1, 0x00], [0xA1, 0x00], [0x91, 0x00], [0xF1, 0x00]]
+    for c in rsv_cases {
+        assert (try { let _ = ws_parse_frame(c, MAX_WS_FRAME_BYTES)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    }
+
+    // Fragmented control frames: Close, Ping, Pong
+    let frag_ctrls: [[u8; 2]; 3] = [[0x08, 0x00], [0x09, 0x00], [0x0A, 0x00]]
+    for c in frag_ctrls {
+        assert (try { let _ = ws_parse_frame(c, MAX_WS_FRAME_BYTES)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    }
+
+    // Reserved opcodes 0x3..0x7 and 0xB..0xF
+    let bad_ops: [u8; 10] = [0x03, 0x04, 0x05, 0x06, 0x07, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F]
+    for op in bad_ops {
+        let f: [u8; 2] = [0x80 | op, 0x00]
+        assert (try { let _ = ws_parse_frame(f, MAX_WS_FRAME_BYTES)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    }
+
+    // Non-canonical 16-bit lengths (len7 = 126 with payload_len in {0, 1, 125}) MUST be rejected!
+    let nc16_0: [u8; 4] = [0x82, 126, 0, 0]
+    let nc16_1: [u8; 5] = [0x82, 126, 0, 1, 0x41]
+    let nc16_125: [u8; 4] = [0x82, 126, 0, 125]
+    assert (try { let _ = ws_parse_frame(nc16_0, MAX_WS_FRAME_BYTES)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    assert (try { let _ = ws_parse_frame(nc16_1, MAX_WS_FRAME_BYTES)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    assert (try { let _ = ws_parse_frame(nc16_125, MAX_WS_FRAME_BYTES)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+
+    // Non-canonical 64-bit lengths (len7 = 127 with payload_len in {0, 125, 126, 65535}) MUST be rejected!
+    let nc64_0: [u8; 10] = [0x82, 127, 0, 0, 0, 0, 0, 0, 0, 0]
+    let nc64_126: [u8; 10] = [0x82, 127, 0, 0, 0, 0, 0, 0, 0, 126]
+    let nc64_65535: [u8; 10] = [0x82, 127, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF]
+    assert (try { let _ = ws_parse_frame(nc64_0, MAX_WS_FRAME_BYTES)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    assert (try { let _ = ws_parse_frame(nc64_126, MAX_WS_FRAME_BYTES)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    assert (try { let _ = ws_parse_frame(nc64_65535, MAX_WS_FRAME_BYTES)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+
+    // Unmasked client frame rejected IMMEDIATELY from 2-byte partial header before waiting for payload!
+    let partial_unmasked: [u8; 4] = [0x82, 126, 0xFF, 0xFF] // claims 65535 bytes, unmasked, no body yet
+    assert (try { let _ = ws_parse_client_frame(partial_unmasked, MAX_WS_FRAME_BYTES)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+
+    // > 64 KiB payload (65537 and 2^63-1) rejected immediately as FrameTooLarge.
+    let huge_64: [u8; 10] = [0x82, 0xFF, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+    let over_huge = try {
+        let _ = ws_parse_frame(huge_64, MAX_WS_FRAME_BYTES)?
+        false
+    } catch {
+        HttpError.FrameTooLarge { limit } => limit == MAX_WS_FRAME_BYTES,
+        _ => false,
+    }
+    assert over_huge
+}
+
+test "HTTP/2 + HPACK + gRPC attacks (Huffman EOS, table bomb, header injection, frame limits)" {
+    // 1. Huffman EOS & padding attacks:
+    //    - 30 one-bits explicit EOS (FF FF FF FC)
+    let eos30: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFC]
+    assert (try { let _ = hpack_huffman_decode(eos30, 64)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    //    - Valid symbol '0' (00000) + 3-bit padding (111) + extra 0xFF byte (11 bits of 1-padding)
+    let pad11: [u8; 2] = [0x07, 0xFF]
+    assert (try { let _ = hpack_huffman_decode(pad11, 64)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    //    - Valid symbol '0' (00000) + 000 padding
+    let pad000: [u8; 1] = [0x00]
+    assert (try { let _ = hpack_huffman_decode(pad000, 64)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    //    - Huffman output exceeding max_out fails FrameTooLarge
+    let many_zeros = hpack_huffman_encode(b"00000000000000000000")
+    assert (try { let _ = hpack_huffman_decode(many_zeros, 8)?; false } catch { HttpError.FrameTooLarge { .. } => true, _ => false })
+
+    // 2. HPACK dynamic table size update flood bomb:
+    //    - 2 updates (shrink to 0, grow to 4096) are valid per RFC 7541 §4.2
+    let dec = HpackDecoder.new(4096)
+    let two_updates: [u8; 5] = [0x20, 0x3F, 0xE1, 0x1F, 0x82] // update(0), update(4096), :method GET
+    let hdrs_ok = dec.decode(two_updates)?
+    assert hdrs_ok == [(":method", "GET")]
+    //    - 3+ consecutive dynamic table size updates (flood bomb) MUST fail Malformed!
+    let flood_bomb: Vec<u8> = Vec.with_capacity(64)
+    for _ in 0u64..64u64 { flood_bomb.push(0x20) }
+    assert (try { let _ = hpack_decode_headers(flood_bomb)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    //    - Dynamic table size update > negotiated max_table_size (4097 > 4096) MUST fail!
+    let over_tbl: [u8; 3] = [0x3F, 0xE2, 0x1F] // 31 + 0x62 + (0x1F << 7) = 4097
+    assert (try { let _ = hpack_decode_headers(over_tbl)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+
+    // 3. HPACK amplification bomb: insert one ~4000-byte entry into dynamic table (index 62),
+    //    then repeat indexed 62 (0xBE) 32 times -> 32 * 4032 > 65536 -> MUST fail FrameTooLarge!
+    let bomb = std.bytes.Bytes.with_capacity(4200)
+    bomb.push_byte(0x40) // literal with incremental indexing, new name
+    bomb.push_byte(0x01)
+    bomb.push_byte('a')
+    // value len = 4000: 0x7F, (4000 - 127 = 3873 = 0x0F21 -> 0xA1, 0x1E)
+    bomb.push_byte(0x7F)
+    bomb.push_byte(0xA1)
+    bomb.push_byte(0x1E)
+    for _ in 0u64..4000u64 { bomb.push_byte('x') }
+    for _ in 0u64..32u64 { bomb.push_byte(0xBE) } // indexed 62 repeated
+    let bomb_stopped = try {
+        let _ = hpack_decode_headers(bomb.view_of())?
+        false
+    } catch {
+        HttpError.FrameTooLarge { limit } => limit == HPACK_MAX_HEADER_LIST_BYTES,
+        _ => false,
+    }
+    assert bomb_stopped
+
+    // 4. HPACK integer overflow & header injection (uppercase name, CRLF/NUL value, index 0).
+    let int_ovf: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]
+    assert (try { let _ = hpack_decode_headers(int_ovf)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    let idx_zero: [u8; 1] = [0x80]
+    assert (try { let _ = hpack_decode_headers(idx_zero)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    let upper_name = hpack_encode_headers([("X-Upper", "val")])
+    assert (try { let _ = hpack_decode_headers(upper_name)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    let crlf_val = hpack_encode_headers([("x-evil", "ok\r\nSet-Cookie: a=1")])
+    assert (try { let _ = hpack_decode_headers(crlf_val)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    let nul_val = hpack_encode_headers([("x-evil", "a\x00b")])
+    assert (try { let _ = hpack_decode_headers(nul_val)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+
+    // 5. HTTP/2 PRIORITY, PUSH_PROMISE, SETTINGS bounds, and padding overflow checks.
+    let bad_prio_stream: [u8; 14] = [0, 0, 5, H2_FRAME_PRIORITY, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert (try { let _ = h2_parse_frame(bad_prio_stream)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    let bad_prio_len: [u8; 13] = [0, 0, 4, H2_FRAME_PRIORITY, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+    assert (try { let _ = h2_parse_frame(bad_prio_len)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    let bad_push: [u8; 12] = [0, 0, 3, H2_FRAME_PUSH_PROMISE, 0, 0, 0, 0, 1, 0, 0, 0]
+    assert (try { let _ = h2_parse_frame(bad_push)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+
+    let bad_s_push: [u8; 6] = [0, 2, 0, 0, 0, 2] // ENABLE_PUSH = 2
+    assert (try { let _ = h2_parse_settings(bad_s_push)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    let bad_s_win: [u8; 6] = [0, 4, 0x80, 0, 0, 0] // INITIAL_WINDOW_SIZE = 2^31
+    assert (try { let _ = h2_parse_settings(bad_s_win)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+    let bad_s_mfs: [u8; 6] = [0, 5, 0, 0, 0x3F, 0xFF] // MAX_FRAME_SIZE = 16383
+    assert (try { let _ = h2_parse_settings(bad_s_mfs)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+
+    // Padded DATA frame with pad_len >= payload_len rejected
+    let bad_pad_data = H2Frame { frame_type: H2_FRAME_DATA, flags: H2_FLAG_PADDED, stream_id: 1, payload: [5, 0, 0] }
+    assert (try { let _ = h2_extract_data_payload(bad_pad_data)?; false } catch { HttpError.Malformed { .. } => true, _ => false })
+
+    // 6. gRPC frame length > 64 MiB (0xFFFF_FFFF = 4 GiB) rejected immediately from 5 bytes.
+    let grpc_4g: [u8; 5] = [0, 0xFF, 0xFF, 0xFF, 0xFF]
+    let over_4g = try {
+        let _ = grpc_frame_decode(grpc_4g)?
+        false
+    } catch {
+        HttpError.FrameTooLarge { limit } => limit == MAX_GRPC_MESSAGE_BYTES,
+        _ => false,
+    }
+    assert over_4g
+}

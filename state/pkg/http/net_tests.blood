@@ -1,0 +1,326 @@
+namespace http
+
+priv fn demo_handler(req: HttpRequest) -> HttpResponse {
+    if req.method == "GET" && req.path == "/v1/slot" {
+        let resp = HttpResponse.json(200, b"{\"slot\":333000123}".to_vec())
+        apply_cors_headers(mut resp)
+        if wants_blood_proof(req.headers) {
+            set_blood_proof_tier(mut resp, PROOF_TIER_L1)
+        }
+        return resp
+    }
+    if req.method == "POST" && req.path == "/rpc" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"echo\":")
+        out.push_bytes(req.body)
+        out.push_byte('}')
+        return HttpResponse.json(200, out.into_vec())
+    }
+    if req.method == "GET" && req.path == "/echo-query" {
+        let q = req.query
+        return HttpResponse { status: 200, headers: [("content-type", "text/plain")], body: std.bytes.of_str(q) }
+    }
+    HttpResponse.json(404, b"{\"error\":\"not found\"}".to_vec())
+}
+
+priv fn wait_accept_nb(server: HttpServer) -> std.os.Fd needs { std.sys.Net, std.sys.Unix } fails { HttpError } {
+    for _ in 0..1000 {
+        if server.accept_nonblocking()? is .Some(f) {
+            return f
+        }
+    }
+    fail HttpError.Io { msg: "non-blocking accept timed out" }
+}
+
+test "loopback TCP HTTP/1.1 GET, POST, and 413 body-cap roundtrip via HttpServer and http_client" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let server = HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer HttpServer.close(move server)
+        let port = server.port
+        assert port > 0
+
+        // 1) GET with custom x-blood-proof header -> verifies 200, CORS, and x-blood-proof-tier.
+        let get_resp = scope {
+            let t = fork {
+                server.serve_once_net({ req => demo_handler(req) })?
+            }
+            let r_res = try http_client_get("127.0.0.1", port, "/v1/slot?commitment=confirmed", [("x-blood-proof", "1")])
+            let served = t.join()?
+            assert served == 1
+            r_res?
+        }
+        assert get_resp.status == 200
+        assert get_resp.body.view_of().eq(b"{\"slot\":333000123}")
+        assert get_resp.header("x-blood-proof-tier") == .Some(PROOF_TIER_L1)
+        assert get_resp.header("access-control-allow-origin") == .Some("*")
+
+        // 2) POST with JSON body -> verifies exact body echo.
+        let post_resp = scope {
+            let t = fork {
+                server.serve_once_net({ req => demo_handler(req) })?
+            }
+            let r_res = try http_client_post("127.0.0.1", port, "/rpc", b"{\"id\":7}", [("content-type", "application/json")])
+            let served = t.join()?
+            assert served == 1
+            r_res?
+        }
+        assert post_resp.status == 200
+        assert post_resp.body.view_of().eq(b"{\"echo\":{\"id\":7}}")
+
+        // 3) Oversized body (> max_body) returns HTTP 413 cleanly.
+        let big_body: Vec<u8> = Vec.with_capacity(70_000)
+        for _ in 0u64..70_000u64 { big_body.push('x') }
+        let err_resp = scope {
+            let t = fork {
+                server.serve_once_net({ req => demo_handler(req) })?
+            }
+            let r_res = try http_client_post("127.0.0.1", port, "/rpc", big_body, [])
+            let _ = t.join()?
+            r_res?
+        }
+        assert err_resp.status == 413
+    }
+}
+
+test "loopback TCP non-blocking HttpConn keep-alive pipelining roundtrip" {
+    provide { std.sys.Host } {
+        let server = HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer HttpServer.close(move server)
+        let port = server.port
+        server.set_nonblocking(true)?
+
+        // Connect client and write two pipelined HTTP/1.1 requests (first keep-alive, second close).
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move client)
+        let req1 = encode_http_request("GET", "127.0.0.1", port, "/v1/slot", [], [], true)
+        let req2 = encode_http_request("GET", "127.0.0.1", port, "/echo-query?k=val", [], [], false)
+        let both = std.bytes.Bytes.new()
+        both.push_bytes(req1)
+        both.push_bytes(req2)
+        write_all_fd(client, both.view_of())?
+
+        let srv_fd = wait_accept_nb(server)?
+        defer std.sys.Net.close_quiet(move srv_fd)
+
+        let conn = HttpConn.new("127.0.0.1", false, 65_536)
+        let handled: u64 = 0
+        for _ in 0..1000 {
+            let _ = conn.nb_read(srv_fd)?
+            while conn.next_request()? is .Some(req) {
+                let ka = req.keep_alive
+                let resp = demo_handler(req)
+                conn.enqueue_response(resp, ka)
+                handled += 1
+            }
+            if conn.has_pending_write() {
+                let _ = conn.nb_write(srv_fd)?
+            }
+            if handled == 2 && !conn.has_pending_write() { break }
+        }
+        assert handled == 2
+
+        // Read both responses back from the single keep-alive TCP socket!
+        let r_buf = std.bytes.Bytes.with_capacity(1024)
+        let got1: Option<HttpResponse> = .None
+        let got2: Option<HttpResponse> = .None
+        for _ in 0..200 {
+            let _ = std.sys.Net.recv_upto(client, mut r_buf, 4096)?
+            if got1 is .None {
+                if parse_http_response(r_buf.view_of(), 65_536)? is .Some((resp1, c1)) {
+                    r_buf.consume(c1)
+                    got1 = .Some(move resp1)
+                }
+            }
+            if got1 is .Some(_) && got2 is .None {
+                if parse_http_response(r_buf.view_of(), 65_536)? is .Some((resp2, c2)) {
+                    r_buf.consume(c2)
+                    got2 = .Some(move resp2)
+                    break
+                }
+            }
+        }
+        let .Some(resp1) = got1 else { assert false; return }
+        let .Some(resp2) = got2 else { assert false; return }
+        assert resp1.status == 200 && resp1.body.view_of().eq(b"{\"slot\":333000123}")
+        assert resp1.header("connection") == .Some("keep-alive")
+        assert resp2.status == 200 && resp2.body.view_of().eq(b"k=val")
+        assert resp2.header("connection") == .Some("close")
+    }
+}
+
+test "loopback Unix domain socket HTTP/1.1 GET, POST, and serve_once roundtrip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bhu")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let sock_path = tmp.join("s.sock")?
+
+        let server = HttpServer.bind_unix(sock_path, 65_536)?
+        defer HttpServer.close(move server)
+        assert server.is_unix
+
+        // 1) Concurrent Unix GET via http_unix_get + HttpServer.serve_once_net
+        let resp1 = scope {
+            let t = fork {
+                server.serve_once_net({ req => demo_handler(req) })?
+            }
+            let r_res = try http_unix_get(sock_path, "/v1/slot", [("x-blood-proof", "true")])
+            let served = t.join()?
+            assert served == 1
+            r_res?
+        }
+        assert resp1.status == 200
+        assert resp1.body.view_of().eq(b"{\"slot\":333000123}")
+        assert resp1.header("x-blood-proof-tier") == .Some(PROOF_TIER_L1)
+
+        // 2) Concurrent Unix POST via http_unix_post + HttpServer.serve_once_net
+        let resp2 = scope {
+            let t = fork {
+                server.serve_once_net({ req => demo_handler(req) })?
+            }
+            let r_res = try http_unix_post(sock_path, "/rpc", b"{\"method\":\"getSlot\"}", [("content-type", "application/json")])
+            let served = t.join()?
+            assert served == 1
+            r_res?
+        }
+        assert resp2.status == 200
+        assert resp2.body.view_of().eq(b"{\"echo\":{\"method\":\"getSlot\"}}")
+
+        // 3) Direct HttpServer.serve_once using std.sys.Unix.accept
+        let cli3 = std.sys.Unix.connect(sock_path)?
+        defer std.sys.Net.close_quiet(move cli3)
+        let get_wire = encode_http_request_host("GET", "localhost", "/echo-query?unix=1", [], [], false)
+        write_all_fd(cli3, get_wire)?
+        let n3 = server.serve_once({ req => demo_handler(req) })?
+        assert n3 == 1
+        let resp3 = read_http_response_fd(cli3, 65_536)?
+        assert resp3.status == 200 && resp3.body.view_of().eq(b"unix=1")
+    }
+}
+
+test "loopback TCP WebSocket upgrade and RFC 6455 masked frame exchange" {
+    provide { std.sys.Host } {
+        let server = HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer HttpServer.close(move server)
+        let port = server.port
+
+        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move cli)
+
+        let upg_req = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        write_all_fd(cli, upg_req)?
+
+        let srv = server.accept_blocking()?
+        defer std.sys.Net.close_quiet(move srv)
+
+        let srv_in = std.bytes.Bytes.new()
+        let .Some(req) = read_http_request_fd(srv, mut srv_in, "127.0.0.1", 65_536)? else { assert false; return }
+        let .Some(ws_key) = ws_parse_upgrade_request(req) else { assert false; return }
+        write_all_fd(srv, ws_upgrade_response_bytes(ws_key))?
+
+        // Client reads 101 Switching Protocols response.
+        let cli_in = std.bytes.Bytes.new()
+        let upg_resp: Option<HttpResponse> = .None
+        while upg_resp is .None {
+            let got = std.sys.Net.recv_upto(cli, mut cli_in, 4096)?
+            assert got > 0
+            if parse_http_response(cli_in.view_of(), 4096)? is .Some((r, c)) {
+                cli_in.consume(c)
+                upg_resp = .Some(move r)
+            }
+        }
+        let .Some(r101) = upg_resp else { assert false; return }
+        assert r101.status == 101
+        assert r101.header("sec-websocket-accept") == .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+        // Client sends masked Text frame; server unmasks and replies with unmasked Text frame.
+        let c_frame = ws_encode_masked_frame(
+            WsFrame { fin: true, opcode: WS_OP_TEXT, masked: true, payload: b"{\"method\":\"slotSubscribe\"}".to_vec() },
+            [0xde, 0xad, 0xbe, 0xef],
+        )
+        write_all_fd(cli, c_frame)?
+
+        while ws_parse_client_frame(srv_in.view_of(), MAX_WS_FRAME_BYTES)? is .None {
+            let got = std.sys.Net.recv_upto(srv, mut srv_in, 4096)?
+            assert got > 0
+        }
+        let .Some((s_frame, s_n)) = ws_parse_client_frame(srv_in.view_of(), MAX_WS_FRAME_BYTES)? else { assert false; return }
+        srv_in.consume(s_n)
+        assert s_frame.opcode == WS_OP_TEXT && s_frame.payload.view_of().eq(b"{\"method\":\"slotSubscribe\"}")
+
+        write_all_fd(srv, ws_encode_text("{\"result\":1}"))?
+        while ws_parse_frame(cli_in.view_of(), MAX_WS_FRAME_BYTES)? is .None {
+            let got = std.sys.Net.recv_upto(cli, mut cli_in, 4096)?
+            assert got > 0
+        }
+        let .Some((reply, _)) = ws_parse_frame(cli_in.view_of(), MAX_WS_FRAME_BYTES)? else { assert false; return }
+        assert !reply.masked && reply.opcode == WS_OP_TEXT && reply.payload.view_of().eq(b"{\"result\":1}")
+    }
+}
+
+test "loopback Unix socket h2c preface, HPACK headers, and gRPC 5-byte frame roundtrip" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bh2")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let sock_path = tmp.join("g.sock")?
+
+        let server = HttpServer.bind_unix(sock_path, 65_536)?
+        defer HttpServer.close(move server)
+
+        let cli = std.sys.Unix.connect(sock_path)?
+        defer std.sys.Net.close_quiet(move cli)
+
+        // Client writes HTTP/2 preface + SETTINGS + HEADERS (HPACK) + DATA (gRPC 5-byte msg).
+        let hpack_req = hpack_encode_headers_huffman([
+            (":method", "POST"),
+            (":scheme", "http"),
+            (":path", "/geyser.Geyser/GetSlot"),
+            ("content-type", "application/grpc"),
+            ("x-token", "tok123"),
+        ])
+        let grpc_req = grpc_frame_encode(b"\x08\x01")
+        let wire = std.bytes.Bytes.new()
+        wire.push_str(H2_CLIENT_PREFACE)
+        wire.push_bytes(h2_encode_settings([(H2_SETTINGS_MAX_FRAME_SIZE, 65_536)]))
+        wire.push_bytes(h2_encode_frame(H2Frame {
+            frame_type: H2_FRAME_HEADERS
+            flags: H2_FLAG_END_HEADERS
+            stream_id: 1
+            payload: move hpack_req
+        }))
+        wire.push_bytes(h2_encode_frame(H2Frame {
+            frame_type: H2_FRAME_DATA
+            flags: H2_FLAG_END_STREAM
+            stream_id: 1
+            payload: move grpc_req
+        }))
+        write_all_fd(cli, wire.view_of())?
+
+        let srv = server.accept_blocking()?
+        defer std.sys.Net.close_quiet(move srv)
+
+        let s_in = std.bytes.Bytes.new()
+        while s_in.len() < wire.len() {
+            let got = std.sys.Net.recv_upto(srv, mut s_in, 4096)?
+            assert got > 0
+        }
+        let .Some(pref_n) = h2_check_preface(s_in.view_of())? else { assert false; return }
+        s_in.consume(pref_n)
+
+        let .Some((f_set, n_set)) = h2_parse_frame(s_in.view_of())? else { assert false; return }
+        s_in.consume(n_set)
+        assert f_set.frame_type == H2_FRAME_SETTINGS
+
+        let .Some((f_hdr, n_hdr)) = h2_parse_frame(s_in.view_of())? else { assert false; return }
+        s_in.consume(n_hdr)
+        assert f_hdr.frame_type == H2_FRAME_HEADERS && f_hdr.stream_id == 1
+        let decoded_hdrs = hpack_decode_headers(h2_extract_headers_block(f_hdr)?)?
+        assert header_get(decoded_hdrs, ":path") == .Some("/geyser.Geyser/GetSlot")
+        assert header_get(decoded_hdrs, "x-token") == .Some("tok123")
+
+        let .Some((f_data, n_data)) = h2_parse_frame(s_in.view_of())? else { assert false; return }
+        s_in.consume(n_data)
+        assert f_data.frame_type == H2_FRAME_DATA && f_data.stream_id == 1
+        let .Some((grpc_msg, _)) = grpc_frame_decode(h2_extract_data_payload(f_data)?)? else { assert false; return }
+        assert grpc_msg.view_of().eq(b"\x08\x01")
+    }
+}

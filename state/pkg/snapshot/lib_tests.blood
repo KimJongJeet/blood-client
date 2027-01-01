@@ -1,0 +1,391 @@
+/// Tests for AppendVec binary parsing, streaming chunk parser, path parsers,
+/// and snapshot filename parsing/formatting.
+namespace snapshot
+
+priv fn test_key(tag: u8, id: u8) -> codec.Key {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0] = tag
+    bytes[1] = id
+    bytes[31] = tag ^ id ^ 0x5au8
+    codec.Key { bytes }
+}
+
+test "appendvec layout constants, alignment, and multi-record odd-length roundtrip" {
+    assert STORE_META_OVERHEAD == 136
+    assert APPEND_VEC_ALIGNMENT == 8
+    assert align_up_8(0) == 0
+    assert align_up_8(136) == 136
+    assert align_up_8(137) == 144
+    assert align_up_8(144) == 144
+    assert calculate_stored_size(0) == 136
+    assert calculate_stored_size(1) == 144
+    assert calculate_stored_size(7) == 144
+    assert calculate_stored_size(8) == 144
+    assert calculate_stored_size(9) == 152
+    assert calculate_stored_size(165) == 304 // 136 + 165 = 301 -> 304
+
+    let lengths: [u64; 8] = [0, 1, 3, 7, 8, 13, 165, 255]
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    for idx in 0..8 {
+        let len = lengths[idx]
+        let pk = test_key(0x10, (idx + 1).to_u8())
+        let data: Vec<u8> = Vec.with_capacity_u8(len)
+        for j in 0..len {
+            data.push(((j + idx) & 0xff).to_u8())
+        }
+        // Alternate rent_epoch = 0 (must normalize to u64::MAX) and non-zero rent_epoch.
+        let re: u64 = if (idx & 1) == 0 { 0 } else { 600 + idx }
+        let rec = encode_appendvec_record(
+            100 + idx,
+            pk,
+            1_000 + idx,
+            re,
+            codec.SYSTEM_PROGRAM_ID,
+            (idx == 2),
+            [0xeeu8; 32],
+            data.view_of(),
+        )
+        assert (rec.len() & 7) == 0
+        buf.push_bytes(rec.view_of())
+    }
+    let raw = buf.into_vec()
+
+    let (records, rep) = parse_appendvec(raw.view_of())?
+    assert records.len() == 8
+    assert rep.accounts_parsed == 8
+    assert rep.bytes_consumed == raw.len()
+    assert !rep.stopped_at_zero_padding
+    assert !rep.stopped_at_invalid_record
+
+    for idx in 0..8 {
+        let r = records[idx]
+        assert r.header.write_version == 100 + idx
+        assert r.header.pubkey == test_key(0x10, (idx + 1).to_u8())
+        assert r.header.lamports == 1_000 + idx
+        let expected_re: u64 = if (idx & 1) == 0 { std.u64.MAX } else { 600 + idx }
+        assert r.header.rent_epoch == expected_re
+        assert r.header.executable == (idx == 2)
+        assert r.header.data_len == lengths[idx]
+        assert r.data.len() == lengths[idx]
+        for j in 0..lengths[idx] {
+            assert r.data[j] == ((j + idx) & 0xff).to_u8()
+        }
+    }
+
+    // Verify whole_records_len splits cleanly on record boundaries.
+    let (whole_all, stopped_all) = whole_records_len(raw.view_of())
+    assert whole_all == raw.len()
+    assert !stopped_all
+    let (whole_cut, stopped_cut) = whole_records_len(raw.view_of()[0..(raw.len() - 5)])
+    assert whole_cut < raw.len() - 5
+    assert !stopped_cut
+}
+
+test "appendvec parses SystemProgram, SPL Token, Token-2022, closed tombstone, and stops at trailing zero padding" {
+    let mint = test_key(0x21, 1)
+    let wallet = test_key(0x22, 2)
+    let spl_ata = test_key(0x23, 3)
+    let t22_ata = test_key(0x24, 4)
+    let closed_pk = test_key(0x77, 7)
+
+    let spl_data: Vec<u8> = Vec.filled<u8>(165, 0u8)
+    for i in 0..32 { spl_data[i] = mint.bytes[i] }
+    for i in 0..32 { spl_data[32 + i] = wallet.bytes[i] }
+    let spl_amt_dst = spl_data.slice_mut(64, 72)
+    std.bytes.store_u64_le_slice(mut spl_amt_dst, 0, 555_000_000)
+    spl_data[108] = 1u8 // Initialized
+
+    let t22_data: Vec<u8> = Vec.filled<u8>(170, 0u8)
+    for i in 0..32 { t22_data[i] = mint.bytes[i] }
+    for i in 0..32 { t22_data[32 + i] = wallet.bytes[i] }
+    let t22_amt_dst = t22_data.slice_mut(64, 72)
+    std.bytes.store_u64_le_slice(mut t22_amt_dst, 0, 999_000)
+    t22_data[108] = 1u8
+    t22_data[165] = 2u8 // AccountType::Account
+
+    let buf = std.bytes.Bytes.with_capacity(8192)
+
+    // 1. SystemProgram itself: pubkey == [0u8; 32], lamports == 1, executable == true, NativeLoader owner.
+    // MUST NOT be treated as trailing zero padding!
+    buf.push_bytes(encode_appendvec_record(
+        1,
+        codec.SYSTEM_PROGRAM_ID,
+        1,
+        0,
+        codec.NATIVE_LOADER,
+        true,
+        [0u8; 32],
+        b"system_program",
+    ).view_of())
+
+    // 2. Closed account tombstone: non-zero pubkey, lamports == 0, owner == SystemProgram, data_len == 0.
+    buf.push_bytes(encode_appendvec_record(
+        2,
+        closed_pk,
+        0,
+        0,
+        codec.SYSTEM_PROGRAM_ID,
+        false,
+        [0u8; 32],
+        [],
+    ).view_of())
+
+    // 3. SPL Token account (165 bytes)
+    buf.push_bytes(encode_appendvec_record(
+        3,
+        spl_ata,
+        2_039_280,
+        std.u64.MAX,
+        codec.SPL_TOKEN_PROGRAM_ID,
+        false,
+        [0u8; 32],
+        spl_data.view_of(),
+    ).view_of())
+
+    // 4. Token-2022 account (170 bytes)
+    buf.push_bytes(encode_appendvec_record(
+        4,
+        t22_ata,
+        2_157_600,
+        0,
+        codec.TOKEN_2022_PROGRAM_ID,
+        false,
+        [0u8; 32],
+        t22_data.view_of(),
+    ).view_of())
+
+    let end_of_valid = buf.len()
+
+    // 5. 4,096 bytes of trailing zero-filled unused AppendVec capacity.
+    let zeros: Vec<u8> = Vec.filled<u8>(4096, 0u8)
+    buf.push_bytes(zeros.view_of())
+    let raw = buf.into_vec()
+
+    let (records, rep) = parse_appendvec_strict(raw.view_of())?
+    assert records.len() == 4
+    assert rep.accounts_parsed == 4
+    assert rep.bytes_consumed == end_of_valid
+    assert rep.stopped_at_zero_padding
+    assert !rep.stopped_at_invalid_record
+
+    // Verify SystemProgram
+    assert records[0].header.pubkey == codec.SYSTEM_PROGRAM_ID
+    assert records[0].header.lamports == 1
+    assert records[0].header.executable
+    assert records[0].header.owner == codec.NATIVE_LOADER
+    assert records[0].header.rent_epoch == std.u64.MAX
+    assert std.bytes.eq(records[0].data.view_of(), b"system_program")
+
+    // Verify closed tombstone
+    assert records[1].header.pubkey == closed_pk
+    assert records[1].header.lamports == 0
+    assert records[1].data.is_empty()
+
+    // Verify SPL Token + Token-2022 decode cleanly via codec
+    let .Some(spl_meta) = codec.parse_token_account_meta(records[2].header.owner, records[2].data.view_of()) else {
+        assert false
+        return
+    }
+    assert spl_meta.mint == mint && spl_meta.owner == wallet && spl_meta.amount == 555_000_000 && spl_meta.program_tag == 0u8
+
+    let .Some(t22_meta) = codec.parse_token_account_meta(records[3].header.owner, records[3].data.view_of()) else {
+        assert false
+        return
+    }
+    assert t22_meta.mint == mint && t22_meta.owner == wallet && t22_meta.amount == 999_000 && t22_meta.program_tag == 1u8
+    assert records[3].header.rent_epoch == std.u64.MAX
+}
+
+test "appendvec rejects invalid executable=2, data_len > 10 MiB, and truncated mid-record" {
+    let valid = encode_appendvec_record(
+        1,
+        test_key(0x12, 1),
+        500,
+        0,
+        codec.SYSTEM_PROGRAM_ID,
+        false,
+        [0u8; 32],
+        [7u8; 10],
+    )
+
+    // Case 1: Invalid executable byte (2)
+    let bad_exec = valid.clone()
+    let ex_hdr: Vec<u8> = Vec.filled<u8>(STORE_META_OVERHEAD, 0u8)
+    ex_hdr[16] = 0xccu8 // non-zero pubkey
+    ex_hdr[96] = 2u8    // invalid executable
+    bad_exec.push_bytes(ex_hdr.view_of())
+
+    let (r1, rep1) = parse_appendvec(bad_exec.view_of())?
+    assert r1.len() == 1
+    assert rep1.stopped_at_invalid_record
+    assert !rep1.stopped_at_zero_padding
+    assert (try parse_appendvec_strict(bad_exec.view_of())) is .Err(.BadAppendVec { .. })
+
+    // Case 2: Oversized data_len > 10 MiB (10_485_761)
+    let oversized = valid.clone()
+    let ov_hdr: Vec<u8> = Vec.filled<u8>(STORE_META_OVERHEAD, 0u8)
+    let ov_dst = ov_hdr.slice_mut(8, 16)
+    std.bytes.store_u64_le_slice(mut ov_dst, 0, codec.MAX_ACCOUNT_DATA_LEN + 1)
+    ov_hdr[16] = 0xbbu8
+    oversized.push_bytes(ov_hdr.view_of())
+
+    let (r2, rep2) = parse_appendvec(oversized.view_of())?
+    assert r2.len() == 1
+    assert rep2.stopped_at_invalid_record
+    assert (try parse_appendvec_strict(oversized.view_of())) is .Err(.BadAppendVec { .. })
+
+    // Case 2b: Hostile u64::MAX data_len (no overflow!)
+    let max_len = valid.clone()
+    let mh_hdr: Vec<u8> = Vec.filled<u8>(STORE_META_OVERHEAD, 0u8)
+    let mh_dst = mh_hdr.slice_mut(8, 16)
+    std.bytes.store_u64_le_slice(mut mh_dst, 0, std.u64.MAX)
+    mh_hdr[16] = 0xddu8
+    max_len.push_bytes(mh_hdr.view_of())
+    let (r2b, rep2b) = parse_appendvec(max_len.view_of())?
+    assert r2b.len() == 1
+    assert rep2b.stopped_at_invalid_record
+
+    // Case 3: Truncated mid-record payload (header declares data_len = 500, only 20 bytes follow)
+    let trunc_body = valid.clone()
+    let tb_hdr: Vec<u8> = Vec.filled<u8>(STORE_META_OVERHEAD, 0u8)
+    let tb_dst = tb_hdr.slice_mut(8, 16)
+    std.bytes.store_u64_le_slice(mut tb_dst, 0, 500)
+    tb_hdr[16] = 0xaau8
+    trunc_body.push_bytes(tb_hdr.view_of())
+    for _ in 0..20 { trunc_body.push(0x42u8) }
+
+    let (r3, rep3) = parse_appendvec(trunc_body.view_of())?
+    assert r3.len() == 1
+    assert rep3.stopped_at_invalid_record
+    assert (try parse_appendvec_strict(trunc_body.view_of())) is .Err(.BadAppendVec { .. })
+
+    // Case 4: Truncated mid-header (100 non-zero bytes after valid record)
+    let trunc_hdr = valid.clone()
+    for _ in 0..100 { trunc_hdr.push(1u8) }
+    let (r4, rep4) = parse_appendvec(trunc_hdr.view_of())?
+    assert r4.len() == 1
+    assert rep4.stopped_at_invalid_record
+    assert (try parse_appendvec_strict(trunc_hdr.view_of())) is .Err(.BadAppendVec { .. })
+
+    // Case 5: Exact payload right up to EOF without trailing 8-byte alignment padding is valid!
+    let unpadded = valid.view_of()[0..(STORE_META_OVERHEAD + 10)]
+    let (r5, rep5) = parse_appendvec_strict(unpadded)?
+    assert r5.len() == 1
+    assert rep5.bytes_consumed == STORE_META_OVERHEAD + 10
+    assert !rep5.stopped_at_invalid_record
+    assert r5[0].data.len() == 10
+}
+
+test "appendvec stream parser matches slice parser across 1B, 7B, and 137B chunk splits" {
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    let rec0 = encode_appendvec_record(1, test_key(1, 1), 100, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"abc")
+    let rec1 = encode_appendvec_record(2, test_key(1, 2), 200, 55, codec.SYSTEM_PROGRAM_ID, true, [0u8; 32], b"0123456789ABCDEF")
+    let rec2_full = encode_appendvec_record(3, test_key(1, 3), 300, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"unpadded")
+    let off1 = rec0.len()
+    let off2 = rec0.len() + rec1.len()
+    buf.push_bytes(rec0.view_of())
+    buf.push_bytes(rec1.view_of())
+    // Omit trailing alignment pad on the final record (exact EOF test).
+    buf.push_bytes(rec2_full.view_of()[0..(STORE_META_OVERHEAD + 8)])
+    let raw = buf.into_vec()
+
+    let step_sizes: [u64; 3] = [1, 7, 137]
+    for si in 0..3 {
+        let step = step_sizes[si]
+        let parser = AppendVecStreamParser.new()
+        let out: Vec<(u64, AppendVecRecord)> = []
+        let pos: u64 = 0
+        while pos < raw.len() {
+            let end = if raw.len() - pos > step { pos + step } else { raw.len() }
+            parser.push_into(raw.view_of()[pos..end], mut out)?
+            pos = end
+        }
+        parser.finish_into(mut out)?
+        assert out.len() == 3
+        assert out[0].0 == 0 && out[0].1.header.lamports == 100
+        assert out[1].0 == off1 && out[1].1.header.lamports == 200
+        assert out[2].0 == off2 && out[2].1.header.lamports == 300 && std.bytes.eq(out[2].1.data.view_of(), b"unpadded")
+    }
+
+    // Truncated mid-payload must fail in finish_into!
+    let cut = raw.view_of()[0..(raw.len() - 3)]
+    let p_bad = AppendVecStreamParser.new()
+    let out_bad: Vec<(u64, AppendVecRecord)> = []
+    p_bad.push_into(cut, mut out_bad)?
+    assert (try p_bad.finish_into(mut out_bad)) is .Err(.BadAppendVec { .. })
+}
+
+test "appendvec, manifest, status_cache, and version path parsers" {
+    assert parse_appendvec_path_slot("accounts/12345.67") == .Some((12345, 67))
+    assert parse_appendvec_path_slot("./accounts/487370000.0") == .Some((487_370_000, 0))
+    assert parse_appendvec_path_slot("/accounts/196493007.99") == .Some((196_493_007, 99))
+    assert parse_appendvec_path_slot("accounts\\42.7") == .Some((42, 7))
+
+    assert parse_appendvec_path_slot("accounts/").is_none()
+    assert parse_appendvec_path_slot("accounts/12345").is_none()
+    assert parse_appendvec_path_slot("accounts/12345.").is_none()
+    assert parse_appendvec_path_slot("accounts/.67").is_none()
+    assert parse_appendvec_path_slot("accounts/abc.67").is_none()
+    assert parse_appendvec_path_slot("accounts/123.abc").is_none()
+    assert parse_appendvec_path_slot("accounts/123.45.67").is_none()
+    assert parse_appendvec_path_slot("accounts/sub/123.4").is_none()
+    assert parse_appendvec_path_slot("../accounts/123.4").is_none()
+    assert parse_appendvec_path_slot("snapshots/123/123").is_none()
+    assert parse_appendvec_path_slot("version").is_none()
+    assert parse_appendvec_path_slot("accounts/999999999999999999999999999.1").is_none()
+
+    assert parse_manifest_path_slot("snapshots/487370000/487370000") == .Some(487_370_000)
+    assert parse_manifest_path_slot("./snapshots/500/500") == .Some(500)
+    assert parse_manifest_path_slot("snapshots/500/501").is_none()
+    assert parse_manifest_path_slot("snapshots/0500/500").is_none()
+    assert parse_manifest_path_slot("snapshots/500/500/extra").is_none()
+    assert parse_manifest_path_slot("../snapshots/500/500").is_none()
+
+    assert is_status_cache_path("snapshots/status_cache")
+    assert is_status_cache_path("./snapshots/status_cache")
+    assert !is_status_cache_path("snapshots/other")
+    assert is_version_path("version")
+    assert is_version_path("./version")
+    assert !is_version_path("snapshots/version")
+}
+
+test "snapshot filename parser covers full, incremental, all compressions, URLs, and rejects malformed names" {
+    let h32 = codec.key_to_base58(test_key(0x55, 0xaa))
+
+    // Full snapshot variants across zst, bz2, lz4, gz, tar
+    let .Some(f_zst) = parse_snapshot_filename("snapshot-312345678-$h32.tar.zst") else { assert false; return }
+    assert !f_zst.is_incremental && f_zst.base_slot.is_none() && f_zst.slot == 312_345_678 && f_zst.hash_str == h32 && f_zst.compression == "zst"
+    assert format_snapshot_filename(f_zst) == "snapshot-312345678-$h32.tar.zst"
+
+    let .Some(f_full) = parse_snapshot_filename("http://peer.example:8899/full-snapshot-312345678-$h32.tar.bz2?dl=1") else { assert false; return }
+    assert !f_full.is_incremental && f_full.base_slot.is_none() && f_full.slot == 312_345_678 && f_full.hash_str == h32 && f_full.compression == "bz2"
+
+    let .Some(f_lz4) = parse_snapshot_filename("/data/snaps/snapshot-100-$h32.tar.lz4") else { assert false; return }
+    assert f_lz4.slot == 100 && f_lz4.compression == "lz4"
+
+    let .Some(f_gz) = parse_snapshot_filename("snapshot-200-$h32.tar.gz") else { assert false; return }
+    assert f_gz.slot == 200 && f_gz.compression == "gz"
+
+    let .Some(f_tar) = parse_snapshot_filename("snapshot-300-$h32.tar") else { assert false; return }
+    assert f_tar.slot == 300 && f_tar.compression == "tar"
+
+    // Incremental snapshot variants
+    let .Some(inc) = parse_snapshot_filename("incremental-snapshot-312300000-312345678-$h32.tar.zst") else { assert false; return }
+    assert inc.is_incremental && inc.base_slot == .Some(312_300_000) && inc.slot == 312_345_678 && inc.hash_str == h32 && inc.compression == "zst"
+    assert format_snapshot_filename(inc) == "incremental-snapshot-312300000-312345678-$h32.tar.zst"
+
+    let .Some(inc_bz2) = parse_snapshot_filename("https://1.2.3.4:8899/incremental-snapshot-100-250-$h32.tar.bz2") else { assert false; return }
+    assert inc_bz2.is_incremental && inc_bz2.base_slot == .Some(100) && inc_bz2.slot == 250 && inc_bz2.compression == "bz2"
+
+    // Rejections
+    assert parse_snapshot_filename("snapshot.tar.zst").is_none()
+    assert parse_snapshot_filename("snapshot-100-.tar.zst").is_none()
+    assert parse_snapshot_filename("snapshot-abc-$h32.tar.zst").is_none()
+    assert parse_snapshot_filename("snapshot-100-0OIlBadBase58.tar.zst").is_none()
+    assert parse_snapshot_filename("snapshot-100-$h32-extra.tar.zst").is_none()
+    assert parse_snapshot_filename("snapshot-100-$h32.tar.xz").is_none()
+    assert parse_snapshot_filename("snapshot-100-$h32.tar.zst.part").is_none()
+    assert parse_snapshot_filename("incremental-snapshot-500-500-$h32.tar.zst").is_none() // base == slot
+    assert parse_snapshot_filename("incremental-snapshot-600-500-$h32.tar.zst").is_none() // base > slot
+    assert parse_snapshot_filename("incremental-snapshot-500-$h32.tar.zst").is_none()     // missing slot
+}

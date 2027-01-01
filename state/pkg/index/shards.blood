@@ -1,0 +1,2217 @@
+/// Disk-backed partitioned sorted `BSIX` v2 index shards (`INDEX_SHARDS = 64` per family x 5 families)
+/// and constant-memory external run-sort bulk shard builder (`build_index_shard_from_spill`).
+///
+/// File naming: `idx_f<fam>_s<shard:02>_g<gen:06>.bsix`
+///
+/// File layout (`BSIX` v2, 16 KiB LZ4-compressed pages):
+/// - Header (48 bytes):
+///     [0..4]   magic "BSI2"
+///     [4..8]   version u32 LE (= 2)
+///     [8]      family u8 (0..4)
+///     [9..11]  shard_id u16 LE (0..63)
+///     [11]     flags u8 (= 0)
+///     [12..20] page_count u64 LE
+///     [20..28] index_offset u64 LE
+///     [28..36] slot u64 LE
+///     [36..44] entry_count u64 LE
+///     [44..48] compacted_seq u32 LE (0 for fresh snapshot shards; delta-log frame watermark after compaction)
+/// - Pages region ([48 .. index_offset]):
+///     Each page has a 12-byte header:
+///       [0]     comp_flag u8 (0 = raw, 1 = pack.lz4_compress_prepended)
+///       [1..4]  reserved [u8; 3] (= 0)
+///       [4..8]  row_count u32 LE
+///       [8..12] page_crc32c u32 LE over header[0..8] + payload
+///     Followed by prefix-compressed runs:
+///       - Prefix families (0, 1, 2, 4): sorted strictly by `(list_key ASC, prefix8 ASC)`:
+///           `list_key[32], run_len: u32 LE, [prefix8: u64 LE, count: u32 LE] * run_len`
+///       - Mint family (3): sorted strictly by `(mint ASC, amount DESC, prefix8 ASC)`:
+///           `mint[32], run_len: u32 LE, [amount: u64 LE, prefix8: u64 LE, count: u32 LE] * run_len`
+/// - Page directory ([index_offset .. file_len - 4]):
+///     `page_count * 28` bytes:
+///       (first_key_prefix: u64 LE, first_entry_sort: u64 LE, offset: u64 LE, stored_len: u32 LE)
+/// - Footer (4 bytes):
+///     `dir_crc32c: u32 LE` over Header (48 B) + Page Directory.
+namespace index
+
+pub const BSIX_V2_MAGIC: [u8; 4] = [66u8, 83u8, 73u8, 50u8] // "BSI2"
+pub const BSIX_V2_VERSION: u32 = 2u32
+pub const BSIX_V2_HEADER_LEN: u64 = 48u64
+pub const BSIX_V2_PAGE_HEADER_LEN: u64 = 12u64
+pub const BSIX_V2_DIR_ENTRY_LEN: u64 = 28u64
+pub const BSIX_V2_FOOTER_LEN: u64 = 4u64
+pub const BSIX_V2_PAGE_TARGET_BYTES: u64 = 16_384u64
+
+priv const BSIX_V2_COMP_RAW: u8 = 0u8
+priv const BSIX_V2_COMP_LZ4: u8 = 1u8
+priv const BSIX_V2_MAX_PAGES: u64 = 16_777_216u64
+priv const BSIX_V2_MAX_PAGE_STORED_LEN: u64 = 1_048_576u64
+priv const BSIX_V2_MAX_PAGE_DECOMPRESSED_LEN: u64 = 1_048_576u64
+
+/// Fixed spill record sizes matching `pkg/snapshot`.
+pub const SPILL_PREFIX_RECORD_BYTES: u64 = 40u64 // list_key[32] || prefix8_u64_le[8]
+pub const SPILL_MINT_RECORD_BYTES: u64 = 48u64   // mint[32] || amount_u64_le[8] || prefix8_u64_le[8]
+
+/// Coalesced external-sort run record sizes.
+priv const RUN_PREFIX_RECORD_BYTES: u64 = 44u64 // list_key[32] || prefix8_u64_le[8] || count_u32_le[4]
+priv const RUN_MINT_RECORD_BYTES: u64 = 52u64   // mint[32] || amount_u64_le[8] || prefix8_u64_le[8] || count_u32_le[4]
+
+/// Default 32 MiB run sort memory cap (constant <= 48 MiB total RAM per builder worker).
+pub const SPILL_DEFAULT_RUN_CAP_BYTES: u64 = 33_554_432u64
+priv const SPILL_IO_CHUNK_BYTES: u64 = 131_072u64
+priv const MERGE_READ_BUF_BYTES: u64 = 131_072u64
+priv const MAX_MERGE_FANIN: u64 = 64u64
+
+/// 8-byte magic + 8-byte `raw_bytes` LE header for LZ4-framed index spills (`"BSISLZ4\0"`).
+priv const IDX_SPILL_LZ4_MAGIC: [u8; 8] = [66u8, 83u8, 73u8, 83u8, 76u8, 90u8, 52u8, 0u8]
+priv const IDX_SPILL_LZ4_HDR_LEN: u64 = 16u64
+priv const SPILL_FRAME_HDR_LEN: u64 = 5u64
+priv const SPILL_FRAME_RAW: u8 = 0u8
+priv const SPILL_FRAME_LZ4: u8 = 1u8
+priv const IDX_SPILL_MAX_FRAME_UNPACKED: u64 = 4_194_304u64
+
+priv fn is_idx_spill_lz4_magic(b: [u8]) -> bool {
+    if b.len() < 8u64 {
+        return false
+    }
+    b[0] == IDX_SPILL_LZ4_MAGIC[0]
+        && b[1] == IDX_SPILL_LZ4_MAGIC[1]
+        && b[2] == IDX_SPILL_LZ4_MAGIC[2]
+        && b[3] == IDX_SPILL_LZ4_MAGIC[3]
+        && b[4] == IDX_SPILL_LZ4_MAGIC[4]
+        && b[5] == IDX_SPILL_LZ4_MAGIC[5]
+        && b[6] == IDX_SPILL_LZ4_MAGIC[6]
+        && b[7] == IDX_SPILL_LZ4_MAGIC[7]
+}
+
+priv fn write_lz4_run_frame(
+    fd: std.os.Fd,
+    mut foff: u64,
+    raw: [u8],
+    mut scratch: Vec<u8>,
+    op: str,
+) needs { std.sys.Fs } fails { IndexError } {
+    if raw.is_empty() {
+        return
+    }
+    scratch.clear()
+    let fh: [u8; 5] = [SPILL_FRAME_LZ4, 0u8, 0u8, 0u8, 0u8]
+    scratch.push_bytes(fh)
+    pack.lz4_compress_prepended_into(raw, mut scratch)
+    let comp_len = scratch.len() - SPILL_FRAME_HDR_LEN
+    if comp_len < raw.len() {
+        let cl32 = comp_len.to_u32()
+        scratch[1] = (cl32 & 0xffu32).to_u8()
+        scratch[2] = ((cl32 >> 8u32) & 0xffu32).to_u8()
+        scratch[3] = ((cl32 >> 16u32) & 0xffu32).to_u8()
+        scratch[4] = ((cl32 >> 24u32) & 0xffu32).to_u8()
+        write_all_at(fd, foff, scratch.view_of(), op)?
+        foff += scratch.len()
+    } else {
+        scratch.clear()
+        let rh: [u8; 5] = [SPILL_FRAME_RAW, 0u8, 0u8, 0u8, 0u8]
+        std.bytes.store_u32_le_slice(mut rh, 1u64, raw.len().to_u32())
+        scratch.push_bytes(rh)
+        scratch.push_bytes(raw)
+        write_all_at(fd, foff, scratch.view_of(), op)?
+        foff += scratch.len()
+    }
+}
+
+// ============================================================================
+// Formatting, Filename, Cloning, and Low-Level I/O Helpers
+// ============================================================================
+
+pub fn format_u64_padded(val: u64, width: u64) -> str {
+    let digits: Vec<u8> = Vec.with_capacity<u8>(20u64)
+    let v: u64 = val
+    if v == 0u64 {
+        digits.push(48u8)
+    } else {
+        while v > 0u64 {
+            digits.push((48u64 + (v % 10u64)).to_u8())
+            v = v / 10u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(if digits.len() > width { digits.len() } else { width })
+    let pad: u64 = if width > digits.len() { width - digits.len() } else { 0u64 }
+    let p: u64 = 0u64
+    while p < pad {
+        out.push_byte(48u8)
+        p += 1u64
+    }
+    let i: u64 = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Canonical `BSIX` v2 shard filename: `idx_f<fam>_s<shard:02>_g<gen:06>.bsix`.
+pub fn index_shard_filename(family: u8, shard: u64, generation: u64) -> str {
+    let s_str: str = format_u64_padded(shard, 2u64)
+    let g_str: str = format_u64_padded(generation, 6u64)
+    "idx_f${family}_s${s_str}_g${g_str}.bsix"
+}
+
+/// Parses `(family, shard_id, generation)` from `idx_f<fam>_s<shard>_g<gen>.bsix`.
+pub fn parse_index_shard_filename(name: str) -> Option<(u8, u64, u64)> {
+    if !name.starts_with("idx_f") || !name.ends_with(".bsix") {
+        return .None
+    }
+    let body: str = name[5u64..(name.len() - 5u64)].clone()
+    let s_pos: u64 = try {
+        body.find("_s")?
+    } catch {
+        std.NotFound => return .None,
+    }
+    let g_pos: u64 = try {
+        body.find("_g")?
+    } catch {
+        std.NotFound => return .None,
+    }
+    if s_pos == 0u64 || g_pos <= s_pos + 2u64 || g_pos + 2u64 >= body.len() {
+        return .None
+    }
+    let fam_str: str = body[0u64..s_pos].clone()
+    let shard_str: str = body[(s_pos + 2u64)..g_pos].clone()
+    let gen_str: str = body[(g_pos + 2u64)..body.len()].clone()
+
+    let fam_u64: u64 = try {
+        std.num.parse_u64(fam_str)?
+    } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    if fam_u64 >= INDEX_FAMILY_COUNT {
+        return .None
+    }
+    let shard: u64 = try {
+        std.num.parse_u64(shard_str)?
+    } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    if shard >= INDEX_SHARDS {
+        return .None
+    }
+    let generation: u64 = try {
+        std.num.parse_u64(gen_str)?
+    } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    .Some((fam_u64.to_u8(), shard, generation))
+}
+
+pub fn clone_checksum_entry(e: safe.FileChecksumEntry) -> safe.FileChecksumEntry {
+    safe.FileChecksumEntry {
+        name: e.name.clone(),
+        len: e.len,
+        crc32c: e.crc32c,
+        blake3: e.blake3,
+    }
+}
+
+pub fn clone_index_shard_meta(m: IndexShardMeta) -> IndexShardMeta {
+    let pages_copy: Vec<IndexPageEntry> = Vec.with_capacity<IndexPageEntry>(m.pages.len())
+    let i: u64 = 0u64
+    while i < m.pages.len() {
+        pages_copy.push(m.pages[i])
+        i += 1u64
+    }
+    IndexShardMeta {
+        family: m.family,
+        shard: m.shard,
+        generation: m.generation,
+        file_name: m.file_name.clone(),
+        file_len: m.file_len,
+        entry_count: m.entry_count,
+        checksum: clone_checksum_entry(m.checksum),
+        pages: move pages_copy,
+    }
+}
+
+pub fn make_empty_index_shards() -> Vec<Vec<Option<IndexShardMeta>>> {
+    let out: Vec<Vec<Option<IndexShardMeta>>> = Vec.with_capacity(INDEX_FAMILY_COUNT)
+    for _ in 0u64..INDEX_FAMILY_COUNT {
+        let fam_vec: Vec<Option<IndexShardMeta>> = Vec.with_capacity(INDEX_SHARDS)
+        for _ in 0u64..INDEX_SHARDS {
+            fam_vec.push(.None)
+        }
+        out.push(move fam_vec)
+    }
+    out
+}
+
+pub fn make_zero_index_u64_table() -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = Vec.with_capacity(INDEX_FAMILY_COUNT)
+    for _ in 0u64..INDEX_FAMILY_COUNT {
+        let fam_vec: Vec<u64> = Vec.with_capacity(INDEX_SHARDS)
+        for _ in 0u64..INDEX_SHARDS {
+            fam_vec.push(0u64)
+        }
+        out.push(move fam_vec)
+    }
+    out
+}
+
+pub fn make_zero_index_u32_table() -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = Vec.with_capacity(INDEX_FAMILY_COUNT)
+    for _ in 0u64..INDEX_FAMILY_COUNT {
+        let fam_vec: Vec<u32> = Vec.with_capacity(INDEX_SHARDS)
+        for _ in 0u64..INDEX_SHARDS {
+            fam_vec.push(0u32)
+        }
+        out.push(move fam_vec)
+    }
+    out
+}
+
+pub fn clone_shards_table(src: [Vec<Option<IndexShardMeta>>]) -> Vec<Vec<Option<IndexShardMeta>>> {
+    let out: Vec<Vec<Option<IndexShardMeta>>> = Vec.with_capacity(src.len())
+    for fi in 0u64..src.len() {
+        let row: Vec<Option<IndexShardMeta>> = Vec.with_capacity(src[fi].len())
+        for si in 0u64..src[fi].len() {
+            match src[fi][si] {
+                .Some(m) => row.push(.Some(clone_index_shard_meta(m))),
+                .None => row.push(.None),
+            }
+        }
+        out.push(move row)
+    }
+    out
+}
+
+pub fn io_to_index_err(op: str, e: std.sys.IoError) -> IndexError {
+    IndexError.Io { msg: "${op}: ${e.kind} (${e.path})" }
+}
+
+priv fn ensure_dir_exists(dir: str, op: str) needs { std.sys.Fs } fails { IndexError } {
+    if dir.len() == 0u64 {
+        fail IndexError.Io { msg: "${op}: empty directory path" }
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        e => fail io_to_index_err("${op} exists", e),
+    }
+    if !exists {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            e => fail io_to_index_err("${op} make_dir_all", e),
+        }
+        let parent: str = try {
+            std.path.parent(dir)?
+        } catch {
+            std.NotFound => ".",
+        }
+        try {
+            safe.sync_dir(parent)?
+        } catch {
+            e => fail safe_err_to_index_err("${op} sync parent dir", e),
+        }
+    }
+}
+
+priv fn write_all_at(fd: std.os.Fd, offset: u64, data: [u8], op: str) needs { std.sys.Fs } fails { IndexError } {
+    let written: u64 = 0u64
+    let total: u64 = data.len()
+    while written < total {
+        let n: u64 = try {
+            std.sys.Fs.write_at(fd, offset + written, data[written..total])?
+        } catch {
+            e => fail io_to_index_err(op, e),
+        }
+        if n == 0u64 {
+            fail IndexError.Io { msg: "${op}: zero-byte write" }
+        }
+        written += n
+    }
+}
+
+priv fn compute_fd_checksum(
+    fd: std.os.Fd,
+    file_name: str,
+    file_len: u64,
+) -> safe.FileChecksumEntry needs { std.sys.Fs } fails { IndexError } {
+    let crc: u32 = 0u32
+    let b3 = hash.Blake3.new()
+    let pos: u64 = 0u64
+    while pos < file_len {
+        let rem: u64 = file_len - pos
+        let want: u64 = if rem > SPILL_IO_CHUNK_BYTES { SPILL_IO_CHUNK_BYTES } else { rem }
+        let chunk: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, pos, want)?
+        } catch {
+            e => fail io_to_index_err("bsix v2 checksum read", e),
+        }
+        crc = hash.crc32c_update(crc, chunk.view_of())
+        b3.update(chunk.view_of())
+        pos += want
+    }
+    safe.FileChecksumEntry {
+        name: file_name.clone(),
+        len: file_len,
+        crc32c: crc,
+        blake3: b3.finalize(),
+    }
+}
+
+priv fn read_key32_at(raw: [u8], pos: u64) -> codec.Key {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = raw[pos + i]
+        i += 1u64
+    }
+    codec.Key { bytes: out }
+}
+
+priv fn clamp_u32_add(a: u32, b: u32) -> u32 {
+    let s: u64 = a.to_u64() + b.to_u64()
+    if s > 0xffff_ffffu64 { 0xffff_ffffu32 } else { s.to_u32() }
+}
+
+// ============================================================================
+// Streaming `BSIX` v2 Shard Writer (Constant ~32 KiB RAM, Zero Full-File Buffer)
+// ============================================================================
+
+/// Crash-safe streaming writer for one `BSIX` v2 shard file (`AtomicFile` -> `write_at` pages
+/// -> directory -> footer -> patch 48B header -> `fsync` -> `rename` -> `sync_dir`).
+pub linear struct BsixV2StreamWriter {
+    priv dir: str
+    priv file_name: str
+    priv target_path: str
+    priv temp_path: std.path.OsPath
+    priv fd: std.os.Fd
+    priv family: u8
+    priv shard: u64
+    priv generation: u64
+    priv slot: u64
+    priv compacted_seq: u32
+    priv file_offset: u64
+    priv total_entries: u64
+    priv pages: Vec<IndexPageEntry>
+    priv page_buf: std.bytes.Bytes
+    priv lz4_scratch: Vec<u8>
+    priv stage_buf: std.bytes.Bytes
+    priv stage_file_offset: u64
+    priv page_rows: u32
+    priv page_first_key_prefix: u64
+    priv page_first_entry_sort: u64
+    priv has_open_run: bool
+    priv run_key: codec.Key
+    priv run_len: u32
+    priv run_len_pos: u64
+}
+
+pub fn BsixV2StreamWriter.create(
+    dir: str,
+    family: u8,
+    shard: u64,
+    generation: u64,
+    slot: u64,
+    compacted_seq: u32,
+) -> BsixV2StreamWriter needs { std.sys.Fs } fails { IndexError } {
+    if family >= INDEX_FAMILY_COUNT.to_u8() {
+        fail IndexError.Io { msg: "BsixV2StreamWriter.create: invalid family ${family}" }
+    }
+    if shard >= INDEX_SHARDS {
+        fail IndexError.Io { msg: "BsixV2StreamWriter.create: invalid shard ${shard}" }
+    }
+    ensure_dir_exists(dir, "BsixV2StreamWriter.create")?
+
+    let file_name: str = index_shard_filename(family, shard, generation)
+    let target_path: str = std.path.join(dir, file_name)
+    let atomic: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(target_path, 420u32)?
+    } catch {
+        e => fail io_to_index_err("BsixV2StreamWriter atomic create", e),
+    }
+    let (temp_path, fd): (std.path.OsPath, std.os.Fd) = std.sys.AtomicFile.into_parts(move atomic)
+
+    // Write 48-byte zero placeholder header at offset 0.
+    let zero_hdr: [u8; 48] = [0u8; 48]
+    let hdr_err: Option<IndexError> = try {
+        write_all_at(fd, 0u64, zero_hdr, "BsixV2StreamWriter write placeholder header")?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if hdr_err is .Some(err) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try { std.sys.Fs.remove_os(temp_path)? } catch { _ => {} }
+        fail err
+    }
+
+    BsixV2StreamWriter {
+        dir: dir.clone(),
+        file_name,
+        target_path,
+        temp_path,
+        fd: move fd,
+        family,
+        shard,
+        generation,
+        slot,
+        compacted_seq,
+        file_offset: BSIX_V2_HEADER_LEN,
+        total_entries: 0u64,
+        pages: Vec.new<IndexPageEntry>(),
+        page_buf: std.bytes.Bytes.with_capacity(BSIX_V2_PAGE_TARGET_BYTES + 256u64),
+        lz4_scratch: Vec.with_capacity_u8(BSIX_V2_PAGE_TARGET_BYTES + 1024u64),
+        stage_buf: std.bytes.Bytes.with_capacity(SPILL_IO_CHUNK_BYTES + 32_768u64),
+        stage_file_offset: BSIX_V2_HEADER_LEN,
+        page_rows: 0u32,
+        page_first_key_prefix: 0u64,
+        page_first_entry_sort: 0u64,
+        has_open_run: false,
+        run_key: codec.Key.zero(),
+        run_len: 0u32,
+        run_len_pos: 0u64,
+    }
+}
+
+pub fn BsixV2StreamWriter.abort(move w: BsixV2StreamWriter) needs { std.sys.Fs } {
+    let BsixV2StreamWriter { temp_path, fd, .. } = move w
+    std.sys.Fs.close_quiet(move fd)
+    let _ = try { std.sys.Fs.remove_os(temp_path)? } catch { _ => {} }
+}
+
+priv fn bsix_writer_close_open_run(mut w: BsixV2StreamWriter) {
+    if w.has_open_run {
+        w.page_buf.put_u32_le(w.run_len_pos, w.run_len)
+        w.has_open_run = false
+        w.run_len = 0u32
+    }
+}
+
+priv fn bsix_writer_flush_stage(mut w: BsixV2StreamWriter) needs { std.sys.Fs } fails { IndexError } {
+    if !w.stage_buf.is_empty() {
+        write_all_at(w.fd, w.stage_file_offset, w.stage_buf.view_of(), "BsixV2StreamWriter write stage")?
+        w.stage_file_offset += w.stage_buf.len()
+        w.stage_buf.clear()
+    }
+}
+
+priv fn bsix_writer_flush_page(mut w: BsixV2StreamWriter) needs { std.sys.Fs } fails { IndexError } {
+    if w.page_rows == 0u32 {
+        return
+    }
+    bsix_writer_close_open_run(mut w)
+
+    let raw_page: [u8] = w.page_buf.view_of()
+    w.lz4_scratch.clear()
+    pack.lz4_compress_prepended_into(raw_page, mut w.lz4_scratch)
+    let use_lz4: bool = w.lz4_scratch.len() < raw_page.len()
+    let payload: [u8] = if use_lz4 { w.lz4_scratch.view_of() } else { raw_page }
+    let comp_flag: u8 = if use_lz4 { BSIX_V2_COMP_LZ4 } else { BSIX_V2_COMP_RAW }
+
+    let hdr_prefix: [u8; 8] = [comp_flag, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    std.bytes.store_u32_le_slice(mut hdr_prefix, 4u64, w.page_rows)
+    let page_crc: u32 = hash.crc32c_update(0u32, hdr_prefix)
+    page_crc = hash.crc32c_update(page_crc, payload)
+
+    let stored_len: u64 = BSIX_V2_PAGE_HEADER_LEN + payload.len()
+    let page_offset: u64 = w.file_offset
+    w.stage_buf.push_bytes(hdr_prefix)
+    w.stage_buf.push_u32_le(page_crc)
+    w.stage_buf.push_bytes(payload)
+    w.file_offset += stored_len
+
+    if w.stage_buf.len() >= SPILL_IO_CHUNK_BYTES {
+        bsix_writer_flush_stage(mut w)?
+    }
+
+    w.pages.push(IndexPageEntry {
+        first_key_prefix: w.page_first_key_prefix,
+        first_entry_sort: w.page_first_entry_sort,
+        offset: page_offset,
+        stored_len: stored_len.to_u32(),
+    })
+    w.page_buf.clear()
+    w.page_rows = 0u32
+    w.page_first_key_prefix = 0u64
+    w.page_first_entry_sort = 0u64
+}
+
+/// Appends one sorted prefix entry `(list_key, prefix8, count)` to a prefix-family (`0, 1, 2, 4`) shard.
+pub fn BsixV2StreamWriter.push_prefix_entry(
+    mut w: BsixV2StreamWriter,
+    list_key: codec.Key,
+    prefix8: u64,
+    count: u32,
+) needs { std.sys.Fs } fails { IndexError } {
+    if count == 0u32 {
+        return
+    }
+    let need_new_run: bool = !w.has_open_run || list_key != w.run_key
+    let add_bytes: u64 = if need_new_run { 36u64 + 12u64 } else { 12u64 }
+    if w.page_rows > 0u32 && w.page_buf.len() + add_bytes > BSIX_V2_PAGE_TARGET_BYTES {
+        bsix_writer_flush_page(mut w)?
+        need_new_run = true
+    }
+    if w.page_rows == 0u32 {
+        w.page_first_key_prefix = key_prefix8(list_key)
+        w.page_first_entry_sort = prefix8
+    }
+    if need_new_run {
+        bsix_writer_close_open_run(mut w)
+        w.page_buf.push_bytes(list_key.bytes)
+        w.run_len_pos = w.page_buf.len()
+        w.page_buf.push_u32_le(0u32)
+        w.run_key = list_key
+        w.run_len = 0u32
+        w.has_open_run = true
+    }
+    w.page_buf.push_u64_le(prefix8)
+    w.page_buf.push_u32_le(count)
+    w.run_len += 1u32
+    w.page_rows += 1u32
+    w.total_entries += 1u64
+}
+
+/// Appends one sorted mint-holder entry `(mint, amount, prefix8, count)` to a mint-family (`3`) shard.
+pub fn BsixV2StreamWriter.push_mint_entry(
+    mut w: BsixV2StreamWriter,
+    mint: codec.Key,
+    amount: u64,
+    prefix8: u64,
+    count: u32,
+) needs { std.sys.Fs } fails { IndexError } {
+    if count == 0u32 {
+        return
+    }
+    let need_new_run: bool = !w.has_open_run || mint != w.run_key
+    let add_bytes: u64 = if need_new_run { 36u64 + 20u64 } else { 20u64 }
+    if w.page_rows > 0u32 && w.page_buf.len() + add_bytes > BSIX_V2_PAGE_TARGET_BYTES {
+        bsix_writer_flush_page(mut w)?
+        need_new_run = true
+    }
+    if w.page_rows == 0u32 {
+        w.page_first_key_prefix = key_prefix8(mint)
+        w.page_first_entry_sort = std.u64.MAX - amount
+    }
+    if need_new_run {
+        bsix_writer_close_open_run(mut w)
+        w.page_buf.push_bytes(mint.bytes)
+        w.run_len_pos = w.page_buf.len()
+        w.page_buf.push_u32_le(0u32)
+        w.run_key = mint
+        w.run_len = 0u32
+        w.has_open_run = true
+    }
+    w.page_buf.push_u64_le(amount)
+    w.page_buf.push_u64_le(prefix8)
+    w.page_buf.push_u32_le(count)
+    w.run_len += 1u32
+    w.page_rows += 1u32
+    w.total_entries += 1u64
+}
+
+/// Finalizes, checksums, fsyncs, atomically renames, and directory-syncs the `BSIX` v2 shard.
+/// If `total_entries == 0 && !write_empty_marker`, aborts cleanly without creating a file and returns `.None`.
+pub fn BsixV2StreamWriter.finish(
+    move w: BsixV2StreamWriter,
+    write_empty_marker: bool,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    bsix_v2_finish_impl(move w, write_empty_marker, true)?
+}
+
+/// Bulk-load variant skipping per-file `fsync` and per-file `sync_dir` while shards remain
+/// unreferenced staged generations (caller syncs `dir` once before installing the durable manifest).
+pub fn BsixV2StreamWriter.finish_bulk(
+    move w: BsixV2StreamWriter,
+    write_empty_marker: bool,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    bsix_v2_finish_impl(move w, write_empty_marker, false)?
+}
+
+priv fn bsix_v2_finish_impl(
+    move w: BsixV2StreamWriter,
+    write_empty_marker: bool,
+    sync_each_file: bool,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    let flush_err: Option<IndexError> = try {
+        bsix_writer_flush_page(mut w)?
+        bsix_writer_flush_stage(mut w)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if flush_err is .Some(err) {
+        w.abort()
+        fail err
+    }
+
+    if w.total_entries == 0u64 && !write_empty_marker {
+        w.abort()
+        return .None
+    }
+
+    let index_offset: u64 = w.file_offset
+    let page_count: u64 = w.pages.len()
+
+    // Build 48-byte final header.
+    let hdr = std.bytes.Bytes.with_capacity(BSIX_V2_HEADER_LEN)
+    hdr.push_byte(BSIX_V2_MAGIC[0])
+    hdr.push_byte(BSIX_V2_MAGIC[1])
+    hdr.push_byte(BSIX_V2_MAGIC[2])
+    hdr.push_byte(BSIX_V2_MAGIC[3])
+    hdr.push_u32_le(BSIX_V2_VERSION)
+    hdr.push_byte(w.family)
+    hdr.push_u16_le(w.shard.to_u16())
+    hdr.push_byte(0u8) // flags
+    hdr.push_u64_le(page_count)
+    hdr.push_u64_le(index_offset)
+    hdr.push_u64_le(w.slot)
+    hdr.push_u64_le(w.total_entries)
+    hdr.push_u32_le(w.compacted_seq)
+
+    // Build Page Directory + 4-byte footer CRC32C over Header + Directory.
+    let dir_buf = std.bytes.Bytes.with_capacity(page_count * BSIX_V2_DIR_ENTRY_LEN + BSIX_V2_FOOTER_LEN)
+    let p: u64 = 0u64
+    while p < page_count {
+        let pe: IndexPageEntry = w.pages[p]
+        dir_buf.push_u64_le(pe.first_key_prefix)
+        dir_buf.push_u64_le(pe.first_entry_sort)
+        dir_buf.push_u64_le(pe.offset)
+        dir_buf.push_u32_le(pe.stored_len)
+        p += 1u64
+    }
+    let dir_crc: u32 = hash.crc32c_update(0u32, hdr.view_of())
+    dir_crc = hash.crc32c_update(dir_crc, dir_buf.view_of())
+    dir_buf.push_u32_le(dir_crc)
+
+    let total_file_len: u64 = index_offset + dir_buf.len()
+    let BsixV2StreamWriter {
+        dir,
+        file_name,
+        target_path,
+        temp_path,
+        fd,
+        family,
+        shard,
+        generation,
+        total_entries,
+        pages,
+        ..
+    } = move w
+
+    let io_err: Option<IndexError> = try {
+        write_all_at(fd, index_offset, dir_buf.view_of(), "BsixV2StreamWriter write directory")?
+        write_all_at(fd, 0u64, hdr.view_of(), "BsixV2StreamWriter patch header")?
+        if sync_each_file {
+            try {
+                std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+            } catch {
+                e => fail io_to_index_err("BsixV2StreamWriter sync", e),
+            }
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    if io_err is .Some(err) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try { std.sys.Fs.remove_os(temp_path)? } catch { _ => {} }
+        fail err
+    }
+
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove_os(temp_path)? } catch { _ => {} }
+            fail io_to_index_err("BsixV2StreamWriter close", e)
+        },
+    }
+
+    let rfd: std.os.Fd = try {
+        std.sys.Fs.open_os(temp_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove_os(temp_path)? } catch { _ => {} }
+            fail io_to_index_err("BsixV2StreamWriter open temp for checksum", e)
+        },
+    }
+    let checksum: safe.FileChecksumEntry = try {
+        let ck = compute_fd_checksum(rfd, file_name, total_file_len)?
+        std.sys.Fs.close_quiet(move rfd)
+        move ck
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move rfd)
+            let _ = try { std.sys.Fs.remove_os(temp_path)? } catch { _ => {} }
+            fail e
+        },
+    }
+
+    try {
+        std.sys.Fs.rename_os(temp_path, std.path.OsPath.from_str(target_path))?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove_os(temp_path)? } catch { _ => {} }
+            fail io_to_index_err("BsixV2StreamWriter rename", e)
+        },
+    }
+    if sync_each_file {
+        try {
+            safe.sync_dir(dir)?
+        } catch {
+            e => fail safe_err_to_index_err("BsixV2StreamWriter sync_dir", e),
+        }
+    }
+
+    .Some(IndexShardMeta {
+        family,
+        shard,
+        generation,
+        file_name,
+        file_len: total_file_len,
+        entry_count: total_entries,
+        checksum,
+        pages: move pages,
+    })
+}
+
+// ============================================================================
+// `BSIX` v2 Shard Open, Page Decoding, Binary Search, and Full Shard Scan
+// ============================================================================
+
+/// Loads ONLY the 48-byte header and compact Page Directory of a `BSIX` v2 shard on startup
+/// (verifying exact length, magic/version/family/shard, `dir_crc32c`, and page directory bounds).
+/// Returns `(IndexShardMeta, compacted_seq)`.
+pub fn load_index_shard_meta(
+    dir: str,
+    family: u8,
+    shard: u64,
+    generation: u64,
+    entry: safe.FileChecksumEntry,
+) -> (IndexShardMeta, u32) needs { std.sys.Fs } fails { IndexError } {
+    let path: str = std.path.join(dir, entry.name)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_index_err("open bsix v2 shard", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail io_to_index_err("stat bsix v2 shard", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail IndexError.Io { msg: "bsix v2 shard is not a regular file (${entry.name})" }
+    }
+    if st.len != entry.len {
+        fail IndexError.Io { msg: "bsix v2 shard length mismatch (${entry.name}): expected=${entry.len} got=${st.len}" }
+    }
+    if st.len < BSIX_V2_HEADER_LEN + BSIX_V2_FOOTER_LEN {
+        fail IndexError.Io { msg: "bsix v2 shard truncated below header+footer (${entry.name})" }
+    }
+
+    let hdr: Vec<u8> = try {
+        std.sys.Fs.read_exact_at(fd, 0u64, BSIX_V2_HEADER_LEN)?
+    } catch {
+        e => fail io_to_index_err("read bsix v2 header", e),
+    }
+    let hb: [u8] = hdr.view_of()
+    if hb[0] != BSIX_V2_MAGIC[0]
+        || hb[1] != BSIX_V2_MAGIC[1]
+        || hb[2] != BSIX_V2_MAGIC[2]
+        || hb[3] != BSIX_V2_MAGIC[3]
+    {
+        fail IndexError.Io { msg: "bsix v2 shard bad magic (${entry.name})" }
+    }
+    let version: u32 = std.bytes.load_u32_le(hb, 4u64)
+    if version != BSIX_V2_VERSION {
+        fail IndexError.Io { msg: "bsix v2 shard unsupported version ${version} (${entry.name})" }
+    }
+    let file_family: u8 = hb[8]
+    let file_shard: u64 = std.bytes.load_u16_le(hb, 9u64).to_u64()
+    let flags: u8 = hb[11]
+    if file_family != family || file_shard != shard {
+        fail IndexError.Io { msg: "bsix v2 shard header family/shard mismatch (${entry.name})" }
+    }
+    if flags != 0u8 {
+        fail IndexError.Io { msg: "bsix v2 shard unsupported flags (${entry.name})" }
+    }
+    let page_count: u64 = std.bytes.load_u64_le(hb, 12u64)
+    let index_offset: u64 = std.bytes.load_u64_le(hb, 20u64)
+    let _slot: u64 = std.bytes.load_u64_le(hb, 28u64)
+    let entry_count: u64 = std.bytes.load_u64_le(hb, 36u64)
+    let compacted_seq: u32 = std.bytes.load_u32_le(hb, 44u64)
+    if compacted_seq == 0xffff_ffffu32 {
+        fail IndexError.Io { msg: "bsix v2 shard compacted_seq overflow (${entry.name})" }
+    }
+
+    if page_count > BSIX_V2_MAX_PAGES {
+        fail IndexError.Io { msg: "bsix v2 shard page_count exceeds bound (${entry.name})" }
+    }
+    if (page_count == 0u64 && (entry_count > 0u64 || index_offset != BSIX_V2_HEADER_LEN))
+        || (page_count > 0u64 && entry_count == 0u64)
+    {
+        fail IndexError.Io { msg: "bsix v2 shard inconsistent page_count/entry_count (${entry.name})" }
+    }
+    let dir_bytes_len: u64 = page_count * BSIX_V2_DIR_ENTRY_LEN
+    if index_offset < BSIX_V2_HEADER_LEN || index_offset > st.len {
+        fail IndexError.Io { msg: "bsix v2 shard index_offset out of bounds (${entry.name})" }
+    }
+    if st.len - index_offset != dir_bytes_len + BSIX_V2_FOOTER_LEN {
+        fail IndexError.Io { msg: "bsix v2 shard page directory length mismatch (${entry.name})" }
+    }
+
+    let tail: Vec<u8> = try {
+        std.sys.Fs.read_exact_at(fd, index_offset, dir_bytes_len + BSIX_V2_FOOTER_LEN)?
+    } catch {
+        e => fail io_to_index_err("read bsix v2 directory", e),
+    }
+    let tb: [u8] = tail.view_of()
+    let expected_crc: u32 = std.bytes.load_u32_le(tb, dir_bytes_len)
+    let computed_crc: u32 = hash.crc32c_update(0u32, hb)
+    computed_crc = hash.crc32c_update(computed_crc, tb[0u64..dir_bytes_len])
+    if computed_crc != expected_crc {
+        fail IndexError.Io { msg: "bsix v2 shard directory CRC32C mismatch (${entry.name})" }
+    }
+
+    let pages: Vec<IndexPageEntry> = Vec.with_capacity<IndexPageEntry>(page_count)
+    let prev_kp: u64 = 0u64
+    let prev_page_end: u64 = BSIX_V2_HEADER_LEN
+    let i: u64 = 0u64
+    while i < page_count {
+        let off: u64 = i * BSIX_V2_DIR_ENTRY_LEN
+        let first_key_prefix: u64 = std.bytes.load_u64_le(tb, off)
+        let first_entry_sort: u64 = std.bytes.load_u64_le(tb, off + 8u64)
+        let page_off: u64 = std.bytes.load_u64_le(tb, off + 16u64)
+        let stored_len: u32 = std.bytes.load_u32_le(tb, off + 24u64)
+        let slen64: u64 = stored_len.to_u64()
+        if (first_key_prefix >> 58u64) != shard {
+            fail IndexError.Io { msg: "bsix v2 shard directory key prefix out of shard range (${entry.name})" }
+        }
+        if i > 0u64 && first_key_prefix < prev_kp {
+            fail IndexError.Io { msg: "bsix v2 shard directory not sorted by key prefix (${entry.name})" }
+        }
+        if slen64 < BSIX_V2_PAGE_HEADER_LEN || slen64 > BSIX_V2_MAX_PAGE_STORED_LEN {
+            fail IndexError.Io { msg: "bsix v2 shard page stored_len out of bounds (${entry.name})" }
+        }
+        if page_off < prev_page_end || page_off > index_offset || slen64 > index_offset - page_off {
+            fail IndexError.Io { msg: "bsix v2 shard page offset out of bounds or overlapping (${entry.name})" }
+        }
+        pages.push(IndexPageEntry {
+            first_key_prefix,
+            first_entry_sort,
+            offset: page_off,
+            stored_len,
+        })
+        prev_kp = first_key_prefix
+        prev_page_end = page_off + slen64
+        i += 1u64
+    }
+
+    let meta = IndexShardMeta {
+        family,
+        shard,
+        generation,
+        file_name: entry.name.clone(),
+        file_len: st.len,
+        entry_count,
+        checksum: clone_checksum_entry(entry),
+        pages: move pages,
+    }
+    (move meta, compacted_seq)
+}
+
+/// Validates 12-byte page header & CRC32C and decompresses LZ4 payload if compressed.
+pub fn decode_bsix_v2_page_bytes(page_raw: [u8]) -> (u32, Vec<u8>) fails { IndexError } {
+    if page_raw.len() < BSIX_V2_PAGE_HEADER_LEN {
+        fail IndexError.Io { msg: "bsix v2 page shorter than 12-byte header" }
+    }
+    let comp_flag: u8 = page_raw[0]
+    if page_raw[1] != 0u8 || page_raw[2] != 0u8 || page_raw[3] != 0u8 {
+        fail IndexError.Io { msg: "bsix v2 page non-zero reserved header bytes" }
+    }
+    let row_count: u32 = std.bytes.load_u32_le(page_raw, 4u64)
+    let expected_crc: u32 = std.bytes.load_u32_le(page_raw, 8u64)
+    let payload: [u8] = page_raw[BSIX_V2_PAGE_HEADER_LEN..page_raw.len()]
+    let actual_crc: u32 = hash.crc32c_update(0u32, page_raw[0u64..8u64])
+    actual_crc = hash.crc32c_update(actual_crc, payload)
+    if actual_crc != expected_crc {
+        fail IndexError.Io { msg: "bsix v2 page CRC32C mismatch" }
+    }
+    if row_count == 0u32 {
+        fail IndexError.Io { msg: "bsix v2 page zero row_count" }
+    }
+    if comp_flag == BSIX_V2_COMP_RAW {
+        return (row_count, std.slice.to_vec(payload))
+    }
+    if comp_flag == BSIX_V2_COMP_LZ4 {
+        let decompressed: Vec<u8> = try {
+            pack.lz4_decompress_prepended(payload, BSIX_V2_MAX_PAGE_DECOMPRESSED_LEN)?
+        } catch {
+            _ => fail IndexError.Io { msg: "bsix v2 page LZ4 decompression failed" },
+        }
+        return (row_count, move decompressed)
+    }
+    fail IndexError.Io { msg: "bsix v2 page unknown compression flag" }
+}
+
+/// Binary searches `pages` for the half-open page range `[start_page .. end_page)` that may contain
+/// entries for `target_list_key` with sort key `>= start_sort`.
+/// Handles multi-page mega-buckets (O(log P) seek via `first_entry_sort`) AND 8-byte `list_key` collisions!
+pub fn find_bsix_page_range(
+    pages: [IndexPageEntry],
+    target_list_key: codec.Key,
+    start_sort: u64,
+) -> (u64, u64) {
+    let n: u64 = pages.len()
+    if n == 0u64 {
+        return (0u64, 0u64)
+    }
+    let kp: u64 = key_prefix8(target_list_key)
+
+    // first_lo = smallest index p with pages[p].first_key_prefix >= kp (lower_bound).
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if pages[mid].first_key_prefix < kp {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let first_lo: u64 = lo
+
+    // cand_hi = smallest index p with pages[p].first_key_prefix > kp (upper_bound).
+    let lo2: u64 = first_lo
+    let hi2: u64 = n
+    while lo2 < hi2 {
+        let mid: u64 = lo2 + (hi2 - lo2) / 2u64
+        if pages[mid].first_key_prefix <= kp {
+            lo2 = mid + 1u64
+        } else {
+            hi2 = mid
+        }
+    }
+    let cand_hi: u64 = lo2
+
+    // If first_lo == 0 and pages[0].first_key_prefix > kp, target_list_key cannot appear anywhere.
+    if cand_hi == 0u64 {
+        return (0u64, 0u64)
+    }
+    let cand_lo: u64 = if first_lo > 0u64 { first_lo - 1u64 } else { 0u64 }
+
+    // Pagination seek optimization: when target_list_key spans multiple pages in [first_lo .. cand_hi)
+    // and start_sort > 0, binary search directly by `first_entry_sort`!
+    if start_sort > 0u64 && cand_hi > first_lo {
+        // Verify non-decreasing `first_entry_sort` inside [first_lo .. cand_hi) (true whenever no
+        // 8-byte list_key prefix collision splits across pages).
+        let monotonic: bool = true
+        let ci: u64 = first_lo + 1u64
+        while ci < cand_hi {
+            if pages[ci].first_entry_sort < pages[ci - 1u64].first_entry_sort {
+                monotonic = false
+                break
+            }
+            ci += 1u64
+        }
+        if monotonic && pages[first_lo].first_entry_sort <= start_sort {
+            // Find largest index p in [first_lo .. cand_hi) with pages[p].first_entry_sort <= start_sort.
+            let slo: u64 = first_lo
+            let shi: u64 = cand_hi - 1u64
+            while slo < shi {
+                let smid: u64 = slo + (shi - slo + 1u64) / 2u64
+                if pages[smid].first_entry_sort <= start_sort {
+                    slo = smid
+                } else {
+                    shi = smid - 1u64
+                }
+            }
+            // Back up over any equal `first_entry_sort` ties (relevant for mint amount ties).
+            while slo > first_lo && pages[slo].first_entry_sort == start_sort {
+                slo -= 1u64
+            }
+            return (slo, cand_hi)
+        }
+    }
+
+    (cand_lo, cand_hi)
+}
+
+/// Estimates how many `BSIX` v2 pages a `list_key` spans in RAM (`O(log P)`, zero disk I/O).
+pub fn estimate_bsix_key_pages(pages: [IndexPageEntry], list_key: codec.Key) -> u64 {
+    let (lo, hi) = find_bsix_page_range(pages, list_key, 0u64)
+    if hi > lo { hi - lo } else { 0u64 }
+}
+
+/// Extracts all prefix entries for `target_key` with `prefix8 >= min_prefix8` from one decoded page.
+/// Returns `true` if a `run_key > target_key` was seen (meaning subsequent pages cannot match `target_key`).
+pub fn extract_prefix_entries_from_page(
+    row_count: u32,
+    raw: [u8],
+    target_key: codec.Key,
+    min_prefix8: u64,
+    mut out: Vec<PrefixCount>,
+) -> bool fails { IndexError } {
+    let total: u64 = raw.len()
+    let pos: u64 = 0u64
+    let seen_rows: u64 = 0u64
+    let passed_target: bool = false
+
+    while pos < total {
+        if total - pos < 36u64 {
+            fail IndexError.Io { msg: "truncated bsix v2 prefix run header" }
+        }
+        let rkey: codec.Key = read_key32_at(raw, pos)
+        let rlen: u64 = std.bytes.load_u32_le(raw, pos + 32u64).to_u64()
+        pos += 36u64
+        if rlen == 0u64 || rlen > (total - pos) / 12u64 {
+            fail IndexError.Io { msg: "corrupt bsix v2 prefix run_len" }
+        }
+        let cmp = compare_keys(rkey, target_key)
+        match cmp {
+            std.Ordering.Equal => {
+                let i: u64 = 0u64
+                while i < rlen {
+                    let p8: u64 = std.bytes.load_u64_le(raw, pos)
+                    let cnt: u32 = std.bytes.load_u32_le(raw, pos + 8u64)
+                    if cnt == 0u32 {
+                        fail IndexError.Io { msg: "corrupt bsix v2 zero count entry" }
+                    }
+                    if p8 >= min_prefix8 {
+                        out.push(PrefixCount { prefix8: p8, count: cnt })
+                    }
+                    pos += 12u64
+                    i += 1u64
+                }
+            },
+            std.Ordering.Greater => {
+                passed_target = true
+                return true
+            },
+            std.Ordering.Less => {
+                pos += rlen * 12u64
+            },
+        }
+        seen_rows += rlen
+    }
+    if seen_rows != row_count.to_u64() {
+        fail IndexError.Io { msg: "bsix v2 prefix page row_count mismatch" }
+    }
+    passed_target
+}
+
+/// Extracts all mint-holder entries for `target_mint` from one decoded page.
+/// Returns `true` if a `run_mint > target_mint` was seen.
+pub fn extract_mint_entries_from_page(
+    row_count: u32,
+    raw: [u8],
+    target_mint: codec.Key,
+    mut out: Vec<MintHolderEntry>,
+) -> bool fails { IndexError } {
+    let total: u64 = raw.len()
+    let pos: u64 = 0u64
+    let seen_rows: u64 = 0u64
+    let passed_target: bool = false
+
+    while pos < total {
+        if total - pos < 36u64 {
+            fail IndexError.Io { msg: "truncated bsix v2 mint run header" }
+        }
+        let rmint: codec.Key = read_key32_at(raw, pos)
+        let rlen: u64 = std.bytes.load_u32_le(raw, pos + 32u64).to_u64()
+        pos += 36u64
+        if rlen == 0u64 || rlen > (total - pos) / 20u64 {
+            fail IndexError.Io { msg: "corrupt bsix v2 mint run_len" }
+        }
+        match compare_keys(rmint, target_mint) {
+            std.Ordering.Equal => {
+                let i: u64 = 0u64
+                while i < rlen {
+                    let amount: u64 = std.bytes.load_u64_le(raw, pos)
+                    let p8: u64 = std.bytes.load_u64_le(raw, pos + 8u64)
+                    let cnt: u32 = std.bytes.load_u32_le(raw, pos + 16u64)
+                    if cnt == 0u32 {
+                        fail IndexError.Io { msg: "corrupt bsix v2 zero count mint entry" }
+                    }
+                    out.push(MintHolderEntry { amount, prefix8: p8, count: cnt })
+                    pos += 20u64
+                    i += 1u64
+                }
+            },
+            std.Ordering.Greater => {
+                passed_target = true
+                return true
+            },
+            std.Ordering.Less => {
+                pos += rlen * 20u64
+            },
+        }
+        seen_rows += rlen
+    }
+    if seen_rows != row_count.to_u64() {
+        fail IndexError.Io { msg: "bsix v2 mint page row_count mismatch" }
+    }
+    passed_target
+}
+
+/// Decodes ALL prefix runs of a page into `out` (`(list_key, prefix8, count)`).
+pub fn decode_all_prefix_entries_from_page(
+    row_count: u32,
+    raw: [u8],
+    mut out: Vec<(codec.Key, u64, u32)>,
+) fails { IndexError } {
+    let total: u64 = raw.len()
+    let pos: u64 = 0u64
+    let seen_rows: u64 = 0u64
+    while pos < total {
+        if total - pos < 36u64 {
+            fail IndexError.Io { msg: "truncated bsix v2 prefix run header" }
+        }
+        let rkey: codec.Key = read_key32_at(raw, pos)
+        let rlen: u64 = std.bytes.load_u32_le(raw, pos + 32u64).to_u64()
+        pos += 36u64
+        if rlen == 0u64 || rlen > (total - pos) / 12u64 {
+            fail IndexError.Io { msg: "corrupt bsix v2 prefix run_len" }
+        }
+        let i: u64 = 0u64
+        while i < rlen {
+            let p8: u64 = std.bytes.load_u64_le(raw, pos)
+            let cnt: u32 = std.bytes.load_u32_le(raw, pos + 8u64)
+            if cnt == 0u32 {
+                fail IndexError.Io { msg: "corrupt bsix v2 zero count entry" }
+            }
+            out.push((rkey, p8, cnt))
+            pos += 12u64
+            i += 1u64
+        }
+        seen_rows += rlen
+    }
+    if seen_rows != row_count.to_u64() {
+        fail IndexError.Io { msg: "bsix v2 prefix page row_count mismatch" }
+    }
+}
+
+/// Decodes ALL mint runs of a page into `out` (`(mint, amount, prefix8, count)`).
+pub fn decode_all_mint_entries_from_page(
+    row_count: u32,
+    raw: [u8],
+    mut out: Vec<(codec.Key, u64, u64, u32)>,
+) fails { IndexError } {
+    let total: u64 = raw.len()
+    let pos: u64 = 0u64
+    let seen_rows: u64 = 0u64
+    while pos < total {
+        if total - pos < 36u64 {
+            fail IndexError.Io { msg: "truncated bsix v2 mint run header" }
+        }
+        let rmint: codec.Key = read_key32_at(raw, pos)
+        let rlen: u64 = std.bytes.load_u32_le(raw, pos + 32u64).to_u64()
+        pos += 36u64
+        if rlen == 0u64 || rlen > (total - pos) / 20u64 {
+            fail IndexError.Io { msg: "corrupt bsix v2 mint run_len" }
+        }
+        let i: u64 = 0u64
+        while i < rlen {
+            let amount: u64 = std.bytes.load_u64_le(raw, pos)
+            let p8: u64 = std.bytes.load_u64_le(raw, pos + 8u64)
+            let cnt: u32 = std.bytes.load_u32_le(raw, pos + 16u64)
+            if cnt == 0u32 {
+                fail IndexError.Io { msg: "corrupt bsix v2 zero count mint entry" }
+            }
+            out.push((rmint, amount, p8, cnt))
+            pos += 20u64
+            i += 1u64
+        }
+        seen_rows += rlen
+    }
+    if seen_rows != row_count.to_u64() {
+        fail IndexError.Io { msg: "bsix v2 mint page row_count mismatch" }
+    }
+}
+
+// ============================================================================
+// External Run-Sort Bulk Shard Builder (`build_index_shard_from_spill`)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct PrefixSpillRec {
+    pub key: codec.Key
+    pub prefix8: u64
+}
+
+@derive(Copy, Eq)
+priv struct MintSpillRec {
+    pub mint: codec.Key
+    pub amount: u64
+    pub prefix8: u64
+}
+
+@derive(Copy, Eq)
+priv struct PrefixRunRec {
+    pub key: codec.Key
+    pub prefix8: u64
+    pub count: u32
+}
+
+@derive(Copy, Eq)
+priv struct MintRunRec {
+    pub mint: codec.Key
+    pub amount: u64
+    pub prefix8: u64
+    pub count: u32
+}
+
+priv fn compare_prefix_spill_rec(a: PrefixSpillRec, b: PrefixSpillRec) -> std.Ordering {
+    match compare_keys(a.key, b.key) {
+        std.Ordering.Equal => {
+            if a.prefix8 < b.prefix8 { std.Ordering.Less }
+            else if a.prefix8 > b.prefix8 { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        },
+        other => other,
+    }
+}
+
+priv fn compare_mint_spill_rec(a: MintSpillRec, b: MintSpillRec) -> std.Ordering {
+    match compare_keys(a.mint, b.mint) {
+        std.Ordering.Equal => {
+            if a.amount > b.amount { std.Ordering.Less }
+            else if a.amount < b.amount { std.Ordering.Greater }
+            else if a.prefix8 < b.prefix8 { std.Ordering.Less }
+            else if a.prefix8 > b.prefix8 { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        },
+        other => other,
+    }
+}
+
+priv fn compare_prefix_run_rec(a: PrefixRunRec, b: PrefixRunRec) -> std.Ordering {
+    match compare_keys(a.key, b.key) {
+        std.Ordering.Equal => {
+            if a.prefix8 < b.prefix8 { std.Ordering.Less }
+            else if a.prefix8 > b.prefix8 { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        },
+        other => other,
+    }
+}
+
+priv fn compare_mint_run_rec(a: MintRunRec, b: MintRunRec) -> std.Ordering {
+    match compare_keys(a.mint, b.mint) {
+        std.Ordering.Equal => {
+            if a.amount > b.amount { std.Ordering.Less }
+            else if a.amount < b.amount { std.Ordering.Greater }
+            else if a.prefix8 < b.prefix8 { std.Ordering.Less }
+            else if a.prefix8 > b.prefix8 { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        },
+        other => other,
+    }
+}
+
+priv fn remove_paths_quiet(paths: [str]) needs { std.sys.Fs } {
+    for p in paths {
+        let _ = try { std.sys.Fs.remove(p)? } catch { _ => {} }
+    }
+}
+
+/// Unified sequential reader for raw OR `"BSISLZ4\0"` LZ4-framed index spill files.
+priv struct SpillByteReader {
+    framed: bool
+    file_len: u64
+    file_pos: u64
+    raw_len: u64
+    raw_consumed: u64
+    buf: Vec<u8>
+    buf_pos: u64
+}
+
+priv fn SpillByteReader.init(
+    fd: std.os.Fd,
+    spill_len: u64,
+    rec_size: u64,
+) -> SpillByteReader needs { std.sys.Fs } fails { IndexError } {
+    if spill_len >= IDX_SPILL_LZ4_HDR_LEN {
+        let hdr: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, 0u64, IDX_SPILL_LZ4_HDR_LEN)?
+        } catch {
+            e => fail io_to_index_err("read index spill header", e),
+        }
+        let hv = hdr.view_of()
+        if is_idx_spill_lz4_magic(hv) {
+            let raw_len = std.bytes.load_u64_le(hv, 8u64)
+            if raw_len % rec_size != 0u64 {
+                fail IndexError.Io { msg: "build_index_shard_from_spill: framed raw length ${raw_len} not multiple of ${rec_size}" }
+            }
+            return SpillByteReader {
+                framed: true,
+                file_len: spill_len,
+                file_pos: IDX_SPILL_LZ4_HDR_LEN,
+                raw_len,
+                raw_consumed: 0u64,
+                buf: Vec.with_capacity_u8(SPILL_IO_CHUNK_BYTES + 64u64),
+                buf_pos: 0u64,
+            }
+        }
+    }
+    if spill_len % rec_size != 0u64 {
+        fail IndexError.Io { msg: "build_index_shard_from_spill: spill length ${spill_len} not multiple of ${rec_size}" }
+    }
+    SpillByteReader {
+        framed: false,
+        file_len: spill_len,
+        file_pos: 0u64,
+        raw_len: spill_len,
+        raw_consumed: 0u64,
+        buf: [],
+        buf_pos: 0u64,
+    }
+}
+
+priv fn spill_reader_refill(
+    mut r: SpillByteReader,
+    fd: std.os.Fd,
+    rec_size: u64,
+) -> bool needs { std.sys.Fs } fails { IndexError } {
+    if r.buf_pos < r.buf.len() {
+        return true
+    }
+    if !r.framed {
+        if r.file_pos >= r.file_len {
+            return false
+        }
+        let chunk_align: u64 = (SPILL_IO_CHUNK_BYTES / rec_size) * rec_size
+        let left: u64 = r.file_len - r.file_pos
+        let want: u64 = if left > chunk_align { chunk_align } else { left }
+        let raw: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, r.file_pos, want)?
+        } catch {
+            e => fail io_to_index_err("read raw index spill chunk", e),
+        }
+        r.file_pos += want
+        r.buf = move raw
+        r.buf_pos = 0u64
+        return true
+    }
+
+    while r.file_pos < r.file_len {
+        if r.file_len - r.file_pos < SPILL_FRAME_HDR_LEN {
+            fail IndexError.Io { msg: "truncated LZ4 index spill frame header at ${r.file_pos}" }
+        }
+        let fh: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, r.file_pos, SPILL_FRAME_HDR_LEN)?
+        } catch {
+            e => fail io_to_index_err("read framed index spill header", e),
+        }
+        let flag = fh[0]
+        let slen = std.bytes.load_u32_le(fh.view_of(), 1u64).to_u64()
+        r.file_pos += SPILL_FRAME_HDR_LEN
+        if r.file_len - r.file_pos < slen {
+            fail IndexError.Io { msg: "truncated LZ4 index spill frame payload at ${r.file_pos}" }
+        }
+        let body: Vec<u8> = if slen > 0u64 {
+            try {
+                std.sys.Fs.read_exact_at(fd, r.file_pos, slen)?
+            } catch {
+                e => fail io_to_index_err("read framed index spill payload", e),
+            }
+        } else {
+            []
+        }
+        r.file_pos += slen
+        r.buf.clear()
+        r.buf_pos = 0u64
+        if flag == SPILL_FRAME_RAW {
+            if !body.is_empty() {
+                r.buf.push_bytes(body.view_of())
+            }
+        } else if flag == SPILL_FRAME_LZ4 {
+            pack.lz4_decompress_prepended_into(body.view_of(), IDX_SPILL_MAX_FRAME_UNPACKED, mut r.buf) catch {
+                e => fail IndexError.Io { msg: "corrupt LZ4 index spill frame: ${e}" }
+            }
+        } else {
+            fail IndexError.Io { msg: "invalid LZ4 index spill frame flag ${flag}" }
+        }
+        if r.buf.len() % rec_size != 0u64 {
+            fail IndexError.Io { msg: "decompressed index spill frame len ${r.buf.len()} not multiple of ${rec_size}" }
+        }
+        if !r.buf.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads up to `max_recs` prefix spill records from `r` (raw or LZ4-framed).
+priv fn read_prefix_spill_chunk(
+    fd: std.os.Fd,
+    shard_id: u64,
+    mut r: SpillByteReader,
+    max_recs: u64,
+    mut out: Vec<PrefixSpillRec>,
+) needs { std.sys.Fs } fails { IndexError } {
+    out.clear()
+    let got: u64 = 0u64
+    while got < max_recs {
+        if !spill_reader_refill(mut r, fd, SPILL_PREFIX_RECORD_BYTES)? {
+            break
+        }
+        let avail_recs: u64 = (r.buf.len() - r.buf_pos) / SPILL_PREFIX_RECORD_BYTES
+        let need_recs: u64 = max_recs - got
+        let take_recs: u64 = if avail_recs < need_recs { avail_recs } else { need_recs }
+        let rv: [u8] = r.buf.view_of()
+        let off: u64 = r.buf_pos
+        let end: u64 = off + take_recs * SPILL_PREFIX_RECORD_BYTES
+        while off < end {
+            let k: codec.Key = read_key32_at(rv, off)
+            if index_shard_of_key(k) != shard_id {
+                fail IndexError.Io { msg: "prefix spill record key does not belong to shard ${shard_id}" }
+            }
+            let p8: u64 = std.bytes.load_u64_le(rv, off + 32u64)
+            out.push(PrefixSpillRec { key: k, prefix8: p8 })
+            off += SPILL_PREFIX_RECORD_BYTES
+        }
+        r.buf_pos = end
+        r.raw_consumed += take_recs * SPILL_PREFIX_RECORD_BYTES
+        got += take_recs
+    }
+}
+
+/// Reads up to `max_recs` mint spill records from `r` (raw or LZ4-framed).
+priv fn read_mint_spill_chunk(
+    fd: std.os.Fd,
+    shard_id: u64,
+    mut r: SpillByteReader,
+    max_recs: u64,
+    mut out: Vec<MintSpillRec>,
+) needs { std.sys.Fs } fails { IndexError } {
+    out.clear()
+    let got: u64 = 0u64
+    while got < max_recs {
+        if !spill_reader_refill(mut r, fd, SPILL_MINT_RECORD_BYTES)? {
+            break
+        }
+        let avail_recs: u64 = (r.buf.len() - r.buf_pos) / SPILL_MINT_RECORD_BYTES
+        let need_recs: u64 = max_recs - got
+        let take_recs: u64 = if avail_recs < need_recs { avail_recs } else { need_recs }
+        let rv: [u8] = r.buf.view_of()
+        let off: u64 = r.buf_pos
+        let end: u64 = off + take_recs * SPILL_MINT_RECORD_BYTES
+        while off < end {
+            let m: codec.Key = read_key32_at(rv, off)
+            if index_shard_of_key(m) != shard_id {
+                fail IndexError.Io { msg: "mint spill record key does not belong to shard ${shard_id}" }
+            }
+            let amount: u64 = std.bytes.load_u64_le(rv, off + 32u64)
+            let p8: u64 = std.bytes.load_u64_le(rv, off + 40u64)
+            out.push(MintSpillRec { mint: m, amount, prefix8: p8 })
+            off += SPILL_MINT_RECORD_BYTES
+        }
+        r.buf_pos = end
+        r.raw_consumed += take_recs * SPILL_MINT_RECORD_BYTES
+        got += take_recs
+    }
+}
+
+priv fn write_sorted_prefix_run_file(
+    run_path: str,
+    recs: [PrefixSpillRec],
+) needs { std.sys.Fs } fails { IndexError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(run_path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    } catch {
+        e => fail io_to_index_err("create prefix sort run", e),
+    }
+    let io_err: Option<IndexError> = try {
+        let out = std.bytes.Bytes.with_capacity(SPILL_IO_CHUNK_BYTES + 64u64)
+        let lz4_scratch: Vec<u8> = Vec.with_capacity_u8(SPILL_IO_CHUNK_BYTES + 4096u64)
+        let foff: u64 = 0u64
+        let i: u64 = 0u64
+        let n: u64 = recs.len()
+        while i < n {
+            let cur_k: codec.Key = recs[i].key
+            let cur_p8: u64 = recs[i].prefix8
+            let cnt: u32 = 1u32
+            while i + 1u64 < n && recs[i + 1u64].key == cur_k && recs[i + 1u64].prefix8 == cur_p8 {
+                cnt = clamp_u32_add(cnt, 1u32)
+                i += 1u64
+            }
+            out.push_bytes(cur_k.bytes)
+            out.push_u64_le(cur_p8)
+            out.push_u32_le(cnt)
+            if out.len() >= SPILL_IO_CHUNK_BYTES {
+                write_lz4_run_frame(fd, mut foff, out.view_of(), mut lz4_scratch, "write prefix run chunk")?
+                out.clear()
+            }
+            i += 1u64
+        }
+        if !out.is_empty() {
+            write_lz4_run_frame(fd, mut foff, out.view_of(), mut lz4_scratch, "write prefix run tail")?
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if io_err is .Some(err) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try { std.sys.Fs.remove(run_path)? } catch { _ => {} }
+        fail err
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(run_path)? } catch { _ => {} }
+            fail io_to_index_err("close prefix sort run", e)
+        },
+    }
+}
+
+priv fn write_sorted_mint_run_file(
+    run_path: str,
+    recs: [MintSpillRec],
+) needs { std.sys.Fs } fails { IndexError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(run_path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    } catch {
+        e => fail io_to_index_err("create mint sort run", e),
+    }
+    let io_err: Option<IndexError> = try {
+        let out = std.bytes.Bytes.with_capacity(SPILL_IO_CHUNK_BYTES + 64u64)
+        let lz4_scratch: Vec<u8> = Vec.with_capacity_u8(SPILL_IO_CHUNK_BYTES + 4096u64)
+        let foff: u64 = 0u64
+        let i: u64 = 0u64
+        let n: u64 = recs.len()
+        while i < n {
+            let cur_m: codec.Key = recs[i].mint
+            let cur_amt: u64 = recs[i].amount
+            let cur_p8: u64 = recs[i].prefix8
+            let cnt: u32 = 1u32
+            while i + 1u64 < n
+                && recs[i + 1u64].mint == cur_m
+                && recs[i + 1u64].amount == cur_amt
+                && recs[i + 1u64].prefix8 == cur_p8
+            {
+                cnt = clamp_u32_add(cnt, 1u32)
+                i += 1u64
+            }
+            out.push_bytes(cur_m.bytes)
+            out.push_u64_le(cur_amt)
+            out.push_u64_le(cur_p8)
+            out.push_u32_le(cnt)
+            if out.len() >= SPILL_IO_CHUNK_BYTES {
+                write_lz4_run_frame(fd, mut foff, out.view_of(), mut lz4_scratch, "write mint run chunk")?
+                out.clear()
+            }
+            i += 1u64
+        }
+        if !out.is_empty() {
+            write_lz4_run_frame(fd, mut foff, out.view_of(), mut lz4_scratch, "write mint run tail")?
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if io_err is .Some(err) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try { std.sys.Fs.remove(run_path)? } catch { _ => {} }
+        fail err
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(run_path)? } catch { _ => {} }
+            fail io_to_index_err("close mint sort run", e)
+        },
+    }
+}
+
+// Buffered streaming reader for one LZ4-framed sorted run file (~256 KiB decoded buffer).
+priv struct RunReaderState {
+    pub path: str
+    pub file_len: u64
+    pub file_pos: u64
+    pub buf: Vec<u8>
+    pub buf_pos: u64
+    pub buf_len: u64
+    pub has_cur: bool
+    pub cur_key: codec.Key
+    pub cur_amount: u64
+    pub cur_prefix8: u64
+    pub cur_count: u32
+}
+
+priv fn run_reader_advance(
+    mut st: RunReaderState,
+    is_mint: bool,
+) needs { std.sys.Fs } fails { IndexError } {
+    let rec_size: u64 = if is_mint { RUN_MINT_RECORD_BYTES } else { RUN_PREFIX_RECORD_BYTES }
+    if st.buf_pos >= st.buf_len {
+        if st.file_pos >= st.file_len {
+            st.has_cur = false
+            return
+        }
+        let fd: std.os.Fd = try {
+            std.sys.Fs.open(st.path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        } catch {
+            e => fail io_to_index_err("open run reader chunk", e),
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        if st.file_len - st.file_pos < SPILL_FRAME_HDR_LEN {
+            fail IndexError.Io { msg: "corrupt LZ4 run frame header (${st.path})" }
+        }
+        let fh: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, st.file_pos, SPILL_FRAME_HDR_LEN)?
+        } catch {
+            e => fail io_to_index_err("read run frame header", e),
+        }
+        let flag = fh[0]
+        let slen = std.bytes.load_u32_le(fh.view_of(), 1u64).to_u64()
+        st.file_pos += SPILL_FRAME_HDR_LEN
+        if st.file_len - st.file_pos < slen {
+            fail IndexError.Io { msg: "corrupt LZ4 run frame body (${st.path})" }
+        }
+        let body: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, st.file_pos, slen)?
+        } catch {
+            e => fail io_to_index_err("read run frame body", e),
+        }
+        st.file_pos += slen
+        st.buf.clear()
+        if flag == SPILL_FRAME_RAW {
+            st.buf.push_bytes(body.view_of())
+        } else if flag == SPILL_FRAME_LZ4 {
+            pack.lz4_decompress_prepended_into(body.view_of(), IDX_SPILL_MAX_FRAME_UNPACKED, mut st.buf) catch {
+                e => fail IndexError.Io { msg: "corrupt LZ4 run frame decompress (${st.path}): ${e}" }
+            }
+        } else {
+            fail IndexError.Io { msg: "invalid LZ4 run frame flag ${flag} (${st.path})" }
+        }
+        if st.buf.is_empty() || st.buf.len() % rec_size != 0u64 {
+            fail IndexError.Io { msg: "corrupt decoded sort run frame length (${st.path})" }
+        }
+        st.buf_pos = 0u64
+        st.buf_len = st.buf.len()
+    }
+    let bv: [u8] = st.buf.view_of()
+    let p: u64 = st.buf_pos
+    st.cur_key = read_key32_at(bv, p)
+    if is_mint {
+        st.cur_amount = std.bytes.load_u64_le(bv, p + 32u64)
+        st.cur_prefix8 = std.bytes.load_u64_le(bv, p + 40u64)
+        st.cur_count = std.bytes.load_u32_le(bv, p + 48u64)
+    } else {
+        st.cur_amount = 0u64
+        st.cur_prefix8 = std.bytes.load_u64_le(bv, p + 32u64)
+        st.cur_count = std.bytes.load_u32_le(bv, p + 40u64)
+    }
+    st.buf_pos += rec_size
+    st.has_cur = true
+}
+
+priv fn init_run_readers(paths: [str], is_mint: bool) -> Vec<RunReaderState> needs { std.sys.Fs } fails { IndexError } {
+    let readers: Vec<RunReaderState> = Vec.with_capacity(paths.len())
+    for p in paths {
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(p)?
+        } catch {
+            e => fail io_to_index_err("stat run reader", e),
+        }
+        let r = RunReaderState {
+            path: p.clone(),
+            file_len: st.len,
+            file_pos: 0u64,
+            buf: Vec.with_capacity_u8(MERGE_READ_BUF_BYTES + 64u64),
+            buf_pos: 0u64,
+            buf_len: 0u64,
+            has_cur: false,
+            cur_key: codec.Key.zero(),
+            cur_amount: 0u64,
+            cur_prefix8: 0u64,
+            cur_count: 0u32,
+        }
+        run_reader_advance(mut r, is_mint)?
+        readers.push(move r)
+    }
+    readers
+}
+
+priv fn run_state_lt(a: RunReaderState, b: RunReaderState, is_mint: bool) -> bool {
+    if is_mint {
+        compare_mint_run_rec(
+            MintRunRec { mint: a.cur_key, amount: a.cur_amount, prefix8: a.cur_prefix8, count: a.cur_count },
+            MintRunRec { mint: b.cur_key, amount: b.cur_amount, prefix8: b.cur_prefix8, count: b.cur_count },
+        ) is std.Ordering.Less
+    } else {
+        compare_prefix_run_rec(
+            PrefixRunRec { key: a.cur_key, prefix8: a.cur_prefix8, count: a.cur_count },
+            PrefixRunRec { key: b.cur_key, prefix8: b.cur_prefix8, count: b.cur_count },
+        ) is std.Ordering.Less
+    }
+}
+
+priv fn heap_sift_up(mut heap: Vec<u64>, readers: [RunReaderState], start_pos: u64, is_mint: bool) {
+    let pos: u64 = start_pos
+    while pos > 0u64 {
+        let parent: u64 = (pos - 1u64) / 2u64
+        if run_state_lt(readers[heap[pos]], readers[heap[parent]], is_mint) {
+            let tmp: u64 = heap[parent]
+            heap[parent] = heap[pos]
+            heap[pos] = tmp
+            pos = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_sift_down(mut heap: Vec<u64>, readers: [RunReaderState], start_pos: u64, is_mint: bool) {
+    let pos: u64 = start_pos
+    let n: u64 = heap.len()
+    while true {
+        let left: u64 = pos * 2u64 + 1u64
+        if left >= n {
+            break
+        }
+        let right: u64 = left + 1u64
+        let best: u64 = left
+        if right < n && run_state_lt(readers[heap[right]], readers[heap[left]], is_mint) {
+            best = right
+        }
+        if run_state_lt(readers[heap[best]], readers[heap[pos]], is_mint) {
+            let tmp: u64 = heap[pos]
+            heap[pos] = heap[best]
+            heap[best] = tmp
+            pos = best
+        } else {
+            break
+        }
+    }
+}
+
+/// Merges `<= MAX_MERGE_FANIN` sorted run files into one coalesced intermediate run file.
+priv fn merge_runs_to_run_file(
+    in_paths: [str],
+    out_path: str,
+    is_mint: bool,
+) needs { std.sys.Fs } fails { IndexError } {
+    let readers = init_run_readers(in_paths, is_mint)?
+    let heap: Vec<u64> = Vec.with_capacity(readers.len())
+    for i in 0u64..readers.len() {
+        if readers[i].has_cur {
+            heap.push(i)
+            heap_sift_up(mut heap, readers.view_of(), heap.len() - 1u64, is_mint)
+        }
+    }
+
+    let out_fd: std.os.Fd = try {
+        std.sys.Fs.open(out_path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    } catch {
+        e => fail io_to_index_err("create merged run file", e),
+    }
+
+    let io_err: Option<IndexError> = try {
+        let buf = std.bytes.Bytes.with_capacity(SPILL_IO_CHUNK_BYTES + 64u64)
+        let lz4_scratch: Vec<u8> = Vec.with_capacity_u8(SPILL_IO_CHUNK_BYTES + 4096u64)
+        let foff: u64 = 0u64
+        let has_pending: bool = false
+        let pend_key: codec.Key = codec.Key.zero()
+        let pend_amt: u64 = 0u64
+        let pend_p8: u64 = 0u64
+        let pend_cnt: u32 = 0u32
+
+        while !heap.is_empty() {
+            let idx: u64 = heap[0]
+            let rk: codec.Key = readers[idx].cur_key
+            let ramt: u64 = readers[idx].cur_amount
+            let rp8: u64 = readers[idx].cur_prefix8
+            let rcnt: u32 = readers[idx].cur_count
+
+            run_reader_advance(mut readers[idx], is_mint)?
+            if readers[idx].has_cur {
+                heap_sift_down(mut heap, readers.view_of(), 0u64, is_mint)
+            } else {
+                let last: u64 = heap.len() - 1u64
+                heap[0] = heap[last]
+                let _ = heap.pop() ?? 0u64
+                if !heap.is_empty() {
+                    heap_sift_down(mut heap, readers.view_of(), 0u64, is_mint)
+                }
+            }
+
+            if has_pending && pend_key == rk && pend_p8 == rp8 && (!is_mint || pend_amt == ramt) {
+                pend_cnt = clamp_u32_add(pend_cnt, rcnt)
+            } else {
+                if has_pending {
+                    buf.push_bytes(pend_key.bytes)
+                    if is_mint {
+                        buf.push_u64_le(pend_amt)
+                    }
+                    buf.push_u64_le(pend_p8)
+                    buf.push_u32_le(pend_cnt)
+                    if buf.len() >= SPILL_IO_CHUNK_BYTES {
+                        write_lz4_run_frame(out_fd, mut foff, buf.view_of(), mut lz4_scratch, "write merged run chunk")?
+                        buf.clear()
+                    }
+                }
+                has_pending = true
+                pend_key = rk
+                pend_amt = ramt
+                pend_p8 = rp8
+                pend_cnt = rcnt
+            }
+        }
+        if has_pending {
+            buf.push_bytes(pend_key.bytes)
+            if is_mint {
+                buf.push_u64_le(pend_amt)
+            }
+            buf.push_u64_le(pend_p8)
+            buf.push_u32_le(pend_cnt)
+        }
+        if !buf.is_empty() {
+            write_lz4_run_frame(out_fd, mut foff, buf.view_of(), mut lz4_scratch, "write merged run tail")?
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    if io_err is .Some(err) {
+        std.sys.Fs.close_quiet(move out_fd)
+        let _ = try { std.sys.Fs.remove(out_path)? } catch { _ => {} }
+        fail err
+    }
+    try {
+        std.sys.Fs.close(move out_fd)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(out_path)? } catch { _ => {} }
+            fail io_to_index_err("close merged run file", e)
+        },
+    }
+}
+
+/// Final k-way streaming merge of `<= MAX_MERGE_FANIN` sorted run files directly into a `BSIX` v2 shard!
+priv fn merge_runs_into_bsix_v2(
+    in_paths: [str],
+    dir: str,
+    family: u8,
+    shard_id: u64,
+    generation: u64,
+    slot: u64,
+    sync_each_file: bool,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    let is_mint: bool = family == INDEX_FAMILY_MINT
+    let readers = init_run_readers(in_paths, is_mint)?
+    let heap: Vec<u64> = Vec.with_capacity(readers.len())
+    for i in 0u64..readers.len() {
+        if readers[i].has_cur {
+            heap.push(i)
+            heap_sift_up(mut heap, readers.view_of(), heap.len() - 1u64, is_mint)
+        }
+    }
+
+    let writer = BsixV2StreamWriter.create(dir, family, shard_id, generation, slot, 0u32)?
+    let has_pending: bool = false
+    let pend_key: codec.Key = codec.Key.zero()
+    let pend_amt: u64 = 0u64
+    let pend_p8: u64 = 0u64
+    let pend_cnt: u32 = 0u32
+
+    let merge_err: Option<IndexError> = try {
+        while !heap.is_empty() {
+            let idx: u64 = heap[0]
+            let rk: codec.Key = readers[idx].cur_key
+            let ramt: u64 = readers[idx].cur_amount
+            let rp8: u64 = readers[idx].cur_prefix8
+            let rcnt: u32 = readers[idx].cur_count
+
+            run_reader_advance(mut readers[idx], is_mint)?
+            if readers[idx].has_cur {
+                heap_sift_down(mut heap, readers.view_of(), 0u64, is_mint)
+            } else {
+                let last: u64 = heap.len() - 1u64
+                heap[0] = heap[last]
+                let _ = heap.pop() ?? 0u64
+                if !heap.is_empty() {
+                    heap_sift_down(mut heap, readers.view_of(), 0u64, is_mint)
+                }
+            }
+
+            if has_pending && pend_key == rk && pend_p8 == rp8 && (!is_mint || pend_amt == ramt) {
+                pend_cnt = clamp_u32_add(pend_cnt, rcnt)
+            } else {
+                if has_pending {
+                    if is_mint {
+                        writer.push_mint_entry(pend_key, pend_amt, pend_p8, pend_cnt)?
+                    } else {
+                        writer.push_prefix_entry(pend_key, pend_p8, pend_cnt)?
+                    }
+                }
+                has_pending = true
+                pend_key = rk
+                pend_amt = ramt
+                pend_p8 = rp8
+                pend_cnt = rcnt
+            }
+        }
+        if has_pending {
+            if is_mint {
+                writer.push_mint_entry(pend_key, pend_amt, pend_p8, pend_cnt)?
+            } else {
+                writer.push_prefix_entry(pend_key, pend_p8, pend_cnt)?
+            }
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    if merge_err is .Some(err) {
+        writer.abort()
+        fail err
+    }
+    bsix_v2_finish_impl(move writer, false, sync_each_file)?
+}
+
+/// Bulk-load variant of `build_index_shard_from_spill_with_run_cap` skipping per-shard `fsync`/`sync_dir`.
+pub fn build_index_shard_from_spill_bulk(
+    dir: str,
+    family: u8,
+    shard_id: u64,
+    generation: u64,
+    slot: u64,
+    spill_path: str,
+    tmp_dir: str,
+    run_cap_bytes: u64,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    build_index_shard_from_spill_core(dir, family, shard_id, generation, slot, spill_path, tmp_dir, run_cap_bytes, false)?
+}
+
+pub fn build_index_shard_from_spill_with_run_cap(
+    dir: str,
+    family: u8,
+    shard_id: u64,
+    generation: u64,
+    slot: u64,
+    spill_path: str,
+    tmp_dir: str,
+    run_cap_bytes: u64,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    build_index_shard_from_spill_core(dir, family, shard_id, generation, slot, spill_path, tmp_dir, run_cap_bytes, true)?
+}
+
+priv fn build_index_shard_from_spill_core(
+    dir: str,
+    family: u8,
+    shard_id: u64,
+    generation: u64,
+    slot: u64,
+    spill_path: str,
+    tmp_dir: str,
+    run_cap_bytes: u64,
+    sync_each_file: bool,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    if family >= INDEX_FAMILY_COUNT.to_u8() {
+        fail IndexError.Io { msg: "build_index_shard_from_spill: invalid family ${family}" }
+    }
+    if shard_id >= INDEX_SHARDS {
+        fail IndexError.Io { msg: "build_index_shard_from_spill: invalid shard ${shard_id}" }
+    }
+    if spill_path.len() == 0u64 {
+        return .None
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(spill_path)?
+    } catch {
+        e => fail io_to_index_err("build_index_shard_from_spill exists", e),
+    }
+    if !exists {
+        return .None
+    }
+
+    let spill_fd: std.os.Fd = try {
+        std.sys.Fs.open(spill_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_index_err("build_index_shard_from_spill open", e),
+    }
+    defer std.sys.Fs.close_quiet(move spill_fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(spill_fd)?
+    } catch {
+        e => fail io_to_index_err("build_index_shard_from_spill stat", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail IndexError.Io { msg: "build_index_shard_from_spill: spill is not a regular file (${spill_path})" }
+    }
+    let spill_len: u64 = st.len
+    if spill_len == 0u64 {
+        return .None
+    }
+
+    let is_mint: bool = family == INDEX_FAMILY_MINT
+    let rec_size: u64 = if is_mint { SPILL_MINT_RECORD_BYTES } else { SPILL_PREFIX_RECORD_BYTES }
+    let spill_reader = SpillByteReader.init(spill_fd, spill_len, rec_size)?
+    let raw_len: u64 = spill_reader.raw_len
+    if raw_len == 0u64 {
+        return .None
+    }
+    let effective_cap: u64 = if run_cap_bytes < rec_size { rec_size } else { run_cap_bytes }
+    let max_recs_per_run: u64 = effective_cap / rec_size
+
+    // Fast 1-pass in-RAM path when the whole uncompressed spill fits inside `effective_cap`.
+    if raw_len <= effective_cap {
+        let total_recs: u64 = raw_len / rec_size
+        let writer = BsixV2StreamWriter.create(dir, family, shard_id, generation, slot, 0u32)?
+        let fast_err: Option<IndexError> = try {
+            if is_mint {
+                let recs: Vec<MintSpillRec> = Vec.with_capacity(total_recs)
+                read_mint_spill_chunk(spill_fd, shard_id, mut spill_reader, total_recs, mut recs)?
+                if spill_reader.raw_consumed != raw_len {
+                    fail IndexError.Io { msg: "framed mint spill truncated: consumed ${spill_reader.raw_consumed} of ${raw_len}" }
+                }
+                recs.sort_unstable_by { a, b => compare_mint_spill_rec(a, b) }
+                let i: u64 = 0u64
+                let n: u64 = recs.len()
+                while i < n {
+                    let m = recs[i].mint
+                    let amt = recs[i].amount
+                    let p8 = recs[i].prefix8
+                    let cnt: u32 = 1u32
+                    while i + 1u64 < n && recs[i + 1u64].mint == m && recs[i + 1u64].amount == amt && recs[i + 1u64].prefix8 == p8 {
+                        cnt = clamp_u32_add(cnt, 1u32)
+                        i += 1u64
+                    }
+                    writer.push_mint_entry(m, amt, p8, cnt)?
+                    i += 1u64
+                }
+            } else {
+                let recs: Vec<PrefixSpillRec> = Vec.with_capacity(total_recs)
+                read_prefix_spill_chunk(spill_fd, shard_id, mut spill_reader, total_recs, mut recs)?
+                if spill_reader.raw_consumed != raw_len {
+                    fail IndexError.Io { msg: "framed prefix spill truncated: consumed ${spill_reader.raw_consumed} of ${raw_len}" }
+                }
+                recs.sort_unstable_by { a, b => compare_prefix_spill_rec(a, b) }
+                let i: u64 = 0u64
+                let n: u64 = recs.len()
+                while i < n {
+                    let k = recs[i].key
+                    let p8 = recs[i].prefix8
+                    let cnt: u32 = 1u32
+                    while i + 1u64 < n && recs[i + 1u64].key == k && recs[i + 1u64].prefix8 == p8 {
+                        cnt = clamp_u32_add(cnt, 1u32)
+                        i += 1u64
+                    }
+                    writer.push_prefix_entry(k, p8, cnt)?
+                    i += 1u64
+                }
+            }
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if fast_err is .Some(err) {
+            writer.abort()
+            fail err
+        }
+        return bsix_v2_finish_impl(move writer, false, sync_each_file)?
+    }
+
+    // External multi-run sort + k-way streaming merge path!
+    let work_tmp: str = if tmp_dir.len() > 0u64 { tmp_dir } else { dir }
+    ensure_dir_exists(work_tmp, "build_index_shard_from_spill tmp_dir")?
+
+    let run_paths: Vec<str> = Vec.new<str>()
+    let run_seq: u64 = 0u64
+
+    let split_err: Option<IndexError> = try {
+        if is_mint {
+            let recs: Vec<MintSpillRec> = Vec.with_capacity(max_recs_per_run)
+            while spill_reader.raw_consumed < raw_len {
+                read_mint_spill_chunk(spill_fd, shard_id, mut spill_reader, max_recs_per_run, mut recs)?
+                if recs.is_empty() {
+                    break
+                }
+                recs.sort_unstable_by { a, b => compare_mint_spill_rec(a, b) }
+                let rname: str = "bsix_run_f${family}_s${format_u64_padded(shard_id, 2u64)}_g${format_u64_padded(generation, 6u64)}_r${format_u64_padded(run_seq, 6u64)}.tmp"
+                let rpath: str = std.path.join(work_tmp, rname)
+                write_sorted_mint_run_file(rpath, recs.view_of())?
+                run_paths.push(move rpath)
+                run_seq += 1u64
+            }
+            if spill_reader.raw_consumed != raw_len {
+                fail IndexError.Io { msg: "framed mint spill truncated during external split: consumed ${spill_reader.raw_consumed} of ${raw_len}" }
+            }
+        } else {
+            let recs: Vec<PrefixSpillRec> = Vec.with_capacity(max_recs_per_run)
+            while spill_reader.raw_consumed < raw_len {
+                read_prefix_spill_chunk(spill_fd, shard_id, mut spill_reader, max_recs_per_run, mut recs)?
+                if recs.is_empty() {
+                    break
+                }
+                recs.sort_unstable_by { a, b => compare_prefix_spill_rec(a, b) }
+                let rname: str = "bsix_run_f${family}_s${format_u64_padded(shard_id, 2u64)}_g${format_u64_padded(generation, 6u64)}_r${format_u64_padded(run_seq, 6u64)}.tmp"
+                let rpath: str = std.path.join(work_tmp, rname)
+                write_sorted_prefix_run_file(rpath, recs.view_of())?
+                run_paths.push(move rpath)
+                run_seq += 1u64
+            }
+            if spill_reader.raw_consumed != raw_len {
+                fail IndexError.Io { msg: "framed prefix spill truncated during external split: consumed ${spill_reader.raw_consumed} of ${raw_len}" }
+            }
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if split_err is .Some(err) {
+        remove_paths_quiet(run_paths.view_of())
+        fail err
+    }
+
+    // Multi-pass intermediate reduction if > MAX_MERGE_FANIN runs exist.
+    while run_paths.len() > MAX_MERGE_FANIN {
+        let next_runs: Vec<str> = Vec.new<str>()
+        let rpos: u64 = 0u64
+        let pass_err: Option<IndexError> = try {
+            while rpos < run_paths.len() {
+                let rend: u64 = if rpos + MAX_MERGE_FANIN < run_paths.len() { rpos + MAX_MERGE_FANIN } else { run_paths.len() }
+                let batch_paths = run_paths.slice(rpos, rend)
+                let out_name: str = "bsix_run_f${family}_s${format_u64_padded(shard_id, 2u64)}_g${format_u64_padded(generation, 6u64)}_r${format_u64_padded(run_seq, 6u64)}.tmp"
+                let out_path: str = std.path.join(work_tmp, out_name)
+                merge_runs_to_run_file(batch_paths.view_of(), out_path, is_mint)?
+                remove_paths_quiet(batch_paths.view_of())
+                next_runs.push(move out_path)
+                run_seq += 1u64
+                rpos = rend
+            }
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if pass_err is .Some(err) {
+            remove_paths_quiet(run_paths.view_of())
+            remove_paths_quiet(next_runs.view_of())
+            fail err
+        }
+        run_paths = move next_runs
+    }
+
+    // Final k-way streaming merge straight into `BSIX` v2 pages on disk!
+    let final_res: Option<IndexShardMeta> = try {
+        merge_runs_into_bsix_v2(run_paths.view_of(), dir, family, shard_id, generation, slot, sync_each_file)?
+    } catch {
+        e => {
+            remove_paths_quiet(run_paths.view_of())
+            fail e
+        },
+    }
+    remove_paths_quiet(run_paths.view_of())
+    final_res
+}

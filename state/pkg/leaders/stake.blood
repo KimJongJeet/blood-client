@@ -1,0 +1,440 @@
+/// Solana stake warmup/cooldown activation state machine (pre- and post-SIMD-0093)
+/// and binary parsers for `StakeStateV2::Stake` and `SysvarStakeHistory`.
+namespace leaders
+
+/// Legacy stake warmup/cooldown rate prior to SIMD-0093 (25% per epoch).
+pub const DEFAULT_WARMUP_COOLDOWN_RATE: f64 = 0.25
+
+/// Post-SIMD-0093 stake warmup/cooldown rate (9% per epoch).
+pub const NEW_WARMUP_COOLDOWN_RATE: f64 = 0.09
+
+/// Mainnet-beta activation epoch of SIMD-0093 (`reduce_stake_warmup_cooldown`, slot 244,080,000).
+pub const NEW_WARMUP_COOLDOWN_RATE_EPOCH: u64 = 565
+
+/// Maximum entries permitted in `SysvarStakeHistory`.
+pub const STAKE_HISTORY_MAX_ENTRIES: u64 = 512
+
+/// `StakeActivation.state` values matching Solana's `getStakeActivation` RPC enum.
+pub const STAKE_STATE_INACTIVE: u8 = 0
+pub const STAKE_STATE_ACTIVATING: u8 = 1
+pub const STAKE_STATE_ACTIVE: u8 = 2
+pub const STAKE_STATE_DEACTIVATING: u8 = 3
+
+priv const STAKE_ACCOUNT_MIN_LEN: u64 = 188
+priv const RAW_DELEGATION_LEN: u64 = 64
+priv const STAKE_TAG_DELEGATED: u32 = 2
+
+/// Parsed `Delegation` fields from a `StakeStateV2::Stake` account or raw 64-byte `Delegation`.
+@derive(Copy, Eq)
+pub struct StakeDelegation {
+    pub voter_pubkey: codec.Key
+    pub stake: u64
+    pub activation_epoch: u64
+    pub deactivation_epoch: u64
+    pub warmup_cooldown_rate: f64
+}
+
+/// One epoch entry from `SysvarStakeHistory1111111111111111111111111`.
+@derive(Copy, Eq)
+pub struct StakeHistoryEntry {
+    pub epoch: u64
+    pub effective: u64
+    pub activating: u64
+    pub deactivating: u64
+}
+
+/// Detailed effective/activating/deactivating breakdown from Agave's
+/// `Delegation::stake_activating_and_deactivating`.
+@derive(Copy, Eq)
+pub struct StakeActivationStatus {
+    pub effective: u64
+    pub activating: u64
+    pub deactivating: u64
+}
+
+/// Returns the canonical Solana JSON-RPC string for `StakeActivation.state`.
+pub fn StakeActivation.state_str(a: StakeActivation) -> str {
+    if a.state == STAKE_STATE_ACTIVATING {
+        "activating"
+    } else if a.state == STAKE_STATE_ACTIVE {
+        "active"
+    } else if a.state == STAKE_STATE_DEACTIVATING {
+        "deactivating"
+    } else {
+        "inactive"
+    }
+}
+
+priv fn load_key32(data: [u8], off: u64) -> codec.Key {
+    let bytes: [u8; 32] = [0u8; 32]
+    for i in 0u64..32 {
+        bytes[i] = data[off + i]
+    }
+    codec.Key { bytes }
+}
+
+priv fn load_f64_le(data: [u8], off: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(data, off))
+}
+
+priv fn f64_to_u64_sat(x: f64) -> u64 {
+    if x.is_nan() || x <= 0.0 {
+        return 0
+    }
+    // 2^64 is exact in IEEE-754 f64 (0x43f0_0000_0000_0000).
+    if x >= 18446744073709551616.0 {
+        return std.u64.MAX
+    }
+    x.to_u64()
+}
+
+priv fn warmup_cooldown_rate_for_epoch(
+    current_epoch: u64,
+    new_rate_activation_epoch: Option<u64>,
+) -> f64 {
+    if new_rate_activation_epoch is .Some(activation_epoch) {
+        if current_epoch >= activation_epoch {
+            return NEW_WARMUP_COOLDOWN_RATE
+        }
+    }
+    DEFAULT_WARMUP_COOLDOWN_RATE
+}
+
+/// Parses a raw 64-byte bincode `Delegation` struct:
+/// `voter_pubkey(32) | stake(8) | activation_epoch(8) | deactivation_epoch(8) | warmup_cooldown_rate(8)`.
+pub fn parse_raw_delegation(data: [u8]) -> Option<StakeDelegation> {
+    if data.len() != RAW_DELEGATION_LEN {
+        return .None
+    }
+    let voter_pubkey = load_key32(data, 0)
+    if voter_pubkey == codec.Key.zero() {
+        return .None
+    }
+    let stake = std.bytes.load_u64_le(data, 32)
+    let activation_epoch = std.bytes.load_u64_le(data, 40)
+    let deactivation_epoch = std.bytes.load_u64_le(data, 48)
+    let warmup_cooldown_rate = load_f64_le(data, 56)
+    if !warmup_cooldown_rate.is_finite() {
+        return .None
+    }
+    .Some(StakeDelegation {
+        voter_pubkey,
+        stake,
+        activation_epoch,
+        deactivation_epoch,
+        warmup_cooldown_rate,
+    })
+}
+
+/// Parses `StakeStateV2::Stake` (`tag == 2`) delegation metadata from raw Stake account bytes.
+///
+/// Layout: `tag(4) | Meta(120) | voter_pubkey(32) | stake(8) | activation_epoch(8) |
+///          deactivation_epoch(8) | warmup_cooldown_rate(8)`.
+/// Returns `.None` for non-Stake variants, short buffers, zero voter pubkey, or zero stake.
+pub fn parse_stake_delegation(data: [u8]) -> Option<StakeDelegation> {
+    if data.len() < STAKE_ACCOUNT_MIN_LEN {
+        return .None
+    }
+    let tag = std.bytes.load_u32_le(data, 0)
+    if tag != STAKE_TAG_DELEGATED {
+        return .None
+    }
+    let voter_pubkey = load_key32(data, 124)
+    if voter_pubkey == codec.Key.zero() {
+        return .None
+    }
+    let stake = std.bytes.load_u64_le(data, 156)
+    if stake == 0 {
+        return .None
+    }
+    let activation_epoch = std.bytes.load_u64_le(data, 164)
+    let deactivation_epoch = std.bytes.load_u64_le(data, 172)
+    let warmup_cooldown_rate = load_f64_le(data, 180)
+    .Some(StakeDelegation {
+        voter_pubkey,
+        stake,
+        activation_epoch,
+        deactivation_epoch,
+        warmup_cooldown_rate,
+    })
+}
+
+/// Parses `SysvarStakeHistory` (`bincode` `Vec<(Epoch, StakeHistoryEntry)>`, capped at 512 entries).
+pub fn parse_stake_history(data: [u8]) -> Vec<StakeHistoryEntry> {
+    if data.len() < 8 {
+        return []
+    }
+    let count = std.bytes.load_u64_le(data, 0)
+    let max_fit = (data.len() - 8) / 32
+    let len = std.num.min(std.num.min(count, max_fit), STAKE_HISTORY_MAX_ENTRIES)
+    let out: Vec<StakeHistoryEntry> = Vec.with_capacity(len)
+    let pos: u64 = 8
+    for _ in 0u64..len {
+        let epoch = std.bytes.load_u64_le(data, pos)
+        let effective = std.bytes.load_u64_le(data, pos + 8)
+        let activating = std.bytes.load_u64_le(data, pos + 16)
+        let deactivating = std.bytes.load_u64_le(data, pos + 24)
+        pos += 32
+        out.push(StakeHistoryEntry { epoch, effective, activating, deactivating })
+    }
+    out
+}
+
+priv fn build_history_map(entries: [StakeHistoryEntry]) -> Map<u64, StakeHistoryEntry> {
+    let by_epoch: Map<u64, StakeHistoryEntry> = Map.with_capacity(entries.len())
+    for e in entries {
+        by_epoch.insert(e.epoch, e)
+    }
+    by_epoch
+}
+
+priv fn stake_and_activating_map(
+    delegation: StakeDelegation,
+    target_epoch: u64,
+    history: Map<u64, StakeHistoryEntry>,
+    new_rate_activation_epoch: Option<u64>,
+) -> (u64, u64) {
+    let delegated_stake = delegation.stake
+    if delegation.activation_epoch == std.u64.MAX {
+        // Bootstrap stake is effective immediately from genesis.
+        return (delegated_stake, 0)
+    }
+    if delegation.activation_epoch >= delegation.deactivation_epoch {
+        // Activated and deactivated in the same epoch (or malformed deactivation before activation):
+        // never becomes effective. Bootstrap stake (`activation_epoch == u64::MAX`) returned above.
+        return (0, 0)
+    }
+    if target_epoch == delegation.activation_epoch {
+        return (0, delegated_stake)
+    }
+    if target_epoch < delegation.activation_epoch {
+        return (0, 0)
+    }
+
+    let .Some(first_cluster_stake) = history.lookup(delegation.activation_epoch) else {
+        // Activation epoch predates the 512-epoch StakeHistory window: fully effective.
+        return (delegated_stake, 0)
+    }
+
+    let prev_cluster_stake = first_cluster_stake
+    let current_epoch = delegation.activation_epoch
+    let current_effective_stake: u64 = 0
+    let stop_epoch = std.num.min(target_epoch, delegation.deactivation_epoch)
+
+    loop {
+        current_epoch += 1
+        if prev_cluster_stake.activating == 0 {
+            break
+        }
+        let remaining_activating = delegated_stake.saturating_sub(current_effective_stake)
+        let weight = remaining_activating.to_f64() / prev_cluster_stake.activating.to_f64()
+        let rate = warmup_cooldown_rate_for_epoch(current_epoch, new_rate_activation_epoch)
+        let newly_effective_cluster = prev_cluster_stake.effective.to_f64() * rate
+        let newly_effective = std.num.max(f64_to_u64_sat(weight * newly_effective_cluster), 1u64)
+
+        current_effective_stake = std.num.min(
+            current_effective_stake.saturating_add(newly_effective),
+            delegated_stake,
+        )
+
+        if current_effective_stake >= delegated_stake {
+            current_effective_stake = delegated_stake
+            break
+        }
+        if current_epoch >= stop_epoch {
+            break
+        }
+        let .Some(next_cluster_stake) = history.lookup(current_epoch) else {
+            break
+        }
+        prev_cluster_stake = next_cluster_stake
+    }
+
+    (current_effective_stake, delegated_stake.saturating_sub(current_effective_stake))
+}
+
+priv fn stake_activating_and_deactivating_map(
+    delegation: StakeDelegation,
+    target_epoch: u64,
+    history: Map<u64, StakeHistoryEntry>,
+    new_rate_activation_epoch: Option<u64>,
+) -> StakeActivationStatus {
+    let (effective_stake, activating_stake) =
+        stake_and_activating_map(delegation, target_epoch, history, new_rate_activation_epoch)
+
+    if target_epoch < delegation.deactivation_epoch {
+        return StakeActivationStatus {
+            effective: effective_stake,
+            activating: activating_stake,
+            deactivating: 0,
+        }
+    }
+    if target_epoch == delegation.deactivation_epoch {
+        return StakeActivationStatus {
+            effective: effective_stake,
+            activating: 0,
+            deactivating: effective_stake,
+        }
+    }
+
+    let .Some(first_cluster_stake) = history.lookup(delegation.deactivation_epoch) else {
+        // Deactivation epoch predates the 512-epoch StakeHistory window: fully cooled down.
+        return StakeActivationStatus {
+            effective: 0,
+            activating: 0,
+            deactivating: 0,
+        }
+    }
+
+    let prev_cluster_stake = first_cluster_stake
+    let current_epoch = delegation.deactivation_epoch
+    let current_effective_stake = effective_stake
+
+    loop {
+        current_epoch += 1
+        if prev_cluster_stake.deactivating == 0 || current_effective_stake == 0 {
+            break
+        }
+        let weight = current_effective_stake.to_f64() / prev_cluster_stake.deactivating.to_f64()
+        let rate = warmup_cooldown_rate_for_epoch(current_epoch, new_rate_activation_epoch)
+        let newly_not_effective_cluster = prev_cluster_stake.effective.to_f64() * rate
+        let newly_not_effective = std.num.max(f64_to_u64_sat(weight * newly_not_effective_cluster), 1u64)
+
+        current_effective_stake = current_effective_stake.saturating_sub(newly_not_effective)
+        if current_effective_stake == 0 {
+            break
+        }
+        if current_epoch >= target_epoch {
+            break
+        }
+        let .Some(next_cluster_stake) = history.lookup(current_epoch) else {
+            break
+        }
+        prev_cluster_stake = next_cluster_stake
+    }
+
+    StakeActivationStatus {
+        effective: current_effective_stake,
+        activating: 0,
+        deactivating: current_effective_stake,
+    }
+}
+
+/// Exact Agave `Delegation::stake_activating_and_deactivating` computation with explicit SIMD-0093 activation epoch.
+pub fn stake_activating_and_deactivating(
+    delegation: StakeDelegation,
+    target_epoch: u64,
+    history: [StakeHistoryEntry],
+    new_rate_activation_epoch: Option<u64>,
+) -> StakeActivationStatus {
+    let by_epoch = build_history_map(history)
+    stake_activating_and_deactivating_map(delegation, target_epoch, by_epoch, new_rate_activation_epoch)
+}
+
+/// Returns effective delegated stake lamports for `target_epoch` using mainnet's SIMD-0093 epoch 565 boundary.
+pub fn effective_stake_for_epoch(
+    delegation: StakeDelegation,
+    target_epoch: u64,
+    history: [StakeHistoryEntry],
+) -> u64 {
+    effective_stake_for_epoch_with_rate(
+        delegation,
+        target_epoch,
+        history,
+        .Some(NEW_WARMUP_COOLDOWN_RATE_EPOCH),
+    )
+}
+
+/// Returns effective delegated stake lamports for `target_epoch` with an explicit SIMD-0093 activation epoch.
+pub fn effective_stake_for_epoch_with_rate(
+    delegation: StakeDelegation,
+    target_epoch: u64,
+    history: [StakeHistoryEntry],
+    new_rate_activation_epoch: Option<u64>,
+) -> u64 {
+    stake_activating_and_deactivating(delegation, target_epoch, history, new_rate_activation_epoch).effective
+}
+
+/// Computes `StakeActivation` (`state`, `active`, `inactive`) from either a full `StakeStateV2::Stake`
+/// account buffer (>= 188 bytes) or a raw 64-byte `Delegation` struct plus `SysvarStakeHistory` bytes.
+pub fn stake_activation_state(
+    delegation_bytes: [u8],
+    stake_history_bytes: [u8],
+    target_epoch: u64,
+) -> StakeActivation fails { LeadersError } {
+    let delegation = if delegation_bytes.len() == RAW_DELEGATION_LEN {
+        let .Some(d) = parse_raw_delegation(delegation_bytes) else {
+            fail .InvalidStakeData { msg: "invalid 64-byte raw Delegation payload" }
+        }
+        d
+    } else if delegation_bytes.len() >= STAKE_ACCOUNT_MIN_LEN {
+        let tag = std.bytes.load_u32_le(delegation_bytes, 0)
+        if tag != STAKE_TAG_DELEGATED {
+            fail .InvalidStakeData { msg: "StakeStateV2 variant is not Delegated Stake (tag != 2)" }
+        }
+        let voter_pubkey = load_key32(delegation_bytes, 124)
+        if voter_pubkey == codec.Key.zero() {
+            fail .InvalidStakeData { msg: "delegation voter_pubkey must be non-zero" }
+        }
+        let stake = std.bytes.load_u64_le(delegation_bytes, 156)
+        let activation_epoch = std.bytes.load_u64_le(delegation_bytes, 164)
+        let deactivation_epoch = std.bytes.load_u64_le(delegation_bytes, 172)
+        let warmup_cooldown_rate = load_f64_le(delegation_bytes, 180)
+        if !warmup_cooldown_rate.is_finite() {
+            fail .InvalidStakeData { msg: "delegation warmup_cooldown_rate is not finite" }
+        }
+        StakeDelegation {
+            voter_pubkey,
+            stake,
+            activation_epoch,
+            deactivation_epoch,
+            warmup_cooldown_rate,
+        }
+    } else {
+        fail .InvalidStakeData { msg: "delegation bytes must be 64B raw Delegation or >=188B StakeStateV2::Stake" }
+    }
+
+    if !stake_history_bytes.is_empty() {
+        if stake_history_bytes.len() < 8 {
+            fail .InvalidStakeData { msg: "truncated SysvarStakeHistory header" }
+        }
+        let declared = std.bytes.load_u64_le(stake_history_bytes, 0)
+        let max_fit = (stake_history_bytes.len() - 8) / 32
+        if declared > STAKE_HISTORY_MAX_ENTRIES || declared > max_fit {
+            fail .InvalidStakeData { msg: "SysvarStakeHistory count exceeds bounds or available bytes" }
+        }
+    }
+
+    if delegation.stake == 0 {
+        return StakeActivation {
+            state: STAKE_STATE_INACTIVE,
+            active: 0,
+            inactive: 0,
+        }
+    }
+
+    let history = parse_stake_history(stake_history_bytes)
+    let status = stake_activating_and_deactivating(
+        delegation,
+        target_epoch,
+        history,
+        .Some(NEW_WARMUP_COOLDOWN_RATE_EPOCH),
+    )
+
+    let state = if status.deactivating > 0 {
+        STAKE_STATE_DEACTIVATING
+    } else if status.activating > 0 {
+        STAKE_STATE_ACTIVATING
+    } else if status.effective > 0 {
+        STAKE_STATE_ACTIVE
+    } else {
+        STAKE_STATE_INACTIVE
+    }
+    let inactive = delegation.stake.saturating_sub(status.effective)
+
+    StakeActivation {
+        state,
+        active: status.effective,
+        inactive,
+    }
+}

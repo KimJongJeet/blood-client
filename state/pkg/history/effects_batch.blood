@@ -1,0 +1,1160 @@
+/// Batched off-lock transaction effects writer.
+///
+/// Replaces per-transaction `put_effects` `fsync()` calls under `hist_lock` with:
+/// 1. `HistoryStore.put_block_effects_batch`: encodes all effects for one slot into a single
+///    contiguous `effects.bin` payload (`BEF1` frames, byte-for-byte identical to `put_effects`),
+///    issues ONE `volume_append_file` (`write_at` + `fsync`), updates `effects_index`, and flushes
+///    `.bsei` / meta descriptor only when thresholds or `effects_dropped` require it.
+/// 2. Multi-block 3-phase off-lock pipeline (`lookup_effects_slot_meta` ->
+///    `encode_effects_batch_offlock` -> `prepare_effects_append_plans` ->
+///    `append_effects_plans_offlock` -> `commit_appended_effects` -> optional off-lock
+///    `effects_r<k>.bsei` flush & once-per-window `history.desc` sync):
+///    - ZERO zstd compression under `hist_lock` or `hist_write_lock`.
+///    - ZERO disk `write_at` / `fsync()` under `hist_lock`.
+///    - ONE `append_and_sync` per target volume per chunk instead of one `fsync()` per transaction.
+namespace history
+
+/// Canonical slot routing metadata captured under a brief RAM-only `hist_lock`.
+@derive(Copy, Eq)
+pub struct EffectsSlotMeta {
+    pub slot: u64
+    pub vol_from: u64
+    pub slot_offset: u32
+    pub generation: u32
+    pub blockhash: codec.Key
+}
+
+/// Index entry for one encoded `BEF1` frame inside a contiguous per-volume payload.
+@derive(Copy, Eq)
+pub struct EncodedEffectEntry {
+    pub slot: u64
+    pub slot_offset: u32
+    pub rank: u32
+    pub generation: u32
+    pub blockhash: codec.Key
+    pub rel_offset: u64
+    pub frame_len: u32
+}
+
+/// Contiguous zstd-encoded `BEF1` frames targeting one volume (`vol_from`), built 100% off-lock.
+pub struct EncodedVolumeEffectsBatch {
+    pub vol_from: u64
+    pub data: Vec<u8>
+    pub entries: Vec<EncodedEffectEntry>
+}
+
+/// Ready-to-append disk plan for one volume's `effects.bin`, prepared under brief `hist_lock`
+/// while holding `hist_write_lock`.
+pub struct VolumeEffectsAppendPlan {
+    pub vol_from: u64
+    pub eff_path: str
+    pub cur_len: u64
+    pub cur_crc: u32
+    pub was_dropped: bool
+    pub data: Vec<u8>
+    pub entries: Vec<EncodedEffectEntry>
+}
+
+/// Result of appending one volume's contiguous effects buffer to `effects.bin` off-lock.
+pub struct AppendedVolumeEffects {
+    pub vol_from: u64
+    pub base_offset: u64
+    pub new_len: u64
+    pub new_crc: u32
+    pub was_dropped: bool
+    pub entries: Vec<EncodedEffectEntry>
+}
+
+/// Follow-up work returned by `commit_appended_effects` after RAM-only commit under `hist_lock`.
+pub struct EffectsCommitFollowup {
+    pub persisted: u64
+    pub flush_vols: Vec<u64>
+    pub needs_meta_sync: bool
+}
+
+/// Snapshot for off-lock `effects_r<run_id>.bsei` + `vol.desc` flush (effects-only; preserves
+/// active `sigs.idx` and `lists.idx` deltas untouched).
+pub struct PendingEffectsRunFlush {
+    priv root: str
+    priv vol_from: u64
+    priv run_id: u64
+    priv sealed: bool
+    priv effects_dropped: bool
+    priv block_count: u64
+    priv tx_count: u64
+    priv heads_len: u64
+    priv heads_crc: u32
+    priv names_len: u64
+    priv names_crc: u32
+    priv bodies_len: u64
+    priv bodies_crc: u32
+    priv sigs_len: u64
+    priv sigs_crc: u32
+    priv lists_len: u64
+    priv lists_crc: u32
+    priv effects_len: u64
+    priv effects_crc: u32
+    priv alts_len: u64
+    priv alts_crc: u32
+    priv existing_run_files: Vec<safe.FileChecksumEntry>
+    priv effects_index: std.Map<u64, EffectLoc>
+}
+
+/// Completed off-lock `effects_r<run_id>.bsei` run ready for O(1) RAM installation under `hist_lock`.
+pub struct BuiltEffectsRunFlush {
+    priv vol_from: u64
+    priv run_id: u64
+    priv effects_len: u64
+    priv eff_meta: PagedEffectIndexMeta
+}
+
+/// Holds replaced `effects_index` map so deallocation runs outside `hist_lock`.
+pub struct DroppedEffectsIndex {
+    priv effects_index: std.Map<u64, EffectLoc>
+}
+
+// ============================================================================
+// 1. Direct Single-Slot Batched Writer (`put_block_effects_batch`)
+// ============================================================================
+
+/// Encodes all `items` (`(rank, TxEffect)`) for canonical `slot` into one contiguous `BEF1`
+/// buffer and persists them with ONE single `volume_append_file` (`write_at` + `fsync`),
+/// matching `HistoryStore.put_effects` byte-for-byte on disk.
+pub fn HistoryStore.put_block_effects_batch(
+    mut h: HistoryStore,
+    slot: u64,
+    items: [(u32, TxEffect)],
+) -> u64 needs { std.sys.Fs } fails { HistoryError } {
+    if items.is_empty() {
+        return 0u64
+    }
+    let crow: ChainRow = match h.chain.canonical_row(slot) {
+        .Some(r) => r,
+        .None => fail HistoryError.Corrupt { msg: "put_block_effects_batch: canonical block not found at slot ${slot}" },
+    }
+    let vidx: u64 = match find_volume_index(h, crow.vol_from) {
+        .Some(i) => i,
+        .None => fail HistoryError.VolumeGap { missing_from: crow.vol_from },
+    }
+    if h.volumes[vidx].damaged {
+        fail HistoryError.VolumeGap { missing_from: crow.vol_from }
+    }
+    let slot_offset: u32 = (slot - crow.vol_from).to_u32()
+    let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(items.len().saturating_mul(256u64))
+    let locs: Vec<(u32, u64, u32)> = Vec.with_capacity(items.len())
+
+    for i in 0u64..items.len() {
+        let rank: u32 = items[i].0
+        let frame: Vec<u8> = encode_effect_frame(slot_offset, rank, crow.generation, crow.blockhash, items[i].1)?
+        let rel_off: u64 = combined.len()
+        let flen: u32 = frame.len().to_u32()
+        combined.push_bytes(frame.view_of())
+        locs.push((rank, rel_off, flen))
+    }
+
+    let raw_buf: Vec<u8> = std.bytes.Bytes.into_vec(move combined)
+    let eff_path: str = std.path.join(volume_dir_path(h.dir, crow.vol_from), "effects.bin")
+    let (base_off, new_len, new_crc): (u64, u64, u32) = volume_append_file(
+        eff_path,
+        h.volumes[vidx].effects_len,
+        h.volumes[vidx].effects_crc,
+        raw_buf.view_of(),
+    )?
+
+    let was_dropped: bool = h.volumes[vidx].effects_dropped
+    h.volumes[vidx].effects_len = new_len
+    h.volumes[vidx].effects_crc = new_crc
+    h.volumes[vidx].effects_dropped = false
+
+    for i in 0u64..locs.len() {
+        let (rank, rel_off, flen) = locs[i]
+        h.volumes[vidx].effects_index.insert(effect_key(slot_offset, rank), EffectLoc {
+            offset: base_off + rel_off,
+            len: flen,
+            generation: crow.generation,
+            blockhash: crow.blockhash,
+        })
+    }
+
+    if h.active_flush_txs > 0u64 && h.volumes[vidx].effects_index.len() >= h.active_flush_txs {
+        flush_active_effects_run(h.dir, mut h.volumes[vidx])?
+    }
+    if was_dropped {
+        persist_meta_and_descriptor(mut h)?
+    }
+    locs.len()
+}
+
+// ============================================================================
+// 2. Multi-Block 3-Phase Off-Lock Batched Pipeline (Zero Disk I/O Under `hist_lock`)
+// ============================================================================
+
+/// Looks up canonical `(vol_from, slot_offset, generation, blockhash)` for `slots` in RAM under
+/// brief `hist_lock` (NO `hist_write_lock`, ZERO disk I/O). Skips missing or damaged volumes.
+pub fn HistoryStore.lookup_effects_slot_meta(
+    h: HistoryStore,
+    slots: [u64],
+) -> std.Map<u64, EffectsSlotMeta> {
+    let out: std.Map<u64, EffectsSlotMeta> = std.Map.with_capacity<u64, EffectsSlotMeta>(slots.len())
+    for i in 0u64..slots.len() {
+        let slot: u64 = slots[i]
+        if out.contains(slot) { continue }
+        if h.chain.canonical_row(slot) is .Some(crow) {
+            if find_volume_index(h, crow.vol_from) is .Some(vidx) {
+                if !h.volumes[vidx].damaged {
+                    out.insert(slot, EffectsSlotMeta {
+                        slot,
+                        vol_from: crow.vol_from,
+                        slot_offset: (slot - crow.vol_from).to_u32(),
+                        generation: crow.generation,
+                        blockhash: crow.blockhash,
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether both go into the same frame. It follows from their places alone, so that several threads make the same frames as one.
+priv fn is_packed_together(a: (u64, u32, TxEffect), b: (u64, u32, TxEffect)) -> bool {
+    a.0 == b.0 && a.1 / EFFECTS_TOGETHER == b.1 / EFFECTS_TOGETHER
+}
+
+/// Encodes all `(slot, rank, TxEffect)` items into per-volume contiguous `BEF2` byte buffers
+/// **100% OFF `hist_lock` and OFF `hist_write_lock`** (all zstd compression + CRC32C runs lock-free).
+pub fn encode_effects_batch_offlock(
+    slot_meta: std.Map<u64, EffectsSlotMeta>,
+    items: [(u64, u32, TxEffect)],
+) -> Vec<EncodedVolumeEffectsBatch> fails { HistoryError } {
+    if items.is_empty() {
+        return []
+    }
+    let vol_order: Vec<u64> = []
+    let vol_bufs: std.Map<u64, std.bytes.Bytes> = std.Map.new<u64, std.bytes.Bytes>()
+    let vol_entries: std.Map<u64, Vec<EncodedEffectEntry>> = std.Map.new<u64, Vec<EncodedEffectEntry>>()
+
+    let i: u64 = 0u64
+    while i < items.len() {
+        let slot: u64 = items[i].0
+        let first: u64 = i
+        let .Some(sm) = slot_meta.get_cloned(slot) else {
+            i += 1u64
+            continue
+        }
+
+        // Those that stand together in the block go into one frame.
+        let ranks: Vec<u32> = []
+        let together: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64)
+        while i < items.len() && is_packed_together(items[first], items[i]) && together.len() < EFFECT_GROUP_BYTES {
+            let one: Vec<u8> = effect_payload(items[i].2)
+            together.push_u32_le(one.len().to_u32())
+            together.push_bytes(one.view_of())
+            ranks.push(items[i].1)
+            i += 1u64
+        }
+        let frame: Vec<u8> = encode_effect_group(
+            sm.slot_offset,
+            sm.generation,
+            sm.blockhash,
+            ranks.view_of(),
+            together.view_of(),
+        )?
+        let buf: std.bytes.Bytes = match vol_bufs.remove(sm.vol_from) {
+            .Some(existing) => move existing,
+            .None => {
+                vol_order.push(sm.vol_from)
+                std.bytes.Bytes.with_capacity(4_096u64)
+            },
+        }
+        let ents: Vec<EncodedEffectEntry> = match vol_entries.remove(sm.vol_from) {
+            .Some(existing) => move existing,
+            .None => [],
+        }
+        let rel_offset: u64 = buf.len()
+        let frame_len: u32 = frame.len().to_u32()
+        buf.push_bytes(frame.view_of())
+        for rank in ranks {
+            ents.push(EncodedEffectEntry {
+                slot,
+                slot_offset: sm.slot_offset,
+                rank,
+                generation: sm.generation,
+                blockhash: sm.blockhash,
+                rel_offset,
+                frame_len,
+            })
+        }
+        vol_bufs.insert(sm.vol_from, move buf)
+        vol_entries.insert(sm.vol_from, move ents)
+    }
+
+    let out: Vec<EncodedVolumeEffectsBatch> = Vec.with_capacity(vol_order.len())
+    for vi in 0u64..vol_order.len() {
+        let vf: u64 = vol_order[vi]
+        let buf_opt = vol_bufs.remove(vf)
+        let ents_opt = vol_entries.remove(vf)
+        if buf_opt is .Some(b) && ents_opt is .Some(es) && !es.is_empty() {
+            out.push(EncodedVolumeEffectsBatch {
+                vol_from: vf,
+                data: std.bytes.Bytes.into_vec(move b),
+                entries: move es,
+            })
+        }
+    }
+    out
+}
+
+/// Maximum worker parallelism (calling thread + up to 3 spawned helper threads) for parallel
+/// `BEF1` effects packing.
+pub const EFFECTS_PARALLEL_MAX_THREADS: u64 = 4u64
+/// Minimum effect count required before spawning worker threads (tiny batches pack inline).
+pub const EFFECTS_PARALLEL_MIN_ITEMS: u64 = 64u64
+
+priv struct ParallelEffectsWorkerArg {
+    slice_idx: u64
+    slot_meta: std.Map<u64, EffectsSlotMeta>
+    items: Vec<(u64, u32, TxEffect)>
+}
+
+priv struct ParallelEffectsSliceOutcome {
+    slice_idx: u64
+    batches: Vec<EncodedVolumeEffectsBatch>
+    err: Option<HistoryError>
+}
+
+priv fn parallel_effects_worker_entry(move arg: ParallelEffectsWorkerArg) -> ParallelEffectsSliceOutcome {
+    let ParallelEffectsWorkerArg { slice_idx, slot_meta, items } = move arg
+    match try encode_effects_batch_offlock(slot_meta, items.view_of()) {
+        .Ok(batches) => ParallelEffectsSliceOutcome {
+            slice_idx,
+            batches: move batches,
+            err: .None,
+        },
+        .Err(err) => ParallelEffectsSliceOutcome {
+            slice_idx,
+            batches: [],
+            err: .Some(err),
+        },
+    }
+}
+
+/// Merges per-slice `Vec<EncodedVolumeEffectsBatch>` outputs in exact slice order `0..n`,
+/// preserving first-seen volume ordering and exact frame byte concatenation + `rel_offset`
+/// arithmetic so output is byte-for-byte identical to single-threaded `encode_effects_batch_offlock`.
+priv fn merge_encoded_volume_batches_in_order(
+    move slice_batches: Vec<Vec<EncodedVolumeEffectsBatch>>,
+) -> Vec<EncodedVolumeEffectsBatch> {
+    let vol_order: Vec<u64> = []
+    let vol_byte_caps: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let vol_entry_caps: std.Map<u64, u64> = std.Map.new<u64, u64>()
+
+    for si in 0u64..slice_batches.len() {
+        for bi in 0u64..slice_batches[si].len() {
+            let b = slice_batches[si][bi]
+            if b.entries.is_empty() { continue }
+            let vf: u64 = b.vol_from
+            let prev_bytes: u64 = match vol_byte_caps.get_cloned(vf) {
+                .Some(v) => v,
+                .None => {
+                    vol_order.push(vf)
+                    0u64
+                },
+            }
+            vol_byte_caps.insert(vf, prev_bytes + b.data.len())
+            let prev_ents: u64 = vol_entry_caps.get_cloned(vf) ?? 0u64
+            vol_entry_caps.insert(vf, prev_ents + b.entries.len())
+        }
+    }
+
+    if vol_order.is_empty() {
+        return []
+    }
+
+    let vol_bufs: std.Map<u64, std.bytes.Bytes> = std.Map.with_capacity<u64, std.bytes.Bytes>(vol_order.len())
+    let vol_entries: std.Map<u64, Vec<EncodedEffectEntry>> = std.Map.with_capacity<u64, Vec<EncodedEffectEntry>>(vol_order.len())
+    for vi in 0u64..vol_order.len() {
+        let vf: u64 = vol_order[vi]
+        let bcap: u64 = vol_byte_caps.get_cloned(vf) ?? 0u64
+        let ecap: u64 = vol_entry_caps.get_cloned(vf) ?? 0u64
+        vol_bufs.insert(vf, std.bytes.Bytes.with_capacity(bcap))
+        vol_entries.insert(vf, Vec.with_capacity(ecap))
+    }
+
+    slice_batches.drain_with { move batches =>
+        batches.drain_with { move batch =>
+            let EncodedVolumeEffectsBatch { vol_from, data, entries } = move batch
+            if !entries.is_empty() {
+                let buf: std.bytes.Bytes = match vol_bufs.remove(vol_from) {
+                    .Some(existing) => move existing,
+                    .None => std.bytes.Bytes.with_capacity(data.len()),
+                }
+                let ents: Vec<EncodedEffectEntry> = match vol_entries.remove(vol_from) {
+                    .Some(existing) => move existing,
+                    .None => Vec.with_capacity(entries.len()),
+                }
+                let base_rel: u64 = buf.len()
+                buf.push_bytes(data.view_of())
+                for ei in 0u64..entries.len() {
+                    let e = entries[ei]
+                    ents.push(EncodedEffectEntry {
+                        slot: e.slot,
+                        slot_offset: e.slot_offset,
+                        rank: e.rank,
+                        generation: e.generation,
+                        blockhash: e.blockhash,
+                        rel_offset: base_rel + e.rel_offset,
+                        frame_len: e.frame_len,
+                    })
+                }
+                vol_bufs.insert(vol_from, move buf)
+                vol_entries.insert(vol_from, move ents)
+            }
+        }
+    }
+
+    let out: Vec<EncodedVolumeEffectsBatch> = Vec.with_capacity(vol_order.len())
+    for vi in 0u64..vol_order.len() {
+        let vf: u64 = vol_order[vi]
+        let buf_opt = vol_bufs.remove(vf)
+        let ents_opt = vol_entries.remove(vf)
+        if buf_opt is .Some(b) && ents_opt is .Some(es) && !es.is_empty() {
+            out.push(EncodedVolumeEffectsBatch {
+                vol_from: vf,
+                data: std.bytes.Bytes.into_vec(move b),
+                entries: move es,
+            })
+        }
+    }
+    out
+}
+
+/// The next place at or behind `at` where a new frame begins, so that no thread gets half of one.
+priv fn end_of_group(items: [(u64, u32, TxEffect)], at: u64) -> u64 {
+    let end: u64 = at
+    while end > 0u64 && end < items.len() && is_packed_together(items[end - 1u64], items[end]) {
+        end += 1u64
+    }
+    end
+}
+
+/// Encodes all `(slot, rank, TxEffect)` items into per-volume contiguous `BEF2` byte buffers
+/// across up to `min(threads, 4)` threads **100% OFF `hist_lock` and OFF `hist_write_lock`**.
+///
+/// - When `threads <= 1` or `items.len() < 64`, delegates directly to `encode_effects_batch_offlock`
+///   with zero thread-spawn overhead.
+/// - Otherwise partitions `items` into `n = min(threads, 4)` contiguous slices, spawns `n - 1`
+///   helper threads while packing slice `0` on the calling thread, falls back cleanly to inline
+///   packing if `Thread.spawn` returns `.Err`, joins all workers cleanly, and concatenates slices
+///   in exact original order `0..n` for byte-for-byte parity with `encode_effects_batch_offlock`.
+pub fn encode_effects_batch_offlock_parallel(
+    slot_meta: std.Map<u64, EffectsSlotMeta>,
+    items: [(u64, u32, TxEffect)],
+    threads: u64,
+) -> Vec<EncodedVolumeEffectsBatch> needs { std.sys.Threads } fails { HistoryError } {
+    if threads <= 1u64 || items.len() < EFFECTS_PARALLEL_MIN_ITEMS {
+        return encode_effects_batch_offlock(slot_meta, items)?
+    }
+
+    let n: u64 = std.num.min(threads, EFFECTS_PARALLEL_MAX_THREADS)
+    let total: u64 = items.len()
+    let base: u64 = total / n
+    let rem: u64 = total % n
+
+    let slice0_end: u64 = end_of_group(items, base + if rem > 0u64 { 1u64 } else { 0u64 })
+    let outcomes: Vec<Option<ParallelEffectsSliceOutcome>> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        outcomes.push(.None)
+    }
+
+    let workers: Vec<std.sys.Thread<ParallelEffectsSliceOutcome>> = Vec.new_linear()
+    let fallback_args: Vec<ParallelEffectsWorkerArg> = []
+
+    // Spawn `n - 1` worker threads for slices `1..n` before packing slice `0` on the caller thread.
+    let cur: u64 = slice0_end
+    for k in 1u64..n {
+        let start_k: u64 = cur
+        let end_k: u64 = if k + 1u64 == n {
+            total
+        } else {
+            std.num.max(start_k, end_of_group(items, base * (k + 1u64) + std.num.min(k + 1u64, rem)))
+        }
+        let slice_len: u64 = end_k - start_k
+        cur = end_k
+
+        let w_meta: std.Map<u64, EffectsSlotMeta> = std.Map.new<u64, EffectsSlotMeta>()
+        let w_items: Vec<(u64, u32, TxEffect)> = Vec.with_capacity(slice_len)
+        for i in start_k..end_k {
+            let sl: u64 = items[i].0
+            if slot_meta.get_cloned(sl) is .Some(sm) {
+                if !w_meta.contains(sl) {
+                    w_meta.insert(sl, sm)
+                }
+                w_items.push((sl, items[i].1, clone_tx_effect(items[i].2)))
+            }
+        }
+
+        if w_items.is_empty() {
+            outcomes[k] = .Some(ParallelEffectsSliceOutcome {
+                slice_idx: k,
+                batches: [],
+                err: .None,
+            })
+            continue
+        }
+
+        let warg = ParallelEffectsWorkerArg {
+            slice_idx: k,
+            slot_meta: move w_meta,
+            items: move w_items,
+        }
+        match std.sys.Thread.spawn(
+            move warg,
+            std.sys.Thread.Options { name: .Some("effects-pack-${k}"), stack_bytes: .None },
+            parallel_effects_worker_entry,
+        ) {
+            .Ok(t) => workers.push_linear(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                fallback_args.push(move ret)
+            },
+        }
+    }
+
+    // Pack slice `0` inline on the calling thread while workers `1..n` run concurrently.
+    outcomes[0] = .Some(match try encode_effects_batch_offlock(slot_meta, items[0u64..slice0_end]) {
+        .Ok(batches) => ParallelEffectsSliceOutcome {
+            slice_idx: 0u64,
+            batches: move batches,
+            err: .None,
+        },
+        .Err(err) => ParallelEffectsSliceOutcome {
+            slice_idx: 0u64,
+            batches: [],
+            err: .Some(err),
+        },
+    })
+
+    // Run any slices whose OS thread spawn failed inline on the calling thread.
+    fallback_args.drain_with { move farg =>
+        let res = parallel_effects_worker_entry(move farg)
+        let idx = res.slice_idx
+        if idx < outcomes.len() {
+            outcomes[idx] = .Some(move res)
+        }
+    }
+
+    // Join EVERY spawned worker before propagating any error so no thread is ever leaked.
+    workers.drain_with { move t =>
+        let res = t.join()
+        let idx = res.slice_idx
+        if idx < outcomes.len() {
+            outcomes[idx] = .Some(move res)
+        }
+    }
+
+    // Collect results in exact slice order `0..n` and propagate the first error (if any).
+    let ordered_batches: Vec<Vec<EncodedVolumeEffectsBatch>> = Vec.with_capacity(n)
+    let first_err: Option<HistoryError> = .None
+    outcomes.drain_with { move opt =>
+        if opt is .Some(out_item) {
+            let ParallelEffectsSliceOutcome { slice_idx: _, batches, err } = move out_item
+            if err is .Some(e) {
+                if first_err is .None {
+                    first_err = .Some(e)
+                }
+            } else {
+                ordered_batches.push(move batches)
+            }
+        }
+    }
+
+    if first_err is .Some(e) {
+        fail e
+    }
+    merge_encoded_volume_batches_in_order(move ordered_batches)
+}
+
+/// Validates target volumes and canonical generations under brief `hist_lock` (holding
+/// `hist_write_lock`) and builds disk append plans with ZERO disk I/O under `hist_lock`.
+/// Filters out any entry whose canonical block forked while encoding off-lock.
+pub fn HistoryStore.prepare_effects_append_plans(
+    h: HistoryStore,
+    move batches: Vec<EncodedVolumeEffectsBatch>,
+) -> Vec<VolumeEffectsAppendPlan> {
+    let plans: Vec<VolumeEffectsAppendPlan> = Vec.with_capacity(batches.len())
+    for batch in move batches {
+        let EncodedVolumeEffectsBatch { vol_from, data, entries } = move batch
+        let .Some(vidx) = find_volume_index(h, vol_from) else { continue }
+        if h.volumes[vidx].damaged || entries.is_empty() { continue }
+
+        // Fast check: verify every entry still matches the canonical chain row (no fork race).
+        let all_match: bool = true
+        for ei in 0u64..entries.len() {
+            let e = entries[ei]
+            match h.chain.canonical_row(e.slot) {
+                .Some(crow) => {
+                    if crow.vol_from != vol_from
+                        || crow.generation != e.generation
+                        || crow.blockhash != e.blockhash
+                    {
+                        all_match = false
+                        break
+                    }
+                },
+                .None => {
+                    all_match = false
+                    break
+                },
+            }
+        }
+
+        let eff_path: str = std.path.join(volume_dir_path(h.dir, vol_from), "effects.bin")
+        let cur_len: u64 = h.volumes[vidx].effects_len
+        let cur_crc: u32 = h.volumes[vidx].effects_crc
+        let was_dropped: bool = h.volumes[vidx].effects_dropped
+
+        if all_match {
+            plans.push(VolumeEffectsAppendPlan {
+                vol_from,
+                eff_path: move eff_path,
+                cur_len,
+                cur_crc,
+                was_dropped,
+                data: move data,
+                entries: move entries,
+            })
+        } else {
+            // Rare fork race: repack only entries that still match canonical chain rows.
+            // All transactions of a frame name the same one: where it was, and where it is now.
+            let copied: Option<(u64, u64)> = .None
+            let filtered_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
+            let filtered_entries: Vec<EncodedEffectEntry> = Vec.with_capacity(entries.len())
+            for ei in 0u64..entries.len() {
+                let e = entries[ei]
+                if h.chain.canonical_row(e.slot) is .Some(crow) {
+                    if crow.vol_from == vol_from
+                        && crow.generation == e.generation
+                        && crow.blockhash == e.blockhash
+                    {
+                        let end_off = e.rel_offset + e.frame_len.to_u64()
+                        if end_off <= data.len() {
+                            let is_there: bool = if copied is .Some((was, _)) { was == e.rel_offset } else { false }
+                            if !is_there {
+                                copied = .Some((e.rel_offset, filtered_buf.len()))
+                                filtered_buf.push_bytes(data[e.rel_offset..end_off])
+                            }
+                            let new_rel: u64 = if copied is .Some((_, now)) { now } else { 0u64 }
+                            filtered_entries.push(EncodedEffectEntry {
+                                slot: e.slot,
+                                slot_offset: e.slot_offset,
+                                rank: e.rank,
+                                generation: e.generation,
+                                blockhash: e.blockhash,
+                                rel_offset: new_rel,
+                                frame_len: e.frame_len,
+                            })
+                        }
+                    }
+                }
+            }
+            if !filtered_entries.is_empty() {
+                plans.push(VolumeEffectsAppendPlan {
+                    vol_from,
+                    eff_path: move eff_path,
+                    cur_len,
+                    cur_crc,
+                    was_dropped,
+                    data: std.bytes.Bytes.into_vec(move filtered_buf),
+                    entries: move filtered_entries,
+                })
+            }
+        }
+    }
+    plans
+}
+
+/// Appends each volume's contiguous effects buffer to `effects.bin` **100% OFF `hist_lock`**
+/// (ONE `volume_append_file` = ONE `write_at` + ONE `fsync` per volume), returning EVERY
+/// already-synced volume's `AppendedVolumeEffects` alongside the first `HistoryError` (if any)
+/// so callers commit all durable volumes to RAM before handling the failure.
+pub fn append_effects_plans_offlock_partial(
+    move plans: Vec<VolumeEffectsAppendPlan>,
+) -> (Vec<AppendedVolumeEffects>, Option<HistoryError>) needs { std.sys.Fs } {
+    let out: Vec<AppendedVolumeEffects> = Vec.with_capacity(plans.len())
+    let first_err: Option<HistoryError> = .None
+    for plan in move plans {
+        if first_err is .Some(_) {
+            continue
+        }
+        let VolumeEffectsAppendPlan {
+            vol_from,
+            eff_path,
+            cur_len,
+            cur_crc,
+            was_dropped,
+            data,
+            entries,
+        } = move plan
+        if data.is_empty() || entries.is_empty() {
+            continue
+        }
+        match try volume_append_file(eff_path, cur_len, cur_crc, data.view_of()) {
+            .Ok((base_offset, new_len, new_crc)) => {
+                out.push(AppendedVolumeEffects {
+                    vol_from,
+                    base_offset,
+                    new_len,
+                    new_crc,
+                    was_dropped,
+                    entries: move entries,
+                })
+            },
+            .Err(err) => {
+                first_err = .Some(err)
+            },
+        }
+    }
+    (move out, move first_err)
+}
+
+/// Appends each volume's contiguous effects buffer to `effects.bin` **100% OFF `hist_lock`**
+/// (ONE `volume_append_file` = ONE `write_at` + ONE `fsync` per volume).
+pub fn append_effects_plans_offlock(
+    move plans: Vec<VolumeEffectsAppendPlan>,
+) -> Vec<AppendedVolumeEffects> needs { std.sys.Fs } fails { HistoryError } {
+    let (out, err_opt) = append_effects_plans_offlock_partial(move plans)
+    if err_opt is .Some(err) {
+        fail err
+    }
+    out
+}
+
+/// Commits appended effects metadata and `EffectLoc` entries into `HistoryStore` in RAM under
+/// brief `hist_lock` (ZERO disk I/O!). Returns volumes that crossed `active_flush_txs` and whether
+/// any volume restored `effects_dropped` (needing a once-per-window descriptor sync).
+pub fn HistoryStore.commit_appended_effects(
+    mut h: HistoryStore,
+    move appended: Vec<AppendedVolumeEffects>,
+) -> EffectsCommitFollowup {
+    let persisted: u64 = 0u64
+    let flush_vols: Vec<u64> = []
+    let needs_meta_sync: bool = false
+
+    for item in move appended {
+        let AppendedVolumeEffects {
+            vol_from,
+            base_offset,
+            new_len,
+            new_crc,
+            was_dropped,
+            entries,
+        } = move item
+        let .Some(vidx) = find_volume_index(h, vol_from) else { continue }
+        if h.volumes[vidx].damaged { continue }
+
+        h.volumes[vidx].effects_len = new_len
+        h.volumes[vidx].effects_crc = new_crc
+        h.volumes[vidx].effects_dropped = false
+        if was_dropped {
+            needs_meta_sync = true
+            h.pending_effects_meta_sync = true
+        }
+
+        for ei in 0u64..entries.len() {
+            let e = entries[ei]
+            h.volumes[vidx].effects_index.insert(effect_key(e.slot_offset, e.rank), EffectLoc {
+                offset: base_offset + e.rel_offset,
+                len: e.frame_len,
+                generation: e.generation,
+                blockhash: e.blockhash,
+            })
+            persisted += 1u64
+        }
+
+        if h.active_flush_txs > 0u64 && h.volumes[vidx].effects_index.len() >= h.active_flush_txs {
+            let already = false
+            for fi in 0u64..flush_vols.len() {
+                if flush_vols[fi] == vol_from {
+                    already = true
+                    break
+                }
+            }
+            if !already {
+                flush_vols.push(vol_from)
+            }
+        }
+    }
+
+    EffectsCommitFollowup {
+        persisted,
+        flush_vols: move flush_vols,
+        needs_meta_sync,
+    }
+}
+
+// ============================================================================
+// 3. Off-Lock Effects-Only `.bsei` Run Flush & Once-Per-Window Meta Sync
+// ============================================================================
+
+/// Snapshots one volume's `effects_index` and descriptor state under brief `hist_lock`
+/// (while holding `hist_write_lock`) for off-lock `effects_r<k>.bsei` creation.
+pub fn HistoryStore.prepare_effects_run_flush(
+    h: HistoryStore,
+    vol_from: u64,
+) -> Option<PendingEffectsRunFlush> {
+    let .Some(vidx) = find_volume_index(h, vol_from) else { return .None }
+    let v = h.volumes[vidx]
+    if v.damaged || v.effects_dropped || v.effects_index.is_empty() {
+        return .None
+    }
+    let eff_copy = std.Map.with_capacity<u64, EffectLoc>(v.effects_index.len())
+    v.effects_index.for_each { k, loc => eff_copy.insert(k, loc) }
+    .Some(PendingEffectsRunFlush {
+        root: h.dir.clone(),
+        vol_from: v.from,
+        run_id: v.next_run_id,
+        sealed: v.sealed,
+        effects_dropped: v.effects_dropped,
+        block_count: v.block_count,
+        tx_count: v.tx_count,
+        heads_len: v.heads_len,
+        heads_crc: v.heads_crc,
+        names_len: v.names_len,
+        names_crc: v.names_crc,
+        bodies_len: v.bodies_len,
+        bodies_crc: v.bodies_crc,
+        sigs_len: v.sigs_len,
+        sigs_crc: v.sigs_crc,
+        lists_len: v.lists_len,
+        lists_crc: v.lists_crc,
+        effects_len: v.effects_len,
+        effects_crc: v.effects_crc,
+        alts_len: v.alts_len,
+        alts_crc: v.alts_crc,
+        existing_run_files: collect_volume_run_checksum_entries(v),
+        effects_index: move eff_copy,
+    })
+}
+
+/// Writes `effects_r<k>.bsei` and commits `vol.desc` **100% OFF `hist_lock`**
+/// (preserving active `sigs.idx` and `lists.idx` deltas untouched).
+pub fn write_effects_run_offlock(
+    move pf: PendingEffectsRunFlush,
+) -> BuiltEffectsRunFlush needs { std.sys.Fs } fails { HistoryError } {
+    let PendingEffectsRunFlush {
+        root,
+        vol_from,
+        run_id,
+        sealed,
+        effects_dropped,
+        block_count,
+        tx_count,
+        heads_len,
+        heads_crc,
+        names_len,
+        names_crc,
+        bodies_len,
+        bodies_crc,
+        sigs_len,
+        sigs_crc,
+        lists_len,
+        lists_crc,
+        effects_len,
+        effects_crc,
+        alts_len,
+        alts_crc,
+        existing_run_files,
+        effects_index,
+    } = move pf
+
+    let vdir: str = volume_dir_path(root, vol_from)
+    let ename: str = "effects_r${run_id}.bsei"
+    let epath: str = std.path.join(vdir, ename)
+    let eff_meta: PagedEffectIndexMeta = write_merged_bsei(epath, ename, [], [], effects_index)?
+
+    let zero_b3: [u8; 32] = [0u8; 32]
+    let all_runs: Vec<safe.FileChecksumEntry> = move existing_run_files
+    all_runs.push(safe.FileChecksumEntry {
+        name: eff_meta.file_name.clone(),
+        len: eff_meta.file_len,
+        crc32c: eff_meta.dir_crc32c,
+        blake3: zero_b3,
+    })
+
+    let save_err: Option<HistoryError> = try {
+        save_vol_desc_from_parts(
+            root,
+            vol_from,
+            sealed,
+            block_count,
+            tx_count,
+            run_id + 1u64,
+            effects_len,
+            heads_len,
+            heads_crc,
+            names_len,
+            names_crc,
+            bodies_len,
+            bodies_crc,
+            sigs_len,
+            sigs_crc,
+            lists_len,
+            lists_crc,
+            effects_dropped,
+            effects_len,
+            effects_crc,
+            alts_len,
+            alts_crc,
+            all_runs.view_of(),
+        )?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if save_err is .Some(err) {
+        if !volume_descriptor_has_run_id(root, vol_from, run_id + 1u64) {
+            let _ = try { std.sys.Fs.remove(epath)? } catch { _ => {} }
+            fail err
+        }
+        // `vol.desc` was already atomically committed on disk before a trailing `sync_dir`
+        // failure: return `BuiltEffectsRunFlush` cleanly so the caller installs the committed
+        // run into RAM and `next_run_id` / `effects_flushed_len` / `effect_runs` stay synced.
+    }
+
+    BuiltEffectsRunFlush {
+        vol_from,
+        run_id,
+        effects_len,
+        eff_meta: move eff_meta,
+    }
+}
+
+/// Installs the flushed `effects_r<k>.bsei` run in RAM under brief `hist_lock` and returns the
+/// old `effects_index` map so deallocation happens off-lock.
+pub fn HistoryStore.install_effects_run(
+    mut h: HistoryStore,
+    move built: BuiltEffectsRunFlush,
+) -> DroppedEffectsIndex {
+    let BuiltEffectsRunFlush { vol_from, run_id, effects_len, eff_meta } = move built
+    let old_effs: std.Map<u64, EffectLoc> = std.Map.new<u64, EffectLoc>()
+    if find_volume_index(h, vol_from) is .Some(vidx) {
+        h.volumes[vidx].effect_runs.push(move eff_meta)
+        h.volumes[vidx].next_run_id = run_id + 1u64
+        h.volumes[vidx].effects_flushed_len = effects_len
+        old_effs = std.mem.replace(mut h.volumes[vidx].effects_index, std.Map.new<u64, EffectLoc>())
+    }
+    DroppedEffectsIndex { effects_index: move old_effs }
+}
+
+/// Returns `true` iff a volume transitioned `effects_dropped: true -> false` in RAM and its
+/// durable `meta.{a|b}.bin` sync has not yet succeeded on disk.
+pub fn HistoryStore.has_pending_effects_meta_sync(h: HistoryStore) -> bool {
+    h.pending_effects_meta_sync
+}
+
+/// Prepares a single off-lock `meta.{a|b}.bin` + `history.desc` sync (to be executed via
+/// `flush_pending_history_sync_offlock` and completed via `finish_history_sync`) once per
+/// Judge window when a previously dropped volume's `effects_dropped` flag cleared.
+pub fn HistoryStore.prepare_effects_meta_sync(h: HistoryStore) -> PendingHistorySync {
+    build_pending_meta_sync(h, 0u64, false)
+}
+
+// ============================================================================
+// 4. Lock-Friendly Effects Presence & Terminal-Window Queries
+// ============================================================================
+
+/// Off-lock `.bsei` probe descriptor captured under brief RAM-only `hist_lock` so callers
+/// never perform disk reads while holding `hist_lock`.
+pub struct EffectsSlotBseiProbe {
+    priv vdir: str
+    priv slot_offset: u32
+    priv generation: u32
+    priv blockhash: codec.Key
+    priv runs: Vec<PagedEffectIndexMeta>
+}
+
+/// Returns `true` if canonical `(slot, rank)` ALREADY has a persisted effect in RAM
+/// `effects_index` or any flushed `.bsei` run matching the canonical generation and blockhash
+/// (without reading or decompressing `effects.bin`).
+pub fn HistoryStore.has_effects(
+    h: HistoryStore,
+    slot: u64,
+    rank: u32,
+) -> bool needs { std.sys.Fs } {
+    if h.first_slot > 0u64 && slot < h.first_slot {
+        return false
+    }
+    let .Some(crow) = h.chain.canonical_row(slot) else { return false }
+    let .Some(vidx) = find_volume_index(h, crow.vol_from) else { return false }
+    if h.volumes[vidx].damaged || h.volumes[vidx].effects_dropped {
+        return false
+    }
+    let slot_offset: u32 = (slot - crow.vol_from).to_u32()
+    let ek: u64 = effect_key(slot_offset, rank)
+    if h.volumes[vidx].effects_index.get_cloned(ek) is .Some(loc) {
+        return loc.generation == crow.generation && loc.blockhash == crow.blockhash
+    }
+    if h.volumes[vidx].effect_runs.is_empty() {
+        return false
+    }
+    let vdir: str = volume_dir_path(h.dir, crow.vol_from)
+    let ri: u64 = h.volumes[vidx].effect_runs.len()
+    while ri > 0u64 {
+        ri = ri - 1u64
+        let run_path: str = std.path.join(vdir, h.volumes[vidx].effect_runs[ri].file_name)
+        let hit: Option<EffectLoc> = try {
+            bsei_lookup(run_path, h.volumes[vidx].effect_runs[ri], ek)?
+        } catch {
+            _ => .None,
+        }
+        if hit is .Some(loc) {
+            return loc.generation == crow.generation && loc.blockhash == crow.blockhash
+        }
+    }
+    false
+}
+
+/// Checks RAM `effects_index` for all `ranks` in canonical `slot` with ZERO disk I/O under
+/// `hist_lock`. Returns `(present, bsei_probe_opt)` where `bsei_probe_opt` is `.Some(...)` ONLY
+/// when at least one rank was absent from RAM and flushed `.bsei` runs exist on disk.
+pub fn HistoryStore.prepare_slot_effects_exist_check(
+    h: HistoryStore,
+    slot: u64,
+    ranks: [u32],
+) -> (Vec<bool>, Option<EffectsSlotBseiProbe>) {
+    let present: Vec<bool> = Vec.filled(ranks.len(), false)
+    if ranks.is_empty() || (h.first_slot > 0u64 && slot < h.first_slot) {
+        return (move present, .None)
+    }
+    let .Some(crow) = h.chain.canonical_row(slot) else { return (move present, .None) }
+    let .Some(vidx) = find_volume_index(h, crow.vol_from) else { return (move present, .None) }
+    if h.volumes[vidx].damaged || h.volumes[vidx].effects_dropped {
+        return (move present, .None)
+    }
+    let slot_offset: u32 = (slot - crow.vol_from).to_u32()
+    let any_missing: bool = false
+    for i in 0u64..ranks.len() {
+        let ek: u64 = effect_key(slot_offset, ranks[i])
+        if h.volumes[vidx].effects_index.get_cloned(ek) is .Some(loc) {
+            if loc.generation == crow.generation && loc.blockhash == crow.blockhash {
+                present[i] = true
+            } else {
+                any_missing = true
+            }
+        } else {
+            any_missing = true
+        }
+    }
+    if !any_missing || h.volumes[vidx].effect_runs.is_empty() {
+        return (move present, .None)
+    }
+    let runs_copy: Vec<PagedEffectIndexMeta> = Vec.with_capacity(h.volumes[vidx].effect_runs.len())
+    for ri in 0u64..h.volumes[vidx].effect_runs.len() {
+        runs_copy.push(clone_paged_effect_meta(h.volumes[vidx].effect_runs[ri]))
+    }
+    let probe = EffectsSlotBseiProbe {
+        vdir: volume_dir_path(h.dir, crow.vol_from),
+        slot_offset,
+        generation: crow.generation,
+        blockhash: crow.blockhash,
+        runs: move runs_copy,
+    }
+    (move present, .Some(move probe))
+}
+
+/// Probes flushed `.bsei` runs **100% OFF `hist_lock`** for any `ranks[i]` still marked `false`
+/// in `present`, setting `present[i] = true` when a canonical matching effect already exists.
+pub fn probe_slot_effects_bsei_offlock(
+    probe: EffectsSlotBseiProbe,
+    ranks: [u32],
+    mut present: Vec<bool>,
+) needs { std.sys.Fs } {
+    // The ranks of a block lie side by side in a run, so one page answers for nearly all of them. It is read once: read anew for each
+    // transaction, this was the slowest part of the judge, with 60,000 reads a second.
+    let is_found: Vec<bool> = Vec.filled(ranks.len(), false)
+    let ri: u64 = probe.runs.len()
+    while ri > 0u64 {
+        ri = ri - 1u64
+        let run_path: str = std.path.join(probe.vdir, probe.runs[ri].file_name)
+        let held_page: Option<u64> = .None
+        let rows: Vec<EffectIndexRow> = []
+        for i in 0u64..ranks.len() {
+            if i >= present.len() || present[i] || is_found[i] {
+                continue
+            }
+            let ek: u64 = effect_key(probe.slot_offset, ranks[i])
+            let .Some(page) = bsei_page_of(probe.runs[ri], ek) else { continue }
+            let is_held: bool = match held_page {
+                .Some(p) => p == page,
+                .None => false,
+            }
+            if !is_held {
+                rows = match try bsei_read_page(run_path, probe.runs[ri], page) {
+                    .Ok(r) => move r,
+                    .Err(_) => [],
+                }
+                held_page = .Some(page)
+            }
+            // The newest run that knows the transaction decides.
+            if bsei_row_in(rows.view_of(), ek) is .Some(loc) {
+                is_found[i] = true
+                if loc.generation == probe.generation && loc.blockhash == probe.blockhash {
+                    present[i] = true
+                }
+            }
+        }
+    }
+}
+
+/// False when the balances of this block's volume were thrown away to make room, or the block is not held.
+pub fn HistoryStore.keeps_effects_of(h: HistoryStore, slot: u64) -> bool {
+    let .Some(crow) = h.chain.canonical_row(slot) else { return false }
+    let .Some(vidx) = find_volume_index(h, crow.vol_from) else { return false }
+    !h.volumes[vidx].damaged && !h.volumes[vidx].effects_dropped
+}
+
+/// Returns `true` when every canonical block in `(after_slot, up_to_slot]` is already terminal
+/// with respect to 2-peer result settlement — either older than `RESULTS_GIVEN_UP_SLOTS`
+/// (`slot <= tip_slot - RESULTS_GIVEN_UP_SLOTS`) OR every non-vote transaction in the block is
+/// already finalized (confirmed or permanently `disputed_locked`), meaning no future peer vote
+/// can ever resolve any remaining `.Unknown` transaction in this window.
+pub fn HistoryStore.window_unsettled_are_terminal(
+    h: HistoryStore,
+    after_slot: u64,
+    up_to_slot: u64,
+) -> bool {
+    if up_to_slot <= after_slot {
+        return true
+    }
+    let given_up: u64 = if h.tip_slot > RESULTS_GIVEN_UP_SLOTS {
+        h.tip_slot - RESULTS_GIVEN_UP_SLOTS
+    } else {
+        0u64
+    }
+    if up_to_slot <= given_up {
+        return true
+    }
+    let slots: Vec<u64> = match try h.blocks_in_range(after_slot + 1u64, up_to_slot, 100_000u64) {
+        .Ok(s) => move s,
+        .Err(_) => return false,
+    }
+    if slots.is_empty() {
+        return false
+    }
+    let parent: u64 = after_slot
+    for i in 0u64..slots.len() {
+        let sl: u64 = slots[i]
+        let .Some(crow) = h.chain.canonical_row(sl) else { return false }
+        if crow.parent_slot != parent {
+            return false
+        }
+        parent = sl
+        if sl <= given_up {
+            continue
+        }
+        if !block_results_settled(h.results, crow) {
+            return false
+        }
+    }
+    parent == up_to_slot
+}

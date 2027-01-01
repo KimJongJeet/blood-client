@@ -1,0 +1,168 @@
+namespace http
+
+test "pure-Blood SHA-1 matches RFC 3174 / FIPS 180-4 test vectors" {
+    // SHA1("") = da39a3ee5e6b4b0d3255bfef95601890afd80709
+    assert std.enc.hex_str(sha1([])) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    // SHA1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d
+    assert std.enc.hex_str(sha1(b"abc")) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    // Multi-block 448-bit test vector (exact 56-byte boundary!)
+    assert std.enc.hex_str(sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))
+        == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+}
+
+test "RFC 6455 official Sec-WebSocket-Accept vector and 101 upgrade handshake" {
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert ws_accept_key("  dGhlIHNhbXBsZSBub25jZQ==  ") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    let req_raw = "GET /ws HTTP/1.1\r\nHost: node.bloodclient.app\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let .Some((req, _)) = parse_http_request(req_raw, 1024)? else { assert false; return }
+    let .Some(key) = ws_parse_upgrade_request(req) else { assert false; return }
+    assert key == "dGhlIHNhbXBsZSBub25jZQ=="
+
+    let upg = ws_upgrade_response(key)
+    assert upg.status == 101
+    assert upg.header("sec-websocket-accept") == .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    let wire = ws_upgrade_response_bytes(key)
+    let .Some((parsed_upg, consumed)) = parse_http_response(wire, 1024)? else { assert false; return }
+    assert consumed == wire.len()
+    assert parsed_upg.status == 101
+    assert parsed_upg.header("upgrade") == .Some("websocket")
+    assert parsed_upg.header("connection") == .Some("Upgrade")
+    assert parsed_upg.header("sec-websocket-accept") == .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert parsed_upg.header("content-length") is .None
+
+    // Wrong version rejected.
+    let bad_ver = "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n"
+    let .Some((bad_req, _)) = parse_http_request(bad_ver, 1024)? else { assert false; return }
+    assert ws_parse_upgrade_request(bad_req) is .None
+}
+
+test "RFC 6455 masked client frames and unmasked server frames across 7/16/64-bit lengths" {
+    // 7-bit masked text frame (RFC 6455 §5.7 example: "Hello" with mask 37 fa 21 3d)
+    let rfc_vec: [u8; 11] = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
+    let .Some((f0, n0)) = ws_parse_client_frame(rfc_vec, MAX_WS_FRAME_BYTES)? else { assert false; return }
+    assert n0 == 11 && f0.fin && f0.opcode == WS_OP_TEXT && f0.masked
+    assert f0.payload.view_of().eq(b"Hello")
+
+    // 16-bit masked binary frame (300 bytes)
+    let p16: Vec<u8> = Vec.with_capacity(300)
+    for i in 0u64..300u64 { p16.push(((i * 37 + 13) & 0xff).to_u8()) }
+    let wire16 = ws_encode_masked_frame(
+        WsFrame { fin: true, opcode: WS_OP_BINARY, masked: true, payload: p16.clone() },
+        [0x12, 0x34, 0x56, 0x78],
+    )
+    assert wire16.len() == 4 + 4 + 300
+    assert ws_parse_client_frame(wire16.view_of()[0..10], MAX_WS_FRAME_BYTES)? is .None
+    let .Some((f16, n16)) = ws_parse_client_frame(wire16, MAX_WS_FRAME_BYTES)? else { assert false; return }
+    assert n16 == wire16.len() && f16.opcode == WS_OP_BINARY && f16.masked && f16.payload == p16
+
+    // 64-bit extended length (65_536 bytes == MAX_WS_FRAME_BYTES)
+    let p64: Vec<u8> = Vec.with_capacity(65_536)
+    for i in 0u64..65_536u64 { p64.push((i & 0xff).to_u8()) }
+    let wire64 = ws_encode_frame(WsFrame { fin: true, opcode: WS_OP_BINARY, masked: true, payload: p64.clone() })
+    assert wire64.len() == 10 + 4 + 65_536
+    let .Some((f64, n64)) = ws_parse_client_frame(wire64, MAX_WS_FRAME_BYTES)? else { assert false; return }
+    assert n64 == wire64.len() && f64.payload == p64
+
+    // Server unmasked helpers: text, binary, ping, pong, close
+    let t_wire = ws_encode_text("{\"jsonrpc\":\"2.0\",\"result\":1,\"id\":1}")
+    let .Some((ft, _)) = ws_parse_frame(t_wire, MAX_WS_FRAME_BYTES)? else { assert false; return }
+    assert ft.fin && ft.opcode == WS_OP_TEXT && !ft.masked
+    assert ft.payload.view_of().eq(b"{\"jsonrpc\":\"2.0\",\"result\":1,\"id\":1}")
+
+    let p_wire = ws_encode_ping(b"blood-ws")
+    let .Some((fp, _)) = ws_parse_frame(p_wire, MAX_WS_FRAME_BYTES)? else { assert false; return }
+    assert fp.opcode == WS_OP_PING && fp.payload.view_of().eq(b"blood-ws")
+
+    let po_wire = ws_encode_pong(b"blood-ws")
+    let .Some((fpo, _)) = ws_parse_frame(po_wire, MAX_WS_FRAME_BYTES)? else { assert false; return }
+    assert fpo.opcode == WS_OP_PONG && fpo.payload.view_of().eq(b"blood-ws")
+
+    let c_wire = ws_encode_close(WS_CLOSE_POLICY, "slow reader")
+    let .Some((fc, _)) = ws_parse_frame(c_wire, MAX_WS_FRAME_BYTES)? else { assert false; return }
+    assert fc.opcode == WS_OP_CLOSE && std.bytes.load_u16_be(fc.payload, 0) == WS_CLOSE_POLICY
+    assert fc.payload.view_of()[2..fc.payload.len()].eq(b"slow reader")
+}
+
+test "RFC 6455 DoS and protocol violation rejections" {
+    // 64 KiB + 1 byte rejected IMMEDIATELY from header alone without needing body bytes!
+    let huge_hdr: [u8; 10] = [0x82, 0xFF, 0, 0, 0, 0, 0, 1, 0, 1] // 65537 bytes
+    let too_big = try {
+        let _ = ws_parse_frame(huge_hdr, MAX_WS_FRAME_BYTES)?
+        false
+    } catch {
+        HttpError.FrameTooLarge { limit } => limit == MAX_WS_FRAME_BYTES,
+        _ => ?,
+    }
+    assert too_big
+
+    // Non-zero RSV1 bit rejected.
+    let bad_rsv: [u8; 2] = [0xC1, 0x00]
+    assert (try { let _ = ws_parse_frame(bad_rsv, 1024)?; false } catch { HttpError.Malformed { .. } => true, _ => ? })
+
+    // Reserved opcode 0x3 rejected.
+    let bad_op: [u8; 2] = [0x83, 0x00]
+    assert (try { let _ = ws_parse_frame(bad_op, 1024)?; false } catch { HttpError.Malformed { .. } => true, _ => ? })
+
+    // Fragmented Ping (FIN=0 on control frame) rejected.
+    let frag_ping: [u8; 2] = [0x09, 0x00]
+    assert (try { let _ = ws_parse_frame(frag_ping, 1024)?; false } catch { HttpError.Malformed { .. } => true, _ => ? })
+
+    // Control frame payload > 125 rejected.
+    let big_ping: [u8; 4] = [0x89, 126, 0, 126]
+    assert (try { let _ = ws_parse_frame(big_ping, 1024)?; false } catch { HttpError.Malformed { .. } => true, _ => ? })
+
+    // 1-byte Close frame rejected.
+    let close1: [u8; 3] = [0x88, 0x01, 0x00]
+    assert (try { let _ = ws_parse_frame(close1, 1024)?; false } catch { HttpError.Malformed { .. } => true, _ => ? })
+
+    // 64-bit length with MSB set rejected.
+    let msb_set: [u8; 10] = [0x82, 0x7F, 0x80, 0, 0, 0, 0, 0, 0, 1]
+    assert (try { let _ = ws_parse_frame(msb_set, std.u64.MAX)?; false } catch { HttpError.Malformed { .. } => true, _ => ? })
+
+    // Unmasked client frame rejected by ws_parse_client_frame.
+    let unmasked = ws_encode_text("hi")
+    assert (try { let _ = ws_parse_client_frame(unmasked, 1024)?; false } catch { HttpError.Malformed { .. } => true, _ => ? })
+}
+
+test "WebSocket fragmentation reassembly with interleaved Ping and slow-reader outbox cut-off" {
+    let re = WsReassembler.new(16)
+    // Fragment 1: TEXT, FIN=0, "hello "
+    assert re.push(WsFrame { fin: false, opcode: WS_OP_TEXT, masked: true, payload: b"hello ".to_vec() })? is .None
+    assert re.active
+    // Interleaved Ping mid-message passes straight through without disturbing buffer!
+    let .Some(ping) = re.push(WsFrame { fin: true, opcode: WS_OP_PING, masked: true, payload: b"hb".to_vec() })? else { assert false; return }
+    assert ping.opcode == WS_OP_PING && ping.payload.view_of().eq(b"hb")
+    assert re.active
+    // Fragment 2: CONT, FIN=1, "world!"
+    let .Some(msg) = re.push(WsFrame { fin: true, opcode: WS_OP_CONT, masked: true, payload: b"world!".to_vec() })? else { assert false; return }
+    assert !re.active
+    assert msg.fin && msg.opcode == WS_OP_TEXT && msg.payload.view_of().eq(b"hello world!")
+
+    // Oversized reassembled message fails FrameTooLarge.
+    assert re.push(WsFrame { fin: false, opcode: WS_OP_BINARY, masked: true, payload: b"0123456789".to_vec() })? is .None
+    let over = try {
+        let _ = re.push(WsFrame { fin: true, opcode: WS_OP_CONT, masked: true, payload: b"abcdefg".to_vec() })?
+        false
+    } catch {
+        HttpError.FrameTooLarge { limit } => limit == 16,
+        _ => ?,
+    }
+    assert over && !re.active
+
+    // Stray continuation frame rejected.
+    assert (try {
+        let _ = re.push(WsFrame { fin: true, opcode: WS_OP_CONT, masked: true, payload: b"x".to_vec() })?
+        false
+    } catch { HttpError.Malformed { .. } => true, _ => ? })
+
+    // Bounded WsOutbox cuts off slow reader without silently dropping single messages.
+    let ob = WsOutbox.new(20)
+    assert ob.push_frame(WsFrame { fin: true, opcode: WS_OP_TEXT, masked: false, payload: b"12345678".to_vec() }) // 10 bytes
+    assert ob.buffered_len() == 10
+    assert ob.push_frame(WsFrame { fin: true, opcode: WS_OP_TEXT, masked: false, payload: b"12345678".to_vec() }) // 20 bytes
+    assert !ob.push_frame(WsFrame { fin: true, opcode: WS_OP_TEXT, masked: false, payload: b"x".to_vec() }) // exceeds 20 -> cut off!
+    ob.advance(10)
+    assert ob.buffered_len() == 10
+    assert ob.push_frame(WsFrame { fin: true, opcode: WS_OP_TEXT, masked: false, payload: b"ok".to_vec() })
+}

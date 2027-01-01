@@ -1,0 +1,438 @@
+namespace streams
+
+priv fn extract_heard(msgs: [str]) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for raw in msgs {
+        let v = parse_json_str(raw)
+        let .Some(p) = v.get_field_view("params") else { continue }
+        let sub_id = json_u64_field(p, "subscription")
+        let .Some(r) = p.get_field_view("result") else { continue }
+        let .Some(ctx) = r.get_field_view("context") else { continue }
+        let slot = json_u64_field(ctx, "slot")
+        let .Some(val) = r.get_field_view("value") else { continue }
+        let lamports = match val.get_field_view("lamports") {
+            .Some(lv) => lv.as_u64() ?? 0u64,
+            .None => match val.get_field_view("account") {
+                .Some(av) => json_u64_field(av, "lamports"),
+                .None => 0u64,
+            },
+        }
+        out.push((sub_id, slot, lamports))
+    }
+    out
+}
+
+priv fn seed_store_at(
+    dir: str,
+    slot: u64,
+    rows: [(codec.Key, codec.StoredAccount)],
+) -> (accounts.AccountStore, tap.ExactState) needs { std.sys.Fs } fails { accounts.AccountsError } {
+    let store = accounts.AccountStore.open(dir)?
+    let changes: Vec<accounts.AccountChange> = []
+    let keys: Vec<codec.Key> = []
+    for pair in rows {
+        keys.push(pair.0)
+        changes.push(accounts.AccountChange {
+            key: pair.0,
+            account: .Some(codec.StoredAccount {
+                lamports: pair.1.lamports,
+                owner: pair.1.owner,
+                executable: pair.1.executable,
+                rent_epoch: pair.1.rent_epoch,
+                data: pair.1.data.view_of().to_vec(),
+            }),
+        })
+    }
+    let _ = store.apply_layer(accounts.LayerBatch {
+        base_slot: 0u64,
+        slot,
+        changes: move changes,
+        expected_lthash: .None,
+    })?
+    let exact = tap.ExactState.new(slot, slot)
+    exact.seed_full_accounts(keys.view_of())
+    for pair in rows {
+        exact.register_account_owner(pair.0, pair.1.owner)
+    }
+    (move store, move exact)
+}
+
+priv fn opt_lamports(opt: Option<codec.StoredAccount>) -> u64 {
+    match opt {
+        .Some(a) => a.lamports,
+        .None => 0u64,
+    }
+}
+
+/// Exact port of `31e566b:state/src/events/push_tests.rs::what_nobody_has_checked_goes_only_to_those_who_do_not_wait_for_the_end`.
+test "now_push: what_nobody_has_checked_goes_only_to_those_who_do_not_wait_for_the_end" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("push_sure-")?
+        defer tmp.close_quiet()
+        let key_a = make_key(0xa1u8)
+        let (store, _) = seed_store_at(tmp.path(), 100u64, [
+            (key_a, make_stored_account(codec.SYSTEM_PROGRAM_ID, 1u64, [])),
+        ])?
+
+        let hub = SubscriptionHub.new()
+        let cid = hub.register_client()?
+        let form = AccountForm.from_encoding(AccountEncoding.Base64)
+        let processed = hub.subscribe_account(cid, key_a, form, Commitment.Processed) ?? 0u64
+        let confirmed = hub.subscribe_account(cid, key_a, form, Commitment.Confirmed) ?? 0u64
+        let finalized = hub.subscribe_account(cid, key_a, form, Commitment.Finalized) ?? 0u64
+        assert processed > 0u64 && confirmed > 0u64 && finalized > 0u64
+
+        // 1. SureEngine at 110 (lamports=10): ONLY processed and confirmed hear it, NOT finalized!
+        let .Some(ch110) = LiveAccountChange.of_engine(
+            store,
+            key_a,
+            110u64,
+            .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 10u64, [])),
+        ) else { assert false; return }
+        hub.publish_sure_accounts([move ch110])
+        assert extract_heard(hub.drain_client_messages(cid).view_of()) == [
+            (processed, 110u64, 10u64),
+            (confirmed, 110u64, 10u64),
+        ]
+
+        // 2. Layers go on for finalized (105, lamports=5); processed/confirmed hear nothing older than 110.
+        hub.publish_layer_changes(105u64, [
+            LiveAccountChange.at(key_a, 105u64, .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 5u64, []))),
+        ])
+        assert extract_heard(hub.drain_client_messages(cid).view_of()) == [
+            (finalized, 105u64, 5u64),
+        ]
+
+        // 3. Layer 112 (lamports=10 >= 110): ALL THREE hear (112, 10) (layer confirms ahead sure value).
+        hub.publish_layer_changes(112u64, [
+            LiveAccountChange.at(key_a, 112u64, .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 10u64, []))),
+        ])
+        assert extract_heard(hub.drain_client_messages(cid).view_of()) == [
+            (processed, 112u64, 10u64),
+            (confirmed, 112u64, 10u64),
+            (finalized, 112u64, 10u64),
+        ]
+
+        // 4. Older SureEngine at 111 < layer 112 -> nobody hears it!
+        let .Some(ch111) = LiveAccountChange.of_engine(
+            store,
+            key_a,
+            111u64,
+            .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 11u64, [])),
+        ) else { assert false; return }
+        hub.publish_sure_accounts([move ch111])
+        assert hub.drain_client_messages(cid).is_empty()
+
+        // 5. SureEngine at 120 does NOT enable early blocks (121 is ignored)!
+        let .Some(ch120) = LiveAccountChange.of_engine(
+            store,
+            key_a,
+            120u64,
+            .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 20u64, [])),
+        ) else { assert false; return }
+        hub.publish_sure_accounts([move ch120])
+        hub.publish_spec_delta(SpecDeltaFrame {
+            slot: 121u64,
+            parent_slot: 120u64,
+            set_idx: 0u32,
+            flags: 0u8,
+            fec_done_ns: 100u64,
+            svm_done_ns: 200u64,
+            txs: [],
+            accounts: [SpecAccountDelta {
+                pubkey: key_a,
+                owner: codec.SYSTEM_PROGRAM_ID,
+                lamports: 21u64,
+                executable: false,
+                data: [],
+            }],
+        })
+        assert extract_heard(hub.drain_client_messages(cid).view_of()) == [
+            (processed, 120u64, 20u64),
+            (confirmed, 120u64, 20u64),
+        ]
+
+        // 6. Checked Engine at 122 (with finalized root at 122): ALL THREE hear (122, 22)!
+        hub.publish_root(122u64)
+        let _ = hub.drain_client_messages(cid)
+        let .Some(ch122) = LiveAccountChange.of_engine(
+            store,
+            key_a,
+            122u64,
+            .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 22u64, [])),
+        ) else { assert false; return }
+        hub.publish_accounts([move ch122])
+        assert extract_heard(hub.drain_client_messages(cid).view_of()) == [
+            (processed, 122u64, 22u64),
+            (confirmed, 122u64, 22u64),
+            (finalized, 122u64, 22u64),
+        ]
+    }
+}
+
+priv linear struct MockTapServerArg {
+    server: http.HttpServer
+    answers: std.sync.Shared<std.sync.Mutex<std.VecDeque<(u64, bool)>>>
+    req_count: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn mock_tap_server_entry(move arg: MockTapServerArg) -> u64 needs { std.sys.Net } {
+    let MockTapServerArg { server, answers, req_count } = move arg
+    defer http.HttpServer.close(move server)
+    defer std.sync.Shared.release_mutex(move answers)
+    defer std.sync.Shared.release_atomic(move req_count)
+
+    let served: u64 = 0u64
+    for _ in 0u64..32u64 {
+        let stop = false
+        let res = try server.serve_once_net({ req =>
+            if req.path == "/__stop" {
+                stop = true
+                return http.HttpResponse.json(200u16, b"{\"ok\":true}".to_vec())
+            }
+            req_count.with { a => let _ = a.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+            let next_ans = answers.with_mutex { mut q => q.pop_front() }
+            let (slot, verified) = next_ans ?? (0u64, false)
+            let body_str = std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(req.body.clone())) ?? ""
+            let lines = body_str.split("\n")
+            let accts_json: Vec<codec.JsonValue> = []
+            for i in 0u64..lines.len() {
+                // Index 1 is unsure (`known: false`), matching `31e566b:state/src/tap.rs`.
+                let is_sure = i != 1u64
+                let acct_val: codec.JsonValue = if is_sure {
+                    codec.JsonValue.Object([
+                        ("lamports", codec.JsonValue.Uint(slot * 10u64 + i)),
+                        ("owner", codec.JsonValue.Str(codec.key_to_base58(codec.SYSTEM_PROGRAM_ID))),
+                        ("executable", codec.JsonValue.Bool(false)),
+                        ("space", codec.JsonValue.Uint(0u64)),
+                        ("dataBase64", codec.JsonValue.Str("")),
+                    ])
+                } else {
+                    codec.JsonValue.Null
+                }
+                accts_json.push(codec.JsonValue.Object([
+                    ("slot", codec.JsonValue.Uint(slot)),
+                    ("known", codec.JsonValue.Bool(is_sure)),
+                    ("sure", codec.JsonValue.Bool(is_sure)),
+                    ("bankHashVerified", codec.JsonValue.Bool(verified)),
+                    ("stale", codec.JsonValue.Bool(false)),
+                    ("account", move acct_val),
+                ]))
+            }
+            let payload = codec.JsonValue.Object([
+                ("slot", codec.JsonValue.Uint(slot)),
+                ("bankHashVerified", codec.JsonValue.Bool(verified)),
+                ("accounts", codec.JsonValue.Array(move accts_json)),
+            ])
+            let payload_str = codec.json_to_str(payload)
+            let payload_bytes: [u8] = payload_str
+            http.HttpResponse.json(200u16, payload_bytes.to_vec())
+        })
+        if res.is_err() || stop {
+            break
+        }
+        served += 1u64
+    }
+    served
+}
+
+/// Exact port of `31e566b:state/src/tap.rs::the_engine_is_asked_until_it_has_the_block_and_believed_only_where_it_is_sure`.
+test "now_push: the_engine_is_asked_until_it_has_the_block_and_believed_only_where_it_is_sure" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let server = http.HttpServer.bind_tcp("127.0.0.1", 0u16, http.DEFAULT_MAX_BODY_BYTES)?
+        let port = server.port
+        let answers = std.sync.Shared.new_mutex(std.VecDeque.new<(u64, bool)>())
+        let req_count = std.sync.Shared.new_atomic(0u64)
+
+        let t_srv = match std.sys.Thread.spawn(
+            MockTapServerArg {
+                server: move server,
+                answers: answers.share(),
+                req_count: req_count.share(),
+            },
+            std.sys.Thread.Options { name: .Some("m7-tap-mock"), stack_bytes: .None },
+            mock_tap_server_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let MockTapServerArg { server: s2, answers: a2, req_count: r2 } = move ret
+                http.HttpServer.close(move s2)
+                std.sync.Shared.release_mutex(move a2)
+                std.sync.Shared.release_atomic(move r2)
+                assert false
+                return
+            },
+        }
+        defer {
+            let _ = try http.http_client_post("127.0.0.1", port, "/__stop", b"", [])
+            let _ = std.sys.Thread.join(move t_srv)
+            std.sync.Shared.release_mutex(move answers)
+            std.sync.Shared.release_atomic(move req_count)
+        }
+
+        let url = "http://127.0.0.1:${port}"
+        let keys: [codec.Key; 3] = [make_key(1u8), make_key(2u8), make_key(3u8)]
+        let fast_waits: [u64; 4] = [0u64, 5u64, 10u64, 15u64]
+
+        // 1. Engine ahead at 702 with verified bank hash -> [(1, 702, 7020), (3, 702, 7022)], is_checked=true, left=0
+        answers.with_mutex { mut q => q.push_back((702u64, true)) }
+        let (v1, c1) = written_by_with_waits(url, "", 701u64, keys, fast_waits)
+        let left1 = answers.with_mutex { mut q => let n = q.len(); q.clear(); n }
+        assert c1 == true && left1 == 0u64 && v1.len() == 2u64
+        assert v1[0].key.bytes[0] == 1u8 && v1[0].slot == 702u64 && opt_lamports(v1[0].account) == 7_020u64
+        assert v1[1].key.bytes[0] == 3u8 && v1[1].slot == 702u64 && opt_lamports(v1[1].account) == 7_022u64
+
+        // 2. Engine behind at 700, then catches up to 701 (verified) -> [(1, 701, 7010), (3, 701, 7012)], is_checked=true, left=0
+        answers.with_mutex { mut q =>
+            q.push_back((700u64, true))
+            q.push_back((701u64, true))
+        }
+        let (v2, c2) = written_by_with_waits(url, "", 701u64, keys, fast_waits)
+        let left2 = answers.with_mutex { mut q => let n = q.len(); q.clear(); n }
+        assert c2 == true && left2 == 0u64 && v2.len() == 2u64
+        assert v2[0].key.bytes[0] == 1u8 && v2[0].slot == 701u64 && opt_lamports(v2[0].account) == 7_010u64
+        assert v2[1].key.bytes[0] == 3u8 && v2[1].slot == 701u64 && opt_lamports(v2[1].account) == 7_012u64
+
+        // 3. Engine at 701, bankHashVerified=false -> sure accounts STILL returned with is_checked=false!
+        answers.with_mutex { mut q => q.push_back((701u64, false)) }
+        let (v3, c3) = written_by_with_waits(url, "", 701u64, keys, fast_waits)
+        let left3 = answers.with_mutex { mut q => let n = q.len(); q.clear(); n }
+        assert c3 == false && left3 == 0u64 && v3.len() == 2u64
+        assert v3[0].key.bytes[0] == 1u8 && v3[0].slot == 701u64 && opt_lamports(v3[0].account) == 7_010u64
+        assert v3[1].key.bytes[0] == 3u8 && v3[1].slot == 701u64 && opt_lamports(v3[1].account) == 7_012u64
+
+        // 4. Engine stays behind at 700 for 5 queued answers -> stops after 4 tries, leaving 1!
+        answers.with_mutex { mut q =>
+            for _ in 0u64..5u64 { q.push_back((700u64, true)) }
+        }
+        let (v4, c4) = written_by_with_waits(url, "", 701u64, keys, fast_waits)
+        let left4 = answers.with_mutex { mut q => let n = q.len(); q.clear(); n }
+        assert v4.is_empty() && c4 == false && left4 == 1u64
+    }
+}
+
+/// Verifies `watched_among` (new accounts included for `programSubscribe`), `tell_watched`
+/// filtering out runtime-written accounts when `!is_checked`, and `7c8a801` `is_engine_wrong` gate.
+test "now_push: watched_among includes new accounts, tell_watched skips runtime, and wrong engine is never asked" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("push_watch-")?
+        defer tmp.close_quiet()
+        let alice = make_key(0xa1u8)
+        let dex_prog = make_key(0xd0u8)
+        let dex_pool = make_key(0xd1u8)
+        let other_acct = make_key(0xe1u8)
+        let brand_new = make_key(0xf1u8)
+
+        let (store, exact) = seed_store_at(tmp.path(), 500u64, [
+            (alice, make_stored_account(codec.SYSTEM_PROGRAM_ID, 100u64, [])),
+            (dex_pool, make_stored_account(dex_prog, 200u64, [1u8, 2u8])),
+            (other_acct, make_stored_account(codec.SYSTEM_PROGRAM_ID, 300u64, [])),
+            (codec.SYSVAR_CLOCK_ID, make_stored_account(codec.SYSVAR_OWNER_ID, 1u64, [0u8; 40])),
+        ])?
+        exact.record_block(
+            501u64,
+            500u64,
+            make_key(0x55u8),
+            [alice, dex_pool, other_acct, brand_new, codec.SYSVAR_CLOCK_ID, codec.INCINERATOR_ID],
+            true,
+        )
+
+        let hub = SubscriptionHub.new()
+        let cid = hub.register_client()?
+        let form = AccountForm.from_encoding(AccountEncoding.Base64)
+        let sub_alice = hub.subscribe_account(cid, alice, form, Commitment.Confirmed) ?? 0u64
+        let sub_clock = hub.subscribe_account(cid, codec.SYSVAR_CLOCK_ID, form, Commitment.Confirmed) ?? 0u64
+        let sub_incin = hub.subscribe_account(cid, codec.INCINERATOR_ID, form, Commitment.Confirmed) ?? 0u64
+        let sub_prog = hub.subscribe_program(
+            cid,
+            dex_prog,
+            ProgramSubFilter { form, data_size: .None, memcmp: [] },
+            Commitment.Confirmed,
+        ) ?? 0u64
+        let sub_prog_fin = hub.subscribe_program(
+            cid,
+            dex_prog,
+            ProgramSubFilter { form, data_size: .None, memcmp: [] },
+            Commitment.Finalized,
+        ) ?? 0u64
+        assert sub_alice > 0u64 && sub_clock > 0u64 && sub_incin > 0u64 && sub_prog > 0u64 && sub_prog_fin > 0u64
+
+        // watched_among: includes alice (account sub), dex_pool (program sub), AND brand_new (absent,
+        // could belong to dex_prog); excludes other_acct (exists, owned by unwatched System program)!
+        let watched = watched_among(store, hub, [alice, dex_pool, other_acct, brand_new, alice])
+        assert watched.len() == 3u64
+        let has_alice = false
+        let has_pool = false
+        let has_new = false
+        for k in watched {
+            if k == alice { has_alice = true }
+            if k == dex_pool { has_pool = true }
+            if k == brand_new { has_new = true }
+            assert k != other_acct
+        }
+        assert has_alice && has_pool && has_new
+
+        // tell_watched with is_checked=false:
+        // - emits alice & brand_new (now owned by dex_prog) to Confirmed, NOT Finalized!
+        // - skips SYSVAR_CLOCK_ID (runtime-written) and INCINERATOR_ID (runtime-burned)!
+        tell_watched(
+            store,
+            exact,
+            mut hub,
+            [
+                WatchedEngineValue { key: alice, slot: 501u64, account: .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 777u64, [])) },
+                WatchedEngineValue { key: brand_new, slot: 501u64, account: .Some(make_stored_account(dex_prog, 888u64, [9u8])) },
+                WatchedEngineValue { key: codec.SYSVAR_CLOCK_ID, slot: 501u64, account: .Some(make_stored_account(codec.SYSVAR_OWNER_ID, 2u64, [1u8; 40])) },
+                WatchedEngineValue { key: codec.INCINERATOR_ID, slot: 501u64, account: .Some(make_stored_account(codec.SYSTEM_PROGRAM_ID, 3u64, [])) },
+            ],
+            false,
+        )
+        let heard = extract_heard(hub.drain_client_messages(cid).view_of())
+        assert heard == [(sub_alice, 501u64, 777u64), (sub_prog, 501u64, 888u64)]
+
+        // 7c8a801: when is_engine_wrong == true, push_watched_from_engine makes ZERO HTTP requests!
+        let server = http.HttpServer.bind_tcp("127.0.0.1", 0u16, http.DEFAULT_MAX_BODY_BYTES)?
+        let port = server.port
+        let answers = std.sync.Shared.new_mutex(std.VecDeque.new<(u64, bool)>())
+        let req_count = std.sync.Shared.new_atomic(0u64)
+        let t_srv = match std.sys.Thread.spawn(
+            MockTapServerArg {
+                server: move server,
+                answers: answers.share(),
+                req_count: req_count.share(),
+            },
+            std.sys.Thread.Options { name: .Some("m7-wrong-gate"), stack_bytes: .None },
+            mock_tap_server_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let MockTapServerArg { server: s2, answers: a2, req_count: r2 } = move ret
+                http.HttpServer.close(move s2)
+                std.sync.Shared.release_mutex(move a2)
+                std.sync.Shared.release_atomic(move r2)
+                assert false
+                return
+            },
+        }
+        defer {
+            let _ = try http.http_client_post("127.0.0.1", port, "/__stop", b"", [])
+            let _ = std.sys.Thread.join(move t_srv)
+            std.sync.Shared.release_mutex(move answers)
+            std.sync.Shared.release_atomic(move req_count)
+        }
+
+        let url = "http://127.0.0.1:${port}"
+        let batches_wrong = push_watched_from_engine(url, "", true, store, exact, mut hub, 501u64, [alice])
+        assert batches_wrong == 0u64
+        assert req_count.with { a => a.load(std.sync.Ordering.SeqCst) } == 0u64
+        assert hub.drain_client_messages(cid).is_empty()
+
+        // Once engine is no longer wrong, push_watched_from_engine queries engine and delivers!
+        answers.with_mutex { mut q => q.push_back((501u64, false)) }
+        let batches_ok = push_watched_from_engine(url, "", false, store, exact, mut hub, 501u64, [alice])
+        assert batches_ok == 1u64
+        assert req_count.with { a => a.load(std.sync.Ordering.SeqCst) } == 1u64
+        let heard2 = extract_heard(hub.drain_client_messages(cid).view_of())
+        assert heard2 == [(sub_alice, 501u64, 5_010u64)]
+    }
+}

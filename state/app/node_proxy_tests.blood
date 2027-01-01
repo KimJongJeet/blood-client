@@ -1,0 +1,1486 @@
+/// Comprehensive loopback HTTP & route-table tests for `node_proxy.blood` (Findings 6.2 & 8.3):
+/// - Real cryptographic Tier-1 block proofs (`GET /v1/proof/block/latest`, `/state/v1/proof/block/latest`,
+///   `/v1/proof/block/<slot>`, `/v1/proof/tx/<sig>`, `/v1/proof/epoch`, `/v1/proof/account/<pubkey>`).
+/// - Local state-backed `/v1/*` and `/state/v1/*` routes (`slot`, `blockhash`, `fees`, `schedule`,
+///   `block/:slot`, `tx/:sig`, `tip-floor`, `zk/status`).
+/// - Node-backed & merged routes including BOTH GET & POST for `/v1/alpenglow`, `/state/v1/alpenglow`,
+///   `/v1/alpenglow/...`, `/state/v1/alpenglow/...`, `/v1/bankhash`, `/v1/live`, `/v1/overview`,
+///   `/v1/physics`, `/v1/physics/:slot` (direct + overview fallback), `/v1/shreds`, `/v1/spec/status`,
+///   `/v1/trace/:sig`, `POST /v1/trace/replay`.
+/// - Public pass-through proxy (GET, HEAD & POST) for allowlisted non-`/state/*` routes: verifies
+///   `X-Send-Key` is NEVER attached on public pass-through (nor spoofed by client), sensitive and
+///   traversal paths (`/internal/*`, `/tap*`, `/pipe*`, `/send`, `/market/results/*`,
+///   `/market/rpc/accounts`, `/v1/../internal/schedule`, `%2e`/`%2f`/`\\`/`//`, unknown `/state/v1/*`)
+///   are refused with `404` and never touch `NODE_URL`, proxied `HEAD` with `Content-Length > 0` or
+///   `Transfer-Encoding: chunked` returns `200`, `/v1/trace/*` stays local, unverified finalized
+///   `/v1/tx/:sig` & `/v1/block/:slot` never get `immutable` Cache-Control, `/v1/physics/:slot`
+///   shares one single timeout deadline across fallback, 3xx redirects are NOT followed, `404` /
+///   `.None` when `NODE_URL` is empty, bounded timeout -> `502`, and oversized response -> `502`.
+namespace state_app
+
+// ============================================================================
+// Test Fixture Helpers (Pure Test File — Never Compiled into Release Binary)
+// ============================================================================
+
+priv fn np_test_key(tag: u8, seq: u64) -> codec.Key {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0] = tag
+    std.bytes.store_u64_le_slice(mut bytes, 1u64, seq)
+    codec.Key { bytes }
+}
+
+priv fn np_test_sig(slot: u64, idx: u8) -> codec.Signature {
+    let bytes: [u8; 64] = [0u8; 64]
+    bytes[0] = 0x7au8
+    std.bytes.store_u64_le_slice(mut bytes, 1u64, slot)
+    bytes[9] = idx
+    codec.Signature { bytes }
+}
+
+priv fn np_test_req(
+    method: str,
+    path: str,
+    query: str,
+    headers: [(str, str)],
+    body: [u8],
+) -> http.HttpRequest {
+    let hdrs: Vec<(str, str)> = Vec.with_capacity(headers.len())
+    for i in 0u64..headers.len() {
+        hdrs.push((headers[i].0.clone(), headers[i].1.clone()))
+    }
+    http.HttpRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        headers: move hdrs,
+        body: body.to_vec(),
+        keep_alive: false,
+        peer_ip: "127.0.0.1",
+    }
+}
+
+priv fn np_resp_json(resp: http.HttpResponse) -> codec.JsonValue {
+    match try codec.json_parse(resp.body.view_of()) {
+        .Ok(v) => move v,
+        .Err(_) => .Null,
+    }
+}
+
+priv fn np_make_test_data_shred(
+    slot: u64,
+    shred_index: u32,
+    ends: u8,
+    data: [u8],
+    chained_root: [u8; 32],
+) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity(proof.SHRED_SIZE)
+    for _ in 0u64..proof.SHRED_SIZE { raw.push(0u8) }
+    raw[64] = 0x96u8
+    let tmp8: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut tmp8, 0u64, slot)
+    for i in 0u64..8u64 { raw[65u64 + i] = tmp8[i] }
+    let tmp4: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut tmp4, 0u64, shred_index)
+    for i in 0u64..4u64 { raw[73u64 + i] = tmp4[i] }
+    raw[77] = 1u8
+    raw[78] = 0u8
+    let fec_idx = shred_index - (shred_index % proof.SHRED_SET_SIZE.to_u32())
+    std.bytes.store_u32_le_slice(mut tmp4, 0u64, fec_idx)
+    for i in 0u64..4u64 { raw[79u64 + i] = tmp4[i] }
+    raw[83] = 1u8
+    raw[84] = 0u8
+    raw[85] = ends | 0x2au8
+    let end = (proof.SHRED_DATA_HEADER_LEN + data.len()).to_u16()
+    raw[86] = (end & 0xffu16).to_u8()
+    raw[87] = ((end >> 8u16) & 0xffu16).to_u8()
+    for i in 0u64..data.len() {
+        raw[proof.SHRED_DATA_HEADER_LEN + i] = data[i]
+    }
+    for i in 0u64..32u64 {
+        raw[1083u64 - 32u64 + i] = chained_root[i]
+    }
+    raw
+}
+
+priv fn np_seal_test_fec_set(mut shreds: Vec<Vec<u8>>, from: u64, leader_seed: [u8; 32]) -> proof.FecSetProof {
+    let kp = hash.ed25519_from_seed(leader_seed)
+    let leaves: Vec<[u8; 32]> = Vec.with_capacity(64u64)
+    for i in 0u64..proof.SHRED_SET_SIZE {
+        leaves.push(proof.shred_leaf_hash(shreds[from + i].view_of()[64u64..1083u64]))
+    }
+    for c in 0u8..32u8 {
+        let tag: [u8; 2] = ['C', c]
+        leaves.push(hash.sha256(tag))
+    }
+    let tree = proof.build_merkle_tree_20(leaves.view_of())
+    let fec_root = tree.root
+    let fec_seal = hash.ed25519_sign(kp, fec_root)
+    for i in 0u64..proof.SHRED_SET_SIZE {
+        let .Some(br) = proof.extract_merkle_branch(tree, i) else {
+            assert false
+            return proof.FecSetProof { fec_root, fec_seal }
+        }
+        for b in 0u64..64u64 {
+            shreds[from + i][b] = fec_seal[b]
+        }
+        for step in 0u64..proof.SHRED_TREE_STEPS {
+            for k in 0u64..proof.MERKLE_STEP_BYTES {
+                shreds[from + i][1083u64 + step * proof.MERKLE_STEP_BYTES + k] = br[step].sibling[k]
+            }
+        }
+    }
+    proof.FecSetProof { fec_root, fec_seal }
+}
+
+priv fn np_way_to_root(shred: [u8]) -> Vec<proof.MerkleBranchStep> {
+    let .Some(meta) = proof.parse_solana_data_shred_meta(shred) else {
+        assert false
+        return []
+    }
+    let steps: Vec<proof.MerkleBranchStep> = Vec.with_capacity(proof.SHRED_TREE_STEPS)
+    for step in 0u64..proof.SHRED_TREE_STEPS {
+        let at = meta.proof_off + step * proof.MERKLE_STEP_BYTES
+        let sib: [u8; 20] = [0u8; 20]
+        for k in 0u64..20u64 {
+            sib[k] = shred[at + k]
+        }
+        steps.push(proof.MerkleBranchStep {
+            sibling: sib,
+            is_right: ((meta.shred_index_in_set.to_u64() >> step) & 1u64) == 0u64,
+        })
+    }
+    steps
+}
+
+priv fn np_build_signed_legacy_tx(seed: [u8; 32], payload: [u8]) -> (codec.Signature, Vec<u8>) {
+    let kp = hash.ed25519_from_seed(seed)
+    let recent = hash.sha256(b"np-recent-blockhash")
+    let program = codec.MEMO_V2_PROGRAM_ID.bytes
+    let msg = std.bytes.Bytes.new()
+    msg.push_byte(1u8) // num_req_sigs
+    msg.push_byte(0u8) // num_ro_signed
+    msg.push_byte(1u8) // num_ro_unsigned
+    msg.push_byte(2u8) // account_keys len
+    msg.push_bytes(kp.pubkey)
+    msg.push_bytes(program)
+    msg.push_bytes(recent)
+    msg.push_byte(1u8) // ix count
+    msg.push_byte(1u8) // program_id_index
+    msg.push_byte(1u8) // accounts len
+    msg.push_byte(0u8) // account 0
+    msg.push_byte(payload.len().to_u8())
+    msg.push_bytes(payload)
+
+    let sig_bytes = hash.ed25519_sign(kp, msg.view_of())
+    let wire = std.bytes.Bytes.new()
+    wire.push_byte(1u8) // 1 signature
+    wire.push_bytes(sig_bytes)
+    wire.push_bytes(msg.view_of())
+    (codec.Signature { bytes: sig_bytes }, wire.into_vec())
+}
+
+/// Builds a verifiable Tier-1 V3 `(parent_proof, block_proof, shred_leaf_set, tx_sig, tx_raw)`
+/// containing one real Ed25519-signed transaction and one final tick carrying `last_blockhash`.
+priv fn np_build_verifiable_block_proof(
+    slot: u64,
+    leader_seed: [u8; 32],
+    tx_seed: [u8; 32],
+) -> (proof.StoredBlockProof, proof.StoredBlockProof, proof.ShredLeafSet, codec.Signature, Vec<u8>) {
+    let kp = hash.ed25519_from_seed(leader_seed)
+    let parent_slot = slot - 1u64
+    let parent_fec_root = hash.sha256(b"np-parent-fec-root")
+    let parent_fec_seal = hash.ed25519_sign(kp, parent_fec_root)
+    let parent = proof.StoredBlockProof {
+        slot: parent_slot,
+        parent_slot: parent_slot - 1u64,
+        made_ms: 1_770_000_000_000u64,
+        sig_count: 1u64,
+        leader: kp.pubkey,
+        block_id: hash.sha256(b"np-parent-block-id"),
+        bank_hash: hash.sha256(b"np-parent-bank-hash"),
+        last_blockhash: hash.sha256(b"np-parent-blockhash"),
+        fec_sets: [proof.FecSetProof { fec_root: parent_fec_root, fec_seal: parent_fec_seal }],
+    }
+
+    let (tx_sig, tx_raw) = np_build_signed_legacy_tx(tx_seed, b"proof-hello")
+    let bh_tag = std.bytes.Bytes.new()
+    bh_tag.push_str("np-last-bh-")
+    bh_tag.push_u64(slot)
+    let last_blockhash = hash.sha256(bh_tag.view_of())
+
+    // Part 0 (FEC set 0): entry batch with 1 entry containing `tx_raw`
+    let entry_buf = std.bytes.Bytes.new()
+    entry_buf.push_u64_le(1u64) // 1 entry
+    entry_buf.push_u64_le(1u64) // num_hashes
+    entry_buf.push_bytes(hash.sha256(b"np-entry-hash"))
+    entry_buf.push_u64_le(1u64) // 1 tx
+    entry_buf.push_bytes(tx_raw.view_of())
+    let entry_part = entry_buf.into_vec()
+
+    // Part 1 (FEC set 1): final tick entry carrying `last_blockhash` at offset 40 (`8 + 8 + 0`? Wait:
+    // tick entry payload = count(8) + num_hashes(8) + hash(32) + num_txs(8); blockhash is at offset 16 inside entry,
+    // plus 88-byte shred header -> wait: `blockhash_offset` is relative to shred payload after 88B header or
+    // relative to shred[64..1083]? Check: in tier1_tests.blood: tick_buf has [count:8][num_hashes:8][bh:32][txs:8],
+    // stored at shred offset 88 -> inside shred[64..1083], offset is (88-64) + 16 = 40!)
+    let tick_buf = std.bytes.Bytes.new()
+    tick_buf.push_u64_le(1u64) // 1 entry
+    tick_buf.push_u64_le(1u64) // num_hashes
+    tick_buf.push_bytes(last_blockhash)
+    tick_buf.push_u64_le(0u64) // 0 txs (tick)
+    let tick_part = tick_buf.into_vec()
+
+    let wire: Vec<Vec<u8>> = []
+    let fec_sets: Vec<proof.FecSetProof> = []
+
+    // Set 0: entry_part
+    for place in 0u64..proof.SHRED_SET_SIZE {
+        let fl: u8 = if place == proof.SHRED_SET_SIZE - 1u64 { 0x40u8 } else { 0u8 }
+        let piece: [u8] = if place == 0u64 { entry_part.view_of() } else { [] }
+        wire.push(np_make_test_data_shred(slot, place.to_u32(), fl, piece, parent.block_id))
+    }
+    fec_sets.push(np_seal_test_fec_set(mut wire, 0u64, leader_seed))
+
+    // Set 1: tick_part
+    let set1_chained = fec_sets[0].fec_root
+    for place in 0u64..proof.SHRED_SET_SIZE {
+        let gidx = proof.SHRED_SET_SIZE + place
+        let fl: u8 = if place == proof.SHRED_SET_SIZE - 1u64 { 0xc0u8 } else { 0u8 }
+        let piece: [u8] = if place == 0u64 { tick_part.view_of() } else { [] }
+        wire.push(np_make_test_data_shred(slot, gidx.to_u32(), fl, piece, set1_chained))
+    }
+    fec_sets.push(np_seal_test_fec_set(mut wire, proof.SHRED_SET_SIZE, leader_seed))
+
+    let data_shreds: Vec<proof.StoredDataShredLeaf> = [
+        proof.StoredDataShredLeaf {
+            fec_set_index: 0u32,
+            shred_index_in_set: 0u32,
+            fec_root: fec_sets[0].fec_root,
+            fec_seal: fec_sets[0].fec_seal,
+            branch: np_way_to_root(wire[0].view_of()),
+            shred_bytes: wire[0].view_of()[64u64..1083u64].to_vec(),
+        },
+    ]
+    let tick_idx = proof.SHRED_SET_SIZE
+    let leaves = proof.ShredLeafSet {
+        slot,
+        tick_fec_set_index: 1u32,
+        tick_shred_index_in_set: 0u32,
+        blockhash_offset: 40u32,
+        tick_shred_bytes: wire[tick_idx].view_of()[64u64..1083u64].to_vec(),
+        tick_branch: np_way_to_root(wire[tick_idx].view_of()),
+        data_shreds: move data_shreds,
+    }
+
+    let roots: Vec<[u8; 32]> = [fec_sets[0].fec_root, fec_sets[1].fec_root]
+    let bank_tag = std.bytes.Bytes.new()
+    bank_tag.push_str("np-bank-")
+    bank_tag.push_u64(slot)
+    let record = proof.StoredBlockProof {
+        slot,
+        parent_slot: parent.slot,
+        made_ms: 1_770_000_000_400u64,
+        sig_count: 1u64,
+        leader: kp.pubkey,
+        block_id: proof.compute_block_id_with_parent(roots.view_of(), parent.slot, parent.block_id),
+        bank_hash: hash.sha256(bank_tag.view_of()),
+        last_blockhash,
+        fec_sets: move fec_sets,
+    }
+    (move parent, move record, move leaves, tx_sig, move tx_raw)
+}
+
+// ============================================================================
+// Mock Blood Node Loopback HTTP Server (Records Every Request & Header)
+// ============================================================================
+
+priv struct MockNodeHit {
+    method: str
+    path: str
+    query: str
+    send_key: Option<str>
+    content_type: Option<str>
+    body: Vec<u8>
+}
+
+priv struct MockProxyNodeState {
+    hits: Vec<MockNodeHit>
+    stall_ms: u64
+    oversized_mode: bool
+    slow_physics_fallback: bool
+}
+
+priv linear struct MockProxyServerArg {
+    listener_raw_fd: i32
+    state: std.sync.Shared<std.sync.Mutex<MockProxyNodeState>>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn np_release_mock_arg(move arg: MockProxyServerArg) needs { std.sys.Net } {
+    let MockProxyServerArg { listener_raw_fd, state, stop_flag } = move arg
+    if listener_raw_fd >= 0i32 {
+        let fd = std.os.from_raw(listener_raw_fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sync.Shared.release_mutex(move state)
+    stop_flag.release()
+}
+
+priv fn np_sleep_ms(ms: u64) {
+    let wf = std.sync.WaitFlag.new()
+    let _ = wf.wait_timeout(ms.saturating_mul(1_000_000u64))
+    wf.close()
+}
+
+priv fn np_mock_serve_conn(
+    fd: std.os.Fd,
+    state: std.sync.Shared<std.sync.Mutex<MockProxyNodeState>>,
+) needs { std.sys.Net } {
+    let inbox = std.bytes.Bytes.with_capacity(4_096u64)
+    let req_opt = match try http.read_http_request_fd(fd, mut inbox, "127.0.0.1", 2_097_152u64) {
+        .Ok(opt) => move opt,
+        .Err(_) => return,
+    }
+    let .Some(req) = move req_opt else { return }
+
+    let (stall_ms, oversized, slow_phys) = state.with_mutex { mut ms =>
+        ms.hits.push(MockNodeHit {
+            method: req.method.clone(),
+            path: req.path.clone(),
+            query: req.query.clone(),
+            send_key: req.header("x-send-key"),
+            content_type: req.header("content-type"),
+            body: req.body.view_of().to_vec(),
+        })
+        (ms.stall_ms, ms.oversized_mode, ms.slow_physics_fallback)
+    }
+
+    if stall_ms > 0u64 {
+        np_sleep_ms(stall_ms)
+        return
+    }
+    if oversized {
+        let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n"
+        let _ = try http.write_all_fd(fd, raw)
+        return
+    }
+
+    if req.method == "HEAD" {
+        if req.path == "/nodes" {
+            let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 42\r\nETag: \"head-cl\"\r\nConnection: close\r\n\r\n"
+            let _ = try http.write_all_fd(fd, raw)
+            return
+        }
+        if req.path == "/coins" {
+            let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nETag: \"head-chunked\"\r\nConnection: close\r\n\r\n"
+            let _ = try http.write_all_fd(fd, raw)
+            return
+        }
+        if req.path == "/finality" {
+            let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n"
+            let _ = try http.write_all_fd(fd, raw)
+            return
+        }
+    }
+
+    if req.path == "/coin/redirect-trap" {
+        let raw = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let _ = try http.write_all_fd(fd, raw)
+        return
+    }
+
+    if req.path == "/physics" {
+        if slow_phys {
+            np_sleep_ms(500u64)
+        }
+        let body = "{\"ok\":true,\"slots\":[{\"slot\":500001,\"fecSets\":6},{\"slot\":500002,\"fecSets\":4},{\"slot\":500099,\"fecSets\":2}]}"
+        let resp = http.HttpResponse.json(200u16, std.bytes.of_str(body))
+        let _ = try http.write_all_fd(fd, http.encode_http_response(resp, false))
+        return
+    }
+    if req.path == "/physics/500001" {
+        let body = "{\"ok\":true,\"slot\":500001,\"direct\":true}"
+        let resp = http.HttpResponse.json(200u16, std.bytes.of_str(body))
+        let _ = try http.write_all_fd(fd, http.encode_http_response(resp, false))
+        return
+    }
+    if req.path == "/physics/500002" {
+        // Return 404 to test overview fallback (`slots` array in `/physics`)!
+        let resp = http.HttpResponse.json(404u16, std.bytes.of_str("{\"error\":\"not direct\"}"))
+        let _ = try http.write_all_fd(fd, http.encode_http_response(resp, false))
+        return
+    }
+    if req.path == "/physics/500099" {
+        // Stall 150 ms then 404 to verify primary + fallback share ONE single deadline budget!
+        np_sleep_ms(150u64)
+        let resp = http.HttpResponse.json(404u16, std.bytes.of_str("{\"error\":\"slow miss\"}"))
+        let _ = try http.write_all_fd(fd, http.encode_http_response(resp, false))
+        return
+    }
+    if req.path == "/alpenglow" && req.method == "GET" {
+        let body = "{\"votor\":true,\"rotorSlots\":32,\"mode\":\"live\"}"
+        let resp = http.HttpResponse.json(200u16, std.bytes.of_str(body))
+        let _ = try http.write_all_fd(fd, http.encode_http_response(resp, false))
+        return
+    }
+    if req.path == "/market/bankhash" {
+        let body = "{\"slot\":500010,\"bankHash\":\"11111111111111111111111111111111\"}"
+        let resp = http.HttpResponse.json(200u16, std.bytes.of_str(body))
+        let _ = try http.write_all_fd(fd, http.encode_http_response(resp, false))
+        return
+    }
+
+    // Default echo JSON for every other path (`/live`, `/market/explorer/overview`, `POST /alpenglow`,
+    // `/alpenglow/sub`, `/v1/shreds`, `/v1/spec/status`, `/v1/trace/...`, `/nodes`, `POST /send`, etc.)
+    let body_str = match try std.bytes.to_str(req.body.view_of()) {
+        .Ok(s) => move s,
+        .Err(_) => "",
+    }
+    let payload: codec.JsonValue = .Object([
+        ("proxied", .Bool(true)),
+        ("method", .Str(req.method.clone())),
+        ("path", .Str(req.path.clone())),
+        ("query", .Str(req.query.clone())),
+        ("body", .Str(move body_str)),
+        ("gotSendKey", .Bool(req.header("x-send-key") is .Some(_))),
+    ])
+    let resp = http.HttpResponse.json(200u16, json_to_bytes(payload))
+    let _ = try http.write_all_fd(fd, http.encode_http_response(resp, false))
+}
+
+priv fn np_mock_server_loop(move arg: MockProxyServerArg) -> u64 needs { std.sys.Net } {
+    let MockProxyServerArg { listener_raw_fd, state, stop_flag } = move arg
+    let listener = std.os.from_raw(listener_raw_fd)
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Shared.release_mutex(move state)
+    defer stop_flag.release()
+
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let served: u64 = 0u64
+    loop {
+        if stop_flag.is_stopped() {
+            break
+        }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(client) => {
+                np_mock_serve_conn(client, state)
+                std.sys.Net.close_quiet(move client)
+                served += 1u64
+            },
+            .Err(_) => {
+                np_sleep_ms(2u64)
+            },
+        }
+    }
+    served
+}
+
+priv fn np_start_mock_node(
+    stall_ms: u64,
+    oversized_mode: bool,
+) -> (
+    u16,
+    evloop.StopFlag,
+    std.sync.Shared<std.sync.Mutex<MockProxyNodeState>>,
+    std.sys.Thread<u64>,
+) needs { std.sys.Net, std.sys.Threads } fails { AppError } {
+    let (raw_fd, port) = bind_tcp_raw("127.0.0.1", 0u16)?
+    let stop_flag = evloop.StopFlag.new()
+    let state = std.sync.Shared.new_mutex(MockProxyNodeState {
+        hits: [],
+        stall_ms,
+        oversized_mode,
+        slow_physics_fallback: false,
+    })
+    let arg = MockProxyServerArg {
+        listener_raw_fd: raw_fd,
+        state: state.share(),
+        stop_flag: stop_flag.share(),
+    }
+    let opts = std.sys.Thread.Options { name: .Some("np-mock-node"), stack_bytes: .None }
+    let t = match std.sys.Thread.spawn(move arg, opts, { move a => np_mock_server_loop(move a) }) {
+        .Ok(th) => move th,
+        .Err(std.sys.Thread.SpawnError { arg: ret, error }) => {
+            np_release_mock_arg(move ret)
+            stop_flag.release()
+            std.sync.Shared.release_mutex(move state)
+            fail AppError.Http { msg: "spawn mock node failed: ${error.kind.message()}" }
+        },
+    }
+    (port, move stop_flag, move state, move t)
+}
+
+priv fn np_build_fixture_env(
+    tmp_dir: str,
+    slot: u64,
+) -> (
+    evloop.PublishedCell<StoreViews>,
+    evloop.PublishedCell<LiveMetaView>,
+    evloop.PublishedCell<EpochStaticView>,
+    std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    codec.Signature,
+    codec.Key,
+    codec.Key,
+) needs { std.sys.Fs } {
+    let store_dir = std.path.join(tmp_dir, "accounts")
+    let idx_dir = std.path.join(tmp_dir, "index")
+    let hist_dir = std.path.join(tmp_dir, "history")
+
+    let store = try { accounts.AccountStore.open(store_dir)? } catch {
+        _ => { assert false; accounts.AccountStore.empty(store_dir) }
+    }
+    let idx = try { index.IndexStore.open(idx_dir)? } catch {
+        _ => { assert false; index.IndexStore.empty(idx_dir) }
+    }
+    let hist = try { history.HistoryStore.open(hist_dir, 1u64)? } catch {
+        _ => { assert false; history.HistoryStore.empty(hist_dir) }
+    }
+
+    // Install one funded account in base store for `/v1/proof/account/:pubkey`.
+    let acct_key = np_test_key(0x31u8, 42u64)
+    let acct_val = codec.StoredAccount {
+        lamports: 123_456_789u64,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0u64,
+        data: [1u8, 2u8, 3u8, 4u8],
+    }
+    let sh = accounts.key_shard(acct_key)
+    let base_lth = hash.LtHash.identity()
+    base_lth.add_account(acct_key.bytes, acct_val.owner.bytes, acct_val.lamports, acct_val.executable, acct_val.data.view_of())
+    let _ = try store.write_base_shard(sh, [(acct_key, move acct_val)])
+    let _ = try store.commit_full_base(slot, base_lth)
+
+    // Build a real verifiable Tier-1 V3 block + tx proof for `slot`!
+    let leader_seed = [0x61u8; 32]
+    let tx_seed = [0x62u8; 32]
+    let (parent_proof, blk_proof, leaves, tx_sig, tx_raw) = np_build_verifiable_block_proof(slot, leader_seed, tx_seed)
+    let blk_hash = codec.Key { bytes: blk_proof.last_blockhash }
+
+    // Record the matching canonical block + tx in `HistoryStore`.
+    let _ = try hist.put_block(history.StoredBlockRecord {
+        slot,
+        parent_slot: slot - 1u64,
+        blockhash: blk_hash,
+        parent_blockhash: codec.Key { bytes: parent_proof.last_blockhash },
+        block_time: .Some(1_770_000_000i64),
+        block_height: 490_000u64,
+        total_tx_count: 1u32,
+        generation: 0u32,
+        txs: [history.StoredTxRecord { rank: 0u32, signature: tx_sig, raw_tx: move tx_raw, has_memo: false }],
+    }, [(acct_key, [0u32])])
+    let pfx: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 { pfx[i] = tx_sig.bytes[i] }
+    hist.record_peer_result("peer-a", slot, blk_hash, pfx, .None)
+    hist.record_peer_result("peer-b", slot, blk_hash, pfx, .None)
+
+    // Build epoch stakes & leader schedule for epoch of `slot`.
+    let es = bank.BankManifest.empty().epoch_schedule
+    let ep = bank.epoch_of_slot(es, slot)
+    let leader_kp = hash.ed25519_from_seed(leader_seed)
+    let leader_node = codec.Key { bytes: leader_kp.pubkey }
+    let vote_pk = np_test_key(0x51u8, 1u64)
+    let stakes_list: Vec<bank.EpochVoteStake> = [
+        bank.EpochVoteStake {
+            vote_pubkey: vote_pk,
+            node_pubkey: leader_node,
+            stake: 50_000_000_000u64,
+            bls_pubkey: .Some([0x11u8; 48]),
+        },
+    ]
+    let ep_stakes: Vec<(u64, Vec<bank.EpochVoteStake>)> = [(ep, stakes_list.view_of().to_vec())]
+    let bls_entries: Vec<proof.EpochValidatorEntry> = [
+        proof.EpochValidatorEntry {
+            vote_pubkey: vote_pk,
+            node_pubkey: leader_node,
+            stake: 50_000_000_000u64,
+            bls_pubkey: .Some([0x11u8; 48]),
+        },
+    ]
+    let active_bls = proof.collect_epoch_bls_validators(ep, bls_entries.view_of())
+
+    let bm = bank.BankManifest.empty()
+    bm.slot = slot
+    bm.epoch = ep
+    bm.blockhash = blk_hash
+    bm.block_height = 490_000u64
+    bm.epoch_schedule = es
+    bm.epoch_stakes = move ep_stakes
+
+    let first_s = bank.first_slot_in_epoch(es, ep)
+    let slots_ep = bank.slots_in_epoch(es, ep)
+    let sched = leaders.LeaderScheduleCache.from_epoch(ep, first_s, slots_ep, stakes_list.view_of())
+
+    let pstore = proof.ShredProofStore.new()
+    pstore.set_indexed_slot(slot)
+    let _ = pstore.put_block_proof(parent_proof)
+    let _ = pstore.put_block_proof(blk_proof)
+    let _ = pstore.put_shred_leaves_bytes(slot, proof.encode_shred_leaf_set_payload(leaves).view_of())
+
+    let exact_cm = tap.ExactState.new(slot, slot)
+    exact_cm.seed_full_accounts([acct_key])
+    let exact_mv = tap.ExactState.new(slot, slot)
+    exact_mv.seed_full_accounts([acct_key])
+
+    let fee_oracle = rpc_chain.FeeOracle.new()
+    fee_oracle.record_block(slot, .Some(1_770_000_000_000u64), 1u64, [rpc_chain.FeeTxSample { micro_lamports_per_cu: 5_000u64, writable_accounts: [acct_key] }])
+
+    let send_cfg = send.SendConfig.empty()
+    let cm = ChainMetaState {
+        exact: move exact_cm,
+        mirror: ExactMirror {
+            exact_slot: slot,
+            base_slot: slot,
+            full_slot: slot,
+            tip_slot: slot,
+            runtime_keys: [],
+            runtime_seen: Map.new(),
+            blocks_above_exact: [],
+            generation: 1u64,
+            spares: [],
+        },
+        bank_state: move bm,
+        sched: clone_leader_schedule_cache(sched),
+        active_bls: .Some(move active_bls),
+        recent_blocks: [],
+        fee_oracle: move fee_oracle,
+        proof_signer: proof.ProofSigner.from_seed([0x44u8; 32]),
+        proof_store: move pstore,
+        send_engine: send.SendEngine.new(send_cfg, send.JitoRelay.from_send_config(send_cfg)),
+        store_exact_slot: slot,
+        snapshot_status: "ready",
+        snapshot_last_error: .None,
+        snapshot_accounts_loaded: 1u64,
+        snapshot_bytes_loaded: 128u64,
+        first_slot: slot,
+        settled_slot: slot,
+        deadline_slot: slot,
+        hist_tip_slot: slot,
+        blocks_ingested: 1u64,
+        txs_ingested: 1u64,
+        early_slots_seen: 2u64,
+        early_batches_seen: 5u64,
+        early_entries_seen: 9u64,
+        slot_aborts_seen: 0u64,
+        cached_supply: .None,
+        absent_corrected_base: 0u64,
+        last_window: tap.LastWindow.empty(0u64),
+    }
+
+    let sv = StoreViews {
+        acct_view: store.view(),
+        idx_view: idx.snapshot_view(),
+        lthash_hex: proof.encode_hex(store.lthash().checksum()),
+    }
+    let mv_bm = bank.BankManifest.empty()
+    mv_bm.slot = slot
+    mv_bm.epoch = ep
+    mv_bm.blockhash = blk_hash
+    mv_bm.block_height = 490_000u64
+    mv_bm.epoch_schedule = es
+    let mv = LiveMetaView {
+        exact: move exact_mv,
+        bank_state: move mv_bm,
+        head_slot: slot,
+        exact_slot: slot,
+        base_slot: slot,
+        tip_slot: slot,
+        first_slot: slot,
+        settled_slot: slot,
+        deadline_slot: slot,
+        block_height: 490_000u64,
+        tx_count_total: 1u64,
+        latest_blockhash: .Some(blk_hash),
+        recent_blocks: [],
+        snapshot_status: "ready",
+        snapshot_last_error: .None,
+        snapshot_accounts_loaded: 1u64,
+        snapshot_bytes_loaded: 128u64,
+        blocks_ingested: 1u64,
+        txs_ingested: 1u64,
+        identity_b58: cm.proof_signer.pubkey_base58(),
+        lost_count: 0u64,
+        exact_covers_all: true,
+        exact_lists_exact: true,
+        exact_missing_block: .None,
+        exact_step_count: 0u64,
+        exact_contiguous_slot: slot,
+        exact_full_slot: slot,
+        heal_counters: tap.HealCounters {
+            accounts: 0u64, changed: 0u64, closed: 0u64, silent: 0u64,
+            silent_now: 0u64, as_before: 0u64, untold: 0u64, untold_example: .None,
+        },
+        absent_corrected: 0u64,
+        last_window: tap.LastWindow.empty(0u64),
+    }
+    let ev = EpochStaticView {
+        sched: move sched,
+        epoch_stakes: [(ep, move stakes_list)],
+    }
+
+    (
+        evloop.PublishedCell.new(move sv),
+        evloop.PublishedCell.new(move mv),
+        evloop.PublishedCell.new(move ev),
+        std.sync.Shared.new_mutex(move hist),
+        std.sync.Shared.new_mutex(move cm),
+        tx_sig,
+        acct_key,
+        leader_node,
+    )
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "node_proxy: Tier-1 proofs (/v1/proof/block/latest, block/:slot, tx/:sig, epoch, account) and local /v1/* routes" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-np-proofs-")?
+        defer tmp.close_quiet()
+
+        let slot: u64 = 500_010u64
+        let (stores_cell, meta_cell, sched_cell, hist_lock, chain_lock, tx_sig, acct_key, _leader) =
+            np_build_fixture_env(tmp.path(), slot)
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = ""
+        cfg.send_key = ""
+        let now_ms: u64 = 1_770_000_005_000u64
+
+        // 1. `GET /v1/proof/block/latest` AND `GET /state/v1/proof/block/latest` -> 200 + Tier-1 L1 header!
+        let paths_latest: [str; 2] = ["/v1/proof/block/latest", "/state/v1/proof/block/latest"]
+        for i in 0u64..2u64 {
+            let .Some(resp) = handle_v1_and_node_proxy_mt(
+                np_test_req("GET", paths_latest[i], "", [], []),
+                cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+            ) else { assert false; return }
+            assert resp.status == 200u16
+            assert resp.header(proof.PROOF_HEADER_TIER) == .Some(proof.PROOF_TIER_L1)
+            assert resp.header("access-control-allow-origin") == .Some("*")
+            let body = np_resp_json(resp)
+            assert json_field(body, "slot") == .Some(.Uint(slot))
+            assert json_field(body, "tier") == .Some(.Str(proof.PROOF_TIER_L1))
+        }
+
+        // 2. `GET /v1/proof/block/<slot>` (valid, invalid -> 400, missing -> 404)
+        let .Some(r_blk) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/proof/block/${slot}", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_blk.status == 200u16
+        assert r_blk.header(proof.PROOF_HEADER_TIER) == .Some(proof.PROOF_TIER_L1)
+        assert json_field(np_resp_json(r_blk), "slot") == .Some(.Uint(slot))
+
+        let .Some(r_bad_slot) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/proof/block/not-a-slot", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_bad_slot.status == 400u16
+
+        let .Some(r_miss_slot) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/proof/block/12345", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_miss_slot.status == 404u16
+
+        // 3. `GET /v1/proof/tx/<sig>` & `/state/v1/proof/tx/<sig>` -> 200 + Tier-1 L1 header!
+        let sig_b58 = codec.sig_to_base58(tx_sig)
+        let .Some(r_ptx) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/state/v1/proof/tx/${sig_b58}", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_ptx.status == 200u16
+        assert r_ptx.header(proof.PROOF_HEADER_TIER) == .Some(proof.PROOF_TIER_L1)
+        assert json_field(np_resp_json(r_ptx), "slot") == .Some(.Uint(slot))
+
+        // 4. `GET /v1/proof/epoch` & `/state/v1/proof/epoch` -> 200 with epoch validators + attestationPubkey
+        let .Some(r_ep) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/proof/epoch", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_ep.status == 200u16
+        let ep_j = np_resp_json(r_ep)
+        assert json_field(ep_j, "attestationPubkey") is .Some(.Str(_))
+
+        // 5. `GET /v1/proof/account/<pubkey>` -> 200 + Tier-2 header
+        let pk_b58 = codec.key_to_base58(acct_key)
+        let .Some(r_pa) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/proof/account/${pk_b58}", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_pa.status == 200u16
+        assert r_pa.header(proof.PROOF_HEADER_TIER) == .Some(proof.PROOF_TIER_ATTESTATION)
+
+        // 6. Local `/v1/slot`, `/v1/fees`, `/v1/schedule`, `/v1/blockhash`, `/v1/block/:slot`, `/v1/tx/:sig`
+        let .Some(r_slot) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/slot", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_slot.status == 200u16
+        assert json_field(np_resp_json(r_slot), "slot") == .Some(.Uint(slot))
+
+        let .Some(r_fees) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/fees", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_fees.status == 200u16
+
+        let .Some(r_sched) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/schedule", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_sched.status == 200u16
+
+        let .Some(r_bh) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/blockhash", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_bh.status == 200u16
+
+        let .Some(r_v1_blk) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/block/${slot}", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_v1_blk.status == 200u16
+
+        let .Some(r_v1_tx) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/tx/${sig_b58}", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_v1_tx.status == 200u16
+
+        // 7. Unknown non-`/state/*` route when `NODE_URL` is empty -> `.None` (caller returns 404)
+        //    AND `proxy_request_to_node_http` directly returns `404`!
+        let miss_mt = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/nodes", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        )
+        assert miss_mt is .None
+        let direct_404 = proxy_request_to_node_http(cfg, np_test_req("GET", "/nodes", "", [], []))
+        assert direct_404.status == 404u16
+    }
+}
+
+test "node_proxy: comprehensive route table (GET & POST) + alpenglow + pass-through proxy + X-Send-Key & CORS" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-np-table-")?
+        defer tmp.close_quiet()
+
+        let (port, stop_flag, mock_state, mock_thread) = np_start_mock_node(0u64, false)?
+        defer {
+            stop_flag.trigger()
+            let _ = mock_thread.join()
+            stop_flag.release()
+            std.sync.Shared.release_mutex(move mock_state)
+        }
+
+        let slot: u64 = 500_010u64
+        let (stores_cell, meta_cell, sched_cell, hist_lock, chain_lock, tx_sig, acct_key, _leader) =
+            np_build_fixture_env(tmp.path(), slot)
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let secret_key = "super-secret-node-key-999"
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = secret_key.clone()
+        let now_ms: u64 = 1_770_000_005_000u64
+        let sig_b58 = codec.sig_to_base58(tx_sig)
+        let pk_b58 = codec.key_to_base58(acct_key)
+
+        // 1. Every canonical `/v1/*` and `/state/v1/*` GET route (except local `/v1/trace/*`) must return 200!
+        let get_routes: Vec<str> = [
+            "/v1/slot", "/state/v1/slot",
+            "/v1/blockhash", "/state/v1/blockhash", "/blockhash",
+            "/v1/fees", "/state/v1/fees", "/market/rpc/fees",
+            "/v1/tip-floor", "/state/v1/tip-floor",
+            "/v1/schedule", "/state/v1/schedule",
+            "/v1/live", "/state/v1/live", "/live",
+            "/v1/overview", "/state/v1/overview", "/market/explorer/overview",
+            "/v1/tx/${sig_b58}", "/state/v1/tx/${sig_b58}",
+            "/v1/block/${slot}", "/state/v1/block/${slot}",
+            "/v1/shreds", "/state/v1/shreds",
+            "/v1/spec/status", "/state/v1/spec/status",
+            "/v1/physics", "/state/v1/physics", "/physics",
+            "/v1/physics/500001", "/state/v1/physics/500001", "/physics/500001",
+            "/v1/physics/500002", "/state/v1/physics/500002", // tests 404 -> overview fallback!
+            "/v1/alpenglow", "/state/v1/alpenglow", "/alpenglow",
+            "/v1/alpenglow/votes", "/state/v1/alpenglow/votes", "/alpenglow/votes",
+            "/v1/bankhash", "/state/v1/bankhash", "/market/bankhash",
+            "/v1/proof/epoch", "/state/v1/proof/epoch", "/market/rpc/epoch",
+            "/v1/proof/block/latest", "/state/v1/proof/block/latest",
+            "/v1/proof/block/${slot}", "/state/v1/proof/block/${slot}",
+            "/v1/proof/tx/${sig_b58}", "/state/v1/proof/tx/${sig_b58}",
+            "/v1/proof/account/${pk_b58}", "/state/v1/proof/account/${pk_b58}",
+            "/v1/zk/status", "/state/v1/zk/status",
+        ]
+        for i in 0u64..get_routes.len() {
+            let r_opt = handle_v1_and_node_proxy_mt(
+                np_test_req("GET", get_routes[i], "", [], []),
+                cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+            )
+            let .Some(resp) = move r_opt else {
+                assert false
+                return
+            }
+            assert resp.status == 200u16
+            assert resp.header("access-control-allow-origin") == .Some("*")
+        }
+
+        // Verify `GET /v1/alpenglow` merged both node response AND local SIMD-0357 BLS root!
+        let .Some(r_alp) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/alpenglow", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        let alp_j = np_resp_json(r_alp)
+        assert json_field(alp_j, "nodeReachable") == .Some(.Bool(true))
+        assert json_field(alp_j, "epochValidatorSetRoot") is .Some(.Str(_))
+        assert json_field(alp_j, "nodeAlpenglow") is .Some(.Object(_))
+
+        // Verify `GET /v1/bankhash` merged node SVM bankhash AND local BlockFooter!
+        let .Some(r_bh_merge) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/bankhash", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        let bh_j = np_resp_json(r_bh_merge)
+        assert json_field(bh_j, "svmReachable") == .Some(.Bool(true))
+        assert json_field(bh_j, "proofsStoredCount") == .Some(.Uint(2u64))
+
+        // 2. Public POST routes (`/v1/alpenglow`, `/state/v1/alpenglow`, `/v1/alpenglow/cert`,
+        //    `/state/v1/alpenglow/cert`, and allowlisted `POST /market/rpc/simulate`) proxy WITHOUT
+        //    attaching `cfg.send_key` AND strip any client-spoofed `X-Send-Key`!
+        let post_cases: [(str, str, str); 5] = [
+            ("/v1/alpenglow", "/alpenglow", "{\"op\":\"alp1\"}"),
+            ("/state/v1/alpenglow", "/alpenglow", "{\"op\":\"alp2\"}"),
+            ("/v1/alpenglow/cert", "/alpenglow/cert", "{\"op\":\"cert1\"}"),
+            ("/state/v1/alpenglow/cert", "/alpenglow/cert", "{\"op\":\"cert2\"}"),
+            ("/market/rpc/simulate", "/market/rpc/simulate", "{\"tx\":\"sim\"}"),
+        ]
+        for i in 0u64..5u64 {
+            let (req_path, exp_node_path, req_body) = post_cases[i]
+            let r_opt = handle_v1_and_node_proxy_mt(
+                np_test_req(
+                    "POST",
+                    req_path,
+                    "foo=bar",
+                    [("Content-Type", "application/json"), ("X-Send-Key", "spoofed-client-key")],
+                    std.bytes.of_str(req_body).view_of(),
+                ),
+                cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+            )
+            let .Some(resp) = move r_opt else {
+                assert false
+                return
+            }
+            assert resp.status == 200u16
+            assert resp.header("access-control-allow-origin") == .Some("*")
+            let j = np_resp_json(resp)
+            assert json_field(j, "proxied") == .Some(.Bool(true))
+            assert json_field(j, "method") == .Some(.Str("POST"))
+            assert json_field(j, "path") == .Some(.Str(exp_node_path.clone()))
+            assert json_field(j, "query") == .Some(.Str("foo=bar"))
+            assert json_field(j, "body") == .Some(.Str(req_body.clone()))
+            // Public pass-through MUST NOT attach `X-Send-Key` (neither `cfg.send_key` nor client spoof)!
+            assert json_field(j, "gotSendKey") == .Some(.Bool(false))
+        }
+
+        // 3. Allowlisted public GET pass-through (`/nodes?limit=5`) forwards verbatim with CORS & NO `X-Send-Key`!
+        let .Some(r_nodes) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/nodes", "limit=5", [("X-Send-Key", "spoofed-client-key")], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_nodes.status == 200u16
+        assert r_nodes.header("access-control-allow-origin") == .Some("*")
+        let nj = np_resp_json(r_nodes)
+        assert json_field(nj, "path") == .Some(.Str("/nodes"))
+        assert json_field(nj, "query") == .Some(.Str("limit=5"))
+        assert json_field(nj, "gotSendKey") == .Some(.Bool(false))
+
+        // 4. Verify `X-Send-Key` policy across every recorded hit:
+        //    - NEVER equals client-spoofed key.
+        //    - ONLY present on fixed read-only upstream GETs matching `origin/main` (`/alpenglow`,
+        //      `/market/bankhash`, `/physics`, `/physics/:slot`); STRICTLY `.None` on EVERY public
+        //      pass-through or POST route!
+        mock_state.with_mutex { ms =>
+            assert !ms.hits.is_empty()
+            for i in 0u64..ms.hits.len() {
+                let h = ms.hits[i]
+                assert h.send_key != .Some("spoofed-client-key")
+                let is_fixed_internal_get = h.method == "GET" && (
+                    h.path == "/alpenglow"
+                        || h.path == "/market/bankhash"
+                        || h.path == "/physics"
+                        || h.path.starts_with("/physics/")
+                )
+                if is_fixed_internal_get {
+                    assert h.send_key == .Some(secret_key.clone())
+                } else {
+                    assert h.send_key is .None
+                }
+            }
+        }
+
+        // 5. Redirects MUST NOT be followed (302 returned verbatim with CORS).
+        let .Some(r_redir) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/coin/redirect-trap", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_redir.status == 302u16
+        assert r_redir.header("location") == .Some("http://127.0.0.1:9/evil")
+
+        // 6. Unknown `/state/*` and `/state/v1/*` routes MUST return `.None` (NEVER proxied to `NODE_URL`!).
+        let state_miss = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/state/does-not-exist", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        )
+        assert state_miss is .None
+        let state_v1_miss = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/state/v1/bogus", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        )
+        assert state_v1_miss is .None
+    }
+}
+
+test "node_proxy: security refusal of /internal, /tap, traversal, and unknown /state/v1/* with zero NODE_URL hits" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-np-sec-")?
+        defer tmp.close_quiet()
+
+        let (port, stop_flag, mock_state, mock_thread) = np_start_mock_node(0u64, false)?
+        defer {
+            stop_flag.trigger()
+            let _ = mock_thread.join()
+            stop_flag.release()
+            std.sync.Shared.release_mutex(move mock_state)
+        }
+
+        let slot: u64 = 500_010u64
+        let (stores_cell, meta_cell, sched_cell, hist_lock, chain_lock, _tx_sig, _acct_key, _leader) =
+            np_build_fixture_env(tmp.path(), slot)
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = "critical-secret-key-do-not-leak"
+        let now_ms: u64 = 1_770_000_005_000u64
+
+        let blocked_cases: [(str, str); 24] = [
+            ("POST", "/internal/schedule"),
+            ("POST", "/internal/votor-epoch"),
+            ("GET", "/internal/cluster-nodes"),
+            ("GET", "/internal"),
+            ("GET", "/tap"),
+            ("GET", "/tap/early"),
+            ("GET", "/pipe"),
+            ("POST", "/send"),
+            ("GET", "/market/results/500010"),
+            ("POST", "/market/rpc/accounts"),
+            ("POST", "/market/rpc/seed"),
+            ("GET", "/v1/../internal/schedule"),
+            ("POST", "/v1/../internal/votor-epoch"),
+            ("GET", "/v1/%2e%2e/internal/schedule"),
+            ("GET", "/v1/%2E%2E/tap"),
+            ("GET", "/v1/alpenglow%2f..%2f..%2finternal/schedule"),
+            ("GET", "/v1/alpenglow%2F..%2F..%2Ftap"),
+            ("GET", "//internal/schedule"),
+            ("GET", "/v1\\..\\internal\\schedule"),
+            ("GET", "/v1/alpenglow%00"),
+            ("GET", "/state/v1/bogus"),
+            ("POST", "/state/v1/bogus"),
+            ("GET", "/state/does-not-exist"),
+            ("GET", "/v1/bogus"),
+        ]
+        for i in 0u64..24u64 {
+            let (m, p) = blocked_cases[i]
+            let r_mt = handle_v1_and_node_proxy_mt(
+                np_test_req(m, p, "from=1&to=2", [("X-Send-Key", "attacker-key")], b"{}"),
+                cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+            )
+            assert r_mt is .None
+        }
+
+        // Direct proxy helper MUST also refuse every sensitive/traversal path with 404 without hitting NODE_URL!
+        let direct_blocked: [str; 8] = [
+            "/internal/schedule",
+            "/internal/votor-epoch",
+            "/tap",
+            "/v1/../internal/schedule",
+            "/market/results/1",
+            "/market/rpc/accounts",
+            "/state/v1/bogus",
+            "//tap",
+        ]
+        for i in 0u64..8u64 {
+            let resp = proxy_request_to_node_http(cfg, np_test_req("POST", direct_blocked[i], "", [], b"{}"))
+            assert resp.status == 404u16
+        }
+
+        // ZERO requests may have reached the mock NODE_URL server and ZERO X-Send-Key leaked!
+        mock_state.with_mutex { ms =>
+            assert ms.hits.is_empty()
+        }
+    }
+}
+
+test "node_proxy: proxied HEAD with Content-Length > 0 or Transfer-Encoding: chunked returns 200 (not 502)" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-np-head-")?
+        defer tmp.close_quiet()
+
+        let (port, stop_flag, mock_state, mock_thread) = np_start_mock_node(0u64, false)?
+        defer {
+            stop_flag.trigger()
+            let _ = mock_thread.join()
+            stop_flag.release()
+            std.sync.Shared.release_mutex(move mock_state)
+        }
+
+        let slot: u64 = 500_010u64
+        let (stores_cell, meta_cell, sched_cell, hist_lock, chain_lock, _tx_sig, _acct_key, _leader) =
+            np_build_fixture_env(tmp.path(), slot)
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = "head-secret-key"
+        let now_ms: u64 = 1_770_000_005_000u64
+
+        // 1. HEAD with Content-Length: 42 (no body bytes per RFC 9110 section 9.3.2) -> 200!
+        let .Some(r_cl) = handle_v1_and_node_proxy_mt(
+            np_test_req("HEAD", "/nodes", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_cl.status == 200u16
+        assert r_cl.body.is_empty()
+        assert r_cl.header("content-type") == .Some("application/json")
+        assert r_cl.header("etag") == .Some("\"head-cl\"")
+        assert r_cl.header("access-control-allow-origin") == .Some("*")
+
+        // 2. HEAD with Transfer-Encoding: chunked (no body bytes) -> 200!
+        let .Some(r_chk) = handle_v1_and_node_proxy_mt(
+            np_test_req("HEAD", "/coins", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_chk.status == 200u16
+        assert r_chk.body.is_empty()
+        assert r_chk.header("etag") == .Some("\"head-chunked\"")
+        assert r_chk.header("access-control-allow-origin") == .Some("*")
+
+        // 3. HEAD with Content-Length > max_body (still bodyless!) -> 200!
+        let .Some(r_big_cl) = handle_v1_and_node_proxy_mt(
+            np_test_req("HEAD", "/finality", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_big_cl.status == 200u16
+        assert r_big_cl.body.is_empty()
+
+        // Confirm mock node received all 3 HEADs with NO X-Send-Key!
+        mock_state.with_mutex { ms =>
+            assert ms.hits.len() == 3u64
+            for i in 0u64..3u64 {
+                assert ms.hits[i].method == "HEAD"
+                assert ms.hits[i].send_key is .None
+            }
+        }
+    }
+}
+
+test "node_proxy: /v1/trace/* stays local (never proxies to NODE_URL) and /v1/physics/:slot shares one timeout deadline" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-np-trace-phys-")?
+        defer tmp.close_quiet()
+
+        let (port, stop_flag, mock_state, mock_thread) = np_start_mock_node(0u64, false)?
+        defer {
+            stop_flag.trigger()
+            let _ = mock_thread.join()
+            stop_flag.release()
+            std.sync.Shared.release_mutex(move mock_state)
+        }
+
+        let slot: u64 = 500_010u64
+        let (stores_cell, meta_cell, sched_cell, hist_lock, chain_lock, tx_sig, _acct_key, _leader) =
+            np_build_fixture_env(tmp.path(), slot)
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = "trace-secret-key"
+        let now_ms: u64 = 1_770_000_005_000u64
+        let sig_b58 = codec.sig_to_base58(tx_sig)
+
+        // 1. `/v1/trace/:sig` & `/state/v1/trace/:sig` MUST execute locally -> 422 PRESTATE_UNAVAILABLE (0 node hits!)
+        let .Some(r_tr1) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/trace/${sig_b58}", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_tr1.status == 422u16
+        assert json_field(np_resp_json(r_tr1), "code") == .Some(.Str("PRESTATE_UNAVAILABLE"))
+
+        let .Some(r_tr2) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/state/v1/trace/${sig_b58}", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_tr2.status == 422u16
+
+        // 2. `POST /v1/trace/replay` & `POST /state/v1/trace/replay` MUST execute locally (400 / 503, 0 node hits!)
+        let .Some(r_rep_bad) = handle_v1_and_node_proxy_mt(
+            np_test_req("POST", "/v1/trace/replay", "", [("Content-Type", "application/json")], b"{}"),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_rep_bad.status == 400u16
+
+        let .Some(r_rep_local) = handle_v1_and_node_proxy_mt(
+            np_test_req("POST", "/state/v1/trace/replay", "", [("Content-Type", "application/json")], b"{\"signature\":\"abc\"}"),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_rep_local.status == 503u16
+
+        mock_state.with_mutex { ms =>
+            assert ms.hits.is_empty()
+        }
+
+        // 3. `/v1/physics/:slot` fallback shares ONE single timeout deadline across primary + fallback!
+        //    Mock `/physics/500099` sleeps 150ms then 404s; mock `/physics` sleeps 500ms.
+        //    With total budget 250ms, fallback only gets ~100ms remaining -> returns 404 within ~250ms (well under 450ms)!
+        mock_state.with_mutex { mut ms =>
+            ms.slow_physics_fallback = true
+        }
+        let t0 = std.perf.now_ns()
+        let r_phys = np_handle_v1_physics_with_timeout(
+            cfg,
+            np_test_req("GET", "/v1/physics/500099", "", [], []),
+            .Some(500_099u64),
+            250u64,
+        )
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        assert r_phys.status == 404u16
+        assert elapsed_ms < 450u64
+    }
+}
+
+test "node_proxy: unverified finalized /v1/tx/:sig and /v1/block/:slot NEVER get immutable Cache-Control" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-np-cache-")?
+        defer tmp.close_quiet()
+
+        let base_slot: u64 = 500_010u64
+        let (stores_cell, meta_cell, sched_cell, hist_lock, chain_lock, ver_sig, acct_key, _leader) =
+            np_build_fixture_env(tmp.path(), base_slot)
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        // Add a second block at `base_slot + 1` with an UNVERIFIED tx (zero peer confirmations!)
+        // and a third block at `base_slot + 2` with a VERIFIED tx (parent `base_slot + 1` present),
+        // then advance tip by > 2_500 slots so all three are finalized AND beyond `ENGINE_TOLD_WITHIN_SLOTS`!
+        let unver_slot = base_slot + 1u64
+        let ver_slot2 = base_slot + 2u64
+        let (unver_sig, unver_raw) = np_build_signed_legacy_tx([0x73u8; 32], b"unverified-tx")
+        let (ver_sig2, ver_raw2) = np_build_signed_legacy_tx([0x74u8; 32], b"verified-tx-2")
+        let tip_slot = base_slot + 2_500u64
+        hist_lock.with_mutex { mut hist =>
+            let ver_bh = hist.blockhash_at(base_slot) ?? np_test_key(0x11u8, base_slot)
+            let unver_bh = np_test_key(0x12u8, unver_slot)
+            let _ = try hist.put_block(history.StoredBlockRecord {
+                slot: unver_slot,
+                parent_slot: base_slot,
+                blockhash: unver_bh,
+                parent_blockhash: ver_bh,
+                block_time: .Some(1_770_000_001i64),
+                block_height: 490_001u64,
+                total_tx_count: 1u32,
+                generation: 0u32,
+                txs: [history.StoredTxRecord { rank: 0u32, signature: unver_sig, raw_tx: move unver_raw, has_memo: false }],
+            }, [(acct_key, [0u32])])
+            let ver_bh2 = np_test_key(0x14u8, ver_slot2)
+            let _ = try hist.put_block(history.StoredBlockRecord {
+                slot: ver_slot2,
+                parent_slot: unver_slot,
+                blockhash: ver_bh2,
+                parent_blockhash: unver_bh,
+                block_time: .Some(1_770_000_002i64),
+                block_height: 490_002u64,
+                total_tx_count: 1u32,
+                generation: 0u32,
+                txs: [history.StoredTxRecord { rank: 0u32, signature: ver_sig2, raw_tx: move ver_raw2, has_memo: false }],
+            }, [(acct_key, [0u32])])
+            let pfx2: [u8; 20] = [0u8; 20]
+            for i in 0u64..20u64 { pfx2[i] = ver_sig2.bytes[i] }
+            hist.record_peer_result("peer-a", ver_slot2, ver_bh2, pfx2, .None)
+            hist.record_peer_result("peer-b", ver_slot2, ver_bh2, pfx2, .None)
+            let tip_bh = np_test_key(0x13u8, tip_slot)
+            let _ = try hist.put_block(history.StoredBlockRecord {
+                slot: tip_slot,
+                parent_slot: ver_slot2,
+                blockhash: tip_bh,
+                parent_blockhash: ver_bh2,
+                block_time: .Some(1_770_002_500i64),
+                block_height: 492_500u64,
+                total_tx_count: 0u32,
+                generation: 0u32,
+                txs: [],
+            }, [])
+        }
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = ""
+        cfg.send_key = ""
+        let now_ms: u64 = 1_770_002_600_000u64
+
+        // 1. Unverified finalized `/v1/tx/:sig` -> 200 OK, execVerified == false, status == "unknown",
+        //    and Cache-Control MUST be `"no-store"` (NEVER `"immutable"`)!
+        let unver_b58 = codec.sig_to_base58(unver_sig)
+        let .Some(r_unver_tx) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/tx/${unver_b58}", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_unver_tx.status == 200u16
+        let utx_j = np_resp_json(r_unver_tx)
+        assert json_field(utx_j, "execVerified") == .Some(.Bool(false))
+        assert json_field(utx_j, "status") == .Some(.Str("unknown"))
+        assert r_unver_tx.header("cache-control") == .Some("no-store")
+
+        // 2. Unverified finalized `/v1/block/:slot` -> 200 OK, Cache-Control MUST be `"no-store"`!
+        let .Some(r_unver_blk) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/block/${unver_slot}", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_unver_blk.status == 200u16
+        assert r_unver_blk.header("cache-control") == .Some("no-store")
+
+        // 3. Verified lasting finalized `/v1/tx/:sig` & `/v1/block/:slot` -> 200 OK,
+        //    and Cache-Control IS `"public, max-age=60, s-maxage=86400, immutable"`!
+        let ver_b58 = codec.sig_to_base58(ver_sig)
+        let .Some(r_ver_tx) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/tx/${ver_b58}", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_ver_tx.status == 200u16
+        let vtx_j = np_resp_json(r_ver_tx)
+        assert json_field(vtx_j, "execVerified") == .Some(.Bool(true))
+        assert json_field(vtx_j, "status") == .Some(.Str("ok"))
+        assert r_ver_tx.header("cache-control") == .Some("public, max-age=60, s-maxage=86400, immutable")
+
+        let .Some(r_ver_blk) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/block/${ver_slot2}", "", [], []),
+            cfg, now_ms, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert r_ver_blk.status == 200u16
+        assert r_ver_blk.header("cache-control") == .Some("public, max-age=60, s-maxage=86400, immutable")
+    }
+}
+
+test "node_proxy: bounded timeout (502), oversized body rejection (502), and secret-free error responses" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-np-bounds-")?
+        defer tmp.close_quiet()
+
+        // 1. Stalled node times out cleanly within bounded timeout -> 502 without leaking SEND_KEY.
+        let (stall_port, stall_stop, stall_state, stall_thread) = np_start_mock_node(1_500u64, false)?
+        defer {
+            stall_stop.trigger()
+            let _ = stall_thread.join()
+            stall_stop.release()
+            std.sync.Shared.release_mutex(move stall_state)
+        }
+        let cfg_stall = ServerConfig.default_with_dir(tmp.path())
+        cfg_stall.node_url = "http://127.0.0.1:${stall_port}"
+        cfg_stall.send_key = "top-secret-never-echo-123"
+        let r_timeout = proxy_request_to_node_http_bounded(
+            cfg_stall,
+            np_test_req("GET", "/live", "", [], []),
+            .None,
+            150u64,
+            1_048_576u64,
+        )
+        assert r_timeout.status == 502u16
+        assert r_timeout.header("access-control-allow-origin") == .Some("*")
+        let err_text = match try std.bytes.to_str(r_timeout.body.view_of()) {
+            .Ok(s) => move s,
+            .Err(_) => "",
+        }
+        assert !err_text.contains("top-secret-never-echo-123")
+
+        // 2. Oversized Content-Length (> cap) rejected before allocating -> 502.
+        let (big_port, big_stop, big_state, big_thread) = np_start_mock_node(0u64, true)?
+        defer {
+            big_stop.trigger()
+            let _ = big_thread.join()
+            big_stop.release()
+            std.sync.Shared.release_mutex(move big_state)
+        }
+        let cfg_big = ServerConfig.default_with_dir(tmp.path())
+        cfg_big.node_url = "http://127.0.0.1:${big_port}"
+        cfg_big.send_key = "top-secret-never-echo-123"
+        let r_big = proxy_request_to_node_http_bounded(
+            cfg_big,
+            np_test_req("GET", "/live", "", [], []),
+            .None,
+            2_000u64,
+            65_536u64,
+        )
+        assert r_big.status == 502u16
+        assert r_big.header("access-control-allow-origin") == .Some("*")
+
+        // 3. Invalid NODE_URL -> 503 with CORS, never hangs.
+        let cfg_bad = ServerConfig.default_with_dir(tmp.path())
+        cfg_bad.node_url = "https://not-allowed.example"
+        let r_bad = proxy_request_to_node_http(cfg_bad, np_test_req("GET", "/live", "", [], []))
+        assert r_bad.status == 503u16
+        assert r_bad.header("access-control-allow-origin") == .Some("*")
+    }
+}
+
+test "node_proxy: IPv6 bracketed Host formatting and client X-Send-Key stripping" {
+    let .Ok(ep6) = parse_live_node_url("http://[::1]:8080/node") else {
+        assert false
+        return
+    }
+    let wire_res = try np_build_request_bytes(
+        ep6,
+        "POST",
+        ep6.path_for("/alpenglow/cert?x=1"),
+        [("Content-Type", "application/json"), ("X-Send-Key", "spoofed-key")],
+        b"{\"k\":1}",
+        "real-node-key",
+    )
+    let .Ok(wire) = move wire_res else {
+        assert false
+        return
+    }
+    let text = match try std.bytes.to_str(wire.view_of()) {
+        .Ok(s) => move s,
+        .Err(_) => "",
+    }
+    assert text.starts_with("POST /node/alpenglow/cert?x=1 HTTP/1.1\r\n")
+    assert text.contains("Host: [::1]:8080\r\n")
+    assert text.contains("X-Send-Key: real-node-key\r\n")
+    assert !text.contains("spoofed-key")
+    assert text.contains("Content-Type: application/json\r\n")
+    assert text.contains("Content-Length: 7\r\n")
+}

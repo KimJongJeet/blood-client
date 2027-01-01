@@ -1,0 +1,1328 @@
+namespace accounts
+
+fn make_key_in_shard(shard: u64, seq: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = ((shard >> 2u64) & 0xffu64).to_u8()
+    b[1] = (((shard & 3u64) << 6u64) | ((seq >> 24u64) & 0x3fu64)).to_u8()
+    b[2] = ((seq >> 16u64) & 0xffu64).to_u8()
+    b[3] = ((seq >> 8u64) & 0xffu64).to_u8()
+    b[4] = (seq & 0xffu64).to_u8()
+    b[31] = ((seq * 37u64 + 13u64) & 0xffu64).to_u8()
+    codec.Key { bytes: b }
+}
+
+fn make_colliding_prefix_key(shard: u64, tail_seq: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    // All keys share the exact same first 8 bytes (bytes[0..8]).
+    b[0] = ((shard >> 2u64) & 0xffu64).to_u8()
+    b[1] = (((shard & 3u64) << 6u64) | 0x2au64).to_u8()
+    b[2] = 0x11u8
+    b[3] = 0x22u8
+    b[4] = 0x33u8
+    b[5] = 0x44u8
+    b[6] = 0x55u8
+    b[7] = 0x66u8
+    // Differ only after byte 8.
+    std.bytes.store_u64_be_slice(mut b, 24u64, tail_seq)
+    codec.Key { bytes: b }
+}
+
+fn make_owner(tag: u8) -> codec.Key {
+    let b: [u8; 32] = [tag; 32]
+    codec.Key { bytes: b }
+}
+
+fn make_compressible_data(len: u64, tag: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        // Token-account-like structure: mostly zeros with repeating header/tail tags.
+        if i < 8u64 || i + 8u64 >= len {
+            out.push(((i.to_u8()).wrapping_add(tag)))
+        } else {
+            out.push(0u8)
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn make_pseudo_random_data(len: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let state: u64 = seed ^ 0x9e37_79b9_7f4a_7c15u64
+    let i: u64 = 0u64
+    while i < len {
+        state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        out.push(((state >> 32u64) & 0xffu64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+fn make_account(lamports: u64, owner_tag: u8, executable: bool, rent_epoch: u64, data: Vec<u8>) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports,
+        owner: make_owner(owner_tag),
+        executable,
+        rent_epoch,
+        data: std.slice.to_vec(data.view_of()),
+    }
+}
+
+fn lthash_of_pairs(rows: [(codec.Key, codec.StoredAccount)]) -> hash.LtHash {
+    let h: hash.LtHash = hash.LtHash.identity()
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if rows[i].1.lamports > 0u64 {
+            h.add_account(
+                rows[i].0.bytes,
+                rows[i].1.owner.bytes,
+                rows[i].1.lamports,
+                rows[i].1.executable,
+                rows[i].1.data.view_of(),
+            )
+        }
+        i += 1u64
+    }
+    h
+}
+
+fn flip_one_bit_lthash(h: hash.LtHash) -> hash.LtHash {
+    let out: hash.LtHash = clone_lthash(h)
+    out.limbs[511] = out.limbs[511] ^ 1u16
+    out
+}
+
+test "accounts interface skeleton and 10-bit key_shard distribution" {
+    assert key_shard(codec.Key.zero()) == 0u64
+    let sh: u64 = 0u64
+    while sh < BASE_SHARDS {
+        let k: codec.Key = make_key_in_shard(sh, sh * 17u64 + 3u64)
+        assert key_shard(k) == sh
+        sh += 1u64
+    }
+    let max_key = codec.Key { bytes: [0xffu8; 32] }
+    assert key_shard(max_key) == 1023u64
+}
+
+test "base shard multi-page write, LZ4 pages, 1-read lookup, missing keys, and reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-base-mp-")?
+        defer tmp.close_quiet()
+
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        let target_shard: u64 = 42u64
+
+        // Build 320 accounts in shard 42 totaling > 80 KiB (spans >= 5 16 KiB pages).
+        // Deliberately push in reverse order + include a duplicate key and a 0-lamport key.
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+        let expected: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+        let i: u64 = 320u64
+        while i > 0u64 {
+            i -= 1u64
+            let seq: u64 = (i + 1u64) * 10u64
+            let k: codec.Key = make_key_in_shard(target_shard, seq)
+            let data: Vec<u8> = if (i % 3u64) == 0u64 {
+                make_compressible_data(165u64, (i & 255u64).to_u8())
+            } else if (i % 3u64) == 1u64 {
+                make_pseudo_random_data(220u64, i + 100u64)
+            } else {
+                Vec.new<u8>()
+            }
+            let acc = make_account(1_000_000u64 + i * 777u64, (i % 11u64 + 1u64).to_u8(), (i % 7u64) == 0u64, 500u64 + i, data)
+            rows.push((k, clone_stored_account(acc)))
+            expected.push((k, move acc))
+        }
+        // Add an extra zero-lamport entry (must be skipped) and overwrite seq=100 (last wins).
+        let zero_key: codec.Key = make_key_in_shard(target_shard, 99999u64)
+        rows.push((zero_key, make_account(0u64, 1u8, false, 0u64, Vec.new<u8>())))
+
+        let expected_lthash: hash.LtHash = lthash_of_pairs(expected.view_of())
+
+        store.write_base_shard(target_shard, rows)?
+        assert store.shard_page_count(target_shard) >= 4u64
+        store.commit_full_base(1000u64, expected_lthash)?
+        assert store.exact_slot() == 1000u64
+        assert store.base_slot() == 1000u64
+        assert store.lthash() == expected_lthash
+        assert store.verify_full_lthash()? == expected_lthash
+
+        // Verify every live key across all pages.
+        let j: u64 = 0u64
+        while j < expected.len() {
+            let got: Option<codec.StoredAccount> = store.get(expected[j].0)?
+            assert got is .Some(_)
+            if got is .Some(g) {
+                assert stored_account_eq(g, expected[j].1)
+            }
+            j += 1u64
+        }
+
+        // Verify missing keys: before first key, between keys, after last key, zero-lamport key, empty shard.
+        assert store.get(make_key_in_shard(target_shard, 1u64))? is .None
+        assert store.get(make_key_in_shard(target_shard, 55u64))? is .None
+        assert store.get(make_key_in_shard(target_shard, 999_999u64))? is .None
+        assert store.get(zero_key)? is .None
+        assert store.get(make_key_in_shard(100u64, 10u64))? is .None
+
+        // Reopen from disk and verify page index rebuild + lookups + full LtHash!
+        let reopened: AccountStore = AccountStore.open(tmp.path())?
+        assert reopened.exact_slot() == 1000u64
+        assert reopened.base_slot() == 1000u64
+        assert reopened.shard_page_count(target_shard) == store.shard_page_count(target_shard)
+        assert reopened.lthash() == expected_lthash
+        assert reopened.verify_full_lthash()? == expected_lthash
+
+        let r_check: u64 = 0u64
+        while r_check < expected.len() {
+            let got: Option<codec.StoredAccount> = reopened.get(expected[r_check].0)?
+            assert got is .Some(_)
+            if got is .Some(g) {
+                assert stored_account_eq(g, expected[r_check].1)
+            }
+            r_check += 1u64
+        }
+    }
+}
+
+test "base shard 8-byte key prefix collision across multiple pages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-prefix-coll-")?
+        defer tmp.close_quiet()
+
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        let shard: u64 = 777u64
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+        let expected: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+
+        // 240 accounts all sharing the EXACT SAME first 8 bytes across >= 3 pages.
+        let i: u64 = 0u64
+        while i < 240u64 {
+            let k: codec.Key = make_colliding_prefix_key(shard, (i + 1u64) * 2u64)
+            let acc = make_account(50_000u64 + i, 3u8, false, 10u64, make_compressible_data(165u64, (i & 255u64).to_u8()))
+            rows.push((k, clone_stored_account(acc)))
+            expected.push((k, move acc))
+            i += 1u64
+        }
+        let expected_lth: hash.LtHash = lthash_of_pairs(expected.view_of())
+        store.write_base_shard(shard, rows)?
+        assert store.shard_page_count(shard) >= 3u64
+        store.commit_full_base(50u64, expected_lth)?
+
+        // Lookup every single colliding-prefix key (including keys at page start & end).
+        let j: u64 = 0u64
+        while j < expected.len() {
+            let got: Option<codec.StoredAccount> = store.get(expected[j].0)?
+            assert got is .Some(_)
+            if got is .Some(g) {
+                assert stored_account_eq(g, expected[j].1)
+            }
+            // Odd tail_seq between existing even keys must not be found.
+            let missing_k: codec.Key = make_colliding_prefix_key(shard, (j + 1u64) * 2u64 + 1u64)
+            assert store.get(missing_k)? is .None
+            j += 1u64
+        }
+        assert store.get(make_colliding_prefix_key(shard, 1u64))? is .None
+        assert store.verify_full_lthash()? == expected_lth
+    }
+}
+
+test "multi-shard base distribution and commit_full_base rejects bad LtHash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-multishard-")?
+        defer tmp.close_quiet()
+
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        let all_rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+
+        // Populate 32 spread-out shards including shard 0 and shard 1023.
+        let idx: u64 = 0u64
+        while idx < 32u64 {
+            let shard: u64 = if idx == 31u64 { 1023u64 } else { idx * 31u64 }
+            let shard_rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+            let r: u64 = 0u64
+            while r < 4u64 {
+                let k: codec.Key = make_key_in_shard(shard, r + 1u64)
+                let acc = make_account(10_000u64 + shard * 100u64 + r, 2u8, false, 7u64, make_pseudo_random_data(32u64, shard * 10u64 + r))
+                shard_rows.push((k, clone_stored_account(acc)))
+                all_rows.push((k, move acc))
+                r += 1u64
+            }
+            store.write_base_shard(shard, shard_rows)?
+            idx += 1u64
+        }
+
+        let true_lth: hash.LtHash = lthash_of_pairs(all_rows.view_of())
+        let bad_lth: hash.LtHash = flip_one_bit_lthash(true_lth)
+
+        // Commit with 1-bit wrong LtHash must fail and leave exact_slot == 0.
+        let refused: bool = try {
+            store.commit_full_base(200u64, bad_lth)?
+            false
+        } catch {
+            AccountsError.LtHashMismatch { .. } => true,
+            _ => false,
+        }
+        assert refused
+        assert store.exact_slot() == 0u64
+
+        // Commit with exact LtHash succeeds.
+        store.commit_full_base(200u64, true_lth)?
+        assert store.exact_slot() == 200u64
+        assert store.verify_full_lthash()? == true_lth
+
+        // Wrong shard key rejected cleanly in write_base_shard.
+        let wrong_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (make_key_in_shard(5u64, 1u64), make_account(100u64, 1u8, false, 0u64, Vec.new<u8>())),
+        ]
+        let bad_shard_err: bool = try {
+            store.write_base_shard(6u64, wrong_rows)?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert bad_shard_err
+    }
+}
+
+test "apply_layer SIMD-0215 LtHash verification and zero-mutation refusal on 1-bit mismatch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-lthash-")?
+        defer tmp.close_quiet()
+
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        let k1: codec.Key = make_key_in_shard(10u64, 1u64)
+        let k2: codec.Key = make_key_in_shard(10u64, 2u64)
+        let k3: codec.Key = make_key_in_shard(20u64, 1u64)
+
+        let a1_v1 = make_account(1000u64, 1u8, false, 1u64, make_pseudo_random_data(40u64, 1u64))
+        let a2_v1 = make_account(2000u64, 2u8, true, 2u64, make_pseudo_random_data(64u64, 2u64))
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k1, clone_stored_account(a1_v1)),
+            (k2, clone_stored_account(a2_v1)),
+        ]
+        let base_lth: hash.LtHash = lthash_of_pairs(base_rows.view_of())
+        store.write_base_shard(10u64, base_rows)?
+        store.commit_full_base(100u64, base_lth)?
+
+        // Layer 1 (slot 110): update k1, close k2, open k3.
+        let a1_v2 = make_account(1500u64, 1u8, false, 3u64, make_pseudo_random_data(80u64, 11u64))
+        let a3_v1 = make_account(9999u64, 5u8, false, 4u64, make_compressible_data(165u64, 9u8))
+        let lth_110: hash.LtHash = clone_lthash(base_lth)
+        lth_110.sub_account(k1.bytes, a1_v1.owner.bytes, a1_v1.lamports, a1_v1.executable, a1_v1.data.view_of())
+        lth_110.add_account(k1.bytes, a1_v2.owner.bytes, a1_v2.lamports, a1_v2.executable, a1_v2.data.view_of())
+        lth_110.sub_account(k2.bytes, a2_v1.owner.bytes, a2_v1.lamports, a2_v1.executable, a2_v1.data.view_of())
+        lth_110.add_account(k3.bytes, a3_v1.owner.bytes, a3_v1.lamports, a3_v1.executable, a3_v1.data.view_of())
+
+        let rep1: LayerApplyReport = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 110u64,
+            changes: [
+                AccountChange { key: k1, account: .Some(clone_stored_account(a1_v2)) },
+                AccountChange { key: k2, account: .None },
+                AccountChange { key: k3, account: .Some(clone_stored_account(a3_v1)) },
+            ],
+            expected_lthash: .Some(clone_lthash(lth_110)),
+        })?
+        assert rep1.slot == 110u64
+        assert rep1.changed_count == 2u64
+        assert rep1.closed_count == 1u64
+        assert std.bytes.eq(rep1.lthash_checksum, lth_110.checksum())
+        assert store.exact_slot() == 110u64
+        assert store.lthash() == lth_110
+        assert store.verify_full_lthash()? == lth_110
+
+        // Layer 2 (slot 120) with 1-bit flipped expected_lthash -> MUST REFUSE with ZERO mutation!
+        let a1_bad = make_account(9_999_999u64, 9u8, true, 99u64, make_pseudo_random_data(100u64, 99u64))
+        let lth_120_true: hash.LtHash = clone_lthash(lth_110)
+        lth_120_true.sub_account(k1.bytes, a1_v2.owner.bytes, a1_v2.lamports, a1_v2.executable, a1_v2.data.view_of())
+        lth_120_true.add_account(k1.bytes, a1_bad.owner.bytes, a1_bad.lamports, a1_bad.executable, a1_bad.data.view_of())
+        let lth_120_flipped: hash.LtHash = flip_one_bit_lthash(lth_120_true)
+
+        let log_len_before: u64 = store.log_index_len()
+        let mismatch_refused: bool = try {
+            let _ = store.apply_layer(LayerBatch {
+                base_slot: 100u64,
+                slot: 120u64,
+                changes: [
+                    AccountChange { key: k1, account: .Some(clone_stored_account(a1_bad)) },
+                    AccountChange { key: k3, account: .None },
+                ],
+                expected_lthash: .Some(clone_lthash(lth_120_flipped)),
+            })?
+            false
+        } catch {
+            AccountsError.LtHashMismatch { expected, actual } => {
+                assert std.bytes.eq(expected, lth_120_flipped.checksum())
+                assert !std.bytes.eq(expected, actual)
+                true
+            },
+            _ => false,
+        }
+        assert mismatch_refused
+
+        // Verify ZERO state mutation in memory AND on disk.
+        assert store.exact_slot() == 110u64
+        assert store.lthash() == lth_110
+        assert store.log_index_len() == log_len_before
+        assert store.verify_full_lthash()? == lth_110
+        if store.get(k1)? is .Some(g1) {
+            assert stored_account_eq(g1, a1_v2)
+        } else {
+            assert false
+        }
+        assert store.get(k2)? is .None
+        if store.get(k3)? is .Some(g3) {
+            assert stored_account_eq(g3, a3_v1)
+        } else {
+            assert false
+        }
+
+        // Stale layer checks (slot <= exact_slot, base_slot < store.base_slot).
+        let stale_slot: bool = try {
+            let _ = store.apply_layer(LayerBatch {
+                base_slot: 100u64,
+                slot: 110u64,
+                changes: [],
+                expected_lthash: .None,
+            })?
+            false
+        } catch {
+            AccountsError.StaleLayer { .. } => true,
+            _ => false,
+        }
+        assert stale_slot
+
+        let stale_base: bool = try {
+            let _ = store.apply_layer(LayerBatch {
+                base_slot: 99u64,
+                slot: 120u64,
+                changes: [],
+                expected_lthash: .None,
+            })?
+            false
+        } catch {
+            AccountsError.StaleLayer { .. } => true,
+            _ => false,
+        }
+        assert stale_base
+
+        // Reopen confirms rejected layer left zero on-disk effects.
+        let reopened: AccountStore = AccountStore.open(tmp.path())?
+        assert reopened.exact_slot() == 110u64
+        assert reopened.lthash() == lth_110
+        assert reopened.verify_full_lthash()? == lth_110
+    }
+}
+
+test "account lifecycle: open -> update -> close (None & 0 lamports) -> reopen with LtHash proof at every step" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-lifecycle-")?
+        defer tmp.close_quiet()
+
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        store.commit_full_base(10u64, hash.LtHash.identity())?
+        assert store.verify_full_lthash()? == store.lthash()
+
+        let ka: codec.Key = make_key_in_shard(1u64, 1u64)
+        let kb: codec.Key = make_key_in_shard(2u64, 2u64)
+        let k_never: codec.Key = make_key_in_shard(3u64, 3u64)
+
+        // Step 1: Open ka and kb.
+        let a1 = make_account(500u64, 1u8, false, 10u64, make_pseudo_random_data(32u64, 1u64))
+        let b1 = make_account(800u64, 2u8, true, 11u64, make_compressible_data(165u64, 2u8))
+        let r1 = store.apply_layer(LayerBatch {
+            base_slot: 10u64,
+            slot: 20u64,
+            changes: [
+                AccountChange { key: ka, account: .Some(clone_stored_account(a1)) },
+                AccountChange { key: kb, account: .Some(clone_stored_account(b1)) },
+                // Closing non-existent account is a no-op.
+                AccountChange { key: k_never, account: .None },
+            ],
+            expected_lthash: .None,
+        })?
+        assert r1.changed_count == 2u64
+        assert r1.closed_count == 0u64
+        assert store.verify_full_lthash()? == store.lthash()
+
+        // Step 2: Update ka, close kb via explicit 0-lamport StoredAccount.
+        let a2 = make_account(1200u64, 1u8, true, 12u64, make_pseudo_random_data(90u64, 3u64))
+        let b_zero = make_account(0u64, 2u8, false, 0u64, Vec.new<u8>())
+        let r2 = store.apply_layer(LayerBatch {
+            base_slot: 10u64,
+            slot: 30u64,
+            changes: [
+                AccountChange { key: ka, account: .Some(clone_stored_account(a2)) },
+                AccountChange { key: kb, account: .Some(move b_zero) },
+            ],
+            expected_lthash: .None,
+        })?
+        assert r2.changed_count == 1u64
+        assert r2.closed_count == 1u64
+        assert store.get(kb)? is .None
+        assert store.verify_full_lthash()? == store.lthash()
+
+        // Step 3: Close ka via None -> store has 0 live accounts -> LtHash == identity!
+        let r3 = store.apply_layer(LayerBatch {
+            base_slot: 10u64,
+            slot: 40u64,
+            changes: [
+                AccountChange { key: ka, account: .None },
+            ],
+            expected_lthash: .Some(hash.LtHash.identity()),
+        })?
+        assert r3.changed_count == 0u64
+        assert r3.closed_count == 1u64
+        assert store.get(ka)? is .None
+        assert store.lthash() == hash.LtHash.identity()
+        assert store.verify_full_lthash()? == hash.LtHash.identity()
+
+        // Step 4: Reopen ka and kb with brand new owners & payloads.
+        let a3 = make_account(77_777u64, 7u8, false, 40u64, make_compressible_data(200u64, 7u8))
+        let b3 = make_account(88_888u64, 8u8, true, 41u64, make_pseudo_random_data(48u64, 8u64))
+        let exp4 = hash.LtHash.identity()
+        exp4.add_account(ka.bytes, a3.owner.bytes, a3.lamports, a3.executable, a3.data.view_of())
+        exp4.add_account(kb.bytes, b3.owner.bytes, b3.lamports, b3.executable, b3.data.view_of())
+
+        let r4 = store.apply_layer(LayerBatch {
+            base_slot: 10u64,
+            slot: 50u64,
+            changes: [
+                AccountChange { key: ka, account: .Some(clone_stored_account(a3)) },
+                AccountChange { key: kb, account: .Some(clone_stored_account(b3)) },
+            ],
+            expected_lthash: .Some(clone_lthash(exp4)),
+        })?
+        assert r4.changed_count == 2u64
+        assert r4.closed_count == 0u64
+        assert store.verify_full_lthash()? == exp4
+        if store.get(ka)? is .Some(ga) { assert stored_account_eq(ga, a3) } else { assert false }
+        if store.get(kb)? is .Some(gb) { assert stored_account_eq(gb, b3) } else { assert false }
+    }
+}
+
+test "persisted 64-bit SipHash-2-4 fingerprint cache skips unchanged rows across restarts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-fp-cache-")?
+        defer tmp.close_quiet()
+
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        store.commit_full_base(100u64, hash.LtHash.identity())?
+
+        let keys: Vec<codec.Key> = Vec.new<codec.Key>()
+        let accs: Vec<codec.StoredAccount> = Vec.new<codec.StoredAccount>()
+        let changes1: Vec<AccountChange> = Vec.new<AccountChange>()
+        let i: u64 = 0u64
+        while i < 20u64 {
+            let k = make_key_in_shard(i * 10u64, i + 1u64)
+            let a = make_account(10_000u64 + i, 1u8, false, 1u64, make_pseudo_random_data(40u64, i))
+            keys.push(k)
+            accs.push(clone_stored_account(a))
+            changes1.push(AccountChange { key: k, account: .Some(move a) })
+            i += 1u64
+        }
+        let r1 = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 110u64,
+            changes: move changes1,
+            expected_lthash: .None,
+        })?
+        assert r1.changed_count == 20u64
+        assert store.fingerprint_count() == 20u64
+        assert store.fingerprint_skips() == 0u64
+
+        // Layer 2 repeats 18 unchanged accounts and updates 2 accounts.
+        let changes2: Vec<AccountChange> = Vec.new<AccountChange>()
+        let j: u64 = 0u64
+        while j < 20u64 {
+            if j == 3u64 || j == 17u64 {
+                let updated = make_account(99_000u64 + j, 2u8, false, 2u64, make_pseudo_random_data(40u64, 500u64 + j))
+                accs[j] = clone_stored_account(updated)
+                changes2.push(AccountChange { key: keys[j], account: .Some(move updated) })
+            } else {
+                changes2.push(AccountChange { key: keys[j], account: .Some(clone_stored_account(accs[j])) })
+            }
+            j += 1u64
+        }
+        let r2 = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 120u64,
+            changes: move changes2,
+            expected_lthash: .None,
+        })?
+        assert r2.changed_count == 2u64
+        assert store.fingerprint_skips() == 18u64
+        assert store.verify_full_lthash()? == store.lthash()
+
+        // Restart store from disk: persisted fingerprint cache must load and immediately skip 19 unchanged rows!
+        let reopened: AccountStore = AccountStore.open(tmp.path())?
+        assert reopened.fingerprint_count() == 20u64
+        assert reopened.fingerprint_skips() == 0u64
+
+        let changes3: Vec<AccountChange> = Vec.new<AccountChange>()
+        let m: u64 = 0u64
+        while m < 20u64 {
+            if m == 0u64 {
+                let updated = make_account(555_555u64, 3u8, true, 3u64, make_pseudo_random_data(64u64, 999u64))
+                changes3.push(AccountChange { key: keys[m], account: .Some(move updated) })
+            } else {
+                changes3.push(AccountChange { key: keys[m], account: .Some(clone_stored_account(accs[m])) })
+            }
+            m += 1u64
+        }
+        let r3 = reopened.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 130u64,
+            changes: move changes3,
+            expected_lthash: .None,
+        })?
+        assert r3.changed_count == 1u64
+        assert reopened.fingerprint_skips() == 19u64
+        assert reopened.verify_full_lthash()? == reopened.lthash()
+    }
+}
+
+test "get_many consistent single-slot snapshot and EpochReclaimer deferred file deletion" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-snapshot-view-")?
+        defer tmp.close_quiet()
+
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        store.set_log_segment_cap(512u64)
+
+        let k1 = make_key_in_shard(5u64, 1u64)
+        let k2 = make_key_in_shard(5u64, 2u64)
+        let k3 = make_key_in_shard(6u64, 1u64)
+        let k_miss = make_key_in_shard(9u64, 9u64)
+
+        let a1_100 = make_account(1000u64, 1u8, false, 1u64, make_pseudo_random_data(128u64, 1u64))
+        let a2_100 = make_account(2000u64, 1u8, false, 1u64, make_pseudo_random_data(128u64, 2u64))
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k1, clone_stored_account(a1_100)),
+            (k2, clone_stored_account(a2_100)),
+        ]
+        let base_lth = lthash_of_pairs(base_rows.view_of())
+        store.write_base_shard(5u64, base_rows)?
+        store.commit_full_base(100u64, base_lth)?
+
+        // Pin an immutable snapshot view at slot 100!
+        let (view100, guard100): (AccountSnapshotView, evloop.EpochGuard) = store.pin_view()
+        assert view100.slot() == 100u64
+
+        // Advance store to slot 110 & 120, compact shard 5, and run log GC while view100 is pinned.
+        let a1_110 = make_account(1111u64, 2u8, true, 2u64, make_pseudo_random_data(256u64, 11u64))
+        let a3_110 = make_account(3333u64, 3u8, false, 2u64, make_pseudo_random_data(256u64, 33u64))
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 110u64,
+            changes: [
+                AccountChange { key: k1, account: .Some(clone_stored_account(a1_110)) },
+                AccountChange { key: k2, account: .None },
+                AccountChange { key: k3, account: .Some(clone_stored_account(a3_110)) },
+            ],
+            expected_lthash: .None,
+        })?
+        store.compact_shard(5u64)?
+        let _gc_cnt = store.gc_log_segments()?
+
+        // Old base shard file for shard 5 MUST remain on disk while guard100 pins the old epoch!
+        assert store.pending_retired_count() >= 1u64
+
+        let query_keys: [codec.Key; 4] = [k1, k2, k3, k_miss]
+        let (vslot, vvals): (u64, Vec<Option<codec.StoredAccount>>) = view100.get_many(query_keys)?
+        assert vslot == 100u64
+        assert vvals.len() == 4u64
+        if vvals[0] is .Some(g) { assert stored_account_eq(g, a1_100) } else { assert false }
+        if vvals[1] is .Some(g) { assert stored_account_eq(g, a2_100) } else { assert false }
+        assert vvals[2] is .None
+        assert vvals[3] is .None
+
+        // Live store returns consistent slot-110 batch via get_many.
+        let (cslot, cvals): (u64, Vec<Option<codec.StoredAccount>>) = store.get_many(query_keys)?
+        assert cslot == 110u64
+        if cvals[0] is .Some(g) { assert stored_account_eq(g, a1_110) } else { assert false }
+        assert cvals[1] is .None
+        if cvals[2] is .Some(g) { assert stored_account_eq(g, a3_110) } else { assert false }
+        assert cvals[3] is .None
+
+        // Unpin view100 -> retired files are now safely deleted!
+        store.unpin_view(mut guard100)
+        let reclaimed: u64 = store.reclaim_retired_files()
+        assert reclaimed >= 1u64
+        assert store.pending_retired_count() == 0u64
+        assert store.verify_full_lthash()? == store.lthash()
+    }
+}
+
+test "crash recovery truncates garbage tail bytes past log_end_offset and catches bit flips" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-crash-rec-")?
+        defer tmp.close_quiet()
+
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        let k1 = make_key_in_shard(12u64, 1u64)
+        let k2 = make_key_in_shard(12u64, 2u64)
+        let k3 = make_key_in_shard(13u64, 1u64)
+
+        let a1 = make_account(1000u64, 1u8, false, 1u64, make_pseudo_random_data(64u64, 1u64))
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = [(k1, clone_stored_account(a1))]
+        let base_lth = lthash_of_pairs(base_rows.view_of())
+        store.write_base_shard(12u64, base_rows)?
+        store.commit_full_base(100u64, base_lth)?
+
+        let a2 = make_account(2222u64, 2u8, false, 2u64, make_compressible_data(165u64, 2u8))
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 105u64,
+            changes: [AccountChange { key: k2, account: .Some(clone_stored_account(a2)) }],
+            expected_lthash: .None,
+        })?
+        let committed_lth: hash.LtHash = store.lthash()
+
+        // Record exact committed log file length and append 4,096 bytes of uncommitted crash garbage!
+        let log_path: str = std.path.join(tmp.path(), log_segment_filename(0u64))
+        let committed_size: u64 = std.sys.Fs.stat(log_path)?.len
+        assert committed_size > 0u64
+        let garbage: Vec<u8> = make_pseudo_random_data(4096u64, 0xdead_beefu64)
+        let bloated_size: u64 = safe.append_and_sync(log_path, garbage.view_of())?
+        assert bloated_size == committed_size + 4096u64
+
+        // Reopen: must cleanly truncate tail back to committed_size and recover exact state & LtHash!
+        let recovered: AccountStore = AccountStore.open(tmp.path())?
+        let post_open_size: u64 = std.sys.Fs.stat(log_path)?.len
+        assert post_open_size == committed_size
+        assert recovered.exact_slot() == 105u64
+        assert recovered.lthash() == committed_lth
+        assert recovered.verify_full_lthash()? == committed_lth
+        if recovered.get(k1)? is .Some(g1) { assert stored_account_eq(g1, a1) } else { assert false }
+        if recovered.get(k2)? is .Some(g2) { assert stored_account_eq(g2, a2) } else { assert false }
+
+        // Subsequent layer appends cleanly on top of the truncated log!
+        let a3 = make_account(3333u64, 3u8, true, 3u64, make_pseudo_random_data(48u64, 3u64))
+        let _ = recovered.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 110u64,
+            changes: [AccountChange { key: k3, account: .Some(clone_stored_account(a3)) }],
+            expected_lthash: .None,
+        })?
+        assert recovered.verify_full_lthash()? == recovered.lthash()
+
+        // Bit-flip corruption inside Base shard page MUST be caught on read (CRC32C check).
+        let base_path: str = std.path.join(tmp.path(), base_shard_filename(12u64, 1u64))
+        let raw_base: Vec<u8> = std.sys.Fs.read(base_path)?
+        // Flip a bit inside the first page payload (byte 70, after 56-byte header + 12-byte page header).
+        raw_base[70] = raw_base[70] ^ 0x01u8
+        safe.write_atomic_durable(base_path, raw_base.view_of())?
+        let corrupt_caught: bool = try {
+            let _ = recovered.get(k1)?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert corrupt_caught
+    }
+}
+
+test "compact_shard, multi-segment log rotation, gc_log_segments, and restart watermark safety" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-compact-gc-")?
+        defer tmp.close_quiet()
+
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        // Tiny segment cap forces multi-segment rotation during layers!
+        store.set_log_segment_cap(600u64)
+
+        let k_s5 = make_key_in_shard(5u64, 1u64)
+        let k_s5_b = make_key_in_shard(5u64, 2u64)
+        let k_s7 = make_key_in_shard(7u64, 1u64)
+        let k_s9 = make_key_in_shard(9u64, 1u64)
+        let k_s11 = make_key_in_shard(11u64, 1u64)
+
+        let s5_base = make_account(100u64, 1u8, false, 1u64, make_pseudo_random_data(120u64, 1u64))
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = [(k_s5_b, clone_stored_account(s5_base))]
+        let base_lth = lthash_of_pairs(base_rows.view_of())
+        store.write_base_shard(5u64, base_rows)?
+        store.commit_full_base(100u64, base_lth)?
+
+        // Layer 1 (slot 101): writes k_s5=v1, k_s7=live, k_s9=v1 into log_0.
+        let s5_v1 = make_account(500u64, 1u8, false, 2u64, make_pseudo_random_data(150u64, 10u64))
+        let s7_live = make_account(700u64, 2u8, false, 2u64, make_pseudo_random_data(150u64, 20u64))
+        let s9_v1 = make_account(900u64, 3u8, false, 2u64, make_pseudo_random_data(150u64, 30u64))
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 101u64,
+            changes: [
+                AccountChange { key: k_s5, account: .Some(clone_stored_account(s5_v1)) },
+                AccountChange { key: k_s7, account: .Some(clone_stored_account(s7_live)) },
+                AccountChange { key: k_s9, account: .Some(clone_stored_account(s9_v1)) },
+            ],
+            expected_lthash: .None,
+        })?
+
+        // Layer 2 (slot 102): rotates to log_1; updates k_s5=v2, closes k_s9, opens k_s11.
+        let s5_v2 = make_account(5555u64, 4u8, true, 3u64, make_pseudo_random_data(200u64, 40u64))
+        let s11_v1 = make_account(1111u64, 5u8, false, 3u64, make_pseudo_random_data(200u64, 50u64))
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 102u64,
+            changes: [
+                AccountChange { key: k_s5, account: .Some(clone_stored_account(s5_v2)) },
+                AccountChange { key: k_s9, account: .None },
+                AccountChange { key: k_s11, account: .Some(clone_stored_account(s11_v1)) },
+            ],
+            expected_lthash: .None,
+        })?
+
+        // Layer 3 (slot 103): rotates again to log_2; updates k_s11=v2.
+        let s11_v2 = make_account(2222u64, 5u8, false, 4u64, make_pseudo_random_data(220u64, 60u64))
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 103u64,
+            changes: [
+                AccountChange { key: k_s11, account: .Some(clone_stored_account(s11_v2)) },
+            ],
+            expected_lthash: .None,
+        })?
+        assert store.log_segment_count() >= 3u64
+        let expected_lth: hash.LtHash = store.lthash()
+        assert store.verify_full_lthash()? == expected_lth
+
+        // Compact shard 5 (merges k_s5=v2 + k_s5_b into Base) and shard 9 (becomes empty watermark marker!).
+        store.compact_shard(5u64)?
+        store.compact_shard(9u64)?
+        assert store.verify_full_lthash()? == expected_lth
+
+        // Now log_0 only has k_s7 live (<= 50% live bytes) and log_1 has 0 live bytes!
+        // Run GC: must re-append k_s7 cleanly and delete both log_0 and log_1!
+        let retired_segs: u64 = store.gc_log_segments()?
+        assert retired_segs >= 2u64
+        assert store.verify_full_lthash()? == expected_lth
+
+        // Verify live values immediately after compact + GC.
+        if store.get(k_s5)? is .Some(g) { assert stored_account_eq(g, s5_v2) } else { assert false }
+        if store.get(k_s5_b)? is .Some(g) { assert stored_account_eq(g, s5_base) } else { assert false }
+        if store.get(k_s7)? is .Some(g) { assert stored_account_eq(g, s7_live) } else { assert false }
+        assert store.get(k_s9)? is .None
+        if store.get(k_s11)? is .Some(g) { assert stored_account_eq(g, s11_v2) } else { assert false }
+
+        // Restart from disk: MUST NOT resurrect stale k_s5=v1 or closed k_s9!
+        let reopened: AccountStore = AccountStore.open(tmp.path())?
+        assert reopened.exact_slot() == 103u64
+        assert reopened.lthash() == expected_lth
+        assert reopened.verify_full_lthash()? == expected_lth
+        if reopened.get(k_s5)? is .Some(g) { assert stored_account_eq(g, s5_v2) } else { assert false }
+        if reopened.get(k_s5_b)? is .Some(g) { assert stored_account_eq(g, s5_base) } else { assert false }
+        if reopened.get(k_s7)? is .Some(g) { assert stored_account_eq(g, s7_live) } else { assert false }
+        assert reopened.get(k_s9)? is .None
+        if reopened.get(k_s11)? is .Some(g) { assert stored_account_eq(g, s11_v2) } else { assert false }
+    }
+}
+
+test "for_each_live_account streaming, oversized 256 KiB account, and full base swap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-stream-rebase-")?
+        defer tmp.close_quiet()
+
+        let store: AccountStore = AccountStore.open(tmp.path())?
+
+        let k_big = make_key_in_shard(33u64, 1u64)
+        let k_small = make_key_in_shard(33u64, 2u64)
+        let k_closed = make_key_in_shard(33u64, 3u64)
+        let k_log_only = make_key_in_shard(44u64, 1u64)
+
+        // 256 KiB account (16x larger than BASE_PAGE_BYTES) in Base shard.
+        let big_acc = make_account(5_000_000_000u64, 9u8, true, 123u64, make_compressible_data(262_144u64, 55u8))
+        let small_acc = make_account(1000u64, 1u8, false, 1u64, make_pseudo_random_data(16u64, 2u64))
+        let closed_acc = make_account(2000u64, 1u8, false, 1u64, make_pseudo_random_data(16u64, 3u64))
+
+        let rows33: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k_big, clone_stored_account(big_acc)),
+            (k_small, clone_stored_account(small_acc)),
+            (k_closed, clone_stored_account(closed_acc)),
+        ]
+        let base_lth = lthash_of_pairs(rows33.view_of())
+        store.write_base_shard(33u64, rows33)?
+        store.commit_full_base(500u64, base_lth)?
+
+        // Close k_closed and add k_log_only in a layer.
+        let log_acc = make_account(4444u64, 4u8, false, 5u64, make_pseudo_random_data(32u64, 44u64))
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 500u64,
+            slot: 510u64,
+            changes: [
+                AccountChange { key: k_closed, account: .None },
+                AccountChange { key: k_log_only, account: .Some(clone_stored_account(log_acc)) },
+            ],
+            expected_lthash: .None,
+        })?
+
+        // Stream all live accounts via for_each_live_account: must visit exact 3 live accounts!
+        let seen_count: u64 = 0u64
+        let stream_lth: hash.LtHash = hash.LtHash.identity()
+        store.for_each_live_account { key, acc =>
+            seen_count += 1u64
+            assert key != k_closed
+            stream_lth.add_account(key.bytes, acc.owner.bytes, acc.lamports, acc.executable, acc.data.view_of())
+        }?
+        assert seen_count == 3u64
+        assert stream_lth == store.lthash()
+
+        // Verify 256 KiB account round-trip.
+        if store.get(k_big)? is .Some(gb) {
+            assert gb.data.len() == 262_144u64
+            assert stored_account_eq(gb, big_acc)
+        } else {
+            assert false
+        }
+
+        // Now stage a brand-new full base (re-base at slot 1000) containing ONLY k_new!
+        // Before commit_full_base, live reads MUST still see the old slot-510 state!
+        let k_new = make_key_in_shard(900u64, 1u64)
+        let new_acc = make_account(99_999u64, 6u8, false, 99u64, make_pseudo_random_data(64u64, 900u64))
+        let new_rows: Vec<(codec.Key, codec.StoredAccount)> = [(k_new, clone_stored_account(new_acc))]
+        let new_lth = lthash_of_pairs(new_rows.view_of())
+
+        store.write_base_shard(900u64, new_rows)?
+        assert store.exact_slot() == 510u64
+        assert store.get(k_small)? is .Some(_)
+        assert store.get(k_new)? is .None
+
+        store.commit_full_base(1000u64, new_lth)?
+        assert store.exact_slot() == 1000u64
+        assert store.base_slot() == 1000u64
+        assert store.get(k_small)? is .None
+        assert store.get(k_log_only)? is .None
+        if store.get(k_new)? is .Some(gn) { assert stored_account_eq(gn, new_acc) } else { assert false }
+        assert store.verify_full_lthash()? == new_lth
+
+        // Reopen confirms clean re-base persisted durably.
+        let reopened: AccountStore = AccountStore.open(tmp.path())?
+        assert reopened.exact_slot() == 1000u64
+        assert reopened.verify_full_lthash()? == new_lth
+        assert reopened.get(k_small)? is .None
+        assert reopened.get(k_new)? is .Some(_)
+    }
+}
+
+test "fault injection: sealed log bit-flip, truncated log, corrupt base dir, and corrupt fingerprint cache" {
+    provide { std.sys.Host } {
+        // Case A: Corrupt fingerprint cache is discarded safely without failing open().
+        let tmp_fp = std.r#test.TempDir.with_prefix("acct-fault-fp-")?
+        defer tmp_fp.close_quiet()
+        let s_fp: AccountStore = AccountStore.open(tmp_fp.path())?
+        s_fp.commit_full_base(10u64, hash.LtHash.identity())?
+        let kf = make_key_in_shard(1u64, 1u64)
+        let af = make_account(5000u64, 1u8, false, 1u64, make_pseudo_random_data(32u64, 1u64))
+        let _ = s_fp.apply_layer(LayerBatch {
+            base_slot: 10u64,
+            slot: 20u64,
+            changes: [AccountChange { key: kf, account: .Some(clone_stored_account(af)) }],
+            expected_lthash: .None,
+        })?
+        // Corrupt fingerprints.bsfp on disk.
+        let fp_path: str = std.path.join(tmp_fp.path(), FINGERPRINT_FILE)
+        let raw_fp: Vec<u8> = std.sys.Fs.read(fp_path)?
+        assert raw_fp.len() > 10u64
+        raw_fp[raw_fp.len() - 1u64] = raw_fp[raw_fp.len() - 1u64] ^ 0xffu8
+        safe.write_atomic_durable(fp_path, raw_fp.view_of())?
+        let rec_fp: AccountStore = AccountStore.open(tmp_fp.path())?
+        assert rec_fp.fingerprint_count() == 0u64
+        assert rec_fp.exact_slot() == 20u64
+        assert rec_fp.verify_full_lthash()? == s_fp.lthash()
+
+        // Case B: Sealed log segment bit-flip MUST fail open() with Corrupt.
+        let tmp_sl = std.r#test.TempDir.with_prefix("acct-fault-sealed-")?
+        defer tmp_sl.close_quiet()
+        let s_sl: AccountStore = AccountStore.open(tmp_sl.path())?
+        s_sl.set_log_segment_cap(200u64)
+        s_sl.commit_full_base(10u64, hash.LtHash.identity())?
+        let _ = s_sl.apply_layer(LayerBatch {
+            base_slot: 10u64,
+            slot: 11u64,
+            changes: [AccountChange {
+                key: make_key_in_shard(2u64, 1u64),
+                account: .Some(make_account(100u64, 1u8, false, 1u64, make_pseudo_random_data(180u64, 1u64))),
+            }],
+            expected_lthash: .None,
+        })?
+        let _ = s_sl.apply_layer(LayerBatch {
+            base_slot: 10u64,
+            slot: 12u64,
+            changes: [AccountChange {
+                key: make_key_in_shard(2u64, 2u64),
+                account: .Some(make_account(200u64, 1u8, false, 1u64, make_pseudo_random_data(180u64, 2u64))),
+            }],
+            expected_lthash: .None,
+        })?
+        let sealed_path: str = std.path.join(tmp_sl.path(), log_segment_filename(0u64))
+        let raw_sealed: Vec<u8> = std.sys.Fs.read(sealed_path)?
+        raw_sealed[20] = raw_sealed[20] ^ 0x04u8
+        safe.write_atomic_durable(sealed_path, raw_sealed.view_of())?
+        let sealed_corrupt: bool = try {
+            let _ = AccountStore.open(tmp_sl.path())?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert sealed_corrupt
+
+        // Case C: Active log file truncated shorter than log_end_offset MUST fail open() with Corrupt.
+        let tmp_tr = std.r#test.TempDir.with_prefix("acct-fault-trunc-")?
+        defer tmp_tr.close_quiet()
+        let s_tr: AccountStore = AccountStore.open(tmp_tr.path())?
+        s_tr.commit_full_base(10u64, hash.LtHash.identity())?
+        let _ = s_tr.apply_layer(LayerBatch {
+            base_slot: 10u64,
+            slot: 15u64,
+            changes: [AccountChange {
+                key: make_key_in_shard(3u64, 1u64),
+                account: .Some(make_account(300u64, 1u8, false, 1u64, make_pseudo_random_data(64u64, 3u64))),
+            }],
+            expected_lthash: .None,
+        })?
+        let active_path: str = std.path.join(tmp_tr.path(), log_segment_filename(0u64))
+        safe.truncate_log_tail(active_path, 16u64)?
+        let trunc_caught: bool = try {
+            let _ = AccountStore.open(tmp_tr.path())?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert trunc_caught
+
+        // Case D: Base shard directory CRC32C bit-flip MUST fail open() with Corrupt.
+        let tmp_bd = std.r#test.TempDir.with_prefix("acct-fault-bdir-")?
+        defer tmp_bd.close_quiet()
+        let s_bd: AccountStore = AccountStore.open(tmp_bd.path())?
+        let k_bd = make_key_in_shard(8u64, 1u64)
+        let a_bd = make_account(999u64, 1u8, false, 1u64, make_pseudo_random_data(32u64, 8u64))
+        let rows_bd: Vec<(codec.Key, codec.StoredAccount)> = [(k_bd, clone_stored_account(a_bd))]
+        let lth_bd = lthash_of_pairs(rows_bd.view_of())
+        s_bd.write_base_shard(8u64, rows_bd)?
+        s_bd.commit_full_base(100u64, lth_bd)?
+        let bd_path: str = std.path.join(tmp_bd.path(), base_shard_filename(8u64, 1u64))
+        let raw_bd: Vec<u8> = std.sys.Fs.read(bd_path)?
+        // Flip a bit in the trailing 4-byte dir_crc32c footer.
+        raw_bd[raw_bd.len() - 1u64] = raw_bd[raw_bd.len() - 1u64] ^ 0x80u8
+        safe.write_atomic_durable(bd_path, raw_bd.view_of())?
+        let bdir_caught: bool = try {
+            let _ = AccountStore.open(tmp_bd.path())?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            _ => false,
+        }
+        assert bdir_caught
+    }
+}
+
+test "duplicate keys within one LayerBatch use last-entry-wins and match oracle LtHash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-dups-layer-")?
+        defer tmp.close_quiet()
+
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        store.commit_full_base(10u64, hash.LtHash.identity())?
+
+        let k1 = make_key_in_shard(7u64, 1u64)
+        let k2 = make_key_in_shard(7u64, 2u64)
+        let final_a1 = make_account(777u64, 3u8, true, 5u64, make_pseudo_random_data(40u64, 777u64))
+        let exp_lth = hash.LtHash.identity()
+        exp_lth.add_account(k1.bytes, final_a1.owner.bytes, final_a1.lamports, final_a1.executable, final_a1.data.view_of())
+
+        let rep = store.apply_layer(LayerBatch {
+            base_slot: 10u64,
+            slot: 20u64,
+            changes: [
+                AccountChange { key: k1, account: .Some(make_account(100u64, 1u8, false, 1u64, Vec.new<u8>())) },
+                AccountChange { key: k1, account: .None },
+                AccountChange { key: k1, account: .Some(clone_stored_account(final_a1)) },
+                AccountChange { key: k2, account: .Some(make_account(500u64, 2u8, false, 1u64, Vec.new<u8>())) },
+                AccountChange { key: k2, account: .None },
+            ],
+            expected_lthash: .Some(clone_lthash(exp_lth)),
+        })?
+        assert rep.changed_count == 1u64
+        assert rep.closed_count == 0u64
+        assert store.verify_full_lthash()? == exp_lth
+        if store.get(k1)? is .Some(g) { assert stored_account_eq(g, final_a1) } else { assert false }
+        assert store.get(k2)? is .None
+    }
+}
+
+test "in-memory oracle parity over 15 layers, shard compactions, log GC, and restarts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-oracle-stress-")?
+        defer tmp.close_quiet()
+
+        let store: AccountStore = AccountStore.open(tmp.path())?
+        store.set_log_segment_cap(1500u64)
+
+        // 48 keys spread across 16 shards (3 keys per shard).
+        let keys: Vec<codec.Key> = Vec.with_capacity<codec.Key>(48u64)
+        let oracle: Map<codec.Key, codec.StoredAccount> = Map.new<codec.Key, codec.StoredAccount>()
+        let sh_idx: u64 = 0u64
+        while sh_idx < 16u64 {
+            let shard: u64 = sh_idx * 61u64
+            let base_rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+            let r: u64 = 0u64
+            while r < 3u64 {
+                let k = make_key_in_shard(shard, r + 1u64)
+                keys.push(k)
+                // Seed first 2 keys of each shard in Base; 3rd starts absent.
+                if r < 2u64 {
+                    let acc = make_account(10_000u64 + sh_idx * 100u64 + r, (sh_idx % 7u64 + 1u64).to_u8(), false, 1u64, make_compressible_data(120u64, (sh_idx + r).to_u8()))
+                    oracle.insert(k, clone_stored_account(acc))
+                    base_rows.push((k, move acc))
+                }
+                r += 1u64
+            }
+            store.write_base_shard(shard, base_rows)?
+            sh_idx += 1u64
+        }
+
+        // Compute oracle LtHash and commit Base at slot 1000.
+        let base_lth = hash.LtHash.identity()
+        let ok0: [codec.Key] = oracle.keys_view()
+        let ov0: [codec.StoredAccount] = oracle.values_view()
+        let oi: u64 = 0u64
+        while oi < ok0.len() {
+            base_lth.add_account(ok0[oi].bytes, ov0[oi].owner.bytes, ov0[oi].lamports, ov0[oi].executable, ov0[oi].data.view_of())
+            oi += 1u64
+        }
+        store.commit_full_base(1000u64, base_lth)?
+
+        // Run 15 pseudo-random deterministic layers with interleaved compaction, GC, and restarts.
+        let rng: u64 = 0x1234_5678_9abc_def0u64
+        let layer: u64 = 1u64
+        while layer <= 15u64 {
+            let slot: u64 = 1000u64 + layer * 10u64
+            let changes: Vec<AccountChange> = Vec.new<AccountChange>()
+            let c: u64 = 0u64
+            while c < 12u64 {
+                rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                let k_idx: u64 = (rng >> 32u64) % 48u64
+                let k: codec.Key = keys[k_idx]
+                rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                let action: u64 = (rng >> 40u64) % 4u64
+                if action == 0u64 {
+                    // Close account.
+                    let _ = oracle.remove(k)
+                    changes.push(AccountChange { key: k, account: .None })
+                } else if action == 1u64 {
+                    // Repeat existing account unchanged (exercises fingerprint cache!).
+                    if oracle.get_view(k) is .Some(existing) {
+                        changes.push(AccountChange { key: k, account: .Some(clone_stored_account(existing)) })
+                    } else {
+                        changes.push(AccountChange { key: k, account: .None })
+                    }
+                } else {
+                    // Open or update account with varying payload size & flags.
+                    let dlen: u64 = ((rng >> 16u64) % 256u64)
+                    let data: Vec<u8> = if (action == 2u64) {
+                        make_compressible_data(dlen, (layer & 255u64).to_u8())
+                    } else {
+                        make_pseudo_random_data(dlen, rng)
+                    }
+                    let acc = make_account(
+                        1u64 + ((rng >> 8u64) % 1_000_000u64),
+                        ((rng & 15u64) + 1u64).to_u8(),
+                        ((rng >> 4u64) & 1u64) == 1u64,
+                        slot,
+                        data,
+                    )
+                    oracle.insert(k, clone_stored_account(acc))
+                    changes.push(AccountChange { key: k, account: .Some(move acc) })
+                }
+                c += 1u64
+            }
+
+            // Compute exact oracle LtHash independently.
+            let oracle_lth = hash.LtHash.identity()
+            let okeys: [codec.Key] = oracle.keys_view()
+            let ovals: [codec.StoredAccount] = oracle.values_view()
+            let q: u64 = 0u64
+            while q < okeys.len() {
+                oracle_lth.add_account(okeys[q].bytes, ovals[q].owner.bytes, ovals[q].lamports, ovals[q].executable, ovals[q].data.view_of())
+                q += 1u64
+            }
+
+            let _rep = store.apply_layer(LayerBatch {
+                base_slot: 1000u64,
+                slot,
+                changes: move changes,
+                expected_lthash: .Some(clone_lthash(oracle_lth)),
+            })?
+            assert store.lthash() == oracle_lth
+            assert store.verify_full_lthash()? == oracle_lth
+
+            if (layer % 3u64) == 0u64 {
+                let comp_sh: u64 = ((layer / 3u64) % 16u64) * 61u64
+                store.compact_shard(comp_sh)?
+                assert store.verify_full_lthash()? == oracle_lth
+            }
+            if (layer % 4u64) == 0u64 {
+                let _gc = store.gc_log_segments()?
+                assert store.verify_full_lthash()? == oracle_lth
+            }
+            if layer == 7u64 || layer == 14u64 {
+                store = AccountStore.open(tmp.path())?
+                store.set_log_segment_cap(1500u64)
+                assert store.exact_slot() == slot
+                assert store.lthash() == oracle_lth
+                assert store.verify_full_lthash()? == oracle_lth
+            }
+
+            // Verify every single one of the 48 keys matches the in-memory oracle byte-for-byte!
+            let ki: u64 = 0u64
+            while ki < 48u64 {
+                let k = keys[ki]
+                let got = store.get(k)?
+                match oracle.get_view(k) {
+                    .Some(exp) => {
+                        assert got is .Some(_)
+                        if got is .Some(g) {
+                            assert stored_account_eq(g, exp)
+                        }
+                    },
+                    .None => {
+                        assert got is .None
+                    },
+                }
+                ki += 1u64
+            }
+            layer += 1u64
+        }
+    }
+}
+
+test "parallel multi-shard read_many_with_front_parallel and prepare_layer_against_view_parallel match serial" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-par-read-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        // Spread 2,400 accounts across 32 distinct shards (`sh = i % 32` * 31) so we exceed
+        // `PARALLEL_SHARD_READ_MIN_KEYS = 2_048` and exercise multi-threaded base-shard reads.
+        let per_shard: u64 = 75u64
+        let num_shards: u64 = 32u64
+        let total: u64 = per_shard * num_shards // 2,400 accounts > PARALLEL_SHARD_READ_MIN_KEYS (2,048)
+        let all_keys: Vec<codec.Key> = Vec.with_capacity<codec.Key>(total + 64u64)
+        let expected_lth = hash.LtHash.identity()
+        let si: u64 = 0u64
+        while si < num_shards {
+            let sh: u64 = si * 31u64
+            let shard_rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.with_capacity<(codec.Key, codec.StoredAccount)>(per_shard)
+            let r: u64 = 0u64
+            while r < per_shard {
+                let seq: u64 = si * per_shard + r + 1u64
+                let k = make_key_in_shard(sh, seq)
+                let data: Vec<u8> = [((seq & 0xffu64).to_u8()), (((seq >> 8u64) & 0xffu64).to_u8()), 0xabu8, 0xcdu8]
+                let acc = make_account(1_000u64 + seq, 2u8, (seq & 1u64) == 0u64, 0u64, data)
+                expected_lth.add_account(k.bytes, acc.owner.bytes, acc.lamports, acc.executable, acc.data.view_of())
+                shard_rows.push((k, move acc))
+                all_keys.push(k)
+                r += 1u64
+            }
+            store.write_base_shard(sh, shard_rows)?
+            si += 1u64
+        }
+        // Also include 64 absent keys spread across shards.
+        let a: u64 = 0u64
+        while a < 64u64 {
+            all_keys.push(make_key_in_shard((a % num_shards) * 31u64, 900_000u64 + a))
+            a += 1u64
+        }
+
+        store.commit_full_base(100u64, expected_lth)?
+
+        // Add Change Log overrides (updates + 1 closed tombstone) across shards.
+        let log_changes: Vec<AccountChange> = [
+            AccountChange { key: all_keys[3], account: .Some(make_account(55_555u64, 7u8, true, 0u64, [9u8, 8u8, 7u8])) },
+            AccountChange { key: all_keys[77], account: .None },
+        ]
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 110u64,
+            changes: move log_changes,
+            expected_lthash: .None,
+        })?
+
+        // Publish a LayerFront overlay override on top of committed log + base.
+        let front_ov: Map<codec.Key, Option<codec.StoredAccount>> = Map.new<codec.Key, Option<codec.StoredAccount>>()
+        front_ov.insert(all_keys[15], .Some(make_account(99_999u64, 9u8, false, 0u64, [1u8, 2u8])))
+        front_ov.insert(all_keys[16], .None)
+        store.publish_layer_front(120u64, store.lthash(), move front_ov)
+
+        let view = store.view()
+        let (_, serial_vals) = view.get_many(all_keys.view_of())?
+        let par_vals = view.read_many_with_front_parallel(all_keys.view_of())?
+        assert par_vals.len() == serial_vals.len()
+
+        let idx: u64 = 0u64
+        while idx < serial_vals.len() {
+            assert option_account_norm_eq(serial_vals[idx], par_vals[idx])
+            idx += 1u64
+        }
+
+        // Also verify small-batch opts path with explicit `min_keys = 4` across 4 threads.
+        let small_keys: [codec.Key; 8] = [
+            all_keys[0], all_keys[1], all_keys[3], all_keys[15],
+            all_keys[16], all_keys[77], all_keys[total], all_keys[total + 1u64],
+        ]
+        let (_, small_serial) = view.get_many(small_keys)?
+        let small_par = view.read_many_with_front_parallel_opts(small_keys, 4u64, 4u64)?
+        assert small_par.len() == 8u64
+        for j in 0u64..8u64 {
+            assert option_account_norm_eq(small_serial[j], small_par[j])
+        }
+
+        // Clear synthetic front and verify `prepare_layer_against_view_parallel` matches `prepare_layer_against_view`!
+        let store2 = AccountStore.open(tmp.path())?
+        let view2 = store2.view()
+        let changes_serial: Vec<AccountChange> = Vec.with_capacity<AccountChange>(total)
+        let changes_par: Vec<AccountChange> = Vec.with_capacity<AccountChange>(total)
+        let ci: u64 = 0u64
+        while ci < total {
+            let k = all_keys[ci]
+            let acc_opt: Option<codec.StoredAccount> = if (ci % 10u64) == 0u64 {
+                .None
+            } else {
+                .Some(make_account(2_000u64 + ci, 3u8, false, 0u64, [(ci & 0xffu64).to_u8()]))
+            }
+            changes_serial.push(AccountChange { key: k, account: clone_option_account(acc_opt) })
+            changes_par.push(AccountChange { key: k, account: move acc_opt })
+            ci += 1u64
+        }
+        let fp_seed = store2.fingerprint_seed()
+        let fp_slot = store2.fingerprint_slot()
+        let p_serial = prepare_layer_against_view(
+            view2,
+            fp_seed,
+            fp_slot,
+            Map.new<codec.Key, u64>(),
+            LayerBatch { base_slot: 100u64, slot: 130u64, changes: move changes_serial, expected_lthash: .None },
+        )?
+        let p_par = prepare_layer_against_view_parallel(
+            view2,
+            fp_seed,
+            fp_slot,
+            Map.new<codec.Key, u64>(),
+            LayerBatch { base_slot: 100u64, slot: 130u64, changes: move changes_par, expected_lthash: .None },
+            8u64,
+        )?
+        assert p_par.lthash == p_serial.lthash
+        assert p_par.changed_count == p_serial.changed_count
+        assert p_par.closed_count == p_serial.closed_count
+        assert p_par.effective_keys.len() == p_serial.effective_keys.len()
+
+        let _ = store2.commit_prepared_layer(move p_par)?
+        assert store2.exact_slot() == 130u64
+        assert store2.verify_full_lthash()? == store2.lthash()
+    }
+}

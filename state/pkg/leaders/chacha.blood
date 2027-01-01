@@ -1,0 +1,282 @@
+/// Pure-Blood ChaCha20 RNG and Agave-exact weighted index sampling.
+///
+/// Matches `rand_chacha 0.3.1` (`ChaCha20Rng` / `ChaChaRng`), `agave_random::range::UniformU64Sampler`,
+/// and `agave_random::weighted::WeightedU64Index` bit-for-bit.
+namespace leaders
+
+priv const CHACHA_CONST_0: u32 = 0x6170_7865
+priv const CHACHA_CONST_1: u32 = 0x3320_646e
+priv const CHACHA_CONST_2: u32 = 0x7962_2d32
+priv const CHACHA_CONST_3: u32 = 0x6b20_6574
+priv const CHACHA_BLOCK_WORDS: u64 = 16
+
+/// Deterministic 20-round ChaCha PRNG matching `rand_chacha::ChaChaRng` (64-bit block counter,
+/// 64-bit stream ID, little-endian word layout).
+@derive(Eq)
+pub struct ChaChaRng {
+    priv key: [u32; 8]
+    priv block_counter: u64
+    priv stream: u64
+    priv buf: [u32; 16]
+    priv index: u64
+}
+
+priv fn chacha_quarter_round(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    x[a] = x[a].wrapping_add(x[b])
+    x[d] = (x[d] ^ x[a]).rotate_left(16)
+    x[c] = x[c].wrapping_add(x[d])
+    x[b] = (x[b] ^ x[c]).rotate_left(12)
+    x[a] = x[a].wrapping_add(x[b])
+    x[d] = (x[d] ^ x[a]).rotate_left(8)
+    x[c] = x[c].wrapping_add(x[d])
+    x[b] = (x[b] ^ x[c]).rotate_left(7)
+}
+
+priv fn chacha_refill(mut rng: ChaChaRng) {
+    let init: [u32; 16] = [
+        CHACHA_CONST_0,
+        CHACHA_CONST_1,
+        CHACHA_CONST_2,
+        CHACHA_CONST_3,
+        rng.key[0],
+        rng.key[1],
+        rng.key[2],
+        rng.key[3],
+        rng.key[4],
+        rng.key[5],
+        rng.key[6],
+        rng.key[7],
+        (rng.block_counter & 0xffff_ffff).to_u32(),
+        (rng.block_counter >> 32).to_u32(),
+        (rng.stream & 0xffff_ffff).to_u32(),
+        (rng.stream >> 32).to_u32(),
+    ]
+    let x = init
+    for _ in 0u64..10 {
+        // Column rounds
+        chacha_quarter_round(mut x, 0, 4, 8, 12)
+        chacha_quarter_round(mut x, 1, 5, 9, 13)
+        chacha_quarter_round(mut x, 2, 6, 10, 14)
+        chacha_quarter_round(mut x, 3, 7, 11, 15)
+        // Diagonal rounds
+        chacha_quarter_round(mut x, 0, 5, 10, 15)
+        chacha_quarter_round(mut x, 1, 6, 11, 12)
+        chacha_quarter_round(mut x, 2, 7, 8, 13)
+        chacha_quarter_round(mut x, 3, 4, 9, 14)
+    }
+    for i in 0u64..CHACHA_BLOCK_WORDS {
+        rng.buf[i] = x[i].wrapping_add(init[i])
+    }
+    rng.block_counter = rng.block_counter.wrapping_add(1)
+    rng.index = 0
+}
+
+/// Initializes a `ChaChaRng` from a 32-byte seed with counter = 0 and stream = 0.
+pub fn ChaChaRng.from_seed(seed: [u8; 32]) -> ChaChaRng {
+    let key: [u32; 8] = [0u32; 8]
+    for i in 0u64..8 {
+        key[i] = std.bytes.load_u32_le(seed, i * 4)
+    }
+    ChaChaRng {
+        key,
+        block_counter: 0,
+        stream: 0,
+        buf: [0u32; 16],
+        index: CHACHA_BLOCK_WORDS,
+    }
+}
+
+/// Initializes a `ChaChaRng` using Solana's epoch seed (`epoch.to_le_bytes()` padded to 32 zero bytes).
+pub fn ChaChaRng.from_epoch(epoch: u64) -> ChaChaRng {
+    let seed: [u8; 32] = [0u8; 32]
+    seed[0] = (epoch & 0xff).to_u8()
+    seed[1] = ((epoch >> 8) & 0xff).to_u8()
+    seed[2] = ((epoch >> 16) & 0xff).to_u8()
+    seed[3] = ((epoch >> 24) & 0xff).to_u8()
+    seed[4] = ((epoch >> 32) & 0xff).to_u8()
+    seed[5] = ((epoch >> 40) & 0xff).to_u8()
+    seed[6] = ((epoch >> 48) & 0xff).to_u8()
+    seed[7] = ((epoch >> 56) & 0xff).to_u8()
+    ChaChaRng.from_seed(seed)
+}
+
+/// Returns the 32-byte seed backing this `ChaChaRng`.
+pub fn ChaChaRng.get_seed(rng: ChaChaRng) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..8 {
+        let w = rng.key[i]
+        let off = i * 4
+        out[off] = (w & 0xff).to_u8()
+        out[off + 1] = ((w >> 8) & 0xff).to_u8()
+        out[off + 2] = ((w >> 16) & 0xff).to_u8()
+        out[off + 3] = ((w >> 24) & 0xff).to_u8()
+    }
+    out
+}
+
+/// Returns the 64-bit stream identifier (nonce).
+pub fn ChaChaRng.get_stream(rng: ChaChaRng) -> u64 {
+    rng.stream
+}
+
+/// Sets the 64-bit stream identifier, refreshing the current buffered block if already loaded.
+pub fn ChaChaRng.set_stream(mut rng: ChaChaRng, stream: u64) {
+    rng.stream = stream
+    if rng.index < CHACHA_BLOCK_WORDS {
+        let saved_index = rng.index
+        rng.block_counter = rng.block_counter.wrapping_sub(1)
+        chacha_refill(mut rng)
+        rng.index = saved_index
+    }
+}
+
+/// Returns the current stream offset in 32-bit words (valid for offsets < 2^64 words).
+pub fn ChaChaRng.get_word_pos(rng: ChaChaRng) -> u64 {
+    if rng.index >= CHACHA_BLOCK_WORDS {
+        return rng.block_counter.wrapping_mul(CHACHA_BLOCK_WORDS)
+    }
+    let cur_block = rng.block_counter.wrapping_sub(1)
+    cur_block.wrapping_mul(CHACHA_BLOCK_WORDS).wrapping_add(rng.index)
+}
+
+/// Seeks the generator to `word_pos` 32-bit words from the start of the stream.
+pub fn ChaChaRng.set_word_pos(mut rng: ChaChaRng, word_pos: u64) {
+    let block = word_pos / CHACHA_BLOCK_WORDS
+    let rem = word_pos % CHACHA_BLOCK_WORDS
+    rng.block_counter = block
+    if rem == 0 {
+        rng.index = CHACHA_BLOCK_WORDS
+    } else {
+        chacha_refill(mut rng)
+        rng.index = rem
+    }
+}
+
+/// Generates the next little-endian `u32` word from the ChaCha20 keystream.
+pub fn ChaChaRng.next_u32(mut rng: ChaChaRng) -> u32 {
+    if rng.index >= CHACHA_BLOCK_WORDS {
+        chacha_refill(mut rng)
+    }
+    let v = rng.buf[rng.index]
+    rng.index += 1
+    v
+}
+
+/// Generates the next `u64` by combining two consecutive `next_u32()` draws (low word first).
+pub fn ChaChaRng.next_u64(mut rng: ChaChaRng) -> u64 {
+    let lo = rng.next_u32().to_u64()
+    let hi = rng.next_u32().to_u64()
+    (hi << 32) | lo
+}
+
+/// Fills `dst` with little-endian bytes drawn from consecutive `u32` words
+/// (matching `rand_core::block::BlockRng::fill_bytes`, discarding trailing unused bytes of the final word).
+pub fn ChaChaRng.fill_bytes(mut rng: ChaChaRng, mut dst: [u8]) {
+    let pos: u64 = 0
+    let total = dst.len()
+    while pos < total {
+        let w = rng.next_u32()
+        let take = std.num.min(4u64, total - pos)
+        if take >= 1 { dst[pos] = (w & 0xff).to_u8() }
+        if take >= 2 { dst[pos + 1] = ((w >> 8) & 0xff).to_u8() }
+        if take >= 3 { dst[pos + 2] = ((w >> 16) & 0xff).to_u8() }
+        if take >= 4 { dst[pos + 3] = ((w >> 24) & 0xff).to_u8() }
+        pos += take
+    }
+}
+
+/// Uniformly samples a `u64` in `[low, high)` using Agave / `rand 0.8` rejection sampling.
+/// Returns `low` if `high <= low`.
+pub fn ChaChaRng.gen_range(mut rng: ChaChaRng, low: u64, high: u64) -> u64 {
+    if high <= low {
+        return low
+    }
+    let span = high - low
+    let sampler = UniformU64Sampler.new_unchecked(span)
+    low.wrapping_add(sampler.sample(mut rng))
+}
+
+/// Exact Agave `agave_random::range::UniformU64Sampler` (bit-identical to `rand <= 0.8.5`).
+@derive(Copy, Eq)
+pub struct UniformU64Sampler {
+    pub range_end: u64
+    pub zone: u64
+}
+
+priv fn UniformU64Sampler.new_unchecked(range_end: u64) -> UniformU64Sampler {
+    let ints_to_reject = (std.u64.MAX - range_end + 1) % range_end
+    let zone = std.u64.MAX - ints_to_reject
+    UniformU64Sampler { range_end, zone }
+}
+
+/// Constructs a `UniformU64Sampler` for `[0, range_end)`. Fails if `range_end == 0`.
+pub fn UniformU64Sampler.new(range_end: u64) -> UniformU64Sampler fails { LeadersError } {
+    if range_end == 0 {
+        fail .InvalidStakeData { msg: "UniformU64Sampler range_end must be > 0" }
+    }
+    UniformU64Sampler.new_unchecked(range_end)
+}
+
+/// Samples a uniform integer in `[0, s.range_end)` from `rng`.
+pub fn UniformU64Sampler.sample(s: UniformU64Sampler, mut rng: ChaChaRng) -> u64 {
+    loop {
+        let wide = std.u64.mul_wide(rng.next_u64(), s.range_end)
+        if wide.lo <= s.zone {
+            return wide.hi
+        }
+    }
+}
+
+/// Exact Agave `agave_random::weighted::WeightedU64Index` (bit-identical to `rand <= 0.8.5`).
+pub struct WeightedU64Index {
+    priv cumulative_weights: Vec<u64>
+    priv sampler: UniformU64Sampler
+}
+
+/// Constructs a `WeightedU64Index` from non-empty weights with positive, non-overflowing sum.
+pub fn WeightedU64Index.new(weights: [u64]) -> WeightedU64Index fails { LeadersError } {
+    if weights.is_empty() {
+        fail .InvalidStakeData { msg: "WeightedU64Index requires non-empty weights" }
+    }
+    let cumulative: Vec<u64> = Vec.with_capacity(weights.len() - 1)
+    let total_weight: u64 = 0
+    let last_idx = weights.len() - 1
+    for i in 0u64..weights.len() {
+        let next_total = total_weight.checked_add(weights[i]) catch {
+            std.Overflow => fail .InvalidStakeData { msg: "WeightedU64Index total weight overflow" }
+        }
+        total_weight = next_total
+        if i < last_idx {
+            cumulative.push(total_weight)
+        }
+    }
+    if total_weight == 0 {
+        fail .InvalidStakeData { msg: "WeightedU64Index requires positive total weight" }
+    }
+    let sampler = UniformU64Sampler.new(total_weight)?
+    WeightedU64Index {
+        cumulative_weights: move cumulative,
+        sampler,
+    }
+}
+
+/// Returns the total weight across all entries in the index.
+pub fn WeightedU64Index.total_weight(w: WeightedU64Index) -> u64 {
+    w.sampler.range_end
+}
+
+/// Draws a weighted index in `0..weights.len()` using `partition_point(|cw| cw <= chosen)`.
+pub fn WeightedU64Index.sample(w: WeightedU64Index, mut rng: ChaChaRng) -> u64 {
+    let chosen = w.sampler.sample(mut rng)
+    let lo: u64 = 0
+    let hi: u64 = w.cumulative_weights.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if w.cumulative_weights[mid] <= chosen {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}

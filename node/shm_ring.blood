@@ -1,6 +1,6 @@
 /// Zero-copy `/dev/shm` lock-free Single-Producer Multi-Consumer (SPMC) ring (`BSHM` v3) for
 /// streaming `BTAP` frames (`Block = 1`, `EARLY_SLOT = 2`, `EARLY_BATCH = 3`,
-/// `EARLY_ENTRIES = 4`, `SLOT_ABORT = 5`, `BLOCK_PROOF = 6`, `BLOCK_SHREDS = 7`) from Blood `node` to Rust `blood-state`,
+/// `EARLY_ENTRIES = 4`, `SLOT_ABORT = 5`, `BLOCK_PROOF = 6`, `BLOCK_SHREDS = 7`) from Blood `node` to `blood-state`,
 /// ShredStream, and Blood `svm` with sub-50us IPC latency and zero TCP loopback copies.
 ///
 /// Exact shared binary layout (little-endian, 64-byte cache-line aligned):

@@ -1,0 +1,26 @@
+Workspace {
+    members: [
+        "pkg/codec",
+        "pkg/pack",
+        "pkg/hash",
+        "pkg/loop",
+        "pkg/safe",
+        "pkg/accounts",
+        "pkg/index",
+        "pkg/history",
+        "pkg/snapshot",
+        "pkg/bank",
+        "pkg/tap",
+        "pkg/leaders",
+        "pkg/http",
+        "pkg/rpc-accounts",
+        "pkg/rpc-chain",
+        "pkg/send",
+        "pkg/streams",
+        "pkg/compressed",
+        "pkg/proof",
+        "pkg/breakers",
+        "app",
+    ]
+    toolchain: "0.0.28"
+}

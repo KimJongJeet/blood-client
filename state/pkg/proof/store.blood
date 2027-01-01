@@ -1,0 +1,310 @@
+/// Rolling bounded proof store (`ShredProofStore`, default `MAX_STORED_PROOF_SLOTS = 20_000`)
+/// and structured `NoProofInfo` error reporting matching `state/src/db.rs` and `state/src/proof.rs`.
+namespace proof
+
+/// Structured absence/retry detail when a block or tx proof is not yet stored or has aged out.
+@derive(Copy, Eq)
+pub struct NoProofInfo {
+    /// `.None` when the newest proof was requested and none exists yet.
+    pub slot: Option<u64>
+    /// Suggested retry delay in milliseconds if the shreds may still arrive (`slot + 150 > tip`).
+    pub retry_ms: Option<u64>
+}
+
+pub fn NoProofInfo.of(store: ShredProofStore, slot: u64) -> NoProofInfo {
+    let tip = std.num.max(store.indexed_slot, store.latest_proof_slot)
+    let wait = slot.saturating_sub(tip).saturating_mul(400).saturating_add(1_000)
+    let retry: Option<u64> = if slot.saturating_add(PROOF_CAN_COME) > tip {
+        .Some(wait)
+    } else {
+        .None
+    }
+    NoProofInfo { slot: .Some(slot), retry_ms: retry }
+}
+
+/// Formats the exact error message matching `state/src/proof.rs::NoProof::message`.
+pub fn format_no_proof_slot_msg(slot: u64, may_still_arrive: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if may_still_arrive {
+        out.push_str("The proof of slot ")
+        out.push_u64(slot)
+        out.push_str(" is not stored yet")
+    } else {
+        out.push_str("No proof of slot ")
+        out.push_u64(slot)
+        out.push_str(" is stored, only those of the last ")
+        out.push_u64(MAX_STORED_PROOF_SLOTS)
+        out.push_str(" slots are kept")
+    }
+    std.bytes.Bytes.into_str(move out) ?? "No proof stored"
+}
+
+pub fn NoProofInfo.message(info: NoProofInfo) -> str {
+    match (info.slot, info.retry_ms) {
+        (.None, _) => "No proof of a block is stored yet",
+        (.Some(slot), .Some(_)) => format_no_proof_slot_msg(slot, true),
+        (.Some(slot), .None) => format_no_proof_slot_msg(slot, false),
+    }
+}
+
+pub fn NoProofInfo.data_json(info: NoProofInfo) -> codec.JsonValue {
+    let fields: Vec<(str, codec.JsonValue)> = []
+    if info.retry_ms is .Some(ms) {
+        fields.push(("retryAfterMs", .Uint(ms)))
+    }
+    match info.slot {
+        .Some(s) => fields.push(("slot", .Uint(s))),
+        .None => fields.push(("slot", .Null)),
+    }
+    .Object(move fields)
+}
+
+/// What proves the blocks of the last `max_slots` slots (default `MAX_STORED_PROOF_SLOTS = 20_000`). A block has two parts: a small record
+/// (`BTAP_TYPE_BLOCK_PROOF = 6`, some KB), always in memory, and its leaves (`BTAP_TYPE_BLOCK_SHREDS = 7`, 1 to 2.5 MB). With a `leaves_dir`
+/// the leaves lie there, one file per slot, and only the numbers of those slots are kept here; without one they stay in memory too.
+pub struct ShredProofStore {
+    pub max_slots: u64
+    pub indexed_slot: u64
+    pub latest_proof_slot: u64
+    /// The folder with the leaves. Empty: they stay in memory, as in a test.
+    pub leaves_dir: str
+    priv proofs_from: u64
+    priv block_proofs: std.Map<u64, StoredBlockProof>
+    /// Leaves in memory: all of them without `leaves_dir`, else only those whose file is still being written.
+    priv shred_leaves: std.Map<u64, Vec<u8>>
+    /// The slots whose leaves are in a file of `leaves_dir`.
+    priv leaves_in_files: std.Map<u64, bool>
+    /// What came in from before the window. It goes when the next one is stored.
+    priv late_slots: Vec<u64>
+}
+
+/// Creates a rolling `ShredProofStore` bounded to `MAX_STORED_PROOF_SLOTS` (`20_000`) slots.
+pub fn ShredProofStore.new() -> ShredProofStore {
+    ShredProofStore.with_max_slots(MAX_STORED_PROOF_SLOTS)
+}
+
+/// Creates a rolling `ShredProofStore` bounded to `max_slots` slots (minimum 1).
+pub fn ShredProofStore.with_max_slots(max_slots: u64) -> ShredProofStore {
+    let cap = if max_slots == 0 { 1u64 } else { max_slots }
+    ShredProofStore {
+        max_slots: cap,
+        indexed_slot: 0,
+        latest_proof_slot: 0,
+        leaves_dir: "",
+        proofs_from: 0,
+        block_proofs: std.Map.new<u64, StoredBlockProof>(),
+        shred_leaves: std.Map.new<u64, Vec<u8>>(),
+        leaves_in_files: std.Map.new<u64, bool>(),
+        late_slots: Vec.new<u64>(),
+    }
+}
+
+/// Updates the tip indexed slot used to decide whether missing proofs might still arrive.
+pub fn ShredProofStore.set_indexed_slot(mut s: ShredProofStore, slot: u64) {
+    if slot > s.indexed_slot {
+        s.indexed_slot = slot
+    }
+}
+
+/// Number of `StoredBlockProof` records currently retained in the rolling window.
+pub fn ShredProofStore.proofs_count(s: ShredProofStore) -> u64 {
+    s.block_proofs.len()
+}
+
+/// Number of slots whose leaves are stored, in memory or in a file.
+pub fn ShredProofStore.shred_leaves_count(s: ShredProofStore) -> u64 {
+    s.shred_leaves.len() + s.leaves_in_files.len()
+}
+
+/// Whether the record of `slot` is stored.
+pub fn ShredProofStore.has_block_proof(s: ShredProofStore, slot: u64) -> bool {
+    s.block_proofs.contains(slot)
+}
+
+/// Whether the leaves of `slot` are stored, in memory or in a file.
+pub fn ShredProofStore.has_leaves(s: ShredProofStore, slot: u64) -> bool {
+    s.shred_leaves.contains(slot) || s.leaves_in_files.contains(slot)
+}
+
+/// Highest slot whose block proof has been written into this store.
+pub fn ShredProofStore.latest_slot(s: ShredProofStore) -> u64 {
+    s.latest_proof_slot
+}
+
+/// The first slot that is still kept when `newest` is the newest one.
+pub fn ShredProofStore.first_kept_slot(s: ShredProofStore, newest: u64) -> u64 {
+    let cap = if s.max_slots == 0 { 1u64 } else { s.max_slots }
+    newest.saturating_add(1).saturating_sub(cap)
+}
+
+/// Forgets everything of `slot`. 1 if its record was here.
+priv fn ShredProofStore.drop_slot(mut s: ShredProofStore, slot: u64) -> u64 {
+    let _ = s.shred_leaves.remove(slot)
+    let _ = s.leaves_in_files.remove(slot)
+    if s.block_proofs.remove(slot) is .Some(_) { 1u64 } else { 0u64 }
+}
+
+/// Drops what is older than the window that ends at `newest`, but not `keep_slot`, which is being stored: that one goes with the next.
+/// Returns the number of dropped records. It runs for every block under a lock, so only the slots that leave the window are touched.
+priv fn ShredProofStore.prune_older(mut s: ShredProofStore, keep_slot: u64, newest: u64) -> u64 {
+    let pruned: u64 = 0
+    if !s.late_slots.is_empty() {
+        let late = std.mem.replace(mut s.late_slots, Vec.new<u64>())
+        for i in 0u64..late.len() {
+            if late[i] != keep_slot { pruned += s.drop_slot(late[i]) }
+        }
+    }
+    let from = s.proofs_from
+    let to = s.first_kept_slot(newest)
+    if to > from {
+        let held = s.block_proofs.len() + s.shred_leaves.len() + s.leaves_in_files.len()
+        if to - from <= held {
+            for slot in from..to {
+                if slot != keep_slot { pruned += s.drop_slot(slot) }
+            }
+        } else {
+            // The first slot of all, or a jump over more slots than are stored: go through what is there instead.
+            let old: Vec<u64> = []
+            s.block_proofs.for_each { k, _ =>
+                if k < to && k != keep_slot { old.push(k) }
+            }
+            s.shred_leaves.for_each { k, _ =>
+                if k < to && k != keep_slot { old.push(k) }
+            }
+            s.leaves_in_files.for_each { k, _ =>
+                if k < to && k != keep_slot { old.push(k) }
+            }
+            for i in 0u64..old.len() {
+                pruned += s.drop_slot(old[i])
+            }
+        }
+        s.proofs_from = to
+    }
+    if keep_slot < s.proofs_from { s.late_slots.push(keep_slot) }
+    pruned
+}
+
+/// Stores a `StoredBlockProof` and prunes slots outside the rolling `max_slots` window.
+/// Returns the number of pruned block proofs.
+pub fn ShredProofStore.put_block_proof(mut s: ShredProofStore, proof: StoredBlockProof) -> u64 {
+    let slot = proof.slot
+    let newest = std.num.max(s.latest_proof_slot, slot)
+    let pruned = s.prune_older(slot, newest)
+    s.block_proofs.insert(slot, proof.duplicate())
+    s.latest_proof_slot = newest
+    pruned
+}
+
+/// Stores the leaves of `slot` in memory and prunes entries outside the window. `raw` starts with the slot (`leaves_with_slot`).
+/// Returns the number of pruned block proofs.
+pub fn ShredProofStore.put_shred_leaves_bytes(mut s: ShredProofStore, slot: u64, raw: [u8]) -> u64 {
+    let newest = std.num.max(s.latest_proof_slot, slot)
+    let pruned = s.prune_older(slot, newest)
+    let copy = copy_slice_vec(raw)
+    s.shred_leaves.insert(slot, move copy)
+    pruned
+}
+
+/// Keeps the leaves of `slot` in memory until `note_leaves_file` says that they are in their file, or `forget_leaves_in_memory` that they
+/// never will be. So a block can be proven at once, however slow the disk is.
+pub fn ShredProofStore.hold_leaves(mut s: ShredProofStore, slot: u64, move raw: Vec<u8>) {
+    let newest = std.num.max(s.latest_proof_slot, slot)
+    let _ = s.prune_older(slot, newest)
+    s.shred_leaves.insert(slot, move raw)
+}
+
+/// Notes that the leaves of `slot` are in their file. Returns the copy in memory, which is not needed any more: 2 MB that the caller lets
+/// go after the lock.
+pub fn ShredProofStore.note_leaves_file(mut s: ShredProofStore, slot: u64) -> Option<Vec<u8>> {
+    let newest = std.num.max(s.latest_proof_slot, slot)
+    let _ = s.prune_older(slot, newest)
+    s.leaves_in_files.insert(slot, true)
+    s.shred_leaves.remove(slot)
+}
+
+/// Gives the copy in memory back, if there is one. Leaves in a file stay.
+pub fn ShredProofStore.forget_leaves_in_memory(mut s: ShredProofStore, slot: u64) -> Option<Vec<u8>> {
+    s.shred_leaves.remove(slot)
+}
+
+/// Encodes and stores a `ShredLeafSet` for `rec.slot`, pruning older entries outside the window.
+pub fn ShredProofStore.put_shred_leaf_set(mut s: ShredProofStore, rec: ShredLeafSet) -> u64 {
+    let slot = rec.slot
+    let encoded = encode_shred_leaf_set_payload(rec)
+    s.put_shred_leaves_bytes(slot, encoded.view_of())
+}
+
+/// Looks up the stored `StoredBlockProof` for `slot`, if retained.
+pub fn ShredProofStore.get_block_proof(s: ShredProofStore, slot: u64) -> Option<StoredBlockProof> {
+    match s.block_proofs.get_view(slot) {
+        .Some(rec) => .Some(rec.duplicate()),
+        .None => .None,
+    }
+}
+
+/// Looks up the leaves of `slot` in memory (the slot, then the body of the `BTAP_TYPE_BLOCK_SHREDS = 7` message).
+pub fn ShredProofStore.get_shred_leaves_bytes(s: ShredProofStore, slot: u64) -> Option<Vec<u8>> {
+    match s.shred_leaves.get_view(slot) {
+        .Some(raw) => .Some(copy_slice_vec(raw.view_of())),
+        .None => .None,
+    }
+}
+
+/// Looks up and parses the leaves of `slot` in memory, returning `.None` if absent, malformed or those of another slot.
+pub fn ShredProofStore.get_shred_leaf_set(s: ShredProofStore, slot: u64) -> Option<ShredLeafSet> {
+    let .Some(raw) = s.shred_leaves.get_view(slot) else { return .None }
+    let .Some(leaves) = parse_shred_leaf_set_payload(raw.view_of()) else { return .None }
+    if leaves.slot != slot { return .None }
+    .Some(move leaves)
+}
+
+/// Looks up the `block_id` of `parent_slot` if its `StoredBlockProof` is retained.
+pub fn ShredProofStore.get_parent_block_id(s: ShredProofStore, parent_slot: u64) -> Option<[u8; 32]> {
+    if parent_slot == 0 {
+        return .None
+    }
+    match s.block_proofs.get_view(parent_slot) {
+        .Some(rec) => .Some(rec.block_id),
+        .None => .None,
+    }
+}
+
+/// The slots from `from` down to `floor` that have both parts, the newest first, at most `most` of them.
+pub fn ShredProofStore.slots_with_both(s: ShredProofStore, from: u64, floor: u64, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let cur = from
+    while out.len() < most && cur >= floor {
+        if s.has_block_proof(cur) && s.has_leaves(cur) { out.push(cur) }
+        if cur == 0 { break }
+        cur -= 1
+    }
+    out
+}
+
+/// A small store of its own with what proofs of `slots` need: their records and those of their parents, and where the leaves are. Leaves in
+/// files are not read here, `load_leaves` reads them afterwards. Those that are still in memory are copied, 2 MB for a slot: under a lock ask
+/// for one slot at a time.
+pub fn ShredProofStore.slice_of(s: ShredProofStore, slots: [u64]) -> ShredProofStore {
+    let out = ShredProofStore.with_max_slots(std.u64.MAX)
+    out.leaves_dir = s.leaves_dir.clone()
+    for i in 0u64..slots.len() {
+        let slot = slots[i]
+        if s.block_proofs.get_view(slot) is .Some(rec) {
+            let parent_slot = rec.parent_slot
+            out.block_proofs.insert(slot, rec.duplicate())
+            if parent_slot > 0 && !out.block_proofs.contains(parent_slot) {
+                if s.block_proofs.get_view(parent_slot) is .Some(parent) {
+                    out.block_proofs.insert(parent_slot, parent.duplicate())
+                }
+            }
+        }
+        if s.shred_leaves.get_view(slot) is .Some(raw) {
+            out.shred_leaves.insert(slot, copy_slice_vec(raw.view_of()))
+        } else if s.leaves_in_files.contains(slot) {
+            out.leaves_in_files.insert(slot, true)
+        }
+    }
+    out.indexed_slot = s.indexed_slot
+    out.latest_proof_slot = s.latest_proof_slot
+    out
+}

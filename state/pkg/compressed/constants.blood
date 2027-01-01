@@ -1,0 +1,403 @@
+/// Light Protocol program IDs, canonical tree addresses, Anchor/V2 discriminators,
+/// BN254 scalar field constants, Keccak-256, and encoding helpers for `compressed`.
+namespace compressed
+
+/// Light System Program (`SySTEM1eSU2p4BGQfQpimFEWWSC1XDFeun3Nqzz3rT7`).
+pub const LIGHT_SYSTEM_PROGRAM_ID: [u8; 32] = [
+    0x06, 0xa7, 0x55, 0xf8, 0x21, 0x39, 0x05, 0x4d,
+    0x44, 0x24, 0xb1, 0x5a, 0xf0, 0xc4, 0x30, 0xcf,
+    0x2f, 0x4b, 0x7f, 0x98, 0x79, 0x3a, 0xda, 0x12,
+    0x52, 0xd4, 0x8f, 0x36, 0x66, 0xc6, 0xcb, 0xce,
+]
+
+/// Light Account Compression Program (`compr6CUsB5m2jS4Y3831ztGSTnDpnKJTKS95d64XVq`).
+pub const ACCOUNT_COMPRESSION_PROGRAM_ID: [u8; 32] = [
+    0x09, 0x2c, 0x36, 0xec, 0x22, 0xf5, 0x17, 0x83,
+    0x00, 0xfd, 0xb4, 0x4a, 0xaa, 0x6a, 0xff, 0xcf,
+    0xf0, 0xa4, 0x6e, 0x1c, 0xbc, 0x64, 0x1c, 0x0e,
+    0x3e, 0xd0, 0x9d, 0xa1, 0x3b, 0x9e, 0xf5, 0x08,
+]
+
+/// Light Compressed Token Program (`cTokenmWW8bLPjZEBAUgYy3zKxQZW6VKi7bqNFEVv3m`).
+pub const LIGHT_COMPRESSED_TOKEN_PROGRAM_ID: [u8; 32] = [
+    0x09, 0x15, 0xa3, 0x57, 0x23, 0x79, 0x4e, 0x8f,
+    0xb6, 0x5d, 0x07, 0x5b, 0x6b, 0x72, 0x69, 0x9c,
+    0x38, 0xdd, 0x02, 0xe5, 0x94, 0x8b, 0x75, 0xb0,
+    0xe5, 0xa0, 0x41, 0x8e, 0x80, 0x97, 0x5b, 0x44,
+]
+
+/// Authority named by all official Light Protocol trees (`24rt4RgeyjUCWGS2eF7L7gyNMuz6JWdqYpAvb1KRoHxs`).
+pub const LIGHT_TREE_AUTHORITY: [u8; 32] = [
+    0x0f, 0xd8, 0xd4, 0x47, 0xd3, 0xa3, 0x3e, 0x55,
+    0x2c, 0x98, 0xf1, 0x1f, 0x17, 0x76, 0xae, 0x32,
+    0xe2, 0x0e, 0xc2, 0x87, 0x14, 0x08, 0x39, 0x44,
+    0x0f, 0x5d, 0x30, 0xc6, 0xe7, 0x57, 0x48, 0xd8,
+]
+
+/// Canonical Light Protocol V1 state Merkle tree #2 (`smt2rJAFdyJJupwMKAqTNAJwvjhmiZ4JYGZmbVRw1Ho`).
+pub const CANONICAL_V1_STATE_TREE_2: [u8; 32] = [
+    0x0d, 0x01, 0xc9, 0x49, 0x38, 0xe6, 0x02, 0x5a,
+    0xa8, 0x46, 0xf4, 0x7a, 0xdd, 0xc2, 0x31, 0xcb,
+    0x55, 0x4c, 0xe9, 0xeb, 0xf9, 0xd2, 0x5c, 0x7d,
+    0xad, 0xe4, 0xdf, 0x96, 0xc1, 0x1a, 0x7b, 0xbe,
+]
+
+/// Backward-compatible alias for `CANONICAL_V1_STATE_TREE_2` (`smt2rJ...`).
+pub const CANONICAL_V2_STATE_TREE_1: [u8; 32] = CANONICAL_V1_STATE_TREE_2
+
+/// Canonical Light Protocol V1 state Merkle tree #1 (`smt1NamzXdq4AMqS2fS2F1i5KTYPZRhoHgWx38d8WsT`).
+pub const CANONICAL_V1_STATE_TREE_1: [u8; 32] = [
+    0x0d, 0x01, 0xc9, 0x28, 0xab, 0x45, 0xd3, 0x65,
+    0x59, 0x5a, 0x34, 0xe8, 0x77, 0x17, 0xfb, 0xb0,
+    0x00, 0x8a, 0x19, 0xd2, 0x2f, 0x05, 0x2c, 0x9d,
+    0xa1, 0xf9, 0x88, 0xc4, 0x7c, 0x57, 0xde, 0x3a,
+]
+
+/// Canonical Light Protocol V1 address Merkle tree (`amt1Ayt45jfbdw5YSo7iz6WZxUmnZsQTYXy82hVwyC2`).
+pub const CANONICAL_V1_ADDRESS_TREE_1: [u8; 32] = [
+    0x08, 0xa6, 0xe9, 0x75, 0xe7, 0x12, 0x25, 0xe3,
+    0xe8, 0x01, 0x5a, 0xc7, 0x0a, 0xff, 0x6e, 0x78,
+    0xb0, 0xbd, 0xd8, 0x82, 0xe4, 0x92, 0x2a, 0x7e,
+    0x83, 0x86, 0x0f, 0x37, 0x81, 0xe8, 0x65, 0x4f,
+]
+
+/// Canonical Light Protocol V2 batched address Merkle tree (`amt2kaJA14v3urZbZvnc5v2np8jqvc4Z8zDep5wbtzx`).
+pub const CANONICAL_V2_ADDRESS_TREE_1: [u8; 32] = [
+    0x08, 0xa6, 0xe9, 0x98, 0xb0, 0x5f, 0xe9, 0x2b,
+    0x98, 0xa0, 0xd9, 0xf7, 0x79, 0xd9, 0xdb, 0xe8,
+    0xb2, 0xf3, 0xee, 0xf6, 0x78, 0x13, 0x28, 0x7b,
+    0xeb, 0xa5, 0x26, 0x49, 0x80, 0x91, 0x68, 0xbd,
+]
+
+/// Anchor discriminator `sha256("account:StateMerkleTreeAccount")[0..8]`.
+pub const LIGHT_V1_STATE_TREE_DISCRIMINATOR: [u8; 8] = [
+    0xac, 0x2b, 0xac, 0xba, 0x1d, 0x49, 0xdb, 0x54,
+]
+
+/// Anchor discriminator `sha256("account:AddressMerkleTreeAccount")[0..8]`.
+pub const LIGHT_V1_ADDRESS_TREE_DISCRIMINATOR: [u8; 8] = [
+    0x0b, 0xa1, 0xaf, 0x09, 0xd4, 0xe5, 0x49, 0x49,
+]
+
+/// Discriminator magic for Light Protocol V2 `BatchedMerkleTreeAccount`.
+pub const LIGHT_V2_BATCHED_TREE_DISCRIMINATOR: [u8; 8] = b"BatchMta"
+
+/// Discriminator magic for Light Protocol V2 batched output queue (`queueacc`).
+pub const LIGHT_QUEUE_DISCRIMINATOR: [u8; 8] = b"queueacc"
+
+/// Light Protocol tree type identifiers.
+pub const LIGHT_TREE_TYPE_STATE_V1: u64 = 1
+pub const LIGHT_TREE_TYPE_ADDRESS_V1: u64 = 2
+pub const LIGHT_TREE_TYPE_STATE_V2: u64 = 3
+pub const LIGHT_TREE_TYPE_ADDRESS_V2: u64 = 4
+
+/// Account byte offsets for V1 `StateMerkleTreeAccount` / `AddressMerkleTreeAccount`
+/// and V2 `BatchedMerkleTreeAccount`.
+pub const LIGHT_V1_AUTHORITY_OFFSET: u64 = 8
+pub const LIGHT_V1_TREE_HEADER_OFFSET: u64 = 224
+pub const LIGHT_V1_DYN_DATA_OFFSET: u64 = 384
+pub const LIGHT_V2_AUTHORITY_OFFSET: u64 = 16
+pub const LIGHT_V2_ROOT_HISTORY_OFFSET: u64 = 680
+pub const LIGHT_V2_ROOT_HISTORY_DATA_OFFSET: u64 = 704
+pub const LIGHT_QUEUE_AUTHORITY_OFFSET: u64 = 8
+
+/// Light System Program instruction discriminators (Anchor 8-byte prefixes).
+pub const LIGHT_IX_INVOKE: [u8; 8] = [0x1a, 0x10, 0xa9, 0x07, 0x15, 0xca, 0xf2, 0x19]
+pub const LIGHT_IX_INVOKE_CPI: [u8; 8] = [0x31, 0xd4, 0xbf, 0x81, 0x27, 0xc2, 0x2b, 0xc4]
+pub const LIGHT_IX_WITH_READ_ONLY: [u8; 8] = [0x56, 0x2f, 0xa3, 0xa6, 0x15, 0xdf, 0x5c, 0x08]
+pub const LIGHT_IX_WITH_ACCOUNT_INFO: [u8; 8] = [0xe4, 0x22, 0x80, 0x54, 0x2f, 0x8b, 0x56, 0xf0]
+
+/// Account Compression Program instruction discriminator for `insert_into_queues`.
+pub const LIGHT_IX_INSERT_INTO_QUEUES: [u8; 8] = [0xb4, 0x8f, 0x9f, 0x99, 0x23, 0x2e, 0xf8, 0xa3]
+
+/// Exact message returned when compressed accounts are requested before sync completes.
+pub const NOT_READ: str = "Our node has not read any compressed accounts of Light yet. That does not mean that this one does not exist."
+
+/// Exact message returned when a proof is requested for a spent/nullified compressed account.
+pub const SPENT_SINCE: str = "This account was spent, and its leaf is empty now."
+
+/// RPC API version string matching `state/src/rpc.rs`.
+pub const RPC_API_VERSION: str = "2.2.0"
+
+/// BN254 scalar field order `r` (little-endian 64-bit limbs).
+pub const BN254_FR_MODULUS: [u64; 4] = [
+    0x43e1f593f0000001,
+    0x2833e84879b97091,
+    0xb85045b68181585d,
+    0x30644e72e131a029,
+]
+
+/// Empty leaf hash representing a spent/unoccupied slot.
+pub const EMPTY_LEAF_HASH: [u8; 32] = [0u8; 32]
+
+/// Returns `true` if `pubkey` is one of the three Light Protocol program IDs.
+pub fn is_light_program(pubkey: [u8; 32]) -> bool {
+    std.bytes.eq(pubkey, LIGHT_SYSTEM_PROGRAM_ID)
+        || std.bytes.eq(pubkey, ACCOUNT_COMPRESSION_PROGRAM_ID)
+        || std.bytes.eq(pubkey, LIGHT_COMPRESSED_TOKEN_PROGRAM_ID)
+}
+
+/// Returns the canonical status name of a known Light Protocol tree, if recognized.
+pub fn canonical_tree_name(pubkey: [u8; 32]) -> Option<str> {
+    if std.bytes.eq(pubkey, CANONICAL_V1_STATE_TREE_2) { return .Some("v1_state_tree_2") }
+    if std.bytes.eq(pubkey, CANONICAL_V1_STATE_TREE_1) { return .Some("v1_state_tree_1") }
+    if std.bytes.eq(pubkey, CANONICAL_V1_ADDRESS_TREE_1) { return .Some("v1_address_tree_1") }
+    if std.bytes.eq(pubkey, CANONICAL_V2_ADDRESS_TREE_1) { return .Some("v2_address_tree_1") }
+    .None
+}
+
+/// Returns the canonical `(name, pubkey, default_kind)` table matching `CANONICAL_TREES` in `state/src/zk.rs`.
+pub fn canonical_trees() -> Vec<(str, [u8; 32], str)> {
+    [
+        ("v1_state_tree_2", CANONICAL_V1_STATE_TREE_2, "state_v1"),
+        ("v1_state_tree_1", CANONICAL_V1_STATE_TREE_1, "state_v1"),
+        ("v1_address_tree_1", CANONICAL_V1_ADDRESS_TREE_1, "address_v1"),
+        ("v2_address_tree_1", CANONICAL_V2_ADDRESS_TREE_1, "address_v2"),
+    ]
+}
+
+// ============================================================================
+// Pure-Blood Safe Readers, Field Checks, Keccak-256, and Codec Bridge Helpers
+// ============================================================================
+
+/// Encodes a 32-byte key via `codec.key_to_base58`.
+pub fn encode_key_b58(k: codec.Key) -> str {
+    codec.key_to_base58(k)
+}
+
+/// Encodes a raw 32-byte array as base58.
+pub fn encode_bytes32_b58(b: [u8; 32]) -> str {
+    codec.key_to_base58(codec.Key { bytes: b })
+}
+
+/// Encodes a 64-byte signature via `codec.sig_to_base58`.
+pub fn encode_sig_b58(sig: codec.Signature) -> str {
+    codec.sig_to_base58(sig)
+}
+
+/// Decodes arbitrary base58 bytes via `codec.base58_decode` with a 256-char DoS cap.
+pub fn decode_b58_bytes(s: str) -> Option<Vec<u8>> {
+    if s.len() == 0 || s.len() > 256 { return .None }
+    try { .Some(codec.base58_decode(s)?) } catch {
+        codec.CodecError.NotYet { .. }
+            | codec.CodecError.InvalidBase58 { .. }
+            | codec.CodecError.InvalidBase64 { .. }
+            | codec.CodecError.Truncated { .. }
+            | codec.CodecError.Overflow
+            | codec.CodecError.InvalidJson { .. }
+            | codec.CodecError.InvalidTx { .. }
+            | codec.CodecError.InvalidUtf8 { .. } => .None,
+    }
+}
+
+/// Decodes a 32-byte base58 key via `codec.key_from_base58`.
+pub fn decode_key_b58(s: str) -> Option<[u8; 32]> {
+    if s.len() == 0 || s.len() > 64 { return .None }
+    try { .Some(codec.key_from_base58(s)?.bytes) } catch {
+        codec.CodecError.NotYet { .. }
+            | codec.CodecError.InvalidBase58 { .. }
+            | codec.CodecError.InvalidBase64 { .. }
+            | codec.CodecError.Truncated { .. }
+            | codec.CodecError.Overflow
+            | codec.CodecError.InvalidJson { .. }
+            | codec.CodecError.InvalidTx { .. }
+            | codec.CodecError.InvalidUtf8 { .. } => .None,
+    }
+}
+
+/// Encodes bytes as standard base64 via `codec.base64_encode`.
+pub fn encode_b64(data: [u8]) -> str {
+    codec.base64_encode(data)
+}
+
+/// Decodes standard base64 via `codec.base64_decode`.
+pub fn decode_b64(s: str) -> Option<Vec<u8>> {
+    try { .Some(codec.base64_decode(s)?) } catch {
+        codec.CodecError.NotYet { .. }
+            | codec.CodecError.InvalidBase58 { .. }
+            | codec.CodecError.InvalidBase64 { .. }
+            | codec.CodecError.Truncated { .. }
+            | codec.CodecError.Overflow
+            | codec.CodecError.InvalidJson { .. }
+            | codec.CodecError.InvalidTx { .. }
+            | codec.CodecError.InvalidUtf8 { .. } => .None,
+    }
+}
+
+/// Encodes bytes as lowercase hexadecimal.
+pub fn encode_hex(data: [u8]) -> str {
+    std.enc.hex_str(data)
+}
+
+/// Decodes lowercase or uppercase hex (with optional `0x` / `0X` prefix).
+pub fn decode_hex(s: str) -> Option<Vec<u8>> {
+    let trimmed: view str = s.trim()
+    let body: view str = if trimmed.len() >= 2 && trimmed.byte(0) == '0' && (trimmed.byte(1) == 'x' || trimmed.byte(1) == 'X') {
+        trimmed[2..]
+    } else {
+        trimmed
+    }
+    if body.len() % 2 != 0 { return .None }
+    let out = Vec.with_capacity<u8>(body.len() / 2)
+    let i: u64 = 0
+    while i < body.len() {
+        let .Some(hi) = std.enc.hex_nibble(body.byte(i)) else { return .None }
+        let .Some(lo) = std.enc.hex_nibble(body.byte(i + 1)) else { return .None }
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    .Some(move out)
+}
+
+/// Decodes a 32-byte value from base58 or hex (`0x` optional).
+pub fn decode_pubkey_or_hex32(s: str) -> Option<[u8; 32]> {
+    if decode_key_b58(s) is .Some(pk) { return .Some(pk) }
+    let .Some(hx) = decode_hex(s) else { return .None }
+    if hx.len() != 32 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = hx[i] }
+    .Some(out)
+}
+
+/// Decodes a fixed-length byte vector (`exact_len`) from JSON string (hex, base64, base58)
+/// or JSON integer array `[u8; exact_len]`, matching `decode_crypto_bytes` in `state/src/zk.rs`.
+/// Pre-checks string length bounds before allocating so oversized strings cannot trigger OOM or O(N^2) decode.
+pub fn decode_crypto_bytes_len(val: codec.JsonValue, exact_len: u64) -> Option<Vec<u8>> {
+    match val {
+        .Str(s) => {
+            let trimmed: view str = s.trim()
+            let tlen = trimmed.len()
+            let max_hex = exact_len * 2 + 2
+            let max_b64 = ((exact_len + 2) / 3) * 4
+            let max_b58 = exact_len * 2
+            if tlen <= max_hex {
+                if decode_hex(trimmed) is .Some(hx) && hx.len() == exact_len {
+                    return .Some(move hx)
+                }
+            }
+            if tlen <= max_b64 {
+                if decode_b64(trimmed) is .Some(b64) && b64.len() == exact_len {
+                    return .Some(move b64)
+                }
+            }
+            if tlen > 0 && tlen <= max_b58 && tlen <= 256 {
+                if decode_b58_bytes(trimmed) is .Some(b58) && b58.len() == exact_len {
+                    return .Some(move b58)
+                }
+            }
+            .None
+        }
+        .Array(items) => {
+            if items.len() != exact_len { return .None }
+            let out = Vec.with_capacity<u8>(exact_len)
+            for i in 0..items.len() {
+                match items[i] {
+                    .Uint(v) => {
+                        if v > 255 { return .None }
+                        out.push(v.to_u8())
+                    }
+                    .Int(v) => {
+                        if v < 0 || v > 255 { return .None }
+                        out.push(v.to_u8())
+                    }
+                    _ => return .None,
+                }
+            }
+            .Some(move out)
+        }
+        _ => .None,
+    }
+}
+
+/// Bounds-checked little-endian `u32` load.
+pub fn read_u32_le_opt(data: [u8], off: u64) -> Option<u32> {
+    let end = try { std.u64.checked_add(off, 4)? } catch { std.Overflow { .. } => return .None }
+    if end > data.len() { return .None }
+    .Some(std.bytes.load_u32_le(data, off))
+}
+
+/// Bounds-checked little-endian `u64` load.
+pub fn read_u64_le_opt(data: [u8], off: u64) -> Option<u64> {
+    let end = try { std.u64.checked_add(off, 8)? } catch { std.Overflow { .. } => return .None }
+    if end > data.len() { return .None }
+    .Some(std.bytes.load_u64_le(data, off))
+}
+
+/// Bounds-checked 32-byte slice copy.
+pub fn read_bytes32_opt(data: [u8], off: u64) -> Option<[u8; 32]> {
+    let end = try { std.u64.checked_add(off, 32)? } catch { std.Overflow { .. } => return .None }
+    if end > data.len() { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = data[off + i] }
+    .Some(out)
+}
+
+/// Bounds-checked 8-byte slice copy.
+pub fn read_bytes8_opt(data: [u8], off: u64) -> Option<[u8; 8]> {
+    let end = try { std.u64.checked_add(off, 8)? } catch { std.Overflow { .. } => return .None }
+    if end > data.len() { return .None }
+    let out: [u8; 8] = [0u8; 8]
+    for i in 0..8 { out[i] = data[off + i] }
+    .Some(out)
+}
+
+/// Checked `a + b` returning `Option<u64>`.
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    try { .Some(std.u64.checked_add(a, b)?) } catch { std.Overflow { .. } => .None }
+}
+
+/// Checked `a * b` returning `Option<u64>`.
+priv fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    try { .Some(std.u64.checked_mul(a, b)?) } catch { std.Overflow { .. } => .None }
+}
+
+/// Returns `true` iff 32-byte big-endian `bytes_be` is strictly less than BN254 scalar field prime `r`.
+pub fn is_canonical_bn254_fr(bytes_be: [u8; 32]) -> bool {
+    let l3 = std.bytes.load_u64_be(bytes_be, 0)
+    let l2 = std.bytes.load_u64_be(bytes_be, 8)
+    let l1 = std.bytes.load_u64_be(bytes_be, 16)
+    let l0 = std.bytes.load_u64_be(bytes_be, 24)
+    if l3 != BN254_FR_MODULUS[3] { return l3 < BN254_FR_MODULUS[3] }
+    if l2 != BN254_FR_MODULUS[2] { return l2 < BN254_FR_MODULUS[2] }
+    if l1 != BN254_FR_MODULUS[1] { return l1 < BN254_FR_MODULUS[1] }
+    l0 < BN254_FR_MODULUS[0]
+}
+
+/// Keccak-256 (original Ethereum/Solana/Light padding `0x01..0x80`) delegating to `hash.keccak256`.
+pub fn keccak256_short(data: [u8]) -> [u8; 32] {
+    hash.keccak256(data)
+}
+
+/// Truncates a 32-byte key into a Poseidon-safe field element as Light Protocol does:
+/// `keccak256(key || 0xff)` with byte `0` zeroed.
+pub fn cut_key_to_field(key: [u8; 32]) -> [u8; 32] {
+    let buf: [u8; 33] = [0u8; 33]
+    for i in 0..32 { buf[i] = key[i] }
+    buf[32] = 0xff
+    let h = keccak256_short(buf)
+    h[0] = 0
+    h
+}
+
+/// Production 2-to-1 Poseidon combiner delegating directly to `hash.poseidon_hash`.
+pub fn poseidon_combine(left: [u8; 32], right: [u8; 32]) -> Option<[u8; 32]> {
+    let inputs: Vec<[u8; 32]> = [left, right]
+    try { .Some(hash.poseidon_hash(inputs)?) } catch {
+        hash.HashError.NotYet { .. }
+            | hash.HashError.InvalidKey
+            | hash.HashError.InvalidSignature
+            | hash.HashError.InvalidInput { .. }
+            | hash.HashError.VerificationFailed => .None,
+    }
+}
+
+/// Production multi-input Poseidon hasher delegating directly to `hash.poseidon_hash`.
+pub fn poseidon_hash_many(inputs: Vec<[u8; 32]>) -> Option<[u8; 32]> {
+    try { .Some(hash.poseidon_hash(inputs)?) } catch {
+        hash.HashError.NotYet { .. }
+            | hash.HashError.InvalidKey
+            | hash.HashError.InvalidSignature
+            | hash.HashError.InvalidInput { .. }
+            | hash.HashError.VerificationFailed => .None,
+    }
+}

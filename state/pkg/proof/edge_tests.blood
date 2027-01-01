@@ -1,0 +1,551 @@
+/// Adversarial review regression suite for `proof`.
+/// Tests `prove_block_json`, `prove_tx_json`, `prove_block_checked_history`, and `prove_tx_with_store`
+/// against a REAL populated on-disk `history.HistoryStore`, attacks Merkle branches across odd/edge
+/// leaf counts (`1, 3, 5, 31, 32, 33`) and swapped left/right siblings, forged leader pubkey,
+/// truncated `ShredLeafSet`, missing single shred out of 32 (404 / no hole), Tier-2 `2^53 - 1` vs
+/// `2^53` boundary encoding, touched-at-X vs untouched-at-C signing, exhaustive 1-bit tamper of EVERY
+/// field of `AccountReceiptV2`, and fail-closed `exists: false` / stripped `l1BlockAnchor` defenses.
+namespace proof
+
+priv fn rev_build_full_32_shred_block(
+    leader_seed: [u8; 32],
+    slot: u64,
+    parent: StoredBlockProof,
+    tx_raw: [u8],
+) -> (StoredBlockProof, ShredLeafSet) {
+    // Pack an entry batch whose size forces ALL 32 data shreds of FEC set 0 to carry non-empty data!
+    let pad_bytes: Vec<u8> = Vec.with_capacity(400)
+    for i in 0u64..400 { pad_bytes.push((i & 0xff).to_u8()) }
+    let txs_in_entry: Vec<Vec<u8>> = [copy_slice_vec(tx_raw)]
+    for k in 1u8..6 {
+        txs_in_entry.push(test_signed_tx([k + 0x40u8; 32], 0, [0x0cu8; 32], pad_bytes.view_of()))
+    }
+    let batch = test_make_entry_batch([move txs_in_entry])
+    // Choose chunk size so 32 non-empty pieces fill shred 0..31 completely.
+    let chunk_room = (batch.len() + 31) / 32
+    assert chunk_room > 0 && chunk_room <= 963
+    assert chunk_room * 31 < batch.len()
+
+    let bh_tag = std.bytes.Bytes.new()
+    bh_tag.push_str("full32-bh-")
+    bh_tag.push_u64(slot)
+    let last_blockhash = hash.sha256(bh_tag.view_of())
+
+    let tick_buf = std.bytes.Bytes.new()
+    tick_buf.push_u64_le(1)
+    tick_buf.push_u64_le(1)
+    tick_buf.push_bytes(last_blockhash)
+    tick_buf.push_u64_le(0)
+    let tick_part = std.bytes.Bytes.into_vec(move tick_buf)
+
+    let wire: Vec<Vec<u8>> = []
+    for place in 0u64..SHRED_SET_SIZE {
+        let start = place * chunk_room
+        let end = std.num.min(start + chunk_room, batch.len())
+        assert end > start
+        let fl: u8 = if place == SHRED_SET_SIZE - 1 { SHRED_ENDS_PART } else { 0u8 }
+        wire.push(test_data_shred(slot, place.to_u32(), fl, batch.view_of()[start..end], parent.block_id))
+    }
+    let fec0 = test_seal_set(mut wire, 0, leader_seed)
+
+    for place in 0u64..SHRED_SET_SIZE {
+        let fl: u8 = if place == SHRED_SET_SIZE - 1 { SHRED_ENDS_PART | SHRED_ENDS_BLOCK } else { 0u8 }
+        let piece: [u8] = if place == 0 { tick_part.view_of() } else { [] }
+        wire.push(test_data_shred(slot, (SHRED_SET_SIZE + place).to_u32(), fl, piece, fec0.fec_root))
+    }
+    let fec1 = test_seal_set(mut wire, SHRED_SET_SIZE, leader_seed)
+
+    let data_shreds: Vec<StoredDataShredLeaf> = Vec.with_capacity(SHRED_SET_SIZE)
+    for place in 0u64..SHRED_SET_SIZE {
+        data_shreds.push(StoredDataShredLeaf {
+            fec_set_index: 0,
+            shred_index_in_set: place.to_u32(),
+            fec_root: fec0.fec_root,
+            fec_seal: fec0.fec_seal,
+            branch: test_way_to_root(wire[place].view_of()),
+            shred_bytes: copy_slice_vec(wire[place].view_of()[64..1083]),
+        })
+    }
+    let leaves = ShredLeafSet {
+        slot,
+        tick_fec_set_index: 1,
+        tick_shred_index_in_set: 0,
+        blockhash_offset: 104,
+        tick_shred_bytes: copy_slice_vec(wire[SHRED_SET_SIZE].view_of()[64..1083]),
+        tick_branch: test_way_to_root(wire[SHRED_SET_SIZE].view_of()),
+        data_shreds: move data_shreds,
+    }
+    let kp = hash.ed25519_from_seed(leader_seed)
+    let record = StoredBlockProof {
+        slot,
+        parent_slot: parent.slot,
+        made_ms: 1_770_000_000_500,
+        sig_count: 6,
+        leader: kp.pubkey,
+        block_id: compute_block_id_with_parent([fec0.fec_root, fec1.fec_root], parent.slot, parent.block_id),
+        bank_hash: hash.sha256(b"full32-bank"),
+        last_blockhash,
+        fec_sets: [fec0, fec1],
+    }
+    (move record, move leaves)
+}
+
+// ============================================================================
+// 1. Real Populated On-Disk `history.HistoryStore` Integration & Fork Safety
+// ============================================================================
+
+test "review proof: prove_block_json, prove_tx_json, prove_block_checked_history, and prove_tx_with_store against REAL populated HistoryStore" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("proof-real-hist-")?
+        defer tmp.close_quiet()
+
+        let leader_seed = [0x61u8; 32]
+        let leader_key = codec.Key { bytes: hash.ed25519_from_seed(leader_seed).pubkey }
+        let slot: u64 = 500_001
+        let parent = test_parent_block(leader_seed, slot - 1)
+
+        let tx_legacy = test_signed_tx([0x11u8; 32], 0, [0x0cu8; 32], b"hist-legacy")
+        let big_v1: Vec<u8> = Vec.with_capacity(700)
+        for _ in 0u64..700 { big_v1.push(0x3au8) }
+        let tx_v1 = test_signed_tx([0x12u8; 32], 2, [0x0cu8; 32], big_v1.view_of())
+        let sig_legacy = codec.Signature { bytes: test_tx_id(tx_legacy.view_of()) }
+        let sig_v1 = codec.Signature { bytes: test_tx_id(tx_v1.view_of()) }
+
+        let (record, leaves) = test_real_block(leader_seed, slot, parent, tx_legacy.view_of(), tx_v1.view_of())
+
+        // Populate REAL on-disk HistoryStore with canonical block at `slot` AND a later tip at `slot + 200`.
+        let hist = history.HistoryStore.open(tmp.path(), 0)?
+        let blk_rec = history.StoredBlockRecord {
+            slot,
+            parent_slot: parent.slot,
+            blockhash: codec.Key { bytes: record.last_blockhash },
+            parent_blockhash: codec.Key { bytes: parent.last_blockhash },
+            block_time: .Some(1_770_000_500),
+            block_height: 100,
+            total_tx_count: 2,
+            generation: 1,
+            txs: [
+                history.StoredTxRecord { rank: 0, signature: sig_legacy, raw_tx: copy_slice_vec(tx_legacy.view_of()), has_memo: false },
+                history.StoredTxRecord { rank: 1, signature: sig_v1, raw_tx: copy_slice_vec(tx_v1.view_of()), has_memo: false },
+            ],
+        }
+        hist.put_block(blk_rec, [])?
+        hist.put_effects(slot, 1, history.TxEffect {
+            fee: 7_500,
+            err_json: .None,
+            pre_balances: [100_000],
+            post_balances: [92_500],
+            pre_token_balances_json: "[]",
+            post_token_balances_json: "[]",
+            log_messages: .None,
+            inner_instructions_json: .None,
+            compute_units: .Some(1_200),
+            return_data_json: .None,
+            verified: true,
+        })?
+
+        // 1. `prove_block_json` and `prove_tx_json` against REAL populated HistoryStore (no ShredProofStore):
+        //    MUST refuse cleanly (HTTP 404 / RPC -32004), NEVER emit a proof with a hole!
+        let r_blk_recent = try prove_block_json(slot, hist)
+        match r_blk_recent {
+            .Err(e) => {
+                assert e == ProofError.IncompleteShreds { slot }
+                assert proof_error_http_status(e) == 404
+                assert proof_error_rpc_code(e) == -32004
+            }
+            .Ok(_) => assert false,
+        }
+        let r_tx_bare = try prove_tx_json(sig_v1, hist)
+        match r_tx_bare {
+            .Err(e) => {
+                assert e is .NotFound { .. }
+                assert proof_error_http_status(e) == 404
+                assert proof_error_rpc_code(e) == -32004
+            }
+            .Ok(_) => assert false,
+        }
+
+        // Advance REAL HistoryStore tip by 200 slots -> `prove_block_json(slot, hist)` transitions to NotFound (aged out).
+        let later_slot = slot + 200
+        hist.put_block(history.StoredBlockRecord {
+            slot: later_slot,
+            parent_slot: slot,
+            blockhash: codec.Key { bytes: [0xeeu8; 32] },
+            parent_blockhash: codec.Key { bytes: record.last_blockhash },
+            block_time: .Some(1_770_000_600),
+            block_height: 101,
+            total_tx_count: 0,
+            generation: 1,
+            txs: [],
+        }, [])?
+        let r_blk_old = try prove_block_json(slot, hist)
+        assert r_blk_old is .Err(ProofError.NotFound { .. })
+        let r_blk_before_first = try prove_block_json(slot - 10, hist)
+        assert r_blk_before_first is .Err(ProofError.NotFound { .. })
+
+        // 2. Attach ShredProofStore: `prove_block_checked_history` and `prove_tx_with_store` succeed end-to-end!
+        let pstore = ShredProofStore.new()
+        let _ = pstore.put_block_proof(parent)
+        let _ = pstore.put_block_proof(record)
+        let _ = pstore.put_shred_leaf_set(leaves)
+
+        let blk_proof = prove_block_checked_history(slot, pstore, mut hist, .None)?
+        let v_blk = verify_block_proof_v3(blk_proof, .Some([leader_key]), false)
+        assert v_blk.valid && v_blk.trust_level == "trusted_pinned"
+
+        let tx_proof = prove_tx_with_store(sig_v1, pstore, mut hist, .None)?
+        let v_tx = verify_tx_proof_v3(tx_proof, .Some(sig_v1), .Some([leader_key]), false)
+        assert v_tx.valid && v_tx.trust_level == "trusted_pinned"
+        // Confirm fee and blockTime pulled from REAL HistoryStore!
+        match tx_proof.get_field_view("unverified") {
+            .Some(u) => {
+                assert u.get_field_view("fee") == .Some(.Uint(7_500))
+                assert u.get_field_view("blockTime") == .Some(.Int(1_770_000_500))
+            }
+            .None => assert false,
+        }
+
+        // 3. Regression (fork safety): rewrite `slot` in HistoryStore with a FORKED blockhash
+        //    -> BOTH `prove_block_checked_history` AND `prove_tx_with_store` MUST reject with VerificationFailed!
+        let forked_bh = codec.Key { bytes: [0x99u8; 32] }
+        hist.put_block(history.StoredBlockRecord {
+            slot,
+            parent_slot: parent.slot,
+            blockhash: forked_bh,
+            parent_blockhash: codec.Key { bytes: parent.last_blockhash },
+            block_time: .Some(1_770_000_501),
+            block_height: 100,
+            total_tx_count: 1,
+            generation: 2,
+            txs: [
+                history.StoredTxRecord { rank: 0, signature: sig_v1, raw_tx: copy_slice_vec(tx_v1.view_of()), has_memo: false },
+            ],
+        }, [])?
+        assert (try prove_block_checked_history(slot, pstore, mut hist, .None))
+            is .Err(ProofError.VerificationFailed { .. })
+        assert (try prove_tx_with_store(sig_v1, pstore, mut hist, .None))
+            is .Err(ProofError.VerificationFailed { .. })
+    }
+}
+
+// ============================================================================
+// 2. Merkle Odd/Edge Leaf Counts (1, 3, 5, 31, 32, 33) & Swapped Left/Right Siblings
+// ============================================================================
+
+test "review proof: Merkle branch verification across odd/edge leaf counts (1, 3, 5, 31, 32, 33) and swapped left/right siblings" {
+    let counts: [u64; 6] = [1, 3, 5, 31, 32, 33]
+    for ci in 0u64..6 {
+        let n = counts[ci]
+        let leaves: Vec<[u8; 32]> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let tag = std.bytes.Bytes.new()
+            tag.push_str("LEAF-")
+            tag.push_u64(n)
+            tag.push_byte(':')
+            tag.push_u64(i)
+            leaves.push(shred_leaf_hash(tag.view_of()))
+        }
+        let tree = build_merkle_tree_20(leaves.view_of())
+        assert extract_merkle_branch(tree, n) is .None
+
+        for i in 0u64..n {
+            let .Some(br) = extract_merkle_branch(tree, i) else { assert false; return }
+            assert verify_merkle_branch(leaves[i], br.view_of(), tree.root)
+
+            // Swapping left/right direction (`is_right`) on every non-self-paired step MUST break root!
+            for s in 0u64..br.len() {
+                let swapped: Vec<MerkleBranchStep> = Vec.with_capacity(br.len())
+                for k in 0u64..br.len() { swapped.push(br[k]) }
+                swapped[s].is_right = !swapped[s].is_right
+                // Check via JSON branch parser (which enforces exact leaf_index bit parity even for self-paired odd trailing nodes!).
+                let j_swapped = branch_steps_to_json(swapped.view_of())
+                assert parse_branch_steps_json(j_swapped, i) is .None
+
+                // For non-self-paired steps, raw Merkle root also diverges!
+                if s == 0 {
+                    let is_odd_last = (i == n - 1) && ((n & 1) == 1)
+                    if !is_odd_last {
+                        assert !verify_merkle_branch(leaves[i], swapped.view_of(), tree.root)
+                    }
+                }
+            }
+
+            // Swapping two adjacent levels' siblings MUST break verification!
+            if br.len() >= 2 {
+                let perm: Vec<MerkleBranchStep> = Vec.with_capacity(br.len())
+                for k in 0u64..br.len() { perm.push(br[k]) }
+                let tmp = perm[0].sibling
+                perm[0].sibling = perm[1].sibling
+                perm[1].sibling = tmp
+                assert !verify_merkle_branch(leaves[i], perm.view_of(), tree.root)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. Forged Leader Pubkey, Truncated ShredLeafSet, Missing Single Shred out of 32
+// ============================================================================
+
+test "review proof: forged leader pubkey, truncated/hostile ShredLeafSet, and missing single shred out of 32 (404, never hole)" {
+    let leader_seed = [0x51u8; 32]
+    let leader_key = codec.Key { bytes: hash.ed25519_from_seed(leader_seed).pubkey }
+    let forged_key = codec.Key { bytes: hash.ed25519_from_seed([0x52u8; 32]).pubkey }
+    let slot: u64 = 600_001
+    let parent = test_parent_block(leader_seed, slot - 1)
+    let tx_raw = test_signed_tx([0x31u8; 32], 0, [0x0cu8; 32], b"full-32-target-tx")
+    let tx_sig = codec.Signature { bytes: test_tx_id(tx_raw.view_of()) }
+
+    let (record, leaves) = rev_build_full_32_shred_block(leader_seed, slot, parent, tx_raw.view_of())
+    assert leaves.data_shreds.len() == 32
+
+    let meta = ProofTxMeta {
+        signature: tx_sig,
+        slot,
+        tx_index: 0,
+        block_time: 1_770_000_000,
+        fee: 5_000,
+        raw: copy_slice_vec(tx_raw.view_of()),
+    }
+
+    // Baseline: all 32 shreds present -> valid Tier-1 V3 tx proof!
+    let ok_proof = prove_tx_from_artifacts(record, leaves, .Some(parent.block_id), meta, .None)?
+    assert verify_tx_proof_v3(ok_proof, .Some(tx_sig), .Some([leader_key]), false).valid
+
+    // 1. Forged leader pubkey: rejected BOTH at proof generation AND at verification!
+    let forged_rec = record.duplicate()
+    forged_rec.leader = forged_key.bytes
+    assert (try prove_block_from_artifacts(forged_rec, leaves, .Some(parent.block_id), "block", .None))
+        is .Err(ProofError.IncompleteShreds { .. })
+    let forged_json = json_replace_field(ok_proof, "leader", .Str(codec.key_to_base58(forged_key)))
+    assert !verify_tx_proof_v3(forged_json, .Some(tx_sig), .Some([forged_key]), false).valid
+    assert !verify_tx_proof_v3(forged_json, .Some(tx_sig), .None, true).valid
+
+    // 2. Truncated ShredLeafSet at EVERY byte prefix + hostile num_data_shreds / shred_len / branch_len!
+    let wire = encode_shred_leaf_set_payload(leaves)
+    assert parse_shred_leaf_set_payload(wire.view_of()) is .Some(_)
+    // Sample prefix cuts across header, tick shred, tick branch, and data shreds.
+    for cut in [0u64, 1, 7, 19, 21, 50, wire.len() / 2, wire.len() - 10, wire.len() - 1] {
+        assert parse_shred_leaf_set_payload(wire.view_of()[0..cut]) is .None
+    }
+    // Hostile tick_shred_len = 1204 (> SHRED_SIZE = 1203) -> None!
+    let hostile_tlen = copy_slice_vec(wire.view_of())
+    hostile_tlen[20] = (1204u16 & 0xff).to_u8()
+    hostile_tlen[21] = (1204u16 >> 8).to_u8()
+    assert parse_shred_leaf_set_payload(hostile_tlen.view_of()) is .None
+
+    // Hostile num_data_shreds = 65_535 (> MAX_DATA_SHREDS) in minimal payload -> None (zero OOM)!
+    let tiny = std.bytes.Bytes.new()
+    tiny.push_u64_le(slot)
+    tiny.push_u32_le(0)
+    tiny.push_u32_le(0)
+    tiny.push_u32_le(104)
+    tiny.push_u16_le(0) // tick_shred_len = 0
+    tiny.push_byte(0)   // tick_branch_len = 0
+    tiny.push_u16_le(65_535u16)
+    assert parse_shred_leaf_set_payload(tiny.view_of()) is .None
+
+    // 3. Missing SINGLE shred out of 32 (drop shred #0, #15, and #31 one by one) -> MUST refuse 404, NEVER emit hole!
+    for drop_idx in [0u64, 15, 31] {
+        let kept: Vec<StoredDataShredLeaf> = Vec.with_capacity(31)
+        for i in 0u64..leaves.data_shreds.len() {
+            if i == drop_idx { continue }
+            let ds = leaves.data_shreds[i]
+            let br: Vec<MerkleBranchStep> = Vec.with_capacity(ds.branch.len())
+            for j in 0u64..ds.branch.len() { br.push(ds.branch[j]) }
+            kept.push(StoredDataShredLeaf {
+                fec_set_index: ds.fec_set_index,
+                shred_index_in_set: ds.shred_index_in_set,
+                fec_root: ds.fec_root,
+                fec_seal: ds.fec_seal,
+                branch: move br,
+                shred_bytes: copy_slice_vec(ds.shred_bytes.view_of()),
+            })
+        }
+        let tb: Vec<MerkleBranchStep> = Vec.with_capacity(leaves.tick_branch.len())
+        for j in 0u64..leaves.tick_branch.len() { tb.push(leaves.tick_branch[j]) }
+        let holey = ShredLeafSet {
+            slot: leaves.slot,
+            tick_fec_set_index: leaves.tick_fec_set_index,
+            tick_shred_index_in_set: leaves.tick_shred_index_in_set,
+            blockhash_offset: leaves.blockhash_offset,
+            tick_shred_bytes: copy_slice_vec(leaves.tick_shred_bytes.view_of()),
+            tick_branch: move tb,
+            data_shreds: move kept,
+        }
+        let res = try prove_tx_from_artifacts(record, holey, .Some(parent.block_id), meta, .None)
+        match res {
+            .Err(e) => {
+                assert e == ProofError.IncompleteShreds { slot }
+                assert proof_error_http_status(e) == 404
+                assert proof_error_rpc_code(e) == -32004
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+// ============================================================================
+// 4. Tier-2 JS Safe Int Boundary, Touched X vs Untouched C, Exhaustive 1-Bit Tamper,
+//    `exists: false` Tamper Defense & Stripped `l1BlockAnchor` Defense
+// ============================================================================
+
+test "review proof: Tier-2 JS safe int boundary, touched-at-X vs C, 1-bit tamper in EVERY field of AccountReceiptV2, and exists=false/anchor defenses" {
+    let att_signer = ProofSigner.from_seed([0x81u8; 32])
+    let att_key = codec.Key { bytes: att_signer.pubkey() }
+    let leader_seed = [0x82u8; 32]
+    let leader_key = codec.Key { bytes: hash.ed25519_from_seed(leader_seed).pubkey }
+    let pubkey = codec.Key { bytes: [0x21u8; 32] }
+    let owner = codec.Key { bytes: [0x22u8; 32] }
+
+    // 1. Exact JS_MAX_SAFE_INT boundary: 9_007_199_254_740_991 (number) vs 9_007_199_254_740_992 (string)!
+    let max_safe_acct = codec.StoredAccount {
+        lamports: 9_007_199_254_740_991,
+        owner,
+        executable: false,
+        rent_epoch: 9_007_199_254_740_991,
+        data: [],
+    }
+    let j_num = build_tier2_account_proof_json(att_signer, pubkey, .Some(max_safe_acct), 1_000, 1_000, .None, .None, .None, .None, 100)
+    assert j_num.get_field_view("lamports") == .Some(.Uint(9_007_199_254_740_991))
+    assert j_num.get_field_view("rentEpoch") == .Some(.Uint(9_007_199_254_740_991))
+    assert verify_tier2_account_proof_json(j_num, .Some(pubkey), .Some([att_key]), .None, false).valid
+
+    let over_safe_acct = codec.StoredAccount {
+        lamports: 9_007_199_254_740_992,
+        owner,
+        executable: false,
+        rent_epoch: 9_007_199_254_740_992,
+        data: [],
+    }
+    let j_str = build_tier2_account_proof_json(att_signer, pubkey, .Some(over_safe_acct), 1_000, 1_000, .None, .None, .None, .None, 100)
+    assert j_str.get_field_view("lamports") == .Some(.Str("9007199254740992"))
+    assert j_str.get_field_view("rentEpoch") == .Some(.Str("9007199254740992"))
+    assert verify_tier2_account_proof_json(j_str, .Some(pubkey), .Some([att_key]), .None, false).valid
+
+    // 2. Touched account signed at X = 1_000 vs untouched account signed at C = 1_025:
+    //    Replaying a touched X receipt as C (or vice versa) MUST fail verification!
+    let touched_state = ExactAccountState {
+        known: true,
+        slot: 1_000, // X (touched!)
+        account_slot: 1_000,
+        account: .Some(codec.StoredAccount { lamports: 500, owner, executable: false, rent_epoch: 0, data: copy_slice_vec(b"x") }),
+        last_write_sig: .None,
+        last_write_slot: .None,
+    }
+    let untouched_state = ExactAccountState {
+        known: true,
+        slot: 1_025, // C (untouched!)
+        account_slot: 1_000,
+        account: .Some(codec.StoredAccount { lamports: 500, owner, executable: false, rent_epoch: 0, data: copy_slice_vec(b"x") }),
+        last_write_sig: .None,
+        last_write_slot: .None,
+    }
+    let p_x = prove_account_tier2_json(att_signer, pubkey, touched_state, .None, .None, 200)?
+    let p_c = prove_account_tier2_json(att_signer, pubkey, untouched_state, .None, .None, 200)?
+    assert p_x.get_field_view("slot") == .Some(.Uint(1_000))
+    assert p_c.get_field_view("slot") == .Some(.Uint(1_025))
+    assert p_x.get_field_view("accountHash") != p_c.get_field_view("accountHash")
+    assert verify_tier2_account_proof_json(p_x, .Some(pubkey), .Some([att_key]), .None, false).valid
+    assert verify_tier2_account_proof_json(p_c, .Some(pubkey), .Some([att_key]), .None, false).valid
+    // Relabeling touched receipt's slot from X=1000 to C=1025 MUST fail!
+    assert !verify_tier2_account_proof_json(json_replace_field(p_x, "slot", .Uint(1_025)), .Some(pubkey), .Some([att_key]), .None, false).valid
+
+    // 3. Exhaustive 1-bit tamper in EVERY SINGLE ONE of the 15 fields of `AccountReceiptV2`!
+    let live_acct: Option<codec.StoredAccount> = .Some(codec.StoredAccount {
+        lamports: 123_456_789,
+        owner,
+        executable: true,
+        rent_epoch: 42,
+        data: copy_slice_vec(b"all-15-fields"),
+    })
+    let r = sign_account_receipt_v2(
+        att_signer,
+        pubkey,
+        390_500,
+        live_acct,
+        390_400,
+        true,
+        false,
+        390_499,
+        [0x33u8; 32],
+        [0x44u8; 32],
+        .Some(codec.Signature { bytes: [0x55u8; 64] }),
+        1_770_000_000_777,
+    )?
+    assert verify_account_receipt_v2(r, live_acct)
+
+    // Field 1: version
+    let f1 = r; f1.version = f1.version ^ 1; assert !verify_account_receipt_v2(f1, live_acct)
+    // Field 2: pubkey
+    let f2 = r; f2.pubkey.bytes[15] = f2.pubkey.bytes[15] ^ 1; assert !verify_account_receipt_v2(f2, live_acct)
+    // Field 3: slot
+    let f3 = r; f3.slot = f3.slot ^ 1; assert !verify_account_receipt_v2(f3, live_acct)
+    // Field 4: account_slot
+    let f4 = r; f4.account_slot = f4.account_slot ^ 1; assert !verify_account_receipt_v2(f4, live_acct)
+    // Field 5: sure
+    let f5 = r; f5.sure = !f5.sure; assert !verify_account_receipt_v2(f5, live_acct)
+    // Field 6: stale
+    let f6 = r; f6.stale = !f6.stale; assert !verify_account_receipt_v2(f6, live_acct)
+    // Field 7: account_hash
+    let f7 = r; f7.account_hash[31] = f7.account_hash[31] ^ 1; assert !verify_account_receipt_v2(f7, live_acct)
+    // Field 8: anchor_slot
+    let f8 = r; f8.anchor_slot = f8.anchor_slot ^ 1; assert !verify_account_receipt_v2(f8, live_acct)
+    // Field 9: anchor_block_id
+    let f9 = r; f9.anchor_block_id[7] = f9.anchor_block_id[7] ^ 1; assert !verify_account_receipt_v2(f9, live_acct)
+    // Field 10: anchor_bank_hash
+    let f10 = r; f10.anchor_bank_hash[19] = f10.anchor_bank_hash[19] ^ 1; assert !verify_account_receipt_v2(f10, live_acct)
+    // Field 11: last_write_sig (1-bit flip inside 64B sig AND Some->None)
+    let f11a = r
+    let lw_mut = codec.Signature { bytes: [0x55u8; 64] }
+    lw_mut.bytes[63] = lw_mut.bytes[63] ^ 1
+    f11a.last_write_sig = .Some(lw_mut)
+    assert !verify_account_receipt_v2(f11a, live_acct)
+    let f11b = r; f11b.last_write_sig = .None; assert !verify_account_receipt_v2(f11b, live_acct)
+    // Field 12: timestamp_ms
+    let f12 = r; f12.timestamp_ms = f12.timestamp_ms ^ 1; assert !verify_account_receipt_v2(f12, live_acct)
+    // Field 13: payload_hash
+    let f13 = r; f13.payload_hash[0] = f13.payload_hash[0] ^ 1; assert !verify_account_receipt_v2(f13, live_acct)
+    // Field 14: signature
+    let f14 = r; f14.signature[32] = f14.signature[32] ^ 1; assert !verify_account_receipt_v2(f14, live_acct)
+    // Field 15: signer_pubkey
+    let f15 = r; f15.signer_pubkey[0] = f15.signer_pubkey[0] ^ 1; assert !verify_account_receipt_v2(f15, live_acct)
+
+    // 4. Regression (Bug P1): tampering visible fields on a signed `exists: false` JSON proof MUST fail!
+    let absent_json = build_tier2_account_proof_json(att_signer, pubkey, .None, 1_000, 1_000, .None, .None, .None, .None, 500)
+    assert verify_tier2_account_proof_json(absent_json, .Some(pubkey), .Some([att_key]), .None, false).valid
+    assert !verify_tier2_account_proof_json(json_replace_field(absent_json, "lamports", .Uint(1)), .Some(pubkey), .Some([att_key]), .None, false).valid
+    assert !verify_tier2_account_proof_json(json_replace_field(absent_json, "owner", .Str(codec.key_to_base58(owner))), .Some(pubkey), .Some([att_key]), .None, false).valid
+    assert !verify_tier2_account_proof_json(json_replace_field(absent_json, "executable", .Bool(true)), .Some(pubkey), .Some([att_key]), .None, false).valid
+    assert !verify_tier2_account_proof_json(json_replace_field(absent_json, "rentEpoch", .Uint(1)), .Some(pubkey), .Some([att_key]), .None, false).valid
+    assert !verify_tier2_account_proof_json(json_replace_field(absent_json, "space", .Uint(165)), .Some(pubkey), .Some([att_key]), .None, false).valid
+    assert !verify_tier2_account_proof_json(json_replace_field(absent_json, "dataSha256", .Str(codec.key_to_base58(owner))), .Some(pubkey), .Some([att_key]), .None, false).valid
+    assert !verify_tier2_account_proof_json(json_replace_field(absent_json, "accountSlot", .Uint(1_000)), .Some(pubkey), .Some([att_key]), .None, false).valid
+
+    // 5. Regression (Bug P2): stripping `l1BlockAnchor` on a signed receipt with `anchorSlot > 0` MUST fail!
+    let parent = test_parent_block(leader_seed, 2_999)
+    let one = test_signed_tx([0x5au8; 32], 0, [0x0cu8; 32], b"a1")
+    let two = test_signed_tx([0x5bu8; 32], 1, [0x0cu8; 32], b"a2")
+    let (blk3000, leaves3000) = test_real_block(leader_seed, 3_000, parent, one.view_of(), two.view_of())
+    let pstore = ShredProofStore.new()
+    let _ = pstore.put_block_proof(parent)
+    let _ = pstore.put_block_proof(blk3000)
+    let _ = pstore.put_shred_leaf_set(leaves3000)
+
+    let anchored = build_tier2_account_proof_json(
+        att_signer,
+        pubkey,
+        .Some(codec.StoredAccount { lamports: 1_000, owner, executable: false, rent_epoch: 0, data: [] }),
+        3_000,
+        3_000,
+        .None,
+        .None,
+        .Some(pstore),
+        .None,
+        999,
+    )
+    assert anchored.get_field_view("anchorSlot") == .Some(.Uint(3_000))
+    assert verify_tier2_account_proof_json(anchored, .Some(pubkey), .Some([att_key]), .Some([leader_key]), false).valid
+    let stripped = json_replace_field(anchored, "l1BlockAnchor", .Null)
+    assert !verify_tier2_account_proof_json(stripped, .Some(pubkey), .Some([att_key]), .Some([leader_key]), false).valid
+}

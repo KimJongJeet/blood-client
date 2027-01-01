@@ -1,0 +1,213 @@
+namespace http
+
+priv fn assert_malformed_req(raw: [u8], max_body: u64) fails { HttpError } {
+    let ok = try {
+        let _ = parse_http_request(raw, max_body)?
+        false
+    } catch {
+        HttpError.Malformed { .. } => true,
+        _ => ?,
+    }
+    assert ok
+}
+
+priv fn assert_body_too_large_req(raw: [u8], max_body: u64) fails { HttpError } {
+    let ok = try {
+        let _ = parse_http_request(raw, max_body)?
+        false
+    } catch {
+        HttpError.BodyTooLarge { limit } => limit == max_body,
+        _ => ?,
+    }
+    assert ok
+}
+
+test "http/1.1 basic GET, query split, case-insensitive headers, and default keep-alive" {
+    let raw = "GET /state/account/So1111?encoding=base64&commitment=confirmed HTTP/1.1\r\nHost: node.bloodclient.app\r\nX-Blood-Proof: TRUE\r\nAccept-Encoding: gzip, zstd;q=0.8\r\n\r\n"
+    let .Some((req, consumed)) = parse_http_request(raw, 1024)? else { assert false; return }
+    assert consumed == raw.len()
+    assert req.method == "GET"
+    assert req.path == "/state/account/So1111"
+    assert req.query == "encoding=base64&commitment=confirmed"
+    assert req.keep_alive
+    assert req.body.is_empty()
+    assert req.header("host") == .Some("node.bloodclient.app")
+    assert req.header("HOST") == .Some("node.bloodclient.app")
+    assert req.header("x-blood-proof") == .Some("TRUE")
+    assert query_param(req.query, "encoding") == .Some("base64")
+    assert query_param(req.query, "commitment") == .Some("confirmed")
+    assert query_param(req.query, "missing") is .None
+    assert wants_blood_proof(req.headers)
+    assert accepts_zstd(req.headers)
+}
+
+test "http/1.1 and http/1.0 keep-alive negotiation" {
+    // HTTP/1.1 defaults keep-alive; Connection: close disables it.
+    let r1 = "GET /a HTTP/1.1\r\nConnection: keep-alive, close\r\n\r\n"
+    let .Some((req1, _)) = parse_http_request(r1, 1024)? else { assert false; return }
+    assert !req1.keep_alive
+
+    // HTTP/1.0 defaults close unless Connection: keep-alive is set.
+    let r2 = "GET /b HTTP/1.0\r\nHost: x\r\n\r\n"
+    let .Some((req2, _)) = parse_http_request(r2, 1024)? else { assert false; return }
+    assert !req2.keep_alive
+
+    let r3 = "GET /c HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n"
+    let .Some((req3, _)) = parse_http_request(r3, 1024)? else { assert false; return }
+    assert req3.keep_alive
+
+    // HTTP/1.0 with both close and keep-alive prefers close.
+    let r4 = "GET /d HTTP/1.0\r\nConnection: keep-alive, close\r\n\r\n"
+    let .Some((req4, _)) = parse_http_request(r4, 1024)? else { assert false; return }
+    assert !req4.keep_alive
+}
+
+test "http/1.1 pipelining parses back-to-back requests with exact consumed offsets" {
+    let req_a = "POST /rpc HTTP/1.1\r\nHost: local\r\nContent-Length: 11\r\n\r\n{\"id\":1,\"a\""
+    let req_b = "GET /v1/slot HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n"
+    let combined = std.bytes.Bytes.new()
+    combined.push_str(req_a)
+    combined.push_str(req_b)
+    let wire = combined.view_of()
+
+    let .Some((p1, n1)) = parse_http_request(wire, 4096)? else { assert false; return }
+    assert n1 == req_a.len()
+    assert p1.method == "POST"
+    assert p1.path == "/rpc"
+    assert p1.keep_alive
+    assert p1.body.view_of().eq(b"{\"id\":1,\"a\"")
+
+    let .Some((p2, n2)) = parse_http_request(wire[n1..wire.len()], 4096)? else { assert false; return }
+    assert n2 == req_b.len()
+    assert p2.method == "GET"
+    assert p2.path == "/v1/slot"
+    assert !p2.keep_alive
+    assert n1 + n2 == wire.len()
+}
+
+test "http/1.1 chunked decoding handles multi-chunk, extensions, trailers, and incremental input" {
+    let chunked = "POST /rpc HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n4;ext=val\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nX-Trailer: ok\r\n\r\n"
+    let raw: [u8] = chunked
+    // Every strict prefix must return .None (incomplete).
+    for prefix in 0..raw.len() {
+        assert parse_http_request(raw[0..prefix], 4096)? is .None
+    }
+    let .Some((req, consumed)) = parse_http_request(raw, 4096)? else { assert false; return }
+    assert consumed == raw.len()
+    assert req.body.view_of().eq(b"Wikipedia in\r\n\r\nchunks.")
+
+    // Simple terminal chunk without trailers + pipelined trailing bytes.
+    let simple = "POST /x HTTP/1.1\r\nTransfer-Encoding: CHUNKED\r\n\r\n3\r\nabc\r\n0\r\n\r\nGET /next HTTP/1.1\r\n\r\n"
+    let .Some((r1, c1)) = parse_http_request(simple, 1024)? else { assert false; return }
+    assert r1.body.view_of().eq(b"abc")
+    let simple_b: [u8] = simple
+    let .Some((r2, _)) = parse_http_request(simple_b[c1..simple_b.len()], 1024)? else { assert false; return }
+    assert r2.path == "/next"
+}
+
+test "http/1.1 request smuggling vectors are strictly rejected" {
+    // CL + TE (CL.TE)
+    assert_malformed_req("POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 1024)?
+    // TE + CL (TE.CL)
+    assert_malformed_req("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n", 1024)?
+    // Duplicate Content-Length (even identical values)
+    assert_malformed_req("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello", 1024)?
+    assert_malformed_req("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 7\r\n\r\nhello", 1024)?
+    // Whitespace before colon (RFC 9112 §5.1)
+    assert_malformed_req("POST / HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello", 1024)?
+    // Obsolete line folding (obs-fold)
+    assert_malformed_req("GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n", 1024)?
+    // Unsupported or obfuscated Transfer-Encoding
+    assert_malformed_req("POST / HTTP/1.1\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n", 1024)?
+    assert_malformed_req("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n", 1024)?
+    // HTTP/1.0 with Transfer-Encoding
+    assert_malformed_req("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 1024)?
+    // Negative or non-decimal Content-Length
+    assert_malformed_req("POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello", 1024)?
+    assert_malformed_req("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", 1024)?
+    assert_malformed_req("POST / HTTP/1.1\r\nContent-Length: 5abc\r\n\r\nhello", 1024)?
+    // Smuggled framing header inside chunked trailer
+    assert_malformed_req("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 9\r\n\r\n", 1024)?
+    // Bare LF in request line / unsupported HTTP version
+    assert_malformed_req("GET / HTTP/2.0\r\nHost: a\r\n\r\n", 1024)?
+    assert_malformed_req("GET / HTTP/1.1\nHost: a\r\n\r\n", 1024)?
+}
+
+test "http/1.1 enforces MAX_HEADER_BYTES and max_body caps immediately" {
+    // Oversized header without terminator (> MAX_HEADER_BYTES) fails immediately.
+    let big_hdr = std.bytes.Bytes.with_capacity(MAX_HEADER_BYTES + 64)
+    big_hdr.push_str("GET / HTTP/1.1\r\nX-Pad: ")
+    while big_hdr.len() < MAX_HEADER_BYTES + 8 { big_hdr.push_byte('a') }
+    let hdr_too_big = try {
+        let _ = parse_http_request(big_hdr.view_of(), 1024)?
+        false
+    } catch {
+        HttpError.FrameTooLarge { limit } => limit == MAX_HEADER_BYTES,
+        _ => ?,
+    }
+    assert hdr_too_big
+
+    // Content-Length > max_body fails BEFORE waiting for body bytes!
+    assert_body_too_large_req("POST /rpc HTTP/1.1\r\nContent-Length: 2048\r\n\r\nshort", 1024)?
+
+    // Chunked body exceeding max_body fails BEFORE waiting for chunk bytes!
+    assert_body_too_large_req("POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n", 8)?
+    assert_body_too_large_req("POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n", 8)?
+}
+
+test "http/1.1 response encoding and parsing roundtrip (CL, chunked, 204, close-delimited)" {
+    let resp = HttpResponse.json(200, b"{\"ok\":true}".to_vec())
+    apply_cors_headers(mut resp)
+    set_blood_proof_tier(mut resp, PROOF_TIER_L1)
+    let wire = encode_http_response(resp, true)
+    let .Some((parsed, consumed)) = parse_http_response(wire, 4096)? else { assert false; return }
+    assert consumed == wire.len()
+    assert parsed.status == 200
+    assert parsed.body.view_of().eq(b"{\"ok\":true}")
+    assert parsed.header("content-type") == .Some("application/json")
+    assert parsed.header("connection") == .Some("keep-alive")
+    assert parsed.header("access-control-allow-origin") == .Some("*")
+    assert parsed.header("x-blood-proof-tier") == .Some("L1_CRYPTOGRAPHIC_PROOF")
+
+    // Preflight 204 response has no body and no Content-Length.
+    let pre = cors_preflight_response()
+    let pre_wire = encode_http_response(pre, false)
+    let .Some((pre_parsed, pre_n)) = parse_http_response(pre_wire, 1024)? else { assert false; return }
+    assert pre_n == pre_wire.len()
+    assert pre_parsed.status == 204
+    assert pre_parsed.body.is_empty()
+    assert pre_parsed.header("content-length") is .None
+    assert pre_parsed.header("access-control-max-age") == .Some("86400")
+
+    // Chunked response parsing.
+    let chunked_resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    let .Some((cr, cn)) = parse_http_response(chunked_resp, 1024)? else { assert false; return }
+    assert cn == chunked_resp.len()
+    assert cr.body.view_of().eq(b"hello world")
+
+    // Close-delimited HTTP/1.0 response finalized on EOF.
+    let close_resp = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nraw eof body"
+    assert parse_http_response(close_resp, 1024)? is .None
+    let eof_parsed = parse_http_response_eof(close_resp, 1024)?
+    assert eof_parsed.status == 200
+    assert eof_parsed.body.view_of().eq(b"raw eof body")
+}
+
+test "x-blood-proof, accept-encoding zstd, and query percent-decoding helpers" {
+    assert wants_blood_proof([("X-Blood-Proof", "1")])
+    assert wants_blood_proof([("x-blood-proof", "true")])
+    assert wants_blood_proof([("x-blood-proof", "  TRUE  ")])
+    assert !wants_blood_proof([("x-blood-proof", "0")])
+    assert !wants_blood_proof([("x-blood-proof", "false")])
+    assert !wants_blood_proof([])
+
+    assert accepts_zstd([("Accept-Encoding", "zstd")])
+    assert accepts_zstd([("accept-encoding", "br, gzip, ZSTD;q=0.5")])
+    assert !accepts_zstd([("Accept-Encoding", "gzip, deflate, br")])
+    assert !accepts_zstd([("Accept-Encoding", "zstd;q=0")])
+    assert !accepts_zstd([("Accept-Encoding", "zstd; Q=0.000")])
+    assert accepts_zstd([("Accept-Encoding", "zstd;q=0.001")])
+
+    assert query_param_decoded("m=getSlot&msg=hello+world%21", "msg") == .Some("hello world!")
+    assert query_param_decoded("m=getSlot&msg=hello+world%21", "m") == .Some("getSlot")
+}

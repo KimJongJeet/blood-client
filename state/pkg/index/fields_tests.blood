@@ -1,0 +1,285 @@
+// Tests for fixed-offset field indexes across all 17 mainnet programs (`fields.blood`).
+namespace index
+
+priv fn make_addr(seed: u8) -> codec.Key {
+    let bytes: [u8; 32] = [seed; 32]
+    bytes[0] = seed
+    bytes[31] = (seed ^ 0x5au8)
+    codec.Key { bytes }
+}
+
+priv fn make_acct(owner: codec.Key, move data: Vec<u8>) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports: 1_000_000u64,
+        owner,
+        executable: false,
+        rent_epoch: 0u64,
+        data: move data,
+    }
+}
+
+priv fn map_lookup(
+    store: Map<codec.Key, codec.StoredAccount>,
+    keys: [codec.Key],
+) -> Vec<Option<codec.StoredAccount>> {
+    let out: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(keys.len())
+    for k in keys {
+        match store.get_view(k) {
+            .Some(v) => out.push(.Some(clone_account(v.to_owned()))),
+            .None => out.push(.None),
+        }
+    }
+    out
+}
+
+test "all 17 mainnet field programs and 46 offsets have distinct tags and exact base58 keys" {
+    let progs = field_indexed_programs()
+    assert progs.len() == FIELD_PROGRAM_COUNT
+    assert FIELD_PROGRAM_COUNT == 17
+
+    let expected_b58: [str; 17] = [
+        "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
+        "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+        "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+        "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN",
+        "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG",
+        "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",
+        "Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB",
+        "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
+        "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C",
+        "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",
+        "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj",
+        "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+        "Stake11111111111111111111111111111111111111",
+        "AddressLookupTab1e1111111111111111111111111",
+        "namesLPneVptA9Z5rqUDD9tMTWEJwofgaYwp8cawRkX",
+        "PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm",
+        "strmRqUCoQUgGUan5YhzUZa6KqdzwX5L6FpUxfmKg5m",
+    ]
+    for i in 0..17 {
+        assert codec.key_to_base58(progs[i]) == expected_b58[i]
+        let parsed = codec.key_from_base58(expected_b58[i])?
+        assert progs[i] == parsed
+    }
+
+    let specs = all_field_specs()
+    assert specs.len() == FIELD_COUNT
+    assert FIELD_COUNT == 46
+
+    // Every single (program, offset) has a unique 4-byte BLAKE3 tag.
+    let tags: Set<u32> = Set.new()
+    for s in specs {
+        let t = std.bytes.load_u32_le(s.tag, 0)
+        assert tags.insert(t)
+    }
+    assert tags.len() == 46
+
+    // Verify exact naming convention matching state/src/fields.rs tests.
+    assert field_name(specs[2]) == "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ@80"
+    assert fields_of(codec.SPL_TOKEN_PROGRAM_ID).is_empty()
+}
+
+test "all 17 mainnet programs and all 46 offsets accelerate memcmp via FieldIndex" {
+    let specs = all_field_specs()
+    let target_addr = make_addr(0xA1u8)
+    let decoy_addr = make_addr(0xB2u8)
+
+    let idx = IndexStore.new_in_memory()
+    let store: Map<codec.Key, codec.StoredAccount> = Map.new()
+    let new_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+
+    // Create 1 target account, 1 decoy account, and 1 zero-field account per field spec.
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        let data_len = spec.at + 40
+
+        let k_target_bytes: [u8; 32] = [0u8; 32]
+        k_target_bytes[0] = 0x10u8
+        k_target_bytes[1] = i.to_u8()
+        k_target_bytes[31] = 1u8
+        let k_target = codec.Key { bytes: k_target_bytes }
+
+        let d_target = Vec.filled(data_len, 7u8)
+        for j in 0..32 {
+            d_target[spec.at + j] = target_addr.bytes[j]
+        }
+        let a_target = make_acct(spec.program, move d_target)
+        store.insert(k_target, clone_account(a_target))
+        new_rows.push((k_target, .Some(move a_target)))
+
+        let k_decoy_bytes: [u8; 32] = [0u8; 32]
+        k_decoy_bytes[0] = 0x20u8
+        k_decoy_bytes[1] = i.to_u8()
+        k_decoy_bytes[31] = 2u8
+        let k_decoy = codec.Key { bytes: k_decoy_bytes }
+
+        let d_decoy = Vec.filled(data_len, 7u8)
+        for j in 0..32 {
+            d_decoy[spec.at + j] = decoy_addr.bytes[j]
+        }
+        let a_decoy = make_acct(spec.program, move d_decoy)
+        store.insert(k_decoy, clone_account(a_decoy))
+        new_rows.push((k_decoy, .Some(move a_decoy)))
+
+        let k_zero_bytes: [u8; 32] = [0u8; 32]
+        k_zero_bytes[0] = 0x30u8
+        k_zero_bytes[1] = i.to_u8()
+        k_zero_bytes[31] = 3u8
+        let k_zero = codec.Key { bytes: k_zero_bytes }
+
+        let d_zero = Vec.filled(data_len, 0u8)
+        let a_zero = make_acct(spec.program, move d_zero)
+        store.insert(k_zero, clone_account(a_zero))
+        new_rows.push((k_zero, .Some(move a_zero)))
+    }
+
+    idx.apply_changes(100u64, [], new_rows)?
+
+    // Query EVERY ONE of the 46 (program, offset) pairs and assert FieldIndex fast path + exact match.
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        let expected_bytes: [u8; 32] = [0u8; 32]
+        expected_bytes[0] = 0x10u8
+        expected_bytes[1] = i.to_u8()
+        expected_bytes[31] = 1u8
+        let expected_key = codec.Key { bytes: expected_bytes }
+
+        let q = ProgramQuery {
+            program: spec.program,
+            filters: [AccountFilter.Memcmp { offset: spec.at, bytes: target_addr.bytes.to_vec() }],
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .None,
+        }
+        let (rows, next_k, used) = idx.program_accounts_with_limits_lookup(
+            q,
+            MAX_LIST_ACCOUNTS,
+            MAX_LIST_BYTES,
+            { ks => map_lookup(store, ks) },
+        )?
+        assert used == QueryIndexUsed.FieldIndex
+        assert next_k.is_none()
+        let found_target = false
+        for pair in rows {
+            if pair.0 == expected_key {
+                found_target = true
+            }
+            // Verify every returned account truly has target_addr at spec.at.
+            assert address_in(pair.1.data.view_of(), spec.at) == .Some(target_addr)
+        }
+        assert found_target
+    }
+}
+
+test "fields accelerate overlapping longer memcmp, handle trailing-4-byte bucket collisions, and pick shortest list" {
+    let us = make_addr(0xA1u8)
+    let them = make_addr(0xB2u8)
+    let almost_bytes = us.bytes
+    almost_bytes[31] = almost_bytes[31] ^ 1u8
+    let almost = codec.Key { bytes: almost_bytes }
+
+    let store: Map<codec.Key, codec.StoredAccount> = Map.new()
+    let rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+
+    // Pump Fees accounts at offset 80 (plus locked byte at 75).
+    for n in 1u8..=20u8 {
+        let k = codec.Key { bytes: [n; 32] }
+        let d = Vec.filled(120, 7u8)
+        let addr = if n == 5u8 { us } else if n == 6u8 { almost } else { them }
+        d[75] = if n == 5u8 { 1u8 } else { 0u8 }
+        for j in 0..32 {
+            d[80 + j] = addr.bytes[j]
+        }
+        let a = make_acct(PROG_PUMP_FEES, move d)
+        store.insert(k, clone_account(a))
+        rows.push((k, .Some(move a)))
+    }
+
+    // Pump.fun accounts with maker@49 and pair@83: 15 have pair=them, only 1 has maker=us.
+    for n in 30u8..=45u8 {
+        let k = codec.Key { bytes: [n; 32] }
+        let d = Vec.filled(120, 0u8)
+        let maker = if n == 45u8 { us } else { make_addr(n) }
+        for j in 0..32 {
+            d[49 + j] = maker.bytes[j]
+            d[83 + j] = them.bytes[j]
+        }
+        let a = make_acct(PROG_PUMP_FUN, move d)
+        store.insert(k, clone_account(a))
+        rows.push((k, .Some(move a)))
+    }
+
+    let idx = IndexStore.new_in_memory()
+    idx.apply_changes(100u64, [], rows)?
+
+    // 1. Overlapping longer memcmp covering offset 78..115 (contains offset 80..112) uses FieldIndex!
+    let longer: Vec<u8> = [7u8, 7u8]
+    longer.push_bytes(us.bytes)
+    longer.push(7u8)
+    longer.push(7u8)
+    longer.push(7u8)
+    let q_long = ProgramQuery {
+        program: PROG_PUMP_FEES,
+        filters: [AccountFilter.Memcmp { offset: 78u64, bytes: move longer }],
+        limit: .None,
+        pagination_key: .None,
+        changed_since_slot: .None,
+    }
+    let (res_long, _, used_long) = idx.program_accounts_with_limits_lookup(
+        q_long,
+        MAX_LIST_ACCOUNTS,
+        MAX_LIST_BYTES,
+        { ks => map_lookup(store, ks) },
+    )?
+    assert used_long == QueryIndexUsed.FieldIndex
+    assert res_long.len() == 1
+    assert res_long[0].0 == codec.Key { bytes: [5u8; 32] }
+
+    // 2. Trailing-4-byte collision (`us` vs `almost` share `tag || addr[0..28]`): zero false positives!
+    let q_almost = ProgramQuery {
+        program: PROG_PUMP_FEES,
+        filters: [AccountFilter.Memcmp { offset: 80u64, bytes: almost.bytes.to_vec() }],
+        limit: .None,
+        pagination_key: .None,
+        changed_since_slot: .None,
+    }
+    let (res_almost, _, used_almost) = idx.program_accounts_with_limits_lookup(
+        q_almost,
+        MAX_LIST_ACCOUNTS,
+        MAX_LIST_BYTES,
+        { ks => map_lookup(store, ks) },
+    )?
+    assert used_almost == QueryIndexUsed.FieldIndex
+    assert res_almost.len() == 1
+    assert res_almost[0].0 == codec.Key { bytes: [6u8; 32] }
+
+    // 3. 31-byte memcmp does NOT use FieldIndex (falls back to ProgramAccounts cleanly).
+    let short_31: Vec<u8> = us.bytes[0..31].to_vec()
+    let q_short = ProgramQuery {
+        program: PROG_PUMP_FEES,
+        filters: [AccountFilter.Memcmp { offset: 80u64, bytes: move short_31 }],
+        limit: .None,
+        pagination_key: .None,
+        changed_since_slot: .None,
+    }
+    let (res_short, _, used_short) = idx.program_accounts_with_limits_lookup(
+        q_short,
+        MAX_LIST_ACCOUNTS,
+        MAX_LIST_BYTES,
+        { ks => map_lookup(store, ks) },
+    )?
+    assert used_short == QueryIndexUsed.ProgramAccounts
+    assert res_short.len() == 2 // both `us` and `almost` share first 31 bytes!
+
+    // 4. Multiple matching fields pick the shorter candidate list (maker=us has 1 vs pair=them has 16).
+    let (used_both, cands_both) = idx.plan_program_query(
+        PROG_PUMP_FUN,
+        [
+            AccountFilter.Memcmp { offset: 83u64, bytes: them.bytes.to_vec() },
+            AccountFilter.Memcmp { offset: 49u64, bytes: us.bytes.to_vec() },
+        ],
+    )
+    assert used_both == QueryIndexUsed.FieldIndex
+    assert cands_both.len() == 1
+    assert cands_both[0] == codec.Key { bytes: [45u8; 32] }
+}

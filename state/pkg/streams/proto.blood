@@ -1,0 +1,295 @@
+/// Pure-Blood Protobuf wire encoder & decoder (proto3 varints, zigzag sint32/sint64,
+/// fixed32/fixed64, length-delimited bytes/strings/submessages, packed repeated varints,
+/// map entries, and bounded recursion depth).
+///
+/// Hardened against hostile wire inputs: rejects field number 0, overlong varints (>10 bytes),
+/// deprecated/invalid wire types (3, 4, 6, 7), truncated payloads, invalid UTF-8 strings,
+/// payloads exceeding `http.MAX_GRPC_MESSAGE_BYTES` (64 MiB), and nesting deeper than 32.
+namespace streams
+
+pub const PROTO_WIRE_VARINT: u32 = 0
+pub const PROTO_WIRE_64BIT: u32 = 1
+pub const PROTO_WIRE_LEN: u32 = 2
+pub const PROTO_WIRE_32BIT: u32 = 5
+
+pub const MAX_PROTO_DEPTH: u64 = 32
+
+// ============================================================================
+// Wire Encoder Primitives
+// ============================================================================
+
+pub fn proto_write_varint(mut out: std.bytes.Bytes, v: u64) {
+    let val = v
+    loop {
+        if val < 0x80u64 {
+            out.push_byte(val.to_u8())
+            return
+        }
+        out.push_byte(((val & 0x7fu64) | 0x80u64).to_u8())
+        val = val >> 7
+    }
+}
+
+pub fn proto_write_tag(mut out: std.bytes.Bytes, field_num: u32, wire_type: u32) {
+    let key = (field_num.to_u64() << 3) | (wire_type.to_u64() & 0x7u64)
+    proto_write_varint(mut out, key)
+}
+
+pub fn proto_zigzag_encode_i32(v: i32) -> u32 {
+    let u = v.cast_unsigned()
+    let shifted = u << 1
+    let sign_mask: u32 = if v < 0 { 0xffff_ffffu32 } else { 0u32 }
+    shifted ^ sign_mask
+}
+
+pub fn proto_zigzag_decode_i32(u: u32) -> i32 {
+    let half = u >> 1
+    let neg_mask: u32 = if (u & 1u32) != 0 { 0xffff_ffffu32 } else { 0u32 }
+    (half ^ neg_mask).cast_signed()
+}
+
+pub fn proto_zigzag_encode_i64(v: i64) -> u64 {
+    let u = v.cast_unsigned()
+    let shifted = u << 1
+    let sign_mask: u64 = if v < 0 { 0xffff_ffff_ffff_ffffu64 } else { 0u64 }
+    shifted ^ sign_mask
+}
+
+pub fn proto_zigzag_decode_i64(u: u64) -> i64 {
+    let half = u >> 1
+    let neg_mask: u64 = if (u & 1u64) != 0 { 0xffff_ffff_ffff_ffffu64 } else { 0u64 }
+    (half ^ neg_mask).cast_signed()
+}
+
+pub fn proto_write_uint64_field(mut out: std.bytes.Bytes, field_num: u32, val: u64) {
+    proto_write_tag(mut out, field_num, PROTO_WIRE_VARINT)
+    proto_write_varint(mut out, val)
+}
+
+pub fn proto_write_int32_field(mut out: std.bytes.Bytes, field_num: u32, val: i32) {
+    // Protobuf int32 negative values sign-extend to 64-bit two's complement (10-byte varint).
+    let extended: i64 = val.to_i64()
+    proto_write_tag(mut out, field_num, PROTO_WIRE_VARINT)
+    proto_write_varint(mut out, extended.cast_unsigned())
+}
+
+pub fn proto_write_int64_field(mut out: std.bytes.Bytes, field_num: u32, val: i64) {
+    proto_write_tag(mut out, field_num, PROTO_WIRE_VARINT)
+    proto_write_varint(mut out, val.cast_unsigned())
+}
+
+pub fn proto_write_sint32_field(mut out: std.bytes.Bytes, field_num: u32, val: i32) {
+    proto_write_tag(mut out, field_num, PROTO_WIRE_VARINT)
+    proto_write_varint(mut out, proto_zigzag_encode_i32(val).to_u64())
+}
+
+pub fn proto_write_sint64_field(mut out: std.bytes.Bytes, field_num: u32, val: i64) {
+    proto_write_tag(mut out, field_num, PROTO_WIRE_VARINT)
+    proto_write_varint(mut out, proto_zigzag_encode_i64(val))
+}
+
+pub fn proto_write_bool_field(mut out: std.bytes.Bytes, field_num: u32, val: bool) {
+    proto_write_tag(mut out, field_num, PROTO_WIRE_VARINT)
+    out.push_byte(if val { 1u8 } else { 0u8 })
+}
+
+pub fn proto_write_f64_bits_field(mut out: std.bytes.Bytes, field_num: u32, bits: u64) {
+    proto_write_tag(mut out, field_num, PROTO_WIRE_64BIT)
+    out.push_u64_le(bits)
+}
+
+pub fn proto_write_bytes_field(mut out: std.bytes.Bytes, field_num: u32, data: [u8]) {
+    proto_write_tag(mut out, field_num, PROTO_WIRE_LEN)
+    proto_write_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+pub fn proto_write_str_field(mut out: std.bytes.Bytes, field_num: u32, s: str) {
+    let raw: [u8] = s
+    proto_write_bytes_field(mut out, field_num, raw)
+}
+
+pub fn proto_write_msg_field(mut out: std.bytes.Bytes, field_num: u32, submsg: [u8]) {
+    proto_write_bytes_field(mut out, field_num, submsg)
+}
+
+pub fn proto_write_packed_u64_field(mut out: std.bytes.Bytes, field_num: u32, vals: [u64]) {
+    if vals.is_empty() {
+        return
+    }
+    let inner = std.bytes.Bytes.with_capacity(vals.len() * 4)
+    for v in vals {
+        proto_write_varint(mut inner, v)
+    }
+    proto_write_bytes_field(mut out, field_num, inner.view_of())
+}
+
+pub fn proto_write_map_str_msg_entry(mut out: std.bytes.Bytes, field_num: u32, key: str, val_msg: [u8]) {
+    let entry = std.bytes.Bytes.with_capacity(key.len() + val_msg.len() + 8)
+    if !key.is_empty() {
+        proto_write_str_field(mut entry, 1u32, key)
+    }
+    proto_write_msg_field(mut entry, 2u32, val_msg)
+    proto_write_msg_field(mut out, field_num, entry.view_of())
+}
+
+// ============================================================================
+// Wire Decoder Primitives
+// ============================================================================
+
+pub fn proto_read_varint(buf: [u8], mut pos: u64) -> u64 fails { StreamError } {
+    let val: u64 = 0
+    let shift: u32 = 0
+    for i in 0..10 {
+        if pos >= buf.len() {
+            fail StreamError.InvalidFilter { msg: "truncated protobuf varint" }
+        }
+        let b = buf[pos]
+        pos += 1
+        if i == 9 && (b & 0xfe) != 0 {
+            fail StreamError.InvalidFilter { msg: "protobuf varint overflow (>64 bits)" }
+        }
+        val = val | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0 {
+            return val
+        }
+        shift += 7
+    }
+    fail StreamError.InvalidFilter { msg: "overlong protobuf varint" }
+}
+
+/// Reads a protobuf tag `(field_number, wire_type)` and rejects field 0 or invalid wire types.
+pub fn proto_read_tag(buf: [u8], mut pos: u64) -> (u32, u32) fails { StreamError } {
+    let key = proto_read_varint(buf, mut pos)?
+    if key > 0xffff_ffffu64 {
+        fail StreamError.InvalidFilter { msg: "protobuf tag exceeds 32-bit range" }
+    }
+    let key32 = key.to_u32()
+    let field_num = key32 >> 3
+    let wire_type = key32 & 0x7u32
+    if field_num == 0 {
+        fail StreamError.InvalidFilter { msg: "invalid protobuf field number 0" }
+    }
+    if wire_type != PROTO_WIRE_VARINT
+        && wire_type != PROTO_WIRE_64BIT
+        && wire_type != PROTO_WIRE_LEN
+        && wire_type != PROTO_WIRE_32BIT
+    {
+        fail StreamError.InvalidFilter { msg: "unsupported protobuf wire type" }
+    }
+    (field_num, wire_type)
+}
+
+pub fn proto_read_len_slice(buf: [u8], mut pos: u64) -> (u64, u64) fails { StreamError } {
+    let len = proto_read_varint(buf, mut pos)?
+    if len > http.MAX_GRPC_MESSAGE_BYTES {
+        fail StreamError.InvalidFilter { msg: "protobuf length-delimited field exceeds max gRPC size" }
+    }
+    if pos > buf.len() || buf.len() - pos < len {
+        fail StreamError.InvalidFilter { msg: "truncated protobuf length-delimited field" }
+    }
+    let start = pos
+    pos += len
+    (start, pos)
+}
+
+pub fn proto_read_bytes(buf: [u8], mut pos: u64) -> Vec<u8> fails { StreamError } {
+    let (start, end) = proto_read_len_slice(buf, mut pos)?
+    buf[start..end].to_vec()
+}
+
+pub fn proto_read_str(buf: [u8], mut pos: u64) -> str fails { StreamError } {
+    let (start, end) = proto_read_len_slice(buf, mut pos)?
+    let slice = buf[start..end]
+    if !std.bytes.is_valid_utf8(slice) {
+        fail StreamError.InvalidFilter { msg: "invalid UTF-8 in protobuf string field" }
+    }
+    try {
+        std.bytes.to_str(slice)?
+    } catch {
+        std.Malformed { .. } => fail StreamError.InvalidFilter { msg: "invalid UTF-8 in protobuf string field" },
+    }
+}
+
+pub fn proto_read_bool(buf: [u8], mut pos: u64) -> bool fails { StreamError } {
+    let v = proto_read_varint(buf, mut pos)?
+    v != 0
+}
+
+pub fn proto_read_i32(buf: [u8], mut pos: u64) -> i32 fails { StreamError } {
+    let v = proto_read_varint(buf, mut pos)?
+    // Truncate low 32 bits as two's complement int32 per protobuf specification.
+    (v & 0xffff_ffffu64).to_u32().cast_signed()
+}
+
+pub fn proto_read_i64(buf: [u8], mut pos: u64) -> i64 fails { StreamError } {
+    let v = proto_read_varint(buf, mut pos)?
+    v.cast_signed()
+}
+
+pub fn proto_read_f64_bits(buf: [u8], mut pos: u64) -> u64 fails { StreamError } {
+    if pos > buf.len() || buf.len() - pos < 8 {
+        fail StreamError.InvalidFilter { msg: "truncated protobuf 64-bit field" }
+    }
+    let bits = std.bytes.load_u64_le(buf, pos)
+    pos += 8
+    bits
+}
+
+pub fn proto_read_packed_u64(buf: [u8], mut pos: u64) -> Vec<u64> fails { StreamError } {
+    let (start, end) = proto_read_len_slice(buf, mut pos)?
+    let out: Vec<u64> = []
+    let p = start
+    while p < end {
+        out.push(proto_read_varint(buf[0..end], mut p)?)
+    }
+    out
+}
+
+/// Decodes a protobuf `map<string, bytes/message>` entry `{ 1: string key, 2: bytes val }`.
+pub fn proto_read_map_str_bytes_entry(buf: [u8], depth: u64) -> (str, Vec<u8>) fails { StreamError } {
+    if depth >= MAX_PROTO_DEPTH {
+        fail StreamError.InvalidFilter { msg: "protobuf nesting depth exceeded" }
+    }
+    let key: str = ""
+    let val: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < buf.len() {
+        let (field_num, wire_type) = proto_read_tag(buf, mut pos)?
+        if field_num == 1u32 {
+            if wire_type != PROTO_WIRE_LEN {
+                fail StreamError.InvalidFilter { msg: "map entry key must be string (wire type 2)" }
+            }
+            key = proto_read_str(buf, mut pos)?
+        } else if field_num == 2u32 {
+            if wire_type != PROTO_WIRE_LEN {
+                fail StreamError.InvalidFilter { msg: "map entry value must be message/bytes (wire type 2)" }
+            }
+            val = proto_read_bytes(buf, mut pos)?
+        } else {
+            proto_skip_field(buf, mut pos, wire_type)?
+        }
+    }
+    (move key, move val)
+}
+
+/// Safely skips an unknown field of `wire_type`, verifying remaining bounds.
+pub fn proto_skip_field(buf: [u8], mut pos: u64, wire_type: u32) fails { StreamError } {
+    if wire_type == PROTO_WIRE_VARINT {
+        let _ = proto_read_varint(buf, mut pos)?
+    } else if wire_type == PROTO_WIRE_64BIT {
+        if pos > buf.len() || buf.len() - pos < 8 {
+            fail StreamError.InvalidFilter { msg: "truncated protobuf 64-bit field" }
+        }
+        pos += 8
+    } else if wire_type == PROTO_WIRE_LEN {
+        let _ = proto_read_len_slice(buf, mut pos)?
+    } else if wire_type == PROTO_WIRE_32BIT {
+        if pos > buf.len() || buf.len() - pos < 4 {
+            fail StreamError.InvalidFilter { msg: "truncated protobuf 32-bit field" }
+        }
+        pos += 4
+    } else {
+        fail StreamError.InvalidFilter { msg: "invalid protobuf wire type" }
+    }
+}

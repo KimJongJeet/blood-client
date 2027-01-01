@@ -1,0 +1,1108 @@
+/// `jsonParsed` instruction decoders for System, SPL Token, Token-2022, Associated Token Account,
+/// Memo v1/v2, ComputeBudget, Stake, and Vote programs.
+/// Any truncated, unknown, or malformed instruction returns `.None` so callers fall back cleanly
+/// to raw `{accounts, data}` (never half-parsed).
+namespace rpc_chain
+
+priv const INST_B58_ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+priv fn inst_const_key(text: str) -> codec.Key {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit: u64 = 0
+        for k in 0..58 {
+            if INST_B58_ALPHABET.byte(k) == c {
+                digit = k
+                break
+            }
+        }
+        for k in 0..32 {
+            let at = 31 - k
+            let sum = out[at].to_u64() * 58 + digit
+            out[at] = (sum & 0xff).to_u8()
+            digit = sum >> 8
+        }
+    }
+    codec.Key { bytes: out }
+}
+
+pub const ASSOCIATED_TOKEN_PROGRAM_ID: codec.Key =
+    inst_const_key("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+
+/// Authority names matching SPL Token & Token-2022 `AuthorityType` enum ordinals `0..=16`.
+priv const TOKEN_AUTHORITIES: [str; 17] = [
+    "mintTokens",
+    "freezeAccount",
+    "accountOwner",
+    "closeAccount",
+    "transferFeeConfig",
+    "withheldWithdraw",
+    "closeMint",
+    "interestRate",
+    "permanentDelegate",
+    "confidentialTransferMint",
+    "transferHookProgramId",
+    "confidentialTransferFeeConfig",
+    "metadataPointer",
+    "groupPointer",
+    "groupMemberPointer",
+    "scaledUiAmount",
+    "pause",
+]
+
+priv fn ix_at(accounts: [str], index: u64) -> Option<str> {
+    if index < accounts.len() {
+        .Some(accounts[index].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn ix_read_u8(mut r: std.bytes.Reader) -> Option<u8> {
+    r.u8()
+}
+
+priv fn ix_read_u32(mut r: std.bytes.Reader) -> Option<u32> {
+    r.u32_le()
+}
+
+priv fn ix_read_u64(mut r: std.bytes.Reader) -> Option<u64> {
+    r.u64_le()
+}
+
+priv fn ix_read_i64(mut r: std.bytes.Reader) -> Option<i64> {
+    let .Some(u) = r.u64_le() else { return .None }
+    .Some(u.cast_signed())
+}
+
+priv fn ix_read_key_b58(mut r: std.bytes.Reader) -> Option<str> {
+    let .Some(bs) = r.take(32) else { return .None }
+    let res = try codec.Key.from_slice(bs, 0)
+    match res {
+        .Ok(k) => .Some(codec.key_to_base58(k)),
+        .Err(_) => .None,
+    }
+}
+
+/// Reads an SPL `COption<Pubkey>` (1-byte tag: `0` -> None, `1` -> 32-byte pubkey).
+priv fn ix_read_coption_key(mut r: std.bytes.Reader) -> Option<Option<str>> {
+    let .Some(tag) = r.u8() else { return .None }
+    if tag == 0 {
+        return .Some(.None)
+    }
+    if tag == 1 {
+        let .Some(k) = ix_read_key_b58(mut r) else { return .None }
+        return .Some(.Some(k))
+    }
+    .None
+}
+
+/// Reads a bincode `Option<u64>` / `Option<i64>` / `Option<Pubkey>` (1-byte tag).
+priv fn ix_read_opt_u64(mut r: std.bytes.Reader) -> Option<Option<u64>> {
+    let .Some(tag) = r.u8() else { return .None }
+    if tag == 0 { return .Some(.None) }
+    if tag == 1 {
+        let .Some(v) = r.u64_le() else { return .None }
+        return .Some(.Some(v))
+    }
+    .None
+}
+
+priv fn ix_read_opt_i64(mut r: std.bytes.Reader) -> Option<Option<i64>> {
+    let .Some(tag) = r.u8() else { return .None }
+    if tag == 0 { return .Some(.None) }
+    if tag == 1 {
+        let .Some(v) = ix_read_i64(mut r) else { return .None }
+        return .Some(.Some(v))
+    }
+    .None
+}
+
+priv fn ix_read_bincode_str(mut r: std.bytes.Reader) -> Option<str> {
+    let .Some(len) = r.u64_le() else { return .None }
+    if len > r.remaining() {
+        return .None
+    }
+    let .Some(bs) = r.take(len) else { return .None }
+    let res = try std.text.from_utf8_slice(bs)
+    match res {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn said(kind: str, info: codec.JsonValue) -> Option<codec.JsonValue> {
+    .Some(.Object([
+        ("type", .Str(kind.clone())),
+        ("info", json_clone(info)),
+    ]))
+}
+
+priv fn add_signed_fields(
+    mut fields: Vec<(str, codec.JsonValue)>,
+    accounts: [str],
+    index: u64,
+    alone_key: str,
+    multisig_key: str,
+) -> bool {
+    let .Some(owner) = ix_at(accounts, index) else { return false }
+    if index + 1 >= accounts.len() {
+        fields.push((alone_key.clone(), .Str(owner)))
+    } else {
+        fields.push((multisig_key.clone(), .Str(owner)))
+        let signers: Vec<codec.JsonValue> = []
+        let i = index + 1
+        while i < accounts.len() {
+            signers.push(.Str(accounts[i].clone()))
+            i += 1
+        }
+        fields.push(("signers", .Array(move signers)))
+    }
+    true
+}
+
+/// Parses an instruction into `("program", "parsed")` fields matching `state/src/rpc/instructions.rs`
+/// (System, SPL Token, Token-2022, Associated Token Account, Memo v1/v2), or returns `.None` so
+/// callers emit raw `{accounts, data, programId, stackHeight}` for ComputeBudget, Stake, Vote, etc.
+pub fn parse_instruction_in_words(
+    program: codec.Key,
+    accounts: [str],
+    data: [u8],
+) -> Option<(str, codec.JsonValue)> {
+    if program == codec.SYSTEM_PROGRAM_ID {
+        let .Some(p) = parse_system_instruction(accounts, data) else { return .None }
+        return .Some(("system", move p))
+    }
+    if program == codec.SPL_TOKEN_PROGRAM_ID || program == codec.TOKEN_2022_PROGRAM_ID {
+        let .Some(p) = parse_token_instruction(accounts, data) else { return .None }
+        return .Some(("spl-token", move p))
+    }
+    if program == ASSOCIATED_TOKEN_PROGRAM_ID {
+        let .Some(p) = parse_associated_token_instruction(accounts, data) else { return .None }
+        return .Some(("spl-associated-token-account", move p))
+    }
+    if program == codec.MEMO_V1_PROGRAM_ID || program == codec.MEMO_V2_PROGRAM_ID {
+        let res = try std.text.from_utf8_slice(data)
+        let .Ok(text) = res else { return .None }
+        return .Some(("spl-memo", .Str(move text)))
+    }
+    .None
+}
+
+// ============================================================================
+// System Program (13 instructions: 0..=12)
+// ============================================================================
+
+priv fn parse_system_instruction(accounts: [str], data: [u8]) -> Option<codec.JsonValue> {
+    let r = std.bytes.Reader.new(data)
+    let .Some(tag) = ix_read_u32(mut r) else { return .None }
+    if tag == 0 {
+        let .Some(source) = ix_at(accounts, 0) else { return .None }
+        let .Some(new_acct) = ix_at(accounts, 1) else { return .None }
+        let .Some(lamports) = ix_read_u64(mut r) else { return .None }
+        let .Some(space) = ix_read_u64(mut r) else { return .None }
+        let .Some(owner) = ix_read_key_b58(mut r) else { return .None }
+        return said("createAccount", .Object([
+            ("source", .Str(source)),
+            ("newAccount", .Str(new_acct)),
+            ("lamports", .Uint(lamports)),
+            ("space", .Uint(space)),
+            ("owner", .Str(owner)),
+        ]))
+    }
+    if tag == 1 {
+        let .Some(acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(owner) = ix_read_key_b58(mut r) else { return .None }
+        return said("assign", .Object([
+            ("account", .Str(acct)),
+            ("owner", .Str(owner)),
+        ]))
+    }
+    if tag == 2 {
+        let .Some(source) = ix_at(accounts, 0) else { return .None }
+        let .Some(dest) = ix_at(accounts, 1) else { return .None }
+        let .Some(lamports) = ix_read_u64(mut r) else { return .None }
+        return said("transfer", .Object([
+            ("source", .Str(source)),
+            ("destination", .Str(dest)),
+            ("lamports", .Uint(lamports)),
+        ]))
+    }
+    if tag == 3 {
+        let .Some(source) = ix_at(accounts, 0) else { return .None }
+        let .Some(new_acct) = ix_at(accounts, 1) else { return .None }
+        let .Some(base) = ix_read_key_b58(mut r) else { return .None }
+        let .Some(seed) = ix_read_bincode_str(mut r) else { return .None }
+        let .Some(lamports) = ix_read_u64(mut r) else { return .None }
+        let .Some(space) = ix_read_u64(mut r) else { return .None }
+        let .Some(owner) = ix_read_key_b58(mut r) else { return .None }
+        return said("createAccountWithSeed", .Object([
+            ("source", .Str(source)),
+            ("newAccount", .Str(new_acct)),
+            ("base", .Str(base)),
+            ("seed", .Str(seed)),
+            ("lamports", .Uint(lamports)),
+            ("space", .Uint(space)),
+            ("owner", .Str(owner)),
+        ]))
+    }
+    if tag == 4 {
+        let .Some(nonce_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(recent_bh) = ix_at(accounts, 1) else { return .None }
+        let .Some(nonce_auth) = ix_at(accounts, 2) else { return .None }
+        return said("advanceNonce", .Object([
+            ("nonceAccount", .Str(nonce_acct)),
+            ("recentBlockhashesSysvar", .Str(recent_bh)),
+            ("nonceAuthority", .Str(nonce_auth)),
+        ]))
+    }
+    if tag == 5 {
+        let .Some(nonce_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(dest) = ix_at(accounts, 1) else { return .None }
+        let .Some(recent_bh) = ix_at(accounts, 2) else { return .None }
+        let .Some(rent_sysvar) = ix_at(accounts, 3) else { return .None }
+        let .Some(nonce_auth) = ix_at(accounts, 4) else { return .None }
+        let .Some(lamports) = ix_read_u64(mut r) else { return .None }
+        return said("withdrawFromNonce", .Object([
+            ("nonceAccount", .Str(nonce_acct)),
+            ("destination", .Str(dest)),
+            ("recentBlockhashesSysvar", .Str(recent_bh)),
+            ("rentSysvar", .Str(rent_sysvar)),
+            ("nonceAuthority", .Str(nonce_auth)),
+            ("lamports", .Uint(lamports)),
+        ]))
+    }
+    if tag == 6 {
+        let .Some(nonce_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(recent_bh) = ix_at(accounts, 1) else { return .None }
+        let .Some(rent_sysvar) = ix_at(accounts, 2) else { return .None }
+        let .Some(nonce_auth) = ix_read_key_b58(mut r) else { return .None }
+        return said("initializeNonce", .Object([
+            ("nonceAccount", .Str(nonce_acct)),
+            ("recentBlockhashesSysvar", .Str(recent_bh)),
+            ("rentSysvar", .Str(rent_sysvar)),
+            ("nonceAuthority", .Str(nonce_auth)),
+        ]))
+    }
+    if tag == 7 {
+        let .Some(nonce_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(nonce_auth) = ix_at(accounts, 1) else { return .None }
+        let .Some(new_auth) = ix_read_key_b58(mut r) else { return .None }
+        return said("authorizeNonce", .Object([
+            ("nonceAccount", .Str(nonce_acct)),
+            ("nonceAuthority", .Str(nonce_auth)),
+            ("newAuthorized", .Str(new_auth)),
+        ]))
+    }
+    if tag == 8 {
+        let .Some(acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(space) = ix_read_u64(mut r) else { return .None }
+        return said("allocate", .Object([
+            ("account", .Str(acct)),
+            ("space", .Uint(space)),
+        ]))
+    }
+    if tag == 9 {
+        let .Some(acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(base) = ix_read_key_b58(mut r) else { return .None }
+        let .Some(seed) = ix_read_bincode_str(mut r) else { return .None }
+        let .Some(space) = ix_read_u64(mut r) else { return .None }
+        let .Some(owner) = ix_read_key_b58(mut r) else { return .None }
+        return said("allocateWithSeed", .Object([
+            ("account", .Str(acct)),
+            ("base", .Str(base)),
+            ("seed", .Str(seed)),
+            ("space", .Uint(space)),
+            ("owner", .Str(owner)),
+        ]))
+    }
+    if tag == 10 {
+        let .Some(acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(base) = ix_read_key_b58(mut r) else { return .None }
+        let .Some(seed) = ix_read_bincode_str(mut r) else { return .None }
+        let .Some(owner) = ix_read_key_b58(mut r) else { return .None }
+        return said("assignWithSeed", .Object([
+            ("account", .Str(acct)),
+            ("base", .Str(base)),
+            ("seed", .Str(seed)),
+            ("owner", .Str(owner)),
+        ]))
+    }
+    if tag == 11 {
+        let .Some(source) = ix_at(accounts, 0) else { return .None }
+        let .Some(source_base) = ix_at(accounts, 1) else { return .None }
+        let .Some(dest) = ix_at(accounts, 2) else { return .None }
+        let .Some(lamports) = ix_read_u64(mut r) else { return .None }
+        let .Some(seed) = ix_read_bincode_str(mut r) else { return .None }
+        let .Some(source_owner) = ix_read_key_b58(mut r) else { return .None }
+        return said("transferWithSeed", .Object([
+            ("source", .Str(source)),
+            ("sourceBase", .Str(source_base)),
+            ("destination", .Str(dest)),
+            ("lamports", .Uint(lamports)),
+            ("sourceSeed", .Str(seed)),
+            ("sourceOwner", .Str(source_owner)),
+        ]))
+    }
+    if tag == 12 {
+        let .Some(nonce_acct) = ix_at(accounts, 0) else { return .None }
+        return said("upgradeNonce", .Object([("nonceAccount", .Str(nonce_acct))]))
+    }
+    .None
+}
+
+// ============================================================================
+// SPL Token & Token-2022 Instructions
+// ============================================================================
+
+priv fn parse_token_instruction(accounts: [str], data: [u8]) -> Option<codec.JsonValue> {
+    let r = std.bytes.Reader.new(data)
+    let .Some(tag) = ix_read_u8(mut r) else { return .None }
+
+    if tag == 0 || tag == 20 {
+        let .Some(mint) = ix_at(accounts, 0) else { return .None }
+        let .Some(decimals) = ix_read_u8(mut r) else { return .None }
+        let .Some(mint_auth) = ix_read_key_b58(mut r) else { return .None }
+        let .Some(freeze_opt) = ix_read_coption_key(mut r) else { return .None }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("mint", .Str(mint)),
+            ("decimals", .Uint(decimals.to_u64())),
+            ("mintAuthority", .Str(mint_auth)),
+        ]
+        if freeze_opt is .Some(fa) {
+            fields.push(("freezeAuthority", .Str(fa)))
+        }
+        if tag == 0 {
+            let .Some(rent) = ix_at(accounts, 1) else { return .None }
+            fields.push(("rentSysvar", .Str(rent)))
+            return said("initializeMint", .Object(move fields))
+        }
+        return said("initializeMint2", .Object(move fields))
+    }
+    if tag == 1 {
+        let .Some(acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(mint) = ix_at(accounts, 1) else { return .None }
+        let .Some(owner) = ix_at(accounts, 2) else { return .None }
+        let .Some(rent) = ix_at(accounts, 3) else { return .None }
+        return said("initializeAccount", .Object([
+            ("account", .Str(acct)),
+            ("mint", .Str(mint)),
+            ("owner", .Str(owner)),
+            ("rentSysvar", .Str(rent)),
+        ]))
+    }
+    if tag == 3 {
+        let .Some(source) = ix_at(accounts, 0) else { return .None }
+        let .Some(dest) = ix_at(accounts, 1) else { return .None }
+        let .Some(amount) = ix_read_u64(mut r) else { return .None }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("source", .Str(source)),
+            ("destination", .Str(dest)),
+            ("amount", .Str(codec.format_u64(amount))),
+        ]
+        if !add_signed_fields(mut fields, accounts, 2, "authority", "multisigAuthority") {
+            return .None
+        }
+        return said("transfer", .Object(move fields))
+    }
+    if tag == 4 {
+        let .Some(source) = ix_at(accounts, 0) else { return .None }
+        let .Some(delegate) = ix_at(accounts, 1) else { return .None }
+        let .Some(amount) = ix_read_u64(mut r) else { return .None }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("source", .Str(source)),
+            ("delegate", .Str(delegate)),
+            ("amount", .Str(codec.format_u64(amount))),
+        ]
+        if !add_signed_fields(mut fields, accounts, 2, "owner", "multisigOwner") {
+            return .None
+        }
+        return said("approve", .Object(move fields))
+    }
+    if tag == 5 {
+        let .Some(source) = ix_at(accounts, 0) else { return .None }
+        let fields: Vec<(str, codec.JsonValue)> = [("source", .Str(source))]
+        if !add_signed_fields(mut fields, accounts, 1, "owner", "multisigOwner") {
+            return .None
+        }
+        return said("revoke", .Object(move fields))
+    }
+    if tag == 6 {
+        let .Some(auth_idx) = ix_read_u8(mut r) else { return .None }
+        if auth_idx.to_u64() >= TOKEN_AUTHORITIES.len() {
+            return .None
+        }
+        let authority = TOKEN_AUTHORITIES[auth_idx.to_u64()]
+        let .Some(target) = ix_at(accounts, 0) else { return .None }
+        let .Some(new_auth_opt) = ix_read_coption_key(mut r) else { return .None }
+        let owned_key: str = if authority == "accountOwner" || authority == "closeAccount" {
+            "account"
+        } else {
+            "mint"
+        }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            (owned_key, .Str(target)),
+            ("authorityType", .Str(authority)),
+            ("newAuthority", json_opt_str(new_auth_opt)),
+        ]
+        if !add_signed_fields(mut fields, accounts, 1, "authority", "multisigAuthority") {
+            return .None
+        }
+        return said("setAuthority", .Object(move fields))
+    }
+    if tag == 7 {
+        let .Some(mint) = ix_at(accounts, 0) else { return .None }
+        let .Some(acct) = ix_at(accounts, 1) else { return .None }
+        let .Some(amount) = ix_read_u64(mut r) else { return .None }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("mint", .Str(mint)),
+            ("account", .Str(acct)),
+            ("amount", .Str(codec.format_u64(amount))),
+        ]
+        if !add_signed_fields(mut fields, accounts, 2, "mintAuthority", "multisigMintAuthority") {
+            return .None
+        }
+        return said("mintTo", .Object(move fields))
+    }
+    if tag == 8 {
+        let .Some(acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(mint) = ix_at(accounts, 1) else { return .None }
+        let .Some(amount) = ix_read_u64(mut r) else { return .None }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("account", .Str(acct)),
+            ("mint", .Str(mint)),
+            ("amount", .Str(codec.format_u64(amount))),
+        ]
+        if !add_signed_fields(mut fields, accounts, 2, "authority", "multisigAuthority") {
+            return .None
+        }
+        return said("burn", .Object(move fields))
+    }
+    if tag == 9 {
+        let .Some(acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(dest) = ix_at(accounts, 1) else { return .None }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("account", .Str(acct)),
+            ("destination", .Str(dest)),
+        ]
+        if !add_signed_fields(mut fields, accounts, 2, "owner", "multisigOwner") {
+            return .None
+        }
+        return said("closeAccount", .Object(move fields))
+    }
+    if tag == 10 || tag == 11 {
+        let .Some(acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(mint) = ix_at(accounts, 1) else { return .None }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("account", .Str(acct)),
+            ("mint", .Str(mint)),
+        ]
+        if !add_signed_fields(mut fields, accounts, 2, "freezeAuthority", "multisigFreezeAuthority") {
+            return .None
+        }
+        let kind: str = if tag == 10 { "freezeAccount" } else { "thawAccount" }
+        return said(kind, .Object(move fields))
+    }
+    if tag == 12 {
+        let .Some(source) = ix_at(accounts, 0) else { return .None }
+        let .Some(mint) = ix_at(accounts, 1) else { return .None }
+        let .Some(dest) = ix_at(accounts, 2) else { return .None }
+        let .Some(amount) = ix_read_u64(mut r) else { return .None }
+        let .Some(decimals) = ix_read_u8(mut r) else { return .None }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("source", .Str(source)),
+            ("mint", .Str(mint)),
+            ("destination", .Str(dest)),
+            ("tokenAmount", token_amount_json(amount, decimals)),
+        ]
+        if !add_signed_fields(mut fields, accounts, 3, "authority", "multisigAuthority") {
+            return .None
+        }
+        return said("transferChecked", .Object(move fields))
+    }
+    if tag == 13 {
+        let .Some(source) = ix_at(accounts, 0) else { return .None }
+        let .Some(mint) = ix_at(accounts, 1) else { return .None }
+        let .Some(delegate) = ix_at(accounts, 2) else { return .None }
+        let .Some(amount) = ix_read_u64(mut r) else { return .None }
+        let .Some(decimals) = ix_read_u8(mut r) else { return .None }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("source", .Str(source)),
+            ("mint", .Str(mint)),
+            ("delegate", .Str(delegate)),
+            ("tokenAmount", token_amount_json(amount, decimals)),
+        ]
+        if !add_signed_fields(mut fields, accounts, 3, "owner", "multisigOwner") {
+            return .None
+        }
+        return said("approveChecked", .Object(move fields))
+    }
+    if tag == 14 {
+        let .Some(mint) = ix_at(accounts, 0) else { return .None }
+        let .Some(acct) = ix_at(accounts, 1) else { return .None }
+        let .Some(amount) = ix_read_u64(mut r) else { return .None }
+        let .Some(decimals) = ix_read_u8(mut r) else { return .None }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("mint", .Str(mint)),
+            ("account", .Str(acct)),
+            ("tokenAmount", token_amount_json(amount, decimals)),
+        ]
+        if !add_signed_fields(mut fields, accounts, 2, "mintAuthority", "multisigMintAuthority") {
+            return .None
+        }
+        return said("mintToChecked", .Object(move fields))
+    }
+    if tag == 15 {
+        let .Some(acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(mint) = ix_at(accounts, 1) else { return .None }
+        let .Some(amount) = ix_read_u64(mut r) else { return .None }
+        let .Some(decimals) = ix_read_u8(mut r) else { return .None }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("account", .Str(acct)),
+            ("mint", .Str(mint)),
+            ("tokenAmount", token_amount_json(amount, decimals)),
+        ]
+        if !add_signed_fields(mut fields, accounts, 2, "authority", "multisigAuthority") {
+            return .None
+        }
+        return said("burnChecked", .Object(move fields))
+    }
+    if tag == 16 {
+        let .Some(acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(mint) = ix_at(accounts, 1) else { return .None }
+        let .Some(rent) = ix_at(accounts, 2) else { return .None }
+        let .Some(owner) = ix_read_key_b58(mut r) else { return .None }
+        return said("initializeAccount2", .Object([
+            ("account", .Str(acct)),
+            ("mint", .Str(mint)),
+            ("owner", .Str(owner)),
+            ("rentSysvar", .Str(rent)),
+        ]))
+    }
+    if tag == 17 {
+        let .Some(acct) = ix_at(accounts, 0) else { return .None }
+        return said("syncNative", .Object([("account", .Str(acct))]))
+    }
+    if tag == 18 {
+        let .Some(acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(mint) = ix_at(accounts, 1) else { return .None }
+        let .Some(owner) = ix_read_key_b58(mut r) else { return .None }
+        return said("initializeAccount3", .Object([
+            ("account", .Str(acct)),
+            ("mint", .Str(mint)),
+            ("owner", .Str(owner)),
+        ]))
+    }
+    if tag == 22 {
+        let .Some(acct) = ix_at(accounts, 0) else { return .None }
+        return said("initializeImmutableOwner", .Object([("account", .Str(acct))]))
+    }
+    // Token-2022 TransferFeeExtension::TransferCheckedWithFee (tag 26, subtag 1)
+    if tag == 26 {
+        let .Some(sub) = ix_read_u8(mut r) else { return .None }
+        if sub == 1 {
+            let .Some(source) = ix_at(accounts, 0) else { return .None }
+            let .Some(mint) = ix_at(accounts, 1) else { return .None }
+            let .Some(dest) = ix_at(accounts, 2) else { return .None }
+            let .Some(amount) = ix_read_u64(mut r) else { return .None }
+            let .Some(decimals) = ix_read_u8(mut r) else { return .None }
+            let .Some(fee) = ix_read_u64(mut r) else { return .None }
+            let fields: Vec<(str, codec.JsonValue)> = [
+                ("source", .Str(source)),
+                ("mint", .Str(mint)),
+                ("destination", .Str(dest)),
+                ("tokenAmount", token_amount_json(amount, decimals)),
+                ("feeAmount", token_amount_json(fee, decimals)),
+            ]
+            if !add_signed_fields(mut fields, accounts, 3, "authority", "multisigAuthority") {
+                return .None
+            }
+            return said("transferCheckedWithFee", .Object(move fields))
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Associated Token Account Program (`create`, `createIdempotent`, `recoverNested`)
+// ============================================================================
+
+priv fn parse_associated_token_instruction(accounts: [str], data: [u8]) -> Option<codec.JsonValue> {
+    let r = std.bytes.Reader.new(data)
+    let tag: u8 = if data.is_empty() {
+        0u8
+    } else {
+        let .Some(t) = ix_read_u8(mut r) else { return .None }
+        t
+    }
+    if tag == 0 || tag == 1 {
+        let .Some(source) = ix_at(accounts, 0) else { return .None }
+        let .Some(acct) = ix_at(accounts, 1) else { return .None }
+        let .Some(wallet) = ix_at(accounts, 2) else { return .None }
+        let .Some(mint) = ix_at(accounts, 3) else { return .None }
+        let .Some(sys_prog) = ix_at(accounts, 4) else { return .None }
+        let .Some(tok_prog) = ix_at(accounts, 5) else { return .None }
+        let kind: str = if tag == 0 { "create" } else { "createIdempotent" }
+        return said(kind, .Object([
+            ("source", .Str(source)),
+            ("account", .Str(acct)),
+            ("wallet", .Str(wallet)),
+            ("mint", .Str(mint)),
+            ("systemProgram", .Str(sys_prog)),
+            ("tokenProgram", .Str(tok_prog)),
+        ]))
+    }
+    if tag == 2 {
+        let .Some(nested_src) = ix_at(accounts, 0) else { return .None }
+        let .Some(nested_mint) = ix_at(accounts, 1) else { return .None }
+        let .Some(dest) = ix_at(accounts, 2) else { return .None }
+        let .Some(nested_owner) = ix_at(accounts, 3) else { return .None }
+        let .Some(owner_mint) = ix_at(accounts, 4) else { return .None }
+        let .Some(wallet) = ix_at(accounts, 5) else { return .None }
+        let .Some(tok_prog) = ix_at(accounts, 6) else { return .None }
+        return said("recoverNested", .Object([
+            ("nestedSource", .Str(nested_src)),
+            ("nestedMint", .Str(nested_mint)),
+            ("destination", .Str(dest)),
+            ("nestedOwner", .Str(nested_owner)),
+            ("ownerMint", .Str(owner_mint)),
+            ("wallet", .Str(wallet)),
+            ("tokenProgram", .Str(tok_prog)),
+        ]))
+    }
+    .None
+}
+
+// ============================================================================
+// ComputeBudget Program (5 instructions: 0..=4)
+// ============================================================================
+
+priv fn parse_compute_budget_instruction(data: [u8]) -> Option<codec.JsonValue> {
+    let r = std.bytes.Reader.new(data)
+    let .Some(tag) = ix_read_u8(mut r) else { return .None }
+    if tag == 0 {
+        let .Some(units) = ix_read_u32(mut r) else { return .None }
+        let .Some(additional_fee) = ix_read_u32(mut r) else { return .None }
+        return said("requestUnits", .Object([
+            ("units", .Uint(units.to_u64())),
+            ("additionalFee", .Uint(additional_fee.to_u64())),
+        ]))
+    }
+    if tag == 1 {
+        let .Some(bytes) = ix_read_u32(mut r) else { return .None }
+        return said("requestHeapFrame", .Object([
+            ("bytes", .Uint(bytes.to_u64())),
+        ]))
+    }
+    if tag == 2 {
+        let .Some(units) = ix_read_u32(mut r) else { return .None }
+        return said("setComputeUnitLimit", .Object([
+            ("units", .Uint(units.to_u64())),
+        ]))
+    }
+    if tag == 3 {
+        let .Some(micro_lamports) = ix_read_u64(mut r) else { return .None }
+        return said("setComputeUnitPrice", .Object([
+            ("microLamports", .Uint(micro_lamports)),
+        ]))
+    }
+    if tag == 4 {
+        let .Some(bytes) = ix_read_u32(mut r) else { return .None }
+        return said("setLoadedAccountsDataSizeLimit", .Object([
+            ("bytes", .Uint(bytes.to_u64())),
+        ]))
+    }
+    .None
+}
+
+// ============================================================================
+// Stake Program Instructions
+// ============================================================================
+
+priv fn stake_authorize_type_str(v: u32) -> Option<str> {
+    if v == 0 { return .Some("staker") }
+    if v == 1 { return .Some("withdrawer") }
+    .None
+}
+
+priv fn parse_stake_instruction(accounts: [str], data: [u8]) -> Option<codec.JsonValue> {
+    let r = std.bytes.Reader.new(data)
+    let .Some(tag) = ix_read_u32(mut r) else { return .None }
+    if tag == 0 {
+        // Initialize { authorized: (staker, withdrawer), lockup: (unix_timestamp, epoch, custodian) }
+        let .Some(stake_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(rent_sysvar) = ix_at(accounts, 1) else { return .None }
+        let .Some(staker) = ix_read_key_b58(mut r) else { return .None }
+        let .Some(withdrawer) = ix_read_key_b58(mut r) else { return .None }
+        let .Some(unix_ts) = ix_read_i64(mut r) else { return .None }
+        let .Some(epoch) = ix_read_u64(mut r) else { return .None }
+        let .Some(custodian) = ix_read_key_b58(mut r) else { return .None }
+        return said("initialize", .Object([
+            ("stakeAccount", .Str(stake_acct)),
+            ("rentSysvar", .Str(rent_sysvar)),
+            ("authorized", .Object([
+                ("staker", .Str(staker)),
+                ("withdrawer", .Str(withdrawer)),
+            ])),
+            ("lockup", .Object([
+                ("unixTimestamp", .Int(unix_ts)),
+                ("epoch", .Uint(epoch)),
+                ("custodian", .Str(custodian)),
+            ])),
+        ]))
+    }
+    if tag == 1 {
+        // Authorize(new_authority, StakeAuthorize)
+        let .Some(stake_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(clock_sysvar) = ix_at(accounts, 1) else { return .None }
+        let .Some(authority) = ix_at(accounts, 2) else { return .None }
+        let .Some(new_auth) = ix_read_key_b58(mut r) else { return .None }
+        let .Some(auth_kind_u32) = ix_read_u32(mut r) else { return .None }
+        let .Some(auth_kind) = stake_authorize_type_str(auth_kind_u32) else { return .None }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("stakeAccount", .Str(stake_acct)),
+            ("clockSysvar", .Str(clock_sysvar)),
+            ("authority", .Str(authority)),
+            ("newAuthority", .Str(new_auth)),
+            ("authorityType", .Str(auth_kind)),
+        ]
+        if ix_at(accounts, 3) is .Some(lockup_auth) {
+            fields.push(("lockupAuthority", .Str(lockup_auth)))
+        }
+        return said("authorize", .Object(move fields))
+    }
+    if tag == 2 {
+        // DelegateStake
+        let .Some(stake_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(vote_acct) = ix_at(accounts, 1) else { return .None }
+        let .Some(clock_sysvar) = ix_at(accounts, 2) else { return .None }
+        let .Some(stake_hist) = ix_at(accounts, 3) else { return .None }
+        let .Some(stake_cfg) = ix_at(accounts, 4) else { return .None }
+        let .Some(stake_auth) = ix_at(accounts, 5) else { return .None }
+        return said("delegate", .Object([
+            ("stakeAccount", .Str(stake_acct)),
+            ("voteAccount", .Str(vote_acct)),
+            ("clockSysvar", .Str(clock_sysvar)),
+            ("stakeHistorySysvar", .Str(stake_hist)),
+            ("stakeConfigAccount", .Str(stake_cfg)),
+            ("stakeAuthority", .Str(stake_auth)),
+        ]))
+    }
+    if tag == 3 {
+        // Split(lamports)
+        let .Some(stake_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(new_split) = ix_at(accounts, 1) else { return .None }
+        let .Some(stake_auth) = ix_at(accounts, 2) else { return .None }
+        let .Some(lamports) = ix_read_u64(mut r) else { return .None }
+        return said("split", .Object([
+            ("stakeAccount", .Str(stake_acct)),
+            ("newSplitAccount", .Str(new_split)),
+            ("stakeAuthority", .Str(stake_auth)),
+            ("lamports", .Uint(lamports)),
+        ]))
+    }
+    if tag == 4 {
+        // Withdraw(lamports)
+        let .Some(stake_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(dest) = ix_at(accounts, 1) else { return .None }
+        let .Some(clock_sysvar) = ix_at(accounts, 2) else { return .None }
+        let .Some(stake_hist) = ix_at(accounts, 3) else { return .None }
+        let .Some(withdraw_auth) = ix_at(accounts, 4) else { return .None }
+        let .Some(lamports) = ix_read_u64(mut r) else { return .None }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("stakeAccount", .Str(stake_acct)),
+            ("destination", .Str(dest)),
+            ("clockSysvar", .Str(clock_sysvar)),
+            ("stakeHistorySysvar", .Str(stake_hist)),
+            ("withdrawAuthority", .Str(withdraw_auth)),
+            ("lamports", .Uint(lamports)),
+        ]
+        if ix_at(accounts, 5) is .Some(lockup_auth) {
+            fields.push(("lockupAuthority", .Str(lockup_auth)))
+        }
+        return said("withdraw", .Object(move fields))
+    }
+    if tag == 5 {
+        // Deactivate
+        let .Some(stake_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(clock_sysvar) = ix_at(accounts, 1) else { return .None }
+        let .Some(stake_auth) = ix_at(accounts, 2) else { return .None }
+        return said("deactivate", .Object([
+            ("stakeAccount", .Str(stake_acct)),
+            ("clockSysvar", .Str(clock_sysvar)),
+            ("stakeAuthority", .Str(stake_auth)),
+        ]))
+    }
+    if tag == 6 {
+        // SetLockup(LockupArgs { unix_timestamp: Option<i64>, epoch: Option<u64>, custodian: Option<Pubkey> })
+        let .Some(stake_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(lockup_auth) = ix_at(accounts, 1) else { return .None }
+        let .Some(ts_opt) = ix_read_opt_i64(mut r) else { return .None }
+        let .Some(ep_opt) = ix_read_opt_u64(mut r) else { return .None }
+        let .Some(cust_opt) = ix_read_coption_key(mut r) else { return .None }
+        let lockup_fields: Vec<(str, codec.JsonValue)> = []
+        if ts_opt is .Some(ts) { lockup_fields.push(("unixTimestamp", .Int(ts))) }
+        if ep_opt is .Some(ep) { lockup_fields.push(("epoch", .Uint(ep))) }
+        if cust_opt is .Some(c) { lockup_fields.push(("custodian", .Str(c))) }
+        return said("setLockup", .Object([
+            ("stakeAccount", .Str(stake_acct)),
+            ("lockupAuthority", .Str(lockup_auth)),
+            ("lockup", .Object(move lockup_fields)),
+        ]))
+    }
+    if tag == 7 {
+        // Merge
+        let .Some(dest) = ix_at(accounts, 0) else { return .None }
+        let .Some(src) = ix_at(accounts, 1) else { return .None }
+        let .Some(clock_sysvar) = ix_at(accounts, 2) else { return .None }
+        let .Some(stake_hist) = ix_at(accounts, 3) else { return .None }
+        let .Some(stake_auth) = ix_at(accounts, 4) else { return .None }
+        return said("merge", .Object([
+            ("destination", .Str(dest)),
+            ("source", .Str(src)),
+            ("clockSysvar", .Str(clock_sysvar)),
+            ("stakeHistorySysvar", .Str(stake_hist)),
+            ("stakeAuthority", .Str(stake_auth)),
+        ]))
+    }
+    if tag == 9 {
+        // InitializeChecked
+        let .Some(stake_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(rent_sysvar) = ix_at(accounts, 1) else { return .None }
+        let .Some(staker) = ix_at(accounts, 2) else { return .None }
+        let .Some(withdrawer) = ix_at(accounts, 3) else { return .None }
+        return said("initializeChecked", .Object([
+            ("stakeAccount", .Str(stake_acct)),
+            ("rentSysvar", .Str(rent_sysvar)),
+            ("staker", .Str(staker)),
+            ("withdrawer", .Str(withdrawer)),
+        ]))
+    }
+    if tag == 10 {
+        // AuthorizeChecked(StakeAuthorize)
+        let .Some(stake_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(clock_sysvar) = ix_at(accounts, 1) else { return .None }
+        let .Some(authority) = ix_at(accounts, 2) else { return .None }
+        let .Some(new_auth) = ix_at(accounts, 3) else { return .None }
+        let .Some(auth_kind_u32) = ix_read_u32(mut r) else { return .None }
+        let .Some(auth_kind) = stake_authorize_type_str(auth_kind_u32) else { return .None }
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("stakeAccount", .Str(stake_acct)),
+            ("clockSysvar", .Str(clock_sysvar)),
+            ("authority", .Str(authority)),
+            ("newAuthority", .Str(new_auth)),
+            ("authorityType", .Str(auth_kind)),
+        ]
+        if ix_at(accounts, 4) is .Some(lockup_auth) {
+            fields.push(("lockupAuthority", .Str(lockup_auth)))
+        }
+        return said("authorizeChecked", .Object(move fields))
+    }
+    if tag == 13 {
+        // GetMinimumDelegation
+        return said("getMinimumDelegation", .Object([]))
+    }
+    if tag == 14 {
+        // DeactivateDelinquent
+        let .Some(stake_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(delinq_vote) = ix_at(accounts, 1) else { return .None }
+        let .Some(ref_vote) = ix_at(accounts, 2) else { return .None }
+        return said("deactivateDelinquent", .Object([
+            ("stakeAccount", .Str(stake_acct)),
+            ("voteAccount", .Str(delinq_vote)),
+            ("referenceVoteAccount", .Str(ref_vote)),
+        ]))
+    }
+    if tag == 16 || tag == 17 {
+        // MoveStake(lamports) / MoveLamports(lamports)
+        let .Some(src) = ix_at(accounts, 0) else { return .None }
+        let .Some(dest) = ix_at(accounts, 1) else { return .None }
+        let .Some(auth) = ix_at(accounts, 2) else { return .None }
+        let .Some(lamports) = ix_read_u64(mut r) else { return .None }
+        let kind: str = if tag == 16 { "moveStake" } else { "moveLamports" }
+        return said(kind, .Object([
+            ("sourceStakeAccount", .Str(src)),
+            ("destinationStakeAccount", .Str(dest)),
+            ("stakeAuthority", .Str(auth)),
+            ("lamports", .Uint(lamports)),
+        ]))
+    }
+    .None
+}
+
+// ============================================================================
+// Vote Program Instructions
+// ============================================================================
+
+priv fn vote_authorize_type_str(v: u32) -> Option<str> {
+    if v == 0 { return .Some("voter") }
+    if v == 1 { return .Some("withdrawer") }
+    .None
+}
+
+priv fn parse_vote_instruction(accounts: [str], data: [u8]) -> Option<codec.JsonValue> {
+    let r = std.bytes.Reader.new(data)
+    let .Some(tag) = ix_read_u32(mut r) else { return .None }
+    if tag == 0 {
+        // InitializeAccount(VoteInit { node_pubkey, authorized_voter, authorized_withdrawer, commission })
+        let .Some(vote_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(rent_sysvar) = ix_at(accounts, 1) else { return .None }
+        let .Some(clock_sysvar) = ix_at(accounts, 2) else { return .None }
+        let .Some(node_pk) = ix_read_key_b58(mut r) else { return .None }
+        let .Some(voter) = ix_read_key_b58(mut r) else { return .None }
+        let .Some(withdrawer) = ix_read_key_b58(mut r) else { return .None }
+        let .Some(commission) = ix_read_u8(mut r) else { return .None }
+        return said("initialize", .Object([
+            ("voteAccount", .Str(vote_acct)),
+            ("rentSysvar", .Str(rent_sysvar)),
+            ("clockSysvar", .Str(clock_sysvar)),
+            ("node", .Str(node_pk)),
+            ("authorizedVoter", .Str(voter)),
+            ("authorizedWithdrawer", .Str(withdrawer)),
+            ("commission", .Uint(commission.to_u64())),
+        ]))
+    }
+    if tag == 1 {
+        // Authorize(new_authorized, VoteAuthorize)
+        let .Some(vote_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(clock_sysvar) = ix_at(accounts, 1) else { return .None }
+        let .Some(authority) = ix_at(accounts, 2) else { return .None }
+        let .Some(new_auth) = ix_read_key_b58(mut r) else { return .None }
+        let .Some(kind_u32) = ix_read_u32(mut r) else { return .None }
+        let .Some(kind) = vote_authorize_type_str(kind_u32) else { return .None }
+        return said("authorize", .Object([
+            ("voteAccount", .Str(vote_acct)),
+            ("clockSysvar", .Str(clock_sysvar)),
+            ("authority", .Str(authority)),
+            ("newAuthority", .Str(new_auth)),
+            ("authorityType", .Str(kind)),
+        ]))
+    }
+    if tag == 2 || tag == 8 {
+        // Vote(Vote { slots: Vec<u64>, hash: [u8; 32], timestamp: Option<i64> }) / VoteSwitch(..., proof_hash)
+        let .Some(vote_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(slot_hashes) = ix_at(accounts, 1) else { return .None }
+        let .Some(clock_sysvar) = ix_at(accounts, 2) else { return .None }
+        let .Some(vote_auth) = ix_at(accounts, 3) else { return .None }
+        let .Some(slot_count) = ix_read_u64(mut r) else { return .None }
+        if slot_count > 64 || slot_count * 8 > r.remaining() {
+            return .None
+        }
+        let slots: Vec<codec.JsonValue> = Vec.with_capacity(slot_count)
+        for _ in 0u64..slot_count {
+            let .Some(s) = ix_read_u64(mut r) else { return .None }
+            slots.push(.Uint(s))
+        }
+        let .Some(bh) = ix_read_key_b58(mut r) else { return .None }
+        let .Some(ts_opt) = ix_read_opt_i64(mut r) else { return .None }
+        let vote_obj: codec.JsonValue = .Object([
+            ("slots", .Array(move slots)),
+            ("hash", .Str(bh)),
+            ("timestamp", json_opt_i64(ts_opt)),
+        ])
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("voteAccount", .Str(vote_acct)),
+            ("slotHashesSysvar", .Str(slot_hashes)),
+            ("clockSysvar", .Str(clock_sysvar)),
+            ("voteAuthority", .Str(vote_auth)),
+            ("vote", move vote_obj),
+        ]
+        if tag == 8 {
+            let .Some(proof_hash) = ix_read_key_b58(mut r) else { return .None }
+            fields.push(("hash", .Str(proof_hash)))
+            return said("voteSwitch", .Object(move fields))
+        }
+        return said("vote", .Object(move fields))
+    }
+    if tag == 3 {
+        // Withdraw(lamports)
+        let .Some(vote_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(dest) = ix_at(accounts, 1) else { return .None }
+        let .Some(withdraw_auth) = ix_at(accounts, 2) else { return .None }
+        let .Some(lamports) = ix_read_u64(mut r) else { return .None }
+        return said("withdraw", .Object([
+            ("voteAccount", .Str(vote_acct)),
+            ("destination", .Str(dest)),
+            ("withdrawAuthority", .Str(withdraw_auth)),
+            ("lamports", .Uint(lamports)),
+        ]))
+    }
+    if tag == 4 {
+        // UpdateValidatorIdentity
+        let .Some(vote_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(new_id) = ix_at(accounts, 1) else { return .None }
+        let .Some(withdraw_auth) = ix_at(accounts, 2) else { return .None }
+        return said("updateValidatorIdentity", .Object([
+            ("voteAccount", .Str(vote_acct)),
+            ("newValidatorIdentity", .Str(new_id)),
+            ("withdrawAuthority", .Str(withdraw_auth)),
+        ]))
+    }
+    if tag == 5 {
+        // UpdateCommission(u8)
+        let .Some(vote_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(withdraw_auth) = ix_at(accounts, 1) else { return .None }
+        let .Some(commission) = ix_read_u8(mut r) else { return .None }
+        return said("updateCommission", .Object([
+            ("voteAccount", .Str(vote_acct)),
+            ("withdrawAuthority", .Str(withdraw_auth)),
+            ("commission", .Uint(commission.to_u64())),
+        ]))
+    }
+    if tag == 7 {
+        // AuthorizeChecked(VoteAuthorize)
+        let .Some(vote_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(clock_sysvar) = ix_at(accounts, 1) else { return .None }
+        let .Some(authority) = ix_at(accounts, 2) else { return .None }
+        let .Some(new_auth) = ix_at(accounts, 3) else { return .None }
+        let .Some(kind_u32) = ix_read_u32(mut r) else { return .None }
+        let .Some(kind) = vote_authorize_type_str(kind_u32) else { return .None }
+        return said("authorizeChecked", .Object([
+            ("voteAccount", .Str(vote_acct)),
+            ("clockSysvar", .Str(clock_sysvar)),
+            ("authority", .Str(authority)),
+            ("newAuthority", .Str(new_auth)),
+            ("authorityType", .Str(kind)),
+        ]))
+    }
+    if tag == 6 || tag == 9 {
+        // UpdateVoteState / UpdateVoteStateSwitch
+        let .Some(vote_acct) = ix_at(accounts, 0) else { return .None }
+        let .Some(vote_auth) = ix_at(accounts, 1) else { return .None }
+        let .Some(lockout_count) = ix_read_u64(mut r) else { return .None }
+        if lockout_count > 64 || lockout_count * 12 > r.remaining() {
+            return .None
+        }
+        let lockouts: Vec<codec.JsonValue> = Vec.with_capacity(lockout_count)
+        for _ in 0u64..lockout_count {
+            let .Some(s) = ix_read_u64(mut r) else { return .None }
+            let .Some(cc) = ix_read_u32(mut r) else { return .None }
+            lockouts.push(.Object([
+                ("slot", .Uint(s)),
+                ("confirmationCount", .Uint(cc.to_u64())),
+            ]))
+        }
+        let .Some(root_opt) = ix_read_opt_u64(mut r) else { return .None }
+        let .Some(bh) = ix_read_key_b58(mut r) else { return .None }
+        let .Some(ts_opt) = ix_read_opt_i64(mut r) else { return .None }
+        let update_obj: codec.JsonValue = .Object([
+            ("lockouts", .Array(move lockouts)),
+            ("root", json_opt_u64(root_opt)),
+            ("hash", .Str(bh)),
+            ("timestamp", json_opt_i64(ts_opt)),
+        ])
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("voteAccount", .Str(vote_acct)),
+            ("voteAuthority", .Str(vote_auth)),
+            ("voteStateUpdate", move update_obj),
+        ]
+        if tag == 9 {
+            let .Some(proof_hash) = ix_read_key_b58(mut r) else { return .None }
+            fields.push(("hash", .Str(proof_hash)))
+            return said("updateVoteStateSwitch", .Object(move fields))
+        }
+        return said("updateVoteState", .Object(move fields))
+    }
+    .None
+}

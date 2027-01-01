@@ -1,0 +1,3898 @@
+/// Comprehensive unit & real loopback TCP integration tests for `app/live_engine_results.blood`:
+/// - Strict URL validation, pre-allocation untrusted `BRES` length checks, and distinct
+///   `ENGINE_WITNESS_ID` normalization.
+/// - Real loopback mock engine returning `404` once then `200` with binary `BRES` after `200 ms`
+///   retry, verifying `X-Send-Key` delivery, zero secret leakage, strict no-redirect policy,
+///   immediate `FirstWordStore` population, `< 50 ms` `getTransaction` / `getSignatureStatuses`
+///   answers, and `EngineResultsNotify` -> `SubscriptionHub` + `GrpcStreamManager` delivery.
+/// - engine witness (`blood-svm-engine`) + 1 single external peer settles immediately
+///   (`settled_slot` advances!), uncontradicted engine effects stay answerable across layers
+///   when peers are absent, and 2-peer contradiction flags `engine_wrong`.
+/// - Startup catch-up from `exact_slot` with up to 8 concurrent parallel fetches.
+/// - Full 5-rule Judge (`judge_engine_results_on_layer`): honest window persists verified
+///   `HistoryStore.get_effects` rows, updates `LastWindow` (`from`, `to`, `transactions`, `told`),
+///   and serves finalized `getTransaction`; fabricated balance mismatch refuses persistence and
+///   flips `is_engine_wrong` + `FirstWordStore.set_engine_wrong(true)`.
+/// - Engine `wrong_from > 0` self-retraction & recovery, `state_effects = false` disable path,
+///   and clean `<= 1 s` shutdown on `stop_flag`.
+namespace state_app
+
+// ============================================================================
+// 1. Test Fixtures, Transaction Builders & Loopback Multi-Conn Mock Engine
+// ============================================================================
+
+priv fn er_test_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let ts = std.sys.Clock.now()
+    let dir = "/tmp/blood_state_er_${tag}_${ts}"
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn er_test_key(tag: u8, id: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = tag
+    for i in 0u64..8u64 {
+        b[1u64 + i] = ((id >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    for i in 9u64..32u64 {
+        b[i] = ((tag.to_u64() * 41u64 + id * 17u64 + i * 29u64 + 13u64) & 0xffu64).to_u8()
+    }
+    codec.Key { bytes: b }
+}
+
+priv fn er_test_sig(slot: u64, rank: u32) -> codec.Signature {
+    let b: [u8; 64] = [0u8; 64]
+    for i in 0u64..8u64 {
+        b[i] = ((slot >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    for i in 0u64..4u64 {
+        b[8u64 + i] = ((rank.to_u64() >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    for i in 12u64..64u64 {
+        b[i] = ((slot * 23u64 + rank.to_u64() * 59u64 + i * 19u64 + 5u64) & 0xffu64).to_u8()
+    }
+    codec.Signature { bytes: b }
+}
+
+priv fn er_sig_prefix20(sig: codec.Signature) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        out[i] = sig.bytes[i]
+    }
+    out
+}
+
+/// Builds a valid Solana legacy wire transfer transaction:
+/// keys = `[payer (writable signer), recipient (writable), SystemProgram (readonly)]`.
+priv fn er_make_transfer_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    recipient: codec.Key,
+    blockhash: codec.Key,
+    lamports: u64,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(1u8) // 1 signature
+    out.push_bytes(sig.bytes)
+    // Message header: 1 required sig, 0 readonly signed, 1 readonly unsigned (SystemProgram)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    // 3 account keys
+    out.push_byte(3u8)
+    out.push_bytes(payer.bytes)
+    out.push_bytes(recipient.bytes)
+    out.push_bytes(codec.SYSTEM_PROGRAM_ID.bytes)
+    // Recent blockhash
+    out.push_bytes(blockhash.bytes)
+    // 1 instruction: SystemProgram Transfer(2u32, lamports: u64)
+    out.push_byte(1u8)
+    out.push_byte(2u8) // program_id_index = SystemProgram
+    out.push_byte(2u8) // 2 accounts: [0, 1]
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_byte(12u8) // data len = 12
+    out.push_u32_le(2u32)
+    out.push_u64_le(lamports)
+    out.into_vec()
+}
+
+priv fn er_make_bres_effect(
+    place: u32,
+    payer_before: u64,
+    recip_before: u64,
+    payer_after: u64,
+    recip_after: u64,
+    fee: u64,
+    err: Option<str>,
+    logs: Option<Vec<Vec<u8>>>,
+) -> tap.BresEffect {
+    let err_c: Option<str> = match err { .Some(s) => .Some(s.clone()), .None => .None }
+    let logs_c: Option<Vec<Vec<u8>>> = match logs {
+        .Some(ls) => {
+            let out: Vec<Vec<u8>> = Vec.with_capacity(ls.len())
+            for i in 0u64..ls.len() { out.push(ls[i].view_of().to_vec()) }
+            .Some(move out)
+        },
+        .None => .None,
+    }
+    tap.BresEffect {
+        place,
+        err: move err_c,
+        units: 450u64,
+        fee,
+        before: [payer_before, recip_before, 1u64],
+        after: [(0u8, payer_after), (1u8, recip_after)],
+        purses: [],
+        calls: .Some([]),
+        returned: .None,
+        log: move logs_c,
+    }
+}
+
+priv fn er_record_block(
+    mut hist: history.HistoryStore,
+    slot: u64,
+    parent_slot: u64,
+    blockhash: codec.Key,
+    txs: [(u32, codec.Signature, Vec<u8>)],
+) needs { std.sys.Fs } {
+    let recs: Vec<history.StoredTxRecord> = Vec.with_capacity(txs.len())
+    let addr_map: Map<codec.Key, Vec<u32>> = Map.new()
+    for i in 0u64..txs.len() {
+        let rk = txs[i].0
+        let raw = txs[i].2.view_of().to_vec()
+        if (try codec.parse_transaction(raw.view_of())) is .Ok(parsed) {
+            for k in parsed.account_keys {
+                let ranks: Vec<u32> = match addr_map.remove(k) {
+                    .Some(existing) => move existing,
+                    .None => [],
+                }
+                let dup = false
+                for r in ranks {
+                    if r == rk { dup = true; break }
+                }
+                if !dup { ranks.push(rk) }
+                addr_map.insert(k, move ranks)
+            }
+        }
+        recs.push(history.StoredTxRecord {
+            rank: rk,
+            signature: txs[i].1,
+            raw_tx: move raw,
+            has_memo: false,
+        })
+    }
+    let addrs: Vec<(codec.Key, Vec<u32>)> = []
+    for k in addr_map.keys() {
+        if addr_map.remove(k) is .Some(rks) {
+            addrs.push((k, move rks))
+        }
+    }
+    let blk = history.StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash,
+        parent_blockhash: er_test_key(0x10u8, parent_slot),
+        block_time: .Some(1_760_000_000i64),
+        block_height: slot,
+        total_tx_count: recs.len().to_u32(),
+        generation: 0u32,
+        txs: move recs,
+    }
+    let _ = try hist.put_block(blk, addrs)
+}
+
+priv fn er_build_test_env(
+    dir: str,
+    exact_slot: u64,
+    init_accounts: [(codec.Key, u64)],
+) -> (
+    accounts.AccountStore,
+    evloop.PublishedCell<StoreViews>,
+    evloop.PublishedCell<LiveMetaView>,
+    std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    std.sync.Shared<std.sync.Mutex<u64>>,
+    std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) needs { std.sys.Fs, std.sys.Clock } fails { accounts.AccountsError, index.IndexError, history.HistoryError } {
+    let acct_dir = std.path.join(dir, "accounts")
+    let idx_dir = std.path.join(dir, "index")
+    let hist_dir = std.path.join(dir, "history")
+    let _ = try std.sys.Fs.make_dir_all(acct_dir)
+    let _ = try std.sys.Fs.make_dir_all(idx_dir)
+    let _ = try std.sys.Fs.make_dir_all(hist_dir)
+
+    let store = accounts.AccountStore.open(acct_dir)?
+    let idx = index.IndexStore.open(idx_dir)?
+    let hist = history.HistoryStore.open(hist_dir, 0u64)?
+
+    // Group initial accounts by shard and commit full base at `exact_slot`.
+    let by_shard: Map<u64, Vec<(codec.Key, codec.StoredAccount)>> = Map.new()
+    let lth = hash.LtHash.identity()
+    let keys_all: Vec<codec.Key> = []
+    for i in 0u64..init_accounts.len() {
+        let k = init_accounts[i].0
+        let lam = init_accounts[i].1
+        let acc = codec.StoredAccount {
+            lamports: lam,
+            owner: codec.SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0u64,
+            data: [],
+        }
+        lth.add_account(k.bytes, codec.SYSTEM_PROGRAM_ID.bytes, lam, false, [])
+        let sh = accounts.key_shard(k)
+        let bucket: Vec<(codec.Key, codec.StoredAccount)> = match by_shard.remove(sh) {
+            .Some(existing) => move existing,
+            .None => [],
+        }
+        bucket.push((k, move acc))
+        by_shard.insert(sh, move bucket)
+        keys_all.push(k)
+    }
+    // Always seed SystemProgram (`1` lamport, executable, owned by NativeLoader) matching mainnet genesis.
+    let sys_acc = codec.StoredAccount {
+        lamports: 1u64,
+        owner: codec.NATIVE_LOADER,
+        executable: true,
+        rent_epoch: 0u64,
+        data: [],
+    }
+    lth.add_account(codec.SYSTEM_PROGRAM_ID.bytes, codec.NATIVE_LOADER.bytes, 1u64, true, [])
+    let sys_sh = accounts.key_shard(codec.SYSTEM_PROGRAM_ID)
+    let sys_bucket: Vec<(codec.Key, codec.StoredAccount)> = match by_shard.remove(sys_sh) {
+        .Some(existing) => move existing,
+        .None => [],
+    }
+    sys_bucket.push((codec.SYSTEM_PROGRAM_ID, move sys_acc))
+    by_shard.insert(sys_sh, move sys_bucket)
+    keys_all.push(codec.SYSTEM_PROGRAM_ID)
+
+    for sh in by_shard.keys() {
+        if by_shard.remove(sh) is .Some(rows) {
+            let _ = try store.write_base_shard(sh, rows)
+        }
+    }
+    let _ = try store.commit_full_base(exact_slot, lth)
+
+    let av = store.view()
+    let iv = idx.snapshot_view()
+    let lth_hex = proof.encode_hex(store.lthash().checksum())
+    let stores_cell = evloop.PublishedCell.new(StoreViews {
+        acct_view: move av,
+        idx_view: move iv,
+        lthash_hex: move lth_hex,
+    })
+
+    let exact = tap.ExactState.new(exact_slot, exact_slot)
+    exact.seed_full_accounts(keys_all.view_of())
+    let bm = bank.BankManifest.empty()
+    bm.slot = exact_slot
+    bm.block_height = exact_slot
+
+    let send_cfg = send.SendConfig.empty()
+    let now_ns = std.sys.Clock.now()
+    let cm = ChainMetaState {
+        exact: move exact,
+        mirror: ExactMirror {
+            exact_slot,
+            base_slot: exact_slot,
+            full_slot: exact_slot,
+            tip_slot: exact_slot,
+            runtime_keys: [],
+            runtime_seen: Map.new(),
+            blocks_above_exact: [],
+            generation: 1u64,
+            spares: [],
+        },
+        bank_state: move bm,
+        sched: leaders.LeaderScheduleCache.empty(),
+        active_bls: .None,
+        recent_blocks: [],
+        fee_oracle: rpc_chain.FeeOracle.new(),
+        proof_signer: proof.ProofSigner.from_seed([0x33u8; 32]),
+        proof_store: proof.ShredProofStore.new(),
+        send_engine: send.SendEngine.new(send_cfg, send.JitoRelay.from_send_config(send_cfg)),
+        store_exact_slot: exact_slot,
+        snapshot_status: "ready",
+        snapshot_last_error: .None,
+        snapshot_accounts_loaded: init_accounts.len(),
+        snapshot_bytes_loaded: 0u64,
+        first_slot: exact_slot,
+        settled_slot: exact_slot,
+        deadline_slot: exact_slot,
+        hist_tip_slot: exact_slot,
+        blocks_ingested: 0u64,
+        txs_ingested: 0u64,
+        early_slots_seen: 0u64,
+        early_batches_seen: 0u64,
+        early_entries_seen: 0u64,
+        slot_aborts_seen: 0u64,
+        cached_supply: .None,
+        absent_corrected_base: 0u64,
+        last_window: tap.LastWindow.empty(now_ns),
+    }
+    let init_mv = snapshot_chain_meta_view(mut cm)
+    let meta_cell = evloop.PublishedCell.new(move init_mv)
+
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+    let chain_lock = std.sync.Shared.new_mutex(move cm)
+    (move store, move stores_cell, move meta_cell, move hist_lock, move hist_write_lock, move chain_lock)
+}
+
+// ============================================================================
+// Loopback Multi-Connection Mock Engine HTTP/1.1 Server
+// ============================================================================
+
+priv struct MockEngineRule {
+    /// Available `BRES` frames keyed by `frame.slot` (ordered ascending).
+    frames: Vec<(u64, Vec<u8>)>
+    /// Slot -> number of remaining initial `404` responses before serving `200`.
+    initial_404s: Map<u64, u64>
+    /// If non-empty, return `302 Found` to this Location on matching slot.
+    redirect_slot: Option<(u64, str)>
+    /// Optional artificial response delay in milliseconds (for proving concurrency).
+    response_delay_ms: u64
+    /// Telemetry recorded by mock server.
+    requests: Vec<(u64, str, u64)> // (asked_slot, x_send_key_received, timestamp_ns)
+    peak_concurrent: u64
+    total_requests: u64
+}
+
+priv fn MockEngineRule.new() -> MockEngineRule {
+    MockEngineRule {
+        frames: [],
+        initial_404s: Map.new(),
+        redirect_slot: .None,
+        response_delay_ms: 0u64,
+        requests: [],
+        peak_concurrent: 0u64,
+        total_requests: 0u64,
+    }
+}
+
+priv fn MockEngineRule.add_frame(mut r: MockEngineRule, slot: u64, move raw: Vec<u8>) {
+    r.frames.push((slot, move raw))
+    r.frames.sort_unstable_by { a, b =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+    }
+}
+
+priv fn er_extract_header_value(raw_req: str, target_lower: str) -> str {
+    let lines = raw_req.split("\r\n")
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { break }
+        if (try line.find(":")) is .Ok(c) {
+            let name = line[0..c].trim()
+            if name.len() == target_lower.len() {
+                let eq = true
+                for k in 0u64..name.len() {
+                    let b = name.byte(k)
+                    let lb = if b >= 'A' && b <= 'Z' { b | 0x20u8 } else { b }
+                    if lb != target_lower.byte(k) {
+                        eq = false
+                        break
+                    }
+                }
+                if eq {
+                    return line[(c + 1u64)..line.len()].trim().clone()
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn er_parse_asked_slot(raw_req: str) -> Option<u64> {
+    let sp1 = match try raw_req.find(" ") { .Ok(p) => p, .Err(_) => return .None }
+    let rest = raw_req[(sp1 + 1u64)..raw_req.len()]
+    let sp2 = match try rest.find(" ") { .Ok(p) => p, .Err(_) => return .None }
+    let path = rest[0..sp2]
+    let needle = "/market/results/"
+    let pos = match try path.find(needle) { .Ok(p) => p, .Err(_) => return .None }
+    let tail = path[(pos + needle.len())..path.len()].trim()
+    parse_u64_opt(tail)
+}
+
+priv fn er_build_http_resp(status_line: str, extra_hdr: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64 + body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_str(status_line)
+    out.push_str("\r\nContent-Type: application/octet-stream\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n")
+    if !extra_hdr.is_empty() {
+        out.push_str(extra_hdr)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if !body.is_empty() {
+        out.push_bytes(body)
+    }
+    out.into_vec()
+}
+
+priv linear struct MockClientConn {
+    fd: std.os.Fd
+    inbox: std.bytes.Bytes
+    outbox: Vec<u8>
+    sent: u64
+    ready_at_ns: u64
+    handled: bool
+}
+
+priv linear struct MockEngineArg {
+    listener: std.os.Fd
+    rule_lock: std.sync.Shared<std.sync.Mutex<MockEngineRule>>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_mock_engine_arg(move arg: MockEngineArg) needs { std.sys.Net } {
+    let MockEngineArg { listener, rule_lock, stop_flag } = move arg
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_mutex(move rule_lock)
+    stop_flag.release()
+}
+
+priv fn mock_engine_server_entry(
+    move arg: MockEngineArg,
+) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let MockEngineArg { listener, rule_lock, stop_flag } = move arg
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Shared.release_mutex(move rule_lock)
+    defer stop_flag.release()
+
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let conns: Vec<MockClientConn> = Vec.new_linear()
+    let served: u64 = 0u64
+
+    while !stop_flag.is_stopped() {
+        // 1. Accept all waiting TCP connections without blocking.
+        loop {
+            match try std.sys.Net.accept(listener) {
+                .Ok(cfd) => {
+                    let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                    conns.push_linear(MockClientConn {
+                        fd: move cfd,
+                        inbox: std.bytes.Bytes.with_capacity(1_024u64),
+                        outbox: [],
+                        sent: 0u64,
+                        ready_at_ns: 0u64,
+                        handled: false,
+                    })
+                },
+                .Err(_) => break,
+            }
+        }
+
+        let live_n = conns.len()
+        if live_n > 0u64 {
+            rule_lock.with_mutex { mut r =>
+                if live_n > r.peak_concurrent {
+                    r.peak_concurrent = live_n
+                }
+            }
+        }
+
+        let now_ns = std.sys.Clock.now()
+        let next_conns: Vec<MockClientConn> = Vec.new_linear()
+        let progressed = false
+
+        let cur_conns = std.mem.replace(mut conns, Vec.new_linear())
+        cur_conns.drain_with { move c =>
+            let MockClientConn { fd, inbox, outbox, sent, ready_at_ns, handled } = move c
+            let keep = true
+
+            if !handled {
+                match try std.sys.Net.recv_upto(fd, mut inbox, 4_096u64) {
+                    .Ok(got) => {
+                        if got == 0u64 {
+                            keep = false
+                        } else {
+                            progressed = true
+                        }
+                    },
+                    .Err(std.sys.IoError { kind, .. }) => {
+                        if !(kind is .WouldBlock) { keep = false }
+                    },
+                }
+                if keep {
+                    let v = inbox.view_of()
+                    let end = std.bytes.find(v, 0u64, v.len(), b"\r\n\r\n")
+                    if end < v.len() {
+                        handled = true
+                        let req_str = try { std.bytes.to_str(v[0u64..end])? } catch { _ => "" }
+                        let key_hdr = er_extract_header_value(req_str, "x-send-key")
+                        let asked_opt = er_parse_asked_slot(req_str)
+                        let (resp_bytes, delay_ms): (Vec<u8>, u64) = rule_lock.with_mutex { mut r =>
+                            r.total_requests += 1u64
+                            let asked = asked_opt ?? 0u64
+                            r.requests.push((asked, key_hdr.clone(), now_ns))
+                            if r.redirect_slot is .Some((rslot, loc)) && rslot == asked {
+                                return (er_build_http_resp("302 Found", "Location: ${loc}", []), r.response_delay_ms)
+                            }
+                            if r.initial_404s.get_cloned(asked) is .Some(rem) && rem > 0u64 {
+                                r.initial_404s.insert(asked, rem - 1u64)
+                                return (er_build_http_resp("404 Not Found", "", []), r.response_delay_ms)
+                            }
+                            // Find first frame strictly after `asked`.
+                            let found_idx: Option<u64> = .None
+                            for fi in 0u64..r.frames.len() {
+                                if r.frames[fi].0 > asked {
+                                    found_idx = .Some(fi)
+                                    break
+                                }
+                            }
+                            match found_idx {
+                                .Some(fi) => (er_build_http_resp("200 OK", "", r.frames[fi].1.view_of()), r.response_delay_ms),
+                                .None => (er_build_http_resp("404 Not Found", "", []), r.response_delay_ms),
+                            }
+                        }
+                        outbox = move resp_bytes
+                        ready_at_ns = now_ns.saturating_add(delay_ms.saturating_mul(1_000_000u64))
+                    }
+                }
+            }
+
+            if keep && handled && now_ns >= ready_at_ns {
+                let out_b = std.bytes.Bytes.from_vec(outbox.view_of().to_vec())
+                while sent < out_b.len() {
+                    match try std.sys.Net.send_from(fd, out_b, sent) {
+                        .Ok(n) => {
+                            if n == 0u64 {
+                                keep = false
+                                break
+                            }
+                            sent += n
+                            progressed = true
+                        },
+                        .Err(std.sys.IoError { kind, .. }) => {
+                            if !(kind is .WouldBlock) { keep = false }
+                            break
+                        },
+                    }
+                }
+                if sent >= outbox.len() {
+                    served += 1u64
+                    keep = false
+                }
+            }
+
+            if keep {
+                next_conns.push_linear(MockClientConn {
+                    fd: move fd,
+                    inbox: move inbox,
+                    outbox: move outbox,
+                    sent,
+                    ready_at_ns,
+                    handled,
+                })
+            } else {
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+        next_conns.drain_with { move c => conns.push_linear(move c) }
+
+        if !progressed {
+            let nap = std.sync.WaitFlag.new()
+            let _ = nap.wait_timeout(2_000_000u64) // 2 ms
+            nap.close()
+        }
+    }
+
+    conns.drain_with { move c =>
+        let MockClientConn { fd, inbox: _, outbox: _, sent: _, ready_at_ns: _, handled: _ } = move c
+        std.sys.Net.close_quiet(move fd)
+    }
+    served
+}
+
+priv fn er_start_mock_engine(
+    rule_lock: std.sync.Shared<std.sync.Mutex<MockEngineRule>>,
+    stop_flag: evloop.StopFlag,
+) -> (u16, Option<std.sys.Thread<u64>>) needs { std.sys.Net, std.sys.Clock, std.sys.Threads } {
+    let listener = match try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 },
+    ) {
+        .Ok(fd) => move fd,
+        .Err(_) => {
+            assert false
+            return (0u16, .None)
+        },
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            std.sys.Net.close_quiet(move listener)
+            return (0u16, .None)
+        },
+    }
+    let arg = MockEngineArg {
+        listener: move listener,
+        rule_lock: rule_lock.share(),
+        stop_flag: stop_flag.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("mock-engine-test"), stack_bytes: .None },
+        mock_engine_server_entry,
+    ) {
+        .Ok(t) => (port, .Some(move t)),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            release_mock_engine_arg(move ret)
+            assert false
+            (0u16, .None)
+        },
+    }
+}
+
+priv fn er_join_opt_thread(move t: Option<std.sys.Thread<u64>>) needs { std.sys.Threads } {
+    match move t {
+        .Some(th) => { let _ = th.join() },
+        .None => {},
+    }
+}
+
+priv fn er_sleep_ms(ms: u64) {
+    let wf = std.sync.WaitFlag.new()
+    let _ = wf.wait_timeout(ms.saturating_mul(1_000_000u64))
+    wf.close()
+}
+
+// ============================================================================
+// Test 1: URL Validation, Pre-Allocation Untrusted `BRES` Bounds & Witness ID
+// ============================================================================
+
+test "live_engine_results_url_parsing_and_bounds_precheck" {
+    // 1. Valid URLs
+    let ok1 = parse_engine_node_url("http://127.0.0.1:8080/")
+    assert ok1 is .Ok(ep) && ep.host == "127.0.0.1" && ep.port == 8080u16 && ep.results_path(42u64) == "/market/results/42"
+
+    let ok2 = parse_engine_node_url("http://[::1]:9091/prefix/")
+    assert ok2 is .Ok(ep) && ep.host == "::1" && ep.port == 9091u16 && ep.results_path(99u64) == "/prefix/market/results/99"
+
+    // 2. Rejected unsafe URLs
+    assert parse_engine_node_url("").is_err()
+    assert parse_engine_node_url("https://127.0.0.1:8080").is_err()
+    assert parse_engine_node_url("http://user:pass@127.0.0.1:8080").is_err()
+    assert parse_engine_node_url("http://127.0.0.1:0").is_err()
+    assert parse_engine_node_url("http://127.0.0.1:70000").is_err()
+    assert parse_engine_node_url("http://127.0.0.1:8080\r\nX-Injected: 1").is_err()
+
+    // 3. ENGINE_WITNESS_ID normalizes to a unique host disjoint from all IPv4/IPv6 peers
+    let eng_id = history.normalize_peer_id(ENGINE_WITNESS_ID)
+    assert eng_id == "blood-svm-engine"
+    assert eng_id != history.normalize_peer_id("http://127.0.0.1:8899")
+    assert eng_id != history.normalize_peer_id("http://198.51.100.7:8899")
+    assert eng_id != history.normalize_peer_id("http://[2001:db8::1]:8899")
+    assert eng_id != history.normalize_peer_id("validator1.mainnet.solana.com:8899")
+
+    // 4. Pre-allocation BRES bounds validator accepts valid frames and rejects malicious counts
+    let payer = er_test_key(1u8, 1u64)
+    let recip = er_test_key(2u8, 2u64)
+    let sig = er_test_sig(101u64, 0u32)
+    let bh = er_test_key(0x20u8, 101u64)
+    let eff = er_make_bres_effect(0u32, 1_000_000u64, 0u64, 985_000u64, 10_000u64, 5_000u64, .None, .Some([b"Program log: ok".to_vec()]))
+    let valid_raw = tap.encode_bres_frame(2u8, 100u64, 0u64, 101u64, 100u64, bh, [(sig, eff)])
+    let ok_head = validate_bres_frame_bounds(valid_raw.view_of())
+    assert ok_head is .Ok(h) && h.slot == 101u64 && h.wrong_from == 0u64
+
+    // Reject truncated frame
+    assert validate_bres_frame_bounds(valid_raw[0u64..40u64]).is_err()
+
+    // Reject trailing bytes
+    let with_trailing = valid_raw.view_of().to_vec()
+    with_trailing.push(0xaa)
+    assert validate_bres_frame_bounds(with_trailing.view_of()).is_err()
+
+    // Reject absurd tx_count (0xffffffff) BEFORE allocating anything!
+    let bogus_cnt = valid_raw.view_of().to_vec()
+    bogus_cnt[77] = 0xffu8
+    bogus_cnt[78] = 0xffu8
+    bogus_cnt[79] = 0xffu8
+    bogus_cnt[80] = 0xffu8
+    assert validate_bres_frame_bounds(bogus_cnt.view_of()).is_err()
+
+    // Reject mismatched failed status with 0-byte error text
+    let bad_status = valid_raw.view_of().to_vec()
+    bad_status[81 + 64] = tap.BRES_STATUS_FAILED
+    assert validate_bres_frame_bounds(bad_status.view_of()).is_err()
+}
+
+// ============================================================================
+// Test 2: Real Loopback 404 -> 200 ms Retry, X-Send-Key, No Redirect, Immediate RPC + Streams
+// ============================================================================
+
+test "live_engine_results_404_retry_200ms_send_key_and_no_redirect" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("404_retry")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let exact_slot = 500u64
+        let block_slot = 501u64
+        let payer = er_test_key(1u8, 10u64)
+        let recip = er_test_key(2u8, 20u64)
+        let bh500 = er_test_key(0x20u8, 500u64)
+        let bh501 = er_test_key(0x20u8, 501u64)
+        let sig0 = er_test_sig(block_slot, 0u32)
+        let raw_tx = er_make_transfer_tx(sig0, payer, recip, bh500, 10_000u64)
+
+        let (store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, exact_slot, [(payer, 1_000_000u64), (recip, 50_000u64)])?
+        hist_lock.with_mutex { mut hist =>
+            er_record_block(mut hist, exact_slot, exact_slot - 1u64, bh500, [])
+            er_record_block(mut hist, block_slot, exact_slot, bh501, [(0u32, sig0, raw_tx.clone())])
+        }
+
+        // Mock engine: return 404 ONCE on `/market/results/500`, then 200 with real BRES!
+        // Also configure slot 999 to return 302 redirect to verify strict no-redirect & no-secret-log!
+        let rule = MockEngineRule.new()
+        let eff = er_make_bres_effect(
+            0u32,
+            1_000_000u64,
+            50_000u64,
+            985_000u64,
+            60_000u64,
+            5_000u64,
+            .None,
+            .Some([b"Program 11111111111111111111111111111111 invoke [1]".to_vec(), b"Program log: transfer ok".to_vec()]),
+        )
+        let bres = tap.encode_bres_frame(2u8, exact_slot, 0u64, block_slot, exact_slot, bh501, [(sig0, eff)])
+        rule.add_frame(block_slot, move bres)
+        rule.initial_404s.insert(exact_slot, 1u64)
+        rule.redirect_slot = .Some((999u64, "http://evil.example/steal-key"))
+
+        let rule_lock = std.sync.Shared.new_mutex(move rule)
+        let mock_stop = evloop.StopFlag.new()
+        let (port, mock_th) = er_start_mock_engine(rule_lock, mock_stop)
+
+        let secret_key = "top-secret-engine-key-42"
+        let ep = match parse_engine_node_url("http://127.0.0.1:${port}") {
+            .Ok(e) => move e,
+            .Err(_) => { assert false; EngineEndpoint { host: "127.0.0.1", port, base_path: "" } },
+        }
+
+        // A. Direct check: 302 redirect MUST be refused AND error message MUST NOT leak `secret_key`!
+        let redir_out = fetch_engine_results_one_nonblocking(ep, 999u64, secret_key, EngineListenerTiming.production(), mock_stop)
+        match redir_out {
+            .Error { msg } => {
+                assert (try msg.find("302")).is_ok()
+                assert (try msg.find(secret_key)).is_err()
+            },
+            _ => assert false,
+        }
+
+        // B. Start real `"engine-listener"` with production 200 ms 404 retry!
+        let cfg = ServerConfig.default_with_dir(dir)
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.send_key = secret_key.clone()
+        cfg.state_effects = true
+
+        let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let engine_wrong = std.sync.Shared.new_atomic(0u64)
+        let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let stats = EngineListenerStats.new()
+        let eng_stop = evloop.StopFlag.new()
+
+        let slot_ch = std.sync.Channel.new<u64>(64u64)
+        let slot_tx = slot_ch.sink()
+        let slot_rx = slot_ch.with_receiver { r => r.share() }
+        let notify_ch = evloop.WakingChannel.new<EngineResultsNotify>(64u64, .None)
+
+        let listener_th_opt = start_live_engine_results_listener(
+            cfg,
+            .Some(move slot_rx),
+            stores_cell,
+            meta_cell,
+            hist_lock,
+            hist_write_lock,
+            chain_lock,
+            first_words_lock,
+            engine_wrong,
+            waiting_lock,
+            .Some(notify_ch.sink()),
+            stats,
+            eng_stop,
+        )
+        assert listener_th_opt is .Some(_)
+
+        // Trigger immediately as `tap-writer` would on block 501!
+        let _ = slot_tx.try_send(block_slot)
+
+        // Wait up to 3 s for 404 + 200 ms retry + 200 OK ingestion.
+        let deadline = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+        while std.sys.Clock.now() < deadline {
+            if stats.snapshot().blocks_heard >= 1u64 {
+                break
+            }
+            er_sleep_ms(20u64)
+        }
+
+        let snap = stats.snapshot()
+        assert snap.retries_404 >= 1u64
+        assert snap.blocks_fetched >= 1u64
+        assert snap.blocks_heard == 1u64
+        assert snap.txs_heard == 1u64
+        assert !is_engine_wrong_atomic(engine_wrong)
+
+        // Verify mock engine received `X-Send-Key` AND waited ~200 ms between 404 and retry!
+        let (saw_secret, retry_gap_ms) = rule_lock.with_mutex { r =>
+            let t0: u64 = 0u64
+            let t1: u64 = 0u64
+            let secret_ok = false
+            for i in 0u64..r.requests.len() {
+                if r.requests[i].0 == exact_slot {
+                    if r.requests[i].1 == secret_key { secret_ok = true }
+                    if t0 == 0u64 { t0 = r.requests[i].2 }
+                    else if t1 == 0u64 { t1 = r.requests[i].2 }
+                }
+            }
+            let gap = if t1 > t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+            (secret_ok, gap)
+        }
+        assert saw_secret
+        assert retry_gap_ms >= 150u64
+
+        // Verify `FirstWordStore` populated & RPC (`getTransaction` + `getSignatureStatuses`) answers IMMEDIATELY (< 50 ms)!
+        let fw_copy = first_words_lock.with_mutex { fw => fw.clone_store() }
+        assert fw_copy.first_word(block_slot, bh501, 0u32) == .Some(.None)
+        let ctx = rpc_chain.ChainContext.default_ctx()
+        ctx.first_words = .Some(move fw_copy)
+
+        let mv_ref = meta_cell.load()
+        let (tx_out_res, st_out_res, rpc_ms) = mv_ref.with { mv =>
+            hist_lock.with_mutex { mut hist =>
+                let t_start = std.sys.Clock.now()
+                let t_res = try rpc_chain.rpc_get_transaction(
+                    .Array([.Str(codec.sig_to_base58(sig0)), .Object([("commitment", .Str("confirmed"))])]),
+                    store,
+                    mut hist,
+                    mv.exact,
+                    mv.bank_state,
+                    ctx,
+                )
+                let s_res = try rpc_chain.rpc_get_signature_statuses(
+                    .Array([.Array([.Str(codec.sig_to_base58(sig0))])]),
+                    mut hist,
+                    mv.exact,
+                    mv.bank_state,
+                    ctx,
+                )
+                let dt = (std.sys.Clock.now().saturating_sub(t_start)) / 1_000_000u64
+                (move t_res, move s_res, dt)
+            }
+        }
+        std.sync.Shared.release(move mv_ref)
+        let tx_out = match move tx_out_res { .Ok(v) => move v, .Err(_) => { assert false; rpc_chain.ChainRpcOutcome.plain(.Null) } }
+        let st_out = match move st_out_res { .Ok(v) => move v, .Err(_) => { assert false; codec.JsonValue.Null } }
+
+        assert rpc_ms < 50u64
+        if tx_out.result.get_field_view("meta") is .Some(m) {
+            assert m.get_field_view("postBalances") == .Some(.Array([.Uint(985_000u64), .Uint(60_000u64), .Uint(1u64)]))
+            assert m.get_field_view("fee") == .Some(.Uint(5_000u64))
+            assert m.get_field_view("computeUnitsConsumed") == .Some(.Uint(450u64))
+            assert m.get_field_view("err") == .Some(.Null)
+        } else {
+            assert false
+        }
+        if st_out.get_field_view("value") is .Some(.Array(vals)) {
+            assert vals.len() == 1u64
+            assert vals[0].get_field_view("confirmationStatus") == .Some(.Str("processed"))
+            assert vals[0].get_field_view("err") == .Some(.Null)
+        } else {
+            assert false
+        }
+
+        // Verify `EngineResultsNotify.AtOnceBlock` arrived and drives `SubscriptionHub` + `GrpcStreamManager`!
+        let drained: Vec<EngineResultsNotify> = []
+        let _ = notify_ch.drain(mut drained)
+        assert !drained.is_empty()
+
+        let hub = streams.SubscriptionHub.new()
+        let ws_cid = match try hub.register_socket("127.0.0.1") {
+            .Ok(id) => id,
+            .Err(_) => { assert false; 0u64 },
+        }
+        let _ = try hub.handle_ws_text(
+            ws_cid,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"logsSubscribe\",\"params\":[\"all\",{\"commitment\":\"processed\"}]}",
+        )
+        let _ = try hub.handle_ws_text(
+            ws_cid,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"signatureSubscribe\",\"params\":[\"${codec.sig_to_base58(sig0)}\",{\"commitment\":\"processed\"}]}",
+        )
+        let _ = hub.drain_client_messages(ws_cid) // flush subscribe acks
+
+        let g_req = streams.GrpcSubscribeRequest {
+            commitment: .Some(streams.GRPC_COMMITMENT_PROCESSED),
+            transactions_status: [
+                ("st", streams.GrpcTxFilterReq { vote: .Some(false), failed: .Some(false) }),
+            ],
+        }
+        let g_sess = streams.GrpcStreamSession.with_since(exact_slot, 1_000_000_000u64)
+        assert (try g_sess.apply_request_bytes(
+            streams.encode_subscribe_request(g_req).view_of(),
+            1_000_000_000u64,
+        )).is_ok()
+        let g_streams: Vec<streams.GrpcResultStream> = [streams.GrpcResultStream.new(move g_sess, exact_slot)]
+
+        let tracker = streams.StreamResultsTracker.new(exact_slot)
+        for ni in 0u64..drained.len() {
+            apply_engine_results_notify(mut hub, mut g_streams, mut tracker, drained[ni], 2_000_000_000u64)
+        }
+        let ws_msgs = hub.drain_client_messages(ws_cid)
+        assert ws_msgs.len() == 2u64 // 1 logsNotification + 1 signatureNotification!
+        let g_upds = g_streams[0].drain_updates()
+        assert !g_upds.is_empty()
+
+        // Clean shutdown
+        eng_stop.trigger()
+        mock_stop.trigger()
+        er_join_opt_thread(move listener_th_opt)
+        er_join_opt_thread(move mock_th)
+
+        slot_tx.close()
+        slot_tx.release()
+        slot_ch.release()
+        notify_ch.release()
+        stores_cell.release()
+        meta_cell.release()
+        std.sync.Shared.release_mutex(move hist_lock)
+        std.sync.Shared.release_mutex(move hist_write_lock)
+        std.sync.Shared.release_mutex(move chain_lock)
+        std.sync.Shared.release_mutex(move first_words_lock)
+        std.sync.Shared.release_atomic(move engine_wrong)
+        std.sync.Shared.release_mutex(move waiting_lock)
+        std.sync.Shared.release_mutex(move rule_lock)
+        stats.release()
+        eng_stop.release()
+        mock_stop.release()
+    }
+}
+
+// ============================================================================
+// Test 3: Engine + 1 External Peer = 2 Witnesses (Settled!),
+//         Uncontradicted Engine Effects Kept Across Layer, 2-Peer Contradiction
+// ============================================================================
+
+test "live_engine_results_finding4_engine_plus_one_peer_settles_and_uncontradicted_kept" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("finding4")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let base_slot = 600u64
+        let s1 = 601u64
+        let s2 = 602u64
+        let payer = er_test_key(3u8, 1u64)
+        let recip = er_test_key(4u8, 2u64)
+        let bh600 = er_test_key(0x20u8, base_slot)
+        let bh601 = er_test_key(0x20u8, s1)
+        let bh602 = er_test_key(0x20u8, s2)
+        let sig1 = er_test_sig(s1, 0u32)
+        let sig2 = er_test_sig(s2, 0u32)
+        let raw1 = er_make_transfer_tx(sig1, payer, recip, bh600, 10_000u64)
+        let raw2 = er_make_transfer_tx(sig2, payer, recip, bh601, 5_000u64)
+
+        let (store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, base_slot, [(payer, 1_000_000u64), (recip, 20_000u64)])?
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+        hist_lock.with_mutex { mut hist =>
+            er_record_block(mut hist, base_slot, base_slot - 1u64, bh600, [])
+            er_record_block(mut hist, s1, base_slot, bh601, [(0u32, sig1, raw1.clone())])
+            er_record_block(mut hist, s2, s1, bh602, [(0u32, sig2, raw2.clone())])
+        }
+
+        let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let engine_wrong = std.sync.Shared.new_atomic(0u64)
+        let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let stats = EngineListenerStats.new()
+        let no_notify: Option<evloop.WakingSink<EngineResultsNotify>> = .None
+        let no_stats: Option<EngineListenerStats> = .None
+        defer std.sync.Shared.release_mutex(move first_words_lock)
+        defer std.sync.Shared.release_atomic(move engine_wrong)
+        defer std.sync.Shared.release_mutex(move waiting_lock)
+        defer stats.release()
+        defer eng_release_opt_notify(move no_notify)
+        defer eng_release_opt_stats(move no_stats)
+
+        // 1. Engine reports block `s1` (`Ok`) -> 1 witness (`ENGINE_WITNESS_ID`), NOT settled yet,
+        //    but `FirstWordStore` answers `getTransaction` immediately!
+        let eff1 = er_make_bres_effect(0u32, 1_000_000u64, 20_000u64, 985_000u64, 30_000u64, 5_000u64, .None, .Some([b"Program log: s1 ok".to_vec()]))
+        let bres1 = tap.encode_bres_frame(2u8, base_slot, 0u64, s1, base_slot, bh601, [(sig1, eff1)])
+        let head1 = tap.parse_engine_frame_head(bres1.view_of())?
+        let packed1 = pack.zstd_compress(bres1.view_of(), 1)?
+        waiting_lock.with_mutex { mut w => w.put(head1, move packed1) }
+
+        let out1 = apply_engine_just_run_offlock(
+            tap.JustRun.new(s1, move bres1),
+            stores_cell,
+            meta_cell,
+            hist_lock,
+            chain_lock,
+            first_words_lock,
+            engine_wrong,
+            tap.RuntimePayeeRegistry.new(),
+            no_notify,
+            no_stats,
+        )
+        assert out1 is .Applied { slot: 601u64, txs_heard: 1u64, newly_settled: false, contradicted: false }
+
+        // Engine alone: still Unknown in HistoryStore (`settled_slot == 600`), yet FirstWordStore answers!
+        let (rs_before, settled_before) = hist_lock.with_mutex { h =>
+            (h.get_tx_result(s1, bh601, 0u32), h.settled_slot())
+        }
+        assert rs_before is history.TxResultState.Unknown
+        assert settled_before == base_slot
+
+        // Even if a layer advances `exact_slot -> s1` BEFORE any external peer speaks,
+        // Judge MUST NOT wipe `FirstWordStore` for unsettled `s1` (`no_result == 1`)!
+        let prev_view = store.view()
+        let prev_exact = tap.ExactState.new(base_slot, base_slot)
+        assert prev_exact.covers_all()
+        let _ = try store.apply_layer(accounts.LayerBatch {
+            base_slot,
+            slot: s1,
+            changes: [
+                accounts.AccountChange {
+                    key: payer,
+                    account: .Some(codec.StoredAccount { lamports: 985_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+                accounts.AccountChange {
+                    key: recip,
+                    account: .Some(codec.StoredAccount { lamports: 30_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+            ],
+            expected_lthash: .None,
+        })
+        let new_view = store.view()
+        let new_exact = tap.ExactState.new(s1, base_slot)
+        assert new_exact.covers_all()
+        let rep_unsettled = judge_engine_results_on_layer(
+            base_slot,
+            prev_view,
+            prev_exact,
+            s1,
+            new_view,
+            new_exact,
+            waiting_lock,
+            hist_lock,
+            hist_write_lock,
+            chain_lock,
+            meta_cell,
+            first_words_lock,
+            engine_wrong,
+            no_notify,
+            no_stats,
+        )
+        assert rep_unsettled.no_result == 1u64
+        assert !is_engine_wrong_atomic(engine_wrong)
+
+        // FirstWordStore STILL serves `s1` balances because nobody contradicted the engine!
+        let fw_kept = first_words_lock.with_mutex { fw => fw.clone_store() }
+        let eff_kept = fw_kept.first_effect_for_rank(s1, bh601, 0u32) catch { _ => .None }
+        assert eff_kept is .Some(e) && e.balances_after() == [985_000u64, 30_000u64, 1u64]
+        assert waiting_lock.with_mutex { w => w.contains(s1) }
+
+        // 2. NOW 1 SINGLE EXTERNAL PEER agrees with the engine -> 2 witnesses -> IMMEDIATELY SETTLED!
+        let (rs_after, settled_after) = hist_lock.with_mutex { mut h =>
+            let changed = h.record_peer_block(
+                "http://198.51.100.7:8899",
+                s1,
+                bh601,
+                [history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig1), err_json: .None }],
+            )
+            assert changed
+            h.refresh_settled()
+            (h.get_tx_result(s1, bh601, 0u32), h.settled_slot())
+        }
+        assert rs_after is history.TxResultState.Ok
+        assert settled_after == s1
+
+        // `getSignaturesForAddress` (WITHOUT `includeUnverified`) now includes `sig1` cleanly!
+        let ctx_settled = rpc_chain.ChainContext.default_ctx()
+        ctx_settled.first_words = .Some(move fw_kept)
+        let mv_ref = meta_cell.load()
+        let sigs_out_res = mv_ref.with { mv =>
+            hist_lock.with_mutex { mut h =>
+                try rpc_chain.rpc_get_signatures_for_address(
+                    .Array([.Str(codec.key_to_base58(payer)), .Object([("limit", .Uint(10u64))])]),
+                    mut h,
+                    mv.exact,
+                    mv.bank_state,
+                    ctx_settled,
+                )
+            }
+        }
+        std.sync.Shared.release(move mv_ref)
+        let sigs_out = match move sigs_out_res { .Ok(v) => move v, .Err(_) => { assert false; rpc_chain.ChainRpcOutcome.plain(.Null) } }
+        if sigs_out.result is .Array(items) {
+            assert items.len() == 1u64
+            assert items[0].get_field_view("signature") == .Some(.Str(codec.sig_to_base58(sig1)))
+            assert items[0].get_field_view("err") == .Some(.Null)
+        } else {
+            assert false
+        }
+
+        // 3. 2-peer contradiction on `s2`: 2 peers confirm `Err(Custom:1)`, engine says `Ok` -> flags `engine_wrong`!
+        let custom_err = "{\"InstructionError\":[0,{\"Custom\":1}]}"
+        hist_lock.with_mutex { mut h =>
+            let _ = h.record_peer_block(
+                "http://198.51.100.7:8899",
+                s2,
+                bh602,
+                [history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig2), err_json: .Some(custom_err.clone()) }],
+            )
+            let _ = h.record_peer_block(
+                "http://203.0.113.9:8899",
+                s2,
+                bh602,
+                [history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig2), err_json: .Some(custom_err.clone()) }],
+            )
+            h.refresh_settled()
+        }
+        let eff2_lie = er_make_bres_effect(0u32, 985_000u64, 30_000u64, 975_000u64, 35_000u64, 5_000u64, .None, .Some([b"Program log: lie".to_vec()]))
+        let bres2 = tap.encode_bres_frame(2u8, s1, 0u64, s2, s1, bh602, [(sig2, eff2_lie)])
+        let out2 = apply_engine_just_run_offlock(
+            tap.JustRun.new(s2, move bres2),
+            stores_cell,
+            meta_cell,
+            hist_lock,
+            chain_lock,
+            first_words_lock,
+            engine_wrong,
+            tap.RuntimePayeeRegistry.new(),
+            no_notify,
+            no_stats,
+        )
+        assert out2 is .Applied { slot: 602u64, txs_heard: 0u64, newly_settled: false, contradicted: true }
+        assert is_engine_wrong_atomic(engine_wrong)
+        assert first_words_lock.with_mutex { fw => fw.is_engine_wrong() }
+    }
+}
+
+// ============================================================================
+// Test 4: Catch-Up Concurrency Up To 8 Blocks At Once From `exact_slot`
+// ============================================================================
+
+test "live_engine_results_catchup_up_to_8_parallel_from_exact_slot" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("catchup8")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let exact_slot = 700u64
+        let count = 16u64
+        let payer = er_test_key(5u8, 1u64)
+        let recip = er_test_key(6u8, 2u64)
+        let bh_base = er_test_key(0x20u8, exact_slot)
+
+        let (_store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, exact_slot, [(payer, 5_000_000u64), (recip, 0u64)])?
+
+        let rule = MockEngineRule.new()
+        // Add a tiny 15 ms per-response delay so parallel 8-way fetches overlap visibly on the server!
+        rule.response_delay_ms = 15u64
+
+        hist_lock.with_mutex { mut hist =>
+            er_record_block(mut hist, exact_slot, exact_slot - 1u64, bh_base, [])
+            let cur_payer = 5_000_000u64
+            let cur_recip = 0u64
+            for k in 1u64..(count + 1u64) {
+                let sl = exact_slot + k
+                let parent = sl - 1u64
+                let bh = er_test_key(0x20u8, sl)
+                let pbh = er_test_key(0x20u8, parent)
+                let sig = er_test_sig(sl, 0u32)
+                let raw = er_make_transfer_tx(sig, payer, recip, pbh, 1_000u64)
+                er_record_block(mut hist, sl, parent, bh, [(0u32, sig, raw)])
+
+                let next_payer = cur_payer - 6_000u64
+                let next_recip = cur_recip + 1_000u64
+                let eff = er_make_bres_effect(0u32, cur_payer, cur_recip, next_payer, next_recip, 5_000u64, .None, .Some([b"Program log: ok".to_vec()]))
+                let bres = tap.encode_bres_frame(2u8, exact_slot, 0u64, sl, parent, bh, [(sig, eff)])
+                rule.add_frame(sl, move bres)
+                cur_payer = next_payer
+                cur_recip = next_recip
+            }
+        }
+
+        let rule_lock = std.sync.Shared.new_mutex(move rule)
+        let mock_stop = evloop.StopFlag.new()
+        let (port, mock_th) = er_start_mock_engine(rule_lock, mock_stop)
+
+        let cfg = ServerConfig.default_with_dir(dir)
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.state_effects = true
+
+        let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let engine_wrong = std.sync.Shared.new_atomic(0u64)
+        let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let stats = EngineListenerStats.new()
+        let eng_stop = evloop.StopFlag.new()
+
+        let th_opt = start_live_engine_results_listener(
+            cfg,
+            .None,
+            stores_cell,
+            meta_cell,
+            hist_lock,
+            hist_write_lock,
+            chain_lock,
+            first_words_lock,
+            engine_wrong,
+            waiting_lock,
+            .None,
+            stats,
+            eng_stop,
+        )
+        assert th_opt is .Some(_)
+
+        let deadline = std.sys.Clock.now().saturating_add(4_000_000_000u64)
+        while std.sys.Clock.now() < deadline {
+            if stats.snapshot().blocks_heard >= count {
+                break
+            }
+            er_sleep_ms(20u64)
+        }
+
+        let snap = stats.snapshot()
+        assert snap.blocks_heard == count
+        assert snap.txs_heard == count
+        assert snap.max_batch_width == ENGINE_MOST_AT_ONCE // ramped 1 -> 2 -> 4 -> 8!
+
+        let peak = rule_lock.with_mutex { r => r.peak_concurrent }
+        assert peak >= 2u64 // proves true concurrent in-flight connections!
+
+        // Verify ALL 16 blocks exist in FirstWordStore and EngineWaitingFrames!
+        first_words_lock.with_mutex { fw =>
+            for k in 1u64..(count + 1u64) {
+                let sl = exact_slot + k
+                let bh = er_test_key(0x20u8, sl)
+                assert fw.first_word(sl, bh, 0u32) == .Some(.None)
+            }
+        }
+        waiting_lock.with_mutex { w =>
+            assert w.len() == count
+            assert w.newest_slot() == exact_slot + count
+        }
+
+        eng_stop.trigger()
+        mock_stop.trigger()
+        er_join_opt_thread(move th_opt)
+        er_join_opt_thread(move mock_th)
+
+        stores_cell.release()
+        meta_cell.release()
+        std.sync.Shared.release_mutex(move hist_lock)
+        std.sync.Shared.release_mutex(move hist_write_lock)
+        std.sync.Shared.release_mutex(move chain_lock)
+        std.sync.Shared.release_mutex(move first_words_lock)
+        std.sync.Shared.release_atomic(move engine_wrong)
+        std.sync.Shared.release_mutex(move waiting_lock)
+        std.sync.Shared.release_mutex(move rule_lock)
+        stats.release()
+        eng_stop.release()
+        mock_stop.release()
+    }
+}
+
+// ============================================================================
+// Test 5: Judge — Honest Window Persists `HistoryStore.get_effects`, Updates `LastWindow`,
+//         and Serves Finalized `getTransaction`
+// ============================================================================
+
+test "live_engine_results_judge_honest_persists_effects_and_updates_last_window" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("judge_honest")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let prev_slot = 800u64
+        let s1 = 801u64
+        let s2 = 802u64
+        let payer = er_test_key(7u8, 1u64)
+        let recip = er_test_key(8u8, 2u64)
+        let bh800 = er_test_key(0x20u8, prev_slot)
+        let bh801 = er_test_key(0x20u8, s1)
+        let bh802 = er_test_key(0x20u8, s2)
+        let sig1 = er_test_sig(s1, 0u32)
+        let sig2 = er_test_sig(s2, 0u32)
+        let raw1 = er_make_transfer_tx(sig1, payer, recip, bh800, 10_000u64)
+        let raw2 = er_make_transfer_tx(sig2, payer, recip, bh801, 20_000u64)
+
+        let (store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, prev_slot, [(payer, 1_000_000u64), (recip, 50_000u64)])?
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+        let prev_view = store.view()
+        let prev_exact = tap.ExactState.new(prev_slot, prev_slot)
+        prev_exact.seed_full_accounts([payer, recip])
+        assert prev_exact.covers_all()
+
+        hist_lock.with_mutex { mut hist =>
+            er_record_block(mut hist, prev_slot, prev_slot - 1u64, bh800, [])
+            er_record_block(mut hist, s1, prev_slot, bh801, [(0u32, sig1, raw1.clone())])
+            er_record_block(mut hist, s2, s1, bh802, [(0u32, sig2, raw2.clone())])
+        }
+
+        let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let engine_wrong = std.sync.Shared.new_atomic(0u64)
+        let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let stats = EngineListenerStats.new()
+        let no_notify: Option<evloop.WakingSink<EngineResultsNotify>> = .None
+        let no_stats: Option<EngineListenerStats> = .None
+        defer std.sync.Shared.release_mutex(move first_words_lock)
+        defer std.sync.Shared.release_atomic(move engine_wrong)
+        defer std.sync.Shared.release_mutex(move waiting_lock)
+        defer stats.release()
+        defer eng_release_opt_notify(move no_notify)
+        defer eng_release_opt_stats(move no_stats)
+
+        // Engine reports honest chain balances across `s1` and `s2`:
+        // payer: 1_000_000 -> 985_000 -> 960_000 (fees 5_000 + 5_000, transfers 10_000 + 20_000)
+        // recip:    50_000 ->  60_000 ->  80_000
+        let eff1 = er_make_bres_effect(0u32, 1_000_000u64, 50_000u64, 985_000u64, 60_000u64, 5_000u64, .None, .Some([b"Program log: tx1".to_vec()]))
+        let eff2 = er_make_bres_effect(0u32, 985_000u64, 60_000u64, 960_000u64, 80_000u64, 5_000u64, .None, .Some([b"Program log: tx2".to_vec()]))
+        let bres1 = tap.encode_bres_frame(2u8, prev_slot, 0u64, s1, prev_slot, bh801, [(sig1, eff1)])
+        let bres2 = tap.encode_bres_frame(2u8, prev_slot, 0u64, s2, s1, bh802, [(sig2, eff2)])
+
+        let h1 = tap.parse_engine_frame_head(bres1.view_of())?
+        let h2 = tap.parse_engine_frame_head(bres2.view_of())?
+        let p1 = pack.zstd_compress(bres1.view_of(), 1)?
+        let p2 = pack.zstd_compress(bres2.view_of(), 1)?
+        waiting_lock.with_mutex { mut w =>
+            w.put(h1, move p1)
+            w.put(h2, move p2)
+        }
+
+        let _ = apply_engine_just_run_offlock(
+            tap.JustRun.new(s1, move bres1),
+            stores_cell, meta_cell, hist_lock, chain_lock, first_words_lock, engine_wrong,
+            tap.RuntimePayeeRegistry.new(), no_notify, no_stats,
+        )
+        let _ = apply_engine_just_run_offlock(
+            tap.JustRun.new(s2, move bres2),
+            stores_cell, meta_cell, hist_lock, chain_lock, first_words_lock, engine_wrong,
+            tap.RuntimePayeeRegistry.new(), no_notify, no_stats,
+        )
+
+        // 1 external peer agrees with the engine -> settles BOTH `s1` and `s2`!
+        hist_lock.with_mutex { mut h =>
+            let _ = h.record_peer_block("http://198.51.100.8:8899", s1, bh801, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig1), err_json: .None },
+            ])
+            let _ = h.record_peer_block("http://198.51.100.8:8899", s2, bh802, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig2), err_json: .None },
+            ])
+            h.refresh_settled()
+            assert h.settled_slot() == s2
+        }
+
+        // Apply honest layer up to `s2` into `AccountStore`.
+        let _ = try store.apply_layer(accounts.LayerBatch {
+            base_slot: prev_slot,
+            slot: s2,
+            changes: [
+                accounts.AccountChange {
+                    key: payer,
+                    account: .Some(codec.StoredAccount { lamports: 960_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+                accounts.AccountChange {
+                    key: recip,
+                    account: .Some(codec.StoredAccount { lamports: 80_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+            ],
+            expected_lthash: .None,
+        })
+        let new_view = store.view()
+        let new_exact = tap.ExactState.new(s2, prev_slot)
+        assert new_exact.covers_all()
+
+        let notify_ch = evloop.WakingChannel.new<EngineResultsNotify>(32u64, .None)
+        defer notify_ch.release()
+        let notify_opt: Option<evloop.WakingSink<EngineResultsNotify>> = .Some(notify_ch.sink())
+        defer eng_release_opt_notify(move notify_opt)
+        let s_opt: Option<EngineListenerStats> = .Some(stats.share())
+        defer eng_release_opt_stats(move s_opt)
+        let rep = judge_engine_results_on_layer(
+            prev_slot,
+            prev_view,
+            prev_exact,
+            s2,
+            new_view,
+            new_exact,
+            waiting_lock,
+            hist_lock,
+            hist_write_lock,
+            chain_lock,
+            meta_cell,
+            first_words_lock,
+            engine_wrong,
+            notify_opt,
+            s_opt,
+        )
+
+        assert rep.hole is .None
+        assert rep.blocks == 2u64
+        assert rep.told_blocks == 2u64
+        assert rep.txs == 2u64
+        assert rep.told == 2u64
+        assert rep.matched == 2u64
+        assert rep.wrong == 0u64
+        assert rep.persisted_effects == 2u64
+        assert !rep.engine_flagged_wrong
+        assert !is_engine_wrong_atomic(engine_wrong)
+
+        // Verify `HistoryStore.get_effects` is populated with exact balances, logs, CU, and `verified == true`!
+        hist_lock.with_mutex { h =>
+            let e1: Option<history.TxEffect> = match try h.get_effects(s1, 0u32) { .Ok(v) => move v, .Err(_) => .None }
+            assert e1 is .Some(eff)
+                && eff.verified
+                && eff.fee == 5_000u64
+                && eff.pre_balances == [1_000_000u64, 50_000u64, 1u64]
+                && eff.post_balances == [985_000u64, 60_000u64, 1u64]
+                && eff.compute_units == .Some(450u64)
+            let e2: Option<history.TxEffect> = match try h.get_effects(s2, 0u32) { .Ok(v) => move v, .Err(_) => .None }
+            assert e2 is .Some(eff)
+                && eff.verified
+                && eff.post_balances == [960_000u64, 80_000u64, 1u64]
+        }
+
+        // Verify `LastWindow` updated in `meta_cell` for `/state/health` `effects`!
+        let mv_ref = meta_cell.load()
+        mv_ref.with { mv =>
+            assert mv.last_window.from == prev_slot
+            assert mv.last_window.to == s2
+            assert mv.last_window.transactions == 2u64
+            assert mv.last_window.told == 2u64
+            assert mv.last_window.age_seconds(std.sys.Clock.now() + 1_000_000u64) > 0.0
+        }
+        std.sync.Shared.release(move mv_ref)
+
+        // Verify `FirstWordStore.judged_slot` advanced & finalized `getTransaction` serves checked balances!
+        assert first_words_lock.with_mutex { fw => fw.judged_slot() == s2 }
+        hist_lock.with_mutex { mut h =>
+            // Advance tip past finalized depth so `commitment: "finalized"` returns `s1`!
+            er_record_block(mut h, s2 + 40u64, s2, er_test_key(0x20u8, s2 + 40u64), [])
+            let fin_res = try rpc_chain.rpc_get_transaction(
+                .Array([.Str(codec.sig_to_base58(sig1)), .Object([("commitment", .Str("finalized"))])]),
+                store,
+                mut h,
+                new_exact,
+                bank.BankManifest.empty(),
+                rpc_chain.ChainContext.default_ctx(),
+            )
+            let fin_out = match move fin_res { .Ok(v) => move v, .Err(_) => { assert false; rpc_chain.ChainRpcOutcome.plain(.Null) } }
+            if fin_out.result.get_field_view("meta") is .Some(m) {
+                assert m.get_field_view("postBalances") == .Some(.Array([.Uint(985_000u64), .Uint(60_000u64), .Uint(1u64)]))
+            } else {
+                assert false
+            }
+            if fin_out.blood is .Some(b) {
+                if b.get_field_view("engine") is .Some(eng) {
+                    assert eng.get_field_view("balancesCheckedBetweenSlots") == .Some(.Array([.Uint(prev_slot), .Uint(s1)]))
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+
+        // Verify CertainBlock notifications were emitted!
+        let cnotes: Vec<EngineResultsNotify> = []
+        let _ = notify_ch.drain(mut cnotes)
+        assert cnotes.len() == 2u64
+    }
+}
+
+// ============================================================================
+// Test 6: Judge — Fabricated Mismatch Flags `is_engine_wrong`, Refuses Effects, Updates `LastWindow`
+// ============================================================================
+
+test "live_engine_results_judge_fabricated_mismatch_flags_engine_wrong" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("judge_lie")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let prev_slot = 900u64
+        let s1 = 901u64
+        let payer = er_test_key(9u8, 1u64)
+        let recip = er_test_key(10u8, 2u64)
+        let bh900 = er_test_key(0x20u8, prev_slot)
+        let bh901 = er_test_key(0x20u8, s1)
+        let sig1 = er_test_sig(s1, 0u32)
+        let raw1 = er_make_transfer_tx(sig1, payer, recip, bh900, 10_000u64)
+
+        let (store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, prev_slot, [(payer, 1_000_000u64), (recip, 50_000u64)])?
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+        let prev_view = store.view()
+        let prev_exact = tap.ExactState.new(prev_slot, prev_slot)
+        prev_exact.seed_full_accounts([payer, recip])
+        assert prev_exact.covers_all()
+
+        hist_lock.with_mutex { mut hist =>
+            er_record_block(mut hist, prev_slot, prev_slot - 1u64, bh900, [])
+            er_record_block(mut hist, s1, prev_slot, bh901, [(0u32, sig1, raw1.clone())])
+        }
+
+        let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let engine_wrong = std.sync.Shared.new_atomic(0u64)
+        let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let stats = EngineListenerStats.new()
+        let no_notify: Option<evloop.WakingSink<EngineResultsNotify>> = .None
+        let no_stats: Option<EngineListenerStats> = .None
+        defer std.sync.Shared.release_mutex(move first_words_lock)
+        defer std.sync.Shared.release_atomic(move engine_wrong)
+        defer std.sync.Shared.release_mutex(move waiting_lock)
+        defer stats.release()
+        defer eng_release_opt_notify(move no_notify)
+        defer eng_release_opt_stats(move no_stats)
+
+        // Engine fabricates balances: claims transfer was 200_000 instead of real 10_000!
+        // (Lamport sum still conserves fee = 5_000 so `JustRun` accepts it, then Judge catches the lie!)
+        let eff_lie = er_make_bres_effect(0u32, 1_000_000u64, 50_000u64, 795_000u64, 250_000u64, 5_000u64, .None, .Some([b"Program log: fake".to_vec()]))
+        let bres_lie = tap.encode_bres_frame(2u8, prev_slot, 0u64, s1, prev_slot, bh901, [(sig1, eff_lie)])
+        let hl = tap.parse_engine_frame_head(bres_lie.view_of())?
+        let pl = pack.zstd_compress(bres_lie.view_of(), 1)?
+        waiting_lock.with_mutex { mut w => w.put(hl, move pl) }
+
+        let _ = apply_engine_just_run_offlock(
+            tap.JustRun.new(s1, move bres_lie),
+            stores_cell, meta_cell, hist_lock, chain_lock, first_words_lock, engine_wrong,
+            tap.RuntimePayeeRegistry.new(), no_notify, no_stats,
+        )
+        // 1 peer confirms tx succeeded (`Ok`)
+        hist_lock.with_mutex { mut h =>
+            let _ = h.record_peer_block("http://198.51.100.9:8899", s1, bh901, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig1), err_json: .None },
+            ])
+            h.refresh_settled()
+        }
+
+        // Chain layer reveals real balances: payer = 985_000, recip = 60_000!
+        let _ = try store.apply_layer(accounts.LayerBatch {
+            base_slot: prev_slot,
+            slot: s1,
+            changes: [
+                accounts.AccountChange {
+                    key: payer,
+                    account: .Some(codec.StoredAccount { lamports: 985_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+                accounts.AccountChange {
+                    key: recip,
+                    account: .Some(codec.StoredAccount { lamports: 60_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+            ],
+            expected_lthash: .None,
+        })
+        let new_view = store.view()
+        let new_exact = tap.ExactState.new(s1, prev_slot)
+        assert prev_exact.covers_all()
+        assert new_exact.covers_all()
+
+        let notify_ch = evloop.WakingChannel.new<EngineResultsNotify>(16u64, .None)
+        defer notify_ch.release()
+        let notify_opt: Option<evloop.WakingSink<EngineResultsNotify>> = .Some(notify_ch.sink())
+        defer eng_release_opt_notify(move notify_opt)
+        let s_opt: Option<EngineListenerStats> = .Some(stats.share())
+        defer eng_release_opt_stats(move s_opt)
+        let rep = judge_engine_results_on_layer(
+            prev_slot,
+            prev_view,
+            prev_exact,
+            s1,
+            new_view,
+            new_exact,
+            waiting_lock,
+            hist_lock,
+            hist_write_lock,
+            chain_lock,
+            meta_cell,
+            first_words_lock,
+            engine_wrong,
+            notify_opt,
+            s_opt,
+        )
+
+        // Part A: balance-only divergence (`other_result == 0 && other_sum == 0`) refuses
+        // persisting the fabricated effect (`matched == 0`, `persisted_effects == 0`), matching
+        // Rust `state/src/effects/judge.rs` without falsely flipping global `engine_wrong = true`!
+        assert rep.hole is .None
+        assert rep.txs == 1u64
+        assert rep.matched == 0u64
+        assert rep.ended_otherwise > 0u64
+        assert rep.persisted_effects == 0u64
+        assert !rep.engine_flagged_wrong
+        assert !is_engine_wrong_atomic(engine_wrong)
+
+        // Fabricated effect MUST NOT be persisted into `HistoryStore.get_effects`!
+        let persisted: Option<history.TxEffect> = hist_lock.with_mutex { h =>
+            match try h.get_effects(s1, 0u32) { .Ok(v) => move v, .Err(_) => .None }
+        }
+        assert persisted is .None
+
+        // `LastWindow` still reflects the judged window (`told == 0`, `transactions == 1`).
+        let mv_ref = meta_cell.load()
+        mv_ref.with { mv =>
+            assert mv.last_window.from == prev_slot
+            assert mv.last_window.to == s1
+            assert mv.last_window.transactions == 1u64
+            assert mv.last_window.told == 0u64
+        }
+        std.sync.Shared.release(move mv_ref)
+
+        // Part B: violating fee/lamport conservation (`other_sum > 0`) MUST flip `engine_wrong = true`,
+        // refuse persistence, increment `windows_wrong`, and emit `EngineTrustChanged`!
+        let eff_bad_sum = er_make_bres_effect(0u32, 1_000_000u64, 50_000u64, 990_000u64, 60_000u64, 1_000u64, .None, .Some([b"Program log: bad fee".to_vec()]))
+        let bres_bad_sum = tap.encode_bres_frame(2u8, prev_slot, 0u64, s1, prev_slot, bh901, [(sig1, eff_bad_sum)])
+        let hbs = tap.parse_engine_frame_head(bres_bad_sum.view_of())?
+        let pbs = pack.zstd_compress(bres_bad_sum.view_of(), 1)?
+        waiting_lock.with_mutex { mut w => w.put(hbs, move pbs) }
+
+        let rep2 = judge_engine_results_on_layer(
+            prev_slot,
+            prev_view,
+            prev_exact,
+            s1,
+            new_view,
+            new_exact,
+            waiting_lock,
+            hist_lock,
+            hist_write_lock,
+            chain_lock,
+            meta_cell,
+            first_words_lock,
+            engine_wrong,
+            notify_opt,
+            s_opt,
+        )
+        assert rep2.hole is .None
+        assert rep2.other_sum == 1u64
+        assert rep2.wrong == 1u64
+        assert rep2.matched == 0u64
+        assert rep2.persisted_effects == 0u64
+        assert rep2.engine_flagged_wrong
+        assert is_engine_wrong_atomic(engine_wrong)
+        assert first_words_lock.with_mutex { fw => fw.is_engine_wrong() }
+        assert stats.snapshot().windows_wrong == 1u64
+
+        // Trust-change notification emitted!
+        let notes: Vec<EngineResultsNotify> = []
+        let _ = notify_ch.drain(mut notes)
+        let saw_trust_wrong = false
+        for i in 0u64..notes.len() {
+            if notes[i] is EngineResultsNotify.EngineTrustChanged { engine_wrong: true, .. } {
+                saw_trust_wrong = true
+            }
+        }
+        assert saw_trust_wrong
+    }
+}
+
+// ============================================================================
+// Test 7: Self-Retraction (`wrong_from > 0`), Disabled Path, & Clean <= 1 s Shutdown
+// ============================================================================
+
+test "live_engine_results_retraction_and_clean_shutdown_under_1s" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("retract_stop")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let exact_slot = 1_000u64
+        let s1 = 1_001u64
+        let s2 = 1_002u64
+        let payer = er_test_key(11u8, 1u64)
+        let recip = er_test_key(12u8, 2u64)
+        let bh0 = er_test_key(0x20u8, exact_slot)
+        let bh1 = er_test_key(0x20u8, s1)
+        let bh2 = er_test_key(0x20u8, s2)
+        let sig1 = er_test_sig(s1, 0u32)
+        let sig2 = er_test_sig(s2, 0u32)
+        let raw1 = er_make_transfer_tx(sig1, payer, recip, bh0, 1_000u64)
+        let raw2 = er_make_transfer_tx(sig2, payer, recip, bh1, 1_000u64)
+
+        let (_store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, exact_slot, [(payer, 1_000_000u64), (recip, 0u64)])?
+        hist_lock.with_mutex { mut hist =>
+            er_record_block(mut hist, exact_slot, exact_slot - 1u64, bh0, [])
+            er_record_block(mut hist, s1, exact_slot, bh1, [(0u32, sig1, raw1)])
+            er_record_block(mut hist, s2, s1, bh2, [(0u32, sig2, raw2)])
+        }
+
+        // A. When `state_effects == false`, listener does not spawn and sets `judged_slot == u64::MAX`.
+        let cfg_off = ServerConfig.default_with_dir(dir)
+        cfg_off.node_url = "http://127.0.0.1:1"
+        cfg_off.state_effects = false
+        let fw_off = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let ew_off = std.sync.Shared.new_atomic(0u64)
+        let w_off = std.sync.Shared.new_mutex(EngineWaitingFrames.new(1_048_576u64))
+        let st_off = EngineListenerStats.new()
+        let sf_off = evloop.StopFlag.new()
+        let disabled_th = start_live_engine_results_listener(
+            cfg_off, .None, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock,
+            fw_off, ew_off, w_off, .None, st_off, sf_off,
+        )
+        let disabled_is_none = disabled_th is .None
+        er_join_opt_thread(move disabled_th)
+        assert disabled_is_none
+        assert fw_off.with_mutex { fw => fw.judged_slot() == std.u64.MAX }
+        std.sync.Shared.release_mutex(move fw_off)
+        std.sync.Shared.release_atomic(move ew_off)
+        std.sync.Shared.release_mutex(move w_off)
+        st_off.release()
+        sf_off.release()
+
+        // B. Self-retraction (`wrong_from = s1` on frame `s2`) retracts `s1` & flags `engine_wrong`,
+        //    and stopping during 404 backoff completes strictly under `<= 1 s`!
+        let rule = MockEngineRule.new()
+        let eff1 = er_make_bres_effect(0u32, 1_000_000u64, 0u64, 994_000u64, 1_000u64, 5_000u64, .None, .Some([b"Program log: ok".to_vec()]))
+        let eff2 = er_make_bres_effect(0u32, 994_000u64, 1_000u64, 988_000u64, 2_000u64, 5_000u64, .None, .Some([b"Program log: ok".to_vec()]))
+        let bres1 = tap.encode_bres_frame(2u8, exact_slot, 0u64, s1, exact_slot, bh1, [(sig1, eff1)])
+        let bres2_retract = tap.encode_bres_frame(2u8, exact_slot, s1, s2, s1, bh2, [(sig2, eff2)])
+        rule.add_frame(s1, move bres1)
+        rule.add_frame(s2, move bres2_retract)
+
+        let rule_lock = std.sync.Shared.new_mutex(move rule)
+        let mock_stop = evloop.StopFlag.new()
+        let (port, mock_th) = er_start_mock_engine(rule_lock, mock_stop)
+
+        let cfg = ServerConfig.default_with_dir(dir)
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.state_effects = true
+        let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let engine_wrong = std.sync.Shared.new_atomic(0u64)
+        let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let stats = EngineListenerStats.new()
+        let eng_stop = evloop.StopFlag.new()
+
+        let th_opt = start_live_engine_results_listener(
+            cfg, .None, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock,
+            first_words_lock, engine_wrong, waiting_lock, .None, stats, eng_stop,
+        )
+        assert th_opt is .Some(_)
+
+        // Wait until retraction frame `s2` is processed (and listener enters 404 backoff for `s2`).
+        let deadline = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+        while std.sys.Clock.now() < deadline {
+            if stats.snapshot().retractions >= 1u64 {
+                break
+            }
+            er_sleep_ms(15u64)
+        }
+
+        assert stats.snapshot().retractions >= 1u64
+        assert is_engine_wrong_atomic(engine_wrong)
+        assert first_words_lock.with_mutex { fw => fw.is_engine_wrong() && (fw.first_word(s1, bh1, 0u32) is .None) }
+        assert waiting_lock.with_mutex { w => w.is_retracted(s1) && !w.contains(s1) }
+
+        // Trigger shutdown right in the middle of retry wait and assert exit <= 1 s!
+        let stop_start = std.sys.Clock.now()
+        eng_stop.trigger()
+        er_join_opt_thread(move th_opt)
+        let stop_ms = (std.sys.Clock.now().saturating_sub(stop_start)) / 1_000_000u64
+        assert stop_ms <= 1_000u64
+
+        mock_stop.trigger()
+        er_join_opt_thread(move mock_th)
+
+        stores_cell.release()
+        meta_cell.release()
+        std.sync.Shared.release_mutex(move hist_lock)
+        std.sync.Shared.release_mutex(move hist_write_lock)
+        std.sync.Shared.release_mutex(move chain_lock)
+        std.sync.Shared.release_mutex(move first_words_lock)
+        std.sync.Shared.release_atomic(move engine_wrong)
+        std.sync.Shared.release_mutex(move waiting_lock)
+        std.sync.Shared.release_mutex(move rule_lock)
+        stats.release()
+        eng_stop.release()
+        mock_stop.release()
+    }
+}
+
+// ============================================================================
+// Test 8: End-to-End Live Thread Automatic Layer Judge + Settlement
+// ============================================================================
+
+test "live_engine_results_auto_layer_judge_end_to_end" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("auto_judge")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let base_slot = 1_100u64
+        let s1 = 1_101u64
+        let payer = er_test_key(13u8, 1u64)
+        let recip = er_test_key(14u8, 2u64)
+        let bh0 = er_test_key(0x20u8, base_slot)
+        let bh1 = er_test_key(0x20u8, s1)
+        let sig1 = er_test_sig(s1, 0u32)
+        let raw1 = er_make_transfer_tx(sig1, payer, recip, bh0, 25_000u64)
+
+        let (store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, base_slot, [(payer, 2_000_000u64), (recip, 100_000u64)])?
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        hist_lock.with_mutex { mut hist =>
+            er_record_block(mut hist, base_slot, base_slot - 1u64, bh0, [])
+            er_record_block(mut hist, s1, base_slot, bh1, [(0u32, sig1, raw1)])
+        }
+
+        let rule = MockEngineRule.new()
+        let eff1 = er_make_bres_effect(0u32, 2_000_000u64, 100_000u64, 1_970_000u64, 125_000u64, 5_000u64, .None, .Some([b"Program log: auto judge".to_vec()]))
+        let bres1 = tap.encode_bres_frame(2u8, base_slot, 0u64, s1, base_slot, bh1, [(sig1, eff1)])
+        rule.add_frame(s1, move bres1)
+        let rule_lock = std.sync.Shared.new_mutex(move rule)
+        defer std.sync.Shared.release_mutex(move rule_lock)
+
+        let mock_stop = evloop.StopFlag.new()
+        defer mock_stop.release()
+        let (port, mock_th) = er_start_mock_engine(rule_lock, mock_stop)
+
+        let cfg = ServerConfig.default_with_dir(dir)
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.state_effects = true
+
+        let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let engine_wrong = std.sync.Shared.new_atomic(0u64)
+        let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let stats = EngineListenerStats.new()
+        let eng_stop = evloop.StopFlag.new()
+        defer std.sync.Shared.release_mutex(move first_words_lock)
+        defer std.sync.Shared.release_atomic(move engine_wrong)
+        defer std.sync.Shared.release_mutex(move waiting_lock)
+        defer stats.release()
+        defer eng_stop.release()
+
+        let timing = EngineListenerTiming.production()
+        timing.next_block_ms = 50u64
+        let th_opt = start_live_engine_results_listener_with_timing(
+            cfg, timing, .None, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock,
+            first_words_lock, engine_wrong, waiting_lock, .None, stats, eng_stop,
+        )
+        assert th_opt is .Some(_)
+
+        // 1. Wait for engine-listener to ingest block `s1` and record engine witness vote.
+        let dl1 = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+        while std.sys.Clock.now() < dl1 {
+            if stats.snapshot().blocks_heard >= 1u64 { break }
+            er_sleep_ms(15u64)
+        }
+        assert stats.snapshot().blocks_heard == 1u64
+
+        // 2. 1 external peer corroborates `s1` -> settles `s1`!
+        hist_lock.with_mutex { mut h =>
+            let _ = h.record_peer_block("http://198.51.100.11:8899", s1, bh1, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig1), err_json: .None },
+            ])
+            h.refresh_settled()
+            assert h.settled_slot() == s1
+        }
+
+        // 3. Simulate `LayerWorker` applying layer `base_slot -> s1` and swapping `stores_cell` + `meta_cell`!
+        let _ = try store.apply_layer(accounts.LayerBatch {
+            base_slot,
+            slot: s1,
+            changes: [
+                accounts.AccountChange {
+                    key: payer,
+                    account: .Some(codec.StoredAccount { lamports: 1_970_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+                accounts.AccountChange {
+                    key: recip,
+                    account: .Some(codec.StoredAccount { lamports: 125_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+            ],
+            expected_lthash: .None,
+        })
+        let new_av = store.view()
+        if (try index.IndexStore.open(std.path.join(dir, "index"))) is .Ok(idx2) {
+            let new_iv = idx2.snapshot_view()
+            let new_lth_hex = proof.encode_hex(store.lthash().checksum())
+            stores_cell.swap(StoreViews {
+                acct_view: move new_av,
+                idx_view: move new_iv,
+                lthash_hex: move new_lth_hex,
+            })
+        } else {
+            assert false
+        }
+
+        let next_mv = chain_lock.with_mutex { mut cm =>
+            cm.exact.exact_slot = s1
+            cm.mirror.exact_slot = s1
+            cm.mirror.base_slot = base_slot
+            cm.mirror.full_slot = base_slot
+            cm.mirror.generation += 1u64
+            cm.mirror.spares.clear()
+            cm.store_exact_slot = s1
+            cm.settled_slot = s1
+            snapshot_chain_meta_view(mut cm)
+        }
+        meta_cell.swap(move next_mv)
+
+        // 4. Wait for `"engine-listener"`'s built-in Judge watcher to judge `(base_slot, s1]` automatically!
+        let dl2 = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+        while std.sys.Clock.now() < dl2 {
+            if stats.snapshot().windows_judged >= 1u64 { break }
+            er_sleep_ms(15u64)
+        }
+
+        let snap2 = stats.snapshot()
+        assert snap2.windows_judged >= 1u64
+        assert snap2.windows_wrong == 0u64
+        assert snap2.txs_persisted == 1u64
+        assert !is_engine_wrong_atomic(engine_wrong)
+
+        // Verify `HistoryStore.get_effects` and `LastWindow` were automatically updated!
+        let eff_stored: Option<history.TxEffect> = hist_lock.with_mutex { h =>
+            match try h.get_effects(s1, 0u32) { .Ok(v) => move v, .Err(_) => .None }
+        }
+        assert eff_stored is .Some(eff)
+            && eff.verified
+            && eff.post_balances == [1_970_000u64, 125_000u64, 1u64]
+
+        let mv_after = meta_cell.load()
+        mv_after.with { mv =>
+            assert mv.last_window.from == base_slot
+            assert mv.last_window.to == s1
+            assert mv.last_window.transactions == 1u64
+            assert mv.last_window.told == 1u64
+        }
+        std.sync.Shared.release(move mv_after)
+
+        eng_stop.trigger()
+        mock_stop.trigger()
+        er_join_opt_thread(move th_opt)
+        er_join_opt_thread(move mock_th)
+    }
+}
+
+// ============================================================================
+// Test 9: `EngineWaitingFrames` `max_bytes` Eviction & Post-Retraction `newest_slot()`
+// ============================================================================
+
+priv fn er_mk_head(sl: u64, wf: u64) -> tap.EngineFrameHead {
+    tap.EngineFrameHead { checked_up_to: 90u64, wrong_from: wf, version: 2u8, slot: sl }
+}
+
+test "live_engine_results_waiting_frames_max_bytes_and_retraction_newest_slot" {
+    let q = EngineWaitingFrames.new(25u64)
+
+    q.put(er_mk_head(100u64, 0u64), Vec.filled(10u64, 1u8))
+    q.put(er_mk_head(101u64, 0u64), Vec.filled(10u64, 2u8))
+    assert q.len() == 2u64
+    assert q.total_bytes() == 20u64
+    assert q.newest_slot() == 101u64
+
+    // Adding slot 102 (10 bytes -> 30 > max_bytes=25) evicts oldest slot 100!
+    q.put(er_mk_head(102u64, 0u64), Vec.filled(10u64, 3u8))
+    assert !q.contains(100u64)
+    assert q.contains(101u64)
+    assert q.contains(102u64)
+    assert q.total_bytes() == 20u64
+    assert q.newest_slot() == 102u64
+
+    // Retraction at slot 103 with `wrong_from = 102` drops 102 and 103 -> `newest_slot()` MUST fall back to 101!
+    q.put(er_mk_head(103u64, 102u64), Vec.filled(10u64, 4u8))
+    assert q.contains(101u64)
+    assert !q.contains(102u64)
+    assert !q.contains(103u64)
+    assert q.is_retracted(102u64)
+    assert q.is_retracted(103u64)
+    assert q.newest_slot() == 101u64
+
+    // `drop_up_to(101)` empties the buffer -> `newest_slot()` MUST become 0!
+    q.drop_up_to(101u64)
+    assert q.len() == 0u64
+    assert q.total_bytes() == 0u64
+    assert q.newest_slot() == 0u64
+
+    // `take_up_to` accurately maintains `newest_slot()` when partial vs empty.
+    q.put(er_mk_head(200u64, 0u64), Vec.filled(10u64, 5u8))
+    q.put(er_mk_head(201u64, 0u64), Vec.filled(10u64, 6u8))
+    assert q.newest_slot() == 201u64
+    let taken1 = q.take_up_to(200u64)
+    assert taken1.len() == 1u64
+    assert q.newest_slot() == 201u64
+    let taken2 = q.take_up_to(201u64)
+    assert taken2.len() == 1u64
+    assert q.newest_slot() == 0u64
+
+    // A single oversized frame (> max_bytes) is immediately evicted -> `newest_slot() == 0`.
+    q.put(er_mk_head(300u64, 0u64), Vec.filled(30u64, 7u8))
+    assert q.len() == 0u64
+    assert q.total_bytes() == 0u64
+    assert q.newest_slot() == 0u64
+}
+
+// ============================================================================
+// Test 10: Chunked HTTP Framing, `> 64 MiB` Content-Length Rejection, Case-Insensitive localhost
+// ============================================================================
+
+priv linear struct RawChunkServerArg {
+    listener: std.os.Fd
+    chunked_body: Vec<u8>
+    plain_body: Vec<u8>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_raw_chunk_arg(move a: RawChunkServerArg) needs { std.sys.Net } {
+    let RawChunkServerArg { listener, chunked_body: _, plain_body: _, stop_flag } = move a
+    std.sys.Net.close_quiet(move listener)
+    stop_flag.release()
+}
+
+priv fn er_encode_chunked_response(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256u64)
+    out.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    let pos: u64 = 0u64
+    let part: u64 = 0u64
+    while pos < body.len() {
+        let step = std.num.min(29u64, body.len() - pos)
+        let hex = std.bytes.Bytes.new()
+        let v = step
+        let digits: Vec<u8> = []
+        while v > 0u64 {
+            let d = (v & 0xfu64).to_u8()
+            let ch = if d < 10u8 { '0' + d } else { 'a' + (d - 10u8) }
+            digits.push(ch)
+            v = v >> 4u64
+        }
+        let di = digits.len()
+        while di > 0u64 {
+            di -= 1u64
+            hex.push_byte(digits[di])
+        }
+        out.push_bytes(hex.view_of())
+        if part == 0u64 {
+            out.push_str(";ext=abc")
+        }
+        out.push_str("\r\n")
+        out.push_bytes(body[pos..(pos + step)])
+        out.push_str("\r\n")
+        pos += step
+        part += 1u64
+    }
+    out.push_str("0\r\nX-Trailer: ok\r\n\r\n")
+    out.into_vec()
+}
+
+priv fn raw_chunk_server_entry(move arg: RawChunkServerArg) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let RawChunkServerArg { listener, chunked_body, plain_body, stop_flag } = move arg
+    defer std.sys.Net.close_quiet(move listener)
+    defer stop_flag.release()
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let served: u64 = 0u64
+
+    while !stop_flag.is_stopped() {
+        match try std.sys.Net.accept(listener) {
+            .Ok(cfd) => {
+                let inbox = std.bytes.Bytes.with_capacity(512u64)
+                let _ = try std.sys.Net.recv_upto(cfd, mut inbox, 2_048u64)
+                let req_str = try { std.bytes.to_str(inbox.view_of())? } catch { _ => "" }
+                let asked = er_parse_asked_slot(req_str) ?? 0u64
+                if asked == 10u64 {
+                    // Send multi-chunk HTTP response in fragmented TCP writes to exercise incremental scan!
+                    let wire = er_encode_chunked_response(chunked_body.view_of())
+                    let wpos: u64 = 0u64
+                    while wpos < wire.len() {
+                        let piece = std.num.min(37u64, wire.len() - wpos)
+                        let seg = std.bytes.Bytes.from_vec(wire[wpos..(wpos + piece)].to_vec())
+                        let _ = try std.sys.Net.send_from(cfd, seg, 0u64)
+                        wpos += piece
+                        er_sleep_ms(3u64)
+                    }
+                } else if asked == 20u64 {
+                    // Send > 64 MiB Content-Length header without body (must reject pre-allocation!).
+                    let hdr = std.bytes.Bytes.new()
+                    hdr.push_str(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\nConnection: close\r\n\r\n",
+                    )
+                    let _ = try std.sys.Net.send_from(cfd, hdr, 0u64)
+                } else {
+                    let wire = er_build_http_resp("200 OK", "", plain_body.view_of())
+                    let seg = std.bytes.Bytes.from_vec(move wire)
+                    let _ = try std.sys.Net.send_from(cfd, seg, 0u64)
+                }
+                std.sys.Net.close_quiet(move cfd)
+                served += 1u64
+            },
+            .Err(_) => er_sleep_ms(3u64),
+        }
+    }
+    served
+}
+
+test "live_engine_results_chunked_http_oversized_content_length_and_localhost_ci" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("chunked_http")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let sig_c = er_test_sig(11u64, 0u32)
+        let bh_c = er_test_key(0x22u8, 11u64)
+        let eff_c = er_make_bres_effect(0u32, 100_000u64, 0u64, 95_000u64, 0u64, 5_000u64, .None, .Some([b"Program log: chunked".to_vec()]))
+        let bres_chunked = tap.encode_bres_frame(2u8, 10u64, 0u64, 11u64, 10u64, bh_c, [(sig_c, eff_c)])
+
+        let sig_p = er_test_sig(31u64, 0u32)
+        let bh_p = er_test_key(0x22u8, 31u64)
+        let eff_p = er_make_bres_effect(0u32, 100_000u64, 0u64, 95_000u64, 0u64, 5_000u64, .None, .Some([b"Program log: localhost".to_vec()]))
+        let bres_plain = tap.encode_bres_frame(2u8, 30u64, 0u64, 31u64, 30u64, bh_p, [(sig_p, eff_p)])
+
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 },
+        ) {
+            .Ok(fd) => move fd,
+            .Err(_) => { assert false; return },
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(_) => { std.sys.Net.close_quiet(move listener); assert false; return },
+        }
+
+        let stop = evloop.StopFlag.new()
+        let arg = RawChunkServerArg {
+            listener: move listener,
+            chunked_body: move bres_chunked,
+            plain_body: move bres_plain,
+            stop_flag: stop.share(),
+        }
+        let srv_th: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(
+            move arg,
+            std.sys.Thread.Options { name: .Some("raw-chunk-srv"), stack_bytes: .None },
+            raw_chunk_server_entry,
+        ) {
+            .Ok(t) => .Some(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                release_raw_chunk_arg(move ret)
+                assert false
+                .None
+            },
+        }
+
+        let ep = match parse_engine_node_url("http://127.0.0.1:${port}") {
+            .Ok(e) => move e,
+            .Err(_) => { assert false; EngineEndpoint { host: "127.0.0.1", port, base_path: "" } },
+        }
+
+        // 1. Fragmented multi-chunk HTTP/1.1 response with extension + trailer succeeds!
+        let r_chunk = fetch_engine_results_one_nonblocking(ep, 10u64, "", EngineListenerTiming.production(), stop)
+        assert r_chunk is .Found { block } && block.head.slot == 11u64
+
+        // 2. Content-Length > 64 MiB is rejected pre-allocation!
+        let r_big = fetch_engine_results_one_nonblocking(ep, 20u64, "", EngineListenerTiming.production(), stop)
+        match r_big {
+            .Error { msg } => assert (try msg.find("64 MiB")).is_ok(),
+            _ => assert false,
+        }
+
+        // 3. Case-insensitive `"http://LOCALHOST:<port>"` resolves & fetches cleanly!
+        let ep_ci = match parse_engine_node_url("http://LOCALHOST:${port}") {
+            .Ok(e) => move e,
+            .Err(_) => { assert false; EngineEndpoint { host: "LOCALHOST", port, base_path: "" } },
+        }
+        let r_ci = fetch_engine_results_one_nonblocking(ep_ci, 30u64, "", EngineListenerTiming.production(), stop)
+        assert r_ci is .Found { block } && block.head.slot == 31u64
+
+        stop.trigger()
+        er_join_opt_thread(move srv_th)
+        stop.release()
+
+        // 4. Invalid NODE_URL returns `.None` AND marks `fw.judged_slot() == std.u64.MAX`!
+        let (_store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, 100u64, [])?
+        let cfg_bad = ServerConfig.default_with_dir(dir)
+        cfg_bad.node_url = "https://127.0.0.1:${port}"
+        cfg_bad.state_effects = true
+        let fw_bad = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let ew_bad = std.sync.Shared.new_atomic(0u64)
+        let w_bad = std.sync.Shared.new_mutex(EngineWaitingFrames.new(1_048_576u64))
+        let st_bad = EngineListenerStats.new()
+        let stop2 = evloop.StopFlag.new()
+        let bad_th = start_live_engine_results_listener(
+            cfg_bad, .None, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock,
+            fw_bad, ew_bad, w_bad, .None, st_bad, stop2,
+        )
+        let is_none = bad_th is .None
+        er_join_opt_thread(move bad_th)
+        assert is_none
+        assert fw_bad.with_mutex { fw => fw.judged_slot() == std.u64.MAX }
+
+        stores_cell.release()
+        meta_cell.release()
+        std.sync.Shared.release_mutex(move hist_lock)
+        std.sync.Shared.release_mutex(move hist_write_lock)
+        std.sync.Shared.release_mutex(move chain_lock)
+        std.sync.Shared.release_mutex(move fw_bad)
+        std.sync.Shared.release_atomic(move ew_bad)
+        std.sync.Shared.release_mutex(move w_bad)
+        st_bad.release()
+        stop2.release()
+    }
+}
+
+// ============================================================================
+// Test 11: `apply_engine_results_notify` gRPC Commitment Isolation & Dedup
+// ============================================================================
+
+priv fn er_make_grpc_stream_for_commitment(commitment: i32, since_slot: u64) -> streams.GrpcResultStream {
+    let req = streams.GrpcSubscribeRequest {
+        commitment: .Some(commitment),
+        transactions_status: [
+            ("st", streams.GrpcTxFilterReq { vote: .Some(false), failed: .Some(false) }),
+        ],
+    }
+    let sess = streams.GrpcStreamSession.with_since(since_slot, 1_000_000_000u64)
+    let _ = try sess.apply_request_bytes(streams.encode_subscribe_request(req).view_of(), 1_000_000_000u64)
+    streams.GrpcResultStream.new(move sess, since_slot)
+}
+
+priv fn er_make_live_tx_event(slot: u64, rank: u32, sig: codec.Signature, payer: codec.Key) -> streams.LiveTxEvent {
+    let recip = er_test_key(0x55u8, rank.to_u64() + 1u64)
+    let raw = er_make_transfer_tx(sig, payer, recip, er_test_key(0x20u8, slot - 1u64), 1_000u64)
+    streams.LiveTxEvent {
+        signature: sig,
+        slot,
+        rank,
+        err: .None,
+        result_known: true,
+        logs_known: true,
+        mentions: [payer, recip, codec.SYSTEM_PROGRAM_ID],
+        logs: ["Program log: ok"],
+        is_vote: false,
+        raw_tx: move raw,
+        fee: 5_000u64,
+        pre_balances: [100_000u64, 0u64, 1u64],
+        post_balances: [94_000u64, 1_000u64, 1u64],
+        loaded_writable: [],
+        loaded_readonly: [],
+        compute_units: .Some(450u64),
+    }
+}
+
+priv fn er_make_empty_live_block(slot: u64) -> streams.LiveBlockEvent {
+    streams.LiveBlockEvent {
+        slot,
+        parent_slot: slot - 1u64,
+        blockhash: codec.key_to_base58(er_test_key(0x20u8, slot)),
+        parent_blockhash: codec.key_to_base58(er_test_key(0x20u8, slot - 1u64)),
+        block_time: .Some(1_760_000_000i64),
+        block_height: .Some(slot),
+        tx_count: 2u32,
+        signatures: [],
+        is_backfill: false,
+    }
+}
+
+test "live_engine_results_notify_grpc_commitment_isolation_and_dedup" {
+    let payer = er_test_key(0x41u8, 1u64)
+    let hub = streams.SubscriptionHub.new()
+
+    // Register 3 WebSocket `logsSubscribe` clients: Processed, Confirmed, Finalized.
+    let ws_proc = match try hub.register_socket("127.0.0.1") { .Ok(id) => id, .Err(_) => { assert false; 0u64 } }
+    let ws_conf = match try hub.register_socket("127.0.0.2") { .Ok(id) => id, .Err(_) => { assert false; 0u64 } }
+    let ws_fin = match try hub.register_socket("127.0.0.3") { .Ok(id) => id, .Err(_) => { assert false; 0u64 } }
+    let _ = try hub.handle_ws_text(ws_proc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"logsSubscribe\",\"params\":[\"all\",{\"commitment\":\"processed\"}]}")
+    let _ = try hub.handle_ws_text(ws_conf, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"logsSubscribe\",\"params\":[\"all\",{\"commitment\":\"confirmed\"}]}")
+    let _ = try hub.handle_ws_text(ws_fin, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"logsSubscribe\",\"params\":[\"all\",{\"commitment\":\"finalized\"}]}")
+    let _ = hub.drain_client_messages(ws_proc)
+    let _ = hub.drain_client_messages(ws_conf)
+    let _ = hub.drain_client_messages(ws_fin)
+
+    // Create 3 gRPC streams: [0]=PROCESSED, [1]=CONFIRMED, [2]=FINALIZED.
+    let g_streams: Vec<streams.GrpcResultStream> = [
+        er_make_grpc_stream_for_commitment(streams.GRPC_COMMITMENT_PROCESSED, 500u64),
+        er_make_grpc_stream_for_commitment(streams.GRPC_COMMITMENT_CONFIRMED, 500u64),
+        er_make_grpc_stream_for_commitment(streams.GRPC_COMMITMENT_FINALIZED, 500u64),
+    ]
+    let tracker = streams.StreamResultsTracker.new(500u64)
+
+    let sig0 = er_test_sig(501u64, 0u32)
+    let sig1 = er_test_sig(501u64, 1u32)
+
+    // 1. `.AtOnceBlock` for slot 501 (rank 0): ONLY PROCESSED receives it!
+    apply_engine_results_notify(
+        mut hub,
+        mut g_streams,
+        mut tracker,
+        EngineResultsNotify.AtOnceBlock {
+            slot: 501u64,
+            block: er_make_empty_live_block(501u64),
+            txs: [er_make_live_tx_event(501u64, 0u32, sig0, payer)],
+            sig_errs: [(sig0, .None)],
+            places: [0u32],
+        },
+        2_000_000_000u64,
+    )
+    assert g_streams[0].drain_updates().len() == 1u64 // PROCESSED got rank 0
+    assert g_streams[1].drain_updates().is_empty()   // CONFIRMED MUST NOT receive AtOnceBlock!
+    assert g_streams[2].drain_updates().is_empty()   // FINALIZED MUST NOT receive AtOnceBlock!
+    assert hub.drain_client_messages(ws_proc).len() == 1u64
+    assert hub.drain_client_messages(ws_conf).is_empty()
+    assert hub.drain_client_messages(ws_fin).is_empty()
+
+    // 2. `.CertainBlock` (`is_finalized: false`) for slot 501 with ranks 0 & 1:
+    //    - PROCESSED deduplicates rank 0 and receives ONLY rank 1 (1 update)!
+    //    - CONFIRMED receives BOTH ranks 0 & 1 (2 updates)!
+    //    - FINALIZED receives 0 updates because `is_finalized == false`!
+    apply_engine_results_notify(
+        mut hub,
+        mut g_streams,
+        mut tracker,
+        EngineResultsNotify.CertainBlock {
+            slot: 501u64,
+            is_finalized: false,
+            block: er_make_empty_live_block(501u64),
+            txs: [
+                er_make_live_tx_event(501u64, 0u32, sig0, payer),
+                er_make_live_tx_event(501u64, 1u32, sig1, payer),
+            ],
+        },
+        3_000_000_000u64,
+    )
+    assert g_streams[0].drain_updates().len() == 1u64 // rank 0 deduplicated; only rank 1 delivered!
+    assert g_streams[1].drain_updates().len() == 2u64 // CONFIRMED got both
+    assert g_streams[2].drain_updates().is_empty()   // FINALIZED blocked on non-finalized!
+    assert hub.drain_client_messages(ws_proc).len() == 1u64
+    assert hub.drain_client_messages(ws_conf).len() == 2u64
+    assert hub.drain_client_messages(ws_fin).is_empty()
+
+    // 3. Re-sending `.AtOnceBlock` for already-passed slot 501 delivers 0 to all streams!
+    apply_engine_results_notify(
+        mut hub,
+        mut g_streams,
+        mut tracker,
+        EngineResultsNotify.AtOnceBlock {
+            slot: 501u64,
+            block: er_make_empty_live_block(501u64),
+            txs: [er_make_live_tx_event(501u64, 0u32, sig0, payer)],
+            sig_errs: [(sig0, .None)],
+            places: [0u32],
+        },
+        4_000_000_000u64,
+    )
+    assert g_streams[0].drain_updates().is_empty()
+    assert g_streams[1].drain_updates().is_empty()
+    assert g_streams[2].drain_updates().is_empty()
+
+    // 4. Unwanted `.AtOnceBlock` (only CONFIRMED + FINALIZED streams) sets `note_unwanted(502)`,
+    //    then `.CertainBlock { is_finalized: true }` delivers to CONFIRMED + FINALIZED (NOT late PROCESSED)!
+    let hub2 = streams.SubscriptionHub.new()
+    let g_no_proc: Vec<streams.GrpcResultStream> = [
+        er_make_grpc_stream_for_commitment(streams.GRPC_COMMITMENT_CONFIRMED, 500u64),
+        er_make_grpc_stream_for_commitment(streams.GRPC_COMMITMENT_FINALIZED, 500u64),
+    ]
+    let sig502 = er_test_sig(502u64, 0u32)
+    apply_engine_results_notify(
+        mut hub2,
+        mut g_no_proc,
+        mut tracker,
+        EngineResultsNotify.AtOnceBlock {
+            slot: 502u64,
+            block: er_make_empty_live_block(502u64),
+            txs: [er_make_live_tx_event(502u64, 0u32, sig502, payer)],
+            sig_errs: [(sig502, .None)],
+            places: [0u32],
+        },
+        5_000_000_000u64,
+    )
+    assert g_no_proc[0].drain_updates().is_empty()
+    assert g_no_proc[1].drain_updates().is_empty()
+
+    // Late PROCESSED stream joins before CertainBlock(502, is_finalized: true):
+    g_no_proc.push(er_make_grpc_stream_for_commitment(streams.GRPC_COMMITMENT_PROCESSED, 500u64))
+    apply_engine_results_notify(
+        mut hub2,
+        mut g_no_proc,
+        mut tracker,
+        EngineResultsNotify.CertainBlock {
+            slot: 502u64,
+            is_finalized: true,
+            block: er_make_empty_live_block(502u64),
+            txs: [er_make_live_tx_event(502u64, 0u32, sig502, payer)],
+        },
+        6_000_000_000u64,
+    )
+    assert g_no_proc[0].drain_updates().len() == 1u64 // CONFIRMED got it
+    assert g_no_proc[1].drain_updates().len() == 1u64 // FINALIZED got it (is_finalized == true!)
+    assert g_no_proc[2].drain_updates().is_empty()    // Late PROCESSED skipped via `note_unwanted`!
+
+    // 5. Votor finalized-slot helper respects override and 32-slot fallback cleanly.
+    assert resolve_results_finalized_slot(1_000u64, 0u64) == 1_000u64 - streams.FINALIZED_DEPTH_SLOTS
+    assert resolve_results_finalized_slot(1_000u64, 995u64) == 995u64
+    assert resolve_results_finalized_slot(1_000u64, 1_050u64) == 1_000u64
+}
+
+// ============================================================================
+// Test 12: No False-Positive `engine_wrong` (`INCINERATOR_ID`, Epoch Boundary,
+//          Unsettled Zero-Fee Failed Tx), Contradiction Stickiness, & `covers_all()`
+// ============================================================================
+
+test "live_engine_results_no_false_positive_incinerator_epoch_zero_fee_and_contradiction_sticky" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("no_false_pos")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        // Cross an exact epoch boundary: `prev_slot = SLOTS_PER_EPOCH - 1`, `s1 = SLOTS_PER_EPOCH`!
+        let prev_slot = tap.SLOTS_PER_EPOCH - 1u64
+        let s1 = tap.SLOTS_PER_EPOCH
+        let bh0 = er_test_key(0x31u8, prev_slot)
+        let bh1 = er_test_key(0x31u8, s1)
+
+        let payer_inc = er_test_key(0x61u8, 1u64)
+        let payer_stk = er_test_key(0x61u8, 2u64)
+        let stake_acct = er_test_key(0x61u8, 3u64)
+        let payer_zero = er_test_key(0x61u8, 4u64)
+        let recip_zero = er_test_key(0x61u8, 5u64)
+        let payer_ok = er_test_key(0x61u8, 6u64)
+        let recip_ok = er_test_key(0x61u8, 7u64)
+
+        let (store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, prev_slot - 1u64, [
+                (payer_inc, 1_000_000u64),
+                (payer_stk, 1_000_000u64),
+                (payer_zero, 500_000u64),
+                (recip_zero, 0u64),
+                (payer_ok, 1_000_000u64),
+                (recip_ok, 20_000u64),
+            ])?
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        // Seed `stake_acct` owned by `STAKE_PROGRAM_ID` at `prev_slot` via a real layer!
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: prev_slot - 1u64,
+            slot: prev_slot,
+            changes: [
+                accounts.AccountChange {
+                    key: stake_acct,
+                    account: .Some(codec.StoredAccount {
+                        lamports: 2_000_000u64,
+                        owner: codec.STAKE_PROGRAM_ID,
+                        executable: false,
+                        rent_epoch: 0u64,
+                        data: [],
+                    }),
+                },
+            ],
+            expected_lthash: .None,
+        })?
+        let prev_view = store.view()
+        assert (try prev_view.get(stake_acct)) is .Ok(.Some(_))
+        let prev_exact = tap.ExactState.new(prev_slot, prev_slot - 1u64)
+        prev_exact.register_account_owner(stake_acct, codec.STAKE_PROGRAM_ID)
+        assert prev_exact.covers_all()
+
+        // MAJOR 7 + MINOR 1 check: `eng_lookup_stand` MUST return `.None` when `!covers_all()`
+        // BOTH for an absent key AND when a row exists in `prev_view`!
+        let partial_ex = tap.ExactState.new(prev_slot, 0u64)
+        assert !partial_ex.covers_all()
+        assert partial_ex.full_slot_value() == 0u64
+        let absent_key = er_test_key(0x99u8, 999u64)
+        let st_partial_absent = eng_lookup_stand(absent_key, prev_view, partial_ex)
+        assert st_partial_absent is .None
+        let st_partial_existing = eng_lookup_stand(payer_inc, prev_view, partial_ex)
+        assert st_partial_existing is .None
+        let st_full_absent = eng_lookup_stand(absent_key, prev_view, prev_exact)
+        assert st_full_absent == .Some(tap.Stand.empty())
+        let st_full_existing = eng_lookup_stand(payer_inc, prev_view, prev_exact)
+        assert st_full_existing == .Some(tap.Stand.sol(1_000_000u64))
+
+        let sig0 = er_test_sig(s1, 0u32)
+        let sig1 = er_test_sig(s1, 1u32)
+        let sig2 = er_test_sig(s1, 2u32)
+        let sig3 = er_test_sig(s1, 3u32)
+
+        let raw0 = er_make_transfer_tx(sig0, payer_inc, codec.INCINERATOR_ID, bh0, 10_000u64)
+        let raw1 = er_make_transfer_tx(sig1, payer_stk, stake_acct, bh0, 10_000u64)
+        let raw2 = er_make_transfer_tx(sig2, payer_zero, recip_zero, bh0, 10_000u64)
+        let raw3 = er_make_transfer_tx(sig3, payer_ok, recip_ok, bh0, 15_000u64)
+
+        hist_lock.with_mutex { mut h =>
+            er_record_block(mut h, prev_slot, prev_slot - 1u64, bh0, [])
+            er_record_block(mut h, s1, prev_slot, bh1, [
+                (0u32, sig0, raw0),
+                (1u32, sig1, raw1),
+                (2u32, sig2, raw2),
+                (3u32, sig3, raw3),
+            ])
+            // Settle tx 0, 1, 3 (`Ok`) with 2 witnesses; leave tx 2 UNSETTLED (`.Unknown`) for zero-fee check!
+            let _ = h.record_peer_block("http://198.51.100.21:8899", s1, bh1, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig0), err_json: .None },
+                history.ToldEnding { rank: 1u32, sig_prefix: er_sig_prefix20(sig1), err_json: .None },
+                history.ToldEnding { rank: 3u32, sig_prefix: er_sig_prefix20(sig3), err_json: .None },
+            ])
+            let _ = h.record_peer_block("http://203.0.113.22:8899", s1, bh1, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig0), err_json: .None },
+                history.ToldEnding { rank: 1u32, sig_prefix: er_sig_prefix20(sig1), err_json: .None },
+                history.ToldEnding { rank: 3u32, sig_prefix: er_sig_prefix20(sig3), err_json: .None },
+            ])
+            h.refresh_settled()
+        }
+
+        // Engine effects:
+        // - tx 0: sends 10_000 to INCINERATOR_ID (chain later burns INCINERATOR_ID to 0!)
+        // - tx 1: sends 10_000 to stake_acct (chain later adds +77_777 epoch reward!)
+        // - tx 2: UNSETTLED pre-exec zero-fee failed tx (`"AccountNotFound"`, fee = 0, before == after!)
+        // - tx 3: honest transfer `payer_ok -> recip_ok`
+        let eff0 = er_make_bres_effect(0u32, 1_000_000u64, 0u64, 985_000u64, 10_000u64, 5_000u64, .None, .Some([b"Program log: inc".to_vec()]))
+        let eff1 = er_make_bres_effect(1u32, 1_000_000u64, 2_000_000u64, 985_000u64, 2_010_000u64, 5_000u64, .None, .Some([b"Program log: stk".to_vec()]))
+        let eff2 = er_make_bres_effect(2u32, 500_000u64, 0u64, 500_000u64, 0u64, 0u64, .Some("\"AccountNotFound\""), .None)
+        let eff3 = er_make_bres_effect(3u32, 1_000_000u64, 20_000u64, 980_000u64, 35_000u64, 5_000u64, .None, .Some([b"Program log: honest".to_vec()]))
+        let bres1 = tap.encode_bres_frame(2u8, prev_slot, 0u64, s1, prev_slot, bh1, [
+            (sig0, eff0),
+            (sig1, eff1),
+            (sig2, eff2),
+            (sig3, eff3),
+        ])
+
+        let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let engine_wrong = std.sync.Shared.new_atomic(0u64)
+        let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let no_notify: Option<evloop.WakingSink<EngineResultsNotify>> = .None
+        let no_stats: Option<EngineListenerStats> = .None
+        defer std.sync.Shared.release_mutex(move first_words_lock)
+        defer std.sync.Shared.release_atomic(move engine_wrong)
+        defer std.sync.Shared.release_mutex(move waiting_lock)
+        defer eng_release_opt_notify(move no_notify)
+        defer eng_release_opt_stats(move no_stats)
+
+        // Apply layer at `s1`:
+        // - INCINERATOR_ID burned to 0 by runtime!
+        // - stake_acct received +77_777 epoch reward (ends at 2_087_777 instead of 2_010_000)!
+        // - payer_ok = 980_000, recip_ok = 35_000!
+        let _ = try store.apply_layer(accounts.LayerBatch {
+            base_slot: prev_slot,
+            slot: s1,
+            changes: [
+                accounts.AccountChange {
+                    key: payer_inc,
+                    account: .Some(codec.StoredAccount { lamports: 985_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+                accounts.AccountChange {
+                    key: codec.INCINERATOR_ID,
+                    account: .None,
+                },
+                accounts.AccountChange {
+                    key: payer_stk,
+                    account: .Some(codec.StoredAccount { lamports: 985_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+                accounts.AccountChange {
+                    key: stake_acct,
+                    account: .Some(codec.StoredAccount { lamports: 2_087_777u64, owner: codec.STAKE_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+                accounts.AccountChange {
+                    key: payer_ok,
+                    account: .Some(codec.StoredAccount { lamports: 980_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+                accounts.AccountChange {
+                    key: recip_ok,
+                    account: .Some(codec.StoredAccount { lamports: 35_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+            ],
+            expected_lthash: .None,
+        })
+        let new_view = store.view()
+        let new_exact = tap.ExactState.new(s1, prev_slot)
+        new_exact.register_account_owner(stake_acct, codec.STAKE_PROGRAM_ID)
+        assert new_exact.covers_all()
+
+        // MINOR 14 check: with 0 waiting frames, Judge short-circuits cleanly (`blocks == 0`)!
+        let rep_empty = judge_engine_results_on_layer(
+            prev_slot, prev_view, prev_exact, s1, new_view, new_exact,
+            waiting_lock, hist_lock, hist_write_lock, chain_lock, meta_cell,
+            first_words_lock, engine_wrong, no_notify, no_stats,
+        )
+        assert rep_empty.hole is .None
+        assert rep_empty.blocks == 0u64
+        assert first_words_lock.with_mutex { fw => fw.judged_slot() == s1 }
+
+        // Now buffer `bres1` and judge the real epoch-crossing window!
+        let h1 = tap.parse_engine_frame_head(bres1.view_of())?
+        let p1 = pack.zstd_compress(bres1.view_of(), 1)?
+        waiting_lock.with_mutex { mut w => w.put(h1, move p1) }
+
+        let rep = judge_engine_results_on_layer(
+            prev_slot, prev_view, prev_exact, s1, new_view, new_exact,
+            waiting_lock, hist_lock, hist_write_lock, chain_lock, meta_cell,
+            first_words_lock, engine_wrong, no_notify, no_stats,
+        )
+        assert rep.hole is .None
+        assert rep.other_sum == 0u64        // unsettled zero-fee failed tx MUST NOT increment other_sum!
+        assert rep.other_result == 0u64
+        assert rep.no_result == 1u64
+        assert rep.wrong == 0u64
+        assert !rep.engine_flagged_wrong    // INCINERATOR_ID + epoch reward + zero-fee MUST NOT flip engine_wrong!
+        assert !is_engine_wrong_atomic(engine_wrong)
+        assert rep.matched == 1u64          // tx 3 matched & persisted cleanly!
+        assert rep.persisted_effects == 1u64
+        let persisted3: Option<history.TxEffect> = hist_lock.with_mutex { h =>
+            match try h.get_effects(s1, 3u32) { .Ok(v) => move v, .Err(_) => .None }
+        }
+        assert persisted3 is .Some(eff) && eff.verified && eff.post_balances == [980_000u64, 35_000u64, 1u64]
+
+        // Contradiction & Retraction stickiness:
+        // 1. Recording a 2-peer contradiction at `s1 + 5` keeps `has_active_fault() == true`
+        //    and refuses clearing at older slot `s1`!
+        waiting_lock.with_mutex { mut w =>
+            w.note_contradiction(s1 + 5u64)
+            assert w.has_active_fault()
+            assert !w.try_clear_wrong_at(s1)
+            // Recording a newer retraction at `s1 + 10` blocks clearing at `s1 + 8`!
+            w.note_retraction(s1 + 10u64)
+            assert w.has_active_fault()
+            assert !w.try_clear_wrong_at(s1 + 8u64)
+            // Only a clean Judge window covering `>= s1 + 10` can clear both!
+            assert w.try_clear_wrong_at(s1 + 10u64)
+            assert !w.has_active_fault()
+        }
+    }
+}
+
+// ============================================================================
+// Test 13: Batched `put_block_effects_batch`, Mid-Judge `<= 1 s` Shutdown,
+//          Pinned Snapshot Preservation Across Timeout, & Appended ALTs
+// ============================================================================
+
+priv fn er_make_alt_account(keys: [codec.Key]) -> codec.StoredAccount {
+    let data = std.bytes.Bytes.with_capacity(ENG_ALT_HEADER_LEN + keys.len() * 32u64)
+    for _ in 0u64..ENG_ALT_HEADER_LEN { data.push_byte(0u8) }
+    for k in keys { data.push_bytes(k.bytes) }
+    codec.StoredAccount {
+        lamports: 2_000_000u64,
+        owner: codec.ALT_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0u64,
+        data: data.into_vec(),
+    }
+}
+
+/// Builds a minimal V0 Solana wire transaction referencing `alt_key` at writable index `w_idx`.
+priv fn er_make_v0_alt_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    blockhash: codec.Key,
+    alt_key: codec.Key,
+    w_idx: u8,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(1u8) // 1 signature
+    out.push_bytes(sig.bytes)
+    out.push_byte(0x80u8) // V0 message prefix
+    // Header: 1 req sig, 0 ro signed, 1 ro unsigned (SystemProgram)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    // 2 static account keys: [payer, SystemProgram]
+    out.push_byte(2u8)
+    out.push_bytes(payer.bytes)
+    out.push_bytes(codec.SYSTEM_PROGRAM_ID.bytes)
+    // Recent blockhash
+    out.push_bytes(blockhash.bytes)
+    // 1 instruction: SystemProgram Transfer(payer=0 -> alt_writable=2)
+    out.push_byte(1u8)
+    out.push_byte(1u8) // program_id_index = 1 (SystemProgram)
+    out.push_byte(2u8) // 2 accounts: [0, 2]
+    out.push_byte(0u8)
+    out.push_byte(2u8)
+    out.push_byte(12u8)
+    out.push_u32_le(2u32)
+    out.push_u64_le(1_000u64)
+    // 1 address table lookup: alt_key, writable=[w_idx], readonly=[]
+    out.push_byte(1u8)
+    out.push_bytes(alt_key.bytes)
+    out.push_byte(1u8)
+    out.push_byte(w_idx)
+    out.push_byte(0u8)
+    out.into_vec()
+}
+
+test "live_engine_results_batched_effects_persistence_mid_judge_stop_and_pinned_retry" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("batch_pin_stop")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        // A. Direct `HistoryStore.put_block_effects_batch` persists 12 effects in ONE append
+        //    and survives reopen via `HistoryStore.open`!
+        let batch_dir = std.path.join(dir, "batch_hist")
+        let _ = try std.sys.Fs.make_dir_all(batch_dir)
+        let bhist = history.HistoryStore.open(batch_dir, 0u64)?
+        let b_slot = 2_001u64
+        let b_bh = er_test_key(0x71u8, b_slot)
+        let b_payer = er_test_key(0x72u8, 1u64)
+        let b_recip = er_test_key(0x72u8, 2u64)
+        let b_txs: Vec<(u32, codec.Signature, Vec<u8>)> = []
+        let b_items: Vec<(u32, history.TxEffect)> = []
+        for rk in 0u32..12u32 {
+            let s = er_test_sig(b_slot, rk)
+            let raw = er_make_transfer_tx(s, b_payer, b_recip, er_test_key(0x71u8, b_slot - 1u64), 1_000u64)
+            b_txs.push((rk, s, move raw))
+            b_items.push((rk, history.TxEffect {
+                fee: 5_000u64,
+                err_json: .None,
+                pre_balances: [1_000_000u64 - rk.to_u64() * 6_000u64, rk.to_u64() * 1_000u64, 1u64],
+                post_balances: [1_000_000u64 - (rk.to_u64() + 1u64) * 6_000u64, (rk.to_u64() + 1u64) * 1_000u64, 1u64],
+                pre_token_balances_json: "",
+                post_token_balances_json: "",
+                log_messages: .Some(["Program log: batch ${rk}"]),
+                inner_instructions_json: .None,
+                compute_units: .Some(450u64),
+                return_data_json: .None,
+                verified: true,
+            }))
+        }
+        er_record_block(mut bhist, b_slot, b_slot - 1u64, b_bh, b_txs.view_of())
+        let wrote_n = bhist.put_block_effects_batch(b_slot, b_items.view_of())?
+        assert wrote_n == 12u64
+        for rk in 0u32..12u32 {
+            let got = bhist.get_effects(b_slot, rk)?
+            assert got is .Some(e) && e.verified && e.fee == 5_000u64 && e.compute_units == .Some(450u64)
+        }
+        // Reopen from disk and verify ALL 12 batched effects persisted durably!
+        let bhist2 = history.HistoryStore.open(batch_dir, 0u64)?
+        for rk in 0u32..12u32 {
+            let got2 = bhist2.get_effects(b_slot, rk)?
+            assert got2 is .Some(e) && e.verified && e.fee == 5_000u64
+        }
+
+        // B. Strict ALT resolution (MAJOR 2):
+        //    (a) `JustRun` (`eng_resolve_tx_keys_view`) resolves ONLY verified `acct_view` entries,
+        //        returns `.None` cleanly when an ALT was extended after `exact_slot` (never
+        //        fabricating keys from unverified `appended_table_addresses` or double-appending
+        //        into `alt_cache` across repeated calls!), and
+        //    (b) Judge (`eng_resolve_tx_keys_dual_view`) resolves the extended ALT cleanly from
+        //        `new_acct_view` AND falls back to `hist.get_closed_alt` when closed!
+        let alt_dir = std.path.join(dir, "alt_env")
+        let _ = try std.sys.Fs.make_dir_all(alt_dir)
+        let alt_base = 3_000u64
+        let alt_s1 = 3_001u64
+        let alt_s2 = 3_002u64
+        let alt_payer = er_test_key(0x73u8, 1u64)
+        let alt_tbl = er_test_key(0x73u8, 2u64)
+        let alt_k0 = er_test_key(0x73u8, 10u64)
+        let alt_k1 = er_test_key(0x73u8, 11u64)
+        let alt_k2 = er_test_key(0x73u8, 12u64)
+        let (alt_store, alt_sc, alt_mc, alt_hl, alt_hwl, alt_cl) =
+            er_build_test_env(alt_dir, alt_base - 1u64, [(alt_payer, 1_000_000u64)])?
+        defer alt_sc.release()
+        defer alt_mc.release()
+        defer std.sync.Shared.release_mutex(move alt_hl)
+        defer std.sync.Shared.release_mutex(move alt_hwl)
+        defer std.sync.Shared.release_mutex(move alt_cl)
+
+        // Seed 2-entry ALT `[alt_k0, alt_k1]` at `alt_base` (`prev_view`) via a real layer!
+        let _ = alt_store.apply_layer(accounts.LayerBatch {
+            base_slot: alt_base - 1u64,
+            slot: alt_base,
+            changes: [
+                accounts.AccountChange { key: alt_tbl, account: .Some(er_make_alt_account([alt_k0, alt_k1])) },
+            ],
+            expected_lthash: .None,
+        })?
+        let alt_prev_view = alt_store.view()
+        assert (try alt_prev_view.get(alt_tbl)) is .Ok(.Some(_))
+        let alt_ex = tap.ExactState.new(alt_base, alt_base - 1u64)
+        // Even if unverified `record_table_append` recorded `alt_k2` above `exact_slot`,
+        // `JustRun` MUST NOT concatenate it or mutate `alt_cache`!
+        alt_ex.record_table_append(alt_s1, alt_tbl, [alt_k2])
+        let v0_sig_ext = er_test_sig(alt_s1, 0u32)
+        let v0_raw = er_make_v0_alt_tx(v0_sig_ext, alt_payer, er_test_key(0x73u8, alt_base), alt_tbl, 2u8)
+        let v0_sig_ok = er_test_sig(alt_s1, 1u32)
+        let v0_raw_in_bounds = er_make_v0_alt_tx(v0_sig_ok, alt_payer, er_test_key(0x73u8, alt_base), alt_tbl, 1u8)
+
+        let ac1: Map<codec.Key, Option<Vec<codec.Key>>> = Map.new()
+        let res_unver1 = eng_resolve_tx_keys_view(v0_raw.view_of(), alt_prev_view, alt_hl, mut ac1)
+        assert res_unver1 is .None
+        // Cache MUST hold exact 2 verified entries, never extended or double-appended on retry!
+        assert ac1.get_view(alt_tbl) is .Some(.Some(cks1)) && cks1.len() == 2u64
+        let res_unver2 = eng_resolve_tx_keys_view(v0_raw.view_of(), alt_prev_view, alt_hl, mut ac1)
+        assert res_unver2 is .None
+        assert ac1.get_view(alt_tbl) is .Some(.Some(cks2)) && cks2.len() == 2u64
+        // In-bounds index `1` (`alt_k1`) resolves cleanly from the verified cached table!
+        let res_in_bounds = eng_resolve_tx_keys_view(v0_raw_in_bounds.view_of(), alt_prev_view, alt_hl, mut ac1)
+        assert res_in_bounds is .Some((_, all_ok, lw_ok, _)) && lw_ok.len() == 1u64 && lw_ok[0] == alt_k1 && all_ok[2] == alt_k1
+
+        // Now layer `alt_s1` delivers the verified 3-entry extended ALT `[alt_k0, alt_k1, alt_k2]`!
+        // Judge (`eng_resolve_tx_keys_dual_view`) MUST resolve `alt_k2` cleanly from `new_acct_view`!
+        let _ = alt_store.apply_layer(accounts.LayerBatch {
+            base_slot: alt_base,
+            slot: alt_s1,
+            changes: [
+                accounts.AccountChange { key: alt_tbl, account: .Some(er_make_alt_account([alt_k0, alt_k1, alt_k2])) },
+            ],
+            expected_lthash: .None,
+        })?
+        let alt_ext_view = alt_store.view()
+        let ac_ext: Map<codec.Key, Option<Vec<codec.Key>>> = Map.new()
+        let res_dual_ext = eng_resolve_tx_keys_dual_view(v0_raw.view_of(), alt_ext_view, alt_prev_view, alt_hl, mut ac_ext)
+        assert res_dual_ext is .Some((_, all_ext, lw_ext, _)) && lw_ext.len() == 1u64 && lw_ext[0] == alt_k2 && all_ext[2] == alt_k2
+
+        // Now close ALT at `alt_s2` (so `alt_closed_view` lacks `alt_tbl` and `alt_prev_view` has only 2 entries)
+        // while `hist.save_closed_alt` saved all 3 entries `[alt_k0, alt_k1, alt_k2]`!
+        let _ = alt_store.apply_layer(accounts.LayerBatch {
+            base_slot: alt_s1,
+            slot: alt_s2,
+            changes: [
+                accounts.AccountChange { key: alt_tbl, account: .None },
+            ],
+            expected_lthash: .None,
+        })?
+        let alt_closed_view = alt_store.view()
+        alt_hl.with_mutex { mut h =>
+            let _ = try h.save_closed_alt(alt_tbl, [alt_k0, alt_k1, alt_k2])
+        }
+        let ac2: Map<codec.Key, Option<Vec<codec.Key>>> = Map.new()
+        let res_dual = eng_resolve_tx_keys_dual_view(v0_raw.view_of(), alt_closed_view, alt_prev_view, alt_hl, mut ac2)
+        assert res_dual is .Some((_, all_k2, lw2, _)) && lw2.len() == 1u64 && lw2[0] == alt_k2 && all_k2[2] == alt_k2
+
+        // C. Mid-judge `stop_flag` aborts cleanly in <= 1 s, AND live `"engine-judge"` thread
+        //    preserves `prev` across `judge_patience_ms` timeout during a 1-peer outage
+        //    and automatically re-judges & persists once the peer returns!
+        let pin_dir = std.path.join(dir, "pin_retry")
+        let _ = try std.sys.Fs.make_dir_all(pin_dir)
+        let base_slot = 4_000u64
+        let s1 = 4_001u64
+        let payer = er_test_key(0x74u8, 1u64)
+        let recip = er_test_key(0x74u8, 2u64)
+        let bh0 = er_test_key(0x75u8, base_slot)
+        let bh1 = er_test_key(0x75u8, s1)
+        let sig1 = er_test_sig(s1, 0u32)
+        let raw1 = er_make_transfer_tx(sig1, payer, recip, bh0, 30_000u64)
+
+        let (store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(pin_dir, base_slot, [(payer, 2_000_000u64), (recip, 50_000u64)])?
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        hist_lock.with_mutex { mut hist =>
+            er_record_block(mut hist, base_slot, base_slot - 1u64, bh0, [])
+            er_record_block(mut hist, s1, base_slot, bh1, [(0u32, sig1, raw1)])
+        }
+
+        let eff1 = er_make_bres_effect(0u32, 2_000_000u64, 50_000u64, 1_965_000u64, 80_000u64, 5_000u64, .None, .Some([b"Program log: pinned retry".to_vec()]))
+        let bres1 = tap.encode_bres_frame(2u8, base_slot, 0u64, s1, base_slot, bh1, [(sig1, eff1)])
+
+        // C.1: Pre-triggered `stop_flag` aborts `judge_engine_results_on_layer_with_stop` in <= 1 s!
+        let h_pre = tap.parse_engine_frame_head(bres1.view_of())?
+        let p_pre = pack.zstd_compress(bres1.view_of(), 1)?
+        let pre_wait = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let pre_fw = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let pre_ew = std.sync.Shared.new_atomic(0u64)
+        let pre_stop = evloop.StopFlag.new()
+        pre_stop.trigger()
+        pre_wait.with_mutex { mut w => w.put(h_pre, move p_pre) }
+        let no_n: Option<evloop.WakingSink<EngineResultsNotify>> = .None
+        let no_st: Option<EngineListenerStats> = .None
+        let stop_opt: Option<evloop.StopFlag> = .Some(pre_stop.share())
+        let no_vot: Option<std.sync.Shared<std.sync.Atomic<u64>>> = .None
+        let t_abort0 = std.sys.Clock.now()
+        let rep_stop = judge_engine_results_on_layer_with_stop(
+            base_slot, store.view(), tap.ExactState.new(base_slot, base_slot),
+            s1, store.view(), tap.ExactState.new(s1, base_slot),
+            pre_wait, hist_lock, hist_write_lock, chain_lock, meta_cell,
+            pre_fw, pre_ew, no_n, no_st, stop_opt, no_vot,
+        )
+        let abort_ms = (std.sys.Clock.now().saturating_sub(t_abort0)) / 1_000_000u64
+        assert abort_ms <= 1_000u64
+        assert rep_stop.hole is .Some(_)
+        assert pre_wait.with_mutex { w => w.contains(s1) && w.last_judged_exact_slot() == 0u64 }
+        eng_release_opt_notify(move no_n)
+        eng_release_opt_stats(move no_st)
+        eng_release_opt_stop(move stop_opt)
+        eng_release_opt_atomic(move no_vot)
+        std.sync.Shared.release_mutex(move pre_wait)
+        std.sync.Shared.release_mutex(move pre_fw)
+        std.sync.Shared.release_atomic(move pre_ew)
+        pre_stop.release()
+
+        // C.2: Live `"engine-listener"` + dedicated `"engine-judge"` preserves `prev` across
+        //      `judge_patience_ms` timeout while peers are absent, then re-judges once peer returns!
+        let rule = MockEngineRule.new()
+        rule.add_frame(s1, move bres1)
+        let rule_lock = std.sync.Shared.new_mutex(move rule)
+        defer std.sync.Shared.release_mutex(move rule_lock)
+        let mock_stop = evloop.StopFlag.new()
+        defer mock_stop.release()
+        let (port, mock_th) = er_start_mock_engine(rule_lock, mock_stop)
+
+        let cfg = ServerConfig.default_with_dir(pin_dir)
+        cfg.node_url = "http://127.0.0.1:${port}"
+        cfg.state_effects = true
+        let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let engine_wrong = std.sync.Shared.new_atomic(0u64)
+        let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let stats = EngineListenerStats.new()
+        let eng_stop = evloop.StopFlag.new()
+        defer std.sync.Shared.release_mutex(move first_words_lock)
+        defer std.sync.Shared.release_atomic(move engine_wrong)
+        defer std.sync.Shared.release_mutex(move waiting_lock)
+        defer stats.release()
+        defer eng_stop.release()
+
+        let timing = EngineListenerTiming.production()
+        timing.next_block_ms = 30u64
+        timing.judge_look_every_ms = 30u64
+        timing.judge_patience_ms = 80u64
+
+        let th_opt = start_live_engine_results_listener_with_timing(
+            cfg, timing, .None, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock,
+            first_words_lock, engine_wrong, waiting_lock, .None, stats, eng_stop,
+        )
+        assert th_opt is .Some(_)
+
+        // Wait for engine-listener to hear block `s1` (1 witness only -> STILL unsettled!).
+        let dl1 = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+        while std.sys.Clock.now() < dl1 {
+            if stats.snapshot().blocks_heard >= 1u64 { break }
+            er_sleep_ms(15u64)
+        }
+        assert stats.snapshot().blocks_heard == 1u64
+        assert hist_lock.with_mutex { h => h.settled_slot() == base_slot }
+
+        // Publish layer `base_slot -> s1` BEFORE any external peer settles `s1`!
+        let _ = try store.apply_layer(accounts.LayerBatch {
+            base_slot,
+            slot: s1,
+            changes: [
+                accounts.AccountChange {
+                    key: payer,
+                    account: .Some(codec.StoredAccount { lamports: 1_965_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+                accounts.AccountChange {
+                    key: recip,
+                    account: .Some(codec.StoredAccount { lamports: 80_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+            ],
+            expected_lthash: .None,
+        })
+        let new_av = store.view()
+        if (try index.IndexStore.open(std.path.join(pin_dir, "index"))) is .Ok(idx2) {
+            let new_iv = idx2.snapshot_view()
+            let new_lth_hex = proof.encode_hex(store.lthash().checksum())
+            stores_cell.swap(StoreViews { acct_view: move new_av, idx_view: move new_iv, lthash_hex: move new_lth_hex })
+        } else {
+            assert false
+        }
+        let next_mv = chain_lock.with_mutex { mut cm =>
+            cm.exact.exact_slot = s1
+            cm.mirror.exact_slot = s1
+            cm.mirror.base_slot = base_slot
+            cm.mirror.full_slot = base_slot
+            cm.mirror.generation += 1u64
+            cm.mirror.spares.clear()
+            cm.store_exact_slot = s1
+            snapshot_chain_meta_view(mut cm)
+        }
+        meta_cell.swap(move next_mv)
+
+        // Wait past `judge_patience_ms = 80 ms` so `"engine-judge"` runs its timeout Judge pass
+        // with `no_result == 1` — it MUST preserve `prev` (`base_slot`) AND keep `s1` waiting!
+        let dl2 = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+        while std.sys.Clock.now() < dl2 {
+            if stats.snapshot().windows_judged >= 1u64 { break }
+            er_sleep_ms(15u64)
+        }
+        assert stats.snapshot().windows_judged >= 1u64
+        assert waiting_lock.with_mutex { w => w.contains(s1) }
+        let before_peer_eff: Option<history.TxEffect> = hist_lock.with_mutex { h =>
+            match try h.get_effects(s1, 0u32) { .Ok(v) => move v, .Err(_) => .None }
+        }
+        assert before_peer_eff is .None
+        assert !is_engine_wrong_atomic(engine_wrong)
+
+        // NOW the external peer returns and corroborates `s1` -> `settled_slot` advances to `s1`!
+        // Because `"engine-judge"` preserved `prev` (`base_slot`), it MUST automatically re-judge
+        // `(base_slot, s1]` and persist verified effects to `HistoryStore`!
+        hist_lock.with_mutex { mut h =>
+            let _ = h.record_peer_block("http://198.51.100.44:8899", s1, bh1, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig1), err_json: .None },
+            ])
+            h.refresh_settled()
+            assert h.settled_slot() == s1
+        }
+
+        let dl3 = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+        while std.sys.Clock.now() < dl3 {
+            if stats.snapshot().txs_persisted >= 1u64 { break }
+            er_sleep_ms(15u64)
+        }
+        assert stats.snapshot().txs_persisted >= 1u64
+        let after_peer_eff: Option<history.TxEffect> = hist_lock.with_mutex { h =>
+            match try h.get_effects(s1, 0u32) { .Ok(v) => move v, .Err(_) => .None }
+        }
+        assert after_peer_eff is .Some(eff)
+            && eff.verified
+            && eff.post_balances == [1_965_000u64, 80_000u64, 1u64]
+
+        // Clean <= 1 s shutdown of BOTH `"engine-listener"` and child `"engine-judge"` threads!
+        let stop_t0 = std.sys.Clock.now()
+        eng_stop.trigger()
+        er_join_opt_thread(move th_opt)
+        let stop_ms = (std.sys.Clock.now().saturating_sub(stop_t0)) / 1_000_000u64
+        assert stop_ms <= 1_000u64
+
+        mock_stop.trigger()
+        er_join_opt_thread(move mock_th)
+    }
+}
+
+// ============================================================================
+// Test 14: BLOCKER 1 — Multi-Slot Partial Window `(4000, 4002]` Retains Prefix
+//          Frame, Zero False `in_doubt` Taint, Zero Duplicate `BEF1` Frames,
+//          & Zero Duplicate `CertainBlock` Emissions Across Retry
+// ============================================================================
+
+/// Walks every frame inside `effects.bin` from byte 0 to EOF and returns of how many transactions they tell
+/// (asserting valid magic and exact byte alignment).
+priv fn er_count_stored_effects(effects_bin_path: str) -> u64 needs { std.sys.Fs } {
+    let raw: Vec<u8> = match try std.sys.Fs.read(effects_bin_path) {
+        .Ok(b) => move b,
+        .Err(_) => return 0u64,
+    }
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while pos < raw.len() {
+        assert raw.len() - pos >= 56u64
+        assert raw[pos] == 'B' && raw[pos + 1u64] == 'E' && raw[pos + 2u64] == 'F' && raw[pos + 3u64] == '2'
+        let comp_len = std.bytes.load_u32_le(raw.view_of(), pos + 48u64).to_u64()
+        let frame_len = 56u64 + comp_len
+        assert pos + frame_len <= raw.len()
+        count += std.bytes.load_u32_le(raw.view_of(), pos + 8u64).to_u64()
+        pos += frame_len
+    }
+    count
+}
+
+priv fn er_publish_test_layer(
+    dir: str,
+    mut store: accounts.AccountStore,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    base_slot: u64,
+    full_slot: u64,
+    new_slot: u64,
+    move changes: Vec<accounts.AccountChange>,
+) needs { std.sys.Fs } fails { accounts.AccountsError, index.IndexError } {
+    let _ = store.apply_layer(accounts.LayerBatch {
+        base_slot,
+        slot: new_slot,
+        changes: move changes,
+        expected_lthash: .None,
+    })?
+    let new_av = store.view()
+    let idx2 = index.IndexStore.open(std.path.join(dir, "index"))?
+    let new_iv = idx2.snapshot_view()
+    let new_lth_hex = proof.encode_hex(store.lthash().checksum())
+    stores_cell.swap(StoreViews {
+        acct_view: move new_av,
+        idx_view: move new_iv,
+        lthash_hex: move new_lth_hex,
+    })
+    let next_mv = chain_lock.with_mutex { mut cm =>
+        cm.exact.exact_slot = new_slot
+        cm.mirror.exact_slot = new_slot
+        cm.mirror.base_slot = base_slot
+        cm.mirror.full_slot = full_slot
+        cm.mirror.generation += 1u64
+        cm.mirror.spares.clear()
+        cm.store_exact_slot = new_slot
+        snapshot_chain_meta_view(mut cm)
+    }
+    meta_cell.swap(move next_mv)
+}
+
+test "live_engine_results_partial_multi_slot_window_retains_prefix_and_dedups" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("partial_multi_slot")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let base_slot = 4_000u64
+        let s1 = 4_001u64
+        let s2 = 4_002u64
+        // Independent pair `(payer1, recip1)` touched ONLY in `4001` rank 0 -> verified & persisted
+        // on Pass 1, proving Pass 2 deduplicates `(4001, 0)` in `effects.bin` and `CertainBlock(4001)`!
+        // Shared pair `(payer_sh, recip_sh)` touched in BOTH `4001` rank 1 AND `4002` rank 0 ->
+        // if `4001` were dropped on Pass 1, Pass 2 would `judge.miss(payer_sh, recip_sh)` and
+        // falsely taint BOTH `(4001, 1)` and `(4002, 0)`!
+        let payer1 = er_test_key(0x81u8, 1u64)
+        let recip1 = er_test_key(0x81u8, 2u64)
+        let payer_sh = er_test_key(0x81u8, 3u64)
+        let recip_sh = er_test_key(0x81u8, 4u64)
+        let bh0 = er_test_key(0x82u8, base_slot)
+        let bh1 = er_test_key(0x82u8, s1)
+        let bh2 = er_test_key(0x82u8, s2)
+        let sig1_indep = er_test_sig(s1, 0u32)
+        let sig1_shared = er_test_sig(s1, 1u32)
+        let sig2_shared = er_test_sig(s2, 0u32)
+        let raw1_indep = er_make_transfer_tx(sig1_indep, payer1, recip1, bh0, 10_000u64)
+        let raw1_shared = er_make_transfer_tx(sig1_shared, payer_sh, recip_sh, bh0, 10_000u64)
+        let raw2_shared = er_make_transfer_tx(sig2_shared, payer_sh, recip_sh, bh1, 20_000u64)
+
+        let (store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, base_slot, [
+                (payer1, 1_000_000u64),
+                (recip1, 50_000u64),
+                (payer_sh, 1_000_000u64),
+                (recip_sh, 50_000u64),
+            ])?
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        hist_lock.with_mutex { mut h =>
+            er_record_block(mut h, base_slot, base_slot - 1u64, bh0, [])
+            er_record_block(mut h, s1, base_slot, bh1, [
+                (0u32, sig1_indep, raw1_indep),
+                (1u32, sig1_shared, raw1_shared),
+            ])
+            er_record_block(mut h, s2, s1, bh2, [(0u32, sig2_shared, raw2_shared)])
+            // Pass 1: ONLY `4001` is settled (2 witnesses); `4002` is still unsettled (1 witness)!
+            let _ = h.record_peer_block(ENGINE_WITNESS_ID, s1, bh1, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig1_indep), err_json: .None },
+                history.ToldEnding { rank: 1u32, sig_prefix: er_sig_prefix20(sig1_shared), err_json: .None },
+            ])
+            let _ = h.record_peer_block("http://198.51.100.51:8899", s1, bh1, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig1_indep), err_json: .None },
+                history.ToldEnding { rank: 1u32, sig_prefix: er_sig_prefix20(sig1_shared), err_json: .None },
+            ])
+            let _ = h.record_peer_block(ENGINE_WITNESS_ID, s2, bh2, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig2_shared), err_json: .None },
+            ])
+            h.refresh_settled()
+            assert h.settled_slot() == s1
+        }
+
+        let eff1_indep = er_make_bres_effect(0u32, 1_000_000u64, 50_000u64, 985_000u64, 60_000u64, 5_000u64, .None, .Some([b"Program log: p1 indep".to_vec()]))
+        let eff1_shared = er_make_bres_effect(1u32, 1_000_000u64, 50_000u64, 985_000u64, 60_000u64, 5_000u64, .None, .Some([b"Program log: p1 shared".to_vec()]))
+        let eff2_shared = er_make_bres_effect(0u32, 985_000u64, 60_000u64, 960_000u64, 80_000u64, 5_000u64, .None, .Some([b"Program log: p2 shared".to_vec()]))
+        let bres1 = tap.encode_bres_frame(2u8, base_slot, 0u64, s1, base_slot, bh1, [
+            (sig1_indep, eff1_indep),
+            (sig1_shared, eff1_shared),
+        ])
+        let bres2 = tap.encode_bres_frame(2u8, base_slot, 0u64, s2, s1, bh2, [(sig2_shared, eff2_shared)])
+
+        let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let engine_wrong = std.sync.Shared.new_atomic(0u64)
+        let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let stats = EngineListenerStats.new()
+        let stop_flag = evloop.StopFlag.new()
+        let notify_ch = evloop.WakingChannel.new<EngineResultsNotify>(32u64, .None)
+        let notify_opt: Option<evloop.WakingSink<EngineResultsNotify>> = .Some(notify_ch.sink())
+        let stats_opt: Option<EngineListenerStats> = .Some(stats.share())
+        let no_votor: Option<std.sync.Shared<std.sync.Atomic<u64>>> = .None
+        defer std.sync.Shared.release_mutex(move first_words_lock)
+        defer std.sync.Shared.release_atomic(move engine_wrong)
+        defer std.sync.Shared.release_mutex(move waiting_lock)
+        defer stats.release()
+        defer stop_flag.release()
+        defer notify_ch.release()
+        defer eng_release_opt_notify(move notify_opt)
+        defer eng_release_opt_stats(move stats_opt)
+        defer eng_release_opt_atomic(move no_votor)
+
+        let h1 = tap.parse_engine_frame_head(bres1.view_of())?
+        let h2 = tap.parse_engine_frame_head(bres2.view_of())?
+        let p1 = pack.zstd_compress(bres1.view_of(), 1)?
+        let p2 = pack.zstd_compress(bres2.view_of(), 1)?
+        waiting_lock.with_mutex { mut w =>
+            w.put(h1, move p1)
+            w.put(h2, move p2)
+        }
+
+        let pinned_ring: Vec<EngPinnedPicture> = Vec.new_linear()
+        defer eng_release_pinned_ring(move pinned_ring)
+        let jstate = EngJudgeLoopState.new()
+        let timing = EngineListenerTiming.production()
+        timing.judge_patience_ms = 20u64
+        timing.no_answer_ms = 30u64
+
+        // Step 0: Seed anchor `4000` into `pinned_ring`.
+        let _ = eng_judge_step(
+            mut pinned_ring, mut jstate, timing, stores_cell, meta_cell,
+            hist_lock, hist_write_lock, chain_lock, first_words_lock, engine_wrong,
+            waiting_lock, notify_opt, no_votor, stats_opt, stop_flag,
+        )
+        assert pinned_ring.len() == 1u64 && pinned_ring[0].slot == base_slot
+
+        // Publish layer jumping `4000 -> 4002`!
+        er_publish_test_layer(
+            dir, mut store, stores_cell, meta_cell, chain_lock,
+            base_slot, base_slot, s2,
+            [
+                accounts.AccountChange {
+                    key: payer1,
+                    account: .Some(codec.StoredAccount { lamports: 985_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+                accounts.AccountChange {
+                    key: recip1,
+                    account: .Some(codec.StoredAccount { lamports: 60_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+                accounts.AccountChange {
+                    key: payer_sh,
+                    account: .Some(codec.StoredAccount { lamports: 960_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+                accounts.AccountChange {
+                    key: recip_sh,
+                    account: .Some(codec.StoredAccount { lamports: 80_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+            ],
+        )?
+
+        // First call pins `4002` and starts patience timer; wait > 20 ms then run Pass 1!
+        let _ = eng_judge_step(
+            mut pinned_ring, mut jstate, timing, stores_cell, meta_cell,
+            hist_lock, hist_write_lock, chain_lock, first_words_lock, engine_wrong,
+            waiting_lock, notify_opt, no_votor, stats_opt, stop_flag,
+        )
+        assert pinned_ring.len() == 2u64
+        er_sleep_ms(30u64)
+        let _ = eng_judge_step(
+            mut pinned_ring, mut jstate, timing, stores_cell, meta_cell,
+            hist_lock, hist_write_lock, chain_lock, first_words_lock, engine_wrong,
+            waiting_lock, notify_opt, no_votor, stats_opt, stop_flag,
+        )
+
+        // Pass 1 assertions:
+        // - `4001` frame MUST STILL be retained in `waiting_lock` (NO premature prefix drop!)
+        // - `fw.judged_slot()` advanced to `4001`, `pinned_ring[0]` STILL pinned at `4000`!
+        // - Both of `4001` persisted ONCE (`BEF1` frame count == 2): that nobody has settled yet how the one in `4002` ended costs
+        //   only that one, for the chain's next exact slot still proves the accounts that both name.
+        assert pinned_ring.len() == 2u64 && pinned_ring[0].slot == base_slot
+        assert waiting_lock.with_mutex { w => w.contains(s1) && w.contains(s2) && w.last_judged_exact_slot() == base_slot }
+        assert first_words_lock.with_mutex { fw => fw.judged_slot() == s1 }
+        assert hist_lock.with_mutex { h => h.has_effects(s1, 0u32) && h.has_effects(s1, 1u32) && !h.has_effects(s2, 0u32) }
+        let eff_bin_path = std.path.join(history.volume_dir_path(std.path.join(dir, "history"), 0u64), "effects.bin")
+        assert er_count_stored_effects(eff_bin_path) == 2u64
+
+        let notes1: Vec<EngineResultsNotify> = []
+        let _ = notify_ch.drain(mut notes1)
+        // The listeners hear the blocks of a window in order, and once it is closed.
+        assert notes1.is_empty()
+
+        // Now external peer corroborates `4002` -> `settled_slot` advances to `4002`!
+        hist_lock.with_mutex { mut h =>
+            let _ = h.record_peer_block("http://198.51.100.51:8899", s2, bh2, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig2_shared), err_json: .None },
+            ])
+            h.refresh_settled()
+            assert h.settled_slot() == s2
+        }
+
+        // Pass 2 runs immediately on `settled` advance:
+        let _ = eng_judge_step(
+            mut pinned_ring, mut jstate, timing, stores_cell, meta_cell,
+            hist_lock, hist_write_lock, chain_lock, first_words_lock, engine_wrong,
+            waiting_lock, notify_opt, no_votor, stats_opt, stop_flag,
+        )
+
+        // Pass 2 assertions:
+        // - BOTH `4001` (ranks 0 & 1) and `4002` (rank 0) verified with ZERO false `in_doubt` taint!
+        // - `effects.bin` has EXACTLY 3 `BEF1` frames total (ZERO duplicate frame for `(4001, 0)`!)
+        // - `notify_ch` delivers `CertainBlock(4001)` (ranks 0 & 1) and `CertainBlock(4002)` (rank 0) — ALL 3 verified txs emitted ONCE!
+        // - `pinned_ring[0]` advanced to `4002` and `waiting_lock` dropped both frames!
+        assert pinned_ring.len() == 1u64 && pinned_ring[0].slot == s2
+        assert waiting_lock.with_mutex { w => !w.contains(s1) && !w.contains(s2) && w.last_judged_exact_slot() == s2 }
+        assert first_words_lock.with_mutex { fw => fw.judged_slot() == s2 }
+        assert er_count_stored_effects(eff_bin_path) == 3u64
+        hist_lock.with_mutex { h =>
+            let e1_0: Option<history.TxEffect> = match try h.get_effects(s1, 0u32) { .Ok(v) => move v, .Err(_) => .None }
+            let e1_1: Option<history.TxEffect> = match try h.get_effects(s1, 1u32) { .Ok(v) => move v, .Err(_) => .None }
+            let e2_0: Option<history.TxEffect> = match try h.get_effects(s2, 0u32) { .Ok(v) => move v, .Err(_) => .None }
+            assert e1_0 is .Some(v0) && v0.verified && v0.post_balances == [985_000u64, 60_000u64, 1u64]
+            assert e1_1 is .Some(v1) && v1.verified && v1.post_balances == [985_000u64, 60_000u64, 1u64]
+            assert e2_0 is .Some(v2) && v2.verified && v2.post_balances == [960_000u64, 80_000u64, 1u64]
+        }
+
+        let notes2: Vec<EngineResultsNotify> = []
+        let _ = notify_ch.drain(mut notes2)
+        assert notes2.len() == 2u64
+        assert notes2[0] is EngineResultsNotify.CertainBlock { slot: 4_001u64, txs: txs1, .. } && txs1.len() == 2u64
+        assert notes2[1] is EngineResultsNotify.CertainBlock { slot: 4_002u64, txs: txs2, .. } && txs2.len() == 1u64
+        assert !is_engine_wrong_atomic(engine_wrong)
+    }
+}
+
+// ============================================================================
+// Test 15: BLOCKER 1 — Permanent Hole Exponential Backoff + Retry Cap,
+//          Permanent Disputed `.Unknown` Immediate Advance, & Window-Change Reset
+// ============================================================================
+
+test "live_engine_results_permanent_hole_disputed_backoff_and_window_reset" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // A. Production exponential backoff schedule: 2 s -> 4 s -> 8 s -> 16 s -> 32 s.
+        let prod = EngineListenerTiming.production()
+        assert eng_judge_retry_backoff_ns(prod, 0u64) == 2_000_000_000u64
+        assert eng_judge_retry_backoff_ns(prod, 1u64) == 4_000_000_000u64
+        assert eng_judge_retry_backoff_ns(prod, 2u64) == 8_000_000_000u64
+        assert eng_judge_retry_backoff_ns(prod, 3u64) == 16_000_000_000u64
+        assert eng_judge_retry_backoff_ns(prod, 4u64) == 32_000_000_000u64
+
+        // B. Permanent hole in `(5000, 5002]` (block `5001` missing from history):
+        //    exponential backoff caps at `ENG_JUDGE_MAX_RETRIES = 5`, then advances `pinned_ring[0]`
+        //    and calls `w.drop_up_to(5002)` so newer queued layer `(5002, 5003]` proceeds cleanly!
+        let dir = er_test_temp_dir("perm_hole_dispute")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let s0 = 5_000u64
+        let s2 = 5_002u64
+        let s3 = 5_003u64
+        let payer = er_test_key(0x83u8, 1u64)
+        let recip = er_test_key(0x83u8, 2u64)
+        let bh0 = er_test_key(0x84u8, s0)
+        let bh2 = er_test_key(0x84u8, s2)
+        let bh3 = er_test_key(0x84u8, s3)
+        let sig2 = er_test_sig(s2, 0u32)
+        let sig3 = er_test_sig(s3, 0u32)
+        let raw2 = er_make_transfer_tx(sig2, payer, recip, bh0, 5_000u64)
+        let raw3 = er_make_transfer_tx(sig3, payer, recip, bh2, 5_000u64)
+
+        let (store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, s0, [(payer, 1_000_000u64), (recip, 0u64)])?
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        // Intentionally omit block `5001` so `5002` (parent = 5001 != 5000) creates a permanent hole!
+        hist_lock.with_mutex { mut h =>
+            er_record_block(mut h, s0, s0 - 1u64, bh0, [])
+            er_record_block(mut h, s2, 5_001u64, bh2, [(0u32, sig2, raw2)])
+            er_record_block(mut h, s3, s2, bh3, [(0u32, sig3, raw3)])
+        }
+
+        let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let engine_wrong = std.sync.Shared.new_atomic(0u64)
+        let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let stop_flag = evloop.StopFlag.new()
+        let no_notify: Option<evloop.WakingSink<EngineResultsNotify>> = .None
+        let no_stats: Option<EngineListenerStats> = .None
+        let no_votor: Option<std.sync.Shared<std.sync.Atomic<u64>>> = .None
+        defer std.sync.Shared.release_mutex(move first_words_lock)
+        defer std.sync.Shared.release_atomic(move engine_wrong)
+        defer std.sync.Shared.release_mutex(move waiting_lock)
+        defer stop_flag.release()
+        defer eng_release_opt_notify(move no_notify)
+        defer eng_release_opt_stats(move no_stats)
+        defer eng_release_opt_atomic(move no_votor)
+
+        let eff2 = er_make_bres_effect(0u32, 1_000_000u64, 0u64, 990_000u64, 5_000u64, 5_000u64, .None, .None)
+        let bres2 = tap.encode_bres_frame(2u8, s0, 0u64, s2, 5_001u64, bh2, [(sig2, eff2)])
+        let h2 = tap.parse_engine_frame_head(bres2.view_of())?
+        let p2 = pack.zstd_compress(bres2.view_of(), 1)?
+        waiting_lock.with_mutex { mut w => w.put(h2, move p2) }
+
+        let ring: Vec<EngPinnedPicture> = Vec.new_linear()
+        defer eng_release_pinned_ring(move ring)
+        let jstate = EngJudgeLoopState.new()
+        let timing = EngineListenerTiming.production()
+        timing.judge_patience_ms = 5u64
+        timing.no_answer_ms = 10u64 // 10ms -> 20ms -> 40ms -> 80ms -> 160ms = 310ms total!
+
+        let _ = eng_judge_step(
+            mut ring, mut jstate, timing, stores_cell, meta_cell,
+            hist_lock, hist_write_lock, chain_lock, first_words_lock, engine_wrong,
+            waiting_lock, no_notify, no_votor, no_stats, stop_flag,
+        )
+        assert ring.len() == 1u64 && ring[0].slot == s0
+
+        er_publish_test_layer(dir, mut store, stores_cell, meta_cell, chain_lock, s0, s0, s2, [])?
+        let _ = eng_judge_step(
+            mut ring, mut jstate, timing, stores_cell, meta_cell,
+            hist_lock, hist_write_lock, chain_lock, first_words_lock, engine_wrong,
+            waiting_lock, no_notify, no_votor, no_stats, stop_flag,
+        )
+        er_publish_test_layer(dir, mut store, stores_cell, meta_cell, chain_lock, s2, s0, s3, [])?
+        let _ = eng_judge_step(
+            mut ring, mut jstate, timing, stores_cell, meta_cell,
+            hist_lock, hist_write_lock, chain_lock, first_words_lock, engine_wrong,
+            waiting_lock, no_notify, no_votor, no_stats, stop_flag,
+        )
+        assert ring.len() == 3u64 && ring[0].slot == s0 && ring[1].slot == s2 && ring[2].slot == s3
+
+        // Drive `eng_judge_step` across exponential backoff retries until the hole window gives up!
+        let dl_hole = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+        let saw_retry_gt0 = false
+        while std.sys.Clock.now() < dl_hole {
+            let _ = eng_judge_step(
+                mut ring, mut jstate, timing, stores_cell, meta_cell,
+                hist_lock, hist_write_lock, chain_lock, first_words_lock, engine_wrong,
+                waiting_lock, no_notify, no_votor, no_stats, stop_flag,
+            )
+            if jstate.retry_count > 0u64 { saw_retry_gt0 = true }
+            if ring[0].slot >= s2 { break }
+            er_sleep_ms(5u64)
+        }
+        assert saw_retry_gt0
+        assert ring[0].slot >= s2
+        assert waiting_lock.with_mutex { w => !w.contains(s2) && w.last_judged_exact_slot() >= s2 }
+
+        // C. Permanent `disputed_locked` `.Unknown` tx: 4 peers submit 4 distinct conflicting errors
+        //    -> `disputed_locked` locks rank 0 forever -> `window_unsettled_are_terminal == true` ->
+        //    `eng_judge_step` advances `pinned_ring[0]` and drops `waiting_lock` IMMEDIATELY!
+        let d_dir = std.path.join(dir, "disputed")
+        let _ = try std.sys.Fs.make_dir_all(d_dir)
+        let d0 = 5_100u64
+        let d1 = 5_101u64
+        let dbh0 = er_test_key(0x85u8, d0)
+        let dbh1 = er_test_key(0x85u8, d1)
+        let dsig1 = er_test_sig(d1, 0u32)
+        let draw1 = er_make_transfer_tx(dsig1, payer, recip, dbh0, 5_000u64)
+        let (dstore, dsc, dmc, dhl, dhwl, dcl) =
+            er_build_test_env(d_dir, d0, [(payer, 1_000_000u64), (recip, 0u64)])?
+        defer dsc.release()
+        defer dmc.release()
+        defer std.sync.Shared.release_mutex(move dhl)
+        defer std.sync.Shared.release_mutex(move dhwl)
+        defer std.sync.Shared.release_mutex(move dcl)
+
+        dhl.with_mutex { mut h =>
+            er_record_block(mut h, d0, d0 - 1u64, dbh0, [])
+            er_record_block(mut h, d1, d0, dbh1, [(0u32, dsig1, draw1)])
+            let _ = h.record_peer_block("http://198.51.100.1:8899", d1, dbh1, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(dsig1), err_json: .None },
+            ])
+            let _ = h.record_peer_block("http://198.51.100.2:8899", d1, dbh1, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(dsig1), err_json: .Some("{\"Custom\":1}") },
+            ])
+            let _ = h.record_peer_block("http://198.51.100.3:8899", d1, dbh1, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(dsig1), err_json: .Some("{\"Custom\":2}") },
+            ])
+            let _ = h.record_peer_block("http://198.51.100.4:8899", d1, dbh1, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(dsig1), err_json: .Some("{\"Custom\":3}") },
+            ])
+            h.refresh_settled()
+            assert h.settled_slot() == d1
+            assert h.get_tx_result(d1, dbh1, 0u32) is history.TxResultState.Unknown
+            assert h.window_unsettled_are_terminal(d0, d1)
+        }
+
+        let dfw = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let dew = std.sync.Shared.new_atomic(0u64)
+        let dw = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        defer std.sync.Shared.release_mutex(move dfw)
+        defer std.sync.Shared.release_atomic(move dew)
+        defer std.sync.Shared.release_mutex(move dw)
+
+        let deff = er_make_bres_effect(0u32, 1_000_000u64, 0u64, 990_000u64, 5_000u64, 5_000u64, .None, .None)
+        let dbres = tap.encode_bres_frame(2u8, d0, 0u64, d1, d0, dbh1, [(dsig1, deff)])
+        let dh = tap.parse_engine_frame_head(dbres.view_of())?
+        let dp = pack.zstd_compress(dbres.view_of(), 1)?
+        dw.with_mutex { mut w => w.put(dh, move dp) }
+
+        let dring: Vec<EngPinnedPicture> = Vec.new_linear()
+        defer eng_release_pinned_ring(move dring)
+        let dj = EngJudgeLoopState.new()
+        let _ = eng_judge_step(
+            mut dring, mut dj, prod, dsc, dmc, dhl, dhwl, dcl, dfw, dew, dw,
+            no_notify, no_votor, no_stats, stop_flag,
+        )
+        er_publish_test_layer(d_dir, mut dstore, dsc, dmc, dcl, d0, d0, d1, [])?
+        // One single `eng_judge_step` sees `ready == true`, runs Judge (`no_result == 1`),
+        // sees `window_unsettled_are_terminal == true`, and IMMEDIATELY advances & drops `d1`!
+        let _ = eng_judge_step(
+            mut dring, mut dj, prod, dsc, dmc, dhl, dhwl, dcl, dfw, dew, dw,
+            no_notify, no_votor, no_stats, stop_flag,
+        )
+        assert dring.len() == 1u64 && dring[0].slot == d1
+        assert dw.with_mutex { w => !w.contains(d1) && w.last_judged_exact_slot() == d1 }
+
+        // D. `pending_since_ns`, `retry_count`, `last_partial_had_hole`, and dedup sets reset
+        //    whenever `(prev_slot, target_slot)` changes (including after `eng_ring_push_bounded` eviction!).
+        let w_dir = std.path.join(dir, "win_reset")
+        let _ = try std.sys.Fs.make_dir_all(w_dir)
+        let (wstore, wsc, wmc, whl, whwl, wcl) =
+            er_build_test_env(w_dir, 6_000u64, [(payer, 1_000_000u64)])?
+        defer wsc.release()
+        defer wmc.release()
+        defer std.sync.Shared.release_mutex(move whl)
+        defer std.sync.Shared.release_mutex(move whwl)
+        defer std.sync.Shared.release_mutex(move wcl)
+        let wfw = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let wew = std.sync.Shared.new_atomic(0u64)
+        let ww = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        defer std.sync.Shared.release_mutex(move wfw)
+        defer std.sync.Shared.release_atomic(move wew)
+        defer std.sync.Shared.release_mutex(move ww)
+
+        let wring: Vec<EngPinnedPicture> = Vec.new_linear()
+        defer eng_release_pinned_ring(move wring)
+        let wj = EngJudgeLoopState.new()
+        let long_t = EngineListenerTiming.production()
+        long_t.judge_patience_ms = 60_000u64
+
+        // Fill `wring` to 4 snapshots: `[6000, 6002, 6004, 6006]` (active window `(6000, 6002)`).
+        let _ = eng_judge_step(
+            mut wring, mut wj, long_t, wsc, wmc, whl, whwl, wcl, wfw, wew, ww,
+            no_notify, no_votor, no_stats, stop_flag,
+        )
+        er_publish_test_layer(w_dir, mut wstore, wsc, wmc, wcl, 6_000u64, 6_000u64, 6_002u64, [])?
+        let _ = eng_judge_step(
+            mut wring, mut wj, long_t, wsc, wmc, whl, whwl, wcl, wfw, wew, ww,
+            no_notify, no_votor, no_stats, stop_flag,
+        )
+        assert wj.active_window.0 == 6_000u64 && wj.active_window.1 == 6_002u64
+        let old_pending = wj.pending_since_ns
+        assert old_pending > 0u64
+        // Seed stale retry/hole/dedup state on `(6000, 6002)`.
+        wj.retry_count = 3u64
+        wj.last_partial_had_hole = true
+        wj.dedup.mark_persisted(6_001u64, 0u32)
+        wj.dedup.mark_emitted_certain(6_001u64)
+
+        er_publish_test_layer(w_dir, mut wstore, wsc, wmc, wcl, 6_002u64, 6_000u64, 6_004u64, [])?
+        let _ = eng_judge_step(
+            mut wring, mut wj, long_t, wsc, wmc, whl, whwl, wcl, wfw, wew, ww,
+            no_notify, no_votor, no_stats, stop_flag,
+        )
+        er_publish_test_layer(w_dir, mut wstore, wsc, wmc, wcl, 6_004u64, 6_000u64, 6_006u64, [])?
+        let _ = eng_judge_step(
+            mut wring, mut wj, long_t, wsc, wmc, whl, whwl, wcl, wfw, wew, ww,
+            no_notify, no_votor, no_stats, stop_flag,
+        )
+        assert wring.len() == 4u64 && wring[1].slot == 6_002u64
+
+        // Pushing a 5th snapshot `6008` evicts `wring[1]` (`6002`), changing active window to `(6000, 6004)`!
+        er_sleep_ms(10u64)
+        er_publish_test_layer(w_dir, mut wstore, wsc, wmc, wcl, 6_006u64, 6_000u64, 6_008u64, [])?
+        let _ = eng_judge_step(
+            mut wring, mut wj, long_t, wsc, wmc, whl, whwl, wcl, wfw, wew, ww,
+            no_notify, no_votor, no_stats, stop_flag,
+        )
+        assert wring.len() == 4u64 && wring[0].slot == 6_000u64 && wring[1].slot == 6_004u64
+        assert wj.active_window.0 == 6_000u64 && wj.active_window.1 == 6_004u64
+        assert wj.pending_since_ns > old_pending
+        assert wj.retry_count == 0u64
+        assert !wj.last_partial_had_hole
+        assert !wj.dedup.has_persisted(6_001u64, 0u32)
+        assert !wj.dedup.has_emitted_certain(6_001u64)
+    }
+}
+
+// ============================================================================
+// Test 16: MINOR 1/3/4 & MAJOR 4 — `!covers_all()` Existing Row, Evicted-Slot
+//          Retraction Ranges, Case-Insensitive `HTTP://`, Chunked Wire Cap,
+//          & 404 Backoff Reaching `max_404` While `tip_slot > newest` Is Constant
+// ============================================================================
+
+test "live_engine_results_minor_fixes_and_404_consec_tip_backoff" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // 1. MINOR 4: Case-insensitive `HTTP://` / `HTTPS://` URL parsing + proportional chunked wire cap!
+        let up_ok = parse_engine_node_url("HTTP://127.0.0.1:8080/sub/")
+        assert up_ok is .Ok(ep) && ep.host == "127.0.0.1" && ep.port == 8080u16 && ep.base_path == "/sub"
+        let mix_ok = parse_engine_node_url("Http://localhost:9000")
+        assert mix_ok is .Ok(ep2) && ep2.host == "localhost" && ep2.port == 9000u16
+        assert parse_engine_node_url("HTTPS://127.0.0.1:8080").is_err()
+        assert parse_engine_node_url("HtTpS://127.0.0.1:8080").is_err()
+        assert eng_chunked_wire_cap(100u64) == 100u64 + ENGINE_MAX_HTTP_BODY_BYTES + ENGINE_MAX_HTTP_BODY_BYTES / 32u64 + 65_536u64
+
+        // 2. MINOR 3: `EngineWaitingFrames.is_retracted` stays `true` even for slots previously
+        //    evicted by `max_bytes`, splits cleanly on fresh non-retracted replacement, and
+        //    clips/prunes accurately on `drop_up_to`!
+        let q = EngineWaitingFrames.new(25u64)
+        q.put(er_mk_head(100u64, 0u64), Vec.filled(10u64, 1u8))
+        q.put(er_mk_head(101u64, 0u64), Vec.filled(10u64, 2u8))
+        // Slot 102 evicts slot 100 due to `max_bytes = 25`!
+        q.put(er_mk_head(102u64, 0u64), Vec.filled(10u64, 3u8))
+        assert !q.contains(100u64)
+        // Retraction `(100, 103)` arrives AFTER 100 was evicted: `is_retracted(100)` MUST be true!
+        q.put(er_mk_head(103u64, 100u64), Vec.filled(10u64, 4u8))
+        assert q.is_retracted(100u64)
+        assert q.is_retracted(101u64)
+        assert q.is_retracted(102u64)
+        assert q.is_retracted(103u64)
+        assert !q.is_retracted(99u64)
+        assert !q.is_retracted(104u64)
+        // Fresh non-retracted replacement for slot 101 clears 101 while keeping 100 and 102..=103 retracted!
+        q.put(er_mk_head(101u64, 0u64), Vec.filled(10u64, 5u8))
+        assert q.is_retracted(100u64)
+        assert !q.is_retracted(101u64)
+        assert q.is_retracted(102u64)
+        assert q.is_retracted(103u64)
+        // `drop_up_to(102)` prunes 100..=102 and preserves 103!
+        q.drop_up_to(102u64)
+        assert !q.is_retracted(100u64)
+        assert !q.is_retracted(102u64)
+        assert q.is_retracted(103u64)
+        q.drop_up_to(103u64)
+        assert !q.is_retracted(103u64)
+
+        // 3. MAJOR 4: Lagging engine (`tip_slot = exact_slot + 10` stays constant while `newest == exact_slot`)
+        //    MUST reach `max_404_retries` and back off from `next_block_ms` (20 ms) to `no_answer_ms` (200 ms)!
+        let dir = er_test_temp_dir("404_backoff_tip")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let base_slot = 7_000u64
+        let payer = er_test_key(0x86u8, 1u64)
+        let (_store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, base_slot, [(payer, 500_000u64)])?
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        // Advance `hist_tip` 10 slots ahead of `exact_slot` (`tip_slot == 7010 > newest == 7000`) and keep it constant!
+        hist_lock.with_mutex { mut h =>
+            for k in 0u64..11u64 {
+                let sl = base_slot + k
+                er_record_block(mut h, sl, sl - 1u64, er_test_key(0x87u8, sl), [])
+            }
+            assert h.tip_slot() == base_slot + 10u64
+        }
+
+        // Mock engine returns 404 forever (empty `frames`).
+        let rule_lock = std.sync.Shared.new_mutex(MockEngineRule.new())
+        defer std.sync.Shared.release_mutex(move rule_lock)
+        let mock_stop = evloop.StopFlag.new()
+        defer mock_stop.release()
+        let (port, mock_th) = er_start_mock_engine(rule_lock, mock_stop)
+
+        let cfg = ServerConfig.default_with_dir(dir)
+        cfg.node_url = "HTTP://127.0.0.1:${port}"
+        cfg.state_effects = true
+        let fw = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let ew = std.sync.Shared.new_atomic(0u64)
+        let wl = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let stats = EngineListenerStats.new()
+        let eng_stop = evloop.StopFlag.new()
+        defer std.sync.Shared.release_mutex(move fw)
+        defer std.sync.Shared.release_atomic(move ew)
+        defer std.sync.Shared.release_mutex(move wl)
+        defer stats.release()
+        defer eng_stop.release()
+
+        let timing = EngineListenerTiming.production()
+        timing.max_404_retries = 3u64
+        timing.next_block_ms = 20u64
+        timing.no_answer_ms = 200u64
+
+        let th_opt = start_live_engine_results_listener_with_timing(
+            cfg, timing, .None, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock,
+            fw, ew, wl, .None, stats, eng_stop,
+        )
+        assert th_opt is .Some(_)
+
+        // Wait for 4 requests (3 fast 20 ms retries, then 4th after >= 200 ms backoff!).
+        let dl = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+        while std.sys.Clock.now() < dl {
+            let nreq = rule_lock.with_mutex { r => r.requests.len() }
+            if nreq >= 4u64 { break }
+            er_sleep_ms(10u64)
+        }
+
+        eng_stop.trigger()
+        mock_stop.trigger()
+        er_join_opt_thread(move th_opt)
+        er_join_opt_thread(move mock_th)
+
+        let gap_after_max_ms: u64 = rule_lock.with_mutex { r =>
+            assert r.requests.len() >= 4u64
+            let t2 = r.requests[2].2
+            let t3 = r.requests[3].2
+            if t3 > t2 { (t3 - t2) / 1_000_000u64 } else { 0u64 }
+        }
+        assert gap_after_max_ms >= 140u64
+    }
+}
+
+// ============================================================================
+// Test 17: BLOCKER 2 — Partial Multi-Volume Off-Lock Append, Surfaced Judge
+//          Pass 5 Failure (No `judged_slot`/`LastWindow` Lie), & Immediate
+//          `effects_dropped: true -> false` Meta Sync Durability
+// ============================================================================
+
+test "live_engine_results_partial_multi_volume_effects_and_meta_sync" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("partial_vol_eff")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        // Use small `volume_slots = 4`:
+        // - Volume 0 covers slots `0..=3` (contains `s0 = 2`, `s1 = 3`)
+        // - Volume 1 covers slots `4..=7` (contains `s2 = 4`)
+        let s0 = 2u64
+        let s1 = 3u64
+        let s2 = 4u64
+        let payer = er_test_key(0x88u8, 1u64)
+        let recip = er_test_key(0x88u8, 2u64)
+        let bh0 = er_test_key(0x89u8, s0)
+        let bh1 = er_test_key(0x89u8, s1)
+        let bh2 = er_test_key(0x89u8, s2)
+        let sig1 = er_test_sig(s1, 0u32)
+        let sig2 = er_test_sig(s2, 0u32)
+        let raw1 = er_make_transfer_tx(sig1, payer, recip, bh0, 10_000u64)
+        let raw2 = er_make_transfer_tx(sig2, payer, recip, bh1, 10_000u64)
+
+        let (store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, s0, [(payer, 1_000_000u64), (recip, 0u64)])?
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let hist_dir = std.path.join(dir, "history")
+        hist_lock.with_mutex { mut h =>
+            h.set_volume_slots(4u64)
+            er_record_block(mut h, s0, s0 - 1u64, bh0, [])
+            er_record_block(mut h, s1, s0, bh1, [(0u32, sig1, raw1)])
+            er_record_block(mut h, s2, s1, bh2, [(0u32, sig2, raw2)])
+            let _ = h.record_peer_block(ENGINE_WITNESS_ID, s1, bh1, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig1), err_json: .None },
+            ])
+            let _ = h.record_peer_block("http://198.51.100.61:8899", s1, bh1, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig1), err_json: .None },
+            ])
+            let _ = h.record_peer_block(ENGINE_WITNESS_ID, s2, bh2, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig2), err_json: .None },
+            ])
+            let _ = h.record_peer_block("http://198.51.100.61:8899", s2, bh2, [
+                history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig2), err_json: .None },
+            ])
+            h.refresh_settled()
+            assert h.settled_slot() == s2
+        }
+
+        let prev_view = store.view()
+        let prev_exact = tap.ExactState.new(s0, s0)
+        assert prev_exact.covers_all()
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: s0,
+            slot: s2,
+            changes: [
+                accounts.AccountChange {
+                    key: payer,
+                    account: .Some(codec.StoredAccount { lamports: 970_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+                accounts.AccountChange {
+                    key: recip,
+                    account: .Some(codec.StoredAccount { lamports: 20_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+                },
+            ],
+            expected_lthash: .None,
+        })?
+        let new_view = store.view()
+        let new_exact = tap.ExactState.new(s2, s0)
+        assert new_exact.covers_all()
+
+        let eff1 = er_make_bres_effect(0u32, 1_000_000u64, 0u64, 985_000u64, 10_000u64, 5_000u64, .None, .Some([b"Program log: v0".to_vec()]))
+        let eff2 = er_make_bres_effect(0u32, 985_000u64, 10_000u64, 970_000u64, 20_000u64, 5_000u64, .None, .Some([b"Program log: v1".to_vec()]))
+        let bres1 = tap.encode_bres_frame(2u8, s0, 0u64, s1, s0, bh1, [(sig1, eff1)])
+        let bres2 = tap.encode_bres_frame(2u8, s0, 0u64, s2, s1, bh2, [(sig2, eff2)])
+
+        let fw = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let ew = std.sync.Shared.new_atomic(0u64)
+        let wl = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let no_notify: Option<evloop.WakingSink<EngineResultsNotify>> = .None
+        let no_stats: Option<EngineListenerStats> = .None
+        defer std.sync.Shared.release_mutex(move fw)
+        defer std.sync.Shared.release_atomic(move ew)
+        defer std.sync.Shared.release_mutex(move wl)
+        defer eng_release_opt_notify(move no_notify)
+        defer eng_release_opt_stats(move no_stats)
+
+        let h1 = tap.parse_engine_frame_head(bres1.view_of())?
+        let h2 = tap.parse_engine_frame_head(bres2.view_of())?
+        let p1 = pack.zstd_compress(bres1.view_of(), 1)?
+        let p2 = pack.zstd_compress(bres2.view_of(), 1)?
+        wl.with_mutex { mut w =>
+            w.put(h1, move p1)
+            w.put(h2, move p2)
+        }
+
+        // Obstruct Volume 1's `effects.bin` by placing a directory at its path so Volume 0
+        // succeeds in `append_effects_plans_offlock_partial` while Volume 1 fails!
+        let v0_eff_path = std.path.join(history.volume_dir_path(hist_dir, 0u64), "effects.bin")
+        let v1_eff_path = std.path.join(history.volume_dir_path(hist_dir, 4u64), "effects.bin")
+        let _ = try std.sys.Fs.remove(v1_eff_path)
+        let _ = try std.sys.Fs.make_dir_all(v1_eff_path)
+
+        let rep_fail = judge_engine_results_on_layer(
+            s0, prev_view, prev_exact, s2, new_view, new_exact,
+            wl, hist_lock, hist_write_lock, chain_lock, meta_cell,
+            fw, ew, no_notify, no_stats,
+        )
+        // Must surface persistence failure as `hole: .Some(...)`, MUST commit Volume 0 into RAM
+        // (1 persisted), MUST NOT advance `judged_slot` or `w.drop_up_to` or publish `LastWindow`!
+        assert rep_fail.hole is .Some(_)
+        assert rep_fail.persisted_effects == 1u64
+        assert rep_fail.matched == 1u64
+        assert hist_lock.with_mutex { h => h.has_effects(s1, 0u32) && !h.has_effects(s2, 0u32) }
+        assert er_count_stored_effects(v0_eff_path) == 1u64
+        assert fw.with_mutex { f => f.judged_slot() == 0u64 }
+        assert wl.with_mutex { w => w.contains(s1) && w.contains(s2) && w.last_judged_exact_slot() == 0u64 }
+        let mv_fail = meta_cell.load()
+        mv_fail.with { mv => assert mv.last_window.to == 0u64 && mv.last_window.told == 0u64 }
+        std.sync.Shared.release(move mv_fail)
+
+        // Remove obstruction on Volume 1 and retry Judge:
+        // Volume 0 MUST NOT receive a duplicate `BEF1` frame, Volume 1 persists cleanly, and
+        // `judged_slot`, `waiting_lock`, and `LastWindow` all complete cleanly!
+        let _ = try std.sys.Fs.remove_tree(v1_eff_path)
+        let rep_ok = judge_engine_results_on_layer(
+            s0, prev_view, prev_exact, s2, new_view, new_exact,
+            wl, hist_lock, hist_write_lock, chain_lock, meta_cell,
+            fw, ew, no_notify, no_stats,
+        )
+        assert rep_ok.hole is .None
+        assert rep_ok.matched == 2u64
+        assert rep_ok.persisted_effects == 1u64 // ONLY `s2` newly appended!
+        assert er_count_stored_effects(v0_eff_path) == 1u64
+        assert er_count_stored_effects(v1_eff_path) == 1u64
+        assert fw.with_mutex { f => f.judged_slot() == s2 }
+        assert wl.with_mutex { w => !w.contains(s1) && !w.contains(s2) && w.last_judged_exact_slot() == s2 }
+
+        // Test `effects_dropped: true -> false` immediate meta sync durability across restart!
+        // Create 7 more volumes (`vol 2..=8`, slots 8..32) so `volumes.len() == 9 > WHOLE_EFFECT_VOLUMES (8)`
+        // and `drop_oldest_effects()` drops Volume 0 (`effects_dropped = true`).
+        hist_lock.with_mutex { mut h =>
+            let prev_v = s2
+            for vi in 2u64..9u64 {
+                let vslot = vi * 4u64
+                er_record_block(mut h, vslot, prev_v, er_test_key(0x8au8, vslot), [])
+                prev_v = vslot
+            }
+            let dropped_vf = h.drop_oldest_effects()?
+            assert dropped_vf == .Some(0u64)
+            assert !h.has_effects(s1, 0u32)
+        }
+        // Persist `s1` via `eng_flush_persist_chunk` (restoring `effects_dropped: true -> false`)
+        // and verify `meta.{a|b}.bin` on disk ALREADY recorded `effects_dropped == false`!
+        let eff_restore = history.TxEffect {
+            fee: 5_000u64,
+            err_json: .None,
+            pre_balances: [1_000_000u64, 0u64, 1u64],
+            post_balances: [985_000u64, 10_000u64, 1u64],
+            pre_token_balances_json: "",
+            post_token_balances_json: "",
+            log_messages: .Some(["Program log: restored"]),
+            inner_instructions_json: .None,
+            compute_units: .Some(450u64),
+            return_data_json: .None,
+            verified: true,
+        }
+        let (rwrote, rmeta, rfail) = eng_flush_persist_chunk(
+            [s1],
+            [(s1, 0u32, move eff_restore)],
+            hist_lock,
+            hist_write_lock,
+        )
+        assert rwrote == 1u64 && !rmeta && !rfail
+        assert hist_lock.with_mutex { h => !h.has_pending_effects_meta_sync() }
+
+        // Reopen `HistoryStore` from disk and verify `s1`'s effect is readable (`effects_dropped == false`)!
+        let reopened = history.HistoryStore.open_with_volume_slots(hist_dir, 0u64, 4u64)?
+        assert reopened.has_effects(s1, 0u32)
+        let got_after_reopen = reopened.get_effects(s1, 0u32)?
+        assert got_after_reopen is .Some(e) && e.verified && e.post_balances == [985_000u64, 10_000u64, 1u64]
+    }
+}

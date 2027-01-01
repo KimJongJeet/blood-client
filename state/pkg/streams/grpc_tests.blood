@@ -1,0 +1,887 @@
+/// Comprehensive tests for Yellowstone Dragon's Mouth gRPC (`geyser.Geyser`) AND
+/// drop-in ShredStream (`shredstream.ShredstreamProxy`):
+/// - Pure-Blood Protobuf wire codec (varints, zigzag, maps, hostile inputs, >4 MB messages)
+/// - Exact `geyser.proto` wire tags (1,2,3,4,5,6,7,9,10) & `shredstream.proto` tags (1,2)
+/// - Default commitment `processed` (0), exact slot ordering (`tx -> block -> block_meta -> slot`),
+///   32-slot ordered `finalized` buffering + fork eviction, `index` = block rank
+/// - `transactions` without `failed` (immediate, no meta) vs with `failed` / `transactions_status`
+/// - Strict validation (`INVALID_ARGUMENT`, `from_slot`/`entries`/`completed`/`created_bank` `UNIMPLEMENTED`,
+///   1,000-filter cap), constant-time `x-token`, `ping`/`pong`, 15s keepalive, client half-close
+/// - All 6 unary gRPC methods (`Ping`, `GetLatestBlockhash`, `GetBlockHeight`, `GetSlot`,
+///   `IsBlockhashValid`, `GetVersion`) and ShredStream bincode `Vec<Entry>` program filtering!
+namespace streams
+
+priv fn encode_bincode_entries_helper(entries: [(u64, codec.Key, Vec<Vec<u8>>)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(entries.len())
+    for e in entries {
+        out.push_u64_le(e.0)
+        out.push_bytes(e.1.bytes[0..32])
+        out.push_u64_le(e.2.len())
+        for tx in e.2 {
+            out.push_bytes(tx.view_of())
+        }
+    }
+    out.into_vec()
+}
+
+// ============================================================================
+// Test 1: Pure-Blood Protobuf Wire Primitives & Hostile Input Rejection
+// ============================================================================
+
+test "protobuf wire primitives roundtrip and reject hostile wire bytes" {
+    // 1. Varints: 0, 1, 127, 128, 300, 16384, u64.MAX
+    let vals: Vec<u64> = [0u64, 1u64, 127u64, 128u64, 300u64, 16_384u64, 1_000_000_000u64, std.u64.MAX]
+    for v in vals {
+        let b = std.bytes.Bytes.new()
+        proto_write_varint(mut b, v)
+        let pos: u64 = 0
+        let dec = proto_read_varint(b.view_of(), mut pos)?
+        assert dec == v
+        assert pos == b.len()
+    }
+
+    // 2. ZigZag i32 & i64 roundtrip
+    let i32s: Vec<i32> = [0i32, -1i32, 1i32, -2i32, 2147483647i32, -2147483648i32]
+    for v in i32s {
+        assert proto_zigzag_decode_i32(proto_zigzag_encode_i32(v)) == v
+    }
+    let i64s: Vec<i64> = [0i64, -1i64, 1i64, -2i64, std.i64.MAX, std.i64.MIN]
+    for v in i64s {
+        assert proto_zigzag_decode_i64(proto_zigzag_encode_i64(v)) == v
+    }
+
+    // 3. Hostile protobuf rejection: field 0, invalid wire types (3,4,6,7), overlong 11-byte varint, truncated len, bad UTF-8
+    let p0: u64 = 0
+    assert (try proto_read_tag([0x00u8], mut p0)) is .Err(StreamError.InvalidFilter { .. })
+    let p1: u64 = 0
+    assert (try proto_read_tag([0x0bu8], mut p1)) is .Err(StreamError.InvalidFilter { .. }) // wire type 3 (start group)
+    let p2: u64 = 0
+    assert (try proto_read_tag([0x0eu8], mut p2)) is .Err(StreamError.InvalidFilter { .. }) // wire type 6
+    let p3: u64 = 0
+    assert (try proto_read_varint([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x02u8], mut p3)) is .Err(StreamError.InvalidFilter { .. })
+    let p4: u64 = 0
+    assert (try proto_read_bytes([0x0au8, 0x01u8, 0x02u8], mut p4)) is .Err(StreamError.InvalidFilter { .. }) // declares len 10, has 2
+    let p5: u64 = 0
+    assert (try proto_read_str([0x02u8, 0xffu8, 0xfeu8], mut p5)) is .Err(StreamError.InvalidFilter { .. }) // invalid UTF-8
+}
+
+// ============================================================================
+// Test 2: Yellowstone Protobuf Wire Tag Verification + >4 MB Message Support
+// ============================================================================
+
+test "yellowstone SubscribeRequest and SubscribeUpdate wire tags roundtrip including >4 MB messages" {
+    let pk = codec.key_to_base58(make_key(0xaa))
+    let owner = codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)
+    let sig = codec.sig_to_base58(make_sig(0xbb))
+
+    let req = GrpcSubscribeRequest {
+        accounts: [(
+            "accts",
+            GrpcAccountFilterReq {
+                account: [pk.clone()],
+                owner: [owner.clone()],
+                filters: [
+                    GrpcAccountSubFilter.Datasize(165),
+                    GrpcAccountSubFilter.Memcmp { offset: 0, data: GrpcMemcmpData.Bytes([1u8, 2u8, 3u8]) },
+                ],
+                nonempty_txn_signature: .None,
+            },
+        )],
+        slots: [(
+            "slots",
+            GrpcSlotFilterReq { filter_by_commitment: .Some(true), interslot_updates: .Some(true), filter_by_status: [] },
+        )],
+        transactions: [(
+            "txs",
+            GrpcTxFilterReq {
+                vote: .Some(false),
+                failed: .None,
+                signature: .Some(sig.clone()),
+                account_include: [pk.clone()],
+                account_exclude: [],
+                account_required: [owner.clone()],
+            },
+        )],
+        blocks: [(
+            "blks",
+            GrpcBlockFilterReq {
+                account_include: [pk.clone()],
+                include_transactions: .Some(true),
+                include_accounts: .Some(true),
+                include_entries: .None,
+            },
+        )],
+        blocks_meta: ["bm"],
+        commitment: .Some(GRPC_COMMITMENT_CONFIRMED),
+        accounts_data_slice: [DataSlice { offset: 4, length: 8 }],
+        entries_present: false,
+        ping: .Some(99),
+        transactions_status: [(
+            "txst",
+            GrpcTxFilterReq {
+                vote: .Some(false),
+                failed: .Some(false),
+                signature: .None,
+                account_include: [pk.clone()],
+                account_exclude: [],
+                account_required: [],
+            },
+        )],
+        from_slot: .None,
+    }
+
+    let wire = encode_subscribe_request(req)
+    // Verify exact top-level geyser.proto tags appear in wire encoding:
+    // tag 1 (0x0a), tag 2 (0x12), tag 3 (0x1a), tag 4 (0x22), tag 5 (0x2a), tag 6 (0x30), tag 7 (0x3a), tag 9 (0x4a), tag 10 (0x52)
+    let seen_tags: Map<u32, bool> = Map.new()
+    let pos: u64 = 0
+    while pos < wire.len() {
+        let (f, w) = proto_read_tag(wire.view_of(), mut pos)?
+        seen_tags.insert(f, true)
+        proto_skip_field(wire.view_of(), mut pos, w)?
+    }
+    assert seen_tags.contains(1u32)
+    assert seen_tags.contains(2u32)
+    assert seen_tags.contains(3u32)
+    assert seen_tags.contains(4u32)
+    assert seen_tags.contains(5u32)
+    assert seen_tags.contains(6u32)
+    assert seen_tags.contains(7u32)
+    assert seen_tags.contains(9u32)
+    assert seen_tags.contains(10u32)
+
+    let dec = decode_subscribe_request(wire.view_of())?
+    assert dec.accounts.len() == 1 && dec.accounts[0].0 == "accts"
+    assert dec.slots.len() == 1 && dec.slots[0].1.interslot_updates == .Some(true)
+    assert dec.transactions.len() == 1 && dec.transactions[0].0 == "txs"
+    assert dec.transactions_status.len() == 1 && dec.transactions_status[0].0 == "txst"
+    assert dec.blocks.len() == 1 && dec.blocks[0].0 == "blks"
+    assert dec.blocks_meta.len() == 1 && dec.blocks_meta[0] == "bm"
+    assert dec.commitment == .Some(1i32)
+    assert dec.ping == .Some(99i32)
+    assert dec.accounts_data_slice.len() == 1 && dec.accounts_data_slice[0].offset == 4
+
+    // Verify SubscriptionHub.decode_grpc_subscribe returns valid JSON and defaults commitment to processed (0)!
+    let empty_req_json = SubscriptionHub.decode_grpc_subscribe([])?
+    assert json_str_field(empty_req_json, "commitment") == "processed"
+    assert json_i64_field(empty_req_json, "commitmentCode") == 0
+
+    // Verify >4 MB message (5 MiB account update) roundtrips cleanly through protobuf + 5B gRPC framing!
+    let big_data = Vec.filled(5_242_880, 0x7fu8)
+    let big_upd = GrpcSubscribeUpdate {
+        filters: ["whale"],
+        update: .Some(GrpcUpdateOneof.Account(GrpcUpdateAccount {
+            account: .Some(GrpcUpdateAccountInfo {
+                pubkey: make_key(0x01u8).bytes[0..32].to_vec(),
+                lamports: 9_999_999,
+                owner: codec.SYSTEM_PROGRAM_ID.bytes[0..32].to_vec(),
+                executable: false,
+                rent_epoch: std.u64.MAX,
+                data: move big_data,
+                write_version: 500_000,
+                txn_signature: .None,
+            }),
+            slot: 500_000,
+            is_startup: false,
+        })),
+    }
+    let big_wire = encode_subscribe_update(big_upd)
+    assert big_wire.len() > 5_242_880
+    let framed = http.grpc_frame_encode(big_wire.view_of())
+    let .Some((unframed, consumed)) = http.grpc_frame_decode(framed.view_of())? else { assert false; return }
+    assert consumed == framed.len()
+    let dec_big = decode_subscribe_update(unframed.view_of())?
+    assert dec_big.filters == ["whale"]
+    let .Some(GrpcUpdateOneof.Account(a_dec)) = dec_big.update else { assert false; return }
+    let .Some(ai_dec) = a_dec.account else { assert false; return }
+    assert ai_dec.data.len() == 5_242_880 && ai_dec.data[5_242_879] == 0x7fu8
+}
+
+// ============================================================================
+// Test 3: Exact Slot Ordering (tx -> block -> block_meta -> slot), Block Rank Index, 32-Slot Finalized
+// ============================================================================
+
+test "yellowstone exact slot ordering, block rank index, and 32-slot ordered finalized" {
+    let target = make_key(0x33u8)
+    let other = make_key(0x44u8)
+    let target_b58 = codec.key_to_base58(target)
+
+    // 1. Default commitment is PROCESSED (0) when omitted!
+    let sess = GrpcStreamSession.new(0)
+    let req = GrpcSubscribeRequest {
+        slots: [("s", GrpcSlotFilterReq { filter_by_commitment: .Some(true), interslot_updates: .Some(false), filter_by_status: [] })],
+        transactions: [("t", GrpcTxFilterReq {
+            vote: .Some(false),
+            failed: .None,
+            signature: .None,
+            account_include: [target_b58.clone()],
+            account_exclude: [],
+            account_required: [],
+        })],
+        blocks: [("b", GrpcBlockFilterReq {
+            account_include: [target_b58.clone()],
+            include_transactions: .Some(true),
+            include_accounts: .Some(false),
+            include_entries: .None,
+        })],
+        blocks_meta: ["bm"],
+        commitment: .None, // OMITTED -> MUST default to 0 (PROCESSED)!
+    }
+    let _ = sess.apply_request_bytes(encode_subscribe_request(req).view_of(), 1_000)?
+    assert sess.active.commitment == GRPC_COMMITMENT_PROCESSED
+
+    // 5 txs in block at ranks [0,1,2,3,4]; ONLY ranks 1 and 4 match `target`!
+    let txs: Vec<LiveTxEvent> = [
+        LiveTxEvent { signature: make_sig(1u8), slot: 100, rank: 0, err: .None, result_known: false, logs_known: false, mentions: [other], logs: [] },
+        LiveTxEvent { signature: make_sig(2u8), slot: 100, rank: 1, err: .None, result_known: false, logs_known: false, mentions: [target], logs: [] },
+        LiveTxEvent { signature: make_sig(3u8), slot: 100, rank: 2, err: .None, result_known: false, logs_known: false, mentions: [other], logs: [] },
+        LiveTxEvent { signature: make_sig(4u8), slot: 100, rank: 3, err: .None, result_known: false, logs_known: false, mentions: [other], logs: [] },
+        LiveTxEvent { signature: make_sig(5u8), slot: 100, rank: 4, err: .None, result_known: false, logs_known: false, mentions: [target], logs: [] },
+    ]
+
+    let updates = sess.on_slot_block(make_live_block(100, false), txs.view_of(), [], GRPC_COMMITMENT_PROCESSED, 2_000)
+    // Exact order: Transaction(rank=1), Transaction(rank=4), Block, BlockMeta, Slot(status=0)!
+    assert updates.len() == 5
+
+    let .Some(GrpcUpdateOneof.Transaction(u0)) = updates[0].update else { assert false; return }
+    assert u0.transaction.index == 1 // block rank 1, NOT match rank 0!
+    assert u0.transaction.meta is .None // transactions without `failed` goes out immediately with NO meta!
+
+    let .Some(GrpcUpdateOneof.Transaction(u1)) = updates[1].update else { assert false; return }
+    assert u1.transaction.index == 4 // block rank 4, NOT match rank 1!
+    assert u1.transaction.meta is .None
+
+    let .Some(GrpcUpdateOneof.Block(u2)) = updates[2].update else { assert false; return }
+    assert u2.slot == 100 && u2.transactions.len() == 2 && u2.transactions[0].index == 1 && u2.transactions[1].index == 4
+
+    let .Some(GrpcUpdateOneof.BlockMeta(u3)) = updates[3].update else { assert false; return }
+    assert u3.slot == 100
+
+    let .Some(GrpcUpdateOneof.Slot(u4)) = updates[4].update else { assert false; return }
+    assert u4.slot == 100 && u4.status == SLOT_STATUS_PROCESSED
+
+    // 2. Finalized (commitment = 2) waits 32 slots in ascending order & drops dead fork slots!
+    let fin_sess = GrpcStreamSession.new(0)
+    let fin_req = GrpcSubscribeRequest {
+        slots: [("s", GrpcSlotFilterReq { filter_by_commitment: .Some(true), interslot_updates: .Some(false), filter_by_status: [] })],
+        blocks_meta: ["bm"],
+        commitment: .Some(GRPC_COMMITMENT_FINALIZED),
+    }
+    let _ = fin_sess.apply_request_bytes(encode_subscribe_request(fin_req).view_of(), 1_000)?
+
+    // Push slots 100, 101, 102, ..., 131 -> ZERO finalized emissions yet (depth < 32)!
+    for sl in 100u64..132u64 {
+        let res = fin_sess.on_slot_block(make_live_block(sl, false), [], [], GRPC_COMMITMENT_CONFIRMED, 2_000 + sl)
+        assert res.is_empty()
+    }
+    // Mark slot 101 dead (fork rolled back) -> MUST NOT finalize when slot 133 arrives!
+    let _ = fin_sess.on_slot_dead(101, 100, .Some("fork rolled back"), 2_500)
+
+    // Slot 132 arrives -> finalized_cutoff = 100 -> emits slot 100 ONLY (`block_meta` then `slot(status=2)`)!
+    let at_132 = fin_sess.on_slot_block(make_live_block(132, false), [], [], GRPC_COMMITMENT_CONFIRMED, 3_000)
+    assert at_132.len() == 2
+    let .Some(GrpcUpdateOneof.BlockMeta(fm0)) = at_132[0].update else { assert false; return }
+    let .Some(GrpcUpdateOneof.Slot(fs0)) = at_132[1].update else { assert false; return }
+    assert fm0.slot == 100 && fs0.slot == 100 && fs0.status == SLOT_STATUS_FINALIZED
+
+    // Slot 133 arrives -> slot 101 was dead so NOTHING emitted!
+    let at_133 = fin_sess.on_slot_block(make_live_block(133, false), [], [], GRPC_COMMITMENT_CONFIRMED, 3_100)
+    assert at_133.is_empty()
+
+    // Slot 134 arrives -> slot 102 finalizes cleanly in order!
+    let at_134 = fin_sess.on_slot_block(make_live_block(134, false), [], [], GRPC_COMMITMENT_CONFIRMED, 3_200)
+    assert at_134.len() == 2
+    let .Some(GrpcUpdateOneof.Slot(fs2)) = at_134[1].update else { assert false; return }
+    assert fs2.slot == 102 && fs2.status == SLOT_STATUS_FINALIZED
+}
+
+// ============================================================================
+// Test 4: `failed` Filter & `transactions_status` Wait for Verified Result
+// ============================================================================
+
+test "yellowstone failed filter and transactions_status wait for known result and skip unknown" {
+    let target = make_key(0x71u8)
+    let target_b58 = codec.key_to_base58(target)
+
+    let sess = GrpcStreamSession.new(0)
+    let req = GrpcSubscribeRequest {
+        transactions: [("only_ok", GrpcTxFilterReq {
+            vote: .Some(false),
+            failed: .Some(false),
+            signature: .None,
+            account_include: [target_b58.clone()],
+            account_exclude: [],
+            account_required: [],
+        })],
+        transactions_status: [("status_all", GrpcTxFilterReq {
+            vote: .Some(false),
+            failed: .None,
+            signature: .None,
+            account_include: [target_b58.clone()],
+            account_exclude: [],
+            account_required: [],
+        })],
+        commitment: .Some(GRPC_COMMITMENT_CONFIRMED),
+    }
+    let _ = sess.apply_request_bytes(encode_subscribe_request(req).view_of(), 1_000)?
+
+    // Block arrives with result_known == false -> NEITHER `only_ok` NOR `status_all` fires!
+    let tx_pending = LiveTxEvent {
+        signature: make_sig(0x81u8),
+        slot: 300,
+        rank: 7,
+        err: .None,
+        result_known: false,
+        logs_known: false,
+        mentions: [target],
+        logs: [],
+    }
+    let early = sess.on_slot_block(make_live_block(300, false), [tx_pending], [], GRPC_COMMITMENT_CONFIRMED, 2_000)
+    assert early.is_empty()
+
+    // 2-peer quorum confirms rank 7 succeeded -> BOTH `only_ok` (with meta!) and `status_all` fire with index=7!
+    let tx_ok = LiveTxEvent {
+        signature: make_sig(0x81u8),
+        slot: 300,
+        rank: 7,
+        err: .None,
+        result_known: true,
+        logs_known: true,
+        mentions: [target],
+        logs: ["Program log: ok"],
+        fee: 5_000,
+    }
+    let confirmed_ok = sess.on_tx_result_confirmed(tx_ok, false, 3_000)
+    assert confirmed_ok.len() == 2
+    let .Some(GrpcUpdateOneof.Transaction(tu)) = confirmed_ok[0].update else { assert false; return }
+    assert tu.transaction.index == 7
+    let .Some(tmeta) = tu.transaction.meta else { assert false; return }
+    assert tmeta.fee == 5_000 && tmeta.err is .None
+    let .Some(GrpcUpdateOneof.TransactionStatus(tsu)) = confirmed_ok[1].update else { assert false; return }
+    assert tsu.index == 7 && tsu.err is .None
+
+    // 2-peer quorum confirms rank 9 FAILED -> `only_ok` skips it, `status_all` emits it with err!
+    let tx_fail = LiveTxEvent {
+        signature: make_sig(0x82u8),
+        slot: 300,
+        rank: 9,
+        err: .Some("{\"InstructionError\":[0,{\"Custom\":7}]}"),
+        result_known: true,
+        logs_known: true,
+        mentions: [target],
+        logs: [],
+    }
+    let confirmed_fail = sess.on_tx_result_confirmed(tx_fail, false, 4_000)
+    assert confirmed_fail.len() == 1
+    let .Some(GrpcUpdateOneof.TransactionStatus(tsf)) = confirmed_fail[0].update else { assert false; return }
+    assert tsf.index == 9 && tsf.err == .Some("{\"InstructionError\":[0,{\"Custom\":7}]}")
+}
+
+// ============================================================================
+// Test 5: Strict gRPC Validation, UNIMPLEMENTED Rules, Interslot Updates, 1000-Filter Cap
+// ============================================================================
+
+test "yellowstone strict filter errors, unimplemented features, interslot gating, and 1000-filter cap" {
+    // 1. Invalid base58 address -> INVALID_ARGUMENT (NEVER silently dropped!)
+    let bad_acct_req = GrpcSubscribeRequest {
+        accounts: [("bad", GrpcAccountFilterReq { account: ["not-valid-base58!"], owner: [], filters: [] })],
+    }
+    let r_bad_acct = try SubscriptionHub.decode_grpc_subscribe(encode_subscribe_request(bad_acct_req).view_of())
+    assert r_bad_acct is .Err(StreamError.InvalidFilter { .. })
+    if r_bad_acct is .Err(e) {
+        assert stream_error_to_grpc_status(e).code == GRPC_STATUS_INVALID_ARGUMENT
+    }
+
+    let bad_tx_req = GrpcSubscribeRequest {
+        transactions: [("badtx", GrpcTxFilterReq {
+            account_include: ["too-short"],
+        })],
+    }
+    assert (try SubscriptionHub.decode_grpc_subscribe(encode_subscribe_request(bad_tx_req).view_of())) is .Err(StreamError.InvalidFilter { .. })
+
+    let bad_sig_req = GrpcSubscribeRequest {
+        transactions: [("badsig", GrpcTxFilterReq {
+            signature: .Some("invalid-sig"),
+        })],
+    }
+    assert (try SubscriptionHub.decode_grpc_subscribe(encode_subscribe_request(bad_sig_req).view_of())) is .Err(StreamError.InvalidFilter { .. })
+
+    let bad_commit_req = GrpcSubscribeRequest { commitment: .Some(9) }
+    assert (try SubscriptionHub.decode_grpc_subscribe(encode_subscribe_request(bad_commit_req).view_of())) is .Err(StreamError.InvalidFilter { .. })
+
+    // 2. from_slot, entries, include_entries, completed (4), created_bank (5) -> UNIMPLEMENTED!
+    let from_slot_req = GrpcSubscribeRequest { from_slot: .Some(12345) }
+    let r_fs = try SubscriptionHub.decode_grpc_subscribe(encode_subscribe_request(from_slot_req).view_of())
+    assert r_fs is .Err(StreamError.Unimplemented { .. })
+    if r_fs is .Err(e) {
+        assert stream_error_to_grpc_status(e).code == GRPC_STATUS_UNIMPLEMENTED
+    }
+
+    let entries_req = GrpcSubscribeRequest { entries_present: true }
+    assert (try SubscriptionHub.decode_grpc_subscribe(encode_subscribe_request(entries_req).view_of())) is .Err(StreamError.Unimplemented { .. })
+
+    let blk_entries_req = GrpcSubscribeRequest {
+        blocks: [("b", GrpcBlockFilterReq { include_entries: .Some(true) })],
+    }
+    assert (try SubscriptionHub.decode_grpc_subscribe(encode_subscribe_request(blk_entries_req).view_of())) is .Err(StreamError.Unimplemented { .. })
+
+    let completed_req = GrpcSubscribeRequest {
+        slots: [("s", GrpcSlotFilterReq { filter_by_status: [SLOT_STATUS_COMPLETED] })],
+    }
+    assert (try SubscriptionHub.decode_grpc_subscribe(encode_subscribe_request(completed_req).view_of())) is .Err(StreamError.Unimplemented { .. })
+
+    let created_bank_req = GrpcSubscribeRequest {
+        slots: [("s", GrpcSlotFilterReq { filter_by_status: [SLOT_STATUS_CREATED_BANK] })],
+    }
+    assert (try SubscriptionHub.decode_grpc_subscribe(encode_subscribe_request(created_bank_req).view_of())) is .Err(StreamError.Unimplemented { .. })
+
+    // 3. interslot_updates gates first_shred (3) and dead (6)!
+    let sess = GrpcStreamSession.new(0)
+    let inter_req = GrpcSubscribeRequest {
+        slots: [
+            ("plain", GrpcSlotFilterReq { interslot_updates: .Some(false) }),
+            ("inter", GrpcSlotFilterReq { interslot_updates: .Some(true) }),
+        ],
+    }
+    let _ = sess.apply_request_bytes(encode_subscribe_request(inter_req).view_of(), 100)?
+    let .Some(fs_upd) = sess.on_first_shred(500, 499, 200) else { assert false; return }
+    assert fs_upd.filters == ["inter"]
+    let .Some(GrpcUpdateOneof.Slot(fs_s)) = fs_upd.update else { assert false; return }
+    assert fs_s.status == SLOT_STATUS_FIRST_SHRED_RECEIVED
+
+    let .Some(dead_upd) = sess.on_slot_dead(500, 499, .Some("aborted"), 300) else { assert false; return }
+    assert dead_upd.filters == ["inter"]
+    let .Some(GrpcUpdateOneof.Slot(dead_s)) = dead_upd.update else { assert false; return }
+    assert dead_s.status == SLOT_STATUS_DEAD
+
+    // 4. MAX_GRPC_FILTERS = 1_000: 1,000 passes, 1,001 fails INVALID_ARGUMENT!
+    let bm_1000: Vec<str> = Vec.with_capacity(1_000)
+    for i in 0..1_000 { bm_1000.push("f${i}") }
+    let ok_1000 = GrpcSubscribeRequest { blocks_meta: move bm_1000 }
+    assert (try SubscriptionHub.decode_grpc_subscribe(encode_subscribe_request(ok_1000).view_of())) is .Ok(_)
+
+    let bm_1001: Vec<str> = Vec.with_capacity(1_001)
+    for i in 0..1_001 { bm_1001.push("f${i}") }
+    let bad_1001 = GrpcSubscribeRequest { blocks_meta: move bm_1001 }
+    assert (try SubscriptionHub.decode_grpc_subscribe(encode_subscribe_request(bad_1001).view_of())) is .Err(StreamError.InvalidFilter { .. })
+}
+
+// ============================================================================
+// Test 6: x-token Auth, Ping/Pong, 15s Keepalive, Client Half-Close, All 6 Unary gRPC Methods
+// ============================================================================
+
+test "yellowstone x-token auth, ping pong, 15s keepalive, half-close, and all 6 unary methods" {
+    // 1. Constant-time x-token auth
+    assert check_grpc_auth([], "") is .Ok(())
+    assert check_grpc_auth([], "secret-token") is .Err(_)
+    assert check_grpc_auth([("x-token", "secret-toke")], "secret-token") is .Err(_)
+    assert check_grpc_auth([("x-token", "secret-token!")], "secret-token") is .Err(_)
+    assert check_grpc_auth([("X-Token", "secret-token")], "secret-token") is .Ok(())
+
+    // 2. Ping/Pong keeps active filters intact + 15s keepalive + client half-close keeps hearing!
+    let sess = GrpcStreamSession.new(1_000_000_000)
+    let sub_req = GrpcSubscribeRequest {
+        slots: [("s", GrpcSlotFilterReq {})],
+        commitment: .Some(GRPC_COMMITMENT_PROCESSED),
+    }
+    assert sess.apply_request_bytes(encode_subscribe_request(sub_req).view_of(), 1_000_000_000)? is .None
+
+    let ping_only = GrpcSubscribeRequest { ping: .Some(42) }
+    let .Some(pong_upd) = sess.apply_request_bytes(encode_subscribe_request(ping_only).view_of(), 2_000_000_000)? else {
+        assert false
+        return
+    }
+    assert pong_upd.update == .Some(GrpcUpdateOneof.Pong(42))
+
+    // Keepalive ping: 14.9s quiet -> None; 15.0s quiet -> Ping!
+    assert sess.maybe_keepalive_ping(16_900_000_000) is .None
+    let .Some(kp) = sess.maybe_keepalive_ping(17_000_000_000) else { assert false; return }
+    assert kp.update == .Some(GrpcUpdateOneof.Ping)
+
+    // Client half-close keeps receiving slot updates (and active filter survived ping)!
+    sess.close_client_send()
+    assert sess.client_send_closed
+    let after_half_close = sess.on_slot_block(make_live_block(700, false), [], [], GRPC_COMMITMENT_PROCESSED, 18_000_000_000)
+    assert after_half_close.len() == 1
+
+    // 3. All 6 unary gRPC methods via dispatch_grpc_unary with real HistoryStore!
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("streams-grpc-unary-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let store = accounts.AccountStore.open("${dir}/accounts")?
+    let idx = index.IndexStore.open("${dir}/index")?
+    let hist = history.HistoryStore.open("${dir}/history", 0)?
+    let bh = make_key(0x57u8)
+    let bh_b58 = codec.key_to_base58(bh)
+
+    hist.put_block(history.StoredBlockRecord {
+        slot: 487_800_009,
+        parent_slot: 487_800_008,
+        blockhash: bh,
+        parent_blockhash: make_key(0x56u8),
+        block_time: .Some(1_798_586_000i64),
+        block_height: 465_100_009,
+        total_tx_count: 5,
+        generation: 1,
+        txs: [],
+    }, [])?
+
+    let ctx = WsRpcContext {
+        store: move store,
+        idx: move idx,
+        hist: move hist,
+        exact: tap.ExactState.new(487_800_009, 487_800_000),
+        bank_state: bank.BankManifest.empty(),
+        sched: leaders.LeaderScheduleCache.empty(),
+    }
+    let auth_hdr: Vec<(str, str)> = [("x-token", "tok123")]
+
+    // Auth failure returns UNAUTHENTICATED
+    let (_, st_unauth) = dispatch_grpc_unary(
+        "/geyser.Geyser/Ping",
+        [("x-token", "wrong")],
+        http.grpc_frame_encode(encode_ping_request(7).view_of()).view_of(),
+        "tok123",
+        mut ctx,
+    )
+    assert st_unauth.code == GRPC_STATUS_UNAUTHENTICATED
+
+    // 3a. Ping
+    let (r_ping, st_ping) = dispatch_grpc_unary(
+        "/geyser.Geyser/Ping",
+        auth_hdr.view_of(),
+        http.grpc_frame_encode(encode_ping_request(7).view_of()).view_of(),
+        "tok123",
+        mut ctx,
+    )
+    assert st_ping.code == GRPC_STATUS_OK
+    let .Some((p_ping, _)) = http.grpc_frame_decode(r_ping.view_of())? else { assert false; return }
+    assert decode_pong_response(p_ping.view_of())? == 7
+
+    // 3b. GetVersion
+    let (r_ver, st_ver) = dispatch_grpc_unary(
+        "/geyser.Geyser/GetVersion",
+        auth_hdr.view_of(),
+        http.grpc_frame_encode([]).view_of(),
+        "tok123",
+        mut ctx,
+    )
+    assert st_ver.code == GRPC_STATUS_OK
+    let .Some((p_ver, _)) = http.grpc_frame_decode(r_ver.view_of())? else { assert false; return }
+    let ver_json = decode_get_version_response(p_ver.view_of())?
+    assert ver_json == GEYSER_VERSION_JSON
+    assert ver_json.contains(rpc_chain.BLOOD_SOLANA_CORE_VERSION)
+    assert !ver_json.contains("2.3.0-blood")
+    assert !ver_json.contains("$${")
+
+    // 3c. GetSlot (confirmed -> tip, finalized -> tip - 32, invalid commitment 7 -> INVALID_ARGUMENT)
+    let (r_slot, st_slot) = dispatch_grpc_unary(
+        "/geyser.Geyser/GetSlot",
+        auth_hdr.view_of(),
+        http.grpc_frame_encode(encode_commitment_request(.Some(1)).view_of()).view_of(),
+        "tok123",
+        mut ctx,
+    )
+    assert st_slot.code == GRPC_STATUS_OK
+    let .Some((p_slot, _)) = http.grpc_frame_decode(r_slot.view_of())? else { assert false; return }
+    assert decode_get_slot_response(p_slot.view_of())? == 487_800_009
+
+    let (r_slot_fin, st_slot_fin) = dispatch_grpc_unary(
+        "/geyser.Geyser/GetSlot",
+        auth_hdr.view_of(),
+        http.grpc_frame_encode(encode_commitment_request(.Some(2)).view_of()).view_of(),
+        "tok123",
+        mut ctx,
+    )
+    assert st_slot_fin.code == GRPC_STATUS_OK
+    let .Some((p_slot_fin, _)) = http.grpc_frame_decode(r_slot_fin.view_of())? else { assert false; return }
+    assert decode_get_slot_response(p_slot_fin.view_of())? == 487_800_009 - 32
+
+    let (_, st_bad_c) = dispatch_grpc_unary(
+        "/geyser.Geyser/GetSlot",
+        auth_hdr.view_of(),
+        http.grpc_frame_encode(encode_commitment_request(.Some(7)).view_of()).view_of(),
+        "tok123",
+        mut ctx,
+    )
+    assert st_bad_c.code == GRPC_STATUS_INVALID_ARGUMENT
+
+    // 3d. GetBlockHeight
+    let (r_bh, st_bh) = dispatch_grpc_unary(
+        "/geyser.Geyser/GetBlockHeight",
+        auth_hdr.view_of(),
+        http.grpc_frame_encode(encode_commitment_request(.None).view_of()).view_of(),
+        "tok123",
+        mut ctx,
+    )
+    assert st_bh.code == GRPC_STATUS_OK
+    let .Some((p_bh, _)) = http.grpc_frame_decode(r_bh.view_of())? else { assert false; return }
+    assert decode_get_block_height_response(p_bh.view_of())? == 465_100_009
+
+    // 3e. GetLatestBlockhash
+    let (r_lbh, st_lbh) = dispatch_grpc_unary(
+        "/geyser.Geyser/GetLatestBlockhash",
+        auth_hdr.view_of(),
+        http.grpc_frame_encode(encode_commitment_request(.Some(1)).view_of()).view_of(),
+        "tok123",
+        mut ctx,
+    )
+    assert st_lbh.code == GRPC_STATUS_OK
+    let .Some((p_lbh, _)) = http.grpc_frame_decode(r_lbh.view_of())? else { assert false; return }
+    let lbh = decode_get_latest_blockhash_response(p_lbh.view_of())?
+    assert lbh.slot == 487_800_009 && lbh.blockhash == bh_b58 && lbh.last_valid_block_height == 465_100_159
+
+    // 3f. IsBlockhashValid (valid=true, valid=false, invalid base58 -> INVALID_ARGUMENT)
+    let (r_val_t, st_vt) = dispatch_grpc_unary(
+        "/geyser.Geyser/IsBlockhashValid",
+        auth_hdr.view_of(),
+        http.grpc_frame_encode(encode_is_blockhash_valid_request(GrpcIsBlockhashValidReq { blockhash: bh_b58.clone(), commitment: .Some(1) }).view_of()).view_of(),
+        "tok123",
+        mut ctx,
+    )
+    assert st_vt.code == GRPC_STATUS_OK
+    let .Some((p_vt, _)) = http.grpc_frame_decode(r_val_t.view_of())? else { assert false; return }
+    let vt = decode_is_blockhash_valid_response(p_vt.view_of())?
+    assert vt.slot == 487_800_009 && vt.valid
+
+    // Unknown blockhash across incomplete 150-block history must refuse (UNAVAILABLE), never guess false!
+    let (_, st_vf_unknown) = dispatch_grpc_unary(
+        "/geyser.Geyser/IsBlockhashValid",
+        auth_hdr.view_of(),
+        http.grpc_frame_encode(encode_is_blockhash_valid_request(GrpcIsBlockhashValidReq { blockhash: codec.key_to_base58(make_key(0x58u8)), commitment: .Some(1) }).view_of()).view_of(),
+        "tok123",
+        mut ctx,
+    )
+    assert st_vf_unknown.code == GRPC_STATUS_UNAVAILABLE
+
+    // Once 151 unbroken blocks exist up to tip, an absent blockhash is proven expired (`valid == false`).
+    let chain_start: u64 = 487_800_009 - 151
+    for s in chain_start..487_800_009 {
+        ctx.hist.put_block(history.StoredBlockRecord {
+            slot: s,
+            parent_slot: s - 1,
+            blockhash: make_key(((s % 200) + 1).to_u8()),
+            parent_blockhash: make_key((((s - 1) % 200) + 1).to_u8()),
+            block_time: .Some(1_798_585_800i64 + (s - chain_start).to_i64()),
+            block_height: 465_100_009 - (487_800_009 - s),
+            total_tx_count: 1,
+            generation: 1,
+            txs: [],
+        }, [])?
+    }
+    let (r_val_f, st_vf) = dispatch_grpc_unary(
+        "/geyser.Geyser/IsBlockhashValid",
+        auth_hdr.view_of(),
+        http.grpc_frame_encode(encode_is_blockhash_valid_request(GrpcIsBlockhashValidReq { blockhash: codec.key_to_base58(make_key(0xfe)), commitment: .Some(1) }).view_of()).view_of(),
+        "tok123",
+        mut ctx,
+    )
+    assert st_vf.code == GRPC_STATUS_OK
+    let .Some((p_vf, _)) = http.grpc_frame_decode(r_val_f.view_of())? else { assert false; return }
+    assert !decode_is_blockhash_valid_response(p_vf.view_of())?.valid
+
+    let (_, st_unk) = dispatch_grpc_unary(
+        "/geyser.Geyser/NoSuchMethod",
+        auth_hdr.view_of(),
+        http.grpc_frame_encode([]).view_of(),
+        "tok123",
+        mut ctx,
+    )
+    assert st_unk.code == GRPC_STATUS_UNIMPLEMENTED
+    }
+}
+
+// ============================================================================
+// Test 7: ShredStream Entry Filtering, Protobuf Roundtrip, Auth, Max Subs Cap
+// ============================================================================
+
+test "shredstream protobuf roundtrip, bincode entry program filter, ALT resolution, and max_subs cap" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("streams-shred-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let store = accounts.AccountStore.open("${dir}/accounts")?
+
+    let payer = make_key(0x01u8)
+    let dest = make_key(0x02u8)
+    let target_prog = make_key(0xaau8)
+    let noise_prog = make_key(0xbbu8)
+    let alt_key = make_key(0xccu8)
+    let alt_target = make_key(0xddu8)
+
+    // Store ALT containing alt_target in AccountStore
+    let _ = store.apply_layer(accounts.LayerBatch {
+        base_slot: 0,
+        slot: 10,
+        changes: [accounts.AccountChange {
+            key: alt_key,
+            account: .Some(make_stored_account(codec.ALT_PROGRAM_ID, 1_000_000, make_alt_account_data([alt_target]).view_of())),
+        }],
+        expected_lthash: .None,
+    })?
+
+    let target_tx = build_legacy_tx(0x11u8, payer, dest, target_prog, [1u8, 2u8, 3u8, 4u8])
+    let alt_v0_tx = build_v0_tx_with_alt(0x12u8, payer, noise_prog, alt_key, 0u8, 0u8)
+    let entry1_txs: Vec<Vec<u8>> = []
+    for i in 0..9 {
+        entry1_txs.push(build_legacy_tx((0x20 + i).to_u8(), payer, dest, noise_prog, [9u8, 8u8]))
+    }
+    entry1_txs.push(target_tx.clone())
+    entry1_txs.push(alt_v0_tx.clone())
+
+    let raw_entries = encode_bincode_entries_helper([
+        (64u64, make_key(0x01u8), []), // pure tick
+        (12u64, make_key(0x02u8), move entry1_txs),
+        (8u64, make_key(0x03u8), [build_legacy_tx(0x40u8, payer, dest, noise_prog, [0u8])]),
+    ])
+
+    let (ec, tc) = count_bincode_entries_and_txs(raw_entries.view_of())
+    assert ec == 3 && tc == 12
+
+    // Filter for `target_prog` + `alt_target` -> keeps ONLY target_tx and alt_v0_tx!
+    let .Some(filtered) = filter_bincode_entries_by_programs(
+        raw_entries.view_of(),
+        [target_prog, alt_target],
+        store,
+    ) else {
+        assert false
+        return
+    }
+    let .Some(reparsed) = parse_bincode_entries(filtered.view_of()) else { assert false; return }
+    assert reparsed.len() == 1
+    assert reparsed[0].num_hashes == 12
+    assert reparsed[0].txs.len() == 2
+    assert reparsed[0].txs[0] == target_tx
+    assert reparsed[0].txs[1] == alt_v0_tx
+    assert filtered.len() * 100 < raw_entries.len() * 30 // >70% bandwidth reduction!
+
+    // Protobuf roundtrip of ShredstreamEntry
+    let pb = encode_shredstream_entry(ShredstreamEntry { slot: 9002, entries: filtered.clone() })
+    let dec_pb = decode_shredstream_entry(pb.view_of())?
+    assert dec_pb.slot == 9002 && dec_pb.entries == filtered
+
+    // ShredstreamHub with max_subs = 2 + x-token + x-blood-program-filter
+    let sh = ShredstreamHub.new(2, "shred-secret")
+    assert sh.subscribe([], []) is .Err(_) // missing x-token
+    let bad_hdr: Vec<(str, str)> = [("x-token", "shred-secret"), ("x-blood-program-filter", "bad-key")]
+    let bad_res = sh.subscribe(bad_hdr.view_of(), [])
+    assert bad_res is .Err(_)
+    if bad_res is .Err(st) { assert st.code == GRPC_STATUS_INVALID_ARGUMENT }
+
+    let .Ok(s1) = sh.subscribe([("x-token", "shred-secret")], []) else { assert false; return }
+    let .Ok(s2) = sh.subscribe([
+        ("x-token", "shred-secret"),
+        ("x-blood-program-filter", codec.key_to_base58(target_prog)),
+    ], []) else { assert false; return }
+
+    // 3rd subscriber exceeds max_subs=2 -> RESOURCE_EXHAUSTED (8)!
+    let s3_res = sh.subscribe([("x-token", "shred-secret")], [])
+    assert s3_res is .Err(_)
+    if s3_res is .Err(st) { assert st.code == GRPC_STATUS_RESOURCE_EXHAUSTED }
+
+    // Batch 1 (slot 9001): ONLY noise_prog -> s1 gets it, s2 skips it!
+    let batch1 = encode_bincode_entries_helper([(5u64, make_key(0x11u8), [build_legacy_tx(0x51u8, payer, dest, noise_prog, [1u8])])])
+    sh.publish_entries_with_store(9001, batch1.view_of(), store)
+    // Batch 2 (slot 9002): noise + target -> s1 gets full, s2 gets ONLY target!
+    sh.publish_entries_with_store(9002, raw_entries.view_of(), store)
+
+    let .Some(m1a) = sh.pop_entry(s1) else { assert false; return }
+    let .Some(m1b) = sh.pop_entry(s1) else { assert false; return }
+    assert m1a.slot == 9001 && m1b.slot == 9002
+
+    let .Some(m2) = sh.pop_entry(s2) else { assert false; return }
+    assert m2.slot == 9002 // slot 9001 was completely skipped!
+    let .Some(p2) = parse_bincode_entries(m2.entries.view_of()) else { assert false; return }
+    assert p2.len() == 1 && p2[0].txs.len() == 1 && p2[0].txs[0] == target_tx
+    assert sh.pop_entry(s2) is .None
+
+    assert sh.unsubscribe(s1)
+    assert sh.unsubscribe(s2)
+    assert sh.active_subs == 0
+    }
+}
+
+// ============================================================================
+// Test 8: Yellowstone Account Filters (datasize, memcmp, lamports, slice) & Speculative Isolation
+// ============================================================================
+
+test "yellowstone account filters, dataSlice, and speculative PROCESSED vs CONFIRMED isolation" {
+    let owner = make_key(0x77u8)
+    let pk_match = make_key(0x88u8)
+    let pk_small_lamports = make_key(0x89u8)
+    let owner_b58 = codec.key_to_base58(owner)
+
+    let proc_sess = GrpcStreamSession.new(0)
+    let conf_sess = GrpcStreamSession.new(0)
+    let req_proc = GrpcSubscribeRequest {
+        accounts: [(
+            "whale_accts",
+            GrpcAccountFilterReq {
+                account: [],
+                owner: [owner_b58.clone()],
+                filters: [
+                    GrpcAccountSubFilter.Datasize(8),
+                    GrpcAccountSubFilter.Memcmp { offset: 2, data: GrpcMemcmpData.Base64(codec.base64_encode([0xcau8, 0xfeu8])) },
+                    GrpcAccountSubFilter.Lamports(GrpcLamportsCmp.Gt(1_000)),
+                ],
+                nonempty_txn_signature: .None,
+            },
+        )],
+        accounts_data_slice: [DataSlice { offset: 2, length: 4 }],
+        commitment: .Some(GRPC_COMMITMENT_PROCESSED),
+    }
+    let req_conf = GrpcSubscribeRequest {
+        accounts: [(
+            "whale_accts",
+            GrpcAccountFilterReq {
+                account: [],
+                owner: [owner_b58.clone()],
+                filters: [],
+                nonempty_txn_signature: .None,
+            },
+        )],
+        commitment: .Some(GRPC_COMMITMENT_CONFIRMED),
+    }
+
+    let _ = proc_sess.apply_request_bytes(encode_subscribe_request(req_proc).view_of(), 100)?
+    let _ = conf_sess.apply_request_bytes(encode_subscribe_request(req_conf).view_of(), 100)?
+
+    let changes: Vec<LiveAccountChange> = [
+        LiveAccountChange {
+            pubkey: pk_small_lamports,
+            slot: 9003,
+            lamports: 500, // fails lamports > 1000
+            owner,
+            executable: false,
+            rent_epoch: std.u64.MAX,
+            data: [0u8, 1u8, 0xcau8, 0xfeu8, 4u8, 5u8, 6u8, 7u8],
+        },
+        LiveAccountChange {
+            pubkey: pk_match,
+            slot: 9003,
+            lamports: 123_456,
+            owner,
+            executable: false,
+            rent_epoch: std.u64.MAX,
+            data: [0u8, 1u8, 0xcau8, 0xfeu8, 4u8, 5u8, 6u8, 7u8],
+        },
+    ]
+
+    // Speculative delta: PROCESSED gets ONLY pk_match (sliced to [0xca, 0xfe, 4, 5]), CONFIRMED gets NOTHING!
+    let proc_u = proc_sess.on_account_updates(changes.view_of(), true, 200)
+    assert proc_u.len() == 1
+    let .Some(GrpcUpdateOneof.Account(au)) = proc_u[0].update else { assert false; return }
+    let .Some(ai) = au.account else { assert false; return }
+    assert ai.lamports == 123_456
+    assert ai.data == [0xcau8, 0xfeu8, 4u8, 5u8]
+
+    let conf_spec = conf_sess.on_account_updates(changes.view_of(), true, 200)
+    assert conf_spec.is_empty()
+
+    // Non-speculative exact/checked update reaches CONFIRMED cleanly!
+    let conf_real = conf_sess.on_account_updates(changes.view_of(), false, 300)
+    assert conf_real.len() == 2
+}
+

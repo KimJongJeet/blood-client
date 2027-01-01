@@ -1,0 +1,248 @@
+/// Engine-reported live account pushes for `accountSubscribe` and `programSubscribe`
+/// as soon as a block arrives (ported from `state/src/events.rs`, `state/src/tap.rs`
+/// in `31e566b` and `7c8a801`).
+///
+/// Key invariants:
+/// - `publish_sure_accounts` delivers unchecked-bank-hash sure engine accounts ONLY to
+///   `processed` and `confirmed` subscribers — NEVER to `finalized`, and NEVER bumps
+///   `told_engine_slot` (so speculative early deltas stay untrusted until a checked bank hash).
+/// - `watched_among` includes brand-new (absent/closed) accounts whenever any `programSubscribe`
+///   watcher is active, capped at `WATCHED_MAX = 1_000` (`10 * SVM_ACCOUNTS_BATCH_MAX`).
+/// - `tell_watched` filters unchecked engine answers strictly to transaction-written accounts
+///   (`exact.written_by_tx`), never runtime-written accounts.
+/// - `push_watched_from_engine` NEVER queries the engine when `is_engine_wrong == true`.
+namespace streams
+
+pub const SVM_ACCOUNTS_BATCH_MAX: u64 = 100
+/// Maximum watched accounts per block queried from the engine (`10 * 100 = 1_000`).
+pub const WATCHED_MAX: u64 = 10u64 * SVM_ACCOUNTS_BATCH_MAX
+
+/// Pushes values that the engine is sure of after a block, without a checked bank hash.
+/// Delivered to `processed` and `confirmed` only; `finalized` waits for checked engine or layer.
+pub fn SubscriptionHub.publish_sure_accounts(mut hub: SubscriptionHub, changes: [LiveAccountChange]) {
+    let empty_units: Map<codec.Key, rpc_accounts.TokenUnits> = Map.new()
+    push_accounts_internal(mut hub, changes, PushedFrom.SureEngine, empty_units)
+}
+
+/// Pushes sure engine account changes with mint units lookup from `AccountStore`.
+pub fn SubscriptionHub.publish_sure_accounts_with_store(
+    mut hub: SubscriptionHub,
+    store: accounts.AccountStore,
+    changes: [LiveAccountChange],
+) needs { std.sys.Fs } {
+    let units_map = resolve_token_units_for_changes(store, changes)
+    push_accounts_internal(mut hub, changes, PushedFrom.SureEngine, units_map)
+}
+
+/// Selects accounts from `written` that somebody watches by address or by existing owner program.
+/// When any program watcher is active, newly created (absent or 0-lamport) accounts are also
+/// included because they may belong to a watched program (`31e566b:state/src/tap.rs::watched_among`).
+/// Capped at `WATCHED_MAX = 1_000`.
+pub fn watched_among(
+    store: accounts.AccountStore,
+    hub: SubscriptionHub,
+    written: [codec.Key],
+) -> Vec<codec.Key> needs { std.sys.Fs } {
+    let seen: Set<codec.Key> = Set.with_capacity(written.len())
+    let found: Vec<codec.Key> = []
+    let others: Vec<codec.Key> = []
+
+    for k in written {
+        if !seen.insert(k) {
+            continue
+        }
+        if hub.watches_account(k) {
+            found.push(k)
+        } else {
+            others.push(k)
+        }
+    }
+
+    if hub.watches_programs() && !others.is_empty() {
+        if (try store.get_many(others.view_of())) is .Ok((_, rows)) {
+            let new_accts: Vec<codec.Key> = []
+            for i in 0u64..others.len() {
+                match rows[i] {
+                    .Some(row) => {
+                        if row.lamports > 0u64 {
+                            if hub.watches_program(row.owner) {
+                                found.push(others[i])
+                            }
+                        } else {
+                            new_accts.push(others[i])
+                        }
+                    },
+                    .None => new_accts.push(others[i]),
+                }
+            }
+            for nk in new_accts {
+                found.push(nk)
+            }
+        }
+    }
+
+    if found.len() > WATCHED_MAX {
+        found.truncate(WATCHED_MAX)
+    }
+    found
+}
+
+/// One engine-reported watched account tuple `(key, slot, live_or_closed_account)`.
+pub struct WatchedEngineValue {
+    pub key: codec.Key
+    pub slot: u64
+    pub account: Option<codec.StoredAccount>
+}
+
+/// Queries the engine (`POST <node_url>/market/rpc/accounts`) until it has executed `slot`,
+/// retrying according to `wait_schedule_ms` (default `[0, 200, 400, 800]` ms).
+/// Returns `(known_values, is_bank_hash_checked)` matching `31e566b:state/src/tap.rs::written_by`.
+pub fn written_by_with_waits(
+    node_url: str,
+    send_key: str,
+    slot: u64,
+    keys: [codec.Key],
+    wait_schedule_ms: [u64],
+) -> (Vec<WatchedEngineValue>, bool) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if node_url.is_empty() || keys.is_empty() {
+        return ([], false)
+    }
+    for wait_ms in wait_schedule_ms {
+        if wait_ms > 0u64 {
+            std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+        }
+        let .Some(answer) = rpc_accounts.post_engine_accounts_within_ns(
+            node_url,
+            send_key,
+            keys,
+            2_000_000_000u64,
+        ) else {
+            return ([], false)
+        }
+        let .Some((known, is_checked)) = rpc_accounts.sure_accounts_of_engine(answer, keys.len()) else {
+            continue
+        }
+        let is_behind = false
+        for item_opt in known {
+            if item_opt is .Some(ea) && ea.slot < slot {
+                is_behind = true
+                break
+            }
+        }
+        if !is_behind {
+            let out: Vec<WatchedEngineValue> = []
+            for i in 0u64..keys.len() {
+                if known[i] is .Some(ea) {
+                    let row_copy: Option<codec.StoredAccount> = match ea.account {
+                        .Some(a) => .Some(codec.StoredAccount {
+                            lamports: a.lamports,
+                            owner: a.owner,
+                            executable: a.executable,
+                            rent_epoch: a.rent_epoch,
+                            data: a.data.view_of().to_vec(),
+                        }),
+                        .None => .None,
+                    }
+                    out.push(WatchedEngineValue { key: keys[i], slot: ea.slot, account: move row_copy })
+                }
+            }
+            return (move out, is_checked)
+        }
+    }
+    ([], false)
+}
+
+/// Default `written_by` using the exact `[0, 200, 400, 800]` ms retry schedule from `tap.rs`.
+pub fn written_by(
+    node_url: str,
+    send_key: str,
+    slot: u64,
+    keys: [codec.Key],
+) -> (Vec<WatchedEngineValue>, bool) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    written_by_with_waits(node_url, send_key, slot, keys, [0u64, 200u64, 400u64, 800u64])
+}
+
+/// Publishes engine-reported watched account values to `hub` (`31e566b:state/src/tap.rs::tell_watched`).
+/// When `!is_checked`, filters out runtime-written accounts (only transaction-written accounts pass).
+pub fn tell_watched(
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+    mut hub: SubscriptionHub,
+    known: [WatchedEngineValue],
+    is_checked: bool,
+) needs { std.sys.Fs } {
+    let changes: Vec<LiveAccountChange> = []
+    for item in known {
+        if !is_checked {
+            let db_owner: Option<codec.Key> = match (try store.get(item.key)) {
+                .Ok(.Some(a)) => if a.lamports > 0u64 { .Some(a.owner) } else { .None },
+                _ => .None,
+            }
+            if exact.written_by_tx(item.key, db_owner).is_none() {
+                continue
+            }
+        }
+        let row_opt: Option<codec.StoredAccount> = match item.account {
+            .Some(a) => .Some(codec.StoredAccount {
+                lamports: a.lamports,
+                owner: a.owner,
+                executable: a.executable,
+                rent_epoch: a.rent_epoch,
+                data: a.data.view_of().to_vec(),
+            }),
+            .None => .None,
+        }
+        if LiveAccountChange.of_engine(store, item.key, item.slot, row_opt) is .Some(ch) {
+            changes.push(move ch)
+        }
+    }
+    if changes.is_empty() {
+        return
+    }
+    if is_checked {
+        hub.publish_accounts_with_store(store, changes.view_of())
+    } else {
+        hub.publish_sure_accounts_with_store(store, changes.view_of())
+    }
+}
+
+/// End-to-end block-arrival hook for `accountSubscribe` and `programSubscribe`:
+/// Skips completely when `is_engine_wrong == true`, chunks `watched` by
+/// `SVM_ACCOUNTS_BATCH_MAX = 100`, queries the engine, and pushes updates to `hub`.
+/// Returns the number of engine batches queried.
+pub fn push_watched_from_engine(
+    node_url: str,
+    send_key: str,
+    is_engine_wrong: bool,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+    mut hub: SubscriptionHub,
+    block_slot: u64,
+    written: [codec.Key],
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if node_url.is_empty() || is_engine_wrong {
+        return 0u64
+    }
+    let watched = watched_among(store, hub, written)
+    if watched.is_empty() {
+        return 0u64
+    }
+    let batches: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < watched.len() {
+        let end = std.num.min(pos + SVM_ACCOUNTS_BATCH_MAX, watched.len())
+        let part: Vec<codec.Key> = Vec.with_capacity(end - pos)
+        for i in pos..end {
+            part.push(watched[i])
+        }
+        let (known, is_checked) = written_by(node_url, send_key, block_slot, part.view_of())
+        tell_watched(store, exact, mut hub, known.view_of(), is_checked)
+        batches += 1u64
+        pos = end
+    }
+    batches
+}
+
+// ============================================================================
+// Stream Tests (`31e566b` events/push_tests.rs + tap.rs + `7c8a801`)
+// ============================================================================

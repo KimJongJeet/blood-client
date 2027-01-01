@@ -1,0 +1,1832 @@
+/// Real-TCP unit and integration tests for `HISTORY_OLDER_URL` historical fallback.
+///
+/// Spins up real local TCP HTTP/1.1 stand-in old-state servers on `127.0.0.1:0` testing:
+/// - Unset `HISTORY_OLDER_URL` -> disabled no-op, zero network calls, normal local behavior
+/// - `getFirstAvailableBlock` -> older server's slot
+/// - `getTransaction`, `getBlock`, `getBlockTime` -> local served locally; `< first_available_slot`
+///   or missing locally forwarded verbatim
+/// - `getSignatureStatuses` -> `searchTransactionHistory: true` splices missing positions only;
+///   `false`/omitted makes zero older calls
+/// - `getSignaturesForAddress` and REST `GET /state/signatures/:address` -> own first (`>= first`),
+///   then older (`< first`), deduplicated, zero duplicates, zero gaps, with overlapping boundary
+///   blocks, multi-tx boundary slot, heavy overlap pagination, disjoint older server, `before`
+///   (local / older / boundary / unknown), `until` (local / older), and `limit`
+/// - Failure modes: unreachable port, HTTP 500, malformed JSON, missing `result`, and hanging
+///   server exceeding strict 2,000 ms timeout -> clear `-32098` / HTTP 502 / 504 error, NEVER
+///   `null`, `"not found"`, or a truncated local-only signature page.
+namespace rpc_chain
+
+priv struct MockSigEntry {
+    sig: str
+    slot: u64
+    block_time: i64
+    memo: Option<str>
+}
+
+@derive(Copy, Eq)
+priv enum MockOlderMode {
+    Normal
+    Http500
+    MalformedJson
+    MissingResult
+    Hang
+    ErrorNullResult
+    ErrorNonObject
+    ZeroRestSlot
+    EmptyOnUnknownBefore
+    HotOverlap40k
+    SlowOverlapPages
+}
+
+priv linear struct MockOlderServerArg {
+    listener_fd: i32
+    mode: MockOlderMode
+    first_slot: u64
+    entries: Vec<MockSigEntry>
+    known_extra_sigs: Vec<(str, u64)>
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+    req_count: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn sleep_ms(ms: u64) {
+    let wf = std.sync.WaitFlag.new()
+    let _ = wf.wait_timeout(ms.saturating_mul(1_000_000u64))
+    wf.close()
+}
+
+priv fn mock_sig_entry_rpc_json(e: MockSigEntry) -> codec.JsonValue {
+    let bt: codec.JsonValue = if e.block_time > 0i64 { .Int(e.block_time) } else { .Null }
+    .Object([
+        ("signature", .Str(e.sig.clone())),
+        ("slot", .Uint(e.slot)),
+        ("err", .Null),
+        ("memo", json_opt_str(match e.memo { .Some(m) => .Some(m.clone()), .None => .None })),
+        ("blockTime", move bt),
+        ("confirmationStatus", .Str("finalized")),
+    ])
+}
+
+priv fn mock_sig_entry_rest_json(e: MockSigEntry) -> codec.JsonValue {
+    .Object([
+        ("signature", .Str(e.sig.clone())),
+        ("slot", .Uint(e.slot)),
+        ("execVerified", .Bool(true)),
+        ("status", .Str("ok")),
+        ("err", .Null),
+        ("memo", json_opt_str(match e.memo { .Some(m) => .Some(m.clone()), .None => .None })),
+        ("blockTime", .Int(e.block_time)),
+        ("confirmationStatus", .Str("finalized")),
+    ])
+}
+
+priv fn mock_find_sig_slot(entries: [MockSigEntry], extra: [(str, u64)], sig: str) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].sig == sig {
+            return .Some(entries[i].slot)
+        }
+    }
+    for i in 0u64..extra.len() {
+        if extra[i].0 == sig {
+            return .Some(extra[i].1)
+        }
+    }
+    .None
+}
+
+priv fn mock_slice_entries(
+    entries: [MockSigEntry],
+    before_opt: Option<str>,
+    until_opt: Option<str>,
+    limit: u64,
+) -> Result<Vec<MockSigEntry>, str> {
+    let start_idx: u64 = 0u64
+    if before_opt is .Some(bs) {
+        let found_idx: Option<u64> = .None
+        for i in 0u64..entries.len() {
+            if entries[i].sig == bs {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(bi) = found_idx else {
+            return .Err("The transaction of before is not recorded here")
+        }
+        start_idx = bi + 1u64
+    }
+    let out: Vec<MockSigEntry> = []
+    let i = start_idx
+    while i < entries.len() && out.len() < limit {
+        let e = entries[i]
+        if until_opt is .Some(us) && e.sig == us {
+            break
+        }
+        out.push(MockSigEntry {
+            sig: e.sig.clone(),
+            slot: e.slot,
+            block_time: e.block_time,
+            memo: match e.memo { .Some(m) => .Some(m.clone()), .None => .None },
+        })
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+priv fn mock_json_response(status: u16, val: codec.JsonValue) -> http.HttpResponse {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    codec.json_write(val, mut buf)
+    http.HttpResponse.json(status, buf.into_vec())
+}
+
+priv fn mock_handle_request(
+    req: http.HttpRequest,
+    mode: MockOlderMode,
+    first_slot: u64,
+    entries: [MockSigEntry],
+    extra: [(str, u64)],
+) -> http.HttpResponse {
+    match mode {
+        .Http500 => return http.HttpResponse.json(500u16, b"{\"error\":\"older internal crash\"}".to_vec()),
+        .MalformedJson => return http.HttpResponse.json(200u16, b"{not-valid-json".to_vec()),
+        .MissingResult => return http.HttpResponse.json(200u16, b"{\"jsonrpc\":\"2.0\",\"id\":1}".to_vec()),
+        .Hang => return http.HttpResponse.json(500u16, b"{}".to_vec()),
+        .ErrorNullResult => return http.HttpResponse.json(200u16, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":null,\"result\":100}".to_vec()),
+        .ErrorNonObject => return http.HttpResponse.json(200u16, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":\"bad\",\"result\":100}".to_vec()),
+        .SlowOverlapPages => {
+            sleep_ms(115u64)
+        },
+        .Normal | .ZeroRestSlot | .EmptyOnUnknownBefore | .HotOverlap40k => {},
+    }
+
+    // REST `GET /state/signatures/<addr>?limit=...&before=...&until=...`
+    if req.method == "GET" && req.path.starts_with("/state/signatures/") {
+        let limit: u64 = match http.query_param(req.query, "limit") {
+            .Some(ls) => {
+                let parsed_lim: Option<u64> = try std.num.parse_u64(ls.trim())
+                std.num.min(parsed_lim ?? 50u64, 1000u64)
+            },
+            .None => 50u64,
+        }
+        let before_opt: Option<str> = match http.query_param_decoded(req.query, "before") {
+            .Some(s) => if s.trim().is_empty() { .None } else { .Some(s.trim().clone()) },
+            .None => .None,
+        }
+        let until_opt: Option<str> = match http.query_param_decoded(req.query, "until") {
+            .Some(s) => if s.trim().is_empty() { .None } else { .Some(s.trim().clone()) },
+            .None => .None,
+        }
+        if mode == .SlowOverlapPages {
+            let page_idx: u64 = 0u64
+            if before_opt is .Some(bs) {
+                for p in 0u64..40u64 {
+                    if codec.sig_to_base58(test_sig(20_000u64 + p, 0x7fu8)) == bs {
+                        page_idx = p + 1u64
+                        break
+                    }
+                }
+            }
+            let arr: Vec<codec.JsonValue> = Vec.with_capacity(limit)
+            for j in 0u64..limit {
+                let sig_val = if j + 1u64 == limit {
+                    test_sig(20_000u64 + page_idx, 0x7fu8)
+                } else {
+                    test_sig(21_000u64 + page_idx * 1_000u64 + j, (j & 0x7eu64).to_u8())
+                }
+                let e = MockSigEntry {
+                    sig: codec.sig_to_base58(sig_val),
+                    slot: first_slot + 50u64,
+                    block_time: 1_700_000_200i64,
+                    memo: .None,
+                }
+                arr.push(mock_sig_entry_rest_json(e))
+            }
+            return mock_json_response(200u16, .Object([
+                ("slot", .Uint(first_slot + 50u64)),
+                ("complete", .Bool(false)),
+                ("indexedSince", .Uint(first_slot)),
+                ("signatures", .Array(move arr)),
+            ]))
+        }
+        if mode == .HotOverlap40k {
+            // If `before` matches entries[0] (oldest local boundary sig), jump straight to entries[1..]!
+            // Otherwise return synthetic overlap rows at `slot >= first_slot + 3` so unseeded scans exceed 32 pages.
+            if before_opt is .Some(bs) && !entries.is_empty() && bs == entries[0].sig {
+                match mock_slice_entries(entries, .Some(bs), until_opt, limit) {
+                    .Err(msg) => return mock_json_response(400u16, .Object([("error", .Str(move msg))])),
+                    .Ok(rows) => {
+                        let arr: Vec<codec.JsonValue> = Vec.with_capacity(rows.len())
+                        for i in 0u64..rows.len() { arr.push(mock_sig_entry_rest_json(rows[i])) }
+                        return mock_json_response(200u16, .Object([
+                            ("slot", .Uint(first_slot + 50u64)),
+                            ("complete", .Bool(false)),
+                            ("indexedSince", .Uint(first_slot)),
+                            ("signatures", .Array(move arr)),
+                        ]))
+                    },
+                }
+            }
+            let arr: Vec<codec.JsonValue> = Vec.with_capacity(limit)
+            for j in 0u64..limit {
+                let e = MockSigEntry {
+                    sig: codec.sig_to_base58(test_sig(30_000u64 + j, (j & 0x7fu64).to_u8())),
+                    slot: first_slot + 50u64,
+                    block_time: 1_700_000_200i64,
+                    memo: .None,
+                }
+                arr.push(mock_sig_entry_rest_json(e))
+            }
+            return mock_json_response(200u16, .Object([
+                ("slot", .Uint(first_slot + 50u64)),
+                ("complete", .Bool(false)),
+                ("indexedSince", .Uint(first_slot)),
+                ("signatures", .Array(move arr)),
+            ]))
+        }
+        let resp_slot: u64 = if mode == .ZeroRestSlot { 0u64 } else { first_slot + 5u64 }
+        match mock_slice_entries(entries, before_opt, until_opt, limit) {
+            .Err(msg) => {
+                if mode == .EmptyOnUnknownBefore {
+                    return mock_json_response(200u16, .Object([
+                        ("slot", .Uint(resp_slot)),
+                        ("complete", .Bool(false)),
+                        ("indexedSince", .Uint(first_slot)),
+                        ("signatures", .Array([])),
+                    ]))
+                }
+                return mock_json_response(400u16, .Object([("error", .Str(move msg))]))
+            },
+            .Ok(rows) => {
+                let arr: Vec<codec.JsonValue> = Vec.with_capacity(rows.len())
+                for i in 0u64..rows.len() {
+                    arr.push(mock_sig_entry_rest_json(rows[i]))
+                }
+                return mock_json_response(200u16, .Object([
+                    ("slot", .Uint(resp_slot)),
+                    ("complete", .Bool(false)),
+                    ("indexedSince", .Uint(first_slot)),
+                    ("signatures", .Array(move arr)),
+                ]))
+            },
+        }
+    }
+
+    // JSON-RPC `POST /`
+    let parsed = match try codec.json_parse(req.body.view_of()) {
+        .Ok(v) => move v,
+        .Err(_) => return mock_json_response(200u16, .Object([
+            ("jsonrpc", .Str("2.0")),
+            ("id", .Null),
+            ("error", .Object([("code", .Int(-32700i64)), ("message", .Str("Parse error"))])),
+        ])),
+    }
+    let id = json_get_cloned(parsed, "id") ?? .Int(1i64)
+    let method: str = match json_get_cloned(parsed, "method") {
+        .Some(.Str(m)) => move m,
+        _ => "",
+    }
+    let params = json_get_cloned(parsed, "params") ?? .Array([])
+
+    if method == "getFirstAvailableBlock" {
+        return mock_json_response(200u16, .Object([
+            ("jsonrpc", .Str("2.0")),
+            ("id", move id),
+            ("result", .Uint(first_slot)),
+        ]))
+    }
+
+    if method == "getTransaction" {
+        let sig_s: str = match json_at_cloned(params, 0u64) {
+            .Some(.Str(s)) => move s,
+            _ => "",
+        }
+        let enc_echo: str = match json_at_cloned(params, 1u64) {
+            .Some(cfg) => match json_get_cloned(cfg, "encoding") {
+                .Some(.Str(e)) => move e,
+                _ => "json",
+            },
+            .None => "json",
+        }
+        match mock_find_sig_slot(entries, extra, sig_s) {
+            .Some(sl) => return mock_json_response(200u16, .Object([
+                ("jsonrpc", .Str("2.0")),
+                ("id", move id),
+                ("result", .Object([
+                    ("slot", .Uint(sl)),
+                    ("blockTime", .Int(1_700_000_000i64 + sl.to_i64())),
+                    ("meta", .Object([("err", .Null), ("fee", .Uint(5000u64))])),
+                    ("source", .Str("older-standin")),
+                    ("echoEncoding", .Str(move enc_echo)),
+                    ("signature", .Str(move sig_s)),
+                ])),
+            ])),
+            .None => return mock_json_response(200u16, .Object([
+                ("jsonrpc", .Str("2.0")),
+                ("id", move id),
+                ("result", .Null),
+            ])),
+        }
+    }
+
+    if method == "getSignatureStatuses" {
+        let vals: Vec<codec.JsonValue> = []
+        let search_hist = match json_at_cloned(params, 1u64) {
+            .Some(cfg) => match json_get_cloned(cfg, "searchTransactionHistory") {
+                .Some(.Bool(b)) => b,
+                _ => false,
+            },
+            .None => false,
+        }
+        if json_at_cloned(params, 0u64) is .Some(.Array(sig_items)) {
+            for i in 0u64..sig_items.len() {
+                let s = match sig_items[i] {
+                    .Str(sv) => sv.clone(),
+                    _ => "",
+                }
+                if !search_hist {
+                    vals.push(.Null)
+                } else {
+                    match mock_find_sig_slot(entries, extra, s) {
+                        .Some(sl) => vals.push(.Object([
+                            ("slot", .Uint(sl)),
+                            ("confirmations", .Null),
+                            ("err", .Null),
+                            ("status", .Object([("Ok", .Null)])),
+                            ("confirmationStatus", .Str("finalized")),
+                            ("fromOlder", .Bool(true)),
+                        ])),
+                        .None => vals.push(.Null),
+                    }
+                }
+            }
+        }
+        return mock_json_response(200u16, .Object([
+            ("jsonrpc", .Str("2.0")),
+            ("id", move id),
+            ("result", .Object([
+                ("context", .Object([("slot", .Uint(first_slot + 5u64))])),
+                ("value", .Array(move vals)),
+            ])),
+        ]))
+    }
+
+    if method == "getBlock" {
+        let req_slot = match json_at_cloned(params, 0u64) {
+            .Some(v) => v.as_u64() ?? 0u64,
+            .None => 0u64,
+        }
+        let details_echo: str = match json_at_cloned(params, 1u64) {
+            .Some(cfg) => match json_get_cloned(cfg, "transactionDetails") {
+                .Some(.Str(d)) => move d,
+                _ => "full",
+            },
+            .None => "full",
+        }
+        if req_slot >= first_slot && req_slot <= first_slot + 6u64 {
+            return mock_json_response(200u16, .Object([
+                ("jsonrpc", .Str("2.0")),
+                ("id", move id),
+                ("result", .Object([
+                    ("blockhash", .Str(codec.key_to_base58(test_hash(req_slot)))),
+                    ("parentSlot", .Uint(req_slot.saturating_sub(1u64))),
+                    ("blockTime", .Int(1_700_000_000i64 + req_slot.to_i64())),
+                    ("source", .Str("older-standin")),
+                    ("echoDetails", .Str(move details_echo)),
+                ])),
+            ]))
+        }
+        return mock_json_response(200u16, .Object([
+            ("jsonrpc", .Str("2.0")),
+            ("id", move id),
+            ("error", .Object([
+                ("code", .Int(ERR_BLOCK_NOT_AVAILABLE)),
+                ("message", .Str("Block not available for slot ${req_slot}")),
+            ])),
+        ]))
+    }
+
+    if method == "getBlockTime" {
+        let req_slot = match json_at_cloned(params, 0u64) {
+            .Some(v) => v.as_u64() ?? 0u64,
+            .None => 0u64,
+        }
+        if req_slot >= first_slot && req_slot <= first_slot + 6u64 {
+            return mock_json_response(200u16, .Object([
+                ("jsonrpc", .Str("2.0")),
+                ("id", move id),
+                ("result", .Int(1_700_000_000i64 + req_slot.to_i64())),
+            ]))
+        }
+        return mock_json_response(200u16, .Object([
+            ("jsonrpc", .Str("2.0")),
+            ("id", move id),
+            ("error", .Object([
+                ("code", .Int(ERR_BLOCK_NOT_AVAILABLE)),
+                ("message", .Str("Block not available for slot ${req_slot}")),
+            ])),
+        ]))
+    }
+
+    if method == "getSignaturesForAddress" {
+        let limit: u64 = match json_at_cloned(params, 1u64) {
+            .Some(cfg) => match json_get_cloned(cfg, "limit") {
+                .Some(lv) => lv.as_u64() ?? 1000u64,
+                .None => 1000u64,
+            },
+            .None => 1000u64,
+        }
+        let before_opt: Option<str> = match json_at_cloned(params, 1u64) {
+            .Some(cfg) => match json_get_cloned(cfg, "before") {
+                .Some(.Str(bs)) => .Some(move bs),
+                _ => .None,
+            },
+            .None => .None,
+        }
+        let until_opt: Option<str> = match json_at_cloned(params, 1u64) {
+            .Some(cfg) => match json_get_cloned(cfg, "until") {
+                .Some(.Str(us)) => .Some(move us),
+                _ => .None,
+            },
+            .None => .None,
+        }
+        if mode == .SlowOverlapPages {
+            let page_idx: u64 = 0u64
+            if before_opt is .Some(bs) {
+                for p in 0u64..40u64 {
+                    if codec.sig_to_base58(test_sig(20_000u64 + p, 0x7fu8)) == bs {
+                        page_idx = p + 1u64
+                        break
+                    }
+                }
+            }
+            let arr: Vec<codec.JsonValue> = Vec.with_capacity(limit)
+            for j in 0u64..limit {
+                let sig_val = if j + 1u64 == limit {
+                    test_sig(20_000u64 + page_idx, 0x7fu8)
+                } else {
+                    test_sig(21_000u64 + page_idx * 1_000u64 + j, (j & 0x7eu64).to_u8())
+                }
+                let e = MockSigEntry {
+                    sig: codec.sig_to_base58(sig_val),
+                    slot: first_slot + 50u64,
+                    block_time: 1_700_000_200i64,
+                    memo: .None,
+                }
+                arr.push(mock_sig_entry_rpc_json(e))
+            }
+            return mock_json_response(200u16, .Object([
+                ("jsonrpc", .Str("2.0")),
+                ("id", move id),
+                ("result", .Array(move arr)),
+            ]))
+        }
+        if mode == .HotOverlap40k {
+            if before_opt is .Some(bs) && !entries.is_empty() && bs == entries[0].sig {
+                match mock_slice_entries(entries, .Some(bs), until_opt, limit) {
+                    .Err(msg) => return mock_json_response(200u16, .Object([
+                        ("jsonrpc", .Str("2.0")),
+                        ("id", move id),
+                        ("error", .Object([("code", .Int(ERR_INVALID_PARAMS)), ("message", .Str(move msg))])),
+                    ])),
+                    .Ok(rows) => {
+                        let arr: Vec<codec.JsonValue> = Vec.with_capacity(rows.len())
+                        for i in 0u64..rows.len() { arr.push(mock_sig_entry_rpc_json(rows[i])) }
+                        return mock_json_response(200u16, .Object([
+                            ("jsonrpc", .Str("2.0")),
+                            ("id", move id),
+                            ("result", .Array(move arr)),
+                        ]))
+                    },
+                }
+            }
+            let arr: Vec<codec.JsonValue> = Vec.with_capacity(limit)
+            for j in 0u64..limit {
+                let e = MockSigEntry {
+                    sig: codec.sig_to_base58(test_sig(30_000u64 + j, (j & 0x7fu64).to_u8())),
+                    slot: first_slot + 50u64,
+                    block_time: 1_700_000_200i64,
+                    memo: .None,
+                }
+                arr.push(mock_sig_entry_rpc_json(e))
+            }
+            return mock_json_response(200u16, .Object([
+                ("jsonrpc", .Str("2.0")),
+                ("id", move id),
+                ("result", .Array(move arr)),
+            ]))
+        }
+        match mock_slice_entries(entries, before_opt, until_opt, limit) {
+            .Err(msg) => {
+                if mode == .EmptyOnUnknownBefore {
+                    return mock_json_response(200u16, .Object([
+                        ("jsonrpc", .Str("2.0")),
+                        ("id", move id),
+                        ("result", .Array([])),
+                    ]))
+                }
+                return mock_json_response(200u16, .Object([
+                    ("jsonrpc", .Str("2.0")),
+                    ("id", move id),
+                    ("error", .Object([("code", .Int(ERR_INVALID_PARAMS)), ("message", .Str(move msg))])),
+                ]))
+            },
+            .Ok(rows) => {
+                let arr: Vec<codec.JsonValue> = Vec.with_capacity(rows.len())
+                for i in 0u64..rows.len() {
+                    arr.push(mock_sig_entry_rpc_json(rows[i]))
+                }
+                return mock_json_response(200u16, .Object([
+                    ("jsonrpc", .Str("2.0")),
+                    ("id", move id),
+                    ("result", .Array(move arr)),
+                ]))
+            },
+        }
+    }
+
+    mock_json_response(200u16, .Object([
+        ("jsonrpc", .Str("2.0")),
+        ("id", move id),
+        ("error", .Object([("code", .Int(ERR_METHOD_NOT_FOUND)), ("message", .Str("Method not found"))])),
+    ]))
+}
+
+priv fn mock_older_server_entry(move arg: MockOlderServerArg) -> u64 needs { std.sys.Net } {
+    let MockOlderServerArg {
+        listener_fd,
+        mode,
+        first_slot,
+        entries,
+        known_extra_sigs,
+        stop,
+        req_count,
+    } = move arg
+    defer std.sync.Shared.release(move stop)
+    defer std.sync.Shared.release(move req_count)
+
+    let listener = std.os.from_raw(listener_fd)
+    defer std.sys.Net.close_quiet(move listener)
+
+    let held_fds: Vec<i32> = []
+    let served: u64 = 0u64
+
+    loop {
+        let stopped = stop.with { a => a.load(std.sync.Ordering.Acquire) }
+        if stopped {
+            break
+        }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(cli) => {
+                req_count.with { c => let _ = c.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+                served += 1u64
+                if mode == .Hang {
+                    // Hold connection open silently until test shuts down!
+                    held_fds.push(std.os.into_raw(move cli))
+                    continue
+                }
+                let _ = try std.sys.Net.set_nonblocking(cli, false)
+                let inbox = std.bytes.Bytes.with_capacity(4096u64)
+                if (try http.read_http_request_fd(cli, mut inbox, "127.0.0.1", 1_048_576u64)) is .Ok(.Some(req)) {
+                    let resp = mock_handle_request(req, mode, first_slot, entries.view_of(), known_extra_sigs.view_of())
+                    let wire = http.encode_http_response(resp, false)
+                    let _ = try http.write_all_fd(cli, wire.view_of())
+                }
+                std.sys.Net.close_quiet(move cli)
+            },
+            .Err(_) => {
+                sleep_ms(2u64)
+            },
+        }
+    }
+
+    for i in 0u64..held_fds.len() {
+        let hfd = std.os.from_raw(held_fds[i])
+        std.sys.Net.close_quiet(move hfd)
+    }
+    served
+}
+
+priv linear struct MockOlderHandle {
+    pub port: u16
+    pub url: str
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+    req_count: std.sync.Shared<std.sync.Atomic<u64>>
+    thread: std.sys.Thread<u64>
+}
+
+priv fn MockOlderHandle.count(h: MockOlderHandle) -> u64 {
+    h.req_count.with { c => c.load(std.sync.Ordering.Acquire) }
+}
+
+priv fn MockOlderHandle.shutdown(move h: MockOlderHandle) {
+    let MockOlderHandle { port: _, url: _, stop, req_count, thread } = move h
+    stop.with { a => a.store(true, std.sync.Ordering.Release) }
+    let _ = thread.join()
+    std.sync.Shared.release(move stop)
+    std.sync.Shared.release(move req_count)
+}
+
+priv fn start_mock_older_server(
+    mode: MockOlderMode,
+    first_slot: u64,
+    move entries: Vec<MockSigEntry>,
+    move known_extra_sigs: Vec<(str, u64)>,
+) -> MockOlderHandle needs { std.sys.Net, std.sys.Threads } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 },
+    )?
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    let raw_fd = std.os.into_raw(move listener)
+
+    let stop = std.sync.Shared.new(std.sync.Atomic.new(false))
+    let req_count = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+
+    let arg = MockOlderServerArg {
+        listener_fd: raw_fd,
+        mode,
+        first_slot,
+        entries: move entries,
+        known_extra_sigs: move known_extra_sigs,
+        stop: stop.share(),
+        req_count: req_count.share(),
+    }
+    let thread = match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("mock-older"), stack_bytes: .None },
+        mock_older_server_entry,
+    ) {
+        .Ok(t) => move t,
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            let MockOlderServerArg { listener_fd, stop: s2, req_count: r2, .. } = move ret
+            let lf = std.os.from_raw(listener_fd)
+            std.sys.Net.close_quiet(move lf)
+            std.sync.Shared.release(move s2)
+            std.sync.Shared.release(move r2)
+            std.sync.Shared.release(move stop)
+            std.sync.Shared.release(move req_count)
+            fail std.sys.IoError { kind: .Other { code: 11i32 }, path: "thread spawn failed" }
+        },
+    }
+
+    MockOlderHandle {
+        port,
+        url: "http://127.0.0.1:${port}/",
+        stop: move stop,
+        req_count: move req_count,
+        thread: move thread,
+    }
+}
+
+/// Helper to put a block with one or more verified transactions touching `payer`.
+priv fn put_verified_block_txs(
+    mut hist: history.HistoryStore,
+    slot: u64,
+    parent_slot: u64,
+    payer: codec.Key,
+    dest: codec.Key,
+    sigs: [codec.Signature],
+) needs { std.sys.Fs } {
+    let txs: Vec<history.StoredTxRecord> = Vec.with_capacity(sigs.len())
+    let ranks: Vec<u32> = Vec.with_capacity(sigs.len())
+    for i in 0u64..sigs.len() {
+        let rk = i.to_u32()
+        let raw = build_legacy_tx(
+            sigs[i],
+            payer,
+            [dest, codec.SYSTEM_PROGRAM_ID],
+            1u8,
+            test_hash(parent_slot),
+            2u8,
+            [0u8, 1u8],
+            system_transfer_data(10_000u64 + i).view_of(),
+        )
+        txs.push(history.StoredTxRecord {
+            rank: rk,
+            signature: sigs[i],
+            raw_tx: move raw,
+            has_memo: false,
+        })
+        ranks.push(rk)
+    }
+    let blk = history.StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash: test_hash(slot),
+        parent_blockhash: test_hash(parent_slot),
+        block_time: .Some(1_700_000_000i64 + slot.to_i64()),
+        block_height: slot,
+        total_tx_count: sigs.len().to_u32(),
+        generation: 0u32,
+        txs: move txs,
+    }
+    let _ = try hist.put_block(blk, [(payer, move ranks)])
+    for i in 0u64..sigs.len() {
+        confirm_tx_2_peers(mut hist, slot, sigs[i], .None)
+    }
+}
+
+priv fn extract_sig_strings(arr_val: codec.JsonValue) -> Vec<str> {
+    let out: Vec<str> = []
+    if arr_val is .Array(items) {
+        for i in 0u64..items.len() {
+            if json_get_cloned(items[i], "signature") is .Some(.Str(s)) {
+                out.push(move s)
+            }
+        }
+    }
+    move out
+}
+
+// ============================================================================
+// Test 1: URL Normalization, Config Validation, and Unset No-Op Behavior
+// ============================================================================
+
+test "older url normalization validation and disabled zero-network no-op" {
+    provide { std.sys.Host } {
+        assert normalize_history_older_url("") == ""
+        assert normalize_history_older_url("   ") == ""
+        assert normalize_history_older_url("http://127.0.0.1:8091///") == "http://127.0.0.1:8091"
+        assert normalize_history_older_url("  http://127.0.0.1:8091/rpc/  ") == "http://127.0.0.1:8091/rpc"
+
+        let off1 = HistoryOlderClient.from_url("")
+        assert !off1.is_enabled()
+        assert off1.validate().is_ok()
+
+        let off2 = HistoryOlderClient.from_url("   ")
+        assert !off2.is_enabled()
+
+        let ok_c = HistoryOlderClient.from_url("http://127.0.0.1:8091/")
+        assert ok_c.is_enabled()
+        assert ok_c.validate().is_ok()
+        assert ok_c.base_url == "http://127.0.0.1:8091"
+        assert ok_c.host == "127.0.0.1"
+        assert ok_c.port == 8091u16
+        assert ok_c.base_path == ""
+        assert ok_c.timeout_ms == HISTORY_OLDER_TIMEOUT_MS
+
+        let ipv6_c = HistoryOlderClient.from_url("http://[::1]:8092/prefix/")
+        assert ipv6_c.is_enabled()
+        assert ipv6_c.validate().is_ok()
+        assert ipv6_c.host == "::1"
+        assert ipv6_c.port == 8092u16
+        assert ipv6_c.base_path == "/prefix"
+
+        let bad_https = HistoryOlderClient.from_url("https://127.0.0.1:8091")
+        assert bad_https.is_enabled()
+        assert bad_https.validate().is_err()
+        let bad_call = try bad_https.call_jsonrpc("getFirstAvailableBlock", .Array([]))
+        match bad_call {
+            .Err(e) => assert e.code == ERR_OLDER_HISTORY_UNAVAILABLE,
+            .Ok(_) => assert false,
+        }
+
+        // Disabled client: normal local behavior, zero upstream calls.
+        let tmp = std.r#test.TempDir.with_prefix("m7-older-off-")?
+        defer tmp.close_quiet()
+        let (store, hist) = make_test_stores(tmp.path())
+        let bmanifest = bank.BankManifest.empty()
+        let sched = leaders.LeaderScheduleCache.empty()
+        let ctx = ChainContext.default_ctx()
+        let payer = test_key(71u8)
+        let dest = test_key(72u8)
+
+        put_verified_block_txs(mut hist, 103u64, 102u64, payer, dest, [test_sig(103u64, 0u8)])
+        put_verified_block_txs(mut hist, 104u64, 103u64, payer, dest, [test_sig(104u64, 0u8)])
+        let exact = tap.ExactState.new(104u64, 104u64)
+
+        let first_out = dispatch_chain_method_with_older(
+            "getFirstAvailableBlock", .Array([]), store, mut hist, exact, bmanifest, sched, ctx, off1,
+        )?
+        assert first_out.result.as_u64() == .Some(103u64)
+
+        let missing_tx = dispatch_chain_method_with_older(
+            "getTransaction", .Array([.Str(codec.sig_to_base58(test_sig(101u64, 0u8)))]),
+            store, mut hist, exact, bmanifest, sched, ctx, off1,
+        )?
+        assert missing_tx.result is .Null
+
+        let old_blk = try dispatch_chain_method_with_older(
+            "getBlock", .Array([.Uint(101u64)]),
+            store, mut hist, exact, bmanifest, sched, ctx, off1,
+        )
+        match old_blk {
+            .Err(e) => assert e.code == ERR_BLOCK_CLEANED_UP,
+            .Ok(_) => assert false,
+        }
+
+        let sigs_out = dispatch_chain_method_with_older(
+            "getSignaturesForAddress", .Array([.Str(codec.key_to_base58(payer))]),
+            store, mut hist, exact, bmanifest, sched, ctx, off1,
+        )?
+        let got_sigs = extract_sig_strings(sigs_out.result)
+        assert got_sigs.len() == 2u64
+        assert got_sigs[0] == codec.sig_to_base58(test_sig(104u64, 0u8))
+        assert got_sigs[1] == codec.sig_to_base58(test_sig(103u64, 0u8))
+
+        let rest_off = format_rest_state_signatures_with_older(
+            codec.key_to_base58(payer), .None, .None, .Some(10u64), exact, mut hist, off1,
+        )
+        assert rest_off.status == 200u16
+        assert extract_sig_strings(json_field(rest_off.body, "signatures")).len() == 2u64
+    }
+}
+
+// ============================================================================
+// Test 2: Real TCP Stand-In for getFirstAvailableBlock, getTransaction,
+//         getBlock, getBlockTime, and getSignatureStatuses
+// ============================================================================
+
+test "older real tcp stand-in forwarding and getSignatureStatuses splicing" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-older-rpc-")?
+        defer tmp.close_quiet()
+        let (store, hist) = make_test_stores(tmp.path())
+        let bmanifest = bank.BankManifest.empty()
+        let sched = leaders.LeaderScheduleCache.empty()
+        let ctx = ChainContext.default_ctx()
+        let payer = test_key(81u8)
+        let dest = test_key(82u8)
+
+        // Local history starts at slot 103: has slots 103, 104, 105, 107 (slot 106 missing locally!)
+        let sig100 = test_sig(100u64, 0u8)
+        let sig101 = test_sig(101u64, 0u8)
+        let sig102 = test_sig(102u64, 0u8)
+        let sig103 = test_sig(103u64, 0u8)
+        let sig105 = test_sig(105u64, 0u8)
+        let sig107 = test_sig(107u64, 0u8)
+        let sig_nowhere = test_sig(999u64, 9u8)
+
+        put_verified_block_txs(mut hist, 103u64, 102u64, payer, dest, [sig103])
+        put_verified_block_txs(mut hist, 104u64, 103u64, payer, dest, [test_sig(104u64, 0u8)])
+        put_verified_block_txs(mut hist, 105u64, 104u64, payer, dest, [sig105])
+        put_verified_block_txs(mut hist, 107u64, 105u64, payer, dest, [sig107])
+        let exact = tap.ExactState.new(107u64, 107u64)
+
+        let mock_entries: Vec<MockSigEntry> = [
+            MockSigEntry { sig: codec.sig_to_base58(sig105), slot: 105u64, block_time: 1_700_000_105i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(sig103), slot: 103u64, block_time: 1_700_000_103i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(sig102), slot: 102u64, block_time: 1_700_000_102i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(sig101), slot: 101u64, block_time: 1_700_000_101i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(sig100), slot: 100u64, block_time: 1_700_000_100i64, memo: .None },
+        ]
+        let srv = start_mock_older_server(.Normal, 100u64, move mock_entries, [])?
+        defer srv.shutdown()
+
+        let older = HistoryOlderClient.from_url(srv.url)
+        assert older.is_enabled()
+
+        // 1. getFirstAvailableBlock -> older server's first slot (100), NOT local (103)
+        let first_out = dispatch_chain_method_with_older(
+            "getFirstAvailableBlock", .Array([]), store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert first_out.result.as_u64() == .Some(100u64)
+        assert srv.count() == 1u64
+
+        // 2. getTransaction: local tx served locally (ZERO older call!)
+        let c_before = srv.count()
+        let local_tx = dispatch_chain_method_with_older(
+            "getTransaction", .Array([.Str(codec.sig_to_base58(sig107))]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert local_tx.result.get_field_view("slot").is_some()
+        assert json_field(local_tx.result, "slot").as_u64() == .Some(107u64)
+        assert srv.count() == c_before
+
+        // getTransaction: older tx forwarded verbatim (preserving config encoding!)
+        let old_tx = dispatch_chain_method_with_older(
+            "getTransaction",
+            .Array([
+                .Str(codec.sig_to_base58(sig101)),
+                .Object([("encoding", .Str("jsonParsed")), ("maxSupportedTransactionVersion", .Uint(0u64))]),
+            ]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert json_field(old_tx.result, "slot").as_u64() == .Some(101u64)
+        assert json_field(old_tx.result, "source") == .Str("older-standin")
+        assert json_field(old_tx.result, "echoEncoding") == .Str("jsonParsed")
+        assert srv.count() == c_before + 1u64
+
+        // getTransaction: absent everywhere -> older explicitly returns null -> returned verbatim
+        let nowhere_tx = dispatch_chain_method_with_older(
+            "getTransaction", .Array([.Str(codec.sig_to_base58(sig_nowhere))]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert nowhere_tx.result is .Null
+
+        // 3. getBlock & getBlockTime: local slot 105 -> zero older call!
+        let c_blk = srv.count()
+        let local_blk = dispatch_chain_method_with_older(
+            "getBlock", .Array([.Uint(105u64), .Object([("transactionDetails", .Str("signatures"))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert json_field(local_blk.result, "blockhash") == .Str(codec.key_to_base58(test_hash(105u64)))
+        assert srv.count() == c_blk
+
+        let local_bt = dispatch_chain_method_with_older(
+            "getBlockTime", .Array([.Uint(105u64)]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert local_bt.result.as_i64() == .Some(1_700_000_105i64)
+        assert srv.count() == c_blk
+
+        // getBlock & getBlockTime: slot 101 (< local_first 103) -> forwarded verbatim!
+        let old_blk = dispatch_chain_method_with_older(
+            "getBlock", .Array([.Uint(101u64), .Object([("transactionDetails", .Str("signatures"))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert json_field(old_blk.result, "source") == .Str("older-standin")
+        assert json_field(old_blk.result, "echoDetails") == .Str("signatures")
+
+        let old_bt = dispatch_chain_method_with_older(
+            "getBlockTime", .Array([.Uint(101u64)]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert old_bt.result.as_i64() == .Some(1_700_000_101i64)
+
+        // getBlock & getBlockTime: slot 106 (missing locally even though >= local_first) -> forwarded verbatim!
+        let gap_blk = dispatch_chain_method_with_older(
+            "getBlock", .Array([.Uint(106u64)]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert json_field(gap_blk.result, "source") == .Str("older-standin")
+        let gap_bt = dispatch_chain_method_with_older(
+            "getBlockTime", .Array([.Uint(106u64)]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert gap_bt.result.as_i64() == .Some(1_700_000_106i64)
+
+        // 4. getSignatureStatuses:
+        // (a) searchTransactionHistory omitted or false -> ZERO calls to older!
+        let c_st = srv.count()
+        let st_no_hist = dispatch_chain_method_with_older(
+            "getSignatureStatuses",
+            .Array([.Array([.Str(codec.sig_to_base58(sig107)), .Str(codec.sig_to_base58(sig101))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert srv.count() == c_st
+        let .Some(.Array(st_v0)) = json_get_cloned(st_no_hist.result, "value") else { assert false; return }
+        assert st_v0.len() == 2u64
+        assert json_field(st_v0[0], "slot").as_u64() == .Some(107u64)
+        assert st_v0[1] is .Null
+
+        let st_false = dispatch_chain_method_with_older(
+            "getSignatureStatuses",
+            .Array([
+                .Array([.Str(codec.sig_to_base58(sig107)), .Str(codec.sig_to_base58(sig101))]),
+                .Object([("searchTransactionHistory", .Bool(false))]),
+            ]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert srv.count() == c_st
+        let .Some(.Array(st_vf)) = json_get_cloned(st_false.result, "value") else { assert false; return }
+        assert st_vf[1] is .Null
+
+        // (b) searchTransactionHistory: true when ALL sigs are local -> ZERO calls to older!
+        let st_all_local = dispatch_chain_method_with_older(
+            "getSignatureStatuses",
+            .Array([
+                .Array([.Str(codec.sig_to_base58(sig107)), .Str(codec.sig_to_base58(sig105))]),
+                .Object([("searchTransactionHistory", .Bool(true))]),
+            ]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert srv.count() == c_st
+        let .Some(.Array(st_vl)) = json_get_cloned(st_all_local.result, "value") else { assert false; return }
+        assert json_field(st_vl[0], "slot").as_u64() == .Some(107u64)
+        assert json_field(st_vl[1], "slot").as_u64() == .Some(105u64)
+
+        // (c) searchTransactionHistory: true with mixed [local, old, nowhere, local, old]!
+        let st_mixed = dispatch_chain_method_with_older(
+            "getSignatureStatuses",
+            .Array([
+                .Array([
+                    .Str(codec.sig_to_base58(sig107)),
+                    .Str(codec.sig_to_base58(sig101)),
+                    .Str(codec.sig_to_base58(sig_nowhere)),
+                    .Str(codec.sig_to_base58(sig105)),
+                    .Str(codec.sig_to_base58(sig100)),
+                ]),
+                .Object([("searchTransactionHistory", .Bool(true))]),
+            ]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert srv.count() == c_st + 1u64
+        let .Some(.Array(st_vm)) = json_get_cloned(st_mixed.result, "value") else { assert false; return }
+        assert st_vm.len() == 5u64
+        assert json_field(st_vm[0], "slot").as_u64() == .Some(107u64)
+        assert json_get_cloned(st_vm[0], "fromOlder").is_none()
+        assert json_field(st_vm[1], "slot").as_u64() == .Some(101u64)
+        assert json_field(st_vm[1], "fromOlder") == .Bool(true)
+        assert st_vm[2] is .Null
+        assert json_field(st_vm[3], "slot").as_u64() == .Some(105u64)
+        assert json_get_cloned(st_vm[3], "fromOlder").is_none()
+        assert json_field(st_vm[4], "slot").as_u64() == .Some(100u64)
+        assert json_field(st_vm[4], "fromOlder") == .Bool(true)
+    }
+}
+
+// ============================================================================
+// Test 3: `getSignaturesForAddress` & REST `/state/signatures` Stitching
+//         (Overlap, Boundary Multi-Tx, before/until/limit, Heavy Overlap, Disjoint)
+// ============================================================================
+
+test "older signatures stitching overlap before until limit heavy-overlap and disjoint" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-older-sigs-")?
+        defer tmp.close_quiet()
+        let (store, hist) = make_test_stores(tmp.path())
+        let bmanifest = bank.BankManifest.empty()
+        let sched = leaders.LeaderScheduleCache.empty()
+        let ctx = ChainContext.default_ctx()
+        let payer = test_key(91u8)
+        let dest = test_key(92u8)
+        let payer_b58 = codec.key_to_base58(payer)
+
+        // Local history: slots 103 (2 txs: rank 0 and rank 1!), 104, 105, 107 -> local_first = 103.
+        let s107 = test_sig(107u64, 0u8)
+        let s105 = test_sig(105u64, 0u8)
+        let s104 = test_sig(104u64, 0u8)
+        let s103_1 = test_sig(103u64, 1u8)
+        let s103_0 = test_sig(103u64, 0u8)
+        let s102_1 = test_sig(102u64, 1u8)
+        let s102_0 = test_sig(102u64, 0u8)
+        let s101 = test_sig(101u64, 0u8)
+        let s100 = test_sig(100u64, 0u8)
+        let s_unknown = test_sig(777u64, 7u8)
+
+        put_verified_block_txs(mut hist, 103u64, 102u64, payer, dest, [s103_0, s103_1])
+        put_verified_block_txs(mut hist, 104u64, 103u64, payer, dest, [s104])
+        put_verified_block_txs(mut hist, 105u64, 104u64, payer, dest, [s105])
+        put_verified_block_txs(mut hist, 107u64, 105u64, payer, dest, [s107])
+        let exact = tap.ExactState.new(107u64, 107u64)
+
+        let expected_all: Vec<str> = [
+            codec.sig_to_base58(s107),
+            codec.sig_to_base58(s105),
+            codec.sig_to_base58(s104),
+            codec.sig_to_base58(s103_1),
+            codec.sig_to_base58(s103_0),
+            codec.sig_to_base58(s102_1),
+            codec.sig_to_base58(s102_0),
+            codec.sig_to_base58(s101),
+            codec.sig_to_base58(s100),
+        ]
+
+        // A. Overlapping older server (has slots 105, 104, 103 overlap PLUS 102, 101, 100!)
+        let overlap_entries: Vec<MockSigEntry> = [
+            MockSigEntry { sig: codec.sig_to_base58(s105), slot: 105u64, block_time: 1_700_000_105i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(s104), slot: 104u64, block_time: 1_700_000_104i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(s103_1), slot: 103u64, block_time: 1_700_000_103i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(s103_0), slot: 103u64, block_time: 1_700_000_103i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(s102_1), slot: 102u64, block_time: 1_700_000_102i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(s102_0), slot: 102u64, block_time: 1_700_000_102i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(s101), slot: 101u64, block_time: 1_700_000_101i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(s100), slot: 100u64, block_time: 1_700_000_100i64, memo: .None },
+        ]
+        let srv = start_mock_older_server(.Normal, 100u64, move overlap_entries, [])?
+        defer srv.shutdown()
+        let older = HistoryOlderClient.from_url(srv.url)
+
+        // 1. Full stitch (limit 20): all 9 entries in exact order, zero dupes, zero gaps (RPC + REST)
+        let rpc_all = dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("limit", .Uint(20u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        let got_rpc_all = extract_sig_strings(rpc_all.result)
+        assert got_rpc_all.len() == 9u64
+        for i in 0u64..9u64 { assert got_rpc_all[i] == expected_all[i] }
+
+        let rest_all = format_rest_state_signatures_with_older(
+            payer_b58, .None, .None, .Some(20u64), exact, mut hist, older,
+        )
+        assert rest_all.status == 200u16
+        assert json_field(rest_all.body, "indexedSince").as_u64() == .Some(100u64)
+        let got_rest_all = extract_sig_strings(json_field(rest_all.body, "signatures"))
+        assert got_rest_all.len() == 9u64
+        for i in 0u64..9u64 { assert got_rest_all[i] == expected_all[i] }
+
+        // 2. Limit satisfied locally (limit 3) -> ZERO calls to older server!
+        let c_loc = srv.count()
+        let rpc_lim3 = dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("limit", .Uint(3u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert srv.count() == c_loc
+        let got_lim3 = extract_sig_strings(rpc_lim3.result)
+        assert got_lim3.len() == 3u64
+        assert got_lim3[0] == expected_all[0] && got_lim3[2] == expected_all[2]
+
+        let rest_lim3 = format_rest_state_signatures_with_older(
+            payer_b58, .None, .None, .Some(3u64), exact, mut hist, older,
+        )
+        assert srv.count() == c_loc
+        assert extract_sig_strings(json_field(rest_lim3.body, "signatures")).len() == 3u64
+
+        // 3. Limit crossing boundary (limit 7) -> 5 local + 2 older
+        let rpc_lim7 = dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("limit", .Uint(7u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        let got_lim7 = extract_sig_strings(rpc_lim7.result)
+        assert got_lim7.len() == 7u64
+        for i in 0u64..7u64 { assert got_lim7[i] == expected_all[i] }
+
+        // 4. `before` inside local history (`s104`) crossing into older -> [s103_1, s103_0, s102_1, s102_0]
+        let rpc_b_loc = dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("before", .Str(codec.sig_to_base58(s104))), ("limit", .Uint(4u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        let got_b_loc = extract_sig_strings(rpc_b_loc.result)
+        assert got_b_loc.len() == 4u64
+        assert got_b_loc[0] == expected_all[3] && got_b_loc[1] == expected_all[4]
+        assert got_b_loc[2] == expected_all[5] && got_b_loc[3] == expected_all[6]
+
+        // 5. `before` INSIDE multi-tx boundary slot 103 (`s103_1`) -> [s103_0, s102_1, s102_0] (no dupes!)
+        let rpc_b_bnd = dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("before", .Str(codec.sig_to_base58(s103_1))), ("limit", .Uint(3u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        let got_b_bnd = extract_sig_strings(rpc_b_bnd.result)
+        assert got_b_bnd.len() == 3u64
+        assert got_b_bnd[0] == expected_all[4] && got_b_bnd[1] == expected_all[5] && got_b_bnd[2] == expected_all[6]
+
+        // 6. `before` in older history (`s102_1`, unknown locally!) -> [s102_0, s101, s100] (RPC + REST)
+        let rpc_b_old = dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("before", .Str(codec.sig_to_base58(s102_1))), ("limit", .Uint(5u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        let got_b_old = extract_sig_strings(rpc_b_old.result)
+        assert got_b_old.len() == 3u64
+        assert got_b_old[0] == expected_all[6] && got_b_old[1] == expected_all[7] && got_b_old[2] == expected_all[8]
+
+        let rest_b_old = format_rest_state_signatures_with_older(
+            payer_b58, .Some(codec.sig_to_base58(s102_1)), .None, .Some(5u64), exact, mut hist, older,
+        )
+        assert rest_b_old.status == 200u16
+        let got_rb_old = extract_sig_strings(json_field(rest_b_old.body, "signatures"))
+        assert got_rb_old.len() == 3u64
+        assert got_rb_old[0] == expected_all[6] && got_rb_old[2] == expected_all[8]
+
+        // 7. `before` unknown everywhere -> propagates `-32602` (RPC) and HTTP `400` (REST)!
+        let rpc_b_unk = try dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("before", .Str(codec.sig_to_base58(s_unknown)))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )
+        match rpc_b_unk {
+            .Err(e) => assert e.code == ERR_INVALID_PARAMS,
+            .Ok(_) => assert false,
+        }
+        let rest_b_unk = format_rest_state_signatures_with_older(
+            payer_b58, .Some(codec.sig_to_base58(s_unknown)), .None, .Some(5u64), exact, mut hist, older,
+        )
+        assert rest_b_unk.status == 400u16
+
+        // 8. `until` in local history (`s104`) -> stops at s104, ZERO calls to older!
+        let c_uloc = srv.count()
+        let rpc_u_loc = dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("until", .Str(codec.sig_to_base58(s104))), ("limit", .Uint(10u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert srv.count() == c_uloc
+        let got_u_loc = extract_sig_strings(rpc_u_loc.result)
+        assert got_u_loc.len() == 2u64
+        assert got_u_loc[0] == expected_all[0] && got_u_loc[1] == expected_all[1]
+
+        let rest_u_loc = format_rest_state_signatures_with_older(
+            payer_b58, .None, .Some(codec.sig_to_base58(s104)), .Some(10u64), exact, mut hist, older,
+        )
+        assert srv.count() == c_uloc
+        assert extract_sig_strings(json_field(rest_u_loc.body, "signatures")).len() == 2u64
+
+        // 9. `until` in older history (`s101`) -> returns [s107..s102_0] (7 items, stops strictly before s101!)
+        let rpc_u_old = dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("until", .Str(codec.sig_to_base58(s101))), ("limit", .Uint(10u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        let got_u_old = extract_sig_strings(rpc_u_old.result)
+        assert got_u_old.len() == 7u64
+        for i in 0u64..7u64 { assert got_u_old[i] == expected_all[i] }
+
+        let rest_u_old = format_rest_state_signatures_with_older(
+            payer_b58, .None, .Some(codec.sig_to_base58(s101)), .Some(10u64), exact, mut hist, older,
+        )
+        assert rest_u_old.status == 200u16
+        let got_ru_old = extract_sig_strings(json_field(rest_u_old.body, "signatures"))
+        assert got_ru_old.len() == 7u64
+        for i in 0u64..7u64 { assert got_ru_old[i] == expected_all[i] }
+
+        // 10. `before` in older history (`s102_1`) AND `until` in local history (`s104`) -> empty `[]`!
+        let rpc_cross = dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([
+                .Str(payer_b58.clone()),
+                .Object([
+                    ("before", .Str(codec.sig_to_base58(s102_1))),
+                    ("until", .Str(codec.sig_to_base58(s104))),
+                ]),
+            ]),
+            store, mut hist, exact, bmanifest, sched, ctx, older,
+        )?
+        assert extract_sig_strings(rpc_cross.result).is_empty()
+
+        // 11. Heavy overlap pagination (80 overlapping entries >= 103 before `< 103` entries!)
+        let heavy_entries: Vec<MockSigEntry> = []
+        for idx in 0u64..80u64 {
+            let slot_ov = 103u64 + (79u64 - idx)
+            heavy_entries.push(MockSigEntry {
+                sig: codec.sig_to_base58(test_sig(500u64 + idx, (idx & 0xffu64).to_u8())),
+                slot: slot_ov,
+                block_time: 1_700_000_200i64,
+                memo: .None,
+            })
+        }
+        heavy_entries.push(MockSigEntry { sig: codec.sig_to_base58(s102_1), slot: 102u64, block_time: 1_700_000_102i64, memo: .None })
+        heavy_entries.push(MockSigEntry { sig: codec.sig_to_base58(s102_0), slot: 102u64, block_time: 1_700_000_102i64, memo: .None })
+        heavy_entries.push(MockSigEntry { sig: codec.sig_to_base58(s101), slot: 101u64, block_time: 1_700_000_101i64, memo: .None })
+        heavy_entries.push(MockSigEntry { sig: codec.sig_to_base58(s100), slot: 100u64, block_time: 1_700_000_100i64, memo: .None })
+
+        let srv_heavy = start_mock_older_server(.Normal, 100u64, move heavy_entries, [])?
+        defer srv_heavy.shutdown()
+        let older_heavy = HistoryOlderClient.from_url(srv_heavy.url)
+
+        let rpc_heavy = dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("limit", .Uint(9u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, older_heavy,
+        )?
+        assert srv_heavy.count() >= 2u64 // Proves multi-page pagination crossed the 80-entry overlap!
+        let got_heavy = extract_sig_strings(rpc_heavy.result)
+        assert got_heavy.len() == 9u64
+        for i in 0u64..9u64 { assert got_heavy[i] == expected_all[i] }
+
+        // 12. Disjoint older server (stops at slot 102; does NOT know local slot 103 sigs!)
+        let disjoint_entries: Vec<MockSigEntry> = [
+            MockSigEntry { sig: codec.sig_to_base58(s102_1), slot: 102u64, block_time: 1_700_000_102i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(s102_0), slot: 102u64, block_time: 1_700_000_102i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(s101), slot: 101u64, block_time: 1_700_000_101i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(s100), slot: 100u64, block_time: 1_700_000_100i64, memo: .None },
+        ]
+        let srv_disj = start_mock_older_server(.Normal, 100u64, move disjoint_entries, [])?
+        defer srv_disj.shutdown()
+        let older_disj = HistoryOlderClient.from_url(srv_disj.url)
+
+        let rpc_disj = dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("limit", .Uint(9u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, older_disj,
+        )?
+        let got_disj = extract_sig_strings(rpc_disj.result)
+        assert got_disj.len() == 9u64
+        for i in 0u64..9u64 { assert got_disj[i] == expected_all[i] }
+
+        // 13. Day-0 empty local HistoryStore (first_available_slot == 0, zero local blocks):
+        // must serve ALL older signatures without filtering slot < 0!
+        let tmp_empty = std.r#test.TempDir.with_prefix("m7-older-empty-")?
+        defer tmp_empty.close_quiet()
+        let (empty_store, empty_hist) = make_test_stores(tmp_empty.path())
+        let empty_exact = tap.ExactState.new(0u64, 0u64)
+        let rpc_day0 = dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("limit", .Uint(10u64))])]),
+            empty_store, mut empty_hist, empty_exact, bmanifest, sched, ctx, older_disj,
+        )?
+        let got_day0 = extract_sig_strings(rpc_day0.result)
+        assert got_day0.len() == 4u64
+        assert got_day0[0] == codec.sig_to_base58(s102_1)
+        assert got_day0[3] == codec.sig_to_base58(s100)
+
+        let rest_day0 = format_rest_state_signatures_with_older(
+            payer_b58, .None, .None, .Some(10u64), empty_exact, mut empty_hist, older_disj,
+        )
+        assert rest_day0.status == 200u16
+        assert extract_sig_strings(json_field(rest_day0.body, "signatures")).len() == 4u64
+    }
+}
+
+// ============================================================================
+// Test 4: Failure Modes — Unreachable, HTTP 500, Malformed JSON, Missing Result,
+//         and Hanging Server (> 2,000 ms Timeout)
+// ============================================================================
+
+test "older failures unreachable 500 malformed and strict 2s timeout never return null or partial" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-older-fail-")?
+        defer tmp.close_quiet()
+        let (store, hist) = make_test_stores(tmp.path())
+        let bmanifest = bank.BankManifest.empty()
+        let sched = leaders.LeaderScheduleCache.empty()
+        let ctx = ChainContext.default_ctx()
+        let payer = test_key(95u8)
+        let dest = test_key(96u8)
+        let payer_b58 = codec.key_to_base58(payer)
+
+        put_verified_block_txs(mut hist, 103u64, 102u64, payer, dest, [test_sig(103u64, 0u8)])
+        let exact = tap.ExactState.new(103u64, 103u64)
+
+        // 1. Unreachable closed ephemeral port
+        let dead_port: u16 = {
+            let dead_l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move dead_l)
+            std.sys.Net.local_port(dead_l)?
+        }
+        let dead_client = HistoryOlderClient.from_url("http://127.0.0.1:${dead_port}")
+
+        match try dispatch_chain_method_with_older("getFirstAvailableBlock", .Array([]), store, mut hist, exact, bmanifest, sched, ctx, dead_client) {
+            .Err(e) => assert e.code == ERR_OLDER_HISTORY_UNAVAILABLE,
+            .Ok(_) => assert false,
+        }
+        match try dispatch_chain_method_with_older("getTransaction", .Array([.Str(codec.sig_to_base58(test_sig(99u64, 0u8)))]), store, mut hist, exact, bmanifest, sched, ctx, dead_client) {
+            .Err(e) => assert e.code == ERR_OLDER_HISTORY_UNAVAILABLE,
+            .Ok(_) => assert false,
+        }
+        match try dispatch_chain_method_with_older("getBlock", .Array([.Uint(99u64)]), store, mut hist, exact, bmanifest, sched, ctx, dead_client) {
+            .Err(e) => assert e.code == ERR_OLDER_HISTORY_UNAVAILABLE,
+            .Ok(_) => assert false,
+        }
+        match try dispatch_chain_method_with_older("getBlockTime", .Array([.Uint(99u64)]), store, mut hist, exact, bmanifest, sched, ctx, dead_client) {
+            .Err(e) => assert e.code == ERR_OLDER_HISTORY_UNAVAILABLE,
+            .Ok(_) => assert false,
+        }
+        // Mid-stitch failure on getSignaturesForAddress MUST error (never return 1 local sig silently!)
+        match try dispatch_chain_method_with_older("getSignaturesForAddress", .Array([.Str(payer_b58.clone()), .Object([("limit", .Uint(5u64))])]), store, mut hist, exact, bmanifest, sched, ctx, dead_client) {
+            .Err(e) => assert e.code == ERR_OLDER_HISTORY_UNAVAILABLE,
+            .Ok(_) => assert false,
+        }
+        let rest_dead = format_rest_state_signatures_with_older(payer_b58, .None, .None, .Some(5u64), exact, mut hist, dead_client)
+        assert rest_dead.status == 502u16
+
+        // 2. HTTP 500 stand-in
+        let srv500 = start_mock_older_server(.Http500, 100u64, [], [])?
+        defer srv500.shutdown()
+        let c500 = HistoryOlderClient.from_url(srv500.url)
+
+        match try dispatch_chain_method_with_older("getTransaction", .Array([.Str(codec.sig_to_base58(test_sig(99u64, 0u8)))]), store, mut hist, exact, bmanifest, sched, ctx, c500) {
+            .Err(e) => assert e.code == ERR_OLDER_HISTORY_UNAVAILABLE,
+            .Ok(_) => assert false,
+        }
+        match try dispatch_chain_method_with_older(
+            "getSignatureStatuses",
+            .Array([.Array([.Str(codec.sig_to_base58(test_sig(103u64, 0u8))), .Str(codec.sig_to_base58(test_sig(99u64, 0u8)))]), .Object([("searchTransactionHistory", .Bool(true))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, c500,
+        ) {
+            .Err(e) => assert e.code == ERR_OLDER_HISTORY_UNAVAILABLE,
+            .Ok(_) => assert false,
+        }
+        let rest500 = format_rest_state_signatures_with_older(payer_b58, .None, .None, .Some(5u64), exact, mut hist, c500)
+        assert rest500.status == 502u16
+
+        // 3. Malformed JSON & missing-result stand-ins
+        let srv_bad = start_mock_older_server(.MalformedJson, 100u64, [], [])?
+        defer srv_bad.shutdown()
+        match try dispatch_chain_method_with_older("getFirstAvailableBlock", .Array([]), store, mut hist, exact, bmanifest, sched, ctx, HistoryOlderClient.from_url(srv_bad.url)) {
+            .Err(e) => assert e.code == ERR_OLDER_HISTORY_UNAVAILABLE,
+            .Ok(_) => assert false,
+        }
+
+        let srv_nores = start_mock_older_server(.MissingResult, 100u64, [], [])?
+        defer srv_nores.shutdown()
+        match try dispatch_chain_method_with_older("getTransaction", .Array([.Str(codec.sig_to_base58(test_sig(99u64, 0u8)))]), store, mut hist, exact, bmanifest, sched, ctx, HistoryOlderClient.from_url(srv_nores.url)) {
+            .Err(e) => assert e.code == ERR_OLDER_HISTORY_UNAVAILABLE,
+            .Ok(_) => assert false,
+        }
+
+        // 4. Hanging stand-in server: verifies REAL default 2,000 ms timeout AND mid-stitch timeout!
+        let srv_hang = start_mock_older_server(.Hang, 100u64, [], [])?
+        defer srv_hang.shutdown()
+
+        let default_hang_client = HistoryOlderClient.from_url(srv_hang.url)
+        let t0 = std.perf.now_ns()
+        let hang_res = try dispatch_chain_method_with_older(
+            "getFirstAvailableBlock", .Array([]), store, mut hist, exact, bmanifest, sched, ctx, default_hang_client,
+        )
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        match hang_res {
+            .Err(e) => {
+                assert e.code == ERR_OLDER_HISTORY_UNAVAILABLE
+                assert e.message.contains("timed out")
+            },
+            .Ok(_) => assert false,
+        }
+        assert elapsed_ms >= 1_800u64 && elapsed_ms <= 3_800u64
+
+        // Fast-timeout check on remaining methods + mid-stitch REST 504!
+        let fast_hang_client = HistoryOlderClient.with_timeout_ms(srv_hang.url, 250u64)
+        match try dispatch_chain_method_with_older("getTransaction", .Array([.Str(codec.sig_to_base58(test_sig(99u64, 0u8)))]), store, mut hist, exact, bmanifest, sched, ctx, fast_hang_client) {
+            .Err(e) => { assert e.code == ERR_OLDER_HISTORY_UNAVAILABLE; assert e.message.contains("timed out") },
+            .Ok(_) => assert false,
+        }
+        match try dispatch_chain_method_with_older("getBlock", .Array([.Uint(99u64)]), store, mut hist, exact, bmanifest, sched, ctx, fast_hang_client) {
+            .Err(e) => { assert e.code == ERR_OLDER_HISTORY_UNAVAILABLE; assert e.message.contains("timed out") },
+            .Ok(_) => assert false,
+        }
+        match try dispatch_chain_method_with_older("getSignaturesForAddress", .Array([.Str(payer_b58.clone()), .Object([("limit", .Uint(5u64))])]), store, mut hist, exact, bmanifest, sched, ctx, fast_hang_client) {
+            .Err(e) => { assert e.code == ERR_OLDER_HISTORY_UNAVAILABLE; assert e.message.contains("timed out") },
+            .Ok(_) => assert false,
+        }
+        let rest_hang = format_rest_state_signatures_with_older(payer_b58, .None, .None, .Some(5u64), exact, mut hist, fast_hang_client)
+        assert rest_hang.status == 504u16
+    }
+}
+
+// ============================================================================
+// Regression Tests for Row G Audit Fixes (G2, G3, G4, G5)
+// ============================================================================
+
+priv linear struct Ipv6HostCaptureArg {
+    listener_fd: i32
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+    captured_hosts: std.sync.Shared<std.sync.Mutex<Vec<str>>>
+}
+
+priv fn ipv6_host_capture_entry(move arg: Ipv6HostCaptureArg) -> u64 needs { std.sys.Net } {
+    let Ipv6HostCaptureArg { listener_fd, stop, captured_hosts } = move arg
+    defer std.sync.Shared.release(move stop)
+    defer std.sync.Shared.release_mutex(move captured_hosts)
+
+    let listener = std.os.from_raw(listener_fd)
+    defer std.sys.Net.close_quiet(move listener)
+
+    let served: u64 = 0u64
+    loop {
+        let stopped = stop.with { a => a.load(std.sync.Ordering.Acquire) }
+        if stopped {
+            break
+        }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(cli) => {
+                served += 1u64
+                let _ = try std.sys.Net.set_nonblocking(cli, false)
+                let inbox = std.bytes.Bytes.with_capacity(4096u64)
+                if (try http.read_http_request_fd(cli, mut inbox, "::1", 1_048_576u64)) is .Ok(.Some(req)) {
+                    let hval = req.header("host") ?? ""
+                    captured_hosts.with_mutex { mut hs => hs.push(move hval) }
+                    let resp = mock_json_response(200u16, .Object([
+                        ("jsonrpc", .Str("2.0")),
+                        ("id", .Int(1i64)),
+                        ("result", .Uint(42u64)),
+                    ]))
+                    let wire = http.encode_http_response(resp, false)
+                    let _ = try http.write_all_fd(cli, wire.view_of())
+                }
+                std.sys.Net.close_quiet(move cli)
+            },
+            .Err(_) => sleep_ms(2u64),
+        }
+    }
+    served
+}
+
+test "older G2/G4: IPv6 bracketed Host header on wire and case-insensitive scheme parsing" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // G2 unit checks for Host: formatting
+        assert format_older_host_header("127.0.0.1", 80u16) == "127.0.0.1"
+        assert format_older_host_header("127.0.0.1", 8091u16) == "127.0.0.1:8091"
+        assert format_older_host_header("::1", 80u16) == "[::1]"
+        assert format_older_host_header("::1", 8092u16) == "[::1]:8092"
+        assert format_older_host_header("2001:db8::1", 8091u16) == "[2001:db8::1]:8091"
+
+        // G4 case-insensitive scheme + query/fragment validation
+        let upper_http = HistoryOlderClient.from_url("HTTP://127.0.0.1:8091/")
+        assert upper_http.is_enabled()
+        assert upper_http.validate().is_ok()
+        assert upper_http.host == "127.0.0.1"
+        assert upper_http.port == 8091u16
+
+        let mixed_v6 = HistoryOlderClient.from_url("Http://[::1]:8092/prefix/")
+        assert mixed_v6.is_enabled()
+        assert mixed_v6.validate().is_ok()
+        assert mixed_v6.host == "::1"
+        assert mixed_v6.port == 8092u16
+        assert mixed_v6.base_path == "/prefix"
+
+        let upper_https = HistoryOlderClient.from_url("HTTPS://127.0.0.1:8091")
+        assert upper_https.is_enabled()
+        assert upper_https.validate().is_err()
+
+        let with_query = HistoryOlderClient.from_url("http://127.0.0.1:8091?foo=bar")
+        assert with_query.is_enabled()
+        assert with_query.validate().is_err()
+
+        // G2 real TCP IPv6 `[::1]` wire-level verification for BOTH `http_exchange` and `http_exchange_net`
+        let .Ok(v6_addr) = try std.sys.SocketAddr.parse_ip("::1", 0u16) else {
+            assert false
+            return
+        }
+        let listener = std.sys.Net.listen(
+            v6_addr,
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 },
+        )?
+        let v6_port = try {
+            std.sys.Net.local_port(listener)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            },
+        }
+        try {
+            std.sys.Net.set_nonblocking(listener, true)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            },
+        }
+        let raw_fd = std.os.into_raw(move listener)
+
+        let stop = std.sync.Shared.new(std.sync.Atomic.new(false))
+        let captured = std.sync.Shared.new_mutex(Vec.new<str>())
+        let t = match std.sys.Thread.spawn(
+            Ipv6HostCaptureArg {
+                listener_fd: raw_fd,
+                stop: stop.share(),
+                captured_hosts: captured.share(),
+            },
+            std.sys.Thread.Options { name: .Some("m7-v6-host"), stack_bytes: .None },
+            ipv6_host_capture_entry,
+        ) {
+            .Ok(th) => move th,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let Ipv6HostCaptureArg { listener_fd, stop: s2, captured_hosts: c2 } = move ret
+                let lf = std.os.from_raw(listener_fd)
+                std.sys.Net.close_quiet(move lf)
+                std.sync.Shared.release(move s2)
+                std.sync.Shared.release_mutex(move c2)
+                std.sync.Shared.release(move stop)
+                std.sync.Shared.release_mutex(move captured)
+                assert false
+                return
+            },
+        }
+        defer {
+            stop.with { a => a.store(true, std.sync.Ordering.Release) }
+            let _ = t.join()
+            std.sync.Shared.release(move stop)
+            std.sync.Shared.release_mutex(move captured)
+        }
+
+        let v6_client = HistoryOlderClient.from_url("http://[::1]:${v6_port}/")
+        assert v6_client.validate().is_ok()
+
+        let out_poll = v6_client.call_jsonrpc("getFirstAvailableBlock", .Array([]))?
+        assert out_poll.result.as_u64() == .Some(42u64)
+
+        let resp_net = v6_client.get_rest_net("/state/health", "ipv6-net")?
+        assert resp_net.status == 200u16
+
+        let expected_host = "[::1]:${v6_port}"
+        captured.with_mutex { hs =>
+            assert hs.len() == 2u64
+            assert hs[0] == expected_host
+            assert hs[1] == expected_host
+        }
+    }
+}
+
+test "older G3: hot-address oldest-local cursor seeding, disjoint fallback, and shared stitch deadline" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-older-g3-")?
+        defer tmp.close_quiet()
+        let (store, hist) = make_test_stores(tmp.path())
+        let bmanifest = bank.BankManifest.empty()
+        let sched = leaders.LeaderScheduleCache.empty()
+        let ctx = ChainContext.default_ctx()
+        let payer = test_key(91u8)
+        let dest = test_key(92u8)
+        let payer_b58 = codec.key_to_base58(payer)
+
+        let s104 = test_sig(104u64, 0u8)
+        let s103 = test_sig(103u64, 0u8)
+        let s102 = test_sig(102u64, 0u8)
+        let s101 = test_sig(101u64, 0u8)
+        let s100 = test_sig(100u64, 0u8)
+
+        put_verified_block_txs(mut hist, 103u64, 102u64, payer, dest, [s103])
+        put_verified_block_txs(mut hist, 104u64, 103u64, payer, dest, [s104])
+        let exact = tap.ExactState.new(104u64, 104u64)
+
+        // 1. Hot address with 40,000 overlap txs (> 31,064 / > 32 pages):
+        // Seeding page-0 cursor with oldest local sig (`s103`) resolves in 1 single HTTP request!
+        let hot_entries: Vec<MockSigEntry> = [
+            MockSigEntry { sig: codec.sig_to_base58(s103), slot: 103u64, block_time: 1_700_000_103i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(s102), slot: 102u64, block_time: 1_700_000_102i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(s101), slot: 101u64, block_time: 1_700_000_101i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(s100), slot: 100u64, block_time: 1_700_000_100i64, memo: .None },
+        ]
+        let srv_hot = start_mock_older_server(.HotOverlap40k, 100u64, move hot_entries, [])?
+        defer srv_hot.shutdown()
+        let c_hot = HistoryOlderClient.from_url(srv_hot.url)
+
+        let rpc_hot = dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("limit", .Uint(5u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, c_hot,
+        )?
+        assert srv_hot.count() == 1u64
+        let got_hot_rpc = extract_sig_strings(rpc_hot.result)
+        assert got_hot_rpc.len() == 5u64
+        assert got_hot_rpc[0] == codec.sig_to_base58(s104)
+        assert got_hot_rpc[1] == codec.sig_to_base58(s103)
+        assert got_hot_rpc[2] == codec.sig_to_base58(s102)
+        assert got_hot_rpc[4] == codec.sig_to_base58(s100)
+
+        // Boundary pagination (`before: s103`, where local_entries is empty & before_is_local == true) -> 1 request!
+        let rpc_hot_b = dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("before", .Str(codec.sig_to_base58(s103))), ("limit", .Uint(3u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, c_hot,
+        )?
+        assert srv_hot.count() == 2u64
+        let got_hot_b = extract_sig_strings(rpc_hot_b.result)
+        assert got_hot_b.len() == 3u64
+        assert got_hot_b[0] == codec.sig_to_base58(s102)
+        assert got_hot_b[2] == codec.sig_to_base58(s100)
+
+        // REST Poll & REST Net also resolve hot address in 1 request each!
+        let rest_hot = format_rest_state_signatures_with_older(
+            payer_b58, .None, .None, .Some(5u64), exact, mut hist, c_hot,
+        )
+        assert rest_hot.status == 200u16
+        assert srv_hot.count() == 3u64
+        assert extract_sig_strings(json_field(rest_hot.body, "signatures")).len() == 5u64
+
+        let local_items = build_state_signature_items(payer, .None, .None, 5u64, mut hist)?
+        let rest_hot_net = older_stitch_rest_signatures_net(
+            payer, move local_items, 104u64, .Some(104u64), true, 103u64,
+            .None, false, .None, false, 5u64, c_hot,
+        )
+        assert rest_hot_net.status == 200u16
+        assert srv_hot.count() == 4u64
+        assert extract_sig_strings(json_field(rest_hot_net.body, "signatures")).len() == 5u64
+
+        // 2. Disjoint older server returning empty `[]` on unknown local `before` cursor:
+        // must fall back ONCE to `before = .None` and stitch all older rows!
+        let disj_empty_entries: Vec<MockSigEntry> = [
+            MockSigEntry { sig: codec.sig_to_base58(s102), slot: 102u64, block_time: 1_700_000_102i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(s101), slot: 101u64, block_time: 1_700_000_101i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(s100), slot: 100u64, block_time: 1_700_000_100i64, memo: .None },
+        ]
+        let srv_empty_fb = start_mock_older_server(.EmptyOnUnknownBefore, 100u64, move disj_empty_entries, [])?
+        defer srv_empty_fb.shutdown()
+        let c_empty_fb = HistoryOlderClient.from_url(srv_empty_fb.url)
+
+        let rpc_fb = dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("limit", .Uint(5u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, c_empty_fb,
+        )?
+        assert srv_empty_fb.count() == 2u64 // 1 seeded empty -> 1 fallback with before=None
+        let got_fb = extract_sig_strings(rpc_fb.result)
+        assert got_fb.len() == 5u64
+        assert got_fb[2] == codec.sig_to_base58(s102)
+
+        let rest_fb = format_rest_state_signatures_with_older(
+            payer_b58, .None, .None, .Some(5u64), exact, mut hist, c_empty_fb,
+        )
+        assert rest_fb.status == 200u16
+        assert srv_empty_fb.count() == 4u64
+        assert extract_sig_strings(json_field(rest_fb.body, "signatures")).len() == 5u64
+
+        let local_items2 = build_state_signature_items(payer, .None, .None, 5u64, mut hist)?
+        let rest_fb_net = older_stitch_rest_signatures_net(
+            payer, move local_items2, 104u64, .Some(104u64), true, 103u64,
+            .None, false, .None, false, 5u64, c_empty_fb,
+        )
+        assert rest_fb_net.status == 200u16
+        assert srv_empty_fb.count() == 6u64
+        assert extract_sig_strings(json_field(rest_fb_net.body, "signatures")).len() == 5u64
+
+        // 3. Shared stitch deadline across multiple slow overlap pages:
+        // Each page takes 115ms (< 280ms), yet cumulative multi-page stitch MUST fail at ~280ms!
+        let srv_slow = start_mock_older_server(.SlowOverlapPages, 100u64, [], [])?
+        defer srv_slow.shutdown()
+        let c_slow = HistoryOlderClient.with_timeout_ms(srv_slow.url, 280u64)
+
+        let t_rpc = std.perf.now_ns()
+        let slow_rpc = try dispatch_chain_method_with_older(
+            "getSignaturesForAddress",
+            .Array([.Str(payer_b58.clone()), .Object([("limit", .Uint(5u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx, c_slow,
+        )
+        let rpc_ms = (std.perf.now_ns() - t_rpc) / 1_000_000u64
+        match slow_rpc {
+            .Err(e) => {
+                assert e.code == ERR_OLDER_HISTORY_UNAVAILABLE
+                assert e.message.contains("timed out")
+            },
+            .Ok(_) => assert false,
+        }
+        assert rpc_ms >= 230u64 && rpc_ms <= 900u64
+
+        let t_rest = std.perf.now_ns()
+        let slow_rest = format_rest_state_signatures_with_older(
+            payer_b58, .None, .None, .Some(5u64), exact, mut hist, c_slow,
+        )
+        let rest_ms = (std.perf.now_ns() - t_rest) / 1_000_000u64
+        assert slow_rest.status == 504u16
+        assert rest_ms >= 230u64 && rest_ms <= 900u64
+
+        let local_items3 = build_state_signature_items(payer, .None, .None, 5u64, mut hist)?
+        let t_net = std.perf.now_ns()
+        let slow_net = older_stitch_rest_signatures_net(
+            payer, move local_items3, 104u64, .Some(104u64), true, 103u64,
+            .None, false, .None, false, 5u64, c_slow,
+        )
+        let net_ms = (std.perf.now_ns() - t_net) / 1_000_000u64
+        assert slow_net.status == 504u16
+        assert net_ms >= 230u64 && net_ms <= 900u64
+    }
+}
+
+test "older G5: error null guard in call_jsonrpc and Day-0 REST /state/signatures slot" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // 1. `"error": null` in JSON-RPC response succeeds; non-null non-object `"error"` fails.
+        let srv_err_null = start_mock_older_server(.ErrorNullResult, 100u64, [], [])?
+        defer srv_err_null.shutdown()
+        let out_null = HistoryOlderClient.from_url(srv_err_null.url).call_jsonrpc("getFirstAvailableBlock", .Array([]))?
+        assert out_null.result.as_u64() == .Some(100u64)
+
+        let srv_err_bad = start_mock_older_server(.ErrorNonObject, 100u64, [], [])?
+        defer srv_err_bad.shutdown()
+        match try HistoryOlderClient.from_url(srv_err_bad.url).call_jsonrpc("getFirstAvailableBlock", .Array([])) {
+            .Err(e) => assert e.code == ERR_OLDER_HISTORY_UNAVAILABLE,
+            .Ok(_) => assert false,
+        }
+
+        // 2. Day-0 REST `/state/signatures` (local has 0 slots, head_slot == 0) emits max(head_slot, older_slot).
+        let tmp_empty = std.r#test.TempDir.with_prefix("m7-older-g5-day0-")?
+        defer tmp_empty.close_quiet()
+        let (_, empty_hist) = make_test_stores(tmp_empty.path())
+        let empty_exact = tap.ExactState.new(0u64, 0u64)
+        let payer = test_key(95u8)
+        let payer_b58 = codec.key_to_base58(payer)
+
+        let entries_a: Vec<MockSigEntry> = [
+            MockSigEntry { sig: codec.sig_to_base58(test_sig(102u64, 0u8)), slot: 102u64, block_time: 1_700_000_102i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(test_sig(101u64, 0u8)), slot: 101u64, block_time: 1_700_000_101i64, memo: .None },
+        ]
+        let srv_slot = start_mock_older_server(.Normal, 100u64, move entries_a, [])?
+        defer srv_slot.shutdown()
+        let c_slot = HistoryOlderClient.from_url(srv_slot.url)
+
+        // Older top-level slot is first_slot + 5 = 105 -> emitted slot must be 105 (not 0!).
+        let rest_day0_poll = format_rest_state_signatures_with_older(
+            payer_b58, .None, .None, .Some(10u64), empty_exact, mut empty_hist, c_slot,
+        )
+        assert rest_day0_poll.status == 200u16
+        assert json_field(rest_day0_poll.body, "slot").as_u64() == .Some(105u64)
+        assert extract_sig_strings(json_field(rest_day0_poll.body, "signatures")).len() == 2u64
+
+        let rest_day0_net = older_stitch_rest_signatures_net(
+            payer, [], 0u64, .None, false, 0u64,
+            .None, false, .None, false, 10u64, c_slot,
+        )
+        assert rest_day0_net.status == 200u16
+        assert json_field(rest_day0_net.body, "slot").as_u64() == .Some(105u64)
+
+        // When older server reports top-level slot == 0, fall back to max row slot (102), never 0!
+        let entries_b: Vec<MockSigEntry> = [
+            MockSigEntry { sig: codec.sig_to_base58(test_sig(102u64, 0u8)), slot: 102u64, block_time: 1_700_000_102i64, memo: .None },
+            MockSigEntry { sig: codec.sig_to_base58(test_sig(101u64, 0u8)), slot: 101u64, block_time: 1_700_000_101i64, memo: .None },
+        ]
+        let srv_zslot = start_mock_older_server(.ZeroRestSlot, 100u64, move entries_b, [])?
+        defer srv_zslot.shutdown()
+        let c_zslot = HistoryOlderClient.from_url(srv_zslot.url)
+
+        let rest_z_poll = format_rest_state_signatures_with_older(
+            payer_b58, .None, .None, .Some(10u64), empty_exact, mut empty_hist, c_zslot,
+        )
+        assert rest_z_poll.status == 200u16
+        assert json_field(rest_z_poll.body, "slot").as_u64() == .Some(102u64)
+
+        let rest_z_net = older_stitch_rest_signatures_net(
+            payer, [], 0u64, .None, false, 0u64,
+            .None, false, .None, false, 10u64, c_zslot,
+        )
+        assert rest_z_net.status == 200u16
+        assert json_field(rest_z_net.body, "slot").as_u64() == .Some(102u64)
+    }
+}

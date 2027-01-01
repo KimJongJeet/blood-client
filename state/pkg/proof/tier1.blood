@@ -1,0 +1,1205 @@
+/// Tier-1 `L1_CRYPTOGRAPHIC_PROOF` (V3) block & transaction proof generation and independent
+/// fail-closed cryptographic verification matching `state/src/proof.rs` and `@bloodclient/verify`.
+namespace proof
+
+/// Metadata of a transaction being proven inside its block (`prove_tx_v3` / `prove_tx_from_artifacts`).
+pub struct ProofTxMeta {
+    pub signature: codec.Signature
+    pub slot: u64
+    pub tx_index: u32
+    pub block_time: i64
+    pub fee: u64
+    pub raw: Vec<u8>
+}
+
+pub fn ProofTxMeta.duplicate(m: ProofTxMeta) -> ProofTxMeta {
+    ProofTxMeta {
+        signature: m.signature,
+        slot: m.slot,
+        tx_index: m.tx_index,
+        block_time: m.block_time,
+        fee: m.fee,
+        raw: copy_slice_vec(m.raw.view_of()),
+    }
+}
+
+/// Result of independently verifying a Tier-1 V3 or Tier-2 V2 proof JSON payload.
+@derive(Eq)
+pub struct ProofVerificationResult {
+    pub valid: bool
+    pub tier: str
+    pub trust_level: str
+    pub error: Option<str>
+}
+
+priv fn verify_fail(tier: str, trust_level: str, msg: str) -> ProofVerificationResult {
+    ProofVerificationResult {
+        valid: false,
+        tier: tier.clone(),
+        trust_level: trust_level.clone(),
+        error: .Some(msg.clone()),
+    }
+}
+
+priv fn verify_ok(tier: str, trust_level: str) -> ProofVerificationResult {
+    ProofVerificationResult {
+        valid: true,
+        tier: tier.clone(),
+        trust_level: trust_level.clone(),
+        error: .None,
+    }
+}
+
+// ============================================================================
+// Solana Entry Batch Scanner & Wire Transaction Ed25519 Signature Verification
+// ============================================================================
+
+/// Found transaction placement inside a bincode `Vec<Entry>` batch.
+@derive(Copy, Eq)
+pub struct EntryTxMatch {
+    pub start: u64
+    pub end: u64
+    pub entry_1based: u64
+    pub place_1based: u64
+}
+
+/// Scans a bincode `Vec<Entry>` batch from offset 0 for a transaction whose first signature
+/// equals `signature`. Supports Legacy, Version 0, and SIMD-0385 Version 1 (`0x81`).
+pub fn find_in_entries_detailed(bytes: [u8], signature: [u8; 64]) -> Option<EntryTxMatch> {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(entry_count) = r.u64_le() else { return .None }
+    if entry_count > 65_536 {
+        return .None
+    }
+    for e_idx in 0u64..entry_count {
+        if r.take(40) is .None {
+            return .None
+        }
+        let .Some(tx_count) = r.u64_le() else { return .None }
+        if tx_count > 65_536 {
+            return .None
+        }
+        for t_idx in 0u64..tx_count {
+            let from = r.pos()
+            let parsed_res = try codec.parse_transaction_prefix(mut r)
+            let .Ok(parsed) = parsed_res else { return .None }
+            let to = r.pos()
+            if parsed.signatures.len() > 0 && parsed.signatures[0].bytes == signature {
+                return .Some(EntryTxMatch {
+                    start: from,
+                    end: to,
+                    entry_1based: e_idx + 1,
+                    place_1based: t_idx + 1,
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Returns `(start, end)` byte span of the transaction with first signature `signature`
+/// inside a bincode `Vec<Entry>` batch, or `.None` if absent or malformed.
+pub fn find_in_entries(bytes: [u8], signature: [u8; 64]) -> Option<(u64, u64)> {
+    let .Some(m) = find_in_entries_detailed(bytes, signature) else { return .None }
+    .Some((m.start, m.end))
+}
+
+/// Verifies every signer's RFC 8032 Ed25519 signature over the exact signed message bytes
+/// of a raw Solana wire transaction (Legacy, Version 0, or Version 1 `0x81`).
+pub fn verify_wire_tx_signatures(raw: [u8]) -> bool {
+    let parsed_res = try codec.parse_transaction(raw)
+    let .Ok(parsed) = parsed_res else { return false }
+    let num_sigs = parsed.num_required_signatures.to_u64()
+    if num_sigs == 0 || parsed.signatures.len() != num_sigs || parsed.account_keys.len() < num_sigs {
+        return false
+    }
+    let msg_start: u64 = 0
+    let msg_end: u64 = raw.len()
+    if parsed.version == codec.TX_VERSION_V1 {
+        let sig_bytes = num_sigs * 64
+        if sig_bytes > raw.len() {
+            return false
+        }
+        msg_start = 0
+        msg_end = raw.len() - sig_bytes
+    } else {
+        let r = std.bytes.Reader.new(raw)
+        let sc_res = try codec.read_short_vec_len(mut r)
+        let .Ok(sc) = sc_res else { return false }
+        if sc != num_sigs {
+            return false
+        }
+        let sig_bytes = sc * 64
+        if r.pos() + sig_bytes > raw.len() {
+            return false
+        }
+        msg_start = r.pos() + sig_bytes
+        msg_end = raw.len()
+    }
+    let msg = raw[msg_start..msg_end]
+    for i in 0u64..num_sigs {
+        if !hash.ed25519_verify(parsed.account_keys[i].bytes, msg, parsed.signatures[i].bytes) {
+            return false
+        }
+    }
+    true
+}
+
+// ============================================================================
+// FEC Set Reconstruction & Tier-1 V3 Proof Construction (`state/src/proof.rs`)
+// ============================================================================
+
+priv struct KnownShred {
+    meta: SolanaDataShredMeta
+    leaf: Vec<u8>
+    branch: Vec<MerkleBranchStep>
+}
+
+priv fn known_shred_read(raw: [u8], branch: [MerkleBranchStep], slot: u64) -> Option<KnownShred> {
+    let .Some((meta, is_leaf_slice)) = parse_solana_data_shred_any(raw) else { return .None }
+    if meta.slot != slot
+        || !meta.chained
+        || meta.proof_steps != SHRED_TREE_STEPS
+        || branch.len() != SHRED_TREE_STEPS
+    {
+        return .None
+    }
+    let leaf = if is_leaf_slice {
+        copy_slice_vec(raw)
+    } else {
+        copy_slice_vec(raw[SHRED_SEAL_LEN..meta.proof_off])
+    }
+    let br: Vec<MerkleBranchStep> = Vec.with_capacity(branch.len())
+    for i in 0u64..branch.len() {
+        br.push(branch[i])
+    }
+    .Some(KnownShred { meta, leaf: move leaf, branch: move br })
+}
+
+priv fn known_shred_data_slice(s: KnownShred) -> [u8] {
+    let start = SHRED_DATA_HEADER_LEN - SHRED_SEAL_LEN
+    let end = s.meta.data_end - SHRED_SEAL_LEN
+    s.leaf.view_of()[start..end]
+}
+
+priv fn known_shred_empty_at(s: KnownShred, place: u64, ends: u8) -> Vec<u8> {
+    let leaf = copy_slice_vec(s.leaf.view_of())
+    let chained_root = leaf.len() - 32
+    let idx_u32 = s.meta.fec_set_index + place.to_u32()
+    leaf[9] = (idx_u32 & 0xff).to_u8()
+    leaf[10] = ((idx_u32 >> 8) & 0xff).to_u8()
+    leaf[11] = ((idx_u32 >> 16) & 0xff).to_u8()
+    leaf[12] = ((idx_u32 >> 24) & 0xff).to_u8()
+    let mask_clear: u8 = (SHRED_ENDS_PART | SHRED_ENDS_BLOCK) ^ 0xffu8
+    leaf[21] = (leaf[21] & mask_clear) | ends
+    let hdr_u16 = SHRED_DATA_HEADER_LEN.to_u16()
+    leaf[22] = (hdr_u16 & 0xff).to_u8()
+    leaf[23] = ((hdr_u16 >> 8) & 0xff).to_u8()
+    for i in 24u64..chained_root {
+        leaf[i] = 0u8
+    }
+    leaf
+}
+
+/// Reconstructs all 32 full 1203-byte wire data shreds of an FEC set (including omitted empty
+/// padding shreds), verifying that their 64-leaf Merkle tree matches `fec.fec_root` AND that
+/// `leader` validly signed `fec.fec_root` with `fec.fec_seal`.
+priv fn reconstruct_whole_fec_set(
+    known: Vec<Option<KnownShred>>,
+    fec: FecSetProof,
+    leader: [u8; 32],
+    ends_block: bool,
+) -> Option<Vec<Vec<u8>>> {
+    if known.len() != SHRED_SET_SIZE || is_zero_32(leader) {
+        return .None
+    }
+    let any_idx: Option<u64> = .None
+    for i in 0u64..SHRED_SET_SIZE {
+        if known[i] is .Some(_) {
+            any_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(first_known_idx) = any_idx else { return .None }
+    let .Some(any_ref) = known[first_known_idx] else { return .None }
+
+    let last_ends: u8 = if ends_block { SHRED_ENDS_PART | SHRED_ENDS_BLOCK } else { SHRED_ENDS_PART }
+    let leaves: Vec<Vec<u8>> = Vec.with_capacity(SHRED_SET_SIZE)
+    for place in 0u64..SHRED_SET_SIZE {
+        match known[place] {
+            .Some(shred) => leaves.push(copy_slice_vec(shred.leaf.view_of())),
+            .None => {
+                let fl: u8 = if place == SHRED_SET_SIZE - 1 { last_ends } else { 0u8 }
+                leaves.push(known_shred_empty_at(any_ref, place, fl))
+            }
+        }
+    }
+
+    // The 32 data shreds form the left half of the 64-leaf FEC tree; the right half (coding subtree)
+    // is the top-level sibling carried at `branch[SHRED_TREE_STEPS - 1].sibling`.
+    let coding = any_ref.branch[SHRED_TREE_STEPS - 1].sibling
+    let levels: Vec<Vec<[u8; 32]>> = []
+    let lvl0: Vec<[u8; 32]> = Vec.with_capacity(SHRED_SET_SIZE)
+    for i in 0u64..SHRED_SET_SIZE {
+        lvl0.push(shred_leaf_hash(leaves[i].view_of()))
+    }
+    levels.push(move lvl0)
+    while levels[levels.len() - 1].len() > 1 {
+        let prev = levels.len() - 1
+        let prev_len = levels[prev].len()
+        let above: Vec<[u8; 32]> = Vec.with_capacity(prev_len / 2)
+        let i: u64 = 0
+        while i < prev_len {
+            above.push(shred_merkle_node(levels[prev][i], levels[prev][i + 1]))
+            i += 2
+        }
+        levels.push(move above)
+    }
+    let half = levels[levels.len() - 1][0]
+    let root = shred_merkle_node(half, coding)
+    if root != fec.fec_root || !hash.ed25519_verify(leader, root, fec.fec_seal) {
+        return .None
+    }
+
+    let num_data_levels = levels.len() - 1
+    let wire_shreds: Vec<Vec<u8>> = Vec.with_capacity(SHRED_SET_SIZE)
+    for place in 0u64..SHRED_SET_SIZE {
+        let wire = std.bytes.Bytes.with_capacity(SHRED_SIZE)
+        wire.push_bytes(fec.fec_seal)
+        wire.push_bytes(leaves[place].view_of())
+        for step in 0u64..num_data_levels {
+            let sib_idx = (place >> step) ^ 1
+            wire.push_bytes(levels[step][sib_idx][0..MERKLE_STEP_BYTES])
+        }
+        wire.push_bytes(coding)
+        while wire.len() < SHRED_SIZE {
+            wire.push_byte(0u8)
+        }
+        wire_shreds.push(std.bytes.Bytes.into_vec(move wire))
+    }
+    .Some(move wire_shreds)
+}
+
+/// Searches complete entry batches in `sets[0..limit_sets]` for `signature`, returning
+/// `(tx_bytes, first_shred_index_of_batch, last_shred_index_containing_tx)`.
+priv fn find_transaction_in_sets(
+    sets: Vec<Vec<Option<KnownShred>>>,
+    limit_sets: u64,
+    signature: [u8; 64],
+) -> Option<(Vec<u8>, u64, u64)> {
+    let first: u64 = 0
+    for last in 0u64..limit_sets {
+        let ends_part = match sets[last][SHRED_SET_SIZE - 1] {
+            .Some(shred) => (shred.meta.flags & SHRED_ENDS_PART) != 0,
+            .None => true,
+        }
+        if !ends_part {
+            continue
+        }
+        let part = std.bytes.Bytes.new()
+        let ends: Vec<u64> = []
+        for s_idx in first..(last + 1) {
+            for place in 0u64..SHRED_SET_SIZE {
+                if sets[s_idx][place] is .Some(shred) {
+                    part.push_bytes(known_shred_data_slice(shred))
+                }
+                ends.push(part.len())
+            }
+        }
+        let part_vec = std.bytes.Bytes.into_vec(move part)
+        if find_in_entries(part_vec.view_of(), signature) is .Some((tx_start, tx_end)) {
+            // Find the first shred index whose cumulative end >= tx_end (`partition_point(|e| e < tx_end)`).
+            let last_shred_rel: u64 = 0
+            while last_shred_rel < ends.len() && ends[last_shred_rel] < tx_end {
+                last_shred_rel += 1
+            }
+            let tx_bytes = copy_slice_vec(part_vec.view_of()[tx_start..tx_end])
+            return .Some((
+                move tx_bytes,
+                first * SHRED_SET_SIZE,
+                first * SHRED_SET_SIZE + last_shred_rel,
+            ))
+        }
+        first = last + 1
+    }
+    .None
+}
+
+priv fn branch_steps_to_json(steps: [MerkleBranchStep]) -> codec.JsonValue {
+    let arr: Vec<codec.JsonValue> = Vec.with_capacity(steps.len())
+    for i in 0u64..steps.len() {
+        let s = steps[i]
+        arr.push(.Object([
+            ("isRight", .Bool(s.is_right)),
+            ("sibling", .Str(codec.base58_encode(s.sibling))),
+            ("siblingHex", .Str(encode_hex(s.sibling))),
+        ]))
+    }
+    .Array(move arr)
+}
+
+/// Builds a complete, independently verifiable Tier-1 `L1_CRYPTOGRAPHIC_PROOF` V3 JSON payload
+/// from explicit `StoredBlockProof` and `ShredLeafSet` artifacts.
+/// Refuses with `ProofError.IncompleteShreds` if ANY signed root, closing tick, last shred,
+/// `blockIdBranch`, or transaction entry batch shred is missing or invalid — NEVER emits a proof with a hole.
+pub fn prove_block_from_artifacts(
+    record: StoredBlockProof,
+    leaves: ShredLeafSet,
+    parent_id_opt: Option<[u8; 32]>,
+    kind: str,
+    epoch_bls: Option<EpochBlsSet>,
+) -> codec.JsonValue fails { ProofError } {
+    build_tier1_v3_json_impl(record, leaves, parent_id_opt, kind, epoch_bls, .None)?
+}
+
+/// Builds a complete, independently verifiable Tier-1 `L1_CRYPTOGRAPHIC_PROOF` V3 transaction proof
+/// from explicit `StoredBlockProof`, `ShredLeafSet`, and `ProofTxMeta` artifacts.
+pub fn prove_tx_from_artifacts(
+    record: StoredBlockProof,
+    leaves: ShredLeafSet,
+    parent_id_opt: Option<[u8; 32]>,
+    tx_meta: ProofTxMeta,
+    epoch_bls: Option<EpochBlsSet>,
+) -> codec.JsonValue fails { ProofError } {
+    build_tier1_v3_json_impl(record, leaves, parent_id_opt, "tx", epoch_bls, .Some(tx_meta.duplicate()))?
+}
+
+priv fn build_tier1_v3_json_impl(
+    record: StoredBlockProof,
+    leaves: ShredLeafSet,
+    parent_id_opt: Option<[u8; 32]>,
+    kind: str,
+    epoch_bls: Option<EpochBlsSet>,
+    tx_meta_opt: Option<ProofTxMeta>,
+) -> codec.JsonValue fails { ProofError } {
+    let slot = record.slot
+    let fec_count = record.fec_sets.len()
+    if fec_count == 0 || leaves.slot != slot {
+        fail ProofError.IncompleteShreds { slot }
+    }
+
+    // Build per-FEC-set grid of KnownShreds indexed by shred header (`index / 32`, `index % 32`).
+    let sets: Vec<Vec<Option<KnownShred>>> = Vec.with_capacity(fec_count)
+    for _ in 0u64..fec_count {
+        let row: Vec<Option<KnownShred>> = Vec.with_capacity(SHRED_SET_SIZE)
+        for _ in 0u64..SHRED_SET_SIZE {
+            row.push(.None)
+        }
+        sets.push(move row)
+    }
+
+    for i in 0u64..leaves.data_shreds.len() {
+        let ds = leaves.data_shreds[i]
+        if known_shred_read(ds.shred_bytes.view_of(), ds.branch.view_of(), slot) is .Some(shred) {
+            let idx = shred.meta.shred_index.to_u64()
+            let set_idx = idx / SHRED_SET_SIZE
+            let place = idx % SHRED_SET_SIZE
+            if set_idx < fec_count {
+                sets[set_idx][place] = .Some(move shred)
+            }
+        }
+    }
+    if known_shred_read(leaves.tick_shred_bytes.view_of(), leaves.tick_branch.view_of(), slot) is .Some(tick_shred) {
+        let idx = tick_shred.meta.shred_index.to_u64()
+        let set_idx = idx / SHRED_SET_SIZE
+        let place = idx % SHRED_SET_SIZE
+        if set_idx < fec_count {
+            sets[set_idx][place] = .Some(move tick_shred)
+        }
+    }
+
+    // The final FEC set must hold the closing tick: 1 entry, 1 hash, last_blockhash, 0 transactions.
+    let fec_index = fec_count - 1
+    let fec = record.fec_sets[fec_index]
+    let .Some(tick) = sets[fec_index][0] else {
+        fail ProofError.IncompleteShreds { slot }
+    }
+    let expected_tick = std.bytes.Bytes.with_capacity(56)
+    expected_tick.push_u64_le(1)
+    expected_tick.push_u64_le(1)
+    expected_tick.push_bytes(record.last_blockhash)
+    expected_tick.push_u64_le(0)
+    if !bytes_eq_slice(known_shred_data_slice(tick), expected_tick.view_of()) {
+        fail ProofError.IncompleteShreds { slot }
+    }
+
+    let .Some(last_set) = reconstruct_whole_fec_set(sets[fec_index], fec, record.leader, true) else {
+        fail ProofError.IncompleteShreds { slot }
+    }
+    let (branch_steps, branch_verified, tree_mode) =
+        resolve_fec_block_id_branch(record, parent_id_opt, fec_index)
+    if !branch_verified {
+        fail ProofError.IncompleteShreds { slot }
+    }
+
+    // Build `shredBranch20B` directly from the verified reconstructed wire tick shred.
+    let tick_wire = last_set[0].view_of()
+    let tick_branch: Vec<MerkleBranchStep> = Vec.with_capacity(SHRED_TREE_STEPS)
+    for step in 0u64..SHRED_TREE_STEPS {
+        let at = tick.meta.proof_off + step * MERKLE_STEP_BYTES
+        tick_branch.push(MerkleBranchStep {
+            sibling: slice_to_bytes20(tick_wire, at),
+            is_right: true,
+        })
+    }
+
+    let shred_leaf_json: codec.JsonValue = .Object([
+        ("blockhashOffset", .Uint(SHRED_DATA_HEADER_LEN + 16)),
+        ("fecRoot", .Str(codec.key_to_base58(codec.Key { bytes: fec.fec_root }))),
+        ("fecSeal", .Str(codec.sig_to_base58(codec.Signature { bytes: fec.fec_seal }))),
+        ("fecSetIndex", .Uint(tick.meta.fec_set_index.to_u64())),
+        ("shredBranch20B", branch_steps_to_json(tick_branch.view_of())),
+        ("shredBytesHex", .Str(encode_hex(tick_wire))),
+        ("shredIndexInSet", .Uint(tick.meta.shred_index_in_set.to_u64())),
+        ("slot", .Uint(slot)),
+    ])
+
+    let has_tx = tx_meta_opt is .Some(_)
+    let tx_bytes_out: Vec<u8> = []
+    let tx_sig_out: codec.Signature = codec.Signature.zero()
+    let tx_index_out: u32 = 0
+    let tx_block_time_out: i64 = 0
+    let tx_fee_out: u64 = 0
+    let tx_hash_out: [u8; 32] = [0u8; 32]
+    let entry_shreds_out: Vec<codec.JsonValue> = []
+    let entry_sets_out: Vec<codec.JsonValue> = []
+
+    if tx_meta_opt is .Some(tx) {
+        let .Some((tx_bytes, first_shred, last_shred)) =
+            find_transaction_in_sets(sets, fec_index, tx.signature.bytes) else {
+                fail ProofError.IncompleteShreds { slot }
+            }
+        let shown_start = first_shred.saturating_sub(1)
+        let first_set = shown_start / SHRED_SET_SIZE
+        let last_set_idx = last_shred / SHRED_SET_SIZE
+        for s_idx in first_set..(last_set_idx + 1) {
+            let .Some(shreds) =
+                reconstruct_whole_fec_set(sets[s_idx], record.fec_sets[s_idx], record.leader, false) else {
+                    fail ProofError.IncompleteShreds { slot }
+                }
+            let (br, ok, _) = resolve_fec_block_id_branch(record, parent_id_opt, s_idx)
+            if !ok {
+                fail ProofError.IncompleteShreds { slot }
+            }
+            let br_hex: Vec<codec.JsonValue> = Vec.with_capacity(br.len())
+            for b_i in 0u64..br.len() {
+                br_hex.push(.Str(encode_hex(br[b_i].sibling)))
+            }
+            entry_sets_out.push(.Object([
+                ("blockIdBranch", .Array(move br_hex)),
+                ("fecIndex", .Uint(s_idx)),
+            ]))
+            for place in 0u64..SHRED_SET_SIZE {
+                let global_idx = s_idx * SHRED_SET_SIZE + place
+                if global_idx >= shown_start && global_idx <= last_shred {
+                    entry_shreds_out.push(.Str(codec.base64_encode(shreds[place].view_of())))
+                }
+            }
+        }
+        let tx_hash_src = if tx.raw.is_empty() { tx_bytes.view_of() } else { tx.raw.view_of() }
+        tx_hash_out = hash.sha256(tx_hash_src)
+        tx_bytes_out = move tx_bytes
+        tx_sig_out = tx.signature
+        tx_index_out = tx.tx_index
+        tx_block_time_out = tx.block_time
+        tx_fee_out = tx.fee
+    }
+
+    // Build `unverified` in exact `serde_json` alphabetical key order.
+    let unverified: Vec<(str, codec.JsonValue)> = [
+        ("bankHash", .Str(codec.key_to_base58(codec.Key { bytes: record.bank_hash }))),
+        ("blockIdBranchVerified", .Bool(true)),
+        ("blockIdTreeMode", .Str(tree_mode.clone())),
+    ]
+    if has_tx {
+        unverified.push(("blockTime", .Int(tx_block_time_out)))
+    }
+    note_epoch_on_unverified(mut unverified, epoch_bls, slot)
+    unverified.push(("fecCount", .Uint(fec_count)))
+    unverified.push(("fecSealVerified", .Bool(true)))
+    if has_tx {
+        unverified.push(("fee", .Uint(tx_fee_out)))
+    }
+    unverified.push(("madeMs", .Uint(record.made_ms)))
+    unverified.push(("parentSlot", .Uint(record.parent_slot)))
+    unverified.push(("shredCount", .Uint(leaves.data_shreds.len())))
+    unverified.push(("sigCount", .Uint(record.sig_count)))
+    if has_tx {
+        unverified.push(("txHash", .Str(codec.key_to_base58(codec.Key { bytes: tx_hash_out }))))
+        unverified.push(("txIndex", .Uint(tx_index_out.to_u64())))
+    }
+
+    // Build top-level Tier-1 V3 object in exact `serde_json` alphabetical key order.
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("blockId", .Str(codec.key_to_base58(codec.Key { bytes: record.block_id }))),
+        ("blockIdBranch", branch_steps_to_json(branch_steps.view_of())),
+    ]
+    if has_tx {
+        fields.push(("entrySets", .Array(move entry_sets_out)))
+        fields.push(("entryShreds", .Array(move entry_shreds_out)))
+    }
+    fields.push(("fecIndex", .Uint(fec_index)))
+    fields.push(("fecRoot", .Str(codec.key_to_base58(codec.Key { bytes: fec.fec_root }))))
+    fields.push(("fecSeal", .Str(codec.sig_to_base58(codec.Signature { bytes: fec.fec_seal }))))
+    fields.push(("kind", .Str(kind.clone())))
+    fields.push(("lastBlockhash", .Str(codec.key_to_base58(codec.Key { bytes: record.last_blockhash }))))
+    fields.push(("lastShred", .Str(codec.base64_encode(last_set[SHRED_SET_SIZE - 1].view_of()))))
+    fields.push(("leader", .Str(codec.key_to_base58(codec.Key { bytes: record.leader }))))
+    fields.push(("proofVersion", .Uint(PROOF_VERSION_V3)))
+    fields.push(("shredLeaf", move shred_leaf_json))
+    fields.push(("slot", .Uint(slot)))
+    fields.push(("tier", .Str(PROOF_TIER_L1)))
+    if has_tx {
+        fields.push(("transaction", .Str(codec.base64_encode(tx_bytes_out.view_of()))))
+        fields.push(("txSignature", .Str(codec.sig_to_base58(tx_sig_out))))
+    }
+    fields.push(("unverified", .Object(move unverified)))
+    .Object(move fields)
+}
+
+/// Generates a Tier-1 `L1_CRYPTOGRAPHIC_PROOF` V3 block proof from `ShredProofStore` for `slot`.
+/// Refuses with `ProofError.IncompleteShreds` (when recent/incomplete) or `ProofError.NotFound` (when aged out).
+pub fn prove_block_v3(
+    store: ShredProofStore,
+    slot: u64,
+    kind: str,
+    epoch_bls: Option<EpochBlsSet>,
+) -> codec.JsonValue fails { ProofError } {
+    let .Some(record) = store.get_block_proof(slot) else {
+        let info = NoProofInfo.of(store, slot)
+        if info.retry_ms is .Some(_) {
+            fail ProofError.IncompleteShreds { slot }
+        }
+        fail ProofError.NotFound { msg: info.message() }
+    }
+    let .Some(leaves) = store.get_shred_leaf_set(slot) else {
+        fail ProofError.IncompleteShreds { slot }
+    }
+    let parent_id = store.get_parent_block_id(record.parent_slot)
+    prove_block_from_artifacts(record, leaves, parent_id, kind, epoch_bls)?
+}
+
+/// Finds and proves the newest slot in `ShredProofStore` that has a complete, verifiable Tier-1 V3 proof.
+pub fn prove_newest_block_v3(
+    store: ShredProofStore,
+    kind: str,
+    epoch_bls: Option<EpochBlsSet>,
+) -> codec.JsonValue fails { ProofError } {
+    let newest = store.latest_slot()
+    if newest == 0 && store.proofs_count() == 0 {
+        fail ProofError.NotFound { msg: "No proof of a block is stored yet" }
+    }
+    let floor = newest.saturating_sub(MAX_PROOF_STEPS_BACK)
+    let cur = newest
+    while true {
+        let res = try prove_block_v3(store, cur, kind, epoch_bls)
+        if res is .Ok(proof_val) {
+            return proof_val
+        }
+        if cur == floor {
+            break
+        }
+        cur -= 1
+    }
+    fail ProofError.NotFound { msg: "No proof of a block is stored yet" }
+}
+
+/// Generates a Tier-1 `L1_CRYPTOGRAPHIC_PROOF` V3 transaction proof from `ShredProofStore`.
+pub fn prove_tx_v3(
+    store: ShredProofStore,
+    slot: u64,
+    tx_meta: ProofTxMeta,
+    epoch_bls: Option<EpochBlsSet>,
+) -> codec.JsonValue fails { ProofError } {
+    let .Some(record) = store.get_block_proof(slot) else {
+        let info = NoProofInfo.of(store, slot)
+        if info.retry_ms is .Some(_) {
+            fail ProofError.IncompleteShreds { slot }
+        }
+        fail ProofError.NotFound { msg: info.message() }
+    }
+    let .Some(leaves) = store.get_shred_leaf_set(slot) else {
+        fail ProofError.IncompleteShreds { slot }
+    }
+    let parent_id = store.get_parent_block_id(record.parent_slot)
+    prove_tx_from_artifacts(record, leaves, parent_id, tx_meta, epoch_bls)?
+}
+
+/// Cross-checks `history.HistoryStore.get_block(slot)` (verifying the stored block's blockhash matches
+/// the shred proof's `last_blockhash` to prevent forked-slot mismatches) before emitting a Tier-1 V3 block proof.
+pub fn prove_block_checked_history(
+    slot: u64,
+    store: ShredProofStore,
+    mut hist: history.HistoryStore,
+    epoch_bls: Option<EpochBlsSet>,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ProofError } {
+    let hist_res = try hist.get_block(slot)
+    let block_opt = match hist_res {
+        .Ok(opt) => opt,
+        .Err(_) => fail ProofError.NotFound { msg: "Failed to read block from history store" },
+    }
+    let .Some(blk) = block_opt else {
+        fail ProofError.NotFound { msg: format_no_proof_slot_msg(slot, false) }
+    }
+    let .Some(record) = store.get_block_proof(slot) else {
+        fail ProofError.IncompleteShreds { slot }
+    }
+    if record.last_blockhash != blk.blockhash.bytes {
+        fail ProofError.VerificationFailed { msg: "Stored block proof blockhash does not match canonical history block" }
+    }
+    prove_block_v3(store, slot, "block", epoch_bls)?
+}
+
+/// Looks up `sig` in `history.HistoryStore` via `get_tx_by_sig`, cross-checks block metadata,
+/// and builds its Tier-1 V3 transaction proof from `ShredProofStore`.
+pub fn prove_tx_with_store(
+    sig: codec.Signature,
+    store: ShredProofStore,
+    mut hist: history.HistoryStore,
+    epoch_bls: Option<EpochBlsSet>,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ProofError } {
+    let lookup_res = try hist.get_tx_by_sig(sig, true)
+    let tx_opt = match lookup_res {
+        .Ok(opt) => opt,
+        .Err(_) => fail ProofError.NotFound { msg: "Transaction lookup in history failed" },
+    }
+    let .Some((slot, tx_rec)) = tx_opt else {
+        fail ProofError.NotFound { msg: "Transaction not found" }
+    }
+    let block_time: i64 = 0
+    if (try hist.get_block(slot)) is .Ok(.Some(blk)) {
+        block_time = blk.block_time ?? 0
+        if store.get_block_proof(slot) is .Some(rec) {
+            if rec.last_blockhash != blk.blockhash.bytes {
+                fail ProofError.VerificationFailed { msg: "Stored block proof blockhash does not match canonical history block" }
+            }
+        }
+    }
+    let fee: u64 = 0
+    if (try hist.get_effects(slot, tx_rec.rank)) is .Ok(.Some(eff)) {
+        fee = eff.fee
+    }
+    let meta = ProofTxMeta {
+        signature: tx_rec.signature,
+        slot,
+        tx_index: tx_rec.rank,
+        block_time,
+        fee,
+        raw: move tx_rec.raw_tx,
+    }
+    prove_tx_v3(store, slot, meta, epoch_bls)?
+}
+
+// ============================================================================
+// Independent Fail-Closed Tier-1 V3 Verifiers (`@bloodclient/verify` parity)
+// ============================================================================
+
+priv fn is_allowed_block_key(k: str) -> bool {
+    k == "proofVersion" || k == "tier" || k == "kind" || k == "slot"
+        || k == "leader" || k == "leaderPubkey" || k == "blockId"
+        || k == "lastBlockhash" || k == "blockhash" || k == "fecIndex"
+        || k == "fecRoot" || k == "fecSeal" || k == "fecSeal64"
+        || k == "blockIdBranch" || k == "branch20B" || k == "shredLeaf"
+        || k == "lastShred" || k == "chainedPrevFecRoot" || k == "chainedRoot"
+        || k == "epochValidatorSetRoot" || k == "epochInclusionProof"
+        || k == "unverified"
+}
+
+priv fn is_allowed_tx_key(k: str) -> bool {
+    is_allowed_block_key(k)
+        || k == "txSignature" || k == "transaction"
+        || k == "entryShreds" || k == "entrySets"
+}
+
+priv fn is_allowed_shred_leaf_key(k: str) -> bool {
+    k == "slot" || k == "fecSetIndex" || k == "shredIndexInSet"
+        || k == "blockhashOffset" || k == "shredBytesHex"
+        || k == "shredBytesBase64" || k == "shredPayload"
+        || k == "shredBranch20B" || k == "fecRoot" || k == "fecSeal"
+}
+
+priv fn is_allowed_entry_set_key(k: str) -> bool {
+    k == "fecIndex" || k == "blockIdBranch"
+}
+
+priv fn parse_branch_steps_json(arr_val: codec.JsonValue, leaf_index: u64) -> Option<Vec<MerkleBranchStep>> {
+    let .Array(items) = arr_val else { return .None }
+    let steps: Vec<MerkleBranchStep> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        let expect_is_right = ((leaf_index >> i) & 1) == 0
+        match items[i] {
+            .Str(s) => {
+                let .Some(raw) = decode_hex(s) else { return .None }
+                if raw.len() != MERKLE_STEP_BYTES { return .None }
+                steps.push(MerkleBranchStep {
+                    sibling: slice_to_bytes20(raw.view_of(), 0),
+                    is_right: expect_is_right,
+                })
+            }
+            .Object(_) => {
+                let ir_opt: Option<bool> = match items[i].get_field_view("isRight") {
+                    .Some(v) => v.as_bool(),
+                    .None => .Some(expect_is_right),
+                }
+                let .Some(ir) = ir_opt else { return .None }
+                if ir != expect_is_right { return .None }
+                let sib_bytes: Option<Vec<u8>> = match items[i].get_field_view("siblingHex") {
+                    .Some(v) => {
+                        let .Some(hs) = v.as_str() else { return .None }
+                        decode_hex(hs)
+                    }
+                    .None => match items[i].get_field_view("sibling") {
+                        .Some(v) => {
+                            let .Some(bs) = v.as_str() else { return .None }
+                            let d = try codec.base58_decode(bs)
+                            match d { .Ok(raw) => .Some(move raw), .Err(_) => .None }
+                        }
+                        .None => .None,
+                    },
+                }
+                let .Some(raw) = sib_bytes else { return .None }
+                if raw.len() != MERKLE_STEP_BYTES { return .None }
+                // Cross-check sibling base58 if both siblingHex and sibling are present.
+                if items[i].get_field_view("siblingHex") is .Some(_) {
+                    if items[i].get_field_view("sibling") is .Some(sv) {
+                        let .Some(bs) = sv.as_str() else { return .None }
+                        let d = try codec.base58_decode(bs)
+                        let .Ok(b_raw) = d else { return .None }
+                        if !bytes_eq_slice(b_raw.view_of(), raw.view_of()) {
+                            return .None
+                        }
+                    }
+                }
+                steps.push(MerkleBranchStep {
+                    sibling: slice_to_bytes20(raw.view_of(), 0),
+                    is_right: ir,
+                })
+            }
+            _ => return .None,
+        }
+    }
+    .Some(move steps)
+}
+
+priv fn json_get_key32(obj: codec.JsonValue, field: str) -> Option<[u8; 32]> {
+    let .Some(v) = obj.get_field_view(field) else { return .None }
+    let .Some(s) = v.as_str() else { return .None }
+    let k = try codec.key_from_base58(s)
+    match k { .Ok(key) => .Some(key.bytes), .Err(_) => .None }
+}
+
+priv fn json_get_sig64(obj: codec.JsonValue, field: str) -> Option<[u8; 64]> {
+    let .Some(v) = obj.get_field_view(field) else { return .None }
+    let .Some(s) = v.as_str() else { return .None }
+    let sg = try codec.sig_from_base58(s)
+    match sg { .Ok(sig) => .Some(sig.bytes), .Err(_) => .None }
+}
+
+priv struct VerifiedBlockCore {
+    slot: u64
+    leader: [u8; 32]
+    block_id: [u8; 32]
+    tick: VerifiedWholeShred
+    trust_level: str
+}
+
+priv fn verify_block_core_v3(
+    proof_json: codec.JsonValue,
+    is_tx: bool,
+    trusted_leaders: Option<Vec<codec.Key>>,
+    allow_untrusted: bool,
+) -> (Option<VerifiedBlockCore>, ProofVerificationResult) {
+    let .Object(top_fields) = proof_json else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Proof must be a JSON object"))
+    }
+    for i in 0u64..top_fields.len() {
+        let k = top_fields[i].0
+        let ok = if is_tx { is_allowed_tx_key(k) } else { is_allowed_block_key(k) }
+        if !ok {
+            return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "UNKNOWN_UNSIGNED_FIELD"))
+        }
+    }
+
+    let ver_opt: Option<u64> = match proof_json.get_field_view("proofVersion") {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+    if ver_opt != .Some(PROOF_VERSION_V3) {
+        return (.None, verify_fail(PROOF_TIER_L1, "not_proven", "Expected proofVersion 3"))
+    }
+    let tier_opt: Option<str> = match proof_json.get_field_view("tier") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    if tier_opt != .Some(PROOF_TIER_L1) {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Invalid proof tier"))
+    }
+
+    let .Some(slot_v) = proof_json.get_field_view("slot") else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Missing slot"))
+    }
+    let .Some(slot) = slot_v.as_u64() else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Invalid slot"))
+    }
+    let .Some(leader) = json_get_key32(proof_json, "leader") else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Missing or invalid leader"))
+    }
+    let .Some(block_id) = json_get_key32(proof_json, "blockId") else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Missing or invalid blockId"))
+    }
+    let .Some(last_blockhash) = json_get_key32(proof_json, "lastBlockhash") else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Missing or invalid lastBlockhash"))
+    }
+    let .Some(fec_idx_v) = proof_json.get_field_view("fecIndex") else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Missing fecIndex"))
+    }
+    let .Some(fec_index) = fec_idx_v.as_u64() else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Invalid fecIndex"))
+    }
+    let .Some(fec_root) = json_get_key32(proof_json, "fecRoot") else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Missing or invalid fecRoot"))
+    }
+    let .Some(fec_seal) = json_get_sig64(proof_json, "fecSeal") else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Missing or invalid fecSeal"))
+    }
+
+    // 1. Fail-closed authority pinning check.
+    let trust_level: str = match trusted_leaders {
+        .Some(pins) => {
+            let matched = false
+            for i in 0u64..pins.len() {
+                if pins[i].bytes == leader {
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "UNTRUSTED_SIGNER: leader not in trustedLeaders"))
+            }
+            "trusted_pinned"
+        }
+        .None => {
+            if !allow_untrusted {
+                return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "UNTRUSTED_SIGNER: no trustedLeaders pin provided"))
+            }
+            "untrusted_self_signed"
+        }
+    }
+
+    // 2. Mandatory `shredLeaf` check (whole 1203B shred, closing tick, embedded 6-step Merkle proof).
+    let .Some(shred_leaf) = proof_json.get_field_view("shredLeaf") else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "MISSING_SHRED_LEAF"))
+    }
+    let .Object(leaf_fields) = shred_leaf else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "shredLeaf must be an object"))
+    }
+    for i in 0u64..leaf_fields.len() {
+        if !is_allowed_shred_leaf_key(leaf_fields[i].0) {
+            return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "UNKNOWN_UNSIGNED_FIELD in shredLeaf"))
+        }
+    }
+    let .Some(shred_hex_v) = shred_leaf.get_field_view("shredBytesHex") else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Missing shredLeaf.shredBytesHex"))
+    }
+    let .Some(shred_hex) = shred_hex_v.as_str() else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Invalid shredLeaf.shredBytesHex"))
+    }
+    let .Some(raw_tick) = decode_hex(shred_hex) else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Malformed hex in shredLeaf.shredBytesHex"))
+    }
+    let .Some(tick) = read_whole_data_shred(raw_tick.view_of()) else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Invalid tick data shred"))
+    }
+    if tick.meta.slot != slot || tick.fec_index != fec_index || tick.meta.shred_index_in_set != 0 {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Tick shred header conflicts with proof slot/fecIndex"))
+    }
+    let leaf_slot_ok = match shred_leaf.get_field_view("slot") {
+        .Some(v) => v.as_u64() == .Some(slot),
+        .None => false,
+    }
+    let leaf_fec_set_ok = match shred_leaf.get_field_view("fecSetIndex") {
+        .Some(v) => v.as_u64() == .Some(tick.meta.fec_set_index.to_u64()),
+        .None => false,
+    }
+    let leaf_idx_ok = match shred_leaf.get_field_view("shredIndexInSet") {
+        .Some(v) => v.as_u64() == .Some(0),
+        .None => false,
+    }
+    let leaf_bh_off_ok = match shred_leaf.get_field_view("blockhashOffset") {
+        .Some(v) => v.as_u64() == .Some(SHRED_DATA_HEADER_LEN + 16),
+        .None => false,
+    }
+    if !leaf_slot_ok || !leaf_fec_set_ok || !leaf_idx_ok || !leaf_bh_off_ok {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "shredLeaf metadata conflicts with shred header"))
+    }
+    if json_get_key32(shred_leaf, "fecRoot") != .Some(fec_root)
+        || json_get_sig64(shred_leaf, "fecSeal") != .Some(fec_seal)
+        || tick.fec_root != fec_root
+        || tick.header_seal != fec_seal
+    {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "shredLeaf FEC root/seal mismatch"))
+    }
+
+    // Verify closing tick structure: 1 entry, 1 hash, last_blockhash, 0 transactions.
+    let tick_payload = raw_tick.view_of()[SHRED_DATA_HEADER_LEN..tick.meta.data_end]
+    if tick_payload.len() != 56
+        || std.bytes.load_u64_le(tick_payload, 0) != 1
+        || std.bytes.load_u64_le(tick_payload, 8) != 1
+        || std.bytes.load_u64_le(tick_payload, 48) != 0
+        || slice_to_bytes32(tick_payload, 16) != last_blockhash
+    {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Tick shred does not hold the closing blockhash tick"))
+    }
+
+    // Verify `shredBranch20B` matches raw shred embedded proof bytes and hashes to `fec_root`.
+    let .Some(sb_val) = shred_leaf.get_field_view("shredBranch20B") else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Missing shredBranch20B"))
+    }
+    let .Some(shred_branch) = parse_branch_steps_json(sb_val, 0) else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Invalid shredBranch20B"))
+    }
+    if shred_branch.len() != SHRED_TREE_STEPS {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "shredBranch20B must have 6 steps"))
+    }
+    for step in 0u64..SHRED_TREE_STEPS {
+        let at = tick.meta.proof_off + step * MERKLE_STEP_BYTES
+        if slice_to_bytes20(raw_tick.view_of(), at) != shred_branch[step].sibling {
+            return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "shredBranch20B disagrees with embedded shred proof"))
+        }
+    }
+    let tick_leaf_hash = shred_leaf_hash(raw_tick.view_of()[SHRED_SEAL_LEN..tick.meta.proof_off])
+    if !verify_merkle_branch(tick_leaf_hash, shred_branch.view_of(), fec_root) {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Tick shred leaf hash failed Merkle verification"))
+    }
+
+    // 3. Mandatory `lastShred` check (ends block, empty payload, same FEC set/root/seal).
+    let .Some(last_shred_v) = proof_json.get_field_view("lastShred") else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "MISSING_LAST_SHRED"))
+    }
+    let .Some(last_shred_b64) = last_shred_v.as_str() else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Invalid lastShred encoding"))
+    }
+    let last_dec = try codec.base64_decode(last_shred_b64)
+    let .Ok(raw_last) = last_dec else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Invalid base64 in lastShred"))
+    }
+    let .Some(last_w) = read_whole_data_shred(raw_last.view_of()) else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Invalid lastShred data shred"))
+    }
+    if last_w.meta.slot != slot
+        || last_w.fec_index != fec_index
+        || last_w.fec_root != fec_root
+        || last_w.header_seal != fec_seal
+        || (last_w.meta.flags & SHRED_ENDS_BLOCK) == 0
+        || last_w.meta.data_end != SHRED_DATA_HEADER_LEN
+    {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "lastShred does not validly close the block"))
+    }
+
+    // 4. Leader Ed25519 signature verification over `fec_root`.
+    if is_zero_32(leader) || !hash.ed25519_verify(leader, fec_root, fec_seal) {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Leader Ed25519 FEC seal verification failed"))
+    }
+
+    // 5. `blockIdBranch` 20-byte-truncated Merkle verification (`fecRoot ∈ blockId`).
+    let .Some(br_val) = proof_json.get_field_view("blockIdBranch") else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Missing blockIdBranch"))
+    }
+    let .Some(block_branch) = parse_branch_steps_json(br_val, fec_index) else {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Invalid blockIdBranch"))
+    }
+    let expected_levels = block_id_tree_levels(fec_index + 1)
+    if block_branch.len() != expected_levels || !verify_merkle_branch(fec_root, block_branch.view_of(), block_id) {
+        return (.None, verify_fail(PROOF_TIER_L1, "untrusted_rejected", "blockIdBranch failed Merkle verification"))
+    }
+
+    (
+        .Some(VerifiedBlockCore {
+            slot,
+            leader,
+            block_id,
+            tick,
+            trust_level: trust_level.clone(),
+        }),
+        verify_ok(PROOF_TIER_L1, trust_level),
+    )
+}
+
+/// Independently verifies a Tier-1 `L1_CRYPTOGRAPHIC_PROOF` V3 block proof JSON payload.
+pub fn verify_block_proof_v3(
+    proof_json: codec.JsonValue,
+    trusted_leaders: Option<Vec<codec.Key>>,
+    allow_untrusted: bool,
+) -> ProofVerificationResult {
+    let (_, res) = verify_block_core_v3(proof_json, false, trusted_leaders, allow_untrusted)
+    res
+}
+
+/// Independently verifies a Tier-1 `L1_CRYPTOGRAPHIC_PROOF` V3 transaction proof JSON payload:
+/// checks all block invariants PLUS `entryShreds` continuity, chained roots, per-set leader seals,
+/// `entrySets` `blockIdBranch` proofs, batch-start framing, entry decoding, byte-for-byte transaction
+/// match, no trailing shreds, and every signer's Ed25519 transaction signature.
+pub fn verify_tx_proof_v3(
+    proof_json: codec.JsonValue,
+    expected_sig: Option<codec.Signature>,
+    trusted_leaders: Option<Vec<codec.Key>>,
+    allow_untrusted: bool,
+) -> ProofVerificationResult {
+    let (core_opt, core_res) = verify_block_core_v3(proof_json, true, trusted_leaders, allow_untrusted)
+    let .Some(core) = core_opt else { return core_res }
+
+    let .Some(tx_sig) = json_get_sig64(proof_json, "txSignature") else {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Missing or invalid txSignature")
+    }
+    if expected_sig is .Some(want) {
+        if want.bytes != tx_sig {
+            return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "NOT_THE_ANSWER: txSignature mismatch")
+        }
+    }
+    let .Some(tx_b64_v) = proof_json.get_field_view("transaction") else {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Missing transaction payload")
+    }
+    let .Some(tx_b64) = tx_b64_v.as_str() else {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Invalid transaction field")
+    }
+    let tx_dec = try codec.base64_decode(tx_b64)
+    let .Ok(shown_tx) = tx_dec else {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Invalid base64 in transaction")
+    }
+
+    let .Some(es_val) = proof_json.get_field_view("entryShreds") else {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "MISSING_ENTRY_SHREDS")
+    }
+    let .Array(shred_items) = es_val else {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "entryShreds must be an array")
+    }
+    if shred_items.is_empty() || shred_items.len() > MAX_DATA_SHREDS {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "MISSING_ENTRY_SHREDS")
+    }
+
+    let raw_shreds: Vec<Vec<u8>> = Vec.with_capacity(shred_items.len())
+    let verified_shreds: Vec<VerifiedWholeShred> = Vec.with_capacity(shred_items.len())
+    let set_reps: Vec<VerifiedWholeShred> = []
+
+    for i in 0u64..shred_items.len() {
+        let .Some(b64) = shred_items[i].as_str() else {
+            return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "entryShreds element must be a string")
+        }
+        let d = try codec.base64_decode(b64)
+        let .Ok(raw) = d else {
+            return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Invalid base64 in entryShreds")
+        }
+        let .Some(w) = read_whole_data_shred(raw.view_of()) else {
+            return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Invalid data shred in entryShreds")
+        }
+        if w.meta.slot != core.slot {
+            return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "entryShreds slot mismatch")
+        }
+        if i > 0 && w.meta.shred_index != verified_shreds[i - 1].meta.shred_index + 1 {
+            return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Non-contiguous shredIndex in entryShreds")
+        }
+        if !set_reps.is_empty() && set_reps[set_reps.len() - 1].fec_index == w.fec_index {
+            let prev_set = set_reps[set_reps.len() - 1]
+            if w.fec_root != prev_set.fec_root || w.header_seal != prev_set.header_seal {
+                return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Inconsistent FEC root/seal within set")
+            }
+        } else {
+            if !set_reps.is_empty() {
+                let prev_set = set_reps[set_reps.len() - 1]
+                if w.chained_root != prev_set.fec_root {
+                    return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Broken chained FEC root continuity")
+                }
+            }
+            if !hash.ed25519_verify(core.leader, w.fec_root, w.header_seal) {
+                return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Leader Ed25519 seal invalid on entry FEC set")
+            }
+            set_reps.push(w)
+        }
+        raw_shreds.push(move raw)
+        verified_shreds.push(w)
+    }
+
+    if verified_shreds[verified_shreds.len() - 1].fec_index >= core.tick.fec_index {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Entry shreds do not precede closing tick FEC set")
+    }
+
+    // Verify `entrySets` `blockIdBranch` for every FEC set touched by `entryShreds`.
+    let .Some(sets_val) = proof_json.get_field_view("entrySets") else {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Missing entrySets")
+    }
+    let .Array(set_items) = sets_val else {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "entrySets must be an array")
+    }
+    if set_items.len() != set_reps.len() {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "entrySets length disagrees with entryShreds sets")
+    }
+    let levels = block_id_tree_levels(core.tick.fec_index + 1)
+    for i in 0u64..set_reps.len() {
+        let .Object(es_fields) = set_items[i] else {
+            return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "entrySets element must be an object")
+        }
+        for k_i in 0u64..es_fields.len() {
+            if !is_allowed_entry_set_key(es_fields[k_i].0) {
+                return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "UNKNOWN_UNSIGNED_FIELD in entrySets")
+            }
+        }
+        let fi_ok = match set_items[i].get_field_view("fecIndex") {
+            .Some(v) => v.as_u64() == .Some(set_reps[i].fec_index),
+            .None => false,
+        }
+        if !fi_ok {
+            return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "entrySets fecIndex mismatch")
+        }
+        let .Some(br_v) = set_items[i].get_field_view("blockIdBranch") else {
+            return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Missing blockIdBranch in entrySets")
+        }
+        let .Some(br) = parse_branch_steps_json(br_v, set_reps[i].fec_index) else {
+            return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Invalid blockIdBranch in entrySets")
+        }
+        if br.len() != levels || !verify_merkle_branch(set_reps[i].fec_root, br.view_of(), core.block_id) {
+            return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "entrySets blockIdBranch failed Merkle verification")
+        }
+    }
+
+    // Batch-start framing: either opens block (`shred_index == 0`) or first shred ends previous batch.
+    let opens_block = verified_shreds[0].meta.shred_index == 0
+    if !opens_block && (verified_shreds[0].meta.flags & SHRED_ENDS_PART) == 0 {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "BATCH_START_NOT_SHOWN")
+    }
+    let batch_start_idx: u64 = if opens_block { 0 } else { 1 }
+    if batch_start_idx >= verified_shreds.len() {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "No shreds in entry batch")
+    }
+    for i in batch_start_idx..(verified_shreds.len() - 1) {
+        if (verified_shreds[i].meta.flags & SHRED_ENDS_PART) != 0 {
+            return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Entry batch ended before final shown shred")
+        }
+    }
+
+    // Concatenate batch payloads and parse entries to locate `tx_sig`.
+    let batch_buf = std.bytes.Bytes.new()
+    for i in batch_start_idx..verified_shreds.len() {
+        let m = verified_shreds[i].meta
+        batch_buf.push_bytes(raw_shreds[i].view_of()[SHRED_DATA_HEADER_LEN..m.data_end])
+    }
+    let batch_bytes = std.bytes.Bytes.into_vec(move batch_buf)
+    let .Some(found) = find_in_entries_detailed(batch_bytes.view_of(), tx_sig) else {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "NOT_IN_ENTRIES")
+    }
+    let extracted = batch_bytes.view_of()[found.start..found.end]
+    if !bytes_eq_slice(extracted, shown_tx.view_of()) {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Shown transaction bytes diverge from block entries")
+    }
+    let last_m = verified_shreds[verified_shreds.len() - 1].meta
+    let last_payload_len = last_m.data_end - SHRED_DATA_HEADER_LEN
+    if found.end <= batch_bytes.len() - last_payload_len {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Proof includes extraneous shreds past transaction end")
+    }
+
+    // Verify all signer Ed25519 signatures on the transaction.
+    if !verify_wire_tx_signatures(extracted) {
+        return verify_fail(PROOF_TIER_L1, "untrusted_rejected", "Transaction signer Ed25519 signature invalid")
+    }
+
+    verify_ok(PROOF_TIER_L1, core.trust_level)
+}

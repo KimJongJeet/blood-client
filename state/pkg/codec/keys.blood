@@ -1,0 +1,141 @@
+// Adapted from svm/keys.blood, state/src/types.rs, state/src/solana.rs, and state/src/db.rs.
+/// Well-known Solana program IDs, sysvar addresses, and runtime reserved-key predicates.
+namespace codec
+
+priv const CONST_B58_ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+/// Compile-time Base58 decoder for known 32-byte Solana constant addresses.
+priv fn const_key(text: str) -> Key {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit: u64 = 0
+        for k in 0..58 {
+            if CONST_B58_ALPHABET.byte(k) == c {
+                digit = k
+                break
+            }
+        }
+        for k in 0..32 {
+            let at = 31 - k
+            let sum = out[at].to_u64() * 58 + digit
+            out[at] = (sum & 0xff).to_u8()
+            digit = sum >> 8
+        }
+    }
+    Key { bytes: out }
+}
+
+// Core Solana program IDs
+pub const SYSTEM_PROGRAM_ID: Key = const_key("11111111111111111111111111111111")
+pub const SPL_TOKEN_PROGRAM_ID: Key = const_key("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
+pub const TOKEN_2022_PROGRAM_ID: Key = const_key("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+pub const VOTE_PROGRAM_ID: Key = const_key("Vote111111111111111111111111111111111111111")
+pub const STAKE_PROGRAM_ID: Key = const_key("Stake11111111111111111111111111111111111111")
+pub const STAKE_CONFIG_PROGRAM_ID: Key = const_key("StakeConfig11111111111111111111111111111111")
+pub const COMPUTE_BUDGET_PROGRAM_ID: Key = const_key("ComputeBudget111111111111111111111111111111")
+pub const ALT_PROGRAM_ID: Key = const_key("AddressLookupTab1e1111111111111111111111111")
+pub const MEMO_V1_PROGRAM_ID: Key = const_key("Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo")
+pub const MEMO_V2_PROGRAM_ID: Key = const_key("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
+pub const WRAPPED_SOL_MINT: Key = const_key("So11111111111111111111111111111111111111112")
+pub const INCINERATOR_ID: Key = const_key("1nc1nerator11111111111111111111111111111111")
+
+// Loaders, precompiles, and builtin programs
+pub const NATIVE_LOADER: Key = const_key("NativeLoader1111111111111111111111111111111")
+pub const BPF_LOADER_1: Key = const_key("BPFLoader1111111111111111111111111111111111")
+pub const BPF_LOADER_2: Key = const_key("BPFLoader2111111111111111111111111111111111")
+pub const BPF_LOADER_UPGRADEABLE: Key = const_key("BPFLoaderUpgradeab1e11111111111111111111111")
+pub const LOADER_V4: Key = const_key("LoaderV411111111111111111111111111111111111")
+pub const SECP256K1_PROGRAM_ID: Key = const_key("KeccakSecp256k11111111111111111111111111111")
+pub const ED25519_PROGRAM_ID: Key = const_key("Ed25519SigVerify111111111111111111111111111")
+pub const SECP256R1_PROGRAM_ID: Key = const_key("Secp256r1SigVerify1111111111111111111111111")
+pub const CONFIG_PROGRAM_ID: Key = const_key("Config1111111111111111111111111111111111111")
+pub const FEATURE_PROGRAM_ID: Key = const_key("Feature111111111111111111111111111111111111")
+pub const ZK_ELGAMAL_PROOF_PROGRAM_ID: Key = const_key("ZkE1Gama1Proof11111111111111111111111111111")
+pub const ZK_TOKEN_PROOF_PROGRAM_ID: Key = const_key("ZkTokenProof1111111111111111111111111111111")
+
+// Sysvars
+pub const SYSVAR_OWNER_ID: Key = const_key("Sysvar1111111111111111111111111111111111111")
+pub const SYSVAR_CLOCK_ID: Key = const_key("SysvarC1ock11111111111111111111111111111111")
+pub const SYSVAR_RENT_ID: Key = const_key("SysvarRent111111111111111111111111111111111")
+pub const SYSVAR_EPOCH_SCHEDULE_ID: Key = const_key("SysvarEpochSchedu1e111111111111111111111111")
+pub const SYSVAR_SLOT_HASHES_ID: Key = const_key("SysvarS1otHashes111111111111111111111111111")
+pub const SYSVAR_SLOT_HISTORY_ID: Key = const_key("SysvarS1otHistory11111111111111111111111111")
+pub const SYSVAR_RECENT_BLOCKHASHES_ID: Key = const_key("SysvarRecentB1ockHashes11111111111111111111")
+pub const SYSVAR_STAKE_HISTORY_ID: Key = const_key("SysvarStakeHistory1111111111111111111111111")
+pub const SYSVAR_EPOCH_REWARDS_ID: Key = const_key("SysvarEpochRewards1111111111111111111111111")
+pub const SYSVAR_LAST_RESTART_SLOT_ID: Key = const_key("SysvarLastRestartS1ot1111111111111111111111")
+pub const SYSVAR_INSTRUCTIONS_ID: Key = const_key("Sysvar1nstructions1111111111111111111111111")
+pub const SYSVAR_FEES_ID: Key = const_key("SysvarFees111111111111111111111111111111111")
+pub const SYSVAR_REWARDS_ID: Key = const_key("SysvarRewards111111111111111111111111111111")
+
+/// All 31 builtin programs and sysvars that the Solana runtime always demotes to read-only.
+pub const RESERVED_KEYS: [Key; 31] = [
+    SYSTEM_PROGRAM_ID,
+    COMPUTE_BUDGET_PROGRAM_ID,
+    BPF_LOADER_UPGRADEABLE,
+    BPF_LOADER_2,
+    BPF_LOADER_1,
+    LOADER_V4,
+    NATIVE_LOADER,
+    ALT_PROGRAM_ID,
+    VOTE_PROGRAM_ID,
+    SECP256K1_PROGRAM_ID,
+    ED25519_PROGRAM_ID,
+    SECP256R1_PROGRAM_ID,
+    SYSVAR_OWNER_ID,
+    SYSVAR_CLOCK_ID,
+    SYSVAR_RENT_ID,
+    SYSVAR_EPOCH_SCHEDULE_ID,
+    SYSVAR_EPOCH_REWARDS_ID,
+    SYSVAR_RECENT_BLOCKHASHES_ID,
+    SYSVAR_SLOT_HASHES_ID,
+    SYSVAR_STAKE_HISTORY_ID,
+    SYSVAR_LAST_RESTART_SLOT_ID,
+    SYSVAR_INSTRUCTIONS_ID,
+    SYSVAR_FEES_ID,
+    SYSVAR_REWARDS_ID,
+    SYSVAR_SLOT_HISTORY_ID,
+    CONFIG_PROGRAM_ID,
+    FEATURE_PROGRAM_ID,
+    STAKE_PROGRAM_ID,
+    STAKE_CONFIG_PROGRAM_ID,
+    ZK_ELGAMAL_PROOF_PROGRAM_ID,
+    ZK_TOKEN_PROOF_PROGRAM_ID,
+]
+
+/// Returns true if the Solana runtime unconditionally demotes `key` to read-only.
+pub fn is_reserved_key(key: Key) -> bool {
+    for one in RESERVED_KEYS {
+        if one == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if `key` is a native/builtin program given the 3,000 CU default budget.
+pub fn is_native_program(key: Key) -> bool {
+    key == SYSTEM_PROGRAM_ID
+        || key == COMPUTE_BUDGET_PROGRAM_ID
+        || key == VOTE_PROGRAM_ID
+        || key == BPF_LOADER_UPGRADEABLE
+        || key == BPF_LOADER_2
+        || key == BPF_LOADER_1
+        || key == LOADER_V4
+        || key == SECP256K1_PROGRAM_ID
+        || key == ED25519_PROGRAM_ID
+}
+
+/// Returns true if `key` is one of the Solana BPF/V4 program loaders.
+pub fn is_bpf_loader(key: Key) -> bool {
+    key == BPF_LOADER_1
+        || key == BPF_LOADER_2
+        || key == BPF_LOADER_UPGRADEABLE
+        || key == LOADER_V4
+}
+
+/// Returns true if `key` is a signature verification precompile program.
+pub fn is_precompile_program(key: Key) -> bool {
+    key == ED25519_PROGRAM_ID || key == SECP256K1_PROGRAM_ID || key == SECP256R1_PROGRAM_ID
+}

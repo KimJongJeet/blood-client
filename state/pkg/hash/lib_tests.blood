@@ -1,0 +1,131 @@
+/// Tests for SHA-256, SHA-512, Keccak-256, CRC32C (Castagnoli), and SipHash-2-4
+/// against NIST FIPS 180-4, RFC 3720, and Aumasson-Bernstein SipHash Appendix A vectors.
+namespace hash
+
+priv fn test_hex_bytes(s: str) -> Vec<u8> fails { std.Malformed } {
+    std.enc.hex_decode_vec(s)?
+}
+
+priv fn crc32c_naive(data: [u8]) -> u32 {
+    let c: u32 = 0xffff_ffffu32
+    for b in data {
+        c = c ^ b.to_u32()
+        for _ in 0..8 {
+            c = if (c & 1) != 0 { (c >> 1) ^ 0x82f63b78u32 } else { c >> 1 }
+        }
+    }
+    c ^ 0xffff_ffffu32
+}
+
+test "sha256 matches official NIST FIPS 180-4 test vectors" {
+    // Empty string
+    assert std.enc.hex_str(sha256(b"")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    // "abc"
+    assert std.enc.hex_str(sha256(b"abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    // 448-bit (56-byte) two-block boundary
+    assert std.enc.hex_str(sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    // 896-bit (112-byte) multi-block
+    assert std.enc.hex_str(sha256(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")) == "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+    // 1,000,000 repetitions of 'a'
+    let million_a = Vec.filled<u8>(1_000_000, 'a')
+    assert std.enc.hex_str(sha256(million_a)) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+}
+
+test "sha512 matches official NIST FIPS 180-4 test vectors" {
+    // Empty string
+    assert std.enc.hex_str(sha512(b"")) == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+    // "abc"
+    assert std.enc.hex_str(sha512(b"abc")) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    // 896-bit (112-byte) two-block boundary
+    assert std.enc.hex_str(sha512(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")) == "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
+}
+
+test "keccak256 matches official pre-NIST Ethereum/Light vectors" {
+    assert std.enc.hex_str(keccak256(b"")) == "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+    assert std.enc.hex_str(keccak256(b"abc")) == "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"
+}
+
+test "crc32c matches standard Castagnoli, RFC 3720, streaming, and naive bit-by-bit across lengths 0..129" {
+    // Standard Castagnoli check value
+    assert crc32c(b"") == 0x0000_0000u32
+    assert crc32c(b"123456789") == 0xe306_9283u32
+
+    // Official RFC 3720 Appendix B.4 test vectors
+    assert crc32c(Vec.filled<u8>(32, 0x00)) == 0x8a91_36aau32
+    assert crc32c(Vec.filled<u8>(32, 0xff)) == 0x62a8_ab43u32
+
+    let inc32: Vec<u8> = Vec.with_capacity<u8>(32)
+    let dec32: Vec<u8> = Vec.with_capacity<u8>(32)
+    for i in 0u64..32 {
+        inc32.push(i.to_u8())
+        dec32.push((31 - i).to_u8())
+    }
+    assert crc32c(inc32) == 0x46dd_794eu32
+    assert crc32c(dec32) == 0x113f_db5cu32
+
+    // iSCSI Read Command PDU from RFC 3720 Appendix B.4
+    let iscsi = test_hex_bytes("01c000000000000000000000000000001400000000000400000000140000001828000000000000000200000000000000")?
+    assert crc32c(iscsi) == 0xd996_3a56u32
+
+    // Streaming crc32c_update matches one-shot across arbitrary split points
+    let streamed = crc32c_update(0, b"123")
+    streamed = crc32c_update(streamed, b"4")
+    streamed = crc32c_update(streamed, b"56789")
+    assert streamed == 0xe306_9283u32
+
+    // Exhaustive slicing-by-8 vs naive bit-by-bit equivalence across all lengths 0..=128 and unaligned offsets 0..7
+    let buf: Vec<u8> = Vec.with_capacity<u8>(136)
+    for n in 0u64..136 { buf.push(((n * 73 + 19) & 0xff).to_u8()) }
+    for n in 0u64..=128 {
+        assert crc32c(buf[0..n]) == crc32c_naive(buf[0..n])
+    }
+    for off in 1u64..8 {
+        for n in 0u64..=64 {
+            assert crc32c(buf[off..off + n]) == crc32c_naive(buf[off..off + n])
+        }
+    }
+}
+
+test "siphash24 matches official Aumasson-Bernstein Appendix A test vectors" {
+    // Key = 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f
+    let key: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let msg: Vec<u8> = Vec.with_capacity<u8>(64)
+    for i in 0u64..64 { msg.push(i.to_u8()) }
+
+    // Official SipHash-2-4 vectors (little-endian u64 interpretation of output tag)
+    assert siphash24(key, msg[0..0]) == 0x726fdb47dd0e0e31u64
+    assert siphash24(key, msg[0..1]) == 0x74f839c593dc67fdu64
+    assert siphash24(key, msg[0..2]) == 0x0d6c8009d9a94f5au64
+    assert siphash24(key, msg[0..7]) == 0xab0200f58b01d137u64
+    assert siphash24(key, msg[0..8]) == 0x93f5f5799a932462u64
+    assert siphash24(key, msg[0..9]) == 0x9e0082df0ba9e4b0u64
+    assert siphash24(key, msg[0..15]) == 0xa129ca6149be45e5u64
+    assert siphash24(key, msg[0..16]) == 0x3f2acc7f57c29bdbu64
+    assert siphash24(key, msg[0..17]) == 0x699ae9f52cbe4794u64
+    assert siphash24(key, msg[0..31]) == 0x32d892fad841c342u64
+    assert siphash24(key, msg[0..32]) == 0x7127512f72f27cceu64
+    assert siphash24(key, msg[0..63]) == 0x958a324ceb064572u64
+}
+
+test "crc32c and crc32c_update match std.hash and naive across large buffers and arbitrary chunk splits" {
+    let payload: Vec<u8> = Vec.with_capacity<u8>(4096)
+    for i in 0u64..4096 {
+        payload.push(((i * 131 + 17) & 0xff).to_u8())
+    }
+    let oneshot = crc32c(payload)
+    assert oneshot == std.hash.crc32c(payload)
+    assert oneshot == crc32c_naive(payload)
+
+    // Incremental splits across prime chunk sizes including empty chunks
+    let c: u32 = 0
+    let pos: u64 = 0
+    let step: u64 = 1
+    while pos < payload.len() {
+        c = crc32c_update(c, [])
+        let end = if pos + step < payload.len() { pos + step } else { payload.len() }
+        c = crc32c_update(c, payload[pos..end])
+        pos = end
+        step = (step * 3 + 5) % 257 + 1
+    }
+    assert c == oneshot
+}

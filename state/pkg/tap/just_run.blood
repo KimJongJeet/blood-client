@@ -1,0 +1,1220 @@
+// Ported from state/src/effects/frame.rs, state/src/effects/just_run.rs,
+// state/src/effects/listen.rs, state/src/effects/window.rs, and commits
+// 3290476, 7043844, 2197a47, 65d3f8a, fc11135.
+/// Engine `BRES` block parser/encoder, `GET /market/results/<slot>` HTTP fetcher,
+/// `JustRun` immediate-result evaluator, system-program allowance, and
+/// Vote-account-only exact-lamports trust rules.
+namespace tap
+
+/// Sentinel lamport value indicating the engine does not know an account's balance (`frame.rs::NO_SUM`).
+pub const BRES_NO_SUM: u64 = std.u64.MAX
+/// Sentinel decimals value indicating the engine did not know the mint's decimals (`window.rs::NO_DECIMALS`).
+pub const BRES_NO_DECIMALS: u8 = 255u8
+pub const BRES_STATUS_OK: u8 = 1u8
+pub const BRES_STATUS_FAILED: u8 = 2u8
+pub const BRES_HAS_LOG: u8 = 1u8
+pub const BRES_HAS_CALLS: u8 = 2u8
+pub const BRES_PURSE_HAD: u8 = 1u8
+pub const BRES_PURSE_HAS: u8 = 2u8
+pub const BRES_PURSE_NEWER: u8 = 4u8
+
+priv const BRES_AHEAD_LEN: u64 = 16
+priv const BRES_ALT_HEADER_LEN: u64 = 56
+priv const BRES_MAX_HTTP_BODY: u64 = 67_108_864
+
+priv const JR_B58_ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+priv fn jr_const_key(text: str) -> codec.Key {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit: u64 = 0
+        for k in 0..58 {
+            if JR_B58_ALPHABET.byte(k) == c {
+                digit = k
+                break
+            }
+        }
+        for k in 0..32 {
+            let at = 31 - k
+            let sum = out[at].to_u64() * 58 + digit
+            out[at] = (sum & 0xff).to_u8()
+            digit = sum >> 8
+        }
+    }
+    codec.Key { bytes: out }
+}
+
+/// SIMD-0123 feature account: when active (`data[0] == 1`), a vote account receives a share of its
+/// Validator's block fees in every block.
+pub const BLOCK_REVENUE_SHARING_FEATURE: codec.Key =
+    jr_const_key("BSJU9mabq6RAZb9cYsunqts1LfZ4Fp9GDAZxFWwevumX")
+
+/// Ordering of balance indexes inside a `BRES` frame (`1 = Tables`, `2 = Solana`).
+@derive(Copy, Eq)
+pub enum BresOrder {
+    /// Table after table: for each table, writable indexes followed by readonly indexes.
+    Tables
+    /// Canonical Solana order: static keys, then all writable ALT keys, then all readonly ALT keys.
+    Solana
+}
+
+/// Token account change reported inside an engine `BresEffect` (`effects.rs::Purse`).
+@derive(Copy, Eq)
+pub struct BresPurse {
+    pub account: u8
+    pub flags: u8
+    pub decimals: u8
+    pub mint: codec.Key
+    pub owner: codec.Key
+    pub before: u64
+    pub after: u64
+}
+
+pub fn BresPurse.new(
+    account: u8,
+    mint: codec.Key,
+    owner: codec.Key,
+    decimals: u8,
+    before_opt: Option<u64>,
+    after_opt: Option<u64>,
+    is_token_2022: bool,
+) -> BresPurse {
+    let flags: u8 = 0u8
+    let before: u64 = 0u64
+    let after: u64 = 0u64
+    if before_opt is .Some(v) {
+        flags = flags | BRES_PURSE_HAD
+        before = v
+    }
+    if after_opt is .Some(v) {
+        flags = flags | BRES_PURSE_HAS
+        after = v
+    }
+    if is_token_2022 {
+        flags = flags | BRES_PURSE_NEWER
+    }
+    BresPurse { account, flags, decimals, mint, owner, before, after }
+}
+
+/// Token balance before the transaction, if the account existed as a token account beforehand.
+pub fn BresPurse.had(p: BresPurse) -> Option<u64> {
+    if (p.flags & BRES_PURSE_HAD) != 0u8 { .Some(p.before) } else { .None }
+}
+
+/// Token balance after the transaction, if the account exists as a token account afterwards.
+pub fn BresPurse.has(p: BresPurse) -> Option<u64> {
+    if (p.flags & BRES_PURSE_HAS) != 0u8 { .Some(p.after) } else { .None }
+}
+
+/// Token program owning this purse (`TOKEN_2022_PROGRAM_ID` when `BRES_PURSE_NEWER` bit is set).
+pub fn BresPurse.program(p: BresPurse) -> codec.Key {
+    if (p.flags & BRES_PURSE_NEWER) != 0u8 {
+        codec.TOKEN_2022_PROGRAM_ID
+    } else {
+        codec.SPL_TOKEN_PROGRAM_ID
+    }
+}
+
+/// Inner CPI instruction reported by the engine (`effects.rs::Call`).
+@derive(Eq)
+pub struct BresCall {
+    pub outer: u8
+    pub height: u8
+    pub program: u8
+    pub accounts: Vec<u8>
+    pub data: Vec<u8>
+}
+
+pub fn clone_bres_call(c: BresCall) -> BresCall {
+    BresCall {
+        outer: c.outer,
+        height: c.height,
+        program: c.program,
+        accounts: c.accounts.view_of().to_vec(),
+        data: c.data.view_of().to_vec(),
+    }
+}
+
+/// Complete per-transaction execution effect reported by the engine (`effects.rs::Effect`).
+@derive(Eq)
+pub struct BresEffect {
+    pub place: u32
+    pub err: Option<str>
+    pub units: u64
+    pub fee: u64
+    pub before: Vec<u64>
+    pub after: Vec<(u8, u64)>
+    pub purses: Vec<BresPurse>
+    pub calls: Option<Vec<BresCall>>
+    pub returned: Option<(codec.Key, Vec<u8>)>
+    pub log: Option<Vec<Vec<u8>>>
+}
+
+priv fn clone_opt_str_tap(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+pub fn clone_bres_effect(e: BresEffect) -> BresEffect {
+    let calls_copy: Option<Vec<BresCall>> = match e.calls {
+        .Some(cs) => {
+            let out: Vec<BresCall> = Vec.with_capacity(cs.len())
+            for c in cs { out.push(clone_bres_call(c)) }
+            .Some(move out)
+        },
+        .None => .None,
+    }
+    let ret_copy: Option<(codec.Key, Vec<u8>)> = match e.returned {
+        .Some((k, bs)) => .Some((k, bs.view_of().to_vec())),
+        .None => .None,
+    }
+    let log_copy: Option<Vec<Vec<u8>>> = match e.log {
+        .Some(lines) => {
+            let out: Vec<Vec<u8>> = Vec.with_capacity(lines.len())
+            for l in lines { out.push(l.view_of().to_vec()) }
+            .Some(move out)
+        },
+        .None => .None,
+    }
+    BresEffect {
+        place: e.place,
+        err: clone_opt_str_tap(e.err),
+        units: e.units,
+        fee: e.fee,
+        before: e.before.view_of().to_vec(),
+        after: e.after.view_of().to_vec(),
+        purses: e.purses.view_of().to_vec(),
+        calls: move calls_copy,
+        returned: move ret_copy,
+        log: move log_copy,
+    }
+}
+
+/// Computes post-transaction lamport balances by applying `effect.after` onto `effect.before`.
+pub fn BresEffect.balances_after(e: BresEffect) -> Vec<u64> {
+    let out = e.before.view_of().to_vec()
+    for pair in e.after {
+        let idx = pair.0.to_u64()
+        if idx < out.len() {
+            out[idx] = pair.1
+        }
+    }
+    out
+}
+
+/// Returns true iff every token purse in `e` has known mint decimals (`!= BRES_NO_DECIMALS`).
+pub fn BresEffect.knows_decimals(e: BresEffect) -> bool {
+    for p in e.purses {
+        if p.decimals == BRES_NO_DECIMALS {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lossy_utf8_str(raw: [u8]) -> str {
+    match try std.bytes.to_str(raw) {
+        .Ok(s) => move s,
+        .Err(_) => {
+            let out = std.bytes.Bytes.with_capacity(raw.len())
+            for b in raw {
+                if b >= 0x20u8 && b < 0x7fu8 {
+                    out.push_byte(b)
+                } else {
+                    out.push_byte('?')
+                }
+            }
+            std.bytes.Bytes.into_str(move out) ?? ""
+        },
+    }
+}
+
+priv fn purse_ui_token_amount_json(amount: u64, decimals: u8) -> codec.JsonValue {
+    let text = codec.format_ui_amount_string(amount, decimals)
+    let ui_amount: codec.JsonValue = if amount == 0u64 {
+        .Null
+    } else if decimals <= 19u8 {
+        let div: u64 = 1u64
+        let d: u8 = 0u8
+        while d < decimals {
+            div = div * 10u64
+            d += 1u8
+        }
+        .Float(amount.to_f64() / div.to_f64())
+    } else {
+        .Null
+    }
+    .Object([
+        ("amount", .Str(codec.format_u64(amount))),
+        ("decimals", .Uint(decimals.to_u64())),
+        ("uiAmount", move ui_amount),
+        ("uiAmountString", .Str(move text)),
+    ])
+}
+
+priv fn format_purses_json(purses: [BresPurse], is_post: bool) -> str {
+    let arr: Vec<codec.JsonValue> = []
+    for p in purses {
+        let amt_opt = if is_post { p.has() } else { p.had() }
+        if amt_opt is .Some(amt) {
+            arr.push(.Object([
+                ("accountIndex", .Uint(p.account.to_u64())),
+                ("mint", .Str(codec.key_to_base58(p.mint))),
+                ("owner", .Str(codec.key_to_base58(p.owner))),
+                ("programId", .Str(codec.key_to_base58(p.program()))),
+                ("uiTokenAmount", purse_ui_token_amount_json(amt, p.decimals)),
+            ]))
+        }
+    }
+    if arr.is_empty() {
+        return ""
+    }
+    codec.json_to_str(.Array(move arr))
+}
+
+priv fn format_calls_json(calls_opt: Option<Vec<BresCall>>) -> Option<str> {
+    let .Some(calls) = calls_opt else { return .None }
+    let groups: Vec<codec.JsonValue> = []
+    let i: u64 = 0
+    while i < calls.len() {
+        let outer = calls[i].outer
+        let ixs: Vec<codec.JsonValue> = []
+        while i < calls.len() && calls[i].outer == outer {
+            let c = calls[i]
+            let accts: Vec<codec.JsonValue> = Vec.with_capacity(c.accounts.len())
+            for a in c.accounts { accts.push(.Uint(a.to_u64())) }
+            ixs.push(.Object([
+                ("programIdIndex", .Uint(c.program.to_u64())),
+                ("accounts", .Array(move accts)),
+                ("data", .Str(codec.base58_encode(c.data.view_of()))),
+                ("stackHeight", .Uint(c.height.to_u64())),
+            ]))
+            i += 1
+        }
+        groups.push(.Object([
+            ("index", .Uint(outer.to_u64())),
+            ("instructions", .Array(move ixs)),
+        ]))
+    }
+    .Some(codec.json_to_str(.Array(move groups)))
+}
+
+/// Converts a `BresEffect` into `history.TxEffect` for RPC formatting (`getTransaction` / `getBlock`).
+pub fn BresEffect.to_history_tx_effect(e: BresEffect, verified: bool) -> history.TxEffect {
+    let post = e.balances_after()
+    let pre_tok = format_purses_json(e.purses.view_of(), false)
+    let post_tok = format_purses_json(e.purses.view_of(), true)
+    let logs_opt: Option<Vec<str>> = match e.log {
+        .Some(lines) => {
+            let out: Vec<str> = Vec.with_capacity(lines.len())
+            for l in lines { out.push(lossy_utf8_str(l.view_of())) }
+            .Some(move out)
+        },
+        .None => .None,
+    }
+    let inner_opt = format_calls_json(e.calls)
+    let ret_opt: Option<str> = match e.returned {
+        .Some((prog, data)) => {
+            let obj: codec.JsonValue = .Object([
+                ("programId", .Str(codec.key_to_base58(prog))),
+                ("data", .Array([.Str(codec.base64_encode(data.view_of())), .Str("base64")])),
+            ])
+            .Some(codec.json_to_str(obj))
+        },
+        .None => .None,
+    }
+    history.TxEffect {
+        fee: e.fee,
+        err_json: clone_opt_str_tap(e.err),
+        pre_balances: e.before.view_of().to_vec(),
+        post_balances: move post,
+        pre_token_balances_json: move pre_tok,
+        post_token_balances_json: move post_tok,
+        log_messages: move logs_opt,
+        inner_instructions_json: move inner_opt,
+        compute_units: .Some(e.units),
+        return_data_json: move ret_opt,
+        verified,
+    }
+}
+
+/// Decoded full `BRES` block frame (`state/src/effects/frame.rs::Frame`).
+pub struct BresFrame {
+    pub head: EngineFrameHead
+    pub slot: u64
+    pub parent_slot: u64
+    pub blockhash: codec.Key
+    pub timestamp_ms: u64
+    pub order: BresOrder
+    pub txs: Vec<(codec.Signature, BresEffect)>
+}
+
+priv fn bres_take_key(mut r: std.bytes.Reader) -> codec.Key fails { TapError } {
+    let .Some(bs) = r.take(32) else { fail TapError.Truncated }
+    try { codec.Key.from_slice(bs, 0)? } catch { _ => fail TapError.Truncated }
+}
+
+priv fn bres_take_sig(mut r: std.bytes.Reader) -> codec.Signature fails { TapError } {
+    let .Some(bs) = r.take(64) else { fail TapError.Truncated }
+    try { codec.Signature.from_slice(bs, 0)? } catch { _ => fail TapError.Truncated }
+}
+
+priv fn bres_take_text(mut r: std.bytes.Reader) -> Vec<u8> fails { TapError } {
+    let .Some(len_u16) = r.u16_le() else { fail TapError.Truncated }
+    let n = len_u16.to_u64()
+    if n == 0 { return [] }
+    let .Some(bs) = r.take(n) else { fail TapError.Truncated }
+    bs.to_vec()
+}
+
+priv fn bres_decode_purse(mut r: std.bytes.Reader) -> BresPurse fails { TapError } {
+    let .Some(account) = r.u8() else { fail TapError.Truncated }
+    let .Some(flags) = r.u8() else { fail TapError.Truncated }
+    let .Some(decimals) = r.u8() else { fail TapError.Truncated }
+    let mint = bres_take_key(mut r)?
+    let owner = bres_take_key(mut r)?
+    let .Some(before) = r.u64_le() else { fail TapError.Truncated }
+    let .Some(after) = r.u64_le() else { fail TapError.Truncated }
+    BresPurse { account, flags, decimals, mint, owner, before, after }
+}
+
+priv fn bres_decode_call(mut r: std.bytes.Reader) -> BresCall fails { TapError } {
+    let .Some(outer) = r.u8() else { fail TapError.Truncated }
+    let .Some(height) = r.u8() else { fail TapError.Truncated }
+    let .Some(program) = r.u8() else { fail TapError.Truncated }
+    let .Some(acct_len) = r.u8() else { fail TapError.Truncated }
+    let accounts: Vec<u8> = if acct_len == 0u8 {
+        []
+    } else {
+        let .Some(bs) = r.take(acct_len.to_u64()) else { fail TapError.Truncated }
+        bs.to_vec()
+    }
+    let data = bres_take_text(mut r)?
+    BresCall { outer, height, program, accounts: move accounts, data: move data }
+}
+
+priv fn bres_decode_effect(mut r: std.bytes.Reader) -> BresEffect fails { TapError } {
+    let .Some(status) = r.u8() else { fail TapError.Truncated }
+    let .Some(written) = r.u8() else { fail TapError.Truncated }
+    let err_raw = bres_take_text(mut r)?
+    let err_str = try { std.bytes.to_str(err_raw.view_of())? } catch {
+        _ => fail TapError.NotYet { what: "invalid UTF-8 in BRES transaction error" },
+    }
+    let is_failed = status == BRES_STATUS_FAILED
+    if is_failed != !err_str.is_empty() {
+        fail TapError.NotYet { what: "a transaction that failed without an error, or the other way" }
+    }
+    let err: Option<str> = if is_failed { .Some(move err_str) } else { .None }
+
+    let .Some(units) = r.u64_le() else { fail TapError.Truncated }
+    let .Some(fee) = r.u64_le() else { fail TapError.Truncated }
+
+    let .Some(before_n) = r.u8() else { fail TapError.Truncated }
+    let before: Vec<u64> = Vec.with_capacity(before_n.to_u64())
+    for _ in 0u64..before_n.to_u64() {
+        let .Some(sum) = r.u64_le() else { fail TapError.Truncated }
+        before.push(sum)
+    }
+
+    let .Some(after_n) = r.u8() else { fail TapError.Truncated }
+    let after: Vec<(u8, u64)> = Vec.with_capacity(after_n.to_u64())
+    for _ in 0u64..after_n.to_u64() {
+        let .Some(idx) = r.u8() else { fail TapError.Truncated }
+        let .Some(sum) = r.u64_le() else { fail TapError.Truncated }
+        after.push((idx, sum))
+    }
+
+    let .Some(purses_n) = r.u8() else { fail TapError.Truncated }
+    let purses: Vec<BresPurse> = Vec.with_capacity(purses_n.to_u64())
+    for _ in 0u64..purses_n.to_u64() {
+        purses.push(bres_decode_purse(mut r)?)
+    }
+
+    let .Some(calls_n) = r.u16_le() else { fail TapError.Truncated }
+    let calls_vec: Vec<BresCall> = Vec.with_capacity(calls_n.to_u64())
+    for _ in 0u64..calls_n.to_u64() {
+        calls_vec.push(bres_decode_call(mut r)?)
+    }
+    let calls: Option<Vec<BresCall>> = if (written & BRES_HAS_CALLS) != 0u8 {
+        .Some(move calls_vec)
+    } else {
+        .None
+    }
+
+    let .Some(ret_len) = r.u16_le() else { fail TapError.Truncated }
+    let returned: Option<(codec.Key, Vec<u8>)> = if ret_len == 0u16 {
+        .None
+    } else {
+        let prog = bres_take_key(mut r)?
+        let .Some(rbs) = r.take(ret_len.to_u64()) else { fail TapError.Truncated }
+        .Some((prog, rbs.to_vec()))
+    }
+
+    let .Some(log_n) = r.u16_le() else { fail TapError.Truncated }
+    let log_vec: Vec<Vec<u8>> = Vec.with_capacity(log_n.to_u64())
+    for _ in 0u64..log_n.to_u64() {
+        log_vec.push(bres_take_text(mut r)?)
+    }
+    let log: Option<Vec<Vec<u8>>> = if (written & BRES_HAS_LOG) != 0u8 {
+        .Some(move log_vec)
+    } else {
+        .None
+    }
+
+    BresEffect {
+        place: 0u32,
+        err: move err,
+        units,
+        fee,
+        before: move before,
+        after: move after,
+        purses: move purses,
+        calls: move calls,
+        returned: move returned,
+        log: move log,
+    }
+}
+
+priv fn bres_push_text(mut out: std.bytes.Bytes, bs: [u8]) {
+    out.push_u16_le(bs.len().to_u16())
+    if !bs.is_empty() {
+        out.push_bytes(bs)
+    }
+}
+
+priv fn bres_encode_effect(mut out: std.bytes.Bytes, e: BresEffect) {
+    let status: u8 = if e.err is .Some(_) { BRES_STATUS_FAILED } else { BRES_STATUS_OK }
+    let written: u8 = (if e.log is .Some(_) { BRES_HAS_LOG } else { 0u8 })
+        | (if e.calls is .Some(_) { BRES_HAS_CALLS } else { 0u8 })
+    out.push_byte(status)
+    out.push_byte(written)
+    match e.err {
+        .Some(s) => {
+            let eb: [u8] = s
+            bres_push_text(mut out, eb)
+        },
+        .None => out.push_u16_le(0u16),
+    }
+    out.push_u64_le(e.units)
+    out.push_u64_le(e.fee)
+    out.push_byte(e.before.len().to_u8())
+    for sum in e.before {
+        out.push_u64_le(sum)
+    }
+    out.push_byte(e.after.len().to_u8())
+    for pair in e.after {
+        out.push_byte(pair.0)
+        out.push_u64_le(pair.1)
+    }
+    out.push_byte(e.purses.len().to_u8())
+    for p in e.purses {
+        out.push_byte(p.account)
+        out.push_byte(p.flags)
+        out.push_byte(p.decimals)
+        out.push_bytes(p.mint.bytes)
+        out.push_bytes(p.owner.bytes)
+        out.push_u64_le(p.before)
+        out.push_u64_le(p.after)
+    }
+    match e.calls {
+        .Some(cs) => {
+            out.push_u16_le(cs.len().to_u16())
+            for c in cs {
+                out.push_byte(c.outer)
+                out.push_byte(c.height)
+                out.push_byte(c.program)
+                out.push_byte(c.accounts.len().to_u8())
+                if !c.accounts.is_empty() {
+                    out.push_bytes(c.accounts.view_of())
+                }
+                bres_push_text(mut out, c.data.view_of())
+            }
+        },
+        .None => out.push_u16_le(0u16),
+    }
+    match e.returned {
+        .Some((prog, data)) => {
+            if data.is_empty() {
+                out.push_u16_le(0u16)
+            } else {
+                out.push_u16_le(data.len().to_u16())
+                out.push_bytes(prog.bytes)
+                out.push_bytes(data.view_of())
+            }
+        },
+        .None => out.push_u16_le(0u16),
+    }
+    match e.log {
+        .Some(lines) => {
+            out.push_u16_le(lines.len().to_u16())
+            for line in lines {
+                bres_push_text(mut out, line.view_of())
+            }
+        },
+        .None => out.push_u16_le(0u16),
+    }
+}
+
+/// Decodes a complete binary `BRES` frame (`state/src/effects/frame.rs::Frame::read`).
+pub fn decode_bres_frame(raw: [u8]) -> BresFrame fails { TapError } {
+    let head = parse_engine_frame_head(raw)?
+    let order = if head.version == 1u8 {
+        BresOrder.Tables
+    } else if head.version == 2u8 {
+        BresOrder.Solana
+    } else {
+        fail TapError.UnknownFrameType { kind: head.version }
+    }
+    // Start right after `checked_up_to[8] | wrong_from[8] | "BRES"[4] | ver[1]` = offset 21.
+    let r = std.bytes.Reader.new(raw[(BRES_AHEAD_LEN + 5)..raw.len()])
+    let .Some(slot) = r.u64_le() else { fail TapError.Truncated }
+    let .Some(parent_slot) = r.u64_le() else { fail TapError.Truncated }
+    let blockhash = bres_take_key(mut r)?
+    let .Some(timestamp_ms) = r.u64_le() else { fail TapError.Truncated }
+    let .Some(count_u32) = r.u32_le() else { fail TapError.Truncated }
+    let count = count_u32.to_u64()
+    let cap = if count > 10_000u64 { 10_000u64 } else { count }
+    let txs: Vec<(codec.Signature, BresEffect)> = Vec.with_capacity(cap)
+    for _ in 0u64..count {
+        let sig = bres_take_sig(mut r)?
+        let eff = bres_decode_effect(mut r)?
+        txs.push((sig, move eff))
+    }
+    if r.remaining() != 0u64 {
+        fail TapError.NotYet { what: "trailing bytes behind BRES frame" }
+    }
+    BresFrame { head, slot, parent_slot, blockhash, timestamp_ms, order, txs: move txs }
+}
+
+/// Encodes a binary `BRES` frame matching the exact wire layout of `state/src/effects/frame.rs`.
+pub fn encode_bres_frame(
+    version: u8,
+    checked_up_to: u64,
+    wrong_from: u64,
+    slot: u64,
+    parent_slot: u64,
+    blockhash: codec.Key,
+    txs: [(codec.Signature, BresEffect)],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128 + txs.len() * 128)
+    out.push_u64_le(checked_up_to)
+    out.push_u64_le(wrong_from)
+    out.push_u32_le(BRES_MAGIC)
+    out.push_byte(version)
+    out.push_u64_le(slot)
+    out.push_u64_le(parent_slot)
+    out.push_bytes(blockhash.bytes)
+    out.push_u64_le(1_800_000_000_000u64)
+    out.push_u32_le(txs.len().to_u32())
+    for pair in txs {
+        out.push_bytes(pair.0.bytes)
+        bres_encode_effect(mut out, pair.1)
+    }
+    out.into_vec()
+}
+
+/// Encodes a list of `BresEffect`s (preserving each `place`) for compact in-memory packing.
+pub fn encode_bres_effects_list(effects: [BresEffect]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4 + effects.len() * 96)
+    out.push_u32_le(effects.len().to_u32())
+    for e in effects {
+        out.push_u32_le(e.place)
+        bres_encode_effect(mut out, e)
+    }
+    out.into_vec()
+}
+
+/// Decodes a packed list of `BresEffect`s previously produced by `encode_bres_effects_list`.
+pub fn decode_bres_effects_list(raw: [u8]) -> Vec<BresEffect> fails { TapError } {
+    let r = std.bytes.Reader.new(raw)
+    let .Some(count_u32) = r.u32_le() else { fail TapError.Truncated }
+    let count = count_u32.to_u64()
+    let cap = if count > 10_000u64 { 10_000u64 } else { count }
+    let out: Vec<BresEffect> = Vec.with_capacity(cap)
+    for _ in 0u64..count {
+        let .Some(place) = r.u32_le() else { fail TapError.Truncated }
+        let eff = bres_decode_effect(mut r)?
+        eff.place = place
+        out.push(move eff)
+    }
+    if r.remaining() != 0u64 {
+        fail TapError.NotYet { what: "trailing bytes in packed BresEffect list" }
+    }
+    out
+}
+
+// ============================================================================
+// `GET <NODE_URL>/market/results/<slot>` HTTP Fetcher
+// ============================================================================
+
+/// One block returned by `GET <NODE_URL>/market/results/<slot>`.
+pub struct FetchedEngineBlock {
+    pub head: EngineFrameHead
+    pub raw: Vec<u8>
+    pub packed: Vec<u8>
+}
+
+priv fn parse_http_base_url(url: str) -> (str, u16, str) fails { TapError } {
+    let trimmed = url.trim()
+    let rest = if trimmed.len() >= 7 && trimmed[0..7] == "http://" {
+        trimmed[7..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    let bs: [u8] = rest
+    let slash = std.bytes.find_byte(bs, 0, bs.len(), '/')
+    let host_port = rest[0..slash].clone()
+    let base_path = if slash < bs.len() {
+        let p = rest[slash..bs.len()].clone()
+        let end = p.len()
+        while end > 0 && p.byte(end - 1) == '/' { end -= 1 }
+        p[0..end].clone()
+    } else {
+        ""
+    }
+    let hp_bs: [u8] = host_port
+    let colon = std.bytes.find_byte(hp_bs, 0, hp_bs.len(), ':')
+    if colon >= hp_bs.len() {
+        return (move host_port, 80u16, move base_path)
+    }
+    let host = host_port[0..colon].clone()
+    let port_bs = hp_bs[(colon + 1)..hp_bs.len()]
+    if port_bs.is_empty() {
+        fail TapError.NotYet { what: "missing port in NODE_URL" }
+    }
+    let port_acc: u64 = 0
+    for b in port_bs {
+        if b < '0' || b > '9' {
+            fail TapError.NotYet { what: "invalid port in NODE_URL" }
+        }
+        port_acc = port_acc * 10 + (b - '0').to_u64()
+        if port_acc > 65_535 {
+            fail TapError.NotYet { what: "port out of range in NODE_URL" }
+        }
+    }
+    (move host, port_acc.to_u16(), move base_path)
+}
+
+/// Fetches the first engine-executed block strictly after `slot` from
+/// `GET <node_url>/market/results/<slot>`:
+/// - HTTP `404` -> returns `.None` (engine has no block strictly after `slot` yet).
+/// - HTTP `200` -> parses binary `BRES` head, verifies `head.slot > slot`, packs `raw` at zstd level 1.
+/// - Attaches `x-send-key` header when `send_key` is non-empty (never logged).
+pub fn fetch_engine_results_http(
+    node_url: str,
+    slot: u64,
+    send_key: str,
+) -> Option<FetchedEngineBlock> needs { std.sys.Net } fails { TapError } {
+    let (host, port, base_path) = parse_http_base_url(node_url)?
+    let path = "${base_path}/market/results/${slot}"
+    let headers: Vec<(str, str)> = []
+    if !send_key.is_empty() {
+        headers.push(("x-send-key", send_key.clone()))
+    }
+    let resp = try {
+        http.http_client_request(host, port, "GET", path, [], headers, BRES_MAX_HTTP_BODY)?
+    } catch {
+        _ => fail TapError.NotYet { what: "failed to fetch engine results over HTTP" },
+    }
+    if resp.status == 404u16 {
+        return .None
+    }
+    if resp.status != 200u16 {
+        fail TapError.NotYet { what: "unexpected HTTP status ${resp.status} from /market/results" }
+    }
+    let head = parse_engine_frame_head(resp.body.view_of())?
+    if head.slot <= slot {
+        fail TapError.NotYet { what: "asked for the block behind ${slot}, got ${head.slot}" }
+    }
+    let packed = try {
+        pack.zstd_compress(resp.body.view_of(), 1)?
+    } catch {
+        _ => fail TapError.NotYet { what: "failed to pack engine results block" },
+    }
+    .Some(FetchedEngineBlock { head, raw: move resp.body, packed: move packed })
+}
+
+// ============================================================================
+// Vote-Account Runtime & Payee Rules (`2197a47` & `fc11135`)
+// ============================================================================
+
+/// Returns those accounts of `runtime_written` that are paid in each block of a validator:
+/// the validator identity (`written[1]`) and the block-fee collector (`written[3]`).
+/// The vote account itself (`written[0]`) and inflation-reward collector (`written[2]`) only
+/// Change lamports at epoch boundaries.
+pub fn paid_for_blocks(written: [codec.Key]) -> Vec<codec.Key> {
+    let out: Vec<codec.Key> = []
+    if written.len() > 1 {
+        out.push(written[1])
+    }
+    if written.len() > 3 {
+        out.push(written[3])
+    }
+    out
+}
+
+/// Returns true if `exact_slot` and `slot` lie in different epochs (the first block of an epoch
+/// deducts vote-account tickets and distributes inflation rewards, `fc11135`).
+pub fn is_other_epoch(exact_slot: u64, slot: u64) -> bool {
+    exact_slot / SLOTS_PER_EPOCH != slot / SLOTS_PER_EPOCH
+}
+
+/// Registry tracking runtime-written accounts alongside the subset paid block-by-block (`payees`),
+/// Kept cleanly beside `ExactState` without modifying `pkg/tap/exact.blood`.
+pub struct RuntimePayeeRegistry {
+    pub written: Map<codec.Key, bool>
+    pub payees: Map<codec.Key, bool>
+}
+
+pub fn RuntimePayeeRegistry.new() -> RuntimePayeeRegistry {
+    RuntimePayeeRegistry { written: Map.new(), payees: Map.new() }
+}
+
+pub fn RuntimePayeeRegistry.from_exact(exact: ExactState) -> RuntimePayeeRegistry {
+    let r = RuntimePayeeRegistry.new()
+    for k in exact.runtime_written_keys() {
+        r.written.insert(k, true)
+    }
+    r
+}
+
+/// Registers a vote account and its runtime-written keys (`written`) plus block-fee payees (`payees`).
+pub fn RuntimePayeeRegistry.register_vote_account(mut r: RuntimePayeeRegistry, vote_account: codec.Key, data: [u8]) {
+    let keys = runtime_written(vote_account, data)
+    for k in keys {
+        r.written.insert(k, true)
+    }
+    for p in paid_for_blocks(keys.view_of()) {
+        r.payees.insert(p, true)
+    }
+}
+
+pub fn RuntimePayeeRegistry.add_written(mut r: RuntimePayeeRegistry, key: codec.Key) {
+    r.written.insert(key, true)
+}
+
+pub fn RuntimePayeeRegistry.add_payee(mut r: RuntimePayeeRegistry, key: codec.Key) {
+    r.written.insert(key, true)
+    r.payees.insert(key, true)
+}
+
+priv struct PaidChecker {
+    written: Map<codec.Key, bool>
+    payees: Map<codec.Key, bool>
+    also_votes: bool
+    votes_cache: Map<codec.Key, Option<u64>>
+}
+
+priv fn PaidChecker.new(
+    store: accounts.AccountStore,
+    exact: ExactState,
+    registry: RuntimePayeeRegistry,
+    slot: u64,
+) -> PaidChecker needs { std.sys.Fs } {
+    let written: Map<codec.Key, bool> = Map.new()
+    for k in exact.runtime_written_keys() {
+        written.insert(k, true)
+    }
+    for k in registry.written.keys_view() {
+        written.insert(k, true)
+    }
+    let payees: Map<codec.Key, bool> = Map.new()
+    for k in registry.payees.keys_view() {
+        payees.insert(k, true)
+    }
+    let is_shared = match try store.get(BLOCK_REVENUE_SHARING_FEATURE) {
+        .Ok(.Some(row)) => !row.data.is_empty() && row.data[0] == 1u8,
+        _ => false,
+    }
+    let also_votes = is_shared || is_other_epoch(exact.exact_slot, slot)
+    PaidChecker {
+        written: move written,
+        payees: move payees,
+        also_votes,
+        votes_cache: Map.new(),
+    }
+}
+
+/// Returns true if the engine can be wrong about `key`'s lamports (`sum`), matching `just_run.rs::Paid::is_in_doubt`:
+/// - Unlisted runtime accounts, `EVERY_SLOT_SYSVARS`, and non-mutable reserved keys (`SYSTEM_PROGRAM_ID`, `2197a47`)
+///   are NEVER in doubt.
+/// - Block-fee `payees`, or ANY vote account when SIMD-0123 revenue sharing is active or an epoch boundary was crossed,
+///   ARE in doubt.
+/// - Otherwise, a vote account (`owner == VOTE_PROGRAM_ID`) is trusted at once iff its exact lamports in `store`
+///   equal `sum`. Non-vote runtime-written accounts stay in doubt.
+priv fn PaidChecker.is_in_doubt(
+    mut p: PaidChecker,
+    store: accounts.AccountStore,
+    key: codec.Key,
+    sum: u64,
+) -> bool needs { std.sys.Fs } {
+    if !p.written.contains(key) || is_every_slot_sysvar(key) || codec.is_reserved_key(key) {
+        return false
+    }
+    if p.also_votes || p.payees.contains(key) {
+        return true
+    }
+    if !p.votes_cache.contains(key) {
+        let lam_opt: Option<u64> = match try store.get(key) {
+            .Ok(.Some(row)) => if row.owner == codec.VOTE_PROGRAM_ID { .Some(row.lamports) } else { .None },
+            _ => .None,
+        }
+        p.votes_cache.insert(key, lam_opt)
+    }
+    let exact_lam = p.votes_cache.get_cloned(key) ?? .None
+    exact_lam != .Some(sum)
+}
+
+// ============================================================================
+// `JustRun` Immediate Block Evaluator
+// ============================================================================
+
+/// A block as the engine tells it (`state/src/effects/just_run.rs::JustRun`).
+pub struct JustRun {
+    pub slot: u64
+    pub raw: Vec<u8>
+}
+
+pub fn JustRun.new(slot: u64, move raw: Vec<u8>) -> JustRun {
+    JustRun { slot, raw: move raw }
+}
+
+/// One transaction of a `JustRun` block and what the engine says it did (`just_run.rs::Ran`).
+pub struct RanTx {
+    pub rank: u32
+    pub signature: codec.Signature
+    pub raw_tx: Vec<u8>
+    pub parsed: codec.ParsedTx
+    pub all_keys: Vec<codec.Key>
+    pub loaded_writable: Vec<codec.Key>
+    pub loaded_readonly: Vec<codec.Key>
+    pub effect: BresEffect
+}
+
+/// Whether it can be told how much of each token this transaction moved.
+pub fn RanTx.knows_decimals(r: RanTx) -> bool {
+    r.effect.knows_decimals()
+}
+
+/// Whether two Solana JSON transaction errors are semantically equal (`window.rs::is_same`).
+pub fn is_same_err_json(one: Option<str>, other: Option<str>) -> bool {
+    match (one, other) {
+        (.None, .None) => true,
+        (.Some(a), .Some(b)) => {
+            if a == b { return true }
+            let ba: [u8] = a
+            let bb: [u8] = b
+            match (try codec.json_parse(ba), try codec.json_parse(bb)) {
+                (.Ok(va), .Ok(vb)) => va == vb,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Solana only looks for token accounts if the transaction names SPL Token or Token-2022 (`window.rs::names_tokens`).
+pub fn names_token_program(keys: [codec.Key]) -> bool {
+    for k in keys {
+        if k == codec.SPL_TOKEN_PROGRAM_ID || k == codec.TOKEN_2022_PROGRAM_ID {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts mint decimals from an initialized SPL Token or Token-2022 Mint account (`rpc/units.rs::decimals_of`).
+pub fn mint_decimals_of(acc: codec.StoredAccount) -> Option<u8> {
+    if acc.lamports == 0u64 {
+        return .None
+    }
+    if acc.owner != codec.SPL_TOKEN_PROGRAM_ID && acc.owner != codec.TOKEN_2022_PROGRAM_ID {
+        return .None
+    }
+    if acc.data.len() < 82 || acc.data[45] != 1u8 {
+        return .None
+    }
+    .Some(acc.data[44])
+}
+
+priv fn put_bres_in_solana_order(mut eff: BresEffect, parsed: codec.ParsedTx) {
+    let own = parsed.account_keys.len()
+    let total_w: u64 = 0
+    for tbl in parsed.address_table_lookups {
+        total_w += tbl.writable_indexes.len()
+    }
+    let writable = own
+    let readable = own + total_w
+    let places: Vec<u64> = Vec.with_capacity(eff.before.len())
+    for i in 0u64..own {
+        places.push(i)
+    }
+    for tbl in parsed.address_table_lookups {
+        let wc = tbl.writable_indexes.len()
+        for k in 0u64..wc {
+            places.push(writable + k)
+        }
+        writable += wc
+        let rc = tbl.readonly_indexes.len()
+        for k in 0u64..rc {
+            places.push(readable + k)
+        }
+        readable += rc
+    }
+    if places.len() != eff.before.len() {
+        return
+    }
+    let old_before = eff.before.view_of().to_vec()
+    let new_before: Vec<u64> = Vec.filled(places.len(), 0u64)
+    for i in 0u64..places.len() {
+        new_before[places[i]] = old_before[i]
+    }
+    eff.before = move new_before
+
+    for i in 0u64..eff.after.len() {
+        let idx = eff.after[i].0.to_u64()
+        if idx < places.len() {
+            eff.after[i] = (places[idx].to_u8(), eff.after[i].1)
+        }
+    }
+    eff.after.sort_unstable_by { a, b =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+    }
+
+    for i in 0u64..eff.purses.len() {
+        let idx = eff.purses[i].account.to_u64()
+        if idx < places.len() {
+            let p = eff.purses[i]
+            p.account = places[idx].to_u8()
+            eff.purses[i] = p
+        }
+    }
+    eff.purses.sort_unstable_by { a, b =>
+        if a.account < b.account { Ordering.Less } else if a.account > b.account { Ordering.Greater } else { Ordering.Equal }
+    }
+}
+
+/// Validates and reorders a `BresEffect` into canonical Solana account order (`window.rs::whole`).
+/// Returns `.None` if counts do not match `all_keys`, any sum is `BRES_NO_SUM` (other than
+/// `Sysvar1nstructions`, which normalizes to `0`), or any account index is out of bounds.
+pub fn bres_whole(
+    move effect: BresEffect,
+    parsed: codec.ParsedTx,
+    all_keys: [codec.Key],
+    order: BresOrder,
+) -> Option<BresEffect> {
+    let key_count = all_keys.len()
+    if effect.before.len() != key_count {
+        return .None
+    }
+    if order == BresOrder.Tables {
+        put_bres_in_solana_order(mut effect, parsed)
+    }
+    for i in 0u64..key_count {
+        if all_keys[i] == codec.SYSVAR_INSTRUCTIONS_ID && effect.before[i] == BRES_NO_SUM {
+            effect.before[i] = 0u64
+        }
+    }
+    for s in effect.before {
+        if s == BRES_NO_SUM { return .None }
+    }
+    for pair in effect.after {
+        if pair.0.to_u64() >= key_count || pair.1 == BRES_NO_SUM {
+            return .None
+        }
+    }
+    for p in effect.purses {
+        if p.account.to_u64() >= key_count {
+            return .None
+        }
+    }
+    if effect.calls is .Some(cs) {
+        for c in cs {
+            if c.program.to_u64() >= key_count {
+                return .None
+            }
+            for a in c.accounts {
+                if a.to_u64() >= key_count {
+                    return .None
+                }
+            }
+        }
+    }
+    .Some(move effect)
+}
+
+priv fn wide_sum_u64s(sums: [u64]) -> std.u64.Wide {
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    for v in sums {
+        let (next_lo, carry) = std.u64.add_carry(lo, v, 0u64)
+        lo = next_lo
+        hi += carry
+    }
+    std.u64.Wide { hi, lo }
+}
+
+/// Checks whether a transaction took exactly its fee and, if failed, mutated nothing else (`just_run.rs::can_be_true`).
+pub fn bres_can_be_true(effect: BresEffect, parsed: codec.ParsedTx) -> bool {
+    let (base_fee, _) = codec.tx_compute_budget_fee(parsed)
+    let fee = paid_tx_fee(base_fee, effect.err)
+    if effect.fee != fee {
+        return false
+    }
+    let after = effect.balances_after()
+    let sum_before = wide_sum_u64s(effect.before.view_of())
+    let sum_after_plus_fee = wide_add_u64(wide_sum_u64s(after.view_of()), fee)
+    if !wide_eq(sum_before, sum_after_plus_fee) {
+        return false
+    }
+    if effect.err is .Some(_) {
+        for pair in effect.after {
+            if pair.0 != 0u8 {
+                return false
+            }
+        }
+        for p in effect.purses {
+            if p.had() != p.has() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn jr_parse_alt_addresses(acc: codec.StoredAccount) -> Option<Vec<codec.Key>> {
+    if acc.lamports == 0u64 || acc.owner != codec.ALT_PROGRAM_ID || acc.data.len() < BRES_ALT_HEADER_LEN {
+        return .None
+    }
+    let count = (acc.data.len() - BRES_ALT_HEADER_LEN) / 32
+    let out: Vec<codec.Key> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let off = BRES_ALT_HEADER_LEN + i * 32
+        match try codec.Key.from_slice(acc.data.view_of(), off) {
+            .Ok(k) => out.push(k),
+            .Err(_) => return .None,
+        }
+    }
+    .Some(move out)
+}
+
+priv fn jr_resolve_tx_keys(
+    raw: [u8],
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+) -> Option<(codec.ParsedTx, Vec<codec.Key>, Vec<codec.Key>, Vec<codec.Key>)> needs { std.sys.Fs } {
+    let .Ok(parsed) = try codec.parse_transaction(raw) else { return .None }
+    let all_keys: Vec<codec.Key> = Vec.with_capacity(parsed.account_keys.len())
+    for k in parsed.account_keys { all_keys.push(k) }
+    let loaded_w: Vec<codec.Key> = []
+    let loaded_r: Vec<codec.Key> = []
+    for lookup in parsed.address_table_lookups {
+        let table_keys_opt: Option<Vec<codec.Key>> = match try store.get(lookup.account_key) {
+            .Ok(.Some(acc)) => match jr_parse_alt_addresses(acc) {
+                .Some(ks) => .Some(move ks),
+                .None => hist.get_closed_alt(lookup.account_key),
+            },
+            _ => hist.get_closed_alt(lookup.account_key),
+        }
+        let .Some(table_keys) = table_keys_opt else { return .None }
+        for wi in lookup.writable_indexes {
+            let idx = wi.to_u64()
+            if idx >= table_keys.len() { return .None }
+            loaded_w.push(table_keys[idx])
+        }
+        for ri in lookup.readonly_indexes {
+            let idx = ri.to_u64()
+            if idx >= table_keys.len() { return .None }
+            loaded_r.push(table_keys[idx])
+        }
+    }
+    for k in loaded_w { all_keys.push(k) }
+    for k in loaded_r { all_keys.push(k) }
+    .Some((move parsed, move all_keys, move loaded_w, move loaded_r))
+}
+
+/// Reads and validates a `JustRun` engine block against recorded history and exact runtime state.
+/// Returns `.None` if `j.slot` is not recorded as a canonical block or its `blockhash` does not match.
+pub fn JustRun.read(
+    j: JustRun,
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    exact: ExactState,
+    registry: RuntimePayeeRegistry,
+) -> Option<(u64, codec.Key, Vec<RanTx>)> needs { std.sys.Fs } fails { TapError } {
+    let frame = decode_bres_frame(j.raw.view_of())?
+    let .Some((_, chain_bh, _)) = hist.block_meta_at(j.slot) else {
+        return .None
+    }
+    if chain_bh != frame.blockhash {
+        return .None
+    }
+    let blk_opt = try { hist.get_block(j.slot)? } catch {
+        _ => return .None,
+    }
+    let .Some(blk) = blk_opt else {
+        return .None
+    }
+    if blk.blockhash != frame.blockhash {
+        return .None
+    }
+
+    let paid = PaidChecker.new(store, exact, registry, j.slot)
+    let told: Map<codec.Signature, BresEffect> = Map.with_capacity(frame.txs.len())
+    for pair in frame.txs {
+        told.insert(pair.0, clone_bres_effect(pair.1))
+    }
+
+    let ran: Vec<RanTx> = Vec.with_capacity(told.len())
+    for tx in blk.txs {
+        let .Some(raw_eff) = told.remove(tx.signature) else { continue }
+        let .Some((parsed, all_keys, loaded_w, loaded_r)) = jr_resolve_tx_keys(tx.raw_tx.view_of(), store, hist) else {
+            continue
+        }
+        let .Some(eff) = bres_whole(move raw_eff, parsed, all_keys.view_of(), frame.order) else {
+            continue
+        }
+        if !bres_can_be_true(eff, parsed) {
+            continue
+        }
+        let in_doubt = false
+        for i in 0u64..all_keys.len() {
+            if paid.is_in_doubt(store, all_keys[i], eff.before[i]) {
+                in_doubt = true
+            }
+        }
+        if in_doubt {
+            continue
+        }
+        eff.place = tx.rank
+        if !names_token_program(all_keys.view_of()) {
+            eff.purses.clear()
+        }
+        for pi in 0u64..eff.purses.len() {
+            if eff.purses[pi].decimals == BRES_NO_DECIMALS {
+                let mint_key = eff.purses[pi].mint
+                let dec: u8 = match try store.get(mint_key) {
+                    .Ok(.Some(acc)) => mint_decimals_of(acc) ?? BRES_NO_DECIMALS,
+                    _ => BRES_NO_DECIMALS,
+                }
+                let p = eff.purses[pi]
+                p.decimals = dec
+                eff.purses[pi] = p
+            }
+        }
+        ran.push(RanTx {
+            rank: tx.rank,
+            signature: tx.signature,
+            raw_tx: tx.raw_tx.view_of().to_vec(),
+            parsed: move parsed,
+            all_keys: move all_keys,
+            loaded_writable: move loaded_w,
+            loaded_readonly: move loaded_r,
+            effect: move eff,
+        })
+    }
+    .Some((j.slot, blk.blockhash, move ran))
+}

@@ -1,0 +1,246 @@
+/// The index is sorted beside the writer: nothing may be missing or there twice, whatever comes in between.
+namespace history
+
+priv struct PutSigs {
+    slot: u64
+    first: codec.Signature
+    second: codec.Signature
+}
+
+/// Stores a block the way the writer does, with the questions it asks afterwards.
+priv fn put_like_the_writer(
+    mut h: HistoryStore,
+    slot: u64,
+    a: codec.Key,
+    b: codec.Key,
+) -> PutSigs needs { std.sys.Fs } fails { HistoryError } {
+    let (block, touched, first, second) = make_simple_block(slot, slot - 1u64, 0xA7u8, a, b)
+    let .Some(plan) = h.begin_staged_block(slot)? else {
+        fail HistoryError.NotYet { what: "no place for block ${slot}" }
+    }
+    let opens_volume = plan.opens_volume()
+    let staged = stage_block_payload(block, touched)?
+    let written = write_staged_block_files_offlock(plan, move staged)?
+    let pending = h.commit_written_block_and_prepare_sync(move written)?
+    let fin = flush_pending_history_sync_offlock(move pending)?
+    let (full_vol, is_due) = h.finish_history_sync(fin)
+    if is_due {
+        h.ask_for_index_run(full_vol)
+    }
+    if opens_volume {
+        h.ask_for_full_volumes()
+    }
+    PutSigs { slot, first, second }
+}
+
+priv fn finish_run(mut h: HistoryStore, run: IndexRun, move files: IndexRunFiles) needs { std.sys.Fs } fails { HistoryError } {
+    let .Some(now) = h.volume_numbers(run.vol_from()) else {
+        fail HistoryError.VolumeGap { missing_from: run.vol_from() }
+    }
+    files.follow(now.log_lengths())?
+    files.put_in_place(now)?
+    let _ = h.take_index_run(move files)
+}
+
+priv fn sort_all_waiting(mut h: HistoryStore) -> u64 needs { std.sys.Fs } fails { HistoryError } {
+    let n: u64 = 0u64
+    loop {
+        let .Some(run) = h.next_index_run() else { break }
+        let files = sort_index_run(run)?
+        finish_run(mut h, run, move files)?
+        n += 1u64
+    }
+    n
+}
+
+/// Every transaction is found by its signature, and the address has each of them once, the newest first.
+priv fn assert_everything_there(mut h: HistoryStore, put: [PutSigs], a: codec.Key) needs { std.sys.Fs } fails { HistoryError } {
+    for i in 0u64..put.len() {
+        let .Some((slot1, tx1)) = h.get_tx_by_sig(put[i].first, true)? else {
+            fail HistoryError.NotYet { what: "the first transaction of block ${put[i].slot} is missing" }
+        }
+        assert slot1 == put[i].slot
+        assert tx1.signature == put[i].first
+        let .Some((slot2, tx2)) = h.get_tx_by_sig(put[i].second, true)? else {
+            fail HistoryError.NotYet { what: "the second transaction of block ${put[i].slot} is missing" }
+        }
+        assert slot2 == put[i].slot
+        assert tx2.signature == put[i].second
+    }
+    let page = h.signatures_for_address_include_unverified(a, .None, .None, 1_000u64)?
+    assert page.entries.len() == put.len() * 2u64
+    for i in 0u64..put.len() {
+        let p = put[put.len() - 1u64 - i]
+        assert page.entries[i * 2u64].slot == p.slot
+        assert page.entries[i * 2u64].signature == p.second
+        assert page.entries[i * 2u64 + 1u64].signature == p.first
+    }
+}
+
+priv fn is_there(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(std.path.join(dir, name))? } catch { _ => false }
+}
+
+test "index runs: blocks go on while a run is sorted, and nothing is missing or double" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("index-run-")?
+        defer tmp.close_quiet()
+        let a = make_key(0x11u8, 1u64)
+        let b = make_key(0x12u8, 2u64)
+        let put: Vec<PutSigs> = []
+        {
+            let h = HistoryStore.open(tmp.path(), 0u64)?
+            h.set_active_flush_threshold(4u64, 0u64)
+            for slot in 501u64..505u64 { put.push(put_like_the_writer(mut h, slot, a, b)?) }
+            let .Some(run) = h.next_index_run() else { fail HistoryError.NotYet { what: "four blocks ask for a run" } }
+            assert run.txs() == 8u64
+            assert h.next_index_run() is .None
+            let files = sort_index_run(run)?
+            // Six more while it is sorted: more than a run, but a second one is not begun before the first has ended.
+            for slot in 505u64..508u64 { put.push(put_like_the_writer(mut h, slot, a, b)?) }
+            assert_everything_there(mut h, put.view_of(), a)?
+            let .Some(lens) = h.log_lengths(run.vol_from()) else { fail HistoryError.NotYet { what: "the volume is there" } }
+            assert files.left_to_copy(lens) > 0u64
+            files.follow(lens)?
+            assert files.left_to_copy(lens) == 0u64
+            for slot in 508u64..511u64 { put.push(put_like_the_writer(mut h, slot, a, b)?) }
+            assert h.next_index_run() is .None
+            finish_run(mut h, run, move files)?
+            assert h.volume_sig_run_count(run.vol_from()) == 1u64
+            assert h.volume_ram_sig_entries(run.vol_from()) == 12u64
+            assert_everything_there(mut h, put.view_of(), a)?
+            // The next block asks again, because six blocks have come since.
+            put.push(put_like_the_writer(mut h, 511u64, a, b)?)
+            assert sort_all_waiting(mut h)? == 1u64
+            assert h.volume_sig_run_count(run.vol_from()) == 2u64
+            assert h.volume_ram_sig_entries(run.vol_from()) == 0u64
+            put.push(put_like_the_writer(mut h, 512u64, a, b)?)
+            assert_everything_there(mut h, put.view_of(), a)?
+        }
+        let again = HistoryStore.open(tmp.path(), 0u64)?
+        assert again.warnings().is_empty()
+        assert_everything_there(mut again, put.view_of(), a)?
+    }
+}
+
+test "index runs: the program ends before the descriptor names the new logs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("index-run-")?
+        defer tmp.close_quiet()
+        let a = make_key(0x21u8, 1u64)
+        let b = make_key(0x22u8, 2u64)
+        let put: Vec<PutSigs> = []
+        let vdir = volume_dir_path(tmp.path(), 0u64)
+        {
+            let h = HistoryStore.open(tmp.path(), 0u64)?
+            h.set_active_flush_threshold(4u64, 0u64)
+            for slot in 501u64..505u64 { put.push(put_like_the_writer(mut h, slot, a, b)?) }
+            let .Some(run) = h.next_index_run() else { fail HistoryError.NotYet { what: "four blocks ask for a run" } }
+            let files = sort_index_run(run)?
+            put.push(put_like_the_writer(mut h, 505u64, a, b)?)
+            let .Some(lens) = h.log_lengths(run.vol_from()) else { fail HistoryError.NotYet { what: "the volume is there" } }
+            files.follow(lens)?
+            assert is_there(vdir, "sigs.idx.next") && is_there(vdir, "lists.idx.next") && is_there(vdir, "sigs_r0.bsgi")
+        }
+        let again = HistoryStore.open(tmp.path(), 0u64)?
+        assert again.warnings().is_empty()
+        assert !is_there(vdir, "sigs.idx.next") && !is_there(vdir, "lists.idx.next") && !is_there(vdir, "sigs_r0.bsgi")
+        assert_everything_there(mut again, put.view_of(), a)?
+        again.set_active_flush_threshold(4u64, 0u64)
+        put.push(put_like_the_writer(mut again, 506u64, a, b)?)
+        assert sort_all_waiting(mut again)? == 1u64
+        assert_everything_there(mut again, put.view_of(), a)?
+    }
+}
+
+test "index runs: the program ends after the descriptor names the new logs and before they have their names" {
+    provide { std.sys.Host } {
+        let a = make_key(0x31u8, 1u64)
+        let b = make_key(0x32u8, 2u64)
+        // Neither has its name yet, or only the first one has.
+        for named in 0u64..2u64 {
+            let tmp = std.r#test.TempDir.with_prefix("index-run-")?
+            defer tmp.close_quiet()
+            let vdir = volume_dir_path(tmp.path(), 0u64)
+            let put: Vec<PutSigs> = []
+            {
+                let h = HistoryStore.open(tmp.path(), 0u64)?
+                h.set_active_flush_threshold(4u64, 0u64)
+                for slot in 501u64..505u64 { put.push(put_like_the_writer(mut h, slot, a, b)?) }
+                let .Some(run) = h.next_index_run() else { fail HistoryError.NotYet { what: "four blocks ask for a run" } }
+                let files = sort_index_run(run)?
+                for slot in 505u64..507u64 { put.push(put_like_the_writer(mut h, slot, a, b)?) }
+                let old_sigs = std.sys.Fs.read(std.path.join(vdir, "sigs.idx"))?
+                let old_lists = std.sys.Fs.read(std.path.join(vdir, "lists.idx"))?
+                finish_run(mut h, run, move files)?
+                // Back to the moment before the names were changed.
+                if named == 0u64 {
+                    std.sys.Fs.rename(std.path.join(vdir, "sigs.idx"), std.path.join(vdir, "sigs.idx.next"))?
+                    std.sys.Fs.write(std.path.join(vdir, "sigs.idx"), old_sigs.view_of().to_vec())?
+                }
+                std.sys.Fs.rename(std.path.join(vdir, "lists.idx"), std.path.join(vdir, "lists.idx.next"))?
+                std.sys.Fs.write(std.path.join(vdir, "lists.idx"), old_lists.view_of().to_vec())?
+            }
+            {
+                let again = HistoryStore.open(tmp.path(), 0u64)?
+                assert again.warnings().is_empty()
+                assert !is_there(vdir, "sigs.idx.next") && !is_there(vdir, "lists.idx.next")
+                assert again.volume_ram_sig_entries(0u64) == 4u64
+                assert_everything_there(mut again, put.view_of(), a)?
+                put.push(put_like_the_writer(mut again, 507u64, a, b)?)
+                assert_everything_there(mut again, put.view_of(), a)?
+            }
+            let third = HistoryStore.open(tmp.path(), 0u64)?
+            assert_everything_there(mut third, put.view_of(), a)?
+        }
+    }
+}
+
+test "index runs: a full volume does not hold up the first block of the next one" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("index-run-")?
+        defer tmp.close_quiet()
+        let a = make_key(0x41u8, 1u64)
+        let b = make_key(0x42u8, 2u64)
+        let put: Vec<PutSigs> = []
+        {
+            let h = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 8u64)?
+            h.set_active_flush_threshold(0u64, 0u64)
+            for slot in 11u64..30u64 {
+                put.push(put_like_the_writer(mut h, slot, a, b)?)
+                assert_everything_there(mut h, put.view_of(), a)?
+            }
+            // 8..16 and 16..24 are full, 24..32 is the newest one.
+            assert sort_all_waiting(mut h)? == 2u64
+            assert h.volume_ram_sig_entries(8u64) == 0u64 && h.volume_ram_sig_entries(16u64) == 0u64
+            assert h.volume_ram_sig_entries(24u64) == 12u64
+            assert h.volume_sig_run_count(8u64) == 1u64 && h.volume_sig_run_count(16u64) == 1u64
+            assert_everything_there(mut h, put.view_of(), a)?
+        }
+        let again = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 8u64)?
+        assert again.warnings().is_empty()
+        assert_everything_there(mut again, put.view_of(), a)?
+    }
+}
+
+test "index runs: a run that came to nothing is asked for again" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("index-run-")?
+        defer tmp.close_quiet()
+        let a = make_key(0x51u8, 1u64)
+        let b = make_key(0x52u8, 2u64)
+        let put: Vec<PutSigs> = []
+        let h = HistoryStore.open(tmp.path(), 0u64)?
+        h.set_active_flush_threshold(4u64, 0u64)
+        for slot in 501u64..505u64 { put.push(put_like_the_writer(mut h, slot, a, b)?) }
+        let .Some(run) = h.next_index_run() else { fail HistoryError.NotYet { what: "four blocks ask for a run" } }
+        let _ = sort_index_run(run)?
+        remove_index_run_files(run)
+        h.give_up_index_run(run)
+        assert_everything_there(mut h, put.view_of(), a)?
+        put.push(put_like_the_writer(mut h, 505u64, a, b)?)
+        assert sort_all_waiting(mut h)? == 1u64
+        assert h.volume_ram_sig_entries(0u64) == 0u64
+        assert_everything_there(mut h, put.view_of(), a)?
+    }
+}

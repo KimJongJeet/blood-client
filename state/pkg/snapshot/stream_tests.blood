@@ -1,0 +1,1557 @@
+/// Comprehensive unit and integration tests for streaming disk-to-disk snapshot
+/// loading (`fastload_file_streaming`, `fastload_accounts_only_streaming`, external merge-sort,
+/// 40B/48B index spill emission, rollback atomicity) and streaming incremental layer loading
+/// (`stream_incremental_layer_file`, `stream_incremental_layer_file_filtered`).
+namespace snapshot
+
+priv fn make_seeded_key(seed: u64) -> codec.Key {
+    let input: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut input, 0u64, seed)
+    codec.Key { bytes: hash.blake3(input) }
+}
+
+priv fn make_spl_token_data(
+    mint: codec.Key,
+    owner: codec.Key,
+    amount: u64,
+    delegate: Option<codec.Key>,
+) -> Vec<u8> {
+    let data: Vec<u8> = Vec.filled<u8>(165u64, 0u8)
+    for i in 0u64..32u64 { data[i] = mint.bytes[i] }
+    for i in 0u64..32u64 { data[32u64 + i] = owner.bytes[i] }
+    let amt_dst = data.slice_mut(64u64, 72u64)
+    std.bytes.store_u64_le_slice(mut amt_dst, 0u64, amount)
+    if delegate is .Some(del) {
+        let opt_dst = data.slice_mut(72u64, 76u64)
+        std.bytes.store_u32_le_slice(mut opt_dst, 0u64, 1u32)
+        for i in 0u64..32u64 { data[76u64 + i] = del.bytes[i] }
+    }
+    data[108u64] = 1u8 // Initialized
+    move data
+}
+
+priv fn make_stake_data(staker: codec.Key, withdrawer: codec.Key, voter: codec.Key) -> Vec<u8> {
+    let data: Vec<u8> = Vec.filled<u8>(200u64, 0u8)
+    // Stake fields: staker @ 12, withdrawer @ 44, voter @ 124
+    for i in 0u64..32u64 { data[12u64 + i] = staker.bytes[i] }
+    for i in 0u64..32u64 { data[44u64 + i] = withdrawer.bytes[i] }
+    for i in 0u64..32u64 { data[124u64 + i] = voter.bytes[i] }
+    move data
+}
+
+priv fn count_bsba_gen_files(dir: str, gen_suffix: str) -> u64 needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    let cnt: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if entries[i].name.ends_with(gen_suffix) {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+test "ZeroAllocAvScanner matches parse_appendvec_strict under 1-byte and 17-byte chunk fragmentation" {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let keys: Vec<codec.Key> = []
+    let lens: [u64; 6] = [0u64, 1u64, 7u64, 8u64, 165u64, 513u64]
+    for i in 0u64..6u64 {
+        let k = make_seeded_key(1000u64 + i)
+        keys.push(k)
+        let payload: Vec<u8> = Vec.with_capacity_u8(lens[i])
+        for j in 0u64..lens[i] {
+            payload.push(((i * 31u64 + j) & 0xffu64).to_u8())
+        }
+        buf.push_bytes(encode_appendvec_record(
+            10u64 + i,
+            k,
+            1_000_000u64 + i,
+            if (i & 1u64) == 0u64 { 0u64 } else { 700u64 + i },
+            codec.SPL_TOKEN_PROGRAM_ID,
+            i == 2u64,
+            [0u8; 32],
+            payload.view_of(),
+        ).view_of())
+    }
+    // Add one unpadded final record (136 + 3 = 139 bytes, no alignment pad at EOF) to test finish_entry!
+    let k_last = make_seeded_key(9999u64)
+    let last_rec = encode_appendvec_record(77u64, k_last, 42u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"xyz")
+    buf.push_bytes(last_rec.view_of()[0u64..139u64])
+    let raw = buf.into_vec()
+
+    let (expected_recs, _) = parse_appendvec_strict(raw.view_of())?
+    assert expected_recs.len() == 7u64
+
+    let step_sizes: [u64; 4] = [1u64, 17u64, 136u64, 4096u64]
+    for si in 0u64..4u64 {
+        let step = step_sizes[si]
+        let scanner = ZeroAllocAvScanner.new()
+        let got_keys: Vec<codec.Key> = []
+        let got_lamps: Vec<u64> = []
+        let got_wvs: Vec<u64> = []
+        let got_lens: Vec<u64> = []
+        let got_offs: Vec<u64> = []
+
+        let pos: u64 = 0u64
+        while pos < raw.len() {
+            let end = if raw.len() - pos > step { pos + step } else { raw.len() }
+            scanner.push_chunk(raw.view_of()[pos..end]) { rec_off, wv, pk, lamps, _own, _ex, _rent, data =>
+                got_offs.push(rec_off)
+                got_wvs.push(wv)
+                got_keys.push(copy_key_at(pk, 0u64))
+                got_lamps.push(lamps)
+                got_lens.push(data.len())
+            }?
+            pos = end
+        }
+        scanner.finish_entry { rec_off, wv, pk, lamps, _own, _ex, _rent, data =>
+            got_offs.push(rec_off)
+            got_wvs.push(wv)
+            got_keys.push(copy_key_at(pk, 0u64))
+            got_lamps.push(lamps)
+            got_lens.push(data.len())
+        }?
+
+        assert scanner.records_parsed == 7u64
+        assert got_keys.len() == 7u64
+        for idx in 0u64..7u64 {
+            assert got_keys[idx] == expected_recs[idx].header.pubkey
+            assert got_lamps[idx] == expected_recs[idx].header.lamports
+            assert got_wvs[idx] == expected_recs[idx].header.write_version
+            assert got_lens[idx] == expected_recs[idx].data.len()
+        }
+        assert got_offs[0] == 0u64
+        assert got_offs[1] == 136u64
+        assert got_offs[2] == 136u64 + 144u64
+    }
+}
+
+test "fastload_file_streaming multi-AppendVec dedup precedence, tombstones, multi-threaded parity (1 and 4 threads)" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_stream_dedup")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let slot: u64 = 510_000_000u64
+        let k_label = test_key(0x01, 1)
+        let k_wv = test_key(0x02, 2)
+        let k_seq = test_key(0x03, 3)
+        let k_off = test_key(0x04, 4)
+        let k_killed = test_key(0x05, 5)
+        let k_reborn = test_key(0x06, 6)
+
+        // File 0 (seq=0): accounts/200.1
+        let av_200a = std.bytes.Bytes.with_capacity(2048u64)
+        av_200a.push_bytes(encode_appendvec_record(1u64, k_label, 2_000u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"win-label").view_of())
+        av_200a.push_bytes(encode_appendvec_record(50u64, k_wv, 5_000u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"win-wv50").view_of())
+        av_200a.push_bytes(encode_appendvec_record(10u64, k_wv, 1_000u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"lose-wv10").view_of())
+        av_200a.push_bytes(encode_appendvec_record(7u64, k_seq, 3_000u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"lose-seq0").view_of())
+        av_200a.push_bytes(encode_appendvec_record(7u64, k_off, 111u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"lose-off0").view_of())
+        av_200a.push_bytes(encode_appendvec_record(7u64, k_off, 222u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"win-off1").view_of())
+        av_200a.push_bytes(encode_appendvec_record(1u64, k_killed, 0u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+        av_200a.push_bytes(encode_appendvec_record(1u64, k_reborn, 9_000u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"reborn").view_of())
+        let zpad: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+        av_200a.push_bytes(zpad.view_of())
+
+        // File 1 (seq=1): accounts/200.2 (same label=200, same wv=7 -> higher file_seq wins!)
+        let av_200b = std.bytes.Bytes.with_capacity(512u64)
+        av_200b.push_bytes(encode_appendvec_record(7u64, k_seq, 3_333u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"win-seq1").view_of())
+
+        // File 2 (seq=2): accounts/100.9 (lower label=100, huge write_version=999 -> loses to label=200!)
+        let av_100 = std.bytes.Bytes.with_capacity(1024u64)
+        av_100.push_bytes(encode_appendvec_record(999u64, k_label, 999_999u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"lose-label100").view_of())
+        av_100.push_bytes(encode_appendvec_record(999u64, k_killed, 777_777u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"old-live").view_of())
+        av_100.push_bytes(encode_appendvec_record(999u64, k_reborn, 0u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+
+        let expected_specs: Vec<TestAcctSpec> = []
+        expected_specs.push(TestAcctSpec { key: k_label, lamports: 2_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: std.bytes.of_str("win-label") })
+        expected_specs.push(TestAcctSpec { key: k_wv, lamports: 5_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: std.bytes.of_str("win-wv50") })
+        expected_specs.push(TestAcctSpec { key: k_seq, lamports: 3_333u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: std.bytes.of_str("win-seq1") })
+        expected_specs.push(TestAcctSpec { key: k_off, lamports: 222u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: std.bytes.of_str("win-off1") })
+        expected_specs.push(TestAcctSpec { key: k_reborn, lamports: 9_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: std.bytes.of_str("reborn") })
+        let (expected_lt, expected_cap) = compute_specs_lthash_and_cap(expected_specs.view_of())
+
+        let manifest_bytes = make_manifest_bytes(slot, expected_cap, .Some(hash.LtHash { limbs: expected_lt.limbs }), false)
+        let av_files: Vec<(str, Vec<u8>)> = []
+        av_files.push(("accounts/200.1", av_200a.into_vec()))
+        av_files.push(("accounts/200.2", av_200b.into_vec()))
+        av_files.push(("accounts/100.9", av_100.into_vec()))
+        let raw_tar = build_snapshot_tar(slot, manifest_bytes.view_of(), .None, av_files.view_of())
+
+        // Multi-frame zstd archive written to disk
+        let mid = raw_tar.len() / 2u64
+        let f1 = pack.zstd_compress(raw_tar.view_of()[0u64..mid], 1)?
+        let f2 = pack.zstd_compress(raw_tar.view_of()[mid..], 1)?
+        let zst_buf = std.bytes.Bytes.with_capacity(f1.len() + f2.len())
+        zst_buf.push_bytes(f1.view_of())
+        zst_buf.push_bytes(f2.view_of())
+        let zst_bytes = zst_buf.into_vec()
+
+        // Reference extraction from in-memory loader
+        let ref_ex = extract_snapshot_full(zst_bytes.view_of())?
+        assert ref_ex.accounts.len() == 5u64
+        assert ref_ex.tombstones_dropped == 1u64
+        assert ref_ex.lthash == expected_lt
+
+        let zst_path = tmp.join("snap-dedup.tar.zst")?
+        std.sys.Fs.write(zst_path, zst_bytes)?
+        let raw_path = tmp.join("snap-dedup.tar")?
+        std.sys.Fs.write(raw_path, raw_tar)?
+
+        // Run with threads = 1 (raw tar via fastload_accounts_only_streaming) and threads = 4 (zstd via fastload_file_streaming)
+        let thread_counts: [u64; 2] = [1u64, 4u64]
+        for ti in 0u64..2u64 {
+            let nt = thread_counts[ti]
+            let db_dir = tmp.join("db_$ti")?
+            let work_tmp = tmp.join("tmp_$ti")?
+            let store = accounts.AccountStore.open(db_dir)?
+            let cfg = StreamFastloadConfig {
+                threads: nt,
+                tmp_dir: work_tmp.clone(),
+                max_unpacked_bytes: std.u64.MAX,
+            }
+            let rep = if ti == 0u64 {
+                fastload_accounts_only_streaming(raw_path, mut store, cfg)?
+            } else {
+                let mem_idx = index.IndexStore.new_in_memory()
+                fastload_file_streaming(zst_path, mut store, mut mem_idx, cfg)?
+            }
+
+            assert rep.slot == slot
+            assert rep.accounts_loaded == 5u64
+            assert rep.records_parsed == 12u64
+            assert rep.tombstones_dropped == 1u64
+            assert rep.lthash == expected_lt
+            assert rep.capitalization == expected_cap
+            assert rep.peak_tmp_bytes > 0u64
+            assert !std.sys.Fs.exists(work_tmp)?
+
+            // Verify persisted AccountStore matches reference 100% AND reopens cleanly from disk!
+            assert store.exact_slot() == slot
+            assert store.lthash() == expected_lt
+            assert store.verify_full_lthash()? == expected_lt
+            assert store.get(k_killed)?.is_none()
+            for ai in 0u64..ref_ex.accounts.len() {
+                let rk = ref_ex.accounts[ai].0
+                let ra = ref_ex.accounts[ai].1
+                let .Some(got) = store.get(rk)? else { assert false; return }
+                assert accounts.stored_account_eq(got, ra)
+            }
+
+            let reopened = accounts.AccountStore.open(db_dir)?
+            assert reopened.exact_slot() == slot
+            assert reopened.verify_full_lthash()? == expected_lt
+        }
+    }
+}
+
+test "fastload external merge-sort (> threshold) handles cross-run dedup, tombstones, and >256KiB large account" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_stream_extsort")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let slot: u64 = 520_000_000u64
+        // Force ALL 12 keys into the SAME shard 0 (`bytes[0] == 0, bytes[1] < 64`) so one shard triggers multi-run external sort!
+        let ks: Vec<codec.Key> = []
+        for i in 0u64..12u64 {
+            let b: [u8; 32] = [0u8; 32]
+            b[0] = 0u8
+            b[1] = 0u8
+            b[2] = (i + 1u64).to_u8()
+            b[31] = (i * 13u64 + 7u64).to_u8()
+            ks.push(codec.Key { bytes: b })
+        }
+
+        // Large 300 KiB payload (> 256 KiB SHARD_SPILL_BUF_CAP) exercising direct-write bypass!
+        let big_payload: Vec<u8> = Vec.with_capacity_u8(300_000u64)
+        for j in 0u64..300_000u64 {
+            big_payload.push(((j * 17u64 + 3u64) & 0xffu64).to_u8())
+        }
+
+        // Interleave older and newer versions across 3 AppendVec files so duplicates land in DIFFERENT runs!
+        let av1 = std.bytes.Bytes.with_capacity(4096u64)
+        for i in 0u64..12u64 {
+            let payload: Vec<u8> = Vec.filled<u8>(80u64, (i + 1u64).to_u8())
+            av1.push_bytes(encode_appendvec_record(1u64, ks[i], 1000u64 + i, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], payload.view_of()).view_of())
+        }
+
+        // Newer label=200: kill ks[3] with tombstone, update ks[5] with 300 KiB payload, update ks[1]
+        let av2 = std.bytes.Bytes.with_capacity(320_000u64)
+        av2.push_bytes(encode_appendvec_record(2u64, ks[3], 0u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+        av2.push_bytes(encode_appendvec_record(2u64, ks[5], 55_555u64, 0u64, codec.BPF_LOADER_UPGRADEABLE, true, [0u8; 32], big_payload.view_of()).view_of())
+        av2.push_bytes(encode_appendvec_record(2u64, ks[1], 11_111u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"updated-k1").view_of())
+
+        // Even newer label=300: resurrect ks[7] after killing it in av1/av2? Put tombstone in av2 and live in av3!
+        av2.push_bytes(encode_appendvec_record(2u64, ks[7], 0u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+        let av3 = std.bytes.Bytes.with_capacity(512u64)
+        av3.push_bytes(encode_appendvec_record(3u64, ks[7], 77_777u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"reborn-k7").view_of())
+
+        // Build expected LtHash and capitalization
+        let expected_specs: Vec<TestAcctSpec> = []
+        for i in 0u64..12u64 {
+            if i == 3u64 { continue } // killed
+            if i == 1u64 {
+                expected_specs.push(TestAcctSpec { key: ks[1], lamports: 11_111u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: std.bytes.of_str("updated-k1") })
+            } else if i == 5u64 {
+                expected_specs.push(TestAcctSpec { key: ks[5], lamports: 55_555u64, owner: codec.BPF_LOADER_UPGRADEABLE, executable: true, rent_epoch: std.u64.MAX, data: big_payload.clone() })
+            } else if i == 7u64 {
+                expected_specs.push(TestAcctSpec { key: ks[7], lamports: 77_777u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: std.bytes.of_str("reborn-k7") })
+            } else {
+                expected_specs.push(TestAcctSpec { key: ks[i], lamports: 1000u64 + i, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: Vec.filled<u8>(80u64, (i + 1u64).to_u8()) })
+            }
+        }
+        let (expected_lt, expected_cap) = compute_specs_lthash_and_cap(expected_specs.view_of())
+        let manifest_bytes = make_manifest_bytes(slot, expected_cap, .Some(hash.LtHash { limbs: expected_lt.limbs }), false)
+
+        let files: Vec<(str, Vec<u8>)> = []
+        files.push(("accounts/100.1", av1.into_vec()))
+        files.push(("accounts/200.2", av2.into_vec()))
+        files.push(("accounts/300.3", av3.into_vec()))
+        let raw_tar = build_snapshot_tar(slot, manifest_bytes.view_of(), .None, files.view_of())
+        let zst_bytes = pack.zstd_compress(raw_tar.view_of(), 1)?
+
+        let snap_path = tmp.join("snap-extsort.tar.zst")?
+        std.sys.Fs.write(snap_path, zst_bytes)?
+
+        let db_dir = tmp.join("db_ext")?
+        let work_tmp = tmp.join("tmp_ext")?
+        let store = accounts.AccountStore.open(db_dir)?
+        let cfg = StreamFastloadConfig {
+            threads: 2u64,
+            tmp_dir: work_tmp.clone(),
+            max_unpacked_bytes: std.u64.MAX,
+        }
+
+        // Force external merge-sort with tiny 4 KiB threshold & 4 KiB runs!
+        let (rep, _, _) = fastload_streaming_core(
+            snap_path,
+            mut store,
+            false,
+            "",
+            [],
+            cfg,
+            4096u64,
+            4096u64,
+            false,
+        )?
+
+        assert rep.slot == slot
+        assert rep.accounts_loaded == 11u64
+        assert rep.records_parsed == 17u64
+        assert rep.tombstones_dropped == 1u64
+        assert rep.lthash == expected_lt
+        assert rep.capitalization == expected_cap
+        assert !std.sys.Fs.exists(work_tmp)?
+        assert store.verify_full_lthash()? == expected_lt
+        assert store.get(ks[3])?.is_none()
+
+        let .Some(got5) = store.get(ks[5])? else { assert false; return }
+        assert got5.lamports == 55_555u64 && got5.executable && got5.data.len() == 300_000u64
+        assert std.bytes.eq(got5.data.view_of(), big_payload.view_of())
+        let .Some(got7) = store.get(ks[7])? else { assert false; return }
+        assert got7.lamports == 77_777u64 && std.bytes.eq(got7.data.view_of(), b"reborn-k7")
+    }
+}
+
+test "fastload_file_streaming rejects tampered/corrupt archives with ZERO side effects, no orphan bsba, and full tmp cleanup" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_stream_rollback")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let db_dir = tmp.join("db")?
+        let store = accounts.AccountStore.open(db_dir)?
+
+        // 1. Load honest base snapshot at slot 1000 (generation 1).
+        let k1 = test_key(0x20, 1)
+        let k2 = test_key(0x80, 2)
+        let specs_1000: Vec<TestAcctSpec> = []
+        specs_1000.push(make_test_acct(0x20, 1, 10_000u64, codec.SYSTEM_PROGRAM_ID, false, b"honest-1"))
+        specs_1000.push(make_test_acct(0x80, 2, 20_000u64, codec.SYSTEM_PROGRAM_ID, false, b"honest-2"))
+        let (lt_1000, cap_1000) = compute_specs_lthash_and_cap(specs_1000.view_of())
+        let man_1000 = make_manifest_bytes(1000u64, cap_1000, .Some(hash.LtHash { limbs: lt_1000.limbs }), false)
+        let av_1000 = std.bytes.Bytes.with_capacity(1024u64)
+        av_1000.push_bytes(encode_appendvec_record(1u64, k1, 10_000u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"honest-1").view_of())
+        av_1000.push_bytes(encode_appendvec_record(2u64, k2, 20_000u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"honest-2").view_of())
+        let files_1000: Vec<(str, Vec<u8>)> = [("accounts/1000.0", av_1000.into_vec())]
+        let zst_1000 = pack.zstd_compress(build_snapshot_tar(1000u64, man_1000.view_of(), .None, files_1000.view_of()).view_of(), 1)?
+        let p_1000 = tmp.join("snap-1000.tar.zst")?
+        std.sys.Fs.write(p_1000, zst_1000)?
+
+        let tmp1 = tmp.join("tmp1")?
+        let rep1 = fastload_accounts_only_streaming(p_1000, mut store, StreamFastloadConfig { threads: 2u64, tmp_dir: tmp1.clone(), max_unpacked_bytes: std.u64.MAX })?
+        assert rep1.slot == 1000u64
+        assert count_bsba_gen_files(db_dir, "_g00000001.bsba") == 2u64
+
+        // 2. Construct slot-2000 snapshot with 1-bit flipped payload (LtHash mismatch!)
+        let av_bad = std.bytes.Bytes.with_capacity(1024u64)
+        av_bad.push_bytes(encode_appendvec_record(1u64, k1, 10_000u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"ionest-1").view_of()) // 1 bit flipped!
+        av_bad.push_bytes(encode_appendvec_record(2u64, k2, 20_000u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"honest-2").view_of())
+        let man_2000_expected = make_manifest_bytes(2000u64, cap_1000, .Some(hash.LtHash { limbs: lt_1000.limbs }), false)
+        let files_bad: Vec<(str, Vec<u8>)> = [("accounts/2000.0", av_bad.into_vec())]
+        let zst_bad = pack.zstd_compress(build_snapshot_tar(2000u64, man_2000_expected.view_of(), .None, files_bad.view_of()).view_of(), 1)?
+        let p_bad = tmp.join("snap-2000-bad.tar.zst")?
+        std.sys.Fs.write(p_bad, zst_bad)?
+
+        let tmp_bad = tmp.join("tmp_bad")?
+        let r_bad = try fastload_accounts_only_streaming(p_bad, mut store, StreamFastloadConfig { threads: 4u64, tmp_dir: tmp_bad.clone(), max_unpacked_bytes: std.u64.MAX })
+        assert r_bad is .Err(.HashMismatch { .. })
+        // ZERO side effects: store still at slot 1000, zero generation-2 orphan .bsba files, tmp_dir deleted!
+        assert store.exact_slot() == 1000u64
+        assert store.lthash() == lt_1000
+        assert store.verify_full_lthash()? == lt_1000
+        assert count_bsba_gen_files(db_dir, "_g00000002.bsba") == 0u64
+        assert !std.sys.Fs.exists(tmp_bad)?
+
+        // 3. Capitalization mismatch (LtHash matches, manifest capitalization lies!)
+        let man_bad_cap = make_manifest_bytes(2000u64, cap_1000 + 1u64, .Some(hash.LtHash { limbs: lt_1000.limbs }), false)
+        let zst_bad_cap = pack.zstd_compress(build_snapshot_tar(2000u64, man_bad_cap.view_of(), .None, files_1000.view_of()).view_of(), 1)?
+        let p_bad_cap = tmp.join("snap-2000-badcap.tar.zst")?
+        std.sys.Fs.write(p_bad_cap, zst_bad_cap)?
+        let tmp_cap = tmp.join("tmp_cap")?
+        let r_cap = try fastload_accounts_only_streaming(p_bad_cap, mut store, StreamFastloadConfig { threads: 2u64, tmp_dir: tmp_cap.clone(), max_unpacked_bytes: std.u64.MAX })
+        assert r_cap is .Err(.CorruptArchive { .. })
+        assert store.exact_slot() == 1000u64
+        assert count_bsba_gen_files(db_dir, "_g00000002.bsba") == 0u64
+        assert !std.sys.Fs.exists(tmp_cap)?
+
+        // 4. Full end-to-end streaming load with disk-backed IndexStore commits cleanly and removes tmp_dir!
+        let idx_dir = tmp.join("idx_dir")?
+        let disk_idx = index.IndexStore.open(idx_dir)?
+        let tmp_idx_ok = tmp.join("tmp_idx_ok")?
+        let rep_ok = fastload_file_streaming(
+            p_1000,
+            mut store,
+            mut disk_idx,
+            StreamFastloadConfig { threads: 2u64, tmp_dir: tmp_idx_ok.clone(), max_unpacked_bytes: std.u64.MAX },
+        )?
+        assert rep_ok.slot == 1000u64
+        assert rep_ok.lthash == lt_1000
+        assert store.exact_slot() == 1000u64
+        assert disk_idx.slot == 1000u64
+        assert !std.sys.Fs.exists(tmp_idx_ok)?
+    }
+}
+
+test "Phase B emits exact 40-byte and 48-byte index spill records" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_stream_idxspills")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let slot: u64 = 530_000_000u64
+        let k_sys = make_seeded_key(1u64)
+        let k_tok = make_seeded_key(2u64)
+        let k_stake = make_seeded_key(3u64)
+        let k_closed_tok = make_seeded_key(4u64)
+
+        let mint = make_seeded_key(101u64)
+        let owner = make_seeded_key(102u64)
+        let delegate = make_seeded_key(103u64)
+        let staker = make_seeded_key(201u64)
+        let withdrawer = make_seeded_key(202u64)
+        let voter = make_seeded_key(203u64)
+
+        let tok_data = make_spl_token_data(mint, owner, 987_654_321u64, .Some(delegate))
+        let stake_data = make_stake_data(staker, withdrawer, voter)
+
+        let specs: Vec<TestAcctSpec> = []
+        specs.push(TestAcctSpec { key: k_sys, lamports: 1_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: [] })
+        specs.push(TestAcctSpec { key: k_tok, lamports: 2_039_280u64, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: tok_data.clone() })
+        specs.push(TestAcctSpec { key: k_stake, lamports: 5_000_000u64, owner: codec.STAKE_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: stake_data.clone() })
+        let (lt, cap) = compute_specs_lthash_and_cap(specs.view_of())
+
+        let av = std.bytes.Bytes.with_capacity(2048u64)
+        av.push_bytes(encode_appendvec_record(1u64, k_sys, 1_000u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+        av.push_bytes(encode_appendvec_record(2u64, k_tok, 2_039_280u64, 0u64, codec.SPL_TOKEN_PROGRAM_ID, false, [0u8; 32], tok_data.view_of()).view_of())
+        av.push_bytes(encode_appendvec_record(3u64, k_stake, 5_000_000u64, 0u64, codec.STAKE_PROGRAM_ID, false, [0u8; 32], stake_data.view_of()).view_of())
+        // Closed token tombstone MUST NOT emit any index spill record!
+        av.push_bytes(encode_appendvec_record(4u64, k_closed_tok, 0u64, 0u64, codec.SPL_TOKEN_PROGRAM_ID, false, [0u8; 32], tok_data.view_of()).view_of())
+
+        let man = make_manifest_bytes(slot, cap, .Some(hash.LtHash { limbs: lt.limbs }), false)
+        let files: Vec<(str, Vec<u8>)> = [("accounts/530000000.0", av.into_vec())]
+        let zst = pack.zstd_compress(build_snapshot_tar(slot, man.view_of(), .None, files.view_of()).view_of(), 1)?
+        let snap_path = tmp.join("snap-idx.tar.zst")?
+        std.sys.Fs.write(snap_path, zst)?
+
+        let db_dir = tmp.join("db_idx")?
+        let work_tmp = tmp.join("tmp_idx")?
+        let store = accounts.AccountStore.open(db_dir)?
+        let cfg = StreamFastloadConfig { threads: 4u64, tmp_dir: work_tmp.clone(), max_unpacked_bytes: std.u64.MAX }
+
+        let (rep, _, _) = fastload_streaming_core(
+            snap_path,
+            mut store,
+            true,
+            "",
+            [],
+            cfg,
+            DEFAULT_EXT_SORT_THRESHOLD,
+            DEFAULT_EXT_RUN_BYTES,
+            true, // keep tmp_dir so we can inspect exact binary spill files!
+        )?
+        assert rep.accounts_loaded == 3u64
+        assert rep.tombstones_dropped == 1u64
+
+        let idx_spills = std.path.join(work_tmp, "idx_spills")
+        let tok_p8 = index.key_prefix8(k_tok)
+        let stake_p8 = index.key_prefix8(k_stake)
+
+        // Family 0 (owner_tokens): 40 bytes = owner[32] || tok_p8_le[8]
+        let f0_path = idx_spill_path(idx_spills, index.INDEX_FAMILY_OWNER, index.index_shard_of_key(owner))
+        let f0 = std.sys.Fs.read(f0_path)?
+        assert f0.len() == 40u64
+        assert copy_key_at(f0.view_of(), 0u64) == owner
+        assert std.bytes.load_u64_le(f0.view_of(), 32u64) == tok_p8
+
+        // Family 1 (delegate_tokens): 40 bytes = delegate[32] || tok_p8_le[8]
+        let f1_path = idx_spill_path(idx_spills, index.INDEX_FAMILY_DELEGATE, index.index_shard_of_key(delegate))
+        let f1 = std.sys.Fs.read(f1_path)?
+        assert f1.len() == 40u64
+        assert copy_key_at(f1.view_of(), 0u64) == delegate
+        assert std.bytes.load_u64_le(f1.view_of(), 32u64) == tok_p8
+
+        // Family 2 (program_accounts): SPL_TOKEN_PROGRAM_ID and STAKE_PROGRAM_ID (NOT SYSTEM_PROGRAM_ID!)
+        let f2_tok_path = idx_spill_path(idx_spills, index.INDEX_FAMILY_PROGRAM, index.index_shard_of_key(codec.SPL_TOKEN_PROGRAM_ID))
+        let f2_tok = std.sys.Fs.read(f2_tok_path)?
+        assert f2_tok.len() >= 40u64 && (f2_tok.len() % 40u64) == 0u64
+        let saw_tok_prog = false
+        let off: u64 = 0u64
+        while off < f2_tok.len() {
+            if copy_key_at(f2_tok.view_of(), off) == codec.SPL_TOKEN_PROGRAM_ID && std.bytes.load_u64_le(f2_tok.view_of(), off + 32u64) == tok_p8 {
+                saw_tok_prog = true
+            }
+            off += 40u64
+        }
+        assert saw_tok_prog
+
+        // Family 3 (mint_holders): 48 bytes = mint[32] || amount_u64_le[8] || tok_p8_le[8]
+        let f3_path = idx_spill_path(idx_spills, index.INDEX_FAMILY_MINT, index.index_shard_of_key(mint))
+        let f3 = std.sys.Fs.read(f3_path)?
+        assert f3.len() == 48u64
+        assert copy_key_at(f3.view_of(), 0u64) == mint
+        assert std.bytes.load_u64_le(f3.view_of(), 32u64) == 987_654_321u64
+        assert std.bytes.load_u64_le(f3.view_of(), 40u64) == tok_p8
+
+        // Family 4 (fields): all 3 fixed-offset stake keys (`field_list_keys_for_account`)
+        let expected_fks = index.field_list_keys_for_account(codec.STAKE_PROGRAM_ID, stake_data.view_of())
+        assert expected_fks.len() == 3u64
+        for fi in 0u64..expected_fks.len() {
+            let fk = expected_fks[fi]
+            let f4_path = idx_spill_path(idx_spills, index.INDEX_FAMILY_FIELDS, index.index_shard_of_key(fk))
+            let f4 = std.sys.Fs.read(f4_path)?
+            assert f4.len() >= 40u64 && (f4.len() % 40u64) == 0u64
+            let found_fk = false
+            let p: u64 = 0u64
+            while p < f4.len() {
+                if copy_key_at(f4.view_of(), p) == fk && std.bytes.load_u64_le(f4.view_of(), p + 32u64) == stake_p8 {
+                    found_fk = true
+                }
+                p += 40u64
+            }
+            assert found_fk
+        }
+
+        // Verify full end-to-end Phase A..E (`fastload_file_streaming`) builds real disk-backed BSIX v2 shards,
+        // cleans up tmp_dir, survives IndexStore.open reopen, and answers owner/delegate/mint/program/field queries!
+        let db2 = tmp.join("db_idx_ok")?
+        let idx2_dir = tmp.join("idx_ok")?
+        let store2 = accounts.AccountStore.open(db2)?
+        let disk_idx2 = index.IndexStore.open(idx2_dir)?
+        let tmp_ok = tmp.join("tmp_idx_ok")?
+        let rep2 = fastload_file_streaming(
+            snap_path,
+            mut store2,
+            mut disk_idx2,
+            StreamFastloadConfig { threads: 4u64, tmp_dir: tmp_ok.clone(), max_unpacked_bytes: std.u64.MAX },
+        )?
+        assert rep2.slot == slot
+        assert rep2.accounts_loaded == 3u64
+        assert rep2.lthash == lt
+        assert store2.exact_slot() == slot
+        assert disk_idx2.slot == slot
+        assert !std.sys.Fs.exists(tmp_ok)?
+
+        let reopened_idx = index.IndexStore.open(idx2_dir)?
+        let by_owner = reopened_idx.tokens_by_owner(store2, owner, .None, .None)?
+        assert by_owner.len() == 1u64 && by_owner[0].0 == k_tok
+        let by_del = reopened_idx.tokens_by_delegate(store2, delegate, .None, .None)?
+        assert by_del.len() == 1u64 && by_del[0].0 == k_tok
+        let by_mint = reopened_idx.holders_by_mint(store2, mint, 10u64)?
+        assert by_mint.len() == 1u64 && by_mint[0].0 == k_tok && by_mint[0].1 == 987_654_321u64
+        let (stake_rows, _) = reopened_idx.program_accounts(store2, index.ProgramQuery {
+            program: codec.STAKE_PROGRAM_ID,
+            filters: [index.AccountFilter.Memcmp { offset: 12u64, bytes: staker.bytes.to_vec() }],
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .None,
+        })?
+        assert stake_rows.len() == 1u64 && stake_rows[0].0 == k_stake
+    }
+}
+
+test "stream_incremental_layer_file and stream_incremental_layer_file_filtered: fingerprint parity, skipping, listed_keys, and LtHash" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_stream_layer")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        // 1. Verify zero-alloc `compute_account_fingerprint_slice` is bit-for-bit identical to `accounts.compute_account_fingerprint`!
+        let seed: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+        let scratch = std.bytes.Bytes.with_capacity(256u64)
+        let fk1 = make_seeded_key(777u64)
+        let acc_live = codec.StoredAccount { lamports: 42_000u64, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: true, rent_epoch: 123u64, data: std.bytes.of_str("fp-parity-test") }
+        assert compute_account_fingerprint_slice(seed, fk1, 42_000u64, codec.SPL_TOKEN_PROGRAM_ID, true, 123u64, b"fp-parity-test", mut scratch)
+            == accounts.compute_account_fingerprint(seed, fk1, .Some(accounts.clone_stored_account(acc_live)))
+        let acc_empty = codec.StoredAccount { lamports: 1u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: [] }
+        assert compute_account_fingerprint_slice(seed, fk1, 1u64, codec.SYSTEM_PROGRAM_ID, false, std.u64.MAX, [], mut scratch)
+            == accounts.compute_account_fingerprint(seed, fk1, .Some(accounts.clone_stored_account(acc_empty)))
+        assert compute_account_fingerprint_slice(seed, fk1, 0u64, codec.SYSTEM_PROGRAM_ID, false, 0u64, [], mut scratch)
+            == accounts.compute_account_fingerprint(seed, fk1, .None)
+
+        // 2. Load base snapshot at slot 1000 into AccountStore.
+        let base_slot: u64 = 1000u64
+        let s1: u64 = 1300u64
+        let s2: u64 = 1600u64
+
+        let k1 = test_key(0x10, 1)
+        let k2 = test_key(0x20, 2)
+        let k3 = test_key(0x30, 3)
+        let k4 = test_key(0x40, 4)
+        let k5 = test_key(0x50, 5)
+        let k6 = test_key(0x60, 6)
+
+        let base_specs: Vec<TestAcctSpec> = [
+            make_test_acct(0x10, 1, 1_000u64, codec.SYSTEM_PROGRAM_ID, false, b"k1-base"),
+            make_test_acct(0x20, 2, 2_000u64, codec.SYSTEM_PROGRAM_ID, false, b"k2-base"),
+            make_test_acct(0x30, 3, 3_000u64, codec.SYSTEM_PROGRAM_ID, false, b"k3-base"),
+            make_test_acct(0x40, 4, 4_000u64, codec.SYSTEM_PROGRAM_ID, false, b"k4-base"),
+        ]
+        let (base_lt, base_cap) = compute_specs_lthash_and_cap(base_specs.view_of())
+        let base_av = std.bytes.Bytes.with_capacity(2048u64)
+        for i in 0u64..base_specs.len() {
+            let a = base_specs[i]
+            base_av.push_bytes(encode_appendvec_record(1u64, a.key, a.lamports, 0u64, a.owner, a.executable, [0u8; 32], a.data.view_of()).view_of())
+        }
+        let base_man = make_manifest_bytes(base_slot, base_cap, .Some(hash.LtHash { limbs: base_lt.limbs }), false)
+        let base_files: Vec<(str, Vec<u8>)> = [("accounts/1000.0", base_av.into_vec())]
+        let base_zst = pack.zstd_compress(build_snapshot_tar(base_slot, base_man.view_of(), .None, base_files.view_of()).view_of(), 1)?
+        let base_path = tmp.join("base-1000.tar.zst")?
+        std.sys.Fs.write(base_path, base_zst)?
+
+        let db_dir = tmp.join("db_layer")?
+        let store = accounts.AccountStore.open(db_dir)?
+        let _ = fastload_accounts_only_streaming(base_path, mut store, StreamFastloadConfig { threads: 2u64, tmp_dir: tmp.join("tmp_base")?, max_unpacked_bytes: std.u64.MAX })?
+        assert store.exact_slot() == base_slot
+
+        // 3. Layer 1 (1000 -> 1300): update k1, k2, k3; close k4; create k5. (Plus stale duplicate of k1 in earlier AppendVec!)
+        let lt_1300 = hash.LtHash { limbs: base_lt.limbs }
+        lt_1300.sub_account(k1.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_000u64, false, b"k1-base")
+        lt_1300.sub_account(k2.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 2_000u64, false, b"k2-base")
+        lt_1300.sub_account(k3.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 3_000u64, false, b"k3-base")
+        lt_1300.sub_account(k4.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 4_000u64, false, b"k4-base")
+        lt_1300.add_account(k1.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_100u64, false, b"k1-s1")
+        lt_1300.add_account(k2.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 2_200u64, false, b"k2-s1")
+        lt_1300.add_account(k3.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 3_300u64, false, b"k3-s1")
+        lt_1300.add_account(k5.bytes, codec.SPL_TOKEN_PROGRAM_ID.bytes, 5_500u64, false, b"k5-s1")
+
+        let l1_av_old = encode_appendvec_record(1u64, k1, 1_050u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"k1-stale")
+        let l1_av_new = std.bytes.Bytes.with_capacity(2048u64)
+        l1_av_new.push_bytes(encode_appendvec_record(2u64, k1, 1_100u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"k1-s1").view_of())
+        l1_av_new.push_bytes(encode_appendvec_record(2u64, k2, 2_200u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"k2-s1").view_of())
+        l1_av_new.push_bytes(encode_appendvec_record(2u64, k3, 3_300u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"k3-s1").view_of())
+        l1_av_new.push_bytes(encode_appendvec_record(2u64, k4, 0u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+        l1_av_new.push_bytes(encode_appendvec_record(2u64, k5, 5_500u64, 0u64, codec.SPL_TOKEN_PROGRAM_ID, false, [0u8; 32], b"k5-s1").view_of())
+
+        let bh = test_key(0xaa, 1)
+        let sc1 = make_status_cache_bytes(s1, bh, [0x11u8; 20], [0x22u8; 20])
+        let man1 = make_manifest_bytes(s1, 1_100u64 + 2_200u64 + 3_300u64 + 5_500u64, .Some(hash.LtHash { limbs: lt_1300.limbs }), false)
+        let l1_files: Vec<(str, Vec<u8>)> = [("accounts/1100.0", move l1_av_old), ("accounts/1300.1", l1_av_new.into_vec())]
+        let l1_zst = pack.zstd_compress(build_snapshot_tar(s1, man1.view_of(), .Some(move sc1), l1_files.view_of()).view_of(), 1)?
+        let l1_path = tmp.join("inc-1000-1300.tar.zst")?
+        std.sys.Fs.write(l1_path, l1_zst.clone())?
+
+        // Verify unfiltered `stream_incremental_layer_file` matches `extract_incremental_layer_full`!
+        let ref_l1 = extract_incremental_layer_full(l1_zst.view_of(), base_slot)?
+        let l1_tmp = tmp.join("tmp_l1")?
+        let stream_l1 = stream_incremental_layer_file(l1_path, base_slot, l1_tmp.clone())?
+        assert !std.sys.Fs.exists(l1_tmp)?
+        assert stream_l1.version == ref_l1.version
+        assert stream_l1.manifest.slot == s1
+        assert stream_l1.status_cache.len() == 2u64
+        assert stream_l1.total_records_parsed == ref_l1.total_records_parsed
+        assert stream_l1.closed_count == 1u64
+        assert stream_l1.appendvec_files == 2u64
+        assert stream_l1.batch.changes.len() == 5u64
+        for i in 0u64..5u64 {
+            assert stream_l1.batch.changes[i].key == ref_l1.batch.changes[i].key
+            assert accounts.option_account_eq(stream_l1.batch.changes[i].account, ref_l1.batch.changes[i].account)
+        }
+
+        // Stale base_slot rejected and tmp_dir cleaned up!
+        let stale_tmp = tmp.join("tmp_stale")?
+        assert (try stream_incremental_layer_file(l1_path, s1, stale_tmp.clone())) is .Err(.CorruptArchive { .. })
+        assert !std.sys.Fs.exists(stale_tmp)?
+
+        // Apply Layer 1 via filtered API (empty fp_entries -> 0 skips, records 5 next_fps & 5 listed_keys)
+        let fp_seed = store.fingerprint_seed()
+        let l1_res = stream_incremental_layer_file_filtered(
+            l1_path,
+            base_slot,
+            fp_seed,
+            store.fingerprint_slot(),
+            move store.fingerprint_entries_clone(),
+            tmp.join("tmp_l1_f")?,
+        )?
+        assert l1_res.fp_skips == 0u64
+        assert l1_res.listed_keys.len() == 5u64
+        assert l1_res.next_fps.len() == 5u64
+        assert l1_res.layer.batch.changes.len() == 5u64
+
+        let apply1 = store.apply_layer(l1_res.layer.batch)?
+        assert apply1.slot == s1
+        assert store.lthash() == lt_1300
+
+        // 4. Layer 2 (1000 -> 1600):
+        //    - k1, k2, k4 UNCHANGED from slot 1300 (k4 still closed tombstone!) -> MUST BE SKIPPED (`fp_skips == 3`)!
+        //    - k3 MODIFIED (3300 -> 3900)
+        //    - k5 CLOSED (5500 -> 0)
+        //    - k6 CREATED (6600)
+        let lt_1600 = hash.LtHash { limbs: lt_1300.limbs }
+        lt_1600.sub_account(k3.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 3_300u64, false, b"k3-s1")
+        lt_1600.sub_account(k5.bytes, codec.SPL_TOKEN_PROGRAM_ID.bytes, 5_500u64, false, b"k5-s1")
+        lt_1600.add_account(k3.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 3_900u64, false, b"k3-s2")
+        lt_1600.add_account(k6.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 6_600u64, false, b"k6-s2")
+
+        let l2_av = std.bytes.Bytes.with_capacity(2048u64)
+        l2_av.push_bytes(encode_appendvec_record(3u64, k1, 1_100u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"k1-s1").view_of())
+        l2_av.push_bytes(encode_appendvec_record(3u64, k2, 2_200u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"k2-s1").view_of())
+        l2_av.push_bytes(encode_appendvec_record(3u64, k3, 3_900u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"k3-s2").view_of())
+        l2_av.push_bytes(encode_appendvec_record(3u64, k4, 0u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+        l2_av.push_bytes(encode_appendvec_record(3u64, k5, 0u64, 0u64, codec.SPL_TOKEN_PROGRAM_ID, false, [0u8; 32], []).view_of())
+        l2_av.push_bytes(encode_appendvec_record(3u64, k6, 6_600u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"k6-s2").view_of())
+
+        let man2 = make_manifest_bytes(s2, 1_100u64 + 2_200u64 + 3_900u64 + 6_600u64, .Some(hash.LtHash { limbs: lt_1600.limbs }), false)
+        let l2_files: Vec<(str, Vec<u8>)> = [("accounts/1600.0", l2_av.into_vec())]
+        let l2_zst = pack.zstd_compress(build_snapshot_tar(s2, man2.view_of(), .None, l2_files.view_of()).view_of(), 1)?
+        let l2_path = tmp.join("inc-1000-1600.tar.zst")?
+        std.sys.Fs.write(l2_path, l2_zst)?
+
+        let l2_tmp = tmp.join("tmp_l2_f")?
+        let l2_res = stream_incremental_layer_file_filtered(
+            l2_path,
+            base_slot,
+            store.fingerprint_seed(),
+            store.fingerprint_slot(),
+            move store.fingerprint_entries_clone(),
+            l2_tmp.clone(),
+        )?
+        assert !std.sys.Fs.exists(l2_tmp)?
+        // 3 unchanged accounts (k1, k2, k4) skipped; ALL 6 keys preserved in `listed_keys` and `next_fps`!
+        assert l2_res.fp_skips == 3u64
+        assert l2_res.listed_keys.len() == 6u64
+        assert l2_res.listed_keys[0] == k1
+        assert l2_res.listed_keys[1] == k2
+        assert l2_res.listed_keys[2] == k3
+        assert l2_res.listed_keys[3] == k4
+        assert l2_res.listed_keys[4] == k5
+        assert l2_res.listed_keys[5] == k6
+        assert l2_res.next_fps.len() == 6u64
+        // ONLY the 3 changed/closed/created accounts (k3, k5, k6) retained in `batch.changes`!
+        assert l2_res.layer.batch.changes.len() == 3u64
+        assert l2_res.layer.batch.changes[0].key == k3 && l2_res.layer.batch.changes[0].account.is_some()
+        assert l2_res.layer.batch.changes[1].key == k5 && l2_res.layer.batch.changes[1].account.is_none()
+        assert l2_res.layer.batch.changes[2].key == k6 && l2_res.layer.batch.changes[2].account.is_some()
+
+        // Stale fp_slot (< base_slot) must NOT skip anything!
+        let stale_fp_res = stream_incremental_layer_file_filtered(
+            l2_path,
+            base_slot,
+            store.fingerprint_seed(),
+            base_slot - 1u64,
+            move store.fingerprint_entries_clone(),
+            tmp.join("tmp_l2_stalefp")?,
+        )?
+        assert stale_fp_res.fp_skips == 0u64
+        assert stale_fp_res.layer.batch.changes.len() == 6u64
+
+        // Apply the filtered Layer 2 batch directly to AccountStore -> exact homomorphic LtHash MUST match!
+        let apply2 = store.apply_layer(l2_res.layer.batch)?
+        assert apply2.slot == s2
+        assert store.lthash() == lt_1600
+        assert store.verify_full_lthash()? == lt_1600
+        assert store.get(k5)?.is_none()
+        let .Some(got_k6) = store.get(k6)? else { assert false; return }
+        assert got_k6.lamports == 6_600u64
+    }
+}
+
+test "fastload_accounts_only_streaming scales cleanly across 4,096 accounts, all 1,024 shards, 256-FD LRU eviction, and 4 threads" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_stream_4k")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let slot: u64 = 540_000_000u64
+        let n_accounts: u64 = 4_096u64
+        let expected_lt = hash.LtHash.identity()
+        let expected_cap: u64 = 0u64
+
+        // Construct 4,096 distinct keys covering ALL 1,024 shards (4 keys per shard!) to exercise
+        // SpillFdCache LRU eviction (> 256 open FDs across 1,024 active shards!).
+        let av0 = std.bytes.Bytes.with_capacity(512_000u64)
+        let av1 = std.bytes.Bytes.with_capacity(512_000u64)
+        let sample_keys: Vec<codec.Key> = []
+        let sample_lamps: Vec<u64> = []
+
+        for sh in 0u64..accounts.BASE_SHARDS {
+            for j in 0u64..4u64 {
+                let idx = sh * 4u64 + j
+                let kb: [u8; 32] = [0u8; 32]
+                kb[0] = (sh >> 2u64).to_u8()
+                kb[1] = (((sh & 3u64) << 6u64) | (j & 63u64)).to_u8()
+                kb[2] = ((idx >> 8u64) & 0xffu64).to_u8()
+                kb[3] = (idx & 0xffu64).to_u8()
+                kb[31] = 0xa5u8
+                let k = codec.Key { bytes: kb }
+                let lamps = 1_000_000u64 + idx * 17u64
+                let data: [u8; 32] = [0u8; 32]
+                std.bytes.store_u64_le_slice(mut data, 0u64, idx)
+                std.bytes.store_u64_le_slice(mut data, 8u64, sh)
+
+                // Write older version into av0 for every 8th key, then winning version into av1.
+                if (idx & 7u64) == 0u64 {
+                    av0.push_bytes(encode_appendvec_record(1u64, k, lamps - 100u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], data).view_of())
+                }
+                av1.push_bytes(encode_appendvec_record(2u64, k, lamps, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], data).view_of())
+
+                expected_cap += lamps
+                expected_lt.add_account(k.bytes, codec.SYSTEM_PROGRAM_ID.bytes, lamps, false, data)
+                if (idx & 255u64) == 0u64 {
+                    sample_keys.push(k)
+                    sample_lamps.push(lamps)
+                }
+            }
+        }
+
+        let man = make_manifest_bytes(slot, expected_cap, .Some(hash.LtHash { limbs: expected_lt.limbs }), false)
+        let files: Vec<(str, Vec<u8>)> = [
+            ("accounts/539999900.0", av0.into_vec()),
+            ("accounts/540000000.1", av1.into_vec()),
+        ]
+        let zst = pack.zstd_compress(build_snapshot_tar(slot, man.view_of(), .None, files.view_of()).view_of(), 1)?
+        let snap_path = tmp.join("snap-4k.tar.zst")?
+        std.sys.Fs.write(snap_path, zst)?
+
+        let db_dir = tmp.join("db_4k")?
+        let work_tmp = tmp.join("tmp_4k")?
+        let store = accounts.AccountStore.open(db_dir)?
+        let rep = fastload_accounts_only_streaming(
+            snap_path,
+            mut store,
+            StreamFastloadConfig { threads: 4u64, tmp_dir: work_tmp.clone(), max_unpacked_bytes: std.u64.MAX },
+        )?
+
+        assert rep.slot == slot
+        assert rep.accounts_loaded == n_accounts
+        assert rep.records_parsed == n_accounts + (n_accounts / 8u64)
+        assert rep.tombstones_dropped == 0u64
+        assert rep.lthash == expected_lt
+        assert rep.capitalization == expected_cap
+        assert rep.peak_tmp_bytes > 0u64
+        assert !std.sys.Fs.exists(work_tmp)?
+        assert store.exact_slot() == slot
+        assert store.verify_full_lthash()? == expected_lt
+
+        for i in 0u64..sample_keys.len() {
+            let .Some(got) = store.get(sample_keys[i])? else { assert false; return }
+            assert got.lamports == sample_lamps[i]
+        }
+    }
+}
+
+test "fastload_accounts_only_streaming handles empty snapshot, real bzip2, hostile archives, symlinks, and max_unpacked_bytes" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_stream_hostile")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        // 1. Zero-capitalization empty snapshot is rejected by bank.parse_manifest with zero side effects & tmp cleanup
+        let empty_slot: u64 = 550_000_000u64
+        let id_lt = hash.LtHash.identity()
+        let empty_man = make_manifest_bytes(empty_slot, 0u64, .Some(hash.LtHash { limbs: id_lt.limbs }), false)
+        let no_files: Vec<(str, Vec<u8>)> = []
+        let empty_zst = pack.zstd_compress(build_snapshot_tar(empty_slot, empty_man.view_of(), .None, no_files.view_of()).view_of(), 1)?
+        let empty_snap_path = tmp.join("empty-snap.tar.zst")?
+        std.sys.Fs.write(empty_snap_path, empty_zst)?
+
+        let db_empty = tmp.join("db_empty")?
+        let tmp_empty = tmp.join("tmp_empty")?
+        let store_empty = accounts.AccountStore.open(db_empty)?
+        let r_empty = try fastload_accounts_only_streaming(
+            empty_snap_path,
+            mut store_empty,
+            StreamFastloadConfig { threads: 4u64, tmp_dir: tmp_empty.clone(), max_unpacked_bytes: std.u64.MAX },
+        )
+        assert r_empty is .Err(.CorruptArchive { .. })
+        assert !std.sys.Fs.exists(tmp_empty)?
+        assert store_empty.exact_slot() == 0u64
+
+        // 2. Real libbz2 (BZh9) snapshot load & 1-bit tamper rejection via streaming file path
+        let (_ref_good, _ref_bad, bz2_lt) = build_bz2_reference_tars()
+        let bz2_good_hex: str = "425a6839314159265359cac7599700033cffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe0069f03ecef6f3ef755bdd37bbcfb5beeaacee745a3229a19346984d19a269e89b4990d3d20f43534c9a6260119a264f44d34c9936a3348c23693353d26134301a13432191b5191a64d3d4c26ca34d31323693d0021e936a60c4daa3d4f4d0d4da34d21ca7a13d0daa6d4f2407a87a27a8f50f46a7a86d4da47a9b5309ea7a989a7a83469e86a6d34d4323269a0d3d40d0f50f50f5320f283434f2323051b41a134cd35368d4f49a60351a7a8687a4c4034d3d4f503d20683a99a236286d264c349b4348cd46218d4da81a6d3443d13263234353268d3119a1334d099a4cd1a0689a69e9a623204c46993d1320335034c4d1e89ea3d0984189808d946464d3269a06504d3131300000002600004c00130009936800d00000000260001300000001300000d000000260004c83a34134d300989800d0d34c8261a0340134c264c980010c003411800d008190f4021b40d2698343401186a626004c0d4c1a27a4d346830000d224f5099a9313d34d47a81a610da4f50069a347a9994d0311a00d00064d3d468d01a06869a00d00d0d0069a06801a0686801a00d03d40c8034001a1a003845e130834439054a02f84647ad9ad664260c292c4e4a601b07c797514b7456ea1e0e1cd89d09905d1c72605fa4185019718464920000847980041698110017b5689018924ca108c09b3a2a772392a043ebc83813f207da9a24c459c85132b83fa5430698573061c73165280e2a13183a939c32978fb83a39a717631063c09048a8ee56752016c90ec6ee189a23e890795fb89c588e61882bf93e242055c64f51f122e1e5964535aeb3775c04bb66abda641b4fcaf999cdcd3fac2cbc6e8aaf565b1fa67d80f3e496a56244bc09c4d5bb731b3a877f163fdb067e7676c2e19a85cf441392b84e42d238d1d4e94b912313eac2834894aa55de5b069cb67586dbfe781f7a8dd8f56ce3f94d9d8d03689658c903f8d28c152028a2823f517de8ef96868ef5f5a1af403a724676500054d50618e70ae0e7f56422c4bd36f65e4b1a2143a5aeeb9ccb123b3abf9e78182cbb53bf53f784a8712810602e712a040ab74dbfe652c5666ed4a993c23d8cc37b1d57864ae016e9a63a584f676a7cf3fddfa6d865559df990cf303e42c5c7d11bbb9940ee5427d51c4ab90a8239db0c2f0bf030f9918c92e90660e4a8b5f3bc44142acdc463c08b122b350c7a3a51bfb0f0a948eb94a2b2b19f239ab957894021719d5b086850a818bf2b99db8f7d4bb99978e462cb71f0247f380235c05e62f85bc41eb85ec8204ebd4e1cc4980dd1c2e5f0d17c97033d699ebcaad6d9bfcb5a721c6518f4d9e31c318ab8a9956efd29afb032d1b5765a61587137235458fb5c7202479652c914118100a29a70fc4600120c408183d62225050c46222a61db5bed4a1ed927d430688b6f6e5a6776dd549b0720976907fe089fcd540c0420b0004b15de49dcd25f60550a12c79471260a44ce05ca0f457ea000bf01c40528f28f9ceb14b40388a12e74e9cd3fc08320f476b3e8f0205972cea541033c0fb2df8309634a3fa10f1f60673cbe1eb2a60e84f915822356de229eb7011c243112a0b50f32e5b56406effa179b2d92a297c633454176ca64dee4fd2301a0ee7552bc039823b2a06bdee6eb801c2542614ed8874d705dc2e0ea2ef8d4d3a94c3dd07449ce304e19a63da429ff7fa80527efcfd5307f34c857402a483806c33659f346592e31a9eb06be015095f5e4afb9ad9a93aa2646bd5c99f65c5a3498405527e330d4bbe3448bf5cd1c8b8c1ad4f04c2ab24e4e7c0b4becd627ec20d65083f31b1bc8502a157c4666e60c27adc0511c26e290a2ea3abf08e91e8714ea0a49b75666301ba3944dd71516f3564fedea41c3f902de7a67f5e118246d094d5f59357f43c09b73b6739918558294280b4cf53b97f2048a460674a11b174157f4c9b17455828a76a72fa9f58740bfd17ed5b59cd44e58fe31a1188df311298538c3142dec75b9d3221949fffd984514ec9002824f59aabe1c6dfc15875a25252b7e103ae8cfe56a9ca6a21028b80b7348bb4680b86d15d9ad2feeb2e8d943ae941d362f02deab558899d56122c93714d0c89547ba9bafaaae95959db85d4d31f8966387167028f67b59d8158a15b99a2b63f9166d0fd989064406d3006e162e9bc404bdcd59bdaef463921c7bd969af4f8a47b16c111faa392587b309b2f57069027e35a91c1169124fde3dde60151ad1b07b2b5a95dcfb415b37d7764a9b3f1694f517c1616177917657cad4ed0b0886e182a7bc0b32690f829388a233afe6000c3c10b3618f30c751c5ccd44ba7e9848d892ae9d4f7a5ca3839be3383377f441589a927d3af94796d59a600bee8c36b56ea3d63008ea5bb636af2c9ee5910924c51cabfa3a5c373959d5e5086a416ffbed90cba9b29aff44c15d413e6839356de80a5f537a5e06b69ef660aaedc64d9d627adee4546a8765e095de8666549731f5533b5cb90e28a62e52e8872d74b5484ec8dfeb6c3da0028c37411798f73d6b0e0d5aea8e72c3220076890189f78ec6aae7249155d305e4f22b6d8f698efafad7d5b748c7c42201d87932bc13ab62c1af2696fe887722e41d51a15592f425eea1b6de50c29952415e508d7361611693bf56d3e641835ca5edd062566ba6ce631109f4f45ce02a085e383b3885a3214500e168b0d84cdb6eb33504c3fe03a84ed6e02363c4575c86b1ff7817f0585e35caf0c719c8d548b86b951b3edce9765ba10736769d6e9dfb2c37525f0e38e040aa52dc79d2811f45beb90259ea82002246bcaece0ee5f444f5f9c1d27996acda90ea80044bcff75691f166c994a9ccb056840a0ec9a8e20e6a69318fe60cfaac2dd354e7debb969e6300792da673f02f4a26f050062f3e31b57c43e1d0e3d57b69c2a168d310d4aeee70ccc44047bb506fc140593ea85a286ec2ca4dc928965a5920202add14fa67ec3647c6517b3822f099d46bd810df63377c6abbcfe49324564fb10e16141d5ce02b709f6f110c5c8baf0e43c7316952c348186b9bf116fa2ae2d826d7ec36295ef645905c39466be2d6d95e584c31c81df0798a520e7a1acce09dc7098aa97ccd33765d65ecf7574bb93fe31e654e426561cbfb32271d8de2b5ed29217531d168c40e2bf73b22aa35a813035c51db4d1c5cf06866df42f9b4273d65164056987ef91a8a5eae4d490650e1842f0f28add68d5ac3ca6e4f58ef96bd7d531b076b28747b6f9ac889043bba4d34b26a3ee7e253a90cd528542916444f85933fcf6c96b95ee699c6007269d3192f790c5bc5de4d91131dadd468ece127942e9c8a44ceb5f26067229ed800975242db17261d146840f50644a3b046214b06a9f86ed1dfa278c4f1022711da11645c74cdaeba385079d5502354f4a8b08dc3ecaccb908dce787ba49dc58992ad60fcc44c41d3a9621fd1a4c1960523585401fceea0f9a3cf294c61f305621c55b72233e3e7041d569f29b21639d95dd51b9f3e8c0b78312574e0c1c468845a86d1f759920f2a56c525094ba922da528ac3ec4b0189ec1513583f59174163278ae5125be7facdd128c93ac2f332a6ab3dbd0a00557377d690ffbaf4e6c3b93c935b367b66841a4467041abea03e3b3f6224f396b51003636cd1927a386171bfd1331bc8675cdc15c82ad292da01003bf510be91c8f89c974275d4ecec32cee11391a87953939447a0b2da18da9c7aa1e07bf69d268e1046cc228f474f34211842a1ae0e3268be6c7a73da6db7b8a4cd3e76e257179d280152a6b9455eea163646db1ce9f8c7cc0831a19062c2c51ebcde422479bebb01df1f32ecf1024d1f9c4f0a006568e32665e233350fa605fad04d2ac28057d219a8bf020d37333a6f96886391829c94304c925124b01229c0737c1a584d190124f625e59d07863dc405324753badccc47dfd916bab2769ac42e497a94f8014051aa797c51a89a7e73687bd218f6ea15126df4f4059c0ca128acb0ebd49a63a3ba853e6d1a773a97fe2ee48a70a121958eb32e0"
+        let bz2_path = tmp.join("snap-777000.tar.bz2")?
+        std.sys.Fs.write(bz2_path, decode_hex_bytes(bz2_good_hex))?
+        let db_bz2 = tmp.join("db_bz2")?
+        let tmp_bz2 = tmp.join("tmp_bz2")?
+        let store_bz2 = accounts.AccountStore.open(db_bz2)?
+        let rep_bz2 = fastload_accounts_only_streaming(
+            bz2_path,
+            mut store_bz2,
+            StreamFastloadConfig { threads: 2u64, tmp_dir: tmp_bz2.clone(), max_unpacked_bytes: std.u64.MAX },
+        )?
+        assert rep_bz2.slot == 777_000u64
+        assert rep_bz2.accounts_loaded == 2u64
+        assert rep_bz2.lthash == bz2_lt
+        assert !std.sys.Fs.exists(tmp_bz2)?
+        assert store_bz2.verify_full_lthash()? == bz2_lt
+
+        // 3. Symlink archive path refused by ReadNonBlockNoFollow!
+        let sym_path = tmp.join("link-snap.tar.zst")?
+        std.sys.Fs.symlink(empty_snap_path, sym_path)?
+        let tmp_sym = tmp.join("tmp_sym")?
+        assert (try fastload_accounts_only_streaming(sym_path, mut store_empty, StreamFastloadConfig { threads: 1u64, tmp_dir: tmp_sym.clone(), max_unpacked_bytes: std.u64.MAX })) is .Err(.Io { .. })
+        assert !std.sys.Fs.exists(tmp_sym)?
+
+        // 4. Empty file, garbage magic, path traversal, tight max_unpacked_bytes, and corrupt AppendVec
+        let zero_path = tmp.join("zero.tar.zst")?
+        std.sys.Fs.write(zero_path, [])?
+        let tmp_zero = tmp.join("tmp_zero")?
+        assert (try fastload_accounts_only_streaming(zero_path, mut store_empty, StreamFastloadConfig { threads: 1u64, tmp_dir: tmp_zero.clone(), max_unpacked_bytes: std.u64.MAX })) is .Err(.CorruptArchive { .. })
+        assert !std.sys.Fs.exists(tmp_zero)?
+
+        let garb_path = tmp.join("garbage.tar.zst")?
+        std.sys.Fs.write(garb_path, std.bytes.of_str("GARBAGE_BYTES_NOT_A_SNAPSHOT"))?
+        let tmp_garb = tmp.join("tmp_garb")?
+        assert (try fastload_accounts_only_streaming(garb_path, mut store_empty, StreamFastloadConfig { threads: 1u64, tmp_dir: tmp_garb.clone(), max_unpacked_bytes: std.u64.MAX })) is .Err(.CorruptArchive { .. })
+        assert !std.sys.Fs.exists(tmp_garb)?
+
+        let trav_tar = std.bytes.Bytes.with_capacity(2048u64)
+        pack.tar_write_entry(mut trav_tar, "../escape.bin", b"nope")
+        pack.tar_finish(mut trav_tar)
+        let trav_path = tmp.join("trav.tar.zst")?
+        std.sys.Fs.write(trav_path, pack.zstd_compress(trav_tar.into_vec().view_of(), 1)?)?
+        let tmp_trav = tmp.join("tmp_trav")?
+        assert (try fastload_accounts_only_streaming(trav_path, mut store_empty, StreamFastloadConfig { threads: 1u64, tmp_dir: tmp_trav.clone(), max_unpacked_bytes: std.u64.MAX })) is .Err(.CorruptArchive { .. })
+        assert !std.sys.Fs.exists(tmp_trav)?
+
+        // Tight max_unpacked_bytes cap enforced cleanly
+        let tmp_cap = tmp.join("tmp_small_cap")?
+        assert (try fastload_accounts_only_streaming(empty_snap_path, mut store_empty, StreamFastloadConfig { threads: 1u64, tmp_dir: tmp_cap.clone(), max_unpacked_bytes: 512u64 })) is .Err(.CorruptArchive { .. })
+        assert !std.sys.Fs.exists(tmp_cap)?
+    }
+}
+
+test "fastload_accounts_only_streaming 16-thread mixed Token+Stake+System stress test (8,192 accounts across 1,024 shards)" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_stream_16t")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let slot: u64 = 560_000_000u64
+        let expected_lt = hash.LtHash.identity()
+        let expected_cap: u64 = 0u64
+        let live_expected: u64 = 0u64
+        let tombstones_expected: u64 = 0u64
+
+        let av = std.bytes.Bytes.with_capacity(2_000_000u64)
+        let mint0 = make_seeded_key(9001u64)
+        let owner0 = make_seeded_key(9002u64)
+        let del0 = make_seeded_key(9003u64)
+        let tok_payload = make_spl_token_data(mint0, owner0, 123_456u64, .Some(del0))
+        let stake_payload = make_stake_data(owner0, del0, mint0)
+
+        for i in 0u64..8_192u64 {
+            let k = make_seeded_key(100_000u64 + i)
+            if (i % 16u64) == 0u64 {
+                // Closed tombstone (512 tombstones)
+                av.push_bytes(encode_appendvec_record(1u64, k, 0u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+                tombstones_expected += 1u64
+            } else if (i % 3u64) == 0u64 {
+                let lamps = 2_039_280u64 + i
+                av.push_bytes(encode_appendvec_record(1u64, k, lamps, 0u64, codec.SPL_TOKEN_PROGRAM_ID, false, [0u8; 32], tok_payload.view_of()).view_of())
+                expected_cap += lamps
+                expected_lt.add_account(k.bytes, codec.SPL_TOKEN_PROGRAM_ID.bytes, lamps, false, tok_payload.view_of())
+                live_expected += 1u64
+            } else if (i % 3u64) == 1u64 {
+                let lamps = 5_000_000u64 + i
+                av.push_bytes(encode_appendvec_record(1u64, k, lamps, 0u64, codec.STAKE_PROGRAM_ID, false, [0u8; 32], stake_payload.view_of()).view_of())
+                expected_cap += lamps
+                expected_lt.add_account(k.bytes, codec.STAKE_PROGRAM_ID.bytes, lamps, false, stake_payload.view_of())
+                live_expected += 1u64
+            } else {
+                let lamps = 1_000_000u64 + i
+                av.push_bytes(encode_appendvec_record(1u64, k, lamps, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+                expected_cap += lamps
+                expected_lt.add_account(k.bytes, codec.SYSTEM_PROGRAM_ID.bytes, lamps, false, [])
+                live_expected += 1u64
+            }
+        }
+
+        let man = make_manifest_bytes(slot, expected_cap, .Some(hash.LtHash { limbs: expected_lt.limbs }), false)
+        let files: Vec<(str, Vec<u8>)> = [("accounts/560000000.0", av.into_vec())]
+        let zst = pack.zstd_compress(build_snapshot_tar(slot, man.view_of(), .None, files.view_of()).view_of(), 1)?
+        let snap_path = tmp.join("snap-8k-16t.tar.zst")?
+        std.sys.Fs.write(snap_path, zst)?
+
+        let db_dir = tmp.join("db_16t")?
+        let work_tmp = tmp.join("tmp_16t")?
+        let store = accounts.AccountStore.open(db_dir)?
+        let rep = fastload_accounts_only_streaming(
+            snap_path,
+            mut store,
+            StreamFastloadConfig.default(work_tmp.clone()), // 16 threads!
+        )?
+
+        assert rep.slot == slot
+        assert rep.accounts_loaded == live_expected
+        assert rep.tombstones_dropped == tombstones_expected
+        assert rep.records_parsed == 8_192u64
+        assert rep.lthash == expected_lt
+        assert rep.capitalization == expected_cap
+        assert rep.peak_tmp_bytes > 0u64
+        assert !std.sys.Fs.exists(work_tmp)?
+        assert store.verify_full_lthash()? == expected_lt
+    }
+}
+
+priv fn read_self_vm_kib() -> (u64, u64) needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/self/status")? } catch { _ => return (0u64, 0u64) }
+    let rss: u64 = 0u64
+    let hwm: u64 = 0u64
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = pos
+        while end < n && bytes[end] != '\n' { end += 1u64 }
+        let line = text[pos..end]
+        let is_rss = line.starts_with("VmRSS:")
+        let is_hwm = line.starts_with("VmHWM:")
+        if is_rss || is_hwm {
+            let p: u64 = 6u64
+            while p < line.len() && (line.byte(p) < '0' || line.byte(p) > '9') { p += 1u64 }
+            let val: u64 = 0u64
+            while p < line.len() && line.byte(p) >= '0' && line.byte(p) <= '9' {
+                val = val * 10u64 + (line.byte(p) - '0').to_u64()
+                p += 1u64
+            }
+            if is_rss { rss = val } else { hwm = val }
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    (rss, hwm)
+}
+
+priv fn generate_mainnet_mix_snapshot_to_file(
+    out_path: str,
+    slot: u64,
+    n_accounts: u64,
+) -> (hash.LtHash, u64, codec.Key, codec.Key, codec.Key) needs { std.sys.Fs } fails { SnapshotError } {
+    let fd = std.sys.Fs.open(out_path, std.sys.OpenHow.ReadWriteCreateTrunc) catch {
+        e => fail io_to_snapshot_error("create bench snap", e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let mega_owner = make_seeded_key(800_001u64)
+    let mega_mint = make_seeded_key(800_002u64)
+    let mega_prog = make_seeded_key(800_003u64)
+    let del0 = make_seeded_key(800_004u64)
+
+    let enc = pack.ZstdStreamEncoder.new(1)
+    let z_out: Vec<u8> = Vec.with_capacity_u8(1_048_576u64)
+    let file_off: u64 = 0u64
+
+    let ver_tar = std.bytes.Bytes.with_capacity(1024u64)
+    pack.tar_write_entry(mut ver_tar, "version", b"1.2.0")
+    enc.push(ver_tar.view_of(), mut z_out)
+    enc.finish(mut z_out) catch { e => fail map_pack_error(e) }
+    write_all_at(fd, file_off, z_out.view_of())?
+    file_off += z_out.len()
+    z_out.clear()
+    enc.reset()
+
+    let expected_lt = hash.LtHash.identity()
+    let expected_cap: u64 = 0u64
+    let chunk_size: u64 = 8_192u64
+    let av = std.bytes.Bytes.with_capacity(4_194_304u64)
+    let tar_buf = std.bytes.Bytes.with_capacity(4_194_304u64)
+    let prog_payload: Vec<u8> = Vec.filled<u8>(128u64, 0x3cu8)
+    let stake_payload = make_stake_data(mega_owner, del0, mega_mint)
+
+    let idx: u64 = 0u64
+    let chunk_id: u64 = 0u64
+    while idx < n_accounts {
+        let end = if n_accounts - idx > chunk_size { idx + chunk_size } else { n_accounts }
+        av.clear()
+        for i in idx..end {
+            let k = make_seeded_key(1_000_000u64 + i)
+            let pct = i % 100u64
+            if pct < 61u64 {
+                // 61% SPL Token accounts (165 bytes)
+                let owner = if (i % 3u64) == 0u64 { mega_owner } else { make_seeded_key(200_000u64 + (i % 10_000u64)) }
+                let mint = if (i % 2u64) == 0u64 { mega_mint } else { make_seeded_key(300_000u64 + (i % 2_000u64)) }
+                let amt = 1_000_000u64 + (i * 13u64)
+                let del: Option<codec.Key> = if (i % 10u64) == 0u64 { .Some(del0) } else { .None }
+                let tdata = make_spl_token_data(mint, owner, amt, del)
+                let lamps = 2_039_280u64 + (i & 1023u64)
+                av.push_bytes(encode_appendvec_record(2u64, k, lamps, 0u64, codec.SPL_TOKEN_PROGRAM_ID, false, [0u8; 32], tdata.view_of()).view_of())
+                expected_cap += lamps
+                expected_lt.add_account(k.bytes, codec.SPL_TOKEN_PROGRAM_ID.bytes, lamps, false, tdata.view_of())
+            } else if pct < 85u64 {
+                // 24% mega-program accounts (128 bytes)
+                let lamps = 3_000_000u64 + (i & 1023u64)
+                av.push_bytes(encode_appendvec_record(2u64, k, lamps, 0u64, mega_prog, false, [0u8; 32], prog_payload.view_of()).view_of())
+                expected_cap += lamps
+                expected_lt.add_account(k.bytes, mega_prog.bytes, lamps, false, prog_payload.view_of())
+            } else if pct < 90u64 {
+                // 5% Stake accounts (200 bytes)
+                let lamps = 5_000_000u64 + (i & 1023u64)
+                av.push_bytes(encode_appendvec_record(2u64, k, lamps, 0u64, codec.STAKE_PROGRAM_ID, false, [0u8; 32], stake_payload.view_of()).view_of())
+                expected_cap += lamps
+                expected_lt.add_account(k.bytes, codec.STAKE_PROGRAM_ID.bytes, lamps, false, stake_payload.view_of())
+            } else {
+                // 10% System accounts (0 bytes)
+                let lamps = 1_000_000u64 + (i & 1023u64)
+                av.push_bytes(encode_appendvec_record(2u64, k, lamps, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+                expected_cap += lamps
+                expected_lt.add_account(k.bytes, codec.SYSTEM_PROGRAM_ID.bytes, lamps, false, [])
+            }
+        }
+        tar_buf.clear()
+        pack.tar_write_entry(mut tar_buf, "accounts/${slot}.${chunk_id}", av.view_of())
+        z_out.clear()
+        enc.push(tar_buf.view_of(), mut z_out)
+        enc.finish(mut z_out) catch { e => fail map_pack_error(e) }
+        write_all_at(fd, file_off, z_out.view_of())?
+        file_off += z_out.len()
+        enc.reset()
+        idx = end
+        chunk_id += 1u64
+    }
+
+    let man = make_manifest_bytes(slot, expected_cap, .Some(hash.LtHash { limbs: expected_lt.limbs }), false)
+    tar_buf.clear()
+    pack.tar_write_entry(mut tar_buf, "snapshots/${slot}/${slot}", man.view_of())
+    pack.tar_finish(mut tar_buf)
+    z_out.clear()
+    enc.push(tar_buf.view_of(), mut z_out)
+    enc.finish(mut z_out) catch { e => fail map_pack_error(e) }
+    write_all_at(fd, file_off, z_out.view_of())?
+
+    (expected_lt, expected_cap, mega_owner, mega_mint, mega_prog)
+}
+
+test "fastload_file_streaming: large_gen-style 20k mainnet-mix snapshot (4 threads), VmHWM bound, IndexStore queries, and tmp cleanup" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_stream_20k")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let slot: u64 = 570_000_000u64
+        let snap20 = tmp.join("snap20k.tar.zst")?
+        let (lt20, cap20, mega_owner, mega_mint, mega_prog) = generate_mainnet_mix_snapshot_to_file(snap20, slot, 20_000u64)?
+
+        let db20 = tmp.join("db20")?
+        let idx20 = tmp.join("idx20")?
+        let work20 = tmp.join("work20")?
+        let store20 = accounts.AccountStore.open(db20)?
+        let idx_store20 = index.IndexStore.open(idx20)?
+
+        let t0 = std.sys.Clock.now()
+        let rep20 = fastload_file_streaming(
+            snap20,
+            mut store20,
+            mut idx_store20,
+            StreamFastloadConfig { threads: 4u64, tmp_dir: work20.clone(), max_unpacked_bytes: std.u64.MAX },
+        )?
+        let t1 = std.sys.Clock.now()
+        let (_rss1, hwm1) = read_self_vm_kib()
+        let ms20 = (t1 - t0) / 1_000_000u64
+
+        assert rep20.slot == slot
+        assert rep20.accounts_loaded == 20_000u64
+        assert rep20.lthash == lt20
+        assert rep20.capitalization == cap20
+        assert store20.verify_full_lthash()? == lt20
+        assert !std.sys.Fs.exists(work20)?
+        // Bounded RAM: 20k streaming load must stay far below 1 GiB even in shared test binary.
+        assert hwm1 < 1_048_576u64
+        // Sanity wall-time bound (< 15s even under heavy debug/guard load).
+        assert ms20 < 15_000u64
+
+        let top_holders = idx_store20.holders_by_mint(store20, mega_mint, 10u64)?
+        assert top_holders.len() == 10u64
+        for hi in 1u64..top_holders.len() {
+            assert top_holders[hi - 1u64].1 >= top_holders[hi].1
+        }
+        let owner_toks = idx_store20.tokens_by_owner(store20, mega_owner, .None, .None)?
+        assert owner_toks.len() > 100u64
+        let (prog_accts, _next_k) = idx_store20.program_accounts(
+            store20,
+            index.ProgramQuery {
+                program: mega_prog,
+                filters: [],
+                limit: .Some(200u64),
+                pagination_key: .None,
+                changed_since_slot: .None,
+            },
+        )?
+        assert prog_accts.len() == 200u64
+    }
+}
+
+test "fastload_file_streaming: full-base reload increments index generations and rollback preserves prior IndexStore" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_stream_reload_gen")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let slot1: u64 = 571_000_000u64
+        let slot2: u64 = 571_001_000u64
+        let mint1 = make_seeded_key(91_001u64)
+        let owner1 = make_seeded_key(91_002u64)
+        let mint2 = make_seeded_key(92_001u64)
+        let owner2 = make_seeded_key(92_002u64)
+
+        let specs1: Vec<TestAcctSpec> = []
+        for i in 0u64..64u64 {
+            let k = make_seeded_key(10_000u64 + i)
+            let tok = make_spl_token_data(mint1, owner1, (i + 1u64) * 100u64, .None)
+            specs1.push(TestAcctSpec {
+                key: k,
+                lamports: 2_039_280u64,
+                owner: codec.SPL_TOKEN_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0u64,
+                data: move tok,
+            })
+        }
+        let (lt1, cap1) = compute_specs_lthash_and_cap(specs1.view_of())
+        let av1 = std.bytes.Bytes.with_capacity(32_768u64)
+        for i in 0u64..specs1.len() {
+            let a = specs1[i]
+            av1.push_bytes(encode_appendvec_record(1u64, a.key, a.lamports, 0u64, a.owner, a.executable, [0u8; 32], a.data.view_of()).view_of())
+        }
+        let man1 = make_manifest_bytes(slot1, cap1, .Some(hash.LtHash { limbs: lt1.limbs }), false)
+        let f1: Vec<(str, Vec<u8>)> = [("accounts/571000000.0", av1.into_vec())]
+        let snap1 = tmp.join("snap1.tar.zst")?
+        std.sys.Fs.write(snap1, pack.zstd_compress(build_snapshot_tar(slot1, man1.view_of(), .None, f1.view_of()).view_of(), 1)?)?
+
+        let db_dir = tmp.join("db")?
+        let idx_dir = tmp.join("idx")?
+        let store = accounts.AccountStore.open(db_dir)?
+        let idx_store = index.IndexStore.open(idx_dir)?
+
+        let rep1 = fastload_file_streaming(
+            snap1,
+            mut store,
+            mut idx_store,
+            StreamFastloadConfig { threads: 2u64, tmp_dir: tmp.join("w1")?, max_unpacked_bytes: std.u64.MAX },
+        )?
+        assert rep1.slot == slot1
+        assert idx_store.holders_by_mint(store, mint1, 100u64)?.len() == 64u64
+        let mint1_sh = index.index_shard_of_key(mint1)
+        let .Some(m1_meta) = idx_store.shard_meta_cloned(index.INDEX_FAMILY_MINT, mint1_sh) else { assert false; return }
+        assert m1_meta.generation == 1u64
+
+        // Plant a stale orphan generation file on disk to verify `compute_next_index_generations`
+        // skips past both live AND on-disk generations (`max(live, on_disk) + 1`).
+        let orphan_name = index.index_shard_filename(index.INDEX_FAMILY_MINT, mint1_sh, 5u64)
+        let orphan_path = std.path.join(idx_dir, orphan_name)
+        std.sys.Fs.write(orphan_path, b"stale-orphan")?
+        let next_gens = compute_next_index_generations(idx_store, idx_dir)
+        let mint1_task = index.INDEX_FAMILY_MINT.to_u64() * index.INDEX_SHARDS + mint1_sh
+        assert next_gens[mint1_task] == 6u64
+        remove_file_quiet(orphan_path)
+
+        // Build slot-2 snapshot (both honest AND corrupt-LtHash variant).
+        let specs2: Vec<TestAcctSpec> = []
+        for i in 0u64..80u64 {
+            let k = make_seeded_key(20_000u64 + i)
+            let tok = make_spl_token_data(mint2, owner2, (i + 1u64) * 500u64, .None)
+            specs2.push(TestAcctSpec {
+                key: k,
+                lamports: 2_039_280u64,
+                owner: codec.SPL_TOKEN_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0u64,
+                data: move tok,
+            })
+        }
+        let (lt2, cap2) = compute_specs_lthash_and_cap(specs2.view_of())
+        let av2 = std.bytes.Bytes.with_capacity(32_768u64)
+        for i in 0u64..specs2.len() {
+            let a = specs2[i]
+            av2.push_bytes(encode_appendvec_record(1u64, a.key, a.lamports, 0u64, a.owner, a.executable, [0u8; 32], a.data.view_of()).view_of())
+        }
+        let av2_bytes = av2.into_vec()
+
+        // Attempt failed reload (bad LtHash): slot-1 AccountStore + IndexStore + g000001 .bsix MUST remain intact!
+        let bad_lt = hash.LtHash { limbs: lt2.limbs }
+        bad_lt.limbs[0] = bad_lt.limbs[0] + 1u16
+        let bad_man2 = make_manifest_bytes(slot2, cap2, .Some(bad_lt), false)
+        let bad_f2: Vec<(str, Vec<u8>)> = [("accounts/571001000.0", av2_bytes.clone())]
+        let bad_snap2 = tmp.join("bad_snap2.tar.zst")?
+        std.sys.Fs.write(bad_snap2, pack.zstd_compress(build_snapshot_tar(slot2, bad_man2.view_of(), .None, bad_f2.view_of()).view_of(), 1)?)?
+        let bad_work = tmp.join("w_bad")?
+        assert (try fastload_file_streaming(
+            bad_snap2,
+            mut store,
+            mut idx_store,
+            StreamFastloadConfig { threads: 2u64, tmp_dir: bad_work.clone(), max_unpacked_bytes: std.u64.MAX },
+        )) is .Err(.HashMismatch { .. })
+        assert !std.sys.Fs.exists(bad_work)?
+        assert store.exact_slot() == slot1
+        assert store.verify_full_lthash()? == lt1
+        assert idx_store.holders_by_mint(store, mint1, 100u64)?.len() == 64u64
+        assert std.sys.Fs.exists(std.path.join(idx_dir, m1_meta.file_name))?
+
+        // Now perform honest full-base reload at slot2: index generations MUST advance cleanly (g000002)!
+        let man2 = make_manifest_bytes(slot2, cap2, .Some(hash.LtHash { limbs: lt2.limbs }), false)
+        let f2: Vec<(str, Vec<u8>)> = [("accounts/571001000.0", move av2_bytes)]
+        let snap2 = tmp.join("snap2.tar.zst")?
+        std.sys.Fs.write(snap2, pack.zstd_compress(build_snapshot_tar(slot2, man2.view_of(), .None, f2.view_of()).view_of(), 1)?)?
+        let rep2 = fastload_file_streaming(
+            snap2,
+            mut store,
+            mut idx_store,
+            StreamFastloadConfig { threads: 2u64, tmp_dir: tmp.join("w2")?, max_unpacked_bytes: std.u64.MAX },
+        )?
+        assert rep2.slot == slot2
+        assert rep2.accounts_loaded == 80u64
+        assert store.exact_slot() == slot2
+        assert store.verify_full_lthash()? == lt2
+        assert idx_store.holders_by_mint(store, mint1, 100u64)?.is_empty()
+        assert idx_store.holders_by_mint(store, mint2, 100u64)?.len() == 80u64
+        let mint2_sh = index.index_shard_of_key(mint2)
+        let .Some(m2_meta) = idx_store.shard_meta_cloned(index.INDEX_FAMILY_MINT, mint2_sh) else { assert false; return }
+        if mint2_sh == mint1_sh {
+            assert m2_meta.generation == 2u64
+        } else {
+            assert m2_meta.generation >= 1u64
+        }
+        // Reopen both stores cleanly from disk after full-base reload!
+        let store_re = accounts.AccountStore.open(db_dir)?
+        let idx_re = index.IndexStore.open(idx_dir)?
+        assert store_re.exact_slot() == slot2
+        assert idx_re.holders_by_mint(store_re, mint2, 100u64)?.len() == 80u64
+    }
+}
+
+test "stream_archive_file_chunks: 128x zip-bomb expansion ratio rejected on both fastload and incremental layer" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_stream_zipbomb")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        // Build a 65 MiB all-zero payload: compresses to ~3 KiB with zstd (> 20,000x ratio,
+        // exceeding both STREAM_MIN_UNPACK_ALLOWANCE = 64 MiB and 128x ratio cap!).
+        let enc = pack.ZstdStreamEncoder.new(1)
+        let zst_out: Vec<u8> = []
+        let zero_mib: Vec<u8> = Vec.filled<u8>(1_048_576u64, 0u8)
+        for _ in 0u64..65u64 {
+            enc.push(zero_mib.view_of(), mut zst_out)
+        }
+        enc.finish(mut zst_out) catch { _ => { assert false; return } }
+        assert zst_out.len() < 32_768u64
+
+        let bomb_path = tmp.join("bomb.tar.zst")?
+        std.sys.Fs.write(bomb_path, zst_out)?
+
+        // 1. fastload_file_streaming (both 1-thread and 2-thread overlapped Phase A) must reject!
+        let db = tmp.join("db")?
+        let idx = tmp.join("idx")?
+        let store = accounts.AccountStore.open(db)?
+        let idx_store = index.IndexStore.open(idx)?
+        let w1 = tmp.join("w1")?
+        assert (try fastload_file_streaming(
+            bomb_path,
+            mut store,
+            mut idx_store,
+            StreamFastloadConfig { threads: 1u64, tmp_dir: w1.clone(), max_unpacked_bytes: std.u64.MAX },
+        )) is .Err(.CorruptArchive { .. })
+        assert !std.sys.Fs.exists(w1)?
+
+        let w2 = tmp.join("w2")?
+        assert (try fastload_file_streaming(
+            bomb_path,
+            mut store,
+            mut idx_store,
+            StreamFastloadConfig { threads: 2u64, tmp_dir: w2.clone(), max_unpacked_bytes: std.u64.MAX },
+        )) is .Err(.CorruptArchive { .. })
+        assert !std.sys.Fs.exists(w2)?
+
+        // 2. stream_incremental_layer_file must also reject!
+        let wl = tmp.join("wl")?
+        assert (try stream_incremental_layer_file(bomb_path, 100u64, wl.clone())) is .Err(.CorruptArchive { .. })
+        assert !std.sys.Fs.exists(wl)?
+    }
+}
+
+test "process_spill_file_external: multi-pass merge (>32 runs) and SpillFdCache low-FD LRU eviction" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_stream_multipass")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        // 1. Direct SpillFdCache test with tight max_open = 8 across 32 active shards (forces LRU eviction & re-open!).
+        let fd_dir = tmp.join("fd_lru")?
+        std.sys.Fs.make_dir_all(fd_dir)?
+        let cache = SpillFdCache.new(fd_dir, 32u64, 8u64, false)
+        let write_res = try {
+            for round in 0u64..3u64 {
+                for sh in 0u64..32u64 {
+                    let payload: [u8; 4] = [sh.to_u8(), round.to_u8(), 0xAAu8, 0x55u8]
+                    cache.append_shard(sh, payload)?
+                }
+            }
+        }
+        let (sizes, total) = cache.close_into_stats()
+        write_res?
+        assert total == 32u64 * 12u64
+        for sh in 0u64..32u64 {
+            assert sizes[sh] == 12u64
+            let raw = std.sys.Fs.read(acct_spill_path(fd_dir, sh))?
+            assert raw.len() == 12u64
+            assert raw[0] == sh.to_u8() && raw[1] == 0u8
+            assert raw[4] == sh.to_u8() && raw[5] == 1u8
+            assert raw[8] == sh.to_u8() && raw[9] == 2u8
+        }
+
+        // 2. Force > 35 external runs (> MAX_EXT_MERGE_FANIN = 32) on a SINGLE shard with
+        //    cross-run duplicates (testing label > write_version > file_seq > byte_offset) and tombstones!
+        let slot: u64 = 572_000_000u64
+        let av_old = std.bytes.Bytes.with_capacity(131_072u64)
+        let av_new = std.bytes.Bytes.with_capacity(131_072u64)
+        let expected_lt = hash.LtHash.identity()
+        let expected_cap: u64 = 0u64
+        let expected_live: u64 = 0u64
+        let expected_tomb: u64 = 0u64
+
+        // 300 keys ALL in shard 0 (`b[0]=0, b[1]=0`), each ~400B -> ~240 KiB total spill -> ~60 runs at 4096B run cap!
+        for i in 0u64..300u64 {
+            let kb: [u8; 32] = [0u8; 32]
+            kb[2] = ((i >> 8u64) & 0xFFu64).to_u8()
+            kb[3] = (i & 0xFFu64).to_u8()
+            kb[31] = 0x7Eu8
+            let k = codec.Key { bytes: kb }
+            let d_old = Vec.filled<u8>(256u64, 0x11u8)
+            let d_new = Vec.filled<u8>(256u64, (i & 0xFFu64).to_u8())
+
+            // Older live record in label 100
+            av_old.push_bytes(encode_appendvec_record(1u64, k, 1_000u64 + i, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], d_old.view_of()).view_of())
+
+            if i % 5u64 == 0u64 {
+                // Newer tombstone in label 200 MUST kill older live record across multi-pass merge!
+                av_new.push_bytes(encode_appendvec_record(2u64, k, 0u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+                expected_tomb += 1u64
+            } else {
+                // Newer live record in label 200
+                let lamps = 5_000u64 + i * 7u64
+                av_new.push_bytes(encode_appendvec_record(2u64, k, lamps, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], d_new.view_of()).view_of())
+                expected_lt.add_account(k.bytes, codec.SYSTEM_PROGRAM_ID.bytes, lamps, false, d_new.view_of())
+                expected_cap += lamps
+                expected_live += 1u64
+            }
+        }
+
+        let man = make_manifest_bytes(slot, expected_cap, .Some(hash.LtHash { limbs: expected_lt.limbs }), false)
+        let files: Vec<(str, Vec<u8>)> = [("accounts/100.0", av_old.into_vec()), ("accounts/200.1", av_new.into_vec())]
+        let snap_path = tmp.join("multipass.tar.zst")?
+        std.sys.Fs.write(snap_path, pack.zstd_compress(build_snapshot_tar(slot, man.view_of(), .None, files.view_of()).view_of(), 1)?)?
+
+        let db_dir = tmp.join("db_mp")?
+        let work_dir = tmp.join("work_mp")?
+        let store = accounts.AccountStore.open(db_dir)?
+        let (rep, _, _) = fastload_streaming_core(
+            snap_path,
+            mut store,
+            false,
+            "",
+            [],
+            StreamFastloadConfig { threads: 2u64, tmp_dir: work_dir.clone(), max_unpacked_bytes: std.u64.MAX },
+            4096u64, // force external sort
+            4096u64, // force > 50 runs (> MAX_EXT_MERGE_FANIN = 32) -> multi-pass intermediate merge!
+            false,
+        )?
+        assert rep.accounts_loaded == expected_live
+        assert rep.tombstones_dropped == expected_tomb
+        assert rep.lthash == expected_lt
+        assert store.verify_full_lthash()? == expected_lt
+        assert !std.sys.Fs.exists(work_dir)?
+    }
+}
+
+test "fastload_file_streaming: rejects colliding tmp_dir and guarantees 1-thread vs 4-thread Phase A/B/D parity" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_stream_parity")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let slot: u64 = 573_000_000u64
+        let snap = tmp.join("snap_par.tar.zst")?
+        let (lt, cap, mega_owner, mega_mint, _) = generate_mainnet_mix_snapshot_to_file(snap, slot, 2_000u64)?
+
+        let db1 = tmp.join("db1")?
+        let idx1 = tmp.join("idx1")?
+        let s1 = accounts.AccountStore.open(db1)?
+        let i1 = index.IndexStore.open(idx1)?
+
+        // Colliding tmp_dir == store.dir or idx.dir MUST fail without deleting either store directory!
+        std.sys.Fs.make_dir_all(idx1)?
+        let db1_sentinel = std.path.join(db1, "sentinel.keep")
+        let idx1_sentinel = std.path.join(idx1, "sentinel.keep")
+        std.sys.Fs.write(db1_sentinel, b"keep")?
+        std.sys.Fs.write(idx1_sentinel, b"keep")?
+        assert (try fastload_file_streaming(
+            snap,
+            mut s1,
+            mut i1,
+            StreamFastloadConfig { threads: 2u64, tmp_dir: db1.clone(), max_unpacked_bytes: std.u64.MAX },
+        )) is .Err(.Io { .. })
+        assert std.sys.Fs.exists(db1_sentinel)?
+        assert (try fastload_file_streaming(
+            snap,
+            mut s1,
+            mut i1,
+            StreamFastloadConfig { threads: 2u64, tmp_dir: idx1.clone(), max_unpacked_bytes: std.u64.MAX },
+        )) is .Err(.Io { .. })
+        assert std.sys.Fs.exists(idx1_sentinel)?
+        remove_file_quiet(db1_sentinel)
+        remove_file_quiet(idx1_sentinel)
+
+        // Compare 1-thread (zero-copy single-thread Phase A) vs 4-thread (2-thread overlapped Phase A + 4-thread B/D).
+        let r1 = fastload_file_streaming(
+            snap,
+            mut s1,
+            mut i1,
+            StreamFastloadConfig { threads: 1u64, tmp_dir: tmp.join("w1")?, max_unpacked_bytes: std.u64.MAX },
+        )?
+        let db4 = tmp.join("db4")?
+        let idx4 = tmp.join("idx4")?
+        let s4 = accounts.AccountStore.open(db4)?
+        let i4 = index.IndexStore.open(idx4)?
+        let r4 = fastload_file_streaming(
+            snap,
+            mut s4,
+            mut i4,
+            StreamFastloadConfig { threads: 4u64, tmp_dir: tmp.join("w4")?, max_unpacked_bytes: std.u64.MAX },
+        )?
+
+        assert r1.accounts_loaded == 2_000u64 && r4.accounts_loaded == 2_000u64
+        assert r1.lthash == lt && r4.lthash == lt
+        assert r1.capitalization == cap && r4.capitalization == cap
+        assert s1.verify_full_lthash()? == lt && s4.verify_full_lthash()? == lt
+        let h1 = i1.holders_by_mint(s1, mega_mint, 20u64)?
+        let h4 = i4.holders_by_mint(s4, mega_mint, 20u64)?
+        assert h1.len() == h4.len()
+        for k in 0u64..h1.len() {
+            assert h1[k].0 == h4[k].0 && h1[k].1 == h4[k].1
+        }
+        let o1 = i1.tokens_by_owner(s1, mega_owner, .None, .None)?
+        let o4 = i4.tokens_by_owner(s4, mega_owner, .None, .None)?
+        assert o1.len() == o4.len()
+    }
+}

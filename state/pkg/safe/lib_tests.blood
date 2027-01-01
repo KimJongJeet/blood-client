@@ -1,0 +1,856 @@
+namespace safe
+
+/// Self-tested reference CRC32C (Castagnoli, reflected polynomial 0x82F63B78) for test vectors
+/// While `hash.crc32c` is still a skeleton stub before merges.
+fn test_ref_crc32c(data: [u8]) -> u32 {
+    let crc: u32 = 0xffff_ffffu32
+    let i: u64 = 0u64
+    let n: u64 = data.len
+    while i < n {
+        crc = crc ^ data[i].to_u32()
+        let b: u64 = 0u64
+        while b < 8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0x82f6_3b78u32
+            } else {
+                crc = crc >> 1u32
+            }
+            b = b + 1u64
+        }
+        i = i + 1u64
+    }
+    crc ^ 0xffff_ffffu32
+}
+
+fn make_sample_descriptor(slot: u64, base_slot: u64, log_end: u64) -> StoreDescriptor {
+    let lth: Vec<u8> = Vec.with_capacity<u8>(MAX_LTHASH_BYTES)
+    let i: u64 = 0u64
+    while i < MAX_LTHASH_BYTES {
+        lth.push(((i * 31u64 + slot) & 255u64).to_u8())
+        i = i + 1u64
+    }
+    let b3_a: [u8; 32] = [0u8; 32]
+    let b3_b: [u8; 32] = [0u8; 32]
+    let j: u64 = 0u64
+    while j < 32u64 {
+        b3_a[j] = ((j * 7u64 + 1u64) & 255u64).to_u8()
+        b3_b[j] = ((j * 13u64 + 5u64) & 255u64).to_u8()
+        j = j + 1u64
+    }
+    StoreDescriptor {
+        version: DESCRIPTOR_VERSION,
+        exact_slot: slot,
+        base_slot,
+        log_segment: 42u64,
+        log_end_offset: log_end,
+        lthash_bytes: lth,
+        files: [
+            FileChecksumEntry {
+                name: "base/shard-0000.dat",
+                len: 180_000_000u64,
+                crc32c: 0x1234_5678u32,
+                blake3: b3_a,
+            },
+            FileChecksumEntry {
+                name: "log/seg-000042.wal",
+                len: log_end,
+                crc32c: 0x9abc_def0u32,
+                blake3: b3_b,
+            },
+        ],
+    }
+}
+
+test "safe interface skeleton compiles" {
+    let d = StoreDescriptor {
+        version: 1, exact_slot: 0, base_slot: 0, log_segment: 0, log_end_offset: 0, lthash_bytes: [], files: [],
+    }
+    assert d.version == 1
+}
+
+test "internal crc32c castagnoli reference check" {
+    let check_bytes: [u8] = "123456789"
+    assert test_ref_crc32c(check_bytes) == 0xe306_9283u32
+    let empty: [u8] = ""
+    assert test_ref_crc32c(empty) == 0u32
+    let alt: [u8] = "123456788"
+    assert test_ref_crc32c(alt) != test_ref_crc32c(check_bytes)
+}
+
+test "write_atomic_durable round-trip, overwrite, and zero leftover temps" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("safe-atomic-")?
+        defer tmp.close_quiet()
+        let p: str = tmp.join("state.bin")?
+
+        // Empty file round-trip.
+        let empty: Vec<u8> = []
+        write_atomic_durable(p, empty.view_of())?
+        let got_empty: Vec<u8> = read_verified(p, 0u64, hash.crc32c(empty.view_of()))?
+        assert got_empty.len() == 0u64
+
+        // Multi-chunk 200 KiB payload.
+        let big: Vec<u8> = Vec.with_capacity<u8>(204_800u64)
+        let i: u64 = 0u64
+        while i < 204_800u64 {
+            big.push(((i * 17u64 + 3u64) & 255u64).to_u8())
+            i = i + 1u64
+        }
+        write_atomic_durable(p, big.view_of())?
+        let got_big: Vec<u8> = read_verified(p, big.len(), hash.crc32c(big.view_of()))?
+        assert got_big == big
+
+        // Atomic replacement with a smaller payload.
+        let small: Vec<u8> = [10u8, 20u8, 30u8, 40u8, 50u8]
+        write_atomic_durable(p, small.view_of())?
+        let got_small: Vec<u8> = read_verified(p, small.len(), hash.crc32c(small.view_of()))?
+        assert got_small == small
+
+        // Directory must contain only the committed target (no leftover temp files).
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(tmp.path())?
+        assert entries.len() == 1u64
+        assert entries[0].name == "state.bin"
+
+        // Empty path rejected cleanly.
+        let empty_err: bool = try {
+            write_atomic_durable("", small.view_of())?
+            false
+        } catch {
+            SafeError.Io { .. } => true,
+            _ => false,
+        }
+        assert empty_err
+    }
+}
+
+test "read_verified detects truncation, oversize, bad crc, symlinks, dirs, and missing files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("safe-read-")?
+        defer tmp.close_quiet()
+        let p: str = tmp.join("payload.bin")?
+        let payload: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        write_atomic_durable(p, payload.view_of())?
+        let good_crc: u32 = hash.crc32c(payload.view_of())
+
+        // Exact match succeeds.
+        let ok_data: Vec<u8> = read_verified(p, 8u64, good_crc)?
+        assert ok_data == payload
+
+        // Shorter than expected -> TruncatedFile.
+        let short_err: bool = try {
+            let _ = read_verified(p, 16u64, good_crc)?
+            false
+        } catch {
+            SafeError.TruncatedFile { expected, actual, .. } => expected == 16u64 && actual == 8u64,
+            _ => false,
+        }
+        assert short_err
+
+        // Longer than expected -> TruncatedFile (refused before reading past expected).
+        let long_err: bool = try {
+            let _ = read_verified(p, 4u64, good_crc)?
+            false
+        } catch {
+            SafeError.TruncatedFile { expected, actual, .. } => expected == 4u64 && actual == 8u64,
+            _ => false,
+        }
+        assert long_err
+
+        // Corrupted checksum -> CorruptChecksum.
+        let bad_crc: u32 = good_crc ^ 1u32
+        let crc_err: bool = try {
+            let _ = read_verified(p, 8u64, bad_crc)?
+            false
+        } catch {
+            SafeError.CorruptChecksum { expected, got } => expected == bad_crc && got == good_crc,
+            _ => false,
+        }
+        assert crc_err
+
+        // Symlink refused cleanly.
+        let link_path: str = tmp.join("link.bin")?
+        std.sys.Fs.symlink(p, link_path)?
+        let sym_err: bool = try {
+            let _ = read_verified(link_path, 8u64, good_crc)?
+            false
+        } catch {
+            SafeError.Io { .. } => true,
+            _ => false,
+        }
+        assert sym_err
+
+        // Directory refused cleanly.
+        let dir_err: bool = try {
+            let _ = read_verified(tmp.path(), 0u64, 0u32)?
+            false
+        } catch {
+            SafeError.Io { .. } => true,
+            _ => false,
+        }
+        assert dir_err
+
+        // Missing file refused cleanly.
+        let miss_err: bool = try {
+            let _ = read_verified(tmp.join("does-not-exist.bin")?, 8u64, good_crc)?
+            false
+        } catch {
+            SafeError.Io { .. } => true,
+            _ => false,
+        }
+        assert miss_err
+    }
+}
+
+test "checksum_entry and verify_file_entry detect crc, blake3, and length mismatches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("safe-entry-")?
+        defer tmp.close_quiet()
+        let data: Vec<u8> = [9u8, 8u8, 7u8, 6u8, 5u8, 4u8]
+        let p: str = tmp.join("shard.dat")?
+        write_atomic_durable(p, data.view_of())?
+
+        let entry: FileChecksumEntry = checksum_entry("shard.dat", data.view_of())
+        assert entry.len == 6u64
+        let verified: Vec<u8> = verify_file_entry(tmp.path(), entry)?
+        assert verified == data
+
+        // Flip expected CRC -> CorruptChecksum.
+        let bad_crc_entry: FileChecksumEntry = FileChecksumEntry {
+            name: entry.name.clone(),
+            len: entry.len,
+            crc32c: entry.crc32c ^ 0x0001_0000u32,
+            blake3: entry.blake3,
+        }
+        let got_crc_fail: bool = try {
+            let _ = verify_file_entry(tmp.path(), bad_crc_entry)?
+            false
+        } catch {
+            SafeError.CorruptChecksum { .. } => true,
+            _ => false,
+        }
+        assert got_crc_fail
+
+        // Flip expected BLAKE3 byte -> Io blake3 mismatch.
+        let bad_b3: [u8; 32] = entry.blake3
+        bad_b3[0] = bad_b3[0] ^ 1u8
+        let bad_b3_entry: FileChecksumEntry = FileChecksumEntry {
+            name: entry.name.clone(),
+            len: entry.len,
+            crc32c: entry.crc32c,
+            blake3: bad_b3,
+        }
+        let got_b3_fail: bool = try {
+            let _ = verify_file_entry(tmp.path(), bad_b3_entry)?
+            false
+        } catch {
+            SafeError.Io { .. } => true,
+            _ => false,
+        }
+        assert got_b3_fail
+    }
+}
+
+test "encode_descriptor and decode_descriptor round-trip empty and full" {
+    let empty_desc = StoreDescriptor {
+        version: DESCRIPTOR_VERSION,
+        exact_slot: 0u64,
+        base_slot: 0u64,
+        log_segment: 0u64,
+        log_end_offset: 0u64,
+        lthash_bytes: [],
+        files: [],
+    }
+    let raw_empty: Vec<u8> = encode_descriptor(empty_desc)
+    assert raw_empty.len() == DESCRIPTOR_MIN_LEN
+    assert raw_empty[0] == 66u8 && raw_empty[1] == 83u8 && raw_empty[2] == 68u8 && raw_empty[3] == 67u8
+    let dec_empty: StoreDescriptor = decode_descriptor(raw_empty.view_of())?
+    assert dec_empty == empty_desc
+
+    let full_desc: StoreDescriptor = make_sample_descriptor(312_450_123u64, 312_400_000u64, 987_654_321u64)
+    let raw_full: Vec<u8> = encode_descriptor(full_desc)
+    let dec_full: StoreDescriptor = decode_descriptor(raw_full.view_of())?
+    assert dec_full == full_desc
+}
+
+test "decode_descriptor exhaustive truncation, corruption, and hostile length resistance" {
+    let d: StoreDescriptor = make_sample_descriptor(500_000u64, 400_000u64, 12_345u64)
+    let raw: Vec<u8> = encode_descriptor(d)
+    let full_len: u64 = raw.len()
+
+    // Every single prefix 0 .. full_len - 1 must fail cleanly with TruncatedFile (never trap).
+    let cut: u64 = 0u64
+    while cut < full_len {
+        let prefix: Vec<u8> = raw.slice(0u64, cut)
+        let ok_trunc: bool = try {
+            let _ = decode_descriptor(prefix.view_of())?
+            false
+        } catch {
+            SafeError.TruncatedFile { .. } => true,
+            _ => false,
+        }
+        assert ok_trunc
+        cut = cut + 1u64
+    }
+
+    // Extra trailing byte -> TruncatedFile.
+    let extra: Vec<u8> = raw.clone()
+    extra.push(0u8)
+    let extra_fail: bool = try {
+        let _ = decode_descriptor(extra.view_of())?
+        false
+    } catch {
+        SafeError.TruncatedFile { .. } => true,
+        _ => false,
+    }
+    assert extra_fail
+
+    // Flip each magic byte -> BadMagic.
+    let m: u64 = 0u64
+    while m < 4u64 {
+        let bad: Vec<u8> = raw.clone()
+        bad[m] = bad[m] ^ 0xffu8
+        let is_bad_magic: bool = try {
+            let _ = decode_descriptor(bad.view_of())?
+            false
+        } catch {
+            SafeError.BadMagic => true,
+            _ => false,
+        }
+        assert is_bad_magic
+        m = m + 1u64
+    }
+
+    // Flip version byte -> BadMagic.
+    let bad_ver: Vec<u8> = raw.clone()
+    bad_ver[4] = 2u8
+    let is_bad_ver: bool = try {
+        let _ = decode_descriptor(bad_ver.view_of())?
+        false
+    } catch {
+        SafeError.BadMagic => true,
+        _ => false,
+    }
+    assert is_bad_ver
+
+    // Flip trailing CRC bytes -> CorruptChecksum.
+    let c: u64 = 0u64
+    while c < 4u64 {
+        let bad_crc: Vec<u8> = raw.clone()
+        let idx: u64 = full_len - 4u64 + c
+        bad_crc[idx] = bad_crc[idx] ^ 0x55u8
+        let is_bad_crc: bool = try {
+            let _ = decode_descriptor(bad_crc.view_of())?
+            false
+        } catch {
+            SafeError.CorruptChecksum { .. } => true,
+            _ => false,
+        }
+        assert is_bad_crc
+        c = c + 1u64
+    }
+
+    // Hostile lthash_len = 0xFFFF_FFFF -> rejected with zero OOM.
+    let hostile_lth: Vec<u8> = encode_descriptor(StoreDescriptor {
+        version: DESCRIPTOR_VERSION, exact_slot: 1u64, base_slot: 0u64, log_segment: 0u64, log_end_offset: 0u64, lthash_bytes: [], files: [],
+    })
+    hostile_lth[40] = 0xffu8
+    hostile_lth[41] = 0xffu8
+    hostile_lth[42] = 0xffu8
+    hostile_lth[43] = 0xffu8
+    let rejected_lth: bool = try {
+        let _ = decode_descriptor(hostile_lth.view_of())?
+        false
+    } catch {
+        SafeError.Io { .. } => true,
+        _ => false,
+    }
+    assert rejected_lth
+
+    // Hostile file_count = 0xFFFF_FFFF -> rejected with zero OOM.
+    let hostile_fc: Vec<u8> = encode_descriptor(StoreDescriptor {
+        version: DESCRIPTOR_VERSION, exact_slot: 1u64, base_slot: 0u64, log_segment: 0u64, log_end_offset: 0u64, lthash_bytes: [], files: [],
+    })
+    hostile_fc[44] = 0xffu8
+    hostile_fc[45] = 0xffu8
+    hostile_fc[46] = 0xffu8
+    hostile_fc[47] = 0xffu8
+    let rejected_fc: bool = try {
+        let _ = decode_descriptor(hostile_fc.view_of())?
+        false
+    } catch {
+        SafeError.Io { .. } => true,
+        _ => false,
+    }
+    assert rejected_fc
+
+    // Hostile file_count = 5000 on 52-byte buffer -> TruncatedFile (zero allocation).
+    let hostile_fc2: Vec<u8> = encode_descriptor(StoreDescriptor {
+        version: DESCRIPTOR_VERSION, exact_slot: 1u64, base_slot: 0u64, log_segment: 0u64, log_end_offset: 0u64, lthash_bytes: [], files: [],
+    })
+    hostile_fc2[44] = 0x88u8
+    hostile_fc2[45] = 0x13u8 // 5000 LE
+    let rejected_fc2: bool = try {
+        let _ = decode_descriptor(hostile_fc2.view_of())?
+        false
+    } catch {
+        SafeError.TruncatedFile { .. } => true,
+        _ => false,
+    }
+    assert rejected_fc2
+
+    // Hostile invalid UTF-8 file name with valid framing & valid CRC.
+    let bad_utf8: Vec<u8> = encode_descriptor(StoreDescriptor {
+        version: DESCRIPTOR_VERSION,
+        exact_slot: 7u64,
+        base_slot: 1u64,
+        log_segment: 0u64,
+        log_end_offset: 0u64,
+        lthash_bytes: [],
+        files: [FileChecksumEntry { name: "ab", len: 0u64, crc32c: 0u32, blake3: [0u8; 32] }],
+    })
+    // Header(44) + lthash(0) + file_count(4) + name_len(4) = offset 52 is name[0].
+    bad_utf8[52] = 0xffu8
+    bad_utf8[53] = 0xfeu8
+    let payload_end: u64 = bad_utf8.len() - 4u64
+    let new_crc: u32 = hash.crc32c(bad_utf8.slice(0u64, payload_end).view_of())
+    bad_utf8[payload_end] = (new_crc & 0xffu32).to_u8()
+    bad_utf8[payload_end + 1u64] = ((new_crc >> 8u32) & 0xffu32).to_u8()
+    bad_utf8[payload_end + 2u64] = ((new_crc >> 16u32) & 0xffu32).to_u8()
+    bad_utf8[payload_end + 3u64] = ((new_crc >> 24u32) & 0xffu32).to_u8()
+    let rejected_utf8: bool = try {
+        let _ = decode_descriptor(bad_utf8.view_of())?
+        false
+    } catch {
+        SafeError.Io { .. } => true,
+        _ => false,
+    }
+    assert rejected_utf8
+}
+
+test "save_descriptor and load_descriptor lifecycle, corruption, and validation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("safe-desc-")?
+        defer tmp.close_quiet()
+        let store_dir: str = tmp.join("nested/store")?
+
+        // Non-existent descriptor returns None.
+        let missing: Option<StoreDescriptor> = load_descriptor(store_dir, "CURRENT")?
+        assert missing is .None
+
+        // Save creates dir and persists atomically.
+        let d1: StoreDescriptor = make_sample_descriptor(1000u64, 900u64, 4096u64)
+        save_descriptor(store_dir, "CURRENT", d1)?
+        let loaded1: Option<StoreDescriptor> = load_descriptor(store_dir, "CURRENT")?
+        assert loaded1 == .Some(d1)
+
+        // Atomic swap to d2.
+        let d2: StoreDescriptor = make_sample_descriptor(1300u64, 900u64, 8192u64)
+        save_descriptor(store_dir, "CURRENT", d2)?
+        let loaded2: Option<StoreDescriptor> = load_descriptor(store_dir, "CURRENT")?
+        assert loaded2 == .Some(d2.clone())
+
+        // Invalid descriptor rejected before touching disk (d2 stays intact).
+        let bad_lth: Vec<u8> = Vec.filled<u8>(2049u64, 1u8)
+        let invalid_desc = StoreDescriptor {
+            version: DESCRIPTOR_VERSION, exact_slot: 9999u64, base_slot: 0u64, log_segment: 0u64, log_end_offset: 0u64, lthash_bytes: bad_lth, files: [],
+        }
+        let save_rej: bool = try {
+            save_descriptor(store_dir, "CURRENT", invalid_desc)?
+            false
+        } catch {
+            SafeError.Io { .. } => true,
+            _ => false,
+        }
+        assert save_rej
+        assert load_descriptor(store_dir, "CURRENT")? == .Some(d2.clone())
+
+        // Corrupt on-disk descriptor with bad magic -> BadMagic.
+        let desc_path: str = std.path.join(store_dir, "CURRENT")
+        let garbage: Vec<u8> = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0u8, 0u8]
+        write_atomic_durable(desc_path, garbage.view_of())?
+        let got_magic: bool = try {
+            let _ = load_descriptor(store_dir, "CURRENT")?
+            false
+        } catch {
+            SafeError.BadMagic => true,
+            _ => false,
+        }
+        assert got_magic
+
+        // Truncated descriptor on disk -> TruncatedFile.
+        let enc: Vec<u8> = encode_descriptor(d2)
+        let partial: Vec<u8> = enc.slice(0u64, 24u64)
+        write_atomic_durable(desc_path, partial.view_of())?
+        let got_trunc: bool = try {
+            let _ = load_descriptor(store_dir, "CURRENT")?
+            false
+        } catch {
+            SafeError.TruncatedFile { .. } => true,
+            _ => false,
+        }
+        assert got_trunc
+
+        // Flipped trailing CRC on disk -> CorruptChecksum.
+        let bad_crc: Vec<u8> = enc.clone()
+        let last_idx: u64 = bad_crc.len() - 1u64
+        bad_crc[last_idx] = bad_crc[last_idx] ^ 1u8
+        write_atomic_durable(desc_path, bad_crc.view_of())?
+        let got_crc: bool = try {
+            let _ = load_descriptor(store_dir, "CURRENT")?
+            false
+        } catch {
+            SafeError.CorruptChecksum { .. } => true,
+            _ => false,
+        }
+        assert got_crc
+    }
+}
+
+test "save_descriptor_with_backup and load_descriptor_with_fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("safe-prev-")?
+        defer tmp.close_quiet()
+
+        let d1: StoreDescriptor = make_sample_descriptor(100u64, 0u64, 512u64)
+        let d2: StoreDescriptor = make_sample_descriptor(200u64, 0u64, 1024u64)
+        save_descriptor_with_backup(tmp.path(), "DESC", d1)?
+        save_descriptor_with_backup(tmp.path(), "DESC", d2)?
+        assert load_descriptor_with_fallback(tmp.path(), "DESC")? == .Some(d2)
+
+        // Corrupt primary -> strict load fails BadMagic, fallback recovers d1!
+        let bad: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        write_atomic_durable(tmp.join("DESC")?, bad.view_of())?
+        let strict_failed: bool = try {
+            let _ = load_descriptor(tmp.path(), "DESC")?
+            false
+        } catch {
+            SafeError.BadMagic => true,
+            _ => false,
+        }
+        assert strict_failed
+        assert load_descriptor_with_fallback(tmp.path(), "DESC")? == .Some(d1)
+
+        // Corrupt .prev too -> fallback propagates primary's BadMagic!
+        write_atomic_durable(tmp.join("DESC.prev")?, bad.view_of())?
+        let both_failed: bool = try {
+            let _ = load_descriptor_with_fallback(tmp.path(), "DESC")?
+            false
+        } catch {
+            SafeError.BadMagic => true,
+            _ => false,
+        }
+        assert both_failed
+    }
+}
+
+test "truncate_log_tail removes uncommitted crash garbage and rejects short files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("safe-log-")?
+        defer tmp.close_quiet()
+        let log_path: str = tmp.join("changes.log")?
+
+        let committed: Vec<u8> = [11u8, 22u8, 33u8, 44u8, 55u8]
+        let off1: u64 = append_and_sync(log_path, committed.view_of())?
+        assert off1 == 5u64
+
+        // Simulate uncommitted partial write garbage left behind after power cut.
+        let garbage: Vec<u8> = [0xffu8, 0xfeu8, 0xfdu8, 0xfcu8, 0xfbu8, 0xfau8, 0xf9u8]
+        let off2: u64 = append_and_sync(log_path, garbage.view_of())?
+        assert off2 == 12u64
+
+        // Recovery truncates cleanly back to descriptor's valid_len = 5.
+        truncate_log_tail(log_path, 5u64)?
+        let recovered: Vec<u8> = read_verified(log_path, 5u64, hash.crc32c(committed.view_of()))?
+        assert recovered == committed
+
+        // Idempotent when actual == valid_len.
+        truncate_log_tail(log_path, 5u64)?
+        assert std.sys.Fs.stat(log_path)?.len == 5u64
+
+        // Fails TruncatedFile when file is shorter than valid_len (without modifying file).
+        let short_fail: bool = try {
+            truncate_log_tail(log_path, 10u64)?
+            false
+        } catch {
+            SafeError.TruncatedFile { expected, actual, .. } => expected == 10u64 && actual == 5u64,
+            _ => false,
+        }
+        assert short_fail
+        assert std.sys.Fs.stat(log_path)?.len == 5u64
+
+        // Truncating to 0 empties cleanly.
+        truncate_log_tail(log_path, 0u64)?
+        assert std.sys.Fs.stat(log_path)?.len == 0u64
+
+        // Symlink refused cleanly.
+        let link_path: str = tmp.join("log-link")?
+        std.sys.Fs.symlink(log_path, link_path)?
+        let sym_fail: bool = try {
+            truncate_log_tail(link_path, 0u64)?
+            false
+        } catch {
+            SafeError.Io { .. } => true,
+            _ => false,
+        }
+        assert sym_fail
+    }
+}
+
+test "append_and_sync, sync_file, and sync_dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("safe-append-")?
+        defer tmp.close_quiet()
+        let log_path: str = tmp.join("seg-0.log")?
+
+        let a: Vec<u8> = [1u8, 2u8, 3u8]
+        let b: Vec<u8> = [4u8, 5u8, 6u8, 7u8]
+        let empty: Vec<u8> = []
+        assert append_and_sync(log_path, a.view_of())? == 3u64
+        assert append_and_sync(log_path, empty.view_of())? == 3u64
+        assert append_and_sync(log_path, b.view_of())? == 7u64
+
+        let expected: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+        let got: Vec<u8> = read_verified(log_path, 7u64, hash.crc32c(expected.view_of()))?
+        assert got == expected
+
+        let fd: std.os.Fd = std.sys.Fs.open(log_path, std.sys.OpenHow.ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        sync_file(fd)?
+        sync_dir(tmp.path())?
+    }
+}
+
+test "file_link_count and is_hard_linked track hard links accurately" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("safe-nlink-")?
+        defer tmp.close_quiet()
+        let a: str = tmp.join("vol.dat")?
+        let b: str = tmp.join("vol-hardlink.dat")?
+        let bytes: Vec<u8> = [42u8, 43u8, 44u8]
+        write_atomic_durable(a, bytes.view_of())?
+
+        assert file_link_count(a)? == 1u64
+        assert !is_hard_linked(a)?
+
+        std.sys.Fs.link_os(std.path.OsPath.from_str(a), std.path.OsPath.from_str(b))?
+        assert file_link_count(a)? == 2u64
+        assert file_link_count(b)? == 2u64
+        assert is_hard_linked(a)?
+
+        std.sys.Fs.remove(b)?
+        assert file_link_count(a)? == 1u64
+        assert !is_hard_linked(a)?
+
+        let miss_fail: bool = try {
+            let _ = file_link_count(tmp.join("missing.dat")?)?
+            false
+        } catch {
+            SafeError.Io { .. } => true,
+            _ => false,
+        }
+        assert miss_fail
+    }
+}
+
+test "available_bytes_for_user, exact statvfs cross-check, and check_disk_floor" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("safe-space-")?
+        defer tmp.close_quiet()
+
+        // Test on TempDir (/tmp, typically tmpfs on Linux).
+        let avail_tmp: u64 = available_bytes_for_user(tmp.path())?
+        let exact_tmp: u64 = available_bytes_for_user_exact(tmp.path())?
+        assert avail_tmp > 0u64
+        assert exact_tmp > 0u64
+
+        // Test on current working directory (ext4 worktree filesystem).
+        let avail_cwd: u64 = available_bytes_for_user(".")?
+        let exact_cwd: u64 = available_bytes_for_user_exact(".")?
+        assert avail_cwd > 0u64
+        assert exact_cwd > 0u64
+        // Verify /proc ext4 estimate stays conservative (never overestimates root reserve).
+        let diff_cwd: u64 = if avail_cwd > exact_cwd { avail_cwd - exact_cwd } else { exact_cwd - avail_cwd }
+        assert diff_cwd <= (exact_cwd / 10u64) + 134_217_728u64
+
+        // Floor checks pass for tiny floor and fail DiskFull for impossible floor.
+        check_disk_floor(tmp.path(), 1u64)?
+        check_disk_floor_exact(tmp.path(), 1u64)?
+        let disk_full_proc: bool = try {
+            check_disk_floor(tmp.path(), std.u64.MAX)?
+            false
+        } catch {
+            SafeError.DiskFull { free_bytes, floor_bytes } => free_bytes > 0u64 && free_bytes < std.u64.MAX && floor_bytes == std.u64.MAX,
+            _ => false,
+        }
+        assert disk_full_proc
+
+        let disk_full_exact: bool = try {
+            check_disk_floor_exact(".", std.u64.MAX)?
+            false
+        } catch {
+            SafeError.DiskFull { free_bytes, floor_bytes } => free_bytes > 0u64 && free_bytes < std.u64.MAX && floor_bytes == std.u64.MAX,
+            _ => false,
+        }
+        assert disk_full_exact
+
+        // Missing path rejected cleanly.
+        let miss_space: bool = try {
+            let _ = available_bytes_for_user(tmp.join("no-such-dir")?)?
+            false
+        } catch {
+            SafeError.Io { .. } => true,
+            _ => false,
+        }
+        assert miss_space
+    }
+}
+
+test "disk space parser unit tests" {
+    assert parse_statfs_avail_bytes("1000,4096\n") == .Some(4_096_000u64)
+    assert parse_statfs_avail_bytes("0,4096\n") == .Some(0u64)
+    assert parse_statfs_avail_bytes("1000,0\n") is .None
+    assert parse_statfs_avail_bytes("bad") is .None
+
+    let df_sample: str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/nvme0n1p1 1000000 200000 750000 21% /data\n"
+    assert parse_df_pk_avail_bytes(df_sample) == .Some(768_000_000u64)
+    let df_spaces: str = "Filesystem 1024-blocks Used Available Capacity Mounted on\nMy Disk Name 1000 500 500 50% /mnt/x\n"
+    assert parse_df_pk_avail_bytes(df_spaces) == .Some(512_000u64)
+    assert parse_df_pk_avail_bytes("") is .None
+
+    let mb_sample: str = "#group: free frags first [ 2^0 2^1 2^13 ]\n#0 : 100 1 0 [ 0 ]\n#1 : 250 2 0 [ 0 ]\n"
+    assert parse_ext4_mb_groups(mb_sample) == .Some((350u64, 2u64, 4096u64))
+
+    assert parse_size_option_bytes("1024k", 0u64) == .Some(1_048_576u64)
+    assert parse_size_option_bytes("10m", 0u64) == .Some(10_485_760u64)
+    assert parse_size_option_bytes("2g", 0u64) == .Some(2_147_483_648u64)
+    assert parse_size_option_bytes("50%", 1000u64) == .Some(500u64)
+
+    // Verify Linux major:minor decoding for standard (8:48), NVMe (259:1), and extended minor (8:300).
+    let dev_8_48: u64 = (8u64 << 8u64) | 48u64
+    assert linux_dev_major(dev_8_48) == 8u64 && linux_dev_minor(dev_8_48) == 48u64
+    let dev_259_1: u64 = (259u64 << 8u64) | 1u64
+    assert linux_dev_major(dev_259_1) == 259u64 && linux_dev_minor(dev_259_1) == 1u64
+    let dev_8_300: u64 = (8u64 << 8u64) | (300u64 & 0xffu64) | ((300u64 & 0xffff_ffff_ffff_ff00u64) << 12u64)
+    assert linux_dev_major(dev_8_300) == 8u64 && linux_dev_minor(dev_8_300) == 300u64
+}
+
+test "SimFs crash durability, ENOSPC DiskFull, and EIO rollback" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/store")?
+
+        // 1. Commit descriptor v1 + log segment durably.
+        let log_path: str = "/store/changes.log"
+        let committed_log: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        let log_end: u64 = append_and_sync(log_path, committed_log.view_of())?
+        assert log_end == 8u64
+        let d1: StoreDescriptor = make_sample_descriptor(10u64, 0u64, log_end)
+        save_descriptor("/store", "CURRENT", d1)?
+
+        // 2. Simulate power crash right after durable commit -> both descriptor and log survive.
+        std.sim.Disk.crash(1u64)
+        let after_crash1: Option<StoreDescriptor> = load_descriptor("/store", "CURRENT")?
+        assert after_crash1 == .Some(d1.clone())
+        let after_log: Vec<u8> = read_verified(log_path, 8u64, hash.crc32c(committed_log.view_of()))?
+        assert after_log == committed_log
+
+        // 3. Simulate ENOSPC during descriptor v2 write -> returns DiskFull and leaves d1 intact!
+        let d2: StoreDescriptor = make_sample_descriptor(20u64, 0u64, 16u64)
+        let cur_size: u64 = std.sys.Fs.stat("/store/CURRENT")?.len + std.sys.Fs.stat(log_path)?.len
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: cur_size + 16u64 })
+        let got_nospc: bool = try {
+            save_descriptor("/store", "CURRENT", d2)?
+            false
+        } catch {
+            SafeError.DiskFull { .. } => true,
+            _ => false,
+        }
+        assert got_nospc
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        assert load_descriptor("/store", "CURRENT")? == .Some(d1.clone())
+        // Zero temp files left behind after aborted ENOSPC write.
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/store")?
+        assert entries.len() == 2u64
+
+        // 4. Simulate uncommitted log bytes appended before power loss, then recovery via truncate_log_tail.
+        let extra_tail: Vec<u8> = [0xaau8, 0xbbu8, 0xccu8, 0xddu8]
+        let _ = append_and_sync(log_path, extra_tail.view_of())?
+        std.sim.Disk.crash(2u64)
+        let desc_rec: StoreDescriptor = match load_descriptor("/store", "CURRENT")? {
+            .Some(v) => v,
+            .None => fail SafeError.Io { msg: "descriptor vanished after crash" },
+        }
+        assert desc_rec.log_end_offset == 8u64
+        truncate_log_tail(log_path, desc_rec.log_end_offset)?
+        let final_log: Vec<u8> = read_verified(log_path, 8u64, hash.crc32c(committed_log.view_of()))?
+        assert final_log == committed_log
+    }
+
+    // 5. Sweep EIO across write/sync/sync_dir ops during atomic descriptor replacement on a fresh SimDisk:
+    //    every single EIO leaves the store at a valid whole descriptor (d1 before rename, or d2 if sync_dir
+    //    failed after rename) with zero leftover temp files.
+    let eio_op: u64 = 1u64
+    let saw_pre_rename_eio: bool = false
+    while eio_op <= 8u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/store")?
+            let d1: StoreDescriptor = make_sample_descriptor(10u64, 0u64, 8u64)
+            let d2: StoreDescriptor = make_sample_descriptor(20u64, 0u64, 16u64)
+            save_descriptor("/store", "CURRENT", d1)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: eio_op, space: 0u64 })
+            let failed_io: bool = try {
+                save_descriptor("/store", "CURRENT", d2)?
+                false
+            } catch {
+                SafeError.Io { .. } => true,
+                _ => false,
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            let after: Option<StoreDescriptor> = load_descriptor("/store", "CURRENT")?
+            if failed_io {
+                assert after == .Some(d1.clone()) || after == .Some(d2.clone())
+                if after == .Some(d1.clone()) {
+                    saw_pre_rename_eio = true
+                }
+                let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/store")?
+                assert entries.len() == 1u64
+            } else {
+                assert after == .Some(d2.clone())
+            }
+        }
+        eio_op = eio_op + 1u64
+    }
+    assert saw_pre_rename_eio
+
+    // 6. Simulate short_write_at during append_and_sync -> rolls back partial tail cleanly.
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/log")?
+        let p: str = "/log/seg.wal"
+        let base_bytes: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        assert append_and_sync(p, base_bytes.view_of())? == 4u64
+        // Next write is write_ops == 2; trigger short write + EIO on write_ops == 2.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, short_write_at: 2u64 })
+        let tail_bytes: Vec<u8> = [9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8]
+        let short_failed: bool = try {
+            let _ = append_and_sync(p, tail_bytes.view_of())?
+            false
+        } catch {
+            SafeError.Io { .. } => true,
+            _ => false,
+        }
+        assert short_failed
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        // Rolled back cleanly to original 4 bytes with zero partial garbage.
+        let intact: Vec<u8> = read_verified(p, 4u64, hash.crc32c(base_bytes.view_of()))?
+        assert intact == base_bytes
+
+        // Hard-link tracking works identically on SimFs.
+        assert file_link_count(p)? == 1u64
+        let hl: str = "/log/seg-hardlink.wal"
+        std.sys.Fs.link_os(std.path.OsPath.from_str(p), std.path.OsPath.from_str(hl))?
+        assert file_link_count(p)? == 2u64
+        assert is_hard_linked(p)?
+        std.sys.Fs.remove(hl)?
+        assert file_link_count(p)? == 1u64
+        assert !is_hard_linked(p)?
+    }
+}

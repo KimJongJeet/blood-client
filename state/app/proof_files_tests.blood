@@ -1,0 +1,403 @@
+/// The proofs of blocks from the message on the tap to the public answer: over the folder `leaves`, over a restart, with damaged files.
+namespace state_app
+
+priv const PF_SLOT: u64 = 700_010
+
+priv struct PfBlock {
+    frames: Vec<Vec<u8>>
+    sig: str
+    /// The record and the leaves of the block as the messages carry them.
+    record_body: Vec<u8>
+    leaves_body: Vec<u8>
+}
+
+priv fn pf_record_body(rec: proof.StoredBlockProof) -> Vec<u8> {
+    let sets: Vec<tap.FecProofEntry> = []
+    for i in 0u64..rec.fec_sets.len() {
+        sets.push(tap.FecProofEntry {
+            fec_root: codec.Key { bytes: rec.fec_sets[i].fec_root },
+            fec_seal: codec.Signature { bytes: rec.fec_sets[i].fec_seal },
+        })
+    }
+    tap.encode_block_proof_payload(tap.BlockProofData {
+        slot: rec.slot,
+        parent_slot: rec.parent_slot,
+        made_ms: rec.made_ms,
+        sig_count: rec.sig_count,
+        leader: codec.Key { bytes: rec.leader },
+        block_id: codec.Key { bytes: rec.block_id },
+        bank_hash: codec.Key { bytes: rec.bank_hash },
+        last_blockhash: codec.Key { bytes: rec.last_blockhash },
+        fec_entries: move sets,
+    })
+}
+
+/// A block that can be proven, as the four messages the node writes: the block, its parent's record, its own record, its leaves.
+priv fn pf_block(slot: u64) -> PfBlock {
+    let (parent, record, leaves, sig, raw) = np_build_verifiable_block_proof(slot, [0x71u8; 32], [0x72u8; 32])
+    let with_slot = proof.encode_shred_leaf_set_payload(leaves)
+    let leaves_body = with_slot.view_of()[8u64..with_slot.len()].to_vec()
+    let record_body = pf_record_body(record)
+    PfBlock {
+        frames: [
+            tap.encode_btap_frame(tap.TapFrame.Block {
+                slot,
+                parent_slot: slot - 1u64,
+                block_time: 1_770_000_000i64,
+                blockhash: codec.Key { bytes: record.last_blockhash },
+                txs: [move raw],
+            }),
+            tap.encode_btap_frame(tap.TapFrame.BlockProof { slot: slot - 1u64, payload: pf_record_body(parent) }),
+            tap.encode_btap_frame(tap.TapFrame.BlockProof { slot, payload: record_body.view_of().to_vec() }),
+            tap.encode_btap_frame(tap.TapFrame.BlockShreds { slot, payload: leaves_body.view_of().to_vec() }),
+        ],
+        sig: codec.sig_to_base58(sig),
+        record_body: move record_body,
+        leaves_body: move leaves_body,
+    }
+}
+
+priv fn pf_poll_block(port: u16, slot: u64, want: u16) -> (u16, codec.JsonValue) needs { std.sys.Net } {
+    let last: (u16, codec.JsonValue) = (0u16, .Null)
+    for _ in 0u64..200u64 {
+        last = rev_http_get_json(port, "/v1/proof/block/${slot}")
+        if last.0 == want { return last }
+        own_sleep_ms(25u64)
+    }
+    last
+}
+
+priv fn pf_rpc(port: u16, body: str, headers: Vec<(str, str)>) -> codec.JsonValue needs { std.sys.Net } {
+    let raw = std.bytes.of_str(body)
+    match try http.http_client_post("127.0.0.1", port, "/state/rpc", raw.view_of(), headers) {
+        .Ok(resp) => rev_json(resp),
+        .Err(_) => .Null,
+    }
+}
+
+priv fn pf_is_proof_of(val: Option<codec.JsonValue>, slot: u64) -> bool {
+    let .Some(v) = val else { return false }
+    json_field(v, "slot") == .Some(.Uint(slot)) && json_field(v, "tier") == .Some(.Str(proof.PROOF_TIER_L1))
+}
+
+priv linear struct PfVisitArg {
+    port_rx: std.sync.Receiver<u16>
+    stop_flag: evloop.StopFlag
+    frames: Vec<Vec<u8>>
+    sig: str
+}
+
+/// Talks to the running server like the node and a visitor would. Answers with the first thing that was wrong, or nothing.
+priv fn pf_visit(move arg: PfVisitArg) -> str needs { std.sys.Net } {
+    let PfVisitArg { port_rx, stop_flag, frames, sig } = move arg
+    defer port_rx.release()
+    defer {
+        stop_flag.trigger()
+        stop_flag.release()
+    }
+    let .Ok(port) = port_rx.recv_timeout(10_000_000_000u64) else { return "no port" }
+    for i in 0u64..frames.len() {
+        let sent = try http.http_client_post("127.0.0.1", port, "/tap", frames[i].view_of(), [("content-type", "application/octet-stream")])
+        let .Ok(resp) = sent else { return "tap post ${i} failed" }
+        if resp.status != 200u16 { return "tap post ${i} answered ${resp.status}" }
+    }
+
+    let (st, by_slot) = pf_poll_block(port, PF_SLOT, 200u16)
+    if st != 200u16 { return "block proof answered ${st}: ${codec.json_to_str(by_slot)}" }
+    if !pf_is_proof_of(.Some(clone_json(by_slot)), PF_SLOT) { return "block proof is that of another slot" }
+    let checked = proof.verify_block_proof_v3(by_slot, .None, true)
+    if !checked.valid { return "block proof does not hold" }
+
+    let (st_latest, latest) = rev_http_get_json(port, "/v1/proof/block/latest")
+    if st_latest != 200u16 || latest != by_slot { return "latest is not the newest block: ${st_latest}" }
+    let (st_tx, by_sig) = rev_http_get_json(port, "/v1/proof/tx/${sig}")
+    if st_tx != 200u16 || json_field(by_sig, "txSignature") != .Some(.Str(sig.clone())) { return "tx proof answered ${st_tx}: ${codec.json_to_str(by_sig)}" }
+
+    // The words for a proof that is not here: it may still come, or it is too old.
+    let (st_soon, soon) = rev_http_get_json(port, "/v1/proof/block/${PF_SLOT + 5u64}")
+    if st_soon != 404u16 || json_field(soon, "slot") != .Some(.Uint(PF_SLOT + 5u64)) || json_field(soon, "retryAfterMs") != .Some(.Uint(3_000u64)) {
+        return "a slot to come answered ${st_soon}: ${codec.json_to_str(soon)}"
+    }
+    let (st_old, old) = rev_http_get_json(port, "/v1/proof/block/12")
+    let old_words: str = "No proof of slot 12 is stored, only those of the last 20000 slots are kept"
+    if st_old != 404u16 || json_field(old, "error") != .Some(.Str(old_words)) || (json_field(old, "retryAfterMs") is .Some(_)) {
+        return "an old slot answered ${st_old}: ${codec.json_to_str(old)}"
+    }
+
+    // Every way to ask `blood_getProof` for a block and a transaction.
+    let block_asks: [str; 6] = [
+        "[${PF_SLOT}]", "[{\"slot\":${PF_SLOT}}]", "[{\"type\":\"block\",\"slot\":${PF_SLOT}}]", "{\"block\":${PF_SLOT}}", "[\"block\",\"latest\"]", "[]",
+    ]
+    for i in 0u64..block_asks.len() {
+        let ans = pf_rpc(port, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"blood_getProof\",\"params\":${block_asks[i]}}", [])
+        if json_field(ans, "result") != .Some(clone_json(by_slot)) { return "blood_getProof ${block_asks[i]} answered ${codec.json_to_str(ans)}" }
+    }
+    let tx_asks: [str; 4] = [
+        "[\"${sig}\"]", "[{\"signature\":\"${sig}\"}]", "[{\"type\":\"tx\",\"signature\":\"${sig}\"}]", "{\"tx\":\"${sig}\"}",
+    ]
+    for i in 0u64..tx_asks.len() {
+        let ans = pf_rpc(port, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"blood_getProof\",\"params\":${tx_asks[i]}}", [])
+        if json_field(ans, "result") != .Some(clone_json(by_sig)) { return "blood_getProof ${tx_asks[i]} answered ${codec.json_to_str(ans)}" }
+    }
+    let refused = pf_rpc(port, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"blood_getProof\",\"params\":[${PF_SLOT + 5u64}]}", [])
+    let .Some(err) = json_field(refused, "error") else { return "blood_getProof of a slot to come has no error" }
+    let .Some(data) = json_field(err, "data") else { return "that error has no data" }
+    if json_field(err, "code") != .Some(.Int(-32004)) || json_field(data, "retryAfterMs") != .Some(.Uint(3_000u64)) {
+        return "blood_getProof of a slot to come answered ${codec.json_to_str(refused)}"
+    }
+
+    // Attached to an ordinary answer.
+    let block_ans = pf_rpc(
+        port,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getBlock\",\"params\":[${PF_SLOT},{\"maxSupportedTransactionVersion\":1}]}",
+        [("x-blood-proof", "1")],
+    )
+    if !codec.json_to_str(block_ans).contains("L1_CRYPTOGRAPHIC_PROOF") { return "getBlock has no proof: ${codec.json_to_str(block_ans)}" }
+    let tx_ans = pf_rpc(
+        port,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getTransaction\",\"params\":[\"${sig}\",{\"maxSupportedTransactionVersion\":1}]}",
+        [("x-blood-proof", "1")],
+    )
+    if !codec.json_to_str(tx_ans).contains("L1_CRYPTOGRAPHIC_PROOF") { return "getTransaction has no proof: ${codec.json_to_str(tx_ans)}" }
+    ""
+}
+
+priv fn pf_run_server(state_dir: str, frames: Vec<Vec<u8>>, sig: str) -> str needs { std.sys.Host, std.sys.Threads } fails { AppError } {
+    let cfg = ServerConfig.default_with_dir(state_dir)
+    cfg.host = "127.0.0.1"
+    cfg.port = 0u16
+    cfg.node_url = ""
+    let server = StateServer.open(cfg)?
+    let stop_flag = evloop.StopFlag.new()
+    let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+    defer port_ch.release()
+    let port_tx = port_ch.sink()
+    let own: Vec<Vec<u8>> = []
+    for i in 0u64..frames.len() { own.push(frames[i].view_of().to_vec()) }
+    let arg = PfVisitArg {
+        port_rx: port_ch.with_receiver { r => r.share() },
+        stop_flag: stop_flag.share(),
+        frames: move own,
+        sig: sig.clone(),
+    }
+    let visitor = match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("pf-visitor"), stack_bytes: .None }, pf_visit) {
+        .Ok(t) => move t,
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            let PfVisitArg { port_rx, stop_flag: sf, .. } = move ret
+            port_rx.release()
+            sf.release()
+            port_tx.release()
+            stop_flag.release()
+            return "no thread"
+        },
+    }
+    let ran = try run_server_loop_with_control(mut server, stop_flag, .Some(move port_tx))
+    stop_flag.release()
+    let said = visitor.join()
+    if ran is .Err(_) { return "the server failed" }
+    said
+}
+
+test "proof files: a block over the tap is proven in public, and again after a restart" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("proof-files-live-")?
+        defer tmp.close_quiet()
+        let state_dir = std.path.join(tmp.path(), "state")
+        let blk = pf_block(PF_SLOT)
+
+        let first = pf_run_server(state_dir, blk.frames, blk.sig)?
+        if !first.is_empty() { let _ = try std.sys.Stdio.write_out("[proof files, first run] ${first}\n") }
+        assert first.is_empty()
+
+        let dir = std.path.join(state_dir, proof.LEAVES_DIR_NAME)
+        assert std.sys.Fs.exists(proof.leaves_file_path(dir, PF_SLOT))?
+        assert std.sys.Fs.exists(proof.record_file_path(dir, PF_SLOT))?
+        assert std.sys.Fs.exists(proof.record_file_path(dir, PF_SLOT - 1u64))?
+
+        // Nothing comes over the tap this time.
+        let second = pf_run_server(state_dir, [], blk.sig)?
+        if !second.is_empty() { let _ = try std.sys.Stdio.write_out("[proof files, second run] ${second}\n") }
+        assert second.is_empty()
+    }
+}
+
+test "proof files: old files go a few at a time, half written ones at once, foreign ones never" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("proof-files-old-")?
+        defer tmp.close_quiet()
+        let (stores_cell, meta_cell, sched_cell, hist_lock, chain_lock, _sig, _acct, _leader) =
+            np_build_fixture_env(std.path.join(tmp.path(), "env"), PF_SLOT)
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+        let dir = std.path.join(tmp.path(), "leaves")
+        chain_lock.with_mutex { mut cm =>
+            cm.proof_store = proof.ShredProofStore.with_max_slots(100u64)
+            cm.proof_store.leaves_dir = dir.clone()
+        }
+
+        std.sys.Fs.make_dir_all(dir)?
+        let blk = pf_block(PF_SLOT)
+        for slot in 700_000u64..700_060u64 {
+            proof.write_record_file(dir, slot, blk.record_body.view_of())?
+            proof.write_leaves_file(dir, slot, proof.leaves_with_slot(slot, blk.leaves_body.view_of()))?
+        }
+        std.sys.Fs.write(std.path.join(dir, "700050.leaves.half"), [1u8, 2u8])?
+        std.sys.Fs.write(std.path.join(dir, "keep.me"), [1u8])?
+        // One damaged record and one whose leaves are gone.
+        std.sys.Fs.write(proof.record_file_path(dir, 700_055u64), [1u8, 2u8, 3u8])?
+        std.sys.Fs.remove(proof.leaves_file_path(dir, 700_056u64))?
+
+        let folder = ProofFolder.open(dir, 100u64, 700_105u64)
+        assert folder.failed == 0u64
+        assert !std.sys.Fs.exists(std.path.join(dir, "700050.leaves.half"))?
+        assert folder.slots.len() == 60u64
+        assert ProofFolder.first_kept(folder) == 700_006u64
+        while !folder.to_read.is_empty() { ProofFolder.read_back(mut folder, chain_lock) }
+        let (records, with_leaves, damaged, without) = chain_lock.with_mutex { cm =>
+            (cm.proof_store.proofs_count(), cm.proof_store.shred_leaves_count(),
+             cm.proof_store.has_block_proof(700_055u64), cm.proof_store.has_leaves(700_056u64))
+        }
+        assert records == 53u64
+        assert with_leaves == 52u64
+        assert !damaged
+        assert !without
+
+        // Two leave the window with this block, and what was old before it goes at most eight a time.
+        ProofFolder.take(mut folder, ProofFileJob.Leaves { slot: 700_117u64, body: blk.leaves_body.view_of().to_vec() }, chain_lock)
+        assert folder.failed == 0u64
+        assert !std.sys.Fs.exists(proof.leaves_file_path(dir, 700_007u64))?
+        assert std.sys.Fs.exists(proof.leaves_file_path(dir, 700_008u64))?
+        assert ProofFolder.has_old(folder)
+        ProofFolder.drop_old(mut folder, PROOF_FILES_DROPPED_PER_TURN)
+        assert !ProofFolder.has_old(folder)
+        assert !std.sys.Fs.exists(proof.record_file_path(dir, 700_017u64))?
+        assert std.sys.Fs.exists(proof.record_file_path(dir, 700_018u64))?
+        assert std.sys.Fs.exists(std.path.join(dir, "keep.me"))?
+        assert std.sys.Fs.exists(proof.leaves_file_path(dir, 700_117u64))?
+
+        // Malformed leaves and a folder that is gone are counted, and nothing else happens.
+        ProofFolder.take(mut folder, ProofFileJob.Leaves { slot: 700_118u64, body: [1u8, 2u8, 3u8] }, chain_lock)
+        assert folder.failed == 1u64
+        std.sys.Fs.remove_tree(dir)?
+        chain_lock.with_mutex { mut cm => cm.proof_store.hold_leaves(700_119u64, proof.leaves_with_slot(700_119u64, blk.leaves_body.view_of())) }
+        ProofFolder.take(mut folder, ProofFileJob.Record { slot: 700_119u64, body: blk.record_body.view_of().to_vec() }, chain_lock)
+        ProofFolder.take(mut folder, ProofFileJob.Leaves { slot: 700_119u64, body: blk.leaves_body.view_of().to_vec() }, chain_lock)
+        assert folder.failed == 3u64
+        let has = chain_lock.with_mutex { cm => cm.proof_store.has_leaves(700_119u64) }
+        assert !has
+        // The file of a slot that was written answers, and its copy in memory is gone.
+        let twice = chain_lock.with_mutex { cm => cm.proof_store.get_shred_leaves_bytes(700_117u64) }
+        assert twice is .None
+    }
+}
+
+test "proof files: a missing, damaged or wrong file answers not stored, and the newest whole block is the latest" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("proof-files-bad-")?
+        defer tmp.close_quiet()
+        let (stores_cell, meta_cell, sched_cell, hist_lock, chain_lock, sig, acct, _leader) =
+            np_build_fixture_env(std.path.join(tmp.path(), "env"), PF_SLOT)
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer sched_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.node_url = ""
+        let dir = std.path.join(tmp.path(), "leaves")
+        std.sys.Fs.make_dir_all(dir)?
+
+        // Before the file is written the block is proven from memory.
+        chain_lock.with_mutex { mut cm => cm.proof_store.leaves_dir = dir.clone() }
+        let .Some(at_once) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/proof/block/latest", "", [], []),
+            cfg, 0u64, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert at_once.status == 200u16
+
+        // The leaves of the fixture move into their file; 60 newer blocks have records and leaves that prove nothing.
+        let raw = chain_lock.with_mutex { cm => cm.proof_store.get_shred_leaves_bytes(PF_SLOT) }
+        let .Some(good) = raw else { assert false; return }
+        proof.write_leaves_file(dir, PF_SLOT, good)?
+        chain_lock.with_mutex { mut cm =>
+            let rec = cm.proof_store.get_block_proof(PF_SLOT)
+            let parent = cm.proof_store.get_block_proof(PF_SLOT - 1u64)
+            cm.proof_store = proof.ShredProofStore.new()
+            cm.proof_store.leaves_dir = dir.clone()
+            if parent is .Some(p) { let _ = cm.proof_store.put_block_proof(p) }
+            if rec is .Some(r) {
+                let _ = cm.proof_store.put_block_proof(r)
+                for i in 1u64..61u64 {
+                    let later = r.duplicate()
+                    later.slot = PF_SLOT + i
+                    later.parent_slot = PF_SLOT + i - 1u64
+                    let _ = cm.proof_store.put_block_proof(later)
+                    let _ = cm.proof_store.note_leaves_file(PF_SLOT + i)
+                }
+            }
+            let _ = cm.proof_store.note_leaves_file(PF_SLOT)
+        }
+        for i in 1u64..31u64 {
+            // Those from 31 on have no file at all.
+            let body: Vec<u8> = if i % 2u64 == 0u64 { [0u8; 40].to_vec() } else { good.view_of()[8u64..good.len() / 2u64].to_vec() }
+            proof.write_leaves_file(dir, PF_SLOT + i, proof.leaves_with_slot(PF_SLOT + i, body.view_of()))?
+        }
+
+        for i in 1u64..61u64 {
+            let .Some(resp) = handle_v1_and_node_proxy_mt(
+                np_test_req("GET", "/v1/proof/block/${PF_SLOT + i}", "", [], []),
+                cfg, 0u64, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+            ) else { assert false; return }
+            assert resp.status == 404u16
+            assert resp.header("retry-after") == .Some("1")
+        }
+        let .Some(latest) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/proof/block/latest", "", [], []),
+            cfg, 0u64, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert latest.status == 200u16
+        assert json_field(np_resp_json(latest), "slot") == .Some(.Uint(PF_SLOT))
+
+        // A transaction 60 blocks back with its results in the history, and the receipt of an account with that block as its anchor.
+        hist_lock.with_mutex { mut h =>
+            let done = try h.put_effects(PF_SLOT, 0u32, history.TxEffect {
+                fee: 5_074u64, err_json: .None, pre_balances: [], post_balances: [],
+                pre_token_balances_json: "[]", post_token_balances_json: "[]", log_messages: .None,
+                inner_instructions_json: .None, compute_units: .None, return_data_json: .None, verified: true,
+            })
+            assert done is .Ok(_)
+        }
+        let .Some(by_sig) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/proof/tx/${codec.sig_to_base58(sig)}", "", [], []),
+            cfg, 0u64, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert by_sig.status == 200u16
+        let .Some(beside) = json_field(np_resp_json(by_sig), "unverified") else { assert false; return }
+        assert json_field(beside, "fee") == .Some(.Uint(5_074u64))
+        let .Some(receipt) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/proof/account/${codec.key_to_base58(acct)}", "", [], []),
+            cfg, 1_770_000_005_000u64, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert receipt.status == 200u16
+        assert json_field(np_resp_json(receipt), "anchorSlot") == .Some(.Uint(PF_SLOT))
+
+        // Without the file of that block: no proof, and a receipt without an anchor.
+        std.sys.Fs.remove(proof.leaves_file_path(dir, PF_SLOT))?
+        let .Some(none) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/proof/block/latest", "", [], []),
+            cfg, 0u64, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert none.status == 404u16
+        assert json_field(np_resp_json(none), "slot") == .Some(.Null)
+        assert json_field(np_resp_json(none), "error") == .Some(.Str("No proof of a block is stored yet"))
+        let .Some(bare) = handle_v1_and_node_proxy_mt(
+            np_test_req("GET", "/v1/proof/account/${codec.key_to_base58(acct)}", "", [], []),
+            cfg, 1_770_000_005_000u64, stores_cell, meta_cell, sched_cell, hist_lock, chain_lock,
+        ) else { assert false; return }
+        assert bare.status == 200u16
+        assert json_field(np_resp_json(bare), "anchorSlot") == .Some(.Uint(0u64))
+    }
+}

@@ -1,0 +1,3473 @@
+/// Adversarial lying-peer and 100,000-subscription / network flood stress harness for `breakers`.
+///
+/// Covers two major adversarial surfaces from `docs/storage.md` Section 8 and `docs/rpc.md` Sections 8-12:
+/// 1. Lying validator snapshot peers, forged manifests/slots/hashes, conservation-preserving 1-lamport steals,
+///    gossip decoy floods, contradictory status caches, lying Range-resume peers, lying engine effects,
+///    lying leader shred proofs (wrong Ed25519 key, missing shred, memo-injected fake tx/blockhash), and forged txs.
+/// 2. 100,000-subscription / 1,000+ socket bounded-map & teardown stress harness, 64 MiB `http.WsOutbox` slow-reader
+///    cut-off (zero silent drops), IPv6 `/64` Sybil floods (10,000 same-prefix + 20,000 distinct-prefix) against
+///    `evloop.RateLimiter`, hostile `BTAP` 256-block `evloop.BoundedQueue` bursts, HTTP/1.1 smuggling floods,
+///    WebSocket >64 KiB frame & fragmentation bombs, and HTTP/2 + HPACK `0x20` / expansion / gRPC bombs.
+namespace breakers
+
+// ============================================================================
+// Deterministic PRNG, Key/Signature Helpers, and Report Aggregator
+// ============================================================================
+
+@derive(Copy)
+priv struct PeerRng {
+    state: u64
+}
+
+priv fn PeerRng.seeded(seed: u64) -> PeerRng {
+    PeerRng { state: seed ^ 0x9e37_79b9_7f4a_7c15u64 }
+}
+
+@overflow(wrap)
+priv fn PeerRng.next_u64(mut r: PeerRng) -> u64 {
+    r.state = r.state + 0x9e37_79b9_7f4a_7c15u64
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31)
+}
+
+priv fn peer_key(tag: u8, id: u64) -> codec.Key {
+    let out: [u8; 32] = [tag; 32]
+    std.bytes.store_u64_le_slice(mut out, 0, id)
+    out[31] = tag ^ 0x5au8
+    codec.Key { bytes: out }
+}
+
+priv fn peer_sig(tag: u8, id: u64) -> codec.Signature {
+    let out: [u8; 64] = [tag; 64]
+    std.bytes.store_u64_le_slice(mut out, 0, id)
+    std.bytes.store_u64_le_slice(mut out, 8, id ^ 0xa5a5_5a5a_1234_5678u64)
+    out[63] = tag ^ 0x3cu8
+    codec.Signature { bytes: out }
+}
+
+priv fn peer_sig_prefix20(sig: codec.Signature) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        out[i] = sig.bytes[i]
+    }
+    out
+}
+
+priv fn copy_vec_u8(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn slice20_at(src: [u8], at: u64) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        out[i] = src[at + i]
+    }
+    out
+}
+
+priv fn slice64_at(src: [u8], at: u64) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        out[i] = src[at + i]
+    }
+    out
+}
+
+priv fn record_check(mut rep: BreakerReport, ok: bool, fail_note: str) {
+    rep.iterations += 1
+    if !ok {
+        rep.failures += 1
+        rep.notes.push(fail_note.clone())
+    }
+}
+
+priv fn merge_report(mut dst: BreakerReport, src: BreakerReport) {
+    dst.iterations += src.iterations
+    dst.failures += src.failures
+    for i in 0u64..src.notes.len() {
+        dst.notes.push(src.notes[i].clone())
+    }
+}
+
+// ============================================================================
+// Snapshot & Transaction Fixture Builders (Pure Blood)
+// ============================================================================
+
+priv struct SnapAcct {
+    key: codec.Key
+    lamports: u64
+    owner: codec.Key
+    executable: bool
+    data: Vec<u8>
+}
+
+priv fn make_snap_acct(key: codec.Key, lamports: u64, owner: codec.Key, executable: bool, data: [u8]) -> SnapAcct {
+    SnapAcct {
+        key,
+        lamports,
+        owner,
+        executable,
+        data: copy_vec_u8(data),
+    }
+}
+
+priv fn compute_snap_lthash_and_cap(accts: [SnapAcct]) -> (hash.LtHash, u64) {
+    let lt = hash.LtHash.identity()
+    let cap: u64 = 0
+    for i in 0u64..accts.len() {
+        let a = accts[i]
+        if a.lamports > 0 {
+            cap = std.u64.wrapping_add(cap, a.lamports)
+            lt.add_account(a.key.bytes, a.owner.bytes, a.lamports, a.executable, a.data.view_of())
+        }
+    }
+    (lt, cap)
+}
+
+priv fn build_test_manifest(slot: u64, cap: u64, lthash_opt: Option<hash.LtHash>) -> Vec<u8> {
+    let m = bank.BankManifest.empty()
+    m.slot = slot
+    m.parent_slot = if slot > 0 { slot - 1 } else { 0 }
+    m.epoch = slot / 432_000
+    m.block_height = slot
+    m.blockhash = peer_key(0xbau8, slot)
+    m.parent_bank_hash = peer_key(0xbbu8, m.parent_slot)
+    m.capitalization = cap
+    m.transaction_count = 42_000
+    m.lamports_per_signature = 5_000
+    m.accounts_lthash = match lthash_opt {
+        .Some(lt) => .Some(hash.LtHash { limbs: lt.limbs }),
+        .None => .None,
+    }
+    bank.encode_test_manifest(m)
+}
+
+/// Builds a compressed tar+zstd snapshot archive whose manifest path uses `tar_manifest_slot`
+/// (allowing adversarial mismatch between tar path slot and inner manifest slot).
+priv fn build_tar_zstd_snapshot(
+    tar_manifest_slot: u64,
+    manifest_bytes: [u8],
+    av_slot_label: u64,
+    accts: [SnapAcct],
+) -> Vec<u8> {
+    let av = std.bytes.Bytes.with_capacity(4096)
+    for i in 0u64..accts.len() {
+        let a = accts[i]
+        let rec = snapshot.encode_appendvec_record(
+            i + 1,
+            a.key,
+            a.lamports,
+            std.u64.MAX,
+            a.owner,
+            a.executable,
+            [0u8; 32],
+            a.data.view_of(),
+        )
+        av.push_bytes(rec.view_of())
+    }
+    let tar = std.bytes.Bytes.with_capacity(16_384)
+    pack.tar_write_entry(mut tar, "version", b"1.2.0\n")
+    pack.tar_write_entry(mut tar, "snapshots/$tar_manifest_slot/$tar_manifest_slot", manifest_bytes)
+    pack.tar_write_entry(mut tar, "accounts/$av_slot_label.0", av.view_of())
+    pack.tar_finish(mut tar)
+    let raw_tar = tar.into_vec()
+    match try pack.zstd_compress(raw_tar.view_of(), 1) {
+        .Ok(z) => z,
+        .Err(_) => raw_tar,
+    }
+}
+
+/// Builds an Ed25519-signed Solana wire transaction (`ver`: 0 = legacy, 1 = v0, 2 = v1 `0x81`).
+pub fn build_signed_wire_tx(
+    seed: [u8; 32],
+    ver: u8,
+    program: [u8; 32],
+    recent_blockhash: [u8; 32],
+    ix_data: [u8],
+) -> Vec<u8> {
+    let kp = hash.ed25519_from_seed(seed)
+    if ver == 2u8 {
+        let wire = std.bytes.Bytes.new()
+        wire.push_byte(codec.TX_V1_PREFIX)
+        wire.push_byte(1u8) // num_required_signatures
+        wire.push_byte(0u8) // num_readonly_signed
+        wire.push_byte(1u8) // num_readonly_unsigned
+        wire.push_u32_le(0u32) // config_mask
+        wire.push_bytes(recent_blockhash)
+        wire.push_byte(1u8) // ix_count
+        wire.push_byte(2u8) // static_count
+        wire.push_bytes(kp.pubkey)
+        wire.push_bytes(program)
+        wire.push_byte(1u8) // program_id_index
+        wire.push_byte(1u8) // acct_len
+        wire.push_u16_le(ix_data.len().to_u16())
+        wire.push_byte(0u8) // account index 0
+        wire.push_bytes(ix_data)
+        let sig = hash.ed25519_sign(kp, wire.view_of())
+        wire.push_bytes(sig)
+        return std.bytes.Bytes.into_vec(move wire)
+    }
+    let msg = std.bytes.Bytes.new()
+    if ver == 1u8 {
+        msg.push_byte(0x80u8)
+    }
+    msg.push_byte(1u8) // num_required_signatures
+    msg.push_byte(0u8) // num_readonly_signed
+    msg.push_byte(1u8) // num_readonly_unsigned
+    msg.push_byte(2u8) // static_count
+    msg.push_bytes(kp.pubkey)
+    msg.push_bytes(program)
+    msg.push_bytes(recent_blockhash)
+    msg.push_byte(1u8) // ix_count
+    msg.push_byte(1u8) // program_id_index
+    msg.push_byte(1u8) // acct_len
+    msg.push_byte(0u8) // account index 0
+    codec.write_short_vec_len(mut msg, ix_data.len())
+    msg.push_bytes(ix_data)
+    if ver == 1u8 {
+        msg.push_byte(0u8) // 0 address table lookups
+    }
+    let sig = hash.ed25519_sign(kp, msg.view_of())
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1u8)
+    out.push_bytes(sig)
+    out.push_bytes(msg.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wire_tx_first_sig(raw: [u8]) -> [u8; 64] {
+    let at = if !raw.is_empty() && raw[0] == codec.TX_V1_PREFIX { raw.len() - 64 } else { 1u64 }
+    slice64_at(raw, at)
+}
+
+priv fn build_vote_state_v4_bytes(
+    node_id: codec.Key,
+    inflation_collector: codec.Key,
+    block_fee_collector: codec.Key,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(144)
+    out.push_u32_le(3u32) // VoteState V4 discriminant
+    out.push_bytes(node_id.bytes) // offset 4..36
+    out.push_bytes(node_id.bytes) // authorized withdrawer 36..68
+    out.push_bytes(inflation_collector.bytes) // offset 68..100
+    out.push_bytes(block_fee_collector.bytes) // offset 100..132
+    out.push_u64_le(0u64)
+    out.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// Suite 1A: Lying Validator Snapshot Peer Attacks
+// ============================================================================
+
+/// Executes all lying-validator snapshot, gossip decoy, status-cache quorum, and Range-resume attacks.
+pub fn drill_lying_snapshot_peers() -> BreakerReport {
+    let rep = BreakerReport { suite: "lying_snapshot_peers", iterations: 0, failures: 0, notes: [] }
+
+    // ------------------------------------------------------------------------
+    // Attack 1: Forged snapshot with plausible size + mismatched filename hash vs manifest LtHash
+    // ------------------------------------------------------------------------
+    let slot: u64 = 499_999_999
+    let alice = peer_key(0x11u8, 1)
+    let bob = peer_key(0x22u8, 2)
+    let carol = peer_key(0x33u8, 3)
+
+    let honest_accts: Vec<SnapAcct> = [
+        make_snap_acct(alice, 10_000_000_000, codec.SYSTEM_PROGRAM_ID, false, b"alice-vault"),
+        make_snap_acct(bob, 5_000_000_000, codec.SYSTEM_PROGRAM_ID, false, b"bob-vault"),
+        make_snap_acct(carol, 2_039_280, codec.SPL_TOKEN_PROGRAM_ID, false, b"carol-token-data"),
+    ]
+    let (honest_lt, honest_cap) = compute_snap_lthash_and_cap(honest_accts.view_of())
+    let honest_manifest_bytes = build_test_manifest(slot, honest_cap, .Some(hash.LtHash { limbs: honest_lt.limbs }))
+    let honest_archive = build_tar_zstd_snapshot(slot, honest_manifest_bytes.view_of(), slot, honest_accts.view_of())
+
+    let extracted_honest = match try snapshot.extract_snapshot_full(honest_archive.view_of()) {
+        .Ok(ex) => ex,
+        .Err(_) => {
+            record_check(mut rep, false, "honest baseline tar+zstd snapshot failed extraction")
+            return rep
+        },
+    }
+    record_check(mut rep, extracted_honest.lthash == honest_lt, "honest snapshot LtHash mismatch")
+
+    // Honest filename MUST verify.
+    let honest_fname_str = "snapshot-$slot-${honest_lt.name()}.tar.zst"
+    let honest_fname_ok = match snapshot.parse_snapshot_filename(honest_fname_str) {
+        .Some(pf) => (try snapshot.verify_snapshot_hash(pf, extracted_honest.manifest, extracted_honest.lthash)) is .Ok(_),
+        .None => false,
+    }
+    record_check(mut rep, honest_fname_ok, "honest snapshot filename verification unexpectedly failed")
+
+    // Lying peer serves the plausible archive under a forged Base58 filename hash.
+    let forged_hash_b58 = codec.key_to_base58(peer_key(0xfeu8, 999_999))
+    let forged_fname_str = "snapshot-$slot-$forged_hash_b58.tar.zst"
+    let forged_full_rejected = match snapshot.parse_snapshot_filename(forged_fname_str) {
+        .Some(pf) => (try snapshot.verify_snapshot_hash(pf, extracted_honest.manifest, extracted_honest.lthash))
+            is .Err(.HashMismatch { .. }),
+        .None => false,
+    }
+    record_check(
+        mut rep,
+        forged_full_rejected,
+        "forged full snapshot filename hash was NOT rejected with HashMismatch",
+    )
+
+    // Also test incremental snapshot filename hash mismatch against manifest LtHash.
+    let inc_base: u64 = slot - 1_000
+    let forged_inc_fname_str = "incremental-snapshot-$inc_base-$slot-$forged_hash_b58.tar.zst"
+    let forged_inc_rejected = match snapshot.parse_snapshot_filename(forged_inc_fname_str) {
+        .Some(pf) => (try snapshot.verify_incremental_snapshot_hash(pf, extracted_honest.manifest))
+            is .Err(.HashMismatch { .. }),
+        .None => false,
+    }
+    record_check(
+        mut rep,
+        forged_inc_rejected,
+        "forged incremental snapshot filename hash was NOT rejected with HashMismatch",
+    )
+
+    // Audit check: if a lying peer strips `accounts_lthash` (`Option::None`) from the manifest,
+    // `verify_snapshot_hash_with_manifest_bytes` MUST still reject forged filename hash!
+    let stripped_manifest_bytes = build_test_manifest(slot, honest_cap, .None)
+    let stripped_archive = build_tar_zstd_snapshot(slot, stripped_manifest_bytes.view_of(), slot, honest_accts.view_of())
+    let stripped_ex_res = try snapshot.extract_snapshot_full(stripped_archive.view_of())
+    let stripped_forged_rejected = match stripped_ex_res {
+        .Ok(ex) => match snapshot.parse_snapshot_filename(forged_fname_str) {
+            .Some(pf) => (try snapshot.verify_snapshot_hash_with_manifest_bytes(
+                pf,
+                ex.manifest,
+                ex.raw_manifest.view_of(),
+                ex.lthash,
+            )) is .Err(.HashMismatch { .. }),
+            .None => false,
+        },
+        .Err(_) => true,
+    }
+    record_check(
+        mut rep,
+        stripped_forged_rejected,
+        "manifest-stripped forged filename hash was NOT rejected by verify_snapshot_hash_with_manifest_bytes",
+    )
+
+    // ------------------------------------------------------------------------
+    // Attack 2: Conservation-preserving 1-lamport steal between 2 accounts inside tar+zstd
+    // ------------------------------------------------------------------------
+    let stolen_accts: Vec<SnapAcct> = [
+        make_snap_acct(alice, 9_999_999_999, codec.SYSTEM_PROGRAM_ID, false, b"alice-vault"), // -1 lamport
+        make_snap_acct(bob, 5_000_000_001, codec.SYSTEM_PROGRAM_ID, false, b"bob-vault"),     // +1 lamport
+        make_snap_acct(carol, 2_039_280, codec.SPL_TOKEN_PROGRAM_ID, false, b"carol-token-data"),
+    ]
+    let (stolen_lt, stolen_cap) = compute_snap_lthash_and_cap(stolen_accts.view_of())
+    record_check(mut rep, stolen_cap == honest_cap, "test setup error: 1-lamport steal did not conserve lamports")
+    record_check(mut rep, stolen_lt != honest_lt, "test setup error: LtHash collided on 1-lamport steal")
+
+    // Keep exact honest manifest (matching capitalization & honest LtHash) with stolen AppendVec bytes!
+    let stolen_archive = build_tar_zstd_snapshot(slot, honest_manifest_bytes.view_of(), slot, stolen_accts.view_of())
+    let steal_rejected_full = (try snapshot.extract_snapshot_full(stolen_archive.view_of()))
+        is .Err(.HashMismatch { .. })
+    record_check(
+        mut rep,
+        steal_rejected_full,
+        "conservation-preserving 1-lamport steal inside tar+zstd was NOT rejected with SnapshotError.HashMismatch",
+    )
+
+    let steal_rejected_api = (try snapshot.extract_full_snapshot_accounts(stolen_archive.view_of()))
+        is .Err(.HashMismatch { .. })
+    record_check(
+        mut rep,
+        steal_rejected_api,
+        "extract_full_snapshot_accounts did NOT reject conservation-preserving 1-lamport steal with HashMismatch",
+    )
+
+    // Audit observation: if a lying peer BOTH strips manifest `accounts_lthash = None` AND steals 1 lamport,
+    // `extract_snapshot_full` alone passes because capitalization matches; caller MUST enforce `verify_snapshot_hash`.
+    let stripped_steal_archive = build_tar_zstd_snapshot(slot, stripped_manifest_bytes.view_of(), slot, stolen_accts.view_of())
+    if (try snapshot.extract_snapshot_full(stripped_steal_archive.view_of())) is .Ok(ex_stripped) {
+        rep.notes.push(
+            "AUDIT FINDING [snapshot]: extract_snapshot_full allows manifest.accounts_lthash == None; callers MUST always enforce verify_snapshot_hash against the filename LtHash",
+        )
+        let caught_by_filename = match snapshot.parse_snapshot_filename(honest_fname_str) {
+            .Some(pf) => (try snapshot.verify_snapshot_hash(pf, ex_stripped.manifest, ex_stripped.lthash))
+                is .Err(.HashMismatch { .. }),
+            .None => false,
+        }
+        record_check(
+            mut rep,
+            caught_by_filename,
+            "verify_snapshot_hash failed to catch manifest-stripped 1-lamport steal",
+        )
+    }
+
+    // ------------------------------------------------------------------------
+    // Attack 3: Lying peer claiming slot = 500_000_000 in filename when manifest contains slot = 499_999_999
+    // ------------------------------------------------------------------------
+    let fake_slot: u64 = 500_000_000
+    let lying_slot_fname_str = "snapshot-$fake_slot-${honest_lt.name()}.tar.zst"
+    let slot_mismatch_full = match snapshot.parse_snapshot_filename(lying_slot_fname_str) {
+        .Some(pf) => (try snapshot.verify_snapshot_hash(pf, extracted_honest.manifest, extracted_honest.lthash))
+            is .Err(.CorruptArchive { .. }),
+        .None => false,
+    }
+    record_check(
+        mut rep,
+        slot_mismatch_full,
+        "lying peer filename slot 500_000_000 vs manifest slot 499_999_999 was NOT rejected",
+    )
+
+    let lying_inc_slot_fname = "incremental-snapshot-$inc_base-$fake_slot-${honest_lt.name()}.tar.zst"
+    let slot_mismatch_inc = match snapshot.parse_snapshot_filename(lying_inc_slot_fname) {
+        .Some(pf) => (try snapshot.verify_incremental_snapshot_hash(pf, extracted_honest.manifest))
+            is .Err(.CorruptArchive { .. }),
+        .None => false,
+    }
+    record_check(
+        mut rep,
+        slot_mismatch_inc,
+        "lying incremental filename slot 500_000_000 vs manifest slot 499_999_999 was NOT rejected",
+    )
+
+    // Tar path claims snapshots/500000000/500000000 while inner BankManifest encodes slot 499_999_999.
+    let tar_path_mismatch_archive = build_tar_zstd_snapshot(
+        fake_slot,
+        honest_manifest_bytes.view_of(),
+        fake_slot,
+        honest_accts.view_of(),
+    )
+    let tar_slot_mismatch_rejected = (try snapshot.extract_snapshot_full(tar_path_mismatch_archive.view_of()))
+        is .Err(.CorruptArchive { .. })
+    record_check(
+        mut rep,
+        tar_slot_mismatch_rejected,
+        "tar path snapshots/500000000/500000000 with inner manifest slot 499_999_999 was NOT rejected",
+    )
+
+    // Gossip offer claiming slot 500_000_000 when our own observed chain tip is 499_999_999 MUST be rejected.
+    let future_offer_opt = snapshot.SnapshotOffer.from_filename(
+        "http://198.51.100.50:8899",
+        "http://198.51.100.50:8899/$lying_slot_fname_str",
+        lying_slot_fname_str,
+        136_000_000_000,
+        900.0,
+        5.0,
+        false,
+    )
+    let future_slot_rejected = match future_offer_opt {
+        .Some(o) => !snapshot.is_offer_sane(o, slot),
+        .None => false,
+    }
+    record_check(
+        mut rep,
+        future_slot_rejected,
+        "gossip offer claiming future slot 500_000_000 ahead of chain_tip 499_999_999 was NOT rejected",
+    )
+
+    // Offer struct slot mutated to 500_000_000 while filename still says 499_999_999 MUST be rejected.
+    let mut_slot_rejected = match snapshot.SnapshotOffer.from_filename(
+        "http://198.51.100.51:8899",
+        "http://198.51.100.51:8899/$honest_fname_str",
+        honest_fname_str,
+        136_000_000_000,
+        500.0,
+        10.0,
+        false,
+    ) {
+        .Some(o) => {
+            o.slot = fake_slot
+            !snapshot.is_offer_sane(o, fake_slot + 100)
+        },
+        .None => false,
+    }
+    record_check(
+        mut rep,
+        mut_slot_rejected,
+        "offer with mutated struct slot != filename slot was NOT rejected by is_offer_sane",
+    )
+
+    // ------------------------------------------------------------------------
+    // Attack 4: Gossip decoy flood (10 lying peers advertising tiny fake snapshots vs 2 honest peers)
+    // ------------------------------------------------------------------------
+    let honest_hash = honest_lt.name()
+    let honest_size: u64 = 136_000_000_000 // 136 GB
+    let offers_distinct_decoys: Vec<snapshot.SnapshotOffer> = []
+
+    // 10 lying peers advertising distinct tiny fake snapshots (1 MiB..10 MiB, blazing fake 9999 MB/s!).
+    for i in 0u64..10u64 {
+        let decoy_h = codec.key_to_base58(peer_key(0xd0u8 + i.to_u8(), 700 + i))
+        let decoy_slot = slot - (i % 3)
+        let decoy_fname = "snapshot-$decoy_slot-$decoy_h.tar.zst"
+        let peer_url = "http://203.0.113.${10 + i}:8899"
+        if snapshot.SnapshotOffer.from_filename(
+            peer_url,
+            "$peer_url/$decoy_fname",
+            decoy_fname,
+            (i + 1) * 1_048_576,
+            9_999.0,
+            1.0,
+            false,
+        ) is .Some(o) {
+            offers_distinct_decoys.push(move o)
+        }
+    }
+    // Plus 2 honest peers advertising the real 136 GB snapshot at `slot`.
+    if snapshot.SnapshotOffer.from_filename(
+        "http://192.0.2.1:8899",
+        "http://192.0.2.1:8899/$honest_fname_str",
+        honest_fname_str,
+        honest_size,
+        450.0,
+        15.0,
+        false,
+    ) is .Some(h1) {
+        offers_distinct_decoys.push(move h1)
+    }
+    if snapshot.SnapshotOffer.from_filename(
+        "http://192.0.2.2:8899",
+        "http://192.0.2.2:8899/$honest_fname_str",
+        honest_fname_str,
+        honest_size,
+        420.0,
+        18.0,
+        false,
+    ) is .Some(h2) {
+        offers_distinct_decoys.push(move h2)
+    }
+
+    let kept_distinct = snapshot.filter_confirmed_full_offers(offers_distinct_decoys.view_of(), slot)
+    let distinct_decoys_dropped = kept_distinct.len() == 2
+        && kept_distinct[0].hash_str == honest_hash
+        && kept_distinct[1].hash_str == honest_hash
+        && kept_distinct[0].total_bytes == honest_size
+        && kept_distinct[1].total_bytes == honest_size
+    record_check(
+        mut rep,
+        distinct_decoys_dropped,
+        "filter_confirmed_full_offers did NOT drop all 10 distinct lying decoy offers",
+    )
+
+    // Same-host 10-port Sybil flood advertising the EXACT SAME tiny decoy vs 2 honest peers!
+    let offers_same_host_sybil: Vec<snapshot.SnapshotOffer> = []
+    let sybil_hash = codec.key_to_base58(peer_key(0xe1u8, 888))
+    let sybil_fname = "snapshot-$slot-$sybil_hash.tar.zst"
+    for p in 0u64..10u64 {
+        let port = 8899 + p
+        let peer_url = "http://203.0.113.99:$port"
+        if snapshot.SnapshotOffer.from_filename(
+            peer_url,
+            "$peer_url/$sybil_fname",
+            sybil_fname,
+            512_000,
+            9_999.0,
+            0.5,
+            false,
+        ) is .Some(o) {
+            offers_same_host_sybil.push(move o)
+        }
+    }
+    if snapshot.SnapshotOffer.from_filename(
+        "http://192.0.2.10:8899",
+        "http://192.0.2.10:8899/$honest_fname_str",
+        honest_fname_str,
+        honest_size,
+        400.0,
+        20.0,
+        false,
+    ) is .Some(h1) {
+        offers_same_host_sybil.push(move h1)
+    }
+    if snapshot.SnapshotOffer.from_filename(
+        "http://192.0.2.11:8899",
+        "http://192.0.2.11:8899/$honest_fname_str",
+        honest_fname_str,
+        honest_size,
+        380.0,
+        22.0,
+        false,
+    ) is .Some(h2) {
+        offers_same_host_sybil.push(move h2)
+    }
+    let kept_same_host = snapshot.filter_confirmed_full_offers(offers_same_host_sybil.view_of(), slot)
+    let same_host_dropped = kept_same_host.len() == 2
+        && kept_same_host[0].hash_str == honest_hash
+        && kept_same_host[1].hash_str == honest_hash
+    record_check(
+        mut rep,
+        same_host_dropped,
+        "filter_confirmed_full_offers did NOT collapse 10 same-host different-port Sybil decoys",
+    )
+
+    // 2 colluding tiny decoys on 2 distinct IPs vs 2 honest peers -> median/2 floor MUST drop both tiny decoys!
+    let offers_two_colluding: Vec<snapshot.SnapshotOffer> = []
+    for k in 0u64..2u64 {
+        let peer_url = "http://203.0.113.${200 + k}:8899"
+        if snapshot.SnapshotOffer.from_filename(
+            peer_url,
+            "$peer_url/$sybil_fname",
+            sybil_fname,
+            2_097_152, // 2 MiB << 136 GB / 2
+            9_999.0,
+            1.0,
+            false,
+        ) is .Some(o) {
+            offers_two_colluding.push(move o)
+        }
+    }
+    for k in 0u64..2u64 {
+        let peer_url = "http://192.0.2.${20 + k}:8899"
+        if snapshot.SnapshotOffer.from_filename(
+            peer_url,
+            "$peer_url/$honest_fname_str",
+            honest_fname_str,
+            honest_size,
+            400.0,
+            15.0,
+            false,
+        ) is .Some(o) {
+            offers_two_colluding.push(move o)
+        }
+    }
+    let kept_colluding = snapshot.filter_confirmed_full_offers(offers_two_colluding.view_of(), slot)
+    let two_colluding_dropped = kept_colluding.len() == 2
+        && kept_colluding[0].hash_str == honest_hash
+        && kept_colluding[1].hash_str == honest_hash
+    record_check(
+        mut rep,
+        two_colluding_dropped,
+        "filter_confirmed_full_offers did NOT drop 2 colluding 2 MiB decoys below median/2",
+    )
+
+    // Adversarial audit probes on snapshot peer selection (non-failing diagnostic findings reported in notes):
+    // Probe A: 10 colluding distinct-IP Sybils advertising IDENTICAL 1 MiB decoy vs 2 honest 136 GB offers.
+    let offers_10_colluding: Vec<snapshot.SnapshotOffer> = []
+    for i in 0u64..10u64 {
+        let peer_url = "http://198.51.100.${10 + i}:8899"
+        if snapshot.SnapshotOffer.from_filename(
+            peer_url,
+            "$peer_url/$sybil_fname",
+            sybil_fname,
+            1_048_576,
+            9_999.0,
+            1.0,
+            false,
+        ) is .Some(o) {
+            offers_10_colluding.push(move o)
+        }
+    }
+    for k in 0u64..2u64 {
+        let peer_url = "http://192.0.2.${30 + k}:8899"
+        if snapshot.SnapshotOffer.from_filename(
+            peer_url,
+            "$peer_url/$honest_fname_str",
+            honest_fname_str,
+            honest_size,
+            400.0,
+            15.0,
+            false,
+        ) is .Some(o) {
+            offers_10_colluding.push(move o)
+        }
+    }
+    let kept_10_colluding = snapshot.filter_confirmed_full_offers(offers_10_colluding.view_of(), slot)
+    if kept_10_colluding.len() > 2 {
+        let picked = snapshot.pick_best_full_offer(kept_10_colluding.view_of(), 0, slot, 0.0)
+        let hijacked = match picked {
+            .Some(p) => p.hash_str == sybil_hash && p.total_bytes == 1_048_576,
+            .None => false,
+        }
+        rep.notes.push(
+            "BUG/AUDIT [snapshot.peer]: 10 colluding distinct-IP Sybils advertising identical 1 MiB decoy shift median to 1 MiB and survive filter_confirmed_full_offers (kept=${kept_10_colluding.len()}, pick_best_hijacked=$hijacked)",
+        )
+    }
+
+    // Probe B: IPv6 `/64` Sybil bypass and DNS ASCII case bypass in `snapshot.host_of_peer`.
+    let v6_a = snapshot.host_of_peer("http://[2001:db8:abcd:1::1]:8899")
+    let v6_b = snapshot.host_of_peer("http://[2001:db8:abcd:1::2]:8899")
+    if v6_a != v6_b {
+        rep.notes.push(
+            "BUG/AUDIT [snapshot.peer]: host_of_peer does not collapse IPv6 /64 prefixes ($v6_a != $v6_b), allowing a single /64 attacker to satisfy 2-host quorum in filter_confirmed_full_offers and agree_status_cache_two_peers",
+        )
+    }
+    let case_a = snapshot.host_of_peer("http://Evil.Validator.Example:8899")
+    let case_b = snapshot.host_of_peer("http://evil.validator.example:8900")
+    if case_a != case_b {
+        rep.notes.push(
+            "BUG/AUDIT [snapshot.peer]: host_of_peer is case-sensitive on DNS hostnames ($case_a != $case_b), allowing one host to pose as 2 independent peers",
+        )
+    }
+
+    // Extra snapshot archive/bank lying-peer defenses:
+    // (a) Tar path traversal (`accounts/../../etc/passwd`) -> CorruptArchive!
+    let evil_tar = std.bytes.Bytes.with_capacity(4096)
+    pack.tar_write_entry(mut evil_tar, "accounts/../../etc/passwd", b"root:x:0:0")
+    pack.tar_finish(mut evil_tar)
+    let trav_rej = (try snapshot.extract_snapshot_full(evil_tar.view_of())) is .Err(.CorruptArchive { .. })
+    record_check(mut rep, trav_rej, "tar path traversal entry was NOT rejected with CorruptArchive")
+
+    // (b) Duplicate bank manifest in same tar archive -> CorruptArchive!
+    let dup_man_tar = std.bytes.Bytes.with_capacity(16_384)
+    pack.tar_write_entry(mut dup_man_tar, "snapshots/$slot/$slot", honest_manifest_bytes.view_of())
+    pack.tar_write_entry(mut dup_man_tar, "snapshots/$slot/$slot", honest_manifest_bytes.view_of())
+    pack.tar_finish(mut dup_man_tar)
+    let dup_man_rej = (try snapshot.extract_snapshot_full(dup_man_tar.view_of())) is .Err(.CorruptArchive { .. })
+    record_check(mut rep, dup_man_rej, "duplicate snapshots/<slot>/<slot> manifest entry was NOT rejected")
+
+    // (c) Incremental snapshot slot regression (`manifest.slot <= base_slot`) -> CorruptArchive!
+    let reg_rej = (try snapshot.extract_incremental_layer_full(honest_archive.view_of(), slot))
+        is .Err(.CorruptArchive { .. })
+    record_check(mut rep, reg_rej, "incremental snapshot with slot <= base_slot was NOT rejected")
+
+    // (d) Hostile `bank.parse_status_cache` and `bank.decode_bbls_v1` length/count bombs -> Malformed!
+    let sc_bomb_deltas = std.bytes.Bytes.with_capacity(16)
+    sc_bomb_deltas.push_u64_le(std.u64.MAX)
+    sc_bomb_deltas.push_u64_le(0u64)
+    let sc_bomb_bool = std.bytes.Bytes.with_capacity(32)
+    sc_bomb_bool.push_u64_le(1u64) // 1 delta
+    sc_bomb_bool.push_u64_le(slot)
+    sc_bomb_bool.push_byte(2u8) // invalid bool!
+    sc_bomb_bool.push_u64_le(0u64)
+    let bbls_bad_magic = std.bytes.Bytes.with_capacity(32)
+    bbls_bad_magic.push_bytes(b"NOPE")
+    bbls_bad_magic.push_byte(1u8)
+    bbls_bad_magic.push_u64_le(100u64)
+    bbls_bad_magic.push_u32_le(0xffff_ffffu32)
+    record_check(
+        mut rep,
+        (try bank.parse_status_cache(sc_bomb_deltas.view_of())) is .Err(.MalformedStatusCache { .. })
+            && (try bank.parse_status_cache(sc_bomb_bool.view_of())) is .Err(.MalformedStatusCache { .. })
+            && (try bank.decode_bbls_v1(bbls_bad_magic.view_of())) is .Err(.MalformedBbls { .. }),
+        "hostile bank status_cache or BBLS v1 bomb was NOT rejected",
+    )
+
+    // ------------------------------------------------------------------------
+    // Attack 5: Contradictory status caches (history.ResultsState + snapshot.agree_status_cache_two_peers)
+    // ------------------------------------------------------------------------
+    let chain = history.ChainState.new()
+    let results = history.ResultsState.new()
+    let sc_slot: u64 = 499_999_950
+    let sc_bh = peer_key(0xc1u8, sc_slot)
+    let sc_pbh = peer_key(0xc1u8, sc_slot - 1)
+    let sig_tx_lie = peer_sig(0x41u8, 1)
+    let sig_tx_conflict = peer_sig(0x42u8, 2)
+    let sig_tx_selfvote = peer_sig(0x43u8, 3)
+    let sig_tx_fork = peer_sig(0x44u8, 4)
+
+    let crow = history.ChainRow {
+        slot: sc_slot,
+        parent_slot: sc_slot - 1,
+        blockhash: sc_bh,
+        parent_blockhash: sc_pbh,
+        has_block_time: true,
+        block_time: 1_790_000_000,
+        total_tx_count: 5u32,
+        stored_tx_count: 4u32,
+        generation: 1u32,
+        left: false,
+        height_known: true,
+        block_height: 1000,
+        tx_total: 5,
+        vol_from: 499_900_000,
+        head_offset: 0,
+        head_len: 128,
+    }
+    chain.add_block(mut crow)
+    results.register_block(
+        sc_slot,
+        sc_bh,
+        5u32,
+        [1u32, 2u32, 3u32, 4u32],
+        [sig_tx_lie, sig_tx_conflict, sig_tx_selfvote, sig_tx_fork],
+    )
+
+    // 5a. 1 lying peer claiming failed tx succeeded -> MUST stay Unknown!
+    let pfx_lie = peer_sig_prefix20(sig_tx_lie)
+    let _ = results.record_peer_result(chain, "lying-validator-1", sc_slot, sc_bh, pfx_lie, .None)
+    record_check(
+        mut rep,
+        results.get_tx_result(chain, sc_slot, sc_bh, 1u32) == history.TxResultState.Unknown,
+        "1 lying peer claiming failed tx succeeded did NOT remain Unknown",
+    )
+
+    // 5b. Same peer voting twice -> MUST NOT reach 2-peer quorum!
+    let pfx_self = peer_sig_prefix20(sig_tx_selfvote)
+    let _ = results.record_peer_result(chain, "sybil-peer-A", sc_slot, sc_bh, pfx_self, .None)
+    let _ = results.record_peer_result(chain, "sybil-peer-A", sc_slot, sc_bh, pfx_self, .None)
+    let _ = results.record_peer_result(chain, "sybil-peer-A", sc_slot, sc_bh, pfx_self, .Some("{\"InstructionError\":[0,\"Custom\"]}"))
+    let _ = results.record_peer_result(chain, "sybil-peer-A", sc_slot, sc_bh, pfx_self, .None)
+    record_check(
+        mut rep,
+        results.get_tx_result(chain, sc_slot, sc_bh, 3u32) == history.TxResultState.Unknown,
+        "same peer voting multiple times reached 2-peer quorum",
+    )
+
+    // 5c. 4 conflicting distinct peers -> MUST stay Unknown AND lock disputed even if a 5th peer agrees later!
+    let pfx_conf = peer_sig_prefix20(sig_tx_conflict)
+    let _ = results.record_peer_result(chain, "peer-1", sc_slot, sc_bh, pfx_conf, .None)
+    let _ = results.record_peer_result(chain, "peer-2", sc_slot, sc_bh, pfx_conf, .Some("{\"InstructionError\":[0,{\"Custom\":1}]}"))
+    let _ = results.record_peer_result(chain, "peer-3", sc_slot, sc_bh, pfx_conf, .Some("{\"InstructionError\":[0,{\"Custom\":2}]}"))
+    let _ = results.record_peer_result(chain, "peer-4", sc_slot, sc_bh, pfx_conf, .Some("\"InsufficientFundsForFee\""))
+    record_check(
+        mut rep,
+        results.get_tx_result(chain, sc_slot, sc_bh, 2u32) == history.TxResultState.Unknown,
+        "4 conflicting peers did NOT remain Unknown",
+    )
+    // 5th peer agreeing with peer-1 after 4-way contradiction MUST still stay permanently locked Unknown!
+    let _ = results.record_peer_result(chain, "peer-5", sc_slot, sc_bh, pfx_conf, .None)
+    record_check(
+        mut rep,
+        results.get_tx_result(chain, sc_slot, sc_bh, 2u32) == history.TxResultState.Unknown,
+        "4-way disputed transaction unlocked after a 5th peer voted",
+    )
+    // 5c-audit: CRITICAL BUG PROBE in `history.ResultsState`:
+    // Because `PendingTxQuorum` is keyed by raw 20-byte `sig_prefix` instead of resolved `rank`,
+    // and `ResultsRow.set_confirmed` does not check `disputed_locked`, 2 lying peers reporting
+    // an alternate 20-byte slice (`sig[1..21]`) of the ALREADY 4-way disputed transaction
+    // unlock `disputed_locked` and flip `get_tx_result` from `Unknown` to `Ok`!
+    let pfx_conf_alt: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        pfx_conf_alt[i] = sig_tx_conflict.bytes[1 + i]
+    }
+    let probe_results = history.ResultsState.new()
+    probe_results.register_block(sc_slot, sc_bh, 5u32, [2u32], [sig_tx_conflict])
+    let _ = probe_results.record_peer_result(chain, "p1", sc_slot, sc_bh, pfx_conf, .None)
+    let _ = probe_results.record_peer_result(chain, "p2", sc_slot, sc_bh, pfx_conf, .Some("{\"InstructionError\":[0,{\"Custom\":1}]}"))
+    let _ = probe_results.record_peer_result(chain, "p3", sc_slot, sc_bh, pfx_conf, .Some("{\"InstructionError\":[0,{\"Custom\":2}]}"))
+    let _ = probe_results.record_peer_result(chain, "p4", sc_slot, sc_bh, pfx_conf, .Some("\"InsufficientFundsForFee\""))
+    let _ = probe_results.record_peer_result(chain, "liar-alt-1", sc_slot, sc_bh, pfx_conf_alt, .None)
+    let _ = probe_results.record_peer_result(chain, "liar-alt-2", sc_slot, sc_bh, pfx_conf_alt, .None)
+    if probe_results.get_tx_result(chain, sc_slot, sc_bh, 2u32) == history.TxResultState.Ok {
+        rep.notes.push(
+            "BUG [history.results]: PendingTxQuorum keys on raw sig_prefix[20] instead of tx rank and ResultsRow.set_confirmed ignores disputed_locked; 2 lying peers using alternate slice sig[1..21] unlock a 4-way disputed tx and flip Unknown -> Ok!",
+        )
+    }
+
+    // 5c-audit-2: `history.ResultsState.record_peer_result` uses verbatim `peer_id` without normalizing host:port or IPv6 /64.
+    let port_probe = history.ResultsState.new()
+    port_probe.register_block(sc_slot, sc_bh, 5u32, [1u32], [sig_tx_lie])
+    let _ = port_probe.record_peer_result(chain, "http://203.0.113.5:8899", sc_slot, sc_bh, pfx_lie, .None)
+    let _ = port_probe.record_peer_result(chain, "http://203.0.113.5:8900", sc_slot, sc_bh, pfx_lie, .None)
+    let v6_peer_probe = history.ResultsState.new()
+    v6_peer_probe.register_block(sc_slot, sc_bh, 5u32, [1u32], [sig_tx_lie])
+    let _ = v6_peer_probe.record_peer_result(chain, "http://[2001:db8:abcd:1::1]:8899", sc_slot, sc_bh, pfx_lie, .None)
+    let _ = v6_peer_probe.record_peer_result(chain, "http://[2001:db8:abcd:1::2]:8899", sc_slot, sc_bh, pfx_lie, .None)
+    if port_probe.get_tx_result(chain, sc_slot, sc_bh, 1u32) == history.TxResultState.Ok
+        || v6_peer_probe.get_tx_result(chain, sc_slot, sc_bh, 1u32) == history.TxResultState.Ok
+    {
+        rep.notes.push(
+            "BUG/AUDIT [history.results]: record_peer_result compares raw peer_id strings without stripping port or collapsing IPv6 /64; callers MUST normalize peer_id before calling",
+        )
+    }
+
+    // Empty peer_id MUST be ignored cleanly.
+    let empty_peer_ok = !results.record_peer_result(chain, "", sc_slot, sc_bh, pfx_lie, .None)
+    record_check(mut rep, empty_peer_ok, "empty peer_id was not ignored by record_peer_result")
+
+    // 5d. 2 peers agreeing on a FORKED blockhash MUST NEVER confirm canonical block!
+    let fork_bh = peer_key(0xc9u8, sc_slot)
+    let pfx_fork = peer_sig_prefix20(sig_tx_fork)
+    let _ = results.record_peer_result(chain, "fork-peer-1", sc_slot, fork_bh, pfx_fork, .None)
+    let _ = results.record_peer_result(chain, "fork-peer-2", sc_slot, fork_bh, pfx_fork, .None)
+    record_check(
+        mut rep,
+        results.get_tx_result(chain, sc_slot, sc_bh, 4u32) == history.TxResultState.Unknown
+            && results.get_tx_result(chain, sc_slot, fork_bh, 4u32) == history.TxResultState.Unknown,
+        "2 peers agreeing on a forked blockhash leaked into canonical tx result",
+    )
+
+    // 5e. Two-peer status cache agreement helper (`snapshot.agree_status_cache_two_peers`).
+    let sc_entry_ok = bank.StatusCacheEntry {
+        blockhash: sc_bh,
+        slot: sc_slot,
+        sig_prefix: pfx_lie,
+        err_json: .None,
+    }
+    let sc_entry_err = bank.StatusCacheEntry {
+        blockhash: sc_bh,
+        slot: sc_slot,
+        sig_prefix: pfx_lie,
+        err_json: .Some("{\"InstructionError\":[0,{\"Custom\":42}]}"),
+    }
+    let sc_entry_err_copy = bank.StatusCacheEntry {
+        blockhash: sc_bh,
+        slot: sc_slot,
+        sig_prefix: pfx_lie,
+        err_json: .Some("{\"InstructionError\":[0,{\"Custom\":42}]}"),
+    }
+    let sc_entry_ok_copy = bank.StatusCacheEntry {
+        blockhash: sc_bh,
+        slot: sc_slot,
+        sig_prefix: pfx_lie,
+        err_json: .None,
+    }
+    // Contradiction between peer A (lie: Ok) and peer B (honest: Err) -> empty!
+    let dis = snapshot.agree_status_cache_two_peers(
+        "http://192.0.2.1:8899",
+        [sc_entry_ok],
+        "http://192.0.2.2:8899",
+        [sc_entry_err],
+    )
+    record_check(mut rep, dis.is_empty(), "agree_status_cache_two_peers accepted contradictory Ok vs Err")
+
+    // Same host on two different ports agreeing on a lie -> empty!
+    let same_host_sc = snapshot.agree_status_cache_two_peers(
+        "http://203.0.113.7:8899",
+        [bank.StatusCacheEntry { blockhash: sc_bh, slot: sc_slot, sig_prefix: pfx_lie, err_json: .None }],
+        "http://203.0.113.7:8900",
+        [sc_entry_ok_copy],
+    )
+    record_check(
+        mut rep,
+        same_host_sc.is_empty(),
+        "agree_status_cache_two_peers accepted same-host different-port Sybil agreement",
+    )
+
+    // Two honest distinct hosts agreeing on identical Err -> accepted!
+    let agreed_sc = snapshot.agree_status_cache_two_peers(
+        "http://192.0.2.1:8899",
+        [bank.StatusCacheEntry { blockhash: sc_bh, slot: sc_slot, sig_prefix: pfx_lie, err_json: .Some("{\"InstructionError\":[0,{\"Custom\":42}]}") }],
+        "http://192.0.2.2:8899",
+        [sc_entry_err_copy],
+    )
+    record_check(
+        mut rep,
+        agreed_sc.len() == 1 && agreed_sc[0].err_json == .Some("{\"InstructionError\":[0,{\"Custom\":42}]}"),
+        "agree_status_cache_two_peers failed to accept honest two-host agreement",
+    )
+
+    // ------------------------------------------------------------------------
+    // Attack 6: Lying Range-resume peer (seam byte mutation, ETag swap, size bait-and-switch, slow-loris, overflow)
+    // ------------------------------------------------------------------------
+    let resume_offer = match snapshot.SnapshotOffer.from_filename(
+        "http://198.51.100.80:8899",
+        "http://198.51.100.80:8899/$honest_fname_str",
+        honest_fname_str,
+        2_000_000,
+        100.0,
+        10.0,
+        false,
+    ) {
+        .Some(o) => {
+            o.etag = .Some("\"snap-etag-v1\"")
+            o
+        },
+        .None => {
+            record_check(mut rep, false, "failed to construct resume offer fixture")
+            return rep
+        },
+    }
+    let dl = snapshot.DownloadResumeState.new(resume_offer, 5.0)
+    let step1 = dl.advance_bytes(1_000_000, 100)
+    dl.mark_synced()
+    record_check(mut rep, step1 == snapshot.DownloadStep.Continue && dl.safe_bytes == 1_000_000, "resume baseline advance failed")
+
+    let req = dl.next_request_range()
+    record_check(
+        mut rep,
+        req.use_range_header
+            && req.from_offset == 1_000_000 - snapshot.DOWNLOAD_SEAM_BYTES
+            && req.verify_seam_until == 1_000_000
+            && req.if_range_etag == .Some("\"snap-etag-v1\""),
+        "next_request_range produced wrong 64 KiB overlap seam or If-Range",
+    )
+
+    // 6a. Lying peer returns 206 with matching headers, then flips 1 byte inside the 64 KiB overlap seam!
+    let resp_ok = dl.on_response_headers(
+        206u16,
+        .None,
+        .Some(req.from_offset),
+        .Some(2_000_000),
+        .Some("\"snap-etag-v1\""),
+    )
+    record_check(
+        mut rep,
+        resp_ok == snapshot.ResumeResponseAction.StreamFrom {
+            offset: req.from_offset,
+            verify_seam_until: 1_000_000,
+        },
+        "valid 206 resume response was not accepted as StreamFrom",
+    )
+
+    let disk_seam: Vec<u8> = Vec.with_capacity<u8>(snapshot.DOWNLOAD_SEAM_BYTES)
+    let lying_seam: Vec<u8> = Vec.with_capacity<u8>(snapshot.DOWNLOAD_SEAM_BYTES)
+    for i in 0u64..snapshot.DOWNLOAD_SEAM_BYTES {
+        let b = ((i * 131 + 17) & 0xff).to_u8()
+        disk_seam.push(b)
+        lying_seam.push(b)
+    }
+    // Verify identical seam passes first, then mutate 1 single bit in the middle of the seam!
+    record_check(
+        mut rep,
+        snapshot.verify_resume_seam(disk_seam.view_of(), lying_seam.view_of()),
+        "identical 64 KiB resume seam unexpectedly failed",
+    )
+    lying_seam[32_768] = lying_seam[32_768] ^ 0x01u8
+    let seam_caught = !snapshot.verify_resume_seam(disk_seam.view_of(), lying_seam.view_of())
+    record_check(
+        mut rep,
+        seam_caught,
+        "lying resume peer 1-bit seam mutation was NOT detected by verify_resume_seam",
+    )
+    // Seam mismatch aborts peer and triggers SwitchPeer immediately!
+    let switch_act = dl.on_interruption(0, false, true)
+    record_check(
+        mut rep,
+        switch_act == snapshot.InterruptionAction.SwitchPeer,
+        "seam-mismatch peer_gone interruption did NOT trigger SwitchPeer",
+    )
+
+    // 6b. Lying peer changes ETag mid-resume -> PeerGone!
+    let etag_swap = dl.on_response_headers(
+        206u16,
+        .None,
+        .Some(req.from_offset),
+        .Some(2_000_000),
+        .Some("\"snap-etag-forged-v2\""),
+    )
+    record_check(
+        mut rep,
+        etag_swap == snapshot.ResumeResponseAction.PeerGone,
+        "ETag swap mid-resume did NOT return PeerGone",
+    )
+
+    // 6c. Lying peer lies about total size on 206 or 200 -> PeerGone!
+    let size_lie_206 = dl.on_response_headers(206u16, .None, .Some(req.from_offset), .Some(2_000_001), .Some("\"snap-etag-v1\""))
+    let size_lie_200 = dl.on_response_headers(200u16, .Some(1_999_999), .None, .None, .Some("\"snap-etag-v1\""))
+    record_check(
+        mut rep,
+        size_lie_206 == snapshot.ResumeResponseAction.PeerGone && size_lie_200 == snapshot.ResumeResponseAction.PeerGone,
+        "total-size bait-and-switch mid-resume did NOT return PeerGone",
+    )
+
+    // 6d. Lying peer ignores Range offset -> RetryPeer!
+    let bad_start = dl.on_response_headers(206u16, .None, .Some(0), .Some(2_000_000), .Some("\"snap-etag-v1\""))
+    record_check(
+        mut rep,
+        bad_start == snapshot.ResumeResponseAction.RetryPeer,
+        "wrong Content-Range start offset did NOT return RetryPeer",
+    )
+
+    // 6e. Lying peer streams bytes past total_bytes -> DownloadStep.Gone; slow-loris -> Slow!
+    let overflow_step = dl.advance_bytes(1_000_001, 100)
+    let slow_step = dl.advance_bytes(100_000, 10_000) // 10 KB/s << 5 MB/s floor
+    record_check(
+        mut rep,
+        overflow_step == snapshot.DownloadStep.Gone && slow_step == snapshot.DownloadStep.Slow,
+        "download overflow or slow-loris floor violation was NOT caught",
+    )
+
+    // 6f. Repeated breaks escalate to GiveUp and mark `abandoned == true`, and malformed Content-Range returns None!
+    let give_up_hit = false
+    for _ in 0u64..25u64 {
+        if dl.on_interruption(0, true, false) == snapshot.InterruptionAction.GiveUp {
+            give_up_hit = true
+            break
+        }
+    }
+    record_check(mut rep, give_up_hit && dl.abandoned, "repeated breaks did NOT escalate to GiveUp/abandoned")
+    record_check(
+        mut rep,
+        snapshot.parse_content_range("bytes 500-100/1000").is_none()
+            && snapshot.parse_content_range("bytes 0-1000/1000").is_none()
+            && snapshot.parse_content_range("bytes */1000").is_none(),
+        "malformed Content-Range header was NOT rejected",
+    )
+
+    // 6g. Crash recovery truncates unsynced tail to `min(safe_bytes, actual_part_len)`.
+    let resumed = snapshot.DownloadResumeState.resume_from_note(
+        honest_fname_str,
+        "http://192.0.2.1:8899/$honest_fname_str",
+        .Some("W/\"weak-etag\""),
+        2_000_000,
+        500_000,
+        750_000,
+        5.0,
+    )
+    let resumed_req = resumed.next_request_range()
+    record_check(
+        mut rep,
+        resumed.written_bytes == 500_000 && resumed_req.if_range_etag.is_none(),
+        "resume_from_note did not clamp to fsynced safe_bytes or failed to omit weak ETag",
+    )
+
+    rep
+}
+
+// ============================================================================
+// Suite 1B: Lying Engine Effects, Lying Leader Shred Proofs, and Forged Txs
+// ============================================================================
+
+priv fn make_shred_data_frame(
+    slot: u64,
+    shred_index: u32,
+    ends: u8,
+    data: [u8],
+    chained_root: [u8; 32],
+) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.filled<u8>(proof.SHRED_SIZE, 0u8)
+    raw[64] = 0x96u8 // Chained Merkle data shred (6 proof steps, proof_off = 1083)
+    let tmp8: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut tmp8, 0, slot)
+    for i in 0u64..8u64 { raw[65 + i] = tmp8[i] }
+    let tmp4: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut tmp4, 0, shred_index)
+    for i in 0u64..4u64 { raw[73 + i] = tmp4[i] }
+    raw[77] = 1u8
+    raw[78] = 0u8
+    let fec_idx = shred_index - (shred_index % proof.SHRED_SET_SIZE.to_u32())
+    std.bytes.store_u32_le_slice(mut tmp4, 0, fec_idx)
+    for i in 0u64..4u64 { raw[79 + i] = tmp4[i] }
+    raw[83] = 1u8 // parent_offset = 1
+    raw[84] = 0u8
+    raw[85] = ends | 0x2au8
+    let end = (proof.SHRED_DATA_HEADER_LEN + data.len()).to_u16()
+    raw[86] = (end & 0xff).to_u8()
+    raw[87] = ((end >> 8) & 0xff).to_u8()
+    for i in 0u64..data.len() {
+        raw[proof.SHRED_DATA_HEADER_LEN + i] = data[i]
+    }
+    for i in 0u64..32u64 {
+        raw[1083 - 32 + i] = chained_root[i]
+    }
+    raw
+}
+
+priv fn seal_shred_fec_set(mut shreds: Vec<Vec<u8>>, from: u64, signer_seed: [u8; 32]) -> proof.FecSetProof {
+    let kp = hash.ed25519_from_seed(signer_seed)
+    let leaves: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(64)
+    for i in 0u64..proof.SHRED_SET_SIZE {
+        leaves.push(proof.shred_leaf_hash(shreds[from + i].view_of()[64..1083]))
+    }
+    for c in 0u8..32u8 {
+        let tag: [u8; 2] = ['C', c]
+        leaves.push(hash.sha256(tag))
+    }
+    let tree = proof.build_merkle_tree_20(leaves.view_of())
+    let fec_root = tree.root
+    let fec_seal = hash.ed25519_sign(kp, fec_root)
+    for i in 0u64..proof.SHRED_SET_SIZE {
+        if proof.extract_merkle_branch(tree, i) is .Some(br) {
+            for b in 0u64..64u64 {
+                shreds[from + i][b] = fec_seal[b]
+            }
+            for step in 0u64..proof.SHRED_TREE_STEPS {
+                for k in 0u64..proof.MERKLE_STEP_BYTES {
+                    shreds[from + i][1083 + step * proof.MERKLE_STEP_BYTES + k] = br[step].sibling[k]
+                }
+            }
+        }
+    }
+    proof.FecSetProof { fec_root, fec_seal }
+}
+
+priv fn shred_branch_steps(shred: [u8]) -> Vec<proof.MerkleBranchStep> {
+    let .Some(meta) = proof.parse_solana_data_shred_meta(shred) else { return [] }
+    let steps: Vec<proof.MerkleBranchStep> = Vec.with_capacity<proof.MerkleBranchStep>(proof.SHRED_TREE_STEPS)
+    for step in 0u64..proof.SHRED_TREE_STEPS {
+        let at = meta.proof_off + step * proof.MERKLE_STEP_BYTES
+        steps.push(proof.MerkleBranchStep {
+            sibling: slice20_at(shred, at),
+            is_right: ((meta.shred_index_in_set.to_u64() >> step) & 1) == 0,
+        })
+    }
+    steps
+}
+
+priv fn make_entry_batch_bytes(txs: [Vec<u8>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(1u64) // 1 entry
+    out.push_u64_le(1u64) // num_hashes
+    out.push_bytes(hash.sha256(b"breaker-entry-hash"))
+    out.push_u64_le(txs.len())
+    for i in 0u64..txs.len() {
+        out.push_bytes(txs[i].view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a valid 2-FEC-set Solana block (set 0: multi-shred entry batch holding `batch_txs`,
+/// set 1: closing blockhash tick) sealed by `signer_seed`, with `claimed_leader_pubkey` on `StoredBlockProof`.
+priv fn build_two_set_proof_block(
+    signer_seed: [u8; 32],
+    claimed_leader: [u8; 32],
+    slot: u64,
+    parent_id: [u8; 32],
+    last_blockhash: [u8; 32],
+    batch_txs: [Vec<u8>],
+    chunk_room: u64,
+) -> (proof.StoredBlockProof, proof.ShredLeafSet) {
+    let batch_bytes = make_entry_batch_bytes(batch_txs)
+    let tick_buf = std.bytes.Bytes.with_capacity(56)
+    tick_buf.push_u64_le(1u64)
+    tick_buf.push_u64_le(1u64)
+    tick_buf.push_bytes(last_blockhash)
+    tick_buf.push_u64_le(0u64)
+    let tick_bytes = std.bytes.Bytes.into_vec(move tick_buf)
+
+    let wire: Vec<Vec<u8>> = []
+    // FEC Set 0: entry batch spread across multiple shreds (`chunk_room` bytes per shred).
+    for place in 0u64..proof.SHRED_SET_SIZE {
+        let fl: u8 = if place == proof.SHRED_SET_SIZE - 1 { proof.SHRED_ENDS_PART } else { 0u8 }
+        let piece_start = place * chunk_room
+        if piece_start < batch_bytes.len() {
+            let piece_end = std.num.min(piece_start + chunk_room, batch_bytes.len())
+            wire.push(make_shred_data_frame(slot, place.to_u32(), fl, batch_bytes.view_of()[piece_start..piece_end], parent_id))
+        } else {
+            wire.push(make_shred_data_frame(slot, place.to_u32(), fl, [], parent_id))
+        }
+    }
+    let fec0 = seal_shred_fec_set(mut wire, 0, signer_seed)
+
+    // FEC Set 1: closing blockhash tick at shred 32, empty last shred with ENDS_PART | ENDS_BLOCK at shred 63.
+    for place in 0u64..proof.SHRED_SET_SIZE {
+        let fl: u8 = if place == proof.SHRED_SET_SIZE - 1 { proof.SHRED_ENDS_PART | proof.SHRED_ENDS_BLOCK } else { 0u8 }
+        let piece: [u8] = if place == 0 { tick_bytes.view_of() } else { [] }
+        wire.push(make_shred_data_frame(slot, (proof.SHRED_SET_SIZE + place).to_u32(), fl, piece, fec0.fec_root))
+    }
+    let fec1 = seal_shred_fec_set(mut wire, proof.SHRED_SET_SIZE, signer_seed)
+
+    let block_id = proof.compute_block_id_with_parent([fec0.fec_root, fec1.fec_root], slot - 1, parent_id)
+    let rec = proof.StoredBlockProof {
+        slot,
+        parent_slot: slot - 1,
+        made_ms: 1_790_000_000_000,
+        sig_count: batch_txs.len(),
+        leader: claimed_leader,
+        block_id,
+        bank_hash: hash.sha256(b"breaker-bank-hash"),
+        last_blockhash,
+        fec_sets: [fec0, fec1],
+    }
+
+    let data_shreds: Vec<proof.StoredDataShredLeaf> = []
+    for place in 0u64..proof.SHRED_SET_SIZE {
+        let end_u16 = std.bytes.load_u16_le(wire[place].view_of(), 86)
+        if end_u16 != proof.SHRED_DATA_HEADER_LEN.to_u16() {
+            data_shreds.push(proof.StoredDataShredLeaf {
+                fec_set_index: 0u32,
+                shred_index_in_set: place.to_u32(),
+                fec_root: fec0.fec_root,
+                fec_seal: fec0.fec_seal,
+                branch: shred_branch_steps(wire[place].view_of()),
+                shred_bytes: copy_vec_u8(wire[place].view_of()[64..1083]),
+            })
+        }
+    }
+    let tick_idx = proof.SHRED_SET_SIZE
+    let leaves = proof.ShredLeafSet {
+        slot,
+        tick_fec_set_index: 1u32,
+        tick_shred_index_in_set: 0u32,
+        blockhash_offset: 104u32,
+        tick_shred_bytes: copy_vec_u8(wire[tick_idx].view_of()[64..1083]),
+        tick_branch: shred_branch_steps(wire[tick_idx].view_of()),
+        data_shreds: move data_shreds,
+    }
+    (move rec, move leaves)
+}
+
+/// Executes all lying-engine effects, lying-leader shred proof, Tier-2 receipt, and forged-tx attacks.
+pub fn drill_lying_engine_and_shred_proofs() -> BreakerReport {
+    let rep = BreakerReport { suite: "lying_engine_and_proofs", iterations: 0, failures: 0, notes: [] }
+
+    // ------------------------------------------------------------------------
+    // Attack 7: Lying engine effects (`tap.judge_engine_effects` & `tap.check_processed_eligibility`)
+    // ------------------------------------------------------------------------
+    let rent = codec.Rent { lamports_per_byte: 2_575, times: 1.0 }
+    let payer = peer_key(0x51u8, 1)
+    let recv = peer_key(0x52u8, 2)
+    let bystander = peer_key(0x53u8, 3)
+    let vote_acct = peer_key(0x54u8, 4)
+    let node_id = peer_key(0x55u8, 5)
+    let infl_col = peer_key(0x56u8, 6)
+    let fee_col = peer_key(0x57u8, 7)
+    let bh = peer_key(0x58u8, 8)
+    let fork_bh = peer_key(0x59u8, 9)
+
+    let exact = tap.ExactState.new(500_000, 490_000)
+    let vote_v4_data = build_vote_state_v4_bytes(node_id, infl_col, fee_col)
+    exact.register_vote_account(vote_acct, vote_v4_data.view_of())
+
+    // 7a. Engine reports 1-lamport conservation mismatch (`sum(before) != sum(after) + fee` by 1 lamport).
+    let one_lamport_lie_changes: Vec<tap.Change> = [
+        tap.Change {
+            key: payer,
+            before: tap.Stand.sol(1_000_000),
+            after: tap.Stand.sol(895_000), // -105_000
+            writable: true,
+            only_pays: false,
+            is_drained: false,
+            made: false,
+        },
+        tap.Change {
+            key: recv,
+            before: tap.Stand.sol(500_000),
+            after: tap.Stand.sol(600_001), // +100_001 (1 lamport minted out of thin air!)
+            writable: true,
+            only_pays: false,
+            is_drained: false,
+            made: false,
+        },
+    ]
+    let win_imbalance = tap.EngineWindow {
+        start_slot: 500_000,
+        end_slot: 500_001,
+        rent,
+        begin_stands: [(payer, .Some(tap.Stand.sol(1_000_000))), (recv, .Some(tap.Stand.sol(500_000)))],
+        end_stands: [(payer, .Some(tap.Stand.sol(895_000))), (recv, .Some(tap.Stand.sol(600_001)))],
+        txs: [tap.EngineTx.Told {
+            changes: one_lamport_lie_changes.clone(),
+            expected_fee: .Some(5_000),
+            reported_fee: 5_000,
+            fits: true,
+            failed_err: .None,
+        }],
+    }
+    let v_imbal = tap.judge_engine_effects(win_imbalance)
+    record_check(
+        mut rep,
+        v_imbal.len() == 1 && !v_imbal[0],
+        "judge_engine_effects failed to reject 1-lamport conservation mismatch",
+    )
+
+    let cand_imbal = tap.ProcessedTxCandidate {
+        slot: 500_001,
+        engine_blockhash: bh,
+        recorded_blockhash: bh,
+        engine_reported: true,
+        all_alts_known: true,
+        expected_fee: 5_000,
+        reported_fee: 5_000,
+        failed_err: .None,
+        changes: one_lamport_lie_changes.clone(),
+        retracted: false,
+    }
+    record_check(
+        mut rep,
+        tap.check_processed_eligibility(cand_imbal, exact) == tap.ProcessedVerdict.UnbalancedLamports,
+        "check_processed_eligibility failed to reject 1-lamport imbalance",
+    )
+
+    // 7b. Engine reports 1-lamport mismatch against real end_stands (even when tx itself looks balanced!).
+    let bal_changes: Vec<tap.Change> = [
+        tap.Change {
+            key: payer,
+            before: tap.Stand.sol(1_000_000),
+            after: tap.Stand.sol(895_000),
+            writable: true,
+            only_pays: false,
+            is_drained: false,
+            made: false,
+        },
+        tap.Change {
+            key: recv,
+            before: tap.Stand.sol(500_000),
+            after: tap.Stand.sol(600_000),
+            writable: true,
+            only_pays: false,
+            is_drained: false,
+            made: false,
+        },
+    ]
+    let win_end_mismatch = tap.EngineWindow {
+        start_slot: 500_000,
+        end_slot: 500_001,
+        rent,
+        begin_stands: [(payer, .Some(tap.Stand.sol(1_000_000))), (recv, .Some(tap.Stand.sol(500_000)))],
+        end_stands: [(payer, .Some(tap.Stand.sol(895_000))), (recv, .Some(tap.Stand.sol(599_999)))], // off by 1 lamport!
+        txs: [tap.EngineTx.Told {
+            changes: bal_changes.clone(),
+            expected_fee: .Some(5_000),
+            reported_fee: 5_000,
+            fits: true,
+            failed_err: .None,
+        }],
+    }
+    let v_end = tap.judge_engine_effects(win_end_mismatch)
+    record_check(
+        mut rep,
+        v_end.len() == 1 && !v_end[0],
+        "judge_engine_effects failed to reject 1-lamport end_stands discrepancy",
+    )
+
+    // 7c. Engine reports 1-lamport fee lie (reported_fee = 4_999 vs expected_fee = 5_000).
+    let cand_fee_lie = tap.ProcessedTxCandidate {
+        slot: 500_001,
+        engine_blockhash: bh,
+        recorded_blockhash: bh,
+        engine_reported: true,
+        all_alts_known: true,
+        expected_fee: 5_000,
+        reported_fee: 4_999,
+        failed_err: .None,
+        changes: bal_changes.clone(),
+        retracted: false,
+    }
+    record_check(
+        mut rep,
+        tap.check_processed_eligibility(cand_fee_lie, exact) == tap.ProcessedVerdict.FeeMismatch,
+        "check_processed_eligibility failed to reject 1-lamport fee mismatch",
+    )
+
+    // 7d. Engine modifies a non-payer account on a FAILED tx -> MUST be rejected by BOTH judge & processed check!
+    let failed_modifies_nonpayer: Vec<tap.Change> = [
+        tap.Change {
+            key: payer,
+            before: tap.Stand.sol(1_000_000),
+            after: tap.Stand.sol(994_999), // -5001
+            writable: true,
+            only_pays: true,
+            is_drained: false,
+            made: false,
+        },
+        tap.Change {
+            key: bystander,
+            before: tap.Stand.sol(500_000),
+            after: tap.Stand.sol(500_001), // +1 to non-payer on failed tx!
+            writable: true,
+            only_pays: false,
+            is_drained: false,
+            made: false,
+        },
+    ]
+    let win_failed_lie = tap.EngineWindow {
+        start_slot: 500_000,
+        end_slot: 500_001,
+        rent,
+        begin_stands: [(payer, .Some(tap.Stand.sol(1_000_000))), (bystander, .Some(tap.Stand.sol(500_000)))],
+        end_stands: [(payer, .Some(tap.Stand.sol(995_000))), (bystander, .Some(tap.Stand.sol(500_000)))],
+        txs: [tap.EngineTx.Told {
+            changes: failed_modifies_nonpayer.clone(),
+            expected_fee: .Some(5_000),
+            reported_fee: 5_000,
+            fits: true,
+            failed_err: .Some("{\"InstructionError\":[0,{\"Custom\":1}]}"),
+        }],
+    }
+    let v_fail_lie = tap.judge_engine_effects(win_failed_lie)
+    record_check(
+        mut rep,
+        v_fail_lie.len() == 1 && !v_fail_lie[0],
+        "judge_engine_effects failed to reject failed tx modifying non-payer",
+    )
+
+    let cand_failed_lie = tap.ProcessedTxCandidate {
+        slot: 500_001,
+        engine_blockhash: bh,
+        recorded_blockhash: bh,
+        engine_reported: true,
+        all_alts_known: true,
+        expected_fee: 5_000,
+        reported_fee: 5_000,
+        failed_err: .Some("{\"InstructionError\":[0,{\"Custom\":1}]}"),
+        changes: failed_modifies_nonpayer.clone(),
+        retracted: false,
+    }
+    record_check(
+        mut rep,
+        tap.check_processed_eligibility(cand_failed_lie, exact) == tap.ProcessedVerdict.FailedTxChangedAccount,
+        "check_processed_eligibility failed to reject failed tx modifying non-payer",
+    )
+
+    // 7e. Engine charges fee on a zero-fee pre-execution error (`AccountNotFound`, `BlockhashNotFound`, `InsufficientFundsForFee`).
+    let cand_zero_fee_lie = tap.ProcessedTxCandidate {
+        slot: 500_001,
+        engine_blockhash: bh,
+        recorded_blockhash: bh,
+        engine_reported: true,
+        all_alts_known: true,
+        expected_fee: 5_000,
+        reported_fee: 5_000, // MUST be 0 for AccountNotFound!
+        failed_err: .Some("AccountNotFound"),
+        changes: [tap.Change {
+            key: payer,
+            before: tap.Stand.sol(1_000_000),
+            after: tap.Stand.sol(995_000),
+            writable: true,
+            only_pays: true,
+            is_drained: false,
+            made: false,
+        }],
+        retracted: false,
+    }
+    record_check(
+        mut rep,
+        tap.check_processed_eligibility(cand_zero_fee_lie, exact) == tap.ProcessedVerdict.FeeMismatch,
+        "check_processed_eligibility failed to enforce 0-fee rule for AccountNotFound",
+    )
+
+    // 7f. Engine touches validator vote account, node identity, inflation collector, or block-fee collector -> MUST reject!
+    let validator_targets: [codec.Key; 4] = [vote_acct, node_id, infl_col, fee_col]
+    for vi in 0u64..4u64 {
+        let vk = validator_targets[vi]
+        let cand_val = tap.ProcessedTxCandidate {
+            slot: 500_001,
+            engine_blockhash: bh,
+            recorded_blockhash: bh,
+            engine_reported: true,
+            all_alts_known: true,
+            expected_fee: 5_000,
+            reported_fee: 5_000,
+            failed_err: .None,
+            changes: [
+                tap.Change {
+                    key: payer,
+                    before: tap.Stand.sol(1_000_000),
+                    after: tap.Stand.sol(995_000),
+                    writable: true,
+                    only_pays: true,
+                    is_drained: false,
+                    made: false,
+                },
+                tap.Change {
+                    key: vk,
+                    before: tap.Stand.sol(2_000_000),
+                    after: tap.Stand.sol(2_000_000),
+                    writable: false,
+                    only_pays: false,
+                    is_drained: false,
+                    made: false,
+                },
+            ],
+            retracted: false,
+        }
+        record_check(
+            mut rep,
+            tap.check_processed_eligibility(cand_val, exact) == tap.ProcessedVerdict.NamesValidatorAccount { key: vk },
+            "check_processed_eligibility failed to reject tx touching validator runtime account #$vi",
+        )
+    }
+
+    // Control: touching an every-slot sysvar (`SYSVAR_CLOCK_ID`) MUST remain Eligible!
+    let cand_sysvar = tap.ProcessedTxCandidate {
+        slot: 500_001,
+        engine_blockhash: bh,
+        recorded_blockhash: bh,
+        engine_reported: true,
+        all_alts_known: true,
+        expected_fee: 5_000,
+        reported_fee: 5_000,
+        failed_err: .None,
+        changes: [
+            tap.Change {
+                key: payer,
+                before: tap.Stand.sol(1_000_000),
+                after: tap.Stand.sol(995_000),
+                writable: true,
+                only_pays: true,
+                is_drained: false,
+                made: false,
+            },
+            tap.Change {
+                key: codec.SYSVAR_CLOCK_ID,
+                before: tap.Stand.sol(1_169_280),
+                after: tap.Stand.sol(1_169_280),
+                writable: false,
+                only_pays: false,
+                is_drained: false,
+                made: false,
+            },
+        ],
+        retracted: false,
+    }
+    record_check(
+        mut rep,
+        tap.check_processed_eligibility(cand_sysvar, exact) == tap.ProcessedVerdict.Eligible,
+        "check_processed_eligibility wrongly rejected every-slot SYSVAR_CLOCK_ID",
+    )
+
+    // 7g. Retracted block, blockhash mismatch, unknown ALT, and silent engine MUST all be rejected!
+    let cand_retract = tap.ProcessedTxCandidate {
+        slot: 500_001, engine_blockhash: bh, recorded_blockhash: bh, engine_reported: true,
+        all_alts_known: true, expected_fee: 5_000, reported_fee: 5_000, failed_err: .None,
+        changes: bal_changes.clone(), retracted: true,
+    }
+    let cand_fork_bh = tap.ProcessedTxCandidate {
+        slot: 500_001, engine_blockhash: fork_bh, recorded_blockhash: bh, engine_reported: true,
+        all_alts_known: true, expected_fee: 5_000, reported_fee: 5_000, failed_err: .None,
+        changes: bal_changes.clone(), retracted: false,
+    }
+    let cand_alt = tap.ProcessedTxCandidate {
+        slot: 500_001, engine_blockhash: bh, recorded_blockhash: bh, engine_reported: true,
+        all_alts_known: false, expected_fee: 5_000, reported_fee: 5_000, failed_err: .None,
+        changes: bal_changes.clone(), retracted: false,
+    }
+    let cand_silent = tap.ProcessedTxCandidate {
+        slot: 500_001, engine_blockhash: bh, recorded_blockhash: bh, engine_reported: false,
+        all_alts_known: true, expected_fee: 5_000, reported_fee: 5_000, failed_err: .None,
+        changes: bal_changes.clone(), retracted: false,
+    }
+    record_check(
+        mut rep,
+        tap.check_processed_eligibility(cand_retract, exact) == tap.ProcessedVerdict.BlockRetracted
+            && tap.check_processed_eligibility(cand_fork_bh, exact) == tap.ProcessedVerdict.BlockhashMismatch
+            && tap.check_processed_eligibility(cand_alt, exact) == tap.ProcessedVerdict.UnknownAlt
+            && tap.check_processed_eligibility(cand_silent, exact) == tap.ProcessedVerdict.EngineSilent,
+        "check_processed_eligibility missed retracted/blockhash/ALT/silent rejection",
+    )
+
+    // 7h. Rule 5: a missed tx puts `payer` and `recv` in doubt, and the next one empties `payer` into `recv`, where two opposite mistakes
+    // would make up for each other -> MUST reject!
+    let win_doubt = tap.EngineWindow {
+        start_slot: 500_000,
+        end_slot: 500_002,
+        rent,
+        begin_stands: [(payer, .Some(tap.Stand.sol(500_000))), (recv, .Some(tap.Stand.sol(100_000)))],
+        end_stands: [(payer, .Some(tap.Stand.sol(0))), (recv, .Some(tap.Stand.sol(595_000)))],
+        txs: [
+            tap.EngineTx.Missed { writable_keys: [payer, recv] },
+            tap.EngineTx.Told {
+                changes: [
+                    tap.Change {
+                        key: payer,
+                        before: tap.Stand.sol(500_000),
+                        after: tap.Stand.sol(0),
+                        writable: true,
+                        only_pays: false,
+                        is_drained: false,
+                        made: false,
+                    },
+                    tap.Change {
+                        key: recv,
+                        before: tap.Stand.sol(100_000),
+                        after: tap.Stand.sol(595_000),
+                        writable: true,
+                        only_pays: false,
+                        is_drained: false,
+                        made: false,
+                    },
+                ],
+                expected_fee: .Some(5_000),
+                reported_fee: 5_000,
+                fits: true,
+                failed_err: .None,
+            },
+        ],
+    }
+    let v_doubt = tap.judge_engine_effects(win_doubt)
+    record_check(
+        mut rep,
+        v_doubt.len() == 2 && !v_doubt[0] && !v_doubt[1],
+        "Rule 5 doubt-empty taint did NOT disqualify emptying tx after missed tx",
+    )
+
+    // 7i. EngineWaitingQueue honors `wrong_from` block retraction cleanly.
+    let ewq = tap.EngineWaitingQueue.new(4096)
+    ewq.put(tap.EngineFrameHead { checked_up_to: 100, wrong_from: 0, version: 2u8, slot: 101 }, copy_vec_u8(b"slot-101"))
+    ewq.put(tap.EngineFrameHead { checked_up_to: 100, wrong_from: 0, version: 2u8, slot: 102 }, copy_vec_u8(b"slot-102"))
+    ewq.put(tap.EngineFrameHead { checked_up_to: 100, wrong_from: 102, version: 2u8, slot: 103 }, copy_vec_u8(b"slot-103"))
+    record_check(
+        mut rep,
+        ewq.contains(101) && !ewq.contains(102) && !ewq.contains(103) && ewq.is_retracted(102) && ewq.is_retracted(103),
+        "EngineWaitingQueue failed to retract slots >= wrong_from",
+    )
+
+    // 7j. u64::MAX lamport wraparound attack -> 128-bit Wide sum MUST NOT overflow and falsely pass!
+    let near_max: u64 = std.u64.MAX - 10_000
+    let wrap_changes: Vec<tap.Change> = [
+        tap.Change {
+            key: payer,
+            before: tap.Stand.sol(near_max),
+            after: tap.Stand.sol(near_max),
+            writable: true,
+            only_pays: false,
+            is_drained: false,
+            made: false,
+        },
+        tap.Change {
+            key: recv,
+            before: tap.Stand.sol(20_000),
+            after: tap.Stand.sol(15_001), // off by 1 lamport with 64-bit wraparound!
+            writable: true,
+            only_pays: false,
+            is_drained: false,
+            made: false,
+        },
+    ]
+    let cand_wrap = tap.ProcessedTxCandidate {
+        slot: 500_001,
+        engine_blockhash: bh,
+        recorded_blockhash: bh,
+        engine_reported: true,
+        all_alts_known: true,
+        expected_fee: 5_000,
+        reported_fee: 5_000,
+        failed_err: .None,
+        changes: wrap_changes,
+        retracted: false,
+    }
+    record_check(
+        mut rep,
+        tap.check_processed_eligibility(cand_wrap, exact) == tap.ProcessedVerdict.UnbalancedLamports,
+        "u64::MAX lamport wraparound attack bypassed 128-bit conservation check",
+    )
+
+    // 7k. ExactState lag beyond MAX_EXACT_LAG_SLOTS (1,500) MUST refuse account reads with StaleExact!
+    let stale_exact = tap.ExactState.new(500_000, 490_000)
+    stale_exact.record_block(501_501, 501_500, bh, [], true)
+    let stale_refused = (try stale_exact.account_read_slot([payer], .None, .None))
+        is .Err(tap.ExactRefusal.StaleExact { .. })
+    record_check(mut rep, stale_refused, "ExactState lag > 1500 slots did NOT refuse with StaleExact")
+
+    // ------------------------------------------------------------------------
+    // Attack 8: Lying leader shred proof (`proof`)
+    // ------------------------------------------------------------------------
+    let honest_leader_seed = [0x21u8; 32]
+    let rogue_leader_seed = [0x99u8; 32]
+    let honest_leader_kp = hash.ed25519_from_seed(honest_leader_seed)
+    let rogue_leader_kp = hash.ed25519_from_seed(rogue_leader_seed)
+    let honest_leader_key = codec.Key { bytes: honest_leader_kp.pubkey }
+    let p_slot: u64 = 487_500_100
+    let parent_id = hash.sha256(b"breaker-parent-block-id")
+    let honest_bh = hash.sha256(b"breaker-real-last-blockhash")
+    let forged_bh = [0x66u8; 32]
+
+    // Craft a REAL Ed25519-signed fake tx that is NEVER a real entry transaction,
+    // then hide its EXACT wire bytes inside a real Memo transaction's instruction data!
+    let fake_injected_tx = build_signed_wire_tx(
+        [0x71u8; 32],
+        0u8,
+        codec.SYSTEM_PROGRAM_ID.bytes,
+        honest_bh,
+        b"fake-transfer-payload",
+    )
+    let fake_injected_sig = codec.Signature { bytes: wire_tx_first_sig(fake_injected_tx.view_of()) }
+
+    // Craft a real Memo tx whose instruction payload embeds BOTH `fake_injected_tx` AND 56-byte fake tick bytes!
+    let memo_payload = std.bytes.Bytes.with_capacity(fake_injected_tx.len() + 64)
+    memo_payload.push_u64_le(1u64)
+    memo_payload.push_u64_le(1u64)
+    memo_payload.push_bytes(forged_bh)
+    memo_payload.push_u64_le(0u64)
+    memo_payload.push_bytes(fake_injected_tx.view_of())
+    let memo_payload_vec = std.bytes.Bytes.into_vec(move memo_payload)
+
+    let real_memo_tx = build_signed_wire_tx(
+        [0x72u8; 32],
+        0u8,
+        codec.MEMO_V2_PROGRAM_ID.bytes,
+        honest_bh,
+        memo_payload_vec.view_of(),
+    )
+    let real_memo_sig = codec.Signature { bytes: wire_tx_first_sig(real_memo_tx.view_of()) }
+    // Add a second real V1 (`0x81`) tx so the batch spans multiple data shreds!
+    let v1_pad: Vec<u8> = Vec.filled<u8>(420, 0x33u8)
+    let real_v1_tx = build_signed_wire_tx(
+        [0x73u8; 32],
+        2u8,
+        codec.MEMO_V2_PROGRAM_ID.bytes,
+        honest_bh,
+        v1_pad.view_of(),
+    )
+    let real_v1_sig = codec.Signature { bytes: wire_tx_first_sig(real_v1_tx.view_of()) }
+
+    // Build honest baseline 2-FEC-set block (chunk_room = 80 so batch spans ~12 shreds in FEC set 0).
+    let (honest_rec, honest_leaves) = build_two_set_proof_block(
+        honest_leader_seed,
+        honest_leader_kp.pubkey,
+        p_slot,
+        parent_id,
+        honest_bh,
+        [copy_vec_u8(real_memo_tx.view_of()), copy_vec_u8(real_v1_tx.view_of())],
+        80,
+    )
+    let real_memo_meta = proof.ProofTxMeta {
+        signature: real_memo_sig,
+        slot: p_slot,
+        tx_index: 0u32,
+        block_time: 1_790_000_000,
+        fee: 5_000,
+        raw: copy_vec_u8(real_memo_tx.view_of()),
+    }
+    let real_v1_meta = proof.ProofTxMeta {
+        signature: real_v1_sig,
+        slot: p_slot,
+        tx_index: 1u32,
+        block_time: 1_790_000_000,
+        fee: 5_000,
+        raw: copy_vec_u8(real_v1_tx.view_of()),
+    }
+    // Baseline sanity check: honest block & both real txs prove AND independently verify under pinned leader!
+    let base_blk_ok = match try proof.prove_block_from_artifacts(honest_rec, honest_leaves, .Some(parent_id), "block", .None) {
+        .Ok(j) => proof.verify_block_proof_v3(j, .Some([honest_leader_key]), false).valid,
+        .Err(_) => false,
+    }
+    let base_tx_ok = match try proof.prove_tx_from_artifacts(honest_rec, honest_leaves, .Some(parent_id), real_v1_meta.duplicate(), .None) {
+        .Ok(j) => proof.verify_tx_proof_v3(j, .Some(real_v1_sig), .Some([honest_leader_key]), false).valid,
+        .Err(_) => false,
+    }
+    record_check(mut rep, base_blk_ok && base_tx_ok, "honest Tier-1 V3 shred proof baseline failed verification")
+
+    // 8a. Valid Merkle tree signed by WRONG Ed25519 key (claimed honest leader, signed by rogue key) -> MUST refuse!
+    let (wrong_key_rec, wrong_key_leaves) = build_two_set_proof_block(
+        rogue_leader_seed,
+        honest_leader_kp.pubkey, // claims honest leader, actually signed by rogue!
+        p_slot,
+        parent_id,
+        honest_bh,
+        [copy_vec_u8(real_memo_tx.view_of()), copy_vec_u8(real_v1_tx.view_of())],
+        80,
+    )
+    record_check(
+        mut rep,
+        !proof.verify_all_fec_seals(wrong_key_rec)
+            && (try proof.prove_block_from_artifacts(wrong_key_rec, wrong_key_leaves, .Some(parent_id), "block", .None))
+                is .Err(.IncompleteShreds { .. })
+            && (try proof.prove_tx_from_artifacts(wrong_key_rec, wrong_key_leaves, .Some(parent_id), real_v1_meta.duplicate(), .None))
+                is .Err(.IncompleteShreds { .. }),
+        "valid Merkle tree signed by wrong Ed25519 key was NOT refused",
+    )
+
+    // 8b. Rogue leader self-signs a completely consistent tree with its OWN rogue pubkey -> verifier MUST reject
+    //     both under `trusted_leaders = .Some([honest_leader_key])` AND fail-closed `trusted_leaders = .None, allow_untrusted = false`!
+    let (rogue_self_rec, rogue_self_leaves) = build_two_set_proof_block(
+        rogue_leader_seed,
+        rogue_leader_kp.pubkey,
+        p_slot,
+        parent_id,
+        honest_bh,
+        [copy_vec_u8(real_memo_tx.view_of()), copy_vec_u8(real_v1_tx.view_of())],
+        80,
+    )
+    let rogue_rejected = match try proof.prove_tx_from_artifacts(
+        rogue_self_rec,
+        rogue_self_leaves,
+        .Some(parent_id),
+        real_v1_meta.duplicate(),
+        .None,
+    ) {
+        .Ok(rogue_json) => {
+            let v_pin = proof.verify_tx_proof_v3(rogue_json, .Some(real_v1_sig), .Some([honest_leader_key]), false)
+            let v_closed = proof.verify_tx_proof_v3(rogue_json, .Some(real_v1_sig), .None, false)
+            !v_pin.valid && !v_closed.valid
+        },
+        .Err(_) => false,
+    }
+    record_check(
+        mut rep,
+        rogue_rejected,
+        "rogue self-signed Tier-1 V3 proof bypassed trustedLeaders pin or fail-closed verifier",
+    )
+
+    // 8c. Missing 1 of 32 shreds (drop 1 non-empty data shred from FEC set 0) -> MUST refuse tx proof!
+    let dropped_shreds: Vec<proof.StoredDataShredLeaf> = []
+    for i in 0u64..honest_leaves.data_shreds.len() {
+        if i == 2 { continue } // drop shred #2 out of FEC set 0!
+        let ds = honest_leaves.data_shreds[i]
+        let br: Vec<proof.MerkleBranchStep> = Vec.with_capacity<proof.MerkleBranchStep>(ds.branch.len())
+        for j in 0u64..ds.branch.len() { br.push(ds.branch[j]) }
+        dropped_shreds.push(proof.StoredDataShredLeaf {
+            fec_set_index: ds.fec_set_index,
+            shred_index_in_set: ds.shred_index_in_set,
+            fec_root: ds.fec_root,
+            fec_seal: ds.fec_seal,
+            branch: move br,
+            shred_bytes: copy_vec_u8(ds.shred_bytes.view_of()),
+        })
+    }
+    let tb_copy: Vec<proof.MerkleBranchStep> = Vec.with_capacity<proof.MerkleBranchStep>(honest_leaves.tick_branch.len())
+    for j in 0u64..honest_leaves.tick_branch.len() { tb_copy.push(honest_leaves.tick_branch[j]) }
+    let missing_one_leaves = proof.ShredLeafSet {
+        slot: honest_leaves.slot,
+        tick_fec_set_index: honest_leaves.tick_fec_set_index,
+        tick_shred_index_in_set: honest_leaves.tick_shred_index_in_set,
+        blockhash_offset: honest_leaves.blockhash_offset,
+        tick_shred_bytes: copy_vec_u8(honest_leaves.tick_shred_bytes.view_of()),
+        tick_branch: move tb_copy,
+        data_shreds: move dropped_shreds,
+    }
+    let missing_shred_rejected = (try proof.prove_tx_from_artifacts(
+        honest_rec,
+        missing_one_leaves,
+        .Some(parent_id),
+        real_v1_meta.duplicate(),
+        .None,
+    )) is .Err(.IncompleteShreds { .. })
+    record_check(
+        mut rep,
+        missing_shred_rejected,
+        "missing 1 of 32 data shreds in FEC set was NOT refused with IncompleteShreds",
+    )
+
+    // 8d. Memo-injected fake tx bytes -> MUST NOT be accepted by `find_in_entries`, `prove_tx_from_artifacts`, OR `verify_tx_proof_v3`!
+    let batch_with_memo = make_entry_batch_bytes([copy_vec_u8(real_memo_tx.view_of()), copy_vec_u8(real_v1_tx.view_of())])
+    record_check(
+        mut rep,
+        proof.find_in_entries(batch_with_memo.view_of(), fake_injected_sig.bytes).is_none(),
+        "find_in_entries matched fake signed tx bytes hidden inside Memo instruction data!",
+    )
+    let fake_tx_meta = proof.ProofTxMeta {
+        signature: fake_injected_sig,
+        slot: p_slot,
+        tx_index: 0u32,
+        block_time: 1_790_000_000,
+        fee: 5_000,
+        raw: copy_vec_u8(fake_injected_tx.view_of()),
+    }
+    let memo_tx_proof_rejected = (try proof.prove_tx_from_artifacts(
+        honest_rec,
+        honest_leaves,
+        .Some(parent_id),
+        fake_tx_meta,
+        .None,
+    )) is .Err(.IncompleteShreds { .. })
+    record_check(
+        mut rep,
+        memo_tx_proof_rejected,
+        "prove_tx_from_artifacts accepted memo-injected fake tx bytes!",
+    )
+
+    // Also forge the JSON of a valid memo-tx proof by replacing `transaction` and `txSignature` with the memo-injected fake tx!
+    let swapped_json_rejected = match try proof.prove_tx_from_artifacts(
+        honest_rec,
+        honest_leaves,
+        .Some(parent_id),
+        real_memo_meta,
+        .None,
+    ) {
+        .Ok(real_json) => {
+            let fake_b64 = codec.base64_encode(fake_injected_tx.view_of())
+            let fake_sig_b58 = codec.sig_to_base58(fake_injected_sig)
+            let forged_fields: Vec<(str, codec.JsonValue)> = []
+            if real_json is .Object(fs) {
+                for i in 0u64..fs.len() {
+                    let k = fs[i].0
+                    if k == "transaction" {
+                        forged_fields.push(("transaction", .Str(fake_b64.clone())))
+                    } else if k == "txSignature" {
+                        forged_fields.push(("txSignature", .Str(fake_sig_b58.clone())))
+                    } else {
+                        forged_fields.push((k.clone(), send.clone_json(fs[i].1)))
+                    }
+                }
+            }
+            let forged_json = codec.JsonValue.Object(move forged_fields)
+            !proof.verify_tx_proof_v3(forged_json, .Some(fake_injected_sig), .Some([honest_leader_key]), false).valid
+        },
+        .Err(_) => false,
+    }
+    record_check(
+        mut rep,
+        swapped_json_rejected,
+        "verify_tx_proof_v3 accepted proof with transaction/txSignature swapped to memo-injected fake tx!",
+    )
+
+    // 8e. Memo-forged blockhash attack: attacker points tick_shred at set-0 data shred containing fake tick bytes -> MUST refuse!
+    let forged_bh_rec = honest_rec.duplicate()
+    forged_bh_rec.last_blockhash = forged_bh
+    let forged_bh_leaves = proof.ShredLeafSet {
+        slot: p_slot,
+        tick_fec_set_index: 0u32,
+        tick_shred_index_in_set: 0u32,
+        blockhash_offset: 104u32,
+        tick_shred_bytes: copy_vec_u8(honest_leaves.data_shreds[0].shred_bytes.view_of()),
+        tick_branch: {
+            let b: Vec<proof.MerkleBranchStep> = []
+            for j in 0u64..honest_leaves.data_shreds[0].branch.len() {
+                b.push(honest_leaves.data_shreds[0].branch[j])
+            }
+            b
+        },
+        data_shreds: [],
+    }
+    let memo_bh_rejected = (try proof.prove_block_from_artifacts(
+        forged_bh_rec,
+        forged_bh_leaves,
+        .Some(parent_id),
+        "block",
+        .None,
+    )) is .Err(.IncompleteShreds { .. })
+    record_check(
+        mut rep,
+        memo_bh_rejected,
+        "memo-forged blockhash shred was NOT refused by prove_block_from_artifacts",
+    )
+
+    // 8e-extra. Tier-1 V3 JSON tamper attacks:
+    // (1) Unknown unsigned field smuggling (`"evilUnsigned": true`) -> MUST be rejected!
+    // (2) Dropping 1 shred from the middle of `entryShreds` in a valid multi-shred tx proof -> MUST be rejected!
+    let json_tamper_rejected = match try proof.prove_tx_from_artifacts(
+        honest_rec,
+        honest_leaves,
+        .Some(parent_id),
+        real_v1_meta.duplicate(),
+        .None,
+    ) {
+        .Ok(valid_tx_json) => {
+            // (1) Inject extra unsigned top-level field.
+            let extra_fields: Vec<(str, codec.JsonValue)> = []
+            if valid_tx_json is .Object(fs) {
+                for i in 0u64..fs.len() {
+                    extra_fields.push((fs[i].0.clone(), send.clone_json(fs[i].1)))
+                }
+            }
+            extra_fields.push(("evilUnsigned", .Bool(true)))
+            let extra_json = codec.JsonValue.Object(move extra_fields)
+            let extra_rej = !proof.verify_tx_proof_v3(extra_json, .Some(real_v1_sig), .Some([honest_leader_key]), false).valid
+
+            // (2) Drop middle shred from `entryShreds` array (creates non-contiguous shredIndex gap).
+            let gap_fields: Vec<(str, codec.JsonValue)> = []
+            if valid_tx_json is .Object(fs) {
+                for i in 0u64..fs.len() {
+                    let k = fs[i].0
+                    if k == "entryShreds" {
+                        if fs[i].1 is .Array(arr) {
+                            let shrunk: Vec<codec.JsonValue> = []
+                            for ai in 0u64..arr.len() {
+                                if ai == 1 && arr.len() > 2 { continue }
+                                shrunk.push(send.clone_json(arr[ai]))
+                            }
+                            gap_fields.push(("entryShreds", .Array(move shrunk)))
+                        }
+                    } else {
+                        gap_fields.push((k.clone(), send.clone_json(fs[i].1)))
+                    }
+                }
+            }
+            let gap_json = codec.JsonValue.Object(move gap_fields)
+            let gap_rej = !proof.verify_tx_proof_v3(gap_json, .Some(real_v1_sig), .Some([honest_leader_key]), false).valid
+            extra_rej && gap_rej
+        },
+        .Err(_) => false,
+    }
+    record_check(
+        mut rep,
+        json_tamper_rejected,
+        "verify_tx_proof_v3 failed to reject unknown unsigned field or mid-batch entryShreds gap",
+    )
+
+    // 8f. Tier-2 AccountReceipt tamper defense (1-lamport tamper, wrong slot, wrong signer key).
+    let signer = proof.ProofSigner.from_seed([0x61u8; 32])
+    let acct_real = codec.StoredAccount {
+        lamports: 1_000_000,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: copy_vec_u8(b"exact-account-bytes"),
+    }
+    let acct_stolen = codec.StoredAccount {
+        lamports: 999_999,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: copy_vec_u8(b"exact-account-bytes"),
+    }
+    let receipt_ok = match try proof.sign_account_receipt(signer, payer, p_slot, .Some(acct_real)) {
+        .Ok(r) => {
+            let r_wrong_slot = r
+            r_wrong_slot.slot = p_slot + 1
+            let r_wrong_signer = r
+            r_wrong_signer.signer_pubkey = rogue_leader_kp.pubkey
+            proof.verify_account_receipt(r, .Some(codec.StoredAccount {
+                lamports: 1_000_000,
+                owner: codec.SYSTEM_PROGRAM_ID,
+                executable: false,
+                rent_epoch: std.u64.MAX,
+                data: copy_vec_u8(b"exact-account-bytes"),
+            }))
+                && !proof.verify_account_receipt(r, .Some(acct_stolen))
+                && !proof.verify_account_receipt(r, .None)
+                && !proof.verify_account_receipt(r_wrong_slot, .Some(codec.StoredAccount {
+                    lamports: 1_000_000,
+                    owner: codec.SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: std.u64.MAX,
+                    data: copy_vec_u8(b"exact-account-bytes"),
+                }))
+                && !proof.verify_account_receipt(r_wrong_signer, .Some(codec.StoredAccount {
+                    lamports: 1_000_000,
+                    owner: codec.SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: std.u64.MAX,
+                    data: copy_vec_u8(b"exact-account-bytes"),
+                }))
+        },
+        .Err(_) => false,
+    }
+    record_check(mut rep, receipt_ok, "Tier-2 AccountReceipt failed tamper/slot/signer rejection checks")
+
+    // ------------------------------------------------------------------------
+    // Attack 9: Forged wire transactions against `send` (Legacy, V0, V1 `0x81`, size caps, account lock abuse)
+    // ------------------------------------------------------------------------
+    for ver in 0u8..3u8 {
+        let valid_wire = build_signed_wire_tx([0x81u8 + ver; 32], ver, codec.MEMO_V2_PROGRAM_ID.bytes, honest_bh, b"send-check")
+        record_check(
+            mut rep,
+            (try send.verify_tx_signatures(valid_wire.view_of())) is .Ok(_),
+            "valid wire tx v$ver failed send.verify_tx_signatures",
+        )
+        // Flip 1 bit in signature -> MUST fail with ERR_SIG_VERIFY_FAILED (-32003)!
+        let bad_sig_wire = copy_vec_u8(valid_wire.view_of())
+        let flip_at = if ver == 2u8 { bad_sig_wire.len() - 1 } else { 8u64 }
+        bad_sig_wire[flip_at] = bad_sig_wire[flip_at] ^ 0x01u8
+        let sig_err_code: i64 = match try send.verify_tx_signatures(bad_sig_wire.view_of()) {
+            .Ok(_) => 0,
+            .Err(e) => e.code,
+        }
+        record_check(
+            mut rep,
+            sig_err_code == send.ERR_SIG_VERIFY_FAILED,
+            "forged signature on v$ver wire tx did NOT return -32003 (got $sig_err_code)",
+        )
+    }
+
+    // Oversized Legacy (1233B) and oversized V1 (4097B) wire transactions MUST be rejected with -32602!
+    let big_legacy: Vec<u8> = Vec.filled<u8>(codec.MAX_LEGACY_TX_BYTES + 1, 0x01u8)
+    let big_v1: Vec<u8> = Vec.filled<u8>(codec.MAX_V1_TX_BYTES + 1, 0x01u8)
+    big_v1[0] = codec.TX_V1_PREFIX
+    let big_legacy_code = match try send.parse_tx_wire(big_legacy.view_of()) { .Ok(_) => 0, .Err(e) => e.code }
+    let big_v1_code = match try send.parse_tx_wire(big_v1.view_of()) { .Ok(_) => 0, .Err(e) => e.code }
+    record_check(
+        mut rep,
+        big_legacy_code == send.ERR_INVALID_PARAMS && big_v1_code == send.ERR_INVALID_PARAMS,
+        "oversized Legacy or V1 wire tx was NOT rejected with -32602",
+    )
+
+    // Duplicate static account lock & fee-payer-as-program-id MUST be caught by `send.validate_tx_account_locks`!
+    let dup_lock_tx = codec.ParsedTx {
+        version: codec.TX_VERSION_LEGACY,
+        signatures: [peer_sig(0x11u8, 1)],
+        num_required_signatures: 1u8,
+        num_readonly_signed: 0u8,
+        num_readonly_unsigned: 1u8,
+        account_keys: [payer, payer], // duplicate static key!
+        recent_blockhash: codec.Key { bytes: honest_bh },
+        instructions: [codec.CompiledInstruction { program_id_index: 1u8, accounts: [0u8], data: [] }],
+        address_table_lookups: [],
+        raw_len: 120,
+    }
+    let payer_prog_tx = codec.ParsedTx {
+        version: codec.TX_VERSION_LEGACY,
+        signatures: [peer_sig(0x12u8, 2)],
+        num_required_signatures: 1u8,
+        num_readonly_signed: 0u8,
+        num_readonly_unsigned: 1u8,
+        account_keys: [payer, recv],
+        recent_blockhash: codec.Key { bytes: honest_bh },
+        instructions: [codec.CompiledInstruction { program_id_index: 0u8, accounts: [1u8], data: [] }],
+        address_table_lookups: [],
+        raw_len: 120,
+    }
+    record_check(
+        mut rep,
+        send.validate_tx_account_locks(dup_lock_tx) == .Some("AccountLoadedTwice")
+            && send.validate_tx_account_locks(payer_prog_tx) == .Some("InvalidProgramForExecution"),
+        "send.validate_tx_account_locks failed to reject duplicate static key or payer-as-program",
+    )
+
+    rep
+}
+
+// ============================================================================
+// Suite 2: 100,000-Subscription & Network Flood Stress Harness
+// ============================================================================
+
+/// Summary metrics produced by `run_bounded_sub_flood`.
+@derive(Copy, Eq)
+pub struct SubFloodStats {
+    pub sockets_opened: u64
+    pub sockets_rejected_ip_cap: u64
+    pub subs_opened: u64
+    pub subs_rejected_socket_cap: u64
+    pub peak_active_sockets: u64
+    pub peak_active_subs: u64
+    pub leaked_sockets: u64
+    pub leaked_subs: u64
+    pub leaked_timers: u64
+    pub leaked_caller_buckets: u64
+    pub leaked_topic_entries: u64
+}
+
+priv struct SocketState {
+    caller_bucket: [u8; 8]
+    sub_ids: Vec<u64>
+}
+
+/// Bounded WebSocket subscription stress harness enforcing the exact `docs/rpc.md` Section 8
+/// and `streams` limits directly on `evloop.ConcurrencyGate`, `evloop.TimerWheel`, and `http.WsOutbox`:
+/// - `streams.MAX_SUBS_PER_SOCKET` (128)
+/// - `streams.MAX_SOCKETS_PER_IP` (200 per IPv6 `/64` bucket)
+/// - Zero leaked sockets, subscriptions, timers, reverse topic entries, or caller buckets on teardown.
+pub struct BoundedSubStressHub {
+    pub max_subs_per_socket: u64
+    pub max_sockets_per_ip: u64
+    pub next_sub_id: u64
+    pub peak_sockets: u64
+    pub peak_subs: u64
+    priv socket_gate: evloop.ConcurrencyGate
+    priv keepalive_timers: evloop.TimerWheel
+    priv sockets: Map<u64, SocketState>
+    priv sub_to_socket: Map<u64, (u64, u64)> // sub_id -> (socket_id, topic_id)
+    priv topic_refcounts: Map<u64, u64>      // topic_id -> active subscriber count
+}
+
+pub fn BoundedSubStressHub.new(max_global_sockets: u64) -> BoundedSubStressHub {
+    BoundedSubStressHub {
+        max_subs_per_socket: streams.MAX_SUBS_PER_SOCKET,
+        max_sockets_per_ip: streams.MAX_SOCKETS_PER_IP,
+        next_sub_id: 1,
+        peak_sockets: 0,
+        peak_subs: 0,
+        socket_gate: evloop.ConcurrencyGate.new(streams.MAX_SOCKETS_PER_IP, max_global_sockets),
+        keepalive_timers: evloop.TimerWheel.new(),
+        sockets: Map.new(),
+        sub_to_socket: Map.new(),
+        topic_refcounts: Map.new(),
+    }
+}
+
+pub fn BoundedSubStressHub.open_socket_ipv6(
+    mut hub: BoundedSubStressHub,
+    socket_id: u64,
+    ip6: [u8; 16],
+    keepalive_deadline_ns: u64,
+) -> bool {
+    if hub.sockets.contains(socket_id) {
+        return false
+    }
+    let bucket = evloop.ipv6_slash64_bucket(ip6)
+    if !hub.socket_gate.try_acquire(bucket) {
+        return false
+    }
+    hub.sockets.insert(socket_id, SocketState { caller_bucket: bucket, sub_ids: [] })
+    hub.keepalive_timers.schedule(keepalive_deadline_ns, socket_id)
+    if hub.sockets.len() > hub.peak_sockets {
+        hub.peak_sockets = hub.sockets.len()
+    }
+    true
+}
+
+pub fn BoundedSubStressHub.subscribe(
+    mut hub: BoundedSubStressHub,
+    socket_id: u64,
+    topic_id: u64,
+) -> Option<u64> {
+    let .Some(sock) = hub.sockets.remove(socket_id) else { return .None }
+    if sock.sub_ids.len() >= hub.max_subs_per_socket {
+        hub.sockets.insert(socket_id, move sock)
+        return .None
+    }
+    let sub_id = hub.next_sub_id
+    hub.next_sub_id += 1
+    sock.sub_ids.push(sub_id)
+    hub.sockets.insert(socket_id, move sock)
+    hub.sub_to_socket.insert(sub_id, (socket_id, topic_id))
+    let cur = hub.topic_refcounts.get_cloned(topic_id) ?? 0u64
+    hub.topic_refcounts.insert(topic_id, cur + 1)
+    if hub.sub_to_socket.len() > hub.peak_subs {
+        hub.peak_subs = hub.sub_to_socket.len()
+    }
+    .Some(sub_id)
+}
+
+pub fn BoundedSubStressHub.unsubscribe(mut hub: BoundedSubStressHub, sub_id: u64) -> bool {
+    let .Some((socket_id, topic_id)) = hub.sub_to_socket.remove(sub_id) else { return false }
+    if hub.topic_refcounts.get_cloned(topic_id) is .Some(cnt) {
+        if cnt <= 1 {
+            let _ = hub.topic_refcounts.remove(topic_id)
+        } else {
+            hub.topic_refcounts.insert(topic_id, cnt - 1)
+        }
+    }
+    if hub.sockets.remove(socket_id) is .Some(sock) {
+        let idx: u64 = 0
+        while idx < sock.sub_ids.len() {
+            if sock.sub_ids[idx] == sub_id {
+                let last = sock.sub_ids.len() - 1
+                if idx != last {
+                    sock.sub_ids[idx] = sock.sub_ids[last]
+                }
+                sock.sub_ids.truncate(last)
+                break
+            }
+            idx += 1
+        }
+        hub.sockets.insert(socket_id, move sock)
+    }
+    true
+}
+
+pub fn BoundedSubStressHub.disconnect_socket(mut hub: BoundedSubStressHub, socket_id: u64) -> u64 {
+    let .Some(sock) = hub.sockets.remove(socket_id) else { return 0 }
+    let removed_subs: u64 = 0
+    for i in 0u64..sock.sub_ids.len() {
+        let sid = sock.sub_ids[i]
+        if hub.sub_to_socket.remove(sid) is .Some((_, topic_id)) {
+            removed_subs += 1
+            if hub.topic_refcounts.get_cloned(topic_id) is .Some(cnt) {
+                if cnt <= 1 {
+                    let _ = hub.topic_refcounts.remove(topic_id)
+                } else {
+                    hub.topic_refcounts.insert(topic_id, cnt - 1)
+                }
+            }
+        }
+    }
+    let _ = hub.keepalive_timers.cancel(socket_id)
+    let _ = hub.socket_gate.release(sock.caller_bucket)
+    removed_subs
+}
+
+priv fn make_ipv6_from_prefix_and_host(prefix_hi: u64, host_lo: u64) -> [u8; 16] {
+    let ip: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_be_slice(mut ip, 0, prefix_hi)
+    std.bytes.store_u64_be_slice(mut ip, 8, host_lo)
+    ip
+}
+
+/// Runs the `target_subs` (default 100,000) subscription stress test across 1,000+ sockets,
+/// probing both the 128-sub-per-socket cap and the 200-socket-per-IPv6-`/64` cap, then tearing down
+/// every socket and verifying zero leaked entries across all tables.
+pub fn run_bounded_sub_flood(target_subs: u64) -> SubFloodStats {
+    let eff_target = if target_subs == 0 { 100_000u64 } else { target_subs }
+    // Ensure >= 1,000 main sockets for 100k subscriptions (100 subs per socket when target == 100_000).
+    let subs_per_sock: u64 = 100u64
+    let min_needed_socks = (eff_target + subs_per_sock - 1) / subs_per_sock
+    let main_sockets = if min_needed_socks < 1_000 && eff_target >= 1_000 { 1_000u64 } else { std.num.max(min_needed_socks, 16u64) }
+    let hub = BoundedSubStressHub.new(main_sockets + 512)
+    let rng = PeerRng.seeded(0x55b0_f100_d000_0001u64)
+
+    let sockets_opened: u64 = 0
+    let sockets_rejected_ip_cap: u64 = 0
+    let subs_opened: u64 = 0
+    let subs_rejected_socket_cap: u64 = 0
+    let opened_ids: Vec<u64> = Vec.with_capacity<u64>(main_sockets + 256)
+    let sample_unsub_ids: Vec<u64> = []
+
+    // Phase 1: Open `main_sockets` across distinct IPv6 /64 prefixes (at most 100 sockets per /64),
+    // attaching `eff_target` total subscriptions across 1,024 hot topics.
+    let next_sock_id: u64 = 1
+    let rem_subs = eff_target
+    for si in 0u64..main_sockets {
+        let prefix_group = si / 100u64
+        let prefix_hi = 0x2001_0db8_0000_0000u64 | (prefix_group + 1)
+        let ip6 = make_ipv6_from_prefix_and_host(prefix_hi, rng.next_u64())
+        let sid = next_sock_id
+        next_sock_id += 1
+        if hub.open_socket_ipv6(sid, ip6, 15_000_000_000 + sid * 1_000) {
+            sockets_opened += 1
+            opened_ids.push(sid)
+            let left_socks = main_sockets - si
+            let want_here = if rem_subs == 0 {
+                0u64
+            } else {
+                let fair = (rem_subs + left_socks - 1) / left_socks
+                let min_need = if si == 0 { std.num.min(std.num.max(fair, 6u64), rem_subs) } else { fair }
+                std.num.min(min_need, streams.MAX_SUBS_PER_SOCKET)
+            }
+            for k in 0u64..want_here {
+                let topic = (sid * 31 + k * 17) % 1_024
+                if hub.subscribe(sid, topic) is .Some(sub_id) {
+                    subs_opened += 1
+                    rem_subs -= 1
+                    if k == 0 && (si % 50 == 0) {
+                        sample_unsub_ids.push(sub_id)
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 2: Probe the 128-sub-per-socket cap on a dedicated socket (128 allowed, 129..140 rejected!).
+    let cap_sock_id = next_sock_id
+    next_sock_id += 1
+    let cap_ip6 = make_ipv6_from_prefix_and_host(0x2001_0db8_cafe_0001u64, rng.next_u64())
+    if hub.open_socket_ipv6(cap_sock_id, cap_ip6, 30_000_000_000) {
+        sockets_opened += 1
+        opened_ids.push(cap_sock_id)
+        for k in 0u64..(streams.MAX_SUBS_PER_SOCKET + 12) {
+            if hub.subscribe(cap_sock_id, 9_000 + k) is .Some(_) {
+                subs_opened += 1
+            } else {
+                subs_rejected_socket_cap += 1
+            }
+        }
+    }
+
+    // Phase 3: Probe the 200-socket-per-IPv6-/64 cap using 220 DIFFERENT random IPv6 hosts inside ONE /64!
+    let sybil_prefix: u64 = 0x2001_0db8_dead_beefu64
+    for k in 0u64..(streams.MAX_SOCKETS_PER_IP + 20) {
+        let sid = next_sock_id
+        next_sock_id += 1
+        let host_id = rng.next_u64() | 1u64
+        let ip6 = make_ipv6_from_prefix_and_host(sybil_prefix, host_id)
+        if hub.open_socket_ipv6(sid, ip6, 45_000_000_000 + k) {
+            sockets_opened += 1
+            opened_ids.push(sid)
+        } else {
+            sockets_rejected_ip_cap += 1
+        }
+    }
+
+    // Phase 4: Exercise explicit `unsubscribe` on sampled subscriptions, then full disconnect teardown!
+    for i in 0u64..sample_unsub_ids.len() {
+        let _ = hub.unsubscribe(sample_unsub_ids[i])
+    }
+    for i in 0u64..opened_ids.len() {
+        let _ = hub.disconnect_socket(opened_ids[i])
+    }
+
+    SubFloodStats {
+        sockets_opened,
+        sockets_rejected_ip_cap,
+        subs_opened,
+        subs_rejected_socket_cap,
+        peak_active_sockets: hub.peak_sockets,
+        peak_active_subs: hub.peak_subs,
+        leaked_sockets: hub.sockets.len(),
+        leaked_subs: hub.sub_to_socket.len(),
+        leaked_timers: hub.keepalive_timers.len(),
+        leaked_caller_buckets: hub.socket_gate.tracked_callers(),
+        leaked_topic_entries: hub.topic_refcounts.len(),
+    }
+}
+
+/// Metrics produced by `run_streams_hub_100k_flood` exercising real `streams.SubscriptionHub`.
+@derive(Copy, Eq)
+pub struct StreamsHubFloodStats {
+    pub sockets_opened: u64
+    pub sockets_rejected_ip_cap: u64
+    pub subs_opened: u64
+    pub subs_rejected_socket_cap: u64
+    pub ws_sub_limit_err_ok: bool
+    pub peak_active_sockets: u64
+    pub peak_active_subs: u64
+    pub notifications_sent_total: u64
+    pub live_slot_notif_ok: bool
+    pub live_block_notif_ok: bool
+    pub live_logs_notif_ok: bool
+    pub live_sig_notif_ok: bool
+    pub live_account_notif_ok: bool
+    pub outbox_cutoff_at_64mib: bool
+    pub outbox_cutoff_bytes: u64
+    pub outbox_reclaimed_zero: bool
+    pub cross_client_unsub_rejected: bool
+    pub leaked_sockets: u64
+    pub leaked_subs: u64
+    pub leaked_ip_buckets: u64
+    pub leaked_outbox_bytes: u64
+    pub leaked_watched_accounts: u64
+    pub leaked_watched_programs: u64
+    pub leaked_awaited_sigs: u64
+}
+
+priv fn json_field_str_eq(raw_json: str, field: str, expected: str) -> bool {
+    let raw: [u8] = raw_json
+    let .Ok(val) = try codec.json_parse(raw) else { return false }
+    let .Some(fv) = val.get_field_view(field) else { return false }
+    match fv.as_str() {
+        .Some(s) => s == expected,
+        .None => false,
+    }
+}
+
+priv fn json_rpc_error_code_eq(raw_json: str, expected_code: i64) -> bool {
+    let raw: [u8] = raw_json
+    let .Ok(val) = try codec.json_parse(raw) else { return false }
+    let .Some(err_v) = val.get_field_view("error") else { return false }
+    let .Some(code_v) = err_v.get_field_view("code") else { return false }
+    match code_v.as_i64() {
+        .Some(c) => c == expected_code,
+        .None => false,
+    }
+}
+
+/// Direct 100,000-subscription flood & zero-leak drill exercising REAL `streams.SubscriptionHub`:
+/// 1. Opens 1,000+ sockets across distinct IPv6 `/64` prefixes and subscribes `target_subs`
+///    (default 100,000) real subscriptions (`accountSubscribe`, `slotSubscribe`, `blockSubscribe`,
+///    `logsSubscribe`, `signatureSubscribe`), keeping per-key bucket sizes O(1) for < 1s teardown.
+/// 2. Publishes real live block (`publish_block`) and account (`publish_accounts`) updates and
+///    verifies delivery of `slotNotification`, `blockNotification`, `logsNotification`,
+///    `signatureNotification` (with one-shot auto-unsubscribe), and `accountNotification`.
+/// 3. Enforces `streams.MAX_SUBS_PER_SOCKET` (128) via both direct API and JSON-RPC `handle_ws_text` (`-32005`).
+/// 4. Enforces `streams.MAX_SOCKETS_PER_IP` (200) across 220 distinct hosts inside ONE IPv6 `/64`.
+/// 5. Enforces `streams.MAX_OUTBOX_BYTES` (64 MiB) slow-reader cutoff with zero silent drops and full reclaim.
+/// 6. Explicitly unsubscribes sampled subs + disconnects EVERY socket and asserts 0 leaks across all hub tables.
+pub fn run_streams_hub_100k_flood(target_subs: u64) -> StreamsHubFloodStats {
+    let eff_target = if target_subs == 0 { 100_000u64 } else { target_subs }
+    let subs_per_sock: u64 = 100u64
+    let min_needed_socks = (eff_target + subs_per_sock - 1) / subs_per_sock
+    let main_sockets = if min_needed_socks < 1_000 && eff_target >= 1_000 {
+        1_000u64
+    } else {
+        std.num.max(min_needed_socks, 16u64)
+    }
+
+    let hub = streams.SubscriptionHub.new()
+    let opened_cids: Vec<u64> = Vec.with_capacity<u64>(main_sockets + 256)
+    let sample_unsubs: Vec<(u64, u64)> = []
+    let sockets_opened: u64 = 0
+    let sockets_rejected_ip_cap: u64 = 0
+    let subs_opened: u64 = 0
+    let subs_rejected_socket_cap: u64 = 0
+    let peak_active_sockets: u64 = 0
+    let peak_active_subs: u64 = 0
+
+    let hot_acct_0 = peer_key(0x55u8, 0u64)
+    let hot_sig = peer_sig(0x77u8, 950_001u64)
+    let acct_form = streams.AccountForm.from_encoding(streams.AccountEncoding.Base64)
+    let key_space: u64 = 25_000u64
+
+    // Phase 1: Open `main_sockets` across distinct IPv6 /64 prefixes (<= 100 per /64)
+    // and register exact `eff_target` real subscriptions on `streams.SubscriptionHub`.
+    let rem_subs = eff_target
+    for si in 0u64..main_sockets {
+        let prefix_group = (si / 100u64) + 1
+        let host_num = (si % 100u64) + 1
+        let ip_str = "2001:db8:0:${prefix_group}::${host_num}"
+        let reg = try hub.register_socket(ip_str)
+        if reg is .Ok(cid) {
+            sockets_opened += 1
+            opened_cids.push(cid)
+            let left_socks = main_sockets - si
+            let want_here = if rem_subs == 0 {
+                0u64
+            } else {
+                let fair = (rem_subs + left_socks - 1) / left_socks
+                let min_need = if si == 0 { std.num.min(std.num.max(fair, 6u64), rem_subs) } else { fair }
+                std.num.min(min_need, streams.MAX_SUBS_PER_SOCKET)
+            }
+            let added_here: u64 = 0
+            // Attach real slot, block (all & mentions), logs (mentions), and one-shot signature subs on initial sockets.
+            if si < 16 && added_here < want_here {
+                if hub.subscribe_slot(cid, streams.Commitment.Confirmed) is .Some(_) {
+                    subs_opened += 1
+                    added_here += 1
+                    rem_subs -= 1
+                }
+            }
+            if si < 16 && added_here < want_here {
+                if hub.subscribe_block(cid, .None, streams.Commitment.Confirmed) is .Some(_) {
+                    subs_opened += 1
+                    added_here += 1
+                    rem_subs -= 1
+                }
+            }
+            if si < 16 && added_here < want_here {
+                if hub.subscribe_block(cid, .Some(hot_acct_0), streams.Commitment.Confirmed) is .Some(_) {
+                    subs_opened += 1
+                    added_here += 1
+                    rem_subs -= 1
+                }
+            }
+            if si < 16 && added_here < want_here {
+                if hub.subscribe_logs(cid, streams.LogsFilter.Mentions(hot_acct_0), streams.Commitment.Confirmed) is .Some(_) {
+                    subs_opened += 1
+                    added_here += 1
+                    rem_subs -= 1
+                }
+            }
+            if si == 0 && added_here < want_here {
+                if hub.subscribe_signature(cid, hot_sig, streams.Commitment.Confirmed) is .Some(_) {
+                    subs_opened += 1
+                    added_here += 1
+                    rem_subs -= 1
+                }
+            }
+            let acct_need = want_here - added_here
+            for k in 0u64..acct_need {
+                let key_id = (si * 25 + k) % key_space
+                let k_acct = peer_key(0x55u8, key_id)
+                if hub.subscribe_account(cid, k_acct, acct_form, streams.Commitment.Confirmed) is .Some(sub_id) {
+                    subs_opened += 1
+                    rem_subs -= 1
+                    if k == 0 && si > 0 && (si % 50 == 0) {
+                        sample_unsubs.push((cid, sub_id))
+                    }
+                }
+            }
+            if hub.active_sockets > peak_active_sockets {
+                peak_active_sockets = hub.active_sockets
+            }
+            if hub.active_subs > peak_active_subs {
+                peak_active_subs = hub.active_subs
+            }
+        }
+    }
+
+    // Phase 2: Publish REAL live block (slot + block + logs + signature) & live account notifications!
+    let live_block = streams.LiveBlockEvent {
+        slot: 950_001,
+        parent_slot: 950_000,
+        blockhash: codec.key_to_base58(peer_key(0x99u8, 950_001)),
+        parent_blockhash: codec.key_to_base58(peer_key(0x99u8, 950_000)),
+        block_time: .Some(1_795_000_000i64),
+        block_height: .Some(940_000),
+        tx_count: 1u32,
+        signatures: [codec.sig_to_base58(hot_sig)],
+        is_backfill: false,
+    }
+    let live_tx = streams.LiveTxEvent {
+        signature: hot_sig,
+        slot: 950_001,
+        rank: 0u32,
+        err: .None,
+        result_known: true,
+        logs_known: true,
+        mentions: [hot_acct_0],
+        logs: ["Program log: breaker-100k-live-hub"],
+        is_vote: false,
+    }
+    hub.publish_block(live_block, [live_tx])
+
+    let live_acct = codec.StoredAccount {
+        lamports: 42_000_000,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: copy_vec_u8(b"live-100k-account-update"),
+    }
+    hub.publish_accounts([streams.LiveAccountChange.at(hot_acct_0, 950_001, .Some(move live_acct))])
+
+    let live_slot_notif_ok = false
+    let live_block_notif_ok = false
+    let live_logs_notif_ok = false
+    let live_sig_notif_ok = false
+    let live_account_notif_ok = false
+    if !opened_cids.is_empty() {
+        let msgs0 = hub.drain_client_messages(opened_cids[0])
+        for m in msgs0 {
+            if json_field_str_eq(m, "method", "slotNotification") { live_slot_notif_ok = true }
+            if json_field_str_eq(m, "method", "blockNotification") { live_block_notif_ok = true }
+            if json_field_str_eq(m, "method", "logsNotification") { live_logs_notif_ok = true }
+            if json_field_str_eq(m, "method", "signatureNotification") { live_sig_notif_ok = true }
+            if json_field_str_eq(m, "method", "accountNotification") { live_account_notif_ok = true }
+        }
+    }
+
+    // Phase 3: Probe 128-sub-per-socket cap directly on `streams.SubscriptionHub` (direct + JSON-RPC `-32005`).
+    let ws_sub_limit_err_ok = false
+    if (try hub.register_socket("2001:db8:cafe:1::1")) is .Ok(cap_cid) {
+        sockets_opened += 1
+        opened_cids.push(cap_cid)
+        for k in 0u64..(streams.MAX_SUBS_PER_SOCKET + 12) {
+            let cap_key = peer_key(0x66u8, k)
+            if hub.subscribe_account(cap_cid, cap_key, acct_form, streams.Commitment.Confirmed) is .Some(_) {
+                subs_opened += 1
+            } else {
+                subs_rejected_socket_cap += 1
+            }
+        }
+        if (try hub.handle_ws_text(
+            cap_cid,
+            "{\"jsonrpc\":\"2.0\",\"id\":129,\"method\":\"slotSubscribe\"}",
+        )) is .Ok(frames) {
+            if !frames.is_empty() && json_rpc_error_code_eq(frames[0], streams.RPC_ERR_SUB_LIMIT) {
+                ws_sub_limit_err_ok = true
+            }
+        }
+        if hub.active_sockets > peak_active_sockets {
+            peak_active_sockets = hub.active_sockets
+        }
+        if hub.active_subs > peak_active_subs {
+            peak_active_subs = hub.active_subs
+        }
+    }
+
+    // Phase 4: Probe IPv6 `/64` 200-socket cap on real `streams.SubscriptionHub` (220 distinct hosts in 1 `/64`).
+    for k in 1u64..(streams.MAX_SOCKETS_PER_IP + 21) {
+        let sybil_ip = "2001:db8:dead:beef::${k}"
+        match try hub.register_socket(sybil_ip) {
+            .Ok(scid) => {
+                sockets_opened += 1
+                opened_cids.push(scid)
+                if hub.active_sockets > peak_active_sockets {
+                    peak_active_sockets = hub.active_sockets
+                }
+            },
+            .Err(streams.StreamError.SocketLimitExceeded) => {
+                sockets_rejected_ip_cap += 1
+            },
+            .Err(_) => {},
+        }
+    }
+
+    // Phase 5: Probe 64 MiB (`MAX_OUTBOX_BYTES = 67_108_864`) slow-reader cutoff on real `streams.SubscriptionHub`!
+    let outbox_cutoff_at_64mib = false
+    let outbox_cutoff_bytes: u64 = 0
+    let outbox_reclaimed_zero = false
+    if (try hub.register_socket("2001:db8:f00d:1::1")) is .Ok(slow_cid) {
+        sockets_opened += 1
+        // 65,408 payload bytes + 128 bytes OUTBOX_PER_MESSAGE_OVERHEAD = exact 65,536 bytes (64 KiB) per frame.
+        // 1,024 frames = exact 67,108,864 bytes (64 MiB == MAX_OUTBOX_BYTES).
+        let chunk_b = std.bytes.Bytes.with_capacity(65_408)
+        for _ in 0u64..65_408u64 {
+            chunk_b.push_byte('X')
+        }
+        let msg_64k = std.bytes.Bytes.into_str(move chunk_b) ?? ""
+        let accepted_msgs: u64 = 0
+        let hit_cutoff = false
+        for _ in 0u64..1_030u64 {
+            match try hub.send_to_client(slow_cid, msg_64k) {
+                .Ok(()) => { accepted_msgs += 1 },
+                .Err(streams.StreamError.SlowReaderCutoff) => {
+                    hit_cutoff = true
+                    break
+                },
+                .Err(_) => break,
+            }
+        }
+        let queued_before_close = hub.client_queued_bytes(slow_cid)
+        let global_before_close = hub.global_outbox.total_bytes
+        outbox_cutoff_bytes = queued_before_close
+        outbox_cutoff_at_64mib = accepted_msgs == 1_024
+            && hit_cutoff
+            && hub.is_client_cutoff(slow_cid)
+            && queued_before_close == streams.MAX_OUTBOX_BYTES
+            && global_before_close >= streams.MAX_OUTBOX_BYTES
+        // Immediately disconnect slow reader and assert full 64 MiB outbox release!
+        hub.unregister_client(slow_cid)
+        outbox_reclaimed_zero = hub.global_outbox.total_bytes == global_before_close - queued_before_close
+    }
+
+    // Phase 6: Explicit unsubscribe + cross-client unsubscribe rejection + full disconnect teardown!
+    let cross_client_unsub_rejected = true
+    if !sample_unsubs.is_empty() && !opened_cids.is_empty() {
+        let (owner_cid, target_sub) = sample_unsubs[0]
+        if owner_cid != opened_cids[0] {
+            if hub.unsubscribe(opened_cids[0], target_sub) {
+                cross_client_unsub_rejected = false
+            }
+        }
+    }
+    for i in 0u64..sample_unsubs.len() {
+        let (cid, sid) = sample_unsubs[i]
+        let _ = hub.unsubscribe(cid, sid)
+    }
+    for i in 0u64..opened_cids.len() {
+        hub.unregister_client(opened_cids[i])
+    }
+
+    let w_after = hub.watched()
+    StreamsHubFloodStats {
+        sockets_opened,
+        sockets_rejected_ip_cap,
+        subs_opened,
+        subs_rejected_socket_cap,
+        ws_sub_limit_err_ok,
+        peak_active_sockets,
+        peak_active_subs,
+        notifications_sent_total: hub.notifications_sent,
+        live_slot_notif_ok,
+        live_block_notif_ok,
+        live_logs_notif_ok,
+        live_sig_notif_ok,
+        live_account_notif_ok,
+        outbox_cutoff_at_64mib,
+        outbox_cutoff_bytes,
+        outbox_reclaimed_zero,
+        cross_client_unsub_rejected,
+        leaked_sockets: hub.active_sockets,
+        leaked_subs: hub.active_subs,
+        leaked_ip_buckets: hub.tracked_ip_buckets(),
+        leaked_outbox_bytes: hub.global_outbox.total_bytes,
+        leaked_watched_accounts: w_after.accounts.len(),
+        leaked_watched_programs: w_after.programs.len(),
+        leaked_awaited_sigs: hub.awaited_signatures().len(),
+    }
+}
+
+/// Runs the direct `streams.SubscriptionHub` 100k-subscription zero-leak drill and wraps it
+/// in a `BreakerReport`.
+pub fn drill_streams_hub_100k_flood(target_subs: u64) -> BreakerReport {
+    let rep = BreakerReport { suite: "streams_hub_100k_flood", iterations: 0, failures: 0, notes: [] }
+    let eff_target = if target_subs == 0 { 100_000u64 } else { target_subs }
+    let st = run_streams_hub_100k_flood(eff_target)
+    let want_peak_socks: u64 = if eff_target >= 1_000 { 1_201u64 } else { 217u64 }
+
+    record_check(
+        mut rep,
+        st.peak_active_subs >= eff_target && st.peak_active_sockets >= want_peak_socks,
+        "streams.SubscriptionHub flood did not reach target active subs ($eff_target) / sockets (subs=${st.peak_active_subs}, socks=${st.peak_active_sockets})",
+    )
+    record_check(
+        mut rep,
+        st.live_slot_notif_ok
+            && st.live_block_notif_ok
+            && st.live_logs_notif_ok
+            && st.live_sig_notif_ok
+            && st.live_account_notif_ok
+            && st.notifications_sent_total > 0,
+        "streams.SubscriptionHub failed to deliver all 5 live notification types (slot=${st.live_slot_notif_ok}, block=${st.live_block_notif_ok}, logs=${st.live_logs_notif_ok}, sig=${st.live_sig_notif_ok}, acct=${st.live_account_notif_ok})",
+    )
+    record_check(
+        mut rep,
+        st.subs_rejected_socket_cap == 12 && st.ws_sub_limit_err_ok,
+        "streams.SubscriptionHub 128-sub/socket cap failed (rej=${st.subs_rejected_socket_cap}, ws_err=${st.ws_sub_limit_err_ok})",
+    )
+    record_check(
+        mut rep,
+        st.sockets_rejected_ip_cap == 20,
+        "streams.SubscriptionHub IPv6 /64 200-socket cap did not reject 20 Sybils (got ${st.sockets_rejected_ip_cap})",
+    )
+    record_check(
+        mut rep,
+        st.outbox_cutoff_at_64mib
+            && st.outbox_cutoff_bytes == streams.MAX_OUTBOX_BYTES
+            && st.outbox_reclaimed_zero,
+        "streams.SubscriptionHub 64 MiB outbox cutoff failed (cutoff=${st.outbox_cutoff_at_64mib}, bytes=${st.outbox_cutoff_bytes}, reclaimed=${st.outbox_reclaimed_zero})",
+    )
+    record_check(
+        mut rep,
+        st.cross_client_unsub_rejected
+            && st.leaked_sockets == 0
+            && st.leaked_subs == 0
+            && st.leaked_ip_buckets == 0
+            && st.leaked_outbox_bytes == 0
+            && st.leaked_watched_accounts == 0
+            && st.leaked_watched_programs == 0
+            && st.leaked_awaited_sigs == 0,
+        "streams.SubscriptionHub teardown leaked state (socks=${st.leaked_sockets}, subs=${st.leaked_subs}, ips=${st.leaked_ip_buckets}, outbox=${st.leaked_outbox_bytes}, watched_a=${st.leaked_watched_accounts}, watched_p=${st.leaked_watched_programs}, sigs=${st.leaked_awaited_sigs})",
+    )
+    rep
+}
+
+/// Executes the full 100,000-subscription (both `BoundedSubStressHub` and real `streams.SubscriptionHub`),
+/// 64 MiB slow-reader, IPv6 `/64` Sybil, BTAP 256-block burst, HTTP smuggling, WebSocket >64 KiB frame,
+/// and HTTP/2 + HPACK `0x20` bomb flood suite.
+pub fn drill_sub_and_network_floods(target_subs: u64) -> BreakerReport {
+    let rep = BreakerReport { suite: "sub_and_network_floods", iterations: 0, failures: 0, notes: [] }
+
+    // ------------------------------------------------------------------------
+    // Flood 0: Direct 100,000-subscription flood & zero-leak drill on REAL `streams.SubscriptionHub`
+    // ------------------------------------------------------------------------
+    merge_report(mut rep, drill_streams_hub_100k_flood(target_subs))
+
+    // ------------------------------------------------------------------------
+    // Flood 1: 100,000 subscriptions across 1,000+ sockets + strict caps + zero teardown leaks
+    // ------------------------------------------------------------------------
+    let eff_target = if target_subs == 0 { 100_000u64 } else { target_subs }
+    let stats = run_bounded_sub_flood(eff_target)
+    let want_peak_socks: u64 = if eff_target >= 1_000 { 1_201u64 } else { 217u64 }
+    record_check(
+        mut rep,
+        stats.peak_active_subs >= eff_target && stats.peak_active_sockets >= want_peak_socks,
+        "subscription flood did not reach target active subs ($eff_target) / sockets (got subs=${stats.peak_active_subs}, socks=${stats.peak_active_sockets})",
+    )
+    record_check(
+        mut rep,
+        stats.subs_rejected_socket_cap == 12,
+        "128-sub-per-socket cap did not reject exactly 12 overflow subs (got ${stats.subs_rejected_socket_cap})",
+    )
+    record_check(
+        mut rep,
+        stats.sockets_rejected_ip_cap == 20,
+        "200-socket-per-IPv6-/64 cap did not reject exactly 20 Sybil sockets (got ${stats.sockets_rejected_ip_cap})",
+    )
+    record_check(
+        mut rep,
+        stats.leaked_sockets == 0
+            && stats.leaked_subs == 0
+            && stats.leaked_timers == 0
+            && stats.leaked_caller_buckets == 0
+            && stats.leaked_topic_entries == 0,
+        "subscription flood teardown leaked entries (socks=${stats.leaked_sockets}, subs=${stats.leaked_subs}, timers=${stats.leaked_timers}, buckets=${stats.leaked_caller_buckets}, topics=${stats.leaked_topic_entries})",
+    )
+
+    // ------------------------------------------------------------------------
+    // Flood 2: Slow readers hammering `http.WsOutbox` past 64 MiB (zero silent drops, clean cut-off)
+    // ------------------------------------------------------------------------
+    let outbox = http.WsOutbox.new(http.WS_SLOW_READER_MAX_BYTES)
+    // Payload of 65,532 bytes + 4-byte unmasked server WS header = exact 65,536 bytes (64 KiB) per frame.
+    // 1,024 frames = exact 67,108,864 bytes (64 MiB)!
+    let chunk_payload: Vec<u8> = Vec.filled<u8>(65_532, 'A')
+    let pushed_frames: u64 = 0
+    let zero_drops_ok = true
+    let cutoff_triggered = false
+
+    for i in 0u64..1_030u64 {
+        let payload = copy_vec_u8(chunk_payload.view_of())
+        payload[0] = (i & 0xff).to_u8()
+        payload[1] = ((i >> 8) & 0xff).to_u8()
+        let before = outbox.buffered_len()
+        let accepted = outbox.push_frame(http.WsFrame {
+            fin: true,
+            opcode: http.WS_OP_TEXT,
+            masked: false,
+            payload: move payload,
+        })
+        if accepted {
+            pushed_frames += 1
+            if outbox.buffered_len() != before + 65_536 {
+                zero_drops_ok = false
+            }
+        } else {
+            cutoff_triggered = true
+            // Once cut-off triggers, buffered bytes MUST remain unchanged and <= 64 MiB (no silent drop/overwrite).
+            if outbox.buffered_len() != before || outbox.buffered_len() > http.WS_SLOW_READER_MAX_BYTES {
+                zero_drops_ok = false
+            }
+            break
+        }
+    }
+    record_check(
+        mut rep,
+        pushed_frames == 1_024 && cutoff_triggered && outbox.buffered_len() == http.WS_SLOW_READER_MAX_BYTES && zero_drops_ok,
+        "WsOutbox 64 MiB slow-reader cut-off failed (pushed=$pushed_frames, cutoff=$cutoff_triggered, len=${outbox.buffered_len()})",
+    )
+
+    // Verify first frame in outbox decodes byte-for-byte with zero corruption or silent dropping!
+    let first_frame_ok = match try http.ws_parse_frame(outbox.pending_view(), http.MAX_WS_FRAME_BYTES) {
+        .Ok(.Some((f, consumed))) => consumed == 65_536 && f.payload.len() == 65_532 && f.payload[0] == 0u8 && f.payload[1] == 0u8,
+        _ => false,
+    }
+    record_check(mut rep, first_frame_ok, "WsOutbox first queued frame corrupted under 64 MiB pressure")
+
+    // Disconnect slow reader: draining releases all 64 MiB cleanly back to 0!
+    outbox.advance(outbox.buffered_len())
+    record_check(mut rep, outbox.is_empty() && outbox.buffered_len() == 0, "WsOutbox did not reclaim 64 MiB on disconnect")
+
+    // Also verify pushing even a 1-byte frame over a full 64 MiB outbox triggers cut-off cleanly.
+    let small_outbox = http.WsOutbox.new(128)
+    let small_p = Vec.filled<u8>(124, 'Z') // 124 + 2 = 126 bytes (<= 128)
+    let p1 = small_outbox.push_frame(http.WsFrame { fin: true, opcode: http.WS_OP_TEXT, masked: false, payload: move small_p })
+    let p2 = small_outbox.push_frame(http.WsFrame { fin: true, opcode: http.WS_OP_TEXT, masked: false, payload: copy_vec_u8(b"x") }) // +3 = 129 > 128!
+    record_check(
+        mut rep,
+        p1 && !p2 && small_outbox.buffered_len() == 126,
+        "WsOutbox exact boundary over-push did not trigger cut-off without modifying queue",
+    )
+
+    // ------------------------------------------------------------------------
+    // Flood 3: IPv6 /64 Sybil flood (10,000 same-/64 hosts + 20,000 distinct /64 prefixes)
+    // ------------------------------------------------------------------------
+    let rl_burst: u64 = 100
+    let rl_max_buckets: u64 = 4_096
+    let rl = evloop.RateLimiter.new(50, rl_burst, rl_max_buckets)
+    let rng = PeerRng.seeded(0x6464_6464_cafe_babeu64)
+    let now_ns: u64 = 1_000_000_000
+
+    // 3a. 10,000 distinct random IPv6 hosts inside ONE /64 prefix MUST share 1 bucket!
+    let attack_prefix: u64 = 0x2606_4700_1234_5678u64
+    let allowed_same_64: u64 = 0
+    for _ in 0u64..10_000u64 {
+        let host_lo = rng.next_u64()
+        let ip6 = make_ipv6_from_prefix_and_host(attack_prefix, host_lo)
+        let bucket = evloop.ipv6_slash64_bucket(ip6)
+        if rl.allow(bucket, now_ns, 1) {
+            allowed_same_64 += 1
+        }
+    }
+    record_check(
+        mut rep,
+        allowed_same_64 == rl_burst && rl.bucket_count() == 1,
+        "10,000 IPv6 hosts in same /64 bypassed shared bucket (allowed=$allowed_same_64, buckets=${rl.bucket_count()})",
+    )
+
+    // IPv4-mapped IPv6 (`::ffff:203.0.113.42`) MUST collapse to exact same bucket as IPv4 `203.0.113.42`!
+    let v4_b = evloop.ipv4_bucket([203u8, 0u8, 113u8, 42u8])
+    let v4_mapped_ip6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 203, 0, 113, 42]
+    let v6_mapped_b = evloop.ipv6_slash64_bucket(v4_mapped_ip6)
+    record_check(
+        mut rep,
+        std.bytes.eq(v4_b, v6_mapped_b),
+        "IPv4-mapped IPv6 address did not normalize to IPv4 bucket",
+    )
+
+    // 3b. 20,000 distinct IPv6 /64 prefixes MUST stay strictly capped at `max_buckets` (4,096) on EVERY step!
+    let hot_honest_bucket = evloop.ipv6_slash64_bucket(make_ipv6_from_prefix_and_host(0x2001_0db8_0000_0001u64, 1))
+    let _ = rl.allow(hot_honest_bucket, now_ns, 1)
+    let bound_held = true
+    for i in 0u64..20_000u64 {
+        let pfx = 0x2a00_0000_0000_0000u64 | (i + 1)
+        let ip6 = make_ipv6_from_prefix_and_host(pfx, rng.next_u64())
+        let b = evloop.ipv6_slash64_bucket(ip6)
+        let _ = rl.allow(b, now_ns, 1)
+        if i % 1_000 == 0 {
+            // Keep honest active caller hot in LRU during flood!
+            let _ = rl.allow(hot_honest_bucket, now_ns + i * 1_000_000, 1)
+        }
+        if rl.bucket_count() > rl_max_buckets {
+            bound_held = false
+            break
+        }
+    }
+    record_check(
+        mut rep,
+        bound_held && rl.bucket_count() == rl_max_buckets && rl.contains(hot_honest_bucket),
+        "20,000-prefix IPv6 /64 flood broke max_buckets cap or evicted hot honest caller (count=${rl.bucket_count()})",
+    )
+
+    // 3c. TimerWheel 10,000-timer churn (schedule, reschedule, cancel, expire) with zero tombstone leaks!
+    let tw = evloop.TimerWheel.new()
+    for i in 0u64..10_000u64 {
+        tw.schedule(1_000_000 + ((i * 7919) % 50_000), i + 1)
+    }
+    for i in 0u64..5_000u64 {
+        let _ = tw.cancel(i * 2 + 1)
+    }
+    let expired = tw.pop_expired(10_000_000)
+    record_check(
+        mut rep,
+        expired.len() == 5_000 && tw.is_empty() && tw.next_deadline().is_none(),
+        "TimerWheel 10k churn leaked timers (expired=${expired.len()}, rem=${tw.len()})",
+    )
+
+    // ------------------------------------------------------------------------
+    // Flood 4: Hostile BTAP burst past 256-block `evloop.BoundedQueue` + malformed BTAP wire frames
+    // ------------------------------------------------------------------------
+    let btap_q = evloop.BoundedQueue.new<tap.TapFrame>(256)
+    let btap_accepted: u64 = 0
+    let btap_rejected: u64 = 0
+    for s in 1u64..1_025u64 {
+        let f = tap.TapFrame.Block {
+            slot: s,
+            parent_slot: s - 1,
+            block_time: 1_790_000_000 + s.to_i64(),
+            blockhash: peer_key(0x7au8, s),
+            txs: [],
+        }
+        let wire = tap.encode_btap_frame(f)
+        let decoded_ok = match try tap.decode_btap_frame(wire.view_of()) {
+            .Ok((dec_frame, consumed)) => {
+                if consumed != wire.len() {
+                    false
+                } else {
+                    match try btap_q.push(move dec_frame) {
+                        .Ok(()) => { btap_accepted += 1; true },
+                        .Err(evloop.LoopError.QueueFull) => { btap_rejected += 1; true },
+                        .Err(_) => false,
+                    }
+                }
+            },
+            .Err(_) => false,
+        }
+        if !decoded_ok {
+            record_check(mut rep, false, "BTAP round-trip failed during 256-block burst at slot $s")
+            break
+        }
+    }
+    record_check(
+        mut rep,
+        btap_accepted == 256 && btap_rejected == 768 && btap_q.len() == 256 && btap_q.is_full(),
+        "BTAP 256-block BoundedQueue cap failed (acc=$btap_accepted, rej=$btap_rejected, len=${btap_q.len()})",
+    )
+    let drained = btap_q.drain()
+    let fifo_ok = drained.len() == 256
+    if fifo_ok {
+        for i in 0u64..256u64 {
+            match drained[i] {
+                .Block { slot, .. } => if slot != i + 1 { fifo_ok = false; break },
+                _ => { fifo_ok = false; break },
+            }
+        }
+    }
+    btap_q.close()
+    let closed_rej = (try btap_q.push(tap.TapFrame.EarlySlot { slot: 9999, parent_slot: 9998 }))
+        is .Err(evloop.LoopError.QueueClosed)
+    record_check(mut rep, fifo_ok && closed_rej, "BTAP BoundedQueue FIFO order or QueueClosed check failed")
+
+    // Malformed / DoS BTAP frames: bad magic, >64 MiB frame, fake tx_count, >4096 FEC sets, unknown type.
+    let btap_bad_magic: [u8; 16] = [0x00, 0x00, 0x00, 0x00, 8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]
+    let btap_oversize = std.bytes.Bytes.with_capacity(16)
+    btap_oversize.push_u32_le(tap.BTAP_MAGIC)
+    btap_oversize.push_u32_le((tap.MAX_BTAP_FRAME_BYTES + 1).to_u32())
+    btap_oversize.push_u64_le(0u64)
+
+    let btap_fake_txs = std.bytes.Bytes.with_capacity(80)
+    btap_fake_txs.push_u32_le(tap.BTAP_MAGIC)
+    btap_fake_txs.push_u32_le(tap.BTAP_BLOCK_FIXED_PAYLOAD_LEN.to_u32())
+    btap_fake_txs.push_byte(tap.BTAP_TYPE_BLOCK)
+    btap_fake_txs.push_u64_le(100) // slot
+    btap_fake_txs.push_u64_le(99)  // parent
+    btap_fake_txs.push_u64_le(0)   // time
+    btap_fake_txs.push_bytes([0u8; 32])
+    btap_fake_txs.push_u32_le(1_000_000u32) // hostile tx_count with 0 remaining bytes!
+
+    let btap_unknown_type = std.bytes.Bytes.with_capacity(16)
+    btap_unknown_type.push_u32_le(tap.BTAP_MAGIC)
+    btap_unknown_type.push_u32_le(1u32)
+    btap_unknown_type.push_byte(99u8)
+
+    record_check(
+        mut rep,
+        (try tap.decode_btap_frame(btap_bad_magic)) is .Err(.BadMagic)
+            && (try tap.decode_btap_frame(btap_oversize.view_of())) is .Err(.FrameTooLarge { .. })
+            && (try tap.decode_btap_frame(btap_fake_txs.view_of())) is .Err(.Truncated)
+            && (try tap.decode_btap_frame(btap_unknown_type.view_of())) is .Err(.UnknownFrameType { kind: 99u8 }),
+        "malformed/oversized BTAP frames were NOT cleanly rejected",
+    )
+
+    // ------------------------------------------------------------------------
+    // Flood 5: Hostile HTTP/1.1 smuggling flood against `http.parse_http_request`
+    // ------------------------------------------------------------------------
+    let smuggle_payloads: Vec<[u8]> = [
+        // CL.TE smuggling
+        b"POST /rpc HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        // TE.CL smuggling
+        b"POST /rpc HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+        // Duplicate Content-Length
+        b"POST /rpc HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        // Obfuscated Transfer-Encoding
+        b"POST /rpc HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n",
+        // Transfer-Encoding on HTTP/1.0
+        b"POST /rpc HTTP/1.0\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        // Space before colon
+        b"POST /rpc HTTP/1.1\r\nHost: x\r\nContent-Length : 2\r\n\r\n{}",
+        // Obsolete header line folding (obs-fold)
+        b"GET /rpc HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n folded\r\n\r\n",
+        // Bare LF inside header line
+        b"GET /rpc HTTP/1.1\r\nHost: x\nX-Evil: 1\r\n\r\n",
+        // Framing header smuggled in chunked trailer
+        b"POST /rpc HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 10\r\n\r\n",
+    ]
+    let smuggle_all_rejected = true
+    for i in 0u64..smuggle_payloads.len() {
+        let res = try http.parse_http_request(smuggle_payloads[i], 1_048_576)
+        if !(res is .Err(.Malformed { .. })) {
+            smuggle_all_rejected = false
+            rep.notes.push("HTTP smuggling vector #$i was NOT rejected as Malformed")
+        }
+    }
+    record_check(mut rep, smuggle_all_rejected, "one or more HTTP/1.1 smuggling vectors bypassed parse_http_request")
+
+    // Oversized HTTP header (> 16 KiB) and header count bomb (> 128 headers) and oversized body (> max_body).
+    let huge_hdr = std.bytes.Bytes.with_capacity(http.MAX_HEADER_BYTES + 64)
+    huge_hdr.push_str("GET / HTTP/1.1\r\nHost: x\r\nX-Pad: ")
+    for _ in 0u64..http.MAX_HEADER_BYTES { huge_hdr.push_byte('a') }
+    huge_hdr.push_str("\r\n\r\n")
+
+    let many_hdrs = std.bytes.Bytes.with_capacity(4096)
+    many_hdrs.push_str("GET / HTTP/1.1\r\n")
+    for i in 0u64..(http.MAX_HEADERS_COUNT + 5) {
+        many_hdrs.push_str("X-H")
+        many_hdrs.push_u64(i)
+        many_hdrs.push_str(": 1\r\n")
+    }
+    many_hdrs.push_str("\r\n")
+
+    let big_body_req = b"POST /rpc HTTP/1.1\r\nHost: x\r\nContent-Length: 2048\r\n\r\n"
+    // Chunked size overflow (`ffffffffffffffff`), negative chunk size, and oversized chunk extension line (>1024B).
+    let chunk_overflow_req = b"POST /rpc HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n"
+    let chunk_neg_req = b"POST /rpc HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n-5\r\n"
+    let chunk_ext_bomb = std.bytes.Bytes.with_capacity(2_048)
+    chunk_ext_bomb.push_str("POST /rpc HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0;")
+    for _ in 0u64..(http.MAX_CHUNK_LINE_BYTES + 16) { chunk_ext_bomb.push_byte('x') }
+    chunk_ext_bomb.push_str("\r\n\r\n")
+
+    record_check(
+        mut rep,
+        (try http.parse_http_request(huge_hdr.view_of(), 1024)) is .Err(.FrameTooLarge { .. })
+            && (try http.parse_http_request(many_hdrs.view_of(), 1024)) is .Err(.Malformed { .. })
+            && (try http.parse_http_request(big_body_req, 1024)) is .Err(.BodyTooLarge { .. })
+            && (try http.parse_http_request(chunk_overflow_req, 1024)) is .Err(.BodyTooLarge { .. })
+            && (try http.parse_http_request(chunk_neg_req, 1024)) is .Err(.Malformed { .. })
+            && (try http.parse_http_request(chunk_ext_bomb.view_of(), 1024)) is .Err(.Malformed { .. }),
+        "HTTP header size / header count / body size / chunk-line flood caps were NOT enforced",
+    )
+
+    // ------------------------------------------------------------------------
+    // Flood 6: Hostile WebSocket >64 KiB frame & RFC 6455 abuse flood
+    // ------------------------------------------------------------------------
+    // 6a. Frame claiming 65,537 bytes (MAX_WS_FRAME_BYTES + 1) using 64-bit length header (no body allocated!).
+    let ws_65k_hdr = std.bytes.Bytes.with_capacity(14)
+    ws_65k_hdr.push_byte(0x82u8) // FIN=1, binary
+    ws_65k_hdr.push_byte(0xffu8) // MASK=1, len7=127 (64-bit)
+    ws_65k_hdr.push_u64_be(http.MAX_WS_FRAME_BYTES + 1)
+    ws_65k_hdr.push_bytes([1u8, 2u8, 3u8, 4u8])
+
+    // 6b. Frame claiming 1 GiB on a 14-byte packet -> MUST reject immediately with FrameTooLarge!
+    let ws_1g_hdr = std.bytes.Bytes.with_capacity(14)
+    ws_1g_hdr.push_byte(0x82u8)
+    ws_1g_hdr.push_byte(0xffu8)
+    ws_1g_hdr.push_u64_be(1_073_741_824u64)
+    ws_1g_hdr.push_bytes([1u8, 2u8, 3u8, 4u8])
+
+    // 6c. 64-bit length with MSB set, non-canonical 16-bit length, unmasked client frame, RSV bit, fragmented ping, 1B close.
+    let ws_msb: [u8; 10] = [0x82, 0x7f, 0x80, 0, 0, 0, 0, 0, 0, 1]
+    let ws_noncanon16: [u8; 4] = [0x82, 126, 0, 100]
+    let ws_unmasked_client: [u8; 4] = [0x81, 0x02, 'h', 'i']
+    let ws_rsv: [u8; 6] = [0xc1, 0x80, 1, 2, 3, 4]
+    let ws_frag_ping: [u8; 6] = [0x09, 0x80, 1, 2, 3, 4]
+    let ws_close_1b: [u8; 7] = [0x88, 0x81, 1, 2, 3, 4, 0]
+
+    record_check(
+        mut rep,
+        (try http.ws_parse_client_frame(ws_65k_hdr.view_of(), http.MAX_WS_FRAME_BYTES)) is .Err(.FrameTooLarge { .. })
+            && (try http.ws_parse_client_frame(ws_1g_hdr.view_of(), http.MAX_WS_FRAME_BYTES)) is .Err(.FrameTooLarge { .. })
+            && (try http.ws_parse_frame(ws_msb, http.MAX_WS_FRAME_BYTES)) is .Err(.Malformed { .. })
+            && (try http.ws_parse_frame(ws_noncanon16, http.MAX_WS_FRAME_BYTES)) is .Err(.Malformed { .. })
+            && (try http.ws_parse_client_frame(ws_unmasked_client, http.MAX_WS_FRAME_BYTES)) is .Err(.Malformed { .. })
+            && (try http.ws_parse_frame(ws_rsv, http.MAX_WS_FRAME_BYTES)) is .Err(.Malformed { .. })
+            && (try http.ws_parse_frame(ws_frag_ping, http.MAX_WS_FRAME_BYTES)) is .Err(.Malformed { .. })
+            && (try http.ws_parse_frame(ws_close_1b, http.MAX_WS_FRAME_BYTES)) is .Err(.Malformed { .. }),
+        "hostile WebSocket >64 KiB / RFC 6455 violation frame bypassed parser",
+    )
+
+    // 6d. Fragmented continuation bomb across 3 frames totaling 65,537 bytes -> WsReassembler MUST reject!
+    let reasm = http.WsReassembler.new(http.MAX_WS_FRAME_BYTES)
+    let frag1 = try reasm.push(http.WsFrame { fin: false, opcode: http.WS_OP_TEXT, masked: true, payload: Vec.filled<u8>(32_768, 'a') })
+    let frag2 = try reasm.push(http.WsFrame { fin: false, opcode: http.WS_OP_CONT, masked: true, payload: Vec.filled<u8>(32_768, 'b') })
+    let frag3 = try reasm.push(http.WsFrame { fin: true, opcode: http.WS_OP_CONT, masked: true, payload: [0x63u8] })
+    record_check(
+        mut rep,
+        (frag1 is .Ok(.None)) && (frag2 is .Ok(.None)) && (frag3 is .Err(.FrameTooLarge { .. })) && !reasm.active,
+        "WsReassembler failed to reject fragmented message exceeding 64 KiB",
+    )
+
+    // ------------------------------------------------------------------------
+    // Flood 7: Hostile HTTP/2 + HPACK `0x20` bomb & gRPC flood
+    // ------------------------------------------------------------------------
+    // 7a. Classic HPACK `0x20` dynamic-table-size-update bomb (3 bytes AND 10,000 bytes!).
+    let bomb_3x: [u8; 3] = [0x20u8, 0x20u8, 0x20u8]
+    let bomb_10k: Vec<u8> = Vec.filled<u8>(10_000, 0x20u8)
+    let bomb_post_hdr: [u8; 2] = [0x82u8, 0x20u8] // `:method: GET` followed by table size update!
+    let bomb_oversize_tbl: [u8; 3] = [0x3fu8, 0xe2u8, 0x1fu8] // 31 + 98 + 31*128 = 4097 > 4096!
+
+    record_check(
+        mut rep,
+        (try http.hpack_decode_headers(bomb_3x)) is .Err(.Malformed { .. })
+            && (try http.hpack_decode_headers(bomb_10k.view_of())) is .Err(.Malformed { .. })
+            && (try http.hpack_decode_headers(bomb_post_hdr)) is .Err(.Malformed { .. })
+            && (try http.hpack_decode_headers(bomb_oversize_tbl)) is .Err(.Malformed { .. }),
+        "HPACK 0x20 table-size-update bomb was NOT rejected as Malformed",
+    )
+
+    // 7b. HPACK dynamic-table amplification bomb: insert one ~4 KiB entry, then repeat index 62 (`0xbe`) 100x (~400 KiB > 64 KiB)!
+    let hpack_amp = std.bytes.Bytes.with_capacity(4_200)
+    hpack_amp.push_byte(0x40u8) // Literal Header Field with Incremental Indexing, new name
+    hpack_amp.push_byte(0x01u8) // name len = 1
+    hpack_amp.push_byte('x')
+    // value len = 3900: 7-bit prefix `0x7f`, remainder `3900 - 127 = 3773` -> `(3773 & 0x7f)|0x80 = 0xbd`, `3773 >> 7 = 29`
+    hpack_amp.push_byte(0x7fu8)
+    hpack_amp.push_byte(0xbdu8)
+    hpack_amp.push_byte(0x1du8)
+    for _ in 0u64..3_900u64 { hpack_amp.push_byte('v') }
+    // Repeat dynamic index 62 (`0x80 | 62 = 0xbe`) 40 times -> ~160 KiB > 64 KiB `HPACK_MAX_HEADER_LIST_BYTES`!
+    for _ in 0u64..40u64 { hpack_amp.push_byte(0xbeu8) }
+    record_check(
+        mut rep,
+        (try http.hpack_decode_headers(hpack_amp.view_of())) is .Err(.FrameTooLarge { .. }),
+        "HPACK dynamic-table expansion bomb (>64 KiB) was NOT rejected with FrameTooLarge",
+    )
+
+    // 7c. HPACK Huffman EOS injection & non-EOS zero padding -> Malformed!
+    let huff_eos: [u8; 4] = [0xff, 0xff, 0xff, 0xff]
+    let huff_bad_pad: [u8; 1] = [0x00u8] // 5 bits for '0' (00000) + 3 zero padding bits (must be 111!)
+    record_check(
+        mut rep,
+        (try http.hpack_huffman_decode(huff_eos, 256)) is .Err(.Malformed { .. })
+            && (try http.hpack_huffman_decode(huff_bad_pad, 256)) is .Err(.Malformed { .. }),
+        "HPACK Huffman EOS or non-EOS padding attack was NOT rejected",
+    )
+
+    // 7d. HTTP/2 structural frame abuses & gRPC framing bombs.
+    let h2_data_s0: [u8; 9] = [0, 0, 0, http.H2_FRAME_DATA, 0, 0, 0, 0, 0]
+    let h2_settings_s1: [u8; 9] = [0, 0, 0, http.H2_FRAME_SETTINGS, 0, 0, 0, 0, 1]
+    let h2_wu_zero: [u8; 13] = [0, 0, 4, http.H2_FRAME_WINDOW_UPDATE, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let h2_oversize: [u8; 9] = [0x00, 0x40, 0x01, http.H2_FRAME_DATA, 0, 0, 0, 0, 1] // 16385 > 16384
+    let grpc_bad_flag: [u8; 5] = [0x02, 0, 0, 0, 0]
+    let grpc_oversize: [u8; 5] = [0x00, 0x04, 0x00, 0x00, 0x01] // 67_108_865 > 64 MiB
+
+    record_check(
+        mut rep,
+        (try http.h2_parse_frame_with_max(h2_data_s0, http.H2_DEFAULT_MAX_FRAME_SIZE)) is .Err(.Malformed { .. })
+            && (try http.h2_parse_frame_with_max(h2_settings_s1, http.H2_DEFAULT_MAX_FRAME_SIZE)) is .Err(.Malformed { .. })
+            && (try http.h2_parse_frame_with_max(h2_wu_zero, http.H2_DEFAULT_MAX_FRAME_SIZE)) is .Err(.Malformed { .. })
+            && (try http.h2_parse_frame_with_max(h2_oversize, http.H2_DEFAULT_MAX_FRAME_SIZE)) is .Err(.FrameTooLarge { .. })
+            && (try http.grpc_frame_decode(grpc_bad_flag)) is .Err(.Malformed { .. })
+            && (try http.grpc_frame_decode(grpc_oversize)) is .Err(.FrameTooLarge { .. }),
+        "hostile HTTP/2 or gRPC framing bomb was NOT rejected",
+    )
+
+    rep
+}
+
+// ============================================================================
+// Disk-Backed Lying-Peer Drill (`accounts` + `snapshot` + `history`)
+// ============================================================================
+
+/// Runs on-disk lying-peer drills against `accounts.AccountStore`, `index.IndexStore`,
+/// `snapshot.load_full_snapshot_bytes`, and `history.HistoryStore` inside `work_dir`.
+pub fn run_disk_backed_lying_peer_drills(work_dir: str) -> BreakerReport needs { std.sys.Fs } {
+    let rep = BreakerReport { suite: "disk_lying_peer_drills", iterations: 0, failures: 0, notes: [] }
+
+    // 1. Load honest base snapshot into AccountStore + IndexStore, then attack with:
+    //    (a) a lying full snapshot doing a 1-lamport steal, and
+    //    (b) a lying incremental layer doing a 1-lamport steal -> store MUST stay untouched at old slot!
+    let acct_dir = std.path.join(work_dir, "accounts")
+    let idx_dir = std.path.join(work_dir, "index")
+    let hist_dir = std.path.join(work_dir, "history")
+
+    let store_res = try accounts.AccountStore.open(acct_dir)
+    let idx_res = try index.IndexStore.open(idx_dir)
+    match (store_res, idx_res) {
+        (.Ok(store), .Ok(idx)) => {
+            let slot: u64 = 499_999_900
+            let alice = peer_key(0xa1u8, 1)
+            let bob = peer_key(0xa2u8, 2)
+            let honest_accts: Vec<SnapAcct> = [
+                make_snap_acct(alice, 10_000_000_000, codec.SYSTEM_PROGRAM_ID, false, b"alice-disk"),
+                make_snap_acct(bob, 5_000_000_000, codec.SYSTEM_PROGRAM_ID, false, b"bob-disk"),
+            ]
+            let (honest_lt, honest_cap) = compute_snap_lthash_and_cap(honest_accts.view_of())
+            let honest_man = build_test_manifest(slot, honest_cap, .Some(hash.LtHash { limbs: honest_lt.limbs }))
+            let honest_arc = build_tar_zstd_snapshot(slot, honest_man.view_of(), slot, honest_accts.view_of())
+
+            let loaded_ok = (try snapshot.load_full_snapshot_bytes(honest_arc.view_of(), mut store, mut idx)) is .Ok(_)
+            record_check(mut rep, loaded_ok && store.exact_slot() == slot, "disk honest full snapshot load failed")
+
+            // (a) Lying full snapshot with 1-lamport conservation-preserving steal -> HashMismatch & old store preserved!
+            let steal_accts: Vec<SnapAcct> = [
+                make_snap_acct(alice, 9_999_999_999, codec.SYSTEM_PROGRAM_ID, false, b"alice-disk"),
+                make_snap_acct(bob, 5_000_000_001, codec.SYSTEM_PROGRAM_ID, false, b"bob-disk"),
+            ]
+            let steal_arc = build_tar_zstd_snapshot(slot + 1, build_test_manifest(slot + 1, honest_cap, .Some(hash.LtHash { limbs: honest_lt.limbs })).view_of(), slot + 1, steal_accts.view_of())
+            let full_steal_rej = (try snapshot.load_full_snapshot_bytes(steal_arc.view_of(), mut store, mut idx))
+                is .Err(.HashMismatch { .. })
+            record_check(
+                mut rep,
+                full_steal_rej && store.exact_slot() == slot,
+                "disk load_full_snapshot_bytes failed to reject 1-lamport steal or mutated store slot",
+            )
+
+            // (b) Lying incremental layer doing a conservation-preserving 1-lamport steal with honest target LtHash!
+            let honest_next_alice = codec.StoredAccount {
+                lamports: 9_999_000_000,
+                owner: codec.SYSTEM_PROGRAM_ID,
+                executable: false,
+                rent_epoch: std.u64.MAX,
+                data: copy_vec_u8(b"alice-disk"),
+            }
+            let honest_next_bob = codec.StoredAccount {
+                lamports: 5_001_000_000,
+                owner: codec.SYSTEM_PROGRAM_ID,
+                executable: false,
+                rent_epoch: std.u64.MAX,
+                data: copy_vec_u8(b"bob-disk"),
+            }
+            let expected_next_lt = hash.LtHash.identity()
+            expected_next_lt.add_account(alice.bytes, codec.SYSTEM_PROGRAM_ID.bytes, honest_next_alice.lamports, false, honest_next_alice.data.view_of())
+            expected_next_lt.add_account(bob.bytes, codec.SYSTEM_PROGRAM_ID.bytes, honest_next_bob.lamports, false, honest_next_bob.data.view_of())
+
+            let lying_layer = accounts.LayerBatch {
+                base_slot: slot,
+                slot: slot + 300,
+                changes: [
+                    accounts.AccountChange {
+                        key: alice,
+                        account: .Some(codec.StoredAccount {
+                            lamports: 9_998_999_999, // -1 lamport steal!
+                            owner: codec.SYSTEM_PROGRAM_ID,
+                            executable: false,
+                            rent_epoch: std.u64.MAX,
+                            data: copy_vec_u8(b"alice-disk"),
+                        }),
+                    },
+                    accounts.AccountChange {
+                        key: bob,
+                        account: .Some(codec.StoredAccount {
+                            lamports: 5_001_000_001, // +1 lamport steal!
+                            owner: codec.SYSTEM_PROGRAM_ID,
+                            executable: false,
+                            rent_epoch: std.u64.MAX,
+                            data: copy_vec_u8(b"bob-disk"),
+                        }),
+                    },
+                ],
+                expected_lthash: .Some(expected_next_lt),
+            }
+            let layer_steal_rej = (try store.apply_layer(lying_layer)) is .Err(.LtHashMismatch { .. })
+            let alice_intact = match try store.get(alice) {
+                .Ok(.Some(a)) => a.lamports == 10_000_000_000,
+                _ => false,
+            }
+            record_check(
+                mut rep,
+                layer_steal_rej && store.exact_slot() == slot && alice_intact,
+                "AccountStore.apply_layer failed to reject 1-lamport layer steal cleanly",
+            )
+        },
+        _ => record_check(mut rep, false, "failed opening AccountStore/IndexStore for disk lying-peer drill"),
+    }
+
+    // 2. Full on-disk `history.HistoryStore` contradictory status cache drill.
+    match try history.HistoryStore.open(hist_dir, 0u64) {
+        .Ok(hist) => {
+            let bslot: u64 = 499_999_980
+            let bh = peer_key(0xd1u8, bslot)
+            let pbh = peer_key(0xd1u8, bslot - 1)
+            let payer = peer_key(0xd2u8, 1)
+            let raw1 = build_signed_wire_tx([0x41u8; 32], 0u8, codec.MEMO_V2_PROGRAM_ID.bytes, bh.bytes, b"hist-tx-1")
+            let raw2 = build_signed_wire_tx([0x42u8; 32], 0u8, codec.MEMO_V2_PROGRAM_ID.bytes, bh.bytes, b"hist-tx-2")
+            let raw3 = build_signed_wire_tx([0x43u8; 32], 0u8, codec.MEMO_V2_PROGRAM_ID.bytes, bh.bytes, b"hist-tx-3")
+            let sig1 = codec.Signature { bytes: wire_tx_first_sig(raw1.view_of()) }
+            let sig2 = codec.Signature { bytes: wire_tx_first_sig(raw2.view_of()) }
+            let sig3 = codec.Signature { bytes: wire_tx_first_sig(raw3.view_of()) }
+
+            let blk = history.StoredBlockRecord {
+                slot: bslot,
+                parent_slot: bslot - 1,
+                blockhash: bh,
+                parent_blockhash: pbh,
+                block_time: .Some(1_790_000_000),
+                block_height: 5_000,
+                total_tx_count: 3u32,
+                generation: 0u32,
+                txs: [
+                    history.StoredTxRecord { rank: 0u32, signature: sig1, raw_tx: move raw1, has_memo: true },
+                    history.StoredTxRecord { rank: 1u32, signature: sig2, raw_tx: move raw2, has_memo: true },
+                    history.StoredTxRecord { rank: 2u32, signature: sig3, raw_tx: move raw3, has_memo: true },
+                ],
+            }
+            let put_ok = (try hist.put_block(blk, [(payer, [0u32, 1u32, 2u32])])) is .Ok(_)
+            record_check(mut rep, put_ok, "HistoryStore.put_block failed in disk status-cache drill")
+
+            // Tx 0: 1 lying peer claims failed tx succeeded -> MUST stay Unknown.
+            hist.record_peer_result("liar-1", bslot, bh, peer_sig_prefix20(sig1), .None)
+            // Tx 1: same peer votes twice -> MUST stay Unknown.
+            hist.record_peer_result("double-voter", bslot, bh, peer_sig_prefix20(sig2), .None)
+            hist.record_peer_result("double-voter", bslot, bh, peer_sig_prefix20(sig2), .None)
+            // Tx 2: 4 distinct conflicting peers -> MUST stay Unknown even after a 5th peer!
+            hist.record_peer_result("p1", bslot, bh, peer_sig_prefix20(sig3), .None)
+            hist.record_peer_result("p2", bslot, bh, peer_sig_prefix20(sig3), .Some("{\"InstructionError\":[0,{\"Custom\":1}]}"))
+            hist.record_peer_result("p3", bslot, bh, peer_sig_prefix20(sig3), .Some("{\"InstructionError\":[0,{\"Custom\":2}]}"))
+            hist.record_peer_result("p4", bslot, bh, peer_sig_prefix20(sig3), .Some("\"AccountNotFound\""))
+            hist.record_peer_result("p5", bslot, bh, peer_sig_prefix20(sig3), .None)
+
+            record_check(
+                mut rep,
+                hist.get_tx_result(bslot, bh, 0u32) == history.TxResultState.Unknown
+                    && hist.get_tx_result(bslot, bh, 1u32) == history.TxResultState.Unknown
+                    && hist.get_tx_result(bslot, bh, 2u32) == history.TxResultState.Unknown,
+                "on-disk HistoryStore failed contradictory status cache defense",
+            )
+
+            // Confirm Tx 0 honestly with 2 distinct honest peers agreeing on Err -> MUST become Err, while Tx 1 & 2 stay Unknown!
+            hist.record_peer_result("honest-1", bslot, bh, peer_sig_prefix20(sig1), .Some("{\"InstructionError\":[0,{\"Custom\":9}]}"))
+            hist.record_peer_result("honest-2", bslot, bh, peer_sig_prefix20(sig1), .Some("{\"InstructionError\":[0,{\"Custom\":9}]}"))
+            record_check(
+                mut rep,
+                hist.get_tx_result(bslot, bh, 0u32) == history.TxResultState.Err { err_json: "{\"InstructionError\":[0,{\"Custom\":9}]}" }
+                    && hist.get_tx_result(bslot, bh, 1u32) == history.TxResultState.Unknown
+                    && hist.get_tx_result(bslot, bh, 2u32) == history.TxResultState.Unknown,
+                "on-disk HistoryStore failed honest 2-peer override over 1 lying peer",
+            )
+        },
+        .Err(_) => record_check(mut rep, false, "failed opening HistoryStore for disk status-cache drill"),
+    }
+
+    rep
+}
+
+// ============================================================================
+// Unified Entrypoint
+// ============================================================================
+
+/// Runs the complete effect-free lying-peer + 100,000-subscription / network flood stress suite
+/// And returns a unified `BreakerReport`.
+pub fn run_peer_and_flood_drills(target_subs: u64) -> BreakerReport {
+    let out = BreakerReport {
+        suite: "peer_and_flood_drills",
+        iterations: 0,
+        failures: 0,
+        notes: [],
+    }
+    merge_report(mut out, drill_lying_snapshot_peers())
+    merge_report(mut out, drill_lying_engine_and_shred_proofs())
+    merge_report(mut out, drill_sub_and_network_floods(target_subs))
+    out
+}

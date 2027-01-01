@@ -1,0 +1,158 @@
+/// Address tables that got longer after the exact slot (`touches_of` and `touched_through_table` in state/src/db.rs).
+/// The store has every table as of the last layer. A transaction may use an address one slot after it was appended, so nearly every
+/// minute a block names an index behind the end of a table that we have.
+namespace tap
+
+/// Accounts that a transaction names through a table, at indexes that the table does not have in the last layer.
+pub struct OpenLookup {
+    pub table: codec.Key
+    pub indexes: Vec<u8>
+}
+
+/// A block above the exact slot of which not all written accounts are named yet.
+pub struct OpenBlock {
+    pub slot: u64
+    pub parent_slot: u64
+    pub blockhash: codec.Key
+    pub lookups: Vec<OpenLookup>
+    /// What the lookups that are named already have given.
+    pub keys: Vec<codec.Key>
+}
+
+/// A block that was open and has all its written accounts now.
+pub struct NamedBlock {
+    pub slot: u64
+    pub parent_slot: u64
+    pub blockhash: codec.Key
+    pub keys: Vec<codec.Key>
+}
+
+/// What a transaction tries to append to address tables.
+pub fn appended_tables_of(ptx: codec.ParsedTx) -> Vec<(codec.Key, Vec<codec.Key>)> {
+    let out: Vec<(codec.Key, Vec<codec.Key>)> = []
+    for i in 0u64..ptx.instructions.len() {
+        let program = ptx.instructions[i].program_id_index.to_u64()
+        if program >= ptx.account_keys.len() || ptx.account_keys[program] != codec.ALT_PROGRAM_ID { continue }
+        if ptx.instructions[i].accounts.is_empty() { continue }
+        let table = ptx.instructions[i].accounts[0].to_u64()
+        if table >= ptx.account_keys.len() { continue }
+        // ExtendLookupTable: 2 as u32, the count as u64, the addresses.
+        let data = ptx.instructions[i].data.view_of()
+        if data.len() < 12u64 || std.bytes.load_u32_le(data, 0u64) != 2u32 { continue }
+        let count = std.num.min(std.bytes.load_u64_le(data, 4u64), (data.len() - 12u64) / 32u64)
+        let addresses: Vec<codec.Key> = Vec.with_capacity(count)
+        for n in 0u64..count {
+            if (try codec.Key.from_slice(data, 12u64 + n * 32u64)) is .Ok(k) { addresses.push(k) }
+        }
+        out.push((ptx.account_keys[table], move addresses))
+    }
+    out
+}
+
+/// Does the transaction open this table? CreateLookupTable: 0 as u32.
+pub fn opens_table(ptx: codec.ParsedTx, table: codec.Key) -> bool {
+    for i in 0u64..ptx.instructions.len() {
+        let program = ptx.instructions[i].program_id_index.to_u64()
+        if program >= ptx.account_keys.len() || ptx.account_keys[program] != codec.ALT_PROGRAM_ID { continue }
+        if ptx.instructions[i].accounts.is_empty() { continue }
+        let at = ptx.instructions[i].accounts[0].to_u64()
+        if at >= ptx.account_keys.len() || ptx.account_keys[at] != table { continue }
+        let data = ptx.instructions[i].data.view_of()
+        if data.len() >= 4u64 && std.bytes.load_u32_le(data, 0u64) == 0u32 { return true }
+    }
+    false
+}
+
+/// The tables that blocks above the exact slot and up to `slot` have tried to make longer, each with the slots of these blocks.
+pub fn ExactState.tables_made_longer(e: ExactState, slot: u64) -> Vec<(codec.Key, Vec<u64>)> {
+    let out: Vec<(codec.Key, Vec<u64>)> = []
+    e.appended_tables.for_each { table, entries =>
+        let slots: Vec<u64> = []
+        for i in 0u64..entries.len() {
+            let s = entries[i].0
+            let is_new = slots.is_empty() || slots[slots.len() - 1u64] != s
+            if is_new && s > e.exact_slot && s <= slot { slots.push(s) }
+        }
+        if !slots.is_empty() { out.push((table, move slots)) }
+    }
+    out
+}
+
+/// The accounts that `lookup` can mean. `known` are the addresses of the table as of `known_slot`. If they do not reach, everything counts
+/// that blocks after `known_slot` have tried to append, because nobody knows which of these transactions failed. `None` if that is not enough.
+pub fn ExactState.name_lookup(
+    e: ExactState,
+    lookup: OpenLookup,
+    known: [codec.Key],
+    known_slot: u64,
+) -> Option<Vec<codec.Key>> {
+    let out: Vec<codec.Key> = []
+    let behind: u64 = 0u64
+    for i in 0u64..lookup.indexes.len() {
+        let at = lookup.indexes[i].to_u64()
+        if at < known.len() {
+            out.push(known[at])
+        } else {
+            behind = std.num.max(behind, at + 1u64 - known.len())
+        }
+    }
+    if behind == 0u64 { return .Some(move out) }
+    let appended = e.appended_table_addresses(lookup.table, known_slot)
+    if appended.len() < behind || e.is_in_doubt(lookup.table) { return .None }
+    for i in 0u64..appended.len() { out.push(appended[i]) }
+    .Some(move out)
+}
+
+/// Remembers a block with unnamed accounts, to try again when a layer or a late block has the table.
+pub fn ExactState.keep_open_block(mut e: ExactState, move block: OpenBlock) {
+    if block.slot > e.exact_slot { e.open_blocks.push(move block) }
+}
+
+/// The tables that open blocks wait for, each of them once.
+pub fn ExactState.open_tables(e: ExactState) -> Vec<codec.Key> {
+    let seen: Map<codec.Key, bool> = Map.new()
+    let out: Vec<codec.Key> = []
+    for i in 0u64..e.open_blocks.len() {
+        for n in 0u64..e.open_blocks[i].lookups.len() {
+            let table = e.open_blocks[i].lookups[n].table
+            if seen.contains(table) { continue }
+            seen.insert(table, true)
+            out.push(table)
+        }
+    }
+    out
+}
+
+/// Tries the open blocks once more. `tables` has the addresses of tables and the slot as of which they are: from the store, or from a layer
+/// that is about to be taken. A program can make a table longer from inside, and nothing but the next layer tells that.
+pub fn ExactState.name_open_blocks(
+    mut e: ExactState,
+    tables: Map<codec.Key, (u64, Vec<codec.Key>)>,
+) -> Vec<NamedBlock> {
+    let blocks = std.mem.replace(mut e.open_blocks, [])
+    let out: Vec<NamedBlock> = []
+    for b in move blocks {
+        let OpenBlock { slot, parent_slot, blockhash, lookups, keys } = move b
+        if slot <= e.exact_slot { continue }
+        let still: Vec<OpenLookup> = []
+        for lookup in move lookups {
+            let found: Option<Vec<codec.Key>> = match tables.get_view(lookup.table) {
+                .Some(known) => e.name_lookup(lookup, known.1.view_of(), known.0),
+                .None => .None,
+            }
+            match move found {
+                .Some(named) => {
+                    for i in 0u64..named.len() { keys.push(named[i]) }
+                },
+                .None => still.push(move lookup),
+            }
+        }
+        if still.is_empty() {
+            e.record_block(slot, parent_slot, blockhash, keys.view_of(), true)
+            out.push(NamedBlock { slot, parent_slot, blockhash, keys: move keys })
+        } else {
+            e.open_blocks.push(OpenBlock { slot, parent_slot, blockhash, lookups: move still, keys: move keys })
+        }
+    }
+    out
+}

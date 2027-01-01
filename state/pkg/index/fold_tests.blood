@@ -1,0 +1,124 @@
+// A shard is written again while the store goes on: nothing is lost and nothing counts twice, also when the program stops in between.
+namespace index
+
+priv fn fold_random(mut state: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    state >> 32u64
+}
+
+/// Changes some of forty accounts at random, in all of the stores alike.
+priv fn change_some(mut one: IndexStore, mut other: IndexStore, slot: u64, mut rng: u64, mut held: Map<codec.Key, codec.StoredAccount>) fails { IndexError } {
+    let old_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+    let new_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+    let seen: Map<u64, bool> = Map.new()
+    for _ in 0u64..8u64 {
+        let n = 1u64 + fold_random(mut rng) % 40u64
+        if seen.contains(n) { continue }
+        seen.insert(n, true)
+        let k = acct_key_spread(n)
+        old_rows.push((k, match held.get_view(k) { .Some(a) => .Some(clone_account(a)), .None => .None }))
+        if fold_random(mut rng) % 5u64 == 0u64 {
+            let _ = held.remove(k)
+            new_rows.push((k, .None))
+        } else {
+            let owner = key_in_idx_shard(1u64 + fold_random(mut rng) % 2u64, 1u64 + fold_random(mut rng) % 3u64)
+            let mint = key_in_idx_shard(20u64, 1u64 + fold_random(mut rng) % 3u64)
+            let a = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, owner, fold_random(mut rng) % 30u64, .None)
+            held.insert(k, clone_account(a))
+            new_rows.push((k, .Some(move a)))
+        }
+    }
+    one.apply_changes(slot, old_rows, new_rows)?
+    other.apply_changes(slot, old_rows, new_rows)?
+}
+
+test "folding aside: what changes while a shard is written stays, also after the program was stopped" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("idx-fold-aside-")?
+        defer tmp.close_quiet()
+        let dir = std.path.join(tmp.path(), "folded")
+        let plain_dir = std.path.join(tmp.path(), "plain")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(plain_dir)?
+        let idx = IndexStore.open(dir)?
+        // The same changes, and never a shard folded.
+        let plain = IndexStore.open(plain_dir)?
+        let rng: u64 = 99u64
+        let held: Map<codec.Key, codec.StoredAccount> = Map.new()
+        let slot: u64 = 100u64
+        let with_news: u64 = 0u64
+        let view = idx.snapshot_view()
+        for round in 0u64..45u64 {
+            slot += 1u64
+            change_some(mut idx, mut plain, slot, mut rng, mut held)?
+            let (fam, sh, waiting, _) = idx.shard_to_fold()
+            assert waiting > 0u64
+            let begun = idx.begin_fold(fam, sh)?
+            assert begun is .Some(_)
+            if move begun is .Some(fold) {
+                for _ in 0u64..fold_random(mut rng) % 3u64 {
+                    slot += 1u64
+                    change_some(mut idx, mut plain, slot, mut rng, mut held)?
+                    if fold_random(mut rng) % 2u64 == 0u64 { idx.flush_deltas()? }
+                }
+                let made = fold.write()?
+                if round % 9u64 == 4u64 {
+                    // It stops here: the new file is there, and nobody knows of it.
+                    idx.flush_deltas()?
+                    idx = IndexStore.open(dir)?
+                    view = idx.snapshot_view()
+                } else {
+                    let retired = idx.finish_fold(move fold, move made)?
+                    if idx.shard_delta_key_count(fam, sh) > 0u64 { with_news += 1u64 }
+                    assert idx.can_renew(view)
+                    assert bring_index_up_to_date(idx, mut view)
+                    assert same_index_views(view, idx.snapshot_view())
+                    remove_paths_quiet(retired.view_of())
+                }
+            }
+            idx.flush_deltas()?
+            plain.flush_deltas()?
+            assert idx.parity_digest_fs()? == plain.parity_digest_fs()?
+            if round % 7u64 == 6u64 {
+                idx = IndexStore.open(dir)?
+                view = idx.snapshot_view()
+                assert idx.parity_digest_fs()? == plain.parity_digest_fs()?
+            }
+        }
+        assert with_news >= 5u64
+    }
+}
+
+test "folding aside: a file that was made for indexes that are gone is thrown away" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("idx-fold-gone-")?
+        defer tmp.close_quiet()
+        let dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(dir)?
+        let idx = IndexStore.open(dir)?
+        let owner = key_in_idx_shard(3u64, 1u64)
+        let mint = key_in_idx_shard(20u64, 1u64)
+        let k1 = acct_key_spread(1u64)
+        let k2 = acct_key_spread(2u64)
+        let a = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, owner, 5u64, .None)
+        idx.apply_changes(10u64, [(k1, .None)], [(k1, .Some(clone_account(a)))])?
+        let begun = idx.begin_fold(INDEX_FAMILY_OWNER, 3u64)?
+        assert begun is .Some(_)
+        if move begun is .Some(fold) {
+            let made = fold.write()?
+            assert made is .Some(_)
+            // The same shard is folded by somebody else first.
+            idx.apply_changes(11u64, [(k2, .None)], [(k2, .Some(clone_account(a)))])?
+            assert idx.compact_one_shard(INDEX_FAMILY_OWNER, 3u64)?
+            let name = match idx.shard_meta_cloned(INDEX_FAMILY_OWNER, 3u64) { .Some(m) => m.file_name, .None => "" }
+            let count = match idx.shard_meta_cloned(INDEX_FAMILY_OWNER, 3u64) { .Some(m) => m.entry_count, .None => 0u64 }
+            assert count == 2u64
+            let retired = idx.finish_fold(move fold, move made)?
+            assert retired.is_empty()
+            let still = match idx.shard_meta_cloned(INDEX_FAMILY_OWNER, 3u64) { .Some(m) => m.entry_count, .None => 0u64 }
+            assert still == 2u64 && !name.is_empty()
+        }
+        assert idx.begin_fold(INDEX_FAMILY_DELEGATE, 3u64)? is .None
+        assert idx.begin_fold(9u8, 3u64)? is .None
+    }
+}

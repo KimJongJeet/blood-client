@@ -1,0 +1,2294 @@
+/// Per-volume directory & file engine (`<dir>/vol_<from>/`):
+/// `heads.bin`, `names.bin` (uncompressed 64-byte sigs), `bodies.bin` (zstd level 3),
+/// `sigs.idx`, `lists.idx`, `effects.bin` (24h effects store), `alts.bin` (closed ALTs),
+/// and `vol.desc` (durable checksummed volume descriptor via `safe.save_descriptor`).
+namespace history
+
+pub const WHOLE_EFFECT_VOLUMES: u64 = 8u64
+pub const ACTIVE_FLUSH_BLOCKS: u64 = 2_000u64
+pub const ACTIVE_FLUSH_TXS: u64 = 1_000_000u64
+pub const FULL_VERIFY_MAX_BYTES: u64 = 4_194_304u64
+
+priv const VOL_EXT_MAGIC: [u8; 4] = [72u8, 86u8, 88u8, 49u8]      // "HVX1"
+priv const VOL_EXT_LEN: u64 = 20u64
+priv const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8]
+priv const SIGS_DELTA_MAGIC: [u8; 4] = [66u8, 83u8, 71u8, 49u8]   // "BSG1"
+priv const SIGS_SEALED_MAGIC: [u8; 4] = [66u8, 83u8, 71u8, 83u8]  // "BSGS"
+priv const LISTS_DELTA_MAGIC: [u8; 4] = [66u8, 76u8, 83u8, 49u8]  // "BLS1"
+priv const LISTS_SEALED_MAGIC: [u8; 4] = [66u8, 76u8, 83u8, 83u8] // "BLSS"
+priv const LISTS_LATE_MAGIC: [u8; 4] = [66u8, 76u8, 83u8, 76u8]   // "BLSL"
+priv const EFFECT_MAGIC: [u8; 4] = [66u8, 69u8, 70u8, 49u8]       // "BEF1"
+priv const EFFECT_GROUP_MAGIC: [u8; 4] = [66u8, 69u8, 70u8, 50u8] // "BEF2"
+/// So many places of a block are packed together at most.
+pub const EFFECTS_TOGETHER: u32 = 128u32
+/// Nothing more is put into a frame that holds so much already.
+pub const EFFECT_GROUP_BYTES: u64 = 4_194_304u64
+/// How much work goes into making these frames small. They are written once and stay for days.
+priv const EFFECT_GROUP_PACKING: i32 = 6i32
+priv const ALT_MAGIC: [u8; 4] = [66u8, 65u8, 76u8, 49u8]          // "BAL1"
+
+priv const MAX_EFFECT_UNCOMPRESSED_BYTES: u64 = 16_777_216u64
+priv const MAX_INDEX_FILE_BYTES: u64 = 134_217_728u64
+priv const MAX_ALT_KEYS: u64 = 256u64
+priv const MAX_EFFECT_BALANCES: u64 = 4_096u64
+priv const MAX_EFFECT_LOGS: u64 = 16_384u64
+
+@derive(Copy, Eq)
+pub struct SigIndexEntry {
+    pub sig_prefix8: u64
+    pub slot_offset: u32
+    pub rank: u32
+    pub tx_idx: u32
+    pub generation: u32
+}
+
+pub struct AddrPosting {
+    pub slot_offset: u32
+    pub generation: u32
+    pub ranks: Vec<u32>
+}
+
+@derive(Copy, Eq)
+pub struct EffectLoc {
+    pub offset: u64
+    pub len: u32
+    pub generation: u32
+    pub blockhash: codec.Key
+}
+
+pub struct VolumeState {
+    pub from: u64
+    pub sealed: bool
+    pub damaged: bool
+    pub effects_dropped: bool
+    pub block_count: u64
+    pub tx_count: u64
+
+    pub heads_len: u64
+    pub heads_crc: u32
+    pub names_len: u64
+    pub names_crc: u32
+    pub bodies_len: u64
+    pub bodies_crc: u32
+    pub sigs_len: u64
+    pub sigs_crc: u32
+    pub lists_len: u64
+    pub lists_crc: u32
+    pub effects_len: u64
+    pub effects_crc: u32
+    pub effects_flushed_len: u64
+    pub alts_len: u64
+    pub alts_crc: u32
+
+    pub next_run_id: u64
+    pub unflushed_blocks: u64
+    pub unflushed_txs: u64
+    /// The logs up to some point are being sorted beside the writer (`index_runs.blood`). Nobody else may sort or cut them meanwhile.
+    pub run_under_way: bool = false
+    pub sig_runs: Vec<PagedSigIndexMeta>
+    pub list_runs: Vec<PagedListIndexMeta>
+    pub effect_runs: Vec<PagedEffectIndexMeta>
+
+    pub sig_index: std.Map<u64, Vec<SigIndexEntry>>
+    pub addr_index: std.Map<codec.Key, Vec<AddrPosting>>
+    pub effects_index: std.Map<u64, EffectLoc>
+    pub closed_alts: std.Map<codec.Key, Vec<codec.Key>>
+}
+
+pub fn VolumeState.new(from: u64) -> VolumeState {
+    VolumeState {
+        from,
+        sealed: false,
+        damaged: false,
+        effects_dropped: false,
+        block_count: 0u64,
+        tx_count: 0u64,
+        heads_len: 0u64,
+        heads_crc: 0u32,
+        names_len: 0u64,
+        names_crc: 0u32,
+        bodies_len: 0u64,
+        bodies_crc: 0u32,
+        sigs_len: 0u64,
+        sigs_crc: 0u32,
+        lists_len: 0u64,
+        lists_crc: 0u32,
+        effects_len: 0u64,
+        effects_crc: 0u32,
+        effects_flushed_len: 0u64,
+        alts_len: 0u64,
+        alts_crc: 0u32,
+        next_run_id: 0u64,
+        unflushed_blocks: 0u64,
+        unflushed_txs: 0u64,
+        sig_runs: [],
+        list_runs: [],
+        effect_runs: [],
+        sig_index: std.Map.new<u64, Vec<SigIndexEntry>>(),
+        addr_index: std.Map.new<codec.Key, Vec<AddrPosting>>(),
+        effects_index: std.Map.new<u64, EffectLoc>(),
+        closed_alts: std.Map.new<codec.Key, Vec<codec.Key>>(),
+    }
+}
+
+pub fn volume_dir_name(from: u64) -> str {
+    "vol_${from}"
+}
+
+pub fn volume_dir_path(root: str, from: u64) -> str {
+    std.path.join(root, volume_dir_name(from))
+}
+
+pub fn sig_prefix8(sig: codec.Signature) -> u64 {
+    std.bytes.load_u64_le(sig.bytes[0..8], 0u64)
+}
+
+pub fn effect_key(slot_offset: u32, rank: u32) -> u64 {
+    (slot_offset.to_u64() << 32u64) | rank.to_u64()
+}
+
+pub fn safe_err_to_history(op: str, e: safe.SafeError) -> HistoryError {
+    match e {
+        safe.SafeError.NotYet { what } => HistoryError.NotYet { what: what.clone() },
+        safe.SafeError.Io { msg } => HistoryError.Io { msg: "${op}: ${msg}" },
+        safe.SafeError.CorruptChecksum { expected, got } => HistoryError.Corrupt { msg: "${op}: checksum mismatch expected=${expected} got=${got}" },
+        safe.SafeError.TruncatedFile { path, expected, actual } => HistoryError.Corrupt { msg: "${op}: truncated file ${path} expected=${expected} actual=${actual}" },
+        safe.SafeError.DiskFull { free_bytes, floor_bytes } => HistoryError.Io { msg: "${op}: disk full free=${free_bytes} floor=${floor_bytes}" },
+        safe.SafeError.BadMagic => HistoryError.Corrupt { msg: "${op}: bad descriptor magic" },
+    }
+}
+
+pub fn io_err_to_history(op: str, e: std.sys.IoError) -> HistoryError {
+    HistoryError.Io { msg: "${op}: ${e.kind} (${e.path})" }
+}
+
+priv fn ensure_empty_file(path: str) needs { std.sys.Fs } fails { HistoryError } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail io_err_to_history("ensure_empty_file exists", e),
+    }
+    if !exists {
+        let empty: Vec<u8> = []
+        try {
+            let _ = safe.append_and_sync(path, empty.view_of())?
+        } catch {
+            e => fail safe_err_to_history("ensure_empty_file create", e),
+        }
+    }
+}
+
+/// Ensures `<root>/vol_<from>/` and its core files exist on disk.
+pub fn ensure_volume_dir(root: str, vol: VolumeState) needs { std.sys.Fs } fails { HistoryError } {
+    let vdir: str = volume_dir_path(root, vol.from)
+    try {
+        std.sys.Fs.make_dir_all(vdir)?
+    } catch {
+        e => fail io_err_to_history("ensure_volume_dir mkdir", e),
+    }
+    ensure_empty_file(std.path.join(vdir, "heads.bin"))?
+    ensure_empty_file(std.path.join(vdir, "names.bin"))?
+    ensure_empty_file(std.path.join(vdir, "bodies.bin"))?
+    ensure_empty_file(std.path.join(vdir, "sigs.idx"))?
+    ensure_empty_file(std.path.join(vdir, "lists.idx"))?
+}
+
+priv fn encode_vol_ext(next_run_id: u64, effects_flushed_len: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(VOL_EXT_LEN)
+    out.push_bytes(VOL_EXT_MAGIC[0..4])
+    out.push_u64_le(next_run_id)
+    out.push_u64_le(effects_flushed_len)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_vol_ext(raw: [u8]) -> (u64, u64) fails { HistoryError } {
+    if raw.is_empty() {
+        return (0u64, 0u64)
+    }
+    if raw.len() != VOL_EXT_LEN
+        || raw[0] != VOL_EXT_MAGIC[0]
+        || raw[1] != VOL_EXT_MAGIC[1]
+        || raw[2] != VOL_EXT_MAGIC[2]
+        || raw[3] != VOL_EXT_MAGIC[3]
+    {
+        fail HistoryError.Corrupt { msg: "vol.desc extension corrupt" }
+    }
+    let next_run_id: u64 = std.bytes.load_u64_le(raw, 4u64)
+    let effects_flushed_len: u64 = std.bytes.load_u64_le(raw, 12u64)
+    (next_run_id, effects_flushed_len)
+}
+
+/// Saves `<root>/vol_<from>/vol.desc` durably via `safe.save_descriptor`.
+pub fn save_volume_descriptor(root: str, vol: VolumeState) needs { std.sys.Fs } fails { HistoryError } {
+    let vdir: str = volume_dir_path(root, vol.from)
+    let zero_b3: [u8; 32] = [0u8; 32]
+    let files: Vec<safe.FileChecksumEntry> = [
+        safe.FileChecksumEntry { name: "heads.bin", len: vol.heads_len, crc32c: vol.heads_crc, blake3: zero_b3 },
+        safe.FileChecksumEntry { name: "names.bin", len: vol.names_len, crc32c: vol.names_crc, blake3: zero_b3 },
+        safe.FileChecksumEntry { name: "bodies.bin", len: vol.bodies_len, crc32c: vol.bodies_crc, blake3: zero_b3 },
+    ]
+    if !vol.sealed || vol.sigs_len > 0u64 {
+        files.push(safe.FileChecksumEntry { name: "sigs.idx", len: vol.sigs_len, crc32c: vol.sigs_crc, blake3: zero_b3 })
+    }
+    if !vol.sealed || vol.lists_len > 0u64 {
+        files.push(safe.FileChecksumEntry { name: "lists.idx", len: vol.lists_len, crc32c: vol.lists_crc, blake3: zero_b3 })
+    }
+    let si: u64 = 0u64
+    while si < vol.sig_runs.len() {
+        let r: PagedSigIndexMeta = vol.sig_runs[si]
+        files.push(safe.FileChecksumEntry {
+            name: r.file_name.clone(),
+            len: r.file_len,
+            crc32c: r.dir_crc32c,
+            blake3: zero_b3,
+        })
+        si = si + 1u64
+    }
+    let li: u64 = 0u64
+    while li < vol.list_runs.len() {
+        let r: PagedListIndexMeta = vol.list_runs[li]
+        files.push(safe.FileChecksumEntry {
+            name: r.file_name.clone(),
+            len: r.file_len,
+            crc32c: r.dir_crc32c,
+            blake3: zero_b3,
+        })
+        li = li + 1u64
+    }
+    if !vol.effects_dropped {
+        let ei: u64 = 0u64
+        while ei < vol.effect_runs.len() {
+            let r: PagedEffectIndexMeta = vol.effect_runs[ei]
+            files.push(safe.FileChecksumEntry {
+                name: r.file_name.clone(),
+                len: r.file_len,
+                crc32c: r.dir_crc32c,
+                blake3: zero_b3,
+            })
+            ei = ei + 1u64
+        }
+    }
+    let desc: safe.StoreDescriptor = safe.StoreDescriptor {
+        version: safe.DESCRIPTOR_VERSION,
+        exact_slot: vol.from,
+        base_slot: if vol.sealed { 1u64 } else { 0u64 },
+        log_segment: vol.block_count,
+        log_end_offset: vol.tx_count,
+        lthash_bytes: encode_vol_ext(vol.next_run_id, vol.effects_flushed_len),
+        files,
+    }
+    try {
+        safe.save_descriptor(vdir, "vol.desc", desc)?
+    } catch {
+        e => fail safe_err_to_history("save_volume_descriptor", e),
+    }
+}
+
+/// Best-effort rollback truncation of a volume file back to `target_len`.
+pub fn rollback_volume_file(path: str, target_len: u64) needs { std.sys.Fs } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => false,
+    }
+    if !exists {
+        return
+    }
+    let _ = try {
+        safe.truncate_log_tail(path, target_len)?
+    } catch {
+        _ => {},
+    }
+}
+
+/// Checks whether `<root>/vol_<vol_from>/vol.desc` on disk already records the exact
+/// core file lengths `(heads, names, bodies)` and optional delta lengths `(sigs, lists)`.
+pub fn volume_descriptor_matches_lens(
+    root: str,
+    vol_from: u64,
+    heads_len: u64,
+    names_len: u64,
+    bodies_len: u64,
+    sigs_len: u64,
+    lists_len: u64,
+) -> bool needs { std.sys.Fs } {
+    let vdir: str = volume_dir_path(root, vol_from)
+    let desc_opt: Option<safe.StoreDescriptor> = try {
+        safe.load_descriptor(vdir, "vol.desc")?
+    } catch {
+        _ => return false,
+    }
+    let desc: safe.StoreDescriptor = match desc_opt {
+        .Some(d) => d,
+        .None => return false,
+    }
+    if desc.exact_slot != vol_from {
+        return false
+    }
+    let matched_heads: bool = false
+    let matched_names: bool = false
+    let matched_bodies: bool = false
+    let disk_sigs_len: u64 = 0u64
+    let disk_lists_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < desc.files.len() {
+        let f: safe.FileChecksumEntry = desc.files[i]
+        if f.name == "heads.bin" && f.len == heads_len {
+            matched_heads = true
+        } else if f.name == "names.bin" && f.len == names_len {
+            matched_names = true
+        } else if f.name == "bodies.bin" && f.len == bodies_len {
+            matched_bodies = true
+        } else if f.name == "sigs.idx" {
+            disk_sigs_len = f.len
+        } else if f.name == "lists.idx" {
+            disk_lists_len = f.len
+        }
+        i = i + 1u64
+    }
+    matched_heads && matched_names && matched_bodies
+        && disk_sigs_len == sigs_len
+        && disk_lists_len == lists_len
+}
+
+priv fn volume_descriptor_is_sealed(root: str, vol_from: u64) -> bool needs { std.sys.Fs } {
+    let vdir: str = volume_dir_path(root, vol_from)
+    let desc_opt: Option<safe.StoreDescriptor> = try {
+        safe.load_descriptor(vdir, "vol.desc")?
+    } catch {
+        _ => return false,
+    }
+    match desc_opt {
+        .Some(d) => d.exact_slot == vol_from && d.base_slot != 0u64,
+        .None => false,
+    }
+}
+
+priv fn volume_descriptor_has_run_id(root: str, vol_from: u64, min_next_run_id: u64) -> bool needs { std.sys.Fs } {
+    let vdir: str = volume_dir_path(root, vol_from)
+    let desc_opt: Option<safe.StoreDescriptor> = try {
+        safe.load_descriptor(vdir, "vol.desc")?
+    } catch {
+        _ => return false,
+    }
+    let desc: safe.StoreDescriptor = match desc_opt {
+        .Some(d) => d,
+        .None => return false,
+    }
+    if desc.exact_slot != vol_from {
+        return false
+    }
+    let parsed: Option<(u64, u64)> = try {
+        .Some(decode_vol_ext(desc.lthash_bytes.view_of())?)
+    } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some((nr, _)) => nr >= min_next_run_id,
+        .None => false,
+    }
+}
+
+/// Appends raw bytes to a file inside a volume and returns `(offset, new_len, new_crc)`.
+/// Truncates any leftover uncommitted tail beyond `cur_len` before appending so a live retry
+/// after a transient I/O failure can never append on top of garbage bytes.
+pub fn volume_append_file(
+    path: str,
+    cur_len: u64,
+    cur_crc: u32,
+    data: [u8],
+) -> (u64, u64, u32) needs { std.sys.Fs } fails { HistoryError } {
+    let off: u64 = cur_len
+    if data.is_empty() {
+        return (off, cur_len, cur_crc)
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail io_err_to_history("volume_append_file exists", e),
+    }
+    if exists {
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            e => fail io_err_to_history("volume_append_file stat", e),
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            fail HistoryError.Corrupt { msg: "volume_append_file: not a regular file: ${path}" }
+        }
+        if st.len < cur_len {
+            fail HistoryError.Corrupt { msg: "volume_append_file: file shorter than committed length on ${path}" }
+        }
+        if st.len > cur_len {
+            try {
+                safe.truncate_log_tail(path, cur_len)?
+            } catch {
+                e => fail safe_err_to_history("volume_append_file truncate stale tail", e),
+            }
+        }
+    } else if cur_len > 0u64 {
+        fail HistoryError.Corrupt { msg: "volume_append_file: missing file with non-zero committed length: ${path}" }
+    }
+    let new_end: u64 = try {
+        safe.append_and_sync(path, data)?
+    } catch {
+        e => fail safe_err_to_history("volume_append_file", e),
+    }
+    if new_end != cur_len + data.len() {
+        fail HistoryError.Corrupt { msg: "volume_append_file: unexpected end offset on ${path}" }
+    }
+    let new_crc: u32 = hash.crc32c_update(cur_crc, data)
+    (off, new_end, new_crc)
+}
+
+/// Reads `[offset .. offset + len]` from `path` cleanly via `read_exact_at`.
+pub fn read_slice_at(path: str, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { HistoryError } {
+    if len == 0u64 {
+        return []
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_err_to_history("read_slice_at open", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    try {
+        std.sys.Fs.read_exact_at(fd, offset, len)?
+    } catch {
+        e => fail io_err_to_history("read_slice_at read", e),
+    }
+}
+
+// ============================================================================
+// `sigs.idx` Binary Codec (Delta & Sealed Sorted Formats)
+// ============================================================================
+
+pub fn encode_sigs_delta(entries: Vec<SigIndexEntry>) -> Vec<u8> {
+    let count: u64 = entries.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64 + count * 24u64)
+    out.push_bytes(SIGS_DELTA_MAGIC[0..4])
+    out.push_u32_le(count.to_u32())
+    let i: u64 = 0u64
+    while i < count {
+        let e: SigIndexEntry = entries[i]
+        out.push_u64_le(e.sig_prefix8)
+        out.push_u32_le(e.slot_offset)
+        out.push_u32_le(e.rank)
+        out.push_u32_le(e.tx_idx)
+        out.push_u32_le(e.generation)
+        i = i + 1u64
+    }
+    let crc: u32 = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn cmp_sig_entry(a: SigIndexEntry, b: SigIndexEntry) -> std.Ordering {
+    if a.sig_prefix8 < b.sig_prefix8 { return std.Ordering.Less }
+    if a.sig_prefix8 > b.sig_prefix8 { return std.Ordering.Greater }
+    if a.slot_offset > b.slot_offset { return std.Ordering.Less }
+    if a.slot_offset < b.slot_offset { return std.Ordering.Greater }
+    if a.generation > b.generation { return std.Ordering.Less }
+    if a.generation < b.generation { return std.Ordering.Greater }
+    if a.rank < b.rank { return std.Ordering.Less }
+    if a.rank > b.rank { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+pub fn encode_sigs_sealed(sig_index: std.Map<u64, Vec<SigIndexEntry>>) -> Vec<u8> {
+    let all: Vec<SigIndexEntry> = []
+    let keys: Vec<u64> = sig_index.keys()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        match sig_index.get_view(keys[ki]) {
+            .Some(list) => {
+                let j: u64 = 0u64
+                while j < list.len() {
+                    all.push(list[j])
+                    j = j + 1u64
+                }
+            },
+            .None => {},
+        }
+        ki = ki + 1u64
+    }
+    all.sort_by(cmp_sig_entry)
+
+    let count: u64 = all.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64 + count * 24u64)
+    out.push_bytes(SIGS_SEALED_MAGIC[0..4])
+    out.push_u32_le(count.to_u32())
+    let i: u64 = 0u64
+    while i < count {
+        let e: SigIndexEntry = all[i]
+        out.push_u64_le(e.sig_prefix8)
+        out.push_u32_le(e.slot_offset)
+        out.push_u32_le(e.rank)
+        out.push_u32_le(e.tx_idx)
+        out.push_u32_le(e.generation)
+        i = i + 1u64
+    }
+    let crc: u32 = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_sigs_idx(raw: [u8]) -> std.Map<u64, Vec<SigIndexEntry>> fails { HistoryError } {
+    let out: std.Map<u64, Vec<SigIndexEntry>> = std.Map.new<u64, Vec<SigIndexEntry>>()
+    let pos: u64 = 0u64
+    let n: u64 = raw.len()
+    while pos < n {
+        if n - pos < 12u64 {
+            fail HistoryError.Corrupt { msg: "sigs.idx truncated header" }
+        }
+        let is_delta: bool = raw[pos] == SIGS_DELTA_MAGIC[0]
+            && raw[pos + 1u64] == SIGS_DELTA_MAGIC[1]
+            && raw[pos + 2u64] == SIGS_DELTA_MAGIC[2]
+            && raw[pos + 3u64] == SIGS_DELTA_MAGIC[3]
+        let is_sealed: bool = raw[pos] == SIGS_SEALED_MAGIC[0]
+            && raw[pos + 1u64] == SIGS_SEALED_MAGIC[1]
+            && raw[pos + 2u64] == SIGS_SEALED_MAGIC[2]
+            && raw[pos + 3u64] == SIGS_SEALED_MAGIC[3]
+        if !is_delta && !is_sealed {
+            fail HistoryError.Corrupt { msg: "sigs.idx bad frame magic" }
+        }
+        let count: u64 = std.bytes.load_u32_le(raw, pos + 4u64).to_u64()
+        let body_bytes: u64 = count * 24u64
+        if body_bytes > n - pos - 12u64 {
+            fail HistoryError.Corrupt { msg: "sigs.idx frame truncated" }
+        }
+        let crc_off: u64 = pos + 8u64 + body_bytes
+        let stored_crc: u32 = std.bytes.load_u32_le(raw, crc_off)
+        let computed_crc: u32 = hash.crc32c(raw[pos..crc_off])
+        if stored_crc != computed_crc {
+            fail HistoryError.Corrupt { msg: "sigs.idx frame crc32c mismatch" }
+        }
+        let epos: u64 = pos + 8u64
+        let i: u64 = 0u64
+        while i < count {
+            let pfx: u64 = std.bytes.load_u64_le(raw, epos)
+            let slot_off: u32 = std.bytes.load_u32_le(raw, epos + 8u64)
+            let rank: u32 = std.bytes.load_u32_le(raw, epos + 12u64)
+            let tx_idx: u32 = std.bytes.load_u32_le(raw, epos + 16u64)
+            let gen: u32 = std.bytes.load_u32_le(raw, epos + 20u64)
+            out.push_entry(pfx, SigIndexEntry {
+                sig_prefix8: pfx,
+                slot_offset: slot_off,
+                rank,
+                tx_idx,
+                generation: gen,
+            })
+            epos = epos + 24u64
+            i = i + 1u64
+        }
+        pos = crc_off + 4u64
+    }
+    out
+}
+
+// ============================================================================
+// `lists.idx` Binary Codec (Delta & Sealed Sorted Formats)
+// ============================================================================
+
+pub fn encode_lists_delta(
+    slot_offset: u32,
+    generation: u32,
+    entries: Vec<(codec.Key, Vec<u32>)>,
+) -> Vec<u8> {
+    encode_lists_frame(LISTS_DELTA_MAGIC, slot_offset, generation, entries)
+}
+
+/// Rows that come after those of their block. Each has all transactions of the block that name the address, and takes the place of the row
+/// that the address has for this block already (`late_rows.blood`).
+pub fn encode_lists_late(
+    slot_offset: u32,
+    generation: u32,
+    entries: Vec<(codec.Key, Vec<u32>)>,
+) -> Vec<u8> {
+    encode_lists_frame(LISTS_LATE_MAGIC, slot_offset, generation, entries)
+}
+
+priv fn encode_lists_frame(
+    magic: [u8; 4],
+    slot_offset: u32,
+    generation: u32,
+    entries: Vec<(codec.Key, Vec<u32>)>,
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64 + entries.len() * 44u64)
+    out.push_bytes(magic[0..4])
+    out.push_u32_le(slot_offset)
+    out.push_u32_le(generation)
+    out.push_u32_le(entries.len().to_u32())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let k: codec.Key = entries[i].0
+        out.push_bytes(k.bytes[0..32])
+        let rks: [u32] = entries[i].1.view_of()
+        out.push_u32_le(rks.len().to_u32())
+        let j: u64 = 0u64
+        while j < rks.len() {
+            out.push_u32_le(rks[j])
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let crc: u32 = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn cmp_posting_desc(a: AddrPosting, b: AddrPosting) -> std.Ordering {
+    if a.slot_offset > b.slot_offset { return std.Ordering.Less }
+    if a.slot_offset < b.slot_offset { return std.Ordering.Greater }
+    if a.generation > b.generation { return std.Ordering.Less }
+    if a.generation < b.generation { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+pub fn encode_lists_sealed(addr_index: std.Map<codec.Key, Vec<AddrPosting>>) -> Vec<u8> {
+    let keys: Vec<codec.Key> = addr_index.keys()
+    keys.sort()
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + keys.len() * 64u64)
+    out.push_bytes(LISTS_SEALED_MAGIC[0..4])
+    out.push_u32_le(keys.len().to_u32())
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let key: codec.Key = keys[ki]
+        out.push_bytes(key.bytes[0..32])
+        let postings: Vec<AddrPosting> = []
+        match addr_index.get_view(key) {
+            .Some(list) => {
+                let pi: u64 = 0u64
+                while pi < list.len() {
+                    postings.push(AddrPosting {
+                        slot_offset: list[pi].slot_offset,
+                        generation: list[pi].generation,
+                        ranks: list[pi].ranks.clone(),
+                    })
+                    pi = pi + 1u64
+                }
+            },
+            .None => {},
+        }
+        postings.sort_by(cmp_posting_desc)
+        out.push_u32_le(postings.len().to_u32())
+        let pi: u64 = 0u64
+        while pi < postings.len() {
+            out.push_u32_le(postings[pi].slot_offset)
+            out.push_u32_le(postings[pi].generation)
+            out.push_u32_le(postings[pi].ranks.len().to_u32())
+            let ri: u64 = 0u64
+            while ri < postings[pi].ranks.len() {
+                out.push_u32_le(postings[pi].ranks[ri])
+                ri = ri + 1u64
+            }
+            pi = pi + 1u64
+        }
+        ki = ki + 1u64
+    }
+    let crc: u32 = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn put_late_posting(
+    mut index: std.Map<codec.Key, Vec<AddrPosting>>,
+    key: codec.Key,
+    move posting: AddrPosting,
+) {
+    let list: Vec<AddrPosting> = index.remove(key) ?? []
+    let i: u64 = list.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if list[i].slot_offset == posting.slot_offset && list[i].generation == posting.generation {
+            list[i] = move posting
+            index.insert(key, move list)
+            return
+        }
+    }
+    list.push(move posting)
+    index.insert(key, move list)
+}
+
+pub fn decode_lists_idx(raw: [u8]) -> std.Map<codec.Key, Vec<AddrPosting>> fails { HistoryError } {
+    let out: std.Map<codec.Key, Vec<AddrPosting>> = std.Map.new<codec.Key, Vec<AddrPosting>>()
+    decode_lists_idx_into(raw, mut out)?
+    out
+}
+
+/// Takes the frames of a log into `out`, in their order.
+pub fn decode_lists_idx_into(
+    raw: [u8],
+    mut out: std.Map<codec.Key, Vec<AddrPosting>>,
+) fails { HistoryError } {
+    let pos: u64 = 0u64
+    let n: u64 = raw.len()
+    while pos < n {
+        if n - pos < 12u64 {
+            fail HistoryError.Corrupt { msg: "lists.idx truncated frame" }
+        }
+        let is_delta: bool = raw[pos] == LISTS_DELTA_MAGIC[0]
+            && raw[pos + 1u64] == LISTS_DELTA_MAGIC[1]
+            && raw[pos + 2u64] == LISTS_DELTA_MAGIC[2]
+            && raw[pos + 3u64] == LISTS_DELTA_MAGIC[3]
+        let is_sealed: bool = raw[pos] == LISTS_SEALED_MAGIC[0]
+            && raw[pos + 1u64] == LISTS_SEALED_MAGIC[1]
+            && raw[pos + 2u64] == LISTS_SEALED_MAGIC[2]
+            && raw[pos + 3u64] == LISTS_SEALED_MAGIC[3]
+        let is_late: bool = raw[pos] == LISTS_LATE_MAGIC[0]
+            && raw[pos + 1u64] == LISTS_LATE_MAGIC[1]
+            && raw[pos + 2u64] == LISTS_LATE_MAGIC[2]
+            && raw[pos + 3u64] == LISTS_LATE_MAGIC[3]
+        if !is_delta && !is_sealed && !is_late {
+            fail HistoryError.Corrupt { msg: "lists.idx bad frame magic" }
+        }
+
+        if is_delta || is_late {
+            if n - pos < 20u64 {
+                fail HistoryError.Corrupt { msg: "lists.idx delta header truncated" }
+            }
+            let slot_offset: u32 = std.bytes.load_u32_le(raw, pos + 4u64)
+            let generation: u32 = std.bytes.load_u32_le(raw, pos + 8u64)
+            let addr_count: u64 = std.bytes.load_u32_le(raw, pos + 12u64).to_u64()
+            let scan: u64 = pos + 16u64
+            let ai: u64 = 0u64
+            while ai < addr_count {
+                if n - scan < 36u64 + 4u64 {
+                    fail HistoryError.Corrupt { msg: "lists.idx delta entry truncated" }
+                }
+                let rcount: u64 = std.bytes.load_u32_le(raw, scan + 32u64).to_u64()
+                let entry_bytes: u64 = 36u64 + rcount * 4u64
+                if entry_bytes + 4u64 > n - scan {
+                    fail HistoryError.Corrupt { msg: "lists.idx delta ranks truncated" }
+                }
+                scan = scan + entry_bytes
+                ai = ai + 1u64
+            }
+            let stored_crc: u32 = std.bytes.load_u32_le(raw, scan)
+            let computed_crc: u32 = hash.crc32c(raw[pos..scan])
+            if stored_crc != computed_crc {
+                fail HistoryError.Corrupt { msg: "lists.idx delta crc32c mismatch" }
+            }
+            let cur: u64 = pos + 16u64
+            let bi: u64 = 0u64
+            while bi < addr_count {
+                let key: codec.Key = try {
+                    codec.Key.from_slice(raw, cur)?
+                } catch {
+                    _ => fail HistoryError.Corrupt { msg: "lists.idx delta key" },
+                }
+                let rcount: u64 = std.bytes.load_u32_le(raw, cur + 32u64).to_u64()
+                let ranks: Vec<u32> = Vec.with_capacity<u32>(rcount)
+                let ri: u64 = 0u64
+                while ri < rcount {
+                    ranks.push(std.bytes.load_u32_le(raw, cur + 36u64 + ri * 4u64))
+                    ri = ri + 1u64
+                }
+                if is_late {
+                    put_late_posting(mut out, key, AddrPosting { slot_offset, generation, ranks: move ranks })
+                } else {
+                    out.push_entry(key, AddrPosting { slot_offset, generation, ranks: move ranks })
+                }
+                cur = cur + 36u64 + rcount * 4u64
+                bi = bi + 1u64
+            }
+            pos = scan + 4u64
+        } else {
+            // Sealed format ("BLSS"):
+            let addr_count: u64 = std.bytes.load_u32_le(raw, pos + 4u64).to_u64()
+            let scan: u64 = pos + 8u64
+            let ai: u64 = 0u64
+            while ai < addr_count {
+                if n - scan < 36u64 + 4u64 {
+                    fail HistoryError.Corrupt { msg: "lists.idx sealed addr truncated" }
+                }
+                let pcount: u64 = std.bytes.load_u32_le(raw, scan + 32u64).to_u64()
+                scan = scan + 36u64
+                let pi: u64 = 0u64
+                while pi < pcount {
+                    if n - scan < 12u64 + 4u64 {
+                        fail HistoryError.Corrupt { msg: "lists.idx sealed posting truncated" }
+                    }
+                    let rcount: u64 = std.bytes.load_u32_le(raw, scan + 8u64).to_u64()
+                    let pbytes: u64 = 12u64 + rcount * 4u64
+                    if pbytes + 4u64 > n - scan {
+                        fail HistoryError.Corrupt { msg: "lists.idx sealed ranks truncated" }
+                    }
+                    scan = scan + pbytes
+                    pi = pi + 1u64
+                }
+                ai = ai + 1u64
+            }
+            let stored_crc: u32 = std.bytes.load_u32_le(raw, scan)
+            let computed_crc: u32 = hash.crc32c(raw[pos..scan])
+            if stored_crc != computed_crc {
+                fail HistoryError.Corrupt { msg: "lists.idx sealed crc32c mismatch" }
+            }
+            let cur: u64 = pos + 8u64
+            let bi: u64 = 0u64
+            while bi < addr_count {
+                let key: codec.Key = try {
+                    codec.Key.from_slice(raw, cur)?
+                } catch {
+                    _ => fail HistoryError.Corrupt { msg: "lists.idx sealed key" },
+                }
+                let pcount: u64 = std.bytes.load_u32_le(raw, cur + 32u64).to_u64()
+                cur = cur + 36u64
+                let postings: Vec<AddrPosting> = Vec.with_capacity<AddrPosting>(pcount)
+                let pi: u64 = 0u64
+                while pi < pcount {
+                    let slot_offset: u32 = std.bytes.load_u32_le(raw, cur)
+                    let generation: u32 = std.bytes.load_u32_le(raw, cur + 4u64)
+                    let rcount: u64 = std.bytes.load_u32_le(raw, cur + 8u64).to_u64()
+                    let ranks: Vec<u32> = Vec.with_capacity<u32>(rcount)
+                    let ri: u64 = 0u64
+                    while ri < rcount {
+                        ranks.push(std.bytes.load_u32_le(raw, cur + 12u64 + ri * 4u64))
+                        ri = ri + 1u64
+                    }
+                    postings.push(AddrPosting { slot_offset, generation, ranks })
+                    cur = cur + 12u64 + rcount * 4u64
+                    pi = pi + 1u64
+                }
+                out.insert(key, move postings)
+                bi = bi + 1u64
+            }
+            pos = scan + 4u64
+        }
+    }
+}
+
+/// Flushes the active volume's unflushed in-RAM maps (`sig_index`, `addr_index`, `effects_index`)
+/// into immutable sorted 16 KiB-paged disk runs (`sigs_r<k>.bsgi`, `lists_r<k>.bsli`, `effects_r<k>.bsei`),
+/// commits `vol.desc` durably, truncates the active delta logs (`sigs.idx`, `lists.idx`) to 0,
+/// and clears all in-RAM index maps completely to keep active-volume RAM strictly bounded.
+pub fn flush_active_volume_runs(root: str, mut vol: VolumeState) -> bool needs { std.sys.Fs } fails { HistoryError } {
+    if vol.damaged {
+        return false
+    }
+    let has_sigs: bool = !vol.sig_index.is_empty()
+    let has_lists: bool = !vol.addr_index.is_empty()
+    let has_effs: bool = !vol.effects_dropped && !vol.effects_index.is_empty()
+    if !has_sigs && !has_lists && !has_effs {
+        vol.unflushed_blocks = 0u64
+        vol.unflushed_txs = 0u64
+        return false
+    }
+
+    let vdir: str = volume_dir_path(root, vol.from)
+    let run_id: u64 = vol.next_run_id
+    let new_files: Vec<str> = []
+
+    let new_sig_meta: Option<PagedSigIndexMeta> = if has_sigs {
+        let sname: str = "sigs_r${run_id}.bsgi"
+        let spath: str = std.path.join(vdir, sname)
+        let meta: PagedSigIndexMeta = write_merged_bsgi(spath, sname, [], [], vol.sig_index)?
+        new_files.push(spath)
+        .Some(meta)
+    } else {
+        .None
+    }
+
+    let new_list_meta: Option<PagedListIndexMeta> = if has_lists {
+        let lname: str = "lists_r${run_id}.bsli"
+        let lpath: str = std.path.join(vdir, lname)
+        let res: Option<PagedListIndexMeta> = try {
+            .Some(write_merged_bsli(lpath, lname, [], [], vol.addr_index)?)
+        } catch {
+            e => {
+                let fi: u64 = 0u64
+                while fi < new_files.len() {
+                    let _ = try { std.sys.Fs.remove(new_files[fi])? } catch { _ => {} }
+                    fi = fi + 1u64
+                }
+                fail e
+            },
+        }
+        new_files.push(lpath)
+        res
+    } else {
+        .None
+    }
+
+    let new_eff_meta: Option<PagedEffectIndexMeta> = if has_effs {
+        let ename: str = "effects_r${run_id}.bsei"
+        let epath: str = std.path.join(vdir, ename)
+        let res: Option<PagedEffectIndexMeta> = try {
+            .Some(write_merged_bsei(epath, ename, [], [], vol.effects_index)?)
+        } catch {
+            e => {
+                let fi: u64 = 0u64
+                while fi < new_files.len() {
+                    let _ = try { std.sys.Fs.remove(new_files[fi])? } catch { _ => {} }
+                    fi = fi + 1u64
+                }
+                fail e
+            },
+        }
+        new_files.push(epath)
+        res
+    } else {
+        .None
+    }
+
+    let orig_sigs_len: u64 = vol.sigs_len
+    let orig_sigs_crc: u32 = vol.sigs_crc
+    let orig_lists_len: u64 = vol.lists_len
+    let orig_lists_crc: u32 = vol.lists_crc
+    let orig_eff_flushed: u64 = vol.effects_flushed_len
+    let orig_next_run: u64 = vol.next_run_id
+    let orig_sig_runs_len: u64 = vol.sig_runs.len()
+    let orig_list_runs_len: u64 = vol.list_runs.len()
+    let orig_eff_runs_len: u64 = vol.effect_runs.len()
+
+    if new_sig_meta is .Some(sm) {
+        vol.sig_runs.push(sm)
+    }
+    if new_list_meta is .Some(lm) {
+        vol.list_runs.push(lm)
+    }
+    if new_eff_meta is .Some(em) {
+        vol.effect_runs.push(em)
+    }
+    vol.next_run_id = run_id + 1u64
+    vol.sigs_len = 0u64
+    vol.sigs_crc = 0u32
+    vol.lists_len = 0u64
+    vol.lists_crc = 0u32
+    if has_effs {
+        vol.effects_flushed_len = vol.effects_len
+    }
+
+    let save_err: Option<HistoryError> = try {
+        save_volume_descriptor(root, vol)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if save_err is .Some(err) {
+        if !volume_descriptor_has_run_id(root, vol.from, run_id + 1u64) {
+            while vol.sig_runs.len() > orig_sig_runs_len {
+                let _ = try { vol.sig_runs.remove(vol.sig_runs.len() - 1u64)? } catch { std.NotFound => break }
+            }
+            while vol.list_runs.len() > orig_list_runs_len {
+                let _ = try { vol.list_runs.remove(vol.list_runs.len() - 1u64)? } catch { std.NotFound => break }
+            }
+            while vol.effect_runs.len() > orig_eff_runs_len {
+                let _ = try { vol.effect_runs.remove(vol.effect_runs.len() - 1u64)? } catch { std.NotFound => break }
+            }
+            vol.sigs_len = orig_sigs_len
+            vol.sigs_crc = orig_sigs_crc
+            vol.lists_len = orig_lists_len
+            vol.lists_crc = orig_lists_crc
+            vol.effects_flushed_len = orig_eff_flushed
+            vol.next_run_id = orig_next_run
+            let fi: u64 = 0u64
+            while fi < new_files.len() {
+                let _ = try { std.sys.Fs.remove(new_files[fi])? } catch { _ => {} }
+                fi = fi + 1u64
+            }
+            fail err
+        }
+        // `vol.desc` already committed on disk before trailing sync_dir error: keep state consistent.
+        vol.sig_index = std.Map.new<u64, Vec<SigIndexEntry>>()
+        vol.addr_index = std.Map.new<codec.Key, Vec<AddrPosting>>()
+        if has_effs {
+            vol.effects_index = std.Map.new<u64, EffectLoc>()
+        }
+        vol.unflushed_blocks = 0u64
+        vol.unflushed_txs = 0u64
+        fail err
+    }
+
+    // Truncate delta logs to 0 (or remove if sealed) now that `vol.desc` durably names the runs.
+    let sigs_idx_path: str = std.path.join(vdir, "sigs.idx")
+    let lists_idx_path: str = std.path.join(vdir, "lists.idx")
+    if vol.sealed {
+        let _ = try { std.sys.Fs.remove(sigs_idx_path)? } catch { _ => {} }
+        let _ = try { std.sys.Fs.remove(lists_idx_path)? } catch { _ => {} }
+    } else {
+        rollback_volume_file(sigs_idx_path, 0u64)
+        rollback_volume_file(lists_idx_path, 0u64)
+    }
+
+    // Replace active maps with fresh empty maps so backing bucket memory is released immediately.
+    vol.sig_index = std.Map.new<u64, Vec<SigIndexEntry>>()
+    vol.addr_index = std.Map.new<codec.Key, Vec<AddrPosting>>()
+    if has_effs {
+        vol.effects_index = std.Map.new<u64, EffectLoc>()
+    }
+    vol.unflushed_blocks = 0u64
+    vol.unflushed_txs = 0u64
+    true
+}
+
+/// Flushes ONLY `vol.effects_index` into `effects_r<k>.bsei` when bulk effects exceed the RAM cap.
+pub fn flush_active_effects_run(root: str, mut vol: VolumeState) needs { std.sys.Fs } fails { HistoryError } {
+    if vol.damaged || vol.effects_dropped || vol.effects_index.is_empty() {
+        return
+    }
+    let vdir: str = volume_dir_path(root, vol.from)
+    let run_id: u64 = vol.next_run_id
+    let ename: str = "effects_r${run_id}.bsei"
+    let epath: str = std.path.join(vdir, ename)
+    let emeta: PagedEffectIndexMeta = write_merged_bsei(epath, ename, [], [], vol.effects_index)?
+
+    let orig_eff_flushed: u64 = vol.effects_flushed_len
+    let orig_next_run: u64 = vol.next_run_id
+    let orig_runs_len: u64 = vol.effect_runs.len()
+
+    vol.effect_runs.push(emeta)
+    vol.next_run_id = run_id + 1u64
+    vol.effects_flushed_len = vol.effects_len
+
+    let save_err: Option<HistoryError> = try {
+        save_volume_descriptor(root, vol)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if save_err is .Some(err) {
+        if !volume_descriptor_has_run_id(root, vol.from, run_id + 1u64) {
+            while vol.effect_runs.len() > orig_runs_len {
+                let _ = try { vol.effect_runs.remove(vol.effect_runs.len() - 1u64)? } catch { std.NotFound => break }
+            }
+            vol.effects_flushed_len = orig_eff_flushed
+            vol.next_run_id = orig_next_run
+            let _ = try { std.sys.Fs.remove(epath)? } catch { _ => {} }
+            fail err
+        }
+        vol.effects_index = std.Map.new<u64, EffectLoc>()
+        fail err
+    }
+    vol.effects_index = std.Map.new<u64, EffectLoc>()
+}
+
+/// Seals a finished volume by k-way merging ALL flushed runs + active in-RAM maps into ONE
+/// compacted `sigs.bsgi`, `lists.bsli`, and (if effects exist) `effects.bsei`, committing `vol.desc`,
+/// deleting old run files + legacy `sigs.idx`/`lists.idx`, and clearing ALL in-RAM maps to 0 entries!
+pub fn seal_volume(root: str, mut vol: VolumeState) needs { std.sys.Fs } fails { HistoryError } {
+    if vol.sealed || vol.damaged {
+        return
+    }
+    let vdir: str = volume_dir_path(root, vol.from)
+
+    let sig_paths: Vec<str> = Vec.with_capacity<str>(vol.sig_runs.len())
+    let sig_metas_copy: Vec<PagedSigIndexMeta> = Vec.with_capacity<PagedSigIndexMeta>(vol.sig_runs.len())
+    let old_files: Vec<str> = []
+    let si: u64 = 0u64
+    while si < vol.sig_runs.len() {
+        let p: str = std.path.join(vdir, vol.sig_runs[si].file_name)
+        sig_paths.push(p.clone())
+        if vol.sig_runs[si].file_name != "sigs.bsgi" {
+            old_files.push(p)
+        }
+        sig_metas_copy.push(clone_paged_sig_meta(vol.sig_runs[si]))
+        si = si + 1u64
+    }
+
+    let list_paths: Vec<str> = Vec.with_capacity<str>(vol.list_runs.len())
+    let list_metas_copy: Vec<PagedListIndexMeta> = Vec.with_capacity<PagedListIndexMeta>(vol.list_runs.len())
+    let li: u64 = 0u64
+    while li < vol.list_runs.len() {
+        let p: str = std.path.join(vdir, vol.list_runs[li].file_name)
+        list_paths.push(p.clone())
+        if vol.list_runs[li].file_name != "lists.bsli" {
+            old_files.push(p)
+        }
+        list_metas_copy.push(clone_paged_list_meta(vol.list_runs[li]))
+        li = li + 1u64
+    }
+
+    let eff_paths: Vec<str> = Vec.with_capacity<str>(vol.effect_runs.len())
+    let eff_metas_copy: Vec<PagedEffectIndexMeta> = Vec.with_capacity<PagedEffectIndexMeta>(vol.effect_runs.len())
+    let ei: u64 = 0u64
+    while ei < vol.effect_runs.len() {
+        let p: str = std.path.join(vdir, vol.effect_runs[ei].file_name)
+        eff_paths.push(p.clone())
+        if vol.effect_runs[ei].file_name != "effects.bsei" {
+            old_files.push(p)
+        }
+        eff_metas_copy.push(clone_paged_effect_meta(vol.effect_runs[ei]))
+        ei = ei + 1u64
+    }
+
+    let sigs_out: str = std.path.join(vdir, "sigs.bsgi")
+    let lists_out: str = std.path.join(vdir, "lists.bsli")
+    let effs_out: str = std.path.join(vdir, "effects.bsei")
+
+    let sealed_sig_meta: PagedSigIndexMeta = write_merged_bsgi(
+        sigs_out,
+        "sigs.bsgi",
+        sig_paths,
+        sig_metas_copy,
+        vol.sig_index,
+    )?
+    let sealed_list_meta: PagedListIndexMeta = try {
+        write_merged_bsli(lists_out, "lists.bsli", list_paths, list_metas_copy, vol.addr_index)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(sigs_out)? } catch { _ => {} }
+            fail e
+        },
+    }
+    let has_any_effects: bool = !vol.effects_dropped && (!vol.effect_runs.is_empty() || !vol.effects_index.is_empty())
+    let sealed_eff_meta: Option<PagedEffectIndexMeta> = if has_any_effects {
+        let res: Option<PagedEffectIndexMeta> = try {
+            .Some(write_merged_bsei(effs_out, "effects.bsei", eff_paths, eff_metas_copy, vol.effects_index)?)
+        } catch {
+            e => {
+                let _ = try { std.sys.Fs.remove(sigs_out)? } catch { _ => {} }
+                let _ = try { std.sys.Fs.remove(lists_out)? } catch { _ => {} }
+                fail e
+            },
+        }
+        res
+    } else {
+        .None
+    }
+
+    let orig_sigs_len: u64 = vol.sigs_len
+    let orig_sigs_crc: u32 = vol.sigs_crc
+    let orig_lists_len: u64 = vol.lists_len
+    let orig_lists_crc: u32 = vol.lists_crc
+    let orig_eff_flushed: u64 = vol.effects_flushed_len
+    let orig_sig_runs: Vec<PagedSigIndexMeta> = std.mem.replace(mut vol.sig_runs, [sealed_sig_meta])
+    let orig_list_runs: Vec<PagedListIndexMeta> = std.mem.replace(mut vol.list_runs, [sealed_list_meta])
+    let new_eff_runs: Vec<PagedEffectIndexMeta> = match sealed_eff_meta {
+        .Some(em) => [em],
+        .None => [],
+    }
+    let orig_eff_runs: Vec<PagedEffectIndexMeta> = std.mem.replace(mut vol.effect_runs, move new_eff_runs)
+
+    vol.sigs_len = 0u64
+    vol.sigs_crc = 0u32
+    vol.lists_len = 0u64
+    vol.lists_crc = 0u32
+    if has_any_effects {
+        vol.effects_flushed_len = vol.effects_len
+    }
+    vol.sealed = true
+
+    let save_err: Option<HistoryError> = try {
+        save_volume_descriptor(root, vol)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if save_err is .Some(err) {
+        if !volume_descriptor_is_sealed(root, vol.from) {
+            vol.sig_runs = orig_sig_runs
+            vol.list_runs = orig_list_runs
+            vol.effect_runs = orig_eff_runs
+            vol.sigs_len = orig_sigs_len
+            vol.sigs_crc = orig_sigs_crc
+            vol.lists_len = orig_lists_len
+            vol.lists_crc = orig_lists_crc
+            vol.effects_flushed_len = orig_eff_flushed
+            vol.sealed = false
+            let _ = try { std.sys.Fs.remove(sigs_out)? } catch { _ => {} }
+            let _ = try { std.sys.Fs.remove(lists_out)? } catch { _ => {} }
+            if has_any_effects {
+                let _ = try { std.sys.Fs.remove(effs_out)? } catch { _ => {} }
+            }
+            fail err
+        }
+        // `vol.desc` already committed on disk before trailing sync_dir error: finish clearing maps.
+        vol.sig_index = std.Map.new<u64, Vec<SigIndexEntry>>()
+        vol.addr_index = std.Map.new<codec.Key, Vec<AddrPosting>>()
+        vol.effects_index = std.Map.new<u64, EffectLoc>()
+        vol.unflushed_blocks = 0u64
+        vol.unflushed_txs = 0u64
+        fail err
+    }
+
+    // Delete old flushed run files and legacy `sigs.idx`/`lists.idx` deltas after durable commit!
+    let oi: u64 = 0u64
+    while oi < old_files.len() {
+        let _ = try { std.sys.Fs.remove(old_files[oi])? } catch { _ => {} }
+        oi = oi + 1u64
+    }
+    let _ = try { std.sys.Fs.remove(std.path.join(vdir, "sigs.idx"))? } catch { _ => {} }
+    let _ = try { std.sys.Fs.remove(std.path.join(vdir, "lists.idx"))? } catch { _ => {} }
+    let _ = try { safe.sync_dir(vdir)? } catch { _ => {} }
+
+    // Clear ALL in-RAM index maps completely to 0 entries!
+    vol.sig_index = std.Map.new<u64, Vec<SigIndexEntry>>()
+    vol.addr_index = std.Map.new<codec.Key, Vec<AddrPosting>>()
+    vol.effects_index = std.Map.new<u64, EffectLoc>()
+    vol.unflushed_blocks = 0u64
+    vol.unflushed_txs = 0u64
+}
+
+// ============================================================================
+// Per-Volume 24h Effects Store (`effects.bin`)
+// ============================================================================
+
+priv fn push_len_str(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    out.push_u32_le(bs.len().to_u32())
+    if !bs.is_empty() {
+        out.push_bytes(bs)
+    }
+}
+
+priv fn push_opt_str(mut out: std.bytes.Bytes, opt: Option<str>) {
+    match opt {
+        .Some(s) => {
+            out.push_byte(1u8)
+            push_len_str(mut out, s)
+        },
+        .None => out.push_byte(0u8),
+    }
+}
+
+priv fn read_len_str(mut r: std.bytes.Reader, max_len: u64) -> str fails { HistoryError } {
+    let .Some(len_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "str len truncated" } }
+    let len: u64 = len_u32.to_u64()
+    if len > max_len || len > r.remaining() {
+        fail HistoryError.Corrupt { msg: "str len out of bounds" }
+    }
+    let .Some(bs) = r.take(len) else { fail HistoryError.Corrupt { msg: "str bytes truncated" } }
+    try {
+        std.text.from_utf8_slice(bs)?
+    } catch {
+        _ => fail HistoryError.Corrupt { msg: "invalid utf-8 in stored string" },
+    }
+}
+
+priv fn read_opt_str(mut r: std.bytes.Reader, max_len: u64) -> Option<str> fails { HistoryError } {
+    let .Some(tag) = r.u8() else { fail HistoryError.Corrupt { msg: "opt str tag truncated" } }
+    if tag == 0u8 {
+        return .None
+    }
+    if tag != 1u8 {
+        fail HistoryError.Corrupt { msg: "invalid opt str tag" }
+    }
+    .Some(read_len_str(mut r, max_len)?)
+}
+
+/// What one transaction did, unpacked.
+pub fn effect_payload(eff: TxEffect) -> Vec<u8> {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    payload.push_u64_le(eff.fee)
+    push_opt_str(mut payload, clone_opt_str(eff.err_json))
+
+    payload.push_u32_le(eff.pre_balances.len().to_u32())
+    let i: u64 = 0u64
+    while i < eff.pre_balances.len() {
+        payload.push_u64_le(eff.pre_balances[i])
+        i = i + 1u64
+    }
+    payload.push_u32_le(eff.post_balances.len().to_u32())
+    let j: u64 = 0u64
+    while j < eff.post_balances.len() {
+        payload.push_u64_le(eff.post_balances[j])
+        j = j + 1u64
+    }
+
+    push_len_str(mut payload, eff.pre_token_balances_json)
+    push_len_str(mut payload, eff.post_token_balances_json)
+
+    match eff.log_messages {
+        .Some(logs) => {
+            payload.push_byte(1u8)
+            payload.push_u32_le(logs.len().to_u32())
+            let li: u64 = 0u64
+            while li < logs.len() {
+                push_len_str(mut payload, logs[li])
+                li = li + 1u64
+            }
+        },
+        .None => payload.push_byte(0u8),
+    }
+
+    push_opt_str(mut payload, clone_opt_str(eff.inner_instructions_json))
+    match eff.compute_units {
+        .Some(cu) => {
+            payload.push_byte(1u8)
+            payload.push_u64_le(cu)
+        },
+        .None => payload.push_byte(0u8),
+    }
+    push_opt_str(mut payload, clone_opt_str(eff.return_data_json))
+    payload.push_byte(if eff.verified { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move payload)
+}
+
+/// What transactions that stand together in one block did, in one frame. Their logs and their token accounts have much in common, so together
+/// they take half the room. `data` holds each one's payload behind its length, in the order of `ranks`.
+///
+/// Frame: magic(4) + slot_offset(4) + count(4) + generation(4) + blockhash(32) + body_len(4) + ranks(4 each) + zstd(data) + crc32c(4)
+pub fn encode_effect_group(
+    slot_offset: u32,
+    generation: u32,
+    blockhash: codec.Key,
+    ranks: [u32],
+    data: [u8],
+) -> Vec<u8> fails { HistoryError } {
+    let packed: Vec<u8> = try {
+        pack.zstd_compress(data, EFFECT_GROUP_PACKING)?
+    } catch {
+        e => fail HistoryError.Corrupt { msg: "effect zstd_compress failed: ${e}" },
+    }
+    let body_len: u64 = ranks.len() * 4u64 + packed.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(56u64 + body_len)
+    out.push_bytes(EFFECT_GROUP_MAGIC[0..4])
+    out.push_u32_le(slot_offset)
+    out.push_u32_le(ranks.len().to_u32())
+    out.push_u32_le(generation)
+    out.push_bytes(blockhash.bytes[0..32])
+    out.push_u32_le(body_len.to_u32())
+    for r in ranks {
+        out.push_u32_le(r)
+    }
+    out.push_bytes(packed.view_of())
+    let crc: u32 = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A frame that has been read and unpacked: what one or many transactions did.
+pub struct EffectGroup {
+    ranks: Vec<u32>
+    data: Vec<u8>
+}
+
+pub fn EffectGroup.none() -> EffectGroup {
+    EffectGroup { ranks: [], data: [] }
+}
+
+/// Opens either kind of frame. The old kind holds one transaction.
+pub fn open_effect_frame(raw: [u8]) -> EffectGroup fails { HistoryError } {
+    if raw.len() < 56u64 {
+        fail HistoryError.Corrupt { msg: "effect frame truncated" }
+    }
+    let ranks: Vec<u32> = ranks_in_effect_frame(raw, 0u64)
+    if ranks.is_empty() {
+        fail HistoryError.Corrupt { msg: "effect frame bad magic" }
+    }
+    let body_len: u64 = std.bytes.load_u32_le(raw, 48u64).to_u64()
+    if raw.len() != 52u64 + body_len + 4u64 {
+        fail HistoryError.Corrupt { msg: "effect frame length mismatch" }
+    }
+    let crc_off: u64 = 52u64 + body_len
+    if std.bytes.load_u32_le(raw, crc_off) != hash.crc32c(raw[0u64..crc_off]) {
+        fail HistoryError.Corrupt { msg: "effect frame crc32c mismatch" }
+    }
+    let is_group: bool = raw[3] == EFFECT_GROUP_MAGIC[3]
+    let from: u64 = if is_group { 52u64 + ranks.len() * 4u64 } else { 52u64 }
+    let data: Vec<u8> = try {
+        pack.zstd_decompress(raw[from..crc_off], MAX_EFFECT_UNCOMPRESSED_BYTES)?
+    } catch {
+        e => fail HistoryError.Corrupt { msg: "effect zstd_decompress failed: ${e}" },
+    }
+    if !is_group {
+        let one: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + data.len())
+        one.push_u32_le(data.len().to_u32())
+        one.push_bytes(data.view_of())
+        return EffectGroup { ranks: move ranks, data: std.bytes.Bytes.into_vec(move one) }
+    }
+    EffectGroup { ranks: move ranks, data: move data }
+}
+
+/// What the transaction at this place of the block did, if the frame tells of it.
+pub fn EffectGroup.effect_of(g: EffectGroup, rank: u32) -> Option<TxEffect> fails { HistoryError } {
+    let pos: u64 = 0u64
+    for i in 0u64..g.ranks.len() {
+        if pos + 4u64 > g.data.len() {
+            fail HistoryError.Corrupt { msg: "effect group truncated" }
+        }
+        let len: u64 = std.bytes.load_u32_le(g.data.view_of(), pos).to_u64()
+        if len > g.data.len() - pos - 4u64 {
+            fail HistoryError.Corrupt { msg: "effect group truncated" }
+        }
+        if g.ranks[i] == rank {
+            return .Some(parse_effect_payload(g.data[pos + 4u64..pos + 4u64 + len])?)
+        }
+        pos += 4u64 + len
+    }
+    .None
+}
+
+/// The places that the frame at `pos` tells of. None if no frame begins there.
+priv fn ranks_in_effect_frame(raw: [u8], pos: u64) -> Vec<u32> {
+    if pos + 56u64 > raw.len()
+        || raw[pos] != EFFECT_MAGIC[0]
+        || raw[pos + 1u64] != EFFECT_MAGIC[1]
+        || raw[pos + 2u64] != EFFECT_MAGIC[2]
+    {
+        return []
+    }
+    let third: u32 = std.bytes.load_u32_le(raw, pos + 8u64)
+    if raw[pos + 3u64] == EFFECT_MAGIC[3] {
+        return [third]
+    }
+    let count: u64 = third.to_u64()
+    let body_len: u64 = std.bytes.load_u32_le(raw, pos + 48u64).to_u64()
+    if raw[pos + 3u64] != EFFECT_GROUP_MAGIC[3] || count * 4u64 > body_len || body_len > raw.len() - pos - 56u64 {
+        return []
+    }
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(std.bytes.load_u32_le(raw, pos + 52u64 + i * 4u64))
+    }
+    out
+}
+
+pub fn encode_effect_frame(
+    slot_offset: u32,
+    rank: u32,
+    generation: u32,
+    blockhash: codec.Key,
+    eff: TxEffect,
+) -> Vec<u8> fails { HistoryError } {
+    let raw_payload: Vec<u8> = effect_payload(eff)
+    let compressed: Vec<u8> = try {
+        pack.zstd_compress(raw_payload.view_of(), 3i32)?
+    } catch {
+        e => fail HistoryError.Corrupt { msg: "effect zstd_compress failed: ${e}" },
+    }
+
+    // Frame: magic(4) + slot_offset(4) + rank(4) + gen(4) + blockhash(32) + comp_len(4) + comp + crc32c(4)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(56u64 + compressed.len())
+    out.push_bytes(EFFECT_MAGIC[0..4])
+    out.push_u32_le(slot_offset)
+    out.push_u32_le(rank)
+    out.push_u32_le(generation)
+    out.push_bytes(blockhash.bytes[0..32])
+    out.push_u32_le(compressed.len().to_u32())
+    if !compressed.is_empty() {
+        out.push_bytes(compressed.view_of())
+    }
+    let crc: u32 = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_effect_frame(raw: [u8]) -> TxEffect fails { HistoryError } {
+    if raw.len() < 56u64 {
+        fail HistoryError.Corrupt { msg: "effect frame truncated" }
+    }
+    if raw[0] != EFFECT_MAGIC[0]
+        || raw[1] != EFFECT_MAGIC[1]
+        || raw[2] != EFFECT_MAGIC[2]
+        || raw[3] != EFFECT_MAGIC[3]
+    {
+        fail HistoryError.Corrupt { msg: "effect frame bad magic" }
+    }
+    let comp_len: u64 = std.bytes.load_u32_le(raw, 48u64).to_u64()
+    if raw.len() != 52u64 + comp_len + 4u64 {
+        fail HistoryError.Corrupt { msg: "effect frame length mismatch" }
+    }
+    let crc_off: u64 = 52u64 + comp_len
+    if std.bytes.load_u32_le(raw, crc_off) != hash.crc32c(raw[0u64..crc_off]) {
+        fail HistoryError.Corrupt { msg: "effect frame crc32c mismatch" }
+    }
+
+    let uncompressed: Vec<u8> = try {
+        pack.zstd_decompress(raw[52u64..crc_off], MAX_EFFECT_UNCOMPRESSED_BYTES)?
+    } catch {
+        e => fail HistoryError.Corrupt { msg: "effect zstd_decompress failed: ${e}" },
+    }
+    parse_effect_payload(uncompressed.view_of())?
+}
+
+priv fn parse_effect_payload(payload: [u8]) -> TxEffect fails { HistoryError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(payload)
+    let .Some(fee) = r.u64_le() else { fail HistoryError.Corrupt { msg: "effect fee" } }
+    let err_json: Option<str> = read_opt_str(mut r, 65_536u64)?
+
+    let .Some(pre_len_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "effect pre_balances len" } }
+    let pre_len: u64 = pre_len_u32.to_u64()
+    if pre_len > MAX_EFFECT_BALANCES || pre_len * 8u64 > r.remaining() {
+        fail HistoryError.Corrupt { msg: "effect pre_balances out of bounds" }
+    }
+    let pre_balances: Vec<u64> = Vec.with_capacity<u64>(pre_len)
+    let i: u64 = 0u64
+    while i < pre_len {
+        let .Some(v) = r.u64_le() else { fail HistoryError.Corrupt { msg: "effect pre_balance" } }
+        pre_balances.push(v)
+        i = i + 1u64
+    }
+
+    let .Some(post_len_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "effect post_balances len" } }
+    let post_len: u64 = post_len_u32.to_u64()
+    if post_len > MAX_EFFECT_BALANCES || post_len * 8u64 > r.remaining() {
+        fail HistoryError.Corrupt { msg: "effect post_balances out of bounds" }
+    }
+    let post_balances: Vec<u64> = Vec.with_capacity<u64>(post_len)
+    let j: u64 = 0u64
+    while j < post_len {
+        let .Some(v) = r.u64_le() else { fail HistoryError.Corrupt { msg: "effect post_balance" } }
+        post_balances.push(v)
+        j = j + 1u64
+    }
+
+    let pre_token_balances_json: str = read_len_str(mut r, 4_194_304u64)?
+    let post_token_balances_json: str = read_len_str(mut r, 4_194_304u64)?
+
+    let .Some(has_logs) = r.u8() else { fail HistoryError.Corrupt { msg: "effect logs tag" } }
+    let log_messages: Option<Vec<str>> = if has_logs == 0u8 {
+        .None
+    } else if has_logs == 1u8 {
+        let .Some(lc_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "effect logs count" } }
+        let lc: u64 = lc_u32.to_u64()
+        if lc > MAX_EFFECT_LOGS || lc * 4u64 > r.remaining() {
+            fail HistoryError.Corrupt { msg: "effect logs count exceeds limit" }
+        }
+        let logs: Vec<str> = Vec.with_capacity<str>(lc)
+        let li: u64 = 0u64
+        while li < lc {
+            logs.push(read_len_str(mut r, 65_536u64)?)
+            li = li + 1u64
+        }
+        .Some(logs)
+    } else {
+        fail HistoryError.Corrupt { msg: "invalid effect logs tag" }
+    }
+
+    let inner_instructions_json: Option<str> = read_opt_str(mut r, 4_194_304u64)?
+    let .Some(has_cu) = r.u8() else { fail HistoryError.Corrupt { msg: "effect cu tag" } }
+    let compute_units: Option<u64> = if has_cu == 0u8 {
+        .None
+    } else if has_cu == 1u8 {
+        let .Some(cu) = r.u64_le() else { fail HistoryError.Corrupt { msg: "effect cu val" } }
+        .Some(cu)
+    } else {
+        fail HistoryError.Corrupt { msg: "invalid effect cu tag" }
+    }
+    let return_data_json: Option<str> = read_opt_str(mut r, 1_048_576u64)?
+    let .Some(ver_u8) = r.u8() else { fail HistoryError.Corrupt { msg: "effect verified" } }
+    if r.remaining() != 0u64 {
+        fail HistoryError.Corrupt { msg: "effect trailing bytes" }
+    }
+
+    TxEffect {
+        fee,
+        err_json,
+        pre_balances,
+        post_balances,
+        pre_token_balances_json,
+        post_token_balances_json,
+        log_messages,
+        inner_instructions_json,
+        compute_units,
+        return_data_json,
+        verified: ver_u8 != 0u8,
+    }
+}
+
+priv const EFFECT_SCAN_CHUNK_BYTES: u64 = 1_048_576u64
+priv const MAX_EFFECT_FRAME_BYTES: u64 = MAX_EFFECT_UNCOMPRESSED_BYTES + 1_048_576u64
+
+/// Stream-scans ONLY the unflushed tail `effects.bin[start_offset..]` in bounded 1 MiB chunks
+/// to rebuild in-memory `effects_index` for effects appended after the last `.bsei` flush
+/// (ignoring any corrupt tail). Never truncates valid tails > 128 MiB and reads 0 bytes when
+/// `file_len == start_offset` (millisecond reopen on multi-GB `effects.bin`).
+pub fn scan_effects_tail_from(
+    path: str,
+    start_offset: u64,
+) -> (std.Map<u64, EffectLoc>, u64, u32) needs { std.sys.Fs } fails { HistoryError } {
+    let idx: std.Map<u64, EffectLoc> = std.Map.new<u64, EffectLoc>()
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail io_err_to_history("scan_effects_tail_from exists", e),
+    }
+    if !exists {
+        return (idx, 0u64, 0u32)
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_err_to_history("scan_effects_tail_from open", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail io_err_to_history("scan_effects_tail_from stat", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail HistoryError.Corrupt { msg: "effects.bin is not a regular file" }
+    }
+    let scan_from: u64 = if st.len < start_offset { 0u64 } else { start_offset }
+    if st.len == scan_from {
+        return (idx, scan_from, 0u32)
+    }
+
+    let file_pos: u64 = scan_from
+    let running_crc: u32 = 0u32
+    let compute_crc: bool = scan_from == 0u64
+
+    while file_pos + 56u64 <= st.len {
+        let rem_file: u64 = st.len - file_pos
+        let want: u64 = if rem_file > EFFECT_SCAN_CHUNK_BYTES { EFFECT_SCAN_CHUNK_BYTES } else { rem_file }
+        let chunk_vec: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, file_pos, want)?
+        } catch {
+            e => fail io_err_to_history("scan_effects_tail_from read chunk", e),
+        }
+        let raw: [u8] = chunk_vec.view_of()
+        let n: u64 = raw.len()
+        let pos: u64 = 0u64
+        let hit_corrupt: bool = false
+
+        while pos + 56u64 <= n {
+            if raw[pos] != EFFECT_MAGIC[0]
+                || raw[pos + 1u64] != EFFECT_MAGIC[1]
+                || raw[pos + 2u64] != EFFECT_MAGIC[2]
+                || (raw[pos + 3u64] != EFFECT_MAGIC[3] && raw[pos + 3u64] != EFFECT_GROUP_MAGIC[3])
+            {
+                hit_corrupt = true
+                break
+            }
+            let comp_len: u64 = std.bytes.load_u32_le(raw, pos + 48u64).to_u64()
+            let frame_len: u64 = 52u64 + comp_len + 4u64
+            if frame_len > MAX_EFFECT_FRAME_BYTES || frame_len > st.len - (file_pos + pos) {
+                hit_corrupt = true
+                break
+            }
+            if frame_len > n - pos {
+                // Frame crosses chunk boundary: if we already made progress in this chunk, re-read
+                // from `file_pos + pos` on next outer iteration; if single frame > 1 MiB, read it directly.
+                if pos > 0u64 {
+                    break
+                }
+                let big_vec: Vec<u8> = try {
+                    std.sys.Fs.read_exact_at(fd, file_pos, frame_len)?
+                } catch {
+                    e => fail io_err_to_history("scan_effects_tail_from read large frame", e),
+                }
+                let big: [u8] = big_vec.view_of()
+                let crc_off_b: u64 = 52u64 + comp_len
+                if std.bytes.load_u32_le(big, crc_off_b) != hash.crc32c(big[0u64..crc_off_b]) {
+                    hit_corrupt = true
+                    break
+                }
+                let slot_offset_b: u32 = std.bytes.load_u32_le(big, 4u64)
+                let ranks_b: Vec<u32> = ranks_in_effect_frame(big, 0u64)
+                if ranks_b.is_empty() {
+                    hit_corrupt = true
+                    break
+                }
+                let generation_b: u32 = std.bytes.load_u32_le(big, 12u64)
+                let blockhash_b: codec.Key = try {
+                    codec.Key.from_slice(big, 16u64)?
+                } catch {
+                    _ => {
+                        hit_corrupt = true
+                        break
+                    },
+                }
+                for rank_b in ranks_b {
+                    idx.insert(effect_key(slot_offset_b, rank_b), EffectLoc {
+                        offset: file_pos,
+                        len: frame_len.to_u32(),
+                        generation: generation_b,
+                        blockhash: blockhash_b,
+                    })
+                }
+                if compute_crc {
+                    running_crc = hash.crc32c_update(running_crc, big)
+                }
+                file_pos = file_pos + frame_len
+                pos = 0u64
+                break
+            }
+            let crc_off: u64 = pos + 52u64 + comp_len
+            if std.bytes.load_u32_le(raw, crc_off) != hash.crc32c(raw[pos..crc_off]) {
+                hit_corrupt = true
+                break
+            }
+            let slot_offset: u32 = std.bytes.load_u32_le(raw, pos + 4u64)
+            let ranks: Vec<u32> = ranks_in_effect_frame(raw, pos)
+            if ranks.is_empty() {
+                hit_corrupt = true
+                break
+            }
+            let generation: u32 = std.bytes.load_u32_le(raw, pos + 12u64)
+            let blockhash: codec.Key = try {
+                codec.Key.from_slice(raw, pos + 16u64)?
+            } catch {
+                _ => {
+                    hit_corrupt = true
+                    break
+                },
+            }
+            for rank in ranks {
+                idx.insert(effect_key(slot_offset, rank), EffectLoc {
+                    offset: file_pos + pos,
+                    len: frame_len.to_u32(),
+                    generation,
+                    blockhash,
+                })
+            }
+            pos = pos + frame_len
+        }
+
+        if pos > 0u64 {
+            if compute_crc {
+                running_crc = hash.crc32c_update(running_crc, raw[0u64..pos])
+            }
+            file_pos = file_pos + pos
+        }
+        if hit_corrupt {
+            break
+        }
+        // If we stopped with < 56 bytes left in the final chunk (at EOF), we are done cleanly.
+        if file_pos + 56u64 > st.len {
+            break
+        }
+    }
+
+    let crc: u32 = if compute_crc && file_pos > 0u64 { running_crc } else { 0u32 }
+    (idx, file_pos, crc)
+}
+
+/// Scans `effects.bin` from byte 0 to rebuild the in-memory `effects_index` (ignoring any corrupt tail).
+pub fn scan_effects_index(path: str) -> (std.Map<u64, EffectLoc>, u64, u32) needs { std.sys.Fs } fails { HistoryError } {
+    scan_effects_tail_from(path, 0u64)?
+}
+
+// ============================================================================
+// Closed Address Lookup Tables (`alts.bin`)
+// ============================================================================
+
+pub fn encode_alt_frame(alt_key: codec.Key, keys: Vec<codec.Key>) -> Vec<u8> {
+    let count: u64 = keys.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(44u64 + count * 32u64)
+    out.push_bytes(ALT_MAGIC[0..4])
+    out.push_bytes(alt_key.bytes[0..32])
+    out.push_u32_le(count.to_u32())
+    let i: u64 = 0u64
+    while i < count {
+        out.push_bytes(keys[i].bytes[0..32])
+        i = i + 1u64
+    }
+    let crc: u32 = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn load_alts_file(path: str) -> (std.Map<codec.Key, Vec<codec.Key>>, u64, u32) needs { std.sys.Fs } fails { HistoryError } {
+    let out: std.Map<codec.Key, Vec<codec.Key>> = std.Map.new<codec.Key, Vec<codec.Key>>()
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail io_err_to_history("load_alts_file exists", e),
+    }
+    if !exists {
+        return (out, 0u64, 0u32)
+    }
+    let raw_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, MAX_INDEX_FILE_BYTES)?
+    } catch {
+        e => fail io_err_to_history("load_alts_file read", e),
+    }
+    let raw: [u8] = raw_bytes.view_of()
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    while pos + 44u64 <= n {
+        if raw[pos] != ALT_MAGIC[0]
+            || raw[pos + 1u64] != ALT_MAGIC[1]
+            || raw[pos + 2u64] != ALT_MAGIC[2]
+            || raw[pos + 3u64] != ALT_MAGIC[3]
+        {
+            break
+        }
+        let count: u64 = std.bytes.load_u32_le(raw, pos + 36u64).to_u64()
+        if count > MAX_ALT_KEYS {
+            break
+        }
+        let frame_len: u64 = 40u64 + count * 32u64 + 4u64
+        if frame_len > n - pos {
+            break
+        }
+        let crc_off: u64 = pos + 40u64 + count * 32u64
+        if std.bytes.load_u32_le(raw, crc_off) != hash.crc32c(raw[pos..crc_off]) {
+            break
+        }
+        let alt_key: codec.Key = try {
+            codec.Key.from_slice(raw, pos + 4u64)?
+        } catch {
+            _ => break,
+        }
+        let keys: Vec<codec.Key> = Vec.with_capacity<codec.Key>(count)
+        let i: u64 = 0u64
+        while i < count {
+            let k: codec.Key = try {
+                codec.Key.from_slice(raw, pos + 40u64 + i * 32u64)?
+            } catch {
+                _ => break,
+            }
+            keys.push(k)
+            i = i + 1u64
+        }
+        if keys.len() == count {
+            out.insert(alt_key, move keys)
+        }
+        pos = pos + frame_len
+    }
+    let crc: u32 = if pos > 0u64 { hash.crc32c(raw[0u64..pos]) } else { 0u32 }
+    (out, pos, crc)
+}
+
+// ============================================================================
+// Volume Opening, Tail Recovery, Integrity Verification, & Hard-Link Check
+// ============================================================================
+
+/// Checks regular file existence & length, truncating any uncommitted crash tail `> entry.len`.
+priv fn check_and_truncate_volume_file(
+    vdir: str,
+    entry: safe.FileChecksumEntry,
+) -> str needs { std.sys.Fs } fails { HistoryError } {
+    let fpath: str = std.path.join(vdir, entry.name)
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(fpath)?
+    } catch {
+        e => fail io_err_to_history("verify volume file stat", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail HistoryError.Corrupt { msg: "volume entry is not a regular file: ${fpath}" }
+    }
+    if st.len < entry.len {
+        fail HistoryError.Corrupt { msg: "volume file truncated: ${fpath}" }
+    }
+    // Truncate any uncommitted trailing bytes from an interrupted write!
+    if st.len > entry.len {
+        try {
+            safe.truncate_log_tail(fpath, entry.len)?
+        } catch {
+            e => fail safe_err_to_history("truncate uncommitted volume tail", e),
+        }
+    }
+    fpath
+}
+
+/// Fast O(1) header & tail sanity check for large (> 4 MiB) volume data files (`heads.bin`,
+/// `names.bin`, `bodies.bin`). Per-block CRC32C is verified on every read in `decode_head_record`
+/// and `unpack_block_data`, allowing a 50 GB store to reopen in milliseconds.
+priv fn verify_large_data_file_sanity(
+    fpath: str,
+    name: str,
+    expected_len: u64,
+) needs { std.sys.Fs } fails { HistoryError } {
+    if expected_len == 0u64 {
+        return
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(fpath, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_err_to_history("verify_large_data_file_sanity open", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    if name == "heads.bin" {
+        if expected_len < 12u64 {
+            fail HistoryError.Corrupt { msg: "large heads.bin too short" }
+        }
+        let hdr: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, 0u64, 8u64)?
+        } catch {
+            e => fail io_err_to_history("heads.bin header probe", e),
+        }
+        if hdr[0] != 66u8 || hdr[1] != 72u8 || hdr[2] != 68u8 || hdr[3] != 49u8 { // "BHD1"
+            fail HistoryError.Corrupt { msg: "large heads.bin bad header magic" }
+        }
+        let first_payload_len: u64 = std.bytes.load_u32_le(hdr.view_of(), 4u64).to_u64()
+        if 8u64 + first_payload_len + 4u64 > expected_len {
+            fail HistoryError.Corrupt { msg: "large heads.bin first record out of bounds" }
+        }
+        let _tail: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, expected_len - 4u64, 4u64)?
+        } catch {
+            e => fail io_err_to_history("heads.bin tail probe", e),
+        }
+    } else if name == "bodies.bin" {
+        if expected_len < 4u64 {
+            fail HistoryError.Corrupt { msg: "large bodies.bin too short" }
+        }
+        let hdr: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, 0u64, 4u64)?
+        } catch {
+            e => fail io_err_to_history("bodies.bin header probe", e),
+        }
+        if hdr[0] != ZSTD_FRAME_MAGIC[0]
+            || hdr[1] != ZSTD_FRAME_MAGIC[1]
+            || hdr[2] != ZSTD_FRAME_MAGIC[2]
+            || hdr[3] != ZSTD_FRAME_MAGIC[3]
+        {
+            fail HistoryError.Corrupt { msg: "large bodies.bin bad zstd magic" }
+        }
+        let _tail: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, expected_len - 4u64, 4u64)?
+        } catch {
+            e => fail io_err_to_history("bodies.bin tail probe", e),
+        }
+    } else if name == "names.bin" {
+        if expected_len % 64u64 != 0u64 {
+            fail HistoryError.Corrupt { msg: "large names.bin length not multiple of 64" }
+        }
+        let _hdr: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, 0u64, 64u64)?
+        } catch {
+            e => fail io_err_to_history("names.bin header probe", e),
+        }
+        let _tail: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, expected_len - 64u64, 64u64)?
+        } catch {
+            e => fail io_err_to_history("names.bin tail probe", e),
+        }
+    }
+}
+
+priv fn verify_or_truncate_small_file(
+    vdir: str,
+    entry: safe.FileChecksumEntry,
+) -> Vec<u8> needs { std.sys.Fs } fails { HistoryError } {
+    let fpath: str = check_and_truncate_volume_file(vdir, entry)?
+    try {
+        safe.read_verified(fpath, entry.len, entry.crc32c)?
+    } catch {
+        e => fail safe_err_to_history("verify volume file checksum", e),
+    }
+}
+
+priv fn cleanup_orphan_run_files(vdir: str, desc_files: Vec<safe.FileChecksumEntry>, sealed: bool) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(vdir)?
+    } catch {
+        _ => return,
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name: str = entries[i].name
+        let is_paged: bool = name.ends_with(".bsgi") || name.ends_with(".bsli") || name.ends_with(".bsei")
+        let is_legacy_idx: bool = sealed && (name == "sigs.idx" || name == "lists.idx")
+        if is_paged || is_legacy_idx {
+            let listed: bool = false
+            let j: u64 = 0u64
+            while j < desc_files.len() {
+                if desc_files[j].name == name {
+                    listed = true
+                    break
+                }
+                j = j + 1u64
+            }
+            if !listed {
+                let _ = try { std.sys.Fs.remove(std.path.join(vdir, name))? } catch { _ => {} }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Opens and verifies an existing volume on disk in milliseconds without scanning multi-GB files.
+/// - Small files (`<= 4 MiB`, including delta `sigs.idx`/`lists.idx` and test volumes): full CRC32C check.
+/// - `BSGI`/`BSLI`/`BSEI` files: read ONLY header + page directory + Bloom filter and verify `dir_crc32c`.
+/// - Large (`> 4 MiB`) data files (`heads.bin`, `names.bin`, `bodies.bin`): exact length + header/tail sanity
+///   (per-block CRC32C is verified on every block read).
+/// NEVER fails the whole store: if any core file or descriptor is missing or corrupt, marks
+/// `vol.damaged = true` and returns `.Some(warning_message)`.
+pub fn open_and_verify_volume(root: str, mut vol: VolumeState) -> Option<str> needs { std.sys.Fs } {
+    let vdir: str = volume_dir_path(root, vol.from)
+    let desc_opt: Option<safe.StoreDescriptor> = try {
+        safe.load_descriptor(vdir, "vol.desc")?
+    } catch {
+        e => {
+            vol.damaged = true
+            return .Some("volume vol_${vol.from} descriptor corrupt: ${safe_err_to_history("vol.desc", e)}")
+        },
+    }
+    let desc: safe.StoreDescriptor = match desc_opt {
+        .Some(d) => d,
+        .None => {
+            vol.damaged = true
+            return .Some("volume vol_${vol.from} missing descriptor vol.desc")
+        },
+    }
+    if desc.exact_slot != vol.from {
+        vol.damaged = true
+        return .Some("volume vol_${vol.from} descriptor slot mismatch: got ${desc.exact_slot}")
+    }
+    finish_log_change(vdir, desc.files.view_of())
+
+    let ext_opt: Option<(u64, u64)> = try {
+        .Some(decode_vol_ext(desc.lthash_bytes.view_of())?)
+    } catch {
+        _ => .None,
+    }
+    match ext_opt {
+        .Some((next_run_id, eff_flushed_len)) => {
+            vol.next_run_id = next_run_id
+            vol.effects_flushed_len = eff_flushed_len
+        },
+        .None => {
+            vol.damaged = true
+            return .Some("volume vol_${vol.from} descriptor extension corrupt")
+        },
+    }
+
+    vol.sealed = desc.base_slot != 0u64
+    vol.sig_runs = []
+    vol.list_runs = []
+    vol.effect_runs = []
+    vol.sig_index = std.Map.new<u64, Vec<SigIndexEntry>>()
+    vol.addr_index = std.Map.new<codec.Key, Vec<AddrPosting>>()
+    vol.effects_index = std.Map.new<u64, EffectLoc>()
+    vol.sigs_len = 0u64
+    vol.sigs_crc = 0u32
+    vol.lists_len = 0u64
+    vol.lists_crc = 0u32
+    vol.unflushed_blocks = 0u64
+    vol.unflushed_txs = 0u64
+
+    let saw_heads: bool = false
+    let saw_names: bool = false
+    let saw_bodies: bool = false
+    let saw_sigs_idx: bool = false
+    let saw_lists_idx: bool = false
+    let saw_bsgi: bool = false
+    let saw_bsli: bool = false
+    let bsei_corrupt: bool = false
+
+    let i: u64 = 0u64
+    while i < desc.files.len() {
+        let entry: safe.FileChecksumEntry = desc.files[i]
+        if entry.name == "heads.bin" || entry.name == "names.bin" || entry.name == "bodies.bin" {
+            let ok: bool = try {
+                if entry.len <= FULL_VERIFY_MAX_BYTES {
+                    let _ = verify_or_truncate_small_file(vdir, entry)?
+                } else {
+                    let fpath: str = check_and_truncate_volume_file(vdir, entry)?
+                    verify_large_data_file_sanity(fpath, entry.name, entry.len)?
+                }
+                true
+            } catch {
+                _ => false,
+            }
+            if !ok {
+                vol.damaged = true
+                return .Some("volume vol_${vol.from} file ${entry.name} missing or corrupt")
+            }
+            if entry.name == "heads.bin" {
+                vol.heads_len = entry.len
+                vol.heads_crc = entry.crc32c
+                saw_heads = true
+            } else if entry.name == "names.bin" {
+                vol.names_len = entry.len
+                vol.names_crc = entry.crc32c
+                saw_names = true
+            } else {
+                vol.bodies_len = entry.len
+                vol.bodies_crc = entry.crc32c
+                saw_bodies = true
+            }
+        } else if entry.name == "sigs.idx" {
+            let parsed_sigs: Option<std.Map<u64, Vec<SigIndexEntry>>> = try {
+                let data: Vec<u8> = verify_or_truncate_small_file(vdir, entry)?
+                .Some(decode_sigs_idx(data.view_of())?)
+            } catch {
+                _ => .None,
+            }
+            match parsed_sigs {
+                .Some(m) => {
+                    let tx_cnt: u64 = 0u64
+                    let slots_seen: std.Map<u32, bool> = std.Map.new<u32, bool>()
+                    let svals: [Vec<SigIndexEntry>] = m.values_view()
+                    let svi: u64 = 0u64
+                    while svi < svals.len() {
+                        let list: [SigIndexEntry] = svals[svi].view_of()
+                        tx_cnt = tx_cnt + list.len()
+                        let li: u64 = 0u64
+                        while li < list.len() {
+                            slots_seen.insert(list[li].slot_offset, true)
+                            li = li + 1u64
+                        }
+                        svi = svi + 1u64
+                    }
+                    vol.sig_index = m
+                    vol.sigs_len = entry.len
+                    vol.sigs_crc = entry.crc32c
+                    vol.unflushed_txs = tx_cnt
+                    vol.unflushed_blocks = slots_seen.len()
+                    saw_sigs_idx = true
+                },
+                .None => {
+                    vol.damaged = true
+                    return .Some("volume vol_${vol.from} sigs.idx missing or corrupt")
+                },
+            }
+        } else if entry.name == "lists.idx" {
+            let parsed_lists: Option<std.Map<codec.Key, Vec<AddrPosting>>> = try {
+                let data: Vec<u8> = verify_or_truncate_small_file(vdir, entry)?
+                .Some(decode_lists_idx(data.view_of())?)
+            } catch {
+                _ => .None,
+            }
+            match parsed_lists {
+                .Some(m) => {
+                    vol.addr_index = m
+                    vol.lists_len = entry.len
+                    vol.lists_crc = entry.crc32c
+                    saw_lists_idx = true
+                },
+                .None => {
+                    vol.damaged = true
+                    return .Some("volume vol_${vol.from} lists.idx missing or corrupt")
+                },
+            }
+        } else if entry.name.ends_with(".bsgi") {
+            let meta_opt: Option<PagedSigIndexMeta> = try {
+                let fpath: str = check_and_truncate_volume_file(vdir, entry)?
+                .Some(open_bsgi_meta(fpath, entry.name, entry.len, entry.crc32c)?)
+            } catch {
+                _ => .None,
+            }
+            match meta_opt {
+                .Some(m) => {
+                    vol.sig_runs.push(m)
+                    saw_bsgi = true
+                },
+                .None => {
+                    vol.damaged = true
+                    return .Some("volume vol_${vol.from} paged sig index ${entry.name} missing or corrupt")
+                },
+            }
+        } else if entry.name.ends_with(".bsli") {
+            let meta_opt: Option<PagedListIndexMeta> = try {
+                let fpath: str = check_and_truncate_volume_file(vdir, entry)?
+                .Some(open_bsli_meta(fpath, entry.name, entry.len, entry.crc32c)?)
+            } catch {
+                _ => .None,
+            }
+            match meta_opt {
+                .Some(m) => {
+                    vol.list_runs.push(m)
+                    saw_bsli = true
+                },
+                .None => {
+                    vol.damaged = true
+                    return .Some("volume vol_${vol.from} paged list index ${entry.name} missing or corrupt")
+                },
+            }
+        } else if entry.name.ends_with(".bsei") {
+            if !vol.effects_dropped && !bsei_corrupt {
+                let meta_opt: Option<PagedEffectIndexMeta> = try {
+                    let fpath: str = check_and_truncate_volume_file(vdir, entry)?
+                    .Some(open_bsei_meta(fpath, entry.name, entry.len, entry.crc32c)?)
+                } catch {
+                    _ => .None,
+                }
+                match meta_opt {
+                    .Some(m) => {
+                        vol.effect_runs.push(m)
+                    },
+                    .None => {
+                        // Effects index is non-fatal to blocks; drop ALL stale effect_runs and fall back to scanning effects.bin.
+                        bsei_corrupt = true
+                        vol.effect_runs = []
+                        vol.effects_flushed_len = 0u64
+                    },
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    let has_sig_store: bool = if vol.sealed { saw_bsgi || saw_sigs_idx } else { saw_sigs_idx }
+    let has_list_store: bool = if vol.sealed { saw_bsli || saw_lists_idx } else { saw_lists_idx }
+    if !saw_heads || !saw_names || !saw_bodies || !has_sig_store || !has_list_store {
+        vol.damaged = true
+        return .Some("volume vol_${vol.from} descriptor missing required core files")
+    }
+
+    cleanup_orphan_run_files(vdir, desc.files, vol.sealed)
+
+    // Load optional effects.bin tail after `vol.effects_flushed_len` (0 bytes read if fully indexed in `.bsei`).
+    if !vol.effects_dropped {
+        let eff_path: str = std.path.join(vdir, "effects.bin")
+        let eff_res: Option<(std.Map<u64, EffectLoc>, u64, u32)> = try {
+            .Some(scan_effects_tail_from(eff_path, vol.effects_flushed_len)?)
+        } catch {
+            _ => .None,
+        }
+        match eff_res {
+            .Some((emap, elen, ecrc)) => {
+                if elen < vol.effects_flushed_len {
+                    // effects.bin shrank below indexed prefix; discard stale .bsei runs safely.
+                    vol.effect_runs = []
+                    vol.effects_flushed_len = 0u64
+                }
+                vol.effects_index = emap
+                vol.effects_len = elen
+                vol.effects_crc = ecrc
+            },
+            .None => {},
+        }
+    }
+
+    // Load optional alts.bin.
+    let alts_path: str = std.path.join(vdir, "alts.bin")
+    let alts_res: Option<(std.Map<codec.Key, Vec<codec.Key>>, u64, u32)> = try {
+        .Some(load_alts_file(alts_path)?)
+    } catch {
+        _ => .None,
+    }
+    match alts_res {
+        .Some((amap, alen, acrc)) => {
+            vol.closed_alts = amap
+            vol.alts_len = alen
+            vol.alts_crc = acrc
+        },
+        .None => {},
+    }
+
+    vol.damaged = false
+    .None
+}
+
+/// Computes `(total_bytes, reclaimable_bytes)` for `<root>/vol_<from>/`.
+/// Files with hard-link count `safe.file_link_count(path) > 1` do NOT contribute to `reclaimable_bytes`
+/// because deleting them will not free disk space while another hard link pins the inode.
+pub fn volume_reclaimable_bytes(root: str, from: u64) -> (u64, u64) needs { std.sys.Fs } {
+    let vdir: str = volume_dir_path(root, from)
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(vdir)?
+    } catch {
+        _ => return (0u64, 0u64),
+    }
+    let total: u64 = 0u64
+    let reclaimable: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let fpath: str = std.path.join(vdir, entries[i].name)
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(fpath)?)
+        } catch {
+            _ => .None,
+        }
+        match st_opt {
+            .Some(st) => {
+                if st.kind is std.sys.FileKind.File {
+                    total = total.saturating_add(st.len)
+                    let links: u64 = try {
+                        safe.file_link_count(fpath)?
+                    } catch {
+                        _ => 2u64,
+                    }
+                    if links <= 1u64 {
+                        reclaimable = reclaimable.saturating_add(st.len)
+                    }
+                }
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    (total, reclaimable)
+}

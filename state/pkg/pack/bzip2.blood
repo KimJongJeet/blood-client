@@ -1,0 +1,728 @@
+/// Pure-Blood bzip2 multi-stream decoder (BZh[1-9], canonical Huffman, MTF, RUNA/RUNB,
+/// inverse BWT, optional randomized-bit un-XOR, RLE1 expansion, block & stream CRC-32, strict max_out).
+namespace pack
+
+priv const BZ2_BLOCK_MAGIC_HI: u64 = 0x314159
+priv const BZ2_BLOCK_MAGIC_LO: u64 = 0x265359
+priv const BZ2_EOS_MAGIC_HI: u64 = 0x177245
+priv const BZ2_EOS_MAGIC_LO: u64 = 0x385090
+priv const BZ2_MAX_GROUPS: u64 = 6
+priv const BZ2_MAX_ALPHA: u64 = 258
+priv const BZ2_MAX_CODE_LEN: u64 = 20
+priv const BZ2_GROUP_SIZE: u64 = 50
+priv const BZ2_MAX_SELECTORS: u64 = 18002
+
+/// MSB-first IEEE CRC-32 lookup table (polynomial 0x04C11DB7) used by bzip2.
+priv const BZ2_CRC_TABLE: [u32; 256] = [
+    0x00000000u32, 0x04c11db7u32, 0x09823b6eu32, 0x0d4326d9u32, 0x130476dcu32, 0x17c56b6bu32, 0x1a864db2u32, 0x1e475005u32,
+    0x2608edb8u32, 0x22c9f00fu32, 0x2f8ad6d6u32, 0x2b4bcb61u32, 0x350c9b64u32, 0x31cd86d3u32, 0x3c8ea00au32, 0x384fbdbdu32,
+    0x4c11db70u32, 0x48d0c6c7u32, 0x4593e01eu32, 0x4152fda9u32, 0x5f15adacu32, 0x5bd4b01bu32, 0x569796c2u32, 0x52568b75u32,
+    0x6a1936c8u32, 0x6ed82b7fu32, 0x639b0da6u32, 0x675a1011u32, 0x791d4014u32, 0x7ddc5da3u32, 0x709f7b7au32, 0x745e66cdu32,
+    0x9823b6e0u32, 0x9ce2ab57u32, 0x91a18d8eu32, 0x95609039u32, 0x8b27c03cu32, 0x8fe6dd8bu32, 0x82a5fb52u32, 0x8664e6e5u32,
+    0xbe2b5b58u32, 0xbaea46efu32, 0xb7a96036u32, 0xb3687d81u32, 0xad2f2d84u32, 0xa9ee3033u32, 0xa4ad16eau32, 0xa06c0b5du32,
+    0xd4326d90u32, 0xd0f37027u32, 0xddb056feu32, 0xd9714b49u32, 0xc7361b4cu32, 0xc3f706fbu32, 0xceb42022u32, 0xca753d95u32,
+    0xf23a8028u32, 0xf6fb9d9fu32, 0xfbb8bb46u32, 0xff79a6f1u32, 0xe13ef6f4u32, 0xe5ffeb43u32, 0xe8bccd9au32, 0xec7dd02du32,
+    0x34867077u32, 0x30476dc0u32, 0x3d044b19u32, 0x39c556aeu32, 0x278206abu32, 0x23431b1cu32, 0x2e003dc5u32, 0x2ac12072u32,
+    0x128e9dcfu32, 0x164f8078u32, 0x1b0ca6a1u32, 0x1fcdbb16u32, 0x018aeb13u32, 0x054bf6a4u32, 0x0808d07du32, 0x0cc9cdcau32,
+    0x7897ab07u32, 0x7c56b6b0u32, 0x71159069u32, 0x75d48ddeu32, 0x6b93dddbu32, 0x6f52c06cu32, 0x6211e6b5u32, 0x66d0fb02u32,
+    0x5e9f46bfu32, 0x5a5e5b08u32, 0x571d7dd1u32, 0x53dc6066u32, 0x4d9b3063u32, 0x495a2dd4u32, 0x44190b0du32, 0x40d816bau32,
+    0xaca5c697u32, 0xa864db20u32, 0xa527fdf9u32, 0xa1e6e04eu32, 0xbfa1b04bu32, 0xbb60adfcu32, 0xb6238b25u32, 0xb2e29692u32,
+    0x8aad2b2fu32, 0x8e6c3698u32, 0x832f1041u32, 0x87ee0df6u32, 0x99a95df3u32, 0x9d684044u32, 0x902b669du32, 0x94ea7b2au32,
+    0xe0b41de7u32, 0xe4750050u32, 0xe9362689u32, 0xedf73b3eu32, 0xf3b06b3bu32, 0xf771768cu32, 0xfa325055u32, 0xfef34de2u32,
+    0xc6bcf05fu32, 0xc27dede8u32, 0xcf3ecb31u32, 0xcbffd686u32, 0xd5b88683u32, 0xd1799b34u32, 0xdc3abdedu32, 0xd8fba05au32,
+    0x690ce0eeu32, 0x6dcdfd59u32, 0x608edb80u32, 0x644fc637u32, 0x7a089632u32, 0x7ec98b85u32, 0x738aad5cu32, 0x774bb0ebu32,
+    0x4f040d56u32, 0x4bc510e1u32, 0x46863638u32, 0x42472b8fu32, 0x5c007b8au32, 0x58c1663du32, 0x558240e4u32, 0x51435d53u32,
+    0x251d3b9eu32, 0x21dc2629u32, 0x2c9f00f0u32, 0x285e1d47u32, 0x36194d42u32, 0x32d850f5u32, 0x3f9b762cu32, 0x3b5a6b9bu32,
+    0x0315d626u32, 0x07d4cb91u32, 0x0a97ed48u32, 0x0e56f0ffu32, 0x1011a0fau32, 0x14d0bd4du32, 0x19939b94u32, 0x1d528623u32,
+    0xf12f560eu32, 0xf5ee4bb9u32, 0xf8ad6d60u32, 0xfc6c70d7u32, 0xe22b20d2u32, 0xe6ea3d65u32, 0xeba91bbcu32, 0xef68060bu32,
+    0xd727bbb6u32, 0xd3e6a601u32, 0xdea580d8u32, 0xda649d6fu32, 0xc423cd6au32, 0xc0e2d0ddu32, 0xcda1f604u32, 0xc960ebb3u32,
+    0xbd3e8d7eu32, 0xb9ff90c9u32, 0xb4bcb610u32, 0xb07daba7u32, 0xae3afba2u32, 0xaafbe615u32, 0xa7b8c0ccu32, 0xa379dd7bu32,
+    0x9b3660c6u32, 0x9ff77d71u32, 0x92b45ba8u32, 0x9675461fu32, 0x8832161au32, 0x8cf30badu32, 0x81b02d74u32, 0x857130c3u32,
+    0x5d8a9099u32, 0x594b8d2eu32, 0x5408abf7u32, 0x50c9b640u32, 0x4e8ee645u32, 0x4a4ffbf2u32, 0x470cdd2bu32, 0x43cdc09cu32,
+    0x7b827d21u32, 0x7f436096u32, 0x7200464fu32, 0x76c15bf8u32, 0x68860bfdu32, 0x6c47164au32, 0x61043093u32, 0x65c52d24u32,
+    0x119b4be9u32, 0x155a565eu32, 0x18197087u32, 0x1cd86d30u32, 0x029f3d35u32, 0x065e2082u32, 0x0b1d065bu32, 0x0fdc1becu32,
+    0x3793a651u32, 0x3352bbe6u32, 0x3e119d3fu32, 0x3ad08088u32, 0x2497d08du32, 0x2056cd3au32, 0x2d15ebe3u32, 0x29d4f654u32,
+    0xc5a92679u32, 0xc1683bceu32, 0xcc2b1d17u32, 0xc8ea00a0u32, 0xd6ad50a5u32, 0xd26c4d12u32, 0xdf2f6bcbu32, 0xdbee767cu32,
+    0xe3a1cbc1u32, 0xe760d676u32, 0xea23f0afu32, 0xeee2ed18u32, 0xf0a5bd1du32, 0xf464a0aau32, 0xf9278673u32, 0xfde69bc4u32,
+    0x89b8fd09u32, 0x8d79e0beu32, 0x803ac667u32, 0x84fbdbd0u32, 0x9abc8bd5u32, 0x9e7d9662u32, 0x933eb0bbu32, 0x97ffad0cu32,
+    0xafb010b1u32, 0xab710d06u32, 0xa6322bdfu32, 0xa2f33668u32, 0xbcb4666du32, 0xb8757bdau32, 0xb5365d03u32, 0xb1f740b4u32
+]
+
+/// Standard 512-entry bzip2 randomisation offset table (`BZ2_rNums`).
+priv const BZ2_RNUMS: [u16; 512] = [
+    619u16, 720u16, 127u16, 481u16, 931u16, 816u16, 813u16, 233u16, 566u16, 247u16, 985u16, 724u16, 205u16, 454u16, 863u16, 491u16,
+    741u16, 242u16, 949u16, 214u16, 733u16, 859u16, 335u16, 708u16, 621u16, 574u16, 73u16, 654u16, 730u16, 472u16, 419u16, 436u16,
+    278u16, 496u16, 867u16, 210u16, 399u16, 680u16, 480u16, 51u16, 878u16, 465u16, 811u16, 169u16, 869u16, 675u16, 611u16, 697u16,
+    867u16, 561u16, 862u16, 687u16, 507u16, 283u16, 482u16, 129u16, 807u16, 591u16, 733u16, 623u16, 150u16, 238u16, 59u16, 379u16,
+    684u16, 877u16, 625u16, 169u16, 643u16, 105u16, 170u16, 607u16, 520u16, 932u16, 727u16, 476u16, 693u16, 425u16, 174u16, 647u16,
+    73u16, 122u16, 335u16, 530u16, 442u16, 853u16, 695u16, 249u16, 445u16, 515u16, 909u16, 545u16, 703u16, 919u16, 874u16, 474u16,
+    882u16, 500u16, 594u16, 612u16, 641u16, 801u16, 220u16, 162u16, 819u16, 984u16, 589u16, 513u16, 495u16, 799u16, 161u16, 604u16,
+    958u16, 533u16, 221u16, 400u16, 386u16, 867u16, 600u16, 782u16, 382u16, 596u16, 414u16, 171u16, 516u16, 375u16, 682u16, 485u16,
+    911u16, 276u16, 98u16, 553u16, 163u16, 354u16, 666u16, 933u16, 424u16, 341u16, 533u16, 870u16, 227u16, 730u16, 475u16, 186u16,
+    263u16, 647u16, 537u16, 686u16, 600u16, 224u16, 469u16, 68u16, 770u16, 919u16, 190u16, 373u16, 294u16, 822u16, 808u16, 206u16,
+    184u16, 943u16, 795u16, 384u16, 383u16, 461u16, 404u16, 758u16, 839u16, 887u16, 715u16, 67u16, 618u16, 276u16, 204u16, 918u16,
+    873u16, 777u16, 604u16, 560u16, 951u16, 160u16, 578u16, 722u16, 79u16, 804u16, 96u16, 409u16, 713u16, 940u16, 652u16, 934u16,
+    970u16, 447u16, 318u16, 353u16, 859u16, 672u16, 112u16, 785u16, 645u16, 863u16, 803u16, 350u16, 139u16, 93u16, 354u16, 99u16,
+    820u16, 908u16, 609u16, 772u16, 154u16, 274u16, 580u16, 184u16, 79u16, 626u16, 630u16, 742u16, 653u16, 282u16, 762u16, 623u16,
+    680u16, 81u16, 927u16, 626u16, 789u16, 125u16, 411u16, 521u16, 938u16, 300u16, 821u16, 78u16, 343u16, 175u16, 128u16, 250u16,
+    170u16, 774u16, 972u16, 275u16, 999u16, 639u16, 495u16, 78u16, 352u16, 126u16, 857u16, 956u16, 358u16, 619u16, 580u16, 124u16,
+    737u16, 594u16, 701u16, 612u16, 669u16, 112u16, 134u16, 694u16, 363u16, 992u16, 809u16, 743u16, 168u16, 974u16, 944u16, 375u16,
+    748u16, 52u16, 600u16, 747u16, 642u16, 182u16, 862u16, 81u16, 344u16, 805u16, 988u16, 739u16, 511u16, 655u16, 814u16, 334u16,
+    249u16, 515u16, 897u16, 955u16, 664u16, 981u16, 649u16, 113u16, 974u16, 459u16, 893u16, 228u16, 433u16, 837u16, 553u16, 268u16,
+    926u16, 240u16, 102u16, 654u16, 459u16, 51u16, 686u16, 754u16, 806u16, 760u16, 493u16, 403u16, 415u16, 394u16, 687u16, 700u16,
+    946u16, 670u16, 656u16, 610u16, 738u16, 392u16, 760u16, 799u16, 887u16, 653u16, 978u16, 321u16, 576u16, 617u16, 626u16, 502u16,
+    894u16, 679u16, 243u16, 440u16, 680u16, 879u16, 194u16, 572u16, 640u16, 724u16, 926u16, 56u16, 204u16, 700u16, 707u16, 151u16,
+    457u16, 449u16, 797u16, 195u16, 791u16, 558u16, 945u16, 679u16, 297u16, 59u16, 87u16, 824u16, 713u16, 663u16, 412u16, 693u16,
+    342u16, 606u16, 134u16, 108u16, 571u16, 364u16, 631u16, 212u16, 174u16, 643u16, 304u16, 329u16, 343u16, 97u16, 430u16, 751u16,
+    497u16, 314u16, 983u16, 374u16, 822u16, 928u16, 140u16, 206u16, 73u16, 263u16, 980u16, 736u16, 876u16, 478u16, 430u16, 305u16,
+    170u16, 514u16, 364u16, 692u16, 829u16, 82u16, 855u16, 953u16, 676u16, 246u16, 369u16, 970u16, 294u16, 750u16, 807u16, 827u16,
+    150u16, 790u16, 288u16, 923u16, 804u16, 378u16, 215u16, 828u16, 592u16, 281u16, 565u16, 555u16, 710u16, 82u16, 896u16, 831u16,
+    547u16, 261u16, 524u16, 462u16, 293u16, 465u16, 502u16, 56u16, 661u16, 821u16, 976u16, 991u16, 658u16, 869u16, 905u16, 758u16,
+    745u16, 193u16, 768u16, 550u16, 608u16, 933u16, 378u16, 286u16, 215u16, 979u16, 792u16, 961u16, 61u16, 688u16, 793u16, 644u16,
+    986u16, 403u16, 106u16, 366u16, 905u16, 644u16, 372u16, 567u16, 466u16, 434u16, 645u16, 210u16, 389u16, 550u16, 919u16, 135u16,
+    780u16, 773u16, 635u16, 389u16, 707u16, 100u16, 626u16, 958u16, 165u16, 504u16, 920u16, 176u16, 193u16, 713u16, 857u16, 265u16,
+    203u16, 50u16, 668u16, 108u16, 645u16, 990u16, 626u16, 197u16, 510u16, 357u16, 358u16, 850u16, 858u16, 364u16, 936u16, 638u16
+]
+
+@derive(Copy)
+priv struct BzBitReader {
+    pos: u64
+    buf: u64
+    bits: u64
+}
+
+priv fn bz_bits_new() -> BzBitReader {
+    BzBitReader { pos: 0, buf: 0, bits: 0 }
+}
+
+priv fn bz_bits_refill(mut r: BzBitReader, input: [u8]) {
+    // Keep r.bits <= 63 so (1u64 << r.bits) never shifts by 64.
+    while r.bits <= 55 && r.pos < input.len() {
+        r.buf = (r.buf << 8) | input[r.pos].to_u64()
+        r.pos += 1
+        r.bits += 8
+    }
+}
+
+priv fn bz_read_bits(mut r: BzBitReader, input: [u8], n: u64) -> u64 fails { PackError } {
+    if n == 0 {
+        return 0
+    }
+    if r.bits < n {
+        bz_bits_refill(mut r, input)
+        if r.bits < n {
+            fail PackError.Truncated
+        }
+    }
+    r.bits -= n
+    let val: u64 = r.buf >> r.bits
+    if r.bits == 0 {
+        r.buf = 0
+    } else {
+        r.buf = r.buf & ((1u64 << r.bits) - 1)
+    }
+    val
+}
+
+priv fn bz_read_bit(mut r: BzBitReader, input: [u8]) -> u64 fails { PackError } {
+    if r.bits == 0 {
+        bz_bits_refill(mut r, input)
+        if r.bits == 0 {
+            fail PackError.Truncated
+        }
+    }
+    r.bits -= 1
+    let bit: u64 = (r.buf >> r.bits) & 1
+    if r.bits == 0 {
+        r.buf = 0
+    } else {
+        r.buf = r.buf & ((1u64 << r.bits) - 1)
+    }
+    bit
+}
+
+priv fn bz_align_byte(mut r: BzBitReader) {
+    let drop: u64 = r.bits & 7
+    r.bits -= drop
+    if r.bits == 0 {
+        r.buf = 0
+    } else {
+        r.buf = r.buf & ((1u64 << r.bits) - 1)
+    }
+}
+
+priv fn bz_is_eof(r: BzBitReader, input: [u8]) -> bool {
+    r.bits == 0 && r.pos >= input.len()
+}
+
+priv fn bz_crc_step(crc: u32, byte: u8) -> u32 {
+    let idx: u64 = (((crc >> 24) ^ byte.to_u32()) & 0xFFu32).to_u64()
+    (crc << 8) ^ BZ2_CRC_TABLE[idx]
+}
+
+priv struct BzHuffTable {
+    min_len: u64
+    max_len: u64
+    limit: [i64; 24]
+    base: [i64; 24]
+    perm: [u16; 258]
+}
+
+priv fn bz_huff_empty() -> BzHuffTable {
+    BzHuffTable {
+        min_len: 1
+        max_len: 1
+        limit: [0i64; 24]
+        base: [0i64; 24]
+        perm: [0u16; 258]
+    }
+}
+
+priv fn bz_build_huff(lengths: [u8; 258], alpha_size: u64) -> BzHuffTable fails { PackError } {
+    let min_len: u64 = BZ2_MAX_CODE_LEN + 1
+    let max_len: u64 = 0
+    for i in 0..alpha_size {
+        let l: u64 = lengths[i].to_u64()
+        if l < 1 || l > BZ2_MAX_CODE_LEN {
+            fail PackError.CorruptData { msg: "bzip2 huffman code length out of range" }
+        }
+        if l < min_len { min_len = l }
+        if l > max_len { max_len = l }
+    }
+    let tbl = bz_huff_empty()
+    tbl.min_len = min_len
+    tbl.max_len = max_len
+
+    let pp: u64 = 0
+    for len_val in min_len..=max_len {
+        for sym in 0..alpha_size {
+            if lengths[sym].to_u64() == len_val {
+                tbl.perm[pp] = sym.to_u16()
+                pp += 1
+            }
+        }
+    }
+
+    for i in 0..alpha_size {
+        let l: u64 = lengths[i].to_u64()
+        tbl.base[l + 1] += 1
+    }
+    for i in 1..23 {
+        tbl.base[i] += tbl.base[i - 1]
+    }
+
+    let vec_val: i64 = 0
+    for i in min_len..=max_len {
+        vec_val += tbl.base[i + 1] - tbl.base[i]
+        tbl.limit[i] = vec_val - 1
+        vec_val <<= 1
+    }
+    // Reject oversubscribed canonical Huffman codes (Kraft sum > 1).
+    let max_codes: i64 = 1i64 << max_len.to_i64()
+    if tbl.limit[max_len] + 1 > max_codes {
+        fail PackError.CorruptData { msg: "bzip2 oversubscribed huffman table" }
+    }
+    for i in (min_len + 1)..=max_len {
+        tbl.base[i] = ((tbl.limit[i - 1] + 1) << 1) - tbl.base[i]
+    }
+    tbl
+}
+
+priv fn bz_decode_sym(mut r: BzBitReader, input: [u8], tbl: BzHuffTable, alpha_size: u64) -> u64 fails { PackError } {
+    let zn: u64 = tbl.min_len
+    let zvec: i64 = bz_read_bits(mut r, input, zn)?.to_i64()
+    while zvec > tbl.limit[zn] {
+        zn += 1
+        if zn > tbl.max_len {
+            fail PackError.CorruptData { msg: "bzip2 invalid huffman code" }
+        }
+        let bit: i64 = bz_read_bit(mut r, input)?.to_i64()
+        zvec = (zvec << 1) | bit
+    }
+    let idx: i64 = zvec - tbl.base[zn]
+    if idx < 0 || idx.to_u64() >= alpha_size {
+        fail PackError.CorruptData { msg: "bzip2 huffman symbol out of bounds" }
+    }
+    tbl.perm[idx.to_u64()].to_u64()
+}
+
+priv fn bz_decode_block(mut r: BzBitReader, input: [u8], max_block_size: u64, max_out: u64, mut out: Vec<u8>) -> u32 fails { PackError } {
+    let expected_crc: u32 = bz_read_bits(mut r, input, 32)?.to_u32()
+    let randomised: bool = bz_read_bit(mut r, input)? != 0
+    let orig_ptr: u64 = bz_read_bits(mut r, input, 24)?
+    if orig_ptr >= max_block_size {
+        fail PackError.CorruptData { msg: "bzip2 orig_ptr exceeds block size" }
+    }
+
+    // Two-level 256-bit symbol presence bitmap.
+    let in_use_16: u64 = bz_read_bits(mut r, input, 16)?
+    let seq_to_unseq: [u8; 256] = [0u8; 256]
+    let n_in_use: u64 = 0
+    for i in 0..16 {
+        if ((in_use_16 >> (15 - i)) & 1) != 0 {
+            let sub: u64 = bz_read_bits(mut r, input, 16)?
+            for j in 0..16 {
+                if ((sub >> (15 - j)) & 1) != 0 {
+                    seq_to_unseq[n_in_use] = (i * 16 + j).to_u8()
+                    n_in_use += 1
+                }
+            }
+        }
+    }
+    if n_in_use == 0 {
+        fail PackError.CorruptData { msg: "bzip2 empty symbol map" }
+    }
+    let alpha_size: u64 = n_in_use + 2
+    let eob: u64 = n_in_use + 1
+
+    let n_groups: u64 = bz_read_bits(mut r, input, 3)?
+    if n_groups < 2 || n_groups > BZ2_MAX_GROUPS {
+        fail PackError.CorruptData { msg: "bzip2 invalid huffman group count" }
+    }
+    let n_selectors: u64 = bz_read_bits(mut r, input, 15)?
+    if n_selectors == 0 {
+        fail PackError.CorruptData { msg: "bzip2 zero selectors" }
+    }
+
+    // Read unary MTF selector indices and undo MTF immediately.
+    let stored_selectors: u64 = if n_selectors > BZ2_MAX_SELECTORS { BZ2_MAX_SELECTORS } else { n_selectors }
+    let selectors: Vec<u8> = Vec.with_capacity_u8(stored_selectors)
+    let sel_pos: [u8; 6] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8]
+    for i in 0..n_selectors {
+        let j: u64 = 0
+        while bz_read_bit(mut r, input)? == 1 {
+            j += 1
+            if j >= n_groups {
+                fail PackError.CorruptData { msg: "bzip2 selector index out of range" }
+            }
+        }
+        if i < BZ2_MAX_SELECTORS {
+            let tmp: u8 = sel_pos[j]
+            let k: u64 = j
+            while k > 0 {
+                sel_pos[k] = sel_pos[k - 1]
+                k -= 1
+            }
+            sel_pos[0] = tmp
+            selectors.push(tmp)
+        }
+    }
+
+    // Read delta-coded Huffman bit lengths and build canonical decode tables.
+    let tables: Vec<BzHuffTable> = Vec.with_capacity<BzHuffTable>(n_groups)
+    for _ in 0..n_groups {
+        let lengths: [u8; 258] = [0u8; 258]
+        let curr: i64 = bz_read_bits(mut r, input, 5)?.to_i64()
+        for sym in 0..alpha_size {
+            loop {
+                if curr < 1 || curr > BZ2_MAX_CODE_LEN.to_i64() {
+                    fail PackError.CorruptData { msg: "bzip2 invalid huffman delta length" }
+                }
+                if bz_read_bit(mut r, input)? == 0 {
+                    break
+                }
+                if bz_read_bit(mut r, input)? == 0 {
+                    curr += 1
+                } else {
+                    curr -= 1
+                }
+            }
+            lengths[sym] = curr.to_u8()
+        }
+        tables.push(bz_build_huff(lengths, alpha_size)?)
+    }
+
+    // Decode Huffman stream with RUNA/RUNB and Move-To-Front inverse into BWT last-column buffer.
+    let mtf: [u8; 256] = [0u8; 256]
+    for i in 0..n_in_use {
+        mtf[i] = seq_to_unseq[i]
+    }
+    let unzftab: [u32; 256] = [0u32; 256]
+    let bwt_last: Vec<u8> = []
+
+    let group_no: u64 = 0
+    let group_pos: u64 = BZ2_GROUP_SIZE
+    let cur_table: u64 = selectors[0].to_u64()
+
+    // Read initial symbol.
+    group_pos -= 1
+    let sym: u64 = bz_decode_sym(mut r, input, tables[cur_table], alpha_size)?
+
+    while sym != eob {
+        if sym == 0 || sym == 1 {
+            // Bijective base-2 run length (RUNA = 0, RUNB = 1).
+            let es: u64 = 0
+            let weight: u64 = 1
+            while sym == 0 || sym == 1 {
+                if weight > max_block_size {
+                    fail PackError.CorruptData { msg: "bzip2 run length overflow" }
+                }
+                if sym == 0 {
+                    es += weight
+                } else {
+                    es += weight * 2
+                }
+                if es > max_block_size {
+                    fail PackError.CorruptData { msg: "bzip2 run exceeds block size" }
+                }
+                weight <<= 1
+
+                if group_pos == 0 {
+                    group_no += 1
+                    if group_no >= selectors.len() {
+                        fail PackError.CorruptData { msg: "bzip2 selector stream exhausted" }
+                    }
+                    cur_table = selectors[group_no].to_u64()
+                    group_pos = BZ2_GROUP_SIZE
+                }
+                group_pos -= 1
+                sym = bz_decode_sym(mut r, input, tables[cur_table], alpha_size)?
+            }
+            if es > max_block_size - bwt_last.len() {
+                fail PackError.CorruptData { msg: "bzip2 block exceeds max block size" }
+            }
+            let ch: u8 = mtf[0]
+            unzftab[ch.to_u64()] += es.to_u32()
+            bwt_last.reserve_u8(es)
+            for _ in 0..es {
+                bwt_last.push(ch)
+            }
+        } else {
+            let idx: u64 = sym - 1
+            if idx >= n_in_use {
+                fail PackError.CorruptData { msg: "bzip2 mtf symbol out of bounds" }
+            }
+            if bwt_last.len() >= max_block_size {
+                fail PackError.CorruptData { msg: "bzip2 block exceeds max block size" }
+            }
+            let ch: u8 = mtf[idx]
+            let j: u64 = idx
+            while j > 0 {
+                mtf[j] = mtf[j - 1]
+                j -= 1
+            }
+            mtf[0] = ch
+            unzftab[ch.to_u64()] += 1
+            bwt_last.push(ch)
+
+            if group_pos == 0 {
+                group_no += 1
+                if group_no >= selectors.len() {
+                    fail PackError.CorruptData { msg: "bzip2 selector stream exhausted" }
+                }
+                cur_table = selectors[group_no].to_u64()
+                group_pos = BZ2_GROUP_SIZE
+            }
+            group_pos -= 1
+            sym = bz_decode_sym(mut r, input, tables[cur_table], alpha_size)?
+        }
+    }
+
+    let nblock: u64 = bwt_last.len()
+    if orig_ptr >= nblock {
+        fail PackError.CorruptData { msg: "bzip2 orig_ptr out of block bounds" }
+    }
+
+    // Build LF-mapping table `tt` (high 24 bits = next index, low 8 bits = byte).
+    let cftab: [u32; 257] = [0u32; 257]
+    for i in 0..256 {
+        cftab[i + 1] = cftab[i] + unzftab[i]
+    }
+    let tt: Vec<u32> = Vec.with_capacity<u32>(nblock)
+    for i in 0..nblock {
+        tt.push(bwt_last[i].to_u32())
+    }
+    for i in 0..nblock {
+        let ch_idx: u64 = (tt[i] & 0xFFu32).to_u64()
+        let pos: u64 = cftab[ch_idx].to_u64()
+        cftab[ch_idx] += 1
+        tt[pos] = tt[pos] | (i.to_u32() << 8)
+    }
+
+    // Inverse BWT walk + optional randomisation XOR + RLE1 expansion + CRC-32 + strict max_out.
+    let crc: u32 = 0xFFFF_FFFFu32
+    let tpos: u64 = (tt[orig_ptr] >> 8).to_u64()
+    let r_n_to_go: u64 = 0
+    let r_t_pos: u64 = 0
+    let run_byte: u8 = 0
+    let run_len: u64 = 0
+    let expect_count: bool = false
+
+    for _ in 0..nblock {
+        let entry: u32 = tt[tpos]
+        let b: u8 = (entry & 0xFFu32).to_u8()
+        tpos = (entry >> 8).to_u64()
+
+        if randomised {
+            if r_n_to_go == 0 {
+                r_n_to_go = BZ2_RNUMS[r_t_pos].to_u64()
+                r_t_pos = (r_t_pos + 1) & 511
+            }
+            r_n_to_go -= 1
+            if r_n_to_go == 1 {
+                b = b ^ 1u8
+            }
+        }
+
+        if expect_count {
+            let extra: u64 = b.to_u64()
+            if extra > 0 {
+                if extra > max_out - out.len() {
+                    fail PackError.OutputLimit { limit: max_out }
+                }
+                out.reserve_u8(extra)
+                for _ in 0..extra {
+                    out.push(run_byte)
+                    crc = bz_crc_step(crc, run_byte)
+                }
+            }
+            expect_count = false
+            run_len = 0
+        } else {
+            if out.len() >= max_out {
+                fail PackError.OutputLimit { limit: max_out }
+            }
+            out.push(b)
+            crc = bz_crc_step(crc, b)
+            if run_len == 0 {
+                run_byte = b
+                run_len = 1
+            } else if b == run_byte {
+                run_len += 1
+                if run_len == 4 {
+                    expect_count = true
+                }
+            } else {
+                run_byte = b
+                run_len = 1
+            }
+        }
+    }
+
+    let block_crc: u32 = crc ^ 0xFFFF_FFFFu32
+    if block_crc != expected_crc {
+        fail PackError.CorruptData { msg: "bzip2 block crc mismatch" }
+    }
+    block_crc
+}
+
+/// Decompresses a single or multi-stream bzip2 archive (`BZh[1-9]`) into a `Vec<u8>`,
+/// enforcing block & stream CRC-32 verification and strict `max_out` bounds.
+pub fn bzip2_decompress(input: [u8], max_out: u64) -> Vec<u8> fails { PackError } {
+    if input.len() < 4 {
+        fail PackError.Truncated
+    }
+    let r = bz_bits_new()
+    let out: Vec<u8> = []
+    let streams: u64 = 0
+
+    while !bz_is_eof(r, input) {
+        let b0: u8 = bz_read_bits(mut r, input, 8)?.to_u8()
+        let b1: u8 = bz_read_bits(mut r, input, 8)?.to_u8()
+        let b2: u8 = bz_read_bits(mut r, input, 8)?.to_u8()
+        let b3: u8 = bz_read_bits(mut r, input, 8)?.to_u8()
+        if b0 != 'B' || b1 != 'Z' || b2 != 'h' {
+            fail PackError.CorruptData { msg: "invalid bzip2 stream magic" }
+        }
+        if b3 < '1' || b3 > '9' {
+            fail PackError.CorruptData { msg: "invalid bzip2 block size level" }
+        }
+        let max_block_size: u64 = (b3 - '0').to_u64() * 100_000
+        let stream_crc: u32 = 0
+
+        loop {
+            let magic_hi: u64 = bz_read_bits(mut r, input, 24)?
+            let magic_lo: u64 = bz_read_bits(mut r, input, 24)?
+            if magic_hi == BZ2_BLOCK_MAGIC_HI && magic_lo == BZ2_BLOCK_MAGIC_LO {
+                let block_crc: u32 = bz_decode_block(mut r, input, max_block_size, max_out, mut out)?
+                stream_crc = stream_crc.rotate_left(1u32) ^ block_crc
+            } else if magic_hi == BZ2_EOS_MAGIC_HI && magic_lo == BZ2_EOS_MAGIC_LO {
+                let expected_stream_crc: u32 = bz_read_bits(mut r, input, 32)?.to_u32()
+                if expected_stream_crc != stream_crc {
+                    fail PackError.CorruptData { msg: "bzip2 combined stream crc mismatch" }
+                }
+                bz_align_byte(mut r)
+                streams += 1
+                break
+            } else {
+                fail PackError.CorruptData { msg: "invalid bzip2 block header magic" }
+            }
+        }
+    }
+
+    if streams == 0 {
+        fail PackError.Truncated
+    }
+    out
+}
+
+priv const BZ2_MAX_PENDING_BLOCK_BYTES: u64 = 4_194_304
+
+/// Result of stepping `Bzip2StreamDecoder` by one block.
+@derive(Copy, Eq)
+pub enum Bzip2Step {
+    Produced(u64)
+    NeedMore
+}
+
+/// Incremental block-by-block bzip2 stream decoder (`BZh[1-9]`).
+/// Decodes complete blocks as wire bytes arrive without requiring `BZ2_EOS_MAGIC`,
+/// enabling early-stop prefix reads on multi-gigabyte `.tar.bz2` archives.
+pub struct Bzip2StreamDecoder {
+    pub max_out: u64
+    pub total_out: u64
+    pub streams_done: u64
+    priv buf: Vec<u8>
+    priv r: BzBitReader
+    priv in_stream: bool
+    priv max_block_size: u64
+    priv stream_crc: u32
+}
+
+pub fn Bzip2StreamDecoder.new(max_out: u64) -> Bzip2StreamDecoder {
+    Bzip2StreamDecoder {
+        max_out,
+        total_out: 0,
+        streams_done: 0,
+        buf: [],
+        r: bz_bits_new(),
+        in_stream: false,
+        max_block_size: 0,
+        stream_crc: 0,
+    }
+}
+
+priv fn bz_compact_buf(mut dec: Bzip2StreamDecoder) {
+    if dec.r.pos == 0 {
+        return
+    }
+    if dec.r.pos >= dec.buf.len() {
+        dec.buf.clear()
+        dec.r.pos = 0
+        return
+    }
+    let rem_len: u64 = dec.buf.len() - dec.r.pos
+    let next: Vec<u8> = Vec.with_capacity_u8(rem_len)
+    for i in dec.r.pos..dec.buf.len() {
+        next.push(dec.buf[i])
+    }
+    dec.buf = move next
+    dec.r.pos = 0
+}
+
+pub fn Bzip2StreamDecoder.push_wire(mut dec: Bzip2StreamDecoder, chunk: [u8]) fails { PackError } {
+    if chunk.is_empty() {
+        return
+    }
+    if dec.buf.len().saturating_add(chunk.len()) > BZ2_MAX_PENDING_BLOCK_BYTES {
+        fail PackError.CorruptData { msg: "bzip2 pending block buffer exceeded limit" }
+    }
+    dec.buf.reserve_u8(chunk.len())
+    for i in 0..chunk.len() {
+        dec.buf.push(chunk[i])
+    }
+}
+
+/// Decodes at most one complete bzip2 block from buffered wire bytes into `out`,
+/// verifying per-block CRC-32 and `max_out`. Preserves exact bit-reader state on `NeedMore`.
+pub fn Bzip2StreamDecoder.step_block(mut dec: Bzip2StreamDecoder, mut out: Vec<u8>) -> Bzip2Step fails { PackError } {
+    loop {
+        if !dec.in_stream {
+            if bz_is_eof(dec.r, dec.buf.view_of()) {
+                return Bzip2Step.NeedMore
+            }
+            let saved_r = dec.r
+            let hdr_res = try {
+                let b0: u8 = bz_read_bits(mut dec.r, dec.buf.view_of(), 8)?.to_u8()
+                let b1: u8 = bz_read_bits(mut dec.r, dec.buf.view_of(), 8)?.to_u8()
+                let b2: u8 = bz_read_bits(mut dec.r, dec.buf.view_of(), 8)?.to_u8()
+                let b3: u8 = bz_read_bits(mut dec.r, dec.buf.view_of(), 8)?.to_u8()
+                (b0, b1, b2, b3)
+            }
+            let (b0, b1, b2, b3) = match hdr_res {
+                .Ok(t) => t,
+                .Err(PackError.Truncated) => {
+                    dec.r = saved_r
+                    return Bzip2Step.NeedMore
+                },
+                .Err(e) => fail e,
+            }
+            if b0 != 'B' || b1 != 'Z' || b2 != 'h' {
+                fail PackError.CorruptData { msg: "invalid bzip2 stream magic" }
+            }
+            if b3 < '1' || b3 > '9' {
+                fail PackError.CorruptData { msg: "invalid bzip2 block size level" }
+            }
+            dec.max_block_size = (b3 - '0').to_u64() * 100_000
+            dec.stream_crc = 0
+            dec.in_stream = true
+            bz_compact_buf(mut dec)
+            continue
+        }
+
+        let saved_r = dec.r
+        let saved_out_len: u64 = out.len()
+        let magic_res = try {
+            let hi: u64 = bz_read_bits(mut dec.r, dec.buf.view_of(), 24)?
+            let lo: u64 = bz_read_bits(mut dec.r, dec.buf.view_of(), 24)?
+            (hi, lo)
+        }
+        let (magic_hi, magic_lo) = match magic_res {
+            .Ok(pair) => pair,
+            .Err(PackError.Truncated) => {
+                dec.r = saved_r
+                return Bzip2Step.NeedMore
+            },
+            .Err(e) => fail e,
+        }
+
+        if magic_hi == BZ2_BLOCK_MAGIC_HI && magic_lo == BZ2_BLOCK_MAGIC_LO {
+            let rem_out: u64 = dec.max_out.saturating_sub(dec.total_out)
+            let block_max_out: u64 = saved_out_len.saturating_add(rem_out)
+            let blk_res = try bz_decode_block(
+                mut dec.r,
+                dec.buf.view_of(),
+                dec.max_block_size,
+                block_max_out,
+                mut out,
+            )
+            match blk_res {
+                .Ok(block_crc) => {
+                    dec.stream_crc = dec.stream_crc.rotate_left(1u32) ^ block_crc
+                    let produced: u64 = out.len() - saved_out_len
+                    dec.total_out = dec.total_out.saturating_add(produced)
+                    bz_compact_buf(mut dec)
+                    return Bzip2Step.Produced(produced)
+                },
+                .Err(PackError.Truncated) => {
+                    dec.r = saved_r
+                    while out.len() > saved_out_len {
+                        let _ = try out.pop()
+                    }
+                    return Bzip2Step.NeedMore
+                },
+                .Err(e) => fail e,
+            }
+        } else if magic_hi == BZ2_EOS_MAGIC_HI && magic_lo == BZ2_EOS_MAGIC_LO {
+            let crc_res = try bz_read_bits(mut dec.r, dec.buf.view_of(), 32)
+            let expected_stream_crc: u32 = match crc_res {
+                .Ok(v) => v.to_u32(),
+                .Err(PackError.Truncated) => {
+                    dec.r = saved_r
+                    return Bzip2Step.NeedMore
+                },
+                .Err(e) => fail e,
+            }
+            if expected_stream_crc != dec.stream_crc {
+                fail PackError.CorruptData { msg: "bzip2 combined stream crc mismatch" }
+            }
+            bz_align_byte(mut dec.r)
+            dec.in_stream = false
+            dec.streams_done += 1
+            bz_compact_buf(mut dec)
+            continue
+        } else {
+            fail PackError.CorruptData { msg: "invalid bzip2 block header magic" }
+        }
+    }
+}

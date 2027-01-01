@@ -1,0 +1,77 @@
+/// What a block names through an address table: at once when the table is known, otherwise when the next layer has brought it.
+namespace state_app
+
+test "late names: an address behind the end of a table gets its transactions with the next layer" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("late_names")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let base = 3_000u64
+        let slot = 3_001u64
+        let payer = er_test_key(0x73u8, 1u64)
+        let table = er_test_key(0x73u8, 2u64)
+        let k0 = er_test_key(0x73u8, 10u64)
+        let k1 = er_test_key(0x73u8, 11u64)
+        let k2 = er_test_key(0x73u8, 12u64)
+        let (store, sc, mc, hl, hwl, cl) = er_build_test_env(dir, base - 1u64, [(payer, 1_000_000u64)])?
+        defer sc.release()
+        defer mc.release()
+        defer std.sync.Shared.release_mutex(move hl)
+        defer std.sync.Shared.release_mutex(move hwl)
+        defer std.sync.Shared.release_mutex(move cl)
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: base - 1u64,
+            slot: base,
+            changes: [accounts.AccountChange { key: table, account: .Some(er_make_alt_account([k0, k1])) }],
+            expected_lthash: .None,
+        })?
+        let bh = er_test_key(0x73u8, slot)
+        let sig_known = er_test_sig(slot, 0u32)
+        let sig_late = er_test_sig(slot, 1u32)
+        let raw_known = er_make_v0_alt_tx(sig_known, payer, er_test_key(0x73u8, base), table, 1u8)
+        let raw_late = er_make_v0_alt_tx(sig_late, payer, er_test_key(0x73u8, base), table, 2u8)
+
+        // When the block comes: the first one is named, the second one waits.
+        let before = store.view()
+        let tables: Map<codec.Key, Vec<codec.Key>> = Map.new()
+        let open: Vec<tap.OpenLookup> = []
+        let .Ok(p0) = try codec.parse_transaction(raw_known.view_of()) else { assert false; return }
+        let n0 = name_lookups(p0, before, hl, mut tables, mut open)
+        assert !n0.is_late && n0.writable.len() == 1u64 && n0.writable[0] == k1 && n0.readonly.is_empty() && open.is_empty()
+        let .Ok(p1) = try codec.parse_transaction(raw_late.view_of()) else { assert false; return }
+        let n1 = name_lookups(p1, before, hl, mut tables, mut open)
+        assert n1.is_late && n1.writable.is_empty() && open.len() == 1u64 && open[0].table == table && open[0].indexes == [2u8]
+        hl.with_mutex { mut h =>
+            er_record_block(mut h, slot, base, bh, [(0u32, sig_known, raw_known.clone()), (1u32, sig_late, raw_late.clone())])
+        }
+        cl.with_mutex { mut cm => remember_late_names(mut cm, LateBlock { slot, blockhash: bh, ranks: [1u32] }) }
+        let too_early = cl.with_mutex { mut cm => take_late_names(mut cm, base) }
+        assert too_early.is_empty()
+
+        // The layer of the block brings the longer table.
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: base,
+            slot,
+            changes: [accounts.AccountChange { key: table, account: .Some(er_make_alt_account([k0, k1, k2])) }],
+            expected_lthash: .None,
+        })?
+        let after = store.view()
+        let due = cl.with_mutex { mut cm => take_late_names(mut cm, after.slot()) }
+        assert due.len() == 1u64 && due[0].ranks == [1u32]
+        let none_left = cl.with_mutex { mut cm => take_late_names(mut cm, after.slot()) }
+        assert none_left.is_empty()
+        let .Some(blk) = eng_load_block_offlock(slot, bh, hl) else { assert false; return }
+        let longer: Map<codec.Key, Vec<codec.Key>> = Map.new()
+        let (late, not_named) = late_rows_of(due[0], blk, after, hl, mut longer)
+        assert not_named == 0u64 && late.rows.len() == 1u64 && late.rows[0].0 == k2 && late.rows[0].1 == [1u32]
+        assert put_late_rows([move late], hl, hwl) == 1u64
+        let page = hl.with_mutex { mut h => try h.signatures_for_address_include_unverified(k2, .None, .None, 10u64) }
+        assert page is .Ok(p) && p.entries.len() == 1u64 && p.entries[0].signature == sig_late
+
+        // After a start the blocks behind the last layer are looked through once: the store here knows no table at all yet.
+        let stop = evloop.StopFlag.new()
+        defer stop.release()
+        remember_late_names_of_before(sc, hl, cl, stop)
+        let again = cl.with_mutex { mut cm => take_late_names(mut cm, slot) }
+        assert again.len() == 1u64 && again[0].slot == slot && again[0].ranks == [0u32, 1u32]
+    }
+}

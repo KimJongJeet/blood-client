@@ -1,0 +1,1679 @@
+/// 1,024-shard sorted Base account store (`BSBA` v1).
+///
+/// File layout (`base_<shard:04>_g<gen:08>.bsba`):
+/// - Header (56 bytes):
+///     [0..4]   magic "BSBA"
+///     [4..8]   version u32 LE (= 1)
+///     [8..12]  shard_id u32 LE (0..1023)
+///     [12..16] flags u32 LE (= 0)
+///     [16..24] page_count u64 LE
+///     [24..32] index_offset u64 LE
+///     [32..40] compacted_slot u64 LE
+///     [40..48] compacted_log_seg u64 LE
+///     [48..56] compacted_log_off u64 LE
+/// - Pages region ([56 .. index_offset]):
+///     Each page has a 12-byte envelope:
+///       compression u8 (0 = raw, 1 = pack.lz4_compress_prepended)
+///       reserved [u8; 3]
+///       row_count u32 LE
+///       page_crc32c u32 LE (over header bytes [0..8] + payload bytes)
+///     Followed by raw or LZ4-compressed rows sorted strictly by 32-byte pubkey.
+///     Row layout (NO AppendVec slot stored):
+///       key[32], lamports u64 LE, owner[32], executable u8, rent_epoch u64 LE,
+///       data_len u32 LE, data[data_len]
+/// - Page directory ([index_offset .. file_len - 4]):
+///     page_count * 20 bytes: (first_key_prefix_be u64 LE, offset u64 LE, stored_len u32 LE)
+/// - Footer (4 bytes):
+///     dir_crc32c u32 LE over Header (56 B) + Page Directory.
+namespace accounts
+
+pub const BASE_SHARD_MAGIC: [u8; 4] = [66u8, 83u8, 66u8, 65u8] // "BSBA"
+pub const BASE_SHARD_VERSION: u32 = 1u32
+priv const BASE_HEADER_LEN: u64 = 56u64
+priv const BASE_PAGE_HEADER_LEN: u64 = 12u64
+priv const BASE_DIR_ENTRY_LEN: u64 = 20u64
+priv const BASE_FOOTER_LEN: u64 = 4u64
+priv const BASE_ROW_FIXED_LEN: u64 = 85u64
+priv const BASE_MAX_PAGES_PER_SHARD: u64 = 16_777_216u64
+priv const BASE_MAX_PAGE_STORED_LEN: u64 = 11_000_000u64
+priv const BASE_COMP_RAW: u8 = 0u8
+priv const BASE_COMP_LZ4: u8 = 1u8
+priv const STREAM_FLUSH_BYTES: u64 = 262_144u64
+priv const STREAM_HASH_CHUNK_BYTES: u64 = 262_144u64
+
+/// Compact in-RAM index entry for one sorted page of a Base shard (20 bytes logical).
+@derive(Copy, Eq)
+pub struct BasePageIndexEntry {
+    pub first_key_prefix: u64
+    pub offset: u64
+    pub stored_len: u32
+}
+
+/// In-RAM metadata and page index for one active Base shard file.
+pub struct BaseShardMeta {
+    pub shard: u64
+    pub generation: u64
+    pub file_name: str
+    pub file_len: u64
+    pub compacted_slot: u64
+    pub compacted_log_seg: u64
+    pub compacted_log_off: u64
+    pub checksum: safe.FileChecksumEntry
+    pub pages: Vec<BasePageIndexEntry>
+}
+
+pub fn clone_base_shard_meta(m: BaseShardMeta) -> BaseShardMeta {
+    let pages_copy: Vec<BasePageIndexEntry> = Vec.with_capacity<BasePageIndexEntry>(m.pages.len())
+    let i: u64 = 0u64
+    while i < m.pages.len() {
+        pages_copy.push(m.pages[i])
+        i += 1u64
+    }
+    BaseShardMeta {
+        shard: m.shard,
+        generation: m.generation,
+        file_name: m.file_name.clone(),
+        file_len: m.file_len,
+        compacted_slot: m.compacted_slot,
+        compacted_log_seg: m.compacted_log_seg,
+        compacted_log_off: m.compacted_log_off,
+        checksum: clone_checksum_entry(m.checksum),
+        pages: move pages_copy,
+    }
+}
+
+pub fn clone_checksum_entry(e: safe.FileChecksumEntry) -> safe.FileChecksumEntry {
+    safe.FileChecksumEntry {
+        name: e.name.clone(),
+        len: e.len,
+        crc32c: e.crc32c,
+        blake3: e.blake3,
+    }
+}
+
+pub fn clone_stored_account(a: codec.StoredAccount) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports: a.lamports,
+        owner: a.owner,
+        executable: a.executable,
+        rent_epoch: a.rent_epoch,
+        data: std.slice.to_vec(a.data.view_of()),
+    }
+}
+
+pub fn clone_option_account(a: Option<codec.StoredAccount>) -> Option<codec.StoredAccount> {
+    match a {
+        .Some(acc) => .Some(clone_stored_account(acc)),
+        .None => .None,
+    }
+}
+
+pub fn stored_account_eq(a: codec.StoredAccount, b: codec.StoredAccount) -> bool {
+    if a.lamports != b.lamports
+        || a.owner != b.owner
+        || a.executable != b.executable
+        || a.rent_epoch != b.rent_epoch
+        || a.data.len() != b.data.len()
+    {
+        return false
+    }
+    std.bytes.eq(a.data.view_of(), b.data.view_of())
+}
+
+pub fn option_account_eq(a: Option<codec.StoredAccount>, b: Option<codec.StoredAccount>) -> bool {
+    match a {
+        .Some(xa) => {
+            match b {
+                .Some(xb) => stored_account_eq(xa, xb),
+                .None => false,
+            }
+        },
+        .None => {
+            match b {
+                .Some(_) => false,
+                .None => true,
+            }
+        },
+    }
+}
+
+/// Lexicographical comparison over 32-byte public keys (matches big-endian 256-bit order).
+pub fn compare_keys(a: codec.Key, b: codec.Key) -> std.Ordering {
+    std.bytes.cmp(a.bytes, b.bytes)
+}
+
+/// First 8 bytes of a 32-byte public key interpreted as big-endian `u64`.
+/// Monotonic with `compare_keys`: `a <= b` implies `key_prefix_u64_be(a) <= key_prefix_u64_be(b)`.
+pub fn key_prefix_u64_be(key: codec.Key) -> u64 {
+    std.bytes.load_u64_be(key.bytes, 0u64)
+}
+
+/// Formats `val` as a zero-padded decimal string of at least `width` digits.
+pub fn format_u64_padded(val: u64, width: u64) -> str {
+    let digits: Vec<u8> = Vec.with_capacity<u8>(20u64)
+    let v: u64 = val
+    if v == 0u64 {
+        digits.push(48u8)
+    } else {
+        while v > 0u64 {
+            digits.push((48u64 + (v % 10u64)).to_u8())
+            v = v / 10u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(if digits.len() > width { digits.len() } else { width })
+    let pad: u64 = if width > digits.len() { width - digits.len() } else { 0u64 }
+    let p: u64 = 0u64
+    while p < pad {
+        out.push_byte(48u8)
+        p += 1u64
+    }
+    let i: u64 = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Canonical base shard filename: `base_<shard:04>_g<gen:08>.bsba`.
+pub fn base_shard_filename(shard: u64, generation: u64) -> str {
+    let s_str: str = format_u64_padded(shard, 4u64)
+    let g_str: str = format_u64_padded(generation, 8u64)
+    "base_${s_str}_g${g_str}.bsba"
+}
+
+/// Parses `(shard, generation)` from `base_<shard>_g<gen>.bsba`.
+pub fn parse_base_shard_filename(name: str) -> Option<(u64, u64)> {
+    if !name.starts_with("base_") || !name.ends_with(".bsba") {
+        return .None
+    }
+    let body: str = name[5u64..(name.len() - 5u64)].clone()
+    let sep_pos: u64 = try {
+        body.find("_g")?
+    } catch {
+        std.NotFound => return .None,
+    }
+    let shard_str: str = body[0u64..sep_pos].clone()
+    let gen_str: str = body[(sep_pos + 2u64)..body.len()].clone()
+    if shard_str.len() == 0u64 || gen_str.len() == 0u64 {
+        return .None
+    }
+    let shard: u64 = try {
+        std.num.parse_u64(shard_str)?
+    } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    if shard >= BASE_SHARDS {
+        return .None
+    }
+    let generation: u64 = try {
+        std.num.parse_u64(gen_str)?
+    } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    .Some((shard, generation))
+}
+
+priv fn push_key32(mut out: std.bytes.Bytes, key: codec.Key) {
+    out.push_bytes(key.bytes)
+}
+
+priv fn encode_base_row(mut out: std.bytes.Bytes, key: codec.Key, acc: codec.StoredAccount) fails { AccountsError } {
+    let data_len: u64 = acc.data.len()
+    if data_len > codec.MAX_ACCOUNT_DATA_LEN {
+        fail AccountsError.Corrupt { msg: "account data length exceeds 10 MiB limit" }
+    }
+    push_key32(mut out, key)
+    out.push_u64_le(acc.lamports)
+    push_key32(mut out, acc.owner)
+    out.push_byte(if acc.executable { 1u8 } else { 0u8 })
+    out.push_u64_le(acc.rent_epoch)
+    out.push_u32_le(data_len.to_u32())
+    if data_len > 0u64 {
+        out.push_bytes(acc.data.view_of())
+    }
+}
+
+priv fn decode_base_row_at(raw: [u8], pos: u64) -> (codec.Key, codec.StoredAccount, u64) fails { AccountsError } {
+    let total: u64 = raw.len()
+    if pos > total || total - pos < BASE_ROW_FIXED_LEN {
+        fail AccountsError.Corrupt { msg: "truncated base page row header" }
+    }
+    let key_bytes: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        key_bytes[i] = raw[pos + i]
+        i += 1u64
+    }
+    let lamports: u64 = std.bytes.load_u64_le(raw, pos + 32u64)
+    let owner_bytes: [u8; 32] = [0u8; 32]
+    let j: u64 = 0u64
+    while j < 32u64 {
+        owner_bytes[j] = raw[pos + 40u64 + j]
+        j += 1u64
+    }
+    let exec_byte: u8 = raw[pos + 72u64]
+    if exec_byte > 1u8 {
+        fail AccountsError.Corrupt { msg: "invalid executable flag in base row" }
+    }
+    let rent_epoch: u64 = std.bytes.load_u64_le(raw, pos + 73u64)
+    let data_len: u64 = std.bytes.load_u32_le(raw, pos + 81u64).to_u64()
+    if data_len > codec.MAX_ACCOUNT_DATA_LEN {
+        fail AccountsError.Corrupt { msg: "base row data length exceeds 10 MiB limit" }
+    }
+    let data_start: u64 = pos + BASE_ROW_FIXED_LEN
+    if data_len > total - data_start {
+        fail AccountsError.Corrupt { msg: "truncated base page row payload" }
+    }
+    let data: Vec<u8> = if data_len == 0u64 {
+        Vec.new<u8>()
+    } else {
+        std.slice.to_vec(raw[data_start..(data_start + data_len)])
+    }
+    let acc = codec.StoredAccount {
+        lamports,
+        owner: codec.Key { bytes: owner_bytes },
+        executable: exec_byte == 1u8,
+        rent_epoch,
+        data: move data,
+    }
+    (codec.Key { bytes: key_bytes }, move acc, data_start + data_len)
+}
+
+priv fn finalize_and_append_page(
+    mut file_buf: std.bytes.Bytes,
+    mut pages_idx: Vec<BasePageIndexEntry>,
+    first_key_prefix: u64,
+    row_count: u32,
+    raw_page: [u8],
+) {
+    let page_offset: u64 = file_buf.len()
+    let compressed: Vec<u8> = pack.lz4_compress_prepended(raw_page)
+    let use_lz4: bool = compressed.len() < raw_page.len()
+    let payload_slice: [u8] = if use_lz4 { compressed.view_of() } else { raw_page }
+    let comp_flag: u8 = if use_lz4 { BASE_COMP_LZ4 } else { BASE_COMP_RAW }
+    let hdr_prefix: [u8; 8] = [comp_flag, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    std.bytes.store_u32_le_slice(mut hdr_prefix, 4u64, row_count)
+    let page_crc: u32 = hash.crc32c_update(0u32, hdr_prefix)
+    page_crc = hash.crc32c_update(page_crc, payload_slice)
+
+    file_buf.push_bytes(hdr_prefix)
+    file_buf.push_u32_le(page_crc)
+    file_buf.push_bytes(payload_slice)
+
+    let stored_len: u64 = BASE_PAGE_HEADER_LEN + payload_slice.len()
+    pages_idx.push(BasePageIndexEntry {
+        first_key_prefix,
+        offset: page_offset,
+        stored_len: stored_len.to_u32(),
+    })
+}
+
+priv fn decode_base_page_bytes(page_raw: [u8]) -> (u32, Vec<u8>) fails { AccountsError } {
+    if page_raw.len() < BASE_PAGE_HEADER_LEN {
+        fail AccountsError.Corrupt { msg: "base page shorter than 12-byte header" }
+    }
+    let comp_flag: u8 = page_raw[0]
+    let row_count: u32 = std.bytes.load_u32_le(page_raw, 4u64)
+    let expected_crc: u32 = std.bytes.load_u32_le(page_raw, 8u64)
+    let payload: [u8] = page_raw[BASE_PAGE_HEADER_LEN..page_raw.len()]
+    let actual_crc: u32 = hash.crc32c_update(0u32, page_raw[0u64..8u64])
+    actual_crc = hash.crc32c_update(actual_crc, payload)
+    if actual_crc != expected_crc {
+        fail AccountsError.Corrupt { msg: "base page CRC32C mismatch" }
+    }
+    if page_raw[1] != 0u8 || page_raw[2] != 0u8 || page_raw[3] != 0u8 {
+        fail AccountsError.Corrupt { msg: "non-zero reserved bytes in base page header" }
+    }
+    if row_count == 0u32 {
+        fail AccountsError.Corrupt { msg: "zero row_count in base page header" }
+    }
+    if comp_flag == BASE_COMP_RAW {
+        return (row_count, std.slice.to_vec(payload))
+    }
+    if comp_flag == BASE_COMP_LZ4 {
+        let max_out: u64 = codec.MAX_ACCOUNT_DATA_LEN + BASE_PAGE_BYTES * 2u64
+        let decompressed: Vec<u8> = try {
+            pack.lz4_decompress_prepended(payload, max_out)?
+        } catch {
+            _ => fail AccountsError.Corrupt { msg: "base page LZ4 decompression failed" },
+        }
+        return (row_count, move decompressed)
+    }
+    fail AccountsError.Corrupt { msg: "unknown base page compression flag" }
+}
+
+/// Normalizes incoming rows for a shard: validates shard membership and account data cap,
+/// sorts by key if unsorted, deduplicates keeping the last entry per key, and drops zero-lamport rows.
+priv fn prepare_sorted_live_rows(
+    shard: u64,
+    rows: Vec<(codec.Key, codec.StoredAccount)>,
+) -> Vec<(codec.Key, codec.StoredAccount)> fails { AccountsError } {
+    let n: u64 = rows.len()
+    if n == 0u64 {
+        return Vec.new<(codec.Key, codec.StoredAccount)>()
+    }
+    let need_sort: bool = false
+    let has_dups_or_zero: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let k: codec.Key = rows[i].0
+        if key_shard(k) != shard {
+            fail AccountsError.Corrupt { msg: "row key does not belong to target shard" }
+        }
+        if rows[i].1.data.len() > codec.MAX_ACCOUNT_DATA_LEN {
+            fail AccountsError.Corrupt { msg: "row data exceeds 10 MiB limit" }
+        }
+        if rows[i].1.lamports == 0u64 {
+            has_dups_or_zero = true
+        }
+        if i > 0u64 {
+            match compare_keys(rows[i - 1u64].0, k) {
+                std.Ordering.Less => {},
+                std.Ordering.Equal => { has_dups_or_zero = true },
+                std.Ordering.Greater => { need_sort = true },
+            }
+        }
+        i += 1u64
+    }
+
+    if !need_sort && !has_dups_or_zero {
+        let fast: Vec<(codec.Key, codec.StoredAccount)> = Vec.with_capacity<(codec.Key, codec.StoredAccount)>(n)
+        let k_idx: u64 = 0u64
+        while k_idx < n {
+            fast.push((rows[k_idx].0, clone_stored_account(rows[k_idx].1)))
+            k_idx += 1u64
+        }
+        return fast
+    }
+
+    // Build `(key, original_index)` pairs and sort stably so duplicate keys keep the last entry.
+    let order: Vec<(codec.Key, u64)> = Vec.with_capacity<(codec.Key, u64)>(n)
+    let j: u64 = 0u64
+    while j < n {
+        order.push((rows[j].0, j))
+        j += 1u64
+    }
+    if need_sort {
+        order.sort_by { a, b =>
+            match compare_keys(a.0, b.0) {
+                std.Ordering.Equal => {
+                    if a.1 < b.1 { std.Ordering.Less }
+                    else if a.1 > b.1 { std.Ordering.Greater }
+                    else { std.Ordering.Equal }
+                },
+                other => other,
+            }
+        }
+    }
+
+    let out: Vec<(codec.Key, codec.StoredAccount)> = Vec.with_capacity<(codec.Key, codec.StoredAccount)>(n)
+    let m: u64 = 0u64
+    while m < n {
+        // Advance to the last occurrence of this key.
+        let cur_key: codec.Key = order[m].0
+        while m + 1u64 < n && order[m + 1u64].0 == cur_key {
+            m += 1u64
+        }
+        let orig_idx: u64 = order[m].1
+        if rows[orig_idx].1.lamports > 0u64 {
+            out.push((cur_key, clone_stored_account(rows[orig_idx].1)))
+        }
+        m += 1u64
+    }
+    out
+}
+
+/// Encodes and durably writes a sorted Base shard file (`BSBA` v1) via `safe.write_atomic_durable`.
+/// When `write_empty_marker` is `false` and no live rows remain, returns `Option.None` without creating a file.
+/// When `write_empty_marker` is `true` and no live rows remain, writes a 60-byte empty `BSBA` header+footer
+/// file so the shard's compaction watermark `(compacted_log_seg, compacted_log_off)` persists across restarts.
+pub fn write_base_shard_file(
+    dir: str,
+    shard: u64,
+    generation: u64,
+    compacted_slot: u64,
+    compacted_log_seg: u64,
+    compacted_log_off: u64,
+    rows: Vec<(codec.Key, codec.StoredAccount)>,
+    write_empty_marker: bool,
+) -> Option<BaseShardMeta> needs { std.sys.Fs } fails { AccountsError } {
+    if shard >= BASE_SHARDS {
+        fail AccountsError.Corrupt { msg: "shard index out of range 0..1023" }
+    }
+    let sorted: Vec<(codec.Key, codec.StoredAccount)> = prepare_sorted_live_rows(shard, rows)?
+    if sorted.len() == 0u64 && !write_empty_marker {
+        return .None
+    }
+
+    let file_buf = std.bytes.Bytes.with_capacity(BASE_HEADER_LEN + sorted.len() * 128u64)
+    // Reserve 56-byte header placeholder; patched once pages and index_offset are finalized.
+    let h_pad: u64 = 0u64
+    while h_pad < BASE_HEADER_LEN {
+        file_buf.push_byte(0u8)
+        h_pad += 1u64
+    }
+
+    let pages_idx: Vec<BasePageIndexEntry> = Vec.new<BasePageIndexEntry>()
+    let cur_page = std.bytes.Bytes.with_capacity(BASE_PAGE_BYTES)
+    let cur_rows: u32 = 0u32
+    let cur_first_prefix: u64 = 0u64
+
+    let i: u64 = 0u64
+    let n: u64 = sorted.len()
+    while i < n {
+        let row_key: codec.Key = sorted[i].0
+        let row_size: u64 = BASE_ROW_FIXED_LEN + sorted[i].1.data.len()
+        if cur_rows > 0u32 && cur_page.len() + row_size > BASE_PAGE_BYTES {
+            finalize_and_append_page(mut file_buf, mut pages_idx, cur_first_prefix, cur_rows, cur_page.view_of())
+            cur_page.clear()
+            cur_rows = 0u32
+        }
+        if cur_rows == 0u32 {
+            cur_first_prefix = key_prefix_u64_be(row_key)
+        }
+        encode_base_row(mut cur_page, row_key, sorted[i].1)?
+        cur_rows += 1u32
+        i += 1u64
+    }
+    if cur_rows > 0u32 {
+        finalize_and_append_page(mut file_buf, mut pages_idx, cur_first_prefix, cur_rows, cur_page.view_of())
+    }
+
+    let index_offset: u64 = file_buf.len()
+    let page_count: u64 = pages_idx.len()
+
+    // Write Page Directory.
+    let p: u64 = 0u64
+    while p < page_count {
+        let entry: BasePageIndexEntry = pages_idx[p]
+        file_buf.push_u64_le(entry.first_key_prefix)
+        file_buf.push_u64_le(entry.offset)
+        file_buf.push_u32_le(entry.stored_len)
+        p += 1u64
+    }
+
+    // Materialize mutable byte vec so we can fill in the 56-byte header and compute dir_crc32c.
+    let file_vec: Vec<u8> = std.bytes.Bytes.into_vec(move file_buf)
+    let hdr_slice = file_vec.slice_mut(0u64, BASE_HEADER_LEN)
+    hdr_slice[0] = BASE_SHARD_MAGIC[0]
+    hdr_slice[1] = BASE_SHARD_MAGIC[1]
+    hdr_slice[2] = BASE_SHARD_MAGIC[2]
+    hdr_slice[3] = BASE_SHARD_MAGIC[3]
+    std.bytes.store_u32_le_slice(mut hdr_slice, 4u64, BASE_SHARD_VERSION)
+    std.bytes.store_u32_le_slice(mut hdr_slice, 8u64, shard.to_u32())
+    std.bytes.store_u32_le_slice(mut hdr_slice, 12u64, 0u32)
+    std.bytes.store_u64_le_slice(mut hdr_slice, 16u64, page_count)
+    std.bytes.store_u64_le_slice(mut hdr_slice, 24u64, index_offset)
+    std.bytes.store_u64_le_slice(mut hdr_slice, 32u64, compacted_slot)
+    std.bytes.store_u64_le_slice(mut hdr_slice, 40u64, compacted_log_seg)
+    std.bytes.store_u64_le_slice(mut hdr_slice, 48u64, compacted_log_off)
+
+    // Compute dir_crc32c over Header (56B) + Page Directory.
+    let dir_crc: u32 = hash.crc32c_update(0u32, file_vec.view_of()[0u64..BASE_HEADER_LEN])
+    dir_crc = hash.crc32c_update(dir_crc, file_vec.view_of()[index_offset..file_vec.len()])
+    let crc_bytes: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut crc_bytes, 0u64, dir_crc)
+    file_vec.push(crc_bytes[0])
+    file_vec.push(crc_bytes[1])
+    file_vec.push(crc_bytes[2])
+    file_vec.push(crc_bytes[3])
+
+    let file_name: str = base_shard_filename(shard, generation)
+    let full_path: str = std.path.join(dir, file_name)
+    try {
+        safe.write_atomic_durable(full_path, file_vec.view_of())?
+    } catch {
+        e => fail safe_to_accounts_error("write_base_shard", e),
+    }
+
+    let checksum: safe.FileChecksumEntry = safe.checksum_entry(file_name, file_vec.view_of())
+    let file_len: u64 = file_vec.len()
+    .Some(BaseShardMeta {
+        shard,
+        generation,
+        file_name,
+        file_len,
+        compacted_slot,
+        compacted_log_seg,
+        compacted_log_off,
+        checksum,
+        pages: move pages_idx,
+    })
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_all_at(
+    fd: std.os.Fd,
+    at: u64,
+    bytes: [u8],
+    op: str,
+) needs { std.sys.Fs } fails { AccountsError } {
+    let off: u64 = 0u64
+    let total: u64 = bytes.len()
+    while off < total {
+        let n: u64 = try {
+            std.sys.Fs.write_at(fd, at + off, bytes[off..total])?
+        } catch {
+            e => fail io_to_accounts_error(op, e),
+        }
+        if n == 0u64 {
+            fail AccountsError.Io { msg: "${op}: short write returned 0 bytes" }
+        }
+        off += n
+    }
+}
+
+priv fn encode_base_header(
+    shard: u64,
+    page_count: u64,
+    index_offset: u64,
+    compacted_slot: u64,
+    compacted_log_seg: u64,
+    compacted_log_off: u64,
+) -> [u8; 56] {
+    let hdr: [u8; 56] = [0u8; 56]
+    hdr[0] = BASE_SHARD_MAGIC[0]
+    hdr[1] = BASE_SHARD_MAGIC[1]
+    hdr[2] = BASE_SHARD_MAGIC[2]
+    hdr[3] = BASE_SHARD_MAGIC[3]
+    std.bytes.store_u32_le_slice(mut hdr, 4u64, BASE_SHARD_VERSION)
+    std.bytes.store_u32_le_slice(mut hdr, 8u64, shard.to_u32())
+    std.bytes.store_u32_le_slice(mut hdr, 12u64, 0u32)
+    std.bytes.store_u64_le_slice(mut hdr, 16u64, page_count)
+    std.bytes.store_u64_le_slice(mut hdr, 24u64, index_offset)
+    std.bytes.store_u64_le_slice(mut hdr, 32u64, compacted_slot)
+    std.bytes.store_u64_le_slice(mut hdr, 40u64, compacted_log_seg)
+    std.bytes.store_u64_le_slice(mut hdr, 48u64, compacted_log_off)
+    hdr
+}
+
+/// Streaming sorted Base shard writer (`BSBA` v1).
+/// Keeps only one 16 KiB active page buffer, a bounded 256 KiB staging write buffer,
+/// and the compact 20-byte-per-page directory in RAM — never buffers a whole shard.
+pub struct BaseShardStreamWriter {
+    priv dir: str
+    priv shard: u64
+    priv generation: u64
+    priv compacted_slot: u64
+    priv compacted_log_seg: u64
+    priv compacted_log_off: u64
+    priv file_name: str
+    priv tmp_path: str
+    priv tmp_created: bool
+    priv failed: bool
+    priv flushed_end: u64
+    priv cur_page: std.bytes.Bytes
+    priv cur_rows: u32
+    priv cur_first_prefix: u64
+    priv lz4_scratch: Vec<u8>
+    priv out_buf: std.bytes.Bytes
+    priv pages_idx: Vec<BasePageIndexEntry>
+    priv has_prev_key: bool
+    priv prev_key: codec.Key
+}
+
+pub fn BaseShardStreamWriter.create(
+    dir: str,
+    shard: u64,
+    generation: u64,
+    compacted_slot: u64,
+    compacted_log_seg: u64,
+    compacted_log_off: u64,
+) -> BaseShardStreamWriter needs { std.sys.Fs } fails { AccountsError } {
+    if shard >= BASE_SHARDS {
+        fail AccountsError.Corrupt { msg: "BaseShardStreamWriter.create: shard out of range 0..1023" }
+    }
+    if dir.len() == 0u64 {
+        fail AccountsError.Io { msg: "BaseShardStreamWriter.create: empty directory path" }
+    }
+    let file_name: str = base_shard_filename(shard, generation)
+    let (pid, seq): (i32, u64) = std.sys.Fs.temp_seed(file_name)
+    let tmp_name: str = ".${file_name}.tmp.${pid}.${seq}"
+    let tmp_path: str = std.path.join(dir, tmp_name)
+    BaseShardStreamWriter {
+        dir: dir.clone(),
+        shard,
+        generation,
+        compacted_slot,
+        compacted_log_seg,
+        compacted_log_off,
+        file_name,
+        tmp_path,
+        tmp_created: false,
+        failed: false,
+        flushed_end: BASE_HEADER_LEN,
+        cur_page: std.bytes.Bytes.with_capacity(BASE_PAGE_BYTES),
+        cur_rows: 0u32,
+        cur_first_prefix: 0u64,
+        lz4_scratch: Vec.with_capacity<u8>(BASE_PAGE_BYTES + 256u64),
+        out_buf: std.bytes.Bytes.with_capacity(STREAM_FLUSH_BYTES),
+        pages_idx: Vec.new<BasePageIndexEntry>(),
+        has_prev_key: false,
+        prev_key: codec.Key.zero(),
+    }
+}
+
+priv fn stream_writer_flush_out_buf(
+    mut w: BaseShardStreamWriter,
+) needs { std.sys.Fs } fails { AccountsError } {
+    let pending: u64 = w.out_buf.len()
+    if pending == 0u64 {
+        return
+    }
+    if !w.tmp_created {
+        let fd: std.os.Fd = try {
+            std.sys.Fs.open(w.tmp_path, std.sys.OpenHow.ReadWriteCreateNew)?
+        } catch {
+            e => {
+                w.failed = true
+                fail io_to_accounts_error("BaseShardStreamWriter create temp", e)
+            },
+        }
+        let zero_hdr: [u8; 56] = [0u8; 56]
+        let write_err: Option<AccountsError> = try {
+            write_all_at(fd, 0u64, zero_hdr, "BaseShardStreamWriter write placeholder header")?
+            write_all_at(fd, BASE_HEADER_LEN, w.out_buf.view_of(), "BaseShardStreamWriter write initial pages")?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if write_err is .Some(err) {
+            std.sys.Fs.close_quiet(move fd)
+            let _rm: bool = remove_quiet(w.tmp_path)
+            w.tmp_created = false
+            w.failed = true
+            fail err
+        }
+        try {
+            std.sys.Fs.close(move fd)?
+        } catch {
+            e => {
+                let _rm: bool = remove_quiet(w.tmp_path)
+                w.tmp_created = false
+                w.failed = true
+                fail io_to_accounts_error("BaseShardStreamWriter close initial temp", e)
+            },
+        }
+        w.tmp_created = true
+        w.flushed_end = BASE_HEADER_LEN + pending
+    } else {
+        let fd: std.os.Fd = try {
+            std.sys.Fs.open(w.tmp_path, std.sys.OpenHow.ReadWriteNoFollow)?
+        } catch {
+            e => {
+                let _rm: bool = remove_quiet(w.tmp_path)
+                w.tmp_created = false
+                w.failed = true
+                fail io_to_accounts_error("BaseShardStreamWriter reopen temp", e)
+            },
+        }
+        let write_err: Option<AccountsError> = try {
+            write_all_at(fd, w.flushed_end, w.out_buf.view_of(), "BaseShardStreamWriter append pages")?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if write_err is .Some(err) {
+            std.sys.Fs.close_quiet(move fd)
+            let _rm: bool = remove_quiet(w.tmp_path)
+            w.tmp_created = false
+            w.failed = true
+            fail err
+        }
+        try {
+            std.sys.Fs.close(move fd)?
+        } catch {
+            e => {
+                let _rm: bool = remove_quiet(w.tmp_path)
+                w.tmp_created = false
+                w.failed = true
+                fail io_to_accounts_error("BaseShardStreamWriter close temp", e)
+            },
+        }
+        w.flushed_end += pending
+    }
+    if pending > STREAM_FLUSH_BYTES * 2u64 {
+        w.out_buf = std.bytes.Bytes.with_capacity(STREAM_FLUSH_BYTES)
+    } else {
+        w.out_buf.clear()
+    }
+}
+
+priv fn stream_writer_finalize_page(
+    mut w: BaseShardStreamWriter,
+    allow_disk_flush: bool,
+) needs { std.sys.Fs } fails { AccountsError } {
+    if w.cur_rows == 0u32 {
+        return
+    }
+    if w.pages_idx.len() >= BASE_MAX_PAGES_PER_SHARD {
+        fail AccountsError.Corrupt { msg: "BaseShardStreamWriter: page count exceeds maximum bound" }
+    }
+    let page_offset: u64 = w.flushed_end + w.out_buf.len()
+    let raw_page: [u8] = w.cur_page.view_of()
+    w.lz4_scratch.clear()
+    pack.lz4_compress_prepended_into(raw_page, mut w.lz4_scratch)
+    let use_lz4: bool = w.lz4_scratch.len() < raw_page.len()
+    let payload_slice: [u8] = if use_lz4 { w.lz4_scratch.view_of() } else { raw_page }
+    let comp_flag: u8 = if use_lz4 { BASE_COMP_LZ4 } else { BASE_COMP_RAW }
+    let hdr_prefix: [u8; 8] = [comp_flag, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    std.bytes.store_u32_le_slice(mut hdr_prefix, 4u64, w.cur_rows)
+    let page_crc: u32 = std.hash.crc32c_from(0u32, hdr_prefix)
+    page_crc = std.hash.crc32c_from(page_crc, payload_slice)
+
+    w.out_buf.push_bytes(hdr_prefix)
+    w.out_buf.push_u32_le(page_crc)
+    w.out_buf.push_bytes(payload_slice)
+
+    let stored_len: u64 = BASE_PAGE_HEADER_LEN + payload_slice.len()
+    w.pages_idx.push(BasePageIndexEntry {
+        first_key_prefix: w.cur_first_prefix,
+        offset: page_offset,
+        stored_len: stored_len.to_u32(),
+    })
+
+    if raw_page.len() > BASE_PAGE_BYTES * 2u64 {
+        w.cur_page = std.bytes.Bytes.with_capacity(BASE_PAGE_BYTES)
+        w.lz4_scratch = Vec.with_capacity<u8>(BASE_PAGE_BYTES + 256u64)
+    } else {
+        w.cur_page.clear()
+    }
+    w.cur_rows = 0u32
+
+    if allow_disk_flush && w.out_buf.len() >= STREAM_FLUSH_BYTES {
+        stream_writer_flush_out_buf(mut w)?
+    }
+}
+
+pub fn BaseShardStreamWriter.push_row(
+    mut w: BaseShardStreamWriter,
+    key: codec.Key,
+    move acc: codec.StoredAccount,
+) needs { std.sys.Fs } fails { AccountsError } {
+    if w.failed {
+        fail AccountsError.Corrupt { msg: "BaseShardStreamWriter.push_row: writer failed on prior I/O error" }
+    }
+    if key_shard(key) != w.shard {
+        fail AccountsError.Corrupt { msg: "BaseShardStreamWriter.push_row: row key does not belong to target shard" }
+    }
+    if acc.data.len() > codec.MAX_ACCOUNT_DATA_LEN {
+        fail AccountsError.Corrupt { msg: "BaseShardStreamWriter.push_row: row data exceeds 10 MiB limit" }
+    }
+    if w.has_prev_key {
+        match compare_keys(w.prev_key, key) {
+            std.Ordering.Less => {},
+            std.Ordering.Equal => {
+                fail AccountsError.Corrupt { msg: "BaseShardStreamWriter.push_row: duplicate key (must be strictly ascending)" }
+            },
+            std.Ordering.Greater => {
+                fail AccountsError.Corrupt { msg: "BaseShardStreamWriter.push_row: unsorted key (must be strictly ascending)" }
+            },
+        }
+    }
+
+    if acc.lamports == 0u64 {
+        w.prev_key = key
+        w.has_prev_key = true
+        return
+    }
+    let row_size: u64 = BASE_ROW_FIXED_LEN + acc.data.len()
+    if w.cur_rows > 0u32 && w.cur_page.len() + row_size > BASE_PAGE_BYTES {
+        stream_writer_finalize_page(mut w, true)?
+    }
+    if w.cur_rows == 0u32 {
+        w.cur_first_prefix = key_prefix_u64_be(key)
+    }
+    encode_base_row(mut w.cur_page, key, acc)?
+    w.cur_rows += 1u32
+    w.prev_key = key
+    w.has_prev_key = true
+}
+
+pub fn BaseShardStreamWriter.finish(
+    move w: BaseShardStreamWriter,
+    write_empty_marker: bool,
+) -> Option<BaseShardMeta> needs { std.sys.Fs } fails { AccountsError } {
+    base_stream_writer_finish_impl(move w, write_empty_marker, true)?
+}
+
+/// Bulk-load variant of `finish` for offline `fastload`: skips per-file `fsync` and per-file
+/// `sync_dir` while shards remain unreferenced staged files (caller executes a single `sync_dir`
+/// before atomically installing the durable `state.a`/`state.b` manifest).
+pub fn BaseShardStreamWriter.finish_bulk(
+    move w: BaseShardStreamWriter,
+    write_empty_marker: bool,
+) -> Option<BaseShardMeta> needs { std.sys.Fs } fails { AccountsError } {
+    base_stream_writer_finish_impl(move w, write_empty_marker, false)?
+}
+
+priv fn base_stream_writer_finish_impl(
+    move w: BaseShardStreamWriter,
+    write_empty_marker: bool,
+    sync_each_file: bool,
+) -> Option<BaseShardMeta> needs { std.sys.Fs } fails { AccountsError } {
+    if w.failed {
+        if w.tmp_created {
+            let _rm: bool = remove_quiet(w.tmp_path)
+        }
+        fail AccountsError.Corrupt { msg: "BaseShardStreamWriter.finish: writer failed on prior I/O error" }
+    }
+    let fin_page_err: Option<AccountsError> = try {
+        stream_writer_finalize_page(mut w, false)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    w.lz4_scratch = Vec.new<u8>()
+    if fin_page_err is .Some(err) {
+        if w.tmp_created {
+            let _rm: bool = remove_quiet(w.tmp_path)
+        }
+        fail err
+    }
+
+    let page_count: u64 = w.pages_idx.len()
+    if page_count == 0u64 && !write_empty_marker {
+        if w.tmp_created {
+            let _rm: bool = remove_quiet(w.tmp_path)
+        }
+        return .None
+    }
+
+    let index_offset: u64 = w.flushed_end + w.out_buf.len()
+    let dir_start: u64 = w.out_buf.len()
+    let p: u64 = 0u64
+    while p < page_count {
+        let entry: BasePageIndexEntry = w.pages_idx[p]
+        w.out_buf.push_u64_le(entry.first_key_prefix)
+        w.out_buf.push_u64_le(entry.offset)
+        w.out_buf.push_u32_le(entry.stored_len)
+        p += 1u64
+    }
+
+    let hdr: [u8; 56] = encode_base_header(
+        w.shard,
+        page_count,
+        index_offset,
+        w.compacted_slot,
+        w.compacted_log_seg,
+        w.compacted_log_off,
+    )
+    let dir_crc: u32 = std.hash.crc32c_from(0u32, hdr)
+    dir_crc = std.hash.crc32c_from(dir_crc, w.out_buf.view_of()[dir_start..w.out_buf.len()])
+    w.out_buf.push_u32_le(dir_crc)
+
+    let file_len: u64 = w.flushed_end + w.out_buf.len()
+    let final_path: str = std.path.join(w.dir, w.file_name)
+    let file_crc: u32 = 0u32
+    let file_b3: [u8; 32] = [0u8; 32]
+
+    if !w.tmp_created {
+        // Entire shard fit within a single staging buffer: compute checksums directly in RAM.
+        file_crc = std.hash.crc32c_from(0u32, hdr)
+        file_crc = std.hash.crc32c_from(file_crc, w.out_buf.view_of())
+        let b3 = std.hash.Blake3.new()
+        b3.update(hdr)
+        b3.update(w.out_buf.view_of())
+        file_b3 = b3.finish()
+
+        let fd: std.os.Fd = try {
+            std.sys.Fs.open(w.tmp_path, std.sys.OpenHow.ReadWriteCreateNew)?
+        } catch {
+            e => fail io_to_accounts_error("BaseShardStreamWriter.finish create temp", e),
+        }
+        let op_err: Option<AccountsError> = try {
+            write_all_at(fd, 0u64, hdr, "BaseShardStreamWriter.finish write header")?
+            if w.out_buf.len() > 0u64 {
+                write_all_at(fd, BASE_HEADER_LEN, w.out_buf.view_of(), "BaseShardStreamWriter.finish write body")?
+            }
+            if sync_each_file {
+                try {
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                } catch {
+                    e => fail io_to_accounts_error("BaseShardStreamWriter.finish sync", e),
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if op_err is .Some(err) {
+            std.sys.Fs.close_quiet(move fd)
+            let _rm: bool = remove_quiet(w.tmp_path)
+            fail err
+        }
+        try {
+            std.sys.Fs.close(move fd)?
+        } catch {
+            e => {
+                let _rm: bool = remove_quiet(w.tmp_path)
+                fail io_to_accounts_error("BaseShardStreamWriter.finish close", e)
+            },
+        }
+    } else {
+        // Multi-flush streaming shard: append tail, patch header at offset 0, stream checksums over fd.
+        let fd: std.os.Fd = try {
+            std.sys.Fs.open(w.tmp_path, std.sys.OpenHow.ReadWriteNoFollow)?
+        } catch {
+            e => {
+                let _rm: bool = remove_quiet(w.tmp_path)
+                fail io_to_accounts_error("BaseShardStreamWriter.finish reopen temp", e)
+            },
+        }
+        let op_err: Option<AccountsError> = try {
+            if w.out_buf.len() > 0u64 {
+                write_all_at(fd, w.flushed_end, w.out_buf.view_of(), "BaseShardStreamWriter.finish write tail")?
+            }
+            write_all_at(fd, 0u64, hdr, "BaseShardStreamWriter.finish patch header")?
+            // Release staging buffer before streaming checksum pass.
+            w.out_buf = std.bytes.Bytes.new()
+
+            let read_buf = std.bytes.Bytes.with_capacity(STREAM_HASH_CHUNK_BYTES)
+            let b3 = std.hash.Blake3.new()
+            let crc: u32 = 0u32
+            let pos: u64 = 0u64
+            while pos < file_len {
+                let rem: u64 = file_len - pos
+                let want: u64 = if rem > STREAM_HASH_CHUNK_BYTES { STREAM_HASH_CHUNK_BYTES } else { rem }
+                read_buf.clear()
+                let n: u64 = try {
+                    std.sys.Fs.read_at(fd, pos, want, mut read_buf)?
+                } catch {
+                    e => fail io_to_accounts_error("BaseShardStreamWriter.finish read checksum", e),
+                }
+                if n == 0u64 {
+                    fail AccountsError.Corrupt { msg: "BaseShardStreamWriter.finish: unexpected EOF while hashing" }
+                }
+                crc = std.hash.crc32c_from(crc, read_buf.view_of())
+                b3.update(read_buf.view_of())
+                pos += n
+            }
+            file_crc = crc
+            file_b3 = b3.finish()
+
+            if sync_each_file {
+                try {
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                } catch {
+                    e => fail io_to_accounts_error("BaseShardStreamWriter.finish sync", e),
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if op_err is .Some(err) {
+            std.sys.Fs.close_quiet(move fd)
+            let _rm: bool = remove_quiet(w.tmp_path)
+            fail err
+        }
+        try {
+            std.sys.Fs.close(move fd)?
+        } catch {
+            e => {
+                let _rm: bool = remove_quiet(w.tmp_path)
+                fail io_to_accounts_error("BaseShardStreamWriter.finish close", e)
+            },
+        }
+    }
+
+    try {
+        std.sys.Fs.rename(w.tmp_path, final_path)?
+    } catch {
+        e => {
+            let _rm: bool = remove_quiet(w.tmp_path)
+            fail io_to_accounts_error("BaseShardStreamWriter.finish rename", e)
+        },
+    }
+    if sync_each_file {
+        try {
+            safe.sync_dir(w.dir)?
+        } catch {
+            e => fail safe_to_accounts_error("BaseShardStreamWriter.finish sync_dir", e),
+        }
+    }
+
+    let checksum = safe.FileChecksumEntry {
+        name: w.file_name.clone(),
+        len: file_len,
+        crc32c: file_crc,
+        blake3: file_b3,
+    }
+    .Some(BaseShardMeta {
+        shard: w.shard,
+        generation: w.generation,
+        file_name: w.file_name,
+        file_len,
+        compacted_slot: w.compacted_slot,
+        compacted_log_seg: w.compacted_log_seg,
+        compacted_log_off: w.compacted_log_off,
+        checksum,
+        pages: move w.pages_idx,
+    })
+}
+
+pub fn BaseShardStreamWriter.abort(move w: BaseShardStreamWriter) needs { std.sys.Fs } {
+    if w.tmp_created {
+        let _rm: bool = remove_quiet(w.tmp_path)
+    }
+}
+
+/// Loads a Base shard's header and compact Page Directory on startup without scanning data pages.
+pub fn load_base_shard_index(
+    dir: str,
+    shard: u64,
+    generation: u64,
+    entry: safe.FileChecksumEntry,
+) -> BaseShardMeta needs { std.sys.Fs } fails { AccountsError } {
+    let path: str = std.path.join(dir, entry.name)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_accounts_error("open base shard", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail io_to_accounts_error("stat base shard", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail AccountsError.Corrupt { msg: "base shard is not a regular file" }
+    }
+    if st.len != entry.len {
+        fail AccountsError.Corrupt { msg: "base shard file length mismatch against descriptor" }
+    }
+    if st.len < BASE_HEADER_LEN + BASE_FOOTER_LEN {
+        fail AccountsError.Corrupt { msg: "base shard file truncated below header+footer" }
+    }
+
+    let hdr: Vec<u8> = try {
+        std.sys.Fs.read_exact_at(fd, 0u64, BASE_HEADER_LEN)?
+    } catch {
+        e => fail io_to_accounts_error("read base shard header", e),
+    }
+    let hb: [u8] = hdr.view_of()
+    if hb[0] != BASE_SHARD_MAGIC[0]
+        || hb[1] != BASE_SHARD_MAGIC[1]
+        || hb[2] != BASE_SHARD_MAGIC[2]
+        || hb[3] != BASE_SHARD_MAGIC[3]
+    {
+        fail AccountsError.Corrupt { msg: "base shard bad magic" }
+    }
+    let version: u32 = std.bytes.load_u32_le(hb, 4u64)
+    if version != BASE_SHARD_VERSION {
+        fail AccountsError.Corrupt { msg: "base shard unsupported version" }
+    }
+    let file_shard: u64 = std.bytes.load_u32_le(hb, 8u64).to_u64()
+    if file_shard != shard {
+        fail AccountsError.Corrupt { msg: "base shard id header mismatch" }
+    }
+    let flags: u32 = std.bytes.load_u32_le(hb, 12u64)
+    if flags != 0u32 {
+        fail AccountsError.Corrupt { msg: "base shard unsupported header flags" }
+    }
+    let page_count: u64 = std.bytes.load_u64_le(hb, 16u64)
+    let index_offset: u64 = std.bytes.load_u64_le(hb, 24u64)
+    let compacted_slot: u64 = std.bytes.load_u64_le(hb, 32u64)
+    let compacted_log_seg: u64 = std.bytes.load_u64_le(hb, 40u64)
+    let compacted_log_off: u64 = std.bytes.load_u64_le(hb, 48u64)
+
+    if page_count > BASE_MAX_PAGES_PER_SHARD {
+        fail AccountsError.Corrupt { msg: "base shard page_count exceeds bound" }
+    }
+    let dir_bytes_len: u64 = page_count * BASE_DIR_ENTRY_LEN
+    if index_offset < BASE_HEADER_LEN || index_offset > st.len {
+        fail AccountsError.Corrupt { msg: "base shard index_offset out of bounds" }
+    }
+    if st.len - index_offset != dir_bytes_len + BASE_FOOTER_LEN {
+        fail AccountsError.Corrupt { msg: "base shard page directory length mismatch" }
+    }
+
+    let tail: Vec<u8> = try {
+        std.sys.Fs.read_exact_at(fd, index_offset, dir_bytes_len + BASE_FOOTER_LEN)?
+    } catch {
+        e => fail io_to_accounts_error("read base shard directory", e),
+    }
+    let tb: [u8] = tail.view_of()
+    let expected_crc: u32 = std.bytes.load_u32_le(tb, dir_bytes_len)
+    let computed_crc: u32 = hash.crc32c_update(0u32, hb)
+    computed_crc = hash.crc32c_update(computed_crc, tb[0u64..dir_bytes_len])
+    if computed_crc != expected_crc {
+        fail AccountsError.Corrupt { msg: "base shard directory CRC32C mismatch" }
+    }
+
+    let pages: Vec<BasePageIndexEntry> = Vec.with_capacity<BasePageIndexEntry>(page_count)
+    let prev_prefix: u64 = 0u64
+    let i: u64 = 0u64
+    while i < page_count {
+        let off: u64 = i * BASE_DIR_ENTRY_LEN
+        let prefix: u64 = std.bytes.load_u64_le(tb, off)
+        let page_off: u64 = std.bytes.load_u64_le(tb, off + 8u64)
+        let stored_len: u32 = std.bytes.load_u32_le(tb, off + 16u64)
+        let slen64: u64 = stored_len.to_u64()
+        if i > 0u64 && prefix < prev_prefix {
+            fail AccountsError.Corrupt { msg: "base shard page directory not sorted by key prefix" }
+        }
+        if slen64 < BASE_PAGE_HEADER_LEN || slen64 > BASE_MAX_PAGE_STORED_LEN {
+            fail AccountsError.Corrupt { msg: "base shard page stored_len out of bounds" }
+        }
+        if page_off < BASE_HEADER_LEN || page_off > index_offset || slen64 > index_offset - page_off {
+            fail AccountsError.Corrupt { msg: "base shard page offset out of bounds" }
+        }
+        pages.push(BasePageIndexEntry {
+            first_key_prefix: prefix,
+            offset: page_off,
+            stored_len,
+        })
+        prev_prefix = prefix
+        i += 1u64
+    }
+
+    BaseShardMeta {
+        shard,
+        generation,
+        file_name: entry.name.clone(),
+        file_len: st.len,
+        compacted_slot,
+        compacted_log_seg,
+        compacted_log_off,
+        checksum: clone_checksum_entry(entry),
+        pages: move pages,
+    }
+}
+
+/// Binary searches `pages` for the largest index `i` such that `pages[i].first_key_prefix <= target_prefix`.
+/// Returns `Option.None` if `pages` is empty or `target_prefix < pages[0].first_key_prefix`.
+priv fn find_candidate_page(pages: [BasePageIndexEntry], target_prefix: u64) -> Option<u64> {
+    let n: u64 = pages.len()
+    if n == 0u64 || target_prefix < pages[0].first_key_prefix {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n - 1u64
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo + 1u64) / 2u64
+        if pages[mid].first_key_prefix <= target_prefix {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    .Some(lo)
+}
+
+/// Returns the minimal inclusive page index range `[lo_page ..= hi_page]` that can contain
+/// keys with 8-byte big-endian prefix `prefix8`.
+/// In the normal non-colliding case `lo_page == hi_page` (a single 16 KiB `pread`).
+priv fn find_prefix8_page_range(pages: [BasePageIndexEntry], prefix8: u64) -> Option<(u64, u64)> {
+    let hi_page: u64 = match find_candidate_page(pages, prefix8) {
+        .Some(idx) => idx,
+        .None => return .None,
+    }
+    let lo_page: u64 = hi_page
+    while lo_page > 0u64 && pages[lo_page].first_key_prefix == prefix8 {
+        lo_page -= 1u64
+    }
+    .Some((lo_page, hi_page))
+}
+
+/// Validates a row header at `pos` inside decoded page bytes `raw` and returns the byte offset
+/// of the next row without allocating a `Vec<u8>` for the account payload.
+priv fn validate_and_next_row_pos(raw: [u8], pos: u64) -> u64 fails { AccountsError } {
+    let total: u64 = raw.len()
+    if pos > total || total - pos < BASE_ROW_FIXED_LEN {
+        fail AccountsError.Corrupt { msg: "truncated base page row header" }
+    }
+    let exec_byte: u8 = raw[pos + 72u64]
+    if exec_byte > 1u8 {
+        fail AccountsError.Corrupt { msg: "invalid executable flag in base row" }
+    }
+    let data_len: u64 = std.bytes.load_u32_le(raw, pos + 81u64).to_u64()
+    if data_len > codec.MAX_ACCOUNT_DATA_LEN {
+        fail AccountsError.Corrupt { msg: "base row data length exceeds 10 MiB limit" }
+    }
+    let data_start: u64 = pos + BASE_ROW_FIXED_LEN
+    if data_len > total - data_start {
+        fail AccountsError.Corrupt { msg: "truncated base page row payload" }
+    }
+    data_start + data_len
+}
+
+/// Searches one decoded base page for `target_key` without allocating payloads for non-matching rows.
+/// Returns `(Option<StoredAccount>, target_before_first_key)`.
+priv fn search_decoded_page(
+    row_count: u32,
+    raw: [u8],
+    target_key: codec.Key,
+) -> (Option<codec.StoredAccount>, bool) fails { AccountsError } {
+    let pos: u64 = 0u64
+    let r: u32 = 0u32
+    let rc: u32 = row_count
+    let before_first: bool = false
+    while r < rc {
+        let next_pos: u64 = validate_and_next_row_pos(raw, pos)?
+        match std.bytes.cmp(raw[pos..(pos + 32u64)], target_key.bytes) {
+            std.Ordering.Equal => {
+                let (_k, acc, _end): (codec.Key, codec.StoredAccount, u64) = decode_base_row_at(raw, pos)?
+                if acc.lamports == 0u64 {
+                    return (.None, false)
+                }
+                return (.Some(move acc), false)
+            },
+            std.Ordering.Greater => {
+                if r == 0u32 {
+                    before_first = true
+                }
+                return (.None, before_first)
+            },
+            std.Ordering.Less => {},
+        }
+        pos = next_pos
+        r += 1u32
+    }
+    if pos != raw.len() {
+        fail AccountsError.Corrupt { msg: "trailing garbage bytes in base page" }
+    }
+    (.None, false)
+}
+
+@derive(Copy)
+priv struct PrefixPageRange {
+    lo: u64
+    hi: u64
+    prefix: u64
+}
+
+@derive(Copy)
+priv struct KeyPageRange {
+    lo: u64
+    hi: u64
+    key: codec.Key
+    out_idx: u64
+}
+
+/// Looks up all live accounts matching `prefix8` directly in one `BSBA` shard using binary search
+/// on `meta.pages` (normally ONE 16 KiB `pread`, stepping across page boundaries on 8-byte prefix collisions).
+pub fn base_shard_get_by_prefix8(
+    dir: str,
+    meta: BaseShardMeta,
+    prefix8: u64,
+) -> Vec<(codec.Key, codec.StoredAccount)> needs { std.sys.Fs } fails { AccountsError } {
+    let one: [u64; 1] = [prefix8]
+    base_shard_get_many_by_prefix8(dir, meta, one)?
+}
+
+/// Looks up all live accounts matching any 8-byte prefix in `sorted_prefixes` within one `BSBA` shard.
+/// Opens the shard FD once and `pread`s + LZ4-decodes each candidate 16 KiB page at most once.
+pub fn base_shard_get_many_by_prefix8(
+    dir: str,
+    meta: BaseShardMeta,
+    sorted_prefixes: [u64],
+) -> Vec<(codec.Key, codec.StoredAccount)> needs { std.sys.Fs } fails { AccountsError } {
+    let out: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+    let pn: u64 = sorted_prefixes.len()
+    if pn == 0u64 || meta.pages.len() == 0u64 {
+        return out
+    }
+
+    // Check if caller's slice is already strictly sorted and unique; normalize defensively if not.
+    let need_norm: bool = false
+    let ci: u64 = 1u64
+    while ci < pn {
+        if sorted_prefixes[ci] <= sorted_prefixes[ci - 1u64] {
+            need_norm = true
+            break
+        }
+        ci += 1u64
+    }
+
+    let pages_view: [BasePageIndexEntry] = meta.pages.view_of()
+    let ranges: Vec<PrefixPageRange> = Vec.with_capacity<PrefixPageRange>(pn)
+    if !need_norm {
+        let i: u64 = 0u64
+        while i < pn {
+            let pref: u64 = sorted_prefixes[i]
+            if (pref >> 54u64) == meta.shard {
+                if find_prefix8_page_range(pages_view, pref) is .Some((lo, hi)) {
+                    ranges.push(PrefixPageRange { lo, hi, prefix: pref })
+                }
+            }
+            i += 1u64
+        }
+    } else {
+        let norm: Vec<u64> = Vec.with_capacity<u64>(pn)
+        let i: u64 = 0u64
+        while i < pn {
+            let pref: u64 = sorted_prefixes[i]
+            if (pref >> 54u64) == meta.shard {
+                norm.push(pref)
+            }
+            i += 1u64
+        }
+        norm.sort_u64()
+        let j: u64 = 0u64
+        while j < norm.len() {
+            let pref: u64 = norm[j]
+            if j == 0u64 || pref != norm[j - 1u64] {
+                if find_prefix8_page_range(pages_view, pref) is .Some((lo, hi)) {
+                    ranges.push(PrefixPageRange { lo, hi, prefix: pref })
+                }
+            }
+            j += 1u64
+        }
+    }
+
+    if ranges.len() == 0u64 {
+        return out
+    }
+
+    let path: str = std.path.join(dir, meta.file_name)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_accounts_error("open base shard for prefix8 batch", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    // Monotonic sweep over union of `[lo..=hi]` page ranges: each page is read & decoded AT MOST ONCE.
+    let rn: u64 = ranges.len()
+    let page_idx: u64 = ranges[0].lo
+    let r_start: u64 = 0u64
+    let r_end: u64 = 0u64
+    while r_start < rn {
+        if page_idx < ranges[r_start].lo {
+            page_idx = ranges[r_start].lo
+        }
+        while r_end < rn && ranges[r_end].lo <= page_idx {
+            r_end += 1u64
+        }
+
+        let pe: BasePageIndexEntry = meta.pages[page_idx]
+        let raw_page: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, pe.offset, pe.stored_len.to_u64())?
+        } catch {
+            e => fail io_to_accounts_error("pread base shard prefix8 page", e),
+        }
+        let (row_count, decoded): (u32, Vec<u8>) = decode_base_page_bytes(raw_page.view_of())?
+        let dec_view: [u8] = decoded.view_of()
+
+        let pos: u64 = 0u64
+        let r: u32 = 0u32
+        let target_idx: u64 = r_start
+        let stopped_early: bool = false
+        while r < row_count {
+            let next_pos: u64 = validate_and_next_row_pos(dec_view, pos)?
+            let row_prefix: u64 = std.bytes.load_u64_be(dec_view, pos)
+            while target_idx < r_end && ranges[target_idx].prefix < row_prefix {
+                target_idx += 1u64
+            }
+            if target_idx >= r_end {
+                stopped_early = true
+                break
+            }
+            if ranges[target_idx].prefix == row_prefix {
+                let (k, acc, _end): (codec.Key, codec.StoredAccount, u64) = decode_base_row_at(dec_view, pos)?
+                if acc.lamports > 0u64 {
+                    out.push((k, move acc))
+                }
+            }
+            pos = next_pos
+            r += 1u32
+        }
+        if !stopped_early && pos != dec_view.len() {
+            fail AccountsError.Corrupt { msg: "trailing garbage bytes in base page" }
+        }
+
+        page_idx += 1u64
+        while r_start < rn && ranges[r_start].hi < page_idx {
+            r_start += 1u64
+        }
+    }
+    out
+}
+
+/// Batch-reads exact keys belonging to `meta.shard` (`sorted_keys` must be sorted by `compare_keys`),
+/// opening the shard FD once and decoding each needed 16 KiB page at most once.
+pub fn base_shard_get_many_keys(
+    dir: str,
+    meta: BaseShardMeta,
+    sorted_keys: [(codec.Key, u64)],
+    mut out: Vec<Option<codec.StoredAccount>>,
+) needs { std.sys.Fs } fails { AccountsError } {
+    let kn: u64 = sorted_keys.len()
+    if kn == 0u64 || meta.pages.len() == 0u64 {
+        return
+    }
+    let pages_view: [BasePageIndexEntry] = meta.pages.view_of()
+    let ranges: Vec<KeyPageRange> = Vec.with_capacity<KeyPageRange>(kn)
+    let i: u64 = 0u64
+    while i < kn {
+        let (k, out_idx): (codec.Key, u64) = sorted_keys[i]
+        let pref: u64 = key_prefix_u64_be(k)
+        if find_prefix8_page_range(pages_view, pref) is .Some((lo, hi)) {
+            ranges.push(KeyPageRange { lo, hi, key: k, out_idx })
+        }
+        i += 1u64
+    }
+    if ranges.len() == 0u64 {
+        return
+    }
+
+    let path: str = std.path.join(dir, meta.file_name)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_accounts_error("open base shard for batch get_many", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let rn: u64 = ranges.len()
+    let page_idx: u64 = ranges[0].lo
+    let r_start: u64 = 0u64
+    let r_end: u64 = 0u64
+    while r_start < rn {
+        if page_idx < ranges[r_start].lo {
+            page_idx = ranges[r_start].lo
+        }
+        while r_end < rn && ranges[r_end].lo <= page_idx {
+            r_end += 1u64
+        }
+
+        let pe: BasePageIndexEntry = meta.pages[page_idx]
+        let raw_page: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, pe.offset, pe.stored_len.to_u64())?
+        } catch {
+            e => fail io_to_accounts_error("pread base shard batch get_many page", e),
+        }
+        let (row_count, decoded): (u32, Vec<u8>) = decode_base_page_bytes(raw_page.view_of())?
+        let dec_view: [u8] = decoded.view_of()
+
+        let pos: u64 = 0u64
+        let r: u32 = 0u32
+        let target_idx: u64 = r_start
+        let stopped_early: bool = false
+        while r < row_count {
+            let next_pos: u64 = validate_and_next_row_pos(dec_view, pos)?
+            let row_key_slice: [u8] = dec_view[pos..(pos + 32u64)]
+            while target_idx < r_end && (std.bytes.cmp(ranges[target_idx].key.bytes, row_key_slice) is std.Ordering.Less) {
+                target_idx += 1u64
+            }
+            if target_idx >= r_end {
+                stopped_early = true
+                break
+            }
+            if std.bytes.eq(ranges[target_idx].key.bytes, row_key_slice) {
+                let (k, acc, _end): (codec.Key, codec.StoredAccount, u64) = decode_base_row_at(dec_view, pos)?
+                if acc.lamports > 0u64 {
+                    let first_slot: u64 = ranges[target_idx].out_idx
+                    target_idx += 1u64
+                    while target_idx < r_end && ranges[target_idx].key == k {
+                        out[ranges[target_idx].out_idx] = .Some(clone_stored_account(acc))
+                        target_idx += 1u64
+                    }
+                    out[first_slot] = .Some(move acc)
+                } else {
+                    while target_idx < r_end && ranges[target_idx].key == k {
+                        target_idx += 1u64
+                    }
+                }
+                if target_idx >= r_end {
+                    stopped_early = true
+                    break
+                }
+            }
+            pos = next_pos
+            r += 1u32
+        }
+        if !stopped_early && pos != dec_view.len() {
+            fail AccountsError.Corrupt { msg: "trailing garbage bytes in base page" }
+        }
+
+        page_idx += 1u64
+        while r_start < rn && ranges[r_start].hi < page_idx {
+            r_start += 1u64
+        }
+    }
+}
+
+/// Point lookup of `key` in a Base shard using compact in-RAM page index -> ONE `pread` (`read_exact_at`).
+/// Handles exact prefix boundary tie-breaking if consecutive pages share an identical 8-byte key prefix.
+pub fn base_shard_get(
+    dir: str,
+    meta: BaseShardMeta,
+    key: codec.Key,
+) -> Option<codec.StoredAccount> needs { std.sys.Fs } fails { AccountsError } {
+    let target_prefix: u64 = key_prefix_u64_be(key)
+    let page_idx: u64 = match find_candidate_page(meta.pages.view_of(), target_prefix) {
+        .Some(idx) => idx,
+        .None => return .None,
+    }
+
+    let path: str = std.path.join(dir, meta.file_name)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_accounts_error("open base shard for get", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let cur: u64 = page_idx
+    while true {
+        let pe: BasePageIndexEntry = meta.pages[cur]
+        let raw_page: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, pe.offset, pe.stored_len.to_u64())?
+        } catch {
+            e => fail io_to_accounts_error("pread base shard page", e),
+        }
+        let (row_count, decoded): (u32, Vec<u8>) = decode_base_page_bytes(raw_page.view_of())?
+        let (found, before_first): (Option<codec.StoredAccount>, bool) =
+            search_decoded_page(row_count, decoded.view_of(), key)?
+        if found is .Some(_) {
+            return found
+        }
+        // Only step left when `key` preceded page `cur`'s first key AND page `cur` shared
+        // the exact same 8-byte prefix (can only happen on 8-byte prefix collisions across page boundary).
+        if !before_first || pe.first_key_prefix != target_prefix || cur == 0u64 {
+            return .None
+        }
+        cur -= 1u64
+    }
+    .None
+}
+
+/// Streams every row of a Base shard in sorted key order, reading one 16 KB page at a time.
+pub fn base_shard_for_each(
+    dir: str,
+    meta: BaseShardMeta,
+    visit: (codec.Key, codec.StoredAccount) -> () fails E,
+) needs { std.sys.Fs } fails { AccountsError, E } {
+    if meta.pages.len() == 0u64 {
+        return
+    }
+    let path: str = std.path.join(dir, meta.file_name)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_accounts_error("open base shard for scan", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let p: u64 = 0u64
+    let page_count: u64 = meta.pages.len()
+    while p < page_count {
+        let pe: BasePageIndexEntry = meta.pages[p]
+        let raw_page: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, pe.offset, pe.stored_len.to_u64())?
+        } catch {
+            e => fail io_to_accounts_error("pread base shard scan page", e),
+        }
+        let (row_count, decoded): (u32, Vec<u8>) = decode_base_page_bytes(raw_page.view_of())?
+        let dec_view: [u8] = decoded.view_of()
+        let pos: u64 = 0u64
+        let r: u32 = 0u32
+        while r < row_count {
+            let (k, acc, next_pos): (codec.Key, codec.StoredAccount, u64) = decode_base_row_at(dec_view, pos)?
+            visit(k, acc)?
+            pos = next_pos
+            r += 1u32
+        }
+        if pos != dec_view.len() {
+            fail AccountsError.Corrupt { msg: "trailing bytes in scanned base page" }
+        }
+        p += 1u64
+    }
+}
+
+/// Streams every row of a Base shard in sorted key order, moving ownership of each decoded
+/// `StoredAccount` directly into `visit` (zero per-row clone during streaming compaction).
+pub fn base_shard_for_each_owned(
+    dir: str,
+    meta: BaseShardMeta,
+    visit: (codec.Key, move codec.StoredAccount) -> () fails E,
+) needs { std.sys.Fs } fails { AccountsError, E } {
+    if meta.pages.len() == 0u64 {
+        return
+    }
+    let path: str = std.path.join(dir, meta.file_name)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_accounts_error("open base shard for owned scan", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let p: u64 = 0u64
+    let page_count: u64 = meta.pages.len()
+    while p < page_count {
+        let pe: BasePageIndexEntry = meta.pages[p]
+        let raw_page: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, pe.offset, pe.stored_len.to_u64())?
+        } catch {
+            e => fail io_to_accounts_error("pread base shard owned scan page", e),
+        }
+        let (row_count, decoded): (u32, Vec<u8>) = decode_base_page_bytes(raw_page.view_of())?
+        let dec_view: [u8] = decoded.view_of()
+        let pos: u64 = 0u64
+        let r: u32 = 0u32
+        while r < row_count {
+            let (k, acc, next_pos): (codec.Key, codec.StoredAccount, u64) = decode_base_row_at(dec_view, pos)?
+            visit(k, move acc)?
+            pos = next_pos
+            r += 1u32
+        }
+        if pos != dec_view.len() {
+            fail AccountsError.Corrupt { msg: "trailing bytes in scanned base page" }
+        }
+        p += 1u64
+    }
+}

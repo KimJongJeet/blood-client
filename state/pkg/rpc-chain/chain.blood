@@ -1,0 +1,612 @@
+/// Chain status, epoch, slot, health, version, genesis, identity, inflation, ledger slot,
+/// latest blockhash, and blockhash validity RPC methods (`docs/rpc.md` Sections 1 & 3).
+namespace rpc_chain
+
+priv const BLOCKHASH_MAX_LAG: u64 = 64
+priv const BLOCKHASH_MAX_AGE_SECS: i64 = 15
+priv const BASELINE_400MS_SLOTS_PER_YEAR: f64 = 31_556_925.9936 / 0.400
+
+priv const CHAIN_B58_ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+priv fn chain_const_key(text: str) -> codec.Key {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit: u64 = 0
+        for k in 0..58 {
+            if CHAIN_B58_ALPHABET.byte(k) == c {
+                digit = k
+                break
+            }
+        }
+        for k in 0..32 {
+            let at = 31 - k
+            let sum = out[at].to_u64() * 58 + digit
+            out[at] = (sum & 0xff).to_u8()
+            digit = sum >> 8
+        }
+    }
+    codec.Key { bytes: out }
+}
+
+priv const FULL_INFLATION_MAINNET_CERTUSONE_ENABLE: codec.Key =
+    chain_const_key("7XRJcS5Ud5vxGB54JbK9N2vBZVwnwdBNeJW1ibRgD9gx")
+priv const FULL_INFLATION_DEVNET_TESTNET: codec.Key =
+    chain_const_key("DT4n6ABDqs6w4bnfwrXT9rsprcPf6cdDga1egctaPkLC")
+priv const PICO_INFLATION_FEATURE: codec.Key =
+    chain_const_key("4RWNif6C2WCNiKVW7otP4G7dkmkHGyKQWRpuZ1pxKU5m")
+
+priv const SIMD_0525_350MS: codec.Key = chain_const_key("iBRL5RuWhw4yqaAZu96RUULHckHTZAoe2b77qaV38JZ")
+priv const SIMD_0525_300MS: codec.Key = chain_const_key("iBRLL3k18HST852F1Mf3Lv83waTNQmmqvKDxvYGwQFL")
+priv const SIMD_0525_250MS: codec.Key = chain_const_key("iBRLMc81UjRa8fn8A6eE8bJTnRbgQoPTynM51akENCV")
+priv const SIMD_0525_200MS: codec.Key = chain_const_key("iBRLjhJnkmDZgNoZRDMW11d8ZV7HvsL3vAyRjZB5npW")
+
+pub fn blockhash_unknown_err() -> ChainRpcError {
+    ChainRpcError.new(
+        ERR_SERVER_ERROR,
+        "Blockhash validity is not known, some of the last blocks were not recorded",
+    )
+}
+
+pub fn effective_epoch_schedule(bank_state: bank.BankManifest) -> bank.EpochSchedule {
+    if bank_state.epoch_schedule.slots_per_epoch >= leaders.NUM_CONSECUTIVE_LEADER_SLOTS {
+        bank_state.epoch_schedule
+    } else {
+        leaders.default_epoch_schedule()
+    }
+}
+
+/// Parses Solana `Feature` account activation slot (`owner == Feature111...`, `data[0] == 1`, `data[1..9] = u64 LE`).
+priv fn parse_feature_activation_slot(acc: codec.StoredAccount) -> Option<u64> {
+    if acc.lamports == 0 || acc.owner != codec.FEATURE_PROGRAM_ID || acc.data.len() < 9 {
+        return .None
+    }
+    if acc.data[0] != 1u8 {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(acc.data.view_of(), 1))
+}
+
+// ============================================================================
+// Slot, Health, Version, Genesis, Identity, Ledger & Snapshot Slots
+// ============================================================================
+
+pub fn rpc_get_health(_params: codec.JsonValue) -> codec.JsonValue {
+    .Str("ok")
+}
+
+pub fn rpc_get_version(_params: codec.JsonValue) -> codec.JsonValue {
+    .Object([
+        ("solana-core", .Str(BLOOD_SOLANA_CORE_VERSION)),
+        ("feature-set", .Uint(0)),
+        ("blood-svm", .Bool(true)),
+    ])
+}
+
+pub fn rpc_get_genesis_hash(params: codec.JsonValue) -> codec.JsonValue fails { ChainRpcError } {
+    no_params(params, "getGenesisHash")?
+    .Str(MAINNET_GENESIS_HASH)
+}
+
+pub fn rpc_get_identity(params: codec.JsonValue, ctx: ChainContext) -> codec.JsonValue fails { ChainRpcError } {
+    no_params(params, "getIdentity")?
+    .Object([("identity", .Str(ctx.identity_b58()))])
+}
+
+pub fn rpc_get_slot(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let at = answer_slot(params, 0, hist, exact, bank_state, ctx)?
+    let tip = resolve_tip_slot(hist, exact, bank_state)
+    if tip == 0 {
+        fail ChainRpcError.new(ERR_SERVER_ERROR, "Live slot unavailable")
+    }
+    .Uint(at.slot)
+}
+
+pub fn rpc_get_max_retransmit_slot(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> codec.JsonValue fails { ChainRpcError } {
+    no_params(params, "getMaxRetransmitSlot")?
+    .Uint(resolve_tip_slot(hist, exact, bank_state))
+}
+
+pub fn rpc_get_max_shred_insert_slot(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> codec.JsonValue fails { ChainRpcError } {
+    no_params(params, "getMaxShredInsertSlot")?
+    .Uint(resolve_tip_slot(hist, exact, bank_state))
+}
+
+pub fn rpc_get_highest_snapshot_slot(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+) -> codec.JsonValue fails { ChainRpcError } {
+    no_params(params, "getHighestSnapshotSlot")?
+    let fs = exact.full_slot_value()
+    let snap = if fs > 0 {
+        fs
+    } else if store.base_slot() > 0 {
+        store.base_slot()
+    } else {
+        std.num.max(exact.exact_slot, store.exact_slot())
+    }
+    if snap == 0 {
+        fail ChainRpcError.new(ERR_NO_SNAPSHOT, "No snapshot")
+    }
+    .Object([
+        ("full", .Uint(snap)),
+        ("incremental", .Null),
+    ])
+}
+
+pub fn rpc_get_highest_snapshot_slot_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+) -> codec.JsonValue fails { ChainRpcError } {
+    no_params(params, "getHighestSnapshotSlot")?
+    let fs = exact.full_slot_value()
+    let snap = if fs > 0 {
+        fs
+    } else if acct_view.base_slot() > 0 {
+        acct_view.base_slot()
+    } else {
+        std.num.max(exact.exact_slot, acct_view.slot())
+    }
+    if snap == 0 {
+        fail ChainRpcError.new(ERR_NO_SNAPSHOT, "No snapshot")
+    }
+    .Object([
+        ("full", .Uint(snap)),
+        ("incremental", .Null),
+    ])
+}
+
+pub fn rpc_minimum_ledger_slot(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+) -> codec.JsonValue fails { ChainRpcError } {
+    no_params(params, "minimumLedgerSlot")?
+    .Uint(hist.first_available_slot())
+}
+
+pub fn rpc_get_first_available_block(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+) -> codec.JsonValue fails { ChainRpcError } {
+    no_params(params, "getFirstAvailableBlock")?
+    .Uint(hist.first_available_slot())
+}
+
+/// Guards `bank_state` manifest fallback against skipped or forked slots in `hist`.
+priv fn bank_fallback_allowed(
+    hist: history.HistoryStore,
+    bank_state: bank.BankManifest,
+    slot: u64,
+) -> bool {
+    if slot == 0 || slot != bank_state.slot {
+        return false
+    }
+    if hist.tip_slot() > 0 {
+        if hist.slot_state(slot) == .Skipped {
+            return false
+        }
+        if bank_state.blockhash != codec.Key.zero() {
+            if hist.blockhash_at(slot) is .Some(bh) && bh != bank_state.blockhash {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn rpc_get_transaction_count(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let at = answer_slot(params, 0, hist, exact, bank_state, ctx)?
+    let cnt: Option<u64> = match hist.transaction_count_at(at.slot) {
+        .Some(c) => .Some(c),
+        .None => if bank_fallback_allowed(hist, bank_state, at.slot) && bank_state.transaction_count > 0 {
+            .Some(bank_state.transaction_count)
+        } else {
+            .None
+        },
+    }
+    json_opt_u64(cnt)
+}
+
+// ============================================================================
+// Deadline-Aware Methods: `getBlockHeight`, `getEpochInfo`, `isBlockhashValid`
+// ============================================================================
+
+pub fn rpc_get_block_height(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let at = deadline_answer_slot(params, 0, hist, exact, bank_state, ctx)?
+    if hist.block_height_at(at.slot) is .Some(h) {
+        return .Uint(h)
+    }
+    if bank_fallback_allowed(hist, bank_state, at.slot) && bank_state.block_height > 0 {
+        return .Uint(bank_state.block_height)
+    }
+    fail ChainRpcError.new(
+        ERR_SERVER_ERROR,
+        "Block height is not known until the next snapshot manifest has been read",
+    )
+}
+
+pub fn build_epoch_info_json(
+    hist: history.HistoryStore,
+    bank_state: bank.BankManifest,
+    slot: u64,
+) -> codec.JsonValue {
+    let es = effective_epoch_schedule(bank_state)
+    let epoch = bank.epoch_of_slot(es, slot)
+    let slot_index = bank.slot_index_in_epoch(es, slot)
+    let slots_in_epoch = bank.slots_in_epoch(es, epoch)
+
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("absoluteSlot", .Uint(slot)),
+        ("epoch", .Uint(epoch)),
+        ("slotIndex", .Uint(slot_index)),
+        ("slotsInEpoch", .Uint(slots_in_epoch)),
+    ]
+
+    let allow_bank = bank_fallback_allowed(hist, bank_state, slot)
+
+    // Omit `blockHeight` and `transactionCount` while unknown (web3.js rejects `null`).
+    if hist.block_height_at(slot) is .Some(h) {
+        fields.push(("blockHeight", .Uint(h)))
+    } else if allow_bank && bank_state.block_height > 0 {
+        fields.push(("blockHeight", .Uint(bank_state.block_height)))
+    }
+
+    if hist.transaction_count_at(slot) is .Some(c) {
+        fields.push(("transactionCount", .Uint(c)))
+    } else if allow_bank && bank_state.transaction_count > 0 {
+        fields.push(("transactionCount", .Uint(bank_state.transaction_count)))
+    }
+
+    .Object(move fields)
+}
+
+pub fn rpc_get_epoch_info(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let at = deadline_answer_slot(params, 0, hist, exact, bank_state, ctx)?
+    if at.slot == 0 {
+        fail ChainRpcError.new(ERR_SERVER_ERROR, "Epoch info unavailable")
+    }
+    build_epoch_info_json(hist, bank_state, at.slot)
+}
+
+pub fn rpc_get_epoch_schedule(
+    params: codec.JsonValue,
+    bank_state: bank.BankManifest,
+) -> codec.JsonValue fails { ChainRpcError } {
+    no_params(params, "getEpochSchedule")?
+    let es = effective_epoch_schedule(bank_state)
+    .Object([
+        ("slotsPerEpoch", .Uint(es.slots_per_epoch)),
+        ("leaderScheduleSlotOffset", .Uint(es.leader_schedule_slot_offset)),
+        ("warmup", .Bool(es.warmup)),
+        ("firstNormalEpoch", .Uint(es.first_normal_epoch)),
+        ("firstNormalSlot", .Uint(es.first_normal_slot)),
+    ])
+}
+
+// ============================================================================
+// Blockhashes: `getLatestBlockhash` & `isBlockhashValid`
+// ============================================================================
+
+pub struct LatestBlockhashInfo {
+    pub slot: u64
+    pub blockhash: codec.Key
+    pub last_valid_block_height: u64
+}
+
+pub fn resolve_latest_blockhash(
+    mut hist: history.HistoryStore,
+    target_slot: u64,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+    check_freshness: bool,
+) -> Option<LatestBlockhashInfo> needs { std.sys.Fs } fails { ChainRpcError } {
+    if find_canonical_meta_at_or_below(hist, target_slot) is .Some((blk_slot, _, blk_bh, blk_time)) {
+        if blk_slot.saturating_add(BLOCKHASH_MAX_LAG) >= target_slot && blk_bh != codec.Key.zero() {
+            if check_freshness {
+                if ctx.now_unix_secs is .Some(now) {
+                    let bt = blk_time ?? 0i64
+                    if bt <= 0 || now.saturating_sub(bt) > BLOCKHASH_MAX_AGE_SECS {
+                        return .None
+                    }
+                }
+            }
+            if block_height_at_most(hist, blk_slot, bank_state) is .Some(h) {
+                return .Some(LatestBlockhashInfo {
+                    slot: blk_slot,
+                    blockhash: blk_bh,
+                    last_valid_block_height: h.saturating_add(BLOCKHASH_LIFE),
+                })
+            }
+        }
+    }
+    // Fallback to `bank_state` blockhash if no history blocks are recorded yet.
+    // Must never exceed `target_slot` (so `commitment: "finalized"` cannot leak an unfinalized slot).
+    if hist.tip_slot() == 0 && bank_state.slot > 0 && bank_state.slot <= target_slot && bank_state.blockhash != codec.Key.zero() {
+        if bank_state.slot.saturating_add(BLOCKHASH_MAX_LAG) >= target_slot {
+            let h = if bank_state.block_height > 0 { bank_state.block_height } else { 0u64 }
+            if h > 0 {
+                return .Some(LatestBlockhashInfo {
+                    slot: bank_state.slot,
+                    blockhash: bank_state.blockhash,
+                    last_valid_block_height: h.saturating_add(BLOCKHASH_LIFE),
+                })
+            }
+        }
+    }
+    .None
+}
+
+pub fn rpc_get_latest_blockhash(
+    params: codec.JsonValue,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let at = answer_slot(params, 0, hist, exact, bank_state, ctx)?
+    let found_opt = resolve_latest_blockhash(mut hist, at.slot, bank_state, ctx, !at.finalized)?
+    let .Some(found) = found_opt else {
+        fail ChainRpcError.new(ERR_SERVER_ERROR, "Latest blockhash unavailable")
+    }
+    // Re-check `minContextSlot` against the actual blockhash slot (`chain.rs`).
+    let _ = (AnswerSlot {
+        slot: found.slot,
+        finalized: at.finalized,
+        min_context_slot: at.min_context_slot,
+    }).check()?
+
+    rpc_context_value(found.slot, .Object([
+        ("blockhash", .Str(codec.key_to_base58(found.blockhash))),
+        ("lastValidBlockHeight", .Uint(found.last_valid_block_height)),
+    ]))
+}
+
+pub fn rpc_is_blockhash_valid(
+    params: codec.JsonValue,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let target = pubkey_param(json_at_cloned(params, 0), "Invalid blockhash parameter")?
+    let at = deadline_answer_slot(params, 1, hist, exact, bank_state, ctx)?
+    let age = check_blockhash_age(mut hist, target, at.slot, BLOCKHASH_LIFE)?
+    match age {
+        .Blocks { .. } => rpc_context_value(at.slot, .Bool(true)),
+        .Older => rpc_context_value(at.slot, .Bool(false)),
+        .Unknown => fail blockhash_unknown_err(),
+    }
+}
+
+// ============================================================================
+// Inflation Methods (`getInflationGovernor`, `getInflationRate`, `getInflationReward`)
+// ============================================================================
+
+pub fn rpc_get_inflation_governor(
+    params: codec.JsonValue,
+    bank_state: bank.BankManifest,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let _ = commitment_param(params, 0)?
+    let gov = bank_state.inflation
+    if gov.initial == 0.0 && gov.terminal == 0.0 {
+        fail ChainRpcError.new(ERR_MIN_CONTEXT_SLOT, "bank inflation parameters not yet indexed from snapshot")
+    }
+    .Object([
+        ("initial", .Float(gov.initial)),
+        ("terminal", .Float(gov.terminal)),
+        ("taper", .Float(gov.taper)),
+        ("foundation", .Float(gov.foundation)),
+        ("foundationTerm", .Float(gov.foundation_term)),
+    ])
+}
+
+priv fn compute_inflation_rate_json(
+    gov: bank.InflationGovernor,
+    es: bank.EpochSchedule,
+    epoch: u64,
+    activation_slot: u64,
+    move transitions: Vec<(u64, f64)>,
+) -> codec.JsonValue {
+    let inflation_start_slot: u64 = if activation_slot > 0 {
+        let act_ep = bank.epoch_of_slot(es, activation_slot)
+        bank.first_slot_in_epoch(es, act_ep.saturating_sub(1))
+    } else {
+        0u64
+    }
+
+    transitions.sort_by({ a, b =>
+        if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else if a.1 < b.1 {
+            .Less
+        } else if a.1 > b.1 {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+
+    let end_slot = bank.first_slot_in_epoch(es, epoch)
+    let year: f64 = if end_slot <= inflation_start_slot {
+        0.0
+    } else if transitions.is_empty() {
+        (end_slot - inflation_start_slot).to_f64() / bank.DEFAULT_SLOTS_PER_YEAR
+    } else {
+        let cursor = inflation_start_slot
+        let cur_spy = BASELINE_400MS_SLOTS_PER_YEAR
+        let duration: f64 = 0.0
+        for tr in transitions {
+            if tr.0 <= inflation_start_slot {
+                cur_spy = tr.1
+                continue
+            }
+            if tr.0 >= end_slot {
+                break
+            }
+            duration = duration + (tr.0 - cursor).to_f64() / cur_spy
+            cursor = tr.0
+            cur_spy = tr.1
+        }
+        duration + (end_slot - cursor).to_f64() / cur_spy
+    }
+
+    let rate = bank.inflation_rate_at_year(gov, epoch, year)
+    .Object([
+        ("total", .Float(rate.total)),
+        ("validator", .Float(rate.validator)),
+        ("foundation", .Float(rate.foundation)),
+        ("epoch", .Uint(rate.epoch)),
+    ])
+}
+
+pub fn rpc_get_inflation_rate(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    no_params(params, "getInflationRate")?
+    let gov = bank_state.inflation
+    if gov.initial == 0.0 && gov.terminal == 0.0 {
+        fail ChainRpcError.new(ERR_MIN_CONTEXT_SLOT, "bank inflation parameters not yet indexed from snapshot")
+    }
+
+    let es = effective_epoch_schedule(bank_state)
+    let slot = resolve_tip_slot(hist, exact, bank_state)
+    let epoch = if slot > 0 { bank.epoch_of_slot(es, slot) } else { bank_state.epoch }
+
+    // Look up activation slot from feature accounts (matching `state/src/rpc.rs::rpc_get_inflation_rate`).
+    let activation_slot: u64 = 0
+    let full_feats: [codec.Key; 2] = [FULL_INFLATION_MAINNET_CERTUSONE_ENABLE, FULL_INFLATION_DEVNET_TESTNET]
+    let full_slots: Vec<u64> = []
+    for fk in full_feats {
+        if (try store.get(fk)) is .Ok(.Some(acc)) {
+            if parse_feature_activation_slot(acc) is .Some(s) {
+                full_slots.push(s)
+            }
+        }
+    }
+    if !full_slots.is_empty() {
+        full_slots.sort()
+        activation_slot = full_slots[0]
+    } else if (try store.get(PICO_INFLATION_FEATURE)) is .Ok(.Some(pico)) {
+        activation_slot = parse_feature_activation_slot(pico) ?? 0u64
+    }
+
+    // Collect any active SIMD-0525 slot-duration feature transitions from `AccountStore`.
+    let simd_feats: [(codec.Key, f64); 4] = [
+        (SIMD_0525_350MS, 31_556_925.9936 / 0.350),
+        (SIMD_0525_300MS, 31_556_925.9936 / 0.300),
+        (SIMD_0525_250MS, 31_556_925.9936 / 0.250),
+        (SIMD_0525_200MS, 31_556_925.9936 / 0.200),
+    ]
+    let transitions: Vec<(u64, f64)> = []
+    for pair in simd_feats {
+        if (try store.get(pair.0)) is .Ok(.Some(acc)) {
+            if parse_feature_activation_slot(acc) is .Some(s) {
+                transitions.push((s, pair.1))
+            }
+        }
+    }
+
+    compute_inflation_rate_json(gov, es, epoch, activation_slot, move transitions)
+}
+
+pub fn rpc_get_inflation_rate_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    no_params(params, "getInflationRate")?
+    let gov = bank_state.inflation
+    if gov.initial == 0.0 && gov.terminal == 0.0 {
+        fail ChainRpcError.new(ERR_MIN_CONTEXT_SLOT, "bank inflation parameters not yet indexed from snapshot")
+    }
+
+    let es = effective_epoch_schedule(bank_state)
+    let slot = resolve_tip_slot(hist, exact, bank_state)
+    let epoch = if slot > 0 { bank.epoch_of_slot(es, slot) } else { bank_state.epoch }
+
+    let activation_slot: u64 = 0
+    let full_feats: [codec.Key; 2] = [FULL_INFLATION_MAINNET_CERTUSONE_ENABLE, FULL_INFLATION_DEVNET_TESTNET]
+    let full_slots: Vec<u64> = []
+    for fk in full_feats {
+        if (try acct_view.get(fk)) is .Ok(.Some(acc)) {
+            if parse_feature_activation_slot(acc) is .Some(s) {
+                full_slots.push(s)
+            }
+        }
+    }
+    if !full_slots.is_empty() {
+        full_slots.sort()
+        activation_slot = full_slots[0]
+    } else if (try acct_view.get(PICO_INFLATION_FEATURE)) is .Ok(.Some(pico)) {
+        activation_slot = parse_feature_activation_slot(pico) ?? 0u64
+    }
+
+    let simd_feats: [(codec.Key, f64); 4] = [
+        (SIMD_0525_350MS, 31_556_925.9936 / 0.350),
+        (SIMD_0525_300MS, 31_556_925.9936 / 0.300),
+        (SIMD_0525_250MS, 31_556_925.9936 / 0.250),
+        (SIMD_0525_200MS, 31_556_925.9936 / 0.200),
+    ]
+    let transitions: Vec<(u64, f64)> = []
+    for pair in simd_feats {
+        if (try acct_view.get(pair.0)) is .Ok(.Some(acc)) {
+            if parse_feature_activation_slot(acc) is .Some(s) {
+                transitions.push((s, pair.1))
+            }
+        }
+    }
+
+    compute_inflation_rate_json(gov, es, epoch, activation_slot, move transitions)
+}
+
+/// `getInflationReward` ALWAYS refuses with `-32601` (`docs/rpc.md` Section 11).
+pub fn rpc_get_inflation_reward() -> codec.JsonValue fails { ChainRpcError } {
+    fail ChainRpcError.new(
+        ERR_METHOD_NOT_FOUND,
+        "getInflationReward is not available on this node: rewards are not in the blocks that it records",
+    )
+}

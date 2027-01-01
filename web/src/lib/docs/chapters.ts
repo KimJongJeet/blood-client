@@ -186,15 +186,15 @@ export const CHAPTERS = [
     name: "SVM & state",
     title: "The virtual machine and the accounts",
     lead: "One program reads the blocks, one runs them, one keeps every account. An answer always says for which slot it is right.",
-    files: ["svm/machine.blood", "svm/syscalls.blood", "svm/state_rpc.blood", "state/src/db.rs", "state/src/appendvec.rs", "state/src/snapshot.rs"],
+    files: ["svm/machine.blood", "svm/syscalls.blood", "svm/state_rpc.blood", "state/pkg/accounts/base.blood", "state/pkg/snapshot/appendvec.blood", "state/app/live_heal.blood"],
     parts: [
       ["tiers", "Three programs on one machine"],
       ["sbpf", "The virtual machine"],
-      ["rocksdb", "The database"],
+      ["database", "The database"],
       ["ingestion", "From a snapshot to every account"],
       ["hydration", "At which slot an account is exact"],
     ],
-    words: "svm sbpf virtual machine syscalls cpi rocksdb nvme state appendvec snapshot cold accounts hydration write-through seeding wal column family memcmp owner mint index replay",
+    words: "svm sbpf virtual machine syscalls cpi database nvme state appendvec snapshot cold accounts hydration seeding lthash sum log memcmp owner mint index replay",
   },
   {
     slug: "rpc-api",
@@ -202,7 +202,7 @@ export const CHAPTERS = [
     name: "Blood RPC & WS",
     title: "Blood RPC, DAS & WebSocket",
     lead: "Solana's own RPC methods, answered by our server from what it has read itself. What it does not know, it says so.",
-    files: ["web/src/lib/blood-rpc.ts", "web/src/app/api/rpc/route.ts", "state/src/ws.rs", "state/src/http.rs"],
+    files: ["web/src/lib/blood-rpc.ts", "web/src/app/api/rpc/route.ts", "state/pkg/streams/ws_hub.blood", "state/app/routes.blood"],
     parts: [
       ["endpoints", "Where to ask"],
       ["methods", "The methods"],
@@ -218,7 +218,7 @@ export const CHAPTERS = [
     name: "Jito & MEV Shield",
     title: "Jito, MEV Shield & dry run",
     lead: "A swap can go to Jito alone, hidden from the bots. And it can be tried here before you sign.",
-    files: ["state/src/jito.rs", "web/src/lib/jito.ts", "web/src/lib/mev-shield.ts", "web/src/lib/carry.ts", "web/src/app/api/send/route.ts"],
+    files: ["state/pkg/send/jito.blood", "web/src/lib/jito.ts", "web/src/lib/mev-shield.ts", "web/src/lib/carry.ts", "web/src/app/api/send/route.ts"],
     parts: [
       ["relay", "The way to Jito"],
       ["simulate", "Trying a bundle"],

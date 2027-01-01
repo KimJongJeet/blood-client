@@ -1,0 +1,2866 @@
+// Ported from state/src/exact.rs, state/src/db.rs, and state/src/rpc/exact.rs.
+/// Full `exact.rs` slot, touch, doubt, layer-history, and fork-chain consistency state machine.
+namespace tap
+
+pub const TOUCH_SHARDS: u64 = 64
+/// Maximum marks per shard before overflow marks every account touched until the next layer.
+pub const TOUCH_SHARD_MAX: u64 = 262_144
+/// Newest blocks may arrive out of order; only behind this many slots is a missing block a hole.
+pub const TIP_SLOTS: u64 = 8
+/// Maximum fork length backed out behind an old hole.
+pub const FORK_BLOCKS: u64 = 32
+/// Mainnet slots per epoch.
+pub const SLOTS_PER_EPOCH: u64 = 432_000
+/// Stake rewards are distributed over the first 4,096 slots of each epoch.
+pub const REWARD_SLOTS: u64 = 4_096
+/// Maximum applied layer steps remembered in history.
+pub const MAX_STEPS: u64 = 4_096
+/// An account can be closed and opened again as it was, time and again. One that had the same value
+/// at the end of at least this many layers up to a new base counts as having been there at that base.
+pub const LAYERS_TO_STAY: u64 = 2
+/// Length of a touch row key in `dirty_slots`: `slot(8 BE) | blockhash[0..8] | b'T'`.
+pub const TOUCH_KEY_LEN: u64 = 17
+priv const TOUCH_MAGIC: [u8; 4] = [0x54u8, 0x43u8, 0x48u8, 0x31u8] // "TCH1"
+priv const MOST_LINK_STARTS: u64 = 8
+
+priv const EXACT_B58_ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+priv fn exact_const_key(text: str) -> codec.Key {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit: u64 = 0
+        for k in 0..58 {
+            if EXACT_B58_ALPHABET.byte(k) == c {
+                digit = k
+                break
+            }
+        }
+        for k in 0..32 {
+            let at = 31 - k
+            let sum = out[at].to_u64() * 58 + digit
+            out[at] = (sum & 0xff).to_u8()
+            digit = sum >> 8
+        }
+    }
+    codec.Key { bytes: out }
+}
+
+/// Nanosecond runtime clock sysvar written in every slot without a transaction.
+pub const NANOSECOND_CLOCK_SYSVAR_ID: codec.Key = exact_const_key("GaGQ2vyb3xuUwjKiq9tQQWoqhzWYh7LbiLXvqG2sUzzG")
+
+/// Five sysvar accounts written by the Solana runtime in every slot without a transaction.
+pub const EVERY_SLOT_SYSVARS: [codec.Key; 5] = [
+    codec.SYSVAR_CLOCK_ID,
+    codec.SYSVAR_SLOT_HASHES_ID,
+    codec.SYSVAR_SLOT_HISTORY_ID,
+    codec.SYSVAR_RECENT_BLOCKHASHES_ID,
+    NANOSECOND_CLOCK_SYSVAR_ID,
+]
+
+/// Four owner programs whose accounts the runtime writes at epoch start without a transaction.
+pub const EPOCH_START_OWNERS: [codec.Key; 4] = [
+    codec.STAKE_PROGRAM_ID,
+    codec.SYSVAR_OWNER_ID,
+    codec.FEATURE_PROGRAM_ID,
+    codec.NATIVE_LOADER,
+]
+
+/// Returns true if `key` is one of the 5 every-slot sysvars written by the runtime.
+pub fn is_every_slot_sysvar(key: codec.Key) -> bool {
+    for s in EVERY_SLOT_SYSVARS {
+        if s == key { return true }
+    }
+    false
+}
+
+/// Returns true if `owner` is one of the 4 owners written at epoch start without a transaction.
+pub fn is_epoch_start_owner(owner: codec.Key) -> bool {
+    for o in EPOCH_START_OWNERS {
+        if o == owner { return true }
+    }
+    false
+}
+
+/// Returns true if epoch reward payouts may have occurred between `from` and `to`.
+pub fn epoch_began(from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    let start = to - (to % SLOTS_PER_EPOCH)
+    from < start.saturating_add(REWARD_SLOTS) && to >= start
+}
+
+/// Accounts written by the Solana runtime without a transaction because of `vote_account`:
+/// the vote account itself, its validator identity (node), and for VoteState v4 (`version == 3`)
+/// the inflation-reward collector and block-fee collector.
+pub fn runtime_written(vote_account: codec.Key, data: [u8]) -> Vec<codec.Key> {
+    let out: Vec<codec.Key> = [vote_account]
+    let is_v4 = data.len() >= 4 && std.bytes.load_u32_le(data, 0) == 3u32
+    if is_v4 {
+        let offsets: [u64; 3] = [4, 68, 100]
+        for at in offsets {
+            if at + 32 <= data.len() {
+                let b: [u8; 32] = [0u8; 32]
+                for i in 0..32 { b[i] = data[at + i] }
+                out.push(codec.Key { bytes: b })
+            }
+        }
+    } else if data.len() >= 36 {
+        let b: [u8; 32] = [0u8; 32]
+        for i in 0..32 { b[i] = data[4 + i] }
+        out.push(codec.Key { bytes: b })
+    }
+    out
+}
+
+/// What has become of an account that a layer does not list.
+@derive(Copy, Eq)
+pub enum Fate {
+    Unchanged
+    Closed
+    Unclear
+}
+
+/// How a candidate layer `(base, slot]` follows the current exact slot `X` (best last).
+@derive(Copy, Eq)
+pub enum LayerFit {
+    StartsOver
+    Above
+    Below
+    Beside
+    Clean
+}
+
+pub fn LayerFit.rank(f: LayerFit) -> u8 {
+    match f {
+        .StartsOver => 0u8,
+        .Above => 1u8,
+        .Below => 2u8,
+        .Beside => 3u8,
+        .Clean => 4u8,
+    }
+}
+
+/// Binary touch record persisted per recorded block (`TCH1` format matching `state/src/exact.rs`).
+@derive(Eq)
+pub struct Touches {
+    pub slot: u64
+    pub parent: u64
+    pub hash: [u8; 8]
+    pub unreadable: bool
+    pub keys: Vec<codec.Key>
+    pub tables: Vec<(codec.Key, Vec<codec.Key>)>
+    pub open: Vec<(codec.Key, Vec<u8>)>
+}
+
+pub fn Touches.complete(t: Touches) -> bool {
+    !t.unreadable && t.open.is_empty()
+}
+
+pub fn Touches.row_key(t: Touches) -> [u8; 17] {
+    let key: [u8; 17] = [0x54u8; 17] // 'T' at byte 16
+    for i in 0..8 {
+        key[i] = ((t.slot >> ((7 - i) * 8)) & 0xff).to_u8()
+    }
+    for i in 0..8 {
+        key[8 + i] = t.hash[i]
+    }
+    key
+}
+
+priv fn push_touch_word32(mut out: std.bytes.Bytes, n: u64) {
+    out.push_u64_le(n)
+    for _ in 0..24 { out.push_byte(0u8) }
+}
+
+/// Encodes `Touches` into 32-byte-aligned `TCH1` format matching `state/src/exact.rs::Touches::encode`.
+pub fn Touches.encode(t: Touches) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32 + t.keys.len() * 32)
+    out.push_bytes(TOUCH_MAGIC)
+    out.push_byte(if t.unreadable { 1u8 } else { 0u8 })
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u64_le(t.parent)
+    out.push_u64_le(t.keys.len())
+    out.push_u64_le(t.tables.len())
+    for k in t.keys {
+        out.push_bytes(k.bytes)
+    }
+    for pair in t.tables {
+        out.push_bytes(pair.0.bytes)
+        push_touch_word32(mut out, pair.1.len())
+        for addr in pair.1 {
+            out.push_bytes(addr.bytes)
+        }
+    }
+    for pair in t.open {
+        out.push_bytes(pair.0.bytes)
+        push_touch_word32(mut out, pair.1.len())
+        out.push_bytes(pair.1.view_of())
+        let rem = out.len() % 32
+        if rem != 0 {
+            for _ in 0..(32 - rem) { out.push_byte(0u8) }
+        }
+    }
+    out.view_of().to_vec()
+}
+
+priv fn read_touch_key32(raw: [u8], pos: u64) -> Option<codec.Key> {
+    if pos > raw.len() || raw.len() - pos < 32 { return .None }
+    let b: [u8; 32] = [0u8; 32]
+    for i in 0..32 { b[i] = raw[pos + i] }
+    .Some(codec.Key { bytes: b })
+}
+
+/// Decodes a `TCH1` touch row back into `Touches` (strict 32-byte chunk alignment).
+pub fn Touches.decode(row_key: [u8], value: [u8]) -> Option<Touches> {
+    if row_key.len() != TOUCH_KEY_LEN || value.len() < 32 || value.len() % 32 != 0 {
+        return .None
+    }
+    for i in 0..4 {
+        if value[i] != TOUCH_MAGIC[i] { return .None }
+    }
+    let slot: u64 = 0
+    for i in 0..8 {
+        slot = (slot << 8) | row_key[i].to_u64()
+    }
+    let hash: [u8; 8] = [0u8; 8]
+    for i in 0..8 { hash[i] = row_key[8 + i] }
+
+    let unreadable = value[4] != 0
+    let parent = std.bytes.load_u64_le(value, 8)
+    let key_count = std.bytes.load_u64_le(value, 16)
+    let table_count = std.bytes.load_u64_le(value, 24)
+    let pos: u64 = 32
+    if key_count > (value.len() - pos) / 32 { return .None }
+    let keys: Vec<codec.Key> = Vec.with_capacity(key_count)
+    for _ in 0..key_count {
+        let .Some(k) = read_touch_key32(value, pos) else { return .None }
+        keys.push(k)
+        pos += 32
+    }
+    if table_count > (value.len() - pos) / 64 { return .None }
+    let tables: Vec<(codec.Key, Vec<codec.Key>)> = []
+    for _ in 0..table_count {
+        let .Some(tbl) = read_touch_key32(value, pos) else { return .None }
+        pos += 32
+        if value.len() - pos < 32 { return .None }
+        let cnt = std.bytes.load_u64_le(value, pos)
+        pos += 32
+        if cnt > (value.len() - pos) / 32 { return .None }
+        let addrs: Vec<codec.Key> = Vec.with_capacity(cnt)
+        for _ in 0..cnt {
+            let .Some(a) = read_touch_key32(value, pos) else { return .None }
+            addrs.push(a)
+            pos += 32
+        }
+        tables.push((tbl, move addrs))
+    }
+    let open: Vec<(codec.Key, Vec<u8>)> = []
+    while pos < value.len() {
+        let .Some(tbl) = read_touch_key32(value, pos) else { return .None }
+        pos += 32
+        if value.len() - pos < 32 { return .None }
+        let cnt = std.bytes.load_u64_le(value, pos)
+        pos += 32
+        if cnt > value.len() - pos { return .None }
+        let chunks = if cnt == 0 { 0u64 } else { (cnt - 1) / 32 + 1 }
+        if chunks > (value.len() - pos) / 32 { return .None }
+        let idxs: Vec<u8> = Vec.with_capacity(cnt)
+        for i in 0..cnt {
+            idxs.push(value[pos + i])
+        }
+        pos += chunks * 32
+        open.push((tbl, move idxs))
+    }
+    .Some(Touches {
+        slot,
+        parent,
+        hash,
+        unreadable,
+        keys: move keys,
+        tables: move tables,
+        open: move open,
+    })
+}
+
+priv fn cmp_key_exact(a: codec.Key, b: codec.Key) -> Ordering {
+    for i in 0..32 {
+        if a.bytes[i] < b.bytes[i] { return Ordering.Less }
+        if a.bytes[i] > b.bytes[i] { return Ordering.Greater }
+    }
+    Ordering.Equal
+}
+
+priv fn make_empty_shards() -> Vec<Map<codec.Key, u64>> {
+    let shards: Vec<Map<codec.Key, u64>> = Vec.with_capacity(TOUCH_SHARDS)
+    for _ in 0..TOUCH_SHARDS {
+        shards.push(Map.new())
+    }
+    shards
+}
+
+priv fn empty_last_layer(base: u64, slot: u64) -> LastLayer {
+    LastLayer { base, slot, keys: Map.new(), lost: Map.new() }
+}
+
+priv fn clone_key_bool_map(src: Map<codec.Key, bool>) -> Map<codec.Key, bool> {
+    let out: Map<codec.Key, bool> = Map.with_capacity(src.len())
+    for k in src.keys_view() {
+        out.insert(k, true)
+    }
+    out
+}
+
+priv fn clone_key_u64_map(src: Map<codec.Key, u64>) -> Map<codec.Key, u64> {
+    let out: Map<codec.Key, u64> = Map.with_capacity(src.len())
+    for k in src.keys_view() {
+        if src.get_cloned(k) is .Some(v) {
+            out.insert(k, v)
+        }
+    }
+    out
+}
+
+priv fn clone_last_layer(src: LastLayer) -> LastLayer {
+    LastLayer {
+        base: src.base,
+        slot: src.slot,
+        keys: clone_key_bool_map(src.keys),
+        lost: clone_key_u64_map(src.lost),
+    }
+}
+
+/// Creates an `ExactState` initialized at `(exact_slot, base_slot)`.
+/// - `(0, 0)` represents no snapshot yet (`account_read_slot` / `list_read_slot` refuse with `NoSnapshot`).
+/// - `(S, S)` represents a full snapshot at slot `S`.
+/// - `(S, B)` with `0 < B < S` represents a complete full snapshot at `B` followed by a layer `(B, S]`.
+pub fn ExactState.new(exact_slot: u64, base_slot: u64) -> ExactState {
+    let full_slot: u64 = 0
+    let first_slot: u64 = 0
+    let steps: Vec<Step> = []
+    if exact_slot > 0 {
+        if base_slot == exact_slot {
+            full_slot = exact_slot
+            first_slot = exact_slot.saturating_add(1)
+            steps.push(Step { base: exact_slot, slot: exact_slot })
+        } else if base_slot > 0 && base_slot < exact_slot {
+            full_slot = base_slot
+            first_slot = base_slot.saturating_add(1)
+            steps.push(Step { base: base_slot, slot: base_slot })
+            steps.push(Step { base: base_slot, slot: exact_slot })
+        } else {
+            full_slot = 0
+            first_slot = exact_slot
+            steps.push(Step { base: base_slot, slot: exact_slot })
+        }
+    }
+    ExactState {
+        exact_slot,
+        base_slot,
+        contiguous_slot: exact_slot,
+        tip_slot: exact_slot,
+        copy_generation: 0u64,
+        copy_blocks: 0u64,
+        full_slot,
+        first_slot,
+        steps: move steps,
+        lost: Map.new(),
+        touch_shards: make_empty_shards(),
+        touch_shard_max: TOUCH_SHARD_MAX,
+        touch_full: false,
+        chain_blocks: Map.new(),
+        chain_children: Map.new(),
+        chain_reached: Map.new(),
+        runtime: Map.new(),
+        account_owners: Map.new(),
+        account_slot: Map.new(),
+        closed_accounts: Map.new(),
+        last_layer: empty_last_layer(base_slot, exact_slot),
+        left_layers: [],
+        appended_tables: Map.new(),
+        open_blocks: [],
+        opened: Map.new(),
+        untold: Map.new(),
+        silenced: Map.new(),
+        silenced_checked: true,
+        heal_accounts: 0u64,
+        heal_changed: 0u64,
+        heal_closed_total: 0u64,
+        heal_silent_total: 0u64,
+        heal_silent_now: 0u64,
+        heal_as_before: 0u64,
+        heal_untold_total: 0u64,
+        heal_untold_example: .None,
+        unfinished_layers: [],
+        unfinished_keys: Map.new(),
+    }
+}
+
+/// Constructs an initial empty `LastWindow` anchored at process start timestamp `started_ns`.
+pub fn LastWindow.empty(started_ns: u64) -> LastWindow {
+    LastWindow {
+        from: 0u64,
+        to: 0u64,
+        transactions: 0u64,
+        told: 0u64,
+        recorded_at_ns: started_ns,
+    }
+}
+
+/// Constructs a judged `LastWindow` for blocks `(from, to]` recorded at `now_ns`.
+pub fn LastWindow.note(from: u64, to: u64, transactions: u64, told: u64, now_ns: u64) -> LastWindow {
+    LastWindow {
+        from,
+        to,
+        transactions,
+        told,
+        recorded_at_ns: now_ns,
+    }
+}
+
+/// Elapsed seconds since this window was judged (or since process start if none judged yet),
+/// strictly `> 0.0` matching `state/src/http.rs` `/state/health` `effects.ageSeconds`.
+pub fn LastWindow.age_seconds(w: LastWindow, now_ns: u64) -> f64 {
+    let diff = if now_ns > w.recorded_at_ns { now_ns - w.recorded_at_ns } else { 1u64 }
+    diff.to_f64() / 1_000_000_000.0
+}
+
+/// Returns the full-snapshot anchor slot (`0` when no full snapshot has been loaded).
+pub fn ExactState.full_slot_value(e: ExactState) -> u64 {
+    e.full_slot
+}
+
+/// Restores the full-snapshot anchor slot (e.g. after reopen from persisted state metadata).
+pub fn ExactState.set_full_slot(mut e: ExactState, slot: u64) {
+    e.full_slot = slot
+}
+
+/// Overrides per-shard mark limit (used in unit tests to exercise shard overflow quickly).
+pub fn ExactState.set_touch_shard_max_for_test(mut e: ExactState, max_per_shard: u64) {
+    e.touch_shard_max = max_per_shard
+}
+
+/// Registers initial full-snapshot accounts (optional metadata for owner/epoch tracking).
+pub fn ExactState.seed_full_accounts(mut e: ExactState, keys: [codec.Key]) {
+    for k in keys {
+        e.account_slot.insert(k, e.full_slot)
+        let _ = e.closed_accounts.remove(k)
+    }
+}
+
+/// Registers an account's owner program (enables automatic `EPOCH_START_OWNERS` touch tracking).
+pub fn ExactState.register_account_owner(mut e: ExactState, key: codec.Key, owner: codec.Key) {
+    e.account_owners.insert(key, owner)
+}
+
+/// Registers a vote account and all its runtime-written keys (`runtime_written(vote_account, data)`).
+pub fn ExactState.register_vote_account(mut e: ExactState, vote_account: codec.Key, data: [u8]) {
+    e.account_owners.insert(vote_account, codec.VOTE_PROGRAM_ID)
+    let keys = runtime_written(vote_account, data)
+    for k in keys {
+        e.runtime.insert(k, true)
+    }
+}
+
+/// Explicitly marks an account as runtime-written (e.g., untold account changed without tx mention).
+pub fn ExactState.add_runtime_written(mut e: ExactState, key: codec.Key) {
+    e.runtime.insert(key, true)
+}
+
+/// Returns all currently registered runtime-written keys (vote accounts, validator identities,
+/// and V4 fee/inflation collectors) so multi-threaded exact mirrors stay in lockstep on boot.
+pub fn ExactState.runtime_written_keys(e: ExactState) -> Vec<codec.Key> {
+    let out: Vec<codec.Key> = Vec.with_capacity(e.runtime.len())
+    for k in e.runtime.keys_view() {
+        out.push(k)
+    }
+    out
+}
+
+/// Returns true if `key` is a known validator / runtime-written account (vote, node, fee collector).
+/// Deliberately excludes `EVERY_SLOT_SYSVARS` per `docs/rpc.md` Section 2.
+pub fn ExactState.is_runtime_validator_account(e: ExactState, key: codec.Key) -> bool {
+    e.runtime.contains(key) && !is_every_slot_sysvar(key)
+}
+
+/// Returns true if `e` has overflowed a touch shard (so every account counts as touched until next layer).
+pub fn ExactState.is_touch_overflowed(e: ExactState) -> bool {
+    e.touch_full
+}
+
+/// Records addresses appended to an Address Lookup Table by a block at `slot`.
+pub fn ExactState.record_table_append(mut e: ExactState, slot: u64, table: codec.Key, addrs: [codec.Key]) {
+    let cur = e.appended_tables.get_cloned(table) ?? []
+    for a in addrs {
+        cur.push((slot, a))
+    }
+    e.appended_tables.insert(table, move cur)
+}
+
+/// Returns addresses appended to `table` in blocks strictly after `after_slot`.
+pub fn ExactState.appended_table_addresses(e: ExactState, table: codec.Key, after_slot: u64) -> Vec<codec.Key> {
+    let out: Vec<codec.Key> = []
+    if e.appended_tables.get_cloned(table) is .Some(entries) {
+        for pair in entries {
+            if pair.0 > after_slot {
+                out.push(pair.1)
+            }
+        }
+    }
+    out
+}
+
+priv fn shard_idx(key: codec.Key) -> u64 {
+    key.bytes[7].to_u64() % TOUCH_SHARDS
+}
+
+priv fn touch_mark_keys(mut e: ExactState, keys: [codec.Key], slot: u64) {
+    for key in keys {
+        let idx = shard_idx(key)
+        let has = e.touch_shards[idx].contains(key)
+        if !has && e.touch_shards[idx].len() >= e.touch_shard_max {
+            e.touch_full = true
+            continue
+        }
+        let prev = e.touch_shards[idx].get_cloned(key) ?? 0u64
+        if !has || slot > prev {
+            e.touch_shards[idx].insert(key, slot)
+        }
+    }
+}
+
+priv fn touch_last(e: ExactState, key: codec.Key) -> Option<u64> {
+    if e.touch_full {
+        return .Some(std.u64.MAX)
+    }
+    e.touch_shards[shard_idx(key)].get_cloned(key)
+}
+
+/// A block above X as it was recorded. A slot can have two of them, and one whose addresses were not all known at first is there twice.
+pub struct RecordedBlock {
+    pub slot: u64
+    pub parent_slot: u64
+    pub blockhash: codec.Key
+    pub keys: Vec<codec.Key>
+    pub is_complete: bool
+}
+
+/// All blocks above X, the older ones first.
+pub fn ExactState.recorded_blocks(e: ExactState) -> Vec<RecordedBlock> {
+    let slots: Vec<u64> = e.chain_blocks.keys()
+    slots.sort_unstable_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    let out: Vec<RecordedBlock> = Vec.with_capacity(slots.len())
+    for s in slots {
+        let .Some(versions) = e.chain_blocks.get_view(s) else { continue }
+        for v in versions {
+            out.push(RecordedBlock {
+                slot: s,
+                parent_slot: v.parent,
+                blockhash: v.blockhash,
+                keys: v.keys.view_of().to_vec(),
+                is_complete: v.complete,
+            })
+        }
+    }
+    out
+}
+
+priv fn chain_connects(e: ExactState, slot: u64) -> bool {
+    slot == e.exact_slot || e.chain_reached.contains(slot)
+}
+
+priv fn chain_reach(mut e: ExactState, start_slot: u64) {
+    let todo: Vec<u64> = [start_slot]
+    while !todo.is_empty() {
+        let slot = try { todo.pop()? } catch { std.NotFound { .. } => break }
+        if e.chain_reached.contains(slot) {
+            continue
+        }
+        e.chain_reached.insert(slot, true)
+        if e.chain_children.get_cloned(slot) is .Some(edges) {
+            for edge in edges {
+                if edge.complete && !e.chain_reached.contains(edge.slot) {
+                    todo.push(edge.slot)
+                }
+            }
+        }
+    }
+}
+
+priv fn chain_add(mut e: ExactState, slot: u64, parent: u64, blockhash: codec.Key, move keys: Vec<codec.Key>, complete: bool) {
+    if slot <= e.exact_slot || slot <= parent {
+        return
+    }
+    let existing = e.chain_blocks.get_cloned(slot) ?? []
+    for entry in existing {
+        if entry.parent == parent && entry.complete == complete && entry.blockhash == blockhash {
+            return
+        }
+    }
+    existing.push(ChainBlock { parent, blockhash, complete, keys: move keys })
+    e.chain_blocks.insert(slot, move existing)
+
+    let edges = e.chain_children.get_cloned(parent) ?? []
+    edges.push(ChainEdge { slot, complete })
+    e.chain_children.insert(parent, move edges)
+
+    if complete && (parent == e.exact_slot || e.chain_reached.contains(parent)) {
+        chain_reach(mut e, slot)
+    }
+}
+
+priv fn chain_newest_slot(e: ExactState) -> Option<u64> {
+    let best: u64 = 0
+    let found = false
+    for s in e.chain_blocks.keys_view() {
+        if !found || s > best {
+            best = s
+            found = true
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+/// First block below newest that does not connect: `.Some((slot, .None))` for a missing block (hole),
+/// `.Some((slot, .Some(parent)))` for an incomplete recorded block whose parent connects, or `.None`.
+priv fn chain_hole(e: ExactState) -> Option<(u64, Option<u64>)> {
+    let .Some(newest) = chain_newest_slot(e) else { return .None }
+    let slot = newest
+    while !chain_connects(e, slot) {
+        // Looked at where it lies: a block of the real chain names 2,500 accounts, and with a hole below this walks over every one of them.
+        let .Some(versions) = e.chain_blocks.get_view(slot) else {
+            return .Some((slot, .None))
+        }
+        if versions.is_empty() {
+            return .Some((slot, .None))
+        }
+        for v in versions {
+            if chain_connects(e, v.parent) {
+                return .Some((slot, .Some(v.parent)))
+            }
+        }
+        let max_parent = versions[0].parent
+        for i in 1..versions.len() {
+            if versions[i].parent > max_parent {
+                max_parent = versions[i].parent
+            }
+        }
+        slot = max_parent
+    }
+    .None
+}
+
+/// Computes `C` (`contiguous_slot`) matching `state/src/exact.rs::Chain::top` exactly.
+priv fn chain_top(e: ExactState) -> u64 {
+    let .Some(newest) = chain_newest_slot(e) else {
+        return e.exact_slot
+    }
+    match chain_hole(e) {
+        .None => newest,
+        .Some((_, .Some(parent))) => parent,
+        .Some((missing, .None)) => {
+            let below: Vec<u64> = []
+            for r in e.chain_reached.keys_view() {
+                if r < missing {
+                    below.push(r)
+                }
+            }
+            if below.is_empty() {
+                return e.exact_slot
+            }
+            below.sort_unstable_by { a, b =>
+                if a > b { Ordering.Less } else if a < b { Ordering.Greater } else { Ordering.Equal }
+            }
+            let tip = below[0]
+            if newest - tip <= TIP_SLOTS {
+                return tip
+            }
+            // Mirrors `below.next()` consuming index 0 and `below.nth(FORK_BLOCKS)` returning index `1 + FORK_BLOCKS`.
+            let back_idx = 1 + FORK_BLOCKS
+            if back_idx < below.len() { below[back_idx] } else { e.exact_slot }
+        }
+    }
+}
+
+/// Returns the first missing block slot in front of `newest`, if any (incomplete blocks are not holes).
+pub fn ExactState.missing_block(e: ExactState) -> Option<u64> {
+    match chain_hole(e) {
+        .Some((slot, .None)) => .Some(slot),
+        _ => .None,
+    }
+}
+
+priv fn chain_restart(mut e: ExactState, new_from: u64) {
+    let old_blocks: Vec<(u64, Vec<ChainBlock>)> = []
+    for s in e.chain_blocks.keys_view() {
+        if s > new_from {
+            if e.chain_blocks.get_cloned(s) is .Some(vs) {
+                old_blocks.push((s, move vs))
+            }
+        }
+    }
+    old_blocks.sort_unstable_by { a, b =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+    }
+    e.chain_blocks.clear()
+    e.chain_children.clear()
+    e.chain_reached.clear()
+    e.exact_slot = new_from
+    for pair in old_blocks {
+        for blk in pair.1 {
+            chain_add(mut e, pair.0, blk.parent, blk.blockhash, blk.keys.view_of().to_vec(), blk.complete)
+        }
+    }
+}
+
+priv fn forget_touches_up_to(mut e: ExactState, slot: u64) {
+    let blocks = std.mem.replace(mut e.open_blocks, [])
+    for b in move blocks {
+        if b.slot > slot { e.open_blocks.push(move b) }
+    }
+    for idx in 0..TOUCH_SHARDS {
+        let drop_keys: Vec<codec.Key> = []
+        for k in e.touch_shards[idx].keys_view() {
+            if e.touch_shards[idx].get_cloned(k) is .Some(ts) && ts <= slot {
+                drop_keys.push(k)
+            }
+        }
+        for k in drop_keys {
+            let _ = e.touch_shards[idx].remove(k)
+        }
+    }
+    let table_keys: Vec<codec.Key> = []
+    for tk in e.appended_tables.keys_view() {
+        table_keys.push(tk)
+    }
+    for tk in table_keys {
+        if e.appended_tables.get_cloned(tk) is .Some(entries) {
+            let kept: Vec<(u64, codec.Key)> = []
+            for pair in entries {
+                if pair.0 > slot { kept.push(pair) }
+            }
+            if kept.is_empty() {
+                let _ = e.appended_tables.remove(tk)
+            } else {
+                e.appended_tables.insert(tk, move kept)
+            }
+        }
+    }
+    if e.touch_full {
+        // Re-populate marks from remaining recorded blocks > slot; clear overflow if all shards fit.
+        let rem_slots: Vec<u64> = []
+        for s in e.chain_blocks.keys_view() {
+            if s > slot { rem_slots.push(s) }
+        }
+        e.touch_full = false
+        for s in rem_slots {
+            if e.chain_blocks.get_cloned(s) is .Some(vs) {
+                for blk in vs {
+                    touch_mark_keys(mut e, blk.keys.view_of(), s)
+                }
+            }
+        }
+    }
+}
+
+/// Records one block into `ExactState`, marking `written_keys` first and then advancing `chain` and `contiguous_slot`.
+/// If `all_alts_known` is false, `contiguous_slot` stops at the block's parent until a layer passes it.
+pub fn ExactState.record_block(
+    mut e: ExactState,
+    slot: u64,
+    parent_slot: u64,
+    blockhash: codec.Key,
+    written_keys: [codec.Key],
+    all_alts_known: bool,
+) {
+    if slot <= parent_slot {
+        return
+    }
+    if slot > e.tip_slot {
+        e.tip_slot = slot
+    }
+    // Stale blocks at or below `exact_slot` are already covered by the snapshot and must not
+    // consume touch-shard capacity or trigger `touch_full` overflow.
+    if slot <= e.exact_slot {
+        return
+    }
+    // Filter out Solana's 31 reserved read-only builtin/sysvar keys from transaction write marks.
+    let filtered: Vec<codec.Key> = Vec.with_capacity(written_keys.len())
+    for k in written_keys {
+        if !codec.is_reserved_key(k) {
+            filtered.push(k)
+        }
+    }
+    touch_mark_keys(mut e, filtered.view_of(), slot)
+    chain_add(mut e, slot, parent_slot, blockhash, move filtered, all_alts_known)
+    e.contiguous_slot = std.num.max(chain_top(e), e.exact_slot)
+}
+
+/// Rewinds an abandoned fork above `canonical_slot`, dropping orphaned blocks above `canonical_slot`,
+/// rebuilding chain reachability, recomputing `tip_slot` and `contiguous_slot`, and rebuilding touch marks
+/// from the surviving blocks above `exact_slot`.
+pub fn ExactState.rewind_fork(mut e: ExactState, canonical_slot: u64) {
+    let keep_floor = std.num.max(canonical_slot, e.exact_slot)
+    let surviving: Vec<(u64, Vec<ChainBlock>)> = []
+    for s in e.chain_blocks.keys_view() {
+        if s > e.exact_slot && s <= keep_floor {
+            if e.chain_blocks.get_cloned(s) is .Some(vs) {
+                surviving.push((s, move vs))
+            }
+        }
+    }
+    surviving.sort_unstable_by { a, b =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+    }
+    e.chain_blocks.clear()
+    e.chain_children.clear()
+    e.chain_reached.clear()
+    for idx in 0..TOUCH_SHARDS {
+        e.touch_shards[idx].clear()
+    }
+    e.touch_full = false
+    // Drop ALT appends recorded on the rewound fork above `keep_floor`.
+    let table_keys: Vec<codec.Key> = []
+    for tk in e.appended_tables.keys_view() {
+        table_keys.push(tk)
+    }
+    for tk in table_keys {
+        if e.appended_tables.get_cloned(tk) is .Some(entries) {
+            let kept: Vec<(u64, codec.Key)> = []
+            for pair in entries {
+                if pair.0 > e.exact_slot && pair.0 <= keep_floor {
+                    kept.push(pair)
+                }
+            }
+            if kept.is_empty() {
+                let _ = e.appended_tables.remove(tk)
+            } else {
+                e.appended_tables.insert(tk, move kept)
+            }
+        }
+    }
+    let new_tip = e.exact_slot
+    for pair in surviving {
+        if pair.0 > new_tip { new_tip = pair.0 }
+        for blk in pair.1 {
+            touch_mark_keys(mut e, blk.keys.view_of(), pair.0)
+            chain_add(mut e, pair.0, blk.parent, blk.blockhash, blk.keys.view_of().to_vec(), blk.complete)
+        }
+    }
+    e.tip_slot = new_tip
+    e.contiguous_slot = std.num.max(chain_top(e), e.exact_slot)
+}
+
+/// Returns true if `e` covers every account on chain at `exact_slot` (except `lost`).
+pub fn ExactState.covers_all(e: ExactState) -> bool {
+    e.full_slot > 0 && e.first_slot == e.full_slot + 1 && exact_fits(e, e.full_slot)
+}
+
+/// Returns true if `steps` contains a layer starting at `full`.
+priv fn exact_fits(e: ExactState, full: u64) -> bool {
+    if full == 0 { return false }
+    for st in e.steps {
+        if st.base == full { return true }
+    }
+    false
+}
+
+priv fn exact_full_since(e: ExactState) -> u64 {
+    if e.covers_all() {
+        return e.full_slot
+    }
+    let best: u64 = 0
+    for st in e.steps {
+        if st.base > best { best = st.base }
+    }
+    best
+}
+
+priv fn exact_is_below_full(e: ExactState, base: u64) -> bool {
+    base < exact_full_since(e)
+}
+
+/// Returns true if we have followed layers with `base` and it is not below the full snapshot.
+pub fn ExactState.has_followed(e: ExactState, base: u64) -> bool {
+    if exact_is_below_full(e, base) { return false }
+    for st in e.steps {
+        if st.base == base { return true }
+    }
+    false
+}
+
+/// Candidate starting slots for a link layer to a new full snapshot (newest first, capped at 8).
+pub fn ExactState.link_starts(e: ExactState) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    for st in e.steps {
+        if st.base > 0 && e.has_followed(st.base) {
+            starts.push(st.base)
+        }
+    }
+    if e.exact_slot > 0 {
+        starts.push(e.exact_slot)
+    }
+    starts.sort_unstable_by { a, b =>
+        if a > b { Ordering.Less } else if a < b { Ordering.Greater } else { Ordering.Equal }
+    }
+    let dedup: Vec<u64> = []
+    for s in starts {
+        if dedup.is_empty() || dedup[dedup.len() - 1] != s {
+            dedup.push(s)
+        }
+    }
+    while dedup.len() > MOST_LINK_STARTS {
+        let _ = dedup.try_remove(MOST_LINK_STARTS - 1)
+    }
+    dedup
+}
+
+/// Returns true if all lists (program, owner, mint) are completely exact at `exact_slot`.
+/// Accounts put into doubt by the one-time older-version migration (`since == 0 && silenced`)
+/// Were absent from lists all along and do not block `lists_exact`.
+pub fn ExactState.lists_exact(e: ExactState) -> bool {
+    if !e.covers_all() { return false }
+    for k in e.lost.keys_view() {
+        let since = e.lost.get_cloned(k) ?? 0u64
+        if since > 0u64 || !e.silenced.contains(k) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if `key` is currently in doubt (`lost`).
+pub fn ExactState.is_in_doubt(e: ExactState, key: codec.Key) -> bool {
+    e.lost.contains(key)
+}
+
+/// Returns `.Some(last_exact_slot)` if `key` is in doubt, or `.None`.
+pub fn ExactState.doubt_slot(e: ExactState, key: codec.Key) -> Option<u64> {
+    e.lost.get_cloned(key)
+}
+
+/// The first `most` accounts in doubt, each with the slot up to which it is known and the slot of its row, for the log.
+pub fn ExactState.doubts_line(e: ExactState, most: u64) -> str {
+    let all: Vec<codec.Key> = []
+    for k in e.lost.keys_view() { all.push(k) }
+    all.sort_unstable_by { a, b => cmp_key_exact(a, b) }
+    let out: str = ""
+    for i in 0u64..std.num.min(all.len(), most) {
+        let since = e.lost.get_cloned(all[i]) ?? 0u64
+        let row = e.account_slot.get_cloned(all[i]) ?? 0u64
+        let opened = e.opened.get_cloned(all[i]) ?? 0u64
+        out = "${out} ${codec.key_to_base58(all[i])}/${since}/${row}/${opened}"
+    }
+    out
+}
+
+/// Returns the oldest `last_exact_slot` across all accounts currently in doubt, or `.None`.
+pub fn ExactState.oldest_doubt(e: ExactState) -> Option<u64> {
+    let found = false
+    let oldest: u64 = 0
+    for k in e.lost.keys_view() {
+        if e.lost.get_cloned(k) is .Some(since) {
+            if !found || since < oldest {
+                oldest = since
+                found = true
+            }
+        }
+    }
+    if found { .Some(oldest) } else { .None }
+}
+
+/// Returns the number of accounts currently in doubt (`lost`).
+pub fn ExactState.doubt_count(e: ExactState) -> u64 {
+    e.lost.len()
+}
+
+/// Returns the number of accounts currently in doubt (`lost`), for `/state/health` and logs.
+pub fn ExactState.lost_count(e: ExactState) -> u64 {
+    e.lost.len()
+}
+
+/// Returns the number of applied layers in `steps` whose ending slot lies in `[from, to]` (inclusive).
+pub fn ExactState.layers_between(e: ExactState, from: u64, to: u64) -> u64 {
+    if from > to || e.steps.is_empty() {
+        return 0
+    }
+    // First index with `step.slot >= from` (partition_point(|s| s.slot < from)).
+    let lo1: u64 = 0
+    let hi1 = e.steps.len()
+    while lo1 < hi1 {
+        let mid = lo1 + (hi1 - lo1) / 2
+        if e.steps[mid].slot < from {
+            lo1 = mid + 1
+        } else {
+            hi1 = mid
+        }
+    }
+    // First index with `step.slot > to` (partition_point(|s| s.slot <= to)), overflow-safe at `to == u64::MAX`.
+    let lo2: u64 = lo1
+    let hi2 = e.steps.len()
+    while lo2 < hi2 {
+        let mid = lo2 + (hi2 - lo2) / 2
+        if e.steps[mid].slot <= to {
+            lo2 = mid + 1
+        } else {
+            hi2 = mid
+        }
+    }
+    lo2.saturating_sub(lo1)
+}
+
+/// Returns the number of remembered applied layer steps (`<= MAX_STEPS`).
+pub fn ExactState.step_count(e: ExactState) -> u64 {
+    e.steps.len()
+}
+
+/// Returns true if `key` could have been written after `exact_slot` up to `tip_slot`
+/// (explicit block touch, touch-shard overflow, every-slot sysvar, runtime-written vote/node/collector,
+/// or epoch-start owner across an epoch boundary / 4,096 reward slots).
+pub fn ExactState.is_touched(e: ExactState, key: codec.Key) -> bool {
+    if e.exact_slot == 0 {
+        return true
+    }
+    if touch_last(e, key) is .Some(ts) && ts > e.exact_slot {
+        return true
+    }
+    let tip = std.num.max(e.tip_slot, e.exact_slot)
+    if tip > e.exact_slot {
+        if is_every_slot_sysvar(key) || e.runtime.contains(key) {
+            return true
+        }
+        if epoch_began(e.exact_slot, tip) {
+            if e.account_owners.get_cloned(key) is .Some(owner) && is_epoch_start_owner(owner) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether `key` is known to be exact at `exact_slot` (not in `lost`, and covered by full snapshot or post-reset layer).
+priv fn exact_account_known_at_x(e: ExactState, key: codec.Key) -> bool {
+    if e.exact_slot == 0 || e.lost.contains(key) {
+        return false
+    }
+    if e.account_slot.get_cloned(key) is .Some(row_slot) {
+        if row_slot > e.exact_slot { return false }
+        if row_slot >= e.first_slot { return true }
+        if row_slot > e.full_slot { return false }
+        return e.covers_all()
+    }
+    if e.closed_accounts.contains(key) {
+        return true
+    }
+    e.covers_all()
+}
+
+priv fn is_recent_slot(slot: u64, tip: u64) -> bool {
+    slot > 0 && (tip <= slot || tip - slot <= MAX_EXACT_LAG_SLOTS)
+}
+
+/// Computes the exact context slot at which `keys` can all be answered consistently:
+/// - Refuses with `NoSnapshot` if `exact_slot == 0`.
+/// - Refuses with `StaleExact` (`-32016`) if `tip > exact_slot + 1_500`.
+/// - Returns `contiguous_slot` (`C`) if NO key was touched after `X`, and `exact_slot` (`X`) as soon as ANY key was touched.
+/// - Refuses mixing an in-doubt account with accounts at `X` (or at a different doubt slot); an in-doubt account
+///   can only be answered alone (or with accounts sharing the exact same `last_exact_slot`), provided its slot is recent.
+/// - Respects `finalized_cap` (clamped at `>= X` since `X` is rooted) and `min_context_slot` (`MinContextSlot`).
+pub fn ExactState.account_read_slot(
+    e: ExactState,
+    keys: [codec.Key],
+    finalized_cap: Option<u64>,
+    min_context_slot: Option<u64>,
+) -> u64 fails { ExactRefusal } {
+    if e.exact_slot == 0 {
+        fail ExactRefusal.NoSnapshot
+    }
+    let tip = std.num.max(e.tip_slot, e.exact_slot)
+    if !is_recent_slot(e.exact_slot, tip) {
+        fail ExactRefusal.StaleExact { exact_slot: e.exact_slot, tip }
+    }
+    let c_slot = std.num.max(e.contiguous_slot, e.exact_slot)
+
+    if keys.is_empty() {
+        let newest = std.num.max(std.num.min(c_slot, tip), e.exact_slot)
+        let slot = match finalized_cap {
+            .Some(cap) => std.num.min(newest, std.num.max(cap, e.exact_slot)),
+            .None => newest,
+        }
+        if min_context_slot is .Some(min_s) && slot < min_s {
+            fail ExactRefusal.MinContextSlot { context_slot: slot }
+        }
+        return slot
+    }
+
+    let acct_slots: Vec<u64> = Vec.with_capacity(keys.len())
+    let lowest: u64 = std.u64.MAX
+    let all_same = true
+    let first_slot_val: u64 = 0
+
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let s: u64 = if e.lost.get_cloned(k) is .Some(since) {
+            if since == 0 {
+                fail ExactRefusal.AccountInDoubt { key: k, last_exact_slot: 0 }
+            }
+            since
+        } else {
+            if !exact_account_known_at_x(e, k) {
+                fail ExactRefusal.AccountInDoubt { key: k, last_exact_slot: 0 }
+            }
+            if e.is_touched(k) { e.exact_slot } else { c_slot }
+        }
+        if i == 0 {
+            first_slot_val = s
+        } else if s != first_slot_val {
+            all_same = false
+        }
+        if s < lowest {
+            lowest = s
+        }
+        acct_slots.push(s)
+    }
+
+    // Check if an in-doubt account (`acct_slot < X`) is mixed with accounts at another slot.
+    let floor = if all_same { lowest } else { e.exact_slot }
+    for i in 0..keys.len() {
+        if acct_slots[i] < floor {
+            fail ExactRefusal.AccountInDoubt { key: keys[i], last_exact_slot: acct_slots[i] }
+        }
+    }
+
+    if lowest < e.exact_slot {
+        // Answering in-doubt account(s) at their shared older `last_exact_slot`: check staleness!
+        if !is_recent_slot(lowest, tip) {
+            fail ExactRefusal.StaleExact { exact_slot: lowest, tip }
+        }
+        if min_context_slot is .Some(min_s) && lowest < min_s {
+            fail ExactRefusal.MinContextSlot { context_slot: lowest }
+        }
+        return lowest
+    }
+
+    let slot = if lowest <= e.exact_slot {
+        lowest
+    } else {
+        let newest = std.num.max(std.num.min(lowest, tip), e.exact_slot)
+        match finalized_cap {
+            .Some(cap) => std.num.min(newest, std.num.max(cap, e.exact_slot)),
+            .None => newest,
+        }
+    }
+    if min_context_slot is .Some(min_s) && slot < min_s {
+        fail ExactRefusal.MinContextSlot { context_slot: slot }
+    }
+    slot
+}
+
+/// Computes the exact context slot for index list queries (`getProgramAccounts`, `getTokenAccountsByOwner`,
+/// `getTokenLargestAccounts`, `getSupply`): ALWAYS returns `exact_slot` (`X`), NEVER `contiguous_slot` (`C`),
+/// because a block after `X` may have created a new account not yet in any index.
+pub fn ExactState.list_read_slot(
+    e: ExactState,
+    finalized_cap: Option<u64>,
+    min_context_slot: Option<u64>,
+) -> u64 fails { ExactRefusal } {
+    if e.exact_slot == 0 {
+        fail ExactRefusal.NoSnapshot
+    }
+    let tip = std.num.max(e.tip_slot, e.exact_slot)
+    if !is_recent_slot(e.exact_slot, tip) {
+        fail ExactRefusal.StaleExact { exact_slot: e.exact_slot, tip }
+    }
+    if !e.lists_exact() {
+        fail ExactRefusal.StaleExact { exact_slot: e.exact_slot, tip }
+    }
+    // `X` is a rooted snapshot bank so it is already finalized; a `finalized_cap` never lifts lists above `X`.
+    let slot = match finalized_cap {
+        .Some(cap) => std.num.min(e.exact_slot, std.num.max(cap, e.exact_slot)),
+        .None => e.exact_slot,
+    }
+    if min_context_slot is .Some(min_s) && slot < min_s {
+        fail ExactRefusal.MinContextSlot { context_slot: slot }
+    }
+    slot
+}
+
+/// Evaluates whether a layer `(base_slot, slot]` follows the current `ExactState` without starting over.
+pub fn ExactState.follows(e: ExactState, base_slot: u64, told: bool) -> bool {
+    if e.exact_slot == 0 { return true }
+    if told || base_slot == e.exact_slot { return true }
+    if base_slot < e.exact_slot && !e.steps.is_empty() {
+        let last_base = e.steps[e.steps.len() - 1].base
+        return last_base <= base_slot
+    }
+    false
+}
+
+/// Accounts that are there at X and that the next layer would have to list, but does not. A snapshot leaves out an account that was opened after
+/// its base and is closed again, so these are closed. The sum of all accounts proves it.
+///
+/// The next layer can stand on an older base than the last one: a peer that makes a full snapshot seldom offers the way to the next one when the
+/// others have none.
+pub fn ExactState.gone_since_last_layer(
+    e: ExactState,
+    base_slot: u64,
+    slot: u64,
+    listed: Map<codec.Key, bool>,
+    view: accounts.AccountSnapshotView,
+) -> Vec<codec.Key> {
+    let out: Vec<codec.Key> = []
+    if e.last_layer.slot == 0u64 || e.last_layer.slot != e.exact_slot { return out }
+    // What the last layer lists was written after its base, so after every older one too.
+    if base_slot <= e.last_layer.base {
+        for k in e.last_layer.keys.keys_view() {
+            if !listed.contains(k) { out.push(k) }
+        }
+    }
+    if base_slot == e.last_layer.base || base_slot >= e.exact_slot { return out }
+    // The others were written by an earlier layer. Nobody can close an account without naming it in a transaction.
+    let named = exact_touched_between_no_runtime(e, e.exact_slot, slot)
+    for k in named.keys_view() {
+        if listed.contains(k) || (base_slot <= e.last_layer.base && e.last_layer.keys.contains(k)) { continue }
+        let is_closed: bool = is_opened_since(e, k, base_slot)
+            || (e.fate(base_slot, .Some(view.key_changed_slot(k)), true, .None) is .Closed)
+        if is_closed { out.push(k) }
+    }
+    out
+}
+
+/// Classifies how a candidate layer `(base_slot, slot]` fits on top of the current `ExactState`
+/// (exact port of `state/src/db.rs::StateDb::layer_fit`).
+pub fn ExactState.layer_fit(e: ExactState, base_slot: u64, slot: u64) -> LayerFit {
+    let last_is_known = e.last_layer.slot == e.exact_slot
+    let told = e.exact_slot > 0 && !e.touch_full && chain_connects(e, slot)
+    if e.exact_slot == 0 || base_slot == e.exact_slot {
+        LayerFit.Clean
+    } else if !e.follows(base_slot, told) || !(told || last_is_known) {
+        LayerFit.StartsOver
+    } else if e.has_followed(base_slot) {
+        LayerFit.Clean
+    } else if base_slot > e.exact_slot {
+        LayerFit.Above
+    } else if exact_is_below_full(e, base_slot) {
+        LayerFit.Below
+    } else {
+        LayerFit.Beside
+    }
+}
+
+priv fn step_base_of_slot(steps: [Step], target_slot: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = steps.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if steps[mid].slot == target_slot {
+            return .Some(steps[mid].base)
+        } else if steps[mid].slot < target_slot {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// One of our layers has ended at this very slot. So of every account whose row is not younger we know that it was there
+/// then, and need no second layer to tell.
+priv fn ended_exactly_at(e: ExactState, slot: u64) -> bool {
+    step_base_of_slot(e.steps.view_of(), slot).is_some()
+}
+
+/// Judges what has become of an account with stored `(row_slot, present)` (which was right at some slot >= `base`)
+/// if a later layer with `base` does not list it. `listed_after` is the base of the layer that ended at that slot
+/// if it listed the account. Exact port of `state/src/exact.rs::View::fate` (including `LAYERS_TO_STAY`).
+pub fn ExactState.fate(
+    e: ExactState,
+    base: u64,
+    row_slot: Option<u64>,
+    present: bool,
+    listed_after: Option<u64>,
+) -> Fate {
+    let from_layer_slot: Option<u64> = match row_slot {
+        .Some(rs) => if rs >= e.first_slot { .Some(rs) } else { .None },
+        .None => .None,
+    }
+    let .Some(rs) = from_layer_slot else {
+        // No layer has listed it, so it has been unchanged since the full snapshot.
+        let gone = !present && e.covers_all()
+        let is_told = gone || !exact_is_below_full(e, base)
+        return if is_told { Fate.Unchanged } else { Fate.Unclear }
+    }
+    if !present {
+        return Fate.Unchanged
+    }
+    // Whatever a layer lists was written after its base.
+    let listed_base = step_base_of_slot(e.steps.view_of(), rs) ?? 0u64
+    let written_after = std.num.max(listed_base, listed_after ?? 0u64)
+    if written_after >= base {
+        Fate.Closed
+    } else if rs <= base
+        && (listed_after is .None || ended_exactly_at(e, base) || e.layers_between(rs, base) >= LAYERS_TO_STAY)
+    {
+        // It was there at the base. If it had been closed since then, it would be listed with 0 lamports.
+        Fate.Unchanged
+    } else {
+        Fate.Unclear
+    }
+}
+
+/// Judges fate of an unlisted account using `steps` history (exact port of `state/src/exact.rs::View::fate`).
+priv fn exact_fate(e: ExactState, base: u64, key: codec.Key, listed_after: Option<u64>) -> Fate {
+    if e.closed_accounts.contains(key) {
+        return Fate.Unchanged
+    }
+    let row_slot = e.account_slot.get_cloned(key)
+    e.fate(base, row_slot, true, listed_after)
+}
+
+/// Judges fate of an unlisted account using a remembered previous layer `own` on the SAME base `own.base == base`
+/// (exact port of `state/src/exact.rs::View::fate_after`).
+priv fn exact_fate_after(e: ExactState, own: LastLayer, key: codec.Key) -> Option<Fate> {
+    if e.closed_accounts.contains(key) {
+        return .Some(Fate.Unchanged)
+    }
+    if own.keys.contains(key) {
+        return .Some(Fate.Closed)
+    }
+    let doubted = own.lost.get_cloned(key)
+    let row_slot = e.account_slot.get_cloned(key) ?? e.full_slot
+    if row_slot <= own.slot {
+        return if doubted is .None { .Some(Fate.Unchanged) } else { .None }
+    }
+    let .Some(changed_base) = step_base_of_slot(e.steps.view_of(), row_slot) else {
+        return .None
+    }
+    let was_known = match doubted {
+        .None => true,
+        .Some(since) => since >= own.base,
+    }
+    if was_known && !exact_is_below_full(e, changed_base) {
+        .Some(Fate.Closed)
+    } else {
+        .None
+    }
+}
+
+/// Collects every account touched in `(from_slot, to_slot]` mapped to the EARLIEST slot that touched it.
+priv fn exact_touched_between(e: ExactState, from_slot: u64, to_slot: u64) -> Map<codec.Key, u64> {
+    let out: Map<codec.Key, u64> = Map.new()
+    let next_slot = from_slot.saturating_add(1)
+    for k in e.runtime.keys_view() {
+        out.insert(k, next_slot)
+    }
+    if epoch_began(from_slot, to_slot) {
+        for k in e.account_owners.keys_view() {
+            if e.account_owners.get_cloned(k) is .Some(owner) && is_epoch_start_owner(owner) {
+                if !out.contains(k) {
+                    out.insert(k, next_slot)
+                }
+            }
+        }
+    }
+    let slots: Vec<u64> = []
+    for s in e.chain_blocks.keys_view() {
+        if s > from_slot && s <= to_slot {
+            slots.push(s)
+        }
+    }
+    slots.sort_unstable_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    for s in slots {
+        if e.chain_blocks.get_cloned(s) is .Some(vs) {
+            for blk in vs {
+                for k in blk.keys {
+                    if !out.contains(k) {
+                        out.insert(k, s)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn push_step_bounded(mut e: ExactState, step: Step) {
+    if e.steps.len() >= MAX_STEPS {
+        // Keep the first layer of each base (for `fits`) plus the newest half (for `fate`).
+        let recent = e.steps[e.steps.len() - MAX_STEPS / 2].slot
+        let seen_bases: Map<u64, bool> = Map.new()
+        let kept: Vec<Step> = Vec.with_capacity(MAX_STEPS)
+        for st in e.steps {
+            let first_for_base = !seen_bases.contains(st.base)
+            if first_for_base {
+                seen_bases.insert(st.base, true)
+            }
+            if st.slot >= recent || first_for_base {
+                kept.push(st)
+            }
+        }
+        e.steps = move kept
+    }
+    e.steps.push(step)
+}
+
+/// Collects every account explicitly named by recorded blocks in `(from_slot, to_slot]`
+/// WITHOUT runtime-written or epoch-start accounts (`2f320cd`: "nobody can close an account without naming it").
+priv fn exact_touched_between_no_runtime(e: ExactState, from_slot: u64, to_slot: u64) -> Map<codec.Key, u64> {
+    let out: Map<codec.Key, u64> = Map.new()
+    let slots: Vec<u64> = []
+    for s in e.chain_blocks.keys_view() {
+        if s > from_slot && s <= to_slot {
+            slots.push(s)
+        }
+    }
+    slots.sort_unstable_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    for s in slots {
+        if e.chain_blocks.get_cloned(s) is .Some(vs) {
+            for blk in vs {
+                for k in blk.keys {
+                    if !out.contains(k) {
+                        out.insert(k, s)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn is_opened_since(e: ExactState, key: codec.Key, base: u64) -> bool {
+    if e.opened.get_cloned(key) is .Some(before) {
+        return before >= base
+    }
+    false
+}
+
+priv fn exact_account_known_at_x_with_pre(
+    e: ExactState,
+    key: codec.Key,
+    pre_live_slots: Map<codec.Key, u64>,
+) -> bool {
+    if e.exact_slot == 0 || e.lost.contains(key) {
+        return false
+    }
+    if pre_live_slots.get_cloned(key) is .Some(row_slot) {
+        if row_slot > e.exact_slot { return false }
+        if row_slot >= e.first_slot { return true }
+        if row_slot > e.full_slot { return false }
+        return e.covers_all()
+    }
+    exact_account_known_at_x(e, key)
+}
+
+priv fn pre_live_slot_of(
+    e: ExactState,
+    key: codec.Key,
+    pre_live_slots: Map<codec.Key, u64>,
+) -> Option<u64> {
+    if pre_live_slots.get_cloned(key) is .Some(rs) {
+        return .Some(rs)
+    }
+    if e.closed_accounts.contains(key) {
+        return .None
+    }
+    e.account_slot.get_cloned(key)
+}
+
+priv fn exact_fate_with_pre(
+    e: ExactState,
+    base: u64,
+    key: codec.Key,
+    listed_after: Option<u64>,
+    pre_live_slots: Map<codec.Key, u64>,
+) -> Fate {
+    if pre_live_slots.get_cloned(key) is .Some(rs) {
+        return e.fate(base, .Some(rs), true, listed_after)
+    }
+    if e.closed_accounts.contains(key) {
+        return Fate.Unchanged
+    }
+    let row_slot = e.account_slot.get_cloned(key)
+    e.fate(base, row_slot, true, listed_after)
+}
+
+priv fn exact_fate_after_with_pre(
+    e: ExactState,
+    own: LastLayer,
+    key: codec.Key,
+    pre_live_slots: Map<codec.Key, u64>,
+) -> Option<Fate> {
+    if !pre_live_slots.contains(key) && e.closed_accounts.contains(key) {
+        return .Some(Fate.Unchanged)
+    }
+    if own.keys.contains(key) {
+        return .Some(Fate.Closed)
+    }
+    let doubted = own.lost.get_cloned(key)
+    let row_slot: u64 = match pre_live_slots.get_cloned(key) {
+        .Some(rs) => rs,
+        .None => e.account_slot.get_cloned(key) ?? e.full_slot,
+    }
+    if row_slot <= own.slot {
+        return if doubted is .None { .Some(Fate.Unchanged) } else { .None }
+    }
+    let .Some(changed_base) = step_base_of_slot(e.steps.view_of(), row_slot) else {
+        return .None
+    }
+    let was_known = match doubted {
+        .None => true,
+        .Some(since) => since >= own.base,
+    }
+    if was_known && !exact_is_below_full(e, changed_base) {
+        .Some(Fate.Closed)
+    } else {
+        .None
+    }
+}
+
+/// Returns current heal counters (`accounts`, `changed`, `closed`, `silent`, `silent_now`,
+/// `as_before`, `untold`, `untold_example`) matching `state/src/exact.rs::HealStatus`.
+pub fn ExactState.heal_counters(e: ExactState) -> HealCounters {
+    let ex: Option<str> = match e.heal_untold_example {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    HealCounters {
+        accounts: e.heal_accounts,
+        changed: e.heal_changed,
+        closed: e.heal_closed_total,
+        silent: e.heal_silent_total,
+        silent_now: e.heal_silent_now,
+        as_before: e.heal_as_before,
+        untold: e.heal_untold_total,
+        untold_example: move ex,
+        unclear_blocks: e.open_blocks.len(),
+    }
+}
+
+/// Returns the exact slot at which `key` was observed absent before a later layer listed it, if any.
+pub fn ExactState.opened_slot(e: ExactState, key: codec.Key) -> Option<u64> {
+    e.opened.get_cloned(key)
+}
+
+/// Returns true if `key` changed without being named by any recorded block.
+pub fn ExactState.is_untold(e: ExactState, key: codec.Key) -> bool {
+    e.untold.contains(key)
+}
+
+/// Returns true if `key` was put into doubt by the one-time older-version migration.
+pub fn ExactState.is_silenced(e: ExactState, key: codec.Key) -> bool {
+    e.silenced.contains(key)
+}
+
+/// Returns the slot of the newest remembered layer (`last_layer.slot`).
+pub fn ExactState.last_layer_slot(e: ExactState) -> u64 {
+    e.last_layer.slot
+}
+
+/// Returns the base slot of the newest remembered layer (`last_layer.base`).
+pub fn ExactState.last_layer_base(e: ExactState) -> u64 {
+    e.last_layer.base
+}
+
+/// Returns the first-layer slot watermark (`first_slot`).
+pub fn ExactState.first_slot_value(e: ExactState) -> u64 {
+    e.first_slot
+}
+
+/// Returns a deterministic sorted copy of all accounts in doubt (`(key, since_slot)`).
+pub fn ExactState.copy_lost_entries(e: ExactState) -> Vec<(codec.Key, u64)> {
+    let out: Vec<(codec.Key, u64)> = Vec.with_capacity(e.lost.len())
+    let ks = e.lost.keys_view()
+    let vs = e.lost.values_view()
+    for i in 0u64..ks.len() {
+        out.push((ks[i], vs[i]))
+    }
+    out.sort_unstable_by { a, b => cmp_key_exact(a.0, b.0) }
+    out
+}
+
+/// Marks `key` in doubt with `since_slot` (used by `ExactMirror` when projecting `cm.exact` into reader views).
+pub fn ExactState.set_lost_entry(mut e: ExactState, key: codec.Key, since: u64) {
+    e.lost.insert(key, since)
+    e.last_layer.lost.insert(key, since)
+}
+
+/// Clears all doubt entries from `e`.
+pub fn ExactState.clear_lost_entries(mut e: ExactState) {
+    e.lost.clear()
+    e.last_layer.lost.clear()
+}
+
+/// Returns a copy of the applied layer step history (`steps`).
+pub fn ExactState.copy_steps(e: ExactState) -> Vec<Step> {
+    e.steps.view_of().to_vec()
+}
+
+/// Returns a deterministic sorted copy of keys silenced by the one-time `58cdf0d` migration.
+pub fn ExactState.copy_silenced_keys(e: ExactState) -> Vec<codec.Key> {
+    let out: Vec<codec.Key> = Vec.with_capacity(e.silenced.len())
+    let ks = e.silenced.keys_view()
+    for i in 0u64..ks.len() {
+        out.push(ks[i])
+    }
+    out.sort_unstable_by { a, b => cmp_key_exact(a, b) }
+    out
+}
+
+/// Applies compact mirror metadata (`full_slot`, `first_slot`, `steps`, `lost`, `silenced`) onto
+/// a reader-view `ExactState` without cloning large `last_layer.keys` / `account_slot` maps.
+pub fn ExactState.apply_mirror_meta(
+    mut e: ExactState,
+    full_slot: u64,
+    first_slot: u64,
+    steps: [Step],
+    lost: [(codec.Key, u64)],
+    silenced: [codec.Key],
+) {
+    e.full_slot = full_slot
+    e.first_slot = first_slot
+    e.steps = steps.to_vec()
+    e.lost.clear()
+    e.last_layer.lost.clear()
+    for i in 0u64..lost.len() {
+        e.lost.insert(lost[i].0, lost[i].1)
+        e.last_layer.lost.insert(lost[i].0, lost[i].1)
+    }
+    e.silenced.clear()
+    for i in 0u64..silenced.len() {
+        e.silenced.insert(silenced[i], true)
+    }
+}
+
+/// Sets `last_layer.base` and `last_layer.slot` on a reader-view `ExactState` without cloning
+/// `last_layer.keys`, so `layer_fit` sees the true `last_is_known` state after restarts and gaps.
+pub fn ExactState.set_last_layer_pos(mut e: ExactState, base: u64, slot: u64) {
+    e.last_layer.base = base
+    e.last_layer.slot = slot
+}
+
+/// Copies compact read-view exactness state (`lost`, `full_slot`, `first_slot`, `steps`, `silenced`)
+/// from `src` onto a lightweight mirror `dst` without cloning large `last_layer.keys` / `account_slot` maps.
+pub fn ExactState.sync_view_metadata_from(mut dst: ExactState, src: ExactState) {
+    dst.full_slot = src.full_slot
+    dst.first_slot = src.first_slot
+    dst.steps = src.steps.view_of().to_vec()
+    dst.lost = clone_key_u64_map(src.lost)
+    dst.last_layer.base = src.last_layer.base
+    dst.last_layer.slot = src.last_layer.slot
+    dst.last_layer.lost = clone_key_u64_map(src.lost)
+    dst.silenced = clone_key_bool_map(src.silenced)
+    dst.silenced_checked = src.silenced_checked
+}
+
+/// Returns the keys listed by the newest applied layer (for restart fingerprint validation `6ab6dd5`).
+pub fn ExactState.last_layer_keys(e: ExactState) -> Vec<codec.Key> {
+    let out: Vec<codec.Key> = Vec.with_capacity(e.last_layer.keys.len())
+    for k in e.last_layer.keys.keys_view() {
+        out.push(k)
+    }
+    out
+}
+
+/// Returns true if an unfinished layer left rows behind on disk.
+pub fn ExactState.has_unfinished_layers(e: ExactState) -> bool {
+    !e.unfinished_layers.is_empty()
+}
+
+/// Records rows left behind by an interrupted layer `(base_slot, slot]` (`write_half_a_layer_for_tests`).
+pub fn ExactState.record_unfinished_layer(
+    mut e: ExactState,
+    base_slot: u64,
+    slot: u64,
+    keys: [codec.Key],
+) {
+    let found = false
+    for st in e.unfinished_layers {
+        if st.base == base_slot && st.slot == slot {
+            found = true
+            break
+        }
+    }
+    if !found {
+        e.unfinished_layers.push(Step { base: base_slot, slot })
+    }
+    for k in keys {
+        let prev = e.unfinished_keys.get_cloned(k) ?? 0u64
+        if slot > prev {
+            e.unfinished_keys.insert(k, slot)
+        }
+    }
+}
+
+/// Makes the persisted exact state look as if an older version (prior to `58cdf0d`) had written it.
+pub fn ExactState.make_older_for_tests(mut e: ExactState) {
+    e.silenced_checked = false
+    e.silenced.clear()
+}
+
+/// One-time migration: whatever has become closed without a word of the blocks is put
+/// in doubt (`since = 0`) until a layer or the full snapshot below it settles it. Lists did without
+/// these accounts all along and do not wait for them. Returns how many accounts entered doubt.
+pub fn ExactState.doubt_what_silence_has_closed(mut e: ExactState) -> u64 {
+    if e.silenced_checked {
+        return 0u64
+    }
+    let keys: Vec<codec.Key> = []
+    if e.covers_all() {
+        for k in e.untold.keys_view() {
+            let is_closed_now = e.closed_accounts.contains(k) && !e.account_slot.contains(k)
+            let lost_ok = match e.lost.get_cloned(k) {
+                .None => true,
+                .Some(since) => since == 0u64,
+            }
+            if is_closed_now && lost_ok {
+                keys.push(k)
+            }
+        }
+    }
+    keys.sort_unstable_by { a, b => cmp_key_exact(a, b) }
+    for k in keys {
+        e.lost.insert(k, 0u64)
+        e.silenced.insert(k, true)
+    }
+    if !keys.is_empty() {
+        e.last_layer.lost = clone_key_u64_map(e.lost)
+    }
+    e.silenced_checked = true
+    keys.len()
+}
+
+/// Applies layer `(base_slot, slot]` listing `listed_keys` using ALL 5 `exact.rs` transition rules
+/// plus `2f320cd` / `58cdf0d` / `81ba39b` silence & opened rules.
+pub fn ExactState.step_layer(
+    mut e: ExactState,
+    base_slot: u64,
+    slot: u64,
+    listed_keys: [codec.Key],
+) -> LayerJudgment {
+    let empty_pre: Map<codec.Key, u64> = Map.new()
+    let rep = step_layer_exact_core(mut e, base_slot, slot, listed_keys, [], listed_keys, empty_pre, true, false, false)
+    LayerJudgment {
+        closed_keys: move rep.closed_keys,
+        doubt_keys: move rep.doubt_keys,
+        reset_all: rep.reset_all,
+    }
+}
+
+/// Same as `step_layer`, distinguishing all `listed_keys` from `changed_keys` whose value actually differed
+/// from the prior layer (preserving unchanged accounts' older `account_slot` for Rule 4 / `LAYERS_TO_STAY`).
+pub fn ExactState.step_layer_with_changes(
+    mut e: ExactState,
+    base_slot: u64,
+    slot: u64,
+    listed_keys: [codec.Key],
+    changed_keys: [codec.Key],
+) -> LayerJudgment {
+    let empty_pre: Map<codec.Key, u64> = Map.new()
+    let rep = step_layer_exact_core(mut e, base_slot, slot, listed_keys, [], changed_keys, empty_pre, true, false, false)
+    LayerJudgment {
+        closed_keys: move rep.closed_keys,
+        doubt_keys: move rep.doubt_keys,
+        reset_all: rep.reset_all,
+    }
+}
+
+/// Full layer transition distinguishing live listed keys,
+/// explicitly closed keys (`lamports == 0`), and keys whose value changed compared to stored rows.
+pub fn ExactState.step_layer_exact(
+    mut e: ExactState,
+    base_slot: u64,
+    slot: u64,
+    listed_live_keys: [codec.Key],
+    listed_closed_keys: [codec.Key],
+    changed_keys: [codec.Key],
+    start_over: bool,
+) -> ExactLayerReport {
+    let empty_pre: Map<codec.Key, u64> = Map.new()
+    step_layer_exact_core(mut e, base_slot, slot, listed_live_keys, listed_closed_keys, changed_keys, empty_pre, start_over, false, true)
+}
+
+/// Full layer transition with optional `restarted_without_prints` flag (disables `untold` on keys
+/// previously listed when fingerprints were unavailable after an unprepared restart, matching `6ab6dd5`).
+pub fn ExactState.step_layer_exact_with_restart(
+    mut e: ExactState,
+    base_slot: u64,
+    slot: u64,
+    listed_live_keys: [codec.Key],
+    listed_closed_keys: [codec.Key],
+    changed_keys: [codec.Key],
+    start_over: bool,
+    restarted_without_prints: bool,
+) -> ExactLayerReport {
+    let empty_pre: Map<codec.Key, u64> = Map.new()
+    step_layer_exact_core(mut e, base_slot, slot, listed_live_keys, listed_closed_keys, changed_keys, empty_pre, start_over, restarted_without_prints, true)
+}
+
+/// Full layer transition backed by a live `accounts.AccountSnapshotView` so 40M-account full snapshots
+/// never need to populate `ExactState.account_slot` in RAM: only newly listed keys not in `last_layer` on
+/// `base_slot` are checked against `prev_view` (`prev_view.get_many` + O(1) `prev_view.key_changed_slot`).
+pub fn ExactState.step_layer_with_view(
+    mut e: ExactState,
+    base_slot: u64,
+    slot: u64,
+    listed_live_keys: [codec.Key],
+    listed_closed_keys: [codec.Key],
+    changed_keys: [codec.Key],
+    prev_view: accounts.AccountSnapshotView,
+    start_over: bool,
+) -> ExactLayerReport needs { std.sys.Fs } fails { accounts.AccountsError } {
+    let probe: Vec<codec.Key> = []
+    for k in listed_live_keys {
+        let is_new = e.last_layer.base != base_slot || !e.last_layer.keys.contains(k)
+        if is_new && !e.account_slot.contains(k) && !e.closed_accounts.contains(k) {
+            probe.push(k)
+        }
+    }
+    for k in listed_closed_keys {
+        if !e.account_slot.contains(k) && !e.closed_accounts.contains(k) {
+            probe.push(k)
+        }
+    }
+    let pre_live_slots: Map<codec.Key, u64> = Map.new()
+    if !probe.is_empty() && prev_view.slot() > 0u64 {
+        let (_, rows) = prev_view.get_many(probe.view_of())?
+        for i in 0u64..probe.len() {
+            if rows[i] is .Some(acc) {
+                if acc.lamports > 0u64 {
+                    let rs = prev_view.key_changed_slot(probe[i])
+                    pre_live_slots.insert(probe[i], rs)
+                }
+            }
+        }
+    }
+    step_layer_exact_core(mut e, base_slot, slot, listed_live_keys, listed_closed_keys, changed_keys, pre_live_slots, start_over, false, true)
+}
+
+priv fn step_layer_exact_core(
+    mut e: ExactState,
+    base_slot: u64,
+    slot: u64,
+    listed_live_keys: [codec.Key],
+    listed_closed_keys: [codec.Key],
+    changed_keys: [codec.Key],
+    pre_live_slots: Map<codec.Key, u64>,
+    start_over: bool,
+    restarted_without_prints: bool,
+    track_untold: bool,
+) -> ExactLayerReport {
+    if slot <= e.exact_slot || base_slot >= slot {
+        return ExactLayerReport {
+            told: false,
+            closed_keys: [],
+            doubt_keys: [],
+            silent: 0u64,
+            as_before: 0u64,
+            as_before_keys: [],
+            untold_keys: [],
+            lost: e.lost.len(),
+            reset_all: false,
+        }
+    }
+
+    let explicit_closed_set: Map<codec.Key, bool> = Map.with_capacity(listed_closed_keys.len())
+    for k in listed_closed_keys {
+        explicit_closed_set.insert(k, true)
+    }
+    let live_set: Map<codec.Key, bool> = Map.with_capacity(listed_live_keys.len())
+    for k in listed_live_keys {
+        if !explicit_closed_set.contains(k) {
+            live_set.insert(k, true)
+        }
+    }
+    let listed_set: Map<codec.Key, bool> = Map.with_capacity(live_set.len() + explicit_closed_set.len())
+    for k in live_set.keys_view() {
+        listed_set.insert(k, true)
+    }
+    for k in explicit_closed_set.keys_view() {
+        listed_set.insert(k, true)
+    }
+    let changed_set: Map<codec.Key, bool> = Map.with_capacity(changed_keys.len())
+    for k in changed_keys {
+        changed_set.insert(k, true)
+    }
+    let total_listed: u64 = listed_set.len()
+    let step = Step { base: base_slot, slot }
+
+    // Initial layer when no snapshot existed yet (`exact_slot == 0`).
+    if e.exact_slot == 0 {
+        e.base_slot = base_slot
+        e.first_slot = slot
+        e.steps = [step]
+        e.lost.clear()
+        e.left_layers.clear()
+        e.opened.clear()
+        e.unfinished_layers.clear()
+        e.unfinished_keys.clear()
+        for k in live_set.keys_view() {
+            e.account_slot.insert(k, slot)
+            let _ = e.closed_accounts.remove(k)
+        }
+        for k in explicit_closed_set.keys_view() {
+            let _ = e.account_slot.remove(k)
+            e.closed_accounts.insert(k, true)
+        }
+        e.last_layer = LastLayer {
+            base: base_slot,
+            slot,
+            keys: move listed_set,
+            lost: Map.new(),
+        }
+        e.heal_accounts = total_listed
+        e.heal_changed = changed_set.len()
+        e.heal_silent_now = 0u64
+        e.heal_as_before = 0u64
+        chain_restart(mut e, slot)
+        forget_touches_up_to(mut e, slot)
+        if slot > e.tip_slot { e.tip_slot = slot }
+        e.contiguous_slot = std.num.max(chain_top(e), e.exact_slot)
+        return ExactLayerReport {
+            told: false,
+            closed_keys: [],
+            doubt_keys: [],
+            silent: 0u64,
+            as_before: 0u64,
+            as_before_keys: [],
+            untold_keys: [],
+            lost: 0u64,
+            reset_all: false,
+        }
+    }
+
+    let old_x = e.exact_slot
+    let prev_base = e.base_slot
+    let last_is_known = e.last_layer.slot == old_x
+    let told = !e.touch_full && chain_connects(e, slot)
+    let can_follow = e.follows(base_slot, told) && (told || base_slot == old_x || last_is_known)
+
+    // Rule 5: Nothing connects — reset / start over.
+    if !can_follow {
+        if !start_over {
+            return ExactLayerReport {
+                told,
+                closed_keys: [],
+                doubt_keys: [],
+                silent: 0u64,
+                as_before: 0u64,
+                as_before_keys: [],
+                untold_keys: [],
+                lost: e.lost.len(),
+                reset_all: true,
+            }
+        }
+        e.base_slot = base_slot
+        e.first_slot = slot
+        e.steps = [step]
+        e.lost.clear()
+        e.left_layers.clear()
+        e.opened.clear()
+        e.account_slot.clear()
+        e.closed_accounts.clear()
+        e.unfinished_layers.clear()
+        e.unfinished_keys.clear()
+        for k in live_set.keys_view() {
+            e.account_slot.insert(k, slot)
+        }
+        for k in explicit_closed_set.keys_view() {
+            e.closed_accounts.insert(k, true)
+        }
+        e.last_layer = LastLayer {
+            base: base_slot,
+            slot,
+            keys: move listed_set,
+            lost: Map.new(),
+        }
+        e.heal_accounts = total_listed
+        e.heal_changed = total_listed
+        e.heal_silent_now = 0u64
+        e.heal_as_before = 0u64
+        chain_restart(mut e, slot)
+        forget_touches_up_to(mut e, slot)
+        if slot > e.tip_slot { e.tip_slot = slot }
+        e.contiguous_slot = std.num.max(chain_top(e), e.exact_slot)
+        return ExactLayerReport {
+            told,
+            closed_keys: [],
+            doubt_keys: [],
+            silent: 0u64,
+            as_before: 0u64,
+            as_before_keys: [],
+            untold_keys: [],
+            lost: 0u64,
+            reset_all: true,
+        }
+    }
+
+    // =========================================================================
+    // Phase A: `judge_unlisted` (commits 6f719e4, 2f320cd, 58cdf0d)
+    // Runs BEFORE `leave_out_as_before` modifies `listed_set` or `e.opened`!
+    // =========================================================================
+    let closed_keys: Vec<codec.Key> = []
+    let new_lost: Map<codec.Key, u64> = Map.new()
+    let silent_count: u64 = 0u64
+
+    // 0. Unfinished left-behind rows (`judge_left_behind`).
+    let left_behind_keys: Vec<codec.Key> = []
+    let left_behind_fates: Map<codec.Key, (Fate, u64)> = Map.new()
+    if !e.unfinished_keys.is_empty() {
+        for uk in e.unfinished_keys.keys_view() {
+            if listed_set.contains(uk) { continue }
+            if e.unfinished_keys.get_cloned(uk) is .Some(uslot) && uslot > old_x {
+                let ubase_opt: Option<u64> = .None
+                for ust in e.unfinished_layers {
+                    if ust.slot == uslot {
+                        ubase_opt = .Some(ust.base)
+                        break
+                    }
+                }
+                let u_fate: Fate = if ubase_opt is .Some(ub) {
+                    if base_slot <= ub {
+                        Fate.Closed
+                    } else if told && uslot <= slot {
+                        let later = exact_touched_between(e, uslot, slot)
+                        if !later.contains(uk) { Fate.Unchanged } else { Fate.Unclear }
+                    } else {
+                        Fate.Unclear
+                    }
+                } else {
+                    Fate.Unclear
+                }
+                left_behind_keys.push(uk)
+                left_behind_fates.insert(uk, (u_fate, uslot))
+            }
+        }
+        left_behind_keys.sort_unstable_by { a, b => cmp_key_exact(a, b) }
+    }
+
+    // Locate remembered previous layer on the same `base_slot` by index (zero deep clone).
+    let own_is_last: bool = e.last_layer.base == base_slot && e.last_layer.slot > 0
+    let own_left_idx: Option<u64> = if own_is_last {
+        .None
+    } else {
+        let found_idx: Option<u64> = .None
+        for li in 0u64..e.left_layers.len() {
+            if e.left_layers[li].base == base_slot && e.left_layers[li].slot > 0 {
+                found_idx = .Some(li)
+                break
+            }
+        }
+        found_idx
+    }
+
+    let candidates: Map<codec.Key, u64> = Map.new()
+
+    // 1. Existing doubts not listed in this layer and not left-behind.
+    for k in e.lost.keys_view() {
+        if listed_set.contains(k) || left_behind_fates.contains(k) { continue }
+        if e.lost.get_cloned(k) is .Some(since) {
+            if base_slot <= since {
+                candidates.insert(k, since)
+            } else {
+                new_lost.insert(k, since)
+            }
+        }
+    }
+
+    // 2. Exact `if / else if / else if` from commits `2f320cd` + `58cdf0d`:
+    //    - `told && base < old_x`: ONLY keys named by recorded blocks (no runtime, no blind last.keys dump!)
+    //    - `told && base > old_x`: keys touched (with runtime) at or before `base` go into doubt
+    //    - `!told && base < old_x`: unlisted `last_layer.keys` not already in `old.lost`
+    if told && base_slot < old_x {
+        let named = exact_touched_between_no_runtime(e, old_x, slot)
+        for k in named.keys_view() {
+            if listed_set.contains(k) || left_behind_fates.contains(k) || e.lost.contains(k) { continue }
+            if !candidates.contains(k) {
+                candidates.insert(k, old_x)
+            }
+        }
+    } else if told && base_slot > old_x {
+        let written = exact_touched_between(e, old_x, slot)
+        for k in written.keys_view() {
+            if listed_set.contains(k) || left_behind_fates.contains(k) || e.lost.contains(k) { continue }
+            let first_touch = written.get_cloned(k) ?? old_x.saturating_add(1)
+            if first_touch <= base_slot {
+                let since_val = if exact_account_known_at_x_with_pre(e, k, pre_live_slots) { old_x } else { 0u64 }
+                new_lost.insert(k, since_val)
+            }
+        }
+    } else if base_slot < old_x {
+        for k in e.last_layer.keys.keys_view() {
+            if listed_set.contains(k) || left_behind_fates.contains(k) || e.lost.contains(k) { continue }
+            if !candidates.contains(k) {
+                candidates.insert(k, old_x)
+            }
+        }
+    }
+
+    let cand_keys: Vec<codec.Key> = Vec.with_capacity(candidates.len())
+    for k in candidates.keys_view() {
+        cand_keys.push(k)
+    }
+    cand_keys.sort_unstable_by { a, b => cmp_key_exact(a, b) }
+
+    for k in cand_keys {
+        let since = candidates.get_cloned(k) ?? old_x
+        let was_exact_at_x = exact_account_known_at_x_with_pre(e, k, pre_live_slots)
+
+        let fate_opt: Option<Fate> = if since == old_x && was_exact_at_x {
+            if own_is_last {
+                exact_fate_after_with_pre(e, e.last_layer, k, pre_live_slots)
+            } else if own_left_idx is .Some(li) {
+                exact_fate_after_with_pre(e, e.left_layers[li], k, pre_live_slots)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+
+        let fate: Fate = match fate_opt {
+            .Some(f) => f,
+            .None => {
+                let ended_base: Option<u64> = if e.last_layer.slot == since && e.last_layer.keys.contains(k) {
+                    .Some(e.last_layer.base)
+                } else {
+                    let eb: Option<u64> = .None
+                    for lf in e.left_layers {
+                        if lf.slot == since && lf.keys.contains(k) {
+                            eb = .Some(lf.base)
+                            break
+                        }
+                    }
+                    eb
+                }
+                let counts = told || base_slot <= e.last_layer.base || since < old_x
+                let listed_after: Option<u64> = if counts { ended_base } else { .None }
+                exact_fate_with_pre(e, base_slot, k, listed_after, pre_live_slots)
+            }
+        }
+
+        match fate {
+            .Unchanged => {}
+            .Closed => {
+                // Commit 2f320cd: silence closes ONLY what was opened after `base_slot`!
+                if is_opened_since(e, k, base_slot) {
+                    closed_keys.push(k)
+                } else {
+                    silent_count += 1u64
+                    let effective_since = if e.lost.contains(k) || was_exact_at_x { since } else { 0u64 }
+                    new_lost.insert(k, effective_since)
+                }
+            }
+            .Unclear => {
+                let effective_since = if e.lost.contains(k) || was_exact_at_x { since } else { 0u64 }
+                new_lost.insert(k, effective_since)
+            }
+        }
+    }
+
+    for uk in left_behind_keys {
+        if left_behind_fates.get_cloned(uk) is .Some((ufate, usince)) {
+            match ufate {
+                .Unchanged => {}
+                .Closed => {
+                    if is_opened_since(e, uk, base_slot) {
+                        closed_keys.push(uk)
+                    } else {
+                        silent_count += 1u64
+                        new_lost.insert(uk, usince)
+                    }
+                }
+                .Unclear => {
+                    new_lost.insert(uk, usince)
+                }
+            }
+        }
+    }
+    closed_keys.sort_unstable_by { a, b => cmp_key_exact(a, b) }
+
+    // =========================================================================
+    // Phase B: `leave_out_as_before` (commits 2f320cd, 58cdf0d, 81ba39b)
+    // =========================================================================
+    let before_base: Map<codec.Key, u64> = if base_slot > old_x {
+        exact_touched_between(e, old_x, base_slot)
+    } else {
+        Map.new()
+    }
+    let own_le_is_last: bool = own_is_last && e.last_layer.slot <= old_x
+    let own_le_left_idx: Option<u64> = if own_le_is_last {
+        .None
+    } else {
+        let fi: Option<u64> = .None
+        for li in 0u64..e.left_layers.len() {
+            if e.left_layers[li].base == base_slot && e.left_layers[li].slot > 0 && e.left_layers[li].slot <= old_x {
+                fi = .Some(li)
+                break
+            }
+        }
+        fi
+    }
+
+    let as_before_keys: Vec<codec.Key> = []
+    let as_before_set: Map<codec.Key, bool> = Map.new()
+    let newly_opened: Vec<(codec.Key, u64)> = []
+
+    for k in live_set.keys_view() {
+        let is_new_on_base = e.last_layer.base != base_slot || !e.last_layer.keys.contains(k)
+        if !is_new_on_base {
+            continue
+        }
+        if !exact_account_known_at_x_with_pre(e, k, pre_live_slots) {
+            continue
+        }
+        match pre_live_slot_of(e, k, pre_live_slots) {
+            .None => {
+                // Commit 81ba39b: over a gap, if untouched before `base_slot`, it was absent at `max(old_x, base_slot)`.
+                if before_base.contains(k) {
+                    newly_opened.push((k, old_x))
+                } else {
+                    newly_opened.push((k, std.num.max(old_x, base_slot)))
+                }
+            }
+            .Some(row_slot) => {
+                let is_from_base: bool = if base_slot >= old_x {
+                    !before_base.contains(k)
+                } else if own_le_is_last {
+                    row_slot <= e.last_layer.slot
+                        && !e.last_layer.keys.contains(k)
+                        && !e.last_layer.lost.contains(k)
+                } else if own_le_left_idx is .Some(li) {
+                    row_slot <= e.left_layers[li].slot
+                        && !e.left_layers[li].keys.contains(k)
+                        && !e.left_layers[li].lost.contains(k)
+                } else {
+                    false
+                }
+                let is_same: bool = !changed_set.contains(k)
+                if is_from_base && is_same {
+                    as_before_keys.push(k)
+                    as_before_set.insert(k, true)
+                }
+            }
+        }
+    }
+    as_before_keys.sort_unstable_by { a, b => cmp_key_exact(a, b) }
+    for k in as_before_keys {
+        let _ = listed_set.remove(k)
+        let _ = live_set.remove(k)
+    }
+
+    // Prune `e.opened`: retain only entries `>= oldest` among remembered bases AND not explicitly closed.
+    let oldest_base: u64 = std.num.min(e.last_layer.base, base_slot)
+    for lf in e.left_layers {
+        if lf.base < oldest_base {
+            oldest_base = lf.base
+        }
+    }
+    let drop_opened: Vec<codec.Key> = []
+    for k in e.opened.keys_view() {
+        let keep = match e.opened.get_cloned(k) {
+            .Some(before) => before >= oldest_base && !explicit_closed_set.contains(k),
+            .None => false,
+        }
+        if !keep {
+            drop_opened.push(k)
+        }
+    }
+    for k in drop_opened {
+        let _ = e.opened.remove(k)
+    }
+    for pair in newly_opened {
+        e.opened.insert(pair.0, pair.1)
+    }
+
+    // =========================================================================
+    // Phase C: `untold` detection (commits 2f320cd, 58cdf0d)
+    // =========================================================================
+    let untold_keys: Vec<codec.Key> = []
+    if track_untold && told && last_is_known {
+        let touched_window = exact_touched_between(e, old_x, slot)
+        let check_untold: Map<codec.Key, bool> = Map.new()
+        for k in changed_keys {
+            if !as_before_set.contains(k) {
+                check_untold.insert(k, true)
+            }
+        }
+        for k in explicit_closed_set.keys_view() {
+            if pre_live_slot_of(e, k, pre_live_slots).is_some() {
+                check_untold.insert(k, true)
+            }
+        }
+        for k in check_untold.keys_view() {
+            if e.lost.contains(k) { continue }
+            let was_listed_before = e.last_layer.keys.contains(k)
+            let sure: bool = if was_listed_before {
+                !restarted_without_prints
+            } else {
+                base_slot >= e.last_layer.base
+            }
+            if !sure { continue }
+            if touched_window.contains(k) || is_every_slot_sysvar(k) {
+                continue
+            }
+            // Only report if value actually differs from stored (a close of an already-absent account is unchanged!).
+            let was_live = pre_live_slot_of(e, k, pre_live_slots).is_some()
+            let now_closed = explicit_closed_set.contains(k)
+            if !was_live && now_closed {
+                continue
+            }
+            untold_keys.push(k)
+        }
+        untold_keys.sort_unstable_by { a, b => cmp_key_exact(a, b) }
+        for k in untold_keys {
+            e.untold.insert(k, true)
+            e.runtime.insert(k, true)
+        }
+    }
+
+    // =========================================================================
+    // Phase D: Commit step, closed/live slots, unfinished settlement, heal stats
+    // =========================================================================
+    for k in closed_keys {
+        listed_set.insert(k, true)
+        let _ = e.account_slot.remove(k)
+        let _ = e.opened.remove(k)
+        e.closed_accounts.insert(k, true)
+    }
+    for k in explicit_closed_set.keys_view() {
+        let _ = e.account_slot.remove(k)
+        let _ = e.opened.remove(k)
+        e.closed_accounts.insert(k, true)
+    }
+
+    if prev_base != base_slot && last_is_known {
+        let old_last = clone_last_layer(e.last_layer)
+        let kept_left: Vec<LastLayer> = [move old_last]
+        for lf in e.left_layers {
+            if lf.base != prev_base && lf.base != base_slot && kept_left.len() < 2 {
+                kept_left.push(clone_last_layer(lf))
+            }
+        }
+        e.left_layers = move kept_left
+    }
+
+    push_step_bounded(mut e, step)
+    e.base_slot = base_slot
+    e.lost = clone_key_u64_map(new_lost)
+
+    for k in changed_keys {
+        if live_set.contains(k) && !explicit_closed_set.contains(k) {
+            e.account_slot.insert(k, slot)
+            let _ = e.closed_accounts.remove(k)
+        }
+    }
+    for k in live_set.keys_view() {
+        if !e.account_slot.contains(k) {
+            let init_slot = pre_live_slots.get_cloned(k) ?? slot
+            e.account_slot.insert(k, init_slot)
+        }
+        let _ = e.closed_accounts.remove(k)
+    }
+
+    // Settle unfinished layers whose slot <= this committed layer's slot.
+    if !e.unfinished_layers.is_empty() {
+        let rem_u: Vec<Step> = []
+        for ust in e.unfinished_layers {
+            if ust.slot > slot {
+                rem_u.push(ust)
+            }
+        }
+        e.unfinished_layers = move rem_u
+        let drop_uk: Vec<codec.Key> = []
+        for uk in e.unfinished_keys.keys_view() {
+            if e.unfinished_keys.get_cloned(uk) is .Some(us) && us <= slot {
+                drop_uk.push(uk)
+            }
+        }
+        for uk in drop_uk {
+            let _ = e.unfinished_keys.remove(uk)
+        }
+    }
+
+    e.last_layer = LastLayer {
+        base: base_slot,
+        slot,
+        keys: move listed_set,
+        lost: move new_lost,
+    }
+
+    e.heal_accounts = total_listed
+    e.heal_changed = changed_set.len()
+    e.heal_closed_total += closed_keys.len()
+    e.heal_silent_total += silent_count
+    e.heal_silent_now = silent_count
+    e.heal_as_before = as_before_keys.len()
+    e.heal_untold_total += untold_keys.len()
+    if !untold_keys.is_empty() {
+        e.heal_untold_example = .Some(codec.key_to_base58(untold_keys[0]))
+    }
+
+    chain_restart(mut e, slot)
+    forget_touches_up_to(mut e, slot)
+    if slot > e.tip_slot { e.tip_slot = slot }
+    e.contiguous_slot = std.num.max(chain_top(e), e.exact_slot)
+
+    let doubt_keys: Vec<codec.Key> = Vec.with_capacity(e.lost.len())
+    for k in e.lost.keys_view() {
+        doubt_keys.push(k)
+    }
+    doubt_keys.sort_unstable_by { a, b => cmp_key_exact(a, b) }
+
+    ExactLayerReport {
+        told,
+        closed_keys: move closed_keys,
+        doubt_keys: move doubt_keys,
+        silent: silent_count,
+        as_before: as_before_keys.len(),
+        as_before_keys: move as_before_keys,
+        untold_keys: move untold_keys,
+        lost: e.lost.len(),
+        reset_all: false,
+    }
+}
+
+/// Settles accounts in doubt using a full snapshot at `full_slot` (must equal `base_slot` or `exact_slot`).
+/// Returns how many accounts were settled (or `.None` if `full_slot` does not align with the newest layer).
+pub fn ExactState.settle_doubts(
+    mut e: ExactState,
+    snapshot_slot: u64,
+    present_keys: [codec.Key],
+    closed_keys: [codec.Key],
+) -> Option<u64> {
+    if !e.covers_all() || (snapshot_slot != e.base_slot && snapshot_slot != e.exact_slot) {
+        return .None
+    }
+    let settled: u64 = 0
+    for k in present_keys {
+        if e.lost.remove(k) is .Some(_) {
+            e.account_slot.insert(k, snapshot_slot)
+            let _ = e.closed_accounts.remove(k)
+            settled += 1
+        }
+    }
+    for k in closed_keys {
+        if e.lost.remove(k) is .Some(_) {
+            let _ = e.account_slot.remove(k)
+            e.closed_accounts.insert(k, true)
+            settled += 1
+        }
+    }
+    e.last_layer.lost = clone_key_u64_map(e.lost)
+    .Some(settled)
+}
+
+/// Settles accounts in doubt using a link layer `(link_base, link_slot]` ending at `e.base_slot`.
+/// Accounts listed in `link_listed` (or closed in `link_closed`) are settled immediately; unlisted accounts
+/// whose `last_exact_slot >= link_base` are settled via `link_base` history, closing ONLY accounts opened
+/// After `link_base`. Returns settled count.
+pub fn ExactState.settle_by_link(
+    mut e: ExactState,
+    link_base: u64,
+    link_slot: u64,
+    link_listed: [codec.Key],
+    link_closed: [codec.Key],
+) -> Option<u64> {
+    if !e.covers_all() || link_slot != e.base_slot {
+        return .None
+    }
+    let listed_map: Map<codec.Key, bool> = Map.with_capacity(link_listed.len())
+    for k in link_listed { listed_map.insert(k, true) }
+    let closed_map: Map<codec.Key, bool> = Map.with_capacity(link_closed.len())
+    for k in link_closed { closed_map.insert(k, true) }
+
+    let settle_slot: u64 = link_slot
+    if e.first_slot > 0u64 && e.first_slot <= link_slot {
+        let cand = link_slot
+        while cand >= e.first_slot {
+            if step_base_of_slot(e.steps.view_of(), cand) is .None {
+                settle_slot = cand
+                break
+            }
+            if cand == e.first_slot { break }
+            cand -= 1u64
+        }
+    }
+
+    let to_check: Vec<(codec.Key, u64)> = []
+    for k in e.lost.keys_view() {
+        if e.lost.get_cloned(k) is .Some(since) {
+            to_check.push((k, since))
+        }
+    }
+    let settled: u64 = 0
+    for pair in to_check {
+        let k = pair.0
+        let since = pair.1
+        if listed_map.contains(k) {
+            let _ = e.lost.remove(k)
+            e.account_slot.insert(k, settle_slot)
+            let _ = e.closed_accounts.remove(k)
+            settled += 1
+        } else if closed_map.contains(k) {
+            let _ = e.lost.remove(k)
+            let _ = e.account_slot.remove(k)
+            let _ = e.opened.remove(k)
+            e.closed_accounts.insert(k, true)
+            settled += 1
+        } else if since >= link_base {
+            // A layer that was not finished may have put a newer value in place of the one at `since`
+            // (`12b42af:state/src/db.rs::settle_by_link`).
+            let row_slot_opt = e.account_slot.get_cloned(k)
+            let is_newer_acct: bool = match row_slot_opt {
+                .Some(rs) => rs > since,
+                .None => false,
+            }
+            let is_newer_unfin: bool = match e.unfinished_keys.get_cloned(k) {
+                .Some(us) => us > since,
+                .None => false,
+            }
+            if is_newer_acct || is_newer_unfin {
+                continue
+            }
+
+            // Already closed before the link: if it had been live at `link_base`, either the link
+            // or the newest layer would list it closed. Settle closed instead of resurrecting live!
+            if e.closed_accounts.contains(k) {
+                let _ = e.lost.remove(k)
+                let _ = e.account_slot.remove(k)
+                let _ = e.opened.remove(k)
+                e.closed_accounts.insert(k, true)
+                settled += 1
+                continue
+            }
+
+            // Unlisted by link (link_base, link_slot]: settle if we know its fate at `link_base`.
+            let ended_opt: Option<(u64, bool)> = .None
+            for lf in e.left_layers {
+                if lf.slot == since {
+                    ended_opt = .Some((lf.base, lf.keys.contains(k)))
+                    break
+                }
+            }
+            let settled_now = false
+            let is_closed = false
+            if since == link_base {
+                settled_now = true
+                is_closed = false
+            } else if ended_opt is .Some((b, in_l)) {
+                if in_l && b >= link_base {
+                    settled_now = true
+                    is_closed = true
+                } else if !in_l && b <= link_base {
+                    settled_now = true
+                    is_closed = false
+                }
+            }
+            if !settled_now {
+                match exact_fate(e, link_base, k, .None) {
+                    .Closed => { settled_now = true; is_closed = true }
+                    .Unchanged => {
+                        let rs = row_slot_opt ?? 0u64
+                        if rs < e.first_slot {
+                            settled_now = true
+                            is_closed = false
+                        }
+                    }
+                    .Unclear => {}
+                }
+            }
+            // Commits 2f320cd & 12b42af: a link closes ONLY what was opened after `link_base`!
+            if settled_now && is_closed && !is_opened_since(e, k, link_base) {
+                settled_now = false
+            }
+            if settled_now {
+                let _ = e.lost.remove(k)
+                if is_closed {
+                    let _ = e.account_slot.remove(k)
+                    let _ = e.opened.remove(k)
+                    e.closed_accounts.insert(k, true)
+                } else if row_slot_opt is .Some(_) {
+                    e.account_slot.insert(k, settle_slot)
+                }
+                settled += 1
+            }
+        }
+    }
+    e.last_layer.lost = clone_key_u64_map(e.lost)
+    .Some(settled)
+}
+
+// ============================================================================
+// Crash-Safe `ExactState` Metadata Persistence (`EXS1` + CRC32C)
+// Survives restarts for `opened`, `untold`, `silenced`, `lost`, `steps`, `last_layer`, `left_layers`.
+// ============================================================================
+
+pub const EXACT_META_FILE: str = "exact_state.bin"
+priv const EXACT_META_MAGIC: [u8; 4] = [69u8, 88u8, 83u8, 49u8] // "EXS1"
+priv const EXACT_META_VERSION: u32 = 1u32
+/// A layer lists 1.3 million accounts, and with them the file has 150 MB. Late in an epoch it is more.
+priv const EXACT_META_MAX_BYTES: u64 = 2_147_483_648u64
+
+priv fn push_key_u64_map(mut out: std.bytes.Bytes, m: Map<codec.Key, u64>) {
+    out.push_u64_le(m.len())
+    let ks = m.keys_view()
+    let vs = m.values_view()
+    for i in 0u64..ks.len() {
+        out.push_bytes(ks[i].bytes)
+        out.push_u64_le(vs[i])
+    }
+}
+
+priv fn push_key_bool_map(mut out: std.bytes.Bytes, m: Map<codec.Key, bool>) {
+    out.push_u64_le(m.len())
+    let ks = m.keys_view()
+    for i in 0u64..ks.len() {
+        out.push_bytes(ks[i].bytes)
+    }
+}
+
+priv fn push_last_layer(mut out: std.bytes.Bytes, ll: LastLayer) {
+    out.push_u64_le(ll.base)
+    out.push_u64_le(ll.slot)
+    push_key_bool_map(mut out, ll.keys)
+    push_key_u64_map(mut out, ll.lost)
+}
+
+priv fn read_meta_u64(raw: [u8], mut pos: u64) -> Option<u64> {
+    if pos + 8u64 > raw.len() { return .None }
+    let v = std.bytes.load_u64_le(raw, pos)
+    pos += 8u64
+    .Some(v)
+}
+
+priv fn read_meta_key(raw: [u8], mut pos: u64) -> Option<codec.Key> {
+    if pos + 32u64 > raw.len() { return .None }
+    let b: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { b[i] = raw[pos + i] }
+    pos += 32u64
+    .Some(codec.Key { bytes: b })
+}
+
+priv fn read_key_u64_map(raw: [u8], mut pos: u64) -> Option<Map<codec.Key, u64>> {
+    let .Some(cnt) = read_meta_u64(raw, mut pos) else { return .None }
+    if cnt > (raw.len() - pos) / 40u64 { return .None }
+    let m: Map<codec.Key, u64> = Map.with_capacity(cnt)
+    for _ in 0u64..cnt {
+        let .Some(k) = read_meta_key(raw, mut pos) else { return .None }
+        let .Some(v) = read_meta_u64(raw, mut pos) else { return .None }
+        m.insert(k, v)
+    }
+    .Some(move m)
+}
+
+priv fn read_key_bool_map(raw: [u8], mut pos: u64) -> Option<Map<codec.Key, bool>> {
+    let .Some(cnt) = read_meta_u64(raw, mut pos) else { return .None }
+    if cnt > (raw.len() - pos) / 32u64 { return .None }
+    let m: Map<codec.Key, bool> = Map.with_capacity(cnt)
+    for _ in 0u64..cnt {
+        let .Some(k) = read_meta_key(raw, mut pos) else { return .None }
+        m.insert(k, true)
+    }
+    .Some(move m)
+}
+
+priv fn read_last_layer(raw: [u8], mut pos: u64) -> Option<LastLayer> {
+    let .Some(base) = read_meta_u64(raw, mut pos) else { return .None }
+    let .Some(slot) = read_meta_u64(raw, mut pos) else { return .None }
+    let .Some(keys) = read_key_bool_map(raw, mut pos) else { return .None }
+    let .Some(lost) = read_key_u64_map(raw, mut pos) else { return .None }
+    .Some(LastLayer { base, slot, keys: move keys, lost: move lost })
+}
+
+/// Encodes `ExactState` metadata into a CRC32C-verified `EXS1` binary blob.
+pub fn ExactState.encode_meta(e: ExactState) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_bytes(EXACT_META_MAGIC)
+    out.push_u32_le(EXACT_META_VERSION)
+    out.push_u64_le(e.exact_slot)
+    out.push_u64_le(e.base_slot)
+    out.push_u64_le(e.contiguous_slot)
+    out.push_u64_le(e.tip_slot)
+    out.push_u64_le(e.full_slot)
+    out.push_u64_le(e.first_slot)
+    out.push_byte(if e.silenced_checked { 1u8 } else { 0u8 })
+
+    out.push_u64_le(e.steps.len())
+    for st in e.steps {
+        out.push_u64_le(st.base)
+        out.push_u64_le(st.slot)
+    }
+    push_key_u64_map(mut out, e.lost)
+    push_key_u64_map(mut out, e.account_slot)
+    push_key_bool_map(mut out, e.closed_accounts)
+    push_key_u64_map(mut out, e.opened)
+    push_key_bool_map(mut out, e.untold)
+    push_key_bool_map(mut out, e.silenced)
+    push_key_bool_map(mut out, e.runtime)
+    push_last_layer(mut out, e.last_layer)
+
+    out.push_u64_le(e.left_layers.len())
+    for lf in e.left_layers {
+        push_last_layer(mut out, lf)
+    }
+
+    out.push_u64_le(e.unfinished_layers.len())
+    for ust in e.unfinished_layers {
+        out.push_u64_le(ust.base)
+        out.push_u64_le(ust.slot)
+    }
+    push_key_u64_map(mut out, e.unfinished_keys)
+
+    let crc = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    out.into_vec()
+}
+
+/// Decodes and CRC32C-verifies an `EXS1` `ExactState` blob.
+pub fn ExactState.decode_meta(raw: [u8]) -> Option<ExactState> {
+    if raw.len() < 12u64 { return .None }
+    if raw[0] != EXACT_META_MAGIC[0]
+        || raw[1] != EXACT_META_MAGIC[1]
+        || raw[2] != EXACT_META_MAGIC[2]
+        || raw[3] != EXACT_META_MAGIC[3]
+    {
+        return .None
+    }
+    let body_len = raw.len() - 4u64
+    let stored_crc = std.bytes.load_u32_le(raw, body_len)
+    if hash.crc32c(raw[0u64..body_len]) != stored_crc {
+        return .None
+    }
+    let body = raw[0u64..body_len]
+    if std.bytes.load_u32_le(body, 4u64) != EXACT_META_VERSION {
+        return .None
+    }
+    let pos: u64 = 8u64
+    let .Some(exact_slot) = read_meta_u64(body, mut pos) else { return .None }
+    let .Some(base_slot) = read_meta_u64(body, mut pos) else { return .None }
+    let .Some(contiguous_slot) = read_meta_u64(body, mut pos) else { return .None }
+    let .Some(tip_slot) = read_meta_u64(body, mut pos) else { return .None }
+    let .Some(full_slot) = read_meta_u64(body, mut pos) else { return .None }
+    let .Some(first_slot) = read_meta_u64(body, mut pos) else { return .None }
+    if pos + 1u64 > body.len() { return .None }
+    let silenced_checked = body[pos] != 0u8
+    pos += 1u64
+
+    let .Some(step_cnt) = read_meta_u64(body, mut pos) else { return .None }
+    if step_cnt > MAX_STEPS + 16u64 || step_cnt > (body.len() - pos) / 16u64 { return .None }
+    let steps: Vec<Step> = Vec.with_capacity(step_cnt)
+    for _ in 0u64..step_cnt {
+        let .Some(sb) = read_meta_u64(body, mut pos) else { return .None }
+        let .Some(ss) = read_meta_u64(body, mut pos) else { return .None }
+        steps.push(Step { base: sb, slot: ss })
+    }
+
+    let .Some(lost) = read_key_u64_map(body, mut pos) else { return .None }
+    let .Some(account_slot) = read_key_u64_map(body, mut pos) else { return .None }
+    let .Some(closed_accounts) = read_key_bool_map(body, mut pos) else { return .None }
+    let .Some(opened) = read_key_u64_map(body, mut pos) else { return .None }
+    let .Some(untold) = read_key_bool_map(body, mut pos) else { return .None }
+    let .Some(silenced) = read_key_bool_map(body, mut pos) else { return .None }
+    let .Some(runtime) = read_key_bool_map(body, mut pos) else { return .None }
+    let .Some(last_layer) = read_last_layer(body, mut pos) else { return .None }
+
+    let .Some(left_cnt) = read_meta_u64(body, mut pos) else { return .None }
+    if left_cnt > 16u64 { return .None }
+    let left_layers: Vec<LastLayer> = Vec.with_capacity(left_cnt)
+    for _ in 0u64..left_cnt {
+        let .Some(lf) = read_last_layer(body, mut pos) else { return .None }
+        left_layers.push(move lf)
+    }
+
+    let .Some(unfin_cnt) = read_meta_u64(body, mut pos) else { return .None }
+    if unfin_cnt > 256u64 || unfin_cnt > (body.len() - pos) / 16u64 { return .None }
+    let unfinished_layers: Vec<Step> = Vec.with_capacity(unfin_cnt)
+    for _ in 0u64..unfin_cnt {
+        let .Some(ub) = read_meta_u64(body, mut pos) else { return .None }
+        let .Some(us) = read_meta_u64(body, mut pos) else { return .None }
+        unfinished_layers.push(Step { base: ub, slot: us })
+    }
+    let .Some(unfinished_keys) = read_key_u64_map(body, mut pos) else { return .None }
+    if pos != body.len() { return .None }
+
+    .Some(ExactState {
+        exact_slot,
+        base_slot,
+        contiguous_slot,
+        tip_slot,
+        copy_generation: 0u64,
+        copy_blocks: 0u64,
+        full_slot,
+        first_slot,
+        steps: move steps,
+        lost: move lost,
+        touch_shards: make_empty_shards(),
+        touch_shard_max: TOUCH_SHARD_MAX,
+        touch_full: false,
+        chain_blocks: Map.new(),
+        chain_children: Map.new(),
+        chain_reached: Map.new(),
+        runtime: move runtime,
+        account_owners: Map.new(),
+        account_slot: move account_slot,
+        closed_accounts: move closed_accounts,
+        last_layer: move last_layer,
+        left_layers: move left_layers,
+        appended_tables: Map.new(),
+        open_blocks: [],
+        opened: move opened,
+        untold: move untold,
+        silenced: move silenced,
+        silenced_checked,
+        heal_accounts: 0u64,
+        heal_changed: 0u64,
+        heal_closed_total: 0u64,
+        heal_silent_total: 0u64,
+        heal_silent_now: 0u64,
+        heal_as_before: 0u64,
+        heal_untold_total: 0u64,
+        heal_untold_example: .None,
+        unfinished_layers: move unfinished_layers,
+        unfinished_keys: move unfinished_keys,
+    })
+}
+
+/// Atomically persists pre-encoded `EXS1` `ExactState` bytes to `<dir>/exact_state.bin`
+/// Completely off `chain_lock`.
+pub fn save_exact_meta_bytes(dir: str, encoded: [u8]) needs { std.sys.Fs } fails { safe.SafeError } {
+    if dir.is_empty() { return }
+    let path = std.path.join(dir, EXACT_META_FILE)
+    safe.write_atomic_durable(path, encoded)?
+}
+
+/// Atomically persists `ExactState` metadata to `<dir>/exact_state.bin`.
+pub fn save_exact_meta(dir: str, e: ExactState) needs { std.sys.Fs } fails { safe.SafeError } {
+    if dir.is_empty() { return }
+    let encoded = e.encode_meta()
+    save_exact_meta_bytes(dir, encoded.view_of())?
+}
+
+/// Loads `<dir>/exact_state.bin` if present and valid, runs the one-time `58cdf0d` migration
+/// (`doubt_what_silence_has_closed`), and re-persists if any silenced accounts entered doubt.
+pub fn load_exact_meta(dir: str) -> Option<ExactState> needs { std.sys.Fs } {
+    if dir.is_empty() { return .None }
+    let path = std.path.join(dir, EXACT_META_FILE)
+    let raw_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, EXACT_META_MAX_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(raw) = move raw_opt else { return .None }
+    let .Some(ex) = ExactState.decode_meta(raw.view_of()) else { return .None }
+    let need_save = !ex.silenced_checked
+    let _ = ex.doubt_what_silence_has_closed()
+    if need_save {
+        let _ = try save_exact_meta(dir, ex)
+    }
+    .Some(move ex)
+}

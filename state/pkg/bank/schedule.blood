@@ -1,0 +1,177 @@
+/// Epoch/slot arithmetic, Solana inflation rate schedule, and snapshot manifest tar path parsing.
+namespace bank
+
+priv const MINIMUM_SLOTS_PER_EPOCH: u64 = 32
+priv const NUM_CONSECUTIVE_LEADER_SLOTS: u64 = 4
+
+/// Returns the epoch containing `slot` under `schedule` (supports both warmup and normal epochs).
+pub fn epoch_of_slot(schedule: EpochSchedule, slot: u64) -> u64 {
+    let spe = if schedule.slots_per_epoch < NUM_CONSECUTIVE_LEADER_SLOTS {
+        NUM_CONSECUTIVE_LEADER_SLOTS
+    } else {
+        schedule.slots_per_epoch
+    }
+    if slot < schedule.first_normal_slot {
+        // `(slot + 32) / 32 == (slot / 32) + 1`, avoiding u64 overflow near u64.MAX.
+        let scaled = (slot / MINIMUM_SLOTS_PER_EPOCH) + 1
+        let lz = std.u64.leading_zeros(scaled)
+        let epoch = 63u64 - lz
+        if epoch > schedule.first_normal_epoch { schedule.first_normal_epoch } else { epoch }
+    } else {
+        let delta = (slot - schedule.first_normal_slot) / spe
+        std.u64.saturating_add(schedule.first_normal_epoch, delta)
+    }
+}
+
+/// Returns the first slot belonging to `epoch` under `schedule`.
+pub fn first_slot_in_epoch(schedule: EpochSchedule, epoch: u64) -> u64 {
+    if epoch <= schedule.first_normal_epoch {
+        let shift = if epoch > 62 { 62u64 } else { epoch }
+        let epochs_slots = (1u64 << shift) - 1
+        std.u64.saturating_mul(epochs_slots, MINIMUM_SLOTS_PER_EPOCH)
+    } else {
+        let normal_epochs = epoch - schedule.first_normal_epoch
+        let offset = std.u64.saturating_mul(normal_epochs, schedule.slots_per_epoch)
+        std.u64.saturating_add(schedule.first_normal_slot, offset)
+    }
+}
+
+/// Returns the number of slots in `epoch` under `schedule`.
+pub fn slots_in_epoch(schedule: EpochSchedule, epoch: u64) -> u64 {
+    if epoch < schedule.first_normal_epoch {
+        let shift = if epoch > 58 { 58u64 } else { epoch }
+        std.u64.saturating_mul(MINIMUM_SLOTS_PER_EPOCH, 1u64 << shift)
+    } else if schedule.slots_per_epoch < NUM_CONSECUTIVE_LEADER_SLOTS {
+        NUM_CONSECUTIVE_LEADER_SLOTS
+    } else {
+        schedule.slots_per_epoch
+    }
+}
+
+/// Returns the zero-based offset of `slot` within its epoch.
+pub fn slot_index_in_epoch(schedule: EpochSchedule, slot: u64) -> u64 {
+    let ep = epoch_of_slot(schedule, slot)
+    std.u64.saturating_sub(slot, first_slot_in_epoch(schedule, ep))
+}
+
+/// Returns the leader-schedule epoch whose stakes are frozen at `slot`.
+pub fn leader_schedule_epoch(schedule: EpochSchedule, slot: u64) -> u64 {
+    if slot < schedule.first_normal_slot {
+        std.u64.saturating_add(epoch_of_slot(schedule, slot), 1)
+    } else {
+        let spe = if schedule.slots_per_epoch < NUM_CONSECUTIVE_LEADER_SLOTS {
+            NUM_CONSECUTIVE_LEADER_SLOTS
+        } else {
+            schedule.slots_per_epoch
+        }
+        let shifted = std.u64.saturating_add(slot - schedule.first_normal_slot, schedule.leader_schedule_slot_offset)
+        std.u64.saturating_add(schedule.first_normal_epoch, shifted / spe)
+    }
+}
+
+/// Evaluates Solana's tapered inflation schedule at elapsed `year` (years since inflation activation).
+pub fn inflation_rate_at_year(gov: InflationGovernor, epoch: u64, year: f64) -> InflationRate {
+    let y = if !year.is_finite() || year < 0.0 { 0.0 } else { year }
+    let base = 1.0 - gov.taper
+    let decay = if !base.is_finite() || base <= 0.0 {
+        if y == 0.0 { 1.0 } else { 0.0 }
+    } else {
+        std.f64.pow(base, y)
+    }
+    let tapered = gov.initial * decay
+    let total = if tapered > gov.terminal { tapered } else { gov.terminal }
+    let foundation = if y < gov.foundation_term { total * gov.foundation } else { 0.0 }
+    let validator = total - foundation
+    InflationRate { total, validator, foundation, epoch }
+}
+
+/// Evaluates Solana's inflation rate for `epoch` starting from slot 0 given `slots_per_year`.
+pub fn inflation_rate_for_epoch(
+    gov: InflationGovernor,
+    schedule: EpochSchedule,
+    epoch: u64,
+    slots_per_year: f64,
+) -> InflationRate {
+    inflation_rate_for_epoch_since(gov, schedule, epoch, 0, slots_per_year)
+}
+
+/// Evaluates Solana's inflation rate for `epoch` given an `inflation_start_slot` and `slots_per_year`.
+pub fn inflation_rate_for_epoch_since(
+    gov: InflationGovernor,
+    schedule: EpochSchedule,
+    epoch: u64,
+    inflation_start_slot: u64,
+    slots_per_year: f64,
+) -> InflationRate {
+    let end_slot = first_slot_in_epoch(schedule, epoch)
+    let year = if end_slot <= inflation_start_slot || !slots_per_year.is_finite() || slots_per_year <= 0.0 {
+        0.0
+    } else {
+        (end_slot - inflation_start_slot).to_f64() / slots_per_year
+    }
+    inflation_rate_at_year(gov, epoch, year)
+}
+
+/// Returns `.Some(slot)` if a snapshot tar entry path matches `snapshots/<slot>/<slot>`.
+/// Handles leading `./`, leading `/`, and Windows `\` path separators identically to Agave/state.
+pub fn parse_manifest_tar_path(path: str) -> Option<u64> {
+    let n = path.len()
+    if n == 0 { return .None }
+
+    // Normalize `\` -> `/` into a local byte buffer.
+    let norm = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = path.byte(i)
+        norm.push_byte(if b == '\\' { '/' } else { b })
+    }
+    let bytes = norm.view_of()
+
+    // Strip any repeated leading "./" or "/".
+    let pos: u64 = 0
+    while pos < n {
+        if pos + 1 < n && bytes[pos] == '.' && bytes[pos + 1] == '/' {
+            pos += 2
+        } else if bytes[pos] == '/' {
+            pos += 1
+        } else {
+            break
+        }
+    }
+
+    // Require "snapshots/" prefix (10 bytes).
+    let prefix: [u8; 10] = b"snapshots/"
+    if n - pos < 10 { return .None }
+    if !bytes[pos..pos + 10].eq(prefix) { return .None }
+    pos += 10
+
+    // Find the single '/' separating <dir_slot> and <file_name>.
+    let slash: u64 = n
+    for i in pos..n {
+        if bytes[i] == '/' {
+            slash = i
+            break
+        }
+    }
+    if slash == n { return .None }
+
+    let dir_len = slash - pos
+    let file_start = slash + 1
+    let file_len = n - file_start
+    if dir_len == 0 || dir_len != file_len { return .None }
+
+    // Verify no extra '/', all ASCII digits, and identical dir_slot == file_name.
+    for i in 0..dir_len {
+        let d = bytes[pos + i]
+        let f = bytes[file_start + i]
+        if d != f || d < '0' || d > '9' { return .None }
+    }
+
+    // Parse checked u64 without overflowing.
+    let acc: u64 = 0
+    for i in 0..dir_len {
+        let digit = (bytes[pos + i] - '0').to_u64()
+        let mul = std.u64.checked_mul(acc, 10) catch { std.Overflow => return .None }
+        acc = std.u64.checked_add(mul, digit) catch { std.Overflow => return .None }
+    }
+    .Some(acc)
+}

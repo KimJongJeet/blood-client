@@ -1,0 +1,479 @@
+/// End-to-end Tier-2 `FRAUD_PROVABLE_ATTESTATION` (V2) tests:
+/// exact cross-language hash vector parity with `state/src/proof.rs` and `@bloodclient/verify`,
+/// live/closed/nonexistent accounts, `lamports > 2^53 - 1` string encoding, unknown-account 503 refusal,
+/// embedded Tier-1 L1 block anchor verification, and exhaustive field-tamper rejection.
+namespace proof
+
+test "Tier-2 V2 cross-language commitment and receipt hashes match Rust state/src/proof.rs byte-for-byte" {
+    let pubkey = codec.Key { bytes: [0x01u8; 32] }
+    let owner = codec.Key { bytes: [0x02u8; 32] }
+    let acct = codec.StoredAccount {
+        lamports: 9_470_000_000,
+        owner,
+        executable: false,
+        rent_epoch: 7,
+        data: copy_slice_vec(b"blood-v2-vector"),
+    }
+    let (acct_hash, data_sha) = compute_account_commitment_v2_full(
+        pubkey,
+        350_000_120,
+        .Some(acct),
+        350_000_100,
+        true,
+        false,
+    )
+    let receipt_bytes = encode_account_receipt_v2(
+        pubkey,
+        350_000_120,
+        acct_hash,
+        true,
+        false,
+        350_000_120,
+        [0x03u8; 32],
+        [0x04u8; 32],
+        .Some(codec.Signature { bytes: [0x05u8; 64] }),
+        1_760_000_000_000,
+    )
+    let payload_hash = hash.sha256(receipt_bytes.view_of())
+
+    assert receipt_bytes.len() == 241
+    assert data_sha == .Some(hash.sha256(b"blood-v2-vector"))
+    // Exact SHA-256 vectors from `state/src/proof.rs::account_v2_cross_language_vector_is_deterministic`!
+    assert encode_hex(acct_hash) == "8aee48429f9a9b76ff1e820b3dbe56d75e8c7ec55c79b192c42e7fd0f0f9b92c"
+    assert encode_hex(payload_hash) == "61e805d7cad0e707af112381ef70a3a6fb0c76326ba8d99c0e3fc170bdb19182"
+
+    // Without last_write_sig, receipt byte length MUST be exactly 177 bytes.
+    let no_lw = encode_account_receipt_v2(
+        pubkey,
+        350_000_120,
+        acct_hash,
+        true,
+        false,
+        0,
+        [0u8; 32],
+        [0u8; 32],
+        .None,
+        1_760_000_000_000,
+    )
+    assert no_lw.len() == 177
+}
+
+test "compact AccountReceipt signs and verifies live, closed, and absent accounts and rejects every tamper" {
+    let signer = ProofSigner.from_seed([0x5au8; 32])
+    let pubkey = codec.Key { bytes: [0x11u8; 32] }
+    let owner = codec.Key { bytes: [0x22u8; 32] }
+    let slot: u64 = 390_123_456
+    let live_opt: Option<codec.StoredAccount> = .Some(codec.StoredAccount {
+        lamports: 42_000_000_000,
+        owner,
+        executable: false,
+        rent_epoch: 18_446_744_073_709_551_615,
+        data: copy_slice_vec(b"hello-account-data"),
+    })
+
+    let r_live = sign_account_receipt(signer, pubkey, slot, live_opt)?
+    assert r_live.version == PROOF_VERSION_V2
+    assert r_live.slot == slot
+    assert r_live.pubkey == pubkey
+    assert r_live.signer_pubkey == signer.pubkey()
+    assert verify_account_receipt(r_live, live_opt)
+
+    // Closed account (lamports == 0) and absent account (None) produce identical `exists = 0` commitment.
+    let closed_opt: Option<codec.StoredAccount> = .Some(codec.StoredAccount {
+        lamports: 0,
+        owner,
+        executable: false,
+        rent_epoch: 0,
+        data: [],
+    })
+    let r_absent = sign_account_receipt(signer, pubkey, slot, .None)?
+    assert verify_account_receipt(r_absent, .None)
+    assert verify_account_receipt(r_absent, closed_opt)
+    assert !verify_account_receipt(r_absent, live_opt)
+
+    // Every mutation of account or receipt MUST fail verification!
+    let bad_lamports = codec.StoredAccount {
+        lamports: 42_000_000_001,
+        owner,
+        executable: false,
+        rent_epoch: 18_446_744_073_709_551_615,
+        data: copy_slice_vec(b"hello-account-data"),
+    }
+    assert !verify_account_receipt(r_live, .Some(bad_lamports))
+
+    let bad_owner_bytes = owner.bytes
+    bad_owner_bytes[0] = bad_owner_bytes[0] ^ 1
+    let bad_owner = codec.StoredAccount {
+        lamports: 42_000_000_000,
+        owner: codec.Key { bytes: bad_owner_bytes },
+        executable: false,
+        rent_epoch: 18_446_744_073_709_551_615,
+        data: copy_slice_vec(b"hello-account-data"),
+    }
+    assert !verify_account_receipt(r_live, .Some(bad_owner))
+
+    let bad_exec = codec.StoredAccount {
+        lamports: 42_000_000_000,
+        owner,
+        executable: true,
+        rent_epoch: 18_446_744_073_709_551_615,
+        data: copy_slice_vec(b"hello-account-data"),
+    }
+    assert !verify_account_receipt(r_live, .Some(bad_exec))
+
+    let bad_rent = codec.StoredAccount {
+        lamports: 42_000_000_000,
+        owner,
+        executable: false,
+        rent_epoch: 18_446_744_073_709_551_614,
+        data: copy_slice_vec(b"hello-account-data"),
+    }
+    assert !verify_account_receipt(r_live, .Some(bad_rent))
+
+    let bad_data_vec = copy_slice_vec(b"hello-account-data")
+    bad_data_vec[0] = bad_data_vec[0] ^ 1
+    let bad_data = codec.StoredAccount {
+        lamports: 42_000_000_000,
+        owner,
+        executable: false,
+        rent_epoch: 18_446_744_073_709_551_615,
+        data: move bad_data_vec,
+    }
+    assert !verify_account_receipt(r_live, .Some(bad_data))
+
+    // Mutate receipt fields directly: slot, pubkey, commitment, signature, signer_pubkey, version.
+    let mut_slot = r_live
+    mut_slot.slot = slot + 1
+    assert !verify_account_receipt(mut_slot, live_opt)
+
+    let mut_sig = r_live
+    mut_sig.signature[63] = mut_sig.signature[63] ^ 1
+    assert !verify_account_receipt(mut_sig, live_opt)
+
+    let mut_ver = r_live
+    mut_ver.version = 1
+    assert !verify_account_receipt(mut_ver, live_opt)
+
+    let other_signer = ProofSigner.from_seed([0x99u8; 32])
+    let mut_signer = r_live
+    mut_signer.signer_pubkey = other_signer.pubkey()
+    assert !verify_account_receipt(mut_signer, live_opt)
+}
+
+test "AccountReceiptV2 full-field commitment and receipt reject every single field mutation" {
+    let signer = ProofSigner.from_seed([0x6bu8; 32])
+    let pubkey = codec.Key { bytes: [0x11u8; 32] }
+    let owner = codec.Key { bytes: [0x22u8; 32] }
+    let eff_slot: u64 = 390_123_456
+    let acct_slot: u64 = 390_123_400
+    let acct_opt: Option<codec.StoredAccount> = .Some(codec.StoredAccount {
+        lamports: 9_470_000_000,
+        owner,
+        executable: false,
+        rent_epoch: 99,
+        data: copy_slice_vec(b"token-balance-payload"),
+    })
+    let anchor_slot: u64 = 390_123_455
+    let anchor_block_id = [0x33u8; 32]
+    let anchor_bank_hash = [0x44u8; 32]
+    let lw_sig = codec.Signature { bytes: [0x55u8; 64] }
+    let ts_ms: u64 = 1_765_000_000_123
+
+    let r = sign_account_receipt_v2(
+        signer,
+        pubkey,
+        eff_slot,
+        acct_opt,
+        acct_slot,
+        true,
+        false,
+        anchor_slot,
+        anchor_block_id,
+        anchor_bank_hash,
+        .Some(lw_sig),
+        ts_ms,
+    )?
+    assert verify_account_receipt_v2(r, acct_opt)
+
+    // Mutate every receipt field one by one.
+    let m1 = r; m1.slot += 1; assert !verify_account_receipt_v2(m1, acct_opt)
+    let m2 = r; m2.account_slot += 1; assert !verify_account_receipt_v2(m2, acct_opt)
+    let m3 = r; m3.sure = false; assert !verify_account_receipt_v2(m3, acct_opt)
+    let m4 = r; m4.stale = true; assert !verify_account_receipt_v2(m4, acct_opt)
+    let m5 = r; m5.anchor_slot += 1; assert !verify_account_receipt_v2(m5, acct_opt)
+    let m6 = r; m6.anchor_block_id[0] = m6.anchor_block_id[0] ^ 1; assert !verify_account_receipt_v2(m6, acct_opt)
+    let m7 = r; m7.anchor_bank_hash[0] = m7.anchor_bank_hash[0] ^ 1; assert !verify_account_receipt_v2(m7, acct_opt)
+    let m8 = r; m8.last_write_sig = .None; assert !verify_account_receipt_v2(m8, acct_opt)
+    let m9 = r; m9.timestamp_ms += 1; assert !verify_account_receipt_v2(m9, acct_opt)
+    let m10 = r; m10.signature[0] = m10.signature[0] ^ 1; assert !verify_account_receipt_v2(m10, acct_opt)
+
+    // Even when `!exists`, `sure` and `stale` MUST affect commitment.
+    let (absent_base, absent_sha) = compute_account_commitment_v2_full(pubkey, eff_slot, .None, eff_slot, false, false)
+    assert absent_sha is .None
+    let (absent_sure, _) = compute_account_commitment_v2_full(pubkey, eff_slot, .None, eff_slot, true, false)
+    let (absent_stale, _) = compute_account_commitment_v2_full(pubkey, eff_slot, .None, eff_slot, false, true)
+    assert absent_sure != absent_base
+    assert absent_stale != absent_base
+}
+
+test "Tier-2 JSON encodes lamports > 2^53-1 as string, refuses unknown accounts (503), and verifies with L1 anchor" {
+    let att_signer = ProofSigner.from_seed([0x7du8; 32])
+    let att_key = codec.Key { bytes: att_signer.pubkey() }
+    let leader_seed = [0x42u8; 32]
+    let leader_key = codec.Key { bytes: hash.ed25519_from_seed(leader_seed).pubkey }
+    let alice = codec.Key { bytes: [0x11u8; 32] }
+
+    // 1. Unknown account MUST fail with `ProofError.AccountUnknown` (HTTP 503), NEVER sign "does not exist"!
+    let unknown_state = ExactAccountState {
+        known: false,
+        slot: 1_000,
+        account_slot: 1_000,
+        account: .None,
+        last_write_sig: .None,
+        last_write_slot: .None,
+    }
+    let unk_res = try prove_account_tier2_json(att_signer, alice, unknown_state, .None, .None, 1_770_000_000_000)
+    match unk_res {
+        .Err(e) => {
+            assert e == ProofError.AccountUnknown { pubkey: alice }
+            assert proof_error_http_status(e) == 503
+            assert proof_error_rpc_code(e) == -32016
+        }
+        .Ok(_) => assert false,
+    }
+
+    // 2. Build a real Tier-1 L1 anchor block at slot 1000 inside `ShredProofStore`.
+    let parent = test_parent_block(leader_seed, 999)
+    let one = test_signed_tx([0x5au8; 32], 0, [0x0cu8; 32], b"one")
+    let two = test_signed_tx([0x5bu8; 32], 1, [0x0cu8; 32], b"two")
+    let (blk1000, leaves1000) = test_real_block(leader_seed, 1_000, parent, one.view_of(), two.view_of())
+    let store = ShredProofStore.new()
+    let _ = store.put_block_proof(parent)
+    let _ = store.put_block_proof(blk1000)
+    let _ = store.put_shred_leaf_set(leaves1000)
+
+    // 3. Large lamports (> JS_MAX_SAFE_INT = 9_007_199_254_740_991) and u64::MAX rentEpoch -> strings!
+    let huge_lamports: u64 = 9_007_199_254_740_992 // 2^53
+    let whale = codec.StoredAccount {
+        lamports: huge_lamports,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 18_446_744_073_709_551_615,
+        data: copy_slice_vec(b"whale-account-data"),
+    }
+    let lw_sig = codec.Signature { bytes: test_tx_id(one.view_of()) }
+    // Suppose X = 1000 (exact touched slot) while C would be 1020: we sign at EXACT slot 1000!
+    let whale_state = ExactAccountState {
+        known: true,
+        slot: 1_000,
+        account_slot: 1_005, // clamped to <= slot (1000)
+        account: .Some(whale),
+        last_write_sig: .Some(lw_sig),
+        last_write_slot: .Some(1_000),
+    }
+    let proof_json = prove_account_tier2_json(
+        att_signer,
+        alice,
+        whale_state,
+        .Some(store),
+        .None,
+        1_770_000_123_456,
+    )?
+
+    assert proof_json.get_field_view("proofVersion") == .Some(.Uint(2))
+    assert proof_json.get_field_view("tier") == .Some(.Str(PROOF_TIER_ATTESTATION))
+    assert proof_json.get_field_view("slot") == .Some(.Uint(1_000))
+    assert proof_json.get_field_view("accountSlot") == .Some(.Uint(1_000))
+    assert proof_json.get_field_view("exists") == .Some(.Bool(true))
+    // CRITICAL: lamports > 2^53 - 1 and rentEpoch > 2^53 - 1 MUST be JSON strings!
+    assert proof_json.get_field_view("lamports") == .Some(.Str("9007199254740992"))
+    assert proof_json.get_field_view("rentEpoch") == .Some(.Str("18446744073709551615"))
+    assert proof_json.get_field_view("anchorSlot") == .Some(.Uint(1_000))
+    assert proof_json.get_field_view("anchorBlockId") == .Some(.Str(codec.key_to_base58(codec.Key { bytes: blk1000.block_id })))
+    assert proof_json.get_field_view("lastWriteSig") == .Some(.Str(codec.sig_to_base58(lw_sig)))
+    match proof_json.get_field_view("unverified") {
+        .Some(u) => {
+            assert u.get_field_view("l1BoundaryNote") == .Some(.Str(L1_BOUNDARY_NOTE))
+            assert u.get_field_view("verifiedByNode") == .Some(.Bool(true))
+        }
+        .None => assert false,
+    }
+
+    // Round-trip through JSON string encoding & parsing and verify independently!
+    let json_text = codec.json_to_str(proof_json)
+    let json_bytes = std.bytes.of_str(json_text)
+    let parsed = codec.json_parse(json_bytes.view_of())?
+
+    // Fail-closed authority pinning checks.
+    assert !verify_tier2_account_proof_json(parsed, .Some(alice), .None, .None, false).valid
+    let vr = verify_tier2_account_proof_json(
+        parsed,
+        .Some(alice),
+        .Some([att_key]),
+        .Some([leader_key]),
+        false,
+    )
+    assert vr.valid
+    assert vr.trust_level == "trusted_pinned"
+
+    // Wrong expected pubkey MUST fail.
+    let bob = codec.Key { bytes: [0x22u8; 32] }
+    assert !verify_tier2_account_proof_json(
+        parsed,
+        .Some(bob),
+        .Some([att_key]),
+        .Some([leader_key]),
+        false,
+    ).valid
+
+    // Tampering ANY signed field in JSON MUST fail independent verification!
+    let t_lamp = json_replace_field(parsed, "lamports", .Str("9007199254740993"))
+    assert !verify_tier2_account_proof_json(t_lamp, .Some(alice), .Some([att_key]), .Some([leader_key]), false).valid
+
+    let t_slot = json_replace_field(parsed, "slot", .Uint(1_001))
+    assert !verify_tier2_account_proof_json(t_slot, .Some(alice), .Some([att_key]), .Some([leader_key]), false).valid
+
+    let t_owner = json_replace_field(parsed, "owner", .Str(codec.key_to_base58(bob)))
+    assert !verify_tier2_account_proof_json(t_owner, .Some(alice), .Some([att_key]), .Some([leader_key]), false).valid
+
+    let t_extra = json_replace_field(parsed, "unsignedBonus", .Uint(1))
+    assert !verify_tier2_account_proof_json(t_extra, .Some(alice), .Some([att_key]), .Some([leader_key]), false).valid
+
+    // 4. Safe boundary: `lamports == JS_MAX_SAFE_INT` (`9_007_199_254_740_991`) stays a JSON number.
+    let boundary_acct = codec.StoredAccount {
+        lamports: JS_MAX_SAFE_INT,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0,
+        data: [],
+    }
+    let boundary_json = build_tier2_account_proof_json(
+        att_signer,
+        bob,
+        .Some(boundary_acct),
+        1_000,
+        1_000,
+        .None,
+        .None,
+        .None,
+        .None,
+        1_770_000_000_000,
+    )
+    assert boundary_json.get_field_view("lamports") == .Some(.Uint(JS_MAX_SAFE_INT))
+    assert boundary_json.get_field_view("rentEpoch") == .Some(.Uint(0))
+    let b_vr = verify_tier2_account_proof_json(boundary_json, .Some(bob), .Some([att_key]), .None, false)
+    assert b_vr.valid
+    assert b_vr.trust_level == "trusted_pinned"
+
+    // 5. Provably absent / closed account at exact slot verifies cleanly with `exists: false`.
+    let closed_acct = codec.StoredAccount {
+        lamports: 0,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0,
+        data: [],
+    }
+    let closed_json = build_tier2_account_proof_json(
+        att_signer,
+        bob,
+        .Some(closed_acct),
+        1_000,
+        998,
+        .None,
+        .None,
+        .None,
+        .None,
+        1_770_000_000_000,
+    )
+    assert closed_json.get_field_view("exists") == .Some(.Bool(false))
+    assert closed_json.get_field_view("lamports") == .Some(.Uint(0))
+    assert closed_json.get_field_view("owner") == .Some(.Null)
+    match closed_json.get_field_view("unverified") {
+        .Some(u) => assert u.get_field_view("closedAtSlot") == .Some(.Uint(998)),
+        .None => assert false,
+    }
+    let c_vr = verify_tier2_account_proof_json(closed_json, .Some(bob), .Some([att_key]), .None, false)
+    assert c_vr.valid
+    assert c_vr.trust_level == "trusted_pinned"
+}
+
+test "Tier-2 verifier rejects tampered embedded L1 block anchor and non-canonical decimal strings" {
+    let att_signer = ProofSigner.from_seed([0x7eu8; 32])
+    let att_key = codec.Key { bytes: att_signer.pubkey() }
+    let leader_seed = [0x43u8; 32]
+    let leader_key = codec.Key { bytes: hash.ed25519_from_seed(leader_seed).pubkey }
+    let alice = codec.Key { bytes: [0x12u8; 32] }
+
+    let parent = test_parent_block(leader_seed, 2_000)
+    let one = test_signed_tx([0x5au8; 32], 0, [0x0cu8; 32], b"one")
+    let two = test_signed_tx([0x5bu8; 32], 1, [0x0cu8; 32], b"two")
+    let (blk, leaves) = test_real_block(leader_seed, 2_001, parent, one.view_of(), two.view_of())
+    let store = ShredProofStore.new()
+    let _ = store.put_block_proof(parent)
+    let _ = store.put_block_proof(blk)
+    let _ = store.put_shred_leaf_set(leaves)
+
+    let acct = codec.StoredAccount {
+        lamports: 1_000_000_000,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0,
+        data: copy_slice_vec(b"anchored"),
+    }
+    let proof_json = build_tier2_account_proof_json(
+        att_signer,
+        alice,
+        .Some(acct),
+        2_001,
+        2_001,
+        .None,
+        .None,
+        .Some(store),
+        .None,
+        1_770_000_999_000,
+    )
+    assert verify_tier2_account_proof_json(
+        proof_json,
+        .Some(alice),
+        .Some([att_key]),
+        .Some([leader_key]),
+        false,
+    ).valid
+
+    // Tampering the embedded `l1BlockAnchor` MUST cause Tier-2 verification to fail!
+    let .Some(anchor_v) = proof_json.get_field_view("l1BlockAnchor") else {
+        assert false
+        return
+    }
+    let bad_anchor = json_replace_field(
+        anchor_v,
+        "lastBlockhash",
+        .Str(codec.key_to_base58(codec.Key { bytes: [0xeeu8; 32] })),
+    )
+    let tampered_anchor_proof = json_replace_field(proof_json, "l1BlockAnchor", bad_anchor)
+    assert !verify_tier2_account_proof_json(
+        tampered_anchor_proof,
+        .Some(alice),
+        .Some([att_key]),
+        .Some([leader_key]),
+        false,
+    ).valid
+
+    // Wrong leader pin for embedded L1 block anchor MUST fail!
+    let wrong_leader = codec.Key { bytes: hash.ed25519_from_seed([0x99u8; 32]).pubkey }
+    assert !verify_tier2_account_proof_json(
+        proof_json,
+        .Some(alice),
+        .Some([att_key]),
+        .Some([wrong_leader]),
+        false,
+    ).valid
+
+    // Non-canonical leading zeros and overflow in `parse_safe_proof_u64` MUST be rejected!
+    assert parse_safe_proof_u64(.Str("0")) == .Some(0)
+    assert parse_safe_proof_u64(.Str("18446744073709551615")) == .Some(18_446_744_073_709_551_615)
+    assert parse_safe_proof_u64(.Str("00")) is .None
+    assert parse_safe_proof_u64(.Str("0123")) is .None
+    assert parse_safe_proof_u64(.Str("18446744073709551616")) is .None
+    assert parse_safe_proof_u64(.Str("")) is .None
+}

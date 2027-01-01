@@ -1,0 +1,1421 @@
+/// Unit and live integration tests for `app/live_tap.blood` (`tap-reader` OS thread):
+/// 1. Endpoint parsing, `/tap` query flags, early-frame gating, exponential backoff math,
+///    pre-allocation `BTAP` header validation, and `.None` startup when unconfigured.
+/// 2. Real `BSHM` v3 shared-memory ring ingestion of all `BTAP` frame kinds (`Block`,
+///    `EarlySlot`, `EarlyBatch`, `EarlyEntries`, `SlotAbort`, `BlockProof`, `BlockShreds`),
+///    live tail startup, and `STATE_TAP_EARLY` filtering.
+/// 3. Zero-drop backpressure on a bounded capacity-1 `tap_tx` channel.
+/// 4. Delayed ring creation, atomic file replacement (node restart with new inode/size/epoch),
+///    and 256-entry ring wrap-around with automatic reopen at newest frame.
+/// 5. Live loopback TCP HTTP `/tap` stand-in: `X-Send-Key` header verification, secret-never-logged
+///    verification via `Stdio.Capture`, chunked + identity streaming, hostile 4 GiB length rejection
+///    without allocation, 500 ms -> 1 s exponential reconnect backoff, and `< 1 s` stop shutdown.
+namespace state_app
+
+// ============================================================================
+// Helpers: Test Frames, Real `BSHM` v3 Ring Writer, and Channel Polling
+// ============================================================================
+
+priv fn lt_test_key(tag: u8) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        b[i] = ((tag.to_u64() * 31u64 + i * 17u64 + 7u64) & 0xffu64).to_u8()
+    }
+    codec.Key { bytes: b }
+}
+
+priv fn lt_test_sig(tag: u8) -> codec.Signature {
+    let b: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        b[i] = ((tag.to_u64() * 19u64 + i * 13u64 + 3u64) & 0xffu64).to_u8()
+    }
+    codec.Signature { bytes: b }
+}
+
+priv fn lt_make_block_frame(slot: u64, parent_slot: u64, tag: u8) -> Vec<u8> {
+    tap.encode_btap_frame(tap.TapFrame.Block {
+        slot,
+        parent_slot,
+        block_time: 1_798_585_000i64 + slot.to_i64(),
+        blockhash: lt_test_key(tag),
+        txs: [[tag, 0x11u8, 0x22u8, 0x33u8]],
+    })
+}
+
+priv fn lt_make_early_slot_frame(slot: u64, parent_slot: u64) -> Vec<u8> {
+    tap.encode_btap_frame(tap.TapFrame.EarlySlot { slot, parent_slot })
+}
+
+priv fn lt_make_early_batch_frame(slot: u64, parent_slot: u64, tag: u8) -> Vec<u8> {
+    tap.encode_btap_frame(tap.TapFrame.EarlyBatch {
+        slot,
+        parent_slot,
+        txs: [[tag, 0x44u8, 0x55u8]],
+    })
+}
+
+priv fn lt_make_early_entries_frame(slot: u64, parent_slot: u64) -> Vec<u8> {
+    tap.encode_btap_frame(tap.TapFrame.EarlyEntries {
+        slot,
+        parent_slot,
+        from_set: 0u32,
+        to_set: 1u32,
+        flags: tap.BTAP_EARLY_FLAG_CONTIGUOUS | tap.BTAP_EARLY_FLAG_ENDS_BLOCK,
+        first_shred_ns: 100_000u64,
+        fec_done_ns: 200_000u64,
+        entries: [0x01u8, 0x02u8, 0x03u8, 0x04u8],
+    })
+}
+
+priv fn lt_make_slot_abort_frame(slot: u64, parent_slot: u64) -> Vec<u8> {
+    tap.encode_btap_frame(tap.TapFrame.SlotAbort {
+        slot,
+        parent_slot,
+        reason: tap.BTAP_ABORT_SKIPPED,
+    })
+}
+
+priv fn lt_make_block_proof_frame(slot: u64, parent_slot: u64, tag: u8) -> Vec<u8> {
+    let bp = tap.BlockProofData {
+        slot,
+        parent_slot,
+        made_ms: 1_798_585_000_000u64,
+        sig_count: 12u64,
+        leader: lt_test_key(tag),
+        block_id: lt_test_key(tag + 1u8),
+        bank_hash: lt_test_key(tag + 2u8),
+        last_blockhash: lt_test_key(tag + 3u8),
+        fec_entries: [tap.FecProofEntry {
+            fec_root: lt_test_key(tag + 4u8),
+            fec_seal: lt_test_sig(tag),
+        }],
+    }
+    let payload = tap.encode_block_proof_payload(bp)
+    tap.encode_btap_frame(tap.TapFrame.BlockProof { slot, payload: move payload })
+}
+
+priv fn lt_make_block_shreds_frame(slot: u64, tag: u8) -> Vec<u8> {
+    let bs = tap.BlockShredsData {
+        slot,
+        tick_fec_set_index: 0u32,
+        tick_shred_index_in_set: 1u32,
+        blockhash_offset: 64u32,
+        tick_shred_bytes: [tag, 0xaa, 0xbb, 0xcc],
+        tick_branch: [tap.ShredBranchStep { is_right: 0u8, sibling: [tag; 20] }],
+        data_shreds: [],
+    }
+    let payload = tap.encode_block_shreds_payload(bs)
+    tap.encode_btap_frame(tap.TapFrame.BlockShreds { slot, payload: move payload })
+}
+
+priv fn lt_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.nanos(ms.saturating_mul(1_000_000u64)))
+}
+
+priv fn lt_unique_ring_path(tag: str) -> str needs { std.sys.Fs } {
+    let (pid, seed) = std.sys.Fs.temp_seed(tag)
+    "/tmp/blood_live_tap_${tag}_${pid}_${seed}.ring"
+}
+
+/// Real `BSHM` v3 shared-memory ring writer backed by `std.sys.mmap_shm_rw_fd`.
+priv linear struct TestBshmRingWriter {
+    path: str
+    rw: std.SharedReadWriteMap
+    dcache_size: u64
+    write_seq: u64
+    dcache_head: u64
+}
+
+priv fn TestBshmRingWriter.create(
+    path: str,
+    dcache_size: u64,
+    epoch: u64,
+) -> TestBshmRingWriter needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total = tap.BSHM_DCACHE_OFFSET + dcache_size
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, total)?
+    let rw = std.sys.mmap_shm_rw_fd(fd)?
+    let rw_h = rw.handle()
+    if rw_h.try_pin() is .Some(pin) {
+        let _ = pin.zero(0u64, tap.BSHM_DCACHE_OFFSET)
+        let _ = pin.store_u32_le(0u64, tap.BSHM_MAGIC)
+        let _ = pin.store_u32_le(4u64, tap.BSHM_VERSION)
+        let _ = pin.store_u32_le(8u64, tap.BSHM_MCACHE_ENTRIES.to_u32())
+        let _ = pin.store_u32_le(12u64, dcache_size.to_u32())
+        let _ = pin.store_u64_le(16u64, 0u64)
+        let _ = pin.store_u64_le(24u64, 0u64)
+        let _ = pin.store_u64_le(32u64, epoch)
+        pin.fence_release()
+        pin.release()
+    }
+    TestBshmRingWriter {
+        path: path.clone(),
+        rw: move rw,
+        dcache_size,
+        write_seq: 0u64,
+        dcache_head: 0u64,
+    }
+}
+
+priv fn TestBshmRingWriter.publish(mut w: TestBshmRingWriter, frame_type: u32, slot: u64, frame: [u8]) {
+    let aligned = (frame.len() + 7u64) & 0xffff_ffff_ffff_fff8u64
+    if w.dcache_head + aligned > w.dcache_size {
+        w.dcache_head = 0u64
+    }
+    let off = w.dcache_head
+    let seq = w.write_seq
+    let moff = tap.BSHM_MCACHE_OFFSET + (seq & tap.BSHM_MCACHE_MASK) * tap.BSHM_MCACHE_ENTRY_BYTES
+    let rw_h = w.rw.handle()
+    if rw_h.try_pin() is .Some(pin) {
+        let _ = pin.store_u64_le(moff, seq * 2u64 + 1u64)
+        pin.fence_release()
+        let i: u64 = 0u64
+        while i < frame.len() {
+            let word: u64 = 0u64
+            let rem = std.num.min(8u64, frame.len() - i)
+            for b in 0u64..rem {
+                word |= frame[i + b].to_u64() << (b * 8u64)
+            }
+            let _ = pin.store_u64_le(tap.BSHM_DCACHE_OFFSET + off + i, word)
+            i += 8u64
+        }
+        let _ = pin.store_u32_le(moff + 8u64, frame_type)
+        let _ = pin.store_u32_le(moff + 12u64, frame.len().to_u32())
+        let _ = pin.store_u64_le(moff + 16u64, off)
+        let _ = pin.store_u64_le(moff + 24u64, slot)
+        let _ = pin.store_u64_le(moff + 32u64, seq.saturating_mul(1_000u64))
+        pin.fence_release()
+        let _ = pin.store_u64_le(moff, seq * 2u64 + 2u64)
+        w.dcache_head = off + aligned
+        w.write_seq = seq + 1u64
+        let _ = pin.store_u64_le(24u64, w.dcache_head)
+        pin.fence_release()
+        let _ = pin.store_u64_le(16u64, w.write_seq)
+        pin.fence_release()
+        pin.release()
+    }
+}
+
+priv fn TestBshmRingWriter.close(move w: TestBshmRingWriter) {
+    let TestBshmRingWriter { rw, .. } = move w
+    let _ = try rw.close()
+}
+
+/// Synchronizes with a running `tap-reader` thread on a live `BSHM` v3 ring by publishing
+/// probe frames at `base_slot + k` every 15 ms until one arrives on `ch`, then draining any
+/// extra in-flight probe frames so subsequent assertions are 100% deterministic.
+priv fn lt_sync_shm_reader(
+    mut writer: TestBshmRingWriter,
+    ch: std.sync.Channel<Vec<u8>>,
+    base_slot: u64,
+) -> bool needs { std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let probe_idx: u64 = 0u64
+    let synced = false
+    while std.sys.Clock.now().saturating_sub(start_ns) < 3_000_000_000u64 {
+        let s = base_slot + probe_idx
+        probe_idx += 1u64
+        let f = lt_make_block_frame(s, s - 1u64, 0x01u8)
+        writer.publish(tap.BTAP_TYPE_BLOCK.to_u32(), s, f.view_of())
+        match ch.recv_timeout(20_000_000u64) {
+            .Ok(got) => {
+                if tap.tap_frame_slot(got.view_of()) >= base_slot {
+                    synced = true
+                    break
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    if !synced {
+        return false
+    }
+    // Drain any buffered extra probe frames.
+    lt_sleep_ms(10u64)
+    loop {
+        match ch.try_recv() {
+            .Ok(_) => continue,
+            .Err(_) => break,
+        }
+    }
+    true
+}
+
+priv fn lt_recv_within(ch: std.sync.Channel<Vec<u8>>, timeout_ms: u64) -> Option<Vec<u8>> {
+    match ch.recv_timeout(timeout_ms.saturating_mul(1_000_000u64)) {
+        .Ok(v) => .Some(move v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn lt_make_cfg(shm_path: str, node_url: str, send_key: str, tap_early: bool) -> ServerConfig {
+    let cfg = ServerConfig.default_with_dir("/tmp/blood_live_tap_unused")
+    cfg.btap_shm_path = shm_path.clone()
+    cfg.node_url = node_url.clone()
+    cfg.send_key = send_key.clone()
+    cfg.state_tap_early = tap_early
+    cfg
+}
+
+// ============================================================================
+// Test 1: Startup, URL/Query, Filtering, Backoff & Pre-Allocation Length Checks
+// ============================================================================
+
+test "live_tap: unconfigured returns None, URL/query/filter/backoff and pre-alloc header checks" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // 1. Both btap_shm_path and node_url empty -> returns .None cleanly!
+        let cfg_empty = lt_make_cfg("   ", "", "", false)
+        let ch = std.sync.Channel.new<Vec<u8>>(4u64)
+        let tx = ch.sink()
+        let stats = evloop.BackpressureStats.new()
+        let stop = evloop.StopFlag.new()
+        defer {
+            tx.release()
+            ch.release()
+            stats.release()
+            stop.release()
+        }
+        match start_live_tap_reader(cfg_empty, tx, stats, stop) {
+            .None => (),
+            .Some(t) => {
+                stop.trigger()
+                let _ = t.join()
+                assert false
+            },
+        }
+
+        // 2. Endpoint parsing & injection hardening.
+        let .Some(ep1) = parse_live_tap_endpoint("http://127.0.0.1:8080/") else { assert false; return }
+        assert ep1.host == "127.0.0.1" && ep1.port == 8080u16 && ep1.base_path == "/"
+        assert live_tap_query_path(ep1.base_path, false) == "/tap?entries=1"
+        assert live_tap_query_path(ep1.base_path, true) == "/tap?early=1&entries=1"
+        assert format_live_tap_log_endpoint(ep1, "/tap?entries=1") == "http://127.0.0.1:8080/tap?entries=1"
+
+        let .Some(ep2) = parse_live_tap_endpoint("http://[::1]:9090/v1/") else { assert false; return }
+        assert ep2.host == "::1" && ep2.port == 9090u16
+        assert live_tap_query_path(ep2.base_path, true) == "/v1/tap?early=1&entries=1"
+        assert format_live_tap_log_endpoint(ep2, "/v1/tap?entries=1") == "http://[::1]:9090/v1/tap?entries=1"
+
+        assert parse_live_tap_endpoint("") is .None
+        assert parse_live_tap_endpoint("https://127.0.0.1:8080") is .None
+        assert parse_live_tap_endpoint("http://user:pass@127.0.0.1:8080") is .None
+        assert parse_live_tap_endpoint("http://127.0.0.1:0") is .None
+        assert parse_live_tap_endpoint("http://127.0.0.1:99999") is .None
+        assert parse_live_tap_endpoint("http://127.0.0.1:8080/\r\nX-Evil: 1") is .None
+
+        // 3. Frame type filtering matching state/src/tap.rs.
+        assert should_forward_btap_frame_type(tap.BTAP_TYPE_BLOCK, false)
+        assert !should_forward_btap_frame_type(tap.BTAP_TYPE_EARLY_SLOT, false)
+        assert !should_forward_btap_frame_type(tap.BTAP_TYPE_EARLY_BATCH, false)
+        assert should_forward_btap_frame_type(tap.BTAP_TYPE_EARLY_SLOT, true)
+        assert should_forward_btap_frame_type(tap.BTAP_TYPE_EARLY_BATCH, true)
+        assert should_forward_btap_frame_type(tap.BTAP_TYPE_EARLY_ENTRIES, false)
+        assert should_forward_btap_frame_type(tap.BTAP_TYPE_SLOT_ABORT, false)
+        assert should_forward_btap_frame_type(tap.BTAP_TYPE_BLOCK_PROOF, false)
+        assert should_forward_btap_frame_type(tap.BTAP_TYPE_BLOCK_SHREDS, false)
+        assert !should_forward_btap_frame_type(99u8, true)
+
+        // 4. Exponential backoff progression (500 -> 1000 -> 2000 -> 4000 -> 8000 -> 10000).
+        assert next_live_tap_backoff_ms(500u64) == 1_000u64
+        assert next_live_tap_backoff_ms(1_000u64) == 2_000u64
+        assert next_live_tap_backoff_ms(2_000u64) == 4_000u64
+        assert next_live_tap_backoff_ms(4_000u64) == 8_000u64
+        assert next_live_tap_backoff_ms(8_000u64) == 10_000u64
+        assert next_live_tap_backoff_ms(10_000u64) == 10_000u64
+
+        // 5. Pre-allocation BTAP header checks reject bad magic, zero length, and 4 GiB length on 8 bytes!
+        assert inspect_btap_header([0x42u8, 0x54u8, 0x41u8]) == .Incomplete
+        let bad_magic = std.bytes.Bytes.new()
+        bad_magic.push_u32_le(0xDEAD_BEEFu32)
+        bad_magic.push_u32_le(32u32)
+        assert inspect_btap_header(bad_magic.view_of()) == .BadMagic
+        assert extract_next_btap_frame(mut bad_magic) is .Invalid { .. }
+
+        let zero_len = std.bytes.Bytes.new()
+        zero_len.push_u32_le(tap.BTAP_MAGIC)
+        zero_len.push_u32_le(0u32)
+        assert inspect_btap_header(zero_len.view_of()) == .InvalidLength { len: 0u64 }
+
+        let huge_len = std.bytes.Bytes.new()
+        huge_len.push_u32_le(tap.BTAP_MAGIC)
+        huge_len.push_u32_le(0xFFFF_FFFFu32)
+        assert inspect_btap_header(huge_len.view_of()) == .InvalidLength { len: 0xFFFF_FFFFu64 }
+        assert extract_next_btap_frame(mut huge_len) is .Invalid { .. }
+
+        let over_cap = std.bytes.Bytes.new()
+        over_cap.push_u32_le(tap.BTAP_MAGIC)
+        over_cap.push_u32_le((tap.MAX_BTAP_FRAME_BYTES + 1u64).to_u32())
+        assert inspect_btap_header(over_cap.view_of()) == .InvalidLength { len: tap.MAX_BTAP_FRAME_BYTES + 1u64 }
+        assert extract_next_btap_frame(mut over_cap) is .Invalid { .. }
+    }
+}
+
+// ============================================================================
+// Test 2: Real `BSHM` v3 Ring — All Frame Kinds, Tail Open & `STATE_TAP_EARLY`
+// ============================================================================
+
+test "live_tap: BSHM v3 ring delivers exact BTAP frames and gates EarlySlot/EarlyBatch by STATE_TAP_EARLY" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let path = lt_unique_ring_path("shm_kinds")
+        let writer = TestBshmRingWriter.create(path, 65_536u64, 10u64)?
+        defer {
+            writer.close()
+            let _ = try std.sys.Fs.remove(path)
+        }
+
+        // Pre-publish slot 99 BEFORE reader starts: reader opens at live tail and must NOT replay it.
+        let old_f = lt_make_block_frame(99u64, 98u64, 0x99u8)
+        writer.publish(tap.BTAP_TYPE_BLOCK.to_u32(), 99u64, old_f.view_of())
+
+        // --- Pass A: STATE_TAP_EARLY = false ---
+        let ch_a = std.sync.Channel.new<Vec<u8>>(32u64)
+        let tx_a = ch_a.sink()
+        let stats_a = evloop.BackpressureStats.new()
+        let stop_a = evloop.StopFlag.new()
+
+        let cfg_a = lt_make_cfg(path, "", "", false)
+        let .Some(th_a) = start_live_tap_reader(cfg_a, tx_a, stats_a, stop_a) else {
+            tx_a.release(); ch_a.release(); stats_a.release(); stop_a.release()
+            assert false
+            return
+        }
+        assert lt_sync_shm_reader(mut writer, ch_a, 1_000u64)
+
+        let f_blk = lt_make_block_frame(2_001u64, 2_000u64, 0x11u8)
+        let f_es = lt_make_early_slot_frame(2_002u64, 2_001u64)
+        let f_eb = lt_make_early_batch_frame(2_002u64, 2_001u64, 0x22u8)
+        let f_ee = lt_make_early_entries_frame(2_002u64, 2_001u64)
+        let f_ab = lt_make_slot_abort_frame(2_003u64, 2_002u64)
+        let f_bp = lt_make_block_proof_frame(2_004u64, 2_003u64, 0x44u8)
+        let f_bs = lt_make_block_shreds_frame(2_005u64, 0x55u8)
+
+        writer.publish(tap.BTAP_TYPE_BLOCK.to_u32(), 2_001u64, f_blk.view_of())
+        writer.publish(tap.BTAP_TYPE_EARLY_SLOT.to_u32(), 2_002u64, f_es.view_of())
+        writer.publish(tap.BTAP_TYPE_EARLY_BATCH.to_u32(), 2_002u64, f_eb.view_of())
+        writer.publish(tap.BTAP_TYPE_EARLY_ENTRIES.to_u32(), 2_002u64, f_ee.view_of())
+        writer.publish(tap.BTAP_TYPE_SLOT_ABORT.to_u32(), 2_003u64, f_ab.view_of())
+        writer.publish(tap.BTAP_TYPE_BLOCK_PROOF.to_u32(), 2_004u64, f_bp.view_of())
+        writer.publish(tap.BTAP_TYPE_BLOCK_SHREDS.to_u32(), 2_005u64, f_bs.view_of())
+
+        // Expect exact 5 non-early frames in order (EarlySlot and EarlyBatch filtered out!).
+        let .Some(g0) = lt_recv_within(ch_a, 1_000u64) else { assert false; stop_a.trigger(); let _ = th_a.join(); tx_a.release(); ch_a.release(); stats_a.release(); stop_a.release(); return }
+        let .Some(g1) = lt_recv_within(ch_a, 1_000u64) else { assert false; stop_a.trigger(); let _ = th_a.join(); tx_a.release(); ch_a.release(); stats_a.release(); stop_a.release(); return }
+        let .Some(g2) = lt_recv_within(ch_a, 1_000u64) else { assert false; stop_a.trigger(); let _ = th_a.join(); tx_a.release(); ch_a.release(); stats_a.release(); stop_a.release(); return }
+        let .Some(g3) = lt_recv_within(ch_a, 1_000u64) else { assert false; stop_a.trigger(); let _ = th_a.join(); tx_a.release(); ch_a.release(); stats_a.release(); stop_a.release(); return }
+        let .Some(g4) = lt_recv_within(ch_a, 1_000u64) else { assert false; stop_a.trigger(); let _ = th_a.join(); tx_a.release(); ch_a.release(); stats_a.release(); stop_a.release(); return }
+
+        assert g0.view_of().eq(f_blk.view_of())
+        assert g1.view_of().eq(f_ee.view_of())
+        assert g2.view_of().eq(f_ab.view_of())
+        assert g3.view_of().eq(f_bp.view_of())
+        assert g4.view_of().eq(f_bs.view_of())
+        assert ch_a.recv_timeout(40_000_000u64).is_err()
+
+        let stop_t0 = std.sys.Clock.now()
+        stop_a.trigger()
+        let delivered_a = th_a.join()
+        let stop_ms_a = std.sys.Clock.now().saturating_sub(stop_t0) / 1_000_000u64
+        assert delivered_a >= 5u64
+        assert stop_ms_a < 500u64
+        assert stats_a.snapshot().rejected_full == 0u64
+
+        tx_a.release()
+        ch_a.release()
+        stats_a.release()
+        stop_a.release()
+
+        // --- Pass B: STATE_TAP_EARLY = true ---
+        let ch_b = std.sync.Channel.new<Vec<u8>>(32u64)
+        let tx_b = ch_b.sink()
+        let stats_b = evloop.BackpressureStats.new()
+        let stop_b = evloop.StopFlag.new()
+
+        let cfg_b = lt_make_cfg(path, "", "", true)
+        let .Some(th_b) = start_live_tap_reader(cfg_b, tx_b, stats_b, stop_b) else {
+            tx_b.release(); ch_b.release(); stats_b.release(); stop_b.release()
+            assert false
+            return
+        }
+        assert lt_sync_shm_reader(mut writer, ch_b, 3_000u64)
+
+        let fb0 = lt_make_block_frame(3_501u64, 3_500u64, 0x31u8)
+        let fb1 = lt_make_early_slot_frame(3_502u64, 3_501u64)
+        let fb2 = lt_make_early_batch_frame(3_502u64, 3_501u64, 0x32u8)
+        let fb3 = lt_make_block_proof_frame(3_503u64, 3_502u64, 0x33u8)
+
+        writer.publish(tap.BTAP_TYPE_BLOCK.to_u32(), 3_501u64, fb0.view_of())
+        writer.publish(tap.BTAP_TYPE_EARLY_SLOT.to_u32(), 3_502u64, fb1.view_of())
+        writer.publish(tap.BTAP_TYPE_EARLY_BATCH.to_u32(), 3_502u64, fb2.view_of())
+        writer.publish(tap.BTAP_TYPE_BLOCK_PROOF.to_u32(), 3_503u64, fb3.view_of())
+
+        let .Some(r0) = lt_recv_within(ch_b, 1_000u64) else { assert false; stop_b.trigger(); let _ = th_b.join(); tx_b.release(); ch_b.release(); stats_b.release(); stop_b.release(); return }
+        let .Some(r1) = lt_recv_within(ch_b, 1_000u64) else { assert false; stop_b.trigger(); let _ = th_b.join(); tx_b.release(); ch_b.release(); stats_b.release(); stop_b.release(); return }
+        let .Some(r2) = lt_recv_within(ch_b, 1_000u64) else { assert false; stop_b.trigger(); let _ = th_b.join(); tx_b.release(); ch_b.release(); stats_b.release(); stop_b.release(); return }
+        let .Some(r3) = lt_recv_within(ch_b, 1_000u64) else { assert false; stop_b.trigger(); let _ = th_b.join(); tx_b.release(); ch_b.release(); stats_b.release(); stop_b.release(); return }
+
+        assert r0.view_of().eq(fb0.view_of())
+        assert r1.view_of().eq(fb1.view_of())
+        assert r2.view_of().eq(fb2.view_of())
+        assert r3.view_of().eq(fb3.view_of())
+
+        stop_b.trigger()
+        let _ = th_b.join()
+        tx_b.release()
+        ch_b.release()
+        stats_b.release()
+        stop_b.release()
+    }
+}
+
+// ============================================================================
+// Test 3: Backpressure Zero-Drop on Bounded Cap-1 Channel
+// ============================================================================
+
+test "live_tap: full cap-1 channel applies backpressure and drops 0 frames once drained" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let path = lt_unique_ring_path("shm_bp")
+        let writer = TestBshmRingWriter.create(path, 65_536u64, 20u64)?
+        defer {
+            writer.close()
+            let _ = try std.sys.Fs.remove(path)
+        }
+
+        let ch = std.sync.Channel.new<Vec<u8>>(1u64)
+        let tx = ch.sink()
+        let stats = evloop.BackpressureStats.new()
+        let stop = evloop.StopFlag.new()
+
+        let cfg = lt_make_cfg(path, "", "", false)
+        let .Some(th) = start_live_tap_reader(cfg, tx, stats, stop) else {
+            tx.release(); ch.release(); stats.release(); stop.release()
+            assert false
+            return
+        }
+        assert lt_sync_shm_reader(mut writer, ch, 4_000u64)
+
+        // Publish 12 frames rapidly while bounded cap-1 channel is NOT drained yet!
+        let expected: Vec<Vec<u8>> = []
+        for i in 0u64..12u64 {
+            let slot = 4_500u64 + i
+            let raw = lt_make_block_frame(slot, slot - 1u64, (0x60u64 + i).to_u8())
+            writer.publish(tap.BTAP_TYPE_BLOCK.to_u32(), slot, raw.view_of())
+            expected.push(move raw)
+        }
+
+        // Hold channel full for 60 ms so tap-reader definitely hits backpressure wait!
+        lt_sleep_ms(60u64)
+        assert ch.len() == 1u64
+        assert stats.snapshot().rejected_full == 0u64
+
+        // Now drain slowly; EVERY single one of the 12 frames must arrive intact with 0 drops!
+        for i in 0u64..12u64 {
+            let .Some(got) = lt_recv_within(ch, 2_000u64) else {
+                stop.trigger()
+                let _ = th.join()
+                tx.release(); ch.release(); stats.release(); stop.release()
+                assert false
+                return
+            }
+            assert got.view_of().eq(expected[i].view_of())
+            if i < 4u64 {
+                lt_sleep_ms(5u64)
+            }
+        }
+        assert stats.snapshot().rejected_full == 0u64
+
+        stop.trigger()
+        let _ = th.join()
+        tx.release()
+        ch.release()
+        stats.release()
+        stop.release()
+    }
+}
+
+// ============================================================================
+// Test 4: Delayed Creation, Ring Replacement (Node Restart) & Ring Wrap-Around
+// ============================================================================
+
+test "live_tap: auto-opens delayed ring, reopens on file replacement (restart) and ring wrap" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // --- Part A & B: Missing ring -> appears -> replaced atomically with new inode/size/epoch ---
+        let path = lt_unique_ring_path("shm_replace")
+        let next_path = "${path}.next"
+        let _ = try std.sys.Fs.remove(path)
+        let _ = try std.sys.Fs.remove(next_path)
+
+        let ch = std.sync.Channel.new<Vec<u8>>(32u64)
+        let tx = ch.sink()
+        let stats = evloop.BackpressureStats.new()
+        let stop = evloop.StopFlag.new()
+        defer {
+            tx.release()
+            ch.release()
+            stats.release()
+            stop.release()
+        }
+
+        let cfg = lt_make_cfg(path, "", "", false)
+        let .Some(th) = start_live_tap_reader(cfg, tx, stats, stop) else {
+            assert false
+            return
+        }
+        defer {
+            stop.trigger()
+            let _ = th.join()
+        }
+
+        // Ring does not exist yet: reader retries cleanly without exiting.
+        lt_sleep_ms(75u64)
+        let writer_a = TestBshmRingWriter.create(path, 16_384u64, 100u64)?
+        assert lt_sync_shm_reader(mut writer_a, ch, 5_000u64)
+
+        let fa = lt_make_block_frame(5_500u64, 5_499u64, 0xA1u8)
+        writer_a.publish(tap.BTAP_TYPE_BLOCK.to_u32(), 5_500u64, fa.view_of())
+        let .Some(got_a) = lt_recv_within(ch, 1_500u64) else {
+            writer_a.close()
+            let _ = try std.sys.Fs.remove(path)
+            assert false
+            return
+        }
+        assert got_a.view_of().eq(fa.view_of())
+
+        // Simulate node restart: create brand-new ring file (new inode, new size 32 KiB, epoch 200)
+        // and atomically rename it over `path`.
+        writer_a.close()
+        let writer_b = TestBshmRingWriter.create(next_path, 32_768u64, 200u64)?
+        defer {
+            writer_b.close()
+            let _ = try std.sys.Fs.remove(path)
+            let _ = try std.sys.Fs.remove(next_path)
+        }
+        std.sys.Fs.rename(next_path, path)?
+
+        // Reader detects replacement within ~50 ms, reopens ring B, and delivers frames from ring B!
+        let got_from_b = false
+        let start_b = std.sys.Clock.now()
+        let b_idx: u64 = 0u64
+        while std.sys.Clock.now().saturating_sub(start_b) < 3_000_000_000u64 {
+            let slot_b = 6_000u64 + b_idx
+            b_idx += 1u64
+            let fb = lt_make_block_frame(slot_b, slot_b - 1u64, 0xB2u8)
+            writer_b.publish(tap.BTAP_TYPE_BLOCK.to_u32(), slot_b, fb.view_of())
+            match ch.recv_timeout(40_000_000u64) {
+                .Ok(got) => {
+                    if tap.tap_frame_slot(got.view_of()) >= 6_000u64 {
+                        got_from_b = true
+                        break
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        assert got_from_b
+    }
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // --- Part C: Ring wrap-around (> 256 mcache entries past reader cursor) ---
+        let wrap_path = lt_unique_ring_path("shm_wrap")
+        let writer_w = TestBshmRingWriter.create(wrap_path, 65_536u64, 300u64)?
+        defer {
+            writer_w.close()
+            let _ = try std.sys.Fs.remove(wrap_path)
+        }
+
+        let ch_w = std.sync.Channel.new<Vec<u8>>(1u64)
+        let tx_w = ch_w.sink()
+        let stats_w = evloop.BackpressureStats.new()
+        let stop_w = evloop.StopFlag.new()
+
+        let cfg_w = lt_make_cfg(wrap_path, "", "", false)
+        let .Some(th_w) = start_live_tap_reader(cfg_w, tx_w, stats_w, stop_w) else {
+            tx_w.release(); ch_w.release(); stats_w.release(); stop_w.release()
+            assert false
+            return
+        }
+        assert lt_sync_shm_reader(mut writer_w, ch_w, 7_000u64)
+
+        // Block reader deterministically on cap-1 channel by filling slot 7500 (in channel)
+        // and slot 7501 (held in reader's backpressure wait).
+        let fw0 = lt_make_block_frame(7_500u64, 7_499u64, 0x71u8)
+        let fw1 = lt_make_block_frame(7_501u64, 7_500u64, 0x72u8)
+        writer_w.publish(tap.BTAP_TYPE_BLOCK.to_u32(), 7_500u64, fw0.view_of())
+        writer_w.publish(tap.BTAP_TYPE_BLOCK.to_u32(), 7_501u64, fw1.view_of())
+        lt_sleep_ms(40u64)
+
+        // While reader is blocked on 7501, publish 270 frames to wrap the 256-entry mcache ring!
+        for k in 0u64..270u64 {
+            let s = 7_502u64 + k
+            let fk = lt_make_block_frame(s, s - 1u64, 0x73u8)
+            writer_w.publish(tap.BTAP_TYPE_BLOCK.to_u32(), s, fk.view_of())
+        }
+
+        // Drain 7500 and 7501; reader sees overrun on next read, closes & reopens at live tail!
+        let .Some(dw0) = lt_recv_within(ch_w, 1_500u64) else { assert false; stop_w.trigger(); let _ = th_w.join(); tx_w.release(); ch_w.release(); stats_w.release(); stop_w.release(); return }
+        let .Some(dw1) = lt_recv_within(ch_w, 1_500u64) else { assert false; stop_w.trigger(); let _ = th_w.join(); tx_w.release(); ch_w.release(); stats_w.release(); stop_w.release(); return }
+        assert dw0.view_of().eq(fw0.view_of())
+        assert dw1.view_of().eq(fw1.view_of())
+
+        // Publish fresh frames after wrap and verify reader seamlessly continues delivering them!
+        let got_after_wrap = false
+        let start_w = std.sys.Clock.now()
+        let w_idx: u64 = 0u64
+        while std.sys.Clock.now().saturating_sub(start_w) < 3_000_000_000u64 {
+            let slot_post = 8_500u64 + w_idx
+            w_idx += 1u64
+            let fpost = lt_make_block_frame(slot_post, slot_post - 1u64, 0x88u8)
+            writer_w.publish(tap.BTAP_TYPE_BLOCK.to_u32(), slot_post, fpost.view_of())
+            match ch_w.recv_timeout(35_000_000u64) {
+                .Ok(got) => {
+                    if tap.tap_frame_slot(got.view_of()) >= 8_500u64 {
+                        got_after_wrap = true
+                        break
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        assert got_after_wrap
+
+        stop_w.trigger()
+        let _ = th_w.join()
+        tx_w.release()
+        ch_w.release()
+        stats_w.release()
+        stop_w.release()
+    }
+}
+
+// ============================================================================
+// Test 5: Live HTTP `/tap` Stand-In — Auth, Secret Hygiene, Backoff, Cap & Stop
+// ============================================================================
+
+priv struct MockTapServerReport {
+    paths: Vec<str>
+    send_keys: Vec<str>
+    conn_times_ns: Vec<u64>
+}
+
+priv linear struct MockTapServerArg {
+    listener_raw_fd: i32
+    f1: Vec<u8>
+    f2: Vec<u8>
+    f3: Vec<u8>
+    f4: Vec<u8>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn lt_encode_chunk(data: [u8]) -> Vec<u8> {
+    let hex_digits: [u8] = b"0123456789abcdef"
+    let n = data.len()
+    let hex_rev: Vec<u8> = []
+    if n == 0u64 {
+        hex_rev.push('0')
+    } else {
+        let cur = n
+        while cur > 0u64 {
+            hex_rev.push(hex_digits[cur & 15u64])
+            cur = cur >> 4u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(hex_rev.len() + 4u64 + n)
+    let idx = hex_rev.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        out.push_byte(hex_rev[idx])
+    }
+    out.push_str("\r\n")
+    out.push_bytes(data)
+    out.push_str("\r\n")
+    out.into_vec()
+}
+
+priv fn mock_tap_server_entry(
+    move arg: MockTapServerArg,
+) -> MockTapServerReport needs { std.sys.Net, std.sys.Clock } {
+    let MockTapServerArg { listener_raw_fd, f1, f2, f3, f4, stop_flag } = move arg
+    defer stop_flag.release()
+    let listener = std.os.from_raw(listener_raw_fd)
+    defer std.sys.Net.close_quiet(move listener)
+
+    let paths: Vec<str> = []
+    let send_keys: Vec<str> = []
+    let conn_times_ns: Vec<u64> = []
+
+    // Serve 4 sequential connections to exercise chunked split, disconnect + 500 ms backoff,
+    // hostile 4 GiB header rejection, 401 + 1000 ms exponential backoff, and clean idle stop.
+    for conn_idx in 0u64..4u64 {
+        let client = match try std.sys.Net.accept(listener) {
+            .Ok(c) => move c,
+            .Err(_) => break,
+        }
+        conn_times_ns.push(std.sys.Clock.now())
+
+        let req_buf = std.bytes.Bytes.with_capacity(4_096u64)
+        let req_opt: Option<http.HttpRequest> = match try http.read_http_request_fd(client, mut req_buf, "127.0.0.1", 4_096u64) {
+            .Ok(r) => r,
+            .Err(_) => .None,
+        }
+        if req_opt is .Some(req) {
+            let full_target = if req.query.is_empty() {
+                req.path.clone()
+            } else {
+                "${req.path}?${req.query}"
+            }
+            paths.push(move full_target)
+            let sk = http.header_get(req.headers, "x-send-key") ?? ""
+            send_keys.push(move sk)
+        } else {
+            paths.push("")
+            send_keys.push("")
+        }
+
+        if conn_idx == 0u64 {
+            // Conn 1: chunked stream splitting f1 across 2 chunks, then f2 + f3, then disconnect!
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+            let _ = try http.write_all_fd(client, hdr)
+            let split_at = if f1.len() > 11u64 { 11u64 } else { f1.len() / 2u64 }
+            let c1a = lt_encode_chunk(f1[0u64..split_at])
+            let c1b = lt_encode_chunk(f1[split_at..f1.len()])
+            let combined = std.bytes.Bytes.with_capacity(f2.len() + f3.len())
+            combined.push_bytes(f2.view_of())
+            combined.push_bytes(f3.view_of())
+            let c23 = lt_encode_chunk(combined.view_of())
+            let cend = "0\r\n\r\n"
+            let _ = try http.write_all_fd(client, c1a.view_of())
+            lt_sleep_ms(10u64)
+            let _ = try http.write_all_fd(client, c1b.view_of())
+            let _ = try http.write_all_fd(client, c23.view_of())
+            let _ = try http.write_all_fd(client, cend)
+            std.sys.Net.close_quiet(move client)
+        } else if conn_idx == 1u64 {
+            // Conn 2: hostile 4 GiB BTAP length header (0xFFFF_FFFF) over raw stream!
+            // Reader must reject on first 8 bytes without allocating 4 GiB.
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n"
+            let _ = try http.write_all_fd(client, hdr)
+            let bad = std.bytes.Bytes.new()
+            bad.push_u32_le(tap.BTAP_MAGIC)
+            bad.push_u32_le(0xFFFF_FFFFu32)
+            bad.push_u64_le(0x1122_3344_5566_7788u64)
+            bad.push_u64_le(0x99aa_bbcc_ddee_ff00u64)
+            let _ = try http.write_all_fd(client, bad.view_of())
+            lt_sleep_ms(40u64)
+            std.sys.Net.close_quiet(move client)
+        } else if conn_idx == 2u64 {
+            // Conn 3: HTTP 401 Unauthorized (triggers error log line & doubles backoff 500 -> 1000 ms).
+            let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized"
+            let _ = try http.write_all_fd(client, resp)
+            std.sys.Net.close_quiet(move client)
+        } else {
+            // Conn 4: deliver f4, then stay open idle until `stop_flag` is triggered!
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n"
+            let _ = try http.write_all_fd(client, hdr)
+            let _ = try http.write_all_fd(client, f4.view_of())
+            let wait_start = std.sys.Clock.now()
+            while !stop_flag.is_stopped() && std.sys.Clock.now().saturating_sub(wait_start) < 5_000_000_000u64 {
+                lt_sleep_ms(15u64)
+            }
+            std.sys.Net.close_quiet(move client)
+        }
+    }
+
+    MockTapServerReport {
+        paths: move paths,
+        send_keys: move send_keys,
+        conn_times_ns: move conn_times_ns,
+    }
+}
+
+test "live_tap: HTTP fallback streams BTAP with X-Send-Key, never logs secret, backs off & stops < 1s" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let secret_key = "top-secret-tap-key-never-log-918273"
+
+        let addr = std.sys.SocketAddr.localhost(0u16)
+        let listener = std.sys.Net.listen(
+            addr,
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 },
+        )?
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            },
+        }
+        let listener_raw_fd = std.os.into_raw(move listener)
+
+        let f1 = lt_make_block_frame(9_001u64, 9_000u64, 0x91u8)
+        let f2 = lt_make_early_slot_frame(9_002u64, 9_001u64)
+        let f3 = lt_make_block_proof_frame(9_003u64, 9_002u64, 0x93u8)
+        let f4 = lt_make_block_frame(9_004u64, 9_003u64, 0x94u8)
+
+        let stop = evloop.StopFlag.new()
+        let srv_arg = MockTapServerArg {
+            listener_raw_fd,
+            f1: f1.view_of().to_vec(),
+            f2: f2.view_of().to_vec(),
+            f3: f3.view_of().to_vec(),
+            f4: f4.view_of().to_vec(),
+            stop_flag: stop.share(),
+        }
+        let srv_thread = match std.sys.Thread.spawn(
+            move srv_arg,
+            std.sys.Thread.Options { name: .Some("mock-tap-srv"), stack_bytes: .None },
+            mock_tap_server_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let MockTapServerArg { listener_raw_fd: rfd, stop_flag: sf, .. } = move ret
+                let lf = std.os.from_raw(rfd)
+                std.sys.Net.close_quiet(move lf)
+                sf.release()
+                stop.release()
+                assert false
+                return
+            },
+        }
+
+        let ch = std.sync.Channel.new<Vec<u8>>(32u64)
+        let tx = ch.sink()
+        let stats = evloop.BackpressureStats.new()
+
+        // Empty BTAP_SHM_PATH + configured NODE_URL -> HTTP streaming fallback!
+        let cfg = lt_make_cfg("", "http://127.0.0.1:${port}", secret_key, true)
+        let .Some(reader_thread) = start_live_tap_reader(cfg, tx, stats, stop) else {
+            stop.trigger()
+            let _ = srv_thread.join()
+            tx.release(); ch.release(); stats.release(); stop.release()
+            assert false
+            return
+        }
+
+        // Expect f1, f2, f3 from Conn 1 (chunked stream).
+        let .Some(g1) = lt_recv_within(ch, 2_000u64) else { assert false; stop.trigger(); let _ = reader_thread.join(); let _ = srv_thread.join(); tx.release(); ch.release(); stats.release(); stop.release(); return }
+        let .Some(g2) = lt_recv_within(ch, 2_000u64) else { assert false; stop.trigger(); let _ = reader_thread.join(); let _ = srv_thread.join(); tx.release(); ch.release(); stats.release(); stop.release(); return }
+        let .Some(g3) = lt_recv_within(ch, 2_000u64) else { assert false; stop.trigger(); let _ = reader_thread.join(); let _ = srv_thread.join(); tx.release(); ch.release(); stats.release(); stop.release(); return }
+        assert g1.view_of().eq(f1.view_of())
+        assert g2.view_of().eq(f2.view_of())
+        assert g3.view_of().eq(f3.view_of())
+
+        // Wait through Conn 2 (oversized 4 GiB header rejected -> 1000 ms backoff) + Conn 3 (401 -> 2000 ms backoff)
+        // until Conn 4 delivers f4!
+        let .Some(g4) = lt_recv_within(ch, 8_000u64) else {
+            stop.trigger()
+            let _ = reader_thread.join()
+            let _ = srv_thread.join()
+            tx.release(); ch.release(); stats.release(); stop.release()
+            assert false
+            return
+        }
+        assert g4.view_of().eq(f4.view_of())
+
+        // Reader is now parked on idle Conn 4 socket: trigger stop_flag and verify <= 1,000 ms exit!
+        let stop_t0 = std.sys.Clock.now()
+        stop.trigger()
+        let delivered = reader_thread.join()
+        let stop_ms = std.sys.Clock.now().saturating_sub(stop_t0) / 1_000_000u64
+        let report = srv_thread.join()
+
+        assert delivered == 4u64
+        assert stop_ms < 500u64
+        assert stats.snapshot().enqueued == 4u64
+        assert stats.snapshot().rejected_full == 0u64
+
+        // Verify all 4 connections used exact `/tap?early=1&entries=1` and `X-Send-Key`.
+        assert report.paths.len() == 4u64
+        for i in 0u64..4u64 {
+            assert report.paths[i] == "/tap?early=1&entries=1"
+            assert report.send_keys[i] == secret_key
+        }
+
+        // Verify real exponential reconnect backoff intervals:
+        // Conn 1 -> Conn 2: ~500 ms  (after valid frames, backoff reset to 500 ms, then doubled to 1000 ms)
+        // Conn 2 -> Conn 3: ~1000 ms (after oversized header rejection, backoff doubled to 2000 ms)
+        // Conn 3 -> Conn 4: ~2000 ms (after HTTP 401, backoff doubled to 4000 ms)
+        let dt12_ms = report.conn_times_ns[1u64].saturating_sub(report.conn_times_ns[0u64]) / 1_000_000u64
+        let dt23_ms = report.conn_times_ns[2u64].saturating_sub(report.conn_times_ns[1u64]) / 1_000_000u64
+        let dt34_ms = report.conn_times_ns[3u64].saturating_sub(report.conn_times_ns[2u64]) / 1_000_000u64
+        assert dt12_ms >= 420u64
+        assert dt23_ms >= 850u64
+        assert dt34_ms >= 1_700u64
+
+        tx.release()
+        ch.release()
+        stats.release()
+        stop.release()
+    }
+}
+
+// ============================================================================
+// Test 5b: Direct Stdio.Capture Proof That SEND_KEY Never Leaks Into Any Log
+// ============================================================================
+
+priv linear struct Mock401ServerArg {
+    listener_raw_fd: i32
+}
+
+priv fn mock_401_server_entry(move arg: Mock401ServerArg) -> str needs { std.sys.Net } {
+    let Mock401ServerArg { listener_raw_fd } = move arg
+    let listener = std.os.from_raw(listener_raw_fd)
+    defer std.sys.Net.close_quiet(move listener)
+    let client = match try std.sys.Net.accept(listener) {
+        .Ok(c) => move c,
+        .Err(_) => return "",
+    }
+    defer std.sys.Net.close_quiet(move client)
+    let req_buf = std.bytes.Bytes.with_capacity(2_048u64)
+    let seen_key = match try http.read_http_request_fd(client, mut req_buf, "127.0.0.1", 2_048u64) {
+        .Ok(.Some(req)) => http.header_get(req.headers, "x-send-key") ?? "",
+        _ => "",
+    }
+    let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized"
+    let _ = try http.write_all_fd(client, resp)
+    move seen_key
+}
+
+test "live_tap: SEND_KEY is transmitted to NODE_URL and never written to stderr logs on error" {
+    let secret_key = "ultra-secret-send-key-884422"
+    let port_and_srv_port: u16 = 0u16
+    let seen_key = ""
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let l = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
+        )?
+        let p = match try std.sys.Net.local_port(l) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move l)
+                fail e
+            },
+        }
+        port_and_srv_port = p
+        let srv_th = match std.sys.Thread.spawn(
+            Mock401ServerArg { listener_raw_fd: std.os.into_raw(move l) },
+            std.sys.Thread.Options { name: .Some("mock-401-srv"), stack_bytes: .None },
+            mock_401_server_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let Mock401ServerArg { listener_raw_fd: rfd } = move ret
+                let lf = std.os.from_raw(rfd)
+                std.sys.Net.close_quiet(move lf)
+                assert false
+                return
+            },
+        }
+
+        // Run `run_live_tap_http_once` under `Stdio.Capture` on the calling thread to inspect
+        // EVERY byte written to stderr when HTTP 401 and invalid URL errors occur!
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.clear_stderr()
+            let ch = std.sync.Channel.new<Vec<u8>>(4u64)
+            let tx = ch.sink()
+            let stats = evloop.BackpressureStats.new()
+            let stop = evloop.StopFlag.new()
+            defer {
+                tx.release()
+                ch.release()
+                stats.release()
+                stop.release()
+            }
+
+            let (n1, got1, stop1) = run_live_tap_http_once(
+                "http://127.0.0.1:${port_and_srv_port}",
+                secret_key,
+                false,
+                tx,
+                stats,
+                stop,
+            )
+            assert n1 == 0u64 && !got1 && !stop1
+
+            // Also trigger invalid URL error path with secret configured.
+            let (n2, got2, stop2) = run_live_tap_http_once(
+                "https://bad.invalid",
+                secret_key,
+                false,
+                tx,
+                stats,
+                stop,
+            )
+            assert n2 == 0u64 && !got2 && !stop2
+
+            let captured_stderr = match try std.sys.Stdio.Capture.stderr_text() {
+                .Ok(t) => move t,
+                .Err(_) => "",
+            }
+            assert !captured_stderr.is_empty()
+            assert (try captured_stderr.find("401")).is_ok()
+            assert (try captured_stderr.find(secret_key)).is_err()
+        }
+
+        seen_key = srv_th.join()
+    }
+    assert seen_key == secret_key
+}
+
+// ============================================================================
+// Test 6: Clean <= 1s Shutdown While Blocked Mid-Backoff on Unreachable NODE_URL
+// ============================================================================
+
+test "live_tap: stop_flag interrupts HTTP reconnect backoff cleanly in well under 1s" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Stdio.Null,
+        std.sys.Threads.Live,
+    } {
+        // Reserve an ephemeral port and immediately close it so connections get ECONNREFUSED
+        // and the reader enters its 500 ms -> 1 s backoff sleep.
+        let l = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4 },
+        )?
+        let dead_port = match try std.sys.Net.local_port(l) {
+            .Ok(p) => {
+                std.sys.Net.close_quiet(move l)
+                p
+            },
+            .Err(e) => {
+                std.sys.Net.close_quiet(move l)
+                fail e
+            },
+        }
+
+        let ch = std.sync.Channel.new<Vec<u8>>(4u64)
+        let tx = ch.sink()
+        let stats = evloop.BackpressureStats.new()
+        let stop = evloop.StopFlag.new()
+
+        let cfg = lt_make_cfg("", "http://127.0.0.1:${dead_port}", "secret-xyz", false)
+        let .Some(th) = start_live_tap_reader(cfg, tx, stats, stop) else {
+            tx.release(); ch.release(); stats.release(); stop.release()
+            assert false
+            return
+        }
+
+        // Wait 120 ms so the reader has failed connect and is sleeping inside the 500 ms backoff!
+        lt_sleep_ms(120u64)
+        let t0 = std.sys.Clock.now()
+        stop.trigger()
+        let delivered = th.join()
+        let elapsed_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000u64
+        assert delivered == 0u64
+        assert elapsed_ms < 250u64
+
+        tx.release()
+        ch.release()
+        stats.release()
+        stop.release()
+    }
+}
+
+// ============================================================================
+// Test 7: `run_live_tap_step` In-Place Epoch/Magic/Dcache Faults + SHM->HTTP Fallback
+// ============================================================================
+
+priv linear struct MockFallbackServerArg {
+    listener_raw_fd: i32
+    early_slot_frame: Vec<u8>
+    block_frame: Vec<u8>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn mock_fallback_server_entry(
+    move arg: MockFallbackServerArg,
+) -> str needs { std.sys.Net, std.sys.Clock } {
+    let MockFallbackServerArg { listener_raw_fd, early_slot_frame, block_frame, stop_flag } = move arg
+    defer stop_flag.release()
+    let listener = std.os.from_raw(listener_raw_fd)
+    defer std.sys.Net.close_quiet(move listener)
+    let client = match try std.sys.Net.accept(listener) {
+        .Ok(c) => move c,
+        .Err(_) => return "",
+    }
+    defer std.sys.Net.close_quiet(move client)
+    let req_buf = std.bytes.Bytes.with_capacity(2_048u64)
+    let seen_target = match try http.read_http_request_fd(client, mut req_buf, "127.0.0.1", 2_048u64) {
+        .Ok(.Some(req)) => {
+            if req.query.is_empty() { req.path.clone() } else { "${req.path}?${req.query}" }
+        },
+        _ => "",
+    }
+    let body = std.bytes.Bytes.with_capacity(early_slot_frame.len() + block_frame.len())
+    body.push_bytes(early_slot_frame.view_of())
+    body.push_bytes(block_frame.view_of())
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${body.len()}\r\n\r\n"
+    let _ = try http.write_all_fd(client, hdr)
+    let _ = try http.write_all_fd(client, body.view_of())
+    let start_ns = std.sys.Clock.now()
+    while !stop_flag.is_stopped() && std.sys.Clock.now().saturating_sub(start_ns) < 2_000_000_000u64 {
+        lt_sleep_ms(10u64)
+    }
+    move seen_target
+}
+
+test "live_tap: run_live_tap_step catches in-place epoch/magic/dcache corruption and falls back to HTTP" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // Part A: Direct `run_live_tap_step` verification for in-place epoch change, corrupt payload,
+        // and in-place magic corruption.
+        let path = lt_unique_ring_path("shm_step")
+        let writer = TestBshmRingWriter.create(path, 4_096u64, 50u64)?
+        defer {
+            writer.close()
+            let _ = try std.sys.Fs.remove(path)
+        }
+
+        let ch = std.sync.Channel.new<Vec<u8>>(8u64)
+        let tx = ch.sink()
+        let stats = evloop.BackpressureStats.new()
+        let stop = evloop.StopFlag.new()
+        defer {
+            tx.release()
+            ch.release()
+            stats.release()
+            stop.release()
+        }
+
+        let .Some(sess) = LiveShmSession.open(path, true) else { assert false; return }
+        assert run_live_tap_step(mut sess, false, tx, stats, stop) == .Empty
+
+        // Corrupt dcache frame bytes (invalid magic inside dcache) -> .ReopenNeeded!
+        let corrupt = Vec.filled(32u64, 0xCCu8)
+        writer.publish(tap.BTAP_TYPE_BLOCK.to_u32(), 11u64, corrupt.view_of())
+        assert run_live_tap_step(mut sess, false, tx, stats, stop) == .ReopenNeeded
+        sess.close()
+
+        // Reopen at tail, bump writer_epoch in-place -> .ReopenNeeded!
+        let .Some(sess2) = LiveShmSession.open(path, false) else { assert false; return }
+        let rw_h = writer.rw.handle()
+        if rw_h.try_pin() is .Some(pin) {
+            let _ = pin.store_u64_le(32u64, 51u64)
+            pin.fence_release()
+            pin.release()
+        }
+        assert run_live_tap_step(mut sess2, false, tx, stats, stop) == .ReopenNeeded
+        sess2.close()
+
+        // Reopen at tail, corrupt BSHM header magic in-place -> `check_needs_reopen(true)` detects it!
+        let .Some(sess3) = LiveShmSession.open(path, false) else { assert false; return }
+        assert !sess3.check_needs_reopen(true)
+        if rw_h.try_pin() is .Some(pin) {
+            let _ = pin.store_u32_le(0u64, 0x0000_0000u32)
+            pin.fence_release()
+            pin.release()
+        }
+        assert sess3.check_needs_reopen(true)
+        sess3.close()
+
+        // Part B: Missing BTAP_SHM_PATH + live NODE_URL -> falls back to HTTP `/tap?entries=1`
+        // (with `state_tap_early = false` filtering EarlySlot and delivering Block!).
+        let missing_shm = lt_unique_ring_path("shm_missing_fb")
+        let _ = try std.sys.Fs.remove(missing_shm)
+
+        let l = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
+        )?
+        let fb_port = match try std.sys.Net.local_port(l) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move l)
+                fail e
+            },
+        }
+        let f_es = lt_make_early_slot_frame(9_900u64, 9_899u64)
+        let f_blk = lt_make_block_frame(9_901u64, 9_900u64, 0xEEu8)
+        let fb_stop = evloop.StopFlag.new()
+        let srv_th = match std.sys.Thread.spawn(
+            MockFallbackServerArg {
+                listener_raw_fd: std.os.into_raw(move l),
+                early_slot_frame: f_es.view_of().to_vec(),
+                block_frame: f_blk.view_of().to_vec(),
+                stop_flag: fb_stop.share(),
+            },
+            std.sys.Thread.Options { name: .Some("mock-fb-srv"), stack_bytes: .None },
+            mock_fallback_server_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let MockFallbackServerArg { listener_raw_fd: rfd, stop_flag: sf, .. } = move ret
+                let lf = std.os.from_raw(rfd)
+                std.sys.Net.close_quiet(move lf)
+                sf.release()
+                fb_stop.release()
+                assert false
+                return
+            },
+        }
+
+        let fb_ch = std.sync.Channel.new<Vec<u8>>(8u64)
+        let fb_tx = fb_ch.sink()
+        let fb_stats = evloop.BackpressureStats.new()
+        let fb_cfg = lt_make_cfg(missing_shm, "http://127.0.0.1:${fb_port}", "", false)
+        let .Some(fb_th) = start_live_tap_reader(fb_cfg, fb_tx, fb_stats, fb_stop) else {
+            fb_stop.trigger()
+            let _ = srv_th.join()
+            fb_tx.release(); fb_ch.release(); fb_stats.release(); fb_stop.release()
+            assert false
+            return
+        }
+
+        // Expect ONLY Block(9901) (EarlySlot filtered because state_tap_early == false)!
+        let .Some(got_blk) = lt_recv_within(fb_ch, 2_000u64) else {
+            fb_stop.trigger()
+            let _ = fb_th.join()
+            let _ = srv_th.join()
+            fb_tx.release(); fb_ch.release(); fb_stats.release(); fb_stop.release()
+            assert false
+            return
+        }
+        assert got_blk.view_of().eq(f_blk.view_of())
+
+        fb_stop.trigger()
+        let fb_delivered = fb_th.join()
+        let seen_target = srv_th.join()
+        assert fb_delivered == 1u64
+        assert seen_target == "/tap?entries=1"
+
+        fb_tx.release()
+        fb_ch.release()
+        fb_stats.release()
+        fb_stop.release()
+    }
+}
+
+// ============================================================================
+// Test 8: IPv6 Host Header Bracketing (I1) & Chunk Line Split Off-By-One (I2)
+// ============================================================================
+
+priv linear struct MockIpv6TapServerArg {
+    listener_raw_fd: i32
+    frame: Vec<u8>
+}
+
+priv fn mock_ipv6_tap_server_entry(move arg: MockIpv6TapServerArg) -> str needs { std.sys.Net } {
+    let MockIpv6TapServerArg { listener_raw_fd, frame } = move arg
+    let listener = std.os.from_raw(listener_raw_fd)
+    defer std.sys.Net.close_quiet(move listener)
+    let client = match try std.sys.Net.accept(listener) {
+        .Ok(c) => move c,
+        .Err(_) => return "",
+    }
+    defer std.sys.Net.close_quiet(move client)
+    let req_buf = std.bytes.Bytes.with_capacity(4_096u64)
+    let seen_host = match try http.read_http_request_fd(client, mut req_buf, "::1", 4_096u64) {
+        .Ok(.Some(req)) => http.header_get(req.headers, "host") ?? "",
+        _ => "",
+    }
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${frame.len()}\r\nConnection: close\r\n\r\n"
+    let _ = try http.write_all_fd(client, hdr)
+    let _ = try http.write_all_fd(client, frame.view_of())
+    move seen_host
+}
+
+test "live_tap: brackets IPv6 Host header on the wire and handles 4096B chunk line split across CR/LF" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // Part A (I1): Verify Host header formatting for IPv6 (with and without :80) and IPv4.
+        let .Some(ep_v6_port) = parse_live_tap_endpoint("http://[::1]:8080/api") else { assert false; return }
+        assert format_live_tap_host_header(ep_v6_port) == "[::1]:8080"
+        let .Some(ep_v6_80) = parse_live_tap_endpoint("http://[::1]/") else { assert false; return }
+        assert format_live_tap_host_header(ep_v6_80) == "[::1]"
+        let .Some(ep_v4_port) = parse_live_tap_endpoint("http://127.0.0.1:9000") else { assert false; return }
+        assert format_live_tap_host_header(ep_v4_port) == "127.0.0.1:9000"
+        let .Some(ep_v4_80) = parse_live_tap_endpoint("http://127.0.0.1") else { assert false; return }
+        assert format_live_tap_host_header(ep_v4_80) == "127.0.0.1"
+
+        // Real IPv6 loopback TCP server verifying `Host: [::1]:<port>` on the wire!
+        let v6_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost_v6(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
+        )?
+        let v6_port = match try std.sys.Net.local_port(v6_listener) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move v6_listener)
+                fail e
+            },
+        }
+        let expected_frame = lt_make_block_frame(11_001u64, 11_000u64, 0xA5u8)
+        let srv_th = match std.sys.Thread.spawn(
+            MockIpv6TapServerArg {
+                listener_raw_fd: std.os.into_raw(move v6_listener),
+                frame: expected_frame.view_of().to_vec(),
+            },
+            std.sys.Thread.Options { name: .Some("mock-v6-tap-srv"), stack_bytes: .None },
+            mock_ipv6_tap_server_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let MockIpv6TapServerArg { listener_raw_fd: rfd, .. } = move ret
+                let lf = std.os.from_raw(rfd)
+                std.sys.Net.close_quiet(move lf)
+                assert false
+                return
+            },
+        }
+
+        let ch = std.sync.Channel.new<Vec<u8>>(4u64)
+        let tx = ch.sink()
+        let stats = evloop.BackpressureStats.new()
+        let stop = evloop.StopFlag.new()
+        defer {
+            tx.release()
+            ch.release()
+            stats.release()
+            stop.release()
+        }
+
+        let (delivered, got_valid, stopped) = run_live_tap_http_once(
+            "http://[::1]:${v6_port}",
+            "v6-test-key",
+            false,
+            tx,
+            stats,
+            stop,
+        )
+        let wire_host = srv_th.join()
+        assert wire_host == "[::1]:${v6_port}"
+        assert delivered == 1u64
+        assert got_valid
+        assert !stopped
+        let .Some(got_frame) = lt_recv_within(ch, 500u64) else { assert false; return }
+        assert got_frame.view_of().eq(expected_frame.view_of())
+
+        // Part B (I2): Exact 4096-byte chunk size line split between `\r` and `\n` must return `.More`,
+        // then complete cleanly once `\n` arrives; a 4097-byte chunk size line must return `.Error`.
+        let dec = ChunkStreamDecoder { state: .SizeLine }
+        let wire = std.bytes.Bytes.with_capacity(LIVE_TAP_MAX_CHUNK_LINE_BYTES + 32u64)
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        wire.push_str("4;")
+        for _ in 0u64..(LIVE_TAP_MAX_CHUNK_LINE_BYTES - 2u64) {
+            wire.push_byte('x')
+        }
+        assert wire.len() == LIVE_TAP_MAX_CHUNK_LINE_BYTES
+        wire.push_byte('\r')
+        // 4097 bytes buffered (4096-byte chunk line + trailing `\r`, awaiting `\n`).
+        assert feed_chunk_stream_decoder(mut dec, mut wire, mut out, 1_024u64) == .More
+        assert out.is_empty()
+
+        wire.push_str("\nabcd\r\n0\r\n\r\n")
+        assert feed_chunk_stream_decoder(mut dec, mut wire, mut out, 1_024u64) == .Done
+        assert out.view_of().eq(b"abcd")
+
+        // 4097-byte chunk line + `\r` (4098 bytes with no `\r\n`) exceeds cap and must return `.Error`.
+        let dec_over = ChunkStreamDecoder { state: .SizeLine }
+        let wire_over = std.bytes.Bytes.with_capacity(LIVE_TAP_MAX_CHUNK_LINE_BYTES + 4u64)
+        let out_over = std.bytes.Bytes.with_capacity(16u64)
+        wire_over.push_str("4;")
+        for _ in 0u64..(LIVE_TAP_MAX_CHUNK_LINE_BYTES - 1u64) {
+            wire_over.push_byte('x')
+        }
+        wire_over.push_byte('\r')
+        assert wire_over.len() == LIVE_TAP_MAX_CHUNK_LINE_BYTES + 2u64
+        assert feed_chunk_stream_decoder(mut dec_over, mut wire_over, mut out_over, 1_024u64) == .Error
+    }
+}

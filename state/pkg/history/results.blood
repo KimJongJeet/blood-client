@@ -1,0 +1,1855 @@
+/// 2-peer transaction results quorum (`MOST_PEERS = 4`), fork-safe blockhash checks,
+/// compact per-block `ResultsRow` persistence, and `settled_slot` / `deadline_slot` progression.
+namespace history
+
+pub const RESULTS_MOST_PEERS: u64 = 4u64
+pub const RESULTS_GIVEN_UP_SLOTS: u64 = 700u64
+pub const RESULTS_TOLD_SLOTS: u64 = 1_500u64
+pub const DEADLINE_HEAD_START_SLOTS: u64 = 12u64
+
+@derive(Copy, Eq)
+pub struct TxSigRank {
+    pub rank: u32
+    pub signature: codec.Signature
+}
+
+@derive(Copy, Eq)
+pub struct FailedRankEntry {
+    pub rank: u32
+    pub err_idx: u16
+}
+
+/// Compact per-block transaction results table: deduped error strings + failed `(rank, err_idx)`
+/// + compact `known_bits` bitset (1 bit/rank: 1 = confirmed, 0 = unknown; 0 bytes when `all_known`)
+/// + `stored_settled` flag + disputed-locked ranks (`>= MOST_PEERS` contradictions).
+pub struct ResultsRow {
+    pub slot: u64
+    pub blockhash: codec.Key
+    pub tx_count: u32
+    pub errors: Vec<str>
+    pub failed: Vec<FailedRankEntry>
+    pub known_bits: Vec<u8>
+    pub all_known: bool
+    pub stored_settled: bool
+    pub disputed_locked: Vec<u32>
+}
+
+pub const RESULTS_MAX_TRACKED_TXS: u32 = 131_072u32
+
+priv fn bitset_bytes_for(tx_count: u32) -> u64 {
+    (tx_count.to_u64() + 7u64) / 8u64
+}
+
+pub fn ResultsRow.new_all_unknown(slot: u64, blockhash: codec.Key, tx_count: u32) -> ResultsRow {
+    let capped: u32 = if tx_count > RESULTS_MAX_TRACKED_TXS { RESULTS_MAX_TRACKED_TXS } else { tx_count }
+    let known_bits: Vec<u8> = Vec.filled(bitset_bytes_for(capped), 0u8)
+    ResultsRow {
+        slot,
+        blockhash,
+        tx_count: capped,
+        errors: [],
+        failed: [],
+        known_bits,
+        all_known: capped == 0u32,
+        stored_settled: false,
+        disputed_locked: [],
+    }
+}
+
+pub fn ResultsRow.from_legacy_unknown(
+    slot: u64,
+    blockhash: codec.Key,
+    tx_count: u32,
+    move errors: Vec<str>,
+    move failed: Vec<FailedRankEntry>,
+    unknown: Vec<u32>,
+    move disputed_locked: Vec<u32>,
+) -> ResultsRow {
+    let capped: u32 = if tx_count > RESULTS_MAX_TRACKED_TXS { RESULTS_MAX_TRACKED_TXS } else { tx_count }
+    if unknown.is_empty() {
+        return ResultsRow {
+            slot,
+            blockhash,
+            tx_count: capped,
+            errors,
+            failed,
+            known_bits: [],
+            all_known: true,
+            stored_settled: disputed_locked.is_empty(),
+            disputed_locked,
+        }
+    }
+    let nbytes: u64 = bitset_bytes_for(capped)
+    let bits: Vec<u8> = Vec.filled(nbytes, 0xffu8)
+    // Clear padding bits beyond `capped` cleanly.
+    let rem_bits: u32 = capped & 7u32
+    if rem_bits != 0u32 && nbytes > 0u64 {
+        let mask: u8 = ((1u32 << rem_bits) - 1u32).to_u8()
+        bits[nbytes - 1u64] = mask
+    }
+    let ui: u64 = 0u64
+    while ui < unknown.len() {
+        let rk: u32 = unknown[ui]
+        if rk < capped {
+            let b_idx: u64 = rk.to_u64() >> 3u64
+            let bit: u8 = 1u8 << (rk & 7u32).to_u8()
+            bits[b_idx] = bits[b_idx] & (0xffu8 ^ bit)
+        }
+        ui = ui + 1u64
+    }
+    ResultsRow {
+        slot,
+        blockhash,
+        tx_count: capped,
+        errors,
+        failed,
+        known_bits: bits,
+        all_known: false,
+        stored_settled: false,
+        disputed_locked,
+    }
+}
+
+pub fn ResultsRow.clone_row(r: ResultsRow) -> ResultsRow {
+    let errs: Vec<str> = Vec.with_capacity<str>(r.errors.len())
+    let ei: u64 = 0u64
+    while ei < r.errors.len() {
+        errs.push(r.errors[ei].clone())
+        ei = ei + 1u64
+    }
+    ResultsRow {
+        slot: r.slot,
+        blockhash: r.blockhash,
+        tx_count: r.tx_count,
+        errors: errs,
+        failed: r.failed.clone(),
+        known_bits: r.known_bits.clone(),
+        all_known: r.all_known,
+        stored_settled: r.stored_settled,
+        disputed_locked: r.disputed_locked.clone(),
+    }
+}
+
+priv fn row_is_known(row: ResultsRow, rank: u32) -> bool {
+    if rank >= row.tx_count {
+        return false
+    }
+    if row.all_known {
+        return true
+    }
+    let b_idx: u64 = rank.to_u64() >> 3u64
+    if b_idx >= row.known_bits.len() {
+        return false
+    }
+    let bit: u8 = 1u8 << (rank & 7u32).to_u8()
+    (row.known_bits[b_idx] & bit) != 0u8
+}
+
+priv fn row_ensure_tx_count(mut row: ResultsRow, new_tx_count: u32) {
+    let capped: u32 = if new_tx_count > RESULTS_MAX_TRACKED_TXS { RESULTS_MAX_TRACKED_TXS } else { new_tx_count }
+    if capped <= row.tx_count {
+        return
+    }
+    let need_bytes: u64 = bitset_bytes_for(capped)
+    if row.all_known {
+        // Materialize prior `[0..row.tx_count)` known bits as 1, leaving `[row.tx_count..capped)` as 0.
+        let bits: Vec<u8> = Vec.filled(need_bytes, 0u8)
+        let full_bytes: u64 = row.tx_count.to_u64() >> 3u64
+        let bi: u64 = 0u64
+        while bi < full_bytes {
+            bits[bi] = 0xffu8
+            bi = bi + 1u64
+        }
+        let rem: u32 = row.tx_count & 7u32
+        if rem != 0u32 && full_bytes < need_bytes {
+            bits[full_bytes] = ((1u32 << rem) - 1u32).to_u8()
+        }
+        row.known_bits = bits
+        row.all_known = false
+    } else {
+        while row.known_bits.len() < need_bytes {
+            row.known_bits.push(0u8)
+        }
+    }
+    row.tx_count = capped
+}
+
+priv fn row_try_compact_all_known(mut row: ResultsRow) {
+    if row.all_known || !row.disputed_locked.is_empty() {
+        return
+    }
+    if row.tx_count == 0u32 {
+        row.known_bits = []
+        row.all_known = true
+        return
+    }
+    let full_bytes: u64 = row.tx_count.to_u64() >> 3u64
+    let need_bytes: u64 = bitset_bytes_for(row.tx_count)
+    if row.known_bits.len() < need_bytes {
+        return
+    }
+    let bi: u64 = 0u64
+    while bi < full_bytes {
+        if row.known_bits[bi] != 0xffu8 {
+            return
+        }
+        bi = bi + 1u64
+    }
+    let rem: u32 = row.tx_count & 7u32
+    if rem != 0u32 {
+        let mask: u8 = ((1u32 << rem) - 1u32).to_u8()
+        if (row.known_bits[full_bytes] & mask) != mask {
+            return
+        }
+    }
+    row.known_bits = []
+    row.all_known = true
+}
+
+priv fn vec_u32_contains_sorted(xs: Vec<u32>, target: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let v: u32 = xs[mid]
+        if v == target {
+            return true
+        }
+        if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn vec_u32_insert_sorted(mut xs: Vec<u32>, val: u32) {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if xs[mid] == val {
+            return
+        }
+        if xs[mid] < val {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    xs.push(val)
+    let i: u64 = xs.len() - 1u64
+    while i > lo {
+        xs[i] = xs[i - 1u64]
+        i = i - 1u64
+    }
+    xs[lo] = val
+}
+
+priv fn failed_find(xs: Vec<FailedRankEntry>, rank: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let v: u32 = xs[mid].rank
+        if v == rank {
+            return .Some(mid)
+        }
+        if v < rank {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn failed_upsert(mut xs: Vec<FailedRankEntry>, rank: u32, err_idx: u16) {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if xs[mid].rank == rank {
+            xs[mid] = FailedRankEntry { rank, err_idx }
+            return
+        }
+        if xs[mid].rank < rank {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    xs.push(FailedRankEntry { rank, err_idx })
+    let i: u64 = xs.len() - 1u64
+    while i > lo {
+        xs[i] = xs[i - 1u64]
+        i = i - 1u64
+    }
+    xs[lo] = FailedRankEntry { rank, err_idx }
+}
+
+priv fn failed_remove(mut xs: Vec<FailedRankEntry>, rank: u32) {
+    match failed_find(xs, rank) {
+        .Some(idx) => {
+            try { let _ = xs.remove_copy(idx)? } catch { std.NotFound => {} }
+        },
+        .None => {},
+    }
+}
+
+pub fn ResultsRow.intern_error(mut row: ResultsRow, err_json: str) -> u16 {
+    let i: u64 = 0u64
+    while i < row.errors.len() {
+        if row.errors[i] == err_json {
+            return i.to_u16()
+        }
+        i = i + 1u64
+    }
+    let idx: u16 = row.errors.len().to_u16()
+    row.errors.push(err_json.clone())
+    idx
+}
+
+pub fn ResultsRow.is_rank_finalized(row: ResultsRow, rank: u32) -> bool {
+    if rank >= RESULTS_MAX_TRACKED_TXS {
+        return true
+    }
+    if vec_u32_contains_sorted(row.disputed_locked, rank) {
+        return true
+    }
+    row_is_known(row, rank)
+}
+
+pub fn ResultsRow.is_fully_finalized(row: ResultsRow) -> bool {
+    if row.stored_settled || row.all_known {
+        return true
+    }
+    if row.tx_count == 0u32 {
+        return true
+    }
+    let rk: u32 = 0u32
+    while rk < row.tx_count {
+        if !row_is_known(row, rk) && !vec_u32_contains_sorted(row.disputed_locked, rk) {
+            return false
+        }
+        rk = rk + 1u32
+    }
+    true
+}
+
+pub fn ResultsRow.set_confirmed(mut row: ResultsRow, rank: u32, err_json: Option<str>) {
+    if rank >= RESULTS_MAX_TRACKED_TXS {
+        return
+    }
+    // Strictly refuse to mutate any rank permanently locked by a 4-way dispute
+    // or already confirmed (prevents alternate-slice overwrite attacks).
+    if vec_u32_contains_sorted(row.disputed_locked, rank) {
+        return
+    }
+    if row_is_known(row, rank) {
+        return
+    }
+    if rank >= row.tx_count {
+        row_ensure_tx_count(mut row, rank + 1u32)
+    }
+    let b_idx: u64 = rank.to_u64() >> 3u64
+    let bit: u8 = 1u8 << (rank & 7u32).to_u8()
+    while row.known_bits.len() <= b_idx {
+        row.known_bits.push(0u8)
+    }
+    row.known_bits[b_idx] = row.known_bits[b_idx] | bit
+    match err_json {
+        .None => {
+            failed_remove(mut row.failed, rank)
+        },
+        .Some(e) => {
+            let eidx: u16 = row.intern_error(e)
+            failed_upsert(mut row.failed, rank, eidx)
+        },
+    }
+    row_try_compact_all_known(mut row)
+}
+
+pub fn ResultsRow.mark_disputed_locked(mut row: ResultsRow, rank: u32) {
+    if rank >= RESULTS_MAX_TRACKED_TXS {
+        return
+    }
+    // Never downgrade an already-confirmed rank back to Unknown.
+    if row_is_known(row, rank) {
+        return
+    }
+    if rank >= row.tx_count {
+        row_ensure_tx_count(mut row, rank + 1u32)
+    }
+    failed_remove(mut row.failed, rank)
+    vec_u32_insert_sorted(mut row.disputed_locked, rank)
+}
+
+pub fn ResultsRow.ending(row: ResultsRow, rank: u32) -> TxResultState {
+    if !row_is_known(row, rank) {
+        return TxResultState.Unknown
+    }
+    match failed_find(row.failed, rank) {
+        .Some(idx) => {
+            let eidx: u64 = row.failed[idx].err_idx.to_u64()
+            if eidx < row.errors.len() {
+                TxResultState.Err { err_json: row.errors[eidx].clone() }
+            } else {
+                TxResultState.Unknown
+            }
+        },
+        .None => TxResultState.Ok,
+    }
+}
+
+/// Checks whether every stored non-vote rank in `stored_ranks` is resolved (either confirmed or
+/// permanently disputed-locked after `>= RESULTS_MOST_PEERS` contradictions).
+pub fn ResultsRow.is_block_resolved(row: ResultsRow, stored_ranks: Vec<u32>) -> bool {
+    let i: u64 = 0u64
+    while i < stored_ranks.len() {
+        let rk: u32 = stored_ranks[i]
+        if rk >= row.tx_count {
+            return false
+        }
+        if !row_is_known(row, rk) && !vec_u32_contains_sorted(row.disputed_locked, rk) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+// ============================================================================
+// Peer Identity Normalization (Scheme / Port Stripping, DNS Case-Fold, IPv6 /64)
+// ============================================================================
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_scheme_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 43u8 // '+'
+        || b == 45u8 // '-'
+        || b == 46u8 // '.'
+}
+
+priv fn hex_nibble_val(b: u8) -> Option<u16> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some((b - 48u8).to_u16())
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some((b - 87u8).to_u16())
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some((b - 55u8).to_u16())
+    }
+    .None
+}
+
+priv fn hex_char_lower(nibble: u8) -> u8 {
+    if nibble < 10u8 { 48u8 + nibble } else { 87u8 + nibble }
+}
+
+priv fn lower_ascii_slice(s: str, from: u64, to: u64) -> str {
+    if from >= to || to > s.len() {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(to - from)
+    let i: u64 = from
+    while i < to {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i = i + 1u64
+    }
+    try { std.text.from_utf8_slice(out.view_of())? } catch { _ => "" }
+}
+
+priv fn parse_ipv4_4(s: str) -> Option<[u8; 4]> {
+    let n: u64 = s.len()
+    if n < 7u64 || n > 15u64 {
+        return .None
+    }
+    let out: [u8; 4] = [0u8; 4]
+    let part: u64 = 0u64
+    let i: u64 = 0u64
+    while part < 4u64 {
+        if i >= n {
+            return .None
+        }
+        let digits: u64 = 0u64
+        let acc: u64 = 0u64
+        while i < n && s.byte(i) != 46u8 { // '.'
+            let b: u8 = s.byte(i)
+            if b < 48u8 || b > 57u8 || digits >= 3u64 {
+                return .None
+            }
+            acc = acc * 10u64 + (b - 48u8).to_u64()
+            digits = digits + 1u64
+            i = i + 1u64
+        }
+        if digits == 0u64 || acc > 255u64 {
+            return .None
+        }
+        out[part] = acc.to_u8()
+        if part < 3u64 {
+            if i >= n || s.byte(i) != 46u8 {
+                return .None
+            }
+            i = i + 1u64
+        }
+        part = part + 1u64
+    }
+    if i != n {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn parse_ipv6_groups(part: str, allow_trailing_v4: bool) -> Option<Vec<u16>> {
+    let n: u64 = part.len()
+    if n == 0u64 {
+        return .Some([])
+    }
+    if part.byte(0u64) == 58u8 || part.byte(n - 1u64) == 58u8 { // leading/trailing ':'
+        return .None
+    }
+    let out: Vec<u16> = []
+    let pos: u64 = 0u64
+    while pos < n {
+        let seg_start: u64 = pos
+        let has_dot: bool = false
+        while pos < n && part.byte(pos) != 58u8 {
+            if part.byte(pos) == 46u8 {
+                has_dot = true
+            }
+            pos = pos + 1u64
+        }
+        let seg_len: u64 = pos - seg_start
+        if seg_len == 0u64 {
+            return .None
+        }
+        let is_last: bool = pos == n
+        if has_dot {
+            if !allow_trailing_v4 || !is_last {
+                return .None
+            }
+            let seg_str: str = part[seg_start..pos].clone()
+            let v4: [u8; 4] = match parse_ipv4_4(seg_str) {
+                .Some(ip4) => ip4,
+                .None => return .None,
+            }
+            out.push((v4[0].to_u16() << 8u16) | v4[1].to_u16())
+            out.push((v4[2].to_u16() << 8u16) | v4[3].to_u16())
+        } else {
+            if seg_len > 4u64 {
+                return .None
+            }
+            let val: u16 = 0u16
+            let j: u64 = seg_start
+            while j < pos {
+                let nib: u16 = match hex_nibble_val(part.byte(j)) {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                val = (val << 4u16) | nib
+                j = j + 1u64
+            }
+            out.push(val)
+        }
+        if out.len() > 8u64 {
+            return .None
+        }
+        if pos < n {
+            pos = pos + 1u64 // skip ':'
+        }
+    }
+    .Some(out)
+}
+
+priv fn parse_ipv6_16(raw: str) -> Option<[u8; 16]> {
+    // Strip optional zone ID (`%eth0`).
+    let end: u64 = raw.len()
+    let zi: u64 = 0u64
+    while zi < end {
+        if raw.byte(zi) == 37u8 { // '%'
+            end = zi
+            break
+        }
+        zi = zi + 1u64
+    }
+    if end < 2u64 {
+        return .None
+    }
+    let s: str = raw[0u64..end].clone()
+
+    // Locate "::" (must appear at most once).
+    let has_double: bool = false
+    let double_at: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 1u64 < end {
+        if s.byte(i) == 58u8 && s.byte(i + 1u64) == 58u8 {
+            if has_double {
+                return .None
+            }
+            has_double = true
+            double_at = i
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    let groups: [u16; 8] = [0u16; 8]
+    if !has_double {
+        let head: Vec<u16> = match parse_ipv6_groups(s, true) {
+            .Some(g) => g,
+            .None => return .None,
+        }
+        if head.len() != 8u64 {
+            return .None
+        }
+        let gi: u64 = 0u64
+        while gi < 8u64 {
+            groups[gi] = head[gi]
+            gi = gi + 1u64
+        }
+    } else {
+        let head_str: str = s[0u64..double_at].clone()
+        let tail_str: str = s[(double_at + 2u64)..end].clone()
+        let head: Vec<u16> = match parse_ipv6_groups(head_str, false) {
+            .Some(g) => g,
+            .None => return .None,
+        }
+        let tail: Vec<u16> = match parse_ipv6_groups(tail_str, true) {
+            .Some(g) => g,
+            .None => return .None,
+        }
+        if head.len() + tail.len() >= 8u64 {
+            return .None
+        }
+        let hi: u64 = 0u64
+        while hi < head.len() {
+            groups[hi] = head[hi]
+            hi = hi + 1u64
+        }
+        let tail_start: u64 = 8u64 - tail.len()
+        let ti: u64 = 0u64
+        while ti < tail.len() {
+            groups[tail_start + ti] = tail[ti]
+            ti = ti + 1u64
+        }
+    }
+
+    let out: [u8; 16] = [0u8; 16]
+    let k: u64 = 0u64
+    while k < 8u64 {
+        out[k * 2u64] = ((groups[k] >> 8u16) & 0xffu16).to_u8()
+        out[k * 2u64 + 1u64] = (groups[k] & 0xffu16).to_u8()
+        k = k + 1u64
+    }
+    .Some(out)
+}
+
+priv fn format_ipv6_slash64_bucket(ip: [u8; 16]) -> str {
+    // Collapse IPv4-mapped IPv6 (`::ffff:a.b.c.d`) into its canonical IPv4 host string
+    // so dual-stack addresses share the same peer bucket as IPv4 and never collide on `0::/64`.
+    let is_v4_mapped: bool = ip[0] == 0u8
+        && ip[1] == 0u8
+        && ip[2] == 0u8
+        && ip[3] == 0u8
+        && ip[4] == 0u8
+        && ip[5] == 0u8
+        && ip[6] == 0u8
+        && ip[7] == 0u8
+        && ip[8] == 0u8
+        && ip[9] == 0u8
+        && ip[10] == 0xffu8
+        && ip[11] == 0xffu8
+    if is_v4_mapped {
+        return "${ip[12]}.${ip[13]}.${ip[14]}.${ip[15]}"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    out.push_bytes(b"ipv6:")
+    let g: u64 = 0u64
+    while g < 4u64 {
+        if g > 0u64 {
+            out.push_byte(58u8) // ':'
+        }
+        let hi: u8 = ip[g * 2u64]
+        let lo: u8 = ip[g * 2u64 + 1u64]
+        out.push_byte(hex_char_lower((hi >> 4u8) & 0x0fu8))
+        out.push_byte(hex_char_lower(hi & 0x0fu8))
+        out.push_byte(hex_char_lower((lo >> 4u8) & 0x0fu8))
+        out.push_byte(hex_char_lower(lo & 0x0fu8))
+        g = g + 1u64
+    }
+    out.push_bytes(b"::/64")
+    try { std.text.from_utf8_slice(out.view_of())? } catch { _ => "" }
+}
+
+/// Normalizes a peer identifier / URL into a canonical host bucket for 2-peer quorum deduplication:
+/// - strips leading/trailing whitespace, URL scheme (`http://`, `https://`, ...), path/query/fragment,
+///   and URL `user:pass@` userinfo
+/// - strips numeric `:port` suffixes (both `host:port` and `[ipv6]:port`)
+/// - strips trailing DNS root dots and ASCII-lowercases hostnames
+/// - collapses IPv6 literals to their canonical `/64` prefix (and IPv4-mapped IPv6 to IPv4)
+pub fn normalize_peer_id(peer_id: str) -> str {
+    let n: u64 = peer_id.len()
+    let start: u64 = 0u64
+    let end: u64 = n
+    while start < end && is_ascii_space(peer_id.byte(start)) {
+        start = start + 1u64
+    }
+    while end > start && is_ascii_space(peer_id.byte(end - 1u64)) {
+        end = end - 1u64
+    }
+    if start >= end {
+        return ""
+    }
+
+    // Strip `<scheme>://` if present.
+    let si: u64 = start
+    while si + 2u64 < end {
+        if peer_id.byte(si) == 58u8 && peer_id.byte(si + 1u64) == 47u8 && peer_id.byte(si + 2u64) == 47u8 {
+            if si > start {
+                start = si + 3u64
+            }
+            break
+        }
+        if !is_scheme_byte(peer_id.byte(si)) {
+            break
+        }
+        si = si + 1u64
+    }
+
+    // Strip path / query / fragment.
+    let pi: u64 = start
+    while pi < end {
+        let b: u8 = peer_id.byte(pi)
+        if b == 47u8 || b == 63u8 || b == 35u8 { // '/' '?' '#'
+            end = pi
+            break
+        }
+        pi = pi + 1u64
+    }
+
+    // Strip URL userinfo (`user:pass@`).
+    let at_pos: u64 = start
+    let has_at: bool = false
+    let ui: u64 = start
+    while ui < end {
+        if peer_id.byte(ui) == 64u8 { // '@'
+            at_pos = ui
+            has_at = true
+        }
+        ui = ui + 1u64
+    }
+    if has_at {
+        start = at_pos + 1u64
+    }
+    if start >= end {
+        return ""
+    }
+
+    // Bracketed IPv6 literal (`[2001:db8::1]:8899` or `[::1]`).
+    if peer_id.byte(start) == 91u8 { // '['
+        let close_pos: u64 = end
+        let bi: u64 = start + 1u64
+        while bi < end {
+            if peer_id.byte(bi) == 93u8 { // ']'
+                close_pos = bi
+                break
+            }
+            bi = bi + 1u64
+        }
+        if close_pos <= start + 1u64 {
+            return ""
+        }
+        let inner: str = peer_id[(start + 1u64)..close_pos].clone()
+        match parse_ipv6_16(inner) {
+            .Some(ip16) => return format_ipv6_slash64_bucket(ip16),
+            .None => return lower_ascii_slice(peer_id, start + 1u64, close_pos),
+        }
+    }
+
+    // Count colons to distinguish unbracketed IPv6 (>= 2 colons) from `host:port` (1 colon).
+    let colon_count: u64 = 0u64
+    let first_colon: u64 = end
+    let ci: u64 = start
+    while ci < end {
+        if peer_id.byte(ci) == 58u8 { // ':'
+            if colon_count == 0u64 {
+                first_colon = ci
+            }
+            colon_count = colon_count + 1u64
+        }
+        ci = ci + 1u64
+    }
+
+    if colon_count >= 2u64 {
+        let raw_v6: str = peer_id[start..end].clone()
+        match parse_ipv6_16(raw_v6) {
+            .Some(ip16) => return format_ipv6_slash64_bucket(ip16),
+            .None => return lower_ascii_slice(peer_id, start, end),
+        }
+    }
+
+    let host_end: u64 = end
+    if colon_count == 1u64 {
+        // Strip `:port` when suffix after ':' is empty or all ASCII digits.
+        let all_digits: bool = true
+        let di: u64 = first_colon + 1u64
+        while di < end {
+            let b: u8 = peer_id.byte(di)
+            if b < 48u8 || b > 57u8 {
+                all_digits = false
+                break
+            }
+            di = di + 1u64
+        }
+        if all_digits {
+            host_end = first_colon
+        }
+    }
+
+    // Strip trailing DNS root dots (`example.com.` -> `example.com`).
+    while host_end > start && peer_id.byte(host_end - 1u64) == 46u8 {
+        host_end = host_end - 1u64
+    }
+    if start >= host_end {
+        return ""
+    }
+
+    let host_str: str = lower_ascii_slice(peer_id, start, host_end)
+    match parse_ipv4_4(host_str) {
+        .Some(ip4) => "${ip4[0]}.${ip4[1]}.${ip4[2]}.${ip4[3]}",
+        .None => host_str,
+    }
+}
+
+// ============================================================================
+// Pending 2-Peer Quorum Tracking
+// ============================================================================
+
+struct PeerVote {
+    peer_id: str
+    err_json: Option<str>
+}
+
+struct PendingTxQuorum {
+    sig_prefix: [u8; 20]
+    resolved_rank: Option<u32>
+    votes: Vec<PeerVote>
+    confirmed: bool
+    confirmed_err: Option<str>
+    locked_unknown: bool
+}
+
+struct PendingBlockQuorum {
+    slot: u64
+    blockhash: codec.Key
+    txs: Vec<PendingTxQuorum>
+}
+
+@derive(Copy, Eq)
+struct DeadlineLagEntry {
+    release_at_tip: u64
+    held_slot: u64
+}
+
+pub struct ResultsState {
+    pub rows: Vec<ResultsRow>
+    pub row_index: std.Map<u64, u64> // slot -> index in `rows`
+    pub slot_txs: std.Map<u64, Vec<TxSigRank>>
+    priv slot_txs_blockhash: std.Map<u64, codec.Key>
+    pending: Vec<PendingBlockQuorum>
+    deadline_queue: Vec<DeadlineLagEntry>
+    pub head_start_slots: u64
+    pub dirty: bool
+    pub dirty_slots: Vec<u64>
+    pub has_verified: bool
+}
+
+pub fn ResultsState.new() -> ResultsState {
+    ResultsState {
+        rows: [],
+        row_index: std.Map.new<u64, u64>(),
+        slot_txs: std.Map.new<u64, Vec<TxSigRank>>(),
+        slot_txs_blockhash: std.Map.new<u64, codec.Key>(),
+        pending: [],
+        deadline_queue: [],
+        head_start_slots: DEADLINE_HEAD_START_SLOTS,
+        dirty: false,
+        dirty_slots: [],
+        has_verified: false,
+    }
+}
+
+pub fn results_row_has_any_verified(r: ResultsRow) -> bool {
+    if r.tx_count == 0u32 {
+        return false
+    }
+    if r.all_known || !r.failed.is_empty() {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < r.known_bits.len() {
+        if r.known_bits[i] != 0u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn results_mark_dirty(mut rs: ResultsState, slot: u64) {
+    rs.dirty = true
+    let i: u64 = 0u64
+    while i < rs.dirty_slots.len() {
+        if rs.dirty_slots[i] == slot {
+            return
+        }
+        i = i + 1u64
+    }
+    rs.dirty_slots.push(slot)
+}
+
+pub fn ResultsState.clear_dirty(mut rs: ResultsState) {
+    rs.dirty = false
+    rs.dirty_slots = []
+}
+
+pub fn ResultsState.set_slot_blockhash(mut rs: ResultsState, slot: u64, blockhash: codec.Key) {
+    rs.slot_txs_blockhash.insert(slot, blockhash)
+}
+
+priv fn prefix20_eq(a: [u8; 20], b: [u8; 20]) -> bool {
+    let i: u64 = 0u64
+    while i < 20u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn sig_matches_prefix20(sig: codec.Signature, prefix: [u8; 20]) -> bool {
+    // Fast path: offset 0 (`sig[0..20]`).
+    let ok0: bool = true
+    let i: u64 = 0u64
+    while i < 20u64 {
+        if sig.bytes[i] != prefix[i] {
+            ok0 = false
+            break
+        }
+        i = i + 1u64
+    }
+    if ok0 {
+        return true
+    }
+    // General Solana status-cache slice path (`from in 1..=44`).
+    let off: u64 = 1u64
+    while off <= 44u64 {
+        let matched: bool = true
+        let j: u64 = 0u64
+        while j < 20u64 {
+            if sig.bytes[off + j] != prefix[j] {
+                matched = false
+                break
+            }
+            j = j + 1u64
+        }
+        if matched {
+            return true
+        }
+        off = off + 1u64
+    }
+    false
+}
+
+priv fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .None => match b {
+            .None => true,
+            .Some(_) => false,
+        },
+        .Some(sa) => match b {
+            .None => false,
+            .Some(sb) => sa == sb,
+        },
+    }
+}
+
+priv fn ensure_results_row_idx(mut rs: ResultsState, slot: u64, blockhash: codec.Key, tx_count: u32) -> u64 {
+    let capped_txs: u32 = if tx_count > RESULTS_MAX_TRACKED_TXS { RESULTS_MAX_TRACKED_TXS } else { tx_count }
+    match rs.row_index.get_cloned(slot) {
+        .Some(idx) => {
+            if rs.rows[idx].blockhash != blockhash {
+                // Fork block replaced this slot with a new blockhash: reset its results row!
+                rs.rows[idx] = ResultsRow.new_all_unknown(slot, blockhash, capped_txs)
+                results_mark_dirty(mut rs, slot)
+            } else if capped_txs > rs.rows[idx].tx_count {
+                row_ensure_tx_count(mut rs.rows[idx], capped_txs)
+                results_mark_dirty(mut rs, slot)
+            }
+            idx
+        },
+        .None => {
+            let idx: u64 = rs.rows.len()
+            rs.rows.push(ResultsRow.new_all_unknown(slot, blockhash, capped_txs))
+            rs.row_index.insert(slot, idx)
+            results_mark_dirty(mut rs, slot)
+            idx
+        },
+    }
+}
+
+priv fn find_rank_for_prefix(rs: ResultsState, slot: u64, sig_prefix: [u8; 20]) -> Option<u32> {
+    match rs.slot_txs.get_view(slot) {
+        .Some(txs) => {
+            let i: u64 = 0u64
+            while i < txs.len() {
+                if sig_matches_prefix20(txs[i].signature, sig_prefix) {
+                    return .Some(txs[i].rank)
+                }
+                i = i + 1u64
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn find_rank_for_prefix_for_bh(
+    rs: ResultsState,
+    chain: ChainState,
+    slot: u64,
+    blockhash: codec.Key,
+    sig_prefix: [u8; 20],
+) -> Option<u32> {
+    let bh_matches: bool = match rs.slot_txs_blockhash.get_cloned(slot) {
+        .Some(bh) => bh == blockhash,
+        .None => match chain.canonical_row(slot) {
+            .Some(crow) => crow.blockhash == blockhash,
+            .None => false,
+        },
+    }
+    if !bh_matches {
+        return .None
+    }
+    find_rank_for_prefix(rs, slot, sig_prefix)
+}
+
+/// Applies a confirmed or disputed-locked pending tx quorum into `ResultsRow` if `slot` matches `blockhash`.
+priv fn apply_pending_tx_to_row(
+    mut rs: ResultsState,
+    slot: u64,
+    blockhash: codec.Key,
+    canonical_tx_count: u32,
+    ptx: PendingTxQuorum,
+) -> bool {
+    let rank: u32 = match ptx.resolved_rank {
+        .Some(r) => r,
+        .None => match find_rank_for_prefix(rs, slot, ptx.sig_prefix) {
+            .Some(r) => r,
+            .None => return false,
+        },
+    }
+    if rank >= RESULTS_MAX_TRACKED_TXS {
+        return false
+    }
+    let min_txs: u32 = rank + 1u32
+    let eff_txs: u32 = if canonical_tx_count > min_txs { canonical_tx_count } else { min_txs }
+    let idx: u64 = ensure_results_row_idx(mut rs, slot, blockhash, eff_txs)
+    // Strictly refuse to mutate an already-confirmed or disputed-locked rank.
+    if rs.rows[idx].is_rank_finalized(rank) {
+        return false
+    }
+    let changed: bool = if ptx.locked_unknown {
+        rs.rows[idx].mark_disputed_locked(rank)
+        results_mark_dirty(mut rs, slot)
+        true
+    } else if ptx.confirmed {
+        rs.rows[idx].set_confirmed(rank, clone_opt_str(ptx.confirmed_err))
+        rs.has_verified = true
+        results_mark_dirty(mut rs, slot)
+        true
+    } else {
+        false
+    }
+    if changed && !rs.rows[idx].stored_settled {
+        match rs.slot_txs.get_view(slot) {
+            .Some(txs) => {
+                let all_done: bool = true
+                let ti: u64 = 0u64
+                while ti < txs.len() {
+                    let trk: u32 = txs[ti].rank
+                    if trk >= rs.rows[idx].tx_count
+                        || (!row_is_known(rs.rows[idx], trk)
+                            && !vec_u32_contains_sorted(rs.rows[idx].disputed_locked, trk))
+                    {
+                        all_done = false
+                        break
+                    }
+                    ti = ti + 1u64
+                }
+                if all_done {
+                    rs.rows[idx].stored_settled = true
+                }
+            },
+            .None => {},
+        }
+    }
+    changed
+}
+
+/// Evaluates deduplicated peer votes for a single transaction bucket:
+/// - `any_locked`: a prior bucket was already locked by `>= MOST_PEERS` contradictions
+/// - Returns `(confirmed, confirmed_err, locked_unknown)`.
+priv fn evaluate_quorum_votes(
+    votes: Vec<PeerVote>,
+    any_locked: bool,
+) -> (bool, Option<str>, bool) {
+    if any_locked {
+        return (false, .None, true)
+    }
+    let n_votes: u64 = votes.len()
+    let has_agreed: bool = false
+    let agreed_err: Option<str> = .None
+    let conflicting_quorum: bool = false
+
+    let a: u64 = 0u64
+    while a < n_votes {
+        let b: u64 = a + 1u64
+        while b < n_votes {
+            if opt_str_eq(clone_opt_str(votes[a].err_json), clone_opt_str(votes[b].err_json)) {
+                if !has_agreed {
+                    has_agreed = true
+                    agreed_err = clone_opt_str(votes[a].err_json)
+                } else if !opt_str_eq(clone_opt_str(agreed_err), clone_opt_str(votes[a].err_json)) {
+                    conflicting_quorum = true
+                }
+                break
+            }
+            b = b + 1u64
+        }
+        a = a + 1u64
+    }
+
+    if conflicting_quorum {
+        return (false, .None, true)
+    }
+    if has_agreed {
+        return (true, agreed_err, false)
+    }
+    if n_votes >= RESULTS_MOST_PEERS {
+        return (false, .None, true)
+    }
+    (false, .None, false)
+}
+
+priv fn merge_peer_votes_dedup(mut dst: Vec<PeerVote>, src: Vec<PeerVote>) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        let pid: str = src[i].peer_id
+        let dup: bool = false
+        let j: u64 = 0u64
+        while j < dst.len() {
+            if dst[j].peer_id == pid {
+                dup = true
+                break
+            }
+            j = j + 1u64
+        }
+        if !dup {
+            dst.push(PeerVote {
+                peer_id: pid.clone(),
+                err_json: clone_opt_str(src[i].err_json),
+            })
+        }
+        i = i + 1u64
+    }
+}
+
+/// Registers a canonical block's stored non-vote transactions so incoming (or pre-existing) peer
+/// results can resolve `sig_prefix[20] -> rank`. Also resets stale results if `blockhash` changed,
+/// and canonically merges any pre-block pending buckets that map to the same transaction `rank`.
+pub fn ResultsState.register_block(
+    mut rs: ResultsState,
+    slot: u64,
+    blockhash: codec.Key,
+    total_tx_count: u32,
+    ranks: Vec<u32>,
+    sigs: Vec<codec.Signature>,
+) {
+    let list: Vec<TxSigRank> = Vec.with_capacity<TxSigRank>(ranks.len())
+    let i: u64 = 0u64
+    while i < ranks.len() && i < sigs.len() {
+        list.push(TxSigRank { rank: ranks[i], signature: sigs[i] })
+        i = i + 1u64
+    }
+    rs.slot_txs.insert(slot, move list)
+    rs.slot_txs_blockhash.insert(slot, blockhash)
+
+    // If an existing results row for `slot` belonged to a different fork blockhash, discard it.
+    match rs.row_index.get_cloned(slot) {
+        .Some(idx) => {
+            if rs.rows[idx].blockhash != blockhash {
+                rs.rows[idx] = ResultsRow.new_all_unknown(slot, blockhash, total_tx_count)
+                results_mark_dirty(mut rs, slot)
+            }
+        },
+        .None => {},
+    }
+
+    // Reconcile any peer votes that arrived earlier for `(slot, blockhash)`, collapsing alternate
+    // 20-byte signature slices onto their single canonical transaction `rank`.
+    let pi: u64 = 0u64
+    while pi < rs.pending.len() {
+        if rs.pending[pi].slot == slot && rs.pending[pi].blockhash == blockhash {
+            let merged_txs: Vec<PendingTxQuorum> = []
+            let ti: u64 = 0u64
+            let ntx: u64 = rs.pending[pi].txs.len()
+            while ti < ntx {
+                let pfx: [u8; 20] = rs.pending[pi].txs[ti].sig_prefix
+                let rk_opt: Option<u32> = match rs.pending[pi].txs[ti].resolved_rank {
+                    .Some(r) => .Some(r),
+                    .None => find_rank_for_prefix(rs, slot, pfx),
+                }
+                let src_votes: Vec<PeerVote> = Vec.with_capacity<PeerVote>(rs.pending[pi].txs[ti].votes.len())
+                let vi: u64 = 0u64
+                while vi < rs.pending[pi].txs[ti].votes.len() {
+                    src_votes.push(PeerVote {
+                        peer_id: rs.pending[pi].txs[ti].votes[vi].peer_id.clone(),
+                        err_json: clone_opt_str(rs.pending[pi].txs[ti].votes[vi].err_json),
+                    })
+                    vi = vi + 1u64
+                }
+                let src_locked: bool = rs.pending[pi].txs[ti].locked_unknown
+                let src_conf: bool = rs.pending[pi].txs[ti].confirmed
+                let src_err: Option<str> = clone_opt_str(rs.pending[pi].txs[ti].confirmed_err)
+
+                let target_idx: u64 = merged_txs.len()
+                match rk_opt {
+                    .Some(rk) => {
+                        let mi: u64 = 0u64
+                        while mi < merged_txs.len() {
+                            if merged_txs[mi].resolved_rank == .Some(rk) {
+                                target_idx = mi
+                                break
+                            }
+                            mi = mi + 1u64
+                        }
+                    },
+                    .None => {
+                        let mi: u64 = 0u64
+                        while mi < merged_txs.len() {
+                            if merged_txs[mi].resolved_rank is .None
+                                && prefix20_eq(merged_txs[mi].sig_prefix, pfx)
+                            {
+                                target_idx = mi
+                                break
+                            }
+                            mi = mi + 1u64
+                        }
+                    },
+                }
+
+                if target_idx == merged_txs.len() {
+                    merged_txs.push(PendingTxQuorum {
+                        sig_prefix: pfx,
+                        resolved_rank: rk_opt,
+                        votes: src_votes,
+                        confirmed: src_conf,
+                        confirmed_err: src_err,
+                        locked_unknown: src_locked,
+                    })
+                } else {
+                    let prev_locked: bool = merged_txs[target_idx].locked_unknown || src_locked
+                    merge_peer_votes_dedup(mut merged_txs[target_idx].votes, src_votes)
+                    let (mc, me, ml): (bool, Option<str>, bool) = evaluate_quorum_votes(
+                        merged_txs[target_idx].votes,
+                        prev_locked,
+                    )
+                    merged_txs[target_idx].confirmed = mc
+                    merged_txs[target_idx].confirmed_err = me
+                    merged_txs[target_idx].locked_unknown = ml
+                }
+                ti = ti + 1u64
+            }
+            rs.pending[pi].txs = merged_txs
+
+            let mi: u64 = 0u64
+            while mi < rs.pending[pi].txs.len() {
+                let ptx_conf: bool = rs.pending[pi].txs[mi].confirmed
+                let ptx_lock: bool = rs.pending[pi].txs[mi].locked_unknown
+                if ptx_conf || ptx_lock {
+                    let pfx: [u8; 20] = rs.pending[pi].txs[mi].sig_prefix
+                    let rk_opt: Option<u32> = rs.pending[pi].txs[mi].resolved_rank
+                    let cerr: Option<str> = clone_opt_str(rs.pending[pi].txs[mi].confirmed_err)
+                    let snap: PendingTxQuorum = PendingTxQuorum {
+                        sig_prefix: pfx,
+                        resolved_rank: rk_opt,
+                        votes: [],
+                        confirmed: ptx_conf,
+                        confirmed_err: cerr,
+                        locked_unknown: ptx_lock,
+                    }
+                    let _ = apply_pending_tx_to_row(mut rs, slot, blockhash, total_tx_count, snap)
+                }
+                mi = mi + 1u64
+            }
+        }
+        pi = pi + 1u64
+    }
+}
+
+/// Records one validator peer's result report for `(slot, blockhash, sig_prefix[20])`.
+/// Normalizes `peer_id` (stripping scheme/port, case-folding DNS, collapsing IPv6 `/64`),
+/// keys resolved transactions canonically by `rank` (preventing alternate-slice dispute bypass),
+/// and requires TWO distinct normalized peer hosts to agree on the exact same outcome.
+/// If `>= RESULTS_MOST_PEERS` (4) distinct peers contradict without 2 agreeing, stays `Unknown`.
+pub fn ResultsState.record_peer_result(
+    mut rs: ResultsState,
+    chain: ChainState,
+    peer_id: str,
+    slot: u64,
+    blockhash: codec.Key,
+    sig_prefix: [u8; 20],
+    err_json: Option<str>,
+) -> bool {
+    let norm_peer: str = normalize_peer_id(peer_id)
+    if norm_peer.len() == 0u64 {
+        return false
+    }
+
+    // Resolve `sig_prefix[20]` to canonical `rank` whenever this `(slot, blockhash)` is known.
+    let rk_opt: Option<u32> = find_rank_for_prefix_for_bh(rs, chain, slot, blockhash, sig_prefix)
+    if rk_opt is .Some(rk) {
+        // Also guard against mutating persisted confirmed/disputed-locked ranks after restart
+        // when `pending` is empty.
+        if rs.row_index.get_cloned(slot) is .Some(ridx) {
+            if rs.rows[ridx].blockhash == blockhash && rs.rows[ridx].is_rank_finalized(rk) {
+                return false
+            }
+        }
+    }
+
+    // Locate or create pending block bucket for `(slot, blockhash)`.
+    let b_idx: u64 = rs.pending.len()
+    let i: u64 = 0u64
+    while i < rs.pending.len() {
+        if rs.pending[i].slot == slot && rs.pending[i].blockhash == blockhash {
+            b_idx = i
+            break
+        }
+        i = i + 1u64
+    }
+    if b_idx == rs.pending.len() {
+        rs.pending.push(PendingBlockQuorum {
+            slot,
+            blockhash,
+            txs: [],
+        })
+    }
+
+    // Locate or create pending tx bucket canonically by resolved `rank` (or `sig_prefix` if pre-block).
+    let t_idx: u64 = rs.pending[b_idx].txs.len()
+    let j: u64 = 0u64
+    while j < rs.pending[b_idx].txs.len() {
+        let matched: bool = match rk_opt {
+            .Some(rk) => {
+                if rs.pending[b_idx].txs[j].resolved_rank == .Some(rk) {
+                    true
+                } else {
+                    match find_rank_for_prefix_for_bh(rs, chain, slot, blockhash, rs.pending[b_idx].txs[j].sig_prefix) {
+                        .Some(existing_rk) => existing_rk == rk,
+                        .None => false,
+                    }
+                }
+            },
+            .None => prefix20_eq(rs.pending[b_idx].txs[j].sig_prefix, sig_prefix),
+        }
+        if matched {
+            if rk_opt is .Some(rk) {
+                rs.pending[b_idx].txs[j].resolved_rank = .Some(rk)
+            }
+            t_idx = j
+            break
+        }
+        j = j + 1u64
+    }
+    if t_idx == rs.pending[b_idx].txs.len() {
+        rs.pending[b_idx].txs.push(PendingTxQuorum {
+            sig_prefix,
+            resolved_rank: rk_opt,
+            votes: [],
+            confirmed: false,
+            confirmed_err: .None,
+            locked_unknown: false,
+        })
+    }
+
+    // Once confirmed or permanently disputed-locked (`>= MOST_PEERS`), ignore further peer reports.
+    if rs.pending[b_idx].txs[t_idx].confirmed || rs.pending[b_idx].txs[t_idx].locked_unknown {
+        return false
+    }
+
+    // Ignore duplicate reports from a normalized peer host that already voted on this tx:
+    // the same host can neither count as 2 peers NOR equivocate to forge agreement.
+    let k: u64 = 0u64
+    while k < rs.pending[b_idx].txs[t_idx].votes.len() {
+        if rs.pending[b_idx].txs[t_idx].votes[k].peer_id == norm_peer {
+            return false
+        }
+        k = k + 1u64
+    }
+    rs.pending[b_idx].txs[t_idx].votes.push(PeerVote {
+        peer_id: norm_peer,
+        err_json: clone_opt_str(err_json),
+    })
+
+    let (agreed, agreed_err, locked): (bool, Option<str>, bool) = evaluate_quorum_votes(
+        rs.pending[b_idx].txs[t_idx].votes,
+        false,
+    )
+    if agreed {
+        rs.pending[b_idx].txs[t_idx].confirmed = true
+        rs.pending[b_idx].txs[t_idx].confirmed_err = clone_opt_str(agreed_err)
+    } else if locked {
+        // >= 4 distinct peers contradicted without 2 agreeing: lock as Unknown permanently.
+        rs.pending[b_idx].txs[t_idx].locked_unknown = true
+    } else {
+        return false
+    }
+
+    // Apply immediately if `slot` is canonical with matching `blockhash`.
+    match chain.canonical_row(slot) {
+        .Some(crow) => {
+            if crow.blockhash == blockhash {
+                let snap: PendingTxQuorum = PendingTxQuorum {
+                    sig_prefix,
+                    resolved_rank: rs.pending[b_idx].txs[t_idx].resolved_rank,
+                    votes: [],
+                    confirmed: rs.pending[b_idx].txs[t_idx].confirmed,
+                    confirmed_err: clone_opt_str(rs.pending[b_idx].txs[t_idx].confirmed_err),
+                    locked_unknown: rs.pending[b_idx].txs[t_idx].locked_unknown,
+                }
+                return apply_pending_tx_to_row(mut rs, slot, blockhash, crow.total_tx_count, snap)
+            }
+        },
+        .None => {},
+    }
+    false
+}
+
+/// How one transaction of a block ended, as one peer tells it. The caller has found its rank in the block already.
+pub struct ToldEnding {
+    pub rank: u32
+    pub sig_prefix: [u8; 20]
+    pub err_json: Option<str>
+}
+
+/// What one peer tells of a whole block, by the same rules as `record_peer_result`. That one looks through the block anew for every
+/// transaction, and a status cache tells of 150,000 of them. Gives whether something is settled that was not: then the settled slot has to
+/// be counted again, once for the whole archive.
+pub fn ResultsState.record_peer_block(
+    mut rs: ResultsState,
+    chain: ChainState,
+    peer_id: str,
+    slot: u64,
+    blockhash: codec.Key,
+    told: [ToldEnding],
+) -> bool {
+    let norm_peer: str = normalize_peer_id(peer_id)
+    if norm_peer.len() == 0u64 || told.is_empty() {
+        return false
+    }
+    // Another block may have taken the place while the archive was read.
+    let crow: ChainRow = match chain.canonical_row(slot) {
+        .Some(r) => r,
+        .None => return false,
+    }
+    if crow.blockhash != blockhash {
+        return false
+    }
+    if rs.row_index.get_cloned(slot) is .Some(ridx) {
+        if rs.rows[ridx].blockhash == blockhash && rs.rows[ridx].stored_settled {
+            return false
+        }
+    }
+
+    let b_idx: u64 = rs.pending.len()
+    let i: u64 = 0u64
+    while i < rs.pending.len() {
+        if rs.pending[i].slot == slot && rs.pending[i].blockhash == blockhash {
+            b_idx = i
+            break
+        }
+        i = i + 1u64
+    }
+    if b_idx == rs.pending.len() {
+        rs.pending.push(PendingBlockQuorum {
+            slot,
+            blockhash,
+            txs: Vec.with_capacity<PendingTxQuorum>(told.len()),
+        })
+    }
+
+    // Where each rank stands among the votes. What came before its block has no rank yet and is asked for by its signature.
+    let at: std.Map<u32, u64> = std.Map.with_capacity<u32, u64>(told.len() * 2u64)
+    let j: u64 = 0u64
+    while j < rs.pending[b_idx].txs.len() {
+        let rk_opt: Option<u32> = match rs.pending[b_idx].txs[j].resolved_rank {
+            .Some(r) => .Some(r),
+            .None => find_rank_for_prefix_for_bh(rs, chain, slot, blockhash, rs.pending[b_idx].txs[j].sig_prefix),
+        }
+        if rk_opt is .Some(rk) {
+            rs.pending[b_idx].txs[j].resolved_rank = .Some(rk)
+            at.insert(rk, j)
+        }
+        j = j + 1u64
+    }
+
+    let changed: bool = false
+    let n: u64 = 0u64
+    while n < told.len() {
+        let rk: u32 = told[n].rank
+        let here: u64 = n
+        n = n + 1u64
+        if rk >= RESULTS_MAX_TRACKED_TXS {
+            continue
+        }
+        if rs.row_index.get_cloned(slot) is .Some(ridx) {
+            if rs.rows[ridx].blockhash == blockhash && rs.rows[ridx].is_rank_finalized(rk) {
+                continue
+            }
+        }
+        let t_idx: u64 = match at.get_cloned(rk) {
+            .Some(t) => t,
+            .None => {
+                let fresh: u64 = rs.pending[b_idx].txs.len()
+                rs.pending[b_idx].txs.push(PendingTxQuorum {
+                    sig_prefix: told[here].sig_prefix,
+                    resolved_rank: .Some(rk),
+                    votes: [],
+                    confirmed: false,
+                    confirmed_err: .None,
+                    locked_unknown: false,
+                })
+                at.insert(rk, fresh)
+                fresh
+            },
+        }
+        if rs.pending[b_idx].txs[t_idx].confirmed || rs.pending[b_idx].txs[t_idx].locked_unknown {
+            continue
+        }
+        let has_voted: bool = false
+        let k: u64 = 0u64
+        while k < rs.pending[b_idx].txs[t_idx].votes.len() {
+            if rs.pending[b_idx].txs[t_idx].votes[k].peer_id == norm_peer {
+                has_voted = true
+                break
+            }
+            k = k + 1u64
+        }
+        if has_voted {
+            continue
+        }
+        rs.pending[b_idx].txs[t_idx].votes.push(PeerVote {
+            peer_id: norm_peer.clone(),
+            err_json: clone_opt_str(told[here].err_json),
+        })
+        let (agreed, agreed_err, locked): (bool, Option<str>, bool) = evaluate_quorum_votes(
+            rs.pending[b_idx].txs[t_idx].votes,
+            false,
+        )
+        if !agreed && !locked {
+            continue
+        }
+        let min_txs: u32 = rk + 1u32
+        let eff_txs: u32 = if crow.total_tx_count > min_txs { crow.total_tx_count } else { min_txs }
+        let idx: u64 = ensure_results_row_idx(mut rs, slot, blockhash, eff_txs)
+        if agreed {
+            rs.pending[b_idx].txs[t_idx].confirmed = true
+            rs.pending[b_idx].txs[t_idx].confirmed_err = clone_opt_str(agreed_err)
+            rs.rows[idx].set_confirmed(rk, agreed_err)
+            rs.has_verified = true
+        } else {
+            rs.pending[b_idx].txs[t_idx].locked_unknown = true
+            rs.rows[idx].mark_disputed_locked(rk)
+        }
+        changed = true
+    }
+    if !changed {
+        return false
+    }
+    results_mark_dirty(mut rs, slot)
+
+    if rs.row_index.get_cloned(slot) is .Some(ridx) {
+        let all_done: bool = match rs.slot_txs.get_view(slot) {
+            .Some(txs) => {
+                let done: bool = true
+                let ti: u64 = 0u64
+                while ti < txs.len() {
+                    if !rs.rows[ridx].is_rank_finalized(txs[ti].rank) {
+                        done = false
+                        break
+                    }
+                    ti = ti + 1u64
+                }
+                done
+            },
+            .None => false,
+        }
+        if all_done {
+            // Nobody is waited for any more, so the votes can go.
+            rs.rows[ridx].stored_settled = true
+            try { let _ = rs.pending.remove(b_idx)? } catch { std.NotFound => {} }
+        }
+    }
+    true
+}
+
+/// Looks up the confirmed transaction result for `(slot, blockhash, rank)`.
+/// Always verifies that `slot` is canonical in `chain` AND `blockhash` matches the canonical block!
+pub fn ResultsState.get_tx_result(rs: ResultsState, chain: ChainState, slot: u64, blockhash: codec.Key, rank: u32) -> TxResultState {
+    let crow: ChainRow = match chain.canonical_row(slot) {
+        .Some(r) => r,
+        .None => return TxResultState.Unknown,
+    }
+    if crow.blockhash != blockhash {
+        return TxResultState.Unknown
+    }
+    let idx: u64 = match rs.row_index.get_cloned(slot) {
+        .Some(i) => i,
+        .None => return TxResultState.Unknown,
+    }
+    if rs.rows[idx].blockhash != blockhash {
+        return TxResultState.Unknown
+    }
+    rs.rows[idx].ending(rank)
+}
+
+/// Returns whether a canonical block's non-vote transactions all have settled results (or has 0 non-vote txs).
+priv fn block_results_settled(rs: ResultsState, crow: ChainRow) -> bool {
+    if crow.stored_tx_count == 0u32 {
+        return true
+    }
+    let idx: u64 = match rs.row_index.get_cloned(crow.slot) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    if rs.rows[idx].blockhash != crow.blockhash {
+        return false
+    }
+    if rs.rows[idx].stored_settled {
+        return true
+    }
+    match rs.slot_txs.get_view(crow.slot) {
+        .Some(txs) => {
+            let i: u64 = 0u64
+            while i < txs.len() {
+                let rk: u32 = txs[i].rank
+                if rk >= rs.rows[idx].tx_count {
+                    return false
+                }
+                if !row_is_known(rs.rows[idx], rk)
+                    && !vec_u32_contains_sorted(rs.rows[idx].disputed_locked, rk)
+                {
+                    return false
+                }
+                i = i + 1u64
+            }
+            true
+        },
+        .None => {
+            // Fallback if `slot_txs` not populated (e.g. legacy v1/v2 meta row):
+            rs.rows[idx].is_fully_finalized()
+        },
+    }
+}
+
+/// Recomputes `(settled_slot, deadline_slot)` from canonical chain rows, results rows, and tip.
+/// - `settled_slot` advances across contiguous canonical blocks whose results are known (or vote-only),
+///   stopping at missed-block holes or unsettled blocks, and giving up after `RESULTS_GIVEN_UP_SLOTS` (700).
+/// - `deadline_slot` lags behind `settled_slot` by the head-start window so senders hear results before
+///   hearing that their transaction's blockhash expired.
+pub fn ResultsState.recompute_settled_and_deadline(
+    mut rs: ResultsState,
+    chain: ChainState,
+    prev_settled: u64,
+    tip_slot: u64,
+    record_head_start: bool,
+) -> (u64, u64) {
+    let given_up: u64 = if tip_slot > RESULTS_GIVEN_UP_SLOTS {
+        tip_slot - RESULTS_GIVEN_UP_SLOTS
+    } else {
+        0u64
+    }
+    let settled: u64 = prev_settled
+    if settled < given_up {
+        match chain.canonical_at_or_below(given_up) {
+            .Some(below) => {
+                if below.slot > settled {
+                    settled = below.slot
+                }
+            },
+            .None => {},
+        }
+    }
+
+    // Slot 0 special case: if slot 0 is canonical and unsettled (and not yet given up),
+    // do not skip past it. Otherwise, matching `state/src/results.rs::settled_slot`,
+    // if `settled == 0` we anchor at the very first recorded block above 0 ("and so is the first block of all").
+    let slot0_blocks_advance: bool = false
+    let have_anchor: bool = settled > 0u64
+    if settled == 0u64 {
+        match chain.canonical_row(0u64) {
+            .Some(r0) => {
+                have_anchor = true
+                if given_up == 0u64 && !block_results_settled(rs, r0) {
+                    slot0_blocks_advance = true
+                }
+            },
+            .None => {
+                match chain.canonical_above(0u64) {
+                    .Some(first_blk) => {
+                        settled = first_blk.slot
+                        have_anchor = true
+                    },
+                    .None => {},
+                }
+            },
+        }
+    }
+
+    // Advance sequentially over contiguous canonical blocks that are settled.
+    while !slot0_blocks_advance {
+        let next: ChainRow = match chain.canonical_above(settled) {
+            .Some(n) => n,
+            .None => break,
+        }
+        // If we already have a settled anchor and there is a missed-block hole before `next`, stop.
+        if have_anchor && next.parent_slot > settled {
+            break
+        }
+        if !block_results_settled(rs, next) {
+            break
+        }
+        settled = next.slot
+        have_anchor = true
+    }
+
+    // If `settled` jumped forward during a result update, push `prev_settled` onto the head-start queue.
+    if record_head_start && settled > prev_settled && rs.head_start_slots > 0u64 {
+        rs.deadline_queue.push(DeadlineLagEntry {
+            release_at_tip: tip_slot.saturating_add(rs.head_start_slots),
+            held_slot: prev_settled,
+        })
+    }
+
+    // Release head-start entries whose release tip has been reached.
+    while !rs.deadline_queue.is_empty() {
+        if tip_slot >= rs.deadline_queue[0].release_at_tip {
+            try { let _ = rs.deadline_queue.remove_copy(0u64)? } catch { std.NotFound => break }
+        } else {
+            break
+        }
+    }
+
+    let deadline: u64 = if rs.deadline_queue.is_empty() {
+        settled
+    } else {
+        let held: u64 = rs.deadline_queue[0].held_slot
+        if held < settled { held } else { settled }
+    }
+
+    // Prune ancient pending peer-vote buckets and `slot_txs` beyond TOLD_SLOTS
+    // to keep in-RAM results tracking strictly bounded over multi-day runs.
+    if tip_slot > RESULTS_TOLD_SLOTS {
+        let cutoff: u64 = tip_slot - RESULTS_TOLD_SLOTS
+        let pi: u64 = 0u64
+        while pi < rs.pending.len() {
+            if rs.pending[pi].slot < cutoff {
+                try { let _ = rs.pending.remove(pi)? } catch { std.NotFound => break }
+            } else {
+                pi = pi + 1u64
+            }
+        }
+        // Amortize sweep every 64 blocks while keeping `slot_txs` strictly <= RESULTS_TOLD_SLOTS + 64!
+        if rs.slot_txs.len() > RESULTS_TOLD_SLOTS + 64u64 {
+            let skeys: Vec<u64> = rs.slot_txs.keys()
+            let ski: u64 = 0u64
+            while ski < skeys.len() {
+                if skeys[ski] < cutoff {
+                    let _ = rs.slot_txs.remove(skeys[ski])
+                    let _ = rs.slot_txs_blockhash.remove(skeys[ski])
+                }
+                ski = ski + 1u64
+            }
+        }
+    }
+
+    (settled, deadline)
+}
+
+/// Releases the oldest pending deadline head-start entry and returns the updated `deadline_slot`.
+pub fn ResultsState.advance_deadline(mut rs: ResultsState, settled_slot: u64) -> u64 {
+    if !rs.deadline_queue.is_empty() {
+        try { let _ = rs.deadline_queue.remove_copy(0u64)? } catch { std.NotFound => {} }
+    }
+    if rs.deadline_queue.is_empty() {
+        settled_slot
+    } else {
+        let held: u64 = rs.deadline_queue[0].held_slot
+        if held < settled_slot { held } else { settled_slot }
+    }
+}
+
+/// Drops all persisted results rows and pending votes strictly below `first_slot`.
+pub fn ResultsState.cut_before(mut rs: ResultsState, first_slot: u64) {
+    let kept: Vec<ResultsRow> = []
+    let new_map: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let i: u64 = 0u64
+    while i < rs.rows.len() {
+        let r: ResultsRow = rs.rows[i]
+        if r.slot >= first_slot {
+            let new_idx: u64 = kept.len()
+            let r_slot: u64 = r.slot
+            kept.push(ResultsRow.clone_row(r))
+            new_map.insert(r_slot, new_idx)
+        }
+        i = i + 1u64
+    }
+    rs.rows = kept
+    rs.row_index = new_map
+
+    let pi: u64 = 0u64
+    while pi < rs.pending.len() {
+        if rs.pending[pi].slot < first_slot {
+            try { let _ = rs.pending.remove(pi)? } catch { std.NotFound => break }
+        } else {
+            pi = pi + 1u64
+        }
+    }
+
+    let keys: Vec<u64> = rs.slot_txs.keys()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        if keys[ki] < first_slot {
+            let _ = rs.slot_txs.remove(keys[ki])
+            let _ = rs.slot_txs_blockhash.remove(keys[ki])
+        }
+        ki = ki + 1u64
+    }
+    rs.dirty = true
+}

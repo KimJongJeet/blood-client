@@ -1,0 +1,237 @@
+namespace pack
+
+test "lz4 cross-check liblz4 reference vectors" {
+    let v_hello = pack_hex("f00168656c6c6f206c7a3420776f726c6421")?
+    assert std.bytes.eq(lz4_decompress_block(v_hello, 64)?, b"hello lz4 world!")
+
+    let v_pat = pack_hex("4f41424344040061ff02303132333435363738396162636465665a01003c507461696c21")?
+    let expected: Vec<u8> = []
+    for _ in 0..30 { expected.push_bytes(b"ABCD") }
+    expected.push_bytes(b"0123456789abcdef")
+    for _ in 0..80 { expected.push('Z') }
+    expected.push_bytes(b"tail!")
+    let dec = lz4_decompress_block(v_pat, 1024)?
+    assert std.bytes.eq(dec, expected)
+}
+
+test "lz4 block and prepended roundtrips across edge lengths and patterns" {
+    // Empty
+    let c_empty = lz4_compress_block([])
+    assert c_empty.len() == 0
+    assert lz4_decompress_block(c_empty, 0)?.len() == 0
+
+    let p_empty = lz4_compress_prepended([])
+    assert p_empty.len() == 4
+    assert lz4_decompress_prepended(p_empty, 0)?.len() == 0
+
+    // Short inputs around MFLIMIT=12 boundary (1..=20 bytes)
+    for n in 1..=20 {
+        let buf: Vec<u8> = []
+        for i in 0..n { buf.push((65 + (i % 7)).to_u8()) }
+        let cb = lz4_compress_block(buf)
+        assert std.bytes.eq(lz4_decompress_block(cb, n)?, buf)
+        let cp = lz4_compress_prepended(buf)
+        assert std.bytes.eq(lz4_decompress_prepended(cp, n)?, buf)
+    }
+
+    // Long overlapping RLE match (> 1000 identical bytes -> exercises 255 match-length extensions)
+    let rle: Vec<u8> = Vec.filled<u8>(1500, 0xABu8)
+    let c_rle = lz4_compress_block(rle)
+    assert c_rle.len() < 40
+    assert std.bytes.eq(lz4_decompress_block(c_rle, 2000)?, rle)
+
+    // Overlapping period-3 match
+    let p3: Vec<u8> = []
+    for _ in 0..400 { p3.push_bytes(b"xyz") }
+    let c_p3 = lz4_compress_block(p3)
+    assert c_p3.len() < 40
+    assert std.bytes.eq(lz4_decompress_block(c_p3, 2000)?, p3)
+
+    // Large incompressible run (> 600 random bytes -> exercises 255 literal-length extensions)
+    let rnd: Vec<u8> = Vec.with_capacity_u8(4096)
+    let st: u64 = 0x1234_5678_9ABC_DEF0
+    for _ in 0..4096 {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1)
+        rnd.push((st >> 56).to_u8())
+    }
+    let c_rnd = lz4_compress_prepended(rnd)
+    assert std.bytes.eq(lz4_decompress_prepended(c_rnd, 8192)?, rnd)
+
+    // Realistic Solana account data (64 KiB mixed compressible/random)
+    let acct: Vec<u8> = Vec.with_capacity_u8(65_536)
+    for blk in 0..256 {
+        for _ in 0..165 { acct.push(0u8) }
+        acct.push_u64_le(blk * 1_000_000)
+        for k in 0..83 { acct.push(((blk + k * 13) & 0xFF).to_u8()) }
+    }
+    let c_acct = lz4_compress_prepended(acct)
+    assert c_acct.len() < acct.len() / 2
+    assert std.bytes.eq(lz4_decompress_prepended(c_acct, 100_000)?, acct)
+}
+
+test "lz4 hostile offsets, truncation, and zip bombs rejected" {
+    // offset == 0
+    let zero_off: [u8; 4] = [0x10u8, 'A', 0x00u8, 0x00u8]
+    assert (try lz4_decompress_block(zero_off, 1024)) is .Err(.CorruptData { .. })
+
+    // offset > out.len()
+    let oob_off: [u8; 4] = [0x10u8, 'A', 0x05u8, 0x00u8]
+    assert (try lz4_decompress_block(oob_off, 1024)) is .Err(.CorruptData { .. })
+
+    // Truncated literal payload
+    let trunc_lit: [u8; 3] = [0x50u8, 'A', 'B']
+    assert (try lz4_decompress_block(trunc_lit, 1024)) is .Err(.Truncated)
+
+    // Truncated 1-byte offset
+    let trunc_off: [u8; 3] = [0x10u8, 'A', 0x01u8]
+    assert (try lz4_decompress_block(trunc_off, 1024)) is .Err(.Truncated)
+
+    // Truncated match-length extension
+    let trunc_ml: [u8; 4] = [0x1Fu8, 'A', 0x01u8, 0x00u8]
+    assert (try lz4_decompress_block(trunc_ml, 1024)) is .Err(.Truncated)
+
+    // Zip bomb: 1 literal 'A' then offset=1, match_len = 19 + 255*20 = 5119
+    let bomb: Vec<u8> = [0x1Fu8, 'A', 0x01u8, 0x00u8]
+    for _ in 0..20 { bomb.push(0xFFu8) }
+    bomb.push(0x00u8)
+    assert (try lz4_decompress_block(bomb, 1000)) is .Err(.OutputLimit { limit: 1000 })
+
+    // Prepended-size header claiming 2 GiB fails OutputLimit immediately
+    let fake_hdr: [u8; 5] = [0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8, 0x00u8]
+    assert (try lz4_decompress_prepended(fake_hdr, 1024)) is .Err(.OutputLimit { limit: 1024 })
+
+    // Prepended-size shorter than 4 bytes -> Truncated
+    assert (try lz4_decompress_prepended([1u8, 2u8, 3u8], 1024)) is .Err(.Truncated)
+
+    // Prepended-size mismatch (claims 10, block produces 5) -> CorruptData
+    let mismatch: Vec<u8> = []
+    mismatch.push_u32_le(10u32)
+    mismatch.push_bytes(lz4_compress_block(b"12345"))
+    assert (try lz4_decompress_prepended(mismatch, 1024)) is .Err(.CorruptData { .. })
+}
+
+test "lz4 *_into parity, append semantics, overlapping offsets 1..33, error truncation, and zero-alloc reuse" {
+    // 1. Overlapping match distances 1..=33 roundtrip through *_into
+    for dist in 1u64..=33 {
+        let pat: Vec<u8> = Vec.with_capacity_u8(dist * 60)
+        for rep in 0u64..60 {
+            for k in 0u64..dist {
+                pat.push(((k * 19 + 41) & 0xFF).to_u8())
+            }
+        }
+        let comp: Vec<u8> = []
+        lz4_compress_prepended_into(pat, mut comp)
+        assert std.bytes.eq(comp, lz4_compress_prepended(pat))
+
+        let dec: Vec<u8> = []
+        lz4_decompress_prepended_into(comp, pat.len() + 64, mut dec)?
+        assert std.bytes.eq(dec, pat)
+    }
+
+    // 2. Append semantics: existing prefix bytes in `out` are preserved and never referenced by matches
+    let payload: Vec<u8> = Vec.filled<u8>(2048, 0x42u8)
+    let c_buf: Vec<u8> = [0xAAu8, 0xBBu8, 0xCCu8]
+    lz4_compress_block_into(payload, mut c_buf)
+    assert c_buf[0] == 0xAAu8 && c_buf[1] == 0xBBu8 && c_buf[2] == 0xCCu8
+    assert std.bytes.eq(c_buf.view_of()[3..], lz4_compress_block(payload))
+
+    let cp_buf: Vec<u8> = [0x11u8, 0x22u8]
+    lz4_compress_prepended_into(payload, mut cp_buf)
+    assert cp_buf[0] == 0x11u8 && cp_buf[1] == 0x22u8
+    assert std.bytes.eq(cp_buf.view_of()[2..], lz4_compress_prepended(payload))
+
+    let d_buf: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    lz4_decompress_prepended_into(cp_buf.view_of()[2..], 4096, mut d_buf)?
+    assert d_buf.len() == 4 + payload.len()
+    assert std.bytes.eq(d_buf.view_of()[0..4], [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+    assert std.bytes.eq(d_buf.view_of()[4..], payload)
+
+    // 3. Match offset attempting to reach into caller's pre-existing prefix bytes MUST fail & truncate cleanly
+    let bad_cross_prefix: Vec<u8> = []
+    bad_cross_prefix.push_u32_le(5u32)
+    bad_cross_prefix.push_bytes([0x10u8, 'Z', 0x02u8, 0x00u8]) // offset=2 with only 1 decoded byte, despite 4 prefix bytes!
+    let err_buf: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    assert (try lz4_decompress_prepended_into(bad_cross_prefix, 64, mut err_buf)) is .Err(.CorruptData { .. })
+    assert err_buf.len() == 4 && std.bytes.eq(err_buf, [1u8, 2u8, 3u8, 4u8])
+
+    // 4. Empty input through *_into
+    let empty_blk: Vec<u8> = []
+    lz4_compress_block_into([], mut empty_blk)
+    assert empty_blk.len() == 0
+    let empty_prep: Vec<u8> = []
+    lz4_compress_prepended_into([], mut empty_prep)
+    assert empty_prep.len() == 4
+    let empty_dec: Vec<u8> = []
+    lz4_decompress_prepended_into(empty_prep, 0, mut empty_dec)?
+    assert empty_dec.len() == 0
+
+    // 5. Buffer reuse across 16 KiB shard pages incurs ZERO heap allocations after warmup
+    let page: Vec<u8> = Vec.with_capacity_u8(16_384)
+    for blk in 0u64..64 {
+        for _ in 0u64..165 { page.push(0u8) }
+        page.push_u64_le(blk * 1_000_000)
+        for k in 0u64..83 { page.push(((blk * 29 + k * 7) & 0xFF).to_u8()) }
+    }
+    let comp_scratch: Vec<u8> = Vec.with_capacity_u8(20_480)
+    let dec_scratch: Vec<u8> = Vec.with_capacity_u8(20_480)
+    // Warmup
+    lz4_compress_prepended_into(page, mut comp_scratch)
+    lz4_decompress_prepended_into(comp_scratch, 32_768, mut dec_scratch)?
+    assert std.bytes.eq(dec_scratch, page)
+
+    let allocs_before = std.perf.heap_allocs()
+    for _ in 0u64..200 {
+        comp_scratch.clear()
+        lz4_compress_prepended_into(page, mut comp_scratch)
+        dec_scratch.clear()
+        lz4_decompress_prepended_into(comp_scratch, 32_768, mut dec_scratch)?
+    }
+    let allocs_after = std.perf.heap_allocs()
+    assert allocs_after == allocs_before
+    assert std.bytes.eq(dec_scratch, page)
+}
+
+test "lz4 release throughput benchmark on 16 KiB account shard pages" {
+    provide { std.sys.Host } {
+        let page: Vec<u8> = Vec.with_capacity_u8(16_384)
+        for blk in 0u64..64 {
+            for _ in 0u64..165 { page.push(0u8) }
+            page.push_u64_le(blk * 1_000_000)
+            for k in 0u64..83 { page.push(((blk * 31 + k * 13) & 0xFF).to_u8()) }
+        }
+        let iters: u64 = 4096 // 64 MiB
+        let total_bytes: u64 = page.len() * iters
+        let comp_buf: Vec<u8> = Vec.with_capacity_u8(20_480)
+        let dec_buf: Vec<u8> = Vec.with_capacity_u8(20_480)
+
+        // Warmup
+        lz4_compress_prepended_into(page, mut comp_buf)
+        lz4_decompress_prepended_into(comp_buf, 32_768, mut dec_buf)?
+        assert std.bytes.eq(dec_buf, page)
+
+        let t0 = std.perf.now_ns()
+        let comp_bytes_acc: u64 = 0
+        for _ in 0u64..iters {
+            comp_buf.clear()
+            lz4_compress_prepended_into(page, mut comp_buf)
+            comp_bytes_acc += comp_buf.len()
+        }
+        let dt_comp = std.perf.now_ns() - t0
+
+        let t1 = std.perf.now_ns()
+        let dec_bytes_acc: u64 = 0
+        for _ in 0u64..iters {
+            dec_buf.clear()
+            lz4_decompress_prepended_into(comp_buf, 32_768, mut dec_buf)?
+            dec_bytes_acc += dec_buf.len()
+        }
+        let dt_dec = std.perf.now_ns() - t1
+
+        assert comp_bytes_acc > 0 && dec_bytes_acc == total_bytes
+        let safe_c = if dt_comp == 0 { 1 } else { dt_comp }
+        let safe_d = if dt_dec == 0 { 1 } else { dt_dec }
+        let comp_mbs = (total_bytes * 1000) / safe_c
+        let dec_mbs = (total_bytes * 1000) / safe_d
+        std.sys.Stdio.eprintln("THROUGHPUT lz4_prepended_into (16 KiB x ${iters} = 64 MiB): compress=${dt_comp / 1_000_000} ms (${comp_mbs} MB/s), decompress=${dt_dec / 1_000_000} ms (${dec_mbs} MB/s)")
+    }
+}

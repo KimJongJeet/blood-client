@@ -1,0 +1,380 @@
+/// An address that a transaction names through an address table gets the transaction into its list too.
+///
+/// The store has every table as of the last layer, so a table that is new or got longer since is not known when a block comes. The writer
+/// remembers such transactions, and when the layer has come, this thread names them and adds the rows.
+namespace state_app
+
+priv const LATE_LOOK_EVERY_NS: u64 = 2_000_000_000
+priv const LATE_BLOCKS_AT_ONCE: u64 = 64
+priv const LATE_SAY_EVERY_NS: u64 = 60_000_000_000
+/// A layer comes every minute. So many blocks wait only if none has come for an hour.
+priv const LATE_WAITING_MAX: u64 = 20_000
+/// Up to this slot every name was looked for: eight bytes.
+priv const LATE_DONE_FILE: str = "late_names.bin"
+priv const LATE_OLDER_TIMEOUT_MS: u64 = 10_000
+
+/// A block with transactions that name an address nobody knew yet.
+priv struct LateBlock {
+    slot: u64
+    blockhash: codec.Key
+    ranks: Vec<u32>
+}
+
+/// What a transaction names through tables.
+priv struct NamedKeys {
+    writable: Vec<codec.Key>
+    readonly: Vec<codec.Key>
+    /// Some index lies behind the end of its table.
+    is_late: bool
+}
+
+/// `tables` keeps every table that was read. `open` gets the writable indexes behind the end of a table.
+priv fn name_lookups(
+    ptx: codec.ParsedTx,
+    av: accounts.AccountSnapshotView,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    mut tables: Map<codec.Key, Vec<codec.Key>>,
+    mut open: Vec<tap.OpenLookup>,
+) -> NamedKeys needs { std.sys.Fs } {
+    let writable: Vec<codec.Key> = []
+    let readonly: Vec<codec.Key> = []
+    let is_late = false
+    for li in 0u64..ptx.address_table_lookups.len() {
+        let lkp = ptx.address_table_lookups[li]
+        if lkp.writable_indexes.is_empty() && lkp.readonly_indexes.is_empty() { continue }
+        if !tables.contains(lkp.account_key) {
+            tables.insert(lkp.account_key, alt_entries_offlock(lkp.account_key, av, hist_lock))
+        }
+        let .Some(entries) = tables.get_view(lkp.account_key) else { continue }
+        let behind: Vec<u8> = []
+        for i in 0u64..lkp.writable_indexes.len() {
+            let at = lkp.writable_indexes[i].to_u64()
+            if at < entries.len() { writable.push(entries[at]) } else { behind.push(lkp.writable_indexes[i]) }
+        }
+        if !behind.is_empty() {
+            is_late = true
+            open.push(tap.OpenLookup { table: lkp.account_key, indexes: move behind })
+        }
+        for i in 0u64..lkp.readonly_indexes.len() {
+            let at = lkp.readonly_indexes[i].to_u64()
+            if at < entries.len() { readonly.push(entries[at]) } else { is_late = true }
+        }
+    }
+    NamedKeys { writable: move writable, readonly: move readonly, is_late }
+}
+
+priv fn remember_late_names(mut cm: ChainMetaState, move block: LateBlock) {
+    if !block.ranks.is_empty() && cm.late_names.len() < LATE_WAITING_MAX {
+        cm.late_names.push(move block)
+    }
+}
+
+/// The blocks up to `slot`, which the store has the tables for.
+priv fn take_late_names(mut cm: ChainMetaState, slot: u64) -> Vec<LateBlock> {
+    let due: Vec<LateBlock> = []
+    let rest: Vec<LateBlock> = []
+    for b in move std.mem.replace(mut cm.late_names, []) {
+        if b.slot <= slot && due.len() < LATE_BLOCKS_AT_ONCE { due.push(move b) } else { rest.push(move b) }
+    }
+    cm.late_names = move rest
+    due
+}
+
+priv linear struct LateArg {
+    state_dir: str
+    older: rpc_chain.HistoryOlderClient
+    stores_cell: evloop.PublishedCell<StoreViews>
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_late_arg(move arg: LateArg) {
+    let LateArg { state_dir: _, older: _, stores_cell, hist_lock, hist_write_lock, chain_lock, stop_flag } = move arg
+    stores_cell.release()
+    std.sync.Shared.release_mutex(move hist_lock)
+    std.sync.Shared.release_mutex(move hist_write_lock)
+    std.sync.Shared.release_mutex(move chain_lock)
+    stop_flag.release()
+}
+
+priv fn start_late_names(
+    state_dir: str,
+    older: rpc_chain.HistoryOlderClient,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let arg = LateArg {
+        state_dir: state_dir.clone(),
+        older: if older.is_enabled() { rpc_chain.HistoryOlderClient.with_timeout_ms(older.base_url, LATE_OLDER_TIMEOUT_MS) } else { older.clone_client() },
+        stores_cell: stores_cell.share(),
+        hist_lock: hist_lock.share(),
+        hist_write_lock: hist_write_lock.share(),
+        chain_lock: chain_lock.share(),
+        stop_flag: stop_flag.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("late-names"), stack_bytes: .None },
+        late_names_entry,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            release_late_arg(move ret)
+            .None
+        },
+    }
+}
+
+priv fn late_names_entry(move arg: LateArg) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let LateArg { state_dir, older, stores_cell, hist_lock, hist_write_lock, chain_lock, stop_flag } = move arg
+    defer stores_cell.release()
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move hist_write_lock)
+    defer std.sync.Shared.release_mutex(move chain_lock)
+    defer stop_flag.release()
+
+    remember_late_names_of_before(stores_cell, hist_lock, chain_lock, stop_flag)
+
+    // The blocks before that: some with every turn, from where the last run was sure of all names.
+    let (known_at_start, first) = {
+        let sv_ref = stores_cell.load()
+        let s = sv_ref.with { sv => sv.acct_view.slot() }
+        std.sync.Shared.release(move sv_ref)
+        (s, hist_lock.with_mutex { h => h.first_available_slot() })
+    }
+    let done_to = read_late_done(state_dir)
+    let next_old = std.num.max(first, done_to + 1u64)
+    let asked: Map<codec.Key, bool> = Map.new()
+    let lost_tables: u64 = 0u64
+
+    let all_rows: u64 = 0u64
+    let (blocks, transactions, rows, not_named): (u64, u64, u64, u64) = (0u64, 0u64, 0u64, 0u64)
+    let said_ns = std.sys.Clock.now()
+    while !stop_flag.is_stopped() {
+        let sv_ref = stores_cell.load()
+        let known_slot = sv_ref.with { sv => sv.acct_view.slot() }
+        let due = chain_lock.with_mutex { mut cm => take_late_names(mut cm, known_slot) }
+        let is_more = due.len() >= LATE_BLOCKS_AT_ONCE
+        if !due.is_empty() {
+            let found: Vec<history.LateRows> = []
+            let tables: Map<codec.Key, Vec<codec.Key>> = Map.new()
+            for i in 0u64..due.len() {
+                let .Some(blk) = eng_load_block_offlock(due[i].slot, due[i].blockhash, hist_lock) else { continue }
+                let (late, unknown) = sv_ref.with { sv => late_rows_of(due[i], blk, sv.acct_view, hist_lock, mut tables) }
+                if unknown > 0u64 {
+                    let brought = bring_lost_tables(mut tables, mut asked, older, hist_lock, hist_write_lock)
+                    if brought > 0u64 {
+                        lost_tables += brought
+                        let (whole, still) = sv_ref.with { sv => late_rows_of(due[i], blk, sv.acct_view, hist_lock, mut tables) }
+                        late = move whole
+                        unknown = still
+                    }
+                }
+                blocks += 1u64
+                transactions += due[i].ranks.len()
+                not_named += unknown
+                found.push(move late)
+            }
+            let taken = put_late_rows(found.view_of(), hist_lock, hist_write_lock)
+            rows += taken
+            all_rows += taken
+        }
+        std.sync.Shared.release(move sv_ref)
+
+        let is_looking = next_old <= known_at_start
+        if is_looking {
+            let to = std.num.min(next_old + LATE_BLOCKS_AT_ONCE - 1u64, known_at_start)
+            look_for_late_names(next_old, to, stores_cell, hist_lock, chain_lock, stop_flag)
+            next_old = to + 1u64
+        }
+
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= said_ns.saturating_add(LATE_SAY_EVERY_NS) {
+            let (waiting, lowest) = chain_lock.with_mutex { cm => (cm.late_names.len(), lowest_late_slot(cm)) }
+            let sure_to = std.num.min(known_slot, std.num.min(lowest, if is_looking { next_old } else { std.u64.MAX }).saturating_sub(1u64))
+            if sure_to > done_to {
+                done_to = sure_to
+                let raw = std.bytes.Bytes.with_capacity(8u64)
+                raw.push_u64_le(sure_to)
+                let _ = try safe.write_atomic_durable(std.path.join(state_dir, LATE_DONE_FILE), raw.view_of())
+            }
+            if blocks > 0u64 || is_looking {
+                std.sys.Stdio.eprintln("named through new tables: blocks=${blocks} transactions=${transactions} rows=${rows} not_named=${not_named} waiting=${waiting} lost_tables=${lost_tables} sure_to=${done_to}")
+            }
+            blocks = 0u64
+            transactions = 0u64
+            rows = 0u64
+            not_named = 0u64
+            said_ns = now_ns
+        }
+        if !is_more && !is_looking {
+            let _ = lr_sleep_interruptible(LATE_LOOK_EVERY_NS, stop_flag)
+        }
+    }
+    all_rows
+}
+
+/// What was remembered is gone when the program ends. The blocks behind the last layer are looked through once at the start.
+priv fn remember_late_names_of_before(
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    stop_flag: evloop.StopFlag,
+) needs { std.sys.Fs } {
+    let sv_ref = stores_cell.load()
+    let known_slot = sv_ref.with { sv => sv.acct_view.slot() }
+    std.sync.Shared.release(move sv_ref)
+    let tip = hist_lock.with_mutex { h => h.tip_slot() }
+    look_for_late_names(known_slot + 1u64, tip, stores_cell, hist_lock, chain_lock, stop_flag)
+}
+
+/// Looks through blocks for transactions that name an address nobody knows.
+priv fn look_for_late_names(
+    from: u64,
+    to: u64,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    stop_flag: evloop.StopFlag,
+) needs { std.sys.Fs } {
+    if from > to { return }
+    let sv_ref = stores_cell.load()
+    defer std.sync.Shared.release(move sv_ref)
+    let slots: Vec<u64> = hist_lock.with_mutex { h =>
+        match try h.blocks_in_range(from, to, LATE_WAITING_MAX) {
+            .Ok(s) => move s,
+            .Err(_) => [],
+        }
+    }
+    let tables: Map<codec.Key, Vec<codec.Key>> = Map.new()
+    for i in 0u64..slots.len() {
+        if stop_flag.is_stopped() { break }
+        let hash_opt: Option<codec.Key> = hist_lock.with_mutex { h => h.blockhash_at(slots[i]) }
+        let .Some(blockhash) = hash_opt else { continue }
+        let .Some(blk) = eng_load_block_offlock(slots[i], blockhash, hist_lock) else { continue }
+        let ranks: Vec<u32> = []
+        let open: Vec<tap.OpenLookup> = []
+        for t in 0u64..blk.txs.len() {
+            let .Ok(ptx) = try codec.parse_transaction(blk.txs[t].raw_tx.view_of()) else { continue }
+            let named = sv_ref.with { sv => name_lookups(ptx, sv.acct_view, hist_lock, mut tables, mut open) }
+            if named.is_late { ranks.push(blk.txs[t].rank) }
+        }
+        chain_lock.with_mutex { mut cm => remember_late_names(mut cm, LateBlock { slot: slots[i], blockhash, ranks: move ranks }) }
+    }
+}
+
+/// Every address that the late transactions of `block` name through a table, with all transactions of the block that name it. The second
+/// number says how many of them still name an address that nobody knows: their table was closed.
+priv fn late_rows_of(
+    block: LateBlock,
+    blk: history.StoredBlockRecord,
+    av: accounts.AccountSnapshotView,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    mut tables: Map<codec.Key, Vec<codec.Key>>,
+) -> (history.LateRows, u64) needs { std.sys.Fs } {
+    let is_late: Map<u32, bool> = Map.with_capacity(block.ranks.len())
+    for i in 0u64..block.ranks.len() { is_late.insert(block.ranks[i], true) }
+
+    let named: Vec<(u32, Vec<codec.Key>)> = Vec.with_capacity(blk.txs.len())
+    let wanted: Map<codec.Key, Vec<u32>> = Map.new()
+    let not_named: u64 = 0u64
+    let open: Vec<tap.OpenLookup> = []
+    for t in 0u64..blk.txs.len() {
+        let rank = blk.txs[t].rank
+        let .Ok(ptx) = try codec.parse_transaction(blk.txs[t].raw_tx.view_of()) else { continue }
+        let found = name_lookups(ptx, av, hist_lock, mut tables, mut open)
+        let is_wanted = is_late.contains(rank)
+        if is_wanted && found.is_late { not_named += 1u64 }
+        let keys = ptx.account_keys.view_of().to_vec()
+        for k in 0u64..found.writable.len() {
+            keys.push(found.writable[k])
+            if is_wanted { let _ = wanted.ensure(found.writable[k], []) }
+        }
+        for k in 0u64..found.readonly.len() {
+            keys.push(found.readonly[k])
+            if is_wanted { let _ = wanted.ensure(found.readonly[k], []) }
+        }
+        named.push((rank, move keys))
+    }
+    if !wanted.is_empty() {
+        for t in 0u64..named.len() {
+            for k in 0u64..named[t].1.len() {
+                if wanted.index_of_opt(named[t].1[k]) is .Some(at) { wanted.push_at(at, named[t].0) }
+            }
+        }
+    }
+    let rows: Vec<(codec.Key, Vec<u32>)> = Vec.with_capacity(wanted.len())
+    wanted.for_each { key, ranks =>
+        let newest_first = ranks.view_of().to_vec()
+        newest_first.sort()
+        newest_first.reverse()
+        rows.push((key, move newest_first))
+    }
+    (history.LateRows { slot: block.slot, blockhash: block.blockhash, rows: move rows }, not_named)
+}
+
+priv fn put_late_rows(
+    found: [history.LateRows],
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    hist_write_lock.with_mutex { _ =>
+        let taken: u64 = 0u64
+        let plans = hist_lock.with_mutex { h => h.plan_late_rows(found) }
+        for plan in move plans {
+            match try history.write_late_rows(plan) {
+                .Ok(log_end) => {
+                    taken += hist_lock.with_mutex { mut h => h.take_late_rows(move plan, log_end) }
+                },
+                .Err(_) => std.sys.Stdio.eprintln("the rows named through new tables could not be written"),
+            }
+        }
+        taken
+    }
+}
+
+/// The oldest block that waits for a name.
+priv fn lowest_late_slot(cm: ChainMetaState) -> u64 {
+    let lowest = std.u64.MAX
+    for i in 0u64..cm.late_names.len() { lowest = std.num.min(lowest, cm.late_names[i].slot) }
+    lowest
+}
+
+priv fn read_late_done(state_dir: str) -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(state_dir, LATE_DONE_FILE), 8u64) {
+        .Ok(raw) => if raw.view_of().len() == 8u64 { std.bytes.load_u64_le(raw.view_of(), 0u64) } else { 0u64 },
+        .Err(_) => 0u64,
+    }
+}
+
+/// Asks the server beside this one for the tables of `tables` that nobody here knows, each of them once, and keeps what it knows.
+priv fn bring_lost_tables(
+    mut tables: Map<codec.Key, Vec<codec.Key>>,
+    mut asked: Map<codec.Key, bool>,
+    older: rpc_chain.HistoryOlderClient,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    if !older.is_enabled() { return 0u64 }
+    let lost: Vec<codec.Key> = []
+    for table in tables.keys_view() {
+        if asked.contains(table) { continue }
+        if tables.get_view(table) is .Some(known) {
+            if known.is_empty() { lost.push(table) }
+        }
+    }
+    let brought: Vec<(codec.Key, Vec<codec.Key>)> = []
+    for table in lost {
+        asked.insert(table, true)
+        if table_from_older(table, older) is .Some(addresses) { brought.push((table, move addresses)) }
+    }
+    if brought.is_empty() || !put_closed_tables(brought.view_of(), hist_lock, hist_write_lock) { return 0u64 }
+    let count = brought.len()
+    for (table, addresses) in move brought { tables.insert(table, move addresses) }
+    count
+}

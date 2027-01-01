@@ -1,0 +1,280 @@
+/// The answers to questions for a proof. Under `chain_lock` only the records of the slot in question and its parent are copied, and its
+/// leaves if their file is not written yet, never those of two slots at once; under `hist_lock` only what the history has in memory is
+/// read. Leaves in a file are read, and the proof is built, with no lock held.
+namespace state_app
+
+/// The proof of the block of `slot`, or the word on when it may come.
+priv fn prove_block_offlock(
+    slot: u64,
+    kind: str,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) -> Result<codec.JsonValue, proof.NoProofInfo> needs { std.sys.Fs } {
+    let one: [u64; 1] = [slot]
+    let (slice, active_bls) = chain_lock.with_mutex { cm =>
+        (cm.proof_store.slice_of(one), clone_epoch_bls_opt(cm.active_bls))
+    }
+    let _ = slice.load_leaves(slot)
+    match try proof.prove_block_v3(slice, slot, kind, active_bls) {
+        .Ok(val) => .Ok(move val),
+        .Err(_) => .Err(proof.NoProofInfo.of(slice, slot)),
+    }
+}
+
+/// The proof of the newest block that has one, going back over `MAX_PROOF_STEPS_BACK` slots. The first one is nearly always whole.
+priv fn prove_newest_block_offlock(
+    kind: str,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) -> Result<codec.JsonValue, proof.NoProofInfo> needs { std.sys.Fs } {
+    let (newest, active_bls) = chain_lock.with_mutex { cm =>
+        (cm.proof_store.latest_slot(), clone_epoch_bls_opt(cm.active_bls))
+    }
+    let floor = newest.saturating_sub(proof.MAX_PROOF_STEPS_BACK)
+    let from = newest
+    loop {
+        let (slice, found) = chain_lock.with_mutex { cm =>
+            let found = cm.proof_store.slots_with_both(from, floor, 1u64)
+            (cm.proof_store.slice_of(found.view_of()), found)
+        }
+        if found.is_empty() { break }
+        let slot = found[0]
+        if slice.load_leaves(slot) {
+            if (try proof.prove_block_v3(slice, slot, kind, active_bls)) is .Ok(val) { return .Ok(move val) }
+        }
+        if slot == 0u64 { break }
+        from = slot - 1u64
+    }
+    .Err(proof.NoProofInfo { slot: .None, retry_ms: .Some(1_000u64) })
+}
+
+/// What the history says of a transaction whose proof is wanted.
+priv struct TxForProof {
+    meta: proof.ProofTxMeta
+    blockhash: Option<[u8; 32]>
+}
+
+/// Looks the transaction up. A block that is not in memory is unpacked before the lock is taken, as for `getTransaction`.
+priv fn read_tx_for_proof(
+    sig: codec.Signature,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+) -> Result<Option<TxForProof>, str> needs { std.sys.Fs } {
+    match try resolve_sig_offlock(hist_lock, sig, true) {
+        .Ok(.Some((slot, _, _, _, _))) => {
+            let dref_opt = hist_lock.with_mutex { h => h.prepare_block_read_offlock(slot) }
+            if dref_opt is .Some(dref) {
+                if (try history.unpack_block_from_disk_ref_offlock(dref)) is .Ok(blk) {
+                    hist_lock.with_mutex { mut h => h.cache_unpacked_block(move blk) }
+                }
+            }
+        },
+        .Ok(.None) => return .Ok(.None),
+        .Err(_) => {},
+    }
+    hist_lock.with_mutex { mut hist =>
+        let tx_opt = match try hist.get_tx_by_sig(sig, true) {
+            .Ok(o) => move o,
+            .Err(_) => return .Err("history lookup failed"),
+        }
+        let .Some((slot, tx_rec)) = move tx_opt else { return .Ok(.None) }
+        let blockhash: Option<[u8; 32]> = .None
+        let block_time: i64 = 0i64
+        if (try hist.get_block(slot)) is .Ok(.Some(blk)) {
+            blockhash = .Some(blk.blockhash.bytes)
+            block_time = blk.block_time ?? 0i64
+        }
+        let fee: u64 = 0u64
+        if (try hist.get_effects(slot, tx_rec.rank)) is .Ok(.Some(eff)) { fee = eff.fee }
+        .Ok(.Some(TxForProof {
+            meta: proof.ProofTxMeta {
+                signature: tx_rec.signature,
+                slot,
+                tx_index: tx_rec.rank,
+                block_time,
+                fee,
+                raw: move tx_rec.raw_tx,
+            },
+            blockhash,
+        }))
+    }
+}
+
+/// The proof of a transaction, or the word on when that of its slot may come. A stored proof of another block of the same slot is none.
+priv fn prove_tx_offlock(
+    tx: TxForProof,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) -> Result<codec.JsonValue, proof.NoProofInfo> needs { std.sys.Fs } {
+    let slot = tx.meta.slot
+    let one: [u64; 1] = [slot]
+    let (slice, active_bls) = chain_lock.with_mutex { cm =>
+        (cm.proof_store.slice_of(one), clone_epoch_bls_opt(cm.active_bls))
+    }
+    if tx.blockhash is .Some(expected) {
+        if slice.get_block_proof(slot) is .Some(rec) {
+            if rec.last_blockhash != expected { return .Err(proof.NoProofInfo.of(slice, slot)) }
+        }
+    }
+    let _ = slice.load_leaves(slot)
+    match try proof.prove_tx_v3(slice, slot, tx.meta, active_bls) {
+        .Ok(val) => .Ok(move val),
+        .Err(_) => .Err(proof.NoProofInfo.of(slice, slot)),
+    }
+}
+
+/// The signed receipt of an account, with the proof of the nearest block that has one as its anchor.
+priv fn prove_account_offlock(
+    pubkey: codec.Key,
+    state: proof.ExactAccountState,
+    now_ms: u64,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+) -> codec.JsonValue needs { std.sys.Fs } fails { proof.ProofError } {
+    let (signer, slots, active_bls) = chain_lock.with_mutex { cm =>
+        let slots: Vec<u64> = []
+        if state.known {
+            if state.last_write_slot is .Some(lw) {
+                if lw <= state.slot && cm.proof_store.has_block_proof(lw) && cm.proof_store.has_leaves(lw) { slots.push(lw) }
+            }
+            let near = cm.proof_store.slots_with_both(
+                state.slot,
+                state.slot.saturating_sub(proof.MAX_ANCHOR_STEPS_BACK),
+                proof.MAX_ANCHOR_STEPS_BACK + 1u64,
+            )
+            for i in 0u64..near.len() { slots.push(near[i]) }
+        }
+        (cm.proof_signer, slots, clone_epoch_bls_opt(cm.active_bls))
+    }
+    for i in 0u64..slots.len() {
+        let one: [u64; 1] = [slots[i]]
+        let anchor = chain_lock.with_mutex { cm => cm.proof_store.slice_of(one) }
+        if !anchor.load_leaves(slots[i]) { continue }
+        let val = proof.prove_account_tier2_json(signer, pubkey, state, .Some(move anchor), active_bls, now_ms)?
+        let anchored = match json_field(val, "l1BlockAnchor") {
+            .Some(a) => !a.is_null(),
+            .None => false,
+        }
+        if anchored { return val }
+    }
+    proof.prove_account_tier2_json(signer, pubkey, state, .None, active_bls, now_ms)?
+}
+
+/// `404` for a proof that is not here, with the slot and when to come back.
+priv fn no_proof_response(info: proof.NoProofInfo, req_headers: [(str, str)]) -> http.HttpResponse {
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("ok", .Bool(false)),
+        ("error", .Str(info.message())),
+        ("slot", match info.slot { .Some(s) => .Uint(s), .None => .Null }),
+    ]
+    if info.retry_ms is .Some(ms) { fields.push(("retryAfterMs", .Uint(ms))) }
+    let resp = rest_json_response(404u16, .Object(move fields), "no-store", req_headers)
+    if info.retry_ms is .Some(ms) {
+        let secs = ms.saturating_add(999u64) / 1_000u64
+        http.header_set(mut resp.headers, "Retry-After", "${secs}")
+    }
+    resp
+}
+
+/// What a `blood_getProof` question asks for.
+priv enum ProofQuestion {
+    /// `.None`: the newest block that has a proof.
+    Block { slot: Option<u64>, kind: str }
+    Tx { sig: codec.Signature }
+    Account { pubkey: codec.Key }
+    Epoch { epoch: Option<u64>, limit: Option<u64> }
+    /// The message of the refusal.
+    Refused { why: str }
+}
+
+priv fn first_str_of(obj: codec.JsonValue, names: [str]) -> Option<str> {
+    for i in 0u64..names.len() {
+        if json_field(obj, names[i]) is .Some(v) { return v.as_str() }
+    }
+    .None
+}
+
+priv fn first_u64_of(obj: codec.JsonValue, name: str) -> Option<u64> {
+    if json_field(obj, name) is .Some(v) { return v.as_u64() }
+    .None
+}
+
+priv fn tx_question(sig_opt: Option<str>) -> ProofQuestion {
+    let .Some(text) = sig_opt else { return .Refused { why: "Missing transaction signature" } }
+    match try codec.sig_from_base58(text.trim()) {
+        .Ok(sig) => .Tx { sig },
+        .Err(_) => .Refused { why: "Invalid transaction signature" },
+    }
+}
+
+priv fn account_question(pubkey_opt: Option<str>) -> ProofQuestion {
+    let .Some(text) = pubkey_opt else { return .Refused { why: "Missing account pubkey" } }
+    match try codec.key_from_base58(text.trim()) {
+        .Ok(pubkey) => .Account { pubkey },
+        .Err(_) => .Refused { why: "Invalid account pubkey" },
+    }
+}
+
+/// A block by its number, or `latest`.
+priv fn block_question(v: codec.JsonValue) -> ProofQuestion {
+    if v.as_u64() is .Some(slot) { return .Block { slot: .Some(slot), kind: "block" } }
+    if v.as_str() is .Some(text) {
+        if http.ascii_eq_ignore_case(text.trim(), b"latest") { return .Block { slot: .None, kind: "block" } }
+        if parse_u64_opt(text.trim()) is .Some(slot) { return .Block { slot: .Some(slot), kind: "block" } }
+    }
+    .Refused { why: "Invalid block slot for blood_getProof" }
+}
+
+/// Reads the parameters of `blood_getProof`: a slot, a signature or a public key by itself, or an object with `type` (or `kind`) and what it
+/// needs. `{"block": …}`, `{"tx": …}`, `{"account": …}` and the pair `["block", …]` say the same in short.
+priv fn read_proof_question(params: codec.JsonValue) -> ProofQuestion {
+    let first: codec.JsonValue = if params is .Object(_) { clone_json(params) } else { json_index(params, 0u64) ?? .Null }
+    if params is .Array(items) {
+        if items.len() >= 2u64 {
+            if items[0].as_str() is .Some(what) {
+                if what == "block" { return block_question(items[1]) }
+                if what == "tx" { return tx_question(items[1].as_str()) }
+                if what == "account" { return account_question(items[1].as_str()) }
+            }
+        }
+    }
+    if first.is_null() { return .Block { slot: .None, kind: "block" } }
+    if first.as_u64() is .Some(slot) { return .Block { slot: .Some(slot), kind: "block" } }
+    if first.as_str() is .Some(text) {
+        if (try codec.sig_from_base58(text)) is .Ok(sig) { return .Tx { sig } }
+        if (try codec.key_from_base58(text)) is .Ok(pubkey) { return .Account { pubkey } }
+        return .Refused { why: "Expected slot u64, base58 signature/pubkey, or proof query object" }
+    }
+    if !(first is .Object(_)) { return .Refused { why: "Invalid blood_getProof parameters" } }
+
+    let said_type = first_str_of(first, ["type", "kind"])
+    if said_type is .None {
+        if json_field(first, "block") is .Some(v) { return block_question(v) }
+        if json_field(first, "tx") is .Some(v) { return tx_question(v.as_str()) }
+    }
+    let slot = first_u64_of(first, "slot")
+    let sig = first_str_of(first, ["signature", "sig"])
+    let pubkey = first_str_of(first, ["pubkey", "account"])
+    let address = first_str_of(first, ["address"])
+    let hash = first_str_of(first, ["hash"])
+    let epoch = first_u64_of(first, "epoch")
+    let what: str = match said_type {
+        .Some(t) => std.text.ascii_lower_str(t.trim()),
+        .None => if sig is .Some(_) {
+            "tx"
+        } else if pubkey is .Some(_) {
+            "account"
+        } else if (hash is .Some(_)) || (address is .Some(_)) {
+            "compressedaccount"
+        } else if epoch is .Some(_) {
+            "epoch"
+        } else {
+            "block"
+        },
+    }
+    if what == "account" || what == "balance" {
+        return account_question(if pubkey is .Some(_) { pubkey } else { address })
+    }
+    if what == "epoch" || what == "validators" { return .Epoch { epoch, limit: first_u64_of(first, "limit") } }
+    if what == "block" || what == "blockhash" { return .Block { slot, kind: what } }
+    if what == "tx" || what == "transaction" { return tx_question(sig) }
+    if what == "compressed" || what == "compressedaccount" || what == "zk" {
+        return .Refused { why: "Ask getCompressedAccountProof for the proof of a compressed account" }
+    }
+    .Refused { why: "Unsupported proof type: use block, tx, account, compressedAccount, or epoch" }
+}

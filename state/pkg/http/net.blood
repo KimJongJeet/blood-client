@@ -1,0 +1,571 @@
+/// TCP and Unix Domain Socket HTTP/1.1 client & non-blocking/blocking server helpers
+/// built purely on Blood's `std.sys.Net` and `std.sys.Unix`.
+namespace http
+
+pub const DEFAULT_TCP_TIMEOUT_SEC: i64 = 10
+pub const MAX_KEEPALIVE_REQUESTS: u64 = 10_000
+priv const IO_CHUNK_BYTES: u64 = 16_384
+
+// ---------------------------------------------------------------------------
+// Low-level Socket I/O Helpers
+// ---------------------------------------------------------------------------
+
+/// Result of a single non-blocking socket read attempt.
+@derive(Copy, Eq)
+pub enum NbRead {
+    Bytes(u64)
+    WouldBlock
+    Eof
+}
+
+/// Result of a single non-blocking socket write attempt.
+@derive(Copy, Eq)
+pub enum NbWrite {
+    Bytes(u64)
+    WouldBlock
+}
+
+priv fn io_err(e: std.sys.IoError) -> HttpError {
+    if e.kind is .BrokenPipe | .UnexpectedEof {
+        return HttpError.Closed
+    }
+    HttpError.Io { msg: e.path.clone() }
+}
+
+/// Non-blocking read of up to `max_bytes` from `fd` into `buf`.
+pub fn nb_read_into(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_bytes: u64) -> NbRead needs { std.sys.Net } fails { HttpError } {
+    if max_bytes == 0 { return .Bytes(0) }
+    try {
+        let got = std.sys.Net.recv_upto(fd, mut buf, max_bytes)?
+        if got == 0 { .Eof } else { .Bytes(got) }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .WouldBlock { return .WouldBlock }
+            fail io_err(std.sys.IoError { kind, path })
+        },
+    }
+}
+
+/// Non-blocking write of `buf[from..]` to `fd`.
+pub fn nb_write_from(fd: std.os.Fd, buf: std.bytes.Bytes, from: u64) -> NbWrite needs { std.sys.Net } fails { HttpError } {
+    if from >= buf.len() { return .Bytes(0) }
+    let n = try {
+        std.sys.Net.send_from(fd, buf, from)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .WouldBlock { return .WouldBlock }
+            fail io_err(std.sys.IoError { kind, path })
+        },
+    }
+    if n == 0 { fail HttpError.Closed }
+    .Bytes(n)
+}
+
+/// Writes every byte of `data` to `fd` (blocking socket).
+pub fn write_all_fd(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { HttpError } {
+    if data.is_empty() { return }
+    let tx = std.bytes.Bytes.from_vec(data.to_vec())
+    let sent: u64 = 0
+    while sent < tx.len() {
+        let n = try {
+            std.sys.Net.send_from(fd, tx, sent)?
+        } catch {
+            e => fail io_err(e),
+        }
+        if n == 0 { fail HttpError.Closed }
+        sent += n
+    }
+}
+
+priv fn saturating_buf_cap(max_body: u64) -> u64 {
+    let overhead = MAX_HEADER_BYTES + 65_536
+    if max_body > std.u64.MAX - overhead { std.u64.MAX } else { max_body + overhead }
+}
+
+/// Reads and parses one HTTP/1.1 request from blocking socket `fd`, preserving any pipelined
+/// trailing bytes in `inbox` for the next call. Returns `.None` on clean EOF before any new
+/// request bytes arrive.
+pub fn read_http_request_fd(
+    fd: std.os.Fd,
+    mut inbox: std.bytes.Bytes,
+    peer_ip: str,
+    max_body: u64,
+) -> Option<HttpRequest> needs { std.sys.Net } fails { HttpError } {
+    let max_buf = saturating_buf_cap(max_body)
+    loop {
+        if !inbox.is_empty() {
+            if parse_http_request(inbox.view_of(), max_body)? is .Some((req, consumed)) {
+                inbox.consume(consumed)
+                req.peer_ip = peer_ip.clone()
+                return .Some(move req)
+            }
+        }
+        if inbox.len() >= max_buf {
+            fail HttpError.BodyTooLarge { limit: max_body }
+        }
+        let want = std.num.min(IO_CHUNK_BYTES, max_buf - inbox.len())
+        let got = try {
+            std.sys.Net.recv_upto(fd, mut inbox, want)?
+        } catch {
+            e => fail io_err(e),
+        }
+        if got == 0 {
+            if inbox.is_empty() { return .None }
+            fail HttpError.Malformed { msg: "unexpected EOF mid-HTTP request" }
+        }
+    }
+}
+
+/// Reads and parses one complete HTTP/1.1 response from blocking socket `fd`.
+pub fn read_http_response_fd(fd: std.os.Fd, max_body: u64) -> HttpResponse needs { std.sys.Net } fails { HttpError } {
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let max_buf = saturating_buf_cap(max_body)
+    loop {
+        if !inbox.is_empty() {
+            if parse_http_response(inbox.view_of(), max_body)? is .Some((resp, _)) {
+                return resp
+            }
+        }
+        if inbox.len() >= max_buf {
+            fail HttpError.BodyTooLarge { limit: max_body }
+        }
+        let want = std.num.min(IO_CHUNK_BYTES, max_buf - inbox.len())
+        let got = try {
+            std.sys.Net.recv_upto(fd, mut inbox, want)?
+        } catch {
+            e => fail io_err(e),
+        }
+        if got == 0 {
+            if inbox.is_empty() { fail HttpError.Closed }
+            return parse_http_response_eof(inbox.view_of(), max_body)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking Per-Connection State Machine (`HttpConn`)
+// ---------------------------------------------------------------------------
+
+/// Non-blocking HTTP/1.1 connection state suitable for epoll/kqueue event loops.
+pub struct HttpConn {
+    pub peer_ip: str
+    pub is_unix: bool
+    pub max_body: u64
+    pub requests_served: u64
+    pub keep_alive: bool
+    pub closed: bool
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    sent: u64
+}
+
+pub fn HttpConn.new(peer_ip: str, is_unix: bool, max_body: u64) -> HttpConn {
+    HttpConn {
+        peer_ip: peer_ip.clone()
+        is_unix
+        max_body
+        requests_served: 0
+        keep_alive: true
+        closed: false
+        inbox: std.bytes.Bytes.new()
+        outbox: std.bytes.Bytes.new()
+        sent: 0
+    }
+}
+
+pub fn HttpConn.has_pending_write(c: HttpConn) -> bool {
+    c.sent < c.outbox.len()
+}
+
+/// Drains available non-blocking bytes from `fd` into `c.inbox`.
+pub fn HttpConn.nb_read(mut c: HttpConn, fd: std.os.Fd) -> NbRead needs { std.sys.Net } fails { HttpError } {
+    let max_buf = saturating_buf_cap(c.max_body)
+    let total: u64 = 0
+    for _ in 0..16 {
+        if c.inbox.len() >= max_buf {
+            fail HttpError.BodyTooLarge { limit: c.max_body }
+        }
+        let want = std.num.min(IO_CHUNK_BYTES, max_buf - c.inbox.len())
+        match nb_read_into(fd, mut c.inbox, want)? {
+            .Bytes(n) => total += n,
+            .WouldBlock => return if total > 0 { .Bytes(total) } else { .WouldBlock },
+            .Eof => {
+                c.closed = true
+                return if total > 0 { .Bytes(total) } else { .Eof }
+            },
+        }
+    }
+    .Bytes(total)
+}
+
+/// Parses the next complete pipelined HTTP/1.1 request currently buffered in `c.inbox`.
+pub fn HttpConn.next_request(mut c: HttpConn) -> Option<HttpRequest> fails { HttpError } {
+    if c.inbox.is_empty() { return .None }
+    let .Some((req, consumed)) = parse_http_request(c.inbox.view_of(), c.max_body)? else {
+        return .None
+    }
+    c.inbox.consume(consumed)
+    c.requests_served += 1
+    let ka = req.keep_alive && c.requests_served < MAX_KEEPALIVE_REQUESTS
+    c.keep_alive = ka
+    req.keep_alive = ka
+    req.peer_ip = c.peer_ip.clone()
+    .Some(move req)
+}
+
+/// Encodes and appends `resp` to `c.outbox`.
+pub fn HttpConn.enqueue_response(mut c: HttpConn, resp: HttpResponse, keep_alive: bool) {
+    let wire = encode_http_response(resp, keep_alive)
+    c.outbox.push_bytes(wire)
+}
+
+/// Flushes buffered response bytes to non-blocking `fd`.
+pub fn HttpConn.nb_write(mut c: HttpConn, fd: std.os.Fd) -> NbWrite needs { std.sys.Net } fails { HttpError } {
+    let total: u64 = 0
+    while c.sent < c.outbox.len() {
+        match nb_write_from(fd, c.outbox, c.sent)? {
+            .Bytes(n) => {
+                c.sent += n
+                total += n
+            },
+            .WouldBlock => return if total > 0 { .Bytes(total) } else { .WouldBlock },
+        }
+    }
+    c.outbox.clear()
+    c.sent = 0
+    .Bytes(total)
+}
+
+// ---------------------------------------------------------------------------
+// TCP & Unix Domain Socket HTTP/1.1 Client
+// ---------------------------------------------------------------------------
+
+priv fn resolve_ip_addr(host: str, port: u16) -> std.sys.SocketAddr fails { HttpError } {
+    if host == "localhost" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    try {
+        std.sys.SocketAddr.parse_ip(host, port)?
+    } catch {
+        std.Malformed { .. } => fail HttpError.Io { msg: "host must be an IPv4/IPv6 literal or localhost" },
+    }
+}
+
+priv fn validate_outgoing_request(method: str, path: str, headers: [(str, str)]) fails { HttpError } {
+    if !is_valid_header_name(method) {
+        fail HttpError.Malformed { msg: "invalid HTTP client method token" }
+    }
+    let pb: [u8] = path
+    for b in pb {
+        if b <= 0x20 || b == 0x7f {
+            fail HttpError.Malformed { msg: "invalid character in HTTP client path" }
+        }
+    }
+    for (k, v) in headers {
+        if !is_valid_header_name(k) || !is_valid_header_value(v) {
+            fail HttpError.Malformed { msg: "invalid HTTP client header" }
+        }
+    }
+}
+
+/// Sends an HTTP/1.1 request over TCP to `host:port` and returns the parsed `HttpResponse`.
+pub fn http_client_request(
+    host: str,
+    port: u16,
+    method: str,
+    path: str,
+    body: [u8],
+    extra_headers: Vec<(str, str)>,
+    max_body: u64,
+) -> HttpResponse needs { std.sys.Net } fails { HttpError } {
+    validate_outgoing_request(method, path, extra_headers)?
+    let addr = resolve_ip_addr(host, port)?
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: DEFAULT_TCP_TIMEOUT_SEC, nsec: 0 }))?
+    } catch {
+        e => fail io_err(e),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let wire = encode_http_request(method, host, port, path, extra_headers, body, false)
+    write_all_fd(fd, wire)?
+    read_http_response_fd(fd, max_body)?
+}
+
+/// Sends an HTTP/1.1 `GET` request over TCP to `host:port`.
+pub fn http_client_get(
+    host: str,
+    port: u16,
+    path: str,
+    extra_headers: Vec<(str, str)>,
+) -> HttpResponse needs { std.sys.Net } fails { HttpError } {
+    http_client_request(host, port, "GET", path, [], extra_headers, DEFAULT_MAX_BODY_BYTES)?
+}
+
+/// Sends an HTTP/1.1 `POST` request with `body` over TCP to `host:port`.
+pub fn http_client_post(
+    host: str,
+    port: u16,
+    path: str,
+    body: [u8],
+    extra_headers: Vec<(str, str)>,
+) -> HttpResponse needs { std.sys.Net } fails { HttpError } {
+    http_client_request(host, port, "POST", path, body, extra_headers, DEFAULT_MAX_BODY_BYTES)?
+}
+
+/// Sends an HTTP/1.1 request over a Unix domain stream socket at `socket_path`.
+pub fn http_unix_request(
+    socket_path: str,
+    method: str,
+    path: str,
+    body: [u8],
+    extra_headers: Vec<(str, str)>,
+    max_body: u64,
+) -> HttpResponse needs { std.sys.Net, std.sys.Unix } fails { HttpError } {
+    validate_outgoing_request(method, path, extra_headers)?
+    let fd = try {
+        std.sys.Unix.connect(socket_path)?
+    } catch {
+        e => fail io_err(e),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let wire = encode_http_request_host(method, "localhost", path, extra_headers, body, false)
+    write_all_fd(fd, wire)?
+    read_http_response_fd(fd, max_body)?
+}
+
+/// Sends an HTTP/1.1 `GET` request over a Unix domain socket.
+pub fn http_unix_get(
+    socket_path: str,
+    path: str,
+    extra_headers: Vec<(str, str)>,
+) -> HttpResponse needs { std.sys.Net, std.sys.Unix } fails { HttpError } {
+    http_unix_request(socket_path, "GET", path, [], extra_headers, DEFAULT_MAX_BODY_BYTES)?
+}
+
+/// Sends an HTTP/1.1 `POST` request with `body` over a Unix domain socket.
+pub fn http_unix_post(
+    socket_path: str,
+    path: str,
+    body: [u8],
+    extra_headers: Vec<(str, str)>,
+) -> HttpResponse needs { std.sys.Net, std.sys.Unix } fails { HttpError } {
+    http_unix_request(socket_path, "POST", path, body, extra_headers, DEFAULT_MAX_BODY_BYTES)?
+}
+
+// ---------------------------------------------------------------------------
+// TCP & Unix Domain Socket HTTP/1.1 Server (`HttpServer`)
+// ---------------------------------------------------------------------------
+
+priv fn try_send_error_response(fd: std.os.Fd, status: u16, body: [u8]) -> bool needs { std.sys.Net } fails { HttpError } {
+    let err_resp = HttpResponse.json(status, body.to_vec())
+    try {
+        write_all_fd(fd, encode_http_response(err_resp, false))?
+        true
+    } catch {
+        HttpError.Io { .. } | HttpError.Closed => false,
+        _ => ?,
+    }
+}
+
+/// Serves all HTTP/1.1 requests on an accepted connection `fd` (supporting keep-alive and
+/// pipelining up to `MAX_KEEPALIVE_REQUESTS`) until `Connection: close`, clean EOF, or error.
+/// Returns the number of requests served on this connection.
+pub fn serve_conn_once(
+    fd: std.os.Fd,
+    peer_ip: str,
+    max_body: u64,
+    handler: HttpRequest -> HttpResponse,
+) -> u64 needs { std.sys.Net } fails { HttpError } {
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let served: u64 = 0
+    while served < MAX_KEEPALIVE_REQUESTS {
+        let req_opt = try {
+            read_http_request_fd(fd, mut inbox, peer_ip, max_body)?
+        } catch {
+            HttpError.BodyTooLarge { .. } => {
+                let _ = try_send_error_response(fd, 413, b"{\"error\":\"body too large\"}")?
+                return served
+            },
+            HttpError.FrameTooLarge { .. } => {
+                let _ = try_send_error_response(fd, 431, b"{\"error\":\"request headers too large\"}")?
+                return served
+            },
+            HttpError.Malformed { .. } => {
+                let _ = try_send_error_response(fd, 400, b"{\"error\":\"malformed http request\"}")?
+                return served
+            },
+            e => fail e,
+        }
+        let .Some(req) = req_opt else { break }
+        let want_ka = req.keep_alive && (served + 1 < MAX_KEEPALIVE_REQUESTS)
+        let resp = handler(req)
+        let wire = encode_http_response(resp, want_ka)
+        write_all_fd(fd, wire)?
+        served += 1
+        if !want_ka { break }
+    }
+    served
+}
+
+/// HTTP/1.1 listener supporting both TCP (`bind_tcp`) and Unix domain sockets (`bind_unix`).
+/// Close cleanly with `defer HttpServer.close(move server)` (or `server.close()`).
+pub struct HttpServer {
+    priv raw_fd: i32
+    pub port: u16
+    pub max_body: u64
+    pub is_unix: bool
+    pub unix_path: str
+}
+
+/// Binds a TCP HTTP/1.1 listener on `host:port` (pass `port = 0` for an OS-assigned ephemeral port).
+pub fn HttpServer.bind_tcp(host: str, port: u16, max_body: u64) -> HttpServer needs { std.sys.Net } fails { HttpError } {
+    let addr = resolve_ip_addr(host, port)?
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 })?
+    } catch {
+        e => fail io_err(e),
+    }
+    let actual_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail io_err(e)
+        },
+    }
+    HttpServer {
+        raw_fd: std.os.into_raw(move listener)
+        port: actual_port
+        max_body
+        is_unix: false
+        unix_path: ""
+    }
+}
+
+/// Binds a Unix domain stream socket HTTP/1.1 listener at `path`.
+pub fn HttpServer.bind_unix(path: str, max_body: u64) -> HttpServer needs { std.sys.Unix } fails { HttpError } {
+    let listener = try {
+        std.sys.Unix.listen(path, 128)?
+    } catch {
+        e => fail io_err(e),
+    }
+    HttpServer {
+        raw_fd: std.os.into_raw(move listener)
+        port: 0
+        max_body
+        is_unix: true
+        unix_path: path.clone()
+    }
+}
+
+/// Switches the underlying listener between non-blocking (`on = true`) and blocking (`on = false`).
+pub fn HttpServer.set_nonblocking(s: HttpServer, on: bool) needs { std.sys.Net } fails { HttpError } {
+    if s.raw_fd < 0 { fail HttpError.Closed }
+    let f = std.os.from_raw(s.raw_fd)
+    let res: Result<(), HttpError> = try {
+        std.sys.Net.set_nonblocking(f, on)?
+        .Ok(())
+    } catch {
+        e => .Err(io_err(e)),
+    }
+    let _ = std.os.into_raw(move f)
+    match res {
+        .Ok(_) => (),
+        .Err(err) => fail err,
+    }
+}
+
+/// Accepts one connection non-blockingly, returning `.None` if no client is queued.
+pub fn HttpServer.accept_nonblocking(s: HttpServer) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Unix } fails { HttpError } {
+    if s.raw_fd < 0 { fail HttpError.Closed }
+    let f = std.os.from_raw(s.raw_fd)
+    let res: Result<Option<std.os.Fd>, HttpError> = try {
+        let fd = if s.is_unix {
+            let c = std.sys.Unix.accept(f)?
+            try {
+                std.sys.Net.set_nonblocking(c, true)?
+            } catch {
+                e => {
+                    std.sys.Net.close_quiet(move c)
+                    fail e
+                },
+            }
+            c
+        } else {
+            std.sys.Net.accept_nonblocking(f)?
+        }
+        .Ok(.Some(move fd))
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .WouldBlock { .Ok(.None) } else { .Err(io_err(std.sys.IoError { kind, path })) }
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    match move res {
+        .Ok(opt) => opt,
+        .Err(err) => fail err,
+    }
+}
+
+/// Accepts one connection blockingly.
+pub fn HttpServer.accept_blocking(s: HttpServer) -> std.os.Fd needs { std.sys.Net, std.sys.Unix } fails { HttpError } {
+    if s.raw_fd < 0 { fail HttpError.Closed }
+    let f = std.os.from_raw(s.raw_fd)
+    let res: Result<std.os.Fd, HttpError> = try {
+        let c = if s.is_unix {
+            std.sys.Unix.accept(f)?
+        } else {
+            std.sys.Net.accept(f)?
+        }
+        .Ok(move c)
+    } catch {
+        e => .Err(io_err(e)),
+    }
+    let _ = std.os.into_raw(move f)
+    match move res {
+        .Ok(c) => c,
+        .Err(err) => fail err,
+    }
+}
+
+/// Accepts one client connection, serves its HTTP/1.1 request(s) via `handler`, and closes the client fd.
+/// Returns the number of requests served on that connection.
+pub fn HttpServer.serve_once(
+    s: HttpServer,
+    handler: HttpRequest -> HttpResponse,
+) -> u64 needs { std.sys.Net, std.sys.Unix } fails { HttpError } {
+    let client = s.accept_blocking()?
+    defer std.sys.Net.close_quiet(move client)
+    let peer = if s.is_unix { "unix" } else { "127.0.0.1" }
+    serve_conn_once(client, peer, s.max_body, handler)?
+}
+
+/// Accepts one client connection using only shareable `std.sys.Net` (usable inside `fork` tasks
+/// for both TCP and Unix stream listeners).
+pub fn HttpServer.serve_once_net(
+    s: HttpServer,
+    handler: HttpRequest -> HttpResponse,
+) -> u64 needs { std.sys.Net } fails { HttpError } {
+    if s.raw_fd < 0 { fail HttpError.Closed }
+    let f = std.os.from_raw(s.raw_fd)
+    let res: Result<std.os.Fd, HttpError> = try {
+        .Ok(std.sys.Net.accept(f)?)
+    } catch {
+        e => .Err(io_err(e)),
+    }
+    let _ = std.os.into_raw(move f)
+    let client = match move res {
+        .Ok(c) => c,
+        .Err(err) => fail err,
+    }
+    defer std.sys.Net.close_quiet(move client)
+    let peer = if s.is_unix { "unix" } else { "127.0.0.1" }
+    serve_conn_once(client, peer, s.max_body, handler)?
+}
+
+/// Closes the server's underlying listening socket cleanly.
+pub fn HttpServer.close(move s: HttpServer) needs { std.sys.Net } {
+    if s.raw_fd < 0 { return }
+    let f = std.os.from_raw(s.raw_fd)
+    std.sys.Net.close_quiet(move f)
+}

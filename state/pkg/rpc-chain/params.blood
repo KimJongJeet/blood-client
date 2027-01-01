@@ -1,0 +1,1017 @@
+/// Shared JSON helpers, strict parameter validation, commitment & deadline slot resolution,
+/// chain walking helpers, token amount formatting, and raw-block Zstd frame encoding.
+namespace rpc_chain
+
+priv const MAINNET_BANK_SLOT: u64 = 487_769_720
+priv const MAINNET_BANK_HEIGHT: u64 = 465_768_600
+priv const MAX_BACKSCAN_SLOTS: u64 = 65_536
+
+@derive(Copy, Eq)
+pub enum CommitmentLevel {
+    Processed
+    Confirmed
+    Finalized
+}
+
+@derive(Copy, Eq)
+pub struct AnswerSlot {
+    pub slot: u64
+    pub finalized: bool
+    pub min_context_slot: Option<u64>
+}
+
+pub fn AnswerSlot.check(a: AnswerSlot) -> AnswerSlot fails { ChainRpcError } {
+    if a.min_context_slot is .Some(min_s) {
+        if a.slot < min_s {
+            let data: codec.JsonValue = .Object([("contextSlot", .Uint(a.slot))])
+            fail ChainRpcError {
+                code: ERR_MIN_CONTEXT_SLOT,
+                message: "Minimum context slot has not been reached",
+                data: .Some(move data),
+            }
+        }
+    }
+    a
+}
+
+@derive(Copy, Eq)
+pub enum BlockhashAge {
+    Blocks { count: u64 }
+    Older
+    Unknown
+}
+
+// ============================================================================
+// JSON Value Construction & Cloning Helpers
+// ============================================================================
+
+pub fn json_clone(v: codec.JsonValue) -> codec.JsonValue {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(i) => .Int(i),
+        .Uint(u) => .Uint(u),
+        .Float(f) => .Float(f),
+        .Str(s) => .Str(s.clone()),
+        .Array(xs) => {
+            let out: Vec<codec.JsonValue> = Vec.with_capacity(xs.len())
+            for i in 0u64..xs.len() {
+                out.push(json_clone(xs[i]))
+            }
+            .Array(move out)
+        },
+        .Object(fields) => {
+            let out: Vec<(str, codec.JsonValue)> = Vec.with_capacity(fields.len())
+            for i in 0u64..fields.len() {
+                out.push((fields[i].0.clone(), json_clone(fields[i].1)))
+            }
+            .Object(move out)
+        },
+    }
+}
+
+pub fn json_get_cloned(v: codec.JsonValue, key: str) -> Option<codec.JsonValue> {
+    match v {
+        .Object(fields) => {
+            for i in 0u64..fields.len() {
+                if fields[i].0 == key {
+                    return .Some(json_clone(fields[i].1))
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn json_at_cloned(v: codec.JsonValue, index: u64) -> Option<codec.JsonValue> {
+    match v {
+        .Array(items) => {
+            if index < items.len() {
+                .Some(json_clone(items[index]))
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn json_is_object(v: codec.JsonValue) -> bool {
+    v is .Object(_)
+}
+
+pub fn json_is_array(v: codec.JsonValue) -> bool {
+    v is .Array(_)
+}
+
+pub fn json_array_len(v: codec.JsonValue) -> Option<u64> {
+    match v {
+        .Array(xs) => .Some(xs.len()),
+        _ => .None,
+    }
+}
+
+pub fn json_last_cloned(v: codec.JsonValue) -> Option<codec.JsonValue> {
+    match v {
+        .Array(xs) => {
+            if xs.is_empty() {
+                .None
+            } else {
+                .Some(json_clone(xs[xs.len() - 1]))
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn json_opt_u64(v: Option<u64>) -> codec.JsonValue {
+    match v {
+        .Some(n) => .Uint(n),
+        .None => .Null,
+    }
+}
+
+pub fn json_opt_i64(v: Option<i64>) -> codec.JsonValue {
+    match v {
+        .Some(n) => .Int(n),
+        .None => .Null,
+    }
+}
+
+pub fn json_opt_str(v: Option<str>) -> codec.JsonValue {
+    match v {
+        .Some(s) => .Str(s.clone()),
+        .None => .Null,
+    }
+}
+
+pub fn rpc_context_json(slot: u64) -> codec.JsonValue {
+    .Object([
+        ("apiVersion", .Str(RPC_API_VERSION)),
+        ("slot", .Uint(slot)),
+    ])
+}
+
+pub fn rpc_context_value(slot: u64, value: codec.JsonValue) -> codec.JsonValue {
+    .Object([
+        ("context", rpc_context_json(slot)),
+        ("value", json_clone(value)),
+    ])
+}
+
+priv fn rpc_context_value_move(slot: u64, move value: codec.JsonValue) -> codec.JsonValue {
+    .Object([
+        ("context", rpc_context_json(slot)),
+        ("value", move value),
+    ])
+}
+
+pub fn json_parse_str(s: str) -> Option<codec.JsonValue> {
+    let bytes = std.bytes.of_str(s)
+    let res = try codec.json_parse(bytes.view_of())
+    match res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+pub fn missing_slots_json(first: u64, last: u64) -> codec.JsonValue {
+    .Object([
+        ("firstMissingSlot", .Uint(first)),
+        ("lastMissingSlot", .Uint(last)),
+    ])
+}
+
+/// Parses an optional JSON-encoded transaction error string back into a `JsonValue` (`Null` if `.None`).
+pub fn err_option_to_json(err: Option<str>) -> codec.JsonValue {
+    match err {
+        .None => .Null,
+        .Some(s) => {
+            match json_parse_str(s) {
+                .Some(v) => v,
+                .None => .Str(s.clone()),
+            }
+        },
+    }
+}
+
+/// Formats a plain SPL `UiTokenAmount` object matching `state/src/rpc/units.rs::Units::plain(decimals).json(amount)`.
+pub fn token_amount_json(amount: u64, decimals: u8) -> codec.JsonValue {
+    let text = codec.format_ui_amount_string(amount, decimals)
+    let ui_amount: codec.JsonValue = if amount == 0 {
+        .Uint(0)
+    } else if decimals <= 19 {
+        let div: u64 = 1
+        let d: u8 = 0
+        while d < decimals {
+            div = div * 10
+            d += 1
+        }
+        .Float(amount.to_f64() / div.to_f64())
+    } else {
+        .Null
+    }
+    .Object([
+        ("amount", .Str(codec.format_u64(amount))),
+        ("decimals", .Uint(decimals.to_u64())),
+        ("uiAmount", move ui_amount),
+        ("uiAmountString", .Str(move text)),
+    ])
+}
+
+// ============================================================================
+// Strict Parameter Parsing & Validation (`-32602` on wrong type, NEVER default)
+// ============================================================================
+
+pub fn no_params(params: codec.JsonValue, method: str) fails { ChainRpcError } {
+    match params {
+        .Null => {},
+        .Array(xs) => {
+            if !xs.is_empty() {
+                fail ChainRpcError.params("${method} does not accept parameters")
+            }
+        },
+        _ => fail ChainRpcError.params("${method} does not accept parameters"),
+    }
+}
+
+pub fn validate_optional_config_arg(params: codec.JsonValue, index: u64) fails { ChainRpcError } {
+    match json_at_cloned(params, index) {
+        .None => {},
+        .Some(.Null) => {},
+        .Some(.Object(_)) => {},
+        .Some(_) => fail ChainRpcError.params("Optional config parameter must be an object"),
+    }
+}
+
+pub fn slot_param(params: codec.JsonValue, index: u64, msg: str) -> u64 fails { ChainRpcError } {
+    let .Some(val) = json_at_cloned(params, index) else {
+        fail ChainRpcError.params(msg)
+    }
+    let .Some(n) = val.as_u64() else {
+        fail ChainRpcError.params(msg)
+    }
+    n
+}
+
+pub fn parse_commitment_from_value(cfg: Option<codec.JsonValue>) -> CommitmentLevel fails { ChainRpcError } {
+    let .Some(val) = cfg else {
+        return .Confirmed
+    }
+    if val is .Null {
+        return .Confirmed
+    }
+    if !(val is .Object(_)) {
+        fail ChainRpcError.params("Optional config parameter must be an object")
+    }
+    let .Some(cval) = json_get_cloned(val, "commitment") else {
+        return .Confirmed
+    }
+    if cval is .Null {
+        return .Confirmed
+    }
+    let .Some(cs) = cval.as_str() else {
+        fail ChainRpcError.params("Unsupported commitment level; expected processed, confirmed, or finalized")
+    }
+    if cs == "processed" || cs == "recent" {
+        return .Processed
+    }
+    if cs == "confirmed" || cs == "single" || cs == "singleGossip" {
+        return .Confirmed
+    }
+    if cs == "finalized" || cs == "root" || cs == "max" {
+        return .Finalized
+    }
+    fail ChainRpcError.params("Unsupported commitment level; expected processed, confirmed, or finalized")
+}
+
+pub fn commitment_param(params: codec.JsonValue, index: u64) -> CommitmentLevel fails { ChainRpcError } {
+    validate_optional_config_arg(params, index)?
+    parse_commitment_from_value(json_at_cloned(params, index))?
+}
+
+pub fn parse_min_context_slot_from_config(cfg: Option<codec.JsonValue>) -> Option<u64> fails { ChainRpcError } {
+    let .Some(val) = cfg else {
+        return .None
+    }
+    if !(val is .Object(_)) {
+        return .None
+    }
+    let .Some(mv) = json_get_cloned(val, "minContextSlot") else {
+        return .None
+    }
+    if mv is .Null {
+        return .None
+    }
+    let .Some(n) = mv.as_u64() else {
+        fail ChainRpcError.params("minContextSlot must be a non-negative integer")
+    }
+    .Some(n)
+}
+
+pub fn word_param(
+    cfg: Option<codec.JsonValue>,
+    name: str,
+    default_val: str,
+    known: [str],
+) -> str fails { ChainRpcError } {
+    let .Some(c) = cfg else {
+        return default_val.clone()
+    }
+    let .Some(val) = json_get_cloned(c, name) else {
+        return default_val.clone()
+    }
+    if val is .Null {
+        return default_val.clone()
+    }
+    let .Some(word) = val.as_str() else {
+        fail ChainRpcError.params("${name} must be a string")
+    }
+    for k in known {
+        if k == word {
+            return word
+        }
+    }
+    let allowed = std.bytes.Bytes.new()
+    for i in 0u64..known.len() {
+        if i > 0 { allowed.push_str(", ") }
+        allowed.push_str(known[i])
+    }
+    let allowed_s = std.bytes.Bytes.into_str(move allowed) ?? ""
+    fail ChainRpcError.params("Unknown ${name} ${word}, expected one of ${allowed_s}")
+}
+
+pub fn signature_param(val: Option<codec.JsonValue>) -> Option<codec.Signature> fails { ChainRpcError } {
+    let .Some(v) = val else {
+        return .None
+    }
+    if v is .Null {
+        return .None
+    }
+    let .Some(s) = v.as_str() else {
+        fail ChainRpcError.params("Invalid transaction signature")
+    }
+    let parsed = try codec.sig_from_base58(s)
+    match parsed {
+        .Ok(sig) => .Some(sig),
+        .Err(_) => fail ChainRpcError.params("Invalid transaction signature"),
+    }
+}
+
+pub fn pubkey_param(val: Option<codec.JsonValue>, msg: str) -> codec.Key fails { ChainRpcError } {
+    let .Some(v) = val else {
+        fail ChainRpcError.params(msg)
+    }
+    let .Some(s) = v.as_str() else {
+        fail ChainRpcError.params(msg)
+    }
+    let parsed = try codec.key_from_base58(s)
+    match parsed {
+        .Ok(k) => k,
+        .Err(_) => fail ChainRpcError.params(msg),
+    }
+}
+
+pub fn opt_pubkey_from_str(s: str) -> Option<codec.Key> {
+    let parsed = try codec.key_from_base58(s)
+    match parsed {
+        .Ok(k) => .Some(k),
+        .Err(_) => .None,
+    }
+}
+
+pub fn opt_sig_from_str(s: str) -> Option<codec.Signature> {
+    let parsed = try codec.sig_from_base58(s)
+    match parsed {
+        .Ok(sig) => .Some(sig),
+        .Err(_) => .None,
+    }
+}
+
+pub fn parse_bool_option(cfg: Option<codec.JsonValue>, name: str, default_val: bool) -> bool fails { ChainRpcError } {
+    let .Some(c) = cfg else {
+        return default_val
+    }
+    let .Some(v) = json_get_cloned(c, name) else {
+        return default_val
+    }
+    if v is .Null {
+        return default_val
+    }
+    let .Some(b) = v.as_bool() else {
+        fail ChainRpcError.params("${name} must be a boolean")
+    }
+    b
+}
+
+pub fn include_unverified_param(params: codec.JsonValue) -> bool fails { ChainRpcError } {
+    validate_optional_config_arg(params, 1)?
+    parse_bool_option(json_at_cloned(params, 1), "includeUnverified", false)?
+}
+
+/// Extracts a base58 Solana address from `params[0]` (array) or any of `keys` in an object `params` / `params[0]`.
+pub fn extract_address_param(params: codec.JsonValue, keys: [str]) -> Option<str> {
+    match params {
+        .Array(xs) => {
+            if xs.is_empty() {
+                return .None
+            }
+            match xs[0] {
+                .Str(s) => {
+                    let trimmed = s.trim()
+                    if opt_pubkey_from_str(trimmed) is .Some(_) {
+                        .Some(trimmed.clone())
+                    } else {
+                        .None
+                    }
+                },
+                .Object(_) => extract_address_from_obj(xs[0], keys),
+                _ => .None,
+            }
+        },
+        .Object(_) => extract_address_from_obj(params, keys),
+        _ => .None,
+    }
+}
+
+priv fn extract_address_from_obj(obj: codec.JsonValue, keys: [str]) -> Option<str> {
+    for k in keys {
+        if json_get_cloned(obj, k) is .Some(.Str(s)) {
+            let trimmed = s.trim()
+            if opt_pubkey_from_str(trimmed) is .Some(_) {
+                return .Some(trimmed.clone())
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Slot, Finalized, and Deadline Resolution (`docs/rpc.md` Sections 1 & 3)
+// ============================================================================
+
+/// Returns the newest known chain slot `T` (`max(hist.tip_slot, exact.tip_slot, exact.exact_slot, bank_state.slot)`).
+pub fn resolve_tip_slot(
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> u64 {
+    let h_tip = hist.tip_slot()
+    if h_tip > 0 {
+        return h_tip
+    }
+    let e_tip = std.num.max(exact.tip_slot, exact.exact_slot)
+    if e_tip > 0 {
+        return e_tip
+    }
+    bank_state.slot
+}
+
+/// Returns the authoritative finalized slot (`max(min(votor_finalized, tip), tip.saturating_sub(32))`
+/// when `tip > 0`, else `votor_finalized`), delegating directly to `resolve_finalized_slot_votor`.
+pub fn resolve_finalized_slot(tip: u64, ctx: ChainContext) -> u64 {
+    resolve_finalized_slot_votor(tip, ctx.votor_finalized_slot)
+}
+
+pub fn chain_slot_for(
+    commitment: CommitmentLevel,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> u64 {
+    let tip = resolve_tip_slot(hist, exact, bank_state)
+    if commitment == .Finalized {
+        resolve_finalized_slot(tip, ctx)
+    } else {
+        tip
+    }
+}
+
+pub fn answer_slot(
+    params: codec.JsonValue,
+    index: u64,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> AnswerSlot fails { ChainRpcError } {
+    let commitment = commitment_param(params, index)?
+    let min_cs = parse_min_context_slot_from_config(json_at_cloned(params, index))?
+    let slot = chain_slot_for(commitment, hist, exact, bank_state, ctx)
+    let a = AnswerSlot {
+        slot,
+        finalized: commitment == .Finalized,
+        min_context_slot: min_cs,
+    }
+    a.check()?
+}
+
+/// Lowers `slot` to `hist.deadline_slot()` (the last slot up to which all results are known,
+/// lagged behind `settled_slot` by the head-start window) so senders never hear "expired" before "landed".
+pub fn at_deadline(hist: history.HistoryStore, slot: u64) -> u64 {
+    let d = hist.deadline_slot()
+    if d == 0 { slot } else { std.num.min(slot, d) }
+}
+
+pub fn deadline_answer_slot(
+    params: codec.JsonValue,
+    index: u64,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> AnswerSlot fails { ChainRpcError } {
+    let a = answer_slot(params, index, hist, exact, bank_state, ctx)?
+    let lowered = AnswerSlot {
+        slot: at_deadline(hist, a.slot),
+        finalized: a.finalized,
+        min_context_slot: a.min_context_slot,
+    }
+    lowered.check()?
+}
+
+/// Zero-clone commitment parser operating directly on a borrowed JSON value.
+priv fn parse_commitment_view(val: codec.JsonValue) -> CommitmentLevel fails { ChainRpcError } {
+    if val is .Null {
+        return .Confirmed
+    }
+    if !(val is .Object(_)) {
+        fail ChainRpcError.params("Optional config parameter must be an object")
+    }
+    let .Some(cval) = val.get_field_view("commitment") else {
+        return .Confirmed
+    }
+    if cval is .Null {
+        return .Confirmed
+    }
+    let .Some(cs) = cval.as_str() else {
+        fail ChainRpcError.params("Unsupported commitment level; expected processed, confirmed, or finalized")
+    }
+    if cs == "processed" || cs == "recent" {
+        return .Processed
+    }
+    if cs == "confirmed" || cs == "single" || cs == "singleGossip" {
+        return .Confirmed
+    }
+    if cs == "finalized" || cs == "root" || cs == "max" {
+        return .Finalized
+    }
+    fail ChainRpcError.params("Unsupported commitment level; expected processed, confirmed, or finalized")
+}
+
+/// Zero-clone `minContextSlot` parser operating directly on a borrowed JSON value.
+priv fn parse_min_context_slot_view(val: codec.JsonValue) -> Option<u64> fails { ChainRpcError } {
+    if !(val is .Object(_)) {
+        return .None
+    }
+    let .Some(mv) = val.get_field_view("minContextSlot") else {
+        return .None
+    }
+    if mv is .Null {
+        return .None
+    }
+    let .Some(n) = mv.as_u64() else {
+        fail ChainRpcError.params("minContextSlot must be a non-negative integer")
+    }
+    .Some(n)
+}
+
+/// Zero-clone signature parser operating directly on a borrowed JSON value.
+priv fn signature_param_view(v: codec.JsonValue) -> Option<codec.Signature> fails { ChainRpcError } {
+    if v is .Null {
+        return .None
+    }
+    let .Some(s) = v.as_str() else {
+        fail ChainRpcError.params("Invalid transaction signature")
+    }
+    let parsed = try codec.sig_from_base58(s)
+    match parsed {
+        .Ok(sig) => .Some(sig),
+        .Err(_) => fail ChainRpcError.params("Invalid transaction signature"),
+    }
+}
+
+/// Zero-clone pubkey parser operating directly on a borrowed JSON value.
+priv fn pubkey_param_view(v: codec.JsonValue, msg: str) -> codec.Key fails { ChainRpcError } {
+    let .Some(s) = v.as_str() else {
+        fail ChainRpcError.params(msg)
+    }
+    let parsed = try codec.key_from_base58(s)
+    match parsed {
+        .Ok(k) => k,
+        .Err(_) => fail ChainRpcError.params(msg),
+    }
+}
+
+/// Zero-clone optional boolean parser operating directly on a borrowed config object.
+priv fn parse_bool_field_view(cfg: codec.JsonValue, name: str, default_val: bool) -> bool fails { ChainRpcError } {
+    let .Some(v) = cfg.get_field_view(name) else {
+        return default_val
+    }
+    if v is .Null {
+        return default_val
+    }
+    let .Some(b) = v.as_bool() else {
+        fail ChainRpcError.params("${name} must be a boolean")
+    }
+    b
+}
+
+/// Global `minContextSlot` pre-check run before dispatch (matches `state/src/rpc/chain.rs::check_min_context_slot`).
+/// Uses zero-clone view access so large parameter arrays (e.g. 256 signatures) are never cloned.
+pub fn check_global_min_context_slot(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) fails { ChainRpcError } {
+    match params {
+        .Array(xs) => {
+            if xs.is_empty() {
+                return
+            }
+            let last = xs[xs.len() - 1]
+            let .Some(min_slot) = parse_min_context_slot_view(last)? else {
+                return
+            }
+            // Invalid commitment is reported by the method itself.
+            let comm_res = try parse_commitment_view(last)
+            let .Ok(commitment) = comm_res else {
+                return
+            }
+            let slot = chain_slot_for(commitment, hist, exact, bank_state, ctx)
+            let a = AnswerSlot {
+                slot,
+                finalized: commitment == .Finalized,
+                min_context_slot: .Some(min_slot),
+            }
+            let _ = a.check()?
+        },
+        _ => {},
+    }
+}
+
+/// Translates `tap.ExactRefusal` to Solana JSON-RPC `-32016` / `-32008` / `-32603`.
+pub fn exact_refusal_to_rpc_err(err: tap.ExactRefusal, exact: tap.ExactState, tip: u64) -> ChainRpcError {
+    match err {
+        .NoSnapshot => ChainRpcError.new(ERR_NO_SNAPSHOT, "No snapshot"),
+        .MinContextSlot { context_slot } => ChainRpcError {
+            code: ERR_MIN_CONTEXT_SLOT,
+            message: "Minimum context slot has not been reached",
+            data: .Some(.Object([("contextSlot", .Uint(context_slot))])),
+        },
+        .StaleExact { exact_slot, tip: stale_tip } => ChainRpcError {
+            code: ERR_MIN_CONTEXT_SLOT,
+            message: "account state stale pending full SVM replay",
+            data: .Some(.Object([
+                ("exactSlot", .Uint(exact_slot)),
+                ("tip", .Uint(stale_tip)),
+            ])),
+        },
+        .AccountInDoubt { key, last_exact_slot: _ } => ChainRpcError {
+            code: ERR_MIN_CONTEXT_SLOT,
+            message: "account state stale pending full SVM replay",
+            data: .Some(.Object([
+                ("staleAccounts", .Array([.Str(codec.key_to_base58(key))])),
+                ("exactSlot", .Uint(exact.exact_slot)),
+                ("tip", .Uint(std.num.max(tip, exact.exact_slot))),
+            ])),
+        },
+        .NotYet { what } => ChainRpcError.new(ERR_INTERNAL_ERROR, what),
+    }
+}
+
+// ============================================================================
+// Chain Walking, Height-at-Most, and Blockhash Age Helpers
+// ============================================================================
+
+/// Returns `(slot, parent_slot, blockhash, block_time)` for the newest canonical block at `slot`
+/// or below it using ONLY in-RAM `ChainState` metadata (zero `bodies.bin` / Zstd disk reads).
+pub fn find_canonical_meta_at_or_below(
+    hist: history.HistoryStore,
+    slot: u64,
+) -> Option<(u64, u64, codec.Key, Option<i64>)> {
+    let tip = hist.tip_slot()
+    if tip == 0 && (hist.blockhash_at(0) is .None) {
+        return .None
+    }
+    let cur = std.num.min(slot, tip)
+    let floor = hist.first_available_slot()
+    if cur < floor {
+        return .None
+    }
+    let scanned: u64 = 0
+    while cur >= floor && scanned < MAX_BACKSCAN_SLOTS {
+        if hist.block_meta_at(cur) is .Some((ps, bh, bt)) {
+            return .Some((cur, ps, bh, bt))
+        }
+        if cur == 0 || cur == floor {
+            break
+        }
+        cur -= 1
+        scanned += 1
+    }
+    if slot < tip && hist.blockhash_at(tip) is .Some(_) {
+        let walk = tip
+        let hops: u64 = 0
+        while walk > slot && hops < MAX_BACKSCAN_SLOTS {
+            let .Some((ps, _, _)) = hist.block_meta_at(walk) else { break }
+            if ps >= walk {
+                break
+            }
+            if ps <= slot {
+                if hist.block_meta_at(ps) is .Some((aps, abh, abt)) {
+                    return .Some((ps, aps, abh, abt))
+                }
+                break
+            }
+            walk = ps
+            hops += 1
+        }
+    }
+    .None
+}
+
+/// Returns the newest canonical block at `slot` or below it (scanning down to `first_available_slot`).
+pub fn find_canonical_block_at_or_below(
+    mut hist: history.HistoryStore,
+    slot: u64,
+) -> Option<history.StoredBlockRecord> needs { std.sys.Fs } fails { ChainRpcError } {
+    let tip = hist.tip_slot()
+    if tip == 0 && (hist.blockhash_at(0) is .None) {
+        return .None
+    }
+    let cur = std.num.min(slot, tip)
+    let floor = hist.first_available_slot()
+    if cur < floor {
+        return .None
+    }
+    let scanned: u64 = 0
+    while cur >= floor && scanned < MAX_BACKSCAN_SLOTS {
+        if hist.blockhash_at(cur) is .Some(_) {
+            let blk = try { hist.get_block(cur)? } catch {
+                e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+            }
+            if blk is .Some(b) {
+                return .Some(b)
+            }
+        }
+        if cur == 0 || cur == floor {
+            break
+        }
+        cur -= 1
+        scanned += 1
+    }
+    // If a skipped gap wider than `MAX_BACKSCAN_SLOTS` separates `slot` from its ancestor,
+    // follow canonical `parent_slot` links backwards from `tip` to jump across the gap.
+    if slot < tip && hist.blockhash_at(tip) is .Some(_) {
+        let walk = tip
+        let hops: u64 = 0
+        while walk > slot && hops < MAX_BACKSCAN_SLOTS {
+            let blk_opt = try { hist.get_block(walk)? } catch {
+                e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+            }
+            let .Some(b) = blk_opt else { break }
+            if b.parent_slot >= walk {
+                break
+            }
+            if b.parent_slot <= slot {
+                if hist.blockhash_at(b.parent_slot) is .Some(_) {
+                    let anc = try { hist.get_block(b.parent_slot)? } catch {
+                        e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+                    }
+                    if anc is .Some(ab) {
+                        return .Some(ab)
+                    }
+                }
+                break
+            }
+            walk = b.parent_slot
+            hops += 1
+        }
+    }
+    .None
+}
+
+/// Returns the first canonical slot strictly above `slot`, or `.None`.
+pub fn find_canonical_slot_above(hist: history.HistoryStore, slot: u64) -> Option<u64> {
+    let tip = hist.tip_slot()
+    if tip == 0 || slot >= tip {
+        return .None
+    }
+    // Fast path: handles arbitrarily wide contiguous or skipped-slot gaps in one range query.
+    let range_res = try hist.blocks_in_range(slot + 1, tip, 1)
+    if range_res is .Ok(slots) {
+        if slots.is_empty() {
+            return .None
+        }
+        return .Some(slots[0])
+    }
+    // Fallback across a missing-block hole or damaged volume.
+    let cur = slot + 1
+    let scanned: u64 = 0
+    while cur <= tip && scanned < MAX_BACKSCAN_SLOTS {
+        if hist.blockhash_at(cur) is .Some(_) {
+            return .Some(cur)
+        }
+        if cur == tip {
+            break
+        }
+        cur += 1
+        scanned += 1
+    }
+    .None
+}
+
+/// Exact height of `slot`, or upper bound `(known_height + (slot - known_slot))` after a hole
+/// (matches `state/src/height.rs::block_height_at_most` so `getLatestBlockhash` never gives up too early).
+pub fn block_height_at_most(
+    hist: history.HistoryStore,
+    slot: u64,
+    bank_state: bank.BankManifest,
+) -> Option<u64> {
+    if hist.block_height_at(slot) is .Some(h) {
+        return .Some(h)
+    }
+    let best_slot: u64 = 0
+    let best_height: u64 = 0
+    let found = false
+
+    // Candidate 1: `bank_state` manifest anchor if `<= slot`.
+    if bank_state.slot > 0 && bank_state.block_height > 0 && bank_state.slot <= slot {
+        best_slot = bank_state.slot
+        best_height = bank_state.block_height
+        found = true
+    }
+
+    // Candidate 2: scan backwards from `slot` to find the newest block with known height.
+    let tip = hist.tip_slot()
+    let floor = hist.first_available_slot()
+    if tip > 0 {
+        let cur = std.num.min(slot, tip)
+        let scanned: u64 = 0
+        while cur >= floor && scanned < MAX_BACKSCAN_SLOTS {
+            if hist.block_height_at(cur) is .Some(h) {
+                if !found || cur > best_slot {
+                    best_slot = cur
+                    best_height = h
+                    found = true
+                }
+                break
+            }
+            if cur == 0 || cur == floor {
+                break
+            }
+            cur -= 1
+            scanned += 1
+        }
+    }
+
+    // Candidate 3: known mainnet bank lower bound if `slot >= MAINNET_BANK_SLOT`.
+    if slot >= MAINNET_BANK_SLOT && (!found || MAINNET_BANK_SLOT > best_slot) {
+        best_slot = MAINNET_BANK_SLOT
+        best_height = MAINNET_BANK_HEIGHT
+        found = true
+    }
+
+    if found {
+        .Some(best_height.saturating_add(slot - best_slot))
+    } else {
+        .None
+    }
+}
+
+/// Evaluates how old `target_hash` is relative to `at_slot`, checking `at_slot`, up to `max_blocks`
+/// ancestors along `parent_slot`, and any recorded blocks strictly above `at_slot` (which have age 0).
+/// Matches `state/src/height.rs::blockhash_age`.
+pub fn check_blockhash_age(
+    mut hist: history.HistoryStore,
+    target_hash: codec.Key,
+    at_slot: u64,
+    max_blocks: u64,
+) -> BlockhashAge needs { std.sys.Fs } fails { ChainRpcError } {
+    let .Some((newest_slot, _, _, _)) = find_canonical_meta_at_or_below(hist, at_slot) else {
+        return .Unknown
+    }
+
+    // Check all recorded blocks strictly above `newest_slot` up to `tip` (no 500k truncation).
+    let tip = hist.tip_slot()
+    let is_missing = false
+    if tip > newest_slot {
+        let later_res = try hist.blocks_in_range(newest_slot + 1, tip, std.u64.MAX)
+        match later_res {
+            .Ok(later_slots) => {
+                for ls in later_slots {
+                    if hist.blockhash_at(ls) == .Some(target_hash) {
+                        return .Blocks { count: 0 }
+                    }
+                }
+            },
+            .Err(_) => {
+                // Hole above `newest_slot`: still check recorded blocks near tip for exact match,
+                // and mark `is_missing = true` so unknown hashes are refused rather than called invalid.
+                is_missing = true
+                let cur = tip
+                let scanned: u64 = 0
+                while cur > newest_slot && scanned < MAX_BACKSCAN_SLOTS {
+                    if hist.blockhash_at(cur) == .Some(target_hash) {
+                        return .Blocks { count: 0 }
+                    }
+                    cur -= 1
+                    scanned += 1
+                }
+            },
+        }
+    }
+
+    // Walk backwards from `newest_slot` along `parent_slot` up to `max_blocks` using O(1)
+    // in-memory canonical chain index (zero disk/zstd reads on `isBlockhashValid`/`getFeeForMessage`).
+    let cur_slot = newest_slot
+    let age: u64 = 0
+    while age <= max_blocks {
+        let .Some(cur_bh) = hist.blockhash_at(cur_slot) else {
+            return .Unknown
+        }
+        if cur_bh == target_hash {
+            return .Blocks { count: age }
+        }
+        if age == max_blocks {
+            break
+        }
+        let .Some(parent_s) = hist.parent_slot_at(cur_slot) else {
+            return .Unknown
+        }
+        if parent_s >= cur_slot {
+            return .Unknown
+        }
+        cur_slot = parent_s
+        age += 1
+    }
+
+    if is_missing { .Unknown } else { .Older }
+}
+
+/// Counts canonical blocks strictly above `slot`, capped at `max_count` (`MAX_CONFIRMATIONS = 31`).
+pub fn count_canonical_blocks_above(hist: history.HistoryStore, slot: u64, max_count: u64) -> u64 {
+    let tip = hist.tip_slot()
+    if tip <= slot || max_count == 0 {
+        return 0
+    }
+    let range_res = try hist.blocks_in_range(slot + 1, tip, max_count)
+    match range_res {
+        .Ok(slots) => slots.len(),
+        .Err(_) => {
+            // Across a hole, count known recorded canonical slots up to `max_count`.
+            let count: u64 = 0
+            let cur = slot + 1
+            let scanned: u64 = 0
+            while cur <= tip && count < max_count && scanned < MAX_BACKSCAN_SLOTS {
+                if hist.blockhash_at(cur) is .Some(_) {
+                    count += 1
+                }
+                if cur == tip { break }
+                cur += 1
+                scanned += 1
+            }
+            count
+        },
+    }
+}
+
+/// Encodes `raw` as a valid RFC 8878 Zstandard frame using uncompressed raw blocks
+/// (supported by every Zstd decoder, used for `base64+zstd` transaction encoding without FFI).
+pub fn encode_zstd_raw_frame(raw: [u8]) -> Vec<u8> {
+    let max_blk: u64 = 131_072
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    // Zstd magic number: 0xFD2FB528 LE
+    out.push_u32_le(0xFD2F_B528u32)
+    // Frame_Header_Descriptor: Single_Segment_Flag=1 (0x20), FCS_Field_Size=2 (4-byte u32, 0x80) -> 0xA0
+    out.push_byte(0xA0u8)
+    out.push_u32_le(raw.len().to_u32())
+
+    if raw.is_empty() {
+        // Last_Block=1, Block_Type=0 (Raw), Block_Size=0
+        out.push_byte(1u8)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let rem = raw.len() - pos
+        let chunk = if rem > max_blk { max_blk } else { rem }
+        let is_last: u32 = if pos + chunk >= raw.len() { 1u32 } else { 0u32 }
+        // 3-byte LE block header: bit 0 = Last_Block, bits 1..2 = Block_Type (0=Raw), bits 3..23 = Block_Size
+        let hdr: u32 = is_last | (chunk.to_u32() << 3)
+        out.push_byte((hdr & 0xffu32).to_u8())
+        out.push_byte(((hdr >> 8) & 0xffu32).to_u8())
+        out.push_byte(((hdr >> 16) & 0xffu32).to_u8())
+        out.push_bytes(raw[pos..pos + chunk])
+        pos += chunk
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

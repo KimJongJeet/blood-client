@@ -1,0 +1,404 @@
+/// Locked `BBLS` v1 binary Alpenglow Votor epoch validator set codec and SIMD-0357 ranking.
+///
+/// Wire format:
+///   Header (17B): `"BBLS"[4] | ver[1]=1 | epoch[8 LE] | count[4 LE]`
+///   Body (`count` x 120B): `vote_pubkey[32] | node_pubkey[32] | stake[8 LE] | bls_pubkey[48]`
+/// Ordered in exact SIMD-0357 / Agave `BLSPubkeyToRankMap` order: `stake DESC, bls_pubkey ASC`.
+namespace bank
+
+@derive(Copy, Eq, Hash, Ord)
+priv struct BlsKey48 {
+    bytes: [u8; 48]
+}
+
+@derive(Eq)
+priv struct RankedBlsEntry {
+    vote_pubkey: codec.Key
+    node_pubkey: codec.Key
+    stake: u64
+    bls_pubkey: [u8; 48]
+}
+
+priv fn cmp_bls_48(a: [u8; 48], b: [u8; 48]) -> Ordering {
+    for i in 0..48 {
+        if a[i] < b[i] { return Ordering.Less }
+        if a[i] > b[i] { return Ordering.Greater }
+    }
+    Ordering.Equal
+}
+
+/// Filters, deduplicates, enforces unique BLS-key and node-key rules (Agave `BLSPubkeyToRankMap::new`),
+/// and sorts validators in exact SIMD-0357 stake-rank order (`stake DESC, bls_pubkey ASC`).
+priv fn rank_bls_entries(validators: [EpochVoteStake]) -> Vec<RankedBlsEntry> {
+    let eligible: Vec<RankedBlsEntry> = Vec.with_capacity(validators.len())
+    for i in 0..validators.len() {
+        let v = validators[i]
+        if v.stake == 0 || is_zero_key(v.vote_pubkey) || is_zero_key(v.node_pubkey) {
+            continue
+        }
+        let .Some(bls) = v.bls_pubkey else { continue }
+        if is_zero_48(bls) { continue }
+        eligible.push(RankedBlsEntry {
+            vote_pubkey: v.vote_pubkey,
+            node_pubkey: v.node_pubkey,
+            stake: v.stake,
+            bls_pubkey: bls,
+        })
+    }
+    if eligible.is_empty() { return [] }
+
+    // Deduplicate identical vote_pubkey entries, keeping highest stake (matching EpochBlsSet::new)
+    // and tie-breaking deterministically on (bls_pubkey ASC, node_pubkey ASC).
+    eligible.sort_unstable_by { a, b =>
+        let kc = cmp_key(a.vote_pubkey, b.vote_pubkey)
+        if kc != Ordering.Equal {
+            kc
+        } else if b.stake < a.stake {
+            Ordering.Less
+        } else if b.stake > a.stake {
+            Ordering.Greater
+        } else {
+            let bc = cmp_bls_48(a.bls_pubkey, b.bls_pubkey)
+            if bc != Ordering.Equal {
+                bc
+            } else {
+                cmp_key(a.node_pubkey, b.node_pubkey)
+            }
+        }
+    }
+
+    let dedup: Vec<RankedBlsEntry> = Vec.with_capacity(eligible.len())
+    for cur in move eligible {
+        if dedup.is_empty() || dedup[dedup.len() - 1].vote_pubkey != cur.vote_pubkey {
+            dedup.push(move cur)
+        }
+    }
+
+    let n = dedup.len()
+    let keep: Vec<bool> = Vec.filled(n, true)
+
+    // Exclude any validator whose bls_pubkey occurs more than once among eligible validators.
+    let by_bls: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { by_bls.push(i) }
+    by_bls.sort_unstable_by { a, b => cmp_bls_48(dedup[a].bls_pubkey, dedup[b].bls_pubkey) }
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n && cmp_bls_48(dedup[by_bls[i]].bls_pubkey, dedup[by_bls[j]].bls_pubkey) == Ordering.Equal {
+            j += 1
+        }
+        if j - i > 1 {
+            for k in i..j { keep[by_bls[k]] = false }
+        }
+        i = j
+    }
+
+    // Exclude any validator whose node_pubkey occurs more than once among eligible validators
+    // (evaluated against the full deduplicated set simultaneously, matching Agave).
+    let by_node: Vec<u64> = Vec.with_capacity(n)
+    for idx in 0..n { by_node.push(idx) }
+    by_node.sort_unstable_by { a, b => cmp_key(dedup[a].node_pubkey, dedup[b].node_pubkey) }
+    i = 0
+    while i < n {
+        let j = i + 1
+        while j < n && dedup[by_node[i]].node_pubkey == dedup[by_node[j]].node_pubkey {
+            j += 1
+        }
+        if j - i > 1 {
+            for k in i..j { keep[by_node[k]] = false }
+        }
+        i = j
+    }
+
+    let ranked: Vec<RankedBlsEntry> = Vec.with_capacity(n)
+    let idx: u64 = 0
+    for item in move dedup {
+        if keep[idx] { ranked.push(move item) }
+        idx += 1
+    }
+
+    // Exact SIMD-0357 rank order: stake DESC, tie-break bls_pubkey ASC.
+    ranked.sort_unstable_by { a, b =>
+        if b.stake != a.stake {
+            if b.stake < a.stake { Ordering.Less } else { Ordering.Greater }
+        } else {
+            cmp_bls_48(a.bls_pubkey, b.bls_pubkey)
+        }
+    }
+
+    if ranked.len() > MAX_VOTE_ACCOUNTS {
+        ranked.truncate(MAX_VOTE_ACCOUNTS)
+    }
+    ranked
+}
+
+/// Returns the ranked SIMD-0357 `EpochVoteStake` list together with its deterministic
+/// 32-byte `epoch_validator_set_root` in a single ranking pass.
+pub fn rank_epoch_bls_validators_with_root(
+    epoch: u64,
+    validators: [EpochVoteStake],
+) -> (Vec<EpochVoteStake>, [u8; 32]) {
+    let entries = rank_bls_entries(validators)
+    let root = compute_root_from_ranked(epoch, entries.view_of())
+    let out: Vec<EpochVoteStake> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        out.push(EpochVoteStake {
+            vote_pubkey: entries[i].vote_pubkey,
+            node_pubkey: entries[i].node_pubkey,
+            stake: entries[i].stake,
+            bls_pubkey: .Some(entries[i].bls_pubkey),
+        })
+    }
+    (move out, root)
+}
+
+/// Returns the ranked SIMD-0357 `EpochVoteStake` list (each guaranteed to have a non-zero BLS pubkey).
+pub fn rank_epoch_bls_validators(validators: [EpochVoteStake]) -> Vec<EpochVoteStake> {
+    let entries = rank_bls_entries(validators)
+    let out: Vec<EpochVoteStake> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        out.push(EpochVoteStake {
+            vote_pubkey: entries[i].vote_pubkey,
+            node_pubkey: entries[i].node_pubkey,
+            stake: entries[i].stake,
+            bls_pubkey: .Some(entries[i].bls_pubkey),
+        })
+    }
+    out
+}
+
+priv fn compute_root_from_ranked(epoch: u64, ranked: [RankedBlsEntry]) -> [u8; 32] {
+    if ranked.is_empty() {
+        let empty_buf = std.bytes.Bytes.with_capacity(28)
+        empty_buf.push_bytes(b"BLOOD_VOTOR_EMPTY_V1")
+        empty_buf.push_u64_le(epoch)
+        return std.crypto.sha256(empty_buf.view_of())
+    }
+
+    let level: Vec<[u8; 32]> = Vec.with_capacity(ranked.len())
+    let leaf_buf = std.bytes.Bytes.with_capacity(152)
+    for rank in 0..ranked.len() {
+        leaf_buf.clear()
+        leaf_buf.push_byte(0u8)
+        leaf_buf.push_bytes(b"BLOOD_VOTOR_VAL_V1")
+        leaf_buf.push_u64_le(epoch)
+        leaf_buf.push_u32_le(rank.to_u32())
+        leaf_buf.push_bytes(ranked[rank].vote_pubkey.bytes)
+        leaf_buf.push_bytes(ranked[rank].node_pubkey.bytes)
+        leaf_buf.push_u64_le(ranked[rank].stake)
+        leaf_buf.push_bytes(ranked[rank].bls_pubkey)
+        level.push(std.crypto.sha256(leaf_buf.view_of()))
+    }
+
+    let node_buf = std.bytes.Bytes.with_capacity(84)
+    while level.len() > 1 {
+        let above: Vec<[u8; 32]> = Vec.with_capacity((level.len() + 1) / 2)
+        let i: u64 = 0
+        while i < level.len() {
+            let left = level[i]
+            let right = if i + 1 < level.len() { level[i + 1] } else { left }
+            node_buf.clear()
+            node_buf.push_byte(1u8)
+            node_buf.push_bytes(b"BLOOD_VOTOR_NODE_V1")
+            node_buf.push_bytes(left)
+            node_buf.push_bytes(right)
+            above.push(std.crypto.sha256(node_buf.view_of()))
+            i += 2
+        }
+        level = move above
+    }
+    level[0]
+}
+
+/// Computes the deterministic 32-byte SHA-256 Merkle root (`epoch_validator_set_root`) over
+/// SIMD-0357 stake-ranked validators for `epoch` (matching `state/src/manifest.rs`).
+pub fn compute_epoch_validator_set_root(epoch: u64, validators: [EpochVoteStake]) -> [u8; 32] {
+    let ranked = rank_bls_entries(validators)
+    compute_root_from_ranked(epoch, ranked.view_of())
+}
+
+priv fn encode_bbls_v1_from_ranked(epoch: u64, ranked: [RankedBlsEntry]) -> Vec<u8> {
+    let count = ranked.len()
+    let out = std.bytes.Bytes.with_capacity(BBLS_HEADER_LEN + count * BBLS_RECORD_LEN)
+    out.push_bytes(BBLS_MAGIC)
+    out.push_byte(BBLS_VERSION)
+    out.push_u64_le(epoch)
+    out.push_u32_le(count.to_u32())
+
+    for i in 0..count {
+        out.push_bytes(ranked[i].vote_pubkey.bytes)
+        out.push_bytes(ranked[i].node_pubkey.bytes)
+        out.push_u64_le(ranked[i].stake)
+        out.push_bytes(ranked[i].bls_pubkey)
+    }
+    out.into_vec()
+}
+
+priv fn encode_bbls_v1_impl(epoch: u64, validators: [EpochVoteStake]) -> Vec<u8> {
+    let ranked = rank_bls_entries(validators)
+    encode_bbls_v1_from_ranked(epoch, ranked.view_of())
+}
+
+priv fn decode_bbls_v1_impl(raw: [u8]) -> (u64, Vec<EpochVoteStake>) fails { BankError } {
+    if raw.len() < BBLS_HEADER_LEN {
+        fail BankError.MalformedBbls { msg: "BBLS v1 frame truncated" }
+    }
+    if !raw[0..4].eq(BBLS_MAGIC) {
+        fail BankError.MalformedBbls { msg: "invalid BBLS magic" }
+    }
+    if raw[4] != BBLS_VERSION {
+        fail BankError.MalformedBbls { msg: "unsupported BBLS version" }
+    }
+    let epoch = std.bytes.load_u64_le(raw, 5)
+    let count = std.bytes.load_u32_le(raw, 13).to_u64()
+    if count > MAX_VOTE_ACCOUNTS {
+        fail BankError.MalformedBbls { msg: "BBLS v1 validator count exceeds maximum" }
+    }
+    let .Some(body_bytes) = checked_mul(count, BBLS_RECORD_LEN) else {
+        fail BankError.MalformedBbls { msg: "BBLS v1 body length overflow" }
+    }
+    let .Some(expected) = checked_add(BBLS_HEADER_LEN, body_bytes) else {
+        fail BankError.MalformedBbls { msg: "BBLS v1 frame length overflow" }
+    }
+    if raw.len() != expected {
+        fail BankError.MalformedBbls { msg: "BBLS v1 frame length mismatch" }
+    }
+
+    let out: Vec<EpochVoteStake> = Vec.with_capacity(count)
+    let seen_votes: std.BTreeSet<codec.Key> = std.BTreeSet.new()
+    let seen_nodes: std.BTreeSet<codec.Key> = std.BTreeSet.new()
+    let seen_bls: std.BTreeSet<BlsKey48> = std.BTreeSet.new()
+    let total_stake: u64 = 0
+    let prev_stake: u64 = 0
+    let prev_bls: [u8; 48] = [0u8; 48]
+    let pos = BBLS_HEADER_LEN
+    for idx in 0..count {
+        let vote_pubkey = copy_key(raw, pos)
+        let node_pubkey = copy_key(raw, pos + 32)
+        let stake = std.bytes.load_u64_le(raw, pos + 64)
+        let bls_pubkey = copy_48(raw, pos + 72)
+        pos += BBLS_RECORD_LEN
+
+        if is_zero_key(vote_pubkey) || is_zero_key(node_pubkey) {
+            fail BankError.MalformedBbls { msg: "BBLS v1 validator pubkeys must be non-zero" }
+        }
+        if stake == 0 {
+            fail BankError.MalformedBbls { msg: "BBLS v1 validator stake must be positive" }
+        }
+        if is_zero_48(bls_pubkey) {
+            fail BankError.MalformedBbls { msg: "BBLS v1 validator BLS pubkey must be non-zero" }
+        }
+        if !seen_votes.insert(vote_pubkey) {
+            fail BankError.MalformedBbls { msg: "BBLS v1 duplicate vote_pubkey" }
+        }
+        if !seen_nodes.insert(node_pubkey) {
+            fail BankError.MalformedBbls { msg: "BBLS v1 duplicate node_pubkey" }
+        }
+        if !seen_bls.insert(BlsKey48 { bytes: bls_pubkey }) {
+            fail BankError.MalformedBbls { msg: "BBLS v1 duplicate bls_pubkey" }
+        }
+        if idx > 0 {
+            let order_ok = prev_stake > stake
+                || (prev_stake == stake && cmp_bls_48(prev_bls, bls_pubkey) == Ordering.Less)
+            if !order_ok {
+                fail BankError.MalformedBbls { msg: "BBLS v1 validators must be sorted in SIMD-0357 order (stake DESC, bls_pubkey ASC)" }
+            }
+        }
+        let .Some(next_total) = checked_add(total_stake, stake) else {
+            fail BankError.MalformedBbls { msg: "BBLS v1 total stake overflow" }
+        }
+        total_stake = next_total
+        prev_stake = stake
+        prev_bls = bls_pubkey
+
+        out.push(EpochVoteStake {
+            vote_pubkey,
+            node_pubkey,
+            stake,
+            bls_pubkey: .Some(bls_pubkey),
+        })
+    }
+    (epoch, move out)
+}
+
+/// Magic bytes for the chain-frozen epoch BLS root marker (`eblf` in `state/src/db.rs`).
+pub const BBLS_FROZEN_MAGIC: [u8; 4] = b"EBLF"
+pub const BBLS_FROZEN_VERSION: u8 = 1
+pub const BBLS_FROZEN_LEN: u64 = 45
+
+@derive(Copy, Eq, Ord)
+priv struct FrozenStakeTriple {
+    vote_pubkey: codec.Key
+    node_pubkey: codec.Key
+    stake: u64
+}
+
+/// Encodes a 45-byte chain-frozen epoch BLS root marker (`"EBLF"[4] | ver[1]=1 | epoch[8 LE] | root[32]`).
+pub fn encode_frozen_bls_marker(epoch: u64, root: [u8; 32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(BBLS_FROZEN_LEN)
+    out.push_bytes(BBLS_FROZEN_MAGIC)
+    out.push_byte(BBLS_FROZEN_VERSION)
+    out.push_u64_le(epoch)
+    out.push_bytes(root)
+    out.into_vec()
+}
+
+/// Decodes and validates a 45-byte chain-frozen epoch BLS root marker.
+pub fn decode_frozen_bls_marker(raw: [u8]) -> (u64, [u8; 32]) fails { BankError } {
+    if raw.len() != BBLS_FROZEN_LEN {
+        fail BankError.MalformedBbls { msg: "frozen BLS marker length mismatch" }
+    }
+    if !raw[0..4].eq(BBLS_FROZEN_MAGIC) {
+        fail BankError.MalformedBbls { msg: "invalid frozen BLS marker magic" }
+    }
+    if raw[4] != BBLS_FROZEN_VERSION {
+        fail BankError.MalformedBbls { msg: "unsupported frozen BLS marker version" }
+    }
+    let epoch = std.bytes.load_u64_le(raw, 5)
+    let root: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        root[i] = raw[13u64 + i]
+    }
+    (epoch, root)
+}
+
+/// Encodes a `BBLS` v1 wire frame together with its canonical `epoch_validator_set_root`
+/// in a single SIMD-0357 ranking pass.
+pub fn encode_bbls_v1_with_root(epoch: u64, validators: [EpochVoteStake]) -> (Vec<u8>, [u8; 32]) {
+    let ranked = rank_bls_entries(validators)
+    let frame = encode_bbls_v1_from_ranked(epoch, ranked.view_of())
+    let root = compute_root_from_ranked(epoch, ranked.view_of())
+    (move frame, root)
+}
+
+/// Returns `true` iff `validators` is non-empty and every validator in `validators` matches an
+/// exact `(vote_pubkey, node_pubkey, stake)` triple in the chain-frozen `frozen_stakes` table.
+pub fn bls_validators_match_frozen_stakes(
+    validators: [EpochVoteStake],
+    frozen_stakes: [(codec.Key, codec.Key, u64)],
+) -> bool {
+    if validators.is_empty() {
+        return false
+    }
+    let set: std.BTreeSet<FrozenStakeTriple> = std.BTreeSet.new()
+    for i in 0u64..frozen_stakes.len() {
+        let row = frozen_stakes[i]
+        let _ = set.insert(FrozenStakeTriple {
+            vote_pubkey: row.0,
+            node_pubkey: row.1,
+            stake: row.2,
+        })
+    }
+    for i in 0u64..validators.len() {
+        let v = validators[i]
+        let probe = FrozenStakeTriple {
+            vote_pubkey: v.vote_pubkey,
+            node_pubkey: v.node_pubkey,
+            stake: v.stake,
+        }
+        if !set.contains(probe) {
+            return false
+        }
+    }
+    true
+}

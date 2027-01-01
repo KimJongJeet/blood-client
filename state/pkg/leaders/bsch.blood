@@ -1,0 +1,253 @@
+/// Adapted from `node/schedule.blood` and `state/src/schedule.rs`.
+///
+/// Locked `BSCH` v1 binary leader schedule frame codec and bounded turn-ring lookup.
+///
+/// Wire layout (little-endian):
+/// - Header (16B): magic `"BSCH"` (4B) | version `1u8` (1B) | flags (1B, bit 0 = strict) |
+///                 epoch (u64 LE, 8B) | count (u16 LE, 2B, in `1..=256`)
+/// - Body (`count * 48B`): turn (u64 LE, > 0) | leader_key ([u8; 32], non-zero) | stake (u64 LE)
+namespace leaders
+
+/// Locked `BSCH` v1 protocol version.
+pub const BSCH_VERSION: u8 = 1
+
+/// `BSCH` v1 header flag bit 0: strict leader verification enabled.
+pub const BSCH_FLAG_STRICT: u8 = 1
+
+/// `BSCH` v1 binary frame header length in bytes.
+pub const BSCH_HEADER_LEN: u64 = 16
+
+/// `BSCH` v1 per-turn record length in bytes (`turn[8] + leader_key[32] + stake[8]`).
+pub const BSCH_RECORD_LEN: u64 = 48
+
+/// Maximum leader turns permitted in one `BSCH` v1 binary frame (256 turns = 1,024 slots).
+pub const BSCH_MAX_RECORDS: u64 = 256
+
+/// Maximum HTTP request body size accepted for `POST /internal/schedule` (64 KiB).
+pub const BSCH_POST_MAX: u64 = 65_536
+
+/// One scheduled 4-slot leader turn (`turn = slot / 4`) with validator identity and active stake.
+@derive(Copy, Eq)
+pub struct ScheduledTurn {
+    pub turn: u64
+    pub key: codec.Key
+    pub stake: u64
+}
+
+/// Stably sorts `(turn, key, stake)` records ascending by `turn` and deduplicates equal turns
+/// keeping the last record (matching `node/schedule.blood::schedule_sort_dedup`).
+priv fn bsch_sort_dedup(mut items: Vec<(u64, codec.Key, u64)>) -> Vec<(u64, codec.Key, u64)> {
+    let i: u64 = 1
+    while i < items.len() {
+        let cur = items[i]
+        let j = i
+        while j > 0 && items[j - 1].0 > cur.0 {
+            items[j] = items[j - 1]
+            j -= 1
+        }
+        items[j] = cur
+        i += 1
+    }
+    let dedup: Vec<(u64, codec.Key, u64)> = Vec.with_capacity(items.len())
+    for item in items {
+        let n = dedup.len()
+        if n > 0 && dedup[n - 1].0 == item.0 {
+            dedup[n - 1] = item
+        } else {
+            dedup.push(item)
+        }
+    }
+    dedup
+}
+
+/// Encodes a locked `BSCH` v1 binary schedule frame with full validation against the wire contract.
+pub fn encode_bsch_v1_checked(
+    epoch: u64,
+    strict: bool,
+    turns: [(u64, codec.Key, u64)],
+) -> Vec<u8> fails { LeadersError } {
+    if turns.is_empty() {
+        fail .InvalidFrame { msg: "BSCH v1 frame requires at least 1 record" }
+    }
+    if turns.len() > BSCH_MAX_RECORDS {
+        fail .InvalidFrame { msg: "BSCH v1 record count exceeds max 256" }
+    }
+
+    let zero_key = codec.Key.zero()
+    let out = std.bytes.Bytes.with_capacity(BSCH_HEADER_LEN + turns.len() * BSCH_RECORD_LEN)
+    out.push_bytes(b"BSCH")
+    out.push_byte(BSCH_VERSION)
+    out.push_byte(if strict { BSCH_FLAG_STRICT } else { 0u8 })
+    out.push_u64_le(epoch)
+    out.push_u16_le(turns.len().to_u16())
+
+    for rec in turns {
+        let (turn, key, stake) = rec
+        if turn == 0 {
+            fail .InvalidFrame { msg: "BSCH v1 turn must be non-zero" }
+        }
+        if key == zero_key {
+            fail .InvalidFrame { msg: "BSCH v1 leader key must be non-zero" }
+        }
+        out.push_u64_le(turn)
+        out.push_bytes(key.bytes)
+        out.push_u64_le(stake)
+    }
+
+    out.into_vec()
+}
+
+/// Encodes a locked `BSCH` v1 binary schedule frame. Returns an empty `Vec<u8>` if validation fails
+/// (0 records, > 256 records, turn == 0, or zero leader key).
+pub fn encode_bsch_v1(epoch: u64, strict: bool, turns: [(u64, codec.Key, u64)]) -> Vec<u8> {
+    if turns.is_empty() || turns.len() > BSCH_MAX_RECORDS {
+        return []
+    }
+    let zero_key = codec.Key.zero()
+    for rec in turns {
+        if rec.0 == 0 || rec.1 == zero_key {
+            return []
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(BSCH_HEADER_LEN + turns.len() * BSCH_RECORD_LEN)
+    out.push_bytes(b"BSCH")
+    out.push_byte(BSCH_VERSION)
+    out.push_byte(if strict { BSCH_FLAG_STRICT } else { 0u8 })
+    out.push_u64_le(epoch)
+    out.push_u16_le(turns.len().to_u16())
+    for rec in turns {
+        out.push_u64_le(rec.0)
+        out.push_bytes(rec.1.bytes)
+        out.push_u64_le(rec.2)
+    }
+    out.into_vec()
+}
+
+/// Decodes and validates a `BSCH` v1 binary schedule frame, rejecting any malformed header, count,
+/// length mismatch, zero turn, or zero leader key. Unsorted or duplicate turns are stably sorted
+/// ascending by `turn` with last-record-wins deduplication (matching `node/schedule.blood`).
+pub fn decode_bsch_v1(raw: [u8]) -> (u64, bool, Vec<(u64, codec.Key, u64)>) fails { LeadersError } {
+    if raw.len() < BSCH_HEADER_LEN || raw.len() > BSCH_POST_MAX {
+        fail .InvalidFrame { msg: "BSCH v1 frame length out of bounds" }
+    }
+    if raw[0] != 0x42 || raw[1] != 0x53 || raw[2] != 0x43 || raw[3] != 0x48 {
+        fail .InvalidFrame { msg: "invalid BSCH magic" }
+    }
+    if raw[4] != BSCH_VERSION {
+        fail .InvalidFrame { msg: "unsupported BSCH version" }
+    }
+
+    let flags = raw[5]
+    let strict = (flags & BSCH_FLAG_STRICT) == BSCH_FLAG_STRICT
+    let epoch = std.bytes.load_u64_le(raw, 6)
+    let count = std.bytes.load_u16_le(raw, 14).to_u64()
+    if count == 0 || count > BSCH_MAX_RECORDS {
+        fail .InvalidFrame { msg: "BSCH v1 record count must be in 1..=256" }
+    }
+    let expected_len = BSCH_HEADER_LEN + count * BSCH_RECORD_LEN
+    if raw.len() != expected_len {
+        fail .InvalidFrame { msg: "BSCH v1 frame byte length mismatch" }
+    }
+
+    let parsed: Vec<(u64, codec.Key, u64)> = Vec.with_capacity(count)
+    let zero_key = codec.Key.zero()
+    let strictly_sorted = true
+    let prev_turn: u64 = 0
+
+    for i in 0u64..count {
+        let off = BSCH_HEADER_LEN + i * BSCH_RECORD_LEN
+        let turn = std.bytes.load_u64_le(raw, off)
+        if turn == 0 {
+            fail .InvalidFrame { msg: "BSCH v1 turn must be non-zero" }
+        }
+        let key = load_key32(raw, off + 8)
+        if key == zero_key {
+            fail .InvalidFrame { msg: "BSCH v1 leader key must be non-zero" }
+        }
+        let stake = std.bytes.load_u64_le(raw, off + 40)
+        if turn <= prev_turn {
+            strictly_sorted = false
+        }
+        prev_turn = turn
+        parsed.push((turn, key, stake))
+    }
+
+    let entries = if strictly_sorted { move parsed } else { bsch_sort_dedup(mut parsed) }
+    (epoch, strict, move entries)
+}
+
+/// Bounded in-memory ring of decoded `BSCH` v1 leader turns supporting O(1) direct lookup on
+/// contiguous windows and O(log n) binary search on gapped schedules (adapted from `node/schedule.blood`).
+pub struct ScheduleRing {
+    pub epoch: u64
+    pub strict: bool
+    pub entries: Vec<ScheduledTurn>
+}
+
+pub fn ScheduleRing.empty() -> ScheduleRing {
+    ScheduleRing { epoch: 0, strict: false, entries: [] }
+}
+
+pub fn ScheduleRing.from_bsch_v1(raw: [u8]) -> ScheduleRing fails { LeadersError } {
+    let (epoch, strict, tuples) = decode_bsch_v1(raw)?
+    let entries: Vec<ScheduledTurn> = Vec.with_capacity(tuples.len())
+    for t in tuples {
+        entries.push(ScheduledTurn { turn: t.0, key: t.1, stake: t.2 })
+    }
+    ScheduleRing { epoch, strict, entries: move entries }
+}
+
+/// Looks up the scheduled leader for `turn` (`slot / 4`), O(1) on contiguous rings and O(log n) on gaps.
+pub fn ScheduleRing.leader_for_turn(r: ScheduleRing, turn: u64) -> Option<ScheduledTurn> {
+    let n = r.entries.len()
+    if n == 0 || turn == 0 {
+        return .None
+    }
+    let first = r.entries[0].turn
+    if turn < first || turn > r.entries[n - 1].turn {
+        return .None
+    }
+    let offset = turn - first
+    if offset < n && r.entries[offset].turn == turn {
+        return .Some(r.entries[offset])
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let mid_turn = r.entries[mid].turn
+        if mid_turn == turn {
+            return .Some(r.entries[mid])
+        }
+        if mid_turn < turn {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Returns up to `count` scheduled turns with `entry.turn >= cur_turn`, ordered ascending by `turn`.
+pub fn ScheduleRing.upcoming(r: ScheduleRing, cur_turn: u64, count: u64) -> Vec<ScheduledTurn> {
+    let n = r.entries.len()
+    if count == 0 || n == 0 {
+        return []
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if r.entries[mid].turn < cur_turn {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let take = std.num.min(count, n - lo)
+    let out: Vec<ScheduledTurn> = Vec.with_capacity(take)
+    for i in lo..(lo + take) {
+        out.push(r.entries[i])
+    }
+    out
+}

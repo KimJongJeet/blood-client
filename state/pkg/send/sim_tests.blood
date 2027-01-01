@@ -1,0 +1,1481 @@
+/// Simulation tests porting `6f3195f`, `030260d`, `811c73b`, and `49de1b7`:
+/// - `signatures_are_checked_where_a_node_checks_them`
+/// - `a_bundle_shows_the_accounts_that_the_caller_asks_for`
+/// - `nothing_is_written_into_the_engine_for_a_simulation`
+/// - Incomplete doubted bundle refusal, `moved: true` refusal, exact-only untouched resolution
+///   (untouched vs block-touched vs `ExactState.lost` doubt), and engine 64-key `POST /state/accounts` pull
+namespace send
+
+priv const SIM_SLOT: u64 = 420_000_007u64
+
+/// Builds a minimal transaction in form `kind`:
+/// - `0`: legacy
+/// - `1`: version 0 (with 0 address table lookups)
+/// - `2`: version 1 (`0x81`, trailing signatures)
+/// Signed by seeds `[1; 32] ..= [signers; 32]` with blockhash `[0x55; 32]`.
+priv fn sim_signed(kind: u8, signers: u8) -> Vec<u8> {
+    let kps: Vec<hash.Ed25519Keypair> = Vec.with_capacity(signers.to_u64())
+    for n in 1u8..(signers + 1u8) {
+        kps.push(make_kp(n))
+    }
+    let blockhash: [u8; 32] = [0x55u8; 32]
+    let msg = std.bytes.Bytes.new()
+    if kind == 0u8 {
+        msg.push_byte(signers)
+        msg.push_byte(0u8)
+        msg.push_byte(0u8)
+        msg.push_byte(signers)
+        for kp in kps { msg.push_bytes(kp.pubkey[0..32]) }
+        msg.push_bytes(blockhash[0..32])
+        msg.push_byte(0u8)
+    } else if kind == 1u8 {
+        msg.push_byte(0x80u8)
+        msg.push_byte(signers)
+        msg.push_byte(0u8)
+        msg.push_byte(0u8)
+        msg.push_byte(signers)
+        for kp in kps { msg.push_bytes(kp.pubkey[0..32]) }
+        msg.push_bytes(blockhash[0..32])
+        msg.push_byte(0u8)
+        msg.push_byte(0u8)
+    } else {
+        msg.push_byte(codec.TX_V1_PREFIX)
+        msg.push_byte(signers)
+        msg.push_byte(0u8)
+        msg.push_byte(0u8)
+        msg.push_byte(0u8)
+        msg.push_byte(0u8)
+        msg.push_byte(0u8)
+        msg.push_byte(0u8)
+        msg.push_bytes(blockhash[0..32])
+        msg.push_byte(0u8)
+        msg.push_byte(signers)
+        for kp in kps { msg.push_bytes(kp.pubkey[0..32]) }
+    }
+    let msg_bytes = msg.into_vec()
+
+    let wire = std.bytes.Bytes.new()
+    if kind == 0u8 || kind == 1u8 {
+        wire.push_byte(signers)
+        for kp in kps {
+            let sig = hash.ed25519_sign(kp, msg_bytes.view_of())
+            wire.push_bytes(sig[0..64])
+        }
+        wire.push_bytes(msg_bytes.view_of())
+    } else {
+        wire.push_bytes(msg_bytes.view_of())
+        for kp in kps {
+            let sig = hash.ed25519_sign(kp, msg_bytes.view_of())
+            wire.push_bytes(sig[0..64])
+        }
+    }
+    wire.into_vec()
+}
+
+priv fn sim_serve_until_stop(
+    server: http.HttpServer,
+    handler: http.HttpRequest -> http.HttpResponse,
+) -> Vec<RecordedReq> needs { std.sys.Net } {
+    let recorded: Vec<RecordedReq> = []
+    for _ in 0..256 {
+        let stop = false
+        let served = try server.serve_once_net({ req =>
+            if req.path == "/__stop" {
+                stop = true
+                return http.HttpResponse.json(200u16, b"{\"stopped\":true}".to_vec())
+            }
+            recorded.push(RecordedReq {
+                method: req.method.clone(),
+                path: req.path.clone(),
+                query: req.query.clone(),
+                send_key: req.header("x-send-key"),
+                jito_auth: req.header(JITO_AUTH_HEADER),
+                body: req.body.clone(),
+            })
+            handler(req)
+        })
+        if served.is_err() || stop { break }
+    }
+    recorded
+}
+
+priv fn sim_req_uri(req: RecordedReq) -> str {
+    if req.query.is_empty() {
+        req.path.clone()
+    } else {
+        "${req.path}?${req.query}"
+    }
+}
+
+priv fn sim_stands_json(lamports: u64) -> codec.JsonValue {
+    codec.JsonValue.Object([
+        ("known", codec.JsonValue.Bool(true)),
+        ("account", codec.JsonValue.Object([
+            ("lamports", codec.JsonValue.Uint(lamports)),
+            ("owner", codec.JsonValue.Str(codec.key_to_base58(codec.SYSTEM_PROGRAM_ID))),
+            ("executable", codec.JsonValue.Bool(false)),
+            ("dataBase64", codec.JsonValue.Str("AQID")),
+        ])),
+    ])
+}
+
+priv fn sim_told_step(step: u64) -> codec.JsonValue {
+    let second = if step == 3u64 {
+        codec.JsonValue.Object([
+            ("known", codec.JsonValue.Bool(true)),
+            ("account", codec.JsonValue.Null),
+        ])
+    } else {
+        sim_stands_json(20u64 + step)
+    }
+    codec.JsonValue.Array([
+        sim_stands_json(10u64 + step),
+        move second,
+        codec.JsonValue.Object([
+            ("known", codec.JsonValue.Bool(false)),
+            ("account", codec.JsonValue.Null),
+        ]),
+    ])
+}
+
+priv fn sim_ran_item(err_val: codec.JsonValue, after_val: codec.JsonValue) -> codec.JsonValue {
+    codec.JsonValue.Object([
+        ("err", clone_json(err_val)),
+        ("logs", codec.JsonValue.Array([])),
+        ("unitsConsumed", codec.JsonValue.Uint(150u64)),
+        ("loadedAccountsDataSize", codec.JsonValue.Uint(99u64)),
+        ("after", clone_json(after_val)),
+    ])
+}
+
+priv fn sim_make_many(from_u8: u8) -> codec.JsonValue {
+    let addrs: Vec<codec.JsonValue> = Vec.with_capacity(51)
+    for n in 0u8..51u8 {
+        let b: [u8; 32] = [from_u8 + n; 32]
+        addrs.push(codec.JsonValue.Str(codec.key_to_base58(codec.Key { bytes: b })))
+    }
+    codec.JsonValue.Object([("addresses", codec.JsonValue.Array(move addrs))])
+}
+
+priv fn sim_mk_row(lamports: u64) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: [],
+    }
+}
+
+priv fn sim_mk_bundle_post_acct(tx_b64: str, addr: str) -> codec.JsonValue {
+    codec.JsonValue.Array([
+        codec.JsonValue.Object([("encodedTransactions", codec.JsonValue.Array([codec.JsonValue.Str(tx_b64.clone())]))]),
+        codec.JsonValue.Object([
+            ("postExecutionAccountsConfigs", codec.JsonValue.Array([
+                codec.JsonValue.Object([("addresses", codec.JsonValue.Array([codec.JsonValue.Str(addr.clone())]))]),
+            ])),
+        ]),
+    ])
+}
+
+priv fn sim_lamports_list(val: codec.JsonValue) -> Option<Vec<Option<u64>>> {
+    let .Array(items) = val else { return .None }
+    let out: Vec<Option<u64>> = Vec.with_capacity(items.len())
+    for item in items {
+        out.push(json_u64_field(item, "lamports"))
+    }
+    .Some(move out)
+}
+
+priv fn sim_assert_lamports_opt_eq(actual: Option<Vec<Option<u64>>>, expected: Option<Vec<Option<u64>>>) {
+    match (actual, expected) {
+        (.None, .None) => {},
+        (.Some(a), .Some(b)) => {
+            assert a.len() == b.len()
+            for i in 0..a.len() {
+                assert a[i] == b[i]
+            }
+        },
+        _ => assert false,
+    }
+}
+
+// ============================================================================
+// 1. Commit `6f3195f`: Signature verification in BOTH simulateTransaction & simulateBundle
+// ============================================================================
+
+test "sim (6f3195f): signatures are checked where a node checks them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let server = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move server)
+        let port = server.port
+
+        let cfg = SendConfig {
+            node_url: "http://127.0.0.1:$port",
+            send_key: "",
+            jito_uuid: "",
+            svm_bin: "",
+        }
+        let store = dummy_store()
+        let exact = tap.ExactState.new(SIM_SLOT, SIM_SLOT)
+
+        let alone_body = "{\"slot\":420000007,\"sure\":true,\"err\":null,\"logs\":[],\"unitsConsumed\":150}"
+        let bundle_body = "{\"slot\":420000007,\"sure\":true,\"results\":[{\"err\":null,\"logs\":[],\"unitsConsumed\":150},{\"err\":null,\"logs\":[],\"unitsConsumed\":150}]}"
+
+        scope {
+            let t = fork {
+                sim_serve_until_stop(server, { req =>
+                    if req.path == "/market/rpc/simulate-bundle" {
+                        return http.HttpResponse.json(200u16, std.bytes.of_str(bundle_body))
+                    }
+                    http.HttpResponse.json(200u16, std.bytes.of_str(alone_body))
+                })
+            }
+
+            let pairs: [(u8, u8); 6] = [
+                (0u8, 1u8),
+                (0u8, 2u8),
+                (1u8, 1u8),
+                (1u8, 3u8),
+                (2u8, 1u8),
+                (2u8, 2u8),
+            ]
+            for pair in pairs {
+                let kind = pair.0
+                let signers = pair.1
+                let good = sim_signed(kind, signers)
+                let good_b64 = codec.base64_encode(good.view_of())
+
+                // Valid signatures pass simulateTransaction(sigVerify: true) and simulateBundle({})!
+                let ok_one_res = try simulate_transaction(
+                    codec.JsonValue.Array([
+                        codec.JsonValue.Str(good_b64.clone()),
+                        codec.JsonValue.Object([("sigVerify", codec.JsonValue.Bool(true))]),
+                    ]),
+                    cfg,
+                    store,
+                    exact,
+                    .None,
+                )
+                assert ok_one_res is .Ok(_)
+                if ok_one_res is .Ok(ok_one) {
+                    let ok_one_val = json_obj_get(ok_one.result, "value") ?? codec.JsonValue.Null
+                    assert (json_obj_get(ok_one_val, "err") ?? codec.JsonValue.Bool(true)).is_null()
+                }
+
+                let ok_two_res = try simulate_bundle(
+                    codec.JsonValue.Array([
+                        codec.JsonValue.Object([
+                            ("encodedTransactions", codec.JsonValue.Array([
+                                codec.JsonValue.Str(good_b64.clone()),
+                                codec.JsonValue.Str(good_b64.clone()),
+                            ])),
+                        ]),
+                        codec.JsonValue.Object([]),
+                    ]),
+                    cfg,
+                    store,
+                    exact,
+                    .None,
+                )
+                assert ok_two_res is .Ok(_)
+                if ok_two_res is .Ok(ok_two) {
+                    let ok_two_val = json_obj_get(ok_two.result, "value") ?? codec.JsonValue.Null
+                    assert json_str_field(ok_two_val, "summary") == .Some("succeeded")
+                }
+
+                // Flip last byte of last signature OR a byte inside signed message -> -32003!
+                let end = if kind == 2u8 { good.len() - 1 } else { signers.to_u64() * 64 }
+                let msg_at = if kind == 2u8 { good.len() - 65 - 5 } else { good.len() - 5 }
+                let flip_positions: [u64; 2] = [end, msg_at]
+
+                for at in flip_positions {
+                    let bad = good.clone()
+                    bad[at] = bad[at] ^ 1u8
+                    let bad_b64 = codec.base64_encode(bad.view_of())
+
+                    let r_one_bad = try simulate_transaction(
+                        codec.JsonValue.Array([
+                            codec.JsonValue.Str(bad_b64.clone()),
+                            codec.JsonValue.Object([("sigVerify", codec.JsonValue.Bool(true))]),
+                        ]),
+                        cfg,
+                        store,
+                        exact,
+                        .None,
+                    )
+                    assert r_one_bad is .Err(SendError { code: -32003, .. })
+
+                    let r_two_bad = try simulate_bundle(
+                        codec.JsonValue.Array([
+                            codec.JsonValue.Object([
+                                ("encodedTransactions", codec.JsonValue.Array([
+                                    codec.JsonValue.Str(good_b64.clone()),
+                                    codec.JsonValue.Str(bad_b64.clone()),
+                                ])),
+                            ]),
+                            codec.JsonValue.Object([]),
+                        ]),
+                        cfg,
+                        store,
+                        exact,
+                        .None,
+                    )
+                    assert r_two_bad is .Err(SendError { code: -32003, .. })
+
+                    // Caller can skip signature checks explicitly (default for simulateTransaction, skipSigVerify for bundle).
+                    let r_one_default = try simulate_transaction(
+                        codec.JsonValue.Array([
+                            codec.JsonValue.Str(bad_b64.clone()),
+                            codec.JsonValue.Object([]),
+                        ]),
+                        cfg,
+                        store,
+                        exact,
+                        .None,
+                    )
+                    assert r_one_default is .Ok(_)
+                    if r_one_default is .Ok(o_def) {
+                        let v_def = json_obj_get(o_def.result, "value") ?? codec.JsonValue.Null
+                        assert (json_obj_get(v_def, "err") ?? codec.JsonValue.Bool(true)).is_null()
+                    }
+
+                    let r_one_rep = try simulate_transaction(
+                        codec.JsonValue.Array([
+                            codec.JsonValue.Str(bad_b64.clone()),
+                            codec.JsonValue.Object([
+                                ("sigVerify", codec.JsonValue.Bool(false)),
+                                ("replaceRecentBlockhash", codec.JsonValue.Bool(true)),
+                            ]),
+                        ]),
+                        cfg,
+                        store,
+                        exact,
+                        .None,
+                    )
+                    assert r_one_rep is .Ok(_)
+                    if r_one_rep is .Ok(o_rep) {
+                        let v_rep = json_obj_get(o_rep.result, "value") ?? codec.JsonValue.Null
+                        assert (json_obj_get(v_rep, "err") ?? codec.JsonValue.Bool(true)).is_null()
+                    }
+
+                    let r_two_skip = try simulate_bundle(
+                        codec.JsonValue.Array([
+                            codec.JsonValue.Object([
+                                ("encodedTransactions", codec.JsonValue.Array([
+                                    codec.JsonValue.Str(good_b64.clone()),
+                                    codec.JsonValue.Str(bad_b64),
+                                ])),
+                            ]),
+                            codec.JsonValue.Object([("skipSigVerify", codec.JsonValue.Bool(true))]),
+                        ]),
+                        cfg,
+                        store,
+                        exact,
+                        .None,
+                    )
+                    assert r_two_skip is .Ok(_)
+                    if r_two_skip is .Ok(o_skip) {
+                        let v_skip = json_obj_get(o_skip.result, "value") ?? codec.JsonValue.Null
+                        assert json_str_field(v_skip, "summary") == .Some("succeeded")
+                    }
+                }
+            }
+
+            // sigVerify: true + replaceRecentBlockhash: true MUST fail -32602 BEFORE calling the engine!
+            let conflict_wire = sim_signed(0u8, 1u8)
+            let r_conflict = try simulate_transaction(
+                codec.JsonValue.Array([
+                    codec.JsonValue.Str(codec.base64_encode(conflict_wire.view_of())),
+                    codec.JsonValue.Object([
+                        ("sigVerify", codec.JsonValue.Bool(true)),
+                        ("replaceRecentBlockhash", codec.JsonValue.Bool(true)),
+                    ]),
+                ]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+            assert r_conflict is .Err(SendError { code: -32602, .. })
+
+            stop_mock_server(port)
+            let reqs = t.join()?
+            // 6 pairs * (2 good + 2 bit-flips * 3 bypass calls) = 48 calls.
+            // All 12 bad-sig rejections + 1 conflict rejection made ZERO engine calls!
+            assert reqs.len() == 48
+        }
+    }
+}
+
+// ============================================================================
+// 2. Commits `6f3195f` + `030260d`: `simulateBundle` shows caller-requested
+//    pre/post accounts, `nobody` for closed accounts, failed tx post=null,
+//    `tx_signature`, `moved: true` -> `accountsLeftOut`, and all 5 invalid configs
+// ============================================================================
+
+test "sim (6f3195f + 030260d): a bundle shows the accounts that the caller asks for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-sim-bundle-")?
+        defer tmp.close_quiet()
+
+        let k1 = codec.Key { bytes: [0xA1u8; 32] }
+        let k2 = codec.Key { bytes: [0xA2u8; 32] }
+        let k3 = codec.Key { bytes: [0xA3u8; 32] }
+        let one = codec.key_to_base58(k1)
+        let two = codec.key_to_base58(k2)
+        let three = codec.key_to_base58(k3)
+
+        // Real on-disk AccountStore snapshot at SLOT - 7 (420_000_000) holding keys[2] with 5_000_000 lamports.
+        let store = accounts.AccountStore.open(tmp.path())?
+        rev_write_accounts_to_store(mut store, SIM_SLOT - 7u64, [
+            (k3, codec.StoredAccount {
+                lamports: 5_000_000u64,
+                owner: codec.SYSTEM_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0u64,
+                data: [],
+            }),
+        ])?
+        let exact = tap.ExactState.new(SIM_SLOT - 7u64, SIM_SLOT - 7u64)
+
+        let w0 = codec.base64_encode(sim_signed(0u8, 1u8).view_of())
+        let w1 = codec.base64_encode(sim_signed(1u8, 1u8).view_of())
+        let w2 = codec.base64_encode(sim_signed(2u8, 1u8).view_of())
+        let wires_json = codec.JsonValue.Array([
+            codec.JsonValue.Str(w0.clone()),
+            codec.JsonValue.Str(w1.clone()),
+            codec.JsonValue.Str(w2.clone()),
+        ])
+
+        let base_cfg = codec.JsonValue.Object([
+            ("skipSigVerify", codec.JsonValue.Bool(true)),
+            ("transactionEncoding", codec.JsonValue.Str("base64")),
+            ("preExecutionAccountsConfigs", codec.JsonValue.Array([
+                codec.JsonValue.Object([("addresses", codec.JsonValue.Array([codec.JsonValue.Str(two.clone())]))]),
+                codec.JsonValue.Object([
+                    ("addresses", codec.JsonValue.Array([codec.JsonValue.Str(two.clone()), codec.JsonValue.Str(one.clone())])),
+                    ("encoding", codec.JsonValue.Str("base64")),
+                ]),
+                codec.JsonValue.Null,
+            ])),
+            ("postExecutionAccountsConfigs", codec.JsonValue.Array([
+                codec.JsonValue.Object([("addresses", codec.JsonValue.Array([codec.JsonValue.Str(one.clone())]))]),
+                codec.JsonValue.Null,
+                codec.JsonValue.Object([
+                    ("addresses", codec.JsonValue.Array([
+                        codec.JsonValue.Str(three.clone()),
+                        codec.JsonValue.Str(one.clone()),
+                        codec.JsonValue.Str(two.clone()),
+                    ])),
+                ]),
+            ])),
+        ])
+
+        // Prepare simulator responses for all 5 live HTTP scenarios (dispatched sequentially by call index).
+        let r_all = codec.JsonValue.Object([
+            ("slot", codec.JsonValue.Uint(SIM_SLOT)),
+            ("sure", codec.JsonValue.Bool(true)),
+            ("failedIndex", codec.JsonValue.Null),
+            ("before", sim_told_step(0u64)),
+            ("results", codec.JsonValue.Array([
+                sim_ran_item(codec.JsonValue.Null, sim_told_step(1u64)),
+                sim_ran_item(codec.JsonValue.Null, sim_told_step(2u64)),
+                sim_ran_item(codec.JsonValue.Null, sim_told_step(3u64)),
+            ])),
+        ])
+        let failure_err = codec.JsonValue.Object([
+            ("InstructionError", codec.JsonValue.Array([
+                codec.JsonValue.Uint(0u64),
+                codec.JsonValue.Object([("Custom", codec.JsonValue.Uint(1u64))]),
+            ])),
+        ])
+        let r_fail = codec.JsonValue.Object([
+            ("slot", codec.JsonValue.Uint(SIM_SLOT)),
+            ("sure", codec.JsonValue.Bool(true)),
+            ("failedIndex", codec.JsonValue.Uint(1u64)),
+            ("before", sim_told_step(0u64)),
+            ("results", codec.JsonValue.Array([
+                sim_ran_item(codec.JsonValue.Null, sim_told_step(1u64)),
+                sim_ran_item(failure_err, codec.JsonValue.Array([])),
+            ])),
+        ])
+        let r_silent = codec.JsonValue.Object([
+            ("slot", codec.JsonValue.Uint(SIM_SLOT)),
+            ("sure", codec.JsonValue.Bool(true)),
+            ("failedIndex", codec.JsonValue.Null),
+            ("before", sim_told_step(0u64)),
+            ("results", codec.JsonValue.Array([
+                sim_ran_item(codec.JsonValue.Null, codec.JsonValue.Null),
+                sim_ran_item(codec.JsonValue.Null, codec.JsonValue.Null),
+                sim_ran_item(codec.JsonValue.Null, codec.JsonValue.Null),
+            ])),
+        ])
+        let too_large = codec.JsonValue.Object([
+            ("known", codec.JsonValue.Bool(false)),
+            ("moved", codec.JsonValue.Bool(true)),
+            ("account", codec.JsonValue.Null),
+        ])
+        let r_large = codec.JsonValue.Object([
+            ("slot", codec.JsonValue.Uint(SIM_SLOT)),
+            ("sure", codec.JsonValue.Bool(true)),
+            ("failedIndex", codec.JsonValue.Null),
+            ("before", sim_told_step(0u64)),
+            ("results", codec.JsonValue.Array([
+                sim_ran_item(codec.JsonValue.Null, codec.JsonValue.Array([sim_stands_json(11u64), sim_stands_json(21u64), clone_json(too_large)])),
+                sim_ran_item(codec.JsonValue.Null, codec.JsonValue.Array([sim_stands_json(12u64), sim_stands_json(22u64), clone_json(too_large)])),
+                sim_ran_item(codec.JsonValue.Null, codec.JsonValue.Array([sim_stands_json(13u64), codec.JsonValue.Object([("known", codec.JsonValue.Bool(true)), ("account", codec.JsonValue.Null)]), move too_large])),
+            ])),
+        ])
+
+        let bodies: Vec<str> = [
+            codec.json_to_str(r_all),
+            codec.json_to_str(r_fail),
+            codec.json_to_str(clone_json(r_silent)),
+            codec.json_to_str(r_large),
+            codec.json_to_str(r_silent),
+            codec.json_to_str(codec.JsonValue.Object([
+                ("slot", codec.JsonValue.Uint(SIM_SLOT)),
+                ("sure", codec.JsonValue.Bool(true)),
+                ("failedIndex", codec.JsonValue.Null),
+                ("results", codec.JsonValue.Array([
+                    sim_ran_item(codec.JsonValue.Null, codec.JsonValue.Null),
+                    sim_ran_item(codec.JsonValue.Null, codec.JsonValue.Null),
+                    sim_ran_item(codec.JsonValue.Null, codec.JsonValue.Null),
+                ])),
+            ])),
+        ]
+
+        let server = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move server)
+        let port = server.port
+        let cfg = SendConfig { node_url: "http://127.0.0.1:$port", send_key: "", jito_uuid: "", svm_bin: "" }
+
+        scope {
+            let t = fork {
+                let call_idx: u64 = 0
+                sim_serve_until_stop(server, { _req =>
+                    let idx = call_idx
+                    call_idx += 1
+                    let body = if idx < bodies.len() { bodies[idx].clone() } else { "{}" }
+                    http.HttpResponse.json(200u16, std.bytes.of_str(body))
+                })
+            }
+
+            // A. Full 3-tx bundle with pre/post accounts, untouched exact account, and closed account (`nobody`)
+            let res_out_all = try simulate_bundle(
+                codec.JsonValue.Array([
+                    codec.JsonValue.Object([("encodedTransactions", clone_json(wires_json))]),
+                    clone_json(base_cfg),
+                ]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+
+            // B. Failed tx 1: nothing comes after a failing tx (`postExecutionAccounts` is null, no `blood` note)
+            let stopped_cfg = codec.JsonValue.Object([
+                ("skipSigVerify", codec.JsonValue.Bool(true)),
+                ("transactionEncoding", codec.JsonValue.Str("base64")),
+                ("preExecutionAccountsConfigs", json_obj_get(base_cfg, "preExecutionAccountsConfigs") ?? codec.JsonValue.Null),
+                ("postExecutionAccountsConfigs", codec.JsonValue.Array([
+                    codec.JsonValue.Object([("addresses", codec.JsonValue.Array([codec.JsonValue.Str(one.clone())]))]),
+                    codec.JsonValue.Object([("addresses", codec.JsonValue.Array([codec.JsonValue.Str(one.clone()), codec.JsonValue.Str(two.clone())]))]),
+                    codec.JsonValue.Object([("addresses", codec.JsonValue.Array([codec.JsonValue.Str(three.clone()), codec.JsonValue.Str(one.clone()), codec.JsonValue.Str(two.clone())]))]),
+                ])),
+            ])
+            let res_out_fail = try simulate_bundle(
+                codec.JsonValue.Array([
+                    codec.JsonValue.Object([("encodedTransactions", clone_json(wires_json))]),
+                    move stopped_cfg,
+                ]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+
+            // C1. Silent engine (`after: null`): bundle succeeds, accounts left out with `blood: { accountsLeftOut: true }`
+            let res_out_silent = try simulate_bundle(
+                codec.JsonValue.Array([
+                    codec.JsonValue.Object([("encodedTransactions", clone_json(wires_json))]),
+                    clone_json(base_cfg),
+                ]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+
+            // C2. Moved account (`known: false, moved: true`): local copy is pre-run, so `accountsLeftOut: true`!
+            let res_out_large = try simulate_bundle(
+                codec.JsonValue.Array([
+                    codec.JsonValue.Object([("encodedTransactions", clone_json(wires_json))]),
+                    clone_json(base_cfg),
+                ]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+
+            // D. Nobody asks, nobody is told (no `?after=`, no `blood` note)
+            let res_out_none = try simulate_bundle(
+                codec.JsonValue.Array([
+                    codec.JsonValue.Object([("encodedTransactions", clone_json(wires_json))]),
+                    codec.JsonValue.Object([("skipSigVerify", codec.JsonValue.Bool(true))]),
+                ]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+
+            // E. `replaceRecentBlockhash: true` populates `replacementBlockhash` on every bundle tx result
+            let rep_bh = codec.Key { bytes: [0x77u8; 32] }
+            let local_rep = LocalChainView.empty()
+            local_rep.tip_slot = SIM_SLOT
+            local_rep.latest_blockhash = .Some((rep_bh, SIM_SLOT - 10u64))
+            let res_out_rep = try simulate_bundle(
+                codec.JsonValue.Array([
+                    codec.JsonValue.Object([("encodedTransactions", clone_json(wires_json))]),
+                    codec.JsonValue.Object([
+                        ("skipSigVerify", codec.JsonValue.Bool(true)),
+                        ("replaceRecentBlockhash", codec.JsonValue.Bool(true)),
+                    ]),
+                ]),
+                cfg,
+                store,
+                exact,
+                .Some(move local_rep),
+            )
+
+            // F. Invalid `postExecutionAccountsConfigs` shapes (all 5 from `6f3195f` + cross-side 102) -> -32602, ZERO engine calls!
+
+            let wrong_configs: Vec<codec.JsonValue> = [
+                codec.JsonValue.Array([codec.JsonValue.Null, codec.JsonValue.Null]),
+                codec.JsonValue.Object([("addresses", codec.JsonValue.Array([codec.JsonValue.Str(one.clone())]))]),
+                codec.JsonValue.Array([
+                    codec.JsonValue.Null,
+                    codec.JsonValue.Null,
+                    codec.JsonValue.Object([("addresses", codec.JsonValue.Array([codec.JsonValue.Str("nobody")]))]),
+                ]),
+                codec.JsonValue.Array([
+                    codec.JsonValue.Null,
+                    codec.JsonValue.Object([
+                        ("addresses", codec.JsonValue.Array([codec.JsonValue.Str(one.clone())])),
+                        ("encoding", codec.JsonValue.Str("base58")),
+                    ]),
+                    codec.JsonValue.Null,
+                ]),
+                codec.JsonValue.Array([sim_make_many(1u8), sim_make_many(52u8), codec.JsonValue.Null]),
+            ]
+            for wrong in wrong_configs {
+                let r_bad = try simulate_bundle(
+                    codec.JsonValue.Array([
+                        codec.JsonValue.Object([("encodedTransactions", clone_json(wires_json))]),
+                        codec.JsonValue.Object([
+                            ("skipSigVerify", codec.JsonValue.Bool(true)),
+                            ("postExecutionAccountsConfigs", clone_json(wrong)),
+                        ]),
+                    ]),
+                    cfg,
+                    store,
+                    exact,
+                    .None,
+                )
+                assert r_bad is .Err(SendError { code: -32602, .. })
+            }
+            // Cross-side > 100 unique accounts (51 in pre + 51 different in post = 102) -> -32602, ZERO engine calls!
+            let r_cross = try simulate_bundle(
+                codec.JsonValue.Array([
+                    codec.JsonValue.Object([("encodedTransactions", clone_json(wires_json))]),
+                    codec.JsonValue.Object([
+                        ("skipSigVerify", codec.JsonValue.Bool(true)),
+                        ("preExecutionAccountsConfigs", codec.JsonValue.Array([sim_make_many(1u8), codec.JsonValue.Null, codec.JsonValue.Null])),
+                        ("postExecutionAccountsConfigs", codec.JsonValue.Array([sim_make_many(52u8), codec.JsonValue.Null, codec.JsonValue.Null])),
+                    ]),
+                ]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+            assert r_cross is .Err(SendError { code: -32602, .. })
+
+            stop_mock_server(port)
+            let reqs = t.join()?
+            assert reqs.len() == 6
+            let out_all = res_out_all?
+            let out_fail = res_out_fail?
+            let out_silent = res_out_silent?
+            let out_large = res_out_large?
+            let out_none = res_out_none?
+            let out_rep = res_out_rep?
+
+            // Verify A
+            assert sim_req_uri(reqs[0]) == "/market/rpc/simulate-bundle?after=$one,$two,$three"
+            assert out_all.blood is .None
+            let val_all = json_obj_get(out_all.result, "value") ?? codec.JsonValue.Null
+            assert json_str_field(val_all, "summary") == .Some("succeeded")
+            let tr_all = json_obj_get(val_all, "transactionResults") ?? codec.JsonValue.Null
+            assert json_array_len(tr_all) == .Some(3u64)
+
+            let tx0 = json_arr_get(tr_all, 0) ?? codec.JsonValue.Null
+            let tx1 = json_arr_get(tr_all, 1) ?? codec.JsonValue.Null
+            let tx2 = json_arr_get(tr_all, 2) ?? codec.JsonValue.Null
+            sim_assert_lamports_opt_eq(sim_lamports_list(json_obj_get(tx0, "preExecutionAccounts") ?? codec.JsonValue.Null), .Some([.Some(20u64)]))
+            sim_assert_lamports_opt_eq(sim_lamports_list(json_obj_get(tx0, "postExecutionAccounts") ?? codec.JsonValue.Null), .Some([.Some(11u64)]))
+            sim_assert_lamports_opt_eq(sim_lamports_list(json_obj_get(tx1, "preExecutionAccounts") ?? codec.JsonValue.Null), .Some([.Some(21u64), .Some(11u64)]))
+            sim_assert_lamports_opt_eq(sim_lamports_list(json_obj_get(tx1, "postExecutionAccounts") ?? codec.JsonValue.Null), .None)
+            sim_assert_lamports_opt_eq(sim_lamports_list(json_obj_get(tx2, "preExecutionAccounts") ?? codec.JsonValue.Null), .None)
+            sim_assert_lamports_opt_eq(sim_lamports_list(json_obj_get(tx2, "postExecutionAccounts") ?? codec.JsonValue.Null), .Some([.Some(5_000_000u64), .Some(13u64), .Some(0u64)]))
+
+            let tx0_post0 = json_arr_get(json_obj_get(tx0, "postExecutionAccounts") ?? codec.JsonValue.Null, 0) ?? codec.JsonValue.Null
+            let tx0_data = json_obj_get(tx0_post0, "data") ?? codec.JsonValue.Null
+            assert (json_arr_get(tx0_data, 0) ?? codec.JsonValue.Null).as_str() == .Some("AQID")
+            assert (json_arr_get(tx0_data, 1) ?? codec.JsonValue.Null).as_str() == .Some("base64")
+            assert json_u64_field(tx0, "loadedAccountsDataSize") == .Some(99u64)
+
+            // Exact `nobody` check on tx2.postExecutionAccounts[2]
+            let tx2_post2 = json_arr_get(json_obj_get(tx2, "postExecutionAccounts") ?? codec.JsonValue.Null, 2) ?? codec.JsonValue.Null
+            assert json_u64_field(tx2_post2, "lamports") == .Some(0u64)
+            assert json_str_field(tx2_post2, "owner") == .Some(codec.key_to_base58(codec.SYSTEM_PROGRAM_ID))
+            assert json_bool_field(tx2_post2, "executable") == .Some(false)
+            assert json_u64_field(tx2_post2, "rentEpoch") == .Some(0u64)
+            assert json_u64_field(tx2_post2, "space") == .Some(0u64)
+            let nobody_data = json_obj_get(tx2_post2, "data") ?? codec.JsonValue.Null
+            assert (json_arr_get(nobody_data, 0) ?? codec.JsonValue.Null).as_str() == .Some("")
+            assert (json_arr_get(nobody_data, 1) ?? codec.JsonValue.Null).as_str() == .Some("base64")
+
+            // Verify B (failed tx 1)
+            assert out_fail.blood is .None
+            let val_fail = json_obj_get(out_fail.result, "value") ?? codec.JsonValue.Null
+            let tr_fail = json_obj_get(val_fail, "transactionResults") ?? codec.JsonValue.Null
+            assert json_array_len(tr_fail) == .Some(2u64)
+            let fail_tx1 = json_arr_get(tr_fail, 1) ?? codec.JsonValue.Null
+            sim_assert_lamports_opt_eq(sim_lamports_list(json_obj_get(fail_tx1, "preExecutionAccounts") ?? codec.JsonValue.Null), .Some([.Some(21u64), .Some(11u64)]))
+            assert (json_obj_get(fail_tx1, "postExecutionAccounts") ?? codec.JsonValue.Bool(true)).is_null()
+            let failed_obj = json_obj_get(json_obj_get(val_fail, "summary") ?? codec.JsonValue.Null, "failed") ?? codec.JsonValue.Null
+            let sig_camel = json_str_field(failed_obj, "txSignature")
+            let sig_snake = json_str_field(failed_obj, "tx_signature")
+            assert sig_camel is .Some(_) && sig_camel == sig_snake
+
+            // Verify C1 & C2 (silent engine & moved: true -> succeeded + null accounts + blood: { accountsLeftOut: true })
+            let left_outs = [out_silent, out_large]
+            for lo in left_outs {
+                let v_lo = json_obj_get(lo.result, "value") ?? codec.JsonValue.Null
+                assert json_str_field(v_lo, "summary") == .Some("succeeded")
+                let lo_tx2 = json_arr_get(json_obj_get(v_lo, "transactionResults") ?? codec.JsonValue.Null, 2) ?? codec.JsonValue.Null
+                assert (json_obj_get(lo_tx2, "preExecutionAccounts") ?? codec.JsonValue.Bool(true)).is_null()
+                assert (json_obj_get(lo_tx2, "postExecutionAccounts") ?? codec.JsonValue.Bool(true)).is_null()
+                let .Some(b_note) = lo.blood else { assert false; return }
+                assert json_bool_field(b_note, "accountsLeftOut") == .Some(true)
+            }
+
+            // Verify D (nobody asks, nobody is told)
+            assert sim_req_uri(reqs[4]) == "/market/rpc/simulate-bundle"
+            assert out_none.blood is .None
+            let tr_none = json_obj_get(json_obj_get(out_none.result, "value") ?? codec.JsonValue.Null, "transactionResults") ?? codec.JsonValue.Null
+            assert json_array_len(tr_none) == .Some(3u64)
+            for i in 0u64..3u64 {
+                let item = json_arr_get(tr_none, i) ?? codec.JsonValue.Null
+                assert (json_obj_get(item, "preExecutionAccounts") ?? codec.JsonValue.Bool(true)).is_null()
+                assert (json_obj_get(item, "postExecutionAccounts") ?? codec.JsonValue.Bool(true)).is_null()
+            }
+
+            // Verify E (`replacementBlockhash` on every bundle tx result)
+            let tr_rep = json_obj_get(json_obj_get(out_rep.result, "value") ?? codec.JsonValue.Null, "transactionResults") ?? codec.JsonValue.Null
+            for i in 0u64..3u64 {
+                let item = json_arr_get(tr_rep, i) ?? codec.JsonValue.Null
+                let rb = json_obj_get(item, "replacementBlockhash") ?? codec.JsonValue.Null
+                assert json_str_field(rb, "blockhash") == .Some(codec.key_to_base58(rep_bh))
+                assert json_u64_field(rb, "lastValidBlockHeight") == .Some(SIM_SLOT - 10u64)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. Commit `49de1b7` (and `811c73b`): Nothing is written into the engine for a simulation
+// ============================================================================
+
+test "sim (49de1b7 + 811c73b): nothing is written into the engine for a simulation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-sim-nowrite-")?
+        defer tmp.close_quiet()
+
+        let lacked = codec.Key { bytes: [0xC1u8; 32] }
+        let doubted = codec.Key { bytes: [0xC2u8; 32] }
+        let lacked_b58 = codec.key_to_base58(lacked)
+        let doubted_b58 = codec.key_to_base58(doubted)
+
+        // Both lacked and doubted are known exactly in real AccountStore at SLOT - 7!
+        let store = accounts.AccountStore.open(tmp.path())?
+        let row = codec.StoredAccount {
+            lamports: 5_000_000u64,
+            owner: codec.SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: std.u64.MAX,
+            data: [],
+        }
+        rev_write_accounts_to_store(mut store, SIM_SLOT - 7u64, [
+            (lacked, clone_stored_account(row)),
+            (doubted, move row),
+        ])?
+        let exact = tap.ExactState.new(SIM_SLOT - 7u64, SIM_SLOT - 7u64)
+
+        let wire = sim_signed(0u8, 1u8)
+        let wire_b64 = codec.base64_encode(wire.view_of())
+
+        let resp_doubted = "{\"slot\":420000007,\"sure\":false,\"doubt\":false,\"err\":null,\"logs\":[],\"unitsConsumed\":150,\"results\":[{\"err\":null,\"logs\":[],\"unitsConsumed\":150}],\"missing\":[],\"stale\":[\"$doubted_b58\"]}"
+        let resp_lacked = "{\"slot\":420000007,\"sure\":false,\"doubt\":false,\"err\":null,\"logs\":[],\"unitsConsumed\":150,\"results\":[{\"err\":null,\"logs\":[],\"unitsConsumed\":150}],\"missing\":[\"$lacked_b58\"],\"stale\":[\"$doubted_b58\"]}"
+
+        let server = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move server)
+        let port = server.port
+        let cfg = SendConfig { node_url: "http://127.0.0.1:$port", send_key: "", jito_uuid: "", svm_bin: "" }
+
+        scope {
+            let t = fork {
+                let step: u64 = 0
+                sim_serve_until_stop(server, { _req =>
+                    let cur = step
+                    step += 1
+                    // Calls 0 & 2: doubted only (missing: []) -> engine's word stands (150 CU)
+                    // Calls 1 & 3: missing: [lacked] -> simulation refuses (-32000)
+                    if cur == 0u64 || cur == 2u64 {
+                        http.HttpResponse.json(200u16, std.bytes.of_str(resp_doubted))
+                    } else {
+                        http.HttpResponse.json(200u16, std.bytes.of_str(resp_lacked))
+                    }
+                })
+            }
+
+            // simulateTransaction: doubted stands (150 CU), missing refuses (-32000)
+            let tx_params = codec.JsonValue.Array([codec.JsonValue.Str(wire_b64.clone())])
+            let res_tx_ok = try simulate_transaction(clone_json(tx_params), cfg, store, exact, .None)
+            let tx_err = try simulate_transaction(tx_params, cfg, store, exact, .None)
+
+            // simulateBundle: doubted stands (150 CU), missing refuses (-32000)
+            let b_params = codec.JsonValue.Array([codec.JsonValue.Array([codec.JsonValue.Str(wire_b64)])])
+            let res_b_ok = try simulate_bundle(clone_json(b_params), cfg, store, exact, .None)
+            let b_err = try simulate_bundle(b_params, cfg, store, exact, .None)
+
+            stop_mock_server(port)
+            let reqs = t.join()?
+            let tx_ok = res_tx_ok?
+            let b_ok = res_b_ok?
+
+            assert json_u64_field(json_obj_get(tx_ok.result, "value") ?? codec.JsonValue.Null, "unitsConsumed") == .Some(150u64)
+            assert tx_ok.source == "blood-svm"
+            let .Err(e_tx) = tx_err else { assert false; return }
+            assert e_tx.code == ERR_SERVER_ERROR
+            assert contains_ascii_ci(e_tx.message, lacked_b58)
+
+            let b_res0 = json_arr_get(json_obj_get(json_obj_get(b_ok.result, "value") ?? codec.JsonValue.Null, "transactionResults") ?? codec.JsonValue.Null, 0) ?? codec.JsonValue.Null
+            assert json_u64_field(b_res0, "unitsConsumed") == .Some(150u64)
+            assert b_ok.source == "blood-svm"
+            let .Err(e_b) = b_err else { assert false; return }
+            assert e_b.code == ERR_SERVER_ERROR
+            assert contains_ascii_ci(e_b.message, lacked_b58)
+
+            // STRICT `49de1b7` INVARIANT: EXACTLY 2 simulate + 2 simulate-bundle calls, ZERO `/market/rpc/seed` writes!
+            assert reqs.len() == 4
+            assert reqs[0].path == "/market/rpc/simulate"
+            assert reqs[1].path == "/market/rpc/simulate"
+            assert reqs[2].path == "/market/rpc/simulate-bundle"
+            assert reqs[3].path == "/market/rpc/simulate-bundle"
+        }
+    }
+}
+
+// ============================================================================
+// 4. Commits `030260d` + `811c73b` + `49de1b7`: incomplete doubted bundle refusal,
+//    `moved: true` refusal, exact-only untouched resolution (untouched vs hot vs lost),
+//    and engine 64-key `POST /state/accounts` exact pull stand-in
+// ============================================================================
+
+test "sim (030260d + 811c73b): incomplete doubted bundle refuses, moved refuses, exact-only accounts, and engine batch pull" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("m7-sim-exact-")?
+        defer tmp.close_quiet()
+
+        let doubted0 = codec.Key { bytes: [0xB1u8; 32] }
+        let doubted1 = codec.Key { bytes: [0xB2u8; 32] }
+        let known = codec.Key { bytes: [0xC1u8; 32] }
+        let hot = codec.Key { bytes: [0xC2u8; 32] }
+        let lost = codec.Key { bytes: [0xC3u8; 32] }
+        let d0_b58 = codec.key_to_base58(doubted0)
+        let d1_b58 = codec.key_to_base58(doubted1)
+        let known_b58 = codec.key_to_base58(known)
+        let hot_b58 = codec.key_to_base58(hot)
+        let lost_b58 = codec.key_to_base58(lost)
+
+        let base_slot = SIM_SLOT - 27u64
+        let new_base_slot = SIM_SLOT - 17u64
+        let mid_slot = SIM_SLOT - 12u64
+        let layer_slot = SIM_SLOT - 7u64
+        let hot_block_slot = SIM_SLOT - 6u64
+
+        // Real on-disk AccountStore: full base at `base_slot`, layer 1 at `mid_slot` writing `lost`,
+        // then new-base layer 2 (`new_base_slot -> layer_slot`) omitting `lost` so `ExactState` puts `lost` in real doubt!
+        let store = accounts.AccountStore.open(tmp.path())?
+
+        rev_write_accounts_to_store(mut store, base_slot, [
+            (doubted0, sim_mk_row(5_000_000u64)),
+            (doubted1, sim_mk_row(5_000_000u64)),
+            (known, sim_mk_row(5_000_000u64)),
+            (hot, sim_mk_row(5_000_000u64)),
+        ])?
+        let exact = tap.ExactState.new(base_slot, base_slot)
+
+        // Layer 1 (base_slot -> mid_slot): `lost` is written after `new_base_slot`.
+        exact.record_block(mid_slot, base_slot, codec.Key { bytes: [0x20u8; 32] }, [lost], true)
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot,
+            slot: mid_slot,
+            changes: [accounts.AccountChange { key: lost, account: .Some(sim_mk_row(5_000_000u64)) }],
+            expected_lthash: .None,
+        })?
+        let _ = exact.step_layer_with_changes(base_slot, mid_slot, [lost], [lost])
+
+        // Layer 2 (new_base_slot -> layer_slot): silent about `lost` -> `lost` enters `ExactState.lost` doubt!
+        exact.record_block(layer_slot, mid_slot, codec.Key { bytes: [0x21u8; 32] }, [known, lost], true)
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: new_base_slot,
+            slot: layer_slot,
+            changes: [accounts.AccountChange { key: known, account: .Some(sim_mk_row(5_000_000u64)) }],
+            expected_lthash: .None,
+        })?
+        let judge = exact.step_layer_with_changes(new_base_slot, layer_slot, [known], [known])
+        assert judge.doubt_keys.len() == 1 && judge.doubt_keys[0] == lost
+        assert exact.lost_count() == 1
+
+        // Record block `SLOT - 6` touching `hot` (so `hot` is touched after `X = layer_slot`, while `known`/`doubted0`/`doubted1` remain untouched & exact!).
+        exact.record_block(hot_block_slot, layer_slot, codec.Key { bytes: [0x22u8; 32] }, [hot], true)
+
+        // Verify `lookup_exact_account` (exact-only rule): `known` / `doubted0` / `doubted1` exact; `hot` and `lost` are NOT exact!
+        assert lookup_exact_account(known, store, exact, .None) is .Some(.Some(_))
+        assert lookup_exact_account(doubted0, store, exact, .None) is .Some(.Some(_))
+        assert lookup_exact_account(doubted1, store, exact, .None) is .Some(.Some(_))
+        assert lookup_exact_account(hot, store, exact, .None) is .None
+        assert lookup_exact_account(lost, store, exact, .None) is .None
+
+        // Stand-in state server answering `POST /state/accounts` with 64-key batches strictly from exact AccountStore + ExactState!
+        let state_srv = http.HttpServer.bind_tcp("127.0.0.1", 0, 131_072)?
+        defer http.HttpServer.close(move state_srv)
+        let state_port = state_srv.port
+
+        let sim_srv = http.HttpServer.bind_tcp("127.0.0.1", 0, 131_072)?
+        defer http.HttpServer.close(move sim_srv)
+        let sim_port = sim_srv.port
+        let cfg = SendConfig { node_url: "http://127.0.0.1:$sim_port", send_key: "", jito_uuid: "", svm_bin: "" }
+
+        let w0 = codec.base64_encode(sim_signed(0u8, 1u8).view_of())
+        let w1 = codec.base64_encode(sim_signed(1u8, 1u8).view_of())
+        let w2 = codec.base64_encode(sim_signed(2u8, 1u8).view_of())
+        let bundle3 = codec.JsonValue.Array([
+            codec.JsonValue.Str(w0.clone()),
+            codec.JsonValue.Str(w1.clone()),
+            codec.JsonValue.Str(w2.clone()),
+        ])
+
+        let resp_incomplete_doubt = "{\"slot\":420000007,\"sure\":false,\"doubt\":false,\"failedIndex\":null,\"results\":[{\"err\":null,\"logs\":[],\"unitsConsumed\":150}],\"missing\":[],\"stale\":[\"$d0_b58\"]}"
+        let resp_doubt_true = "{\"slot\":420000007,\"sure\":false,\"doubt\":true,\"failedIndex\":null,\"results\":[],\"missing\":[],\"stale\":[\"$d0_b58\"]}"
+        let resp_tx_moved = "{\"slot\":420000007,\"sure\":true,\"doubt\":false,\"err\":null,\"logs\":[],\"unitsConsumed\":150,\"after\":[{\"known\":false,\"moved\":true,\"account\":null}]}"
+        let resp_tx_untouched = "{\"slot\":420000007,\"sure\":true,\"doubt\":false,\"err\":null,\"logs\":[],\"unitsConsumed\":150,\"after\":[{\"known\":false,\"account\":null}]}"
+        let resp_bundle_untouched = "{\"slot\":420000007,\"sure\":true,\"doubt\":false,\"failedIndex\":null,\"before\":[{\"known\":false,\"account\":null}],\"results\":[{\"err\":null,\"logs\":[],\"unitsConsumed\":150,\"after\":[{\"known\":false,\"account\":null}]}]}"
+
+        scope {
+            // Stand-in `POST /state/accounts` (64-key batch lookup returning ONLY exact untouched accounts)
+            let t_state = fork {
+                sim_serve_until_stop(state_srv, { req =>
+                    if req.path == "/state/accounts" {
+                        let body_s = match try std.bytes.to_str(req.body.view_of()) {
+                            .Ok(s) => s,
+                            .Err(_) => "",
+                        }
+                        let out_items: Vec<codec.JsonValue> = []
+                        let exact_count: u64 = 0
+                        let raw_b: [u8] = body_s
+                        let pos: u64 = 0
+                        while pos < raw_b.len() {
+                            let nl = std.bytes.find_byte(raw_b, pos, raw_b.len(), '\n')
+                            let line = match try std.bytes.to_str(raw_b[pos..nl]) {
+                                .Ok(s) => s,
+                                .Err(_) => "",
+                            }
+                            pos = if nl < raw_b.len() { nl + 1 } else { raw_b.len() }
+                            let trimmed = line.trim()
+                            if trimmed.is_empty() { continue }
+                            let k_res = try codec.key_from_base58(trimmed)
+                            if k_res is .Ok(k) {
+                                match lookup_exact_account(k, store, exact, .None) {
+                                    .Some(.Some(a)) => {
+                                        exact_count += 1
+                                        out_items.push(codec.JsonValue.Object([
+                                            ("pubkey", codec.JsonValue.Str(trimmed.clone())),
+                                            ("exact", codec.JsonValue.Bool(true)),
+                                            ("lamports", codec.JsonValue.Uint(a.lamports)),
+                                        ]))
+                                    },
+                                    .Some(.None) => {
+                                        exact_count += 1
+                                        out_items.push(codec.JsonValue.Object([
+                                            ("pubkey", codec.JsonValue.Str(trimmed.clone())),
+                                            ("exact", codec.JsonValue.Bool(true)),
+                                            ("lamports", codec.JsonValue.Uint(0u64)),
+                                        ]))
+                                    },
+                                    .None => {
+                                        out_items.push(codec.JsonValue.Object([
+                                            ("pubkey", codec.JsonValue.Str(trimmed.clone())),
+                                            ("exact", codec.JsonValue.Bool(false)),
+                                        ]))
+                                    },
+                                }
+                            }
+                        }
+                        let resp_obj = codec.JsonValue.Object([
+                            ("slot", codec.JsonValue.Uint(hot_block_slot)),
+                            ("exactCount", codec.JsonValue.Uint(exact_count)),
+                            ("accounts", codec.JsonValue.Array(move out_items)),
+                        ])
+                        return http.HttpResponse.json(200u16, std.bytes.of_str(codec.json_to_str(resp_obj)))
+                    }
+                    http.HttpResponse.json(404u16, b"{}".to_vec())
+                })
+            }
+
+            // Stand-in SVM simulator
+            let t_sim = fork {
+                let sim_step: u64 = 0
+                sim_serve_until_stop(sim_srv, { req =>
+                    let cur = sim_step
+                    sim_step += 1
+                    if cur == 0u64 {
+                        return http.HttpResponse.json(200u16, std.bytes.of_str(resp_incomplete_doubt))
+                    }
+                    if cur == 1u64 {
+                        return http.HttpResponse.json(200u16, std.bytes.of_str(resp_doubt_true))
+                    }
+                    if cur == 2u64 {
+                        return http.HttpResponse.json(200u16, std.bytes.of_str(resp_tx_moved))
+                    }
+                    if cur >= 3u64 && cur <= 5u64 {
+                        return http.HttpResponse.json(200u16, std.bytes.of_str(resp_tx_untouched))
+                    }
+                    if cur >= 6u64 && cur <= 8u64 {
+                        return http.HttpResponse.json(200u16, std.bytes.of_str(resp_bundle_untouched))
+                    }
+                    // Call 9: engine itself pulls a 64-key batch (including doubted0, doubted1, known, hot, lost)
+                    // from `POST /state/accounts` before completing the 3-tx bundle!
+                    let batch = std.bytes.Bytes.new()
+                    batch.push_str(d0_b58)
+                    batch.push_byte('\n')
+                    batch.push_str(d1_b58)
+                    batch.push_byte('\n')
+                    batch.push_str(known_b58)
+                    batch.push_byte('\n')
+                    batch.push_str(hot_b58)
+                    batch.push_byte('\n')
+                    batch.push_str(lost_b58)
+                    for idx in 5u8..64u8 {
+                        batch.push_byte('\n')
+                        let filler = codec.Key { bytes: [idx; 32] }
+                        batch.push_str(codec.key_to_base58(filler))
+                    }
+                    let pull_res = try http.http_client_post("127.0.0.1", state_port, "/state/accounts", batch.view_of(), [("content-type", "text/plain")])
+                    let pulled_ok = match pull_res {
+                        .Ok(r) => {
+                            let body_txt = match try std.bytes.to_str(r.body.view_of()) {
+                                .Ok(s) => s,
+                                .Err(_) => "",
+                            }
+                            r.status == 200u16 && contains_ascii_ci(body_txt, "\"exact\":true")
+                        },
+                        .Err(_) => false,
+                    }
+                    if pulled_ok && req.path == "/market/rpc/simulate-bundle" {
+                        return http.HttpResponse.json(200u16, b"{\"slot\":420000007,\"sure\":true,\"doubt\":false,\"failedIndex\":null,\"results\":[{\"err\":null,\"logs\":[],\"unitsConsumed\":150},{\"err\":null,\"logs\":[],\"unitsConsumed\":150},{\"err\":null,\"logs\":[],\"unitsConsumed\":150}],\"missing\":[],\"stale\":[]}".to_vec())
+                    }
+                    http.HttpResponse.json(500u16, b"{}".to_vec())
+                })
+            }
+
+            // 1. Incomplete 3-tx bundle stopped at doubted account -> -32000 ("The engine has not run the whole bundle")
+            let r_inc = try simulate_bundle(
+                codec.JsonValue.Array([codec.JsonValue.Object([("encodedTransactions", clone_json(bundle3))])]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+            // 2. Bundle with doubt: true -> -32000 ("The transaction calls something that cannot be simulated here")
+            let r_doubt = try simulate_bundle(
+                codec.JsonValue.Array([codec.JsonValue.Object([("encodedTransactions", clone_json(bundle3))])]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+            // 3. simulateTransaction with moved: true -> -32000 ("An account is too large to be shown after the run")
+            let r_moved = try simulate_transaction(
+                codec.JsonValue.Array([
+                    codec.JsonValue.Str(w0.clone()),
+                    codec.JsonValue.Object([("accounts", codec.JsonValue.Object([("addresses", codec.JsonValue.Array([codec.JsonValue.Str(known_b58.clone())]))]))]),
+                ]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+            // 4..6. simulateTransaction untouched exactness: `known` ok (5_000_000), `hot` -> -32016, `lost` -> -32016
+            let res_tx_known = try simulate_transaction(
+                codec.JsonValue.Array([
+                    codec.JsonValue.Str(w0.clone()),
+                    codec.JsonValue.Object([("accounts", codec.JsonValue.Object([("addresses", codec.JsonValue.Array([codec.JsonValue.Str(known_b58.clone())]))]))]),
+                ]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+            let r_tx_hot = try simulate_transaction(
+                codec.JsonValue.Array([
+                    codec.JsonValue.Str(w0.clone()),
+                    codec.JsonValue.Object([("accounts", codec.JsonValue.Object([("addresses", codec.JsonValue.Array([codec.JsonValue.Str(hot_b58.clone())]))]))]),
+                ]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+            let r_tx_lost = try simulate_transaction(
+                codec.JsonValue.Array([
+                    codec.JsonValue.Str(w0.clone()),
+                    codec.JsonValue.Object([("accounts", codec.JsonValue.Object([("addresses", codec.JsonValue.Array([codec.JsonValue.Str(lost_b58.clone())]))]))]),
+                ]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+            // 7..9. simulateBundle untouched exactness: `known` ok (5_000_000), `hot` & `lost` -> null + accountsLeftOut: true
+            let res_b_known = try simulate_bundle(sim_mk_bundle_post_acct(w0, known_b58), cfg, store, exact, .None)
+            let res_b_hot = try simulate_bundle(sim_mk_bundle_post_acct(w0, hot_b58), cfg, store, exact, .None)
+            let res_b_lost = try simulate_bundle(sim_mk_bundle_post_acct(w0, lost_b58), cfg, store, exact, .None)
+
+            // 10. Engine pulls 64-key exact batch via `POST /state/accounts` and completes all 3 txs cleanly!
+            let res_pulled = try simulate_bundle(
+                codec.JsonValue.Array([codec.JsonValue.Object([("encodedTransactions", move bundle3)])]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+
+            stop_mock_server(sim_port)
+            stop_mock_server(state_port)
+            let j_sim = t_sim.join()
+            let j_state = t_state.join()
+            let sim_reqs = j_sim?
+            let state_reqs = j_state?
+            let r_tx_known = res_tx_known?
+            let r_b_known = res_b_known?
+            let r_b_hot = res_b_hot?
+            let r_b_lost = res_b_lost?
+            let r_pulled = res_pulled?
+
+            let .Err(e_inc) = r_inc else { assert false; return }
+            assert e_inc.code == ERR_SERVER_ERROR && e_inc.message == "The engine has not run the whole bundle"
+
+            let .Err(e_doubt) = r_doubt else { assert false; return }
+            assert e_doubt.code == ERR_SERVER_ERROR && e_doubt.message == "The transaction calls something that cannot be simulated here"
+
+            let .Err(e_moved) = r_moved else { assert false; return }
+            assert e_moved.code == ERR_SERVER_ERROR && e_moved.message == "An account is too large to be shown after the run"
+
+            let tx_k_accts = json_obj_get(json_obj_get(r_tx_known.result, "value") ?? codec.JsonValue.Null, "accounts") ?? codec.JsonValue.Null
+            assert json_u64_field(json_arr_get(tx_k_accts, 0) ?? codec.JsonValue.Null, "lamports") == .Some(5_000_000u64)
+            assert r_tx_hot is .Err(SendError { code: -32016, .. })
+            assert r_tx_lost is .Err(SendError { code: -32016, .. })
+
+            assert r_b_known.blood is .None
+            let b_k_r0 = json_arr_get(json_obj_get(json_obj_get(r_b_known.result, "value") ?? codec.JsonValue.Null, "transactionResults") ?? codec.JsonValue.Null, 0) ?? codec.JsonValue.Null
+            assert json_u64_field(json_arr_get(json_obj_get(b_k_r0, "postExecutionAccounts") ?? codec.JsonValue.Null, 0) ?? codec.JsonValue.Null, "lamports") == .Some(5_000_000u64)
+
+            for b_not_exact in [r_b_hot, r_b_lost] {
+                let r0 = json_arr_get(json_obj_get(json_obj_get(b_not_exact.result, "value") ?? codec.JsonValue.Null, "transactionResults") ?? codec.JsonValue.Null, 0) ?? codec.JsonValue.Null
+                assert (json_obj_get(r0, "postExecutionAccounts") ?? codec.JsonValue.Bool(true)).is_null()
+                let .Some(bn) = b_not_exact.blood else { assert false; return }
+                assert json_bool_field(bn, "accountsLeftOut") == .Some(true)
+            }
+
+            let val_pulled = json_obj_get(r_pulled.result, "value") ?? codec.JsonValue.Null
+            assert json_str_field(val_pulled, "summary") == .Some("succeeded")
+            assert json_array_len(json_obj_get(val_pulled, "transactionResults") ?? codec.JsonValue.Null) == .Some(3u64)
+
+            // Verify engine pulled 64 keys via `POST /state/accounts` and NEVER received any `/market/rpc/seed`!
+            assert state_reqs.len() == 1 && state_reqs[0].path == "/state/accounts"
+            assert sim_reqs.len() == 10
+            for req in sim_reqs {
+                assert req.path == "/market/rpc/simulate" || req.path == "/market/rpc/simulate-bundle"
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Parity regression tests:
+//    - Overlapping bundle account configs (>100 raw across txs, <=100 unique union)
+//    - `simulateBundle` with `{ replaceRecentBlockhash: true }` without `skipSigVerify: true` still checks Ed25519
+//    - `parse_simulated_account_json` requires string `dataBase64` (never fabricates empty data)
+//    - Failing bundle tx with all-zero first signature emits `txSignature: null` & `tx_signature: null`
+// ---------------------------------------------------------------------------
+
+test "sim_parity_regressions_overlap_replace_bh_dataBase64_and_zero_sig" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Direct unit checks on `parse_simulated_account_json` for `dataBase64`
+        let owner_b58 = codec.key_to_base58(codec.SYSTEM_PROGRAM_ID)
+        let missing_data = codec.JsonValue.Object([
+            ("lamports", codec.JsonValue.Uint(42u64)),
+            ("owner", codec.JsonValue.Str(owner_b58.clone())),
+            ("executable", codec.JsonValue.Bool(false)),
+        ])
+        assert parse_simulated_account_json(missing_data) is .None
+
+        let null_data = codec.JsonValue.Object([
+            ("lamports", codec.JsonValue.Uint(42u64)),
+            ("owner", codec.JsonValue.Str(owner_b58.clone())),
+            ("executable", codec.JsonValue.Bool(false)),
+            ("dataBase64", codec.JsonValue.Null),
+        ])
+        assert parse_simulated_account_json(null_data) is .None
+
+        let int_data = codec.JsonValue.Object([
+            ("lamports", codec.JsonValue.Uint(42u64)),
+            ("owner", codec.JsonValue.Str(owner_b58.clone())),
+            ("executable", codec.JsonValue.Bool(false)),
+            ("dataBase64", codec.JsonValue.Uint(123u64)),
+        ])
+        assert parse_simulated_account_json(int_data) is .None
+
+        let empty_ok = codec.JsonValue.Object([
+            ("lamports", codec.JsonValue.Uint(42u64)),
+            ("owner", codec.JsonValue.Str(owner_b58.clone())),
+            ("executable", codec.JsonValue.Bool(false)),
+            ("dataBase64", codec.JsonValue.Str("")),
+        ])
+        let .Some(parsed_empty) = parse_simulated_account_json(empty_ok) else { assert false; return }
+        assert parsed_empty.lamports == 42u64 && parsed_empty.data.is_empty()
+
+        // 2. End-to-end loopback checks
+        let tmp = std.r#test.TempDir.with_prefix("m7-sim-reg-")?
+        defer tmp.close_quiet()
+        let store = accounts.AccountStore.open(tmp.path())?
+        let exact = tap.ExactState.new(SIM_SLOT, SIM_SLOT)
+
+        let server = http.HttpServer.bind_tcp("127.0.0.1", 0, 262_144)?
+        defer http.HttpServer.close(move server)
+        let port = server.port
+        let cfg = SendConfig { node_url: "http://127.0.0.1:$port", send_key: "", jito_uuid: "", svm_bin: "" }
+
+        // Build 60 overlapping distinct account addresses (2 txs * 60 = 120 raw > 100, unique union = 60 <= 100).
+        let overlap_addrs_a: Vec<codec.JsonValue> = Vec.with_capacity(60)
+        let overlap_addrs_b: Vec<codec.JsonValue> = Vec.with_capacity(60)
+        let overlap_addrs_c: Vec<codec.JsonValue> = Vec.with_capacity(60)
+        let overlap_addrs_d: Vec<codec.JsonValue> = Vec.with_capacity(60)
+        for i in 0u8..60u8 {
+            let b: [u8; 32] = [i + 1u8; 32]
+            let s = codec.key_to_base58(codec.Key { bytes: b })
+            overlap_addrs_a.push(codec.JsonValue.Str(s.clone()))
+            overlap_addrs_b.push(codec.JsonValue.Str(s.clone()))
+            overlap_addrs_c.push(codec.JsonValue.Str(s.clone()))
+            overlap_addrs_d.push(codec.JsonValue.Str(s))
+        }
+
+        scope {
+            let t = fork {
+                let resp_idx: u64 = 0u64
+                sim_serve_until_stop(server, { _req =>
+                let idx = resp_idx
+                resp_idx += 1u64
+                if idx == 0u64 {
+                    // Request 0: overlapping 60-key bundle succeeds
+                    let before_60: Vec<codec.JsonValue> = Vec.with_capacity(60)
+                    let after0_60: Vec<codec.JsonValue> = Vec.with_capacity(60)
+                    let after1_60: Vec<codec.JsonValue> = Vec.with_capacity(60)
+                    for i in 0u64..60u64 {
+                        before_60.push(sim_stands_json(1_000u64 + i))
+                        after0_60.push(sim_stands_json(2_000u64 + i))
+                        after1_60.push(sim_stands_json(3_000u64 + i))
+                    }
+                    let body = codec.JsonValue.Object([
+                        ("slot", codec.JsonValue.Uint(SIM_SLOT)),
+                        ("sure", codec.JsonValue.Bool(true)),
+                        ("doubt", codec.JsonValue.Bool(false)),
+                        ("before", codec.JsonValue.Array(move before_60)),
+                        ("results", codec.JsonValue.Array([
+                            sim_ran_item(codec.JsonValue.Null, codec.JsonValue.Array(move after0_60)),
+                            sim_ran_item(codec.JsonValue.Null, codec.JsonValue.Array(move after1_60)),
+                        ])),
+                        ("totalUnitsConsumed", codec.JsonValue.Uint(300u64)),
+                    ])
+                    http.HttpResponse.json(200u16, std.bytes.of_str(codec.json_to_str(body)))
+                } else if idx == 1u64 {
+                    // Request 1: simulateTransaction with missing `dataBase64` in returned account
+                    let body = codec.JsonValue.Object([
+                        ("slot", codec.JsonValue.Uint(SIM_SLOT)),
+                        ("sure", codec.JsonValue.Bool(true)),
+                        ("doubt", codec.JsonValue.Bool(false)),
+                        ("err", codec.JsonValue.Null),
+                        ("logs", codec.JsonValue.Array([])),
+                        ("unitsConsumed", codec.JsonValue.Uint(100u64)),
+                        ("loadedAccountsDataSize", codec.JsonValue.Uint(64u64)),
+                        ("after", codec.JsonValue.Array([
+                            codec.JsonValue.Object([
+                                ("known", codec.JsonValue.Bool(true)),
+                                ("account", codec.JsonValue.Object([
+                                    ("lamports", codec.JsonValue.Uint(555u64)),
+                                    ("owner", codec.JsonValue.Str(codec.key_to_base58(codec.SYSTEM_PROGRAM_ID))),
+                                    ("executable", codec.JsonValue.Bool(false)),
+                                ])),
+                            ]),
+                        ])),
+                    ])
+                    http.HttpResponse.json(200u16, std.bytes.of_str(codec.json_to_str(body)))
+                } else {
+                    // Request 2: failing bundle tx with all-zero first signature
+                    let body = codec.JsonValue.Object([
+                        ("slot", codec.JsonValue.Uint(SIM_SLOT)),
+                        ("sure", codec.JsonValue.Bool(true)),
+                        ("doubt", codec.JsonValue.Bool(false)),
+                        ("failedIndex", codec.JsonValue.Uint(0u64)),
+                        ("results", codec.JsonValue.Array([
+                            sim_ran_item(codec.JsonValue.Str("InsufficientFundsForFee"), codec.JsonValue.Array([])),
+                        ])),
+                        ("totalUnitsConsumed", codec.JsonValue.Uint(0u64)),
+                    ])
+                    http.HttpResponse.json(200u16, std.bytes.of_str(codec.json_to_str(body)))
+                }
+                })
+            }
+
+            let valid_tx = sim_signed(0u8, 1u8)
+            let valid_b64 = codec.base64_encode(valid_tx.view_of())
+
+            // A. `replaceRecentBlockhash: true` WITHOUT `skipSigVerify: true` MUST verify signatures (-32003, 0 engine calls)!
+            let bad_sig_tx = valid_tx.clone()
+            bad_sig_tx[10] = bad_sig_tx[10] ^ 0x42u8
+            let res_replace_bad_sig = try simulate_bundle(
+                codec.JsonValue.Array([
+                    codec.JsonValue.Object([
+                        ("encodedTransactions", codec.JsonValue.Array([codec.JsonValue.Str(codec.base64_encode(bad_sig_tx.view_of()))])),
+                    ]),
+                    codec.JsonValue.Object([
+                        ("replaceRecentBlockhash", codec.JsonValue.Bool(true)),
+                    ]),
+                ]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+            assert res_replace_bad_sig is .Err(SendError { code: -32003, .. })
+
+            // B. Overlapping bundle accounts (>100 raw across txs, <=100 unique union) MUST succeed!
+            let res_overlap = try simulate_bundle(
+                codec.JsonValue.Array([
+                    codec.JsonValue.Object([
+                        ("encodedTransactions", codec.JsonValue.Array([
+                            codec.JsonValue.Str(valid_b64.clone()),
+                            codec.JsonValue.Str(valid_b64.clone()),
+                        ])),
+                        ("preExecutionAccountsConfigs", codec.JsonValue.Array([
+                            codec.JsonValue.Object([("addresses", codec.JsonValue.Array(move overlap_addrs_a))]),
+                            codec.JsonValue.Object([("addresses", codec.JsonValue.Array(move overlap_addrs_b))]),
+                        ])),
+                        ("postExecutionAccountsConfigs", codec.JsonValue.Array([
+                            codec.JsonValue.Object([("addresses", codec.JsonValue.Array(move overlap_addrs_c))]),
+                            codec.JsonValue.Object([("addresses", codec.JsonValue.Array(move overlap_addrs_d))]),
+                        ])),
+                    ]),
+                ]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+
+            // C. `simulateTransaction` rejects engine account missing `dataBase64` with -32000!
+            let one_addr = codec.key_to_base58(codec.Key { bytes: [0x99u8; 32] })
+            let res_missing_b64 = try simulate_transaction(
+                codec.JsonValue.Array([
+                    codec.JsonValue.Str(valid_b64.clone()),
+                    codec.JsonValue.Object([
+                        ("accounts", codec.JsonValue.Object([
+                            ("addresses", codec.JsonValue.Array([codec.JsonValue.Str(one_addr)])),
+                        ])),
+                    ]),
+                ]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+
+            // D. Failing bundle tx with all-zero first signature `[0u8; 64]` emits null `txSignature` / `tx_signature`!
+            let zero_sig_tx = valid_tx.clone()
+            for j in 1u64..65u64 { zero_sig_tx[j] = 0u8 }
+            let res_zero_sig = try simulate_bundle(
+                codec.JsonValue.Array([
+                    codec.JsonValue.Object([
+                        ("encodedTransactions", codec.JsonValue.Array([
+                            codec.JsonValue.Str(codec.base64_encode(zero_sig_tx.view_of())),
+                        ])),
+                    ]),
+                    codec.JsonValue.Object([
+                        ("skipSigVerify", codec.JsonValue.Bool(true)),
+                    ]),
+                ]),
+                cfg,
+                store,
+                exact,
+                .None,
+            )
+
+            stop_mock_server(port)
+            let reqs = t.join()?
+            assert reqs.len() == 3
+
+            // Verify B
+            let out_overlap = res_overlap?
+            assert out_overlap.blood is .None
+            let val_ov = json_obj_get(out_overlap.result, "value") ?? codec.JsonValue.Null
+            assert json_str_field(val_ov, "summary") == .Some("succeeded")
+            let tr_ov = json_obj_get(val_ov, "transactionResults") ?? codec.JsonValue.Null
+            assert json_array_len(tr_ov) == .Some(2u64)
+            let tx0_ov = json_arr_get(tr_ov, 0) ?? codec.JsonValue.Null
+            let tx1_ov = json_arr_get(tr_ov, 1) ?? codec.JsonValue.Null
+            assert json_array_len(json_obj_get(tx0_ov, "preExecutionAccounts") ?? codec.JsonValue.Null) == .Some(60u64)
+            assert json_array_len(json_obj_get(tx0_ov, "postExecutionAccounts") ?? codec.JsonValue.Null) == .Some(60u64)
+            assert json_array_len(json_obj_get(tx1_ov, "preExecutionAccounts") ?? codec.JsonValue.Null) == .Some(60u64)
+            assert json_array_len(json_obj_get(tx1_ov, "postExecutionAccounts") ?? codec.JsonValue.Null) == .Some(60u64)
+
+            // Verify C
+            let .Err(e_missing) = res_missing_b64 else { assert false; return }
+            assert e_missing.code == ERR_SERVER_ERROR
+
+            // Verify D
+            let out_zero = res_zero_sig?
+            let val_zero = json_obj_get(out_zero.result, "value") ?? codec.JsonValue.Null
+            let sum_zero = json_obj_get(val_zero, "summary") ?? codec.JsonValue.Null
+            let failed_obj = json_obj_get(sum_zero, "failed") ?? codec.JsonValue.Null
+            assert (json_obj_get(failed_obj, "txSignature") ?? codec.JsonValue.Bool(true)).is_null()
+            assert (json_obj_get(failed_obj, "tx_signature") ?? codec.JsonValue.Bool(true)).is_null()
+        }
+    }
+}

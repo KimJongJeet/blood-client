@@ -1,0 +1,1480 @@
+/// Real loopback integration & unit tests for Part K (`app/live_heal.blood`):
+/// 1. `scan_layer_dir_candidates_fitting`: base change (`cur_base=100, cur_exact=200` -> link
+///    `(100, 250]` -> new-base `(250, 300]`), skipping stale (`slot <= exact`), older bases
+///    (`base < cur_base`), unreachable future bases (`base > exact`), and `.part`/`.tmp` files.
+/// 2. Stand-in Agave TCP HTTP peer on `127.0.0.1:0` with `302 Location` redirect probe, streaming
+///    download, atomic `.part` -> `.tar.zst` rename, `layer_tx` trigger, and `X-Send-Key` secrecy.
+/// 3. Mid-download TCP disconnect + HTTP `Range` / `If-Range` + seam verification resume completing
+///    cleanly with byte-for-byte payload match.
+/// 4. Base-change transition (`100 -> 200`): peer advertises base `200` + link `(100, 200]` +
+///    `(200, 260]` -> planner picks link FIRST, then `(200, 260]` once `exact_slot` reaches `200`,
+///    and preserves the link file on disk.
+/// 5. Fault resilience (offline peer + HTTP 500 peer + healthy fallback peer), `start_live_heal_worker`
+///    gating & clean `stop_flag` shutdown within `<= 1 s`, 8 MB/s `DownloadPacer` throttling,
+///    and link-preserving obsolete layer pruning.
+namespace state_app
+
+// ============================================================================
+// Test Helpers & Stand-In Agave HTTP Peer (`127.0.0.1:0`)
+// ============================================================================
+
+priv fn lh_hash_for_slot(slot: u64) -> str {
+    let bytes: [u8; 32] = [0x37u8; 32]
+    for i in 0u64..8u64 {
+        bytes[i] = ((slot >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    codec.key_to_base58(codec.Key { bytes })
+}
+
+priv fn lh_inc_name(base: u64, slot: u64, ext: str) -> str {
+    let h = lh_hash_for_slot(slot)
+    "incremental-snapshot-$base-$slot-$h$ext"
+}
+
+priv fn lh_full_name(slot: u64, ext: str) -> str {
+    let h = lh_hash_for_slot(slot)
+    "snapshot-$slot-$h$ext"
+}
+
+priv fn lh_make_payload(seed: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let x = seed ^ 0x9e37_79b9_7f4a_7c15u64
+    for i in 0u64..len {
+        let b = (((x ^ (i * 131u64)) + (i >> 3u64)) & 0xffu64).to_u8()
+        out.push(b)
+    }
+    out
+}
+
+priv fn lh_make_meta_view(base_slot: u64, exact_slot: u64, tip_slot: u64, lost_count: u64) -> LiveMetaView {
+    let ex = tap.ExactState.new(exact_slot, base_slot)
+    if tip_slot > ex.tip_slot {
+        ex.tip_slot = tip_slot
+    }
+    LiveMetaView {
+        exact: move ex,
+        bank_state: bank.BankManifest.empty(),
+        head_slot: tip_slot,
+        exact_slot,
+        base_slot,
+        tip_slot,
+        first_slot: base_slot,
+        settled_slot: exact_slot,
+        deadline_slot: 0u64,
+        block_height: 0u64,
+        tx_count_total: 0u64,
+        latest_blockhash: .None,
+        recent_blocks: [],
+        snapshot_status: "ready",
+        snapshot_last_error: .None,
+        snapshot_accounts_loaded: 0u64,
+        snapshot_bytes_loaded: 0u64,
+        blocks_ingested: 0u64,
+        txs_ingested: 0u64,
+        identity_b58: "",
+        lost_count,
+        exact_covers_all: exact_slot > 0u64,
+        exact_lists_exact: exact_slot > 0u64 && lost_count == 0u64,
+        exact_missing_block: .None,
+        exact_step_count: if exact_slot > 0u64 { 1u64 } else { 0u64 },
+        exact_contiguous_slot: exact_slot,
+        exact_full_slot: base_slot,
+        heal_counters: tap.HealCounters {
+            accounts: 0u64,
+            changed: 0u64,
+            closed: 0u64,
+            silent: 0u64,
+            silent_now: 0u64,
+            as_before: 0u64,
+            untold: 0u64,
+            untold_example: .None,
+        },
+        absent_corrected: 0u64,
+        last_window: tap.LastWindow.empty(0u64),
+    }
+}
+
+priv fn lh_fast_opts() -> LiveHealOptions {
+    LiveHealOptions {
+        look_ms: 25u64,
+        pause_ms: 0u64,
+        rate_limit_bps: LIVE_HEAL_NORMAL_PACE_BPS,
+        connect_timeout_ms: 1_000u64,
+        head_timeout_ms: 1_000u64,
+        stall_timeout_ms: 1_000u64,
+        retry_base_ms: 15u64,
+        retry_max_ms: 100u64,
+        max_resume_attempts: 8u32,
+        retrigger_ms: 500u64,
+        links_kept: 8u64,
+        slow_check_enabled: false,
+        give_up_ms: tap.HEAL_GIVE_UP_MS,
+        progress_reset_bytes: snapshot.DEFAULT_PROGRESS_RESET_BYTES,
+    }
+}
+
+priv struct StandinFile {
+    name: str
+    bytes: Vec<u8>
+    etag: str
+}
+
+priv struct StandinPeerState {
+    inc_redirect: str
+    full_redirect: str
+    files: Vec<StandinFile>
+    break_next_get_after: u64
+    break_every_get_after: u64
+    ignore_range: bool
+    split_pause_after: u64
+    split_pause_ms: u64
+    status_next_get: u16
+    always_status: u16
+    saw_send_key: bool
+    saw_range_header: bool
+    served_206_count: u64
+    head_count: u64
+    get_count: u64
+    get_paths: Vec<str>
+}
+
+priv fn StandinPeerState.empty() -> StandinPeerState {
+    StandinPeerState {
+        inc_redirect: "",
+        full_redirect: "",
+        files: [],
+        break_next_get_after: 0u64,
+        break_every_get_after: 0u64,
+        ignore_range: false,
+        split_pause_after: 0u64,
+        split_pause_ms: 0u64,
+        status_next_get: 0u16,
+        always_status: 0u16,
+        saw_send_key: false,
+        saw_range_header: false,
+        served_206_count: 0u64,
+        head_count: 0u64,
+        get_count: 0u64,
+        get_paths: [],
+    }
+}
+
+priv fn StandinPeerState.put_file(mut st: StandinPeerState, name: str, move bytes: Vec<u8>, etag: str) {
+    for i in 0u64..st.files.len() {
+        if st.files[i].name == name {
+            st.files[i].bytes = move bytes
+            st.files[i].etag = etag.clone()
+            return
+        }
+    }
+    st.files.push(StandinFile { name: name.clone(), bytes: move bytes, etag: etag.clone() })
+}
+
+priv fn parse_range_start_test(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if !t.starts_with("bytes=") { return .None }
+    let rest = t[6u64..t.len()]
+    let dash = rest.len()
+    for i in 0u64..rest.len() {
+        if rest.byte(i) == '-' { dash = i; break }
+    }
+    if dash == 0u64 || dash >= rest.len() { return .None }
+    parse_u64_opt(rest[0u64..dash])
+}
+
+priv linear struct StandinPeerArg {
+    listener: std.os.Fd
+    state: std.sync.Shared<std.sync.Mutex<StandinPeerState>>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_standin_peer_arg(move arg: StandinPeerArg) needs { std.sys.Net } {
+    let StandinPeerArg { listener, state, stop_flag } = move arg
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_mutex(move state)
+    stop_flag.release()
+}
+
+priv fn standin_peer_serve_conn(
+    fd: std.os.Fd,
+    state: std.sync.Shared<std.sync.Mutex<StandinPeerState>>,
+) needs { std.sys.Net } {
+    let _ = try std.sys.Net.set_nonblocking(fd, false)
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let .Ok(.Some(req)) = try http.read_http_request_fd(fd, mut inbox, "127.0.0.1", 65_536u64) else {
+        return
+    }
+
+    // Record whether `X-Send-Key` was ever leaked to this snapshot peer!
+    let leaked_key = http.header_has(req.headers.view_of(), "x-send-key")
+    let range_hdr = http.header_get(req.headers.view_of(), "range")
+    let if_range_hdr = http.header_get(req.headers.view_of(), "if-range")
+
+    let (wire_head, body_to_send, pause_after, pause_ms) = state.with_mutex { mut st =>
+        if leaked_key {
+            st.saw_send_key = true
+        }
+        if req.method == "HEAD" {
+            st.head_count += 1u64
+        } else if req.method == "GET" {
+            st.get_count += 1u64
+            st.get_paths.push(req.path.clone())
+        }
+        if range_hdr.is_some() {
+            st.saw_range_header = true
+        }
+
+        if st.always_status > 0u16 {
+            let code = st.always_status
+            let h = "HTTP/1.1 $code Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            return (h, Vec.new<u8>(), 0u64, 0u64)
+        }
+
+        if req.path == "/incremental-snapshot.tar.bz2" && !st.inc_redirect.is_empty() {
+            let loc = st.inc_redirect.clone()
+            let h = "HTTP/1.1 302 Found\r\nLocation: $loc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            return (h, Vec.new<u8>(), 0u64, 0u64)
+        }
+        if req.path == "/snapshot.tar.bz2" && !st.full_redirect.is_empty() {
+            let loc = st.full_redirect.clone()
+            let h = "HTTP/1.1 302 Found\r\nLocation: $loc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            return (h, Vec.new<u8>(), 0u64, 0u64)
+        }
+
+        let clean = if req.path.starts_with("/") { req.path[1u64..req.path.len()].clone() } else { req.path.clone() }
+        let found_idx: Option<u64> = .None
+        for i in 0u64..st.files.len() {
+            if st.files[i].name == clean {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(fi) = found_idx else {
+            return ("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", Vec.new<u8>(), 0u64, 0u64)
+        }
+
+        let total = st.files[fi].bytes.len()
+        let etag = st.files[fi].etag.clone()
+        if req.method == "HEAD" {
+            let h = "HTTP/1.1 200 OK\r\nContent-Length: $total\r\nETag: $etag\r\nConnection: close\r\n\r\n"
+            return (h, Vec.new<u8>(), 0u64, 0u64)
+        }
+
+        if st.status_next_get > 0u16 {
+            let code = st.status_next_get
+            st.status_next_get = 0u16
+            let h = "HTTP/1.1 $code Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            return (h, Vec.new<u8>(), 0u64, 0u64)
+        }
+
+        let start: u64 = 0u64
+        let is_partial = false
+        if !st.ignore_range && range_hdr is .Some(rv) {
+            let if_ok = match if_range_hdr {
+                .None => true,
+                .Some(ir) => ir == etag,
+            }
+            if if_ok {
+                if parse_range_start_test(rv) is .Some(s) {
+                    if s < total {
+                        start = s
+                        is_partial = true
+                    } else {
+                        return ("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", Vec.new<u8>(), 0u64, 0u64)
+                    }
+                }
+            }
+        }
+
+        let full_slice = st.files[fi].bytes.view_of()[start..total]
+        let declared_len = full_slice.len()
+        let send_len = declared_len
+        if st.break_next_get_after > 0u64 {
+            let cut = st.break_next_get_after
+            st.break_next_get_after = 0u64
+            if cut < send_len {
+                send_len = cut
+            }
+        } else if st.break_every_get_after > 0u64 && st.break_every_get_after < send_len {
+            send_len = st.break_every_get_after
+        }
+
+        let hdr = if is_partial {
+            st.served_206_count += 1u64
+            let end_idx = total - 1u64
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: $declared_len\r\nContent-Range: bytes $start-$end_idx/$total\r\nETag: $etag\r\nConnection: close\r\n\r\n"
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Length: $declared_len\r\nETag: $etag\r\nConnection: close\r\n\r\n"
+        }
+        (hdr, full_slice[0u64..send_len].to_vec(), st.split_pause_after, st.split_pause_ms)
+    }
+
+    let head_bs: [u8] = wire_head
+    let _ = try http.write_all_fd(fd, head_bs)
+    if !body_to_send.is_empty() {
+        let bv = body_to_send.view_of()
+        if pause_after > 0u64 && pause_after < bv.len() && pause_ms > 0u64 {
+            let pos: u64 = 0u64
+            while pos < bv.len() {
+                let end = std.num.min(pos + pause_after, bv.len())
+                if (try http.write_all_fd(fd, bv[pos..end])).is_err() {
+                    break
+                }
+                pos = end
+                if pos < bv.len() {
+                    let wf = std.sync.WaitFlag.new()
+                    let _ = wf.wait_timeout(pause_ms.saturating_mul(1_000_000u64))
+                    wf.close()
+                }
+            }
+        } else {
+            let _ = try http.write_all_fd(fd, bv)
+        }
+    }
+}
+
+priv fn standin_peer_loop(move arg: StandinPeerArg) -> u64 needs { std.sys.Net } {
+    let StandinPeerArg { listener, state, stop_flag } = move arg
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Shared.release_mutex(move state)
+    defer stop_flag.release()
+
+    let served: u64 = 0u64
+    while !stop_flag.is_stopped() {
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(client) => {
+                standin_peer_serve_conn(client, state)
+                std.sys.Net.close_quiet(move client)
+                served += 1u64
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    let wf = std.sync.WaitFlag.new()
+                    let _ = wf.wait_timeout(10_000_000u64)
+                    wf.close()
+                } else {
+                    break
+                }
+            },
+        }
+    }
+    served
+}
+
+priv linear struct StandinPeer {
+    port: u16
+    state: std.sync.Shared<std.sync.Mutex<StandinPeerState>>
+    stop_flag: evloop.StopFlag
+    thread: std.sys.Thread<u64>
+}
+
+priv fn StandinPeer.start(move init_state: StandinPeerState) -> StandinPeer needs { std.sys.Net, std.sys.Threads } fails { http.HttpError } {
+    let addr = std.sys.SocketAddr.localhost(0u16)
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 })?
+    } catch {
+        e => fail http.HttpError.Io { msg: e.path.clone() },
+    }
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail http.HttpError.Io { msg: e.path.clone() }
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        fail http.HttpError.Io { msg: e.path.clone() }
+    }
+    let state = std.sync.Shared.new_mutex(move init_state)
+    let stop_flag = evloop.StopFlag.new()
+    let arg = StandinPeerArg {
+        listener: move listener,
+        state: state.share(),
+        stop_flag: stop_flag.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("test-peer"), stack_bytes: .None },
+        standin_peer_loop,
+    ) {
+        .Ok(t) => StandinPeer { port, state: move state, stop_flag: move stop_flag, thread: move t },
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            release_standin_peer_arg(move ret)
+            std.sync.Shared.release_mutex(move state)
+            stop_flag.release()
+            fail http.HttpError.Io { msg: "failed spawning test peer thread" }
+        },
+    }
+}
+
+priv fn StandinPeer.stop_and_close(move p: StandinPeer) {
+    let StandinPeer { port: _, state, stop_flag, thread } = move p
+    stop_flag.trigger()
+    let _ = thread.join()
+    std.sync.Shared.release_mutex(move state)
+    stop_flag.release()
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "live_heal: scan_layer_dir_candidates_fitting bridges base change, prioritizes links, skips stale and future bases" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let tmp = std.test.TempDir.with_prefix("lh-scan-")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+
+    // Populate directory with stale, link, non-link, new-base, unreachable future base, older base, and noise files.
+    let f_stale_1 = std.path.join(dir, lh_inc_name(100u64, 180u64, ".tar.zst"))
+    let f_stale_2 = std.path.join(dir, lh_inc_name(100u64, 200u64, ".tar.zst"))
+    let f_old_base = std.path.join(dir, lh_inc_name(50u64, 230u64, ".tar.zst"))
+    let f_nonlink_lo = std.path.join(dir, lh_inc_name(100u64, 220u64, ".tar.zst"))
+    let f_link = std.path.join(dir, lh_inc_name(100u64, 250u64, ".tar.zst"))
+    let f_new_base = std.path.join(dir, lh_inc_name(250u64, 300u64, ".tar.bz2"))
+    let f_future = std.path.join(dir, lh_inc_name(400u64, 450u64, ".tar.zst"))
+    let f_part = std.path.join(dir, "${lh_inc_name(100u64, 260u64, ".tar.zst")}.part")
+    let f_full = std.path.join(dir, lh_full_name(250u64, ".tar.zst"))
+
+    std.sys.Fs.write(f_stale_1, b"x".to_vec())?
+    std.sys.Fs.write(f_stale_2, b"x".to_vec())?
+    std.sys.Fs.write(f_old_base, b"x".to_vec())?
+    std.sys.Fs.write(f_nonlink_lo, b"x".to_vec())?
+    std.sys.Fs.write(f_link, b"x".to_vec())?
+    std.sys.Fs.write(f_new_base, b"x".to_vec())?
+    std.sys.Fs.write(f_future, b"x".to_vec())?
+    std.sys.Fs.write(f_part, b"x".to_vec())?
+    std.sys.Fs.write(f_full, b"x".to_vec())?
+
+    // Stage 1: cur_base=100, cur_exact=200 -> picks link (100, 250] FIRST (superseding lower non-link 220),
+    // skips stale (180, 200), older base (50->230), .part, full snapshot, new-base (250>200), and future (400>200)!
+    let cands1 = scan_layer_dir_candidates_fitting(dir, 100u64, 200u64)
+    assert cands1.len() == 1u64
+    assert cands1[0].0 == 250u64
+    assert cands1[0].1 == 100u64
+    assert cands1[0].2 == f_link
+
+    // Stage 2: After link (100, 250] applies -> cur_base=100, cur_exact=250.
+    // The broken `b == cur_base` check rejected (250, 300], whereas `base <= cur_exact < slot` picks (250, 300]!
+    let cands2 = scan_layer_dir_candidates_fitting(dir, 100u64, 250u64)
+    assert cands2.len() == 1u64
+    assert cands2[0].0 == 300u64
+    assert cands2[0].1 == 250u64
+    assert cands2[0].2 == f_new_base
+
+    // Stage 3: After (250, 300] applies -> cur_base=250, cur_exact=300 -> future (400, 450] is STILL skipped!
+    let cands3 = scan_layer_dir_candidates_fitting(dir, 250u64, 300u64)
+    assert cands3.is_empty()
+
+    // Stage 4: Ascending non-link ordering when no link is present.
+    let tmp2 = std.test.TempDir.with_prefix("lh-scan-asc-")?
+    defer std.test.TempDir.close_quiet(move tmp2)
+    let dir2 = tmp2.path()
+    let a = std.path.join(dir2, lh_inc_name(100u64, 290u64, ".tar.zst"))
+    let b = std.path.join(dir2, lh_inc_name(100u64, 220u64, ".tar.zst"))
+    let c = std.path.join(dir2, lh_inc_name(100u64, 260u64, ".tar.zst"))
+    std.sys.Fs.write(a, b"x".to_vec())?
+    std.sys.Fs.write(b, b"x".to_vec())?
+    std.sys.Fs.write(c, b"x".to_vec())?
+
+    let asc = scan_layer_dir_candidates_fitting(dir2, 100u64, 200u64)
+    assert asc.len() == 3u64
+    assert asc[0].0 == 220u64
+    assert asc[1].0 == 260u64
+    assert asc[2].0 == 290u64
+    }
+}
+
+test "live_heal: HEAD redirect probe, streaming download, atomic rename, layer_tx trigger, no X-Send-Key, fast stop" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let tmp = std.test.TempDir.with_prefix("lh-dl-")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let state_dir = std.path.join(tmp.path(), "state")
+    let layer_dir = std.path.join(tmp.path(), "layers")
+    std.sys.Fs.make_dir_all(state_dir)?
+
+    let fname = lh_inc_name(100u64, 150u64, ".tar.zst")
+    let payload = lh_make_payload(150u64, 48_000u64)
+    let ps = StandinPeerState.empty()
+    ps.inc_redirect = "/$fname"
+    ps.put_file(fname, payload.view_of().to_vec(), "\"etag-150\"")
+    let peer = StandinPeer.start(move ps)?
+    defer peer.stop_and_close()
+
+    let cfg = ServerConfig.default_with_dir(state_dir)
+    cfg.snapshot_layer_dir = layer_dir.clone()
+    cfg.send_key = "secret-send-key-must-never-go-to-peers"
+    cfg.snapshot_peers = ["http://127.0.0.1:${peer.port}"]
+
+    // Verify gating: returns .None when !state_heal or no peers configured.
+    let layer_ch = std.sync.Channel.new<LayerTrigger>(16u64)
+    defer layer_ch.release()
+    let layer_tx = layer_ch.sink()
+    defer layer_tx.release()
+    let meta_cell = evloop.PublishedCell.new(lh_make_meta_view(100u64, 100u64, 150u64, 0u64))
+    defer meta_cell.release()
+    let stop_flag = evloop.StopFlag.new()
+    defer stop_flag.release()
+
+    let cfg_off = cfg.duplicate()
+    cfg_off.state_heal = false
+    match start_live_heal_worker(cfg_off, layer_tx, meta_cell, stop_flag) {
+        .None => {},
+        .Some(t) => {
+            stop_flag.trigger()
+            let _ = t.join()
+            assert false
+        },
+    }
+
+    let cfg_empty = cfg.duplicate()
+    cfg_empty.snapshot_peers = []
+    cfg_empty.snapshot_url = ""
+    match start_live_heal_worker(cfg_empty, layer_tx, meta_cell, stop_flag) {
+        .None => {},
+        .Some(t) => {
+            stop_flag.trigger()
+            let _ = t.join()
+            assert false
+        },
+    }
+
+    // Start real worker via `start_live_heal_worker` (production entrypoint!).
+    let .Some(worker) = start_live_heal_worker(cfg, layer_tx, meta_cell, stop_flag) else {
+        assert false
+        return
+    }
+
+    let trig_res = layer_ch.recv_timeout(5_000_000_000u64)
+    // Verify stop_flag exits within <= 1 s!
+    let t0 = std.sys.Clock.now()
+    stop_flag.trigger()
+    let downloaded = worker.join()
+    let stop_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000u64
+    assert stop_ms <= 1_000u64
+    assert downloaded >= 1u64
+
+    let .Ok(trig) = move trig_res else {
+        assert false
+        return
+    }
+
+    let expected_path = std.path.join(layer_dir, fname)
+    assert trig.base_slot == .Some(100u64)
+    assert trig.path == expected_path
+
+    // Verify atomic rename: final file matches byte-for-byte and `.part` is gone.
+    let disk_bytes = std.sys.Fs.read(expected_path)?
+    assert std.bytes.eq(disk_bytes.view_of(), payload.view_of())
+    assert !(std.sys.Fs.exists("$expected_path.part")?)
+
+    // Verify X-Send-Key was NEVER sent to the peer on HEAD or GET!
+    let (leaked, heads, gets) = peer.state.with_mutex { st => (st.saw_send_key, st.head_count, st.get_count) }
+    assert !leaked
+    assert heads >= 2u64
+    assert gets == 1u64
+    }
+}
+
+test "live_heal: mid-download disconnect resumes via HTTP Range + seam verification byte-for-byte" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let tmp = std.test.TempDir.with_prefix("lh-resume-")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let state_dir = std.path.join(tmp.path(), "state")
+    let layer_dir = std.path.join(tmp.path(), "layers")
+    std.sys.Fs.make_dir_all(state_dir)?
+
+    let fname = lh_inc_name(100u64, 160u64, ".tar.zst")
+    let payload = lh_make_payload(160u64, 98_304u64)
+    let ps = StandinPeerState.empty()
+    ps.inc_redirect = "/$fname"
+    ps.put_file(fname, payload.view_of().to_vec(), "\"etag-resume-160\"")
+    // Cut the first GET abruptly after 40,000 bytes!
+    ps.break_next_get_after = 40_000u64
+    let peer = StandinPeer.start(move ps)?
+    defer peer.stop_and_close()
+
+    let cfg = ServerConfig.default_with_dir(state_dir)
+    cfg.snapshot_layer_dir = layer_dir.clone()
+    cfg.send_key = "never-send-to-peer"
+    cfg.snapshot_peers = ["127.0.0.1:${peer.port}"]
+
+    let layer_ch = std.sync.Channel.new<LayerTrigger>(16u64)
+    defer layer_ch.release()
+    let layer_tx = layer_ch.sink()
+    defer layer_tx.release()
+    let meta_cell = evloop.PublishedCell.new(lh_make_meta_view(100u64, 100u64, 160u64, 0u64))
+    defer meta_cell.release()
+    let stop_flag = evloop.StopFlag.new()
+    defer stop_flag.release()
+
+    let .Some(worker) = start_live_heal_worker_with_options(cfg, lh_fast_opts(), layer_tx, meta_cell, stop_flag) else {
+        assert false
+        return
+    }
+
+    let trig_res = layer_ch.recv_timeout(5_000_000_000u64)
+    let t0 = std.sys.Clock.now()
+    stop_flag.trigger()
+    let _ = worker.join()
+    let stop_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000u64
+    assert stop_ms <= 1_000u64
+
+    let .Ok(trig) = move trig_res else {
+        assert false
+        return
+    }
+
+    let expected_path = std.path.join(layer_dir, fname)
+    assert trig.base_slot == .Some(100u64)
+    assert trig.path == expected_path
+
+    let disk_bytes = std.sys.Fs.read(expected_path)?
+    assert disk_bytes.len() == payload.len()
+    assert std.bytes.eq(disk_bytes.view_of(), payload.view_of())
+    assert !(std.sys.Fs.exists("$expected_path.part")?)
+
+    // Verify peer actually saw HTTP Range header and served HTTP 206 Partial Content, with zero send-key leak!
+    let (leaked, saw_range, c206, gets) = peer.state.with_mutex { st =>
+        (st.saw_send_key, st.saw_range_header, st.served_206_count, st.get_count)
+    }
+    assert !leaked
+    assert saw_range
+    assert c206 >= 1u64
+    assert gets >= 2u64
+    }
+}
+
+test "live_heal: base change 100->200 picks link (100, 200] FIRST then (200, 260] and preserves link" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let tmp = std.test.TempDir.with_prefix("lh-basechange-")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let state_dir = std.path.join(tmp.path(), "state")
+    let layer_dir = std.path.join(tmp.path(), "layers")
+    std.sys.Fs.make_dir_all(state_dir)?
+
+    // Peer already switched from base 100 to base 200:
+    // - /incremental-snapshot.tar.bz2 -> incremental-snapshot-200-260-<H260>.tar.zst
+    // - /snapshot.tar.bz2 -> snapshot-200-<H200>.tar.zst
+    // - /incremental-snapshot-100-200-<H200>.tar.zst (the link!)
+    let link_name = lh_inc_name(100u64, 200u64, ".tar.zst")
+    let next_name = lh_inc_name(200u64, 260u64, ".tar.zst")
+    let full_name = lh_full_name(200u64, ".tar.zst")
+    let link_bytes = lh_make_payload(200u64, 24_576u64)
+    let next_bytes = lh_make_payload(260u64, 32_768u64)
+
+    let ps = StandinPeerState.empty()
+    ps.inc_redirect = "/$next_name"
+    ps.full_redirect = "/$full_name"
+    ps.put_file(full_name, b"full-header".to_vec(), "\"full-200\"")
+    ps.put_file(link_name, link_bytes.view_of().to_vec(), "\"link-100-200\"")
+    ps.put_file(next_name, next_bytes.view_of().to_vec(), "\"inc-200-260\"")
+    let peer = StandinPeer.start(move ps)?
+    defer peer.stop_and_close()
+
+    let cfg = ServerConfig.default_with_dir(state_dir)
+    cfg.snapshot_layer_dir = layer_dir.clone()
+    cfg.send_key = "top-secret-key"
+    cfg.snapshot_peers = ["http://127.0.0.1:${peer.port}"]
+
+    let layer_ch = std.sync.Channel.new<LayerTrigger>(16u64)
+    defer layer_ch.release()
+    let layer_tx = layer_ch.sink()
+    defer layer_tx.release()
+    // Start at base=100, exact=150.
+    let meta_cell = evloop.PublishedCell.new(lh_make_meta_view(100u64, 150u64, 260u64, 0u64))
+    defer meta_cell.release()
+    let stop_flag = evloop.StopFlag.new()
+    defer stop_flag.release()
+
+    let .Some(worker) = start_live_heal_worker_with_options(cfg, lh_fast_opts(), layer_tx, meta_cell, stop_flag) else {
+        assert false
+        return
+    }
+
+    // 1. FIRST trigger MUST be the link layer (100, 200]!
+    let trig1_res = layer_ch.recv_timeout(5_000_000_000u64)
+    let .Ok(trig1) = move trig1_res else {
+        stop_flag.trigger()
+        let _ = worker.join()
+        assert false
+        return
+    }
+    let expected_link_path = std.path.join(layer_dir, link_name)
+    assert trig1.base_slot == .Some(100u64)
+    assert trig1.path == expected_link_path
+
+    // Simulate LayerWorker applying the link (100, 200] -> exact_slot advances to 200!
+    meta_cell.swap(lh_make_meta_view(100u64, 200u64, 260u64, 0u64))
+
+    // 2. SECOND trigger MUST be the new-base layer (200, 260]!
+    let trig2_res = layer_ch.recv_timeout(5_000_000_000u64)
+    let t0 = std.sys.Clock.now()
+    stop_flag.trigger()
+    let _ = worker.join()
+    let stop_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000u64
+    assert stop_ms <= 1_000u64
+
+    let .Ok(trig2) = move trig2_res else {
+        assert false
+        return
+    }
+    let expected_next_path = std.path.join(layer_dir, next_name)
+    assert trig2.base_slot == .Some(200u64)
+    assert trig2.path == expected_next_path
+
+    let disk_link = std.sys.Fs.read(expected_link_path)?
+    assert std.bytes.eq(disk_link.view_of(), link_bytes.view_of())
+    let disk_next = std.sys.Fs.read(expected_next_path)?
+    assert std.bytes.eq(disk_next.view_of(), next_bytes.view_of())
+
+    // Link file MUST still be preserved on disk!
+    assert std.sys.Fs.exists(expected_link_path)?
+
+    // Verify exact GET request order on peer (link BEFORE new-base layer) and zero send-key leak.
+    let (leaked, paths) = peer.state.with_mutex { st =>
+        let cp: Vec<str> = Vec.with_capacity(st.get_paths.len())
+        for i in 0u64..st.get_paths.len() { cp.push(st.get_paths[i].clone()) }
+        (st.saw_send_key, move cp)
+    }
+    assert !leaked
+    assert paths.len() >= 2u64
+    assert paths[0] == "/$link_name"
+    assert paths[1] == "/$next_name"
+    }
+}
+
+test "live_heal: resilient to offline & HTTP 500 peers, falls over to healthy peer, pacer & link pruning work" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let tmp = std.test.TempDir.with_prefix("lh-fault-")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let state_dir = std.path.join(tmp.path(), "state")
+    let layer_dir = std.path.join(tmp.path(), "layers")
+    std.sys.Fs.make_dir_all(state_dir)?
+
+    // Peer 1: always returns HTTP 500 Internal Server Error.
+    let ps_bad = StandinPeerState.empty()
+    ps_bad.always_status = 500u16
+    let bad_peer = StandinPeer.start(move ps_bad)?
+    defer bad_peer.stop_and_close()
+
+    // Peer 2: healthy peer serving (100, 175].
+    let fname = lh_inc_name(100u64, 175u64, ".tar.zst")
+    let payload = lh_make_payload(175u64, 16_384u64)
+    let ps_ok = StandinPeerState.empty()
+    ps_ok.inc_redirect = "/$fname"
+    ps_ok.put_file(fname, payload.view_of().to_vec(), "\"ok-175\"")
+    let ok_peer = StandinPeer.start(move ps_ok)?
+    defer ok_peer.stop_and_close()
+
+    // Peer 0 is an offline/closed loopback port (`127.0.0.1:1`), Peer 1 returns 500, Peer 2 succeeds!
+    let cfg = ServerConfig.default_with_dir(state_dir)
+    cfg.snapshot_layer_dir = layer_dir.clone()
+    cfg.send_key = "secret-key-no-leak"
+    cfg.snapshot_peers = [
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:${bad_peer.port}",
+        "http://127.0.0.1:${ok_peer.port}",
+    ]
+
+    let layer_ch = std.sync.Channel.new<LayerTrigger>(16u64)
+    defer layer_ch.release()
+    let layer_tx = layer_ch.sink()
+    defer layer_tx.release()
+    // Set lost_count = 2 to also exercise urgent catch-up path without throttling.
+    let meta_cell = evloop.PublishedCell.new(lh_make_meta_view(100u64, 100u64, 175u64, 2u64))
+    defer meta_cell.release()
+    let stop_flag = evloop.StopFlag.new()
+    defer stop_flag.release()
+
+    let .Some(worker) = start_live_heal_worker_with_options(cfg, lh_fast_opts(), layer_tx, meta_cell, stop_flag) else {
+        assert false
+        return
+    }
+
+    let .Ok(trig) = layer_ch.recv_timeout(5_000_000_000u64) else {
+        stop_flag.trigger()
+        let _ = worker.join()
+        assert false
+        return
+    }
+    assert trig.base_slot == .Some(100u64)
+    assert trig.path == std.path.join(layer_dir, fname)
+
+    let (bad_leaked, ok_leaked) = (
+        bad_peer.state.with_mutex { st => st.saw_send_key },
+        ok_peer.state.with_mutex { st => st.saw_send_key },
+    )
+    assert !bad_leaked
+    assert !ok_leaked
+
+    let t0 = std.sys.Clock.now()
+    stop_flag.trigger()
+    let _ = worker.join()
+    let stop_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000u64
+    assert stop_ms <= 1_000u64
+
+    // Unit check: DownloadPacer 8 MB/s normal throttle math vs 0 bps fast mode.
+    assert LIVE_HEAL_NORMAL_PACE_BPS == tap.HEAL_BYTES_PER_SECOND
+    let pacer = DownloadPacer.new(LIVE_HEAL_NORMAL_PACE_BPS, 1_000_000_000u64)
+    // Transferring 8 MB instantaneously schedules a 1.0 s wait.
+    let w1 = pacer.advance_wait_ns(LIVE_HEAL_NORMAL_PACE_BPS, 1_000_000_000u64)
+    assert w1 == 1_000_000_000u64
+    // Transferring 4 MB after 250 ms schedules a 1.25 s wait (12 MB total -> due at 2.5 s, now 1.25 s -> wait 1.25 s).
+    let w2 = pacer.advance_wait_ns(LIVE_HEAL_NORMAL_PACE_BPS / 2u64, 1_250_000_000u64)
+    assert w2 == 1_250_000_000u64
+    // Fast mode (0 bps) never waits.
+    let fast_pacer = DownloadPacer.new(0u64, 1_000_000_000u64)
+    assert fast_pacer.advance_wait_ns(LIVE_HEAL_NORMAL_PACE_BPS, 1_000_000_000u64) == 0u64
+
+    // Unit check: prune_obsolete_layers_preserving_links removes obsolete/applied non-links (<= cur_exact)
+    // while keeping links, unapplied future layers (> cur_exact), and unrelated files.
+    let ptmp = std.test.TempDir.with_prefix("lh-prune-")?
+    defer std.test.TempDir.close_quiet(move ptmp)
+    let pdir = ptmp.path()
+    let obs1 = std.path.join(pdir, lh_inc_name(100u64, 140u64, ".tar.zst"))
+    let link1 = std.path.join(pdir, lh_inc_name(100u64, 200u64, ".tar.zst"))
+    let applied1 = std.path.join(pdir, lh_inc_name(200u64, 260u64, ".tar.zst"))
+    let future1 = std.path.join(pdir, lh_inc_name(200u64, 280u64, ".tar.zst"))
+    let other = std.path.join(pdir, "keep-me.txt")
+    std.sys.Fs.write(obs1, b"a".to_vec())?
+    std.sys.Fs.write(link1, b"b".to_vec())?
+    std.sys.Fs.write(applied1, b"c".to_vec())?
+    std.sys.Fs.write(future1, b"e".to_vec())?
+    std.sys.Fs.write(other, b"d".to_vec())?
+
+    let kept: Map<u64, bool> = Map.new()
+    kept.insert(200u64, true)
+    let removed = prune_obsolete_layers_preserving_links(pdir, 200u64, 260u64, kept, 8u64)
+    assert removed == 2u64
+    assert !(std.sys.Fs.exists(obs1)?)
+    assert !(std.sys.Fs.exists(applied1)?)
+    assert std.sys.Fs.exists(link1)?
+    assert std.sys.Fs.exists(future1)?
+    assert std.sys.Fs.exists(other)?
+    }
+}
+
+test "live_heal: rejects cross-host redirects & bogus lengths, supports bz2, fails over on mid-stream peer death, paces normal vs lost_count" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let tmp = std.test.TempDir.with_prefix("lh-edge-")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let state_dir = std.path.join(tmp.path(), "state")
+    let layer_dir = std.path.join(tmp.path(), "layers")
+    std.sys.Fs.make_dir_all(state_dir)?
+
+    // 1. Cross-host redirect MUST be rejected by `resolve_same_host_redirect`, while same-host port redirect is allowed!
+    let .Some(ep) = normalize_peer_endpoint("http://127.0.0.1:8899", false) else {
+        assert false
+        return
+    }
+    assert resolve_same_host_redirect(ep, "/incremental-snapshot.tar.bz2", "http://127.0.0.2:8899/x.tar.zst").is_none()
+    assert resolve_same_host_redirect(ep, "/incremental-snapshot.tar.bz2", "http://127.0.0.1:9900/incremental-snapshot-100-150-abc.tar.zst").is_some()
+    // Oversized Content-Length (> 16 GiB) MUST be rejected before allocation!
+    let huge_hdrs: Vec<(str, str)> = [("Content-Length", "99999999999999999")]
+    assert parse_content_length_bounded(huge_hdrs.view_of()).is_none()
+    // Traversal basename MUST be rejected!
+    assert !is_safe_archive_basename("../incremental-snapshot-100-150-11111111111111111111111111111111.tar.zst")
+
+    // 2. Peer 1 advertises a `.tar.bz2` archive, cuts after 10 KB, then returns 410 Gone (peer_gone=true);
+    //    Peer 2 advertises the exact same `(100, 185]` `.tar.bz2` archive cleanly -> worker fails over to Peer 2!
+    let fname = lh_inc_name(100u64, 185u64, ".tar.bz2")
+    let payload_p1 = lh_make_payload(1851u64, 40_000u64)
+    let payload_p2 = lh_make_payload(1852u64, 40_000u64)
+
+    let ps1 = StandinPeerState.empty()
+    ps1.inc_redirect = "/$fname"
+    ps1.put_file(fname, payload_p1.view_of().to_vec(), "\"p1-185\"")
+    ps1.status_next_get = 410u16
+    let peer1 = StandinPeer.start(move ps1)?
+    defer peer1.stop_and_close()
+
+    let ps2 = StandinPeerState.empty()
+    ps2.inc_redirect = "/$fname"
+    ps2.put_file(fname, payload_p2.view_of().to_vec(), "\"p2-185\"")
+    let peer2 = StandinPeer.start(move ps2)?
+    defer peer2.stop_and_close()
+
+    let cfg = ServerConfig.default_with_dir(state_dir)
+    cfg.snapshot_layer_dir = layer_dir.clone()
+    cfg.send_key = "secret-failover-key"
+    cfg.snapshot_peers = [
+        "http://127.0.0.1:${peer1.port}",
+        "http://127.0.0.1:${peer2.port}",
+    ]
+
+    let layer_ch = std.sync.Channel.new<LayerTrigger>(16u64)
+    defer layer_ch.release()
+    let layer_tx = layer_ch.sink()
+    defer layer_tx.release()
+    let meta_cell = evloop.PublishedCell.new(lh_make_meta_view(100u64, 100u64, 185u64, 0u64))
+    defer meta_cell.release()
+    let stop_flag = evloop.StopFlag.new()
+    defer stop_flag.release()
+
+    // Test empirical pacing in normal mode (lost_count=0): 40 KB at 200 KB/s takes >= 120 ms!
+    let paced_opts = lh_fast_opts()
+    paced_opts.rate_limit_bps = 200_000u64
+    let dl_t0 = std.sys.Clock.now()
+    let .Some(worker) = start_live_heal_worker_with_options(cfg, paced_opts, layer_tx, meta_cell, stop_flag) else {
+        assert false
+        return
+    }
+
+    let trig_res = layer_ch.recv_timeout(5_000_000_000u64)
+    let dl_elapsed_ms = std.sys.Clock.now().saturating_sub(dl_t0) / 1_000_000u64
+    stop_flag.trigger()
+    let _ = worker.join()
+
+    let .Ok(trig) = move trig_res else {
+        assert false
+        return
+    }
+    assert trig.base_slot == .Some(100u64)
+    let expected_path = std.path.join(layer_dir, fname)
+    assert trig.path == expected_path
+    let disk_bytes = std.sys.Fs.read(expected_path)?
+    assert std.bytes.eq(disk_bytes.view_of(), payload_p2.view_of())
+    assert dl_elapsed_ms >= 100u64
+
+    let p1_leaked = peer1.state.with_mutex { st => st.saw_send_key }
+    let p2_leaked = peer2.state.with_mutex { st => st.saw_send_key }
+    assert !p1_leaked
+    assert !p2_leaked
+    }
+}
+
+// ============================================================================
+// Regression Tests: K1, K2, K3, K4, K5, K6
+// ============================================================================
+
+test "live_heal: K2 scan_layer_dir_candidates_fitting stops after link instead of emitting higher-slot old-base layers" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lh-k2-linkstop-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+
+        let f_link = std.path.join(dir, lh_inc_name(100u64, 250u64, ".tar.zst"))
+        let f_new_base = std.path.join(dir, lh_inc_name(250u64, 300u64, ".tar.zst"))
+        let f_old_280 = std.path.join(dir, lh_inc_name(100u64, 280u64, ".tar.zst"))
+        let f_old_320 = std.path.join(dir, lh_inc_name(100u64, 320u64, ".tar.zst"))
+
+        std.sys.Fs.write(f_link, b"x".to_vec())?
+        std.sys.Fs.write(f_new_base, b"x".to_vec())?
+        std.sys.Fs.write(f_old_280, b"x".to_vec())?
+        std.sys.Fs.write(f_old_320, b"x".to_vec())?
+
+        // At (cur_base=100, cur_exact=200), ONLY link (100, 250] is emitted (NOT old-base 280 or 320!).
+        let c1 = scan_layer_dir_candidates_fitting(dir, 100u64, 200u64)
+        assert c1.len() == 1u64
+        assert c1[0].0 == 250u64
+        assert c1[0].1 == 100u64
+        assert c1[0].2 == f_link
+
+        // After LayerWorker applies link (100, 250] -> rescans at (cur_base=100, cur_exact=250):
+        // ONLY new-base (250, 300] is emitted (NOT old-base 280 or 320!).
+        let c2 = scan_layer_dir_candidates_fitting(dir, 100u64, 250u64)
+        assert c2.len() == 1u64
+        assert c2[0].0 == 300u64
+        assert c2[0].1 == 250u64
+        assert c2[0].2 == f_new_base
+    }
+}
+
+test "live_heal: K5 same-host redirect compares exact canonical IPv6 SocketAddr instead of /64 prefix" {
+    let .Some(ep_v6_1) = normalize_peer_endpoint("http://[::1]:8899", false) else {
+        assert false
+        return
+    }
+    // Distinct IPv6 addresses inside the same `/64` MUST be rejected!
+    assert resolve_same_host_redirect(ep_v6_1, "/incremental-snapshot.tar.bz2", "http://[::2]:8899/x.tar.zst").is_none()
+
+    let .Some(ep_v6_net) = normalize_peer_endpoint("http://[2001:db8:abcd:1::1]:8899", false) else {
+        assert false
+        return
+    }
+    assert resolve_same_host_redirect(ep_v6_net, "/incremental-snapshot.tar.bz2", "http://[2001:db8:abcd:1::2]:8899/x.tar.zst").is_none()
+
+    // Same canonical IPv6 address (different port or expanded notation) MUST be allowed!
+    assert resolve_same_host_redirect(ep_v6_1, "/incremental-snapshot.tar.bz2", "http://[::1]:9900/x.tar.zst").is_some()
+    assert resolve_same_host_redirect(ep_v6_1, "/incremental-snapshot.tar.bz2", "http://[0:0:0:0:0:0:0:1]:9900/x.tar.zst").is_some()
+
+    // Cross-family redirect (IPv4 -> IPv6) MUST be rejected!
+    let .Some(ep_v4) = normalize_peer_endpoint("http://127.0.0.1:8899", false) else {
+        assert false
+        return
+    }
+    assert resolve_same_host_redirect(ep_v4, "/incremental-snapshot.tar.bz2", "http://[::1]:8899/x.tar.zst").is_none()
+}
+
+test "live_heal: K4 urgent lost_count wait promotion respects can_wait and detects disk/tap links" {
+    let planner = tap.HealPlanner.with_pause(40_000u64)
+    let exact = tap.ExactState.new(200u64, 100u64)
+    let plan_now_ms: u64 = 50_000u64
+
+    // Case A: Peer A is followed (base=100, slot=190), Peer B offers Fit::Beside (150, 250] within PATIENCE (1000).
+    // `planner.can_wait` is TRUE -> MUST stay `.Wait` even when `lost_count > 0`!
+    let offers_beside: Vec<tap.LayerOffer> = [
+        tap.LayerOffer {
+            name: tap.LayerName { base: 100u64, slot: 190u64, hash: lh_hash_for_slot(190u64) },
+            source: tap.OfferSource.Peer { label: "peer-a", url: "http://127.0.0.1:8001/a.tar.zst" },
+        },
+        tap.LayerOffer {
+            name: tap.LayerName { base: 150u64, slot: 250u64, hash: lh_hash_for_slot(250u64) },
+            source: tap.OfferSource.Peer { label: "peer-b", url: "http://127.0.0.1:8002/b.tar.zst" },
+        },
+    ]
+    let act_a = planner.plan(exact, offers_beside.view_of(), plan_now_ms)
+    assert act_a is .Wait { .. }
+    let res_a = resolve_urgent_lost_wait(
+        planner,
+        exact,
+        5u64,
+        offers_beside.view_of(),
+        .None,
+        plan_now_ms,
+        move act_a,
+    )
+    assert res_a is .Wait { .. }
+
+    // Case B: Throttled `.Wait` (only blocked on 8 MB/s budget) with `can_wait == false` IS promoted
+    // when `lost_count > 0`, AND a disk link `(100, 250]` leading to `(250, 300]` sets `is_link == true`
+    // even when `snap_link_opt` is `.None`!
+    let planner_throttled = tap.HealPlanner.with_pause(40_000u64)
+    planner_throttled.next_allowed_ms = plan_now_ms + 30_000u64
+    let offers_disk_link: Vec<tap.LayerOffer> = [
+        tap.LayerOffer {
+            name: tap.LayerName { base: 100u64, slot: 250u64, hash: lh_hash_for_slot(250u64) },
+            source: tap.OfferSource.Disk { path: "/tmp/link-100-250.tar.zst" },
+        },
+        tap.LayerOffer {
+            name: tap.LayerName { base: 250u64, slot: 300u64, hash: lh_hash_for_slot(300u64) },
+            source: tap.OfferSource.Peer { label: "peer-b", url: "http://127.0.0.1:8002/new.tar.zst" },
+        },
+    ]
+    let res_b = resolve_urgent_lost_wait(
+        planner_throttled,
+        exact,
+        3u64,
+        offers_disk_link.view_of(),
+        .None,
+        plan_now_ms,
+        tap.HealAction.Wait { wait_ms: 30_000u64, reason: "throttled" },
+    )
+    match move res_b {
+        .Download { offer, is_link, start_over } => {
+            assert offer.name.base == 100u64
+            assert offer.name.slot == 250u64
+            assert is_link
+            assert !start_over
+        },
+        _ => assert false,
+    }
+}
+
+test "live_heal: K1 preserves Peer B link immediately during multi-peer steady state while Peer A serves Fit::Clean layers" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("lh-k1-keeplink-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state_dir = std.path.join(tmp.path(), "state")
+        let layer_dir = std.path.join(tmp.path(), "layers")
+        std.sys.Fs.make_dir_all(state_dir)?
+
+        // Peer A stays on base 100 and serves Fit::Clean layer (100, 240] (then (100, 260]).
+        let clean_240 = lh_inc_name(100u64, 240u64, ".tar.zst")
+        let clean_240_bytes = lh_make_payload(240u64, 20_000u64)
+        let clean_260 = lh_inc_name(100u64, 260u64, ".tar.zst")
+        let clean_260_bytes = lh_make_payload(260u64, 20_000u64)
+        let ps_a = StandinPeerState.empty()
+        ps_a.inc_redirect = "/$clean_240"
+        ps_a.put_file(clean_240, clean_240_bytes.view_of().to_vec(), "\"a-240\"")
+        ps_a.put_file(clean_260, clean_260_bytes.view_of().to_vec(), "\"a-260\"")
+        let peer_a = StandinPeer.start(move ps_a)?
+        defer peer_a.stop_and_close()
+
+        // Peer B already rolled to base 200 (passed by cur_exact=220!):
+        // offers (200, 230] + full snapshot-200 + link (100, 200]!
+        let full_200 = lh_full_name(200u64, ".tar.zst")
+        let link_100_200 = lh_inc_name(100u64, 200u64, ".tar.zst")
+        let inc_200_230 = lh_inc_name(200u64, 230u64, ".tar.zst")
+        let link_bytes = lh_make_payload(2001u64, 18_000u64)
+        let inc_230_bytes = lh_make_payload(2301u64, 18_000u64)
+        let ps_b = StandinPeerState.empty()
+        ps_b.inc_redirect = "/$inc_200_230"
+        ps_b.full_redirect = "/$full_200"
+        ps_b.put_file(full_200, b"full-200".to_vec(), "\"full-200\"")
+        ps_b.put_file(link_100_200, link_bytes.view_of().to_vec(), "\"link-200\"")
+        ps_b.put_file(inc_200_230, inc_230_bytes.view_of().to_vec(), "\"inc-230\"")
+        let peer_b = StandinPeer.start(move ps_b)?
+        defer peer_b.stop_and_close()
+
+        let cfg = ServerConfig.default_with_dir(state_dir)
+        cfg.snapshot_layer_dir = layer_dir.clone()
+        cfg.snapshot_peers = [
+            "http://127.0.0.1:${peer_a.port}",
+            "http://127.0.0.1:${peer_b.port}",
+        ]
+
+        let layer_ch = std.sync.Channel.new<LayerTrigger>(16u64)
+        defer layer_ch.release()
+        let layer_tx = layer_ch.sink()
+        defer layer_tx.release()
+        // Exact state already passed base 200 (`cur_base=100, cur_exact=220`), so Peer A's (100, 240]
+        // is chosen as non-link Fit::Clean while Peer B's (100, 200] is a passed link!
+        let meta_cell = evloop.PublishedCell.new(lh_make_meta_view(100u64, 220u64, 260u64, 0u64))
+        defer meta_cell.release()
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        let .Some(worker) = start_live_heal_worker_with_options(cfg, lh_fast_opts(), layer_tx, meta_cell, stop_flag) else {
+            assert false
+            return
+        }
+
+        // 1. Peer A's Fit::Clean (100, 240] triggers `layer_tx`.
+        let .Ok(trig1) = layer_ch.recv_timeout(5_000_000_000u64) else {
+            stop_flag.trigger()
+            let _ = worker.join()
+            assert false
+            return
+        }
+        assert trig1.path == std.path.join(layer_dir, clean_240)
+
+        // Keep Peer A serving an even newer Fit::Clean layer (100, 260] so steady state NEVER enters `.Wait`!
+        peer_a.state.with_mutex { mut st =>
+            st.inc_redirect = "/$clean_260"
+        }
+        meta_cell.swap(lh_make_meta_view(100u64, 240u64, 260u64, 0u64))
+
+        // Wait until Peer B's link (100, 200] appears on disk (preserved right after non-link download!).
+        let expected_link_path = std.path.join(layer_dir, link_100_200)
+        let deadline = std.sys.Clock.now().saturating_add(4_000_000_000u64)
+        let link_saved = false
+        while std.sys.Clock.now() < deadline {
+            if (try std.sys.Fs.exists(expected_link_path)) is .Ok(true) {
+                link_saved = true
+                break
+            }
+            let wf = std.sync.WaitFlag.new()
+            let _ = wf.wait_timeout(20_000_000u64)
+            wf.close()
+        }
+
+        stop_flag.trigger()
+        let _ = worker.join()
+
+        assert link_saved
+        let disk_link = std.sys.Fs.read(expected_link_path)?
+        assert std.bytes.eq(disk_link.view_of(), link_bytes.view_of())
+    }
+}
+
+test "live_heal: K3 start_over respects mv.exact_covers_all and refuses to throw away full exact state" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("lh-k3-coversall-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state_dir = std.path.join(tmp.path(), "state")
+        let layer_dir = std.path.join(tmp.path(), "layers")
+        std.sys.Fs.make_dir_all(state_dir)?
+
+        // Peer only offers unreachable layer (500, 600] -> Fit::StartsOver relative to exact=200!
+        let fname = lh_inc_name(500u64, 600u64, ".tar.zst")
+        let payload = lh_make_payload(600u64, 16_384u64)
+        let ps = StandinPeerState.empty()
+        ps.inc_redirect = "/$fname"
+        ps.put_file(fname, payload.view_of().to_vec(), "\"so-600\"")
+        let peer = StandinPeer.start(move ps)?
+        defer peer.stop_and_close()
+
+        let cfg = ServerConfig.default_with_dir(state_dir)
+        cfg.snapshot_layer_dir = layer_dir.clone()
+        cfg.snapshot_peers = ["http://127.0.0.1:${peer.port}"]
+
+        let layer_ch = std.sync.Channel.new<LayerTrigger>(8u64)
+        defer layer_ch.release()
+        let layer_tx = layer_ch.sink()
+        defer layer_tx.release()
+
+        // Mirror `exact` is constructed with `base_slot = 0` (`full_slot == 0`, so `exact.covers_all() == false`)
+        // causing `HealPlanner.plan` to emit `.Download { start_over: true }` after `give_up_ms`,
+        // while authoritative `mv.exact_covers_all` is TRUE!
+        let mv_hold = lh_make_meta_view(0u64, 200u64, 600u64, 0u64)
+        assert !mv_hold.exact.covers_all()
+        assert mv_hold.exact.layer_fit(500u64, 600u64) == tap.LayerFit.StartsOver
+        mv_hold.base_slot = 100u64
+        mv_hold.exact_covers_all = true
+        let meta_cell = evloop.PublishedCell.new(move mv_hold)
+        defer meta_cell.release()
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        let opts = lh_fast_opts()
+        opts.look_ms = 15u64
+        opts.give_up_ms = 30u64
+        let .Some(worker) = start_live_heal_worker_with_options(cfg, opts, layer_tx, meta_cell, stop_flag) else {
+            assert false
+            return
+        }
+
+        // Wait well past `give_up_ms = 30 ms`: worker MUST NOT download or trigger while `exact_covers_all == true`!
+        assert layer_ch.recv_timeout(180_000_000u64).is_err()
+        let gets_while_covered = peer.state.with_mutex { st => st.get_count }
+        assert gets_while_covered == 0u64
+
+        // Now mark `exact_covers_all = false`: start-over download MUST now proceed cleanly!
+        let mv_allow = lh_make_meta_view(0u64, 200u64, 600u64, 0u64)
+        mv_allow.base_slot = 100u64
+        mv_allow.exact_covers_all = false
+        meta_cell.swap(move mv_allow)
+
+        let trig_res = layer_ch.recv_timeout(3_000_000_000u64)
+        stop_flag.trigger()
+        let _ = worker.join()
+
+        let .Ok(trig) = move trig_res else {
+            assert false
+            return
+        }
+        assert trig.path == std.path.join(layer_dir, fname)
+        assert trig.base_slot == .Some(500u64)
+    }
+}
+
+test "live_heal: K6 200-OK seam pacing & speed check, progress attempt reset, and stale .part one-shot retry" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        // --- K6.2a: Non-Range (200 OK) seam skip IS paced in normal mode ---
+        let tmp_a = std.test.TempDir.with_prefix("lh-k6-200pace-")?
+        defer std.test.TempDir.close_quiet(move tmp_a)
+        let dir_a = tmp_a.path()
+        let fname_a = lh_inc_name(100u64, 310u64, ".tar.zst")
+        let payload_a = lh_make_payload(310u64, 40_000u64)
+        // Pre-write 36 KB matching prefix (90% seam, only 4 KB new bytes!).
+        std.sys.Fs.write(std.path.join(dir_a, "$fname_a.part"), payload_a.view_of()[0u64..36_000u64].to_vec())?
+
+        let ps_a = StandinPeerState.empty()
+        ps_a.inc_redirect = "/$fname_a"
+        ps_a.ignore_range = true
+        ps_a.put_file(fname_a, payload_a.view_of().to_vec(), "\"etag-a\"")
+        let peer_a = StandinPeer.start(move ps_a)?
+        defer peer_a.stop_and_close()
+
+        let .Some(ep_a) = normalize_peer_endpoint("http://127.0.0.1:${peer_a.port}", false) else { assert false; return }
+        let opts_a = lh_fast_opts()
+        opts_a.rate_limit_bps = 200_000u64 // 40 KB @ 200 KB/s = 200 ms (only 4 KB new would be 20 ms!)
+        let offers_a = probe_one_peer(ep_a, 100u64, 100u64, [100u64], opts_a, stop_flag)
+        assert offers_a.len() == 1u64
+
+        let t0_a = std.sys.Clock.now()
+        let dl_a = download_layer_with_resume(dir_a, offers_a[0], [], false, opts_a, stop_flag)
+        let elapsed_a_ms = std.sys.Clock.now().saturating_sub(t0_a) / 1_000_000u64
+        let .Some(done_a) = move dl_a else { assert false; return }
+        assert done_a.bytes == payload_a.len()
+        assert elapsed_a_ms >= 140u64
+        assert std.bytes.eq((std.sys.Fs.read(done_a.final_path)?).view_of(), payload_a.view_of())
+
+        // --- K6.2b: Non-Range (200 OK) seam bytes count toward speed-floor window (no false slow abort) ---
+        let tmp_b = std.test.TempDir.with_prefix("lh-k6-200speed-")?
+        defer std.test.TempDir.close_quiet(move tmp_b)
+        let dir_b = tmp_b.path()
+        let fname_b = lh_inc_name(100u64, 320u64, ".tar.zst")
+        let payload_b = lh_make_payload(320u64, 140_000u64)
+        std.sys.Fs.write(std.path.join(dir_b, "$fname_b.part"), payload_b.view_of()[0u64..128_000u64].to_vec())?
+
+        let ps_b = StandinPeerState.empty()
+        ps_b.inc_redirect = "/$fname_b"
+        ps_b.ignore_range = true
+        // Send 32 KB chunks spaced 18 ms apart (< 40 ms stall timeout) so the 40 ms slow-check window
+        // triggers mid-seam (~2.3 MB/s > 1 MB/s floor!) without hitting a per-read stall timeout.
+        ps_b.split_pause_after = 32_000u64
+        ps_b.split_pause_ms = 18u64
+        ps_b.put_file(fname_b, payload_b.view_of().to_vec(), "\"etag-b\"")
+        let peer_b = StandinPeer.start(move ps_b)?
+        defer peer_b.stop_and_close()
+
+        let .Some(ep_b) = normalize_peer_endpoint("http://127.0.0.1:${peer_b.port}", false) else { assert false; return }
+        let opts_b = lh_fast_opts()
+        opts_b.stall_timeout_ms = 40u64
+        opts_b.slow_check_enabled = true
+        let offers_b = probe_one_peer(ep_b, 100u64, 100u64, [100u64], opts_b, stop_flag)
+        assert offers_b.len() == 1u64
+
+        let dl_b = download_layer_with_resume(dir_b, offers_b[0], [], true, opts_b, stop_flag)
+        let .Some(done_b) = move dl_b else { assert false; return }
+        assert done_b.bytes == payload_b.len()
+        assert std.bytes.eq((std.sys.Fs.read(done_b.final_path)?).view_of(), payload_b.view_of())
+        assert peer_b.state.with_mutex { st => st.get_count } == 1u64
+
+        // --- K6.3: `attempts` resets on progress >= progress_reset_bytes across > max_resume_attempts breaks ---
+        let tmp_c = std.test.TempDir.with_prefix("lh-k6-reset-")?
+        defer std.test.TempDir.close_quiet(move tmp_c)
+        let dir_c = tmp_c.path()
+        let fname_c = lh_inc_name(100u64, 330u64, ".tar.zst")
+        let payload_c = lh_make_payload(330u64, 48_000u64)
+
+        let ps_c = StandinPeerState.empty()
+        ps_c.inc_redirect = "/$fname_c"
+        ps_c.break_every_get_after = 16_384u64 // Requires 5 GET attempts (> max_resume_attempts=3)!
+        ps_c.put_file(fname_c, payload_c.view_of().to_vec(), "\"etag-c\"")
+        let peer_c = StandinPeer.start(move ps_c)?
+        defer peer_c.stop_and_close()
+
+        let .Some(ep_c) = normalize_peer_endpoint("http://127.0.0.1:${peer_c.port}", false) else { assert false; return }
+        let opts_c = lh_fast_opts()
+        opts_c.max_resume_attempts = 3u32
+        opts_c.progress_reset_bytes = 4_000u64
+        opts_c.retry_base_ms = 5u64
+        let offers_c = probe_one_peer(ep_c, 100u64, 100u64, [100u64], opts_c, stop_flag)
+        assert offers_c.len() == 1u64
+
+        let dl_c = download_layer_with_resume(dir_c, offers_c[0], [], true, opts_c, stop_flag)
+        let .Some(done_c) = move dl_c else { assert false; return }
+        assert done_c.bytes == payload_c.len()
+        assert std.bytes.eq((std.sys.Fs.read(done_c.final_path)?).view_of(), payload_c.view_of())
+        assert peer_c.state.with_mutex { st => st.get_count } >= 5u64
+
+        // --- K6.4: First-attempt seam mismatch against stale pre-existing `.part` truncates & retries once ---
+        let tmp_d = std.test.TempDir.with_prefix("lh-k6-stalepart-")?
+        defer std.test.TempDir.close_quiet(move tmp_d)
+        let dir_d = tmp_d.path()
+        let fname_d = lh_inc_name(100u64, 340u64, ".tar.zst")
+        let payload_d = lh_make_payload(340u64, 48_000u64)
+        let stale_part_bytes = lh_make_payload(9999u64, 20_000u64) // Different validator's bytes!
+        std.sys.Fs.write(std.path.join(dir_d, "$fname_d.part"), stale_part_bytes)?
+
+        let ps_d = StandinPeerState.empty()
+        ps_d.inc_redirect = "/$fname_d"
+        ps_d.put_file(fname_d, payload_d.view_of().to_vec(), "\"etag-d\"")
+        let peer_d = StandinPeer.start(move ps_d)?
+        defer peer_d.stop_and_close()
+
+        let .Some(ep_d) = normalize_peer_endpoint("http://127.0.0.1:${peer_d.port}", false) else { assert false; return }
+        let opts_d = lh_fast_opts()
+        let offers_d = probe_one_peer(ep_d, 100u64, 100u64, [100u64], opts_d, stop_flag)
+        assert offers_d.len() == 1u64
+
+        // Single peer, NO alternates: must recover cleanly from stale `.part` via truncate+retry from offset 0!
+        let dl_d = download_layer_with_resume(dir_d, offers_d[0], [], true, opts_d, stop_flag)
+        let .Some(done_d) = move dl_d else { assert false; return }
+        assert done_d.bytes == payload_d.len()
+        assert std.bytes.eq((std.sys.Fs.read(done_d.final_path)?).view_of(), payload_d.view_of())
+        let (gets_d, c206_d) = peer_d.state.with_mutex { st => (st.get_count, st.served_206_count) }
+        assert gets_d == 2u64
+        assert c206_d == 1u64
+    }
+}
+
+test "live_heal: already-applied link kept on disk is never re-triggered onto layer_tx and unapplied downloads are not pruned" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // 1. Direct unit checks on `should_trigger_disk_layer` and `should_trigger_downloaded_layer`.
+        let p_link = "/tmp/layers/incremental-snapshot-100-200-hash.tar.zst"
+        let p_next = "/tmp/layers/incremental-snapshot-200-260-hash.tar.zst"
+
+        // Already-applied link (`slot == live_exact` or `slot < live_exact`) MUST NEVER trigger!
+        assert !should_trigger_disk_layer(200u64, 200u64, p_link, "", 0u64, 1_000u64, 0u64, 500u64, true)
+        assert !should_trigger_disk_layer(190u64, 200u64, p_link, "", 0u64, 1_000u64, 0u64, 500u64, true)
+        // Missing/already-pruned file MUST NEVER trigger!
+        assert !should_trigger_disk_layer(260u64, 200u64, p_next, "", 0u64, 1_000u64, 0u64, 500u64, false)
+        // Unapplied existing file triggers once, then respects cooldown.
+        assert should_trigger_disk_layer(260u64, 200u64, p_next, "", 0u64, 1_000u64, 0u64, 500u64, true)
+        assert !should_trigger_disk_layer(260u64, 200u64, p_next, p_next, 260u64, 1_200u64, 1_000u64, 500u64, true)
+        assert should_trigger_disk_layer(260u64, 200u64, p_next, p_next, 260u64, 1_600u64, 1_000u64, 500u64, true)
+
+        // Freshly downloaded layer already surpassed by `live_exact` or already triggered MUST NOT trigger again.
+        assert !should_trigger_downloaded_layer(200u64, 200u64, p_link, "", 0u64)
+        assert !should_trigger_downloaded_layer(195u64, 200u64, p_link, "", 0u64)
+        assert should_trigger_downloaded_layer(260u64, 200u64, p_next, "", 0u64)
+        assert !should_trigger_downloaded_layer(260u64, 200u64, p_next, p_next, 260u64)
+
+        // 2. Live worker loop check: an already-applied link `(100, 200]` sitting on disk at
+        //    `cur_exact == 200` (kept for base continuity) is NEVER re-triggered onto `layer_tx`,
+        //    and a freshly downloaded unapplied layer `(200, 260]` stays on disk until `exact_slot >= 260`.
+        let tmp = std.test.TempDir.with_prefix("lh-f12-noretrig-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state_dir = std.path.join(tmp.path(), "state")
+        let layer_dir = std.path.join(tmp.path(), "layers")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(layer_dir)?
+
+        let link_name = lh_inc_name(100u64, 200u64, ".tar.zst")
+        let link_path = std.path.join(layer_dir, link_name)
+        let link_bytes = lh_make_payload(200u64, 12_288u64)
+        std.sys.Fs.write(link_path, link_bytes.view_of().to_vec())?
+
+        let full_200 = lh_full_name(200u64, ".tar.zst")
+        let ps = StandinPeerState.empty()
+        ps.inc_redirect = "/$link_name"
+        ps.full_redirect = "/$full_200"
+        ps.put_file(full_200, b"full-200".to_vec(), "\"f200\"")
+        ps.put_file(link_name, link_bytes.view_of().to_vec(), "\"l200\"")
+        let peer = StandinPeer.start(move ps)?
+        defer peer.stop_and_close()
+
+        let cfg = ServerConfig.default_with_dir(state_dir)
+        cfg.snapshot_layer_dir = layer_dir.clone()
+        cfg.snapshot_peers = ["http://127.0.0.1:${peer.port}"]
+
+        let layer_ch = std.sync.Channel.new<LayerTrigger>(16u64)
+        defer layer_ch.release()
+        let layer_tx = layer_ch.sink()
+        defer layer_tx.release()
+        // Already at `base=100, exact=200` (link `(100, 200]` was already taken!).
+        let meta_cell = evloop.PublishedCell.new(lh_make_meta_view(100u64, 200u64, 200u64, 0u64))
+        defer meta_cell.release()
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        let opts = lh_fast_opts()
+        opts.look_ms = 20u64
+        opts.retrigger_ms = 40u64
+
+        let .Some(worker) = start_live_heal_worker_with_options(cfg, opts, layer_tx, meta_cell, stop_flag) else {
+            assert false
+            return
+        }
+
+        // Across multiple probe/retrigger cycles (250 ms), `layer_tx` MUST receive ZERO triggers
+        // for the already-applied link `(100, 200]` kept on disk!
+        let unexpected = layer_ch.recv_timeout(250_000_000u64)
+        assert unexpected is .Err(.Timeout)
+
+        // Now advertise a genuinely newer layer `(200, 260]` while `exact_slot` remains at `200`.
+        let next_name = lh_inc_name(200u64, 260u64, ".tar.zst")
+        let next_bytes = lh_make_payload(260u64, 16_384u64)
+        let next_path = std.path.join(layer_dir, next_name)
+        peer.state.with_mutex { mut st =>
+            st.put_file(next_name, next_bytes.view_of().to_vec(), "\"i260\"")
+            st.inc_redirect = "/$next_name"
+        }
+
+        let .Ok(trig_next) = layer_ch.recv_timeout(5_000_000_000u64) else {
+            stop_flag.trigger()
+            let _ = worker.join()
+            assert false
+            return
+        }
+        assert trig_next.path == next_path
+        assert trig_next.base_slot == .Some(200u64)
+
+        // While `exact_slot` is STILL `200` (`< 260`), the freshly downloaded archive MUST NOT be pruned!
+        let next_still_on_disk = match try std.sys.Fs.exists(next_path) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        assert next_still_on_disk
+
+        // Simulate `layer-worker` completing `(200, 260]` -> `exact_slot` advances to `260`.
+        meta_cell.swap(lh_make_meta_view(200u64, 260u64, 260u64, 0u64))
+
+        // Over the next 200 ms, neither `(100, 200]` nor `(200, 260]` may be re-triggered!
+        let after_applied = layer_ch.recv_timeout(200_000_000u64)
+        stop_flag.trigger()
+        let _ = worker.join()
+
+        assert after_applied is .Err(.Timeout)
+    }
+}

@@ -1,0 +1,456 @@
+namespace accounts
+
+// ============================================================================
+// Unit & Concurrency Tests for `d0eca0f`, `a9ee2b5`, and `6ab6dd5`
+// ============================================================================
+
+priv fn the_key(tag: u8) -> codec.Key {
+    codec.Key { bytes: [tag; 32] }
+}
+
+priv fn sol(lamports: u64) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0u64,
+        data: Vec.new<u8>(),
+    }
+}
+
+priv fn opt_lamports(acc: Option<codec.StoredAccount>) -> Option<u64> {
+    match acc {
+        .Some(a) => .Some(a.lamports),
+        .None => .None,
+    }
+}
+
+priv fn seq_key(n: u64) -> codec.Key {
+    let b: [u8; 32] = [9u8; 32]
+    for i in 0u64..8u64 {
+        b[i] = ((n >> ((7u64 - i) * 8u64)) & 0xffu64).to_u8()
+    }
+    codec.Key { bytes: b }
+}
+
+priv fn sum_for(n: u64, slot: u64) -> u64 {
+    1_000u64 + slot - (slot % (n % 5u64 + 1u64))
+}
+
+test "accounts: that_there_is_no_such_account_is_said_only_after_a_second_look (d0eca0f + a9ee2b5)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-m7-plain-")?
+        defer tmp.close_quiet()
+
+        let ka = the_key(1u8)
+        let kb = the_key(2u8)
+        let kc = the_key(3u8)
+        let kd = the_key(4u8)
+
+        let store = AccountStore.open(tmp.path())?
+        let lth = hash.LtHash.identity()
+        lth.add_account(ka.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1u64, false, [])
+        lth.add_account(kb.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 2u64, false, [])
+        store.write_base_shard(key_shard(ka), [(ka, sol(1u64))])?
+        store.write_base_shard(key_shard(kb), [(kb, sol(2u64))])?
+        store.commit_full_base(100u64, lth)?
+
+        // Layer (100 -> 200) adds C = 3 (row_slot == 200 == newest_slot).
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 200u64,
+            changes: [AccountChange { key: kc, account: .Some(sol(3u64)) }],
+            expected_lthash: .None,
+        })?
+
+        // Overlook A (row_slot == 100 < newest 200): second plain read recovers A and counts 1!
+        assert store.overlook_for_tests(ka) is .None
+        let (slot1, batch1) = store.get_many_checked([ka, kb, kd], 200u64)?
+        assert slot1 == 200u64
+        assert opt_lamports(batch1[0]) == .Some(1u64)
+        assert opt_lamports(batch1[1]) == .Some(2u64)
+        assert batch1[2] is .None
+        assert store.absent_corrected_count() == 1u64
+        assert store.absent_corrected_warnings().len() == 1u64
+        assert store.absent_corrected_warnings()[0] == (ka, 100u64)
+
+        // Nor is a false absence kept in memory: re-reading A returns 1 at slot 200.
+        let (slot_a, batch_a) = store.get_many_checked([ka], 200u64)?
+        assert slot_a == 200u64
+        assert opt_lamports(batch_a[0]) == .Some(1u64)
+
+        // Row of the newest layer (C at slot 200 == newest 200) may have been written between
+        // the two reads: still recovered, but NOT counted in absent_corrected (a9ee2b5)!
+        assert store.overlook_for_tests(kc) is .None
+        let (slot_c, batch_c) = store.get_many_checked([kc], 200u64)?
+        assert slot_c == 200u64
+        assert opt_lamports(batch_c[0]) == .Some(3u64)
+        assert store.overlook_for_tests(kd) is .None
+        assert store.absent_corrected_count() == 1u64
+
+        // Warning log cap at 10 while counter keeps incrementing beyond 10.
+        let extra: u64 = 0u64
+        while extra < 12u64 {
+            let _ = store.overlook_for_tests(ka)
+            let (_, b) = store.get_many_checked([ka], 200u64)?
+            assert opt_lamports(b[0]) == .Some(1u64)
+            extra += 1u64
+        }
+        assert store.absent_corrected_count() == 13u64
+        assert store.absent_corrected_warnings().len() == MAX_ABSENT_CORRECTED_LOGS
+    }
+}
+
+test "accounts: after_a_stop_the_next_layer_is_held_against_the_last_one_and_not_against_all_its_rows (6ab6dd5)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-m7-prints-")?
+        defer tmp.close_quiet()
+
+        let ka = the_key(1u8)
+        let kb = the_key(2u8)
+        let kc = the_key(3u8)
+        let kd = the_key(4u8)
+
+        let store = AccountStore.open(tmp.path())?
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 80u64,
+            slot: 200u64,
+            changes: [
+                AccountChange { key: ka, account: .Some(sol(1u64)) },
+                AccountChange { key: kb, account: .Some(sol(2u64)) },
+                AccountChange { key: kc, account: .Some(sol(3u64)) },
+            ],
+            expected_lthash: .None,
+        })?
+        assert store.leave_prints(80u64)?
+        // No other layer comes in after that, or the fingerprints would not be those of the rows.
+        assert !store.leave_prints(80u64)?
+        let post_seal_refused: bool = try {
+            let _ = store.apply_layer(LayerBatch {
+                base_slot: 80u64,
+                slot: 250u64,
+                changes: [AccountChange { key: ka, account: .Some(sol(99u64)) }],
+                expected_lthash: .None,
+            })?
+            false
+        } catch {
+            AccountsError.StaleLayer { .. } => true,
+            _ => false,
+        }
+        assert post_seal_refused
+
+        // Prepared restart: `last-layer` is taken once and skips unchanged A and C!
+        let (reopened, used_prints) = AccountStore.open_with_prints_policy(tmp.path(), 80u64, [ka, kb, kc], true)?
+        assert used_prints
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(), PRINTS_FILE))?
+
+        let rep300 = reopened.apply_layer(LayerBatch {
+            base_slot: 80u64,
+            slot: 300u64,
+            changes: [
+                AccountChange { key: ka, account: .Some(sol(1u64)) },
+                AccountChange { key: kb, account: .Some(sol(22u64)) },
+                AccountChange { key: kc, account: .Some(sol(3u64)) },
+                AccountChange { key: kd, account: .Some(sol(4u64)) },
+            ],
+            expected_lthash: .None,
+        })?
+        assert reopened.fingerprint_skips() == 2u64
+        assert rep300.changed_count == 2u64
+        assert reopened.get(ka)?.map({ move a => a.lamports }) == .Some(1u64)
+        assert reopened.get(kb)?.map({ move a => a.lamports }) == .Some(22u64)
+        assert reopened.get(kc)?.map({ move a => a.lamports }) == .Some(3u64)
+        assert reopened.get(kd)?.map({ move a => a.lamports }) == .Some(4u64)
+
+        // Prints count for one start only: unprepared restart without `leave_prints` skips 0 rows!
+        let (unprepared, used2) = AccountStore.open_with_prints_policy(tmp.path(), 80u64, [ka, kb, kc, kd], true)?
+        assert !used2
+        assert unprepared.fingerprint_count() == 0u64
+        let prep400 = prepare_layer_against_view(
+            unprepared.view(),
+            unprepared.fingerprint_seed(),
+            unprepared.fingerprint_slot(),
+            unprepared.fingerprint_entries_clone(),
+            LayerBatch {
+                base_slot: 80u64,
+                slot: 400u64,
+                changes: [
+                    AccountChange { key: ka, account: .Some(sol(1u64)) },
+                    AccountChange { key: kb, account: .Some(sol(22u64)) },
+                    AccountChange { key: kc, account: .Some(sol(3u64)) },
+                    AccountChange { key: kd, account: .Some(sol(4u64)) },
+                ],
+                expected_lthash: .None,
+            },
+        )?
+        // Zero skips: all 4 rows had to be checked against stored rows!
+        assert prep400.skips_this_layer == 0u64
+        assert prep400.next_fps.len() == 4u64
+    }
+}
+
+test "accounts: fingerprints_that_are_not_those_of_the_rows_are_not_believed (6ab6dd5)" {
+    provide { std.sys.Host } {
+        let ka = the_key(1u8)
+        let kb = the_key(2u8)
+
+        // Case 0: another layer (80, 300) came in between -> old prints for 200 MUST be rejected!
+        // Case 1: unfinished layer left rows while exact_slot stayed 200 -> MUST be rejected!
+        // Case 2: file truncated to 100 bytes -> MUST be rejected!
+        // Case 3: empty file -> MUST be rejected!
+        // Case 4: single bit flipped at byte 90 -> MUST be rejected!
+        // Case 5: count field bytes[40..48] filled with 0xff -> MUST be rejected!
+        for mode in 0u64..6u64 {
+            let tmp = std.r#test.TempDir.with_prefix("acct-m7-spoil-")?
+            defer tmp.close_quiet()
+
+            let s1 = AccountStore.open(tmp.path())?
+            let _ = s1.apply_layer(LayerBatch {
+                base_slot: 80u64,
+                slot: 200u64,
+                changes: [
+                    AccountChange { key: ka, account: .Some(sol(1u64)) },
+                    AccountChange { key: kb, account: .Some(sol(2u64)) },
+                ],
+                expected_lthash: .None,
+            })?
+            assert s1.leave_prints(80u64)?
+            let prints_path = std.path.join(tmp.path(), PRINTS_FILE)
+            let kept_path = std.path.join(tmp.path(), "kept")
+            std.sys.Fs.rename(prints_path, kept_path)?
+
+            let unfinished_empty: bool = true
+            if mode == 0u64 {
+                // Another layer came in between changing A to 7!
+                let mid = AccountStore.open(tmp.path())?
+                let _ = mid.apply_layer(LayerBatch {
+                    base_slot: 80u64,
+                    slot: 300u64,
+                    changes: [
+                        AccountChange { key: ka, account: .Some(sol(7u64)) },
+                        AccountChange { key: kb, account: .Some(sol(2u64)) },
+                    ],
+                    expected_lthash: .None,
+                })?
+            } else if mode == 1u64 {
+                // An unfinished layer left behind while exact_slot is still 200!
+                unfinished_empty = false
+            } else {
+                let raw = std.sys.Fs.read_regular_bounded(kept_path, PRINTS_MAX_FILE_BYTES)?
+                let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move raw)
+                if mode == 2u64 {
+                    while bytes.len() > 100u64 { let _ = bytes.pop()? }
+                } else if mode == 3u64 {
+                    bytes.clear()
+                } else if mode == 4u64 {
+                    bytes[90u64] = bytes[90u64] ^ 1u8
+                } else {
+                    for idx in 40u64..48u64 {
+                        bytes[idx] = 255u8
+                    }
+                }
+                safe.write_atomic_durable(kept_path, bytes.view_of())?
+            }
+
+            std.sys.Fs.rename(kept_path, prints_path)?
+            let (s2, used) = AccountStore.open_with_prints_policy(tmp.path(), 80u64, [ka, kb], unfinished_empty)?
+            assert !used
+            assert s2.fingerprint_count() == 0u64
+
+            let prep = prepare_layer_against_view(
+                s2.view(),
+                s2.fingerprint_seed(),
+                s2.fingerprint_slot(),
+                s2.fingerprint_entries_clone(),
+                LayerBatch {
+                    base_slot: 80u64,
+                    slot: 400u64,
+                    changes: [
+                        AccountChange { key: ka, account: .Some(sol(1u64)) },
+                        AccountChange { key: kb, account: .Some(sol(2u64)) },
+                    ],
+                    expected_lthash: .None,
+                },
+            )?
+            assert prep.skips_this_layer == 0u64
+            let _ = s2.commit_prepared_layer(move prep)?
+            assert s2.get(ka)?.map({ move a => a.lamports }) == .Some(1u64)
+            assert s2.get(kb)?.map({ move a => a.lamports }) == .Some(2u64)
+        }
+    }
+}
+
+priv linear struct M7ReaderArg {
+    reader_id: u64
+    cell: evloop.PublishedCell<AccountSnapshotView>
+    told: evloop.AtomicCounter
+    bad: evloop.AtomicCounter
+}
+
+priv fn reader_worker(move arg: M7ReaderArg) -> u64 needs { std.sys.Fs } {
+    let M7ReaderArg { reader_id, cell, told, bad } = move arg
+    let turn: u64 = 0u64
+    loop {
+        if told.load() == std.u64.MAX {
+            break
+        }
+        let numbers: Vec<u64> = Vec.with_capacity<u64>(100u64)
+        let keys: Vec<codec.Key> = Vec.with_capacity<codec.Key>(100u64)
+        let n: u64 = 0u64
+        while n < 100u64 {
+            let id: u64 = (n * 3u64 + turn + reader_id) % 300u64
+            numbers.push(id)
+            keys.push(seq_key(id))
+            n += 1u64
+        }
+        let view_ref = cell.load()
+        let res: Result<PlainReadResult, AccountsError> = view_ref.with { v =>
+            if v.slot() == 0u64 {
+                Result.Ok(PlainReadResult { slot: 0u64, accounts: [], absent_corrected: 0u64, warnings: [] })
+            } else {
+                try v.get_many_verified(keys.view_of(), v.slot(), 0u64, .None)
+            }
+        }
+        std.sync.Shared.release(move view_ref)
+        match move res {
+            .Ok(pr) => {
+                if pr.slot > 0u64 {
+                    let ok: bool = pr.accounts.len() == 100u64 && pr.absent_corrected == 0u64
+                    let i: u64 = 0u64
+                    while ok && i < 100u64 {
+                        let want: u64 = sum_for(numbers[i], pr.slot)
+                        match pr.accounts[i] {
+                            .Some(a) => {
+                                if a.lamports != want {
+                                    ok = false
+                                }
+                            },
+                            .None => { ok = false },
+                        }
+                        i += 1u64
+                    }
+                    if ok {
+                        let _ = told.update_max(pr.slot)
+                    } else {
+                        let _ = bad.inc()
+                        told.store(std.u64.MAX)
+                        break
+                    }
+                }
+            },
+            .Err(_) => {
+                let _ = bad.inc()
+                told.store(std.u64.MAX)
+                break
+            },
+        }
+        turn += 1u64
+    }
+    evloop.PublishedCell.release(move cell)
+    evloop.AtomicCounter.release(move told)
+    evloop.AtomicCounter.release(move bad)
+    turn
+}
+
+test "accounts: nobody_ever_gets_a_value_that_is_older_than_the_slot_that_is_told_with_it (6ab6dd5)" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-m7-restarts-")?
+        defer tmp.close_quiet()
+
+        let all_keys: Vec<codec.Key> = Vec.with_capacity<codec.Key>(300u64)
+        for n in 0u64..300u64 {
+            all_keys.push(seq_key(n))
+        }
+
+        let runs: [(u64, bool); 4] = [
+            (100u64, true),
+            (110u64, false),
+            (120u64, true),
+            (130u64, true),
+        ]
+
+        for r_idx in 0u64..4u64 {
+            let start = runs[r_idx].0
+            let prepared = runs[r_idx].1
+
+            let (store, _used) = AccountStore.open_with_prints_policy(
+                tmp.path(),
+                80u64,
+                all_keys.view_of(),
+                true,
+            )?
+            let cell = evloop.PublishedCell.new(store.view())
+            let told = evloop.AtomicCounter.new(0u64)
+            let bad = evloop.AtomicCounter.new(0u64)
+
+            let threads: Vec<std.sys.Thread<u64>> = Vec.new_linear()
+            let spawned_all: bool = true
+            for rid in 0u64..4u64 {
+                let arg = M7ReaderArg {
+                    reader_id: rid,
+                    cell: cell.share(),
+                    told: told.share(),
+                    bad: bad.share(),
+                }
+                match std.sys.Thread.spawn(
+                    move arg,
+                    std.sys.Thread.Options { name: .Some("m7-rd-${rid}"), stack_bytes: .None },
+                    reader_worker,
+                ) {
+                    .Ok(th) => threads.push_linear(move th),
+                    .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                        let M7ReaderArg { reader_id: _, cell: c, told: t, bad: b } = move ret
+                        evloop.PublishedCell.release(move c)
+                        evloop.AtomicCounter.release(move t)
+                        evloop.AtomicCounter.release(move b)
+                        spawned_all = false
+                    },
+                }
+            }
+            let apply_ok: bool = true
+            let slot: u64 = start + 1u64
+            while slot <= start + 6u64 {
+                let changes: Vec<AccountChange> = Vec.with_capacity<AccountChange>(300u64)
+                for n in 0u64..300u64 {
+                    changes.push(AccountChange {
+                        key: seq_key(n),
+                        account: .Some(sol(sum_for(n, slot))),
+                    })
+                }
+                if (try store.apply_layer(LayerBatch {
+                    base_slot: 80u64,
+                    slot,
+                    changes: move changes,
+                    expected_lthash: .None,
+                })).is_err() {
+                    apply_ok = false
+                    break
+                }
+                cell.swap(store.view())
+                while told.load() < slot {
+                    let wf = std.sync.WaitFlag.new()
+                    let _ = wf.wait_timeout(200_000u64)
+                    wf.close()
+                }
+                slot += 1u64
+            }
+
+            told.store(std.u64.MAX)
+            threads.drain_with { move th => let _ = th.join() }
+            let bad_cnt = bad.load()
+
+            evloop.PublishedCell.release(move cell)
+            evloop.AtomicCounter.release(move told)
+            evloop.AtomicCounter.release(move bad)
+
+            assert spawned_all
+            assert apply_ok
+            assert bad_cnt == 0u64
+
+            assert store.leave_prints(80u64)?
+            if !prepared {
+                std.sys.Fs.remove(std.path.join(tmp.path(), PRINTS_FILE))?
+            }
+        }
+    }
+}

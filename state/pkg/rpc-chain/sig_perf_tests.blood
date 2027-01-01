@@ -1,0 +1,240 @@
+/// Regression tests for off-lock `getSignaturesForAddress` unverified-transaction handling
+/// (never spuriously return `.None` fallback onto `hist_lock` when recent blocks
+/// are unverified).
+namespace rpc_chain
+
+test "offlock getSignaturesForAddress: mixed unverified + confirmed fills full page without fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-sig-offlock-mix-")?
+        defer tmp.close_quiet()
+        let (_store, hist) = make_test_stores(tmp.path())
+        let bmanifest = bank.BankManifest.empty()
+        let ctx = ChainContext.default_ctx()
+
+        let base_slot: u64 = 300_000u64
+        let busy = test_key(71u8)
+        let dest = test_key(72u8)
+
+        // 15 older confirmed blocks (slots 300_000..300_014)
+        let confirmed_sigs: Vec<codec.Signature> = []
+        let prev_slot: u64 = base_slot - 1u64
+        for i in 0u64..15u64 {
+            let s = base_slot + i
+            let sig = test_sig(s, 0u8)
+            confirmed_sigs.push(sig)
+            let raw = build_legacy_tx(sig, busy, [dest, codec.SYSTEM_PROGRAM_ID], 1u8, test_hash(prev_slot), 2u8, [0u8, 1u8], system_transfer_data(10u64 + i).view_of())
+            let _ = hist.put_block(history.StoredBlockRecord {
+                slot: s,
+                parent_slot: prev_slot,
+                blockhash: test_hash(s),
+                parent_blockhash: test_hash(prev_slot),
+                block_time: .Some(1_800_000_000i64 + i.to_i64()),
+                block_height: 290_000u64 + i,
+                total_tx_count: 1u32,
+                generation: 0u32,
+                txs: [history.StoredTxRecord { rank: 0u32, signature: sig, raw_tx: move raw, has_memo: false }],
+            }, [(busy, [0u32])])?
+            confirm_tx_2_peers(mut hist, s, sig, .None)
+            prev_slot = s
+        }
+
+        // 25 newer UNVERIFIED blocks (slots 300_015..300_039) — exceeds `limit = 10`!
+        let unver_sigs: Vec<codec.Signature> = []
+        for j in 0u64..25u64 {
+            let s = base_slot + 15u64 + j
+            let sig = test_sig(s, 0u8)
+            unver_sigs.push(sig)
+            let raw = build_legacy_tx(sig, busy, [dest, codec.SYSTEM_PROGRAM_ID], 1u8, test_hash(prev_slot), 2u8, [0u8, 1u8], system_transfer_data(100u64 + j).view_of())
+            let _ = hist.put_block(history.StoredBlockRecord {
+                slot: s,
+                parent_slot: prev_slot,
+                blockhash: test_hash(s),
+                parent_blockhash: test_hash(prev_slot),
+                block_time: .Some(1_800_000_100i64 + j.to_i64()),
+                block_height: 290_015u64 + j,
+                total_tx_count: 1u32,
+                generation: 0u32,
+                txs: [history.StoredTxRecord { rank: 0u32, signature: sig, raw_tx: move raw, has_memo: false }],
+            }, [(busy, [0u32])])?
+            prev_slot = s
+        }
+
+        // Advance tip past 700 slots so `settled_slot` covers all 40 blocks.
+        put_empty_block(mut hist, base_slot + 1_200u64, prev_slot, 1_800_001_500i64, 0u32)
+        let exact = tap.ExactState.new(base_slot + 1_200u64, base_slot + 1_200u64)
+
+        // 1. Default (`includeUnverified: false`, `limit: 10`):
+        //    MUST NOT fall back (`.None`) even though top 25 > limit=10 are unverified!
+        let params: codec.JsonValue = .Array([
+            .Str(codec.key_to_base58(busy)),
+            .Object([("limit", .Uint(10u64))]),
+        ])
+        let prep_opt = prepare_get_signatures_for_address_offlock(json_clone(params), hist, exact, bmanifest, ctx)?
+        let .Some(prep) = move prep_opt else {
+            assert false
+            return
+        }
+        assert !prep.include
+        assert !prep.plan.include_unverified
+
+        let (batches, hit_cap) = history.scan_addr_postings_offlock(prep.plan)?
+        let resolved = hist.resolve_addr_postings_ram(prep.plan, batches, hit_cap)
+        assert !resolved.need_fallback
+        let page = history.finish_addr_entries_offlock(resolved)?
+        assert page.entries.len() == 10u64
+        assert page.unverified_signatures.len() == 25u64
+        assert page.unverified_signature_slots.len() == 25u64
+        for u in 0u64..25u64 {
+            assert page.unverified_signatures[u] == unver_sigs[24u64 - u]
+            assert page.unverified_signature_slots[u] == base_slot + 39u64 - u
+        }
+
+        let prep_at_slot = prep.at_slot
+        let out_opt = format_get_signatures_for_address_offlock(prep, page)?
+        let .Some(out) = move out_opt else {
+            assert false
+            return
+        }
+        assert json_array_len(out.result) == .Some(10u64)
+        // Newest confirmed entry must be slot 300_014 (`confirmed_sigs[14]`).
+        let first = json_at_cloned(out.result, 0u64) ?? .Null
+        assert json_field(first, "signature") == .Str(codec.sig_to_base58(confirmed_sigs[14]))
+        assert json_field(first, "slot") == .Uint(base_slot + 14u64)
+        let last = json_at_cloned(out.result, 9u64) ?? .Null
+        assert json_field(last, "signature") == .Str(codec.sig_to_base58(confirmed_sigs[5]))
+        // `blood.unverifiedSignatures` must list all 25 skipped unverified signatures with their REAL block slots (NOT `prep.at_slot`)!
+        let .Some(blood_obj) = out.blood else {
+            assert false
+            return
+        }
+        let unv_arr = json_field(blood_obj, "unverifiedSignatures")
+        assert json_array_len(unv_arr) == .Some(25u64)
+        let saw_non_at_slot = false
+        for u in 0u64..25u64 {
+            let uk = json_at_cloned(unv_arr, u) ?? .Null
+            let exp_slot = base_slot + 39u64 - u
+            assert json_field(uk, "signature") == .Str(codec.sig_to_base58(unver_sigs[24u64 - u]))
+            assert json_field(uk, "slot") == .Uint(exp_slot)
+            if exp_slot != prep_at_slot {
+                saw_non_at_slot = true
+            }
+        }
+        assert saw_non_at_slot
+
+        // 2. `includeUnverified: true`, `limit: 10`: returns 10 newest (unverified) with `execVerified: false`, no fallback!
+        let params_inc: codec.JsonValue = .Array([
+            .Str(codec.key_to_base58(busy)),
+            .Object([("limit", .Uint(10u64)), ("includeUnverified", .Bool(true))]),
+        ])
+        let prep_inc_opt = prepare_get_signatures_for_address_offlock(params_inc, hist, exact, bmanifest, ctx)?
+        let .Some(prep_inc) = move prep_inc_opt else {
+            assert false
+            return
+        }
+        assert prep_inc.include
+        assert prep_inc.plan.include_unverified
+        let (batches_i, hit_cap_i) = history.scan_addr_postings_offlock(prep_inc.plan)?
+        let resolved_i = hist.resolve_addr_postings_ram(prep_inc.plan, batches_i, hit_cap_i)
+        assert !resolved_i.need_fallback
+        let page_i = history.finish_addr_entries_offlock(resolved_i)?
+        let out_inc_opt = format_get_signatures_for_address_offlock(prep_inc, page_i)?
+        let .Some(out_inc) = move out_inc_opt else {
+            assert false
+            return
+        }
+        assert json_array_len(out_inc.result) == .Some(10u64)
+        assert out_inc.blood is .None
+        let inc0 = json_at_cloned(out_inc.result, 0u64) ?? .Null
+        assert json_field(inc0, "signature") == .Str(codec.sig_to_base58(unver_sigs[24]))
+        assert json_field(inc0, "execVerified") == .Bool(false)
+    }
+}
+
+test "offlock getSignaturesForAddress: all-unverified busy address refuses -32016 off-lock without fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-sig-offlock-unver-")?
+        defer tmp.close_quiet()
+        let (_store, hist) = make_test_stores(tmp.path())
+        let bmanifest = bank.BankManifest.empty()
+        let ctx = ChainContext.default_ctx()
+
+        let base_slot: u64 = 400_000u64
+        let busy = test_key(81u8)
+        let dest = test_key(82u8)
+
+        // 80 unverified txs and ZERO verified blocks anywhere (simulates 1 min after startup).
+        let prev_slot: u64 = base_slot - 1u64
+        for j in 0u64..80u64 {
+            let s = base_slot + j
+            let sig = test_sig(s, 0u8)
+            let raw = build_legacy_tx(sig, busy, [dest, codec.SYSTEM_PROGRAM_ID], 1u8, test_hash(prev_slot), 2u8, [0u8, 1u8], system_transfer_data(50u64 + j).view_of())
+            let _ = hist.put_block(history.StoredBlockRecord {
+                slot: s,
+                parent_slot: prev_slot,
+                blockhash: test_hash(s),
+                parent_blockhash: test_hash(prev_slot),
+                block_time: .Some(1_800_100_000i64 + j.to_i64()),
+                block_height: 390_000u64 + j,
+                total_tx_count: 1u32,
+                generation: 0u32,
+                txs: [history.StoredTxRecord { rank: 0u32, signature: sig, raw_tx: move raw, has_memo: false }],
+            }, [(busy, [0u32])])?
+            prev_slot = s
+        }
+
+        // Advance tip past 700 slots so `settled_slot` passes all 80 unverified blocks.
+        put_empty_block(mut hist, base_slot + 1_200u64, prev_slot, 1_800_101_500i64, 0u32)
+        let exact = tap.ExactState.new(base_slot + 1_200u64, base_slot + 1_200u64)
+
+        let params: codec.JsonValue = .Array([
+            .Str(codec.key_to_base58(busy)),
+            .Object([("limit", .Uint(10u64))]),
+        ])
+        let prep_opt = prepare_get_signatures_for_address_offlock(params, hist, exact, bmanifest, ctx)?
+        let .Some(prep) = move prep_opt else {
+            assert false
+            return
+        }
+        let (batches, hit_cap) = history.scan_addr_postings_offlock(prep.plan)?
+        let resolved = hist.resolve_addr_postings_ram(prep.plan, batches, hit_cap)
+        // Must stop early at MAX_UNVERIFIED_COLLECT without triggering synchronous hist_lock fallback!
+        assert !resolved.need_fallback
+        let page = history.finish_addr_entries_offlock(resolved)?
+        assert page.entries.is_empty()
+        assert !page.unverified_signatures.is_empty()
+        assert page.unverified_signature_slots.len() == page.unverified_signatures.len()
+        for u in 0u64..page.unverified_signatures.len() {
+            let exp_slot = base_slot + 79u64 - u
+            assert page.unverified_signatures[u] == test_sig(exp_slot, 0u8)
+            assert page.unverified_signature_slots[u] == exp_slot
+        }
+
+        // Formatting MUST refuse cleanly with -32016 + `unverifiedSignatures` carrying REAL block slots (NOT `prep.at_slot`)!
+        let prep_at_slot = prep.at_slot
+        let err_res = try format_get_signatures_for_address_offlock(prep, page)
+        match move err_res {
+            .Err(err) => {
+                assert err.code == ERR_MIN_CONTEXT_SLOT
+                let .Some(d) = err.data else {
+                    assert false
+                    return
+                }
+                let unv = json_field(d, "unverifiedSignatures")
+                let unv_len = json_array_len(unv) ?? 0u64
+                assert unv_len > 0u64
+                let saw_non_at_slot = false
+                for u in 0u64..unv_len {
+                    let uk = json_at_cloned(unv, u) ?? .Null
+                    let exp_slot = base_slot + 79u64 - u
+                    assert json_field(uk, "signature") == .Str(codec.sig_to_base58(test_sig(exp_slot, 0u8)))
+                    assert json_field(uk, "slot") == .Uint(exp_slot)
+                    if exp_slot != prep_at_slot {
+                        saw_non_at_slot = true
+                    }
+                }
+                assert saw_non_at_slot
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}

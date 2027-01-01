@@ -1,0 +1,77 @@
+/// Cross-package streaming interfaces for `snapshot`:
+/// `fastload_file_streaming`, `stream_incremental_layer_file`, and `stream_incremental_layer_file_filtered`.
+namespace snapshot
+
+pub struct StreamFastloadConfig {
+    pub threads: u64
+    pub tmp_dir: str
+    pub max_unpacked_bytes: u64
+    /// Optional Phase B / Phase D concurrent sort RAM budget in MiB.
+    /// `0` reads `STATE_FASTLOAD_RAM_MB` (if set) or defaults to `224` MiB.
+    /// Values are clamped cleanly into `[224, 16_384]` MiB (up to 16 GiB).
+    pub fastload_ram_mib: u64 = 0u64
+}
+
+pub fn StreamFastloadConfig.default(tmp_dir: str) -> StreamFastloadConfig {
+    StreamFastloadConfig {
+        threads: 16u64,
+        tmp_dir: tmp_dir.clone(),
+        max_unpacked_bytes: std.u64.MAX,
+        fastload_ram_mib: 0u64,
+    }
+}
+
+pub struct StreamFastloadReport {
+    pub slot: u64
+    pub accounts_loaded: u64
+    pub records_parsed: u64
+    pub tombstones_dropped: u64
+    pub lthash: hash.LtHash
+    pub capitalization: u64
+    pub manifest: bank.BankManifest
+    pub peak_tmp_bytes: u64
+}
+
+pub struct StreamedLayerResult {
+    pub layer: ExtractedLayer
+    pub listed_keys: Vec<codec.Key>
+    pub listed_live_keys: Vec<codec.Key>
+    pub listed_closed_keys: Vec<codec.Key>
+    pub fp_skips: u64
+    pub next_fps: Vec<(codec.Key, u64)>
+}
+
+pub fn fastload_file_streaming(
+    archive_path: str,
+    mut store: accounts.AccountStore,
+    mut idx: index.IndexStore,
+    cfg: StreamFastloadConfig,
+) -> StreamFastloadReport needs { std.sys.Fs, std.sys.Threads } fails { SnapshotError } {
+    fastload_file_streaming_impl(archive_path, mut store, mut idx, cfg)?
+}
+
+pub fn stream_incremental_layer_file(
+    archive_path: str,
+    base_slot: u64,
+    tmp_dir: str,
+) -> ExtractedLayer needs { std.sys.Fs } fails { SnapshotError } {
+    stream_incremental_layer_file_impl(archive_path, base_slot, tmp_dir)?
+}
+
+pub fn stream_incremental_layer_file_filtered(
+    archive_path: str,
+    base_slot: u64,
+    fp_seed: [u8; 16],
+    fp_slot: u64,
+    move fp_entries: Map<codec.Key, u64>,
+    tmp_dir: str,
+) -> StreamedLayerResult needs { std.sys.Fs } fails { SnapshotError } {
+    stream_incremental_layer_file_filtered_impl(
+        archive_path,
+        base_slot,
+        fp_seed,
+        fp_slot,
+        move fp_entries,
+        tmp_dir,
+    )?
+}

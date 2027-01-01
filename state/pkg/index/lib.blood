@@ -1,0 +1,2797 @@
+/// Secondary indexes (owner_tokens, delegate_tokens, program_accounts,
+/// mint_holders, fixed-offset fields), disk-backed partitioned `BSIX` v2 shards + append-only
+/// delta log (`idx_log`), Layer-in-Front overlay merge, streaming page-by-page readers,
+/// `getProgramAccounts` / `V2` filter & pagination engine, and non-circulating supply calculator.
+namespace index
+
+pub const MAX_LIST_ACCOUNTS: u64 = 50_000
+pub const MAX_LIST_BYTES: u64 = 67_108_864
+pub const MAX_PROGRAM_FILTERS: u64 = 8
+pub const MAX_MEMCMP_BYTES: u64 = 128
+
+priv const FETCH_BATCH_SIZE: u64 = 1_024
+priv const REBUILD_SPILL_BUF_CAP: u64 = 16_384u64
+
+@derive(Eq)
+pub enum IndexError {
+    NotYet { what: str }
+    Io { msg: str }
+    LimitExceeded { msg: str }
+    InvalidFilter { msg: str }
+    UnfilteredTokenProgram
+}
+
+@derive(Eq)
+pub enum AccountFilter {
+    DataSize { size: u64 }
+    Memcmp { offset: u64, bytes: Vec<u8> }
+    TokenAccountState { state: u8 }
+}
+
+pub struct ProgramQuery {
+    pub program: codec.Key
+    pub filters: Vec<AccountFilter>
+    pub limit: Option<u64>
+    pub pagination_key: Option<codec.Key>
+    pub changed_since_slot: Option<u64>
+}
+
+@derive(Eq)
+pub struct SupplyBreakdown {
+    pub slot: u64
+    pub total: u64
+    pub circulating: u64
+    pub non_circulating: u64
+    pub non_circulating_accounts: Vec<codec.Key>
+}
+
+/// Compact 8-byte account prefix entry with multiplicity count so prefix collisions
+/// never cause false negatives when one colliding key is updated or closed.
+@derive(Copy, Eq)
+pub struct PrefixCount {
+    pub prefix8: u64
+    pub count: u32
+}
+
+/// Compact mint-holder index entry ordered by `(amount DESC, prefix8 ASC)`.
+@derive(Copy, Eq)
+pub struct MintHolderEntry {
+    pub amount: u64
+    pub prefix8: u64
+    pub count: u32
+}
+
+/// Map key for in-memory mint-holder deltas.
+@derive(Copy, Eq, Hash)
+pub struct MintHolderKey {
+    pub amount: u64
+    pub prefix8: u64
+}
+
+/// Sorted base bucket mapping an index key (`owner`, `delegate`, `program`, `field_list_key`)
+/// to its sorted list of compact 8-byte prefix entries (used only for pure in-memory stores).
+pub struct PrefixBucket {
+    pub key: codec.Key
+    pub entries: Vec<PrefixCount>
+}
+
+/// Sorted base bucket mapping a token `mint` to its sorted list of `(amount DESC, prefix8 ASC)` entries
+/// (used only for pure in-memory stores).
+pub struct MintBucket {
+    pub mint: codec.Key
+    pub entries: Vec<MintHolderEntry>
+}
+
+/// Sorted base directory mapping an 8-byte account prefix to all live full 32-byte keys sharing it
+/// (used ONLY for pure in-memory stores where `dir.is_empty()`!).
+pub struct PrefixKeysBucket {
+    pub prefix8: u64
+    pub keys: Vec<codec.Key>
+}
+
+/// Parity digest matching `docs/storage.md` Section 9.2 (entry counts + 64-bit hash sums across all indexes).
+@derive(Eq)
+pub struct IndexParityDigest {
+    pub owner_entries: u64
+    pub owner_hash_sum: u64
+    pub delegate_entries: u64
+    pub delegate_hash_sum: u64
+    pub program_entries: u64
+    pub program_hash_sum: u64
+    pub mint_entries: u64
+    pub mint_hash_sum: u64
+    pub field_entries: u64
+    pub field_hash_sum: u64
+}
+
+/// In-flight layer sitting in front of Base + Delta (`docs/storage.md` Section 4 & `state/src/lists.rs`).
+/// Reads skip every stored entry belonging to a key in `changed` and substitute the layer's entries.
+pub struct LayerOverlay {
+    pub slot: u64
+    pub changed: Set<codec.Key>
+    pub accounts: Map<codec.Key, Option<codec.StoredAccount>>
+    pub owner_tokens: Map<codec.Key, Vec<u64>>
+    pub delegate_tokens: Map<codec.Key, Vec<u64>>
+    pub program_accounts: Map<codec.Key, Vec<u64>>
+    pub mint_holders: Map<codec.Key, Vec<MintHolderEntry>>
+    pub fields: Map<codec.Key, Vec<u64>>
+    pub prefix_keys: Map<u64, Vec<codec.Key>>
+}
+
+pub struct IndexStore {
+    pub dir: str
+    pub slot: u64
+    pub total_supply: u64
+    priv base_slot: u64
+    // Disk-backed `BSIX` v2 partitioned shards (`5 families x 64 shards`).
+    priv shards: Vec<Vec<Option<IndexShardMeta>>>
+    priv shard_gens: Vec<Vec<u64>>
+    priv shard_compacted_seq: Vec<Vec<u32>>
+    // Small in-memory deltas since base shards.
+    priv delta_owner_tokens: Map<codec.Key, Map<u64, i64>>
+    priv delta_delegate_tokens: Map<codec.Key, Map<u64, i64>>
+    priv delta_program_accounts: Map<codec.Key, Map<u64, i64>>
+    priv delta_mint_holders: Map<codec.Key, Map<MintHolderKey, i64>>
+    priv delta_fields: Map<codec.Key, Map<u64, i64>>
+    // Append-only delta log state (`idx_log_<seg:08>.bin`).
+    priv unflushed_ops: Vec<DeltaLogOp>
+    priv sealed_log_files: Map<u64, safe.FileChecksumEntry>
+    priv active_log_segment: u64
+    priv active_log_offset: u64
+    priv next_frame_seq: u32
+    priv persisted_slot: u64
+    priv persisted_total_supply: u64
+    priv has_persisted_desc: bool
+    priv needs_log_reset: bool
+    priv pending_stale_files: Vec<str>
+    // In-flight LayerOverlay.
+    priv overlay: Option<LayerOverlay>
+    // Pure in-memory ONLY fields (ALWAYS empty on disk-backed v2 stores!).
+    priv base_owner_tokens: Vec<PrefixBucket>
+    priv base_delegate_tokens: Vec<PrefixBucket>
+    priv base_program_accounts: Vec<PrefixBucket>
+    priv base_mint_holders: Vec<MintBucket>
+    priv base_fields: Vec<PrefixBucket>
+    priv mem_prefix_keys_base: Vec<PrefixKeysBucket>
+    priv mem_prefix_keys_delta: Map<u64, Map<codec.Key, bool>>
+    priv mem_account_meta: Map<codec.Key, AccountFastMeta>
+    // Legacy v1 backward-compatibility state.
+    priv active_save_slot: u8
+    priv has_save_slot: bool
+    priv is_legacy_v1: bool
+    // What a view has to be told that is older than the indexes (`renewed_view.blood`).
+    priv version: u64 = 1u64
+    priv views_since: u64 = 1u64
+    priv shard_versions: Vec<Vec<u64>> = []
+    priv view_changes: Vec<IndexViewChange> = []
+}
+
+// ============================================================================
+// Core Key, Prefix, Cloning, and Ordering Helpers
+// ============================================================================
+
+/// Extracts the big-endian 8-byte prefix of `key` (`key.bytes[0..8]`).
+/// Big-endian ordering guarantees `key_prefix8(a) < key_prefix8(b) => a < b`.
+pub fn key_prefix8(key: codec.Key) -> u64 {
+    std.bytes.load_u64_be(key.bytes, 0)
+}
+
+/// Lexicographic unsigned byte comparison over two 32-byte Solana keys (4 x u64 BE fast path).
+pub fn compare_keys(a: codec.Key, b: codec.Key) -> std.Ordering {
+    let a0 = std.bytes.load_u64_be(a.bytes, 0u64)
+    let b0 = std.bytes.load_u64_be(b.bytes, 0u64)
+    if a0 != b0 {
+        return if a0 < b0 { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    let a1 = std.bytes.load_u64_be(a.bytes, 8u64)
+    let b1 = std.bytes.load_u64_be(b.bytes, 8u64)
+    if a1 != b1 {
+        return if a1 < b1 { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    let a2 = std.bytes.load_u64_be(a.bytes, 16u64)
+    let b2 = std.bytes.load_u64_be(b.bytes, 16u64)
+    if a2 != b2 {
+        return if a2 < b2 { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    let a3 = std.bytes.load_u64_be(a.bytes, 24u64)
+    let b3 = std.bytes.load_u64_be(b.bytes, 24u64)
+    if a3 < b3 {
+        std.Ordering.Less
+    } else if a3 > b3 {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+/// Returns true if `a < b` lexicographically.
+pub fn key_lt(a: codec.Key, b: codec.Key) -> bool {
+    compare_keys(a, b) is std.Ordering.Less
+}
+
+/// Returns true if `a > b` lexicographically.
+pub fn key_gt(a: codec.Key, b: codec.Key) -> bool {
+    compare_keys(a, b) is std.Ordering.Greater
+}
+
+/// Deep-clones a `codec.StoredAccount`.
+pub fn clone_account(a: codec.StoredAccount) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports: a.lamports,
+        owner: a.owner,
+        executable: a.executable,
+        rent_epoch: a.rent_epoch,
+        data: a.data.view_of().to_vec(),
+    }
+}
+
+pub fn clone_opt_account(a: Option<codec.StoredAccount>) -> Option<codec.StoredAccount> {
+    match a {
+        .Some(v) => .Some(clone_account(v)),
+        .None => .None,
+    }
+}
+
+priv fn is_live_account(opt: Option<codec.StoredAccount>) -> bool {
+    match opt {
+        .Some(a) => a.lamports > 0,
+        .None => false,
+    }
+}
+
+pub fn compare_prefix_count(a: PrefixCount, b: PrefixCount) -> std.Ordering {
+    if a.prefix8 < b.prefix8 {
+        std.Ordering.Less
+    } else if a.prefix8 > b.prefix8 {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+/// Orders `MintHolderEntry` by `amount DESC`, then `prefix8 ASC`.
+pub fn compare_mint_entry(a: MintHolderEntry, b: MintHolderEntry) -> std.Ordering {
+    if a.amount > b.amount {
+        std.Ordering.Less
+    } else if a.amount < b.amount {
+        std.Ordering.Greater
+    } else if a.prefix8 < b.prefix8 {
+        std.Ordering.Less
+    } else if a.prefix8 > b.prefix8 {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn compare_mint_candidate(a: (u64, codec.Key), b: (u64, codec.Key)) -> std.Ordering {
+    if a.0 > b.0 {
+        std.Ordering.Less
+    } else if a.0 < b.0 {
+        std.Ordering.Greater
+    } else {
+        compare_keys(a.1, b.1)
+    }
+}
+
+pub fn sort_and_dedup_keys_in_place(mut keys: Vec<codec.Key>) {
+    if keys.len() <= 1 {
+        return
+    }
+    keys.sort_by { a, b => compare_keys(a, b) }
+    keys.dedup()
+}
+
+pub fn sort_and_dedup_u64_in_place(mut xs: Vec<u64>) {
+    if xs.len() <= 1 {
+        return
+    }
+    xs.sort_u64()
+    xs.dedup()
+}
+
+pub fn clone_delta_prefix_map(src: Map<codec.Key, Map<u64, i64>>) -> Map<codec.Key, Map<u64, i64>> {
+    let out: Map<codec.Key, Map<u64, i64>> = Map.with_capacity(src.len())
+    for k in src.keys_view() {
+        if src.get_view(k) is .Some(inner) {
+            let inner_copy: Map<u64, i64> = Map.with_capacity(inner.len())
+            inner.for_each { p8, d =>
+                inner_copy.insert(p8, d)
+            }
+            out.insert(k, move inner_copy)
+        }
+    }
+    out
+}
+
+pub fn clone_delta_mint_map(src: Map<codec.Key, Map<MintHolderKey, i64>>) -> Map<codec.Key, Map<MintHolderKey, i64>> {
+    let out: Map<codec.Key, Map<MintHolderKey, i64>> = Map.with_capacity(src.len())
+    for k in src.keys_view() {
+        if src.get_view(k) is .Some(inner) {
+            let inner_copy: Map<MintHolderKey, i64> = Map.with_capacity(inner.len())
+            inner.for_each { mk, d =>
+                inner_copy.insert(mk, d)
+            }
+            out.insert(k, move inner_copy)
+        }
+    }
+    out
+}
+
+pub fn clone_prefix_buckets(src: [PrefixBucket]) -> Vec<PrefixBucket> {
+    let out: Vec<PrefixBucket> = Vec.with_capacity(src.len())
+    for b in src {
+        out.push(PrefixBucket {
+            key: b.key,
+            entries: b.entries.view_of().to_vec(),
+        })
+    }
+    out
+}
+
+pub fn clone_mint_buckets(src: [MintBucket]) -> Vec<MintBucket> {
+    let out: Vec<MintBucket> = Vec.with_capacity(src.len())
+    for b in src {
+        out.push(MintBucket {
+            mint: b.mint,
+            entries: b.entries.view_of().to_vec(),
+        })
+    }
+    out
+}
+
+pub fn clone_layer_overlay(ov: LayerOverlay) -> LayerOverlay {
+    let changed: Set<codec.Key> = Set.new()
+    for k in ov.changed.items_view() {
+        let _ = changed.insert(k)
+    }
+    let accts: Map<codec.Key, Option<codec.StoredAccount>> = Map.with_capacity(ov.accounts.len())
+    ov.accounts.for_each { k, v =>
+        accts.insert(k, clone_opt_account(v))
+    }
+    let owner_t: Map<codec.Key, Vec<u64>> = Map.with_capacity(ov.owner_tokens.len())
+    ov.owner_tokens.for_each { k, v =>
+        owner_t.insert(k, v.view_of().to_vec())
+    }
+    let del_t: Map<codec.Key, Vec<u64>> = Map.with_capacity(ov.delegate_tokens.len())
+    ov.delegate_tokens.for_each { k, v =>
+        del_t.insert(k, v.view_of().to_vec())
+    }
+    let prog_t: Map<codec.Key, Vec<u64>> = Map.with_capacity(ov.program_accounts.len())
+    ov.program_accounts.for_each { k, v =>
+        prog_t.insert(k, v.view_of().to_vec())
+    }
+    let mint_t: Map<codec.Key, Vec<MintHolderEntry>> = Map.with_capacity(ov.mint_holders.len())
+    ov.mint_holders.for_each { k, v =>
+        mint_t.insert(k, v.view_of().to_vec())
+    }
+    let field_t: Map<codec.Key, Vec<u64>> = Map.with_capacity(ov.fields.len())
+    ov.fields.for_each { k, v =>
+        field_t.insert(k, v.view_of().to_vec())
+    }
+    let pkeys: Map<u64, Vec<codec.Key>> = Map.with_capacity(ov.prefix_keys.len())
+    ov.prefix_keys.for_each { p8, ks =>
+        pkeys.insert(p8, ks.view_of().to_vec())
+    }
+    LayerOverlay {
+        slot: ov.slot,
+        changed: move changed,
+        accounts: move accts,
+        owner_tokens: move owner_t,
+        delegate_tokens: move del_t,
+        program_accounts: move prog_t,
+        mint_holders: move mint_t,
+        fields: move field_t,
+        prefix_keys: move pkeys,
+    }
+}
+
+// ============================================================================
+// Binary Search Helpers Over Sorted In-Memory Base Tables
+// ============================================================================
+
+pub fn find_prefix_bucket(buckets: [PrefixBucket], key: codec.Key) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = buckets.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match compare_keys(buckets[mid].key, key) {
+            std.Ordering.Less => { lo = mid + 1 },
+            std.Ordering.Greater => { hi = mid },
+            std.Ordering.Equal => return .Some(mid),
+        }
+    }
+    .None
+}
+
+pub fn find_mint_bucket(buckets: [MintBucket], mint: codec.Key) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = buckets.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match compare_keys(buckets[mid].mint, mint) {
+            std.Ordering.Less => { lo = mid + 1 },
+            std.Ordering.Greater => { hi = mid },
+            std.Ordering.Equal => return .Some(mid),
+        }
+    }
+    .None
+}
+
+priv fn find_prefix_keys_bucket(buckets: [PrefixKeysBucket], prefix8: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = buckets.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = buckets[mid].prefix8
+        if cur < prefix8 {
+            lo = mid + 1
+        } else if cur > prefix8 {
+            hi = mid
+        } else {
+            return .Some(mid)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Delta Mutation & Base+Delta Merge Helpers
+// ============================================================================
+
+/// Overflow-safe saturating signed 64-bit addition (never traps on extreme/hostile deltas).
+pub fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        return std.i64.MAX
+    }
+    if b < 0i64 && a < std.i64.MIN - b {
+        return std.i64.MIN
+    }
+    a + b
+}
+
+pub fn add_prefix_delta(
+    mut table: Map<codec.Key, Map<u64, i64>>,
+    list_key: codec.Key,
+    prefix8: u64,
+    delta: i64,
+) {
+    if delta == 0i64 {
+        return
+    }
+    let slot_idx = table.ensure(list_key, Map.new())
+    let empty_after: bool = false
+    table.with_value_mut(slot_idx, { mut inner =>
+        let prev = inner.lookup(prefix8) ?? 0i64
+        let next = sat_add_i64(prev, delta)
+        if next == 0i64 {
+            let _ = inner.remove(prefix8)
+        } else {
+            inner.insert(prefix8, next)
+        }
+        empty_after = inner.is_empty()
+    })
+    if empty_after {
+        let _ = table.remove(list_key)
+    }
+}
+
+pub fn add_mint_delta(
+    mut table: Map<codec.Key, Map<MintHolderKey, i64>>,
+    mint: codec.Key,
+    amount: u64,
+    prefix8: u64,
+    delta: i64,
+) {
+    if delta == 0i64 {
+        return
+    }
+    let slot_idx = table.ensure(mint, Map.new())
+    let mk = MintHolderKey { amount, prefix8 }
+    let empty_after: bool = false
+    table.with_value_mut(slot_idx, { mut inner =>
+        let prev = inner.lookup(mk) ?? 0i64
+        let next = sat_add_i64(prev, delta)
+        if next == 0i64 {
+            let _ = inner.remove(mk)
+        } else {
+            inner.insert(mk, next)
+        }
+        empty_after = inner.is_empty()
+    })
+    if empty_after {
+        let _ = table.remove(mint)
+    }
+}
+
+priv fn set_prefix_key_live(
+    mut table: Map<u64, Map<codec.Key, bool>>,
+    prefix8: u64,
+    key: codec.Key,
+    live: bool,
+) {
+    let slot_idx = table.ensure(prefix8, Map.new())
+    table.with_value_mut(slot_idx, { mut inner =>
+        inner.insert(key, live)
+    })
+}
+
+priv fn merge_prefix_entries(
+    base: [PrefixBucket],
+    delta: Map<codec.Key, Map<u64, i64>>,
+    list_key: codec.Key,
+) -> Vec<PrefixCount> {
+    let base_idx = find_prefix_bucket(base, list_key)
+    let delta_view = delta.get_view(list_key)
+    if base_idx.is_none() && delta_view.is_none() {
+        return []
+    }
+    if delta_view.is_none() {
+        if base_idx is .Some(bi) {
+            return base[bi].entries.view_of().to_vec()
+        }
+        return []
+    }
+    let counts: Map<u64, i64> = Map.new()
+    if base_idx is .Some(bi) {
+        for e in base[bi].entries {
+            counts.insert(e.prefix8, e.count.to_i64())
+        }
+    }
+    if delta_view is .Some(dv) {
+        dv.for_each { p8, d =>
+            let prev = counts.lookup(p8) ?? 0i64
+            let next = sat_add_i64(prev, d)
+            if next <= 0i64 {
+                let _ = counts.remove(p8)
+            } else {
+                counts.insert(p8, next)
+            }
+        }
+    }
+    let out: Vec<PrefixCount> = Vec.with_capacity(counts.len())
+    counts.for_each { p8, cnt =>
+        if cnt > 0i64 {
+            let clamped = if cnt > 0xffff_ffffi64 { 0xffff_ffffu32 } else { cnt.to_u32() }
+            out.push(PrefixCount { prefix8: p8, count: clamped })
+        }
+    }
+    out.sort_by { a, b => compare_prefix_count(a, b) }
+    out
+}
+
+priv fn merge_mint_entries(
+    base: [MintBucket],
+    delta: Map<codec.Key, Map<MintHolderKey, i64>>,
+    mint: codec.Key,
+) -> Vec<MintHolderEntry> {
+    let base_idx = find_mint_bucket(base, mint)
+    let delta_view = delta.get_view(mint)
+    if base_idx.is_none() && delta_view.is_none() {
+        return []
+    }
+    if delta_view.is_none() {
+        if base_idx is .Some(bi) {
+            return base[bi].entries.view_of().to_vec()
+        }
+        return []
+    }
+    let counts: Map<MintHolderKey, i64> = Map.new()
+    if base_idx is .Some(bi) {
+        for e in base[bi].entries {
+            counts.insert(MintHolderKey { amount: e.amount, prefix8: e.prefix8 }, e.count.to_i64())
+        }
+    }
+    if delta_view is .Some(dv) {
+        dv.for_each { mk, d =>
+            let prev = counts.lookup(mk) ?? 0i64
+            let next = sat_add_i64(prev, d)
+            if next <= 0i64 {
+                let _ = counts.remove(mk)
+            } else {
+                counts.insert(mk, next)
+            }
+        }
+    }
+    let out: Vec<MintHolderEntry> = Vec.with_capacity(counts.len())
+    counts.for_each { mk, cnt =>
+        if cnt > 0i64 {
+            let clamped = if cnt > 0xffff_ffffi64 { 0xffff_ffffu32 } else { cnt.to_u32() }
+            out.push(MintHolderEntry { amount: mk.amount, prefix8: mk.prefix8, count: clamped })
+        }
+    }
+    out.sort_by { a, b => compare_mint_entry(a, b) }
+    out
+}
+
+priv fn resolve_base_delta_prefix_keys(idx: IndexStore, prefix8: u64) -> Vec<codec.Key> {
+    let base_idx = find_prefix_keys_bucket(idx.mem_prefix_keys_base.view_of(), prefix8)
+    let delta_view = idx.mem_prefix_keys_delta.get_view(prefix8)
+    if base_idx.is_none() && delta_view.is_none() {
+        return []
+    }
+    if delta_view.is_none() {
+        if base_idx is .Some(bi) {
+            return idx.mem_prefix_keys_base[bi].keys.view_of().to_vec()
+        }
+        return []
+    }
+    let live: Set<codec.Key> = Set.new()
+    if base_idx is .Some(bi) {
+        for k in idx.mem_prefix_keys_base[bi].keys {
+            let _ = live.insert(k)
+        }
+    }
+    if delta_view is .Some(dv) {
+        dv.for_each { k, is_live =>
+            if is_live {
+                let _ = live.insert(k)
+            } else {
+                let _ = live.remove(k)
+            }
+        }
+    }
+    let out: Vec<codec.Key> = Vec.with_capacity(live.len())
+    for k in live.items_view() {
+        out.push(k)
+    }
+    sort_and_dedup_keys_in_place(mut out)
+    out
+}
+
+// ============================================================================
+// LayerOverlay Construction & Management
+// ============================================================================
+
+/// Builds an in-flight `LayerOverlay` from a slot's changed accounts (`None` or `0 lamports` = closed).
+pub fn LayerOverlay.from_changes(
+    slot: u64,
+    changes: [(codec.Key, Option<codec.StoredAccount>)],
+) -> LayerOverlay {
+    let changed: Set<codec.Key> = Set.new()
+    let accounts: Map<codec.Key, Option<codec.StoredAccount>> = Map.new()
+    for pair in changes {
+        let _ = changed.insert(pair.0)
+        accounts.insert(pair.0, clone_opt_account(pair.1))
+    }
+
+    let owner_tokens: Map<codec.Key, Vec<u64>> = Map.new()
+    let delegate_tokens: Map<codec.Key, Vec<u64>> = Map.new()
+    let program_accounts: Map<codec.Key, Vec<u64>> = Map.new()
+    let mint_holders: Map<codec.Key, Vec<MintHolderEntry>> = Map.new()
+    let fields: Map<codec.Key, Vec<u64>> = Map.new()
+    let prefix_keys: Map<u64, Vec<codec.Key>> = Map.new()
+
+    accounts.for_each { key, opt_acct =>
+        if opt_acct is .Some(acct) {
+            if acct.lamports > 0 {
+                let p8 = key_prefix8(key)
+                let indexed = false
+                if acct.owner != codec.SYSTEM_PROGRAM_ID {
+                    program_accounts.push_entry(acct.owner, p8)
+                    indexed = true
+                    let fkeys = field_list_keys_for_account(acct.owner, acct.data.view_of())
+                    for fk in fkeys {
+                        fields.push_entry(fk, p8)
+                    }
+                }
+                if codec.parse_token_account_meta(acct.owner, acct.data.view_of()) is .Some(meta) {
+                    owner_tokens.push_entry(meta.owner, p8)
+                    mint_holders.push_entry(meta.mint, MintHolderEntry { amount: meta.amount, prefix8: p8, count: 1u32 })
+                    if meta.delegate is .Some(del) {
+                        delegate_tokens.push_entry(del, p8)
+                    }
+                    indexed = true
+                }
+                if indexed {
+                    prefix_keys.push_entry(p8, key)
+                }
+            }
+        }
+    }
+
+    owner_tokens.for_each_mut { _, mut v =>
+        sort_and_dedup_u64_in_place(mut v)
+    }
+    delegate_tokens.for_each_mut { _, mut v =>
+        sort_and_dedup_u64_in_place(mut v)
+    }
+    program_accounts.for_each_mut { _, mut v =>
+        sort_and_dedup_u64_in_place(mut v)
+    }
+    fields.for_each_mut { _, mut v =>
+        sort_and_dedup_u64_in_place(mut v)
+    }
+    mint_holders.for_each_mut { _, mut v =>
+        v.sort_by { a, b => compare_mint_entry(a, b) }
+    }
+    prefix_keys.for_each_mut { _, mut v =>
+        sort_and_dedup_keys_in_place(mut v)
+    }
+
+    LayerOverlay {
+        slot,
+        changed,
+        accounts,
+        owner_tokens,
+        delegate_tokens,
+        program_accounts,
+        mint_holders,
+        fields,
+        prefix_keys,
+    }
+}
+
+// ============================================================================
+// IndexStore Lifecycle, Inspection, Mutation, Compaction, and Rebuild
+// ============================================================================
+
+/// Creates a fresh empty `IndexStore` bound to `dir`.
+pub fn IndexStore.empty(dir: str) -> IndexStore {
+    IndexStore {
+        dir: dir.clone(),
+        slot: 0u64,
+        total_supply: 0u64,
+        base_slot: 0u64,
+        shards: make_empty_index_shards(),
+        shard_gens: make_zero_index_u64_table(),
+        shard_compacted_seq: make_zero_index_u32_table(),
+        delta_owner_tokens: Map.new(),
+        delta_delegate_tokens: Map.new(),
+        delta_program_accounts: Map.new(),
+        delta_mint_holders: Map.new(),
+        delta_fields: Map.new(),
+        unflushed_ops: [],
+        sealed_log_files: Map.new(),
+        active_log_segment: 0u64,
+        active_log_offset: 0u64,
+        next_frame_seq: 1u32,
+        persisted_slot: 0u64,
+        persisted_total_supply: 0u64,
+        has_persisted_desc: false,
+        needs_log_reset: false,
+        pending_stale_files: [],
+        overlay: .None,
+        base_owner_tokens: [],
+        base_delegate_tokens: [],
+        base_program_accounts: [],
+        base_mint_holders: [],
+        base_fields: [],
+        mem_prefix_keys_base: [],
+        mem_prefix_keys_delta: Map.new(),
+        mem_account_meta: Map.new(),
+        active_save_slot: 1u8,
+        has_save_slot: false,
+        is_legacy_v1: false,
+    }
+}
+
+/// Creates a fresh in-memory `IndexStore` (not backed by a directory path).
+pub fn IndexStore.new_in_memory() -> IndexStore {
+    IndexStore.empty("")
+}
+
+/// Sets the bank's total lamport supply used by `IndexStore.compute_supply`.
+pub fn IndexStore.set_total_supply(mut idx: IndexStore, total: u64) {
+    idx.total_supply = total
+}
+
+/// Installs an in-flight `LayerOverlay` in front of Base + Delta.
+pub fn IndexStore.set_layer_overlay(mut idx: IndexStore, move ov: LayerOverlay) {
+    idx.overlay = .Some(move ov)
+}
+
+/// Clears any installed `LayerOverlay`.
+pub fn IndexStore.clear_layer_overlay(mut idx: IndexStore) {
+    idx.overlay = .None
+}
+
+/// Returns the effective slot visible to readers (`overlay.slot` if an overlay is active, else `idx.slot`).
+pub fn IndexStore.effective_slot(idx: IndexStore) -> u64 {
+    if idx.overlay is .Some(ov) {
+        ov.slot
+    } else {
+        idx.slot
+    }
+}
+
+/// Diagnostic: number of in-memory prefix-key directory entries (MUST be 0 for disk-backed v2 stores!).
+pub fn IndexStore.mem_prefix_keys_len(idx: IndexStore) -> u64 {
+    idx.mem_prefix_keys_base.len() + idx.mem_prefix_keys_delta.len()
+}
+
+/// Diagnostic: number of in-memory `account_meta` entries (MUST be 0 for disk-backed v2 stores!).
+pub fn IndexStore.mem_account_meta_len(idx: IndexStore) -> u64 {
+    idx.mem_account_meta.len()
+}
+
+/// Diagnostic: number of in-memory `base_*` buckets (MUST be 0 for disk-backed v2 stores!).
+pub fn IndexStore.mem_base_buckets_len(idx: IndexStore) -> u64 {
+    idx.base_owner_tokens.len()
+        + idx.base_delegate_tokens.len()
+        + idx.base_program_accounts.len()
+        + idx.base_mint_holders.len()
+        + idx.base_fields.len()
+}
+
+/// Diagnostic: clones compact `IndexShardMeta` for `(family, shard_id)` if present.
+pub fn IndexStore.shard_meta_cloned(idx: IndexStore, family: u8, shard_id: u64) -> Option<IndexShardMeta> {
+    if family >= INDEX_FAMILY_COUNT.to_u8() || shard_id >= INDEX_SHARDS {
+        return .None
+    }
+    match idx.shards[family.to_u64()][shard_id] {
+        .Some(m) => .Some(clone_index_shard_meta(m)),
+        .None => .None,
+    }
+}
+
+/// Diagnostic: counts distinct list keys currently in RAM deltas for `(family, shard_id)`.
+pub fn IndexStore.shard_delta_key_count(idx: IndexStore, family: u8, shard_id: u64) -> u64 {
+    if family >= INDEX_FAMILY_COUNT.to_u8() || shard_id >= INDEX_SHARDS {
+        return 0u64
+    }
+    let cnt: u64 = 0u64
+    if family == INDEX_FAMILY_MINT {
+        for k in idx.delta_mint_holders.keys_view() {
+            if index_shard_of_key(k) == shard_id { cnt += 1u64 }
+        }
+    } else if family == INDEX_FAMILY_OWNER {
+        for k in idx.delta_owner_tokens.keys_view() {
+            if index_shard_of_key(k) == shard_id { cnt += 1u64 }
+        }
+    } else if family == INDEX_FAMILY_DELEGATE {
+        for k in idx.delta_delegate_tokens.keys_view() {
+            if index_shard_of_key(k) == shard_id { cnt += 1u64 }
+        }
+    } else if family == INDEX_FAMILY_PROGRAM {
+        for k in idx.delta_program_accounts.keys_view() {
+            if index_shard_of_key(k) == shard_id { cnt += 1u64 }
+        }
+    } else {
+        for k in idx.delta_fields.keys_view() {
+            if index_shard_of_key(k) == shard_id { cnt += 1u64 }
+        }
+    }
+    cnt
+}
+
+priv fn add_account_contribution_to_maps(
+    mut d_owner: Map<codec.Key, Map<u64, i64>>,
+    mut d_del: Map<codec.Key, Map<u64, i64>>,
+    mut d_prog: Map<codec.Key, Map<u64, i64>>,
+    mut d_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    mut d_fields: Map<codec.Key, Map<u64, i64>>,
+    key: codec.Key,
+    acct: codec.StoredAccount,
+    sign: i64,
+) -> bool {
+    if acct.lamports == 0 {
+        return false
+    }
+    let p8 = key_prefix8(key)
+    let touched = false
+    if acct.owner != codec.SYSTEM_PROGRAM_ID {
+        add_prefix_delta(mut d_prog, acct.owner, p8, sign)
+        touched = true
+        let fkeys = field_list_keys_for_account(acct.owner, acct.data.view_of())
+        for fk in fkeys {
+            add_prefix_delta(mut d_fields, fk, p8, sign)
+        }
+    }
+    if codec.parse_token_account_meta(acct.owner, acct.data.view_of()) is .Some(meta) {
+        add_prefix_delta(mut d_owner, meta.owner, p8, sign)
+        add_mint_delta(mut d_mint, meta.mint, meta.amount, p8, sign)
+        if meta.delegate is .Some(del) {
+            add_prefix_delta(mut d_del, del, p8, sign)
+        }
+        touched = true
+    }
+    touched
+}
+
+priv fn absorb_call_prefix_deltas(
+    mut target: Map<codec.Key, Map<u64, i64>>,
+    call_map: Map<codec.Key, Map<u64, i64>>,
+    family: u8,
+    record_ops: bool,
+    mut unflushed: Vec<DeltaLogOp>,
+) {
+    for k in call_map.keys_view() {
+        if call_map.get_view(k) is .Some(inner) {
+            inner.for_each { p8, d =>
+                if d != 0i64 {
+                    add_prefix_delta(mut target, k, p8, d)
+                    if record_ops {
+                        unflushed.push(DeltaLogOp {
+                            family,
+                            list_key: k,
+                            amount: 0u64,
+                            prefix8: p8,
+                            delta: d,
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn absorb_call_mint_deltas(
+    mut target: Map<codec.Key, Map<MintHolderKey, i64>>,
+    call_map: Map<codec.Key, Map<MintHolderKey, i64>>,
+    record_ops: bool,
+    mut unflushed: Vec<DeltaLogOp>,
+) {
+    for m in call_map.keys_view() {
+        if call_map.get_view(m) is .Some(inner) {
+            inner.for_each { mk, d =>
+                if d != 0i64 {
+                    add_mint_delta(mut target, m, mk.amount, mk.prefix8, d)
+                    if record_ops {
+                        unflushed.push(DeltaLogOp {
+                            family: INDEX_FAMILY_MINT,
+                            list_key: m,
+                            amount: mk.amount,
+                            prefix8: mk.prefix8,
+                            delta: d,
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Applies incremental account changes `(old_rows, new_rows)` at `slot` across all secondary indexes.
+/// - For disk-backed stores (`!idx.dir.is_empty()`): updates ONLY small in-RAM `delta_*` maps and
+///   buffers net `DeltaLogOp`s for `flush_deltas()` -- ZERO `mem_prefix_keys` or `account_meta` in RAM!
+/// - For pure in-memory stores (`idx.dir.is_empty()`): also maintains lightweight `mem_prefix_keys`
+///   and `mem_account_meta` so pure in-memory `*_with_lookup` tests work seamlessly.
+pub fn IndexStore.apply_changes(
+    mut idx: IndexStore,
+    slot: u64,
+    old_rows: Vec<(codec.Key, Option<codec.StoredAccount>)>,
+    new_rows: Vec<(codec.Key, Option<codec.StoredAccount>)>,
+) fails { IndexError } {
+    let old_map: Map<codec.Key, Option<codec.StoredAccount>> = Map.with_capacity(old_rows.len())
+    let new_map: Map<codec.Key, Option<codec.StoredAccount>> = Map.with_capacity(new_rows.len())
+    let touched_keys: Set<codec.Key> = Set.new()
+
+    for pair in old_rows {
+        let _ = touched_keys.insert(pair.0)
+        if !old_map.contains(pair.0) {
+            old_map.insert(pair.0, clone_opt_account(pair.1))
+        }
+    }
+    for pair in new_rows {
+        if pair.1 is .Some(a) {
+            if a.data.len() > codec.MAX_ACCOUNT_DATA_LEN {
+                fail IndexError.LimitExceeded { msg: "account data exceeds 10 MiB Solana limit" }
+            }
+        }
+        let _ = touched_keys.insert(pair.0)
+        new_map.insert(pair.0, clone_opt_account(pair.1))
+    }
+
+    let keep_mem_aux: bool = idx.dir.is_empty() || idx.is_legacy_v1
+    let record_log_ops: bool = !idx.dir.is_empty() && !idx.is_legacy_v1
+
+    let call_owner: Map<codec.Key, Map<u64, i64>> = Map.new()
+    let call_del: Map<codec.Key, Map<u64, i64>> = Map.new()
+    let call_prog: Map<codec.Key, Map<u64, i64>> = Map.new()
+    let call_mint: Map<codec.Key, Map<MintHolderKey, i64>> = Map.new()
+    let call_fields: Map<codec.Key, Map<u64, i64>> = Map.new()
+
+    for key in touched_keys.items_view() {
+        let old_opt: Option<codec.StoredAccount> = match old_map.get_view(key) {
+            .Some(v) => clone_opt_account(v.to_owned()),
+            .None => .None,
+        }
+        let new_opt: Option<codec.StoredAccount> = match new_map.get_view(key) {
+            .Some(v) => clone_opt_account(v.to_owned()),
+            .None => .None,
+        }
+
+        let old_live = is_live_account(clone_opt_account(old_opt))
+        let new_live = is_live_account(clone_opt_account(new_opt))
+        let p8 = key_prefix8(key)
+
+        if old_live {
+            if old_opt is .Some(oa) {
+                let _ = add_account_contribution_to_maps(
+                    mut call_owner,
+                    mut call_del,
+                    mut call_prog,
+                    mut call_mint,
+                    mut call_fields,
+                    key,
+                    oa,
+                    -1i64,
+                )
+            }
+        }
+        if new_live {
+            if new_opt is .Some(na) {
+                let indexed = add_account_contribution_to_maps(
+                    mut call_owner,
+                    mut call_del,
+                    mut call_prog,
+                    mut call_mint,
+                    mut call_fields,
+                    key,
+                    clone_account(na),
+                    1i64,
+                )
+                if keep_mem_aux {
+                    if indexed {
+                        set_prefix_key_live(mut idx.mem_prefix_keys_delta, p8, key, true)
+                        idx.mem_account_meta.insert(key, make_fast_meta(slot, na.data.view_of()))
+                    } else {
+                        set_prefix_key_live(mut idx.mem_prefix_keys_delta, p8, key, false)
+                        let _ = idx.mem_account_meta.remove(key)
+                    }
+                }
+            }
+        } else if keep_mem_aux {
+            set_prefix_key_live(mut idx.mem_prefix_keys_delta, p8, key, false)
+            let _ = idx.mem_account_meta.remove(key)
+        }
+    }
+
+    let told = idx.unflushed_ops.len()
+    absorb_call_prefix_deltas(mut idx.delta_owner_tokens, call_owner, INDEX_FAMILY_OWNER, record_log_ops, mut idx.unflushed_ops)
+    absorb_call_prefix_deltas(mut idx.delta_delegate_tokens, call_del, INDEX_FAMILY_DELEGATE, record_log_ops, mut idx.unflushed_ops)
+    absorb_call_prefix_deltas(mut idx.delta_program_accounts, call_prog, INDEX_FAMILY_PROGRAM, record_log_ops, mut idx.unflushed_ops)
+    absorb_call_mint_deltas(mut idx.delta_mint_holders, call_mint, record_log_ops, mut idx.unflushed_ops)
+    absorb_call_prefix_deltas(mut idx.delta_fields, call_fields, INDEX_FAMILY_FIELDS, record_log_ops, mut idx.unflushed_ops)
+    if record_log_ops { note_index_ops(mut idx, told) } else { note_index_all_changed(mut idx) }
+
+    if slot > idx.slot {
+        idx.slot = slot
+    }
+}
+
+pub fn compact_prefix_table_view(
+    base: [PrefixBucket],
+    delta: Map<codec.Key, Map<u64, i64>>,
+) -> Vec<PrefixBucket> {
+    let all_keys: Set<codec.Key> = Set.new()
+    for b in base {
+        let _ = all_keys.insert(b.key)
+    }
+    for k in delta.keys_view() {
+        let _ = all_keys.insert(k)
+    }
+    let sorted_keys: Vec<codec.Key> = Vec.with_capacity(all_keys.len())
+    for k in all_keys.items_view() {
+        sorted_keys.push(k)
+    }
+    sort_and_dedup_keys_in_place(mut sorted_keys)
+
+    let out: Vec<PrefixBucket> = Vec.with_capacity(sorted_keys.len())
+    for k in sorted_keys {
+        let merged = merge_prefix_entries(base, delta, k)
+        if !merged.is_empty() {
+            out.push(PrefixBucket { key: k, entries: move merged })
+        }
+    }
+    out
+}
+
+pub fn compact_mint_table_view(
+    base: [MintBucket],
+    delta: Map<codec.Key, Map<MintHolderKey, i64>>,
+) -> Vec<MintBucket> {
+    let all_keys: Set<codec.Key> = Set.new()
+    for b in base {
+        let _ = all_keys.insert(b.mint)
+    }
+    for k in delta.keys_view() {
+        let _ = all_keys.insert(k)
+    }
+    let sorted_keys: Vec<codec.Key> = Vec.with_capacity(all_keys.len())
+    for k in all_keys.items_view() {
+        sorted_keys.push(k)
+    }
+    sort_and_dedup_keys_in_place(mut sorted_keys)
+
+    let out: Vec<MintBucket> = Vec.with_capacity(sorted_keys.len())
+    for m in sorted_keys {
+        let merged = merge_mint_entries(base, delta, m)
+        if !merged.is_empty() {
+            out.push(MintBucket { mint: m, entries: move merged })
+        }
+    }
+    out
+}
+
+pub fn compact_prefix_keys_table_view(
+    base: [PrefixKeysBucket],
+    delta: Map<u64, Map<codec.Key, bool>>,
+) -> Vec<PrefixKeysBucket> {
+    let all_p8: Set<u64> = Set.new()
+    for b in base {
+        let _ = all_p8.insert(b.prefix8)
+    }
+    for p in delta.keys_view() {
+        let _ = all_p8.insert(p)
+    }
+    let sorted_p8: Vec<u64> = Vec.with_capacity(all_p8.len())
+    for p in all_p8.items_view() {
+        sorted_p8.push(p)
+    }
+    sort_and_dedup_u64_in_place(mut sorted_p8)
+
+    let out: Vec<PrefixKeysBucket> = Vec.with_capacity(sorted_p8.len())
+    for p8 in sorted_p8 {
+        let live: Set<codec.Key> = Set.new()
+        if find_prefix_keys_bucket(base, p8) is .Some(bi) {
+            for k in base[bi].keys {
+                let _ = live.insert(k)
+            }
+        }
+        if delta.get_view(p8) is .Some(dv) {
+            dv.for_each { k, is_live =>
+                if is_live {
+                    let _ = live.insert(k)
+                } else {
+                    let _ = live.remove(k)
+                }
+            }
+        }
+        if !live.is_empty() {
+            let ks: Vec<codec.Key> = Vec.with_capacity(live.len())
+            for k in live.items_view() {
+                ks.push(k)
+            }
+            sort_and_dedup_keys_in_place(mut ks)
+            out.push(PrefixKeysBucket { prefix8: p8, keys: move ks })
+        }
+    }
+    out
+}
+
+/// Merges in-memory deltas into sorted in-memory base tables (for pure in-memory stores).
+/// On disk-backed v2 stores, base lives on disk in `BSIX` v2 shards (`compact_one_shard`),
+/// so this is a safe no-op that never materializes base tables in RAM.
+pub fn IndexStore.compact_to_base(mut idx: IndexStore) {
+    if !idx.dir.is_empty() && !idx.is_legacy_v1 {
+        return
+    }
+    note_index_all_changed(mut idx)
+    let empty_pb: Vec<PrefixBucket> = []
+    let empty_mb: Vec<MintBucket> = []
+    let empty_pk: Vec<PrefixKeysBucket> = []
+
+    let old_owner = std.mem.replace(mut idx.base_owner_tokens, move empty_pb)
+    idx.base_owner_tokens = compact_prefix_table_view(old_owner.view_of(), idx.delta_owner_tokens)
+    idx.delta_owner_tokens.clear()
+
+    let old_del = std.mem.replace(mut idx.base_delegate_tokens, [])
+    idx.base_delegate_tokens = compact_prefix_table_view(old_del.view_of(), idx.delta_delegate_tokens)
+    idx.delta_delegate_tokens.clear()
+
+    let old_prog = std.mem.replace(mut idx.base_program_accounts, [])
+    idx.base_program_accounts = compact_prefix_table_view(old_prog.view_of(), idx.delta_program_accounts)
+    idx.delta_program_accounts.clear()
+
+    let old_mint = std.mem.replace(mut idx.base_mint_holders, move empty_mb)
+    idx.base_mint_holders = compact_mint_table_view(old_mint.view_of(), idx.delta_mint_holders)
+    idx.delta_mint_holders.clear()
+
+    let old_fields = std.mem.replace(mut idx.base_fields, [])
+    idx.base_fields = compact_prefix_table_view(old_fields.view_of(), idx.delta_fields)
+    idx.delta_fields.clear()
+
+    let old_pkeys = std.mem.replace(mut idx.mem_prefix_keys_base, move empty_pk)
+    idx.mem_prefix_keys_base = compact_prefix_keys_table_view(old_pkeys.view_of(), idx.mem_prefix_keys_delta)
+    idx.mem_prefix_keys_delta.clear()
+}
+
+/// Rebuilds all secondary indexes cleanly from a complete slice of `(key, account)` rows at `slot`.
+pub fn IndexStore.rebuild_from_rows(
+    mut idx: IndexStore,
+    slot: u64,
+    rows: [(codec.Key, codec.StoredAccount)],
+) {
+    idx.slot = slot
+    idx.base_slot = slot
+    idx.base_owner_tokens.clear()
+    idx.base_delegate_tokens.clear()
+    idx.base_program_accounts.clear()
+    idx.base_mint_holders.clear()
+    idx.base_fields.clear()
+    idx.mem_prefix_keys_base.clear()
+    idx.mem_prefix_keys_delta.clear()
+    idx.mem_account_meta.clear()
+    idx.delta_owner_tokens.clear()
+    idx.delta_delegate_tokens.clear()
+    idx.delta_program_accounts.clear()
+    idx.delta_mint_holders.clear()
+    idx.delta_fields.clear()
+    idx.unflushed_ops.clear()
+    idx.overlay = .None
+    idx.is_legacy_v1 = false
+
+    let keep_mem_aux: bool = idx.dir.is_empty()
+    if !keep_mem_aux {
+        for fi in 0u64..INDEX_FAMILY_COUNT {
+            for si in 0u64..INDEX_SHARDS {
+                if idx.shards[fi][si] is .Some(old_m) {
+                    idx.pending_stale_files.push(old_m.file_name.clone())
+                }
+            }
+        }
+        idx.shards = make_empty_index_shards()
+        idx.shard_compacted_seq = make_zero_index_u32_table()
+        idx.needs_log_reset = true
+    }
+
+    let call_owner: Map<codec.Key, Map<u64, i64>> = Map.new()
+    let call_del: Map<codec.Key, Map<u64, i64>> = Map.new()
+    let call_prog: Map<codec.Key, Map<u64, i64>> = Map.new()
+    let call_mint: Map<codec.Key, Map<MintHolderKey, i64>> = Map.new()
+    let call_fields: Map<codec.Key, Map<u64, i64>> = Map.new()
+
+    for pair in rows {
+        let key = pair.0
+        let acct = pair.1
+        if acct.lamports > 0 {
+            let p8 = key_prefix8(key)
+            let indexed = add_account_contribution_to_maps(
+                mut call_owner,
+                mut call_del,
+                mut call_prog,
+                mut call_mint,
+                mut call_fields,
+                key,
+                clone_account(acct),
+                1i64,
+            )
+            if keep_mem_aux && indexed {
+                set_prefix_key_live(mut idx.mem_prefix_keys_delta, p8, key, true)
+                idx.mem_account_meta.insert(key, make_fast_meta(slot, acct.data.view_of()))
+            }
+        }
+    }
+
+    let record_ops: bool = !keep_mem_aux
+    absorb_call_prefix_deltas(mut idx.delta_owner_tokens, call_owner, INDEX_FAMILY_OWNER, record_ops, mut idx.unflushed_ops)
+    absorb_call_prefix_deltas(mut idx.delta_delegate_tokens, call_del, INDEX_FAMILY_DELEGATE, record_ops, mut idx.unflushed_ops)
+    absorb_call_prefix_deltas(mut idx.delta_program_accounts, call_prog, INDEX_FAMILY_PROGRAM, record_ops, mut idx.unflushed_ops)
+    absorb_call_mint_deltas(mut idx.delta_mint_holders, call_mint, record_ops, mut idx.unflushed_ops)
+    absorb_call_prefix_deltas(mut idx.delta_fields, call_fields, INDEX_FAMILY_FIELDS, record_ops, mut idx.unflushed_ops)
+    note_index_all_changed(mut idx)
+
+    if keep_mem_aux {
+        idx.compact_to_base()
+    }
+}
+
+priv fn flush_rebuild_spill_buf(
+    path: str,
+    mut buf: std.bytes.Bytes,
+    mut off: u64,
+) needs { std.sys.Fs } fails { IndexError } {
+    if buf.is_empty() {
+        return
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        e => fail io_to_index_err("rebuild_from_accounts open spill", e),
+    }
+    let w_err: Option<IndexError> = try {
+        write_all_at(fd, off, buf.view_of(), "rebuild_from_accounts write spill")?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if w_err is .Some(err) {
+        std.sys.Fs.close_quiet(move fd)
+        fail err
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => fail io_to_index_err("rebuild_from_accounts close spill", e),
+    }
+    off += buf.len()
+    buf.clear()
+}
+
+priv fn rebuild_from_accounts_disk(
+    mut idx: IndexStore,
+    store: accounts.AccountStore,
+) needs { std.sys.Fs } fails { IndexError } {
+    let snap_slot = accounts.AccountStore.exact_slot(store)
+    ensure_dir_exists(idx.dir, "rebuild_from_accounts")?
+
+    let tmp_dir: str = std.path.join(idx.dir, ".rebuild_tmp")
+    let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => {} }
+    ensure_dir_exists(tmp_dir, "rebuild_from_accounts tmp_dir")?
+
+    let total_buckets: u64 = INDEX_FAMILY_COUNT * INDEX_SHARDS
+    let spill_paths: Vec<str> = Vec.with_capacity(total_buckets)
+    let spill_bufs: Vec<std.bytes.Bytes> = Vec.with_capacity(total_buckets)
+    let spill_offs: Vec<u64> = Vec.with_capacity(total_buckets)
+
+    for fi in 0u64..INDEX_FAMILY_COUNT {
+        for si in 0u64..INDEX_SHARDS {
+            let fname: str = "spill_f${fi}_s${format_u64_padded(si, 2u64)}.bin"
+            spill_paths.push(std.path.join(tmp_dir, fname))
+            spill_bufs.push(std.bytes.Bytes.new())
+            spill_offs.push(0u64)
+        }
+    }
+
+    let scan_err: Option<IndexError> = try {
+        try {
+            accounts.AccountStore.for_each_live_account(store) { key, acct =>
+                if acct.lamports > 0u64 {
+                    let p8: u64 = key_prefix8(key)
+                    if acct.owner != codec.SYSTEM_PROGRAM_ID {
+                        let p_idx: u64 = INDEX_FAMILY_PROGRAM.to_u64() * INDEX_SHARDS + index_shard_of_key(acct.owner)
+                        spill_bufs[p_idx].push_bytes(acct.owner.bytes)
+                        spill_bufs[p_idx].push_u64_le(p8)
+                        if spill_bufs[p_idx].len() >= REBUILD_SPILL_BUF_CAP {
+                            let off_v: u64 = spill_offs[p_idx]
+                            flush_rebuild_spill_buf(spill_paths[p_idx], mut spill_bufs[p_idx], mut off_v)?
+                            spill_offs[p_idx] = off_v
+                        }
+                        let fkeys = field_list_keys_for_account(acct.owner, acct.data.view_of())
+                        for fk in fkeys {
+                            let f_idx: u64 = INDEX_FAMILY_FIELDS.to_u64() * INDEX_SHARDS + index_shard_of_key(fk)
+                            spill_bufs[f_idx].push_bytes(fk.bytes)
+                            spill_bufs[f_idx].push_u64_le(p8)
+                            if spill_bufs[f_idx].len() >= REBUILD_SPILL_BUF_CAP {
+                                let off_v: u64 = spill_offs[f_idx]
+                                flush_rebuild_spill_buf(spill_paths[f_idx], mut spill_bufs[f_idx], mut off_v)?
+                                spill_offs[f_idx] = off_v
+                            }
+                        }
+                    }
+                    if codec.parse_token_account_meta(acct.owner, acct.data.view_of()) is .Some(meta) {
+                        let o_idx: u64 = INDEX_FAMILY_OWNER.to_u64() * INDEX_SHARDS + index_shard_of_key(meta.owner)
+                        spill_bufs[o_idx].push_bytes(meta.owner.bytes)
+                        spill_bufs[o_idx].push_u64_le(p8)
+                        if spill_bufs[o_idx].len() >= REBUILD_SPILL_BUF_CAP {
+                            let off_v: u64 = spill_offs[o_idx]
+                            flush_rebuild_spill_buf(spill_paths[o_idx], mut spill_bufs[o_idx], mut off_v)?
+                            spill_offs[o_idx] = off_v
+                        }
+
+                        let m_idx: u64 = INDEX_FAMILY_MINT.to_u64() * INDEX_SHARDS + index_shard_of_key(meta.mint)
+                        spill_bufs[m_idx].push_bytes(meta.mint.bytes)
+                        spill_bufs[m_idx].push_u64_le(meta.amount)
+                        spill_bufs[m_idx].push_u64_le(p8)
+                        if spill_bufs[m_idx].len() >= REBUILD_SPILL_BUF_CAP {
+                            let off_v: u64 = spill_offs[m_idx]
+                            flush_rebuild_spill_buf(spill_paths[m_idx], mut spill_bufs[m_idx], mut off_v)?
+                            spill_offs[m_idx] = off_v
+                        }
+
+                        if meta.delegate is .Some(del) {
+                            let d_idx: u64 = INDEX_FAMILY_DELEGATE.to_u64() * INDEX_SHARDS + index_shard_of_key(del)
+                            spill_bufs[d_idx].push_bytes(del.bytes)
+                            spill_bufs[d_idx].push_u64_le(p8)
+                            if spill_bufs[d_idx].len() >= REBUILD_SPILL_BUF_CAP {
+                                let off_v: u64 = spill_offs[d_idx]
+                                flush_rebuild_spill_buf(spill_paths[d_idx], mut spill_bufs[d_idx], mut off_v)?
+                                spill_offs[d_idx] = off_v
+                            }
+                        }
+                    }
+                }
+            }?
+        } catch {
+            IndexError.Io { msg } => fail IndexError.Io { msg },
+            IndexError.NotYet { what } => fail IndexError.NotYet { what },
+            IndexError.LimitExceeded { msg } => fail IndexError.LimitExceeded { msg },
+            IndexError.InvalidFilter { msg } => fail IndexError.InvalidFilter { msg },
+            IndexError.UnfilteredTokenProgram => fail IndexError.UnfilteredTokenProgram,
+            accounts.AccountsError.NotYet { what } => fail IndexError.NotYet { what },
+            accounts.AccountsError.Io { msg } => fail IndexError.Io { msg },
+            accounts.AccountsError.Corrupt { msg } => fail IndexError.Io { msg: "corrupt account store: ${msg}" },
+            accounts.AccountsError.LtHashMismatch { .. } => fail IndexError.Io { msg: "account store lthash mismatch" },
+            accounts.AccountsError.StaleLayer { base, slot } => fail IndexError.Io { msg: "stale layer base=${base} slot=${slot}" },
+        }
+
+        // Flush remaining partial spill buffers.
+        for idx_b in 0u64..total_buckets {
+            if !spill_bufs[idx_b].is_empty() {
+                let off_v: u64 = spill_offs[idx_b]
+                flush_rebuild_spill_buf(spill_paths[idx_b], mut spill_bufs[idx_b], mut off_v)?
+                spill_offs[idx_b] = off_v
+            }
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    if scan_err is .Some(err) {
+        let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => {} }
+        fail err
+    }
+
+    // Build `BSIX` v2 shards one by one from each non-empty spill file and delete spill immediately!
+    let built: Vec<IndexShardMeta> = []
+    let built_paths: Vec<str> = []
+    let build_err: Option<IndexError> = try {
+        for fi in 0u64..INDEX_FAMILY_COUNT {
+            for si in 0u64..INDEX_SHARDS {
+                let slot_i: u64 = fi * INDEX_SHARDS + si
+                if spill_offs[slot_i] == 0u64 {
+                    continue
+                }
+                let next_gen: u64 = idx.shard_gens[fi][si] + 1u64
+                if build_index_shard_from_spill(
+                    idx.dir,
+                    fi.to_u8(),
+                    si,
+                    next_gen,
+                    snap_slot,
+                    spill_paths[slot_i],
+                    tmp_dir,
+                )? is .Some(meta) {
+                    built_paths.push(std.path.join(idx.dir, meta.file_name))
+                    built.push(move meta)
+                }
+                let _ = try { std.sys.Fs.remove(spill_paths[slot_i])? } catch { _ => {} }
+            }
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => {} }
+    if build_err is .Some(err) {
+        remove_paths_quiet(built_paths.view_of())
+        fail err
+    }
+
+    let install_err: Option<IndexError> = try {
+        install_prebuilt_shards_impl(mut idx, snap_slot, idx.total_supply, move built)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if install_err is .Some(err) {
+        remove_paths_quiet(built_paths.view_of())
+        fail err
+    }
+}
+
+/// Rebuilds all secondary indexes cleanly by streaming every live account from `accounts.AccountStore`:
+/// - On disk-backed stores (`!idx.dir.is_empty()`): streams into temporary spills -> `build_index_shard_from_spill`
+///   -> `install_prebuilt_shards` with constant bounded RAM (zero full RAM copy, atomic rollback on error!).
+/// - On pure in-memory stores (`idx.dir.is_empty()`): builds into a fresh in-memory store and swaps atomically.
+pub fn IndexStore.rebuild_from_accounts(
+    mut idx: IndexStore,
+    store: accounts.AccountStore,
+) needs { std.sys.Fs } fails { IndexError } {
+    if !idx.dir.is_empty() {
+        rebuild_from_accounts_disk(mut idx, store)?
+        return
+    }
+
+    let snap_slot = accounts.AccountStore.exact_slot(store)
+    let rebuilt = IndexStore.empty("")
+    rebuilt.slot = snap_slot
+    rebuilt.total_supply = idx.total_supply
+
+    try {
+        accounts.AccountStore.for_each_live_account(store) { key, acct =>
+            if acct.lamports > 0 {
+                let p8 = key_prefix8(key)
+                let indexed = add_account_contribution_to_maps(
+                    mut rebuilt.delta_owner_tokens,
+                    mut rebuilt.delta_delegate_tokens,
+                    mut rebuilt.delta_program_accounts,
+                    mut rebuilt.delta_mint_holders,
+                    mut rebuilt.delta_fields,
+                    key,
+                    clone_account(acct),
+                    1i64,
+                )
+                if indexed {
+                    set_prefix_key_live(mut rebuilt.mem_prefix_keys_delta, p8, key, true)
+                    rebuilt.mem_account_meta.insert(key, make_fast_meta(snap_slot, acct.data.view_of()))
+                }
+            }
+        }?
+    } catch {
+        e => fail accounts_err_to_index_err(e),
+    }
+
+    rebuilt.compact_to_base()
+    idx.slot = rebuilt.slot
+    idx.base_slot = rebuilt.slot
+    idx.total_supply = rebuilt.total_supply
+    idx.base_owner_tokens = move rebuilt.base_owner_tokens
+    idx.base_delegate_tokens = move rebuilt.base_delegate_tokens
+    idx.base_program_accounts = move rebuilt.base_program_accounts
+    idx.base_mint_holders = move rebuilt.base_mint_holders
+    idx.base_fields = move rebuilt.base_fields
+    idx.mem_prefix_keys_base = move rebuilt.mem_prefix_keys_base
+    idx.mem_prefix_keys_delta.clear()
+    idx.delta_owner_tokens.clear()
+    idx.delta_delegate_tokens.clear()
+    idx.delta_program_accounts.clear()
+    idx.delta_mint_holders.clear()
+    idx.delta_fields.clear()
+    idx.mem_account_meta = move rebuilt.mem_account_meta
+    idx.overlay = .None
+}
+
+// ============================================================================
+// Pure In-Memory Candidate Resolution (for `*_with_lookup` & `plan_program_query`)
+// ============================================================================
+
+priv fn overlay_has_changed(idx: IndexStore, key: codec.Key) -> bool {
+    if idx.overlay is .Some(ov) {
+        ov.changed.contains(key)
+    } else {
+        false
+    }
+}
+
+priv fn overlay_account_for(idx: IndexStore, key: codec.Key) -> Option<codec.StoredAccount> {
+    if idx.overlay is .Some(ov) {
+        match ov.accounts.get_view(key) {
+            .Some(v) => clone_opt_account(v.to_owned()),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn account_changed_slot_mem(idx: IndexStore, key: codec.Key) -> u64 {
+    if idx.overlay is .Some(ov) {
+        if ov.changed.contains(key) {
+            return ov.slot
+        }
+    }
+    match idx.mem_account_meta.lookup(key) {
+        .Some(m) => m.slot,
+        .None => idx.slot,
+    }
+}
+
+priv fn merged_prefix_candidates(
+    idx: IndexStore,
+    base: [PrefixBucket],
+    delta: Map<codec.Key, Map<u64, i64>>,
+    ov_table: Option<view Map<codec.Key, Vec<u64>>>,
+    list_key: codec.Key,
+) -> Vec<codec.Key> {
+    let entries = merge_prefix_entries(base, delta, list_key)
+    let out: Vec<codec.Key> = Vec.with_capacity(entries.len())
+
+    for e in entries {
+        let full_keys = resolve_base_delta_prefix_keys(idx, e.prefix8)
+        for k in full_keys {
+            if !overlay_has_changed(idx, k) {
+                out.push(k)
+            }
+        }
+    }
+
+    if idx.overlay is .Some(ov) {
+        if ov_table is .Some(tbl) {
+            if tbl.get_view(list_key) is .Some(p8s) {
+                for p8 in p8s.view_of() {
+                    if ov.prefix_keys.get_view(p8) is .Some(ks) {
+                        for k in ks.view_of() {
+                            out.push(k)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    sort_and_dedup_keys_in_place(mut out)
+    out
+}
+
+priv fn owner_candidates(idx: IndexStore, owner: codec.Key) -> Vec<codec.Key> {
+    let ov_tbl: Option<view Map<codec.Key, Vec<u64>>> = match idx.overlay {
+        .Some(ov) => .Some(ov.owner_tokens),
+        .None => .None,
+    }
+    merged_prefix_candidates(idx, idx.base_owner_tokens.view_of(), idx.delta_owner_tokens, ov_tbl, owner)
+}
+
+priv fn delegate_candidates(idx: IndexStore, delegate: codec.Key) -> Vec<codec.Key> {
+    let ov_tbl: Option<view Map<codec.Key, Vec<u64>>> = match idx.overlay {
+        .Some(ov) => .Some(ov.delegate_tokens),
+        .None => .None,
+    }
+    merged_prefix_candidates(idx, idx.base_delegate_tokens.view_of(), idx.delta_delegate_tokens, ov_tbl, delegate)
+}
+
+priv fn program_candidates(idx: IndexStore, program: codec.Key) -> Vec<codec.Key> {
+    let ov_tbl: Option<view Map<codec.Key, Vec<u64>>> = match idx.overlay {
+        .Some(ov) => .Some(ov.program_accounts),
+        .None => .None,
+    }
+    merged_prefix_candidates(idx, idx.base_program_accounts.view_of(), idx.delta_program_accounts, ov_tbl, program)
+}
+
+priv fn field_candidates(idx: IndexStore, field_key: codec.Key) -> Vec<codec.Key> {
+    let ov_tbl: Option<view Map<codec.Key, Vec<u64>>> = match idx.overlay {
+        .Some(ov) => .Some(ov.fields),
+        .None => .None,
+    }
+    merged_prefix_candidates(idx, idx.base_fields.view_of(), idx.delta_fields, ov_tbl, field_key)
+}
+
+priv fn merged_mint_candidates(idx: IndexStore, mint: codec.Key) -> Vec<(u64, codec.Key)> {
+    let entries = merge_mint_entries(idx.base_mint_holders.view_of(), idx.delta_mint_holders, mint)
+    let out: Vec<(u64, codec.Key)> = Vec.with_capacity(entries.len())
+
+    for e in entries {
+        let full_keys = resolve_base_delta_prefix_keys(idx, e.prefix8)
+        for k in full_keys {
+            if !overlay_has_changed(idx, k) {
+                out.push((e.amount, k))
+            }
+        }
+    }
+
+    if idx.overlay is .Some(ov) {
+        if ov.mint_holders.get_view(mint) is .Some(ov_entries) {
+            for e in ov_entries.view_of() {
+                if ov.prefix_keys.get_view(e.prefix8) is .Some(ks) {
+                    for k in ks.view_of() {
+                        out.push((e.amount, k))
+                    }
+                }
+            }
+        }
+    }
+
+    if out.len() <= 1 {
+        return out
+    }
+    out.sort_by { a, b => compare_mint_candidate(a, b) }
+    out.dedup_by { a, b => a.0 == b.0 && a.1 == b.1 }
+    out
+}
+
+priv fn mint_key_candidates_sorted_by_key(idx: IndexStore, mint: codec.Key) -> Vec<codec.Key> {
+    let pairs = merged_mint_candidates(idx, mint)
+    let out: Vec<codec.Key> = Vec.with_capacity(pairs.len())
+    for p in pairs {
+        out.push(p.1)
+    }
+    sort_and_dedup_keys_in_place(mut out)
+    out
+}
+
+/// Plans the optimal secondary index for `(program, filters)` and returns `(index_used, sorted_candidates)`.
+/// Full candidate list is populated for pure in-memory stores.
+pub fn IndexStore.plan_program_query(
+    idx: IndexStore,
+    program: codec.Key,
+    filters: [AccountFilter],
+) -> (QueryIndexUsed, Vec<codec.Key>) {
+    if filters_contradict(filters) {
+        return (QueryIndexUsed.EmptyShortCircuit, [])
+    }
+
+    if query_can_use_token_indexes(program, filters) {
+        let (mint_opt, mint_conflict) = extract_memcmp_address(filters, 0)
+        if mint_conflict {
+            return (QueryIndexUsed.EmptyShortCircuit, [])
+        }
+        let (owner_opt, owner_conflict) = extract_memcmp_address(filters, 32)
+        if owner_conflict {
+            return (QueryIndexUsed.EmptyShortCircuit, [])
+        }
+        let del_opt = extract_token_delegate_filter(filters)
+
+        let best_used: Option<QueryIndexUsed> = .None
+        let best_keys: Vec<codec.Key> = []
+
+        if owner_opt is .Some(owner) {
+            let ks = owner_candidates(idx, owner)
+            best_used = .Some(QueryIndexUsed.OwnerTokens)
+            best_keys = move ks
+        }
+        if mint_opt is .Some(mint) {
+            let ks = mint_key_candidates_sorted_by_key(idx, mint)
+            if best_used.is_none() || ks.len() < best_keys.len() {
+                best_used = .Some(QueryIndexUsed.MintHolders)
+                best_keys = move ks
+            }
+        }
+        if del_opt is .Some(del) {
+            let ks = delegate_candidates(idx, del)
+            if best_used.is_none() || ks.len() < best_keys.len() {
+                best_used = .Some(QueryIndexUsed.DelegateTokens)
+                best_keys = move ks
+            }
+        }
+        if best_used is .Some(used) {
+            return (used, move best_keys)
+        }
+    }
+
+    let field_keys = field_list_keys_for_filters(program, filters)
+    if !field_keys.is_empty() {
+        let best_keys: Vec<codec.Key> = []
+        let has_best = false
+        for fk in field_keys {
+            let ks = field_candidates(idx, fk)
+            if !has_best || ks.len() < best_keys.len() {
+                best_keys = move ks
+                has_best = true
+            }
+        }
+        return (QueryIndexUsed.FieldIndex, move best_keys)
+    }
+
+    (QueryIndexUsed.ProgramAccounts, program_candidates(idx, program))
+}
+
+// ============================================================================
+// AccountStore Error Mapping & In-Memory Lookup Helpers
+// ============================================================================
+
+pub fn accounts_err_to_index_err(e: accounts.AccountsError) -> IndexError {
+    match e {
+        accounts.AccountsError.NotYet { what } => IndexError.NotYet { what: what.clone() },
+        accounts.AccountsError.Io { msg } => IndexError.Io { msg: msg.clone() },
+        accounts.AccountsError.Corrupt { msg } => IndexError.Io { msg: "corrupt account store: ${msg}" },
+        accounts.AccountsError.LtHashMismatch { expected: _, actual: _ } => {
+            IndexError.Io { msg: "account store lthash mismatch" }
+        },
+        accounts.AccountsError.StaleLayer { base, slot } => {
+            IndexError.Io { msg: "stale layer base=${base} slot=${slot}" }
+        },
+    }
+}
+
+priv fn fetch_effective_batch_lookup(
+    idx: IndexStore,
+    keys: [codec.Key],
+    lookup: [codec.Key] -> Vec<Option<codec.StoredAccount>>,
+) -> Vec<Option<codec.StoredAccount>> {
+    let miss_keys: Vec<codec.Key> = []
+    let miss_positions: Vec<u64> = []
+    let out: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(keys.len())
+
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if overlay_has_changed(idx, k) {
+            out.push(overlay_account_for(idx, k))
+        } else {
+            out.push(.None)
+            miss_keys.push(k)
+            miss_positions.push(i)
+        }
+    }
+
+    if !miss_keys.is_empty() {
+        let fetched = lookup(miss_keys.view_of())
+        for j in 0..miss_positions.len() {
+            if j < fetched.len() {
+                out[miss_positions[j]] = clone_opt_account(fetched[j])
+            }
+        }
+    }
+    out
+}
+
+priv fn absorb_owner_tokens_batch(
+    keys: [codec.Key],
+    fetched: [Option<codec.StoredAccount>],
+    owner: codec.Key,
+    mint_filter: Option<codec.Key>,
+    program_filter: Option<codec.Key>,
+    max_accounts: u64,
+    max_bytes: u64,
+    mut out: Vec<(codec.Key, codec.StoredAccount)>,
+    mut total_bytes: u64,
+) fails { IndexError } {
+    for i in 0..keys.len() {
+        if i >= fetched.len() {
+            break
+        }
+        if fetched[i] is .Some(acct) {
+            if acct.lamports == 0 {
+                continue
+            }
+            if program_filter is .Some(prog) {
+                if acct.owner != prog {
+                    continue
+                }
+            }
+            let .Some(meta) = codec.parse_token_account_meta(acct.owner, acct.data.view_of()) else {
+                continue
+            }
+            if meta.owner != owner {
+                continue
+            }
+            if mint_filter is .Some(m) {
+                if meta.mint != m {
+                    continue
+                }
+            }
+            let dlen = acct.data.len()
+            if out.len() >= max_accounts || dlen > max_bytes || total_bytes > max_bytes - dlen {
+                fail IndexError.LimitExceeded { msg: "more than 50000 token accounts match; use getProgramAccountsV2 with cursor pagination" }
+            }
+            total_bytes += dlen
+            out.push((keys[i], clone_account(acct)))
+        }
+    }
+}
+
+priv fn absorb_delegate_tokens_batch(
+    keys: [codec.Key],
+    fetched: [Option<codec.StoredAccount>],
+    delegate: codec.Key,
+    mint_filter: Option<codec.Key>,
+    program_filter: Option<codec.Key>,
+    max_accounts: u64,
+    max_bytes: u64,
+    mut out: Vec<(codec.Key, codec.StoredAccount)>,
+    mut total_bytes: u64,
+) fails { IndexError } {
+    for i in 0..keys.len() {
+        if i >= fetched.len() {
+            break
+        }
+        if fetched[i] is .Some(acct) {
+            if acct.lamports == 0 {
+                continue
+            }
+            if program_filter is .Some(prog) {
+                if acct.owner != prog {
+                    continue
+                }
+            }
+            let .Some(meta) = codec.parse_token_account_meta(acct.owner, acct.data.view_of()) else {
+                continue
+            }
+            if meta.delegate is .Some(del) {
+                if del != delegate {
+                    continue
+                }
+            } else {
+                continue
+            }
+            if mint_filter is .Some(m) {
+                if meta.mint != m {
+                    continue
+                }
+            }
+            let dlen = acct.data.len()
+            if out.len() >= max_accounts || dlen > max_bytes || total_bytes > max_bytes - dlen {
+                fail IndexError.LimitExceeded { msg: "delegate token list exceeds 50000 accounts or 64 MB limit" }
+            }
+            total_bytes += dlen
+            out.push((keys[i], clone_account(acct)))
+        }
+    }
+}
+
+priv fn absorb_mint_holders_batch(
+    candidates: [(u64, codec.Key)],
+    fetched: [Option<codec.StoredAccount>],
+    mint: codec.Key,
+    limit: u64,
+    mut seen_keys: Set<codec.Key>,
+    mut out: Vec<(codec.Key, u64, codec.StoredAccount)>,
+) -> bool {
+    for i in 0..candidates.len() {
+        if out.len() >= limit {
+            return true
+        }
+        if i >= fetched.len() {
+            break
+        }
+        let expected_amount = candidates[i].0
+        let key = candidates[i].1
+        if seen_keys.contains(key) {
+            continue
+        }
+        if fetched[i] is .Some(acct) {
+            if acct.lamports == 0 {
+                continue
+            }
+            let .Some(meta) = codec.parse_token_account_meta(acct.owner, acct.data.view_of()) else {
+                continue
+            }
+            if meta.mint != mint || meta.amount != expected_amount {
+                continue
+            }
+            let _ = seen_keys.insert(key)
+            out.push((key, meta.amount, clone_account(acct)))
+            if out.len() >= limit {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn prefilter_program_candidates(
+    idx: IndexStore,
+    candidates: [codec.Key],
+    filters: [AccountFilter],
+    pagination_key: Option<codec.Key>,
+    changed_since_slot: Option<u64>,
+) -> Vec<codec.Key> {
+    let start: u64 = 0
+    if pagination_key is .Some(after) {
+        let lo: u64 = 0
+        let hi: u64 = candidates.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if key_gt(candidates[mid], after) {
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+        start = lo
+    }
+
+    let out: Vec<codec.Key> = Vec.with_capacity(candidates.len() - start)
+    for i in start..candidates.len() {
+        let k = candidates[i]
+        if overlay_has_changed(idx, k) {
+            out.push(k)
+        } else if idx.mem_account_meta.lookup(k) is .Some(meta) {
+            if fast_meta_may_match(meta, filters, changed_since_slot) {
+                out.push(k)
+            }
+        } else {
+            out.push(k)
+        }
+    }
+    out
+}
+
+priv fn absorb_program_batch(
+    idx: IndexStore,
+    keys: [codec.Key],
+    fetched: [Option<codec.StoredAccount>],
+    program: codec.Key,
+    filters: [AccountFilter],
+    changed_since_slot: Option<u64>,
+    is_paginated: bool,
+    page_limit: u64,
+    max_accounts: u64,
+    max_bytes: u64,
+    mut out: Vec<(codec.Key, codec.StoredAccount)>,
+    mut total_bytes: u64,
+    mut next_cursor: Option<codec.Key>,
+) -> bool fails { IndexError } {
+    for i in 0..keys.len() {
+        if i >= fetched.len() {
+            break
+        }
+        let key = keys[i]
+        if fetched[i] is .Some(acct) {
+            let changed_slot = account_changed_slot_mem(idx, key)
+            if !matches_filters(acct, changed_slot, program, filters, changed_since_slot) {
+                continue
+            }
+            let dlen = acct.data.len()
+            if !is_paginated {
+                if out.len() >= max_accounts || dlen > max_bytes || total_bytes > max_bytes - dlen {
+                    fail IndexError.LimitExceeded {
+                        msg: "more than 50000 accounts or 64 MB of data fit; use getProgramAccountsV2 with pagination or narrower filters",
+                    }
+                }
+                total_bytes += dlen
+                out.push((key, clone_account(acct)))
+            } else {
+                if dlen > max_bytes {
+                    fail IndexError.LimitExceeded {
+                        msg: "single account data exceeds 64 MB list limit",
+                    }
+                }
+                if out.len() >= page_limit || total_bytes > max_bytes - dlen {
+                    if !out.is_empty() {
+                        next_cursor = .Some(out[out.len() - 1].0)
+                    }
+                    return true
+                }
+                total_bytes += dlen
+                out.push((key, clone_account(acct)))
+            }
+        }
+    }
+    false
+}
+
+pub fn effective_v2_limit(limit: Option<u64>) -> u64 fails { IndexError } {
+    match limit {
+        .None => V2_DEFAULT_LIMIT,
+        .Some(v) => {
+            if v == 0 {
+                fail IndexError.InvalidFilter { msg: "pagination limit must be >= 1" }
+            }
+            if v > V2_MAX_LIMIT { V2_MAX_LIMIT } else { v }
+        },
+    }
+}
+
+// ============================================================================
+// Public Query Methods (Streaming Production `AccountStore` + `*_with_lookup`)
+// ============================================================================
+
+/// Returns all verified SPL Token and Token-2022 accounts owned by `owner`, sorted by pubkey.
+/// Streams `BSIX` v2 pages merged with deltas + overlay and resolves prefixes via `get_many_by_prefix8`.
+pub fn IndexStore.tokens_by_owner(
+    idx: IndexStore,
+    store: accounts.AccountStore,
+    owner: codec.Key,
+    mint_filter: Option<codec.Key>,
+    program_filter: Option<codec.Key>,
+) -> Vec<(codec.Key, codec.StoredAccount)> needs { std.sys.Fs } fails { IndexError } {
+    let empty_pages: [IndexPageEntry; 0] = []
+    let sh: u64 = index_shard_of_key(owner)
+    let fname: str = match idx.shards[INDEX_FAMILY_OWNER.to_u64()][sh] {
+        .Some(m) => m.file_name,
+        .None => "",
+    }
+    let pages: [IndexPageEntry] = match idx.shards[INDEX_FAMILY_OWNER.to_u64()][sh] {
+        .Some(m) => m.pages.view_of(),
+        .None => empty_pages,
+    }
+    let (rows, _) = exec_tokens_by_owner_streaming(
+        idx.dir,
+        fname,
+        pages,
+        idx.base_owner_tokens.view_of(),
+        idx.delta_owner_tokens,
+        idx.overlay,
+        owner,
+        mint_filter,
+        program_filter,
+        { items => resolve_prefix_batch_store(store, items, idx.overlay)? },
+    )?
+    rows
+}
+
+/// Pure in-memory lookup variant of `tokens_by_owner` for unit testing and custom account sources.
+pub fn IndexStore.tokens_by_owner_with_lookup(
+    idx: IndexStore,
+    owner: codec.Key,
+    mint_filter: Option<codec.Key>,
+    program_filter: Option<codec.Key>,
+    lookup: [codec.Key] -> Vec<Option<codec.StoredAccount>>,
+) -> Vec<(codec.Key, codec.StoredAccount)> fails { IndexError } {
+    let candidates = owner_candidates(idx, owner)
+    let out: Vec<(codec.Key, codec.StoredAccount)> = []
+    let total_bytes: u64 = 0
+    let pos: u64 = 0
+    while pos < candidates.len() {
+        let end = if pos + FETCH_BATCH_SIZE < candidates.len() { pos + FETCH_BATCH_SIZE } else { candidates.len() }
+        let chunk = candidates.slice(pos, end)
+        let fetched = fetch_effective_batch_lookup(idx, chunk.view_of(), lookup)
+        absorb_owner_tokens_batch(
+            chunk.view_of(),
+            fetched.view_of(),
+            owner,
+            mint_filter,
+            program_filter,
+            MAX_LIST_ACCOUNTS,
+            MAX_LIST_BYTES,
+            mut out,
+            mut total_bytes,
+        )?
+        pos = end
+    }
+    out
+}
+
+/// Returns all verified SPL Token and Token-2022 accounts delegated to `delegate`, sorted by pubkey.
+pub fn IndexStore.tokens_by_delegate(
+    idx: IndexStore,
+    store: accounts.AccountStore,
+    delegate: codec.Key,
+    mint_filter: Option<codec.Key>,
+    program_filter: Option<codec.Key>,
+) -> Vec<(codec.Key, codec.StoredAccount)> needs { std.sys.Fs } fails { IndexError } {
+    let empty_pages: [IndexPageEntry; 0] = []
+    let sh: u64 = index_shard_of_key(delegate)
+    let fname: str = match idx.shards[INDEX_FAMILY_DELEGATE.to_u64()][sh] {
+        .Some(m) => m.file_name,
+        .None => "",
+    }
+    let pages: [IndexPageEntry] = match idx.shards[INDEX_FAMILY_DELEGATE.to_u64()][sh] {
+        .Some(m) => m.pages.view_of(),
+        .None => empty_pages,
+    }
+    let (rows, _) = exec_tokens_by_delegate_streaming(
+        idx.dir,
+        fname,
+        pages,
+        idx.base_delegate_tokens.view_of(),
+        idx.delta_delegate_tokens,
+        idx.overlay,
+        delegate,
+        mint_filter,
+        program_filter,
+        { items => resolve_prefix_batch_store(store, items, idx.overlay)? },
+    )?
+    rows
+}
+
+/// Pure in-memory lookup variant of `tokens_by_delegate`.
+pub fn IndexStore.tokens_by_delegate_with_lookup(
+    idx: IndexStore,
+    delegate: codec.Key,
+    mint_filter: Option<codec.Key>,
+    program_filter: Option<codec.Key>,
+    lookup: [codec.Key] -> Vec<Option<codec.StoredAccount>>,
+) -> Vec<(codec.Key, codec.StoredAccount)> fails { IndexError } {
+    let candidates = delegate_candidates(idx, delegate)
+    let out: Vec<(codec.Key, codec.StoredAccount)> = []
+    let total_bytes: u64 = 0
+    let pos: u64 = 0
+    while pos < candidates.len() {
+        let end = if pos + FETCH_BATCH_SIZE < candidates.len() { pos + FETCH_BATCH_SIZE } else { candidates.len() }
+        let chunk = candidates.slice(pos, end)
+        let fetched = fetch_effective_batch_lookup(idx, chunk.view_of(), lookup)
+        absorb_delegate_tokens_batch(
+            chunk.view_of(),
+            fetched.view_of(),
+            delegate,
+            mint_filter,
+            program_filter,
+            MAX_LIST_ACCOUNTS,
+            MAX_LIST_BYTES,
+            mut out,
+            mut total_bytes,
+        )?
+        pos = end
+    }
+    out
+}
+
+/// Diagnostic variant of `holders_by_mint` returning `(holders, pages_read)` so tests can verify
+/// that top-N queries on multi-page mega-mints read only top pages!
+pub fn IndexStore.holders_by_mint_with_stats(
+    idx: IndexStore,
+    store: accounts.AccountStore,
+    mint: codec.Key,
+    limit: u64,
+) -> (Vec<(codec.Key, u64, codec.StoredAccount)>, u64) needs { std.sys.Fs } fails { IndexError } {
+    let empty_pages: [IndexPageEntry; 0] = []
+    let sh: u64 = index_shard_of_key(mint)
+    let fname: str = match idx.shards[INDEX_FAMILY_MINT.to_u64()][sh] {
+        .Some(m) => m.file_name,
+        .None => "",
+    }
+    let pages: [IndexPageEntry] = match idx.shards[INDEX_FAMILY_MINT.to_u64()][sh] {
+        .Some(m) => m.pages.view_of(),
+        .None => empty_pages,
+    }
+    exec_holders_by_mint_streaming(
+        idx.dir,
+        fname,
+        pages,
+        idx.base_mint_holders.view_of(),
+        idx.delta_mint_holders,
+        idx.overlay,
+        mint,
+        limit,
+        { p8s =>
+            try {
+                accounts.AccountStore.get_many_by_prefix8(store, p8s)?
+            } catch {
+                e => fail accounts_err_to_index_err(e),
+            }
+        },
+    )?
+}
+
+/// Returns up to `limit` largest token accounts of `mint`, sorted strictly by `(amount DESC, pubkey ASC)`.
+pub fn IndexStore.holders_by_mint(
+    idx: IndexStore,
+    store: accounts.AccountStore,
+    mint: codec.Key,
+    limit: u64,
+) -> Vec<(codec.Key, u64, codec.StoredAccount)> needs { std.sys.Fs } fails { IndexError } {
+    let (rows, _) = idx.holders_by_mint_with_stats(store, mint, limit)?
+    rows
+}
+
+/// Pure in-memory lookup variant of `holders_by_mint`.
+pub fn IndexStore.holders_by_mint_with_lookup(
+    idx: IndexStore,
+    mint: codec.Key,
+    limit: u64,
+    lookup: [codec.Key] -> Vec<Option<codec.StoredAccount>>,
+) -> Vec<(codec.Key, u64, codec.StoredAccount)> {
+    if limit == 0 {
+        return []
+    }
+    let candidates = merged_mint_candidates(idx, mint)
+    let seen_keys: Set<codec.Key> = Set.new()
+    let out: Vec<(codec.Key, u64, codec.StoredAccount)> = []
+    let pos: u64 = 0
+    while pos < candidates.len() {
+        let want = limit - out.len()
+        let batch_sz = if want >= FETCH_BATCH_SIZE / 2 {
+            FETCH_BATCH_SIZE
+        } else if want * 2 < 32 {
+            32
+        } else {
+            want * 2
+        }
+        let end = if pos + batch_sz < candidates.len() { pos + batch_sz } else { candidates.len() }
+        let pair_chunk = candidates.slice(pos, end)
+        let key_chunk: Vec<codec.Key> = Vec.with_capacity(pair_chunk.len())
+        for p in pair_chunk {
+            key_chunk.push(p.1)
+        }
+        let fetched = fetch_effective_batch_lookup(idx, key_chunk.view_of(), lookup)
+        let done = absorb_mint_holders_batch(
+            pair_chunk.view_of(),
+            fetched.view_of(),
+            mint,
+            limit,
+            mut seen_keys,
+            mut out,
+        )
+        if done {
+            break
+        }
+        pos = end
+    }
+    out
+}
+
+/// Executes a `getProgramAccounts` (unpaginated, strict 50k / 64 MiB caps) or key-paginated query.
+pub fn IndexStore.program_accounts(
+    idx: IndexStore,
+    store: accounts.AccountStore,
+    query: ProgramQuery,
+) -> (Vec<(codec.Key, codec.StoredAccount)>, Option<codec.Key>) needs { std.sys.Fs } fails { IndexError } {
+    validate_program_query(query.program, query.filters.view_of())?
+    let is_paginated = query.limit.is_some() || query.pagination_key.is_some()
+    let page_limit = if is_paginated { effective_v2_limit(query.limit)? } else { MAX_LIST_ACCOUNTS }
+
+    let (rows, next_key, _, _) = exec_program_accounts_streaming(
+        idx.dir,
+        idx.shards.view_of(),
+        idx.base_owner_tokens.view_of(),
+        idx.base_delegate_tokens.view_of(),
+        idx.base_program_accounts.view_of(),
+        idx.base_mint_holders.view_of(),
+        idx.base_fields.view_of(),
+        idx.delta_owner_tokens,
+        idx.delta_delegate_tokens,
+        idx.delta_program_accounts,
+        idx.delta_mint_holders,
+        idx.delta_fields,
+        idx.overlay,
+        query.program,
+        query.filters.view_of(),
+        query.pagination_key,
+        query.changed_since_slot,
+        is_paginated,
+        page_limit,
+        { items => resolve_prefix_batch_store(store, items, idx.overlay)? },
+        { k =>
+            if idx.overlay is .Some(ov) {
+                if ov.changed.contains(k) {
+                    return ov.slot
+                }
+            }
+            accounts.AccountStore.key_changed_slot(store, k)
+        },
+    )?
+    (move rows, next_key)
+}
+
+/// Pure in-memory lookup variant of `program_accounts` with customizable caps for deterministic boundary tests.
+pub fn IndexStore.program_accounts_with_limits_lookup(
+    idx: IndexStore,
+    query: ProgramQuery,
+    max_accounts: u64,
+    max_bytes: u64,
+    lookup: [codec.Key] -> Vec<Option<codec.StoredAccount>>,
+) -> (Vec<(codec.Key, codec.StoredAccount)>, Option<codec.Key>, QueryIndexUsed) fails { IndexError } {
+    validate_program_query(query.program, query.filters.view_of())?
+    let is_paginated = query.limit.is_some() || query.pagination_key.is_some()
+    let page_limit = if is_paginated { effective_v2_limit(query.limit)? } else { max_accounts }
+
+    let (index_used, raw_candidates) = idx.plan_program_query(query.program, query.filters.view_of())
+    let candidates = prefilter_program_candidates(
+        idx,
+        raw_candidates.view_of(),
+        query.filters.view_of(),
+        query.pagination_key,
+        query.changed_since_slot,
+    )
+
+    let out: Vec<(codec.Key, codec.StoredAccount)> = []
+    let total_bytes: u64 = 0
+    let next_cursor: Option<codec.Key> = .None
+    let pos: u64 = 0
+    while pos < candidates.len() {
+        let end = if pos + FETCH_BATCH_SIZE < candidates.len() { pos + FETCH_BATCH_SIZE } else { candidates.len() }
+        let chunk = candidates.slice(pos, end)
+        let fetched = fetch_effective_batch_lookup(idx, chunk.view_of(), lookup)
+        let stopped = absorb_program_batch(
+            idx,
+            chunk.view_of(),
+            fetched.view_of(),
+            query.program,
+            query.filters.view_of(),
+            query.changed_since_slot,
+            is_paginated,
+            page_limit,
+            max_accounts,
+            max_bytes,
+            mut out,
+            mut total_bytes,
+            mut next_cursor,
+        )?
+        if stopped {
+            break
+        }
+        pos = end
+    }
+    (move out, next_cursor, index_used)
+}
+
+/// Pure in-memory lookup variant of `program_accounts` using standard production caps (`50_000` / `64 MiB`).
+pub fn IndexStore.program_accounts_with_lookup(
+    idx: IndexStore,
+    query: ProgramQuery,
+    lookup: [codec.Key] -> Vec<Option<codec.StoredAccount>>,
+) -> (Vec<(codec.Key, codec.StoredAccount)>, Option<codec.Key>) fails { IndexError } {
+    let (rows, next_key, _) = idx.program_accounts_with_limits_lookup(
+        query,
+        MAX_LIST_ACCOUNTS,
+        MAX_LIST_BYTES,
+        lookup,
+    )?
+    (move rows, next_key)
+}
+
+/// Diagnostic variant of `program_accounts_v2` returning `(page, pages_read)` so tests can verify
+/// pagination seek jumps straight to the target `BSIX` v2 page via `first_entry_sort`!
+pub fn IndexStore.program_accounts_v2_with_stats(
+    idx: IndexStore,
+    store: accounts.AccountStore,
+    query: ProgramV2Query,
+) -> (ProgramV2Page, u64) needs { std.sys.Fs } fails { IndexError } {
+    validate_program_query(query.program, query.filters.view_of())?
+    let page_limit = effective_v2_limit(query.limit)?
+    let fhash = compute_filter_hash(query.program, query.filters.view_of(), query.changed_since_slot)
+
+    let after_key: Option<codec.Key> = .None
+    let page_before_slot: Option<u64> = .None
+    let cur_slot = idx.effective_slot()
+    if query.cursor is .Some(cursor_str) {
+        if cursor_str.len() > 0 {
+            let decoded = PaginationCursor.decode(cursor_str)?
+            if !digest32_eq(decoded.filter_hash, fhash) {
+                fail IndexError.InvalidFilter { msg: "paginationKey does not match query filters" }
+            }
+            after_key = .Some(decoded.last_key)
+            if decoded.slot != cur_slot {
+                page_before_slot = .Some(decoded.slot)
+            }
+        }
+    }
+
+    let (rows, next_key, index_used, pages_read) = exec_program_accounts_streaming(
+        idx.dir,
+        idx.shards.view_of(),
+        idx.base_owner_tokens.view_of(),
+        idx.base_delegate_tokens.view_of(),
+        idx.base_program_accounts.view_of(),
+        idx.base_mint_holders.view_of(),
+        idx.base_fields.view_of(),
+        idx.delta_owner_tokens,
+        idx.delta_delegate_tokens,
+        idx.delta_program_accounts,
+        idx.delta_mint_holders,
+        idx.delta_fields,
+        idx.overlay,
+        query.program,
+        query.filters.view_of(),
+        after_key,
+        query.changed_since_slot,
+        true,
+        page_limit,
+        { items => resolve_prefix_batch_store(store, items, idx.overlay)? },
+        { k =>
+            if idx.overlay is .Some(ov) {
+                if ov.changed.contains(k) {
+                    return ov.slot
+                }
+            }
+            accounts.AccountStore.key_changed_slot(store, k)
+        },
+    )?
+
+    let next_cursor: Option<str> = match next_key {
+        .Some(last) => .Some(PaginationCursor.encode(PaginationCursor {
+            slot: cur_slot,
+            last_key: last,
+            filter_hash: fhash,
+        })),
+        .None => .None,
+    }
+    let page = ProgramV2Page {
+        accounts: move rows,
+        next_cursor,
+        slot: cur_slot,
+        page_before_slot,
+        index_used,
+    }
+    (move page, pages_read)
+}
+
+/// Executes `getProgramAccountsV2` with filter-hash-bound Base58 pagination cursor (`AccountStore` backed).
+pub fn IndexStore.program_accounts_v2(
+    idx: IndexStore,
+    store: accounts.AccountStore,
+    query: ProgramV2Query,
+) -> ProgramV2Page needs { std.sys.Fs } fails { IndexError } {
+    let (page, _) = idx.program_accounts_v2_with_stats(store, query)?
+    page
+}
+
+/// Pure in-memory lookup variant of `program_accounts_v2` with filter-hash-bound Base58 cursors.
+pub fn IndexStore.program_accounts_v2_with_lookup(
+    idx: IndexStore,
+    query: ProgramV2Query,
+    lookup: [codec.Key] -> Vec<Option<codec.StoredAccount>>,
+) -> ProgramV2Page fails { IndexError } {
+    validate_program_query(query.program, query.filters.view_of())?
+    let page_limit = effective_v2_limit(query.limit)?
+    let fhash = compute_filter_hash(query.program, query.filters.view_of(), query.changed_since_slot)
+
+    let after_key: Option<codec.Key> = .None
+    let page_before_slot: Option<u64> = .None
+    let cur_slot = idx.effective_slot()
+    if query.cursor is .Some(cursor_str) {
+        if cursor_str.len() > 0 {
+            let decoded = PaginationCursor.decode(cursor_str)?
+            if !digest32_eq(decoded.filter_hash, fhash) {
+                fail IndexError.InvalidFilter { msg: "paginationKey does not match query filters" }
+            }
+            after_key = .Some(decoded.last_key)
+            if decoded.slot != cur_slot {
+                page_before_slot = .Some(decoded.slot)
+            }
+        }
+    }
+
+    let (index_used, raw_candidates) = idx.plan_program_query(query.program, query.filters.view_of())
+    let candidates = prefilter_program_candidates(
+        idx,
+        raw_candidates.view_of(),
+        query.filters.view_of(),
+        after_key,
+        query.changed_since_slot,
+    )
+
+    let out: Vec<(codec.Key, codec.StoredAccount)> = []
+    let total_bytes: u64 = 0
+    let next_key: Option<codec.Key> = .None
+    let pos: u64 = 0
+    while pos < candidates.len() {
+        let end = if pos + FETCH_BATCH_SIZE < candidates.len() { pos + FETCH_BATCH_SIZE } else { candidates.len() }
+        let chunk = candidates.slice(pos, end)
+        let fetched = fetch_effective_batch_lookup(idx, chunk.view_of(), lookup)
+        let stopped = absorb_program_batch(
+            idx,
+            chunk.view_of(),
+            fetched.view_of(),
+            query.program,
+            query.filters.view_of(),
+            query.changed_since_slot,
+            true,
+            page_limit,
+            MAX_LIST_ACCOUNTS,
+            MAX_LIST_BYTES,
+            mut out,
+            mut total_bytes,
+            mut next_key,
+        )?
+        if stopped {
+            break
+        }
+        pos = end
+    }
+
+    let next_cursor: Option<str> = match next_key {
+        .Some(last) => .Some(PaginationCursor.encode(PaginationCursor {
+            slot: cur_slot,
+            last_key: last,
+            filter_hash: fhash,
+        })),
+        .None => .None,
+    }
+    ProgramV2Page {
+        accounts: move out,
+        next_cursor,
+        slot: cur_slot,
+        page_before_slot,
+        index_used,
+    }
+}
+
+// ============================================================================
+// Non-Circulating Supply Calculation
+// ============================================================================
+
+pub fn finalize_supply_breakdown(
+    slot: u64,
+    total: u64,
+    kept: Map<codec.Key, u64>,
+) -> SupplyBreakdown {
+    let keys: Vec<codec.Key> = Vec.with_capacity(kept.len())
+    let non_circulating: u64 = 0
+    kept.for_each { k, lamports =>
+        keys.push(k)
+        non_circulating = non_circulating.saturating_add(lamports)
+    }
+    sort_and_dedup_keys_in_place(mut keys)
+    let circulating = if total >= non_circulating { total - non_circulating } else { 0u64 }
+    SupplyBreakdown {
+        slot,
+        total,
+        circulating,
+        non_circulating,
+        non_circulating_accounts: move keys,
+    }
+}
+
+/// Computes Solana's circulating vs non-circulating supply at `idx.effective_slot()` using
+/// `SysvarClock`, all 214 Agave 4.5 named accounts, and all indexed stake accounts (streaming).
+pub fn IndexStore.compute_supply(
+    idx: IndexStore,
+    store: accounts.AccountStore,
+) -> SupplyBreakdown needs { std.sys.Fs } fails { IndexError } {
+    idx.compute_supply_with_total(store, idx.total_supply)?
+}
+
+/// Computes supply using an explicit bank `total` capitalization (`AccountStore` backed).
+pub fn IndexStore.compute_supply_with_total(
+    idx: IndexStore,
+    store: accounts.AccountStore,
+    total: u64,
+) -> SupplyBreakdown needs { std.sys.Fs } fails { IndexError } {
+    let empty_pages: [IndexPageEntry; 0] = []
+    let sh: u64 = index_shard_of_key(codec.STAKE_PROGRAM_ID)
+    let fname: str = match idx.shards[INDEX_FAMILY_PROGRAM.to_u64()][sh] {
+        .Some(m) => m.file_name,
+        .None => "",
+    }
+    let pages: [IndexPageEntry] = match idx.shards[INDEX_FAMILY_PROGRAM.to_u64()][sh] {
+        .Some(m) => m.pages.view_of(),
+        .None => empty_pages,
+    }
+    exec_compute_supply_streaming(
+        idx.dir,
+        idx.effective_slot(),
+        total,
+        fname,
+        pages,
+        idx.base_program_accounts.view_of(),
+        idx.delta_program_accounts,
+        idx.overlay,
+        { ks => fetch_exact_keys_with_overlay_store(store, idx.overlay, ks)? },
+        { items => resolve_prefix_batch_store(store, items, idx.overlay)? },
+    )?
+}
+
+/// Pure in-memory lookup variant of `compute_supply` for unit testing.
+pub fn IndexStore.compute_supply_with_lookup(
+    idx: IndexStore,
+    total: u64,
+    lookup: [codec.Key] -> Vec<Option<codec.StoredAccount>>,
+) -> SupplyBreakdown fails { IndexError } {
+    let clock_keys: [codec.Key; 1] = [codec.SYSVAR_CLOCK_ID]
+    let clock_res = fetch_effective_batch_lookup(idx, clock_keys, lookup)
+    let .Some(clock_acct) = clock_res[0] else {
+        fail IndexError.Io { msg: "SysvarClock account is missing" }
+    }
+    let .Some((epoch, now)) = parse_clock_epoch_and_time(clock_acct.data.view_of()) else {
+        fail IndexError.Io { msg: "SysvarClock account data is truncated" }
+    }
+
+    let kept: Map<codec.Key, u64> = Map.with_capacity(NON_CIRCULATING_ACCOUNT_COUNT + 64)
+    let named_fetched = fetch_effective_batch_lookup(idx, NON_CIRCULATING_ACCOUNTS, lookup)
+    for i in 0..NON_CIRCULATING_ACCOUNT_COUNT {
+        let key = NON_CIRCULATING_ACCOUNTS[i]
+        let lamports = match named_fetched[i] {
+            .Some(a) => a.lamports,
+            .None => 0u64,
+        }
+        kept.insert(key, lamports)
+    }
+
+    let stakes = program_candidates(idx, codec.STAKE_PROGRAM_ID)
+    let pos: u64 = 0
+    while pos < stakes.len() {
+        let end = if pos + FETCH_BATCH_SIZE < stakes.len() { pos + FETCH_BATCH_SIZE } else { stakes.len() }
+        let chunk = stakes.slice(pos, end)
+        let fetched = fetch_effective_batch_lookup(idx, chunk.view_of(), lookup)
+        for i in 0..chunk.len() {
+            if fetched[i] is .Some(acct) {
+                if acct.lamports > 0 && acct.owner == codec.STAKE_PROGRAM_ID {
+                    if parse_stake_meta(acct.data.view_of()) is .Some(meta) {
+                        if is_non_circulating_stake(meta, epoch, now) {
+                            kept.insert(chunk[i], acct.lamports)
+                        }
+                    }
+                }
+            }
+        }
+        pos = end
+    }
+
+    finalize_supply_breakdown(idx.effective_slot(), total, kept)
+}
+
+// ============================================================================
+// Parity Hash-Sum Digest (`docs/storage.md` Section 9.2)
+// ============================================================================
+
+priv const PARITY_SIP_KEY: [u8; 16] = [
+    0x42u8, 0x53u8, 0x49u8, 0x58u8, 0x70u8, 0x61u8, 0x72u8, 0x69u8,
+    0x74u8, 0x79u8, 0x39u8, 0x32u8, 0x01u8, 0x23u8, 0x45u8, 0x67u8,
+]
+
+@overflow(wrap)
+pub fn wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+pub fn hash_prefix_entry(key: codec.Key, e: PrefixCount) -> u64 {
+    let buf: [u8; 44] = [0u8; 44]
+    for i in 0..32 {
+        buf[i] = key.bytes[i]
+    }
+    buf[32] = ((e.prefix8 >> 56) & 0xff).to_u8()
+    buf[33] = ((e.prefix8 >> 48) & 0xff).to_u8()
+    buf[34] = ((e.prefix8 >> 40) & 0xff).to_u8()
+    buf[35] = ((e.prefix8 >> 32) & 0xff).to_u8()
+    buf[36] = ((e.prefix8 >> 24) & 0xff).to_u8()
+    buf[37] = ((e.prefix8 >> 16) & 0xff).to_u8()
+    buf[38] = ((e.prefix8 >> 8) & 0xff).to_u8()
+    buf[39] = (e.prefix8 & 0xff).to_u8()
+    buf[40] = (e.count & 0xff).to_u8()
+    buf[41] = ((e.count >> 8) & 0xff).to_u8()
+    buf[42] = ((e.count >> 16) & 0xff).to_u8()
+    buf[43] = ((e.count >> 24) & 0xff).to_u8()
+    hash.siphash24(PARITY_SIP_KEY, buf)
+}
+
+pub fn hash_mint_entry(mint: codec.Key, e: MintHolderEntry) -> u64 {
+    let buf: [u8; 52] = [0u8; 52]
+    for i in 0..32 {
+        buf[i] = mint.bytes[i]
+    }
+    buf[32] = ((e.amount >> 56) & 0xff).to_u8()
+    buf[33] = ((e.amount >> 48) & 0xff).to_u8()
+    buf[34] = ((e.amount >> 40) & 0xff).to_u8()
+    buf[35] = ((e.amount >> 32) & 0xff).to_u8()
+    buf[36] = ((e.amount >> 24) & 0xff).to_u8()
+    buf[37] = ((e.amount >> 16) & 0xff).to_u8()
+    buf[38] = ((e.amount >> 8) & 0xff).to_u8()
+    buf[39] = (e.amount & 0xff).to_u8()
+    buf[40] = ((e.prefix8 >> 56) & 0xff).to_u8()
+    buf[41] = ((e.prefix8 >> 48) & 0xff).to_u8()
+    buf[42] = ((e.prefix8 >> 40) & 0xff).to_u8()
+    buf[43] = ((e.prefix8 >> 32) & 0xff).to_u8()
+    buf[44] = ((e.prefix8 >> 24) & 0xff).to_u8()
+    buf[45] = ((e.prefix8 >> 16) & 0xff).to_u8()
+    buf[46] = ((e.prefix8 >> 8) & 0xff).to_u8()
+    buf[47] = (e.prefix8 & 0xff).to_u8()
+    buf[48] = (e.count & 0xff).to_u8()
+    buf[49] = ((e.count >> 8) & 0xff).to_u8()
+    buf[50] = ((e.count >> 16) & 0xff).to_u8()
+    buf[51] = ((e.count >> 24) & 0xff).to_u8()
+    hash.siphash24(PARITY_SIP_KEY, buf)
+}
+
+pub fn parity_of_prefix_table(
+    base: [PrefixBucket],
+    delta: Map<codec.Key, Map<u64, i64>>,
+) -> (u64, u64) {
+    let all_keys: Set<codec.Key> = Set.new()
+    for b in base {
+        let _ = all_keys.insert(b.key)
+    }
+    for k in delta.keys_view() {
+        let _ = all_keys.insert(k)
+    }
+    let count: u64 = 0
+    let sum: u64 = 0
+    for k in all_keys.items_view() {
+        let merged = merge_prefix_entries(base, delta, k)
+        for e in merged {
+            count += e.count.to_u64()
+            sum = wrap_add_u64(sum, hash_prefix_entry(k, e))
+        }
+    }
+    (count, sum)
+}
+
+pub fn parity_of_mint_table(
+    base: [MintBucket],
+    delta: Map<codec.Key, Map<MintHolderKey, i64>>,
+) -> (u64, u64) {
+    let all_keys: Set<codec.Key> = Set.new()
+    for b in base {
+        let _ = all_keys.insert(b.mint)
+    }
+    for k in delta.keys_view() {
+        let _ = all_keys.insert(k)
+    }
+    let count: u64 = 0
+    let sum: u64 = 0
+    for m in all_keys.items_view() {
+        let merged = merge_mint_entries(base, delta, m)
+        for e in merged {
+            count += e.count.to_u64()
+            sum = wrap_add_u64(sum, hash_mint_entry(m, e))
+        }
+    }
+    (count, sum)
+}
+
+priv fn sum_shard_entry_counts(fam_shards: [Option<IndexShardMeta>]) -> (u64, u64) {
+    let cnt: u64 = 0u64
+    let h: u64 = 0u64
+    for i in 0u64..fam_shards.len() {
+        if fam_shards[i] is .Some(m) {
+            cnt += m.entry_count
+            h = wrap_add_u64(h, m.checksum.crc32c.to_u64() ^ (m.file_len << 32))
+        }
+    }
+    (cnt, h)
+}
+
+/// Computes entry counts and 64-bit hash sums across all 5 secondary indexes without disk I/O
+/// (exact for in-memory & delta-backed stores; deterministic across restart for `BSIX` v2 stores.
+/// For full disk-backed Section 9.2 verification across `BSIX` v2 shards, use `parity_digest_fs`).
+pub fn IndexStore.parity_digest(idx: IndexStore) -> IndexParityDigest {
+    let (oe, os) = parity_of_prefix_table(idx.base_owner_tokens.view_of(), idx.delta_owner_tokens)
+    let (de, ds) = parity_of_prefix_table(idx.base_delegate_tokens.view_of(), idx.delta_delegate_tokens)
+    let (pe, ps) = parity_of_prefix_table(idx.base_program_accounts.view_of(), idx.delta_program_accounts)
+    let (me, ms) = parity_of_mint_table(idx.base_mint_holders.view_of(), idx.delta_mint_holders)
+    let (fe, fs) = parity_of_prefix_table(idx.base_fields.view_of(), idx.delta_fields)
+
+    let (soe, sos) = sum_shard_entry_counts(idx.shards[INDEX_FAMILY_OWNER.to_u64()].view_of())
+    let (sde, sds) = sum_shard_entry_counts(idx.shards[INDEX_FAMILY_DELEGATE.to_u64()].view_of())
+    let (spe, sps) = sum_shard_entry_counts(idx.shards[INDEX_FAMILY_PROGRAM.to_u64()].view_of())
+    let (sme, sms) = sum_shard_entry_counts(idx.shards[INDEX_FAMILY_MINT.to_u64()].view_of())
+    let (sfe, sfs) = sum_shard_entry_counts(idx.shards[INDEX_FAMILY_FIELDS.to_u64()].view_of())
+
+    IndexParityDigest {
+        owner_entries: oe + soe,
+        owner_hash_sum: wrap_add_u64(os, sos),
+        delegate_entries: de + sde,
+        delegate_hash_sum: wrap_add_u64(ds, sds),
+        program_entries: pe + spe,
+        program_hash_sum: wrap_add_u64(ps, sps),
+        mint_entries: me + sme,
+        mint_hash_sum: wrap_add_u64(ms, sms),
+        field_entries: fe + sfe,
+        field_hash_sum: wrap_add_u64(fs, sfs),
+    }
+}

@@ -1,0 +1,300 @@
+/// Unit tests proving that chain-frozen epoch BLS keys from `epoch_stakes`
+/// always stand above live mutated vote accounts mid-epoch, plus rollover fallback, manifest
+/// ingestion, epoch/empty guards, bounded retention, and atomic metadata-preserving disk files.
+namespace leaders
+
+priv fn m7l_hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10u8 }
+    else { b - 'A' + 10u8 }
+}
+
+priv fn m7l_hex48(s: str) -> [u8; 48] {
+    let bytes: [u8] = s
+    assert bytes.len() == 96u64
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0u64..48u64 {
+        out[i] = (m7l_hex_nibble(bytes[i * 2u64]) << 4u8) | m7l_hex_nibble(bytes[i * 2u64 + 1u64])
+    }
+    out
+}
+
+priv fn m7l_vote_v4_account(node: codec.Key, bls: [u8; 48]) -> codec.StoredAccount {
+    let data: Vec<u8> = Vec.filled(256u64, 0u8)
+    data[0] = 3u8 // VoteStateV4 tag = 3 LE
+    for i in 0u64..32u64 {
+        data[4u64 + i] = node.bytes[i]
+    }
+    data[144] = 1u8
+    for i in 0u64..48u64 {
+        data[145u64 + i] = bls[i]
+    }
+    codec.StoredAccount {
+        lamports: 1_000_000u64,
+        owner: codec.VOTE_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0u64,
+        data: move data,
+    }
+}
+
+test "leaders 78556a7: chain-frozen epoch BLS keys stand above mid-epoch mutated vote accounts" {
+    // Exact mainnet epoch 1130 regression figures from commit 78556a7
+    let epoch: u64 = 1130
+    let stake: u64 = 199_731_041_859_633
+    let .Ok(vote) = try codec.key_from_base58("4YykTGwg94GgHZEPSsQfbaMaEE9HHAHqSuXT65L6C6wf") else {
+        assert false
+        return
+    }
+    let older = m7l_hex48("b0f82eddc9d738978169a491f8b18ba4f3d8ee7728bb41254d7c3d09232c0bbeed4ee6235d456b800ba33139206edf09")
+    let newer = m7l_hex48("94fa66ae7cf1bbe1796ad4584258088ff6283fa1100d22f94813926286cc9a4ef0b0c72bdc800998b78f88301acc5fc8")
+    let rotated_again: [u8; 48] = [0x99u8; 48]
+    let node = codec.Key { bytes: [7u8; 32] }
+
+    let store = EpochBlsStore.new()
+    store.put_epoch_vote_stakes(epoch, [(vote, node, stake)])
+
+    let live_today: Vec<(codec.Key, codec.StoredAccount)> = [
+        (vote, m7l_vote_v4_account(node, newer)),
+    ]
+
+    // 1. Before any manifest tells the frozen keys of epoch 1130, scanning today's vote accounts is all there is.
+    let first = store.scan_vote_accounts_for_bls(epoch, live_today.view_of(), codec.VOTE_PROGRAM_ID)
+    assert first.validators.len() == 1u64
+    assert first.validators[0].stake == stake
+    assert first.validators[0].bls_pubkey == newer
+    assert store.get_frozen_epoch_bls_set(epoch).is_none()
+    assert store.get_frozen_epoch_bls_root(epoch).is_none()
+
+    // 2. A snapshot manifest arrives with the chain-frozen key (`older`).
+    let frozen = collect_epoch_bls_validators(
+        epoch,
+        [bank.EpochVoteStake {
+            vote_pubkey: vote,
+            node_pubkey: node,
+            stake,
+            bls_pubkey: .Some(older),
+        }],
+    )
+    assert !bls_set_is_out_of_date(epoch, .Some(first.duplicate()), .None)
+    store.put_frozen_epoch_bls_set(epoch, frozen.duplicate())
+    assert store.get_frozen_epoch_bls_root(epoch) == .Some(frozen.epoch_validator_set_root)
+    assert bls_set_is_out_of_date(epoch, .Some(first.duplicate()), .Some(frozen.duplicate()))
+    assert !bls_set_is_out_of_date(epoch, .Some(frozen.duplicate()), .Some(frozen.duplicate()))
+    assert bls_set_is_out_of_date(epoch + 1u64, .Some(frozen.duplicate()), .None)
+    assert bls_set_is_out_of_date(epoch, .None, .Some(frozen.duplicate()))
+
+    // 3. Mutating the vote account mid-epoch, re-scanning, or calling non-frozen put MUST NOT alter frozen BLS keys!
+    store.put_epoch_bls_set(epoch, first.duplicate())
+    let live_mutated: Vec<(codec.Key, codec.StoredAccount)> = [
+        (vote, m7l_vote_v4_account(node, rotated_again)),
+    ]
+    let after_scan = store.scan_vote_accounts_for_bls(epoch, live_mutated.view_of(), codec.VOTE_PROGRAM_ID)
+    assert after_scan == frozen
+    assert after_scan.validators[0].bls_pubkey == older
+    assert store.get_epoch_bls_set(epoch) == .Some(frozen.duplicate())
+    assert store.get_frozen_epoch_bls_set(epoch) == .Some(frozen.duplicate())
+
+    // 4. `resolve_epoch_bls_for_schedule` ALSO preserves the frozen manifest set over today's mutated vote accounts!
+    let for_sched = store.resolve_epoch_bls_for_schedule(epoch, live_mutated.view_of(), codec.VOTE_PROGRAM_ID)
+    assert for_sched == .Some(frozen.duplicate())
+}
+
+test "leaders bls 78556a7: legacy unmarked manifest protection, older-writer disk mismatch, and marker validation" {
+    provide { std.sys.Host } {
+        let epoch: u64 = 1130
+        let stake: u64 = 199_731_041_859_633
+        let .Ok(vote) = try codec.key_from_base58("4YykTGwg94GgHZEPSsQfbaMaEE9HHAHqSuXT65L6C6wf") else {
+            assert false
+            return
+        }
+        let older = m7l_hex48("b0f82eddc9d738978169a491f8b18ba4f3d8ee7728bb41254d7c3d09232c0bbeed4ee6235d456b800ba33139206edf09")
+        let newer = m7l_hex48("94fa66ae7cf1bbe1796ad4584258088ff6283fa1100d22f94813926286cc9a4ef0b0c72bdc800998b78f88301acc5fc8")
+        let node = codec.Key { bytes: [7u8; 32] }
+
+        let frozen = collect_epoch_bls_validators(
+            epoch,
+            [bank.EpochVoteStake { vote_pubkey: vote, node_pubkey: node, stake, bls_pubkey: .Some(older) }],
+        )
+        let derived_new = collect_epoch_bls_validators(
+            epoch,
+            [bank.EpochVoteStake { vote_pubkey: vote, node_pubkey: node, stake, bls_pubkey: .Some(newer) }],
+        )
+        let live_new: Vec<(codec.Key, codec.StoredAccount)> = [(vote, m7l_vote_v4_account(node, newer))]
+
+        // A. Pre-marker legacy unmarked set matching frozen stakes is kept instead of overwritten by live scan.
+        let legacy = EpochBlsStore.new()
+        legacy.put_epoch_vote_stakes(epoch, [(vote, node, stake)])
+        legacy.put_epoch_bls_set(epoch, frozen.duplicate())
+        assert legacy.get_frozen_epoch_bls_set(epoch).is_none()
+        let kept = legacy.scan_vote_accounts_for_bls(epoch, live_new.view_of(), codec.VOTE_PROGRAM_ID)
+        assert kept == frozen
+
+        // B. Disk persistence (`ebls_<epoch>.bbls` + `eblf_<epoch>.root`) round-trip, legacy raw BBLS
+        //    backward compatibility, older-writer mismatch refusal, and corrupt/oversized marker refusal.
+        let dir = "/tmp/blood_m7_leaders_frozen_bls_${std.sys.Clock.now()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        save_frozen_epoch_bls_files(dir, epoch, frozen.duplicate())?
+        let loaded = load_frozen_epoch_bls_files(dir, epoch)
+        assert loaded == .Some(frozen.duplicate())
+
+        // Backward-compatible read of a raw `"BBLS"` v1 payload whose root matches `eblf_1130.root`.
+        let bbls_path = std.path.join(dir, "ebls_1130.bbls")
+        let root_path = std.path.join(dir, "eblf_1130.root")
+        std.sys.Fs.write(bbls_path, frozen.encode_bbls_v1())?
+        assert load_frozen_epoch_bls_files(dir, epoch) == .Some(frozen.duplicate())
+
+        // Older binary overwrites `ebls_1130.bbls` with `newer` while leaving `eblf_1130.root` at `older` -> rejected!
+        std.sys.Fs.write(bbls_path, derived_new.encode_bbls_v1())?
+        assert load_frozen_epoch_bls_files(dir, epoch).is_none()
+
+        // Restore valid data, then test oversized / corrupt `eblf` marker rejection.
+        save_frozen_epoch_bls_files(dir, epoch, frozen.duplicate())?
+        let oversized_marker: Vec<u8> = Vec.filled(bank.BBLS_FROZEN_LEN + 16u64, 0x41u8)
+        std.sys.Fs.write(root_path, oversized_marker)?
+        assert load_frozen_epoch_bls_files(dir, epoch).is_none()
+
+        // Marker for wrong epoch must be rejected cleanly.
+        let wrong_ep_marker = bank.encode_frozen_bls_marker(epoch + 1u64, frozen.epoch_validator_set_root)
+        std.sys.Fs.write(root_path, wrong_ep_marker)?
+        assert load_frozen_epoch_bls_files(dir, epoch).is_none()
+
+        // Corrupt EBLS envelope version and impossible total_stake < bls_stake must be rejected.
+        save_frozen_epoch_bls_files(dir, epoch, frozen.duplicate())?
+        let bad_ebls = std.bytes.Bytes.new()
+        bad_ebls.push_bytes(EBLS_FILE_MAGIC)
+        bad_ebls.push_byte(99u8) // invalid EBLS version
+        bad_ebls.push_u64_le(frozen.total_stake)
+        bad_ebls.push_u64_le(frozen.total_validators)
+        bad_ebls.push_bytes(frozen.encode_bbls_v1().view_of())
+        std.sys.Fs.write(bbls_path, bad_ebls.into_vec())?
+        assert load_frozen_epoch_bls_files(dir, epoch).is_none()
+
+        let under_stake = std.bytes.Bytes.new()
+        under_stake.push_bytes(EBLS_FILE_MAGIC)
+        under_stake.push_byte(EBLS_FILE_VERSION)
+        under_stake.push_u64_le(1u64) // smaller than bls_stake
+        under_stake.push_u64_le(1u64)
+        under_stake.push_bytes(frozen.encode_bbls_v1().view_of())
+        std.sys.Fs.write(bbls_path, under_stake.into_vec())?
+        assert load_frozen_epoch_bls_files(dir, epoch).is_none()
+
+        // Oversized data file (> MAX_FROZEN_EBLS_FILE_BYTES) is rejected via stat before reading.
+        let oversized_data: Vec<u8> = Vec.filled(MAX_FROZEN_EBLS_FILE_BYTES + 16u64, 0u8)
+        std.sys.Fs.write(bbls_path, oversized_data)?
+        assert load_frozen_epoch_bls_files(dir, epoch).is_none()
+    }
+}
+
+test "leaders bls: epoch-1 rollover fallback, put_frozen_from_manifest, epoch/empty guards, retention cap, and mixed BLS disk coverage" {
+    provide { std.sys.Host } {
+        let v1 = codec.Key { bytes: [0x11u8; 32] }
+        let n1 = codec.Key { bytes: [0x21u8; 32] }
+        let v2 = codec.Key { bytes: [0x12u8; 32] }
+        let n2 = codec.Key { bytes: [0x22u8; 32] }
+        let bls1: [u8; 48] = [0xa1u8; 48]
+        let bls2: [u8; 48] = [0xb2u8; 48]
+
+        // 1. `epoch - 1` vote-stakes rollover fallback (absent `epoch` stakes AND empty `epoch` stakes).
+        let rollover = EpochBlsStore.new()
+        rollover.put_epoch_vote_stakes(1129u64, [(v1, n1, 600u64), (v2, n2, 400u64)])
+        let live: Vec<(codec.Key, codec.StoredAccount)> = [(v1, m7l_vote_v4_account(n1, bls1))]
+
+        let derived_absent = rollover.scan_vote_accounts_for_bls(1130u64, live.view_of(), codec.VOTE_PROGRAM_ID)
+        assert derived_absent.epoch == 1130u64
+        assert derived_absent.validators.len() == 1u64
+        assert derived_absent.validators[0].vote_pubkey == v1
+        assert derived_absent.validators[0].bls_pubkey == bls1
+        assert derived_absent.total_stake == 1_000u64
+        assert derived_absent.bls_stake == 600u64
+        assert derived_absent.total_validators == 2u64
+
+        // Empty `epoch` stakes list also falls back to `epoch - 1`.
+        let rollover_empty = EpochBlsStore.new()
+        rollover_empty.put_epoch_vote_stakes(1129u64, [(v1, n1, 600u64)])
+        rollover_empty.put_epoch_vote_stakes(1130u64, [])
+        let derived_empty = rollover_empty.scan_vote_accounts_for_bls(1130u64, live.view_of(), codec.VOTE_PROGRAM_ID)
+        assert derived_empty.epoch == 1130u64
+        assert derived_empty.validators.len() == 1u64
+        assert derived_empty.validators[0].bls_pubkey == bls1
+
+        // Epoch 0 does not underflow when stakes are absent.
+        let ep0_store = EpochBlsStore.new()
+        let ep0_res = ep0_store.scan_vote_accounts_for_bls(0u64, live.view_of(), codec.VOTE_PROGRAM_ID)
+        assert ep0_res.validators.is_empty()
+
+        // 2. `put_frozen_from_manifest` populates vote stakes + frozen BLS sets for mixed BLS + non-BLS validators.
+        let manifest = bank.BankManifest.empty()
+        manifest.epoch = 1130u64
+        manifest.epoch_stakes.push((1130u64, [
+            bank.EpochVoteStake { vote_pubkey: v1, node_pubkey: n1, stake: 600u64, bls_pubkey: .Some(bls1) },
+            bank.EpochVoteStake { vote_pubkey: v2, node_pubkey: n2, stake: 400u64, bls_pubkey: .None },
+        ]))
+        manifest.epoch_stakes.push((1131u64, [])) // empty epoch skipped cleanly
+
+        let mstore = EpochBlsStore.new()
+        mstore.put_frozen_from_manifest(manifest)
+        let .Some(m_stakes) = mstore.get_epoch_vote_stakes(1130u64) else { assert false; return }
+        assert m_stakes.len() == 2u64
+        assert mstore.get_epoch_vote_stakes(1131u64).is_none()
+        let .Some(m_frozen) = mstore.get_frozen_epoch_bls_set(1130u64) else { assert false; return }
+        assert m_frozen.epoch == 1130u64
+        assert m_frozen.total_stake == 1_000u64
+        assert m_frozen.bls_stake == 600u64
+        assert m_frozen.total_validators == 2u64
+        assert m_frozen.validators.len() == 1u64
+
+        // 3. `set.epoch != epoch` & empty-set rejection MUST NOT clobber existing frozen set.
+        let wrong_epoch_set = collect_epoch_bls_validators(1131u64, [
+            bank.EpochVoteStake { vote_pubkey: v2, node_pubkey: n2, stake: 400u64, bls_pubkey: .Some(bls2) },
+        ])
+        let empty_set = collect_epoch_bls_validators(1130u64, [])
+        mstore.put_frozen_epoch_bls_set(1130u64, wrong_epoch_set.duplicate())
+        mstore.put_frozen_epoch_bls_set(1130u64, empty_set.duplicate())
+        mstore.put_epoch_bls_set(1130u64, wrong_epoch_set)
+        mstore.put_epoch_bls_set(1130u64, empty_set)
+        assert mstore.get_frozen_epoch_bls_set(1130u64) == .Some(m_frozen.duplicate())
+
+        // 4. Disk persistence round-trip preserves mixed BLS + non-BLS `total_stake` & `total_validators`
+        //    (so `blsStakeCoverageBps` stays exact 6000 bps, NOT inflated to 10000!).
+        let dir = "/tmp/blood_m7_leaders_mixed_cov_${std.sys.Clock.now()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        save_frozen_epoch_bls_files(dir, 1130u64, m_frozen.duplicate())?
+        let .Some(reloaded) = load_frozen_epoch_bls_files(dir, 1130u64) else { assert false; return }
+        assert reloaded == m_frozen
+        assert reloaded.total_stake == 1_000u64
+        assert reloaded.bls_stake == 600u64
+        assert reloaded.total_validators == 2u64
+        assert reloaded.validators.len() == 1u64
+        assert (reloaded.bls_stake * 10_000u64) / reloaded.total_stake == 6_000u64
+
+        // Saving mismatched-epoch or empty set fails cleanly.
+        assert (try save_frozen_epoch_bls_files(dir, 1131u64, m_frozen.duplicate())).is_err()
+        assert (try save_frozen_epoch_bls_files(dir, 1130u64, collect_epoch_bls_validators(1130u64, []))).is_err()
+
+        // 5. In-memory retention cap (`MAX_RETAINED_BLS_EPOCHS == 16`) evicts oldest epochs.
+        let capped = EpochBlsStore.new()
+        for ep in 1000u64..1020u64 {
+            let s_ep = collect_epoch_bls_validators(ep, [
+                bank.EpochVoteStake { vote_pubkey: v1, node_pubkey: n1, stake: 100u64, bls_pubkey: .Some(bls1) },
+            ])
+            capped.put_epoch_vote_stakes(ep, [(v1, n1, 100u64)])
+            capped.put_frozen_epoch_bls_set(ep, s_ep)
+        }
+        // Epochs 1000..1003 evicted; 1004..1019 (16 epochs) retained.
+        for ep in 1000u64..1004u64 {
+            assert capped.get_epoch_vote_stakes(ep).is_none()
+            assert capped.get_frozen_epoch_bls_set(ep).is_none()
+        }
+        for ep in 1004u64..1020u64 {
+            assert capped.get_epoch_vote_stakes(ep).is_some()
+            assert capped.get_frozen_epoch_bls_set(ep).is_some()
+        }
+    }
+}

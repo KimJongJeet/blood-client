@@ -1,0 +1,204 @@
+namespace codec
+
+test "codec interface skeleton compiles" {
+    let k = Key.zero()
+    assert k.bytes[0] == 0
+    assert normalize_rent_epoch(0) == std.u64.MAX
+    assert normalize_rent_epoch(42) == 42
+    assert normalize_rent_epoch(std.u64.MAX) == std.u64.MAX
+}
+
+test "all well-known Solana program and sysvar constants match canonical Base58" {
+    let cases: Vec<(Key, str)> = [
+        (SYSTEM_PROGRAM_ID, "11111111111111111111111111111111"),
+        (SPL_TOKEN_PROGRAM_ID, "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+        (TOKEN_2022_PROGRAM_ID, "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"),
+        (VOTE_PROGRAM_ID, "Vote111111111111111111111111111111111111111"),
+        (STAKE_PROGRAM_ID, "Stake11111111111111111111111111111111111111"),
+        (STAKE_CONFIG_PROGRAM_ID, "StakeConfig11111111111111111111111111111111"),
+        (COMPUTE_BUDGET_PROGRAM_ID, "ComputeBudget111111111111111111111111111111"),
+        (ALT_PROGRAM_ID, "AddressLookupTab1e1111111111111111111111111"),
+        (MEMO_V1_PROGRAM_ID, "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo"),
+        (MEMO_V2_PROGRAM_ID, "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"),
+        (WRAPPED_SOL_MINT, "So11111111111111111111111111111111111111112"),
+        (INCINERATOR_ID, "1nc1nerator11111111111111111111111111111111"),
+        (NATIVE_LOADER, "NativeLoader1111111111111111111111111111111"),
+        (BPF_LOADER_1, "BPFLoader1111111111111111111111111111111111"),
+        (BPF_LOADER_2, "BPFLoader2111111111111111111111111111111111"),
+        (BPF_LOADER_UPGRADEABLE, "BPFLoaderUpgradeab1e11111111111111111111111"),
+        (LOADER_V4, "LoaderV411111111111111111111111111111111111"),
+        (SECP256K1_PROGRAM_ID, "KeccakSecp256k11111111111111111111111111111"),
+        (ED25519_PROGRAM_ID, "Ed25519SigVerify111111111111111111111111111"),
+        (SECP256R1_PROGRAM_ID, "Secp256r1SigVerify1111111111111111111111111"),
+        (CONFIG_PROGRAM_ID, "Config1111111111111111111111111111111111111"),
+        (FEATURE_PROGRAM_ID, "Feature111111111111111111111111111111111111"),
+        (ZK_ELGAMAL_PROOF_PROGRAM_ID, "ZkE1Gama1Proof11111111111111111111111111111"),
+        (ZK_TOKEN_PROOF_PROGRAM_ID, "ZkTokenProof1111111111111111111111111111111"),
+        (SYSVAR_OWNER_ID, "Sysvar1111111111111111111111111111111111111"),
+        (SYSVAR_CLOCK_ID, "SysvarC1ock11111111111111111111111111111111"),
+        (SYSVAR_RENT_ID, "SysvarRent111111111111111111111111111111111"),
+        (SYSVAR_EPOCH_SCHEDULE_ID, "SysvarEpochSchedu1e111111111111111111111111"),
+        (SYSVAR_SLOT_HASHES_ID, "SysvarS1otHashes111111111111111111111111111"),
+        (SYSVAR_SLOT_HISTORY_ID, "SysvarS1otHistory11111111111111111111111111"),
+        (SYSVAR_RECENT_BLOCKHASHES_ID, "SysvarRecentB1ockHashes11111111111111111111"),
+        (SYSVAR_STAKE_HISTORY_ID, "SysvarStakeHistory1111111111111111111111111"),
+        (SYSVAR_EPOCH_REWARDS_ID, "SysvarEpochRewards1111111111111111111111111"),
+        (SYSVAR_LAST_RESTART_SLOT_ID, "SysvarLastRestartS1ot1111111111111111111111"),
+        (SYSVAR_INSTRUCTIONS_ID, "Sysvar1nstructions1111111111111111111111111"),
+        (SYSVAR_FEES_ID, "SysvarFees111111111111111111111111111111111"),
+        (SYSVAR_REWARDS_ID, "SysvarRewards111111111111111111111111111111"),
+    ]
+    for pair in cases {
+        let k = pair.0
+        let expected = pair.1
+        assert key_to_base58(k) == expected
+        let decoded = try key_from_base58(expected)
+        assert decoded == .Ok(k)
+    }
+
+    assert RESERVED_KEYS.len() == 31
+    for rk in RESERVED_KEYS {
+        assert is_reserved_key(rk)
+    }
+    assert !is_reserved_key(SPL_TOKEN_PROGRAM_ID)
+    assert !is_reserved_key(TOKEN_2022_PROGRAM_ID)
+    assert !is_reserved_key(WRAPPED_SOL_MINT)
+    assert !is_reserved_key(INCINERATOR_ID)
+
+    assert is_native_program(SYSTEM_PROGRAM_ID)
+    assert is_native_program(COMPUTE_BUDGET_PROGRAM_ID)
+    assert is_native_program(VOTE_PROGRAM_ID)
+    assert is_native_program(BPF_LOADER_UPGRADEABLE)
+    assert !is_native_program(SPL_TOKEN_PROGRAM_ID)
+    assert !is_native_program(SECP256R1_PROGRAM_ID)
+
+    assert is_bpf_loader(BPF_LOADER_1)
+    assert is_bpf_loader(BPF_LOADER_2)
+    assert is_bpf_loader(BPF_LOADER_UPGRADEABLE)
+    assert is_bpf_loader(LOADER_V4)
+    assert !is_bpf_loader(NATIVE_LOADER)
+
+    assert is_precompile_program(ED25519_PROGRAM_ID)
+    assert is_precompile_program(SECP256K1_PROGRAM_ID)
+    assert is_precompile_program(SECP256R1_PROGRAM_ID)
+    assert !is_precompile_program(SYSTEM_PROGRAM_ID)
+}
+
+test "parse_rent_sysvar and Rent.minimum_balance match mainnet and legacy sysvars" {
+    // Current mainnet: 2_575 lamports/byte, times = 1.0, burn_percent = 50
+    let mainnet_buf = std.bytes.Bytes.new()
+    mainnet_buf.push_u64_le(2_575u64)
+    mainnet_buf.push_u64_le(std.f64.to_bits(1.0))
+    mainnet_buf.push_byte(50u8)
+    let .Some(mainnet) = parse_rent_sysvar(mainnet_buf.view_of()) else { assert false; return }
+    assert mainnet.lamports_per_byte == 2_575u64
+    assert mainnet.times == 1.0
+    assert mainnet.minimum_balance(0) == 329_600u64
+    assert mainnet.minimum_balance(165) == 754_475u64
+    assert mainnet.minimum_balance(415) == 1_398_225u64
+    assert mainnet.minimum_balance(std.u64.MAX) == std.u64.MAX
+
+    // Historical two-year rent: 3_480 lamports/byte, times = 2.0
+    let legacy_buf = std.bytes.Bytes.new()
+    legacy_buf.push_u64_le(3_480u64)
+    legacy_buf.push_u64_le(std.f64.to_bits(2.0))
+    legacy_buf.push_byte(50u8)
+    let .Some(legacy) = parse_rent_sysvar(legacy_buf.view_of()) else { assert false; return }
+    assert legacy.minimum_balance(165) == 2_039_280u64
+
+    // Reject truncated, zero price, zero/negative/NaN/Inf times
+    assert parse_rent_sysvar([]) is .None
+    assert parse_rent_sysvar(legacy_buf.view_range(0, 15)) is .None
+
+    let zero_price = std.bytes.Bytes.zeroed(17)
+    assert parse_rent_sysvar(zero_price.view_of()) is .None
+
+    let bad_nan = std.bytes.Bytes.new()
+    bad_nan.push_u64_le(2_575u64)
+    bad_nan.push_u64_le(0x7ff8_0000_0000_0000u64)
+    assert parse_rent_sysvar(bad_nan.view_of()) is .None
+
+    let bad_inf = std.bytes.Bytes.new()
+    bad_inf.push_u64_le(2_575u64)
+    bad_inf.push_u64_le(0x7ff0_0000_0000_0000u64)
+    assert parse_rent_sysvar(bad_inf.view_of()) is .None
+
+    let bad_neg = std.bytes.Bytes.new()
+    bad_neg.push_u64_le(2_575u64)
+    bad_neg.push_u64_le(std.f64.to_bits(-1.0))
+    assert parse_rent_sysvar(bad_neg.view_of()) is .None
+}
+
+test "parse_token_account_meta handles SPL Token, Token-2022, optional fields, and rejections" {
+    let mint = Key { bytes: [0x11u8; 32] }
+    let wallet = Key { bytes: [0x22u8; 32] }
+    let del = Key { bytes: [0x33u8; 32] }
+    let closer = Key { bytes: [0x44u8; 32] }
+
+    let buf = std.bytes.Bytes.zeroed(165)
+    buf.copy_from_slice(0, mint.bytes[0..32], 0, 32)
+    buf.copy_from_slice(32, wallet.bytes[0..32], 0, 32)
+    buf.put_u64_le(64, 123_456_789u64)
+    buf.put_u32_le(72, 1u32)
+    buf.copy_from_slice(76, del.bytes[0..32], 0, 32)
+    buf.set(108, 1u8) // Initialized
+    buf.put_u32_le(109, 1u32)
+    buf.put_u64_le(113, 2_039_280u64)
+    buf.put_u64_le(121, 50_000u64)
+    buf.put_u32_le(129, 1u32)
+    buf.copy_from_slice(133, closer.bytes[0..32], 0, 32)
+
+    let .Some(meta) = parse_token_account_meta(SPL_TOKEN_PROGRAM_ID, buf.view_of()) else { assert false; return }
+    assert meta.mint == mint
+    assert meta.owner == wallet
+    assert meta.amount == 123_456_789u64
+    assert meta.delegate == .Some(del)
+    assert meta.state == 1u8
+    assert meta.is_native == .Some(2_039_280u64)
+    assert meta.delegated_amount == 50_000u64
+    assert meta.close_authority == .Some(closer)
+    assert meta.program_tag == TOKEN_PROGRAM_TAG_SPL
+
+    // Frozen state (2) and absent COptions
+    buf.put_u32_le(72, 0u32)
+    buf.set(108, 2u8)
+    buf.put_u32_le(109, 0u32)
+    buf.put_u32_le(129, 0u32)
+    let .Some(frozen) = parse_token_account_meta(SPL_TOKEN_PROGRAM_ID, buf.view_of()) else { assert false; return }
+    assert frozen.state == 2u8
+    assert frozen.delegate is .None
+    assert frozen.is_native is .None
+    assert frozen.close_authority is .None
+
+    // Uninitialized (0) and invalid state (3) rejected
+    buf.set(108, 0u8)
+    assert parse_token_account_meta(SPL_TOKEN_PROGRAM_ID, buf.view_of()) is .None
+    buf.set(108, 3u8)
+    assert parse_token_account_meta(SPL_TOKEN_PROGRAM_ID, buf.view_of()) is .None
+
+    // Invalid COption tag rejected (e.g. 355-byte Multisig)
+    buf.set(108, 1u8)
+    buf.put_u32_le(72, 2u32)
+    assert parse_token_account_meta(SPL_TOKEN_PROGRAM_ID, buf.view_of()) is .None
+    buf.put_u32_le(72, 0u32)
+    buf.put_u32_le(109, 99u32)
+    assert parse_token_account_meta(SPL_TOKEN_PROGRAM_ID, buf.view_of()) is .None
+    buf.put_u32_le(109, 0u32)
+    buf.put_u32_le(129, 5u32)
+    assert parse_token_account_meta(SPL_TOKEN_PROGRAM_ID, buf.view_of()) is .None
+    buf.put_u32_le(129, 0u32)
+
+    // Token-2022 with TLV AccountType::Account (2) accepted; AccountType::Mint (1) rejected
+    let t22 = std.bytes.Bytes.zeroed(170)
+    t22.copy_from_slice(0, buf.view_of(), 0, 165)
+    t22.set(165, 2u8)
+    let .Some(m22) = parse_token_account_meta(TOKEN_2022_PROGRAM_ID, t22.view_of()) else { assert false; return }
+    assert m22.program_tag == TOKEN_PROGRAM_TAG_2022
+    t22.set(165, 1u8)
+    assert parse_token_account_meta(TOKEN_2022_PROGRAM_ID, t22.view_of()) is .None
+
+    // Non-token owner and short data rejected
+    assert parse_token_account_meta(SYSTEM_PROGRAM_ID, buf.view_of()) is .None
+    let short = std.bytes.Bytes.zeroed(82)
+    assert parse_token_account_meta(SPL_TOKEN_PROGRAM_ID, short.view_of()) is .None
+}

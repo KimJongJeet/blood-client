@@ -1,0 +1,171 @@
+/// `simulateTransaction`, `simulateBundle`, `sendTransaction` preflight/routing, and Jito bundles.
+namespace send
+
+pub const ERR_PARSE_ERROR: i64 = -32700
+pub const ERR_INVALID_REQUEST: i64 = -32600
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601
+pub const ERR_INVALID_PARAMS: i64 = -32602
+pub const ERR_INTERNAL_ERROR: i64 = -32603
+pub const ERR_SERVER_ERROR: i64 = -32000
+pub const ERR_SEND_PREFLIGHT: i64 = -32002
+pub const ERR_SIG_VERIFY_FAILED: i64 = -32003
+pub const ERR_ACCOUNT_STALE: i64 = -32016
+pub const MAX_BUNDLE_TXS: u64 = 5
+pub const MAX_BUNDLE_STATUS_IDS: u64 = 5
+
+pub struct SendError {
+    pub code: i64
+    pub message: str
+    pub data: Option<codec.JsonValue>
+}
+
+pub struct SendConfig {
+    pub node_url: str
+    pub send_key: str
+    pub jito_uuid: str
+    pub svm_bin: str
+}
+
+pub fn SendConfig.empty() -> SendConfig {
+    SendConfig { node_url: "", send_key: "", jito_uuid: "", svm_bin: "" }
+}
+
+pub fn SendConfig.duplicate(c: SendConfig) -> SendConfig {
+    SendConfig {
+        node_url: c.node_url.clone(),
+        send_key: c.send_key.clone(),
+        jito_uuid: c.jito_uuid.clone(),
+        svm_bin: c.svm_bin.clone(),
+    }
+}
+
+/// Stateful send/simulate/Jito dispatch engine holding the configured `JitoRelay`,
+/// `BundleTracker`, `TipFloorOracle`, and optional `LocalChainView`.
+pub struct SendEngine {
+    pub cfg: SendConfig
+    pub relay: JitoRelay
+    pub tracker: BundleTracker
+    pub tip_oracle: TipFloorOracle
+    pub local_chain: Option<LocalChainView>
+}
+
+pub fn SendEngine.new(cfg: SendConfig, move relay: JitoRelay) -> SendEngine {
+    SendEngine {
+        cfg: cfg.duplicate(),
+        relay: move relay,
+        tracker: BundleTracker.new(MAX_TRACKED_BUNDLES),
+        tip_oracle: TipFloorOracle.new(1024),
+        local_chain: .None,
+    }
+}
+
+pub fn SendEngine.from_config(cfg: SendConfig) -> SendEngine {
+    let relay = JitoRelay.from_send_config(cfg)
+    SendEngine.new(cfg, move relay)
+}
+
+/// Whether an answer needs the engine, the node or Jito. Those take their time, up to ten seconds for a region that does not answer.
+pub fn asks_the_network(method: str) -> bool {
+    method != "getTipAccounts" && method != "getTipFloor"
+}
+
+/// The engine for one request, with what is known of the chain. The copy is made under the lock and the network is asked without it: whoever
+/// waits for a slow region waits alone. What the request finds out goes back with `learn`.
+pub fn SendEngine.for_one_request(mut engine: SendEngine, method: str, move local: LocalChainView) -> SendEngine {
+    let tracker = BundleTracker.new(engine.tracker.cap)
+    if method == "getBundleStatuses" {
+        for entry in engine.tracker.entries {
+            let sigs: Vec<str> = Vec.with_capacity(entry.1.len())
+            for s in entry.1 { sigs.push(s.clone()) }
+            tracker.entries.push((entry.0.clone(), move sigs))
+        }
+    }
+    SendEngine {
+        cfg: engine.cfg.duplicate(),
+        relay: engine.relay.for_one_request(),
+        tracker: move tracker,
+        tip_oracle: TipFloorOracle.new(1),
+        local_chain: .Some(move local),
+    }
+}
+
+/// What a request has found out: how the regions answer, and which bundles it has sent.
+pub fn SendEngine.learn(mut engine: SendEngine, one: SendEngine) {
+    engine.relay.learn(one.relay)
+    for entry in one.tracker.entries {
+        if engine.tracker.get(entry.0) is .None {
+            let sigs: Vec<str> = Vec.with_capacity(entry.1.len())
+            for s in entry.1 { sigs.push(s.clone()) }
+            engine.tracker.track(entry.0, move sigs)
+        }
+    }
+}
+
+/// The signature of the transaction that these parameters of `sendTransaction` bring. `None` if they bring no whole one: the method itself says why.
+pub fn first_signature(params: codec.JsonValue) -> Option<codec.Signature> {
+    let .Some(encoded) = json_arr_get(params, 0) else { return .None }
+    let .Some(text) = encoded.as_str() else { return .None }
+    let encoding: str = match json_arr_get(params, 1) {
+        .Some(cfg) => match try parse_opt_tx_encoding(.Some(move cfg)) { .Ok(e) => e ?? "base64", .Err(_) => return .None },
+        .None => "base64",
+    }
+    let .Ok(wire) = try decode_tx_wire(text.trim(), .Some(move encoding)) else { return .None }
+    match try extract_first_tx_signature(wire.view_of()) { .Ok(sig) => .Some(sig), .Err(_) => .None }
+}
+
+/// Dispatches all 9 send / simulate / Jito JSON-RPC methods, returning `RpcMethodOutput`
+/// (clean `result` + optional sibling `blood` metadata object + `source` label).
+pub fn SendEngine.dispatch(
+    mut engine: SendEngine,
+    method: str,
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+    now_ms: u64,
+) -> RpcMethodOutput needs { std.sys.Fs, std.sys.Net } fails { SendError } {
+    if method == "sendTransaction" {
+        return send_transaction(params, engine.cfg, mut engine.relay, mut engine.tracker, store, exact, engine.local_chain, now_ms)?
+    }
+    if method == "simulateTransaction" {
+        return simulate_transaction(params, engine.cfg, store, exact, engine.local_chain)?
+    }
+    if method == "simulateBundle" {
+        return simulate_bundle(params, engine.cfg, store, exact, engine.local_chain)?
+    }
+    if method == "sendBundle" {
+        return handle_rpc_send_bundle(params, mut engine.relay, mut engine.tracker, now_ms)?
+    }
+    if method == "sendJitoTransaction" {
+        return handle_rpc_send_jito_transaction(params, mut engine.relay, mut engine.tracker, now_ms)?
+    }
+    if method == "getBundleStatuses" {
+        return handle_rpc_get_bundle_statuses(params, mut engine.relay, engine.tracker, engine.local_chain, now_ms)?
+    }
+    if method == "getInflightBundleStatuses" {
+        return handle_rpc_get_inflight_bundle_statuses(params, mut engine.relay, now_ms)?
+    }
+    if method == "getTipAccounts" {
+        return handle_rpc_get_tip_accounts()
+    }
+    if method == "getTipFloor" {
+        let fallback_slot = match engine.local_chain {
+            .Some(lv) => if lv.tip_slot > exact.tip_slot { lv.tip_slot } else { exact.tip_slot },
+            .None => exact.tip_slot,
+        }
+        return handle_rpc_get_tip_floor(engine.tip_oracle, fallback_slot)
+    }
+    fail SendError { code: ERR_METHOD_NOT_FOUND, message: "Method not found: $method", data: .None }
+}
+
+/// Top-level JSON-RPC dispatcher preserving the package interface signature.
+pub fn dispatch_send_method(
+    method: str,
+    params: codec.JsonValue,
+    cfg: SendConfig,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+) -> codec.JsonValue needs { std.sys.Fs, std.sys.Net } fails { SendError } {
+    let engine = SendEngine.from_config(cfg)
+    let out = engine.dispatch(method, params, store, exact, 1u64)?
+    out.result
+}

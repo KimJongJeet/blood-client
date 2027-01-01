@@ -1,0 +1,711 @@
+namespace state_app
+
+// Who holds a coin: its token accounts, put together by owner.
+//
+// The index by mint has the amount of every token account, and the accounts themselves say whose they are. That nobody is missing shows in
+// the sum: what all accounts have together is the supply of the mint. The fees that a mint of Token-2022 can take stay in the accounts that
+// got the coins, and nobody holds them.
+//
+// What lies in a pool, in a lock or at a dead address is held by nobody, so it does not count among the holders. Some of these show by the
+// program that their account belongs to, others are known by their address, and the vaults of the rest are named in the accounts of their
+// program.
+
+/// So many token accounts with something in them are counted, the largest first.
+const MOST_COUNTED: u64 = 1_000_000u64
+/// Fees can lie in empty accounts. If the sum is not the supply, up to so many accounts of a coin are looked at for them.
+const MOST_CHECKED: u64 = 100_000u64
+/// Of so many owners that nobody has a key for the accounts are read, the largest first. Those behind hold next to nothing.
+const MOST_ASKED: u64 = 20_000u64
+/// The accounts are read by so many threads, and by one if there are only a few.
+const HELD_READERS: u64 = 64u64
+const HELD_FOR_ONE_READER: u64 = 512u64
+const HELD_AT_ONCE: u64 = 2_048u64
+/// The year 10000. A lock that ends later has no end.
+const NEVER: u64 = 253_402_300_800u64
+/// How much the first so many holders have together is part of a count.
+const TOP: [u64; 4] = [10u64, 50u64, 100u64, 1_000u64]
+
+const STREAMFLOW: str = "strmRqUCoQUgGUan5YhzUZa6KqdzwX5L6FpUxfmKg5m"
+const JUPITER_LOCK: str = "LocpQgucEQHbqNABEYvBvwoxCPsSbG91A1QaQhQQqjn"
+const TOKEN_VESTING: str = "vesFcnNXtfS9JMtspbe9SkMJiRiSPwsywuWMjYwxQ2K"
+const OUR_AMM: str = "PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm"
+const PUMP_FEES: str = "pump.fun fees"
+/// Where the contracts that hold the locked coins themselves have the mint.
+const LOCKED_MINT: u64 = 40u64
+
+@derive(Copy, Eq)
+pub enum HolderKind {
+    Wallet
+    Pool
+    Locked
+    Burned
+    /// It belongs to a program that we do not know, or nobody can have a key for it.
+    Program
+}
+
+pub fn holder_kind_name(kind: HolderKind) -> str {
+    match kind {
+        .Wallet => "wallet",
+        .Pool => "pool",
+        .Locked => "locked",
+        .Burned => "burned",
+        .Program => "program",
+    }
+}
+
+/// A pool, a lock or a dead end, and who else has a name. An owner is this one if it is its address, or if its account belongs to this program
+/// and begins with these eight bytes. Only the program itself can have written them, so nobody makes his own address look like a pool by giving
+/// its account away.
+pub struct KnownOwner {
+    pub address: codec.Key
+    pub begins: u64
+    pub kind: HolderKind
+    pub name: str
+}
+
+priv fn known_one(mut out: Vec<KnownOwner>, address: str, begins: u64, kind: HolderKind, name: str) {
+    if (try codec.key_from_base58(address)) is .Ok(key) {
+        out.push(KnownOwner { address: key, begins, kind, name: name.clone() })
+    }
+}
+
+pub fn known_owners() -> Vec<KnownOwner> {
+    let out: Vec<KnownOwner> = Vec.with_capacity(48u64)
+    known_one(mut out, "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", 0x17b7f83760d8ac60u64, .Pool, "pump.fun")
+    known_one(mut out, "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA", 0xf19a6d0411b16dbcu64, .Pool, "PumpSwap")
+    known_one(mut out, "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK", 0xf7ede3f5d7c3de46u64, .Pool, "Raydium CLMM")
+    known_one(mut out, "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo", 0x210b3162b565b10du64, .Pool, "Meteora DLMM")
+    // The coins of these pools lie in vaults that have a program of their own.
+    known_one(mut out, "24Uqj9JCLxUeoC3hGfh5W3s9FM9uCHDS2SG3LYwBpyTi", 0xd308e82b02987577u64, .Pool, "Meteora DAMM v1")
+    known_one(mut out, "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc", 0x3f95d10ce1806309u64, .Pool, "Orca Whirlpool")
+    known_one(mut out, "MoonCVVNZFSYkqNXP6bxHLPL6QQJiMagDL3qcqUQTrG", 0x085b531c84d8f816u64, .Pool, "Moonshot")
+    known_one(mut out, JUPITER_LOCK, 0xf477b704497487c3u64, .Locked, "Jupiter Lock")
+    known_one(mut out, TOKEN_VESTING, 0x6495428a5fc880f1u64, .Locked, "Token vesting")
+    known_one(mut out, "magnaSHyv8zzKJJmr8NSz5JXmtdGDTTFPEADmvNAwbj", 0xada3caff2008dbf1u64, .Locked, "Magna")
+    // Each of these signs for all pools of its program.
+    known_one(mut out, "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1", 0u64, .Pool, "Raydium AMM v4")
+    known_one(mut out, "GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL", 0u64, .Pool, "Raydium CPMM")
+    known_one(mut out, "WLHv2UAZm6z4KyaaELi5pjdbJh6RESMva1Rnn8pJVVh", 0u64, .Pool, "Raydium LaunchLab")
+    known_one(mut out, "HLnpSz9h2S4hiLQ43rnSD9XkcUThA7B8hQMKmDaiTLcC", 0u64, .Pool, "Meteora DAMM v2")
+    known_one(mut out, "FhVo3mqL8PW5pH5U2CN4XE33DokiyZnUwuGpH2hmHLuM", 0u64, .Pool, "Meteora DBC")
+    // And this one for the locked shares of the pools of CPMM.
+    known_one(mut out, "3f7GcQFG397GAaEnv51zR6tsTVihYRydnydDD1cXekxH", 0u64, .Locked, "Raydium Lock")
+    // The owners of these are found by the vaults of their programs.
+    known_one(mut out, OUR_AMM, 0u64, .Pool, "Blood AMM")
+    known_one(mut out, STREAMFLOW, 0u64, .Locked, "Streamflow")
+    known_one(mut out, "1nc1nerator11111111111111111111111111111111", 0u64, .Burned, "Incinerator")
+    // Nobody signs for it.
+    known_one(mut out, "11111111111111111111111111111111", 0u64, .Burned, "System Program")
+    // pump.fun gets its fees in the coin that others are paired with. These can be sold, so they count as holders.
+    known_one(mut out, "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ", 0x99a64790b3bd89fbu64, .Program, PUMP_FEES)
+    let receivers: [str; 17] = [
+        "CebN5WGQ4jvEPvsVU4EoHEpgzq1VV7AbicfhtW4xC9iM", "62qc2CNXwrYqQScmEdiZFFAnJR262PxWEuNQtxfafNgV", "7VtfL8fvgNfhz17qKRMjzQEXgbdpnHHHQRh54R9jP2RJ",
+        "7hTckgnGnLQR6sdH7YkqFTAA7VwTfYFaZ6EhEsU3saCX", "9rPYyANsfQZw3DnDmKE3YCQF5E8oD89UXoHn9JFEhJUz", "AVmoTthdrX6tKt4nDjco2D775W2YK3sDhxPcMmzUAmTY",
+        "FWsW1xNtWscwNmKv6wVsU1iTzRN6wmmk3MjxRP5tT7hz", "G5UZAVbAf46s7cKWoyKu8kYTip9DGTpbLZ2qa9Aq69dP", "JCRGumoE9Qi5BBgULTgdgTLjSgkCMSbF62ZZfGs84JeU",
+        "2aSWZ3QXsNLVVBr1UB1HxSw7sqMRR2pv2qa5ohsTi5Gp", "3Mqk6qHEj7r3TFNFYjCP85a5venbp2mefYQTSKVVchBC", "A3cm36KqisUXVTSRCK6VQ7kvXLene4gsbQedhcd5MujQ",
+        "BWNNnhN6id5j71h5wfkzmXjnV2fgF9zA61FqGJJjnakw", "DrcDxWxLi3i7Yd7cTyCyd44DE7pwS9BvFxSsPx1c7XTv", "EAN7utdjyxhKVaqA69DRyxW5ffBhnidRZfifmfhwUgPm",
+        "Eh7hTLi6iMbT55jAEYVgtN5QaSb6z9Ytzwxs2LGG5qg4", "Fso3Ggq2Um1pQT6Uzq8wDicgRh62vANYZUT8uqJd2fXh",
+    ]
+    for one in receivers {
+        known_one(mut out, one, 0u64, .Program, PUMP_FEES)
+    }
+    out
+}
+
+/// What an owner is: `WALLET`, `PROGRAM`, or behind these the place of a known one.
+const WALLET: u8 = 0u8
+const PROGRAM: u8 = 1u8
+const KNOWN_FROM: u8 = 2u8
+
+priv fn kind_of(what: u8, known: [KnownOwner]) -> HolderKind {
+    if what == WALLET { return .Wallet }
+    if what == PROGRAM { return .Program }
+    known[(what - KNOWN_FROM).to_u64()].kind
+}
+
+priv fn name_of(what: u8, known: [KnownOwner]) -> Option<str> {
+    if what < KNOWN_FROM { return .None }
+    .Some(known[(what - KNOWN_FROM).to_u64()].name.clone())
+}
+
+priv fn known_place(address: codec.Key, known: [KnownOwner]) -> Option<u8> {
+    for i in 0u64..known.len() {
+        if known[i].address == address {
+            return .Some(KNOWN_FROM + i.to_u8())
+        }
+    }
+    .None
+}
+
+priv fn known_place_of(address: str, known: [KnownOwner]) -> Option<u8> {
+    match try codec.key_from_base58(address) {
+        .Ok(key) => known_place(key, known),
+        .Err(_) => .None,
+    }
+}
+
+/// What an address is that nobody has a key for, by its account.
+priv fn what_by_account(account: codec.StoredAccount, known: [KnownOwner]) -> u8 {
+    if account.data.len() >= 8u64 {
+        let begins = std.bytes.load_u64_be(account.data.view_of(), 0u64)
+        if begins != 0u64 {
+            for i in 0u64..known.len() {
+                if known[i].begins == begins && known[i].address == account.owner {
+                    return KNOWN_FROM + i.to_u8()
+                }
+            }
+        }
+    }
+    PROGRAM
+}
+
+/// What an address is that somebody can have a key for. It is never a pool, whatever its account says: who has the key can send away what it
+/// holds.
+priv fn what_with_key(account: Option<codec.StoredAccount>) -> u8 {
+    if account is .Some(row) && row.lamports > 0u64 && row.owner != codec.SYSTEM_PROGRAM_ID {
+        return PROGRAM
+    }
+    WALLET
+}
+
+/// What an address is that holds nothing.
+priv fn what_is(address: codec.Key, account: Option<codec.StoredAccount>, known: [KnownOwner]) -> u8 {
+    if known_place(address, known) is .Some(what) { return what }
+    if hash.is_on_curve(address.bytes) { return what_with_key(account) }
+    if account is .Some(row) && row.lamports > 0u64 { return what_by_account(row, known) }
+    PROGRAM
+}
+
+/// What the contract of a lock says. Times are in seconds.
+@derive(Copy, Eq)
+pub struct LockTerms {
+    pub contract: codec.Key
+    /// When the first coins become free, and when the last ones do. `.None` if that has no end or nobody knows it.
+    pub from: Option<u64>
+    pub until: Option<u64>
+    /// Whether the sender or the recipient can end it before. `.None` if we do not know where that stands.
+    pub cancelable: Option<bool>
+}
+
+priv fn number_at(data: [u8], at: u64) -> Option<u64> {
+    if at + 8u64 > data.len() { return .None }
+    .Some(std.bytes.load_u64_le(data, at))
+}
+
+priv fn flag_at(data: [u8], at: u64) -> Option<bool> {
+    if at >= data.len() { return .None }
+    .Some(data[at] != 0u8)
+}
+
+/// `.None` if we cannot read the contracts of this program. The places are right: by them nobody has taken more than was free, in a thousand
+/// contracts of each program.
+pub fn lock_terms(contract: codec.Key, account: codec.StoredAccount) -> Option<LockTerms> {
+    let data = account.data.view_of()
+    let program = codec.key_to_base58(account.owner)
+    let canceled: u64 = 0u64
+    let from: u64 = 0u64
+    let until: u64 = 0u64
+    let cancelable: Option<bool> = .None
+    if program == STREAMFLOW {
+        let .Some(ended) = number_at(data, 25u64) else { return .None }
+        let .Some(end) = number_at(data, 33u64) else { return .None }
+        let .Some(start) = number_at(data, 409u64) else { return .None }
+        let .Some(period) = number_at(data, 425u64) else { return .None }
+        let .Some(cliff) = number_at(data, 441u64) else { return .None }
+        let .Some(at_cliff) = number_at(data, 449u64) else { return .None }
+        let .Some(by_sender) = flag_at(data, 457u64) else { return .None }
+        let .Some(by_recipient) = flag_at(data, 458u64) else { return .None }
+        let .Some(with_new_rate) = flag_at(data, 540u64) else { return .None }
+        let .Some(paused_at) = number_at(data, 672u64) else { return .None }
+        let .Some(paused_for) = number_at(data, 680u64) else { return .None }
+        let begin = std.num.max(start, cliff)
+        canceled = ended
+        from = if at_cliff > 0u64 { begin } else { begin.saturating_add(period) }
+        // Nobody knows how long a break takes.
+        until = if paused_at > 0u64 || paused_for > 0u64 { NEVER } else { end }
+        // Whoever can change the rate can free everything at once.
+        cancelable = .Some(by_sender || by_recipient || with_new_rate)
+    } else if program == JUPITER_LOCK {
+        let .Some(by_whom) = flag_at(data, 138u64) else { return .None }
+        let .Some(ended) = number_at(data, 200u64) else { return .None }
+        let .Some(cliff) = number_at(data, 144u64) else { return .None }
+        let .Some(period) = number_at(data, 152u64) else { return .None }
+        let .Some(at_cliff) = number_at(data, 160u64) else { return .None }
+        let .Some(per_period) = number_at(data, 168u64) else { return .None }
+        let .Some(periods) = number_at(data, 176u64) else { return .None }
+        canceled = ended
+        from = if at_cliff > 0u64 { cliff } else { cliff.saturating_add(period) }
+        until = cliff.saturating_add(period.saturating_mul(if per_period > 0u64 { periods } else { 0u64 }))
+        cancelable = .Some(by_whom)
+    } else if program == TOKEN_VESTING {
+        // If the coins become free in parts, the time of the first one stands behind the number of parts.
+        let .Some(end) = number_at(data, 88u64) else { return .None }
+        if data.len() < 100u64 { return .None }
+        until = end
+        from = end
+        if std.bytes.load_u32_le(data, 96u64) != 0u32 {
+            let .Some(first) = number_at(data, 100u64) else { return .None }
+            from = first
+        }
+    } else {
+        return .None
+    }
+    if canceled > 0u64 {
+        from = canceled
+        until = canceled
+    } else {
+        from = std.num.min(from, until)
+    }
+    let has_end = until < NEVER
+    .Some(LockTerms {
+        contract,
+        from: if has_end { .Some(from) } else { .None },
+        until: if has_end { .Some(until) } else { .None },
+        cancelable,
+    })
+}
+
+/// The largest come first, and of two with the same amount the one with the lower address.
+@derive(Copy, Eq)
+pub struct Holder {
+    pub owner: codec.Key
+    /// In all of its token accounts together.
+    pub amount: u64
+    /// So many of them have something in them.
+    pub accounts: u32
+    pub what: u8
+}
+
+priv fn holder_order(amount: u64, owner: codec.Key, other_amount: u64, other: codec.Key) -> std.Ordering {
+    if amount > other_amount { return .Less }
+    if amount < other_amount { return .Greater }
+    std.bytes.cmp(owner.bytes, other.bytes)
+}
+
+/// The owners of a coin at one slot.
+pub struct HolderCount {
+    pub slot: u64
+    pub decimals: u8
+    pub supply: u64
+    /// Whether nobody is missing and every amount is right: together they are the supply.
+    pub complete: bool
+    /// Set if there are more token accounts than these, all of them smaller. They are not counted.
+    pub stopped_at: Option<u64>
+    /// All token accounts, the empty ones too. `.None` if there are too many.
+    pub accounts: Option<u64>
+    /// All that have something, pools and locks too.
+    pub owners: Vec<Holder>
+    /// The places of those that are no holders: pools, locks and dead ends.
+    pub aside: Vec<u64>
+    /// What the contracts of the locks say, by the owner of the locked coins.
+    pub terms: Map<codec.Key, LockTerms>
+    pub top: [u64; 4]
+    pub pools: u64
+    pub locked: u64
+    pub burned: u64
+    /// Fees of the coin itself that nobody has collected yet.
+    pub withheld: u64
+    /// So much of the supply is in none of the accounts that were counted.
+    pub missing: u64
+}
+
+pub fn HolderCount.holders(c: HolderCount) -> u64 { c.owners.len() - c.aside.len() }
+
+/// How many of those that are no holders stand before this place, and whether it is one of them.
+priv fn aside_before(aside: [u64], place: u64) -> (u64, bool) {
+    let lo: u64 = 0u64
+    let hi: u64 = aside.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if aside[mid] < place { lo = mid + 1u64 } else { hi = mid }
+    }
+    (lo, lo < aside.len() && aside[lo] == place)
+}
+
+/// The largest holder has rank 1. `.None` if the owner at this place is no holder.
+pub fn HolderCount.rank(c: HolderCount, place: u64) -> Option<u64> {
+    let (before, is_aside) = aside_before(c.aside.view_of(), place)
+    if is_aside { .None } else { .Some(place - before + 1u64) }
+}
+
+/// The place right behind the holder with this rank, or the end if there are fewer. For rank 0 it is the first.
+pub fn HolderCount.place_behind_rank(c: HolderCount, rank: u64) -> u64 {
+    let end = c.owners.len()
+    let behind = std.num.min(rank, end)
+    // Everything that is no holder moves those behind it on by one.
+    for place in c.aside {
+        if place >= behind { break }
+        behind += 1u64
+    }
+    std.num.min(behind, end)
+}
+
+/// The places of these owners. `.None` for one that has nothing.
+pub fn HolderCount.places(c: HolderCount, owners: [codec.Key]) -> Vec<Option<u64>> {
+    let asked: Map<codec.Key, u64> = Map.with_capacity(owners.len())
+    for owner in owners {
+        asked.insert(owner, 0xffffffffffffffffu64)
+    }
+    for i in 0u64..c.owners.len() {
+        if asked.contains(c.owners[i].owner) {
+            asked.insert(c.owners[i].owner, i)
+        }
+    }
+    let out: Vec<Option<u64>> = Vec.with_capacity(owners.len())
+    for owner in owners {
+        let place = asked.lookup(owner) ?? 0xffffffffffffffffu64
+        out.push(if place == 0xffffffffffffffffu64 { .None } else { .Some(place) })
+    }
+    out
+}
+
+/// The place behind an owner that had this amount, whatever it has now.
+pub fn HolderCount.place_behind(c: HolderCount, amount: u64, owner: codec.Key) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = c.owners.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let one = c.owners[mid]
+        if holder_order(one.amount, one.owner, amount, owner) is std.Ordering.Greater { hi = mid } else { lo = mid + 1u64 }
+    }
+    lo
+}
+
+/// A token account that was looked at.
+@derive(Copy)
+priv struct HeldRow {
+    owner: codec.Key
+    amount: u64
+    /// Fees of the coin itself that lie in it.
+    fees: u64
+    owns_itself: bool
+    /// Somebody can have a key for the owner.
+    has_key: bool
+}
+
+priv linear struct HeldReaderArg {
+    views: std.sync.Shared<StoreViews>
+    mint: codec.Key
+    items: Vec<index.StreamMintItem>
+}
+
+/// What one reader has found, or why it could not read.
+priv struct HeldReaderOut {
+    rows: Vec<HeldRow>
+    failed: Option<str>
+}
+
+priv fn read_held(sv: StoreViews, mint: codec.Key, items: [index.StreamMintItem]) -> HeldReaderOut needs { std.sys.Fs } {
+    let rows: Vec<HeldRow> = Vec.with_capacity(items.len())
+    let at: u64 = 0u64
+    while at < items.len() {
+        let end = std.num.min(items.len(), at + HELD_AT_ONCE)
+        // The entries of one short key stay together, so no account is found twice.
+        while end < items.len() && items[end].prefix8 == items[end - 1u64].prefix8 {
+            end += 1u64
+        }
+        match try sv.idx_view.accounts_of_mint_entries(sv.acct_view, mint, items[at..end]) {
+            .Ok(found) => {
+                for one in found {
+                    let account = one.2
+                    if codec.parse_token_account_meta(account.owner, account.data.view_of()) is .Some(meta) {
+                        rows.push(HeldRow {
+                            owner: meta.owner,
+                            amount: meta.amount,
+                            fees: rpc_accounts.token_account_withheld_fee(account.owner, account.data.view_of()),
+                            owns_itself: meta.owner == one.0,
+                            has_key: hash.is_on_curve(meta.owner.bytes),
+                        })
+                    }
+                }
+            },
+            .Err(_) => return HeldReaderOut { rows: move rows, failed: .Some("the accounts of the coin cannot be read") },
+        }
+        at = end
+    }
+    HeldReaderOut { rows: move rows, failed: .None }
+}
+
+priv fn held_reader_entry(move arg: HeldReaderArg) -> HeldReaderOut needs { std.sys.Fs } {
+    let HeldReaderArg { views, mint, items } = move arg
+    let out = views.with { sv => read_held(sv, mint, items.view_of()) }
+    std.sync.Shared.release(move views)
+    out
+}
+
+/// Reads the accounts behind these entries, with several threads if there are many.
+priv fn read_all_held(
+    views: std.sync.Shared<StoreViews>,
+    mint: codec.Key,
+    move items: Vec<index.StreamMintItem>,
+) -> HeldReaderOut needs { std.sys.Fs, std.sys.Threads } {
+    items.sort_unstable_by { a, b =>
+        if a.prefix8 < b.prefix8 { std.Ordering.Less }
+        else if a.prefix8 > b.prefix8 { std.Ordering.Greater }
+        else if a.amount > b.amount { std.Ordering.Less }
+        else if a.amount < b.amount { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+    let readers = std.num.min(HELD_READERS, 1u64 + items.len() / HELD_FOR_ONE_READER)
+    if readers == 1u64 {
+        return views.with { sv => read_held(sv, mint, items.view_of()) }
+    }
+    let threads: Vec<std.sys.Thread<HeldReaderOut>> = Vec.new_linear<std.sys.Thread<HeldReaderOut>>()
+    let outs: Vec<HeldReaderOut> = []
+    let at: u64 = 0u64
+    for r in 0u64..readers {
+        let end = if r + 1u64 == readers { items.len() } else { std.num.max(at, items.len() * (r + 1u64) / readers) }
+        while end > at && end < items.len() && items[end].prefix8 == items[end - 1u64].prefix8 {
+            end += 1u64
+        }
+        let part: Vec<index.StreamMintItem> = Vec.with_capacity(end - at)
+        for i in at..end {
+            part.push(items[i])
+        }
+        at = end
+        let arg = HeldReaderArg { views: views.share(), mint, items: move part }
+        match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("held-$r"), stack_bytes: .None }, held_reader_entry) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => outs.push(held_reader_entry(move ret)),
+        }
+    }
+    threads.drain_with { move t => outs.push(t.join()) }
+    let all: Vec<HeldRow> = Vec.with_capacity(items.len())
+    for out in move outs {
+        if out.failed is .Some(why) {
+            return HeldReaderOut { rows: [], failed: .Some(why.clone()) }
+        }
+        for row in out.rows {
+            all.push(row)
+        }
+    }
+    HeldReaderOut { rows: move all, failed: .None }
+}
+
+/// What a count needs to know of the mint.
+@derive(Copy)
+pub struct MintFacts {
+    pub decimals: u8
+    pub supply: u64
+    /// The fees that lie in the mint, or `.None` if it takes none.
+    pub fees: Option<u64>
+}
+
+/// `.None` if this is no mint.
+pub fn mint_facts(account: Option<codec.StoredAccount>) -> Option<MintFacts> {
+    let .Some(row) = account else { return .None }
+    if row.lamports == 0u64 { return .None }
+    let data = row.data.view_of()
+    let .Some(mint) = rpc_accounts.parse_spl_mint_account(row.owner, data) else { return .None }
+    if !mint.is_initialized { return .None }
+    let fees: Option<u64> = if rpc_accounts.mint_takes_fees(row.owner, data) { .Some(rpc_accounts.mint_withheld_fee(row.owner, data)) } else { .None }
+    .Some(MintFacts { decimals: mint.decimals, supply: mint.supply, fees })
+}
+
+/// Counts who holds the coins of a mint. The text says why nobody can.
+pub fn count_holders(
+    views: std.sync.Shared<StoreViews>,
+    mint: codec.Key,
+    facts: MintFacts,
+    is_exact: bool,
+) -> Result<HolderCount, str> needs { std.sys.Fs, std.sys.Threads } {
+    let known = known_owners()
+    let keep_empty: u64 = if facts.fees.is_some() { MOST_CHECKED } else { 0u64 }
+    let asked = views.with { sv => try sv.idx_view.mint_entries(mint, MOST_COUNTED, keep_empty) }
+    let entries = match move asked {
+        .Ok(found) => move found,
+        .Err(_) => return .Err("the entries of the coin cannot be read"),
+    }
+    let filled: Vec<index.StreamMintItem> = Vec.with_capacity(entries.filled)
+    for i in 0u64..entries.filled {
+        filled.push(entries.items[i])
+    }
+    let read = read_all_held(views, mint, move filled)
+    if read.failed is .Some(why) { return .Err(why.clone()) }
+
+    let owners: Vec<Holder> = []
+    let places: Map<codec.Key, u64> = Map.with_capacity(read.rows.len())
+    let amount: u64 = 0u64
+    let fees: u64 = 0u64
+    let owns_itself = false
+    for row in read.rows {
+        amount = amount.saturating_add(row.amount)
+        fees = fees.saturating_add(row.fees)
+        owns_itself = owns_itself || row.owns_itself
+        let place = places.ensure(row.owner, owners.len())
+        if place == owners.len() {
+            owners.push(Holder { owner: row.owner, amount: 0u64, accounts: 0u32, what: if row.has_key { WALLET } else { PROGRAM } })
+        }
+        let had = owners[place]
+        owners[place] = Holder { owner: had.owner, amount: had.amount.saturating_add(row.amount), accounts: had.accounts + 1u32, what: had.what }
+    }
+    let in_mint = facts.fees ?? 0u64
+    let is_wrapped_sol = mint == codec.WRAPPED_SOL_MINT
+    // A fee can also lie in an account that has nothing else.
+    if facts.fees.is_some() && !entries.is_cut && !is_wrapped_sol && amount.saturating_add(fees).saturating_add(in_mint) < facts.supply {
+        if entries.empty is .Some(empty) && entries.filled + empty <= MOST_CHECKED {
+            let rest: Vec<index.StreamMintItem> = Vec.with_capacity(empty)
+            for i in entries.filled..entries.items.len() {
+                rest.push(entries.items[i])
+            }
+            let more = read_all_held(views, mint, move rest)
+            if more.failed is .None {
+                for row in more.rows {
+                    fees = fees.saturating_add(row.fees)
+                }
+            }
+        }
+    }
+    let withheld = fees.saturating_add(in_mint)
+    let found = amount.saturating_add(withheld)
+
+    owners.sort_unstable_by { a, b => holder_order(a.amount, a.owner, b.amount, b.owner) }
+    let terms: Map<codec.Key, LockTerms> = Map.new()
+    if try_tell_apart(views, mint, known.view_of(), owns_itself, mut owners, mut terms) is .Some(why) {
+        return .Err(why)
+    }
+
+    let count = HolderCount {
+        slot: views.with { sv => sv.acct_view.slot },
+        decimals: facts.decimals,
+        supply: facts.supply,
+        complete: is_exact && !entries.is_cut && (is_wrapped_sol || found == facts.supply),
+        stopped_at: if entries.is_cut { .Some(entries.filled) } else { .None },
+        accounts: match entries.empty { .Some(empty) => .Some(entries.filled + empty), .None => .None },
+        owners: [],
+        aside: [],
+        terms: move terms,
+        top: [0u64; 4],
+        pools: 0u64,
+        locked: 0u64,
+        burned: 0u64,
+        withheld,
+        missing: if is_wrapped_sol { 0u64 } else { facts.supply.saturating_sub(found) },
+    }
+    for place in 0u64..owners.len() {
+        let one = owners[place]
+        let is_aside = match kind_of(one.what, known.view_of()) {
+            .Pool => { count.pools = count.pools.saturating_add(one.amount); true },
+            .Locked => { count.locked = count.locked.saturating_add(one.amount); true },
+            .Burned => { count.burned = count.burned.saturating_add(one.amount); true },
+            .Wallet => false,
+            .Program => false,
+        }
+        if is_aside {
+            count.aside.push(place)
+        } else {
+            let before = place - count.aside.len()
+            for t in 0u64..4u64 {
+                if before < TOP[t] {
+                    count.top[t] = count.top[t].saturating_add(one.amount)
+                }
+            }
+        }
+    }
+    count.owners = move owners
+    .Ok(move count)
+}
+
+/// Finds out what every owner is, and what the contracts of the locks say. The owners stand in their order already.
+priv fn try_tell_apart(
+    views: std.sync.Shared<StoreViews>,
+    mint: codec.Key,
+    known: [KnownOwner],
+    owns_itself: bool,
+    mut owners: Vec<Holder>,
+    mut terms: Map<codec.Key, LockTerms>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Threads } {
+    let by_address: Map<codec.Key, u8> = Map.with_capacity(known.len())
+    for i in 0u64..known.len() {
+        by_address.insert(known[i].address, KNOWN_FROM + i.to_u8())
+    }
+    // Some programs name their vaults: where their accounts have a mint, and the token account that holds it for them. The owner of that one
+    // does not show what it is. The token accounts of Streamflow own themselves, so where nobody does that, there is no lock.
+    let vaults: [(str, u64, u64); 3] = [(OUR_AMM, 16u64, 80u64), (OUR_AMM, 48u64, 112u64), (STREAMFLOW, 177u64, 209u64)]
+    for (program, mint_at, vault_at) in vaults {
+        if program == STREAMFLOW && !owns_itself { continue }
+        let .Some(what) = known_place_of(program, known) else { continue }
+        let query = index.ProgramQuery {
+            program: known[(what - KNOWN_FROM).to_u64()].address,
+            filters: [.Memcmp { offset: mint_at, bytes: mint.bytes[0u64..32u64].to_vec() }],
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .None,
+        }
+        let of_vault: Map<codec.Key, u8> = Map.new()
+        let failed = views.with { sv =>
+            let (contracts, _) = match try sv.idx_view.program_accounts(sv.acct_view, query) {
+                .Ok(found) => move found,
+                .Err(_) => return true,
+            }
+            let keys: Vec<codec.Key> = []
+            let said: Vec<Option<LockTerms>> = []
+            for one in contracts {
+                if index.address_in(one.1.data.view_of(), vault_at) is .Some(vault) {
+                    keys.push(vault)
+                    said.push(lock_terms(one.0, one.1))
+                }
+            }
+            let (_, rows) = match try sv.acct_view.get_many(keys.view_of()) {
+                .Ok(found) => move found,
+                .Err(_) => return true,
+            }
+            for i in 0u64..rows.len() {
+                if rows[i] is .Some(row) {
+                    let data = row.data.view_of()
+                    if data.len() >= 64u64 && std.bytes.eq(data[0u64..32u64], mint.bytes[0u64..32u64]) {
+                        if index.address_in(data, 32u64) is .Some(owner) {
+                            of_vault.insert(owner, what)
+                            if said[i] is .Some(one) { terms.insert(owner, one) }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        if failed { return .Some("the vaults of the coin cannot be read") }
+        if of_vault.len() > 0u64 {
+            for i in 0u64..owners.len() {
+                if of_vault.lookup(owners[i].owner) is .Some(is_this) {
+                    owners[i].what = is_this
+                }
+            }
+        }
+    }
+    let open: Vec<u64> = []
+    for i in 0u64..owners.len() {
+        if owners[i].what < KNOWN_FROM {
+            if by_address.lookup(owners[i].owner) is .Some(what) {
+                owners[i].what = what
+            } else if owners[i].what == PROGRAM && open.len() < MOST_ASKED {
+                open.push(i)
+            }
+        }
+    }
+    // The account of an address that nobody has a key for can say more.
+    let at: u64 = 0u64
+    while at < open.len() {
+        let end = std.num.min(open.len(), at + HELD_AT_ONCE)
+        let keys: Vec<codec.Key> = Vec.with_capacity(end - at)
+        for i in at..end {
+            keys.push(owners[open[i]].owner)
+        }
+        let read = views.with { sv => try sv.acct_view.read_many_with_front_parallel(keys.view_of()) }
+        let rows = match move read {
+            .Ok(found) => move found,
+            .Err(_) => return .Some("the accounts of the owners cannot be read"),
+        }
+        for i in 0u64..rows.len() {
+            if rows[i] is .Some(row) && row.lamports > 0u64 {
+                let what = what_by_account(row, known)
+                owners[open[at + i]].what = what
+                // Whoever sends another coin to a lock does not lock it by that.
+                if kind_of(what, known) == HolderKind.Locked && index.address_in(row.data.view_of(), LOCKED_MINT) == Option.Some(mint) {
+                    if lock_terms(keys[i], row) is .Some(one) { terms.insert(keys[i], one) }
+                }
+            }
+        }
+        at = end
+    }
+    .None
+}

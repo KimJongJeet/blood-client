@@ -1,0 +1,101 @@
+/// A light copy of the exact state, for the time in which a thread works on the real one.
+namespace tap
+
+priv fn copy_lookups(from: [OpenLookup]) -> Vec<OpenLookup> {
+    let out: Vec<OpenLookup> = Vec.with_capacity(from.len())
+    for i in 0u64..from.len() {
+        out.push(OpenLookup { table: from[i].table, indexes: from[i].indexes.view_of().to_vec() })
+    }
+    out
+}
+
+/// The steps, the doubts and the chain of blocks, without the accounts themselves. It tells everything that the readers' view asks for, and it
+/// takes new blocks. Whoever put it in place tells the real one afterwards what came in.
+pub fn ExactState.stand_in(e: ExactState) -> ExactState {
+    let s = ExactState.new(e.exact_slot, e.base_slot)
+    s.sync_view_metadata_from(e)
+    s.contiguous_slot = e.contiguous_slot
+    s.tip_slot = e.tip_slot
+    for at in e.chain_blocks.keys_view() {
+        let .Some(versions) = e.chain_blocks.get_view(at) else { continue }
+        let light: Vec<ChainBlock> = Vec.with_capacity(versions.len())
+        for i in 0u64..versions.len() {
+            light.push(ChainBlock {
+                parent: versions[i].parent,
+                blockhash: versions[i].blockhash,
+                complete: versions[i].complete,
+                keys: [],
+            })
+        }
+        s.chain_blocks.insert(at, move light)
+    }
+    for parent in e.chain_children.keys_view() {
+        if e.chain_children.get_cloned(parent) is .Some(edges) { s.chain_children.insert(parent, move edges) }
+    }
+    for at in e.chain_reached.keys_view() { s.chain_reached.insert(at, true) }
+    for table in e.appended_tables.keys_view() {
+        if e.appended_tables.get_cloned(table) is .Some(entries) { s.appended_tables.insert(table, move entries) }
+    }
+    for i in 0u64..e.open_blocks.len() {
+        s.open_blocks.push(OpenBlock {
+            slot: e.open_blocks[i].slot,
+            parent_slot: e.open_blocks[i].parent_slot,
+            blockhash: e.open_blocks[i].blockhash,
+            lookups: copy_lookups(e.open_blocks[i].lookups.view_of()),
+            keys: e.open_blocks[i].keys.view_of().to_vec(),
+        })
+    }
+    s.heal_accounts = e.heal_accounts
+    s.heal_changed = e.heal_changed
+    s.heal_closed_total = e.heal_closed_total
+    s.heal_silent_total = e.heal_silent_total
+    s.heal_silent_now = e.heal_silent_now
+    s.heal_as_before = e.heal_as_before
+    s.heal_untold_total = e.heal_untold_total
+    s.heal_untold_example = match e.heal_untold_example {
+        .Some(t) => .Some(t.clone()),
+        .None => .None,
+    }
+    s
+}
+
+/// What a new block tells the exact state.
+pub struct BlockNews {
+    pub slot: u64
+    pub parent_slot: u64
+    pub blockhash: codec.Key
+    pub written_keys: Vec<codec.Key>
+    /// Whether these are all the accounts that the block can have written.
+    pub is_complete: bool
+    /// What its transactions have tried to append to address tables.
+    pub appended: Vec<(codec.Key, Vec<codec.Key>)>
+    /// What it names through tables that are not long enough yet.
+    pub unnamed: Vec<OpenLookup>
+}
+
+/// Something that has come in, to be told to more than one of them.
+pub enum ChainNews {
+    Block { of: BlockNews }
+    Rewind { parent_slot: u64 }
+}
+
+pub fn ExactState.hear(mut e: ExactState, news: ChainNews) {
+    match news {
+        .Block { of } => {
+            e.record_block(of.slot, of.parent_slot, of.blockhash, of.written_keys.view_of(), of.is_complete)
+            for i in 0u64..of.appended.len() {
+                e.record_table_append(of.slot, of.appended[i].0, of.appended[i].1.view_of())
+            }
+            if !of.unnamed.is_empty() {
+                e.keep_open_block(OpenBlock {
+                    slot: of.slot,
+                    parent_slot: of.parent_slot,
+                    blockhash: of.blockhash,
+                    lookups: copy_lookups(of.unnamed.view_of()),
+                    keys: [],
+                })
+            }
+        },
+        .Rewind { parent_slot } => e.rewind_fork(parent_slot),
+    }
+}

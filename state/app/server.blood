@@ -1,0 +1,2609 @@
+/// Live `StateServer` runtime owning all Blood storage, indexing, ingestion, streaming,
+/// proof, send, fee oracle, and rate-limiting subsystems, plus non-blocking `std.sys.Poll`-
+/// multiplexed TCP & Unix HTTP/1.1 + RFC 6455 WebSocket + HTTP/2 `h2c` gRPC (`GRPC_X_TOKEN`)
+/// listeners with instant graceful `SIGTERM`/`SIGINT` shutdown and crash-safe persistence.
+namespace state_app
+
+/// So many slots back the blocks above X are read again at a start.
+priv const BOOT_BLOCKS_BACK: u64 = 16_384
+pub const MAX_HTTP_BODY_BYTES: u64 = 8_388_608
+pub const MAX_CONCURRENT_CONNS: u64 = 16_384
+pub const MAX_GRPC_ACTIVE_STREAMS: u64 = 128
+pub const CONN_IDLE_TIMEOUT_NS: u64 = 30_000_000_000 // 30s
+pub const MAX_WS_OUTBOX_FLUSH_BYTES: u64 = 67_108_864 // 64 MiB
+
+priv const LISTENER_TOKEN_TCP_HTTP: u64 = 1
+priv const LISTENER_TOKEN_UNIX_HTTP: u64 = 2
+priv const LISTENER_TOKEN_TCP_GRPC: u64 = 3
+priv const LISTENER_TOKEN_UNIX_GRPC: u64 = 4
+priv const LISTENER_TOKEN_SIGNAL: u64 = 5
+priv const LISTENER_TOKEN_TCP_SHRED: u64 = 6
+priv const FIRST_CONN_TOKEN: u64 = 64
+priv const POLL_TICK_NS: u64 = 100_000_000
+
+@derive(Eq)
+pub enum AppError {
+    Io { msg: str }
+    Accounts { msg: str }
+    Index { msg: str }
+    History { msg: str }
+    Snapshot { msg: str }
+    Http { msg: str }
+    Config { msg: str }
+}
+
+pub fn AppError.message(e: AppError) -> str {
+    match e {
+        .Io { msg } => msg.clone(),
+        .Accounts { msg } => msg.clone(),
+        .Index { msg } => msg.clone(),
+        .History { msg } => msg.clone(),
+        .Snapshot { msg } => msg.clone(),
+        .Http { msg } => msg.clone(),
+        .Config { msg } => msg.clone(),
+    }
+}
+
+/// So many records stand behind each other in `chain_delta.log` before the history's whole list of blocks is written anew.
+priv const CHAIN_DELTA_RECORDS: u64 = 8_192u64
+
+/// Central server state unifying every package in `state-blood`.
+pub struct StateServer {
+    pub config: ServerConfig
+    pub rpc_ctx: streams.WsRpcContext
+    pub fee_oracle: rpc_chain.FeeOracle
+    pub zk: compressed.ZkState
+    pub proof_signer: proof.ProofSigner
+    pub proof_store: proof.ShredProofStore
+    pub hub: streams.SubscriptionHub
+    pub shredstream: streams.ShredstreamHub
+    pub rate_limiter: evloop.RateLimiter
+    pub send_config: send.SendConfig
+    pub send_engine: send.SendEngine
+    pub active_bls: Option<proof.EpochBlsSet>
+    pub snapshot_status: str
+    pub snapshot_last_error: Option<str>
+    pub snapshot_accounts_loaded: u64
+    pub snapshot_bytes_loaded: u64
+    pub snapshot_active: bool
+    pub indexes_ready: bool
+    pub blocks_ingested: u64
+    pub txs_ingested: u64
+    pub early_slots_seen: u64
+    pub early_batches_seen: u64
+    pub early_entries_seen: u64
+    pub slot_aborts_seen: u64
+    pub next_ws_client_id: u64
+    pub last_window: tap.LastWindow
+}
+
+/// Opens (or initializes) a complete `StateServer` backed by `cfg.state_dir`.
+/// Cleanly reloads `AccountStore`, `IndexStore`, `HistoryStore`, persisted `BankManifest`
+/// (`state_meta.bin` / `bank.bbls`), `LeaderScheduleCache`, `ActiveBls`, `FeeOracle`, and
+/// `ExactState` (replaying any canonical blocks strictly above `exact_slot`), so `fastload` ->
+/// `serve` works offline on a local `DATA_DIR`/`STATE_DIR` with zero network access!
+pub fn StateServer.open(cfg: ServerConfig) -> StateServer needs { std.sys.Fs } fails { AppError } {
+    if cfg.state_dir.is_empty() {
+        fail AppError.Config { msg: "STATE_DIR must not be empty" }
+    }
+    try {
+        std.sys.Fs.make_dir_all(cfg.state_dir)?
+    } catch {
+        e => fail AppError.Io { msg: "failed creating STATE_DIR ${cfg.state_dir}: ${e.path}" },
+    }
+
+    let accts_dir = std.path.join(cfg.state_dir, "accounts")
+    let idx_dir = std.path.join(cfg.state_dir, "indexes")
+    let hist_dir = std.path.join(cfg.state_dir, "history")
+
+    let store = try {
+        accounts.AccountStore.open(accts_dir)?
+    } catch {
+        _ => fail AppError.Accounts { msg: "failed opening AccountStore in $accts_dir" },
+    }
+    let idx = try {
+        index.IndexStore.open(idx_dir)?
+    } catch {
+        _ => fail AppError.Index { msg: "failed opening IndexStore in $idx_dir" },
+    }
+    let hist = try {
+        history.HistoryStore.open(hist_dir, cfg.history_free_gb)?
+    } catch {
+        _ => fail AppError.History { msg: "failed opening HistoryStore in $hist_dir" },
+    }
+    // The file with everything grows by 2 KB a block, so it is written twice an hour and not every two minutes.
+    hist.set_chain_delta_compact_interval(CHAIN_DELTA_RECORDS)
+
+    // Reload persisted `BankManifest` + counters from `state_meta.bin` (or `bank.bbls` fallback).
+    let restored_bank = bank.BankManifest.empty()
+    let snap_accts_loaded: u64 = 0
+    let snap_bytes_loaded: u64 = 0
+    let blks_ingested: u64 = 0
+    let txs_ingested: u64 = 0
+    let restored_full_slot: u64 = 0
+    if load_state_meta_files(cfg.state_dir) is .Some(meta) {
+        restored_bank = move meta.bank
+        snap_accts_loaded = meta.snapshot_accounts_loaded
+        snap_bytes_loaded = meta.snapshot_bytes_loaded
+        blks_ingested = meta.blocks_ingested
+        txs_ingested = meta.txs_ingested
+        restored_full_slot = meta.full_slot
+    }
+
+    let exact_slot = store.exact_slot()
+    let base_slot = store.base_slot()
+    if exact_slot > 0u64 && restored_bank.slot == 0u64 {
+        restored_bank.slot = exact_slot
+        restored_bank.epoch = bank.epoch_of_slot(restored_bank.epoch_schedule, exact_slot)
+    }
+    // Re-anchor `HistoryStore` heights/tx counts from the verified persisted layer bank on restart.
+    if restored_bank.slot > 0u64
+        && restored_bank.block_height > 0u64
+        && restored_bank.block_height <= restored_bank.slot
+    {
+        let _ = try hist.note_layer_anchor_ram(
+            restored_bank.slot,
+            restored_bank.block_height,
+            restored_bank.transaction_count,
+        )
+    }
+    // If `AccountStore` has a snapshot but `IndexStore` was missing/uninitialized, rebuild indexes cleanly.
+    if exact_slot > 0u64 && idx.slot == 0u64 {
+        if (try idx.rebuild_from_accounts(store)) is .Ok(_) {
+            if restored_bank.capitalization > 0u64 {
+                idx.set_total_supply(restored_bank.capitalization)
+            }
+            let _ = try idx.save()
+        }
+    }
+    // Always restore `total_supply` from persisted `BankManifest.capitalization` because `IndexStore.save`
+    // does not serialize capitalization on its own.
+    if restored_bank.capitalization > 0u64 {
+        idx.set_total_supply(restored_bank.capitalization)
+    }
+
+    let exact = restore_exact_and_prints(cfg.state_dir, accts_dir, mut store, exact_slot, base_slot, restored_full_slot)
+    let fee_oracle = rpc_chain.FeeOracle.new()
+
+    // Replay recent canonical history blocks into `FeeOracle`, and replay canonical blocks strictly
+    // above `exact_slot` into `ExactState` so `contiguous_slot`, `tip_slot`, and `touched` survive restart!
+    let htip = hist.tip_slot()
+    let hfirst = hist.first_available_slot()
+    if htip > 0u64 && hfirst > 0u64 && hfirst <= htip {
+        let fee_floor = if htip > 150u64 { std.num.max(hfirst, htip - 150u64) } else { hfirst }
+        let replay_start = if exact_slot > 0u64 {
+            std.num.min(fee_floor, std.num.max(hfirst, exact_slot + 1u64))
+        } else {
+            fee_floor
+        }
+        // An hour of blocks at most. Without the way back to X no layer on another base can follow, so this must not be tight: a full snapshot
+        // takes the peers minutes, and a database that was stopped meanwhile would stand still.
+        let bounded_start = if htip > BOOT_BLOCKS_BACK { std.num.max(replay_start, htip - BOOT_BLOCKS_BACK) } else { replay_start }
+        let cur = bounded_start
+        while cur <= htip {
+            if hist.blockhash_at(cur) is .Some(_) {
+                if (try hist.get_block(cur)) is .Ok(.Some(blk)) {
+                    let fee_samples: Vec<rpc_chain.FeeTxSample> = []
+                    let written_keys: Vec<codec.Key> = []
+                    let all_read = true
+                    let open: Vec<tap.OpenLookup> = []
+                    let appended: Vec<(codec.Key, Vec<codec.Key>)> = []
+                    for ti in 0u64..blk.txs.len() {
+                        match try codec.parse_transaction(blk.txs[ti].raw_tx.view_of()) {
+                            .Ok(ptx) => {
+                                let wkeys = collect_tx_writable_keys(ptx, store, hist, exact, mut open)
+                                for t in move tap.appended_tables_of(ptx) { appended.push(move t) }
+                                for wi in 0u64..wkeys.len() {
+                                    written_keys.push(wkeys[wi])
+                                }
+                                let cu_price = rpc_chain.tx_cu_price_micro_lamports(ptx)
+                                fee_samples.push(rpc_chain.FeeTxSample {
+                                    micro_lamports_per_cu: cu_price,
+                                    writable_accounts: move wkeys,
+                                })
+                            },
+                            .Err(_) => {
+                                all_read = false
+                            },
+                        }
+                    }
+                    if cur >= fee_floor {
+                        let bt_ms: Option<u64> = match blk.block_time {
+                            .Some(bt) => if bt > 0i64 { .Some(bt.to_u64().saturating_mul(1000u64)) } else { .None },
+                            .None => .None,
+                        }
+                        fee_oracle.record_block(cur, bt_ms, blk.total_tx_count.to_u64(), move fee_samples)
+                    }
+                    if exact_slot > 0u64 && cur > exact_slot {
+                        let is_complete = all_read && open.is_empty()
+                        exact.record_block(cur, blk.parent_slot, blk.blockhash, written_keys.view_of(), is_complete)
+                        if all_read && !is_complete {
+                            exact.keep_open_block(tap.OpenBlock {
+                                slot: cur,
+                                parent_slot: blk.parent_slot,
+                                blockhash: blk.blockhash,
+                                lookups: move open,
+                                keys: [],
+                            })
+                        }
+                        for i in 0u64..appended.len() {
+                            exact.record_table_append(cur, appended[i].0, appended[i].1.view_of())
+                        }
+                    }
+                }
+            }
+            if cur == std.u64.MAX { break }
+            cur += 1u64
+        }
+    }
+
+    if htip > exact.tip_slot {
+        exact.tip_slot = htip
+    }
+    if restored_bank.slot > exact.tip_slot {
+        exact.tip_slot = restored_bank.slot
+    }
+
+    let signer = cfg.build_proof_signer()
+    let send_cfg = cfg.to_send_config()
+    let jito_cfg = cfg.to_jito_config()
+    let relay = match try send.JitoRelay.new(jito_cfg) {
+        .Ok(r) => move r,
+        .Err(_) => send.JitoRelay.from_send_config(send_cfg),
+    }
+    let send_engine = send.SendEngine.new(send_cfg, move relay)
+    let rl = evloop.RateLimiter.new(cfg.rpc_rate_limit_rps, cfg.rpc_rate_limit_burst, RATE_LIMIT_MAX_BUCKETS)
+
+    let snap_status: str = if exact_slot > 0u64 { "ready" } else { "idle" }
+    let idx_ready = idx.slot > 0u64
+
+    let hub = streams.SubscriptionHub.new()
+    for bi in 0u64..fee_oracle.blocks.len() {
+        let b = fee_oracle.blocks[bi]
+        let ws_samples: Vec<(u64, Vec<codec.Key>)> = Vec.with_capacity(b.samples.len())
+        for si in 0u64..b.samples.len() {
+            ws_samples.push((b.samples[si].micro_lamports_per_cu, b.samples[si].writable_accounts.view_of().to_vec()))
+        }
+        hub.fee_oracle.record_block(b.slot, ws_samples.view_of())
+    }
+    let shredstream = streams.ShredstreamHub.new(cfg.shredstream_max_subs, cfg.grpc_x_token)
+
+    let started_ns: u64 = std.sync.wait_clock_ns()
+    let server = StateServer {
+        config: cfg.duplicate(),
+        rpc_ctx: streams.WsRpcContext {
+            store: move store,
+            idx: move idx,
+            hist: move hist,
+            exact: move exact,
+            bank_state: move restored_bank,
+            sched: leaders.LeaderScheduleCache.empty(),
+        },
+        fee_oracle: move fee_oracle,
+        zk: compressed.ZkState.new(),
+        proof_signer: signer,
+        proof_store: proof.ShredProofStore.new(),
+        hub: move hub,
+        shredstream: move shredstream,
+        rate_limiter: move rl,
+        send_config: move send_cfg,
+        send_engine: move send_engine,
+        active_bls: .None,
+        snapshot_status: snap_status,
+        snapshot_last_error: .None,
+        snapshot_accounts_loaded: snap_accts_loaded,
+        snapshot_bytes_loaded: snap_bytes_loaded,
+        snapshot_active: false,
+        indexes_ready: idx_ready,
+        blocks_ingested: blks_ingested,
+        txs_ingested: txs_ingested,
+        early_slots_seen: 0u64,
+        early_batches_seen: 0u64,
+        early_entries_seen: 0u64,
+        slot_aborts_seen: 0u64,
+        next_ws_client_id: 1u64,
+        last_window: tap.LastWindow.empty(started_ns),
+    }
+    let _ = server.refresh_schedule_from_bank()
+    server.load_runtime_written_votes()
+    let boot_head = server.head_slot()
+    if boot_head > 0u64 {
+        server.proof_store.set_indexed_slot(boot_head)
+    }
+    server.sync_local_chain()
+    server
+}
+
+/// Resolves static + ALT writable account keys for a parsed transaction.
+priv fn collect_tx_writable_keys(
+    ptx: codec.ParsedTx,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    mut open: Vec<tap.OpenLookup>,
+) -> Vec<codec.Key> needs { std.sys.Fs } {
+    let wkeys = codec.tx_writable_static_keys(ptx)
+    for li in 0u64..ptx.address_table_lookups.len() {
+        let lkp = ptx.address_table_lookups[li]
+        if lkp.writable_indexes.is_empty() { continue }
+        let entries = streams.resolve_alt_entries(lkp.account_key, store, hist)
+        let lookup = tap.OpenLookup { table: lkp.account_key, indexes: lkp.writable_indexes.view_of().to_vec() }
+        match exact.name_lookup(lookup, entries.view_of(), exact.exact_slot) {
+            .Some(keys) => {
+                for i in 0u64..keys.len() { wkeys.push(keys[i]) }
+            },
+            .None => open.push(move lookup),
+        }
+    }
+    wkeys
+}
+
+/// Returns `true` if `ptx` references SPL Memo v1 or v2 program.
+priv fn tx_has_memo_program(ptx: codec.ParsedTx) -> bool {
+    for i in 0u64..ptx.account_keys.len() {
+        let k = ptx.account_keys[i]
+        if k == codec.MEMO_V1_PROGRAM_ID || k == codec.MEMO_V2_PROGRAM_ID {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the highest known slot across history, snapshot exact slot, and bank manifest.
+pub fn StateServer.head_slot(s: StateServer) -> u64 {
+    let a = std.num.max(s.rpc_ctx.hist.tip_slot(), s.rpc_ctx.store.exact_slot())
+    let b = std.num.max(s.rpc_ctx.exact.tip_slot, s.rpc_ctx.bank_state.slot)
+    std.num.max(a, b)
+}
+
+/// Returns the newest known blockhash (preferring recorded history tip, falling back to bank manifest).
+pub fn StateServer.latest_blockhash_key(s: StateServer) -> Option<codec.Key> {
+    let htip = s.rpc_ctx.hist.tip_slot()
+    if htip > 0u64 {
+        if s.rpc_ctx.hist.blockhash_at(htip) is .Some(bh) {
+            if bh != codec.Key.zero() {
+                return .Some(bh)
+            }
+        }
+    }
+    if s.rpc_ctx.bank_state.blockhash != codec.Key.zero() {
+        return .Some(s.rpc_ctx.bank_state.blockhash)
+    }
+    .None
+}
+
+/// Returns the latest known block height.
+pub fn StateServer.latest_block_height(s: StateServer) -> u64 {
+    let htip = s.rpc_ctx.hist.tip_slot()
+    if htip > 0u64 {
+        if s.rpc_ctx.hist.block_height_at(htip) is .Some(bh) {
+            return bh
+        }
+    }
+    s.rpc_ctx.bank_state.block_height
+}
+
+/// Synchronizes `s.send_engine.local_chain` with the latest known slot & blockhash.
+pub fn StateServer.sync_local_chain(mut s: StateServer) {
+    let tip = s.head_slot()
+    let height = s.latest_block_height()
+    // The newest blockhash is no block old, and counts for 150 more.
+    let bhs: Vec<(codec.Key, u64)> = []
+    let bh_opt: Option<(codec.Key, u64)> = .None
+    if s.latest_blockhash_key() is .Some(bh) {
+        bhs.push((bh, 0u64))
+        if height > 0u64 { bh_opt = .Some((bh, height.saturating_add(150u64))) }
+    }
+    s.send_engine.local_chain = .Some(send.LocalChainView {
+        tip_slot: tip,
+        exact_slot: s.rpc_ctx.exact.exact_slot,
+        latest_blockhash: bh_opt,
+        blockhashes: move bhs,
+        exact_accounts: [],
+        landed_txs: [],
+    })
+}
+
+/// Builds a lightweight `rpc_chain.ChainContext` without cloning `fee_oracle` or `proof_store`,
+/// used on hot-path RPC methods that do not query priority fees or shred proofs.
+pub fn StateServer.light_chain_context(s: StateServer, now_ms: u64) -> rpc_chain.ChainContext {
+    let now_secs: Option<i64> = if now_ms > 0u64 {
+        .Some((now_ms / 1_000u64).to_i64())
+    } else {
+        .None
+    }
+    rpc_chain.ChainContext {
+        votor_finalized_slot: 0u64,
+        now_unix_secs: now_secs,
+        identity_pubkey: .Some(s.proof_signer.pubkey_base58()),
+        proof_signer: s.proof_signer,
+        proof_store: .None,
+        fee_oracle: rpc_chain.FeeOracle.new(),
+        cluster_nodes: [],
+    }
+}
+
+/// Builds a live `rpc_chain.ChainContext` backed by `s.proof_signer`, `s.proof_store`,
+/// `s.fee_oracle`, and current wall-clock timestamp.
+pub fn StateServer.chain_context(s: StateServer, now_ms: u64) -> rpc_chain.ChainContext {
+    let cloned_blocks: Vec<rpc_chain.FeeBlockSample> = Vec.with_capacity(s.fee_oracle.blocks.len())
+    for bi in 0u64..s.fee_oracle.blocks.len() {
+        let blk = s.fee_oracle.blocks[bi]
+        let s_copy: Vec<rpc_chain.FeeTxSample> = Vec.with_capacity(blk.samples.len())
+        for si in 0u64..blk.samples.len() {
+            s_copy.push(rpc_chain.FeeTxSample {
+                micro_lamports_per_cu: blk.samples[si].micro_lamports_per_cu,
+                writable_accounts: blk.samples[si].writable_accounts.view_of().to_vec(),
+            })
+        }
+        cloned_blocks.push(rpc_chain.FeeBlockSample.of(blk.slot, blk.block_time_ms, blk.total_txs, move s_copy))
+    }
+    let now_secs: Option<i64> = if now_ms > 0u64 {
+        .Some((now_ms / 1_000u64).to_i64())
+    } else {
+        .None
+    }
+    rpc_chain.ChainContext {
+        votor_finalized_slot: 0u64,
+        now_unix_secs: now_secs,
+        identity_pubkey: .Some(s.proof_signer.pubkey_base58()),
+        proof_signer: s.proof_signer,
+        proof_store: clone_proof_store_window(s.proof_store, s.head_slot()),
+        fee_oracle: rpc_chain.FeeOracle { blocks: move cloned_blocks },
+        cluster_nodes: [],
+    }
+}
+
+/// Durably persists `BankManifest`, `bank.bbls`, and server counters into `s.config.state_dir`.
+pub fn StateServer.save_state_meta(s: StateServer) needs { std.sys.Fs } fails { AppError } {
+    let meta = PersistedStateMeta {
+        bank: clone_bank_manifest(s.rpc_ctx.bank_state),
+        snapshot_accounts_loaded: s.snapshot_accounts_loaded,
+        snapshot_bytes_loaded: s.snapshot_bytes_loaded,
+        blocks_ingested: s.blocks_ingested,
+        txs_ingested: s.txs_ingested,
+        full_slot: s.rpc_ctx.exact.full_slot_value(),
+    }
+    save_state_meta_files(s.config.state_dir, meta)?
+    let _ = try tap.save_exact_meta(s.config.state_dir, s.rpc_ctx.exact)
+}
+
+/// Registers every live `Vote11111...` account's runtime-written keys (vote account, validator node,
+/// and V4 inflation/revenue collectors) into `s.rpc_ctx.exact`, matching `state/src/db.rs::load_runtime_written`.
+pub fn StateServer.load_runtime_written_votes(mut s: StateServer) needs { std.sys.Fs } {
+    if s.rpc_ctx.store.exact_slot() == 0u64 {
+        return
+    }
+    if (try s.rpc_ctx.idx.program_accounts(s.rpc_ctx.store, index.ProgramQuery {
+        program: codec.VOTE_PROGRAM_ID,
+        filters: [],
+        limit: .None,
+        pagination_key: .None,
+        changed_since_slot: .None,
+    })) is .Ok((rows, _)) {
+        for i in 0u64..rows.len() {
+            s.rpc_ctx.exact.register_vote_account(rows[i].0, rows[i].1.data.view_of())
+        }
+    }
+}
+
+/// Refreshes `s.schedule` and `s.active_bls` from `s.bank.epoch_stakes`.
+/// Returns how many epochs were available in `s.bank.epoch_stakes`.
+pub fn StateServer.refresh_schedule_from_bank(mut s: StateServer) -> u64 {
+    let n = s.rpc_ctx.bank_state.epoch_stakes.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let target_epoch = s.rpc_ctx.bank_state.epoch
+    let chosen_idx: u64 = 0
+    for i in 0u64..n {
+        if s.rpc_ctx.bank_state.epoch_stakes[i].0 == target_epoch {
+            chosen_idx = i
+            break
+        }
+    }
+    let ep = s.rpc_ctx.bank_state.epoch_stakes[chosen_idx].0
+    let stakes = s.rpc_ctx.bank_state.epoch_stakes[chosen_idx].1.view_of()
+    let es = s.rpc_ctx.bank_state.epoch_schedule
+    let first_slot = bank.first_slot_in_epoch(es, ep)
+    let slots_in_ep = bank.slots_in_epoch(es, ep)
+    s.rpc_ctx.sched = leaders.LeaderScheduleCache.from_epoch(ep, first_slot, slots_in_ep, stakes)
+
+    let val_entries: Vec<proof.EpochValidatorEntry> = Vec.with_capacity(stakes.len())
+    for i in 0u64..stakes.len() {
+        let st = stakes[i]
+        val_entries.push(proof.EpochValidatorEntry {
+            vote_pubkey: st.vote_pubkey,
+            node_pubkey: st.node_pubkey,
+            stake: st.stake,
+            bls_pubkey: st.bls_pubkey,
+        })
+    }
+    let bls_set = proof.collect_epoch_bls_validators(ep, val_entries.view_of())
+    if !bls_set.validators.is_empty() {
+        s.active_bls = .Some(move bls_set)
+    } else {
+        s.active_bls = .None
+    }
+    n
+}
+
+/// Builds `proof.EpochValidators` for `epoch` from `s.bank.epoch_stakes` + `s.active_bls`.
+pub fn StateServer.build_epoch_validators(s: StateServer, epoch: u64) -> Option<proof.EpochValidators> {
+    for i in 0u64..s.rpc_ctx.bank_state.epoch_stakes.len() {
+        if s.rpc_ctx.bank_state.epoch_stakes[i].0 == epoch {
+            let st_list = s.rpc_ctx.bank_state.epoch_stakes[i].1.view_of()
+            let raw: Vec<(codec.Key, codec.Key, u64)> = Vec.with_capacity(st_list.len())
+            for j in 0u64..st_list.len() {
+                raw.push((st_list[j].vote_pubkey, st_list[j].node_pubkey, st_list[j].stake))
+            }
+            return proof.EpochValidators.from_frozen(epoch, raw.view_of(), s.active_bls)
+        }
+    }
+    .None
+}
+
+/// Reads an account's exact-state descriptor for Tier-2 proof signing (`docs/rpc.md` Section 10).
+/// Sets `known = false` whenever no snapshot is loaded, `exact` is stale, or the account is in doubt —
+/// guaranteeing HTTP 503 instead of signing a false absence receipt!
+pub fn StateServer.read_exact_account_state(
+    s: StateServer,
+    pubkey: codec.Key,
+) -> proof.ExactAccountState needs { std.sys.Fs } {
+    if s.rpc_ctx.exact.exact_slot == 0u64 || s.rpc_ctx.store.exact_slot() == 0u64 {
+        return proof.ExactAccountState {
+            known: false,
+            slot: 0u64,
+            account_slot: 0u64,
+            account: .None,
+            last_write_sig: .None,
+            last_write_slot: .None,
+        }
+    }
+    let keys_one: [codec.Key; 1] = [pubkey]
+    let slot_res = try s.rpc_ctx.exact.account_read_slot(keys_one, .None, .None)
+    let .Ok(eff_slot) = slot_res else {
+        return proof.ExactAccountState {
+            known: false,
+            slot: 0u64,
+            account_slot: 0u64,
+            account: .None,
+            last_write_sig: .None,
+            last_write_slot: .None,
+        }
+    }
+    let acct_opt = match try s.rpc_ctx.store.get(pubkey) {
+        .Ok(opt) => opt,
+        .Err(_) => {
+            return proof.ExactAccountState {
+                known: false,
+                slot: 0u64,
+                account_slot: 0u64,
+                account: .None,
+                last_write_sig: .None,
+                last_write_slot: .None,
+            }
+        },
+    }
+    proof.ExactAccountState {
+        known: true,
+        slot: eff_slot,
+        account_slot: s.rpc_ctx.exact.exact_slot,
+        account: move acct_opt,
+        last_write_sig: .None,
+        last_write_slot: .None,
+    }
+}
+
+/// Converts a `StreamFastloadReport` into a legacy `SnapshotLoadReport`.
+pub fn stream_report_to_load_report(r: snapshot.StreamFastloadReport) -> snapshot.SnapshotLoadReport {
+    snapshot.SnapshotLoadReport {
+        slot: r.slot,
+        base_slot: .None,
+        accounts_loaded: r.accounts_loaded,
+        lthash: accounts.clone_lthash(r.lthash),
+        manifest: clone_bank_manifest(r.manifest),
+    }
+}
+
+/// Streams a full Solana snapshot archive (`tar`, `tar.zst`, `tar.bz2`) directly from disk (`path`)
+/// into `AccountStore` + `IndexStore` with ZERO whole-file RAM read and ZERO 4 GiB cap!
+/// Updates `ExactState`, `BankManifest`, `LeaderScheduleCache`, and `HistoryStore` anchor,
+/// and durably commits `state_meta.bin` & `bank.bbls`.
+pub fn StateServer.load_snapshot_file_with_opts(
+    mut s: StateServer,
+    path: str,
+    threads: u64,
+    tmp_dir: Option<str>,
+) -> snapshot.StreamFastloadReport needs { std.sys.Fs, std.sys.Threads } fails { AppError } {
+    s.snapshot_status = "loading"
+    s.snapshot_last_error = .None
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => {
+            let msg = "failed stating snapshot file $path: ${e.path}"
+            s.snapshot_status = "error"
+            s.snapshot_last_error = .Some(msg.clone())
+            fail AppError.Io { msg }
+        },
+    }
+    let byte_len = st.len
+    let eff_threads = if threads > 0u64 { threads } else { DEFAULT_FASTLOAD_THREADS }
+    let eff_tmp: str = match tmp_dir {
+        .Some(td) => td.clone(),
+        .None => std.path.join(s.config.state_dir, ".fastload_tmp"),
+    }
+    let fl_cfg = snapshot.StreamFastloadConfig {
+        threads: eff_threads,
+        tmp_dir: move eff_tmp,
+        max_unpacked_bytes: std.u64.MAX,
+    }
+    let report = try {
+        snapshot.fastload_file_streaming(path, mut s.rpc_ctx.store, mut s.rpc_ctx.idx, fl_cfg)?
+    } catch {
+        err => {
+            let msg = snapshot_err_msg(err)
+            s.snapshot_status = "error"
+            s.snapshot_last_error = .Some(msg.clone())
+            fail AppError.Snapshot { msg }
+        },
+    }
+
+    // `fastload_file_streaming` already installed `BSIX` v2 shards + `index.desc` cleanly;
+    // only flush supply metadata if `manifest.capitalization` differs from indexed supply.
+    if report.manifest.capitalization > 0u64 && report.manifest.capitalization != s.rpc_ctx.idx.total_supply {
+        s.rpc_ctx.idx.set_total_supply(report.manifest.capitalization)
+        let _ = try s.rpc_ctx.idx.flush_deltas()
+    }
+    s.rpc_ctx.bank_state = clone_bank_manifest(report.manifest)
+    s.rpc_ctx.exact = tap.ExactState.new(report.slot, report.slot)
+    if s.rpc_ctx.hist.tip_slot() > s.rpc_ctx.exact.tip_slot {
+        s.rpc_ctx.exact.tip_slot = s.rpc_ctx.hist.tip_slot()
+    }
+    s.proof_store.set_indexed_slot(s.head_slot())
+    let _ = try s.rpc_ctx.hist.note_bank_anchor(report.slot, report.manifest.block_height, report.manifest.transaction_count)
+    let _ = s.refresh_schedule_from_bank()
+    s.load_runtime_written_votes()
+    s.snapshot_status = "ready"
+    s.snapshot_active = false
+    s.indexes_ready = true
+    s.snapshot_accounts_loaded = report.accounts_loaded
+    s.snapshot_bytes_loaded = byte_len
+    s.sync_local_chain()
+    s.save_state_meta()?
+    report
+}
+
+/// Loads a full Solana snapshot archive (`tar`, `tar.zst`, `tar.bz2`) from `path` via streaming
+/// disk-to-disk `fastload_file_streaming` (zero 4 GiB cap, zero whole-file read into RAM).
+pub fn StateServer.load_snapshot_file(
+    mut s: StateServer,
+    path: str,
+) -> snapshot.SnapshotLoadReport needs { std.sys.Fs, std.sys.Threads } fails { AppError } {
+    let rep = s.load_snapshot_file_with_opts(path, DEFAULT_FASTLOAD_THREADS, .None)?
+    stream_report_to_load_report(rep)
+}
+
+/// Clones a `LayerFront` overlay map for Phase-1 front publish prior to durable `commit_prepared_layer`.
+pub fn clone_overlay_map(
+    src: Map<codec.Key, Option<codec.StoredAccount>>,
+) -> Map<codec.Key, Option<codec.StoredAccount>> {
+    let ks = src.keys_view()
+    let vs = src.values_view()
+    let out: Map<codec.Key, Option<codec.StoredAccount>> = Map.with_capacity(ks.len())
+    for i in 0u64..ks.len() {
+        out.insert(ks[i], index.clone_opt_account(vs[i]))
+    }
+    out
+}
+
+/// Applies an incremental snapshot layer archive (`path`) anchored at `base_slot` using streaming
+/// disk-to-disk unpack + fingerprint skip (`stream_incremental_layer_file_filtered`), read-only
+/// `prepare_layer_against_view` (SIMD-0215 `LtHash` verified), atomic `publish_layer_front` ->
+/// `commit_prepared_layer`, incremental `IndexStore.apply_changes` + `flush_deltas()` (never
+/// rewriting base shards), and O(changed) Vote-account runtime-written registration!
+pub fn StateServer.apply_layer_file(
+    mut s: StateServer,
+    path: str,
+    base_slot: u64,
+) -> accounts.LayerApplyReport needs { std.sys.Fs } fails { AppError } {
+    let tmp_dir = std.path.join(s.config.state_dir, ".layer_tmp_sync")
+    let _ = try std.sys.Fs.remove_tree(tmp_dir)
+    defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+
+    let fp_seed = s.rpc_ctx.store.fingerprint_seed()
+    let fp_slot = s.rpc_ctx.store.fingerprint_slot()
+    let fp_entries = s.rpc_ctx.store.fingerprint_entries_clone()
+
+    let streamed = try {
+        snapshot.stream_incremental_layer_file_filtered(
+            path,
+            base_slot,
+            fp_seed,
+            fp_slot,
+            move fp_entries,
+            tmp_dir,
+        )?
+    } catch {
+        err => fail AppError.Snapshot { msg: snapshot_err_msg(err) },
+    }
+
+    let prev_view = s.rpc_ctx.store.view()
+    let listed = listed_keys_of(streamed.listed_live_keys.view_of(), streamed.listed_closed_keys.view_of())
+    let gone_keys = s.rpc_ctx.exact.gone_since_last_layer(base_slot, streamed.layer.manifest.slot, listed, prev_view)
+    let (_, stored_of_gone) = try { prev_view.get_many(gone_keys.view_of())? } catch {
+        err => fail AppError.Accounts { msg: accounts_err_msg(err) },
+    }
+    let gone = close_gone_accounts(mut streamed.layer.batch, gone_keys.view_of(), stored_of_gone.view_of())
+    let prep_fps: Map<codec.Key, u64> = Map.new()
+    let prep = try {
+        accounts.prepare_layer_against_view(
+            prev_view,
+            fp_seed,
+            fp_slot,
+            prep_fps,
+            streamed.layer.batch,
+        )?
+    } catch {
+        err => fail AppError.Accounts { msg: accounts_err_msg(err) },
+    }
+    prep.skips_this_layer = prep.skips_this_layer.saturating_add(streamed.fp_skips)
+    if !streamed.next_fps.is_empty() {
+        prep.next_fps = with_gone_prints(move streamed.next_fps, prep.next_fps.view_of(), gone)
+    }
+
+    let manifest = clone_bank_manifest(streamed.layer.manifest)
+    let effective_keys: Vec<codec.Key> = prep.effective_keys.view_of().to_vec()
+    let old_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.with_capacity(prep.old_rows.len())
+    for i in 0u64..prep.old_rows.len() {
+        old_rows.push((prep.old_rows[i].0, index.clone_opt_account(prep.old_rows[i].1)))
+    }
+    let new_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.with_capacity(prep.effective_keys.len())
+    for i in 0u64..prep.effective_keys.len() {
+        new_rows.push((prep.effective_keys[i], index.clone_opt_account(prep.effective_accs[i])))
+    }
+
+    // Phase 1: Install verified LayerFront immediately, then Phase 2: durable BSCL + accounts.desc commit.
+    let front_copy = clone_overlay_map(prep.front_overlay)
+    s.rpc_ctx.store.publish_layer_front(prep.slot, prep.lthash, move front_copy)
+    let report = try {
+        s.rpc_ctx.store.commit_prepared_layer(move prep)?
+    } catch {
+        err => fail AppError.Accounts { msg: accounts_err_msg(err) },
+    }
+
+    let all_changed_keys: Vec<codec.Key> = effective_keys.view_of().to_vec()
+    // `ExactState` judges for itself what is closed.
+    let changed_keys: Vec<codec.Key> = Vec.with_capacity(effective_keys.len())
+    for i in 0u64..effective_keys.len() {
+        if !gone.contains(effective_keys[i]) { changed_keys.push(effective_keys[i]) }
+    }
+    let judgment = match try s.rpc_ctx.exact.step_layer_with_view(
+        base_slot,
+        manifest.slot,
+        streamed.listed_live_keys.view_of(),
+        streamed.listed_closed_keys.view_of(),
+        changed_keys.view_of(),
+        prev_view,
+        true,
+    ) {
+        .Ok(rep) => tap.LayerJudgment { closed_keys: move rep.closed_keys, doubt_keys: move rep.doubt_keys, reset_all: rep.reset_all },
+        .Err(_) => {
+            let rep = s.rpc_ctx.exact.step_layer_exact(
+                base_slot,
+                manifest.slot,
+                streamed.listed_live_keys.view_of(),
+                streamed.listed_closed_keys.view_of(),
+                changed_keys.view_of(),
+                true,
+            )
+            tap.LayerJudgment { closed_keys: move rep.closed_keys, doubt_keys: move rep.doubt_keys, reset_all: rep.reset_all }
+        },
+    }
+    for i in 0u64..judgment.closed_keys.len() {
+        let ck = judgment.closed_keys[i]
+        if gone.contains(ck) { continue }
+        let prev: Option<codec.StoredAccount> = match try prev_view.get(ck) {
+            .Ok(opt) => opt,
+            .Err(_) => .None,
+        }
+        old_rows.push((ck, move prev))
+        new_rows.push((ck, .None))
+        all_changed_keys.push(ck)
+    }
+
+    // Register ONLY changed Vote accounts in ExactState (NEVER scan all Vote program accounts!).
+    for i in 0u64..new_rows.len() {
+        if new_rows[i].1 is .Some(acc) {
+            if acc.owner == codec.VOTE_PROGRAM_ID && acc.lamports > 0u64 {
+                s.rpc_ctx.exact.register_vote_account(new_rows[i].0, acc.data.view_of())
+            }
+        }
+    }
+
+    try {
+        s.rpc_ctx.idx.apply_changes(manifest.slot, old_rows, new_rows)?
+    } catch {
+        _ => fail AppError.Index { msg: "failed applying incremental layer changes to IndexStore" },
+    }
+
+    // Preserve prior epoch_stakes if the incremental manifest carries none.
+    let had_stakes = !manifest.epoch_stakes.is_empty()
+    let prev_stakes: Vec<(u64, Vec<bank.EpochVoteStake>)> = if had_stakes {
+        []
+    } else {
+        clone_bank_manifest(s.rpc_ctx.bank_state).epoch_stakes
+    }
+    s.rpc_ctx.bank_state = clone_bank_manifest(manifest)
+    if !had_stakes && !prev_stakes.is_empty() {
+        s.rpc_ctx.bank_state.epoch_stakes = move prev_stakes
+    }
+    if s.rpc_ctx.bank_state.capitalization > 0u64 {
+        s.rpc_ctx.idx.set_total_supply(s.rpc_ctx.bank_state.capitalization)
+    }
+    try {
+        s.rpc_ctx.idx.flush_deltas()?
+    } catch {
+        _ => fail AppError.Index { msg: "failed flushing incremental layer index deltas" },
+    }
+    let _ = try s.rpc_ctx.hist.note_bank_anchor(
+        s.rpc_ctx.bank_state.slot,
+        s.rpc_ctx.bank_state.block_height,
+        s.rpc_ctx.bank_state.transaction_count,
+    )
+    if !s.rpc_ctx.bank_state.epoch_stakes.is_empty() {
+        let _ = s.refresh_schedule_from_bank()
+    }
+    s.hub.publish_layer(s.rpc_ctx.store, s.rpc_ctx.exact, all_changed_keys.view_of())
+    s.sync_local_chain()
+    s.save_state_meta()?
+    report
+}
+
+/// Scans `dir` for local `incremental-snapshot-<base>-<slot>-*.tar.zst` files matching the
+/// server's current `base_slot` with `slot > exact_slot` and applies them in ascending order.
+pub fn StateServer.load_local_layers_from_dir(
+    mut s: StateServer,
+    dir: str,
+) -> u64 needs { std.sys.Fs } fails { AppError } {
+    if dir.is_empty() || s.rpc_ctx.exact.base_slot == 0u64 {
+        return 0u64
+    }
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(es) => es,
+        .Err(_) => return 0u64,
+    }
+    let candidates: Vec<(u64, u64, str)> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if snapshot.parse_snapshot_filename(name) is .Some(parsed) {
+            if parsed.is_incremental {
+                if parsed.base_slot is .Some(b) {
+                    if b == s.rpc_ctx.exact.base_slot && parsed.slot > s.rpc_ctx.exact.exact_slot {
+                        candidates.push((parsed.slot, b, std.path.join(dir, name)))
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_by({ a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    })
+    let applied: u64 = 0
+    for i in 0u64..candidates.len() {
+        let _ = s.apply_layer_file(candidates[i].2, candidates[i].1)?
+        applied += 1u64
+    }
+    applied
+}
+
+/// Loads a concatenated local `BTAP` frame fixture file (types 1..=7) offline, ingesting every
+/// frame into `HistoryStore`, `ExactState`, `FeeOracle`, `ZkState`, `ShredProofStore`, and
+/// `SubscriptionHub`, then durably flushes all stores.
+pub fn StateServer.load_btap_file(
+    mut s: StateServer,
+    path: str,
+) -> u64 needs { std.sys.Fs } fails { AppError } {
+    let raw_bs = try {
+        std.sys.Fs.read_regular_bounded(path, snapshot.DEFAULT_MAX_UNPACKED_BYTES)?
+    } catch {
+        e => fail AppError.Io { msg: "failed reading BTAP file $path: ${e.path}" },
+    }
+    let raw = raw_bs.view_of()
+    let pos: u64 = 0
+    let count: u64 = 0
+    while pos < raw.len() {
+        let (frame, consumed) = try {
+            tap.decode_btap_frame(raw[pos..raw.len()])?
+        } catch {
+            _ => fail AppError.Io { msg: "corrupt BTAP frame in $path at byte $pos" },
+        }
+        if consumed == 0u64 {
+            fail AppError.Io { msg: "zero-length BTAP frame in $path at byte $pos" }
+        }
+        s.ingest_btap_frame(frame)?
+        pos += consumed
+        count += 1u64
+    }
+    s.flush_all()
+    count
+}
+
+/// Ingests one `BTAP` v1/v2 frame (types 1..=7) into `HistoryStore`, `ExactState`, `FeeOracle`,
+/// `ZkState`, `ShredProofStore`, and `SubscriptionHub`!
+pub fn StateServer.ingest_btap_frame(
+    mut s: StateServer,
+    frame: tap.TapFrame,
+) needs { std.sys.Fs } fails { AppError } {
+    match frame {
+        .Block { slot, parent_slot, block_time, blockhash, txs } => {
+            let total_tx_count = txs.len().to_u32()
+            let kept_txs: Vec<history.StoredTxRecord> = []
+            let parsed_txs: Vec<codec.ParsedTx> = []
+            let written_keys: Vec<codec.Key> = []
+            let fee_samples: Vec<rpc_chain.FeeTxSample> = []
+            let live_tx_events: Vec<streams.LiveTxEvent> = []
+            let live_votes: Vec<streams.LiveVoteEvent> = []
+            let sig_strings: Vec<str> = []
+            let all_read = true
+            let open: Vec<tap.OpenLookup> = []
+            let appended: Vec<(codec.Key, Vec<codec.Key>)> = []
+            let addr_ranks: std.Map<codec.Key, Vec<u32>> = std.Map.new()
+
+            for i in 0u64..txs.len() {
+                let raw = txs[i]
+                let rank = i.to_u32()
+                match try codec.parse_transaction(raw.view_of()) {
+                    .Ok(ptx) => {
+                        let wkeys = collect_tx_writable_keys(ptx, s.rpc_ctx.store, s.rpc_ctx.hist, s.rpc_ctx.exact, mut open)
+                        for t in move tap.appended_tables_of(ptx) { appended.push(move t) }
+                        for w in 0u64..wkeys.len() {
+                            written_keys.push(wkeys[w])
+                        }
+                        let cu_price = rpc_chain.tx_cu_price_micro_lamports(ptx)
+                        fee_samples.push(rpc_chain.FeeTxSample {
+                            micro_lamports_per_cu: cu_price,
+                            writable_accounts: move wkeys,
+                        })
+
+                        let is_vote = codec.tx_is_vote(ptx)
+                        if is_vote {
+                            let extracted_votes = streams.extract_votes_from_raw_tx(raw.view_of())
+                            for vi in 0u64..extracted_votes.len() {
+                                let v = extracted_votes[vi]
+                                live_votes.push(streams.LiveVoteEvent {
+                                    vote_pubkey: v.vote_pubkey,
+                                    signature: v.signature,
+                                    hash: v.hash,
+                                    slots: v.slots.view_of().to_vec(),
+                                    timestamp: v.timestamp,
+                                })
+                            }
+                        } else if !ptx.signatures.is_empty() {
+                            let primary_sig = ptx.signatures[0]
+                            sig_strings.push(codec.sig_to_base58(primary_sig))
+                            for k_i in 0u64..ptx.account_keys.len() {
+                                let ak = ptx.account_keys[k_i]
+                                let slot_idx = addr_ranks.ensure(ak, [])
+                                addr_ranks.push_at(slot_idx, rank)
+                            }
+                            // The accounts that it names through tables, as far as the tables are known.
+                            for l_i in 0u64..ptx.address_table_lookups.len() {
+                                let lkp = ptx.address_table_lookups[l_i]
+                                let entries = streams.resolve_alt_entries(lkp.account_key, s.rpc_ctx.store, s.rpc_ctx.hist)
+                                let indexes = lkp.writable_indexes.view_of().to_vec()
+                                for i_i in 0u64..lkp.readonly_indexes.len() { indexes.push(lkp.readonly_indexes[i_i]) }
+                                for i_i in 0u64..indexes.len() {
+                                    let at = indexes[i_i].to_u64()
+                                    if at >= entries.len() { continue }
+                                    let slot_idx = addr_ranks.ensure(entries[at], [])
+                                    addr_ranks.push_at(slot_idx, rank)
+                                }
+                            }
+                            let has_memo = tx_has_memo_program(ptx)
+                            kept_txs.push(history.StoredTxRecord {
+                                rank,
+                                signature: primary_sig,
+                                raw_tx: raw.view_of().to_vec(),
+                                has_memo,
+                            })
+                            live_tx_events.push(streams.LiveTxEvent {
+                                signature: primary_sig,
+                                slot,
+                                rank,
+                                err: .None,
+                                result_known: false,
+                                logs_known: false,
+                                mentions: ptx.account_keys.view_of().to_vec(),
+                                logs: [],
+                                is_vote: false,
+                                raw_tx: raw.view_of().to_vec(),
+                            })
+                        }
+                        parsed_txs.push(move ptx)
+                    },
+                    .Err(_) => {
+                        all_read = false
+                    },
+                }
+            }
+
+            let touched_addrs: Vec<(codec.Key, Vec<u32>)> = []
+            addr_ranks.for_each { addr, ranks =>
+                touched_addrs.push((addr, ranks.view_of().to_vec()))
+            }
+
+            let parent_bh = s.rpc_ctx.hist.blockhash_at(parent_slot) ?? codec.Key.zero()
+            let prev_height = s.rpc_ctx.hist.block_height_at(parent_slot) ?? s.latest_block_height()
+            let new_height = prev_height.saturating_add(1u64)
+            let rec = history.StoredBlockRecord {
+                slot,
+                parent_slot,
+                blockhash,
+                parent_blockhash: parent_bh,
+                block_time: .Some(block_time),
+                block_height: new_height,
+                total_tx_count,
+                generation: 1u32,
+                txs: move kept_txs,
+            }
+
+            try {
+                s.rpc_ctx.hist.put_block(rec, touched_addrs)?
+            } catch {
+                _ => fail AppError.History { msg: "failed storing BTAP block at slot $slot" },
+            }
+
+            let is_complete = all_read && open.is_empty()
+            s.rpc_ctx.exact.record_block(slot, parent_slot, blockhash, written_keys.view_of(), is_complete)
+            if all_read && !is_complete {
+                s.rpc_ctx.exact.keep_open_block(tap.OpenBlock { slot, parent_slot, blockhash, lookups: move open, keys: [] })
+            }
+            for i in 0u64..appended.len() {
+                s.rpc_ctx.exact.record_table_append(slot, appended[i].0, appended[i].1.view_of())
+            }
+            let bt_ms: Option<u64> = if block_time > 0i64 { .Some(block_time.to_u64().saturating_mul(1000u64)) } else { .None }
+            let ws_fee_samples: Vec<(u64, Vec<codec.Key>)> = Vec.with_capacity(fee_samples.len())
+            for fi in 0u64..fee_samples.len() {
+                ws_fee_samples.push((fee_samples[fi].micro_lamports_per_cu, fee_samples[fi].writable_accounts.view_of().to_vec()))
+            }
+            s.fee_oracle.record_block(slot, bt_ms, total_tx_count.to_u64(), move fee_samples)
+            s.hub.fee_oracle.record_block(slot, ws_fee_samples.view_of())
+            s.zk.observe_block(slot, parsed_txs.view_of())
+            s.proof_store.set_indexed_slot(slot)
+            if slot >= s.rpc_ctx.bank_state.slot {
+                s.rpc_ctx.bank_state.slot = slot
+                s.rpc_ctx.bank_state.parent_slot = parent_slot
+                s.rpc_ctx.bank_state.blockhash = blockhash
+                s.rpc_ctx.bank_state.block_height = new_height
+            }
+            s.blocks_ingested += 1
+            s.txs_ingested = s.txs_ingested.saturating_add(total_tx_count.to_u64())
+
+            // Fan out live block & vote notifications to subscribed WebSocket clients.
+            let live_blk = streams.LiveBlockEvent {
+                slot,
+                parent_slot,
+                blockhash: codec.key_to_base58(blockhash),
+                parent_blockhash: codec.key_to_base58(parent_bh),
+                block_time: .Some(block_time),
+                block_height: .Some(new_height),
+                tx_count: total_tx_count,
+                signatures: move sig_strings,
+                is_backfill: false,
+            }
+            s.hub.publish_block(live_blk, live_tx_events.view_of())
+            if !live_votes.is_empty() {
+                s.hub.publish_votes(live_votes.view_of())
+            }
+            s.sync_local_chain()
+        },
+        .EarlySlot { slot, parent_slot } => {
+            s.early_slots_seen += 1
+            if slot > s.rpc_ctx.exact.tip_slot {
+                s.rpc_ctx.exact.tip_slot = slot
+            }
+            s.hub.publish_early_slot(slot, parent_slot)
+        },
+        .EarlyBatch { slot, .. } => {
+            s.early_batches_seen += 1
+            if slot > s.rpc_ctx.exact.tip_slot {
+                s.rpc_ctx.exact.tip_slot = slot
+            }
+        },
+        .EarlyEntries { slot, entries, .. } => {
+            s.early_entries_seen += 1
+            if slot > s.rpc_ctx.exact.tip_slot {
+                s.rpc_ctx.exact.tip_slot = slot
+            }
+            s.shredstream.publish_entries_with_store(slot, entries.view_of(), s.rpc_ctx.store)
+        },
+        .SlotAbort { parent_slot, .. } => {
+            s.slot_aborts_seen += 1
+            if parent_slot > 0u64 {
+                s.rpc_ctx.exact.rewind_fork(parent_slot)
+            }
+        },
+        .BlockProof { slot, payload } => {
+            let .Some(stored) = stored_block_proof_of(slot, payload.view_of()) else {
+                fail AppError.Io { msg: "malformed BTAP BlockProof frame at slot $slot" }
+            }
+            let _ = s.proof_store.put_block_proof(stored)
+        },
+        .BlockShreds { slot, payload } => {
+            let _ = try {
+                tap.parse_block_shreds(slot, payload.view_of())?
+            } catch {
+                _ => fail AppError.Io { msg: "malformed BTAP BlockShreds frame at slot $slot" },
+            }
+            let _ = s.proof_store.put_shred_leaves_bytes(slot, proof.leaves_with_slot(slot, payload.view_of()).view_of())
+        },
+    }
+}
+
+/// Flushes durable metadata for history, index deltas, and `state_meta.bin` / `bank.bbls` before shutdown.
+pub fn StateServer.flush_all(mut s: StateServer) needs { std.sys.Fs } {
+    let _ = try s.rpc_ctx.hist.flush()
+    let _ = try s.rpc_ctx.idx.flush_deltas()
+    let _ = try s.save_state_meta()
+}
+
+// ---------------------------------------------------------------------------
+// Rate Limiting (Official Cloudflare CIDRs + Anti-Spoof + IPv6 `/64`)
+// ---------------------------------------------------------------------------
+
+/// Official Cloudflare IPv4 edge CIDRs matching `state/src/http.rs::CLOUDFLARE_IPV4_CIDRS`.
+priv const CLOUDFLARE_IPV4_CIDRS: [([u8; 4], u32); 15] = [
+    ([173u8, 245u8, 48u8, 0u8], 20u32),
+    ([103u8, 21u8, 244u8, 0u8], 22u32),
+    ([103u8, 22u8, 200u8, 0u8], 22u32),
+    ([103u8, 31u8, 4u8, 0u8], 22u32),
+    ([141u8, 101u8, 64u8, 0u8], 18u32),
+    ([108u8, 162u8, 192u8, 0u8], 18u32),
+    ([190u8, 93u8, 240u8, 0u8], 20u32),
+    ([188u8, 114u8, 96u8, 0u8], 20u32),
+    ([197u8, 234u8, 240u8, 0u8], 22u32),
+    ([198u8, 41u8, 128u8, 0u8], 17u32),
+    ([162u8, 158u8, 0u8, 0u8], 15u32),
+    ([104u8, 16u8, 0u8, 0u8], 13u32),
+    ([104u8, 24u8, 0u8, 0u8], 14u32),
+    ([172u8, 64u8, 0u8, 0u8], 13u32),
+    ([131u8, 0u8, 72u8, 0u8], 22u32),
+]
+
+/// Official Cloudflare IPv6 edge CIDRs (top 64 bits + prefix <= 32) matching `state/src/http.rs`.
+priv const CLOUDFLARE_IPV6_CIDRS: [(u64, u32); 7] = [
+    (0x2400_cb00_0000_0000u64, 32u32),
+    (0x2606_4700_0000_0000u64, 32u32),
+    (0x2803_f800_0000_0000u64, 32u32),
+    (0x2405_b500_0000_0000u64, 32u32),
+    (0x2405_8100_0000_0000u64, 32u32),
+    (0x2a06_98c0_0000_0000u64, 29u32),
+    (0x2c0f_f248_0000_0000u64, 32u32),
+]
+
+priv fn ipv4_u32(o: [u8; 4]) -> u32 {
+    (o[0].to_u32() << 24) | (o[1].to_u32() << 16) | (o[2].to_u32() << 8) | o[3].to_u32()
+}
+
+priv fn ipv4_in_cidr(o: [u8; 4], net: [u8; 4], prefix: u32) -> bool {
+    let mask: u32 = if prefix == 0u32 { 0u32 } else { 0xffff_ffffu32 << (32u32 - prefix) }
+    (ipv4_u32(o) & mask) == (ipv4_u32(net) & mask)
+}
+
+priv fn ipv6_mapped_ipv4(o: [u8; 16]) -> Option<[u8; 4]> {
+    for i in 0u64..10u64 {
+        if o[i] != 0u8 { return .None }
+    }
+    if o[10] == 0xffu8 && o[11] == 0xffu8 {
+        return .Some([o[12], o[13], o[14], o[15]])
+    }
+    .None
+}
+
+/// Returns `true` iff `ip` lies inside an official Cloudflare IPv4 or IPv6 CIDR (including `::ffff:a.b.c.d`).
+pub fn is_cloudflare_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => {
+            let o = v4.octets()
+            for c in CLOUDFLARE_IPV4_CIDRS {
+                if ipv4_in_cidr(o, c.0, c.1) { return true }
+            }
+            false
+        },
+        .V6(v6) => {
+            let o = v6.octets()
+            if ipv6_mapped_ipv4(o) is .Some(v4o) {
+                for c in CLOUDFLARE_IPV4_CIDRS {
+                    if ipv4_in_cidr(v4o, c.0, c.1) { return true }
+                }
+                return false
+            }
+            let hi = std.bytes.load_u64_be(o, 0)
+            for c in CLOUDFLARE_IPV6_CIDRS {
+                let mask = 0xffff_ffff_ffff_ffffu64 << (64u32 - c.1).to_u64()
+                if (hi & mask) == (c.0 & mask) { return true }
+            }
+            false
+        },
+    }
+}
+
+priv fn is_loopback_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => {
+            let o = v4.octets()
+            o[0] == 127u8
+        },
+        .V6(v6) => {
+            let o = v6.octets()
+            if ipv6_mapped_ipv4(o) is .Some(v4o) {
+                return v4o[0] == 127u8
+            }
+            o[0] == 0 && o[1] == 0 && o[2] == 0 && o[3] == 0
+                && o[4] == 0 && o[5] == 0 && o[6] == 0 && o[7] == 0
+                && o[8] == 0 && o[9] == 0 && o[10] == 0 && o[11] == 0
+                && o[12] == 0 && o[13] == 0 && o[14] == 0 && o[15] == 1u8
+        },
+    }
+}
+
+/// Parses a bare IPv4/IPv6 or `IPv4:port` / `[IPv6]:port` header token.
+priv fn parse_ip_token(raw: str) -> Option<std.sys.IpAddr> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    if (try std.sys.IpAddr.parse(t)) is .Ok(ip) {
+        return .Some(ip)
+    }
+    if parse_bind_host_port(t) is .Some((h, _)) {
+        if (try std.sys.IpAddr.parse(h)) is .Ok(ip) {
+            return .Some(ip)
+        }
+    }
+    .None
+}
+
+priv fn parse_all_xff_ips(headers: [(str, str)]) -> Vec<std.sys.IpAddr> {
+    let out: Vec<std.sys.IpAddr> = []
+    let vals = http.header_get_all(headers, "x-forwarded-for")
+    for i in 0u64..vals.len() {
+        let parts = split_env_list(vals[i])
+        for j in 0u64..parts.len() {
+            if parse_ip_token(parts[j]) is .Some(ip) {
+                out.push(ip)
+            }
+        }
+    }
+    out
+}
+
+priv fn pick_cloudflare_client_ip(
+    cf_ip: Option<std.sys.IpAddr>,
+    xff: [std.sys.IpAddr],
+    fallback: std.sys.IpAddr,
+) -> std.sys.IpAddr {
+    if cf_ip is .Some(ip) { return ip }
+    let i = xff.len()
+    while i > 0u64 {
+        i -= 1u64
+        if !is_cloudflare_ip(xff[i]) {
+            return xff[i]
+        }
+    }
+    if !xff.is_empty() { return xff[0] }
+    fallback
+}
+
+/// Resolves `(bucket_key_8B, exempt_from_rate_limit)` with official Cloudflare CIDR verification,
+/// IPv6 `/64` prefix collapsing, and exact anti-spoof rules matching `state/src/http.rs`:
+/// - Direct non-loopback TCP peer: trusts `CF-Connecting-IP` ONLY when peer IP is in Cloudflare CIDRs;
+///   otherwise ignores ALL forwarding headers and keys strictly on peer IP!
+/// - Local Unix socket or loopback TCP proxy:
+///   - Zero proxy headers: loopback TCP -> exempt; Unix socket -> NOT exempt (fail closed).
+///   - Any proxy header present -> NEVER loopback-exempt (even if spoofed to `127.0.0.1` / `::1`)!
+///   - Reads immediate upstream hop (`X-Blood-Real-Peer` -> rightmost `X-Forwarded-For` -> `X-Real-IP`).
+///   - Trusts `CF-Connecting-IP` ONLY if that upstream hop is an official Cloudflare IP!
+///   - Bare spoofed `CF-Connecting-IP` with no upstream hop is IGNORED (charges local bucket).
+/// - Valid `X-Send-Key` always grants exemption.
+pub fn resolve_rate_limit(
+    headers: [(str, str)],
+    peer_ip_str: str,
+    is_unix_peer: bool,
+    send_key: str,
+) -> ([u8; 8], bool) {
+    resolve_rate_limit_with_proxy(headers, peer_ip_str, is_unix_peer, send_key, true)
+}
+
+/// Resolves rate-limit bucket + exemption honoring `TRUST_PROXY`, official Cloudflare CIDRs,
+/// Caddy `X-Blood-Real-Peer` / `X-Forwarded-For` / `X-Real-IP`, anti-spoof rules, and IPv6 `/64`.
+pub fn resolve_rate_limit_with_proxy(
+    headers: [(str, str)],
+    peer_ip_str: str,
+    is_unix_peer: bool,
+    send_key: str,
+    trust_proxy: bool,
+) -> ([u8; 8], bool) {
+    let has_valid_key = !send_key.is_empty() && is_send_key_authorized(headers, send_key)
+    let has_proxy_hdr = http.header_has(headers, "cf-connecting-ip")
+        || http.header_has(headers, "x-forwarded-for")
+        || http.header_has(headers, "x-real-ip")
+        || http.header_has(headers, "x-blood-real-peer")
+
+    let cf_ip: Option<std.sys.IpAddr> = match http.header_get(headers, "cf-connecting-ip") {
+        .Some(v) => parse_ip_token(v),
+        .None => .None,
+    }
+    let xff_ips = parse_all_xff_ips(headers)
+    let peer_ip_opt = parse_ip_token(peer_ip_str)
+
+    // Case 1: Direct non-loopback TCP peer.
+    if !is_unix_peer {
+        if peer_ip_opt is .Some(pip) {
+            if !is_loopback_ip(pip) {
+                let effective = if trust_proxy && is_cloudflare_ip(pip) {
+                    pick_cloudflare_client_ip(cf_ip, xff_ips.view_of(), pip)
+                } else {
+                    pip
+                }
+                return (evloop.ip_addr_bucket(effective), has_valid_key)
+            }
+        }
+    }
+
+    // Case 2: Local Unix domain socket or loopback TCP proxy / direct localhost.
+    let local_bucket = match peer_ip_opt {
+        .Some(ip) => evloop.ip_addr_bucket(ip),
+        .None => evloop.ipv4_bucket([127u8, 0u8, 0u8, 1u8]),
+    }
+    if !trust_proxy && !is_unix_peer {
+        // Explicit `TRUST_PROXY=0`: never honor forwarding headers on TCP loopback.
+        let exempt = has_valid_key || !has_proxy_hdr
+        return (local_bucket, exempt)
+    }
+    if !has_proxy_hdr {
+        let exempt = has_valid_key || !is_unix_peer
+        return (local_bucket, exempt)
+    }
+
+    // Immediate remote peer observed by Caddy (`X-Blood-Real-Peer` -> rightmost XFF -> `X-Real-IP`).
+    let real_peer_hdr: Option<std.sys.IpAddr> = match http.header_get(headers, "x-blood-real-peer") {
+        .Some(v) => parse_ip_token(v),
+        .None => .None,
+    }
+    let x_real_hdr: Option<std.sys.IpAddr> = match http.header_get(headers, "x-real-ip") {
+        .Some(v) => parse_ip_token(v),
+        .None => .None,
+    }
+    let last_xff: Option<std.sys.IpAddr> = if xff_ips.is_empty() {
+        .None
+    } else {
+        .Some(xff_ips[xff_ips.len() - 1u64])
+    }
+    let upstream_hop: Option<std.sys.IpAddr> = match real_peer_hdr {
+        .Some(ip) => .Some(ip),
+        .None => match last_xff {
+            .Some(ip) => .Some(ip),
+            .None => x_real_hdr,
+        },
+    }
+
+    if upstream_hop is .Some(hop_ip) {
+        let effective = if is_cloudflare_ip(hop_ip) {
+            pick_cloudflare_client_ip(cf_ip, xff_ips.view_of(), hop_ip)
+        } else {
+            // Direct non-Cloudflare client behind proxy: IGNORE spoofed CF-Connecting-IP!
+            hop_ip
+        }
+        return (evloop.ip_addr_bucket(effective), has_valid_key)
+    }
+
+    // Bare forwarding header (e.g. spoofed CF-Connecting-IP) with NO upstream hop: ignore CF header!
+    (local_bucket, has_valid_key)
+}
+
+/// Top-level request entrypoint enforcing rate limiting, CORS, zstd compression, and all 80 routes.
+pub fn StateServer.handle_http_request(
+    mut s: StateServer,
+    req: http.HttpRequest,
+    is_unix_peer: bool,
+    now_ns: u64,
+    now_ms: u64,
+) -> http.HttpResponse needs { std.sys.Fs, std.sys.Net } {
+    let (bucket, exempt) = resolve_rate_limit_with_proxy(
+        req.headers,
+        req.peer_ip,
+        is_unix_peer,
+        s.config.send_key,
+        s.config.trust_proxy,
+    )
+    if !exempt && req.method != "OPTIONS" {
+        if !s.rate_limiter.allow(bucket, now_ns, 1u64) {
+            return build_rate_limit_429(req.headers)
+        }
+    }
+    dispatch_http_route(mut s, req, exempt, bucket, now_ns, now_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Live HTTP/1.1 + WebSocket & HTTP/2 gRPC Blocking Helpers (Tests & Direct Use)
+// ---------------------------------------------------------------------------
+
+pub fn clock_now_ms() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns > 0i64 { (ts.ns / 1_000_000i64).to_u64() } else { 0u64 }
+}
+
+/// Serves one accepted HTTP/1.1 (keep-alive) or RFC 6455 WebSocket connection on `fd`.
+pub fn serve_http_or_ws_conn(
+    mut s: StateServer,
+    fd: std.os.Fd,
+    peer_ip: str,
+    is_unix_peer: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    if s.last_window.recorded_at_ns == 0u64 {
+        s.last_window = tap.LastWindow.empty(std.sys.Clock.now())
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let served: u64 = 0
+    while served < http.MAX_KEEPALIVE_REQUESTS {
+        let req_opt: Option<http.HttpRequest> = try {
+            http.read_http_request_fd(fd, mut inbox, peer_ip, MAX_HTTP_BODY_BYTES)?
+        } catch {
+            http.HttpError.BodyTooLarge { .. } => {
+                let err_resp = http.HttpResponse.json(413u16, b"{\"ok\":false,\"error\":\"body too large\"}".to_vec())
+                let _ = try http.write_all_fd(fd, http.encode_http_response(err_resp, false))
+                return served
+            },
+            http.HttpError.FrameTooLarge { .. } => {
+                let err_resp = http.HttpResponse.json(431u16, b"{\"ok\":false,\"error\":\"headers too large\"}".to_vec())
+                let _ = try http.write_all_fd(fd, http.encode_http_response(err_resp, false))
+                return served
+            },
+            http.HttpError.Malformed { .. } => {
+                let err_resp = http.HttpResponse.json(400u16, b"{\"ok\":false,\"error\":\"malformed http request\"}".to_vec())
+                let _ = try http.write_all_fd(fd, http.encode_http_response(err_resp, false))
+                return served
+            },
+            _ => return served,
+        }
+        let .Some(req) = req_opt else { break }
+
+        // Check RFC 6455 WebSocket upgrade on `/ws`, `/state/ws`, or `/`.
+        if req.path == "/ws" || req.path == "/state/ws" || req.path == "/" {
+            if http.ws_parse_upgrade_request(req) is .Some(ws_key) {
+                let ws_peer = if is_unix_peer {
+                    http.header_get(req.headers, "x-forwarded-for") ?? peer_ip
+                } else {
+                    peer_ip
+                }
+                let reg_res = try s.hub.register_socket(ws_peer)
+                let .Ok(client_id) = reg_res else {
+                    let err_resp = build_rate_limit_429(req.headers)
+                    let _ = try http.write_all_fd(fd, http.encode_http_response(err_resp, false))
+                    return served
+                }
+                defer s.hub.unregister_client(client_id)
+                let upgrade_wire = http.ws_upgrade_response_bytes(ws_key)
+                if (try http.write_all_fd(fd, upgrade_wire)) is .Err(_) {
+                    return served
+                }
+                served += 1
+                serve_ws_session_registered(mut s, client_id, fd, mut inbox)
+                return served
+            }
+        }
+
+        let want_ka = req.keep_alive && (served + 1u64 < http.MAX_KEEPALIVE_REQUESTS)
+        let now_ns = std.sys.Clock.now()
+        let now_ms = clock_now_ms()
+        let resp = s.handle_http_request(req, is_unix_peer, now_ns, now_ms)
+        let wire = http.encode_http_response(resp, want_ka)
+        if (try http.write_all_fd(fd, wire)) is .Err(_) {
+            return served
+        }
+        served += 1
+        if !want_ka { break }
+    }
+    served
+}
+
+/// Runs an RFC 6455 WebSocket frame loop on `fd` for an already-registered `client_id`
+/// (64 KiB frame cap, 64 MiB outbox cap, full 20-method `SubscriptionHub` + unary JSON-RPC).
+priv fn serve_ws_session_registered(
+    mut s: StateServer,
+    client_id: u64,
+    fd: std.os.Fd,
+    mut inbox: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let reasm = http.WsReassembler.new(http.MAX_WS_FRAME_BYTES)
+    let outbox = http.WsOutbox.new(http.WS_SLOW_READER_MAX_BYTES)
+
+    loop {
+        while !inbox.is_empty() {
+            let parsed = try {
+                http.ws_parse_client_frame(inbox.view_of(), http.MAX_WS_FRAME_BYTES)?
+            } catch {
+                http.HttpError.FrameTooLarge { .. } => {
+                    let _ = try http.write_all_fd(fd, http.ws_encode_close(http.WS_CLOSE_TOO_BIG, "frame too large"))
+                    return
+                },
+                _ => {
+                    let _ = try http.write_all_fd(fd, http.ws_encode_close(http.WS_CLOSE_PROTOCOL_ERROR, "protocol error"))
+                    return
+                },
+            }
+            let .Some((raw_frame, consumed)) = parsed else { break }
+            inbox.consume(consumed)
+
+            let whole_opt = try {
+                reasm.push(move raw_frame)?
+            } catch {
+                _ => {
+                    let _ = try http.write_all_fd(fd, http.ws_encode_close(http.WS_CLOSE_PROTOCOL_ERROR, "bad fragment"))
+                    return
+                },
+            }
+            let .Some(frame) = whole_opt else { continue }
+
+            if frame.opcode == http.WS_OP_CLOSE {
+                let _ = try http.write_all_fd(fd, http.ws_encode_close(http.WS_CLOSE_NORMAL, ""))
+                return
+            }
+            if frame.opcode == http.WS_OP_PING {
+                if !outbox.push_frame(http.WsFrame {
+                    fin: true,
+                    opcode: http.WS_OP_PONG,
+                    masked: false,
+                    payload: move frame.payload,
+                }) {
+                    return
+                }
+            } else if frame.opcode == http.WS_OP_PONG {
+                // Ignore unsolicited pong frames.
+            } else if frame.opcode == http.WS_OP_TEXT {
+                let text = match try std.bytes.to_str(frame.payload.view_of()) {
+                    .Ok(t) => t,
+                    .Err(_) => {
+                        let _ = try http.write_all_fd(fd, http.ws_encode_close(http.WS_CLOSE_PROTOCOL_ERROR, "invalid utf8"))
+                        return
+                    },
+                }
+                let replies = handle_ws_text_message(mut s, client_id, text, clock_now_ms())
+                for i in 0u64..replies.len() {
+                    if !outbox.push_frame(http.WsFrame {
+                        fin: true,
+                        opcode: http.WS_OP_TEXT,
+                        masked: false,
+                        payload: std.bytes.of_str(replies[i]),
+                    }) {
+                        return
+                    }
+                }
+                if s.hub.is_client_cutoff(client_id) {
+                    return
+                }
+            } else {
+                let _ = try http.write_all_fd(fd, http.ws_encode_close(http.WS_CLOSE_UNSUPPORTED, "text frames only"))
+                return
+            }
+
+            if !outbox.is_empty() {
+                if (try http.write_all_fd(fd, outbox.pending_view())) is .Err(_) {
+                    return
+                }
+                outbox.advance(outbox.buffered_len())
+            }
+        }
+
+        let got = try {
+            std.sys.Net.recv_upto(fd, mut inbox, 16_384u64)?
+        } catch {
+            _ => return,
+        }
+        if got == 0u64 { return }
+    }
+}
+
+/// Dispatches one WebSocket JSON-RPC text message (<= 64 KiB, WS batch <= 16) via
+/// `streams.SubscriptionHub.handle_ws_text_with_rpc` (register-before-lookup `signatureSubscribe`,
+/// all 20 WS subscribe/unsubscribe methods, WS batch cap 16 with subscriptions inside batches,
+/// concurrent unary backpressure, and `rpc_accounts` / `rpc_chain` dispatch), while also
+/// routing single-object `.Send` / `.Compressed` / `.Proof` unary calls through `dispatch_rpc_item`.
+pub fn handle_ws_text_message(
+    mut s: StateServer,
+    client_id: u64,
+    text: str,
+    now_ms: u64,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Net } {
+    if text.len() > streams.MAX_WS_FRAME_BYTES {
+        return [codec.json_to_str(make_rpc_error(
+            .Null,
+            ERR_INVALID_REQUEST,
+            "frame exceeds maximum size of 65536 bytes",
+            .None,
+        ))]
+    }
+
+    // Check if this is a single-object unary call to a package outside `WsRpcContext` (`.Send`, `.Compressed`, `.Proof`).
+    if (try codec.json_parse(std.bytes.of_str(text).view_of())) is .Ok(parsed) {
+        if parsed is .Object(_) {
+            if json_field(parsed, "method") is .Some(.Str(m)) {
+                let target = classify_rpc_method(m)
+                if target is .Send | .Compressed | .Proof {
+                    let (resp_val, _, _) = dispatch_rpc_item(mut s, parsed, false, now_ms)
+                    let out_frames: Vec<str> = [codec.json_to_str(resp_val)]
+                    let drained = s.hub.drain_client_messages(client_id)
+                    for di in 0u64..drained.len() {
+                        out_frames.push(drained[di].clone())
+                    }
+                    return out_frames
+                }
+            }
+        }
+    }
+
+    let out_frames: Vec<str> = match try s.hub.handle_ws_text_with_rpc(client_id, text, mut s.rpc_ctx) {
+        .Ok(frames) => move frames,
+        .Err(err) => {
+            let (code, msg): (i64, str) = match err {
+                .SubLimitExceeded => (ERR_RATE_LIMITED, "subscription limit exceeded"),
+                .SocketLimitExceeded => (ERR_RATE_LIMITED, "socket limit exceeded"),
+                .SlowReaderCutoff => (ERR_RATE_LIMITED, "slow reader cutoff"),
+                .InvalidFilter { msg } => (ERR_INVALID_PARAMS, msg),
+                .Unimplemented { msg } => (ERR_METHOD_NOT_FOUND, msg),
+                .NotYet { what } => (ERR_INTERNAL_ERROR, "not yet: $what"),
+            }
+            [codec.json_to_str(make_rpc_error(.Null, code, msg, .None))]
+        },
+    }
+    let drained = s.hub.drain_client_messages(client_id)
+    for di in 0u64..drained.len() {
+        out_frames.push(drained[di].clone())
+    }
+    out_frames
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/2 (`h2c`) gRPC Server Connection Handler (`GRPC_X_TOKEN` + Yellowstone / ShredStream)
+// ---------------------------------------------------------------------------
+
+priv fn encode_grpc_preframed_response(
+    stream_id: u32,
+    grpc_framed_body: [u8],
+    grpc_status: u32,
+    grpc_message: str,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128 + grpc_framed_body.len())
+    let hdr_block = http.hpack_encode_headers(http.grpc_response_headers())
+    let hdr_frame = http.h2_encode_frame(http.H2Frame {
+        frame_type: http.H2_FRAME_HEADERS,
+        flags: http.H2_FLAG_END_HEADERS,
+        stream_id,
+        payload: move hdr_block,
+    })
+    out.push_bytes(hdr_frame.view_of())
+
+    if grpc_status == 0u32 && !grpc_framed_body.is_empty() {
+        let data_frame = http.h2_encode_frame(http.H2Frame {
+            frame_type: http.H2_FRAME_DATA,
+            flags: 0u8,
+            stream_id,
+            payload: grpc_framed_body.to_vec(),
+        })
+        out.push_bytes(data_frame.view_of())
+    }
+
+    let tr_block = http.hpack_encode_headers(http.grpc_trailers(grpc_status, grpc_message))
+    let tr_frame = http.h2_encode_frame(http.H2Frame {
+        frame_type: http.H2_FRAME_HEADERS,
+        flags: http.H2_FLAG_END_HEADERS | http.H2_FLAG_END_STREAM,
+        stream_id,
+        payload: move tr_block,
+    })
+    out.push_bytes(tr_frame.view_of())
+    out.into_vec()
+}
+
+priv fn encode_grpc_unary_frames(
+    stream_id: u32,
+    body_proto: [u8],
+    has_body: bool,
+    grpc_status: u32,
+    grpc_message: str,
+) -> Vec<u8> {
+    if grpc_status == 0u32 && has_body {
+        let framed = http.grpc_frame_encode(body_proto)
+        encode_grpc_preframed_response(stream_id, framed.view_of(), grpc_status, grpc_message)
+    } else {
+        encode_grpc_preframed_response(stream_id, [], grpc_status, grpc_message)
+    }
+}
+
+/// Evaluates one completed HTTP/2 gRPC request stream and returns encoded HTTP/2 response frames.
+/// Routes all 6 unary `geyser.Geyser` RPCs directly to `streams.dispatch_grpc_unary`,
+/// `/geyser.Geyser/Subscribe` to `streams.GrpcStreamSession`, and
+/// `/shredstream.ShredstreamProxy/SubscribeEntries` to `streams.ShredstreamHub`.
+pub fn evaluate_grpc_stream(
+    mut s: StateServer,
+    stream_id: u32,
+    path: str,
+    headers: [(str, str)],
+    raw_grpc_frames: [u8],
+    now_ns: u64,
+    _now_ms: u64,
+) -> Vec<u8> needs { std.sys.Fs } {
+    // 1. All 6 unary `geyser.Geyser` methods -> `streams.dispatch_grpc_unary` (handles x-token auth,
+    //    5-byte framing, protobuf decode/encode, commitment levels, and `rpc_chain` dispatch!).
+    if path == "/geyser.Geyser/Ping"
+        || path == "/geyser.Geyser/GetSlot"
+        || path == "/geyser.Geyser/GetBlockHeight"
+        || path == "/geyser.Geyser/GetLatestBlockhash"
+        || path == "/geyser.Geyser/IsBlockhashValid"
+        || path == "/geyser.Geyser/GetVersion"
+    {
+        // Header-only END_STREAM calls (0 bytes) correspond to an empty protobuf request message;
+        // 1..=4 byte payloads are passed through raw so `dispatch_grpc_unary` rejects them as truncated.
+        let effective_framed: Vec<u8> = if raw_grpc_frames.is_empty() {
+            http.grpc_frame_encode([])
+        } else {
+            raw_grpc_frames.to_vec()
+        }
+        let (framed_resp, st) = streams.dispatch_grpc_unary(
+            path,
+            headers,
+            effective_framed.view_of(),
+            s.config.grpc_x_token,
+            mut s.rpc_ctx,
+        )
+        return encode_grpc_preframed_response(stream_id, framed_resp.view_of(), st.code, st.message)
+    }
+
+    // 2. Authenticate streaming methods via `streams.check_grpc_auth` (constant-time x-token check).
+    if streams.check_grpc_auth(headers, s.config.grpc_x_token) is .Err(st) {
+        return encode_grpc_unary_frames(stream_id, [], false, st.code, st.message)
+    }
+
+    // Decode optional 5-byte gRPC length-prefixed frame (reject truncated 1..4B frames strictly!).
+    let msg_bytes: Vec<u8> = if raw_grpc_frames.is_empty() {
+        []
+    } else if raw_grpc_frames.len() < 5u64 {
+        return encode_grpc_unary_frames(
+            stream_id,
+            [],
+            false,
+            streams.GRPC_STATUS_INVALID_ARGUMENT,
+            "truncated gRPC frame",
+        )
+    } else {
+        match try http.grpc_frame_decode(raw_grpc_frames) {
+            .Ok(.Some((payload, _))) => move payload,
+            .Ok(.None) => {
+                return encode_grpc_unary_frames(
+                    stream_id,
+                    [],
+                    false,
+                    streams.GRPC_STATUS_INVALID_ARGUMENT,
+                    "truncated gRPC message payload",
+                )
+            },
+            .Err(_) => {
+                return encode_grpc_unary_frames(
+                    stream_id,
+                    [],
+                    false,
+                    streams.GRPC_STATUS_INVALID_ARGUMENT,
+                    "malformed gRPC frame",
+                )
+            },
+        }
+    }
+
+    // 3. `/geyser.Geyser/Subscribe` -> `streams.GrpcStreamSession` (filter validation + ping->pong).
+    if path == "/geyser.Geyser/Subscribe" {
+        let sess = streams.GrpcStreamSession.new(now_ns)
+        match try sess.apply_request_bytes(msg_bytes.view_of(), now_ns) {
+            .Ok(pong_opt) => {
+                match pong_opt {
+                    .Some(upd) => {
+                        let body = streams.encode_subscribe_update(upd)
+                        return encode_grpc_unary_frames(stream_id, body.view_of(), true, 0u32, "")
+                    },
+                    .None => {
+                        return encode_grpc_unary_frames(stream_id, [], false, 0u32, "")
+                    },
+                }
+            },
+            .Err(err) => {
+                let st = streams.stream_error_to_grpc_status(err)
+                return encode_grpc_unary_frames(stream_id, [], false, st.code, st.message)
+            },
+        }
+    }
+
+    // 4. `/shredstream.ShredstreamProxy/SubscribeEntries` -> `streams.ShredstreamHub`.
+    if path == "/shredstream.ShredstreamProxy/SubscribeEntries" {
+        match s.shredstream.subscribe(headers, msg_bytes.view_of()) {
+            .Ok(sub_id) => {
+                let entry_frames = std.bytes.Bytes.new()
+                while s.shredstream.pop_entry(sub_id) is .Some(ent) {
+                    let encoded = streams.encode_shredstream_entry(ent)
+                    entry_frames.push_bytes(http.grpc_frame_encode(encoded.view_of()).view_of())
+                }
+                let _ = s.shredstream.unsubscribe(sub_id)
+                return encode_grpc_preframed_response(stream_id, entry_frames.view_of(), 0u32, "")
+            },
+            .Err(st) => {
+                return encode_grpc_unary_frames(stream_id, [], false, st.code, st.message)
+            },
+        }
+    }
+
+    encode_grpc_unary_frames(stream_id, [], false, streams.GRPC_STATUS_UNIMPLEMENTED, "unknown gRPC method: $path")
+}
+
+/// Per-connection HTTP/2 `h2c` gRPC state machine (shared by blocking helper and non-blocking `Poll` loop).
+priv struct GrpcH2State {
+    preface_done: bool
+    hpack: http.HpackDecoder
+    stream_paths: std.Map<u32, str>
+    stream_headers: std.Map<u32, Vec<(str, str)>>
+    stream_hdr_blocks: std.Map<u32, Vec<u8>>
+    stream_data: std.Map<u32, Vec<u8>>
+    cont_stream: u32
+    cont_end_stream: bool
+    rpcs_handled: u64
+    closed: bool
+}
+
+priv fn GrpcH2State.new() -> GrpcH2State {
+    GrpcH2State {
+        preface_done: false,
+        hpack: http.HpackDecoder.new(http.HPACK_DEFAULT_TABLE_SIZE),
+        stream_paths: std.Map.new(),
+        stream_headers: std.Map.new(),
+        stream_hdr_blocks: std.Map.new(),
+        stream_data: std.Map.new(),
+        cont_stream: 0u32,
+        cont_end_stream: false,
+        rpcs_handled: 0u64,
+        closed: false,
+    }
+}
+
+priv fn GrpcH2State.clear_stream(mut g: GrpcH2State, sid: u32) {
+    let _ = g.stream_paths.remove(sid)
+    let _ = g.stream_headers.remove(sid)
+    let _ = g.stream_hdr_blocks.remove(sid)
+    let _ = g.stream_data.remove(sid)
+}
+
+priv fn GrpcH2State.finish_headers(
+    mut g: GrpcH2State,
+    mut s: StateServer,
+    sid: u32,
+    hdr_block: [u8],
+    end_stream: bool,
+    now_ns: u64,
+    now_ms: u64,
+    mut outbox: std.bytes.Bytes,
+) needs { std.sys.Fs } {
+    let hdrs = match try g.hpack.decode(hdr_block) {
+        .Ok(h) => h,
+        .Err(_) => {
+            outbox.push_bytes(http.h2_encode_goaway(sid, http.H2_ERR_COMPRESSION_ERROR, b"bad hpack").view_of())
+            g.closed = true
+            return
+        },
+    }
+    let path = http.header_get(hdrs, ":path") ?? ""
+    if end_stream {
+        let frames = evaluate_grpc_stream(mut s, sid, path, hdrs.view_of(), [], now_ns, now_ms)
+        outbox.push_bytes(frames.view_of())
+        g.rpcs_handled += 1u64
+        g.clear_stream(sid)
+        return
+    }
+    if g.stream_paths.len() >= MAX_GRPC_ACTIVE_STREAMS {
+        outbox.push_bytes(http.h2_encode_rst_stream(sid, http.H2_ERR_ENHANCE_YOUR_CALM).view_of())
+        return
+    }
+    g.stream_paths.insert(sid, path)
+    g.stream_headers.insert(sid, move hdrs)
+    g.stream_data.insert(sid, [])
+}
+
+/// Processes all currently buffered HTTP/2 frames from `inbox`, appending response frames to `outbox`.
+priv fn GrpcH2State.process_inbox(
+    mut g: GrpcH2State,
+    mut s: StateServer,
+    mut inbox: std.bytes.Bytes,
+    mut outbox: std.bytes.Bytes,
+    now_ns: u64,
+    now_ms: u64,
+) needs { std.sys.Fs } {
+    if !g.preface_done && !inbox.is_empty() {
+        match try http.h2_check_preface(inbox.view_of()) {
+            .Ok(.Some(n)) => {
+                inbox.consume(n)
+                g.preface_done = true
+            },
+            .Ok(.None) => return,
+            .Err(_) => {
+                outbox.push_bytes(http.h2_encode_goaway(0u32, http.H2_ERR_PROTOCOL_ERROR, b"bad preface").view_of())
+                g.closed = true
+                return
+            },
+        }
+    }
+
+    while g.preface_done && !g.closed && !inbox.is_empty() {
+        let parsed = try {
+            http.h2_parse_frame(inbox.view_of())?
+        } catch {
+            _ => {
+                outbox.push_bytes(http.h2_encode_goaway(0u32, http.H2_ERR_PROTOCOL_ERROR, b"bad frame").view_of())
+                g.closed = true
+                return
+            },
+        }
+        let .Some((frame, consumed)) = parsed else { break }
+        inbox.consume(consumed)
+
+        // If awaiting CONTINUATION frames, enforce RFC 7540 §6.10 strictly.
+        if g.cont_stream != 0u32 {
+            if frame.frame_type != http.H2_FRAME_CONTINUATION || frame.stream_id != g.cont_stream {
+                outbox.push_bytes(http.h2_encode_goaway(g.cont_stream, http.H2_ERR_PROTOCOL_ERROR, b"expected continuation").view_of())
+                g.closed = true
+                return
+            }
+            let sid = g.cont_stream
+            let blk = g.stream_hdr_blocks.get_cloned(sid) ?? []
+            if blk.len() + frame.payload.len() > http.MAX_HEADER_BYTES {
+                outbox.push_bytes(http.h2_encode_goaway(sid, http.H2_ERR_PROTOCOL_ERROR, b"header block too large").view_of())
+                g.closed = true
+                return
+            }
+            for bi in 0u64..frame.payload.len() { blk.push(frame.payload[bi]) }
+            let end_hdrs = (frame.flags & http.H2_FLAG_END_HEADERS) != 0u8
+            if end_hdrs {
+                let end_s = g.cont_end_stream
+                g.cont_stream = 0u32
+                g.cont_end_stream = false
+                let _ = g.stream_hdr_blocks.remove(sid)
+                g.finish_headers(mut s, sid, blk.view_of(), end_s, now_ns, now_ms, mut outbox)
+            } else {
+                g.stream_hdr_blocks.insert(sid, move blk)
+            }
+            continue
+        }
+
+        if frame.frame_type == http.H2_FRAME_SETTINGS {
+            if (frame.flags & http.H2_FLAG_ACK) == 0u8 {
+                outbox.push_bytes(http.h2_encode_settings_ack().view_of())
+            }
+        } else if frame.frame_type == http.H2_FRAME_PING {
+            if (frame.flags & http.H2_FLAG_ACK) == 0u8 && frame.payload.len() == 8u64 {
+                let opaque: [u8; 8] = [0u8; 8]
+                for i in 0u64..8u64 { opaque[i] = frame.payload[i] }
+                outbox.push_bytes(http.h2_encode_ping(opaque, true).view_of())
+            }
+        } else if frame.frame_type == http.H2_FRAME_GOAWAY {
+            g.closed = true
+            return
+        } else if frame.frame_type == http.H2_FRAME_RST_STREAM {
+            g.clear_stream(frame.stream_id)
+        } else if frame.frame_type == http.H2_FRAME_HEADERS {
+            let sid = frame.stream_id
+            let end_stream = (frame.flags & http.H2_FLAG_END_STREAM) != 0u8
+            let end_hdrs = (frame.flags & http.H2_FLAG_END_HEADERS) != 0u8
+            let hdr_block = match try http.h2_extract_headers_block(frame) {
+                .Ok(b) => b,
+                .Err(_) => {
+                    outbox.push_bytes(http.h2_encode_rst_stream(sid, http.H2_ERR_PROTOCOL_ERROR).view_of())
+                    continue
+                },
+            }
+            if end_hdrs {
+                g.finish_headers(mut s, sid, hdr_block.view_of(), end_stream, now_ns, now_ms, mut outbox)
+            } else {
+                g.cont_stream = sid
+                g.cont_end_stream = end_stream
+                g.stream_hdr_blocks.insert(sid, move hdr_block)
+            }
+        } else if frame.frame_type == http.H2_FRAME_DATA {
+            let sid = frame.stream_id
+            let end_stream = (frame.flags & http.H2_FLAG_END_STREAM) != 0u8
+            let raw_frame_len = frame.payload.len()
+            let chunk = match try http.h2_extract_data_payload(frame) {
+                .Ok(d) => d,
+                .Err(_) => {
+                    outbox.push_bytes(http.h2_encode_rst_stream(sid, http.H2_ERR_PROTOCOL_ERROR).view_of())
+                    g.clear_stream(sid)
+                    continue
+                },
+            }
+            if raw_frame_len > 0u64 && raw_frame_len <= 0x7fff_ffffu64 {
+                let inc = raw_frame_len.to_u32()
+                outbox.push_bytes(http.h2_encode_window_update(0u32, inc).view_of())
+                outbox.push_bytes(http.h2_encode_window_update(sid, inc).view_of())
+            }
+            if !g.stream_paths.contains(sid) {
+                continue
+            }
+            if !chunk.is_empty() {
+                let prev = g.stream_data.get_cloned(sid) ?? []
+                if prev.len() + chunk.len() > http.MAX_GRPC_MESSAGE_BYTES + 5u64 {
+                    outbox.push_bytes(http.h2_encode_rst_stream(sid, http.H2_ERR_CANCEL).view_of())
+                    g.clear_stream(sid)
+                    continue
+                }
+                for ci in 0u64..chunk.len() { prev.push(chunk[ci]) }
+                g.stream_data.insert(sid, move prev)
+            }
+            if end_stream {
+                let path = g.stream_paths.get_cloned(sid) ?? ""
+                let hdrs = g.stream_headers.get_cloned(sid) ?? []
+                let payload = g.stream_data.get_cloned(sid) ?? []
+                let frames = evaluate_grpc_stream(mut s, sid, path, hdrs.view_of(), payload.view_of(), now_ns, now_ms)
+                outbox.push_bytes(frames.view_of())
+                g.rpcs_handled += 1u64
+                g.clear_stream(sid)
+            }
+        } else if frame.frame_type == http.H2_FRAME_CONTINUATION {
+            outbox.push_bytes(http.h2_encode_goaway(0u32, http.H2_ERR_PROTOCOL_ERROR, b"unexpected continuation").view_of())
+            g.closed = true
+            return
+        }
+    }
+}
+
+/// Serves one blocking HTTP/2 `h2c` gRPC connection (`geyser.Geyser` & `shredstream.ShredstreamProxy`),
+/// enforcing `GRPC_X_TOKEN` and supporting all 6 unary methods + Subscribe + SubscribeEntries.
+pub fn serve_grpc_h2_conn(
+    mut s: StateServer,
+    fd: std.os.Fd,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let inbox = std.bytes.Bytes.with_capacity(8192)
+    let outbox = std.bytes.Bytes.with_capacity(8192)
+    let g = GrpcH2State.new()
+
+    // Send server connection preface (SETTINGS frame).
+    if (try http.write_all_fd(fd, http.h2_encode_settings([(http.H2_SETTINGS_MAX_CONCURRENT_STREAMS, MAX_GRPC_ACTIVE_STREAMS.to_u32())]))) is .Err(_) {
+        return 0u64
+    }
+
+    loop {
+        if !inbox.is_empty() {
+            let now_ns = std.sys.Clock.now()
+            let now_ms = clock_now_ms()
+            g.process_inbox(mut s, mut inbox, mut outbox, now_ns, now_ms)
+            if !outbox.is_empty() {
+                if (try http.write_all_fd(fd, outbox.view_of())) is .Err(_) {
+                    return g.rpcs_handled
+                }
+                outbox.clear()
+            }
+            if g.closed { return g.rpcs_handled }
+        }
+
+        let got = try {
+            std.sys.Net.recv_upto(fd, mut inbox, 16_384u64)?
+        } catch {
+            _ => return g.rpcs_handled,
+        }
+        if got == 0u64 { return g.rpcs_handled }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-Blocking Multiplexed `std.sys.Poll` Connection Table & Event Loop
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum ConnMode {
+    Http1
+    WebSocket
+    GrpcH2
+}
+
+priv struct LiveConn {
+    fd: i32
+    mode: ConnMode
+    is_unix: bool
+    peer_ip: str
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    sent: u64
+    requests_served: u64
+    keep_alive: bool
+    closing_after_flush: bool
+    want_write: bool
+    last_active_ns: u64
+    ws_client_id: u64
+    ws_reasm: http.WsReassembler
+    grpc: GrpcH2State
+}
+
+priv fn LiveConn.new_http(fd: i32, peer_ip: str, is_unix: bool, now_ns: u64) -> LiveConn {
+    LiveConn {
+        fd,
+        mode: .Http1,
+        is_unix,
+        peer_ip: peer_ip.clone(),
+        inbox: std.bytes.Bytes.with_capacity(4096),
+        outbox: std.bytes.Bytes.new(),
+        sent: 0u64,
+        requests_served: 0u64,
+        keep_alive: true,
+        closing_after_flush: false,
+        want_write: false,
+        last_active_ns: now_ns,
+        ws_client_id: 0u64,
+        ws_reasm: http.WsReassembler.new(http.MAX_WS_FRAME_BYTES),
+        grpc: GrpcH2State.new(),
+    }
+}
+
+priv fn LiveConn.new_grpc(fd: i32, peer_ip: str, is_unix: bool, now_ns: u64) -> LiveConn {
+    let outbox = std.bytes.Bytes.with_capacity(64)
+    outbox.push_bytes(http.h2_encode_settings([(http.H2_SETTINGS_MAX_CONCURRENT_STREAMS, MAX_GRPC_ACTIVE_STREAMS.to_u32())]).view_of())
+    LiveConn {
+        fd,
+        mode: .GrpcH2,
+        is_unix,
+        peer_ip: peer_ip.clone(),
+        inbox: std.bytes.Bytes.with_capacity(8192),
+        outbox: move outbox,
+        sent: 0u64,
+        requests_served: 0u64,
+        keep_alive: true,
+        closing_after_flush: false,
+        want_write: false,
+        last_active_ns: now_ns,
+        ws_client_id: 0u64,
+        ws_reasm: http.WsReassembler.new(http.MAX_WS_FRAME_BYTES),
+        grpc: GrpcH2State.new(),
+    }
+}
+
+priv fn LiveConn.has_pending_write(c: LiveConn) -> bool {
+    c.sent < c.outbox.len()
+}
+
+priv fn conn_nb_read(mut c: LiveConn, now_ns: u64) -> bool needs { std.sys.Net } {
+    let max_buf = MAX_HTTP_BODY_BYTES + http.MAX_HEADER_BYTES + 65_536u64
+    let f = std.os.from_raw(c.fd)
+    let alive = true
+    for _ in 0..16 {
+        if c.inbox.len() >= max_buf { break }
+        let want = std.num.min(16_384u64, max_buf - c.inbox.len())
+        match try http.nb_read_into(f, mut c.inbox, want) {
+            .Ok(.Bytes(n)) => {
+                if n > 0u64 { c.last_active_ns = now_ns }
+            },
+            .Ok(.WouldBlock) => break,
+            .Ok(.Eof) => {
+                alive = false
+                break
+            },
+            .Err(_) => {
+                alive = false
+                break
+            },
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    alive
+}
+
+priv fn conn_nb_flush(mut c: LiveConn, mut poller: std.sys.Poller, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let f = std.os.from_raw(c.fd)
+    let ok = true
+    let blocked = false
+    while c.sent < c.outbox.len() {
+        match try http.nb_write_from(f, c.outbox, c.sent) {
+            .Ok(.Bytes(n)) => {
+                c.sent += n
+                c.last_active_ns = now_ns
+            },
+            .Ok(.WouldBlock) => {
+                blocked = true
+                break
+            },
+            .Err(_) => {
+                ok = false
+                break
+            },
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    if !ok { return false }
+
+    if c.sent >= c.outbox.len() {
+        c.outbox.clear()
+        c.sent = 0u64
+        if c.closing_after_flush { return false }
+        if c.want_write {
+            let tok = std.sys.Token { raw: c.fd.to_u64() + FIRST_CONN_TOKEN }
+            if (try std.sys.Poll.modify(mut poller, c.fd, tok, std.sys.Interest.of(.Readable))) is .Err(_) {
+                return false
+            }
+            c.want_write = false
+        }
+    } else if blocked && !c.want_write {
+        let tok = std.sys.Token { raw: c.fd.to_u64() + FIRST_CONN_TOKEN }
+        if (try std.sys.Poll.modify(mut poller, c.fd, tok, std.sys.Interest.of(.Writable))) is .Err(_) {
+            return false
+        }
+        c.want_write = true
+    }
+    true
+}
+
+priv fn conn_process_http1(
+    mut c: LiveConn,
+    mut s: StateServer,
+    now_ns: u64,
+    now_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Net } {
+    let handled_this_turn: u64 = 0
+    while !c.inbox.is_empty() && !c.closing_after_flush && handled_this_turn < 8u64 {
+        let parsed_res = try http.parse_http_request(c.inbox.view_of(), MAX_HTTP_BODY_BYTES)
+        match move parsed_res {
+            .Ok(.None) => break,
+            .Ok(.Some((req, consumed))) => {
+                c.inbox.consume(consumed)
+                req.peer_ip = c.peer_ip.clone()
+                c.requests_served += 1u64
+                handled_this_turn += 1u64
+
+                // WebSocket upgrade check on `/ws`, `/state/ws`, or `/`.
+                if req.path == "/ws" || req.path == "/state/ws" || req.path == "/" {
+                    if http.ws_parse_upgrade_request(req) is .Some(ws_key) {
+                        let ws_peer = if c.is_unix {
+                            http.header_get(req.headers, "x-forwarded-for") ?? c.peer_ip
+                        } else {
+                            c.peer_ip
+                        }
+                        match try s.hub.register_socket(ws_peer) {
+                            .Ok(cid) => {
+                                c.ws_client_id = cid
+                                c.mode = .WebSocket
+                                c.outbox.push_bytes(http.ws_upgrade_response_bytes(ws_key).view_of())
+                                if !c.inbox.is_empty() {
+                                    return conn_process_ws(mut c, mut s, now_ms)
+                                }
+                                return true
+                            },
+                            .Err(_) => {
+                                let err_resp = build_rate_limit_429(req.headers)
+                                c.outbox.push_bytes(http.encode_http_response(err_resp, false).view_of())
+                                c.closing_after_flush = true
+                                return true
+                            },
+                        }
+                    }
+                }
+
+                let want_ka = req.keep_alive && c.requests_served < http.MAX_KEEPALIVE_REQUESTS
+                let resp = s.handle_http_request(req, c.is_unix, now_ns, now_ms)
+                c.outbox.push_bytes(http.encode_http_response(resp, want_ka).view_of())
+                if !want_ka {
+                    c.closing_after_flush = true
+                    break
+                }
+            },
+            .Err(http.HttpError.BodyTooLarge { .. }) => {
+                let err_resp = http.HttpResponse.json(413u16, b"{\"ok\":false,\"error\":\"body too large\"}".to_vec())
+                c.outbox.push_bytes(http.encode_http_response(err_resp, false).view_of())
+                c.closing_after_flush = true
+                return true
+            },
+            .Err(http.HttpError.FrameTooLarge { .. }) => {
+                let err_resp = http.HttpResponse.json(431u16, b"{\"ok\":false,\"error\":\"headers too large\"}".to_vec())
+                c.outbox.push_bytes(http.encode_http_response(err_resp, false).view_of())
+                c.closing_after_flush = true
+                return true
+            },
+            .Err(_) => {
+                let err_resp = http.HttpResponse.json(400u16, b"{\"ok\":false,\"error\":\"malformed http request\"}".to_vec())
+                c.outbox.push_bytes(http.encode_http_response(err_resp, false).view_of())
+                c.closing_after_flush = true
+                return true
+            },
+        }
+    }
+    true
+}
+
+priv fn conn_process_ws(
+    mut c: LiveConn,
+    mut s: StateServer,
+    now_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Net } {
+    while !c.inbox.is_empty() && !c.closing_after_flush {
+        let parsed = try {
+            http.ws_parse_client_frame(c.inbox.view_of(), http.MAX_WS_FRAME_BYTES)?
+        } catch {
+            http.HttpError.FrameTooLarge { .. } => {
+                c.outbox.push_bytes(http.ws_encode_close(http.WS_CLOSE_TOO_BIG, "frame too large").view_of())
+                c.closing_after_flush = true
+                return true
+            },
+            _ => {
+                c.outbox.push_bytes(http.ws_encode_close(http.WS_CLOSE_PROTOCOL_ERROR, "protocol error").view_of())
+                c.closing_after_flush = true
+                return true
+            },
+        }
+        let .Some((raw_frame, consumed)) = parsed else { break }
+        c.inbox.consume(consumed)
+
+        let whole_opt = try {
+            c.ws_reasm.push(move raw_frame)?
+        } catch {
+            _ => {
+                c.outbox.push_bytes(http.ws_encode_close(http.WS_CLOSE_PROTOCOL_ERROR, "bad fragment").view_of())
+                c.closing_after_flush = true
+                return true
+            },
+        }
+        let .Some(frame) = whole_opt else { continue }
+
+        if frame.opcode == http.WS_OP_CLOSE {
+            c.outbox.push_bytes(http.ws_encode_close(http.WS_CLOSE_NORMAL, "").view_of())
+            c.closing_after_flush = true
+            return true
+        }
+        if frame.opcode == http.WS_OP_PING {
+            let pong = http.ws_encode_frame(http.WsFrame {
+                fin: true,
+                opcode: http.WS_OP_PONG,
+                masked: false,
+                payload: move frame.payload,
+            })
+            if c.outbox.len() + pong.len() > MAX_WS_OUTBOX_FLUSH_BYTES { return false }
+            c.outbox.push_bytes(pong.view_of())
+        } else if frame.opcode == http.WS_OP_PONG {
+            // No-op
+        } else if frame.opcode == http.WS_OP_TEXT {
+            let text = match try std.bytes.to_str(frame.payload.view_of()) {
+                .Ok(t) => t,
+                .Err(_) => {
+                    c.outbox.push_bytes(http.ws_encode_close(http.WS_CLOSE_PROTOCOL_ERROR, "invalid utf8").view_of())
+                    c.closing_after_flush = true
+                    return true
+                },
+            }
+            let replies = handle_ws_text_message(mut s, c.ws_client_id, text, now_ms)
+            for i in 0u64..replies.len() {
+                let wire = http.ws_encode_text(replies[i])
+                if c.outbox.len() + wire.len() > MAX_WS_OUTBOX_FLUSH_BYTES {
+                    return false
+                }
+                c.outbox.push_bytes(wire.view_of())
+            }
+            if s.hub.is_client_cutoff(c.ws_client_id) {
+                return false
+            }
+        } else {
+            c.outbox.push_bytes(http.ws_encode_close(http.WS_CLOSE_UNSUPPORTED, "text frames only").view_of())
+            c.closing_after_flush = true
+            return true
+        }
+    }
+    true
+}
+
+priv fn close_live_conn(
+    move c: LiveConn,
+    mut s: StateServer,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    if c.ws_client_id > 0u64 {
+        s.hub.unregister_client(c.ws_client_id)
+    }
+    let _ = try std.sys.Poll.deregister(mut poller, c.fd)
+    close_raw_fd(c.fd)
+}
+
+/// Feeds raw pipelined HTTP/1.1 + WebSocket bytes through `LiveConn` + `conn_process_http1`
+/// and returns `(still_alive, upgraded_to_ws, remaining_inbox_len, outbox_bytes)`.
+pub fn drive_live_http1_inbox(
+    mut s: StateServer,
+    raw_inbox: [u8],
+    peer_ip: str,
+    is_unix: bool,
+    now_ns: u64,
+    now_ms: u64,
+) -> (bool, bool, u64, Vec<u8>) needs { std.sys.Fs, std.sys.Net } {
+    let lc = LiveConn.new_http(-1i32, peer_ip, is_unix, now_ns)
+    lc.inbox.push_bytes(raw_inbox)
+    let alive = conn_process_http1(mut lc, mut s, now_ns, now_ms)
+    let is_ws = lc.mode == .WebSocket && lc.ws_client_id > 0u64
+    let rem = lc.inbox.len()
+    let out = lc.outbox.view_of().to_vec()
+    if lc.ws_client_id > 0u64 {
+        s.hub.unregister_client(lc.ws_client_id)
+    }
+    (alive, is_ws, rem, move out)
+}
+
+/// Copies the rolling anchor window (`slot.saturating_sub(32)..=slot`) out of `store` into an owned
+/// `ShredProofStore` so `proof.prove_account_tier2_json` can attach a Tier-1 L1 block anchor without
+/// moving `StateServer.proof_store`. Returns `.None` in O(1) when no block proofs are stored.
+pub fn clone_proof_store_window(store: proof.ShredProofStore, slot: u64) -> Option<proof.ShredProofStore> {
+    if store.proofs_count() == 0u64 {
+        return .None
+    }
+    let out = proof.ShredProofStore.with_max_slots(64u64)
+    out.set_indexed_slot(store.indexed_slot)
+    let floor = slot.saturating_sub(proof.MAX_ANCHOR_STEPS_BACK)
+    let cur = slot
+    loop {
+        if store.get_block_proof(cur) is .Some(rec) {
+            let parent_slot = rec.parent_slot
+            let _ = out.put_block_proof(rec)
+            if parent_slot > 0u64 {
+                if store.get_block_proof(parent_slot) is .Some(prec) {
+                    let _ = out.put_block_proof(prec)
+                }
+            }
+        }
+        if store.get_shred_leaves_bytes(cur) is .Some(raw) {
+            let _ = out.put_shred_leaves_bytes(cur, raw.view_of())
+        }
+        if cur == floor { break }
+        cur -= 1u64
+    }
+    .Some(move out)
+}
+
+priv fn remove_stale_unix_socket(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            let _ = try std.sys.Fs.make_dir_all(parent)
+        }
+    }
+    let _ = try std.sys.Fs.remove(path)
+}
+
+pub fn bind_tcp_raw(host: str, port: u16) -> (i32, u16) needs { std.sys.Net } fails { AppError } {
+    let addr = if host == "localhost" {
+        std.sys.SocketAddr.localhost(port)
+    } else {
+        try {
+            std.sys.SocketAddr.parse_ip(host, port)?
+        } catch {
+            std.Malformed { .. } => fail AppError.Config { msg: "invalid IP bind host: $host" },
+        }
+    }
+    let fd = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 512 })?
+    } catch {
+        e => fail AppError.Http { msg: "failed binding TCP listener ${host}:${port}: ${e.path}" },
+    }
+    let actual_port = try {
+        std.sys.Net.local_port(fd)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail AppError.Http { msg: "failed reading local_port on ${host}:${port}: ${e.path}" }
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail AppError.Http { msg: "failed set_nonblocking on ${host}:${port}: ${e.path}" }
+    }
+    (std.os.into_raw(move fd), actual_port)
+}
+
+pub fn bind_unix_raw(path: str) -> i32 needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { AppError } {
+    remove_stale_unix_socket(path)
+    let fd = try {
+        std.sys.Unix.listen_with_mode(path, 512, 438u32)?
+    } catch {
+        e => fail AppError.Http { msg: "failed binding Unix socket ${path}: ${e.path}" },
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail AppError.Http { msg: "failed set_nonblocking on Unix socket ${path}: ${e.path}" }
+    }
+    std.os.into_raw(move fd)
+}
+
+pub fn close_raw_fd(raw_fd: i32) needs { std.sys.Net } {
+    if raw_fd < 0 { return }
+    let f = std.os.from_raw(raw_fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+pub fn accept_raw_nb(raw_fd: i32, is_unix: bool) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Unix } {
+    if raw_fd < 0 { return .None }
+    let f = std.os.from_raw(raw_fd)
+    let accepted: Option<std.os.Fd> = try {
+        if is_unix {
+            let c = std.sys.Unix.accept(f)?
+            let _ = try std.sys.Net.set_nonblocking(c, true)
+            .Some(move c)
+        } else {
+            .Some(std.sys.Net.accept_nonblocking(f)?)
+        }
+    } catch {
+        _ => .None,
+    }
+    let _ = std.os.into_raw(move f)
+    accepted
+}
+
+/// Runs the multi-threaded non-blocking `blood-state` server:
+/// - Main `std.sys.Poll` event loop: lock-free short reads via `PublishedCell<LiveReadView>`,
+///   <50 us `POST /tap` & `POST /tap/layer` enqueue, WebSocket hub, and HTTP/2 gRPC listeners
+/// - `ShortHistoryPool` (2 OS threads) + `LongQueryPool` (4 OS threads) waking `Poll` via `Waker`
+/// - Dedicated `TapWriter` thread (256-slot bounded channel, off-lock tx/ALT parse)
+/// - Dedicated `LayerWorker` thread (`SNAPSHOT_LAYER_DIR` 200 ms watcher + off-loop prepare + front swap)
+/// - Dedicated `CompactionWorker` thread (1 dirty Account/Index shard per cycle + volume eviction)
+/// - Clean `SIGINT`/`SIGTERM` graceful shutdown joining all threads and flushing all stores.
+pub fn run_server_loop(
+    mut s: StateServer,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Threads } fails { AppError } {
+    run_multithreaded_server(mut s, .None, .None)?
+}
+
+// ---------------------------------------------------------------------------
+// Internal Cloning & Error Stringification Helpers
+// ---------------------------------------------------------------------------
+
+pub fn clone_bank_manifest(m: bank.BankManifest) -> bank.BankManifest {
+    let lth: Option<hash.LtHash> = match m.accounts_lthash {
+        .Some(lt) => .Some(accounts.clone_lthash(lt)),
+        .None => .None,
+    }
+    let stakes_out: Vec<(u64, Vec<bank.EpochVoteStake>)> = Vec.with_capacity(m.epoch_stakes.len())
+    for i in 0u64..m.epoch_stakes.len() {
+        let ep = m.epoch_stakes[i].0
+        let list = m.epoch_stakes[i].1.view_of()
+        let copy_list: Vec<bank.EpochVoteStake> = Vec.with_capacity(list.len())
+        for j in 0u64..list.len() {
+            copy_list.push(list[j])
+        }
+        stakes_out.push((ep, move copy_list))
+    }
+    bank.BankManifest {
+        slot: m.slot,
+        parent_slot: m.parent_slot,
+        epoch: m.epoch,
+        block_height: m.block_height,
+        blockhash: m.blockhash,
+        parent_bank_hash: m.parent_bank_hash,
+        capitalization: m.capitalization,
+        transaction_count: m.transaction_count,
+        lamports_per_signature: m.lamports_per_signature,
+        epoch_schedule: m.epoch_schedule,
+        inflation: m.inflation,
+        accounts_lthash: move lth,
+        epoch_stakes: move stakes_out,
+    }
+}
+
+pub fn snapshot_err_msg(err: snapshot.SnapshotError) -> str {
+    match err {
+        .NotYet { what } => "snapshot not yet: $what",
+        .CorruptArchive { msg } => "corrupt archive: $msg",
+        .BadAppendVec { msg } => "bad appendvec: $msg",
+        .HashMismatch { .. } => "snapshot LtHash mismatch",
+        .Io { msg } => "snapshot io error: $msg",
+    }
+}
+
+pub fn accounts_err_msg(err: accounts.AccountsError) -> str {
+    match err {
+        .NotYet { what } => "accounts not yet: $what",
+        .Io { msg } => "accounts io error: $msg",
+        .Corrupt { msg } => "accounts corrupt: $msg",
+        .LtHashMismatch { .. } => "accounts LtHash mismatch",
+        .StaleLayer { base, slot } => "stale layer base=$base slot=$slot",
+    }
+}

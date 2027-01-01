@@ -1,0 +1,315 @@
+// Ported from state/src/fields.rs.
+/// Fixed-offset address indexes for 17 mainnet Solana programs (`getProgramAccounts` memcmp acceleration).
+namespace index
+
+/// Number of indexed mainnet programs in the fixed-offset field table.
+pub const FIELD_PROGRAM_COUNT: u64 = 17
+/// Total number of `(program, offset)` entries across all 17 programs (46 <= 64 bits).
+pub const FIELD_COUNT: u64 = 46
+/// Number of tag bytes prepended to each 32-byte field list key (`tag[0..4] || addr[0..28]`).
+pub const FIELD_TAG_LEN: u64 = 4
+
+priv fn b58_digit_val(c: u8) -> u64 {
+    if c >= 49u8 && c <= 57u8 {
+        (c - 49u8).to_u64()
+    } else if c >= 65u8 && c <= 72u8 {
+        (c - 65u8).to_u64() + 9u64
+    } else if c >= 74u8 && c <= 78u8 {
+        (c - 74u8).to_u64() + 17u64
+    } else if c >= 80u8 && c <= 90u8 {
+        (c - 80u8).to_u64() + 22u64
+    } else if c >= 97u8 && c <= 107u8 {
+        (c - 97u8).to_u64() + 33u64
+    } else {
+        (c - 109u8).to_u64() + 44u64
+    }
+}
+
+/// Compile-time Base58 decoder for known 32-byte Solana addresses (8 x u32 limbs, O(1) digit map).
+priv fn decode_const_key(text: str) -> codec.Key {
+    let limbs: [u64; 8] = [0u64; 8]
+    for i in 0..text.len() {
+        let carry = b58_digit_val(text.byte(i))
+        for k in 0..8 {
+            let at = 7 - k
+            let sum = limbs[at] * 58u64 + carry
+            limbs[at] = sum & 0xffff_ffffu64
+            carry = sum >> 32
+        }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for k in 0..8 {
+        let w = limbs[k]
+        let base = k * 4
+        out[base] = ((w >> 24) & 0xffu64).to_u8()
+        out[base + 1] = ((w >> 16) & 0xffu64).to_u8()
+        out[base + 2] = ((w >> 8) & 0xffu64).to_u8()
+        out[base + 3] = (w & 0xffu64).to_u8()
+    }
+    codec.Key { bytes: out }
+}
+
+// All 17 mainnet programs from state/src/fields.rs PLACES table.
+pub const PROG_PUMP_FEES: codec.Key = decode_const_key("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ")
+pub const PROG_PUMP_FUN: codec.Key = decode_const_key("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P")
+pub const PROG_PUMP_SWAP: codec.Key = decode_const_key("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA")
+pub const PROG_METEORA_DBC: codec.Key = decode_const_key("dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN")
+pub const PROG_METEORA_DAMM_V2: codec.Key = decode_const_key("cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG")
+pub const PROG_METEORA_DLMM: codec.Key = decode_const_key("LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo")
+pub const PROG_METEORA_DAMM_V1: codec.Key = decode_const_key("Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB")
+pub const PROG_RAYDIUM_AMM_V4: codec.Key = decode_const_key("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8")
+pub const PROG_RAYDIUM_CPMM: codec.Key = decode_const_key("CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C")
+pub const PROG_RAYDIUM_CLMM: codec.Key = decode_const_key("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK")
+pub const PROG_RAYDIUM_LAUNCHLAB: codec.Key = decode_const_key("LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj")
+pub const PROG_ORCA_WHIRLPOOL: codec.Key = decode_const_key("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc")
+pub const PROG_NAME_SERVICE: codec.Key = decode_const_key("namesLPneVptA9Z5rqUDD9tMTWEJwofgaYwp8cawRkX")
+pub const PROG_BLOOD_AMM: codec.Key = decode_const_key("PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm")
+pub const PROG_STREAMFLOW: codec.Key = decode_const_key("strmRqUCoQUgGUan5YhzUZa6KqdzwX5L6FpUxfmKg5m")
+
+/// A fixed-offset 32-byte address place in accounts owned by `program`.
+@derive(Copy, Eq)
+pub struct FieldSpec {
+    pub index: u64
+    pub program: codec.Key
+    pub at: u64
+    pub tag: [u8; 4]
+}
+
+/// Computes the 4-byte BLAKE3 tag for `(program, at)` matching `state/src/fields.rs` `Field::new`.
+pub fn field_tag(program: codec.Key, at: u64) -> [u8; 4] {
+    let buf: [u8; 40] = [0u8; 40]
+    for i in 0..32 {
+        buf[i] = program.bytes[i]
+    }
+    buf[32] = (at & 0xff).to_u8()
+    buf[33] = ((at >> 8) & 0xff).to_u8()
+    buf[34] = ((at >> 16) & 0xff).to_u8()
+    buf[35] = ((at >> 24) & 0xff).to_u8()
+    buf[36] = ((at >> 32) & 0xff).to_u8()
+    buf[37] = ((at >> 40) & 0xff).to_u8()
+    buf[38] = ((at >> 48) & 0xff).to_u8()
+    buf[39] = ((at >> 56) & 0xff).to_u8()
+    let digest = hash.blake3(buf)
+    [digest[0], digest[1], digest[2], digest[3]]
+}
+
+/// Builds the 32-byte field index list key: `tag[0..4] || address[0..28]`.
+/// Addresses that differ only in their trailing 4 bytes share a bucket and are disambiguated
+/// on full account verification.
+pub fn field_list_key(tag: [u8; 4], address: codec.Key) -> codec.Key {
+    let out: [u8; 32] = [0u8; 32]
+    out[0] = tag[0]
+    out[1] = tag[1]
+    out[2] = tag[2]
+    out[3] = tag[3]
+    for i in 0..28 {
+        out[4 + i] = address.bytes[i]
+    }
+    codec.Key { bytes: out }
+}
+
+/// Extracts a non-zero 32-byte address at byte offset `at` in `data`.
+/// All-zero 32-byte values return `.None` (unfilled placeholder fields are never indexed).
+pub fn address_in(data: [u8], at: u64) -> Option<codec.Key> {
+    if at > data.len() || data.len() - at < 32 {
+        return .None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let all_zero = true
+    for i in 0..32 {
+        let b = data[at + i]
+        out[i] = b
+        if b != 0u8 {
+            all_zero = false
+        }
+    }
+    if all_zero {
+        return .None
+    }
+    .Some(codec.Key { bytes: out })
+}
+
+/// Returns the human-readable field name `<base58(program)>@<offset>` matching `state/src/fields.rs`.
+pub fn field_name(spec: FieldSpec) -> str {
+    let p = codec.key_to_base58(spec.program)
+    "${p}@${spec.at}"
+}
+
+priv fn push_program_fields(mut out: Vec<FieldSpec>, program: codec.Key, offsets: [u64]) {
+    for at in offsets {
+        let idx = out.len()
+        out.push(FieldSpec {
+            index: idx,
+            program,
+            at,
+            tag: field_tag(program, at),
+        })
+    }
+}
+
+/// Returns all 46 fixed-offset field specifications across all 17 mainnet programs in table order.
+pub fn all_field_specs() -> Vec<FieldSpec> {
+    let out: Vec<FieldSpec> = Vec.with_capacity(FIELD_COUNT)
+    // 1. pump.fun fees: mint, authority, first shareholder
+    push_program_fields(mut out, PROG_PUMP_FEES, [11, 43, 80])
+    // 2. pump.fun: coin creator, paired coin
+    push_program_fields(mut out, PROG_PUMP_FUN, [49, 83])
+    // 3. PumpSwap pools: creator, both mints, coin creator
+    push_program_fields(mut out, PROG_PUMP_SWAP, [11, 43, 75, 211])
+    // 4. Meteora bonding curves (DBC): config, creator, mint
+    push_program_fields(mut out, PROG_METEORA_DBC, [72, 104, 136])
+    // 5. Meteora DAMM v2: pool, position NFT, both pool mints
+    push_program_fields(mut out, PROG_METEORA_DAMM_V2, [8, 40, 168, 200])
+    // 6. Meteora DLMM: pool, position owner, both pool mints
+    push_program_fields(mut out, PROG_METEORA_DLMM, [8, 40, 88, 120])
+    // 7. Meteora DAMM v1: both pool mints
+    push_program_fields(mut out, PROG_METEORA_DAMM_V1, [40, 72])
+    // 8. Raydium AMM v4: both pool mints
+    push_program_fields(mut out, PROG_RAYDIUM_AMM_V4, [400, 432])
+    // 9. Raydium CPMM: both pool mints
+    push_program_fields(mut out, PROG_RAYDIUM_CPMM, [168, 200])
+    // 10. Raydium CLMM: position NFT mint, pool, both pool mints
+    push_program_fields(mut out, PROG_RAYDIUM_CLMM, [9, 41, 73, 105])
+    // 11. Raydium LaunchLab: mints & creator
+    push_program_fields(mut out, PROG_RAYDIUM_LAUNCHLAB, [205, 237, 333])
+    // 12. Orca Whirlpool: pool, position mint, both pool mints
+    push_program_fields(mut out, PROG_ORCA_WHIRLPOOL, [8, 40, 101, 181])
+    // 13. Stake: staker, withdrawer, voter
+    push_program_fields(mut out, codec.STAKE_PROGRAM_ID, [12, 44, 124])
+    // 14. Address Lookup Table: authority
+    push_program_fields(mut out, codec.ALT_PROGRAM_ID, [22])
+    // 15. Name Service: parent name, owner
+    push_program_fields(mut out, PROG_NAME_SERVICE, [0, 32])
+    // 16. Blood AMM: both pool mints
+    push_program_fields(mut out, PROG_BLOOD_AMM, [16, 48])
+    // 17. Streamflow: locked token mint
+    push_program_fields(mut out, PROG_STREAMFLOW, [177])
+    out
+}
+
+/// Returns the fixed-offset field specifications for `program` (empty if not one of the 17 programs).
+pub fn fields_of(program: codec.Key) -> Vec<FieldSpec> {
+    let out: Vec<FieldSpec> = []
+    if program == PROG_PUMP_FEES {
+        push_program_fields(mut out, program, [11, 43, 80])
+    } else if program == PROG_PUMP_FUN {
+        push_program_fields(mut out, program, [49, 83])
+    } else if program == PROG_PUMP_SWAP {
+        push_program_fields(mut out, program, [11, 43, 75, 211])
+    } else if program == PROG_METEORA_DBC {
+        push_program_fields(mut out, program, [72, 104, 136])
+    } else if program == PROG_METEORA_DAMM_V2 {
+        push_program_fields(mut out, program, [8, 40, 168, 200])
+    } else if program == PROG_METEORA_DLMM {
+        push_program_fields(mut out, program, [8, 40, 88, 120])
+    } else if program == PROG_METEORA_DAMM_V1 {
+        push_program_fields(mut out, program, [40, 72])
+    } else if program == PROG_RAYDIUM_AMM_V4 {
+        push_program_fields(mut out, program, [400, 432])
+    } else if program == PROG_RAYDIUM_CPMM {
+        push_program_fields(mut out, program, [168, 200])
+    } else if program == PROG_RAYDIUM_CLMM {
+        push_program_fields(mut out, program, [9, 41, 73, 105])
+    } else if program == PROG_RAYDIUM_LAUNCHLAB {
+        push_program_fields(mut out, program, [205, 237, 333])
+    } else if program == PROG_ORCA_WHIRLPOOL {
+        push_program_fields(mut out, program, [8, 40, 101, 181])
+    } else if program == codec.STAKE_PROGRAM_ID {
+        push_program_fields(mut out, program, [12, 44, 124])
+    } else if program == codec.ALT_PROGRAM_ID {
+        push_program_fields(mut out, program, [22])
+    } else if program == PROG_NAME_SERVICE {
+        push_program_fields(mut out, program, [0, 32])
+    } else if program == PROG_BLOOD_AMM {
+        push_program_fields(mut out, program, [16, 48])
+    } else if program == PROG_STREAMFLOW {
+        push_program_fields(mut out, program, [177])
+    }
+    out
+}
+
+/// Returns all 17 indexed mainnet program pubkeys in table order.
+pub fn field_indexed_programs() -> Vec<codec.Key> {
+    [
+        PROG_PUMP_FEES,
+        PROG_PUMP_FUN,
+        PROG_PUMP_SWAP,
+        PROG_METEORA_DBC,
+        PROG_METEORA_DAMM_V2,
+        PROG_METEORA_DLMM,
+        PROG_METEORA_DAMM_V1,
+        PROG_RAYDIUM_AMM_V4,
+        PROG_RAYDIUM_CPMM,
+        PROG_RAYDIUM_CLMM,
+        PROG_RAYDIUM_LAUNCHLAB,
+        PROG_ORCA_WHIRLPOOL,
+        codec.STAKE_PROGRAM_ID,
+        codec.ALT_PROGRAM_ID,
+        PROG_NAME_SERVICE,
+        PROG_BLOOD_AMM,
+        PROG_STREAMFLOW,
+    ]
+}
+
+/// Computes the deduplicated 32-byte field index keys for an open account `(program, data)`.
+pub fn field_list_keys_for_account(program: codec.Key, data: [u8]) -> Vec<codec.Key> {
+    let specs = fields_of(program)
+    if specs.is_empty() {
+        return []
+    }
+    let out: Vec<codec.Key> = Vec.with_capacity(specs.len())
+    for spec in specs {
+        if address_in(data, spec.at) is .Some(addr) {
+            let lk = field_list_key(spec.tag, addr)
+            let dup = for existing in out {
+                if existing == lk {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                out.push(lk)
+            }
+        }
+    }
+    out
+}
+
+/// Returns every field index list key that completely covers all accounts matching `(program, filters)`.
+/// A `Memcmp { offset, bytes }` matches field `spec` whenever `offset <= spec.at` and `bytes`
+/// contains a non-zero 32-byte address at relative offset `spec.at - offset`.
+pub fn field_list_keys_for_filters(program: codec.Key, filters: [AccountFilter]) -> Vec<codec.Key> {
+    let specs = fields_of(program)
+    if specs.is_empty() {
+        return []
+    }
+    let out: Vec<codec.Key> = []
+    for spec in specs {
+        for f in filters {
+            match f {
+                AccountFilter.Memcmp { offset, bytes } => {
+                    if offset <= spec.at {
+                        let rel = spec.at - offset
+                        if address_in(bytes.view_of(), rel) is .Some(addr) {
+                            let lk = field_list_key(spec.tag, addr)
+                            let dup = for existing in out {
+                                if existing == lk {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if !dup {
+                                out.push(lk)
+                            }
+                            break
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    out
+}

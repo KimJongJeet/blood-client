@@ -1,0 +1,585 @@
+/// Chain-frozen epoch BLS validator sets (`78556a7`: `state/src/db.rs`, `state/src/schedule.rs`,
+/// `state/src/snapshot.rs`).
+///
+/// The chain counts an epoch's finality votes using the BLS keys that vote accounts held when
+/// `epoch_stakes` was frozen one epoch earlier. A validator may rotate its live vote account's
+/// BLS key at any time mid-epoch; frozen manifest keys MUST always stand above keys scanned
+/// from today's live vote accounts.
+namespace leaders
+
+/// One SIMD-0357 stake-ranked validator carrying a non-zero 48-byte compressed BLS12-381 key.
+@derive(Copy, Eq)
+pub struct EpochBlsValidator {
+    pub vote_pubkey: codec.Key
+    pub node_pubkey: codec.Key
+    pub stake: u64
+    pub bls_pubkey: [u8; 48]
+}
+
+/// Complete Alpenglow Votor epoch BLS validator set and deterministic Merkle root.
+@derive(Eq)
+pub struct EpochBlsSet {
+    pub epoch: u64
+    pub total_stake: u64
+    pub bls_stake: u64
+    pub total_validators: u64
+    pub validators: Vec<EpochBlsValidator>
+    pub epoch_validator_set_root: [u8; 32]
+}
+
+pub fn EpochBlsSet.duplicate(s: EpochBlsSet) -> EpochBlsSet {
+    let vals: Vec<EpochBlsValidator> = Vec.with_capacity(s.validators.len())
+    for i in 0u64..s.validators.len() {
+        vals.push(s.validators[i])
+    }
+    EpochBlsSet {
+        epoch: s.epoch,
+        total_stake: s.total_stake,
+        bls_stake: s.bls_stake,
+        total_validators: s.total_validators,
+        validators: move vals,
+        epoch_validator_set_root: s.epoch_validator_set_root,
+    }
+}
+
+/// Converts this `EpochBlsSet`'s validators into `bank.EpochVoteStake` entries.
+pub fn EpochBlsSet.to_bank_stakes(s: EpochBlsSet) -> Vec<bank.EpochVoteStake> {
+    let out: Vec<bank.EpochVoteStake> = Vec.with_capacity(s.validators.len())
+    for i in 0u64..s.validators.len() {
+        let v = s.validators[i]
+        out.push(bank.EpochVoteStake {
+            vote_pubkey: v.vote_pubkey,
+            node_pubkey: v.node_pubkey,
+            stake: v.stake,
+            bls_pubkey: .Some(v.bls_pubkey),
+        })
+    }
+    out
+}
+
+/// Encodes this `EpochBlsSet` as a canonical `BBLS` v1 wire frame (`POST /internal/votor-epoch`).
+pub fn EpochBlsSet.encode_bbls_v1(s: EpochBlsSet) -> Vec<u8> {
+    let bank_stakes = s.to_bank_stakes()
+    bank.encode_bbls_v1(s.epoch, bank_stakes.view_of())
+}
+
+/// Builds a canonical SIMD-0357 stake-ranked `EpochBlsSet` from chain-frozen `epoch_stakes` entries.
+pub fn collect_epoch_bls_validators(epoch: u64, entries: [bank.EpochVoteStake]) -> EpochBlsSet {
+    let total_stake: u64 = 0u64
+    let total_validators: u64 = 0u64
+    let zero_key = codec.Key.zero()
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.stake == 0u64 || e.vote_pubkey == zero_key || e.node_pubkey == zero_key {
+            continue
+        }
+        total_stake = total_stake.saturating_add(e.stake)
+        total_validators += 1u64
+    }
+
+    let (ranked, root) = bank.rank_epoch_bls_validators_with_root(epoch, entries)
+    let vals: Vec<EpochBlsValidator> = Vec.with_capacity(ranked.len())
+    let bls_stake: u64 = 0u64
+    for i in 0u64..ranked.len() {
+        let r = ranked[i]
+        if r.bls_pubkey is .Some(bk) {
+            bls_stake = bls_stake.saturating_add(r.stake)
+            vals.push(EpochBlsValidator {
+                vote_pubkey: r.vote_pubkey,
+                node_pubkey: r.node_pubkey,
+                stake: r.stake,
+                bls_pubkey: bk,
+            })
+        }
+    }
+
+    EpochBlsSet {
+        epoch,
+        total_stake,
+        bls_stake,
+        total_validators,
+        validators: move vals,
+        epoch_validator_set_root: root,
+    }
+}
+
+/// Derives an `EpochBlsSet` by joining frozen `(vote_pubkey, node_pubkey, stake)` rows with
+/// today's live `Vote1111...` accounts. Used ONLY when no snapshot manifest has told the frozen
+/// BLS keys for `epoch` yet.
+pub fn collect_epoch_bls_from_vote_accounts(
+    epoch: u64,
+    frozen_vote_stakes: [(codec.Key, codec.Key, u64)],
+    live_vote_accounts: [(codec.Key, codec.StoredAccount)],
+    vote_program_id: codec.Key,
+) -> EpochBlsSet {
+    let bls_by_vote: Map<codec.Key, [u8; 48]> = Map.with_capacity(live_vote_accounts.len())
+    for i in 0u64..live_vote_accounts.len() {
+        let vote_pk = live_vote_accounts[i].0
+        let acc = live_vote_accounts[i].1
+        if acc.lamports == 0u64 || acc.owner != vote_program_id {
+            continue
+        }
+        if bank.extract_vote_state_v4_bls_pubkey(acc.data.view_of()) is .Some(bk) {
+            bls_by_vote.insert(vote_pk, bk)
+        }
+    }
+
+    let entries: Vec<bank.EpochVoteStake> = Vec.with_capacity(frozen_vote_stakes.len())
+    for i in 0u64..frozen_vote_stakes.len() {
+        let row = frozen_vote_stakes[i]
+        let bls_opt = bls_by_vote.lookup(row.0)
+        entries.push(bank.EpochVoteStake {
+            vote_pubkey: row.0,
+            node_pubkey: row.1,
+            stake: row.2,
+            bls_pubkey: bls_opt,
+        })
+    }
+    collect_epoch_bls_validators(epoch, entries.view_of())
+}
+
+/// Returns `true` iff the BLS set currently in use must be refreshed: there is none for `epoch`,
+/// it is empty, or the chain froze a different set (distinct `epoch_validator_set_root`).
+/// Exact match to `state/src/schedule.rs::bls_set_is_out_of_date`.
+pub fn bls_set_is_out_of_date(
+    epoch: u64,
+    active: Option<EpochBlsSet>,
+    frozen: Option<EpochBlsSet>,
+) -> bool {
+    let .Some(cur) = active else { return true }
+    if cur.epoch != epoch || cur.validators.is_empty() {
+        return true
+    }
+    if frozen is .Some(f) {
+        if f.epoch_validator_set_root != cur.epoch_validator_set_root {
+            return true
+        }
+    }
+    false
+}
+
+/// Maximum number of recent epochs retained in-memory by `EpochBlsStore`.
+pub const MAX_RETAINED_BLS_EPOCHS: u64 = 16
+
+/// Magic bytes and header layout for persisted frozen epoch BLS files (`ebls_<epoch>.bbls`).
+/// Preserves full-epoch `total_stake` and `total_validators` (including non-BLS stake) alongside
+/// the canonical `BBLS` v1 payload so `blsStakeCoverageBps` survives disk persistence losslessly.
+pub const EBLS_FILE_MAGIC: [u8; 4] = b"EBLS"
+pub const EBLS_FILE_VERSION: u8 = 1u8
+pub const EBLS_FILE_HEADER_LEN: u64 = 21u64
+pub const MAX_FROZEN_EBLS_FILE_BYTES: u64 = 4_194_304u64 // 4 MiB
+
+/// Per-epoch store separating chain-frozen manifest BLS sets (`eblf` marker + `ebls` payload)
+/// From fallback sets derived from today's live vote accounts.
+pub struct EpochBlsStore {
+    priv vote_stakes: Map<u64, Vec<(codec.Key, codec.Key, u64)>>
+    priv bls_sets: Map<u64, EpochBlsSet>
+    priv frozen_roots: Map<u64, [u8; 32]>
+}
+
+pub fn EpochBlsStore.new() -> EpochBlsStore {
+    EpochBlsStore {
+        vote_stakes: Map.new(),
+        bls_sets: Map.new(),
+        frozen_roots: Map.new(),
+    }
+}
+
+pub fn EpochBlsStore.duplicate(s: EpochBlsStore) -> EpochBlsStore {
+    let out = EpochBlsStore.new()
+    s.vote_stakes.for_each { ep, rows =>
+        out.vote_stakes.insert(ep, rows.view_of().to_vec())
+    }
+    s.bls_sets.for_each { ep, set =>
+        out.bls_sets.insert(ep, set.duplicate())
+    }
+    s.frozen_roots.for_each { ep, root =>
+        out.frozen_roots.insert(ep, root)
+    }
+    out
+}
+
+/// Evicts the oldest epochs whenever retained epoch keys exceed `MAX_RETAINED_BLS_EPOCHS` (16).
+priv fn EpochBlsStore.evict_old_epochs(mut s: EpochBlsStore) {
+    if s.vote_stakes.len() <= MAX_RETAINED_BLS_EPOCHS
+        && s.bls_sets.len() <= MAX_RETAINED_BLS_EPOCHS
+        && s.frozen_roots.len() <= MAX_RETAINED_BLS_EPOCHS
+    {
+        return
+    }
+    let epochs: Vec<u64> = []
+    s.vote_stakes.for_each { ep, _ => epochs.push(ep) }
+    s.bls_sets.for_each { ep, _ => epochs.push(ep) }
+    s.frozen_roots.for_each { ep, _ => epochs.push(ep) }
+    epochs.sort_unstable_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    let uniq: Vec<u64> = Vec.with_capacity(epochs.len())
+    for i in 0u64..epochs.len() {
+        let ep = epochs[i]
+        if uniq.is_empty() || uniq[uniq.len() - 1u64] != ep {
+            uniq.push(ep)
+        }
+    }
+    if uniq.len() <= MAX_RETAINED_BLS_EPOCHS {
+        return
+    }
+    let drop_n = uniq.len() - MAX_RETAINED_BLS_EPOCHS
+    for i in 0u64..drop_n {
+        let old_ep = uniq[i]
+        let _ = s.vote_stakes.remove(old_ep)
+        let _ = s.bls_sets.remove(old_ep)
+        let _ = s.frozen_roots.remove(old_ep)
+    }
+}
+
+/// Records the frozen `(vote_pubkey, node_pubkey, stake)` triples for `epoch`.
+pub fn EpochBlsStore.put_epoch_vote_stakes(
+    mut s: EpochBlsStore,
+    epoch: u64,
+    stakes: [(codec.Key, codec.Key, u64)],
+) {
+    s.vote_stakes.insert(epoch, stakes.to_vec())
+    s.evict_old_epochs()
+}
+
+/// Returns the frozen `(vote_pubkey, node_pubkey, stake)` triples for `epoch`, if present.
+pub fn EpochBlsStore.get_epoch_vote_stakes(
+    s: EpochBlsStore,
+    epoch: u64,
+) -> Option<Vec<(codec.Key, codec.Key, u64)>> {
+    s.vote_stakes.get_cloned(epoch)
+}
+
+/// Persists the BLS set that the chain froze for `epoch` (from a snapshot manifest's `epoch_stakes`).
+/// Stores both the validator set and its frozen `epoch_validator_set_root` marker so no later scan
+/// of today's live vote accounts can overwrite it. Rejects mismatched `set.epoch` or empty sets so
+/// a corrupt or empty set can never clobber a valid frozen set.
+pub fn EpochBlsStore.put_frozen_epoch_bls_set(
+    mut s: EpochBlsStore,
+    epoch: u64,
+    set: EpochBlsSet,
+) {
+    if set.epoch != epoch || set.validators.is_empty() {
+        return
+    }
+    let root = set.epoch_validator_set_root
+    s.bls_sets.insert(epoch, set.duplicate())
+    s.frozen_roots.insert(epoch, root)
+    s.evict_old_epochs()
+}
+
+/// Persists all epoch vote stakes and chain-frozen BLS sets carried by `manifest.epoch_stakes`.
+pub fn EpochBlsStore.put_frozen_from_manifest(
+    mut s: EpochBlsStore,
+    manifest: bank.BankManifest,
+) {
+    for i in 0u64..manifest.epoch_stakes.len() {
+        let ep = manifest.epoch_stakes[i].0
+        let list = manifest.epoch_stakes[i].1.view_of()
+        if list.is_empty() {
+            continue
+        }
+        let rows: Vec<(codec.Key, codec.Key, u64)> = Vec.with_capacity(list.len())
+        for j in 0u64..list.len() {
+            rows.push((list[j].vote_pubkey, list[j].node_pubkey, list[j].stake))
+        }
+        s.put_epoch_vote_stakes(ep, rows.view_of())
+        let bls = collect_epoch_bls_validators(ep, list)
+        if !bls.validators.is_empty() {
+            s.put_frozen_epoch_bls_set(ep, bls)
+        }
+    }
+}
+
+/// Returns the 32-byte frozen `epoch_validator_set_root` for `epoch` without cloning the
+/// validator `Vec` (returns `.None` if no valid non-empty frozen set exists for `epoch`).
+pub fn EpochBlsStore.get_frozen_epoch_bls_root(
+    s: EpochBlsStore,
+    epoch: u64,
+) -> Option<[u8; 32]> {
+    let .Some(root) = s.frozen_roots.lookup(epoch) else {
+        return .None
+    }
+    let .Some(set) = s.bls_sets.get_view(epoch) else {
+        return .None
+    }
+    if set.epoch != epoch || set.validators.is_empty() || set.epoch_validator_set_root != root {
+        return .None
+    }
+    .Some(root)
+}
+
+/// Returns the chain-frozen `EpochBlsSet` for `epoch` ONLY if a snapshot manifest marked it and
+/// the stored set is still intact (matching `epoch`, non-empty, and matching the frozen root marker).
+pub fn EpochBlsStore.get_frozen_epoch_bls_set(
+    s: EpochBlsStore,
+    epoch: u64,
+) -> Option<EpochBlsSet> {
+    let .Some(root) = s.frozen_roots.lookup(epoch) else {
+        return .None
+    }
+    let .Some(set) = s.bls_sets.get_cloned(epoch) else {
+        return .None
+    }
+    if set.epoch != epoch || set.validators.is_empty() || set.epoch_validator_set_root != root {
+        return .None
+    }
+    .Some(move set)
+}
+
+/// Persists a non-frozen `EpochBlsSet` for `epoch` UNLESS the chain's own frozen set is already
+/// stored, or `set.epoch != epoch`, or `set.validators` is empty.
+pub fn EpochBlsStore.put_epoch_bls_validators(
+    mut s: EpochBlsStore,
+    epoch: u64,
+    set: EpochBlsSet,
+) {
+    if set.epoch != epoch || set.validators.is_empty() {
+        return
+    }
+    if s.get_frozen_epoch_bls_root(epoch).is_some() {
+        return
+    }
+    s.bls_sets.insert(epoch, set.duplicate())
+    s.evict_old_epochs()
+}
+
+/// Alias matching `StateDb::put_epoch_bls_set` (`state/src/db.rs`).
+pub fn EpochBlsStore.put_epoch_bls_set(
+    mut s: EpochBlsStore,
+    epoch: u64,
+    set: EpochBlsSet,
+) {
+    s.put_epoch_bls_validators(epoch, set)
+}
+
+/// Returns the stored `EpochBlsSet` for `epoch` (frozen or derived), if present and matching `epoch`.
+pub fn EpochBlsStore.get_epoch_bls_set(
+    s: EpochBlsStore,
+    epoch: u64,
+) -> Option<EpochBlsSet> {
+    let .Some(set) = s.bls_sets.get_cloned(epoch) else {
+        return .None
+    }
+    if set.epoch != epoch {
+        return .None
+    }
+    .Some(move set)
+}
+
+/// Scans today's live `Vote1111...` accounts for `epoch` ONLY when no chain-frozen manifest set
+/// exists yet (`78556a7`: `StateDb::scan_vote_accounts_for_bls`).
+///
+/// Priority order:
+/// 1. Frozen manifest set (`get_frozen_epoch_bls_set(epoch)`).
+/// 2. Legacy unmarked stored set whose every `(vote_pubkey, node_pubkey, stake)` matches frozen
+///    `epoch_vote_stakes(epoch)` (a manifest from before frozen markers existed).
+/// 3. Fallback scan of `live_vote_accounts` joined with `epoch_vote_stakes(epoch)`, falling back
+///    to `epoch_vote_stakes(epoch - 1)` when `epoch > 0` and `epoch` stakes are absent/empty
+///    (matching `state/src/db.rs`).
+pub fn EpochBlsStore.scan_vote_accounts_for_bls(
+    mut s: EpochBlsStore,
+    epoch: u64,
+    live_vote_accounts: [(codec.Key, codec.StoredAccount)],
+    vote_program_id: codec.Key,
+) -> EpochBlsSet {
+    if s.get_frozen_epoch_bls_set(epoch) is .Some(frozen) {
+        return frozen
+    }
+    let stakes_opt = s.get_epoch_vote_stakes(epoch)
+    if s.get_epoch_bls_set(epoch) is .Some(kept) {
+        if kept.epoch == epoch && !kept.validators.is_empty() {
+            if stakes_opt is .Some(stakes) {
+                if !stakes.is_empty() {
+                    let bank_vals = kept.to_bank_stakes()
+                    if bank.bls_validators_match_frozen_stakes(bank_vals.view_of(), stakes.view_of()) {
+                        return kept
+                    }
+                }
+            }
+        }
+    }
+    let frozen_rows: Vec<(codec.Key, codec.Key, u64)> = match move stakes_opt {
+        .Some(rows) => {
+            if !rows.is_empty() {
+                move rows
+            } else if epoch > 0u64 {
+                s.get_epoch_vote_stakes(epoch - 1u64) ?? []
+            } else {
+                []
+            }
+        },
+        .None => {
+            if epoch > 0u64 {
+                s.get_epoch_vote_stakes(epoch - 1u64) ?? []
+            } else {
+                []
+            }
+        },
+    }
+    let derived = collect_epoch_bls_from_vote_accounts(
+        epoch,
+        frozen_rows.view_of(),
+        live_vote_accounts,
+        vote_program_id,
+    )
+    if !derived.validators.is_empty() {
+        s.put_epoch_bls_validators(epoch, derived.duplicate())
+    }
+    derived
+}
+
+/// Resolves the epoch BLS set during schedule load/computation (`78556a7`: `load_or_compute_epoch_schedule`),
+/// guaranteeing that any chain-frozen set stands above a live vote-account derivation.
+pub fn EpochBlsStore.resolve_epoch_bls_for_schedule(
+    mut s: EpochBlsStore,
+    epoch: u64,
+    live_vote_accounts: [(codec.Key, codec.StoredAccount)],
+    vote_program_id: codec.Key,
+) -> Option<EpochBlsSet> {
+    if s.get_epoch_vote_stakes(epoch) is .Some(stakes) {
+        if !stakes.is_empty() {
+            let derived = collect_epoch_bls_from_vote_accounts(
+                epoch,
+                stakes.view_of(),
+                live_vote_accounts,
+                vote_program_id,
+            )
+            s.put_epoch_bls_validators(epoch, derived.duplicate())
+            return match s.get_frozen_epoch_bls_set(epoch) {
+                .Some(frozen) => .Some(move frozen),
+                .None => .Some(move derived),
+            }
+        }
+    }
+    s.get_epoch_bls_set(epoch)
+}
+
+priv fn write_file_atomic_synced(path: str, data: [u8]) needs { std.sys.Fs } fails { LeadersError } {
+    let staged: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(path, 420u32)?
+    } catch {
+        _ => fail LeadersError.InvalidFrame { msg: "failed staging frozen epoch BLS file" },
+    }
+    let write_failed = try {
+        std.sys.AtomicFile.write_all(staged, data)?
+        false
+    } catch {
+        _ => true,
+    }
+    if write_failed {
+        std.sys.AtomicFile.abort(move staged)
+        fail LeadersError.InvalidFrame { msg: "failed writing frozen epoch BLS file" }
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable)?
+    } catch {
+        _ => fail LeadersError.InvalidFrame { msg: "failed committing frozen epoch BLS file" },
+    }
+}
+
+/// Persists a chain-frozen epoch BLS set (`ebls_<epoch>.bbls` + `eblf_<epoch>.root`) to `dir`.
+/// Writes a compact `"EBLS"` v1 envelope preserving `total_stake` and `total_validators` alongside
+/// the canonical `BBLS` v1 payload, atomically via temp file + fsync + rename (data BEFORE marker).
+pub fn save_frozen_epoch_bls_files(
+    dir: str,
+    epoch: u64,
+    set: EpochBlsSet,
+) needs { std.sys.Fs } fails { LeadersError } {
+    if set.epoch != epoch || set.validators.is_empty() {
+        fail LeadersError.InvalidFrame { msg: "cannot persist empty or mismatched-epoch frozen BLS set" }
+    }
+    let bbls_path = std.path.join(dir, "ebls_${epoch}.bbls")
+    let root_path = std.path.join(dir, "eblf_${epoch}.root")
+    let frame = set.encode_bbls_v1()
+    let total_len = EBLS_FILE_HEADER_LEN.saturating_add(frame.len())
+    if total_len > MAX_FROZEN_EBLS_FILE_BYTES {
+        fail LeadersError.InvalidFrame { msg: "frozen epoch BLS payload exceeds size cap" }
+    }
+    let ebls = std.bytes.Bytes.with_capacity(total_len)
+    ebls.push_bytes(EBLS_FILE_MAGIC)
+    ebls.push_byte(EBLS_FILE_VERSION)
+    ebls.push_u64_le(set.total_stake)
+    ebls.push_u64_le(set.total_validators)
+    ebls.push_bytes(frame.view_of())
+    let marker = bank.encode_frozen_bls_marker(epoch, set.epoch_validator_set_root)
+
+    // Always commit the data file BEFORE the marker file so crashes never expose an orphan marker.
+    write_file_atomic_synced(bbls_path, ebls.view_of())?
+    write_file_atomic_synced(root_path, marker.view_of())?
+}
+
+/// Loads and verifies a chain-frozen epoch BLS set (`ebls_<epoch>.bbls` + `eblf_<epoch>.root`)
+/// from `dir`. Checks file sizes before reading, supports both the `"EBLS"` v1 metadata-preserving
+/// envelope and legacy raw `"BBLS"` v1 files, and returns `.None` if absent, oversized, malformed,
+/// Or if the BBLS set root does not match the frozen root marker.
+pub fn load_frozen_epoch_bls_files(
+    dir: str,
+    epoch: u64,
+) -> Option<EpochBlsSet> needs { std.sys.Fs } {
+    let bbls_path = std.path.join(dir, "ebls_${epoch}.bbls")
+    let root_path = std.path.join(dir, "eblf_${epoch}.root")
+
+    let .Ok(marker_stat) = try std.sys.Fs.stat(root_path) else { return .None }
+    if !(marker_stat.kind is std.sys.FileKind.File)
+        || marker_stat.len == 0u64
+        || marker_stat.len > bank.BBLS_FROZEN_LEN
+    {
+        return .None
+    }
+    let .Ok(marker_raw) = try std.sys.Fs.read_regular_bounded_nofollow(root_path, bank.BBLS_FROZEN_LEN) else {
+        return .None
+    }
+    let .Ok((m_ep, m_root)) = try bank.decode_frozen_bls_marker(marker_raw.view_of()) else { return .None }
+    if m_ep != epoch {
+        return .None
+    }
+
+    let .Ok(data_stat) = try std.sys.Fs.stat(bbls_path) else { return .None }
+    if !(data_stat.kind is std.sys.FileKind.File)
+        || data_stat.len == 0u64
+        || data_stat.len > MAX_FROZEN_EBLS_FILE_BYTES
+    {
+        return .None
+    }
+    let .Ok(bbls_raw) = try std.sys.Fs.read_regular_bounded_nofollow(bbls_path, MAX_FROZEN_EBLS_FILE_BYTES) else {
+        return .None
+    }
+    let raw_view = bbls_raw.view_of()
+
+    let has_ebls_header = raw_view.len() >= EBLS_FILE_HEADER_LEN && raw_view[0..4].eq(EBLS_FILE_MAGIC)
+    let saved_total_stake: Option<u64> = .None
+    let saved_total_validators: Option<u64> = .None
+    let bbls_slice: [u8] = raw_view
+    if has_ebls_header {
+        if raw_view[4] != EBLS_FILE_VERSION {
+            return .None
+        }
+        saved_total_stake = .Some(std.bytes.load_u64_le(raw_view, 5u64))
+        saved_total_validators = .Some(std.bytes.load_u64_le(raw_view, 13u64))
+        bbls_slice = raw_view[EBLS_FILE_HEADER_LEN..raw_view.len()]
+    }
+
+    let .Ok((b_ep, b_vals)) = try bank.decode_bbls_v1(bbls_slice) else { return .None }
+    if b_ep != epoch || b_vals.is_empty() {
+        return .None
+    }
+    let set = collect_epoch_bls_validators(epoch, b_vals.view_of())
+    if set.validators.is_empty() || set.epoch_validator_set_root != m_root {
+        return .None
+    }
+    if saved_total_stake is .Some(tot_stake) {
+        if tot_stake < set.bls_stake {
+            return .None
+        }
+        set.total_stake = tot_stake
+    }
+    if saved_total_validators is .Some(tot_vals) {
+        if tot_vals < set.validators.len() {
+            return .None
+        }
+        set.total_validators = tot_vals
+    }
+    .Some(move set)
+}

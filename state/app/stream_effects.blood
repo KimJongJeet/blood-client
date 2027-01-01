@@ -1,0 +1,121 @@
+namespace state_app
+
+/// The lines of a log as text. What is no UTF-8 is replaced, as everywhere else.
+priv fn stream_log_lines(lines: [Vec<u8>]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(lines.len())
+    for line in lines {
+        out.push(std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(line.view_of().to_vec())))
+    }
+    out
+}
+
+/// A token amount as a number, 0 where it cannot be one.
+priv fn stream_ui_amount(amount: u64, decimals: u8) -> f64 {
+    if amount == 0u64 || decimals > 19u8 { return 0.0 }
+    let one: u64 = 1u64
+    for _ in 0u8..decimals { one = one * 10u64 }
+    amount.to_f64() / one.to_f64()
+}
+
+/// The token balances of a transaction, before it or after it.
+priv fn stream_token_balances(purses: [tap.BresPurse], is_after: bool) -> Vec<streams.GrpcTokenBalance> {
+    let out: Vec<streams.GrpcTokenBalance> = []
+    for purse in purses {
+        let held = if is_after { purse.has() } else { purse.had() }
+        let .Some(amount) = held else { continue }
+        out.push(streams.GrpcTokenBalance {
+            account_index: purse.account.to_u32(),
+            mint: codec.key_to_base58(purse.mint),
+            ui_token_amount: .Some(streams.GrpcUiTokenAmount.from_f64(
+                stream_ui_amount(amount, purse.decimals),
+                purse.decimals.to_u32(),
+                codec.format_u64(amount),
+                codec.format_ui_amount_string(amount, purse.decimals),
+            )),
+            owner: codec.key_to_base58(purse.owner),
+            program_id: codec.key_to_base58(purse.program()),
+        })
+    }
+    out
+}
+
+/// The calls that programs made, by the instruction they belong to.
+priv fn stream_inner_instructions(calls: [tap.BresCall]) -> Vec<streams.GrpcInnerInstructions> {
+    let out: Vec<streams.GrpcInnerInstructions> = []
+    let i: u64 = 0u64
+    while i < calls.len() {
+        let outer = calls[i].outer
+        let instructions: Vec<streams.GrpcInnerInstruction> = []
+        while i < calls.len() && calls[i].outer == outer {
+            instructions.push(streams.GrpcInnerInstruction {
+                program_id_index: calls[i].program.to_u32(),
+                accounts: calls[i].accounts.view_of().to_vec(),
+                data: calls[i].data.view_of().to_vec(),
+                stack_height: .Some(calls[i].height.to_u32()),
+            })
+            i += 1u64
+        }
+        out.push(streams.GrpcInnerInstructions { index: outer.to_u32(), instructions: move instructions })
+    }
+    out
+}
+
+/// What the streams tell about one transaction that the engine has run: everything that it says about it.
+/// `keys` are all accounts of the transaction, those of its tables too.
+pub fn stream_event_of_effect(
+    slot: u64,
+    rank: u32,
+    signature: codec.Signature,
+    raw_tx: [u8],
+    is_vote: bool,
+    keys: [codec.Key],
+    loaded_writable: [codec.Key],
+    loaded_readonly: [codec.Key],
+    effect: tap.BresEffect,
+) -> streams.LiveTxEvent {
+    let seen: Set<codec.Key> = Set.with_capacity(keys.len())
+    let mentions: Vec<codec.Key> = Vec.with_capacity(keys.len())
+    for k in keys {
+        if seen.insert(k) { mentions.push(k) }
+    }
+    let (logs, logs_known): (Vec<str>, bool) = match effect.log {
+        .Some(lines) => (stream_log_lines(lines.view_of()), true),
+        .None => ([], false),
+    }
+    let (inner, inner_known): (Vec<streams.GrpcInnerInstructions>, bool) = match effect.calls {
+        .Some(calls) => (stream_inner_instructions(calls.view_of()), true),
+        .None => ([], false),
+    }
+    let returned: Option<streams.GrpcReturnData> = match effect.returned {
+        .Some((program, data)) => .Some(streams.GrpcReturnData {
+            program_id: program.bytes[0..32].to_vec(),
+            data: data.view_of().to_vec(),
+        }),
+        .None => .None,
+    }
+    let has_returned = returned is .Some(_)
+    streams.LiveTxEvent {
+        signature,
+        slot,
+        rank,
+        err: eng_clone_opt_str(effect.err),
+        result_known: true,
+        logs_known,
+        mentions: move mentions,
+        logs: move logs,
+        is_vote,
+        raw_tx: raw_tx.to_vec(),
+        fee: effect.fee,
+        pre_balances: effect.before.view_of().to_vec(),
+        post_balances: effect.balances_after(),
+        loaded_writable: loaded_writable.to_vec(),
+        loaded_readonly: loaded_readonly.to_vec(),
+        compute_units: .Some(effect.units),
+        inner_instructions: move inner,
+        inner_instructions_known: inner_known,
+        pre_token_balances: stream_token_balances(effect.purses.view_of(), false),
+        post_token_balances: stream_token_balances(effect.purses.view_of(), true),
+        return_data: move returned,
+        return_data_known: has_returned,
+    }
+}

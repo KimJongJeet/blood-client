@@ -1,0 +1,26 @@
+Package {
+    name: "state_app"
+    version: "0.1.0"
+    entry: "state_app.main"
+    deps: [
+        Dep { name: "codec", source: .Path { path: "../pkg/codec" } }
+        Dep { name: "pack", source: .Path { path: "../pkg/pack" } }
+        Dep { name: "hash", source: .Path { path: "../pkg/hash" } }
+        Dep { name: "evloop", source: .Path { path: "../pkg/loop" } }
+        Dep { name: "safe", source: .Path { path: "../pkg/safe" } }
+        Dep { name: "accounts", source: .Path { path: "../pkg/accounts" } }
+        Dep { name: "index", source: .Path { path: "../pkg/index" } }
+        Dep { name: "history", source: .Path { path: "../pkg/history" } }
+        Dep { name: "snapshot", source: .Path { path: "../pkg/snapshot" } }
+        Dep { name: "bank", source: .Path { path: "../pkg/bank" } }
+        Dep { name: "tap", source: .Path { path: "../pkg/tap" } }
+        Dep { name: "leaders", source: .Path { path: "../pkg/leaders" } }
+        Dep { name: "http", source: .Path { path: "../pkg/http" } }
+        Dep { name: "rpc_accounts", source: .Path { path: "../pkg/rpc-accounts" } }
+        Dep { name: "rpc_chain", source: .Path { path: "../pkg/rpc-chain" } }
+        Dep { name: "send", source: .Path { path: "../pkg/send" } }
+        Dep { name: "streams", source: .Path { path: "../pkg/streams" } }
+        Dep { name: "compressed", source: .Path { path: "../pkg/compressed" } }
+        Dep { name: "proof", source: .Path { path: "../pkg/proof" } }
+    ]
+}

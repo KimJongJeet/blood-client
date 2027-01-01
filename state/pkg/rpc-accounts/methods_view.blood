@@ -1,0 +1,1662 @@
+/// Immutable-view implementations of all account, token, program, supply, rent, stake,
+/// and DAS JSON-RPC methods for lock-free concurrent execution against
+/// `(accounts.AccountSnapshotView, index.IndexSnapshotView)`.
+/// Byte-for-byte identical in output and error codes to `methods.blood`.
+namespace rpc_accounts
+
+// ============================================================================
+// Immutable-View Read & Mint-Unit Helpers
+// ============================================================================
+
+priv fn read_live_accounts_at_slot_view(
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+    keys: [codec.Key],
+    at: ReadAt,
+) -> (u64, Vec<Option<codec.StoredAccount>>) needs { std.sys.Fs } fails { RpcError } {
+    let slot = require_account_slot(exact, keys, at)?
+    let (_, raw_rows) = try {
+        acct_view.get_many(keys)?
+    } catch {
+        e => fail map_accounts_error(e),
+    }
+    let live: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(raw_rows.len())
+    for opt in raw_rows {
+        live.push(filter_live_account(opt))
+    }
+    (slot, move live)
+}
+
+/// Reads accounts AND resolves token mint units from `acct_view`; if any referenced mint
+/// has a time-dependent Token-2022 extension (`interestBearingConfig` / `scaledUiAmountConfig`),
+/// re-checks exact slot and reads accounts + timed mints + `SysvarClock` together at ONE single slot.
+priv fn read_accounts_with_units_view(
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+    keys: [codec.Key],
+    mints: [codec.Key],
+    slot: u64,
+    move rows: Vec<Option<codec.StoredAccount>>,
+    at: ReadAt,
+) -> (u64, Vec<Option<codec.StoredAccount>>, Map<codec.Key, TokenUnits>) needs { std.sys.Fs } fails { RpcError } {
+    if mints.is_empty() {
+        return (slot, move rows, Map.new())
+    }
+    let (units, timed) = resolve_plain_and_timed_mints_view(acct_view, mints)?
+    if timed.is_empty() {
+        return (slot, move rows, move units)
+    }
+
+    let all_keys: Vec<codec.Key> = Vec.with_capacity(keys.len() + timed.len() + 1)
+    for k in keys { all_keys.push(k) }
+    for m in timed { all_keys.push(m) }
+    all_keys.push(codec.SYSVAR_CLOCK_ID)
+
+    let (new_slot, all_rows) = read_live_accounts_at_slot_view(acct_view, exact, all_keys.view_of(), at)?
+    let key_rows: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        key_rows.push(clone_opt_stored_account(all_rows[i]))
+    }
+    let mint_rows: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(timed.len())
+    for i in 0..timed.len() {
+        mint_rows.push(clone_opt_stored_account(all_rows[keys.len() + i]))
+    }
+    let clock_row = clone_opt_stored_account(all_rows[keys.len() + timed.len()])
+    if acct_view.slot() == new_slot {
+        add_timed_units_from_rows(mut units, timed.view_of(), mint_rows.view_of(), clock_row)
+    }
+    (new_slot, move key_rows, move units)
+}
+
+priv fn encode_account_pair_list_view(
+    pairs: [(codec.Key, codec.StoredAccount)],
+    encoding: AccountEncoding,
+    data_slice: Option<DataSlice>,
+    slot: u64,
+    acct_view: accounts.AccountSnapshotView,
+) -> Vec<codec.JsonValue> needs { std.sys.Fs } fails { RpcError } {
+    let units: Map<codec.Key, TokenUnits> = if encoding == AccountEncoding.JsonParsed {
+        let mints = collect_token_mints_from_pairs(pairs)
+        if acct_view.slot() == slot {
+            resolve_units_for_list_view(acct_view, mints.view_of())?
+        } else {
+            let (plain_only, _) = resolve_plain_and_timed_mints_view(acct_view, mints.view_of())?
+            move plain_only
+        }
+    } else {
+        Map.new()
+    }
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(pairs.len())
+    for pair in pairs {
+        let encoded = encode_account_value(pair.0, pair.1, encoding, data_slice, slot, units)?
+        out.push(codec.JsonValue.Object([
+            ("account", move encoded),
+            ("pubkey", codec.JsonValue.Str(codec.key_to_base58(pair.0))),
+        ]))
+    }
+    out
+}
+
+/// Bounded zero-lock hot account cache owned by the single main HTTP event loop thread.
+/// Keyed per account by `(key, acct_view.key_changed_slot(key))` under `acct_view.base_slot()`
+/// so unchanged accounts (including 1/4/10 MiB accounts) stay hot across all incremental layers
+/// while any layer-modified key invalidates immediately in O(1) (~15 ns) with zero stale reads!
+pub struct HotAccountCache {
+    priv base_slot: u64
+    priv max_bytes: u64
+    priv cur_bytes: u64
+    priv max_entries: u64
+    priv entries: Vec<Option<codec.StoredAccount>>
+    priv idx_map: Map<codec.Key, (u64, u64)>
+}
+
+pub fn HotAccountCache.new(max_bytes: u64, max_entries: u64) -> HotAccountCache {
+    HotAccountCache {
+        base_slot: 0u64,
+        max_bytes,
+        cur_bytes: 0u64,
+        max_entries,
+        entries: [],
+        idx_map: Map.new<codec.Key, (u64, u64)>(),
+    }
+}
+
+priv fn hot_cache_entry_bytes(acct: Option<codec.StoredAccount>) -> u64 {
+    match acct {
+        .Some(a) => 96u64 + a.data.len(),
+        .None => 64u64,
+    }
+}
+
+priv fn HotAccountCache.reset_for_base(mut c: HotAccountCache, base_slot: u64) {
+    c.base_slot = base_slot
+    c.cur_bytes = 0u64
+    c.entries.clear()
+    c.idx_map.clear()
+}
+
+/// Ensures `key` is freshly loaded in `c.entries` for `acct_view` and returns its slot index
+/// if cached (or `.None` if the entry exceeded `max_bytes`). Borrows directly from `c.entries[idx]`
+/// with ZERO clone on cache hit — even for 10 MiB accounts!
+priv fn HotAccountCache.lookup_or_load_idx(
+    mut c: HotAccountCache,
+    acct_view: accounts.AccountSnapshotView,
+    key: codec.Key,
+) -> (Option<u64>, Option<codec.StoredAccount>) needs { std.sys.Fs } fails { RpcError } {
+    let base = acct_view.base_slot()
+    if c.base_slot != base {
+        c.reset_for_base(base)
+    }
+    let cur_cs = acct_view.key_changed_slot(key)
+    if c.idx_map.get_cloned(key) is .Some((idx, cached_cs)) {
+        if cached_cs == cur_cs && idx < c.entries.len() {
+            return (.Some(idx), .None)
+        }
+        // Key changed in a newer layer: refresh in place!
+        let raw_opt = try { acct_view.get(key)? } catch { e => fail map_accounts_error(e) }
+        let live = filter_live_account(raw_opt)
+        let old_b = hot_cache_entry_bytes(c.entries[idx])
+        let new_b = hot_cache_entry_bytes(live)
+        c.cur_bytes = c.cur_bytes.saturating_sub(old_b)
+        if new_b <= c.max_bytes && c.cur_bytes + new_b <= c.max_bytes {
+            c.entries[idx] = move live
+            c.cur_bytes += new_b
+            c.idx_map.insert(key, (idx, cur_cs))
+            return (.Some(idx), .None)
+        }
+        c.entries[idx] = .None
+        let _ = c.idx_map.remove(key)
+        return (.None, move live)
+    }
+
+    let raw_opt = try { acct_view.get(key)? } catch { e => fail map_accounts_error(e) }
+    let live = filter_live_account(raw_opt)
+    let eb = hot_cache_entry_bytes(live)
+    if eb > c.max_bytes {
+        return (.None, move live)
+    }
+    if c.cur_bytes + eb > c.max_bytes || c.entries.len() >= c.max_entries {
+        c.reset_for_base(base)
+    }
+    let idx = c.entries.len()
+    c.entries.push(move live)
+    c.cur_bytes += eb
+    c.idx_map.insert(key, (idx, cur_cs))
+    (.Some(idx), .None)
+}
+
+pub fn rpc_get_balance_cached_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+    mut cache: HotAccountCache,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let arr = require_params_array(params, "Invalid Solana address")?
+    if arr.is_empty() {
+        fail err_invalid_params("Invalid Solana address")
+    }
+    let key = parse_pubkey_json(arr[0], "Invalid Solana address")?
+    let at = parse_read_at(params, 1, exact)?
+    let keys: [codec.Key; 1] = [key]
+    let slot = require_account_slot(exact, keys, at)?
+    let (idx_opt, uncached) = cache.lookup_or_load_idx(acct_view, key)?
+    let lamports: u64 = match idx_opt {
+        .Some(idx) => match cache.entries[idx] {
+            .Some(a) => a.lamports,
+            .None => 0u64,
+        },
+        .None => match uncached {
+            .Some(a) => a.lamports,
+            .None => 0u64,
+        },
+    }
+    AccountsRpcResponse {
+        result: with_context_json(slot, codec.JsonValue.Uint(lamports)),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_account_info_cached_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+    mut cache: HotAccountCache,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let arr = require_params_array(params, "Invalid Solana address")?
+    if arr.is_empty() {
+        fail err_invalid_params("Invalid Solana address")
+    }
+    let key = parse_pubkey_json(arr[0], "Invalid Solana address")?
+    let (encoding, data_slice) = parse_account_config(params, 1)?
+    if encoding == AccountEncoding.JsonParsed {
+        return rpc_get_account_info_view(params, acct_view, exact)?
+    }
+    let at = parse_read_at(params, 1, exact)?
+    let keys: [codec.Key; 1] = [key]
+    let slot = require_account_slot(exact, keys, at)?
+    let (idx_opt, uncached) = cache.lookup_or_load_idx(acct_view, key)?
+    let empty_units: Map<codec.Key, TokenUnits> = Map.new()
+    let val: codec.JsonValue = match idx_opt {
+        .Some(idx) => match cache.entries[idx] {
+            .Some(acct) => encode_account_value(key, acct, encoding, data_slice, slot, empty_units)?,
+            .None => codec.JsonValue.Null,
+        },
+        .None => match uncached {
+            .Some(acct) => encode_account_value(key, acct, encoding, data_slice, slot, empty_units)?,
+            .None => codec.JsonValue.Null,
+        },
+    }
+    AccountsRpcResponse {
+        result: with_context_json(slot, move val),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_multiple_accounts_cached_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+    mut cache: HotAccountCache,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let keys = parse_account_list(params)?
+    let (encoding, data_slice) = parse_account_config(params, 1)?
+    if encoding == AccountEncoding.JsonParsed {
+        return rpc_get_multiple_accounts_view(params, acct_view, exact)?
+    }
+    let at = parse_read_at(params, 1, exact)?
+    if keys.is_empty() {
+        let slot = require_account_slot(exact, [], at)?
+        return AccountsRpcResponse {
+            result: with_context_json(slot, codec.JsonValue.Array([])),
+            blood_note: .None,
+        }
+    }
+    let slot = require_account_slot(exact, keys.view_of(), at)?
+    let empty_units: Map<codec.Key, TokenUnits> = Map.new()
+    let vals: Vec<codec.JsonValue> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let (idx_opt, uncached) = cache.lookup_or_load_idx(acct_view, k)?
+        let v: codec.JsonValue = match idx_opt {
+            .Some(idx) => match cache.entries[idx] {
+                .Some(acct) => encode_account_value(k, acct, encoding, data_slice, slot, empty_units)?,
+                .None => codec.JsonValue.Null,
+            },
+            .None => match uncached {
+                .Some(acct) => encode_account_value(k, acct, encoding, data_slice, slot, empty_units)?,
+                .None => codec.JsonValue.Null,
+            },
+        }
+        vals.push(move v)
+    }
+    AccountsRpcResponse {
+        result: with_context_json(slot, codec.JsonValue.Array(move vals)),
+        blood_note: .None,
+    }
+}
+
+// ============================================================================
+// 1. getBalance, getAccountInfo, getMultipleAccounts (View)
+// ============================================================================
+
+pub fn rpc_get_balance_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let arr = require_params_array(params, "Invalid Solana address")?
+    if arr.is_empty() {
+        fail err_invalid_params("Invalid Solana address")
+    }
+    let key = parse_pubkey_json(arr[0], "Invalid Solana address")?
+    let at = parse_read_at(params, 1, exact)?
+    let keys: [codec.Key; 1] = [key]
+    let (slot, rows) = read_live_accounts_at_slot_view(acct_view, exact, keys, at)?
+    let lamports: u64 = match rows[0] {
+        .Some(a) => a.lamports,
+        .None => 0u64,
+    }
+    AccountsRpcResponse {
+        result: with_context_json(slot, codec.JsonValue.Uint(lamports)),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_account_info_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let arr = require_params_array(params, "Invalid Solana address")?
+    if arr.is_empty() {
+        fail err_invalid_params("Invalid Solana address")
+    }
+    let key = parse_pubkey_json(arr[0], "Invalid Solana address")?
+    let (encoding, data_slice) = parse_account_config(params, 1)?
+    let at = parse_read_at(params, 1, exact)?
+
+    let keys: [codec.Key; 1] = [key]
+    let (slot, rows) = read_live_accounts_at_slot_view(acct_view, exact, keys, at)?
+    let (eff_slot, eff_rows, units) = if encoding == AccountEncoding.JsonParsed {
+        let mints = collect_token_mints(rows.view_of())
+        read_accounts_with_units_view(acct_view, exact, keys, mints.view_of(), slot, move rows, at)?
+    } else {
+        (slot, move rows, Map.new<codec.Key, TokenUnits>())
+    }
+
+    let val: codec.JsonValue = match eff_rows[0] {
+        .Some(acct) => encode_account_value(key, acct, encoding, data_slice, eff_slot, units)?,
+        .None => codec.JsonValue.Null,
+    }
+    AccountsRpcResponse {
+        result: with_context_json(eff_slot, move val),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_multiple_accounts_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let keys = parse_account_list(params)?
+    let (encoding, data_slice) = parse_account_config(params, 1)?
+    let at = parse_read_at(params, 1, exact)?
+
+    if keys.is_empty() {
+        let slot = require_account_slot(exact, [], at)?
+        return AccountsRpcResponse {
+            result: with_context_json(slot, codec.JsonValue.Array([])),
+            blood_note: .None,
+        }
+    }
+
+    let (slot, rows) = read_live_accounts_at_slot_view(acct_view, exact, keys.view_of(), at)?
+    let (eff_slot, eff_rows, units) = if encoding == AccountEncoding.JsonParsed {
+        let mints = collect_token_mints(rows.view_of())
+        read_accounts_with_units_view(acct_view, exact, keys.view_of(), mints.view_of(), slot, move rows, at)?
+    } else {
+        (slot, move rows, Map.new<codec.Key, TokenUnits>())
+    }
+
+    let vals: Vec<codec.JsonValue> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        match eff_rows[i] {
+            .Some(acct) => vals.push(encode_account_value(keys[i], acct, encoding, data_slice, eff_slot, units)?),
+            .None => vals.push(codec.JsonValue.Null),
+        }
+    }
+    AccountsRpcResponse {
+        result: with_context_json(eff_slot, codec.JsonValue.Array(move vals)),
+        blood_note: .None,
+    }
+}
+
+// ============================================================================
+// 2. getProgramAccounts & getProgramAccountsV2 (View)
+// ============================================================================
+
+priv fn make_internal_v2_cursor(
+    program: codec.Key,
+    filters: [index.AccountFilter],
+    changed_since_slot: Option<u64>,
+    slot: u64,
+    last_key: codec.Key,
+) -> str {
+    let fhash = index.compute_filter_hash(program, filters, changed_since_slot)
+    index.PaginationCursor.encode(index.PaginationCursor {
+        slot,
+        last_key,
+        filter_hash: fhash,
+    })
+}
+
+/// Paginates over `idx_view.program_accounts_v2`, optionally filtering by `require_used_token`,
+/// collecting up to `max_rows` and `index.MAX_LIST_BYTES` bytes.
+priv fn collect_program_pages_view(
+    program: codec.Key,
+    filters: [index.AccountFilter],
+    changed_since_slot: Option<u64>,
+    v2: bool,
+    by_mint: bool,
+    slot: u64,
+    max_rows: u64,
+    after_key: Option<codec.Key>,
+    cursor_slot: Option<u64>,
+    require_used_token: bool,
+    acct_view: accounts.AccountSnapshotView,
+    idx_view: index.IndexSnapshotView,
+    look_on: (u64, u64, u64) -> index.LookOn,
+) -> (Vec<(codec.Key, codec.StoredAccount)>, Option<str>) needs { std.sys.Fs } fails { RpcError } {
+    let cur: Option<str> = match after_key {
+        .Some(k) => .Some(make_internal_v2_cursor(program, filters, changed_since_slot, cursor_slot ?? slot, k)),
+        .None => .None,
+    }
+    let chunk_limit: u64 = std.num.min(std.num.max(max_rows, 1u64).saturating_add(1u64), index.V2_MAX_LIMIT)
+
+    let matched: Vec<(codec.Key, codec.StoredAccount)> = []
+    let total_bytes: u64 = 0u64
+    let next_cursor: Option<str> = .None
+    let looked: u64 = 0u64
+
+    while true {
+        let looked_here: u64 = 0u64
+        let ended = false
+        let page = try {
+            idx_view.program_accounts_v2_within(acct_view, index.ProgramV2Query {
+                program,
+                filters: filters.to_vec(),
+                limit: .Some(chunk_limit),
+                cursor: cur,
+                changed_since_slot,
+            }, { n, rows, bytes =>
+                looked_here = n
+                let word = look_on(looked + n, matched.len() + rows, total_bytes + bytes)
+                if word is index.LookOn.Enough { ended = true }
+                word
+            })?
+        } catch {
+            e => fail map_index_error(e),
+        }
+        looked += looked_here
+
+        let stopped = false
+        for pair in move page.accounts {
+            if require_used_token && !is_used_token_account(pair.1.owner, pair.1.data.view_of()) {
+                continue
+            }
+            let dlen = pair.1.data.len()
+            if !v2 {
+                if matched.len() >= max_rows || dlen > index.MAX_LIST_BYTES || total_bytes > index.MAX_LIST_BYTES - dlen {
+                    fail err_limit_exceeded(
+                        "more than 50000 accounts or 64 MB of data fit; use getProgramAccountsV2 with cursor pagination or narrower filters",
+                    )
+                }
+                total_bytes += dlen
+                matched.push(move pair)
+            } else {
+                if dlen > index.MAX_LIST_BYTES {
+                    fail err_limit_exceeded("single account data exceeds 64 MB list limit")
+                }
+                if matched.len() >= max_rows || total_bytes > index.MAX_LIST_BYTES - dlen {
+                    if !matched.is_empty() {
+                        let last_pair = matched[matched.len() - 1]
+                        next_cursor = .Some(encode_oracle_page_key(by_mint, slot, last_pair.0, last_pair.1))
+                    }
+                    stopped = true
+                    break
+                }
+                total_bytes += dlen
+                matched.push(move pair)
+            }
+        }
+        if stopped {
+            break
+        }
+        match page.next_cursor {
+            .Some(nc) => {
+                if ended {
+                    next_cursor = .Some(page_key_behind(by_mint, slot, nc, matched.view_of())?)
+                    break
+                }
+                cur = .Some(move nc)
+            },
+            .None => break,
+        }
+    }
+
+    (move matched, next_cursor)
+}
+
+/// The key of the page that follows a page of the index with the cursor `internal`. The account that it names is not always one of `rows`: a page
+/// can end where nothing has fitted for long.
+priv fn page_key_behind(
+    by_mint: bool,
+    slot: u64,
+    internal: str,
+    rows: [(codec.Key, codec.StoredAccount)],
+) -> str fails { RpcError } {
+    let at = try {
+        index.PaginationCursor.decode(internal)?
+    } catch {
+        e => fail map_index_error(e),
+    }
+    if !rows.is_empty() && rows[rows.len() - 1].0 == at.last_key {
+        return encode_oracle_page_key(by_mint, slot, at.last_key, rows[rows.len() - 1].1)
+    }
+    let nothing = codec.StoredAccount { lamports: 0u64, owner: codec.Key.zero(), executable: false, rent_epoch: 0u64, data: [] }
+    encode_oracle_page_key(by_mint, slot, at.last_key, nothing)
+}
+
+/// A page of one of the two lists below, and how many accounts were looked at for it. Two lists that are merged cannot end early at the same
+/// account, so it is all or nothing.
+priv fn used_tokens_page(
+    acct_view: accounts.AccountSnapshotView,
+    idx_view: index.IndexSnapshotView,
+    query: index.ProgramV2Query,
+    looked: u64,
+    bytes_before: u64,
+    look_on: (u64, u64, u64) -> index.LookOn,
+) -> (index.ProgramV2Page, u64) needs { std.sys.Fs } fails { RpcError } {
+    let here: u64 = 0u64
+    let page = try {
+        idx_view.program_accounts_v2_within(acct_view, query, { n, _fit, bytes =>
+            here = n
+            let word = look_on(looked + n, 0u64, bytes_before + bytes)
+            if word is index.LookOn.Enough { index.LookOn.Refuse { msg: LOOK_TOO_LONG_MSG } } else { word }
+        })?
+    } catch {
+        e => fail map_index_error(e),
+    }
+    (move page, here)
+}
+
+/// Merges SPL Token / Token-2022 `TokenAccountState { state: 1 }` (initialized) and
+/// `TokenAccountState { state: 2 }` (frozen) streams in ascending pubkey order via `idx_view`,
+/// matching the string `"tokenAccountState"` filter when no other filter is present.
+priv fn collect_used_token_accounts_two_state_view(
+    program: codec.Key,
+    changed_since_slot: Option<u64>,
+    v2: bool,
+    by_mint: bool,
+    slot: u64,
+    max_rows: u64,
+    after_key: Option<codec.Key>,
+    cursor_slot: Option<u64>,
+    acct_view: accounts.AccountSnapshotView,
+    idx_view: index.IndexSnapshotView,
+    look_on: (u64, u64, u64) -> index.LookOn,
+) -> (Vec<(codec.Key, codec.StoredAccount)>, Option<str>) needs { std.sys.Fs } fails { RpcError } {
+    let f1: [index.AccountFilter; 1] = [index.AccountFilter.TokenAccountState { state: 1u8 }]
+    let f2: [index.AccountFilter; 1] = [index.AccountFilter.TokenAccountState { state: 2u8 }]
+    let chunk_limit: u64 = std.num.min(std.num.max(max_rows, 1u64).saturating_add(1u64), index.V2_MAX_LIMIT)
+    let cslot = cursor_slot ?? slot
+
+    let cur1: Option<str> = match after_key {
+        .Some(k) => .Some(make_internal_v2_cursor(program, f1, changed_since_slot, cslot, k)),
+        .None => .None,
+    }
+    let cur2: Option<str> = match after_key {
+        .Some(k) => .Some(make_internal_v2_cursor(program, f2, changed_since_slot, cslot, k)),
+        .None => .None,
+    }
+
+    let buf1: Vec<(codec.Key, codec.StoredAccount)> = []
+    let pos1: u64 = 0u64
+    let more1 = true
+
+    let buf2: Vec<(codec.Key, codec.StoredAccount)> = []
+    let pos2: u64 = 0u64
+    let more2 = true
+
+    let matched: Vec<(codec.Key, codec.StoredAccount)> = []
+    let total_bytes: u64 = 0u64
+    let next_cursor: Option<str> = .None
+    let looked: u64 = 0u64
+
+    while true {
+        if pos1 >= buf1.len() && more1 {
+            let (p1, here1) = used_tokens_page(acct_view, idx_view, index.ProgramV2Query {
+                program,
+                filters: f1.to_vec(),
+                limit: .Some(chunk_limit),
+                cursor: cur1,
+                changed_since_slot,
+            }, looked, total_bytes, look_on)?
+            looked += here1
+            buf1 = move p1.accounts
+            pos1 = 0u64
+            match p1.next_cursor {
+                .Some(nc) => { cur1 = .Some(move nc) },
+                .None => {
+                    cur1 = .None
+                    more1 = false
+                },
+            }
+        }
+        if pos2 >= buf2.len() && more2 {
+            let (p2, here2) = used_tokens_page(acct_view, idx_view, index.ProgramV2Query {
+                program,
+                filters: f2.to_vec(),
+                limit: .Some(chunk_limit),
+                cursor: cur2,
+                changed_since_slot,
+            }, looked, total_bytes, look_on)?
+            looked += here2
+            buf2 = move p2.accounts
+            pos2 = 0u64
+            match p2.next_cursor {
+                .Some(nc) => { cur2 = .Some(move nc) },
+                .None => {
+                    cur2 = .None
+                    more2 = false
+                },
+            }
+        }
+
+        let has1 = pos1 < buf1.len()
+        let has2 = pos2 < buf2.len()
+        if !has1 && !has2 {
+            break
+        }
+
+        let pick1: bool = if has1 && !has2 {
+            true
+        } else if !has1 && has2 {
+            false
+        } else {
+            let ord = index.compare_keys(buf1[pos1].0, buf2[pos2].0)
+            if ord is std.Ordering.Equal {
+                pos2 += 1u64
+                true
+            } else {
+                !(ord is std.Ordering.Greater)
+            }
+        }
+
+        let chosen_key: codec.Key = if pick1 { buf1[pos1].0 } else { buf2[pos2].0 }
+        let chosen_acct: codec.StoredAccount = if pick1 {
+            let a = clone_stored_account(buf1[pos1].1)
+            pos1 += 1u64
+            move a
+        } else {
+            let a = clone_stored_account(buf2[pos2].1)
+            pos2 += 1u64
+            move a
+        }
+
+        let dlen = chosen_acct.data.len()
+        if !v2 {
+            if matched.len() >= max_rows || dlen > index.MAX_LIST_BYTES || total_bytes > index.MAX_LIST_BYTES - dlen {
+                fail err_limit_exceeded(
+                    "more than 50000 accounts or 64 MB of data fit; use getProgramAccountsV2 with cursor pagination or narrower filters",
+                )
+            }
+            total_bytes += dlen
+            matched.push((chosen_key, move chosen_acct))
+        } else {
+            if dlen > index.MAX_LIST_BYTES {
+                fail err_limit_exceeded("single account data exceeds 64 MB list limit")
+            }
+            if matched.len() >= max_rows || total_bytes > index.MAX_LIST_BYTES - dlen {
+                if !matched.is_empty() {
+                    let last_pair = matched[matched.len() - 1]
+                    next_cursor = .Some(encode_oracle_page_key(by_mint, slot, last_pair.0, last_pair.1))
+                }
+                break
+            }
+            total_bytes += dlen
+            matched.push((chosen_key, move chosen_acct))
+        }
+    }
+
+    (move matched, next_cursor)
+}
+
+/// What the Rust state says to a look that takes more than half a minute.
+pub const LOOK_TOO_LONG_MSG: str = "too many accounts to look through in 30 seconds; use getProgramAccountsV2 with cursor pagination"
+
+/// `getProgramAccounts` or its V2 with the slot that it is answered for. From here on the list does not need the exact state any more.
+pub struct ProgramQuestion {
+    q: ParsedProgramQuery
+    v2: bool
+    slot: u64
+}
+
+pub fn program_question_of(
+    params: codec.JsonValue,
+    v2: bool,
+    exact: tap.ExactState,
+) -> ProgramQuestion fails { RpcError } {
+    let q = parse_program_query_params(params, v2, exact)?
+    let slot = require_list_slot(exact, q.read_at, q.program)?
+    ProgramQuestion { q: move q, v2, slot }
+}
+
+pub fn rpc_get_program_accounts_view(
+    params: codec.JsonValue,
+    v2: bool,
+    acct_view: accounts.AccountSnapshotView,
+    idx_view: index.IndexSnapshotView,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let question = program_question_of(params, v2, exact)?
+    answer_program_question(question, acct_view, idx_view, { _looked, _rows, _bytes => index.LookOn.Go })?
+}
+
+/// Looks for the accounts as long as `look_on` says so (`index.exec_program_accounts_looking`).
+pub fn answer_program_question(
+    question: ProgramQuestion,
+    acct_view: accounts.AccountSnapshotView,
+    idx_view: index.IndexSnapshotView,
+    look_on: (u64, u64, u64) -> index.LookOn,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let q = question.q
+    let v2 = question.v2
+    let slot = question.slot
+
+    let is_token_prog = q.program == codec.SPL_TOKEN_PROGRAM_ID || q.program == codec.TOKEN_2022_PROGRAM_ID
+    let by_mint = is_mint_program_query(q)
+
+    let after_key: Option<codec.Key> = .None
+    let cursor_slot: Option<u64> = .None
+    let page_before_slot: Option<u64> = .None
+    if q.pagination_key is .Some(cs) {
+        let (ckey, cslot) = decode_oracle_page_key(by_mint, cs)?
+        after_key = .Some(ckey)
+        cursor_slot = cslot
+        if cslot is .Some(prev_s) && prev_s != slot {
+            page_before_slot = .Some(prev_s)
+        }
+    }
+
+    let pairs: Vec<(codec.Key, codec.StoredAccount)> = []
+    let next_cursor: Option<str> = .None
+
+    if q.has_token_account_state && !is_token_prog {
+        // Non-token programs have no token accounts; cursor was validated above.
+    } else if index.filters_contradict(q.filters.view_of()) {
+        // Contradictory filters match zero accounts; cursor was validated above.
+    } else if q.has_token_account_state && q.filters.is_empty() {
+        let max_rows = if v2 {
+            q.limit ?? index.V2_DEFAULT_LIMIT
+        } else {
+            q.limit ?? index.MAX_LIST_ACCOUNTS
+        }
+        let (p, nc) = collect_used_token_accounts_two_state_view(
+            q.program,
+            q.changed_since_slot,
+            v2,
+            by_mint,
+            slot,
+            max_rows,
+            after_key,
+            cursor_slot,
+            acct_view,
+            idx_view,
+            look_on,
+        )?
+        pairs = move p
+        next_cursor = nc
+    } else if q.has_token_account_state {
+        let max_rows = if v2 {
+            q.limit ?? index.V2_DEFAULT_LIMIT
+        } else {
+            q.limit ?? index.MAX_LIST_ACCOUNTS
+        }
+        let (p, nc) = collect_program_pages_view(
+            q.program,
+            q.filters.view_of(),
+            q.changed_since_slot,
+            v2,
+            by_mint,
+            slot,
+            max_rows,
+            after_key,
+            cursor_slot,
+            true,
+            acct_view,
+            idx_view,
+            look_on,
+        )?
+        pairs = move p
+        next_cursor = nc
+    } else if v2 {
+        let page_limit = q.limit ?? index.V2_DEFAULT_LIMIT
+        let internal_cursor: Option<str> = match after_key {
+            .Some(ckey) => .Some(make_internal_v2_cursor(
+                q.program,
+                q.filters.view_of(),
+                q.changed_since_slot,
+                cursor_slot ?? slot,
+                ckey,
+            )),
+            .None => .None,
+        }
+        let page = try {
+            idx_view.program_accounts_v2_within(acct_view, index.ProgramV2Query {
+                program: q.program,
+                filters: q.filters.view_of().to_vec(),
+                limit: .Some(page_limit),
+                cursor: internal_cursor,
+                changed_since_slot: q.changed_since_slot,
+            }, look_on)?
+        } catch {
+            e => fail map_index_error(e),
+        }
+        pairs = move page.accounts
+        next_cursor = match page.next_cursor {
+            .Some(nc) => .Some(page_key_behind(by_mint, slot, nc, pairs.view_of())?),
+            .None => .None,
+        }
+    } else if after_key is .Some(_) {
+        let max_rows = q.limit ?? index.MAX_LIST_ACCOUNTS
+        let (p, _) = collect_program_pages_view(
+            q.program,
+            q.filters.view_of(),
+            q.changed_since_slot,
+            false,
+            by_mint,
+            slot,
+            max_rows,
+            after_key,
+            cursor_slot,
+            false,
+            acct_view,
+            idx_view,
+            look_on,
+        )?
+        pairs = move p
+    } else {
+        let (rows, _) = try {
+            idx_view.program_accounts_within(acct_view, index.ProgramQuery {
+                program: q.program,
+                filters: q.filters.view_of().to_vec(),
+                limit: .None,
+                pagination_key: .None,
+                changed_since_slot: q.changed_since_slot,
+            }, look_on)?
+        } catch {
+            e => fail map_index_error(e),
+        }
+        if q.limit is .Some(lim) {
+            if rows.len() > lim {
+                fail err_limit_exceeded(
+                    "more than 50000 accounts or 64 MB of data fit; use getProgramAccountsV2 with cursor pagination or narrower filters",
+                )
+            }
+        }
+        pairs = move rows
+    }
+
+    if !v2 && pairs.len() > 1 {
+        pairs.sort_by { a, b => index.compare_keys(a.0, b.0) }
+    }
+
+    let encoded_list = encode_account_pair_list_view(pairs.view_of(), q.encoding, q.data_slice, slot, acct_view)?
+
+    let value: codec.JsonValue = if v2 {
+        let pk_val: codec.JsonValue = match next_cursor {
+            .Some(c) => codec.JsonValue.Str(move c),
+            .None => codec.JsonValue.Null,
+        }
+        codec.JsonValue.Object([
+            ("accounts", codec.JsonValue.Array(move encoded_list)),
+            ("paginationKey", move pk_val),
+        ])
+    } else {
+        codec.JsonValue.Array(move encoded_list)
+    }
+
+    let result = if q.with_context {
+        with_context_json(slot, move value)
+    } else {
+        move value
+    }
+
+    let note: Option<codec.JsonValue> = match page_before_slot {
+        .Some(prev) => .Some(codec.JsonValue.Object([
+            ("pageBeforeSlot", codec.JsonValue.Uint(prev)),
+        ])),
+        .None => .None,
+    }
+
+    AccountsRpcResponse { result: move result, blood_note: move note }
+}
+
+// ============================================================================
+// 3. Token Account Lists, Balances, Supply, Largest Accounts (View)
+// ============================================================================
+
+pub fn rpc_get_token_accounts_by_owner_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    idx_view: index.IndexSnapshotView,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let filter = parse_token_list_filter(params, "owner")?
+    let (encoding, data_slice) = parse_account_config(params, 2)?
+    let at = parse_read_at(params, 2, exact)?
+    let slot = require_list_slot(exact, at, filter.subject)?
+
+    let pairs = try {
+        idx_view.tokens_by_owner(acct_view, filter.subject, filter.mint, filter.program)?
+    } catch {
+        e => fail map_index_error(e),
+    }
+
+    let encoded = encode_account_pair_list_view(pairs.view_of(), encoding, data_slice, slot, acct_view)?
+    AccountsRpcResponse {
+        result: with_context_json(slot, codec.JsonValue.Array(move encoded)),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_token_accounts_by_delegate_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    idx_view: index.IndexSnapshotView,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let filter = parse_token_list_filter(params, "delegate")?
+    let (encoding, data_slice) = parse_account_config(params, 2)?
+    let at = parse_read_at(params, 2, exact)?
+    let slot = require_list_slot(exact, at, filter.subject)?
+
+    let pairs = try {
+        idx_view.tokens_by_delegate(acct_view, filter.subject, filter.mint, filter.program)?
+    } catch {
+        e => fail map_index_error(e),
+    }
+
+    let encoded = encode_account_pair_list_view(pairs.view_of(), encoding, data_slice, slot, acct_view)?
+    AccountsRpcResponse {
+        result: with_context_json(slot, codec.JsonValue.Array(move encoded)),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_token_account_balance_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let arr = require_params_array(params, "Invalid token account address")?
+    if arr.is_empty() {
+        fail err_invalid_params("Invalid token account address")
+    }
+    let token_key = parse_pubkey_json(arr[0], "Invalid token account address")?
+    let at = parse_read_at(params, 1, exact)?
+
+    let keys: [codec.Key; 1] = [token_key]
+    let (slot, rows) = read_live_accounts_at_slot_view(acct_view, exact, keys, at)?
+    let .Some(acct) = rows[0] else {
+        fail err_invalid_params("Invalid param: could not find account")
+    }
+    let .Some(meta) = codec.parse_token_account_meta(acct.owner, acct.data.view_of()) else {
+        fail err_invalid_params("Invalid param: not a Token account")
+    }
+    let mint_key = meta.mint
+
+    let (eff_slot, eff_rows, units_map) = read_accounts_with_units_view(
+        acct_view,
+        exact,
+        keys,
+        [mint_key],
+        slot,
+        move rows,
+        at,
+    )?
+
+    let eff_amount_opt: Option<u64> = match eff_rows[0] {
+        .Some(a) => match codec.parse_token_account_meta(a.owner, a.data.view_of()) {
+            .Some(m) => if m.mint == mint_key { .Some(m.amount) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let .Some(amount) = eff_amount_opt else {
+        fail err_invalid_params("Invalid param: could not find account")
+    }
+    let .Some(u) = units_map.lookup(mint_key) else {
+        if exact.is_in_doubt(mint_key) {
+            fail map_exact_refusal(
+                tap.ExactRefusal.AccountInDoubt {
+                    key: mint_key,
+                    last_exact_slot: exact.doubt_slot(mint_key) ?? 0u64,
+                },
+                exact,
+                [mint_key],
+            )
+        }
+        let _ = require_account_slot(exact, [token_key, mint_key], ReadAt {
+            commitment: CommitmentLevel.Confirmed,
+            finalized_cap: .None,
+            min_context_slot: .None,
+        })?
+        let mint_opt = try {
+            acct_view.get(mint_key)?
+        } catch {
+            e => fail map_accounts_error(e),
+        }
+        if filter_live_account(mint_opt) is .Some(m_acct) {
+            if parse_spl_mint_decimals(m_acct).is_some() && mint_has_timed_extension(m_acct) {
+                let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+                let data = codec.JsonValue.Object([
+                    ("exactSlot", codec.JsonValue.Uint(exact.exact_slot)),
+                    ("staleAccounts", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(mint_key))])),
+                    ("tip", codec.JsonValue.Uint(tip)),
+                ])
+                fail RpcError.with_data(ERR_NOT_EXACT, "account state stale pending full SVM replay", move data)
+            }
+        }
+        fail err_invalid_params("Invalid param: could not find mint")
+    }
+
+    AccountsRpcResponse {
+        result: with_context_json(eff_slot, u.to_json(amount)),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_token_supply_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let arr = require_params_array(params, "Invalid token mint address")?
+    if arr.is_empty() {
+        fail err_invalid_params("Invalid token mint address")
+    }
+    let mint_key = parse_pubkey_json(arr[0], "Invalid token mint address")?
+    let at = parse_read_at(params, 1, exact)?
+
+    let keys: [codec.Key; 1] = [mint_key]
+    let (slot, rows) = read_live_accounts_at_slot_view(acct_view, exact, keys, at)?
+    let (eff_slot, eff_rows, units_map) = read_accounts_with_units_view(
+        acct_view,
+        exact,
+        keys,
+        [mint_key],
+        slot,
+        move rows,
+        at,
+    )?
+
+    let .Some(acct) = eff_rows[0] else {
+        fail err_invalid_params("Invalid param: could not find account")
+    }
+    let .Some(mint) = parse_spl_mint_account(acct.owner, acct.data.view_of()) else {
+        fail err_invalid_params("Invalid param: not a Token mint")
+    }
+    if !mint.is_initialized {
+        fail err_invalid_params("Invalid param: not a Token mint")
+    }
+    let units_opt: Option<TokenUnits> = match units_map.lookup(mint_key) {
+        .Some(u) => .Some(u),
+        .None => TokenUnits.plain_of(acct),
+    }
+    let .Some(u) = units_opt else {
+        let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+        let data = codec.JsonValue.Object([
+            ("exactSlot", codec.JsonValue.Uint(exact.exact_slot)),
+            ("staleAccounts", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(mint_key))])),
+            ("tip", codec.JsonValue.Uint(tip)),
+        ])
+        fail RpcError.with_data(ERR_NOT_EXACT, "account state stale pending full SVM replay", move data)
+    }
+
+    AccountsRpcResponse {
+        result: with_context_json(eff_slot, u.to_json(mint.supply)),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_token_largest_accounts_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    idx_view: index.IndexSnapshotView,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let arr = require_params_array(params, "getTokenLargestAccounts expects [mintPubkey]")?
+    if arr.is_empty() {
+        fail err_invalid_params("getTokenLargestAccounts expects [mintPubkey]")
+    }
+    let mint_key = parse_pubkey_json(arr[0], "getTokenLargestAccounts expects [mintPubkey]")?
+    let at = parse_read_at(params, 1, exact)?
+    let slot = require_list_slot(exact, at, mint_key)?
+
+    let mint_acct_opt = try {
+        acct_view.get(mint_key)?
+    } catch {
+        e => fail map_accounts_error(e),
+    }
+    let .Some(mint_acct) = filter_live_account(mint_acct_opt) else {
+        fail err_invalid_params("Invalid param: could not find mint")
+    }
+    let units_map = if acct_view.slot() == slot {
+        resolve_units_for_list_view(acct_view, [mint_key])?
+    } else {
+        let (plain_only, _) = resolve_plain_and_timed_mints_view(acct_view, [mint_key])?
+        move plain_only
+    }
+    let .Some(u) = units_map.lookup(mint_key) else {
+        if parse_spl_mint_decimals(mint_acct).is_some() && mint_has_timed_extension(mint_acct) {
+            let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+            let data = codec.JsonValue.Object([
+                ("exactSlot", codec.JsonValue.Uint(exact.exact_slot)),
+                ("staleAccounts", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(mint_key))])),
+                ("tip", codec.JsonValue.Uint(tip)),
+            ])
+            fail RpcError.with_data(ERR_NOT_EXACT, "account state stale pending full SVM replay", move data)
+        }
+        fail err_invalid_params("Invalid param: not a Token mint")
+    }
+
+    let raw_largest = try {
+        idx_view.holders_by_mint(acct_view, mint_key, MAX_TOKEN_LARGEST + 1u64)?
+    } catch {
+        e => fail map_index_error(e),
+    }
+    let largest: Vec<(codec.Key, u64, codec.StoredAccount)> = if raw_largest.len() > MAX_TOKEN_LARGEST
+        && raw_largest[MAX_TOKEN_LARGEST].1 == raw_largest[MAX_TOKEN_LARGEST - 1u64].1
+    {
+        try {
+            idx_view.holders_by_mint(acct_view, mint_key, index.MAX_LIST_ACCOUNTS)?
+        } catch {
+            e => fail map_index_error(e),
+        }
+    } else {
+        move raw_largest
+    }
+    if largest.len() > 1u64 {
+        largest.sort_by { a, b =>
+            if a.1 > b.1 {
+                Ordering.Less
+            } else if a.1 < b.1 {
+                Ordering.Greater
+            } else {
+                index.compare_keys(b.0, a.0)
+            }
+        }
+    }
+    let take_n = std.num.min(largest.len(), MAX_TOKEN_LARGEST)
+
+    let entries: Vec<codec.JsonValue> = Vec.with_capacity(take_n)
+    for i in 0..take_n {
+        let addr_str = codec.key_to_base58(largest[i].0)
+        let amt = largest[i].1
+        let base_json = u.to_json(amt)
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("address", codec.JsonValue.Str(move addr_str)),
+        ]
+        if base_json is .Object(base_fields) {
+            for pair in base_fields {
+                fields.push((pair.0.clone(), clone_json(pair.1)))
+            }
+        }
+        entries.push(codec.JsonValue.Object(move fields))
+    }
+
+    AccountsRpcResponse {
+        result: with_context_json(slot, codec.JsonValue.Array(move entries)),
+        blood_note: .None,
+    }
+}
+
+// ============================================================================
+// 4. getSupply (View)
+// ============================================================================
+
+pub fn rpc_get_supply_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    idx_view: index.IndexSnapshotView,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let cfg = validate_optional_config(params, 0)?
+    let at = parse_read_at(params, 0, exact)?
+
+    let without_list = match cfg {
+        .None => false,
+        .Some(obj) => match obj.get_field_view("excludeNonCirculatingAccountsList") {
+            .None => false,
+            .Some(v) => match v.as_bool() {
+                .Some(b) => b,
+                .None => fail err_invalid_params("excludeNonCirculatingAccountsList must be true or false"),
+            },
+        },
+    }
+
+    let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+    let slot = exact.exact_slot
+    let recent = slot > 0u64 && (tip <= slot || tip - slot <= tap.MAX_EXACT_LAG_SLOTS)
+    if !recent || !exact.lists_exact() {
+        let data = codec.JsonValue.Object([
+            ("exactSlot", codec.JsonValue.Uint(slot)),
+            ("tip", codec.JsonValue.Uint(tip)),
+        ])
+        fail RpcError.with_data(ERR_NOT_EXACT, "the supply is not known at a recent slot", move data)
+    }
+
+    let idx_slot = idx_view.slot
+    let total_opt: Option<u64> = if bank_state.capitalization > 0u64 && (bank_state.slot == 0u64 || bank_state.slot == slot) {
+        .Some(bank_state.capitalization)
+    } else if idx_view.total_supply > 0u64 && (idx_slot == 0u64 || idx_slot == slot) {
+        .Some(idx_view.total_supply)
+    } else {
+        .None
+    }
+    let .Some(total) = total_opt else {
+        let data = codec.JsonValue.Object([
+            ("exactSlot", codec.JsonValue.Uint(slot)),
+            ("tip", codec.JsonValue.Uint(tip)),
+        ])
+        fail RpcError.with_data(ERR_NOT_EXACT, "the supply is not known at a recent slot", move data)
+    }
+
+    let breakdown = try {
+        idx_view.compute_supply(acct_view)?
+    } catch {
+        index.IndexError.Io { msg: _ } => {
+            let data = codec.JsonValue.Object([
+                ("exactSlot", codec.JsonValue.Uint(slot)),
+                ("tip", codec.JsonValue.Uint(tip)),
+            ])
+            fail RpcError.with_data(ERR_NOT_EXACT, "the supply is not known at a recent slot", move data)
+        },
+        e => fail map_index_error(e),
+    }
+
+    // Match state/src/rpc/supply.rs::answer: check minContextSlot AFTER confirming supply is known.
+    if at.min_context_slot is .Some(min_s) && slot < min_s {
+        let data = codec.JsonValue.Object([
+            ("contextSlot", codec.JsonValue.Uint(slot)),
+        ])
+        fail RpcError.with_data(ERR_NOT_EXACT, "Minimum context slot has not been reached", move data)
+    }
+
+    let keepers_json: Vec<codec.JsonValue> = if without_list {
+        []
+    } else {
+        let out: Vec<codec.JsonValue> = Vec.with_capacity(breakdown.non_circulating_accounts.len())
+        for k in breakdown.non_circulating_accounts {
+            out.push(codec.JsonValue.Str(codec.key_to_base58(k)))
+        }
+        move out
+    }
+
+    let non_circ = breakdown.non_circulating
+    let circ = if total >= non_circ { total - non_circ } else { 0u64 }
+
+    let val = codec.JsonValue.Object([
+        ("circulating", codec.JsonValue.Uint(circ)),
+        ("nonCirculating", codec.JsonValue.Uint(non_circ)),
+        ("nonCirculatingAccounts", codec.JsonValue.Array(move keepers_json)),
+        ("total", codec.JsonValue.Uint(total)),
+    ])
+
+    AccountsRpcResponse {
+        result: with_context_json(slot, move val),
+        blood_note: .None,
+    }
+}
+
+// ============================================================================
+// 5. getMinimumBalanceForRentExemption (View)
+// ============================================================================
+
+pub fn rpc_get_minimum_balance_for_rent_exemption_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let arr = require_params_array(params, "dataLen must be a non-negative integer")?
+    if arr.is_empty() {
+        fail err_invalid_params("dataLen must be a non-negative integer")
+    }
+    let .Some(data_len) = arr[0].as_u64() else {
+        fail err_invalid_params("dataLen must be a non-negative integer")
+    }
+    let cfg = validate_optional_config(params, 1)?
+    let _ = parse_commitment(cfg)?
+
+    let rent_acct_opt = try {
+        acct_view.get(codec.SYSVAR_RENT_ID)?
+    } catch {
+        e => fail map_accounts_error(e),
+    }
+
+    let rent_opt: Option<codec.Rent> = match filter_live_account(rent_acct_opt) {
+        .Some(acct) => codec.parse_rent_sysvar(acct.data.view_of()),
+        .None => .None,
+    }
+
+    let .Some(rent) = rent_opt else {
+        let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+        let data = codec.JsonValue.Object([
+            ("exactSlot", codec.JsonValue.Uint(exact.exact_slot)),
+            ("staleAccounts", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(codec.SYSVAR_RENT_ID))])),
+            ("tip", codec.JsonValue.Uint(tip)),
+        ])
+        fail RpcError.with_data(ERR_NOT_EXACT, "account state stale pending full SVM replay", move data)
+    }
+
+    let once = data_len.saturating_add(128u64).saturating_mul(rent.lamports_per_byte)
+    let raw_bal = if rent.times == 1.0 {
+        once
+    } else {
+        stake_f64_to_u64_sat(once.to_f64() * rent.times)
+    }
+    let min_bal = std.num.max(raw_bal, 1u64)
+    AccountsRpcResponse {
+        result: codec.JsonValue.Uint(min_bal),
+        blood_note: .None,
+    }
+}
+
+// ============================================================================
+// 6. getStakeMinimumDelegation & getStakeActivation (View)
+// ============================================================================
+
+pub fn rpc_get_stake_minimum_delegation_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let at = parse_read_at(params, 0, exact)?
+    let keys: [codec.Key; 1] = [STAKE_RAISE_MIN_DELEGATION_FEATURE_ID]
+    let (slot, rows) = read_live_accounts_at_slot_view(acct_view, exact, keys, at)?
+    let raised = match rows[0] {
+        .Some(acct) => parse_feature_activation_slot(acct).is_some(),
+        .None => false,
+    }
+    let least: u64 = if raised { 1_000_000_000u64 } else { 1u64 }
+    AccountsRpcResponse {
+        result: with_context_json(slot, codec.JsonValue.Uint(least)),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_stake_activation_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let arr = require_params_array(params, "Invalid stake account address")?
+    if arr.is_empty() {
+        fail err_invalid_params("Invalid stake account address")
+    }
+    let stake_key = parse_pubkey_json(arr[0], "Invalid stake account address")?
+    let cfg = validate_optional_config(params, 1)?
+    let at = parse_read_at(params, 1, exact)?
+
+    let explicit_epoch: Option<u64> = match cfg {
+        .None => .None,
+        .Some(obj) => match obj.get_field_view("epoch") {
+            .None => .None,
+            .Some(v) => if v.is_null() {
+                .None
+            } else {
+                match v.as_u64() {
+                    .Some(ep) => .Some(ep),
+                    .None => fail err_invalid_params("epoch must be a non-negative integer"),
+                }
+            },
+        },
+    }
+
+    let keys: [codec.Key; 2] = [stake_key, codec.SYSVAR_STAKE_HISTORY_ID]
+    let (slot, rows) = read_live_accounts_at_slot_view(acct_view, exact, keys, at)?
+    let .Some(acct) = rows[0] else {
+        fail err_invalid_params("account not found")
+    }
+    if acct.owner != codec.STAKE_PROGRAM_ID {
+        fail err_invalid_params("account is not a Stake account")
+    }
+
+    let history: Map<u64, RpcStakeHistoryEntry> = match rows[1] {
+        .Some(h_acct) => parse_rpc_stake_history(h_acct.data.view_of()),
+        .None => Map.new(),
+    }
+
+    let target_epoch = match explicit_epoch {
+        .Some(ep) => ep,
+        .None => bank.epoch_of_slot(bank_state.epoch_schedule, slot),
+    }
+
+    let .Some(delegation) = parse_rpc_stake_delegation(acct.data.view_of()) else {
+        return AccountsRpcResponse {
+            result: codec.JsonValue.Object([
+                ("active", codec.JsonValue.Uint(0u64)),
+                ("inactive", codec.JsonValue.Uint(acct.lamports)),
+                ("state", codec.JsonValue.Str("inactive")),
+            ]),
+            blood_note: .None,
+        }
+    }
+
+    let (effective, activating, deactivating) = compute_stake_activation(delegation, target_epoch, history)
+    let state_str = if deactivating > 0u64 {
+        "deactivating"
+    } else if activating > 0u64 {
+        "activating"
+    } else if effective > 0u64 {
+        "active"
+    } else {
+        "inactive"
+    }
+    let inactive = delegation.stake.saturating_sub(effective)
+
+    AccountsRpcResponse {
+        result: codec.JsonValue.Object([
+            ("active", codec.JsonValue.Uint(effective)),
+            ("inactive", codec.JsonValue.Uint(inactive)),
+            ("state", codec.JsonValue.Str(state_str)),
+        ]),
+        blood_note: .None,
+    }
+}
+
+// ============================================================================
+// 7. DAS: getAsset & getAssetsByOwner (View)
+// ============================================================================
+
+pub fn rpc_get_asset_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let field_names: [str; 3] = ["id", "mint", "address"]
+    let .Some((mint_str, mint_key)) = extract_address_param(params, field_names) else {
+        fail err_invalid_params("Expected { id: <mint> } or [<mint>]")
+    }
+    let at = ReadAt { commitment: CommitmentLevel.Confirmed, finalized_cap: .None, min_context_slot: .None }
+    let (slot, rows) = read_live_accounts_at_slot_view(acct_view, exact, [mint_key], at)?
+    let .Some(acct) = rows[0] else {
+        fail RpcError.new(ERR_SERVER_ERROR, "Asset not found")
+    }
+    let .Some(mint) = parse_spl_mint_account(acct.owner, acct.data.view_of()) else {
+        fail RpcError.new(ERR_SERVER_ERROR, "Asset not found")
+    }
+    AccountsRpcResponse {
+        result: format_das_asset_json(mint_str, mint, slot),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_assets_by_owner_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    idx_view: index.IndexSnapshotView,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let field_names: [str; 3] = ["ownerAddress", "owner", "address"]
+    let .Some((owner_str, owner_key)) = extract_address_param(params, field_names) else {
+        fail err_invalid_params("Expected { ownerAddress: <wallet>, page?, limit? } or [<wallet>]")
+    }
+
+    let opts = extract_das_options(params)
+    let page: u64 = match opts {
+        .None => 1u64,
+        .Some(o) => match o.get_field_view("page") {
+            .None => 1u64,
+            .Some(v) => if v.is_null() {
+                1u64
+            } else {
+                match v.as_u64() {
+                    .Some(p) => std.num.max(std.num.min(p, 1_000u64), 1u64),
+                    .None => fail err_invalid_params("page must be a positive integer"),
+                }
+            },
+        },
+    }
+    let limit: u64 = match opts {
+        .None => 100u64,
+        .Some(o) => match o.get_field_view("limit") {
+            .None => 100u64,
+            .Some(v) => if v.is_null() {
+                100u64
+            } else {
+                match v.as_u64() {
+                    .Some(l) => std.num.max(std.num.min(l, 1_000u64), 1u64),
+                    .None => fail err_invalid_params("limit must be a positive integer"),
+                }
+            },
+        },
+    }
+
+    let at = ReadAt { commitment: CommitmentLevel.Confirmed, finalized_cap: .None, min_context_slot: .None }
+    let slot = require_list_slot(exact, at, owner_key)?
+
+    let pairs = try {
+        idx_view.tokens_by_owner(acct_view, owner_key, .None, .None)?
+    } catch {
+        e => fail map_index_error(e),
+    }
+
+    let holdings: Vec<(codec.Key, codec.TokenAccountMeta, codec.Key)> = []
+    let mint_set: Set<codec.Key> = Set.new()
+    let mint_keys: Vec<codec.Key> = []
+    for pair in pairs {
+        if pair.1.lamports == 0u64 {
+            continue
+        }
+        if codec.parse_token_account_meta(pair.1.owner, pair.1.data.view_of()) is .Some(meta) {
+            if meta.owner == owner_key && meta.amount > 0u64 {
+                holdings.push((pair.0, meta, pair.1.owner))
+                if mint_set.insert(meta.mint) {
+                    mint_keys.push(meta.mint)
+                }
+            }
+        }
+    }
+
+    let mint_decimals: Map<codec.Key, u8> = Map.with_capacity(mint_keys.len())
+    if !mint_keys.is_empty() {
+        let (_, m_rows) = try {
+            acct_view.get_many(mint_keys.view_of())?
+        } catch {
+            e => fail map_accounts_error(e),
+        }
+        for i in 0..mint_keys.len() {
+            let mk = mint_keys[i]
+            if mk == codec.WRAPPED_SOL_MINT {
+                mint_decimals.insert(mk, 9u8)
+            } else if m_rows[i] is .Some(m_acct) {
+                if parse_spl_mint_decimals(m_acct) is .Some(dec) {
+                    mint_decimals.insert(mk, dec)
+                }
+            }
+        }
+    }
+
+    let total = holdings.len()
+    let start = (page - 1u64).saturating_mul(limit)
+    let end = std.num.min(start.saturating_add(limit), total)
+    let items: Vec<codec.JsonValue> = []
+    let idx_i = start
+    while idx_i < end {
+        let ata_key = holdings[idx_i].0
+        let meta = holdings[idx_i].1
+        let prog_key = holdings[idx_i].2
+        let mint_str = codec.key_to_base58(meta.mint)
+        let symbol = short_addr(mint_str)
+        let dec_val: codec.JsonValue = match mint_decimals.lookup(meta.mint) {
+            .Some(d) => codec.JsonValue.Uint(d.to_u64()),
+            .None => codec.JsonValue.Null,
+        }
+        items.push(codec.JsonValue.Object([
+            ("authorities", codec.JsonValue.Array([])),
+            ("burnt", codec.JsonValue.Bool(false)),
+            ("compression", codec.JsonValue.Object([
+                ("asset_hash", codec.JsonValue.Str("")),
+                ("compressed", codec.JsonValue.Bool(false)),
+                ("creator_hash", codec.JsonValue.Str("")),
+                ("data_hash", codec.JsonValue.Str("")),
+                ("eligible", codec.JsonValue.Bool(false)),
+                ("leaf_id", codec.JsonValue.Uint(0u64)),
+                ("seq", codec.JsonValue.Uint(0u64)),
+                ("tree", codec.JsonValue.Str("")),
+            ])),
+            ("content", codec.JsonValue.Object([
+                ("$$schema", codec.JsonValue.Str("https://schema.metaplex.com/nft1.0.json")),
+                ("files", codec.JsonValue.Array([])),
+                ("json_uri", codec.JsonValue.Str("")),
+                ("links", codec.JsonValue.Object([])),
+                ("metadata", codec.JsonValue.Object([
+                    ("description", codec.JsonValue.Str("")),
+                    ("name", codec.JsonValue.Str(symbol.clone())),
+                    ("symbol", codec.JsonValue.Str(symbol.clone())),
+                    ("token_standard", codec.JsonValue.Str("Fungible")),
+                ])),
+            ])),
+            ("creators", codec.JsonValue.Array([])),
+            ("grouping", codec.JsonValue.Array([])),
+            ("id", codec.JsonValue.Str(move mint_str)),
+            ("interface", codec.JsonValue.Str("FungibleToken")),
+            ("mutable", codec.JsonValue.Bool(false)),
+            ("ownership", codec.JsonValue.Object([
+                ("delegate", codec.JsonValue.Null),
+                ("delegated", codec.JsonValue.Bool(false)),
+                ("frozen", codec.JsonValue.Bool(false)),
+                ("owner", codec.JsonValue.Str(owner_str.clone())),
+                ("ownership_model", codec.JsonValue.Str("token")),
+            ])),
+            ("royalty", codec.JsonValue.Object([
+                ("basis_points", codec.JsonValue.Uint(0u64)),
+                ("locked", codec.JsonValue.Bool(false)),
+                ("percent", codec.JsonValue.Uint(0u64)),
+                ("primary_sale_happened", codec.JsonValue.Bool(false)),
+                ("royalty_model", codec.JsonValue.Str("creators")),
+                ("target", codec.JsonValue.Null),
+            ])),
+            ("supply", codec.JsonValue.Null),
+            ("token_info", codec.JsonValue.Object([
+                ("associated_token_address", codec.JsonValue.Str(codec.key_to_base58(ata_key))),
+                ("balance", codec.JsonValue.Uint(meta.amount)),
+                ("decimals", move dec_val),
+                ("symbol", codec.JsonValue.Str(move symbol)),
+                ("token_program", codec.JsonValue.Str(codec.key_to_base58(prog_key))),
+            ])),
+        ]))
+        idx_i += 1
+    }
+
+    AccountsRpcResponse {
+        result: codec.JsonValue.Object([
+            ("items", codec.JsonValue.Array(move items)),
+            ("last_indexed_slot", codec.JsonValue.Uint(slot)),
+            ("limit", codec.JsonValue.Uint(limit)),
+            ("page", codec.JsonValue.Uint(page)),
+            ("total", codec.JsonValue.Uint(total)),
+        ]),
+        blood_note: .None,
+    }
+}
+
+// ============================================================================
+// Engine-Backed View Hooks
+// ============================================================================
+
+/// Dispatches any account/token/program/supply/rent/stake/DAS JSON-RPC method against
+/// immutable snapshot views, accelerating `getBalance`, `getAccountInfo`, `getMultipleAccounts`,
+/// `getTokenAccountBalance`, and `getTokenSupply` via `EngineNowClient` when `want_proof == false`.
+pub fn dispatch_accounts_method_view_with_now(
+    method: str,
+    params: codec.JsonValue,
+    want_proof: bool,
+    acct_view: accounts.AccountSnapshotView,
+    idx_view: index.IndexSnapshotView,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    now: EngineNowClient,
+) -> AccountsNowRpcResponse needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError } {
+    if is_now_engine_account_method(method) {
+        return dispatch_now_account_method_view(method, params, want_proof, acct_view, exact, now)?
+    }
+    let resp = dispatch_accounts_method_view(method, params, acct_view, idx_view, exact, bank_state)?
+    AccountsNowRpcResponse { response: move resp, source: "blood-state" }
+}

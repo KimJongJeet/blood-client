@@ -1,0 +1,620 @@
+// Adapted from node/tap.blood and state/src/tap.rs.
+/// `BTAP` v1/v2 binary wire frame codec (frame types 1..=7) with strict little-endian
+/// bounds checking, 64 MiB frame cap, and structured `BLOCK_PROOF` / `BLOCK_SHREDS` helpers.
+namespace tap
+
+pub const BTAP_TYPE_BLOCK: u8 = 1
+pub const BTAP_TYPE_EARLY_SLOT: u8 = 2
+pub const BTAP_TYPE_EARLY_BATCH: u8 = 3
+pub const BTAP_TYPE_EARLY_ENTRIES: u8 = 4
+pub const BTAP_TYPE_SLOT_ABORT: u8 = 5
+pub const BTAP_TYPE_BLOCK_PROOF: u8 = 6
+pub const BTAP_TYPE_BLOCK_SHREDS: u8 = 7
+
+pub const BTAP_EARLY_FLAG_FEC_RECOVERED: u8 = 0x01
+pub const BTAP_EARLY_FLAG_CONTIGUOUS: u8 = 0x02
+pub const BTAP_EARLY_FLAG_ENDS_BLOCK: u8 = 0x04
+
+pub const BTAP_ABORT_SKIPPED: u8 = 1
+pub const BTAP_ABORT_REFUSED: u8 = 2
+pub const BTAP_ABORT_ORPHANED: u8 = 3
+
+pub const BTAP_HEADER_LEN: u64 = 8
+pub const BTAP_BLOCK_FIXED_PAYLOAD_LEN: u64 = 61
+pub const BTAP_EARLY_SLOT_PAYLOAD_LEN: u64 = 17
+pub const BTAP_EARLY_BATCH_FIXED_PAYLOAD_LEN: u64 = 25
+pub const BTAP_EARLY_ENTRIES_FIXED_PAYLOAD_LEN: u64 = 46
+pub const BTAP_SLOT_ABORT_PAYLOAD_LEN: u64 = 18
+pub const BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN: u64 = 165
+pub const BTAP_BLOCK_PROOF_FEC_ENTRY_LEN: u64 = 96
+pub const BTAP_MAX_BLOCK_PROOF_FEC_SETS: u64 = 4_096
+pub const BTAP_BLOCK_SHREDS_MIN_PAYLOAD_LEN: u64 = 9
+pub const BTAP_BLOCK_SHREDS_FIXED_BODY_LEN: u64 = 14
+
+/// One FEC set root + leader Ed25519 signature inside a `BLOCK_PROOF` (`type = 6`) frame.
+@derive(Copy, Eq)
+pub struct FecProofEntry {
+    pub fec_root: codec.Key
+    pub fec_seal: codec.Signature
+}
+
+/// Decoded structured contents of a `BLOCK_PROOF` (`type = 6`) frame.
+@derive(Eq)
+pub struct BlockProofData {
+    pub slot: u64
+    pub parent_slot: u64
+    pub made_ms: u64
+    pub sig_count: u64
+    pub leader: codec.Key
+    pub block_id: codec.Key
+    pub bank_hash: codec.Key
+    pub last_blockhash: codec.Key
+    pub fec_entries: Vec<FecProofEntry>
+}
+
+/// One 20-byte truncated SHA-256 Merkle proof step inside `BLOCK_SHREDS` (`type = 7`).
+@derive(Copy, Eq)
+pub struct ShredBranchStep {
+    pub is_right: u8
+    pub sibling: [u8; 20]
+}
+
+/// One authenticated data shred leaf with its FEC seal and Merkle branch inside `BLOCK_SHREDS`.
+@derive(Eq)
+pub struct ShredProofRecord {
+    pub fec_set_index: u32
+    pub shred_index_in_set: u32
+    pub fec_root: codec.Key
+    pub fec_seal: codec.Signature
+    pub branch: Vec<ShredBranchStep>
+    pub shred_bytes: Vec<u8>
+}
+
+/// Decoded structured contents of a `BLOCK_SHREDS` (`type = 7`) frame.
+@derive(Eq)
+pub struct BlockShredsData {
+    pub slot: u64
+    pub tick_fec_set_index: u32
+    pub tick_shred_index_in_set: u32
+    pub blockhash_offset: u32
+    pub tick_shred_bytes: Vec<u8>
+    pub tick_branch: Vec<ShredBranchStep>
+    pub data_shreds: Vec<ShredProofRecord>
+}
+
+priv fn i64_to_u64_bits(v: i64) -> u64 {
+    if v >= 0 {
+        v.to_u64()
+    } else if v == std.i64.MIN {
+        0x8000_0000_0000_0000u64
+    } else {
+        std.u64.wrapping_neg((-v).to_u64())
+    }
+}
+
+priv fn u64_bits_to_i64(bits: u64) -> i64 {
+    if bits <= 0x7fff_ffff_ffff_ffffu64 {
+        bits.to_i64()
+    } else if bits == 0x8000_0000_0000_0000u64 {
+        std.i64.MIN
+    } else {
+        let mag = std.u64.wrapping_neg(bits)
+        -(mag.to_i64())
+    }
+}
+
+priv fn read_key_checked(raw: [u8], at: u64) -> codec.Key fails { TapError } {
+    if at > raw.len() || raw.len() - at < 32 {
+        fail TapError.Truncated
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = raw[at + i]
+    }
+    codec.Key { bytes: out }
+}
+
+priv fn read_sig_checked(raw: [u8], at: u64) -> codec.Signature fails { TapError } {
+    if at > raw.len() || raw.len() - at < 64 {
+        fail TapError.Truncated
+    }
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64 {
+        out[i] = raw[at + i]
+    }
+    codec.Signature { bytes: out }
+}
+
+priv fn read_step20_checked(raw: [u8], at: u64) -> [u8; 20] fails { TapError } {
+    if at > raw.len() || raw.len() - at < 20 {
+        fail TapError.Truncated
+    }
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        out[i] = raw[at + i]
+    }
+    out
+}
+
+priv fn copy_range(raw: [u8], start: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(raw[start + i])
+    }
+    out
+}
+
+priv fn decode_tx_list(payload: [u8], start: u64, tx_count: u64) -> (Vec<Vec<u8>>, u64) fails { TapError } {
+    if start > payload.len() {
+        fail TapError.Truncated
+    }
+    let rem = payload.len() - start
+    // Every transaction has at least a 4-byte length prefix; reject hostile tx_count before allocating.
+    if tx_count > rem / 4 {
+        fail TapError.Truncated
+    }
+    let pos = start
+    let cap = std.num.min(tx_count, 16_384)
+    let txs: Vec<Vec<u8>> = Vec.with_capacity(cap)
+    for _ in 0..tx_count {
+        if payload.len() - pos < 4 {
+            fail TapError.Truncated
+        }
+        let tx_len = std.bytes.load_u32_le(payload, pos).to_u64()
+        pos += 4
+        if tx_len > payload.len() - pos {
+            fail TapError.Truncated
+        }
+        txs.push(copy_range(payload, pos, tx_len))
+        pos += tx_len
+    }
+    (move txs, pos)
+}
+
+/// Inspects the frame type byte (`raw[8]`) of a wire `BTAP` frame, or `0` if truncated.
+pub fn tap_frame_type(raw: [u8]) -> u8 {
+    if raw.len() > BTAP_HEADER_LEN { raw[BTAP_HEADER_LEN] } else { 0u8 }
+}
+
+/// Inspects the `slot` field (`raw[9..17]`, u64 LE) of any `BTAP` frame (types 1..=7), or `0` if truncated.
+pub fn tap_frame_slot(raw: [u8]) -> u64 {
+    if raw.len() >= BTAP_HEADER_LEN + 9 { std.bytes.load_u64_le(raw, BTAP_HEADER_LEN + 1) } else { 0u64 }
+}
+
+/// Decodes one `BTAP` v1/v2 frame from the front of `raw`, returning `(frame, total_bytes_consumed)`.
+/// Enforces `"BTAP"` magic (`0x5041_5442`), `frame_len <= 64 MiB`, exact payload bounds for all 7 types,
+/// and zero out-of-bounds allocations on hostile input.
+pub fn decode_btap_frame(raw: [u8]) -> (TapFrame, u64) fails { TapError } {
+    if raw.len() < BTAP_HEADER_LEN {
+        fail TapError.Truncated
+    }
+    let magic = std.bytes.load_u32_le(raw, 0)
+    if magic != BTAP_MAGIC {
+        fail TapError.BadMagic
+    }
+    let frame_len = std.bytes.load_u32_le(raw, 4).to_u64()
+    if frame_len > MAX_BTAP_FRAME_BYTES {
+        fail TapError.FrameTooLarge { len: frame_len }
+    }
+    if frame_len == 0 {
+        fail TapError.Truncated
+    }
+    let total_len = BTAP_HEADER_LEN + frame_len
+    if raw.len() < total_len {
+        fail TapError.Truncated
+    }
+
+    let payload = raw[BTAP_HEADER_LEN..total_len]
+    let kind = payload[0]
+
+    if kind == BTAP_TYPE_BLOCK {
+        if payload.len() < BTAP_BLOCK_FIXED_PAYLOAD_LEN {
+            fail TapError.Truncated
+        }
+        let slot = std.bytes.load_u64_le(payload, 1)
+        let parent_slot = std.bytes.load_u64_le(payload, 9)
+        let block_time = u64_bits_to_i64(std.bytes.load_u64_le(payload, 17))
+        let blockhash = read_key_checked(payload, 25)?
+        let tx_count = std.bytes.load_u32_le(payload, 57).to_u64()
+        let (txs, end_pos) = decode_tx_list(payload, BTAP_BLOCK_FIXED_PAYLOAD_LEN, tx_count)?
+        if end_pos != payload.len() {
+            fail TapError.Truncated
+        }
+        return (TapFrame.Block { slot, parent_slot, block_time, blockhash, txs: move txs }, total_len)
+    }
+
+    if kind == BTAP_TYPE_EARLY_SLOT {
+        if payload.len() != BTAP_EARLY_SLOT_PAYLOAD_LEN {
+            fail TapError.Truncated
+        }
+        let slot = std.bytes.load_u64_le(payload, 1)
+        let parent_slot = std.bytes.load_u64_le(payload, 9)
+        return (TapFrame.EarlySlot { slot, parent_slot }, total_len)
+    }
+
+    if kind == BTAP_TYPE_EARLY_BATCH {
+        if payload.len() < BTAP_EARLY_BATCH_FIXED_PAYLOAD_LEN {
+            fail TapError.Truncated
+        }
+        let slot = std.bytes.load_u64_le(payload, 1)
+        let parent_slot = std.bytes.load_u64_le(payload, 9)
+        let _set_idx = std.bytes.load_u32_le(payload, 17)
+        let tx_count = std.bytes.load_u32_le(payload, 21).to_u64()
+        let (txs, end_pos) = decode_tx_list(payload, BTAP_EARLY_BATCH_FIXED_PAYLOAD_LEN, tx_count)?
+        if end_pos != payload.len() {
+            fail TapError.Truncated
+        }
+        return (TapFrame.EarlyBatch { slot, parent_slot, txs: move txs }, total_len)
+    }
+
+    if kind == BTAP_TYPE_EARLY_ENTRIES {
+        if payload.len() < BTAP_EARLY_ENTRIES_FIXED_PAYLOAD_LEN {
+            fail TapError.Truncated
+        }
+        let slot = std.bytes.load_u64_le(payload, 1)
+        let parent_slot = std.bytes.load_u64_le(payload, 9)
+        let from_set = std.bytes.load_u32_le(payload, 17)
+        let to_set = std.bytes.load_u32_le(payload, 21)
+        let flags = payload[25]
+        let first_shred_ns = std.bytes.load_u64_le(payload, 26)
+        let fec_done_ns = std.bytes.load_u64_le(payload, 34)
+        let entries_len = std.bytes.load_u32_le(payload, 42).to_u64()
+        if entries_len != payload.len() - BTAP_EARLY_ENTRIES_FIXED_PAYLOAD_LEN {
+            fail TapError.Truncated
+        }
+        let entries = copy_range(payload, BTAP_EARLY_ENTRIES_FIXED_PAYLOAD_LEN, entries_len)
+        return (TapFrame.EarlyEntries {
+            slot,
+            parent_slot,
+            from_set,
+            to_set,
+            flags,
+            first_shred_ns,
+            fec_done_ns,
+            entries: move entries,
+        }, total_len)
+    }
+
+    if kind == BTAP_TYPE_SLOT_ABORT {
+        if payload.len() != BTAP_SLOT_ABORT_PAYLOAD_LEN {
+            fail TapError.Truncated
+        }
+        let slot = std.bytes.load_u64_le(payload, 1)
+        let parent_slot = std.bytes.load_u64_le(payload, 9)
+        let reason = payload[17]
+        return (TapFrame.SlotAbort { slot, parent_slot, reason }, total_len)
+    }
+
+    if kind == BTAP_TYPE_BLOCK_PROOF {
+        if payload.len() < BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN {
+            fail TapError.Truncated
+        }
+        let slot = std.bytes.load_u64_le(payload, 1)
+        let fec_count = std.bytes.load_u32_le(payload, 161).to_u64()
+        if fec_count > BTAP_MAX_BLOCK_PROOF_FEC_SETS {
+            fail TapError.FrameTooLarge { len: BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN.saturating_add(fec_count.saturating_mul(BTAP_BLOCK_PROOF_FEC_ENTRY_LEN)) }
+        }
+        let expected_len = BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN + fec_count * BTAP_BLOCK_PROOF_FEC_ENTRY_LEN
+        if payload.len() != expected_len {
+            fail TapError.Truncated
+        }
+        let body = copy_range(payload, 9, payload.len() - 9)
+        return (TapFrame.BlockProof { slot, payload: move body }, total_len)
+    }
+
+    if kind == BTAP_TYPE_BLOCK_SHREDS {
+        if payload.len() < BTAP_BLOCK_SHREDS_MIN_PAYLOAD_LEN + BTAP_BLOCK_SHREDS_FIXED_BODY_LEN {
+            fail TapError.Truncated
+        }
+        let slot = std.bytes.load_u64_le(payload, 1)
+        let body = copy_range(payload, 9, payload.len() - 9)
+        let _ = parse_block_shreds(slot, body.view_of())?
+        return (TapFrame.BlockShreds { slot, payload: move body }, total_len)
+    }
+
+    fail TapError.UnknownFrameType { kind }
+}
+
+/// Extracts `set_idx` (u32 LE at payload offset 17..21) from a raw wire `EARLY_BATCH` (`type = 3`) frame.
+pub fn decode_early_batch_set_idx(raw: [u8]) -> u32 fails { TapError } {
+    if raw.len() < BTAP_HEADER_LEN + BTAP_EARLY_BATCH_FIXED_PAYLOAD_LEN {
+        fail TapError.Truncated
+    }
+    if std.bytes.load_u32_le(raw, 0) != BTAP_MAGIC {
+        fail TapError.BadMagic
+    }
+    let kind = raw[BTAP_HEADER_LEN]
+    if kind != BTAP_TYPE_EARLY_BATCH {
+        fail TapError.UnknownFrameType { kind }
+    }
+    std.bytes.load_u32_le(raw, BTAP_HEADER_LEN + 17)
+}
+
+/// Encodes one `EARLY_BATCH` (`type = 3`) wire frame with an explicit `set_idx`.
+pub fn encode_early_batch_frame(slot: u64, parent_slot: u64, set_idx: u32, txs: [Vec<u8>]) -> Vec<u8> {
+    let tx_bytes: u64 = 0
+    for tx in txs {
+        tx_bytes += 4 + tx.len()
+    }
+    let payload_len = BTAP_EARLY_BATCH_FIXED_PAYLOAD_LEN + tx_bytes
+    let out = std.bytes.Bytes.with_capacity(BTAP_HEADER_LEN + payload_len)
+    out.push_u32_le(BTAP_MAGIC)
+    out.push_u32_le(payload_len.to_u32())
+    out.push_byte(BTAP_TYPE_EARLY_BATCH)
+    out.push_u64_le(slot)
+    out.push_u64_le(parent_slot)
+    out.push_u32_le(set_idx)
+    out.push_u32_le(txs.len().to_u32())
+    for tx in txs {
+        out.push_u32_le(tx.len().to_u32())
+        out.push_bytes(tx.view_of())
+    }
+    out.view_of().to_vec()
+}
+
+/// Encodes any `TapFrame` (types 1..=7) into its exact little-endian `BTAP` v1/v2 wire representation.
+pub fn encode_btap_frame(frame: TapFrame) -> Vec<u8> {
+    match frame {
+        .Block { slot, parent_slot, block_time, blockhash, txs } => {
+            let tx_bytes: u64 = 0
+            for tx in txs {
+                tx_bytes += 4 + tx.len()
+            }
+            let payload_len = BTAP_BLOCK_FIXED_PAYLOAD_LEN + tx_bytes
+            let out = std.bytes.Bytes.with_capacity(BTAP_HEADER_LEN + payload_len)
+            out.push_u32_le(BTAP_MAGIC)
+            out.push_u32_le(payload_len.to_u32())
+            out.push_byte(BTAP_TYPE_BLOCK)
+            out.push_u64_le(slot)
+            out.push_u64_le(parent_slot)
+            out.push_u64_le(i64_to_u64_bits(block_time))
+            out.push_bytes(blockhash.bytes)
+            out.push_u32_le(txs.len().to_u32())
+            for tx in txs {
+                out.push_u32_le(tx.len().to_u32())
+                out.push_bytes(tx.view_of())
+            }
+            out.view_of().to_vec()
+        }
+        .EarlySlot { slot, parent_slot } => {
+            let out = std.bytes.Bytes.with_capacity(BTAP_HEADER_LEN + BTAP_EARLY_SLOT_PAYLOAD_LEN)
+            out.push_u32_le(BTAP_MAGIC)
+            out.push_u32_le(BTAP_EARLY_SLOT_PAYLOAD_LEN.to_u32())
+            out.push_byte(BTAP_TYPE_EARLY_SLOT)
+            out.push_u64_le(slot)
+            out.push_u64_le(parent_slot)
+            out.view_of().to_vec()
+        }
+        .EarlyBatch { slot, parent_slot, txs } => {
+            encode_early_batch_frame(slot, parent_slot, 0u32, txs.view_of())
+        }
+        .EarlyEntries { slot, parent_slot, from_set, to_set, flags, first_shred_ns, fec_done_ns, entries } => {
+            let payload_len = BTAP_EARLY_ENTRIES_FIXED_PAYLOAD_LEN + entries.len()
+            let out = std.bytes.Bytes.with_capacity(BTAP_HEADER_LEN + payload_len)
+            out.push_u32_le(BTAP_MAGIC)
+            out.push_u32_le(payload_len.to_u32())
+            out.push_byte(BTAP_TYPE_EARLY_ENTRIES)
+            out.push_u64_le(slot)
+            out.push_u64_le(parent_slot)
+            out.push_u32_le(from_set)
+            out.push_u32_le(to_set)
+            out.push_byte(flags)
+            out.push_u64_le(first_shred_ns)
+            out.push_u64_le(fec_done_ns)
+            out.push_u32_le(entries.len().to_u32())
+            out.push_bytes(entries.view_of())
+            out.view_of().to_vec()
+        }
+        .SlotAbort { slot, parent_slot, reason } => {
+            let out = std.bytes.Bytes.with_capacity(BTAP_HEADER_LEN + BTAP_SLOT_ABORT_PAYLOAD_LEN)
+            out.push_u32_le(BTAP_MAGIC)
+            out.push_u32_le(BTAP_SLOT_ABORT_PAYLOAD_LEN.to_u32())
+            out.push_byte(BTAP_TYPE_SLOT_ABORT)
+            out.push_u64_le(slot)
+            out.push_u64_le(parent_slot)
+            out.push_byte(reason)
+            out.view_of().to_vec()
+        }
+        .BlockProof { slot, payload } => {
+            let payload_len = 9 + payload.len()
+            let out = std.bytes.Bytes.with_capacity(BTAP_HEADER_LEN + payload_len)
+            out.push_u32_le(BTAP_MAGIC)
+            out.push_u32_le(payload_len.to_u32())
+            out.push_byte(BTAP_TYPE_BLOCK_PROOF)
+            out.push_u64_le(slot)
+            out.push_bytes(payload.view_of())
+            out.view_of().to_vec()
+        }
+        .BlockShreds { slot, payload } => {
+            let payload_len = 9 + payload.len()
+            let out = std.bytes.Bytes.with_capacity(BTAP_HEADER_LEN + payload_len)
+            out.push_u32_le(BTAP_MAGIC)
+            out.push_u32_le(payload_len.to_u32())
+            out.push_byte(BTAP_TYPE_BLOCK_SHREDS)
+            out.push_u64_le(slot)
+            out.push_bytes(payload.view_of())
+            out.view_of().to_vec()
+        }
+    }
+}
+
+/// Parses the `payload` bytes (after `type[1] | slot[8]`) of a `TapFrame.BlockProof`.
+pub fn parse_block_proof(slot: u64, payload: [u8]) -> BlockProofData fails { TapError } {
+    let fixed_body = BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN - 9
+    if payload.len() < fixed_body {
+        fail TapError.Truncated
+    }
+    let parent_slot = std.bytes.load_u64_le(payload, 0)
+    let made_ms = std.bytes.load_u64_le(payload, 8)
+    let sig_count = std.bytes.load_u64_le(payload, 16)
+    let leader = read_key_checked(payload, 24)?
+    let block_id = read_key_checked(payload, 56)?
+    let bank_hash = read_key_checked(payload, 88)?
+    let last_blockhash = read_key_checked(payload, 120)?
+    let fec_count = std.bytes.load_u32_le(payload, 152).to_u64()
+    if fec_count > BTAP_MAX_BLOCK_PROOF_FEC_SETS {
+        fail TapError.FrameTooLarge { len: BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN.saturating_add(fec_count.saturating_mul(BTAP_BLOCK_PROOF_FEC_ENTRY_LEN)) }
+    }
+    let expected = fixed_body + fec_count * BTAP_BLOCK_PROOF_FEC_ENTRY_LEN
+    if payload.len() != expected {
+        fail TapError.Truncated
+    }
+    let fec_entries: Vec<FecProofEntry> = Vec.with_capacity(fec_count)
+    for i in 0..fec_count {
+        let off = fixed_body + i * BTAP_BLOCK_PROOF_FEC_ENTRY_LEN
+        let fec_root = read_key_checked(payload, off)?
+        let fec_seal = read_sig_checked(payload, off + 32)?
+        fec_entries.push(FecProofEntry { fec_root, fec_seal })
+    }
+    BlockProofData {
+        slot,
+        parent_slot,
+        made_ms,
+        sig_count,
+        leader,
+        block_id,
+        bank_hash,
+        last_blockhash,
+        fec_entries: move fec_entries,
+    }
+}
+
+/// Encodes `BlockProofData` into the `payload` bytes (after `type[1] | slot[8]`) for `TapFrame.BlockProof`.
+pub fn encode_block_proof_payload(p: BlockProofData) -> Vec<u8> {
+    let fixed_body = BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN - 9
+    let out = std.bytes.Bytes.with_capacity(fixed_body + p.fec_entries.len() * BTAP_BLOCK_PROOF_FEC_ENTRY_LEN)
+    out.push_u64_le(p.parent_slot)
+    out.push_u64_le(p.made_ms)
+    out.push_u64_le(p.sig_count)
+    out.push_bytes(p.leader.bytes)
+    out.push_bytes(p.block_id.bytes)
+    out.push_bytes(p.bank_hash.bytes)
+    out.push_bytes(p.last_blockhash.bytes)
+    out.push_u32_le(p.fec_entries.len().to_u32())
+    for e in p.fec_entries {
+        out.push_bytes(e.fec_root.bytes)
+        out.push_bytes(e.fec_seal.bytes)
+    }
+    out.view_of().to_vec()
+}
+
+/// Parses the `payload` bytes (after `type[1] | slot[8]`) of a `TapFrame.BlockShreds`
+/// matching `node/tap.blood::decode_block_shreds_frame` bit-for-bit.
+pub fn parse_block_shreds(slot: u64, payload: [u8]) -> BlockShredsData fails { TapError } {
+    if payload.len() < BTAP_BLOCK_SHREDS_FIXED_BODY_LEN {
+        fail TapError.Truncated
+    }
+    let pos: u64 = 0
+    let tick_fec_set_index = std.bytes.load_u32_le(payload, pos); pos += 4
+    let tick_shred_index_in_set = std.bytes.load_u32_le(payload, pos); pos += 4
+    let blockhash_offset = std.bytes.load_u32_le(payload, pos); pos += 4
+    let tick_shred_len = std.bytes.load_u16_le(payload, pos).to_u64(); pos += 2
+    if tick_shred_len > payload.len() - pos {
+        fail TapError.Truncated
+    }
+    let tick_shred_bytes = copy_range(payload, pos, tick_shred_len)
+    pos += tick_shred_len
+
+    if payload.len() - pos < 1 {
+        fail TapError.Truncated
+    }
+    let tick_branch_len = payload[pos].to_u64(); pos += 1
+    if tick_branch_len * 21 > payload.len() - pos {
+        fail TapError.Truncated
+    }
+    let tick_branch: Vec<ShredBranchStep> = Vec.with_capacity(tick_branch_len)
+    for _ in 0..tick_branch_len {
+        let is_right = payload[pos]; pos += 1
+        let sibling = read_step20_checked(payload, pos)?; pos += 20
+        tick_branch.push(ShredBranchStep { is_right, sibling })
+    }
+
+    if payload.len() - pos < 2 {
+        fail TapError.Truncated
+    }
+    let num_data_shreds = std.bytes.load_u16_le(payload, pos).to_u64(); pos += 2
+    // Each data shred record has at least 4+4+32+64+1+2 = 107 bytes.
+    if num_data_shreds > (payload.len() - pos) / 107 {
+        fail TapError.Truncated
+    }
+    let data_shreds: Vec<ShredProofRecord> = Vec.with_capacity(num_data_shreds)
+    for _ in 0..num_data_shreds {
+        if payload.len() - pos < 105 {
+            fail TapError.Truncated
+        }
+        let fec_set_index = std.bytes.load_u32_le(payload, pos); pos += 4
+        let shred_index_in_set = std.bytes.load_u32_le(payload, pos); pos += 4
+        let fec_root = read_key_checked(payload, pos)?; pos += 32
+        let fec_seal = read_sig_checked(payload, pos)?; pos += 64
+        let branch_len = payload[pos].to_u64(); pos += 1
+        if branch_len * 21 + 2 > payload.len() - pos {
+            fail TapError.Truncated
+        }
+        let branch: Vec<ShredBranchStep> = Vec.with_capacity(branch_len)
+        for _ in 0..branch_len {
+            let is_right = payload[pos]; pos += 1
+            let sibling = read_step20_checked(payload, pos)?; pos += 20
+            branch.push(ShredBranchStep { is_right, sibling })
+        }
+        let shred_len = std.bytes.load_u16_le(payload, pos).to_u64(); pos += 2
+        if shred_len > payload.len() - pos {
+            fail TapError.Truncated
+        }
+        let shred_bytes = copy_range(payload, pos, shred_len)
+        pos += shred_len
+        data_shreds.push(ShredProofRecord {
+            fec_set_index,
+            shred_index_in_set,
+            fec_root,
+            fec_seal,
+            branch: move branch,
+            shred_bytes: move shred_bytes,
+        })
+    }
+    if pos != payload.len() {
+        fail TapError.Truncated
+    }
+    BlockShredsData {
+        slot,
+        tick_fec_set_index,
+        tick_shred_index_in_set,
+        blockhash_offset,
+        tick_shred_bytes: move tick_shred_bytes,
+        tick_branch: move tick_branch,
+        data_shreds: move data_shreds,
+    }
+}
+
+/// Encodes `BlockShredsData` into the `payload` bytes (after `type[1] | slot[8]`) for `TapFrame.BlockShreds`.
+pub fn encode_block_shreds_payload(s: BlockShredsData) -> Vec<u8> {
+    let tick_b_len = std.num.min(s.tick_branch.len(), 255)
+    let out = std.bytes.Bytes.with_capacity(64 + s.tick_shred_bytes.len() + tick_b_len * 21)
+    out.push_u32_le(s.tick_fec_set_index)
+    out.push_u32_le(s.tick_shred_index_in_set)
+    out.push_u32_le(s.blockhash_offset)
+    out.push_u16_le(s.tick_shred_bytes.len().to_u16())
+    out.push_bytes(s.tick_shred_bytes.view_of())
+    out.push_byte(tick_b_len.to_u8())
+    for i in 0..tick_b_len {
+        out.push_byte(s.tick_branch[i].is_right)
+        out.push_bytes(s.tick_branch[i].sibling)
+    }
+    let count = std.num.min(s.data_shreds.len(), 65_535)
+    out.push_u16_le(count.to_u16())
+    for i in 0..count {
+        let rec = s.data_shreds[i]
+        let blen = std.num.min(rec.branch.len(), 255)
+        out.push_u32_le(rec.fec_set_index)
+        out.push_u32_le(rec.shred_index_in_set)
+        out.push_bytes(rec.fec_root.bytes)
+        out.push_bytes(rec.fec_seal.bytes)
+        out.push_byte(blen.to_u8())
+        for j in 0..blen {
+            out.push_byte(rec.branch[j].is_right)
+            out.push_bytes(rec.branch[j].sibling)
+        }
+        out.push_u16_le(rec.shred_bytes.len().to_u16())
+        out.push_bytes(rec.shred_bytes.view_of())
+    }
+    out.view_of().to_vec()
+}

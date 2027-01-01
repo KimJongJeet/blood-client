@@ -1,0 +1,76 @@
+/// Adversarial crash, corruption, power-cut, and fault-injection test suite for `breakers`.
+namespace breakers
+
+test "accounts golden oracle 220-cycle crash, truncation, bit-flip, and fingerprint drill" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("brk-acct-")?
+        defer tmp.close_quiet()
+
+        let report: BreakerReport = run_accounts_crash_drill(tmp.path(), 0x5eed_c0de_1234u64, 220u64)
+        assert report.suite == "accounts_crash"
+        assert report.failures == 0u64
+        assert report.iterations >= 400u64
+    }
+}
+
+test "history multi-volume fork-reorg, missing middle volume, corruption, and hard-link eviction drill" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("brk-hist-")?
+        defer tmp.close_quiet()
+
+        let report: BreakerReport = run_history_fault_drill(tmp.path(), 0x4849_5354_9999u64)
+        assert report.suite == "history_faults"
+        assert report.failures == 0u64
+        assert report.iterations >= 70u64
+    }
+}
+
+test "SimDisk and SimFs exhaustive power-cut, ENOSPC, and EIO sweep" {
+    let report: BreakerReport = run_simdisk_fault_sweep(0x51a0_d15cu64)
+    assert report.suite == "simdisk_sweep"
+    assert report.failures == 0u64
+    assert report.iterations >= 200u64
+}
+
+test "index consistency vs brute-force AccountStore rebuild across 60 randomized mutations" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("brk-idx-")?
+        defer tmp.close_quiet()
+
+        let report: BreakerReport = run_index_parity_drill(tmp.path(), 0x1d3e_7777u64, 60u64)
+        assert report.suite == "index_parity"
+        assert report.failures == 0u64
+        assert report.iterations >= 90u64
+    }
+}
+
+test "unified run_storage_fault_drills executes all four Section 9.6 suites cleanly" {
+    provide { std.sys.Host } {
+        let zero_rep: BreakerReport = run_storage_fault_drills(1u64, 0u64)
+        assert zero_rep.failures == 0u64 && zero_rep.iterations == 0u64
+
+        let full_rep: BreakerReport = run_storage_fault_drills(0xfeed_face_2026u64, 200u64)
+        assert full_rep.suite == "storage_faults"
+        assert full_rep.failures == 0u64
+        assert full_rep.iterations >= 700u64
+    }
+}
+
+test "diagnostic storage defect probes execute cleanly and report exact open defect count" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("brk-probes-")?
+        defer tmp.close_quiet()
+
+        let r: BreakerReport = probe_storage_defects_report(tmp.path())
+        assert r.suite == "storage_defect_probes"
+        assert r.iterations == 7u64
+        assert r.failures == 0u64
+        let i: u64 = 0u64
+        while i < r.notes.len() {
+            assert r.notes[i].starts_with("CONFIRMED_BUG")
+            i += 1u64
+        }
+        // All 7 storage crash/EIO probes must report zero open defects.
+        assert r.notes.len() == 0u64
+    }
+}

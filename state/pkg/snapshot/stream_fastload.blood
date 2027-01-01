@@ -1,0 +1,2598 @@
+/// True disk-to-disk multi-threaded streaming snapshot loader (`fastload_file_streaming`).
+///
+/// Pipeline (constant bounded RAM, zero whole-file read, zero 4 GiB cap):
+/// - Phase A: Stream 4 MiB chunks from disk -> Zstd/Bzip2/RawTar (2-thread overlapped when
+///   `threads >= 2`) -> `TarStreamReader` -> zero-alloc AppendVec scanner -> 1,024 capped
+///   (512 KiB = 512 MiB exact floor) shard buffers -> adaptive FD cache (up to 1,024 FDs when
+///   `RLIMIT_NOFILE >= 2048`, 256-FD LRU fallback + EMFILE backoff otherwise) ->
+///   `<tmp_dir>/acct_<shard:04>.spill`. Frees all Phase A buffers + `trim_heap()`.
+/// - Phase B: Parallel `N` (1..=32) worker threads work-stealing shards `0..1023`: sort + dedup
+///   (`label > write_version > file_seq > byte_offset`), drop 0-lamport tombstones, compute partial
+///   SIMD-0215 `LtHash` & lamports, stream sorted live accounts into `accounts.BaseShardStreamWriter`,
+///   emit partitioned 40B/48B index spills (`5 x 64 = 320` shards) via lock-free parallel `pwrite`,
+///   delete `acct_<shard:04>.spill` immediately. Frees Phase B buffers + `trim_heap()`.
+/// - Phase C: Combine partial `LtHash`es & lamports; strictly verify against `manifest.accounts_lthash`
+///   and `manifest.capitalization` BEFORE committing anything (roll back all written `.bsba` on mismatch).
+/// - Phase D: Parallel `N`-thread `index.build_index_shard_from_spill_with_run_cap` over `0..319`
+///   using fresh next generations (`max(live, on-disk) + 1`), LPT largest-first scheduling, and a
+///   `std.sync.Semaphore` RAM budget capping concurrent sort memory below Phase A's floor; deletes
+///   each index spill immediately upon completion.
+/// - Phase E: Atomic `store.install_prebuilt_base` + `idx.install_prebuilt_shards` + `remove_tree(tmp_dir)`.
+namespace snapshot
+
+priv const FULL_READ_CHUNK_BYTES: u64 = 4_194_304u64     // 4 MiB sequential file reads
+priv const FULL_DECODE_BUF_BYTES: u64 = 1_048_576u64     // 1 MiB reusable zstd decode buffer
+priv const SHARD_SPILL_BUF_CAP: u64 = 524_288u64         // 512 KiB x 1,024 shards = 512 MiB constant baseline floor
+priv const SHARD_SPILL_MAX_OPEN_FDS: u64 = 256u64        // fallback LRU cap when ulimit -n < 2048
+priv const MAX_FASTLOAD_THREADS: u64 = 32u64
+priv const PHASE_A_PIPE_SLOTS: u64 = 8u64                // 8 x 1 MiB recycled chunks for 2-thread zstd/tar overlap
+priv const PHASE_A_LZ4_WORKERS: u64 = 4u64               // 4 parallel LZ4 spill-writer threads (256 shards each)
+priv const PHASE_A_LZ4_CHAN_SLOTS: u64 = 4u64            // 4 x 4 x 512 KiB = 8 MiB max in-flight RAM
+
+priv const IDX_TOTAL_BUCKETS: u64 = index.INDEX_FAMILY_COUNT * index.INDEX_SHARDS // 5 x 64 = 320
+priv const IDX_SHARED_BUF_CAP: u64 = 131_072u64          // 128 KiB shared flush buffer per bucket (40 MiB total)
+priv const IDX_LOCAL_BATCH_CAP: u64 = 4_096u64           // 4 KiB per-worker micro-batching (~20 MiB across 16 workers)
+
+/// Default concurrent Phase B account-shard sort RAM budget across all worker threads (224 MiB),
+/// enforced via `std.sync.Semaphore` so Phase B peak RAM stays strictly below Phase A's 550 MiB floor
+/// when no larger `fastload_ram_mib` / `STATE_FASTLOAD_RAM_MB` budget is configured.
+priv const PHASE_B_RAM_BUDGET_MIB: u64 = 224u64
+
+/// Default per-shard external sort run cap in Phase D (16 MiB): keeps each sort run L3-cache-friendly
+/// and allows up to 10 concurrent sort workers inside the 224 MiB RAM budget, while `SPL_TOKEN_PROGRAM_ID`
+/// (~976 MiB at 40M) still merges in a single 61-way pass (`<= MAX_MERGE_FANIN = 64`).
+priv const PHASE_D_RUN_CAP_BYTES: u64 = 16_777_216u64
+/// Default concurrent Phase D sort RAM budget across all worker threads (224 MiB).
+priv const PHASE_D_RAM_BUDGET_MIB: u64 = 224u64
+
+/// Minimum and maximum clamped fastload sort RAM budget in MiB (`224` MiB .. `16_384` MiB = 16 GiB).
+pub const MIN_FASTLOAD_RAM_MIB: u64 = 224u64
+pub const MAX_FASTLOAD_RAM_MIB: u64 = 16_384u64
+priv const MAX_PER_SHARD_EXT_SORT_THRESHOLD_BYTES: u64 = 1_073_741_824u64 // 1 GiB single-pass in-RAM shard cap
+priv const MAX_PER_SHARD_EXT_RUN_BYTES: u64 = 536_870_912u64              // 512 MiB external run cap
+
+/// Derived Phase B and Phase D sort budgets computed from `fastload_ram_mib` / `STATE_FASTLOAD_RAM_MB`.
+@derive(Copy, Eq)
+pub struct FastloadRamPlan {
+    pub ram_budget_mib: u64
+    pub phase_b_budget_mib: u64
+    pub phase_d_budget_mib: u64
+    pub ext_sort_threshold: u64
+    pub ext_run_bytes: u64
+    pub phase_d_run_cap_bytes: u64
+}
+
+priv fn parse_proc_environ_u64(raw: [u8], key: str) -> Option<u64> {
+    let kb: [u8] = key
+    let klen = kb.len()
+    if klen == 0u64 {
+        return .None
+    }
+    let n = raw.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = pos
+        while end < n && raw[end] != 0u8 {
+            end += 1u64
+        }
+        let entry_len = end - pos
+        if entry_len > klen && raw[pos + klen] == '=' {
+            let matched = true
+            for i in 0u64..klen {
+                if raw[pos + i] != kb[i] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                let val_start = pos + klen + 1u64
+                let s = val_start
+                while s < end && (raw[s] == ' ' || raw[s] == '\t') {
+                    s += 1u64
+                }
+                let e = end
+                while e > s && (raw[e - 1u64] == ' ' || raw[e - 1u64] == '\t') {
+                    e -= 1u64
+                }
+                if s >= e || (e - s) > 20u64 {
+                    return .None
+                }
+                let acc: u64 = 0u64
+                let p = s
+                while p < e {
+                    let b = raw[p]
+                    if b < '0' || b > '9' {
+                        return .None
+                    }
+                    let d = (b - '0').to_u64()
+                    let mul = std.u64.checked_mul(acc, 10u64) catch { std.Overflow => return .None }
+                    acc = std.u64.checked_add(mul, d) catch { std.Overflow => return .None }
+                    p += 1u64
+                }
+                return .Some(acc)
+            }
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    .None
+}
+
+/// Reads optional `STATE_FASTLOAD_RAM_MB` from `/proc/self/environ` using only `std.sys.Fs`.
+pub fn read_fastload_ram_env_mib() -> u64 needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = try std.sys.Fs.read("/proc/self/environ")
+    let .Some(raw) = move raw_opt else {
+        return 0u64
+    }
+    parse_proc_environ_u64(raw.view_of(), "STATE_FASTLOAD_RAM_MB") ?? 0u64
+}
+
+/// Computes the clamped Phase B / Phase D sort RAM plan for `requested_mib` (with `0` meaning
+/// default `224` MiB). Keeps default `224` MiB bit-for-bit identical to the conservative low-RAM
+/// profile, and scales per-shard in-RAM sort threshold and run sizes smoothly up to `16_384` MiB.
+pub fn compute_fastload_ram_plan(requested_mib: u64, n_threads: u64) -> FastloadRamPlan {
+    if requested_mib == 0u64 || requested_mib <= MIN_FASTLOAD_RAM_MIB {
+        return FastloadRamPlan {
+            ram_budget_mib: MIN_FASTLOAD_RAM_MIB,
+            phase_b_budget_mib: PHASE_B_RAM_BUDGET_MIB,
+            phase_d_budget_mib: PHASE_D_RAM_BUDGET_MIB,
+            ext_sort_threshold: DEFAULT_EXT_SORT_THRESHOLD,
+            ext_run_bytes: DEFAULT_EXT_RUN_BYTES,
+            phase_d_run_cap_bytes: PHASE_D_RUN_CAP_BYTES,
+        }
+    }
+    let budget_mib = if requested_mib > MAX_FASTLOAD_RAM_MIB {
+        MAX_FASTLOAD_RAM_MIB
+    } else {
+        requested_mib
+    }
+    let eff_t = clamp_threads(n_threads)
+    // Reserve headroom for up to `min(eff_t, 8)` concurrent mega-shards (~1.25x sort overhead)
+    // so e.g. 8,192 MiB yields ~768 MiB per-shard in-RAM sort threshold (1-pass per shard!).
+    let concurrency_slots: u64 = if eff_t < 2u64 { 2u64 } else if eff_t > 8u64 { 8u64 } else { eff_t }
+    let per_slot_mib: u64 = budget_mib / concurrency_slots
+    let working_mib: u64 = if per_slot_mib > 8u64 {
+        ((per_slot_mib - 4u64) * 3u64) / 4u64
+    } else {
+        16u64
+    }
+    let raw_thresh: u64 = working_mib.saturating_mul(1_048_576u64)
+    let ext_sort_threshold: u64 = if raw_thresh < DEFAULT_EXT_SORT_THRESHOLD {
+        DEFAULT_EXT_SORT_THRESHOLD
+    } else if raw_thresh > MAX_PER_SHARD_EXT_SORT_THRESHOLD_BYTES {
+        MAX_PER_SHARD_EXT_SORT_THRESHOLD_BYTES
+    } else {
+        raw_thresh
+    }
+    let half_thresh: u64 = ext_sort_threshold / 2u64
+    let ext_run_bytes: u64 = if half_thresh < DEFAULT_EXT_RUN_BYTES {
+        DEFAULT_EXT_RUN_BYTES
+    } else if half_thresh > MAX_PER_SHARD_EXT_RUN_BYTES {
+        MAX_PER_SHARD_EXT_RUN_BYTES
+    } else {
+        half_thresh
+    }
+    let phase_d_run_cap_bytes: u64 = if half_thresh < PHASE_D_RUN_CAP_BYTES {
+        PHASE_D_RUN_CAP_BYTES
+    } else if half_thresh > MAX_PER_SHARD_EXT_RUN_BYTES {
+        MAX_PER_SHARD_EXT_RUN_BYTES
+    } else {
+        half_thresh
+    }
+    FastloadRamPlan {
+        ram_budget_mib: budget_mib,
+        phase_b_budget_mib: budget_mib,
+        phase_d_budget_mib: budget_mib,
+        ext_sort_threshold,
+        ext_run_bytes,
+        phase_d_run_cap_bytes,
+    }
+}
+
+priv fn clamp_threads(requested: u64) -> u64 {
+    if requested == 0u64 {
+        1u64
+    } else if requested > MAX_FASTLOAD_THREADS {
+        MAX_FASTLOAD_THREADS
+    } else {
+        requested
+    }
+}
+
+priv fn add_tmp_bytes(
+    cur_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+    peak_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+    delta: i64,
+) {
+    if delta == 0i64 {
+        return
+    }
+    if delta > 0i64 {
+        let add = delta.to_u64()
+        let after = cur_tmp.with { a => a.fetch_add(add, std.sync.Ordering.Relaxed) + add }
+        peak_tmp.with { p =>
+            loop {
+                let prev = p.load(std.sync.Ordering.Relaxed)
+                if after <= prev { break }
+                let (_, ok) = p.compare_exchange(prev, after, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
+                if ok { break }
+            }
+        }
+    } else {
+        let sub = (-delta).to_u64()
+        cur_tmp.with { a =>
+            loop {
+                let prev = a.load(std.sync.Ordering.Relaxed)
+                let next = if prev > sub { prev - sub } else { 0u64 }
+                let (_, ok) = a.compare_exchange(prev, next, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
+                if ok { break }
+            }
+        }
+    }
+}
+
+priv fn idx_spill_filename(family: u8, shard_id: u64) -> str {
+    let sh_str = accounts.format_u64_padded(shard_id, 2u64)
+    "idx_f${family}_s${sh_str}.spill"
+}
+
+priv fn idx_spill_path(idx_spills_dir: str, family: u8, shard_id: u64) -> str {
+    std.path.join(idx_spills_dir, idx_spill_filename(family, shard_id))
+}
+
+// ============================================================================
+// Phase A: Streaming Archive -> 1,024 Account Shard Spills
+// ============================================================================
+
+priv enum PhaseASpillJob {
+    Chunk { shard: u64, data: Vec<u8> }
+    LargePair { shard: u64, hdr: [u8; 117], payload: Vec<u8> }
+}
+
+priv linear struct PhaseALz4WorkerArg {
+    tmp_dir: str
+    max_open_fds: u64
+    job_ch: std.sync.Channel<PhaseASpillJob>
+    free_tx: std.sync.Sink<Vec<u8>>
+    abort_flag: std.sync.Shared<std.sync.Atomic<u32>>
+}
+
+priv struct PhaseALz4WorkerOut {
+    shard_bytes: Vec<u64>
+    shard_raw_bytes: Vec<u64>
+    total_bytes: u64
+    err: Option<SnapshotError>
+}
+
+priv fn release_phase_a_lz4_arg(move arg: PhaseALz4WorkerArg) {
+    let PhaseALz4WorkerArg {
+        tmp_dir: _,
+        max_open_fds: _,
+        job_ch,
+        free_tx,
+        abort_flag,
+    } = move arg
+    job_ch.close()
+    job_ch.release()
+    free_tx.release()
+    std.sync.Shared.release_atomic(move abort_flag)
+}
+
+/// Parallel Phase A LZ4 compressor + spill-writer worker owning a disjoint stripe of shards
+/// (`sh % PHASE_A_LZ4_WORKERS`), eliminating the single-threaded LZ4 compression bottleneck!
+priv fn phase_a_lz4_worker(move arg: PhaseALz4WorkerArg) -> PhaseALz4WorkerOut needs { std.sys.Fs } {
+    let PhaseALz4WorkerArg {
+        tmp_dir,
+        max_open_fds,
+        job_ch,
+        free_tx,
+        abort_flag,
+    } = move arg
+    defer {
+        job_ch.close()
+        job_ch.release()
+        free_tx.release()
+        std.sync.Shared.release_atomic(move abort_flag)
+    }
+
+    let fd_cache = SpillFdCache.new_compressed(tmp_dir, accounts.BASE_SHARDS, max_open_fds, false)
+    let first_err: Option<SnapshotError> = .None
+
+    loop {
+        let msg = match (try job_ch.recv()) {
+            .Ok(m) => move m,
+            .Err(_) => break,
+        }
+        if first_err.is_some() {
+            if msg is .Chunk { shard: _, data } {
+                if data.cap() == SHARD_SPILL_BUF_CAP {
+                    data.clear()
+                    let _ = free_tx.try_send(move data)
+                }
+            }
+            continue
+        }
+        match move msg {
+            .Chunk { shard, data } => {
+                let res = try {
+                    fd_cache.append_shard(shard, data.view_of())?
+                }
+                if data.cap() <= SHARD_SPILL_BUF_CAP + 4096u64 {
+                    data.clear()
+                    let _ = free_tx.try_send(move data)
+                }
+                if res is .Err(e) {
+                    abort_flag.with { a => a.store(1u32, std.sync.Ordering.Release) }
+                    first_err = .Some(move e)
+                }
+            }
+            .LargePair { shard, hdr, payload } => {
+                let res = try {
+                    fd_cache.append_shard_pair(shard, hdr, payload.view_of())?
+                }
+                if res is .Err(e) {
+                    abort_flag.with { a => a.store(1u32, std.sync.Ordering.Release) }
+                    first_err = .Some(move e)
+                }
+            }
+        }
+    }
+
+    let (shard_bytes, shard_raw_bytes, total_bytes) = fd_cache.close_into_full_stats()
+    PhaseALz4WorkerOut {
+        shard_bytes: move shard_bytes,
+        shard_raw_bytes: move shard_raw_bytes,
+        total_bytes,
+        err: move first_err,
+    }
+}
+
+priv linear struct PhaseASpillState {
+    cur_kind: TarEntryKind
+    version_buf: Vec<u8>
+    have_version: bool
+    manifest_buf: Vec<u8>
+    manifest_path_slot: Option<u64>
+    status_cache_buf: Vec<u8>
+    have_status_cache: bool
+    scanner: ZeroAllocAvScanner
+    appendvec_files: u64
+    next_file_seq: u64
+    shard_bufs: Vec<Vec<u8>>
+    fd_cache: SpillFdCache
+    lz4_sinks: Vec<std.sync.Sink<PhaseASpillJob>>
+    free_buf_ch: Option<std.sync.Channel<Vec<u8>>>
+}
+
+priv struct PhaseAResult {
+    manifest: bank.BankManifest
+    records_parsed: u64
+    shard_spill_sizes: Vec<u64>
+    shard_raw_sizes: Vec<u64>
+    total_spill_bytes: u64
+}
+
+priv fn PhaseASpillState.new(tmp_dir: str) -> PhaseASpillState needs { std.sys.Fs } {
+    let shard_bufs: Vec<Vec<u8>> = Vec.with_capacity(accounts.BASE_SHARDS)
+    for _ in 0u64..accounts.BASE_SHARDS {
+        shard_bufs.push([])
+    }
+    let safe_fds = detect_safe_spill_fd_cap(accounts.BASE_SHARDS, SHARD_SPILL_MAX_OPEN_FDS)
+    PhaseASpillState {
+        cur_kind: .Ignore,
+        version_buf: [],
+        have_version: false,
+        manifest_buf: [],
+        manifest_path_slot: .None,
+        status_cache_buf: [],
+        have_status_cache: false,
+        scanner: ZeroAllocAvScanner.new(),
+        appendvec_files: 0u64,
+        next_file_seq: 0u64,
+        shard_bufs: move shard_bufs,
+        fd_cache: SpillFdCache.new_compressed(tmp_dir, accounts.BASE_SHARDS, safe_fds, false),
+        lz4_sinks: Vec.new_linear<std.sync.Sink<PhaseASpillJob>>(),
+        free_buf_ch: .None,
+    }
+}
+
+priv fn PhaseASpillState.new_parallel(
+    tmp_dir: str,
+    move lz4_sinks: Vec<std.sync.Sink<PhaseASpillJob>>,
+    move free_buf_ch: std.sync.Channel<Vec<u8>>,
+) -> PhaseASpillState {
+    let shard_bufs: Vec<Vec<u8>> = Vec.with_capacity(accounts.BASE_SHARDS)
+    for _ in 0u64..accounts.BASE_SHARDS {
+        shard_bufs.push([])
+    }
+    PhaseASpillState {
+        cur_kind: .Ignore,
+        version_buf: [],
+        have_version: false,
+        manifest_buf: [],
+        manifest_path_slot: .None,
+        status_cache_buf: [],
+        have_status_cache: false,
+        scanner: ZeroAllocAvScanner.new(),
+        appendvec_files: 0u64,
+        next_file_seq: 0u64,
+        shard_bufs: move shard_bufs,
+        fd_cache: SpillFdCache.new(tmp_dir, 1u64, 1u64, false),
+        lz4_sinks: move lz4_sinks,
+        free_buf_ch: .Some(move free_buf_ch),
+    }
+}
+
+priv fn PhaseASpillState.take_recycled_buf(mut st: PhaseASpillState) -> Vec<u8> {
+    if st.free_buf_ch is .Some(ch) {
+        if ch.try_recv() is .Ok(b) {
+            return move b
+        }
+    }
+    Vec.with_capacity_u8(SHARD_SPILL_BUF_CAP)
+}
+
+priv fn PhaseASpillState.emit_shard_chunk(
+    mut st: PhaseASpillState,
+    sh: u64,
+    replace_with_full_cap: bool,
+) needs { std.sys.Fs } fails { SnapshotError } {
+    if st.shard_bufs[sh].is_empty() {
+        return
+    }
+    let n_sinks = st.lz4_sinks.len_linear()
+    if n_sinks == 0u64 {
+        st.fd_cache.append_shard(sh, st.shard_bufs[sh].view_of())?
+        st.shard_bufs[sh].clear()
+        return
+    }
+    let replacement: Vec<u8> = if replace_with_full_cap {
+        st.take_recycled_buf()
+    } else {
+        []
+    }
+    let full = std.mem.replace(mut st.shard_bufs[sh], move replacement)
+    let sink_idx = sh % n_sinks
+    let sv = st.lz4_sinks.view_linear()
+    if sv[sink_idx].send(.Chunk { shard: sh, data: move full }).is_err() {
+        fail SnapshotError.Io { msg: "Phase A LZ4 spill worker aborted unexpectedly" }
+    }
+}
+
+priv fn PhaseASpillState.on_entry_start(mut st: PhaseASpillState, header: pack.TarEntryHeader) fails { SnapshotError } {
+    validate_snapshot_tar_entry_header(header)?
+    if header.entry_type != '0' {
+        st.cur_kind = .Ignore
+        return
+    }
+
+    if is_version_path(header.path) {
+        if header.size > MAX_VERSION_FILE_BYTES {
+            fail SnapshotError.CorruptArchive { msg: "snapshot version file too large: ${header.size}" }
+        }
+        st.version_buf.clear()
+        st.version_buf.reserve_u8(bounded_reserve_cap(header.size))
+        st.cur_kind = .Version
+        return
+    }
+
+    if parse_manifest_path_slot(header.path) is .Some(slot) {
+        if header.size > bank.MAX_MANIFEST_BYTES {
+            fail SnapshotError.CorruptArchive { msg: "snapshot manifest exceeds MAX_MANIFEST_BYTES: ${header.size}" }
+        }
+        if st.manifest_path_slot.is_some() {
+            fail SnapshotError.CorruptArchive { msg: "duplicate bank manifest entry in snapshot archive" }
+        }
+        st.manifest_buf.clear()
+        st.manifest_buf.reserve_u8(bounded_reserve_cap(header.size))
+        st.manifest_path_slot = .Some(slot)
+        st.cur_kind = .Manifest { path_slot: slot }
+        return
+    }
+
+    if is_status_cache_path(header.path) {
+        if header.size > STATUS_CACHE_MAX_BYTES {
+            fail SnapshotError.CorruptArchive { msg: "status_cache exceeds maximum size: ${header.size}" }
+        }
+        st.status_cache_buf.clear()
+        st.status_cache_buf.reserve_u8(bounded_reserve_cap(header.size))
+        st.cur_kind = .StatusCache
+        return
+    }
+
+    if parse_appendvec_path_slot_impl(header.path) is .Some((label, file_id)) {
+        let seq = st.next_file_seq
+        st.next_file_seq += 1u64
+        st.appendvec_files += 1u64
+        st.scanner.reset()
+        st.cur_kind = .AppendVec { label, file_id, file_seq: seq }
+        return
+    }
+
+    st.cur_kind = .Ignore
+}
+
+priv fn PhaseASpillState.spill_record(
+    mut st: PhaseASpillState,
+    label: u64,
+    file_seq: u64,
+    rec_offset: u64,
+    write_version: u64,
+    pubkey: [u8],
+    lamports: u64,
+    owner: [u8],
+    exec_u8: u8,
+    rent_epoch: u64,
+    data: [u8],
+) needs { std.sys.Fs } fails { SnapshotError } {
+    let sh = ((pubkey[0].to_u64() << 2u64) | (pubkey[1].to_u64() >> 6u64)) & 1023u64
+    let rec_len = ACCT_SPILL_HDR_LEN + data.len()
+
+    // Large accounts (> 512 KiB) bypass the shard RAM buffer so no shard buffer ever balloons past 512 KiB!
+    if rec_len > SHARD_SPILL_BUF_CAP {
+        if !st.shard_bufs[sh].is_empty() {
+            st.emit_shard_chunk(sh, true)?
+        }
+        let hdr: [u8; 117] = [0u8; 117]
+        encode_spill_header_into(
+            mut hdr,
+            label,
+            write_version,
+            file_seq,
+            rec_offset,
+            pubkey,
+            lamports,
+            owner,
+            exec_u8,
+            rent_epoch,
+            data.len().to_u32(),
+        )
+        let n_sinks = st.lz4_sinks.len_linear()
+        if n_sinks == 0u64 {
+            st.fd_cache.append_shard_pair(sh, hdr, data)?
+        } else {
+            let pay_vec: Vec<u8> = if data.is_empty() { [] } else { std.slice.to_vec(data) }
+            let sv = st.lz4_sinks.view_linear()
+            if sv[sh % n_sinks].send(.LargePair { shard: sh, hdr, payload: move pay_vec }).is_err() {
+                fail SnapshotError.Io { msg: "Phase A LZ4 spill worker aborted unexpectedly" }
+            }
+        }
+        return
+    }
+
+    if !st.shard_bufs[sh].is_empty() && st.shard_bufs[sh].len() + rec_len > SHARD_SPILL_BUF_CAP {
+        st.emit_shard_chunk(sh, true)?
+    }
+    // Once a shard grows past 64 KiB, jump directly to exact `SHARD_SPILL_BUF_CAP` (512 KiB)
+    // to avoid power-of-2 doubling overshoot above 512 KiB while keeping small snapshots lightweight.
+    if st.shard_bufs[sh].cap() < SHARD_SPILL_BUF_CAP && st.shard_bufs[sh].len() + rec_len > 65_536u64 {
+        let grown = st.take_recycled_buf()
+        if !st.shard_bufs[sh].is_empty() {
+            grown.push_bytes(st.shard_bufs[sh].view_of())
+        }
+        st.shard_bufs[sh] = move grown
+    }
+    push_spill_record(
+        mut st.shard_bufs[sh],
+        label,
+        write_version,
+        file_seq,
+        rec_offset,
+        pubkey,
+        lamports,
+        owner,
+        exec_u8,
+        rent_epoch,
+        data,
+    )
+    if st.shard_bufs[sh].len() >= SHARD_SPILL_BUF_CAP {
+        st.emit_shard_chunk(sh, true)?
+    }
+}
+
+priv fn PhaseASpillState.on_entry_data(
+    mut st: PhaseASpillState,
+    data: [u8],
+) needs { std.sys.Fs } fails { SnapshotError } {
+    match st.cur_kind {
+        .Ignore => {}
+        .Version => {
+            if st.version_buf.len() + data.len() > MAX_VERSION_FILE_BYTES {
+                fail SnapshotError.CorruptArchive { msg: "snapshot version file overflow" }
+            }
+            st.version_buf.push_bytes(data)
+        }
+        .Manifest { .. } => {
+            if st.manifest_buf.len() + data.len() > bank.MAX_MANIFEST_BYTES {
+                fail SnapshotError.CorruptArchive { msg: "snapshot manifest overflow" }
+            }
+            st.manifest_buf.push_bytes(data)
+        }
+        .StatusCache => {
+            if st.status_cache_buf.len() + data.len() > STATUS_CACHE_MAX_BYTES {
+                fail SnapshotError.CorruptArchive { msg: "status_cache overflow" }
+            }
+            st.status_cache_buf.push_bytes(data)
+        }
+        .AppendVec { label, file_id: _, file_seq } => {
+            // Pull scanner out temporarily so emit closure can mutate `st.shard_bufs` and `st.fd_cache` cleanly.
+            let scanner = std.mem.replace(mut st.scanner, ZeroAllocAvScanner.new())
+            let res = try {
+                scanner.push_chunk(data) { rec_off, wv, pk, lamps, own, ex, rent, payload =>
+                    st.spill_record(label, file_seq, rec_off, wv, pk, lamps, own, ex, rent, payload)?
+                }?
+            }
+            st.scanner = move scanner
+            res?
+        }
+    }
+}
+
+priv fn PhaseASpillState.on_entry_end(mut st: PhaseASpillState) needs { std.sys.Fs } fails { SnapshotError } {
+    match st.cur_kind {
+        .Ignore => {}
+        .Version => { st.have_version = true }
+        .Manifest { .. } => {}
+        .StatusCache => { st.have_status_cache = true }
+        .AppendVec { label, file_id: _, file_seq } => {
+            let scanner = std.mem.replace(mut st.scanner, ZeroAllocAvScanner.new())
+            let res = try {
+                scanner.finish_entry { rec_off, wv, pk, lamps, own, ex, rent, payload =>
+                    st.spill_record(label, file_seq, rec_off, wv, pk, lamps, own, ex, rent, payload)?
+                }?
+            }
+            st.scanner = move scanner
+            res?
+        }
+    }
+    st.cur_kind = .Ignore
+}
+
+priv fn PhaseASpillState.flush_all_buffers(mut st: PhaseASpillState) needs { std.sys.Fs } fails { SnapshotError } {
+    for sh in 0u64..accounts.BASE_SHARDS {
+        if !st.shard_bufs[sh].is_empty() {
+            st.emit_shard_chunk(sh, false)?
+        }
+    }
+}
+
+priv fn feed_phase_a_tar_chunk(
+    mut tar: pack.TarStreamReader,
+    mut st: PhaseASpillState,
+    chunk: [u8],
+    mut trailing_after_eof: u64,
+) needs { std.sys.Fs } fails { SnapshotError } {
+    if tar.finished {
+        check_trailing_tar_pad(chunk, mut trailing_after_eof)?
+        return
+    }
+    let cursor: u64 = 0u64
+    loop {
+        let ev = tar.step(chunk, mut cursor) catch {
+            err => fail map_pack_error(err)
+        }
+        match ev {
+            .NeedMore => break
+            .EntryStart { header } => st.on_entry_start(header)?
+            .EntryData { from, to } => st.on_entry_data(chunk[from..to])?
+            .EntryEnd => st.on_entry_end()?
+            .Eof => {
+                if cursor < chunk.len() {
+                    check_trailing_tar_pad(chunk[cursor..], mut trailing_after_eof)?
+                }
+                break
+            }
+        }
+    }
+}
+
+priv linear struct PhaseAReaderArg {
+    archive_path: str
+    max_unpacked_bytes: u64
+    data_tx: std.sync.Sink<Result<Vec<u8>, SnapshotError>>
+    free_ch: std.sync.Channel<Vec<u8>>
+    abort_flag: std.sync.Shared<std.sync.Atomic<u32>>
+}
+
+priv fn release_phase_a_reader_arg(move arg: PhaseAReaderArg) {
+    let PhaseAReaderArg {
+        archive_path: _,
+        max_unpacked_bytes: _,
+        data_tx,
+        free_ch,
+        abort_flag,
+    } = move arg
+    data_tx.close()
+    data_tx.release()
+    free_ch.close()
+    free_ch.release()
+    std.sync.Shared.release_atomic(move abort_flag)
+}
+
+/// Producer thread for overlapped 2-thread Phase A: reads 4 MiB chunks from disk and decompresses
+/// into recycled 1 MiB buffers sent to the consumer (tar + AppendVec + 1,024-shard spill) thread.
+priv fn phase_a_reader_worker(move arg: PhaseAReaderArg) needs { std.sys.Fs } {
+    let PhaseAReaderArg {
+        archive_path,
+        max_unpacked_bytes,
+        data_tx,
+        free_ch,
+        abort_flag,
+    } = move arg
+    defer {
+        data_tx.close()
+        data_tx.release()
+        free_ch.close()
+        free_ch.release()
+        std.sync.Shared.release_atomic(move abort_flag)
+    }
+
+    let run_res = try {
+        let fd: std.os.Fd = std.sys.Fs.open(archive_path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+            e => fail io_to_snapshot_error("open snapshot archive", e)
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd) catch {
+            e => fail io_to_snapshot_error("stat snapshot archive", e)
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            fail SnapshotError.CorruptArchive { msg: "snapshot archive path is not a regular file: $archive_path" }
+        }
+        let file_len = st.len
+        if file_len == 0u64 {
+            fail SnapshotError.CorruptArchive { msg: "empty snapshot archive" }
+        }
+
+        let in_buf = std.bytes.Bytes.with_capacity(if file_len < FULL_READ_CHUNK_BYTES { file_len } else { FULL_READ_CHUNK_BYTES })
+        let first_want = if file_len < FULL_READ_CHUNK_BYTES { file_len } else { FULL_READ_CHUNK_BYTES }
+        let first_n = read_chunk_at(fd, 0u64, first_want, mut in_buf)?
+        if first_n == 0u64 {
+            fail SnapshotError.CorruptArchive { msg: "empty snapshot archive" }
+        }
+        let kind = detect_archive_compression(in_buf.view_of())?
+        let eff_max = effective_stream_unpack_limit(file_len, max_unpacked_bytes)
+        let total_unpacked: u64 = 0u64
+
+        match kind {
+            .Zstd => {
+                let zstd_win = effective_zstd_window(eff_max)
+                let opts = std.compress.zstd.DecodeOptions.strict_window(eff_max, zstd_win)
+                let dec = std.compress.zstd.Decoder.with_options(opts)
+                let file_off: u64 = 0u64
+                let have_first = true
+                let aborted = false
+
+                while file_off < file_len && !aborted {
+                    if (abort_flag.with { a => a.load(std.sync.Ordering.Acquire) != 0u32 }) {
+                        aborted = true
+                        break
+                    }
+                    let chunk_len: u64 = if have_first {
+                        have_first = false
+                        first_n
+                    } else {
+                        let want = if file_len - file_off > FULL_READ_CHUNK_BYTES { FULL_READ_CHUNK_BYTES } else { file_len - file_off }
+                        let n = read_chunk_at(fd, file_off, want, mut in_buf)?
+                        if n == 0u64 { break }
+                        n
+                    }
+                    let sub = in_buf.view_of()[0u64..chunk_len]
+                    let sub_pos: u64 = 0u64
+                    while sub_pos < chunk_len {
+                        if (abort_flag.with { a => a.load(std.sync.Ordering.Acquire) != 0u32 }) {
+                            aborted = true
+                            break
+                        }
+                        let out_buf: Vec<u8> = match (try free_ch.recv()) {
+                            .Ok(b) => move b,
+                            .Err(_) => {
+                                aborted = true
+                                break
+                            }
+                        }
+                        out_buf.clear()
+                        let (consumed, produced) = dec.push_bounded(sub[sub_pos..chunk_len], FULL_DECODE_BUF_BYTES, mut out_buf) catch {
+                            err => fail map_std_zstd_error(err, eff_max)
+                        }
+                        if produced > 0u64 {
+                            total_unpacked = std.u64.saturating_add(total_unpacked, produced)
+                            if total_unpacked > eff_max {
+                                fail SnapshotError.CorruptArchive {
+                                    msg: "decompressed zstd archive exceeded output limit $eff_max"
+                                }
+                            }
+                            if data_tx.send(.Ok(move out_buf)).is_err() {
+                                aborted = true
+                                break
+                            }
+                        } else {
+                            // Return unused buffer back if we consumed header/skippable bytes with 0 output.
+                            let _ = free_ch.try_send(move out_buf)
+                        }
+                        if consumed == 0u64 && produced == 0u64 {
+                            fail SnapshotError.CorruptArchive { msg: "zstd stream decoder made no progress" }
+                        }
+                        sub_pos += consumed
+                    }
+                    file_off += chunk_len
+                }
+
+                if !aborted {
+                    let tail: Vec<u8> = []
+                    let _ = dec.finish_reuse(mut tail) catch {
+                        err => fail map_std_zstd_error(err, eff_max)
+                    }
+                    if !tail.is_empty() {
+                        total_unpacked = std.u64.saturating_add(total_unpacked, tail.len())
+                        if total_unpacked > eff_max {
+                            fail SnapshotError.CorruptArchive {
+                                msg: "decompressed zstd archive exceeded output limit $eff_max"
+                            }
+                        }
+                        let _ = data_tx.send(.Ok(move tail))
+                    }
+                }
+            }
+            .Bzip2 => {
+                let bz2_cap = effective_bzip2_limit(eff_max)
+                if file_len > bz2_cap {
+                    fail SnapshotError.CorruptArchive { msg: "bzip2 snapshot archive exceeds supported bound $bz2_cap" }
+                }
+                let all_bz2: Vec<u8> = Vec.with_capacity_u8(file_len)
+                all_bz2.push_bytes(in_buf.view_of()[0u64..first_n])
+                let file_off = first_n
+                while file_off < file_len {
+                    let want = if file_len - file_off > FULL_READ_CHUNK_BYTES { FULL_READ_CHUNK_BYTES } else { file_len - file_off }
+                    let n = read_chunk_at(fd, file_off, want, mut in_buf)?
+                    if n == 0u64 { break }
+                    all_bz2.push_bytes(in_buf.view_of()[0u64..n])
+                    file_off += n
+                }
+                let unpacked = pack.bzip2_decompress(all_bz2.view_of(), bz2_cap) catch {
+                    err => fail map_pack_error(err)
+                }
+                if unpacked.len() > bz2_cap {
+                    fail SnapshotError.CorruptArchive { msg: "decompressed bzip2 archive exceeded output limit $bz2_cap" }
+                }
+                let pos: u64 = 0u64
+                let total = unpacked.len()
+                while pos < total {
+                    let end = if total - pos > FULL_DECODE_BUF_BYTES { pos + FULL_DECODE_BUF_BYTES } else { total }
+                    let out_buf: Vec<u8> = match (try free_ch.recv()) {
+                        .Ok(b) => move b,
+                        .Err(_) => break,
+                    }
+                    out_buf.clear()
+                    out_buf.push_bytes(unpacked.view_of()[pos..end])
+                    if data_tx.send(.Ok(move out_buf)).is_err() {
+                        break
+                    }
+                    pos = end
+                }
+            }
+            .RawTar => {
+                if file_len > max_unpacked_bytes {
+                    fail SnapshotError.CorruptArchive { msg: "raw tar archive exceeds maximum size $max_unpacked_bytes" }
+                }
+                let file_off: u64 = 0u64
+                let have_first = true
+                while file_off < file_len {
+                    if (abort_flag.with { a => a.load(std.sync.Ordering.Acquire) != 0u32 }) {
+                        break
+                    }
+                    let chunk_len: u64 = if have_first {
+                        have_first = false
+                        first_n
+                    } else {
+                        let want = if file_len - file_off > FULL_READ_CHUNK_BYTES { FULL_READ_CHUNK_BYTES } else { file_len - file_off }
+                        let n = read_chunk_at(fd, file_off, want, mut in_buf)?
+                        if n == 0u64 { break }
+                        n
+                    }
+                    let sub_pos: u64 = 0u64
+                    while sub_pos < chunk_len {
+                        let end = if chunk_len - sub_pos > FULL_DECODE_BUF_BYTES { sub_pos + FULL_DECODE_BUF_BYTES } else { chunk_len }
+                        let out_buf: Vec<u8> = match (try free_ch.recv()) {
+                            .Ok(b) => move b,
+                            .Err(_) => break,
+                        }
+                        out_buf.clear()
+                        out_buf.push_bytes(in_buf.view_of()[sub_pos..end])
+                        if data_tx.send(.Ok(move out_buf)).is_err() {
+                            break
+                        }
+                        sub_pos = end
+                    }
+                    file_off += chunk_len
+                }
+            }
+        }
+    }
+
+    if run_res is .Err(err) {
+        let _ = data_tx.send(.Err(move err))
+    }
+}
+
+priv fn run_phase_a_spill(
+    archive_path: str,
+    tmp_dir: str,
+    max_unpacked_bytes: u64,
+) -> PhaseAResult needs { std.sys.Fs } fails { SnapshotError } {
+    let st = PhaseASpillState.new(tmp_dir)
+    let tar = pack.TarStreamReader.new()
+    let trailing_after_eof: u64 = 0u64
+    let stream_res = try {
+        stream_archive_file_chunks(
+            archive_path,
+            FULL_READ_CHUNK_BYTES,
+            FULL_DECODE_BUF_BYTES,
+            max_unpacked_bytes,
+            { chunk => feed_phase_a_tar_chunk(mut tar, mut st, chunk, mut trailing_after_eof)? },
+        )?
+        tar.finish() catch {
+            err => fail map_pack_error(err)
+        }
+        st.flush_all_buffers()?
+    }
+
+    let PhaseASpillState {
+        cur_kind: _,
+        version_buf: _,
+        have_version: _,
+        manifest_buf,
+        manifest_path_slot,
+        status_cache_buf,
+        have_status_cache,
+        scanner,
+        appendvec_files: _,
+        next_file_seq: _,
+        shard_bufs,
+        fd_cache,
+        lz4_sinks,
+        free_buf_ch,
+    } = move st
+
+    // Always close all spill FDs and drop the 512 MiB shard write buffers immediately!
+    lz4_sinks.drain_with { move s => s.close(); s.release() }
+    match move free_buf_ch {
+        .Some(ch) => {
+            ch.close()
+            ch.release()
+        }
+        .None => {}
+    }
+    let (shard_spill_sizes, shard_raw_sizes, total_spill_bytes) = fd_cache.close_into_full_stats()
+    shard_bufs.clear()
+
+    stream_res?
+
+    let .Some(path_slot) = manifest_path_slot else {
+        fail SnapshotError.CorruptArchive { msg: "snapshot archive missing snapshots/<slot>/<slot> bank manifest" }
+    }
+    let manifest = bank.parse_manifest(manifest_buf.view_of()) catch {
+        err => fail map_bank_error(err)
+    }
+    if manifest.slot != path_slot {
+        fail SnapshotError.CorruptArchive {
+            msg: "manifest slot ${manifest.slot} does not match tar entry snapshots/$path_slot/$path_slot"
+        }
+    }
+    if have_status_cache {
+        let _sc = bank.parse_status_cache(status_cache_buf.view_of()) catch {
+            err => fail map_bank_error(err)
+        }
+    }
+
+    PhaseAResult {
+        manifest: move manifest,
+        records_parsed: scanner.records_parsed,
+        shard_spill_sizes: move shard_spill_sizes,
+        shard_raw_sizes: move shard_raw_sizes,
+        total_spill_bytes,
+    }
+}
+
+/// Multi-threaded Phase A entrypoint: overlaps zstd decompression on a dedicated reader thread
+/// with tar + AppendVec parsing + 1,024-shard spilling on the calling thread when `n_threads >= 2`,
+/// falling back cleanly to zero-copy single-thread `run_phase_a_spill` when `n_threads <= 1`.
+priv fn run_phase_a_spill_mt(
+    archive_path: str,
+    tmp_dir: str,
+    max_unpacked_bytes: u64,
+    n_threads: u64,
+) -> PhaseAResult needs { std.sys.Fs, std.sys.Threads } fails { SnapshotError } {
+    if n_threads <= 1u64 {
+        return run_phase_a_spill(archive_path, tmp_dir, max_unpacked_bytes)?
+    }
+
+    let data_ch = std.sync.Channel.new<Result<Vec<u8>, SnapshotError>>(PHASE_A_PIPE_SLOTS)
+    let free_ch = std.sync.Channel.new<Vec<u8>>(PHASE_A_PIPE_SLOTS)
+    let free_tx = free_ch.sink()
+    let abort_a = std.sync.Shared.new_atomic(0u32)
+
+    for _ in 0u64..PHASE_A_PIPE_SLOTS {
+        let _ = free_tx.try_send(Vec.with_capacity_u8(FULL_DECODE_BUF_BYTES))
+    }
+
+    let arg = PhaseAReaderArg {
+        archive_path: archive_path.clone(),
+        max_unpacked_bytes,
+        data_tx: data_ch.sink(),
+        free_ch: move free_ch,
+        abort_flag: abort_a.share(),
+    }
+    let opts = std.sys.Thread.Options { name: .Some("fl-zstd"), stack_bytes: .None }
+    let reader_thread: std.sys.Thread<()> = match std.sys.Thread.spawn(move arg, opts, { move a => phase_a_reader_worker(move a) }) {
+        .Ok(t) => move t,
+        .Err(std.sys.Thread.SpawnError { arg: returned, error: _ }) => {
+            release_phase_a_reader_arg(move returned)
+            free_tx.close()
+            free_tx.release()
+            data_ch.close()
+            data_ch.release()
+            std.sync.Shared.release_atomic(move abort_a)
+            // Graceful fallback to single-threaded Phase A if thread spawn failed.
+            return run_phase_a_spill(archive_path, tmp_dir, max_unpacked_bytes)?
+        }
+    }
+
+    // Spawn 4 parallel LZ4 compressor + spill-writer workers (disjoint 256-shard stripes) so Phase A
+    // never stalls on single-threaded LZ4 compression!
+    let safe_total_fds = detect_safe_spill_fd_cap(accounts.BASE_SHARDS, SHARD_SPILL_MAX_OPEN_FDS)
+    let per_worker_fds = if safe_total_fds >= PHASE_A_LZ4_WORKERS * 8u64 {
+        safe_total_fds / PHASE_A_LZ4_WORKERS
+    } else {
+        8u64
+    }
+    let free_buf_ch = std.sync.Channel.new<Vec<u8>>(PHASE_A_LZ4_WORKERS * PHASE_A_LZ4_CHAN_SLOTS)
+    let free_buf_tx = free_buf_ch.sink()
+    let lz4_sinks: Vec<std.sync.Sink<PhaseASpillJob>> = Vec.new_linear<std.sync.Sink<PhaseASpillJob>>()
+    let lz4_threads: Vec<std.sys.Thread<PhaseALz4WorkerOut>> = Vec.new_linear<std.sys.Thread<PhaseALz4WorkerOut>>()
+    let lz4_spawn_ok = true
+    for lw in 0u64..PHASE_A_LZ4_WORKERS {
+        let jch = std.sync.Channel.new<PhaseASpillJob>(PHASE_A_LZ4_CHAN_SLOTS)
+        let jtx = jch.sink()
+        let warg = PhaseALz4WorkerArg {
+            tmp_dir: tmp_dir.clone(),
+            max_open_fds: per_worker_fds,
+            job_ch: move jch,
+            free_tx: free_buf_tx.share(),
+            abort_flag: abort_a.share(),
+        }
+        let wopts = std.sys.Thread.Options { name: .Some("fl-lz4-$lw"), stack_bytes: .None }
+        match std.sys.Thread.spawn(move warg, wopts, { move a => phase_a_lz4_worker(move a) }) {
+            .Ok(t) => {
+                lz4_sinks.push_linear(move jtx)
+                lz4_threads.push_linear(move t)
+            }
+            .Err(std.sys.Thread.SpawnError { arg: returned, error: _ }) => {
+                release_phase_a_lz4_arg(move returned)
+                jtx.close()
+                jtx.release()
+                lz4_spawn_ok = false
+                break
+            }
+        }
+    }
+    free_buf_tx.release()
+
+    let used_parallel_lz4 = lz4_spawn_ok && lz4_sinks.len_linear() == PHASE_A_LZ4_WORKERS
+    let st = if used_parallel_lz4 {
+        PhaseASpillState.new_parallel(tmp_dir, move lz4_sinks, move free_buf_ch)
+    } else {
+        lz4_sinks.drain_with { move s => s.close(); s.release() }
+        let old_threads = std.mem.replace(mut lz4_threads, Vec.new_linear<std.sys.Thread<PhaseALz4WorkerOut>>())
+        old_threads.drain_with { move t => let _ = t.join() }
+        free_buf_ch.close()
+        free_buf_ch.release()
+        PhaseASpillState.new(tmp_dir)
+    }
+    let tar = pack.TarStreamReader.new()
+    let trailing_after_eof: u64 = 0u64
+
+    let stream_res = try {
+        loop {
+            let msg_res = try data_ch.recv()
+            match move msg_res {
+                .Err(_) => break,
+                .Ok(item) => {
+                    match move item {
+                        .Err(err) => fail err,
+                        .Ok(chunk_vec) => {
+                            let feed_res = try {
+                                feed_phase_a_tar_chunk(mut tar, mut st, chunk_vec.view_of(), mut trailing_after_eof)?
+                            }
+                            if feed_res is .Err(err) {
+                                abort_a.with { a => a.store(1u32, std.sync.Ordering.Release) }
+                                free_tx.close()
+                                data_ch.close()
+                                fail err
+                            }
+                            if chunk_vec.cap() <= FULL_DECODE_BUF_BYTES * 2u64 {
+                                let _ = free_tx.try_send(move chunk_vec)
+                            } else {
+                                let _ = free_tx.try_send(Vec.with_capacity_u8(FULL_DECODE_BUF_BYTES))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tar.finish() catch {
+            err => fail map_pack_error(err)
+        }
+        st.flush_all_buffers()?
+    }
+
+    abort_a.with { a => a.store(1u32, std.sync.Ordering.Release) }
+    free_tx.close()
+    data_ch.close()
+    reader_thread.join()
+    free_tx.release()
+    data_ch.release()
+    std.sync.Shared.release_atomic(move abort_a)
+
+    let PhaseASpillState {
+        cur_kind: _,
+        version_buf: _,
+        have_version: _,
+        manifest_buf,
+        manifest_path_slot,
+        status_cache_buf,
+        have_status_cache,
+        scanner,
+        appendvec_files: _,
+        next_file_seq: _,
+        shard_bufs,
+        fd_cache,
+        lz4_sinks,
+        free_buf_ch,
+    } = move st
+
+    // Close LZ4 job sinks so parallel spill writers drain remaining chunks and exit cleanly.
+    lz4_sinks.drain_with { move s => s.close(); s.release() }
+    shard_bufs.clear()
+    let (shard_spill_sizes, shard_raw_sizes, total_spill_bytes) = if used_parallel_lz4 {
+        let _ = fd_cache.close_into_stats()
+        let agg_disk: Vec<u64> = Vec.filled<u64>(accounts.BASE_SHARDS, 0u64)
+        let agg_raw: Vec<u64> = Vec.filled<u64>(accounts.BASE_SHARDS, 0u64)
+        let agg_total: u64 = 0u64
+        let lz4_err: Option<SnapshotError> = .None
+        lz4_threads.drain_with { move t =>
+            let out = t.join()
+            if out.err is .Some(e) && lz4_err.is_none() {
+                lz4_err = .Some(move e)
+            }
+            for sh in 0u64..accounts.BASE_SHARDS {
+                agg_disk[sh] += out.shard_bytes[sh]
+                agg_raw[sh] += out.shard_raw_bytes[sh]
+            }
+            agg_total += out.total_bytes
+        }
+        match move free_buf_ch {
+            .Some(ch) => {
+                ch.close()
+                ch.release()
+            }
+            .None => {}
+        }
+        if lz4_err is .Some(e) {
+            if stream_res is .Err(se) {
+                fail se
+            }
+            fail e
+        }
+        (move agg_disk, move agg_raw, agg_total)
+    } else {
+        lz4_threads.drain_with { move t => let _ = t.join() }
+        match move free_buf_ch {
+            .Some(ch) => {
+                ch.close()
+                ch.release()
+            }
+            .None => {}
+        }
+        fd_cache.close_into_full_stats()
+    }
+
+    stream_res?
+
+    let .Some(path_slot) = manifest_path_slot else {
+        fail SnapshotError.CorruptArchive { msg: "snapshot archive missing snapshots/<slot>/<slot> bank manifest" }
+    }
+    let manifest = bank.parse_manifest(manifest_buf.view_of()) catch {
+        err => fail map_bank_error(err)
+    }
+    if manifest.slot != path_slot {
+        fail SnapshotError.CorruptArchive {
+            msg: "manifest slot ${manifest.slot} does not match tar entry snapshots/$path_slot/$path_slot"
+        }
+    }
+    if have_status_cache {
+        let _sc = bank.parse_status_cache(status_cache_buf.view_of()) catch {
+            err => fail map_bank_error(err)
+        }
+    }
+
+    PhaseAResult {
+        manifest: move manifest,
+        records_parsed: scanner.records_parsed,
+        shard_spill_sizes: move shard_spill_sizes,
+        shard_raw_sizes: move shard_raw_sizes,
+        total_spill_bytes,
+    }
+}
+
+// ============================================================================
+// Phase B: Shared 320-Bucket Index Spill Writer + Parallel 1,024-Shard Workers
+// ============================================================================
+
+/// 8-byte magic + 8-byte `raw_bytes` LE header for LZ4-framed index spills (`"BSISLZ4\0"`).
+priv const IDX_SPILL_LZ4_MAGIC: [u8; 8] = [66u8, 83u8, 73u8, 83u8, 76u8, 90u8, 52u8, 0u8]
+priv const IDX_SPILL_LZ4_HDR_LEN: u64 = 16u64
+
+priv struct IdxSpillBucket {
+    path: str
+    compress_lz4: bool
+    created: bool
+    file_off: u64
+    raw_bytes: u64
+    buf: Vec<u8>
+}
+
+priv fn IdxSpillBucket.new(move path: str, compress_lz4: bool) -> IdxSpillBucket {
+    IdxSpillBucket {
+        path: move path,
+        compress_lz4,
+        created: false,
+        file_off: 0u64,
+        raw_bytes: 0u64,
+        buf: [],
+    }
+}
+
+/// Encodes `raw` into one framed LZ4 block (`[flag: u8][stored_len: u32 LE][payload]`) inside `out`.
+priv fn encode_spill_lz4_frame(raw: [u8], mut out: Vec<u8>) {
+    out.clear()
+    let fh: [u8; 5] = [SPILL_FRAME_LZ4, 0u8, 0u8, 0u8, 0u8]
+    out.push_bytes(fh)
+    pack.lz4_compress_prepended_into(raw, mut out)
+    let comp_len = out.len() - SPILL_FRAME_HDR_LEN
+    if comp_len < raw.len() {
+        let cl32 = comp_len.to_u32()
+        out[1] = (cl32 & 0xffu32).to_u8()
+        out[2] = ((cl32 >> 8u32) & 0xffu32).to_u8()
+        out[3] = ((cl32 >> 16u32) & 0xffu32).to_u8()
+        out[4] = ((cl32 >> 24u32) & 0xffu32).to_u8()
+    } else {
+        out.clear()
+        let rh: [u8; 5] = [SPILL_FRAME_RAW, 0u8, 0u8, 0u8, 0u8]
+        std.bytes.store_u32_le_slice(mut rh, 1u64, raw.len().to_u32())
+        out.push_bytes(rh)
+        out.push_bytes(raw)
+    }
+}
+
+priv fn write_idx_spill_at_offset(
+    path: str,
+    offset: u64,
+    bytes: [u8],
+    cur_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+    peak_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Fs } fails { SnapshotError } {
+    if bytes.is_empty() {
+        return
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow) catch {
+        e => fail io_to_snapshot_error("open index spill", e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    write_all_at(fd, offset, bytes)?
+    add_tmp_bytes(cur_tmp, peak_tmp, bytes.len().to_i64())
+}
+
+/// Ensures the spill file exists and is truncated to 0 once on first flush (under bucket mutex).
+/// For LZ4-framed spills, writes the 16-byte placeholder header (`"BSISLZ4\0"` + `0u64`).
+priv fn IdxSpillBucket.ensure_created(
+    mut b: IdxSpillBucket,
+    cur_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+    peak_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Fs } fails { SnapshotError } {
+    if b.created {
+        return
+    }
+    let fd = std.sys.Fs.open(b.path, std.sys.OpenHow.ReadWriteCreateNoFollow) catch {
+        e => fail io_to_snapshot_error("create index spill", e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, 0u64) catch {
+        e => fail io_to_snapshot_error("truncate index spill", e)
+    }
+    if b.compress_lz4 {
+        let hdr: [u8; 16] = [
+            IDX_SPILL_LZ4_MAGIC[0], IDX_SPILL_LZ4_MAGIC[1], IDX_SPILL_LZ4_MAGIC[2], IDX_SPILL_LZ4_MAGIC[3],
+            IDX_SPILL_LZ4_MAGIC[4], IDX_SPILL_LZ4_MAGIC[5], IDX_SPILL_LZ4_MAGIC[6], IDX_SPILL_LZ4_MAGIC[7],
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        write_all_at(fd, 0u64, hdr)?
+        b.file_off = IDX_SPILL_LZ4_HDR_LEN
+        add_tmp_bytes(cur_tmp, peak_tmp, IDX_SPILL_LZ4_HDR_LEN.to_i64())
+    }
+    b.created = true
+}
+
+/// Reserves `frame_len` bytes at the end of an LZ4-framed index spill under the bucket mutex so
+/// compression AND `pwrite` both run completely OUTSIDE the mutex in parallel!
+priv fn IdxSpillBucket.reserve_framed_write(
+    mut b: IdxSpillBucket,
+    frame_len: u64,
+    cur_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+    peak_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> u64 needs { std.sys.Fs } fails { SnapshotError } {
+    b.ensure_created(cur_tmp, peak_tmp)?
+    let off = b.file_off
+    b.file_off += frame_len
+    off
+}
+
+/// Stages `data` into `b.buf` under the bucket mutex and returns any full chunk
+/// `(path, compress_lz4, write_off_if_raw, bytes)` to be compressed/written OUTSIDE the mutex!
+priv fn IdxSpillBucket.stage_append(
+    mut b: IdxSpillBucket,
+    data: [u8],
+    cur_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+    peak_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Option<(str, bool, u64, Vec<u8>)> needs { std.sys.Fs } fails { SnapshotError } {
+    if data.is_empty() {
+        return .None
+    }
+    b.raw_bytes += data.len()
+    if !b.buf.is_empty() && b.buf.len() + data.len() > IDX_SHARED_BUF_CAP {
+        let pending = std.mem.take(mut b.buf)
+        b.buf = Vec.with_capacity_u8(IDX_SHARED_BUF_CAP)
+        b.buf.push_bytes(data)
+        if b.compress_lz4 {
+            return .Some((b.path.clone(), true, 0u64, move pending))
+        }
+        b.ensure_created(cur_tmp, peak_tmp)?
+        let write_off = b.file_off
+        b.file_off += pending.len()
+        return .Some((b.path.clone(), false, write_off, move pending))
+    }
+    if b.buf.is_empty() {
+        b.buf.reserve_u8(if data.len() > IDX_SHARED_BUF_CAP { data.len() } else { IDX_SHARED_BUF_CAP })
+    }
+    b.buf.push_bytes(data)
+    if b.buf.len() >= IDX_SHARED_BUF_CAP {
+        let pending = std.mem.take(mut b.buf)
+        if b.compress_lz4 {
+            return .Some((b.path.clone(), true, 0u64, move pending))
+        }
+        b.ensure_created(cur_tmp, peak_tmp)?
+        let write_off = b.file_off
+        b.file_off += pending.len()
+        return .Some((b.path.clone(), false, write_off, move pending))
+    }
+    .None
+}
+
+/// Flushes final bytes, patches the 16-byte LZ4 header `raw_bytes` if framed, frees buffer,
+/// and returns `(disk_bytes, raw_bytes)`.
+priv fn IdxSpillBucket.flush_and_free(
+    mut b: IdxSpillBucket,
+    cur_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+    peak_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> (u64, u64) needs { std.sys.Fs } fails { SnapshotError } {
+    if !b.buf.is_empty() {
+        b.ensure_created(cur_tmp, peak_tmp)?
+        let pending = std.mem.take(mut b.buf)
+        if b.compress_lz4 {
+            let frame: Vec<u8> = Vec.with_capacity_u8(pending.len() + 32u64)
+            encode_spill_lz4_frame(pending.view_of(), mut frame)
+            let write_off = b.file_off
+            b.file_off += frame.len()
+            write_idx_spill_at_offset(b.path, write_off, frame.view_of(), cur_tmp, peak_tmp)?
+        } else {
+            let write_off = b.file_off
+            b.file_off += pending.len()
+            write_idx_spill_at_offset(b.path, write_off, pending.view_of(), cur_tmp, peak_tmp)?
+        }
+    }
+    if b.compress_lz4 && b.created {
+        let fd = std.sys.Fs.open(b.path, std.sys.OpenHow.ReadWriteCreateNoFollow) catch {
+            e => fail io_to_snapshot_error("open index spill header patch", e)
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let raw_le: [u8; 8] = [0u8; 8]
+        std.bytes.store_u64_le_slice(mut raw_le, 0u64, b.raw_bytes)
+        write_all_at(fd, 8u64, raw_le)?
+    }
+    b.buf = []
+    (b.file_off, b.raw_bytes)
+}
+
+/// Per-worker local batcher (16 KiB per bucket) eliminating mutex contention on hot keys
+/// such as `SPL_TOKEN_PROGRAM_ID` or multi-million-holder mints.
+priv struct LocalIdxBatcher {
+    enabled: bool
+    bufs: Vec<Vec<u8>>
+    lz4_scratch: Vec<u8>
+}
+
+priv fn LocalIdxBatcher.new(enabled: bool) -> LocalIdxBatcher {
+    let bufs: Vec<Vec<u8>> = if enabled {
+        let v: Vec<Vec<u8>> = Vec.with_capacity(IDX_TOTAL_BUCKETS)
+        for _ in 0u64..IDX_TOTAL_BUCKETS {
+            v.push([])
+        }
+        move v
+    } else {
+        []
+    }
+    let lz4_scratch: Vec<u8> = if enabled { Vec.with_capacity_u8(IDX_SHARED_BUF_CAP + 4096u64) } else { [] }
+    LocalIdxBatcher { enabled, bufs: move bufs, lz4_scratch: move lz4_scratch }
+}
+
+priv fn LocalIdxBatcher.flush_bucket(
+    mut lb: LocalIdxBatcher,
+    bucket_id: u64,
+    shared_buckets: [std.sync.Shared<std.sync.Mutex<IdxSpillBucket>>],
+    cur_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+    peak_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Fs } fails { SnapshotError } {
+    if lb.bufs[bucket_id].is_empty() {
+        return
+    }
+    let slice = lb.bufs[bucket_id].view_of()
+    let stage_res: Result<Option<(str, bool, u64, Vec<u8>)>, SnapshotError> = shared_buckets[bucket_id].with_mutex { mut b =>
+        try b.stage_append(slice, cur_tmp, peak_tmp)
+    }
+    lb.bufs[bucket_id].clear()
+    let flush_opt = stage_res?
+    if flush_opt is .Some((path, is_lz4, raw_off, pending)) {
+        if is_lz4 {
+            // Compress 256 KiB chunk in parallel completely OUTSIDE the bucket mutex!
+            encode_spill_lz4_frame(pending.view_of(), mut lb.lz4_scratch)
+            let frame_len = lb.lz4_scratch.len()
+            let off_res: Result<u64, SnapshotError> = shared_buckets[bucket_id].with_mutex { mut b =>
+                try b.reserve_framed_write(frame_len, cur_tmp, peak_tmp)
+            }
+            let write_off = off_res?
+            write_idx_spill_at_offset(path, write_off, lb.lz4_scratch.view_of(), cur_tmp, peak_tmp)?
+        } else {
+            write_idx_spill_at_offset(path, raw_off, pending.view_of(), cur_tmp, peak_tmp)?
+        }
+    }
+}
+
+/// Emits a 40-byte prefix index spill record: `list_key[32] || prefix8_u64_le[8]`.
+@inline(always)
+priv fn LocalIdxBatcher.push_prefix(
+    mut lb: LocalIdxBatcher,
+    family: u8,
+    list_key: codec.Key,
+    prefix8: u64,
+    shared_buckets: [std.sync.Shared<std.sync.Mutex<IdxSpillBucket>>],
+    cur_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+    peak_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Fs } fails { SnapshotError } {
+    let bucket_id = family.to_u64() * index.INDEX_SHARDS + (list_key.bytes[0] >> 2u8).to_u64()
+    if !lb.bufs[bucket_id].is_empty() && lb.bufs[bucket_id].len() + 40u64 > IDX_LOCAL_BATCH_CAP {
+        lb.flush_bucket(bucket_id, shared_buckets, cur_tmp, peak_tmp)?
+    }
+    let rec: [u8; 40] = [0u8; 40]
+    std.bytes.store_u64_le_slice(mut rec, 0u64, std.bytes.load_u64_le(list_key.bytes, 0u64))
+    std.bytes.store_u64_le_slice(mut rec, 8u64, std.bytes.load_u64_le(list_key.bytes, 8u64))
+    std.bytes.store_u64_le_slice(mut rec, 16u64, std.bytes.load_u64_le(list_key.bytes, 16u64))
+    std.bytes.store_u64_le_slice(mut rec, 24u64, std.bytes.load_u64_le(list_key.bytes, 24u64))
+    std.bytes.store_u64_le_slice(mut rec, 32u64, prefix8)
+    lb.bufs[bucket_id].push_bytes(rec)
+    if lb.bufs[bucket_id].len() >= IDX_LOCAL_BATCH_CAP {
+        lb.flush_bucket(bucket_id, shared_buckets, cur_tmp, peak_tmp)?
+    }
+}
+
+/// Emits a 48-byte mint-holder index spill record: `mint[32] || amount_u64_le[8] || prefix8_u64_le[8]`.
+@inline(always)
+priv fn LocalIdxBatcher.push_mint(
+    mut lb: LocalIdxBatcher,
+    mint: codec.Key,
+    amount: u64,
+    prefix8: u64,
+    shared_buckets: [std.sync.Shared<std.sync.Mutex<IdxSpillBucket>>],
+    cur_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+    peak_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Fs } fails { SnapshotError } {
+    let bucket_id = index.INDEX_FAMILY_MINT.to_u64() * index.INDEX_SHARDS + (mint.bytes[0] >> 2u8).to_u64()
+    if !lb.bufs[bucket_id].is_empty() && lb.bufs[bucket_id].len() + 48u64 > IDX_LOCAL_BATCH_CAP {
+        lb.flush_bucket(bucket_id, shared_buckets, cur_tmp, peak_tmp)?
+    }
+    let rec: [u8; 48] = [0u8; 48]
+    std.bytes.store_u64_le_slice(mut rec, 0u64, std.bytes.load_u64_le(mint.bytes, 0u64))
+    std.bytes.store_u64_le_slice(mut rec, 8u64, std.bytes.load_u64_le(mint.bytes, 8u64))
+    std.bytes.store_u64_le_slice(mut rec, 16u64, std.bytes.load_u64_le(mint.bytes, 16u64))
+    std.bytes.store_u64_le_slice(mut rec, 24u64, std.bytes.load_u64_le(mint.bytes, 24u64))
+    std.bytes.store_u64_le_slice(mut rec, 32u64, amount)
+    std.bytes.store_u64_le_slice(mut rec, 40u64, prefix8)
+    lb.bufs[bucket_id].push_bytes(rec)
+    if lb.bufs[bucket_id].len() >= IDX_LOCAL_BATCH_CAP {
+        lb.flush_bucket(bucket_id, shared_buckets, cur_tmp, peak_tmp)?
+    }
+}
+
+/// Emits the exact same index contributions as `index/lib.blood::apply_account_contribution`.
+priv fn LocalIdxBatcher.emit_account(
+    mut lb: LocalIdxBatcher,
+    key: codec.Key,
+    owner: codec.Key,
+    data: [u8],
+    shared_buckets: [std.sync.Shared<std.sync.Mutex<IdxSpillBucket>>],
+    cur_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+    peak_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Fs } fails { SnapshotError } {
+    if !lb.enabled {
+        return
+    }
+    if owner == codec.SYSTEM_PROGRAM_ID {
+        return
+    }
+    let p8 = index.key_prefix8(key)
+    lb.push_prefix(index.INDEX_FAMILY_PROGRAM, owner, p8, shared_buckets, cur_tmp, peak_tmp)?
+    // SPL Token / Token-2022 are NOT in the 17 fixed-offset field programs; fast-path skips
+    // 17 32-byte key comparisons on 61%+ of mainnet accounts!
+    if owner == codec.SPL_TOKEN_PROGRAM_ID || owner == codec.TOKEN_2022_PROGRAM_ID {
+        if codec.parse_token_account_meta(owner, data) is .Some(meta) {
+            lb.push_prefix(index.INDEX_FAMILY_OWNER, meta.owner, p8, shared_buckets, cur_tmp, peak_tmp)?
+            lb.push_mint(meta.mint, meta.amount, p8, shared_buckets, cur_tmp, peak_tmp)?
+            if meta.delegate is .Some(del) {
+                lb.push_prefix(index.INDEX_FAMILY_DELEGATE, del, p8, shared_buckets, cur_tmp, peak_tmp)?
+            }
+        }
+        return
+    }
+    let fkeys = index.field_list_keys_for_account(owner, data)
+    for fk in fkeys {
+        lb.push_prefix(index.INDEX_FAMILY_FIELDS, fk, p8, shared_buckets, cur_tmp, peak_tmp)?
+    }
+}
+
+priv fn LocalIdxBatcher.flush_all(
+    mut lb: LocalIdxBatcher,
+    shared_buckets: [std.sync.Shared<std.sync.Mutex<IdxSpillBucket>>],
+    cur_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+    peak_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Fs } fails { SnapshotError } {
+    if !lb.enabled {
+        return
+    }
+    for i in 0u64..IDX_TOTAL_BUCKETS {
+        lb.flush_bucket(i, shared_buckets, cur_tmp, peak_tmp)?
+    }
+}
+
+priv linear struct PhaseBWorkerArg {
+    store_dir: str
+    tmp_dir: str
+    manifest_slot: u64
+    ext_sort_threshold: u64
+    ext_run_bytes: u64
+    phase_b_budget_mib: u64
+    next_gens: Vec<u64>
+    shard_spill_sizes: Vec<u64>
+    shard_raw_sizes: Vec<u64>
+    build_indexes: bool
+    next_shard: std.sync.Shared<std.sync.Atomic<u64>>
+    abort_flag: std.sync.Shared<std.sync.Atomic<u32>>
+    cur_tmp: std.sync.Shared<std.sync.Atomic<u64>>
+    peak_tmp: std.sync.Shared<std.sync.Atomic<u64>>
+    idx_buckets: Vec<std.sync.Shared<std.sync.Mutex<IdxSpillBucket>>>
+    mem_sem: std.sync.Shared<std.sync.Semaphore>
+    unlink_tx: std.sync.Sink<str>
+}
+
+priv fn release_phase_b_arg(move arg: PhaseBWorkerArg) {
+    let PhaseBWorkerArg {
+        store_dir: _,
+        tmp_dir: _,
+        manifest_slot: _,
+        ext_sort_threshold: _,
+        ext_run_bytes: _,
+        phase_b_budget_mib: _,
+        next_gens: _,
+        shard_spill_sizes: _,
+        shard_raw_sizes: _,
+        build_indexes: _,
+        next_shard,
+        abort_flag,
+        cur_tmp,
+        peak_tmp,
+        idx_buckets,
+        mem_sem,
+        unlink_tx,
+    } = move arg
+    std.sync.Shared.release_atomic(move next_shard)
+    std.sync.Shared.release_atomic(move abort_flag)
+    std.sync.Shared.release_atomic(move cur_tmp)
+    std.sync.Shared.release_atomic(move peak_tmp)
+    idx_buckets.drain_with { move b => std.sync.Shared.release_mutex(move b) }
+    std.sync.Shared.release(move mem_sem)
+    unlink_tx.release()
+}
+
+priv fn phase_b_permits_for_shard(
+    raw_sz: u64,
+    ext_sort_threshold: u64,
+    ext_run_bytes: u64,
+    budget_mib: u64,
+) -> u64 {
+    let working = if raw_sz > ext_sort_threshold { ext_run_bytes + 4_194_304u64 } else { raw_sz }
+    // Account for `raw_buf` + `idx_buf` (~18%) + 2 MiB streaming read/write scratch.
+    let est_bytes = working + (working / 4u64) + 2_097_152u64
+    let permits = (est_bytes + 1_048_575u64) / 1_048_576u64
+    let cap = if budget_mib == 0u64 { PHASE_B_RAM_BUDGET_MIB } else { budget_mib }
+    if permits == 0u64 {
+        1u64
+    } else if permits > cap {
+        cap
+    } else {
+        permits
+    }
+}
+
+priv fn async_unlink_reaper_worker(move ch: std.sync.Channel<str>) needs { std.sys.Fs } {
+    defer ch.release()
+    loop {
+        match (try ch.recv()) {
+            .Ok(path) => remove_file_quiet(path),
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn enqueue_or_remove_spill(tx: std.sync.Sink<str>, path: str) needs { std.sys.Fs } {
+    if tx.try_send(path.clone()).is_err() {
+        remove_file_quiet(path)
+    }
+}
+
+priv struct PhaseBWorkerOut {
+    built_shards: Vec<(u64, Option<accounts.BaseShardMeta>)>
+    partial_lt: hash.LtHash
+    total_lamports: u64
+    accounts_loaded: u64
+    tombstones_dropped: u64
+    err: Option<SnapshotError>
+}
+
+priv fn phase_b_worker(move arg: PhaseBWorkerArg) -> PhaseBWorkerOut needs { std.sys.Fs } {
+    let PhaseBWorkerArg {
+        store_dir,
+        tmp_dir,
+        manifest_slot,
+        ext_sort_threshold,
+        ext_run_bytes,
+        phase_b_budget_mib,
+        next_gens,
+        shard_spill_sizes,
+        shard_raw_sizes,
+        build_indexes,
+        next_shard,
+        abort_flag,
+        cur_tmp,
+        peak_tmp,
+        idx_buckets,
+        mem_sem,
+        unlink_tx,
+    } = move arg
+    defer std.sync.Shared.release_atomic(move next_shard)
+    defer std.sync.Shared.release_atomic(move abort_flag)
+    defer std.sync.Shared.release_atomic(move cur_tmp)
+    defer std.sync.Shared.release_atomic(move peak_tmp)
+    defer idx_buckets.drain_with { move b => std.sync.Shared.release_mutex(move b) }
+    defer std.sync.Shared.release(move mem_sem)
+    defer unlink_tx.release()
+
+    let built_shards: Vec<(u64, Option<accounts.BaseShardMeta>)> = []
+    let partial_lt = hash.LtHash.identity()
+    let total_lamports: u64 = 0u64
+    let accounts_loaded: u64 = 0u64
+    let tombstones_dropped: u64 = 0u64
+    let first_err: Option<SnapshotError> = .None
+
+    let raw_buf: Vec<u8> = []
+    let idx_buf: Vec<SpillRecIdx> = []
+    let local_idx = LocalIdxBatcher.new(build_indexes)
+
+    loop {
+        if (abort_flag.with { a => a.load(std.sync.Ordering.Acquire) != 0u32 }) {
+            break
+        }
+        let sh_idx = next_shard.with { a => a.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+        if sh_idx >= accounts.BASE_SHARDS {
+            break
+        }
+        // Reverse order (1023 -> 0) avoids colliding with ext4 background writeback of earliest spills.
+        let sh = (accounts.BASE_SHARDS - 1u64) - sh_idx
+        let file_len = shard_spill_sizes[sh]
+        if file_len == 0u64 {
+            built_shards.push((sh, .None))
+            continue
+        }
+
+        let spill_path = acct_spill_path(tmp_dir, sh)
+        let raw_sz = shard_raw_sizes[sh]
+        let b_permits = phase_b_permits_for_shard(raw_sz, ext_sort_threshold, ext_run_bytes, phase_b_budget_mib)
+        mem_sem.with { s => s.acquire(b_permits) }
+        let sh_res = try {
+            let writer = accounts.BaseShardStreamWriter.create(
+                store_dir,
+                sh,
+                next_gens[sh],
+                manifest_slot,
+                0u64,
+                0u64,
+            ) catch {
+                e => fail map_accounts_error(e)
+            }
+
+            let run_tag = "s${accounts.format_u64_padded(sh, 4u64)}"
+            let scan_res = try {
+                process_spill_file_sorted_winners_with_raw_hint(
+                    spill_path,
+                    file_len,
+                    raw_sz,
+                    tmp_dir,
+                    run_tag,
+                    ext_sort_threshold,
+                    ext_run_bytes,
+                    mut raw_buf,
+                    mut idx_buf,
+                    { delta => add_tmp_bytes(cur_tmp, peak_tmp, delta) },
+                    { key, lamports, owner, executable, rent_epoch, data_slice =>
+                        if lamports == 0u64 {
+                            tombstones_dropped += 1u64
+                            return
+                        }
+                        let .Some(next_lamps) = checked_add_u64(total_lamports, lamports) else {
+                            fail SnapshotError.CorruptArchive { msg: "snapshot account lamports sum overflowed u64" }
+                        }
+                        total_lamports = next_lamps
+                        accounts_loaded += 1u64
+                        partial_lt.add_account(key.bytes, owner.bytes, lamports, executable, data_slice)
+                        if build_indexes {
+                            local_idx.emit_account(key, owner, data_slice, idx_buckets.view_linear(), cur_tmp, peak_tmp)?
+                        }
+                        let data_vec: Vec<u8> = if data_slice.is_empty() {
+                            []
+                        } else {
+                            std.slice.to_vec(data_slice)
+                        }
+                        let acct = codec.StoredAccount {
+                            lamports,
+                            owner,
+                            executable,
+                            rent_epoch,
+                            data: move data_vec,
+                        }
+                        writer.push_row(key, move acct) catch {
+                            e => fail map_accounts_error(e)
+                        }
+                    },
+                )?
+            }
+
+            match scan_res {
+                .Ok(_) => {
+                    let meta_opt = writer.finish_bulk(false) catch {
+                        e => fail map_accounts_error(e)
+                    }
+                    built_shards.push((sh, move meta_opt))
+                }
+                .Err(err) => {
+                    writer.abort()
+                    fail err
+                }
+            }
+        }
+
+        // Release large buffers BEFORE returning RAM semaphore permits so waiting workers
+        // cannot overlap their allocations with this worker's idle `raw_buf`!
+        if raw_buf.cap() > 8_388_608u64 {
+            raw_buf = []
+        } else {
+            raw_buf.clear()
+        }
+        if idx_buf.cap() > 65_536u64 {
+            idx_buf = []
+        } else {
+            idx_buf.clear()
+        }
+        mem_sem.with { s => s.release(b_permits) }
+
+        // Hand off processed account spill unlink to async reaper so compute workers never stall in D:unlink!
+        enqueue_or_remove_spill(unlink_tx, spill_path)
+        add_tmp_bytes(cur_tmp, peak_tmp, -(file_len.to_i64()))
+
+        if sh_res is .Err(err) {
+            abort_flag.with { a => a.store(1u32, std.sync.Ordering.Release) }
+            first_err = .Some(move err)
+            break
+        }
+    }
+
+    if first_err.is_none() && build_indexes {
+        let flush_res = try {
+            local_idx.flush_all(idx_buckets.view_linear(), cur_tmp, peak_tmp)?
+        }
+        if flush_res is .Err(err) {
+            abort_flag.with { a => a.store(1u32, std.sync.Ordering.Release) }
+            first_err = .Some(move err)
+        }
+    }
+
+    PhaseBWorkerOut {
+        built_shards: move built_shards,
+        partial_lt,
+        total_lamports,
+        accounts_loaded,
+        tombstones_dropped,
+        err: move first_err,
+    }
+}
+
+// ============================================================================
+// Phase D: Parallel 320-Shard Index Build Workers (LPT + RAM-Budget Semaphore)
+// ============================================================================
+
+priv linear struct PhaseDWorkerArg {
+    worker_id: u64
+    idx_dir: str
+    idx_spills_dir: str
+    manifest_slot: u64
+    phase_d_budget_mib: u64
+    phase_d_run_cap_bytes: u64
+    ordered_tasks: Vec<u64>
+    spill_sizes: Vec<u64>
+    spill_raw_sizes: Vec<u64>
+    next_idx_gens: Vec<u64>
+    next_pos: std.sync.Shared<std.sync.Atomic<u64>>
+    abort_flag: std.sync.Shared<std.sync.Atomic<u32>>
+    cur_tmp: std.sync.Shared<std.sync.Atomic<u64>>
+    peak_tmp: std.sync.Shared<std.sync.Atomic<u64>>
+    mem_sem: std.sync.Shared<std.sync.Semaphore>
+    unlink_tx: std.sync.Sink<str>
+}
+
+priv fn release_phase_d_arg(move arg: PhaseDWorkerArg) {
+    let PhaseDWorkerArg {
+        worker_id: _,
+        idx_dir: _,
+        idx_spills_dir: _,
+        manifest_slot: _,
+        phase_d_budget_mib: _,
+        phase_d_run_cap_bytes: _,
+        ordered_tasks: _,
+        spill_sizes: _,
+        spill_raw_sizes: _,
+        next_idx_gens: _,
+        next_pos,
+        abort_flag,
+        cur_tmp,
+        peak_tmp,
+        mem_sem,
+        unlink_tx,
+    } = move arg
+    std.sync.Shared.release_atomic(move next_pos)
+    std.sync.Shared.release_atomic(move abort_flag)
+    std.sync.Shared.release_atomic(move cur_tmp)
+    std.sync.Shared.release_atomic(move peak_tmp)
+    std.sync.Shared.release(move mem_sem)
+    unlink_tx.release()
+}
+
+priv struct PhaseDWorkerOut {
+    built_idx_shards: Vec<index.IndexShardMeta>
+    err: Option<SnapshotError>
+}
+
+priv fn phase_d_permits_for_spill(spill_sz: u64, run_cap_bytes: u64, budget_mib: u64) -> u64 {
+    let eff_cap = if run_cap_bytes == 0u64 { PHASE_D_RUN_CAP_BYTES } else { run_cap_bytes }
+    let run_bytes = if spill_sz < eff_cap { spill_sz } else { eff_cap }
+    // `sort_unstable_by` sorts in place (~1.25x run_bytes + 2 MiB scratch), rounded up to MiB.
+    let est_bytes = run_bytes + (run_bytes / 4u64) + 2_097_152u64
+    let permits = (est_bytes + 1_048_575u64) / 1_048_576u64
+    let cap = if budget_mib == 0u64 { PHASE_D_RAM_BUDGET_MIB } else { budget_mib }
+    if permits == 0u64 {
+        1u64
+    } else if permits > cap {
+        cap
+    } else {
+        permits
+    }
+}
+
+priv fn phase_d_worker(move arg: PhaseDWorkerArg) -> PhaseDWorkerOut needs { std.sys.Fs } {
+    let PhaseDWorkerArg {
+        worker_id,
+        idx_dir,
+        idx_spills_dir,
+        manifest_slot,
+        phase_d_budget_mib,
+        phase_d_run_cap_bytes,
+        ordered_tasks,
+        spill_sizes,
+        spill_raw_sizes,
+        next_idx_gens,
+        next_pos,
+        abort_flag,
+        cur_tmp,
+        peak_tmp,
+        mem_sem,
+        unlink_tx,
+    } = move arg
+    defer std.sync.Shared.release_atomic(move next_pos)
+    defer std.sync.Shared.release_atomic(move abort_flag)
+    defer std.sync.Shared.release_atomic(move cur_tmp)
+    defer std.sync.Shared.release_atomic(move peak_tmp)
+    defer std.sync.Shared.release(move mem_sem)
+    defer unlink_tx.release()
+
+    let built: Vec<index.IndexShardMeta> = []
+    let first_err: Option<SnapshotError> = .None
+    let worker_tmp_dir = std.path.join(idx_spills_dir, "w_${worker_id}")
+    let made_worker_tmp = false
+    let total_tasks = ordered_tasks.len()
+
+    loop {
+        if (abort_flag.with { a => a.load(std.sync.Ordering.Acquire) != 0u32 }) {
+            break
+        }
+        let pos = next_pos.with { a => a.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+        if pos >= total_tasks {
+            break
+        }
+        let task = ordered_tasks[pos]
+        let spill_sz = spill_sizes[task]
+        if spill_sz == 0u64 {
+            continue
+        }
+        if !made_worker_tmp {
+            let mk_res = try {
+                std.sys.Fs.make_dir_all(worker_tmp_dir)?
+            }
+            if mk_res is .Err(io_err) {
+                abort_flag.with { a => a.store(1u32, std.sync.Ordering.Release) }
+                first_err = .Some(io_to_snapshot_error("create index worker tmp dir", io_err))
+                break
+            }
+            made_worker_tmp = true
+        }
+
+        let family = (task / index.INDEX_SHARDS).to_u8()
+        let shard_id = task % index.INDEX_SHARDS
+        let sp = idx_spill_path(idx_spills_dir, family, shard_id)
+        let shard_gen = if task < next_idx_gens.len() && next_idx_gens[task] > 0u64 {
+            next_idx_gens[task]
+        } else {
+            1u64
+        }
+
+        let permits = phase_d_permits_for_spill(spill_raw_sizes[task], phase_d_run_cap_bytes, phase_d_budget_mib)
+        mem_sem.with { s => s.acquire(permits) }
+        let res = try {
+            index.build_index_shard_from_spill_bulk(
+                idx_dir,
+                family,
+                shard_id,
+                shard_gen,
+                manifest_slot,
+                sp,
+                worker_tmp_dir,
+                phase_d_run_cap_bytes,
+            )?
+        }
+        mem_sem.with { s => s.release(permits) }
+        if spill_raw_sizes[task] >= 16_777_216u64 {
+            let _ = std.mem.trim_heap()
+        }
+
+        // Hand off processed index spill unlink to async reaper!
+        enqueue_or_remove_spill(unlink_tx, sp)
+        add_tmp_bytes(cur_tmp, peak_tmp, -(spill_sz.to_i64()))
+
+        match res {
+            .Ok(meta_opt) => {
+                if meta_opt is .Some(m) {
+                    built.push(move m)
+                }
+            }
+            .Err(idx_err) => {
+                abort_flag.with { a => a.store(1u32, std.sync.Ordering.Release) }
+                first_err = .Some(map_index_error(idx_err))
+                break
+            }
+        }
+    }
+
+    if made_worker_tmp {
+        remove_tree_quiet(worker_tmp_dir)
+    }
+
+    PhaseDWorkerOut {
+        built_idx_shards: move built,
+        err: move first_err,
+    }
+}
+
+priv fn cleanup_written_account_shards(store_dir: str, names: [str]) needs { std.sys.Fs } {
+    for i in 0u64..names.len() {
+        remove_file_quiet(std.path.join(store_dir, names[i]))
+    }
+}
+
+priv fn cleanup_written_index_shards(idx_dir: str, shards: [index.IndexShardMeta]) needs { std.sys.Fs } {
+    for i in 0u64..shards.len() {
+        remove_file_quiet(std.path.join(idx_dir, shards[i].file_name))
+    }
+}
+
+priv fn clone_u64_vec(xs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn share_idx_buckets(
+    buckets: [std.sync.Shared<std.sync.Mutex<IdxSpillBucket>>],
+) -> Vec<std.sync.Shared<std.sync.Mutex<IdxSpillBucket>>> {
+    let out: Vec<std.sync.Shared<std.sync.Mutex<IdxSpillBucket>>> = Vec.new_linear<std.sync.Shared<std.sync.Mutex<IdxSpillBucket>>>()
+    for i in 0u64..buckets.len() {
+        out.push_linear(buckets[i].share())
+    }
+    out
+}
+
+/// Core multi-threaded disk-to-disk streaming fastload implementation shared by
+/// `fastload_file_streaming`, `fastload_accounts_only_streaming`, and internal tests.
+priv fn fastload_streaming_core(
+    archive_path: str,
+    mut store: accounts.AccountStore,
+    build_indexes: bool,
+    idx_dir: str,
+    next_idx_gens: Vec<u64>,
+    cfg: StreamFastloadConfig,
+    ext_sort_threshold: u64,
+    ext_run_bytes: u64,
+    keep_idx_spills_only: bool,
+) -> (StreamFastloadReport, Vec<index.IndexShardMeta>, u64) needs { std.sys.Fs, std.sys.Threads } fails { SnapshotError } {
+    if cfg.tmp_dir.is_empty() {
+        fail SnapshotError.Io { msg: "fastload_file_streaming: empty tmp_dir" }
+    }
+    if store.dir.is_empty() {
+        fail SnapshotError.Io { msg: "fastload_file_streaming: AccountStore has empty dir" }
+    }
+    if cfg.tmp_dir == store.dir || (!idx_dir.is_empty() && cfg.tmp_dir == idx_dir) {
+        fail SnapshotError.Io { msg: "fastload_file_streaming: tmp_dir must not equal store or index dir" }
+    }
+
+    std.sys.Fs.make_dir_all(cfg.tmp_dir) catch {
+        e => fail io_to_snapshot_error("create fastload tmp_dir", e)
+    }
+    // Always remove `tmp_dir` completely on both success and failure (unless test inspects spills).
+    defer {
+        if !keep_idx_spills_only {
+            remove_tree_quiet(cfg.tmp_dir)
+        }
+    }
+
+    std.sys.Fs.make_dir_all(store.dir) catch {
+        e => fail io_to_snapshot_error("create AccountStore dir", e)
+    }
+
+    let n_threads = clamp_threads(cfg.threads)
+
+    // ------------------------------------------------------------------------
+    // Phase A: Stream archive -> 1,024 account shard spill files
+    // ------------------------------------------------------------------------
+    let phase_a = run_phase_a_spill_mt(archive_path, cfg.tmp_dir, cfg.max_unpacked_bytes, n_threads)?
+    // Return freed Phase A shard write buffers (512 MiB) to OS before Phase B starts!
+    let _ = std.mem.trim_heap()
+
+    let manifest = move phase_a.manifest
+    let records_parsed = phase_a.records_parsed
+    let shard_spill_sizes = move phase_a.shard_spill_sizes
+    let shard_raw_sizes = move phase_a.shard_raw_sizes
+    let phase_a_bytes = phase_a.total_spill_bytes
+
+    // Snapshot next generation per shard (`store.shard_generation(sh) + 1`) BEFORE Phase B.
+    let next_gens: Vec<u64> = Vec.with_capacity(accounts.BASE_SHARDS)
+    for sh in 0u64..accounts.BASE_SHARDS {
+        next_gens.push(store.shard_generation(sh) + 1u64)
+    }
+
+    let cur_tmp = std.sync.Shared.new_atomic(phase_a_bytes)
+    defer std.sync.Shared.release_atomic(move cur_tmp)
+    let peak_tmp = std.sync.Shared.new_atomic(phase_a_bytes)
+    defer std.sync.Shared.release_atomic(move peak_tmp)
+
+    // Dedicated async spill-unlink reaper thread: keeps peak temp disk minimal without stalling
+    // all 16 compute workers in `D:unlink` on ext4 `discard`/writeback!
+    let rm_ch = std.sync.Channel.new<str>(2_048u64)
+    let rm_tx = rm_ch.sink()
+    let rm_threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let rm_opts = std.sys.Thread.Options { name: .Some("fl-rm"), stack_bytes: .None }
+    match std.sys.Thread.spawn(move rm_ch, rm_opts, { move c => async_unlink_reaper_worker(move c) }) {
+        .Ok(t) => rm_threads.push_linear(move t),
+        .Err(std.sys.Thread.SpawnError { arg: returned_ch, error: _ }) => {
+            returned_ch.close()
+            returned_ch.release()
+            rm_tx.close()
+        }
+    }
+    defer {
+        rm_tx.close()
+        rm_threads.drain_with { move t => t.join() }
+        rm_tx.release()
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase B: Parallel `n_threads` workers over shards 0..1023
+    // ------------------------------------------------------------------------
+    let idx_spills_dir = std.path.join(cfg.tmp_dir, "idx_spills")
+    let idx_buckets: Vec<std.sync.Shared<std.sync.Mutex<IdxSpillBucket>>> =
+        Vec.new_linear<std.sync.Shared<std.sync.Mutex<IdxSpillBucket>>>()
+    defer idx_buckets.drain_with { move b => std.sync.Shared.release_mutex(move b) }
+
+    if build_indexes {
+        std.sys.Fs.make_dir_all(idx_spills_dir) catch {
+            e => fail io_to_snapshot_error("create idx_spills dir", e)
+        }
+        let compress_idx_spills = !keep_idx_spills_only
+        for fam in 0u64..index.INDEX_FAMILY_COUNT {
+            for sh in 0u64..index.INDEX_SHARDS {
+                let p = idx_spill_path(idx_spills_dir, fam.to_u8(), sh)
+                idx_buckets.push_linear(std.sync.Shared.new_mutex(IdxSpillBucket.new(move p, compress_idx_spills)))
+            }
+        }
+    }
+
+    let next_shard = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move next_shard)
+    let abort_b = std.sync.Shared.new_atomic(0u32)
+    defer std.sync.Shared.release_atomic(move abort_b)
+    let req_ram_mib: u64 = if cfg.fastload_ram_mib > 0u64 {
+        cfg.fastload_ram_mib
+    } else {
+        read_fastload_ram_env_mib()
+    }
+    let ram_plan = compute_fastload_ram_plan(req_ram_mib, n_threads)
+    let eff_ext_sort_threshold: u64 = if ext_sort_threshold == DEFAULT_EXT_SORT_THRESHOLD {
+        ram_plan.ext_sort_threshold
+    } else {
+        ext_sort_threshold
+    }
+    let eff_ext_run_bytes: u64 = if ext_run_bytes == DEFAULT_EXT_RUN_BYTES {
+        ram_plan.ext_run_bytes
+    } else {
+        ext_run_bytes
+    }
+    let b_mem_sem = std.sync.Shared.new(std.sync.Semaphore.new(ram_plan.phase_b_budget_mib))
+    defer std.sync.Shared.release(move b_mem_sem)
+
+    let b_threads: Vec<std.sys.Thread<PhaseBWorkerOut>> = Vec.new_linear<std.sys.Thread<PhaseBWorkerOut>>()
+    let spawn_err_b: Option<SnapshotError> = .None
+    let spawn_count_b: u64 = if n_threads > 1u64 { n_threads - 1u64 } else { 0u64 }
+
+    for w in 0u64..spawn_count_b {
+        let arg = PhaseBWorkerArg {
+            store_dir: store.dir.clone(),
+            tmp_dir: cfg.tmp_dir.clone(),
+            manifest_slot: manifest.slot,
+            ext_sort_threshold: eff_ext_sort_threshold,
+            ext_run_bytes: eff_ext_run_bytes,
+            phase_b_budget_mib: ram_plan.phase_b_budget_mib,
+            next_gens: clone_u64_vec(next_gens.view_of()),
+            shard_spill_sizes: clone_u64_vec(shard_spill_sizes.view_of()),
+            shard_raw_sizes: clone_u64_vec(shard_raw_sizes.view_of()),
+            build_indexes,
+            next_shard: next_shard.share(),
+            abort_flag: abort_b.share(),
+            cur_tmp: cur_tmp.share(),
+            peak_tmp: peak_tmp.share(),
+            idx_buckets: share_idx_buckets(idx_buckets.view_linear()),
+            mem_sem: b_mem_sem.share(),
+            unlink_tx: rm_tx.share(),
+        }
+        let opts = std.sys.Thread.Options { name: .Some("fl-acct-$w"), stack_bytes: .None }
+        match std.sys.Thread.spawn(move arg, opts, { move a => phase_b_worker(move a) }) {
+            .Ok(t) => b_threads.push_linear(move t),
+            .Err(std.sys.Thread.SpawnError { arg: returned, error }) => {
+                release_phase_b_arg(move returned)
+                abort_b.with { a => a.store(1u32, std.sync.Ordering.Release) }
+                spawn_err_b = .Some(io_to_snapshot_error("spawn Phase B worker", error))
+                break
+            }
+        }
+    }
+
+    // Calling thread runs as the N-th worker (unless spawning already aborted).
+    let b_outs: Vec<PhaseBWorkerOut> = Vec.with_capacity(n_threads)
+    if spawn_err_b.is_none() {
+        let inline_arg = PhaseBWorkerArg {
+            store_dir: store.dir.clone(),
+            tmp_dir: cfg.tmp_dir.clone(),
+            manifest_slot: manifest.slot,
+            ext_sort_threshold: eff_ext_sort_threshold,
+            ext_run_bytes: eff_ext_run_bytes,
+            phase_b_budget_mib: ram_plan.phase_b_budget_mib,
+            next_gens: clone_u64_vec(next_gens.view_of()),
+            shard_spill_sizes: clone_u64_vec(shard_spill_sizes.view_of()),
+            shard_raw_sizes: clone_u64_vec(shard_raw_sizes.view_of()),
+            build_indexes,
+            next_shard: next_shard.share(),
+            abort_flag: abort_b.share(),
+            cur_tmp: cur_tmp.share(),
+            peak_tmp: peak_tmp.share(),
+            idx_buckets: share_idx_buckets(idx_buckets.view_linear()),
+            mem_sem: b_mem_sem.share(),
+            unlink_tx: rm_tx.share(),
+        }
+        b_outs.push(phase_b_worker(move inline_arg))
+    }
+
+    // Join EVERY spawned worker thread before inspecting errors or cleaning up files.
+    b_threads.drain_with { move t =>
+        b_outs.push(t.join())
+    }
+
+    // Gather all built shards & written filenames so error paths leave ZERO orphan `.bsba` files!
+    let built_shards: Vec<Option<accounts.BaseShardMeta>> = Vec.with_capacity(accounts.BASE_SHARDS)
+    for _ in 0u64..accounts.BASE_SHARDS {
+        built_shards.push(.None)
+    }
+    let written_acct_files: Vec<str> = []
+    let total_lt = hash.LtHash.identity()
+    let total_lamports: u64 = 0u64
+    let accounts_loaded: u64 = 0u64
+    let tombstones_dropped: u64 = 0u64
+    let phase_b_err: Option<SnapshotError> = move spawn_err_b
+
+    for out in move b_outs {
+        if out.err is .Some(e) && phase_b_err.is_none() {
+            phase_b_err = .Some(move e)
+        }
+        for pair in move out.built_shards {
+            let sh = pair.0
+            let meta_opt = pair.1
+            if meta_opt is .Some(m) {
+                written_acct_files.push(m.file_name.clone())
+                built_shards[sh] = .Some(move m)
+            }
+        }
+        if phase_b_err.is_none() {
+            total_lt.mix_in(out.partial_lt)
+            let .Some(next_lamps) = checked_add_u64(total_lamports, out.total_lamports) else {
+                phase_b_err = .Some(SnapshotError.CorruptArchive {
+                    msg: "snapshot account lamports sum overflowed u64"
+                })
+                continue
+            }
+            total_lamports = next_lamps
+            accounts_loaded += out.accounts_loaded
+            tombstones_dropped += out.tombstones_dropped
+        }
+    }
+
+    if phase_b_err is .Some(err) {
+        cleanup_written_account_shards(store.dir, written_acct_files.view_of())
+        fail err
+    }
+
+    // Flush and free all 320 index spill buffers before Phase C/D.
+    let idx_spill_sizes: Vec<u64> = Vec.filled<u64>(IDX_TOTAL_BUCKETS, 0u64)
+    let idx_spill_raw_sizes: Vec<u64> = Vec.filled<u64>(IDX_TOTAL_BUCKETS, 0u64)
+    if build_indexes {
+        let bv = idx_buckets.view_linear()
+        for i in 0u64..IDX_TOTAL_BUCKETS {
+            let sz_res: Result<(u64, u64), SnapshotError> = bv[i].with_mutex { mut b =>
+                try b.flush_and_free(cur_tmp, peak_tmp)
+            }
+            match sz_res {
+                .Ok((disk_sz, raw_sz)) => {
+                    idx_spill_sizes[i] = disk_sz
+                    idx_spill_raw_sizes[i] = raw_sz
+                }
+                .Err(err) => {
+                    cleanup_written_account_shards(store.dir, written_acct_files.view_of())
+                    fail err
+                }
+            }
+        }
+    }
+
+    // Return freed Phase B worker buffers & index spill buffers to OS before Phase D starts!
+    let _ = std.mem.trim_heap()
+
+    // ------------------------------------------------------------------------
+    // Phase C: Strictly Verify Combined `LtHash` + Capitalization BEFORE Commit
+    // ------------------------------------------------------------------------
+    let verify_res = try {
+        verify_lthash_against_manifest(total_lt, manifest)?
+        if manifest.capitalization > 0u64 && total_lamports != manifest.capitalization {
+            fail SnapshotError.CorruptArchive {
+                msg: "snapshot account lamports $total_lamports do not match bank capitalization ${manifest.capitalization}"
+            }
+        }
+    }
+    if verify_res is .Err(err) {
+        cleanup_written_account_shards(store.dir, written_acct_files.view_of())
+        fail err
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase D: Parallel `n_threads` Index Base Build (LPT + RAM-Budget Semaphore)
+    // ------------------------------------------------------------------------
+    let built_idx_shards: Vec<index.IndexShardMeta> = []
+    if build_indexes && !keep_idx_spills_only {
+        let mk_idx = try {
+            std.sys.Fs.make_dir_all(idx_dir)?
+        }
+        if mk_idx is .Err(io_err) {
+            cleanup_written_account_shards(store.dir, written_acct_files.view_of())
+            fail io_to_snapshot_error("create IndexStore dir", io_err)
+        }
+
+        // LPT (Longest Processing Time First): schedule biggest index spills at t=0 so mega-shards
+        // (`SPL_TOKEN_PROGRAM_ID`, mega_program, mega_mint, mega_owner) run in parallel from start!
+        let ordered_tasks: Vec<u64> = []
+        for t in 0u64..IDX_TOTAL_BUCKETS {
+            if idx_spill_sizes[t] > 0u64 {
+                ordered_tasks.push(t)
+            }
+        }
+        ordered_tasks.sort_unstable_by { a, b =>
+            let sa = idx_spill_raw_sizes[a]
+            let sb = idx_spill_raw_sizes[b]
+            if sa > sb { return Ordering.Less }
+            if sa < sb { return Ordering.Greater }
+            if a < b { return Ordering.Less }
+            if a > b { return Ordering.Greater }
+            Ordering.Equal
+        }
+
+        if !ordered_tasks.is_empty() {
+            let eff_d_threads = if n_threads < ordered_tasks.len() { n_threads } else { ordered_tasks.len() }
+            let next_pos = std.sync.Shared.new_atomic(0u64)
+            defer std.sync.Shared.release_atomic(move next_pos)
+            let abort_d = std.sync.Shared.new_atomic(0u32)
+            defer std.sync.Shared.release_atomic(move abort_d)
+            let mem_sem = std.sync.Shared.new(std.sync.Semaphore.new(ram_plan.phase_d_budget_mib))
+            defer std.sync.Shared.release(move mem_sem)
+
+            let d_threads: Vec<std.sys.Thread<PhaseDWorkerOut>> = Vec.new_linear<std.sys.Thread<PhaseDWorkerOut>>()
+            let spawn_err_d: Option<SnapshotError> = .None
+            let spawn_count_d: u64 = if eff_d_threads > 1u64 { eff_d_threads - 1u64 } else { 0u64 }
+
+            for w in 0u64..spawn_count_d {
+                let arg = PhaseDWorkerArg {
+                    worker_id: w + 1u64,
+                    idx_dir: idx_dir.clone(),
+                    idx_spills_dir: idx_spills_dir.clone(),
+                    manifest_slot: manifest.slot,
+                    phase_d_budget_mib: ram_plan.phase_d_budget_mib,
+                    phase_d_run_cap_bytes: ram_plan.phase_d_run_cap_bytes,
+                    ordered_tasks: clone_u64_vec(ordered_tasks.view_of()),
+                    spill_sizes: clone_u64_vec(idx_spill_sizes.view_of()),
+                    spill_raw_sizes: clone_u64_vec(idx_spill_raw_sizes.view_of()),
+                    next_idx_gens: clone_u64_vec(next_idx_gens.view_of()),
+                    next_pos: next_pos.share(),
+                    abort_flag: abort_d.share(),
+                    cur_tmp: cur_tmp.share(),
+                    peak_tmp: peak_tmp.share(),
+                    mem_sem: mem_sem.share(),
+                    unlink_tx: rm_tx.share(),
+                }
+                let opts = std.sys.Thread.Options { name: .Some("fl-idx-$w"), stack_bytes: .None }
+                match std.sys.Thread.spawn(move arg, opts, { move a => phase_d_worker(move a) }) {
+                    .Ok(t) => d_threads.push_linear(move t),
+                    .Err(std.sys.Thread.SpawnError { arg: returned, error }) => {
+                        release_phase_d_arg(move returned)
+                        abort_d.with { a => a.store(1u32, std.sync.Ordering.Release) }
+                        spawn_err_d = .Some(io_to_snapshot_error("spawn Phase D worker", error))
+                        break
+                    }
+                }
+            }
+
+            let d_outs: Vec<PhaseDWorkerOut> = Vec.with_capacity(eff_d_threads)
+            if spawn_err_d.is_none() {
+                let inline_arg = PhaseDWorkerArg {
+                    worker_id: 0u64,
+                    idx_dir: idx_dir.clone(),
+                    idx_spills_dir: idx_spills_dir.clone(),
+                    manifest_slot: manifest.slot,
+                    phase_d_budget_mib: ram_plan.phase_d_budget_mib,
+                    phase_d_run_cap_bytes: ram_plan.phase_d_run_cap_bytes,
+                    ordered_tasks: clone_u64_vec(ordered_tasks.view_of()),
+                    spill_sizes: clone_u64_vec(idx_spill_sizes.view_of()),
+                    spill_raw_sizes: clone_u64_vec(idx_spill_raw_sizes.view_of()),
+                    next_idx_gens: clone_u64_vec(next_idx_gens.view_of()),
+                    next_pos: next_pos.share(),
+                    abort_flag: abort_d.share(),
+                    cur_tmp: cur_tmp.share(),
+                    peak_tmp: peak_tmp.share(),
+                    mem_sem: mem_sem.share(),
+                    unlink_tx: rm_tx.share(),
+                }
+                d_outs.push(phase_d_worker(move inline_arg))
+            }
+
+            d_threads.drain_with { move t =>
+                d_outs.push(t.join())
+            }
+
+            let phase_d_err: Option<SnapshotError> = move spawn_err_d
+            for out in move d_outs {
+                if out.err is .Some(e) && phase_d_err.is_none() {
+                    phase_d_err = .Some(move e)
+                }
+                for m in move out.built_idx_shards {
+                    built_idx_shards.push(move m)
+                }
+            }
+
+            if phase_d_err is .Some(err) {
+                cleanup_written_index_shards(idx_dir, built_idx_shards.view_of())
+                cleanup_written_account_shards(store.dir, written_acct_files.view_of())
+                fail err
+            }
+
+            built_idx_shards.sort_by { a, b =>
+                if a.family < b.family { return Ordering.Less }
+                if a.family > b.family { return Ordering.Greater }
+                if a.shard < b.shard { return Ordering.Less }
+                if a.shard > b.shard { return Ordering.Greater }
+                Ordering.Equal
+            }
+        }
+        // Single directory fsync after all Phase D index shard renames complete.
+        let _ = try safe.sync_dir(idx_dir)
+        // Return freed Phase D worker sort arenas to OS before Phase E commit!
+        let _ = std.mem.trim_heap()
+    }
+
+    // Single directory fsync after all Phase B account shard renames complete, before durable commit.
+    let _ = try safe.sync_dir(store.dir)
+
+    // ------------------------------------------------------------------------
+    // Phase E (Account Store Commit): Atomic Prebuilt Base Install
+    // ------------------------------------------------------------------------
+    let install_acct_res = try {
+        store.install_prebuilt_base(manifest.slot, total_lt, move built_shards)?
+    }
+    if install_acct_res is .Err(acct_err) {
+        if build_indexes && !keep_idx_spills_only {
+            cleanup_written_index_shards(idx_dir, built_idx_shards.view_of())
+        }
+        cleanup_written_account_shards(store.dir, written_acct_files.view_of())
+        fail map_accounts_error(acct_err)
+    }
+
+    let final_peak_tmp = peak_tmp.with { p => p.load(std.sync.Ordering.Relaxed) }
+    let total_supply: u64 = if manifest.capitalization > 0u64 { manifest.capitalization } else { total_lamports }
+
+    let report = StreamFastloadReport {
+        slot: manifest.slot,
+        accounts_loaded,
+        records_parsed,
+        tombstones_dropped,
+        lthash: total_lt,
+        capitalization: total_supply,
+        manifest: move manifest,
+        peak_tmp_bytes: final_peak_tmp,
+    }
+    (move report, move built_idx_shards, total_supply)
+}
+
+/// Computes strictly fresh next generations (`max(live_meta, max_on_disk) + 1`) for all 320
+/// `(family, shard_id)` index shards so Phase D NEVER overwrites any live committed `.bsix` file
+/// during a full-base reload (and rollback deletes only the newly written generation files!).
+priv fn compute_next_index_generations(
+    idx: index.IndexStore,
+    idx_dir: str,
+) -> Vec<u64> needs { std.sys.Fs } {
+    let gens: Vec<u64> = Vec.filled<u64>(IDX_TOTAL_BUCKETS, 0u64)
+    for fam in 0u64..index.INDEX_FAMILY_COUNT {
+        for sh in 0u64..index.INDEX_SHARDS {
+            let task = fam * index.INDEX_SHARDS + sh
+            if idx.shard_meta_cloned(fam.to_u8(), sh) is .Some(m) {
+                if m.generation > gens[task] {
+                    gens[task] = m.generation
+                }
+            }
+        }
+    }
+    let dir_entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(idx_dir)?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    for i in 0u64..dir_entries.len() {
+        if index.parse_index_shard_filename(dir_entries[i].name) is .Some((fam, sh, gen)) {
+            let task = fam.to_u64() * index.INDEX_SHARDS + sh
+            if task < IDX_TOTAL_BUCKETS && gen > gens[task] {
+                gens[task] = gen
+            }
+        }
+    }
+    for task in 0u64..IDX_TOTAL_BUCKETS {
+        gens[task] = gens[task] + 1u64
+    }
+    gens
+}
+
+/// True disk-to-disk multi-threaded streaming full snapshot loader (`fastload_file_streaming`).
+pub fn fastload_file_streaming_impl(
+    archive_path: str,
+    mut store: accounts.AccountStore,
+    mut idx: index.IndexStore,
+    cfg: StreamFastloadConfig,
+) -> StreamFastloadReport needs { std.sys.Fs, std.sys.Threads } fails { SnapshotError } {
+    let build_indexes = !idx.dir.is_empty()
+    let idx_dir = idx.dir.clone()
+    let next_idx_gens: Vec<u64> = if build_indexes {
+        compute_next_index_generations(idx, idx_dir)
+    } else {
+        []
+    }
+    let (report, built_idx_shards, total_supply) = fastload_streaming_core(
+        archive_path,
+        mut store,
+        build_indexes,
+        idx_dir,
+        next_idx_gens,
+        cfg,
+        DEFAULT_EXT_SORT_THRESHOLD,
+        DEFAULT_EXT_RUN_BYTES,
+        false,
+    )?
+    if build_indexes {
+        let written_idx_names: Vec<str> = Vec.with_capacity(built_idx_shards.len())
+        for i in 0u64..built_idx_shards.len() {
+            written_idx_names.push(built_idx_shards[i].file_name.clone())
+        }
+        let install_idx_res = try {
+            idx.install_prebuilt_shards(report.slot, total_supply, move built_idx_shards)?
+        }
+        if install_idx_res is .Err(idx_err) {
+            for i in 0u64..written_idx_names.len() {
+                remove_file_quiet(std.path.join(idx_dir, written_idx_names[i]))
+            }
+            fail map_index_error(idx_err)
+        }
+    }
+    move report
+}
+
+/// Accounts-only streaming full snapshot loader (Phases A + B + C + AccountStore atomic commit).
+pub fn fastload_accounts_only_streaming(
+    archive_path: str,
+    mut store: accounts.AccountStore,
+    cfg: StreamFastloadConfig,
+) -> StreamFastloadReport needs { std.sys.Fs, std.sys.Threads } fails { SnapshotError } {
+    let (report, _unused_idx, _supply) = fastload_streaming_core(
+        archive_path,
+        mut store,
+        false,
+        "",
+        [],
+        cfg,
+        DEFAULT_EXT_SORT_THRESHOLD,
+        DEFAULT_EXT_RUN_BYTES,
+        false,
+    )?
+    move report
+}

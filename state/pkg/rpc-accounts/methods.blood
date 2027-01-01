@@ -1,0 +1,1841 @@
+/// All account, token, program, supply, rent, stake, and DAS JSON-RPC methods for `rpc_accounts`.
+/// Reference: `state/src/rpc.rs`, `exact.rs`, `programs.rs`, `supply.rs`, `units.rs`, `schedule.rs`.
+namespace rpc_accounts
+
+priv const STAKE_DEFAULT_WARMUP_RATE: f64 = 0.25
+priv const STAKE_NEW_WARMUP_RATE: f64 = 0.09
+priv const STAKE_NEW_WARMUP_RATE_EPOCH: u64 = 565
+priv const STAKE_HISTORY_MAX_ENTRIES: u64 = 512
+
+priv const METHODS_B58_ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+priv fn const_method_key(text: str) -> codec.Key {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit: u64 = 0
+        for k in 0..58 {
+            if METHODS_B58_ALPHABET.byte(k) == c {
+                digit = k
+                break
+            }
+        }
+        for k in 0..32 {
+            let at = 31 - k
+            let sum = out[at].to_u64() * 58 + digit
+            out[at] = (sum & 0xff).to_u8()
+            digit = sum >> 8
+        }
+    }
+    codec.Key { bytes: out }
+}
+
+/// Feature gate raising minimum stake delegation from 1 lamport to 1 SOL.
+pub const STAKE_RAISE_MIN_DELEGATION_FEATURE_ID: codec.Key =
+    const_method_key("9onWzzvCzNC2jfhxxeqRgs5q7nFAAKpCUvkj6T6GJK9i")
+
+// ============================================================================
+// Exact Slot & Store Read Helpers
+// ============================================================================
+
+priv fn require_account_slot(
+    exact: tap.ExactState,
+    keys: [codec.Key],
+    at: ReadAt,
+) -> u64 fails { RpcError } {
+    try {
+        exact.account_read_slot(keys, at.finalized_cap, at.min_context_slot)?
+    } catch {
+        e => fail map_exact_refusal(e, exact, keys),
+    }
+}
+
+priv fn require_list_slot(
+    exact: tap.ExactState,
+    at: ReadAt,
+    list_key: codec.Key,
+) -> u64 fails { RpcError } {
+    let slot = try {
+        exact.list_read_slot(at.finalized_cap, at.min_context_slot)?
+    } catch {
+        e => fail map_exact_refusal(e, exact, [list_key]),
+    }
+    if !exact.lists_exact() {
+        let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+        let data = codec.JsonValue.Object([
+            ("exactSlot", codec.JsonValue.Uint(exact.exact_slot)),
+            ("staleAccounts", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(list_key))])),
+            ("tip", codec.JsonValue.Uint(tip)),
+        ])
+        fail RpcError.with_data(ERR_NOT_EXACT, "account state stale pending full SVM replay", move data)
+    }
+    slot
+}
+
+/// Filters closed accounts (0 lamports) to `.None` so RPC NEVER returns a 0-lamport account object.
+priv fn filter_live_account(opt: Option<codec.StoredAccount>) -> Option<codec.StoredAccount> {
+    match opt {
+        .Some(a) => if a.lamports > 0u64 { .Some(clone_stored_account(a)) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn read_live_accounts_at_slot(
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+    keys: [codec.Key],
+    at: ReadAt,
+) -> (u64, Vec<Option<codec.StoredAccount>>) needs { std.sys.Fs } fails { RpcError } {
+    let slot = require_account_slot(exact, keys, at)?
+    let (_, raw_rows) = try {
+        store.get_many(keys)?
+    } catch {
+        e => fail map_accounts_error(e),
+    }
+    let live: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(raw_rows.len())
+    for opt in raw_rows {
+        live.push(filter_live_account(opt))
+    }
+    (slot, move live)
+}
+
+/// Reads accounts AND resolves token mint units; if any referenced mint has a time-dependent
+/// Token-2022 extension (`interestBearingConfig` / `scaledUiAmountConfig`), re-checks exact slot
+/// and reads accounts + timed mints + `SysvarClock` together at ONE single slot.
+priv fn read_accounts_with_units(
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+    keys: [codec.Key],
+    mints: [codec.Key],
+    slot: u64,
+    move rows: Vec<Option<codec.StoredAccount>>,
+    at: ReadAt,
+) -> (u64, Vec<Option<codec.StoredAccount>>, Map<codec.Key, TokenUnits>) needs { std.sys.Fs } fails { RpcError } {
+    if mints.is_empty() {
+        return (slot, move rows, Map.new())
+    }
+    let (units, timed) = resolve_plain_and_timed_mints(store, mints)?
+    if timed.is_empty() {
+        return (slot, move rows, move units)
+    }
+
+    // Re-read keys + timed mints + SysvarClock at one exact slot (drops to X since Clock changes every slot).
+    let all_keys: Vec<codec.Key> = Vec.with_capacity(keys.len() + timed.len() + 1)
+    for k in keys { all_keys.push(k) }
+    for m in timed { all_keys.push(m) }
+    all_keys.push(codec.SYSVAR_CLOCK_ID)
+
+    let (new_slot, all_rows) = read_live_accounts_at_slot(store, exact, all_keys.view_of(), at)?
+    let key_rows: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        key_rows.push(clone_opt_stored_account(all_rows[i]))
+    }
+    let mint_rows: Vec<Option<codec.StoredAccount>> = Vec.with_capacity(timed.len())
+    for i in 0..timed.len() {
+        mint_rows.push(clone_opt_stored_account(all_rows[keys.len() + i]))
+    }
+    let clock_row = clone_opt_stored_account(all_rows[keys.len() + timed.len()])
+    if store.exact_slot() == new_slot {
+        add_timed_units_from_rows(mut units, timed.view_of(), mint_rows.view_of(), clock_row)
+    }
+    (new_slot, move key_rows, move units)
+}
+
+priv fn clone_stored_account(a: codec.StoredAccount) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports: a.lamports,
+        owner: a.owner,
+        executable: a.executable,
+        rent_epoch: a.rent_epoch,
+        data: a.data.view_of().to_vec(),
+    }
+}
+
+priv fn clone_opt_stored_account(opt: Option<codec.StoredAccount>) -> Option<codec.StoredAccount> {
+    match opt {
+        .Some(a) => .Some(clone_stored_account(a)),
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// 1. getBalance, getAccountInfo, getMultipleAccounts
+// ============================================================================
+
+pub fn rpc_get_balance(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let arr = require_params_array(params, "Invalid Solana address")?
+    if arr.is_empty() {
+        fail err_invalid_params("Invalid Solana address")
+    }
+    let key = parse_pubkey_json(arr[0], "Invalid Solana address")?
+    let at = parse_read_at(params, 1, exact)?
+    let keys: [codec.Key; 1] = [key]
+    let (slot, rows) = read_live_accounts_at_slot(store, exact, keys, at)?
+    let lamports: u64 = match rows[0] {
+        .Some(a) => a.lamports,
+        .None => 0u64,
+    }
+    AccountsRpcResponse {
+        result: with_context_json(slot, codec.JsonValue.Uint(lamports)),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_account_info(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let arr = require_params_array(params, "Invalid Solana address")?
+    if arr.is_empty() {
+        fail err_invalid_params("Invalid Solana address")
+    }
+    let key = parse_pubkey_json(arr[0], "Invalid Solana address")?
+    let (encoding, data_slice) = parse_account_config(params, 1)?
+    let at = parse_read_at(params, 1, exact)?
+
+    let keys: [codec.Key; 1] = [key]
+    let (slot, rows) = read_live_accounts_at_slot(store, exact, keys, at)?
+    let (eff_slot, eff_rows, units) = if encoding == AccountEncoding.JsonParsed {
+        let mints = collect_token_mints(rows.view_of())
+        read_accounts_with_units(store, exact, keys, mints.view_of(), slot, move rows, at)?
+    } else {
+        (slot, move rows, Map.new<codec.Key, TokenUnits>())
+    }
+
+    let val: codec.JsonValue = match eff_rows[0] {
+        .Some(acct) => encode_account_value(key, acct, encoding, data_slice, eff_slot, units)?,
+        .None => codec.JsonValue.Null,
+    }
+    AccountsRpcResponse {
+        result: with_context_json(eff_slot, move val),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_multiple_accounts(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let keys = parse_account_list(params)?
+    let (encoding, data_slice) = parse_account_config(params, 1)?
+    let at = parse_read_at(params, 1, exact)?
+
+    if keys.is_empty() {
+        let slot = require_account_slot(exact, [], at)?
+        return AccountsRpcResponse {
+            result: with_context_json(slot, codec.JsonValue.Array([])),
+            blood_note: .None,
+        }
+    }
+
+    let (slot, rows) = read_live_accounts_at_slot(store, exact, keys.view_of(), at)?
+    let (eff_slot, eff_rows, units) = if encoding == AccountEncoding.JsonParsed {
+        let mints = collect_token_mints(rows.view_of())
+        read_accounts_with_units(store, exact, keys.view_of(), mints.view_of(), slot, move rows, at)?
+    } else {
+        (slot, move rows, Map.new<codec.Key, TokenUnits>())
+    }
+
+    let vals: Vec<codec.JsonValue> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        match eff_rows[i] {
+            .Some(acct) => vals.push(encode_account_value(keys[i], acct, encoding, data_slice, eff_slot, units)?),
+            .None => vals.push(codec.JsonValue.Null),
+        }
+    }
+    AccountsRpcResponse {
+        result: with_context_json(eff_slot, codec.JsonValue.Array(move vals)),
+        blood_note: .None,
+    }
+}
+
+// ============================================================================
+// 2. getProgramAccounts & getProgramAccountsV2
+// ============================================================================
+
+priv fn is_used_token_account(owner: codec.Key, data: [u8]) -> bool {
+    if owner != codec.SPL_TOKEN_PROGRAM_ID && owner != codec.TOKEN_2022_PROGRAM_ID {
+        return false
+    }
+    if data.len() < codec.SPL_TOKEN_ACCOUNT_SPACE {
+        return false
+    }
+    if data[108] == 0u8 || data[108] > 2u8 {
+        return false
+    }
+    if owner == codec.SPL_TOKEN_PROGRAM_ID {
+        data.len() == codec.SPL_TOKEN_ACCOUNT_SPACE
+    } else {
+        data.len() == codec.SPL_TOKEN_ACCOUNT_SPACE || (data.len() != 355 && data[165] == 2u8)
+    }
+}
+
+priv fn encode_account_pair_list(
+    pairs: [(codec.Key, codec.StoredAccount)],
+    encoding: AccountEncoding,
+    data_slice: Option<DataSlice>,
+    slot: u64,
+    store: accounts.AccountStore,
+) -> Vec<codec.JsonValue> needs { std.sys.Fs } fails { RpcError } {
+    let units: Map<codec.Key, TokenUnits> = if encoding == AccountEncoding.JsonParsed {
+        let mints = collect_token_mints_from_pairs(pairs)
+        if store.exact_slot() == slot {
+            resolve_units_for_list(store, mints.view_of())?
+        } else {
+            let (plain_only, _) = resolve_plain_and_timed_mints(store, mints.view_of())?
+            move plain_only
+        }
+    } else {
+        Map.new()
+    }
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(pairs.len())
+    for pair in pairs {
+        let encoded = encode_account_value(pair.0, pair.1, encoding, data_slice, slot, units)?
+        out.push(codec.JsonValue.Object([
+            ("account", move encoded),
+            ("pubkey", codec.JsonValue.Str(codec.key_to_base58(pair.0))),
+        ]))
+    }
+    out
+}
+
+/// Returns true when the query filters SPL Token / Token-2022 accounts by an exact 32-byte mint
+/// at offset 0 (matching `state/src/rpc/programs.rs::Wanted::mint`).
+priv fn is_mint_program_query(q: ParsedProgramQuery) -> bool {
+    if q.program != codec.SPL_TOKEN_PROGRAM_ID && q.program != codec.TOKEN_2022_PROGRAM_ID {
+        return false
+    }
+    for f in q.filters {
+        if f is index.AccountFilter.Memcmp { offset, bytes } {
+            if offset == 0u64 && bytes.len() == 32u64 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Encodes a `getProgramAccountsV2` `paginationKey` matching `state/src/rpc/programs.rs::page_key`:
+/// - Non-mint queries: `base58(key)` (32 bytes).
+/// - Mint queries: `base58(slot_be8 || amount_be8 || key_32)` (48 bytes).
+priv fn encode_oracle_page_key(
+    by_mint: bool,
+    slot: u64,
+    key: codec.Key,
+    acct: codec.StoredAccount,
+) -> str {
+    if !by_mint {
+        return codec.key_to_base58(key)
+    }
+    let amt: u64 = match codec.parse_token_account_meta(acct.owner, acct.data.view_of()) {
+        .Some(meta) => meta.amount,
+        .None => 0u64,
+    }
+    let buf = std.bytes.Bytes.with_capacity(48)
+    buf.push_u64_be(slot)
+    buf.push_u64_be(amt)
+    buf.push_bytes(key.bytes)
+    codec.base58_encode(buf.view_of())
+}
+
+/// Decodes a `getProgramAccountsV2` `paginationKey` matching `state/src/rpc/programs.rs::parse_page_key`.
+priv fn decode_oracle_page_key(
+    by_mint: bool,
+    text: str,
+) -> (codec.Key, Option<u64>) fails { RpcError } {
+    if !by_mint {
+        let key = try {
+            codec.key_from_base58(text)?
+        } catch {
+            _ => fail err_invalid_params("invalid paginationKey for these filters"),
+        }
+        return (key, .None)
+    }
+    if text.len() == 0 || text.len() > 66 {
+        fail err_invalid_params("invalid paginationKey for these filters")
+    }
+    let raw: Vec<u8> = try {
+        codec.base58_decode(text)?
+    } catch {
+        _ => fail err_invalid_params("invalid paginationKey for these filters"),
+    }
+    if raw.len() != 48 {
+        fail err_invalid_params("invalid paginationKey for these filters")
+    }
+    let v = raw.view_of()
+    let cur_slot = std.bytes.load_u64_be(v, 0)
+    let kb: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        kb[i] = v[16 + i]
+    }
+    (codec.Key { bytes: kb }, .Some(cur_slot))
+}
+
+/// Paginates over `idx.program_accounts_v2`, optionally filtering by `require_used_token`,
+/// collecting up to `max_rows` and `index.MAX_LIST_BYTES` bytes. Works identically across
+/// disk-backed `BSIX` v2 shards and in-memory `IndexStore`s with per-key `changedSinceSlot`.
+priv fn collect_program_pages(
+    program: codec.Key,
+    filters: [index.AccountFilter],
+    changed_since_slot: Option<u64>,
+    v2: bool,
+    by_mint: bool,
+    slot: u64,
+    max_rows: u64,
+    after_key: Option<codec.Key>,
+    cursor_slot: Option<u64>,
+    require_used_token: bool,
+    store: accounts.AccountStore,
+    idx: index.IndexStore,
+) -> (Vec<(codec.Key, codec.StoredAccount)>, Option<str>) needs { std.sys.Fs } fails { RpcError } {
+    let cur: Option<str> = match after_key {
+        .Some(k) => .Some(make_internal_v2_cursor(program, filters, changed_since_slot, cursor_slot ?? slot, k)),
+        .None => .None,
+    }
+    let chunk_limit: u64 = std.num.min(std.num.max(max_rows, 1u64).saturating_add(1u64), index.V2_MAX_LIMIT)
+
+    let matched: Vec<(codec.Key, codec.StoredAccount)> = []
+    let total_bytes: u64 = 0u64
+    let next_cursor: Option<str> = .None
+
+    while true {
+        let page = try {
+            idx.program_accounts_v2(store, index.ProgramV2Query {
+                program,
+                filters: filters.to_vec(),
+                limit: .Some(chunk_limit),
+                cursor: cur,
+                changed_since_slot,
+            })?
+        } catch {
+            e => fail map_index_error(e),
+        }
+
+        let stopped = false
+        for pair in move page.accounts {
+            if require_used_token && !is_used_token_account(pair.1.owner, pair.1.data.view_of()) {
+                continue
+            }
+            let dlen = pair.1.data.len()
+            if !v2 {
+                if matched.len() >= max_rows || dlen > index.MAX_LIST_BYTES || total_bytes > index.MAX_LIST_BYTES - dlen {
+                    fail err_limit_exceeded(
+                        "more than 50000 accounts or 64 MB of data fit; use getProgramAccountsV2 with cursor pagination or narrower filters",
+                    )
+                }
+                total_bytes += dlen
+                matched.push(move pair)
+            } else {
+                if dlen > index.MAX_LIST_BYTES {
+                    fail err_limit_exceeded("single account data exceeds 64 MB list limit")
+                }
+                if matched.len() >= max_rows || total_bytes > index.MAX_LIST_BYTES - dlen {
+                    if !matched.is_empty() {
+                        let last_pair = matched[matched.len() - 1]
+                        next_cursor = .Some(encode_oracle_page_key(by_mint, slot, last_pair.0, last_pair.1))
+                    }
+                    stopped = true
+                    break
+                }
+                total_bytes += dlen
+                matched.push(move pair)
+            }
+        }
+        if stopped {
+            break
+        }
+        match page.next_cursor {
+            .Some(nc) => {
+                cur = .Some(move nc)
+            },
+            .None => break,
+        }
+    }
+
+    (move matched, next_cursor)
+}
+
+/// Merges SPL Token / Token-2022 `TokenAccountState { state: 1 }` (initialized) and
+/// `TokenAccountState { state: 2 }` (frozen) streams in ascending pubkey order via `idx`,
+/// matching the string `"tokenAccountState"` filter on both disk-backed `BSIX` v2 and in-memory stores.
+priv fn collect_used_token_accounts_two_state(
+    program: codec.Key,
+    changed_since_slot: Option<u64>,
+    v2: bool,
+    by_mint: bool,
+    slot: u64,
+    max_rows: u64,
+    after_key: Option<codec.Key>,
+    cursor_slot: Option<u64>,
+    store: accounts.AccountStore,
+    idx: index.IndexStore,
+) -> (Vec<(codec.Key, codec.StoredAccount)>, Option<str>) needs { std.sys.Fs } fails { RpcError } {
+    let f1: [index.AccountFilter; 1] = [index.AccountFilter.TokenAccountState { state: 1u8 }]
+    let f2: [index.AccountFilter; 1] = [index.AccountFilter.TokenAccountState { state: 2u8 }]
+    let chunk_limit: u64 = std.num.min(std.num.max(max_rows, 1u64).saturating_add(1u64), index.V2_MAX_LIMIT)
+    let cslot = cursor_slot ?? slot
+
+    let cur1: Option<str> = match after_key {
+        .Some(k) => .Some(make_internal_v2_cursor(program, f1, changed_since_slot, cslot, k)),
+        .None => .None,
+    }
+    let cur2: Option<str> = match after_key {
+        .Some(k) => .Some(make_internal_v2_cursor(program, f2, changed_since_slot, cslot, k)),
+        .None => .None,
+    }
+
+    let buf1: Vec<(codec.Key, codec.StoredAccount)> = []
+    let pos1: u64 = 0u64
+    let more1 = true
+
+    let buf2: Vec<(codec.Key, codec.StoredAccount)> = []
+    let pos2: u64 = 0u64
+    let more2 = true
+
+    let matched: Vec<(codec.Key, codec.StoredAccount)> = []
+    let total_bytes: u64 = 0u64
+    let next_cursor: Option<str> = .None
+
+    while true {
+        if pos1 >= buf1.len() && more1 {
+            let p1 = try {
+                idx.program_accounts_v2(store, index.ProgramV2Query {
+                    program,
+                    filters: f1.to_vec(),
+                    limit: .Some(chunk_limit),
+                    cursor: cur1,
+                    changed_since_slot,
+                })?
+            } catch {
+                e => fail map_index_error(e),
+            }
+            buf1 = move p1.accounts
+            pos1 = 0u64
+            match p1.next_cursor {
+                .Some(nc) => { cur1 = .Some(move nc) },
+                .None => {
+                    cur1 = .None
+                    more1 = false
+                },
+            }
+        }
+        if pos2 >= buf2.len() && more2 {
+            let p2 = try {
+                idx.program_accounts_v2(store, index.ProgramV2Query {
+                    program,
+                    filters: f2.to_vec(),
+                    limit: .Some(chunk_limit),
+                    cursor: cur2,
+                    changed_since_slot,
+                })?
+            } catch {
+                e => fail map_index_error(e),
+            }
+            buf2 = move p2.accounts
+            pos2 = 0u64
+            match p2.next_cursor {
+                .Some(nc) => { cur2 = .Some(move nc) },
+                .None => {
+                    cur2 = .None
+                    more2 = false
+                },
+            }
+        }
+
+        let has1 = pos1 < buf1.len()
+        let has2 = pos2 < buf2.len()
+        if !has1 && !has2 {
+            break
+        }
+
+        let pick1: bool = if has1 && !has2 {
+            true
+        } else if !has1 && has2 {
+            false
+        } else {
+            let ord = index.compare_keys(buf1[pos1].0, buf2[pos2].0)
+            if ord is std.Ordering.Equal {
+                pos2 += 1u64
+                true
+            } else {
+                !(ord is std.Ordering.Greater)
+            }
+        }
+
+        let chosen_key: codec.Key = if pick1 { buf1[pos1].0 } else { buf2[pos2].0 }
+        let chosen_acct: codec.StoredAccount = if pick1 {
+            let a = clone_stored_account(buf1[pos1].1)
+            pos1 += 1u64
+            move a
+        } else {
+            let a = clone_stored_account(buf2[pos2].1)
+            pos2 += 1u64
+            move a
+        }
+
+        let dlen = chosen_acct.data.len()
+        if !v2 {
+            if matched.len() >= max_rows || dlen > index.MAX_LIST_BYTES || total_bytes > index.MAX_LIST_BYTES - dlen {
+                fail err_limit_exceeded(
+                    "more than 50000 accounts or 64 MB of data fit; use getProgramAccountsV2 with cursor pagination or narrower filters",
+                )
+            }
+            total_bytes += dlen
+            matched.push((chosen_key, move chosen_acct))
+        } else {
+            if dlen > index.MAX_LIST_BYTES {
+                fail err_limit_exceeded("single account data exceeds 64 MB list limit")
+            }
+            if matched.len() >= max_rows || total_bytes > index.MAX_LIST_BYTES - dlen {
+                if !matched.is_empty() {
+                    let last_pair = matched[matched.len() - 1]
+                    next_cursor = .Some(encode_oracle_page_key(by_mint, slot, last_pair.0, last_pair.1))
+                }
+                break
+            }
+            total_bytes += dlen
+            matched.push((chosen_key, move chosen_acct))
+        }
+    }
+
+    (move matched, next_cursor)
+}
+
+pub fn rpc_get_program_accounts(
+    params: codec.JsonValue,
+    v2: bool,
+    store: accounts.AccountStore,
+    idx: index.IndexStore,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let q = parse_program_query_params(params, v2, exact)?
+    let slot = require_list_slot(exact, q.read_at, q.program)?
+
+    let is_token_prog = q.program == codec.SPL_TOKEN_PROGRAM_ID || q.program == codec.TOKEN_2022_PROGRAM_ID
+    let by_mint = is_mint_program_query(q)
+
+    let after_key: Option<codec.Key> = .None
+    let cursor_slot: Option<u64> = .None
+    let page_before_slot: Option<u64> = .None
+    if q.pagination_key is .Some(cs) {
+        let (ckey, cslot) = decode_oracle_page_key(by_mint, cs)?
+        after_key = .Some(ckey)
+        cursor_slot = cslot
+        if cslot is .Some(prev_s) && prev_s != slot {
+            page_before_slot = .Some(prev_s)
+        }
+    }
+
+    let pairs: Vec<(codec.Key, codec.StoredAccount)> = []
+    let next_cursor: Option<str> = .None
+
+    if q.has_token_account_state && !is_token_prog {
+        // Non-token programs have no token accounts; cursor was validated above.
+    } else if index.filters_contradict(q.filters.view_of()) {
+        // Contradictory filters match zero accounts; cursor was validated above.
+    } else if q.has_token_account_state && q.filters.is_empty() {
+        let max_rows = if v2 {
+            q.limit ?? index.V2_DEFAULT_LIMIT
+        } else {
+            q.limit ?? index.MAX_LIST_ACCOUNTS
+        }
+        let (p, nc) = collect_used_token_accounts_two_state(
+            q.program,
+            q.changed_since_slot,
+            v2,
+            by_mint,
+            slot,
+            max_rows,
+            after_key,
+            cursor_slot,
+            store,
+            idx,
+        )?
+        pairs = move p
+        next_cursor = nc
+    } else if q.has_token_account_state {
+        let max_rows = if v2 {
+            q.limit ?? index.V2_DEFAULT_LIMIT
+        } else {
+            q.limit ?? index.MAX_LIST_ACCOUNTS
+        }
+        let (p, nc) = collect_program_pages(
+            q.program,
+            q.filters.view_of(),
+            q.changed_since_slot,
+            v2,
+            by_mint,
+            slot,
+            max_rows,
+            after_key,
+            cursor_slot,
+            true,
+            store,
+            idx,
+        )?
+        pairs = move p
+        next_cursor = nc
+    } else if v2 {
+        let page_limit = q.limit ?? index.V2_DEFAULT_LIMIT
+        let internal_cursor: Option<str> = match after_key {
+            .Some(ckey) => .Some(make_internal_v2_cursor(
+                q.program,
+                q.filters.view_of(),
+                q.changed_since_slot,
+                cursor_slot ?? slot,
+                ckey,
+            )),
+            .None => .None,
+        }
+        let page = try {
+            idx.program_accounts_v2(store, index.ProgramV2Query {
+                program: q.program,
+                filters: q.filters.view_of().to_vec(),
+                limit: .Some(page_limit),
+                cursor: internal_cursor,
+                changed_since_slot: q.changed_since_slot,
+            })?
+        } catch {
+            e => fail map_index_error(e),
+        }
+        pairs = move page.accounts
+        next_cursor = match page.next_cursor {
+            .Some(_) => {
+                if !pairs.is_empty() {
+                    let last_pair = pairs[pairs.len() - 1]
+                    .Some(encode_oracle_page_key(by_mint, slot, last_pair.0, last_pair.1))
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+    } else if after_key is .Some(_) {
+        let max_rows = q.limit ?? index.MAX_LIST_ACCOUNTS
+        let (p, _) = collect_program_pages(
+            q.program,
+            q.filters.view_of(),
+            q.changed_since_slot,
+            false,
+            by_mint,
+            slot,
+            max_rows,
+            after_key,
+            cursor_slot,
+            false,
+            store,
+            idx,
+        )?
+        pairs = move p
+    } else {
+        let (rows, _) = try {
+            idx.program_accounts(store, index.ProgramQuery {
+                program: q.program,
+                filters: q.filters.view_of().to_vec(),
+                limit: .None,
+                pagination_key: .None,
+                changed_since_slot: q.changed_since_slot,
+            })?
+        } catch {
+            e => fail map_index_error(e),
+        }
+        if q.limit is .Some(lim) {
+            if rows.len() > lim {
+                fail err_limit_exceeded(
+                    "more than 50000 accounts or 64 MB of data fit; use getProgramAccountsV2 with cursor pagination or narrower filters",
+                )
+            }
+        }
+        pairs = move rows
+    }
+
+    if !v2 && pairs.len() > 1 {
+        pairs.sort_by { a, b => index.compare_keys(a.0, b.0) }
+    }
+
+    let encoded_list = encode_account_pair_list(pairs.view_of(), q.encoding, q.data_slice, slot, store)?
+
+    let value: codec.JsonValue = if v2 {
+        let pk_val: codec.JsonValue = match next_cursor {
+            .Some(c) => codec.JsonValue.Str(move c),
+            .None => codec.JsonValue.Null,
+        }
+        codec.JsonValue.Object([
+            ("accounts", codec.JsonValue.Array(move encoded_list)),
+            ("paginationKey", move pk_val),
+        ])
+    } else {
+        codec.JsonValue.Array(move encoded_list)
+    }
+
+    let result = if q.with_context {
+        with_context_json(slot, move value)
+    } else {
+        move value
+    }
+
+    let note: Option<codec.JsonValue> = match page_before_slot {
+        .Some(prev) => .Some(codec.JsonValue.Object([
+            ("pageBeforeSlot", codec.JsonValue.Uint(prev)),
+        ])),
+        .None => .None,
+    }
+
+    AccountsRpcResponse { result: move result, blood_note: move note }
+}
+
+// ============================================================================
+// 3. Token Account Lists, Balances, Supply, Largest Accounts
+// ============================================================================
+
+pub fn rpc_get_token_accounts_by_owner(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    idx: index.IndexStore,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let filter = parse_token_list_filter(params, "owner")?
+    let (encoding, data_slice) = parse_account_config(params, 2)?
+    let at = parse_read_at(params, 2, exact)?
+    let slot = require_list_slot(exact, at, filter.subject)?
+
+    let pairs = try {
+        idx.tokens_by_owner(store, filter.subject, filter.mint, filter.program)?
+    } catch {
+        e => fail map_index_error(e),
+    }
+
+    let encoded = encode_account_pair_list(pairs.view_of(), encoding, data_slice, slot, store)?
+    AccountsRpcResponse {
+        result: with_context_json(slot, codec.JsonValue.Array(move encoded)),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_token_accounts_by_delegate(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    idx: index.IndexStore,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let filter = parse_token_list_filter(params, "delegate")?
+    let (encoding, data_slice) = parse_account_config(params, 2)?
+    let at = parse_read_at(params, 2, exact)?
+    let slot = require_list_slot(exact, at, filter.subject)?
+
+    let pairs = try {
+        idx.tokens_by_delegate(store, filter.subject, filter.mint, filter.program)?
+    } catch {
+        e => fail map_index_error(e),
+    }
+
+    let encoded = encode_account_pair_list(pairs.view_of(), encoding, data_slice, slot, store)?
+    AccountsRpcResponse {
+        result: with_context_json(slot, codec.JsonValue.Array(move encoded)),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_token_account_balance(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let arr = require_params_array(params, "Invalid token account address")?
+    if arr.is_empty() {
+        fail err_invalid_params("Invalid token account address")
+    }
+    let token_key = parse_pubkey_json(arr[0], "Invalid token account address")?
+    let at = parse_read_at(params, 1, exact)?
+
+    let keys: [codec.Key; 1] = [token_key]
+    let (slot, rows) = read_live_accounts_at_slot(store, exact, keys, at)?
+    let .Some(acct) = rows[0] else {
+        fail err_invalid_params("Invalid param: could not find account")
+    }
+    let .Some(meta) = codec.parse_token_account_meta(acct.owner, acct.data.view_of()) else {
+        fail err_invalid_params("Invalid param: not a Token account")
+    }
+    let mint_key = meta.mint
+
+    let (eff_slot, eff_rows, units_map) = read_accounts_with_units(
+        store,
+        exact,
+        keys,
+        [mint_key],
+        slot,
+        move rows,
+        at,
+    )?
+
+    let eff_amount_opt: Option<u64> = match eff_rows[0] {
+        .Some(a) => match codec.parse_token_account_meta(a.owner, a.data.view_of()) {
+            .Some(m) => if m.mint == mint_key { .Some(m.amount) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let .Some(amount) = eff_amount_opt else {
+        fail err_invalid_params("Invalid param: could not find account")
+    }
+    let .Some(u) = units_map.lookup(mint_key) else {
+        // Verify mint account itself is exact (not in-doubt / stale / missing Clock) before claiming missing mint.
+        if exact.is_in_doubt(mint_key) {
+            fail map_exact_refusal(
+                tap.ExactRefusal.AccountInDoubt {
+                    key: mint_key,
+                    last_exact_slot: exact.doubt_slot(mint_key) ?? 0u64,
+                },
+                exact,
+                [mint_key],
+            )
+        }
+        let _ = require_account_slot(exact, [token_key, mint_key], ReadAt {
+            commitment: CommitmentLevel.Confirmed,
+            finalized_cap: .None,
+            min_context_slot: .None,
+        })?
+        let mint_opt = try {
+            store.get(mint_key)?
+        } catch {
+            e => fail map_accounts_error(e),
+        }
+        if filter_live_account(mint_opt) is .Some(m_acct) {
+            if parse_spl_mint_decimals(m_acct).is_some() && mint_has_timed_extension(m_acct) {
+                let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+                let data = codec.JsonValue.Object([
+                    ("exactSlot", codec.JsonValue.Uint(exact.exact_slot)),
+                    ("staleAccounts", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(mint_key))])),
+                    ("tip", codec.JsonValue.Uint(tip)),
+                ])
+                fail RpcError.with_data(ERR_NOT_EXACT, "account state stale pending full SVM replay", move data)
+            }
+        }
+        fail err_invalid_params("Invalid param: could not find mint")
+    }
+
+    AccountsRpcResponse {
+        result: with_context_json(eff_slot, u.to_json(amount)),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_token_supply(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let arr = require_params_array(params, "Invalid token mint address")?
+    if arr.is_empty() {
+        fail err_invalid_params("Invalid token mint address")
+    }
+    let mint_key = parse_pubkey_json(arr[0], "Invalid token mint address")?
+    let at = parse_read_at(params, 1, exact)?
+
+    let keys: [codec.Key; 1] = [mint_key]
+    let (slot, rows) = read_live_accounts_at_slot(store, exact, keys, at)?
+    let (eff_slot, eff_rows, units_map) = read_accounts_with_units(
+        store,
+        exact,
+        keys,
+        [mint_key],
+        slot,
+        move rows,
+        at,
+    )?
+
+    let .Some(acct) = eff_rows[0] else {
+        fail err_invalid_params("Invalid param: could not find account")
+    }
+    let .Some(mint) = parse_spl_mint_account(acct.owner, acct.data.view_of()) else {
+        fail err_invalid_params("Invalid param: not a Token mint")
+    }
+    if !mint.is_initialized {
+        fail err_invalid_params("Invalid param: not a Token mint")
+    }
+    let units_opt: Option<TokenUnits> = match units_map.lookup(mint_key) {
+        .Some(u) => .Some(u),
+        .None => TokenUnits.plain_of(acct),
+    }
+    let .Some(u) = units_opt else {
+        let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+        let data = codec.JsonValue.Object([
+            ("exactSlot", codec.JsonValue.Uint(exact.exact_slot)),
+            ("staleAccounts", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(mint_key))])),
+            ("tip", codec.JsonValue.Uint(tip)),
+        ])
+        fail RpcError.with_data(ERR_NOT_EXACT, "account state stale pending full SVM replay", move data)
+    }
+
+    AccountsRpcResponse {
+        result: with_context_json(eff_slot, u.to_json(mint.supply)),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_token_largest_accounts(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    idx: index.IndexStore,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let arr = require_params_array(params, "getTokenLargestAccounts expects [mintPubkey]")?
+    if arr.is_empty() {
+        fail err_invalid_params("getTokenLargestAccounts expects [mintPubkey]")
+    }
+    let mint_key = parse_pubkey_json(arr[0], "getTokenLargestAccounts expects [mintPubkey]")?
+    let at = parse_read_at(params, 1, exact)?
+    let slot = require_list_slot(exact, at, mint_key)?
+
+    let mint_acct_opt = try {
+        store.get(mint_key)?
+    } catch {
+        e => fail map_accounts_error(e),
+    }
+    let .Some(mint_acct) = filter_live_account(mint_acct_opt) else {
+        fail err_invalid_params("Invalid param: could not find mint")
+    }
+    let units_map = if store.exact_slot() == slot {
+        resolve_units_for_list(store, [mint_key])?
+    } else {
+        let (plain_only, _) = resolve_plain_and_timed_mints(store, [mint_key])?
+        move plain_only
+    }
+    let .Some(u) = units_map.lookup(mint_key) else {
+        if parse_spl_mint_decimals(mint_acct).is_some() && mint_has_timed_extension(mint_acct) {
+            let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+            let data = codec.JsonValue.Object([
+                ("exactSlot", codec.JsonValue.Uint(exact.exact_slot)),
+                ("staleAccounts", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(mint_key))])),
+                ("tip", codec.JsonValue.Uint(tip)),
+            ])
+            fail RpcError.with_data(ERR_NOT_EXACT, "account state stale pending full SVM replay", move data)
+        }
+        fail err_invalid_params("Invalid param: not a Token mint")
+    }
+
+    // Probe 21 entries first; only expand if rank 20 and rank 21 tie so we pick the higher
+    // pubkeys on equal amounts (Agave / state/src/programs.rs::largest tie-breaker: amount DESC, key DESC).
+    let raw_largest = try {
+        idx.holders_by_mint(store, mint_key, MAX_TOKEN_LARGEST + 1u64)?
+    } catch {
+        e => fail map_index_error(e),
+    }
+    let largest: Vec<(codec.Key, u64, codec.StoredAccount)> = if raw_largest.len() > MAX_TOKEN_LARGEST
+        && raw_largest[MAX_TOKEN_LARGEST].1 == raw_largest[MAX_TOKEN_LARGEST - 1u64].1
+    {
+        try {
+            idx.holders_by_mint(store, mint_key, index.MAX_LIST_ACCOUNTS)?
+        } catch {
+            e => fail map_index_error(e),
+        }
+    } else {
+        move raw_largest
+    }
+    if largest.len() > 1u64 {
+        largest.sort_by { a, b =>
+            if a.1 > b.1 {
+                Ordering.Less
+            } else if a.1 < b.1 {
+                Ordering.Greater
+            } else {
+                // Higher pubkey comes first on tied amounts (Reverse((amount, key))).
+                index.compare_keys(b.0, a.0)
+            }
+        }
+    }
+    let take_n = std.num.min(largest.len(), MAX_TOKEN_LARGEST)
+
+    let entries: Vec<codec.JsonValue> = Vec.with_capacity(take_n)
+    for i in 0..take_n {
+        let addr_str = codec.key_to_base58(largest[i].0)
+        let amt = largest[i].1
+        let base_json = u.to_json(amt)
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("address", codec.JsonValue.Str(move addr_str)),
+        ]
+        if base_json is .Object(base_fields) {
+            for pair in base_fields {
+                fields.push((pair.0.clone(), clone_json(pair.1)))
+            }
+        }
+        entries.push(codec.JsonValue.Object(move fields))
+    }
+
+    AccountsRpcResponse {
+        result: with_context_json(slot, codec.JsonValue.Array(move entries)),
+        blood_note: .None,
+    }
+}
+
+// ============================================================================
+// 4. getSupply & getLargestAccounts
+// ============================================================================
+
+pub fn rpc_get_supply(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    idx: index.IndexStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let cfg = validate_optional_config(params, 0)?
+    let at = parse_read_at(params, 0, exact)?
+
+    let without_list = match cfg {
+        .None => false,
+        .Some(obj) => match obj.get_field_view("excludeNonCirculatingAccountsList") {
+            .None => false,
+            .Some(v) => match v.as_bool() {
+                .Some(b) => b,
+                .None => fail err_invalid_params("excludeNonCirculatingAccountsList must be true or false"),
+            },
+        },
+    }
+
+    let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+    let slot = exact.exact_slot
+    let recent = slot > 0u64 && (tip <= slot || tip - slot <= tap.MAX_EXACT_LAG_SLOTS)
+    if !recent || !exact.lists_exact() {
+        let data = codec.JsonValue.Object([
+            ("exactSlot", codec.JsonValue.Uint(slot)),
+            ("tip", codec.JsonValue.Uint(tip)),
+        ])
+        fail RpcError.with_data(ERR_NOT_EXACT, "the supply is not known at a recent slot", move data)
+    }
+
+    let idx_slot = idx.effective_slot()
+    let total_opt: Option<u64> = if bank_state.capitalization > 0u64 && (bank_state.slot == 0u64 || bank_state.slot == slot) {
+        .Some(bank_state.capitalization)
+    } else if idx.total_supply > 0u64 && (idx_slot == 0u64 || idx_slot == slot) {
+        .Some(idx.total_supply)
+    } else {
+        .None
+    }
+    let .Some(total) = total_opt else {
+        let data = codec.JsonValue.Object([
+            ("exactSlot", codec.JsonValue.Uint(slot)),
+            ("tip", codec.JsonValue.Uint(tip)),
+        ])
+        fail RpcError.with_data(ERR_NOT_EXACT, "the supply is not known at a recent slot", move data)
+    }
+
+    let breakdown = try {
+        idx.compute_supply_with_total(store, total)?
+    } catch {
+        index.IndexError.Io { msg: _ } => {
+            let data = codec.JsonValue.Object([
+                ("exactSlot", codec.JsonValue.Uint(slot)),
+                ("tip", codec.JsonValue.Uint(tip)),
+            ])
+            fail RpcError.with_data(ERR_NOT_EXACT, "the supply is not known at a recent slot", move data)
+        },
+        e => fail map_index_error(e),
+    }
+
+    // Match state/src/rpc/supply.rs::answer: check minContextSlot AFTER confirming supply is known.
+    if at.min_context_slot is .Some(min_s) && slot < min_s {
+        let data = codec.JsonValue.Object([
+            ("contextSlot", codec.JsonValue.Uint(slot)),
+        ])
+        fail RpcError.with_data(ERR_NOT_EXACT, "Minimum context slot has not been reached", move data)
+    }
+
+    let keepers_json: Vec<codec.JsonValue> = if without_list {
+        []
+    } else {
+        let out: Vec<codec.JsonValue> = Vec.with_capacity(breakdown.non_circulating_accounts.len())
+        for k in breakdown.non_circulating_accounts {
+            out.push(codec.JsonValue.Str(codec.key_to_base58(k)))
+        }
+        move out
+    }
+
+    let val = codec.JsonValue.Object([
+        ("circulating", codec.JsonValue.Uint(breakdown.circulating)),
+        ("nonCirculating", codec.JsonValue.Uint(breakdown.non_circulating)),
+        ("nonCirculatingAccounts", codec.JsonValue.Array(move keepers_json)),
+        ("total", codec.JsonValue.Uint(breakdown.total)),
+    ])
+
+    AccountsRpcResponse {
+        result: with_context_json(slot, move val),
+        blood_note: .None,
+    }
+}
+
+pub fn rpc_get_largest_accounts() -> AccountsRpcResponse fails { RpcError } {
+    fail err_method_not_found(
+        "getLargestAccounts is not available on this node: it does not order the accounts by their lamports",
+    )
+}
+
+// ============================================================================
+// 5. getMinimumBalanceForRentExemption (Reads REAL SysvarRent — NEVER hardcoded!)
+// ============================================================================
+
+pub fn rpc_get_minimum_balance_for_rent_exemption(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let arr = require_params_array(params, "dataLen must be a non-negative integer")?
+    if arr.is_empty() {
+        fail err_invalid_params("dataLen must be a non-negative integer")
+    }
+    let .Some(data_len) = arr[0].as_u64() else {
+        fail err_invalid_params("dataLen must be a non-negative integer")
+    }
+    let cfg = validate_optional_config(params, 1)?
+    let _ = parse_commitment(cfg)?
+
+    let rent_acct_opt = try {
+        store.get(codec.SYSVAR_RENT_ID)?
+    } catch {
+        e => fail map_accounts_error(e),
+    }
+
+    let rent_opt: Option<codec.Rent> = match filter_live_account(rent_acct_opt) {
+        .Some(acct) => codec.parse_rent_sysvar(acct.data.view_of()),
+        .None => .None,
+    }
+
+    let .Some(rent) = rent_opt else {
+        let tip = std.num.max(exact.tip_slot, exact.exact_slot)
+        let data = codec.JsonValue.Object([
+            ("exactSlot", codec.JsonValue.Uint(exact.exact_slot)),
+            ("staleAccounts", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(codec.SYSVAR_RENT_ID))])),
+            ("tip", codec.JsonValue.Uint(tip)),
+        ])
+        fail RpcError.with_data(ERR_NOT_EXACT, "account state stale pending full SVM replay", move data)
+    }
+
+    let once = data_len.saturating_add(128u64).saturating_mul(rent.lamports_per_byte)
+    let raw_bal = if rent.times == 1.0 {
+        once
+    } else {
+        stake_f64_to_u64_sat(once.to_f64() * rent.times)
+    }
+    let min_bal = std.num.max(raw_bal, 1u64)
+    AccountsRpcResponse {
+        result: codec.JsonValue.Uint(min_bal),
+        blood_note: .None,
+    }
+}
+
+// ============================================================================
+// 6. getStakeMinimumDelegation & getStakeActivation
+// ============================================================================
+
+priv fn parse_feature_activation_slot(acct: codec.StoredAccount) -> Option<u64> {
+    if acct.lamports == 0u64 || acct.owner != codec.FEATURE_PROGRAM_ID || acct.data.len() < 9 {
+        return .None
+    }
+    if acct.data[0] != 1u8 {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(acct.data.view_of(), 1))
+}
+
+pub fn rpc_get_stake_minimum_delegation(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let at = parse_read_at(params, 0, exact)?
+    let keys: [codec.Key; 1] = [STAKE_RAISE_MIN_DELEGATION_FEATURE_ID]
+    let (slot, rows) = read_live_accounts_at_slot(store, exact, keys, at)?
+    let raised = match rows[0] {
+        .Some(acct) => parse_feature_activation_slot(acct).is_some(),
+        .None => false,
+    }
+    let least: u64 = if raised { 1_000_000_000u64 } else { 1u64 }
+    AccountsRpcResponse {
+        result: with_context_json(slot, codec.JsonValue.Uint(least)),
+        blood_note: .None,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct RpcStakeDelegation {
+    voter: codec.Key
+    stake: u64
+    activation_epoch: u64
+    deactivation_epoch: u64
+}
+
+@derive(Copy, Eq)
+priv struct RpcStakeHistoryEntry {
+    epoch: u64
+    effective: u64
+    activating: u64
+    deactivating: u64
+}
+
+priv fn parse_rpc_stake_delegation(data: [u8]) -> Option<RpcStakeDelegation> {
+    if data.len() < 188 {
+        return .None
+    }
+    if std.bytes.load_u32_le(data, 0) != 2u32 {
+        return .None
+    }
+    let v_bytes: [u8; 32] = [0u8; 32]
+    for i in 0..32 { v_bytes[i] = data[124 + i] }
+    let voter = codec.Key { bytes: v_bytes }
+    if voter == codec.Key.zero() {
+        return .None
+    }
+    let stake = std.bytes.load_u64_le(data, 156)
+    if stake == 0u64 {
+        return .None
+    }
+    let activation_epoch = std.bytes.load_u64_le(data, 164)
+    let deactivation_epoch = std.bytes.load_u64_le(data, 172)
+    .Some(RpcStakeDelegation { voter, stake, activation_epoch, deactivation_epoch })
+}
+
+priv fn parse_rpc_stake_history(data: [u8]) -> Map<u64, RpcStakeHistoryEntry> {
+    let out: Map<u64, RpcStakeHistoryEntry> = Map.new()
+    if data.len() < 8 {
+        return move out
+    }
+    let count = std.bytes.load_u64_le(data, 0)
+    let max_fit = (data.len() - 8) / 32
+    let len = std.num.min(std.num.min(count, max_fit), STAKE_HISTORY_MAX_ENTRIES)
+    let pos: u64 = 8
+    for _ in 0..len {
+        let epoch = std.bytes.load_u64_le(data, pos)
+        let effective = std.bytes.load_u64_le(data, pos + 8)
+        let activating = std.bytes.load_u64_le(data, pos + 16)
+        let deactivating = std.bytes.load_u64_le(data, pos + 24)
+        pos += 32
+        out.insert(epoch, RpcStakeHistoryEntry { epoch, effective, activating, deactivating })
+    }
+    move out
+}
+
+priv fn stake_f64_to_u64_sat(x: f64) -> u64 {
+    if std.f64.is_nan(x) || x <= 0.0 {
+        return 0u64
+    }
+    if x >= 18446744073709551616.0 {
+        return std.u64.MAX
+    }
+    x.to_u64()
+}
+
+priv fn stake_warmup_rate(epoch: u64) -> f64 {
+    if epoch >= STAKE_NEW_WARMUP_RATE_EPOCH {
+        STAKE_NEW_WARMUP_RATE
+    } else {
+        STAKE_DEFAULT_WARMUP_RATE
+    }
+}
+
+priv fn compute_stake_activating(
+    d: RpcStakeDelegation,
+    target_epoch: u64,
+    history: Map<u64, RpcStakeHistoryEntry>,
+) -> (u64, u64) {
+    if d.activation_epoch == std.u64.MAX {
+        return (d.stake, 0u64)
+    }
+    if d.activation_epoch >= d.deactivation_epoch {
+        return (0u64, 0u64)
+    }
+    if target_epoch == d.activation_epoch {
+        return (0u64, d.stake)
+    }
+    if target_epoch < d.activation_epoch {
+        return (0u64, 0u64)
+    }
+    let .Some(first_entry) = history.lookup(d.activation_epoch) else {
+        return (d.stake, 0u64)
+    }
+    let prev = first_entry
+    let cur_epoch = d.activation_epoch
+    let cur_eff: u64 = 0
+    let stop_epoch = std.num.min(target_epoch, d.deactivation_epoch)
+    while true {
+        cur_epoch += 1
+        if prev.activating == 0u64 {
+            break
+        }
+        let rem = d.stake.saturating_sub(cur_eff)
+        let weight = rem.to_f64() / prev.activating.to_f64()
+        let rate = stake_warmup_rate(cur_epoch)
+        let cluster_delta = prev.effective.to_f64() * rate
+        let newly_eff = std.num.max(stake_f64_to_u64_sat(weight * cluster_delta), 1u64)
+        cur_eff = std.num.min(cur_eff.saturating_add(newly_eff), d.stake)
+        if cur_eff >= d.stake {
+            cur_eff = d.stake
+            break
+        }
+        if cur_epoch >= stop_epoch {
+            break
+        }
+        let .Some(next_entry) = history.lookup(cur_epoch) else {
+            break
+        }
+        prev = next_entry
+    }
+    (cur_eff, d.stake.saturating_sub(cur_eff))
+}
+
+priv fn compute_stake_activation(
+    d: RpcStakeDelegation,
+    target_epoch: u64,
+    history: Map<u64, RpcStakeHistoryEntry>,
+) -> (u64, u64, u64) {
+    let (eff, act) = compute_stake_activating(d, target_epoch, history)
+    if target_epoch < d.deactivation_epoch {
+        return (eff, act, 0u64)
+    }
+    if target_epoch == d.deactivation_epoch {
+        return (eff, 0u64, eff)
+    }
+    let .Some(first_entry) = history.lookup(d.deactivation_epoch) else {
+        return (0u64, 0u64, 0u64)
+    }
+    let prev = first_entry
+    let cur_epoch = d.deactivation_epoch
+    let cur_eff = eff
+    while true {
+        cur_epoch += 1
+        if prev.deactivating == 0u64 || cur_eff == 0u64 {
+            break
+        }
+        let weight = cur_eff.to_f64() / prev.deactivating.to_f64()
+        let rate = stake_warmup_rate(cur_epoch)
+        let cluster_delta = prev.effective.to_f64() * rate
+        let newly_not_eff = std.num.max(stake_f64_to_u64_sat(weight * cluster_delta), 1u64)
+        cur_eff = cur_eff.saturating_sub(newly_not_eff)
+        if cur_eff == 0u64 || cur_epoch >= target_epoch {
+            break
+        }
+        let .Some(next_entry) = history.lookup(cur_epoch) else {
+            break
+        }
+        prev = next_entry
+    }
+    (cur_eff, 0u64, cur_eff)
+}
+
+pub fn rpc_get_stake_activation(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let arr = require_params_array(params, "Invalid stake account address")?
+    if arr.is_empty() {
+        fail err_invalid_params("Invalid stake account address")
+    }
+    let stake_key = parse_pubkey_json(arr[0], "Invalid stake account address")?
+    let cfg = validate_optional_config(params, 1)?
+    let at = parse_read_at(params, 1, exact)?
+
+    let explicit_epoch: Option<u64> = match cfg {
+        .None => .None,
+        .Some(obj) => match obj.get_field_view("epoch") {
+            .None => .None,
+            .Some(v) => if v.is_null() {
+                .None
+            } else {
+                match v.as_u64() {
+                    .Some(ep) => .Some(ep),
+                    .None => fail err_invalid_params("epoch must be a non-negative integer"),
+                }
+            },
+        },
+    }
+
+    let keys: [codec.Key; 2] = [stake_key, codec.SYSVAR_STAKE_HISTORY_ID]
+    let (slot, rows) = read_live_accounts_at_slot(store, exact, keys, at)?
+    let .Some(acct) = rows[0] else {
+        fail err_invalid_params("account not found")
+    }
+    if acct.owner != codec.STAKE_PROGRAM_ID {
+        fail err_invalid_params("account is not a Stake account")
+    }
+
+    let history: Map<u64, RpcStakeHistoryEntry> = match rows[1] {
+        .Some(h_acct) => parse_rpc_stake_history(h_acct.data.view_of()),
+        .None => Map.new(),
+    }
+
+    let target_epoch = match explicit_epoch {
+        .Some(ep) => ep,
+        .None => bank.epoch_of_slot(bank_state.epoch_schedule, slot),
+    }
+
+    let .Some(delegation) = parse_rpc_stake_delegation(acct.data.view_of()) else {
+        return AccountsRpcResponse {
+            result: codec.JsonValue.Object([
+                ("active", codec.JsonValue.Uint(0u64)),
+                ("inactive", codec.JsonValue.Uint(acct.lamports)),
+                ("state", codec.JsonValue.Str("inactive")),
+            ]),
+            blood_note: .None,
+        }
+    }
+
+    let (effective, activating, deactivating) = compute_stake_activation(delegation, target_epoch, history)
+    let state_str = if deactivating > 0u64 {
+        "deactivating"
+    } else if activating > 0u64 {
+        "activating"
+    } else if effective > 0u64 {
+        "active"
+    } else {
+        "inactive"
+    }
+    let inactive = delegation.stake.saturating_sub(effective)
+
+    AccountsRpcResponse {
+        result: codec.JsonValue.Object([
+            ("active", codec.JsonValue.Uint(effective)),
+            ("inactive", codec.JsonValue.Uint(inactive)),
+            ("state", codec.JsonValue.Str(state_str)),
+        ]),
+        blood_note: .None,
+    }
+}
+
+// ============================================================================
+// 7. DAS: getAsset & getAssetsByOwner
+// ============================================================================
+
+priv fn short_addr(addr: str) -> str {
+    let n = addr.len()
+    if n <= 8 {
+        return addr.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(11)
+    for i in 0..4 { out.push_byte(addr.byte(i)) }
+    out.push_str("...")
+    for i in (n - 4)..n { out.push_byte(addr.byte(i)) }
+    std.bytes.Bytes.into_str(move out) ?? addr.clone()
+}
+
+priv fn format_das_asset_json(
+    mint_str: str,
+    mint: ParsedSplMint,
+    slot: u64,
+) -> codec.JsonValue {
+    let symbol = short_addr(mint_str)
+    let name = symbol.clone()
+    let token_program = codec.key_to_base58(mint.token_program)
+    let mint_auth_opt: Option<str> = match mint.mint_authority {
+        .Some(k) => .Some(codec.key_to_base58(k)),
+        .None => .None,
+    }
+    let freeze_auth_opt: Option<str> = match mint.freeze_authority {
+        .Some(k) => .Some(codec.key_to_base58(k)),
+        .None => .None,
+    }
+
+    let authorities: Vec<codec.JsonValue> = []
+    if mint_auth_opt is .Some(ma) {
+        authorities.push(codec.JsonValue.Object([
+            ("address", codec.JsonValue.Str(ma.clone())),
+            ("scopes", codec.JsonValue.Array([codec.JsonValue.Str("full")])),
+        ]))
+    }
+
+    let token_info: Vec<(str, codec.JsonValue)> = [
+        ("decimals", codec.JsonValue.Uint(mint.decimals.to_u64())),
+    ]
+    if freeze_auth_opt is .Some(fa) {
+        token_info.push(("freeze_authority", codec.JsonValue.Str(fa.clone())))
+    }
+    if mint_auth_opt is .Some(ma) {
+        token_info.push(("mint_authority", codec.JsonValue.Str(ma.clone())))
+    }
+    token_info.push(("supply", codec.JsonValue.Uint(mint.supply)))
+    token_info.push(("symbol", codec.JsonValue.Str(symbol.clone())))
+    token_info.push(("token_program", codec.JsonValue.Str(move token_program)))
+
+    let mint_auth_json: codec.JsonValue = match mint_auth_opt {
+        .Some(s) => codec.JsonValue.Str(s.clone()),
+        .None => codec.JsonValue.Null,
+    }
+    let freeze_auth_json: codec.JsonValue = match freeze_auth_opt {
+        .Some(s) => codec.JsonValue.Str(s.clone()),
+        .None => codec.JsonValue.Null,
+    }
+
+    codec.JsonValue.Object([
+        ("authorities", codec.JsonValue.Array(move authorities)),
+        ("blood_forensics", codec.JsonValue.Object([
+            ("creator", codec.JsonValue.Null),
+            ("freeze_authority", move freeze_auth_json),
+            ("holders", codec.JsonValue.Null),
+            ("market_cap_usd", codec.JsonValue.Null),
+            ("mint_authority", move mint_auth_json),
+        ])),
+        ("burnt", codec.JsonValue.Bool(false)),
+        ("compression", codec.JsonValue.Object([
+            ("asset_hash", codec.JsonValue.Str("")),
+            ("compressed", codec.JsonValue.Bool(false)),
+            ("creator_hash", codec.JsonValue.Str("")),
+            ("data_hash", codec.JsonValue.Str("")),
+            ("eligible", codec.JsonValue.Bool(false)),
+            ("leaf_id", codec.JsonValue.Uint(0u64)),
+            ("seq", codec.JsonValue.Uint(0u64)),
+            ("tree", codec.JsonValue.Str("")),
+        ])),
+        ("content", codec.JsonValue.Object([
+            ("$$schema", codec.JsonValue.Str("https://schema.metaplex.com/nft1.0.json")),
+            ("files", codec.JsonValue.Array([])),
+            ("json_uri", codec.JsonValue.Str("")),
+            ("links", codec.JsonValue.Object([])),
+            ("metadata", codec.JsonValue.Object([
+                ("description", codec.JsonValue.Str("")),
+                ("name", codec.JsonValue.Str(move name)),
+                ("symbol", codec.JsonValue.Str(move symbol)),
+                ("token_standard", codec.JsonValue.Str("Fungible")),
+            ])),
+        ])),
+        ("creators", codec.JsonValue.Array([])),
+        ("grouping", codec.JsonValue.Array([])),
+        ("id", codec.JsonValue.Str(mint_str.clone())),
+        ("interface", codec.JsonValue.Str("FungibleToken")),
+        ("last_indexed_slot", codec.JsonValue.Uint(slot)),
+        ("mutable", codec.JsonValue.Bool(mint.mint_authority.is_some())),
+        ("ownership", codec.JsonValue.Object([
+            ("delegate", codec.JsonValue.Null),
+            ("delegated", codec.JsonValue.Bool(false)),
+            ("frozen", codec.JsonValue.Bool(false)),
+            ("owner", codec.JsonValue.Str("")),
+            ("ownership_model", codec.JsonValue.Str("token")),
+        ])),
+        ("royalty", codec.JsonValue.Object([
+            ("basis_points", codec.JsonValue.Uint(0u64)),
+            ("locked", codec.JsonValue.Bool(false)),
+            ("percent", codec.JsonValue.Uint(0u64)),
+            ("primary_sale_happened", codec.JsonValue.Bool(false)),
+            ("royalty_model", codec.JsonValue.Str("creators")),
+            ("target", codec.JsonValue.Null),
+        ])),
+        ("supply", codec.JsonValue.Null),
+        ("token_info", codec.JsonValue.Object(move token_info)),
+    ])
+}
+
+pub fn rpc_get_asset(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let field_names: [str; 3] = ["id", "mint", "address"]
+    let .Some((mint_str, mint_key)) = extract_address_param(params, field_names) else {
+        fail err_invalid_params("Expected { id: <mint> } or [<mint>]")
+    }
+    let at = ReadAt { commitment: CommitmentLevel.Confirmed, finalized_cap: .None, min_context_slot: .None }
+    let (slot, rows) = read_live_accounts_at_slot(store, exact, [mint_key], at)?
+    let .Some(acct) = rows[0] else {
+        fail RpcError.new(ERR_SERVER_ERROR, "Asset not found")
+    }
+    let .Some(mint) = parse_spl_mint_account(acct.owner, acct.data.view_of()) else {
+        fail RpcError.new(ERR_SERVER_ERROR, "Asset not found")
+    }
+    AccountsRpcResponse {
+        result: format_das_asset_json(mint_str, mint, slot),
+        blood_note: .None,
+    }
+}
+
+priv fn extract_das_options(params: codec.JsonValue) -> Option<view codec.JsonValue> {
+    match params {
+        .Object(_) => .Some(params),
+        .Array(items) => {
+            if items.len() >= 1 && (items[0] is .Object(_)) {
+                return .Some(items[0])
+            }
+            if items.len() >= 2 && (items[1] is .Object(_)) {
+                return .Some(items[1])
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn rpc_get_assets_by_owner(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    idx: index.IndexStore,
+    exact: tap.ExactState,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    let field_names: [str; 3] = ["ownerAddress", "owner", "address"]
+    let .Some((owner_str, owner_key)) = extract_address_param(params, field_names) else {
+        fail err_invalid_params("Expected { ownerAddress: <wallet>, page?, limit? } or [<wallet>]")
+    }
+
+    let opts = extract_das_options(params)
+    let page: u64 = match opts {
+        .None => 1u64,
+        .Some(o) => match o.get_field_view("page") {
+            .None => 1u64,
+            .Some(v) => if v.is_null() {
+                1u64
+            } else {
+                match v.as_u64() {
+                    .Some(p) => std.num.max(std.num.min(p, 1_000u64), 1u64),
+                    .None => fail err_invalid_params("page must be a positive integer"),
+                }
+            },
+        },
+    }
+    let limit: u64 = match opts {
+        .None => 100u64,
+        .Some(o) => match o.get_field_view("limit") {
+            .None => 100u64,
+            .Some(v) => if v.is_null() {
+                100u64
+            } else {
+                match v.as_u64() {
+                    .Some(l) => std.num.max(std.num.min(l, 1_000u64), 1u64),
+                    .None => fail err_invalid_params("limit must be a positive integer"),
+                }
+            },
+        },
+    }
+
+    let at = ReadAt { commitment: CommitmentLevel.Confirmed, finalized_cap: .None, min_context_slot: .None }
+    let slot = require_list_slot(exact, at, owner_key)?
+
+    let pairs = try {
+        idx.tokens_by_owner(store, owner_key, .None, .None)?
+    } catch {
+        e => fail map_index_error(e),
+    }
+
+    // Collect non-zero token holdings and unique mints.
+    let holdings: Vec<(codec.Key, codec.TokenAccountMeta, codec.Key)> = []
+    let mint_set: Set<codec.Key> = Set.new()
+    let mint_keys: Vec<codec.Key> = []
+    for pair in pairs {
+        if pair.1.lamports == 0u64 {
+            continue
+        }
+        if codec.parse_token_account_meta(pair.1.owner, pair.1.data.view_of()) is .Some(meta) {
+            if meta.owner == owner_key && meta.amount > 0u64 {
+                holdings.push((pair.0, meta, pair.1.owner))
+                if mint_set.insert(meta.mint) {
+                    mint_keys.push(meta.mint)
+                }
+            }
+        }
+    }
+
+    // Resolve decimals for each mint.
+    let mint_decimals: Map<codec.Key, u8> = Map.with_capacity(mint_keys.len())
+    if !mint_keys.is_empty() {
+        let (_, m_rows) = try {
+            store.get_many(mint_keys.view_of())?
+        } catch {
+            e => fail map_accounts_error(e),
+        }
+        for i in 0..mint_keys.len() {
+            let mk = mint_keys[i]
+            if mk == codec.WRAPPED_SOL_MINT {
+                mint_decimals.insert(mk, 9u8)
+            } else if m_rows[i] is .Some(m_acct) {
+                if parse_spl_mint_decimals(m_acct) is .Some(dec) {
+                    mint_decimals.insert(mk, dec)
+                }
+            }
+        }
+    }
+
+    let total = holdings.len()
+    let start = (page - 1u64).saturating_mul(limit)
+    let end = std.num.min(start.saturating_add(limit), total)
+    let items: Vec<codec.JsonValue> = []
+    let idx_i = start
+    while idx_i < end {
+        let ata_key = holdings[idx_i].0
+        let meta = holdings[idx_i].1
+        let prog_key = holdings[idx_i].2
+        let mint_str = codec.key_to_base58(meta.mint)
+        let symbol = short_addr(mint_str)
+        let dec_val: codec.JsonValue = match mint_decimals.lookup(meta.mint) {
+            .Some(d) => codec.JsonValue.Uint(d.to_u64()),
+            .None => codec.JsonValue.Null,
+        }
+        items.push(codec.JsonValue.Object([
+            ("authorities", codec.JsonValue.Array([])),
+            ("burnt", codec.JsonValue.Bool(false)),
+            ("compression", codec.JsonValue.Object([
+                ("asset_hash", codec.JsonValue.Str("")),
+                ("compressed", codec.JsonValue.Bool(false)),
+                ("creator_hash", codec.JsonValue.Str("")),
+                ("data_hash", codec.JsonValue.Str("")),
+                ("eligible", codec.JsonValue.Bool(false)),
+                ("leaf_id", codec.JsonValue.Uint(0u64)),
+                ("seq", codec.JsonValue.Uint(0u64)),
+                ("tree", codec.JsonValue.Str("")),
+            ])),
+            ("content", codec.JsonValue.Object([
+                ("$$schema", codec.JsonValue.Str("https://schema.metaplex.com/nft1.0.json")),
+                ("files", codec.JsonValue.Array([])),
+                ("json_uri", codec.JsonValue.Str("")),
+                ("links", codec.JsonValue.Object([])),
+                ("metadata", codec.JsonValue.Object([
+                    ("description", codec.JsonValue.Str("")),
+                    ("name", codec.JsonValue.Str(symbol.clone())),
+                    ("symbol", codec.JsonValue.Str(symbol.clone())),
+                    ("token_standard", codec.JsonValue.Str("Fungible")),
+                ])),
+            ])),
+            ("creators", codec.JsonValue.Array([])),
+            ("grouping", codec.JsonValue.Array([])),
+            ("id", codec.JsonValue.Str(move mint_str)),
+            ("interface", codec.JsonValue.Str("FungibleToken")),
+            ("mutable", codec.JsonValue.Bool(false)),
+            ("ownership", codec.JsonValue.Object([
+                ("delegate", codec.JsonValue.Null),
+                ("delegated", codec.JsonValue.Bool(false)),
+                ("frozen", codec.JsonValue.Bool(false)),
+                ("owner", codec.JsonValue.Str(owner_str.clone())),
+                ("ownership_model", codec.JsonValue.Str("token")),
+            ])),
+            ("royalty", codec.JsonValue.Object([
+                ("basis_points", codec.JsonValue.Uint(0u64)),
+                ("locked", codec.JsonValue.Bool(false)),
+                ("percent", codec.JsonValue.Uint(0u64)),
+                ("primary_sale_happened", codec.JsonValue.Bool(false)),
+                ("royalty_model", codec.JsonValue.Str("creators")),
+                ("target", codec.JsonValue.Null),
+            ])),
+            ("supply", codec.JsonValue.Null),
+            ("token_info", codec.JsonValue.Object([
+                ("associated_token_address", codec.JsonValue.Str(codec.key_to_base58(ata_key))),
+                ("balance", codec.JsonValue.Uint(meta.amount)),
+                ("decimals", move dec_val),
+                ("symbol", codec.JsonValue.Str(move symbol)),
+                ("token_program", codec.JsonValue.Str(codec.key_to_base58(prog_key))),
+            ])),
+        ]))
+        idx_i += 1
+    }
+
+    AccountsRpcResponse {
+        result: codec.JsonValue.Object([
+            ("items", codec.JsonValue.Array(move items)),
+            ("last_indexed_slot", codec.JsonValue.Uint(slot)),
+            ("limit", codec.JsonValue.Uint(limit)),
+            ("page", codec.JsonValue.Uint(page)),
+            ("total", codec.JsonValue.Uint(total)),
+        ]),
+        blood_note: .None,
+    }
+}

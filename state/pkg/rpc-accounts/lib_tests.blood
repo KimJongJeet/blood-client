@@ -1,0 +1,1080 @@
+/// End-to-end integration tests for `rpc_accounts` backed by REAL `accounts.AccountStore`,
+/// REAL `index.IndexStore`, REAL `tap.ExactState`, and REAL `bank.BankManifest`.
+namespace rpc_accounts
+
+priv fn t_key(b0: u8, b1: u8) -> codec.Key {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0] = b0
+    bytes[1] = b1
+    bytes[31] = b0 ^ b1 ^ 0x5au8
+    codec.Key { bytes }
+}
+
+priv fn t_wallet(lamports: u64) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports,
+        owner: codec.SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: [],
+    }
+}
+
+priv fn t_acct(owner: codec.Key, lamports: u64, data: Vec<u8>) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports,
+        owner,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: data.view_of().to_vec(),
+    }
+}
+
+priv fn t_clock_acct(slot: u64, epoch: u64, unix_ts: i64) -> codec.StoredAccount {
+    let buf = std.bytes.Bytes.with_capacity(40)
+    buf.push_u64_le(slot)
+    buf.push_u64_le((unix_ts - 10_000i64).cast_unsigned())
+    buf.push_u64_le(epoch)
+    buf.push_u64_le(epoch + 1u64)
+    buf.push_u64_le(unix_ts.cast_unsigned())
+    t_acct(codec.SYSVAR_OWNER_ID, 1_169_280u64, buf.view_of().to_vec())
+}
+
+priv fn t_rent_acct(lamports_per_byte: u64, times: f64) -> codec.StoredAccount {
+    let buf = std.bytes.Bytes.with_capacity(17)
+    buf.push_u64_le(lamports_per_byte)
+    buf.push_u64_le(std.f64.to_bits(times))
+    buf.push_byte(50u8)
+    t_acct(codec.SYSVAR_OWNER_ID, 1_009_200u64, buf.view_of().to_vec())
+}
+
+priv fn t_stake_acct(
+    kind: u32,
+    lamports: u64,
+    withdrawer: codec.Key,
+    lockup_time: i64,
+    lockup_epoch: u64,
+    voter: codec.Key,
+    delegated_stake: u64,
+    act_epoch: u64,
+    deact_epoch: u64,
+) -> codec.StoredAccount {
+    let buf = std.bytes.Bytes.with_capacity(200)
+    buf.push_u32_le(kind)
+    buf.push_u64_le(2_282_880u64) // reserve
+    buf.push_bytes(withdrawer.bytes) // staker
+    buf.push_bytes(withdrawer.bytes) // withdrawer
+    buf.push_u64_le(lockup_time.cast_unsigned())
+    buf.push_u64_le(lockup_epoch)
+    buf.push_bytes(codec.Key.zero().bytes) // custodian
+    // Delegation (at offset 124)
+    buf.push_bytes(voter.bytes)
+    buf.push_u64_le(delegated_stake)
+    buf.push_u64_le(act_epoch)
+    buf.push_u64_le(deact_epoch)
+    buf.push_u64_le(std.f64.to_bits(0.25)) // warmup_cooldown_rate
+    buf.push_u64_le(0u64) // credits_observed
+    buf.push_byte(0u8) // flags
+    while buf.len() < 200 { buf.push_byte(0u8) }
+    t_acct(codec.STAKE_PROGRAM_ID, lamports, buf.view_of().to_vec())
+}
+
+priv fn t_stake_history_acct(entries: [(u64, u64, u64, u64)]) -> codec.StoredAccount {
+    let buf = std.bytes.Bytes.with_capacity(8 + entries.len() * 32)
+    buf.push_u64_le(entries.len())
+    for e in entries {
+        buf.push_u64_le(e.0)
+        buf.push_u64_le(e.1)
+        buf.push_u64_le(e.2)
+        buf.push_u64_le(e.3)
+    }
+    t_acct(codec.SYSVAR_OWNER_ID, 114_979_200u64, buf.view_of().to_vec())
+}
+
+/// Seeds a real on-disk `AccountStore`, `IndexStore`, and `ExactState` at `slot`.
+priv fn seed_full_world(
+    dir: str,
+    slot: u64,
+    rows: [(codec.Key, codec.StoredAccount)],
+) -> (accounts.AccountStore, index.IndexStore, tap.ExactState) needs { std.sys.Fs } fails { accounts.AccountsError } {
+    let store = accounts.AccountStore.open(dir)?
+    let lthash = hash.LtHash.identity()
+    let by_shard: Map<u64, Vec<(codec.Key, codec.StoredAccount)>> = Map.new()
+    let idx_rows: Vec<(codec.Key, codec.StoredAccount)> = []
+    let keys: Vec<codec.Key> = []
+
+    for pair in rows {
+        let k = pair.0
+        let a = pair.1
+        if a.lamports > 0u64 {
+            lthash.add_account(k.bytes, a.owner.bytes, a.lamports, a.executable, a.data.view_of())
+            let sh = accounts.key_shard(k)
+            let bucket = by_shard.get_cloned(sh) ?? []
+            bucket.push((k, clone_stored_account(a)))
+            by_shard.insert(sh, move bucket)
+            idx_rows.push((k, clone_stored_account(a)))
+            keys.push(k)
+        }
+    }
+
+    for sh in by_shard.keys_view() {
+        if by_shard.get_cloned(sh) is .Some(shard_rows) {
+            shard_rows.sort_by { a, b => index.compare_keys(a.0, b.0) }
+            store.write_base_shard(sh, shard_rows)?
+        }
+    }
+    store.commit_full_base(slot, lthash)?
+
+    let idx = index.IndexStore.new_in_memory()
+    idx.rebuild_from_rows(slot, idx_rows.view_of())
+
+    let exact = tap.ExactState.new(slot, slot)
+    exact.seed_full_accounts(keys.view_of())
+    for pair in rows {
+        if pair.1.lamports > 0u64 {
+            exact.register_account_owner(pair.0, pair.1.owner)
+        }
+    }
+
+    (move store, move idx, move exact)
+}
+
+priv fn expect_rpc_err(
+    method: str,
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    idx: index.IndexStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> RpcError needs { std.sys.Fs } {
+    try {
+        let _ = dispatch_accounts_method(method, params, store, idx, exact, bank_state)?
+        assert false
+        RpcError.new(0, "unreachable")
+    } catch {
+        e => move e,
+    }
+}
+
+test "rpc_accounts interface skeleton compiles" {
+    let e = RpcError.new(ERR_INVALID_PARAMS, "bad")
+    assert e.code == -32602
+}
+
+test "exact slot rules: C untouched, X touched, lists always X, finalized cap, minContextSlot, T-X>1500, no snapshot, in-doubt mix, closed=null" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-exact-")?
+        defer tmp.close_quiet()
+
+        let x_slot: u64 = 100_000u64
+        let alice = t_key(0x11u8, 1u8)
+        let bob = t_key(0x22u8, 2u8)
+        let closed_key = t_key(0x33u8, 3u8)
+        let absent = t_key(0x44u8, 4u8)
+        let mint_k = t_key(0x55u8, 5u8)
+        let tok_k = t_key(0x66u8, 6u8)
+
+        let mint_data = make_mint_bytes(6u8, 9_000_000u64, .None, .None)
+        let tok_data = make_token_acct_bytes(mint_k, alice, 5_000_000u64, .None, 1u8, .None, .None)
+
+        let (store, idx, exact) = seed_full_world(tmp.path(), x_slot, [
+            (alice, t_wallet(10_000u64)),
+            (bob, t_wallet(20_000u64)),
+            (closed_key, t_wallet(0u64)),
+            (mint_k, t_acct(codec.SPL_TOKEN_PROGRAM_ID, 1_461_600u64, mint_data)),
+            (tok_k, t_acct(codec.SPL_TOKEN_PROGRAM_ID, 2_039_280u64, tok_data)),
+        ])?
+        let bank_state = bank.BankManifest.empty()
+
+        // No-snapshot exact state -> -32016 (ERR_NOT_EXACT, matching state/src/rpc/exact.rs & exact/tests.rs)
+        let no_snap = tap.ExactState.new(0u64, 0u64)
+        let e_nosnap = expect_rpc_err(
+            "getBalance",
+            codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(alice))]),
+            store,
+            idx,
+            no_snap,
+            bank_state,
+        )
+        assert e_nosnap.code == ERR_NOT_EXACT
+        let e_nosnap_data = e_nosnap.data.get()?
+        assert e_nosnap_data.get_field_view("exactSlot").get()?.as_u64().get()? == 0u64
+        assert e_nosnap_data.get_field_view("staleAccounts").get()?.at_view(0).get()?.as_str().get()? == codec.key_to_base58(alice)
+
+        // Record contiguous blocks X+1..X+40; block X+1 writes bob.
+        for s in (x_slot + 1u64)..=(x_slot + 40u64) {
+            let bh = t_key(0x99u8, (s - x_slot).to_u8())
+            if s == x_slot + 1u64 {
+                exact.record_block(s, s - 1u64, bh, [bob], true)
+            } else {
+                exact.record_block(s, s - 1u64, bh, [], true)
+            }
+        }
+        let c_slot = x_slot + 40u64 // 100_040
+
+        // 1. Untouched account -> C (100_040), apiVersion "2.2.0"
+        let r_alice = dispatch_accounts_method(
+            "getBalance",
+            codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(alice))]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_alice.get_field_view("context").get()?.get_field_view("apiVersion").get()?.as_str().get()? == "2.2.0"
+        assert r_alice.get_field_view("context").get()?.get_field_view("slot").get()?.as_u64().get()? == c_slot
+        assert r_alice.get_field_view("value").get()?.as_u64().get()? == 10_000u64
+
+        // 2. Touched account -> X (100_000)
+        let r_bob = dispatch_accounts_method(
+            "getBalance",
+            codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(bob))]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_bob.get_field_view("context").get()?.get_field_view("slot").get()?.as_u64().get()? == x_slot
+        assert r_bob.get_field_view("value").get()?.as_u64().get()? == 20_000u64
+
+        // 3. Batch [alice, bob, closed, absent] -> min across batch = X
+        let r_multi = dispatch_accounts_method(
+            "getMultipleAccounts",
+            codec.JsonValue.Array([codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(alice)),
+                codec.JsonValue.Str(codec.key_to_base58(bob)),
+                codec.JsonValue.Str(codec.key_to_base58(closed_key)),
+                codec.JsonValue.Str(codec.key_to_base58(absent)),
+            ])]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_multi.get_field_view("context").get()?.get_field_view("slot").get()?.as_u64().get()? == x_slot
+        let m_vals = r_multi.get_field_view("value").get()?
+        assert m_vals.at_view(0).get()?.get_field_view("lamports").get()?.as_u64().get()? == 10_000u64
+        assert m_vals.at_view(1).get()?.get_field_view("lamports").get()?.as_u64().get()? == 20_000u64
+        // Closed (0 lamports) and absent ALWAYS return null!
+        assert m_vals.at_view(2).get()?.is_null()
+        assert m_vals.at_view(3).get()?.is_null()
+
+        // 4. Finalized commitment caps untouched account at tip - 32 (100_008)
+        let r_fin = dispatch_accounts_method(
+            "getBalance",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(alice)),
+                codec.JsonValue.Object([("commitment", codec.JsonValue.Str("finalized"))]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_fin.get_field_view("context").get()?.get_field_view("slot").get()?.as_u64().get()? == x_slot + 8u64
+
+        // 5. Lists ALWAYS use X (100_000), NEVER C (100_040)!
+        let r_toks = dispatch_accounts_method(
+            "getTokenAccountsByOwner",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(alice)),
+                codec.JsonValue.Object([("programId", codec.JsonValue.Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)))]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_toks.get_field_view("context").get()?.get_field_view("slot").get()?.as_u64().get()? == x_slot
+
+        // 6. minContextSlot ahead -> -32016 + data.contextSlot == actual_slot
+        let e_mcs = expect_rpc_err(
+            "getAccountInfo",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(bob)),
+                codec.JsonValue.Object([("minContextSlot", codec.JsonValue.Uint(x_slot + 1u64))]),
+            ]),
+            store, idx, exact, bank_state,
+        )
+        assert e_mcs.code == ERR_NOT_EXACT
+        assert e_mcs.data.get()?.get_field_view("contextSlot").get()?.as_u64().get()? == x_slot
+
+        // 7. T - X > 1500 -> -32016
+        exact.record_block(x_slot + 1_501u64, c_slot, t_key(0xaau8, 1u8), [], true)
+        let e_stale = expect_rpc_err(
+            "getAccountInfo",
+            codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(alice))]),
+            store, idx, exact, bank_state,
+        )
+        assert e_stale.code == ERR_NOT_EXACT
+        let stale_data = e_stale.data.get()?
+        assert stale_data.get_field_view("exactSlot").get()?.as_u64().get()? == x_slot
+        assert stale_data.get_field_view("tip").get()?.as_u64().get()? == x_slot + 1_501u64
+
+        // 8. In-doubt account answered alone at older slot, refused when mixed with account at X
+        let exact_d = tap.ExactState.new(x_slot, x_slot)
+        exact_d.seed_full_accounts([alice, bob, mint_k])
+        let _ = exact_d.step_layer(x_slot, x_slot + 100u64, [mint_k])
+        let _ = exact_d.step_layer(x_slot, x_slot + 200u64, [mint_k, bob])
+        let j_doubt = exact_d.step_layer(x_slot + 150u64, x_slot + 210u64, [mint_k])
+        assert !j_doubt.doubt_keys.is_empty()
+        // Bob alone is answered at X + 200
+        let r_bob_alone = dispatch_accounts_method(
+            "getBalance",
+            codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(bob))]),
+            store, idx, exact_d, bank_state,
+        )?
+        assert r_bob_alone.get_field_view("context").get()?.get_field_view("slot").get()?.as_u64().get()? == x_slot + 200u64
+        // Mixing [alice (at X+210), bob (in doubt at X+200)] -> REFUSED with -32016!
+        let e_mix = expect_rpc_err(
+            "getMultipleAccounts",
+            codec.JsonValue.Array([codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(alice)),
+                codec.JsonValue.Str(codec.key_to_base58(bob)),
+            ])]),
+            store, idx, exact_d, bank_state,
+        )
+        assert e_mix.code == ERR_NOT_EXACT
+    }
+}
+
+test "encodings (base64, base64+zstd, base58 <=128 & >128 refusal, jsonParsed fallback) and dataSlice" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-enc-")?
+        defer tmp.close_quiet()
+
+        let prog = t_key(0x71u8, 1u8)
+        let small_k = t_key(0x72u8, 1u8)
+        let big_k = t_key(0x73u8, 1u8)
+
+        let small_data: Vec<u8> = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8]
+        let big_data: Vec<u8> = Vec.with_capacity(200)
+        for i in 0..200 { big_data.push((i % 251).to_u8()) }
+
+        let (store, idx, exact) = seed_full_world(tmp.path(), 5_000u64, [
+            (small_k, t_acct(prog, 1_000_000u64, small_data.view_of().to_vec())),
+            (big_k, t_acct(prog, 2_000_000u64, big_data.view_of().to_vec())),
+        ])?
+        let bank_state = bank.BankManifest.empty()
+
+        // 1. base64 + dataSlice
+        let r_b64 = dispatch_accounts_method(
+            "getAccountInfo",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(small_k)),
+                codec.JsonValue.Object([
+                    ("encoding", codec.JsonValue.Str("base64")),
+                    ("dataSlice", codec.JsonValue.Object([
+                        ("offset", codec.JsonValue.Uint(2u64)),
+                        ("length", codec.JsonValue.Uint(4u64)),
+                    ])),
+                ]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        let v_b64 = r_b64.get_field_view("value").get()?
+        assert v_b64.get_field_view("space").get()?.as_u64().get()? == 8u64
+        let d_b64 = v_b64.get_field_view("data").get()?
+        assert d_b64.at_view(1).get()?.as_str().get()? == "base64"
+        let decoded_slice = codec.base64_decode(d_b64.at_view(0).get()?.as_str().get()?)?
+        assert decoded_slice.len() == 4u64
+        assert decoded_slice[0] == 30u8 && decoded_slice[3] == 60u8
+
+        // 2. base64+zstd roundtrips via pack.zstd_decompress
+        let r_zstd = dispatch_accounts_method(
+            "getAccountInfo",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(big_k)),
+                codec.JsonValue.Object([("encoding", codec.JsonValue.Str("base64+zstd"))]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        let d_zstd = r_zstd.get_field_view("value").get()?.get_field_view("data").get()?
+        assert d_zstd.at_view(1).get()?.as_str().get()? == "base64+zstd"
+        let zstd_raw = codec.base64_decode(d_zstd.at_view(0).get()?.as_str().get()?)?
+        let decompressed = pack.zstd_decompress(zstd_raw.view_of(), 4096u64)?
+        assert decompressed.len() == 200u64
+        assert decompressed[0] == 0u8 && decompressed[199] == 199u8
+
+        // 3. base58 <= 128B succeeds
+        let r_b58 = dispatch_accounts_method(
+            "getAccountInfo",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(small_k)),
+                codec.JsonValue.Object([("encoding", codec.JsonValue.Str("base58"))]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        let d_b58 = r_b58.get_field_view("value").get()?.get_field_view("data").get()?
+        assert d_b58.at_view(1).get()?.as_str().get()? == "base58"
+        let dec58 = codec.base58_decode(d_b58.at_view(0).get()?.as_str().get()?)?
+        assert dec58.len() == 8u64 && dec58[0] == 10u8
+
+        // 4. base58 > 128B refused with -32602!
+        let e_b58 = expect_rpc_err(
+            "getAccountInfo",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(big_k)),
+                codec.JsonValue.Object([("encoding", codec.JsonValue.Str("base58"))]),
+            ]),
+            store, idx, exact, bank_state,
+        )
+        assert e_b58.code == ERR_INVALID_PARAMS
+
+        // 5. base58 on 200B account WITH dataSlice <= 128B succeeds!
+        let r_b58_slice = dispatch_accounts_method(
+            "getAccountInfo",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(big_k)),
+                codec.JsonValue.Object([
+                    ("encoding", codec.JsonValue.Str("base58")),
+                    ("dataSlice", codec.JsonValue.Object([
+                        ("offset", codec.JsonValue.Uint(10u64)),
+                        ("length", codec.JsonValue.Uint(16u64)),
+                    ])),
+                ]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_b58_slice.get_field_view("value").get()?.get_field_view("data").get()?.at_view(1).get()?.as_str().get()? == "base58"
+
+        // 6. jsonParsed on unparseable custom program falls back to [base64, "base64"]
+        let r_fb = dispatch_accounts_method(
+            "getAccountInfo",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(small_k)),
+                codec.JsonValue.Object([("encoding", codec.JsonValue.Str("jsonParsed"))]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        let d_fb = r_fb.get_field_view("value").get()?.get_field_view("data").get()?
+        assert d_fb.at_view(1).get()?.as_str().get()? == "base64"
+    }
+}
+
+test "getProgramAccounts (filters before slice) & getProgramAccountsV2 (filter-bound pagination + changedSinceSlot)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-gpa-")?
+        defer tmp.close_quiet()
+
+        let prog = t_key(0x81u8, 1u8)
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = []
+        for i in 1u8..=10u8 {
+            let k = t_key(0x82u8, i)
+            let d: Vec<u8> = [0xabu8, 0xcdu8, i, 0u8, 0u8, 0u8, 0u8, 0u8, 0x77u8]
+            rows.push((k, t_acct(prog, 1_000u64, d)))
+        }
+        // One account with different dataSize (5B)
+        rows.push((t_key(0x82u8, 99u8), t_acct(prog, 1_000u64, [0xabu8, 0xcdu8, 99u8, 0u8, 0u8])))
+
+        let (store, idx, exact) = seed_full_world(tmp.path(), 7_000u64, rows.view_of())?
+        let bank_state = bank.BankManifest.empty()
+        let prog_str = codec.key_to_base58(prog)
+
+        // 1. Filters run on FULL data BEFORE dataSlice (offset 8 byte == 0x77, slice offset 0 length 2)
+        let r_gpa = dispatch_accounts_method(
+            "getProgramAccounts",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(prog_str.clone()),
+                codec.JsonValue.Object([
+                    ("withContext", codec.JsonValue.Bool(true)),
+                    ("encoding", codec.JsonValue.Str("base64")),
+                    ("dataSlice", codec.JsonValue.Object([
+                        ("offset", codec.JsonValue.Uint(0u64)),
+                        ("length", codec.JsonValue.Uint(2u64)),
+                    ])),
+                    ("filters", codec.JsonValue.Array([
+                        codec.JsonValue.Object([("dataSize", codec.JsonValue.Uint(9u64))]),
+                        codec.JsonValue.Object([("memcmp", codec.JsonValue.Object([
+                            ("offset", codec.JsonValue.Uint(8u64)),
+                            ("bytes", codec.JsonValue.Str(codec.base64_encode([0x77u8]))),
+                            ("encoding", codec.JsonValue.Str("base64")),
+                        ]))]),
+                    ])),
+                ]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_gpa.get_field_view("context").get()?.get_field_view("slot").get()?.as_u64().get()? == 7_000u64
+        let list = r_gpa.get_field_view("value").get()?
+        assert list.at_view(9) is .Some(_)
+        assert list.at_view(10) is .None
+        // Each item data was sliced to 2 bytes, while space reports full 9 bytes
+        let first_acct = list.at_view(0).get()?.get_field_view("account").get()?
+        assert first_acct.get_field_view("space").get()?.as_u64().get()? == 9u64
+        let sliced = codec.base64_decode(first_acct.get_field_view("data").get()?.at_view(0).get()?.as_str().get()?)?
+        assert sliced.len() == 2u64 && sliced[0] == 0xabu8 && sliced[1] == 0xcdu8
+
+        // 2. V1 limit exceeded -> -32005 (NEVER partial list!)
+        let e_lim = expect_rpc_err(
+            "getProgramAccounts",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(prog_str.clone()),
+                codec.JsonValue.Object([("limit", codec.JsonValue.Uint(5u64))]),
+            ]),
+            store, idx, exact, bank_state,
+        )
+        assert e_lim.code == ERR_LIMIT_EXCEEDED
+
+        // 3. V2 multi-page pagination (limit = 4 across 10 matching 9B accounts -> pages 4, 4, 2, cursor null)
+        let f_size9 = codec.JsonValue.Array([codec.JsonValue.Object([("dataSize", codec.JsonValue.Uint(9u64))])])
+        let p1 = dispatch_accounts_method(
+            "getProgramAccountsV2",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(prog_str.clone()),
+                codec.JsonValue.Object([
+                    ("filters", clone_json(f_size9)),
+                    ("limit", codec.JsonValue.Uint(4u64)),
+                ]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert p1.get_field_view("accounts").get()?.at_view(3) is .Some(_)
+        assert p1.get_field_view("accounts").get()?.at_view(4) is .None
+        let cur1 = p1.get_field_view("paginationKey").get()?.as_str().get()?
+
+        // Using non-mint 32-byte pubkey cur1 with a mint query (which requires 48-byte cursor) -> REFUSED with -32602!
+        let e_bad_cur = expect_rpc_err(
+            "getProgramAccountsV2",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)),
+                codec.JsonValue.Object([
+                    ("filters", codec.JsonValue.Array([codec.JsonValue.Object([
+                        ("memcmp", codec.JsonValue.Object([
+                            ("offset", codec.JsonValue.Uint(0u64)),
+                            ("bytes", codec.JsonValue.Str(prog_str.clone())),
+                        ])),
+                    ])])),
+                    ("limit", codec.JsonValue.Uint(4u64)),
+                    ("paginationKey", codec.JsonValue.Str(cur1.clone())),
+                ]),
+            ]),
+            store, idx, exact, bank_state,
+        )
+        assert e_bad_cur.code == ERR_INVALID_PARAMS
+
+        // Continue with matching filters -> page 2 (4) and page 3 (2, null cursor)
+        let p2 = dispatch_accounts_method(
+            "getProgramAccountsV2",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(prog_str.clone()),
+                codec.JsonValue.Object([
+                    ("filters", clone_json(f_size9)),
+                    ("limit", codec.JsonValue.Uint(4u64)),
+                    ("paginationKey", codec.JsonValue.Str(cur1)),
+                ]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert p2.get_field_view("accounts").get()?.at_view(3) is .Some(_)
+        let cur2 = p2.get_field_view("paginationKey").get()?.as_str().get()?
+
+        let p3 = dispatch_accounts_method(
+            "getProgramAccountsV2",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(prog_str.clone()),
+                codec.JsonValue.Object([
+                    ("filters", clone_json(f_size9)),
+                    ("limit", codec.JsonValue.Uint(4u64)),
+                    ("paginationKey", codec.JsonValue.Str(cur2)),
+                ]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert p3.get_field_view("accounts").get()?.at_view(1) is .Some(_)
+        assert p3.get_field_view("accounts").get()?.at_view(2) is .None
+        assert p3.get_field_view("paginationKey").get()?.is_null()
+
+        // 4. changedSinceSlot filters out older accounts
+        let r_since = dispatch_accounts_method(
+            "getProgramAccounts",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(prog_str.clone()),
+                codec.JsonValue.Object([("changedSinceSlot", codec.JsonValue.Uint(7_001u64))]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_since.at_view(0) is .None
+
+        // 5. SystemProgram refused with -32602
+        let e_sys = expect_rpc_err(
+            "getProgramAccounts",
+            codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(codec.SYSTEM_PROGRAM_ID))]),
+            store, idx, exact, bank_state,
+        )
+        assert e_sys.code == ERR_INVALID_PARAMS
+    }
+}
+
+test "tokens, timed Token-2022 units at same slot, top-20 largest, supply, rent=2575, stake, DAS, getLargestAccounts=-32601, REST formatters" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-full-")?
+        defer tmp.close_quiet()
+
+        let x_slot: u64 = 300_000_000u64
+        let epoch: u64 = 694u64 // >= 565 (SIMD-0093 9% rate)
+        let now: i64 = 1_750_000_000i64
+
+        let owner_a = t_key(0x21u8, 1u8)
+        let del_b = t_key(0x22u8, 2u8)
+        let mint_spl = t_key(0x23u8, 3u8)
+        let mint_scaled = t_key(0x24u8, 4u8)
+        let tok_scaled = t_key(0x25u8, 5u8)
+        let stake_active = t_key(0x26u8, 6u8)
+        let stake_locked = t_key(0x27u8, 7u8)
+        let stake_uninit = t_key(0x28u8, 8u8)
+        let voter_k = t_key(0x29u8, 9u8)
+        let nobody = t_key(0x2au8, 10u8)
+
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (codec.SYSVAR_CLOCK_ID, t_clock_acct(x_slot, epoch, now)),
+            // Real mainnet SysvarRent: 2575 lamports/byte * 1.0 (NOT hardcoded 3480/6960!)
+            (codec.SYSVAR_RENT_ID, t_rent_acct(2_575u64, 1.0)),
+            (codec.SYSVAR_STAKE_HISTORY_ID, t_stake_history_acct([
+                (693u64, 100_000_000u64, 10_000_000u64, 5_000_000u64),
+                (694u64, 100_000_000u64, 10_000_000u64, 5_000_000u64),
+            ])),
+            (owner_a, t_wallet(5_000_000u64)),
+            (mint_spl, t_acct(codec.SPL_TOKEN_PROGRAM_ID, 1_461_600u64, make_mint_bytes(6u8, 250_000_000u64, .Some(owner_a), .None))),
+            // ScaledUiAmount Token-2022 mint: 1.0 before `now`, 10.0 from `now` onwards
+            (mint_scaled, make_t22_mint_with_tlvs(6u8, 50_000_000u64, [make_scaled_ui_tlv(1.0, now, 10.0)])),
+            (tok_scaled, t_acct(
+                codec.TOKEN_2022_PROGRAM_ID,
+                2_039_280u64,
+                make_token_acct_bytes(mint_scaled, owner_a, 1_500_000u64, .Some((del_b, 500_000u64)), 1u8, .None, .None),
+            )),
+            // Active stake (activated epoch 600, deactivation u64::MAX)
+            (stake_active, t_stake_acct(2u32, 10_000_000_000u64, nobody, 0i64, 0u64, voter_k, 9_000_000_000u64, 600u64, std.u64.MAX)),
+            // Locked stake (non-circulating: lockup_time > now)
+            (stake_locked, t_stake_acct(1u32, 50_000u64, nobody, now + 100i64, 0u64, codec.Key.zero(), 0u64, 0u64, 0u64)),
+            // Uninitialized stake
+            (stake_uninit, t_stake_acct(0u32, 3_000_000u64, nobody, 0i64, 0u64, codec.Key.zero(), 0u64, 0u64, 0u64)),
+            // Feature gate active for 1 SOL minimum delegation
+            (STAKE_RAISE_MIN_DELEGATION_FEATURE_ID, t_acct(codec.FEATURE_PROGRAM_ID, 1_000_000u64, [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])),
+        ]
+
+        // Add 25 SPL token holders for mint_spl so we verify top-20 cap & descending sort!
+        for i in 1u64..=25u64 {
+            let tk = t_key(0x40u8, i.to_u8())
+            let holder = if i <= 3u64 { owner_a } else { t_key(0x41u8, i.to_u8()) }
+            let del_opt: Option<(codec.Key, u64)> = if i == 1u64 { .Some((del_b, 100u64)) } else { .None }
+            rows.push((tk, t_acct(
+                codec.SPL_TOKEN_PROGRAM_ID,
+                2_039_280u64,
+                make_token_acct_bytes(mint_spl, holder, i * 1_000_000u64, del_opt, 1u8, .None, .None),
+            )))
+        }
+
+        let (store, idx, exact) = seed_full_world(tmp.path(), x_slot, rows.view_of())?
+        // Advance block X+1 untouched for tok_scaled so we verify timed Token-2022 drops context.slot to X (Clock slot)!
+        exact.record_block(x_slot + 1u64, x_slot, t_key(0xccu8, 1u8), [], true)
+
+        let bank_state = bank.BankManifest.empty()
+        bank_state.slot = x_slot
+        bank_state.capitalization = 1_000_000_000_000u64
+
+        // 1. getMinimumBalanceForRentExemption reads REAL SysvarRent (2575 * 1.0, NEVER 3480/6960!)
+        let r_rent0 = dispatch_accounts_method(
+            "getMinimumBalanceForRentExemption",
+            codec.JsonValue.Array([codec.JsonValue.Uint(0u64)]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_rent0.as_u64().get()? == 128u64 * 2_575u64 // 329_600
+        let r_rent165 = dispatch_accounts_method(
+            "getMinimumBalanceForRentExemption",
+            codec.JsonValue.Array([codec.JsonValue.Uint(165u64)]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_rent165.as_u64().get()? == (128u64 + 165u64) * 2_575u64 // 754_475
+
+        // 2. Timed Token-2022 scaledUiAmountConfig: amount=1_500_000, decimals=6, multiplier=10 -> "15", context.slot == X!
+        let r_tbal = dispatch_accounts_method(
+            "getTokenAccountBalance",
+            codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(tok_scaled))]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_tbal.get_field_view("context").get()?.get_field_view("slot").get()?.as_u64().get()? == x_slot
+        assert r_tbal.get_field_view("value").get()?.get_field_view("uiAmountString").get()?.as_str().get()? == "15"
+
+        // getAccountInfo(jsonParsed) & parse_account_json_parsed_at_slot also see "15"
+        let r_tinfo = dispatch_accounts_method(
+            "getAccountInfo",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(tok_scaled)),
+                codec.JsonValue.Object([("encoding", codec.JsonValue.Str("jsonParsed"))]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_tinfo.get_field_view("context").get()?.get_field_view("slot").get()?.as_u64().get()? == x_slot
+        let parsed_amt = r_tinfo.get_field_view("value").get()?
+            .get_field_view("data").get()?
+            .get_field_view("parsed").get()?
+            .get_field_view("info").get()?
+            .get_field_view("tokenAmount").get()?
+            .get_field_view("uiAmountString").get()?.as_str().get()?
+        assert parsed_amt == "15"
+
+        let tok_scaled_acct = store.get(tok_scaled)?.get()?
+        let direct_parsed = parse_account_json_parsed_at_slot(tok_scaled, tok_scaled_acct, store, x_slot)?.get()?
+        assert direct_parsed.get_field_view("parsed").get()?.get_field_view("info").get()?
+            .get_field_view("tokenAmount").get()?.get_field_view("uiAmountString").get()?.as_str().get()? == "15"
+
+        // 3. getTokenSupply (50_000_000 * 10 / 1e6 = "500")
+        let r_tsup = dispatch_accounts_method(
+            "getTokenSupply",
+            codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(mint_scaled))]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_tsup.get_field_view("context").get()?.get_field_view("slot").get()?.as_u64().get()? == x_slot
+        assert r_tsup.get_field_view("value").get()?.get_field_view("uiAmountString").get()?.as_str().get()? == "500"
+
+        // 4. getTokenLargestAccounts -> top 20 sorted descending (25_000_000 down to 6_000_000)
+        let r_largest = dispatch_accounts_method(
+            "getTokenLargestAccounts",
+            codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(mint_spl))]),
+            store, idx, exact, bank_state,
+        )?
+        let lval = r_largest.get_field_view("value").get()?
+        assert lval.at_view(19) is .Some(_)
+        assert lval.at_view(20) is .None
+        assert lval.at_view(0).get()?.get_field_view("amount").get()?.as_str().get()? == "25000000"
+        assert lval.at_view(19).get()?.get_field_view("amount").get()?.as_str().get()? == "6000000"
+
+        // 5. getTokenAccountsByDelegate
+        let r_del = dispatch_accounts_method(
+            "getTokenAccountsByDelegate",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(del_b)),
+                codec.JsonValue.Object([("programId", codec.JsonValue.Str(codec.key_to_base58(codec.TOKEN_2022_PROGRAM_ID)))]),
+                codec.JsonValue.Object([("encoding", codec.JsonValue.Str("jsonParsed"))]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_del.get_field_view("value").get()?.at_view(0).get()?.get_field_view("pubkey").get()?.as_str().get()? == codec.key_to_base58(tok_scaled)
+        assert r_del.get_field_view("value").get()?.at_view(1) is .None
+
+        // 6. getSupply (includes locked stake 50_000, supports excludeNonCirculatingAccountsList)
+        let r_sup = dispatch_accounts_method(
+            "getSupply",
+            codec.JsonValue.Array([]),
+            store, idx, exact, bank_state,
+        )?
+        let sval = r_sup.get_field_view("value").get()?
+        assert sval.get_field_view("total").get()?.as_u64().get()? == 1_000_000_000_000u64
+        assert sval.get_field_view("nonCirculating").get()?.as_u64().get()? == 50_000u64
+        assert sval.get_field_view("circulating").get()?.as_u64().get()? == 1_000_000_000_000u64 - 50_000u64
+
+        let r_sup_excl = dispatch_accounts_method(
+            "getSupply",
+            codec.JsonValue.Array([codec.JsonValue.Object([
+                ("excludeNonCirculatingAccountsList", codec.JsonValue.Bool(true)),
+            ])]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_sup_excl.get_field_view("value").get()?.get_field_view("nonCirculatingAccounts").get()?.at_view(0) is .None
+
+        // 7. getStakeMinimumDelegation -> 1 SOL (1_000_000_000) because feature is active
+        let r_smd = dispatch_accounts_method(
+            "getStakeMinimumDelegation",
+            codec.JsonValue.Array([]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_smd.get_field_view("value").get()?.as_u64().get()? == 1_000_000_000u64
+
+        // 8. getStakeActivation (active vs inactive)
+        let r_sa = dispatch_accounts_method(
+            "getStakeActivation",
+            codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(stake_active))]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_sa.get_field_view("state").get()?.as_str().get()? == "active"
+        assert r_sa.get_field_view("active").get()?.as_u64().get()? == 9_000_000_000u64
+        assert r_sa.get_field_view("inactive").get()?.as_u64().get()? == 0u64
+
+        let r_su = dispatch_accounts_method(
+            "getStakeActivation",
+            codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(stake_uninit))]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_su.get_field_view("state").get()?.as_str().get()? == "inactive"
+        assert r_su.get_field_view("inactive").get()?.as_u64().get()? == 3_000_000u64
+
+        // 9. getAsset & getAssetsByOwner (DAS)
+        let r_asset = dispatch_accounts_method(
+            "getAsset",
+            codec.JsonValue.Object([("id", codec.JsonValue.Str(codec.key_to_base58(mint_spl)))]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_asset.get_field_view("interface").get()?.as_str().get()? == "FungibleToken"
+        assert r_asset.get_field_view("token_info").get()?.get_field_view("supply").get()?.as_u64().get()? == 250_000_000u64
+        assert r_asset.get_field_view("mutable").get()?.as_bool().get()? == true
+
+        let r_assets = dispatch_accounts_method(
+            "getAssetsByOwner",
+            codec.JsonValue.Object([
+                ("ownerAddress", codec.JsonValue.Str(codec.key_to_base58(owner_a))),
+                ("page", codec.JsonValue.Uint(1u64)),
+                ("limit", codec.JsonValue.Uint(2u64)),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_assets.get_field_view("total").get()?.as_u64().get()? == 4u64
+        assert r_assets.get_field_view("items").get()?.at_view(1) is .Some(_)
+        assert r_assets.get_field_view("items").get()?.at_view(2) is .None
+
+        // 10. getLargestAccounts ALWAYS returns -32601!
+        let e_la = expect_rpc_err("getLargestAccounts", codec.JsonValue.Array([]), store, idx, exact, bank_state)
+        assert e_la.code == ERR_METHOD_NOT_FOUND
+
+        // 11. REST formatters (/state/account/:pubkey, /state/accounts, /state/tokens/:owner, /state/holders/:mint)
+        let rest_one = format_rest_account(owner_a, store, exact)?
+        assert rest_one.get_field_view("known").get()?.as_bool().get()? == true
+        assert rest_one.get_field_view("account").get()?.get_field_view("lamports").get()?.as_u64().get()? == 5_000_000u64
+
+        let rest_batch = format_rest_accounts([codec.key_to_base58(owner_a), "not-a-pubkey"], store, exact)?
+        assert rest_batch.get_field_view("accounts").get()?.at_view(0).get()?.get_field_view("known").get()?.as_bool().get()? == true
+        assert rest_batch.get_field_view("accounts").get()?.at_view(1).get()?.get_field_view("known").get()?.as_bool().get()? == false
+
+        let rest_toks = format_rest_tokens(owner_a, .None, .None, .Some(10u64), store, idx, exact)?
+        assert rest_toks.get_field_view("total").get()?.as_u64().get()? == 4u64
+        assert rest_toks.get_field_view("complete").get()?.as_bool().get()? == true
+
+        let rest_hold = format_rest_holders(mint_spl, .Some(5u64), store, idx, exact)?
+        assert rest_hold.get_field_view("accountCount").get()?.as_u64().get()? == 25u64
+        assert rest_hold.get_field_view("holders").get()?.at_view(4) is .Some(_)
+        assert rest_hold.get_field_view("holders").get()?.at_view(5) is .None
+        assert !rest_hold.get_field_view("next").get()?.is_null()
+    }
+}
+
+test "strict wrong-type parameter refusals ALWAYS return -32602 (never silently default)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-badparams-")?
+        defer tmp.close_quiet()
+
+        let alice = t_key(0x11u8, 1u8)
+        let alice_str = codec.key_to_base58(alice)
+        let prog_str = codec.key_to_base58(t_key(0x50u8, 1u8))
+        let (store, idx, exact) = seed_full_world(tmp.path(), 1_000u64, [(alice, t_wallet(100u64))])?
+        let bank_state = bank.BankManifest.empty()
+
+        // 1. Non-object config
+        assert expect_rpc_err("getBalance", codec.JsonValue.Array([codec.JsonValue.Str(alice_str.clone()), codec.JsonValue.Uint(1u64)]), store, idx, exact, bank_state).code == ERR_INVALID_PARAMS
+        // 2. String minContextSlot
+        assert expect_rpc_err("getAccountInfo", codec.JsonValue.Array([codec.JsonValue.Str(alice_str.clone()), codec.JsonValue.Object([("minContextSlot", codec.JsonValue.Str("100"))])]), store, idx, exact, bank_state).code == ERR_INVALID_PARAMS
+        // 3. Unsupported commitment
+        assert expect_rpc_err("getAccountInfo", codec.JsonValue.Array([codec.JsonValue.Str(alice_str.clone()), codec.JsonValue.Object([("commitment", codec.JsonValue.Str("instant"))])]), store, idx, exact, bank_state).code == ERR_INVALID_PARAMS
+        // 4. Unsupported encoding
+        assert expect_rpc_err("getAccountInfo", codec.JsonValue.Array([codec.JsonValue.Str(alice_str.clone()), codec.JsonValue.Object([("encoding", codec.JsonValue.Str("hex"))])]), store, idx, exact, bank_state).code == ERR_INVALID_PARAMS
+        // 5. Malformed dataSlice
+        assert expect_rpc_err("getAccountInfo", codec.JsonValue.Array([codec.JsonValue.Str(alice_str.clone()), codec.JsonValue.Object([("dataSlice", codec.JsonValue.Object([("offset", codec.JsonValue.Str("0")), ("length", codec.JsonValue.Uint(4u64))]))])]), store, idx, exact, bank_state).code == ERR_INVALID_PARAMS
+        // 6. getMultipleAccounts > 100 keys
+        let too_many: Vec<codec.JsonValue> = []
+        for _ in 0..101 { too_many.push(codec.JsonValue.Str(alice_str.clone())) }
+        assert expect_rpc_err("getMultipleAccounts", codec.JsonValue.Array([codec.JsonValue.Array(move too_many)]), store, idx, exact, bank_state).code == ERR_INVALID_PARAMS
+        // 7. getProgramAccounts unknown filter, >8 filters, string dataSize, string changedSinceSlot, non-bool withContext
+        assert expect_rpc_err("getProgramAccounts", codec.JsonValue.Array([codec.JsonValue.Str(prog_str.clone()), codec.JsonValue.Object([("filters", codec.JsonValue.Array([codec.JsonValue.Object([("lamports", codec.JsonValue.Uint(1u64))])]))])]), store, idx, exact, bank_state).code == ERR_INVALID_PARAMS
+        let nine_f: Vec<codec.JsonValue> = []
+        for _ in 0..9 { nine_f.push(codec.JsonValue.Object([("dataSize", codec.JsonValue.Uint(10u64))])) }
+        assert expect_rpc_err("getProgramAccounts", codec.JsonValue.Array([codec.JsonValue.Str(prog_str.clone()), codec.JsonValue.Object([("filters", codec.JsonValue.Array(move nine_f))])]), store, idx, exact, bank_state).code == ERR_INVALID_PARAMS
+        assert expect_rpc_err("getProgramAccounts", codec.JsonValue.Array([codec.JsonValue.Str(prog_str.clone()), codec.JsonValue.Object([("withContext", codec.JsonValue.Str("true"))])]), store, idx, exact, bank_state).code == ERR_INVALID_PARAMS
+        assert expect_rpc_err("getProgramAccounts", codec.JsonValue.Array([codec.JsonValue.Str(prog_str.clone()), codec.JsonValue.Object([("changedSinceSlot", codec.JsonValue.Str("1000"))])]), store, idx, exact, bank_state).code == ERR_INVALID_PARAMS
+        // 8. getSupply non-bool excludeNonCirculatingAccountsList
+        assert expect_rpc_err("getSupply", codec.JsonValue.Array([codec.JsonValue.Object([("excludeNonCirculatingAccountsList", codec.JsonValue.Uint(1u64))])]), store, idx, exact, bank_state).code == ERR_INVALID_PARAMS
+        // 9. getMinimumBalanceForRentExemption string dataLen
+        assert expect_rpc_err("getMinimumBalanceForRentExemption", codec.JsonValue.Array([codec.JsonValue.Str("165")]), store, idx, exact, bank_state).code == ERR_INVALID_PARAMS
+        // 10. getTokenAccountsByOwner both mint & programId
+        assert expect_rpc_err("getTokenAccountsByOwner", codec.JsonValue.Array([codec.JsonValue.Str(alice_str.clone()), codec.JsonValue.Object([("mint", codec.JsonValue.Str(alice_str.clone())), ("programId", codec.JsonValue.Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)))])]), store, idx, exact, bank_state).code == ERR_INVALID_PARAMS
+        // 11. getStakeActivation non-u64 epoch
+        assert expect_rpc_err("getStakeActivation", codec.JsonValue.Array([codec.JsonValue.Str(alice_str.clone()), codec.JsonValue.Object([("epoch", codec.JsonValue.Str("694"))])]), store, idx, exact, bank_state).code == ERR_INVALID_PARAMS
+    }
+}
+
+test "deep edge cases: tokenAccountState, V2 pageBeforeSlot, stake warmup/cooldown SIMD-0093, rent missing refusal, supply named accounts, empty getMultipleAccounts, mint filter, burned+withheld holders" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-edge-")?
+        defer tmp.close_quiet()
+
+        let x_slot: u64 = 10_000u64
+        let owner_k = t_key(0x31u8, 1u8)
+        let mint_t22 = t_key(0x32u8, 2u8)
+        let tok_init = t_key(0x33u8, 3u8)
+        let tok_frozen = t_key(0x34u8, 4u8)
+        let tok_burned = t_key(0x35u8, 5u8)
+        let stake_warm = t_key(0x36u8, 6u8)
+        let stake_cool = t_key(0x37u8, 7u8)
+        let voter_k = t_key(0x38u8, 8u8)
+        let custom_prog = t_key(0x39u8, 9u8)
+        let custom_acct = t_key(0x3au8, 10u8)
+
+        // Token-2022 account with transferFeeAmount (kind 2, withheldAmount = 777)
+        let tok_init_base = make_token_acct_bytes(mint_t22, owner_k, 1_000u64, .None, 1u8, .None, .None)
+        let tok_init_buf = std.bytes.Bytes.new()
+        tok_init_buf.push_bytes(tok_init_base.view_of())
+        tok_init_buf.push_byte(2u8) // AccountType::Account
+        tok_init_buf.push_u16_le(2u16) // transferFeeAmount
+        tok_init_buf.push_u16_le(8u16)
+        tok_init_buf.push_u64_le(777u64)
+
+        let tok_frozen_bytes = make_token_acct_bytes(mint_t22, owner_k, 2_000u64, .None, 2u8, .None, .None)
+        let tok_burned_bytes = make_token_acct_bytes(mint_t22, codec.INCINERATOR_ID, 500u64, .None, 1u8, .None, .None)
+
+        let (store, idx, exact) = seed_full_world(tmp.path(), x_slot, [
+            (codec.SYSVAR_CLOCK_ID, t_clock_acct(x_slot, 565u64, 1_750_000_000i64)),
+            // Note: NO SysvarRent seeded yet to verify missing-rent refusal!
+            // Note: NO stake min delegation feature gate -> must return 1 lamport!
+            (codec.SYSVAR_STAKE_HISTORY_ID, t_stake_history_acct([
+                (564u64, 10_000u64, 10_000u64, 0u64),
+                (565u64, 10_000u64, 10_000u64, 10_000u64),
+            ])),
+            (owner_k, t_wallet(10_000u64)),
+            (mint_t22, make_t22_mint_with_tlvs(6u8, 4_277u64, [])),
+            (tok_init, t_acct(codec.TOKEN_2022_PROGRAM_ID, 2_500_000u64, tok_init_buf.view_of().to_vec())),
+            (tok_frozen, t_acct(codec.TOKEN_2022_PROGRAM_ID, 2_039_280u64, tok_frozen_bytes)),
+            (tok_burned, t_acct(codec.TOKEN_2022_PROGRAM_ID, 2_039_280u64, tok_burned_bytes)),
+            // Activating at epoch 564 -> in epoch 565 SIMD-0093 rate is 9% -> 900 effective, 9_100 activating!
+            (stake_warm, t_stake_acct(2u32, 10_000u64, owner_k, 0i64, 0u64, voter_k, 10_000u64, 564u64, std.u64.MAX)),
+            // Active since epoch 100, deactivating at epoch 565 -> in epoch 565 deactivating=10_000, in 566 effective=9_100!
+            (stake_cool, t_stake_acct(2u32, 10_000u64, owner_k, 0i64, 0u64, voter_k, 10_000u64, 100u64, 565u64)),
+            (custom_acct, t_acct(custom_prog, 1_000u64, [1u8, 2u8, 3u8])),
+        ])?
+        let bank_state = bank.BankManifest.empty()
+
+        // 1. Missing SysvarRent -> -32016 (never hardcodes 3480/6960!)
+        let e_rent = expect_rpc_err(
+            "getMinimumBalanceForRentExemption",
+            codec.JsonValue.Array([codec.JsonValue.Uint(165u64)]),
+            store, idx, exact, bank_state,
+        )
+        assert e_rent.code == ERR_NOT_EXACT
+
+        // 2. getStakeMinimumDelegation without feature gate -> 1 lamport
+        let r_smd1 = dispatch_accounts_method("getStakeMinimumDelegation", codec.JsonValue.Array([]), store, idx, exact, bank_state)?
+        assert r_smd1.get_field_view("value").get()?.as_u64().get()? == 1u64
+
+        // 3. getStakeActivation warmup/cooldown with SIMD-0093 9% rate at epoch 565 & 566
+        let r_warm = dispatch_accounts_method(
+            "getStakeActivation",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(stake_warm)),
+                codec.JsonValue.Object([("epoch", codec.JsonValue.Uint(565u64))]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_warm.get_field_view("state").get()?.as_str().get()? == "activating"
+        assert r_warm.get_field_view("active").get()?.as_u64().get()? == 900u64
+        assert r_warm.get_field_view("inactive").get()?.as_u64().get()? == 9_100u64
+
+        let r_cool = dispatch_accounts_method(
+            "getStakeActivation",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(stake_cool)),
+                codec.JsonValue.Object([("epoch", codec.JsonValue.Uint(566u64))]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_cool.get_field_view("state").get()?.as_str().get()? == "deactivating"
+        assert r_cool.get_field_view("active").get()?.as_u64().get()? == 9_100u64
+        assert r_cool.get_field_view("inactive").get()?.as_u64().get()? == 900u64
+
+        // 4. getProgramAccounts with "tokenAccountState" matches initialized + frozen (excludes mint!), returns [] on custom_prog
+        let r_tas_t22 = dispatch_accounts_method(
+            "getProgramAccounts",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(codec.TOKEN_2022_PROGRAM_ID)),
+                codec.JsonValue.Object([("filters", codec.JsonValue.Array([codec.JsonValue.Str("tokenAccountState")]))]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_tas_t22.at_view(2) is .Some(_)
+        assert r_tas_t22.at_view(3) is .None
+
+        let r_tas_custom = dispatch_accounts_method(
+            "getProgramAccounts",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(custom_prog)),
+                codec.JsonValue.Object([("filters", codec.JsonValue.Array([codec.JsonValue.Str("tokenAccountState")]))]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_tas_custom.at_view(0) is .None
+
+        // 5. getProgramAccountsV2 pageBeforeSlot blood note when slot moves between pages on a mint query
+        let mint_filter = codec.JsonValue.Array([
+            codec.JsonValue.Str("tokenAccountState"),
+            codec.JsonValue.Object([
+                ("memcmp", codec.JsonValue.Object([
+                    ("offset", codec.JsonValue.Uint(0u64)),
+                    ("bytes", codec.JsonValue.Str(codec.key_to_base58(mint_t22))),
+                ])),
+            ]),
+        ])
+        let p1_ex = dispatch_accounts_method_ex(
+            "getProgramAccountsV2",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(codec.TOKEN_2022_PROGRAM_ID)),
+                codec.JsonValue.Object([
+                    ("filters", clone_json(mint_filter)),
+                    ("limit", codec.JsonValue.Uint(1u64)),
+                ]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert p1_ex.blood_note is .None
+        let cur = p1_ex.result.get_field_view("paginationKey").get()?.as_str().get()?
+        // Advance exact slot by 10
+        let _ = exact.step_layer(x_slot, x_slot + 10u64, [])
+        let p2_ex = dispatch_accounts_method_ex(
+            "getProgramAccountsV2",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(codec.TOKEN_2022_PROGRAM_ID)),
+                codec.JsonValue.Object([
+                    ("filters", clone_json(mint_filter)),
+                    ("limit", codec.JsonValue.Uint(2u64)),
+                    ("paginationKey", codec.JsonValue.Str(cur)),
+                ]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        let note = p2_ex.blood_note.get()?
+        assert note.get_field_view("pageBeforeSlot").get()?.as_u64().get()? == x_slot
+
+        // 6. getTokenAccountsByOwner by mint filter + getMultipleAccounts empty array
+        let r_by_mint = dispatch_accounts_method(
+            "getTokenAccountsByOwner",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(owner_k)),
+                codec.JsonValue.Object([("mint", codec.JsonValue.Str(codec.key_to_base58(mint_t22)))]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_by_mint.get_field_view("value").get()?.at_view(1) is .Some(_)
+        assert r_by_mint.get_field_view("value").get()?.at_view(2) is .None
+
+        let r_empty_multi = dispatch_accounts_method(
+            "getMultipleAccounts",
+            codec.JsonValue.Array([codec.JsonValue.Array([])]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_empty_multi.get_field_view("value").get()?.at_view(0) is .None
+
+        // 7. getSupply refused when bank capitalization == 0 (not ready)
+        let e_sup = expect_rpc_err("getSupply", codec.JsonValue.Array([]), store, idx, exact, bank_state)
+        assert e_sup.code == ERR_NOT_EXACT
+
+        // 8. getTokenAccountBalance / getTokenSupply invalid account types -> -32602
+        assert expect_rpc_err("getTokenAccountBalance", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(owner_k))]), store, idx, exact, bank_state).code == ERR_INVALID_PARAMS
+        assert expect_rpc_err("getTokenSupply", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(owner_k))]), store, idx, exact, bank_state).code == ERR_INVALID_PARAMS
+
+        // 9. format_rest_holders accounts for burned (INCINERATOR_ID) and Token-2022 withheld fees (777)!
+        let r_hold = format_rest_holders(mint_t22, .Some(10u64), store, idx, exact)?
+        assert r_hold.get_field_view("burned").get()?.as_str().get()? == "500"
+        assert r_hold.get_field_view("withheld").get()?.as_str().get()? == "777"
+        assert r_hold.get_field_view("missing").get()?.as_str().get()? == "0"
+        assert r_hold.get_field_view("complete").get()?.as_bool().get()? == true
+        assert r_hold.get_field_view("holderCount").get()?.as_u64().get()? == 1u64
+        assert r_hold.get_field_view("holders").get()?.at_view(0).get()?.get_field_view("amount").get()?.as_str().get()? == "3000"
+
+        // 10. getAccountInfo jsonParsed with dataSlice on parseable account ignores dataSlice & returns parsed JSON
+        let r_jp_slice = dispatch_accounts_method(
+            "getAccountInfo",
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.key_to_base58(mint_t22)),
+                codec.JsonValue.Object([
+                    ("encoding", codec.JsonValue.Str("jsonParsed")),
+                    ("dataSlice", codec.JsonValue.Object([
+                        ("offset", codec.JsonValue.Uint(0u64)),
+                        ("length", codec.JsonValue.Uint(4u64)),
+                    ])),
+                ]),
+            ]),
+            store, idx, exact, bank_state,
+        )?
+        assert r_jp_slice.get_field_view("value").get()?.get_field_view("data").get()?.get_field_view("program").get()?.as_str().get()? == "spl-token-2022"
+    }
+}

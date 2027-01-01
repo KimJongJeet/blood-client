@@ -1,0 +1,946 @@
+/// Fee estimation and priority fee oracle methods: `getFeeForMessage`,
+/// `getRecentPrioritizationFees`, `getPriorityFeeEstimate`, and `blood_getPriorityFees`.
+namespace rpc_chain
+
+/// Blockhash fee price validity window: `2 * BLOCKHASH_LIFE = 300` blocks (`state/src/rpc/fees.rs`).
+priv const PRICE_LIFE: u64 = 300
+priv const MAX_RECENT_FEE_SLOTS: u64 = 150
+priv const DEFAULT_CU_LIMIT_V1: u64 = 200_000
+
+// ============================================================================
+// In-Memory Priority Fee Oracle & History Fallback Scanner
+// ============================================================================
+
+/// One transaction's observed compute-unit price and writable account locks.
+pub struct FeeTxSample {
+    pub micro_lamports_per_cu: u64
+    pub writable_accounts: Vec<codec.Key>
+}
+
+/// One block's recorded priority fee samples.
+pub struct FeeBlockSample {
+    pub slot: u64
+    pub block_time_ms: Option<u64>
+    pub total_txs: u64
+    pub samples: Vec<FeeTxSample>
+    /// The price of each transaction, the lowest one, and the lowest one among those that may write an account.
+    pub prices: Vec<u64>
+    pub lowest: u64
+    pub lowest_of: Map<codec.Key, u64>
+}
+
+/// What a question about the fees needs of one block.
+pub struct FeeBlockPrices {
+    pub slot: u64
+    pub block_time_ms: Option<u64>
+    pub total_txs: u64
+    /// The prices of the transactions that may write one of the accounts, or of all if no account is named.
+    pub prices: Vec<u64>
+    /// What a transaction that writes all of these accounts had to pay at least, if the block has any transactions.
+    pub least: Option<u64>
+}
+
+/// Takes out of the kept blocks what a question about these accounts needs. It is short, so that it can be done while
+/// nobody may change them; whatever has to be sorted is sorted afterwards.
+pub fn fee_prices(blocks: [FeeBlockSample], accounts: [codec.Key]) -> Vec<FeeBlockPrices> {
+    let out: Vec<FeeBlockPrices> = Vec.with_capacity(blocks.len())
+    for bi in 0u64..blocks.len() {
+        let blk = blocks[bi]
+        let least = blk.lowest
+        let is_named = accounts.is_empty()
+        for account in accounts {
+            if blk.lowest_of.get_cloned(account) is .Some(price) {
+                is_named = true
+                if price > least { least = price }
+            }
+        }
+        let prices: Vec<u64> = []
+        if accounts.is_empty() {
+            prices = blk.prices.view_of().to_vec()
+        } else if is_named {
+            for si in 0u64..blk.samples.len() {
+                if sample_touches_any(blk.samples[si], accounts) {
+                    prices.push(blk.samples[si].micro_lamports_per_cu)
+                }
+            }
+        }
+        out.push(FeeBlockPrices {
+            slot: blk.slot,
+            block_time_ms: blk.block_time_ms,
+            total_txs: blk.total_txs,
+            prices: move prices,
+            least: if blk.samples.is_empty() { .None } else { .Some(least) },
+        })
+    }
+    move out
+}
+
+pub fn FeeBlockSample.of(slot: u64, block_time_ms: Option<u64>, total_txs: u64, move samples: Vec<FeeTxSample>) -> FeeBlockSample {
+    let lowest: u64 = std.u64.MAX
+    let lowest_of: Map<codec.Key, u64> = Map.new()
+    let prices: Vec<u64> = Vec.with_capacity(samples.len())
+    for i in 0u64..samples.len() {
+        let price = samples[i].micro_lamports_per_cu
+        prices.push(price)
+        if price < lowest { lowest = price }
+        for key in samples[i].writable_accounts {
+            if (lowest_of.get_cloned(key) ?? std.u64.MAX) > price || !lowest_of.contains(key) {
+                lowest_of.insert(key, price)
+            }
+        }
+    }
+    FeeBlockSample {
+        slot,
+        block_time_ms,
+        total_txs,
+        prices: move prices,
+        lowest: if samples.is_empty() { 0u64 } else { lowest },
+        lowest_of: move lowest_of,
+        samples: move samples,
+    }
+}
+
+/// Rolling priority fee oracle over the newest `<= 150` blocks.
+pub struct FeeOracle {
+    pub blocks: Vec<FeeBlockSample>
+}
+
+pub fn FeeOracle.new() -> FeeOracle {
+    FeeOracle { blocks: [] }
+}
+
+pub fn FeeOracle.record_block(
+    mut o: FeeOracle,
+    slot: u64,
+    block_time_ms: Option<u64>,
+    total_txs: u64,
+    move samples: Vec<FeeTxSample>,
+) {
+    // Replace existing entry for `slot` if present.
+    for i in 0u64..o.blocks.len() {
+        if o.blocks[i].slot == slot {
+            o.blocks[i] = FeeBlockSample.of(slot, block_time_ms, total_txs, move samples)
+            return
+        }
+    }
+    o.blocks.push(FeeBlockSample.of(slot, block_time_ms, total_txs, move samples))
+    // Keep sorted ascending by slot and bounded to `MAX_RECENT_FEE_SLOTS`.
+    o.blocks.sort_by({ a, b =>
+        if a.slot < b.slot { .Less } else if a.slot > b.slot { .Greater } else { .Equal }
+    })
+    while o.blocks.len() > MAX_RECENT_FEE_SLOTS {
+        let _ = try o.blocks.remove(0)
+    }
+}
+
+/// Extracts compute-unit price (micro-lamports per CU) from a parsed transaction.
+pub fn tx_cu_price_micro_lamports(parsed: codec.ParsedTx) -> u64 {
+    if parsed.version == codec.TX_VERSION_V1 {
+        if parsed.priority_fee_lamports == 0 {
+            return 0
+        }
+        let cu_lim: u64 = match parsed.compute_unit_limit {
+            .Some(v) => if v > 0 { v.to_u64() } else { DEFAULT_CU_LIMIT_V1 },
+            .None => DEFAULT_CU_LIMIT_V1,
+        }
+        // `micro_lamports_per_cu = priority_fee_lamports * 1_000_000 / cu_limit`
+        let wide = std.u64.mul_wide(parsed.priority_fee_lamports, 1_000_000u64)
+        let (q, _): (u64, u64) = try { std.u64.div_rem_wide(wide, cu_lim)? } catch {
+            _ => (std.u64.MAX, 0u64),
+        }
+        return q
+    }
+
+    let key_count = parsed.account_keys.len()
+    let price: u64 = 0
+    for ix in parsed.instructions {
+        let pidx = ix.program_id_index.to_u64()
+        if pidx < key_count && parsed.account_keys[pidx] == codec.COMPUTE_BUDGET_PROGRAM_ID {
+            if ix.data.len() >= 9 && ix.data[0] == 3u8 {
+                price = std.bytes.load_u64_le(ix.data.view_of(), 1)
+            }
+        }
+    }
+    price
+}
+
+/// Builds a `FeeOracle` snapshot by scanning up to the newest `MAX_RECENT_FEE_SLOTS` canonical blocks
+/// in `hist` when no live `FeeOracle` is populated in `ChainContext`.
+priv fn collect_fee_blocks_from_history(
+    mut hist: history.HistoryStore,
+) -> Vec<FeeBlockSample> needs { std.sys.Fs } {
+    let tip = hist.tip_slot()
+    let first = hist.first_available_slot()
+    if tip == 0 {
+        return []
+    }
+    let out: Vec<FeeBlockSample> = []
+    let cur = tip
+    let scanned: u64 = 0
+    while cur >= first && out.len() < MAX_RECENT_FEE_SLOTS && scanned < 2_048 {
+        if hist.blockhash_at(cur) is .Some(_) {
+            let blk_res = try hist.get_block(cur)
+            if blk_res is .Ok(.Some(blk)) {
+                let samples: Vec<FeeTxSample> = Vec.with_capacity(blk.txs.len())
+                for tx in blk.txs {
+                    let parsed_res = try codec.parse_transaction(tx.raw_tx.view_of())
+                    if parsed_res is .Ok(parsed) {
+                        let price = tx_cu_price_micro_lamports(parsed)
+                        let writable = codec.tx_writable_static_keys(parsed)
+                        samples.push(FeeTxSample {
+                            micro_lamports_per_cu: price,
+                            writable_accounts: move writable,
+                        })
+                    }
+                }
+                let at_ms: Option<u64> = match blk.block_time {
+                    .Some(t) => if t > 0 { .Some(t.to_u64().saturating_mul(1_000)) } else { .None },
+                    .None => .None,
+                }
+                out.push(FeeBlockSample.of(blk.slot, at_ms, blk.total_tx_count.to_u64(), move samples))
+                if blk.parent_slot < cur && blk.parent_slot >= first && hist.blockhash_at(blk.parent_slot) is .Some(_) {
+                    cur = blk.parent_slot
+                    scanned += 1
+                    continue
+                }
+            }
+        }
+        if cur == 0 || cur == first { break }
+        cur -= 1
+        scanned += 1
+    }
+    out.reverse()
+    out
+}
+
+priv fn percentile_sorted_u64(sorted: [u64], num: u64, den: u64) -> u64 {
+    if sorted.is_empty() {
+        return 0
+    }
+    let last = sorted.len() - 1
+    let idx = (last * num) / den
+    sorted[std.num.min(idx, last)]
+}
+
+priv fn sample_touches_any(sample: FeeTxSample, filter: [codec.Key]) -> bool {
+    if filter.is_empty() {
+        return true
+    }
+    for fk in filter {
+        for wk in sample.writable_accounts {
+            if wk == fk {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv struct ComputedFeeStats {
+    slot: u64
+    window: u64
+    samples: u64
+    min_fee: u64
+    economy: u64
+    standard: u64
+    fast: u64
+    turbo: u64
+    ultra: u64
+    max_fee: u64
+    recent_json: Vec<codec.JsonValue>
+}
+
+priv fn compute_fee_stats(blocks: [FeeBlockPrices]) -> ComputedFeeStats {
+    let all_prices: Vec<u64> = []
+    let recent_json: Vec<codec.JsonValue> = Vec.with_capacity(blocks.len())
+    let latest_slot: u64 = 0
+    let paid_total: u64 = 0
+
+    for bi in 0u64..blocks.len() {
+        let blk = blocks[bi]
+        if blk.slot > latest_slot {
+            latest_slot = blk.slot
+        }
+        let blk_prices: Vec<u64> = blk.prices.view_of().to_vec()
+        let blk_paid: u64 = 0
+        for price in blk.prices {
+            all_prices.push(price)
+            if price > 0 {
+                blk_paid += 1
+                paid_total += 1
+            }
+        }
+        blk_prices.sort()
+        let b_min = percentile_sorted_u64(blk_prices.view_of(), 0, 100)
+        let b_p50 = percentile_sorted_u64(blk_prices.view_of(), 50, 100)
+        let b_p75 = percentile_sorted_u64(blk_prices.view_of(), 75, 100)
+        let b_p90 = percentile_sorted_u64(blk_prices.view_of(), 90, 100)
+        let b_p99 = percentile_sorted_u64(blk_prices.view_of(), 99, 100)
+        let b_max = percentile_sorted_u64(blk_prices.view_of(), 100, 100)
+
+        recent_json.push(.Object([
+            ("slot", .Uint(blk.slot)),
+            ("at", json_opt_u64(blk.block_time_ms)),
+            ("txs", .Uint(blk.total_txs)),
+            ("paid", .Uint(blk_paid)),
+            ("min", .Uint(b_min)),
+            ("p50", .Uint(b_p50)),
+            ("p75", .Uint(b_p75)),
+            ("p90", .Uint(b_p90)),
+            ("p99", .Uint(b_p99)),
+            ("max", .Uint(b_max)),
+        ]))
+    }
+
+    all_prices.sort()
+    ComputedFeeStats {
+        slot: latest_slot,
+        window: blocks.len(),
+        samples: if paid_total > 0 { paid_total } else { all_prices.len() },
+        min_fee: percentile_sorted_u64(all_prices.view_of(), 0, 100),
+        economy: percentile_sorted_u64(all_prices.view_of(), 25, 100),
+        standard: percentile_sorted_u64(all_prices.view_of(), 50, 100),
+        fast: percentile_sorted_u64(all_prices.view_of(), 75, 100),
+        turbo: percentile_sorted_u64(all_prices.view_of(), 90, 100),
+        ultra: percentile_sorted_u64(all_prices.view_of(), 99, 100),
+        max_fee: percentile_sorted_u64(all_prices.view_of(), 100, 100),
+        recent_json: move recent_json,
+    }
+}
+
+priv fn fee_tier_quote_json(micro_lamports_per_cu: u64) -> codec.JsonValue {
+    let sol_per_200k = std.f64.round(micro_lamports_per_cu.to_f64() * 200.0) / 1e12
+    .Object([
+        ("microLamportsPerCu", .Uint(micro_lamports_per_cu)),
+        ("solPer200kCu", .Float(sol_per_200k)),
+    ])
+}
+
+/// Helper used by both `blood_getLive` and `blood_getPriorityFees`.
+pub fn build_live_fees_summary(
+    mut hist: history.HistoryStore,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } {
+    let prices = prices_for([], mut hist, ctx)
+    if prices.is_empty() {
+        return .Null
+    }
+    let st = compute_fee_stats(prices.view_of())
+    .Object([
+        ("min", .Uint(st.min_fee)),
+        ("economy", .Uint(st.economy)),
+        ("standard", .Uint(st.standard)),
+        ("fast", .Uint(st.fast)),
+        ("turbo", .Uint(st.turbo)),
+        ("ultra", .Uint(st.ultra)),
+        ("max", .Uint(st.max_fee)),
+        ("samples", .Uint(st.samples)),
+    ])
+}
+
+// ============================================================================
+// `getFeeForMessage`
+// ============================================================================
+
+/// Wraps a raw base64 Solana message (legacy, v0, or v1 `0x81`) with zero signatures
+/// and parses it through `codec.parse_transaction` (matches `state/src/rpc/fees.rs::read_message`).
+priv fn decode_base64_message(text: str) -> Option<codec.ParsedTx> {
+    let decoded_res = try codec.base64_decode(text.trim())
+    let .Ok(msg) = decoded_res else { return .None }
+    if msg.is_empty() {
+        return .None
+    }
+    let first = msg[0]
+    let is_ver = (first & 0x80u8) != 0
+    let sig_idx: u64 = if is_ver { 1 } else { 0 }
+    if sig_idx >= msg.len() {
+        return .None
+    }
+    let raw_signers = msg[sig_idx]
+    if raw_signers == 0 || raw_signers >= 128u8 {
+        return .None
+    }
+    let signers = raw_signers.to_u64()
+    let sig_bytes = signers * 64
+    let raw = std.bytes.Bytes.with_capacity(msg.len() + sig_bytes + 1)
+    if first == codec.TX_V1_PREFIX {
+        raw.push_bytes(msg.view_of())
+        for _ in 0u64..sig_bytes { raw.push_byte(0u8) }
+    } else {
+        raw.push_byte(signers.to_u8())
+        for _ in 0u64..sig_bytes { raw.push_byte(0u8) }
+        raw.push_bytes(msg.view_of())
+    }
+    let raw_vec = std.bytes.Bytes.into_vec(move raw)
+    let parsed_res = try codec.parse_transaction(raw_vec.view_of())
+    match parsed_res {
+        .Ok(p) => .Some(p),
+        .Err(_) => .None,
+    }
+}
+
+/// Checks if the first instruction of `parsed` is `SystemProgram::AdvanceNonceAccount`,
+/// returning the nonce account pubkey if so.
+priv fn message_nonce_account(parsed: codec.ParsedTx) -> Option<codec.Key> {
+    if parsed.instructions.is_empty() {
+        return .None
+    }
+    let first = parsed.instructions[0]
+    let pidx = first.program_id_index.to_u64()
+    if pidx >= parsed.account_keys.len() {
+        return .None
+    }
+    if parsed.account_keys[pidx] != codec.SYSTEM_PROGRAM_ID {
+        return .None
+    }
+    if first.data.len() < 4 || std.bytes.load_u32_le(first.data.view_of(), 0) != 4u32 {
+        return .None
+    }
+    if first.accounts.is_empty() {
+        return .None
+    }
+    let aidx = first.accounts[0].to_u64()
+    if aidx >= parsed.account_keys.len() {
+        return .None
+    }
+    .Some(parsed.account_keys[aidx])
+}
+
+/// Counts total paid signatures (message required signatures + Ed25519/Secp256k1/Secp256r1 precompiles)
+/// directly from `parsed` so custom `lamports_per_signature` never loses accuracy on fee saturation.
+priv fn message_total_signature_count(parsed: codec.ParsedTx) -> u64 {
+    let sigs = parsed.num_required_signatures.to_u64()
+    let key_count = parsed.account_keys.len()
+    for ix in parsed.instructions {
+        let pidx = ix.program_id_index.to_u64()
+        if pidx < key_count {
+            let prog = parsed.account_keys[pidx]
+            if codec.is_precompile_program(prog) && !ix.data.is_empty() {
+                sigs = sigs.saturating_add(ix.data[0].to_u64())
+            }
+        }
+    }
+    sigs
+}
+
+priv fn nonce_account_matches_hash(acc_opt: Option<codec.StoredAccount>, expected_hash: codec.Key) -> bool {
+    let .Some(acc) = acc_opt else {
+        return false
+    }
+    if acc.lamports == 0 || acc.owner != codec.SYSTEM_PROGRAM_ID || acc.data.len() < 72 {
+        return false
+    }
+    // Nonce version (bytes 0..4) must be 0 (Legacy) or 1 (Current);
+    // Initialized nonce state tag at bytes 4..8 is `[1, 0, 0, 0]`, stored blockhash is at bytes 40..72.
+    if std.bytes.load_u32_le(acc.data.view_of(), 0) > 1u32 {
+        return false
+    }
+    if std.bytes.load_u32_le(acc.data.view_of(), 4) != 1u32 {
+        return false
+    }
+    let stored_res = try codec.Key.from_slice(acc.data.view_of(), 40)
+    match stored_res {
+        .Ok(k) => k == expected_hash,
+        .Err(_) => false,
+    }
+}
+
+priv fn require_durable_nonce_exact(
+    exact: tap.ExactState,
+    tip: u64,
+    nonce_key: codec.Key,
+) fails { ChainRpcError } {
+    if exact.exact_slot == 0 {
+        fail ChainRpcError.new(ERR_NO_SNAPSHOT, "No snapshot")
+    }
+    if tip.saturating_sub(exact.exact_slot) > tap.MAX_EXACT_LAG_SLOTS {
+        fail exact_refusal_to_rpc_err(
+            tap.ExactRefusal.StaleExact { exact_slot: exact.exact_slot, tip },
+            exact,
+            tip,
+        )
+    }
+    let slot_res = try exact.account_read_slot([nonce_key], .None, .None)
+    let .Ok(_) = slot_res else {
+        let .Err(refusal) = slot_res else { fail ChainRpcError.new(ERR_INTERNAL_ERROR, "nonce exact read") }
+        fail exact_refusal_to_rpc_err(refusal, exact, tip)
+    }
+}
+
+/// Checks whether durable nonce `nonce_key` holds `expected_hash` at an exact, fresh slot.
+priv fn check_durable_nonce(
+    store: accounts.AccountStore,
+    exact: tap.ExactState,
+    tip: u64,
+    nonce_key: codec.Key,
+    expected_hash: codec.Key,
+) -> bool needs { std.sys.Fs } fails { ChainRpcError } {
+    require_durable_nonce_exact(exact, tip, nonce_key)?
+    let acc_opt = try { store.get(nonce_key)? } catch {
+        e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "account store error"),
+    }
+    nonce_account_matches_hash(acc_opt, expected_hash)
+}
+
+/// Checks whether durable nonce `nonce_key` holds `expected_hash` via immutable `AccountSnapshotView`.
+priv fn check_durable_nonce_view(
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+    tip: u64,
+    nonce_key: codec.Key,
+    expected_hash: codec.Key,
+) -> bool needs { std.sys.Fs } fails { ChainRpcError } {
+    require_durable_nonce_exact(exact, tip, nonce_key)?
+    let acc_opt = try { acct_view.get(nonce_key)? } catch {
+        e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "account store error"),
+    }
+    nonce_account_matches_hash(acc_opt, expected_hash)
+}
+
+priv fn finalize_fee_for_message(
+    parsed: codec.ParsedTx,
+    at_slot: u64,
+    can_be_sent: Option<bool>,
+    bank_state: bank.BankManifest,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let .Some(can) = can_be_sent else {
+        fail blockhash_unknown_err()
+    }
+
+    if !can {
+        return rpc_context_value_move(at_slot, .Null)
+    }
+
+    let (tot_5000, prio) = codec.tx_compute_budget_fee(parsed)
+    let per_sig = if bank_state.lamports_per_signature > 0 {
+        bank_state.lamports_per_signature
+    } else {
+        codec.SIGNATURE_FEE_LAMPORTS
+    }
+    let fee: u64 = if per_sig == codec.SIGNATURE_FEE_LAMPORTS {
+        tot_5000
+    } else {
+        let base_sigs = message_total_signature_count(parsed)
+        base_sigs.saturating_mul(per_sig).saturating_add(prio)
+    }
+
+    rpc_context_value_move(at_slot, .Uint(fee))
+}
+
+pub fn rpc_get_fee_for_message(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let .Some(msg_val) = params.at_view(0) else {
+        fail ChainRpcError.params("params[0] must be a message in base64")
+    }
+    let .Some(msg_str) = msg_val.as_str() else {
+        fail ChainRpcError.params("params[0] must be a message in base64")
+    }
+    let .Some(parsed) = decode_base64_message(msg_str) else {
+        fail ChainRpcError.params("params[0] must be a message in base64")
+    }
+
+    let at = answer_slot(params, 1, hist, exact, bank_state, ctx)?
+    let bh = parsed.recent_blockhash
+    let age = check_blockhash_age(mut hist, bh, at.slot, PRICE_LIFE)?
+
+    let can_be_sent: Option<bool> = match age {
+        .Blocks { .. } => .Some(true),
+        .Older => .Some(false),
+        .Unknown => .None,
+    }
+
+    if can_be_sent != .Some(true) {
+        if message_nonce_account(parsed) is .Some(nonce_key) {
+            let tip = resolve_tip_slot(hist, exact, bank_state)
+            let matches = check_durable_nonce(store, exact, tip, nonce_key, bh)?
+            can_be_sent = .Some(matches)
+        }
+    }
+
+    finalize_fee_for_message(parsed, at.slot, can_be_sent, bank_state)?
+}
+
+pub fn rpc_get_fee_for_message_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let .Some(msg_val) = params.at_view(0) else {
+        fail ChainRpcError.params("params[0] must be a message in base64")
+    }
+    let .Some(msg_str) = msg_val.as_str() else {
+        fail ChainRpcError.params("params[0] must be a message in base64")
+    }
+    let .Some(parsed) = decode_base64_message(msg_str) else {
+        fail ChainRpcError.params("params[0] must be a message in base64")
+    }
+
+    let at = answer_slot(params, 1, hist, exact, bank_state, ctx)?
+    let bh = parsed.recent_blockhash
+    let age = check_blockhash_age(mut hist, bh, at.slot, PRICE_LIFE)?
+
+    let can_be_sent: Option<bool> = match age {
+        .Blocks { .. } => .Some(true),
+        .Older => .Some(false),
+        .Unknown => .None,
+    }
+
+    if can_be_sent != .Some(true) {
+        if message_nonce_account(parsed) is .Some(nonce_key) {
+            let tip = resolve_tip_slot(hist, exact, bank_state)
+            let matches = check_durable_nonce_view(acct_view, exact, tip, nonce_key, bh)?
+            can_be_sent = .Some(matches)
+        }
+    }
+
+    finalize_fee_for_message(parsed, at.slot, can_be_sent, bank_state)?
+}
+
+// ============================================================================
+// `getRecentPrioritizationFees`
+// ============================================================================
+
+/// Whether this question is about the fees of the newest blocks, so that `fees_answer` answers it.
+pub fn is_recent_fees_method(method: str) -> bool {
+    method == "getRecentPrioritizationFees" || method == "getPriorityFeeEstimate" || method == "blood_getPriorityFees"
+}
+
+/// The accounts that such a question names.
+pub fn fee_accounts(method: str, params: codec.JsonValue) -> Vec<codec.Key> fails { ChainRpcError } {
+    if method == "getRecentPrioritizationFees" {
+        recent_fees_accounts(params)?
+    } else if method == "getPriorityFeeEstimate" {
+        fee_estimate_params(params)?.accounts
+    } else {
+        priority_fees_account(params)?.1
+    }
+}
+
+/// Answers such a question from the prices that `fee_prices` has taken out for these accounts.
+pub fn fees_answer(method: str, params: codec.JsonValue, prices: [FeeBlockPrices]) -> codec.JsonValue fails { ChainRpcError } {
+    if method == "getRecentPrioritizationFees" {
+        recent_prioritization_fees_of(prices)
+    } else if method == "getPriorityFeeEstimate" {
+        priority_fee_estimate_of(fee_estimate_params(params)?.level, prices)
+    } else {
+        priority_fees_of(priority_fees_account(params)?.0, prices)
+    }
+}
+
+/// The prices for these accounts: those that were taken out for this question, else from the kept blocks, else from the
+/// newest blocks of the history.
+priv fn prices_for(
+    accounts: [codec.Key],
+    mut hist: history.HistoryStore,
+    ctx: ChainContext,
+) -> Vec<FeeBlockPrices> needs { std.sys.Fs } {
+    if !ctx.fee_prices.is_empty() {
+        let told: Vec<FeeBlockPrices> = Vec.with_capacity(ctx.fee_prices.len())
+        for i in 0u64..ctx.fee_prices.len() {
+            let of = ctx.fee_prices[i]
+            told.push(FeeBlockPrices {
+                slot: of.slot,
+                block_time_ms: of.block_time_ms,
+                total_txs: of.total_txs,
+                prices: of.prices.view_of().to_vec(),
+                least: of.least,
+            })
+        }
+        return move told
+    }
+    if !ctx.fee_oracle.blocks.is_empty() {
+        return fee_prices(ctx.fee_oracle.blocks.view_of(), accounts)
+    }
+    let blocks = collect_fee_blocks_from_history(mut hist)
+    fee_prices(blocks.view_of(), accounts)
+}
+
+pub fn rpc_get_recent_prioritization_fees(
+    params: codec.JsonValue,
+    mut hist: history.HistoryStore,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let accounts = recent_fees_accounts(params)?
+    let prices = prices_for(accounts.view_of(), mut hist, ctx)
+    recent_prioritization_fees_of(prices.view_of())
+}
+
+priv fn recent_fees_accounts(params: codec.JsonValue) -> Vec<codec.Key> fails { ChainRpcError } {
+    let accounts_filter: Vec<codec.Key> = []
+    match json_at_cloned(params, 0) {
+        .None => {},
+        .Some(.Null) => {},
+        .Some(.Array(items)) => {
+            if items.len() > MAX_FEE_ACCOUNTS {
+                fail ChainRpcError.params("params[0] must be a list of up to ${MAX_FEE_ACCOUNTS} addresses")
+            }
+            for i in 0u64..items.len() {
+                let k = pubkey_param(
+                    .Some(json_clone(items[i])),
+                    "params[0] must be a list of up to ${MAX_FEE_ACCOUNTS} addresses",
+                )?
+                accounts_filter.push(k)
+            }
+        },
+        .Some(_) => fail ChainRpcError.params("params[0] must be a list of up to ${MAX_FEE_ACCOUNTS} addresses"),
+    }
+    move accounts_filter
+}
+
+priv fn recent_prioritization_fees_of(blocks: [FeeBlockPrices]) -> codec.JsonValue {
+    // Solana / `state/src/events/lowest_fees.rs` semantics:
+    // - Empty blocks (0 transaction samples) are omitted.
+    // - `block_lowest` is the minimum CU price across all transactions in the block.
+    // - For each requested account `a`, `acct_min(a)` is the minimum CU price among transactions
+    //   writing `a` (if any).
+    // - Block's reported fee is `max(block_lowest, max_{a in accounts} acct_min(a))`.
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(blocks.len())
+    for bi in 0u64..blocks.len() {
+        if blocks[bi].least is .Some(least) {
+            out.push(.Object([
+                ("slot", .Uint(blocks[bi].slot)),
+                ("prioritizationFee", .Uint(least)),
+            ]))
+        }
+    }
+
+    .Array(move out)
+}
+
+// ============================================================================
+// `getPriorityFeeEstimate` & `blood_getPriorityFees`
+// ============================================================================
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}
+
+pub fn rpc_get_priority_fee_estimate(
+    params: codec.JsonValue,
+    mut hist: history.HistoryStore,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let asked = fee_estimate_params(params)?
+    let prices = prices_for(asked.accounts.view_of(), mut hist, ctx)
+    priority_fee_estimate_of(asked.level, prices.view_of())
+}
+
+priv struct FeeEstimateParams {
+    level: Option<str>
+    accounts: Vec<codec.Key>
+}
+
+priv fn fee_estimate_params(params: codec.JsonValue) -> FeeEstimateParams fails { ChainRpcError } {
+    let cfg_opt: Option<codec.JsonValue> = match params {
+        .Null => .None,
+        .Object(_) => .Some(json_clone(params)),
+        .Array(xs) => {
+            if xs.is_empty() {
+                .None
+            } else if xs[0] is .Null {
+                .None
+            } else if xs[0] is .Object(_) {
+                .Some(json_clone(xs[0]))
+            } else {
+                fail ChainRpcError.params("params[0] must be an options object")
+            }
+        },
+        _ => fail ChainRpcError.params("params must be an array or object"),
+    }
+
+    let priority_level: Option<str> = .None
+    let account_pks: Vec<codec.Key> = []
+
+    if cfg_opt is .Some(cfg) {
+        if json_get_cloned(cfg, "priorityLevel") is .Some(lv) {
+            if !(lv is .Null) {
+                let .Some(s) = lv.as_str() else {
+                    fail ChainRpcError.params("priorityLevel must be a string")
+                }
+                priority_level = .Some(s)
+            }
+        } else if json_get_cloned(cfg, "options") is .Some(opts) {
+            if !(opts is .Null) {
+                if !(opts is .Object(_)) {
+                    fail ChainRpcError.params("options must be an object")
+                }
+                if json_get_cloned(opts, "priorityLevel") is .Some(lv) {
+                    if !(lv is .Null) {
+                        let .Some(s) = lv.as_str() else {
+                            fail ChainRpcError.params("priorityLevel must be a string")
+                        }
+                        priority_level = .Some(s)
+                    }
+                }
+            }
+        }
+
+        if json_get_cloned(cfg, "accountKeys") is .Some(kv) {
+            if !(kv is .Null) {
+                match kv {
+                    .Array(keys) => {
+                        if keys.len() > MAX_FEE_ACCOUNTS {
+                            fail ChainRpcError.params("accountKeys exceeds maximum of 128 addresses")
+                        }
+                        for i in 0u64..keys.len() {
+                            let k = pubkey_param(.Some(json_clone(keys[i])), "Invalid address in accountKeys")?
+                            account_pks.push(k)
+                        }
+                    },
+                    _ => fail ChainRpcError.params("accountKeys must be an array of Solana addresses"),
+                }
+            }
+        } else if json_get_cloned(cfg, "account") is .Some(av) {
+            if !(av is .Null) {
+                let k = pubkey_param(.Some(av), "Invalid account address")?
+                account_pks.push(k)
+            }
+        }
+    }
+
+    FeeEstimateParams { level: move priority_level, accounts: move account_pks }
+}
+
+priv fn priority_fee_estimate_of(priority_level: Option<str>, blocks: [FeeBlockPrices]) -> codec.JsonValue {
+    let stats = compute_fee_stats(blocks)
+    let min_v = stats.min_fee
+    let low_v = stats.economy
+    let med_v = stats.standard
+    let high_v = stats.fast
+    let vhigh_v = stats.turbo
+    let max_v = std.num.max(stats.ultra, stats.max_fee)
+
+    let estimate: u64 = match priority_level {
+        .None => med_v,
+        .Some(raw_lvl) => {
+            let lvl = to_ascii_lower(raw_lvl.trim())
+            if lvl == "min" {
+                min_v
+            } else if lvl == "low" || lvl == "economy" {
+                low_v
+            } else if lvl == "high" || lvl == "fast" {
+                high_v
+            } else if lvl == "veryhigh" || lvl == "very_high" || lvl == "turbo" {
+                vhigh_v
+            } else if lvl == "unsafemax" || lvl == "unsafe_max" || lvl == "ultra" || lvl == "max" {
+                max_v
+            } else {
+                med_v
+            }
+        },
+    }
+
+    .Object([
+        ("priorityFeeEstimate", .Uint(estimate)),
+        ("priorityFeeLevels", .Object([
+            ("min", .Uint(min_v)),
+            ("low", .Uint(low_v)),
+            ("medium", .Uint(med_v)),
+            ("high", .Uint(high_v)),
+            ("veryHigh", .Uint(vhigh_v)),
+            ("unsafeMax", .Uint(max_v)),
+        ])),
+        ("slot", .Uint(stats.slot)),
+        ("samples", .Uint(stats.samples)),
+        ("source", .Str("blood-state")),
+    ])
+}
+
+pub fn rpc_blood_get_priority_fees(
+    params: codec.JsonValue,
+    mut hist: history.HistoryStore,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let (address, accounts) = priority_fees_account(params)?
+    let prices = prices_for(accounts.view_of(), mut hist, ctx)
+    priority_fees_of(address, prices.view_of())
+}
+
+/// The address that the question names, as it was written, and as a key.
+priv fn priority_fees_account(params: codec.JsonValue) -> (Option<str>, Vec<codec.Key>) fails { ChainRpcError } {
+    let had_param = match params {
+        .Null => false,
+        .Array(xs) => {
+            if xs.is_empty() || (xs[0] is .Null) {
+                false
+            } else if xs[0] is .Object(_) {
+                let has_a = match json_get_cloned(xs[0], "account") {
+                    .Some(v) => !(v is .Null),
+                    .None => false,
+                }
+                let has_b = match json_get_cloned(xs[0], "address") {
+                    .Some(v) => !(v is .Null),
+                    .None => false,
+                }
+                has_a || has_b
+            } else {
+                true
+            }
+        },
+        .Object(_) => {
+            let has_a = match json_get_cloned(params, "account") {
+                .Some(v) => !(v is .Null),
+                .None => false,
+            }
+            let has_b = match json_get_cloned(params, "address") {
+                .Some(v) => !(v is .Null),
+                .None => false,
+            }
+            has_a || has_b
+        },
+        _ => fail ChainRpcError.params("params must be an array or object"),
+    }
+    let maybe_acct = extract_address_param(params, ["account", "address"])
+    if had_param && (maybe_acct is .None) {
+        fail ChainRpcError.params("Invalid account address")
+    }
+
+    let filter: Vec<codec.Key> = []
+    if maybe_acct is .Some(addr) {
+        if opt_pubkey_from_str(addr) is .Some(k) {
+            filter.push(k)
+        }
+    }
+
+    (move maybe_acct, move filter)
+}
+
+priv fn priority_fees_of(maybe_acct: Option<str>, blocks: [FeeBlockPrices]) -> codec.JsonValue {
+    let stats = compute_fee_stats(blocks)
+    .Object([
+        ("at", .Null),
+        ("slot", .Uint(stats.slot)),
+        ("account", json_opt_str(maybe_acct)),
+        ("window", .Uint(stats.window)),
+        ("samples", .Uint(stats.samples)),
+        ("source", .Str("blood-state")),
+        ("tiers", .Object([
+            ("min", fee_tier_quote_json(stats.min_fee)),
+            ("economy", fee_tier_quote_json(stats.economy)),
+            ("standard", fee_tier_quote_json(stats.standard)),
+            ("fast", fee_tier_quote_json(stats.fast)),
+            ("turbo", fee_tier_quote_json(stats.turbo)),
+            ("ultra", fee_tier_quote_json(stats.ultra)),
+            ("max", fee_tier_quote_json(stats.max_fee)),
+        ])),
+        ("recent", .Array(move stats.recent_json)),
+    ])
+}

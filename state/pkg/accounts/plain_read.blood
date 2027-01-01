@@ -1,0 +1,448 @@
+/// 1. Second plain single-key read (`look_again`) for every key a batched read did not find,
+///    counting and logging ONLY rows strictly older than the newest layer (`row_slot < newest_slot`).
+/// 2. One-shot shutdown fingerprint persistence (`PRINTS1\0` / `last-layer`), rejecting corrupt,
+///    truncated, mismatched `(base, slot)`, or unfinished-layer prints on restart, and sealing
+///    the store against further layers after `leave_prints`.
+namespace accounts
+
+pub const MAX_ABSENT_CORRECTED_LOGS: u64 = 10u64
+
+/// Beside the files of the store between a prepared stop and the next start: one-shot fingerprints
+/// of the newest layer (`state/src/db.rs::PRINTS_FILE` & `state/src/exact.rs::PRINTS_MAGIC`).
+pub const PRINTS_FILE: str = "last-layer"
+pub const PRINTS_FILE_NEW: str = "last-layer.new"
+pub const PRINTS_MAGIC: [u8; 8] = [80u8, 82u8, 73u8, 78u8, 84u8, 83u8, 49u8, 0u8] // "PRINTS1\0"
+pub const PRINTS_HEAD: u64 = 48u64
+priv const PRINTS_ENTRY_LEN: u64 = 40u64
+priv const PRINTS_TRAILER_LEN: u64 = 8u64
+priv const PRINTS_MAX_FILE_BYTES: u64 = 200_000_000u64
+
+/// Outcome of a batched read verified by second plain single-key reads for every absent slot.
+pub struct PlainReadResult {
+    pub slot: u64
+    pub accounts: Vec<Option<codec.StoredAccount>>
+    pub absent_corrected: u64
+    pub warnings: Vec<(codec.Key, u64)>
+}
+
+/// Formats the warning emitted when a batched read missed a row that a plain single-key read found.
+pub fn format_absent_corrected_warning(key: codec.Key, row_slot: u64) -> str {
+    let kb58 = codec.key_to_base58(key)
+    "a batched read has not found an account that is there: key=${kb58} slot=${row_slot}"
+}
+
+/// Second, plain single-key read for every `.None` slot produced by a batched read.
+/// Ensures no caller ever observes or caches a false empty account due to a batched read miss.
+priv fn verify_absent_with_plain_reads(
+    dir: str,
+    shards: [Option<BaseShardMeta>],
+    log_index: Map<codec.Key, LogLoc>,
+    layer_front: Option<LayerFront>,
+    keys: [codec.Key],
+    mut found: Vec<Option<codec.StoredAccount>>,
+) needs { std.sys.Fs } fails { AccountsError } {
+    let n: u64 = keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        if found[i] is .None {
+            let plain: Option<codec.StoredAccount> =
+                read_account_with_front(dir, shards, log_index, layer_front, keys[i])?
+            if plain is .Some(acc) {
+                if acc.lamports > 0u64 {
+                    found[i] = .Some(move acc)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn resolve_row_slot_for_key(
+    base_slot: u64,
+    log_index: Map<codec.Key, LogLoc>,
+    layer_front: Option<LayerFront>,
+    key: codec.Key,
+) -> u64 {
+    if layer_front is .Some(lf) {
+        if lf.overlay.contains(key) {
+            return lf.slot
+        }
+    }
+    if log_index.get_cloned(key) is .Some(loc) {
+        return loc.slot
+    }
+    base_slot
+}
+
+/// Runs the second, plain single-key read for every `.None` entry in `found`,
+/// Counting and recording warnings ONLY when `row_slot < newest_slot`.
+priv fn look_again_inner(
+    dir: str,
+    shards: [Option<BaseShardMeta>],
+    log_index: Map<codec.Key, LogLoc>,
+    layer_front: Option<LayerFront>,
+    base_slot: u64,
+    keys: [codec.Key],
+    mut found: Vec<Option<codec.StoredAccount>>,
+    newest_slot: u64,
+    prior_corrected: u64,
+) -> (u64, Vec<(codec.Key, u64)>) needs { std.sys.Fs } fails { AccountsError } {
+    let corrected: u64 = 0u64
+    let warnings: Vec<(codec.Key, u64)> = Vec.new<(codec.Key, u64)>()
+    let n: u64 = keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        if found[i] is .None {
+            let plain: Option<codec.StoredAccount> =
+                read_account_with_front(dir, shards, log_index, layer_front, keys[i])?
+            if plain is .Some(acc) {
+                if acc.lamports > 0u64 {
+                    let row_slot: u64 = resolve_row_slot_for_key(base_slot, log_index, layer_front, keys[i])
+                    if row_slot < newest_slot {
+                        corrected += 1u64
+                        if prior_corrected + corrected <= MAX_ABSENT_CORRECTED_LOGS {
+                            warnings.push((keys[i], row_slot))
+                        }
+                    }
+                    found[i] = .Some(move acc)
+                }
+            }
+        }
+        i += 1u64
+    }
+    (corrected, move warnings)
+}
+
+/// Batched multi-key read on an immutable `AccountSnapshotView` verified by a second, plain read
+/// For every absent entry. When `overlooked` is `.Some(k)`, simulates the
+/// batched read missing `k` before `look_again` runs so callers and tests can verify recovery.
+pub fn AccountSnapshotView.get_many_verified(
+    v: AccountSnapshotView,
+    keys: [codec.Key],
+    newest_slot: u64,
+    prior_corrected: u64,
+    overlooked: Option<codec.Key>,
+) -> PlainReadResult needs { std.sys.Fs } fails { AccountsError } {
+    let found: Vec<Option<codec.StoredAccount>> =
+        read_many_with_front(v.dir, v.shards.view_of(), v.log_index, v.layer_front, keys)?
+    if overlooked is .Some(ov_key) {
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if keys[i] == ov_key {
+                found[i] = .None
+            }
+            i += 1u64
+        }
+    }
+    let (corrected, warnings) = look_again_inner(
+        v.dir,
+        v.shards.view_of(),
+        v.log_index,
+        v.layer_front,
+        v.base_slot,
+        keys,
+        mut found,
+        newest_slot,
+        prior_corrected,
+    )?
+    PlainReadResult {
+        slot: v.slot,
+        accounts: move found,
+        absent_corrected: corrected,
+        warnings: move warnings,
+    }
+}
+
+/// Forces the next checked batched read (`get_many_checked`) to overlook `key`, returning any
+/// previously armed key (`state/src/db.rs::overlook_for_tests`, commit `a9ee2b5`).
+pub fn AccountStore.overlook_for_tests(mut s: AccountStore, key: codec.Key) -> Option<codec.Key> {
+    let prev = s.overlooked_key
+    s.overlooked_key = .Some(key)
+    prev
+}
+
+/// Returns how many accounts older than the newest layer were missed by a batched read and
+/// recovered by the second plain read since this `AccountStore` was opened.
+pub fn AccountStore.absent_corrected_count(s: AccountStore) -> u64 {
+    s.absent_corrected
+}
+
+/// Returns up to `MAX_ABSENT_CORRECTED_LOGS` `(key, row_slot)` warnings recorded by `look_again`.
+pub fn AccountStore.absent_corrected_warnings(s: AccountStore) -> Vec<(codec.Key, u64)> {
+    s.absent_warnings.view_of().to_vec()
+}
+
+/// Batched multi-key read on `AccountStore` with second plain read verification,
+/// honoring any test fault armed via `overlook_for_tests` and updating `absent_corrected` only for
+/// rows strictly older than `newest_slot`.
+pub fn AccountStore.get_many_checked(
+    mut s: AccountStore,
+    keys: [codec.Key],
+    newest_slot: u64,
+) -> (u64, Vec<Option<codec.StoredAccount>>) needs { std.sys.Fs } fails { AccountsError } {
+    let view_slot: u64 = match s.layer_front {
+        .Some(lf) => lf.slot,
+        .None => s.exact_slot,
+    }
+    let found: Vec<Option<codec.StoredAccount>> =
+        read_many_with_front(s.dir, s.shards.view_of(), s.log_index, s.layer_front, keys)?
+    let ov: Option<codec.Key> = s.overlooked_key
+    s.overlooked_key = .None
+    if ov is .Some(ov_key) {
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if keys[i] == ov_key {
+                found[i] = .None
+            }
+            i += 1u64
+        }
+    }
+    let (corrected, warnings) = look_again_inner(
+        s.dir,
+        s.shards.view_of(),
+        s.log_index,
+        s.layer_front,
+        s.base_slot,
+        keys,
+        mut found,
+        newest_slot,
+        s.absent_corrected,
+    )?
+    s.absent_corrected += corrected
+    for w in warnings {
+        if s.absent_warnings.len() < MAX_ABSENT_CORRECTED_LOGS {
+            s.absent_warnings.push(w)
+        }
+    }
+    (view_slot, move found)
+}
+
+// ============================================================================
+// One-Shot Shutdown Fingerprints (`6ab6dd5`: `PRINTS1\0` / `last-layer`)
+// ============================================================================
+
+/// Packs layer fingerprints in the exact `PRINTS1\0` binary layout of `state/src/exact.rs`:
+/// `magic(8) | seed(16) | base(8) | slot(8) | count(8) | (key(32) | print(8))*count | siphash24(8)`.
+pub fn pack_prints(
+    seed: [u8; 16],
+    base: u64,
+    slot: u64,
+    entries: Map<codec.Key, u64>,
+) -> Vec<u8> {
+    let count: u64 = entries.len()
+    let out = std.bytes.Bytes.with_capacity(PRINTS_HEAD + count * PRINTS_ENTRY_LEN + PRINTS_TRAILER_LEN)
+    out.push_bytes(PRINTS_MAGIC)
+    out.push_bytes(seed)
+    out.push_u64_le(base)
+    out.push_u64_le(slot)
+    out.push_u64_le(count)
+
+    let ks: [codec.Key] = entries.keys_view()
+    let vs: [u64] = entries.values_view()
+    let i: u64 = 0u64
+    while i < count {
+        out.push_bytes(ks[i].bytes)
+        out.push_u64_le(vs[i])
+        i += 1u64
+    }
+
+    let sum: u64 = hash.siphash24(seed, out.view_of())
+    out.push_u64_le(sum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Validates and unpacks a `PRINTS1\0` blob if it is whole, passes the SipHash-2-4 integrity
+/// trailer, and matches `(expected_base, expected_slot)` exactly. When `known_keys` is non-empty,
+/// only fingerprints for keys in `known_keys` are taken (matching `LastLayer::unpack_prints`).
+pub fn unpack_prints(
+    packed: [u8],
+    expected_base: u64,
+    expected_slot: u64,
+    known_keys: [codec.Key],
+) -> Option<FingerprintCache> {
+    let total: u64 = packed.len()
+    if total < PRINTS_HEAD + PRINTS_TRAILER_LEN {
+        return .None
+    }
+    let m_i: u64 = 0u64
+    while m_i < 8u64 {
+        if packed[m_i] != PRINTS_MAGIC[m_i] {
+            return .None
+        }
+        m_i += 1u64
+    }
+
+    let body_len: u64 = total - PRINTS_TRAILER_LEN
+    let body: [u8] = packed[0u64..body_len]
+    let trailer: u64 = std.bytes.load_u64_le(packed, body_len)
+
+    let seed: [u8; 16] = [0u8; 16]
+    let s_i: u64 = 0u64
+    while s_i < 16u64 {
+        seed[s_i] = packed[8u64 + s_i]
+        s_i += 1u64
+    }
+    let base: u64 = std.bytes.load_u64_le(packed, 24u64)
+    let slot: u64 = std.bytes.load_u64_le(packed, 32u64)
+    let count: u64 = std.bytes.load_u64_le(packed, 40u64)
+
+    let payload_len: u64 = body_len - PRINTS_HEAD
+    if payload_len % PRINTS_ENTRY_LEN != 0u64 || count != payload_len / PRINTS_ENTRY_LEN {
+        return .None
+    }
+    if count > MAX_FINGERPRINT_ENTRIES {
+        return .None
+    }
+    if hash.siphash24(seed, body) != trailer {
+        return .None
+    }
+    if base != expected_base || slot != expected_slot {
+        return .None
+    }
+
+    let filter_keys: bool = !known_keys.is_empty()
+    let allowed: Map<codec.Key, bool> = if filter_keys {
+        let m: Map<codec.Key, bool> = Map.with_capacity<codec.Key, bool>(known_keys.len())
+        let ki: u64 = 0u64
+        while ki < known_keys.len() {
+            m.insert(known_keys[ki], true)
+            ki += 1u64
+        }
+        move m
+    } else {
+        Map.new<codec.Key, bool>()
+    }
+
+    let entries: Map<codec.Key, u64> = Map.with_capacity<codec.Key, u64>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = PRINTS_HEAD + i * PRINTS_ENTRY_LEN
+        let kb: [u8; 32] = [0u8; 32]
+        let b: u64 = 0u64
+        while b < 32u64 {
+            kb[b] = body[off + b]
+            b += 1u64
+        }
+        let key = codec.Key { bytes: kb }
+        let fp: u64 = std.bytes.load_u64_le(body, off + 32u64)
+        if !filter_keys || allowed.contains(key) {
+            entries.insert(key, fp)
+        }
+        i += 1u64
+    }
+
+    .Some(FingerprintCache {
+        seed,
+        slot,
+        entries: move entries,
+    })
+}
+
+/// Writes `PRINTS1\0` fingerprints for the newest committed layer atomically to `<dir>/last-layer`
+/// Via `<dir>/last-layer.new`, and seals `s` so no further layer can be committed after it.
+/// Returns `false` if already sealed, if a layer front is still uncommitted, if the cache slot does
+/// not match `exact_slot`, or if there are no fingerprints to leave.
+pub fn AccountStore.leave_prints(
+    mut s: AccountStore,
+    base_slot: u64,
+) -> bool needs { std.sys.Fs } fails { AccountsError } {
+    if s.prints_sealed {
+        return false
+    }
+    if s.layer_front is .Some(_) || s.fp_cache.slot != s.exact_slot || s.fp_cache.entries.is_empty() {
+        return false
+    }
+    let packed: Vec<u8> = pack_prints(s.fp_cache.seed, base_slot, s.exact_slot, s.fp_cache.entries)
+    let tmp_path: str = std.path.join(s.dir, PRINTS_FILE_NEW)
+    let dst_path: str = std.path.join(s.dir, PRINTS_FILE)
+    let _ = try std.sys.Fs.remove(tmp_path)
+    try {
+        safe.write_atomic_durable(tmp_path, packed.view_of())?
+        std.sys.Fs.rename(tmp_path, dst_path)?
+        safe.sync_dir(s.dir)?
+    } catch {
+        _ => {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            fail AccountsError.Io { msg: "leave_prints: failed persisting ${dst_path}" }
+        },
+    }
+    s.prints_sealed = true
+    true
+}
+
+/// Reads and immediately removes `<dir>/last-layer` so fingerprints left by `leave_prints`
+/// count for ONE start only (`state/src/db.rs::take_prints`, commit `6ab6dd5`).
+pub fn take_prints_file(dir: str) -> Vec<u8> needs { std.sys.Fs } {
+    let path: str = std.path.join(dir, PRINTS_FILE)
+    let raw_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, PRINTS_MAX_FILE_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let removed: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !removed {
+        return Vec.new<u8>()
+    }
+    match move raw_opt {
+        .Some(b) => std.bytes.Bytes.into_vec(move b),
+        .None => Vec.new<u8>(),
+    }
+}
+
+/// Installs fingerprints unpacked from `take_prints_file` iff `unfinished_empty` is true AND
+/// `packed` validates cleanly for `(expected_base, s.exact_slot)`. Otherwise clears in-memory
+/// fingerprint entries so the first layer after restart compares against stored rows.
+pub fn AccountStore.install_taken_prints(
+    mut s: AccountStore,
+    packed: [u8],
+    expected_base: u64,
+    known_keys: [codec.Key],
+    unfinished_empty: bool,
+) -> bool {
+    if !unfinished_empty {
+        s.fp_cache.entries.clear()
+        return false
+    }
+    match unpack_prints(packed, expected_base, s.exact_slot, known_keys) {
+        .Some(cache) => {
+            s.fp_cache = move cache
+            s.last_layer_base_slot = expected_base
+            true
+        },
+        .None => {
+            s.fp_cache.entries.clear()
+            false
+        },
+    }
+}
+
+/// Opens `AccountStore` under strict one-shot `last-layer` fingerprint restart semantics:
+/// consumes `<dir>/last-layer` once, trusting it only if whole, matching `(expected_base, exact_slot)`,
+/// and no unfinished layer exists; otherwise clears fingerprints so every row in the next layer is
+/// compared against disk.
+pub fn AccountStore.open_with_prints_policy(
+    dir: str,
+    expected_base: u64,
+    known_keys: [codec.Key],
+    unfinished_empty: bool,
+) -> (AccountStore, bool) needs { std.sys.Fs } fails { AccountsError } {
+    let s: AccountStore = AccountStore.open(dir)?
+    let packed: Vec<u8> = take_prints_file(dir)
+    let used: bool = s.install_taken_prints(packed.view_of(), expected_base, known_keys, unfinished_empty)
+    (move s, used)
+}
+
+/// Clears all in-memory fingerprint entries so the next layer compares every row against disk.
+pub fn AccountStore.clear_fingerprint_entries(mut s: AccountStore) {
+    s.fp_cache.entries.clear()
+}
+
+/// Returns true if `leave_prints` has sealed this store against further layer writes.
+pub fn AccountStore.is_prints_sealed(s: AccountStore) -> bool {
+    s.prints_sealed
+}

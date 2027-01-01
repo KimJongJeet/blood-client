@@ -1,0 +1,283 @@
+/// All account, token, program, and supply JSON-RPC methods
+/// plus `jsonParsed` decoders for all native programs and Token-2022 extensions, and REST account formatters.
+namespace rpc_accounts
+
+pub const ERR_INVALID_PARAMS: i64 = -32602
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601
+pub const ERR_LIMIT_EXCEEDED: i64 = -32005
+pub const ERR_NO_SNAPSHOT: i64 = -32008
+pub const ERR_NOT_EXACT: i64 = -32016
+
+pub struct RpcError {
+    pub code: i64
+    pub message: str
+    pub data: Option<codec.JsonValue>
+}
+
+pub fn RpcError.new(code: i64, message: str) -> RpcError {
+    RpcError { code, message: message.clone(), data: .None }
+}
+
+/// Extended RPC response keeping Blood-private side-channel notes (`blood` object)
+/// strictly outside the standard Solana JSON-RPC `result` object (`docs/rpc.md` Section 11).
+pub struct AccountsRpcResponse {
+    pub result: codec.JsonValue
+    pub blood_note: Option<codec.JsonValue>
+}
+
+/// Dispatches any account, token, program, supply, rent, stake, or DAS JSON-RPC method,
+/// returning both the clean Solana `result` and optional `blood` side-channel note.
+pub fn dispatch_accounts_method_ex(
+    method: str,
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    idx: index.IndexStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    if method == "getBalance" {
+        return rpc_get_balance(params, store, exact)?
+    }
+    if method == "getAccountInfo" {
+        return rpc_get_account_info(params, store, exact)?
+    }
+    if method == "getMultipleAccounts" {
+        return rpc_get_multiple_accounts(params, store, exact)?
+    }
+    if method == "getProgramAccounts" {
+        return rpc_get_program_accounts(params, false, store, idx, exact)?
+    }
+    if method == "getProgramAccountsV2" {
+        return rpc_get_program_accounts(params, true, store, idx, exact)?
+    }
+    if method == "getTokenAccountsByOwner" {
+        return rpc_get_token_accounts_by_owner(params, store, idx, exact)?
+    }
+    if method == "getTokenAccountsByDelegate" {
+        return rpc_get_token_accounts_by_delegate(params, store, idx, exact)?
+    }
+    if method == "getTokenAccountBalance" {
+        return rpc_get_token_account_balance(params, store, exact)?
+    }
+    if method == "getTokenSupply" {
+        return rpc_get_token_supply(params, store, exact)?
+    }
+    if method == "getTokenLargestAccounts" {
+        return rpc_get_token_largest_accounts(params, store, idx, exact)?
+    }
+    if method == "getSupply" {
+        return rpc_get_supply(params, store, idx, exact, bank_state)?
+    }
+    if method == "getMinimumBalanceForRentExemption" {
+        return rpc_get_minimum_balance_for_rent_exemption(params, store, exact)?
+    }
+    if method == "getStakeMinimumDelegation" {
+        return rpc_get_stake_minimum_delegation(params, store, exact)?
+    }
+    if method == "getStakeActivation" {
+        return rpc_get_stake_activation(params, store, exact, bank_state)?
+    }
+    if method == "getAsset" {
+        return rpc_get_asset(params, store, exact)?
+    }
+    if method == "getAssetsByOwner" {
+        return rpc_get_assets_by_owner(params, store, idx, exact)?
+    }
+    if method == "getLargestAccounts" {
+        return rpc_get_largest_accounts()?
+    }
+    fail err_method_not_found("Method not found: ${method}")
+}
+
+/// Classifies account/index JSON-RPC methods that may scan large lists or perform heavy I/O
+/// And should run off the main event loop on worker threads.
+pub fn is_long_accounts_rpc_method(method: str) -> bool {
+    method == "getProgramAccounts"
+        || method == "getProgramAccountsV2"
+        || method == "getTokenAccountsByOwner"
+        || method == "getTokenAccountsByDelegate"
+        || method == "getTokenLargestAccounts"
+        || method == "getSupply"
+        || method == "getAssetsByOwner"
+}
+
+/// Dispatches any account, token, program, supply, rent, stake, or DAS JSON-RPC method
+/// against immutable snapshot views (`AccountSnapshotView` + `IndexSnapshotView`),
+/// enabling lock-free concurrent execution on worker threads with byte-for-byte identical output
+/// and error codes to `dispatch_accounts_method_ex`.
+pub fn dispatch_accounts_method_view_cached(
+    method: str,
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    idx_view: index.IndexSnapshotView,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    mut cache: HotAccountCache,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    if method == "getBalance" {
+        return rpc_get_balance_cached_view(params, acct_view, exact, mut cache)?
+    }
+    if method == "getAccountInfo" {
+        return rpc_get_account_info_cached_view(params, acct_view, exact, mut cache)?
+    }
+    if method == "getMultipleAccounts" {
+        return rpc_get_multiple_accounts_cached_view(params, acct_view, exact, mut cache)?
+    }
+    dispatch_accounts_method_view(method, params, acct_view, idx_view, exact, bank_state)?
+}
+
+pub fn dispatch_accounts_method_view(
+    method: str,
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    idx_view: index.IndexSnapshotView,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> AccountsRpcResponse needs { std.sys.Fs } fails { RpcError } {
+    if method == "getBalance" {
+        return rpc_get_balance_view(params, acct_view, exact)?
+    }
+    if method == "getAccountInfo" {
+        return rpc_get_account_info_view(params, acct_view, exact)?
+    }
+    if method == "getMultipleAccounts" {
+        return rpc_get_multiple_accounts_view(params, acct_view, exact)?
+    }
+    if method == "getProgramAccounts" {
+        return rpc_get_program_accounts_view(params, false, acct_view, idx_view, exact)?
+    }
+    if method == "getProgramAccountsV2" {
+        return rpc_get_program_accounts_view(params, true, acct_view, idx_view, exact)?
+    }
+    if method == "getTokenAccountsByOwner" {
+        return rpc_get_token_accounts_by_owner_view(params, acct_view, idx_view, exact)?
+    }
+    if method == "getTokenAccountsByDelegate" {
+        return rpc_get_token_accounts_by_delegate_view(params, acct_view, idx_view, exact)?
+    }
+    if method == "getTokenAccountBalance" {
+        return rpc_get_token_account_balance_view(params, acct_view, exact)?
+    }
+    if method == "getTokenSupply" {
+        return rpc_get_token_supply_view(params, acct_view, exact)?
+    }
+    if method == "getTokenLargestAccounts" {
+        return rpc_get_token_largest_accounts_view(params, acct_view, idx_view, exact)?
+    }
+    if method == "getSupply" {
+        return rpc_get_supply_view(params, acct_view, idx_view, exact, bank_state)?
+    }
+    if method == "getMinimumBalanceForRentExemption" {
+        return rpc_get_minimum_balance_for_rent_exemption_view(params, acct_view, exact)?
+    }
+    if method == "getStakeMinimumDelegation" {
+        return rpc_get_stake_minimum_delegation_view(params, acct_view, exact)?
+    }
+    if method == "getStakeActivation" {
+        return rpc_get_stake_activation_view(params, acct_view, exact, bank_state)?
+    }
+    if method == "getAsset" {
+        return rpc_get_asset_view(params, acct_view, exact)?
+    }
+    if method == "getAssetsByOwner" {
+        return rpc_get_assets_by_owner_view(params, acct_view, idx_view, exact)?
+    }
+    if method == "getLargestAccounts" {
+        return rpc_get_largest_accounts()?
+    }
+    fail err_method_not_found("Method not found: ${method}")
+}
+
+/// Standard JSON-RPC dispatcher of the package.
+pub fn dispatch_accounts_method(
+    method: str,
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    idx: index.IndexStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) -> codec.JsonValue needs { std.sys.Fs } fails { RpcError } {
+    let resp = dispatch_accounts_method_ex(method, params, store, idx, exact, bank_state)?
+    move resp.result
+}
+
+/// Parses an account into Solana `jsonParsed` format using its pubkey, owner, raw data, and mint units map.
+/// Returns `.None` if unparseable (callers must fall back to `[base64, "base64"]`, never half-parsed).
+pub fn parse_account_json_parsed_with_key(
+    key: codec.Key,
+    owner: codec.Key,
+    data: [u8],
+    _slot: u64,
+    units_map: Map<codec.Key, TokenUnits>,
+) -> Option<codec.JsonValue> {
+    if owner == codec.SPL_TOKEN_PROGRAM_ID || owner == codec.TOKEN_2022_PROGRAM_ID {
+        return decode_spl_token_json_parsed(owner, data, units_map)
+    }
+    decode_native_json_parsed(key, owner, data)
+}
+
+/// Parses an account into Solana `jsonParsed` format without an AccountStore lookup.
+pub fn parse_account_json_parsed(owner: codec.Key, data: [u8], slot: u64) -> Option<codec.JsonValue> {
+    let empty_units: Map<codec.Key, TokenUnits> = Map.new()
+    parse_account_json_parsed_with_key(codec.Key.zero(), owner, data, slot, empty_units)
+}
+
+/// Parses an account into Solana `jsonParsed` format at `slot`, resolving Token / Token-2022 mint
+/// decimals, `interestBearingConfig`, and `scaledUiAmountConfig` together with `SysvarClock` from `store`.
+/// Timed Token-2022 extensions are ONLY resolved when `store.exact_slot() == slot` so another slot's
+/// clock is never applied (falling back to `.None` / base64 when slots differ).
+pub fn parse_account_json_parsed_at_slot(
+    key: codec.Key,
+    acct: codec.StoredAccount,
+    store: accounts.AccountStore,
+    slot: u64,
+) -> Option<codec.JsonValue> needs { std.sys.Fs } fails { RpcError } {
+    if acct.lamports == 0u64 {
+        return .None
+    }
+    let units_map: Map<codec.Key, TokenUnits> = if acct.owner == codec.SPL_TOKEN_PROGRAM_ID || acct.owner == codec.TOKEN_2022_PROGRAM_ID {
+        if codec.parse_token_account_meta(acct.owner, acct.data.view_of()) is .Some(meta) {
+            let (plain_units, timed) = resolve_plain_and_timed_mints(store, [meta.mint])?
+            if !timed.is_empty() && store.exact_slot() == slot {
+                resolve_units_for_list(store, [meta.mint])?
+            } else {
+                move plain_units
+            }
+        } else {
+            Map.new()
+        }
+    } else {
+        Map.new()
+    }
+    parse_account_json_parsed_with_key(key, acct.owner, acct.data.view_of(), slot, units_map)
+}
+
+/// Parses an account into Solana `jsonParsed` format at `slot`, resolving Token / Token-2022 mint
+/// decimals, `interestBearingConfig`, and `scaledUiAmountConfig` together with `SysvarClock` from
+/// an immutable `AccountSnapshotView`. Timed Token-2022 extensions are ONLY resolved when
+/// `acct_view.slot() == slot` so another slot's clock is never applied.
+pub fn parse_account_json_parsed_at_slot_view(
+    key: codec.Key,
+    acct: codec.StoredAccount,
+    acct_view: accounts.AccountSnapshotView,
+    slot: u64,
+) -> Option<codec.JsonValue> needs { std.sys.Fs } fails { RpcError } {
+    if acct.lamports == 0u64 {
+        return .None
+    }
+    let units_map: Map<codec.Key, TokenUnits> = if acct.owner == codec.SPL_TOKEN_PROGRAM_ID || acct.owner == codec.TOKEN_2022_PROGRAM_ID {
+        if codec.parse_token_account_meta(acct.owner, acct.data.view_of()) is .Some(meta) {
+            let (plain_units, timed) = resolve_plain_and_timed_mints_view(acct_view, [meta.mint])?
+            if !timed.is_empty() && acct_view.slot() == slot {
+                resolve_units_for_list_view(acct_view, [meta.mint])?
+            } else {
+                move plain_units
+            }
+        } else {
+            Map.new()
+        }
+    } else {
+        Map.new()
+    }
+    parse_account_json_parsed_with_key(key, acct.owner, acct.data.view_of(), slot, units_map)
+}

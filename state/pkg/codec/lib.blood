@@ -1,0 +1,148 @@
+/// Base58, Base64, Bincode, Borsh, ShortVec, JSON + exact numbers (`ryu`/`itoa`),
+/// Solana core primitives, wire transaction parser (legacy/v0/v1), token account & rent parsers.
+namespace codec
+
+pub const MAX_ACCOUNT_DATA_LEN: u64 = 10_485_760
+pub const MAX_LEGACY_TX_BYTES: u64 = 1_232
+pub const MAX_V1_TX_BYTES: u64 = 4_096
+pub const TX_V1_PREFIX: u8 = 0x81
+pub const SPL_TOKEN_ACCOUNT_SPACE: u64 = 165
+pub const TOKEN_PROGRAM_TAG_SPL: u8 = 0
+pub const TOKEN_PROGRAM_TAG_2022: u8 = 1
+
+/// Transaction message version tags stored in `ParsedTx.version`.
+pub const TX_VERSION_LEGACY: u8 = 0xff
+pub const TX_VERSION_V0: u8 = 0
+pub const TX_VERSION_V1: u8 = 1
+
+/// Base Solana signature fee in lamports.
+pub const SIGNATURE_FEE_LAMPORTS: u64 = 5_000
+/// Maximum compute unit limit per transaction.
+pub const MAX_COMPUTE_UNITS: u64 = 1_400_000
+/// Maximum static + loaded account locks per transaction.
+pub const MAX_ACCOUNT_LOCKS: u64 = 64
+
+@derive(Copy, Eq, Hash, Ord)
+pub struct Key {
+    pub bytes: [u8; 32]
+}
+
+pub fn Key.zero() -> Key { Key { bytes: [0u8; 32] } }
+
+pub fn Key.from_slice(raw: [u8], at: u64) -> Key fails { CodecError } {
+    if at > raw.len() || raw.len() - at < 32 {
+        let have = if at <= raw.len() { raw.len() - at } else { 0 }
+        fail CodecError.Truncated { need: 32, have }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = raw[at + i]
+    }
+    Key { bytes: out }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Signature {
+    pub bytes: [u8; 64]
+}
+
+pub fn Signature.zero() -> Signature { Signature { bytes: [0u8; 64] } }
+
+pub fn Signature.from_slice(raw: [u8], at: u64) -> Signature fails { CodecError } {
+    if at > raw.len() || raw.len() - at < 64 {
+        let have = if at <= raw.len() { raw.len() - at } else { 0 }
+        fail CodecError.Truncated { need: 64, have }
+    }
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64 {
+        out[i] = raw[at + i]
+    }
+    Signature { bytes: out }
+}
+
+@derive(Eq)
+pub struct StoredAccount {
+    pub lamports: u64
+    pub owner: Key
+    pub executable: bool
+    pub rent_epoch: u64
+    pub data: Vec<u8>
+}
+
+@derive(Copy, Eq)
+pub struct TokenAccountMeta {
+    pub mint: Key
+    pub owner: Key
+    pub amount: u64
+    pub delegate: Option<Key>
+    pub state: u8
+    pub is_native: Option<u64>
+    pub delegated_amount: u64
+    pub close_authority: Option<Key>
+    pub program_tag: u8
+}
+
+@derive(Copy, Eq)
+pub struct Rent {
+    pub lamports_per_byte: u64
+    pub times: f64
+}
+
+@derive(Eq)
+pub struct CompiledInstruction {
+    pub program_id_index: u8
+    pub accounts: Vec<u8>
+    pub data: Vec<u8>
+}
+
+@derive(Eq)
+pub struct AddressTableLookup {
+    pub account_key: Key
+    pub writable_indexes: Vec<u8>
+    pub readonly_indexes: Vec<u8>
+}
+
+@derive(Eq)
+pub struct ParsedTx {
+    pub version: u8
+    pub signatures: Vec<Signature>
+    pub num_required_signatures: u8
+    pub num_readonly_signed: u8
+    pub num_readonly_unsigned: u8
+    pub account_keys: Vec<Key>
+    pub recent_blockhash: Key
+    pub instructions: Vec<CompiledInstruction>
+    pub address_table_lookups: Vec<AddressTableLookup>
+    pub raw_len: u64
+    pub priority_fee_lamports: u64 = 0
+    pub compute_unit_limit: Option<u32> = .None
+    pub loaded_accounts_data_size_limit: Option<u32> = .None
+    pub heap_size: Option<u32> = .None
+}
+
+pub enum JsonValue {
+    Null
+    Bool(bool)
+    Int(i64)
+    Uint(u64)
+    Float(f64)
+    Str(str)
+    Array(Vec<JsonValue>)
+    Object(Vec<(str, JsonValue)>)
+}
+
+@derive(Eq)
+pub enum CodecError {
+    NotYet { what: str }
+    InvalidBase58 { at: u64 }
+    InvalidBase64 { at: u64 }
+    Truncated { need: u64, have: u64 }
+    Overflow
+    InvalidJson { at: u64, msg: str }
+    InvalidTx { msg: str }
+    InvalidUtf8 { at: u64 }
+}
+
+pub fn normalize_rent_epoch(stored: u64) -> u64 {
+    if stored == 0 { std.u64.MAX } else { stored }
+}

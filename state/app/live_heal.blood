@@ -1,0 +1,2742 @@
+/// Live peer-based incremental snapshot healer and base-change-aware local layer scanner
+/// (ported from `state/src/heal.rs`, `state/src/snapshot.rs`,
+/// and `state/src/snapshot/fetch.rs`).
+///
+/// Responsibilities:
+/// 1. `scan_layer_dir_candidates_fitting`: base-change-aware local directory scanner accepting
+///    `base <= cur_exact && cur_exact < slot` (never regressing below `cur_base`), prioritizing
+///    link layers whose `slot` matches another candidate's `base`, then ascending slot.
+/// 2. `start_live_heal_worker`: dedicated `"live-heal"` OS thread that probes configured
+///    `SNAPSHOT_PEERS` (and optional `SNAPSHOT_URL` fallback) via same-host redirect-following
+///    `HEAD /incremental-snapshot.tar.bz2` and `HEAD /snapshot.tar.bz2` (never sending `SEND_KEY`
+///    to peers), discovers link layers across ~90-minute base changes, selects the optimal offer
+///    via `tap.HealPlanner` + `snapshot.detect_link_layer` / `snapshot.pick_best_layer_offer`,
+///    streams one download at a time into `<layers_dir>/<name>.part` with HTTP `Range` + seam
+///    resume (`snapshot.DownloadResumeState`), enforces an 8 MB/s (`8_000_000 B/s`) average
+///    bandwidth throttle (relaxed only during startup catch-up or while `lost_count > 0` /
+///    missing blocks exist), atomically renames `.part` -> final archive, signals `LayerWorker`
+///    over `layer_tx`, and prunes obsolete non-link layers while retaining recent links.
+namespace state_app
+
+// ============================================================================
+// 1. Constants & Strict External Input Bounds
+// ============================================================================
+
+/// Maximum permitted peer URL or HTTP `Location` redirect target length (checked before allocation).
+pub const LIVE_HEAL_MAX_URL_BYTES: u64 = 2_048
+/// Maximum permitted HTTP response header block size (16 KiB, matching `http.MAX_HEADER_BYTES`).
+pub const LIVE_HEAL_MAX_HEADER_BYTES: u64 = 16_384
+/// Maximum permitted snapshot archive basename length (Agave names are ~90 bytes).
+pub const LIVE_HEAL_MAX_FILENAME_BYTES: u64 = 256
+/// Maximum permitted ETag header value length.
+pub const LIVE_HEAL_MAX_ETAG_BYTES: u64 = 256
+/// Maximum HTTP redirect hops per probe or download (matching `snapshot.rs::MAX_REDIRECTS`).
+pub const LIVE_HEAL_MAX_REDIRECTS: u64 = 2
+/// Maximum configured snapshot peers accepted in a single probe round.
+pub const LIVE_HEAL_MAX_PEERS: u64 = 256
+/// Hard upper bound on a single incremental layer archive size (16 GiB).
+pub const LIVE_HEAL_MAX_LAYER_BYTES: u64 = 17_179_869_184
+/// Streaming socket read buffer chunk size (64 KiB fixed working set).
+pub const LIVE_HEAL_STREAM_CHUNK_BYTES: u64 = 65_536
+/// Normal steady-state download bandwidth cap: 8 MB/s (`8_000_000 B/s`, matching `tap.HEAL_BYTES_PER_SECOND`).
+pub const LIVE_HEAL_NORMAL_PACE_BPS: u64 = 8_000_000
+/// Periodic `fdatasync` cadence during long downloads (64 MiB).
+pub const LIVE_HEAL_SYNC_EVERY_BYTES: u64 = 67_108_864
+/// Default per-peer TCP connect timeout (3 s).
+pub const LIVE_HEAL_CONNECT_TIMEOUT_MS: u64 = 3_000
+/// Default per-peer `HEAD` probe timeout (4 s, matching `heal.rs::ANSWER_TIMEOUT`).
+pub const LIVE_HEAL_HEAD_TIMEOUT_MS: u64 = 4_000
+/// Default mid-stream stall timeout (10 s, matching `heal.rs::Times.stall`).
+pub const LIVE_HEAL_STALL_TIMEOUT_MS: u64 = 10_000
+/// Poll wakeup slice (50 ms) guaranteeing `stop_flag` exits well within `<= 1 s`.
+pub const LIVE_HEAL_POLL_SLICE_NS: u64 = 50_000_000
+/// Default link archive retention count on disk (matching `heal.rs::LINKS_KEPT`).
+pub const LIVE_HEAL_LINKS_KEPT: u64 = 8
+/// Default re-trigger cooldown for an already-queued local disk file (60 s — avoids queuing a
+/// duplicate trigger while `layer-worker` is still applying a large mainnet layer).
+pub const LIVE_HEAL_RETRIGGER_MS: u64 = 60_000
+/// Default wait budget between probe rounds when idle (5 s, matching `tap.HEAL_LOOK_MS`).
+pub const LIVE_HEAL_DEFAULT_LOOK_MS: u64 = 5_000
+
+// ============================================================================
+// 2. Runtime Tuning Options (Production Defaults + Fast Deterministic Test Overrides)
+// ============================================================================
+
+/// Tuning parameters for the live heal worker thread.
+@derive(Eq)
+pub struct LiveHealOptions {
+    pub look_ms: u64
+    pub pause_ms: u64
+    pub rate_limit_bps: u64
+    pub connect_timeout_ms: u64
+    pub head_timeout_ms: u64
+    pub stall_timeout_ms: u64
+    pub retry_base_ms: u64
+    pub retry_max_ms: u64
+    pub max_resume_attempts: u32
+    pub retrigger_ms: u64
+    pub links_kept: u64
+    pub slow_check_enabled: bool
+    pub give_up_ms: u64
+    pub progress_reset_bytes: u64
+}
+
+/// Builds production `LiveHealOptions` from `ServerConfig`.
+pub fn LiveHealOptions.from_config(cfg: ServerConfig) -> LiveHealOptions {
+    let raw_pause_ms: u64 = if cfg.snapshot_layer_pause_secs >= 1.0 && cfg.snapshot_layer_pause_secs <= 3600.0 {
+        (cfg.snapshot_layer_pause_secs * 1_000.0).to_u64()
+    } else {
+        tap.HEAL_PAUSE_DEFAULT_MS
+    }
+    LiveHealOptions {
+        look_ms: LIVE_HEAL_DEFAULT_LOOK_MS,
+        pause_ms: raw_pause_ms,
+        // A layer comes as fast as the peer gives it: until it is here nothing newer is certain. What it cost is waited for
+        // afterwards, so that on average no more than `tap.HEAL_BYTES_PER_SECOND` is loaded (`HealPlanner.record_download`).
+        rate_limit_bps: 0u64,
+        connect_timeout_ms: LIVE_HEAL_CONNECT_TIMEOUT_MS,
+        head_timeout_ms: LIVE_HEAL_HEAD_TIMEOUT_MS,
+        stall_timeout_ms: LIVE_HEAL_STALL_TIMEOUT_MS,
+        retry_base_ms: snapshot.DEFAULT_FIRST_WAIT_MS,
+        retry_max_ms: 10_000u64,
+        max_resume_attempts: 8u32,
+        retrigger_ms: LIVE_HEAL_RETRIGGER_MS,
+        links_kept: LIVE_HEAL_LINKS_KEPT,
+        slow_check_enabled: true,
+        give_up_ms: tap.HEAL_GIVE_UP_MS,
+        progress_reset_bytes: snapshot.DEFAULT_PROGRESS_RESET_BYTES,
+    }
+}
+
+// ============================================================================
+// 3. Base-Change-Aware Local Layer Directory Scanner (Exported for `LayerWorker`)
+// ============================================================================
+
+priv fn is_supported_layer_compression(comp: str) -> bool {
+    comp == "zst" || comp == "bz2" || comp == "tar"
+}
+
+priv fn is_safe_archive_basename(name: str) -> bool {
+    if name.is_empty() || name.len() > LIVE_HEAL_MAX_FILENAME_BYTES {
+        return false
+    }
+    if name.starts_with(".")
+        || name.ends_with(".tmp")
+        || name.ends_with(".part")
+        || name.ends_with(".json")
+        || name.ends_with(".new")
+    {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == '/' || b == '\\' {
+            return false
+        }
+        if b == '.' && i + 1u64 < name.len() && name.byte(i + 1u64) == '.' {
+            return false
+        }
+    }
+    true
+}
+
+priv struct DiskLayerCand {
+    slot: u64
+    base: u64
+    path: str
+    is_link: bool
+    new_base_follow: bool
+    clean_follow: bool
+}
+
+priv fn cmp_disk_layer_cand(a: DiskLayerCand, b: DiskLayerCand) -> Ordering {
+    // 1. Link layers leading to another candidate's base go FIRST.
+    if a.is_link != b.is_link {
+        return if a.is_link { Ordering.Less } else { Ordering.Greater }
+    }
+    // 2. Layers starting directly at `cur_exact` (switching onto a newer base after a link)
+    //    go ahead of older-base continuations.
+    if a.new_base_follow != b.new_base_follow {
+        return if a.new_base_follow { Ordering.Less } else { Ordering.Greater }
+    }
+    // 3. Clean continuation on `cur_exact` or `cur_base` beats side-base layers.
+    if a.clean_follow != b.clean_follow {
+        return if a.clean_follow { Ordering.Less } else { Ordering.Greater }
+    }
+    // 4. Ascending slot order so layers apply monotonically without `StaleLayer`.
+    if a.slot != b.slot {
+        return if a.slot < b.slot { Ordering.Less } else { Ordering.Greater }
+    }
+    // 5. For identical target slot, prefer the higher (newer/smaller) base.
+    if a.base != b.base {
+        return if a.base > b.base { Ordering.Less } else { Ordering.Greater }
+    }
+    // 6. Deterministic tie-breaker by path.
+    if a.path < b.path { Ordering.Less } else if a.path > b.path { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// Scans `dir` for local incremental snapshot layers that fit `(cur_base, cur_exact)` across
+/// base changes (`base <= cur_exact && cur_exact < slot`, never regressing below `cur_base`).
+///
+/// Link layers whose `slot` matches the `base` of a newer incremental archive in `dir` are
+/// prioritized ahead of non-link layers, and candidates are returned in strictly ascending
+/// application slot order as `(slot, base_slot, full_path)` tuples.
+pub fn scan_layer_dir_candidates_fitting(
+    dir: str,
+    cur_base: u64,
+    cur_exact: u64,
+) -> Vec<(u64, u64, str)> needs { std.sys.Fs } {
+    if dir.is_empty() || (cur_base == 0u64 && cur_exact == 0u64) || cur_exact == 0u64 {
+        return []
+    }
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return [] }
+
+    // Pass 1: parse all valid incremental archives in `dir` and discover every base slot that
+    // has a newer successor layer in `dir` (so we recognize link layers whose `slot == base`).
+    let all_inc: Vec<(u64, u64, str)> = []
+    let successor_bases: Map<u64, bool> = Map.new()
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if !is_safe_archive_basename(name) {
+            continue
+        }
+        if snapshot.parse_snapshot_filename(name) is .Some(parsed) {
+            if parsed.is_incremental && is_supported_layer_compression(parsed.compression) {
+                if parsed.base_slot is .Some(b) {
+                    if b < parsed.slot {
+                        successor_bases.insert(b, true)
+                        all_inc.push((parsed.slot, b, std.path.join(dir, name)))
+                    }
+                }
+            }
+        }
+    }
+    if all_inc.is_empty() {
+        return []
+    }
+
+    // Pass 2: select all immediately fitting layers (`base <= cur_exact && cur_exact < slot`,
+    // never stepping below `cur_base` when `cur_base > 0`).
+    let fitting: Vec<DiskLayerCand> = []
+    for i in 0u64..all_inc.len() {
+        let s = all_inc[i].0
+        let b = all_inc[i].1
+        if b <= cur_exact && cur_exact < s && (cur_base == 0u64 || b >= cur_base) {
+            let is_link = successor_bases.contains(s)
+            let new_base_follow = b == cur_exact && cur_exact > cur_base
+            let clean_follow = b == cur_exact || (cur_base > 0u64 && b == cur_base)
+            fitting.push(DiskLayerCand {
+                slot: s,
+                base: b,
+                path: all_inc[i].2.clone(),
+                is_link,
+                new_base_follow,
+                clean_follow,
+            })
+        }
+    }
+    if fitting.is_empty() {
+        return []
+    }
+
+    fitting.sort_by(cmp_disk_layer_cand)
+
+    // Pass 3: emit candidates in strictly ascending slot order from the highest-priority
+    // candidate so a link layer supersedes lower-slot non-links and duplicate slots never collide.
+    // Immediately break after emitting any link layer so `LayerWorker` applies the link and
+    // rescans at `cur_exact == link.slot` instead of applying an old-base non-link on top of it,
+    // and never emit an older-base layer after advancing to a newer base.
+    let out: Vec<(u64, u64, str)> = Vec.with_capacity(fitting.len())
+    let last_slot: u64 = 0u64
+    let eff_base: u64 = cur_base
+    for i in 0u64..fitting.len() {
+        if fitting[i].slot > last_slot && (eff_base == 0u64 || fitting[i].base >= eff_base) {
+            last_slot = fitting[i].slot
+            if fitting[i].base > eff_base {
+                eff_base = fitting[i].base
+            }
+            out.push((fitting[i].slot, fitting[i].base, fitting[i].path.clone()))
+            if fitting[i].is_link {
+                break
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 4. Time, Sleep, and Bandwidth Pacing Helpers
+// ============================================================================
+
+priv fn now_monotonic_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+priv fn now_monotonic_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn heal_sleep_ns_interruptible(ns: u64, stop_flag: evloop.StopFlag) needs { std.sys.Clock } {
+    if ns == 0u64 || stop_flag.is_stopped() { return }
+    let deadline = now_monotonic_ns().saturating_add(ns)
+    while !stop_flag.is_stopped() {
+        let now = now_monotonic_ns()
+        if now >= deadline { break }
+        let rem = deadline - now
+        let step = if rem > LIVE_HEAL_POLL_SLICE_NS { LIVE_HEAL_POLL_SLICE_NS } else { rem }
+        let nap = std.sync.WaitFlag.new()
+        let _ = nap.wait_timeout(step)
+        nap.close()
+    }
+}
+
+priv fn heal_sleep_ms_interruptible(ms: u64, stop_flag: evloop.StopFlag) needs { std.sys.Clock } {
+    heal_sleep_ns_interruptible(ms.saturating_mul(1_000_000u64), stop_flag)
+}
+
+/// Token-bucket / scheduled-deadline stream pacer enforcing `bytes_per_sec` average rate
+/// (matching `state/src/snapshot/fetch.rs::Pace`). Never catches up more than 1 second of idle
+/// time so a temporarily slow peer never triggers a burst that saturates a validator's uplink.
+@derive(Copy, Eq)
+pub struct DownloadPacer {
+    pub bytes_per_sec: u64
+    pub window_start_ns: u64
+    pub window_bytes: u64
+    pub total_slept_ns: u64
+}
+
+pub fn DownloadPacer.new(bytes_per_sec: u64, now_ns: u64) -> DownloadPacer {
+    DownloadPacer {
+        bytes_per_sec,
+        window_start_ns: now_ns,
+        window_bytes: 0u64,
+        total_slept_ns: 0u64,
+    }
+}
+
+/// Computes nanoseconds to wait after transferring `chunk_bytes` at `now_ns`, updating the
+/// pacing window cleanly without overflowing `u64`.
+pub fn DownloadPacer.advance_wait_ns(mut p: DownloadPacer, chunk_bytes: u64, now_ns: u64) -> u64 {
+    if p.bytes_per_sec == 0u64 || chunk_bytes == 0u64 {
+        return 0u64
+    }
+    p.window_bytes = p.window_bytes.saturating_add(chunk_bytes)
+    // Compute `(window_bytes * 1_000_000_000) / bytes_per_sec` without u64 overflow:
+    // split into whole seconds + remainder sub-second nanoseconds.
+    let whole_secs = p.window_bytes / p.bytes_per_sec
+    let rem_bytes = p.window_bytes % p.bytes_per_sec
+    let sub_ns = (rem_bytes.saturating_mul(1_000_000_000u64)) / p.bytes_per_sec
+    let expected_ns = whole_secs.saturating_mul(1_000_000_000u64).saturating_add(sub_ns)
+    let due_ns = p.window_start_ns.saturating_add(expected_ns)
+
+    if now_ns > due_ns {
+        // Drop unused credit older than 1 s so slow periods cannot build up bursts.
+        if now_ns - due_ns > 1_000_000_000u64 {
+            p.window_start_ns = now_ns
+            p.window_bytes = 0u64
+        }
+        return 0u64
+    }
+    due_ns - now_ns
+}
+
+/// Advances the pacer by `chunk_bytes` and sleeps interruptibly until the scheduled byte deadline.
+pub fn DownloadPacer.pace(
+    mut p: DownloadPacer,
+    chunk_bytes: u64,
+    stop_flag: evloop.StopFlag,
+) needs { std.sys.Clock } {
+    let wait_ns = p.advance_wait_ns(chunk_bytes, now_monotonic_ns())
+    if wait_ns > 0u64 {
+        p.total_slept_ns = p.total_slept_ns.saturating_add(wait_ns)
+        heal_sleep_ns_interruptible(wait_ns, stop_flag)
+    }
+}
+
+// ============================================================================
+// 5. Strict Bounded Peer URL Normalization & Same-Host Redirect Resolution
+// ============================================================================
+
+priv struct PeerEndpoint {
+    host: str
+    host_hdr: str
+    port: u16
+    base_path: str
+    label: str
+    base_url: str
+}
+
+priv fn clone_peer_endpoint(ep: PeerEndpoint) -> PeerEndpoint {
+    PeerEndpoint {
+        host: ep.host.clone(),
+        host_hdr: ep.host_hdr.clone(),
+        port: ep.port,
+        base_path: ep.base_path.clone(),
+        label: ep.label.clone(),
+        base_url: ep.base_url.clone(),
+    }
+}
+
+priv fn has_ctl_or_space(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 { return true }
+    }
+    false
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn unbracket_ipv6(host: str) -> str {
+    if host.len() >= 2u64 && host.byte(0) == '[' && host.byte(host.len() - 1u64) == ']' {
+        return host[1u64..(host.len() - 1u64)].clone()
+    }
+    host.clone()
+}
+
+priv fn format_host_hdr(host: str, port: u16) -> str {
+    let is_v6 = false
+    for i in 0u64..host.len() {
+        if host.byte(i) == ':' { is_v6 = true; break }
+    }
+    let h = if is_v6 && (host.is_empty() || host.byte(0) != '[') {
+        "[$host]"
+    } else {
+        host.clone()
+    }
+    if port == 80u16 { h } else { "$h:$port" }
+}
+
+priv fn is_valid_b58_hash32_strict(text: str) -> bool {
+    if text.is_empty() || text.len() > 44u64 { return false }
+    match try codec.base58_decode(text) {
+        .Ok(decoded) => decoded.len() == 32u64,
+        .Err(_) => false,
+    }
+}
+
+priv fn resolve_socket_addr_strict(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    if host.is_empty() || port == 0u16 { return .None }
+    if host == "localhost" {
+        return .Some(std.sys.SocketAddr.localhost(port))
+    }
+    let clean = unbracket_ipv6(host)
+    match try std.sys.SocketAddr.parse_ip(clean, port) {
+        .Ok(addr) => .Some(addr),
+        .Err(_) => .None,
+    }
+}
+
+/// Normalizes a peer entry (`http://ip:port`, `ip:port`, bare `ip`, `[::1]:8899`) into a
+/// validated `PeerEndpoint`, enforcing `LIVE_HEAL_MAX_URL_BYTES` before parsing.
+priv fn normalize_peer_endpoint(raw: str, strip_archive_tail: bool) -> Option<PeerEndpoint> {
+    if raw.is_empty() || raw.len() > LIVE_HEAL_MAX_URL_BYTES {
+        return .None
+    }
+    let trimmed = strip_trailing_slashes(raw.trim().clone())
+    if trimmed.is_empty() || trimmed.len() > LIVE_HEAL_MAX_URL_BYTES || has_ctl_or_space(trimmed) {
+        return .None
+    }
+
+    let candidate: str = if trimmed.starts_with("http://") {
+        trimmed.clone()
+    } else if trimmed.starts_with("https://") {
+        // Plain TCP snapshot RPC ports use HTTP; reject HTTPS cleanly without panicking.
+        return .None
+    } else if trimmed.byte(0) == '[' {
+        let has_bracket_port = false
+        for i in 1u64..trimmed.len() {
+            if trimmed.byte(i) == ']' && i + 1u64 < trimmed.len() && trimmed.byte(i + 1u64) == ':' {
+                has_bracket_port = true
+                break
+            }
+        }
+        if has_bracket_port { "http://$trimmed" } else { "http://$trimmed:8899" }
+    } else {
+        let has_colon = false
+        let has_slash = false
+        for i in 0u64..trimmed.len() {
+            let b = trimmed.byte(i)
+            if b == '/' { has_slash = true; break }
+            if b == ':' { has_colon = true }
+        }
+        if has_colon || has_slash { "http://$trimmed" } else { "http://$trimmed:8899" }
+    }
+
+    if candidate.len() > LIVE_HEAL_MAX_URL_BYTES {
+        return .None
+    }
+    let .Ok(u) = try std.url.parse(candidate) else { return .None }
+    if u.scheme != "http" || u.host.is_empty() {
+        return .None
+    }
+    let port: u16 = u.port ?? 80u16
+    let host = unbracket_ipv6(u.host)
+    if resolve_socket_addr_strict(host, port) is .None {
+        return .None
+    }
+
+    let bp = strip_trailing_slashes(u.path)
+    if strip_archive_tail && !bp.is_empty() {
+        let last_slash: u64 = 0u64
+        let found_slash = false
+        for i in 0u64..bp.len() {
+            if bp.byte(i) == '/' { last_slash = i; found_slash = true }
+        }
+        let tail = if found_slash { bp[(last_slash + 1u64)..bp.len()] } else { bp }
+        if tail == "snapshot.tar.bz2"
+            || tail == "snapshot.tar.zst"
+            || tail == "incremental-snapshot.tar.bz2"
+            || tail == "incremental-snapshot.tar.zst"
+            || snapshot.parse_snapshot_filename(tail).is_some()
+        {
+            bp = if found_slash { bp[0u64..last_slash].clone() } else { "" }
+        }
+    }
+    if bp == "/" { bp = "" }
+
+    let host_hdr = format_host_hdr(host, port)
+    let label = if port == 80u16 { host.clone() } else { host_hdr.clone() }
+    let base_url = if bp.is_empty() {
+        "http://$host_hdr"
+    } else {
+        "http://$host_hdr$bp"
+    }
+    if base_url.len() > LIVE_HEAL_MAX_URL_BYTES {
+        return .None
+    }
+
+    .Some(PeerEndpoint {
+        host: move host,
+        host_hdr: move host_hdr,
+        port,
+        base_path: move bp,
+        label: move label,
+        base_url: move base_url,
+    })
+}
+
+priv fn join_endpoint_path(base_path: str, rel: str) -> str {
+    if base_path.is_empty() {
+        if rel.starts_with("/") { rel.clone() } else { "/$rel" }
+    } else if rel.starts_with("/") {
+        "$base_path$rel"
+    } else {
+        "$base_path/$rel"
+    }
+}
+
+priv fn endpoint_full_url(ep: PeerEndpoint, path: str) -> str {
+    let p = if path.is_empty() { "/" } else if path.starts_with("/") { path } else { "/$path" }
+    "http://${ep.host_hdr}$p"
+}
+
+/// Resolves an HTTP redirect `Location` strictly on the SAME host (allowing port changes on the
+/// same validator host, matching `snapshot.rs::may_follow`, while blocking cross-host redirects).
+priv fn resolve_same_host_redirect(
+    cur_ep: PeerEndpoint,
+    cur_path: str,
+    location: str,
+) -> Option<(PeerEndpoint, str)> {
+    let trimmed = location.trim()
+    if trimmed.is_empty() || trimmed.len() > LIVE_HEAL_MAX_URL_BYTES || has_ctl_or_space(trimmed) {
+        return .None
+    }
+    let cur_url = endpoint_full_url(cur_ep, cur_path)
+    let .Ok(next_u) = try std.url.resolve(cur_url, trimmed) else { return .None }
+    if next_u.scheme != "http" || next_u.host.is_empty() {
+        return .None
+    }
+    let next_href = next_u.href()
+    if next_href.len() > LIVE_HEAL_MAX_URL_BYTES {
+        return .None
+    }
+
+    let next_port: u16 = next_u.port ?? 80u16
+    let next_host = unbracket_ipv6(next_u.host)
+    if resolve_socket_addr_strict(next_host, next_port) is .None {
+        return .None
+    }
+
+    // Compare exact canonical IP addresses (fixed port 1) rather than `/64`-collapsed host keys
+    // so distinct IPv6 peers in the same `/64` (e.g. `[::1]` vs `[::2]`) cannot cross-redirect.
+    let .Some(cur_addr) = resolve_socket_addr_strict(cur_ep.host, 1u16) else { return .None }
+    let .Some(next_addr) = resolve_socket_addr_strict(next_host, 1u16) else { return .None }
+    let same_host = match (cur_addr, next_addr) {
+        (.V4 { ip: a, .. }, .V4 { ip: b, .. }) => a.addr == b.addr,
+        (.V6 { ip: a, scope_id: sa, .. }, .V6 { ip: b, scope_id: sb, .. }) => {
+            a.hi == b.hi && a.lo == b.lo && sa == sb
+        },
+        _ => false,
+    }
+    if !same_host {
+        return .None
+    }
+    let next_host_hdr = format_host_hdr(next_host, next_port)
+    let next_label = if next_port == 80u16 { next_host.clone() } else { next_host_hdr.clone() }
+    let next_path: str = match next_u.query {
+        .Some(q) => {
+            let p = if next_u.path.is_empty() { "/" } else { next_u.path }
+            "$p?$q"
+        },
+        .None => if next_u.path.is_empty() { "/" } else { next_u.path.clone() },
+    }
+    if next_path.len() > LIVE_HEAL_MAX_URL_BYTES || has_ctl_or_space(next_path) {
+        return .None
+    }
+
+    let next_ep = PeerEndpoint {
+        host: move next_host,
+        host_hdr: move next_host_hdr,
+        port: next_port,
+        base_path: "",
+        label: move next_label,
+        base_url: "http://${format_host_hdr(unbracket_ipv6(next_u.host), next_port)}",
+    }
+    .Some((move next_ep, move next_path))
+}
+
+priv fn collect_configured_peers(cfg: ServerConfig) -> Vec<PeerEndpoint> {
+    let out: Vec<PeerEndpoint> = []
+    let seen: Map<str, bool> = Map.new()
+
+    for i in 0u64..cfg.snapshot_peers.len() {
+        if out.len() >= LIVE_HEAL_MAX_PEERS { break }
+        if normalize_peer_endpoint(cfg.snapshot_peers[i], false) is .Some(ep) {
+            if !seen.contains(ep.base_url) {
+                seen.insert(ep.base_url.clone(), true)
+                out.push(move ep)
+            }
+        }
+    }
+
+    if !cfg.snapshot_url.is_empty() && out.len() < LIVE_HEAL_MAX_PEERS {
+        if normalize_peer_endpoint(cfg.snapshot_url, true) is .Some(ep) {
+            if !seen.contains(ep.base_url) {
+                seen.insert(ep.base_url.clone(), true)
+                out.push(move ep)
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 6. Interruptible Non-Blocking HTTP/1.1 Transport (Strict Timeouts & Bounds)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum NetWaitResult {
+    Ready
+    TimedOut
+    Stopped
+    Failed
+}
+
+priv fn is_eintr(kind: std.sys.IoKind) -> bool {
+    kind is .Other { code } && code == std.os.EINTR
+}
+
+priv fn poll_fd_interruptible(
+    fd: std.os.Fd,
+    interest: std.sys.Interest,
+    deadline_ms: u64,
+    stop_flag: evloop.StopFlag,
+) -> NetWaitResult needs { std.sys.Poll, std.sys.Clock } {
+    if stop_flag.is_stopped() { return .Stopped }
+    let .Ok(poller) = try std.sys.Poll.open() else { return .Failed }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let tok = std.sys.Token { raw: 1u64 }
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, interest)) is .Err(_) {
+        return .Failed
+    }
+    defer { let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow()) }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    loop {
+        if stop_flag.is_stopped() { return .Stopped }
+        let now_ms = now_monotonic_ms()
+        if now_ms >= deadline_ms { return .TimedOut }
+        let rem_ns = (deadline_ms - now_ms).saturating_mul(1_000_000u64)
+        let wait_ns = if rem_ns > LIVE_HEAL_POLL_SLICE_NS { LIVE_HEAL_POLL_SLICE_NS } else { rem_ns }
+        events.clear()
+        match try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns)) {
+            .Ok(n) => {
+                if n > 0u64 {
+                    for i in 0u64..events.len() {
+                        if events[i].error {
+                            return .Ready
+                        }
+                        if events[i].readable || events[i].writable || events[i].hangup {
+                            return .Ready
+                        }
+                    }
+                }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if !is_eintr(kind) { return .Failed }
+            },
+        }
+    }
+}
+
+priv fn connect_interruptible(
+    host: str,
+    port: u16,
+    timeout_ms: u64,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stop_flag.is_stopped() { return .None }
+    let .Some(addr) = resolve_socket_addr_strict(host, port) else { return .None }
+    let deadline_ms = now_monotonic_ms().saturating_add(timeout_ms)
+
+    let started = match try std.sys.Net.connect_start(addr) {
+        .Ok(s) => move s,
+        .Err(_) => return .None,
+    }
+    match move started {
+        .Connected { fd } => {
+            if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            }
+            .Some(move fd)
+        },
+        .InProgress { fd } => {
+            match poll_fd_interruptible(fd, std.sys.Interest.of(.Writable), deadline_ms, stop_flag) {
+                .Ready => {
+                    if (try std.sys.Net.connect_finish(fd)) is .Err(_) {
+                        std.sys.Net.close_quiet(move fd)
+                        return .None
+                    }
+                    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+                        std.sys.Net.close_quiet(move fd)
+                        return .None
+                    }
+                    .Some(move fd)
+                },
+                _ => {
+                    std.sys.Net.close_quiet(move fd)
+                    .None
+                },
+            }
+        },
+    }
+}
+
+priv fn send_all_interruptible(
+    fd: std.os.Fd,
+    data: [u8],
+    timeout_ms: u64,
+    stop_flag: evloop.StopFlag,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if data.is_empty() { return true }
+    let tx = std.bytes.Bytes.from_vec(data.to_vec())
+    let sent: u64 = 0u64
+    let deadline_ms = now_monotonic_ms().saturating_add(timeout_ms)
+
+    while sent < tx.len() {
+        if stop_flag.is_stopped() { return false }
+        match try std.sys.Net.send_from(fd, tx, sent) {
+            .Ok(n) => {
+                if n == 0u64 { return false }
+                sent += n
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    if !(poll_fd_interruptible(fd, std.sys.Interest.of(.Writable), deadline_ms, stop_flag) is .Ready) {
+                        return false
+                    }
+                } else if !is_eintr(kind) {
+                    return false
+                }
+            },
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum RecvStep {
+    Bytes(u64)
+    Eof
+    TimedOut
+    Stopped
+    Error
+}
+
+priv fn recv_some_interruptible(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+    stall_timeout_ms: u64,
+    stop_flag: evloop.StopFlag,
+) -> RecvStep needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stop_flag.is_stopped() { return .Stopped }
+    if max_bytes == 0u64 { return .Bytes(0u64) }
+    let deadline_ms = now_monotonic_ms().saturating_add(stall_timeout_ms)
+
+    loop {
+        if stop_flag.is_stopped() { return .Stopped }
+        match try std.sys.Net.recv_upto(fd, mut buf, max_bytes) {
+            .Ok(n) => {
+                if n == 0u64 { return .Eof }
+                return .Bytes(n)
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    match poll_fd_interruptible(fd, std.sys.Interest.of(.Readable), deadline_ms, stop_flag) {
+                        .Ready => {},
+                        .TimedOut => return .TimedOut,
+                        .Stopped => return .Stopped,
+                        .Failed => return .Error,
+                    }
+                } else if !is_eintr(kind) {
+                    return .Error
+                }
+            },
+        }
+    }
+}
+
+/// Parsed HTTP/1.x response status line + bounded headers + any trailing initial body bytes
+/// received in the same socket read.
+priv struct HttpResponseHead {
+    status: u16
+    headers: Vec<(str, str)>
+    initial_body: Vec<u8>
+}
+
+priv fn parse_u64_ascii_strict(bs: [u8]) -> Option<u64> {
+    if bs.is_empty() || bs.len() > 20u64 { return .None }
+    let v: u64 = 0u64
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10u64 { return .None }
+        v = v * 10u64 + d
+    }
+    .Some(v)
+}
+
+priv fn trim_ascii_slice(bs: [u8]) -> [u8] {
+    let lo: u64 = 0u64
+    let hi = bs.len()
+    while lo < hi && (bs[lo] == ' ' || bs[lo] == '\t') { lo += 1u64 }
+    while hi > lo && (bs[hi - 1u64] == ' ' || bs[hi - 1u64] == '\t') { hi -= 1u64 }
+    bs[lo..hi]
+}
+
+/// Parses an HTTP/1.x status line and header block strictly bounded by `LIVE_HEAL_MAX_HEADER_BYTES`
+/// and `http.MAX_HEADERS_COUNT` before allocating any strings.
+priv fn parse_response_head_strict(raw: [u8]) -> Option<(u16, Vec<(str, str)>, u64)> {
+    let scan_end = std.num.min(raw.len(), LIVE_HEAL_MAX_HEADER_BYTES)
+    let hdr_end = std.bytes.find(raw, 0u64, scan_end, b"\r\n\r\n")
+    if hdr_end == scan_end {
+        return .None
+    }
+    let head = raw[0u64..hdr_end]
+    let first_crlf = std.bytes.find(head, 0u64, head.len(), b"\r\n")
+    let status_line = head[0u64..first_crlf]
+    if status_line.len() < 12u64 { return .None }
+    if !status_line[0u64..8u64].eq(b"HTTP/1.1") && !status_line[0u64..8u64].eq(b"HTTP/1.0") {
+        return .None
+    }
+    if status_line[8u64] != ' ' { return .None }
+    let .Some(code_u64) = parse_u64_ascii_strict(status_line[9u64..12u64]) else { return .None }
+    if code_u64 < 100u64 || code_u64 > 599u64 { return .None }
+    if status_line.len() > 12u64 && status_line[12u64] != ' ' { return .None }
+
+    let headers: Vec<(str, str)> = []
+    let pos = if first_crlf < head.len() { first_crlf + 2u64 } else { head.len() }
+    while pos < head.len() {
+        if headers.len() >= http.MAX_HEADERS_COUNT { return .None }
+        let line_end = std.bytes.find(head, pos, head.len(), b"\r\n")
+        let line = head[pos..line_end]
+        pos = if line_end < head.len() { line_end + 2u64 } else { head.len() }
+        if line.is_empty() { continue }
+        let colon = std.bytes.find_byte(line, 0u64, line.len(), ':')
+        if colon == 0u64 || colon >= line.len() { return .None }
+        let k_raw = trim_ascii_slice(line[0u64..colon])
+        let v_raw = trim_ascii_slice(line[(colon + 1u64)..line.len()])
+        if k_raw.is_empty() { return .None }
+        let .Ok(k_str) = try std.bytes.to_str(k_raw) else { return .None }
+        let .Ok(v_str) = try std.bytes.to_str(v_raw) else { return .None }
+        headers.push((move k_str, move v_str))
+    }
+
+    .Some((code_u64.to_u16(), move headers, hdr_end + 4u64))
+}
+
+priv fn recv_http_response_head_interruptible(
+    fd: std.os.Fd,
+    timeout_ms: u64,
+    stop_flag: evloop.StopFlag,
+) -> Option<HttpResponseHead> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let deadline_ms = now_monotonic_ms().saturating_add(timeout_ms)
+
+    loop {
+        if stop_flag.is_stopped() { return .None }
+        let now_ms = now_monotonic_ms()
+        if now_ms >= deadline_ms { return .None }
+        let rem_ms = deadline_ms - now_ms
+
+        if !inbox.is_empty() {
+            let view_bs = inbox.view_of()
+            let scan_end = std.num.min(view_bs.len(), LIVE_HEAL_MAX_HEADER_BYTES)
+            let hdr_end = std.bytes.find(view_bs, 0u64, scan_end, b"\r\n\r\n")
+            if hdr_end < scan_end {
+                let .Some((status, headers, body_start)) = parse_response_head_strict(view_bs) else {
+                    return .None
+                }
+                let tail: Vec<u8> = if body_start < view_bs.len() {
+                    view_bs[body_start..view_bs.len()].to_vec()
+                } else {
+                    []
+                }
+                return .Some(HttpResponseHead {
+                    status,
+                    headers: move headers,
+                    initial_body: move tail,
+                })
+            }
+            if view_bs.len() >= LIVE_HEAL_MAX_HEADER_BYTES {
+                return .None
+            }
+        }
+
+        let want = std.num.min(4096u64, LIVE_HEAL_MAX_HEADER_BYTES - inbox.len())
+        match recv_some_interruptible(fd, mut inbox, want, rem_ms, stop_flag) {
+            .Bytes(_) => {},
+            .Eof | .TimedOut | .Stopped | .Error => return .None,
+        }
+    }
+}
+
+priv fn is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+priv fn parse_content_length_bounded(headers: [(str, str)]) -> Option<u64> {
+    let .Some(raw) = http.header_get(headers, "content-length") else { return .None }
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 20u64 { return .None }
+    let bs: [u8] = t
+    let .Some(val) = parse_u64_ascii_strict(bs) else { return .None }
+    if val > LIVE_HEAL_MAX_LAYER_BYTES { return .None }
+    .Some(val)
+}
+
+priv fn parse_etag_bounded(headers: [(str, str)]) -> Option<str> {
+    let .Some(raw) = http.header_get(headers, "etag") else { return .None }
+    let t = raw.trim().clone()
+    if t.is_empty() || t.len() > LIVE_HEAL_MAX_ETAG_BYTES { return .None }
+    .Some(move t)
+}
+
+priv fn parse_content_disposition_filename(headers: [(str, str)]) -> Option<str> {
+    let .Some(raw) = http.header_get(headers, "content-disposition") else { return .None }
+    if raw.len() > LIVE_HEAL_MAX_URL_BYTES { return .None }
+    let bs: [u8] = raw
+    let needle = b"filename="
+    let pos = std.bytes.find(bs, 0u64, bs.len(), needle)
+    if pos >= bs.len() { return .None }
+    let start = pos + needle.len()
+    if start >= bs.len() { return .None }
+    let end = bs.len()
+    if bs[start] == '"' {
+        start += 1u64
+        end = std.bytes.find_byte(bs, start, bs.len(), '"')
+    } else {
+        end = std.bytes.find_byte(bs, start, bs.len(), ';')
+    }
+    if end <= start || end - start > LIVE_HEAL_MAX_FILENAME_BYTES { return .None }
+    let .Ok(fname) = try std.bytes.to_str(trim_ascii_slice(bs[start..end])) else { return .None }
+    if is_safe_archive_basename(fname) { .Some(move fname) } else { .None }
+}
+
+priv fn basename_from_url_path(path: str) -> str {
+    let end = path.len()
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == '?' || b == '#' { end = i; break }
+    }
+    let start: u64 = 0u64
+    for i in 0u64..end {
+        if path.byte(i) == '/' { start = i + 1u64 }
+    }
+    if start >= end { "" } else { path[start..end].clone() }
+}
+
+priv fn dirname_from_url_path(path: str) -> str {
+    let end = path.len()
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == '?' || b == '#' { end = i; break }
+    }
+    let last_slash: u64 = 0u64
+    let found = false
+    for i in 0u64..end {
+        if path.byte(i) == '/' { last_slash = i; found = true }
+    }
+    if found { path[0u64..(last_slash + 1u64)].clone() } else { "/" }
+}
+
+// ============================================================================
+// 7. Peer Probing (`HEAD /incremental-snapshot.tar.bz2`, `/snapshot.tar.bz2`, & Links)
+// ============================================================================
+
+priv struct HeadProbeResult {
+    endpoint: PeerEndpoint
+    path: str
+    url: str
+    filename: str
+    total_bytes: u64
+    etag: Option<str>
+}
+
+/// Sends `HEAD` to `(ep, path)` following up to `LIVE_HEAL_MAX_REDIRECTS` same-host redirects.
+/// NEVER includes `X-Send-Key` or any secret header!
+priv fn head_probe_following_redirects(
+    start_ep: PeerEndpoint,
+    start_path: str,
+    opts: LiveHealOptions,
+    stop_flag: evloop.StopFlag,
+) -> Option<HeadProbeResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cur_ep = clone_peer_endpoint(start_ep)
+    let cur_path = start_path.clone()
+
+    for _ in 0u64..=LIVE_HEAL_MAX_REDIRECTS {
+        if stop_flag.is_stopped() { return .None }
+        let .Some(fd) = connect_interruptible(cur_ep.host, cur_ep.port, opts.connect_timeout_ms, stop_flag) else {
+            return .None
+        }
+        let req_hdrs: Vec<(str, str)> = [("User-Agent", "blood-state/0.1")]
+        let wire = http.encode_http_request_host("HEAD", cur_ep.host_hdr, cur_path, req_hdrs.view_of(), [], false)
+        let ok_send = send_all_interruptible(fd, wire.view_of(), opts.head_timeout_ms, stop_flag)
+        let head_opt: Option<HttpResponseHead> = if ok_send {
+            recv_http_response_head_interruptible(fd, opts.head_timeout_ms, stop_flag)
+        } else {
+            .None
+        }
+        std.sys.Net.close_quiet(move fd)
+
+        let .Some(resp) = move head_opt else { return .None }
+        if is_redirect_status(resp.status) {
+            let .Some(loc) = http.header_get(resp.headers.view_of(), "location") else {
+                return .None
+            }
+            let .Some((next_ep, next_path)) = resolve_same_host_redirect(cur_ep, cur_path, loc) else {
+                return .None
+            }
+            cur_ep = move next_ep
+            cur_path = move next_path
+            continue
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            return .None
+        }
+
+        let in_url = basename_from_url_path(cur_path)
+        let fname: str = if is_safe_archive_basename(in_url) && snapshot.parse_snapshot_filename(in_url).is_some() {
+            move in_url
+        } else if parse_content_disposition_filename(resp.headers.view_of()) is .Some(cd_name) {
+            move cd_name
+        } else if is_safe_archive_basename(in_url) {
+            move in_url
+        } else {
+            return .None
+        }
+
+        let total_bytes: u64 = match http.header_get(resp.headers.view_of(), "content-length") {
+            .Some(_) => {
+                // Reject unparseable or out-of-bounds Content-Length!
+                let .Some(cl) = parse_content_length_bounded(resp.headers.view_of()) else { return .None }
+                cl
+            },
+            .None => 0u64,
+        }
+        let etag = parse_etag_bounded(resp.headers.view_of())
+        let final_url = endpoint_full_url(cur_ep, cur_path)
+        return .Some(HeadProbeResult {
+            endpoint: move cur_ep,
+            path: move cur_path,
+            url: move final_url,
+            filename: move fname,
+            total_bytes,
+            etag: move etag,
+        })
+    }
+    .None
+}
+
+priv struct ProbedPeerOffer {
+    base: u64
+    slot: u64
+    hash: str
+    filename: str
+    compression: str
+    peer_label: str
+    endpoint: PeerEndpoint
+    path: str
+    url: str
+    total_bytes: u64
+    etag: Option<str>
+}
+
+priv fn clone_probed_offer(o: ProbedPeerOffer) -> ProbedPeerOffer {
+    let etag_copy: Option<str> = match o.etag {
+        .Some(e) => .Some(e.clone()),
+        .None => .None,
+    }
+    ProbedPeerOffer {
+        base: o.base,
+        slot: o.slot,
+        hash: o.hash.clone(),
+        filename: o.filename.clone(),
+        compression: o.compression.clone(),
+        peer_label: o.peer_label.clone(),
+        endpoint: clone_peer_endpoint(o.endpoint),
+        path: o.path.clone(),
+        url: o.url.clone(),
+        total_bytes: o.total_bytes,
+        etag: move etag_copy,
+    }
+}
+
+priv fn build_probed_inc_offer(peer_label: str, move head: HeadProbeResult) -> Option<ProbedPeerOffer> {
+    let .Some(parsed) = snapshot.parse_snapshot_filename(head.filename) else { return .None }
+    if !parsed.is_incremental || !is_supported_layer_compression(parsed.compression) {
+        return .None
+    }
+    let .Some(base) = parsed.base_slot else { return .None }
+    if base >= parsed.slot || !is_valid_b58_hash32_strict(parsed.hash_str) {
+        return .None
+    }
+    .Some(ProbedPeerOffer {
+        base,
+        slot: parsed.slot,
+        hash: parsed.hash_str,
+        filename: head.filename,
+        compression: parsed.compression,
+        peer_label: peer_label.clone(),
+        endpoint: head.endpoint,
+        path: head.path,
+        url: head.url,
+        total_bytes: head.total_bytes,
+        etag: head.etag,
+    })
+}
+
+priv fn format_link_filename(base: u64, slot: u64, hash_str: str, comp: str) -> str {
+    let ext = if comp == "bz2" { ".tar.bz2" } else if comp == "tar" { ".tar" } else { ".tar.zst" }
+    let b = std.bytes.Bytes.with_capacity(96)
+    b.push_str("incremental-snapshot-")
+    b.push_u64(base)
+    b.push_byte('-')
+    b.push_u64(slot)
+    b.push_byte('-')
+    b.push_str(hash_str)
+    b.push_str(ext)
+    b.into_str() ?? ""
+}
+
+/// Probes one peer for its newest incremental snapshot and — whenever its base is newer than
+/// `cur_base` or `cur_exact` — probes `HEAD /snapshot.tar.bz2` and tests for matching link layers
+/// `(start, new_base]` for every `start` in `link_starts` (matching `heal.rs::offers_of`).
+priv fn probe_one_peer(
+    ep: PeerEndpoint,
+    cur_base: u64,
+    cur_exact: u64,
+    link_starts: [u64],
+    opts: LiveHealOptions,
+    stop_flag: evloop.StopFlag,
+) -> Vec<ProbedPeerOffer> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stop_flag.is_stopped() { return [] }
+    let inc_path = join_endpoint_path(ep.base_path, "incremental-snapshot.tar.bz2")
+    let head_opt = head_probe_following_redirects(ep, inc_path, opts, stop_flag)
+    if head_opt is .None && !stop_flag.is_stopped() {
+        let alt_path = join_endpoint_path(ep.base_path, "incremental-snapshot.tar.zst")
+        head_opt = head_probe_following_redirects(ep, alt_path, opts, stop_flag)
+    }
+    let .Some(inc_head) = move head_opt else { return [] }
+    let .Some(inc_offer) = build_probed_inc_offer(ep.label, move inc_head) else { return [] }
+
+    let new_base = inc_offer.base
+    let out: Vec<ProbedPeerOffer> = [move inc_offer]
+
+    // Probe for a link layer whenever the peer's base moved past our `cur_base` (or `cur_exact`)!
+    let want_link = !link_starts.is_empty() && (new_base > cur_exact || (cur_base > 0u64 && new_base > cur_base))
+    if !want_link || stop_flag.is_stopped() {
+        return out
+    }
+
+    let full_path = join_endpoint_path(ep.base_path, "snapshot.tar.bz2")
+    let full_head_opt = head_probe_following_redirects(ep, full_path, opts, stop_flag)
+    if full_head_opt is .None && !stop_flag.is_stopped() {
+        let alt_full = join_endpoint_path(ep.base_path, "snapshot.tar.zst")
+        full_head_opt = head_probe_following_redirects(ep, alt_full, opts, stop_flag)
+    }
+    let .Some(full_head) = move full_head_opt else { return out }
+    let .Some(full_parsed) = snapshot.parse_snapshot_filename(full_head.filename) else { return out }
+    if full_parsed.is_incremental || !is_valid_b58_hash32_strict(full_parsed.hash_str) {
+        return out
+    }
+    let full_slot = full_parsed.slot
+    if full_slot <= cur_base && cur_base > 0u64 {
+        return out
+    }
+
+    let folder = dirname_from_url_path(full_head.path)
+    let full_ep = full_head.endpoint
+    for i in 0u64..link_starts.len() {
+        if stop_flag.is_stopped() { break }
+        let start = link_starts[i]
+        if start == 0u64 || start >= full_slot { continue }
+        let link_fname = format_link_filename(start, full_slot, full_parsed.hash_str, full_parsed.compression)
+        if link_fname.is_empty() { continue }
+        let link_path = "$folder$link_fname"
+        let link_head_opt = head_probe_following_redirects(full_ep, link_path, opts, stop_flag)
+        if link_head_opt is .None && full_parsed.compression != "zst" && !stop_flag.is_stopped() {
+            let alt_fname = format_link_filename(start, full_slot, full_parsed.hash_str, "zst")
+            if !alt_fname.is_empty() {
+                link_head_opt = head_probe_following_redirects(full_ep, "$folder$alt_fname", opts, stop_flag)
+            }
+        }
+        if link_head_opt is .Some(lh) {
+            if build_probed_inc_offer(ep.label, move lh) is .Some(link_offer) {
+                if link_offer.base == start && link_offer.slot == full_slot {
+                    out.push(move link_offer)
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 8. Streaming Download + HTTP `Range` Resume + Seam Verification + Atomic Rename
+// ============================================================================
+
+priv fn write_all_at_fd(fd: std.os.Fd, start_offset: u64, data: [u8]) -> bool needs { std.sys.Fs } {
+    let written: u64 = 0u64
+    while written < data.len() {
+        match try std.sys.Fs.write_at(fd, start_offset + written, data[written..data.len()]) {
+            .Ok(n) => {
+                if n == 0u64 { return false }
+                written += n
+            },
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+priv fn read_exact_at_fd(fd: std.os.Fd, start_offset: u64, len: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    out.clear()
+    let got_total: u64 = 0u64
+    while got_total < len {
+        let want = len - got_total
+        match try std.sys.Fs.read_at(fd, start_offset + got_total, want, mut out) {
+            .Ok(n) => {
+                if n == 0u64 { return false }
+                got_total += n
+            },
+            .Err(_) => return false,
+        }
+    }
+    out.len() == len
+}
+
+@derive(Copy, Eq)
+priv enum StreamAttemptResult {
+    Completed
+    Interrupted { bytes_gained: u64, was_slow: bool, peer_gone: bool, seam_mismatch: bool }
+    Stopped
+}
+
+priv linear enum OpenGetResult {
+    Opened { fd: std.os.Fd, head: HttpResponseHead }
+    Retry
+    PeerGone
+    Stopped
+}
+
+/// Opens a GET connection to `offer` with optional `Range` + `If-Range`, following up to
+/// `LIVE_HEAL_MAX_REDIRECTS` same-host redirects and never sending `X-Send-Key`.
+priv fn open_get_following_redirects(
+    offer: ProbedPeerOffer,
+    range_req: snapshot.RangeRequest,
+    opts: LiveHealOptions,
+    stop_flag: evloop.StopFlag,
+) -> OpenGetResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cur_ep = clone_peer_endpoint(offer.endpoint)
+    let cur_path = offer.path.clone()
+
+    for _ in 0u64..=LIVE_HEAL_MAX_REDIRECTS {
+        if stop_flag.is_stopped() { return .Stopped }
+        let .Some(fd) = connect_interruptible(cur_ep.host, cur_ep.port, opts.connect_timeout_ms, stop_flag) else {
+            return if stop_flag.is_stopped() { .Stopped } else { .Retry }
+        }
+
+        // Build clean GET headers (NEVER send `X-Send-Key` to snapshot peers!).
+        let hdrs: Vec<(str, str)> = [("User-Agent", "blood-state/0.1")]
+        if range_req.use_range_header {
+            hdrs.push(("Range", "bytes=${range_req.from_offset}-"))
+            if range_req.if_range_etag is .Some(et) {
+                hdrs.push(("If-Range", et.clone()))
+            }
+        }
+        let wire = http.encode_http_request_host("GET", cur_ep.host_hdr, cur_path, hdrs.view_of(), [], false)
+        if !send_all_interruptible(fd, wire.view_of(), opts.head_timeout_ms, stop_flag) {
+            std.sys.Net.close_quiet(move fd)
+            return if stop_flag.is_stopped() { .Stopped } else { .Retry }
+        }
+        let .Some(head) = recv_http_response_head_interruptible(fd, opts.head_timeout_ms, stop_flag) else {
+            std.sys.Net.close_quiet(move fd)
+            return if stop_flag.is_stopped() { .Stopped } else { .Retry }
+        }
+
+        if is_redirect_status(head.status) {
+            std.sys.Net.close_quiet(move fd)
+            let .Some(loc) = http.header_get(head.headers.view_of(), "location") else {
+                return .PeerGone
+            }
+            let .Some((next_ep, next_path)) = resolve_same_host_redirect(cur_ep, cur_path, loc) else {
+                return .PeerGone
+            }
+            cur_ep = move next_ep
+            cur_path = move next_path
+            continue
+        }
+
+        return .Opened { fd: move fd, head: move head }
+    }
+    .PeerGone
+}
+
+/// Issues one HTTP/1.1 `GET` attempt (with optional `Range` + `If-Range` and same-host redirect
+/// following) and streams body chunks into `part_fd` while verifying any resume overlap seam
+/// and pacing bytes through `pacer`.
+priv fn stream_one_attempt(
+    offer: ProbedPeerOffer,
+    part_fd: std.os.Fd,
+    mut resume: snapshot.DownloadResumeState,
+    mut pacer: DownloadPacer,
+    fast_mode: bool,
+    opts: LiveHealOptions,
+    stop_flag: evloop.StopFlag,
+) -> StreamAttemptResult needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stop_flag.is_stopped() { return .Stopped }
+
+    // Bound seam overlap to <= 25% of `written_bytes` (capped at 64 KiB) so small test archives
+    // still exercise real HTTP `Range: bytes=N-` + seam verification, while large archives use
+    // the full 64 KiB `DOWNLOAD_SEAM_BYTES` seam from `fetch.rs`.
+    let eff_seam: u64 = if resume.written_bytes > 0u64 {
+        let quarter = resume.written_bytes / 4u64
+        let s = if quarter == 0u64 { 1u64 } else { quarter }
+        std.num.min(snapshot.DOWNLOAD_SEAM_BYTES, s)
+    } else {
+        snapshot.DOWNLOAD_SEAM_BYTES
+    }
+    resume.seam_bytes = eff_seam
+
+    let range_req = resume.next_request_range()
+    let (sock_fd, resp) = match open_get_following_redirects(offer, range_req, opts, stop_flag) {
+        .Opened { fd, head } => (move fd, move head),
+        .Retry => return .Interrupted { bytes_gained: 0u64, was_slow: false, peer_gone: false, seam_mismatch: false },
+        .PeerGone => return .Interrupted { bytes_gained: 0u64, was_slow: false, peer_gone: true, seam_mismatch: false },
+        .Stopped => return .Stopped,
+    }
+    defer std.sys.Net.close_quiet(move sock_fd)
+
+    // Reject unsupported chunked transfer-encoding on archive downloads (unbounded unknown length).
+    if http.header_get(resp.headers.view_of(), "transfer-encoding") is .Some(te) {
+        if te.len() > 0u64 {
+            return .Interrupted { bytes_gained: 0u64, was_slow: false, peer_gone: true, seam_mismatch: false }
+        }
+    }
+
+    // Strictly validate Content-Length and Content-Range bounds BEFORE accepting any body bytes.
+    let cl_opt: Option<u64> = match http.header_get(resp.headers.view_of(), "content-length") {
+        .Some(_) => {
+            let .Some(cl) = parse_content_length_bounded(resp.headers.view_of()) else {
+                return .Interrupted { bytes_gained: 0u64, was_slow: false, peer_gone: true, seam_mismatch: false }
+            }
+            .Some(cl)
+        },
+        .None => .None,
+    }
+
+    let cr_start: Option<u64> = .None
+    let cr_total: Option<u64> = .None
+    if resp.status == 206u16 {
+        let .Some(cr_raw) = http.header_get(resp.headers.view_of(), "content-range") else {
+            return .Interrupted { bytes_gained: 0u64, was_slow: false, peer_gone: false, seam_mismatch: false }
+        }
+        if cr_raw.len() > 128u64 {
+            return .Interrupted { bytes_gained: 0u64, was_slow: false, peer_gone: true, seam_mismatch: false }
+        }
+        let .Some((s, tot)) = snapshot.parse_content_range(cr_raw) else {
+            return .Interrupted { bytes_gained: 0u64, was_slow: false, peer_gone: true, seam_mismatch: false }
+        }
+        if tot == 0u64 || tot > LIVE_HEAL_MAX_LAYER_BYTES || s >= tot {
+            return .Interrupted { bytes_gained: 0u64, was_slow: false, peer_gone: true, seam_mismatch: false }
+        }
+        if cl_opt is .Some(cl) {
+            if cl > tot - s {
+                return .Interrupted { bytes_gained: 0u64, was_slow: false, peer_gone: true, seam_mismatch: false }
+            }
+        }
+        cr_start = .Some(s)
+        cr_total = .Some(tot)
+    }
+
+    let resp_etag = parse_etag_bounded(resp.headers.view_of())
+    if resume.total_bytes == 0u64 && resp.status == 200u16 {
+        let .Some(cl) = cl_opt else {
+            return .Interrupted { bytes_gained: 0u64, was_slow: false, peer_gone: true, seam_mismatch: false }
+        }
+        if cl == 0u64 || cl > LIVE_HEAL_MAX_LAYER_BYTES {
+            return .Interrupted { bytes_gained: 0u64, was_slow: false, peer_gone: true, seam_mismatch: false }
+        }
+        resume.total_bytes = cl
+    }
+    if resume.etag is .None && resp_etag is .Some(et) {
+        resume.etag = .Some(et.clone())
+    }
+
+    let (stream_pos, verify_seam_until) = match resume.on_response_headers(
+        resp.status,
+        cl_opt,
+        cr_start,
+        cr_total,
+        resp_etag,
+    ) {
+        .StreamFrom { offset, verify_seam_until } => (offset, verify_seam_until),
+        .PeerGone => return .Interrupted { bytes_gained: 0u64, was_slow: false, peer_gone: true, seam_mismatch: false },
+        .RetryPeer => return .Interrupted { bytes_gained: 0u64, was_slow: false, peer_gone: false, seam_mismatch: false },
+    }
+
+    let cur_pos: u64 = stream_pos
+    let bytes_gained: u64 = 0u64
+    let window_start_ms = now_monotonic_ms()
+    let window_bytes: u64 = 0u64
+    let seam_disk_buf = std.bytes.Bytes.with_capacity(4096)
+    let recv_buf = std.bytes.Bytes.with_capacity(LIVE_HEAL_STREAM_CHUNK_BYTES)
+
+    // Seed with any body bytes already read past `\r\n\r\n`.
+    if !resp.initial_body.is_empty() {
+        recv_buf.push_bytes(resp.initial_body.view_of())
+    }
+
+    loop {
+        if stop_flag.is_stopped() {
+            return .Stopped
+        }
+
+        if !recv_buf.is_empty() {
+            let chunk = recv_buf.view_of()
+            let clen = chunk.len()
+            if clen > resume.total_bytes.saturating_sub(cur_pos) {
+                // Server sent more bytes than declared total length.
+                return .Interrupted { bytes_gained, was_slow: false, peer_gone: true, seam_mismatch: false }
+            }
+
+            let off: u64 = 0u64
+            // 1. Verify overlap seam against existing `.part` bytes on disk before writing past it.
+            //    Count verified seam bytes toward both the speed-floor window and wire pacer so
+            //    non-`Range` (`200 OK`) seam skips neither trip false slow-checks nor exceed 8 MB/s.
+            if cur_pos < verify_seam_until {
+                let seam_len = std.num.min(clen, verify_seam_until - cur_pos)
+                if !read_exact_at_fd(part_fd, cur_pos, seam_len, mut seam_disk_buf) {
+                    return .Interrupted { bytes_gained, was_slow: false, peer_gone: true, seam_mismatch: false }
+                }
+                if !snapshot.verify_resume_seam(seam_disk_buf.view_of(), chunk[0u64..seam_len]) {
+                    return .Interrupted { bytes_gained, was_slow: false, peer_gone: true, seam_mismatch: true }
+                }
+                cur_pos += seam_len
+                off = seam_len
+                window_bytes += seam_len
+                if !fast_mode {
+                    pacer.pace(seam_len, stop_flag)
+                    if stop_flag.is_stopped() {
+                        return .Stopped
+                    }
+                }
+            }
+
+            // 2. Write new bytes beyond `verify_seam_until` directly into `part_fd`.
+            if off < clen {
+                let new_slice = chunk[off..clen]
+                let new_len = new_slice.len()
+                if !write_all_at_fd(part_fd, cur_pos, new_slice) {
+                    return .Interrupted { bytes_gained, was_slow: false, peer_gone: false, seam_mismatch: false }
+                }
+                cur_pos += new_len
+                bytes_gained += new_len
+                window_bytes += new_len
+
+                let step = resume.advance_bytes(new_len, 0u64)
+                if resume.written_bytes.saturating_sub(resume.safe_bytes) >= LIVE_HEAL_SYNC_EVERY_BYTES {
+                    let _ = try std.sys.Fs.sync(part_fd, std.os.SyncMode.Ordered)
+                    resume.mark_synced()
+                }
+                // Enforce 8 MB/s average wire pacing in normal mode (no-op when `fast_mode` / 0 bps).
+                if !fast_mode {
+                    pacer.pace(new_len, stop_flag)
+                    if stop_flag.is_stopped() {
+                        return .Stopped
+                    }
+                }
+                match step {
+                    .Whole => {
+                        recv_buf.clear()
+                        return .Completed
+                    },
+                    .Gone => {
+                        recv_buf.clear()
+                        return .Interrupted { bytes_gained, was_slow: false, peer_gone: true, seam_mismatch: false }
+                    },
+                    .Continue | .Slow => {},
+                }
+            }
+            recv_buf.clear()
+
+            // 3. Minimum transfer speed floor check (1 MB/s over `stall_timeout_ms`, matching `heal.rs`).
+            if opts.slow_check_enabled {
+                let now_ms = now_monotonic_ms()
+                let took_ms = now_ms.saturating_sub(window_start_ms)
+                if took_ms >= opts.stall_timeout_ms {
+                    if tap.is_download_too_slow(window_bytes, took_ms) {
+                        return .Interrupted { bytes_gained, was_slow: true, peer_gone: false, seam_mismatch: false }
+                    }
+                    window_start_ms = now_ms
+                    window_bytes = 0u64
+                }
+            }
+        }
+
+        if resume.completed || cur_pos >= resume.total_bytes {
+            if resume.written_bytes == resume.total_bytes && resume.total_bytes > 0u64 {
+                resume.completed = true
+                return .Completed
+            }
+            return .Interrupted { bytes_gained, was_slow: false, peer_gone: false, seam_mismatch: false }
+        }
+
+        let rem = resume.total_bytes - cur_pos
+        let want = std.num.min(LIVE_HEAL_STREAM_CHUNK_BYTES, rem)
+        match recv_some_interruptible(sock_fd, mut recv_buf, want, opts.stall_timeout_ms, stop_flag) {
+            .Bytes(_) => {},
+            .Eof => {
+                if resume.written_bytes == resume.total_bytes && resume.total_bytes > 0u64 {
+                    resume.completed = true
+                    return .Completed
+                }
+                return .Interrupted { bytes_gained, was_slow: false, peer_gone: false, seam_mismatch: false }
+            },
+            .TimedOut | .Error => {
+                return .Interrupted { bytes_gained, was_slow: false, peer_gone: false, seam_mismatch: false }
+            },
+            .Stopped => return .Stopped,
+        }
+    }
+}
+
+priv struct DownloadOutcome {
+    final_path: str
+    bytes: u64
+    peer_label: str
+}
+
+priv fn download_into_part_fd(
+    part_fd: std.os.Fd,
+    primary: ProbedPeerOffer,
+    alternates: [ProbedPeerOffer],
+    fast_mode: bool,
+    opts: LiveHealOptions,
+    stop_flag: evloop.StopFlag,
+) -> Option<(u64, str)> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let candidates: Vec<ProbedPeerOffer> = [clone_probed_offer(primary)]
+    for i in 0u64..alternates.len() {
+        candidates.push(clone_probed_offer(alternates[i]))
+    }
+
+    let cand_idx: u64 = 0u64
+    let cur = clone_probed_offer(candidates[0])
+    let existing_len = match try std.sys.Fs.size(part_fd) {
+        .Ok(sz) => sz,
+        .Err(_) => 0u64,
+    }
+    // Truncate inconsistent leftover `.part` if larger than target or target size unknown.
+    let start_written: u64 = if cur.total_bytes > 0u64 && existing_len > 0u64 && existing_len < cur.total_bytes {
+        existing_len
+    } else {
+        let _ = try std.sys.Fs.truncate(part_fd, 0u64)
+        0u64
+    }
+
+    let etag_copy: Option<str> = match cur.etag {
+        .Some(e) => .Some(e.clone()),
+        .None => .None,
+    }
+    let resume = snapshot.DownloadResumeState.resume_from_note(
+        cur.filename,
+        cur.url,
+        etag_copy,
+        cur.total_bytes,
+        start_written,
+        start_written,
+        0.0,
+    )
+    resume.ask_others_after = 3u32
+    resume.give_up_after = opts.max_resume_attempts
+    if opts.progress_reset_bytes > 0u64 {
+        resume.progress_reset_bytes = opts.progress_reset_bytes
+    }
+
+    let pace_bps: u64 = if fast_mode { 0u64 } else { opts.rate_limit_bps }
+    let pacer = DownloadPacer.new(pace_bps, now_monotonic_ns())
+    let attempts: u32 = 0u32
+    let total_attempts: u32 = 0u32
+    let max_total_attempts: u32 = 64u32
+    let retried_stale_part: bool = false
+
+    while !stop_flag.is_stopped()
+        && !resume.completed
+        && !resume.abandoned
+        && attempts < opts.max_resume_attempts
+        && total_attempts < max_total_attempts
+    {
+        attempts += 1u32
+        total_attempts += 1u32
+        match stream_one_attempt(cur, part_fd, mut resume, mut pacer, fast_mode, opts, stop_flag) {
+            .Completed => break,
+            .Stopped => return .None,
+            .Interrupted { bytes_gained, was_slow, peer_gone, seam_mismatch } => {
+                // On first-attempt seam mismatch against a pre-existing `.part` file (e.g. left
+                // behind by a different validator), truncate `.part` to 0 and retry once cleanly
+                // from offset 0 before failing or blaming the current peer.
+                if seam_mismatch
+                    && !retried_stale_part
+                    && start_written > 0u64
+                    && bytes_gained == 0u64
+                    && total_attempts == 1u32
+                {
+                    retried_stale_part = true
+                    let _ = try std.sys.Fs.truncate(part_fd, 0u64)
+                    let fresh_etag: Option<str> = match cur.etag {
+                        .Some(e) => .Some(e.clone()),
+                        .None => .None,
+                    }
+                    resume = snapshot.DownloadResumeState.resume_from_note(
+                        cur.filename,
+                        cur.url,
+                        fresh_etag,
+                        cur.total_bytes,
+                        0u64,
+                        0u64,
+                        0.0,
+                    )
+                    resume.ask_others_after = 3u32
+                    resume.give_up_after = opts.max_resume_attempts
+                    if opts.progress_reset_bytes > 0u64 {
+                        resume.progress_reset_bytes = opts.progress_reset_bytes
+                    }
+                    attempts = 0u32
+                    continue
+                }
+
+                let _ = try std.sys.Fs.sync(part_fd, std.os.SyncMode.Ordered)
+                resume.mark_synced()
+
+                if bytes_gained >= resume.progress_reset_bytes && !was_slow {
+                    attempts = 0u32
+                }
+
+                let action = resume.on_interruption(bytes_gained, was_slow, peer_gone)
+                match action {
+                    .RetryAfterMs { wait_ms } => {
+                        let clamped = if opts.retry_base_ms < snapshot.DEFAULT_FIRST_WAIT_MS {
+                            // Scale backoff cleanly for fast tests while preserving exponential doubling.
+                            let shift: u32 = if resume.consecutive_breaks <= 1u32 {
+                                0u32
+                            } else if resume.consecutive_breaks - 1u32 > 8u32 {
+                                8u32
+                            } else {
+                                resume.consecutive_breaks - 1u32
+                            }
+                            std.num.min(opts.retry_base_ms.saturating_mul(1u64 << shift.to_u64()), opts.retry_max_ms)
+                        } else {
+                            std.num.min(wait_ms, opts.retry_max_ms)
+                        }
+                        heal_sleep_ms_interruptible(clamped, stop_flag)
+                    },
+                    .SwitchPeer => {
+                        if cand_idx + 1u64 < candidates.len() {
+                            cand_idx += 1u64
+                            cur = clone_probed_offer(candidates[cand_idx])
+                            // Different validators pack distinct zstd streams for the same snapshot;
+                            // start cleanly at offset 0 when failing over to a new peer.
+                            let _ = try std.sys.Fs.truncate(part_fd, 0u64)
+                            let next_etag: Option<str> = match cur.etag {
+                                .Some(e) => .Some(e.clone()),
+                                .None => .None,
+                            }
+                            resume = snapshot.DownloadResumeState.resume_from_note(
+                                cur.filename,
+                                cur.url,
+                                next_etag,
+                                cur.total_bytes,
+                                0u64,
+                                0u64,
+                                0.0,
+                            )
+                            resume.ask_others_after = 3u32
+                            resume.give_up_after = opts.max_resume_attempts
+                            if opts.progress_reset_bytes > 0u64 {
+                                resume.progress_reset_bytes = opts.progress_reset_bytes
+                            }
+                            attempts = 0u32
+                        } else if peer_gone {
+                            // Single peer replaced its file mid-download; discard stale `.part` and abort round.
+                            let _ = try std.sys.Fs.truncate(part_fd, 0u64)
+                            return .None
+                        } else {
+                            heal_sleep_ms_interruptible(opts.retry_base_ms, stop_flag)
+                        }
+                    },
+                    .GiveUp => return .None,
+                }
+            },
+        }
+    }
+
+    if stop_flag.is_stopped() || !resume.completed || resume.total_bytes == 0u64 {
+        return .None
+    }
+
+    if (try std.sys.Fs.sync(part_fd, std.os.SyncMode.Stable)) is .Err(_) {
+        return .None
+    }
+    let final_size = match try std.sys.Fs.size(part_fd) {
+        .Ok(sz) => sz,
+        .Err(_) => return .None,
+    }
+    if final_size != resume.total_bytes {
+        return .None
+    }
+    .Some((final_size, cur.peer_label.clone()))
+}
+
+/// Downloads `primary` (falling back across `alternates` offering the same layer) into
+/// `<layer_dir>/<filename>.part`, resuming mid-stream breaks via HTTP `Range` + seam checks,
+/// syncing durably, and atomically renaming `.part` -> `<filename>`.
+priv fn download_layer_with_resume(
+    layer_dir: str,
+    primary: ProbedPeerOffer,
+    alternates: [ProbedPeerOffer],
+    fast_mode: bool,
+    opts: LiveHealOptions,
+    stop_flag: evloop.StopFlag,
+) -> Option<DownloadOutcome> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stop_flag.is_stopped() || layer_dir.is_empty() || !is_safe_archive_basename(primary.filename) {
+        return .None
+    }
+    if primary.total_bytes > LIVE_HEAL_MAX_LAYER_BYTES {
+        return .None
+    }
+    if (try std.sys.Fs.make_dir_all(layer_dir)) is .Err(_) {
+        return .None
+    }
+
+    let final_path = std.path.join(layer_dir, primary.filename)
+    // If complete archive already sits at `final_path`, reuse it immediately.
+    if (try std.sys.Fs.stat(final_path)) is .Ok(st) {
+        if st.len > 0u64 && (primary.total_bytes == 0u64 || st.len == primary.total_bytes) {
+            return .Some(DownloadOutcome {
+                final_path: move final_path,
+                bytes: st.len,
+                peer_label: "disk",
+            })
+        }
+    }
+
+    let part_path = "$final_path.part"
+    let .Ok(part_fd) = try std.sys.Fs.open(part_path, std.sys.OpenHow.ReadWriteCreate) else {
+        return .None
+    }
+    let dl_res = download_into_part_fd(part_fd, primary, alternates, fast_mode, opts, stop_flag)
+    let close_ok = (try std.sys.Fs.close(move part_fd)) is .Ok(_)
+    let .Some((final_size, peer_label)) = move dl_res else {
+        return .None
+    }
+    if !close_ok {
+        return .None
+    }
+
+    if (try std.sys.Fs.rename(part_path, final_path)) is .Err(_) {
+        let _ = try std.sys.Fs.remove(part_path)
+        return .None
+    }
+    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(layer_dir))
+
+    .Some(DownloadOutcome {
+        final_path: move final_path,
+        bytes: final_size,
+        peer_label: move peer_label,
+    })
+}
+
+// ============================================================================
+// 9. Disk Offer Scanning & Safe Obsolete Layer Pruning (Preserving Link Layers!)
+// ============================================================================
+
+priv fn scan_disk_layer_offers(dir: str) -> Vec<tap.LayerOffer> needs { std.sys.Fs } {
+    if dir.is_empty() { return [] }
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return [] }
+    let out: Vec<tap.LayerOffer> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if !is_safe_archive_basename(name) { continue }
+        if snapshot.parse_snapshot_filename(name) is .Some(parsed) {
+            if parsed.is_incremental && is_supported_layer_compression(parsed.compression) {
+                if parsed.base_slot is .Some(base) {
+                    if base < parsed.slot && is_valid_b58_hash32_strict(parsed.hash_str) {
+                        out.push(tap.LayerOffer {
+                            name: tap.LayerName { base, slot: parsed.slot, hash: parsed.hash_str },
+                            source: tap.OfferSource.Disk { path: std.path.join(dir, name) },
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Prunes obsolete non-link layers (`slot <= cur_exact`) in `layer_dir` while strictly preserving:
+/// - All unapplied layers (`slot > cur_exact`)
+/// - Up to `links_kept` (default 8) newest link layers (whose `slot` is in `kept_link_slots` or
+///   matches any newer layer's `base` or `cur_base`)
+/// - Any non-incremental files (e.g. full snapshots or unrelated files)
+pub fn prune_obsolete_layers_preserving_links(
+    layer_dir: str,
+    cur_base: u64,
+    cur_exact: u64,
+    kept_link_slots: Map<u64, bool>,
+    links_kept: u64,
+) -> u64 needs { std.sys.Fs } {
+    if layer_dir.is_empty() || cur_exact == 0u64 { return 0u64 }
+    let .Ok(entries) = try std.sys.Fs.list(layer_dir) else { return 0u64 }
+
+    let bases_referenced: Map<u64, bool> = Map.new()
+    if cur_base > 0u64 {
+        bases_referenced.insert(cur_base, true)
+    }
+
+    let parsed_files: Vec<(u64, u64, str)> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if !is_safe_archive_basename(name) { continue }
+        if snapshot.parse_snapshot_filename(name) is .Some(parsed) {
+            if parsed.is_incremental && is_supported_layer_compression(parsed.compression) {
+                if parsed.base_slot is .Some(b) {
+                    if b < parsed.slot {
+                        bases_referenced.insert(b, true)
+                        parsed_files.push((parsed.slot, b, std.path.join(layer_dir, name)))
+                    }
+                }
+            }
+        }
+    }
+
+    let link_files: Vec<(u64, str)> = []
+    let obsolete_non_links: Vec<str> = []
+    for i in 0u64..parsed_files.len() {
+        let s = parsed_files[i].0
+        let path = parsed_files[i].2
+        // Never remove unapplied/future layers (`s > cur_exact`). Already-applied non-links
+        // (`s <= cur_exact`) are pruned so only genuine links stay in `layers/` (matching `heal.rs`),
+        // preventing `HealPlanner.stand_base` from mistaking a normal layer for a link to a new base.
+        if s > cur_exact { continue }
+        let is_link = kept_link_slots.contains(s) || bases_referenced.contains(s)
+        if is_link {
+            link_files.push((s, path.clone()))
+        } else {
+            obsolete_non_links.push(path.clone())
+        }
+    }
+
+    let removed: u64 = 0u64
+    for i in 0u64..obsolete_non_links.len() {
+        if (try std.sys.Fs.remove(obsolete_non_links[i])) is .Ok(_) {
+            removed += 1u64
+        }
+    }
+
+    // Keep the `links_kept` newest link archives; prune only older surplus links.
+    if link_files.len() > links_kept {
+        link_files.sort_by { a, b =>
+            if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { Ordering.Equal }
+        }
+        for i in links_kept..link_files.len() {
+            let s = link_files[i].0
+            if s == cur_base { continue }
+            if (try std.sys.Fs.remove(link_files[i].1)) is .Ok(_) {
+                removed += 1u64
+            }
+        }
+    }
+    removed
+}
+
+// ============================================================================
+// 10. Live Heal Worker Loop & Thread Starter
+// ============================================================================
+
+priv linear struct LiveHealArg {
+    cfg: ServerConfig
+    opts: LiveHealOptions
+    layer_tx: std.sync.Sink<LayerTrigger>
+    meta_cell: evloop.PublishedCell<LiveMetaView>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_live_heal_arg(move arg: LiveHealArg) {
+    let LiveHealArg {
+        cfg: _,
+        opts: _,
+        layer_tx,
+        meta_cell,
+        stop_flag,
+    } = move arg
+    layer_tx.release()
+    meta_cell.release()
+    stop_flag.release()
+}
+
+priv fn push_unique_u64_desc(mut xs: Vec<u64>, val: u64, cap: u64) {
+    if val == 0u64 { return }
+    for i in 0u64..xs.len() {
+        if xs[i] == val { return }
+    }
+    xs.push(val)
+    xs.sort_by { a, b =>
+        if a > b { Ordering.Less } else if a < b { Ordering.Greater } else { Ordering.Equal }
+    }
+    while xs.len() > cap {
+        let _ = try xs.pop()
+    }
+}
+
+priv fn merge_link_starts(exact_starts: [u64], remembered: [u64], cur_base: u64, cur_exact: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..exact_starts.len() {
+        push_unique_u64_desc(mut out, exact_starts[i], 8u64)
+    }
+    for i in 0u64..remembered.len() {
+        push_unique_u64_desc(mut out, remembered[i], 8u64)
+    }
+    push_unique_u64_desc(mut out, cur_base, 8u64)
+    push_unique_u64_desc(mut out, cur_exact, 8u64)
+    out
+}
+
+priv fn to_tap_offer(p: ProbedPeerOffer) -> tap.LayerOffer {
+    tap.LayerOffer {
+        name: tap.LayerName { base: p.base, slot: p.slot, hash: p.hash.clone() },
+        source: tap.OfferSource.Peer { label: p.peer_label.clone(), url: p.url.clone() },
+    }
+}
+
+priv fn to_snap_offer(p: ProbedPeerOffer) -> snapshot.SnapshotOffer {
+    let etag_copy: Option<str> = match p.etag {
+        .Some(e) => .Some(e.clone()),
+        .None => .None,
+    }
+    snapshot.SnapshotOffer {
+        peer: p.peer_label.clone(),
+        url: p.url.clone(),
+        filename: p.filename.clone(),
+        is_incremental: true,
+        base_slot: .Some(p.base),
+        slot: p.slot,
+        hash_str: p.hash.clone(),
+        total_bytes: if p.total_bytes > 0u64 { p.total_bytes } else { 1u64 },
+        speed_mbps: 100.0,
+        rtt_ms: 1.0,
+        etag: move etag_copy,
+        configured: true,
+        letdowns: 0u32,
+        last_used_ms: 0u64,
+    }
+}
+
+priv fn live_meta_exact_slot(meta_cell: evloop.PublishedCell<LiveMetaView>) -> u64 {
+    let mv_ref = meta_cell.load()
+    let exact = mv_ref.with { mv => std.num.max(mv.exact_slot, mv.exact.exact_slot) }
+    std.sync.Shared.release(move mv_ref)
+    exact
+}
+
+/// Returns `true` ONLY when a local disk layer archive (`offer_slot`, `path`) still needs
+/// to be handed to `layer-worker`:
+/// - NEVER re-triggers an already-applied layer or preserved link (`offer_slot <= live_exact`),
+/// - NEVER triggers a missing/already-pruned archive (`!file_exists`), and
+/// - respects the duplicate-trigger cooldown for `(last_triggered_path, last_triggered_slot)`.
+pub fn should_trigger_disk_layer(
+    offer_slot: u64,
+    live_exact: u64,
+    path: str,
+    last_triggered_path: str,
+    last_triggered_slot: u64,
+    now_ms: u64,
+    last_triggered_ms: u64,
+    retrigger_ms: u64,
+    file_exists: bool,
+) -> bool {
+    if offer_slot <= live_exact || !file_exists {
+        return false
+    }
+    let recently_sent = path == last_triggered_path
+        && offer_slot == last_triggered_slot
+        && now_ms.saturating_sub(last_triggered_ms) < retrigger_ms
+    !recently_sent
+}
+
+/// Returns `true` ONLY when a freshly downloaded layer (`offer_slot`, `final_path`) is still
+/// strictly newer than `live_exact` and has not already been queued onto `layer_tx`.
+pub fn should_trigger_downloaded_layer(
+    offer_slot: u64,
+    live_exact: u64,
+    final_path: str,
+    last_triggered_path: str,
+    last_triggered_slot: u64,
+) -> bool {
+    if offer_slot <= live_exact {
+        return false
+    }
+    !(final_path == last_triggered_path && offer_slot == last_triggered_slot)
+}
+
+priv fn send_layer_trigger_interruptible(
+    layer_tx: std.sync.Sink<LayerTrigger>,
+    path: str,
+    base_slot: u64,
+    stop_flag: evloop.StopFlag,
+) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..20u64 {
+        if stop_flag.is_stopped() { return false }
+        match layer_tx.try_send(LayerTrigger { path: path.clone(), base_slot: .Some(base_slot) }) {
+            .Ok(_) => return true,
+            .Err(.Closed(_)) => return false,
+            .Err(.Full(_)) => heal_sleep_ms_interruptible(25u64, stop_flag),
+        }
+    }
+    false
+}
+
+/// Waits briefly for `meta_cell` to advance `exact_slot` to at least `target_slot` (waking every
+/// 25 ms and exiting immediately on `stop_flag`), so link -> new-base transitions proceed without
+/// waiting a full `look_ms` sleep.
+priv fn wait_for_exact_advance(
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    target_slot: u64,
+    max_wait_ms: u64,
+    stop_flag: evloop.StopFlag,
+) -> bool needs { std.sys.Clock } {
+    let deadline_ms = now_monotonic_ms().saturating_add(max_wait_ms)
+    let (last_ver, init_ref) = meta_cell.load_versioned()
+    let init_exact = init_ref.with { mv => mv.exact_slot }
+    std.sync.Shared.release(move init_ref)
+    if init_exact >= target_slot {
+        return true
+    }
+    while !stop_flag.is_stopped() {
+        let ver = meta_cell.version()
+        if ver != last_ver {
+            let (next_ver, mv_ref) = meta_cell.load_versioned()
+            last_ver = next_ver
+            let cur_exact = mv_ref.with { mv => mv.exact_slot }
+            std.sync.Shared.release(move mv_ref)
+            if cur_exact >= target_slot {
+                return true
+            }
+        }
+        let now_ms = now_monotonic_ms()
+        if now_ms >= deadline_ms { return false }
+        let rem = deadline_ms - now_ms
+        let step = if rem > 25u64 { 25u64 } else { rem }
+        heal_sleep_ms_interruptible(step, stop_flag)
+    }
+    false
+}
+
+/// Whether the layer that ends at `slot` leads to a new base: it was fetched as a link, or somebody offers a layer on its end.
+priv fn is_link_of(slot: u64, kept: Map<u64, bool>, offers: [ProbedPeerOffer]) -> bool {
+    if kept.contains(slot) { return true }
+    for i in 0u64..offers.len() {
+        if offers[i].base == slot { return true }
+    }
+    false
+}
+
+priv fn offer_is_link_in_tap_offers(cur_exact: u64, slot: u64, tap_offers: [tap.LayerOffer]) -> bool {
+    if cur_exact == 0u64 { return false }
+    for i in 0u64..tap_offers.len() {
+        if tap_offers[i].name.base == slot && tap_offers[i].name.slot > slot {
+            return true
+        }
+    }
+    false
+}
+
+/// Promotes a `.Wait` action to urgent `.Download` ONLY when `lost_count > 0`, `SHORTEST_PAUSE`
+/// has elapsed, and `HealPlanner.can_wait` is `false` (only bypassing the 8 MB/s throttle wait,
+/// never bypassing link/base patience). Recognizes both remote and local-disk link layers.
+priv fn resolve_urgent_lost_wait(
+    planner: tap.HealPlanner,
+    exact: tap.ExactState,
+    lost_count: u64,
+    tap_offers: [tap.LayerOffer],
+    snap_link_opt: Option<snapshot.SnapshotOffer>,
+    plan_now_ms: u64,
+    move action: tap.HealAction,
+) -> tap.HealAction {
+    match move action {
+        .Wait { wait_ms, reason } => {
+            if lost_count == 0u64 || tap_offers.is_empty() {
+                return tap.HealAction.Wait { wait_ms, reason }
+            }
+            let rested = match planner.last_download_ms {
+                .None => true,
+                .Some(at) => plan_now_ms >= at && plan_now_ms - at >= tap.HEAL_SHORTEST_PAUSE_MS,
+            }
+            if !rested {
+                return tap.HealAction.Wait { wait_ms, reason }
+            }
+            let .Some(o) = planner.choose_offer(exact, tap_offers, plan_now_ms, false) else {
+                return tap.HealAction.Wait { wait_ms, reason }
+            }
+            if planner.can_wait(exact, o, tap_offers, plan_now_ms) {
+                return tap.HealAction.Wait { wait_ms, reason }
+            }
+            let is_lnk = (snap_link_opt is .Some(sl) && sl.slot == o.name.slot && sl.base_slot == .Some(o.name.base))
+                || offer_is_link_in_tap_offers(exact.exact_slot, o.name.slot, tap_offers)
+            tap.HealAction.Download { offer: move o, is_link: is_lnk, start_over: false }
+        },
+        other => move other,
+    }
+}
+
+/// Preserves on disk any newly-spotted link whose target base we already passed
+/// (`cur_base < p.slot <= cur_exact` where `p.slot` is another probed offer's `base`),
+/// matching `state/src/heal.rs::keep_link`. Passes alternate peers advertising the same link
+/// archive and records failures on `planner`. Returns `true` if a passed link was downloaded.
+priv fn preserve_passed_link(
+    layer_dir: str,
+    cur_base: u64,
+    cur_exact: u64,
+    probed_all: [ProbedPeerOffer],
+    mut planner: tap.HealPlanner,
+    mut kept_link_slots: Map<u64, bool>,
+    mut remembered_bases: Vec<u64>,
+    fast_mode: bool,
+    opts: LiveHealOptions,
+    stop_flag: evloop.StopFlag,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stop_flag.is_stopped() || cur_exact == 0u64 || probed_all.is_empty() {
+        return false
+    }
+    let disk_now = scan_disk_layer_offers(layer_dir)
+    let best_passed_link: Option<ProbedPeerOffer> = .None
+    for i in 0u64..probed_all.len() {
+        let p = probed_all[i]
+        if p.slot > cur_base && p.slot <= cur_exact {
+            let leads_new = false
+            for j in 0u64..probed_all.len() {
+                if probed_all[j].base == p.slot && probed_all[j].slot > p.slot {
+                    leads_new = true
+                    break
+                }
+            }
+            if leads_new {
+                let have_on_disk = false
+                for di in 0u64..disk_now.len() {
+                    if disk_now[di].name.slot == p.slot {
+                        have_on_disk = true
+                        break
+                    }
+                }
+                if !have_on_disk {
+                    let replace = match best_passed_link {
+                        .None => true,
+                        .Some(cur_best) => p.slot > cur_best.slot,
+                    }
+                    if replace {
+                        best_passed_link = .Some(clone_probed_offer(p))
+                    }
+                }
+            }
+        }
+    }
+    let .Some(link_p) = move best_passed_link else {
+        return false
+    }
+
+    // Collect alternate peers advertising the same link archive for failover resilience.
+    let link_alts: Vec<ProbedPeerOffer> = []
+    for i in 0u64..probed_all.len() {
+        let p = probed_all[i]
+        if p.base == link_p.base && p.slot == link_p.slot && p.hash == link_p.hash {
+            if !(p.peer_label == link_p.peer_label && p.url == link_p.url) {
+                link_alts.push(clone_probed_offer(p))
+            }
+        }
+    }
+
+    let began_ms = now_monotonic_ms()
+    match download_layer_with_resume(layer_dir, link_p, link_alts.view_of(), fast_mode, opts, stop_flag) {
+        .Some(done) => {
+            kept_link_slots.insert(link_p.slot, true)
+            push_unique_u64_desc(mut remembered_bases, link_p.base, 8u64)
+            push_unique_u64_desc(mut remembered_bases, link_p.slot, 8u64)
+            planner.record_download(
+                tap.LayerOffer {
+                    name: tap.LayerName {
+                        base: link_p.base,
+                        slot: link_p.slot,
+                        hash: link_p.hash.clone(),
+                    },
+                    source: tap.OfferSource.Peer {
+                        label: done.peer_label.clone(),
+                        url: link_p.url.clone(),
+                    },
+                },
+                done.bytes,
+                began_ms,
+                true,
+                false,
+            )
+            let _ = prune_obsolete_layers_preserving_links(
+                layer_dir,
+                cur_base,
+                cur_exact,
+                kept_link_slots,
+                opts.links_kept,
+            )
+            true
+        },
+        .None => {
+            if !stop_flag.is_stopped() {
+                planner.record_failure(link_p.peer_label, now_monotonic_ms())
+            }
+            false
+        },
+    }
+}
+
+priv fn live_heal_entry(move arg: LiveHealArg) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let LiveHealArg {
+        cfg,
+        opts,
+        layer_tx,
+        meta_cell,
+        stop_flag,
+    } = move arg
+    defer layer_tx.release()
+    defer meta_cell.release()
+    defer stop_flag.release()
+
+    let layer_dir = cfg.resolved_layer_dir()
+    let peers = collect_configured_peers(cfg)
+    if peers.is_empty() || layer_dir.is_empty() {
+        return 0u64
+    }
+
+    let planner = tap.HealPlanner.with_pause(opts.pause_ms)
+    planner.look_ms = opts.look_ms
+    planner.give_up_ms = opts.give_up_ms
+
+    let remembered_bases: Vec<u64> = []
+    let kept_link_slots: Map<u64, bool> = Map.new()
+    let probe_backoff: Map<str, (u32, u64)> = Map.new()
+    let downloads_completed: u64 = 0u64
+    let last_triggered_path: str = ""
+    let last_triggered_slot: u64 = 0u64
+    let last_triggered_ms: u64 = 0u64
+    let startup_phase: bool = true
+
+    loop {
+        if stop_flag.is_stopped() { break }
+
+        // 1. Snapshot lightweight state from `meta_cell` (lock-free, microseconds).
+        let mv_ref = meta_cell.load()
+        let (cur_base, cur_exact, cur_tip, lost_count, exact_covers_all, has_missing, exact_starts) = mv_ref.with { mv =>
+            (
+                mv.base_slot,
+                mv.exact_slot,
+                mv.tip_slot,
+                mv.lost_count,
+                mv.exact_covers_all,
+                mv.exact_missing_block.is_some() || mv.exact.missing_block().is_some(),
+                mv.exact.link_starts(),
+            )
+        }
+        std.sync.Shared.release(move mv_ref)
+
+        push_unique_u64_desc(mut remembered_bases, cur_base, 8u64)
+        let link_starts = merge_link_starts(exact_starts.view_of(), remembered_bases.view_of(), cur_base, cur_exact)
+
+        // Relax 8 MB/s throttle ONLY during startup catch-up (before first synced layer or when
+        // far behind) or while any accounts are lost / blocks are missing.
+        let far_behind = cur_tip > cur_exact.saturating_add(tap.HEAL_FAR_BEHIND_SLOTS)
+        let urgent = cur_exact == 0u64 || lost_count > 0u64 || has_missing || far_behind
+        let fast_mode = urgent || (startup_phase && downloads_completed == 0u64 && cur_exact == 0u64)
+
+        let now_ms = now_monotonic_ms()
+        if now_ms < planner.next_allowed_ms && !urgent {
+            let rem = planner.next_allowed_ms - now_ms
+            let sleep_ms = std.num.min(rem, opts.look_ms)
+            heal_sleep_ms_interruptible(sleep_ms, stop_flag)
+            continue
+        }
+
+        // Prune already-applied non-link files (`slot <= cur_exact`) before scanning disk offers
+        // so `HealPlanner.stand_base` never mistakes a normal layer left from a prior crash/round
+        // for a saved link to a new base (`heal.rs` keeps only links on disk).
+        let _ = prune_obsolete_layers_preserving_links(
+            layer_dir,
+            cur_base,
+            cur_exact,
+            kept_link_slots,
+            opts.links_kept,
+        )
+
+        // 2. Collect local disk offers + probe every configured peer (HEAD redirect + link discovery),
+        // skipping peers currently in exponential probe backoff (unless all peers are resting).
+        let disk_offers = scan_disk_layer_offers(layer_dir)
+        let probed_all: Vec<ProbedPeerOffer> = []
+        let probe_now_ms = now_monotonic_ms()
+        let any_unbacked = false
+        for pi in 0u64..peers.len() {
+            let resting = match probe_backoff.get_cloned(peers[pi].label) {
+                .Some((_, until_ms)) => probe_now_ms < until_ms,
+                .None => false,
+            }
+            if !resting { any_unbacked = true; break }
+        }
+        for pi in 0u64..peers.len() {
+            if stop_flag.is_stopped() { break }
+            let plabel = peers[pi].label
+            let resting = match probe_backoff.get_cloned(plabel) {
+                .Some((_, until_ms)) => probe_now_ms < until_ms,
+                .None => false,
+            }
+            if resting && any_unbacked { continue }
+            let found = probe_one_peer(peers[pi], cur_base, cur_exact, link_starts.view_of(), opts, stop_flag)
+            if stop_flag.is_stopped() { break }
+            if found.is_empty() {
+                let prev_fails: u32 = match probe_backoff.get_cloned(plabel) {
+                    .Some((f, _)) => f,
+                    .None => 0u32,
+                }
+                let shift: u32 = if prev_fails > 4u32 { 4u32 } else { prev_fails }
+                let wait_b = std.num.min(opts.look_ms.saturating_mul(1u64 << shift.to_u64()), 60_000u64)
+                probe_backoff.insert(plabel.clone(), (prev_fails.saturating_add(1u32), now_monotonic_ms().saturating_add(wait_b)))
+            } else {
+                let _ = probe_backoff.remove(plabel)
+                for fi in 0u64..found.len() {
+                    probed_all.push(clone_probed_offer(found[fi]))
+                }
+            }
+        }
+        if stop_flag.is_stopped() { break }
+
+        // Build combined offer lists for `tap.HealPlanner` and `snapshot.detect_link_layer`.
+        let tap_offers: Vec<tap.LayerOffer> = Vec.with_capacity(disk_offers.len() + probed_all.len())
+        for i in 0u64..disk_offers.len() {
+            let d = disk_offers[i]
+            // A link that we stand on is worth waiting for the layers on its end. The layer that was taken last lies there too, and
+            // waiting for one on top of that would cost a thousand slots every time.
+            if d.name.slot <= cur_exact && !is_link_of(d.name.slot, kept_link_slots, probed_all.view_of()) { continue }
+            let src = match d.source {
+                .Disk { path } => tap.OfferSource.Disk { path: path.clone() },
+                .Peer { label, url } => tap.OfferSource.Peer { label: label.clone(), url: url.clone() },
+            }
+            tap_offers.push(tap.LayerOffer {
+                name: tap.LayerName { base: d.name.base, slot: d.name.slot, hash: d.name.hash.clone() },
+                source: move src,
+            })
+        }
+        let snap_offers: Vec<snapshot.SnapshotOffer> = Vec.with_capacity(probed_all.len())
+        for i in 0u64..probed_all.len() {
+            tap_offers.push(to_tap_offer(probed_all[i]))
+            snap_offers.push(to_snap_offer(probed_all[i]))
+        }
+
+        // Cross-check link detection via `snapshot.detect_link_layer` / `pick_best_layer_offer`.
+        let snap_chain_tip: u64 = 0u64
+        let snap_link_opt = snapshot.detect_link_layer(
+            snap_offers.view_of(),
+            cur_base,
+            cur_exact,
+            snap_chain_tip,
+            0.0,
+        )
+        let snap_best_opt = snapshot.pick_best_layer_offer(
+            snap_offers.view_of(),
+            cur_base,
+            cur_exact,
+            snap_chain_tip,
+            0.0,
+        )
+
+        // 3. Plan next action using `tap.HealPlanner` against current `ExactState`.
+        let plan_now_ms = now_monotonic_ms()
+        let mv_ref2 = meta_cell.load()
+        let (resolved_action, stand_base, plan_exact) = mv_ref2.with { mv =>
+            let st = tap.HealPlanner.stand_base(mv.exact, tap_offers.view_of())
+            let act = planner.plan(mv.exact, tap_offers.view_of(), plan_now_ms)
+            let res = resolve_urgent_lost_wait(
+                planner,
+                mv.exact,
+                lost_count,
+                tap_offers.view_of(),
+                snap_link_opt,
+                plan_now_ms,
+                move act,
+            )
+            (move res, st, std.num.max(mv.exact_slot, mv.exact.exact_slot))
+        }
+        std.sync.Shared.release(move mv_ref2)
+
+        // 4. Execute planned action (strictly one download at a time!).
+        let immediate_next = false
+        match move resolved_action {
+            .Download { offer, is_link, start_over } => {
+                let live_exact_before = std.num.max(cur_exact, plan_exact)
+                if offer.name.slot <= live_exact_before {
+                    // Already-applied layer (e.g. a preserved link kept on disk for base continuity
+                    // or a layer committed concurrently while probing): never re-trigger `layer-worker`.
+                    heal_sleep_ms_interruptible(opts.look_ms, stop_flag)
+                } else if start_over && exact_covers_all {
+                    // Once we know every account, starting over would throw them away: hold full
+                    // exact state until a following layer or full snapshot arrives (`heal.rs:20-23, 417-425`).
+                    heal_sleep_ms_interruptible(opts.look_ms, stop_flag)
+                } else {
+                    let effective_link = is_link
+                        || offer_is_link_in_tap_offers(live_exact_before, offer.name.slot, tap_offers.view_of())
+                        || (snap_link_opt is .Some(sl) && sl.slot == offer.name.slot && sl.base_slot == .Some(offer.name.base))
+                        || (snap_best_opt is .Some(sb) && sb.is_link && sb.offer.slot == offer.name.slot && sb.offer.base_slot == .Some(offer.name.base))
+
+                    if effective_link {
+                        kept_link_slots.insert(offer.name.slot, true)
+                    }
+
+                    match offer.source {
+                        .Disk { path } => {
+                            let live_exact_disk = std.num.max(live_exact_before, live_meta_exact_slot(meta_cell))
+                            if offer.name.slot <= live_exact_disk {
+                                // Already-taken link kept on disk for base continuity: skip triggering `layer_tx`.
+                                heal_sleep_ms_interruptible(opts.look_ms, stop_flag)
+                            } else {
+                                let now2 = now_monotonic_ms()
+                                let file_exists = match try std.sys.Fs.exists(path) {
+                                    .Ok(v) => v,
+                                    .Err(_) => false,
+                                }
+                                if should_trigger_disk_layer(
+                                    offer.name.slot,
+                                    live_exact_disk,
+                                    path,
+                                    last_triggered_path,
+                                    last_triggered_slot,
+                                    now2,
+                                    last_triggered_ms,
+                                    opts.retrigger_ms,
+                                    file_exists,
+                                ) {
+                                    if send_layer_trigger_interruptible(layer_tx, path, offer.name.base, stop_flag) {
+                                        last_triggered_path = path.clone()
+                                        last_triggered_slot = offer.name.slot
+                                        last_triggered_ms = now2
+                                    }
+                                }
+                                let applied_now = wait_for_exact_advance(meta_cell, offer.name.slot, opts.look_ms, stop_flag)
+                                if applied_now {
+                                    immediate_next = effective_link
+                                }
+                                if !effective_link {
+                                    let latest_exact = std.num.max(live_exact_disk, live_meta_exact_slot(meta_cell))
+                                    let safe_exact = if applied_now && latest_exact >= offer.name.slot {
+                                        latest_exact
+                                    } else {
+                                        std.num.min(latest_exact, offer.name.slot.saturating_sub(1u64))
+                                    }
+                                    let _ = preserve_passed_link(
+                                        layer_dir,
+                                        if applied_now { std.num.max(cur_base, offer.name.base) } else { cur_base },
+                                        safe_exact,
+                                        probed_all.view_of(),
+                                        mut planner,
+                                        mut kept_link_slots,
+                                        mut remembered_bases,
+                                        fast_mode,
+                                        opts,
+                                        stop_flag,
+                                    )
+                                }
+                            }
+                        },
+                        .Peer { label, url } => {
+                            // Locate primary ProbedPeerOffer + any alternate peers advertising the same layer.
+                            let primary_opt: Option<ProbedPeerOffer> = .None
+                            let alternates: Vec<ProbedPeerOffer> = []
+                            for i in 0u64..probed_all.len() {
+                                let p = probed_all[i]
+                                if p.base == offer.name.base && p.slot == offer.name.slot && p.hash == offer.name.hash {
+                                    if primary_opt is .None && p.peer_label == label && p.url == url {
+                                        primary_opt = .Some(clone_probed_offer(p))
+                                    } else {
+                                        alternates.push(clone_probed_offer(p))
+                                    }
+                                }
+                            }
+                            if primary_opt is .None && !alternates.is_empty() {
+                                primary_opt = .Some(clone_probed_offer(alternates[0]))
+                            }
+
+                            if primary_opt is .Some(primary) {
+                                let began_ms = now_monotonic_ms()
+                                let dl_fast = fast_mode || offer.name.slot > live_exact_before.saturating_add(tap.HEAL_FAR_BEHIND_SLOTS)
+                                let dl_res = download_layer_with_resume(
+                                    layer_dir,
+                                    primary,
+                                    alternates.view_of(),
+                                    dl_fast,
+                                    opts,
+                                    stop_flag,
+                                )
+                                match move dl_res {
+                                    .Some(done) => {
+                                        downloads_completed += 1u64
+                                        startup_phase = false
+                                        let stepped_back = !effective_link && offer.name.base < stand_base
+                                        planner.record_download(
+                                            tap.LayerOffer {
+                                                name: tap.LayerName {
+                                                    base: offer.name.base,
+                                                    slot: offer.name.slot,
+                                                    hash: offer.name.hash.clone(),
+                                                },
+                                                source: tap.OfferSource.Peer {
+                                                    label: done.peer_label.clone(),
+                                                    url: url.clone(),
+                                                },
+                                            },
+                                            done.bytes,
+                                            began_ms,
+                                            effective_link,
+                                            stepped_back,
+                                        )
+                                        push_unique_u64_desc(mut remembered_bases, offer.name.base, 8u64)
+                                        if effective_link {
+                                            push_unique_u64_desc(mut remembered_bases, offer.name.slot, 8u64)
+                                            kept_link_slots.insert(offer.name.slot, true)
+                                        }
+
+                                        // Re-check `meta_cell` right before signaling `layer-worker` so an
+                                        // Already-applied layer is never handed in a second time.
+                                        let live_exact_after_dl = std.num.max(live_exact_before, live_meta_exact_slot(meta_cell))
+                                        let already_applied = offer.name.slot <= live_exact_after_dl
+                                        let triggered_now = false
+                                        if !already_applied
+                                            && should_trigger_downloaded_layer(
+                                                offer.name.slot,
+                                                live_exact_after_dl,
+                                                done.final_path,
+                                                last_triggered_path,
+                                                last_triggered_slot,
+                                            )
+                                        {
+                                            if send_layer_trigger_interruptible(layer_tx, done.final_path, offer.name.base, stop_flag) {
+                                                last_triggered_path = done.final_path.clone()
+                                                last_triggered_slot = offer.name.slot
+                                                last_triggered_ms = now_monotonic_ms()
+                                                triggered_now = true
+                                            }
+                                        }
+
+                                        // Wait for LayerWorker to commit the downloaded layer before pruning
+                                        // obsolete non-link files or following onto the new base. NEVER prune
+                                        // a freshly downloaded archive before `meta_cell.exact_slot >= offer.name.slot`.
+                                        let applied_now = if already_applied {
+                                            true
+                                        } else if triggered_now {
+                                            wait_for_exact_advance(
+                                                meta_cell,
+                                                offer.name.slot,
+                                                std.num.max(opts.look_ms, 500u64),
+                                                stop_flag,
+                                            )
+                                        } else {
+                                            live_meta_exact_slot(meta_cell) >= offer.name.slot
+                                        }
+                                        let latest_exact = live_meta_exact_slot(meta_cell)
+                                        let prune_exact = if applied_now && latest_exact >= offer.name.slot {
+                                            latest_exact
+                                        } else {
+                                            std.num.min(latest_exact, offer.name.slot.saturating_sub(1u64))
+                                        }
+                                        let _ = prune_obsolete_layers_preserving_links(
+                                            layer_dir,
+                                            cur_base,
+                                            prune_exact,
+                                            kept_link_slots,
+                                            opts.links_kept,
+                                        )
+
+                                        if effective_link && (applied_now || latest_exact >= offer.name.slot) {
+                                            immediate_next = true
+                                        } else if !effective_link {
+                                            let _ = preserve_passed_link(
+                                                layer_dir,
+                                                if applied_now { std.num.max(cur_base, offer.name.base) } else { cur_base },
+                                                prune_exact,
+                                                probed_all.view_of(),
+                                                mut planner,
+                                                mut kept_link_slots,
+                                                mut remembered_bases,
+                                                fast_mode,
+                                                opts,
+                                                stop_flag,
+                                            )
+                                        }
+                                    },
+                                    .None => {
+                                        if !stop_flag.is_stopped() {
+                                            planner.record_failure(label, now_monotonic_ms())
+                                        }
+                                    },
+                                }
+                            }
+                        },
+                    }
+                }
+            },
+            .Wait { wait_ms, reason: _ } => {
+                // While idle, also preserve any newly-spotted link whose target base we already
+                // passed (`cur_base < new_base <= cur_exact`), matching `heal.rs::keep_link`!
+                if preserve_passed_link(
+                    layer_dir,
+                    cur_base,
+                    cur_exact,
+                    probed_all.view_of(),
+                    mut planner,
+                    mut kept_link_slots,
+                    mut remembered_bases,
+                    fast_mode,
+                    opts,
+                    stop_flag,
+                ) {
+                    immediate_next = true
+                }
+                if !immediate_next {
+                    let sleep_ms = if wait_ms == 0u64 {
+                        opts.look_ms
+                    } else {
+                        std.num.min(wait_ms, opts.look_ms)
+                    }
+                    heal_sleep_ms_interruptible(sleep_ms, stop_flag)
+                }
+            },
+            .RequestFullSnapshot { exact_slot: _ } => {
+                // Full snapshot replacement after 30 minutes stranded is handled separately via
+                // Manual `fastload` for now. Keep polling cleanly.
+                heal_sleep_ms_interruptible(opts.look_ms, stop_flag)
+            },
+        }
+    }
+
+    downloads_completed
+}
+
+priv fn clone_live_heal_options(o: LiveHealOptions) -> LiveHealOptions {
+    LiveHealOptions {
+        look_ms: o.look_ms,
+        pause_ms: o.pause_ms,
+        rate_limit_bps: o.rate_limit_bps,
+        connect_timeout_ms: o.connect_timeout_ms,
+        head_timeout_ms: o.head_timeout_ms,
+        stall_timeout_ms: o.stall_timeout_ms,
+        retry_base_ms: o.retry_base_ms,
+        retry_max_ms: o.retry_max_ms,
+        max_resume_attempts: o.max_resume_attempts,
+        retrigger_ms: o.retrigger_ms,
+        links_kept: o.links_kept,
+        slow_check_enabled: o.slow_check_enabled,
+        give_up_ms: o.give_up_ms,
+        progress_reset_bytes: o.progress_reset_bytes,
+    }
+}
+
+/// Starts the `"live-heal"` OS worker thread with explicit `LiveHealOptions`.
+/// Returns `.None` ONLY if `!cfg.state_heal` or (`cfg.snapshot_peers.is_empty()` && `cfg.snapshot_url.is_empty()`).
+pub fn start_live_heal_worker_with_options(
+    cfg: ServerConfig,
+    opts: LiveHealOptions,
+    layer_tx: std.sync.Sink<LayerTrigger>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads } {
+    if !cfg.state_heal || (cfg.snapshot_peers.is_empty() && cfg.snapshot_url.is_empty()) {
+        return .None
+    }
+    let arg = LiveHealArg {
+        cfg: cfg.duplicate(),
+        opts: clone_live_heal_options(opts),
+        layer_tx: layer_tx.share(),
+        meta_cell: meta_cell.share(),
+        stop_flag: stop_flag.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("live-heal"), stack_bytes: .None },
+        live_heal_entry,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            release_live_heal_arg(move ret)
+            .None
+        },
+    }
+}
+
+/// Starts the dedicated `"live-heal"` OS worker thread using production settings from `cfg`.
+/// Returns `.None` ONLY if `!cfg.state_heal` or (`cfg.snapshot_peers.is_empty()` && `cfg.snapshot_url.is_empty()`).
+pub fn start_live_heal_worker(
+    cfg: ServerConfig,
+    layer_tx: std.sync.Sink<LayerTrigger>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads } {
+    start_live_heal_worker_with_options(
+        cfg,
+        LiveHealOptions.from_config(cfg),
+        layer_tx,
+        meta_cell,
+        stop_flag,
+    )
+}

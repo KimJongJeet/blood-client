@@ -1,0 +1,478 @@
+/// Main binary entrypoint & CLI for the pure-Blood `blood-state` server (`state_app.main`).
+///
+/// Subcommands:
+///   blood-state [serve] [--snapshot <file>] [--layer <inc.tar.zst>...] [--btap <file>]
+///                       [--dir <dir>] [--host <host>] [--port <port>]
+///                       [--unix <path>] [--grpc-addr <addr>] [--grpc-unix <path>]
+///   blood-state fastload --file <tar.zst> --out <dir> [--layer <inc.tar.zst>...] [--btap <file>]
+///                        [--threads <n>] [--tmp <dir>]
+///   blood-state health [--host <host>] [--port <port>] [--unix <path>]
+///   blood-state --version | --help
+namespace state_app
+
+pub const APP_VERSION: str = "0.1.0"
+pub const DEFAULT_FASTLOAD_THREADS: u64 = 16
+
+/// Parsed CLI command for `blood-state`.
+@derive(Eq)
+pub enum CliCommand {
+    Serve {
+        snapshot_path: Option<str>
+        layer_paths: Vec<str>
+        btap_path: Option<str>
+        dir_override: Option<str>
+        host_override: Option<str>
+        port_override: Option<u16>
+        unix_override: Option<str>
+        grpc_addr_override: Option<str>
+        grpc_unix_override: Option<str>
+    }
+    Fastload {
+        file: str
+        out_dir: str
+        layer_paths: Vec<str>
+        btap_path: Option<str>
+        threads: u64
+        tmp_dir: Option<str>
+    }
+    Health {
+        host: Option<str>
+        port: Option<u16>
+        unix: Option<str>
+    }
+    Version
+    Help
+}
+
+/// Parses CLI arguments (`argv`, excluding argv[0]).
+pub fn parse_cli_args(args: [str]) -> Result<CliCommand, str> {
+    if args.is_empty() {
+        return .Ok(.Serve {
+            snapshot_path: .None,
+            layer_paths: [],
+            btap_path: .None,
+            dir_override: .None,
+            host_override: .None,
+            port_override: .None,
+            unix_override: .None,
+            grpc_addr_override: .None,
+            grpc_unix_override: .None,
+        })
+    }
+
+    let first = args[0]
+    if first == "--version" || first == "-V" || first == "version" {
+        return .Ok(.Version)
+    }
+    if first == "--help" || first == "-h" || first == "help" {
+        return .Ok(.Help)
+    }
+
+    if first == "fastload" {
+        let file: str = ""
+        let out_dir: str = ""
+        let layer_paths: Vec<str> = []
+        let btap_path: Option<str> = .None
+        let threads: u64 = DEFAULT_FASTLOAD_THREADS
+        let tmp_dir: Option<str> = .None
+        let i: u64 = 1
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--file" || arg == "-f" {
+                if i + 1u64 >= args.len() { return .Err("fastload: missing value after --file") }
+                file = args[i + 1u64].clone()
+                i += 2
+            } else if arg == "--out" || arg == "-o" {
+                if i + 1u64 >= args.len() { return .Err("fastload: missing value after --out") }
+                out_dir = args[i + 1u64].clone()
+                i += 2
+            } else if arg == "--layer" || arg == "-l" {
+                if i + 1u64 >= args.len() { return .Err("fastload: missing value after --layer") }
+                layer_paths.push(args[i + 1u64].clone())
+                i += 2
+            } else if arg == "--btap" {
+                if i + 1u64 >= args.len() { return .Err("fastload: missing value after --btap") }
+                btap_path = .Some(args[i + 1u64].clone())
+                i += 2
+            } else if arg == "--threads" {
+                if i + 1u64 >= args.len() { return .Err("fastload: missing value after --threads") }
+                let .Some(t) = parse_u64_opt(args[i + 1u64]) else {
+                    return .Err("fastload: invalid --threads '${args[i + 1u64]}'")
+                }
+                if t == 0u64 {
+                    return .Err("fastload: --threads must be >= 1")
+                }
+                threads = t
+                i += 2
+            } else if arg == "--tmp" {
+                if i + 1u64 >= args.len() { return .Err("fastload: missing value after --tmp") }
+                let td = args[i + 1u64].trim().clone()
+                if td.is_empty() {
+                    return .Err("fastload: --tmp must not be empty")
+                }
+                tmp_dir = .Some(move td)
+                i += 2
+            } else if arg == "--account-parts" || arg == "--index-parts" {
+                // Accepted for drop-in CLI compatibility with Rust `state/src/fastload.rs`.
+                if i + 1u64 >= args.len() { return .Err("fastload: missing value after $arg") }
+                i += 2
+            } else if arg == "--help" || arg == "-h" {
+                return .Ok(.Help)
+            } else {
+                return .Err("fastload: unknown argument '$arg'")
+            }
+        }
+        if file.is_empty() { return .Err("fastload: --file <tar.zst> is required") }
+        if out_dir.is_empty() { return .Err("fastload: --out <dir> is required") }
+        return .Ok(.Fastload {
+            file: move file,
+            out_dir: move out_dir,
+            layer_paths: move layer_paths,
+            btap_path: move btap_path,
+            threads,
+            tmp_dir: move tmp_dir,
+        })
+    }
+
+    if first == "health" {
+        let host: Option<str> = .None
+        let port: Option<u16> = .None
+        let unix: Option<str> = .None
+        let i: u64 = 1
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--host" {
+                if i + 1u64 >= args.len() { return .Err("health: missing value after --host") }
+                host = .Some(args[i + 1u64].clone())
+                i += 2
+            } else if arg == "--port" {
+                if i + 1u64 >= args.len() { return .Err("health: missing value after --port") }
+                let .Some(p) = parse_u16_opt(args[i + 1u64]) else {
+                    return .Err("health: invalid port '${args[i + 1u64]}'")
+                }
+                port = .Some(p)
+                i += 2
+            } else if arg == "--unix" {
+                if i + 1u64 >= args.len() { return .Err("health: missing value after --unix") }
+                unix = .Some(args[i + 1u64].clone())
+                i += 2
+            } else if arg == "--help" || arg == "-h" {
+                return .Ok(.Help)
+            } else {
+                return .Err("health: unknown argument '$arg'")
+            }
+        }
+        return .Ok(.Health { host: move host, port, unix: move unix })
+    }
+
+    // Default or explicit `serve` command.
+    let start_i: u64 = if first == "serve" { 1u64 } else { 0u64 }
+    let snapshot_path: Option<str> = .None
+    let layer_paths: Vec<str> = []
+    let btap_path: Option<str> = .None
+    let dir_override: Option<str> = .None
+    let host_override: Option<str> = .None
+    let port_override: Option<u16> = .None
+    let unix_override: Option<str> = .None
+    let grpc_addr_override: Option<str> = .None
+    let grpc_unix_override: Option<str> = .None
+
+    let i = start_i
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--snapshot" {
+            if i + 1u64 >= args.len() { return .Err("serve: missing path after --snapshot") }
+            snapshot_path = .Some(args[i + 1u64].clone())
+            i += 2
+        } else if arg == "--layer" || arg == "-l" {
+            if i + 1u64 >= args.len() { return .Err("serve: missing path after --layer") }
+            layer_paths.push(args[i + 1u64].clone())
+            i += 2
+        } else if arg == "--btap" {
+            if i + 1u64 >= args.len() { return .Err("serve: missing path after --btap") }
+            btap_path = .Some(args[i + 1u64].clone())
+            i += 2
+        } else if arg == "--dir" {
+            if i + 1u64 >= args.len() { return .Err("serve: missing path after --dir") }
+            dir_override = .Some(args[i + 1u64].clone())
+            i += 2
+        } else if arg == "--host" {
+            if i + 1u64 >= args.len() { return .Err("serve: missing host after --host") }
+            host_override = .Some(args[i + 1u64].clone())
+            i += 2
+        } else if arg == "--port" {
+            if i + 1u64 >= args.len() { return .Err("serve: missing port after --port") }
+            let .Some(p) = parse_u16_opt(args[i + 1u64]) else {
+                return .Err("serve: invalid port '${args[i + 1u64]}'")
+            }
+            port_override = .Some(p)
+            i += 2
+        } else if arg == "--unix" {
+            if i + 1u64 >= args.len() { return .Err("serve: missing path after --unix") }
+            unix_override = .Some(args[i + 1u64].clone())
+            i += 2
+        } else if arg == "--grpc-addr" {
+            if i + 1u64 >= args.len() { return .Err("serve: missing addr after --grpc-addr") }
+            grpc_addr_override = .Some(args[i + 1u64].clone())
+            i += 2
+        } else if arg == "--grpc-unix" {
+            if i + 1u64 >= args.len() { return .Err("serve: missing path after --grpc-unix") }
+            grpc_unix_override = .Some(args[i + 1u64].clone())
+            i += 2
+        } else if arg == "--help" || arg == "-h" {
+            return .Ok(.Help)
+        } else if arg == "--version" || arg == "-V" {
+            return .Ok(.Version)
+        } else {
+            return .Err("serve: unknown argument '$arg'")
+        }
+    }
+
+    .Ok(.Serve {
+        snapshot_path: move snapshot_path,
+        layer_paths: move layer_paths,
+        btap_path: move btap_path,
+        dir_override: move dir_override,
+        host_override: move host_override,
+        port_override,
+        unix_override: move unix_override,
+        grpc_addr_override: move grpc_addr_override,
+        grpc_unix_override: move grpc_unix_override,
+    })
+}
+
+/// Runs streaming disk-to-disk `fastload` with explicit worker thread count and scratch directory,
+/// zero 4 GiB archive limit, SIMD-0215 `LtHash` verification, and optional layers + BTAP fixture.
+pub fn run_fastload_streaming(
+    file: str,
+    out_dir: str,
+    layer_paths: [str],
+    btap_path: Option<str>,
+    threads: u64,
+    tmp_dir: Option<str>,
+) -> snapshot.StreamFastloadReport needs { std.sys.Fs, std.sys.Threads } fails { AppError } {
+    let cfg = ServerConfig.default_with_dir(out_dir)
+    let server = StateServer.open(cfg)?
+    let report = server.load_snapshot_file_with_opts(file, threads, tmp_dir)?
+    for i in 0u64..layer_paths.len() {
+        let lp = layer_paths[i]
+        let fname = std.path.file_name(lp) ?? lp
+        let layer_base = match snapshot.parse_snapshot_filename(fname) {
+            .Some(p) => p.base_slot ?? server.rpc_ctx.exact.exact_slot,
+            .None => server.rpc_ctx.exact.exact_slot,
+        }
+        let _ = server.apply_layer_file(lp, layer_base)?
+    }
+    if btap_path is .Some(bp) {
+        let _ = server.load_btap_file(bp)?
+    }
+    server.flush_all()
+    report
+}
+
+/// Runs the one-pass `fastload` command: unpacks `file` into `out_dir`, verifies SIMD-0215 `LtHash`,
+/// commits `AccountStore`, `IndexStore`, `HistoryStore` anchor, `state_meta.bin`, and `bank.bbls`.
+pub fn run_fastload(
+    file: str,
+    out_dir: str,
+) -> snapshot.SnapshotLoadReport needs { std.sys.Fs, std.sys.Threads } fails { AppError } {
+    run_fastload_with_extras(file, out_dir, [], .None)?
+}
+
+/// Runs `fastload` with optional incremental snapshot layers and optional local BTAP block fixture.
+pub fn run_fastload_with_extras(
+    file: str,
+    out_dir: str,
+    layer_paths: [str],
+    btap_path: Option<str>,
+) -> snapshot.SnapshotLoadReport needs { std.sys.Fs, std.sys.Threads } fails { AppError } {
+    let rep = run_fastload_streaming(file, out_dir, layer_paths, btap_path, DEFAULT_FASTLOAD_THREADS, .None)?
+    stream_report_to_load_report(rep)
+}
+
+priv fn usage_text() -> str {
+    "blood-state $APP_VERSION (solana-core $BLOOD_SOLANA_CORE_VERSION)\n\nUsage:\n  blood-state [serve] [--snapshot <file>] [--layer <inc.tar.zst>...] [--btap <file>]\n                      [--dir <dir>] [--host <ip>] [--port <port>]\n                      [--unix <sock>] [--grpc-addr <ip:port>] [--grpc-unix <sock>]\n  blood-state fastload --file <tar.zst> --out <dir> [--layer <inc.tar.zst>...] [--btap <file>]\n                       [--threads <n>] [--tmp <dir>]\n  blood-state health [--host <ip>] [--port <port>] [--unix <sock>]\n  blood-state --version | --help\n"
+}
+
+/// Executes a parsed `CliCommand` and returns an OS exit code (`0` on success, `1` on error).
+pub fn execute_cli(
+    cmd: CliCommand,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Threads } {
+    match cmd {
+        .Version => {
+            let _ = try std.sys.Stdio.write_out("blood-state $APP_VERSION ($BLOOD_SOLANA_CORE_VERSION)\n")
+            0u8
+        },
+        .Help => {
+            let _ = try std.sys.Stdio.write_out(usage_text())
+            0u8
+        },
+        .Fastload { file, out_dir, layer_paths, btap_path, threads, tmp_dir } => {
+            let t0_ns = std.sys.Clock.now()
+            match try run_fastload_streaming(file, out_dir, layer_paths.view_of(), btap_path, threads, tmp_dir) {
+                .Ok(report) => {
+                    let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000u64
+                    let (_, vm_hwm_kib) = read_self_proc_mem_kib()
+                    let checksum_hex = proof.encode_hex(report.lthash.checksum())
+                    let _ = try std.sys.Stdio.write_out(
+                        "fastload ok: slot=${report.slot} accounts=${report.accounts_loaded} lthash=${checksum_hex} elapsed_ms=${elapsed_ms} vm_hwm_kib=${vm_hwm_kib} peak_tmp_bytes=${report.peak_tmp_bytes} out=${out_dir}\n",
+                    )
+                    0u8
+                },
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("fastload failed: ${err.message()}")
+                    1u8
+                },
+            }
+        },
+        .Health { host, port, unix } => {
+            let env_cfg = ServerConfig.from_env()
+            let unix_path = unix ?? env_cfg.unix_socket
+            let resp_res = if !unix_path.is_empty() {
+                try http.http_unix_get(unix_path, "/state/health", [])
+            } else {
+                let h = host ?? env_cfg.host
+                let p = port ?? env_cfg.port
+                try http.http_client_get(h, p, "/state/health", [])
+            }
+            match move resp_res {
+                .Ok(resp) => {
+                    let _ = try std.sys.Stdio.write_out(resp.body.view_of())
+                    let _ = try std.sys.Stdio.write_out("\n")
+                    if resp.status == 200u16 { 0u8 } else { 1u8 }
+                },
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("health check failed: unable to reach blood-state")
+                    1u8
+                },
+            }
+        },
+        .Serve {
+            snapshot_path,
+            layer_paths,
+            btap_path,
+            dir_override,
+            host_override,
+            port_override,
+            unix_override,
+            grpc_addr_override,
+            grpc_unix_override,
+        } => {
+            let cfg = ServerConfig.from_env()
+            if dir_override is .Some(d) { cfg.state_dir = d.clone() }
+            if host_override is .Some(h) { cfg.host = h.clone() }
+            if port_override is .Some(p) { cfg.port = p }
+            if unix_override is .Some(u) { cfg.unix_socket = u.clone() }
+            if grpc_addr_override is .Some(ga) { cfg.grpc_addr = ga.clone() }
+            if grpc_unix_override is .Some(gu) { cfg.grpc_unix_socket = gu.clone() }
+
+            let env_report = match try validate_and_describe_startup_env(cfg) {
+                .Ok(rep) => move rep,
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("blood-state startup env error: ${err.message()}")
+                    return 1u8
+                },
+            }
+            for ni in 0u64..env_report.notices.len() {
+                let _ = try std.sys.Stdio.write_out("${env_report.notices[ni]}\n")
+            }
+
+            let server = match try StateServer.open(cfg) {
+                .Ok(s) => move s,
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("blood-state open failed: ${err.message()}")
+                    return 1u8
+                },
+            }
+
+            // Preload local snapshot from CLI `--snapshot` or env `SNAPSHOT_FILE` (when store empty or `SNAPSHOT_FORCE=1`).
+            let effective_snap: Option<str> = match snapshot_path {
+                .Some(sp) => .Some(sp.clone()),
+                .None => {
+                    if !server.config.snapshot_file.is_empty()
+                        && (server.rpc_ctx.store.exact_slot() == 0u64 || server.config.snapshot_force)
+                    {
+                        .Some(server.config.snapshot_file.clone())
+                    } else {
+                        .None
+                    }
+                },
+            }
+            if effective_snap is .Some(sp) {
+                match try server.load_snapshot_file(sp) {
+                    .Ok(rep) => {
+                        let _ = try std.sys.Stdio.write_out(
+                            "preloaded snapshot: slot=${rep.slot} accounts=${rep.accounts_loaded}\n",
+                        )
+                    },
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("failed loading snapshot ${sp}: ${err.message()}")
+                        return 1u8
+                    },
+                }
+            }
+
+            // Apply explicit CLI `--layer` incremental snapshots in order.
+            for li in 0u64..layer_paths.len() {
+                let lp = layer_paths[li]
+                let fname = std.path.file_name(lp) ?? lp
+                let base_s = match snapshot.parse_snapshot_filename(fname) {
+                    .Some(p) => p.base_slot ?? server.rpc_ctx.exact.exact_slot,
+                    .None => server.rpc_ctx.exact.exact_slot,
+                }
+                match try server.apply_layer_file(lp, base_s) {
+                    .Ok(lrep) => {
+                        let _ = try std.sys.Stdio.write_out(
+                            "applied layer: slot=${lrep.slot} changed=${lrep.changed_count} closed=${lrep.closed_count}\n",
+                        )
+                    },
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("failed applying --layer ${lp}: ${err.message()}")
+                        return 1u8
+                    },
+                }
+            }
+
+            // Note: local incremental layers in `SNAPSHOT_LAYER_DIR` are watched and applied
+            // asynchronously by `LayerWorker` inside `run_server_loop` so startup stays <= 1s
+            // even when an unapplied multi-million-account layer is present after `kill -9`.
+
+            // Ingest optional local `--btap` block/proof frame fixture offline.
+            if btap_path is .Some(bp) {
+                match try server.load_btap_file(bp) {
+                    .Ok(cnt) => {
+                        let _ = try std.sys.Stdio.write_out(
+                            "ingested ${cnt} BTAP frame(s) from ${bp} -> tip_slot=${server.head_slot()}\n",
+                        )
+                    },
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("failed ingesting --btap ${bp}: ${err.message()}")
+                        return 1u8
+                    },
+                }
+            }
+
+            match try run_server_loop(mut server) {
+                .Ok(_) => 0u8,
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("blood-state exited with error: ${err.message()}")
+                    1u8
+                },
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let raw_args = std.os.args()
+        match parse_cli_args(raw_args.view_of()) {
+            .Ok(cmd) => execute_cli(cmd),
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("blood-state: $msg")
+                std.sys.Stdio.eprintln(usage_text())
+                2u8
+            },
+        }
+    }
+}

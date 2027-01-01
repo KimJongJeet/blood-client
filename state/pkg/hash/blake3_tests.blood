@@ -1,0 +1,372 @@
+/// Tests for BLAKE3 + XOF, Solana SIMD-0215 `LtHash` (including real mainnet slot 487775424
+/// account vectors from `state/src/lattice.rs`), manifest scanning, GF(2) subset solver, and SIMD-0223 `bank_hash`.
+namespace hash
+
+priv fn b3t_seq_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < n {
+        out.push((i % 251).to_u8())
+        i += 1
+    }
+    out
+}
+
+priv fn b3t_key_from_b58(s: str) -> [u8; 32] {
+    let .Some(k) = b58_decode_32(s) else { assert false; return [0u8; 32] }
+    k
+}
+
+priv fn b3t_some_part(n: u16) -> LtHash {
+    let key: [u8; 32] = [7u8; 32]
+    key[0] = (n & 0xff).to_u8()
+    key[1] = (n >> 8).to_u8()
+    LtHash.hash_account(key, [9u8; 32], 1, false, b"")
+}
+
+test "blake3 matches official test vectors across empty, short, block, chunk, multi-chunk, and streaming" {
+    assert std.enc.hex_str(blake3(b"")) == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    assert std.enc.hex_str(blake3(b"abc")) == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    assert std.enc.hex_str(blake3(b3t_seq_bytes(64))) == "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"
+    assert std.enc.hex_str(blake3(b3t_seq_bytes(1024))) == "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"
+    assert std.enc.hex_str(blake3(b3t_seq_bytes(1025))) == "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"
+    assert std.enc.hex_str(blake3(b3t_seq_bytes(2048))) == "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"
+    assert std.enc.hex_str(blake3(b3t_seq_bytes(2049))) == "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"
+    assert std.enc.hex_str(blake3(b3t_seq_bytes(3072))) == "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2"
+    assert std.enc.hex_str(blake3(b3t_seq_bytes(65536))) == "68d647e619a930e7b1082f74f334b0c65a315725569bdc123f0ee11881717bfe"
+    assert std.enc.hex_str(blake3(b3t_seq_bytes(102400))) == "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085"
+
+    // Streaming update in arbitrary slice sizes tracks total_bytes, preserves state across finalize, and matches one-shot.
+    let src = b3t_seq_bytes(2049)
+    let h = Blake3.new()
+    assert h.total_bytes == 0
+    h.update(src[0..7])
+    h.update(src[7..64])
+    assert std.enc.hex_str(h.finalize()) == "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"
+    h.update(src[64..1024])
+    assert std.enc.hex_str(h.finalize()) == "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"
+    h.update(src[1024..1025])
+    h.update(src[1025..2049])
+    assert h.total_bytes == 2049
+    assert std.enc.hex_str(h.finalize()) == "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"
+
+    // finalize_xof_into agrees with blake3_xof
+    let xof_buf: [u8; 131] = [0u8; 131]
+    h.finalize_xof_into(mut xof_buf)
+    assert std.bytes.eq(xof_buf, blake3_xof(src, 131))
+}
+
+test "blake3 XOF matches official 131-byte multi-chunk vectors and 2048-byte extended output" {
+    let x2048 = blake3_xof(b3t_seq_bytes(2048), 131)
+    assert std.enc.hex_str(x2048) == "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a9a60bf80001410ec9eea6698cd537939fad4749edd484cb541aced55cd9bf54764d063f23f6f1e32e12958ba5cfeb1bf618ad094266d4fc3c968c2088f677454c288c67ba0dba337b9d91c7e1ba586dc9a5bc2d5e90c14f53a8863ac75655461cea8f9"
+
+    let x2049 = blake3_xof(b3t_seq_bytes(2049), 131)
+    assert std.enc.hex_str(x2049) == "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b687952256303096de31d71d74103403822a2e0bc1eb193e7aecc9643a76b7bbc0c9f9c52e8783aae98764ca468962b5c2ec92f0c74eb5448d519713e09413719431c802f948dd5d90425a4ecdadece9eb178d80f26efccae630734dff63340285adec2aed3b51073ad3"
+
+    let empty_xof = blake3_xof(b"", LTHASH_BYTES)
+    assert empty_xof.len() == 2048
+    assert std.enc.hex_str(empty_xof[0..32]) == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    assert std.enc.hex_str(empty_xof[2016..2048]) == "87f51bcde3ffd3ce8550cef2d13cd69ca613355acf00534264a76d1ccbfd8cec"
+
+    let abc_xof = blake3_xof(b"abc", LTHASH_BYTES)
+    assert std.enc.hex_str(abc_xof[0..32]) == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    assert std.enc.hex_str(abc_xof[2016..2048]) == "33b04a7de1f449847611f46e89d6a6d77c8c5d051536c5467b52202a9706d250"
+
+    assert blake3_xof(b"abc", 0).len() == 0
+}
+
+test "LtHash identity, 0-lamport rule, exact SIMD-0215 hashing, and real mainnet slot 487775424 accounts" {
+    let id = LtHash.identity()
+    assert std.enc.hex_str(id.checksum()) == "be2a8de3dcf46c94ce85cdc8e07ac308f4d8a95490d956c38d780fd610db0813"
+
+    let pk: [u8; 32] = [1u8; 32]
+    let owner: [u8; 32] = [2u8; 32]
+    let zero_acc = LtHash.hash_account(pk, owner, 0, true, b"dead-account-data")
+    assert zero_acc == id
+
+    let acc = LtHash.hash_account(pk, owner, 1_000_000_000, false, b"blood-lthash-test")
+    assert acc.limbs[0] == 54980 && acc.limbs[1] == 16046 && acc.limbs[2] == 19166 && acc.limbs[3] == 37091
+    assert acc.limbs[1020] == 63509 && acc.limbs[1021] == 53513 && acc.limbs[1022] == 26260 && acc.limbs[1023] == 18556
+    assert std.enc.hex_str(acc.checksum()) == "addd3b7e60d9917a05cdbaa091df6c703a48df93d35493680df494ae09e5aa99"
+
+    // Real mainnet accounts at slot 487775424 from state/src/lattice.rs
+    let real_cases = [
+        (
+            "1ygRNZpaPd1xk2Cbj4GMGR8Ne2C5UaNmUhZ5zRBayCU",
+            767_350u64,
+            "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+            "EZFYQ7S3JkzORVRniHlue7d2QQv+tphAr4Zt/qiWaS1Aq8BzXEpd2zToC5p1dN1m+EMKfv4+KME63n+Lb3jmdCXzTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgcAAAA=",
+            "64696cd4d14e12599fb67d45a4f9b9608f32dcbbc9386cda10aa2fdbb6f29fa0",
+            "86f38cf3376b2cdc297bd904c3f4d49e9e985f1b2e22379d3093cd744a501788",
+        ),
+        (
+            "1yhKZNEYjspYSXJEW6eLf6P2PW9vNvpxfBjDdvt6V6U",
+            5_898_447u64,
+            "11111111111111111111111111111111",
+            "",
+            "364bdea4e87e9b1a71b439679a7d9645fa5c0a1c6b2d7b51a27853825ca2044a",
+            "e1a4e06ddc47b28d32688eb9b4b5de0adb9c6ad59dc86dbd6a71189c5dba1288",
+        ),
+        (
+            "BBDW5FAKxrdWhBzU2zBvFC8cuiG1mYrtS5H9Gv6X4Y6b",
+            329_039_495_452u64,
+            "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "BpuIV/6rgYT7aH9jRhjANdrEOdwa6ztVmKDwAAAAAAFnT1KyQbhemRnGp3SffAi/cYCGABbI4T2gxStlqPPl1fG9PJxMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQEAAAArgwsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "c7acb9bf5e69f388adf3221eb682375c9bdbe036ad9d8006f39019676719497b",
+            "b3fc45f56edf7f19e96057d6892a0f732398e10ddb2ad4885fb3c6c1edc97e94",
+        ),
+        (
+            "SysvarC1ock11111111111111111111111111111111",
+            1_169_280u64,
+            "Sysvar1111111111111111111111111111111111111",
+            "gN8SHQAAAADwwDRrAAAAAGkEAAAAAAAAagQAAAAAAACJ6TRrAAAAAA==",
+            "40cc556d4b57dd6ebae44e509d39bb79254ef44c62c1df3511580056aeb1fd46",
+            "0cd82ccf70003b771e8f434b830dd5197a73577e505e8c895033835ae47daf58",
+        ),
+    ]
+    for (addr_s, lamports, owner_s, b64_data, first_hex, last_hex) in real_cases {
+        let data = std.enc.base64_decode_vec(std.bytes.of_str(b64_data), std.enc.Base64.Standard)?
+        let h = LtHash.hash_account(b3t_key_from_b58(addr_s), b3t_key_from_b58(owner_s), lamports, false, data)
+        let raw = h.to_bytes()
+        assert raw.len() == 2048
+        assert std.enc.hex_str(raw[0..32]) == first_hex
+        assert std.enc.hex_str(raw[2016..2048]) == last_hex
+        assert LtHash.hash_account(b3t_key_from_b58(addr_s), b3t_key_from_b58(owner_s), 0, false, data) == id
+    }
+}
+
+test "LtHash serialization, homomorphic ops, wraparound, manifest scan, GF(2) solver, and SIMD-0223 bank_hash" {
+    let a = LtHash.hash_account([1u8; 32], [0u8; 32], 5000, false, b"account-a")
+    let b = LtHash.hash_account([2u8; 32], [3u8; 32], 999999, true, b3t_seq_bytes(1500))
+    let c = LtHash.hash_account([3u8; 32], [4u8; 32], 42, false, b"")
+
+    // Commutativity and invertibility
+    let ab = LtHash.identity()
+    ab.mix_in(a)
+    ab.mix_in(b)
+    let ba = LtHash.identity()
+    ba.mix_in(b)
+    ba.mix_in(a)
+    assert ab == ba && std.bytes.eq(ab.checksum(), ba.checksum())
+    assert ab.name() == ba.name() && ab.name().len() >= 32 && ab.name().len() <= 44
+
+    ab.mix_out(a)
+    assert ab == b
+
+    let all = LtHash.identity()
+    all.mix_in(a)
+    all.mix_in(b)
+    all.mix_in(c)
+    all.mix_out(b)
+    all.mix_out(a)
+    assert all == c
+    all.mix_out(c)
+    assert all == LtHash.identity()
+
+    // u16 wraparound at 65535 + 1 == 0 and 0 - 1 == 65535
+    let edge = LtHash { limbs: [65535u16; 1024] }
+    let one = LtHash { limbs: [1u16; 1024] }
+    edge.mix_in(one)
+    assert edge == LtHash.identity()
+    edge.mix_out(one)
+    assert edge.limbs[0] == 65535 && edge.limbs[1023] == 65535
+
+    // from_bytes / to_bytes roundtrip and invalid length rejection (0, 2047, 2049)
+    let raw = b.to_bytes()
+    let decoded = LtHash.from_bytes(raw)?
+    assert decoded == b
+    let bad_empty: Result<LtHash, HashError> = try { .Ok(LtHash.from_bytes([])?) } catch { e => .Err(e) }
+    assert bad_empty is .Err(.InvalidInput { msg: _ })
+    let bad_short: Result<LtHash, HashError> = try { .Ok(LtHash.from_bytes(Vec.filled<u8>(2047, 0))?) } catch { e => .Err(e) }
+    assert bad_short is .Err(.InvalidInput { msg: _ })
+    let bad_long: Result<LtHash, HashError> = try { .Ok(LtHash.from_bytes(Vec.filled<u8>(2049, 0))?) } catch { e => .Err(e) }
+    assert bad_long is .Err(.InvalidInput { msg: _ })
+
+    // add_account / sub_account helpers and canonical base58 leading-zero round-trips
+    let mut_acc = LtHash.identity()
+    mut_acc.add_account([4u8; 32], [9u8; 32], 7, true, b"data")
+    assert mut_acc != LtHash.identity()
+    mut_acc.sub_account([4u8; 32], [9u8; 32], 7, true, b"data")
+    assert mut_acc == LtHash.identity()
+
+    let z32: [u8; 32] = [0u8; 32]
+    let lead3: [u8; 32] = [0u8; 32]
+    lead3[3] = 1; lead3[31] = 0xfe
+    let max32: [u8; 32] = [0xffu8; 32]
+    assert b58_decode_32(b58_encode_bytes(z32)) == .Some(z32)
+    assert b58_decode_32(b58_encode_bytes(lead3)) == .Some(lead3)
+    assert b58_decode_32(b58_encode_bytes(max32)) == .Some(max32)
+    // Shortened 31-byte base58 string with leading zero omitted MUST be rejected
+    let short31 = b58_encode_bytes(lead3[1..32])
+    assert b58_decode_32(short31) is .None
+
+    // Manifest scan by base58 name (matching state/src/lattice.rs)
+    let sum = b3t_some_part(5)
+    let sum_name = sum.name()
+    let other_name = b3t_some_part(6).name()
+    let sum_bytes = sum.to_bytes()
+    for behind in [0u64, 1, 33, 700] {
+        let manifest: Vec<u8> = Vec.filled<u8>(20_000, 3)
+        manifest.push_bytes(sum_bytes)
+        manifest.push_bytes(Vec.filled<u8>(behind, 1))
+        let .Some(found_m) = LtHash.in_manifest(manifest, sum_name) else { assert false; return }
+        assert found_m == sum
+        assert LtHash.in_manifest(manifest, other_name) is .None
+    }
+    assert LtHash.in_manifest([1u8, 2, 3], sum_name) is .None
+    assert LtHash.in_manifest(sum_bytes, "no hash") is .None
+
+    // GF(2) subset identification (lthash_which_add_up)
+    let parts: Vec<LtHash> = Vec.with_capacity<LtHash>(120)
+    for i in 0u64..120 { parts.push(b3t_some_part(i.to_u16())) }
+    let wanted: Vec<u64> = []
+    let target = LtHash.identity()
+    for i in 0u64..120 {
+        if i % 3 == 1 || i % 17 == 0 {
+            wanted.push(i)
+            target.mix_in(parts[i])
+        }
+    }
+    let .Some(found) = lthash_which_add_up(target, parts) else { assert false; return }
+    assert found.len() == wanted.len()
+    for i in 0..wanted.len() { assert found[i] == wanted[i] }
+    assert lthash_which_add_up(LtHash.identity(), parts) == .Some([])
+    target.mix_in(b3t_some_part(900))
+    assert lthash_which_add_up(target, parts) is .None
+
+    // SIMD-0223 bank_hash exact vector
+    let parent: [u8; 32] = [0x11u8; 32]
+    let last_bh: [u8; 32] = [0x22u8; 32]
+    let acc = LtHash.hash_account([1u8; 32], [2u8; 32], 1_000_000_000, false, b"blood-lthash-test")
+    let bh = bank_hash_simd0223(parent, 42, last_bh, acc)
+    assert std.enc.hex_str(bh) == "0a90bc0dbb182c2c5bf301102fcbbebc79f042a14e20ead775588dcf2cc1e072"
+    assert !std.bytes.eq(bank_hash_simd0223(parent, 43, last_bh, acc), bh)
+    assert !std.bytes.eq(bank_hash_simd0223(parent, 42, last_bh, LtHash.identity()), bh)
+}
+
+priv fn b3t_reference_lthash_account(pubkey: [u8; 32], owner: [u8; 32], lamports: u64, executable: bool, data: [u8]) -> LtHash {
+    if lamports == 0 { return LtHash.identity() }
+    let hasher = std.hash.Blake3.new()
+    let lam: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut lam, 0, lamports)
+    hasher.update(lam)
+    hasher.update(data)
+    let exec: [u8; 1] = [if executable { 1u8 } else { 0u8 }]
+    hasher.update(exec)
+    hasher.update(owner)
+    hasher.update(pubkey)
+    let raw: [u8; 2048] = [0u8; 2048]
+    hasher.finish_into(mut raw)
+    let limbs: [u16; 1024] = [0u16; 1024]
+    for i in 0u64..LTHASH_LIMBS {
+        limbs[i] = std.bytes.load_u16_le(raw, 2 * i)
+    }
+    LtHash { limbs }
+}
+
+priv fn b3t_reference_mix_in(mut h: LtHash, other: LtHash) {
+    for i in 0u64..LTHASH_LIMBS {
+        h.limbs[i] = h.limbs[i].wrapping_add(other.limbs[i])
+    }
+}
+
+priv fn b3t_reference_mix_out(mut h: LtHash, other: LtHash) {
+    for i in 0u64..LTHASH_LIMBS {
+        h.limbs[i] = h.limbs[i].wrapping_sub(other.limbs[i])
+    }
+}
+
+test "SIMD LtHash bit-for-bit parity with std.hash.Blake3 scalar reference across all chunk and subtree boundaries" {
+    let lengths: Vec<u64> = [
+        0, 1, 7, 55, 56, 63, 64, 65, 165, 512,
+        950, 951, 952, 953, 1014, 1015, 1016, 1017, 1024,
+        1975, 1976, 1977, 2040, 2041, 4096,
+        8119, 8120, 8121, 8183, 8184, 8185,
+        9143, 9144, 9145, 16375, 16376, 16377, 16384, 24568, 32768, 65536,
+    ]
+    let acc_simd = LtHash.identity()
+    let acc_ref = LtHash.identity()
+    let owner: [u8; 32] = [0x3Cu8; 32]
+    let pk: [u8; 32] = [0xA5u8; 32]
+
+    for idx in 0u64..lengths.len() {
+        let dlen = lengths[idx]
+        pk[0] = (idx & 0xff).to_u8()
+        pk[31] = ((dlen * 7) & 0xff).to_u8()
+        owner[0] = ((idx * 13) & 0xff).to_u8()
+        let data = b3t_seq_bytes(dlen)
+        let lamports = 1_000_000u64 + dlen * 17 + idx
+        let exec = (idx & 1) == 1
+
+        let h_fast = LtHash.hash_account(pk, owner, lamports, exec, data)
+        let h_ref = b3t_reference_lthash_account(pk, owner, lamports, exec, data)
+        assert h_fast == h_ref
+        assert std.bytes.eq(h_fast.to_bytes(), h_ref.to_bytes())
+        assert std.bytes.eq(h_fast.checksum(), h_ref.checksum())
+        assert LtHash.from_bytes(h_fast.to_bytes())? == h_ref
+
+        // Direct add_account must match scalar mix_in(reference)
+        acc_simd.add_account(pk, owner, lamports, exec, data)
+        b3t_reference_mix_in(mut acc_ref, h_ref)
+        assert acc_simd == acc_ref
+
+        // SIMD mix_in / mix_out must match scalar wrapping add/sub
+        let m_fast = LtHash.identity()
+        m_fast.mix_in(acc_simd)
+        let m_ref = LtHash.identity()
+        b3t_reference_mix_in(mut m_ref, acc_ref)
+        assert m_fast == m_ref
+        m_fast.mix_in(h_fast)
+        b3t_reference_mix_in(mut m_ref, h_ref)
+        assert m_fast == m_ref
+        m_fast.mix_out(h_fast)
+        b3t_reference_mix_out(mut m_ref, h_ref)
+        assert m_fast == m_ref && m_fast == acc_simd
+    }
+
+    // Remove every account in reverse order via sub_account and verify return to identity
+    let k = lengths.len()
+    while k > 0 {
+        k -= 1
+        let dlen = lengths[k]
+        pk[0] = (k & 0xff).to_u8()
+        pk[31] = ((dlen * 7) & 0xff).to_u8()
+        owner[0] = ((k * 13) & 0xff).to_u8()
+        let data = b3t_seq_bytes(dlen)
+        let lamports = 1_000_000u64 + dlen * 17 + k
+        let exec = (k & 1) == 1
+        acc_simd.sub_account(pk, owner, lamports, exec, data)
+    }
+    assert acc_simd == LtHash.identity()
+}
+
+test "LtHash.add_account release throughput benchmark" {
+    provide { std.sys.Host } {
+        let data: Vec<u8> = Vec.filled<u8>(165, 0x33u8)
+        let owner: [u8; 32] = [0x22u8; 32]
+        let pk: [u8; 32] = [0x11u8; 32]
+        let count: u64 = 100_000
+
+        // Warmup
+        let warm = LtHash.identity()
+        for i in 0u64..1000 {
+            pk[0] = (i & 0xff).to_u8()
+            warm.add_account(pk, owner, 1_000_000 + i, false, data)
+        }
+        assert warm != LtHash.identity()
+
+        let t0 = std.perf.now_ns()
+        let acc = LtHash.identity()
+        for i in 0u64..count {
+            pk[0] = (i & 0xff).to_u8()
+            pk[1] = ((i >> 8) & 0xff).to_u8()
+            pk[2] = ((i >> 16) & 0xff).to_u8()
+            acc.add_account(pk, owner, 2_039_280 + i, false, data)
+        }
+        let elapsed_ns = std.perf.now_ns() - t0
+        let safe_ns = if elapsed_ns == 0 { 1 } else { elapsed_ns }
+        let accts_per_sec = (count * 1_000_000_000) / safe_ns
+        assert acc != LtHash.identity()
+        std.sys.Stdio.eprintln("THROUGHPUT LtHash.add_account (165B token acct, N=${count}): ${elapsed_ns / 1_000_000} ms (${accts_per_sec} accounts/sec)")
+    }
+}

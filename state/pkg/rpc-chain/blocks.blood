@@ -1,0 +1,885 @@
+/// Block RPC methods: `getBlock`, `getBlocks`, `getBlocksWithLimit`, `getBlockTime`,
+/// `getBlockCommitment`, `getBlockProduction`, and `getRecentPerformanceSamples`.
+namespace rpc_chain
+
+priv const GENESIS_TIME: i64 = 1_584_368_940
+priv const SAMPLES_MAX: u64 = 720
+priv const SAMPLE_SECS: i64 = 60
+priv const SAMPLE_SLOTS: u64 = 16_384
+priv const BLOCK_DETAILS_ALLOWED: [str; 4] = ["full", "signatures", "accounts", "none"]
+
+priv struct BlockForm {
+    commitment: CommitmentLevel
+    details: str
+    transactions: TxForm
+}
+
+priv fn BlockForm.read(params: codec.JsonValue) -> BlockForm fails { ChainRpcError } {
+    let commitment = commitment_param(params, 1)?
+    let config = json_at_cloned(params, 1)
+    let details = word_param(
+        match config { .Some(c) => .Some(json_clone(c)), .None => .None },
+        "transactionDetails",
+        "full",
+        BLOCK_DETAILS_ALLOWED,
+    )?
+    // Optional `rewards` boolean is accepted if present, rejected if wrong type.
+    let _ = parse_bool_option(
+        match config { .Some(c) => .Some(json_clone(c)), .None => .None },
+        "rewards",
+        false,
+    )?
+    let transactions = TxForm.read(config)?
+    BlockForm { commitment, details, transactions }
+}
+
+pub fn block_not_available_err(slot: u64) -> ChainRpcError {
+    ChainRpcError.new(ERR_BLOCK_NOT_AVAILABLE, "Block not available for slot ${slot}")
+}
+
+pub fn block_hole_err(first: u64, last: u64) -> ChainRpcError {
+    let eff_last = if last >= first { last } else { first }
+    ChainRpcError {
+        code: ERR_BLOCK_NOT_AVAILABLE,
+        message: "Block not available for slot ${first}",
+        data: .Some(missing_slots_json(first, eff_last)),
+    }
+}
+
+/// Maps a missing canonical slot to the exact Solana error code (`-32007`, `-32001`, or `-32004`).
+pub fn no_block_err(hist: history.HistoryStore, slot: u64) -> ChainRpcError {
+    match hist.slot_state(slot) {
+        .Skipped => ChainRpcError.new(
+            ERR_SLOT_SKIPPED,
+            "Slot ${slot} was skipped, or missing due to ledger jump to recent snapshot",
+        ),
+        .CleanedUp => ChainRpcError.new(
+            ERR_BLOCK_CLEANED_UP,
+            "Block ${slot} cleaned up, does not exist on node. First available block: ${hist.first_available_slot()}",
+        ),
+        .Missing | .Recorded => block_not_available_err(slot),
+    }
+}
+
+/// Computes `lastMissingSlot` for a hole starting at `first` within `[start, end]`.
+priv fn compute_hole_end(
+    mut hist: history.HistoryStore,
+    first: u64,
+    end: u64,
+) -> u64 needs { std.sys.Fs } {
+    if find_canonical_slot_above(hist, first) is .Some(next_slot) {
+        if hist.parent_slot_at(next_slot) is .Some(ps) {
+            let cap1 = if next_slot > 0 { next_slot - 1 } else { 0 }
+            let cap = std.num.min(ps, std.num.min(cap1, end))
+            return if cap >= first { cap } else { first }
+        }
+    }
+    if end >= first { end } else { first }
+}
+
+priv fn blocks_between_slots(
+    mut hist: history.HistoryStore,
+    from: u64,
+    to: u64,
+    limit: u64,
+) -> Vec<u64> needs { std.sys.Fs } fails { ChainRpcError } {
+    if limit == 0 {
+        return []
+    }
+    let first = hist.first_available_slot()
+    if first == 0 && hist.tip_slot() == 0 && (hist.blockhash_at(0) is .None) {
+        return []
+    }
+    let start = std.num.max(from, first)
+    if start > to {
+        return []
+    }
+    try {
+        hist.blocks_in_range(start, to, limit)?
+    } catch {
+        history.HistoryError.VolumeGap { missing_from } => {
+            let last = compute_hole_end(mut hist, missing_from, to)
+            fail block_hole_err(missing_from, last)
+        },
+        e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+    }
+}
+
+// ============================================================================
+// `getBlock`
+// ============================================================================
+
+priv fn build_block_header_fields(
+    slot: u64,
+    blk: history.StoredBlockRecord,
+    hist: history.HistoryStore,
+) -> Vec<(str, codec.JsonValue)> {
+    // Parent blockhash: ONLY from recorded canonical parent (`parent_slot < slot`), else zero hash (`1111...1111`).
+    // Never leak unverified `blk.parent_blockhash` when parent block is missing (`state/src/rpc/blocks.rs`).
+    let prev_bh: codec.Key = if blk.parent_slot < slot {
+        hist.blockhash_at(blk.parent_slot) ?? codec.Key.zero()
+    } else {
+        codec.Key.zero()
+    }
+
+    let bh_opt = hist.block_height_at(slot)
+    let bt_val: codec.JsonValue = match blk.block_time {
+        .Some(t) => if t > 0 { .Int(t) } else { .Null },
+        .None => .Null,
+    }
+
+    // Rewards are not recorded, so the `rewards` field is omitted per `docs/rpc.md` Section 4.
+    [
+        ("blockHeight", json_opt_u64(bh_opt)),
+        ("blockTime", move bt_val),
+        ("blockhash", .Str(codec.key_to_base58(blk.blockhash))),
+        ("parentSlot", .Uint(blk.parent_slot)),
+        ("previousBlockhash", .Str(codec.key_to_base58(prev_bh))),
+    ]
+}
+
+pub fn rpc_get_block(
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> ChainRpcOutcome needs { std.sys.Fs } fails { ChainRpcError } {
+    let slot = slot_param(params, 0, "slot must be a non-negative integer")?
+    let form = BlockForm.read(params)?
+
+    if form.commitment == .Finalized {
+        let finalized = chain_slot_for(.Finalized, hist, exact, bank_state, ctx)
+        if slot > finalized {
+            fail block_not_available_err(slot)
+        }
+    }
+
+    let blk_opt = try { hist.get_block(slot)? } catch {
+        e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+    }
+    let .Some(blk) = blk_opt else {
+        fail no_block_err(hist, slot)
+    }
+
+    let fields = build_block_header_fields(slot, blk, hist)
+    let blood_note: Option<codec.JsonValue> = .None
+
+    if form.details == "none" {
+        // Nothing extra added.
+    } else if form.details == "signatures" {
+        let sigs_arr: Vec<codec.JsonValue> = Vec.with_capacity(blk.txs.len())
+        for tx in blk.txs {
+            sigs_arr.push(.Str(codec.sig_to_base58(tx.signature)))
+        }
+        fields.push(("signatures", .Array(move sigs_arr)))
+    } else {
+        let txs_arr: Vec<codec.JsonValue> = Vec.with_capacity(blk.txs.len())
+        let alt_cache: Map<codec.Key, Option<Vec<codec.Key>>> = Map.new()
+        let known_balances: u64 = 0
+        let (tx_results, tx_effects, checked_window) = resolve_block_txs_with_first_word(
+            ctx,
+            mut hist,
+            form.commitment,
+            slot,
+            blk.parent_slot,
+            blk.blockhash,
+            blk.txs.view_of(),
+        )
+        for i in 0u64..blk.txs.len() {
+            let tx = blk.txs[i]
+            let res_state = tx_results[i]
+            let eff_opt = tx_effects[i]
+            let written = if form.details == "accounts" {
+                write_tx_accounts_cached(form.transactions, tx, res_state, eff_opt, store, hist, mut alt_cache)?
+            } else {
+                write_tx_full_cached(form.transactions, tx, res_state, eff_opt, store, hist, mut alt_cache)?
+            }
+            if written.get_field_view("meta") is .Some(m) {
+                if meta_has_balances(m) {
+                    known_balances += 1
+                }
+            }
+            txs_arr.push(move written)
+        }
+        fields.push(("transactions", .Array(move txs_arr)))
+        blood_note = build_engine_note(known_balances, checked_window)
+    }
+
+    ChainRpcOutcome {
+        result: .Object(move fields),
+        blood: move blood_note,
+    }
+}
+
+pub fn rpc_get_block_view(
+    params: codec.JsonValue,
+    acct_view: accounts.AccountSnapshotView,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> ChainRpcOutcome needs { std.sys.Fs } fails { ChainRpcError } {
+    let slot = slot_param(params, 0, "slot must be a non-negative integer")?
+    let form = BlockForm.read(params)?
+
+    if form.commitment == .Finalized {
+        let finalized = chain_slot_for(.Finalized, hist, exact, bank_state, ctx)
+        if slot > finalized {
+            fail block_not_available_err(slot)
+        }
+    }
+
+    let blk_opt = try { hist.get_block(slot)? } catch {
+        e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+    }
+    let .Some(blk) = blk_opt else {
+        fail no_block_err(hist, slot)
+    }
+
+    let fields = build_block_header_fields(slot, blk, hist)
+    let blood_note: Option<codec.JsonValue> = .None
+
+    if form.details == "none" {
+        // Nothing extra added.
+    } else if form.details == "signatures" {
+        let sigs_arr: Vec<codec.JsonValue> = Vec.with_capacity(blk.txs.len())
+        for tx in blk.txs {
+            sigs_arr.push(.Str(codec.sig_to_base58(tx.signature)))
+        }
+        fields.push(("signatures", .Array(move sigs_arr)))
+    } else {
+        let txs_arr: Vec<codec.JsonValue> = Vec.with_capacity(blk.txs.len())
+        let alt_cache: Map<codec.Key, Option<Vec<codec.Key>>> = Map.new()
+        let known_balances: u64 = 0
+        let (tx_results, tx_effects, checked_window) = resolve_block_txs_with_first_word(
+            ctx,
+            mut hist,
+            form.commitment,
+            slot,
+            blk.parent_slot,
+            blk.blockhash,
+            blk.txs.view_of(),
+        )
+        for i in 0u64..blk.txs.len() {
+            let tx = blk.txs[i]
+            let res_state = tx_results[i]
+            let eff_opt = tx_effects[i]
+            let written = if form.details == "accounts" {
+                write_tx_accounts_view_cached(form.transactions, tx, res_state, eff_opt, acct_view, hist, mut alt_cache)?
+            } else {
+                write_tx_full_view_cached(form.transactions, tx, res_state, eff_opt, acct_view, hist, mut alt_cache)?
+            }
+            if written.get_field_view("meta") is .Some(m) {
+                if meta_has_balances(m) {
+                    known_balances += 1
+                }
+            }
+            txs_arr.push(move written)
+        }
+        fields.push(("transactions", .Array(move txs_arr)))
+        blood_note = build_engine_note(known_balances, checked_window)
+    }
+
+    ChainRpcOutcome {
+        result: .Object(move fields),
+        blood: move blood_note,
+    }
+}
+
+/// Snapshot of block + results + effects + closed ALTs collected briefly under `hist_lock`,
+/// allowing full JSON formatting of all 1,000+ transactions to run 100% off `hist_lock`.
+pub struct BlockViewSnapshot {
+    pub slot: u64
+    priv form: BlockForm
+    priv blk: history.StoredBlockRecord
+    priv prev_bh: codec.Key
+    priv block_height: Option<u64>
+    priv tx_results: Vec<history.TxResultState>
+    priv tx_effects: Vec<Option<history.TxEffect>>
+    priv checked_window: Option<(u64, u64)>
+}
+
+/// The address tables that the transactions of the block name, each of them once. None if the answer does not show their accounts.
+pub fn BlockViewSnapshot.tables(snap: BlockViewSnapshot) -> Vec<codec.Key> {
+    let out: Vec<codec.Key> = []
+    if snap.form.details == "none" || snap.form.details == "signatures" { return out }
+    let seen: Map<codec.Key, bool> = Map.new()
+    for i in 0u64..snap.blk.txs.len() {
+        let .Ok(ptx) = try codec.parse_transaction(snap.blk.txs[i].raw_tx.view_of()) else { continue }
+        for n in 0u64..ptx.address_table_lookups.len() {
+            let table = ptx.address_table_lookups[n].account_key
+            if seen.contains(table) { continue }
+            seen.insert(table, true)
+            out.push(table)
+        }
+    }
+    out
+}
+
+/// Captures `getBlock` inputs in `< 0.5 ms` under `hist_lock` (zero tx parsing or JSON encoding).
+pub fn prepare_get_block_view_snapshot(
+    params: codec.JsonValue,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> BlockViewSnapshot needs { std.sys.Fs } fails { ChainRpcError } {
+    let slot = slot_param(params, 0, "slot must be a non-negative integer")?
+    let form = BlockForm.read(params)?
+
+    if form.commitment == .Finalized {
+        let finalized = chain_slot_for(.Finalized, hist, exact, bank_state, ctx)
+        if slot > finalized {
+            fail block_not_available_err(slot)
+        }
+    }
+
+    let blk_opt = try { hist.get_block(slot)? } catch {
+        e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+    }
+    let .Some(blk) = blk_opt else {
+        fail no_block_err(hist, slot)
+    }
+
+    let prev_bh: codec.Key = if blk.parent_slot < slot {
+        hist.blockhash_at(blk.parent_slot) ?? codec.Key.zero()
+    } else {
+        codec.Key.zero()
+    }
+    let block_height = hist.block_height_at(slot)
+
+    let tx_results: Vec<history.TxResultState> = []
+    let tx_effects: Vec<Option<history.TxEffect>> = []
+    let checked_window: Option<(u64, u64)> = .Some((blk.parent_slot, slot))
+
+    if form.details != "none" && form.details != "signatures" {
+        let (rs, ef, cw) = resolve_block_txs_with_first_word(
+            ctx,
+            mut hist,
+            form.commitment,
+            slot,
+            blk.parent_slot,
+            blk.blockhash,
+            blk.txs.view_of(),
+        )
+        tx_results = move rs
+        tx_effects = move ef
+        checked_window = cw
+    }
+
+    BlockViewSnapshot {
+        slot,
+        form: move form,
+        blk: move blk,
+        prev_bh,
+        block_height,
+        tx_results: move tx_results,
+        tx_effects: move tx_effects,
+        checked_window,
+    }
+}
+
+/// Formats a `BlockViewSnapshot` into the exact `getBlock` JSON response 100% off `hist_lock`.
+/// `closed_alts`: those of its tables that are closed (`BlockViewSnapshot.tables`).
+pub fn format_get_block_view_offlock(
+    snap: BlockViewSnapshot,
+    closed_alts: Map<codec.Key, Vec<codec.Key>>,
+    acct_view: accounts.AccountSnapshotView,
+) -> ChainRpcOutcome needs { std.sys.Fs } fails { ChainRpcError } {
+    let slot = snap.slot
+    let form = snap.form
+    let blk = snap.blk
+    let bt_val: codec.JsonValue = match blk.block_time {
+        .Some(t) => if t > 0 { .Int(t) } else { .Null },
+        .None => .Null,
+    }
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("blockHeight", json_opt_u64(snap.block_height)),
+        ("blockTime", move bt_val),
+        ("blockhash", .Str(codec.key_to_base58(blk.blockhash))),
+        ("parentSlot", .Uint(blk.parent_slot)),
+        ("previousBlockhash", .Str(codec.key_to_base58(snap.prev_bh))),
+    ]
+    let blood_note: Option<codec.JsonValue> = .None
+
+    if form.details == "none" {
+        // Nothing extra added.
+    } else if form.details == "signatures" {
+        let sigs_arr: Vec<codec.JsonValue> = Vec.with_capacity(blk.txs.len())
+        for tx in blk.txs {
+            sigs_arr.push(.Str(codec.sig_to_base58(tx.signature)))
+        }
+        fields.push(("signatures", .Array(move sigs_arr)))
+    } else {
+        let txs_arr: Vec<codec.JsonValue> = Vec.with_capacity(blk.txs.len())
+        let alt_cache: Map<codec.Key, Option<Vec<codec.Key>>> = Map.new()
+        let known_balances: u64 = 0
+        for i in 0u64..blk.txs.len() {
+            let tx = blk.txs[i]
+            let res_state = snap.tx_results[i]
+            let eff_opt = snap.tx_effects[i]
+            let written = if form.details == "accounts" {
+                write_tx_accounts_view_from_closed_alts(form.transactions, tx, res_state, eff_opt, acct_view, closed_alts, mut alt_cache)?
+            } else {
+                write_tx_full_view_from_closed_alts(form.transactions, tx, res_state, eff_opt, acct_view, closed_alts, mut alt_cache)?
+            }
+            if written.get_field_view("meta") is .Some(m) {
+                if meta_has_balances(m) {
+                    known_balances += 1
+                }
+            }
+            txs_arr.push(move written)
+        }
+        fields.push(("transactions", .Array(move txs_arr)))
+        blood_note = build_engine_note(known_balances, snap.checked_window)
+    }
+
+    ChainRpcOutcome {
+        result: .Object(move fields),
+        blood: move blood_note,
+    }
+}
+
+// ============================================================================
+// `getBlockTime`
+// ============================================================================
+
+pub fn rpc_get_block_time(
+    params: codec.JsonValue,
+    mut hist: history.HistoryStore,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let slot = slot_param(params, 0, "slot must be a non-negative integer")?
+    match hist.block_meta_at(slot) {
+        .Some((_, _, bt_opt)) => match bt_opt {
+            .Some(t) => if t > 0 { .Int(t) } else { .Null },
+            .None => .Null,
+        },
+        .None => {
+            if slot == 0 {
+                .Int(GENESIS_TIME)
+            } else {
+                fail no_block_err(hist, slot)
+            }
+        },
+    }
+}
+
+// ============================================================================
+// `getBlocks` & `getBlocksWithLimit`
+// ============================================================================
+
+pub fn rpc_get_blocks(
+    params: codec.JsonValue,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let start = slot_param(params, 0, "startSlot must be a non-negative integer")?
+    let end_opt: Option<u64> = .None
+    let cfg_idx: u64 = 2
+
+    match json_at_cloned(params, 1) {
+        .None => {},
+        .Some(.Null) => {},
+        .Some(.Object(_)) => {
+            if json_at_cloned(params, 2) is .Some(more) {
+                if !(more is .Null) {
+                    fail ChainRpcError.params("Unexpected parameter after config object")
+                }
+            }
+            cfg_idx = 1
+        },
+        .Some(v) => {
+            let .Some(e) = v.as_u64() else {
+                fail ChainRpcError.params("endSlot must be a non-negative integer or config object")
+            }
+            end_opt = .Some(e)
+        },
+    }
+
+    if end_opt is .Some(e) {
+        if e.saturating_sub(start) > MAX_GET_BLOCKS_RANGE {
+            fail ChainRpcError.params("Slot range too large; max ${MAX_GET_BLOCKS_RANGE}")
+        }
+    }
+
+    let commitment = commitment_param(params, cfg_idx)?
+    let min_cs = parse_min_context_slot_from_config(json_at_cloned(params, cfg_idx))?
+    let tip_at = chain_slot_for(commitment, hist, exact, bank_state, ctx)
+    let _ = (AnswerSlot { slot: tip_at, finalized: commitment == .Finalized, min_context_slot: min_cs }).check()?
+
+    let raw_end = end_opt ?? start.saturating_add(MAX_GET_BLOCKS_RANGE)
+    let end = std.num.min(raw_end, tip_at)
+
+    let slots = blocks_between_slots(mut hist, start, end, MAX_GET_BLOCKS_RANGE + 1)?
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(slots.len())
+    for s in slots {
+        out.push(.Uint(s))
+    }
+    .Array(move out)
+}
+
+pub fn rpc_get_blocks_with_limit(
+    params: codec.JsonValue,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let start = slot_param(params, 0, "startSlot must be a non-negative integer")?
+    let limit = slot_param(params, 1, "limit must be a non-negative integer")?
+    if limit > MAX_GET_BLOCKS_RANGE {
+        fail ChainRpcError.params("Limit too large; max ${MAX_GET_BLOCKS_RANGE}")
+    }
+    let commitment = commitment_param(params, 2)?
+    let min_cs = parse_min_context_slot_from_config(json_at_cloned(params, 2))?
+    let tip_at = chain_slot_for(commitment, hist, exact, bank_state, ctx)
+    let _ = (AnswerSlot { slot: tip_at, finalized: commitment == .Finalized, min_context_slot: min_cs }).check()?
+
+    let slots = blocks_between_slots(mut hist, start, tip_at, limit)?
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(slots.len())
+    for s in slots {
+        out.push(.Uint(s))
+    }
+    .Array(move out)
+}
+
+// ============================================================================
+// `getRecentPerformanceSamples`
+// ============================================================================
+
+priv fn div_euclid_60(t: i64) -> i64 {
+    if t >= 0 {
+        t / SAMPLE_SECS
+    } else {
+        (t - (SAMPLE_SECS - 1)) / SAMPLE_SECS
+    }
+}
+
+/// Computes whole-minute performance samples from recorded blocks, newest first.
+/// Any minute with a missing block hole is refused/omitted rather than guessed (`blocks.rs`).
+pub fn rpc_get_recent_performance_samples(
+    params: codec.JsonValue,
+    mut hist: history.HistoryStore,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let limit: u64 = match json_at_cloned(params, 0) {
+        .None => SAMPLES_MAX,
+        .Some(.Null) => SAMPLES_MAX,
+        .Some(v) => {
+            let .Some(n) = v.as_u64() else {
+                fail ChainRpcError.params("Invalid limit; max ${SAMPLES_MAX}")
+            }
+            if n > SAMPLES_MAX {
+                fail ChainRpcError.params("Invalid limit; max ${SAMPLES_MAX}")
+            }
+            n
+        },
+    }
+
+    let first = hist.first_available_slot()
+    let tip = hist.tip_slot()
+    if tip == 0 || limit == 0 {
+        return .Array([])
+    }
+
+    let out: Vec<codec.JsonValue> = []
+    let has_later = false
+    let later_parent: u64 = 0
+    let later_minute: i64 = 0
+    let oldest_minute: i64 = 0
+
+    let has_counted = false
+    let counted_last_slot: u64 = 0
+    let counted_txs: u64 = 0
+    let counted_voteless = true
+
+    let cur_slot = tip
+    let steps: u64 = 0
+    let max_steps: u64 = SAMPLES_MAX * 1_024
+    let blocks_seen: u64 = 0
+    let max_blocks_seen: u64 = SAMPLES_MAX * 512
+
+    while cur_slot >= first && steps < max_steps && blocks_seen < max_blocks_seen && out.len() < limit {
+        if hist.blockhash_at(cur_slot) is .Some(_) {
+            if hist.block_row_at(cur_slot) is .Some(blk) {
+                blocks_seen += 1
+                let bt = blk.block_time_opt() ?? 0i64
+                let raw_min = div_euclid_60(bt)
+                if !has_later {
+                    oldest_minute = raw_min - limit.to_i64()
+                    later_parent = blk.parent_slot
+                    later_minute = raw_min
+                    has_later = true
+                } else {
+                    let minute = if raw_min < later_minute { raw_min } else { later_minute }
+                    if minute < oldest_minute {
+                        break
+                    }
+                    let prev_parent = later_parent
+                    let prev_min = later_minute
+                    later_parent = blk.parent_slot
+                    later_minute = minute
+
+                    // Missing block hole breaks the current minute!
+                    if prev_parent != blk.slot {
+                        has_counted = false
+                    } else {
+                        if minute < prev_min {
+                            if has_counted {
+                                let num_slots = counted_last_slot.saturating_sub(blk.slot)
+                                let non_vote: codec.JsonValue = if counted_voteless {
+                                    .Uint(counted_txs)
+                                } else {
+                                    .Null
+                                }
+                                out.push(.Object([
+                                    ("slot", .Uint(counted_last_slot)),
+                                    ("numTransactions", .Uint(counted_txs)),
+                                    ("numNonVoteTransactions", move non_vote),
+                                    ("numSlots", .Uint(num_slots)),
+                                    ("samplePeriodSecs", .Int(SAMPLE_SECS)),
+                                ]))
+                                if out.len() >= limit {
+                                    break
+                                }
+                            }
+                            has_counted = true
+                            counted_last_slot = blk.slot
+                            counted_txs = 0
+                            counted_voteless = true
+                        }
+                        if has_counted {
+                            counted_txs = counted_txs.saturating_add(blk.total_tx_count.to_u64())
+                            let blk_voteless = blk.stored_tx_count == blk.total_tx_count
+                            if !blk_voteless {
+                                counted_voteless = false
+                            }
+                        }
+                    }
+                }
+
+                // Jump directly to `parent_slot` when recorded (fast contiguous walk).
+                if blk.parent_slot < cur_slot && blk.parent_slot >= first && hist.blockhash_at(blk.parent_slot) is .Some(_) {
+                    cur_slot = blk.parent_slot
+                    steps += 1
+                    continue
+                }
+            }
+        }
+        if cur_slot == 0 || cur_slot == first {
+            break
+        }
+        cur_slot -= 1
+        steps += 1
+    }
+
+    .Array(move out)
+}
+
+// ============================================================================
+// `getBlockCommitment`
+// ============================================================================
+
+pub fn rpc_get_block_commitment(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let slot = slot_param(params, 0, "slot must be a non-negative integer")?
+    let tip = chain_slot_for(.Confirmed, hist, exact, bank_state, ctx)
+    let es = effective_epoch_schedule(bank_state)
+    let epoch = bank.epoch_of_slot(es, std.num.max(slot, tip))
+    let stake = total_stake_for_epoch(bank_state, epoch)
+    if stake == 0 {
+        fail ChainRpcError.new(ERR_SERVER_ERROR, "The stake of this epoch is not known")
+    }
+    .Object([
+        ("commitment", .Null),
+        ("totalStake", .Uint(stake)),
+    ])
+}
+
+// ============================================================================
+// `getBlockProduction`
+// ============================================================================
+
+pub fn rpc_get_block_production(
+    params: codec.JsonValue,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+    ctx: ChainContext,
+) -> codec.JsonValue needs { std.sys.Fs } fails { ChainRpcError } {
+    let commitment = commitment_param(params, 0)?
+    let min_cs = parse_min_context_slot_from_config(json_at_cloned(params, 0))?
+    let slot = chain_slot_for(commitment, hist, exact, bank_state, ctx)
+    let _ = (AnswerSlot { slot, finalized: commitment == .Finalized, min_context_slot: min_cs }).check()?
+
+    let es = effective_epoch_schedule(bank_state)
+    let epoch = bank.epoch_of_slot(es, slot)
+    let epoch_start = bank.first_slot_in_epoch(es, epoch)
+
+    let cfg = json_at_cloned(params, 0)
+    let only_identity: Option<codec.Key> = match cfg {
+        .Some(c) => match json_get_cloned(c, "identity") {
+            .None => .None,
+            .Some(.Null) => .None,
+            .Some(v) => .Some(pubkey_param(.Some(v), "Invalid identity pubkey")?),
+        },
+        .None => .None,
+    }
+
+    let first_slot: u64 = epoch_start
+    let last_slot: u64 = slot
+    if cfg is .Some(c) {
+        if json_get_cloned(c, "range") is .Some(rv) {
+            if !(rv is .Null) {
+                if !(rv is .Object(_)) {
+                    fail ChainRpcError.params("range must be an object")
+                }
+                let fs_val = json_get_cloned(rv, "firstSlot")
+                let .Some(fsv) = fs_val else {
+                    fail ChainRpcError.params("range.firstSlot must be a non-negative integer")
+                }
+                let .Some(fs) = fsv.as_u64() else {
+                    fail ChainRpcError.params("range.firstSlot must be a non-negative integer")
+                }
+                let ls: u64 = match json_get_cloned(rv, "lastSlot") {
+                    .None => slot,
+                    .Some(.Null) => slot,
+                    .Some(lsv) => {
+                        let .Some(n) = lsv.as_u64() else {
+                            fail ChainRpcError.params("range.lastSlot must be a non-negative integer")
+                        }
+                        n
+                    },
+                }
+                if fs < epoch_start {
+                    fail ChainRpcError.params("firstSlot, ${fs}, is too small; min ${epoch_start}")
+                }
+                if ls > slot {
+                    fail ChainRpcError.params("lastSlot, ${ls}, is too large; max ${slot}")
+                }
+                if ls < fs {
+                    fail ChainRpcError.params("lastSlot, ${ls}, cannot be less than firstSlot, ${fs}")
+                }
+                first_slot = fs
+                last_slot = ls
+            }
+        }
+    }
+
+    let rec_first = hist.first_available_slot()
+    let has_recorded = rec_first > 0 || hist.tip_slot() > 0 || (hist.blockhash_at(0) is .Some(_))
+    let eff_first = if has_recorded { std.num.max(first_slot, rec_first) } else { std.u64.MAX }
+
+    // Determine the contiguous known range `[from, last_slot]` walking backwards from `last_slot`
+    // (or the next canonical block above `last_slot` if `last_slot` was skipped!).
+    let from = last_slot.saturating_add(1)
+    // Whether there is a block, for each slot from `eff_first` on.
+    let made: Vec<bool> = []
+    if eff_first <= last_slot {
+        made.reserve(last_slot - eff_first + 1)
+        for _ in eff_first..=last_slot { made.push(false) }
+    }
+
+    // Check first canonical block strictly above `last_slot` to cover trailing skipped slots.
+    if find_canonical_slot_above(hist, last_slot) is .Some(above_slot) {
+        if hist.block_row_at(above_slot) is .Some(ab) {
+            if ab.parent_slot < last_slot {
+                // `last_slot` itself was skipped by `ab`!
+                from = std.num.min(from, ab.parent_slot.saturating_add(1))
+            }
+        }
+    }
+
+    // Walk backwards across recorded blocks in `[eff_first, last_slot]`, stopping immediately on any hole.
+    if eff_first <= last_slot {
+        let walk_slot = last_slot
+        while walk_slot >= eff_first {
+            if walk_slot.saturating_add(1) < from {
+                break
+            }
+            if hist.block_row_at(walk_slot) is .Some(b) {
+                made[walk_slot - eff_first] = true
+                from = std.num.min(from, std.num.min(walk_slot, b.parent_slot.saturating_add(1)))
+                if b.parent_slot < walk_slot && b.parent_slot >= eff_first {
+                    walk_slot = b.parent_slot
+                    continue
+                }
+                if b.parent_slot < eff_first {
+                    break
+                }
+            }
+            if walk_slot == 0 || walk_slot == eff_first {
+                break
+            }
+            walk_slot -= 1
+        }
+    }
+
+    if eff_first > from {
+        from = eff_first
+    }
+    if from > last_slot {
+        fail no_block_err(hist, last_slot)
+    }
+
+    // Resolve epoch schedule cache for `epoch`.
+    let active_sched = resolve_schedule_for_epoch(epoch, bank_state, sched)
+
+    let counts_slots: Map<codec.Key, u64> = Map.new()
+    let counts_blocks: Map<codec.Key, u64> = Map.new()
+    let leader_order: Vec<codec.Key> = []
+
+    let s = from
+    while s <= last_slot {
+        let .Some(leader) = active_sched.leader_at(s) else {
+            fail ChainRpcError.new(ERR_SERVER_ERROR, "The leader schedule of these slots is not known")
+        }
+        // A leader has some slots in a row, so he is looked up once for all of them.
+        let his_slots: u64 = 0
+        let his_blocks: u64 = 0
+        while s <= last_slot && active_sched.leader_at(s) == .Some(leader) {
+            his_slots += 1
+            if made[s - eff_first] { his_blocks += 1 }
+            s += 1
+        }
+        let include = match only_identity {
+            .None => true,
+            .Some(want) => want == leader,
+        }
+        if include {
+            if !counts_slots.contains(leader) {
+                leader_order.push(leader)
+            }
+            counts_slots.insert(leader, (counts_slots.get_cloned(leader) ?? 0u64) + his_slots)
+            counts_blocks.insert(leader, (counts_blocks.get_cloned(leader) ?? 0u64) + his_blocks)
+        }
+    }
+
+    let by_id_fields: Vec<(str, codec.JsonValue)> = Vec.with_capacity(leader_order.len())
+    for lk in leader_order {
+        let ls = counts_slots.get_cloned(lk) ?? 0u64
+        let lb = counts_blocks.get_cloned(lk) ?? 0u64
+        by_id_fields.push((
+            codec.key_to_base58(lk),
+            .Array([.Uint(ls), .Uint(lb)]),
+        ))
+    }
+
+    let val: codec.JsonValue = .Object([
+        ("byIdentity", .Object(move by_id_fields)),
+        ("range", .Object([
+            ("firstSlot", .Uint(from)),
+            ("lastSlot", .Uint(last_slot)),
+        ])),
+    ])
+    rpc_context_value_move(slot, move val)
+}

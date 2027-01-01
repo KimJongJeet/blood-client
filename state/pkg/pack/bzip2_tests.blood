@@ -1,0 +1,121 @@
+namespace pack
+
+test "bzip2 cross-check libbz2 basic and RLE1 boundary vectors" {
+    // Empty BZh9 stream
+    let v_empty = pack_hex("425a683917724538509000000000")?
+    assert bzip2_decompress(v_empty, 0)?.len() == 0
+
+    // Single byte "A"
+    let v_one = pack_hex("425a683131415926535981b02d8b00000004002000200021184682ee48a70a12103605b160")?
+    assert std.bytes.eq(bzip2_decompress(v_one, 1)?, b"A")
+
+    // "hello world\n"
+    let v_hello = pack_hex("425a68393141592653594eece83600000251800010400006449080200031064c4101a7a9a580bb9431f8bb9229c28482776741b0")?
+    assert std.bytes.eq(bzip2_decompress(v_hello, 12)?, b"hello world\n")
+
+    // RLE1 exact boundary: 4 identical bytes ("aaaa") and 5 identical bytes ("aaaaa")
+    let v_rle4 = pack_hex("425a6831314159265359881233a600000241004000200020002100820b177245385090881233a6")?
+    assert std.bytes.eq(bzip2_decompress(v_rle4, 16)?, b"aaaa")
+
+    let v_rle5 = pack_hex("425a683131415926535944a4303d00000241002000200020002100820b17724538509044a4303d")?
+    assert std.bytes.eq(bzip2_decompress(v_rle5, 16)?, b"aaaaa")
+
+    // RLE1 multi-run > 259 bytes: 260*'X' + 4*'Y' + 3*'Z' + 518*'W'
+    let v_rle260 = pack_hex("425a683131415926535938b8e74e000009c200e40000f000082000310c08125327a9faa5b411c26cd7258f852fc5dc914e14240e2e39d380")?
+    let expected: Vec<u8> = []
+    for _ in 0..260 { expected.push('X') }
+    for _ in 0..4 { expected.push('Y') }
+    for _ in 0..3 { expected.push('Z') }
+    for _ in 0..518 { expected.push('W') }
+    let got = bzip2_decompress(v_rle260, 1024)?
+    assert std.bytes.eq(got, expected)
+}
+
+test "bzip2 multi-stream, all-256 symbols, multi-block, and randomised bit" {
+    // 3 concatenated bzip2 streams (BZh1 + BZh5 + empty BZh9)
+    let v_multi = pack_hex(
+        "425a68313141592653599dad3d0e0000021180400023221c00200022030420c98830309164caf1772453850909dad3d0e0425a6835314159265359373aed15000005918060002e039c0020002298343210340d0903d7a709490e177245385090373aed15425a683917724538509000000000"
+    )?
+    assert std.bytes.eq(bzip2_decompress(v_multi, 1024)?, b"first stream second stream!")
+
+    // All 256 byte values (full symbol map & multi-group Huffman tables)
+    let v_all256 = pack_hex(
+        "425a68313141592653592d84567e000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd0035e00000024c00130001300000000000000000000000000000000000000000000000000000000126000980009800000000000000000000000000000000000000000000000000000000930004c0004c0000000000000000000000000000000000000000000000000000000049800260002600000000000000000000000000000000000000000000000000000000054aaa4f7feaaa800000262600000046264c00000000000004c0000000000000000000000000000004c0d30582c1cc2181300b300c26530a94c2e530c94c36530e94c3e531094c46531294c4e531494c56531694c5e531894c66531a94c6e531c94c76531e94c7e532094ff12990ca6452991ca7f994c92532594c9a532794ca2532994caa532b94cb2532d94cba532f94cc2533194cca533394cd2533594cda533794ce2533994cea533b94cf2533d94ff529fee533e94cfe534094ff929a0ca68529ff6534394d12534594d1a534794d22534994d2a534b94d32534d94d3a534f94d42535194d4a535394d52535594d5a535794d62535994d6a535b94d72535d94d7a535f94d82536194d8a536394d92536594d9a536794da2536994daa536b94db2536d94dba536f94dc2537194dca537394dd2537594dda537794de2537994ffd29bd4a6f729be4a6fb29bf4a6ff29c04a70329c14a70729c24a70b29c34a70f29c44a71329c54a71729c64a71b29c74a71f29c84a72329c94a72729ca4a72b29cb4a72f29cc4a73329cd4a73729ce4a73b29cf4a73f29d04a74329d14a74729d24a74b29d34a74f29d44a75329d54a75729d64a75b29d74a75f29d84a76329d94a76729da4a76b29db4a76f29dc4a77329dd4a77729de4a77b29df4a77f29e04a78329e14a78729e24a78b29e34a78f29e44a79329e54a79729e64a79b29e74a79f29e84a7a329e94a7a729ea4a7ab29eb4a7af29ec4a7b329ed4a7b729ee4a7bb29ef4a7bf29f04a7c329f14a7c729f24a7cb29f34a7cf29f44a7d329f54a7d729f64a7db29f74a7df29f84a7e329f94a7e729fa4a7ff94fd653f694fde53f894fe653fa94c1ca60e530260d81847f62ee48a70a1205b08acfc"
+    )?
+    let exp256: Vec<u8> = []
+    for _ in 0..4 {
+        for b in 0..256 { exp256.push(b.to_u8()) }
+    }
+    for _ in 0..3 {
+        for b in 0..256 { exp256.push((255 - b).to_u8()) }
+    }
+    let got256 = bzip2_decompress(v_all256, 4096)?
+    assert std.bytes.eq(got256, exp256)
+
+    // Multi-block stream ("ABC" * 40000 = 120,000 bytes -> 2 blocks in BZh1, verifying stream CRC rotation)
+    let v_mb = pack_hex(
+        "425a683131415926535983a7737f00411704003800200030cc0529a6aa4207552103552103cc50564994d6639d490780034201000e0008000c33014a69a104ba104b420978bb9229c2848449de1708"
+    )?
+    let got_mb = bzip2_decompress(v_mb, 130_000)?
+    assert got_mb.len() == 120_000
+    for i in 0..120_000 {
+        let want: u8 = if i % 3 == 0 { 'A' } else if i % 3 == 1 { 'B' } else { 'C' }
+        assert got_mb[i] == want
+    }
+
+    // Randomised-bit block (verified against libbz2 -> "0123456789" * 70)
+    let v_rand = pack_hex(
+        "425a6831314159265359dc7d305d80001e88007fe02000508018052a134338a1850ca86943c50da87aa1f287f218e28745dc914e1424371f4c1740"
+    )?
+    let got_rand = bzip2_decompress(v_rand, 1024)?
+    assert got_rand.len() == 700
+    let zero_ch: u8 = '0'
+    for i in 0..700 {
+        assert got_rand[i] == zero_ch + (i % 10).to_u8()
+    }
+}
+
+test "bzip2 zip-bomb, max_out boundaries, and hostile corruption" {
+    // 49-byte bomb expanding to 2,000,000 zeros
+    let bomb = pack_hex(
+        "425a683131415926535982b85a42000f51e000c00000008008200030cc09aa698a921b552921e2ee48a70a1210570b4840"
+    )?
+    let r_bomb = try bzip2_decompress(bomb, 4096)
+    assert r_bomb is .Err(.OutputLimit { limit: 4096 })
+
+    // Exact max_out - 1 rejected
+    let v_hello = pack_hex("425a68393141592653594eece83600000251800010400006449080200031064c4101a7a9a580bb9431f8bb9229c28482776741b0")?
+    let r_short_lim = try bzip2_decompress(v_hello, 11)
+    assert r_short_lim is .Err(.OutputLimit { limit: 11 })
+
+    // Empty / too short -> Truncated
+    assert (try bzip2_decompress([], 1024)) is .Err(.Truncated)
+    assert (try bzip2_decompress(b"BZh", 1024)) is .Err(.Truncated)
+
+    // Bad header magic & bad block size
+    assert (try bzip2_decompress(b"BZg9xxxx", 1024)) is .Err(.CorruptData { .. })
+    assert (try bzip2_decompress(b"BZh0xxxx", 1024)) is .Err(.CorruptData { .. })
+    assert (try bzip2_decompress(b"BZhAxxxx", 1024)) is .Err(.CorruptData { .. })
+
+    // Corrupted block CRC
+    let bad_crc = v_hello.clone()
+    bad_crc[10] = bad_crc[10] ^ 0x01u8
+    assert (try bzip2_decompress(bad_crc, 1024)) is .Err(.CorruptData { .. })
+
+    // Corrupted stream CRC
+    let bad_scrc = v_hello.clone()
+    let last: u64 = bad_scrc.len() - 2
+    bad_scrc[last] = bad_scrc[last] ^ 0x01u8
+    assert (try bzip2_decompress(bad_scrc, 1024)) is .Err(.CorruptData { .. })
+
+    // Truncated at every prefix of v_hello fails cleanly (never traps!)
+    for cut in 0..v_hello.len() {
+        let res = try bzip2_decompress(v_hello.view_of()[0..cut], 1024)
+        assert res.is_err()
+    }
+
+    // Trailing garbage after valid stream fails
+    let with_junk = v_hello.clone()
+    with_junk.push_bytes(b"JUNK")
+    assert (try bzip2_decompress(with_junk, 1024)) is .Err(.CorruptData { .. })
+}

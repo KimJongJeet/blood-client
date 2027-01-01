@@ -5,7 +5,7 @@ import { A, C, P } from "../Text";
 
 const Part = partsOf("rpc-api");
 
-// `test/docs-claims.test.ts` compares the names below with the methods that `state/src/rpc.rs` answers.
+// `test/docs-claims.test.ts` compares the names below with the methods that `state/app/rpc_router.blood` answers.
 const OF_SOLANA: readonly (readonly [about: string, names: string])[] = [
   ["Accounts", "getAccountInfo getMultipleAccounts getBalance getProgramAccounts getMinimumBalanceForRentExemption"],
   ["Tokens", "getTokenAccountsByOwner getTokenAccountsByDelegate getTokenAccountBalance getTokenSupply getTokenLargestAccounts"],

@@ -1,0 +1,1626 @@
+// Durable crash-safe persistence for `IndexStore`:
+// - v2 format: partitioned `BSIX` v2 shards (`idx_f<fam>_s<shard:02>_g<gen:06>.bsix`)
+//   + append-only delta log (`idx_log_<seg:08>.bin`, `BSIL` v1) + atomic `<dir>/index.desc`
+//   (storing `total_supply` as 8-byte LE in `desc.lthash_bytes`).
+// - Backward-compatible reader/decoder for legacy v1 `index.a.bin` / `index.b.bin` / `index.bin`.
+namespace index
+
+/// Four-byte legacy v1 snapshot magic: `"BSIX"` (Blood State Index).
+pub const INDEX_FILE_MAGIC: [u8; 4] = [66u8, 83u8, 73u8, 88u8]
+/// Legacy v1 index snapshot format version.
+pub const INDEX_FILE_VERSION: u32 = 1u32
+/// Legacy single-file index snapshot name inside `IndexStore.dir` (retained for backward compatibility).
+pub const INDEX_BIN_FILE: str = "index.bin"
+/// Legacy double-buffered slot A index snapshot file name inside `IndexStore.dir`.
+pub const INDEX_BIN_A_FILE: str = "index.a.bin"
+/// Legacy double-buffered slot B index snapshot file name inside `IndexStore.dir`.
+pub const INDEX_BIN_B_FILE: str = "index.b.bin"
+/// Checksum descriptor file name inside `IndexStore.dir`.
+pub const INDEX_DESC_FILE: str = "index.desc"
+/// Fixed legacy header length: magic(4) + version(4) + slot(8) + total_supply(8) = 24 bytes.
+priv const INDEX_HEADER_BYTES: u64 = 24
+/// Trailing CRC32C length.
+priv const INDEX_TRAILER_BYTES: u64 = 4
+/// Hard safety cap when reading an unreferenced legacy `index.bin` directly (256 MiB).
+priv const INDEX_MAX_FILE_BYTES: u64 = 268_435_456
+
+pub fn safe_err_to_index_err(op: str, e: safe.SafeError) -> IndexError {
+    match e {
+        safe.SafeError.NotYet { what } => IndexError.NotYet { what: what.clone() },
+        safe.SafeError.Io { msg } => IndexError.Io { msg: "${op}: ${msg}" },
+        safe.SafeError.CorruptChecksum { expected, got } => {
+            IndexError.Io { msg: "${op}: checksum mismatch expected=${expected} got=${got}" }
+        },
+        safe.SafeError.TruncatedFile { path, expected, actual } => {
+            IndexError.Io { msg: "${op}: truncated file ${path} expected=${expected} actual=${actual}" }
+        },
+        safe.SafeError.DiskFull { free_bytes, floor_bytes } => {
+            IndexError.Io { msg: "${op}: disk full free=${free_bytes} floor=${floor_bytes}" }
+        },
+        safe.SafeError.BadMagic => IndexError.Io { msg: "${op}: bad magic" },
+    }
+}
+
+priv fn encode_total_supply_le(total_supply: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u64_le(total_supply)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_total_supply_le(raw: [u8]) -> u64 fails { IndexError } {
+    if raw.len() == 0u64 {
+        return 0u64
+    }
+    if raw.len() != 8u64 {
+        fail IndexError.Io { msg: "corrupt index.desc total_supply length ${raw.len()}" }
+    }
+    std.bytes.load_u64_le(raw, 0u64)
+}
+
+priv fn build_v2_descriptor_files(
+    shards: [Vec<Option<IndexShardMeta>>],
+    sealed_logs: Map<u64, safe.FileChecksumEntry>,
+) -> Vec<safe.FileChecksumEntry> {
+    let files: Vec<safe.FileChecksumEntry> = Vec.new<safe.FileChecksumEntry>()
+    for fi in 0u64..shards.len() {
+        for si in 0u64..shards[fi].len() {
+            if shards[fi][si] is .Some(meta) {
+                files.push(clone_checksum_entry(meta.checksum))
+            }
+        }
+    }
+    let seg_ids: Vec<u64> = sealed_logs.keys()
+    seg_ids.sort_u64()
+    for seg in seg_ids {
+        if sealed_logs.get_view(seg) is .Some(entry) {
+            files.push(clone_checksum_entry(entry))
+        }
+    }
+    files
+}
+
+priv fn make_v2_descriptor(
+    exact_slot: u64,
+    base_slot: u64,
+    log_segment: u64,
+    log_end_offset: u64,
+    total_supply: u64,
+    move files: Vec<safe.FileChecksumEntry>,
+) -> safe.StoreDescriptor {
+    safe.StoreDescriptor {
+        version: safe.DESCRIPTOR_VERSION,
+        exact_slot,
+        base_slot,
+        log_segment,
+        log_end_offset,
+        lthash_bytes: encode_total_supply_le(total_supply),
+        files: move files,
+    }
+}
+
+// ============================================================================
+// Legacy v1 `BSIX` Encoder / Decoder (Backward Compatibility)
+// ============================================================================
+
+priv fn push_prefix_buckets(mut out: std.bytes.Bytes, buckets: [PrefixBucket]) {
+    out.push_u32_le(buckets.len().to_u32())
+    for b in buckets {
+        out.push_bytes(b.key.bytes)
+        out.push_u32_le(b.entries.len().to_u32())
+        for e in b.entries {
+            out.push_u64_le(e.prefix8)
+            out.push_u32_le(e.count)
+        }
+    }
+}
+
+priv fn push_mint_buckets(mut out: std.bytes.Bytes, buckets: [MintBucket]) {
+    out.push_u32_le(buckets.len().to_u32())
+    for b in buckets {
+        out.push_bytes(b.mint.bytes)
+        out.push_u32_le(b.entries.len().to_u32())
+        for e in b.entries {
+            out.push_u64_le(e.amount)
+            out.push_u64_le(e.prefix8)
+            out.push_u32_le(e.count)
+        }
+    }
+}
+
+priv fn push_prefix_keys_buckets(mut out: std.bytes.Bytes, buckets: [PrefixKeysBucket]) {
+    out.push_u32_le(buckets.len().to_u32())
+    for b in buckets {
+        out.push_u64_le(b.prefix8)
+        out.push_u32_le(b.keys.len().to_u32())
+        for k in b.keys {
+            out.push_bytes(k.bytes)
+        }
+    }
+}
+
+priv fn push_account_meta(mut out: std.bytes.Bytes, meta_map: Map<codec.Key, AccountFastMeta>) {
+    let keys: Vec<codec.Key> = Vec.with_capacity(meta_map.len())
+    for k in meta_map.keys_view() {
+        keys.push(k)
+    }
+    sort_and_dedup_keys_in_place(mut keys)
+    out.push_u32_le(keys.len().to_u32())
+    for k in keys {
+        if meta_map.lookup(k) is .Some(m) {
+            out.push_bytes(k.bytes)
+            out.push_u64_le(m.slot)
+            out.push_u32_le(m.data_len)
+            out.push_byte(m.first8_len)
+            out.push_bytes(m.first8)
+        }
+    }
+}
+
+/// Encodes an in-memory `IndexStore` into the legacy versioned `"BSIX"` v1 binary format with trailing CRC32C.
+pub fn encode_index_snapshot(idx: IndexStore) -> Vec<u8> {
+    let owner_b = compact_prefix_table_view(idx.base_owner_tokens.view_of(), idx.delta_owner_tokens)
+    let del_b = compact_prefix_table_view(idx.base_delegate_tokens.view_of(), idx.delta_delegate_tokens)
+    let prog_b = compact_prefix_table_view(idx.base_program_accounts.view_of(), idx.delta_program_accounts)
+    let mint_b = compact_mint_table_view(idx.base_mint_holders.view_of(), idx.delta_mint_holders)
+    let fields_b = compact_prefix_table_view(idx.base_fields.view_of(), idx.delta_fields)
+    let pkeys_b = compact_prefix_keys_table_view(idx.mem_prefix_keys_base.view_of(), idx.mem_prefix_keys_delta)
+
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte(INDEX_FILE_MAGIC[0])
+    out.push_byte(INDEX_FILE_MAGIC[1])
+    out.push_byte(INDEX_FILE_MAGIC[2])
+    out.push_byte(INDEX_FILE_MAGIC[3])
+    out.push_u32_le(INDEX_FILE_VERSION)
+    out.push_u64_le(idx.slot)
+    out.push_u64_le(idx.total_supply)
+
+    push_prefix_buckets(mut out, owner_b.view_of())
+    push_prefix_buckets(mut out, del_b.view_of())
+    push_prefix_buckets(mut out, prog_b.view_of())
+    push_mint_buckets(mut out, mint_b.view_of())
+    push_prefix_buckets(mut out, fields_b.view_of())
+    push_prefix_keys_buckets(mut out, pkeys_b.view_of())
+    push_account_meta(mut out, idx.mem_account_meta)
+
+    let crc = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ensure_avail(pos: u64, need: u64, payload_len: u64) fails { IndexError } {
+    if pos > payload_len || payload_len - pos < need {
+        fail IndexError.Io { msg: "truncated index snapshot payload" }
+    }
+}
+
+priv fn read_u32(raw: [u8], mut pos: u64, payload_len: u64) -> u32 fails { IndexError } {
+    ensure_avail(pos, 4, payload_len)?
+    let v = std.bytes.load_u32_le(raw, pos)
+    pos += 4
+    v
+}
+
+priv fn read_u64(raw: [u8], mut pos: u64, payload_len: u64) -> u64 fails { IndexError } {
+    ensure_avail(pos, 8, payload_len)?
+    let v = std.bytes.load_u64_le(raw, pos)
+    pos += 8
+    v
+}
+
+priv fn read_key(raw: [u8], mut pos: u64, payload_len: u64) -> codec.Key fails { IndexError } {
+    ensure_avail(pos, 32, payload_len)?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = raw[pos + i]
+    }
+    pos += 32
+    codec.Key { bytes: out }
+}
+
+priv fn read_prefix_buckets(raw: [u8], mut pos: u64, payload_len: u64) -> Vec<PrefixBucket> fails { IndexError } {
+    let bcount = read_u32(raw, mut pos, payload_len)?.to_u64()
+    if bcount > (payload_len - pos) / 36 {
+        fail IndexError.Io { msg: "corrupt prefix bucket count exceeds payload bytes" }
+    }
+    let buckets: Vec<PrefixBucket> = Vec.with_capacity(bcount)
+    let has_prev_key = false
+    let prev_key = codec.Key.zero()
+    for _ in 0..bcount {
+        let key = read_key(raw, mut pos, payload_len)?
+        if has_prev_key && !key_gt(key, prev_key) {
+            fail IndexError.Io { msg: "corrupt prefix bucket order (not strictly ascending)" }
+        }
+        prev_key = key
+        has_prev_key = true
+        let ecount = read_u32(raw, mut pos, payload_len)?.to_u64()
+        if ecount > (payload_len - pos) / 12 {
+            fail IndexError.Io { msg: "corrupt prefix entry count exceeds payload bytes" }
+        }
+        let entries: Vec<PrefixCount> = Vec.with_capacity(ecount)
+        let has_prev_p8 = false
+        let prev_p8: u64 = 0u64
+        for _ in 0..ecount {
+            let p8 = read_u64(raw, mut pos, payload_len)?
+            let cnt = read_u32(raw, mut pos, payload_len)?
+            if cnt == 0u32 {
+                fail IndexError.Io { msg: "corrupt prefix entry with zero count" }
+            }
+            if has_prev_p8 && p8 <= prev_p8 {
+                fail IndexError.Io { msg: "corrupt prefix entry order (not strictly ascending)" }
+            }
+            prev_p8 = p8
+            has_prev_p8 = true
+            entries.push(PrefixCount { prefix8: p8, count: cnt })
+        }
+        buckets.push(PrefixBucket { key, entries: move entries })
+    }
+    buckets
+}
+
+priv fn read_mint_buckets(raw: [u8], mut pos: u64, payload_len: u64) -> Vec<MintBucket> fails { IndexError } {
+    let bcount = read_u32(raw, mut pos, payload_len)?.to_u64()
+    if bcount > (payload_len - pos) / 36 {
+        fail IndexError.Io { msg: "corrupt mint bucket count exceeds payload bytes" }
+    }
+    let buckets: Vec<MintBucket> = Vec.with_capacity(bcount)
+    let has_prev_mint = false
+    let prev_mint = codec.Key.zero()
+    for _ in 0..bcount {
+        let mint = read_key(raw, mut pos, payload_len)?
+        if has_prev_mint && !key_gt(mint, prev_mint) {
+            fail IndexError.Io { msg: "corrupt mint bucket order (not strictly ascending)" }
+        }
+        prev_mint = mint
+        has_prev_mint = true
+        let ecount = read_u32(raw, mut pos, payload_len)?.to_u64()
+        if ecount > (payload_len - pos) / 20 {
+            fail IndexError.Io { msg: "corrupt mint entry count exceeds payload bytes" }
+        }
+        let entries: Vec<MintHolderEntry> = Vec.with_capacity(ecount)
+        let has_prev_entry = false
+        let prev_entry = MintHolderEntry { amount: 0u64, prefix8: 0u64, count: 0u32 }
+        for _ in 0..ecount {
+            let amount = read_u64(raw, mut pos, payload_len)?
+            let p8 = read_u64(raw, mut pos, payload_len)?
+            let cnt = read_u32(raw, mut pos, payload_len)?
+            if cnt == 0u32 {
+                fail IndexError.Io { msg: "corrupt mint holder entry with zero count" }
+            }
+            let cur = MintHolderEntry { amount, prefix8: p8, count: cnt }
+            if has_prev_entry && !(compare_mint_entry(prev_entry, cur) is std.Ordering.Less) {
+                fail IndexError.Io { msg: "corrupt mint entry order (not strictly sorted)" }
+            }
+            prev_entry = cur
+            has_prev_entry = true
+            entries.push(cur)
+        }
+        buckets.push(MintBucket { mint, entries: move entries })
+    }
+    buckets
+}
+
+priv fn read_prefix_keys_buckets(raw: [u8], mut pos: u64, payload_len: u64) -> Vec<PrefixKeysBucket> fails { IndexError } {
+    let bcount = read_u32(raw, mut pos, payload_len)?.to_u64()
+    if bcount > (payload_len - pos) / 12 {
+        fail IndexError.Io { msg: "corrupt prefix_keys bucket count exceeds payload bytes" }
+    }
+    let buckets: Vec<PrefixKeysBucket> = Vec.with_capacity(bcount)
+    let has_prev_p8 = false
+    let prev_p8: u64 = 0u64
+    for _ in 0..bcount {
+        let p8 = read_u64(raw, mut pos, payload_len)?
+        if has_prev_p8 && p8 <= prev_p8 {
+            fail IndexError.Io { msg: "corrupt prefix_keys bucket order (not strictly ascending)" }
+        }
+        prev_p8 = p8
+        has_prev_p8 = true
+        let kcount = read_u32(raw, mut pos, payload_len)?.to_u64()
+        if kcount > (payload_len - pos) / 32 {
+            fail IndexError.Io { msg: "corrupt prefix_keys count exceeds payload bytes" }
+        }
+        let keys: Vec<codec.Key> = Vec.with_capacity(kcount)
+        let has_prev_k = false
+        let prev_k = codec.Key.zero()
+        for _ in 0..kcount {
+            let k = read_key(raw, mut pos, payload_len)?
+            if key_prefix8(k) != p8 {
+                fail IndexError.Io { msg: "corrupt prefix_keys entry does not match bucket prefix8" }
+            }
+            if has_prev_k && !key_gt(k, prev_k) {
+                fail IndexError.Io { msg: "corrupt prefix_keys order (not strictly ascending)" }
+            }
+            prev_k = k
+            has_prev_k = true
+            keys.push(k)
+        }
+        buckets.push(PrefixKeysBucket { prefix8: p8, keys: move keys })
+    }
+    buckets
+}
+
+priv fn read_account_meta(raw: [u8], mut pos: u64, payload_len: u64) -> Map<codec.Key, AccountFastMeta> fails { IndexError } {
+    let mcount = read_u32(raw, mut pos, payload_len)?.to_u64()
+    if mcount > (payload_len - pos) / 53 {
+        fail IndexError.Io { msg: "corrupt account_meta count exceeds payload bytes" }
+    }
+    let out: Map<codec.Key, AccountFastMeta> = Map.with_capacity(mcount)
+    for _ in 0..mcount {
+        let key = read_key(raw, mut pos, payload_len)?
+        let slot = read_u64(raw, mut pos, payload_len)?
+        let data_len = read_u32(raw, mut pos, payload_len)?
+        ensure_avail(pos, 9, payload_len)?
+        let first8_len = raw[pos]
+        if first8_len > 8u8 {
+            fail IndexError.Io { msg: "corrupt account_meta first8_len" }
+        }
+        pos += 1
+        let first8: [u8; 8] = [0u8; 8]
+        for i in 0..8 {
+            first8[i] = raw[pos + i]
+        }
+        pos += 8
+        out.insert(key, AccountFastMeta { slot, data_len, first8, first8_len })
+    }
+    out
+}
+
+/// Decodes and checksum-verifies a legacy `"BSIX"` v1 binary snapshot into an `IndexStore`.
+pub fn decode_index_snapshot(dir: str, raw: [u8]) -> IndexStore fails { IndexError } {
+    if raw.len() < INDEX_HEADER_BYTES + INDEX_TRAILER_BYTES {
+        fail IndexError.Io { msg: "index snapshot too small" }
+    }
+    if raw[0] != INDEX_FILE_MAGIC[0]
+        || raw[1] != INDEX_FILE_MAGIC[1]
+        || raw[2] != INDEX_FILE_MAGIC[2]
+        || raw[3] != INDEX_FILE_MAGIC[3]
+    {
+        fail IndexError.Io { msg: "invalid index snapshot magic" }
+    }
+    let payload_len = raw.len() - INDEX_TRAILER_BYTES
+    let stored_crc = std.bytes.load_u32_le(raw, payload_len)
+    let got_crc = hash.crc32c(raw[0..payload_len])
+    if got_crc != stored_crc {
+        fail IndexError.Io { msg: "index snapshot CRC32C mismatch expected=${stored_crc} got=${got_crc}" }
+    }
+
+    let version = std.bytes.load_u32_le(raw, 4)
+    if version != INDEX_FILE_VERSION {
+        fail IndexError.Io { msg: "unsupported index snapshot version ${version}" }
+    }
+    let slot = std.bytes.load_u64_le(raw, 8)
+    let total_supply = std.bytes.load_u64_le(raw, 16)
+
+    let pos: u64 = INDEX_HEADER_BYTES
+    let base_owner_tokens = read_prefix_buckets(raw, mut pos, payload_len)?
+    let base_delegate_tokens = read_prefix_buckets(raw, mut pos, payload_len)?
+    let base_program_accounts = read_prefix_buckets(raw, mut pos, payload_len)?
+    let base_mint_holders = read_mint_buckets(raw, mut pos, payload_len)?
+    let base_fields = read_prefix_buckets(raw, mut pos, payload_len)?
+    let mem_prefix_keys_base = read_prefix_keys_buckets(raw, mut pos, payload_len)?
+    let mem_account_meta = read_account_meta(raw, mut pos, payload_len)?
+
+    if pos != payload_len {
+        fail IndexError.Io { msg: "trailing garbage bytes in index snapshot" }
+    }
+
+    let out = IndexStore.empty(dir)
+    out.slot = slot
+    out.base_slot = slot
+    out.total_supply = total_supply
+    out.base_owner_tokens = move base_owner_tokens
+    out.base_delegate_tokens = move base_delegate_tokens
+    out.base_program_accounts = move base_program_accounts
+    out.base_mint_holders = move base_mint_holders
+    out.base_fields = move base_fields
+    out.mem_prefix_keys_base = move mem_prefix_keys_base
+    out.mem_account_meta = move mem_account_meta
+    out.persisted_slot = slot
+    out.persisted_total_supply = total_supply
+    out.has_persisted_desc = true
+    out.is_legacy_v1 = true
+    out
+}
+
+/// Returns the filename of the currently active persistence file (active delta log `idx_log_<seg>.bin`
+/// In v2 mode, or `index.a.bin` / `index.b.bin` for a legacy v1 loaded snapshot).
+pub fn IndexStore.active_snapshot_file(idx: IndexStore) -> str {
+    if idx.is_legacy_v1 {
+        if idx.active_save_slot == 0u8 { INDEX_BIN_A_FILE } else { INDEX_BIN_B_FILE }
+    } else {
+        idx_log_filename(idx.active_log_segment)
+    }
+}
+
+priv fn find_legacy_descriptor_entry(desc: safe.StoreDescriptor) -> Option<safe.FileChecksumEntry> {
+    for f in desc.files {
+        if f.name == INDEX_BIN_A_FILE || f.name == INDEX_BIN_B_FILE || f.name == INDEX_BIN_FILE {
+            return .Some(clone_checksum_entry(f))
+        }
+    }
+    .None
+}
+
+priv fn read_direct_legacy_snapshot_file(dir: str, name: str) -> IndexStore needs { std.sys.Fs } fails { IndexError } {
+    let bin_path = std.path.join(dir, name)
+    let raw_direct: Vec<u8> = try {
+        let fd = std.sys.Fs.open(bin_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let bs = std.sys.Fs.read_regular_bounded_fd(fd, INDEX_MAX_FILE_BYTES)?
+        std.bytes.Bytes.into_vec(move bs)
+    } catch {
+        e => fail IndexError.Io { msg: "IndexStore.open direct read (${name}): ${e.path}" },
+    }
+    let decoded = decode_index_snapshot(dir, raw_direct.view_of())?
+    decoded.active_save_slot = if name == INDEX_BIN_A_FILE { 0u8 } else { 1u8 }
+    decoded.has_save_slot = true
+    decoded
+}
+
+// ============================================================================
+// V2 Persistence: Prebuilt Shards, Delta Log Flush, & Compaction
+// ============================================================================
+
+/// Installs prebuilt `BSIX` v2 shards (`5 x 64`), clears all in-RAM deltas and old logs,
+/// atomically commits `index.desc` (storing `total_supply` as 8-byte LE in `lthash_bytes`),
+/// and unlinks superseded old shard and delta-log files.
+pub fn install_prebuilt_shards_impl(
+    mut idx: IndexStore,
+    slot: u64,
+    total_supply: u64,
+    move shards: Vec<IndexShardMeta>,
+) needs { std.sys.Fs } fails { IndexError } {
+    if idx.dir.len() == 0u64 {
+        fail IndexError.Io { msg: "IndexStore.install_prebuilt_shards: empty directory path" }
+    }
+    ensure_dir_exists(idx.dir, "install_prebuilt_shards")?
+
+    let new_shards = make_empty_index_shards()
+    let new_gens = make_zero_index_u64_table()
+    for fi in 0u64..INDEX_FAMILY_COUNT {
+        for si in 0u64..INDEX_SHARDS {
+            new_gens[fi][si] = idx.shard_gens[fi][si]
+        }
+    }
+
+    for meta in move shards {
+        let fi: u64 = meta.family.to_u64()
+        let si: u64 = meta.shard
+        if fi >= INDEX_FAMILY_COUNT || si >= INDEX_SHARDS {
+            fail IndexError.Io { msg: "install_prebuilt_shards: family/shard out of bounds (${meta.family}/${meta.shard})" }
+        }
+        if new_shards[fi][si].is_some() {
+            fail IndexError.Io { msg: "install_prebuilt_shards: duplicate shard (${meta.family}/${meta.shard})" }
+        }
+        if meta.generation > new_gens[fi][si] {
+            new_gens[fi][si] = meta.generation
+        }
+        new_shards[fi][si] = .Some(move meta)
+    }
+
+    let next_log_seg: u64 = if idx.has_persisted_desc || idx.active_log_offset > 0u64 || !idx.sealed_log_files.is_empty() || idx.active_log_segment > 0u64 {
+        idx.active_log_segment + 1u64
+    } else {
+        0u64
+    }
+
+    let empty_sealed: Map<u64, safe.FileChecksumEntry> = Map.new()
+    let desc_files = build_v2_descriptor_files(new_shards.view_of(), empty_sealed)
+    let desc = make_v2_descriptor(slot, slot, next_log_seg, 0u64, total_supply, move desc_files)
+    try {
+        safe.save_descriptor(idx.dir, INDEX_DESC_FILE, desc)?
+    } catch {
+        e => fail safe_err_to_index_err("install_prebuilt_shards save_descriptor", e),
+    }
+
+    // Collect superseded old shard and delta-log files to unlink AFTER descriptor commit.
+    let stale_paths: Vec<str> = []
+    for fi in 0u64..INDEX_FAMILY_COUNT {
+        for si in 0u64..INDEX_SHARDS {
+            if idx.shards[fi][si] is .Some(old_m) {
+                let keep: bool = match new_shards[fi][si] {
+                    .Some(new_m) => new_m.file_name == old_m.file_name,
+                    .None => false,
+                }
+                if !keep {
+                    stale_paths.push(std.path.join(idx.dir, old_m.file_name))
+                }
+            }
+        }
+    }
+    for old_seg in idx.sealed_log_files.keys_view() {
+        stale_paths.push(std.path.join(idx.dir, idx_log_filename(old_seg)))
+    }
+    if idx.active_log_segment != next_log_seg {
+        stale_paths.push(std.path.join(idx.dir, idx_log_filename(idx.active_log_segment)))
+    }
+    for pname in idx.pending_stale_files {
+        let keep_p: bool = false
+        for fi in 0u64..INDEX_FAMILY_COUNT {
+            for si in 0u64..INDEX_SHARDS {
+                if new_shards[fi][si] is .Some(new_m) {
+                    if new_m.file_name == pname {
+                        keep_p = true
+                    }
+                }
+            }
+        }
+        if !keep_p {
+            stale_paths.push(std.path.join(idx.dir, pname))
+        }
+    }
+
+    idx.slot = slot
+    idx.base_slot = slot
+    idx.total_supply = total_supply
+    idx.shards = move new_shards
+    note_index_all_changed(mut idx)
+    idx.shard_gens = move new_gens
+    idx.shard_compacted_seq = make_zero_index_u32_table()
+    idx.delta_owner_tokens.clear()
+    idx.delta_delegate_tokens.clear()
+    idx.delta_program_accounts.clear()
+    idx.delta_mint_holders.clear()
+    idx.delta_fields.clear()
+    idx.unflushed_ops.clear()
+    idx.sealed_log_files.clear()
+    idx.active_log_segment = next_log_seg
+    idx.active_log_offset = 0u64
+    idx.next_frame_seq = 1u32
+    idx.persisted_slot = slot
+    idx.persisted_total_supply = total_supply
+    idx.has_persisted_desc = true
+    idx.needs_log_reset = false
+    idx.pending_stale_files.clear()
+    idx.overlay = .None
+    idx.base_owner_tokens.clear()
+    idx.base_delegate_tokens.clear()
+    idx.base_program_accounts.clear()
+    idx.base_mint_holders.clear()
+    idx.base_fields.clear()
+    idx.mem_prefix_keys_base.clear()
+    idx.mem_prefix_keys_delta.clear()
+    idx.mem_account_meta.clear()
+    idx.is_legacy_v1 = false
+
+    remove_paths_quiet(stale_paths.view_of())
+}
+
+/// Appends ONLY the uncommitted delta ops as bounded `BSIL` v1 frames (`<= max_ops_per_frame` ops
+/// per frame, rotating segments at `segment_cap_bytes`) + `fsync` and atomically commits `index.desc`.
+pub fn flush_deltas_with_caps(
+    mut idx: IndexStore,
+    max_ops_per_frame: u64,
+    segment_cap_bytes: u64,
+) needs { std.sys.Fs } fails { IndexError } {
+    if idx.dir.len() == 0u64 {
+        return
+    }
+    if idx.is_legacy_v1 {
+        materialize_mem_tables_to_v2_shards(mut idx)?
+        return
+    }
+    ensure_dir_exists(idx.dir, "IndexStore.flush_deltas")?
+
+    let stale_paths: Vec<str> = []
+    let did_reset: bool = false
+    let target_seg: u64 = idx.active_log_segment
+    let target_off: u64 = idx.active_log_offset
+    let target_seq: u32 = if idx.next_frame_seq == 0u32 { 1u32 } else { idx.next_frame_seq }
+    let sealed_copy: Map<u64, safe.FileChecksumEntry> = Map.new()
+
+    if idx.needs_log_reset {
+        did_reset = true
+        for fi in 0u64..INDEX_FAMILY_COUNT {
+            for si in 0u64..INDEX_SHARDS {
+                if idx.shards[fi][si] is .Some(old_m) {
+                    stale_paths.push(std.path.join(idx.dir, old_m.file_name))
+                }
+            }
+        }
+        for pname in idx.pending_stale_files {
+            stale_paths.push(std.path.join(idx.dir, pname))
+        }
+        for old_seg in idx.sealed_log_files.keys_view() {
+            stale_paths.push(std.path.join(idx.dir, idx_log_filename(old_seg)))
+        }
+        if idx.active_log_offset > 0u64 || idx.has_persisted_desc || idx.active_log_segment > 0u64 {
+            stale_paths.push(std.path.join(idx.dir, idx_log_filename(idx.active_log_segment)))
+            target_seg = idx.active_log_segment + 1u64
+        } else {
+            target_seg = 0u64
+        }
+        target_off = 0u64
+        target_seq = 1u32
+    } else {
+        for pname in idx.pending_stale_files {
+            stale_paths.push(std.path.join(idx.dir, pname))
+        }
+        let skeys = idx.sealed_log_files.keys_view()
+        let svals = idx.sealed_log_files.values_view()
+        for i in 0u64..skeys.len() {
+            sealed_copy.insert(skeys[i], clone_checksum_entry(svals[i]))
+        }
+    }
+
+    if idx.unflushed_ops.is_empty()
+        && !did_reset
+        && idx.has_persisted_desc
+        && idx.slot == idx.persisted_slot
+        && idx.total_supply == idx.persisted_total_supply
+    {
+        return
+    }
+
+    let eff_ops_cap: u64 = if max_ops_per_frame == 0u64 {
+        IDX_LOG_MAX_OPS_PER_FRAME
+    } else if max_ops_per_frame > IDX_LOG_MAX_OPS_PER_FRAME {
+        IDX_LOG_MAX_OPS_PER_FRAME
+    } else {
+        max_ops_per_frame
+    }
+    let eff_seg_cap: u64 = if segment_cap_bytes == 0u64 {
+        IDX_LOG_SEGMENT_CAP
+    } else {
+        segment_cap_bytes
+    }
+
+    let next_seq_after: u32 = target_seq
+    if !idx.unflushed_ops.is_empty() {
+        let total_ops: u64 = idx.unflushed_ops.len()
+        let op_pos: u64 = 0u64
+        let cur_seq: u32 = target_seq
+        let ops_view: [DeltaLogOp] = idx.unflushed_ops.view_of()
+
+        while op_pos < total_ops {
+            if cur_seq == 0u32 || cur_seq == 0xffff_ffffu32 {
+                fail IndexError.Io { msg: "IndexStore.flush_deltas: frame_seq exhausted" }
+            }
+            // Rotate delta log segment if active segment reached segment cap.
+            if target_off >= eff_seg_cap {
+                let sealed_entry = checksum_idx_log_segment(idx.dir, target_seg, target_off)?
+                sealed_copy.insert(target_seg, move sealed_entry)
+                target_seg += 1u64
+                target_off = 0u64
+            }
+
+            let op_end: u64 = if op_pos + eff_ops_cap < total_ops {
+                op_pos + eff_ops_cap
+            } else {
+                total_ops
+            }
+            let log_path: str = std.path.join(idx.dir, idx_log_filename(target_seg))
+            truncate_stale_idx_log_tail_if_needed(log_path, target_off)?
+            let frame = encode_delta_frame(cur_seq, idx.slot, idx.total_supply, ops_view[op_pos..op_end])
+            let new_end: u64 = try {
+                safe.append_and_sync(log_path, frame.view_of())?
+            } catch {
+                e => fail safe_err_to_index_err("IndexStore.flush_deltas append_and_sync", e),
+            }
+            target_off = new_end
+            cur_seq += 1u32
+            op_pos = op_end
+        }
+        next_seq_after = cur_seq
+    }
+
+    let empty_shards = make_empty_index_shards()
+    let desc_files: Vec<safe.FileChecksumEntry> = if did_reset {
+        build_v2_descriptor_files(empty_shards.view_of(), sealed_copy)
+    } else {
+        build_v2_descriptor_files(idx.shards.view_of(), sealed_copy)
+    }
+    let new_base_slot: u64 = if did_reset { idx.slot } else { idx.base_slot }
+    let desc = make_v2_descriptor(idx.slot, new_base_slot, target_seg, target_off, idx.total_supply, move desc_files)
+    try {
+        safe.save_descriptor(idx.dir, INDEX_DESC_FILE, desc)?
+    } catch {
+        e => fail safe_err_to_index_err("IndexStore.flush_deltas save_descriptor", e),
+    }
+
+    if did_reset {
+        idx.shards = move empty_shards
+        note_index_all_changed(mut idx)
+        idx.shard_compacted_seq = make_zero_index_u32_table()
+        idx.base_slot = idx.slot
+        idx.needs_log_reset = false
+    }
+    idx.pending_stale_files.clear()
+    idx.sealed_log_files = move sealed_copy
+    idx.active_log_segment = target_seg
+    idx.active_log_offset = target_off
+    idx.next_frame_seq = next_seq_after
+    idx.unflushed_ops.clear()
+    idx.persisted_slot = idx.slot
+    idx.persisted_total_supply = idx.total_supply
+    idx.has_persisted_desc = true
+    idx.is_legacy_v1 = false
+
+    remove_paths_quiet(stale_paths.view_of())
+}
+
+/// Appends ONLY the uncommitted delta frame(s) (`BSIL` v1) to `idx_log_<seg:08>.bin` + `fsync`
+/// and atomically commits `index.desc` (never rewriting `BSIX` v2 base shards!).
+pub fn flush_deltas_impl(mut idx: IndexStore) needs { std.sys.Fs } fails { IndexError } {
+    flush_deltas_with_caps(mut idx, IDX_LOG_MAX_OPS_PER_FRAME, IDX_LOG_SEGMENT_CAP)?
+}
+
+/// Helper: materializes all in-RAM `base_*` + `delta_*` tables into partitioned `BSIX` v2 shards on disk
+/// and installs them via `install_prebuilt_shards_impl`.
+priv fn materialize_mem_tables_to_v2_shards(mut idx: IndexStore) needs { std.sys.Fs } fails { IndexError } {
+    ensure_dir_exists(idx.dir, "materialize_mem_tables_to_v2_shards")?
+    let built: Vec<IndexShardMeta> = []
+    let slot: u64 = idx.slot
+    let supply: u64 = idx.total_supply
+
+    // Prefix families 0, 1, 2, 4
+    let fam_ids: [u8; 4] = [INDEX_FAMILY_OWNER, INDEX_FAMILY_DELEGATE, INDEX_FAMILY_PROGRAM, INDEX_FAMILY_FIELDS]
+    for fi_idx in 0u64..4u64 {
+        let fam: u8 = fam_ids[fi_idx]
+        let buckets: Vec<PrefixBucket> = if fam == INDEX_FAMILY_OWNER {
+            compact_prefix_table_view(idx.base_owner_tokens.view_of(), idx.delta_owner_tokens)
+        } else if fam == INDEX_FAMILY_DELEGATE {
+            compact_prefix_table_view(idx.base_delegate_tokens.view_of(), idx.delta_delegate_tokens)
+        } else if fam == INDEX_FAMILY_PROGRAM {
+            compact_prefix_table_view(idx.base_program_accounts.view_of(), idx.delta_program_accounts)
+        } else {
+            compact_prefix_table_view(idx.base_fields.view_of(), idx.delta_fields)
+        }
+
+        // Partition buckets by shard `0..63` (already sorted by key ASC!).
+        let by_sh: Vec<Vec<u64>> = Vec.with_capacity(INDEX_SHARDS)
+        for _ in 0u64..INDEX_SHARDS {
+            by_sh.push([])
+        }
+        for bi in 0u64..buckets.len() {
+            let sh: u64 = index_shard_of_key(buckets[bi].key)
+            by_sh[sh].push(bi)
+        }
+        for sh in 0u64..INDEX_SHARDS {
+            if by_sh[sh].is_empty() {
+                continue
+            }
+            let gen: u64 = idx.shard_gens[fam.to_u64()][sh] + 1u64
+            let w = BsixV2StreamWriter.create(idx.dir, fam, sh, gen, slot, 0u32)?
+            let w_err: Option<IndexError> = try {
+                for bi in by_sh[sh] {
+                    let k = buckets[bi].key
+                    for e in buckets[bi].entries {
+                        w.push_prefix_entry(k, e.prefix8, e.count)?
+                    }
+                }
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            if w_err is .Some(err) {
+                w.abort()
+                fail err
+            }
+            if w.finish(false)? is .Some(meta) {
+                built.push(move meta)
+            }
+        }
+    }
+
+    // Mint family 3
+    let mint_buckets = compact_mint_table_view(idx.base_mint_holders.view_of(), idx.delta_mint_holders)
+    let mint_by_sh: Vec<Vec<u64>> = Vec.with_capacity(INDEX_SHARDS)
+    for _ in 0u64..INDEX_SHARDS {
+        mint_by_sh.push([])
+    }
+    for bi in 0u64..mint_buckets.len() {
+        let sh: u64 = index_shard_of_key(mint_buckets[bi].mint)
+        mint_by_sh[sh].push(bi)
+    }
+    for sh in 0u64..INDEX_SHARDS {
+        if mint_by_sh[sh].is_empty() {
+            continue
+        }
+        let gen: u64 = idx.shard_gens[INDEX_FAMILY_MINT.to_u64()][sh] + 1u64
+        let w = BsixV2StreamWriter.create(idx.dir, INDEX_FAMILY_MINT, sh, gen, slot, 0u32)?
+        let w_err: Option<IndexError> = try {
+            for bi in mint_by_sh[sh] {
+                let m = mint_buckets[bi].mint
+                for e in mint_buckets[bi].entries {
+                    w.push_mint_entry(m, e.amount, e.prefix8, e.count)?
+                }
+            }
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if w_err is .Some(err) {
+            w.abort()
+            fail err
+        }
+        if w.finish(false)? is .Some(meta) {
+            built.push(move meta)
+        }
+    }
+
+    install_prebuilt_shards_impl(mut idx, slot, supply, move built)?
+}
+
+/// Durably persists `idx` on disk (NEVER hits a 256 MiB file cap!).
+/// - On a disk-backed v2 store with incremental deltas: appends only the uncommitted delta frame via `flush_deltas()`.
+/// - On a large uncommitted base rebuild or legacy v1 upgrade: writes partitioned `BSIX` v2 shards + `index.desc`.
+pub fn IndexStore.save(mut idx: IndexStore) needs { std.sys.Fs } fails { IndexError } {
+    if idx.dir.len() == 0u64 {
+        fail IndexError.Io { msg: "IndexStore.save: empty directory path" }
+    }
+    if idx.is_legacy_v1 {
+        materialize_mem_tables_to_v2_shards(mut idx)?
+        return
+    }
+    if idx.needs_log_reset && idx.unflushed_ops.len() >= 10_000u64 {
+        materialize_mem_tables_to_v2_shards(mut idx)?
+        return
+    }
+    flush_deltas_impl(mut idx)?
+}
+
+// ============================================================================
+// Background Single-Shard Compaction (`IndexStore.compact_one_shard`)
+// ============================================================================
+
+priv fn compare_prefix_delta_row(a: (codec.Key, u64, i64), b: (codec.Key, u64, i64)) -> std.Ordering {
+    match compare_keys(a.0, b.0) {
+        std.Ordering.Equal => {
+            if a.1 < b.1 { std.Ordering.Less }
+            else if a.1 > b.1 { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        },
+        other => other,
+    }
+}
+
+priv fn compare_mint_delta_row(a: (codec.Key, u64, u64, i64), b: (codec.Key, u64, u64, i64)) -> std.Ordering {
+    match compare_keys(a.0, b.0) {
+        std.Ordering.Equal => {
+            if a.1 > b.1 { std.Ordering.Less }
+            else if a.1 < b.1 { std.Ordering.Greater }
+            else if a.2 < b.2 { std.Ordering.Less }
+            else if a.2 > b.2 { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        },
+        other => other,
+    }
+}
+
+priv fn clamp_i64_to_u32(v: i64) -> u32 {
+    if v <= 0i64 {
+        0u32
+    } else if v > 0xffff_ffffi64 {
+        0xffff_ffffu32
+    } else {
+        v.to_u32()
+    }
+}
+
+priv fn compact_prefix_shard_stream(
+    dir: str,
+    family: u8,
+    shard_id: u64,
+    next_gen: u64,
+    slot: u64,
+    watermark_seq: u32,
+    old_meta_opt: Option<IndexShardMeta>,
+    delta_rows: [(codec.Key, u64, i64)],
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    let writer = BsixV2StreamWriter.create(dir, family, shard_id, next_gen, slot, watermark_seq)?
+    let merge_err: Option<IndexError> = try {
+        let di: u64 = 0u64
+        let dn: u64 = delta_rows.len()
+
+        if old_meta_opt is .Some(old_meta) {
+            if !old_meta.pages.is_empty() {
+                let old_path: str = std.path.join(dir, old_meta.file_name)
+                let old_fd: std.os.Fd = try {
+                    std.sys.Fs.open(old_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+                } catch {
+                    e => fail io_to_index_err("compact_one_shard open old prefix shard", e),
+                }
+                defer std.sys.Fs.close_quiet(move old_fd)
+
+                let page_entries: Vec<(codec.Key, u64, u32)> = Vec.with_capacity(1_500u64)
+                let pi: u64 = 0u64
+                while pi < old_meta.pages.len() {
+                    let pe: IndexPageEntry = old_meta.pages[pi]
+                    let raw_page: Vec<u8> = try {
+                        std.sys.Fs.read_exact_at(old_fd, pe.offset, pe.stored_len.to_u64())?
+                    } catch {
+                        e => fail io_to_index_err("compact_one_shard pread old prefix page", e),
+                    }
+                    let (rc, dec) = decode_bsix_v2_page_bytes(raw_page.view_of())?
+                    page_entries.clear()
+                    decode_all_prefix_entries_from_page(rc, dec.view_of(), mut page_entries)?
+
+                    let ei: u64 = 0u64
+                    while ei < page_entries.len() {
+                        let ok: codec.Key = page_entries[ei].0
+                        let op8: u64 = page_entries[ei].1
+                        let ocnt: u32 = page_entries[ei].2
+
+                        // Flush all delta rows strictly before `(ok, op8)`.
+                        while di < dn {
+                            let dk = delta_rows[di].0
+                            let dp8 = delta_rows[di].1
+                            let dval = delta_rows[di].2
+                            let cmp = match compare_keys(dk, ok) {
+                                std.Ordering.Equal => {
+                                    if dp8 < op8 { std.Ordering.Less }
+                                    else if dp8 > op8 { std.Ordering.Greater }
+                                    else { std.Ordering.Equal }
+                                },
+                                other => other,
+                            }
+                            if cmp is std.Ordering.Less {
+                                if dval > 0i64 {
+                                    writer.push_prefix_entry(dk, dp8, clamp_i64_to_u32(dval))?
+                                }
+                                di += 1u64
+                            } else {
+                                break
+                            }
+                        }
+
+                        // Merge with equal delta row if present, else pass old entry through.
+                        let net: i64 = ocnt.to_i64()
+                        if di < dn && delta_rows[di].0 == ok && delta_rows[di].1 == op8 {
+                            net = sat_add_i64(net, delta_rows[di].2)
+                            di += 1u64
+                        }
+                        if net > 0i64 {
+                            writer.push_prefix_entry(ok, op8, clamp_i64_to_u32(net))?
+                        }
+                        ei += 1u64
+                    }
+                    pi += 1u64
+                }
+            }
+        }
+
+        // Flush remaining delta rows after old shard ended.
+        while di < dn {
+            let dk = delta_rows[di].0
+            let dp8 = delta_rows[di].1
+            let dval = delta_rows[di].2
+            if dval > 0i64 {
+                writer.push_prefix_entry(dk, dp8, clamp_i64_to_u32(dval))?
+            }
+            di += 1u64
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    if merge_err is .Some(err) {
+        writer.abort()
+        fail err
+    }
+    // Write empty marker when watermark_seq > 0 so deleted entries never resurrect from older log frames.
+    writer.finish(watermark_seq > 0u32)?
+}
+
+priv fn compact_mint_shard_stream(
+    dir: str,
+    shard_id: u64,
+    next_gen: u64,
+    slot: u64,
+    watermark_seq: u32,
+    old_meta_opt: Option<IndexShardMeta>,
+    delta_rows: [(codec.Key, u64, u64, i64)],
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    let writer = BsixV2StreamWriter.create(dir, INDEX_FAMILY_MINT, shard_id, next_gen, slot, watermark_seq)?
+    let merge_err: Option<IndexError> = try {
+        let di: u64 = 0u64
+        let dn: u64 = delta_rows.len()
+
+        if old_meta_opt is .Some(old_meta) {
+            if !old_meta.pages.is_empty() {
+                let old_path: str = std.path.join(dir, old_meta.file_name)
+                let old_fd: std.os.Fd = try {
+                    std.sys.Fs.open(old_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+                } catch {
+                    e => fail io_to_index_err("compact_one_shard open old mint shard", e),
+                }
+                defer std.sys.Fs.close_quiet(move old_fd)
+
+                let page_entries: Vec<(codec.Key, u64, u64, u32)> = Vec.with_capacity(1_000u64)
+                let pi: u64 = 0u64
+                while pi < old_meta.pages.len() {
+                    let pe: IndexPageEntry = old_meta.pages[pi]
+                    let raw_page: Vec<u8> = try {
+                        std.sys.Fs.read_exact_at(old_fd, pe.offset, pe.stored_len.to_u64())?
+                    } catch {
+                        e => fail io_to_index_err("compact_one_shard pread old mint page", e),
+                    }
+                    let (rc, dec) = decode_bsix_v2_page_bytes(raw_page.view_of())?
+                    page_entries.clear()
+                    decode_all_mint_entries_from_page(rc, dec.view_of(), mut page_entries)?
+
+                    let ei: u64 = 0u64
+                    while ei < page_entries.len() {
+                        let om: codec.Key = page_entries[ei].0
+                        let oamt: u64 = page_entries[ei].1
+                        let op8: u64 = page_entries[ei].2
+                        let ocnt: u32 = page_entries[ei].3
+
+                        while di < dn {
+                            let dm = delta_rows[di].0
+                            let damt = delta_rows[di].1
+                            let dp8 = delta_rows[di].2
+                            let dval = delta_rows[di].3
+                            let cmp = compare_mint_delta_row((dm, damt, dp8, 0i64), (om, oamt, op8, 0i64))
+                            if cmp is std.Ordering.Less {
+                                if dval > 0i64 {
+                                    writer.push_mint_entry(dm, damt, dp8, clamp_i64_to_u32(dval))?
+                                }
+                                di += 1u64
+                            } else {
+                                break
+                            }
+                        }
+
+                        let net: i64 = ocnt.to_i64()
+                        if di < dn && delta_rows[di].0 == om && delta_rows[di].1 == oamt && delta_rows[di].2 == op8 {
+                            net = sat_add_i64(net, delta_rows[di].3)
+                            di += 1u64
+                        }
+                        if net > 0i64 {
+                            writer.push_mint_entry(om, oamt, op8, clamp_i64_to_u32(net))?
+                        }
+                        ei += 1u64
+                    }
+                    pi += 1u64
+                }
+            }
+        }
+
+        while di < dn {
+            let dm = delta_rows[di].0
+            let damt = delta_rows[di].1
+            let dp8 = delta_rows[di].2
+            let dval = delta_rows[di].3
+            if dval > 0i64 {
+                writer.push_mint_entry(dm, damt, dp8, clamp_i64_to_u32(dval))?
+            }
+            di += 1u64
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    if merge_err is .Some(err) {
+        writer.abort()
+        fail err
+    }
+    writer.finish(watermark_seq > 0u32)?
+}
+
+pub fn compact_one_shard_impl(
+    mut idx: IndexStore,
+    family: u8,
+    shard_id: u64,
+) -> bool needs { std.sys.Fs } fails { IndexError } {
+    let (did, _) = compact_one_shard_core(mut idx, family, shard_id, false)?
+    did
+}
+
+pub fn compact_one_shard_defer_unlink_impl(
+    mut idx: IndexStore,
+    family: u8,
+    shard_id: u64,
+) -> Option<Vec<str>> needs { std.sys.Fs } fails { IndexError } {
+    let (did, retired) = compact_one_shard_core(mut idx, family, shard_id, true)?
+    if did { .Some(move retired) } else { .None }
+}
+
+// ============================================================================
+// IndexStore.open (BSIX v2 + Delta Log Replay + Legacy v1 Fallback)
+// ============================================================================
+
+/// Opens an `IndexStore` from `dir`.
+/// - If `<dir>/index.desc` exists and lists legacy v1 snapshot (`index.a.bin`/`index.b.bin`/`index.bin`),
+///   reads & verifies it cleanly for backward compatibility.
+/// - If `<dir>/index.desc` exists in v2 format: loads ONLY compact `BSIX` v2 page directories
+///   (verifying exact length, header, and `dir_crc32c` -- sub-millisecond!), truncates any uncommitted
+///   tail on the active `idx_log_<seg:08>.bin` to `desc.log_end_offset`, and replays all delta segments
+///   respecting per-shard compaction watermarks. ZERO `base_prefix_keys` or `account_meta` in RAM!
+/// - If `<dir>/index.desc` does not exist: checks legacy descriptor-less files or returns fresh empty v2 store.
+pub fn IndexStore.open(dir: str) -> IndexStore needs { std.sys.Fs } fails { IndexError } {
+    if dir.len() == 0u64 {
+        return IndexStore.empty("")
+    }
+
+    let desc_opt: Option<safe.StoreDescriptor> = try {
+        safe.load_descriptor(dir, INDEX_DESC_FILE)?
+    } catch {
+        e => fail safe_err_to_index_err("IndexStore.open load_descriptor", e),
+    }
+
+    if desc_opt is .Some(desc) {
+        // Backward-compatible legacy v1 path (`index.a.bin`, `index.b.bin`, `index.bin`).
+        if find_legacy_descriptor_entry(desc) is .Some(entry) {
+            if (entry.name == INDEX_BIN_A_FILE && desc.log_segment != 0u64)
+                || (entry.name == INDEX_BIN_B_FILE && desc.log_segment != 1u64)
+            {
+                fail IndexError.Io { msg: "IndexStore.open: descriptor active slot mismatch for ${entry.name}" }
+            }
+            let bin_path = std.path.join(dir, entry.name)
+            let raw: Vec<u8> = try {
+                safe.read_verified(bin_path, entry.len, entry.crc32c)?
+            } catch {
+                e => fail safe_err_to_index_err("IndexStore.open read_verified", e),
+            }
+            let got_b3 = hash.blake3(raw.view_of())
+            if !digest32_eq(got_b3, entry.blake3) {
+                fail IndexError.Io { msg: "IndexStore.open: ${entry.name} blake3 mismatch" }
+            }
+            let decoded = decode_index_snapshot(dir, raw.view_of())?
+            if decoded.slot != desc.exact_slot {
+                fail IndexError.Io { msg: "IndexStore.open: descriptor slot mismatch with ${entry.name}" }
+            }
+            decoded.active_save_slot = if entry.name == INDEX_BIN_A_FILE { 0u8 } else { 1u8 }
+            decoded.has_save_slot = true
+            return decoded
+        }
+
+        // V2 path (`BSIX` v2 shards + append-only `idx_log_*.bin` delta segments).
+        let total_supply: u64 = decode_total_supply_le(desc.lthash_bytes.view_of())?
+        let shards = make_empty_index_shards()
+        let shard_gens = make_zero_index_u64_table()
+        let shard_compacted_seq = make_zero_index_u32_table()
+        let sealed_log_files: Map<u64, safe.FileChecksumEntry> = Map.new()
+        let sealed_seg_ids: Vec<u64> = []
+
+        for entry in desc.files {
+            if parse_index_shard_filename(entry.name) is .Some((fam, sh, gen)) {
+                let fi: u64 = fam.to_u64()
+                if shards[fi][sh].is_some() {
+                    fail IndexError.Io { msg: "IndexStore.open: duplicate shard in index.desc (${entry.name})" }
+                }
+                let (meta, cseq) = load_index_shard_meta(dir, fam, sh, gen, entry)?
+                shards[fi][sh] = .Some(move meta)
+                if gen > shard_gens[fi][sh] {
+                    shard_gens[fi][sh] = gen
+                }
+                shard_compacted_seq[fi][sh] = cseq
+            } else if parse_idx_log_filename(entry.name) is .Some(seg) {
+                if seg >= desc.log_segment {
+                    fail IndexError.Io { msg: "IndexStore.open: sealed idx_log id >= active (${entry.name})" }
+                }
+                if sealed_log_files.contains(seg) {
+                    fail IndexError.Io { msg: "IndexStore.open: duplicate sealed idx_log (${entry.name})" }
+                }
+                let verified = checksum_idx_log_segment(dir, seg, entry.len)?
+                if verified.crc32c != entry.crc32c || !digest32_eq(verified.blake3, entry.blake3) {
+                    fail IndexError.Io { msg: "IndexStore.open: sealed idx_log checksum mismatch (${entry.name})" }
+                }
+                sealed_log_files.insert(seg, clone_checksum_entry(entry))
+                sealed_seg_ids.push(seg)
+            } else {
+                fail IndexError.Io { msg: "IndexStore.open: unexpected file in index.desc (${entry.name})" }
+            }
+        }
+
+        // Crash recovery: truncate any uncommitted partial tail past `desc.log_end_offset`.
+        let active_seg: u64 = desc.log_segment
+        let active_end: u64 = desc.log_end_offset
+        let active_path: str = std.path.join(dir, idx_log_filename(active_seg))
+        let active_exists: bool = try {
+            std.sys.Fs.exists(active_path)?
+        } catch {
+            e => fail io_to_index_err("IndexStore.open active log exists", e),
+        }
+        if active_end > 0u64 || active_exists {
+            try {
+                safe.truncate_log_tail(active_path, active_end)?
+            } catch {
+                e => fail safe_err_to_index_err("IndexStore.open truncate_log_tail", e),
+            }
+        }
+        if active_seg < std.u64.MAX {
+            cleanup_orphan_idx_logs(dir, active_seg + 1u64)
+        }
+
+        let delta_owner: Map<codec.Key, Map<u64, i64>> = Map.new()
+        let delta_del: Map<codec.Key, Map<u64, i64>> = Map.new()
+        let delta_prog: Map<codec.Key, Map<u64, i64>> = Map.new()
+        let delta_mint: Map<codec.Key, Map<MintHolderKey, i64>> = Map.new()
+        let delta_fields: Map<codec.Key, Map<u64, i64>> = Map.new()
+        let max_seq: u32 = 0u32
+
+        sealed_seg_ids.sort_u64()
+        for seg in sealed_seg_ids {
+            if sealed_log_files.get_view(seg) is .Some(entry) {
+                let (sseq, _, _) = replay_idx_log_segment(
+                    dir,
+                    seg,
+                    entry.len,
+                    shard_compacted_seq.view_of(),
+                    mut delta_owner,
+                    mut delta_del,
+                    mut delta_prog,
+                    mut delta_mint,
+                    mut delta_fields,
+                )?
+                if sseq > max_seq {
+                    max_seq = sseq
+                }
+            }
+        }
+        if active_end > 0u64 {
+            let (aseq, _, _) = replay_idx_log_segment(
+                dir,
+                active_seg,
+                active_end,
+                shard_compacted_seq.view_of(),
+                mut delta_owner,
+                mut delta_del,
+                mut delta_prog,
+                mut delta_mint,
+                mut delta_fields,
+            )?
+            if aseq > max_seq {
+                max_seq = aseq
+            }
+        }
+        for fi in 0u64..INDEX_FAMILY_COUNT {
+            for si in 0u64..INDEX_SHARDS {
+                if shard_compacted_seq[fi][si] > max_seq {
+                    max_seq = shard_compacted_seq[fi][si]
+                }
+            }
+        }
+        if max_seq == 0xffff_ffffu32 {
+            fail IndexError.Io { msg: "IndexStore.open: frame_seq watermark overflow" }
+        }
+
+        let out = IndexStore.empty(dir)
+        out.slot = desc.exact_slot
+        out.base_slot = desc.base_slot
+        out.total_supply = total_supply
+        out.shards = move shards
+        out.shard_gens = move shard_gens
+        out.shard_compacted_seq = move shard_compacted_seq
+        out.delta_owner_tokens = move delta_owner
+        out.delta_delegate_tokens = move delta_del
+        out.delta_program_accounts = move delta_prog
+        out.delta_mint_holders = move delta_mint
+        out.delta_fields = move delta_fields
+        out.sealed_log_files = move sealed_log_files
+        out.active_log_segment = active_seg
+        out.active_log_offset = active_end
+        out.next_frame_seq = max_seq + 1u32
+        out.persisted_slot = desc.exact_slot
+        out.persisted_total_supply = total_supply
+        out.has_persisted_desc = true
+        out.is_legacy_v1 = false
+        return out
+    }
+
+    // Descriptor-less fallback: inspect legacy v1 double-buffered slots and `index.bin`.
+    let candidates: [str; 3] = [INDEX_BIN_A_FILE, INDEX_BIN_B_FILE, INDEX_BIN_FILE]
+    let any_exists = false
+    let best: Option<IndexStore> = .None
+    let last_err: Option<IndexError> = .None
+
+    for ci in 0u64..3u64 {
+        let cname = candidates[ci]
+        let cpath = std.path.join(dir, cname)
+        let exists: bool = try {
+            std.sys.Fs.exists(cpath)?
+        } catch {
+            e => fail IndexError.Io { msg: "IndexStore.open exists: ${e.path}" },
+        }
+        if !exists {
+            continue
+        }
+        any_exists = true
+        let parsed: Option<IndexStore> = try {
+            .Some(read_direct_legacy_snapshot_file(dir, cname)?)
+        } catch {
+            e => {
+                last_err = .Some(e)
+                .None
+            },
+        }
+        if parsed is .Some(cand) {
+            let take_cand = match best {
+                .None => true,
+                .Some(prev) => cand.slot > prev.slot,
+            }
+            if take_cand {
+                best = .Some(move cand)
+            }
+        }
+    }
+
+    if !any_exists {
+        let fresh = IndexStore.empty(dir)
+        fresh.has_save_slot = true
+        return fresh
+    }
+    match best {
+        .Some(found) => found,
+        .None => match last_err {
+            .Some(e) => fail e,
+            .None => fail IndexError.Io { msg: "IndexStore.open: no valid snapshot found" },
+        },
+    }
+}
+
+// ============================================================================
+// Disk-Aware Exact Section 9.2 Parity Digest (`parity_digest_fs`)
+// ============================================================================
+
+priv fn parity_of_disk_prefix_family(
+    dir: str,
+    fam_shards: [Option<IndexShardMeta>],
+    mem_base: [PrefixBucket],
+    delta: Map<codec.Key, Map<u64, i64>>,
+) -> (u64, u64) needs { std.sys.Fs } fails { IndexError } {
+    let has_disk_shards: bool = false
+    for sh in 0u64..fam_shards.len() {
+        if fam_shards[sh].is_some() {
+            has_disk_shards = true
+            break
+        }
+    }
+    if !has_disk_shards {
+        return parity_of_prefix_table(mem_base, delta)
+    }
+
+    let count: u64 = 0u64
+    let sum: u64 = 0u64
+    for sh in 0u64..INDEX_SHARDS {
+        let delta_rows: Vec<(codec.Key, u64, i64)> = []
+        for k in delta.keys_view() {
+            if index_shard_of_key(k) == sh {
+                if delta.get_view(k) is .Some(dv) {
+                    dv.for_each { p8, d =>
+                        if d != 0i64 {
+                            delta_rows.push((k, p8, d))
+                        }
+                    }
+                }
+            }
+        }
+        if delta_rows.len() > 1u64 {
+            delta_rows.sort_by { a, b => compare_prefix_delta_row(a, b) }
+        }
+        let di: u64 = 0u64
+        let dn: u64 = delta_rows.len()
+
+        if fam_shards[sh] is .Some(meta) {
+            if !meta.pages.is_empty() {
+                let path: str = std.path.join(dir, meta.file_name)
+                let fd: std.os.Fd = try {
+                    std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+                } catch {
+                    e => fail io_to_index_err("parity_digest_fs open shard", e),
+                }
+                defer std.sys.Fs.close_quiet(move fd)
+
+                let page_entries: Vec<(codec.Key, u64, u32)> = Vec.with_capacity(1_500u64)
+                for pi in 0u64..meta.pages.len() {
+                    let pe: IndexPageEntry = meta.pages[pi]
+                    let raw_page: Vec<u8> = try {
+                        std.sys.Fs.read_exact_at(fd, pe.offset, pe.stored_len.to_u64())?
+                    } catch {
+                        e => fail io_to_index_err("parity_digest_fs pread page", e),
+                    }
+                    let (rc, dec) = decode_bsix_v2_page_bytes(raw_page.view_of())?
+                    page_entries.clear()
+                    decode_all_prefix_entries_from_page(rc, dec.view_of(), mut page_entries)?
+
+                    for row in page_entries {
+                        let ok = row.0
+                        let op8 = row.1
+                        let ocnt = row.2
+                        while di < dn {
+                            let dk = delta_rows[di].0
+                            let dp8 = delta_rows[di].1
+                            let dval = delta_rows[di].2
+                            let cmp = compare_prefix_delta_row((dk, dp8, 0i64), (ok, op8, 0i64))
+                            if cmp is std.Ordering.Less {
+                                if dval > 0i64 {
+                                    let c = clamp_i64_to_u32(dval)
+                                    count += c.to_u64()
+                                    sum = wrap_add_u64(sum, hash_prefix_entry(dk, PrefixCount { prefix8: dp8, count: c }))
+                                }
+                                di += 1u64
+                            } else {
+                                break
+                            }
+                        }
+                        let net: i64 = ocnt.to_i64()
+                        if di < dn && delta_rows[di].0 == ok && delta_rows[di].1 == op8 {
+                            net = sat_add_i64(net, delta_rows[di].2)
+                            di += 1u64
+                        }
+                        if net > 0i64 {
+                            let c = clamp_i64_to_u32(net)
+                            count += c.to_u64()
+                            sum = wrap_add_u64(sum, hash_prefix_entry(ok, PrefixCount { prefix8: op8, count: c }))
+                        }
+                    }
+                }
+            }
+        }
+        while di < dn {
+            let dk = delta_rows[di].0
+            let dp8 = delta_rows[di].1
+            let dval = delta_rows[di].2
+            if dval > 0i64 {
+                let c = clamp_i64_to_u32(dval)
+                count += c.to_u64()
+                sum = wrap_add_u64(sum, hash_prefix_entry(dk, PrefixCount { prefix8: dp8, count: c }))
+            }
+            di += 1u64
+        }
+    }
+    (count, sum)
+}
+
+priv fn parity_of_disk_mint_family(
+    dir: str,
+    fam_shards: [Option<IndexShardMeta>],
+    mem_base: [MintBucket],
+    delta: Map<codec.Key, Map<MintHolderKey, i64>>,
+) -> (u64, u64) needs { std.sys.Fs } fails { IndexError } {
+    let has_disk_shards: bool = false
+    for sh in 0u64..fam_shards.len() {
+        if fam_shards[sh].is_some() {
+            has_disk_shards = true
+            break
+        }
+    }
+    if !has_disk_shards {
+        return parity_of_mint_table(mem_base, delta)
+    }
+
+    let count: u64 = 0u64
+    let sum: u64 = 0u64
+    for sh in 0u64..INDEX_SHARDS {
+        let delta_rows: Vec<(codec.Key, u64, u64, i64)> = []
+        for k in delta.keys_view() {
+            if index_shard_of_key(k) == sh {
+                if delta.get_view(k) is .Some(dv) {
+                    dv.for_each { mk, d =>
+                        if d != 0i64 {
+                            delta_rows.push((k, mk.amount, mk.prefix8, d))
+                        }
+                    }
+                }
+            }
+        }
+        if delta_rows.len() > 1u64 {
+            delta_rows.sort_by { a, b => compare_mint_delta_row(a, b) }
+        }
+        let di: u64 = 0u64
+        let dn: u64 = delta_rows.len()
+
+        if fam_shards[sh] is .Some(meta) {
+            if !meta.pages.is_empty() {
+                let path: str = std.path.join(dir, meta.file_name)
+                let fd: std.os.Fd = try {
+                    std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+                } catch {
+                    e => fail io_to_index_err("parity_digest_fs open mint shard", e),
+                }
+                defer std.sys.Fs.close_quiet(move fd)
+
+                let page_entries: Vec<(codec.Key, u64, u64, u32)> = Vec.with_capacity(1_000u64)
+                for pi in 0u64..meta.pages.len() {
+                    let pe: IndexPageEntry = meta.pages[pi]
+                    let raw_page: Vec<u8> = try {
+                        std.sys.Fs.read_exact_at(fd, pe.offset, pe.stored_len.to_u64())?
+                    } catch {
+                        e => fail io_to_index_err("parity_digest_fs pread mint page", e),
+                    }
+                    let (rc, dec) = decode_bsix_v2_page_bytes(raw_page.view_of())?
+                    page_entries.clear()
+                    decode_all_mint_entries_from_page(rc, dec.view_of(), mut page_entries)?
+
+                    for row in page_entries {
+                        let om = row.0
+                        let oamt = row.1
+                        let op8 = row.2
+                        let ocnt = row.3
+                        while di < dn {
+                            let dm = delta_rows[di].0
+                            let damt = delta_rows[di].1
+                            let dp8 = delta_rows[di].2
+                            let dval = delta_rows[di].3
+                            let cmp = compare_mint_delta_row((dm, damt, dp8, 0i64), (om, oamt, op8, 0i64))
+                            if cmp is std.Ordering.Less {
+                                if dval > 0i64 {
+                                    let c = clamp_i64_to_u32(dval)
+                                    count += c.to_u64()
+                                    sum = wrap_add_u64(sum, hash_mint_entry(dm, MintHolderEntry { amount: damt, prefix8: dp8, count: c }))
+                                }
+                                di += 1u64
+                            } else {
+                                break
+                            }
+                        }
+                        let net: i64 = ocnt.to_i64()
+                        if di < dn && delta_rows[di].0 == om && delta_rows[di].1 == oamt && delta_rows[di].2 == op8 {
+                            net = sat_add_i64(net, delta_rows[di].3)
+                            di += 1u64
+                        }
+                        if net > 0i64 {
+                            let c = clamp_i64_to_u32(net)
+                            count += c.to_u64()
+                            sum = wrap_add_u64(sum, hash_mint_entry(om, MintHolderEntry { amount: oamt, prefix8: op8, count: c }))
+                        }
+                    }
+                }
+            }
+        }
+        while di < dn {
+            let dm = delta_rows[di].0
+            let damt = delta_rows[di].1
+            let dp8 = delta_rows[di].2
+            let dval = delta_rows[di].3
+            if dval > 0i64 {
+                let c = clamp_i64_to_u32(dval)
+                count += c.to_u64()
+                sum = wrap_add_u64(sum, hash_mint_entry(dm, MintHolderEntry { amount: damt, prefix8: dp8, count: c }))
+            }
+            di += 1u64
+        }
+    }
+    (count, sum)
+}
+
+/// Computes exact Section 9.2 entry counts and 64-bit hash sums across all 5 families,
+/// streaming disk-backed `BSIX` v2 shards merged with in-RAM deltas.
+pub fn IndexStore.parity_digest_fs(idx: IndexStore) -> IndexParityDigest needs { std.sys.Fs } fails { IndexError } {
+    let (oe, os) = parity_of_disk_prefix_family(
+        idx.dir,
+        idx.shards[INDEX_FAMILY_OWNER.to_u64()].view_of(),
+        idx.base_owner_tokens.view_of(),
+        idx.delta_owner_tokens,
+    )?
+    let (de, ds) = parity_of_disk_prefix_family(
+        idx.dir,
+        idx.shards[INDEX_FAMILY_DELEGATE.to_u64()].view_of(),
+        idx.base_delegate_tokens.view_of(),
+        idx.delta_delegate_tokens,
+    )?
+    let (pe, ps) = parity_of_disk_prefix_family(
+        idx.dir,
+        idx.shards[INDEX_FAMILY_PROGRAM.to_u64()].view_of(),
+        idx.base_program_accounts.view_of(),
+        idx.delta_program_accounts,
+    )?
+    let (me, ms) = parity_of_disk_mint_family(
+        idx.dir,
+        idx.shards[INDEX_FAMILY_MINT.to_u64()].view_of(),
+        idx.base_mint_holders.view_of(),
+        idx.delta_mint_holders,
+    )?
+    let (fe, fs) = parity_of_disk_prefix_family(
+        idx.dir,
+        idx.shards[INDEX_FAMILY_FIELDS.to_u64()].view_of(),
+        idx.base_fields.view_of(),
+        idx.delta_fields,
+    )?
+    IndexParityDigest {
+        owner_entries: oe,
+        owner_hash_sum: os,
+        delegate_entries: de,
+        delegate_hash_sum: ds,
+        program_entries: pe,
+        program_hash_sum: ps,
+        mint_entries: me,
+        mint_hash_sum: ms,
+        field_entries: fe,
+        field_hash_sum: fs,
+    }
+}

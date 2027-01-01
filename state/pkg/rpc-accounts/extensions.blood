@@ -1,0 +1,665 @@
+/// Token-2022 TLV extension decoders (all 28 extensions + unparseableExtension fallback),
+/// SPL Token / Token-2022 `jsonParsed` account/mint/multisig encoder, and full account encoding
+/// (`base64`, `base64+zstd`, `base58`, `jsonParsed`) with `dataSlice`.
+/// Reference: `state/src/rpc/extensions.rs` and `state/src/rpc.rs`.
+namespace rpc_accounts
+
+priv const EXT_TOKEN_METADATA: u16 = 19
+
+priv enum ExtField {
+    Address
+    MaybeAddress
+    Bytes(u64)
+    MaybeBytes(u64)
+    Flag
+    I16
+    I64
+    U64
+    Factor
+    State
+    Fee
+}
+
+priv fn bytes_any_nonzero(slice: [u8]) -> bool {
+    for b in slice {
+        if b != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn take_slice(data: [u8], mut pos: u64, count: u64) -> Option<[u8]> {
+    if pos > data.len() || data.len() - pos < count {
+        return .None
+    }
+    let s = data[pos..pos + count]
+    pos += count
+    .Some(s)
+}
+
+priv fn read_ext_key32(data: [u8], mut pos: u64) -> Option<codec.Key> {
+    let .Some(s) = take_slice(data, mut pos, 32) else { return .None }
+    let bytes: [u8; 32] = [0u8; 32]
+    for i in 0..32 { bytes[i] = s[i] }
+    .Some(codec.Key { bytes })
+}
+
+priv fn read_ext_field(field: ExtField, data: [u8], mut pos: u64) -> Option<codec.JsonValue> {
+    match field {
+        ExtField.Address => {
+            let .Some(k) = read_ext_key32(data, mut pos) else { return .None }
+            .Some(codec.JsonValue.Str(codec.key_to_base58(k)))
+        },
+        ExtField.MaybeAddress => {
+            let .Some(k) = read_ext_key32(data, mut pos) else { return .None }
+            if bytes_any_nonzero(k.bytes) {
+                .Some(codec.JsonValue.Str(codec.key_to_base58(k)))
+            } else {
+                .Some(codec.JsonValue.Null)
+            }
+        },
+        ExtField.Bytes(count) => {
+            let .Some(s) = take_slice(data, mut pos, count) else { return .None }
+            .Some(codec.JsonValue.Str(codec.base64_encode(s)))
+        },
+        ExtField.MaybeBytes(count) => {
+            let .Some(s) = take_slice(data, mut pos, count) else { return .None }
+            if bytes_any_nonzero(s) {
+                .Some(codec.JsonValue.Str(codec.base64_encode(s)))
+            } else {
+                .Some(codec.JsonValue.Null)
+            }
+        },
+        ExtField.Flag => {
+            let .Some(s) = take_slice(data, mut pos, 1) else { return .None }
+            .Some(codec.JsonValue.Bool(s[0] != 0u8))
+        },
+        ExtField.I16 => {
+            let .Some(s) = take_slice(data, mut pos, 2) else { return .None }
+            .Some(codec.JsonValue.Int(std.bytes.load_i16_le(s, 0).to_i64()))
+        },
+        ExtField.I64 => {
+            let .Some(s) = take_slice(data, mut pos, 8) else { return .None }
+            .Some(codec.JsonValue.Int(std.bytes.load_i64_le(s, 0)))
+        },
+        ExtField.U64 => {
+            let .Some(s) = take_slice(data, mut pos, 8) else { return .None }
+            .Some(codec.JsonValue.Uint(std.bytes.load_u64_le(s, 0)))
+        },
+        ExtField.Factor => {
+            let .Some(s) = take_slice(data, mut pos, 8) else { return .None }
+            let f = std.f64.from_bits(std.bytes.load_u64_le(s, 0))
+            .Some(codec.JsonValue.Str(format_f64_rust_display(f)))
+        },
+        ExtField.State => {
+            let .Some(s) = take_slice(data, mut pos, 1) else { return .None }
+            let label = if s[0] == 1u8 {
+                "initialized"
+            } else if s[0] == 2u8 {
+                "frozen"
+            } else {
+                "uninitialized"
+            }
+            .Some(codec.JsonValue.Str(label))
+        },
+        ExtField.Fee => {
+            let .Some(s) = take_slice(data, mut pos, 18) else { return .None }
+            let epoch = std.bytes.load_u64_le(s, 0)
+            let max_fee = std.bytes.load_u64_le(s, 8)
+            let bps = std.bytes.load_u16_le(s, 16)
+            .Some(codec.JsonValue.Object([
+                ("epoch", codec.JsonValue.Uint(epoch)),
+                ("maximumFee", codec.JsonValue.Uint(max_fee)),
+                ("transferFeeBasisPoints", codec.JsonValue.Uint(bps.to_u64())),
+            ]))
+        },
+    }
+}
+
+priv fn decode_fixed_extension_state(
+    spec: [(str, ExtField)],
+    value: [u8],
+) -> Option<codec.JsonValue> {
+    if spec.is_empty() {
+        return .Some(codec.JsonValue.Null)
+    }
+    let pos: u64 = 0
+    let fields: Vec<(str, codec.JsonValue)> = Vec.with_capacity(spec.len())
+    for item in spec {
+        let .Some(v) = read_ext_field(item.1, value, mut pos) else {
+            return .None
+        }
+        fields.push((item.0.clone(), move v))
+    }
+    if pos != value.len() {
+        return .None
+    }
+    // Sort fields alphabetically to match serde_json::Map (BTreeMap) ordering.
+    fields.sort_by { a, b => a.0.cmp(b.0) }
+    .Some(codec.JsonValue.Object(move fields))
+}
+
+priv fn read_borsh_utf8(data: [u8], mut pos: u64) -> Option<str> {
+    let .Some(lb) = take_slice(data, mut pos, 4) else { return .None }
+    let len = std.bytes.load_u32_le(lb, 0).to_u64()
+    let .Some(raw) = take_slice(data, mut pos, len) else { return .None }
+    if !std.bytes.is_valid_utf8(raw) {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(raw)
+    try {
+        .Some(std.bytes.Bytes.into_str(move out)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn decode_token_metadata_extension(value: [u8]) -> Option<codec.JsonValue> {
+    let pos: u64 = 0
+    let .Some(update_authority) = read_ext_field(ExtField.MaybeAddress, value, mut pos) else { return .None }
+    let .Some(mint) = read_ext_field(ExtField.Address, value, mut pos) else { return .None }
+    let .Some(name) = read_borsh_utf8(value, mut pos) else { return .None }
+    let .Some(symbol) = read_borsh_utf8(value, mut pos) else { return .None }
+    let .Some(uri) = read_borsh_utf8(value, mut pos) else { return .None }
+    let .Some(cnt_b) = take_slice(value, mut pos, 4) else { return .None }
+    let count = std.bytes.load_u32_le(cnt_b, 0).to_u64()
+    // Bounds check: each pair requires at least 8 bytes for the two u32 length prefixes.
+    if count > (value.len() - pos) / 8 {
+        return .None
+    }
+    let more: Vec<codec.JsonValue> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let .Some(k) = read_borsh_utf8(value, mut pos) else { return .None }
+        let .Some(v) = read_borsh_utf8(value, mut pos) else { return .None }
+        more.push(codec.JsonValue.Array([codec.JsonValue.Str(move k), codec.JsonValue.Str(move v)]))
+    }
+    .Some(codec.JsonValue.Object([
+        ("additionalMetadata", codec.JsonValue.Array(move more)),
+        ("mint", move mint),
+        ("name", codec.JsonValue.Str(move name)),
+        ("symbol", codec.JsonValue.Str(move symbol)),
+        ("updateAuthority", move update_authority),
+        ("uri", codec.JsonValue.Str(move uri)),
+    ]))
+}
+
+priv fn decode_single_extension(kind: u16, value: [u8]) -> Option<(str, codec.JsonValue)> {
+    if kind == EXT_TOKEN_METADATA {
+        let .Some(st) = decode_token_metadata_extension(value) else { return .None }
+        return .Some(("tokenMetadata", move st))
+    }
+    if kind == 1u16 {
+        let spec: [(str, ExtField); 5] = [
+            ("transferFeeConfigAuthority", ExtField.MaybeAddress),
+            ("withdrawWithheldAuthority", ExtField.MaybeAddress),
+            ("withheldAmount", ExtField.U64),
+            ("olderTransferFee", ExtField.Fee),
+            ("newerTransferFee", ExtField.Fee),
+        ]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("transferFeeConfig", move st))
+    }
+    if kind == 2u16 {
+        let spec: [(str, ExtField); 1] = [("withheldAmount", ExtField.U64)]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("transferFeeAmount", move st))
+    }
+    if kind == 3u16 {
+        let spec: [(str, ExtField); 1] = [("closeAuthority", ExtField.MaybeAddress)]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("mintCloseAuthority", move st))
+    }
+    if kind == 4u16 {
+        let spec: [(str, ExtField); 3] = [
+            ("authority", ExtField.MaybeAddress),
+            ("autoApproveNewAccounts", ExtField.Flag),
+            ("auditorElgamalPubkey", ExtField.MaybeBytes(32)),
+        ]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("confidentialTransferMint", move st))
+    }
+    if kind == 5u16 {
+        let spec: [(str, ExtField); 12] = [
+            ("approved", ExtField.Flag),
+            ("elgamalPubkey", ExtField.Bytes(32)),
+            ("pendingBalanceLo", ExtField.Bytes(64)),
+            ("pendingBalanceHi", ExtField.Bytes(64)),
+            ("availableBalance", ExtField.Bytes(64)),
+            ("decryptableAvailableBalance", ExtField.Bytes(36)),
+            ("allowConfidentialCredits", ExtField.Flag),
+            ("allowNonConfidentialCredits", ExtField.Flag),
+            ("pendingBalanceCreditCounter", ExtField.U64),
+            ("maximumPendingBalanceCreditCounter", ExtField.U64),
+            ("expectedPendingBalanceCreditCounter", ExtField.U64),
+            ("actualPendingBalanceCreditCounter", ExtField.U64),
+        ]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("confidentialTransferAccount", move st))
+    }
+    if kind == 6u16 {
+        let spec: [(str, ExtField); 1] = [("accountState", ExtField.State)]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("defaultAccountState", move st))
+    }
+    if kind == 7u16 {
+        return .Some(("immutableOwner", codec.JsonValue.Null))
+    }
+    if kind == 8u16 {
+        let spec: [(str, ExtField); 1] = [("requireIncomingTransferMemos", ExtField.Flag)]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("memoTransfer", move st))
+    }
+    if kind == 9u16 {
+        return .Some(("nonTransferable", codec.JsonValue.Null))
+    }
+    if kind == 10u16 {
+        let spec: [(str, ExtField); 5] = [
+            ("rateAuthority", ExtField.MaybeAddress),
+            ("initializationTimestamp", ExtField.I64),
+            ("preUpdateAverageRate", ExtField.I16),
+            ("lastUpdateTimestamp", ExtField.I64),
+            ("currentRate", ExtField.I16),
+        ]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("interestBearingConfig", move st))
+    }
+    if kind == 11u16 {
+        let spec: [(str, ExtField); 1] = [("lockCpi", ExtField.Flag)]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("cpiGuard", move st))
+    }
+    if kind == 12u16 {
+        let spec: [(str, ExtField); 1] = [("delegate", ExtField.MaybeAddress)]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("permanentDelegate", move st))
+    }
+    if kind == 13u16 {
+        return .Some(("nonTransferableAccount", codec.JsonValue.Null))
+    }
+    if kind == 14u16 {
+        let spec: [(str, ExtField); 2] = [
+            ("authority", ExtField.MaybeAddress),
+            ("programId", ExtField.MaybeAddress),
+        ]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("transferHook", move st))
+    }
+    if kind == 15u16 {
+        let spec: [(str, ExtField); 1] = [("transferring", ExtField.Flag)]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("transferHookAccount", move st))
+    }
+    if kind == 16u16 {
+        let spec: [(str, ExtField); 4] = [
+            ("authority", ExtField.MaybeAddress),
+            ("withdrawWithheldAuthorityElgamalPubkey", ExtField.Bytes(32)),
+            ("harvestToMintEnabled", ExtField.Flag),
+            ("withheldAmount", ExtField.Bytes(64)),
+        ]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("confidentialTransferFeeConfig", move st))
+    }
+    if kind == 17u16 {
+        let spec: [(str, ExtField); 1] = [("withheldAmount", ExtField.Bytes(64))]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("confidentialTransferFeeAmount", move st))
+    }
+    if kind == 18u16 {
+        let spec: [(str, ExtField); 2] = [
+            ("authority", ExtField.MaybeAddress),
+            ("metadataAddress", ExtField.MaybeAddress),
+        ]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("metadataPointer", move st))
+    }
+    if kind == 20u16 {
+        let spec: [(str, ExtField); 2] = [
+            ("authority", ExtField.MaybeAddress),
+            ("groupAddress", ExtField.MaybeAddress),
+        ]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("groupPointer", move st))
+    }
+    if kind == 21u16 {
+        let spec: [(str, ExtField); 4] = [
+            ("updateAuthority", ExtField.MaybeAddress),
+            ("mint", ExtField.Address),
+            ("size", ExtField.U64),
+            ("maxSize", ExtField.U64),
+        ]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("tokenGroup", move st))
+    }
+    if kind == 22u16 {
+        let spec: [(str, ExtField); 2] = [
+            ("authority", ExtField.MaybeAddress),
+            ("memberAddress", ExtField.MaybeAddress),
+        ]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("groupMemberPointer", move st))
+    }
+    if kind == 23u16 {
+        let spec: [(str, ExtField); 3] = [
+            ("mint", ExtField.Address),
+            ("group", ExtField.Address),
+            ("memberNumber", ExtField.U64),
+        ]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("tokenGroupMember", move st))
+    }
+    if kind == 24u16 {
+        let spec: [(str, ExtField); 4] = [
+            ("confidentialSupply", ExtField.Bytes(64)),
+            ("decryptableSupply", ExtField.Bytes(36)),
+            ("supplyElgamalPubkey", ExtField.Bytes(32)),
+            ("pendingBurn", ExtField.Bytes(64)),
+        ]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("confidentialMintBurn", move st))
+    }
+    if kind == 25u16 {
+        let spec: [(str, ExtField); 4] = [
+            ("authority", ExtField.MaybeAddress),
+            ("multiplier", ExtField.Factor),
+            ("newMultiplierEffectiveTimestamp", ExtField.I64),
+            ("newMultiplier", ExtField.Factor),
+        ]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("scaledUiAmountConfig", move st))
+    }
+    if kind == 26u16 {
+        let spec: [(str, ExtField); 2] = [
+            ("authority", ExtField.MaybeAddress),
+            ("paused", ExtField.Flag),
+        ]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("pausableConfig", move st))
+    }
+    if kind == 27u16 {
+        return .Some(("pausableAccount", codec.JsonValue.Null))
+    }
+    if kind == 28u16 {
+        let spec: [(str, ExtField); 1] = [("authority", ExtField.MaybeAddress)]
+        let .Some(st) = decode_fixed_extension_state(spec, value) else { return .None }
+        return .Some(("permissionedBurnConfig", move st))
+    }
+    .None
+}
+
+/// Decodes all Token-2022 TLV extensions of an account in order.
+/// Unrecognized or malformed entries emit `{ "extension": "unparseableExtension" }`.
+pub fn decode_token_2022_extensions(owner: codec.Key, data: [u8]) -> Vec<codec.JsonValue> {
+    let entries = scan_tlv_entries(owner, data)
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(entries.len())
+    for e in entries {
+        let val = data[e.start..e.start + e.len]
+        match decode_single_extension(e.kind, val) {
+            .Some((name, st)) => {
+                if st.is_null() {
+                    out.push(codec.JsonValue.Object([
+                        ("extension", codec.JsonValue.Str(name)),
+                    ]))
+                } else {
+                    out.push(codec.JsonValue.Object([
+                        ("extension", codec.JsonValue.Str(name)),
+                        ("state", move st),
+                    ]))
+                }
+            },
+            .None => {
+                out.push(codec.JsonValue.Object([
+                    ("extension", codec.JsonValue.Str("unparseableExtension")),
+                ]))
+            },
+        }
+    }
+    out
+}
+
+/// Extracts withheld transfer fee amount (u64) from a Token-2022 token account's
+/// `transferFeeAmount` (kind 2) extension, if present.
+pub fn token_account_withheld_fee(owner: codec.Key, data: [u8]) -> u64 {
+    let entries = scan_tlv_entries(owner, data)
+    for e in entries {
+        if e.kind == 2u16 && e.len >= 8 {
+            return std.bytes.load_u64_le(data, e.start)
+        }
+    }
+    0u64
+}
+
+/// Whether a mint takes a fee of every transfer.
+pub fn mint_takes_fees(owner: codec.Key, data: [u8]) -> bool {
+    let entries = scan_tlv_entries(owner, data)
+    for e in entries {
+        if e.kind == 1u16 && e.len >= 72 {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts harvested withheld transfer fee amount (u64 at offset 64) from a Token-2022 mint's
+/// `transferFeeConfig` (kind 1) extension, if present.
+pub fn mint_withheld_fee(owner: codec.Key, data: [u8]) -> u64 {
+    let entries = scan_tlv_entries(owner, data)
+    for e in entries {
+        if e.kind == 1u16 && e.len >= 72 {
+            return std.bytes.load_u64_le(data, e.start + 64)
+        }
+    }
+    0u64
+}
+
+// ============================================================================
+// SPL Token & Token-2022 `jsonParsed` Decoder
+// ============================================================================
+
+priv fn wrap_token_parsed(
+    program_name: str,
+    kind: str,
+    move info_fields: Vec<(str, codec.JsonValue)>,
+    owner: codec.Key,
+    data: [u8],
+    include_extensions: bool,
+) -> codec.JsonValue {
+    if include_extensions {
+        let exts = decode_token_2022_extensions(owner, data)
+        if !exts.is_empty() {
+            info_fields.push(("extensions", codec.JsonValue.Array(move exts)))
+        }
+    }
+    info_fields.sort_by { a, b => a.0.cmp(b.0) }
+    codec.JsonValue.Object([
+        ("parsed", codec.JsonValue.Object([
+            ("info", codec.JsonValue.Object(move info_fields)),
+            ("type", codec.JsonValue.Str(kind.clone())),
+        ])),
+        ("program", codec.JsonValue.Str(program_name.clone())),
+        ("space", codec.JsonValue.Uint(data.len())),
+    ])
+}
+
+/// Decodes an SPL Token or Token-2022 account (`account`, `mint`, or `multisig`) to `jsonParsed`.
+/// Returns `.None` if unparseable or if a token account's mint units are missing (never half-parsed!).
+pub fn decode_spl_token_json_parsed(
+    owner: codec.Key,
+    data: [u8],
+    units_map: Map<codec.Key, TokenUnits>,
+) -> Option<codec.JsonValue> {
+    let program_name = if owner == codec.TOKEN_2022_PROGRAM_ID {
+        "spl-token-2022"
+    } else if owner == codec.SPL_TOKEN_PROGRAM_ID {
+        "spl-token"
+    } else {
+        return .None
+    }
+
+    // 1. Token account (`account`)
+    if codec.parse_token_account_meta(owner, data) is .Some(meta) {
+        let units_opt: Option<TokenUnits> = match units_map.lookup(meta.mint) {
+            .Some(u) => .Some(u),
+            .None => if meta.mint == codec.WRAPPED_SOL_MINT { .Some(TokenUnits.plain(9u8)) } else { .None },
+        }
+        let .Some(u) = units_opt else {
+            return .None
+        }
+        let state_str = if meta.state == 0u8 {
+            "uninitialized"
+        } else if meta.state == 2u8 {
+            "frozen"
+        } else {
+            "initialized"
+        }
+        let info: Vec<(str, codec.JsonValue)> = [
+            ("isNative", codec.JsonValue.Bool(meta.is_native.is_some())),
+            ("mint", codec.JsonValue.Str(codec.key_to_base58(meta.mint))),
+            ("owner", codec.JsonValue.Str(codec.key_to_base58(meta.owner))),
+            ("state", codec.JsonValue.Str(state_str)),
+            ("tokenAmount", u.to_json(meta.amount)),
+        ]
+        if meta.is_native is .Some(reserve) {
+            info.push(("rentExemptReserve", u.to_json(reserve)))
+        }
+        if meta.delegate is .Some(del) {
+            info.push(("delegate", codec.JsonValue.Str(codec.key_to_base58(del))))
+            info.push(("delegatedAmount", u.to_json(meta.delegated_amount)))
+        }
+        if meta.close_authority is .Some(close_auth) {
+            info.push(("closeAuthority", codec.JsonValue.Str(codec.key_to_base58(close_auth))))
+        }
+        return .Some(wrap_token_parsed(program_name, "account", move info, owner, data, true))
+    }
+
+    // 2. Mint (`mint`)
+    if parse_spl_mint_account(owner, data) is .Some(mint) {
+        let freeze_v: codec.JsonValue = match mint.freeze_authority {
+            .Some(k) => codec.JsonValue.Str(codec.key_to_base58(k)),
+            .None => codec.JsonValue.Null,
+        }
+        let mint_auth_v: codec.JsonValue = match mint.mint_authority {
+            .Some(k) => codec.JsonValue.Str(codec.key_to_base58(k)),
+            .None => codec.JsonValue.Null,
+        }
+        let info: Vec<(str, codec.JsonValue)> = [
+            ("decimals", codec.JsonValue.Uint(mint.decimals.to_u64())),
+            ("freezeAuthority", move freeze_v),
+            ("isInitialized", codec.JsonValue.Bool(mint.is_initialized)),
+            ("mintAuthority", move mint_auth_v),
+            ("supply", codec.JsonValue.Str(codec.format_u64(mint.supply))),
+        ]
+        return .Some(wrap_token_parsed(program_name, "mint", move info, owner, data, true))
+    }
+
+    // 3. Multisig (`multisig`): exact 355 bytes = [required, valid, is_init == 1, 11 * 32-byte signers]
+    if data.len() == 355 && data[2] == 1u8 {
+        let required = data[0]
+        let valid = data[1]
+        let signers: Vec<codec.JsonValue> = []
+        for idx in 0..11 {
+            let off = 3 + idx * 32
+            let chunk = data[off..off + 32]
+            if bytes_any_nonzero(chunk) {
+                signers.push(codec.JsonValue.Str(codec.base58_encode(chunk)))
+            }
+        }
+        let info: Vec<(str, codec.JsonValue)> = [
+            ("isInitialized", codec.JsonValue.Bool(true)),
+            ("numRequiredSigners", codec.JsonValue.Uint(required.to_u64())),
+            ("numValidSigners", codec.JsonValue.Uint(valid.to_u64())),
+            ("signers", codec.JsonValue.Array(move signers)),
+        ]
+        return .Some(wrap_token_parsed(program_name, "multisig", move info, owner, data, false))
+    }
+
+    .None
+}
+
+// ============================================================================
+// Account Value Encoding (`base64`, `base64+zstd`, `base58`, `jsonParsed`)
+// ============================================================================
+
+pub fn slice_account_data(data: [u8], data_slice: Option<DataSlice>) -> [u8] {
+    match data_slice {
+        .None => data,
+        .Some(ds) => {
+            let start = std.num.min(ds.offset, data.len())
+            let end = std.num.min(std.u64.saturating_add(start, ds.length), data.len())
+            data[start..end]
+        },
+    }
+}
+
+/// Encodes one live `StoredAccount` into the standard Solana JSON-RPC account object:
+/// `{ "data": ..., "executable": bool, "lamports": u64, "owner": str, "rentEpoch": u64, "space": u64 }`.
+/// - `base58` rejects sliced data > 128 bytes with `-32602`.
+/// - `base64+zstd` compresses sliced data via `pack.zstd_compress(slice, 1)` + `codec.base64_encode`.
+/// - `jsonParsed` ignores `dataSlice` when parsed, and falls back to `[base64(sliced), "base64"]` when unparseable.
+pub fn encode_account_value(
+    key: codec.Key,
+    acct: codec.StoredAccount,
+    encoding: AccountEncoding,
+    data_slice: Option<DataSlice>,
+    slot: u64,
+    units_map: Map<codec.Key, TokenUnits>,
+) -> codec.JsonValue fails { RpcError } {
+    let raw_data = acct.data.view_of()
+    let space = raw_data.len()
+
+    let encoded_data: codec.JsonValue = match encoding {
+        AccountEncoding.Base64 => {
+            let sliced = slice_account_data(raw_data, data_slice)
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.base64_encode(sliced)),
+                codec.JsonValue.Str("base64"),
+            ])
+        },
+        AccountEncoding.Base64Zstd => {
+            let sliced = slice_account_data(raw_data, data_slice)
+            let compressed = try {
+                pack.zstd_compress(sliced, 1i32)?
+            } catch {
+                _ => fail err_internal("failed to compress account data with zstd"),
+            }
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.base64_encode(compressed.view_of())),
+                codec.JsonValue.Str("base64+zstd"),
+            ])
+        },
+        AccountEncoding.Base58 => {
+            let sliced = slice_account_data(raw_data, data_slice)
+            if sliced.len() > MAX_BASE58_ACCOUNT_LEN {
+                fail err_invalid_params(
+                    "Encoded binary (base 58) data should be less than 128 bytes, please use Base64 encoding.",
+                )
+            }
+            codec.JsonValue.Array([
+                codec.JsonValue.Str(codec.base58_encode(sliced)),
+                codec.JsonValue.Str("base58"),
+            ])
+        },
+        AccountEncoding.JsonParsed => {
+            match parse_account_json_parsed_with_key(key, acct.owner, raw_data, slot, units_map) {
+                .Some(parsed) => move parsed,
+                .None => {
+                    let sliced = slice_account_data(raw_data, data_slice)
+                    codec.JsonValue.Array([
+                        codec.JsonValue.Str(codec.base64_encode(sliced)),
+                        codec.JsonValue.Str("base64"),
+                    ])
+                },
+            }
+        },
+    }
+
+    codec.JsonValue.Object([
+        ("data", move encoded_data),
+        ("executable", codec.JsonValue.Bool(acct.executable)),
+        ("lamports", codec.JsonValue.Uint(acct.lamports)),
+        ("owner", codec.JsonValue.Str(codec.key_to_base58(acct.owner))),
+        ("rentEpoch", codec.JsonValue.Uint(acct.rent_epoch)),
+        ("space", codec.JsonValue.Uint(space)),
+    ])
+}

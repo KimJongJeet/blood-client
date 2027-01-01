@@ -1,0 +1,607 @@
+/// Non-blocking `EventLoop` (wrapping `std.sys.Poller` + `TimerWheel` + `std.sys.Waker` +
+/// graceful `ShutdownFlag`) and bounded concurrent worker dispatch helpers (`std.sync.Channel`,
+/// `std.sys.Thread`, and `std.tasks`).
+namespace evloop
+
+/// Thread-safe shareable graceful-shutdown flag backed by an atomic word.
+pub linear struct ShutdownFlag {
+    priv state: std.sync.Shared<std.sync.Atomic<u32>>
+}
+
+pub fn ShutdownFlag.new() -> ShutdownFlag {
+    ShutdownFlag {
+        state: std.sync.Shared.new_atomic(0u32)
+    }
+}
+
+pub fn ShutdownFlag.share(f: ShutdownFlag) -> ShutdownFlag {
+    ShutdownFlag { state: f.state.share() }
+}
+
+pub fn ShutdownFlag.request_stop(f: ShutdownFlag) {
+    f.state.with { a => a.store(1u32, std.sync.Ordering.Release) }
+}
+
+pub fn ShutdownFlag.is_stopping(f: ShutdownFlag) -> bool {
+    f.state.with { a => a.load(std.sync.Ordering.Acquire) != 0u32 }
+}
+
+/// Polls `watcher` without blocking; if a stop signal arrived, latches shutdown and returns `true`.
+pub fn ShutdownFlag.check_signal(f: ShutdownFlag, watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    if f.is_stopping() {
+        return true
+    }
+    let got = (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(_))
+    if got {
+        f.request_stop()
+        return true
+    }
+    false
+}
+
+pub fn ShutdownFlag.release(move f: ShutdownFlag) {
+    let ShutdownFlag { state } = move f
+    std.sync.Shared.release_atomic(move state)
+}
+
+/// Output of one non-blocking `EventLoop` turn.
+pub struct PollTurn {
+    pub events: Vec<std.sys.PollEvent>
+    pub expired_timers: Vec<u64>
+    pub woken: bool
+    pub stopping: bool
+}
+
+/// Integrated single-threaded event loop combining `std.sys.Poller`, `TimerWheel`,
+/// cross-thread `std.sys.Waker`, and graceful `ShutdownFlag`.
+pub linear struct EventLoop {
+    pub poller: std.sys.Poller
+    pub timers: TimerWheel
+    priv waker: std.sys.Waker
+    priv wake_token: std.sys.Token
+    priv shutdown: ShutdownFlag
+    priv scratch: Vec<std.sys.PollEvent>
+}
+
+/// Opens a new `EventLoop` with its own kernel poller, cross-thread waker, timer wheel,
+/// and graceful shutdown flag.
+pub fn EventLoop.open() -> EventLoop needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let wake_token = std.sys.WAKE_TOKEN
+    let waker = match (try std.sys.Poller.waker(mut poller, wake_token)) {
+        .Ok(w) => move w,
+        .Err(err) => {
+            std.sys.Poll.close(mut poller)?
+            fail err
+        },
+    }
+    EventLoop {
+        poller: move poller
+        timers: TimerWheel.new()
+        waker: move waker
+        wake_token
+        shutdown: ShutdownFlag.new()
+        scratch: Vec.with_capacity(std.sys.POLL_BATCH)
+    }
+}
+
+/// Returns a shared `std.sys.Waker` that background threads can call `.wake()` on.
+pub fn EventLoop.waker(ev: EventLoop) -> std.sys.Waker {
+    ev.waker.share()
+}
+
+/// Returns a shared handle to the loop's graceful `ShutdownFlag`.
+pub fn EventLoop.shutdown_flag(ev: EventLoop) -> ShutdownFlag {
+    ev.shutdown.share()
+}
+
+/// Latches graceful shutdown and immediately wakes any blocked poll wait.
+pub fn EventLoop.request_stop(ev: EventLoop) {
+    ev.shutdown.request_stop()
+    ev.waker.wake()
+}
+
+/// Returns true if graceful shutdown has been requested.
+pub fn EventLoop.is_stopping(ev: EventLoop) -> bool {
+    ev.shutdown.is_stopping()
+}
+
+/// Polls an OS `SignalWatcher` non-blockingly; latches shutdown and wakes the loop on signal.
+pub fn EventLoop.check_signal(ev: EventLoop, watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    if ev.shutdown.check_signal(watcher) {
+        ev.waker.wake()
+        return true
+    }
+    false
+}
+
+pub fn EventLoop.register(mut ev: EventLoop, fd: i32, token: u64, interest: std.sys.Interest) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut ev.poller, fd, std.sys.Token { raw: token }, interest)?
+}
+
+pub fn EventLoop.register_fd(mut ev: EventLoop, fd: std.os.BorrowedFd, token: u64, interest: std.sys.Interest) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut ev.poller, fd, std.sys.Token { raw: token }, interest)?
+}
+
+pub fn EventLoop.modify(mut ev: EventLoop, fd: i32, token: u64, interest: std.sys.Interest) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.modify(mut ev.poller, fd, std.sys.Token { raw: token }, interest)?
+}
+
+pub fn EventLoop.modify_fd(mut ev: EventLoop, fd: std.os.BorrowedFd, token: u64, interest: std.sys.Interest) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.modify_fd(mut ev.poller, fd, std.sys.Token { raw: token }, interest)?
+}
+
+pub fn EventLoop.deregister(mut ev: EventLoop, fd: i32) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.deregister(mut ev.poller, fd)?
+}
+
+pub fn EventLoop.deregister_fd(mut ev: EventLoop, fd: std.os.BorrowedFd) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.deregister_fd(mut ev.poller, fd)?
+}
+
+pub fn EventLoop.schedule_timer(mut ev: EventLoop, deadline_ns: u64, id: u64) {
+    ev.timers.schedule(deadline_ns, id)
+}
+
+pub fn EventLoop.cancel_timer(mut ev: EventLoop, id: u64) -> bool {
+    ev.timers.cancel(id)
+}
+
+/// Computes the exact poll timeout given the next armed timer, `max_wait_ns`, and stop state.
+pub fn EventLoop.next_timeout_ns(ev: EventLoop, now_ns: u64, max_wait_ns: Option<u64>) -> Option<u64> {
+    if ev.shutdown.is_stopping() {
+        return .Some(0)
+    }
+    let timer_wait = ev.timers.time_until_next(now_ns)
+    match (timer_wait, max_wait_ns) {
+        (.Some(a), .Some(b)) => .Some(std.num.min(a, b)),
+        (.Some(a), .None) => .Some(a),
+        (.None, .Some(b)) => .Some(b),
+        (.None, .None) => .None,
+    }
+}
+
+/// Executes one poll turn using an explicit `now_ns` timestamp (deterministic for tests).
+pub fn EventLoop.poll_once_at(mut ev: EventLoop, now_ns: u64, max_wait_ns: Option<u64>) -> PollTurn needs { std.sys.Poll } fails { std.sys.IoError } {
+    let timeout = ev.next_timeout_ns(now_ns, max_wait_ns)
+    ev.scratch.clear()
+    let _ = std.sys.Poll.wait(mut ev.poller, mut ev.scratch, timeout)?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(ev.scratch.len())
+    let woken = false
+    for e in ev.scratch {
+        if e.token.raw == ev.wake_token.raw {
+            woken = true
+        } else {
+            events.push(e)
+        }
+    }
+    let expired_timers = ev.timers.pop_expired(now_ns)
+    PollTurn {
+        events: move events
+        expired_timers: move expired_timers
+        woken
+        stopping: ev.shutdown.is_stopping()
+    }
+}
+
+/// Executes one poll turn using the monotonic `std.sys.Clock`.
+pub fn EventLoop.poll_once(mut ev: EventLoop, max_wait_ns: Option<u64>) -> PollTurn needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let t0 = std.sys.Clock.now()
+    let timeout = ev.next_timeout_ns(t0, max_wait_ns)
+    ev.scratch.clear()
+    let _ = std.sys.Poll.wait(mut ev.poller, mut ev.scratch, timeout)?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(ev.scratch.len())
+    let woken = false
+    for e in ev.scratch {
+        if e.token.raw == ev.wake_token.raw {
+            woken = true
+        } else {
+            events.push(e)
+        }
+    }
+    let t1 = std.num.max(t0, std.sys.Clock.now())
+    let expired_timers = ev.timers.pop_expired(t1)
+    PollTurn {
+        events: move events
+        expired_timers: move expired_timers
+        woken
+        stopping: ev.shutdown.is_stopping()
+    }
+}
+
+/// Closes the poller and releases the waker and shutdown flag cleanly.
+pub fn EventLoop.close(move ev: EventLoop) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let EventLoop { poller, timers: _, waker, wake_token: _, shutdown, scratch: _ } = move ev
+    shutdown.request_stop()
+    waker.release()
+    shutdown.release()
+    std.sys.Poll.close(mut poller)?
+}
+
+/// Bounded cross-thread channel helper wrapping `std.sync.Channel<T>` with `LoopError` mapping.
+pub linear struct BoundedDispatch<T> {
+    priv cap_val: u64
+    priv ch: std.sync.Channel<T>
+}
+
+pub fn BoundedDispatch.new<T: ?Discard + std.Portable>(cap: u64) -> BoundedDispatch<T> {
+    let safe_cap = if cap == 0 { 1 } else { cap }
+    BoundedDispatch {
+        cap_val: safe_cap
+        ch: std.sync.Channel.new<T>(safe_cap)
+    }
+}
+
+pub fn BoundedDispatch.try_send<T: std.Portable>(d: BoundedDispatch<T>, move item: T) fails { LoopError } {
+    match move d.ch.try_send(move item) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Full { .. }) => fail LoopError.QueueFull,
+        .Err(std.sync.SendError.Closed { .. }) => fail LoopError.QueueClosed,
+    }
+}
+
+pub fn BoundedDispatch.try_send_or_return<T: ?Discard + std.Portable>(d: BoundedDispatch<T>, move item: T) -> Option<T> {
+    match move d.ch.try_send(move item) {
+        .Ok(_) => .None,
+        .Err(std.sync.SendError.Full { item: back }) => .Some(move back),
+        .Err(std.sync.SendError.Closed { item: back }) => .Some(move back),
+    }
+}
+
+pub fn BoundedDispatch.send<T: std.Portable>(d: BoundedDispatch<T>, move item: T) fails { LoopError } {
+    match move d.ch.send(move item) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Closed { .. }) => fail LoopError.QueueClosed,
+        .Err(std.sync.SendError.Full { .. }) => fail LoopError.QueueFull,
+    }
+}
+
+pub fn BoundedDispatch.try_recv<T: ?Discard + std.Portable>(d: BoundedDispatch<T>) -> Option<T> {
+    d.ch.try_recv().ok()
+}
+
+pub fn BoundedDispatch.recv<T: ?Discard + std.Portable>(d: BoundedDispatch<T>) -> T fails { LoopError } {
+    try { d.ch.recv()? } catch {
+        std.sync.ChannelClosed {} => fail LoopError.QueueClosed,
+    }
+}
+
+pub fn BoundedDispatch.recv_timeout<T: ?Discard + std.Portable>(d: BoundedDispatch<T>, timeout_ns: u64) -> T fails { LoopError } {
+    d.ch.recv_timeout(timeout_ns).unwrap_or_else { move err =>
+        match err {
+            .Timeout => fail LoopError.Timeout,
+            .Closed => fail LoopError.QueueClosed,
+        }
+    }
+}
+
+pub fn BoundedDispatch.drain<T: ?Discard + std.Portable>(d: BoundedDispatch<T>, mut out: Vec<T>) -> u64 {
+    d.ch.drain(mut out)
+}
+
+pub fn BoundedDispatch.sink<T: ?Discard + std.Portable>(d: BoundedDispatch<T>) -> std.sync.Sink<T> {
+    d.ch.sink()
+}
+
+pub fn BoundedDispatch.with_receiver<T: ?Discard + std.Portable, R: ?Discard>(
+    d: BoundedDispatch<T>,
+    body: std.sync.Receiver<T> -> R from { body },
+) -> R {
+    d.ch.with_receiver(body)
+}
+
+pub fn BoundedDispatch.len<T: ?Discard + std.Portable>(d: BoundedDispatch<T>) -> u64 {
+    d.ch.len()
+}
+
+pub fn BoundedDispatch.cap<T: ?Discard + std.Portable>(d: BoundedDispatch<T>) -> u64 {
+    d.cap_val
+}
+
+pub fn BoundedDispatch.is_closed<T: ?Discard + std.Portable>(d: BoundedDispatch<T>) -> bool {
+    d.ch.is_closed()
+}
+
+pub fn BoundedDispatch.close<T: ?Discard + std.Portable>(d: BoundedDispatch<T>) {
+    d.ch.close()
+}
+
+pub fn BoundedDispatch.release<T: std.Portable>(move d: BoundedDispatch<T>) {
+    let BoundedDispatch { cap_val: _, ch } = move d
+    ch.close()
+    ch.release()
+}
+
+/// Linear worker-side endpoint handed to an OS worker thread spawned on a `WorkerBus`.
+/// Automatically wakes an attached `std.sys.Waker` whenever a result is sent and observes
+/// the shared `ShutdownFlag`.
+pub linear struct WorkerEndpoint<Req, Res> {
+    pub worker_id: u64
+    pub rx: std.sync.Receiver<Req>
+    pub tx: std.sync.Sink<Res>
+    pub waker: Option<std.sys.Waker>
+    pub shutdown: ShutdownFlag
+}
+
+/// Receives the next queued request, returning `.None` when the bus closes.
+pub fn WorkerEndpoint.recv<Req: ?Discard + std.Portable, Res: ?Discard + std.Portable>(
+    ep: WorkerEndpoint<Req, Res>,
+) -> Option<Req> {
+    try { .Some(ep.rx.recv()?) } catch {
+        std.sync.ChannelClosed {} => .None,
+    }
+}
+
+/// Sends one completed result back to the bus and wakes the event loop if a waker is attached.
+/// Returns `false` if the results channel has already been closed.
+pub fn WorkerEndpoint.send_result<Req: ?Discard + std.Portable, Res: std.Portable>(
+    ep: WorkerEndpoint<Req, Res>,
+    move res: Res,
+) -> bool {
+    let sent = ep.tx.send(move res).is_ok()
+    if sent && ep.waker is .Some(w) {
+        w.wake()
+    }
+    sent
+}
+
+/// Returns true if graceful shutdown has been requested on the parent bus.
+pub fn WorkerEndpoint.is_stopping<Req: ?Discard + std.Portable, Res: ?Discard + std.Portable>(
+    ep: WorkerEndpoint<Req, Res>,
+) -> bool {
+    ep.shutdown.is_stopping()
+}
+
+/// Releases all linear handles owned by `ep`.
+pub fn WorkerEndpoint.release<Req: ?Discard + std.Portable, Res: ?Discard + std.Portable>(
+    move ep: WorkerEndpoint<Req, Res>,
+) {
+    let WorkerEndpoint { worker_id: _, rx, tx, waker, shutdown } = move ep
+    rx.release()
+    tx.release()
+    match move waker {
+        .Some(w) => w.release(),
+        .None => (),
+    }
+    shutdown.release()
+}
+
+/// Standard worker thread loop: receives requests until channel close, invokes `handle`,
+/// posts each result (waking any attached `EventLoop`), and releases all handles on exit.
+pub fn WorkerEndpoint.run_loop<Req: std.Portable + std.Storable, Res: std.Portable>(
+    move ep: WorkerEndpoint<Req, Res>,
+    handle: (move Req) -> Res,
+) {
+    while true {
+        let .Some(req) = ep.recv() else { break }
+        let res = handle(move req)
+        if !ep.send_result(move res) {
+            break
+        }
+    }
+    ep.release()
+}
+
+/// Bounded multi-threaded worker dispatch bus backed by `std.sync.Channel` and OS threads.
+///
+/// Combines bounded request/result channels, graceful shutdown signaling, optional `Waker`
+/// wakeups, and clean thread joining on `close(move bus)`.
+pub linear struct WorkerBus<Req, Res> {
+    priv cap_val: u64
+    priv jobs: std.sync.Channel<Req>
+    priv results: std.sync.Channel<Res>
+    priv shutdown: ShutdownFlag
+    priv threads: Vec<std.sys.Thread<()>>
+}
+
+/// Creates a bounded `WorkerBus` with request and result channel capacities of `queue_cap`.
+pub fn WorkerBus.new<Req: ?Discard + std.Portable, Res: ?Discard + std.Portable>(
+    queue_cap: u64,
+) -> WorkerBus<Req, Res> {
+    let safe_cap = if queue_cap == 0 { 1 } else { queue_cap }
+    WorkerBus {
+        cap_val: safe_cap
+        jobs: std.sync.Channel.new<Req>(safe_cap)
+        results: std.sync.Channel.new<Res>(safe_cap)
+        shutdown: ShutdownFlag.new()
+        threads: []
+    }
+}
+
+/// Helper building named `std.sys.Thread.Options` for a worker thread.
+pub fn WorkerBus.thread_options(prefix: str, worker_id: u64) -> std.sys.Thread.Options {
+    std.sys.Thread.Options {
+        name: .Some("$prefix-$worker_id")
+        stack_bytes: .None
+    }
+}
+
+/// Creates a worker-side `WorkerEndpoint` without an attached `Waker`.
+pub fn WorkerBus.endpoint<Req: ?Discard + std.Portable, Res: ?Discard + std.Portable>(
+    bus: WorkerBus<Req, Res>,
+    worker_id: u64,
+) -> WorkerEndpoint<Req, Res> {
+    let tx = bus.results.sink()
+    let stop = bus.shutdown.share()
+    bus.jobs.with_receiver { rx =>
+        WorkerEndpoint {
+            worker_id
+            rx: rx.share()
+            tx: move tx
+            waker: .None
+            shutdown: move stop
+        }
+    }
+}
+
+/// Creates a worker-side `WorkerEndpoint` that wakes `waker` whenever a result is posted.
+pub fn WorkerBus.endpoint_with_waker<Req: ?Discard + std.Portable, Res: ?Discard + std.Portable>(
+    bus: WorkerBus<Req, Res>,
+    worker_id: u64,
+    move waker: std.sys.Waker,
+) -> WorkerEndpoint<Req, Res> {
+    let tx = bus.results.sink()
+    let stop = bus.shutdown.share()
+    bus.jobs.with_receiver { rx =>
+        WorkerEndpoint {
+            worker_id
+            rx: rx.share()
+            tx: move tx
+            waker: .Some(move waker)
+            shutdown: move stop
+        }
+    }
+}
+
+/// Registers a spawned worker thread handle so `close()` joins it cleanly.
+pub fn WorkerBus.attach<Req: ?Discard + std.Portable, Res: ?Discard + std.Portable>(
+    mut bus: WorkerBus<Req, Res>,
+    move thread: std.sys.Thread<()>,
+) {
+    bus.threads.push_linear(move thread)
+}
+
+pub fn WorkerBus.worker_count<Req: ?Discard + std.Portable, Res: ?Discard + std.Portable>(
+    bus: WorkerBus<Req, Res>,
+) -> u64 {
+    bus.threads.len_linear()
+}
+
+pub fn WorkerBus.cap<Req: ?Discard + std.Portable, Res: ?Discard + std.Portable>(
+    bus: WorkerBus<Req, Res>,
+) -> u64 {
+    bus.cap_val
+}
+
+pub fn WorkerBus.pending_jobs<Req: ?Discard + std.Portable, Res: ?Discard + std.Portable>(
+    bus: WorkerBus<Req, Res>,
+) -> u64 {
+    bus.jobs.len()
+}
+
+pub fn WorkerBus.ready_results<Req: ?Discard + std.Portable, Res: ?Discard + std.Portable>(
+    bus: WorkerBus<Req, Res>,
+) -> u64 {
+    bus.results.len()
+}
+
+pub fn WorkerBus.shutdown_flag<Req: ?Discard + std.Portable, Res: ?Discard + std.Portable>(
+    bus: WorkerBus<Req, Res>,
+) -> ShutdownFlag {
+    bus.shutdown.share()
+}
+
+/// Non-blocking submission. Returns `.None` if accepted, or `.Some(req)` if full or closed.
+pub fn WorkerBus.try_submit<Req: ?Discard + std.Portable, Res: ?Discard + std.Portable>(
+    bus: WorkerBus<Req, Res>,
+    move req: Req,
+) -> Option<Req> {
+    match move bus.jobs.try_send(move req) {
+        .Ok(_) => .None,
+        .Err(std.sync.SendError.Full { item }) => .Some(move item),
+        .Err(std.sync.SendError.Closed { item }) => .Some(move item),
+    }
+}
+
+/// Blocking bounded submission. Fails with `LoopError.QueueClosed` if closed.
+pub fn WorkerBus.submit<Req: std.Portable, Res: ?Discard + std.Portable>(
+    bus: WorkerBus<Req, Res>,
+    move req: Req,
+) fails { LoopError } {
+    match move bus.jobs.send(move req) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Closed { .. }) => fail LoopError.QueueClosed,
+        .Err(std.sync.SendError.Full { .. }) => fail LoopError.QueueFull,
+    }
+}
+
+/// Non-blockingly drains all completed results into `out`, returning the count drained.
+pub fn WorkerBus.drain_results<Req: ?Discard + std.Portable, Res: ?Discard + std.Portable>(
+    bus: WorkerBus<Req, Res>,
+    mut out: Vec<Res>,
+) -> u64 {
+    bus.results.drain(mut out)
+}
+
+/// Blocks until one completed result is available or the bus closes.
+pub fn WorkerBus.recv_result<Req: ?Discard + std.Portable, Res: ?Discard + std.Portable>(
+    bus: WorkerBus<Req, Res>,
+) -> Res fails { LoopError } {
+    try { bus.results.recv()? } catch {
+        std.sync.ChannelClosed {} => fail LoopError.QueueClosed,
+    }
+}
+
+/// Waits up to `timeout_ns` for one completed result.
+pub fn WorkerBus.recv_result_timeout<Req: ?Discard + std.Portable, Res: ?Discard + std.Portable>(
+    bus: WorkerBus<Req, Res>,
+    timeout_ns: u64,
+) -> Res fails { LoopError } {
+    bus.results.recv_timeout(timeout_ns).unwrap_or_else { move err =>
+        match err {
+            .Timeout => fail LoopError.Timeout,
+            .Closed => fail LoopError.QueueClosed,
+        }
+    }
+}
+
+/// Closes job intake, sets shutdown flag, joins all attached threads, and releases channels.
+pub fn WorkerBus.close<Req: std.Portable, Res: std.Portable>(move bus: WorkerBus<Req, Res>) {
+    let WorkerBus { cap_val: _, jobs, results, shutdown, threads } = move bus
+    shutdown.request_stop()
+    jobs.close()
+    threads.drain_with { move t => t.join() }
+    results.close()
+    jobs.release()
+    results.release()
+    shutdown.release()
+}
+
+/// Runs `count` indexed tasks via `std.tasks` with at most `max_concurrency` in flight,
+/// returning results in index order `0..count`.
+pub fn run_bounded<T: std.Portable>(
+    count: u64,
+    max_concurrency: u64,
+    work: u64 -> T from {},
+) -> Vec<T> needs { std.tasks.Tasks } fails { LoopError } {
+    if max_concurrency == 0 {
+        fail LoopError.LimitExceeded { msg: "max_concurrency must be >= 1" }
+    }
+    if count == 0 {
+        return []
+    }
+    let width = std.num.min(count, max_concurrency)
+    std.tasks.for_n_bounded(count, width, work)
+}
+
+/// Runs `count` unordered side-effecting tasks via `std.tasks` with bounded concurrency.
+pub fn run_bounded_unordered(
+    count: u64,
+    max_concurrency: u64,
+    work: u64 -> () from {},
+) needs { std.tasks.Tasks } fails { LoopError } {
+    if max_concurrency == 0 {
+        fail LoopError.LimitExceeded { msg: "max_concurrency must be >= 1" }
+    }
+    if count == 0 {
+        return
+    }
+    let width = std.num.min(count, max_concurrency)
+    std.tasks.for_n_unordered(count, width, work)
+}
+
+/// Runs `count` fallible tasks via `std.tasks` with bounded concurrency, short-circuiting on error.
+pub fn run_bounded_all<T: std.Portable, E: std.Portable>(
+    count: u64,
+    max_concurrency: u64,
+    work: u64 -> Result<T, E> from {},
+) -> Result<Vec<T>, E> needs { std.tasks.Tasks } fails { LoopError } {
+    if max_concurrency == 0 {
+        fail LoopError.LimitExceeded { msg: "max_concurrency must be >= 1" }
+    }
+    if count == 0 {
+        return .Ok([])
+    }
+    let width = std.num.min(count, max_concurrency)
+    std.tasks.all_n(count, width, work)
+}

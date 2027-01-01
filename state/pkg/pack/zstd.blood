@@ -1,0 +1,331 @@
+/// Zstd multi-frame / skippable-frame / large-window streaming decoder and level-aware streaming/one-shot encoder.
+namespace pack
+
+/// Default window limit for one-shot `zstd_decompress` (128 MiB, RFC 8878 §3.1.1.1.2).
+pub const ZSTD_DEFAULT_MAX_WINDOW: u64 = 134_217_728
+
+/// Maximum RFC 8878 window size supported by `ZstdStreamDecoder` (2 GiB, `window_log = 31`).
+pub const ZSTD_MAX_WINDOW: u64 = std.compress.zstd.MAX_DECODE_WINDOW
+
+pub struct ZstdStreamDecoder {
+    pub max_out: u64
+    pub max_window: u64
+    pub total_out: u64
+    pub finished: bool
+    priv inner: std.compress.zstd.Decoder
+    priv pending_out: Vec<u8>
+    priv failed: bool
+    priv eff_max_window: u64
+    priv probe_buf: [u8; 18]
+    priv probe_len: u64
+}
+
+/// Streaming zstd frame encoder wrapping `std.compress.zstd.Encoder` for chunk-by-chunk
+/// compression into caller-owned reusable output buffers.
+pub struct ZstdStreamEncoder {
+    pub level: i32
+    pub total_in: u64
+    pub finished: bool
+    priv inner: std.compress.zstd.Encoder
+}
+
+priv fn zstd_probe_window_in_slice(buf: [u8], fallback_max: u64) -> Option<u64> {
+    let pos: u64 = 0
+    while pos + 4 <= buf.len() {
+        let m: u64 = std.bytes.load_u32_le(buf, pos).to_u64()
+        if std.compress.zstd.is_skippable_magic(m) {
+            if pos + 8 > buf.len() {
+                return .None
+            }
+            let skip_len: u64 = std.bytes.load_u32_le(buf, pos + 4).to_u64()
+            if skip_len > buf.len() - (pos + 8) {
+                return .None
+            }
+            pos += 8 + skip_len
+            continue
+        }
+        if m == std.compress.zstd.FRAME_MAGIC && pos + 6 <= buf.len() {
+            let parsed = try std.compress.zstd.parse_frame_descriptor(buf[(pos + 4)..])
+            if parsed is .Ok(info) && info.window > fallback_max {
+                return .Some(info.window)
+            }
+        }
+        break
+    }
+    .None
+}
+
+priv fn zstd_inspect_window_hint(chunk: [u8], probe_buf: [u8; 18], probe_len: u64, fallback_max: u64) -> u64 {
+    let fallback: u64 = if fallback_max < std.u64.MAX { fallback_max + 1 } else { fallback_max }
+    if zstd_probe_window_in_slice(chunk, fallback_max) is .Some(w) {
+        return w
+    }
+    if zstd_probe_window_in_slice(probe_buf[..probe_len], fallback_max) is .Some(w) {
+        return w
+    }
+    fallback
+}
+
+priv fn map_zstd_error(err: std.compress.zstd.Error, max_out: u64, window_hint: u64) -> PackError {
+    match err {
+        .BadMagic => PackError.CorruptData { msg: "invalid zstd magic" }
+        .Corrupt => PackError.CorruptData { msg: "corrupt zstd frame" }
+        .OutputTooLarge => PackError.OutputLimit { limit: max_out }
+        .UnsupportedDict => PackError.Unsupported { msg: "zstd dictionary required" }
+        .DictMismatch => PackError.CorruptData { msg: "zstd dictionary mismatch" }
+        .WindowTooLarge => PackError.WindowTooLarge { window: window_hint }
+        .ChecksumMismatch => PackError.CorruptData { msg: "zstd content checksum mismatch" }
+        .Truncated => PackError.Truncated
+    }
+}
+
+priv fn zstd_window_log_for_level(level: i32, small_input: bool) -> u64 {
+    let eff_level: i32 = if level == 0 { 3 } else { level }
+    if eff_level <= 1 {
+        if small_input { 12 } else { 15 }
+    } else if eff_level == 2 {
+        if small_input { 12 } else { 16 }
+    } else if eff_level == 3 {
+        if small_input { 12 } else { 17 }
+    } else if eff_level <= 6 {
+        19
+    } else if eff_level <= 12 {
+        21
+    } else {
+        23
+    }
+}
+
+priv fn zstd_encode_options(input_len: u64, level: i32) -> std.compress.zstd.EncodeOptions {
+    std.compress.zstd.EncodeOptions {
+        window_log: zstd_window_log_for_level(level, input_len <= 4096)
+        checksum: true
+        content_size: .Some(input_len)
+    }
+}
+
+priv fn zstd_stream_encode_options(level: i32) -> std.compress.zstd.EncodeOptions {
+    std.compress.zstd.EncodeOptions {
+        window_log: zstd_window_log_for_level(level, false)
+        checksum: true
+        content_size: .None
+    }
+}
+
+/// Compresses `input` into an RFC 8878 zstd frame with content size and XXH64 checksum,
+/// appending compressed bytes directly to `out` (call `out.clear()` first to reuse a buffer).
+pub fn zstd_compress_into(input: [u8], level: i32, mut out: Vec<u8>) fails { PackError } {
+    let start_len: u64 = out.len()
+    let opts = zstd_encode_options(input.len(), level)
+    let enc = std.compress.zstd.Encoder.with_options(opts)
+    let est_cap: u64 = if input.len() < 64 { 64 } else { (input.len() / 2) + 64 }
+    out.reserve_u8(est_cap)
+    enc.push(input, mut out)
+    enc.finish_reuse(mut out) catch {
+        std.compress.zstd.EncodeError.ContentSizeMismatch => {
+            out.truncate(start_len)
+            fail PackError.CorruptData { msg: "zstd encoder content size mismatch" }
+        }
+    }
+}
+
+/// Compresses `input` into an RFC 8878 zstd frame with content size and XXH64 checksum.
+/// `level` selects speed/window profile (1 for fast RPC `base64+zstd`, 3 for block bodies, up to 22).
+pub fn zstd_compress(input: [u8], level: i32) -> Vec<u8> fails { PackError } {
+    let init_cap: u64 = if input.len() < 64 { 64 } else { (input.len() / 2) + 64 }
+    let out: Vec<u8> = Vec.with_capacity_u8(init_cap)
+    zstd_compress_into(input, level, mut out)?
+    out
+}
+
+/// Creates a streaming zstd encoder with the requested compression level profile and XXH64 frame checksum.
+pub fn ZstdStreamEncoder.new(level: i32) -> ZstdStreamEncoder {
+    let opts = zstd_stream_encode_options(level)
+    ZstdStreamEncoder {
+        level
+        total_in: 0
+        finished: false
+        inner: std.compress.zstd.Encoder.with_options(opts)
+    }
+}
+
+/// Compresses an arbitrary-size input chunk into the active zstd frame, appending emitted bytes to `out`.
+pub fn ZstdStreamEncoder.push(mut e: ZstdStreamEncoder, chunk: [u8], mut out: Vec<u8>) {
+    if e.finished {
+        return
+    }
+    e.inner.push(chunk, mut out)
+    e.total_in = e.inner.bytes_in()
+}
+
+/// Flushes any buffered uncompressed input as complete zstd block(s) into `out` without ending the frame.
+pub fn ZstdStreamEncoder.flush(mut e: ZstdStreamEncoder, mut out: Vec<u8>) {
+    if e.finished {
+        return
+    }
+    e.inner.flush(mut out)
+}
+
+/// Finalizes the active zstd frame (writing the final block and XXH64 content checksum) into `out`.
+/// After `finish`, call `reset` to reuse internal compression tables and buffers for a new frame.
+pub fn ZstdStreamEncoder.finish(mut e: ZstdStreamEncoder, mut out: Vec<u8>) fails { PackError } {
+    if e.finished {
+        return
+    }
+    e.inner.finish_reuse(mut out) catch {
+        std.compress.zstd.EncodeError.ContentSizeMismatch => {
+            fail PackError.CorruptData { msg: "zstd encoder content size mismatch" }
+        }
+    }
+    e.total_in = e.inner.bytes_in()
+    e.finished = true
+}
+
+/// Resets the streaming encoder for a fresh zstd frame while reusing internal tables and buffers.
+pub fn ZstdStreamEncoder.reset(mut e: ZstdStreamEncoder) {
+    e.inner.reset()
+    e.total_in = 0
+    e.finished = false
+}
+
+/// Returns true once `finish` has completed for the current frame.
+pub fn ZstdStreamEncoder.is_finished(e: ZstdStreamEncoder) -> bool {
+    e.finished
+}
+
+/// Decompresses a complete zstd stream (supporting concatenated frames and skippable frames)
+/// with strict `max_out` and `max_window` caps.
+pub fn zstd_decompress_with_window(input: [u8], max_out: u64, max_window: u64) -> Vec<u8> fails { PackError } {
+    let dec = ZstdStreamDecoder.new(max_out, max_window)
+    let out: Vec<u8> = Vec.with_capacity_u8(if input.len() < 4096 { input.len() } else { 4096 })
+    let _ = dec.push(input, mut out)?
+    dec.finish()?
+    out
+}
+
+/// Decompresses a complete zstd stream (multi-frame & skippable frames) with strict `max_out`
+/// and default 128 MiB window cap (`ZSTD_DEFAULT_MAX_WINDOW`).
+pub fn zstd_decompress(input: [u8], max_out: u64) -> Vec<u8> fails { PackError } {
+    zstd_decompress_with_window(input, max_out, ZSTD_DEFAULT_MAX_WINDOW)?
+}
+
+/// Creates a streaming multi-frame zstd decoder enforcing strict `max_out` and `max_window` bounds.
+/// Supports large snapshot windows up to 2 GiB (`ZSTD_MAX_WINDOW`) without eager allocation.
+pub fn ZstdStreamDecoder.new(max_out: u64, max_window: u64) -> ZstdStreamDecoder {
+    let eff_win: u64 = if max_window > ZSTD_MAX_WINDOW { ZSTD_MAX_WINDOW } else { max_window }
+    let opts = std.compress.zstd.DecodeOptions.strict_window(max_out, eff_win)
+    ZstdStreamDecoder {
+        max_out
+        max_window
+        total_out: 0
+        finished: false
+        inner: std.compress.zstd.Decoder.with_options(opts)
+        pending_out: []
+        failed: false
+        eff_max_window: eff_win
+        probe_buf: [0u8; 18]
+        probe_len: 0
+    }
+}
+
+/// Feeds an arbitrary-size input chunk into the streaming decoder, appending newly decoded bytes to `out`
+/// and returning the number of bytes appended during this call.
+pub fn ZstdStreamDecoder.push(mut d: ZstdStreamDecoder, chunk: [u8], mut out: Vec<u8>) -> u64 fails { PackError } {
+    if d.failed {
+        fail PackError.CorruptData { msg: "zstd stream decoder previously failed" }
+    }
+    if d.finished {
+        fail PackError.CorruptData { msg: "zstd stream decoder already finished" }
+    }
+    if d.probe_len < 18 {
+        let take: u64 = if 18 - d.probe_len < chunk.len() { 18 - d.probe_len } else { chunk.len() }
+        for i in 0..take {
+            d.probe_buf[d.probe_len + i] = chunk[i]
+        }
+        d.probe_len += take
+    }
+    let before: u64 = out.len()
+    d.inner.push(chunk, mut out) catch {
+        err => {
+            d.failed = true
+            d.total_out = d.inner.bytes_out()
+            let wh = zstd_inspect_window_hint(chunk, d.probe_buf, d.probe_len, d.eff_max_window)
+            fail map_zstd_error(err, d.max_out, wh)
+        }
+    }
+    d.total_out = d.inner.bytes_out()
+    out.len() - before
+}
+
+/// Bounded streaming push: emits at most `max_step_out` bytes into `out` (`0` = unbounded step)
+/// and returns `(input_bytes_consumed, output_bytes_produced)`.
+pub fn ZstdStreamDecoder.push_bounded(mut d: ZstdStreamDecoder, chunk: [u8], max_step_out: u64, mut out: Vec<u8>) -> (u64, u64) fails { PackError } {
+    if d.failed {
+        fail PackError.CorruptData { msg: "zstd stream decoder previously failed" }
+    }
+    if d.finished {
+        fail PackError.CorruptData { msg: "zstd stream decoder already finished" }
+    }
+    if d.probe_len < 18 {
+        let take: u64 = if 18 - d.probe_len < chunk.len() { 18 - d.probe_len } else { chunk.len() }
+        for i in 0..take {
+            d.probe_buf[d.probe_len + i] = chunk[i]
+        }
+        d.probe_len += take
+    }
+    let pair = d.inner.push_bounded(chunk, max_step_out, mut out) catch {
+        err => {
+            d.failed = true
+            d.total_out = d.inner.bytes_out()
+            let wh = zstd_inspect_window_hint(chunk, d.probe_buf, d.probe_len, d.eff_max_window)
+            fail map_zstd_error(err, d.max_out, wh)
+        }
+    }
+    d.total_out = d.inner.bytes_out()
+    pair
+}
+
+/// Verifies the stream ended cleanly on a frame boundary after at least one complete frame.
+pub fn ZstdStreamDecoder.finish(mut d: ZstdStreamDecoder) fails { PackError } {
+    if d.failed {
+        fail PackError.CorruptData { msg: "zstd stream decoder previously failed" }
+    }
+    if d.finished {
+        return
+    }
+    let total = d.inner.finish_reuse(mut d.pending_out) catch {
+        err => {
+            d.failed = true
+            d.total_out = d.inner.bytes_out()
+            let wh = zstd_inspect_window_hint([], d.probe_buf, d.probe_len, d.eff_max_window)
+            fail map_zstd_error(err, d.max_out, wh)
+        }
+    }
+    d.total_out = total
+    d.finished = true
+}
+
+/// Takes any output buffered internally during `finish` (normally empty after full `push`).
+pub fn ZstdStreamDecoder.take_output(mut d: ZstdStreamDecoder) -> Vec<u8> {
+    std.mem.take(mut d.pending_out)
+}
+
+/// Returns true once `finish` has succeeded.
+pub fn ZstdStreamDecoder.is_finished(d: ZstdStreamDecoder) -> bool {
+    d.finished
+}
+
+/// Returns the number of complete standard zstd frames decoded so far.
+pub fn ZstdStreamDecoder.frames(d: ZstdStreamDecoder) -> u64 {
+    d.inner.frames()
+}
+
+/// Resets the decoder for another stream while reusing allocated window and entropy buffers.
+pub fn ZstdStreamDecoder.reset(mut d: ZstdStreamDecoder) {
+    d.inner.reset()
+    d.pending_out.clear()
+    d.total_out = 0
+    d.finished = false
+    d.failed = false
+    d.probe_len = 0
+}

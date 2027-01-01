@@ -1,0 +1,2562 @@
+/// Historical fallback client and stitching logic for `HISTORY_OLDER_URL`.
+///
+/// When `HISTORY_OLDER_URL` is configured, queries for history predating this node's own
+/// `first_available_slot` (or missing locally) are forwarded to the older state server over
+/// non-blocking TCP + `std.sys.Poll` with a strict end-to-end 2,000 ms deadline per upstream
+/// request. When `HISTORY_OLDER_URL` is empty/unset, `HistoryOlderClient.is_enabled()` is false
+/// and zero network calls ever happen.
+///
+/// Error contract:
+/// - If `HISTORY_OLDER_URL` is configured and the older server fails, times out, disconnects,
+///   or returns non-200 HTTP or malformed JSON, callers receive a clear JSON-RPC error
+///   (`ERR_OLDER_HISTORY_UNAVAILABLE = -32098`) or HTTP 502/504 — NEVER `null`, `"not found"`,
+///   or a silently truncated signature page.
+namespace rpc_chain
+
+pub const HISTORY_OLDER_TIMEOUT_MS: u64 = 2_000
+pub const ERR_OLDER_HISTORY_UNAVAILABLE: i64 = -32098
+pub const MAX_OLDER_HTTP_BODY_BYTES: u64 = 33_554_432
+pub const MAX_OLDER_STITCH_PAGES: u64 = 32
+priv const OLDER_IO_CHUNK_BYTES: u64 = 16_384
+priv const OLDER_POLL_TOKEN: u64 = 1
+priv const OLDER_BLOCK_DETAILS_ALLOWED: [str; 4] = ["full", "signatures", "accounts", "none"]
+
+/// Transport / protocol failure from an upstream `HISTORY_OLDER_URL` request.
+pub enum OlderHttpFailure {
+    TimedOut { msg: str }
+    Unavailable { msg: str }
+    Malformed { msg: str }
+}
+
+pub fn OlderHttpFailure.message(f: OlderHttpFailure) -> str {
+    match f {
+        .TimedOut { msg } => msg.clone(),
+        .Unavailable { msg } => msg.clone(),
+        .Malformed { msg } => msg.clone(),
+    }
+}
+
+pub fn OlderHttpFailure.http_status(f: OlderHttpFailure) -> u16 {
+    match f {
+        .TimedOut { .. } => 504u16,
+        .Unavailable { .. } => 502u16,
+        .Malformed { .. } => 502u16,
+    }
+}
+
+pub fn OlderHttpFailure.to_rpc_error(f: OlderHttpFailure) -> ChainRpcError {
+    ChainRpcError.new(ERR_OLDER_HISTORY_UNAVAILABLE, f.message())
+}
+
+priv fn older_http_err_str(e: http.HttpError) -> str {
+    match e {
+        .NotYet { what } => "unsupported: ${what}",
+        .Malformed { msg } => msg.clone(),
+        .BodyTooLarge { limit } => "body exceeded ${limit} bytes",
+        .FrameTooLarge { limit } => "headers exceeded ${limit} bytes",
+        .Io { msg } => msg.clone(),
+        .Closed => "connection closed",
+    }
+}
+
+/// Strips leading/trailing whitespace and any trailing `'/'` characters from `HISTORY_OLDER_URL`.
+pub fn normalize_history_older_url(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let bs: [u8] = trimmed
+    let end = bs.len()
+    while end > 0u64 && bs[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    trimmed[0u64..end].clone()
+}
+
+/// Immutable configuration for querying an older sibling `blood-state` node.
+pub struct HistoryOlderClient {
+    pub base_url: str
+    pub host: str
+    pub port: u16
+    pub base_path: str
+    pub timeout_ms: u64
+    pub enabled: bool
+    pub config_error: Option<str>
+}
+
+pub fn HistoryOlderClient.disabled() -> HistoryOlderClient {
+    HistoryOlderClient {
+        base_url: "",
+        host: "",
+        port: 0u16,
+        base_path: "",
+        timeout_ms: HISTORY_OLDER_TIMEOUT_MS,
+        enabled: false,
+        config_error: .None,
+    }
+}
+
+pub fn HistoryOlderClient.is_enabled(c: HistoryOlderClient) -> bool {
+    c.enabled
+}
+
+pub fn HistoryOlderClient.clone_client(c: HistoryOlderClient) -> HistoryOlderClient {
+    let cfg_err: Option<str> = match c.config_error {
+        .Some(e) => .Some(e.clone()),
+        .None => .None,
+    }
+    HistoryOlderClient {
+        base_url: c.base_url.clone(),
+        host: c.host.clone(),
+        port: c.port,
+        base_path: c.base_path.clone(),
+        timeout_ms: c.timeout_ms,
+        enabled: c.enabled,
+        config_error: move cfg_err,
+    }
+}
+
+pub fn HistoryOlderClient.validate(c: HistoryOlderClient) -> Result<(), str> {
+    match c.config_error {
+        .Some(e) => .Err(e.clone()),
+        .None => .Ok(()),
+    }
+}
+
+priv fn ascii_starts_with_ignore_case(raw: [u8], lower_prefix: [u8]) -> bool {
+    if raw.len() < lower_prefix.len() {
+        return false
+    }
+    for i in 0u64..lower_prefix.len() {
+        let b = raw[i]
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb != lower_prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_older_port_u16(raw: [u8]) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 5u64 {
+        return .None
+    }
+    let val: u64 = 0u64
+    for b in raw {
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10u64 + (b - '0').to_u64()
+        if val > 65535u64 {
+            return .None
+        }
+    }
+    if val == 0u64 {
+        return .None
+    }
+    .Some(val.to_u16())
+}
+
+/// Builds a `HistoryOlderClient` from `HISTORY_OLDER_URL` with the default 2,000 ms timeout.
+pub fn HistoryOlderClient.from_url(url: str) -> HistoryOlderClient {
+    HistoryOlderClient.with_timeout_ms(url, HISTORY_OLDER_TIMEOUT_MS)
+}
+
+/// Builds a `HistoryOlderClient` from `HISTORY_OLDER_URL` with an explicit per-request timeout.
+/// When `url` is empty/whitespace-only, returns a disabled client that performs zero network calls.
+pub fn HistoryOlderClient.with_timeout_ms(url: str, timeout_ms: u64) -> HistoryOlderClient {
+    let eff_timeout = if timeout_ms == 0u64 { HISTORY_OLDER_TIMEOUT_MS } else { timeout_ms }
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return HistoryOlderClient {
+            base_url: "",
+            host: "",
+            port: 0u16,
+            base_path: "",
+            timeout_ms: eff_timeout,
+            enabled: false,
+            config_error: .None,
+        }
+    }
+
+    let raw: [u8] = trimmed
+    for b in raw {
+        if b <= 0x20u8 || b == 0x7fu8 {
+            return HistoryOlderClient {
+                base_url: trimmed.clone(),
+                host: "",
+                port: 0u16,
+                base_path: "",
+                timeout_ms: eff_timeout,
+                enabled: true,
+                config_error: .Some("invalid character in HISTORY_OLDER_URL"),
+            }
+        }
+    }
+
+    for b in raw {
+        if b == '?' || b == '#' {
+            return HistoryOlderClient {
+                base_url: normalize_history_older_url(trimmed),
+                host: "",
+                port: 0u16,
+                base_path: "",
+                timeout_ms: eff_timeout,
+                enabled: true,
+                config_error: .Some("HISTORY_OLDER_URL must not contain query or fragment"),
+            }
+        }
+    }
+
+    if ascii_starts_with_ignore_case(raw, b"https://") {
+        return HistoryOlderClient {
+            base_url: normalize_history_older_url(trimmed),
+            host: "",
+            port: 443u16,
+            base_path: "",
+            timeout_ms: eff_timeout,
+            enabled: true,
+            config_error: .Some("HISTORY_OLDER_URL https:// is not supported over raw TCP client"),
+        }
+    }
+
+    if !ascii_starts_with_ignore_case(raw, b"http://") {
+        return HistoryOlderClient {
+            base_url: normalize_history_older_url(trimmed),
+            host: "",
+            port: 0u16,
+            base_path: "",
+            timeout_ms: eff_timeout,
+            enabled: true,
+            config_error: .Some("HISTORY_OLDER_URL must start with http://"),
+        }
+    }
+
+    let rest_start: u64 = 7u64
+    let slash = std.bytes.find_byte(raw, rest_start, raw.len(), '/')
+    let authority = raw[rest_start..slash]
+    if authority.is_empty() {
+        return HistoryOlderClient {
+            base_url: normalize_history_older_url(trimmed),
+            host: "",
+            port: 0u16,
+            base_path: "",
+            timeout_ms: eff_timeout,
+            enabled: true,
+            config_error: .Some("HISTORY_OLDER_URL missing host"),
+        }
+    }
+
+    let host_bytes: [u8] = authority
+    let port: u16 = 80u16
+    if authority[0u64] == '[' {
+        let close = std.bytes.find_byte(authority, 1u64, authority.len(), ']')
+        if close >= authority.len() || close == 1u64 {
+            return HistoryOlderClient {
+                base_url: normalize_history_older_url(trimmed),
+                host: "",
+                port: 0u16,
+                base_path: "",
+                timeout_ms: eff_timeout,
+                enabled: true,
+                config_error: .Some("malformed IPv6 host in HISTORY_OLDER_URL"),
+            }
+        }
+        host_bytes = authority[1u64..close]
+        if close + 1u64 < authority.len() {
+            if authority[close + 1u64] != ':' {
+                return HistoryOlderClient {
+                    base_url: normalize_history_older_url(trimmed),
+                    host: "",
+                    port: 0u16,
+                    base_path: "",
+                    timeout_ms: eff_timeout,
+                    enabled: true,
+                    config_error: .Some("malformed IPv6 port in HISTORY_OLDER_URL"),
+                }
+            }
+            let .Some(p) = parse_older_port_u16(authority[(close + 2u64)..authority.len()]) else {
+                return HistoryOlderClient {
+                    base_url: normalize_history_older_url(trimmed),
+                    host: "",
+                    port: 0u16,
+                    base_path: "",
+                    timeout_ms: eff_timeout,
+                    enabled: true,
+                    config_error: .Some("invalid port in HISTORY_OLDER_URL"),
+                }
+            }
+            port = p
+        }
+    } else {
+        let colon = std.bytes.find_byte(authority, 0u64, authority.len(), ':')
+        if colon < authority.len() {
+            host_bytes = authority[0u64..colon]
+            let .Some(p) = parse_older_port_u16(authority[(colon + 1u64)..authority.len()]) else {
+                return HistoryOlderClient {
+                    base_url: normalize_history_older_url(trimmed),
+                    host: "",
+                    port: 0u16,
+                    base_path: "",
+                    timeout_ms: eff_timeout,
+                    enabled: true,
+                    config_error: .Some("invalid port in HISTORY_OLDER_URL"),
+                }
+            }
+            port = p
+        }
+    }
+
+    if host_bytes.is_empty() {
+        return HistoryOlderClient {
+            base_url: normalize_history_older_url(trimmed),
+            host: "",
+            port: 0u16,
+            base_path: "",
+            timeout_ms: eff_timeout,
+            enabled: true,
+            config_error: .Some("empty host in HISTORY_OLDER_URL"),
+        }
+    }
+    let host = match try std.bytes.to_str(host_bytes) {
+        .Ok(h) => move h,
+        .Err(_) => return HistoryOlderClient {
+            base_url: normalize_history_older_url(trimmed),
+            host: "",
+            port: 0u16,
+            base_path: "",
+            timeout_ms: eff_timeout,
+            enabled: true,
+            config_error: .Some("invalid UTF-8 host in HISTORY_OLDER_URL"),
+        },
+    }
+
+    let path_end = raw.len()
+    while path_end > slash && raw[path_end - 1u64] == '/' {
+        path_end -= 1u64
+    }
+    let base_path = if slash < path_end {
+        match try std.bytes.to_str(raw[slash..path_end]) {
+            .Ok(bp) => move bp,
+            .Err(_) => return HistoryOlderClient {
+                base_url: normalize_history_older_url(trimmed),
+                host: "",
+                port: 0u16,
+                base_path: "",
+                timeout_ms: eff_timeout,
+                enabled: true,
+                config_error: .Some("invalid UTF-8 path in HISTORY_OLDER_URL"),
+            },
+        }
+    } else {
+        ""
+    }
+
+    HistoryOlderClient {
+        base_url: normalize_history_older_url(trimmed),
+        host: move host,
+        port,
+        base_path: move base_path,
+        timeout_ms: eff_timeout,
+        enabled: true,
+        config_error: .None,
+    }
+}
+
+// ============================================================================
+// Bounded-Deadline Non-Blocking HTTP/1.1 Transport (Strict <= 2,000 ms)
+// ============================================================================
+
+priv fn resolve_older_socket_addr(host: str, port: u16, label: str) -> std.sys.SocketAddr fails { OlderHttpFailure } {
+    if host == "localhost" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(addr) {
+        return addr
+    }
+    fail OlderHttpFailure.Unavailable {
+        msg: "older history service unavailable (${label}): host '${host}' must be an IP literal or localhost",
+    }
+}
+
+priv fn older_poll_wait_until(
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+    timeout_ms: u64,
+    label: str,
+) needs { std.sys.Poll } fails { OlderHttpFailure } {
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline_ns {
+            fail OlderHttpFailure.TimedOut {
+                msg: "older history service timed out after ${timeout_ms}ms (${label})",
+            }
+        }
+        let rem = deadline_ns - now
+        events.clear()
+        match try std.sys.Poll.wait(mut poller, mut events, .Some(rem)) {
+            .Ok(n_ev) => {
+                if n_ev > 0u64 {
+                    return
+                }
+                if std.perf.now_ns() >= deadline_ns {
+                    fail OlderHttpFailure.TimedOut {
+                        msg: "older history service timed out after ${timeout_ms}ms (${label})",
+                    }
+                }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                match kind {
+                    .Other { code } => {
+                        if code == 4i32 {
+                            continue
+                        }
+                        fail OlderHttpFailure.Unavailable {
+                            msg: "older history service poll error (${label}): errno ${code}",
+                        }
+                    },
+                    .TimedOut => {
+                        fail OlderHttpFailure.TimedOut {
+                            msg: "older history service timed out after ${timeout_ms}ms (${label})",
+                        }
+                    },
+                    _ => fail OlderHttpFailure.Unavailable {
+                        msg: "older history service poll error (${label}): ${kind.message()}",
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn older_http_exchange_polled(
+    fd: std.os.Fd,
+    move wire: Vec<u8>,
+    deadline_ns: u64,
+    timeout_ms: u64,
+    max_body: u64,
+    label: str,
+) -> http.HttpResponse needs { std.sys.Net, std.sys.Poll } fails { OlderHttpFailure } {
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => move p,
+        .Err(e) => fail OlderHttpFailure.Unavailable {
+            msg: "older history service unavailable (${label}): poll open failed (${e.kind.message()})",
+        },
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let tok = std.sys.Token { raw: OLDER_POLL_TOKEN }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let registered_mode: u8 = 0u8 // 0 = none, 1 = writable, 2 = readable
+
+    // 1. Write full HTTP/1.1 request within `deadline_ns`.
+    let tx = std.bytes.Bytes.from_vec(move wire)
+    let sent: u64 = 0u64
+    while sent < tx.len() {
+        if std.perf.now_ns() >= deadline_ns {
+            fail OlderHttpFailure.TimedOut {
+                msg: "older history service timed out after ${timeout_ms}ms (${label})",
+            }
+        }
+        match try std.sys.Net.send_from(fd, tx, sent) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fail OlderHttpFailure.Unavailable {
+                        msg: "older history service closed connection during request write (${label})",
+                    }
+                }
+                sent += n
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    if registered_mode == 0u8 {
+                        if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Writable))) is .Err(pe) {
+                            fail OlderHttpFailure.Unavailable {
+                                msg: "older history service unavailable (${label}): poll register failed (${pe.kind.message()})",
+                            }
+                        }
+                        registered_mode = 1u8
+                    }
+                    older_poll_wait_until(mut poller, mut events, deadline_ns, timeout_ms, label)?
+                } else if kind is .Other { code } && code == 4i32 {
+                    continue
+                } else {
+                    fail OlderHttpFailure.Unavailable {
+                        msg: "older history service write failed (${label}): ${kind.message()}",
+                    }
+                }
+            },
+        }
+    }
+
+    // 2. Read and parse complete HTTP/1.1 response within `deadline_ns`.
+    let inbox = std.bytes.Bytes.with_capacity(4096u64)
+    let max_buf = max_body.saturating_add(http.MAX_HEADER_BYTES).saturating_add(65_536u64)
+    loop {
+        if !inbox.is_empty() {
+            match try http.parse_http_response(inbox.view_of(), max_body) {
+                .Ok(.Some((resp, _))) => return move resp,
+                .Ok(.None) => {},
+                .Err(e) => fail OlderHttpFailure.Malformed {
+                    msg: "older history service returned malformed HTTP response (${label}): ${older_http_err_str(e)}",
+                },
+            }
+        }
+        if inbox.len() >= max_buf {
+            fail OlderHttpFailure.Malformed {
+                msg: "older history service response exceeded ${max_body} byte limit (${label})",
+            }
+        }
+        if std.perf.now_ns() >= deadline_ns {
+            fail OlderHttpFailure.TimedOut {
+                msg: "older history service timed out after ${timeout_ms}ms (${label})",
+            }
+        }
+        let want = std.num.min(OLDER_IO_CHUNK_BYTES, max_buf - inbox.len())
+        match try std.sys.Net.recv_upto(fd, mut inbox, want) {
+            .Ok(got) => {
+                if got == 0u64 {
+                    if inbox.is_empty() {
+                        fail OlderHttpFailure.Unavailable {
+                            msg: "older history service closed connection without response (${label})",
+                        }
+                    }
+                    match try http.parse_http_response_eof(inbox.view_of(), max_body) {
+                        .Ok(resp) => return move resp,
+                        .Err(e) => fail OlderHttpFailure.Malformed {
+                            msg: "older history service returned truncated HTTP response (${label}): ${older_http_err_str(e)}",
+                        },
+                    }
+                }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    if registered_mode == 0u8 {
+                        if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))) is .Err(pe) {
+                            fail OlderHttpFailure.Unavailable {
+                                msg: "older history service unavailable (${label}): poll register failed (${pe.kind.message()})",
+                            }
+                        }
+                        registered_mode = 2u8
+                    } else if registered_mode == 1u8 {
+                        if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))) is .Err(pe) {
+                            fail OlderHttpFailure.Unavailable {
+                                msg: "older history service unavailable (${label}): poll modify failed (${pe.kind.message()})",
+                            }
+                        }
+                        registered_mode = 2u8
+                    }
+                    older_poll_wait_until(mut poller, mut events, deadline_ns, timeout_ms, label)?
+                } else if kind is .Other { code } && code == 4i32 {
+                    continue
+                } else if kind is .TimedOut {
+                    fail OlderHttpFailure.TimedOut {
+                        msg: "older history service timed out after ${timeout_ms}ms (${label})",
+                    }
+                } else {
+                    fail OlderHttpFailure.Unavailable {
+                        msg: "older history service read failed (${label}): ${kind.message()}",
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Net-only bounded-deadline HTTP/1.1 exchange (for callers without `std.sys.Poll`).
+priv fn older_http_exchange_waitflag(
+    fd: std.os.Fd,
+    move wire: Vec<u8>,
+    deadline_ns: u64,
+    timeout_ms: u64,
+    max_body: u64,
+    label: str,
+) -> http.HttpResponse needs { std.sys.Net } fails { OlderHttpFailure } {
+    let wf = std.sync.WaitFlag.new()
+    defer wf.close()
+
+    let tx = std.bytes.Bytes.from_vec(move wire)
+    let sent: u64 = 0u64
+    let backoff_ns: u64 = 250_000u64
+    while sent < tx.len() {
+        let now = std.perf.now_ns()
+        if now >= deadline_ns {
+            fail OlderHttpFailure.TimedOut {
+                msg: "older history service timed out after ${timeout_ms}ms (${label})",
+            }
+        }
+        match try std.sys.Net.send_from(fd, tx, sent) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fail OlderHttpFailure.Unavailable {
+                        msg: "older history service closed connection during request write (${label})",
+                    }
+                }
+                sent += n
+                backoff_ns = 250_000u64
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    let rem = deadline_ns.saturating_sub(std.perf.now_ns())
+                    if rem == 0u64 {
+                        fail OlderHttpFailure.TimedOut {
+                            msg: "older history service timed out after ${timeout_ms}ms (${label})",
+                        }
+                    }
+                    let _ = wf.wait_timeout(std.num.min(backoff_ns, rem))
+                    backoff_ns = std.num.min(backoff_ns * 2u64, 5_000_000u64)
+                } else if kind is .Other { code } && code == 4i32 {
+                    continue
+                } else {
+                    fail OlderHttpFailure.Unavailable {
+                        msg: "older history service write failed (${label}): ${kind.message()}",
+                    }
+                }
+            },
+        }
+    }
+
+    let inbox = std.bytes.Bytes.with_capacity(4096u64)
+    let max_buf = max_body.saturating_add(http.MAX_HEADER_BYTES).saturating_add(65_536u64)
+    backoff_ns = 250_000u64
+    loop {
+        if !inbox.is_empty() {
+            match try http.parse_http_response(inbox.view_of(), max_body) {
+                .Ok(.Some((resp, _))) => return move resp,
+                .Ok(.None) => {},
+                .Err(e) => fail OlderHttpFailure.Malformed {
+                    msg: "older history service returned malformed HTTP response (${label}): ${older_http_err_str(e)}",
+                },
+            }
+        }
+        if inbox.len() >= max_buf {
+            fail OlderHttpFailure.Malformed {
+                msg: "older history service response exceeded ${max_body} byte limit (${label})",
+            }
+        }
+        if std.perf.now_ns() >= deadline_ns {
+            fail OlderHttpFailure.TimedOut {
+                msg: "older history service timed out after ${timeout_ms}ms (${label})",
+            }
+        }
+        let want = std.num.min(OLDER_IO_CHUNK_BYTES, max_buf - inbox.len())
+        match try std.sys.Net.recv_upto(fd, mut inbox, want) {
+            .Ok(got) => {
+                if got == 0u64 {
+                    if inbox.is_empty() {
+                        fail OlderHttpFailure.Unavailable {
+                            msg: "older history service closed connection without response (${label})",
+                        }
+                    }
+                    match try http.parse_http_response_eof(inbox.view_of(), max_body) {
+                        .Ok(resp) => return move resp,
+                        .Err(e) => fail OlderHttpFailure.Malformed {
+                            msg: "older history service returned truncated HTTP response (${label}): ${older_http_err_str(e)}",
+                        },
+                    }
+                }
+                backoff_ns = 250_000u64
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    let rem = deadline_ns.saturating_sub(std.perf.now_ns())
+                    if rem == 0u64 {
+                        fail OlderHttpFailure.TimedOut {
+                            msg: "older history service timed out after ${timeout_ms}ms (${label})",
+                        }
+                    }
+                    let _ = wf.wait_timeout(std.num.min(backoff_ns, rem))
+                    backoff_ns = std.num.min(backoff_ns * 2u64, 5_000_000u64)
+                } else if kind is .Other { code } && code == 4i32 {
+                    continue
+                } else if kind is .TimedOut {
+                    fail OlderHttpFailure.TimedOut {
+                        msg: "older history service timed out after ${timeout_ms}ms (${label})",
+                    }
+                } else {
+                    fail OlderHttpFailure.Unavailable {
+                        msg: "older history service read failed (${label}): ${kind.message()}",
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn decode_older_http_body(move resp: http.HttpResponse, label: str) -> http.HttpResponse fails { OlderHttpFailure } {
+    if http.header_get(resp.headers.view_of(), "content-encoding") is .Some(ce) {
+        let trimmed = ce.trim()
+        let tb: [u8] = trimmed
+        if tb.is_empty() || http.ascii_eq_ignore_case(tb, b"identity") {
+            return move resp
+        }
+        if http.ascii_eq_ignore_case(tb, b"zstd") {
+            match try pack.zstd_decompress(resp.body.view_of(), MAX_OLDER_HTTP_BODY_BYTES) {
+                .Ok(raw) => {
+                    resp.body = move raw
+                    return move resp
+                },
+                .Err(_) => fail OlderHttpFailure.Malformed {
+                    msg: "older history service returned invalid zstd response body (${label})",
+                },
+            }
+        }
+        fail OlderHttpFailure.Malformed {
+            msg: "older history service returned unsupported content-encoding '${ce}' (${label})",
+        }
+    }
+    move resp
+}
+
+/// Formats an RFC 9110 `Host:` header value, bracketing bare IPv6 literals (`[::1]` / `[::1]:8091`).
+pub fn format_older_host_header(host: str, port: u16) -> str {
+    let hb: [u8] = host
+    let has_colon = std.bytes.find_byte(hb, 0u64, hb.len(), ':') < hb.len()
+    let formatted_host: str = if has_colon && !(host.starts_with("[") && host.ends_with("]")) {
+        "[${host}]"
+    } else {
+        host.clone()
+    }
+    if port == 80u16 {
+        move formatted_host
+    } else {
+        "${formatted_host}:${port}"
+    }
+}
+
+priv fn older_full_path(base_path: str, rel_path: str) -> str {
+    if base_path.is_empty() {
+        if rel_path.is_empty() { "/" } else { rel_path.clone() }
+    } else if rel_path.is_empty() || rel_path == "/" {
+        base_path.clone()
+    } else if rel_path.starts_with("/") {
+        "${base_path}${rel_path}"
+    } else {
+        "${base_path}/${rel_path}"
+    }
+}
+
+priv fn connect_older_nonblocking(
+    client: HistoryOlderClient,
+    deadline_ns: u64,
+    timeout_ms: u64,
+    label: str,
+) -> std.os.Fd needs { std.sys.Net } fails { OlderHttpFailure } {
+    let addr = resolve_older_socket_addr(client.host, client.port, label)?
+    let rem_connect_ns = deadline_ns.saturating_sub(std.perf.now_ns())
+    if rem_connect_ns == 0u64 {
+        fail OlderHttpFailure.TimedOut {
+            msg: "older history service timed out after ${timeout_ms}ms (${label})",
+        }
+    }
+    let connect_ts = std.os.Timespec {
+        sec: (rem_connect_ns / 1_000_000_000u64).to_i64(),
+        nsec: (rem_connect_ns % 1_000_000_000u64).to_i64(),
+    }
+
+    let fd = match try std.sys.Net.connect(addr, .Some(connect_ts)) {
+        .Ok(s) => move s,
+        .Err(std.sys.IoError { kind, .. }) => {
+            if (kind is .TimedOut) || std.perf.now_ns() >= deadline_ns {
+                fail OlderHttpFailure.TimedOut {
+                    msg: "older history service timed out after ${timeout_ms}ms (${label})",
+                }
+            }
+            fail OlderHttpFailure.Unavailable {
+                msg: "older history service unavailable (${label}): connect failed (${kind.message()})",
+            }
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail OlderHttpFailure.Unavailable {
+            msg: "older history service unavailable (${label}): set_nonblocking failed (${e.kind.message()})",
+        }
+    }
+    move fd
+}
+
+/// Performs one HTTP/1.1 request against `client` using `std.sys.Poll` with a strict end-to-end deadline.
+pub fn HistoryOlderClient.http_exchange(
+    client: HistoryOlderClient,
+    method: str,
+    rel_path: str,
+    body: [u8],
+    extra_headers: [(str, str)],
+    label: str,
+) -> http.HttpResponse needs { std.sys.Net, std.sys.Poll } fails { OlderHttpFailure } {
+    if !client.enabled {
+        fail OlderHttpFailure.Unavailable {
+            msg: "HISTORY_OLDER_URL is not configured (${label})",
+        }
+    }
+    if client.config_error is .Some(ce) {
+        fail OlderHttpFailure.Unavailable {
+            msg: "older history service misconfigured (${label}): ${ce}",
+        }
+    }
+
+    let timeout_ms = if client.timeout_ms == 0u64 { HISTORY_OLDER_TIMEOUT_MS } else { client.timeout_ms }
+    let deadline_ns = std.perf.now_ns().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+
+    let fd = connect_older_nonblocking(client, deadline_ns, timeout_ms, label)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let hdrs: Vec<(str, str)> = Vec.with_capacity(extra_headers.len() + 1u64)
+    for i in 0u64..extra_headers.len() {
+        hdrs.push((extra_headers[i].0.clone(), extra_headers[i].1.clone()))
+    }
+    hdrs.push(("Accept-Encoding", "identity"))
+    let full_path = older_full_path(client.base_path, rel_path)
+    let host_hdr = format_older_host_header(client.host, client.port)
+    let wire = http.encode_http_request_host(method, host_hdr, full_path, hdrs.view_of(), body, false)
+
+    let resp = older_http_exchange_polled(fd, move wire, deadline_ns, timeout_ms, MAX_OLDER_HTTP_BODY_BYTES, label)?
+    decode_older_http_body(move resp, label)?
+}
+
+/// Net-only HTTP/1.1 request helper with strict end-to-end deadline (for callers without `std.sys.Poll`).
+pub fn HistoryOlderClient.http_exchange_net(
+    client: HistoryOlderClient,
+    method: str,
+    rel_path: str,
+    body: [u8],
+    extra_headers: [(str, str)],
+    label: str,
+) -> http.HttpResponse needs { std.sys.Net } fails { OlderHttpFailure } {
+    if !client.enabled {
+        fail OlderHttpFailure.Unavailable {
+            msg: "HISTORY_OLDER_URL is not configured (${label})",
+        }
+    }
+    if client.config_error is .Some(ce) {
+        fail OlderHttpFailure.Unavailable {
+            msg: "older history service misconfigured (${label}): ${ce}",
+        }
+    }
+
+    let timeout_ms = if client.timeout_ms == 0u64 { HISTORY_OLDER_TIMEOUT_MS } else { client.timeout_ms }
+    let deadline_ns = std.perf.now_ns().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+
+    let fd = connect_older_nonblocking(client, deadline_ns, timeout_ms, label)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let hdrs: Vec<(str, str)> = Vec.with_capacity(extra_headers.len() + 1u64)
+    for i in 0u64..extra_headers.len() {
+        hdrs.push((extra_headers[i].0.clone(), extra_headers[i].1.clone()))
+    }
+    hdrs.push(("Accept-Encoding", "identity"))
+    let full_path = older_full_path(client.base_path, rel_path)
+    let host_hdr = format_older_host_header(client.host, client.port)
+    let wire = http.encode_http_request_host(method, host_hdr, full_path, hdrs.view_of(), body, false)
+
+    let resp = older_http_exchange_waitflag(fd, move wire, deadline_ns, timeout_ms, MAX_OLDER_HTTP_BODY_BYTES, label)?
+    decode_older_http_body(move resp, label)?
+}
+
+/// Sends a `GET` request to `HISTORY_OLDER_URL + rel_path` using `std.sys.Poll` with strict 2,000 ms deadline.
+pub fn HistoryOlderClient.get_rest(
+    client: HistoryOlderClient,
+    rel_path: str,
+    label: str,
+) -> http.HttpResponse needs { std.sys.Net, std.sys.Poll } fails { OlderHttpFailure } {
+    client.http_exchange("GET", rel_path, [], [], label)?
+}
+
+/// Sends a `GET` request to `HISTORY_OLDER_URL + rel_path` using Net-only transport with strict 2,000 ms deadline.
+pub fn HistoryOlderClient.get_rest_net(
+    client: HistoryOlderClient,
+    rel_path: str,
+    label: str,
+) -> http.HttpResponse needs { std.sys.Net } fails { OlderHttpFailure } {
+    client.http_exchange_net("GET", rel_path, [], [], label)?
+}
+
+/// Sends a JSON-RPC 2.0 request to `HISTORY_OLDER_URL` and returns its verbatim outcome or error.
+pub fn HistoryOlderClient.call_jsonrpc(
+    client: HistoryOlderClient,
+    method: str,
+    params: codec.JsonValue,
+) -> ChainRpcOutcome needs { std.sys.Net, std.sys.Poll } fails { ChainRpcError } {
+    let req_obj: codec.JsonValue = .Object([
+        ("jsonrpc", .Str("2.0")),
+        ("id", .Int(1i64)),
+        ("method", .Str(method.clone())),
+        ("params", json_clone(params)),
+    ])
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    codec.json_write(req_obj, mut buf)
+    let body_vec = buf.into_vec()
+
+    let resp = match try client.http_exchange(
+        "POST",
+        "/",
+        body_vec.view_of(),
+        [("Content-Type", "application/json")],
+        method,
+    ) {
+        .Ok(r) => move r,
+        .Err(e) => fail e.to_rpc_error(),
+    }
+
+    if resp.status != 200u16 {
+        fail ChainRpcError.new(
+            ERR_OLDER_HISTORY_UNAVAILABLE,
+            "older history service returned HTTP ${resp.status} (${method})",
+        )
+    }
+
+    let parsed = match try codec.json_parse(resp.body.view_of()) {
+        .Ok(v) => move v,
+        .Err(_) => fail ChainRpcError.new(
+            ERR_OLDER_HISTORY_UNAVAILABLE,
+            "older history service returned malformed JSON (${method})",
+        ),
+    }
+
+    if !(parsed is .Object(_)) {
+        fail ChainRpcError.new(
+            ERR_OLDER_HISTORY_UNAVAILABLE,
+            "older history service returned non-object JSON-RPC response (${method})",
+        )
+    }
+
+    if json_get_cloned(parsed, "error") is .Some(err_val) {
+        if !(err_val is .Null) {
+            if !(err_val is .Object(_)) {
+                fail ChainRpcError.new(
+                    ERR_OLDER_HISTORY_UNAVAILABLE,
+                    "older history service returned malformed JSON-RPC error (${method})",
+                )
+            }
+            let code: i64 = match json_get_cloned(err_val, "code") {
+                .Some(cv) => match cv.as_i64() {
+                    .Some(c) => c,
+                    .None => fail ChainRpcError.new(
+                        ERR_OLDER_HISTORY_UNAVAILABLE,
+                        "older history service returned non-integer error code (${method})",
+                    ),
+                },
+                .None => fail ChainRpcError.new(
+                    ERR_OLDER_HISTORY_UNAVAILABLE,
+                    "older history service returned JSON-RPC error without code (${method})",
+                ),
+            }
+            let msg: str = match json_get_cloned(err_val, "message") {
+                .Some(.Str(s)) => move s,
+                _ => "older history service error (${method})",
+            }
+            let data = json_get_cloned(err_val, "data")
+            fail ChainRpcError { code, message: move msg, data: move data }
+        }
+    }
+
+    let .Some(res_val) = json_get_cloned(parsed, "result") else {
+        fail ChainRpcError.new(
+            ERR_OLDER_HISTORY_UNAVAILABLE,
+            "older history service returned JSON-RPC response missing result (${method})",
+        )
+    }
+    let blood_opt = json_get_cloned(parsed, "blood")
+    ChainRpcOutcome {
+        result: move res_val,
+        blood: move blood_opt,
+    }
+}
+
+// ============================================================================
+// Method-Specific Historical Fallback Helpers
+// ============================================================================
+
+/// Validates `getBlock` slot and config object locally before forwarding.
+pub fn validate_older_get_block_params(params: codec.JsonValue) -> (u64, CommitmentLevel) fails { ChainRpcError } {
+    let slot = slot_param(params, 0u64, "slot must be a non-negative integer")?
+    let commitment = commitment_param(params, 1u64)?
+    let config = json_at_cloned(params, 1u64)
+    let _ = word_param(
+        match config { .Some(c) => .Some(json_clone(c)), .None => .None },
+        "transactionDetails",
+        "full",
+        OLDER_BLOCK_DETAILS_ALLOWED,
+    )?
+    let _ = parse_bool_option(
+        match config { .Some(c) => .Some(json_clone(c)), .None => .None },
+        "rewards",
+        false,
+    )?
+    let _ = TxForm.read(config)?
+    (slot, commitment)
+}
+
+/// `getFirstAvailableBlock`: returns the older server's `getFirstAvailableBlock` when enabled.
+pub fn older_get_first_available_block(
+    params: codec.JsonValue,
+    client: HistoryOlderClient,
+) -> ChainRpcOutcome needs { std.sys.Net, std.sys.Poll } fails { ChainRpcError } {
+    no_params(params, "getFirstAvailableBlock")?
+    let outcome = client.call_jsonrpc("getFirstAvailableBlock", .Array([]))?
+    let .Some(slot) = outcome.result.as_u64() else {
+        fail ChainRpcError.new(
+            ERR_OLDER_HISTORY_UNAVAILABLE,
+            "older history service returned invalid getFirstAvailableBlock slot",
+        )
+    }
+    ChainRpcOutcome {
+        result: .Uint(slot),
+        blood: move outcome.blood,
+    }
+}
+
+/// `getTransaction`: validates params locally, then forwards verbatim to `HISTORY_OLDER_URL`.
+pub fn older_forward_get_transaction(
+    params: codec.JsonValue,
+    client: HistoryOlderClient,
+) -> ChainRpcOutcome needs { std.sys.Net, std.sys.Poll } fails { ChainRpcError } {
+    let _ = validate_get_transaction_params_null(params)?
+    client.call_jsonrpc("getTransaction", params)?
+}
+
+/// `getBlock`: validates slot & config locally, then forwards verbatim to `HISTORY_OLDER_URL`.
+pub fn older_forward_get_block(
+    params: codec.JsonValue,
+    client: HistoryOlderClient,
+) -> ChainRpcOutcome needs { std.sys.Net, std.sys.Poll } fails { ChainRpcError } {
+    let _ = validate_older_get_block_params(params)?
+    client.call_jsonrpc("getBlock", params)?
+}
+
+/// `getBlockTime`: validates slot locally, then forwards verbatim to `HISTORY_OLDER_URL`.
+pub fn older_forward_get_block_time(
+    params: codec.JsonValue,
+    client: HistoryOlderClient,
+) -> ChainRpcOutcome needs { std.sys.Net, std.sys.Poll } fails { ChainRpcError } {
+    let _ = slot_param(params, 0u64, "slot must be a non-negative integer")?
+    client.call_jsonrpc("getBlockTime", params)?
+}
+
+/// `getSignatureStatuses`: ONLY when `searchTransactionHistory: true`, queries `HISTORY_OLDER_URL`
+/// for the indices marked `false` in `local_present` (absent locally) and splices older answers
+/// into those exact positions while keeping all locally-found entries untouched.
+pub fn older_splice_signature_statuses(
+    params: codec.JsonValue,
+    sigs: [codec.Signature],
+    local_present: [bool],
+    include: bool,
+    search_history: bool,
+    move local_result: codec.JsonValue,
+    local_settled: u64,
+    local_tip: u64,
+    client: HistoryOlderClient,
+) -> codec.JsonValue needs { std.sys.Net, std.sys.Poll } fails { ChainRpcError } {
+    if !client.enabled || !search_history {
+        return move local_result
+    }
+
+    let missing_indices: Vec<u64> = []
+    let missing_sigs_json: Vec<codec.JsonValue> = []
+    for i in 0u64..sigs.len() {
+        let present = if i < local_present.len() { local_present[i] } else { false }
+        if !present {
+            missing_indices.push(i)
+            missing_sigs_json.push(.Str(codec.sig_to_base58(sigs[i])))
+        }
+    }
+    if missing_indices.is_empty() {
+        return move local_result
+    }
+
+    let .Some(.Array(merged_statuses)) = json_get_cloned(local_result, "value") else {
+        fail ChainRpcError.new(ERR_INTERNAL_ERROR, "local getSignatureStatuses missing value array")
+    }
+    if merged_statuses.len() != sigs.len() {
+        fail ChainRpcError.new(ERR_INTERNAL_ERROR, "local getSignatureStatuses length mismatch")
+    }
+
+    let older_params_items: Vec<codec.JsonValue> = [.Array(move missing_sigs_json)]
+    if json_at_cloned(params, 1u64) is .Some(cfg_val) {
+        older_params_items.push(move cfg_val)
+    } else {
+        older_params_items.push(.Object([("searchTransactionHistory", .Bool(true))]))
+    }
+
+    let older_outcome = client.call_jsonrpc("getSignatureStatuses", .Array(move older_params_items))?
+    let .Some(.Array(older_vals)) = json_get_cloned(older_outcome.result, "value") else {
+        fail ChainRpcError.new(
+            ERR_OLDER_HISTORY_UNAVAILABLE,
+            "older history service returned malformed getSignatureStatuses result",
+        )
+    }
+    if older_vals.len() != missing_indices.len() {
+        fail ChainRpcError.new(
+            ERR_OLDER_HISTORY_UNAVAILABLE,
+            "older history service returned wrong getSignatureStatuses length (${older_vals.len()} != ${missing_indices.len()})",
+        )
+    }
+
+    for k in 0u64..missing_indices.len() {
+        let idx = missing_indices[k]
+        merged_statuses[idx] = json_clone(older_vals[k])
+    }
+
+    let any_open = false
+    for i in 0u64..merged_statuses.len() {
+        if merged_statuses[i] is .Null {
+            any_open = true
+            break
+        }
+        if json_get_cloned(merged_statuses[i], "execVerified") is .Some(.Bool(false)) {
+            any_open = true
+            break
+        }
+    }
+
+    let older_ctx_slot: u64 = match json_get_cloned(older_outcome.result, "context") {
+        .Some(ctx_obj) => match json_get_cloned(ctx_obj, "slot") {
+            .Some(sv) => sv.as_u64() ?? 0u64,
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+    let ctx_slot: u64 = if local_tip == 0u64 {
+        older_ctx_slot
+    } else if !include && any_open {
+        local_settled
+    } else {
+        local_tip
+    }
+    rpc_context_value_move(ctx_slot, .Array(move merged_statuses))
+}
+
+// ============================================================================
+// `getSignaturesForAddress` Stitching (JSON-RPC)
+// ============================================================================
+
+/// Parsed `getSignaturesForAddress` parameters for off-lock / older-fallback coordination.
+pub struct ParsedSigsForAddrParams {
+    pub addr: codec.Key
+    pub limit: u64
+    pub before: Option<codec.Signature>
+    pub until: Option<codec.Signature>
+    pub include: bool
+    pub commitment: CommitmentLevel
+}
+
+pub fn parse_sigs_for_addr_params(
+    params: codec.JsonValue,
+) -> ParsedSigsForAddrParams fails { ChainRpcError } {
+    let .Some(addr_val) = params.at_view(0u64) else {
+        fail ChainRpcError.params("Invalid Solana address")
+    }
+    let addr = pubkey_param_view(addr_val, "Invalid Solana address")?
+    let include = include_unverified_param(params)?
+
+    let limit: u64 = match params.at_view(1u64) {
+        .Some(c) => match c.get_field_view("limit") {
+            .None => MAX_SIGNATURES_LIMIT,
+            .Some(.Null) => MAX_SIGNATURES_LIMIT,
+            .Some(lv) => {
+                let .Some(n) = lv.as_u64() else {
+                    fail ChainRpcError.params("limit must be from 1 to 1000")
+                }
+                if n < 1u64 || n > MAX_SIGNATURES_LIMIT {
+                    fail ChainRpcError.params("limit must be from 1 to 1000")
+                }
+                n
+            },
+        },
+        .None => MAX_SIGNATURES_LIMIT,
+    }
+
+    let before: Option<codec.Signature> = match params.at_view(1u64) {
+        .Some(c) => match c.get_field_view("before") {
+            .Some(bv) => signature_param_view(bv)?,
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let until: Option<codec.Signature> = match params.at_view(1u64) {
+        .Some(c) => match c.get_field_view("until") {
+            .Some(uv) => signature_param_view(uv)?,
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let commitment = commitment_param(params, 1u64)?
+    let _ = parse_min_context_slot_from_config(json_at_cloned(params, 1u64))?
+
+    ParsedSigsForAddrParams {
+        addr,
+        limit,
+        before,
+        until,
+        include,
+        commitment,
+    }
+}
+
+priv fn build_older_sigs_rpc_params(
+    addr_b58: str,
+    orig_params: codec.JsonValue,
+    cursor_before: Option<str>,
+    until_b58: Option<str>,
+    ask_limit: u64,
+) -> codec.JsonValue {
+    let cfg_fields: Vec<(str, codec.JsonValue)> = [
+        ("limit", .Uint(ask_limit)),
+    ]
+    if cursor_before is .Some(b) {
+        cfg_fields.push(("before", .Str(b.clone())))
+    }
+    if until_b58 is .Some(u) {
+        cfg_fields.push(("until", .Str(u.clone())))
+    }
+    if json_at_cloned(orig_params, 1u64) is .Some(orig_cfg) {
+        if json_get_cloned(orig_cfg, "commitment") is .Some(cv) {
+            if !(cv is .Null) {
+                cfg_fields.push(("commitment", move cv))
+            }
+        }
+        if json_get_cloned(orig_cfg, "includeUnverified") is .Some(iv) {
+            if !(iv is .Null) {
+                cfg_fields.push(("includeUnverified", move iv))
+            }
+        }
+    }
+    .Array([
+        .Str(addr_b58.clone()),
+        .Object(move cfg_fields),
+    ])
+}
+
+priv fn extract_sig_item_key_and_slot(item: codec.JsonValue, label: str) -> (str, u64) fails { ChainRpcError } {
+    if !(item is .Object(_)) {
+        fail ChainRpcError.new(
+            ERR_OLDER_HISTORY_UNAVAILABLE,
+            "older history service returned non-object signature entry (${label})",
+        )
+    }
+    let .Some(.Str(sig_s)) = json_get_cloned(item, "signature") else {
+        fail ChainRpcError.new(
+            ERR_OLDER_HISTORY_UNAVAILABLE,
+            "older history service signature entry missing signature (${label})",
+        )
+    }
+    let .Some(slot_v) = json_get_cloned(item, "slot") else {
+        fail ChainRpcError.new(
+            ERR_OLDER_HISTORY_UNAVAILABLE,
+            "older history service signature entry missing slot (${label})",
+        )
+    }
+    let .Some(slot) = slot_v.as_u64() else {
+        fail ChainRpcError.new(
+            ERR_OLDER_HISTORY_UNAVAILABLE,
+            "older history service signature entry has invalid slot (${label})",
+        )
+    }
+    (move sig_s, slot)
+}
+
+priv fn stitch_budget_ms(client: HistoryOlderClient) -> u64 {
+    if client.timeout_ms == 0u64 { HISTORY_OLDER_TIMEOUT_MS } else { client.timeout_ms }
+}
+
+priv fn stitch_remaining_client(
+    client: HistoryOlderClient,
+    stitch_deadline_ns: u64,
+    budget_ms: u64,
+    label: str,
+) -> Result<HistoryOlderClient, OlderHttpFailure> {
+    let now_ns = std.perf.now_ns()
+    if now_ns >= stitch_deadline_ns {
+        return .Err(OlderHttpFailure.TimedOut {
+            msg: "older history service timed out after ${budget_ms} ms (${label})",
+        })
+    }
+    let rem_ns = stitch_deadline_ns - now_ns
+    let rem_ms = std.num.max(1u64, (rem_ns + 999_999u64) / 1_000_000u64)
+    let c = client.clone_client()
+    c.timeout_ms = rem_ms
+    .Ok(move c)
+}
+
+/// Stitches local `getSignaturesForAddress` results (`slot >= local_first`) with older server
+/// results strictly below `local_first` (`slot < local_first`), deduplicated by signature so
+/// none appear twice and none are missing, honoring `before`, `until`, `limit`, seeded overlap
+/// pagination, and a single shared request timeout budget across all stitch pages.
+pub fn older_stitch_signatures_for_address(
+    addr: codec.Key,
+    orig_params: codec.JsonValue,
+    move local_entries: Vec<codec.JsonValue>,
+    move local_blood: Option<codec.JsonValue>,
+    has_local: bool,
+    local_first: u64,
+    max_slot_cap: Option<u64>,
+    before_opt: Option<codec.Signature>,
+    before_is_local: bool,
+    until_opt: Option<codec.Signature>,
+    until_is_local: bool,
+    limit: u64,
+    client: HistoryOlderClient,
+) -> ChainRpcOutcome needs { std.sys.Net, std.sys.Poll } fails { ChainRpcError } {
+    if !client.enabled {
+        if (before_opt is .Some(_)) && !before_is_local {
+            fail ChainRpcError.params("The transaction of before is not recorded here")
+        }
+        return ChainRpcOutcome {
+            result: .Array(move local_entries),
+            blood: move local_blood,
+        }
+    }
+
+    let addr_b58 = codec.key_to_base58(addr)
+    let until_b58: Option<str> = match until_opt {
+        .Some(u) => .Some(codec.sig_to_base58(u)),
+        .None => .None,
+    }
+    let budget_ms = stitch_budget_ms(client)
+    let stitch_deadline_ns = std.perf.now_ns().saturating_add(budget_ms.saturating_mul(1_000_000u64))
+
+    // Branch A: `before` is NOT in local history -> query older server directly with `before`.
+    if before_opt is .Some(bsig) && !before_is_local {
+        let before_b58 = codec.sig_to_base58(bsig)
+        if until_is_local {
+            // `until` lies in local history (`>= local_first`), strictly newer than older slots `< local_first`.
+            // Validate `before` on the older server (propagating `-32602` or transport error), then return `[]`.
+            let page_client = match stitch_remaining_client(client, stitch_deadline_ns, budget_ms, "getSignaturesForAddress") {
+                .Ok(c) => move c,
+                .Err(e) => fail e.to_rpc_error(),
+            }
+            let probe_params = build_older_sigs_rpc_params(addr_b58, orig_params, .Some(before_b58), .None, 1u64)
+            let probe_out = page_client.call_jsonrpc("getSignaturesForAddress", probe_params)?
+            if !(probe_out.result is .Array(_)) {
+                fail ChainRpcError.new(
+                    ERR_OLDER_HISTORY_UNAVAILABLE,
+                    "older history service returned non-array getSignaturesForAddress result",
+                )
+            }
+            return ChainRpcOutcome { result: .Array([]), blood: .None }
+        }
+
+        let out: Vec<codec.JsonValue> = Vec.with_capacity(limit)
+        let seen: std.Map<str, bool> = std.Map.with_capacity(limit)
+        let cursor_before: Option<str> = .Some(move before_b58)
+        let prev_last_sig: Option<str> = .None
+        let page: u64 = 0u64
+
+        while out.len() < limit {
+            if page >= MAX_OLDER_STITCH_PAGES {
+                fail ChainRpcError.new(
+                    ERR_OLDER_HISTORY_UNAVAILABLE,
+                    "older history service exceeded pagination bound (getSignaturesForAddress)",
+                )
+            }
+            let page_client = match stitch_remaining_client(client, stitch_deadline_ns, budget_ms, "getSignaturesForAddress") {
+                .Ok(c) => move c,
+                .Err(e) => fail e.to_rpc_error(),
+            }
+            let remaining = limit - out.len()
+            let ask_limit: u64 = if page == 0u64 {
+                if has_local {
+                    std.num.min(MAX_SIGNATURES_LIMIT, std.num.max(remaining, 64u64))
+                } else {
+                    remaining
+                }
+            } else {
+                MAX_SIGNATURES_LIMIT
+            }
+            let req_params = build_older_sigs_rpc_params(
+                addr_b58,
+                orig_params,
+                match cursor_before { .Some(s) => .Some(s.clone()), .None => .None },
+                match until_b58 { .Some(s) => .Some(s.clone()), .None => .None },
+                ask_limit,
+            )
+            let older_out = page_client.call_jsonrpc("getSignaturesForAddress", req_params)?
+            let .Array(raw_items) = move older_out.result else {
+                fail ChainRpcError.new(
+                    ERR_OLDER_HISTORY_UNAVAILABLE,
+                    "older history service returned non-array getSignaturesForAddress result",
+                )
+            }
+            let raw_len = raw_items.len()
+            let last_raw_sig: Option<str> = .None
+            for i in 0u64..raw_len {
+                let item = json_clone(raw_items[i])
+                let (sig_s, item_slot) = extract_sig_item_key_and_slot(item, "getSignaturesForAddress")?
+                last_raw_sig = .Some(sig_s.clone())
+                if has_local && item_slot >= local_first {
+                    continue
+                }
+                if max_slot_cap is .Some(cap) && item_slot > cap {
+                    continue
+                }
+                if seen.contains_str(sig_s) {
+                    continue
+                }
+                seen.insert(sig_s.clone(), true)
+                out.push(move item)
+                if out.len() >= limit {
+                    break
+                }
+            }
+            if out.len() >= limit || raw_len < ask_limit {
+                break
+            }
+            let .Some(next_cur) = move last_raw_sig else {
+                break
+            }
+            if prev_last_sig is .Some(prev) && prev == next_cur {
+                fail ChainRpcError.new(
+                    ERR_OLDER_HISTORY_UNAVAILABLE,
+                    "older history service pagination did not advance (getSignaturesForAddress)",
+                )
+            }
+            prev_last_sig = .Some(next_cur.clone())
+            cursor_before = .Some(move next_cur)
+            page += 1u64
+        }
+
+        return ChainRpcOutcome {
+            result: .Array(move out),
+            blood: .None,
+        }
+    }
+
+    // Branch B: `before` is `.None` or in local history.
+    if local_entries.len() >= limit || until_is_local {
+        if local_entries.len() > limit {
+            let trimmed: Vec<codec.JsonValue> = Vec.with_capacity(limit)
+            for i in 0u64..limit {
+                trimmed.push(json_clone(local_entries[i]))
+            }
+            return ChainRpcOutcome {
+                result: .Array(move trimmed),
+                blood: move local_blood,
+            }
+        }
+        return ChainRpcOutcome {
+            result: .Array(move local_entries),
+            blood: move local_blood,
+        }
+    }
+
+    // Stitch local entries first (`slot >= local_first`), then older entries strictly `< local_first`.
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(limit)
+    let seen: std.Map<str, bool> = std.Map.with_capacity(limit)
+    let oldest_local_sig: Option<str> = .None
+    for i in 0u64..local_entries.len() {
+        let item = json_clone(local_entries[i])
+        if json_get_cloned(item, "signature") is .Some(.Str(sig_s)) {
+            if !sig_s.is_empty() {
+                oldest_local_sig = .Some(sig_s.clone())
+            }
+            if !seen.contains_str(sig_s) {
+                seen.insert(sig_s.clone(), true)
+                out.push(move item)
+            }
+        } else {
+            out.push(move item)
+        }
+    }
+    if oldest_local_sig is .None {
+        if before_opt is .Some(bsig) && before_is_local {
+            oldest_local_sig = .Some(codec.sig_to_base58(bsig))
+        }
+    }
+
+    // Seed page 0 with the oldest local signature so hot addresses skip the 3-day overlap in 1 page.
+    // On a disjoint older server that rejects or returns empty for the local cursor, fall back ONCE to `.None`.
+    let seeded_local_cursor = oldest_local_sig is .Some(_)
+    let cursor_before: Option<str> = move oldest_local_sig
+    let prev_last_sig: Option<str> = .None
+    let page: u64 = 0u64
+
+    while out.len() < limit {
+        if page >= MAX_OLDER_STITCH_PAGES {
+            fail ChainRpcError.new(
+                ERR_OLDER_HISTORY_UNAVAILABLE,
+                "older history service exceeded pagination bound while crossing overlap boundary",
+            )
+        }
+        let page_client = match stitch_remaining_client(client, stitch_deadline_ns, budget_ms, "getSignaturesForAddress") {
+            .Ok(c) => move c,
+            .Err(e) => fail e.to_rpc_error(),
+        }
+        let remaining = limit - out.len()
+        let ask_limit: u64 = if page == 0u64 {
+            if has_local {
+                std.num.min(MAX_SIGNATURES_LIMIT, std.num.max(remaining, 64u64))
+            } else {
+                remaining
+            }
+        } else {
+            MAX_SIGNATURES_LIMIT
+        }
+
+        let req_params = build_older_sigs_rpc_params(
+            addr_b58,
+            orig_params,
+            match cursor_before { .Some(s) => .Some(s.clone()), .None => .None },
+            match until_b58 { .Some(s) => .Some(s.clone()), .None => .None },
+            ask_limit,
+        )
+        let older_out = match try page_client.call_jsonrpc("getSignaturesForAddress", req_params) {
+            .Ok(o) => move o,
+            .Err(err) => {
+                if seeded_local_cursor && err.code != ERR_OLDER_HISTORY_UNAVAILABLE {
+                    seeded_local_cursor = false
+                    cursor_before = .None
+                    prev_last_sig = .None
+                    continue
+                }
+                fail err
+            },
+        }
+        let .Array(raw_items) = move older_out.result else {
+            fail ChainRpcError.new(
+                ERR_OLDER_HISTORY_UNAVAILABLE,
+                "older history service returned non-array getSignaturesForAddress result",
+            )
+        }
+        if seeded_local_cursor && raw_items.is_empty() {
+            seeded_local_cursor = false
+            cursor_before = .None
+            prev_last_sig = .None
+            continue
+        }
+        seeded_local_cursor = false
+
+        let raw_len = raw_items.len()
+        let last_raw_sig: Option<str> = .None
+        for i in 0u64..raw_len {
+            let item = json_clone(raw_items[i])
+            let (sig_s, item_slot) = extract_sig_item_key_and_slot(item, "getSignaturesForAddress")?
+            last_raw_sig = .Some(sig_s.clone())
+            if has_local && item_slot >= local_first {
+                continue
+            }
+            if max_slot_cap is .Some(cap) && item_slot > cap {
+                continue
+            }
+            if seen.contains_str(sig_s) {
+                continue
+            }
+            seen.insert(sig_s.clone(), true)
+            out.push(move item)
+            if out.len() >= limit {
+                break
+            }
+        }
+        if out.len() >= limit || raw_len < ask_limit {
+            break
+        }
+        let .Some(next_cur) = move last_raw_sig else {
+            break
+        }
+        if prev_last_sig is .Some(prev) && prev == next_cur {
+            fail ChainRpcError.new(
+                ERR_OLDER_HISTORY_UNAVAILABLE,
+                "older history service pagination did not advance (getSignaturesForAddress)",
+            )
+        }
+        prev_last_sig = .Some(next_cur.clone())
+        cursor_before = .Some(move next_cur)
+        page += 1u64
+    }
+
+    ChainRpcOutcome {
+        result: .Array(move out),
+        blood: move local_blood,
+    }
+}
+
+// ============================================================================
+// REST `GET /state/signatures/:address` Stitching
+// ============================================================================
+
+priv fn build_older_rest_sigs_path(
+    addr_b58: str,
+    cursor_before: Option<str>,
+    until_b58: Option<str>,
+    ask_limit: u64,
+) -> str {
+    let q = "/state/signatures/${addr_b58}?limit=${ask_limit}"
+    if cursor_before is .Some(b) {
+        q = "${q}&before=${b}"
+    }
+    if until_b58 is .Some(u) {
+        q = "${q}&until=${u}"
+    }
+    move q
+}
+
+priv fn parse_older_rest_sigs_response(
+    resp: http.HttpResponse,
+) -> Result<(Vec<codec.JsonValue>, Option<u64>, u64), (u16, str)> {
+    if resp.status == 400u16 {
+        let msg = match try codec.json_parse(resp.body.view_of()) {
+            .Ok(v) => match json_get_cloned(v, "error") {
+                .Some(.Str(s)) => move s,
+                _ => "invalid signature cursor",
+            },
+            .Err(_) => "invalid signature cursor",
+        }
+        return .Err((400u16, move msg))
+    }
+
+    if resp.status != 200u16 {
+        return .Err((
+            502u16,
+            "older history service returned HTTP ${resp.status} (/state/signatures)",
+        ))
+    }
+
+    let parsed = match try codec.json_parse(resp.body.view_of()) {
+        .Ok(v) => move v,
+        .Err(_) => return .Err((502u16, "older history service returned malformed JSON (/state/signatures)")),
+    }
+
+    let .Some(.Array(sigs_arr)) = json_get_cloned(parsed, "signatures") else {
+        return .Err((502u16, "older history service /state/signatures response missing signatures array"))
+    }
+    let older_indexed_since: Option<u64> = match json_get_cloned(parsed, "indexedSince") {
+        .Some(iv) => iv.as_u64(),
+        .None => .None,
+    }
+    let older_slot: u64 = match json_get_cloned(parsed, "slot") {
+        .Some(sv) => sv.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    .Ok((move sigs_arr, older_indexed_since, older_slot))
+}
+
+priv fn fetch_older_rest_sigs_page(
+    client: HistoryOlderClient,
+    rel_path: str,
+) -> Result<(Vec<codec.JsonValue>, Option<u64>, u64), (u16, str)> needs { std.sys.Net, std.sys.Poll } {
+    let resp = match try client.get_rest(rel_path, "/state/signatures") {
+        .Ok(r) => move r,
+        .Err(e) => return .Err((e.http_status(), e.message())),
+    }
+    parse_older_rest_sigs_response(resp)
+}
+
+priv fn fetch_older_rest_sigs_page_net(
+    client: HistoryOlderClient,
+    rel_path: str,
+) -> Result<(Vec<codec.JsonValue>, Option<u64>, u64), (u16, str)> needs { std.sys.Net } {
+    let resp = match try client.get_rest_net(rel_path, "/state/signatures") {
+        .Ok(r) => move r,
+        .Err(e) => return .Err((e.http_status(), e.message())),
+    }
+    parse_older_rest_sigs_response(resp)
+}
+
+priv fn merge_indexed_since(local_since: Option<u64>, older_since: Option<u64>) -> codec.JsonValue {
+    match (local_since, older_since) {
+        (.Some(a), .Some(b)) => .Uint(std.num.min(a, b)),
+        (.Some(a), .None) => .Uint(a),
+        (.None, .Some(b)) => .Uint(b),
+        (.None, .None) => .Null,
+    }
+}
+
+/// Stitches REST `GET /state/signatures/:address` results using `std.sys.Poll`:
+/// local entries first (`slot >= local_first`), then older entries strictly `< local_first`,
+/// deduplicated by signature, honoring `before`, `until`, `limit`, seeded overlap pagination,
+/// and a single shared request timeout budget across all stitch pages.
+pub fn older_stitch_rest_signatures(
+    addr: codec.Key,
+    move local_entries: Vec<codec.JsonValue>,
+    head_slot: u64,
+    local_indexed_since: Option<u64>,
+    has_local: bool,
+    local_first: u64,
+    before_opt: Option<codec.Signature>,
+    before_is_local: bool,
+    until_opt: Option<codec.Signature>,
+    until_is_local: bool,
+    limit: u64,
+    client: HistoryOlderClient,
+) -> RestResponse needs { std.sys.Net, std.sys.Poll } {
+    let base_indexed: codec.JsonValue = match local_indexed_since {
+        .Some(v) => .Uint(v),
+        .None => .Null,
+    }
+
+    if !client.enabled {
+        if (before_opt is .Some(_)) && !before_is_local {
+            return rest_error(400u16, "before signature not found")
+        }
+        return RestResponse {
+            status: 200u16,
+            body: .Object([
+                ("slot", .Uint(head_slot)),
+                ("complete", .Bool(false)),
+                ("indexedSince", move base_indexed),
+                ("signatures", .Array(move local_entries)),
+            ]),
+            is_lasting: false,
+        }
+    }
+
+    let addr_b58 = codec.key_to_base58(addr)
+    let until_b58: Option<str> = match until_opt {
+        .Some(u) => .Some(codec.sig_to_base58(u)),
+        .None => .None,
+    }
+    let budget_ms = stitch_budget_ms(client)
+    let stitch_deadline_ns = std.perf.now_ns().saturating_add(budget_ms.saturating_mul(1_000_000u64))
+
+    // Branch A: `before` is NOT in local history -> forward directly to older server.
+    if before_opt is .Some(bsig) && !before_is_local {
+        let before_b58 = codec.sig_to_base58(bsig)
+        if until_is_local || limit == 0u64 {
+            let page_client = match stitch_remaining_client(client, stitch_deadline_ns, budget_ms, "/state/signatures") {
+                .Ok(c) => move c,
+                .Err(e) => return rest_error(e.http_status(), e.message()),
+            }
+            let probe_path = build_older_rest_sigs_path(addr_b58, .Some(before_b58), .None, 1u64)
+            match fetch_older_rest_sigs_page(page_client, probe_path) {
+                .Ok((_, older_since, older_slot)) => {
+                    return RestResponse {
+                        status: 200u16,
+                        body: .Object([
+                            ("slot", .Uint(std.num.max(head_slot, older_slot))),
+                            ("complete", .Bool(false)),
+                            ("indexedSince", merge_indexed_since(local_indexed_since, older_since)),
+                            ("signatures", .Array([])),
+                        ]),
+                        is_lasting: false,
+                    }
+                },
+                .Err((st, msg)) => return rest_error(st, msg),
+            }
+        }
+
+        let out: Vec<codec.JsonValue> = Vec.with_capacity(limit)
+        let seen: std.Map<str, bool> = std.Map.with_capacity(limit)
+        let cursor_before: Option<str> = .Some(move before_b58)
+        let prev_last_sig: Option<str> = .None
+        let merged_since: Option<u64> = .None
+        let max_older_slot: u64 = 0u64
+        let page: u64 = 0u64
+
+        while out.len() < limit {
+            if page >= MAX_OLDER_STITCH_PAGES {
+                return rest_error(502u16, "older history service exceeded pagination bound (/state/signatures)")
+            }
+            let page_client = match stitch_remaining_client(client, stitch_deadline_ns, budget_ms, "/state/signatures") {
+                .Ok(c) => move c,
+                .Err(e) => return rest_error(e.http_status(), e.message()),
+            }
+            let remaining = limit - out.len()
+            let ask_limit: u64 = if page == 0u64 {
+                if has_local {
+                    std.num.min(REST_MAX_SIGS_LIMIT, std.num.max(remaining, 64u64))
+                } else {
+                    remaining
+                }
+            } else {
+                REST_MAX_SIGS_LIMIT
+            }
+            let rel = build_older_rest_sigs_path(
+                addr_b58,
+                match cursor_before { .Some(s) => .Some(s.clone()), .None => .None },
+                match until_b58 { .Some(s) => .Some(s.clone()), .None => .None },
+                ask_limit,
+            )
+            let (raw_items, older_since, older_slot) = match fetch_older_rest_sigs_page(page_client, rel) {
+                .Ok(triple) => move triple,
+                .Err((st, msg)) => return rest_error(st, msg),
+            }
+            max_older_slot = std.num.max(max_older_slot, older_slot)
+            if merged_since is .None {
+                merged_since = older_since
+            }
+            let raw_len = raw_items.len()
+            let last_raw_sig: Option<str> = .None
+            for i in 0u64..raw_len {
+                let item = json_clone(raw_items[i])
+                let (sig_s, item_slot) = match try extract_sig_item_key_and_slot(item, "/state/signatures") {
+                    .Ok(pair) => pair,
+                    .Err(e) => return rest_error(502u16, e.message),
+                }
+                last_raw_sig = .Some(sig_s.clone())
+                if has_local && item_slot >= local_first {
+                    continue
+                }
+                if seen.contains_str(sig_s) {
+                    continue
+                }
+                max_older_slot = std.num.max(max_older_slot, item_slot)
+                seen.insert(sig_s.clone(), true)
+                out.push(move item)
+                if out.len() >= limit {
+                    break
+                }
+            }
+            if out.len() >= limit || raw_len < ask_limit {
+                break
+            }
+            let .Some(next_cur) = move last_raw_sig else {
+                break
+            }
+            if prev_last_sig is .Some(prev) && prev == next_cur {
+                return rest_error(502u16, "older history service pagination did not advance (/state/signatures)")
+            }
+            prev_last_sig = .Some(next_cur.clone())
+            cursor_before = .Some(move next_cur)
+            page += 1u64
+        }
+
+        return RestResponse {
+            status: 200u16,
+            body: .Object([
+                ("slot", .Uint(std.num.max(head_slot, max_older_slot))),
+                ("complete", .Bool(false)),
+                ("indexedSince", merge_indexed_since(local_indexed_since, merged_since)),
+                ("signatures", .Array(move out)),
+            ]),
+            is_lasting: false,
+        }
+    }
+
+    // Branch B: `before` is `.None` or in local history.
+    if limit == 0u64 || local_entries.len() >= limit || until_is_local {
+        let final_local: Vec<codec.JsonValue> = if local_entries.len() > limit {
+            let trimmed: Vec<codec.JsonValue> = Vec.with_capacity(limit)
+            for i in 0u64..limit {
+                trimmed.push(json_clone(local_entries[i]))
+            }
+            move trimmed
+        } else {
+            move local_entries
+        }
+        return RestResponse {
+            status: 200u16,
+            body: .Object([
+                ("slot", .Uint(head_slot)),
+                ("complete", .Bool(false)),
+                ("indexedSince", move base_indexed),
+                ("signatures", .Array(move final_local)),
+            ]),
+            is_lasting: false,
+        }
+    }
+
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(limit)
+    let seen: std.Map<str, bool> = std.Map.with_capacity(limit)
+    let oldest_local_sig: Option<str> = .None
+    for i in 0u64..local_entries.len() {
+        let item = json_clone(local_entries[i])
+        if json_get_cloned(item, "signature") is .Some(.Str(sig_s)) {
+            if !sig_s.is_empty() {
+                oldest_local_sig = .Some(sig_s.clone())
+            }
+            if !seen.contains_str(sig_s) {
+                seen.insert(sig_s.clone(), true)
+                out.push(move item)
+            }
+        } else {
+            out.push(move item)
+        }
+    }
+    if oldest_local_sig is .None {
+        if before_opt is .Some(bsig) && before_is_local {
+            oldest_local_sig = .Some(codec.sig_to_base58(bsig))
+        }
+    }
+
+    let seeded_local_cursor = oldest_local_sig is .Some(_)
+    let cursor_before: Option<str> = move oldest_local_sig
+    let prev_last_sig: Option<str> = .None
+    let merged_since: Option<u64> = .None
+    let max_older_slot: u64 = 0u64
+    let page: u64 = 0u64
+
+    while out.len() < limit {
+        if page >= MAX_OLDER_STITCH_PAGES {
+            return rest_error(502u16, "older history service exceeded pagination bound (/state/signatures)")
+        }
+        let page_client = match stitch_remaining_client(client, stitch_deadline_ns, budget_ms, "/state/signatures") {
+            .Ok(c) => move c,
+            .Err(e) => return rest_error(e.http_status(), e.message()),
+        }
+        let remaining = limit - out.len()
+        let ask_limit: u64 = if page == 0u64 {
+            if has_local {
+                std.num.min(REST_MAX_SIGS_LIMIT, std.num.max(remaining, 64u64))
+            } else {
+                remaining
+            }
+        } else {
+            REST_MAX_SIGS_LIMIT
+        }
+        let rel = build_older_rest_sigs_path(
+            addr_b58,
+            match cursor_before { .Some(s) => .Some(s.clone()), .None => .None },
+            match until_b58 { .Some(s) => .Some(s.clone()), .None => .None },
+            ask_limit,
+        )
+        let (raw_items, older_since, older_slot) = match fetch_older_rest_sigs_page(page_client, rel) {
+            .Ok(triple) => move triple,
+            .Err((st, msg)) => {
+                if seeded_local_cursor && st == 400u16 {
+                    seeded_local_cursor = false
+                    cursor_before = .None
+                    prev_last_sig = .None
+                    continue
+                }
+                return rest_error(st, msg)
+            },
+        }
+        max_older_slot = std.num.max(max_older_slot, older_slot)
+        if merged_since is .None {
+            merged_since = older_since
+        }
+        if seeded_local_cursor && raw_items.is_empty() {
+            seeded_local_cursor = false
+            cursor_before = .None
+            prev_last_sig = .None
+            continue
+        }
+        seeded_local_cursor = false
+
+        let raw_len = raw_items.len()
+        let last_raw_sig: Option<str> = .None
+        for i in 0u64..raw_len {
+            let item = json_clone(raw_items[i])
+            let (sig_s, item_slot) = match try extract_sig_item_key_and_slot(item, "/state/signatures") {
+                .Ok(pair) => pair,
+                .Err(e) => return rest_error(502u16, e.message),
+            }
+            last_raw_sig = .Some(sig_s.clone())
+            if has_local && item_slot >= local_first {
+                continue
+            }
+            if seen.contains_str(sig_s) {
+                continue
+            }
+            max_older_slot = std.num.max(max_older_slot, item_slot)
+            seen.insert(sig_s.clone(), true)
+            out.push(move item)
+            if out.len() >= limit {
+                break
+            }
+        }
+        if out.len() >= limit || raw_len < ask_limit {
+            break
+        }
+        let .Some(next_cur) = move last_raw_sig else {
+            break
+        }
+        if prev_last_sig is .Some(prev) && prev == next_cur {
+            return rest_error(502u16, "older history service pagination did not advance (/state/signatures)")
+        }
+        prev_last_sig = .Some(next_cur.clone())
+        cursor_before = .Some(move next_cur)
+        page += 1u64
+    }
+
+    RestResponse {
+        status: 200u16,
+        body: .Object([
+            ("slot", .Uint(std.num.max(head_slot, max_older_slot))),
+            ("complete", .Bool(false)),
+            ("indexedSince", merge_indexed_since(local_indexed_since, merged_since)),
+            ("signatures", .Array(move out)),
+        ]),
+        is_lasting: false,
+    }
+}
+
+/// Net-only variant of `older_stitch_rest_signatures` for callers without `std.sys.Poll`.
+pub fn older_stitch_rest_signatures_net(
+    addr: codec.Key,
+    move local_entries: Vec<codec.JsonValue>,
+    head_slot: u64,
+    local_indexed_since: Option<u64>,
+    has_local: bool,
+    local_first: u64,
+    before_opt: Option<codec.Signature>,
+    before_is_local: bool,
+    until_opt: Option<codec.Signature>,
+    until_is_local: bool,
+    limit: u64,
+    client: HistoryOlderClient,
+) -> RestResponse needs { std.sys.Net } {
+    let base_indexed: codec.JsonValue = match local_indexed_since {
+        .Some(v) => .Uint(v),
+        .None => .Null,
+    }
+    if !client.enabled {
+        if (before_opt is .Some(_)) && !before_is_local {
+            return rest_error(400u16, "before signature not found")
+        }
+        return RestResponse {
+            status: 200u16,
+            body: .Object([
+                ("slot", .Uint(head_slot)),
+                ("complete", .Bool(false)),
+                ("indexedSince", move base_indexed),
+                ("signatures", .Array(move local_entries)),
+            ]),
+            is_lasting: false,
+        }
+    }
+
+    let addr_b58 = codec.key_to_base58(addr)
+    let until_b58: Option<str> = match until_opt {
+        .Some(u) => .Some(codec.sig_to_base58(u)),
+        .None => .None,
+    }
+    let budget_ms = stitch_budget_ms(client)
+    let stitch_deadline_ns = std.perf.now_ns().saturating_add(budget_ms.saturating_mul(1_000_000u64))
+
+    if before_opt is .Some(bsig) && !before_is_local {
+        let before_b58 = codec.sig_to_base58(bsig)
+        if until_is_local || limit == 0u64 {
+            let page_client = match stitch_remaining_client(client, stitch_deadline_ns, budget_ms, "/state/signatures") {
+                .Ok(c) => move c,
+                .Err(e) => return rest_error(e.http_status(), e.message()),
+            }
+            let probe_path = build_older_rest_sigs_path(addr_b58, .Some(before_b58), .None, 1u64)
+            match fetch_older_rest_sigs_page_net(page_client, probe_path) {
+                .Ok((_, older_since, older_slot)) => {
+                    return RestResponse {
+                        status: 200u16,
+                        body: .Object([
+                            ("slot", .Uint(std.num.max(head_slot, older_slot))),
+                            ("complete", .Bool(false)),
+                            ("indexedSince", merge_indexed_since(local_indexed_since, older_since)),
+                            ("signatures", .Array([])),
+                        ]),
+                        is_lasting: false,
+                    }
+                },
+                .Err((st, msg)) => return rest_error(st, msg),
+            }
+        }
+
+        let out: Vec<codec.JsonValue> = Vec.with_capacity(limit)
+        let seen: std.Map<str, bool> = std.Map.with_capacity(limit)
+        let cursor_before: Option<str> = .Some(move before_b58)
+        let prev_last_sig: Option<str> = .None
+        let merged_since: Option<u64> = .None
+        let max_older_slot: u64 = 0u64
+        let page: u64 = 0u64
+
+        while out.len() < limit {
+            if page >= MAX_OLDER_STITCH_PAGES {
+                return rest_error(502u16, "older history service exceeded pagination bound (/state/signatures)")
+            }
+            let page_client = match stitch_remaining_client(client, stitch_deadline_ns, budget_ms, "/state/signatures") {
+                .Ok(c) => move c,
+                .Err(e) => return rest_error(e.http_status(), e.message()),
+            }
+            let remaining = limit - out.len()
+            let ask_limit: u64 = if page == 0u64 {
+                if has_local {
+                    std.num.min(REST_MAX_SIGS_LIMIT, std.num.max(remaining, 64u64))
+                } else {
+                    remaining
+                }
+            } else {
+                REST_MAX_SIGS_LIMIT
+            }
+            let rel = build_older_rest_sigs_path(
+                addr_b58,
+                match cursor_before { .Some(s) => .Some(s.clone()), .None => .None },
+                match until_b58 { .Some(s) => .Some(s.clone()), .None => .None },
+                ask_limit,
+            )
+            let (raw_items, older_since, older_slot) = match fetch_older_rest_sigs_page_net(page_client, rel) {
+                .Ok(triple) => move triple,
+                .Err((st, msg)) => return rest_error(st, msg),
+            }
+            max_older_slot = std.num.max(max_older_slot, older_slot)
+            if merged_since is .None { merged_since = older_since }
+            let raw_len = raw_items.len()
+            let last_raw_sig: Option<str> = .None
+            for i in 0u64..raw_len {
+                let item = json_clone(raw_items[i])
+                let (sig_s, item_slot) = match try extract_sig_item_key_and_slot(item, "/state/signatures") {
+                    .Ok(pair) => pair,
+                    .Err(e) => return rest_error(502u16, e.message),
+                }
+                last_raw_sig = .Some(sig_s.clone())
+                if has_local && item_slot >= local_first { continue }
+                if seen.contains_str(sig_s) { continue }
+                max_older_slot = std.num.max(max_older_slot, item_slot)
+                seen.insert(sig_s.clone(), true)
+                out.push(move item)
+                if out.len() >= limit { break }
+            }
+            if out.len() >= limit || raw_len < ask_limit { break }
+            let .Some(next_cur) = move last_raw_sig else { break }
+            if prev_last_sig is .Some(prev) && prev == next_cur {
+                return rest_error(502u16, "older history service pagination did not advance (/state/signatures)")
+            }
+            prev_last_sig = .Some(next_cur.clone())
+            cursor_before = .Some(move next_cur)
+            page += 1u64
+        }
+
+        return RestResponse {
+            status: 200u16,
+            body: .Object([
+                ("slot", .Uint(std.num.max(head_slot, max_older_slot))),
+                ("complete", .Bool(false)),
+                ("indexedSince", merge_indexed_since(local_indexed_since, merged_since)),
+                ("signatures", .Array(move out)),
+            ]),
+            is_lasting: false,
+        }
+    }
+
+    if limit == 0u64 || local_entries.len() >= limit || until_is_local {
+        let final_local: Vec<codec.JsonValue> = if local_entries.len() > limit {
+            let trimmed: Vec<codec.JsonValue> = Vec.with_capacity(limit)
+            for i in 0u64..limit { trimmed.push(json_clone(local_entries[i])) }
+            move trimmed
+        } else {
+            move local_entries
+        }
+        return RestResponse {
+            status: 200u16,
+            body: .Object([
+                ("slot", .Uint(head_slot)),
+                ("complete", .Bool(false)),
+                ("indexedSince", move base_indexed),
+                ("signatures", .Array(move final_local)),
+            ]),
+            is_lasting: false,
+        }
+    }
+
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(limit)
+    let seen: std.Map<str, bool> = std.Map.with_capacity(limit)
+    let oldest_local_sig: Option<str> = .None
+    for i in 0u64..local_entries.len() {
+        let item = json_clone(local_entries[i])
+        if json_get_cloned(item, "signature") is .Some(.Str(sig_s)) {
+            if !sig_s.is_empty() {
+                oldest_local_sig = .Some(sig_s.clone())
+            }
+            if !seen.contains_str(sig_s) {
+                seen.insert(sig_s.clone(), true)
+                out.push(move item)
+            }
+        } else {
+            out.push(move item)
+        }
+    }
+    if oldest_local_sig is .None {
+        if before_opt is .Some(bsig) && before_is_local {
+            oldest_local_sig = .Some(codec.sig_to_base58(bsig))
+        }
+    }
+
+    let seeded_local_cursor = oldest_local_sig is .Some(_)
+    let cursor_before: Option<str> = move oldest_local_sig
+    let prev_last_sig: Option<str> = .None
+    let merged_since: Option<u64> = .None
+    let max_older_slot: u64 = 0u64
+    let page: u64 = 0u64
+
+    while out.len() < limit {
+        if page >= MAX_OLDER_STITCH_PAGES {
+            return rest_error(502u16, "older history service exceeded pagination bound (/state/signatures)")
+        }
+        let page_client = match stitch_remaining_client(client, stitch_deadline_ns, budget_ms, "/state/signatures") {
+            .Ok(c) => move c,
+            .Err(e) => return rest_error(e.http_status(), e.message()),
+        }
+        let remaining = limit - out.len()
+        let ask_limit: u64 = if page == 0u64 {
+            if has_local {
+                std.num.min(REST_MAX_SIGS_LIMIT, std.num.max(remaining, 64u64))
+            } else {
+                remaining
+            }
+        } else {
+            REST_MAX_SIGS_LIMIT
+        }
+        let rel = build_older_rest_sigs_path(
+            addr_b58,
+            match cursor_before { .Some(s) => .Some(s.clone()), .None => .None },
+            match until_b58 { .Some(s) => .Some(s.clone()), .None => .None },
+            ask_limit,
+        )
+        let (raw_items, older_since, older_slot) = match fetch_older_rest_sigs_page_net(page_client, rel) {
+            .Ok(triple) => move triple,
+            .Err((st, msg)) => {
+                if seeded_local_cursor && st == 400u16 {
+                    seeded_local_cursor = false
+                    cursor_before = .None
+                    prev_last_sig = .None
+                    continue
+                }
+                return rest_error(st, msg)
+            },
+        }
+        max_older_slot = std.num.max(max_older_slot, older_slot)
+        if merged_since is .None { merged_since = older_since }
+        if seeded_local_cursor && raw_items.is_empty() {
+            seeded_local_cursor = false
+            cursor_before = .None
+            prev_last_sig = .None
+            continue
+        }
+        seeded_local_cursor = false
+
+        let raw_len = raw_items.len()
+        let last_raw_sig: Option<str> = .None
+        for i in 0u64..raw_len {
+            let item = json_clone(raw_items[i])
+            let (sig_s, item_slot) = match try extract_sig_item_key_and_slot(item, "/state/signatures") {
+                .Ok(pair) => pair,
+                .Err(e) => return rest_error(502u16, e.message),
+            }
+            last_raw_sig = .Some(sig_s.clone())
+            if has_local && item_slot >= local_first { continue }
+            if seen.contains_str(sig_s) { continue }
+            max_older_slot = std.num.max(max_older_slot, item_slot)
+            seen.insert(sig_s.clone(), true)
+            out.push(move item)
+            if out.len() >= limit { break }
+        }
+        if out.len() >= limit || raw_len < ask_limit { break }
+        let .Some(next_cur) = move last_raw_sig else { break }
+        if prev_last_sig is .Some(prev) && prev == next_cur {
+            return rest_error(502u16, "older history service pagination did not advance (/state/signatures)")
+        }
+        prev_last_sig = .Some(next_cur.clone())
+        cursor_before = .Some(move next_cur)
+        page += 1u64
+    }
+
+    RestResponse {
+        status: 200u16,
+        body: .Object([
+            ("slot", .Uint(std.num.max(head_slot, max_older_slot))),
+            ("complete", .Bool(false)),
+            ("indexedSince", merge_indexed_since(local_indexed_since, merged_since)),
+            ("signatures", .Array(move out)),
+        ]),
+        is_lasting: false,
+    }
+}
+
+// ============================================================================
+// Direct Package-Level Dispatchers with `HistoryOlderClient`
+// ============================================================================
+
+/// Returns true iff `hist` contains at least one canonical block (so `hist.first_available_slot()`
+/// is a real local history boundary rather than an empty-store 0).
+pub fn history_has_local_blocks(hist: history.HistoryStore) -> bool {
+    hist.first_available_slot() > 0u64
+        || hist.tip_slot() > 0u64
+        || hist.blockhash_at(0u64).is_some()
+}
+
+/// Dispatches any `rpc_chain` method with optional `HISTORY_OLDER_URL` fallback.
+/// When `!older.is_enabled()`, behaves identically to `dispatch_chain_method_with_ctx` with zero network I/O.
+pub fn dispatch_chain_method_with_older(
+    method: str,
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    sched: leaders.LeaderScheduleCache,
+    ctx: ChainContext,
+    older: HistoryOlderClient,
+) -> ChainRpcOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { ChainRpcError } {
+    if !older.enabled {
+        return dispatch_chain_method_with_ctx(method, params, store, mut hist, exact, bank_state, sched, ctx)?
+    }
+
+    if method == "getFirstAvailableBlock" {
+        return older_get_first_available_block(params, older)?
+    }
+
+    if method == "getTransaction" {
+        let (sig, commitment, _) = parse_get_transaction_params(params)?
+        let newest_allowed: u64 = if commitment == .Finalized {
+            chain_slot_for(.Finalized, hist, exact, bank_state, ctx)
+        } else {
+            std.u64.MAX
+        }
+        let local_found_opt = try { hist.find_tx_slot_and_rank(sig, true)? } catch {
+            e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+        }
+        match local_found_opt {
+            .None => return older_forward_get_transaction(params, older)?,
+            .Some((tx_slot, _, _)) => {
+                if hist.block_meta_at(tx_slot).is_none() {
+                    return older_forward_get_transaction(params, older)?
+                }
+                if tx_slot > newest_allowed {
+                    return plain_outcome(.Null)
+                }
+                let local_res = rpc_get_transaction(params, store, mut hist, exact, bank_state, ctx)?
+                if local_res.result is .Null {
+                    return older_forward_get_transaction(params, older)?
+                }
+                return move local_res
+            },
+        }
+    }
+
+    if method == "getSignatureStatuses" {
+        let (sigs, include, search_history) = parse_get_signature_statuses_params(params)?
+        if !search_history {
+            return plain_outcome(rpc_get_signature_statuses(params, mut hist, exact, bank_state, ctx)?)
+        }
+        let resolved: Vec<Option<(u64, codec.Key, u32)>> = Vec.with_capacity(sigs.len())
+        let local_present: Vec<bool> = Vec.with_capacity(sigs.len())
+        for i in 0u64..sigs.len() {
+            let tx_opt = try { hist.find_tx_slot_and_rank(sigs[i], true)? } catch {
+                e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+            }
+            local_present.push(tx_opt.is_some())
+            resolved.push(tx_opt)
+        }
+        let local_val = finish_get_signature_statuses_ram(
+            sigs.view_of(),
+            resolved.view_of(),
+            include,
+            hist,
+            exact,
+            bank_state,
+            ctx,
+        )?
+        let merged = older_splice_signature_statuses(
+            params,
+            sigs.view_of(),
+            local_present.view_of(),
+            include,
+            true,
+            move local_val,
+            hist.settled_slot(),
+            resolve_tip_slot(hist, exact, bank_state),
+            older,
+        )?
+        return plain_outcome(move merged)
+    }
+
+    if method == "getBlock" {
+        let (slot, commitment) = validate_older_get_block_params(params)?
+        let has_local = history_has_local_blocks(hist)
+        let local_first = hist.first_available_slot()
+        if !has_local || slot < local_first {
+            return older_forward_get_block(params, older)?
+        }
+        if commitment == .Finalized {
+            let finalized = chain_slot_for(.Finalized, hist, exact, bank_state, ctx)
+            if slot > finalized && hist.block_meta_at(slot).is_some() {
+                fail block_not_available_err(slot)
+            }
+        }
+        let blk_res = try hist.get_block(slot)
+        match blk_res {
+            .Ok(.Some(_)) => return rpc_get_block(params, store, mut hist, exact, bank_state, ctx)?,
+            .Ok(.None) => return older_forward_get_block(params, older)?,
+            .Err(e) => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+        }
+    }
+
+    if method == "getBlockTime" {
+        let slot = slot_param(params, 0u64, "slot must be a non-negative integer")?
+        let has_local = history_has_local_blocks(hist)
+        let local_first = hist.first_available_slot()
+        if !has_local || slot < local_first {
+            return older_forward_get_block_time(params, older)?
+        }
+        match hist.block_meta_at(slot) {
+            .Some((_, _, bt_opt)) => {
+                let v: codec.JsonValue = match bt_opt {
+                    .Some(t) => if t > 0i64 { .Int(t) } else { .Null },
+                    .None => .Null,
+                }
+                return plain_outcome(move v)
+            },
+            .None => return older_forward_get_block_time(params, older)?,
+        }
+    }
+
+    if method == "getSignaturesForAddress" {
+        let parsed = parse_sigs_for_addr_params(params)?
+        let at = answer_slot(params, 1u64, hist, exact, bank_state, ctx)?
+        let has_local = history_has_local_blocks(hist)
+        let local_first = hist.first_available_slot()
+
+        let before_is_local = false
+        if parsed.before is .Some(bsig) && has_local {
+            let found_b = try { hist.find_tx_slot_and_rank(bsig, true)? } catch {
+                e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+            }
+            if found_b is .Some((bslot, _, _)) {
+                before_is_local = bslot >= local_first
+            }
+        }
+        let until_is_local = false
+        if parsed.until is .Some(usig) && has_local {
+            let found_u = try { hist.find_tx_slot_and_rank(usig, true)? } catch {
+                e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
+            }
+            if found_u is .Some((uslot, _, _)) {
+                until_is_local = uslot >= local_first
+            }
+        }
+
+        let max_slot_cap: Option<u64> = if has_local && at.slot < local_first {
+            .Some(at.slot)
+        } else {
+            .None
+        }
+
+        if (parsed.before is .Some(_)) && !before_is_local {
+            return older_stitch_signatures_for_address(
+                parsed.addr,
+                params,
+                [],
+                .None,
+                has_local,
+                local_first,
+                max_slot_cap,
+                parsed.before,
+                false,
+                parsed.until,
+                until_is_local,
+                parsed.limit,
+                older,
+            )?
+        }
+
+        let (local_entries, local_blood): (Vec<codec.JsonValue>, Option<codec.JsonValue>) = if !has_local {
+            ([], .None)
+        } else {
+            let local_out = rpc_get_signatures_for_address(params, mut hist, exact, bank_state, ctx)?
+            let items: Vec<codec.JsonValue> = match move local_out.result {
+                .Array(xs) => move xs,
+                _ => [],
+            }
+            (move items, move local_out.blood)
+        }
+
+        return older_stitch_signatures_for_address(
+            parsed.addr,
+            params,
+            move local_entries,
+            move local_blood,
+            has_local,
+            local_first,
+            max_slot_cap,
+            parsed.before,
+            before_is_local,
+            parsed.until,
+            until_is_local,
+            parsed.limit,
+            older,
+        )?
+    }
+
+    dispatch_chain_method_with_ctx(method, params, store, mut hist, exact, bank_state, sched, ctx)?
+}
+
+/// REST `GET /state/signatures/:address` helper with optional `HISTORY_OLDER_URL` stitching.
+pub fn format_rest_state_signatures_with_older(
+    addr_str: str,
+    before_opt: Option<str>,
+    until_opt: Option<str>,
+    limit_opt: Option<u64>,
+    exact: tap.ExactState,
+    mut hist: history.HistoryStore,
+    older: HistoryOlderClient,
+) -> RestResponse needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if !older.enabled {
+        return format_rest_state_signatures(addr_str, before_opt, until_opt, limit_opt, exact, mut hist)
+    }
+    let .Some(addr) = opt_pubkey_from_str(addr_str.trim()) else {
+        return rest_error(400u16, "invalid Solana address")
+    }
+    let before: Option<codec.Signature> = match before_opt {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() {
+                .None
+            } else {
+                let .Some(sig) = opt_sig_from_str(t) else {
+                    return rest_error(400u16, "invalid before signature")
+                }
+                .Some(sig)
+            }
+        },
+        .None => .None,
+    }
+    let until: Option<codec.Signature> = match until_opt {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() {
+                .None
+            } else {
+                let .Some(sig) = opt_sig_from_str(t) else {
+                    return rest_error(400u16, "invalid until signature")
+                }
+                .Some(sig)
+            }
+        },
+        .None => .None,
+    }
+    let limit = std.num.min(limit_opt ?? REST_DEFAULT_SIGS_LIMIT, REST_MAX_SIGS_LIMIT)
+    let has_local = history_has_local_blocks(hist)
+    let local_first = hist.first_available_slot()
+
+    let before_is_local = false
+    if before is .Some(bsig) && has_local {
+        if (try hist.find_tx_slot_and_rank(bsig, true)) is .Ok(.Some((bslot, _, _))) {
+            before_is_local = bslot >= local_first
+        }
+    }
+    let until_is_local = false
+    if until is .Some(usig) && has_local {
+        if (try hist.find_tx_slot_and_rank(usig, true)) is .Ok(.Some((uslot, _, _))) {
+            until_is_local = uslot >= local_first
+        }
+    }
+
+    let head = std.num.max(hist.tip_slot(), exact.exact_slot)
+    let local_indexed_since: Option<u64> = if has_local { .Some(local_first) } else if exact.exact_slot > 0u64 { .Some(exact.exact_slot) } else { .None }
+
+    let local_entries: Vec<codec.JsonValue> = if !has_local || ((before is .Some(_)) && !before_is_local) || limit == 0u64 {
+        []
+    } else {
+        match try build_state_signature_items(addr, before, until, limit, mut hist) {
+            .Ok(v) => move v,
+            .Err(history.HistoryError.InvalidCursor { msg }) => return rest_error(400u16, msg),
+            .Err(e) => return rest_error(500u16, "db error: ${e}"),
+        }
+    }
+
+    older_stitch_rest_signatures(
+        addr,
+        move local_entries,
+        head,
+        local_indexed_since,
+        has_local,
+        local_first,
+        before,
+        before_is_local,
+        until,
+        until_is_local,
+        limit,
+        older,
+    )
+}

@@ -20,7 +20,7 @@
 
 # Blood Client
 
-A Solana client written in [Blood](https://github.com/anomalyco/blood). It reads every block from the network itself and checks it, keeps the accounts, runs the transactions, and serves a site, a screener and an RPC from that. The node and the engine, which read, check and run every block, are Blood from the first line to the last.
+A Solana client written in [Blood](https://github.com/anomalyco/blood). It reads every block from the network itself and checks it, keeps the accounts, runs the transactions, and serves a site, a screener and an RPC from that. The node, the engine and the database, which read, check and run every block and keep every account, are Blood from the first line to the last.
 
 No RPC provider, no indexer and no price API stands behind any of it. Blocks, accounts and prices come from Solana's own peer-to-peer network. Only the MEV Shield needs somebody else: Jito.
 
@@ -44,7 +44,7 @@ No RPC provider, no indexer and no price API stands behind any of it. Blocks, ac
 Every account answer of the RPC carries a slot, `context.slot`. The value is exactly right at that slot:
 
 - No block has written the account since the last snapshot: it is right up to the newest block that we have without a gap.
-- A block has written it: the answer is the value of the last snapshot, with the slot of that snapshot.
+- A block has written it: our engine has run that block, and if it is sure of the account, `processed` and `confirmed` give the value after the newest block. Otherwise, and with `finalized`, the answer is the value of the last snapshot, with the slot of that snapshot.
 - The last snapshot is more than 1,500 slots old, or we do not know the account yet: the answer is the error `-32016`. It is never a guess.
 
 `minContextSlot` works as in every Solana RPC.
@@ -70,7 +70,7 @@ Every account answer of the RPC carries a slot, `context.slot`. The value is exa
 | **Built and tested, not live** | [A JIT](#the-jit) for Solana programs, written in Blood<br>Version 2 of the swap program<br>Parallel execution of whole blocks in the engine<br>The regional relay (`blood-edge/`) |
 | **Not yet** | Prices and RPC answers out of that second program, and with them a result for every transaction that needs nobody else's word<br>Compressed accounts that were made before our node read them<br>Voting<br>Starting a coin at the [launchpad](https://bloodclient.app/launchpad), whose door is still shut |
 
-A block brings transactions, but not how they ended. Our engine runs every one of them, and a fraction of a second after the block the RPC answers by its word: the result, the fee, the balances before and after, the calls and the log. For `getSignatureStatuses` that is `processed`, and beside a transaction `blood.engine` says `balancesCheckedBetweenSlots: null`, because nobody else has confirmed it yet. The validators' snapshots tell the results about a minute later, and once two of them say the same, theirs count. Whoever asks with `finalized` gets nothing before that. A transaction that our engine is not sure of has `meta: null` until then, and `getSignatureStatuses` answers `null`, as for one that is in no block; with `includeUnverified: true` it says that the transaction is in a block and that its outcome is not known.
+A block brings transactions, but not how they ended. Our engine runs every one of them, and a fraction of a second after the block the RPC answers by its word: the result, the fee, the balances before and after, the calls and the log. For `getSignatureStatuses` that is `processed`, and beside a transaction `blood.engine` says `balancesCheckedBetweenSlots: null`, because nobody else has confirmed it yet. The validators' snapshots tell the results about a minute later. Once one of them says the same as our engine, or two of them say the same, that counts. Whoever asks with `finalized` gets nothing before that. A transaction that our engine is not sure of has `meta: null` until then, and `getSignatureStatuses` answers `null`, as for one that is in no block; with `includeUnverified: true` it says that the transaction is in a block and that its outcome is not known.
 
 The balances are held against the chain as well. Two snapshots about 200 slots apart say what every account had at both ends, and what the transactions in between took and gave has to lead from the one to the other. Where it does, `blood.engine` names the two slots, and that is so for more than 99 of 100 transactions. For the others the balances are empty from then on, and so are the calls, the log and the compute units, for which our engine alone vouches. What is not known is never shown as a success.
 
@@ -80,7 +80,9 @@ Transactions with a Jito tip also go to Jito's block engine, which is where vali
 
 The engine behind the prices holds only the accounts that blocks have named since it began, so it has no bank hash. A second program, in Blood as well, has one. It starts from a validator's snapshot, runs every block in full, with what a block changes without a transaction, and holds the bank hash that comes out against the chain's.
 
-It has run beside the live chain since 31 December 2026. Its longest stretch so far is 22,845 blocks in a row without a difference. That one ended the same day at 10:27 UTC, when Solana went into epoch 1130 and our hash was another one than the chain's. Two faults were behind it: how the program counted the years of Solana's inflation, and what it told programs that ask for the stake of the epoch. Both are repaired, and it gets all 1,300 blocks right that we have recorded around that change. It has not been through a live one since.
+It has run beside the live chain since 31 December 2026. Its longest stretch so far is 169,018 blocks in a row without a difference. That one ended on 1 January at slot 488,383,855: one of the 684 accounts that this block touches was already wrong before it, a token account that the chain had closed and we had not. We have not found out yet how that came about.
+
+An earlier stretch ended on 31 December at 10:27 UTC, when Solana went into epoch 1130 and our hash was another one than the chain's. Two faults were behind it: how the program counted the years of Solana's inflation, and what it told programs that ask for the stake of the epoch. Both are repaired, and it gets all 1,300 blocks right that we have recorded around that change. It has not been through a live one since.
 
 Prices and RPC answers do not come from it yet. Its source is in `svm/`, and [svm/README.md](svm/README.md#every-block-in-full) says how to run it over recorded blocks or beside a node of your own, and what it does not do.
 
@@ -90,7 +92,7 @@ Prices and RPC answers do not come from it yet. Its source is in `svm/`, and [sv
 | --- | --- | --- |
 | [`node/`](node) | Blood | The node: gossip, Turbine, repair, every check of a block, and the way of a transaction to the leader. Nothing but Blood's standard library |
 | [`svm/`](svm) | Blood | The virtual machine for Solana programs, on top of it the engine behind prices, candles and quotes, the JIT, and the program that runs every block in full |
-| [`state/`](state) | Rust | Accounts, blocks and transactions in RocksDB, and the RPC, WebSocket and gRPC servers |
+| [`state/`](state) | Blood | The database: every account, the blocks and transactions of the last days, and the RPC, WebSocket and gRPC servers. Nothing but Blood's standard library here as well |
 | [`web/`](web) | TypeScript, Next.js | The site and the screener |
 | [`amm/`](amm) | Blood | The swap program on mainnet |
 | [`propamm/`](propamm), [`blood-solana/`](blood-solana) | Blood | Demonstrations: a market maker program, and a library whose types refuse eight mistakes before a program is built |
@@ -108,7 +110,7 @@ GitHub does not know `.blood` files yet, so its language bar shows every languag
 2. **Collect.** Shreds arrive over Turbine. What is missing is rebuilt from the coding shreds or asked for at other nodes.
 3. **Whose block.** The leader schedule follows from the stakes in a validator's snapshot. The leader's signature stands under every set of shreds.
 4. **Check.** Merkle proofs, the chain of hashes, how the transactions are built, and the signature of every one.
-5. **Hand on.** The checked block goes to the state server and to the engine.
+5. **Hand on.** The checked block goes to the database and to the engine.
 
 [docs/node.md](docs/node.md) goes through it byte by byte.
 
@@ -180,12 +182,12 @@ BLOOD_TOOLCHAIN=0.0.23 RPC_URL=https://node.bloodclient.app/state/rpc npm run am
 You need Linux, or Windows with Ubuntu in WSL, and:
 
 - Node.js 24
-- Blood 0.0.28 for `node/`, `svm/` and the programs:
+- Blood 0.0.28 for `node/`, `svm/`, `state/` and the programs, with `clang` and `lld`:
   ```sh
   curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
   sh install.sh --version 0.0.28
   ```
-- Rust, `clang`, `libclang-dev`, `cmake`, `pkg-config` and `liburing-dev` for `state/`, `studio/` and `blood-edge/`
+- Rust for `studio/` and `blood-edge/`
 - LLVM and Solana's platform tools v1.57 to build the programs ([docs/amm.md](docs/amm.md#build-it-yourself))
 
 ```sh
@@ -199,6 +201,7 @@ starts a node of your own and the site on http://localhost:4710. The node finds 
 ```sh
 bash node/blood.sh test                                # the node
 bash svm/blood.sh test                                 # the virtual machine, the engine, and every block in full
+bash state/blood.sh test                               # the database and the RPC
 node svm/conformance/official.mjs                      # the virtual machine: Firedancer's vectors
 node svm/conformance/runner.mjs                        # the same with 62 vectors of our own
 bash svm/sbpf-suite/run.sh                             # the JIT in Solana's own sBPF test suite
@@ -206,7 +209,6 @@ npm run amm test                                       # the swap program, formu
 bash propamm/propamm.sh test                           # the Prop-AMM
 node blood-solana/verify-exploits.mjs                  # the eight exploits that must not build
 
-cargo test --manifest-path state/Cargo.toml            # the state server and the RPC
 cargo test --manifest-path studio/Cargo.toml
 cargo test --manifest-path blood-edge/Cargo.toml
 npm --prefix edge test
@@ -217,8 +219,6 @@ node web/src/lib/docs/check.mjs                        # do its docs still quote
 (cd web && npx next typegen && npx tsc --noEmit)
 npm --prefix web test
 ```
-
-RocksDB does not build with a new GCC as it is; `export CXXFLAGS="-include cstdint"` helps.
 
 [`deploy/ci/ci.yml`](deploy/ci/ci.yml) runs all of them on GitHub except those that need Blood. It is not switched on: for that it has to lie in `.github/workflows/`.
 

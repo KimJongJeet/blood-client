@@ -1,0 +1,720 @@
+/// Tests for Light Protocol constants, V1/V2 tree parsers, authority spoofing rejection,
+/// sparse Merkle tree (height 26), on-chain changelog/canopy climbing, and Light call parsing.
+namespace compressed
+
+// Deterministic SHA-256 based 2-to-1 combiner for testing Merkle tree mechanics independently of Wave-1 Poseidon.
+priv fn test_sha256_pair(left: [u8; 32], right: [u8; 32]) -> Option<[u8; 32]> {
+    let buf: [u8; 64] = [0u8; 64]
+    for i in 0..32 {
+        buf[i] = left[i]
+        buf[32 + i] = right[i]
+    }
+    let h = std.crypto.sha256(buf)
+    h[0] = h[0] & 0x1f
+    .Some(h)
+}
+
+// Deterministic SHA-256 based multi-input leaf hasher for testing Light event parsing independently of Wave-1 Poseidon.
+priv fn test_sha256_many(inputs: Vec<[u8; 32]>) -> Option<[u8; 32]> {
+    let buf = Vec.with_capacity<u8>(inputs.len() * 32 + 1)
+    buf.push(inputs.len().to_u8())
+    for i in 0..inputs.len() {
+        for k in 0..32 { buf.push(inputs[i][k]) }
+    }
+    let h = std.crypto.sha256(buf)
+    h[0] = h[0] & 0x1f
+    .Some(h)
+}
+
+priv fn test_hash_n(n: u32) -> [u8; 32] {
+    let b: [u8; 4] = [
+        (n & 0xff).to_u8(),
+        ((n >> 8) & 0xff).to_u8(),
+        ((n >> 16) & 0xff).to_u8(),
+        ((n >> 24) & 0xff).to_u8(),
+    ]
+    let h = std.crypto.sha256(b)
+    h[0] = h[0] & 0x1f
+    h
+}
+
+priv fn put_slice(mut dst: Vec<u8>, at: u64, src: [u8]) {
+    for i in 0..src.len() {
+        dst[at + i] = src[i]
+    }
+}
+
+priv fn put_u64_le(mut dst: Vec<u8>, at: u64, v: u64) {
+    dst[at] = (v & 0xff).to_u8()
+    dst[at + 1] = ((v >> 8) & 0xff).to_u8()
+    dst[at + 2] = ((v >> 16) & 0xff).to_u8()
+    dst[at + 3] = ((v >> 24) & 0xff).to_u8()
+    dst[at + 4] = ((v >> 32) & 0xff).to_u8()
+    dst[at + 5] = ((v >> 40) & 0xff).to_u8()
+    dst[at + 6] = ((v >> 48) & 0xff).to_u8()
+    dst[at + 7] = ((v >> 56) & 0xff).to_u8()
+}
+
+priv fn put_u32_le(mut dst: Vec<u8>, at: u64, v: u32) {
+    dst[at] = (v & 0xff).to_u8()
+    dst[at + 1] = ((v >> 8) & 0xff).to_u8()
+    dst[at + 2] = ((v >> 16) & 0xff).to_u8()
+    dst[at + 3] = ((v >> 24) & 0xff).to_u8()
+}
+
+/// Builds a synthetic Light Protocol V1 tree account with exact mainnet layout.
+priv fn build_v1_tree_bytes(
+    is_address: bool,
+    authority: [u8; 32],
+    height: u64,
+    canopy_depth: u64,
+    next_index: u64,
+    seq: u64,
+    changelog_cap: u64,
+    roots_cap: u64,
+    roots_len: u64,
+    roots_first_index: u64,
+    roots_last_index: u64,
+    expected_root: [u8; 32],
+) -> Vec<u8> {
+    let canopy_nodes: u64 = (1u64 << (canopy_depth + 1)) - 2
+    let filled_bytes: u64 = 32 * height
+    let cl_entry: u64 = light_v1_changelog_entry_size(height) ?? 0
+    let changelog_bytes: u64 = cl_entry * changelog_cap
+    let roots_offset: u64 = 384 + filled_bytes + changelog_bytes
+    let roots_bytes: u64 = 32 * roots_cap
+    let canopy_bytes: u64 = 32 * canopy_nodes
+    let total: u64 = roots_offset + roots_bytes + canopy_bytes
+    let buf = std.Vec.zeroed_u8(total)
+
+    if is_address {
+        put_slice(mut buf, 0, LIGHT_V1_ADDRESS_TREE_DISCRIMINATOR)
+    } else {
+        put_slice(mut buf, 0, LIGHT_V1_STATE_TREE_DISCRIMINATOR)
+    }
+    put_slice(mut buf, 8, authority)
+
+    put_u64_le(mut buf, 224, height)
+    put_u64_le(mut buf, 232, canopy_depth)
+    put_u64_le(mut buf, 240, next_index)
+    put_u64_le(mut buf, 248, seq)
+
+    put_u64_le(mut buf, 288, height)
+    put_u64_le(mut buf, 296, height)
+
+    put_u64_le(mut buf, 304, changelog_cap)
+    put_u64_le(mut buf, 312, if changelog_cap > 0 { 1 } else { 0 })
+
+    put_u64_le(mut buf, 336, roots_cap)
+    put_u64_le(mut buf, 344, roots_len)
+    put_u64_le(mut buf, 352, roots_first_index)
+    put_u64_le(mut buf, 360, roots_last_index)
+
+    put_u64_le(mut buf, 368, canopy_nodes)
+    put_u64_le(mut buf, 376, canopy_nodes)
+
+    // Write decoy roots across the ring, then place the real root at `roots_last_index`.
+    for i in 0..roots_cap {
+        let decoy = test_hash_n((10_000 + i).to_u32())
+        put_slice(mut buf, roots_offset + i * 32, decoy)
+    }
+    put_slice(mut buf, roots_offset + roots_last_index * 32, expected_root)
+    buf
+}
+
+/// Builds a synthetic Light Protocol V2 `BatchedMerkleTreeAccount` (`BatchMta`).
+priv fn build_v2_tree_bytes(
+    tree_type: u64,
+    authority: [u8; 32],
+    height: u32,
+    root_history_cap: u32,
+    next_index: u64,
+    seq: u64,
+    current_index: u64,
+    length: u64,
+    expected_root: [u8; 32],
+) -> Vec<u8> {
+    let cap: u64 = root_history_cap.to_u64()
+    let total: u64 = 704 + cap * 32 + 64
+    let buf = std.Vec.zeroed_u8(total)
+
+    put_slice(mut buf, 0, LIGHT_V2_BATCHED_TREE_DISCRIMINATOR)
+    put_u64_le(mut buf, 8, tree_type)
+    put_slice(mut buf, 16, authority)
+
+    put_u64_le(mut buf, 232, seq)
+    put_u64_le(mut buf, 240, next_index)
+    put_u32_le(mut buf, 248, height)
+    put_u32_le(mut buf, 252, root_history_cap)
+
+    put_u64_le(mut buf, 680, current_index)
+    put_u64_le(mut buf, 688, length)
+    put_u64_le(mut buf, 696, cap)
+
+    let last_index: u64 = if current_index == 0 && length == cap {
+        cap - 1
+    } else if current_index > 0 {
+        (current_index - 1) % cap
+    } else {
+        0
+    }
+    for i in 0..cap {
+        let decoy = test_hash_n((20_000 + i).to_u32())
+        put_slice(mut buf, 704 + i * 32, decoy)
+    }
+    put_slice(mut buf, 704 + last_index * 32, expected_root)
+    buf
+}
+
+test "light protocol program and canonical tree constants match mainnet base58 pubkeys" {
+    assert encode_bytes32_b58(LIGHT_SYSTEM_PROGRAM_ID) == "SySTEM1eSU2p4BGQfQpimFEWWSC1XDFeun3Nqzz3rT7"
+    assert encode_bytes32_b58(ACCOUNT_COMPRESSION_PROGRAM_ID) == "compr6CUsB5m2jS4Y3831ztGSTnDpnKJTKS95d64XVq"
+    assert encode_bytes32_b58(LIGHT_COMPRESSED_TOKEN_PROGRAM_ID) == "cTokenmWW8bLPjZEBAUgYy3zKxQZW6VKi7bqNFEVv3m"
+    assert encode_bytes32_b58(LIGHT_TREE_AUTHORITY) == "24rt4RgeyjUCWGS2eF7L7gyNMuz6JWdqYpAvb1KRoHxs"
+    assert encode_bytes32_b58(CANONICAL_V1_STATE_TREE_2) == "smt2rJAFdyJJupwMKAqTNAJwvjhmiZ4JYGZmbVRw1Ho"
+    assert encode_bytes32_b58(CANONICAL_V1_STATE_TREE_1) == "smt1NamzXdq4AMqS2fS2F1i5KTYPZRhoHgWx38d8WsT"
+    assert encode_bytes32_b58(CANONICAL_V1_ADDRESS_TREE_1) == "amt1Ayt45jfbdw5YSo7iz6WZxUmnZsQTYXy82hVwyC2"
+    assert encode_bytes32_b58(CANONICAL_V2_ADDRESS_TREE_1) == "amt2kaJA14v3urZbZvnc5v2np8jqvc4Z8zDep5wbtzx"
+    assert std.bytes.eq(CANONICAL_V2_STATE_TREE_1, CANONICAL_V1_STATE_TREE_2)
+
+    assert is_light_program(LIGHT_SYSTEM_PROGRAM_ID)
+    assert is_light_program(ACCOUNT_COMPRESSION_PROGRAM_ID)
+    assert is_light_program(LIGHT_COMPRESSED_TOKEN_PROGRAM_ID)
+    assert !is_light_program(LIGHT_TREE_AUTHORITY)
+    assert !is_light_program(EMPTY_LEAF_HASH)
+
+    // Base58 decode round-trips including leading-zero pubkeys.
+    let .Some(decoded_sys) = decode_key_b58("SySTEM1eSU2p4BGQfQpimFEWWSC1XDFeun3Nqzz3rT7") else { assert false }
+    assert std.bytes.eq(decoded_sys, LIGHT_SYSTEM_PROGRAM_ID)
+    let .Some(decoded_zero) = decode_key_b58("11111111111111111111111111111111") else { assert false }
+    assert std.bytes.eq(decoded_zero, EMPTY_LEAF_HASH)
+    let .Some(decoded_lead) = decode_key_b58("14QcGm3yqXFPTd6zvEBSdWFeckxArwfwY6gBgRknxEa1") else { assert false }
+    assert decoded_lead[0] == 0
+    assert encode_bytes32_b58(decoded_lead) == "14QcGm3yqXFPTd6zvEBSdWFeckxArwfwY6gBgRknxEa1"
+    assert decode_key_b58("0OIl_invalid") is .None
+}
+
+test "keccak256_short and bn254 fr canonicality match known vectors" {
+    assert encode_hex(keccak256_short(b"")) == "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+    assert encode_hex(keccak256_short(b"abc")) == "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"
+
+    // Exact BN254 scalar field prime r (big-endian) is out of field; r - 1 is canonical.
+    let .Some(r_vec) = decode_hex("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001") else { assert false }
+    let r_be: [u8; 32] = [0u8; 32]
+    for i in 0..32 { r_be[i] = r_vec[i] }
+    assert !is_canonical_bn254_fr(r_be)
+    r_be[31] -= 1
+    assert is_canonical_bn254_fr(r_be)
+    assert is_canonical_bn254_fr(EMPTY_LEAF_HASH)
+    assert !is_canonical_bn254_fr([0xffu8; 32])
+}
+
+test "v1 state and address tree parsers match exact mainnet layouts and root ring" {
+    let smt2_root = test_hash_n(101)
+    let smt2_data = build_v1_tree_bytes(
+        false,
+        LIGHT_TREE_AUTHORITY,
+        26,
+        10,
+        2_666_361,
+        3_347_726,
+        1400,
+        2400,
+        2400,
+        2127,
+        2126,
+        smt2_root,
+    )
+    // Exact Solana mainnet StateMerkleTreeAccount byte length.
+    assert smt2_data.len() == 1_364_288
+
+    let hdr = parse_v1_tree_account(ACCOUNT_COMPRESSION_PROGRAM_ID, smt2_data)?
+    assert hdr.tree_version == "v1"
+    assert hdr.kind == "state_v1"
+    assert hdr.root_source == "onchain_light_v1_state"
+    assert hdr.height == 26
+    assert hdr.canopy_depth == .Some(10u32)
+    assert hdr.leaf_count == 2_666_361
+    assert hdr.seq == 3_347_726
+    assert hdr.current_root_index == 2126
+    assert hdr.root_history_capacity == 2400
+    assert hdr.root_history.len() == 2400
+    assert std.bytes.eq(hdr.onchain_root, smt2_root)
+    assert std.bytes.eq(hdr.root_history[0], smt2_root)
+    assert std.bytes.eq(hdr.authority, LIGHT_TREE_AUTHORITY)
+
+    // V1 Address tree (`AddressMerkleTreeAccount`)
+    let amt1_root = test_hash_n(202)
+    let amt1_data = build_v1_tree_bytes(
+        true,
+        LIGHT_TREE_AUTHORITY,
+        26,
+        10,
+        583_688,
+        1_167_375,
+        16,
+        32,
+        32,
+        10,
+        9,
+        amt1_root,
+    )
+    let ahdr = parse_v1_tree_account(ACCOUNT_COMPRESSION_PROGRAM_ID, amt1_data)?
+    assert ahdr.tree_version == "v1"
+    assert ahdr.kind == "address_v1"
+    assert ahdr.root_source == "onchain_light_v1_address"
+    assert ahdr.height == 26
+    assert ahdr.canopy_depth == .Some(10u32)
+    assert ahdr.leaf_count == 583_688
+    assert ahdr.seq == 1_167_375
+    assert std.bytes.eq(ahdr.onchain_root, amt1_root)
+    assert ahdr.root_history.len() == 32
+    assert std.bytes.eq(ahdr.root_history[0], amt1_root)
+}
+
+test "v2 batched tree parser handles normal index and cyclic wrap-around" {
+    let amt2_root = test_hash_n(303)
+    let amt2_data = build_v2_tree_bytes(
+        LIGHT_TREE_TYPE_ADDRESS_V2,
+        LIGHT_TREE_AUTHORITY,
+        40,
+        120,
+        4_739_251,
+        18_957,
+        118,
+        120,
+        amt2_root,
+    )
+    let hdr = parse_v2_batched_tree_account(ACCOUNT_COMPRESSION_PROGRAM_ID, amt2_data)?
+    assert hdr.tree_version == "v2"
+    assert hdr.kind == "address_v2"
+    assert hdr.root_source == "onchain_light_v2_batched_address"
+    assert hdr.height == 40
+    assert hdr.canopy_depth is .None
+    assert hdr.leaf_count == 4_739_251
+    assert hdr.seq == 18_957
+    assert hdr.current_root_index == 117
+    assert hdr.root_history_capacity == 120
+    assert hdr.root_history.len() == 120
+    assert std.bytes.eq(hdr.onchain_root, amt2_root)
+    assert std.bytes.eq(hdr.root_history[0], amt2_root)
+
+    // Cyclic wrap-around: current_index == 0 && length == capacity => last_index == capacity - 1
+    let wrap_root = test_hash_n(404)
+    let wrap_data = build_v2_tree_bytes(
+        LIGHT_TREE_TYPE_STATE_V2,
+        LIGHT_TREE_AUTHORITY,
+        26,
+        120,
+        900_000,
+        120,
+        0,
+        120,
+        wrap_root,
+    )
+    let whdr = parse_v2_batched_tree_account(ACCOUNT_COMPRESSION_PROGRAM_ID, wrap_data)?
+    assert whdr.tree_version == "v2"
+    assert whdr.kind == "state_v2"
+    assert whdr.root_source == "onchain_light_v2_batched_state"
+    assert whdr.height == 26
+    assert whdr.current_root_index == 119
+    assert std.bytes.eq(whdr.onchain_root, wrap_root)
+    assert std.bytes.eq(whdr.root_history[0], wrap_root)
+}
+
+test "authority spoofing and wrong owner rejected for v1 trees, v2 trees, and queues" {
+    let fake_auth = LIGHT_TREE_AUTHORITY
+    fake_auth[0] = fake_auth[0] ^ 0x01
+
+    // 1. Spoofed V1 state tree authority
+    let bad_v1 = build_v1_tree_bytes(false, fake_auth, 8, 2, 10, 10, 4, 8, 8, 0, 7, test_hash_n(1))
+    let v1_err: str = try {
+        let _ = parse_v1_tree_account(ACCOUNT_COMPRESSION_PROGRAM_ID, bad_v1)?
+        "unexpected_ok"
+    } catch {
+        CompressedError.InvalidTreeAccount { msg } => msg,
+        _ => "other",
+    }
+    assert v1_err == "authority_mismatch"
+
+    // 2. Spoofed V2 batched tree authority
+    let bad_v2 = build_v2_tree_bytes(LIGHT_TREE_TYPE_STATE_V2, fake_auth, 26, 8, 10, 10, 1, 1, test_hash_n(2))
+    let v2_err: str = try {
+        let _ = parse_v2_batched_tree_account(ACCOUNT_COMPRESSION_PROGRAM_ID, bad_v2)?
+        "unexpected_ok"
+    } catch {
+        CompressedError.InvalidTreeAccount { msg } => msg,
+        _ => "other",
+    }
+    assert v2_err == "authority_mismatch"
+
+    // 3. Wrong Solana owner program
+    let good_v1 = build_v1_tree_bytes(false, LIGHT_TREE_AUTHORITY, 8, 2, 10, 10, 4, 8, 8, 0, 7, test_hash_n(3))
+    let owner_err: str = try {
+        let _ = extract_onchain_tree_root(LIGHT_SYSTEM_PROGRAM_ID, good_v1)?
+        "unexpected_ok"
+    } catch {
+        CompressedError.InvalidTreeAccount { msg } => msg,
+        _ => "other",
+    }
+    assert owner_err == "owner_not_account_compression"
+
+    // 4. Spoofed V2 queue authority
+    let bad_q = std.Vec.zeroed_u8(1024)
+    put_slice(mut bad_q, 0, LIGHT_QUEUE_DISCRIMINATOR)
+    put_slice(mut bad_q, 8, fake_auth)
+    let q_err: str = try {
+        let _ = OnChainQueue.parse(ACCOUNT_COMPRESSION_PROGRAM_ID, bad_q)?
+        "unexpected_ok"
+    } catch {
+        CompressedError.InvalidTreeAccount { msg } => msg,
+        _ => "other",
+    }
+    assert q_err == "authority_mismatch"
+}
+
+test "hostile truncated and overflow tree accounts fail safely without fabricating roots" {
+    // Empty, 7-byte, unknown discriminator, zero root, and u64.MAX metadata fields.
+    let empty: Vec<u8> = []
+    assert (try { let _ = extract_onchain_tree_root(ACCOUNT_COMPRESSION_PROGRAM_ID, empty)?; false } catch { _ => true })
+
+    let short7 = std.Vec.zeroed_u8(7)
+    assert (try { let _ = extract_onchain_tree_root(ACCOUNT_COMPRESSION_PROGRAM_ID, short7)?; false } catch { _ => true })
+
+    // Bogus legacy 64-byte header
+    let bogus = std.Vec.zeroed_u8(64)
+    for i in 0..8 { bogus[i] = 0xb2 }
+    let snap = build_tree_snapshot_from_account(
+        "bad",
+        codec.Key { bytes: test_hash_n(55) },
+        "state_v1",
+        100,
+        codec.StoredAccount {
+            lamports: 1_000_000,
+            owner: codec.Key { bytes: ACCOUNT_COMPRESSION_PROGRAM_ID },
+            executable: false,
+            rent_epoch: 0,
+            data: move bogus,
+        },
+    )
+    assert snap.present_in_state_db
+    assert snap.root is .None
+    assert snap.seq is .None
+    assert snap.leaf_count is .None
+    assert snap.root_source == "unparsed_onchain_layout"
+    assert snap.parse_error is .Some(_)
+
+    // V1 with zero root rejected
+    let zero_v1 = build_v1_tree_bytes(false, LIGHT_TREE_AUTHORITY, 8, 2, 1, 1, 4, 8, 1, 0, 0, EMPTY_LEAF_HASH)
+    let zr_err: str = try {
+        let _ = parse_v1_tree_account(ACCOUNT_COMPRESSION_PROGRAM_ID, zero_v1)?
+        "ok"
+    } catch {
+        CompressedError.InvalidTreeAccount { msg } => msg,
+        _ => "other",
+    }
+    assert zr_err == "v1_zero_root"
+
+    // V1 truncated right before end of roots buffer
+    let valid_v1 = build_v1_tree_bytes(false, LIGHT_TREE_AUTHORITY, 8, 2, 5, 5, 4, 8, 5, 0, 4, test_hash_n(99))
+    let trunc = Vec.with_capacity<u8>(384)
+    for i in 0..384 { trunc.push(valid_v1[i]) }
+    assert (try { let _ = parse_v1_tree_account(ACCOUNT_COMPRESSION_PROGRAM_ID, trunc)?; false } catch { _ => true })
+
+    // V1 with hostile u64.MAX changelog_cap & roots_cap (overflow / DoS guard)
+    let overflow_v1 = build_v1_tree_bytes(false, LIGHT_TREE_AUTHORITY, 8, 2, 5, 5, 4, 8, 5, 0, 4, test_hash_n(99))
+    put_u64_le(mut overflow_v1, 304, std.u64.MAX)
+    assert (try { let _ = parse_v1_tree_account(ACCOUNT_COMPRESSION_PROGRAM_ID, overflow_v1)?; false } catch { _ => true })
+
+    // V2 with hostile u64.MAX root history capacity
+    let overflow_v2 = build_v2_tree_bytes(LIGHT_TREE_TYPE_STATE_V2, LIGHT_TREE_AUTHORITY, 26, 8, 1, 1, 1, 1, test_hash_n(77))
+    put_u64_le(mut overflow_v2, 696, std.u64.MAX)
+    assert (try { let _ = parse_v2_batched_tree_account(ACCOUNT_COMPRESSION_PROGRAM_ID, overflow_v2)?; false } catch { _ => true })
+}
+
+test "sparse height-26 merkle tree append, proof climbing, nullification, and root history" {
+    let mt = MerkleTree.new_with_hasher(DEFAULT_MERKLE_HEIGHT, test_sha256_pair)?
+    assert mt.height == 26
+    assert mt.next_index == 0
+    assert mt.seq == 0
+
+    let empty_root = mt.root()
+    assert mt.is_known_root(empty_root)
+    assert mt.zero_hash(0) == .Some(EMPTY_LEAF_HASH)
+    assert mt.zero_hash(26) == .Some(empty_root)
+    assert mt.zero_hash(27) is .None
+
+    // Append 16 leaves into height-26 sparse tree and verify every inclusion proof climbs to current root.
+    let leaves: Vec<[u8; 32]> = []
+    for i in 0u32..16 {
+        let leaf = test_hash_n(1000 + i)
+        let (idx, new_root) = mt.append_leaf(leaf)?
+        assert idx == i
+        assert std.bytes.eq(new_root, mt.root())
+        assert mt.is_known_root(new_root)
+        leaves.push(leaf)
+    }
+    assert mt.next_index == 16
+    assert mt.seq == 16
+
+    let root_after_16 = mt.root()
+    for i in 0u32..16 {
+        let proof = mt.proof_for(i)?
+        assert proof.len() == 26
+        assert mt.verify_proof(leaves[i.to_u64()], i, proof)
+        let .Some(climbed) = climb_with(leaves[i.to_u64()], i, proof, test_sha256_pair) else { assert false }
+        assert std.bytes.eq(climbed, root_after_16)
+
+        // Wrong leaf hash, wrong leaf index, and tampered sibling must all fail.
+        assert !mt.verify_proof(test_hash_n(9999), i, proof)
+        assert !mt.verify_proof(leaves[i.to_u64()], i ^ 1u32, proof)
+        let bad_proof = Vec.with_capacity<[u8; 32]>(26)
+        for p in 0..26 { bad_proof.push(proof[p]) }
+        bad_proof[13][0] = bad_proof[13][0] ^ 0x01
+        assert !mt.verify_proof(leaves[i.to_u64()], i, bad_proof)
+    }
+
+    // Nullify leaf 5 -> root changes, old leaf proof fails, empty leaf proof verifies!
+    let root_after_null = mt.update_leaf(5, EMPTY_LEAF_HASH)?
+    assert !std.bytes.eq(root_after_null, root_after_16)
+    assert mt.is_known_root(root_after_16)
+    assert mt.is_known_root(root_after_null)
+    let p5 = mt.proof_for(5)?
+    assert !mt.verify_proof(leaves[5], 5, p5)
+    assert mt.verify_proof(EMPTY_LEAF_HASH, 5, p5)
+    // Sibling leaf 4 still verifies against the updated root with its fresh proof.
+    let p4 = mt.proof_for(4)?
+    assert mt.verify_proof(leaves[4], 4, p4)
+
+    // Out-of-bounds proof request fails NotFound.
+    let oob_not_found = try { let _ = mt.proof_for(16)?; false } catch { CompressedError.NotFound => true, _ => false }
+    assert oob_not_found
+
+    // Push 70 more updates so root history ring wraps cleanly and evicts `empty_root`.
+    for i in 0u32..70 {
+        let _ = mt.append_leaf(test_hash_n(5000 + i))?
+    }
+    assert !mt.is_known_root(empty_root)
+    assert mt.is_known_root(mt.root())
+}
+
+test "production MerkleTree.new_v1 wires cleanly to hash.poseidon_hash" {
+    // Before merges, hash.poseidon_hash fails NotYet; after merge it builds height-26 Poseidon tree.
+    let ok_or_not_yet: bool = try {
+        let mt = MerkleTree.new_v1()?
+        mt.height == 26
+    } catch {
+        CompressedError.NotYet { what } => what == "poseidon_hash",
+        _ => false,
+    }
+    assert ok_or_not_yet
+
+    // Invalid heights always fail InvalidParams regardless of Poseidon implementation.
+    let zero_h_err = try { let _ = MerkleTree.new_with_hasher(0, test_sha256_pair)?; false } catch { CompressedError.InvalidParams { .. } => true, _ => false }
+    assert zero_h_err
+    let too_high_err = try { let _ = MerkleTree.new_with_hasher(33, test_sha256_pair)?; false } catch { CompressedError.InvalidParams { .. } => true, _ => false }
+    assert too_high_err
+}
+
+/// Helper building an on-chain V1 tree with real changelog ring & canopy (height 8, canopy 3).
+priv fn build_grown_v1_account(
+    mt: MerkleTree,
+    changes: Vec<(u32, Vec<[u8; 32]>)>,
+    ring_cap: u64,
+) -> Vec<u8> {
+    let height: u64 = 8
+    let canopy_depth: u64 = 3
+    let roots_cap: u64 = 4
+    let entry_size = light_v1_changelog_entry_size(height) ?? 0
+    let ring_at: u64 = 384 + 32 * height
+    let roots_at: u64 = ring_at + entry_size * ring_cap
+    let upper_at: u64 = roots_at + 32 * roots_cap
+    let upper_nodes: u64 = (2u64 << canopy_depth) - 2
+    let data = std.Vec.zeroed_u8(upper_at + 32 * upper_nodes)
+
+    put_slice(mut data, 0, LIGHT_V1_STATE_TREE_DISCRIMINATOR)
+    put_slice(mut data, 8, LIGHT_TREE_AUTHORITY)
+
+    let count = if changes.len() < ring_cap { changes.len() } else { ring_cap }
+    let newest = mt.seq % ring_cap
+    put_u64_le(mut data, 224, height)
+    put_u64_le(mut data, 232, canopy_depth)
+    put_u64_le(mut data, 240, mt.next_index)
+    put_u64_le(mut data, 248, mt.seq)
+    put_u64_le(mut data, 288, height)
+    put_u64_le(mut data, 296, height)
+    put_u64_le(mut data, 304, ring_cap)
+    put_u64_le(mut data, 312, count)
+    put_u64_le(mut data, 320, (newest + ring_cap + 1 - count) % ring_cap)
+    put_u64_le(mut data, 328, newest)
+    put_u64_le(mut data, 336, roots_cap)
+    put_u64_le(mut data, 344, roots_cap)
+    put_u64_le(mut data, 352, 2)
+    put_u64_le(mut data, 360, 1)
+    put_u64_le(mut data, 368, upper_nodes)
+    put_u64_le(mut data, 376, upper_nodes)
+
+    // Write `count` newest changes into the cyclic changelog ring.
+    for back in 0..count {
+        let ch_idx = changes.len() - 1 - back
+        let ring_idx = (newest + (ring_cap - back)) % ring_cap
+        let at = ring_at + ring_idx * entry_size
+        let (leaf, _) = changes[ch_idx]
+        for lvl in 0..height {
+            data[at + 33 * lvl] = 1
+            put_slice(mut data, at + 33 * lvl + 1, changes[ch_idx].1[lvl])
+        }
+        put_u64_le(mut data, at + entry_size - 8, leaf.to_u64())
+    }
+
+    put_slice(mut data, roots_at + 32, mt.root())
+
+    // Populate upper canopy levels (`level = 5, 6, 7`) from `mt` using proofs or empty hashes.
+    // Recompute all nodes at levels 5..8 cleanly from the latest leaves in `mt`.
+    let lvl_nodes = Vec.with_capacity<Vec<[u8; 32]>>(9)
+    let lvl0 = Vec.with_capacity<[u8; 32]>(256)
+    for l in 0u32..256 {
+        lvl0.push(mt.leaf_at(l) ?? EMPTY_LEAF_HASH)
+    }
+    lvl_nodes.push(move lvl0)
+    for l in 0..8 {
+        let prev_len = lvl_nodes[l].len()
+        let next_lvl = Vec.with_capacity<[u8; 32]>(prev_len / 2)
+        let j: u64 = 0
+        while j < prev_len {
+            let h = test_sha256_pair(lvl_nodes[l][j], lvl_nodes[l][j + 1]) ?? EMPTY_LEAF_HASH
+            next_lvl.push(h)
+            j += 2
+        }
+        lvl_nodes.push(move next_lvl)
+    }
+    for level in 5u64..8 {
+        let below_root = height - level
+        let count_at = 1u64 << below_root
+        for place in 0..count_at {
+            let slot_idx = ((1u64 << below_root) - 2) + place
+            put_slice(mut data, upper_at + slot_idx * 32, lvl_nodes[level][place])
+        }
+    }
+    data
+}
+
+test "onchain v1 changelog and canopy climbing matches grown tree root across ring eviction" {
+    let mt = MerkleTree.new_with_hasher(8, test_sha256_pair)?
+    let zeros = precompute_zero_hashes(8, test_sha256_pair)?
+    let leaves: Vec<[u8; 32]> = []
+    let change_log: Vec<(u32, Vec<[u8; 32]>)> = []
+
+    // 20 mutations: appends plus periodic leaf nullifications to [0; 32].
+    for n in 0u32..20 {
+        let is_empty_op = (n % 4) == 3
+        let leaf: u32 = if is_empty_op { n / 2 } else { leaves.len().to_u32() }
+        let val = if is_empty_op { EMPTY_LEAF_HASH } else { test_hash_n(300 + n) }
+        let _ = mt.set_leaf(leaf, val)?
+        while leaves.len() <= leaf.to_u64() { leaves.push(EMPTY_LEAF_HASH) }
+        leaves[leaf.to_u64()] = val
+
+        // Record the changed path nodes at levels 0..8 for this changelog entry.
+        let proof = mt.proof_for(leaf)?
+        let path_nodes = Vec.with_capacity<[u8; 32]>(8)
+        let cur = val
+        let idx = leaf
+        for lvl in 0..8 {
+            path_nodes.push(cur)
+            let sib = proof[lvl]
+            cur = if (idx & 1u32) == 0 {
+                test_sha256_pair(cur, sib) ?? EMPTY_LEAF_HASH
+            } else {
+                test_sha256_pair(sib, cur) ?? EMPTY_LEAF_HASH
+            }
+            idx = idx >> 1u32
+        }
+        change_log.push((leaf, move path_nodes))
+    }
+
+    let whole_bytes = build_grown_v1_account(mt, change_log, 32)
+    let short_bytes = build_grown_v1_account(mt, change_log, 4)
+
+    let whole = OnChainV1Tree.parse(ACCOUNT_COMPRESSION_PROGRAM_ID, whole_bytes)?
+    assert std.bytes.eq(whole.root, mt.root())
+    assert whole.changes.len() == 20
+
+    // Every leaf climbs to `mt.root()` from the full changelog + canopy without external kept nodes.
+    for i in 0..leaves.len() {
+        let leaf = i.to_u32()
+        let .Ok(way) = whole.way_with(leaf, zeros, { _, _ => .None }) else { assert false }
+        assert way.len() == 8
+        let .Some(climbed) = climb_with(leaves[i], leaf, way, test_sha256_pair) else { assert false }
+        assert std.bytes.eq(climbed, mt.root())
+    }
+
+    // With short ring (4 entries), older nodes must come from `nodes_since(0)` kept storage.
+    let forgets = OnChainV1Tree.parse(ACCOUNT_COMPRESSION_PROGRAM_ID, short_bytes)?
+    assert forgets.changes.len() == 4
+    let kept_vec = whole.nodes_since(0)
+    let kept_map = std.Map.new<u64, [u8; 32]>()
+    for i in 0..kept_vec.len() {
+        let (lvl, place, node) = kept_vec[i]
+        kept_map.insert((lvl.to_u64() << 32) | place.to_u64(), node)
+    }
+    let some_missing_without_kept = false
+    for i in 0..leaves.len() {
+        let leaf = i.to_u32()
+        if forgets.way_with(leaf, zeros, { _, _ => .None }) is .Err(_) {
+            some_missing_without_kept = true
+        }
+        let .Ok(way) = forgets.way_with(leaf, zeros, { lvl, place =>
+            kept_map.lookup((lvl.to_u64() << 32) | place.to_u64())
+        }) else { assert false }
+        let .Some(climbed) = climb_with(leaves[i], leaf, way, test_sha256_pair) else { assert false }
+        assert std.bytes.eq(climbed, mt.root())
+    }
+    assert some_missing_without_kept
+}
+
+test "onchain v2 queue parser extracts leaves and exact byte offsets and rejects truncation" {
+    let tree_key = CANONICAL_V2_ADDRESS_TREE_1
+    let leaf_a = test_hash_n(701)
+    let leaf_b = test_hash_n(702)
+    let leaf_c = test_hash_n(703)
+    let fits: u64 = 6
+    let lists: u64 = 552
+    let total = lists + 2 * (16 + 32 * fits)
+    let data = std.Vec.zeroed_u8(total)
+
+    put_slice(mut data, 0, LIGHT_QUEUE_DISCRIMINATOR)
+    put_slice(mut data, 8, LIGHT_TREE_AUTHORITY)
+    put_slice(mut data, 160, tree_key)
+
+    // Batch 0: first = 100, count = 1
+    put_u64_le(mut data, 304 + 56, 100)
+    put_u64_le(mut data, lists, 1)
+    put_u64_le(mut data, lists + 8, fits)
+    put_slice(mut data, lists + 16, leaf_a)
+
+    // Batch 1: first = 106, count = 2
+    let list1 = lists + 16 + 32 * fits
+    put_u64_le(mut data, 400 + 56, 106)
+    put_u64_le(mut data, list1, 2)
+    put_u64_le(mut data, list1 + 8, fits)
+    put_slice(mut data, list1 + 16, leaf_b)
+    put_slice(mut data, list1 + 16 + 32, leaf_c)
+
+    let q = OnChainQueue.parse(ACCOUNT_COMPRESSION_PROGRAM_ID, data)?
+    assert std.bytes.eq(q.tree.bytes, tree_key)
+
+    let .Some((ha, off_a)) = q.leaf(100) else { assert false }
+    assert std.bytes.eq(ha, leaf_a)
+    assert off_a == lists + 16
+    let .Some((hc, off_c)) = q.leaf(107) else { assert false }
+    assert std.bytes.eq(hc, leaf_c)
+    assert off_c == list1 + 16 + 32
+    assert q.leaf(101) is .None
+    assert q.leaf(108) is .None
+    assert q.leaf(0) is .None
+
+    // Truncating by even 1 byte must fail cleanly.
+    let trunc = Vec.with_capacity<u8>(total - 1)
+    for i in 0..(total - 1) { trunc.push(data[i]) }
+    assert (try { let _ = OnChainQueue.parse(ACCOUNT_COMPRESSION_PROGRAM_ID, trunc)?; false } catch { _ => true })
+}

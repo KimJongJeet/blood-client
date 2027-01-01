@@ -1,0 +1,1507 @@
+/// Live `BTAP` frame reader (`tap-reader` OS thread) for `blood-state` (`state_app`).
+///
+/// Consumes `BTAP` v1/v2 frames (types 1..=7) from Blood Node's `/dev/shm` `BSHM` v3 SPMC
+/// shared-memory ring (`BTAP_SHM_PATH`) when configured and present, falling back cleanly to
+/// incremental HTTP/1.1 streaming (`GET <NODE_URL>/tap?...`) with `X-Send-Key` authentication
+/// and exponential reconnect backoff (`500 ms -> 1 s -> 2 s -> ...`, capped at `10 s`).
+///
+/// Every validated wire frame is handed straight to `tap_tx` in the exact raw `BTAP` framing
+/// accepted by `POST /tap`, waiting on backpressure (never dropping frames while `tap-writer`
+/// catches up) and exiting within `<= 1 s` when `stop_flag` is triggered.
+namespace state_app
+
+pub const LIVE_TAP_IDLE_SPINS_BEFORE_SLEEP: u64 = 8
+pub const LIVE_TAP_IDLE_SLEEP_NS: u64 = 50_000                  // 50 microseconds
+pub const LIVE_TAP_BACKOFF_INITIAL_MS: u64 = 500                // 500 ms initial HTTP reconnect backoff
+pub const LIVE_TAP_BACKOFF_MAX_MS: u64 = 10_000                 // 10 s maximum HTTP reconnect backoff
+pub const LIVE_TAP_SHM_STAT_CHECK_NS: u64 = 50_000_000          // 50 ms inode/size/header check interval
+pub const LIVE_TAP_SHM_MISSING_RETRY_NS: u64 = 50_000_000       // 50 ms retry pause while ring is absent
+pub const LIVE_TAP_SHM_REOPEN_GUARD_NS: u64 = 5_000_000         // 5 ms guard against tight error reopen spin
+pub const LIVE_TAP_POLL_SLICE_NS: u64 = 50_000_000              // 50 ms poll slice for <= 1s shutdown
+pub const LIVE_TAP_SLEEP_SLICE_NS: u64 = 20_000_000             // 20 ms interruptible sleep increment
+pub const LIVE_TAP_HTTP_CONNECT_TIMEOUT_NS: u64 = 10_000_000_000
+pub const LIVE_TAP_HTTP_WRITE_TIMEOUT_NS: u64 = 10_000_000_000
+pub const LIVE_TAP_HTTP_HEADER_TIMEOUT_NS: u64 = 15_000_000_000
+pub const LIVE_TAP_HTTP_IO_CHUNK_BYTES: u64 = 65_536            // 64 KiB socket read chunk
+pub const LIVE_TAP_MAX_CHUNK_LINE_BYTES: u64 = 4_096            // 4 KiB cap on HTTP chunk size line
+pub const LIVE_TAP_MAX_HTTP_CHUNK_BYTES: u64 = 134_217_728      // 128 MiB cap on single HTTP chunk header
+pub const LIVE_TAP_BACKPRESSURE_MIN_NS: u64 = 50_000            // 50 us initial full-channel wait
+pub const LIVE_TAP_BACKPRESSURE_MAX_NS: u64 = 2_000_000         // 2 ms max full-channel wait slice
+
+priv const LIVE_TAP_POLL_TOKEN_SOCK: u64 = 1u64
+priv const LIVE_TAP_SHM_HEADER_PROBE_BYTES: u64 = 40u64
+
+// ============================================================================
+// 1. Endpoint Parsing, Query Path, Filtering & Pre-Allocation Header Checks
+// ============================================================================
+
+/// Parsed HTTP endpoint components for `NODE_URL` (`http://host[:port][/base_path]`).
+@derive(Eq)
+pub struct LiveTapEndpoint {
+    pub host: str
+    pub port: u16
+    pub base_path: str
+}
+
+/// Result of inspecting the 8-byte `BTAP` header BEFORE allocating frame storage.
+@derive(Copy, Eq)
+pub enum BtapHeaderCheck {
+    Incomplete
+    Valid { payload_len: u64, total_len: u64 }
+    BadMagic
+    InvalidLength { len: u64 }
+}
+
+/// Result of extracting one complete, validated `BTAP` wire frame from a streaming byte buffer.
+@derive(Eq)
+pub enum BtapExtractResult {
+    NeedMore
+    Frame { kind: u8, raw: Vec<u8> }
+    Invalid { reason: str }
+}
+
+/// Outcome of a single non-blocking step on an open `LiveShmSession`.
+@derive(Copy, Eq)
+pub enum LiveTapStepOutcome {
+    Delivered
+    Filtered
+    Empty
+    ReopenNeeded
+    Stopped
+}
+
+/// Parses `NODE_URL` into `(host, port, base_path)`. Rejects control characters, whitespace,
+/// embedded credentials (`@`), `https://`, invalid/zero ports, and empty hosts.
+pub fn parse_live_tap_endpoint(node_url: str) -> Option<LiveTapEndpoint> {
+    let trimmed = node_url.trim().clone()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let raw: [u8] = trimmed
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b <= 0x20u8 || b == 0x7fu8 {
+            return .None
+        }
+    }
+    let rest = trimmed.clone()
+    if rest.starts_with("http://") {
+        rest = rest[7..rest.len()].clone()
+    } else if rest.starts_with("https://") {
+        return .None
+    } else if (try rest.find("://")).is_ok() {
+        return .None
+    }
+    if rest.is_empty() {
+        return .None
+    }
+
+    let authority = rest.clone()
+    let base_path = ""
+    if (try rest.find("/")) is .Ok(slash_pos) {
+        authority = rest[0..slash_pos].clone()
+        base_path = rest[slash_pos..rest.len()].clone()
+    }
+    if authority.is_empty() {
+        return .None
+    }
+    if (try authority.find("@")).is_ok() {
+        return .None
+    }
+    if (try base_path.find("?")) is .Ok(qpos) {
+        base_path = base_path[0..qpos].clone()
+    }
+    if (try base_path.find("#")) is .Ok(hpos) {
+        base_path = base_path[0..hpos].clone()
+    }
+
+    let host = authority.clone()
+    let port: u16 = 80u16
+    if authority.starts_with("[") {
+        let .Ok(close) = try authority.find("]") else { return .None }
+        host = authority[1..close].clone()
+        let after = close + 1u64
+        if after < authority.len() {
+            if authority.byte(after) != ':' {
+                return .None
+            }
+            let port_str = authority[(after + 1u64)..authority.len()].clone()
+            let .Some(p) = parse_u64_opt(port_str) else { return .None }
+            if p == 0u64 || p > 65_535u64 {
+                return .None
+            }
+            port = p.to_u16()
+        }
+    } else if (try authority.find(":")) is .Ok(colon) {
+        host = authority[0..colon].clone()
+        let port_str = authority[(colon + 1u64)..authority.len()].clone()
+        let .Some(p) = parse_u64_opt(port_str) else { return .None }
+        if p == 0u64 || p > 65_535u64 {
+            return .None
+        }
+        port = p.to_u16()
+    }
+    if host.is_empty() {
+        return .None
+    }
+    .Some(LiveTapEndpoint { host: move host, port, base_path: move base_path })
+}
+
+/// Builds the exact `/tap` streaming request target matching `state/src/tap.rs`:
+/// - `tap_early == true`  -> `<base_path>/tap?early=1&entries=1`
+/// - `tap_early == false` -> `<base_path>/tap?entries=1`
+pub fn live_tap_query_path(base_path: str, tap_early: bool) -> str {
+    let end = base_path.len()
+    while end > 0u64 && base_path.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let prefix = if end == 0u64 { "" } else { base_path[0..end].clone() }
+    if tap_early {
+        "${prefix}/tap?early=1&entries=1"
+    } else {
+        "${prefix}/tap?entries=1"
+    }
+}
+
+/// Formats the RFC 9110 HTTP `Host` header for `ep`, bracketing IPv6 literals and omitting `:80`.
+pub fn format_live_tap_host_header(ep: LiveTapEndpoint) -> str {
+    let host_part = if (try ep.host.find(":")).is_ok() {
+        "[${ep.host}]"
+    } else {
+        ep.host.clone()
+    }
+    if ep.port == 80u16 {
+        move host_part
+    } else {
+        "${host_part}:${ep.port}"
+    }
+}
+
+/// Formats a sanitized log-safe endpoint description (guaranteed never to include secrets).
+pub fn format_live_tap_log_endpoint(ep: LiveTapEndpoint, query_path: str) -> str {
+    let host_part = if (try ep.host.find(":")).is_ok() {
+        "[${ep.host}]"
+    } else {
+        ep.host.clone()
+    }
+    "http://${host_part}:${ep.port}${query_path}"
+}
+
+/// Returns `true` if a validated `BTAP` frame of `kind` should be forwarded to `tap_tx`.
+/// Matches `state/src/tap.rs`: `Block`, `EarlyEntries`, `SlotAbort`, `BlockProof`, and
+/// `BlockShreds` are always forwarded; `EarlySlot` and `EarlyBatch` require `tap_early == true`.
+pub fn should_forward_btap_frame_type(kind: u8, tap_early: bool) -> bool {
+    if kind == tap.BTAP_TYPE_BLOCK
+        || kind == tap.BTAP_TYPE_EARLY_ENTRIES
+        || kind == tap.BTAP_TYPE_SLOT_ABORT
+        || kind == tap.BTAP_TYPE_BLOCK_PROOF
+        || kind == tap.BTAP_TYPE_BLOCK_SHREDS
+    {
+        return true
+    }
+    if kind == tap.BTAP_TYPE_EARLY_SLOT || kind == tap.BTAP_TYPE_EARLY_BATCH {
+        return tap_early
+    }
+    false
+}
+
+/// Computes the next exponential reconnect backoff in milliseconds (`500 -> 1000 -> 2000 -> ... -> 10000`).
+pub fn next_live_tap_backoff_ms(cur_ms: u64) -> u64 {
+    if cur_ms < LIVE_TAP_BACKOFF_INITIAL_MS {
+        return LIVE_TAP_BACKOFF_INITIAL_MS
+    }
+    let doubled = cur_ms.saturating_mul(2u64)
+    if doubled > LIVE_TAP_BACKOFF_MAX_MS { LIVE_TAP_BACKOFF_MAX_MS } else { doubled }
+}
+
+/// Strictly inspects the 8-byte `BTAP` frame header (`magic[4] | payload_len[4]`) BEFORE
+/// allocating any frame buffer or reading payload bytes.
+pub fn inspect_btap_header(buf: [u8]) -> BtapHeaderCheck {
+    if buf.len() < tap.BTAP_HEADER_LEN {
+        return .Incomplete
+    }
+    let magic = std.bytes.load_u32_le(buf, 0u64)
+    if magic != tap.BTAP_MAGIC {
+        return .BadMagic
+    }
+    let payload_len = std.bytes.load_u32_le(buf, 4u64).to_u64()
+    if payload_len == 0u64 || payload_len > tap.MAX_BTAP_FRAME_BYTES {
+        return .InvalidLength { len: payload_len }
+    }
+    .Valid {
+        payload_len,
+        total_len: tap.BTAP_HEADER_LEN + payload_len,
+    }
+}
+
+/// Validates and extracts one complete `BTAP` wire frame from the front of `buf`.
+/// Checks magic and `payload_len <= MAX_BTAP_FRAME_BYTES` BEFORE allocating any `Vec<u8>`.
+pub fn extract_next_btap_frame(mut buf: std.bytes.Bytes) -> BtapExtractResult {
+    let view = buf.view_of()
+    let total_len = match inspect_btap_header(view) {
+        .Incomplete => return .NeedMore,
+        .BadMagic => return .Invalid { reason: "invalid BTAP magic" },
+        .InvalidLength { len } => return .Invalid { reason: "invalid BTAP frame length (${len})" },
+        .Valid { total_len, .. } => total_len,
+    }
+    if view.len() < total_len {
+        return .NeedMore
+    }
+    let frame_slice = view[0u64..total_len]
+    let decoded = try tap.decode_btap_frame(frame_slice)
+    let .Ok((_, consumed)) = decoded else {
+        return .Invalid { reason: "malformed BTAP frame payload" }
+    }
+    if consumed != total_len {
+        return .Invalid { reason: "BTAP frame consumed length mismatch" }
+    }
+    let kind = tap.tap_frame_type(frame_slice)
+    let raw = frame_slice.to_vec()
+    buf.consume(total_len)
+    .Frame { kind, raw: move raw }
+}
+
+/// Validates a complete standalone `BTAP` wire buffer (such as one popped from `BSHM` v3).
+/// Returns `.Some(kind)` on valid `BTAP` frame, or `.None` if corrupt/truncated/oversized.
+priv fn validate_standalone_btap_frame(raw: [u8]) -> Option<u8> {
+    let total_len = match inspect_btap_header(raw) {
+        .Valid { total_len, .. } => total_len,
+        _ => return .None,
+    }
+    if raw.len() != total_len {
+        return .None
+    }
+    let .Ok((_, consumed)) = try tap.decode_btap_frame(raw) else {
+        return .None
+    }
+    if consumed != total_len {
+        return .None
+    }
+    .Some(tap.tap_frame_type(raw))
+}
+
+// ============================================================================
+// 2. Interruptible Sleep & Zero-Drop Backpressure Delivery
+// ============================================================================
+
+/// Sleeps for up to `total_ns` nanoseconds in bounded `20 ms` increments, returning `false`
+/// immediately if `stop_flag` becomes set so shutdown always finishes well under `1 s`.
+priv fn sleep_interruptible_ns(total_ns: u64, stop_flag: evloop.StopFlag) -> bool needs { std.sys.Clock } {
+    if stop_flag.is_stopped() {
+        return false
+    }
+    if total_ns == 0u64 {
+        return true
+    }
+    let start_ns = std.sys.Clock.now()
+    loop {
+        if stop_flag.is_stopped() {
+            return false
+        }
+        let elapsed = std.sys.Clock.now().saturating_sub(start_ns)
+        if elapsed >= total_ns {
+            return true
+        }
+        let rem = total_ns - elapsed
+        let slice = if rem > LIVE_TAP_SLEEP_SLICE_NS { LIVE_TAP_SLEEP_SLICE_NS } else { rem }
+        std.sys.Clock.sleep(std.time.nanos(slice))
+    }
+}
+
+/// Hands one raw `BTAP` frame to `tap_tx`. If the bounded channel is full (`tap-writer` is
+/// behind), waits in short interruptible increments checking `stop_flag` and NEVER drops the
+/// frame. Returns `true` when enqueued, or `false` if shutting down / channel closed.
+priv fn deliver_frame_waiting(
+    tap_tx: std.sync.Sink<Vec<u8>>,
+    tap_stats: evloop.BackpressureStats,
+    stop_flag: evloop.StopFlag,
+    move frame_bytes: Vec<u8>,
+) -> bool needs { std.sys.Clock } {
+    let pending = move frame_bytes
+    let wait_ns = LIVE_TAP_BACKPRESSURE_MIN_NS
+    loop {
+        if stop_flag.is_stopped() {
+            return false
+        }
+        match tap_tx.try_send(move pending) {
+            .Ok(_) => {
+                tap_stats.record_enqueued()
+                return true
+            },
+            .Err(.Full { item }) => {
+                pending = move item
+                if stop_flag.is_stopped() {
+                    return false
+                }
+                std.sys.Clock.sleep(std.time.nanos(wait_ns))
+                if wait_ns < LIVE_TAP_BACKPRESSURE_MAX_NS {
+                    let doubled = wait_ns.saturating_mul(2u64)
+                    wait_ns = if doubled > LIVE_TAP_BACKPRESSURE_MAX_NS {
+                        LIVE_TAP_BACKPRESSURE_MAX_NS
+                    } else {
+                        doubled
+                    }
+                }
+            },
+            .Err(.Closed { .. }) => {
+                tap_stats.record_rejected_closed()
+                return false
+            },
+        }
+    }
+}
+
+// ============================================================================
+// 3. Shared-Memory `BSHM` v3 Ring Session (Tail Open, Replacement & Wrap Reopen)
+// ============================================================================
+
+/// Active read-only `BSHM` v3 ring session paired with its exact file identity and header metadata
+/// so file replacement (inode/dev/size), in-place reinitialization (magic/version/epoch/dcache),
+/// or ring wrap-around are detected cleanly and trigger automatic reopen at the newest frame.
+pub linear struct LiveShmSession {
+    pub path: str
+    pub reader: tap.ShmTapReader
+    pub dev: u64
+    pub inode: u64
+    pub inode_hi: u64
+    pub file_len: u64
+    pub dcache_size: u64
+    pub writer_epoch: u64
+    priv last_check_ns: u64
+}
+
+/// Opens an existing `BSHM` v3 ring file read-only without TOCTOU between `stat_fd` and `mmap`,
+/// positioning the cursor at the current live tail (`write_seq`) unless `from_zero` is `true`.
+pub fn LiveShmSession.open(
+    path: str,
+    from_zero: bool,
+) -> Option<LiveShmSession> needs { std.sys.Fs, std.sys.Clock } {
+    let fd = match try std.sys.Fs.open(path, .Read) {
+        .Ok(f) => move f,
+        .Err(_) => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len < tap.BSHM_DCACHE_OFFSET {
+        return .None
+    }
+
+    let map = match try std.sys.Fs.mmap_shm_ro_fd(fd) {
+        .Ok(m) => move m,
+        .Err(_) => return .None,
+    }
+    if map.len() < tap.BSHM_DCACHE_OFFSET {
+        let _ = try map.close()
+        return .None
+    }
+    if map.load_u32_le(0u64) != tap.BSHM_MAGIC || map.load_u32_le(4u64) != tap.BSHM_VERSION {
+        let _ = try map.close()
+        return .None
+    }
+    let mcache_entries = map.load_u32_le(8u64).to_u64()
+    let dcache_size = map.load_u32_le(12u64).to_u64()
+    if mcache_entries != tap.BSHM_MCACHE_ENTRIES
+        || dcache_size == 0u64
+        || dcache_size > map.len() - tap.BSHM_DCACHE_OFFSET
+    {
+        let _ = try map.close()
+        return .None
+    }
+    let write_seq = map.load_u64_le(16u64)
+    let writer_epoch = map.load_u64_le(32u64)
+    let start_seq = if from_zero { 0u64 } else { write_seq }
+
+    let .Some(reader) = tap.ShmTapReader.from_map(move map, start_seq) else {
+        return .None
+    }
+    .Some(LiveShmSession {
+        path: path.clone(),
+        reader: move reader,
+        dev: st.dev,
+        inode: st.inode,
+        inode_hi: st.inode_hi,
+        file_len: st.len,
+        dcache_size,
+        writer_epoch,
+        last_check_ns: std.sys.Clock.now(),
+    })
+}
+
+/// Checks whether the underlying ring file vanished, changed identity/size (node restarted and
+/// replaced the file), or changed its `BSHM` header/epoch/sequence in-place.
+pub fn LiveShmSession.check_needs_reopen(
+    mut s: LiveShmSession,
+    force: bool,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    if !force && now_ns.saturating_sub(s.last_check_ns) < LIVE_TAP_SHM_STAT_CHECK_NS {
+        return false
+    }
+    s.last_check_ns = now_ns
+
+    let .Ok(st) = try std.sys.Fs.stat(s.path) else {
+        return true
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return true
+    }
+    if st.dev != s.dev
+        || st.inode != s.inode
+        || st.inode_hi != s.inode_hi
+        || st.len != s.file_len
+    {
+        return true
+    }
+
+    // Probe the 40-byte BSHM header to catch in-place re-initialization on the same inode.
+    let fd = match try std.sys.Fs.open(s.path, .Read) {
+        .Ok(f) => move f,
+        .Err(_) => return true,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hdr = std.bytes.Bytes.with_capacity(LIVE_TAP_SHM_HEADER_PROBE_BYTES)
+    let got = match try std.sys.Fs.read_at(fd, 0u64, LIVE_TAP_SHM_HEADER_PROBE_BYTES, mut hdr) {
+        .Ok(n) => n,
+        .Err(_) => return true,
+    }
+    if got < LIVE_TAP_SHM_HEADER_PROBE_BYTES {
+        return true
+    }
+    let h = hdr.view_of()
+    let magic = std.bytes.load_u32_le(h, 0u64)
+    let version = std.bytes.load_u32_le(h, 4u64)
+    let mcache_entries = std.bytes.load_u32_le(h, 8u64).to_u64()
+    let dcache_size = std.bytes.load_u32_le(h, 12u64).to_u64()
+    let write_seq = std.bytes.load_u64_le(h, 16u64)
+    let writer_epoch = std.bytes.load_u64_le(h, 32u64)
+
+    if magic != tap.BSHM_MAGIC
+        || version != tap.BSHM_VERSION
+        || mcache_entries != tap.BSHM_MCACHE_ENTRIES
+        || dcache_size != s.dcache_size
+        || writer_epoch != s.writer_epoch
+        || write_seq < s.reader.next_seq
+    {
+        return true
+    }
+    false
+}
+
+/// Closes and unmaps the `LiveShmSession` cleanly.
+pub fn LiveShmSession.close(move s: LiveShmSession) {
+    let LiveShmSession { reader, .. } = move s
+    reader.close()
+}
+
+/// Executes one non-blocking step against an open `LiveShmSession`:
+/// - Checks shutdown & periodic file-replacement / header-change probe.
+/// - Reads one seqlock-verified raw `BTAP` frame from `ShmTapReader`.
+/// - Signals `.ReopenNeeded` on writer epoch restart, ring wrap-around (`overruns`), or
+///   corrupt/overwritten dcache frame so the caller reopens at the newest frame.
+/// - Filters early frames unless `tap_early == true`.
+/// - Delivers validated wire bytes to `tap_tx` with zero-drop backpressure wait.
+pub fn run_live_tap_step(
+    mut session: LiveShmSession,
+    tap_early: bool,
+    tap_tx: std.sync.Sink<Vec<u8>>,
+    tap_stats: evloop.BackpressureStats,
+    stop_flag: evloop.StopFlag,
+) -> LiveTapStepOutcome needs { std.sys.Fs, std.sys.Clock } {
+    if stop_flag.is_stopped() {
+        return .Stopped
+    }
+    if session.check_needs_reopen(false) {
+        return .ReopenNeeded
+    }
+
+    let prev_overruns = session.reader.overruns
+    let prev_restarts = session.reader.epoch_restarts
+    let popped = session.reader.try_next_raw()
+
+    // Writer generation change or ring wrap-around past our cursor -> reopen at newest frame.
+    if session.reader.epoch_restarts != prev_restarts || session.reader.overruns != prev_overruns {
+        return .ReopenNeeded
+    }
+
+    let .Some((_, _, _, _, raw)) = move popped else {
+        return .Empty
+    }
+
+    let .Some(kind) = validate_standalone_btap_frame(raw.view_of()) else {
+        // Dcache wrap overwrote payload bytes before copy or corrupt ring bytes -> reopen at tail.
+        return .ReopenNeeded
+    }
+
+    if !should_forward_btap_frame_type(kind, tap_early) {
+        return .Filtered
+    }
+
+    if !deliver_frame_waiting(tap_tx, tap_stats, stop_flag, move raw) {
+        return .Stopped
+    }
+    .Delivered
+}
+
+/// Runs the active `BSHM` v3 shared-memory ring polling loop until shutdown, file replacement,
+/// or ring wrap-around. Returns `(frames_delivered, should_stop)`.
+priv fn run_shm_session_loop(
+    move session: LiveShmSession,
+    tap_early: bool,
+    tap_tx: std.sync.Sink<Vec<u8>>,
+    tap_stats: evloop.BackpressureStats,
+    stop_flag: evloop.StopFlag,
+) -> (u64, bool) needs { std.sys.Fs, std.sys.Clock } {
+    defer session.close()
+    let delivered: u64 = 0u64
+    let idle_spins: u64 = 0u64
+
+    loop {
+        match run_live_tap_step(mut session, tap_early, tap_tx, tap_stats, stop_flag) {
+            .Delivered => {
+                idle_spins = 0u64
+                delivered += 1u64
+            },
+            .Filtered => {
+                idle_spins = 0u64
+            },
+            .Empty => {
+                idle_spins = idle_spins.saturating_add(1u64)
+                if idle_spins >= LIVE_TAP_IDLE_SPINS_BEFORE_SLEEP {
+                    std.sys.Clock.sleep(std.time.nanos(LIVE_TAP_IDLE_SLEEP_NS))
+                }
+            },
+            .ReopenNeeded => {
+                return (delivered, false)
+            },
+            .Stopped => {
+                return (delivered, true)
+            },
+        }
+    }
+}
+
+// ============================================================================
+// 4. Incremental HTTP/1.1 Streaming Fallback (`GET <NODE_URL>/tap?...`)
+// ============================================================================
+
+priv struct HttpStreamHead {
+    status: u16
+    is_chunked: bool
+    content_length: Option<u64>
+    header_bytes: u64
+}
+
+priv enum ChunkReadState {
+    SizeLine
+    Data { remaining: u64 }
+    TrailerCrlf
+    Done
+}
+
+priv struct ChunkStreamDecoder {
+    state: ChunkReadState
+}
+
+@derive(Copy, Eq)
+priv enum ChunkFeedOutcome {
+    More
+    Done
+    Error
+}
+
+priv fn parse_ascii_dec_u64(slice: [u8]) -> Option<u64> {
+    if slice.is_empty() {
+        return .None
+    }
+    let val: u64 = 0u64
+    for i in 0u64..slice.len() {
+        let b = slice[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        val = val * 10u64 + d
+    }
+    .Some(val)
+}
+
+priv fn parse_ascii_hex_u64(slice: [u8]) -> Option<u64> {
+    if slice.is_empty() {
+        return .None
+    }
+    let val: u64 = 0u64
+    for i in 0u64..slice.len() {
+        let b = slice[i]
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        if val > (std.u64.MAX - d) / 16u64 {
+            return .None
+        }
+        val = val * 16u64 + d
+    }
+    .Some(val)
+}
+
+priv fn trim_ows_slice(slice: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end = slice.len()
+    while start < end && (slice[start] == ' ' || slice[start] == '\t') {
+        start += 1u64
+    }
+    while end > start && (slice[end - 1u64] == ' ' || slice[end - 1u64] == '\t') {
+        end -= 1u64
+    }
+    slice[start..end]
+}
+
+/// Parses an HTTP/1.x streaming response head (`status` + framing headers) without buffering the body.
+/// Returns `.Ok(.None)` while waiting for `\r\n\r\n`, `.Ok(.Some(head))` when complete, or `.Err(())`
+/// on malformed or oversized headers (`> MAX_HEADER_BYTES`).
+priv fn try_parse_http_stream_head(buf: [u8]) -> Result<Option<HttpStreamHead>, ()> {
+    if buf.is_empty() {
+        return .Ok(.None)
+    }
+    let scan_end = std.num.min(buf.len(), http.MAX_HEADER_BYTES)
+    let hdr_end = std.bytes.find(buf, 0u64, scan_end, b"\r\n\r\n")
+    if hdr_end == scan_end {
+        if buf.len() >= http.MAX_HEADER_BYTES {
+            return .Err(())
+        }
+        return .Ok(.None)
+    }
+    if hdr_end + 4u64 > http.MAX_HEADER_BYTES {
+        return .Err(())
+    }
+
+    let head = buf[0u64..hdr_end]
+    let first_crlf = std.bytes.find(head, 0u64, head.len(), b"\r\n")
+    let status_line = head[0u64..first_crlf]
+    for i in 0u64..status_line.len() {
+        let b = status_line[i]
+        if (b < 0x20u8 && b != '\t') || b == 0x7fu8 {
+            return .Err(())
+        }
+    }
+    if status_line.len() < 12u64 {
+        return .Err(())
+    }
+    if !status_line[0u64..8u64].eq(b"HTTP/1.1") && !status_line[0u64..8u64].eq(b"HTTP/1.0") {
+        return .Err(())
+    }
+    if status_line[8u64] != ' ' {
+        return .Err(())
+    }
+    let .Some(code_u64) = parse_ascii_dec_u64(status_line[9u64..12u64]) else {
+        return .Err(())
+    }
+    if code_u64 < 100u64 || code_u64 > 599u64 {
+        return .Err(())
+    }
+    if status_line.len() > 12u64 && status_line[12u64] != ' ' {
+        return .Err(())
+    }
+
+    let is_chunked = false
+    let content_length: Option<u64> = .None
+    let seen_cl = false
+    let seen_te = false
+
+    let pos = if first_crlf < head.len() { first_crlf + 2u64 } else { head.len() }
+    let header_count: u64 = 0u64
+    while pos < head.len() {
+        header_count += 1u64
+        if header_count > 128u64 {
+            return .Err(())
+        }
+        let line_end = std.bytes.find(head, pos, head.len(), b"\r\n")
+        let line = head[pos..line_end]
+        for i in 0u64..line.len() {
+            let b = line[i]
+            if (b < 0x20u8 && b != '\t') || b == 0x7fu8 {
+                return .Err(())
+            }
+        }
+        let colon = std.bytes.find_byte(line, 0u64, line.len(), ':')
+        if colon == line.len() || colon == 0u64 {
+            return .Err(())
+        }
+        let name_slice = line[0u64..colon]
+        let val_slice = trim_ows_slice(line[(colon + 1u64)..line.len()])
+        if http.ascii_eq_ignore_case(name_slice, b"content-length") {
+            if seen_cl || seen_te {
+                return .Err(())
+            }
+            let .Some(cl) = parse_ascii_dec_u64(val_slice) else {
+                return .Err(())
+            }
+            seen_cl = true
+            content_length = .Some(cl)
+        } else if http.ascii_eq_ignore_case(name_slice, b"transfer-encoding") {
+            if seen_cl || seen_te {
+                return .Err(())
+            }
+            if !http.ascii_eq_ignore_case(val_slice, b"chunked") {
+                return .Err(())
+            }
+            seen_te = true
+            is_chunked = true
+        }
+        pos = if line_end + 2u64 <= head.len() { line_end + 2u64 } else { head.len() }
+    }
+
+    .Ok(.Some(HttpStreamHead {
+        status: code_u64.to_u16(),
+        is_chunked,
+        content_length,
+        header_bytes: hdr_end + 4u64,
+    }))
+}
+
+/// Incrementally decodes HTTP/1.1 `Transfer-Encoding: chunked` bytes from `wire_buf` into
+/// `out_buf`, validating every chunk header and capping `out_buf` growth so hostile inputs
+/// never trigger unbounded allocations.
+priv fn ChunkStreamDecoder.feed(
+    mut dec: ChunkStreamDecoder,
+    mut wire_buf: std.bytes.Bytes,
+    mut out_buf: std.bytes.Bytes,
+    max_out_len: u64,
+) -> ChunkFeedOutcome {
+    loop {
+        match dec.state {
+            .Done => return .Done,
+            .SizeLine => {
+                if wire_buf.is_empty() {
+                    return .More
+                }
+                let view = wire_buf.view_of()
+                let limit = std.num.min(view.len(), LIVE_TAP_MAX_CHUNK_LINE_BYTES + 2u64)
+                let crlf = std.bytes.find(view, 0u64, limit, b"\r\n")
+                if crlf == limit {
+                    if view.len() >= LIVE_TAP_MAX_CHUNK_LINE_BYTES + 2u64 {
+                        return .Error
+                    }
+                    return .More
+                }
+                if crlf > LIVE_TAP_MAX_CHUNK_LINE_BYTES {
+                    return .Error
+                }
+                for i in 0u64..crlf {
+                    let cb = view[i]
+                    if (cb < 0x20u8 && cb != '\t') || cb == 0x7fu8 {
+                        return .Error
+                    }
+                }
+                let semi = std.bytes.find_byte(view, 0u64, crlf, ';')
+                let size_slice = trim_ows_slice(view[0u64..semi])
+                let .Some(chunk_len) = parse_ascii_hex_u64(size_slice) else {
+                    return .Error
+                }
+                if chunk_len > LIVE_TAP_MAX_HTTP_CHUNK_BYTES {
+                    return .Error
+                }
+                wire_buf.consume(crlf + 2u64)
+                if chunk_len == 0u64 {
+                    dec.state = .Done
+                    return .Done
+                }
+                dec.state = .Data { remaining: chunk_len }
+            },
+            .Data { remaining } => {
+                if wire_buf.is_empty() {
+                    return .More
+                }
+                if out_buf.len() >= max_out_len {
+                    // Caller must drain complete BTAP frames before feeding more decoded bytes.
+                    return .More
+                }
+                let room = max_out_len - out_buf.len()
+                let take = std.num.min(std.num.min(remaining, wire_buf.len()), room)
+                if take == 0u64 {
+                    return .More
+                }
+                out_buf.push_bytes(wire_buf.view_range(0u64, take))
+                wire_buf.consume(take)
+                let next_rem = remaining - take
+                if next_rem == 0u64 {
+                    dec.state = .TrailerCrlf
+                } else {
+                    dec.state = .Data { remaining: next_rem }
+                }
+            },
+            .TrailerCrlf => {
+                if wire_buf.len() < 2u64 {
+                    return .More
+                }
+                let v = wire_buf.view_of()
+                if v[0u64] != '\r' || v[1u64] != '\n' {
+                    return .Error
+                }
+                wire_buf.consume(2u64)
+                dec.state = .SizeLine
+            },
+        }
+    }
+}
+
+priv fn feed_chunk_stream_decoder(
+    mut dec: ChunkStreamDecoder,
+    mut wire_buf: std.bytes.Bytes,
+    mut out_buf: std.bytes.Bytes,
+    max_out_len: u64,
+) -> ChunkFeedOutcome {
+    dec.feed(mut wire_buf, mut out_buf, max_out_len)
+}
+
+/// Resolves `LiveTapEndpoint` to a `std.sys.SocketAddr` (supports `"localhost"` and IPv4/IPv6
+/// literals, matching `pkg/http/net.blood` without requiring DNS effects on callers).
+priv fn resolve_live_tap_addr(ep: LiveTapEndpoint) -> Option<std.sys.SocketAddr> {
+    if ep.host == "localhost" {
+        return .Some(std.sys.SocketAddr.localhost(ep.port))
+    }
+    if (try std.sys.SocketAddr.parse_ip(ep.host, ep.port)) is .Ok(addr) {
+        return .Some(addr)
+    }
+    .None
+}
+
+/// Opens a non-blocking TCP connection to `addr`, polling in `50 ms` slices so `stop_flag`
+/// interrupts connect attempts well under `1 s`.
+priv fn connect_nonblocking_interruptible(
+    addr: std.sys.SocketAddr,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stop_flag.is_stopped() {
+        return .None
+    }
+    let started = match try std.sys.Net.connect_start(addr) {
+        .Ok(s) => move s,
+        .Err(_) => return .None,
+    }
+    match move started {
+        .Connected { fd } => {
+            if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            }
+            return .Some(move fd)
+        },
+        .InProgress { fd } => {
+            let poller = match try std.sys.Poll.open() {
+                .Ok(p) => move p,
+                .Err(_) => {
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                },
+            }
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            if (try std.sys.Poll.register_fd(
+                mut poller,
+                fd.borrow(),
+                std.sys.Token { raw: LIVE_TAP_POLL_TOKEN_SOCK },
+                std.sys.Interest.of(.Writable),
+            )) is .Err(_) {
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            }
+            let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+            let deadline_start = std.sys.Clock.now()
+            loop {
+                if stop_flag.is_stopped() {
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                }
+                if std.sys.Clock.now().saturating_sub(deadline_start) >= LIVE_TAP_HTTP_CONNECT_TIMEOUT_NS {
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                }
+                ready.clear()
+                match try std.sys.Poll.wait(mut poller, mut ready, .Some(LIVE_TAP_POLL_SLICE_NS)) {
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        if !e.is_interrupted() {
+                            std.sys.Net.close_quiet(move fd)
+                            return .None
+                        }
+                        continue
+                    },
+                }
+                if stop_flag.is_stopped() {
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                }
+                if ready.is_empty() {
+                    continue
+                }
+                if (try std.sys.Net.connect_finish(fd)) is .Err(_) {
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                }
+                if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                }
+                return .Some(move fd)
+            }
+        },
+    }
+}
+
+/// Writes `wire` to non-blocking socket `fd`, polling in `50 ms` slices so `stop_flag` interrupts
+/// cleanly.
+priv fn write_all_nonblocking_interruptible(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    wire: [u8],
+    stop_flag: evloop.StopFlag,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if wire.is_empty() {
+        return true
+    }
+    if (try std.sys.Poll.modify_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: LIVE_TAP_POLL_TOKEN_SOCK },
+        std.sys.Interest.of(.Writable),
+    )) is .Err(_) {
+        return false
+    }
+    let tx = std.bytes.Bytes.from_vec(wire.to_vec())
+    let sent: u64 = 0u64
+    let start_ns = std.sys.Clock.now()
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+
+    while sent < tx.len() {
+        if stop_flag.is_stopped() {
+            return false
+        }
+        if std.sys.Clock.now().saturating_sub(start_ns) >= LIVE_TAP_HTTP_WRITE_TIMEOUT_NS {
+            return false
+        }
+        match try http.nb_write_from(fd, tx, sent) {
+            .Ok(.Bytes(n)) => {
+                if n == 0u64 {
+                    return false
+                }
+                sent += n
+            },
+            .Ok(.WouldBlock) => {
+                ready.clear()
+                match try std.sys.Poll.wait(mut poller, mut ready, .Some(LIVE_TAP_POLL_SLICE_NS)) {
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        if !e.is_interrupted() {
+                            return false
+                        }
+                        continue
+                    },
+                }
+                for i in 0u64..ready.len() {
+                    if ready[i].error {
+                        return false
+                    }
+                }
+            },
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Drains all complete, validated `BTAP` frames currently buffered in `frame_buf`, forwarding
+/// accepted frames to `tap_tx` with zero-drop backpressure wait.
+/// Returns `(delivered_count, got_any_valid_frame, ok_to_continue, should_stop)`.
+priv fn drain_stream_btap_frames(
+    mut frame_buf: std.bytes.Bytes,
+    tap_early: bool,
+    tap_tx: std.sync.Sink<Vec<u8>>,
+    tap_stats: evloop.BackpressureStats,
+    stop_flag: evloop.StopFlag,
+) -> (u64, bool, bool, bool) needs { std.sys.Clock } {
+    let delivered: u64 = 0u64
+    let got_any = false
+
+    loop {
+        if stop_flag.is_stopped() {
+            return (delivered, got_any, false, true)
+        }
+        match extract_next_btap_frame(mut frame_buf) {
+            .NeedMore => return (delivered, got_any, true, false),
+            .Invalid { .. } => return (delivered, got_any, false, false),
+            .Frame { kind, raw } => {
+                got_any = true
+                if should_forward_btap_frame_type(kind, tap_early) {
+                    if !deliver_frame_waiting(tap_tx, tap_stats, stop_flag, move raw) {
+                        return (delivered, got_any, false, true)
+                    }
+                    delivered += 1u64
+                }
+            },
+        }
+    }
+}
+
+/// Executes one HTTP/1.1 streaming session to `GET <node_url>/tap?...` with optional `X-Send-Key`
+/// header (sent strictly to `node_url` and never logged).
+/// Returns `(frames_delivered, got_valid_frame, should_stop)`.
+pub fn run_live_tap_http_once(
+    node_url: str,
+    send_key: str,
+    tap_early: bool,
+    tap_tx: std.sync.Sink<Vec<u8>>,
+    tap_stats: evloop.BackpressureStats,
+    stop_flag: evloop.StopFlag,
+) -> (u64, bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    run_http_tap_stream(node_url, send_key, tap_early, tap_tx, tap_stats, stop_flag)
+}
+
+/// Runs one HTTP/1.1 streaming session to `GET <NODE_URL>/tap?...` with optional `X-Send-Key`
+/// header (sent strictly to `NODE_URL` and never logged).
+/// Returns `(frames_delivered, got_valid_frame, should_stop)`.
+priv fn run_http_tap_stream(
+    node_url: str,
+    send_key: str,
+    tap_early: bool,
+    tap_tx: std.sync.Sink<Vec<u8>>,
+    tap_stats: evloop.BackpressureStats,
+    stop_flag: evloop.StopFlag,
+) -> (u64, bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let .Some(ep) = parse_live_tap_endpoint(node_url) else {
+        std.sys.Stdio.eprintln("tap-reader: invalid NODE_URL")
+        return (0u64, false, false)
+    }
+    let query_path = live_tap_query_path(ep.base_path, tap_early)
+    let log_ep = format_live_tap_log_endpoint(ep, query_path)
+
+    let .Some(addr) = resolve_live_tap_addr(ep) else {
+        std.sys.Stdio.eprintln("tap-reader: failed to resolve ${log_ep}")
+        return (0u64, false, false)
+    }
+
+    let .Some(fd) = connect_nonblocking_interruptible(addr, stop_flag) else {
+        return (0u64, false, stop_flag.is_stopped())
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => move p,
+        .Err(_) => return (0u64, false, false),
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    if (try std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: LIVE_TAP_POLL_TOKEN_SOCK },
+        std.sys.Interest.of(.Writable),
+    )) is .Err(_) {
+        return (0u64, false, false)
+    }
+
+    // Build GET request; `X-Send-Key` is attached strictly to NODE_URL and never logged.
+    let hdrs: Vec<(str, str)> = [("Accept", "application/octet-stream")]
+    if !send_key.is_empty() {
+        hdrs.push(("X-Send-Key", send_key.clone()))
+    }
+    let host_hdr = format_live_tap_host_header(ep)
+    let req_wire = http.encode_http_request_host("GET", host_hdr, query_path, hdrs.view_of(), [], false)
+    if !write_all_nonblocking_interruptible(fd, mut poller, req_wire.view_of(), stop_flag) {
+        return (0u64, false, stop_flag.is_stopped())
+    }
+
+    if (try std.sys.Poll.modify_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: LIVE_TAP_POLL_TOKEN_SOCK },
+        std.sys.Interest.of(.Readable),
+    )) is .Err(_) {
+        return (0u64, false, false)
+    }
+
+    // Phase 1: Read and parse HTTP response status line & headers (bounded at MAX_HEADER_BYTES).
+    let wire_buf = std.bytes.Bytes.with_capacity(8_192u64)
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let hdr_start_ns = std.sys.Clock.now()
+    let parsed_head_opt: Option<HttpStreamHead> = .None
+
+    while parsed_head_opt is .None {
+        if stop_flag.is_stopped() {
+            return (0u64, false, true)
+        }
+        if std.sys.Clock.now().saturating_sub(hdr_start_ns) >= LIVE_TAP_HTTP_HEADER_TIMEOUT_NS {
+            return (0u64, false, false)
+        }
+        if !wire_buf.is_empty() {
+            match try_parse_http_stream_head(wire_buf.view_of()) {
+                .Ok(.Some(h)) => {
+                    parsed_head_opt = .Some(h)
+                    break
+                },
+                .Ok(.None) => {},
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("tap-reader: malformed HTTP headers from ${log_ep}")
+                    return (0u64, false, false)
+                },
+            }
+        }
+        if wire_buf.len() >= http.MAX_HEADER_BYTES {
+            return (0u64, false, false)
+        }
+        let want = std.num.min(LIVE_TAP_HTTP_IO_CHUNK_BYTES, http.MAX_HEADER_BYTES - wire_buf.len())
+        match try http.nb_read_into(fd, mut wire_buf, want) {
+            .Ok(.Bytes(_)) => continue,
+            .Ok(.Eof) => return (0u64, false, false),
+            .Ok(.WouldBlock) => {
+                ready.clear()
+                match try std.sys.Poll.wait(mut poller, mut ready, .Some(LIVE_TAP_POLL_SLICE_NS)) {
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        if !e.is_interrupted() {
+                            return (0u64, false, false)
+                        }
+                    },
+                }
+            },
+            .Err(_) => return (0u64, false, false),
+        }
+    }
+
+    let .Some(head) = parsed_head_opt else {
+        return (0u64, false, false)
+    }
+    if head.status < 200u16 || head.status >= 300u16 || head.status == 204u16 {
+        std.sys.Stdio.eprintln("tap-reader: HTTP ${head.status} from ${log_ep}")
+        return (0u64, false, false)
+    }
+    wire_buf.consume(head.header_bytes)
+
+    // Phase 2: Incrementally stream body bytes, validate every BTAP length before allocation,
+    // and deliver accepted frames to `tap_tx`.
+    let delivered_total: u64 = 0u64
+    let got_any_valid = false
+    let max_frame_buf = tap.BTAP_HEADER_LEN + tap.MAX_BTAP_FRAME_BYTES
+    let frame_buf = std.bytes.Bytes.with_capacity(65_536u64)
+    let chunk_dec = ChunkStreamDecoder { state: .SizeLine }
+    let body_remaining = head.content_length
+    let body_done = if !head.is_chunked {
+        if body_remaining is .Some(rem) { rem == 0u64 } else { false }
+    } else {
+        false
+    }
+
+    // Transfer any body bytes already read alongside the HTTP headers.
+    if !head.is_chunked && !wire_buf.is_empty() {
+        let take = match body_remaining {
+            .Some(rem) => std.num.min(rem, wire_buf.len()),
+            .None => wire_buf.len(),
+        }
+        if take > 0u64 {
+            frame_buf.push_bytes(wire_buf.view_range(0u64, take))
+            wire_buf.consume(take)
+            if body_remaining is .Some(rem) {
+                let next_rem = rem - take
+                body_remaining = .Some(next_rem)
+                if next_rem == 0u64 {
+                    body_done = true
+                }
+            }
+        }
+    }
+
+    loop {
+        if stop_flag.is_stopped() {
+            return (delivered_total, got_any_valid, true)
+        }
+
+        // If chunked, feed decoded bytes into `frame_buf` up to the bounded frame cap.
+        if head.is_chunked && !body_done {
+            match chunk_dec.feed(mut wire_buf, mut frame_buf, max_frame_buf) {
+                .More => {},
+                .Done => body_done = true,
+                .Error => {
+                    std.sys.Stdio.eprintln("tap-reader: invalid chunked encoding from ${log_ep}")
+                    return (delivered_total, got_any_valid, false)
+                },
+            }
+        }
+
+        // Immediately validate header & extract complete BTAP frames BEFORE reading more bytes!
+        let (dn, valid_here, ok_cont, should_stop) =
+            drain_stream_btap_frames(mut frame_buf, tap_early, tap_tx, tap_stats, stop_flag)
+        delivered_total += dn
+        if valid_here {
+            got_any_valid = true
+        }
+        if should_stop {
+            return (delivered_total, got_any_valid, true)
+        }
+        if !ok_cont {
+            std.sys.Stdio.eprintln("tap-reader: invalid or oversized BTAP frame from ${log_ep}")
+            return (delivered_total, got_any_valid, false)
+        }
+
+        // If chunked still had unread bytes queued in `wire_buf` because `frame_buf` was full,
+        // loop to feed & drain them before touching the socket.
+        if head.is_chunked && !body_done && !wire_buf.is_empty() && frame_buf.len() < max_frame_buf {
+            let before_wire = wire_buf.len()
+            let before_out = frame_buf.len()
+            match chunk_dec.feed(mut wire_buf, mut frame_buf, max_frame_buf) {
+                .More => {
+                    if wire_buf.len() != before_wire || frame_buf.len() != before_out {
+                        continue
+                    }
+                },
+                .Done => {
+                    body_done = true
+                    continue
+                },
+                .Error => return (delivered_total, got_any_valid, false),
+            }
+        }
+
+        if body_done {
+            return (delivered_total, got_any_valid, false)
+        }
+
+        // Read next bounded chunk from the non-blocking socket.
+        let read_res = if head.is_chunked {
+            if wire_buf.len() >= LIVE_TAP_HTTP_IO_CHUNK_BYTES * 4u64 {
+                // Chunk size line or trailer exceeded bounds without progressing.
+                return (delivered_total, got_any_valid, false)
+            }
+            try http.nb_read_into(fd, mut wire_buf, LIVE_TAP_HTTP_IO_CHUNK_BYTES)
+        } else {
+            if frame_buf.len() >= max_frame_buf {
+                // Exceeded max BTAP frame size without forming a valid frame.
+                return (delivered_total, got_any_valid, false)
+            }
+            let cap_room = max_frame_buf - frame_buf.len()
+            let want = match body_remaining {
+                .Some(rem) => std.num.min(std.num.min(LIVE_TAP_HTTP_IO_CHUNK_BYTES, rem), cap_room),
+                .None => std.num.min(LIVE_TAP_HTTP_IO_CHUNK_BYTES, cap_room),
+            }
+            if want == 0u64 {
+                body_done = true
+                continue
+            }
+            let r = try http.nb_read_into(fd, mut frame_buf, want)
+            if r is .Ok(.Bytes(n)) {
+                if body_remaining is .Some(rem) {
+                    let next_rem = rem.saturating_sub(n)
+                    body_remaining = .Some(next_rem)
+                    if next_rem == 0u64 {
+                        body_done = true
+                    }
+                }
+            }
+            r
+        }
+
+        match read_res {
+            .Ok(.Bytes(_)) => continue,
+            .Ok(.Eof) => {
+                // Final drain of any complete frames already buffered before closing.
+                let (dn_eof, valid_eof, _, stop_eof) =
+                    drain_stream_btap_frames(mut frame_buf, tap_early, tap_tx, tap_stats, stop_flag)
+                delivered_total += dn_eof
+                if valid_eof {
+                    got_any_valid = true
+                }
+                return (delivered_total, got_any_valid, stop_eof)
+            },
+            .Ok(.WouldBlock) => {
+                ready.clear()
+                match try std.sys.Poll.wait(mut poller, mut ready, .Some(LIVE_TAP_POLL_SLICE_NS)) {
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        if !e.is_interrupted() {
+                            return (delivered_total, got_any_valid, false)
+                        }
+                    },
+                }
+            },
+            .Err(_) => {
+                return (delivered_total, got_any_valid, false)
+            },
+        }
+    }
+}
+
+// ============================================================================
+// 5. `tap-reader` OS Thread Entry & Public Starter
+// ============================================================================
+
+priv linear struct LiveTapReaderArg {
+    shm_path: str
+    node_url: str
+    send_key: str
+    tap_early: bool
+    tap_tx: std.sync.Sink<Vec<u8>>
+    tap_stats: evloop.BackpressureStats
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_live_tap_reader_arg(move arg: LiveTapReaderArg) {
+    let LiveTapReaderArg { tap_tx, tap_stats, stop_flag, .. } = move arg
+    tap_tx.release()
+    tap_stats.release()
+    stop_flag.release()
+}
+
+priv fn live_tap_reader_entry(
+    move arg: LiveTapReaderArg,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let LiveTapReaderArg {
+        shm_path,
+        node_url,
+        send_key,
+        tap_early,
+        tap_tx,
+        tap_stats,
+        stop_flag,
+    } = move arg
+    defer tap_tx.release()
+    defer tap_stats.release()
+    defer stop_flag.release()
+
+    let frames_delivered: u64 = 0u64
+    let backoff_ms: u64 = LIVE_TAP_BACKOFF_INITIAL_MS
+
+    loop {
+        if stop_flag.is_stopped() {
+            break
+        }
+
+        // 1. Preferred zero-copy BSHM v3 shared-memory ring transport when configured.
+        if !shm_path.is_empty() {
+            let missing_retries: u64 = 0u64
+            while !stop_flag.is_stopped() {
+                if LiveShmSession.open(shm_path, false) is .Some(session) {
+                    missing_retries = 0u64
+                    backoff_ms = LIVE_TAP_BACKOFF_INITIAL_MS
+                    let open_ns = std.sys.Clock.now()
+                    let (n, should_stop) = run_shm_session_loop(
+                        move session,
+                        tap_early,
+                        tap_tx,
+                        tap_stats,
+                        stop_flag,
+                    )
+                    frames_delivered += n
+                    if should_stop || stop_flag.is_stopped() {
+                        return frames_delivered
+                    }
+                    // Guard against hot reopen spinning if the file is transiently malformed.
+                    if n == 0u64 && std.sys.Clock.now().saturating_sub(open_ns) < LIVE_TAP_SHM_REOPEN_GUARD_NS {
+                        if !sleep_interruptible_ns(LIVE_TAP_SHM_REOPEN_GUARD_NS, stop_flag) {
+                            return frames_delivered
+                        }
+                    }
+                    continue
+                }
+
+                // Ring file does not exist yet or is mid-recreate during node restart.
+                if node_url.is_empty() {
+                    if !sleep_interruptible_ns(LIVE_TAP_SHM_MISSING_RETRY_NS, stop_flag) {
+                        return frames_delivered
+                    }
+                    continue
+                }
+                if missing_retries == 0u64 {
+                    missing_retries += 1u64
+                    if !sleep_interruptible_ns(LIVE_TAP_SHM_MISSING_RETRY_NS, stop_flag) {
+                        return frames_delivered
+                    }
+                    continue
+                }
+                // Ring genuinely absent and HTTP fallback is available.
+                break
+            }
+        }
+
+        if stop_flag.is_stopped() {
+            break
+        }
+
+        // 2. HTTP streaming fallback (`GET <NODE_URL>/tap?...`).
+        if !node_url.is_empty() {
+            let (n, got_frame, should_stop) = run_http_tap_stream(
+                node_url,
+                send_key,
+                tap_early,
+                tap_tx,
+                tap_stats,
+                stop_flag,
+            )
+            frames_delivered += n
+            if should_stop || stop_flag.is_stopped() {
+                break
+            }
+            if got_frame {
+                backoff_ms = LIVE_TAP_BACKOFF_INITIAL_MS
+            }
+            if !sleep_interruptible_ns(backoff_ms.saturating_mul(1_000_000u64), stop_flag) {
+                break
+            }
+            backoff_ms = next_live_tap_backoff_ms(backoff_ms)
+            continue
+        }
+
+        break
+    }
+
+    frames_delivered
+}
+
+/// Starts the dedicated `"tap-reader"` OS thread feeding live `BTAP` frames into `tap_tx`.
+///
+/// Returns `.None` cleanly ONLY when BOTH `cfg.btap_shm_path` and `cfg.node_url` are empty
+/// (or if thread creation fails). Otherwise opens `cfg.btap_shm_path` (`BSHM` v3 ring at newest
+/// frame) when set and live, with automatic reopen on replacement or wrap and HTTP streaming
+/// fallback to `GET <cfg.node_url>/tap?...` with `X-Send-Key`.
+pub fn start_live_tap_reader(
+    cfg: ServerConfig,
+    tap_tx: std.sync.Sink<Vec<u8>>,
+    tap_stats: evloop.BackpressureStats,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let shm_path = cfg.btap_shm_path.trim().clone()
+    let node_url = cfg.node_url.trim().clone()
+    if shm_path.is_empty() && node_url.is_empty() {
+        return .None
+    }
+
+    let arg = LiveTapReaderArg {
+        shm_path: move shm_path,
+        node_url: move node_url,
+        send_key: cfg.send_key.clone(),
+        tap_early: cfg.state_tap_early,
+        tap_tx: tap_tx.share(),
+        tap_stats: tap_stats.share(),
+        stop_flag: stop_flag.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("tap-reader"), stack_bytes: .None },
+        live_tap_reader_entry,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            release_live_tap_reader_arg(move ret)
+            .None
+        },
+    }
+}

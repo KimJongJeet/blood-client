@@ -1,0 +1,181 @@
+/// Unit tests for frozen epoch BLS marker codec, BBLS v1 wire validation,
+/// single-pass ranking+root parity, and frozen stake cross-checks.
+namespace bank
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10u8 }
+    else { b - 'A' + 10u8 }
+}
+
+priv fn hex48(s: str) -> [u8; 48] {
+    let bytes: [u8] = s
+    assert bytes.len() == 96u64
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0u64..48u64 {
+        out[i] = (hex_nibble(bytes[i * 2u64]) << 4u8) | hex_nibble(bytes[i * 2u64 + 1u64])
+    }
+    out
+}
+
+priv fn raw_bbls_frame(
+    magic: [u8; 4],
+    ver: u8,
+    epoch: u64,
+    declared_count: u32,
+    records: [(codec.Key, codec.Key, u64, [u8; 48])],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(BBLS_HEADER_LEN + records.len() * BBLS_RECORD_LEN)
+    out.push_bytes(magic)
+    out.push_byte(ver)
+    out.push_u64_le(epoch)
+    out.push_u32_le(declared_count)
+    for i in 0u64..records.len() {
+        out.push_bytes(records[i].0.bytes)
+        out.push_bytes(records[i].1.bytes)
+        out.push_u64_le(records[i].2)
+        out.push_bytes(records[i].3)
+    }
+    out.into_vec()
+}
+
+test "bbls: frozen marker codec, root divergence on key change, single-pass root, and frozen stake matching" {
+    let epoch: u64 = 1130
+    let stake: u64 = 199_731_041_859_633
+    let vote = try codec.key_from_base58("4YykTGwg94GgHZEPSsQfbaMaEE9HHAHqSuXT65L6C6wf")
+    let .Ok(vote_pk) = vote else { assert false; return }
+    let node_pk = codec.Key { bytes: [7u8; 32] }
+    let older = hex48("b0f82eddc9d738978169a491f8b18ba4f3d8ee7728bb41254d7c3d09232c0bbeed4ee6235d456b800ba33139206edf09")
+    let newer = hex48("94fa66ae7cf1bbe1796ad4584258088ff6283fa1100d22f94813926286cc9a4ef0b0c72bdc800998b78f88301acc5fc8")
+
+    let frozen_entry = EpochVoteStake {
+        vote_pubkey: vote_pk,
+        node_pubkey: node_pk,
+        stake,
+        bls_pubkey: .Some(older),
+    }
+    let mutated_entry = EpochVoteStake {
+        vote_pubkey: vote_pk,
+        node_pubkey: node_pk,
+        stake,
+        bls_pubkey: .Some(newer),
+    }
+
+    let (frame_old, root_old) = encode_bbls_v1_with_root(epoch, [frozen_entry])
+    let (frame_new, root_new) = encode_bbls_v1_with_root(epoch, [mutated_entry])
+    assert root_old != root_new
+    assert frame_old != frame_new
+
+    // Single-pass `rank_epoch_bls_validators_with_root` matches standalone root computation.
+    let (ranked_old, single_root_old) = rank_epoch_bls_validators_with_root(epoch, [frozen_entry])
+    assert single_root_old == root_old
+    assert single_root_old == compute_epoch_validator_set_root(epoch, [frozen_entry])
+    assert ranked_old.len() == 1u64
+
+    let (dec_ep, dec_vals) = decode_bbls_v1(frame_old.view_of())?
+    assert dec_ep == epoch
+    assert dec_vals.len() == 1u64
+    assert dec_vals[0].vote_pubkey == vote_pk
+    assert dec_vals[0].node_pubkey == node_pk
+    assert dec_vals[0].stake == stake
+    assert dec_vals[0].bls_pubkey == .Some(older)
+
+    // Frozen root marker round-trip and validation
+    let marker = encode_frozen_bls_marker(epoch, root_old)
+    assert marker.len() == BBLS_FROZEN_LEN
+    let (m_ep, m_root) = decode_frozen_bls_marker(marker.view_of())?
+    assert m_ep == epoch
+    assert m_root == root_old
+
+    // Corrupt magic, version, truncated, empty, and oversized markers must fail cleanly
+    let bad_magic = marker.clone()
+    bad_magic[0] = 'X'
+    assert (try decode_frozen_bls_marker(bad_magic.view_of())).is_err()
+    let bad_ver = marker.clone()
+    bad_ver[4] = 9u8
+    assert (try decode_frozen_bls_marker(bad_ver.view_of())).is_err()
+    assert (try decode_frozen_bls_marker(marker[0..44])).is_err()
+    assert (try decode_frozen_bls_marker([])).is_err()
+    let over_marker = marker.clone()
+    over_marker.push(0u8)
+    assert (try decode_frozen_bls_marker(over_marker.view_of())).is_err()
+
+    // Frozen stake triple matching (including empty-set refusal)
+    assert bls_validators_match_frozen_stakes([frozen_entry], [(vote_pk, node_pk, stake)])
+    assert !bls_validators_match_frozen_stakes([], [(vote_pk, node_pk, stake)])
+    assert !bls_validators_match_frozen_stakes([frozen_entry], [(vote_pk, node_pk, stake + 1u64)])
+    assert !bls_validators_match_frozen_stakes([frozen_entry], [(vote_pk, codec.Key { bytes: [8u8; 32] }, stake)])
+    assert !bls_validators_match_frozen_stakes([frozen_entry], [])
+}
+
+test "bbls: malformed BBLS v1 wire frames are rejected" {
+    let ep: u64 = 1130
+    let v1 = codec.Key { bytes: [1u8; 32] }
+    let v2 = codec.Key { bytes: [2u8; 32] }
+    let n1 = codec.Key { bytes: [11u8; 32] }
+    let n2 = codec.Key { bytes: [12u8; 32] }
+    let b1: [u8; 48] = [0x11u8; 48]
+    let b2: [u8; 48] = [0x22u8; 48]
+    let zero_k = codec.Key.zero()
+    let zero_b: [u8; 48] = [0u8; 48]
+
+    // Baseline valid frame with 2 properly sorted records (stake DESC, tie bls ASC).
+    let valid_desc = raw_bbls_frame(BBLS_MAGIC, BBLS_VERSION, ep, 2u32, [
+        (v1, n1, 200u64, b2),
+        (v2, n2, 100u64, b1),
+    ])
+    let (ok_ep, ok_vals) = decode_bbls_v1(valid_desc.view_of())?
+    assert ok_ep == ep && ok_vals.len() == 2u64
+
+    // 1. Bad magic & unsupported version
+    let bad_magic = raw_bbls_frame(b"NOPE", BBLS_VERSION, ep, 1u32, [(v1, n1, 100u64, b1)])
+    assert (try decode_bbls_v1(bad_magic.view_of())).is_err()
+    let bad_ver = raw_bbls_frame(BBLS_MAGIC, 2u8, ep, 1u32, [(v1, n1, 100u64, b1)])
+    assert (try decode_bbls_v1(bad_ver.view_of())).is_err()
+
+    // 2. Truncated header, truncated body, and trailing extra bytes
+    assert (try decode_bbls_v1(valid_desc[0..16])).is_err()
+    assert (try decode_bbls_v1(valid_desc[0..(valid_desc.len() - 1u64)])).is_err()
+    let trailing = valid_desc.clone()
+    trailing.push(0x99u8)
+    assert (try decode_bbls_v1(trailing.view_of())).is_err()
+
+    // 3. Zero pubkeys and zero stake
+    let z_vote = raw_bbls_frame(BBLS_MAGIC, BBLS_VERSION, ep, 1u32, [(zero_k, n1, 100u64, b1)])
+    assert (try decode_bbls_v1(z_vote.view_of())).is_err()
+    let z_node = raw_bbls_frame(BBLS_MAGIC, BBLS_VERSION, ep, 1u32, [(v1, zero_k, 100u64, b1)])
+    assert (try decode_bbls_v1(z_node.view_of())).is_err()
+    let z_bls = raw_bbls_frame(BBLS_MAGIC, BBLS_VERSION, ep, 1u32, [(v1, n1, 100u64, zero_b)])
+    assert (try decode_bbls_v1(z_bls.view_of())).is_err()
+    let z_stake = raw_bbls_frame(BBLS_MAGIC, BBLS_VERSION, ep, 1u32, [(v1, n1, 0u64, b1)])
+    assert (try decode_bbls_v1(z_stake.view_of())).is_err()
+
+    // 4. Duplicate vote_pubkey, duplicate node_pubkey, duplicate bls_pubkey
+    let dup_vote = raw_bbls_frame(BBLS_MAGIC, BBLS_VERSION, ep, 2u32, [
+        (v1, n1, 200u64, b1),
+        (v1, n2, 100u64, b2),
+    ])
+    assert (try decode_bbls_v1(dup_vote.view_of())).is_err()
+    let dup_node = raw_bbls_frame(BBLS_MAGIC, BBLS_VERSION, ep, 2u32, [
+        (v1, n1, 200u64, b1),
+        (v2, n1, 100u64, b2),
+    ])
+    assert (try decode_bbls_v1(dup_node.view_of())).is_err()
+    let dup_bls = raw_bbls_frame(BBLS_MAGIC, BBLS_VERSION, ep, 2u32, [
+        (v1, n1, 200u64, b1),
+        (v2, n2, 100u64, b1),
+    ])
+    assert (try decode_bbls_v1(dup_bls.view_of())).is_err()
+
+    // 5. Unsorted SIMD-0357 order: ascending stake, and equal-stake descending BLS key
+    let bad_stake_order = raw_bbls_frame(BBLS_MAGIC, BBLS_VERSION, ep, 2u32, [
+        (v1, n1, 100u64, b1),
+        (v2, n2, 200u64, b2),
+    ])
+    assert (try decode_bbls_v1(bad_stake_order.view_of())).is_err()
+    let bad_tie_order = raw_bbls_frame(BBLS_MAGIC, BBLS_VERSION, ep, 2u32, [
+        (v1, n1, 100u64, b2),
+        (v2, n2, 100u64, b1),
+    ])
+    assert (try decode_bbls_v1(bad_tie_order.view_of())).is_err()
+}

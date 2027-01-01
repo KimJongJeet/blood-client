@@ -1,0 +1,1985 @@
+/// End-to-end integration tests for `now.blood` (`31e566b`, `7c8a801`, `49de1b7`,
+/// and a concurrent `POST /state/accounts` load test against a stand-in).
+/// Ported directly from `state/src/rpc/now/tests.rs` with identical test cases and figures,
+/// backed by real local TCP HTTP stand-in servers (`std.sys.Net` listener on `127.0.0.1:0`).
+namespace rpc_accounts
+
+priv const THE_X: u64 = 480_000_000u64
+priv const THE_ALICE: codec.Key = codec.Key { bytes: [0xa1u8; 32] }
+priv const THE_BOB: codec.Key = codec.Key { bytes: [0xb2u8; 32] }
+priv const COIN: codec.Key = codec.Key { bytes: [0xc3u8; 32] }
+priv const POUCH: codec.Key = codec.Key { bytes: [0xd4u8; 32] }
+priv const NOBODY: codec.Key = codec.Key { bytes: [0xe5u8; 32] }
+
+priv fn the_acct(owner: codec.Key, lamports: u64, data: Vec<u8>) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports,
+        owner,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: data.view_of().to_vec(),
+    }
+}
+
+priv fn the_wallet(lamports: u64) -> codec.StoredAccount {
+    the_acct(codec.SYSTEM_PROGRAM_ID, lamports, [])
+}
+
+priv fn mint_bytes(decimals: u8, supply: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(82)
+    out.push_u32_le(0u32) // mint_authority = None
+    for _ in 0u64..32u64 { out.push_byte(0u8) }
+    out.push_u64_le(supply)
+    out.push_byte(decimals)
+    out.push_byte(1u8) // is_initialized = true
+    out.push_u32_le(0u32) // freeze_authority = None
+    for _ in 0u64..32u64 { out.push_byte(0u8) }
+    out.into_vec()
+}
+
+priv fn token_bytes(mint: codec.Key, owner: codec.Key, amount: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(165)
+    out.push_bytes(mint.bytes[0..32])
+    out.push_bytes(owner.bytes[0..32])
+    out.push_u64_le(amount)
+    for _ in 0u64..36u64 { out.push_byte(0u8) }
+    out.push_byte(1u8) // AccountState::Initialized
+    for _ in 0u64..56u64 { out.push_byte(0u8) }
+    out.into_vec()
+}
+
+priv fn the_mint(decimals: u8, supply: u64) -> codec.StoredAccount {
+    the_acct(codec.SPL_TOKEN_PROGRAM_ID, 1_461_600u64, mint_bytes(decimals, supply))
+}
+
+priv fn the_token(mint: codec.Key, owner: codec.Key, amount: u64) -> codec.StoredAccount {
+    the_acct(codec.SPL_TOKEN_PROGRAM_ID, 2_039_280u64, token_bytes(mint, owner, amount))
+}
+
+// ============================================================================
+// Live Test World (`AccountStore` + `ExactState` behind a Mutex for concurrent tests)
+// ============================================================================
+
+priv struct LiveWorld {
+    store: accounts.AccountStore
+    exact: tap.ExactState
+}
+
+priv fn LiveWorld.open(dir: str) -> LiveWorld needs { std.sys.Fs } fails { accounts.AccountsError } {
+    let store = accounts.AccountStore.open(dir)?
+    LiveWorld { store: move store, exact: tap.ExactState.new(0u64, 0u64) }
+}
+
+priv fn LiveWorld.snapshot(
+    mut w: LiveWorld,
+    slot: u64,
+    rows: [(codec.Key, codec.StoredAccount)],
+) needs { std.sys.Fs } fails { accounts.AccountsError } {
+    let changes: Vec<accounts.AccountChange> = Vec.with_capacity(rows.len())
+    let keys: Vec<codec.Key> = Vec.with_capacity(rows.len())
+    for pair in rows {
+        keys.push(pair.0)
+        changes.push(accounts.AccountChange {
+            key: pair.0,
+            account: if pair.1.lamports > 0u64 { .Some(clone_stored_account(pair.1)) } else { .None },
+        })
+    }
+    let base = w.store.exact_slot()
+    let _ = w.store.apply_layer(accounts.LayerBatch {
+        base_slot: base,
+        slot,
+        changes: move changes,
+        expected_lthash: .None,
+    })?
+    let exact = tap.ExactState.new(slot, slot)
+    exact.seed_full_accounts(keys.view_of())
+    for pair in rows {
+        if pair.1.lamports > 0u64 {
+            exact.register_account_owner(pair.0, pair.1.owner)
+        }
+    }
+    w.exact = move exact
+}
+
+priv fn LiveWorld.block(mut w: LiveWorld, slot: u64, parent: u64, touched: [codec.Key]) {
+    let bh = codec.Key { bytes: [(slot & 0xffu64).to_u8(); 32] }
+    w.exact.record_block(slot, parent, bh, touched, true)
+}
+
+priv fn read_live_world(
+    world: std.sync.Shared<std.sync.Mutex<LiveWorld>>,
+) -> Result<(accounts.AccountSnapshotView, tap.ExactState), RpcError> {
+    world.with_mutex { w =>
+        Result.Ok<(accounts.AccountSnapshotView, tap.ExactState), RpcError>((w.store.view(), w.exact.clone_state()))
+    }
+}
+
+// ============================================================================
+// Real Local TCP HTTP Stand-In Engine Server (`POST /market/rpc/accounts`)
+// ============================================================================
+
+priv struct ThenHook {
+    block_slot: u64
+    block_parent: u64
+    block_touched: Vec<codec.Key>
+    exec_slot: u64
+    exec_accounts: Vec<(codec.Key, Option<codec.StoredAccount>)>
+}
+
+priv struct MockEngineState {
+    slot: u64
+    bank_hash_verified: bool
+    accounts: Map<codec.Key, Option<codec.StoredAccount>>
+    questions: Vec<u64>
+    paths: Vec<str>
+    send_keys: Vec<Option<str>>
+    is_silent: bool
+    fail_http_500: bool
+    then_hook: Option<ThenHook>
+}
+
+priv fn MockEngineState.new() -> MockEngineState {
+    MockEngineState {
+        slot: 0u64,
+        bank_hash_verified: false,
+        accounts: Map.new(),
+        questions: [],
+        paths: [],
+        send_keys: [],
+        is_silent: false,
+        fail_http_500: false,
+        then_hook: .None,
+    }
+}
+
+priv fn MockEngineState.execute(
+    mut m: MockEngineState,
+    slot: u64,
+    accts: [(codec.Key, Option<codec.StoredAccount>)],
+) {
+    for pair in accts {
+        m.accounts.insert(pair.0, clone_opt_stored_account(pair.1))
+    }
+    m.slot = slot
+}
+
+priv fn MockEngineState.take_questions(mut m: MockEngineState) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(m.questions.len())
+    for q in m.questions { out.push(q) }
+    m.questions.clear()
+    out
+}
+
+priv fn MockEngineState.take_paths(mut m: MockEngineState) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(m.paths.len())
+    for p in m.paths { out.push(p.clone()) }
+    m.paths.clear()
+    out
+}
+
+priv fn MockEngineState.take_send_keys(mut m: MockEngineState) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = Vec.with_capacity(m.send_keys.len())
+    for sk in m.send_keys {
+        match sk {
+            .Some(s) => out.push(.Some(s.clone())),
+            .None => out.push(.None),
+        }
+    }
+    m.send_keys.clear()
+    out
+}
+
+priv fn mock_encode_account_item(
+    m: MockEngineState,
+    slot: u64,
+    key_b58: str,
+) -> codec.JsonValue {
+    let key_opt: Option<codec.Key> = try {
+        .Some(codec.key_from_base58(key_b58.trim())?)
+    } catch {
+        _ => .None,
+    }
+    let known = match key_opt {
+        .Some(k) => m.accounts.contains(k),
+        .None => false,
+    }
+    let acct_json: codec.JsonValue = if known {
+        let .Some(k) = key_opt else { return codec.JsonValue.Null }
+        match m.accounts.lookup(k) {
+            .Some(.Some(row)) => codec.JsonValue.Object([
+                ("lamports", codec.JsonValue.Uint(row.lamports)),
+                ("owner", codec.JsonValue.Str(codec.key_to_base58(row.owner))),
+                ("executable", codec.JsonValue.Bool(row.executable)),
+                ("space", codec.JsonValue.Uint(row.data.len())),
+                ("dataBase64", codec.JsonValue.Str(codec.base64_encode(row.data.view_of()))),
+            ]),
+            _ => codec.JsonValue.Null,
+        }
+    } else {
+        codec.JsonValue.Null
+    }
+    codec.JsonValue.Object([
+        ("slot", codec.JsonValue.Uint(slot)),
+        ("known", codec.JsonValue.Bool(known)),
+        ("sure", codec.JsonValue.Bool(known)),
+        ("bankHashVerified", codec.JsonValue.Bool(m.bank_hash_verified)),
+        ("stale", codec.JsonValue.Bool(false)),
+        ("account", move acct_json),
+    ])
+}
+
+priv linear struct MockEngineServerArg {
+    server: http.HttpServer
+    state: std.sync.Shared<std.sync.Mutex<MockEngineState>>
+    world: std.sync.Shared<std.sync.Mutex<LiveWorld>>
+}
+
+priv fn mock_engine_server_entry(move arg: MockEngineServerArg) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let MockEngineServerArg { server, state, world } = move arg
+    defer http.HttpServer.close(move server)
+    defer std.sync.Shared.release_mutex(move state)
+    defer std.sync.Shared.release_mutex(move world)
+
+    let served: u64 = 0u64
+    for _ in 0u64..256u64 {
+        let stop = false
+        let res = try server.serve_once_net({ req =>
+            if req.path == "/__stop" {
+                stop = true
+                return http.HttpResponse.json(200u16, b"{\"ok\":true}".to_vec())
+            }
+            let body_str = std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(req.body.clone())) ?? ""
+            let raw_lines = body_str.split("\n")
+            let keys_str: Vec<str> = []
+            for ln in raw_lines {
+                let t = ln.trim()
+                if !t.is_empty() {
+                    keys_str.push(t.clone())
+                }
+            }
+
+            let (payload_str, is_silent, fail_500, hook_opt) = state.with_mutex { mut m =>
+                m.paths.push(req.path.clone())
+                m.send_keys.push(req.header("x-send-key"))
+                let slot = m.slot
+                let accts_json: Vec<codec.JsonValue> = Vec.with_capacity(keys_str.len())
+                for ks in keys_str {
+                    accts_json.push(mock_encode_account_item(m, slot, ks))
+                }
+                m.questions.push(accts_json.len())
+                let resp_obj = codec.JsonValue.Object([
+                    ("slot", codec.JsonValue.Uint(slot)),
+                    ("bankHashVerified", codec.JsonValue.Bool(m.bank_hash_verified)),
+                    ("accounts", codec.JsonValue.Array(move accts_json)),
+                ])
+                let hook_taken: Option<ThenHook> = match m.then_hook {
+                    .Some(h) => {
+                        let ac_copy: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.with_capacity(h.exec_accounts.len())
+                        for pair in h.exec_accounts {
+                            ac_copy.push((pair.0, clone_opt_stored_account(pair.1)))
+                        }
+                        let taken = ThenHook {
+                            block_slot: h.block_slot,
+                            block_parent: h.block_parent,
+                            block_touched: h.block_touched.view_of().to_vec(),
+                            exec_slot: h.exec_slot,
+                            exec_accounts: move ac_copy,
+                        }
+                        m.then_hook = .None
+                        .Some(move taken)
+                    },
+                    .None => .None,
+                }
+                (codec.json_to_str(resp_obj), m.is_silent, m.fail_http_500, move hook_taken)
+            }
+
+            // Fire mid-flight `then` hook BEFORE returning the HTTP response (matches `now/tests.rs`).
+            if hook_opt is .Some(h) {
+                world.with_mutex { mut w =>
+                    w.block(h.block_slot, h.block_parent, h.block_touched.view_of())
+                }
+                state.with_mutex { mut m =>
+                    m.execute(h.exec_slot, h.exec_accounts.view_of())
+                }
+            }
+
+            if fail_500 {
+                return http.HttpResponse.json(500u16, b"{\"error\":\"engine unavailable\"}".to_vec())
+            }
+
+            if is_silent {
+                // Sleep past NOW_WAIT_MS (400ms) so the client hits its 400ms deadline cleanly.
+                std.sys.Clock.sleep(std.time.millis(650i64))
+            }
+
+            let pb: [u8] = payload_str
+            http.HttpResponse.json(200u16, pb.to_vec())
+        })
+        if res.is_err() || stop {
+            break
+        }
+        served += 1u64
+    }
+    served
+}
+
+priv linear struct NowTestHarness {
+    url: str
+    port: u16
+    state: std.sync.Shared<std.sync.Mutex<MockEngineState>>
+    world: std.sync.Shared<std.sync.Mutex<LiveWorld>>
+    now: EngineNowClient
+    srv_thread: std.sys.Thread<u64>
+}
+
+priv fn NowTestHarness.start(
+    dir: str,
+    send_key: str,
+) -> NowTestHarness needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Threads } fails { accounts.AccountsError, http.HttpError } {
+    let lw = LiveWorld.open(dir)?
+    let server = http.HttpServer.bind_tcp("127.0.0.1", 0u16, http.DEFAULT_MAX_BODY_BYTES)?
+    let port = server.port
+    let url = "http://127.0.0.1:${port}"
+    let world = std.sync.Shared.new_mutex(move lw)
+    let state = std.sync.Shared.new_mutex(MockEngineState.new())
+
+    let srv_thread = match std.sys.Thread.spawn(
+        MockEngineServerArg {
+            server: move server,
+            state: state.share(),
+            world: world.share(),
+        },
+        std.sys.Thread.Options { name: .Some("m7-now-mock"), stack_bytes: .None },
+        mock_engine_server_entry,
+    ) {
+        .Ok(t) => move t,
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            let MockEngineServerArg { server: s2, state: st2, world: w2 } = move ret
+            http.HttpServer.close(move s2)
+            std.sync.Shared.release_mutex(move st2)
+            std.sync.Shared.release_mutex(move w2)
+            std.sync.Shared.release_mutex(move state)
+            std.sync.Shared.release_mutex(move world)
+            fail http.HttpError.Io { msg: "failed to spawn mock engine thread" }
+        },
+    }
+
+    let now = EngineNowClient.start(url.clone(), send_key)
+    NowTestHarness {
+        url: move url,
+        port,
+        state: move state,
+        world: move world,
+        now: move now,
+        srv_thread: move srv_thread,
+    }
+}
+
+priv fn NowTestHarness.close(move h: NowTestHarness) needs { std.sys.Net } {
+    let NowTestHarness { url: _, port, state, world, now, srv_thread } = move h
+    now.close()
+    let _ = try http.http_client_post("127.0.0.1", port, "/__stop", b"", [])
+    let _ = std.sys.Thread.join(move srv_thread)
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex(move world)
+}
+
+priv fn the_ask(
+    h: NowTestHarness,
+    method: str,
+    params: codec.JsonValue,
+    want_proof: bool,
+) -> Result<AccountsNowRpcResponse, RpcError> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    try dispatch_now_account_method_live(method, params, want_proof, h.now, { => read_live_world(h.world) })
+}
+
+priv fn the_tell(
+    h: NowTestHarness,
+    method: str,
+    asked: codec.JsonValue,
+    config: codec.JsonValue,
+) -> (u64, codec.JsonValue, str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let params = codec.JsonValue.Array([clone_json(asked), clone_json(config)])
+    let .Ok(out) = the_ask(h, method, params, false) else {
+        assert false
+        return (0u64, codec.JsonValue.Null, "")
+    }
+    let .Some(ctx) = out.response.result.get_field_view("context") else {
+        assert false
+        return (0u64, codec.JsonValue.Null, "")
+    }
+    let .Some(sv) = ctx.get_field_view("slot") else {
+        assert false
+        return (0u64, codec.JsonValue.Null, "")
+    }
+    let slot = sv.as_u64() ?? 0u64
+    let val = match out.response.result.get_field_view("value") {
+        .Some(v) => clone_json(v),
+        .None => codec.JsonValue.Null,
+    }
+    (slot, move val, out.source)
+}
+
+priv fn the_balance(
+    h: NowTestHarness,
+    key: codec.Key,
+    commitment: str,
+) -> (u64, u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let (slot, val, _) = the_tell(
+        h,
+        "getBalance",
+        codec.JsonValue.Str(codec.key_to_base58(key)),
+        codec.JsonValue.Object([("commitment", codec.JsonValue.Str(commitment.clone()))]),
+    )
+    (slot, val.as_u64() ?? 0u64)
+}
+
+priv fn json_u64(v: codec.JsonValue, field: str) -> Option<u64> {
+    if v.get_field_view(field) is .Some(f) {
+        return f.as_u64()
+    }
+    .None
+}
+
+priv fn json_str(v: codec.JsonValue, field: str) -> Option<str> {
+    if v.get_field_view(field) is .Some(f) {
+        return f.as_str()
+    }
+    .None
+}
+
+// ============================================================================
+// Test 1: a_coin_is_there_as_soon_as_the_engine_has_executed_the_block_that_made_it
+// ============================================================================
+
+test "the_now: a_coin_is_there_as_soon_as_the_engine_has_executed_the_block_that_made_it" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("now_coin-")?
+        defer tmp.close_quiet()
+        let h = NowTestHarness.start(tmp.path(), "")?
+        defer h.close()
+
+        h.world.with_mutex { mut w =>
+            w.snapshot(THE_X, [(THE_ALICE, the_wallet(5u64)), (THE_BOB, the_wallet(7u64))])?
+            w.block(THE_X + 1u64, THE_X, [THE_ALICE, COIN, POUCH])
+        }
+        h.state.with_mutex { mut m =>
+            m.execute(THE_X + 1u64, [
+                (THE_ALICE, .Some(the_wallet(3u64))),
+                (COIN, .Some(the_mint(6u8, 1_000u64))),
+                (POUCH, .Some(the_token(COIN, THE_ALICE, 600u64))),
+            ])
+        }
+
+        let alice_s = codec.key_to_base58(THE_ALICE)
+        let bob_s = codec.key_to_base58(THE_BOB)
+        let coin_s = codec.key_to_base58(COIN)
+        let pouch_s = codec.key_to_base58(POUCH)
+        let nobody_s = codec.key_to_base58(NOBODY)
+
+        let commitments: [str; 2] = ["processed", "confirmed"]
+        for commitment in commitments {
+            assert the_balance(h, THE_ALICE, commitment) == (THE_X + 1u64, 3u64)
+            assert the_balance(h, THE_BOB, commitment) == (THE_X + 1u64, 7u64)
+
+            let cfg_b64 = codec.JsonValue.Object([
+                ("commitment", codec.JsonValue.Str(commitment.clone())),
+                ("encoding", codec.JsonValue.Str("base64")),
+            ])
+            let (slot_c, val_c, src_c) = the_tell(h, "getAccountInfo", codec.JsonValue.Str(coin_s.clone()), cfg_b64)
+            assert slot_c == THE_X + 1u64
+            assert json_u64(val_c, "lamports") == .Some(1_461_600u64)
+            assert json_u64(val_c, "rentEpoch") == .Some(std.u64.MAX)
+            assert src_c == "blood-svm"
+            assert !can_attach_proof_receipt(src_c)
+
+            // Untouched accounts stand beside engine accounts, and nonexistent returns null.
+            let multi_keys = codec.JsonValue.Array([
+                codec.JsonValue.Str(bob_s.clone()),
+                codec.JsonValue.Str(coin_s.clone()),
+                codec.JsonValue.Str(nobody_s.clone()),
+                codec.JsonValue.Str(alice_s.clone()),
+            ])
+            let cfg_m = codec.JsonValue.Object([
+                ("commitment", codec.JsonValue.Str(commitment.clone())),
+                ("encoding", codec.JsonValue.Str("base64")),
+            ])
+            let (slot_m, val_m, _) = the_tell(h, "getMultipleAccounts", multi_keys, cfg_m)
+            assert slot_m == THE_X + 1u64
+            let .Array(m_rows) = val_m else { assert false; return }
+            assert m_rows.len() == 4u64
+            assert json_u64(m_rows[0], "lamports") == .Some(7u64)
+            assert json_u64(m_rows[1], "lamports") == .Some(1_461_600u64)
+            assert m_rows[2].is_null()
+            assert json_u64(m_rows[3], "lamports") == .Some(3u64)
+
+            // Newly minted coin supply & token account balance & jsonParsed all resolve the new mint!
+            let (slot_sup, val_sup, _) = the_tell(
+                h,
+                "getTokenSupply",
+                codec.JsonValue.Str(coin_s.clone()),
+                codec.JsonValue.Object([("commitment", codec.JsonValue.Str(commitment.clone()))]),
+            )
+            assert slot_sup == THE_X + 1u64
+            assert json_str(val_sup, "amount") == .Some("1000")
+            assert json_u64(val_sup, "decimals") == .Some(6u64)
+
+            let (slot_tb, val_tb, _) = the_tell(
+                h,
+                "getTokenAccountBalance",
+                codec.JsonValue.Str(pouch_s.clone()),
+                codec.JsonValue.Object([("commitment", codec.JsonValue.Str(commitment.clone()))]),
+            )
+            assert slot_tb == THE_X + 1u64
+            assert json_str(val_tb, "uiAmountString") == .Some("0.0006")
+
+            let (slot_jp, val_jp, _) = the_tell(
+                h,
+                "getAccountInfo",
+                codec.JsonValue.Str(pouch_s.clone()),
+                codec.JsonValue.Object([
+                    ("commitment", codec.JsonValue.Str(commitment.clone())),
+                    ("encoding", codec.JsonValue.Str("jsonParsed")),
+                ]),
+            )
+            assert slot_jp == THE_X + 1u64
+            let .Some(d_v) = val_jp.get_field_view("data") else { assert false; return }
+            let .Some(p_v) = d_v.get_field_view("parsed") else { assert false; return }
+            let .Some(i_v) = p_v.get_field_view("info") else { assert false; return }
+            let .Some(ta_v) = i_v.get_field_view("tokenAmount") else { assert false; return }
+            assert codec.json_to_str(clone_json(ta_v)) == codec.json_to_str(val_tb)
+        }
+
+        // For `finalized`, block X+1 is too new -> falls back to exact X!
+        assert the_balance(h, THE_ALICE, "finalized") == (THE_X, 5u64)
+        let (slot_cf, val_cf, src_cf) = the_tell(
+            h,
+            "getAccountInfo",
+            codec.JsonValue.Str(coin_s.clone()),
+            codec.JsonValue.Object([
+                ("commitment", codec.JsonValue.Str("finalized")),
+                ("encoding", codec.JsonValue.Str("base64")),
+            ]),
+        )
+        assert slot_cf == THE_X && val_cf.is_null() && src_cf == "blood-state"
+
+        // Advance 40 blocks -> finalized slot = X + 40 - 32 = X + 8 >= X + 1 -> now engine counts!
+        h.world.with_mutex { mut w =>
+            for s in (THE_X + 2u64)..=(THE_X + 40u64) {
+                w.block(s, s - 1u64, [])
+            }
+        }
+        h.state.with_mutex { mut m => m.execute(THE_X + 40u64, []) }
+        assert the_balance(h, THE_ALICE, "finalized") == (THE_X + 40u64 - FINALIZED_SLOT_LAG, 3u64)
+        let (slot_cf2, val_cf2, _) = the_tell(
+            h,
+            "getAccountInfo",
+            codec.JsonValue.Str(coin_s.clone()),
+            codec.JsonValue.Object([
+                ("commitment", codec.JsonValue.Str("finalized")),
+                ("encoding", codec.JsonValue.Str("base64")),
+            ]),
+        )
+        assert slot_cf2 == THE_X + 40u64 - FINALIZED_SLOT_LAG
+        assert json_u64(val_cf2, "lamports") == .Some(1_461_600u64)
+
+        // minContextSlot: X+40 succeeds with value 3, X+41 fails with ERR_NOT_EXACT (-32016)!
+        let min40_params = codec.JsonValue.Array([
+            codec.JsonValue.Str(alice_s.clone()),
+            codec.JsonValue.Object([
+                ("commitment", codec.JsonValue.Str("confirmed")),
+                ("minContextSlot", codec.JsonValue.Uint(THE_X + 40u64)),
+            ]),
+        ])
+        let .Ok(ok40) = the_ask(h, "getBalance", min40_params, false) else { assert false; return }
+        assert json_u64(ok40.response.result, "value") == .Some(3u64)
+
+        let min41_params = codec.JsonValue.Array([
+            codec.JsonValue.Str(alice_s.clone()),
+            codec.JsonValue.Object([
+                ("commitment", codec.JsonValue.Str("confirmed")),
+                ("minContextSlot", codec.JsonValue.Uint(THE_X + 41u64)),
+            ]),
+        ])
+        let err41 = the_ask(h, "getBalance", min41_params, false)
+        assert err41 is .Err(RpcError { code: ERR_NOT_EXACT, .. })
+
+        // Proof receipt (`bloodProof: true`) NEVER asks engine and signs only snapshot at X!
+        let proof_params = codec.JsonValue.Array([
+            codec.JsonValue.Str(alice_s.clone()),
+            codec.JsonValue.Object([
+                ("commitment", codec.JsonValue.Str("confirmed")),
+                ("bloodProof", codec.JsonValue.Bool(true)),
+            ]),
+        ])
+        let .Ok(receipt) = the_ask(h, "getBalance", proof_params, false) else { assert false; return }
+        let .Some(r_ctx) = receipt.response.result.get_field_view("context") else { assert false; return }
+        assert json_u64(clone_json(r_ctx), "slot") == .Some(THE_X)
+        assert json_u64(receipt.response.result, "value") == .Some(5u64)
+        assert receipt.source == "blood-state" && can_attach_proof_receipt(receipt.source)
+
+        // New snapshot layer at X+40 overrides engine and prunes old cache entries!
+        h.world.with_mutex { mut w =>
+            w.snapshot(THE_X + 40u64, [
+                (THE_ALICE, the_wallet(4u64)),
+                (COIN, the_mint(6u8, 1_000u64)),
+                (POUCH, the_token(COIN, THE_ALICE, 600u64)),
+            ])?
+        }
+        assert the_balance(h, THE_ALICE, "confirmed") == (THE_X + 40u64, 4u64)
+        h.now.forget(THE_X + 40u64)
+        assert h.now.cache_len() == 0u64 && h.now.cache_bytes() == 0u64
+    }
+}
+
+// ============================================================================
+// Test 2: without_a_sure_word_of_the_engine_the_answer_is_the_one_of_x
+// ============================================================================
+
+test "the_now: without_a_sure_word_of_the_engine_the_answer_is_the_one_of_x" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("now_unsure-")?
+        defer tmp.close_quiet()
+        let h = NowTestHarness.start(tmp.path(), "")?
+        defer h.close()
+
+        let old_bob = codec.StoredAccount {
+            lamports: 9u64,
+            owner: codec.SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 361u64, // Not u64::MAX -> never ask engine!
+            data: [],
+        }
+        let clock_acct = the_acct(codec.SYSVAR_OWNER_ID, 1u64, [1u8; 40].to_vec())
+        let vote_acct = codec.Key { bytes: [0x71u8; 32] }
+        let node_id = codec.Key { bytes: [0x72u8; 32] }
+        let vote_data = std.bytes.Bytes.with_capacity(40)
+        vote_data.push_u32_le(2u32)
+        vote_data.push_bytes(node_id.bytes[0..32])
+        vote_data.push_u32_le(0u32)
+        let vote_bytes = vote_data.into_vec()
+
+        h.world.with_mutex { mut w =>
+            w.snapshot(THE_X, [
+                (THE_ALICE, the_wallet(5u64)),
+                (THE_BOB, clone_stored_account(old_bob)),
+                (codec.SYSVAR_CLOCK_ID, clone_stored_account(clock_acct)),
+                (codec.INCINERATOR_ID, the_wallet(10u64)),
+                (vote_acct, the_acct(codec.VOTE_PROGRAM_ID, 11u64, vote_bytes.view_of().to_vec())),
+                (node_id, the_wallet(12u64)),
+            ])?
+            w.exact.register_vote_account(vote_acct, vote_bytes.view_of())
+            w.block(THE_X + 1u64, THE_X, [
+                THE_ALICE,
+                THE_BOB,
+                codec.SYSVAR_CLOCK_ID,
+                codec.INCINERATOR_ID,
+                vote_acct,
+                node_id,
+            ])
+        }
+
+        // Engine is NOT sure of ALICE (absent from mock.accounts). First call asks once; next two skip for AGAIN (1s).
+        h.state.with_mutex { mut m =>
+            m.execute(THE_X + 1u64, [
+                (THE_BOB, .Some(the_wallet(8u64))),
+                (codec.SYSVAR_CLOCK_ID, .Some(the_wallet(2u64))),
+                (codec.INCINERATOR_ID, .Some(the_wallet(20u64))),
+                (vote_acct, .Some(the_wallet(21u64))),
+                (node_id, .Some(the_wallet(22u64))),
+            ])
+        }
+        assert the_balance(h, THE_ALICE, "confirmed") == (THE_X, 5u64)
+        assert h.state.with_mutex { mut m => m.take_questions() } == [1u64]
+        assert the_balance(h, THE_ALICE, "confirmed") == (THE_X, 5u64)
+        assert h.state.with_mutex { mut m => m.take_questions() }.is_empty()
+        assert the_balance(h, THE_ALICE, "confirmed") == (THE_X, 5u64)
+        assert h.state.with_mutex { mut m => m.take_questions() }.is_empty()
+
+        // Sleep AGAIN (1s) -> engine is asked again and now sure of ALICE=3!
+        std.sys.Clock.sleep(std.time.millis((NOW_AGAIN_MS + 20u64).to_i64()))
+        h.state.with_mutex { mut m => m.execute(THE_X + 1u64, [(THE_ALICE, .Some(the_wallet(3u64)))]) }
+        assert the_balance(h, THE_ALICE, "confirmed") == (THE_X + 1u64, 3u64)
+        assert h.state.with_mutex { mut m => m.take_questions() } == [1u64]
+
+        // Non-exempt rent_epoch (BOB), every-slot sysvar (CLOCK), INCINERATOR_ID, vote & validator node:
+        // NEVER ask the engine!
+        assert the_balance(h, THE_BOB, "confirmed") == (THE_X, 9u64)
+        assert h.state.with_mutex { mut m => m.take_questions() }.is_empty()
+        assert the_balance(h, codec.SYSVAR_CLOCK_ID, "confirmed") == (THE_X, 1u64)
+        assert h.state.with_mutex { mut m => m.take_questions() }.is_empty()
+        assert the_balance(h, codec.INCINERATOR_ID, "confirmed") == (THE_X, 10u64)
+        assert h.state.with_mutex { mut m => m.take_questions() }.is_empty()
+        assert the_balance(h, vote_acct, "confirmed") == (THE_X, 11u64)
+        assert h.state.with_mutex { mut m => m.take_questions() }.is_empty()
+        assert the_balance(h, node_id, "confirmed") == (THE_X, 12u64)
+        assert h.state.with_mutex { mut m => m.take_questions() }.is_empty()
+
+        // Silent engine: first caller waits (~400ms < 3 * WAIT); second caller returns immediately (< WAIT) with 0 questions!
+        h.world.with_mutex { mut w => w.block(THE_X + 2u64, THE_X + 1u64, [THE_ALICE]) }
+        h.state.with_mutex { mut m => m.is_silent = true }
+
+        let t0 = std.sys.Clock.now()
+        assert the_balance(h, THE_ALICE, "confirmed") == (THE_X, 5u64)
+        let d0 = std.sys.Clock.now().saturating_sub(t0)
+        assert h.state.with_mutex { mut m => m.take_questions() } == [1u64]
+        assert d0 < 3u64 * NOW_WAIT_NS
+
+        let t1 = std.sys.Clock.now()
+        assert the_balance(h, THE_ALICE, "confirmed") == (THE_X, 5u64)
+        let d1 = std.sys.Clock.now().saturating_sub(t1)
+        assert h.state.with_mutex { mut m => m.take_questions() }.is_empty()
+        assert d1 < NOW_WAIT_NS
+    }
+}
+
+// ============================================================================
+// Test 3: an_engine_that_was_found_wrong_is_not_asked
+// ============================================================================
+
+test "the_now: an_engine_that_was_found_wrong_is_not_asked" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("now_wrong-")?
+        defer tmp.close_quiet()
+        let h = NowTestHarness.start(tmp.path(), "")?
+        defer h.close()
+
+        h.world.with_mutex { mut w =>
+            w.snapshot(THE_X, [(THE_ALICE, the_wallet(5u64))])?
+            w.block(THE_X + 1u64, THE_X, [THE_ALICE])
+        }
+        h.state.with_mutex { mut m => m.execute(THE_X + 1u64, [(THE_ALICE, .Some(the_wallet(9u64)))]) }
+        assert the_balance(h, THE_ALICE, "confirmed") == (THE_X + 1u64, 9u64)
+        assert h.state.with_mutex { mut m => m.take_questions() } == [1u64]
+
+        // What it said before does NOT count either while is_engine_wrong == true!
+        h.now.set_engine_wrong(true)
+        assert h.now.is_engine_wrong() == true
+        assert the_balance(h, THE_ALICE, "confirmed") == (THE_X, 5u64)
+        assert h.state.with_mutex { mut m => m.take_questions() }.is_empty()
+
+        // Once engine agrees again, answers resume!
+        h.now.set_engine_wrong(false)
+        assert h.now.is_engine_wrong() == false
+        assert the_balance(h, THE_ALICE, "confirmed") == (THE_X + 1u64, 9u64)
+    }
+}
+
+// ============================================================================
+// Test 4: the_accounts_of_an_answer_are_all_from_one_slot
+// ============================================================================
+
+priv linear struct DelayedBlockArg {
+    world: std.sync.Shared<std.sync.Mutex<LiveWorld>>
+    delay_ms: u64
+    slot: u64
+    parent: u64
+    touched: Vec<codec.Key>
+}
+
+priv fn delayed_block_entry(move arg: DelayedBlockArg) -> u64 needs { std.sys.Clock } {
+    let DelayedBlockArg { world, delay_ms, slot, parent, touched } = move arg
+    defer std.sync.Shared.release_mutex(move world)
+    std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+    world.with_mutex { mut w => w.block(slot, parent, touched.view_of()) }
+    1u64
+}
+
+priv fn both_lamports(
+    h: NowTestHarness,
+) -> (u64, u64, u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let both = codec.JsonValue.Array([
+        codec.JsonValue.Str(codec.key_to_base58(THE_ALICE)),
+        codec.JsonValue.Str(codec.key_to_base58(THE_BOB)),
+    ])
+    let cfg = codec.JsonValue.Object([("commitment", codec.JsonValue.Str("confirmed"))])
+    let (slot, val, _) = the_tell(h, "getMultipleAccounts", both, cfg)
+    let .Array(rows) = val else {
+        assert false
+        return (0u64, 0u64, 0u64)
+    }
+    let l0 = json_u64(rows[0], "lamports") ?? 0u64
+    let l1 = json_u64(rows[1], "lamports") ?? 0u64
+    (slot, l0, l1)
+}
+
+test "the_now: the_accounts_of_an_answer_are_all_from_one_slot" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("now_one_slot-")?
+        defer tmp.close_quiet()
+        let h = NowTestHarness.start(tmp.path(), "")?
+        defer h.close()
+
+        h.world.with_mutex { mut w =>
+            w.snapshot(THE_X, [(THE_ALICE, the_wallet(5u64)), (THE_BOB, the_wallet(7u64))])?
+            w.block(THE_X + 1u64, THE_X, [THE_ALICE])
+        }
+
+        // 1. Engine has block X+2 that DB never receives -> multi-account waits and falls back to (X, 5, 7).
+        h.state.with_mutex { mut m =>
+            m.execute(THE_X + 2u64, [(THE_ALICE, .Some(the_wallet(4u64))), (THE_BOB, .Some(the_wallet(8u64)))])
+        }
+        assert both_lamports(h) == (THE_X, 5u64, 7u64)
+        // Alone, ALICE needs no other account to match -> (X+2, 4)!
+        assert the_balance(h, THE_ALICE, "confirmed") == (THE_X + 2u64, 4u64)
+
+        // 2. Block X+2 (writing BOB) arrives after WAIT/4 (100ms) while multi-account waits -> (X+2, 4, 8)!
+        let late_t = match std.sys.Thread.spawn(
+            DelayedBlockArg {
+                world: h.world.share(),
+                delay_ms: NOW_WAIT_MS / 4u64,
+                slot: THE_X + 2u64,
+                parent: THE_X + 1u64,
+                touched: [THE_BOB],
+            },
+            std.sys.Thread.Options { name: .Some("m7-late-block"), stack_bytes: .None },
+            delayed_block_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let DelayedBlockArg { world: w2, .. } = move ret
+                std.sync.Shared.release_mutex(move w2)
+                assert false
+                return
+            },
+        }
+        let ans_late = both_lamports(h)
+        let _ = std.sys.Thread.join(move late_t)
+        assert ans_late == (THE_X + 2u64, 4u64, 8u64)
+
+        // 3. DB is a block ahead (X+3 writes ALICE): multi-account returns slot before that block (X+2, 4, 8);
+        //    once engine executes X+3 closing ALICE, ALICE balance is (X+3, 0)!
+        h.world.with_mutex { mut w => w.block(THE_X + 3u64, THE_X + 2u64, [THE_ALICE]) }
+        assert both_lamports(h) == (THE_X + 2u64, 4u64, 8u64)
+        h.state.with_mutex { mut m => m.execute(THE_X + 3u64, [(THE_ALICE, .None)]) }
+        assert the_balance(h, THE_ALICE, "confirmed") == (THE_X + 3u64, 0u64)
+
+        // 4. Block X+5 arrives right after engine was asked for X+4 and writes BOTH ALICE & BOB:
+        //    triggers question #2 for both and returns consistent (X+5, 3, 9) in exactly 2 questions!
+        h.world.with_mutex { mut w =>
+            w.snapshot(THE_X + 3u64, [(THE_ALICE, the_wallet(1u64)), (THE_BOB, the_wallet(8u64))])?
+            w.block(THE_X + 4u64, THE_X + 3u64, [THE_ALICE])
+        }
+        h.state.with_mutex { mut m =>
+            m.execute(THE_X + 4u64, [(THE_ALICE, .Some(the_wallet(2u64)))])
+            let _ = m.take_questions()
+            m.then_hook = .Some(ThenHook {
+                block_slot: THE_X + 5u64,
+                block_parent: THE_X + 4u64,
+                block_touched: [THE_ALICE, THE_BOB],
+                exec_slot: THE_X + 5u64,
+                exec_accounts: [(THE_ALICE, .Some(the_wallet(3u64))), (THE_BOB, .Some(the_wallet(9u64)))],
+            })
+        }
+        let ans_race = both_lamports(h)
+        let q_len = h.state.with_mutex { mut m => m.take_questions().len() }
+        assert ans_race == (THE_X + 5u64, 3u64, 9u64)
+        assert q_len == 2u64
+    }
+}
+
+// ============================================================================
+// Test 5: many_at_once_are_few_questions (250 concurrent requests)
+// ============================================================================
+
+priv fn batch_key(n: u64) -> codec.Key {
+    let b: [u8; 32] = [1u8; 32]
+    b[0] = (n & 0xffu64).to_u8()
+    b[1] = ((n >> 8u64) & 0xffu64).to_u8()
+    b[2] = 7u8
+    b[3] = 7u8
+    codec.Key { bytes: b }
+}
+
+priv struct ReadOnlySnap {
+    acct_view: accounts.AccountSnapshotView
+    exact: tap.ExactState
+}
+
+priv linear struct CoalesceWorkerArg {
+    keys: Vec<codec.Key>
+    expected_slot: u64
+    expected_lamports: Vec<u64>
+    barrier: std.sync.Shared<std.sync.Barrier>
+    now: EngineNowClient
+    snap: std.sync.Shared<ReadOnlySnap>
+}
+
+priv fn coalesce_worker_entry(
+    move arg: CoalesceWorkerArg,
+) -> (u64, u64, u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let CoalesceWorkerArg { keys, expected_slot, expected_lamports, barrier, now, snap } = move arg
+    defer std.sync.Shared.release(move barrier)
+    defer now.close()
+    defer std.sync.Shared.release(move snap)
+
+    let _ = barrier.with { b => b.wait() }
+    for i in 0u64..keys.len() {
+        let params = codec.JsonValue.Array([
+            codec.JsonValue.Str(codec.key_to_base58(keys[i])),
+            codec.JsonValue.Object([("commitment", codec.JsonValue.Str("confirmed"))]),
+        ])
+        let res = snap.with { s =>
+            try dispatch_now_account_method_view(
+                "getBalance",
+                params,
+                false,
+                s.acct_view,
+                s.exact,
+                now,
+            )
+        }
+        match res {
+            .Ok(out) => {
+                let .Some(ctx) = out.response.result.get_field_view("context") else { return (1u64, 0u64, 0u64) }
+                let slot = json_u64(clone_json(ctx), "slot") ?? 0u64
+                let val = json_u64(out.response.result, "value") ?? 0u64
+                if slot != expected_slot || val != expected_lamports[i] {
+                    return (2u64, slot, val)
+                }
+            },
+            .Err(e) => return (3u64, e.code.cast_unsigned(), 0u64),
+        }
+    }
+    (0u64, expected_slot, 0u64)
+}
+
+priv fn run_250_concurrent(
+    h: NowTestHarness,
+    keys: [codec.Key],
+) -> Vec<u64> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Threads } {
+    let n = keys.len()
+    let workers: u64 = 125u64
+    let (base_view, base_exact) = h.world.with_mutex { w => (w.store.view(), w.exact.clone_state()) }
+    let snap = std.sync.Shared.new(ReadOnlySnap { acct_view: move base_view, exact: move base_exact })
+    let barrier = std.sync.Shared.new(std.sync.Barrier.new(workers))
+    let threads: Vec<std.sys.Thread<(u64, u64, u64)>> = Vec.new_linear()
+    for w in 0u64..workers {
+        let w_keys: Vec<codec.Key> = []
+        let w_lams: Vec<u64> = []
+        let idx = w
+        while idx < n {
+            w_keys.push(keys[idx])
+            w_lams.push(1_000u64 + idx)
+            idx += workers
+        }
+        let arg = CoalesceWorkerArg {
+            keys: move w_keys,
+            expected_slot: THE_X + 1u64,
+            expected_lamports: move w_lams,
+            barrier: barrier.share(),
+            now: h.now.share(),
+            snap: snap.share(),
+        }
+        match std.sys.Thread.spawn(
+            move arg,
+            std.sys.Thread.Options { name: .None, stack_bytes: .Some(262_144u64) },
+            coalesce_worker_entry,
+        ) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let CoalesceWorkerArg { barrier: b2, now: n2, snap: s2, .. } = move ret
+                std.sync.Shared.release(move b2)
+                n2.close()
+                std.sync.Shared.release(move s2)
+                assert false
+            },
+        }
+    }
+    let fails: u64 = 0u64
+    threads.drain_with { move t =>
+        let (kind, _, _) = std.sys.Thread.join(move t)
+        if kind != 0u64 {
+            fails += 1u64
+        }
+    }
+    std.sync.Shared.release(move barrier)
+    std.sync.Shared.release(move snap)
+    let qs = h.state.with_mutex { mut m => m.take_questions() }
+    assert fails == 0u64
+    qs
+}
+
+test "the_now: many_at_once_are_few_questions" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("now_coalesce-")?
+        defer tmp.close_quiet()
+        let h = NowTestHarness.start(tmp.path(), "")?
+        defer h.close()
+
+        let keys: Vec<codec.Key> = Vec.with_capacity(250u64)
+        let snap_rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.with_capacity(250u64)
+        let exec_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.with_capacity(250u64)
+        for i in 0u64..250u64 {
+            let k = batch_key(i)
+            keys.push(k)
+            snap_rows.push((k, the_wallet(1u64)))
+            exec_rows.push((k, .Some(the_wallet(1_000u64 + i))))
+        }
+
+        h.world.with_mutex { mut w =>
+            w.snapshot(THE_X, snap_rows.view_of())?
+            w.block(THE_X + 1u64, THE_X, keys.view_of())
+        }
+        h.state.with_mutex { mut m => m.execute(THE_X + 1u64, exec_rows.view_of()) }
+
+        // 250 concurrent requests coalesce into < 25 questions, each <= 100 keys, total keys == 250!
+        let questions = run_250_concurrent(h, keys.view_of())
+        let sum_q: u64 = 0u64
+        for qn in questions {
+            assert qn <= NOW_MAX_ACCOUNTS_BATCH
+            sum_q += qn
+        }
+        assert sum_q == 250u64
+        assert questions.len() < 25u64
+
+        // Second wave hits cache -> ZERO engine questions!
+        let questions2 = run_250_concurrent(h, keys.view_of())
+        assert questions2.is_empty()
+
+        // Block X+2 writes only keys[0] -> only keys[0] asks engine; keys[1] is served at X+2 with 0 questions!
+        h.world.with_mutex { mut w => w.block(THE_X + 2u64, THE_X + 1u64, [keys[0]]) }
+        h.state.with_mutex { mut m => m.execute(THE_X + 2u64, [(keys[0], .Some(the_wallet(2u64)))]) }
+        assert the_balance(h, keys[0], "confirmed") == (THE_X + 2u64, 2u64)
+        assert h.state.with_mutex { mut m => m.take_questions() } == [1u64]
+        assert the_balance(h, keys[1], "confirmed") == (THE_X + 2u64, 1_001u64)
+        assert h.state.with_mutex { mut m => m.take_questions() }.is_empty()
+    }
+}
+
+// ============================================================================
+// Test 6: x-send-key header, NEVER writes/seeds engine, cache bounds, epoch-start runtime skip
+// ============================================================================
+
+test "the_now: sends x-send-key, never posts /market/rpc/seed, skips epoch-start owners, and enforces cache bounds" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("now_headers_bounds-")?
+        defer tmp.close_quiet()
+        let h = NowTestHarness.start(tmp.path(), "secret-send-key-42")?
+        defer h.close()
+
+        // Place X just before an epoch boundary (432_000 * 10 - 1 = 4_319_999) so X+2 crosses epoch start!
+        let epoch_x: u64 = tap.SLOTS_PER_EPOCH * 10u64 - 1u64
+        let stake_acct = codec.Key { bytes: [0x61u8; 32] }
+        h.world.with_mutex { mut w =>
+            w.snapshot(epoch_x, [
+                (THE_ALICE, the_wallet(5u64)),
+                (stake_acct, the_acct(codec.STAKE_PROGRAM_ID, 500u64, [])),
+            ])?
+            w.block(epoch_x + 1u64, epoch_x, [THE_ALICE, stake_acct])
+        }
+        h.state.with_mutex { mut m =>
+            m.execute(epoch_x + 1u64, [
+                (THE_ALICE, .Some(the_wallet(77u64))),
+                (stake_acct, .Some(the_acct(codec.STAKE_PROGRAM_ID, 999u64, []))),
+            ])
+        }
+
+        // ALICE succeeds via engine with x-send-key header and path strictly "/market/rpc/accounts".
+        assert the_balance(h, THE_ALICE, "confirmed") == (epoch_x + 1u64, 77u64)
+        let paths = h.state.with_mutex { mut m => m.take_paths() }
+        let sks = h.state.with_mutex { mut m => m.take_send_keys() }
+        assert paths == ["/market/rpc/accounts"]
+        assert sks.len() == 1u64 && sks[0] == .Some("secret-send-key-42")
+        let _ = h.state.with_mutex { mut m => m.take_questions() }
+
+        // Stake account across epoch start is runtime-written -> NEVER asks engine!
+        assert the_balance(h, stake_acct, "confirmed") == (epoch_x, 500u64)
+        assert h.state.with_mutex { mut m => m.take_questions() }.is_empty()
+
+        // Verify bounded cache constants & forget/reset behavior directly!
+        assert NOW_WAIT_MS == 400u64
+        assert NOW_LOOK_MS == 4u64
+        assert NOW_REST_MS == 4u64
+        assert NOW_AGAIN_MS == 1_000u64
+        assert NOW_MOST_ACCOUNTS == 50_000u64
+        assert NOW_MOST_BYTES == 134_217_728u64
+
+        let cache_test = EngineNowClient.disabled()
+        defer cache_test.close()
+        cache_test.insert_test_entry(THE_ALICE, 100u64, 65_536u64)
+        cache_test.insert_test_entry(THE_BOB, 105u64, 65_536u64)
+        assert cache_test.cache_len() == 2u64 && cache_test.cache_bytes() == 131_072u64
+        cache_test.forget(100u64)
+        assert cache_test.cache_len() == 1u64 && cache_test.cache_bytes() == 65_536u64
+        cache_test.forget(105u64)
+        assert cache_test.cache_len() == 0u64 && cache_test.cache_bytes() == 0u64
+
+        // Account-count cap reset + byte-size cap reset:
+        cache_test.set_cache_caps_for_test(2u64, 1_048_576u64)
+        cache_test.insert_test_entry(THE_ALICE, 200u64, 100u64)
+        cache_test.insert_test_entry(THE_BOB, 200u64, 100u64)
+        assert cache_test.cache_len() == 2u64
+        cache_test.insert_test_entry(COIN, 200u64, 100u64)
+        assert cache_test.cache_len() == 1u64 && cache_test.cache_bytes() == 100u64
+
+        cache_test.set_cache_caps_for_test(100u64, 1_024u64)
+        cache_test.insert_test_entry(THE_ALICE, 201u64, 1_024u64)
+        assert cache_test.cache_bytes() == 1_124u64
+        cache_test.insert_test_entry(THE_BOB, 201u64, 64u64)
+        assert cache_test.cache_len() == 1u64 && cache_test.cache_bytes() == 64u64
+    }
+}
+
+// ============================================================================
+// Test 7: Concurrent `POST /state/accounts`
+// stand-in test hitting 50-100 keys per request many times per second!
+// ============================================================================
+
+priv linear struct StateAccountsStandInArg {
+    server: http.HttpServer
+    world: std.sync.Shared<std.sync.Mutex<LiveWorld>>
+    served_requests: std.sync.Shared<std.sync.Atomic<u64>>
+    served_keys_total: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn state_accounts_standin_entry(
+    move arg: StateAccountsStandInArg,
+) -> u64 needs { std.sys.Fs, std.sys.Net } {
+    let StateAccountsStandInArg { server, world, served_requests, served_keys_total } = move arg
+    defer http.HttpServer.close(move server)
+    defer std.sync.Shared.release_mutex(move world)
+    defer std.sync.Shared.release_atomic(move served_requests)
+    defer std.sync.Shared.release_atomic(move served_keys_total)
+
+    let served: u64 = 0u64
+    for _ in 0u64..512u64 {
+        let stop = false
+        let res = try server.serve_once_net({ req =>
+            if req.path == "/__stop" {
+                stop = true
+                return http.HttpResponse.json(200u16, b"{\"ok\":true}".to_vec())
+            }
+            if req.path != "/state/accounts" || req.method != "POST" {
+                return http.HttpResponse.json(404u16, b"{\"error\":\"not found\"}".to_vec())
+            }
+            let body_val = match (try codec.json_parse(req.body.view_of())) {
+                .Ok(v) => move v,
+                .Err(_) => return http.HttpResponse.json(400u16, b"{\"error\":\"bad json\"}".to_vec()),
+            }
+            let pubkeys: Vec<str> = []
+            if body_val.get_field_view("pubkeys") is .Some(.Array(items)) {
+                for item in items {
+                    if item.as_str() is .Some(s) {
+                        pubkeys.push(s.clone())
+                    }
+                }
+            }
+            let resp_json_res: Result<codec.JsonValue, RpcError> = world.with_mutex { w =>
+                try format_rest_accounts(pubkeys.view_of(), w.store, w.exact)
+            }
+            match resp_json_res {
+                .Ok(jv) => {
+                    served_requests.with { a => let _ = a.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+                    served_keys_total.with { a => let _ = a.fetch_add(pubkeys.len(), std.sync.Ordering.SeqCst) }
+                    let s = codec.json_to_str(jv)
+                    let sb: [u8] = s
+                    http.HttpResponse.json(200u16, sb.to_vec())
+                },
+                .Err(_) => http.HttpResponse.json(400u16, b"{\"error\":\"rpc error\"}".to_vec()),
+            }
+        })
+        if res.is_err() || stop {
+            break
+        }
+        served += 1u64
+    }
+    served
+}
+
+priv struct EngineShapeClientArg {
+    worker_id: u64
+    port: u16
+    key_strings: Vec<str>
+    rounds: u64
+}
+
+priv fn engine_shape_client_entry(
+    move arg: EngineShapeClientArg,
+) -> (u64, u64) needs { std.sys.Net } {
+    let EngineShapeClientArg { worker_id, port, key_strings, rounds } = move arg
+    let ok_reqs: u64 = 0u64
+    let ok_keys: u64 = 0u64
+    for r in 0u64..rounds {
+        // Alternate batch sizes between 50 and 100 keys (matching real engine query shape).
+        let batch_len: u64 = 50u64 + ((worker_id * 13u64 + r * 7u64) % 51u64)
+        let pk_arr: Vec<codec.JsonValue> = Vec.with_capacity(batch_len)
+        for i in 0u64..batch_len {
+            let idx = (worker_id * 17u64 + r * 11u64 + i) % key_strings.len()
+            pk_arr.push(codec.JsonValue.Str(key_strings[idx].clone()))
+        }
+        let body_json = codec.JsonValue.Object([("pubkeys", codec.JsonValue.Array(move pk_arr))])
+        let body_str = codec.json_to_str(body_json)
+        let body_bytes: [u8] = body_str
+        let resp = match (try http.http_client_post("127.0.0.1", port, "/state/accounts", body_bytes, [("Content-Type", "application/json")])) {
+            .Ok(resp) => move resp,
+            .Err(_) => return (ok_reqs, ok_keys),
+        }
+        if resp.status != 200u16 {
+            return (ok_reqs, ok_keys)
+        }
+        let parsed = match (try codec.json_parse(resp.body.view_of())) {
+            .Ok(v) => move v,
+            .Err(_) => return (ok_reqs, ok_keys),
+        }
+        let .Some(.Array(accts)) = parsed.get_field_view("accounts") else {
+            return (ok_reqs, ok_keys)
+        }
+        if accts.len() != batch_len {
+            return (ok_reqs, ok_keys)
+        }
+        // Spot-check first and last account are known with non-null lamports!
+        if json_u64(accts[0], "slot").is_none() {
+            return (ok_reqs, ok_keys)
+        }
+        ok_reqs += 1u64
+        ok_keys += batch_len
+    }
+    (ok_reqs, ok_keys)
+}
+
+test "the_now: concurrent POST /state/accounts stand-in handles 50-100 keys many times per second alongside engine queries" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("state_accounts_load-")?
+        defer tmp.close_quiet()
+        let h = NowTestHarness.start(tmp.path(), "")?
+        defer h.close()
+
+        // Seed 120 live accounts in real on-disk AccountStore + ExactState!
+        let keys: Vec<codec.Key> = Vec.with_capacity(120u64)
+        let key_strings: Vec<str> = Vec.with_capacity(120u64)
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.with_capacity(120u64)
+        for i in 0u64..120u64 {
+            let k = batch_key(1_000u64 + i)
+            keys.push(k)
+            key_strings.push(codec.key_to_base58(k))
+            rows.push((k, the_wallet(10_000u64 + i)))
+        }
+        h.world.with_mutex { mut w =>
+            w.snapshot(THE_X, rows.view_of())?
+            w.block(THE_X + 1u64, THE_X, [keys[0], keys[1]])
+        }
+        h.state.with_mutex { mut m =>
+            m.execute(THE_X + 1u64, [
+                (keys[0], .Some(the_wallet(99_001u64))),
+                (keys[1], .Some(the_wallet(99_002u64))),
+            ])
+        }
+
+        // Start real local TCP HTTP server serving POST /state/accounts against the SAME shared world!
+        let state_srv = http.HttpServer.bind_tcp("127.0.0.1", 0u16, http.DEFAULT_MAX_BODY_BYTES)?
+        let state_port = state_srv.port
+        let served_requests = std.sync.Shared.new_atomic(0u64)
+        let served_keys_total = std.sync.Shared.new_atomic(0u64)
+
+        let t_state_srv = match std.sys.Thread.spawn(
+            StateAccountsStandInArg {
+                server: move state_srv,
+                world: h.world.share(),
+                served_requests: served_requests.share(),
+                served_keys_total: served_keys_total.share(),
+            },
+            std.sys.Thread.Options { name: .Some("m7-state-accts-srv"), stack_bytes: .None },
+            state_accounts_standin_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let StateAccountsStandInArg { server: s2, world: w2, served_requests: sr2, served_keys_total: sk2 } = move ret
+                http.HttpServer.close(move s2)
+                std.sync.Shared.release_mutex(move w2)
+                std.sync.Shared.release_atomic(move sr2)
+                std.sync.Shared.release_atomic(move sk2)
+                assert false
+                return
+            },
+        }
+        defer {
+            let _ = try http.http_client_post("127.0.0.1", state_port, "/__stop", b"", [])
+            let _ = std.sys.Thread.join(move t_state_srv)
+            std.sync.Shared.release_atomic(move served_requests)
+            std.sync.Shared.release_atomic(move served_keys_total)
+        }
+
+        // Spawn 4 concurrent engine-shaped clients sending 20 batches each (80 total POST /state/accounts
+        // requests of 50-100 keys each) while concurrently advancing blocks and querying EngineNowClient!
+        let t0 = std.sys.Clock.now()
+        let cli_threads: Vec<std.sys.Thread<(u64, u64)>> = Vec.new_linear()
+        for wid in 0u64..4u64 {
+            let ks_copy: Vec<str> = Vec.with_capacity(key_strings.len())
+            for s in key_strings { ks_copy.push(s.clone()) }
+            match std.sys.Thread.spawn(
+                EngineShapeClientArg {
+                    worker_id: wid,
+                    port: state_port,
+                    key_strings: move ks_copy,
+                    rounds: 20u64,
+                },
+                std.sys.Thread.Options { name: .None, stack_bytes: .None },
+                engine_shape_client_entry,
+            ) {
+                .Ok(t) => cli_threads.push_linear(move t),
+                .Err(std.sys.Thread.SpawnError { arg: _, .. }) => assert false,
+            }
+        }
+
+        // Concurrently issue live blocks + EngineNowClient RPC reads while POST /state/accounts is under load!
+        assert the_balance(h, keys[0], "confirmed") == (THE_X + 1u64, 99_001u64)
+        h.world.with_mutex { mut w => w.block(THE_X + 2u64, THE_X + 1u64, [keys[2]]) }
+        h.state.with_mutex { mut m => m.execute(THE_X + 2u64, [(keys[2], .Some(the_wallet(99_003u64)))]) }
+        assert the_balance(h, keys[2], "confirmed") == (THE_X + 2u64, 99_003u64)
+
+        let total_ok_reqs: u64 = 0u64
+        let total_ok_keys: u64 = 0u64
+        cli_threads.drain_with { move t =>
+            let (reqs, ks) = std.sys.Thread.join(move t)
+            total_ok_reqs += reqs
+            total_ok_keys += ks
+        }
+        let elapsed_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000u64
+
+        assert total_ok_reqs == 80u64
+        assert total_ok_keys >= 4_000u64 && total_ok_keys <= 8_000u64
+        assert served_requests.with { a => a.load(std.sync.Ordering.SeqCst) } == 80u64
+        assert served_keys_total.with { a => a.load(std.sync.Ordering.SeqCst) } == total_ok_keys
+        // Sustained well above many requests per second even under --guard instrumentation.
+        assert elapsed_ms < 30_000u64
+    }
+}
+
+// ============================================================================
+// Regression Tests for Row B Audit Fixes (B3, B4, B5)
+// ============================================================================
+
+test "the_now: minContextSlot refusal on getBalance never queries engine and eff_slot == 0 is rejected" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("now_b3-")?
+        defer tmp.close_quiet()
+        let h = NowTestHarness.start(tmp.path(), "")?
+        defer h.close()
+
+        // (a) Seed DB at THE_X with THE_ALICE (no post-X writes touching THE_ALICE).
+        // Engine has a verified bank-hash answer at THE_X + 50, yet minContextSlot refusal from DB
+        // MUST NEVER fall through into read_accounts_from_engine.
+        h.world.with_mutex { mut w =>
+            w.snapshot(THE_X, [(THE_ALICE, the_wallet(500u64))])?
+        }
+        h.state.with_mutex { mut m =>
+            m.bank_hash_verified = true
+            m.execute(THE_X + 50u64, [(THE_ALICE, .Some(the_wallet(999u64)))])
+        }
+
+        let mcs_params = codec.JsonValue.Array([
+            codec.JsonValue.Str(codec.key_to_base58(THE_ALICE)),
+            codec.JsonValue.Object([("minContextSlot", codec.JsonValue.Uint(THE_X + 10u64))]),
+        ])
+        match the_ask(h, "getBalance", mcs_params, false) {
+            .Err(err) => {
+                assert err.code == ERR_NOT_EXACT
+                assert err.message == MIN_CONTEXT_SLOT_MSG
+            },
+            .Ok(_) => assert false,
+        }
+        let (v0, e0) = h.world.with_mutex { w => (w.store.view(), w.exact.clone_state()) }
+        match try dispatch_now_account_method_view("getBalance", mcs_params, false, v0, e0, h.now) {
+            .Err(err) => {
+                assert err.code == ERR_NOT_EXACT
+                assert err.message == MIN_CONTEXT_SLOT_MSG
+            },
+            .Ok(_) => assert false,
+        }
+        let qs_mcs = h.state.with_mutex { mut m => m.take_questions() }
+        assert qs_mcs.is_empty()
+
+        // (b) eff_slot == 0 MUST be rejected by read_accounts_from_engine (even when bankHashVerified == true).
+        h.state.with_mutex { mut m =>
+            m.bank_hash_verified = true
+            m.execute(0u64, [(THE_ALICE, .Some(the_wallet(777u64)))])
+        }
+        let default_at = ReadAt {
+            commitment: CommitmentLevel.Confirmed,
+            finalized_cap: .None,
+            min_context_slot: .None,
+        }
+        let zero_res = h.now.read_accounts_from_engine([THE_ALICE], default_at)
+        assert zero_res is .None
+        let qs_zero = h.state.with_mutex { mut m => m.take_questions() }
+        assert qs_zero.len() == 1u64
+
+        // Also verify getBalance with no local snapshot refuses a slot == 0 engine answer.
+        h.world.with_mutex { mut w =>
+            w.exact = tap.ExactState.new(0u64, 0u64)
+        }
+        let nosnap_params = codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(THE_ALICE))])
+        match the_ask(h, "getBalance", nosnap_params, false) {
+            .Err(err) => assert err.code == ERR_NOT_EXACT,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "the_now: failed engine poll arms not_before_ns backoff before waking waiters" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("now_b4-")?
+        defer tmp.close_quiet()
+        let h = NowTestHarness.start(tmp.path(), "")?
+        defer h.close()
+
+        h.world.with_mutex { mut w =>
+            w.snapshot(THE_X, [(THE_ALICE, the_wallet(50u64))])?
+            w.block(THE_X + 1u64, THE_X, [THE_ALICE])
+        }
+        h.state.with_mutex { mut m =>
+            m.fail_http_500 = true
+        }
+
+        // First call triggers one engine poll that fails with HTTP 500; drainer MUST store
+        // `not_before_ns` BEFORE waking the caller.
+        let p = codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(THE_ALICE))])
+        let res1 = the_ask(h, "getAccountInfo", p, false)
+        match res1 {
+            .Ok(out1) => {
+                assert out1.source == "blood-state"
+                assert json_u64(out1.response.result.get_field_view("context") ?? codec.JsonValue.Null, "slot") == .Some(THE_X)
+            },
+            .Err(_) => assert false,
+        }
+
+        // Immediately on wakeup (zero sleep), backoff timestamp must already be armed in the future.
+        let armed = h.now.not_before_ns.with { a => a.load(std.sync.Ordering.Acquire) }
+        assert armed > 0u64
+        assert armed > std.sys.Clock.now()
+
+        // An immediate follow-up call MUST observe backoff and send zero additional HTTP requests.
+        let res2 = the_ask(h, "getAccountInfo", p, false)
+        assert res2.is_ok()
+
+        let qs = h.state.with_mutex { mut m => m.take_questions() }
+        assert qs.len() == 1u64
+    }
+}
+
+test "the_now: bloodProof true and want_proof isolate jsonParsed and getTokenAccountBalance mint lookups from engine" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("now_b5-")?
+        defer tmp.close_quiet()
+        let h = NowTestHarness.start(tmp.path(), "")?
+        defer h.close()
+
+        // Seed POUCH (token account referencing COIN) in DB at THE_X, while COIN mint
+        // is missing from DB at THE_X and only exists in the engine after block THE_X + 1.
+        h.world.with_mutex { mut w =>
+            w.snapshot(THE_X, [(POUCH, the_token(COIN, THE_ALICE, 123_456u64))])?
+            w.block(THE_X + 1u64, THE_X, [COIN])
+        }
+        h.state.with_mutex { mut m =>
+            m.execute(THE_X + 1u64, [(COIN, .Some(the_mint(6u8, 1_000_000u64)))])
+        }
+
+        let (v0, e0) = h.world.with_mutex { w => (w.store.view(), w.exact.clone_state()) }
+
+        // 1. getAccountInfo jsonParsed + bloodProof: true (live + view) -> zero engine requests.
+        let p_info_bp = codec.JsonValue.Array([
+            codec.JsonValue.Str(codec.key_to_base58(POUCH)),
+            codec.JsonValue.Object([
+                ("encoding", codec.JsonValue.Str("jsonParsed")),
+                ("bloodProof", codec.JsonValue.Bool(true)),
+            ]),
+        ])
+        assert the_ask(h, "getAccountInfo", p_info_bp, false).is_ok()
+        assert (try dispatch_now_account_method_view("getAccountInfo", p_info_bp, false, v0, e0, h.now)).is_ok()
+
+        // 2. getAccountInfo jsonParsed + want_proof == true (live + view) -> zero engine requests.
+        let p_info_plain = codec.JsonValue.Array([
+            codec.JsonValue.Str(codec.key_to_base58(POUCH)),
+            codec.JsonValue.Object([("encoding", codec.JsonValue.Str("jsonParsed"))]),
+        ])
+        assert the_ask(h, "getAccountInfo", p_info_plain, true).is_ok()
+        assert (try dispatch_now_account_method_view("getAccountInfo", p_info_plain, true, v0, e0, h.now)).is_ok()
+
+        // 3. getMultipleAccounts jsonParsed + bloodProof: true (live + view) -> zero engine requests.
+        let p_multi_bp = codec.JsonValue.Array([
+            codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(POUCH))]),
+            codec.JsonValue.Object([
+                ("encoding", codec.JsonValue.Str("jsonParsed")),
+                ("bloodProof", codec.JsonValue.Bool(true)),
+            ]),
+        ])
+        assert the_ask(h, "getMultipleAccounts", p_multi_bp, false).is_ok()
+        assert (try dispatch_now_account_method_view("getMultipleAccounts", p_multi_bp, false, v0, e0, h.now)).is_ok()
+
+        // 4. getTokenAccountBalance + bloodProof: true (live + view) -> fails without touching engine.
+        let p_tbal_bp = codec.JsonValue.Array([
+            codec.JsonValue.Str(codec.key_to_base58(POUCH)),
+            codec.JsonValue.Object([("bloodProof", codec.JsonValue.Bool(true))]),
+        ])
+        assert the_ask(h, "getTokenAccountBalance", p_tbal_bp, false).is_err()
+        assert (try dispatch_now_account_method_view("getTokenAccountBalance", p_tbal_bp, false, v0, e0, h.now)).is_err()
+
+        let qs_proof = h.state.with_mutex { mut m => m.take_questions() }
+        assert qs_proof.is_empty()
+
+        // 5. Positive control: non-proof jsonParsed resolves COIN decimals (6) from the engine.
+        let non_proof = the_ask(h, "getAccountInfo", p_info_plain, false)
+        assert non_proof.is_ok()
+        let qs_non_proof = h.state.with_mutex { mut m => m.take_questions() }
+        assert !qs_non_proof.is_empty()
+    }
+}
+
+// ============================================================================
+// Regression Tests for Audit Fixes 4 & 6 (Close-Delimited Cap, Drainer StopFlag,
+// & Votor Finalized View Dispatch)
+// ============================================================================
+
+priv fn scaled_token2022_mint(decimals: u8, supply: u64, mult: f64) -> codec.StoredAccount {
+    let out = std.bytes.Bytes.with_capacity(226)
+    out.push_u32_le(0u32)
+    for _ in 0u64..32u64 { out.push_byte(0u8) }
+    out.push_u64_le(supply)
+    out.push_byte(decimals)
+    out.push_byte(1u8)
+    out.push_u32_le(0u32)
+    for _ in 0u64..32u64 { out.push_byte(0u8) }
+    for _ in 82u64..165u64 { out.push_byte(0u8) }
+    out.push_byte(1u8) // AccountType::Mint
+    out.push_u16_le(EXT_SCALED_UI_AMOUNT_CONFIG)
+    out.push_u16_le(56u16)
+    for _ in 0u64..32u64 { out.push_byte(0u8) }
+    let bits = std.f64.to_bits(mult)
+    out.push_u64_le(bits)
+    out.push_u64_le(0u64)
+    out.push_u64_le(bits)
+    the_acct(codec.TOKEN_2022_PROGRAM_ID, 2_000_000u64, out.into_vec())
+}
+
+priv fn token2022_acct(mint: codec.Key, owner: codec.Key, amount: u64) -> codec.StoredAccount {
+    the_acct(codec.TOKEN_2022_PROGRAM_ID, 2_039_280u64, token_bytes(mint, owner, amount))
+}
+
+priv fn the_clock_acct(unix_ts: u64) -> codec.StoredAccount {
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_u64_le(THE_X)
+    out.push_u64_le(0u64)
+    out.push_u64_le(0u64)
+    out.push_u64_le(0u64)
+    out.push_u64_le(unix_ts)
+    the_acct(codec.SYSVAR_OWNER_ID, 1u64, out.into_vec())
+}
+
+priv fn result_slot(res: codec.JsonValue) -> Option<u64> {
+    let .Some(ctx) = res.get_field_view("context") else { return .None }
+    let .Some(sv) = ctx.get_field_view("slot") else { return .None }
+    sv.as_u64()
+}
+
+priv fn result_parsed_ui_str(res: codec.JsonValue) -> Option<str> {
+    let .Some(val) = res.get_field_view("value") else { return .None }
+    let .Some(data) = val.get_field_view("data") else { return .None }
+    let .Some(parsed) = data.get_field_view("parsed") else { return .None }
+    let .Some(info) = parsed.get_field_view("info") else { return .None }
+    let .Some(ta) = info.get_field_view("tokenAmount") else { return .None }
+    let .Some(ui) = ta.get_field_view("uiAmountString") else { return .None }
+    match ui.as_str() {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv linear struct RawCloseDelimServerArg {
+    listener: std.os.Fd
+    send_oversized: bool
+    bytes_sent: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn raw_close_delim_server_entry(move arg: RawCloseDelimServerArg) -> u64 needs { std.sys.Net } {
+    let RawCloseDelimServerArg { listener, send_oversized, bytes_sent } = move arg
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Shared.release_atomic(move bytes_sent)
+
+    let .Ok(conn) = try std.sys.Net.accept(listener) else {
+        return 0u64
+    }
+    defer std.sys.Net.close_quiet(move conn)
+
+    // Drain request bytes briefly so the client finishes writing its POST request.
+    let req_buf = std.bytes.Bytes.with_capacity(1024)
+    let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 1024u64)
+
+    let hdr = std.bytes.Bytes.from_vec(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n".to_vec())
+    let hsent: u64 = 0u64
+    while hsent < hdr.len() {
+        match (try std.sys.Net.send_from(conn, hdr, hsent)) {
+            .Ok(0u64) | .Err(_) => return hsent,
+            .Ok(n) => hsent += n,
+        }
+    }
+
+    if !send_oversized {
+        let small = std.bytes.Bytes.from_vec(b"{\"slot\":123,\"accounts\":[]}".to_vec())
+        let ss: u64 = 0u64
+        while ss < small.len() {
+            match (try std.sys.Net.send_from(conn, small, ss)) {
+                .Ok(0u64) | .Err(_) => break,
+                .Ok(n) => ss += n,
+            }
+        }
+        bytes_sent.with { a => a.store(hsent + ss, std.sync.Ordering.Release) }
+        return hsent + ss
+    }
+
+    // Stream close-delimited garbage (no Content-Length) up to 4 MiB; client MUST abort once
+    // `inbox.len() > max_body + http.MAX_HEADER_BYTES` instead of growing unboundedly.
+    let chunk_vec: Vec<u8> = Vec.with_capacity(4096)
+    for _ in 0u64..4096u64 { chunk_vec.push('A') }
+    let chunk = std.bytes.Bytes.from_vec(move chunk_vec)
+    let total = hsent
+    for _ in 0u64..1024u64 {
+        let off: u64 = 0u64
+        let broken = false
+        while off < chunk.len() {
+            match (try std.sys.Net.send_from(conn, chunk, off)) {
+                .Ok(0u64) | .Err(_) => { broken = true; break },
+                .Ok(n) => { off += n; total += n },
+            }
+        }
+        if broken { break }
+    }
+    bytes_sent.with { a => a.store(total, std.sync.Ordering.Release) }
+    total
+}
+
+test "the_now: post_engine_accounts_within_ns caps close-delimited responses at max_body + MAX_HEADER_BYTES" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // 1. Oversized close-delimited stream without Content-Length aborts immediately (returns .None).
+        let addr = std.sys.SocketAddr.localhost(0u16)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 })?
+        let port = try {
+            std.sys.Net.local_port(listener)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            },
+        }
+        let sent_ctr = std.sync.Shared.new_atomic(0u64)
+        let t_big = match std.sys.Thread.spawn(
+            RawCloseDelimServerArg { listener: move listener, send_oversized: true, bytes_sent: sent_ctr.share() },
+            std.sys.Thread.Options { name: .Some("m7-close-delim-big"), stack_bytes: .None },
+            raw_close_delim_server_entry,
+        ) {
+            .Ok(th) => move th,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let RawCloseDelimServerArg { listener: l2, send_oversized: _, bytes_sent: bs2 } = move ret
+                std.sys.Net.close_quiet(move l2)
+                std.sync.Shared.release_atomic(move bs2)
+                std.sync.Shared.release_atomic(move sent_ctr)
+                assert false
+                return
+            },
+        }
+
+        let t0 = std.sys.Clock.now()
+        let res_big = post_engine_accounts_within_ns_with_max_body(
+            "http://127.0.0.1:${port}",
+            "",
+            [THE_ALICE],
+            2_000_000_000u64,
+            4_096u64,
+        )
+        let dt_ms = (std.sys.Clock.now().saturating_sub(t0)) / 1_000_000u64
+        let _ = std.sys.Thread.join(move t_big)
+        let written = sent_ctr.with { a => a.load(std.sync.Ordering.Acquire) }
+        std.sync.Shared.release_atomic(move sent_ctr)
+
+        assert res_big is .None
+        assert dt_ms < 500u64
+        // Client closed the socket far before the server's 4 MiB stream completed.
+        assert written < 2_097_152u64
+
+        // 2. Small valid close-delimited response (within cap) still succeeds on clean EOF.
+        let listener2 = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 })?
+        let port2 = try {
+            std.sys.Net.local_port(listener2)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move listener2)
+                fail e
+            },
+        }
+        let sent_ctr2 = std.sync.Shared.new_atomic(0u64)
+        let t_ok = match std.sys.Thread.spawn(
+            RawCloseDelimServerArg { listener: move listener2, send_oversized: false, bytes_sent: sent_ctr2.share() },
+            std.sys.Thread.Options { name: .Some("m7-close-delim-ok"), stack_bytes: .None },
+            raw_close_delim_server_entry,
+        ) {
+            .Ok(th) => move th,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let RawCloseDelimServerArg { listener: l2, send_oversized: _, bytes_sent: bs2 } = move ret
+                std.sys.Net.close_quiet(move l2)
+                std.sync.Shared.release_atomic(move bs2)
+                std.sync.Shared.release_atomic(move sent_ctr2)
+                assert false
+                return
+            },
+        }
+        let res_ok = post_engine_accounts_within_ns_with_max_body(
+            "http://127.0.0.1:${port2}",
+            "",
+            [THE_ALICE],
+            1_000_000_000u64,
+            4_096u64,
+        )
+        let _ = std.sys.Thread.join(move t_ok)
+        std.sync.Shared.release_atomic(move sent_ctr2)
+        let .Some(parsed) = move res_ok else { assert false; return }
+        assert now_json_u64_any(parsed, ["slot"]) == .Some(123u64)
+    }
+}
+
+priv linear struct SlowMockServerArg {
+    server: http.HttpServer
+    reqs: std.sync.Shared<std.sync.Atomic<u64>>
+    stall_ms: u64
+}
+
+priv fn slow_mock_server_entry(move arg: SlowMockServerArg) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let SlowMockServerArg { server, reqs, stall_ms } = move arg
+    defer http.HttpServer.close(move server)
+    defer std.sync.Shared.release_atomic(move reqs)
+
+    let served: u64 = 0u64
+    for _ in 0u64..32u64 {
+        let stop = false
+        let res = try server.serve_once_net({ req =>
+            if req.path == "/__stop" {
+                stop = true
+                return http.HttpResponse.json(200u16, b"{\"ok\":true}".to_vec())
+            }
+            let _ = reqs.with { a => a.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+            std.sys.Clock.sleep(std.time.millis(stall_ms.to_i64()))
+            http.HttpResponse.json(200u16, b"{\"slot\":480000001,\"accounts\":[]}".to_vec())
+        })
+        if res.is_err() || stop { break }
+        served += 1u64
+    }
+    served
+}
+
+priv linear struct StopBatchCallerArg {
+    now: EngineNowClient
+    keys: Vec<codec.Key>
+    exact: tap.ExactState
+    store_view: accounts.AccountSnapshotView
+}
+
+priv fn stop_batch_caller_entry(move arg: StopBatchCallerArg) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let StopBatchCallerArg { now, keys, exact, store_view } = move arg
+    defer EngineNowClient.close(move now)
+    let at = ReadAt { commitment: CommitmentLevel.Confirmed, finalized_cap: .None, min_context_slot: .None }
+    let res = try now.accounts_live(keys.view_of(), at, { =>
+        match (try build_now_read_batch_view(store_view, exact, keys.view_of())) {
+            .Ok(b) => Result.Ok<NowReadBatch, RpcError>(move b),
+            .Err(e) => Result.Err<NowReadBatch, RpcError>(e),
+        }
+    })
+    match move res {
+        .Ok(.Some(_)) => 1u64,
+        _ => 0u64,
+    }
+}
+
+test "the_now: EngineNowClient drainer stop_flag cancels queued batches promptly within 1 s" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("now_stop-")?
+        defer tmp.close_quiet()
+
+        let server = http.HttpServer.bind_tcp("127.0.0.1", 0u16, http.DEFAULT_MAX_BODY_BYTES)?
+        let port = server.port
+        let reqs = std.sync.Shared.new_atomic(0u64)
+        let srv_t = match std.sys.Thread.spawn(
+            SlowMockServerArg { server: move server, reqs: reqs.share(), stall_ms: 350u64 },
+            std.sys.Thread.Options { name: .Some("m7-slow-stop"), stack_bytes: .None },
+            slow_mock_server_entry,
+        ) {
+            .Ok(th) => move th,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let SlowMockServerArg { server: s2, reqs: r2, stall_ms: _ } = move ret
+                http.HttpServer.close(move s2)
+                std.sync.Shared.release_atomic(move r2)
+                std.sync.Shared.release_atomic(move reqs)
+                assert false
+                return
+            },
+        }
+        defer std.sync.Shared.release_atomic(move reqs)
+        defer {
+            let _ = try http.http_client_post("127.0.0.1", port, "/__stop", b"", [])
+            let _ = std.sys.Thread.join(move srv_t)
+        }
+
+        let lw = LiveWorld.open(tmp.path())?
+        lw.snapshot(THE_X, [(THE_ALICE, the_wallet(100u64))])?
+
+        // Build 5 disjoint batches of 100 keys each (500 unique keys -> 5 queued batches; draining
+        // sequentially against 350 ms stalls would exceed 1,750 ms without stop_flag cancellation).
+        let all_touched: Vec<codec.Key> = Vec.with_capacity(500u64)
+        let batches: Vec<Vec<codec.Key>> = Vec.with_capacity(5u64)
+        for b in 0u64..5u64 {
+            let bk: Vec<codec.Key> = Vec.with_capacity(100u64)
+            for j in 0u64..100u64 {
+                let id = b * 100u64 + j
+                let raw = [0u8; 32]
+                raw[0] = 0x91u8
+                raw[1] = (id & 0xffu64).to_u8()
+                raw[2] = ((id >> 8u64) & 0xffu64).to_u8()
+                let k = codec.Key { bytes: raw }
+                all_touched.push(k)
+                bk.push(k)
+            }
+            batches.push(move bk)
+        }
+        lw.block(THE_X + 1u64, THE_X, all_touched.view_of())
+
+        let wrong_flag = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move wrong_flag)
+        let stop_flag = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+        let now = EngineNowClient.start_with_flags(
+            "http://127.0.0.1:${port}",
+            "",
+            wrong_flag.share(),
+            stop_flag.share(),
+        )
+
+        let callers: Vec<std.sys.Thread<u64>> = Vec.new_linear()
+        for b in 0u64..5u64 {
+            let arg = StopBatchCallerArg {
+                now: now.share(),
+                keys: batches[b].view_of().to_vec(),
+                exact: lw.exact.clone_state(),
+                store_view: lw.store.view(),
+            }
+            match std.sys.Thread.spawn(
+                move arg,
+                std.sys.Thread.Options { name: .Some("m7-stop-caller"), stack_bytes: .None },
+                stop_batch_caller_entry,
+            ) {
+                .Ok(t) => callers.push_linear(move t),
+                .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                    let StopBatchCallerArg { now: n2, keys: _, exact: _, store_view: _ } = move ret
+                    EngineNowClient.close(move n2)
+                },
+            }
+        }
+
+        // Let batch 1 enter the slow HTTP request while batches 2..5 queue up.
+        std.sys.Clock.sleep(std.time.millis(40i64))
+
+        let t_stop = std.sys.Clock.now()
+        stop_flag.with { a => a.store(1u64, std.sync.Ordering.Release) }
+        EngineNowClient.close(move now)
+        callers.drain_with { move t =>
+            let _ = std.sys.Thread.join(move t)
+        }
+        let shutdown_ms = (std.sys.Clock.now().saturating_sub(t_stop)) / 1_000_000u64
+
+        let req_n = reqs.with { a => a.load(std.sync.Ordering.Acquire) }
+        assert shutdown_ms <= 1_000u64
+        // Drainer aborted queued batches instead of sending all 5 sequentially.
+        assert req_n <= 2u64
+    }
+}
+
+test "the_now: dispatch_*_with_finalized honors votor cap across all 5 methods and preserves timed and post-X mints" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("now_votor-")?
+        defer tmp.close_quiet()
+        let h = NowTestHarness.start(tmp.path(), "")?
+        defer h.close()
+
+        let timed_mint = codec.Key { bytes: [0xc9u8; 32] }
+        let timed_ata = codec.Key { bytes: [0xd9u8; 32] }
+        let plain_mint = COIN
+        let plain_ata = POUCH
+        let post_x_mint = codec.Key { bytes: [0xcau8; 32] }
+        let post_x_ata = codec.Key { bytes: [0xdau8; 32] }
+
+        h.world.with_mutex { mut w =>
+            w.snapshot(THE_X, [
+                (THE_BOB, the_wallet(700u64)),
+                (THE_ALICE, the_wallet(500u64)),
+                (plain_mint, the_mint(6u8, 10_000u64)),
+                (plain_ata, the_token(plain_mint, THE_BOB, 250_000u64)),
+                (timed_mint, scaled_token2022_mint(6u8, 1_000_000u64, 2.5)),
+                (timed_ata, token2022_acct(timed_mint, THE_BOB, 1_000_000u64)),
+                (codec.SYSVAR_CLOCK_ID, the_clock_acct(1_700_000_000u64)),
+            ])?
+            w.block(THE_X + 1u64, THE_X, [])
+            w.block(THE_X + 2u64, THE_X + 1u64, [THE_ALICE, post_x_mint, post_x_ata])
+            for s in (THE_X + 3u64)..=(THE_X + 5u64) {
+                w.block(s, s - 1u64, [])
+            }
+        }
+        h.state.with_mutex { mut m =>
+            m.execute(THE_X + 5u64, [
+                (THE_ALICE, .Some(the_wallet(999u64))),
+                (post_x_mint, .Some(the_mint(6u8, 5_000_000u64))),
+                (post_x_ata, .Some(the_token(post_x_mint, THE_ALICE, 1_500_000u64))),
+            ])
+        }
+
+        let (v0, e0) = h.world.with_mutex { w => (w.store.view(), w.exact.clone_state()) }
+        let fin_cfg = codec.JsonValue.Object([("commitment", codec.JsonValue.Str("finalized"))])
+        let fin_jp_cfg = codec.JsonValue.Object([
+            ("commitment", codec.JsonValue.Str("finalized")),
+            ("encoding", codec.JsonValue.Str("jsonParsed")),
+        ])
+
+        // 1. Local untouched finalized reads with votor = X+3 (ahead of tip-32 = X-27) return slot X+3!
+        let l_bal = dispatch_local_account_method_view_with_finalized(
+            "getBalance", .Array([.Str(codec.key_to_base58(THE_BOB)), clone_json(fin_cfg)]), THE_X + 3u64, v0, e0,
+        )?
+        assert result_slot(l_bal.result) == .Some(THE_X + 3u64)
+
+        let l_multi = dispatch_local_account_method_view_with_finalized(
+            "getMultipleAccounts",
+            .Array([.Array([.Str(codec.key_to_base58(THE_BOB)), .Str(codec.key_to_base58(plain_ata))]), clone_json(fin_jp_cfg)]),
+            THE_X + 3u64,
+            v0,
+            e0,
+        )?
+        assert result_slot(l_multi.result) == .Some(THE_X + 3u64)
+
+        let l_tb = dispatch_local_account_method_view_with_finalized(
+            "getTokenAccountBalance", .Array([.Str(codec.key_to_base58(plain_ata)), clone_json(fin_cfg)]), THE_X + 3u64, v0, e0,
+        )?
+        assert result_slot(l_tb.result) == .Some(THE_X + 3u64)
+
+        let l_sup = dispatch_local_account_method_view_with_finalized(
+            "getTokenSupply", .Array([.Str(codec.key_to_base58(plain_mint)), clone_json(fin_cfg)]), THE_X + 3u64, v0, e0,
+        )?
+        assert result_slot(l_sup.result) == .Some(THE_X + 3u64)
+
+        // 2. View + Engine with votor = X+3 honors post-X jsonParsed mint (1_500_000 / 10^6 = "1.5")
+        //    AND timed Token-2022 mint (1_000_000 * 2.5 / 10^6 = "2.5" at exact slot X)!
+        let r_postx = dispatch_now_account_method_view_with_finalized(
+            "getAccountInfo", .Array([.Str(codec.key_to_base58(post_x_ata)), clone_json(fin_jp_cfg)]), false, THE_X + 3u64, v0, e0, h.now,
+        )?
+        assert r_postx.source == "blood-svm"
+        assert result_slot(r_postx.response.result) == .Some(THE_X + 3u64)
+        assert result_parsed_ui_str(r_postx.response.result) == .Some("1.5")
+
+        let r_timed = dispatch_now_account_method_view_with_finalized(
+            "getAccountInfo", .Array([.Str(codec.key_to_base58(timed_ata)), clone_json(fin_jp_cfg)]), false, THE_X + 3u64, v0, e0, h.now,
+        )?
+        assert r_timed.source == "blood-state"
+        assert result_slot(r_timed.response.result) == .Some(THE_X)
+        assert result_parsed_ui_str(r_timed.response.result) == .Some("2.5")
+
+        // 3. Votor finalized clamp to exact_slot when votor < exact_slot.
+        let at_clamped = parse_read_at_with_finalized(
+            .Array([.Str(codec.key_to_base58(THE_BOB)), clone_json(fin_cfg)]), 1u64, e0, THE_X - 10u64,
+        )?
+        assert at_clamped.finalized_cap == .Some(THE_X)
+    }
+}

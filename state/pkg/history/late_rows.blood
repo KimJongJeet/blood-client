@@ -1,0 +1,94 @@
+/// Rows that get into the lists of addresses after their block.
+///
+/// An address can stand in an address table that nobody knew yet when the block came. When the table is known, the address gets all
+/// transactions of the block that name it. They go to the end of the same log as the rows of the blocks.
+namespace history
+
+/// Of a block: addresses, each with all transactions that name it, also with those that stand in its list already.
+pub struct LateRows {
+    pub slot: u64
+    pub blockhash: codec.Key
+    pub rows: Vec<(codec.Key, Vec<u32>)>
+}
+
+priv struct LateBlockRows {
+    slot_offset: u32
+    generation: u32
+    rows: Vec<(codec.Key, Vec<u32>)>
+}
+
+/// The late rows of one volume and what its descriptor says.
+pub struct LateRowsPlan {
+    priv numbers: VolumeNumbers
+    priv blocks: Vec<LateBlockRows>
+}
+
+/// Sorts the rows by volume. A block that another one has replaced is left out, and so is a volume that is gone. The caller holds the
+/// writer's lock from here until `take_late_rows`.
+pub fn HistoryStore.plan_late_rows(h: HistoryStore, late: [LateRows]) -> Vec<LateRowsPlan> {
+    let plans: Vec<LateRowsPlan> = []
+    for i in 0u64..late.len() {
+        if late[i].rows.is_empty() { continue }
+        let .Some(crow) = h.chain.canonical_row(late[i].slot) else { continue }
+        if crow.blockhash != late[i].blockhash { continue }
+        let rows: Vec<(codec.Key, Vec<u32>)> = Vec.with_capacity(late[i].rows.len())
+        for r in 0u64..late[i].rows.len() {
+            rows.push((late[i].rows[r].0, late[i].rows[r].1.clone()))
+        }
+        let block = LateBlockRows {
+            slot_offset: (late[i].slot - crow.vol_from).to_u32(),
+            generation: crow.generation,
+            rows: move rows,
+        }
+        let place: Option<u64> = .None
+        for p in 0u64..plans.len() {
+            if plans[p].numbers.vol_from == crow.vol_from { place = .Some(p) }
+        }
+        if place is .Some(p) {
+            plans[p].blocks.push(move block)
+        } else {
+            let .Some(numbers) = h.volume_numbers(crow.vol_from) else { continue }
+            if numbers.sealed { continue }
+            plans.push(LateRowsPlan { numbers: move numbers, blocks: [move block] })
+        }
+    }
+    plans
+}
+
+/// Appends the rows to the log of the volume and names its new end in the descriptor. Gives the length and the checksum of the log.
+pub fn write_late_rows(p: LateRowsPlan) -> (u64, u32) needs { std.sys.Fs } fails { HistoryError } {
+    let frames: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_096u64)
+    for i in 0u64..p.blocks.len() {
+        let frame = encode_lists_late(p.blocks[i].slot_offset, p.blocks[i].generation, p.blocks[i].rows)
+        frames.push_bytes(frame.view_of())
+    }
+    let n = p.numbers
+    let path = std.path.join(volume_dir_path(n.root, n.vol_from), "lists.idx")
+    let (_, len, crc) = volume_append_file(path, n.lists_len, n.lists_crc, frames.view_of())?
+    let saved = try save_numbers(n, n.sealed, (n.sigs_len, n.sigs_crc), (len, crc), n.effects_flushed_len, n.runs.view_of())
+    if saved is .Err(e) {
+        // It may be on disk all the same: the old one is written once more before the end of the log goes.
+        save_numbers_as_they_are(n)?
+        rollback_volume_file(path, n.lists_len)
+        fail e
+    }
+    (len, crc)
+}
+
+/// Takes the written rows into the index in memory and tells how many there are.
+pub fn HistoryStore.take_late_rows(mut h: HistoryStore, move p: LateRowsPlan, log_end: (u64, u32)) -> u64 {
+    let LateRowsPlan { numbers, blocks } = move p
+    let .Some(vidx) = find_volume_index(h, numbers.vol_from) else { return 0u64 }
+    h.volumes[vidx].lists_len = log_end.0
+    h.volumes[vidx].lists_crc = log_end.1
+    let taken: u64 = 0u64
+    for block in move blocks {
+        let LateBlockRows { slot_offset, generation, rows } = move block
+        for row in move rows {
+            let (key, ranks) = move row
+            put_late_posting(mut h.volumes[vidx].addr_index, key, AddrPosting { slot_offset, generation, ranks: move ranks })
+            taken += 1u64
+        }
+    }
+    taken
+}

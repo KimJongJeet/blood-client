@@ -1,0 +1,751 @@
+// Ported tests for commits 2782b0e, 3290476, and 7043844
+// (`state/src/events/outbox.rs`, `state/src/grpc/stream_tests.rs`).
+namespace streams
+
+priv const YT_FIRST: u64 = 1_000u64
+priv const YT_SHOP: codec.Key = codec.Key { bytes: [0x11u8; 32] }
+priv const YT_DEX: codec.Key = codec.Key { bytes: [0x22u8; 32] }
+priv const YT_PAYER: codec.Key = codec.Key { bytes: [0x01u8; 32] }
+priv const YT_CUSTOM_1_JSON: str = "{\"InstructionError\":[0,{\"Custom\":1}]}"
+
+priv fn s_sig(n: u8) -> codec.Signature {
+    let b: [u8; 64] = [0u8; 64]
+    b[0] = n + 1u8
+    b[63] = 0x77u8
+    codec.Signature { bytes: b }
+}
+
+priv fn s_bh(slot: u64) -> codec.Key {
+    let b: [u8; 32] = [(slot & 0xffu64).to_u8(); 32]
+    std.bytes.store_u64_le_slice(mut b, 0u64, slot)
+    codec.Key { bytes: b }
+}
+
+priv fn s_prefix20(sig: codec.Signature) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 { out[i] = sig.bytes[i] }
+    out
+}
+
+priv fn s_transfer(n: u8, dest: codec.Key) -> (codec.Signature, Vec<u8>) {
+    let sig = s_sig(n)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1u8) // 1 sig
+    out.push_bytes(sig.bytes)
+    out.push_byte(1u8) // num_required_signatures
+    out.push_byte(0u8) // num_readonly_signed
+    out.push_byte(1u8) // num_readonly_unsigned (System)
+    out.push_byte(3u8) // 3 static keys: PAYER, dest, SYSTEM_PROGRAM_ID
+    out.push_bytes(YT_PAYER.bytes)
+    out.push_bytes(dest.bytes)
+    out.push_bytes(codec.SYSTEM_PROGRAM_ID.bytes)
+    out.push_bytes(s_bh(YT_FIRST).bytes)
+    out.push_byte(1u8) // 1 ix
+    out.push_byte(2u8) // System
+    out.push_byte(2u8) // [0, 1]
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_byte(12u8)
+    out.push_u32_le(2u32)
+    out.push_u64_le(1_000u64)
+    (sig, out.into_vec())
+}
+
+priv fn s_record_block(
+    mut hist: history.HistoryStore,
+    slot: u64,
+    parent_slot: u64,
+    txs: [(codec.Signature, Vec<u8>)],
+) needs { std.sys.Fs } {
+    let recs: Vec<history.StoredTxRecord> = Vec.with_capacity(txs.len())
+    for i in 0u64..txs.len() {
+        recs.push(history.StoredTxRecord {
+            rank: i.to_u32(),
+            signature: txs[i].0,
+            raw_tx: txs[i].1.view_of().to_vec(),
+            has_memo: false,
+        })
+    }
+    let blk = history.StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash: s_bh(slot),
+        parent_blockhash: s_bh(parent_slot),
+        block_time: .Some(1_760_000_000i64),
+        block_height: slot,
+        total_tx_count: recs.len().to_u32(),
+        generation: 0u32,
+        txs: move recs,
+    }
+    let _ = try hist.put_block(blk, [])
+}
+
+priv fn s_confirm_2_peers(
+    mut hist: history.HistoryStore,
+    slot: u64,
+    sig: codec.Signature,
+    err: Option<str>,
+) {
+    let p20 = s_prefix20(sig)
+    hist.record_peer_result("peer-a", slot, s_bh(slot), p20, err)
+    hist.record_peer_result("peer-b", slot, s_bh(slot), p20, err)
+}
+
+priv fn s_dispute_lock_unknown(
+    mut hist: history.HistoryStore,
+    slot: u64,
+    sig: codec.Signature,
+) {
+    let p20 = s_prefix20(sig)
+    hist.record_peer_result("peer-1", slot, s_bh(slot), p20, .None)
+    hist.record_peer_result("peer-2", slot, s_bh(slot), p20, .Some("{\"InstructionError\":[0,{\"Custom\":10}]}"))
+    hist.record_peer_result("peer-3", slot, s_bh(slot), p20, .Some("{\"InstructionError\":[0,{\"Custom\":11}]}"))
+    hist.record_peer_result("peer-4", slot, s_bh(slot), p20, .Some("{\"InstructionError\":[0,{\"Custom\":12}]}"))
+}
+
+priv fn s_make_grpc_result_stream(commitment: i32, since_slot: u64) -> GrpcResultStream {
+    let sess = GrpcStreamSession.new(0u64)
+    let req = GrpcSubscribeRequest {
+        transactions: [
+            ("good", GrpcTxFilterReq { vote: .Some(false), failed: .Some(false), signature: .None, account_include: [], account_exclude: [], account_required: [] }),
+            ("bad", GrpcTxFilterReq { vote: .Some(false), failed: .Some(true), signature: .None, account_include: [], account_exclude: [], account_required: [] }),
+        ],
+        transactions_status: [
+            ("status", GrpcTxFilterReq { vote: .Some(false), failed: .None, signature: .None, account_include: [], account_exclude: [], account_required: [] }),
+        ],
+        commitment: .Some(commitment),
+    }
+    let _ = try sess.apply_request_bytes(encode_subscribe_request(req).view_of(), 1_000u64)
+    GrpcResultStream.new(move sess, since_slot)
+}
+
+priv fn s_bres_eff(
+    place: u32,
+    before: [u64],
+    after: [(u8, u64)],
+    err: Option<str>,
+    log_line: Option<str>,
+) -> tap.BresEffect {
+    let b: Vec<u64> = Vec.with_capacity(before.len())
+    for v in before { b.push(v) }
+    let a: Vec<(u8, u64)> = Vec.with_capacity(after.len())
+    for p in after { a.push(p) }
+    let ec: Option<str> = match err { .Some(s) => .Some(s.clone()), .None => .None }
+    let log_v: Option<Vec<Vec<u8>>> = match log_line {
+        .Some(l) => {
+            let bs: [u8] = l
+            .Some([bs.to_vec()])
+        },
+        .None => .None,
+    }
+    tap.BresEffect {
+        place,
+        err: move ec,
+        units: 200u64,
+        fee: 5_000u64,
+        before: move b,
+        after: move a,
+        purses: [],
+        calls: .None,
+        returned: .None,
+        log: move log_v,
+    }
+}
+
+priv fn s_open_stores(base: str) -> (accounts.AccountStore, history.HistoryStore) needs { std.sys.Fs } {
+    let store = try { accounts.AccountStore.open("${base}/acct")? } catch { _ => accounts.AccountStore.empty(base) }
+    let hist = try { history.HistoryStore.open("${base}/hist", 0u64)? } catch { _ => history.HistoryStore.empty(base) }
+    (move store, move hist)
+}
+
+// ============================================================================
+// Commit 2782b0e: PartAwareOutbox (`outbox.rs`) & `logsSubscribe` certain results
+// ============================================================================
+
+test "a_part_counts_until_it_has_been_taken" {
+    let g = GlobalOutboxTracker.new()
+    let pool = PartRefPool.new()
+    let outbox = PartAwareOutbox.new(MAX_OUTBOX_BYTES)
+
+    let one = pool.alloc("one")
+    let two = pool.alloc("two")
+    outbox.send_part(mut g, mut pool, one)?
+    outbox.send_part(mut g, mut pool, two)?
+    // Drop caller's own references; only the outbox holds them now.
+    pool.release(one)
+    pool.release(two)
+    assert pool.alive_count() == 2u64
+
+    assert outbox.try_recv(mut g, mut pool) == .Some("one")
+    assert pool.alive_count() == 2u64 // `one` is still in_hand, `two` is queued!
+
+    assert outbox.try_recv(mut g, mut pool) == .Some("two")
+    assert pool.alive_count() == 1u64 // `one` released, `two` is in_hand!
+
+    assert outbox.try_recv(mut g, mut pool) is .None
+    assert pool.alive_count() == 0u64 // `two` released too!
+    assert g.total_bytes == 0u64
+}
+
+test "subscribers_of_logs_hear_of_every_transaction_whose_result_is_known" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("str-278-")?
+    defer tmp.close_quiet()
+    let (store, hist) = s_open_stores(tmp.path())
+    let hub = SubscriptionHub.new()
+    let client = hub.register_client()?
+
+    let all = hub.subscribe_logs(client, LogsFilter.All, Commitment.Processed) ?? 0u64
+    let shop = hub.subscribe_logs(client, LogsFilter.Mentions(YT_SHOP), Commitment.Finalized) ?? 0u64
+    let nobody = hub.subscribe_logs(client, LogsFilter.Mentions(codec.Key { bytes: [77u8; 32] }), Commitment.Confirmed) ?? 0u64
+    assert all > 0u64 && shop > 0u64 && nobody > 0u64
+
+    let slot = YT_FIRST + 1u64
+    s_record_block(mut hist, YT_FIRST, YT_FIRST - 1u64, [])
+    s_record_block(mut hist, slot, YT_FIRST, [
+        s_transfer(0u8, YT_SHOP),
+        s_transfer(1u8, YT_DEX),
+        s_transfer(2u8, YT_DEX),
+        s_transfer(3u8, YT_SHOP),
+    ])
+    s_record_block(mut hist, slot + 40u64, slot, [])
+
+    s_confirm_2_peers(mut hist, slot, s_sig(0u8), .None)
+    s_confirm_2_peers(mut hist, slot, s_sig(1u8), .Some(YT_CUSTOM_1_JSON))
+    s_confirm_2_peers(mut hist, slot, s_sig(2u8), .None)
+    // Lock tx 3 as unknown via 4 contradicting peers so `settled_slot` advances cleanly past `slot`.
+    s_dispute_lock_unknown(mut hist, slot, s_sig(3u8))
+
+    let eff0 = history.TxEffect {
+        fee: 5_000u64,
+        err_json: .None,
+        pre_balances: [10_000_000u64, 1u64, 1u64],
+        post_balances: [10_000_000u64, 1u64, 1u64],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .Some(["Program log: paid"]),
+        inner_instructions_json: .Some("[]"),
+        compute_units: .Some(200u64),
+        return_data_json: .None,
+        verified: true,
+    }
+    let eff1 = history.TxEffect {
+        fee: 5_000u64,
+        err_json: .Some(YT_CUSTOM_1_JSON),
+        pre_balances: [10_000_000u64, 1u64, 1u64],
+        post_balances: [10_000_000u64, 1u64, 1u64],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .Some(["Program log: no"]),
+        inner_instructions_json: .Some("[]"),
+        compute_units: .Some(200u64),
+        return_data_json: .None,
+        verified: true,
+    }
+    let _ = try hist.put_effects(slot, 0u32, eff0)
+    let _ = try hist.put_effects(slot, 1u32, eff1)
+
+    let tracker = StreamResultsTracker.new(YT_FIRST)
+    let grpc_list: Vec<GrpcResultStream> = []
+    assert hub.drain_client_messages(client).is_empty()
+
+    let _ = tell_new_certain_results(mut tracker, mut hub, mut grpc_list, store, mut hist, slot + 40u64, 10_000u64)
+
+    let msgs = hub.drain_client_messages(client)
+    assert msgs.len() == 4u64
+
+    // Verify exact 4 notifications in order:
+    // 0: (all, sig0, null, ["Program log: paid"])
+    // 1: (shop, sig0, null, ["Program log: paid"])
+    // 2: (all, sig1, CUSTOM_1_JSON, ["Program log: no"])
+    // 3: (all, sig2, null, [], blood: {"logsUnknown": true})
+    let expect_subs: [u64; 4] = [all, shop, all, all]
+    let expect_sigs: [str; 4] = [
+        codec.sig_to_base58(s_sig(0u8)),
+        codec.sig_to_base58(s_sig(0u8)),
+        codec.sig_to_base58(s_sig(1u8)),
+        codec.sig_to_base58(s_sig(2u8)),
+    ]
+    for i in 0u64..4u64 {
+        let j = parse_json_str(msgs[i])
+        assert json_str_field(j, "method") == "logsNotification"
+        let params = j.get_field_view("params") ?? codec.JsonValue.Null
+        let sub_id = json_u64_field(params, "subscription")
+        assert sub_id == expect_subs[i] && sub_id != nobody
+        let res = params.get_field_view("result") ?? codec.JsonValue.Null
+        let ctx = res.get_field_view("context") ?? codec.JsonValue.Null
+        assert json_u64_field(ctx, "slot") == slot
+        let val = res.get_field_view("value") ?? codec.JsonValue.Null
+        assert json_str_field(val, "signature") == expect_sigs[i]
+        if i == 0u64 || i == 1u64 {
+            assert (val.get_field_view("err") ?? codec.JsonValue.Null).is_null()
+            assert val.get_field_view("blood") is .None
+            assert val.get_field_view("logs") == .Some(codec.JsonValue.Array([codec.JsonValue.Str("Program log: paid")]))
+        } else if i == 2u64 {
+            assert !(val.get_field_view("err") ?? codec.JsonValue.Null).is_null()
+            assert val.get_field_view("blood") is .None
+            assert val.get_field_view("logs") == .Some(codec.JsonValue.Array([codec.JsonValue.Str("Program log: no")]))
+        } else {
+            assert (val.get_field_view("err") ?? codec.JsonValue.Null).is_null()
+            assert val.get_field_view("logs") == .Some(codec.JsonValue.Array([]))
+            let b_note = val.get_field_view("blood") ?? codec.JsonValue.Null
+            assert json_bool_field(b_note, "logsUnknown") == true
+        }
+    }
+    }
+}
+
+// ============================================================================
+// Commits 3290476 + 7043844: whoever wants processed hears at once what engine is sure of
+// ============================================================================
+
+test "whoever_wants_processed_hears_at_once_what_the_engine_is_sure_of" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("str-329-")?
+    defer tmp.close_quiet()
+    let (store, hist) = s_open_stores(tmp.path())
+    let hub = SubscriptionHub.new()
+    let client = hub.register_client()?
+
+    let first_logs = hub.subscribe_logs(client, LogsFilter.All, Commitment.Processed) ?? 0u64
+    let later_logs = hub.subscribe_logs(client, LogsFilter.All, Commitment.Finalized) ?? 0u64
+    let end0 = hub.subscribe_signature(client, s_sig(0u8), Commitment.Processed) ?? 0u64
+    let end1 = hub.subscribe_signature(client, s_sig(1u8), Commitment.Processed) ?? 0u64
+    let end2 = hub.subscribe_signature(client, s_sig(2u8), Commitment.Processed) ?? 0u64
+    let end0_conf = hub.subscribe_signature(client, s_sig(0u8), Commitment.Confirmed) ?? 0u64
+    assert end0 > 0u64 && end1 > 0u64 && end2 > 0u64 && end0_conf > 0u64
+
+    let grpc_streams: Vec<GrpcResultStream> = [
+        s_make_grpc_result_stream(GRPC_COMMITMENT_PROCESSED, YT_FIRST), // index 0 = `first`
+        s_make_grpc_result_stream(GRPC_COMMITMENT_FINALIZED, YT_FIRST), // index 1 = `later`
+    ]
+
+    let slot = YT_FIRST + 1u64
+    s_record_block(mut hist, YT_FIRST, YT_FIRST - 1u64, [])
+    s_record_block(mut hist, slot, YT_FIRST, [
+        s_transfer(0u8, YT_SHOP),
+        s_transfer(1u8, YT_DEX),
+        s_transfer(2u8, YT_DEX),
+        s_transfer(3u8, YT_SHOP),
+    ])
+
+    // Engine runs block: tx0 good, tx1 bad (CUSTOM_1_JSON), tx2 missing, tx3 wrong (conservation violated!)
+    let good_e = s_bres_eff(0u32, [10_000_000u64, 1u64, 1u64], [(0u8, 9_994_000u64), (1u8, 1_001u64)], .None, .Some("Program log: paid"))
+    let bad_e = s_bres_eff(1u32, [9_994_000u64, 1u64, 1u64], [(0u8, 9_989_000u64)], .Some(YT_CUSTOM_1_JSON), .Some("Program log: no"))
+    let wrong_e = s_bres_eff(3u32, [9_989_000u64, 1u64, 1u64], [(0u8, 9_983_000u64)], .None, .None)
+
+    let frame = tap.encode_bres_frame(2u8, YT_FIRST, 0u64, slot, YT_FIRST, s_bh(slot), [
+        (s_sig(0u8), tap.clone_bres_effect(good_e)),
+        (s_sig(1u8), move bad_e),
+        (s_sig(3u8), move wrong_e),
+    ])
+    let fw = tap.FirstWordStore.new()
+    let tracker = StreamResultsTracker.new(YT_FIRST)
+    let exact = tap.ExactState.new(YT_FIRST, YT_FIRST)
+    let reg = tap.RuntimePayeeRegistry.new()
+
+    tell_at_once_block(
+        tap.JustRun.new(slot, move frame),
+        mut fw,
+        mut tracker,
+        mut hub,
+        mut grpc_streams,
+        store,
+        mut hist,
+        exact,
+        reg,
+        5_000u64,
+    )
+
+    // 1. `first` (PROCESSED gRPC) heard tx0 (good + status) & tx1 (bad + status) immediately!
+    let first_u = grpc_streams[0].drain_updates()
+    assert first_u.len() == 4u64
+    if first_u[0].update is .Some(GrpcUpdateOneof.Transaction(ut0)) {
+        assert first_u[0].filters == ["good"] && ut0.transaction.index == 0u64
+        let .Some(m) = ut0.transaction.meta else { assert false; return }
+        assert m.err is .None && m.post_balances == [9_994_000u64, 1_001u64, 1u64]
+    } else { assert false }
+    if first_u[1].update is .Some(GrpcUpdateOneof.TransactionStatus(us0)) {
+        assert first_u[1].filters == ["status"] && us0.index == 0u64 && us0.err is .None
+    } else { assert false }
+    if first_u[2].update is .Some(GrpcUpdateOneof.Transaction(ut1)) {
+        assert first_u[2].filters == ["bad"] && ut1.transaction.index == 1u64
+        let .Some(m) = ut1.transaction.meta else { assert false; return }
+        assert m.err == .Some(YT_CUSTOM_1_JSON) && m.post_balances == [9_989_000u64, 1u64, 1u64]
+    } else { assert false }
+    if first_u[3].update is .Some(GrpcUpdateOneof.TransactionStatus(us1)) {
+        assert first_u[3].filters == ["status"] && us1.index == 1u64 && us1.err == .Some(YT_CUSTOM_1_JSON)
+    } else { assert false }
+
+    // 2. `later` (FINALIZED gRPC) heard NOTHING yet!
+    assert grpc_streams[1].drain_updates().is_empty()
+
+    // 3. WS inbox heard: (first_logs, paid), (first_logs, no), (end0, ok), (end1, err)
+    let ws1 = hub.drain_client_messages(client)
+    assert ws1.len() == 4u64
+    assert json_u64_field(parse_json_str(ws1[0]).get_field_view("params") ?? codec.JsonValue.Null, "subscription") == first_logs
+    assert json_u64_field(parse_json_str(ws1[1]).get_field_view("params") ?? codec.JsonValue.Null, "subscription") == first_logs
+    assert json_u64_field(parse_json_str(ws1[2]).get_field_view("params") ?? codec.JsonValue.Null, "subscription") == end0
+    assert json_u64_field(parse_json_str(ws1[3]).get_field_view("params") ?? codec.JsonValue.Null, "subscription") == end1
+
+    // 4. Awaited signatures still include sig0 (Confirmed sub) and sig2 (engine unsure), NOT sig1!
+    let awaited = hub.awaited_signatures()
+    assert awaited.len() == 2u64
+    let has_s0 = awaited[0] == s_sig(0u8) || awaited[1] == s_sig(0u8)
+    let has_s2 = awaited[0] == s_sig(2u8) || awaited[1] == s_sig(2u8)
+    assert has_s0 && has_s2
+
+    // 5. Record `slot + 40`, connect late `last` (PROCESSED at since_slot = slot + 40),
+    //    2-peer confirm all 4, put_effects for tx0 only, and run `tell_new_certain_results`!
+    s_record_block(mut hist, slot + 40u64, slot, [])
+    grpc_streams.push(s_make_grpc_result_stream(GRPC_COMMITMENT_PROCESSED, slot + 40u64)) // index 2 = `last`
+    for n in 0u8..4u8 {
+        let e: Option<str> = if n == 1u8 { .Some(YT_CUSTOM_1_JSON) } else { .None }
+        s_confirm_2_peers(mut hist, slot, s_sig(n), e)
+    }
+    let _ = try hist.put_effects(slot, 0u32, good_e.to_history_tx_effect(true))
+    let _ = tell_new_certain_results(mut tracker, mut hub, mut grpc_streams, store, mut hist, slot + 40u64, 20_000u64)
+
+    // `first` hears ONLY ranks 2 and 3 (4 updates: good+status for 2, good+status for 3)!
+    let first_rest = grpc_streams[0].drain_updates()
+    assert first_rest.len() == 4u64
+    if first_rest[0].update is .Some(GrpcUpdateOneof.Transaction(u)) { assert u.transaction.index == 2u64 } else { assert false }
+    if first_rest[2].update is .Some(GrpcUpdateOneof.Transaction(u)) { assert u.transaction.index == 3u64 } else { assert false }
+
+    // `later` hears ALL 4 txs (8 updates: tx0..tx3)!
+    let later_all = grpc_streams[1].drain_updates()
+    assert later_all.len() == 8u64
+    if later_all[0].update is .Some(GrpcUpdateOneof.Transaction(u)) {
+        let .Some(m) = u.transaction.meta else { assert false; return }
+        assert u.transaction.index == 0u64 && m.post_balances == [9_994_000u64, 1_001u64, 1u64]
+    } else { assert false }
+    if later_all[2].update is .Some(GrpcUpdateOneof.Transaction(u)) {
+        let .Some(m) = u.transaction.meta else { assert false; return }
+        assert u.transaction.index == 1u64 && m.err == .Some(YT_CUSTOM_1_JSON) && m.post_balances.is_empty()
+    } else { assert false }
+
+    // `last` (joined at slot + 40) hears NOTHING!
+    assert grpc_streams[2].drain_updates().is_empty()
+
+    // WS inbox hears exact 6 notifications:
+    // (later_logs, 0 paid), (later_logs, 1 unknown), (first_logs, 2 unknown), (later_logs, 2 unknown),
+    // (first_logs, 3 unknown), (later_logs, 3 unknown)
+    let ws2 = hub.drain_client_messages(client)
+    assert ws2.len() == 6u64
+    let ws2_subs: [u64; 6] = [later_logs, later_logs, first_logs, later_logs, first_logs, later_logs]
+    let ws2_sigs: [str; 6] = [
+        codec.sig_to_base58(s_sig(0u8)),
+        codec.sig_to_base58(s_sig(1u8)),
+        codec.sig_to_base58(s_sig(2u8)),
+        codec.sig_to_base58(s_sig(2u8)),
+        codec.sig_to_base58(s_sig(3u8)),
+        codec.sig_to_base58(s_sig(3u8)),
+    ]
+    for i in 0u64..6u64 {
+        let j = parse_json_str(ws2[i])
+        let p = j.get_field_view("params") ?? codec.JsonValue.Null
+        assert json_u64_field(p, "subscription") == ws2_subs[i]
+        let val = (p.get_field_view("result") ?? codec.JsonValue.Null).get_field_view("value") ?? codec.JsonValue.Null
+        assert json_str_field(val, "signature") == ws2_sigs[i]
+        if i == 0u64 {
+            assert val.get_field_view("blood") is .None
+        } else {
+            let b_note = val.get_field_view("blood") ?? codec.JsonValue.Null
+            assert json_bool_field(b_note, "logsUnknown") == true
+        }
+    }
+    }
+}
+
+// ============================================================================
+// Commits 3290476 + 7043844: unwanted block skipped by late processed sub,
+// Yet still recorded in FirstWordStore, and late engine ignored!
+// ============================================================================
+
+test "nobody_who_wants_processed_hears_of_a_block_that_was_run_before_he_came" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("str-old-")?
+    defer tmp.close_quiet()
+    let (store, hist) = s_open_stores(tmp.path())
+    let hub = SubscriptionHub.new()
+    let fw = tap.FirstWordStore.new()
+    let tracker = StreamResultsTracker.new(YT_FIRST)
+    let grpc_streams: Vec<GrpcResultStream> = []
+    let exact = tap.ExactState.new(YT_FIRST, YT_FIRST)
+    let reg = tap.RuntimePayeeRegistry.new()
+
+    let slot = YT_FIRST + 1u64
+    s_record_block(mut hist, YT_FIRST, YT_FIRST - 1u64, [])
+    s_record_block(mut hist, slot, YT_FIRST, [s_transfer(0u8, YT_SHOP)])
+
+    // Engine runs `slot` while NOBODY wants `processed`!
+    let pays0 = s_bres_eff(0u32, [10_000_000u64, 1u64, 1u64], [(0u8, 9_994_000u64), (1u8, 1_001u64)], .None, .None)
+    let f0 = tap.encode_bres_frame(2u8, YT_FIRST, 0u64, slot, YT_FIRST, s_bh(slot), [(s_sig(0u8), move pays0)])
+    tell_at_once_block(tap.JustRun.new(slot, move f0), mut fw, mut tracker, mut hub, mut grpc_streams, store, mut hist, exact, reg, 1_000u64)
+
+    // `7043844`: FirstWordStore STILL heard `slot` even when no stream subscriber wanted it!
+    assert fw.first_word(slot, s_bh(slot), 0u32) == .Some(.None)
+
+    // Now `first` (Processed) and `later` (Finalized) subscribe AFTER `slot` was run.
+    let client = hub.register_client()?
+    let first = hub.subscribe_logs(client, LogsFilter.All, Commitment.Processed) ?? 0u64
+    let later = hub.subscribe_logs(client, LogsFilter.All, Commitment.Finalized) ?? 0u64
+
+    // Next block `slot + 1` is NOT run by the engine.
+    s_record_block(mut hist, slot + 1u64, slot, [s_transfer(1u8, YT_SHOP)])
+    s_record_block(mut hist, slot + 40u64, slot + 1u64, [])
+    s_confirm_2_peers(mut hist, slot, s_sig(0u8), .None)
+    s_confirm_2_peers(mut hist, slot + 1u64, s_sig(1u8), .None)
+
+    let _ = tell_new_certain_results(mut tracker, mut hub, mut grpc_streams, store, mut hist, slot + 40u64, 2_000u64)
+
+    // Exact 3 notifications: (later, old=sig0), (first, new=sig1), (later, new=sig1)!
+    let msgs = hub.drain_client_messages(client)
+    assert msgs.len() == 3u64
+    let old_sig = codec.sig_to_base58(s_sig(0u8))
+    let new_sig = codec.sig_to_base58(s_sig(1u8))
+    let exp: [(u64, str); 3] = [(later, old_sig), (first, new_sig.clone()), (later, new_sig)]
+    for i in 0u64..3u64 {
+        let j = parse_json_str(msgs[i])
+        let p = j.get_field_view("params") ?? codec.JsonValue.Null
+        assert json_u64_field(p, "subscription") == exp[i].0
+        let val = (p.get_field_view("result") ?? codec.JsonValue.Null).get_field_view("value") ?? codec.JsonValue.Null
+        assert json_str_field(val, "signature") == exp[i].1
+    }
+
+    // Too late for the engine (`slot + 1 <= tracker.up_to`): emits NOTHING!
+    let pays1 = s_bres_eff(0u32, [10_000_000u64, 1u64, 1u64], [(0u8, 9_994_000u64), (1u8, 1_001u64)], .None, .None)
+    let f1 = tap.encode_bres_frame(2u8, YT_FIRST, 0u64, slot + 1u64, slot, s_bh(slot + 1u64), [(s_sig(1u8), move pays1)])
+    tell_at_once_block(tap.JustRun.new(slot + 1u64, move f1), mut fw, mut tracker, mut hub, mut grpc_streams, store, mut hist, exact, reg, 3_000u64)
+    assert hub.drain_client_messages(client).is_empty()
+    }
+}
+
+// ============================================================================
+// Parity regression tests:
+// - `build_live_tx_from_history` fallback fee (`tx_compute_budget_fee` + `paid_tx_fee`)
+// - `loaded_writable` / `loaded_readonly` populated in both history & engine builders
+// - `build_live_tx_from_bres_effect` preserves `compute_units: .Some(0u64)`
+// - `codec.tx_is_vote` distinguishes real vote+ComputeBudget from VoteProgram Withdraw
+// - `SubscriptionHub.publish_result_logs` skips `BSPEC`-delivered sigs for `Processed`
+// ============================================================================
+
+priv fn s_v0_alt_tx(n: u8, alt_key: codec.Key) -> (codec.Signature, Vec<u8>) {
+    let sig = s_sig(n)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1u8) // 1 sig
+    out.push_bytes(sig.bytes)
+    out.push_byte(0x80u8) // v0 version prefix
+    out.push_byte(1u8) // num_required_signatures
+    out.push_byte(0u8) // num_readonly_signed
+    out.push_byte(1u8) // num_readonly_unsigned (System)
+    out.push_byte(2u8) // 2 static keys: PAYER, SYSTEM_PROGRAM_ID
+    out.push_bytes(YT_PAYER.bytes)
+    out.push_bytes(codec.SYSTEM_PROGRAM_ID.bytes)
+    out.push_bytes(s_bh(YT_FIRST).bytes)
+    out.push_byte(0u8) // 0 instructions
+    out.push_byte(1u8) // 1 address table lookup
+    out.push_bytes(alt_key.bytes)
+    out.push_byte(1u8) // 1 writable index: [0]
+    out.push_byte(0u8)
+    out.push_byte(1u8) // 1 readonly index: [1]
+    out.push_byte(1u8)
+    (sig, out.into_vec())
+}
+
+priv fn s_vote_or_withdraw_tx(n: u8, disc: u32, with_compute_budget: bool) -> (codec.Signature, Vec<u8>) {
+    let sig = s_sig(n)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1u8) // 1 sig
+    out.push_bytes(sig.bytes)
+    out.push_byte(1u8) // num_required_signatures
+    out.push_byte(0u8) // num_readonly_signed
+    let ro_unsigned: u8 = if with_compute_budget { 2u8 } else { 1u8 }
+    out.push_byte(ro_unsigned)
+    let key_cnt: u8 = if with_compute_budget { 3u8 } else { 2u8 }
+    out.push_byte(key_cnt)
+    out.push_bytes(YT_PAYER.bytes)
+    out.push_bytes(codec.VOTE_PROGRAM_ID.bytes)
+    if with_compute_budget {
+        out.push_bytes(codec.COMPUTE_BUDGET_PROGRAM_ID.bytes)
+    }
+    out.push_bytes(s_bh(YT_FIRST).bytes)
+    let ix_cnt: u8 = if with_compute_budget { 2u8 } else { 1u8 }
+    out.push_byte(ix_cnt)
+    // VoteProgram ix with 4-byte discriminant
+    out.push_byte(1u8) // program_id_index = VOTE_PROGRAM_ID
+    out.push_byte(1u8) // 1 account [0]
+    out.push_byte(0u8)
+    out.push_byte(4u8) // 4 bytes data
+    out.push_u32_le(disc)
+    if with_compute_budget {
+        // ComputeBudget SetComputeUnitLimit(100_000)
+        out.push_byte(2u8) // program_id_index = COMPUTE_BUDGET_PROGRAM_ID
+        out.push_byte(0u8) // 0 accounts
+        out.push_byte(5u8) // 5 bytes data
+        out.push_byte(2u8)
+        out.push_u32_le(100_000u32)
+    }
+    (sig, out.into_vec())
+}
+
+test "young_tx_parity_regressions_fee_alt_cu_zero_vote_and_bspec_dedup" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("str-reg-")?
+    defer tmp.close_quiet()
+    let (store, hist) = s_open_stores(tmp.path())
+    let slot = YT_FIRST + 5u64
+
+    // Put an Address Lookup Table account containing [YT_SHOP, YT_DEX] into AccountStore.
+    let alt_key = codec.Key { bytes: [0x55u8; 32] }
+    let alt_bytes = std.bytes.Bytes.new()
+    for _ in 0u64..56u64 { alt_bytes.push_byte(0u8) }
+    alt_bytes.push_bytes(YT_SHOP.bytes)
+    alt_bytes.push_bytes(YT_DEX.bytes)
+    let _ = try store.apply_layer(accounts.LayerBatch {
+        base_slot: 0u64,
+        slot,
+        changes: [accounts.AccountChange {
+            key: alt_key,
+            account: .Some(codec.StoredAccount {
+                lamports: 1_000_000u64,
+                owner: codec.ALT_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0u64,
+                data: alt_bytes.into_vec(),
+            }),
+        }],
+        expected_lthash: .None,
+    })
+
+    // 1. `build_live_tx_from_history`: fallback fee + ALT loaded_writable / loaded_readonly
+    let (v0_sig, v0_raw) = s_v0_alt_tx(10u8, alt_key)
+    let v0_stx = history.StoredTxRecord {
+        rank: 0u32,
+        signature: v0_sig,
+        raw_tx: v0_raw.clone(),
+        has_memo: false,
+    }
+    let .Some(ev_ok) = build_live_tx_from_history(slot, v0_stx, history.TxResultState.Ok, .None, store, hist) else {
+        assert false
+        return
+    }
+    assert ev_ok.fee == 5_000u64
+    assert ev_ok.loaded_writable == [YT_SHOP]
+    assert ev_ok.loaded_readonly == [YT_DEX]
+
+    // Failed transaction with unpaid pre-execution error -> fallback fee is 0!
+    let .Some(ev_unpaid) = build_live_tx_from_history(
+        slot,
+        v0_stx,
+        history.TxResultState.Err { err_json: "\"AccountNotFound\"" },
+        .None,
+        store,
+        hist,
+    ) else {
+        assert false
+        return
+    }
+    assert ev_unpaid.fee == 0u64
+
+    // Failed transaction with InstructionError -> paid fee is still 5_000!
+    let .Some(ev_ix_err) = build_live_tx_from_history(
+        slot,
+        v0_stx,
+        history.TxResultState.Err { err_json: YT_CUSTOM_1_JSON },
+        .None,
+        store,
+        hist,
+    ) else {
+        assert false
+        return
+    }
+    assert ev_ix_err.fee == 5_000u64
+
+    // 2. `build_live_tx_from_bres_effect`: loaded_writable / loaded_readonly from RanTx + compute_units: .Some(0)
+    let .Ok(v0_parsed) = try codec.parse_transaction(v0_raw.view_of()) else { assert false; return }
+    let zero_cu_eff = tap.BresEffect {
+        place: 0u32,
+        err: .None,
+        units: 0u64,
+        fee: 5_000u64,
+        before: [10_000u64, 1u64, 1u64, 1u64],
+        after: [(0u8, 5_000u64)],
+        purses: [],
+        calls: .None,
+        returned: .None,
+        log: .None,
+    }
+    let rtx = tap.RanTx {
+        rank: 0u32,
+        signature: v0_sig,
+        raw_tx: v0_raw.clone(),
+        parsed: move v0_parsed,
+        all_keys: [YT_PAYER, codec.SYSTEM_PROGRAM_ID, YT_SHOP, YT_DEX],
+        loaded_writable: [YT_SHOP],
+        loaded_readonly: [YT_DEX],
+        effect: move zero_cu_eff,
+    }
+    let ev_ran = build_live_tx_from_bres_effect(slot, v0_stx, rtx, store, hist)
+    assert ev_ran.loaded_writable == [YT_SHOP]
+    assert ev_ran.loaded_readonly == [YT_DEX]
+    assert ev_ran.compute_units == .Some(0u64)
+
+    // 3. `codec.tx_is_vote` parity: Vote + ComputeBudget -> true; VoteProgram Withdraw (disc 3) -> false
+    let (v_sig, v_raw) = s_vote_or_withdraw_tx(20u8, 2u32, true)
+    let v_stx = history.StoredTxRecord { rank: 1u32, signature: v_sig, raw_tx: move v_raw, has_memo: false }
+    let .Some(ev_vote) = build_live_tx_from_history(slot, v_stx, history.TxResultState.Ok, .None, store, hist) else {
+        assert false
+        return
+    }
+    assert ev_vote.is_vote
+
+    let (w_sig, w_raw) = s_vote_or_withdraw_tx(21u8, 3u32, false)
+    let w_stx = history.StoredTxRecord { rank: 2u32, signature: w_sig, raw_tx: move w_raw, has_memo: false }
+    let .Some(ev_withdraw) = build_live_tx_from_history(slot, w_stx, history.TxResultState.Ok, .None, store, hist) else {
+        assert false
+        return
+    }
+    assert !ev_withdraw.is_vote
+
+    // 4. `SubscriptionHub.publish_result_logs` skips `BSPEC`-delivered tx for `Processed` subscribers
+    let hub = SubscriptionHub.new()
+    hub.told_engine_slot = slot
+    let client = hub.register_client()?
+    let sub_proc = hub.subscribe_logs(client, LogsFilter.All, Commitment.Processed) ?? 0u64
+    let sub_fin = hub.subscribe_logs(client, LogsFilter.All, Commitment.Finalized) ?? 0u64
+    assert sub_proc > 0u64 && sub_fin > 0u64
+
+    // Deliver `v0_sig` via `BSPEC` (`publish_spec_delta`) first -> `Processed` hears it once and `early_sigs_set` records it!
+    hub.publish_spec_delta(SpecDeltaFrame {
+        slot,
+        parent_slot: slot - 1u64,
+        set_idx: 0u32,
+        flags: 0u8,
+        fec_done_ns: 1_000u64,
+        svm_done_ns: 2_000u64,
+        txs: [SpecTxDelta {
+            signature: v0_sig,
+            outcome: SpecTxOutcome.Ok,
+            compute_units: 100u64,
+            mentions: [YT_PAYER, YT_SHOP],
+            logs: ["Program log: bspec"],
+        }],
+        accounts: [],
+    })
+    let bspec_msgs = hub.drain_client_messages(client)
+    assert bspec_msgs.len() == 1u64
+
+    // Subsequent `publish_result_logs` (`at_once = true`) MUST NOT duplicate to `Processed`!
+    hub.publish_result_logs(slot, [ev_ran], true, false, StreamPassResult.empty())
+    assert hub.drain_client_messages(client).is_empty()
+
+    // Subsequent `publish_result_logs` (`at_once = false, is_finalized = true`) delivers ONLY to `Finalized`, NOT `Processed`!
+    hub.publish_result_logs(slot, [ev_ok], false, true, StreamPassResult.empty())
+    let fin_msgs = hub.drain_client_messages(client)
+    assert fin_msgs.len() == 1u64
+    let fin_j = parse_json_str(fin_msgs[0])
+    let fin_p = fin_j.get_field_view("params") ?? codec.JsonValue.Null
+    assert json_u64_field(fin_p, "subscription") == sub_fin
+    }
+}

@@ -1,0 +1,230 @@
+/// Exact decimal formatting for integers (`itoa`), `f64` (`ryu`), and Solana SPL `uiAmountString`.
+namespace codec
+
+priv const F64_EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64
+priv const F64_MANT_MASK: u64 = 0x000f_ffff_ffff_ffffu64
+priv const F64_SIGN_MASK: u64 = 0x8000_0000_0000_0000u64
+
+pub fn is_finite_f64(v: f64) -> bool {
+    (std.f64.to_bits(v) & F64_EXP_MASK) != F64_EXP_MASK
+}
+
+pub fn is_nan_f64(v: f64) -> bool {
+    let bits = std.f64.to_bits(v)
+    (bits & F64_EXP_MASK) == F64_EXP_MASK && (bits & F64_MANT_MASK) != 0
+}
+
+/// Formats an unsigned 64-bit integer identically to Rust `itoa::Buffer`.
+pub fn format_u64(v: u64) -> str {
+    let s = std.text.with_capacity(20)
+    std.text.push_u64(mut s, v)
+    s
+}
+
+/// Formats a signed 64-bit integer identically to Rust `itoa::Buffer` (including `i64::MIN`).
+pub fn format_i64(v: i64) -> str {
+    let s = std.text.with_capacity(21)
+    std.text.push_i64(mut s, v)
+    s
+}
+
+/// Extracts the shortest round-trip decimal digits and base-10 exponent from `std.text.push_f64_shortest`,
+/// then lays out the result using `ryu` 1.0's exact pretty-printing rules:
+/// - `NaN` -> `"NaN"`, `+inf` -> `"inf"`, `-inf` -> `"-inf"`
+/// - `0.0` -> `"0.0"`, `-0.0` -> `"-0.0"`
+/// - Fixed-point with `.0` for integer-like values with `0 <= k` and `kk <= 16`
+/// - Fixed-point decimal for `-5 < kk <= 16` (i.e. `1e-5 <= |v| < 1e16`)
+/// - Scientific notation `d.ddde±exp` (no `+` sign on positive exponents, matching `ryu::Buffer`)
+pub fn format_f64_ryu(v: f64) -> str {
+    let bits = std.f64.to_bits(v)
+    let neg = (bits & F64_SIGN_MASK) != 0
+    if (bits & F64_EXP_MASK) == F64_EXP_MASK {
+        if (bits & F64_MANT_MASK) != 0 {
+            return "NaN"
+        }
+        return if neg { "-inf" } else { "inf" }
+    }
+    if (bits & (F64_EXP_MASK | F64_MANT_MASK)) == 0 {
+        return if neg { "-0.0" } else { "0.0" }
+    }
+
+    // Use Blood std's exact shortest-round-trip decimal conversion on |v|.
+    let raw = std.text.with_capacity(32)
+    std.text.push_f64_shortest(mut raw, std.f64.abs(v))
+
+    // Parse the shortest decimal string into canonical (significant digits without trailing zeros, exp10).
+    // Note: raw is always positive finite decimal or scientific notation (e.g. "0.0001", "100.0", "1.5e-7", "1e16").
+    let digits: [u8; 24] = [0u8; 24]
+    let dlen: u64 = 0
+    let seen_dot = false
+    let frac_digits: i64 = 0
+    let exp_part: i64 = 0
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let c = raw.byte(i)
+        if c == '.' {
+            seen_dot = true
+            i += 1
+        } else if c == 'e' || c == 'E' {
+            i += 1
+            let exp_neg = false
+            if i < n && (raw.byte(i) == '+' || raw.byte(i) == '-') {
+                exp_neg = raw.byte(i) == '-'
+                i += 1
+            }
+            let ev: i64 = 0
+            while i < n {
+                ev = ev * 10 + (raw.byte(i) - '0').to_i64()
+                i += 1
+            }
+            exp_part = if exp_neg { -ev } else { ev }
+        } else {
+            if dlen == 0 && c == '0' {
+                if seen_dot {
+                    frac_digits += 1
+                }
+            } else {
+                if dlen < 24 {
+                    digits[dlen] = c
+                    dlen += 1
+                }
+                if seen_dot {
+                    frac_digits += 1
+                }
+            }
+            i += 1
+        }
+    }
+
+    if dlen == 0 {
+        return if neg { "-0.0" } else { "0.0" }
+    }
+
+    // Trim trailing zeros from significant digits, shifting exponent upward.
+    let k: i64 = exp_part - frac_digits
+    while dlen > 1 && digits[dlen - 1] == '0' {
+        dlen -= 1
+        k += 1
+    }
+
+    // `kk` = number of digits before decimal point (10^(kk-1) <= |v| < 10^kk), matching `ryu::pretty::format64`.
+    let length = dlen.to_i64()
+    let kk = length + k
+
+    let out = std.bytes.Bytes.with_capacity(32)
+    if neg {
+        out.push_byte('-')
+    }
+
+    if k >= 0 && kk <= 16 {
+        // Integer-like: e.g., 1234e7 -> 12340000000.0
+        for idx in 0..dlen {
+            out.push_byte(digits[idx])
+        }
+        let trailing_zeros = kk - length
+        for _ in 0..trailing_zeros.to_u64() {
+            out.push_byte('0')
+        }
+        out.push_byte('.')
+        out.push_byte('0')
+    } else if kk > 0 && kk <= 16 {
+        // Fixed decimal with digits on both sides: e.g., 1234e-2 -> 12.34
+        let split = kk.to_u64()
+        for idx in 0..split {
+            out.push_byte(digits[idx])
+        }
+        out.push_byte('.')
+        for idx in split..dlen {
+            out.push_byte(digits[idx])
+        }
+    } else if kk > -5 && kk <= 0 {
+        // Small fixed decimal down to 1e-5: e.g., 1e-5 -> 0.00001, 1234e-6 -> 0.001234
+        out.push_byte('0')
+        out.push_byte('.')
+        let lead_zeros = (-kk).to_u64()
+        for _ in 0..lead_zeros {
+            out.push_byte('0')
+        }
+        for idx in 0..dlen {
+            out.push_byte(digits[idx])
+        }
+    } else if dlen == 1 {
+        // Single-digit scientific: e.g., 1e16, 1e-6
+        out.push_byte(digits[0])
+        out.push_byte('e')
+        out.push_i64(kk - 1)
+    } else {
+        // Multi-digit scientific: e.g., 1.234e33, 1.5e-7
+        out.push_byte(digits[0])
+        out.push_byte('.')
+        for idx in 1..dlen {
+            out.push_byte(digits[idx])
+        }
+        out.push_byte('e')
+        out.push_i64(kk - 1)
+    }
+
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Formats `v` as a JSON number token (finite via `format_f64_ryu`, non-finite as `"null"` matching `serde_json`).
+pub fn format_f64_json(v: f64) -> str {
+    if !is_finite_f64(v) {
+        return "null"
+    }
+    format_f64_ryu(v)
+}
+
+/// Formats an SPL token raw `amount` with `decimals` decimal places and NO trailing zeros
+/// (matching `state/src/rpc.rs::format_ui_amount_string` byte-for-byte).
+pub fn format_ui_amount_string(amount: u64, decimals: u8) -> str {
+    let dec = decimals.to_u64()
+    if dec == 0 || amount == 0 {
+        return format_u64(amount)
+    }
+    let s = format_u64(amount)
+    let slen = s.len()
+    if slen <= dec {
+        let zeros = dec - slen
+        let end = slen
+        while end > 0 && s.byte(end - 1) == '0' {
+            end -= 1
+        }
+        if end == 0 {
+            return "0"
+        }
+        let out = std.bytes.Bytes.with_capacity(2 + zeros + end)
+        out.push_byte('0')
+        out.push_byte('.')
+        for _ in 0..zeros {
+            out.push_byte('0')
+        }
+        for i in 0..end {
+            out.push_byte(s.byte(i))
+        }
+        std.bytes.Bytes.into_str(move out) ?? ""
+    } else {
+        let split = slen - dec
+        let end = slen
+        while end > split && s.byte(end - 1) == '0' {
+            end -= 1
+        }
+        if end == split {
+            let out = std.bytes.Bytes.with_capacity(split)
+            for i in 0..split {
+                out.push_byte(s.byte(i))
+            }
+            return std.bytes.Bytes.into_str(move out) ?? ""
+        }
+        let out = std.bytes.Bytes.with_capacity(end + 1)
+        for i in 0..split {
+            out.push_byte(s.byte(i))
+        }
+        out.push_byte('.')
+        for i in split..end {
+            out.push_byte(s.byte(i))
+        }
+        std.bytes.Bytes.into_str(move out) ?? ""
+    }
+}

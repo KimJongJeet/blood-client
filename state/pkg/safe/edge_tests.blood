@@ -1,0 +1,382 @@
+/// Independent adversarial review & regression tests for `safe`,
+/// exercising real integrated `hash.crc32c` and `hash.blake3`.
+namespace safe
+
+fn review_make_descriptor() -> StoreDescriptor {
+    let lth: Vec<u8> = Vec.with_capacity<u8>(MAX_LTHASH_BYTES)
+    let i: u64 = 0u64
+    while i < MAX_LTHASH_BYTES {
+        lth.push(((i * 131u64 + 17u64) & 255u64).to_u8())
+        i = i + 1u64
+    }
+    let payload_a: Vec<u8> = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
+    let payload_b: Vec<u8> = [0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8]
+    StoreDescriptor {
+        version: DESCRIPTOR_VERSION,
+        exact_slot: 487_790_500u64,
+        base_slot: 487_700_000u64,
+        log_segment: 9u64,
+        log_end_offset: 1_048_576u64,
+        lthash_bytes: lth,
+        files: [
+            checksum_entry("base/shard-0001.dat", payload_a.view_of()),
+            checksum_entry("log/seg-000009.wal", payload_b.view_of()),
+        ],
+    }
+}
+
+fn push_u32_le_vec(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 0xffu32).to_u8())
+    dst.push(((v >> 8u32) & 0xffu32).to_u8())
+    dst.push(((v >> 16u32) & 0xffu32).to_u8())
+    dst.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+test "real hash.crc32c and hash.blake3 are wired (not stubs)" {
+    // Official Castagnoli CRC32C check value for ASCII "123456789".
+    let check_bytes: [u8] = "123456789"
+    assert hash.crc32c(check_bytes) == 0xe306_9283u32
+    assert hash.crc32c(b"") == 0u32
+    assert hash.crc32c(b"123456788") != 0xe306_9283u32
+
+    // Official BLAKE3-256 empty input digest:
+    // af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262
+    let want_empty_b3: [u8; 32] = [
+        0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6,
+        0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49,
+        0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7,
+        0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62,
+    ]
+    let got_empty_b3: [u8; 32] = hash.blake3(b"")
+    assert bytes32_eq(got_empty_b3, want_empty_b3)
+
+    let e0: FileChecksumEntry = checksum_entry("empty.bin", b"")
+    assert e0.len == 0u64
+    assert e0.crc32c == 0u32
+    assert bytes32_eq(e0.blake3, want_empty_b3)
+
+    let e1: FileChecksumEntry = checksum_entry("check.bin", check_bytes)
+    assert e1.len == 9u64
+    assert e1.crc32c == 0xe306_9283u32
+    assert !bytes32_eq(e1.blake3, want_empty_b3)
+}
+
+test "exhaustive every-single-bit flip in encode_descriptor/decode_descriptor with real CRC32C" {
+    let orig: StoreDescriptor = review_make_descriptor()
+    let raw: Vec<u8> = encode_descriptor(orig)
+    let total_len: u64 = raw.len()
+    assert decode_descriptor(raw.view_of())? == orig
+
+    let lth_start: u64 = DESCRIPTOR_HEADER_LEN
+    let lth_end: u64 = DESCRIPTOR_HEADER_LEN + MAX_LTHASH_BYTES
+    let crc_start: u64 = total_len - DESCRIPTOR_TRAILER_LEN
+
+    // Flip EVERY single bit across all ~2,200 bytes (~17,600 single-bit mutations).
+    let byte_idx: u64 = 0u64
+    while byte_idx < total_len {
+        let bit_idx: u64 = 0u64
+        while bit_idx < 8u64 {
+            let mask: u8 = (1u64 << bit_idx).to_u8()
+            raw[byte_idx] = raw[byte_idx] ^ mask
+
+            let failed_right: bool = try {
+                let _ = decode_descriptor(raw.view_of())?
+                false
+            } catch {
+                SafeError.BadMagic => byte_idx < 8u64,
+                SafeError.CorruptChecksum { expected, got } => expected != got && byte_idx >= 8u64,
+                SafeError.TruncatedFile { .. } => {
+                    // Only length/count fields may trigger structural truncation before CRC.
+                    byte_idx >= 40u64 && byte_idx < crc_start && !(byte_idx >= lth_start && byte_idx < lth_end)
+                },
+                SafeError.Io { .. } => {
+                    // Only length/count fields exceeding max bounds may fail Io before CRC.
+                    byte_idx >= 40u64 && byte_idx < crc_start && !(byte_idx >= lth_start && byte_idx < lth_end)
+                },
+                _ => false,
+            }
+            assert failed_right
+
+            // Restore bit for next iteration.
+            raw[byte_idx] = raw[byte_idx] ^ mask
+            bit_idx = bit_idx + 1u64
+        }
+        byte_idx = byte_idx + 1u64
+    }
+
+    // Original buffer remains intact and decodes identically.
+    assert decode_descriptor(raw.view_of())? == orig
+}
+
+test "every single bit flip in read_verified and CRC32C collision defeated by real BLAKE3" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("safe-rev-bits-")?
+        defer tmp.close_quiet()
+        let p: str = tmp.join("blob.bin")?
+
+        let data: Vec<u8> = Vec.with_capacity<u8>(64u64)
+        let i: u64 = 0u64
+        while i < 64u64 {
+            data.push(((i * 37u64 + 9u64) & 255u64).to_u8())
+            i = i + 1u64
+        }
+        let good_crc: u32 = hash.crc32c(data.view_of())
+        write_atomic_durable(p, data.view_of())?
+        assert read_verified(p, 64u64, good_crc)? == data
+
+        // Flip every single bit of the 64-byte payload on disk (512 single-bit mutations).
+        let bi: u64 = 0u64
+        while bi < 64u64 {
+            let bit: u64 = 0u64
+            while bit < 8u64 {
+                let mask: u8 = (1u64 << bit).to_u8()
+                data[bi] = data[bi] ^ mask
+                write_atomic_durable(p, data.view_of())?
+                let caught: bool = try {
+                    let _ = read_verified(p, 64u64, good_crc)?
+                    false
+                } catch {
+                    SafeError.CorruptChecksum { expected, got } => expected == good_crc && got != good_crc,
+                    _ => false,
+                }
+                assert caught
+                data[bi] = data[bi] ^ mask
+                bit = bit + 1u64
+            }
+            bi = bi + 1u64
+        }
+
+        // Construct a genuine real-CRC32C collision between two distinct 8-byte payloads:
+        // For Castagnoli CRC32C, appending crc32c(prefix) in LE yields a constant residue
+        // independent of prefix, so A != B yet len(A) == len(B) == 8 and crc32c(A) == crc32c(B)!
+        let a: Vec<u8> = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+        let crc_a_pre: u32 = hash.crc32c(a.view_of())
+        push_u32_le_vec(mut a, crc_a_pre)
+
+        let b: Vec<u8> = [0xf0u8, 0xe1u8, 0xd2u8, 0xc3u8]
+        let crc_b_pre: u32 = hash.crc32c(b.view_of())
+        push_u32_le_vec(mut b, crc_b_pre)
+
+        assert a != b
+        assert a.len() == 8u64 && b.len() == 8u64
+        assert hash.crc32c(a.view_of()) == hash.crc32c(b.view_of())
+        assert !bytes32_eq(hash.blake3(a.view_of()), hash.blake3(b.view_of()))
+
+        let entry_a: FileChecksumEntry = checksum_entry("forged.dat", a.view_of())
+        let forged_path: str = tmp.join("forged.dat")?
+        // Write colliding payload B onto disk where A is expected.
+        write_atomic_durable(forged_path, b.view_of())?
+
+        // Length + CRC32C alone pass because of the intentional CRC32C collision...
+        assert read_verified(forged_path, entry_a.len, entry_a.crc32c)? == b
+        // ...but verify_file_entry MUST reject B via real BLAKE3!
+        let b3_caught: bool = try {
+            let _ = verify_file_entry(tmp.path(), entry_a)?
+            false
+        } catch {
+            SafeError.Io { .. } => true,
+            _ => false,
+        }
+        assert b3_caught
+    }
+}
+
+test "0-byte files, symlinks, truncated/oversized files, crash-tail, hard links, and disk floor" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("safe-rev-fs-")?
+        defer tmp.close_quiet()
+
+        // 1. 0-byte file edge cases
+        let zero_p: str = tmp.join("empty.dat")?
+        write_atomic_durable(zero_p, b"")?
+        assert read_verified(zero_p, 0u64, 0u32)?.len() == 0u64
+        let bad_zero_crc: bool = try {
+            let _ = read_verified(zero_p, 0u64, 1u32)?
+            false
+        } catch {
+            SafeError.CorruptChecksum { expected, got } => expected == 1u32 && got == 0u32,
+            _ => false,
+        }
+        assert bad_zero_crc
+        let empty_trunc: bool = try {
+            let _ = read_verified(zero_p, 1u64, 0u32)?
+            false
+        } catch {
+            SafeError.TruncatedFile { expected, actual, .. } => expected == 1u64 && actual == 0u64,
+            _ => false,
+        }
+        assert empty_trunc
+        // 0-byte descriptor file fails TruncatedFile cleanly
+        let empty_desc_err: bool = try {
+            let _ = load_descriptor(tmp.path(), "empty.dat")?
+            false
+        } catch {
+            SafeError.TruncatedFile { expected, actual, .. } => expected == DESCRIPTOR_MIN_LEN && actual == 0u64,
+            _ => false,
+        }
+        assert empty_desc_err
+
+        // 2. Oversized expected_len (u64::MAX) fails TruncatedFile immediately without OOM
+        let huge_exp_err: bool = try {
+            let _ = read_verified(zero_p, std.u64.MAX, 0u32)?
+            false
+        } catch {
+            SafeError.TruncatedFile { expected, actual, .. } => expected == std.u64.MAX && actual == 0u64,
+            _ => false,
+        }
+        assert huge_exp_err
+
+        // 3. Symlink rejection across read_verified, load_descriptor, truncate_log_tail, append_and_sync
+        let desc: StoreDescriptor = review_make_descriptor()
+        save_descriptor(tmp.path(), "REAL_DESC", desc)?
+        let sym_desc: str = tmp.join("SYM_DESC")?
+        std.sys.Fs.symlink(tmp.join("REAL_DESC")?, sym_desc)?
+        let sym_load: bool = try {
+            let _ = load_descriptor(tmp.path(), "SYM_DESC")?
+            false
+        } catch {
+            SafeError.Io { .. } => true,
+            _ => false,
+        }
+        assert sym_load
+        let sym_append: bool = try {
+            let _ = append_and_sync(sym_desc, b"evil")?
+            false
+        } catch {
+            SafeError.Io { .. } => true,
+            _ => false,
+        }
+        assert sym_append
+
+        // 4. Crash-tail truncation to exact boundary and to 0
+        let wal: str = tmp.join("wal.log")?
+        let committed: Vec<u8> = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8]
+        assert append_and_sync(wal, committed.view_of())? == 8u64
+        // Exact boundary is idempotent
+        truncate_log_tail(wal, 8u64)?
+        assert read_verified(wal, 8u64, hash.crc32c(committed.view_of()))? == committed
+        // Append crash tail and truncate back to exact boundary
+        assert append_and_sync(wal, b"uncommitted-tail-garbage")? == 32u64
+        truncate_log_tail(wal, 8u64)?
+        assert read_verified(wal, 8u64, hash.crc32c(committed.view_of()))? == committed
+        // Truncate to 0 leaves valid 0-byte file
+        truncate_log_tail(wal, 0u64)?
+        assert read_verified(wal, 0u64, 0u32)?.len() == 0u64
+
+        // 5. Hard-link count detection across 1 -> 2 -> 3 -> 2 -> 1 links
+        let h1: str = tmp.join("vol-a.dat")?
+        let h2: str = tmp.join("vol-b.dat")?
+        let h3: str = tmp.join("vol-c.dat")?
+        write_atomic_durable(h1, b"volume-bytes")?
+        assert file_link_count(h1)? == 1u64 && !is_hard_linked(h1)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(h1), std.path.OsPath.from_str(h2))?
+        assert file_link_count(h1)? == 2u64 && is_hard_linked(h1)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(h1), std.path.OsPath.from_str(h3))?
+        assert file_link_count(h1)? == 3u64 && file_link_count(h3)? == 3u64 && is_hard_linked(h2)?
+        std.sys.Fs.remove(h2)?
+        assert file_link_count(h1)? == 2u64 && is_hard_linked(h1)?
+        std.sys.Fs.remove(h3)?
+        assert file_link_count(h1)? == 1u64 && !is_hard_linked(h1)?
+
+        // 6. Disk floor pass (0 bytes) and failure (u64::MAX)
+        check_disk_floor(tmp.path(), 0u64)?
+        check_disk_floor_exact(tmp.path(), 0u64)?
+        let floor_fail: bool = try {
+            check_disk_floor(tmp.path(), std.u64.MAX)?
+            false
+        } catch {
+            SafeError.DiskFull { free_bytes, floor_bytes } => free_bytes < floor_bytes && floor_bytes == std.u64.MAX,
+            _ => false,
+        }
+        assert floor_fail
+    }
+}
+
+test "verify_file_entry rejects path traversal, absolute paths, empty, and NUL names" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("safe-rev-trav-")?
+        defer tmp.close_quiet()
+        let inner: str = tmp.join("store")?
+        std.sys.Fs.make_dir_all(inner)?
+
+        let secret: Vec<u8> = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+        let outside: str = tmp.join("outside.bin")?
+        write_atomic_durable(outside, secret.view_of())?
+        let base_entry: FileChecksumEntry = checksum_entry("outside.bin", secret.view_of())
+
+        // Parent directory traversal (`../outside.bin`), absolute, backslash, and NUL names MUST be rejected
+        // even when CRC+BLAKE3 match!
+        let nul_bytes: Vec<u8> = ['a', 0u8, 'b']
+        let nul_name: str = std.text.from_utf8_slice(nul_bytes.view_of())?
+        let bad_names: Vec<str> = [
+            "",
+            "../outside.bin",
+            "sub/../../outside.bin",
+            outside.clone(),
+            "/etc/passwd",
+            "a\\b.dat",
+            nul_name,
+        ]
+        let i: u64 = 0u64
+        while i < bad_names.len() {
+            let forged = FileChecksumEntry {
+                name: bad_names[i].clone(),
+                len: base_entry.len,
+                crc32c: base_entry.crc32c,
+                blake3: base_entry.blake3,
+            }
+            let rejected: bool = try {
+                let _ = verify_file_entry(inner, forged)?
+                false
+            } catch {
+                SafeError.Io { .. } => true,
+                _ => false,
+            }
+            assert rejected
+            i = i + 1u64
+        }
+
+        // Legitimate nested relative path still passes.
+        let sub_dir: str = std.path.join(inner, "base")
+        std.sys.Fs.make_dir_all(sub_dir)?
+        write_atomic_durable(std.path.join(sub_dir, "shard-0000.dat"), secret.view_of())?
+        let good_entry = FileChecksumEntry {
+            name: "base/shard-0000.dat",
+            len: base_entry.len,
+            crc32c: base_entry.crc32c,
+            blake3: base_entry.blake3,
+        }
+        assert verify_file_entry(inner, good_entry)? == secret
+    }
+}
+
+test "mountinfo boundary check, ext4 mb_groups overflow safety, and tmpfs size=0" {
+    // 1. mount_point_matches must enforce '/' path component boundary (not plain string prefix).
+    assert mount_point_matches("/mnt/d", "/mnt/d")
+    assert mount_point_matches("/mnt/d/file", "/mnt/d")
+    assert !mount_point_matches("/mnt/data/file", "/mnt/d")
+    assert !mount_point_matches("/runtime/x", "/run")
+    assert mount_point_matches("/anything", "/")
+
+    let sample_mi: str = "10 1 8:48 / / rw - ext4 /dev/sdd rw\n11 10 8:48 / /mnt/d ro - ext4 /dev/bad ro\n"
+    let matched: Option<MountInfoEntry> = find_mountinfo_for_dev(sample_mi, "8:48", "/mnt/data/store")
+    match matched {
+        .Some(e) => assert e.source == "/dev/sdd",
+        .None => assert false,
+    }
+
+    // 2. parse_ext4_mb_groups must saturate instead of trapping on huge free block totals.
+    let huge_mb: str = "#group: free frags first [ 2^0 2^13 ]\n#0 : 18446744073709551615 1 0 [ 0 ]\n#1 : 100 1 0 [ 0 ]\n"
+    assert parse_ext4_mb_groups(huge_mb) == .Some((std.u64.MAX, 2u64, 4096u64))
+
+    // 3. Linux tmpfs `size=0` means unlimited (bounded by MemAvailable), NOT 0 bytes free.
+    let mi = MemInfoSummary {
+        mem_total: 16_000_000_000u64,
+        mem_avail: 9_000_000_000u64,
+        shmem: 1_000_000_000u64,
+    }
+    assert compute_tmpfs_avail_bytes(mi, "rw,size=0") == 9_000_000_000u64
+    assert compute_tmpfs_avail_bytes(mi, "rw,size=0k") == 9_000_000_000u64
+    assert compute_tmpfs_avail_bytes(mi, "rw,size=4000000000") == 3_000_000_000u64
+    assert compute_tmpfs_avail_bytes(mi, "rw") == 7_000_000_000u64
+}

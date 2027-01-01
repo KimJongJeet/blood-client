@@ -1,0 +1,489 @@
+// Ported tests for commits 1e2ea37, 7043844, 65d3f8a, and ca2eb5e
+// (`state/src/rpc/signatures.rs`, `state/src/rpc/transactions.rs`, `state/src/rpc/blocks.rs`).
+namespace rpc_chain
+
+priv const SLOT: u64 = 487_790_400u64
+priv const LASTING_SLOT: u64 = 487_790_446u64
+priv const THE_CUSTOM_1_JSON: str = "{\"InstructionError\":[0,{\"Custom\":1}]}"
+
+priv fn ctx_with_fw(move fw: tap.FirstWordStore) -> ChainContext {
+    let ctx = ChainContext.default_ctx()
+    ctx.first_words = .Some(move fw)
+    ctx
+}
+
+priv fn make_simple_tx(sig: codec.Signature, payer: codec.Key) -> Vec<u8> {
+    build_legacy_tx(
+        sig,
+        payer,
+        [codec.SYSTEM_PROGRAM_ID],
+        1u8,
+        test_hash(SLOT - 1u64),
+        1u8,
+        [0u8],
+        [],
+    )
+}
+
+priv fn make_ran_tx(
+    rank: u32,
+    sig: codec.Signature,
+    raw: Vec<u8>,
+    payer: codec.Key,
+    before: [u64],
+    after: [(u8, u64)],
+    err: Option<str>,
+    decimals: Option<u8>,
+) -> tap.RanTx {
+    let parsed = try { codec.parse_transaction(raw.view_of())? } catch {
+        _ => {
+            assert false
+            codec.ParsedTx {
+                version: codec.TX_VERSION_LEGACY,
+                signatures: [],
+                num_required_signatures: 0u8,
+                num_readonly_signed: 0u8,
+                num_readonly_unsigned: 0u8,
+                account_keys: [],
+                recent_blockhash: codec.Key.zero(),
+                instructions: [],
+                address_table_lookups: [],
+                raw_len: 0u64,
+            }
+        },
+    }
+    let b: Vec<u64> = Vec.with_capacity(before.len())
+    for v in before { b.push(v) }
+    let a: Vec<(u8, u64)> = Vec.with_capacity(after.len())
+    for p in after { a.push(p) }
+    let purses: Vec<tap.BresPurse> = []
+    if decimals is .Some(dec) {
+        purses.push(tap.BresPurse.new(0u8, test_key(33u8), payer, dec, .Some(10u64), .Some(5u64), false))
+    }
+    let ec: Option<str> = match err { .Some(s) => .Some(s.clone()), .None => .None }
+    tap.RanTx {
+        rank,
+        signature: sig,
+        raw_tx: raw.clone(),
+        parsed: move parsed,
+        all_keys: [payer, codec.SYSTEM_PROGRAM_ID],
+        loaded_writable: [],
+        loaded_readonly: [],
+        effect: tap.BresEffect {
+            place: rank,
+            err: move ec,
+            units: 150u64,
+            fee: 5_000u64,
+            before: move b,
+            after: move a,
+            purses: move purses,
+            calls: .None,
+            returned: .None,
+            log: .Some([b"Program log: ok".to_vec()]),
+        },
+    }
+}
+
+priv fn the_record_block(
+    mut hist: history.HistoryStore,
+    slot: u64,
+    parent_slot: u64,
+    blockhash: codec.Key,
+    txs: [(u32, codec.Signature, Vec<u8>)],
+) needs { std.sys.Fs } {
+    let recs: Vec<history.StoredTxRecord> = Vec.with_capacity(txs.len())
+    for item in txs {
+        recs.push(history.StoredTxRecord {
+            rank: item.0,
+            signature: item.1,
+            raw_tx: item.2.view_of().to_vec(),
+            has_memo: false,
+        })
+    }
+    let blk = history.StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash,
+        parent_blockhash: test_hash(parent_slot),
+        block_time: .Some(1_760_000_000i64),
+        block_height: slot,
+        total_tx_count: recs.len().to_u32(),
+        generation: 0u32,
+        txs: move recs,
+    }
+    let _ = try hist.put_block(blk, [])
+}
+
+// ============================================================================
+// Commit 1e2ea37: a transaction that could not pay its fee shows fee 0
+// ============================================================================
+
+test "a_transaction_that_could_not_pay_shows_no_fee" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-1e2-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let exact = tap.ExactState.new(SLOT - 1u64, SLOT - 1u64)
+    let ctx = ChainContext.default_ctx()
+    let payer = test_key(1u8)
+
+    let cases: [(Option<str>, u64); 7] = [
+        (.Some("\"AccountNotFound\""), 0u64),
+        (.Some("\"InsufficientFundsForFee\""), 0u64),
+        (.Some("\"InvalidAccountForFee\""), 0u64),
+        (.None, 5_000u64),
+        (.Some(THE_CUSTOM_1_JSON), 5_000u64),
+        (.Some("{\"InsufficientFundsForRent\":{\"account_index\":0}}"), 5_000u64),
+        (.Some("\"ProgramAccountNotFound\""), 5_000u64),
+    ]
+
+    let txs: Vec<(u32, codec.Signature, Vec<u8>)> = []
+    for i in 0u64..cases.len() {
+        let sig = test_sig(SLOT, i.to_u8())
+        txs.push((i.to_u32(), sig, make_simple_tx(sig, payer)))
+    }
+    the_record_block(mut hist, SLOT, SLOT - 1u64, test_hash(SLOT), txs.view_of())
+
+    for i in 0u64..cases.len() {
+        let sig = test_sig(SLOT, i.to_u8())
+        let err_opt = cases[i].0
+        let want_fee = cases[i].1
+        let p20 = sig_prefix20(sig)
+        hist.record_peer_result("peer-a", SLOT, test_hash(SLOT), p20, err_opt)
+        hist.record_peer_result("peer-b", SLOT, test_hash(SLOT), p20, err_opt)
+        let out = rpc_get_transaction(
+            .Array([.Str(codec.sig_to_base58(sig)), .Object([("commitment", .Str("confirmed"))])]),
+            store,
+            mut hist,
+            exact,
+            bmanifest,
+            ctx,
+        )?
+        assert json_field(json_field(out.result, "meta"), "fee") == .Uint(want_fee)
+    }
+    }
+}
+
+// ============================================================================
+// Commit 7043844: getSignatureStatuses says processed as soon as our engine runs
+// ============================================================================
+
+test "a_status_is_processed_as_soon_as_our_own_engine_has_run_the_block" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-704-")?
+    defer tmp.close_quiet()
+    let (_, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let exact = tap.ExactState.new(SLOT - 1u64, SLOT - 1u64)
+    let payer = test_key(2u8)
+
+    let tx_slot = SLOT + 1u64
+    let sig0 = test_sig(tx_slot, 0u8)
+    let sig1 = test_sig(tx_slot, 1u8)
+    let sig2 = test_sig(tx_slot, 2u8)
+    let raw0 = make_simple_tx(sig0, payer)
+    let raw1 = make_simple_tx(sig1, payer)
+    let raw2 = make_simple_tx(sig2, payer)
+    let bh = test_hash(tx_slot)
+    // Anchor first block at SLOT so settled_slot == SLOT < tx_slot (matching 7043844).
+    the_record_block(mut hist, SLOT, SLOT - 1u64, test_hash(SLOT), [])
+    the_record_block(mut hist, tx_slot, SLOT, bh, [(0u32, sig0, raw0.clone()), (1u32, sig1, raw1.clone()), (2u32, sig2, raw2.clone())])
+    the_record_block(mut hist, tx_slot + 1u64, tx_slot, test_hash(tx_slot + 1u64), [])
+
+    let params: codec.JsonValue = .Array([.Array([
+        .Str(codec.sig_to_base58(sig0)),
+        .Str(codec.sig_to_base58(sig1)),
+        .Str(codec.sig_to_base58(sig2)),
+    ])])
+
+    // 1. Before engine runs: all 3 are null!
+    let fw = tap.FirstWordStore.new()
+    let r0 = rpc_get_signature_statuses(json_clone(params), mut hist, exact, bmanifest, ctx_with_fw(fw.clone_store()))?
+    let v0 = json_field(r0, "value")
+    assert json_at_cloned(v0, 0) == .Some(.Null)
+    assert json_at_cloned(v0, 1) == .Some(.Null)
+    assert json_at_cloned(v0, 2) == .Some(.Null)
+
+    // 2. Engine runs block: tx0 Ok (with unknown decimals -> `the_word_of_the_engine_is_better_than_none`!),
+    //    tx1 Failed(CUSTOM_1_JSON), tx2 omitted (engine unsure) -> [processed(Ok), processed(Err), null]!
+    let ran0 = make_ran_tx(0u32, sig0, raw0.clone(), payer, [1_000_000u64, 1u64], [(0u8, 995_000u64)], .None, .Some(tap.BRES_NO_DECIMALS))
+    let ran1 = make_ran_tx(1u32, sig1, raw1.clone(), payer, [995_000u64, 1u64], [(0u8, 990_000u64)], .Some(THE_CUSTOM_1_JSON), .None)
+    assert !ran0.knows_decimals()
+    fw.put_block_words(tx_slot, bh, [move ran0, move ran1])?
+
+    let r1 = rpc_get_signature_statuses(json_clone(params), mut hist, exact, bmanifest, ctx_with_fw(fw.clone_store()))?
+    // Context slot stays at settled_slot (SLOT) while any status may still change!
+    assert json_field(json_field(r1, "context"), "slot") == .Uint(SLOT)
+    let v1 = json_field(r1, "value")
+    let s0 = json_at_cloned(v1, 0) ?? .Null
+    let s1 = json_at_cloned(v1, 1) ?? .Null
+    let s2 = json_at_cloned(v1, 2) ?? .Null
+    assert json_field(s0, "slot") == .Uint(tx_slot)
+    assert json_field(s0, "confirmations") == .Uint(0u64)
+    assert json_field(s0, "confirmationStatus") == .Str("processed")
+    assert json_field(s0, "err") == .Null
+    assert json_field(s1, "slot") == .Uint(tx_slot)
+    assert json_field(s1, "confirmationStatus") == .Str("processed")
+    assert json_field(s1, "err") != .Null
+    assert s2 == .Null
+
+    // With includeUnverified: true -> shows unverified (`execVerified: false`, no `err`).
+    let r_inc = rpc_get_signature_statuses(
+        .Array([.Array([.Str(codec.sig_to_base58(sig0))]), .Object([("includeUnverified", .Bool(true))])]),
+        mut hist,
+        exact,
+        bmanifest,
+        ctx_with_fw(fw.clone_store()),
+    )?
+    let inc0 = json_at_cloned(json_field(r_inc, "value"), 0) ?? .Null
+    assert json_field(inc0, "execVerified") == .Bool(false)
+    assert json_get_cloned(inc0, "err") is .None
+
+    // 3. 2 peers confirm tx0 (Ok) and tx1 (Failed) -> upgrades to `confirmed`, overriding `processed`!
+    hist.record_peer_result("p1", tx_slot, bh, sig_prefix20(sig0), .None)
+    hist.record_peer_result("p2", tx_slot, bh, sig_prefix20(sig0), .None)
+    hist.record_peer_result("p1", tx_slot, bh, sig_prefix20(sig1), .Some(THE_CUSTOM_1_JSON))
+    hist.record_peer_result("p2", tx_slot, bh, sig_prefix20(sig1), .Some(THE_CUSTOM_1_JSON))
+    let r2 = rpc_get_signature_statuses(json_clone(params), mut hist, exact, bmanifest, ctx_with_fw(fw.clone_store()))?
+    let v2 = json_field(r2, "value")
+    assert json_field(json_at_cloned(v2, 0) ?? .Null, "confirmationStatus") == .Str("confirmed")
+    assert json_field(json_at_cloned(v2, 1) ?? .Null, "confirmationStatus") == .Str("confirmed")
+    assert json_at_cloned(v2, 2) == .Some(.Null)
+
+    // 4. `a_processed_transaction_has_not_landed_if_the_chain_leaves_its_block`:
+    //    record `dropped` at slot B, then chain branches from SLOT to B+1 (`kept`) -> `dropped` becomes null!
+    let tmp_f = std.r#test.TempDir.with_prefix("rpc-704-fork-")?
+    defer tmp_f.close_quiet()
+    let (_, hist_f) = make_test_stores(tmp_f.path())
+    let fw_f = tap.FirstWordStore.new()
+    let s_drop = test_sig(SLOT + 1u64, 10u8)
+    let s_keep = test_sig(SLOT + 2u64, 11u8)
+    let r_drop = make_simple_tx(s_drop, payer)
+    let r_keep = make_simple_tx(s_keep, payer)
+    the_record_block(mut hist_f, SLOT, SLOT - 1u64, test_hash(SLOT), [])
+    the_record_block(mut hist_f, SLOT + 1u64, SLOT, test_hash(SLOT + 1u64), [(0u32, s_drop, r_drop.clone())])
+    let ran_d = make_ran_tx(0u32, s_drop, r_drop.clone(), payer, [1_000_000u64, 1u64], [(0u8, 995_000u64)], .None, .None)
+    fw_f.put_block_words(SLOT + 1u64, test_hash(SLOT + 1u64), [move ran_d])?
+
+    let both_params: codec.JsonValue = .Array([.Array([.Str(codec.sig_to_base58(s_drop)), .Str(codec.sig_to_base58(s_keep))])])
+    let rf1 = rpc_get_signature_statuses(json_clone(both_params), mut hist_f, exact, bmanifest, ctx_with_fw(fw_f.clone_store()))?
+    assert json_field(json_at_cloned(json_field(rf1, "value"), 0) ?? .Null, "confirmationStatus") == .Str("processed")
+    assert json_at_cloned(json_field(rf1, "value"), 1) == .Some(.Null)
+
+    // Chain advances from SLOT skipping SLOT + 1 (leaving `dropped`'s fork behind)!
+    the_record_block(mut hist_f, SLOT + 2u64, SLOT, test_hash(SLOT + 2u64), [(0u32, s_keep, r_keep.clone())])
+    let ran_k = make_ran_tx(0u32, s_keep, r_keep.clone(), payer, [1_000_000u64, 1u64], [(0u8, 995_000u64)], .None, .None)
+    fw_f.put_block_words(SLOT + 2u64, test_hash(SLOT + 2u64), [move ran_k])?
+    let rf2 = rpc_get_signature_statuses(json_clone(both_params), mut hist_f, exact, bmanifest, ctx_with_fw(fw_f.clone_store()))?
+    assert json_at_cloned(json_field(rf2, "value"), 0) == .Some(.Null)
+    assert json_field(json_at_cloned(json_field(rf2, "value"), 1) ?? .Null, "confirmationStatus") == .Str("processed")
+    }
+}
+
+// ============================================================================
+// Commit 65d3f8a: young transaction told by engine word + `is_lasting_response_with_judged`
+// ============================================================================
+
+test "a_young_transaction_is_told_by_the_word_of_our_engine" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-65d-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let exact = tap.ExactState.new(SLOT - 1u64, SLOT - 1u64)
+    let payer = test_key(3u8)
+
+    let sig0 = test_sig(SLOT, 0u8)
+    let sig1 = test_sig(SLOT, 1u8)
+    let raw0 = make_simple_tx(sig0, payer)
+    let raw1 = make_simple_tx(sig1, payer)
+    let bh = test_hash(SLOT)
+    the_record_block(mut hist, SLOT, SLOT - 1u64, bh, [(0u32, sig0, raw0.clone()), (1u32, sig1, raw1.clone())])
+
+    let fw = tap.FirstWordStore.new()
+    let ran0 = make_ran_tx(0u32, sig0, raw0.clone(), payer, [1_000_000u64, 1u64], [(0u8, 995_000u64)], .None, .None)
+    let ran1 = make_ran_tx(1u32, sig1, raw1.clone(), payer, [1_000_000u64, 1u64], [(0u8, 994_000u64)], .None, .None)
+    fw.put_block_words(SLOT, bh, [move ran0, move ran1])?
+
+    // 1. Confirmed getTransaction & getBlock return engine balances + `balancesCheckedBetweenSlots: null`!
+    let tx_conf = rpc_get_transaction(
+        .Array([.Str(codec.sig_to_base58(sig0)), .Object([("commitment", .Str("confirmed"))])]),
+        store,
+        mut hist,
+        exact,
+        bmanifest,
+        ctx_with_fw(fw.clone_store()),
+    )?
+    assert json_field(json_field(tx_conf.result, "meta"), "postBalances") == .Array([.Uint(995_000u64), .Uint(1u64)])
+    assert json_field(json_field(tx_conf.result, "meta"), "err") == .Null
+    if tx_conf.blood is .Some(b) {
+        assert json_field(json_field(b, "engine"), "transactions") == .Uint(1u64)
+        assert json_field(json_field(b, "engine"), "balancesCheckedBetweenSlots") == .Null
+    } else {
+        assert false
+    }
+
+    let blk_conf = rpc_get_block(
+        .Array([.Uint(SLOT), .Object([("commitment", .Str("confirmed"))])]),
+        store,
+        mut hist,
+        exact,
+        bmanifest,
+        ctx_with_fw(fw.clone_store()),
+    )?
+    let btx0 = json_at_cloned(json_field(blk_conf.result, "transactions"), 0) ?? .Null
+    assert json_field(json_field(btx0, "meta"), "postBalances") == .Array([.Uint(995_000u64), .Uint(1u64)])
+    if blk_conf.blood is .Some(b) {
+        assert json_field(json_field(b, "engine"), "transactions") == .Uint(2u64)
+        assert json_field(json_field(b, "engine"), "balancesCheckedBetweenSlots") == .Null
+    } else {
+        assert false
+    }
+
+    // 2. Finalized getTransaction MUST return null while unverified!
+    let tx_fin_early = rpc_get_transaction(
+        .Array([.Str(codec.sig_to_base58(sig0)), .Object([("commitment", .Str("finalized"))])]),
+        store,
+        mut hist,
+        exact,
+        bmanifest,
+        ctx_with_fw(fw.clone_store()),
+    )?
+    assert tx_fin_early.result == .Null && tx_fin_early.blood is .None
+
+    // 3. While `engine_wrong == true`, engine first words are refused (`meta: null`, `blood: None`)!
+    fw.set_engine_wrong(true)
+    let tx_wrong = rpc_get_transaction(
+        .Array([.Str(codec.sig_to_base58(sig0)), .Object([("commitment", .Str("confirmed"))])]),
+        store,
+        mut hist,
+        exact,
+        bmanifest,
+        ctx_with_fw(fw.clone_store()),
+    )?
+    assert json_field(tx_wrong.result, "meta") == .Null && tx_wrong.blood is .None
+    let blk_wrong = rpc_get_block(
+        .Array([.Uint(SLOT), .Object([("commitment", .Str("confirmed"))])]),
+        store,
+        mut hist,
+        exact,
+        bmanifest,
+        ctx_with_fw(fw.clone_store()),
+    )?
+    assert json_field(json_at_cloned(json_field(blk_wrong.result, "transactions"), 0) ?? .Null, "meta") == .Null
+    assert blk_wrong.blood is .None
+    fw.set_engine_wrong(false)
+
+    // 4. 2 peers confirm tx0 with `THE_CUSTOM_1_JSON` (disagreeing with engine's Ok) -> 2-peer err wins!
+    hist.record_peer_result("p1", SLOT, bh, sig_prefix20(sig0), .Some(THE_CUSTOM_1_JSON))
+    hist.record_peer_result("p2", SLOT, bh, sig_prefix20(sig0), .Some(THE_CUSTOM_1_JSON))
+    let tx_peer_wins = rpc_get_transaction(
+        .Array([.Str(codec.sig_to_base58(sig0)), .Object([("commitment", .Str("confirmed"))])]),
+        store,
+        mut hist,
+        exact,
+        bmanifest,
+        ctx_with_fw(fw.clone_store()),
+    )?
+    assert json_field(json_field(tx_peer_wins.result, "meta"), "err") != .Null
+
+    // 5. After `put_effects` + `set_judged_slot(SLOT)` and advancing to LASTING_SLOT:
+    //    - Unverified tx1 has `meta: null`, `blood: None` (engine's unverified first word cleared!)
+    //    - Verified tx0 under `finalized` returns checked balances + `[SLOT - 1, SLOT]`!
+    let checked_eff = history.TxEffect {
+        fee: 5_000u64,
+        err_json: .Some(THE_CUSTOM_1_JSON),
+        pre_balances: [1_000_000u64, 1u64],
+        post_balances: [995_000u64, 1u64],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .Some(["Program log: ok"]),
+        inner_instructions_json: .Some("[]"),
+        compute_units: .Some(150u64),
+        return_data_json: .None,
+        verified: true,
+    }
+    let _ = try hist.put_effects(SLOT, 0u32, checked_eff)
+    fw.set_judged_slot(SLOT)
+    the_record_block(mut hist, LASTING_SLOT, SLOT, test_hash(LASTING_SLOT), [])
+
+    let tx1_unver = rpc_get_transaction(
+        .Array([.Str(codec.sig_to_base58(sig1)), .Object([("commitment", .Str("confirmed"))])]),
+        store,
+        mut hist,
+        exact,
+        bmanifest,
+        ctx_with_fw(fw.clone_store()),
+    )?
+    assert json_field(tx1_unver.result, "meta") == .Null && tx1_unver.blood is .None
+
+    let tx0_fin = rpc_get_transaction(
+        .Array([.Str(codec.sig_to_base58(sig0)), .Object([("commitment", .Str("finalized"))])]),
+        store,
+        mut hist,
+        exact,
+        bmanifest,
+        ctx_with_fw(fw.clone_store()),
+    )?
+    assert json_field(json_field(tx0_fin.result, "meta"), "postBalances") == .Array([.Uint(995_000u64), .Uint(1u64)])
+    if tx0_fin.blood is .Some(b) {
+        assert json_field(json_field(b, "engine"), "balancesCheckedBetweenSlots") == .Array([.Uint(SLOT - 1u64), .Uint(SLOT)])
+    } else {
+        assert false
+    }
+
+    // 6. `a_transaction_whose_balances_may_still_come_is_not_cached_for_good`:
+    assert !is_lasting_response_with_judged(tx_conf.result, SLOT, SLOT, SLOT - 1u64)
+    assert is_lasting_response_with_judged(tx_conf.result, SLOT, SLOT, SLOT)
+    assert !is_lasting_response_with_judged(tx0_fin.result, SLOT, SLOT + 300u64, SLOT - 1u64)
+    assert is_lasting_response_with_judged(tx0_fin.result, SLOT, SLOT + 2_100u64, SLOT - 1u64)
+    }
+}
+
+// ============================================================================
+// Commit ca2eb5e: with finalized a transaction is there when its result is certain
+// ============================================================================
+
+test "with_finalized_a_transaction_is_there_when_its_result_is_certain" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-ca2-")?
+    defer tmp.close_quiet()
+    let (store, hist) = make_test_stores(tmp.path())
+    let bmanifest = bank.BankManifest.empty()
+    let exact = tap.ExactState.new(SLOT - 1u64, SLOT - 1u64)
+    let payer = test_key(4u8)
+
+    let sig = test_sig(SLOT, 0u8)
+    let raw = make_simple_tx(sig, payer)
+    let bh = test_hash(SLOT)
+    the_record_block(mut hist, SLOT, SLOT - 1u64, bh, [(0u32, sig, raw.clone())])
+
+    // Even with engine first word loaded, finalized stays null before finalized depth!
+    let fw = tap.FirstWordStore.new()
+    let ran = make_ran_tx(0u32, sig, raw.clone(), payer, [1_000_000u64, 1u64], [(0u8, 995_000u64)], .None, .None)
+    fw.put_block_words(SLOT, bh, [move ran])?
+
+    let fin_params: codec.JsonValue = .Array([.Str(codec.sig_to_base58(sig)), .Object([("commitment", .Str("finalized"))])])
+    let r_early = rpc_get_transaction(json_clone(fin_params), store, mut hist, exact, bmanifest, ctx_with_fw(fw.clone_store()))?
+    assert r_early.result == .Null
+
+    // Advance tip past finalized depth (`LASTING_SLOT = SLOT + 46`), still unverified -> STILL null!
+    the_record_block(mut hist, LASTING_SLOT, SLOT, test_hash(LASTING_SLOT), [])
+    let r_unver = rpc_get_transaction(json_clone(fin_params), store, mut hist, exact, bmanifest, ctx_with_fw(fw.clone_store()))?
+    assert r_unver.result == .Null
+
+    // Once 2 peers confirm the transaction -> finalized returns it with `slot == SLOT`!
+    hist.record_peer_result("peer-1", SLOT, bh, sig_prefix20(sig), .None)
+    hist.record_peer_result("peer-2", SLOT, bh, sig_prefix20(sig), .None)
+    let r_cert = rpc_get_transaction(json_clone(fin_params), store, mut hist, exact, bmanifest, ctx_with_fw(fw.clone_store()))?
+    assert json_field(r_cert.result, "slot") == .Uint(SLOT)
+    assert json_field(json_field(r_cert.result, "meta"), "err") == .Null
+
+    // Invalid params -> `-32602`
+    let bad_sig = try rpc_get_transaction(.Array([.Str("not-a-valid-sig")]), store, mut hist, exact, bmanifest, ctx_with_fw(fw.clone_store()))
+    if bad_sig is .Err(e) { assert e.code == ERR_INVALID_PARAMS } else { assert false }
+    let bad_com = try rpc_get_transaction(.Array([.Str(codec.sig_to_base58(sig)), .Object([("commitment", .Str("bogus"))])]), store, mut hist, exact, bmanifest, ctx_with_fw(fw.clone_store()))
+    if bad_com is .Err(e) { assert e.code == ERR_INVALID_PARAMS } else { assert false }
+    }
+}

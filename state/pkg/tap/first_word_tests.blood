@@ -1,0 +1,779 @@
+// Ported tests for commits 1e2ea37, 3290476, 7043844, 2197a47, 65d3f8a, and fc11135
+// (`state/src/effects/tests.rs`, `state/src/effects/judge.rs`, `state/src/effects/just_run.rs`,
+//  `state/src/effects/listen.rs`, `state/src/db/first_word.rs`).
+namespace tap
+
+priv const X1: u64 = 100u64
+priv const X2: u64 = 104u64
+priv const THE_PAYER: codec.Key = codec.Key { bytes: [1u8; 32] }
+priv const THE_FRIEND: codec.Key = codec.Key { bytes: [2u8; 32] }
+priv const THE_MINT: codec.Key = codec.Key { bytes: [3u8; 32] }
+priv const THE_FROM: codec.Key = codec.Key { bytes: [4u8; 32] }
+priv const THE_TO: codec.Key = codec.Key { bytes: [5u8; 32] }
+priv const TABLE0: codec.Key = codec.Key { bytes: [6u8; 32] }
+priv const TABLE1: codec.Key = codec.Key { bytes: [7u8; 32] }
+priv const THE_LOOKER: codec.Key = codec.Key { bytes: [8u8; 32] }
+priv const PURSE_RENT: u64 = 2_039_280u64
+priv const FAILED: str = "{\"InstructionError\":[0,{\"Custom\":1}]}"
+priv const NO_FEE: str = "\"InsufficientFundsForFee\""
+
+priv fn the_sig(slot: u64, place: u32) -> codec.Signature {
+    let b: [u8; 64] = [0u8; 64]
+    std.bytes.store_u64_le_slice(mut b, 0u64, slot)
+    std.bytes.store_u32_le_slice(mut b, 8u64, place)
+    b[63] = 0x5au8
+    codec.Signature { bytes: b }
+}
+
+priv fn the_bh(slot: u64) -> codec.Key {
+    let b: [u8; 32] = [(slot & 0xffu64).to_u8(); 32]
+    std.bytes.store_u64_le_slice(mut b, 0u64, slot)
+    codec.Key { bytes: b }
+}
+
+priv fn the_row(owner: codec.Key, lamports: u64, move data: Vec<u8>) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports,
+        owner,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: move data,
+    }
+}
+
+priv fn token_acct(mint: codec.Key, owner: codec.Key, amount: u64) -> codec.StoredAccount {
+    let out = std.bytes.Bytes.with_capacity(165)
+    out.push_bytes(mint.bytes)
+    out.push_bytes(owner.bytes)
+    out.push_u64_le(amount)
+    for _ in 0u64..36u64 { out.push_byte(0u8) }
+    out.push_byte(1u8) // initialized
+    for _ in 0u64..56u64 { out.push_byte(0u8) }
+    the_row(codec.SPL_TOKEN_PROGRAM_ID, PURSE_RENT, out.into_vec())
+}
+
+priv fn table_acct(keys: [codec.Key]) -> codec.StoredAccount {
+    let out = std.bytes.Bytes.with_capacity(56 + keys.len() * 32)
+    for _ in 0u64..56u64 { out.push_byte(0u8) }
+    for k in keys { out.push_bytes(k.bytes) }
+    the_row(codec.ALT_PROGRAM_ID, 1_500_000u64, out.into_vec())
+}
+
+priv fn build_legacy_raw(
+    sig: codec.Signature,
+    keys: [codec.Key],
+    readonly_unsigned: u8,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1u8) // 1 signature
+    out.push_bytes(sig.bytes)
+    out.push_byte(1u8) // num_required_signatures
+    out.push_byte(0u8) // num_readonly_signed
+    out.push_byte(readonly_unsigned)
+    out.push_byte(keys.len().to_u8())
+    for k in keys { out.push_bytes(k.bytes) }
+    out.push_bytes(the_bh(X1).bytes)
+    out.push_byte(1u8) // 1 ix
+    out.push_byte((keys.len() - 1u64).to_u8()) // program index = last key
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.into_vec()
+}
+
+priv fn build_v0_raw(
+    sig: codec.Signature,
+    static_keys: [codec.Key],
+    readonly_unsigned: u8,
+    lookups: [(codec.Key, Vec<u8>, Vec<u8>)],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1u8) // 1 signature
+    out.push_bytes(sig.bytes)
+    out.push_byte(0x80u8) // v0 version
+    out.push_byte(1u8) // num_required_signatures
+    out.push_byte(0u8) // num_readonly_signed
+    out.push_byte(readonly_unsigned)
+    out.push_byte(static_keys.len().to_u8())
+    for k in static_keys { out.push_bytes(k.bytes) }
+    out.push_bytes(the_bh(X1).bytes)
+    out.push_byte(1u8) // 1 ix
+    out.push_byte((static_keys.len() - 1u64).to_u8())
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(lookups.len().to_u8())
+    for l in lookups {
+        out.push_bytes(l.0.bytes)
+        out.push_byte(l.1.len().to_u8())
+        out.push_bytes(l.1.view_of())
+        out.push_byte(l.2.len().to_u8())
+        out.push_bytes(l.2.view_of())
+    }
+    out.into_vec()
+}
+
+priv fn the_eff(
+    place: u32,
+    before: [u64],
+    after: [(u8, u64)],
+    err: Option<str>,
+) -> BresEffect {
+    let b: Vec<u64> = Vec.with_capacity(before.len())
+    for v in before { b.push(v) }
+    let a: Vec<(u8, u64)> = Vec.with_capacity(after.len())
+    for p in after { a.push(p) }
+    let ec: Option<str> = match err { .Some(s) => .Some(s.clone()), .None => .None }
+    BresEffect {
+        place,
+        err: move ec,
+        units: 200u64,
+        fee: 5_000u64,
+        before: move b,
+        after: move a,
+        purses: [],
+        calls: .None,
+        returned: .None,
+        log: .None,
+    }
+}
+
+priv fn open_stores_with(
+    base: str,
+    more: [(codec.Key, codec.StoredAccount)],
+) -> (accounts.AccountStore, history.HistoryStore) needs { std.sys.Fs } {
+    let store = try { accounts.AccountStore.open("${base}/acct")? } catch { _ => accounts.AccountStore.empty(base) }
+    let hist = try { history.HistoryStore.open("${base}/hist", 0u64)? } catch { _ => history.HistoryStore.empty(base) }
+    let mint_data: Vec<u8> = Vec.filled(82u64, 0u8)
+    mint_data[44] = 6u8
+    mint_data[45] = 1u8
+    let changes: Vec<accounts.AccountChange> = [
+        accounts.AccountChange { key: THE_PAYER, account: .Some(the_row(codec.SYSTEM_PROGRAM_ID, 1_000_000u64, [])) },
+        accounts.AccountChange { key: THE_FRIEND, account: .Some(the_row(codec.SYSTEM_PROGRAM_ID, 50u64, [])) },
+        accounts.AccountChange { key: THE_MINT, account: .Some(the_row(codec.SPL_TOKEN_PROGRAM_ID, 1_461_600u64, move mint_data)) },
+        accounts.AccountChange { key: THE_FROM, account: .Some(token_acct(THE_MINT, THE_PAYER, 100u64)) },
+        accounts.AccountChange { key: THE_TO, account: .Some(token_acct(THE_MINT, THE_FRIEND, 0u64)) },
+        accounts.AccountChange { key: THE_LOOKER, account: .Some(the_row(codec.SYSTEM_PROGRAM_ID, 90_000u64, [])) },
+        accounts.AccountChange { key: TABLE0, account: .Some(table_acct([THE_MINT, THE_FROM])) },
+        accounts.AccountChange { key: TABLE1, account: .Some(table_acct([THE_TO, THE_FRIEND])) },
+    ]
+    for pair in more {
+        let acc = pair.1
+        changes.push(accounts.AccountChange {
+            key: pair.0,
+            account: .Some(codec.StoredAccount {
+                lamports: acc.lamports,
+                owner: acc.owner,
+                executable: acc.executable,
+                rent_epoch: acc.rent_epoch,
+                data: acc.data.view_of().to_vec(),
+            }),
+        })
+    }
+    let _ = try store.apply_layer(accounts.LayerBatch {
+        base_slot: 0u64,
+        slot: X1,
+        changes: move changes,
+        expected_lthash: .None,
+    })
+    (move store, move hist)
+}
+
+priv fn the_put_block(
+    mut hist: history.HistoryStore,
+    slot: u64,
+    parent_slot: u64,
+    txs: [(codec.Signature, Vec<u8>)],
+) needs { std.sys.Fs } {
+    let recs: Vec<history.StoredTxRecord> = Vec.with_capacity(txs.len())
+    for i in 0u64..txs.len() {
+        recs.push(history.StoredTxRecord {
+            rank: i.to_u32(),
+            signature: txs[i].0,
+            raw_tx: txs[i].1.view_of().to_vec(),
+            has_memo: false,
+        })
+    }
+    let blk = history.StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash: the_bh(slot),
+        parent_blockhash: the_bh(parent_slot),
+        block_time: .Some(1_760_000_000i64 + slot.to_i64()),
+        block_height: slot,
+        total_tx_count: recs.len().to_u32(),
+        generation: 0u32,
+        txs: move recs,
+    }
+    let _ = try hist.put_block(blk, [])
+}
+
+priv fn build_block_102_txs() -> (
+    codec.Signature,
+    Vec<u8>,
+    BresEffect,
+    codec.Signature,
+    Vec<u8>,
+    BresEffect,
+) {
+    let sig0 = the_sig(102u64, 0u32)
+    let raw0 = build_v0_raw(
+        sig0,
+        [THE_PAYER, codec.SPL_TOKEN_PROGRAM_ID],
+        1u8,
+        [
+            (TABLE0, [1u8], [0u8]), // w: FROM, r: MINT
+            (TABLE1, [0u8], [1u8]), // w: TO,   r: FRIEND
+        ],
+    )
+    // Tables order: [PAYER(0), SPL_TOKEN(1), FROM(2), MINT(3), TO(4), FRIEND(5)]
+    let eff0 = the_eff(0u32, [994_990u64, 1u64, PURSE_RENT, 1_461_600u64, PURSE_RENT, 60u64], [(0u8, 989_990u64)], .None)
+    eff0.purses = [
+        BresPurse.new(2u8, THE_MINT, THE_PAYER, 6u8, .Some(100u64), .Some(70u64), false),
+        BresPurse.new(4u8, THE_MINT, THE_FRIEND, BRES_NO_DECIMALS, .Some(0u64), .Some(30u64), false),
+    ]
+    eff0.calls = .Some([BresCall {
+        outer: 0u8,
+        height: 2u8,
+        program: 1u8,
+        accounts: [2u8, 3u8, 0u8],
+        data: [3u8, 30u8],
+    }])
+    eff0.log = .Some([b"Program log: paid".to_vec()])
+
+    let sig1 = the_sig(102u64, 1u32)
+    let raw1 = build_legacy_raw(sig1, [THE_PAYER, THE_FRIEND, codec.SYSTEM_PROGRAM_ID], 1u8)
+    let eff1 = the_eff(1u32, [989_990u64, 60u64, 1u64], [(0u8, 984_990u64)], .Some(FAILED))
+    (sig0, move raw0, move eff0, sig1, move raw1, move eff1)
+}
+
+// ============================================================================
+// Commit 1e2ea37: a transaction that could not pay its fee has paid none
+// ============================================================================
+
+priv fn mk_ch(k: codec.Key, b: u64, a: u64, w: bool) -> Change {
+    Change { key: k, before: Stand.sol(b), after: Stand.sol(a), writable: w, only_pays: false, is_drained: false, made: false }
+}
+
+test "a_transaction_that_could_not_pay_has_changed_nothing" {
+    let sys = codec.SYSTEM_PROGRAM_ID
+    let rent = codec.Rent { lamports_per_byte: 2_575u64, times: 1.0 }
+    let sends = EngineTx.Told {
+        changes: [
+            mk_ch(THE_PAYER, 1_000_000u64, 2_000u64, true),
+            mk_ch(THE_FRIEND, 50u64, 993_050u64, true),
+            mk_ch(sys, 1u64, 1u64, false),
+        ],
+        expected_fee: .Some(5_000u64),
+        reported_fee: 5_000u64,
+        fits: true,
+        failed_err: .None,
+    }
+    let gives = EngineTx.Told {
+        changes: [
+            mk_ch(THE_FRIEND, 993_050u64, 987_050u64, true),
+            mk_ch(THE_PAYER, 2_000u64, 3_000u64, true),
+            mk_ch(sys, 1u64, 1u64, false),
+        ],
+        expected_fee: .Some(5_000u64),
+        reported_fee: 5_000u64,
+        fits: true,
+        failed_err: .None,
+    }
+    let begin_s: [(codec.Key, Option<Stand>); 3] = [
+        (THE_PAYER, .Some(Stand.sol(1_000_000u64))),
+        (THE_FRIEND, .Some(Stand.sol(50u64))),
+        (sys, .Some(Stand.sol(1u64))),
+    ]
+
+    // Case 1: PaidFailed with InsufficientFundsForFee (engine did not tell it -> 0 fee deducted, payer ends 3_000)
+    let v1 = judge_engine_window(EngineWindow {
+        start_slot: X1,
+        end_slot: X2,
+        rent,
+        begin_stands: begin_s.to_vec(),
+        end_stands: [(THE_FRIEND, .Some(Stand.sol(987_050u64))), (THE_PAYER, .Some(Stand.sol(3_000u64))), (sys, .Some(Stand.sol(1u64)))],
+        txs: [
+            clone_engine_tx(sends),
+            EngineTx.PaidFailed { payer: THE_PAYER, fee: 5_000u64, err_json: NO_FEE },
+            clone_engine_tx(gives),
+        ],
+    })
+    assert v1.other_sum == 0u64 && v1.counts == [true, true, true]
+
+    // Case 2: Engine tells unpaid tx with fee=0 and no balance changes -> other_sum=0, [true, true, true]
+    let v2 = judge_engine_window(EngineWindow {
+        start_slot: X1,
+        end_slot: X2,
+        rent,
+        begin_stands: begin_s.to_vec(),
+        end_stands: [(THE_FRIEND, .Some(Stand.sol(987_050u64))), (THE_PAYER, .Some(Stand.sol(3_000u64))), (sys, .Some(Stand.sol(1u64)))],
+        txs: [
+            clone_engine_tx(sends),
+            EngineTx.Told {
+                changes: [mk_ch(THE_PAYER, 2_000u64, 2_000u64, true), mk_ch(sys, 1u64, 1u64, false)],
+                expected_fee: .Some(0u64),
+                reported_fee: 0u64,
+                fits: true,
+                failed_err: .Some(NO_FEE),
+            },
+            clone_engine_tx(gives),
+        ],
+    })
+    assert v2.other_sum == 0u64 && v2.counts == [true, true, true]
+
+    // Case 3: Engine falsely claims unpaid tx paid fee=2_000 -> other_sum=1, counts=[true, false, true]
+    let v3 = judge_engine_window(EngineWindow {
+        start_slot: X1,
+        end_slot: X2,
+        rent,
+        begin_stands: begin_s.to_vec(),
+        end_stands: [(THE_FRIEND, .Some(Stand.sol(987_050u64))), (THE_PAYER, .Some(Stand.sol(3_000u64))), (sys, .Some(Stand.sol(1u64)))],
+        txs: [
+            clone_engine_tx(sends),
+            EngineTx.Told {
+                changes: [mk_ch(THE_PAYER, 2_000u64, 0u64, true), mk_ch(sys, 1u64, 1u64, false)],
+                expected_fee: .Some(0u64),
+                reported_fee: 2_000u64,
+                fits: true,
+                failed_err: .Some(NO_FEE),
+            },
+            clone_engine_tx(gives),
+        ],
+    })
+    assert v3.other_sum == 1u64 && v3.counts == [true, false, true]
+
+    // Case 4: Payer actually ended at 1_000 instead of 3_000 -> none of the 3 count!
+    let v4 = judge_engine_window(EngineWindow {
+        start_slot: X1,
+        end_slot: X2,
+        rent,
+        begin_stands: begin_s.to_vec(),
+        end_stands: [(THE_FRIEND, .Some(Stand.sol(987_050u64))), (THE_PAYER, .Some(Stand.sol(1_000u64))), (sys, .Some(Stand.sol(1u64)))],
+        txs: [
+            clone_engine_tx(sends),
+            EngineTx.PaidFailed { payer: THE_PAYER, fee: 5_000u64, err_json: NO_FEE },
+            clone_engine_tx(gives),
+        ],
+    })
+    assert v4.other_sum == 0u64 && v4.counts == [false, false, false]
+
+    // Paid vs unpaid fee classification
+    assert !has_paid_tx_fee(.Some("\"AccountNotFound\""))
+    assert !has_paid_tx_fee(.Some("\"InsufficientFundsForFee\""))
+    assert !has_paid_tx_fee(.Some("\"InvalidAccountForFee\""))
+    assert paid_tx_fee(5_000u64, .Some("\"AccountNotFound\"")) == 0u64
+    assert paid_tx_fee(5_000u64, .Some("\"InsufficientFundsForFee\"")) == 0u64
+    assert paid_tx_fee(5_000u64, .Some("\"InvalidAccountForFee\"")) == 0u64
+    assert paid_tx_fee(5_000u64, .None) == 5_000u64
+    assert paid_tx_fee(5_000u64, .Some(FAILED)) == 5_000u64
+    assert paid_tx_fee(5_000u64, .Some("{\"InsufficientFundsForRent\":{\"account_index\":0}}")) == 5_000u64
+    assert paid_tx_fee(5_000u64, .Some("\"ProgramAccountNotFound\"")) == 5_000u64
+}
+
+// ============================================================================
+// Commit 3290476: BRES wire codec & Solana ordering + decimals + trust rules
+// ============================================================================
+
+test "a_block_is_read_as_the_engine_has_written_it" {
+    let (sig0, _, eff0, sig1, _, eff1) = build_block_102_txs()
+    let raw_v1 = encode_bres_frame(1u8, 100u64, 0u64, 102u64, 101u64, the_bh(102u64), [(sig0, clone_bres_effect(eff0)), (sig1, clone_bres_effect(eff1))])
+    let dec1 = decode_bres_frame(raw_v1.view_of())?
+    assert dec1.slot == 102u64 && dec1.parent_slot == 101u64 && dec1.blockhash == the_bh(102u64)
+    assert dec1.order == BresOrder.Tables
+    assert dec1.txs.len() == 2u64
+    assert dec1.txs[0].0 == sig0 && dec1.txs[0].1.fee == 5_000u64 && dec1.txs[0].1.purses.len() == 2u64
+    assert dec1.txs[1].0 == sig1 && dec1.txs[1].1.err == .Some(FAILED)
+
+    let raw_v2 = encode_bres_frame(2u8, 101u64, 101u64, 102u64, 101u64, the_bh(102u64), [(sig1, clone_bres_effect(eff1))])
+    let dec2 = decode_bres_frame(raw_v2.view_of())?
+    assert dec2.order == BresOrder.Solana && dec2.head.wrong_from == 101u64 && dec2.head.checked_up_to == 101u64
+
+    // Reject unknown version & truncated payload
+    let bad_ver = raw_v2.clone()
+    bad_ver[20] = 99u8
+    assert (try decode_bres_frame(bad_ver.view_of())) is .Err(_)
+    assert (try decode_bres_frame(raw_v2[0..10])) is .Err(_)
+}
+
+test "what_the_engine_says_at_once_comes_in_the_order_of_solana_and_with_its_decimals" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("tap-order-")?
+    defer tmp.close_quiet()
+    let (store, hist) = open_stores_with(tmp.path(), [])
+    let (sig0, raw0, eff0, sig1, raw1, eff1) = build_block_102_txs()
+    the_put_block(mut hist, 102u64, 101u64, [(sig0, move raw0), (sig1, move raw1)])
+
+    // BRES v1 (Tables order) -> JustRun.read MUST reorder to Solana order & fill mint decimals=6!
+    let frame = encode_bres_frame(1u8, 100u64, 0u64, 102u64, 101u64, the_bh(102u64), [(sig0, move eff0), (sig1, move eff1)])
+    let jr = JustRun.new(102u64, move frame)
+    let exact = ExactState.new(X1, X1)
+    let reg = RuntimePayeeRegistry.from_exact(exact)
+    let .Some((slot, bh, ran)) = jr.read(store, mut hist, exact, reg)? else { assert false; return }
+    assert slot == 102u64 && bh == the_bh(102u64) && ran.len() == 2u64
+
+    // Solana order: [PAYER(0), SPL_TOKEN(1), w:FROM(2), w:TO(3), r:MINT(4), r:FRIEND(5)]
+    let e0 = ran[0].effect
+    assert e0.place == 0u32
+    assert e0.before == [994_990u64, 1u64, PURSE_RENT, PURSE_RENT, 1_461_600u64, 60u64]
+    assert e0.after == [(0u8, 989_990u64)]
+    assert e0.purses.len() == 2u64
+    assert e0.purses[0].account == 2u8 && e0.purses[0].had() == .Some(100u64) && e0.purses[0].has() == .Some(70u64) && e0.purses[0].decimals == 6u8
+    assert e0.purses[1].account == 3u8 && e0.purses[1].had() == .Some(0u64) && e0.purses[1].has() == .Some(30u64) && e0.purses[1].decimals == 6u8
+    assert ran[0].knows_decimals()
+    if e0.calls is .Some(cs) {
+        assert cs.len() == 1u64
+        // `calls` stay in canonical Solana order (`window.rs::put_in_order` only reorders balances & purses).
+        assert cs[0].accounts == [2u8, 3u8, 0u8]
+    } else {
+        assert false
+    }
+    assert e0.log == .Some([b"Program log: paid".to_vec()])
+
+    // Block 103 tx0 (`looks`): names no token program -> spurious purse MUST be cleared!
+    let sig_look = the_sig(103u64, 0u32)
+    let raw_look = build_legacy_raw(sig_look, [THE_LOOKER, THE_TO, codec.SYSVAR_INSTRUCTIONS_ID, codec.SYSTEM_PROGRAM_ID], 2u8)
+    the_put_block(mut hist, 103u64, 102u64, [(sig_look, move raw_look)])
+    let eff_look = the_eff(0u32, [90_000u64, PURSE_RENT, BRES_NO_SUM, 1u64], [(0u8, 85_000u64)], .None)
+    eff_look.purses = [BresPurse.new(1u8, THE_MINT, THE_FRIEND, 6u8, .Some(30u64), .Some(30u64), false)]
+    let f103 = encode_bres_frame(2u8, 100u64, 0u64, 103u64, 102u64, the_bh(103u64), [(sig_look, move eff_look)])
+    let .Some((_, _, ran103)) = JustRun.new(103u64, move f103).read(store, mut hist, exact, reg)? else { assert false; return }
+    assert ran103.len() == 1u64 && ran103[0].effect.purses.is_empty()
+    }
+}
+
+// ============================================================================
+// Commit 2197a47: system program & every-slot sysvars allowed in first word
+// ============================================================================
+
+test "what_the_engine_says_at_once_counts_if_it_is_sure_and_if_it_can_be_true" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("tap-trust-")?
+    defer tmp.close_quiet()
+    let (store, hist) = open_stores_with(tmp.path(), [])
+    let (sig0, raw0, eff0, sig1, raw1, eff1) = build_block_102_txs()
+    the_put_block(mut hist, 102u64, 101u64, [(sig0, move raw0), (sig1, move raw1)])
+    let frame = encode_bres_frame(1u8, 100u64, 0u64, 102u64, 101u64, the_bh(102u64), [(sig0, clone_bres_effect(eff0)), (sig1, clone_bres_effect(eff1))])
+
+    let exact = ExactState.new(X1, X1)
+
+    // 1. SYSTEM_PROGRAM_ID listed in runtime written -> BOTH txs still count!
+    let r_sys = RuntimePayeeRegistry.new()
+    r_sys.add_written(codec.SYSTEM_PROGRAM_ID)
+    let .Some((_, _, ran_sys)) = JustRun.new(102u64, frame.clone()).read(store, mut hist, exact, r_sys)? else { assert false; return }
+    assert ran_sys.len() == 2u64 && ran_sys[0].effect.place == 0u32 && ran_sys[1].effect.place == 1u32
+
+    // 2. [LOOKER, MINT] listed in runtime written -> tx0 touches MINT so skipped, tx1 still counts ([1])!
+    let r_mint = RuntimePayeeRegistry.new()
+    r_mint.add_written(THE_LOOKER)
+    r_mint.add_written(THE_MINT)
+    let .Some((_, _, ran_mint)) = JustRun.new(102u64, frame.clone()).read(store, mut hist, exact, r_mint)? else { assert false; return }
+    assert ran_mint.len() == 1u64 && ran_mint[0].effect.place == 1u32
+
+    // 3. [LOOKER, FRIEND] listed -> BOTH touch FRIEND, so []!
+    let r_fr = RuntimePayeeRegistry.new()
+    r_fr.add_written(THE_LOOKER)
+    r_fr.add_written(THE_FRIEND)
+    let .Some((_, _, ran_fr)) = JustRun.new(102u64, frame.clone()).read(store, mut hist, exact, r_fr)? else { assert false; return }
+    assert ran_fr.is_empty()
+
+    // 4. Every-slot sysvar (`SysvarC1ock...`) allowed even when in runtime written!
+    let clock = EVERY_SLOT_SYSVARS[0]
+    let sig_c0 = the_sig(103u64, 0u32)
+    let raw_c0 = build_legacy_raw(sig_c0, [THE_PAYER, clock, codec.SYSTEM_PROGRAM_ID], 2u8)
+    let eff_c0 = the_eff(0u32, [994_990u64, 1u64, 1u64], [(0u8, 989_990u64)], .None)
+    let sig_c1 = the_sig(103u64, 1u32)
+    let raw_c1 = build_legacy_raw(sig_c1, [THE_PAYER, THE_FRIEND, codec.SYSTEM_PROGRAM_ID], 1u8)
+    let eff_c1 = the_eff(1u32, [989_990u64, 60u64, 1u64], [(0u8, 984_990u64)], .None)
+    the_put_block(mut hist, 103u64, 102u64, [(sig_c0, move raw_c0), (sig_c1, move raw_c1)])
+    let fc = encode_bres_frame(2u8, 100u64, 0u64, 103u64, 102u64, the_bh(103u64), [(sig_c0, move eff_c0), (sig_c1, move eff_c1)])
+    let r_clk = RuntimePayeeRegistry.new()
+    r_clk.add_written(clock)
+    let .Some((_, _, ran_clk)) = JustRun.new(103u64, move fc).read(store, mut hist, exact, r_clk)? else { assert false; return }
+    assert ran_clk.len() == 2u64 && ran_clk[0].effect.place == 0u32 && ran_clk[1].effect.place == 1u32
+
+    // 5. Invalid conservation (over-debit / fee mismatch / duplicate after index) rejected by `bres_can_be_true`!
+    let bad_eff = the_eff(1u32, [989_990u64, 60u64, 1u64], [(0u8, 983_990u64)], .None) // dropped 6_000 vs fee 5_000!
+    let fbad = encode_bres_frame(2u8, 100u64, 0u64, 103u64, 102u64, the_bh(103u64), [(sig_c1, move bad_eff)])
+    let .Some((_, _, ran_bad)) = JustRun.new(103u64, move fbad).read(store, mut hist, exact, RuntimePayeeRegistry.new())? else { assert false; return }
+    assert ran_bad.is_empty()
+
+    // 6. `check_processed_eligibility` (`judge.blood`) also allows `SYSTEM_PROGRAM_ID`!
+    let ex_val = ExactState.new(X1, X1)
+    let cand_sys = ProcessedTxCandidate {
+        slot: X1 + 1u64,
+        engine_reported: true,
+        retracted: false,
+        engine_blockhash: the_bh(X1 + 1u64),
+        recorded_blockhash: the_bh(X1 + 1u64),
+        all_alts_known: true,
+        expected_fee: 5_000u64,
+        reported_fee: 5_000u64,
+        failed_err: .None,
+        changes: [
+            Change { key: THE_PAYER, before: Stand.sol(10_000u64), after: Stand.sol(5_000u64), writable: true, only_pays: false, is_drained: false, made: false },
+            Change { key: codec.SYSTEM_PROGRAM_ID, before: Stand.sol(1u64), after: Stand.sol(1u64), writable: false, only_pays: false, is_drained: false, made: false },
+        ],
+    }
+    let res_sys = check_processed_eligibility(cand_sys, ex_val)
+    assert res_sys == ProcessedVerdict.Eligible
+    }
+}
+
+// ============================================================================
+// Commit fc11135: tell at once what a transaction did that only names a vote account
+// ============================================================================
+
+priv fn run_vote_case(
+    base: str,
+    sum: u64,
+    rows: [(codec.Key, codec.StoredAccount)],
+    jito: codec.Key,
+    override_payee_jito: bool,
+) -> Vec<u32> needs { std.sys.Fs } {
+    let (store, hist) = open_stores_with(base, rows)
+    let (sig0, raw0, eff0, sig1, _, _) = build_block_102_txs()
+    let raw1 = build_legacy_raw(sig1, [THE_PAYER, THE_FRIEND, jito, codec.SYSTEM_PROGRAM_ID], 2u8)
+    let eff1 = the_eff(1u32, [989_990u64, 60u64, sum, 1u64], [(0u8, 984_990u64)], .Some(FAILED))
+    the_put_block(mut hist, 102u64, 101u64, [(sig0, move raw0), (sig1, move raw1)])
+
+    // VoteState v4: version=3u32, node=[0xA1;32], withdrawer=[0xA2;32], inflation=jito, block_rev=[0xA1;32], padded to 3_762B
+    let votes = std.bytes.Bytes.with_capacity(3_762)
+    votes.push_u32_le(3u32)
+    votes.push_bytes([0xA1u8; 32])
+    votes.push_bytes([0xA2u8; 32])
+    votes.push_bytes(jito.bytes)
+    votes.push_bytes([0xA1u8; 32])
+    while votes.len() < 3_762u64 { votes.push_byte(0u8) }
+
+    let exact = ExactState.new(X1, X1)
+    let reg = RuntimePayeeRegistry.new()
+    reg.register_vote_account(jito, votes.view_of())
+    if override_payee_jito {
+        reg.add_payee(jito)
+    }
+
+    let frame = encode_bres_frame(1u8, 100u64, 0u64, 102u64, 101u64, the_bh(102u64), [(sig0, move eff0), (sig1, move eff1)])
+    let out: Vec<u32> = []
+    if (try JustRun.new(102u64, move frame).read(store, mut hist, exact, reg)) is .Ok(.Some((_, _, ran))) {
+        for r in ran { out.push(r.effect.place) }
+    }
+    out
+}
+
+test "whoever_only_names_a_vote_account_is_told_at_once" {
+    provide { std.sys.Host } {
+    let jito = codec.key_from_base58("J1to1yufRnoWn81KYg1XkTWzmKjnYSnmE2VY8DGUJ9Qv")?
+    let shares = BLOCK_REVENUE_SHARING_FEATURE
+    let feature_prog = codec.key_from_base58("Feature111111111111111111111111111111111111")?
+    let HAS: u64 = 353_169_414_251u64
+
+    // Direct check of `paid_for_blocks` and `is_other_epoch`
+    assert is_other_epoch(488_159_999u64, 488_160_000u64)
+    assert !is_other_epoch(488_160_000u64, 488_591_999u64)
+    let dummy_written = [jito, codec.Key { bytes: [0xA1u8; 32] }, jito, codec.Key { bytes: [0xA1u8; 32] }]
+    let payees = paid_for_blocks(dummy_written)
+    assert payees.len() == 2u64 && payees[0] == codec.Key { bytes: [0xA1u8; 32] } && payees[1] == codec.Key { bytes: [0xA1u8; 32] }
+
+    let tmp1 = std.r#test.TempDir.with_prefix("tap-v1-")?
+    defer tmp1.close_quiet()
+    assert run_vote_case(tmp1.path(), HAS, [(jito, the_row(codec.VOTE_PROGRAM_ID, HAS, [3u8]))], jito, false) == [0u32, 1u32]
+
+    // Not if the engine has not heard yet what it paid for its place (`HAS + 800_000_000`).
+    let tmp2 = std.r#test.TempDir.with_prefix("tap-v2-")?
+    defer tmp2.close_quiet()
+    assert run_vote_case(tmp2.path(), HAS + 800_000_000u64, [(jito, the_row(codec.VOTE_PROGRAM_ID, HAS, [3u8]))], jito, false) == [0u32]
+
+    // Not if it collects the fees of its validator itself.
+    let tmp3 = std.r#test.TempDir.with_prefix("tap-v3-")?
+    defer tmp3.close_quiet()
+    assert run_vote_case(tmp3.path(), HAS, [(jito, the_row(codec.VOTE_PROGRAM_ID, HAS, [3u8]))], jito, true) == [0u32]
+
+    // SIMD-0123 feature inactive (`0`) -> allowed `[0, 1]`; active (`1`) -> blocked `[0]`.
+    let tmp4 = std.r#test.TempDir.with_prefix("tap-v4-")?
+    defer tmp4.close_quiet()
+    assert run_vote_case(
+        tmp4.path(),
+        HAS,
+        [(jito, the_row(codec.VOTE_PROGRAM_ID, HAS, [3u8])), (shares, the_row(feature_prog, 1u64, Vec.filled(9u64, 0u8)))],
+        jito,
+        false,
+    ) == [0u32, 1u32]
+
+    let tmp5 = std.r#test.TempDir.with_prefix("tap-v5-")?
+    defer tmp5.close_quiet()
+    assert run_vote_case(
+        tmp5.path(),
+        HAS,
+        [(jito, the_row(codec.VOTE_PROGRAM_ID, HAS, [3u8])), (shares, the_row(feature_prog, 1u64, Vec.filled(9u64, 1u8)))],
+        jito,
+        false,
+    ) == [0u32]
+
+    // Non-vote runtime-written account (`owner = SYSTEM_PROGRAM_ID`) -> NOT allowed `[0]`.
+    let tmp6 = std.r#test.TempDir.with_prefix("tap-v6-")?
+    defer tmp6.close_quiet()
+    assert run_vote_case(tmp6.path(), HAS, [(jito, the_row(codec.SYSTEM_PROGRAM_ID, HAS, []))], jito, false) == [0u32]
+    }
+}
+
+// ============================================================================
+// Commits 3290476 + 7043844 + 65d3f8a: real HTTP stand-in `/market/results/<slot>`,
+// retraction (`wrong_from`), `TOLD_WITHIN` retention, `set_engine_wrong`, `judged_slot`
+// ============================================================================
+
+priv fn serve_results_req(
+    req: http.HttpRequest,
+    expected_key: str,
+    replies: Map<u64, Vec<u8>>,
+) -> http.HttpResponse {
+    if !expected_key.is_empty() {
+        let got_key = req.header("x-send-key") ?? ""
+        if got_key != expected_key {
+            return http.HttpResponse { status: 403u16, headers: [], body: b"forbidden".to_vec() }
+        }
+    }
+    let prefix = "/market/results/"
+    if req.method != "GET" || req.path.len() <= prefix.len() || req.path[0..prefix.len()] != prefix {
+        return http.HttpResponse { status: 404u16, headers: [], body: [] }
+    }
+    let slot_str = req.path[prefix.len()..req.path.len()].clone()
+    let bs: [u8] = slot_str
+    let slot_acc: u64 = 0u64
+    for b in bs {
+        if b < '0' || b > '9' {
+            return http.HttpResponse { status: 400u16, headers: [], body: [] }
+        }
+        slot_acc = slot_acc * 10u64 + (b - '0').to_u64()
+    }
+    match replies.get_view(slot_acc) {
+        .Some(body) => http.HttpResponse {
+            status: 200u16,
+            headers: [("content-type", "application/octet-stream")],
+            body: body.view_of().to_vec(),
+        },
+        .None => http.HttpResponse { status: 404u16, headers: [], body: [] },
+    }
+}
+
+test "the_engine_is_asked_for_every_block_over_http_and_retains_first_words" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let tmp = std.r#test.TempDir.with_prefix("tap-http-")?
+    defer tmp.close_quiet()
+    let (store, hist) = open_stores_with(tmp.path(), [])
+    let exact = ExactState.new(X1, X1)
+    let reg = RuntimePayeeRegistry.new()
+
+    // Record blocks 101, 102, 104, 105, 106, 107, 2103
+    let slots: [u64; 7] = [101u64, 102u64, 104u64, 105u64, 106u64, 107u64, 2_103u64]
+    let replies: Map<u64, Vec<u8>> = Map.new()
+    let prev_req: u64 = 100u64
+    for i in 0u64..slots.len() {
+        let s = slots[i]
+        let sig = the_sig(s, 0u32)
+        let raw = build_legacy_raw(sig, [THE_PAYER, THE_FRIEND, codec.SYSTEM_PROGRAM_ID], 1u8)
+        the_put_block(mut hist, s, prev_req, [(sig, move raw)])
+        let eff = the_eff(0u32, [1_000_000u64, 50u64, 1u64], [(0u8, 994_990u64), (1u8, 60u64)], .None)
+        let wrong_from: u64 = if s == 106u64 { 105u64 } else { 0u64 }
+        let frame = encode_bres_frame(2u8, 100u64, wrong_from, s, prev_req, the_bh(s), [(sig, move eff)])
+        replies.insert(prev_req, move frame)
+        prev_req = s
+    }
+    // Also add a buggy response where head.slot <= asked slot (at query 9000 -> replies slot 9000)
+    let bad_sig = the_sig(9_000u64, 0u32)
+    let bad_eff = the_eff(0u32, [1_000_000u64, 50u64, 1u64], [(0u8, 995_000u64)], .None)
+    replies.insert(9_000u64, encode_bres_frame(2u8, 100u64, 0u64, 9_000u64, 8_999u64, the_bh(9_000u64), [(bad_sig, move bad_eff)]))
+
+    let server = http.HttpServer.bind_tcp("127.0.0.1", 0u16, 65_536u64)?
+    defer http.HttpServer.close(move server)
+    let node_url = "http://127.0.0.1:${server.port}"
+    let secret = "engine-test-key"
+
+    let fw = FirstWordStore.new()
+    let waiting = EngineWaitingQueue.new(64_000_000u64)
+    let heard_slots: Vec<u64> = []
+
+    // 1. Query 404 (no block behind 2_103) -> returns `.None`
+    let miss = scope {
+        let t = fork { server.serve_once_net({ req => serve_results_req(req, secret, replies) })? }
+        let r = try fetch_engine_results_http(node_url, 2_103u64, secret)
+        let _ = t.join()?
+        r?
+    }
+    assert miss is .None
+
+    // 2. Query head.slot <= slot (9_000 -> 9_000) -> rejected!
+    let bad_res = scope {
+        let t = fork { server.serve_once_net({ req => serve_results_req(req, secret, replies) })? }
+        let r = try fetch_engine_results_http(node_url, 9_000u64, secret)
+        let _ = t.join()?
+        r
+    }
+    assert bad_res is .Err(_)
+
+    // 3. Walk the full sequence 100 -> 101 -> 102 -> 104 -> 105 -> 106 (retracts 105..=106!) -> 107 -> 2_103
+    let cursor: u64 = 100u64
+    let newest: u64 = 100u64
+    for _ in 0u64..7u64 {
+        let fetched_opt = scope {
+            let t = fork { server.serve_once_net({ req => serve_results_req(req, secret, replies) })? }
+            let r = try fetch_engine_results_http(node_url, cursor, secret)
+            let _ = t.join()?
+            r?
+        }
+        let .Some(fetched) = fetched_opt else { assert false; return }
+        cursor = fetched.head.slot
+        // Verify 105 WAS present right before 106 arrives!
+        if cursor == 106u64 {
+            assert fw.first_word(105u64, the_bh(105u64), 0u32) == .Some(.None)
+        }
+        let jr_opt = fw.apply_fetched_block(mut waiting, move fetched, newest)
+        if jr_opt is .Some(jr) {
+            heard_slots.push(jr.slot)
+            let _ = fw.hear(jr, store, mut hist, exact, reg)?
+        }
+        if cursor > newest { newest = cursor }
+    }
+    // 106 had wrong_from = 105, so 106 was NOT forwarded and 105 was retracted!
+    assert heard_slots == [101u64, 102u64, 104u64, 105u64, 107u64, 2_103u64]
+    assert waiting.slots() == [104u64, 107u64, 2_103u64]
+    assert fw.first_word(105u64, the_bh(105u64), 0u32) is .None
+    assert fw.first_effects(105u64, the_bh(105u64))? is .None
+    assert fw.first_word(2_103u64, the_bh(2_103u64), 0u32) == .Some(.None)
+
+    // 4. `set_engine_wrong` refuses `first_effects` while keeping `first_word`; `set_judged_slot` clears `did`!
+    assert fw.first_effects(2_103u64, the_bh(2_103u64))? is .Some(_)
+    fw.set_engine_wrong(true)
+    assert fw.first_effects(2_103u64, the_bh(2_103u64))? is .None
+    assert fw.first_word(2_103u64, the_bh(2_103u64), 0u32) == .Some(.None)
+    fw.set_engine_wrong(false)
+    assert fw.first_effects(2_103u64, the_bh(2_103u64))? is .Some(_)
+    fw.set_judged_slot(2_103u64)
+    assert fw.first_effects(2_103u64, the_bh(2_103u64))? is .None
+
+    // 5. `only_the_first_words_of_the_newest_blocks_are_kept`: `[101, 102, 101 + 2_000, 102 + 2_000]` -> `[1, 2, 3, 3]`
+    let fw_ret = FirstWordStore.new()
+    let ret_slots: [u64; 4] = [101u64, 102u64, 101u64 + FIRST_WORD_TOLD_WITHIN, 102u64 + FIRST_WORD_TOLD_WITHIN]
+    let counts: Vec<u64> = []
+    for rs in ret_slots {
+        let sig = the_sig(rs, 0u32)
+        let raw = build_legacy_raw(sig, [THE_PAYER, THE_FRIEND, codec.SYSTEM_PROGRAM_ID], 1u8)
+        let parsed = codec.parse_transaction(raw.view_of())?
+        let rtx = RanTx {
+            rank: 0u32,
+            signature: sig,
+            raw_tx: move raw,
+            parsed: move parsed,
+            all_keys: [THE_PAYER, THE_FRIEND, codec.SYSTEM_PROGRAM_ID],
+            loaded_writable: [],
+            loaded_readonly: [],
+            effect: the_eff(0u32, [1_000_000u64, 50u64, 1u64], [(0u8, 995_000u64)], .None),
+        }
+        fw_ret.put_block_words(rs, the_bh(rs), [move rtx])?
+        counts.push(fw_ret.block_count())
+    }
+    assert counts == [1u64, 2u64, 3u64, 3u64]
+    assert fw_ret.first_word(101u64, the_bh(101u64), 0u32) is .None
+    assert fw_ret.first_word(102u64, the_bh(102u64), 0u32) == .Some(.None)
+    }
+}

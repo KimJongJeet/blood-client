@@ -97,7 +97,7 @@ export function QuicWritePath() {
         <P>
           Who leads follows from the stakes. A leader has {TURN} slots in a row, and an epoch has 108,000 such turns. The stakes of an epoch stand in the
           snapshots that validators hand out. Our server reads them there and checks that the sums agree. Then it draws the turns the way Solana does, with
-          ChaCha20 and by weight, in <C>state/src/schedule.rs</C>.
+          ChaCha20 and by weight, in <C>state/pkg/leaders/schedule.blood</C>.
         </P>
         <P>
           The node gets the next turns from there, up to {SCHEDULE_MAX} at a time. At first it does not rely on them. Only when the leaders of four turns have

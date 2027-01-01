@@ -1,0 +1,105 @@
+namespace state_app
+
+priv fn se_key(tag: u8) -> codec.Key {
+    let bytes: [u8; 32] = [tag; 32]
+    codec.Key { bytes }
+}
+
+priv fn se_effect() -> tap.BresEffect {
+    tap.BresEffect {
+        place: 3u32,
+        err: .Some("{\"InstructionError\":[0,{\"Custom\":1}]}"),
+        units: 777u64,
+        fee: 5_000u64,
+        before: [10u64, 20u64, 30u64],
+        after: [(1u8, 25u64)],
+        purses: [
+            tap.BresPurse.new(1u8, se_key(7u8), se_key(8u8), 6u8, .Some(1_500_000u64), .Some(0u64), false),
+            tap.BresPurse.new(2u8, se_key(7u8), se_key(9u8), 0u8, .None, .Some(42u64), true),
+        ],
+        calls: .Some([
+            tap.BresCall { outer: 0u8, height: 2u8, program: 2u8, accounts: [0u8, 1u8], data: [7u8] },
+            tap.BresCall { outer: 0u8, height: 3u8, program: 2u8, accounts: [1u8], data: [] },
+            tap.BresCall { outer: 4u8, height: 2u8, program: 1u8, accounts: [], data: [8u8, 9u8] },
+        ]),
+        returned: .Some((se_key(5u8), [1u8, 2u8])),
+        log: .Some([b"Program log: hi".to_vec(), [0x61u8, 0xffu8, 0x62u8], []]),
+    }
+}
+
+priv fn se_event(effect: tap.BresEffect) -> streams.LiveTxEvent {
+    let sig: [u8; 64] = [1u8; 64]
+    stream_event_of_effect(
+        900u64,
+        3u32,
+        codec.Signature { bytes: sig },
+        [1u8, 2u8, 3u8],
+        false,
+        [se_key(1u8), se_key(2u8), se_key(1u8)],
+        [se_key(2u8)],
+        [],
+        effect,
+    )
+}
+
+test "streams: a result carries everything that the engine says about a transaction" {
+    let e = se_event(se_effect())
+    assert e.slot == 900u64 && e.rank == 3u32 && e.result_known && e.fee == 5_000u64
+    assert e.err == .Some("{\"InstructionError\":[0,{\"Custom\":1}]}")
+    assert e.compute_units == .Some(777u64)
+    assert e.pre_balances == [10u64, 20u64, 30u64] && e.post_balances == [10u64, 25u64, 30u64]
+    // Every account once, and those of the tables apart.
+    assert e.mentions == [se_key(1u8), se_key(2u8)]
+    assert e.loaded_writable == [se_key(2u8)] && e.loaded_readonly.is_empty()
+
+    // An account that was no token account before has no balance before.
+    assert e.pre_token_balances.len() == 1u64 && e.post_token_balances.len() == 2u64
+    let before = e.pre_token_balances[0]
+    assert before.account_index == 1u32
+    assert before.mint == codec.key_to_base58(se_key(7u8)) && before.owner == codec.key_to_base58(se_key(8u8))
+    assert before.program_id == codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)
+    let .Some(was) = before.ui_token_amount else { assert false; return }
+    assert was.amount == "1500000" && was.ui_amount_string == "1.5" && was.decimals == 6u32 && was.ui_amount() == 1.5
+    let .Some(is_now) = e.post_token_balances[0].ui_token_amount else { assert false; return }
+    assert is_now.amount == "0" && is_now.ui_amount_string == "0" && is_now.ui_amount() == 0.0
+    let second = e.post_token_balances[1]
+    assert second.program_id == codec.key_to_base58(codec.TOKEN_2022_PROGRAM_ID)
+    let .Some(whole) = second.ui_token_amount else { assert false; return }
+    assert whole.amount == "42" && whole.ui_amount_string == "42" && whole.decimals == 0u32 && whole.ui_amount() == 42.0
+
+    // The calls stand under the instruction they belong to, in order.
+    assert e.inner_instructions_known && e.inner_instructions.len() == 2u64
+    assert e.inner_instructions[0].index == 0u32 && e.inner_instructions[0].instructions.len() == 2u64
+    assert e.inner_instructions[1].index == 4u32 && e.inner_instructions[1].instructions.len() == 1u64
+    let first = e.inner_instructions[0].instructions[0]
+    assert first.program_id_index == 2u32 && first.accounts == [0u8, 1u8] && first.data == [7u8]
+    assert first.stack_height == .Some(2u32)
+
+    let .Some(back) = e.return_data else { assert false; return }
+    assert e.return_data_known && back.data == [1u8, 2u8] && back.program_id == Vec.filled(32u64, 5u8)
+
+    // What is no text is replaced, and an empty line stays one.
+    assert e.logs_known && e.logs == ["Program log: hi", "a\u{fffd}b", ""]
+}
+
+test "streams: what the engine does not say about a transaction counts as unknown" {
+    let effect = se_effect()
+    effect.calls = .None
+    effect.log = .None
+    effect.returned = .None
+    effect.purses = []
+    effect.err = .None
+    let e = se_event(effect)
+    assert e.result_known && e.err is .None
+    assert !e.logs_known && e.logs.is_empty()
+    assert !e.inner_instructions_known && e.inner_instructions.is_empty()
+    assert !e.return_data_known && e.return_data is .None
+    assert e.pre_token_balances.is_empty() && e.post_token_balances.is_empty()
+}
+
+test "streams: a token amount is a number where it can be one" {
+    assert stream_ui_amount(0u64, 6u8) == 0.0
+    assert stream_ui_amount(5u64, 1u8) == 0.5
+    assert stream_ui_amount(5u64, 20u8) == 0.0
+    assert stream_ui_amount(std.u64.MAX, 0u8) == std.u64.MAX.to_f64()
+}

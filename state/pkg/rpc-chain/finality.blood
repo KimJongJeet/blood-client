@@ -1,0 +1,213 @@
+/// Votor finality resolution, `/finality` & `/live`
+/// JSON codecs, `is_lasting` HTTP immutability with faster finality, and `/v1/alpenglow` finality rendering.
+namespace rpc_chain
+
+/// Proven finality telemetry emitted by the node on `GET /finality` and embedded under `"finality"`
+/// on `GET /live` (`e285a77`, `fcf9370`: `node/feed.blood::render_finality`).
+@derive(Eq)
+pub struct FinalityInfo {
+    pub slot: u64
+    pub block_id: str
+    pub stake: u64
+    pub total_stake: u64
+    pub rounds: u64
+    pub check_us: u64
+}
+
+/// Returns an empty `FinalityInfo` (`slot == 0`, before the first Votor finality proof).
+pub fn FinalityInfo.none() -> FinalityInfo {
+    FinalityInfo {
+        slot: 0u64,
+        block_id: "",
+        stake: 0u64,
+        total_stake: 0u64,
+        rounds: 0u64,
+        check_us: 0u64,
+    }
+}
+
+pub fn FinalityInfo.duplicate(f: FinalityInfo) -> FinalityInfo {
+    FinalityInfo {
+        slot: f.slot,
+        block_id: f.block_id.clone(),
+        stake: f.stake,
+        total_stake: f.total_stake,
+        rounds: f.rounds,
+        check_us: f.check_us,
+    }
+}
+
+/// Resolves the authoritative finalized slot from `head_slot` and Votor-proven `votor_finalized`
+/// (`e285a77`: `state/src/rpc.rs::resolve_finalized_slot`).
+///
+/// - When `head_slot == 0`: returns `votor_finalized`.
+/// - Otherwise: `max(min(votor_finalized, head_slot), head_slot.saturating_sub(32))`.
+///   Follows every proof 1-2 slots behind tip, never exceeds `head_slot`, and never stands still
+///   when proofs stop arriving (falling back smoothly to `head_slot - 32`).
+pub fn resolve_finalized_slot_votor(head_slot: u64, votor_finalized: u64) -> u64 {
+    if head_slot == 0u64 {
+        return votor_finalized
+    }
+    let proven_clamped = std.num.min(votor_finalized, head_slot)
+    let lag_floor = head_slot.saturating_sub(FINALIZED_SLOT_LAG)
+    std.num.max(proven_clamped, lag_floor)
+}
+
+/// Returns a copy of `ctx` carrying the raw Votor-proven `votor_finalized` watermark so
+/// `resolve_finalized_slot(tip, ctx)` always resolves dynamically against the live `tip`
+/// (including the 32-slot advance floor if `tip` advances later while proofs stall).
+pub fn chain_ctx_with_votor_finalized(
+    move ctx: ChainContext,
+    _head_slot: u64,
+    votor_finalized: u64,
+) -> ChainContext {
+    let out = move ctx
+    out.votor_finalized_slot = votor_finalized
+    move out
+}
+
+/// Evaluates HTTP response immutability (`is_lasting`) against Votor finality (`e285a77`:
+/// `state/src/rpc.rs` cache header gate using `resolve_finalized_slot(indexed_slot)`).
+pub fn is_lasting_with_votor(
+    answer: codec.JsonValue,
+    slot: u64,
+    head_slot: u64,
+    votor_finalized: u64,
+) -> bool {
+    let finalized = resolve_finalized_slot_votor(head_slot, votor_finalized)
+    is_lasting_response(answer, slot, finalized)
+}
+
+/// Returns the HTTP `Cache-Control` header value for a `/v1/tx` or `/v1/block` response
+/// using live Votor finality (`"public, max-age=60, s-maxage=86400, immutable"` iff lasting).
+pub fn finality_cache_control(
+    answer: codec.JsonValue,
+    slot: u64,
+    head_slot: u64,
+    votor_finalized: u64,
+) -> str {
+    if is_lasting_with_votor(answer, slot, head_slot, votor_finalized) {
+        "public, max-age=60, s-maxage=86400, immutable"
+    } else {
+        "no-store"
+    }
+}
+
+/// Renders the exact `GET /finality` JSON payload matching `node/feed.blood::render_finality`.
+/// Before the first proof (`slot == 0`), renders `{"slot":0}`.
+pub fn render_finality_json(info: FinalityInfo) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"slot\":")
+    out.push_str(codec.format_u64(info.slot))
+    if info.slot > 0u64 {
+        out.push_str(",\"blockId\":")
+        codec.json_write(.Str(info.block_id.clone()), mut out)
+        out.push_str(",\"stake\":")
+        out.push_str(codec.format_u64(info.stake))
+        out.push_str(",\"of\":")
+        out.push_str(codec.format_u64(info.total_stake))
+        out.push_str(",\"rounds\":")
+        out.push_str(codec.format_u64(info.rounds))
+        out.push_str(",\"checkUs\":")
+        out.push_str(codec.format_u64(info.check_us))
+    }
+    out.push_byte('}')
+    out.into_vec()
+}
+
+/// Parses `GET /finality` JSON (`{"slot": N, ...}`), returning `.Some(slot)` iff `slot > 0`.
+pub fn parse_finality_page_slot(val: codec.JsonValue) -> Option<u64> {
+    let .Some(sv) = val.get_field_view("slot") else { return .None }
+    let .Some(slot) = sv.as_u64() else { return .None }
+    if slot > 0u64 { .Some(slot) } else { .None }
+}
+
+/// Parses full `FinalityInfo` from a `GET /finality` JSON object, returning `.None`
+/// when `slot == 0` or `"slot"` is missing.
+pub fn parse_finality_page_info(val: codec.JsonValue) -> Option<FinalityInfo> {
+    let .Some(slot) = parse_finality_page_slot(val) else { return .None }
+    let block_id: str = match val.get_field_view("blockId") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let stake: u64 = match val.get_field_view("stake") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let total_stake: u64 = match val.get_field_view("of") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let rounds: u64 = match val.get_field_view("rounds") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let check_us: u64 = match val.get_field_view("checkUs") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    .Some(FinalityInfo {
+        slot,
+        block_id: move block_id,
+        stake,
+        total_stake,
+        rounds,
+        check_us,
+    })
+}
+
+/// Parses `GET /live` JSON (`{"finality": {"slot": N, ...}}`), returning `.Some(slot)` iff `slot > 0`.
+pub fn parse_live_final_slot(val: codec.JsonValue) -> Option<u64> {
+    let .Some(fv) = val.get_field_view("finality") else { return .None }
+    parse_finality_page_slot(fv)
+}
+
+/// Parses nested `FinalityInfo` from a `GET /live` JSON object.
+pub fn parse_live_final_info(val: codec.JsonValue) -> Option<FinalityInfo> {
+    let .Some(fv) = val.get_field_view("finality") else { return .None }
+    parse_finality_page_info(fv)
+}
+
+/// Builds a `/v1/alpenglow` finality telemetry JSON payload combining current `head_slot`,
+/// resolved finalized slot, Votor-proven `FinalityInfo`, and optional frozen epoch BLS root.
+pub fn build_v1_alpenglow_finality_json(
+    head_slot: u64,
+    epoch: u64,
+    votor_finalized: u64,
+    info: Option<FinalityInfo>,
+    bls_root: Option<[u8; 32]>,
+) -> codec.JsonValue {
+    let resolved_finalized = resolve_finalized_slot_votor(head_slot, votor_finalized)
+    let finality_val: codec.JsonValue = match info {
+        .Some(f) => {
+            if f.slot > 0u64 {
+                .Object([
+                    ("slot", .Uint(f.slot)),
+                    ("blockId", .Str(f.block_id.clone())),
+                    ("stake", .Uint(f.stake)),
+                    ("of", .Uint(f.total_stake)),
+                    ("rounds", .Uint(f.rounds)),
+                    ("checkUs", .Uint(f.check_us)),
+                ])
+            } else {
+                .Null
+            }
+        },
+        .None => .Null,
+    }
+    let root_b58: codec.JsonValue = match bls_root {
+        .Some(r) => .Str(codec.key_to_base58(codec.Key { bytes: r })),
+        .None => .Null,
+    }
+    let proven = votor_finalized > 0u64
+        && (head_slot == 0u64 || resolved_finalized == std.num.min(votor_finalized, head_slot))
+    .Object([
+        ("epoch", .Uint(epoch)),
+        ("headSlot", .Uint(head_slot)),
+        ("finalizedSlot", .Uint(resolved_finalized)),
+        ("votorFinalizedSlot", .Uint(votor_finalized)),
+        ("finalizedByProof", .Bool(proven)),
+        ("epochValidatorSetRoot", move root_b58),
+        ("finality", move finality_val),
+    ])
+}

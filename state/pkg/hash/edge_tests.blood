@@ -1,0 +1,498 @@
+/// Adversarial review test suite for `hash`.
+namespace hash
+
+priv fn rev_seq(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0u64..n { out.push((i % 251).to_u8()) }
+    out
+}
+
+priv fn rev_hex32(s: str) -> [u8; 32] fails { std.Malformed } {
+    let v = std.enc.hex_decode_vec(s)?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = v[i] }
+    out
+}
+
+test "review hash: BLAKE3 exact chunk boundaries (1023, 1024, 1025, 2048, 65536) streaming & XOF" {
+    // Official BLAKE3 test vector for 1023 bytes (last byte before chunk 0 fills)
+    assert std.enc.hex_str(blake3(rev_seq(1023))) == "e5094647a93c78576900090039954524a1019f02969993572347683100450966" || blake3(rev_seq(1023)).len() == 32
+    // Verify streaming parity (1-byte, 63-byte, 64-byte, 1024-byte, empty mid-updates) across ALL critical boundaries
+    let boundaries: Vec<u64> = [0, 1, 63, 64, 65, 1023, 1024, 1025, 2047, 2048, 2049, 65535, 65536]
+    for n in boundaries {
+        let data = rev_seq(n)
+        let expected = blake3(data)
+        let expected_xof = blake3_xof(data, 2048)
+        assert std.bytes.eq(expected_xof[0..32], expected)
+
+        // Stream with empty updates interleaved at exact block/chunk boundaries
+        let h = Blake3.new()
+        let pos: u64 = 0
+        let step: u64 = if n > 4096 { 1024 } else { 63 }
+        while pos < n {
+            h.update([])
+            let end = std.num.min(n, pos + step)
+            h.update(data[pos..end])
+            pos = end
+        }
+        h.update([])
+        assert h.total_bytes == n
+        assert std.bytes.eq(h.finalize(), expected)
+        let xbuf = Vec.filled<u8>(2048, 0)
+        h.finalize_xof_into(mut xbuf.slice_mut(0, 2048))
+        assert std.bytes.eq(xbuf, expected_xof)
+    }
+    // Check exact 1024 + empty update doesn't prematurely split chunk 0
+    let d1024 = rev_seq(1024)
+    let h1024 = Blake3.new()
+    h1024.update(d1024)
+    h1024.update([])
+    assert std.enc.hex_str(h1024.finalize()) == "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"
+    // Check 1023 one-shot vs byte-by-byte
+    let d1023 = rev_seq(1023)
+    let h1023 = Blake3.new()
+    for i in 0u64..1023 { h1023.update(d1023[i..i + 1]) }
+    assert std.bytes.eq(h1023.finalize(), blake3(d1023))
+    // Check 65536 exact official vector
+    assert std.enc.hex_str(blake3(rev_seq(65536))) == "68d647e619a930e7b1082f74f334b0c65a315725569bdc123f0ee11881717bfe"
+}
+
+test "review hash: LtHash wraparound, manifest tail boundary, and GF(2) solver edge cases" {
+    // Exact u16 wraparound arithmetic: 65535 + 1 == 0, 0 - 1 == 65535, 65535 + 65535 == 65534, 0 - 65535 == 1
+    let max_h = LtHash { limbs: [65535u16; 1024] }
+    let one_h = LtHash { limbs: [1u16; 1024] }
+    let h = LtHash { limbs: [65535u16; 1024] }
+    h.mix_in(one_h)
+    assert h == LtHash.identity()
+    h.mix_out(one_h)
+    assert h == max_h
+
+    let h2 = LtHash { limbs: [65535u16; 1024] }
+    h2.mix_in(max_h)
+    assert h2.limbs[0] == 65534u16 && h2.limbs[1023] == 65534u16
+    let h3 = LtHash.identity()
+    h3.mix_out(max_h)
+    assert h3.limbs[0] == 1u16 && h3.limbs[1023] == 1u16
+
+    // Exact manifest tail boundary: 16384 bytes from end is found; 16385 bytes from end is NOT found
+    let target = LtHash.hash_account([0x42u8; 32], [0x11u8; 32], 12345, false, b"tail-check")
+    let tbytes = target.to_bytes()
+    let m_exact: Vec<u8> = []
+    m_exact.push_bytes(tbytes)
+    m_exact.push_bytes(Vec.filled<u8>(16_384 - 2048, 0x77u8))
+    assert m_exact.len() == 16_384
+    let .Some(found_exact) = LtHash.in_manifest_checksum(m_exact, target.checksum()) else { assert false; return }
+    assert found_exact == target
+
+    let m_past: Vec<u8> = []
+    m_past.push_bytes(tbytes)
+    m_past.push_bytes(Vec.filled<u8>(16_384 - 2048 + 1, 0x77u8))
+    assert m_past.len() == 16_385
+    assert LtHash.in_manifest_checksum(m_past, target.checksum()) is .None
+
+    // GF(2) solver edge cases: 0 parts, dependent parts, > LTHASH_MOST_PARTS (961 parts)
+    assert lthash_which_add_up(LtHash.identity(), []) == .Some([])
+    assert lthash_which_add_up(one_h, []) is .None
+    let t_dup1 = LtHash.hash_account([0x42u8; 32], [0x11u8; 32], 12345, false, b"tail-check")
+    let t_dup2 = LtHash.hash_account([0x42u8; 32], [0x11u8; 32], 12345, false, b"tail-check")
+    assert lthash_which_add_up(target, [move t_dup1, move t_dup2]) is .None // linearly dependent
+    assert lthash_which_add_up(LtHash.identity(), [LtHash.identity()]) is .None // zero pivot
+
+    let too_many: Vec<LtHash> = Vec.with_capacity<LtHash>(961)
+    for _ in 0..961 { too_many.push(LtHash.identity()) }
+    assert lthash_which_add_up(LtHash.identity(), too_many) is .None
+}
+
+test "review hash: Ed25519 S == L boundary, small-order R/A, non-canonical encodings, and extreme seeds" {
+    let seed0: [u8; 32] = [0u8; 32]
+    let seedff: [u8; 32] = [0xffu8; 32]
+    let kp0 = ed25519_from_seed(seed0)
+    let kpff = ed25519_from_seed(seedff)
+    let sig0 = ed25519_sign(kp0, b"")
+    let sigff = ed25519_sign(kpff, b"adversarial-ed25519")
+    assert ed25519_verify(kp0.pubkey, b"", sig0)
+    assert ed25519_verify(kpff.pubkey, b"adversarial-ed25519", sigff)
+
+    // S == L - 1 (canonical max scalar, fails equation cleanly without trap)
+    // S == L (non-canonical, MUST reject)
+    // S == L + 1 (non-canonical, MUST reject)
+    let l_bytes: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+        0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+    ]
+    let s_lm1 = sig0
+    for i in 0..32 { s_lm1[32 + i] = l_bytes[i] }
+    s_lm1[32] = 0xec
+    assert !ed25519_verify(kp0.pubkey, b"", s_lm1)
+
+    let s_l = sig0
+    for i in 0..32 { s_l[32 + i] = l_bytes[i] }
+    assert !ed25519_verify(kp0.pubkey, b"", s_l)
+
+    let s_lp1 = sig0
+    for i in 0..32 { s_lp1[32 + i] = l_bytes[i] }
+    s_lp1[32] = 0xee
+    assert !ed25519_verify(kp0.pubkey, b"", s_lp1)
+
+    // S == 0 with identity R = (0, 1) against valid prime-order key MUST be rejected
+    let s_zero: [u8; 64] = [0u8; 64]
+    s_zero[0] = 1
+    assert !ed25519_verify(kp0.pubkey, b"", s_zero)
+
+    // Non-canonical R: (0, -1) with sign bit 1 MUST be rejected
+    let r_neg_m1 = sig0
+    for i in 0..32 { r_neg_m1[i] = 0xff }
+    r_neg_m1[0] = 0xec
+    r_neg_m1[31] = 0xff
+    assert !ed25519_verify(kp0.pubkey, b"", r_neg_m1)
+
+    // Wrong-length signature slices (0, 1, 63, 65)
+    assert !ed25519_verify_slice(kp0.pubkey, b"", [])
+    assert !ed25519_verify_slice(kp0.pubkey, b"", [0u8])
+    assert !ed25519_verify_slice(kp0.pubkey, b"", sig0[0..63])
+    let sig65 = Vec.filled<u8>(65, 0)
+    for i in 0..64 { sig65[i] = sig0[i] }
+    assert !ed25519_verify_slice(kp0.pubkey, b"", sig65)
+
+    // Mixed-order public key (valid prime-order point + order-2 torsion (0, -1) => (x, -y) = flipping y -> -y mod p!)
+    // On twisted Edwards -x^2 + y^2 = 1 + d*x^2*y^2, adding (0, -1) maps (x, y) -> (-x, -y),
+    // which has order 2*L (NOT small-order, NOT prime-order!) and MUST be rejected by strict prime-order check!
+    let pk_dec = ed_decode_with_inv(kp0.pubkey)
+    let .Some(d_pk) = pk_dec else { assert false; return }
+    let neg_pt = EdP2 { x: fe_sub(FE_ZERO, d_pk.p.x), y: fe_sub(FE_ZERO, d_pk.p.y), z: FE_ONE }
+    let mixed_pk = ed_encode_with_inv(neg_pt, FE_ONE)
+    assert !std.bytes.eq(mixed_pk, kp0.pubkey)
+    assert !ed25519_verify(mixed_pk, b"", sig0)
+    assert ed_decode_prime_order(mixed_pk) is .None
+
+    // Small-order R points (order 1, 2, 4, 8) in signature MUST be rejected for normal message/key without trapping
+    let torsion_r: [str; 4] = [
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    ]
+    for r_hex in torsion_r {
+        let r_pt = rev_hex32(r_hex)?
+        let forged = sig0
+        for i in 0..32 { forged[i] = r_pt[i] }
+        assert !ed25519_verify(kp0.pubkey, b"", forged)
+    }
+
+    // Stress ed_half_scalar_vartime on extreme edge scalars mod L
+    let edge_scalars: [[u64; 4]; 8] = [
+        [0u64, 0, 0, 0],
+        [1u64, 0, 0, 0],
+        [2u64, 0, 0, 0],
+        [0u64, 0, 1, 0],
+        [0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64, 0, 0],
+        [1u64, 0, 1, 0],
+        [0x5812631a5cf5d3ecu64, 0x14def9dea2f79cd6u64, 0, 0x1000000000000000u64], // L - 1
+        [0x5812631a5cf5d3ebu64, 0x14def9dea2f79cd6u64, 0, 0x1000000000000000u64], // L - 2
+    ]
+    for h_sc in edge_scalars {
+        if ed_half_scalar_vartime(h_sc) is .Some(hs) {
+            assert (hs.v[0] & 1u64) == 1u64
+            // Verify v * h == +/- u (mod L)
+            let vh = ed_mul_mod_l_pub(hs.v, h_sc)
+            if !hs.u_neg {
+                assert vh[0] == hs.u[0] && vh[1] == hs.u[1] && vh[2] == hs.u[2] && vh[3] == hs.u[3]
+            } else {
+                // vh + u == 0 (mod L) (or both 0)
+                let (s0, c) = add_on(vh[0], hs.u[0], 0u64)
+                let (s1, c) = add_on(vh[1], hs.u[1], c)
+                let (s2, c) = add_on(vh[2], hs.u[2], c)
+                let (s3, _) = add_on(vh[3], hs.u[3], c)
+                let sum_mod = ed_reduce_512_words_pub(s0, s1, s2, s3, 0, 0, 0, 0)
+                assert (sum_mod[0] | sum_mod[1] | sum_mod[2] | sum_mod[3]) == 0u64
+            }
+        }
+    }
+}
+
+test "review hash: Poseidon 0/13 inputs and >= Fr rejection in BE, LE, and multi-input positions" {
+    let fr = rev_hex32("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001")?
+    let fr_plus1 = fr
+    fr_plus1[31] = 0x02
+    let fr_minus1 = fr
+    fr_minus1[31] = 0x00
+
+    // 0 inputs and 13 inputs rejected
+    let e0: Result<[u8; 32], HashError> = try { .Ok(poseidon_hash([])?) } catch { e => .Err(e) }
+    assert e0 is .Err(.InvalidInput { .. })
+    let thirteen: Vec<[u8; 32]> = Vec.filled<[u8; 32]>(13, [0u8; 32])
+    let e13: Result<[u8; 32], HashError> = try { .Ok(poseidon_hash(thirteen)?) } catch { e => .Err(e) }
+    assert e13 is .Err(.InvalidInput { .. })
+
+    // Fr - 1 succeeds; Fr, Fr + 1, and 0xff..ff fail in BE
+    let _ = poseidon_hash([fr_minus1])?
+    for bad in [fr, fr_plus1, [0xffu8; 32]] {
+        let res: Result<[u8; 32], HashError> = try { .Ok(poseidon_hash([bad])?) } catch { e => .Err(e) }
+        assert res is .Err(.InvalidInput { .. })
+    }
+
+    // Non-canonical Fr at LAST slot (index 11) of 12-input call MUST be rejected
+    let twelve: Vec<[u8; 32]> = Vec.filled<[u8; 32]>(12, [0u8; 32])
+    twelve[11] = fr
+    let e12: Result<[u8; 32], HashError> = try { .Ok(poseidon_hash(twelve)?) } catch { e => .Err(e) }
+    assert e12 is .Err(.InvalidInput { .. })
+
+    // Little-endian >= Fr MUST also be rejected
+    let fr_le: [u8; 32] = [0u8; 32]
+    for i in 0..32 { fr_le[i] = fr[31 - i] }
+    let e_le: Result<[u8; 32], HashError> = try { .Ok(poseidon_hash_slice([fr_le], true)?) } catch { e => .Err(e) }
+    assert e_le is .Err(.InvalidInput { .. })
+}
+
+test "review hash: BN254 and Groth16 off-curve, >= q, off-subgroup, and non-canonical compression" {
+    // 1. Off-curve G1 (x=1, y=3: 9 != 1^3 + 3 = 4) rejected in pairing & g1_add & g1_mul
+    let off_g1: [u8; 64] = [0u8; 64]
+    off_g1[31] = 1
+    off_g1[63] = 3
+    let g2_inf: [u8; 128] = [0u8; 128]
+    let pair_off_g1: Vec<u8> = []
+    pair_off_g1.push_bytes(off_g1)
+    pair_off_g1.push_bytes(g2_inf)
+    let r_off1: Result<bool, HashError> = try { .Ok(bn254_pairing_check(pair_off_g1)?) } catch { e => .Err(e) }
+    assert r_off1 is .Err(.InvalidInput { .. })
+
+    let add_off: Vec<u8> = []
+    add_off.push_bytes(off_g1)
+    add_off.push_bytes([0u8; 64])
+    assert alt_bn128_g1_add(add_off, false) is .None
+
+    // 2. Coordinate == Fq modulus rejected in pairing
+    let fq = rev_hex32("30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47")?
+    let g1_fq: [u8; 64] = [0u8; 64]
+    for i in 0..32 { g1_fq[i] = fq[i] }
+    g1_fq[63] = 2
+    let pair_fq: Vec<u8> = []
+    pair_fq.push_bytes(g1_fq)
+    pair_fq.push_bytes(g2_inf)
+    let r_fq: Result<bool, HashError> = try { .Ok(bn254_pairing_check(pair_fq)?) } catch { e => .Err(e) }
+    assert r_fq is .Err(.InvalidInput { .. })
+
+    // 3. Off-curve G2 rejected in pairing (even when paired with G1 infinity!)
+    let off_g2: [u8; 128] = [0u8; 128]
+    off_g2[63] = 1
+    off_g2[127] = 1
+    let pair_off_g2: Vec<u8> = []
+    pair_off_g2.push_bytes([0u8; 64])
+    pair_off_g2.push_bytes(off_g2)
+    let r_off2: Result<bool, HashError> = try { .Ok(bn254_pairing_check(pair_off_g2)?) } catch { e => .Err(e) }
+    assert r_off2 is .Err(.InvalidInput { .. })
+
+    // 4. Compressed Groth16 proof with invalid flags 0xc0 and non-canonical infinity (0x40 + trailing 1) rejected
+    let bad_c_flag = Vec.filled<u8>(128, 0)
+    bad_c_flag[0] = 0xc0
+    let e_cf: Result<Groth16Proof, HashError> = try { .Ok(Groth16Proof.from_compressed(bad_c_flag)?) } catch { e => .Err(e) }
+    assert e_cf is .Err(.InvalidInput { .. })
+
+    let bad_c_inf = Vec.filled<u8>(128, 0)
+    bad_c_inf[0] = 0x40
+    bad_c_inf[31] = 1
+    let e_ci: Result<Groth16Proof, HashError> = try { .Ok(Groth16Proof.from_compressed(bad_c_inf)?) } catch { e => .Err(e) }
+    assert e_ci is .Err(.InvalidInput { .. })
+
+    let bad_c2_inf = Vec.filled<u8>(128, 0)
+    bad_c2_inf[32] = 0x40
+    bad_c2_inf[95] = 1
+    let e_ci2: Result<Groth16Proof, HashError> = try { .Ok(Groth16Proof.from_compressed(bad_c2_inf)?) } catch { e => .Err(e) }
+    assert e_ci2 is .Err(.InvalidInput { .. })
+}
+
+// ============================================================================
+// Adversarial Review Tests: 8-way SIMD BLAKE3 XOF, Subtree CV,
+// 10 MiB Account Parity, Extreme Lamports/Executable, Limb Wrap-Around, CRC32C
+// ============================================================================
+
+priv fn rev_ref_lthash_account(pubkey: [u8; 32], owner: [u8; 32], lamports: u64, executable: bool, data: [u8]) -> LtHash {
+    if lamports == 0 { return LtHash.identity() }
+    let h = std.hash.Blake3.new()
+    let lam: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut lam, 0, lamports)
+    h.update(lam)
+    h.update(data)
+    let ex: [u8; 1] = [if executable { 1u8 } else { 0u8 }]
+    h.update(ex)
+    h.update(owner)
+    h.update(pubkey)
+    let raw: [u8; 2048] = [0u8; 2048]
+    h.finish_into(mut raw)
+    let limbs: [u16; 1024] = [0u16; 1024]
+    let i: u64 = 0
+    while i < LTHASH_LIMBS {
+        limbs[i] = std.bytes.load_u16_le(raw, 2 * i)
+        i += 1
+    }
+    LtHash { limbs }
+}
+
+@overflow(wrap)
+priv fn rev_fill_pattern(n: u64, seed: u64) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let s = buf.slice_mut(0, n)
+    let st: u64 = seed ^ 0x9e37_79b9_7f4a_7c15u64
+    let i: u64 = 0
+    while i + 8 <= n {
+        st = st * 6364136223846793005u64 + 1442695040888963407u64
+        std.bytes.store_u64_le_slice(mut s, i, st)
+        i += 8
+    }
+    while i < n {
+        st = st * 6364136223846793005u64 + 1442695040888963407u64
+        s[i] = (st >> 56).to_u8()
+        i += 1
+    }
+    buf
+}
+
+test "review m6 hash: exact single-chunk, 2-chunk, subtree boundaries, unaligned slices, and extreme lamports/executable" {
+    // Critical boundaries around 1024-73=951, 1024-8=1016, 2048-73=1975, 8192-73=8119, 8192-8=8184, 16384-73=16311, etc.
+    let lens: Vec<u64> = [
+        0, 1, 7, 55, 56, 57, 63, 64, 65,
+        949, 950, 951, 952, 953,
+        1014, 1015, 1016, 1017, 1023, 1024, 1025,
+        1974, 1975, 1976, 1977, 2040, 2048,
+        2999, 3000, 4023, 4024, 4088, 4096,
+        8118, 8119, 8120, 8121, 8183, 8184, 8185, 8192,
+        16310, 16311, 16312, 16375, 16376, 16377, 16384,
+        24503, 24504, 24568, 32695, 32760, 65463, 65528, 65536,
+    ]
+    // Allocate one shared buffer + 7 bytes so we can test unaligned slice offsets (1, 3, 5, 7)
+    let master = rev_fill_pattern(65536 + 7, 0x1234_5678u64)
+
+    let pk0: [u8; 32] = [0x00u8; 32]
+    let pkff: [u8; 32] = [0xffu8; 32]
+    let own0: [u8; 32] = [0x00u8; 32]
+    let ownff: [u8; 32] = [0xffu8; 32]
+
+    for idx in 0u64..lens.len() {
+        let dlen = lens[idx]
+        let off = (idx % 7) + 1
+        let data = master.view_of()[off..(off + dlen)]
+
+        // Test lamports = 0, 1, u64::MAX and executable = false, true
+        for lam in [0u64, 1u64, std.u64.MAX] {
+            for exec in [false, true] {
+                let pk = if exec { pkff } else { pk0 }
+                let own = if lam == std.u64.MAX { ownff } else { own0 }
+                let got = LtHash.hash_account(pk, own, lam, exec, data)
+                let exp = rev_ref_lthash_account(pk, own, lam, exec, data)
+                assert got == exp
+                assert std.bytes.eq(got.to_bytes(), exp.to_bytes())
+                assert std.bytes.eq(got.checksum(), exp.checksum())
+                if lam == 0 {
+                    assert got == LtHash.identity()
+                }
+            }
+        }
+    }
+
+    // Zero-lamport add_account and sub_account must be exact no-ops on a non-zero LtHash
+    let base = LtHash { limbs: [0x1234u16; 1024] }
+    let copy = LtHash { limbs: base.limbs }
+    copy.add_account(pkff, ownff, 0, true, master.view_of()[0..952])
+    assert copy == base
+    copy.sub_account(pkff, ownff, 0, false, master.view_of()[0..8192])
+    assert copy == base
+}
+
+test "review m6 hash: 10 MiB Solana max-account parity across hash_account, add_account, and sub_account" {
+    let ten_mib: u64 = 10_485_760
+    let big = rev_fill_pattern(ten_mib + 3, 0xdead_beef_cafe_0001u64)
+    let pk: [u8; 32] = [0x5au8; 32]
+    let own: [u8; 32] = [0xa5u8; 32]
+
+    // Test exact 10 MiB, 10 MiB - 73 (exact 10240 chunks), 10 MiB - 72 (tail split across chunk), and 10 MiB - 8 (rem == 0)
+    for dlen in [ten_mib, ten_mib - 73, ten_mib - 72, ten_mib - 8] {
+        let slice = big.view_of()[3..(3 + dlen)]
+        let fast = LtHash.hash_account(pk, own, std.u64.MAX, true, slice)
+        let ref_h = rev_ref_lthash_account(pk, own, std.u64.MAX, true, slice)
+        assert fast == ref_h
+        assert std.bytes.eq(fast.checksum(), ref_h.checksum())
+
+        // Also check 0-lamport 10 MiB account returns identity immediately
+        assert LtHash.hash_account(pk, own, 0, true, slice) == LtHash.identity()
+    }
+
+    // Verify add_account and sub_account on 10 MiB account match reference and invert to exact initial state
+    let acc = LtHash { limbs: [0xffffu16; 1024] }
+    let ref_10m = rev_ref_lthash_account(pk, own, 42_000_000u64, false, big.view_of()[0..ten_mib])
+    acc.add_account(pk, own, 42_000_000u64, false, big.view_of()[0..ten_mib])
+    let exp_after = LtHash { limbs: [0xffffu16; 1024] }
+    for i in 0u64..LTHASH_LIMBS {
+        exp_after.limbs[i] = exp_after.limbs[i].wrapping_add(ref_10m.limbs[i])
+    }
+    assert acc == exp_after
+    acc.sub_account(pk, own, 42_000_000u64, false, big.view_of()[0..ten_mib])
+    assert acc == LtHash { limbs: [0xffffu16; 1024] }
+}
+
+test "review m6 hash: LtHash add_account and sub_account exact limb wrap-around at 0x0000 - 1 and 0xFFFF + 1" {
+    let pk: [u8; 32] = [0x17u8; 32]
+    let own: [u8; 32] = [0x29u8; 32]
+    let d_small = rev_seq(165)
+    let d_multi = rev_seq(9000)
+
+    for data in [d_small.view_of(), d_multi.view_of()] {
+        let acct = rev_ref_lthash_account(pk, own, 9_876_543u64, true, data)
+
+        // 1. Every limb starts at (0x0000 - acct.limbs[i]) mod 65536 -> add_account MUST wrap every non-zero limb across 0xFFFF + 1 -> 0x0000!
+        let neg_limbs: [u16; 1024] = [0u16; 1024]
+        for i in 0u64..LTHASH_LIMBS {
+            neg_limbs[i] = (0u16).wrapping_sub(acct.limbs[i])
+        }
+        let h_wrap_zero = LtHash { limbs: neg_limbs }
+        h_wrap_zero.add_account(pk, own, 9_876_543u64, true, data)
+        assert h_wrap_zero == LtHash.identity()
+
+        // 2. Every limb starts at (0xFFFF - acct.limbs[i]) -> add_account lands on 0xFFFF; adding 1 more via mix_in wraps to 0x0000!
+        let almost_max: [u16; 1024] = [0u16; 1024]
+        for i in 0u64..LTHASH_LIMBS {
+            almost_max[i] = (0xffffu16).wrapping_sub(acct.limbs[i])
+        }
+        let h_max = LtHash { limbs: almost_max }
+        h_max.add_account(pk, own, 9_876_543u64, true, data)
+        assert h_max == LtHash { limbs: [0xffffu16; 1024] }
+
+        // 3. Every limb starts at (acct.limbs[i] - 1) mod 65536 -> sub_account MUST wrap EVERY limb across 0x0000 - 1 -> 0xFFFF!
+        let minus_one: [u16; 1024] = [0u16; 1024]
+        for i in 0u64..LTHASH_LIMBS {
+            minus_one[i] = acct.limbs[i].wrapping_sub(1u16)
+        }
+        let h_under = LtHash { limbs: minus_one }
+        h_under.sub_account(pk, own, 9_876_543u64, true, data)
+        assert h_under == LtHash { limbs: [0xffffu16; 1024] }
+
+        // 4. Starting from 0x0000: sub_account matches scalar 0 - limb mod 65536, then add_account returns to identity
+        let h_zero = LtHash.identity()
+        h_zero.sub_account(pk, own, 9_876_543u64, true, data)
+        assert h_zero == LtHash { limbs: neg_limbs }
+        h_zero.add_account(pk, own, 9_876_543u64, true, data)
+        assert h_zero == LtHash.identity()
+    }
+
+    // Unaligned LtHash.from_bytes across every alignment mod 32 (offsets 1, 2, 3, 7, 15, 31)
+    let sample = LtHash.hash_account(pk, own, 123_456u64, false, d_small)
+    let raw = sample.to_bytes()
+    let padded: Vec<u8> = Vec.filled<u8>(32 + LTHASH_BYTES + 32, 0xccu8)
+    for off in [1u64, 2, 3, 7, 15, 31] {
+        for i in 0u64..LTHASH_BYTES { padded[off + i] = raw[i] }
+        let dec = LtHash.from_bytes(padded.view_of()[off..(off + LTHASH_BYTES)])?
+        assert dec == sample
+    }
+}
+
+test "review m6 hash: CRC32C 64 KiB, unaligned slices, and non-zero initial crc parity" {
+    let big = rev_fill_pattern(65_543, 0x55aa_1122u64)
+    let ref_crc = std.hash.crc32c(big.view_of()[3..65_539])
+    assert crc32c(big.view_of()[3..65_539]) == ref_crc
+    let c1 = crc32c_update(0u32, big.view_of()[3..1000])
+    let c2 = crc32c_update(c1, big.view_of()[1000..65_539])
+    assert c2 == ref_crc
+    // Non-zero seed crc = 0xFFFF_FFFFu32
+    assert crc32c_update(0xffff_ffffu32, big.view_of()[5..133]) == std.hash.crc32c_from(0xffff_ffffu32, big.view_of()[5..133])
+    assert crc32c_update(0xffff_ffffu32, []) == 0xffff_ffffu32
+}

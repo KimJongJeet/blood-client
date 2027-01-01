@@ -1,0 +1,143 @@
+/// The files of the proof store. A slot has two, as its two messages come apart from each other and in any order:
+///   `<slot>.leaves`  the slot (u64 LE) and the body of the `BTAP_TYPE_BLOCK_SHREDS = 7` message, just as the parser reads it;
+///   `<slot>.record`  magic (u32), CRC32C (u32) of what follows, the slot (u64 LE) and the body of the `BTAP_TYPE_BLOCK_PROOF = 6` message.
+/// They are written under another name and renamed, and never synced: after a crash of the machine some may be missing or damaged. Such a
+/// file is no proof, so it reads as "not stored". Nothing here may be called with a lock held.
+namespace proof
+
+/// The folder of these files in the folder of the database.
+pub const LEAVES_DIR_NAME: str = "leaves"
+/// The largest file that is read back. The leaves of a full block are about 2.5 MB.
+pub const MAX_LEAVES_FILE_BYTES: u64 = 64 * 1024 * 1024
+/// The largest record: 157 bytes and 96 for each of up to 4,096 sets of shreds.
+pub const MAX_RECORD_FILE_BYTES: u64 = 1024 * 1024
+
+const RECORD_FILE_MAGIC: u32 = 0x3152_5042
+const RECORD_FILE_HEAD: u64 = 16
+const LEAVES_ENDING: str = ".leaves"
+const RECORD_ENDING: str = ".record"
+const HALF_WRITTEN_ENDING: str = ".half"
+
+/// What a file name in the folder says.
+@derive(Eq)
+pub enum ProofFileName {
+    Leaves { slot: u64 }
+    Record { slot: u64 }
+    /// Left behind by a program that was stopped while it wrote.
+    HalfWritten
+    /// Not one of these files. It is never touched.
+    Other
+}
+
+pub fn leaves_file_path(dir: str, slot: u64) -> str {
+    std.path.join(dir, "${slot}${LEAVES_ENDING}")
+}
+
+pub fn record_file_path(dir: str, slot: u64) -> str {
+    std.path.join(dir, "${slot}${RECORD_ENDING}")
+}
+
+/// The slot in front of `ending`, if `name` is that number and that ending and nothing else.
+priv fn slot_before(name: str, ending: str) -> Option<u64> {
+    if !name.ends_with(ending) || name.len() == ending.len() { return .None }
+    let text = std.bytes.of_str(name)
+    let raw = text.view_of()
+    let digits = raw.len() - ending.len()
+    if digits > 20 { return .None }
+    let slot: u64 = 0
+    for i in 0u64..digits {
+        let c = raw[i]
+        if c < 0x30u8 || c > 0x39u8 { return .None }
+        slot = slot.saturating_mul(10).saturating_add((c - 0x30u8).to_u64())
+    }
+    .Some(slot)
+}
+
+pub fn read_proof_file_name(name: str) -> ProofFileName {
+    if slot_before(name, LEAVES_ENDING) is .Some(slot) { return .Leaves { slot } }
+    if slot_before(name, RECORD_ENDING) is .Some(slot) { return .Record { slot } }
+    if slot_before(name, "${LEAVES_ENDING}${HALF_WRITTEN_ENDING}") is .Some(_) { return .HalfWritten }
+    if slot_before(name, "${RECORD_ENDING}${HALF_WRITTEN_ENDING}") is .Some(_) { return .HalfWritten }
+    .Other
+}
+
+/// The body of a leaves message as it is stored: the message itself gives its slot apart from the body, the parser wants it in front.
+pub fn leaves_with_slot(slot: u64, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8 + body.len())
+    out.push_u64_le(slot)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Open, write, close, and nothing that waits for the disk: `std.sys.Fs.write` syncs the file, which can take seconds on a busy disk.
+priv fn write_unsynced(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Writes under a name of its own first, so a file with the right name is whole. Only if the machine goes down may the last ones be missing
+/// or empty, and then they read as not stored.
+priv fn write_whole(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let half = "${path}${HALF_WRITTEN_ENDING}"
+    let written = try write_unsynced(half, bytes)
+    if written is .Err(e) {
+        let _ = try std.sys.Fs.remove(half)
+        fail e
+    }
+    let named = try std.sys.Fs.rename(half, path)
+    if named is .Err(e) {
+        let _ = try std.sys.Fs.remove(half)
+        fail e
+    }
+}
+
+/// Writes the leaves of `slot` (`leaves_with_slot`) into their file.
+pub fn write_leaves_file(dir: str, slot: u64, raw: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_whole(leaves_file_path(dir, slot), raw.view_of())?
+}
+
+/// Reads the leaves of `slot` back. `.None` if the file is missing, cannot be read or is that of another slot.
+pub fn read_leaves_file(dir: str, slot: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(read) = try std.sys.Fs.read_regular_bounded(leaves_file_path(dir, slot), MAX_LEAVES_FILE_BYTES) else { return .None }
+    let raw = std.bytes.Bytes.into_vec(move read)
+    if raw.len() < 8 || std.bytes.load_u64_le(raw.view_of(), 0) != slot { return .None }
+    .Some(move raw)
+}
+
+/// Writes the record of `slot`, the body of its message, into its file.
+pub fn write_record_file(dir: str, slot: u64, body: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let checked = leaves_with_slot(slot, body)
+    let out = std.bytes.Bytes.with_capacity(8 + checked.len())
+    out.push_u32_le(RECORD_FILE_MAGIC)
+    out.push_u32_le(std.hash.crc32c(checked.view_of()))
+    out.push_bytes(checked.view_of())
+    write_whole(record_file_path(dir, slot), out.view_of())?
+}
+
+/// Reads the body of the record of `slot` back. `.None` if the file is missing or damaged in any way.
+pub fn read_record_file(dir: str, slot: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(read) = try std.sys.Fs.read_regular_bounded(record_file_path(dir, slot), MAX_RECORD_FILE_BYTES) else { return .None }
+    let raw = read.view_of()
+    if raw.len() < RECORD_FILE_HEAD || std.bytes.load_u32_le(raw, 0) != RECORD_FILE_MAGIC { return .None }
+    if std.bytes.load_u32_le(raw, 4) != std.hash.crc32c(raw[8..raw.len()]) { return .None }
+    if std.bytes.load_u64_le(raw, 8) != slot { return .None }
+    .Some(copy_slice_vec(raw[RECORD_FILE_HEAD..raw.len()]))
+}
+
+/// Removes both files of `slot`. A file that is not there is as good as removed.
+pub fn remove_proof_files(dir: str, slot: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = try std.sys.Fs.remove(leaves_file_path(dir, slot))
+    let second = try std.sys.Fs.remove(record_file_path(dir, slot))
+    if first is .Err(e) { if e.kind != std.sys.IoKind.NotFound { fail e } }
+    if second is .Err(e) { if e.kind != std.sys.IoKind.NotFound { fail e } }
+}
+
+/// Reads the leaves of `slot` from their file into this slice. True if they are in memory now.
+pub fn ShredProofStore.load_leaves(mut s: ShredProofStore, slot: u64) -> bool needs { std.sys.Fs } {
+    if s.shred_leaves.contains(slot) { return true }
+    if s.leaves_dir.is_empty() || !s.block_proofs.contains(slot) { return false }
+    let .Some(raw) = read_leaves_file(s.leaves_dir, slot) else { return false }
+    s.shred_leaves.insert(slot, move raw)
+    true
+}

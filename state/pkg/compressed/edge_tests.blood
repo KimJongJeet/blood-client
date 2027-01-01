@@ -1,0 +1,353 @@
+/// Independent adversarial review regression tests for `compressed`:
+/// Real end-to-end `hash.poseidon_hash`, `hash.groth16_verify`, `hash.bn254_pairing_check`,
+/// and `codec.base58_*` integration, plus hostile V1/V2 tree account, queue, and Light call attacks.
+namespace compressed
+
+// Canonical BN254 test points matching `state/src/zk.rs` and `pkg/hash/bn254_groth16_tests.blood`.
+priv const R_G1_1: str = "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002"
+priv const R_G1_NEG1: str = "000000000000000000000000000000000000000000000000000000000000000130644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd45"
+priv const R_G2_1: str = "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa"
+priv const R_G2_BAD_SUBGROUP: str = "000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000022b76c179599bb92a963dac85546a005a777f7c13f6a7b75d5918b6b5808f5fde101f7278419308b95099eca02dcee0c5381f4d26d1d62313f057167f064101ce"
+
+priv fn rev_u64_be32(v: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    out[24] = ((v >> 56) & 0xff).to_u8()
+    out[25] = ((v >> 48) & 0xff).to_u8()
+    out[26] = ((v >> 40) & 0xff).to_u8()
+    out[27] = ((v >> 32) & 0xff).to_u8()
+    out[28] = ((v >> 24) & 0xff).to_u8()
+    out[29] = ((v >> 16) & 0xff).to_u8()
+    out[30] = ((v >> 8) & 0xff).to_u8()
+    out[31] = (v & 0xff).to_u8()
+    out
+}
+
+priv fn rev_g1_mul(scalar: u64) -> [u8; 64] {
+    let .Some(g1) = decode_hex(R_G1_1) else { return [0u8; 64] }
+    let buf: [u8; 96] = [0u8; 96]
+    for i in 0..64 { buf[i] = g1[i] }
+    let s = rev_u64_be32(scalar)
+    for i in 0..32 { buf[64 + i] = s[i] }
+    hash.alt_bn128_g1_mul(buf, false) ?? [0u8; 64]
+}
+
+priv fn rev_g2_mul(scalar: u64) -> [u8; 128] {
+    let .Some(g2) = decode_hex(R_G2_1) else { return [0u8; 128] }
+    let buf: [u8; 160] = [0u8; 160]
+    for i in 0..128 { buf[i] = g2[i] }
+    let s = rev_u64_be32(scalar)
+    for i in 0..32 { buf[128 + i] = s[i] }
+    hash.alt_bn128_g2_mul(buf, false) ?? [0u8; 128]
+}
+
+test "real hash.poseidon_hash end-to-end Merkle tree, Light events, proofs, and atomic rollback" {
+    // 1. Verify production poseidon_combine & poseidon_hash_many match official Light/Solana vectors (NO NotYet!).
+    let .Some(p12) = poseidon_combine([1u8; 32], [2u8; 32]) else { assert false; return }
+    assert encode_hex(p12) == "0d54e1938f8a8c1c7deb5e0355f26319207b84fe9ca2ce1b26e735c829821990"
+
+    let one = rev_u64_be32(1)
+    let .Some(p7) = poseidon_hash_many([one, one, one, one, one, one, one]) else { assert false; return }
+    assert encode_hex(p7) == "2276310aa7f3343a284214139d9da959be2a31b2c708a5f81954b265e53a30b8"
+
+    // 2. Verify production ZkState.new() + MerkleTree.new_v1() with real Poseidon leaf hashing & 26-level proof!
+    let z = ZkState.new()
+    let tree = codec.Key { bytes: CANONICAL_V1_STATE_TREE_1 }
+    let queue = codec.Key { bytes: test_hash_n(3100) }
+    let empty_root = z.register_tree(tree, DEFAULT_MERKLE_HEIGHT)?
+    assert !std.bytes.eq(empty_root, EMPTY_LEAF_HASH)
+
+    let owner = codec.Key { bytes: LIGHT_COMPRESSED_TOKEN_PROGRAM_ID }
+    let addr = rev_u64_be32(0x123456)
+    let payload: Vec<u8> = [0xdeu8, 0xad, 0xbe, 0xef]
+    let d_hash = std.crypto.sha256(payload)
+    d_hash[0] = 0
+
+    let c0 = CompressedContents {
+        owner,
+        lamports: 1_000_000,
+        address: .Some(addr),
+        data: .Some(CompressedAccountData {
+            discriminator: [1u8, 2, 3, 4, 5, 6, 7, 8],
+            bytes: move payload,
+            hash: d_hash,
+        }),
+    }
+    let .Some(h0) = compute_compressed_leaf_hash(c0, tree, 0, false) else { assert false; return }
+    let .Some(h0_v2) = compute_compressed_leaf_hash(c0, tree, 0, true) else { assert false; return }
+    // V1 LE and V2 BE must hash differently when lamports > 0!
+    assert !std.bytes.eq(h0, h0_v2)
+
+    let sys = build_invoke_call([c0.duplicate()])
+    let comp = build_insert_into_queues_call(tree, queue, LIGHT_TREE_TYPE_STATE_V1, 777, [(h0, 0u32)], [])
+    assert z.ingest_calls(900_001, 0, .Some(codec.Signature { bytes: [0x33u8; 64] }), [move sys, move comp])?
+
+    // Production proof must climb cleanly via real `climb` and `verify_merkle_proof`!
+    let proof = z.get_compressed_account_proof(h0)?
+    assert proof.proof.len() == 26
+    assert !std.bytes.eq(proof.root, empty_root)
+    assert verify_merkle_proof(h0, 0, proof.proof, proof.root)
+    let .Some(climbed) = climb(h0, 0, proof.proof) else { assert false; return }
+    assert std.bytes.eq(climbed, proof.root)
+
+    // 3. Dual selector check: matching (hash, address) succeeds; mismatched (hash, other_address) returns Unknown!
+    let other_addr = rev_u64_be32(0x999999)
+    assert z.lookup_account_detail(.Some(h0), .Some(addr)) is .Here { .. }
+    assert z.lookup_account_detail(.Some(h0), .Some(other_addr)) is .Unknown
+
+    // 4. Atomic MerkleTree rollback on non-canonical BN254 Fr scalar (>= BN254_FR_MODULUS)!
+    let mt_a = MerkleTree.new(4)?
+    let mt_b = MerkleTree.new(4)?
+    let (_, _) = mt_a.append_leaf(rev_u64_be32(11))?
+    let (_, _) = mt_b.append_leaf(rev_u64_be32(11))?
+    let bad_scalar: [u8; 32] = [0xffu8; 32]
+    let failed = try {
+        let _ = mt_a.set_leaf(0, bad_scalar)?
+        false
+    } catch {
+        CompressedError.InvalidTreeAccount { .. } => true,
+        _ => false,
+    }
+    assert failed
+    // Leaf 0 in mt_a must NOT have been corrupted by the failed update!
+    let (_, ra) = mt_a.append_leaf(rev_u64_be32(22))?
+    let (_, rb) = mt_b.append_leaf(rev_u64_be32(22))?
+    assert std.bytes.eq(ra, rb)
+
+    // 5. Real keccak256_short works for multi-block inputs >= 136 bytes (no silent truncation)!
+    let long_a = Vec.filled<u8>(200, 0x41)
+    let long_b = Vec.filled<u8>(200, 0x41)
+    long_b[199] = 0x42
+    assert !std.bytes.eq(keccak256_short(long_a), keccak256_short(long_b))
+    assert std.bytes.eq(keccak256_short(long_a), hash.keccak256(long_a))
+
+    // 6. Real codec.base58 + oversized string DoS guard.
+    let huge_s = std.bytes.Bytes.with_capacity(512)
+    for _ in 0u64..512u64 { huge_s.push_byte('1') }
+    let huge_str = std.bytes.Bytes.into_str(move huge_s) ?? ""
+    assert decode_b58_bytes(huge_str) is .None
+    assert decode_key_b58(huge_str) is .None
+    assert decode_crypto_bytes_len(.Str(huge_str), 64) is .None
+}
+
+test "real hash.groth16_verify and hash.bn254_pairing_check end-to-end via blood_verifyGroth16" {
+    let z = ZkState.new()
+
+    // 1. Valid EIP-197 pairing: e(G1, G2) * e(-G1, G2) == 1 -> valid: true, no error field!
+    let valid_pair_hex = "${R_G1_1}${R_G2_1}${R_G1_NEG1}${R_G2_1}"
+    let pair_ok = dispatch_compressed_method_mut(
+        "blood_verifyGroth16",
+        .Object([("pairingInputHex", .Str(valid_pair_hex))]),
+        mut z,
+    )?
+    assert j_bool(j_field(pair_ok, "valid") ?? .Null) == .Some(true)
+    assert j_u64(j_field(pair_ok, "pairingChecks") ?? .Null) == .Some(2u64)
+    assert j_field(pair_ok, "error") is .None
+
+    // 2. Invalid EIP-197 pairing: e(G1, G2) != 1 -> valid: false, no error field!
+    let invalid_pair_hex = "${R_G1_1}${R_G2_1}"
+    let pair_false = dispatch_compressed_method_mut(
+        "blood_verifyGroth16",
+        .Object([("pairingInputHex", .Str(invalid_pair_hex))]),
+        mut z,
+    )?
+    assert j_bool(j_field(pair_false, "valid") ?? .Null) == .Some(false)
+    assert j_field(pair_false, "error") is .None
+
+    // 3. Off-subgroup G2 in EIP-197 pairing -> valid: false WITH error!
+    let bad_sub_pair_hex = "${R_G1_1}${R_G2_BAD_SUBGROUP}"
+    let pair_sub = dispatch_compressed_method_mut(
+        "blood_verifyGroth16",
+        .Object([("pairingInputHex", .Str(bad_sub_pair_hex))]),
+        mut z,
+    )?
+    assert j_bool(j_field(pair_sub, "valid") ?? .Null) == .Some(false)
+    assert j_field(pair_sub, "error") is .Some(_)
+
+    // 4. Real valid BN254 Groth16 proof from state/src/zk.rs:
+    //    alpha=3, beta=5 (15), ic0=2, ic1=4, x=9 (38*7=266), delta=11, c=10 (110) => 391 == 17*23
+    let alpha = encode_hex(rev_g1_mul(3))
+    let beta = encode_hex(rev_g2_mul(5))
+    let gamma = encode_b64(rev_g2_mul(7)) // mix base64 and hex!
+    let delta = encode_hex(rev_g2_mul(11))
+    let ic0 = encode_hex(rev_g1_mul(2))
+    let ic1 = encode_b64(rev_g1_mul(4))
+    let pa = encode_hex(rev_g1_mul(17))
+    let pb = encode_hex(rev_g2_mul(23))
+    let pc = encode_hex(rev_g1_mul(10))
+    let x9 = encode_hex(rev_u64_be32(9))
+    let x10 = encode_hex(rev_u64_be32(10))
+
+    let g16_valid_req: codec.JsonValue = .Object([
+        ("proof", .Object([("a", .Str(pa.clone())), ("b", .Str(pb.clone())), ("c", .Str(pc.clone()))])),
+        ("vk", .Object([
+            ("alpha", .Str(alpha.clone())),
+            ("beta", .Str(beta.clone())),
+            ("gamma", .Str(gamma.clone())),
+            ("delta", .Str(delta.clone())),
+            ("ic", .Array([.Str(ic0.clone()), .Str(ic1.clone())])),
+        ])),
+        ("publicInputs", .Array([.Str(x9.clone())])),
+    ])
+    let g16_ok = dispatch_compressed_method_mut("blood_verifyGroth16", g16_valid_req, mut z)?
+    assert j_bool(j_field(g16_ok, "valid") ?? .Null) == .Some(true)
+    assert j_str(j_field(g16_ok, "protocol") ?? .Null) == .Some("Groth16")
+    assert j_u64(j_field(g16_ok, "pairingChecks") ?? .Null) == .Some(4u64)
+    assert j_u64(j_field(g16_ok, "publicInputsCount") ?? .Null) == .Some(1u64)
+    assert j_field(g16_ok, "error") is .None
+
+    // 5. Tampered public input (x=10) -> valid: false!
+    let g16_bad_x: codec.JsonValue = .Object([
+        ("proof", .Object([("a", .Str(pa.clone())), ("b", .Str(pb.clone())), ("c", .Str(pc.clone()))])),
+        ("vk", .Object([
+            ("alpha", .Str(alpha.clone())),
+            ("beta", .Str(beta.clone())),
+            ("gamma", .Str(gamma.clone())),
+            ("delta", .Str(delta.clone())),
+            ("ic", .Array([.Str(ic0.clone()), .Str(ic1.clone())])),
+        ])),
+        ("publicInputs", .Array([.Str(x10)])),
+    ])
+    let g16_fail = dispatch_compressed_method_mut("blood_verifyGroth16", g16_bad_x, mut z)?
+    assert j_bool(j_field(g16_fail, "valid") ?? .Null) == .Some(false)
+    assert j_field(g16_fail, "error") is .None
+
+    // 6. Off-subgroup G2 in proof.b -> valid: false WITH error!
+    let g16_bad_sub: codec.JsonValue = .Object([
+        ("proof", .Object([("a", .Str(pa)), ("b", .Str(R_G2_BAD_SUBGROUP)), ("c", .Str(pc))])),
+        ("vk", .Object([
+            ("alpha", .Str(alpha)),
+            ("beta", .Str(beta)),
+            ("gamma", .Str(gamma)),
+            ("delta", .Str(delta)),
+            ("ic", .Array([.Str(ic0), .Str(ic1)])),
+        ])),
+        ("publicInputs", .Array([.Str(x9)])),
+    ])
+    let g16_sub_res = dispatch_compressed_method_mut("blood_verifyGroth16", g16_bad_sub, mut z)?
+    assert j_bool(j_field(g16_sub_res, "valid") ?? .Null) == .Some(false)
+    assert j_field(g16_sub_res, "error") is .Some(_)
+
+    // Status counters reflect 6 checks and 2 valid proofs!
+    let st = zk_status_json(z)
+    let .Some(g16_st) = j_field(st, "groth16") else { assert false; return }
+    assert j_u64(j_field(g16_st, "checks") ?? .Null) == .Some(6u64)
+    assert j_u64(j_field(g16_st, "valid") ?? .Null) == .Some(2u64)
+}
+
+test "hostile V1/V2 tree metadata, empty tree way_with, and Light call overflow/truncation attacks" {
+    // 1. V1 out-of-bounds changelog_last_index & roots_first_index rejected.
+    let bad_cl_idx = build_v1_tree_bytes(false, LIGHT_TREE_AUTHORITY, 8, 2, 1, 1, 4, 8, 1, 0, 0, test_hash_n(11))
+    put_u64_le(mut bad_cl_idx, 328, 4) // changelog_last_index == changelog_cap (OOB!)
+    assert (try { let _ = parse_v1_tree_account(ACCOUNT_COMPRESSION_PROGRAM_ID, bad_cl_idx)?; false } catch { CompressedError.InvalidTreeAccount { .. } => true, _ => false })
+
+    let bad_rf_idx = build_v1_tree_bytes(false, LIGHT_TREE_AUTHORITY, 8, 2, 1, 1, 4, 8, 1, 8, 0, test_hash_n(12))
+    assert (try { let _ = parse_v1_tree_account(ACCOUNT_COMPRESSION_PROGRAM_ID, bad_rf_idx)?; false } catch { CompressedError.InvalidTreeAccount { .. } => true, _ => false })
+
+    // 2. V2 unwrapped root history ring with rh_current_index < rh_len rejected (prevents reading zero slots!).
+    let bad_v2_unwrapped = build_v2_tree_bytes(LIGHT_TREE_TYPE_STATE_V2, LIGHT_TREE_AUTHORITY, 26, 120, 5, 5, 2, 5, test_hash_n(13))
+    assert (try { let _ = parse_v2_batched_tree_account(ACCOUNT_COMPRESSION_PROGRAM_ID, bad_v2_unwrapped)?; false } catch { CompressedError.InvalidTreeAccount { .. } => true, _ => false })
+
+    // V2 with zero root rejected.
+    let zero_v2 = build_v2_tree_bytes(LIGHT_TREE_TYPE_STATE_V2, LIGHT_TREE_AUTHORITY, 26, 8, 1, 1, 1, 1, EMPTY_LEAF_HASH)
+    assert (try { let _ = parse_v2_batched_tree_account(ACCOUNT_COMPRESSION_PROGRAM_ID, zero_v2)?; false } catch { CompressedError.InvalidTreeAccount { .. } => true, _ => false })
+
+    // 3. OnChainV1Tree.way_with on an empty tree (next_index == 0) resolves zero hashes cleanly for leaf 0 & leaf 1.
+    let empty_mt = MerkleTree.new_with_hasher(8, test_sha256_pair)?
+    let zeros8 = precompute_zero_hashes(8, test_sha256_pair)?
+    let empty_acct = build_grown_v1_account(empty_mt, [], 4)
+    let parsed_empty = OnChainV1Tree.parse(ACCOUNT_COMPRESSION_PROGRAM_ID, empty_acct)?
+    let .Ok(w0) = parsed_empty.way_with(0, zeros8, { _, _ => .None }) else { assert false; return }
+    let .Ok(w1) = parsed_empty.way_with(1, zeros8, { _, _ => .None }) else { assert false; return }
+    assert w0.len() == 8 && w1.len() == 8
+    assert std.bytes.eq(w1[0], EMPTY_LEAF_HASH)
+
+    // 4. Standalone truncated Light System INVOKE call (with no insert_into_queues) MUST return .None!
+    let trunc_invoke = LightCall {
+        program: codec.Key { bytes: LIGHT_SYSTEM_PROGRAM_ID },
+        accounts: [],
+        data: LIGHT_IX_INVOKE.to_vec(), // 8 bytes only, truncated!
+    }
+    assert parse_light_events_with([move trunc_invoke], test_sha256_many) is .None
+
+    // Every strict prefix of a valid INVOKE instruction must fail safely without panicking.
+    let owner = codec.Key { bytes: LIGHT_COMPRESSED_TOKEN_PROGRAM_ID }
+    let tree = codec.Key { bytes: CANONICAL_V1_STATE_TREE_1 }
+    let queue = codec.Key { bytes: test_hash_n(501) }
+    let c0 = CompressedContents { owner, lamports: 100, address: .None, data: .None }
+    let c1 = CompressedContents { owner, lamports: 200, address: .None, data: .None }
+    let valid_ix = build_invoke_call([c0.duplicate(), c1.duplicate()])
+    for cut in 0..valid_ix.data.len() {
+        assert parse_light_system_new_accounts(valid_ix.data[0..cut]) is .None
+    }
+
+    // 5. Hostile base_seq = u64::MAX with 2 leaves on same tree MUST return .None (no integer overflow trap!).
+    let .Some(h0) = compute_compressed_leaf_hash_with(c0, tree, 0, false, test_sha256_many) else { assert false; return }
+    let .Some(h1) = compute_compressed_leaf_hash_with(c1, tree, 1, false, test_sha256_many) else { assert false; return }
+    let ovf_comp = build_insert_into_queues_call(
+        tree,
+        queue,
+        LIGHT_TREE_TYPE_STATE_V1,
+        std.u64.MAX,
+        [(h0, 0u32), (h1, 1u32)],
+        [],
+    )
+    assert parse_light_events_with(
+        [
+            LightCall { program: valid_ix.program, accounts: [], data: valid_ix.data.clone() },
+            move ovf_comp,
+        ],
+        test_sha256_many,
+    ) is .None
+
+    // 6. Late tree registration + nullify_hash must not fail NotFound,
+    //    and failed insert_account (non-canonical Fr hash) must NOT pollute ZkState!
+    let z_late = ZkState.new_with_hashers(test_sha256_pair, test_sha256_many)
+    z_late.insert_account(
+        CompressedAccount {
+            hash: h0,
+            address: .None,
+            owner,
+            lamports: 100,
+            tree,
+            leaf_index: 5,
+            seq: 1,
+            slot_created: 100,
+            data_hash: .None,
+            discriminator: .None,
+            data: [],
+        },
+        .None,
+    )?
+    let _ = z_late.register_tree(tree, 8)?
+    z_late.nullify_hash(h0, 101, .None)?
+    assert z_late.lookup_account_detail(.Some(h0), .None) is .Spent { .. }
+
+    let z_atomic = ZkState.new()
+    let _ = z_atomic.register_tree(tree, 4)?
+    let bad_hash: [u8; 32] = [0xffu8; 32]
+    let bad_ins = try {
+        z_atomic.insert_account(
+            CompressedAccount {
+                hash: bad_hash,
+                address: .None,
+                owner,
+                lamports: 100,
+                tree,
+                leaf_index: 0,
+                seq: 1,
+                slot_created: 200,
+                data_hash: .None,
+                discriminator: .None,
+                data: [],
+            },
+            .None,
+        )?
+        false
+    } catch {
+        CompressedError.InvalidTreeAccount { .. } => true,
+        _ => false,
+    }
+    assert bad_ins
+    assert !z_atomic.ready
+    assert z_atomic.lookup_account_detail(.Some(bad_hash), .None) is .Unknown
+}

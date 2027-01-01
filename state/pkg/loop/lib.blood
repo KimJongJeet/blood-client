@@ -1,0 +1,131 @@
+/// Event loop, timers, bounded queues, rate limiting,
+/// concurrency gates, worker dispatch, and epoch-based memory/file reclamation.
+namespace evloop
+
+/// Errors returned by bounded queues, concurrency gates, timers, and worker channels.
+@derive(Eq, Show)
+pub enum LoopError {
+    NotYet { what: str }
+    QueueFull
+    QueueClosed
+    Timeout
+    LimitExceeded { msg: str }
+}
+
+/// Strictly bounded O(1)-amortized FIFO queue with zero unbounded growth.
+///
+/// Enforces `len() <= cap` on every push and supports graceful half-close: once `close()`
+/// is called, further pushes fail with `LoopError.QueueClosed` while already-enqueued items
+/// remain readable via `pop()` / `drain()` in FIFO order.
+pub struct BoundedQueue<T> {
+    pub cap: u64
+    pub items: Vec<T>
+    pub closed: bool
+    priv ring: std.VecDeque<T>
+}
+
+/// Creates a bounded FIFO queue holding at most `cap` items.
+pub fn BoundedQueue.new<T>(cap: u64) -> BoundedQueue<T> {
+    let initial = std.num.min(cap, 1024)
+    BoundedQueue {
+        cap
+        items: []
+        closed: false
+        ring: std.VecDeque.with_capacity(initial)
+    }
+}
+
+/// Enqueues `item` at the back of the queue.
+/// Fails with `LoopError.QueueClosed` if closed, or `LoopError.QueueFull` if full.
+pub fn BoundedQueue.push<T>(mut q: BoundedQueue<T>, move item: T) fails { LoopError } {
+    if q.closed {
+        fail LoopError.QueueClosed
+    }
+    if q.cap == 0 || q.ring.len() >= q.cap {
+        fail LoopError.QueueFull
+    }
+    q.ring.push_back(move item)
+}
+
+/// Non-failing push that returns ownership of `item` alongside the `LoopError` if rejected.
+pub fn BoundedQueue.try_push<T>(mut q: BoundedQueue<T>, move item: T) -> Result<(), (LoopError, T)> {
+    if q.closed {
+        return .Err((LoopError.QueueClosed, move item))
+    }
+    if q.cap == 0 || q.ring.len() >= q.cap {
+        return .Err((LoopError.QueueFull, move item))
+    }
+    q.ring.push_back(move item)
+    .Ok(())
+}
+
+/// Removes and returns the oldest item from the front of the queue, or `.None` if empty.
+pub fn BoundedQueue.pop<T>(mut q: BoundedQueue<T>) -> Option<T> {
+    q.ring.pop_front()
+}
+
+/// Borrows the front item without removing it.
+pub fn BoundedQueue.peek_view<T>(q: BoundedQueue<T>) -> Option<view T> {
+    q.ring.front()
+}
+
+/// Drains all currently queued items in FIFO order into a `Vec<T>`, leaving the queue empty.
+pub fn BoundedQueue.drain<T>(mut q: BoundedQueue<T>) -> Vec<T> {
+    let n = q.ring.len()
+    let out: Vec<T> = Vec.with_capacity(n)
+    while q.ring.pop_front() is .Some(item) {
+        out.push(move item)
+    }
+    out
+}
+
+/// Drains up to `max_items` queued items in FIFO order into `out`, returning the count drained.
+pub fn BoundedQueue.drain_into<T>(mut q: BoundedQueue<T>, mut out: Vec<T>, max_items: u64) -> u64 {
+    let taken: u64 = 0
+    while taken < max_items {
+        let .Some(item) = q.ring.pop_front() else { break }
+        out.push(move item)
+        taken += 1
+    }
+    taken
+}
+
+/// Marks the queue closed; subsequent pushes fail with `LoopError.QueueClosed`.
+pub fn BoundedQueue.close<T>(mut q: BoundedQueue<T>) {
+    q.closed = true
+}
+
+/// Returns true if the queue has been closed.
+pub fn BoundedQueue.is_closed<T>(q: BoundedQueue<T>) -> bool {
+    q.closed
+}
+
+/// Returns the number of items currently queued.
+pub fn BoundedQueue.len<T>(q: BoundedQueue<T>) -> u64 {
+    q.ring.len()
+}
+
+/// Returns the maximum capacity of the queue.
+pub fn BoundedQueue.cap<T>(q: BoundedQueue<T>) -> u64 {
+    q.cap
+}
+
+/// Returns true if no items are queued.
+pub fn BoundedQueue.is_empty<T>(q: BoundedQueue<T>) -> bool {
+    q.ring.is_empty()
+}
+
+/// Returns true if the queue cannot accept another item.
+pub fn BoundedQueue.is_full<T>(q: BoundedQueue<T>) -> bool {
+    q.ring.len() >= q.cap
+}
+
+/// Drops all queued items while keeping the queue's capacity and open/closed state.
+pub fn BoundedQueue.clear<T>(mut q: BoundedQueue<T>) {
+    q.ring.clear()
+}
+
+/// Reports the current backing slot capacity of the internal deque (for bounded-memory checks).
+pub fn BoundedQueue.backing_capacity<T>(q: BoundedQueue<T>) -> u64 {
+    q.ring.capacity()
+}

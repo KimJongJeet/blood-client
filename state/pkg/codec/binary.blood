@@ -1,0 +1,325 @@
+/// Solana ShortVec (compact-u16), Bincode, and Borsh bounds-checked binary readers and writers.
+namespace codec
+
+priv fn find_utf8_error_offset(bytes: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let step = try { std.bytes.utf8_step(bytes, i)? } catch {
+            std.Malformed { .. } => return i,
+        }
+        if step == 0 {
+            return i
+        }
+        i += step
+    }
+    bytes.len()
+}
+
+priv fn checked_utf8_str(bytes: [u8], base_offset: u64) -> str fails { CodecError } {
+    try { std.bytes.to_str(bytes)? } catch {
+        std.Malformed { .. } => {
+            let rel = find_utf8_error_offset(bytes)
+            fail CodecError.InvalidUtf8 { at: base_offset.saturating_add(rel) }
+        },
+    }
+}
+
+priv fn copy_slice_to_vec(xs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len())
+    for b in xs {
+        out.push(b)
+    }
+    out
+}
+
+// ============================================================================
+// ShortVec (Solana canonical compact-u16: 1..=3 bytes, value 0..=65535)
+// ============================================================================
+
+/// Reads a canonical Solana compact-u16 length (1 to 3 bytes).
+/// Rejects truncated input (`Truncated`), non-canonical overlong encodings (`Overflow`),
+/// and 3rd bytes > 3 (`Overflow`).
+pub fn read_short_vec_len(mut r: std.bytes.Reader) -> u64 fails { CodecError } {
+    let .Some(b0) = r.u8() else {
+        fail CodecError.Truncated { need: 1, have: 0 }
+    }
+    let first = b0.to_u64()
+    if first < 0x80 {
+        return first
+    }
+    let .Some(b1) = r.u8() else {
+        fail CodecError.Truncated { need: 1, have: 0 }
+    }
+    let second = b1.to_u64()
+    if second == 0 {
+        fail CodecError.Overflow
+    }
+    if second < 0x80 {
+        return (first & 0x7f) | (second << 7)
+    }
+    let .Some(b2) = r.u8() else {
+        fail CodecError.Truncated { need: 1, have: 0 }
+    }
+    let third = b2.to_u64()
+    if third == 0 || third > 3 {
+        fail CodecError.Overflow
+    }
+    (first & 0x7f) | ((second & 0x7f) << 7) | (third << 14)
+}
+
+/// Writes a canonical Solana compact-u16 length (`len` saturated to `65535`).
+pub fn write_short_vec_len(mut out: std.bytes.Bytes, len: u64) {
+    let v = if len > 65_535 { 65_535u64 } else { len }
+    if v < 0x80 {
+        out.push_byte(v.to_u8())
+    } else if v < 0x4000 {
+        out.push_byte(((v & 0x7f) | 0x80).to_u8())
+        out.push_byte((v >> 7).to_u8())
+    } else {
+        out.push_byte(((v & 0x7f) | 0x80).to_u8())
+        out.push_byte((((v >> 7) & 0x7f) | 0x80).to_u8())
+        out.push_byte((v >> 14).to_u8())
+    }
+}
+
+/// Checked variant of `write_short_vec_len` that fails with `Overflow` if `len > 65535`.
+pub fn write_short_vec_len_checked(mut out: std.bytes.Bytes, len: u64) fails { CodecError } {
+    if len > 65_535 {
+        fail CodecError.Overflow
+    }
+    write_short_vec_len(mut out, len)
+}
+
+// ============================================================================
+// Bincode (little-endian fixed integers, u64 LE length prefix, strict 0/1 bool)
+// ============================================================================
+
+pub fn read_bincode_u8(mut r: std.bytes.Reader) -> u8 fails { CodecError } {
+    let .Some(v) = r.u8() else {
+        fail CodecError.Truncated { need: 1, have: r.remaining() }
+    }
+    v
+}
+
+pub fn read_bincode_u16(mut r: std.bytes.Reader) -> u16 fails { CodecError } {
+    let .Some(v) = r.u16_le() else {
+        fail CodecError.Truncated { need: 2, have: r.remaining() }
+    }
+    v
+}
+
+pub fn read_bincode_u32(mut r: std.bytes.Reader) -> u32 fails { CodecError } {
+    let .Some(v) = r.u32_le() else {
+        fail CodecError.Truncated { need: 4, have: r.remaining() }
+    }
+    v
+}
+
+pub fn read_bincode_u64(mut r: std.bytes.Reader) -> u64 fails { CodecError } {
+    let .Some(v) = r.u64_le() else {
+        fail CodecError.Truncated { need: 8, have: r.remaining() }
+    }
+    v
+}
+
+pub fn read_bincode_i16(mut r: std.bytes.Reader) -> i16 fails { CodecError } {
+    let .Some(v) = r.i16_le() else {
+        fail CodecError.Truncated { need: 2, have: r.remaining() }
+    }
+    v
+}
+
+pub fn read_bincode_i32(mut r: std.bytes.Reader) -> i32 fails { CodecError } {
+    let .Some(v) = r.i32_le() else {
+        fail CodecError.Truncated { need: 4, have: r.remaining() }
+    }
+    v
+}
+
+pub fn read_bincode_i64(mut r: std.bytes.Reader) -> i64 fails { CodecError } {
+    let .Some(v) = r.i64_le() else {
+        fail CodecError.Truncated { need: 8, have: r.remaining() }
+    }
+    v
+}
+
+pub fn read_bincode_f64(mut r: std.bytes.Reader) -> f64 fails { CodecError } {
+    let bits = read_bincode_u64(mut r)?
+    std.f64.from_bits(bits)
+}
+
+pub fn read_bincode_bool(mut r: std.bytes.Reader) -> bool fails { CodecError } {
+    let b = read_bincode_u8(mut r)?
+    if b == 0 { return false }
+    if b == 1 { return true }
+    fail CodecError.Overflow
+}
+
+pub fn read_bincode_key(mut r: std.bytes.Reader) -> Key fails { CodecError } {
+    let .Some(bs) = r.take(32) else {
+        fail CodecError.Truncated { need: 32, have: r.remaining() }
+    }
+    Key.from_slice(bs, 0)?
+}
+
+pub fn read_bincode_sig(mut r: std.bytes.Reader) -> Signature fails { CodecError } {
+    let .Some(bs) = r.take(64) else {
+        fail CodecError.Truncated { need: 64, have: r.remaining() }
+    }
+    Signature.from_slice(bs, 0)?
+}
+
+/// Reads a bincode `Vec<u8>` (u64 LE length prefix + payload), bounds-checked against remaining bytes.
+pub fn read_bincode_bytes(mut r: std.bytes.Reader) -> Vec<u8> fails { CodecError } {
+    let len = read_bincode_u64(mut r)?
+    let rem = r.remaining()
+    if len > rem {
+        fail CodecError.Truncated { need: len, have: rem }
+    }
+    let .Some(bs) = r.take(len) else {
+        fail CodecError.Truncated { need: len, have: r.remaining() }
+    }
+    copy_slice_to_vec(bs)
+}
+
+/// Reads a bincode `Vec<u8>` with an explicit upper bound `max_len` checked before allocation.
+pub fn read_bincode_bytes_max(mut r: std.bytes.Reader, max_len: u64) -> Vec<u8> fails { CodecError } {
+    let len = read_bincode_u64(mut r)?
+    if len > max_len {
+        fail CodecError.Overflow
+    }
+    let rem = r.remaining()
+    if len > rem {
+        fail CodecError.Truncated { need: len, have: rem }
+    }
+    let .Some(bs) = r.take(len) else {
+        fail CodecError.Truncated { need: len, have: r.remaining() }
+    }
+    copy_slice_to_vec(bs)
+}
+
+/// Reads a bincode `String` (u64 LE length prefix + UTF-8 bytes), bounds-checked and UTF-8 validated.
+pub fn read_bincode_str(mut r: std.bytes.Reader) -> str fails { CodecError } {
+    let len = read_bincode_u64(mut r)?
+    let rem = r.remaining()
+    if len > rem {
+        fail CodecError.Truncated { need: len, have: rem }
+    }
+    let start_pos = r.pos()
+    let .Some(bs) = r.take(len) else {
+        fail CodecError.Truncated { need: len, have: r.remaining() }
+    }
+    checked_utf8_str(bs, start_pos)?
+}
+
+pub fn write_bincode_u8(mut out: std.bytes.Bytes, v: u8) { out.push_byte(v) }
+pub fn write_bincode_u16(mut out: std.bytes.Bytes, v: u16) { out.push_u16_le(v) }
+pub fn write_bincode_u32(mut out: std.bytes.Bytes, v: u32) { out.push_u32_le(v) }
+pub fn write_bincode_u64(mut out: std.bytes.Bytes, v: u64) { out.push_u64_le(v) }
+pub fn write_bincode_i64(mut out: std.bytes.Bytes, v: i64) { out.push_u64_le(v.cast_unsigned()) }
+pub fn write_bincode_bool(mut out: std.bytes.Bytes, v: bool) { out.push_byte(if v { 1u8 } else { 0u8 }) }
+
+pub fn write_bincode_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_u64_le(data.len())
+    out.push_bytes(data)
+}
+
+pub fn write_bincode_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u64_le(s.len())
+    out.push_str(s)
+}
+
+// ============================================================================
+// Borsh (little-endian fixed integers, u32 LE length prefix, strict 0/1 bool)
+// ============================================================================
+
+pub fn read_borsh_u8(mut r: std.bytes.Reader) -> u8 fails { CodecError } {
+    read_bincode_u8(mut r)?
+}
+
+pub fn read_borsh_u16(mut r: std.bytes.Reader) -> u16 fails { CodecError } {
+    read_bincode_u16(mut r)?
+}
+
+pub fn read_borsh_u32(mut r: std.bytes.Reader) -> u32 fails { CodecError } {
+    read_bincode_u32(mut r)?
+}
+
+pub fn read_borsh_u64(mut r: std.bytes.Reader) -> u64 fails { CodecError } {
+    read_bincode_u64(mut r)?
+}
+
+pub fn read_borsh_i64(mut r: std.bytes.Reader) -> i64 fails { CodecError } {
+    read_bincode_i64(mut r)?
+}
+
+pub fn read_borsh_bool(mut r: std.bytes.Reader) -> bool fails { CodecError } {
+    read_bincode_bool(mut r)?
+}
+
+/// Reads a Borsh `Vec<u8>` (u32 LE length prefix + payload), bounds-checked against remaining bytes.
+pub fn read_borsh_bytes(mut r: std.bytes.Reader) -> Vec<u8> fails { CodecError } {
+    let len = read_borsh_u32(mut r)?.to_u64()
+    let rem = r.remaining()
+    if len > rem {
+        fail CodecError.Truncated { need: len, have: rem }
+    }
+    let .Some(bs) = r.take(len) else {
+        fail CodecError.Truncated { need: len, have: r.remaining() }
+    }
+    copy_slice_to_vec(bs)
+}
+
+/// Reads a Borsh `Vec<u8>` with an explicit upper bound `max_len` checked before allocation.
+pub fn read_borsh_bytes_max(mut r: std.bytes.Reader, max_len: u64) -> Vec<u8> fails { CodecError } {
+    let len = read_borsh_u32(mut r)?.to_u64()
+    if len > max_len {
+        fail CodecError.Overflow
+    }
+    let rem = r.remaining()
+    if len > rem {
+        fail CodecError.Truncated { need: len, have: rem }
+    }
+    let .Some(bs) = r.take(len) else {
+        fail CodecError.Truncated { need: len, have: r.remaining() }
+    }
+    copy_slice_to_vec(bs)
+}
+
+/// Reads a Borsh `String` (u32 LE length prefix + UTF-8 bytes), bounds-checked and UTF-8 validated.
+pub fn read_borsh_str(mut r: std.bytes.Reader) -> str fails { CodecError } {
+    let len = read_borsh_u32(mut r)?.to_u64()
+    let rem = r.remaining()
+    if len > rem {
+        fail CodecError.Truncated { need: len, have: rem }
+    }
+    let start_pos = r.pos()
+    let .Some(bs) = r.take(len) else {
+        fail CodecError.Truncated { need: len, have: r.remaining() }
+    }
+    checked_utf8_str(bs, start_pos)?
+}
+
+pub fn write_borsh_u32(mut out: std.bytes.Bytes, v: u32) { out.push_u32_le(v) }
+pub fn write_borsh_u64(mut out: std.bytes.Bytes, v: u64) { out.push_u64_le(v) }
+pub fn write_borsh_bool(mut out: std.bytes.Bytes, v: bool) { out.push_byte(if v { 1u8 } else { 0u8 }) }
+
+pub fn write_borsh_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    let n = if data.len() > std.u32.MAX_U64 { std.u32.MAX } else { data.len().to_u32() }
+    out.push_u32_le(n)
+    out.push_bytes(data)
+}
+
+pub fn write_borsh_bytes_checked(mut out: std.bytes.Bytes, data: [u8]) fails { CodecError } {
+    if data.len() > std.u32.MAX_U64 {
+        fail CodecError.Overflow
+    }
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+pub fn write_borsh_str(mut out: std.bytes.Bytes, s: str) {
+    let n = if s.len() > std.u32.MAX_U64 { std.u32.MAX } else { s.len().to_u32() }
+    out.push_u32_le(n)
+    out.push_str(s)
+}

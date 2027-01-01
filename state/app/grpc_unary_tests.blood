@@ -1,0 +1,65 @@
+namespace state_app
+
+priv fn gu_block(slot: u64, tag: u64, height: u64) -> RecentBlockSummary {
+    RecentBlockSummary {
+        slot,
+        parent_slot: slot - 1u64,
+        blockhash: er_test_key(0x95u8, tag),
+        block_height: height,
+        block_time: .None,
+        tx_count: 0u32,
+        cum_tx_count: .None,
+    }
+}
+
+/// The head is slot 1,010; there is no block at 1,008.
+priv fn gu_view() -> LiveMetaView {
+    let mv = lh_make_meta_view(900u64, 1_000u64, 1_010u64, 0u64)
+    mv.head_slot = 1_010u64
+    mv.latest_blockhash = .Some(er_test_key(0x95u8, 1_010u64))
+    mv.block_height = 510u64
+    mv.recent_blocks = [
+        gu_block(1_010u64, 1_010u64, 510u64),
+        gu_block(1_009u64, 1_009u64, 509u64),
+        gu_block(1_007u64, 1_007u64, 508u64),
+    ]
+    mv
+}
+
+test "grpc unary: finalized speaks of the newest final block, the others of the head, and an unknown level is refused" {
+    let mv = gu_view()
+    let head: [u8] = []
+    let confirmed: [u8] = [8u8, 1u8]
+    let finalized: [u8] = [8u8, 2u8]
+    let unknown: [u8] = [8u8, 5u8]
+    let slot = "/geyser.Geyser/GetSlot"
+    let height = "/geyser.Geyser/GetBlockHeight"
+    let latest = "/geyser.Geyser/GetLatestBlockhash"
+
+    assert grpc_unary_answer(slot, head, mv, 1_008u64) == .Ok(streams.encode_get_slot_response(1_010u64))
+    assert grpc_unary_answer(slot, confirmed, mv, 1_008u64) == .Ok(streams.encode_get_slot_response(1_010u64))
+    assert grpc_unary_answer(slot, finalized, mv, 1_008u64) == .Ok(streams.encode_get_slot_response(1_008u64))
+    assert grpc_unary_answer(height, confirmed, mv, 1_008u64) == .Ok(streams.encode_get_block_height_response(510u64))
+    assert grpc_unary_answer(height, finalized, mv, 1_008u64) == .Ok(streams.encode_get_block_height_response(508u64))
+    assert grpc_unary_answer(latest, finalized, mv, 1_009u64) == .Ok(streams.encode_get_latest_blockhash_response(streams.GrpcLatestBlockhashResp {
+        slot: 1_009u64,
+        blockhash: codec.key_to_base58(er_test_key(0x95u8, 1_009u64)),
+        last_valid_block_height: 659u64,
+    }))
+    // A height that nobody knows is not told, and no end of a blockhash is made up from it.
+    let unknown_height = gu_view()
+    unknown_height.block_height = 0u64
+    assert grpc_unary_answer(height, head, unknown_height, 1_008u64) == .Err((streams.GRPC_STATUS_UNAVAILABLE, "block height unavailable"))
+    assert grpc_unary_answer(latest, head, unknown_height, 1_008u64) == .Err((streams.GRPC_STATUS_UNAVAILABLE, "latest blockhash unavailable"))
+    // The newest final block is not among the known ones: better no answer than another block.
+    assert grpc_unary_answer(latest, finalized, mv, 0u64) == .Err((streams.GRPC_STATUS_UNAVAILABLE, "the newest final block is not known"))
+    for path in [slot, height, latest] {
+        assert grpc_unary_answer(path, unknown, mv, 1_008u64) == .Err((streams.GRPC_STATUS_INVALID_ARGUMENT, "unknown commitment level 5"))
+    }
+}
+
+test "grpc unary: the version is told as the old server told it" {
+    let text = grpc_version_text()
+    assert text.starts_with("{\"version\":{\"package\":\"blood-state-yellowstone-grpc\",\"proto\":\"yellowstone-grpc-v1\",\"solana\":\"")
+    assert (try codec.json_parse(std.bytes.of_str(text).view_of())) is .Ok(_)
+}

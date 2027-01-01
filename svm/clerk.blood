@@ -299,14 +299,14 @@ pub fn clerk_reach(url: str) -> http.ClientFetchConfig {
     http.ClientFetchConfig { allow_http: near, allow_private_ips: near }
 }
 
-/// Derives the local `blood-state` raw RocksDB batch endpoint (`<base>/state/accounts`).
+/// Derives the local `blood-state` batch endpoint (`<base>/state/accounts`).
 priv fn state_accounts_endpoint(url: str) -> str {
     if url.ends_with("/state/accounts") { return url.clone() }
     if url.ends_with("/") { return "${url}state/accounts" }
     "${url}/state/accounts"
 }
 
-/// Reads accounts strictly from local `blood-state`: prefers `POST <url>/state/accounts` (direct RocksDB read),
+/// Reads accounts strictly from local `blood-state`: prefers `POST <url>/state/accounts` (many accounts at once),
 /// falling back on 404 only to `POST <url>` local JSON-RPC `getMultipleAccounts` on the same loopback endpoint.
 priv fn fetch_local_state_accounts(url: str, ask: Ask) -> Answer needs { http.Client } {
     let nothing = Answer { slot: 0, keys: ask.keys.clone(), accounts: [] }

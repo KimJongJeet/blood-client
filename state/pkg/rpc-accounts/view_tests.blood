@@ -1,0 +1,934 @@
+/// Tests: `is_long_accounts_rpc_method`, `dispatch_accounts_method_view`,
+/// `parse_account_json_parsed_at_slot_view`, byte-for-byte JSON/error parity with `dispatch_accounts_method_ex`,
+/// and immutable snapshot-view isolation across layer updates.
+namespace rpc_accounts
+
+priv fn v_make_feature_acct(activated_slot: u64) -> codec.StoredAccount {
+    let buf = std.bytes.Bytes.with_capacity(9)
+    buf.push_byte(1u8)
+    buf.push_u64_le(activated_slot)
+    t_acct(codec.FEATURE_PROGRAM_ID, 1_000_000u64, buf.view_of().to_vec())
+}
+
+priv fn v_make_t22_interest_mint(
+    decimals: u8,
+    supply: u64,
+    init_ts: i64,
+    pre_rate: i16,
+    upd_ts: i64,
+    cur_rate: i16,
+) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(224)
+    let base = make_mint_bytes(decimals, supply, .None, .None)
+    buf.push_bytes(base.view_of())
+    while buf.len() < 165 { buf.push_byte(0u8) }
+    buf.push_byte(1u8) // AccountType::Mint
+    // TLV entry: kind=10 (InterestBearingConfig), len=52
+    buf.push_u16_le(EXT_INTEREST_BEARING_CONFIG)
+    buf.push_u16_le(52u16)
+    for _ in 0..32 { buf.push_byte(0u8) } // rate_authority = None
+    buf.push_u64_le(init_ts.cast_unsigned())
+    buf.push_u16_le((pre_rate.to_i64().cast_unsigned() & 0xffffu64).to_u16())
+    buf.push_u64_le(upd_ts.cast_unsigned())
+    buf.push_u16_le((cur_rate.to_i64().cast_unsigned() & 0xffffu64).to_u16())
+    buf.view_of().to_vec()
+}
+
+priv fn v_make_t22_scaled_mint(
+    decimals: u8,
+    supply: u64,
+    mult: f64,
+    eff_ts: i64,
+    new_mult: f64,
+) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(228)
+    let base = make_mint_bytes(decimals, supply, .None, .None)
+    buf.push_bytes(base.view_of())
+    while buf.len() < 165 { buf.push_byte(0u8) }
+    buf.push_byte(1u8) // AccountType::Mint
+    // TLV entry: kind=25 (ScaledUiAmountConfig), len=56
+    buf.push_u16_le(EXT_SCALED_UI_AMOUNT_CONFIG)
+    buf.push_u16_le(56u16)
+    for _ in 0..32 { buf.push_byte(0u8) } // authority = None
+    buf.push_u64_le(std.f64.to_bits(mult))
+    buf.push_u64_le(eff_ts.cast_unsigned())
+    buf.push_u64_le(std.f64.to_bits(new_mult))
+    buf.view_of().to_vec()
+}
+
+priv fn v_make_t22_token_acct(mint: codec.Key, owner: codec.Key, amount: u64, state: u8) -> Vec<u8> {
+    let base = make_token_acct_bytes(mint, owner, amount, .None, state, .None, .None)
+    let buf = std.bytes.Bytes.with_capacity(166)
+    buf.push_bytes(base.view_of())
+    buf.push_byte(2u8) // AccountType::Account
+    buf.view_of().to_vec()
+}
+
+priv fn opt_json_str(opt: Option<codec.JsonValue>) -> Option<str> {
+    match opt {
+        .Some(v) => .Some(codec.json_to_str(v)),
+        .None => .None,
+    }
+}
+
+priv fn assert_accounts_view_matches_ex(
+    method: str,
+    params: codec.JsonValue,
+    store: accounts.AccountStore,
+    idx: index.IndexStore,
+    acct_view: accounts.AccountSnapshotView,
+    idx_view: index.IndexSnapshotView,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+) needs { std.sys.Fs } {
+    let p_ex = clone_json(params)
+    let p_view = clone_json(params)
+    let res_ex = try dispatch_accounts_method_ex(method, p_ex, store, idx, exact, bank_state)
+    let res_view = try dispatch_accounts_method_view(method, p_view, acct_view, idx_view, exact, bank_state)
+    match (res_ex, res_view) {
+        (.Ok(a), .Ok(b)) => {
+            assert codec.json_to_str(a.result) == codec.json_to_str(b.result)
+            assert opt_json_str(a.blood_note) == opt_json_str(b.blood_note)
+        },
+        (.Err(ea), .Err(eb)) => {
+            assert ea.code == eb.code
+            assert ea.message == eb.message
+            assert opt_json_str(ea.data) == opt_json_str(eb.data)
+        },
+        _ => {
+            assert false
+        },
+    }
+}
+
+test "view: is_long_accounts_rpc_method classifies every short and long method accurately" {
+    // All 7 long methods
+    assert is_long_accounts_rpc_method("getProgramAccounts")
+    assert is_long_accounts_rpc_method("getProgramAccountsV2")
+    assert is_long_accounts_rpc_method("getTokenAccountsByOwner")
+    assert is_long_accounts_rpc_method("getTokenAccountsByDelegate")
+    assert is_long_accounts_rpc_method("getTokenLargestAccounts")
+    assert is_long_accounts_rpc_method("getSupply")
+    assert is_long_accounts_rpc_method("getAssetsByOwner")
+
+    // All short / unsupported account methods
+    assert !is_long_accounts_rpc_method("getBalance")
+    assert !is_long_accounts_rpc_method("getAccountInfo")
+    assert !is_long_accounts_rpc_method("getMultipleAccounts")
+    assert !is_long_accounts_rpc_method("getTokenAccountBalance")
+    assert !is_long_accounts_rpc_method("getTokenSupply")
+    assert !is_long_accounts_rpc_method("getMinimumBalanceForRentExemption")
+    assert !is_long_accounts_rpc_method("getStakeMinimumDelegation")
+    assert !is_long_accounts_rpc_method("getStakeActivation")
+    assert !is_long_accounts_rpc_method("getAsset")
+    assert !is_long_accounts_rpc_method("getLargestAccounts")
+
+    // Chain and unknown methods
+    assert !is_long_accounts_rpc_method("getSlot")
+    assert !is_long_accounts_rpc_method("getBlock")
+    assert !is_long_accounts_rpc_method("")
+    assert !is_long_accounts_rpc_method("unknownMethod")
+}
+
+test "view: dispatch_accounts_method_view byte-for-byte parity with dispatch_accounts_method_ex on all view-only methods" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-acct-view-parity-")?
+        defer tmp.close_quiet()
+
+        let slot: u64 = 300_000u64
+        let alice = t_key(0x10u8, 1u8)
+        let bob = t_key(0x20u8, 2u8)
+        let absent = t_key(0x30u8, 3u8)
+        let spl_mint = t_key(0x40u8, 4u8)
+        let spl_tok = t_key(0x41u8, 5u8)
+        let t22_ib_mint = t_key(0x50u8, 6u8)
+        let t22_ib_tok = t_key(0x51u8, 7u8)
+        let t22_sc_mint = t_key(0x60u8, 8u8)
+        let t22_sc_tok = t_key(0x61u8, 9u8)
+        let stake_warm = t_key(0x70u8, 10u8)
+        let stake_cool = t_key(0x71u8, 11u8)
+        let stake_uninit = t_key(0x72u8, 12u8)
+        let voter = t_key(0x73u8, 13u8)
+        let raw_big = t_key(0x80u8, 14u8)
+        let custom_prog = t_key(0x81u8, 15u8)
+
+        let now_ts: i64 = 1_750_000_000i64
+        let spl_mint_data = make_mint_bytes(6u8, 1_000_000_000u64, .Some(alice), .Some(bob))
+        let spl_tok_data = make_token_acct_bytes(spl_mint, alice, 42_500_000u64, .None, 1u8, .None, .None)
+        let ib_mint_data = v_make_t22_interest_mint(6u8, 50_000_000u64, now_ts - 86_400i64, 500i16, now_ts - 3_600i64, 1_000i16)
+        let ib_tok_data = v_make_t22_token_acct(t22_ib_mint, alice, 10_000_000u64, 1u8)
+        let sc_mint_data = v_make_t22_scaled_mint(6u8, 25_000_000u64, 1.5, now_ts - 10i64, 2.5)
+        let sc_tok_data = v_make_t22_token_acct(t22_sc_mint, alice, 4_000_000u64, 1u8)
+        let big_payload = Vec.filled(200u64, 0xabu8)
+        let uninit_stake_data = Vec.filled(200u64, 0u8)
+
+        let (store, idx, exact) = seed_full_world(tmp.path(), slot, [
+            (alice, t_wallet(123_456_789u64)),
+            (bob, t_wallet(987_654_321u64)),
+            (codec.SYSVAR_CLOCK_ID, t_clock_acct(slot, 565u64, now_ts)),
+            (codec.SYSVAR_RENT_ID, t_rent_acct(3_480u64, 2.0)),
+            (codec.SYSVAR_STAKE_HISTORY_ID, t_stake_history_acct([
+                (564u64, 100_000u64, 10_000u64, 0u64),
+                (565u64, 100_000u64, 0u64, 10_000u64),
+            ])),
+            (STAKE_RAISE_MIN_DELEGATION_FEATURE_ID, v_make_feature_acct(250_000u64)),
+            (spl_mint, t_acct(codec.SPL_TOKEN_PROGRAM_ID, 1_461_600u64, spl_mint_data)),
+            (spl_tok, t_acct(codec.SPL_TOKEN_PROGRAM_ID, 2_039_280u64, spl_tok_data)),
+            (t22_ib_mint, t_acct(codec.TOKEN_2022_PROGRAM_ID, 2_500_000u64, ib_mint_data)),
+            (t22_ib_tok, t_acct(codec.TOKEN_2022_PROGRAM_ID, 2_100_000u64, ib_tok_data)),
+            (t22_sc_mint, t_acct(codec.TOKEN_2022_PROGRAM_ID, 2_500_000u64, sc_mint_data)),
+            (t22_sc_tok, t_acct(codec.TOKEN_2022_PROGRAM_ID, 2_100_000u64, sc_tok_data)),
+            (stake_warm, t_stake_acct(2u32, 12_282_880u64, alice, 0i64, 0u64, voter, 10_000u64, 564u64, std.u64.MAX)),
+            (stake_cool, t_stake_acct(2u32, 12_282_880u64, bob, 0i64, 0u64, voter, 10_000u64, 500u64, 565u64)),
+            (stake_uninit, t_acct(codec.STAKE_PROGRAM_ID, 5_000_000u64, uninit_stake_data)),
+            (raw_big, t_acct(custom_prog, 3_000_000u64, big_payload)),
+        ])?
+
+        let bank_state = bank.BankManifest.empty()
+        bank_state.slot = slot
+        bank_state.capitalization = 5_000_000_000u64
+        bank_state.epoch_schedule = bank.EpochSchedule {
+            slots_per_epoch: 432_000u64,
+            leader_schedule_slot_offset: 432_000u64,
+            warmup: false,
+            first_normal_epoch: 0u64,
+            first_normal_slot: 0u64,
+        }
+
+        let acct_view = store.view()
+        let idx_view = idx.snapshot_view()
+
+        // 1. getBalance (live, absent, invalid param, no-snapshot, minContextSlot)
+        assert_accounts_view_matches_ex("getBalance", .Array([.Str(codec.key_to_base58(alice))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getBalance", .Array([.Str(codec.key_to_base58(absent))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getBalance", .Array([.Str("not-a-key")]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getBalance", .Array([.Str(codec.key_to_base58(alice)), .Object([("minContextSlot", .Uint(slot + 10u64))])]), store, idx, acct_view, idx_view, exact, bank_state)
+        let no_snap = tap.ExactState.new(0u64, 0u64)
+        assert_accounts_view_matches_ex("getBalance", .Array([.Str(codec.key_to_base58(alice))]), store, idx, acct_view, idx_view, no_snap, bank_state)
+
+        // 2. getAccountInfo (base64, base64+zstd, base58, base58 >128B error, dataSlice, jsonParsed SPL/T22-IB/T22-Scaled/SysvarClock, absent)
+        assert_accounts_view_matches_ex("getAccountInfo", .Array([.Str(codec.key_to_base58(alice))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getAccountInfo", .Array([.Str(codec.key_to_base58(absent))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getAccountInfo", .Array([.Str(codec.key_to_base58(raw_big)), .Object([("encoding", .Str("base64+zstd"))])]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getAccountInfo", .Array([.Str(codec.key_to_base58(raw_big)), .Object([("encoding", .Str("base58"))])]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getAccountInfo", .Array([.Str(codec.key_to_base58(raw_big)), .Object([("encoding", .Str("base58")), ("dataSlice", .Object([("offset", .Uint(4u64)), ("length", .Uint(16u64))]))])]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getAccountInfo", .Array([.Str(codec.key_to_base58(spl_tok)), .Object([("encoding", .Str("jsonParsed"))])]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getAccountInfo", .Array([.Str(codec.key_to_base58(t22_ib_tok)), .Object([("encoding", .Str("jsonParsed"))])]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getAccountInfo", .Array([.Str(codec.key_to_base58(t22_sc_tok)), .Object([("encoding", .Str("jsonParsed"))])]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getAccountInfo", .Array([.Str(codec.key_to_base58(codec.SYSVAR_CLOCK_ID)), .Object([("encoding", .Str("jsonParsed"))])]), store, idx, acct_view, idx_view, exact, bank_state)
+
+        // 3. getMultipleAccounts (empty, mixed live/absent/timed-T22 with jsonParsed)
+        assert_accounts_view_matches_ex("getMultipleAccounts", .Array([.Array([])]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex(
+            "getMultipleAccounts",
+            .Array([
+                .Array([
+                    .Str(codec.key_to_base58(alice)),
+                    .Str(codec.key_to_base58(absent)),
+                    .Str(codec.key_to_base58(spl_tok)),
+                    .Str(codec.key_to_base58(t22_ib_tok)),
+                    .Str(codec.key_to_base58(t22_sc_tok)),
+                ]),
+                .Object([("encoding", .Str("jsonParsed"))]),
+            ]),
+            store, idx, acct_view, idx_view, exact, bank_state,
+        )
+
+        // 4. getTokenAccountBalance (SPL, T22 interestBearing, T22 scaledUiAmount, non-token, absent)
+        assert_accounts_view_matches_ex("getTokenAccountBalance", .Array([.Str(codec.key_to_base58(spl_tok))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getTokenAccountBalance", .Array([.Str(codec.key_to_base58(t22_ib_tok))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getTokenAccountBalance", .Array([.Str(codec.key_to_base58(t22_sc_tok))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getTokenAccountBalance", .Array([.Str(codec.key_to_base58(alice))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getTokenAccountBalance", .Array([.Str(codec.key_to_base58(absent))]), store, idx, acct_view, idx_view, exact, bank_state)
+
+        // 5. getTokenSupply (SPL, T22 interestBearing, T22 scaledUiAmount, non-mint, absent)
+        assert_accounts_view_matches_ex("getTokenSupply", .Array([.Str(codec.key_to_base58(spl_mint))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getTokenSupply", .Array([.Str(codec.key_to_base58(t22_ib_mint))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getTokenSupply", .Array([.Str(codec.key_to_base58(t22_sc_mint))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getTokenSupply", .Array([.Str(codec.key_to_base58(alice))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getTokenSupply", .Array([.Str(codec.key_to_base58(absent))]), store, idx, acct_view, idx_view, exact, bank_state)
+
+        // 6. getMinimumBalanceForRentExemption (0, 165, u64::MAX saturation, invalid param)
+        assert_accounts_view_matches_ex("getMinimumBalanceForRentExemption", .Array([.Uint(0u64)]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getMinimumBalanceForRentExemption", .Array([.Uint(165u64)]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getMinimumBalanceForRentExemption", .Array([.Uint(std.u64.MAX)]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getMinimumBalanceForRentExemption", .Array([.Str("165")]), store, idx, acct_view, idx_view, exact, bank_state)
+
+        // 7. getStakeMinimumDelegation (raised feature active -> 1 SOL)
+        assert_accounts_view_matches_ex("getStakeMinimumDelegation", .Array([]), store, idx, acct_view, idx_view, exact, bank_state)
+
+        // 8. getStakeActivation (activating, deactivating, uninitialized/inactive, non-stake, absent)
+        assert_accounts_view_matches_ex("getStakeActivation", .Array([.Str(codec.key_to_base58(stake_warm)), .Object([("epoch", .Uint(565u64))])]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getStakeActivation", .Array([.Str(codec.key_to_base58(stake_cool)), .Object([("epoch", .Uint(566u64))])]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getStakeActivation", .Array([.Str(codec.key_to_base58(stake_uninit))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getStakeActivation", .Array([.Str(codec.key_to_base58(alice))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getStakeActivation", .Array([.Str(codec.key_to_base58(absent))]), store, idx, acct_view, idx_view, exact, bank_state)
+
+        // 9. getAsset (SPL mint, T22 mint, object form, missing asset, invalid param)
+        assert_accounts_view_matches_ex("getAsset", .Array([.Str(codec.key_to_base58(spl_mint))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getAsset", .Object([("id", .Str(codec.key_to_base58(t22_ib_mint)))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getAsset", .Array([.Str(codec.key_to_base58(absent))]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("getAsset", .Array([]), store, idx, acct_view, idx_view, exact, bank_state)
+
+        // 10. getLargestAccounts & unknown method
+        assert_accounts_view_matches_ex("getLargestAccounts", .Array([]), store, idx, acct_view, idx_view, exact, bank_state)
+        assert_accounts_view_matches_ex("doesNotExist", .Array([]), store, idx, acct_view, idx_view, exact, bank_state)
+    }
+}
+
+test "view: parse_account_json_parsed_at_slot_view parity and timed-mint slot guard" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-acct-view-parsed-")?
+        defer tmp.close_quiet()
+
+        let slot: u64 = 400_000u64
+        let alice = t_key(0x90u8, 1u8)
+        let spl_mint = t_key(0x91u8, 2u8)
+        let spl_tok = t_key(0x92u8, 3u8)
+        let ib_mint = t_key(0x93u8, 4u8)
+        let ib_tok = t_key(0x94u8, 5u8)
+
+        let now_ts: i64 = 1_760_000_000i64
+        let spl_mint_acct = t_acct(codec.SPL_TOKEN_PROGRAM_ID, 1_461_600u64, make_mint_bytes(6u8, 1_000_000u64, .None, .None))
+        let spl_tok_acct = t_acct(codec.SPL_TOKEN_PROGRAM_ID, 2_039_280u64, make_token_acct_bytes(spl_mint, alice, 5_000_000u64, .None, 1u8, .None, .None))
+        let ib_mint_acct = t_acct(codec.TOKEN_2022_PROGRAM_ID, 2_500_000u64, v_make_t22_interest_mint(6u8, 10_000_000u64, now_ts - 10_000i64, 500i16, now_ts - 1_000i64, 1_000i16))
+        let ib_tok_acct = t_acct(codec.TOKEN_2022_PROGRAM_ID, 2_100_000u64, v_make_t22_token_acct(ib_mint, alice, 2_000_000u64, 1u8))
+        let clock_acct = t_clock_acct(slot, 600u64, now_ts)
+
+        let (store, _, _) = seed_full_world(tmp.path(), slot, [
+            (codec.SYSVAR_CLOCK_ID, clone_stored_account(clock_acct)),
+            (spl_mint, clone_stored_account(spl_mint_acct)),
+            (spl_tok, clone_stored_account(spl_tok_acct)),
+            (ib_mint, clone_stored_account(ib_mint_acct)),
+            (ib_tok, clone_stored_account(ib_tok_acct)),
+        ])?
+        let acct_view = store.view()
+
+        // Classic SPL token parses identically at both matching and mismatched slots.
+        let p_spl_s = parse_account_json_parsed_at_slot(spl_tok, clone_stored_account(spl_tok_acct), store, slot)?
+        let p_spl_v = parse_account_json_parsed_at_slot_view(spl_tok, clone_stored_account(spl_tok_acct), acct_view, slot)?
+        assert p_spl_s.is_some()
+        assert opt_json_str(p_spl_s) == opt_json_str(p_spl_v)
+
+        // Timed Token-2022 account parses identically at exact matching slot...
+        let p_ib_s = parse_account_json_parsed_at_slot(ib_tok, clone_stored_account(ib_tok_acct), store, slot)?
+        let p_ib_v = parse_account_json_parsed_at_slot_view(ib_tok, clone_stored_account(ib_tok_acct), acct_view, slot)?
+        assert p_ib_s.is_some()
+        assert opt_json_str(p_ib_s) == opt_json_str(p_ib_v)
+
+        // ...and MUST return .None at a mismatched slot so another slot's SysvarClock is never applied.
+        let p_ib_bad_s = parse_account_json_parsed_at_slot(ib_tok, clone_stored_account(ib_tok_acct), store, slot + 1u64)?
+        let p_ib_bad_v = parse_account_json_parsed_at_slot_view(ib_tok, clone_stored_account(ib_tok_acct), acct_view, slot + 1u64)?
+        assert p_ib_bad_s is .None
+        assert p_ib_bad_v is .None
+
+        // Native SysvarClock parses identically, closed 0-lamport account returns .None.
+        let p_clk_s = parse_account_json_parsed_at_slot(codec.SYSVAR_CLOCK_ID, clone_stored_account(clock_acct), store, slot)?
+        let p_clk_v = parse_account_json_parsed_at_slot_view(codec.SYSVAR_CLOCK_ID, clone_stored_account(clock_acct), acct_view, slot)?
+        assert p_clk_s.is_some()
+        assert opt_json_str(p_clk_s) == opt_json_str(p_clk_v)
+        assert (parse_account_json_parsed_at_slot_view(alice, t_wallet(0u64), acct_view, slot)?) is .None
+    }
+}
+
+test "view: immutable AccountSnapshotView isolation across layer apply and index-method stub boundary" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-acct-view-iso-")?
+        defer tmp.close_quiet()
+
+        let slot1: u64 = 500_000u64
+        let slot2: u64 = 500_001u64
+        let alice = t_key(0xa1u8, 1u8)
+        let bob = t_key(0xa2u8, 2u8)
+        let custom_prog = t_key(0xa3u8, 3u8)
+
+        let (store, idx, exact1) = seed_full_world(tmp.path(), slot1, [
+            (alice, t_wallet(1_000_000u64)),
+            (bob, t_wallet(2_000_000u64)),
+        ])?
+        let bank_state = bank.BankManifest.empty()
+        let v1 = store.view()
+        let idx_v = idx.snapshot_view()
+
+        // Apply a layer mutating alice and closing bob in `store`.
+        let new_alice = t_wallet(9_999_999u64)
+        let expected_lt = store.lthash()
+        expected_lt.sub_account(alice.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_000_000u64, false, [])
+        expected_lt.add_account(alice.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 9_999_999u64, false, [])
+        expected_lt.sub_account(bob.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 2_000_000u64, false, [])
+
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: slot1,
+            slot: slot2,
+            changes: [
+                accounts.AccountChange { key: alice, account: .Some(clone_stored_account(new_alice)) },
+                accounts.AccountChange { key: bob, account: .None },
+            ],
+            expected_lthash: .Some(expected_lt),
+        })?
+
+        let v2 = store.view()
+        let exact2 = tap.ExactState.new(slot2, slot1)
+        exact2.seed_full_accounts([alice])
+
+        // Old view `v1` MUST still observe slot1 balances despite `store` advancing to slot2.
+        let b_v1_alice = dispatch_accounts_method_view("getBalance", .Array([.Str(codec.key_to_base58(alice))]), v1, idx_v, exact1, bank_state)?
+        let b_v1_bob = dispatch_accounts_method_view("getBalance", .Array([.Str(codec.key_to_base58(bob))]), v1, idx_v, exact1, bank_state)?
+        assert b_v1_alice.result.get_field_view("value").get()?.as_u64().get()? == 1_000_000u64
+        assert b_v1_bob.result.get_field_view("value").get()?.as_u64().get()? == 2_000_000u64
+
+        // Fresh view `v2` observes the committed slot2 state.
+        let b_v2_alice = dispatch_accounts_method_view("getBalance", .Array([.Str(codec.key_to_base58(alice))]), v2, idx_v, exact2, bank_state)?
+        let b_v2_bob = dispatch_accounts_method_view("getBalance", .Array([.Str(codec.key_to_base58(bob))]), v2, idx_v, exact2, bank_state)?
+        assert b_v2_alice.result.get_field_view("value").get()?.as_u64().get()? == 9_999_999u64
+        assert b_v2_bob.result.get_field_view("value").get()?.as_u64().get()? == 0u64
+
+        // Index-backed methods compile cleanly against `IndexSnapshotView`:
+        // 1) Pre-index validation & short-circuits match `dispatch_accounts_method_ex` byte-for-byte.
+        assert_accounts_view_matches_ex(
+            "getProgramAccounts",
+            .Array([.Str(codec.key_to_base58(custom_prog)), .Object([("filters", .Array([.Str("tokenAccountState")]))])]),
+            store, idx, v2, idx_v, exact2, bank_state,
+        )
+        assert_accounts_view_matches_ex(
+            "getProgramAccounts",
+            .Array([.Str(codec.key_to_base58(custom_prog)), .Object([("filters", .Array([.Object([("dataSize", .Uint(10u64))]), .Object([("dataSize", .Uint(20u64))])]))])]),
+            store, idx, v2, idx_v, exact2, bank_state,
+        )
+        assert_accounts_view_matches_ex(
+            "getProgramAccounts",
+            .Array([.Str(codec.key_to_base58(codec.SYSTEM_PROGRAM_ID))]),
+            store, idx, v2, idx_v, exact2, bank_state,
+        )
+        assert_accounts_view_matches_ex(
+            "getTokenAccountsByOwner",
+            .Array([.Str(codec.key_to_base58(alice)), .Object([])]),
+            store, idx, v2, idx_v, exact2, bank_state,
+        )
+        assert_accounts_view_matches_ex(
+            "getTokenAccountsByDelegate",
+            .Array([.Str(codec.key_to_base58(alice)), .Object([])]),
+            store, idx, v2, idx_v, exact2, bank_state,
+        )
+        assert_accounts_view_matches_ex(
+            "getTokenLargestAccounts",
+            .Array([.Str(codec.key_to_base58(alice))]),
+            store, idx, v2, idx_v, exact2, bank_state,
+        )
+        assert_accounts_view_matches_ex(
+            "getSupply",
+            .Array([]),
+            store, idx, v2, idx_v, exact2, bank_state,
+        )
+        assert_accounts_view_matches_ex(
+            "getAssetsByOwner",
+            .Array([]),
+            store, idx, v2, idx_v, exact2, bank_state,
+        )
+
+        // 2) Valid index calls through `IndexSnapshotView` match `dispatch_accounts_method_ex` byte-for-byte!
+        assert_accounts_view_matches_ex(
+            "getProgramAccounts",
+            .Array([.Str(codec.key_to_base58(custom_prog))]),
+            store, idx, v2, idx_v, exact2, bank_state,
+        )
+        assert_accounts_view_matches_ex(
+            "getProgramAccountsV2",
+            .Array([.Str(codec.key_to_base58(custom_prog)), .Object([("limit", .Uint(10u64))])]),
+            store, idx, v2, idx_v, exact2, bank_state,
+        )
+        assert_accounts_view_matches_ex(
+            "getTokenAccountsByOwner",
+            .Array([.Str(codec.key_to_base58(alice)), .Object([("programId", .Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)))])]),
+            store, idx, v2, idx_v, exact2, bank_state,
+        )
+        assert_accounts_view_matches_ex(
+            "getTokenAccountsByDelegate",
+            .Array([.Str(codec.key_to_base58(alice)), .Object([("programId", .Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)))])]),
+            store, idx, v2, idx_v, exact2, bank_state,
+        )
+        assert_accounts_view_matches_ex(
+            "getAssetsByOwner",
+            .Array([.Str(codec.key_to_base58(alice))]),
+            store, idx, v2, idx_v, exact2, bank_state,
+        )
+    }
+}
+
+priv fn v_arr_len(v: view codec.JsonValue) -> u64 {
+    match v {
+        .Array(items) => items.len(),
+        _ => 0u64,
+    }
+}
+
+priv fn v_seed_disk_world(
+    dir: str,
+    slot: u64,
+    total_supply: u64,
+    rows: [(codec.Key, codec.StoredAccount)],
+) -> (accounts.AccountStore, index.IndexStore, tap.ExactState) needs { std.sys.Fs } fails { accounts.AccountsError, index.IndexError } {
+    let acct_dir = std.path.join(dir, "acct")
+    let idx_dir = std.path.join(dir, "idx")
+    let store = accounts.AccountStore.open(acct_dir)?
+    let lthash = hash.LtHash.identity()
+    let by_shard: Map<u64, Vec<(codec.Key, codec.StoredAccount)>> = Map.new()
+    let keys: Vec<codec.Key> = []
+
+    for pair in rows {
+        let k = pair.0
+        let a = pair.1
+        if a.lamports > 0u64 {
+            lthash.add_account(k.bytes, a.owner.bytes, a.lamports, a.executable, a.data.view_of())
+            let sh = accounts.key_shard(k)
+            let bucket = by_shard.get_cloned(sh) ?? []
+            bucket.push((k, clone_stored_account(a)))
+            by_shard.insert(sh, move bucket)
+            keys.push(k)
+        }
+    }
+
+    for sh in by_shard.keys_view() {
+        if by_shard.get_cloned(sh) is .Some(shard_rows) {
+            shard_rows.sort_by { a, b => index.compare_keys(a.0, b.0) }
+            store.write_base_shard(sh, shard_rows)?
+        }
+    }
+    store.commit_full_base(slot, lthash)?
+
+    let idx = index.IndexStore.open(idx_dir)?
+    idx.set_total_supply(total_supply)
+    idx.rebuild_from_accounts(store)?
+
+    let exact = tap.ExactState.new(slot, slot)
+    exact.seed_full_accounts(keys.view_of())
+    for pair in rows {
+        if pair.1.lamports > 0u64 {
+            exact.register_account_owner(pair.0, pair.1.owner)
+        }
+    }
+
+    (move store, move idx, move exact)
+}
+
+test "view: disk-backed BSIX v2 IndexStore full parity (tokenAccountState, pagination, changedSinceSlot, largest ties, supply, errors)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-acct-bsix-parity-")?
+        defer tmp.close_quiet()
+
+        let slot1: u64 = 600_000u64
+        let slot2: u64 = 600_010u64
+        let now_ts: i64 = 1_760_000_000i64
+
+        let alice = t_key(0x11u8, 1u8)
+        let bob = t_key(0x12u8, 2u8)
+        let del_k = t_key(0x13u8, 3u8)
+        let voter = t_key(0x14u8, 4u8)
+        let custom_prog = t_key(0x15u8, 5u8)
+        let spl_mint = t_key(0x20u8, 1u8)
+        let t22_ib_mint = t_key(0x21u8, 2u8)
+        let stake_locked = t_key(0x30u8, 1u8)
+        let stake_free = t_key(0x31u8, 2u8)
+        let named_non_circ = index.NON_CIRCULATING_ACCOUNTS[0]
+        let cprog_1 = t_key(0x40u8, 1u8)
+        let cprog_2 = t_key(0x40u8, 2u8)
+        let cprog_3 = t_key(0x40u8, 3u8)
+        let uninit_tok = t_key(0x50u8, 99u8)
+        let t22_tok_1 = t_key(0x51u8, 1u8)
+        let t22_tok_2 = t_key(0x51u8, 2u8)
+
+        let seed_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (alice, t_wallet(50_000_000u64)),
+            (bob, t_wallet(40_000_000u64)),
+            (named_non_circ, t_wallet(3_000_000u64)),
+            (codec.SYSVAR_CLOCK_ID, t_clock_acct(slot1, 600u64, now_ts)),
+            (codec.SYSVAR_RENT_ID, t_rent_acct(3_480u64, 2.0)),
+            (codec.SYSVAR_STAKE_HISTORY_ID, t_stake_history_acct([(600u64, 100_000u64, 0u64, 0u64)])),
+            (stake_locked, t_stake_acct(2u32, 8_000_000u64, alice, 0i64, 700u64, voter, 5_000_000u64, 590u64, std.u64.MAX)),
+            (stake_free, t_stake_acct(2u32, 4_000_000u64, bob, 0i64, 0u64, voter, 2_000_000u64, 590u64, std.u64.MAX)),
+            (spl_mint, t_acct(codec.SPL_TOKEN_PROGRAM_ID, 1_461_600u64, make_mint_bytes(6u8, 500_000_000u64, .Some(alice), .None))),
+            (t22_ib_mint, t_acct(codec.TOKEN_2022_PROGRAM_ID, 2_500_000u64, v_make_t22_interest_mint(6u8, 100_000_000u64, now_ts - 86_400i64, 500i16, now_ts - 3_600i64, 1_000i16))),
+            (uninit_tok, t_acct(codec.SPL_TOKEN_PROGRAM_ID, 2_039_280u64, make_token_acct_bytes(spl_mint, alice, 0u64, .None, 0u8, .None, .None))),
+            (t22_tok_1, t_acct(codec.TOKEN_2022_PROGRAM_ID, 2_100_000u64, v_make_t22_token_acct(t22_ib_mint, alice, 12_000_000u64, 1u8))),
+            (t22_tok_2, t_acct(codec.TOKEN_2022_PROGRAM_ID, 2_100_000u64, v_make_t22_token_acct(t22_ib_mint, alice, 6_000_000u64, 2u8))),
+            (cprog_1, t_acct(custom_prog, 2_000_000u64, [0xAAu8, 0x01u8, 0x10u8, 0x20u8])),
+            (cprog_2, t_acct(custom_prog, 2_000_000u64, [0xAAu8, 0x02u8, 0x10u8, 0x20u8])),
+            (cprog_3, t_acct(custom_prog, 2_000_000u64, [0xBBu8, 0x03u8, 0x10u8, 0x20u8])),
+        ]
+
+        // 25 used SPL Token accounts under `spl_mint`:
+        // - Top 19 strictly descending (100_000 down to 82_000), initialized (state=1)
+        // - Bottom 6 (indices 19..24) ALL tied at 50_000 (rank-20 tie-breaker tests pubkey DESC),
+        //   with index 24 frozen (state=2) so `"tokenAccountState"` merges state 1 & state 2!
+        let spl_tok_keys: Vec<codec.Key> = []
+        let tok_update_old: Option<codec.StoredAccount> = .None
+        for i in 0u64..25u64 {
+            let tk = t_key((0x60u64 + (i / 8u64)).to_u8(), (i + 1u64).to_u8())
+            let amt: u64 = if i < 19u64 { 100_000u64 - i * 1_000u64 } else { 50_000u64 }
+            let owner_i: codec.Key = if i < 3u64 { alice } else { bob }
+            let del_opt: Option<(codec.Key, u64)> = if i == 0u64 || i == 24u64 { .Some((del_k, amt)) } else { .None }
+            let st_u8: u8 = if i == 24u64 { 2u8 } else { 1u8 }
+            let acct = t_acct(
+                codec.SPL_TOKEN_PROGRAM_ID,
+                2_039_280u64,
+                make_token_acct_bytes(spl_mint, owner_i, amt, del_opt, st_u8, .None, .None),
+            )
+            if i == 5u64 {
+                tok_update_old = .Some(clone_stored_account(acct))
+            }
+            spl_tok_keys.push(tk)
+            seed_rows.push((tk, move acct))
+        }
+
+        let (store, idx, exact1) = v_seed_disk_world(tmp.path(), slot1, 1_000_000_000u64, seed_rows.view_of())?
+        // Prove genuine disk-backed BSIX v2 mode with ZERO in-memory prefix-key / meta tables!
+        assert idx.mem_prefix_keys_len() == 0u64
+        assert idx.mem_account_meta_len() == 0u64
+
+        // Capture a slot1 mint-filtered V2 cursor so we can also test `pageBeforeSlot` after advancing to slot2.
+        let bank_state = bank.BankManifest.empty()
+        bank_state.slot = slot1
+        bank_state.capitalization = 1_500_000_000u64
+
+        let p1_slot1_params: codec.JsonValue = .Array([
+            .Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)),
+            .Object([
+                ("filters", .Array([
+                    .Str("tokenAccountState"),
+                    .Object([("memcmp", .Object([("offset", .Uint(0u64)), ("bytes", .Str(codec.key_to_base58(spl_mint)))]))]),
+                ])),
+                ("limit", .Uint(10u64)),
+                ("encoding", .Str("jsonParsed")),
+            ]),
+        ])
+        let p1_slot1_ex = dispatch_accounts_method_ex("getProgramAccountsV2", clone_json(p1_slot1_params), store, idx, exact1, bank_state)?
+        let p1_slot1_view = dispatch_accounts_method_view("getProgramAccountsV2", p1_slot1_params, store.view(), idx.snapshot_view(), exact1, bank_state)?
+        assert codec.json_to_str(p1_slot1_ex.result) == codec.json_to_str(p1_slot1_view.result)
+        let slot1_mint_cursor: str = p1_slot1_ex.result.get_field_view("paginationKey").get()?.as_str().get()?
+
+        // Advance both AccountStore & disk-backed IndexStore to slot2 updating ONLY:
+        // - SysvarClock (to slot2)
+        // - cprog_2 (custom_prog)
+        // - spl_tok_keys[5] (SPL Token account)
+        let old_clk = t_clock_acct(slot1, 600u64, now_ts)
+        let new_clk = t_clock_acct(slot2, 600u64, now_ts + 4i64)
+        let old_c2 = t_acct(custom_prog, 2_000_000u64, [0xAAu8, 0x02u8, 0x10u8, 0x20u8])
+        let new_c2 = t_acct(custom_prog, 2_000_000u64, [0xAAu8, 0x02u8, 0x99u8, 0x88u8])
+        let old_t5 = tok_update_old.get()?
+        let new_t5 = t_acct(
+            codec.SPL_TOKEN_PROGRAM_ID,
+            2_039_280u64,
+            make_token_acct_bytes(spl_mint, bob, 95_500u64, .None, 1u8, .None, .None),
+        )
+
+        let lt2 = store.lthash()
+        lt2.sub_account(codec.SYSVAR_CLOCK_ID.bytes, old_clk.owner.bytes, old_clk.lamports, old_clk.executable, old_clk.data.view_of())
+        lt2.add_account(codec.SYSVAR_CLOCK_ID.bytes, new_clk.owner.bytes, new_clk.lamports, new_clk.executable, new_clk.data.view_of())
+        lt2.sub_account(cprog_2.bytes, old_c2.owner.bytes, old_c2.lamports, old_c2.executable, old_c2.data.view_of())
+        lt2.add_account(cprog_2.bytes, new_c2.owner.bytes, new_c2.lamports, new_c2.executable, new_c2.data.view_of())
+        lt2.sub_account(spl_tok_keys[5].bytes, old_t5.owner.bytes, old_t5.lamports, old_t5.executable, old_t5.data.view_of())
+        lt2.add_account(spl_tok_keys[5].bytes, new_t5.owner.bytes, new_t5.lamports, new_t5.executable, new_t5.data.view_of())
+
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: slot1,
+            slot: slot2,
+            changes: [
+                accounts.AccountChange { key: codec.SYSVAR_CLOCK_ID, account: .Some(clone_stored_account(new_clk)) },
+                accounts.AccountChange { key: cprog_2, account: .Some(clone_stored_account(new_c2)) },
+                accounts.AccountChange { key: spl_tok_keys[5], account: .Some(clone_stored_account(new_t5)) },
+            ],
+            expected_lthash: .Some(lt2),
+        })?
+        idx.apply_changes(
+            slot2,
+            [
+                (codec.SYSVAR_CLOCK_ID, .Some(clone_stored_account(old_clk))),
+                (cprog_2, .Some(clone_stored_account(old_c2))),
+                (spl_tok_keys[5], .Some(clone_stored_account(old_t5))),
+            ],
+            [
+                (codec.SYSVAR_CLOCK_ID, .Some(clone_stored_account(new_clk))),
+                (cprog_2, .Some(clone_stored_account(new_c2))),
+                (spl_tok_keys[5], .Some(clone_stored_account(new_t5))),
+            ],
+        )?
+        idx.flush_deltas()?
+        assert idx.mem_prefix_keys_len() == 0u64
+        assert idx.mem_account_meta_len() == 0u64
+
+        let exact2 = tap.ExactState.new(slot2, slot2)
+        let live_keys2: Vec<codec.Key> = []
+        for pair in seed_rows {
+            if pair.1.lamports > 0u64 {
+                live_keys2.push(pair.0)
+                exact2.register_account_owner(pair.0, pair.1.owner)
+            }
+        }
+        exact2.seed_full_accounts(live_keys2.view_of())
+        bank_state.slot = slot2
+
+        let acct_view = store.view()
+        let idx_view = idx.snapshot_view()
+
+        // 1. V1 `getProgramAccounts` with `"tokenAccountState"` alone on disk-backed BSIX v2:
+        //    MUST return all 25 used token accounts (24 initialized + 1 frozen, excluding mint & uninit)
+        //    and match byte-for-byte between `ex` and `view`!
+        let tas_v1_params: codec.JsonValue = .Array([
+            .Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)),
+            .Object([("filters", .Array([.Str("tokenAccountState")]))]),
+        ])
+        assert_accounts_view_matches_ex("getProgramAccounts", clone_json(tas_v1_params), store, idx, acct_view, idx_view, exact2, bank_state)
+        let tas_v1_res = dispatch_accounts_method_ex("getProgramAccounts", tas_v1_params, store, idx, exact2, bank_state)?
+        assert v_arr_len(tas_v1_res.result) == 25u64
+
+        // 2. V2 `getProgramAccountsV2` with `"tokenAccountState"`, `limit: 7`, `withContext: true`, `dataSlice`:
+        //    paginate to completion and assert exact parity on every page and 25 total rows.
+        let cursor_opt: Option<str> = .None
+        let total_paged: u64 = 0u64
+        let first_page_cursor: Option<str> = .None
+        while true {
+            let cfg_fields: Vec<(str, codec.JsonValue)> = [
+                ("filters", .Array([.Str("tokenAccountState")])),
+                ("limit", .Uint(7u64)),
+                ("withContext", .Bool(true)),
+                ("dataSlice", .Object([("offset", .Uint(0u64)), ("length", .Uint(32u64))])),
+            ]
+            if cursor_opt is .Some(cs) {
+                cfg_fields.push(("paginationKey", .Str(cs.clone())))
+            }
+            let p_params: codec.JsonValue = .Array([
+                .Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)),
+                .Object(move cfg_fields),
+            ])
+            assert_accounts_view_matches_ex("getProgramAccountsV2", clone_json(p_params), store, idx, acct_view, idx_view, exact2, bank_state)
+            let p_out = dispatch_accounts_method_view("getProgramAccountsV2", p_params, acct_view, idx_view, exact2, bank_state)?
+            let p_val = p_out.result.get_field_view("value").get()?
+            total_paged += v_arr_len(p_val.get_field_view("accounts").get()?)
+            let pk = p_val.get_field_view("paginationKey").get()?
+            if pk.is_null() {
+                break
+            }
+            let next_c = pk.as_str().get()?
+            if first_page_cursor.is_none() {
+                first_page_cursor = .Some(next_c.clone())
+            }
+            cursor_opt = .Some(move next_c)
+        }
+        assert total_paged == 25u64
+        let fpc = first_page_cursor.get()?
+
+        // 3. V1 `getProgramAccounts` WITH `paginationKey` on disk-backed BSIX v2 (returns remaining 18 rows, ex == view!).
+        let v1_after_params: codec.JsonValue = .Array([
+            .Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)),
+            .Object([
+                ("filters", .Array([.Str("tokenAccountState")])),
+                ("paginationKey", .Str(move fpc)),
+            ]),
+        ])
+        assert_accounts_view_matches_ex("getProgramAccounts", clone_json(v1_after_params), store, idx, acct_view, idx_view, exact2, bank_state)
+        let v1_after_out = dispatch_accounts_method_ex("getProgramAccounts", v1_after_params, store, idx, exact2, bank_state)?
+        assert v_arr_len(v1_after_out.result) == 18u64
+
+        // 4. Mint-filtered `getProgramAccountsV2` using the slot1 cursor at slot2 -> emits `blood.pageBeforeSlot == slot1`!
+        let p2_slot2_params: codec.JsonValue = .Array([
+            .Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)),
+            .Object([
+                ("filters", .Array([
+                    .Str("tokenAccountState"),
+                    .Object([("memcmp", .Object([("offset", .Uint(0u64)), ("bytes", .Str(codec.key_to_base58(spl_mint)))]))]),
+                ])),
+                ("limit", .Uint(10u64)),
+                ("paginationKey", .Str(move slot1_mint_cursor)),
+                ("encoding", .Str("jsonParsed")),
+            ]),
+        ])
+        assert_accounts_view_matches_ex("getProgramAccountsV2", clone_json(p2_slot2_params), store, idx, acct_view, idx_view, exact2, bank_state)
+        let p2_slot2_out = dispatch_accounts_method_ex("getProgramAccountsV2", p2_slot2_params, store, idx, exact2, bank_state)?
+        assert p2_slot2_out.blood_note.get()?.get_field_view("pageBeforeSlot").get()?.as_u64().get()? == slot1
+
+        // 5. `changedSinceSlot: slot2` MUST use per-key `key_changed_slot` (only 1 account changed in each program!).
+        let css_tok_params: codec.JsonValue = .Array([
+            .Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)),
+            .Object([
+                ("filters", .Array([.Str("tokenAccountState")])),
+                ("changedSinceSlot", .Uint(slot2)),
+            ]),
+        ])
+        assert_accounts_view_matches_ex("getProgramAccounts", clone_json(css_tok_params), store, idx, acct_view, idx_view, exact2, bank_state)
+        let css_tok_out = dispatch_accounts_method_ex("getProgramAccounts", css_tok_params, store, idx, exact2, bank_state)?
+        assert v_arr_len(css_tok_out.result) == 1u64
+        assert css_tok_out.result.at_view(0).get()?.get_field_view("pubkey").get()?.as_str().get()? == codec.key_to_base58(spl_tok_keys[5])
+
+        let css_custom_params: codec.JsonValue = .Array([
+            .Str(codec.key_to_base58(custom_prog)),
+            .Object([("changedSinceSlot", .Uint(slot2))]),
+        ])
+        assert_accounts_view_matches_ex("getProgramAccounts", clone_json(css_custom_params), store, idx, acct_view, idx_view, exact2, bank_state)
+        let css_custom_out = dispatch_accounts_method_ex("getProgramAccounts", css_custom_params, store, idx, exact2, bank_state)?
+        assert v_arr_len(css_custom_out.result) == 1u64
+        assert css_custom_out.result.at_view(0).get()?.get_field_view("pubkey").get()?.as_str().get()? == codec.key_to_base58(cprog_2)
+
+        // 6. Unfiltered SPL Token & Token-2022 queries MUST BOTH fail with `-32005` (`ERR_LIMIT_EXCEEDED`) in ex & view!
+        for tok_prog in [codec.SPL_TOKEN_PROGRAM_ID, codec.TOKEN_2022_PROGRAM_ID] {
+            let unfilt_p: codec.JsonValue = .Array([.Str(codec.key_to_base58(tok_prog))])
+            assert_accounts_view_matches_ex("getProgramAccounts", clone_json(unfilt_p), store, idx, acct_view, idx_view, exact2, bank_state)
+            assert_accounts_view_matches_ex("getProgramAccountsV2", clone_json(unfilt_p), store, idx, acct_view, idx_view, exact2, bank_state)
+            let err_ex = try {
+                let _ = dispatch_accounts_method_ex("getProgramAccounts", unfilt_p, store, idx, exact2, bank_state)?
+                assert false
+                RpcError.new(0, "")
+            } catch {
+                e => move e,
+            }
+            assert err_ex.code == ERR_LIMIT_EXCEEDED
+        }
+
+        // 7. `getTokenAccountsByOwner` & `getTokenAccountsByDelegate` (`jsonParsed`, SPL + timed Token-2022).
+        assert_accounts_view_matches_ex(
+            "getTokenAccountsByOwner",
+            .Array([.Str(codec.key_to_base58(alice)), .Object([("programId", .Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)))]), .Object([("encoding", .Str("jsonParsed"))])]),
+            store, idx, acct_view, idx_view, exact2, bank_state,
+        )
+        assert_accounts_view_matches_ex(
+            "getTokenAccountsByOwner",
+            .Array([.Str(codec.key_to_base58(alice)), .Object([("mint", .Str(codec.key_to_base58(t22_ib_mint)))]), .Object([("encoding", .Str("jsonParsed"))])]),
+            store, idx, acct_view, idx_view, exact2, bank_state,
+        )
+        assert_accounts_view_matches_ex(
+            "getTokenAccountsByDelegate",
+            .Array([.Str(codec.key_to_base58(del_k)), .Object([("programId", .Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)))]), .Object([("encoding", .Str("jsonParsed"))])]),
+            store, idx, acct_view, idx_view, exact2, bank_state,
+        )
+
+        // 8. `getTokenLargestAccounts`: 25 holders with 6-way tie at rank 20 -> exact top-20 & pubkey DESC tie-break!
+        let largest_params: codec.JsonValue = .Array([.Str(codec.key_to_base58(spl_mint))])
+        assert_accounts_view_matches_ex("getTokenLargestAccounts", clone_json(largest_params), store, idx, acct_view, idx_view, exact2, bank_state)
+        let largest_out = dispatch_accounts_method_view("getTokenLargestAccounts", largest_params, acct_view, idx_view, exact2, bank_state)?
+        let l_vals = largest_out.result.get_field_view("value").get()?
+        assert v_arr_len(l_vals) == 20u64
+        // Among the 6 tied 50_000 accounts (`spl_tok_keys[19..25]`), the highest pubkey MUST win rank 20!
+        let max_tied_key = spl_tok_keys[19]
+        for ti in 20u64..25u64 {
+            if index.key_gt(spl_tok_keys[ti], max_tied_key) {
+                max_tied_key = spl_tok_keys[ti]
+            }
+        }
+        let rank20 = l_vals.at_view(19).get()?
+        assert rank20.get_field_view("address").get()?.as_str().get()? == codec.key_to_base58(max_tied_key)
+        assert rank20.get_field_view("amount").get()?.as_str().get()? == "50000"
+        assert rank20.get_field_view("uiAmountString").get()?.as_str().get()? == "0.05"
+        // Also verify timed Token-2022 mint largest accounts parity!
+        assert_accounts_view_matches_ex("getTokenLargestAccounts", .Array([.Str(codec.key_to_base58(t22_ib_mint))]), store, idx, acct_view, idx_view, exact2, bank_state)
+
+        // 9. `getSupply`: locked stake (8M) + named account (3M) = 11M non-circulating; unlocked stake excluded!
+        assert_accounts_view_matches_ex("getSupply", .Array([]), store, idx, acct_view, idx_view, exact2, bank_state)
+        assert_accounts_view_matches_ex("getSupply", .Array([.Object([("excludeNonCirculatingAccountsList", .Bool(true))])]), store, idx, acct_view, idx_view, exact2, bank_state)
+        let sup_out = dispatch_accounts_method_view("getSupply", .Array([]), acct_view, idx_view, exact2, bank_state)?
+        let sup_val = sup_out.result.get_field_view("value").get()?
+        assert sup_val.get_field_view("total").get()?.as_u64().get()? == 1_500_000_000u64
+        assert sup_val.get_field_view("nonCirculating").get()?.as_u64().get()? == 11_000_000u64
+        assert sup_val.get_field_view("circulating").get()?.as_u64().get()? == 1_489_000_000u64
+        // Fallback to `idx.total_supply` when `bank_state.capitalization == 0`
+        let zero_cap_bank = bank.BankManifest.empty()
+        zero_cap_bank.slot = slot2
+        assert_accounts_view_matches_ex("getSupply", .Array([]), store, idx, acct_view, idx_view, exact2, zero_cap_bank)
+        let sup_fb = dispatch_accounts_method_view("getSupply", .Array([]), acct_view, idx_view, exact2, zero_cap_bank)?
+        assert sup_fb.result.get_field_view("value").get()?.get_field_view("total").get()?.as_u64().get()? == 1_000_000_000u64
+        // `minContextSlot` ahead -> `-32016` parity
+        assert_accounts_view_matches_ex("getSupply", .Array([.Object([("minContextSlot", .Uint(slot2 + 1u64))])]), store, idx, acct_view, idx_view, exact2, bank_state)
+
+        // 10. `getAssetsByOwner` pagination parity
+        assert_accounts_view_matches_ex(
+            "getAssetsByOwner",
+            .Object([("ownerAddress", .Str(codec.key_to_base58(alice))), ("page", .Uint(1u64)), ("limit", .Uint(2u64))]),
+            store, idx, acct_view, idx_view, exact2, bank_state,
+        )
+        assert_accounts_view_matches_ex(
+            "getAssetsByOwner",
+            .Object([("ownerAddress", .Str(codec.key_to_base58(alice))), ("page", .Uint(2u64)), ("limit", .Uint(2u64))]),
+            store, idx, acct_view, idx_view, exact2, bank_state,
+        )
+    }
+}
+
+test "view: single-slot SysvarClock guard in read_accounts_with_units prevents stale clock application" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-acct-clock-guard-")?
+        defer tmp.close_quiet()
+
+        let slot1: u64 = 700_000u64
+        let slot2: u64 = 700_001u64
+        let now_ts: i64 = 1_765_000_000i64
+        let alice = t_key(0xB1u8, 1u8)
+        let ib_mint = t_key(0xB2u8, 2u8)
+        let ib_tok = t_key(0xB3u8, 3u8)
+        let sc_mint = t_key(0xB4u8, 4u8)
+        let sc_tok = t_key(0xB5u8, 5u8)
+
+        let (store, idx, exact_match) = seed_full_world(tmp.path(), slot1, [
+            (codec.SYSVAR_CLOCK_ID, t_clock_acct(slot1, 610u64, now_ts)),
+            (ib_mint, t_acct(codec.TOKEN_2022_PROGRAM_ID, 2_500_000u64, v_make_t22_interest_mint(6u8, 50_000_000u64, now_ts - 86_400i64, 500i16, now_ts - 3_600i64, 1_000i16))),
+            (ib_tok, t_acct(codec.TOKEN_2022_PROGRAM_ID, 2_100_000u64, v_make_t22_token_acct(ib_mint, alice, 10_000_000u64, 1u8))),
+            (sc_mint, t_acct(codec.TOKEN_2022_PROGRAM_ID, 2_500_000u64, v_make_t22_scaled_mint(6u8, 25_000_000u64, 1.5, now_ts - 10i64, 2.5))),
+            (sc_tok, t_acct(codec.TOKEN_2022_PROGRAM_ID, 2_100_000u64, v_make_t22_token_acct(sc_mint, alice, 4_000_000u64, 1u8))),
+        ])?
+        let bank_state = bank.BankManifest.empty()
+        let acct_view = store.view()
+        let idx_view = idx.snapshot_view()
+
+        // Pair a slot1 AccountStore / AccountSnapshotView with an ExactState already stepped to slot2:
+        // `new_slot == slot2 != store.exact_slot() (slot1)`. Neither `ex` nor `view` may apply slot1's
+        // SysvarClock to a slot2 response!
+        let exact_mismatch = tap.ExactState.new(slot2, slot2)
+        exact_mismatch.seed_full_accounts([codec.SYSVAR_CLOCK_ID, ib_mint, ib_tok, sc_mint, sc_tok])
+
+        let p_ai: codec.JsonValue = .Array([.Str(codec.key_to_base58(ib_tok)), .Object([("encoding", .Str("jsonParsed"))])])
+        assert_accounts_view_matches_ex("getAccountInfo", clone_json(p_ai), store, idx, acct_view, idx_view, exact_mismatch, bank_state)
+        let ai_res = dispatch_accounts_method_view("getAccountInfo", p_ai, acct_view, idx_view, exact_mismatch, bank_state)?
+        // Falls back to ["<b64>", "base64"] array instead of parsed object with wrong clock!
+        assert ai_res.result.get_field_view("value").get()?.get_field_view("data").get()?.at_view(1).get()?.as_str().get()? == "base64"
+
+        let p_ma: codec.JsonValue = .Array([
+            .Array([.Str(codec.key_to_base58(ib_tok)), .Str(codec.key_to_base58(sc_tok))]),
+            .Object([("encoding", .Str("jsonParsed"))]),
+        ])
+        assert_accounts_view_matches_ex("getMultipleAccounts", clone_json(p_ma), store, idx, acct_view, idx_view, exact_mismatch, bank_state)
+        let ma_res = dispatch_accounts_method_view("getMultipleAccounts", p_ma, acct_view, idx_view, exact_mismatch, bank_state)?
+        assert ma_res.result.get_field_view("value").get()?.at_view(0).get()?.get_field_view("data").get()?.at_view(1).get()?.as_str().get()? == "base64"
+        assert ma_res.result.get_field_view("value").get()?.at_view(1).get()?.get_field_view("data").get()?.at_view(1).get()?.as_str().get()? == "base64"
+
+        // `getTokenAccountBalance` & `getTokenSupply` MUST refuse with `-32016` (`ERR_NOT_EXACT`) when clock slot mismatches!
+        let p_bal: codec.JsonValue = .Array([.Str(codec.key_to_base58(ib_tok))])
+        assert_accounts_view_matches_ex("getTokenAccountBalance", clone_json(p_bal), store, idx, acct_view, idx_view, exact_mismatch, bank_state)
+        let bal_err = try {
+            let _ = dispatch_accounts_method_view("getTokenAccountBalance", p_bal, acct_view, idx_view, exact_mismatch, bank_state)?
+            assert false
+            RpcError.new(0, "")
+        } catch {
+            e => move e,
+        }
+        assert bal_err.code == ERR_NOT_EXACT
+
+        let p_sup: codec.JsonValue = .Array([.Str(codec.key_to_base58(sc_mint))])
+        assert_accounts_view_matches_ex("getTokenSupply", clone_json(p_sup), store, idx, acct_view, idx_view, exact_mismatch, bank_state)
+        let sup_err = try {
+            let _ = dispatch_accounts_method_view("getTokenSupply", p_sup, acct_view, idx_view, exact_mismatch, bank_state)?
+            assert false
+            RpcError.new(0, "")
+        } catch {
+            e => move e,
+        }
+        assert sup_err.code == ERR_NOT_EXACT
+
+        // When `exact_match.exact_slot == slot1 == acct_view.slot()` (even with tip advanced to slot2),
+        // `SysvarClock` pins `new_slot == slot1` and all 4 methods succeed identically with timed units!
+        exact_match.record_block(slot2, slot1, t_key(0xEEu8, 2u8), [], true)
+
+        assert_accounts_view_matches_ex("getAccountInfo", .Array([.Str(codec.key_to_base58(ib_tok)), .Object([("encoding", .Str("jsonParsed"))])]), store, idx, acct_view, idx_view, exact_match, bank_state)
+        assert_accounts_view_matches_ex("getTokenAccountBalance", .Array([.Str(codec.key_to_base58(ib_tok))]), store, idx, acct_view, idx_view, exact_match, bank_state)
+        assert_accounts_view_matches_ex("getTokenSupply", .Array([.Str(codec.key_to_base58(sc_mint))]), store, idx, acct_view, idx_view, exact_match, bank_state)
+        let ok_bal = dispatch_accounts_method_view("getTokenAccountBalance", .Array([.Str(codec.key_to_base58(ib_tok))]), acct_view, idx_view, exact_match, bank_state)?
+        assert ok_bal.result.get_field_view("context").get()?.get_field_view("slot").get()?.as_u64().get()? == slot1
+        assert ok_bal.result.get_field_view("value").get()?.get_field_view("amount").get()?.as_str().get()? == "10000000"
+    }
+}

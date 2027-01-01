@@ -1,0 +1,1110 @@
+/// End-to-end integration tests
+/// using real local loopback HTTP/1.1 stand-in servers (`127.0.0.1:0`, pure `std.sys.Net`) for
+/// `/finality`, `/live`, and `/internal/votor-epoch`.
+namespace state_app
+
+// ============================================================================
+// Shared Stand-In HTTP Server Helpers (`127.0.0.1:0`, pure `std.sys.Net` + `StopFlag`)
+// ============================================================================
+
+priv struct MockFinalityNodeState {
+    finality_status: u16
+    finality_slot: u64
+    live_finality_slot: u64
+    seen_send_key: Option<str>
+    finality_hits: u64
+    live_hits: u64
+    votor_epoch_frames: Vec<Vec<u8>>
+    votor_epoch_send_key: Option<str>
+}
+
+priv fn MockFinalityNodeState.new(finality_status: u16, finality_slot: u64, live_finality_slot: u64) -> MockFinalityNodeState {
+    MockFinalityNodeState {
+        finality_status,
+        finality_slot,
+        live_finality_slot,
+        seen_send_key: .None,
+        finality_hits: 0u64,
+        live_hits: 0u64,
+        votor_epoch_frames: [],
+        votor_epoch_send_key: .None,
+    }
+}
+
+priv linear struct MockFinalityNodeArg {
+    listener_raw_fd: i32
+    state: std.sync.Shared<std.sync.Mutex<MockFinalityNodeState>>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_mock_fin_node_arg(move arg: MockFinalityNodeArg) needs { std.sys.Net } {
+    let MockFinalityNodeArg { listener_raw_fd, state, stop_flag } = move arg
+    if listener_raw_fd >= 0i32 {
+        let fd = std.os.from_raw(listener_raw_fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sync.Shared.release_mutex(move state)
+    stop_flag.release()
+}
+
+priv fn mock_node_bind_tcp() -> (i32, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 },
+    )?
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    (std.os.into_raw(move listener), port)
+}
+
+priv fn mock_fin_node_handle_req(
+    req: http.HttpRequest,
+    state: std.sync.Shared<std.sync.Mutex<MockFinalityNodeState>>,
+) -> http.HttpResponse {
+    if req.path == "/finality" && req.method == "GET" {
+        let key_opt = http.header_get(req.headers, "x-send-key")
+        let (status, slot) = state.with_mutex { mut st =>
+            st.finality_hits += 1u64
+            if key_opt is .Some(k) {
+                st.seen_send_key = .Some(k.clone())
+            }
+            (st.finality_status, st.finality_slot)
+        }
+        if status != 200u16 {
+            return http.HttpResponse.json(status, b"{\"error\":\"not found\"}".to_vec())
+        }
+        let info = if slot > 0u64 {
+            rpc_chain.FinalityInfo {
+                slot,
+                block_id: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+                stake: 350_000_000_000_000u64,
+                total_stake: 400_000_000_000_000u64,
+                rounds: 1u64,
+                check_us: 145u64,
+            }
+        } else {
+            rpc_chain.FinalityInfo.none()
+        }
+        return http.HttpResponse.json(200u16, rpc_chain.render_finality_json(info))
+    }
+
+    if req.path == "/live" && req.method == "GET" {
+        let key_opt = http.header_get(req.headers, "x-send-key")
+        let live_slot = state.with_mutex { mut st =>
+            st.live_hits += 1u64
+            if key_opt is .Some(k) {
+                st.seen_send_key = .Some(k.clone())
+            }
+            st.live_finality_slot
+        }
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_str("{\"slot\":500100")
+        if live_slot > 0u64 {
+            let info = rpc_chain.FinalityInfo {
+                slot: live_slot,
+                block_id: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+                stake: 350_000_000_000_000u64,
+                total_stake: 400_000_000_000_000u64,
+                rounds: 1u64,
+                check_us: 180u64,
+            }
+            out.push_str(",\"finality\":")
+            out.push_bytes(rpc_chain.render_finality_json(info).view_of())
+        }
+        out.push_byte('}')
+        return http.HttpResponse.json(200u16, out.into_vec())
+    }
+
+    if req.path == "/internal/votor-epoch" && req.method == "POST" {
+        let key_opt = http.header_get(req.headers, "x-send-key")
+        state.with_mutex { mut st =>
+            if key_opt is .Some(k) {
+                st.votor_epoch_send_key = .Some(k.clone())
+            }
+            st.votor_epoch_frames.push(req.body.view_of().to_vec())
+        }
+        return http.HttpResponse.json(200u16, b"{\"ok\":true}".to_vec())
+    }
+
+    http.HttpResponse.json(404u16, b"{\"error\":\"not found\"}".to_vec())
+}
+
+priv fn mock_fin_node_entry(move arg: MockFinalityNodeArg) -> u64 needs { std.sys.Net } {
+    let MockFinalityNodeArg { listener_raw_fd, state, stop_flag } = move arg
+    let listener = std.os.from_raw(listener_raw_fd)
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Shared.release_mutex(move state)
+    defer stop_flag.release()
+
+    let wf = std.sync.WaitFlag.new()
+    defer wf.close()
+
+    let served: u64 = 0u64
+    loop {
+        if stop_flag.is_stopped() {
+            break
+        }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(client_fd) => {
+                let _ = try std.sys.Net.set_nonblocking(client_fd, false)
+                let _ = try http.serve_conn_once(client_fd, "127.0.0.1", http.DEFAULT_MAX_BODY_BYTES, { req =>
+                    mock_fin_node_handle_req(req, state)
+                })
+                std.sys.Net.close_quiet(move client_fd)
+                served += 1u64
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    let _ = wf.wait_timeout(5_000_000u64)
+                } else {
+                    let _ = wf.wait_timeout(10_000_000u64)
+                }
+            },
+        }
+    }
+    served
+}
+
+priv struct RawTcpServerState {
+    mode: u8 // 0 = malformed HTTP, 1 = oversized Content-Length, 2 = oversized headers, 3 = hang silently
+    accepted_count: u64
+}
+
+priv linear struct RawTcpServerArg {
+    listener_raw_fd: i32
+    state: std.sync.Shared<std.sync.Mutex<RawTcpServerState>>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_raw_tcp_arg(move arg: RawTcpServerArg) needs { std.sys.Net } {
+    let RawTcpServerArg { listener_raw_fd, state, stop_flag } = move arg
+    if listener_raw_fd >= 0i32 {
+        let fd = std.os.from_raw(listener_raw_fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sync.Shared.release_mutex(move state)
+    stop_flag.release()
+}
+
+priv fn raw_tcp_server_entry(move arg: RawTcpServerArg) -> u64 needs { std.sys.Net } {
+    let RawTcpServerArg { listener_raw_fd, state, stop_flag } = move arg
+    let listener = std.os.from_raw(listener_raw_fd)
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Shared.release_mutex(move state)
+    defer stop_flag.release()
+
+    let wf = std.sync.WaitFlag.new()
+    defer wf.close()
+    let served: u64 = 0u64
+    loop {
+        if stop_flag.is_stopped() {
+            break
+        }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(client_fd) => {
+                let mode = state.with_mutex { mut st =>
+                    st.accepted_count += 1u64
+                    st.mode
+                }
+                let _ = try std.sys.Net.set_nonblocking(client_fd, false)
+                if mode == 0u8 {
+                    let _ = try http.write_all_fd(client_fd, b"GARBAGE-NOT-HTTP\r\n\r\n")
+                } else if mode == 1u8 {
+                    let _ = try http.write_all_fd(
+                        client_fd,
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\nConnection: close\r\n\r\n{\"slot\":9}",
+                    )
+                } else if mode == 2u8 {
+                    let hdr = std.bytes.Bytes.with_capacity(http.MAX_HEADER_BYTES + 128u64)
+                    hdr.push_str("HTTP/1.1 200 OK\r\nX-Pad: ")
+                    while hdr.len() < http.MAX_HEADER_BYTES + 64u64 {
+                        hdr.push_byte('a')
+                    }
+                    hdr.push_str("\r\n\r\n")
+                    let _ = try http.write_all_fd(client_fd, hdr.view_of())
+                } else {
+                    // Mode 3: hang silently without replying until stop_flag triggers.
+                    while !stop_flag.is_stopped() {
+                        let _ = wf.wait_timeout(15_000_000u64)
+                    }
+                }
+                std.sys.Net.close_quiet(move client_fd)
+                served += 1u64
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    let _ = wf.wait_timeout(5_000_000u64)
+                } else {
+                    let _ = wf.wait_timeout(10_000_000u64)
+                }
+            },
+        }
+    }
+    served
+}
+
+priv fn the_sleep_ms(ms: u64) {
+    let wf = std.sync.WaitFlag.new()
+    let _ = wf.wait_timeout(ms.saturating_mul(1_000_000u64))
+    wf.close()
+}
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10u8 }
+    else { b - 'A' + 10u8 }
+}
+
+priv fn hex48(s: str) -> [u8; 48] {
+    let bytes: [u8] = s
+    assert bytes.len() == 96u64
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0u64..48u64 {
+        out[i] = (hex_nibble(bytes[i * 2u64]) << 4u8) | hex_nibble(bytes[i * 2u64 + 1u64])
+    }
+    out
+}
+
+priv fn vote_v4_account(node: codec.Key, bls: [u8; 48]) -> codec.StoredAccount {
+    let data: Vec<u8> = Vec.filled(256u64, 0u8)
+    data[0] = 3u8
+    for i in 0u64..32u64 {
+        data[4u64 + i] = node.bytes[i]
+    }
+    data[144] = 1u8
+    for i in 0u64..48u64 {
+        data[145u64 + i] = bls[i]
+    }
+    codec.StoredAccount {
+        lamports: 1_000_000u64,
+        owner: codec.VOTE_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0u64,
+        data: move data,
+    }
+}
+
+priv fn sig_prefix20(sig: codec.Signature) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        out[i] = sig.bytes[i]
+    }
+    out
+}
+
+priv fn legacy_tx(sig: codec.Signature, payer: codec.Key, dest: codec.Key, bh: codec.Key) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(200u64)
+    out.push_byte(1u8)
+    out.push_bytes(sig.bytes)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_byte(3u8)
+    out.push_bytes(payer.bytes)
+    out.push_bytes(dest.bytes)
+    out.push_bytes(codec.SYSTEM_PROGRAM_ID.bytes)
+    out.push_bytes(bh.bytes)
+    out.push_byte(1u8)
+    out.push_byte(2u8)
+    out.push_byte(2u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_byte(12u8)
+    out.push_u32_le(2u32)
+    out.push_u64_le(1_000u64)
+    out.into_vec()
+}
+
+// ============================================================================
+// Test 1: Real HTTP `/finality` Polling, No `x-send-key` on Read-Only GET,
+//         Monotonic Advance, Hub Notify, HTTP Cache `is_lasting`/immutable & Instant Stop
+// ============================================================================
+
+test "app e285a77 & fcf9370: finality-poller polls /finality without x-send-key, notifies hub, gates immutable cache, and stops cleanly" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // Seed a history store BEFORE spawning background threads (keeps all `?` outside linear scopes).
+        let hdir = "/tmp/blood_m7_app_finality_hist_${std.sys.Clock.now()}"
+        let _ = try std.sys.Fs.remove_tree(hdir)
+        let _ = try std.sys.Fs.make_dir_all(hdir)
+        defer { let _ = try std.sys.Fs.remove_tree(hdir) }
+        let hist = history.HistoryStore.open(hdir, 0u64)?
+        let payer = codec.Key { bytes: [0x21u8; 32] }
+        let dest = codec.Key { bytes: [0x22u8; 32] }
+        let sig = codec.Signature { bytes: [0x77u8; 64] }
+        let bh97 = codec.Key { bytes: [0x97u8; 32] }
+        let bh98 = codec.Key { bytes: [0x98u8; 32] }
+        let bh99 = codec.Key { bytes: [0x99u8; 32] }
+        let bh100 = codec.Key { bytes: [0xa0u8; 32] }
+        hist.put_block(history.StoredBlockRecord {
+            slot: 500_097u64, parent_slot: 500_096u64, blockhash: bh97, parent_blockhash: codec.Key { bytes: [0x96u8; 32] },
+            block_time: .Some(1_798_500_097i64), block_height: 500_097u64, total_tx_count: 0u32, generation: 0u32, txs: [],
+        }, [])?
+        hist.put_block(history.StoredBlockRecord {
+            slot: 500_098u64, parent_slot: 500_097u64, blockhash: bh98, parent_blockhash: bh97,
+            block_time: .Some(1_798_500_098i64), block_height: 500_098u64, total_tx_count: 1u32, generation: 0u32,
+            txs: [history.StoredTxRecord { rank: 0u32, signature: sig, raw_tx: legacy_tx(sig, payer, dest, bh97), has_memo: false }],
+        }, [(payer, [0u32])])?
+        hist.put_effects(500_098u64, 0u32, history.TxEffect {
+            fee: 5_000u64, err_json: .None, pre_balances: [1_000_000u64, 0u64, 1u64], post_balances: [994_000u64, 1_000u64, 1u64],
+            pre_token_balances_json: "[]", post_token_balances_json: "[]", log_messages: .Some(["ok"]),
+            inner_instructions_json: .None, compute_units: .Some(450u64), return_data_json: .None, verified: true,
+        })?
+        let pfx = sig_prefix20(sig)
+        hist.record_peer_result("p1", 500_098u64, bh98, pfx, .None)
+        hist.record_peer_result("p2", 500_098u64, bh98, pfx, .None)
+        hist.put_block(history.StoredBlockRecord {
+            slot: 500_099u64, parent_slot: 500_098u64, blockhash: bh99, parent_blockhash: bh98,
+            block_time: .Some(1_798_500_099i64), block_height: 500_099u64, total_tx_count: 0u32, generation: 0u32, txs: [],
+        }, [])?
+        hist.put_block(history.StoredBlockRecord {
+            slot: 500_100u64, parent_slot: 500_099u64, blockhash: bh100, parent_blockhash: bh99,
+            block_time: .Some(1_798_500_100i64), block_height: 500_100u64, total_tx_count: 0u32, generation: 0u32, txs: [],
+        }, [])?
+
+        let hub = streams.SubscriptionHub.new()
+        let tracker = streams.FinalityRootTracker.new()
+        let c1 = hub.register_socket("127.0.0.1")?
+        assert hub.subscribe_root(c1).is_some()
+        hub.publish_root(500_095u64)
+        let _ = hub.drain_client_messages(c1)
+        tracker.record_block(500_097u64)
+        tracker.record_block(500_098u64)
+        tracker.record_block(500_099u64)
+
+        let (lfd, port) = mock_node_bind_tcp()?
+        let node_state = std.sync.Shared.new_mutex(MockFinalityNodeState.new(200u16, 0u64, 0u64))
+        let srv_stop = evloop.StopFlag.new()
+
+        let mock_arg = MockFinalityNodeArg {
+            listener_raw_fd: lfd,
+            state: node_state.share(),
+            stop_flag: srv_stop.share(),
+        }
+        let srv_thread = match std.sys.Thread.spawn(
+            move mock_arg,
+            std.sys.Thread.Options { name: .Some("mock-node-fin"), stack_bytes: .None },
+            mock_fin_node_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                release_mock_fin_node_arg(move ret)
+                srv_stop.release()
+                std.sync.Shared.release_mutex(move node_state)
+                assert false
+                return
+            },
+        }
+
+        let notify_ch = evloop.WakingChannel.new<FinalityNotify>(64u64, .None)
+        let poll_cfg = FinalityPollConfig {
+            node_url: "http://127.0.0.1:${port}",
+            send_key: "m7-secret-key",
+            poll_interval_ms: 20u64,
+            retry_interval_ms: 30u64,
+            timeout_ms: 1_000u64,
+        }
+        let poller = LiveFinalityPoller.start(poll_cfg, 0u64, .Some(notify_ch.sink()))
+
+        // 1. Wait until stand-in saw at least 1 `/finality` request while returning `{"slot":0}`.
+        let saw_hit = false
+        for _ in 0u64..100u64 {
+            let hits = node_state.with_mutex { st => st.finality_hits }
+            if hits > 0u64 { saw_hit = true; break }
+            the_sleep_ms(10u64)
+        }
+        assert saw_hit
+        assert poller.current_slot() == 0u64
+        assert poller.resolve(500_100u64) == 500_068u64 // fallback to head - 32 when slot == 0
+        // Read-only `GET /finality` MUST NOT transmit `x-send-key` (reserved for `POST /internal/votor-epoch`).
+        let key_seen: Option<str> = node_state.with_mutex { st =>
+            match st.seen_send_key { .Some(k) => .Some(k.clone()), .None => .None }
+        }
+        assert key_seen.is_none()
+
+        let store_empty = accounts.AccountStore.empty("")
+        let exact_100 = tap.ExactState.new(500_100u64, 500_100u64)
+        let bmanifest = bank.BankManifest.empty()
+        let sig_b58 = codec.sig_to_base58(sig)
+
+        // Before proof (`slot == 0`): `/v1/tx` & `/v1/block` at 500_098 are NOT lasting -> `no-store`.
+        let ctx_before = rpc_chain.chain_ctx_with_votor_finalized(move rpc_chain.ChainContext.default_ctx(), 500_100u64, poller.current_slot())
+        let tx_before = rpc_chain.format_rest_v1_tx(sig_b58, .None, store_empty, mut hist, exact_100, bmanifest, ctx_before)
+        assert tx_before.status == 200u16 && !tx_before.is_lasting
+        assert rpc_chain.finality_cache_control(tx_before.body, 500_098u64, 500_100u64, poller.current_slot()) == "no-store"
+
+        // 2. Stand-in advances `/finality` to 500_098 (2 slots behind tip 500_100!).
+        node_state.with_mutex { mut st => st.finality_slot = 500_098u64 }
+        let reached_98 = false
+        for _ in 0u64..150u64 {
+            if poller.current_slot() == 500_098u64 { reached_98 = true; break }
+            the_sleep_ms(10u64)
+        }
+        assert reached_98
+        assert poller.resolve(500_100u64) == 500_098u64
+        assert poller.resolve(500_097u64) == 500_097u64 // no later than newest block we have
+        assert poller.resolve(500_200u64) == 500_168u64 // does not stand still when proofs stop
+
+        // Immediately `/v1/tx` & `/v1/block` at 500_098 become `is_lasting == true` (immutable Cache-Control)!
+        let ctx_after = rpc_chain.chain_ctx_with_votor_finalized(move rpc_chain.ChainContext.default_ctx(), 500_100u64, poller.current_slot())
+        let tx_after = rpc_chain.format_rest_v1_tx(sig_b58, .None, store_empty, mut hist, exact_100, bmanifest, ctx_after)
+        assert tx_after.status == 200u16 && tx_after.is_lasting
+        assert rpc_chain.finality_cache_control(tx_after.body, 500_098u64, 500_100u64, poller.current_slot())
+            == "public, max-age=60, s-maxage=86400, immutable"
+        let blk_after = rpc_chain.format_rest_v1_block("500098", .None, store_empty, mut hist, exact_100, bmanifest, ctx_after)
+        assert blk_after.status == 200u16 && blk_after.is_lasting
+
+        // Verify `FinalityNotify` arrived on waking channel and drives `SubscriptionHub.publish_final`!
+        let notes: Vec<FinalityNotify> = []
+        let _ = notify_ch.drain(mut notes)
+        assert notes.len() == 1u64
+        assert notes[0].slot == 500_098u64
+        assert notes[0].info.rounds == 1u64
+
+        let alpenglow = rpc_chain.build_v1_alpenglow_finality_json(
+            500_100u64,
+            1u64,
+            poller.current_slot(),
+            .Some(notes[0].info.duplicate()),
+            .None,
+        )
+        assert alpenglow.get_field_view("finalizedSlot") is .Some(fs) && fs.as_u64() == .Some(500_098u64)
+        assert alpenglow.get_field_view("finalizedByProof") is .Some(fbp) && fbp.as_bool() == .Some(true)
+
+        apply_finality_notify(mut tracker, mut hub, notes[0])
+        let root_msgs = hub.drain_client_messages(c1)
+        assert root_msgs.len() == 2u64 // emitted 500_097 and 500_098 in order!
+
+        // 3. Advance stand-in to 500_099 (1 slot behind tip), then regress to 500_090 -> stays 500_099!
+        node_state.with_mutex { mut st => st.finality_slot = 500_099u64 }
+        let reached_99 = false
+        for _ in 0u64..150u64 {
+            if poller.current_slot() == 500_099u64 { reached_99 = true; break }
+            the_sleep_ms(10u64)
+        }
+        assert reached_99
+        let hits_before_regress = node_state.with_mutex { st => st.finality_hits }
+        node_state.with_mutex { mut st => st.finality_slot = 500_090u64 }
+        for _ in 0u64..100u64 {
+            let hits_now = node_state.with_mutex { st => st.finality_hits }
+            if hits_now >= hits_before_regress + 2u64 { break }
+            the_sleep_ms(10u64)
+        }
+        assert poller.current_slot() == 500_099u64 // monotonic: regression ignored!
+
+        // 4. Clean instant shutdown of both poller and stand-in server.
+        let final_slot = poller.stop_and_join()
+        assert final_slot == 500_099u64
+        notify_ch.release()
+        srv_stop.trigger()
+        let _ = srv_thread.join()
+        srv_stop.release()
+        std.sync.Shared.release_mutex(move node_state)
+    }
+}
+
+// ============================================================================
+// Test 2: Strictly-404 Fallback to `GET /live`, No `x-send-key` on Read-Only GETs,
+//         No Fallback on 500/503, & Unreachable Node Fallback
+// ============================================================================
+
+test "app finality e285a77: /live fallback strictly on 404 without x-send-key, no fallback on 500/503, and unreachable fallback" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (lfd, port) = mock_node_bind_tcp()?
+        let node_state = std.sync.Shared.new_mutex(MockFinalityNodeState.new(404u16, 0u64, 500_098u64))
+        let srv_stop = evloop.StopFlag.new()
+
+        let mock_arg = MockFinalityNodeArg {
+            listener_raw_fd: lfd,
+            state: node_state.share(),
+            stop_flag: srv_stop.share(),
+        }
+        let srv_thread = match std.sys.Thread.spawn(
+            move mock_arg,
+            std.sys.Thread.Options { name: .Some("mock-node-live"), stack_bytes: .None },
+            mock_fin_node_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                release_mock_fin_node_arg(move ret)
+                srv_stop.release()
+                std.sync.Shared.release_mutex(move node_state)
+                assert false
+                return
+            },
+        }
+
+        let stop_once = evloop.StopFlag.new()
+        let got = poll_node_finality_once("http://127.0.0.1:${port}", "live-fallback-key", stop_once, 1_000u64)
+        assert got == .Some(500_098u64)
+        let (f_hits, l_hits, k_seen): (u64, u64, Option<str>) = node_state.with_mutex { st =>
+            (st.finality_hits, st.live_hits, match st.seen_send_key { .Some(k) => .Some(k.clone()), .None => .None })
+        }
+        assert f_hits >= 1u64
+        assert l_hits >= 1u64
+        assert k_seen.is_none() // neither GET /finality nor GET /live sends x-send-key!
+
+        // HTTP 500 and 503 on `/finality` MUST NOT fall back to `/live`!
+        node_state.with_mutex { mut st =>
+            st.finality_status = 500u16
+            st.live_hits = 0u64
+        }
+        assert poll_node_finality_once("http://127.0.0.1:${port}", "k", stop_once, 1_000u64).is_none()
+        assert node_state.with_mutex { st => st.live_hits } == 0u64
+
+        node_state.with_mutex { mut st =>
+            st.finality_status = 503u16
+            st.live_hits = 0u64
+        }
+        assert poll_node_finality_once("http://127.0.0.1:${port}", "k", stop_once, 1_000u64).is_none()
+        assert node_state.with_mutex { st => st.live_hits } == 0u64
+
+        // Unreachable node -> returns `.None` immediately, resolution falls back to `head - 32`.
+        let dead_got = poll_node_finality_once("http://127.0.0.1:1", "", stop_once, 500u64)
+        assert dead_got.is_none()
+        let votor_zero = VotorFinality.new(0u64)
+        assert votor_zero.resolve(500_100u64) == 500_068u64
+        votor_zero.release()
+        stop_once.release()
+
+        srv_stop.trigger()
+        let _ = srv_thread.join()
+        srv_stop.release()
+        std.sync.Shared.release_mutex(move node_state)
+    }
+}
+
+// ============================================================================
+// Test 3: Commit `78556a7` End-to-End Mainnet Epoch 1130 Frozen BLS Scanner & HTTP Push
+// ============================================================================
+
+test "app 78556a7: the key that the chain froze stands above the one of today" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // Exact mainnet epoch 1130 constants from commit 78556a7 (`state/src/schedule.rs`)
+        let epoch: u64 = 1130
+        let stake: u64 = 199_731_041_859_633
+        let .Ok(vote) = try codec.key_from_base58("4YykTGwg94GgHZEPSsQfbaMaEE9HHAHqSuXT65L6C6wf") else {
+            assert false
+            return
+        }
+        let older = hex48("b0f82eddc9d738978169a491f8b18ba4f3d8ee7728bb41254d7c3d09232c0bbeed4ee6235d456b800ba33139206edf09")
+        let newer = hex48("94fa66ae7cf1bbe1796ad4584258088ff6283fa1100d22f94813926286cc9a4ef0b0c72bdc800998b78f88301acc5fc8")
+        let node = codec.Key { bytes: [7u8; 32] }
+
+        let (lfd, port) = mock_node_bind_tcp()?
+        let node_state = std.sync.Shared.new_mutex(MockFinalityNodeState.new(200u16, 0u64, 0u64))
+        let srv_stop = evloop.StopFlag.new()
+        let mock_arg = MockFinalityNodeArg {
+            listener_raw_fd: lfd,
+            state: node_state.share(),
+            stop_flag: srv_stop.share(),
+        }
+        let srv_thread = match std.sys.Thread.spawn(
+            move mock_arg,
+            std.sys.Thread.Options { name: .Some("mock-node-bbls"), stack_bytes: .None },
+            mock_fin_node_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                release_mock_fin_node_arg(move ret)
+                srv_stop.release()
+                std.sync.Shared.release_mutex(move node_state)
+                assert false
+                return
+            },
+        }
+
+        let node_url = "http://127.0.0.1:${port}"
+        let bls_store = leaders.EpochBlsStore.new()
+        bls_store.put_epoch_vote_stakes(epoch, [(vote, node, stake)])
+        let live_votes: Vec<(codec.Key, codec.StoredAccount)> = [
+            (vote, vote_v4_account(node, newer)),
+        ]
+
+        // 1. No manifest has told the keys of epoch 1130 yet: today's vote accounts are all there is.
+        let one_stop = evloop.StopFlag.new()
+        let first_opt = scan_and_push_vote_accounts_bls(
+            mut bls_store,
+            live_votes.view_of(),
+            epoch,
+            node_url,
+            "key",
+            one_stop,
+        )
+        one_stop.release()
+        assert first_opt.is_some()
+        let first = first_opt ?? leaders.collect_epoch_bls_validators(epoch, [])
+        assert first.validators.len() == 1u64
+        assert first.validators[0].stake == stake
+        assert first.validators[0].bls_pubkey == newer
+
+        let first_pushed_bls: [u8; 48] = node_state.with_mutex { st =>
+            assert st.votor_epoch_send_key == .Some("key") // POST /internal/votor-epoch DOES send x-send-key
+            assert !st.votor_epoch_frames.is_empty()
+            let last_raw = st.votor_epoch_frames[st.votor_epoch_frames.len() - 1u64].view_of()
+            let .Ok((dec_ep, dec_vals)) = try bank.decode_bbls_v1(last_raw) else { return [0u8; 48] }
+            assert dec_ep == epoch
+            dec_vals[0].bls_pubkey ?? [0u8; 48]
+        }
+        assert first_pushed_bls == newer
+
+        // 2. The next layer brings the chain-frozen key (`older`). The background scanner loop
+        //    detects the distinct frozen root and pushes `older` to `/internal/votor-epoch` without restart!
+        let frozen = leaders.collect_epoch_bls_validators(
+            epoch,
+            [bank.EpochVoteStake {
+                vote_pubkey: vote,
+                node_pubkey: node,
+                stake,
+                bls_pubkey: .Some(older),
+            }],
+        )
+        assert !leaders.bls_set_is_out_of_date(epoch, .Some(first.duplicate()), .None)
+        bls_store.put_frozen_epoch_bls_set(epoch, frozen.duplicate())
+        assert leaders.bls_set_is_out_of_date(epoch, .Some(first.duplicate()), .Some(frozen.duplicate()))
+        assert !leaders.bls_set_is_out_of_date(epoch, .Some(frozen.duplicate()), .Some(frozen.duplicate()))
+
+        let scanner_state = std.sync.Shared.new_mutex(BlsScannerState {
+            epoch,
+            bls_store: bls_store.duplicate(),
+            active_bls: .Some(first.duplicate()),
+            live_votes: [(vote, vote_v4_account(node, newer))],
+        })
+        let scan_stop = evloop.StopFlag.new()
+        let scan_opt = spawn_bls_scanner_thread(
+            scanner_state,
+            node_url,
+            "key",
+            20u64,
+            scan_stop,
+        )
+        let switched_to_older = false
+        match move scan_opt {
+            .Some(scan_thread) => {
+                for _ in 0u64..150u64 {
+                    let cur_pushed: [u8; 48] = node_state.with_mutex { st =>
+                        if st.votor_epoch_frames.is_empty() { return [0u8; 48] }
+                        let last_raw = st.votor_epoch_frames[st.votor_epoch_frames.len() - 1u64].view_of()
+                        match try bank.decode_bbls_v1(last_raw) {
+                            .Ok((_, vals)) => vals[0].bls_pubkey ?? [0u8; 48],
+                            .Err(_) => [0u8; 48],
+                        }
+                    }
+                    if cur_pushed == older {
+                        switched_to_older = true
+                        break
+                    }
+                    the_sleep_ms(10u64)
+                }
+                scan_stop.trigger()
+                let _ = scan_thread.join()
+            },
+            .None => {},
+        }
+        scan_stop.release()
+        assert switched_to_older
+
+        let active_after: Option<leaders.EpochBlsSet> = scanner_state.with_mutex { st =>
+            match st.active_bls { .Some(a) => .Some(a.duplicate()), .None => .None }
+        }
+        assert active_after == .Some(frozen.duplicate())
+
+        // 3. Neither another non-frozen put nor another scan of today's accounts takes its place,
+        //    and `proof.EpochValidators.read_from_bls_store` returns `frozen` even with `Some(first)`!
+        let final_store = scanner_state.with_mutex { mut st =>
+            st.bls_store.put_epoch_bls_set(epoch, first.duplicate())
+            let rescanned = st.bls_store.scan_vote_accounts_for_bls(epoch, st.live_votes.view_of(), codec.VOTE_PROGRAM_ID)
+            assert rescanned == frozen
+            assert st.bls_store.get_epoch_bls_set(epoch) == .Some(frozen.duplicate())
+            st.bls_store.duplicate()
+        }
+        let first_proof = proof.epoch_bls_set_from_leaders(first)
+        let frozen_proof = proof.epoch_bls_set_from_leaders(frozen)
+        let known_opt = proof.EpochValidators.read_from_bls_store(final_store, epoch, .Some(first_proof))
+        assert known_opt.is_some()
+        if known_opt is .Some(known) {
+            assert known.bls_root() == .Some(frozen_proof.epoch_validator_set_root)
+            assert known.bls == .Some(frozen_proof)
+        }
+
+        std.sync.Shared.release_mutex(move scanner_state)
+        srv_stop.trigger()
+        let _ = srv_thread.join()
+        srv_stop.release()
+        std.sync.Shared.release_mutex(move node_state)
+    }
+}
+
+// ============================================================================
+// Test 4: URL Validation, IPv6 Host Bracketing, Oversized/Malformed HTTP Rejection,
+//         & `<= 1 s` `stop_flag` Shutdown Against a Hanging TCP Peer
+// ============================================================================
+
+test "app finality URL validation, IPv6 Host bracketing, malformed/oversized HTTP rejection, and <= 1s stop on hanging peer" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // 1. Invalid URLs (`https://`, `?query`, `#frag`, `@userinfo`, control chars) rejected cleanly.
+        assert parse_finality_node_url("").is_none()
+        assert parse_finality_node_url("https://127.0.0.1:8080").is_none()
+        assert parse_finality_node_url("http://127.0.0.1:8080?x=1").is_none()
+        assert parse_finality_node_url("http://127.0.0.1:8080#frag").is_none()
+        assert parse_finality_node_url("http://user@127.0.0.1:8080").is_none()
+        assert parse_finality_node_url("http://127.0.0.1:8080\r\nX-Inject: 1").is_none()
+
+        // Valid IPv4 and IPv6 URLs parse cleanly and format Host header with RFC 9110 IPv6 bracketing.
+        let .Some(parsed_v6) = parse_finality_node_url("http://[::1]:8899") else { assert false; return }
+        assert parsed_v6.host == "::1"
+        assert parsed_v6.port == 8899u16
+        assert format_finality_host_header(parsed_v6.host, parsed_v6.port) == "[::1]:8899"
+        assert format_finality_host_header("::1", 80u16) == "[::1]"
+        assert format_finality_host_header("127.0.0.1", 8899u16) == "127.0.0.1:8899"
+        assert format_finality_host_header("127.0.0.1", 80u16) == "127.0.0.1"
+        let v6_wire = http.encode_http_request_host(
+            "GET",
+            format_finality_host_header(parsed_v6.host, parsed_v6.port),
+            "/finality",
+            [],
+            [],
+            false,
+        )
+        assert std.bytes.find(v6_wire.view_of(), 0u64, v6_wire.len(), b"Host: [::1]:8899\r\n") < v6_wire.len()
+
+        // 2. Malformed HTTP, oversized Content-Length (> 1 MiB), oversized headers (> MAX_HEADER_BYTES),
+        //    and hanging TCP peer shutdown (`<= 1 s`).
+        let (lfd, port) = mock_node_bind_tcp()?
+        let raw_state = std.sync.Shared.new_mutex(RawTcpServerState { mode: 0u8, accepted_count: 0u64 })
+        let raw_stop = evloop.StopFlag.new()
+        let raw_arg = RawTcpServerArg {
+            listener_raw_fd: lfd,
+            state: raw_state.share(),
+            stop_flag: raw_stop.share(),
+        }
+        let raw_thread = match std.sys.Thread.spawn(
+            move raw_arg,
+            std.sys.Thread.Options { name: .Some("raw-tcp-fin"), stack_bytes: .None },
+            raw_tcp_server_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                release_raw_tcp_arg(move ret)
+                raw_stop.release()
+                std.sync.Shared.release_mutex(move raw_state)
+                assert false
+                return
+            },
+        }
+
+        let stop_check = evloop.StopFlag.new()
+        let url = "http://127.0.0.1:${port}"
+
+        // Mode 0: malformed HTTP bytes
+        assert poll_node_finality_once(url, "", stop_check, 500u64).is_none()
+
+        // Mode 1: oversized Content-Length (> FINALITY_MAX_RESPONSE_BYTES)
+        raw_state.with_mutex { mut st => st.mode = 1u8 }
+        assert poll_node_finality_once(url, "", stop_check, 500u64).is_none()
+
+        // Mode 2: oversized headers (> http.MAX_HEADER_BYTES)
+        raw_state.with_mutex { mut st => st.mode = 2u8 }
+        assert poll_node_finality_once(url, "", stop_check, 500u64).is_none()
+        stop_check.release()
+
+        // Mode 3: silent hanging TCP peer -> `stop_and_join()` completes well within `<= 1 s`!
+        raw_state.with_mutex { mut st =>
+            st.mode = 3u8
+            st.accepted_count = 0u64
+        }
+        let hang_cfg = FinalityPollConfig {
+            node_url: url,
+            send_key: "",
+            poll_interval_ms: 50u64,
+            retry_interval_ms: 50u64,
+            timeout_ms: 5_000u64,
+        }
+        let hang_poller = LiveFinalityPoller.start(hang_cfg, 0u64, .None)
+        let accepted = false
+        for _ in 0u64..100u64 {
+            let acc_n = raw_state.with_mutex { st => st.accepted_count }
+            if acc_n > 0u64 {
+                accepted = true
+                break
+            }
+            the_sleep_ms(10u64)
+        }
+        assert accepted
+
+        let t0 = std.sys.Clock.now()
+        let _ = hang_poller.stop_and_join()
+        let elapsed_ns = std.sys.Clock.now().saturating_sub(t0)
+        assert elapsed_ns < 1_000_000_000u64 // must stop in well under 1 second!
+
+        raw_stop.trigger()
+        let _ = raw_thread.join()
+        raw_stop.release()
+        std.sync.Shared.release_mutex(move raw_state)
+    }
+}
+
+// ============================================================================
+// Test 5: Full WakingChannel Coalesced Retry, Restarted Node Recovery +
+//         Periodic BBLS Re-Push, Unreachable Node Local Install, & Node Caps
+// ============================================================================
+
+test "app finality full WakingChannel coalesced retry, restarted-node periodic BBLS re-push, unreachable install, and node caps" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (lfd, port) = mock_node_bind_tcp()?
+        let node_state = std.sync.Shared.new_mutex(MockFinalityNodeState.new(200u16, 500_200u64, 0u64))
+        let srv_stop = evloop.StopFlag.new()
+        let mock_arg = MockFinalityNodeArg {
+            listener_raw_fd: lfd,
+            state: node_state.share(),
+            stop_flag: srv_stop.share(),
+        }
+        let srv_thread = match std.sys.Thread.spawn(
+            move mock_arg,
+            std.sys.Thread.Options { name: .Some("mock-node-m1m2"), stack_bytes: .None },
+            mock_fin_node_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                release_mock_fin_node_arg(move ret)
+                srv_stop.release()
+                std.sync.Shared.release_mutex(move node_state)
+                assert false
+                return
+            },
+        }
+
+        let node_url = "http://127.0.0.1:${port}"
+
+        // 1. Capacity-1 WakingChannel starts FULL so `try_send` returns Full;
+        //    poller coalesces latest advanced finality (500_200 -> 500_205) and delivers it
+        //    automatically once space opens without dropping the slot!
+        let small_ch = evloop.WakingChannel.new<FinalityNotify>(1u64, .None)
+        let prefill_tx = small_ch.sink()
+        assert prefill_tx.try_send(FinalityNotify { slot: 1u64, info: rpc_chain.FinalityInfo.none() }).is_ok()
+        prefill_tx.release()
+
+        let poll_cfg = FinalityPollConfig {
+            node_url: node_url.clone(),
+            send_key: "",
+            poll_interval_ms: 20u64,
+            retry_interval_ms: 20u64,
+            timeout_ms: 1_000u64,
+        }
+        let poller = LiveFinalityPoller.start(poll_cfg, 0u64, .Some(small_ch.sink()))
+
+        let got_200 = false
+        for _ in 0u64..150u64 {
+            if poller.current_slot() == 500_200u64 { got_200 = true; break }
+            the_sleep_ms(10u64)
+        }
+        assert got_200
+
+        // Advance again while channel is still full -> pending notification coalesces to 500_205.
+        node_state.with_mutex { mut st => st.finality_slot = 500_205u64 }
+        let got_205 = false
+        for _ in 0u64..150u64 {
+            if poller.current_slot() == 500_205u64 { got_205 = true; break }
+            the_sleep_ms(10u64)
+        }
+        assert got_205
+
+        // Drain the prefill dummy item to open capacity -> coalesced 500_205 arrives automatically!
+        let pre_drain: Vec<FinalityNotify> = []
+        let _ = small_ch.drain(mut pre_drain)
+        assert pre_drain.len() == 1u64 && pre_drain[0].slot == 1u64
+
+        let retried_slot: u64 = 0u64
+        for _ in 0u64..150u64 {
+            let got_notes: Vec<FinalityNotify> = []
+            let _ = small_ch.drain(mut got_notes)
+            if !got_notes.is_empty() {
+                retried_slot = got_notes[got_notes.len() - 1u64].slot
+                break
+            }
+            the_sleep_ms(10u64)
+        }
+        assert retried_slot == 500_205u64
+
+        // 2. Restarted Blood Node recovery (`{"slot":0}` + periodic `BBLS` v1 re-push).
+        let epoch: u64 = 1130
+        let vote = codec.Key { bytes: [0x31u8; 32] }
+        let node = codec.Key { bytes: [0x41u8; 32] }
+        let bls_pk: [u8; 48] = [0x51u8; 48]
+        let frozen = leaders.collect_epoch_bls_validators(epoch, [
+            bank.EpochVoteStake { vote_pubkey: vote, node_pubkey: node, stake: 1_000u64, bls_pubkey: .Some(bls_pk) },
+        ])
+        let bls_store = leaders.EpochBlsStore.new()
+        bls_store.put_epoch_vote_stakes(epoch, [(vote, node, 1_000u64)])
+        bls_store.put_frozen_epoch_bls_set(epoch, frozen.duplicate())
+
+        let scan_state = std.sync.Shared.new_mutex(BlsScannerState {
+            epoch,
+            bls_store: bls_store.duplicate(),
+            active_bls: .None,
+            live_votes: [],
+        })
+        let scan_stop = evloop.StopFlag.new()
+        let scan_opt = spawn_bls_scanner_thread_with_repush(
+            scan_state,
+            node_url.clone(),
+            "repush-key",
+            20u64,
+            80u64,
+            scan_stop,
+        )
+        let repushed_after_restart = false
+        match move scan_opt {
+            .Some(scan_thread) => {
+                // Wait for initial push
+                let initial_pushed = false
+                for _ in 0u64..150u64 {
+                    let pushed_n = node_state.with_mutex { st => st.votor_epoch_frames.len() }
+                    if pushed_n >= 1u64 {
+                        initial_pushed = true
+                        break
+                    }
+                    the_sleep_ms(10u64)
+                }
+                assert initial_pushed
+
+                // Simulate Blood Node restart: finality drops back to `{"slot":0}` and in-memory
+                // validator table is cleared (`votor_epoch_frames.clear()`).
+                node_state.with_mutex { mut st =>
+                    st.finality_slot = 0u64
+                    st.votor_epoch_frames.clear()
+                }
+
+                // Periodic re-push restores the frozen `BBLS` v1 table on the restarted node!
+                for _ in 0u64..200u64 {
+                    let count = node_state.with_mutex { st => st.votor_epoch_frames.len() }
+                    if count >= 1u64 {
+                        repushed_after_restart = true
+                        break
+                    }
+                    the_sleep_ms(10u64)
+                }
+                scan_stop.trigger()
+                let _ = scan_thread.join()
+            },
+            .None => {},
+        }
+        scan_stop.release()
+        assert repushed_after_restart
+        assert poller.current_slot() == 500_205u64 // monotonic across node restart
+
+        // After restart recovery, node advances `/finality` past 500_205 -> poller advances cleanly!
+        node_state.with_mutex { mut st => st.finality_slot = 500_210u64 }
+        let recovered_210 = false
+        for _ in 0u64..150u64 {
+            if poller.current_slot() == 500_210u64 { recovered_210 = true; break }
+            the_sleep_ms(10u64)
+        }
+        assert recovered_210
+
+        let _ = poller.stop_and_join()
+        small_ch.release()
+        std.sync.Shared.release_mutex(move scan_state)
+
+        // 3. Unreachable node still installs `active_bls` immediately in scanner,
+        //    `scan_and_push_vote_accounts_bls` returns `.None`, and `_checked` returns `(Some, false)`.
+        let dead_stop = evloop.StopFlag.new()
+        let dead_store = bls_store.duplicate()
+        let (chk_opt, chk_ok) = scan_and_push_vote_accounts_bls_checked(
+            mut dead_store,
+            [],
+            epoch,
+            "http://127.0.0.1:1",
+            "k",
+            dead_stop,
+        )
+        assert chk_opt == .Some(frozen.duplicate())
+        assert !chk_ok
+
+        let unchk_opt = scan_and_push_vote_accounts_bls(
+            mut dead_store,
+            [],
+            epoch,
+            "http://127.0.0.1:1",
+            "k",
+            dead_stop,
+        )
+        assert unchk_opt.is_none()
+
+        let dead_scan_state = std.sync.Shared.new_mutex(BlsScannerState {
+            epoch,
+            bls_store: bls_store.duplicate(),
+            active_bls: .None,
+            live_votes: [],
+        })
+        let dead_scan_opt = spawn_bls_scanner_thread_with_repush(
+            dead_scan_state,
+            "http://127.0.0.1:1",
+            "k",
+            20u64,
+            100u64,
+            dead_stop,
+        )
+        let installed_while_unreachable = false
+        match move dead_scan_opt {
+            .Some(dt) => {
+                for _ in 0u64..150u64 {
+                    let has_active = dead_scan_state.with_mutex { st => st.active_bls.is_some() }
+                    if has_active {
+                        installed_while_unreachable = true
+                        break
+                    }
+                    the_sleep_ms(10u64)
+                }
+                dead_stop.trigger()
+                let _ = dt.join()
+            },
+            .None => {},
+        }
+        assert installed_while_unreachable
+        std.sync.Shared.release_mutex(move dead_scan_state)
+
+        // 4. Blood Node validator cap (`> 8_192` validators rejected prior to POST).
+        let huge_vals: Vec<leaders.EpochBlsValidator> = Vec.with_capacity(VOTOR_EPOCH_MAX_VALIDATORS + 1u64)
+        for i in 0u64..(VOTOR_EPOCH_MAX_VALIDATORS + 1u64) {
+            huge_vals.push(leaders.EpochBlsValidator {
+                vote_pubkey: vote,
+                node_pubkey: node,
+                stake: 1u64,
+                bls_pubkey: bls_pk,
+            })
+        }
+        let oversized_set = leaders.EpochBlsSet {
+            epoch,
+            total_stake: VOTOR_EPOCH_MAX_VALIDATORS + 1u64,
+            bls_stake: VOTOR_EPOCH_MAX_VALIDATORS + 1u64,
+            total_validators: VOTOR_EPOCH_MAX_VALIDATORS + 1u64,
+            validators: move huge_vals,
+            epoch_validator_set_root: frozen.epoch_validator_set_root,
+        }
+        let cap_stop = evloop.StopFlag.new()
+        let before_frames = node_state.with_mutex { st => st.votor_epoch_frames.len() }
+        assert !push_votor_epoch_bbls(node_url, "k", oversized_set, cap_stop, 500u64)
+        assert node_state.with_mutex { st => st.votor_epoch_frames.len() } == before_frames
+        cap_stop.release()
+        dead_stop.release()
+
+        srv_stop.trigger()
+        let _ = srv_thread.join()
+        srv_stop.release()
+        std.sync.Shared.release_mutex(move node_state)
+    }
+}

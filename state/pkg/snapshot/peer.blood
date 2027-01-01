@@ -1,0 +1,1120 @@
+/// Validator snapshot peer selection, link-layer detection (`base -> new_base`),
+/// two-validator status cache agreement, and range-resume download offset state machine
+/// (`state/src/snapshot.rs`, `state/src/heal.rs`, `state/src/snapshot/fetch.rs`, `state/src/snapshot/results.rs`).
+namespace snapshot
+
+/// Candidate slot freshness window (within 25,000 slots of best discovered, matching `snapshot.rs`).
+pub const FRESH_SLOT_WINDOW: u64 = 25_000
+/// Seam overlap requested before `written_bytes` on Range resume (64 KiB, matching `fetch.rs`).
+pub const DOWNLOAD_SEAM_BYTES: u64 = 65_536
+/// Interval between durable disk syncs & resume note updates (1 GiB, matching `fetch.rs`).
+pub const DEFAULT_SYNC_EVERY_BYTES: u64 = 1_073_741_824
+/// Bytes gained in one attempt that resets consecutive break counter (16 MiB, matching `fetch.rs`).
+pub const DEFAULT_PROGRESS_RESET_BYTES: u64 = 16_777_216
+/// Consecutive breaks before asking other peers for the same file (matching `fetch.rs`).
+pub const DEFAULT_ASK_OTHERS_AFTER: u32 = 6
+/// Consecutive breaks before giving up an archive download (matching `fetch.rs`).
+pub const DEFAULT_GIVE_UP_AFTER: u32 = 20
+/// Initial retry backoff in ms (`500 ms`, doubling up to `60_000 ms`, matching `fetch.rs`).
+pub const DEFAULT_FIRST_WAIT_MS: u64 = 500
+pub const DEFAULT_LONGEST_WAIT_MS: u64 = 60_000
+
+/// Snapshot archive advertised by a validator peer (full or incremental).
+pub struct SnapshotOffer {
+    pub peer: str
+    pub url: str
+    pub filename: str
+    pub is_incremental: bool
+    pub base_slot: Option<u64>
+    pub slot: u64
+    pub hash_str: str
+    pub total_bytes: u64
+    pub speed_mbps: f64
+    pub rtt_ms: f64
+    pub etag: Option<str>
+    pub configured: bool
+    pub letdowns: u32
+    pub last_used_ms: u64
+}
+
+/// Constructs a validated `SnapshotOffer` from a filename/URL, rejecting malformed filenames
+/// or non-32-byte Base58 hashes immediately.
+pub fn SnapshotOffer.from_filename(
+    peer: str,
+    url: str,
+    filename: str,
+    total_bytes: u64,
+    speed_mbps: f64,
+    rtt_ms: f64,
+    configured: bool,
+) -> Option<SnapshotOffer> {
+    let parsed = parse_snapshot_filename_impl(filename)?
+    if !is_valid_snapshot_hash(parsed.hash_str) {
+        return .None
+    }
+    .Some(SnapshotOffer {
+        peer: peer.clone(),
+        url: url.clone(),
+        filename: filename.clone(),
+        is_incremental: parsed.is_incremental,
+        base_slot: parsed.base_slot,
+        slot: parsed.slot,
+        hash_str: parsed.hash_str,
+        total_bytes,
+        speed_mbps,
+        rtt_ms,
+        etag: .None,
+        configured,
+        letdowns: 0,
+        last_used_ms: 0,
+    })
+}
+
+priv fn clone_offer(o: SnapshotOffer) -> SnapshotOffer {
+    let etag_copy: Option<str> = match o.etag {
+        .Some(e) => .Some(e.clone())
+        .None => .None
+    }
+    SnapshotOffer {
+        peer: o.peer.clone(),
+        url: o.url.clone(),
+        filename: o.filename.clone(),
+        is_incremental: o.is_incremental,
+        base_slot: o.base_slot,
+        slot: o.slot,
+        hash_str: o.hash_str.clone(),
+        total_bytes: o.total_bytes,
+        speed_mbps: o.speed_mbps,
+        rtt_ms: o.rtt_ms,
+        etag: move etag_copy,
+        configured: o.configured,
+        letdowns: o.letdowns,
+        last_used_ms: o.last_used_ms,
+    }
+}
+
+priv fn lower_sub_str(s: str, from: u64, to: u64) -> str {
+    if from >= to || to > s.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    for i in from..to {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.into_str() ?? ""
+}
+
+priv fn str_starts_with_ci(s: str, from: u64, end: u64, prefix: [u8]) -> bool {
+    if end < from || end - from < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if ascii_lower_byte(s.byte(from + i)) != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_ipv4_dec_u8(raw: [u8]) -> Option<u8> {
+    if raw.is_empty() || raw.len() > 3 { return .None }
+    if raw.len() > 1 && raw[0] == '0' { return .None }
+    let val: u32 = 0
+    for b in raw {
+        if b < '0' || b > '9' { return .None }
+        val = val * 10 + (b - '0').to_u32()
+    }
+    if val > 255 { return .None }
+    .Some(val.to_u8())
+}
+
+priv fn parse_ipv4_octets_peer(raw: [u8]) -> Option<[u8; 4]> {
+    let out: [u8; 4] = [0u8; 4]
+    let part: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == '.' {
+            if part >= 4 { return .None }
+            let .Some(oct) = parse_ipv4_dec_u8(raw[start..i]) else { return .None }
+            out[part] = oct
+            part += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    if part != 4 { return .None }
+    .Some(out)
+}
+
+priv fn parse_ipv6_hex_u16(raw: [u8]) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 4 { return .None }
+    let val: u32 = 0
+    for b in raw {
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            10 + (b - 'a').to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            10 + (b - 'A').to_u32()
+        } else {
+            return .None
+        }
+        val = (val << 4) | d
+    }
+    .Some(val.to_u16())
+}
+
+/// Parses an RFC 4291 / RFC 5952 IPv6 address literal (with optional `%zone` and optional
+/// embedded IPv4 tail such as `::ffff:192.0.2.1`) into 16 network-order octets.
+priv fn parse_ipv6_octets_peer(raw: [u8]) -> Option<[u8; 16]> {
+    if raw.is_empty() { return .None }
+    // Strip optional zone id (`%eth0` or `%25eth0`).
+    let end = std.bytes.find_byte(raw, 0, raw.len(), '%')
+    let s = raw[0..end]
+    if s.is_empty() { return .None }
+
+    let head: Vec<u16> = []
+    let tail: Vec<u16> = []
+    let seen_double = false
+    let pos: u64 = 0
+
+    if s.len() >= 2 && s[0] == ':' && s[1] == ':' {
+        seen_double = true
+        pos = 2
+    } else if s[0] == ':' {
+        return .None
+    }
+
+    while pos < s.len() {
+        let next_colon = std.bytes.find_byte(s, pos, s.len(), ':')
+        let seg = s[pos..next_colon]
+        // Embedded IPv4 tail (`::ffff:192.0.2.1`).
+        if std.bytes.find_byte(seg, 0, seg.len(), '.') < seg.len() {
+            if next_colon != s.len() { return .None }
+            let .Some(v4) = parse_ipv4_octets_peer(seg) else { return .None }
+            let hi: u16 = (v4[0].to_u16() << 8) | v4[1].to_u16()
+            let lo: u16 = (v4[2].to_u16() << 8) | v4[3].to_u16()
+            if seen_double {
+                tail.push(hi)
+                tail.push(lo)
+            } else {
+                head.push(hi)
+                head.push(lo)
+            }
+            pos = s.len()
+            break
+        }
+        let .Some(group) = parse_ipv6_hex_u16(seg) else { return .None }
+        if seen_double {
+            tail.push(group)
+        } else {
+            head.push(group)
+        }
+        if next_colon == s.len() {
+            pos = s.len()
+            break
+        }
+        if next_colon + 1 < s.len() && s[next_colon + 1] == ':' {
+            if seen_double { return .None }
+            seen_double = true
+            pos = next_colon + 2
+        } else {
+            pos = next_colon + 1
+            if pos == s.len() { return .None }
+        }
+    }
+
+    let groups: [u16; 8] = [0u16; 8]
+    if seen_double {
+        if head.len() + tail.len() >= 8 { return .None }
+        for i in 0..head.len() {
+            groups[i] = head[i]
+        }
+        let tail_start = 8 - tail.len()
+        for i in 0..tail.len() {
+            groups[tail_start + i] = tail[i]
+        }
+    } else {
+        if head.len() != 8 { return .None }
+        for i in 0..8 {
+            groups[i] = head[i]
+        }
+    }
+
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..8 {
+        out[i * 2] = (groups[i] >> 8).to_u8()
+        out[i * 2 + 1] = (groups[i] & 0xff).to_u8()
+    }
+    .Some(out)
+}
+
+priv fn push_hex_nibble_lower(mut out: std.bytes.Bytes, v: u8) {
+    let n = v & 0x0fu8
+    out.push_byte(if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) })
+}
+
+priv fn canonicalize_ipv6_host(v6: [u8; 16]) -> str {
+    let is_v4_mapped = v6[0] == 0
+        && v6[1] == 0
+        && v6[2] == 0
+        && v6[3] == 0
+        && v6[4] == 0
+        && v6[5] == 0
+        && v6[6] == 0
+        && v6[7] == 0
+        && v6[8] == 0
+        && v6[9] == 0
+        && v6[10] == 0xff
+        && v6[11] == 0xff
+    if is_v4_mapped {
+        let out = std.bytes.Bytes.with_capacity(16)
+        out.push_u64(v6[12].to_u64())
+        out.push_byte('.')
+        out.push_u64(v6[13].to_u64())
+        out.push_byte('.')
+        out.push_u64(v6[14].to_u64())
+        out.push_byte('.')
+        out.push_u64(v6[15].to_u64())
+        return out.into_str() ?? ""
+    }
+    let prefix = evloop.ipv6_slash64_bucket(v6)
+    let out = std.bytes.Bytes.with_capacity(29)
+    out.push_str("ipv6:")
+    for g in 0u64..4 {
+        if g > 0 { out.push_byte(':') }
+        let hi = prefix[g * 2]
+        let lo = prefix[g * 2 + 1]
+        push_hex_nibble_lower(mut out, hi >> 4)
+        push_hex_nibble_lower(mut out, hi)
+        push_hex_nibble_lower(mut out, lo >> 4)
+        push_hex_nibble_lower(mut out, lo)
+    }
+    out.push_str("::/64")
+    out.into_str() ?? ""
+}
+
+/// Extracts canonical lowercase host portion from `http://[user@]host[:port]/...` or `host[:port]`
+/// (used to distinguish independent validator hosts for gossip quorum and two-peer status cache agreement).
+/// IPv6 literals (both bracketed `[...]` and bare `2001:db8:...`) collapse to their canonical `/64`
+/// network prefix (`ipv6:xxxx:xxxx:xxxx:xxxx::/64`), while IPv4-mapped IPv6 (`::ffff:a.b.c.d`)
+/// collapses to its canonical dotted IPv4 address (`a.b.c.d`).
+pub fn host_of_peer(peer_or_url: str) -> str {
+    let start: u64 = 0
+    let end = peer_or_url.len()
+    while start < end {
+        let b = peer_or_url.byte(start)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { start += 1 } else { break }
+    }
+    while end > start {
+        let b = peer_or_url.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { end -= 1 } else { break }
+    }
+    if start >= end { return "" }
+
+    if str_starts_with_ci(peer_or_url, start, end, b"http://") {
+        start += 7
+    } else if str_starts_with_ci(peer_or_url, start, end, b"https://") {
+        start += 8
+    }
+    for i in start..end {
+        let b = peer_or_url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    // Strip any URL userinfo (`user:pass@`) so a single host cannot spoof multiple hosts via credentials.
+    let at_pos = start
+    let has_at = false
+    for i in start..end {
+        if peer_or_url.byte(i) == '@' {
+            at_pos = i
+            has_at = true
+        }
+    }
+    if has_at {
+        start = at_pos + 1
+    }
+    if start >= end { return "" }
+
+    let raw_all: [u8] = peer_or_url
+
+    // Handle bracketed IPv6 `[2001:db8:abcd:1::1]:8899`.
+    if peer_or_url.byte(start) == '[' {
+        for i in (start + 1)..end {
+            if peer_or_url.byte(i) == ']' {
+                if parse_ipv6_octets_peer(raw_all[(start + 1)..i]) is .Some(v6) {
+                    return canonicalize_ipv6_host(v6)
+                }
+                return lower_sub_str(peer_or_url, start, i + 1)
+            }
+        }
+    }
+
+    // Detect bare IPv6 literals (two or more colons without brackets, e.g. `2001:db8:abcd:1::1`).
+    let colon_count: u64 = 0
+    let first_colon = end
+    for i in start..end {
+        if peer_or_url.byte(i) == ':' {
+            if colon_count == 0 { first_colon = i }
+            colon_count += 1
+        }
+    }
+    if colon_count >= 2 {
+        if parse_ipv6_octets_peer(raw_all[start..end]) is .Some(v6) {
+            return canonicalize_ipv6_host(v6)
+        }
+    }
+
+    // Strip trailing `:port` on IPv4 or DNS hostnames.
+    let host_end = first_colon
+    // Strip trailing DNS root dot (`example.com.` -> `example.com`).
+    while host_end > start && peer_or_url.byte(host_end - 1) == '.' {
+        host_end -= 1
+    }
+    lower_sub_str(peer_or_url, start, host_end)
+}
+
+priv fn compression_supported_for_load(comp: str) -> bool {
+    comp == "zst" || comp == "bz2" || comp == "tar"
+}
+
+/// Strictly validates an offer against forged filename/metadata mismatches, invalid Base58 hashes,
+/// empty sizes, non-finite speed/RTT, and slots ahead of our own chain (`chain_tip_slot`).
+pub fn is_offer_sane(offer: SnapshotOffer, chain_tip_slot: u64) -> bool {
+    if offer.total_bytes == 0 { return false }
+    if !codec.is_finite_f64(offer.speed_mbps) || offer.speed_mbps < 0.0 { return false }
+    if !codec.is_finite_f64(offer.rtt_ms) || offer.rtt_ms < 0.0 { return false }
+    let .Some(parsed) = parse_snapshot_filename_impl(offer.filename) else { return false }
+    if !compression_supported_for_load(parsed.compression) { return false }
+    if parsed.is_incremental != offer.is_incremental { return false }
+    if parsed.slot != offer.slot { return false }
+    if parsed.base_slot != offer.base_slot { return false }
+    if parsed.hash_str != offer.hash_str { return false }
+    if !is_valid_snapshot_hash(parsed.hash_str) { return false }
+    if offer.is_incremental {
+        let .Some(b) = offer.base_slot else { return false }
+        if b >= offer.slot { return false }
+    } else if offer.base_slot.is_some() {
+        return false
+    }
+    // Reject future forged slots beyond our own observed chain tip (`docs/storage.md` Section 8).
+    if chain_tip_slot > 0 && offer.slot > chain_tip_slot {
+        return false
+    }
+    true
+}
+
+priv struct FullOfferGroup {
+    slot: u64
+    hash_str: str
+    has_configured: bool
+    hosts: Vec<str>
+    host_sizes: Vec<u64>
+    configured_sizes: Vec<u64>
+    confirmed: bool
+    rep_size: u64
+}
+
+priv fn offer_host_key(o: SnapshotOffer) -> str {
+    host_of_peer(if !o.url.is_empty() { o.url } else { o.peer })
+}
+
+priv fn find_offer_group(groups: [FullOfferGroup], slot: u64, hash_str: str) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].slot == slot && groups[i].hash_str == hash_str {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn lower_median_u64(values: [u64]) -> u64 {
+    if values.is_empty() { return 0 }
+    let sorted: Vec<u64> = Vec.with_capacity(values.len())
+    for i in 0..values.len() { sorted.push(values[i]) }
+    sorted.sort_unstable_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    sorted[(sorted.len() - 1) / 2]
+}
+
+/// Filters unconfigured gossip full-snapshot offers using two-host quorum (with IPv6 `/64`
+/// collapsing via `host_of_peer`) and a Sybil-resistant per-consensus-group size baseline:
+/// - Groups offers by distinct `(slot, hash_str)` consensus group and deduplicates hosts per group.
+/// - Requires `>= 2` distinct non-empty hosts for unconfigured groups (configured peers bypass).
+/// - Computes each confirmed group's representative size as the lower-median across distinct hosts
+///   in that group, then rejects any unconfigured offer smaller than `max_confirmed_size / 2` so
+///   colluding Sybils advertising tiny decoys cannot shift the size floor downward.
+/// - Re-verifies `>= 2` distinct surviving hosts for unconfigured offers after size filtering.
+pub fn filter_confirmed_full_offers(
+    offers: [SnapshotOffer],
+    chain_tip_slot: u64,
+) -> Vec<SnapshotOffer> {
+    let sane: Vec<SnapshotOffer> = []
+    for i in 0..offers.len() {
+        let o = offers[i]
+        if !o.is_incremental && is_offer_sane(o, chain_tip_slot) {
+            sane.push(clone_offer(o))
+        }
+    }
+    if sane.is_empty() { return [] }
+
+    // 1. Group sane offers by exact `(slot, hash_str)` and deduplicate canonical hosts.
+    let groups: Vec<FullOfferGroup> = []
+    let offer_group_idx: Vec<u64> = Vec.with_capacity(sane.len())
+    let offer_hosts: Vec<str> = Vec.with_capacity(sane.len())
+
+    for i in 0..sane.len() {
+        let o = sane[i]
+        let host = offer_host_key(o)
+        let gidx: u64 = match find_offer_group(groups.view_of(), o.slot, o.hash_str) {
+            .Some(idx) => idx,
+            .None => {
+                let idx = groups.len()
+                groups.push(FullOfferGroup {
+                    slot: o.slot,
+                    hash_str: o.hash_str.clone(),
+                    has_configured: false,
+                    hosts: [],
+                    host_sizes: [],
+                    configured_sizes: [],
+                    confirmed: false,
+                    rep_size: 0,
+                })
+                idx
+            },
+        }
+        if o.configured {
+            groups[gidx].has_configured = true
+            groups[gidx].configured_sizes.push(o.total_bytes)
+        }
+        if !host.is_empty() {
+            let found_host = false
+            for hi in 0..groups[gidx].hosts.len() {
+                if groups[gidx].hosts[hi] == host {
+                    if o.total_bytes < groups[gidx].host_sizes[hi] {
+                        groups[gidx].host_sizes[hi] = o.total_bytes
+                    }
+                    found_host = true
+                    break
+                }
+            }
+            if !found_host {
+                groups[gidx].hosts.push(host.clone())
+                groups[gidx].host_sizes.push(o.total_bytes)
+            }
+        }
+        offer_group_idx.push(gidx)
+        offer_hosts.push(move host)
+    }
+
+    // 2. Compute per-consensus-group representative size and take the largest confirmed group's
+    //    size as the reference baseline so Sybil floods on tiny decoys cannot pull the floor down.
+    let max_confirmed_size: u64 = 0
+    let any_confirmed = false
+    for gi in 0..groups.len() {
+        let is_conf = groups[gi].has_configured || groups[gi].hosts.len() >= 2
+        groups[gi].confirmed = is_conf
+        if !is_conf { continue }
+        any_confirmed = true
+        let rep = if !groups[gi].host_sizes.is_empty() {
+            lower_median_u64(groups[gi].host_sizes.view_of())
+        } else {
+            lower_median_u64(groups[gi].configured_sizes.view_of())
+        }
+        groups[gi].rep_size = rep
+        if rep > max_confirmed_size {
+            max_confirmed_size = rep
+        }
+    }
+    if !any_confirmed { return [] }
+
+    let min_size = max_confirmed_size / 2
+
+    // 3. Drop unconfigured tiny decoy offers (< max_confirmed_size / 2) or empty hosts.
+    let surviving: Vec<SnapshotOffer> = []
+    let surviving_gidx: Vec<u64> = []
+    let surviving_hosts: Vec<str> = []
+    for i in 0..sane.len() {
+        let gidx = offer_group_idx[i]
+        if !groups[gidx].confirmed { continue }
+        let o = sane[i]
+        let host = offer_hosts[i]
+        if o.configured || (!host.is_empty() && o.total_bytes >= min_size) {
+            surviving.push(clone_offer(o))
+            surviving_gidx.push(gidx)
+            surviving_hosts.push(host.clone())
+        }
+    }
+    if surviving.is_empty() { return [] }
+
+    // 4. Re-verify that every surviving unconfigured offer still has >= 2 distinct hosts
+    //    (or a configured peer) in its `(slot, hash_str)` group after size filtering.
+    let out: Vec<SnapshotOffer> = []
+    for i in 0..surviving.len() {
+        let o = surviving[i]
+        let gidx = surviving_gidx[i]
+        if o.configured || groups[gidx].has_configured {
+            out.push(clone_offer(o))
+            continue
+        }
+        let host_i = surviving_hosts[i]
+        let has_second_host = false
+        for j in 0..surviving.len() {
+            if j == i { continue }
+            if surviving_gidx[j] == gidx && surviving_hosts[j] != host_i && !surviving_hosts[j].is_empty() {
+                has_second_host = true
+                break
+            }
+        }
+        if has_second_host {
+            out.push(clone_offer(o))
+        }
+    }
+    out
+}
+
+/// Picks the best full snapshot offer strictly newer than `min_slot_exclusive`, respecting:
+/// - Forged offer rejection (invalid filename/hash/slot mismatch or `slot > chain_tip_slot`)
+/// - Strict speed floor (`offer.speed_mbps >= min_speed_mbps`)
+/// - Ranking: fewest `letdowns` > `configured` > fresh slot (within `FRESH_SLOT_WINDOW` of best)
+///   > highest `speed_mbps` > highest `slot` > lowest `rtt_ms`.
+pub fn pick_best_full_offer(
+    offers: [SnapshotOffer],
+    min_slot_exclusive: u64,
+    chain_tip_slot: u64,
+    min_speed_mbps: f64,
+) -> Option<SnapshotOffer> {
+    let valid: Vec<u64> = []
+    let min_letdowns: u32 = std.u32.MAX
+    for i in 0..offers.len() {
+        let o = offers[i]
+        if o.is_incremental { continue }
+        if !is_offer_sane(o, chain_tip_slot) { continue }
+        if o.slot <= min_slot_exclusive { continue }
+        if min_speed_mbps > 0.0 && o.speed_mbps < min_speed_mbps { continue }
+        if o.letdowns < min_letdowns { min_letdowns = o.letdowns }
+        valid.push(i)
+    }
+    if valid.is_empty() { return .None }
+
+    // Determine highest slot among peers with fewest letdowns.
+    let max_slot: u64 = 0
+    for k in 0..valid.len() {
+        let o = offers[valid[k]]
+        if o.letdowns == min_letdowns && o.slot > max_slot {
+            max_slot = o.slot
+        }
+    }
+    let fresh_floor = std.u64.saturating_sub(max_slot, FRESH_SLOT_WINDOW)
+
+    let best_idx = valid[0]
+    for k in 1..valid.len() {
+        let cand_idx = valid[k]
+        let a = offers[cand_idx]
+        let b = offers[best_idx]
+        if full_offer_beats(a, b, fresh_floor) {
+            best_idx = cand_idx
+        }
+    }
+    .Some(clone_offer(offers[best_idx]))
+}
+
+priv fn full_offer_beats(a: SnapshotOffer, b: SnapshotOffer, fresh_floor: u64) -> bool {
+    if a.letdowns != b.letdowns { return a.letdowns < b.letdowns }
+    if a.configured != b.configured { return a.configured }
+    let a_fresh = a.slot >= fresh_floor
+    let b_fresh = b.slot >= fresh_floor
+    if a_fresh != b_fresh { return a_fresh }
+    if a.speed_mbps != b.speed_mbps { return a.speed_mbps > b.speed_mbps }
+    if a.slot != b.slot { return a.slot > b.slot }
+    a.rtt_ms < b.rtt_ms
+}
+
+// ============================================================================
+// Incremental Layer Picker & Link-Layer Detection (`state/src/heal.rs`)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum LayerFit {
+    /// Layer follows our current base (`base == current_base`) or begins exactly at `exact_slot`.
+    ExactFollow
+    /// Link layer (`current_base -> new_base`) bridging cleanly to a newer base advertised by peers.
+    LinkLayer
+    /// Layer starts on a newer base (`base > current_base`) without a link (fallback only).
+    JumpToNewBase
+}
+
+pub struct LayerSelection {
+    pub offer: SnapshotOffer
+    pub fit: LayerFit
+    pub is_link: bool
+    pub next_base: Option<u64>
+}
+
+priv fn fit_priority(fit: LayerFit) -> u8 {
+    match fit {
+        .LinkLayer => 3u8
+        .ExactFollow => 2u8
+        .JumpToNewBase => 1u8
+    }
+}
+
+priv fn has_successor_on_base(
+    offers: [SnapshotOffer],
+    valid_indices: [u64],
+    candidate_new_base: u64,
+) -> bool {
+    for i in 0..valid_indices.len() {
+        let next = offers[valid_indices[i]]
+        if next.base_slot is .Some(nb) && nb == candidate_new_base && next.slot > candidate_new_base {
+            return true
+        }
+    }
+    false
+}
+
+/// Detects a link layer (`current_base -> new_base`, or `exact_slot -> new_base`) that bridges
+/// directly to a newer base on which peers already advertise subsequent incremental layers.
+pub fn detect_link_layer(
+    offers: [SnapshotOffer],
+    current_base: u64,
+    exact_slot: u64,
+    chain_tip_slot: u64,
+    min_speed_mbps: f64,
+) -> Option<SnapshotOffer> {
+    let sel = pick_best_layer_offer(offers, current_base, exact_slot, chain_tip_slot, min_speed_mbps)?
+    if sel.is_link {
+        .Some(move sel.offer)
+    } else {
+        .None
+    }
+}
+
+/// Picks the best incremental snapshot layer following `(current_base, exact_slot)`:
+/// 1. Rejects forged offers (malformed name, bad 32B Base58 hash, slot/base mismatch, `slot > chain_tip_slot`).
+/// 2. Enforces `offer.slot > exact_slot` and speed floor `offer.speed_mbps >= min_speed_mbps`.
+/// 3. Never regresses to an older base (`base < current_base` is ignored).
+/// 4. Detects and prioritizes link layers (`base == current_base` with another valid layer starting at `offer.slot`)
+///    ahead of ordinary exact-follow layers (`base == current_base` or `base == exact_slot`), which in turn beat
+///    doubt-inducing base jumps (`base > current_base`).
+/// 5. Within a tier, prefers newest base (smallest layers), then newest slot, fewest letdowns, highest speed,
+///    longest-rested peer (lowest `last_used_ms`), and lowest RTT.
+pub fn pick_best_layer_offer(
+    offers: [SnapshotOffer],
+    current_base: u64,
+    exact_slot: u64,
+    chain_tip_slot: u64,
+    min_speed_mbps: f64,
+) -> Option<LayerSelection> {
+    let valid: Vec<u64> = []
+    for i in 0..offers.len() {
+        let o = offers[i]
+        if !o.is_incremental { continue }
+        if !is_offer_sane(o, chain_tip_slot) { continue }
+        if o.slot <= exact_slot { continue }
+        if min_speed_mbps > 0.0 && o.speed_mbps < min_speed_mbps { continue }
+        valid.push(i)
+    }
+    if valid.is_empty() { return .None }
+
+    let have_best = false
+    let best_idx: u64 = 0
+    let best_fit: LayerFit = .JumpToNewBase
+    let best_is_link = false
+    let best_next_base: Option<u64> = .None
+
+    for k in 0..valid.len() {
+        let idx = valid[k]
+        let o = offers[idx]
+        let base = o.base_slot ?? 0
+
+        // Never go backwards to an older base once we already stand on `current_base`.
+        if current_base > 0 && base < current_base && base != exact_slot {
+            continue
+        }
+
+        let follows_base = (current_base > 0 && base == current_base) || (exact_slot > 0 && base == exact_slot)
+        let is_link = follows_base && has_successor_on_base(offers, valid.view_of(), o.slot)
+        let fit: LayerFit = if is_link {
+            .LinkLayer
+        } else if follows_base || current_base == 0 {
+            .ExactFollow
+        } else {
+            .JumpToNewBase
+        }
+        let next_base: Option<u64> = if is_link {
+            .Some(o.slot)
+        } else if fit == .JumpToNewBase {
+            .Some(base)
+        } else {
+            .None
+        }
+
+        if !have_best || layer_offer_beats(o, fit, offers[best_idx], best_fit) {
+            have_best = true
+            best_idx = idx
+            best_fit = fit
+            best_is_link = is_link
+            best_next_base = next_base
+        }
+    }
+
+    if !have_best { return .None }
+    .Some(LayerSelection {
+        offer: clone_offer(offers[best_idx]),
+        fit: best_fit,
+        is_link: best_is_link,
+        next_base: best_next_base,
+    })
+}
+
+priv fn layer_offer_beats(
+    a: SnapshotOffer,
+    a_fit: LayerFit,
+    b: SnapshotOffer,
+    b_fit: LayerFit,
+) -> bool {
+    let pa = fit_priority(a_fit)
+    let pb = fit_priority(b_fit)
+    if pa != pb { return pa > pb }
+
+    let a_base = a.base_slot ?? 0
+    let b_base = b.base_slot ?? 0
+    if a_base != b_base { return a_base > b_base }
+    if a.slot != b.slot { return a.slot > b.slot }
+    if a.letdowns != b.letdowns { return a.letdowns < b.letdowns }
+    if a.speed_mbps != b.speed_mbps { return a.speed_mbps > b.speed_mbps }
+    if a.last_used_ms != b.last_used_ms { return a.last_used_ms < b.last_used_ms }
+    a.rtt_ms < b.rtt_ms
+}
+
+// ============================================================================
+// Range-Resume Download Offset State Machine (`state/src/snapshot/fetch.rs`)
+// ============================================================================
+
+@derive(Eq)
+pub struct RangeRequest {
+    pub from_offset: u64
+    pub use_range_header: bool
+    pub if_range_etag: Option<str>
+    pub verify_seam_until: u64
+}
+
+@derive(Copy, Eq)
+pub enum ResumeResponseAction {
+    /// Stream body starting at `offset`; verify bytes `< verify_seam_until` against existing `.part` file.
+    StreamFrom { offset: u64, verify_seam_until: u64 }
+    /// Transient server/range error; keep `.part` and retry or switch peer.
+    RetryPeer
+    /// Peer file changed, disappeared, or has different total length; switch peer or abandon.
+    PeerGone
+}
+
+@derive(Copy, Eq)
+pub enum DownloadStep {
+    Continue
+    Whole
+    Slow
+    Gone
+}
+
+@derive(Copy, Eq)
+pub enum InterruptionAction {
+    RetryAfterMs { wait_ms: u64 }
+    SwitchPeer
+    GiveUp
+}
+
+/// Deterministic range-resume & seam-verification download state machine (`state/src/snapshot/fetch.rs`).
+pub struct DownloadResumeState {
+    pub name: str
+    pub url: str
+    pub etag: Option<str>
+    pub total_bytes: u64
+    pub written_bytes: u64
+    pub safe_bytes: u64
+    pub seam_bytes: u64
+    pub min_speed_bytes_per_sec: u64
+    pub consecutive_breaks: u32
+    pub ask_others_after: u32
+    pub give_up_after: u32
+    pub progress_reset_bytes: u64
+    pub completed: bool
+    pub abandoned: bool
+}
+
+priv fn mbps_to_bytes_per_sec(min_speed_mbps: f64) -> u64 {
+    if !codec.is_finite_f64(min_speed_mbps) || min_speed_mbps <= 0.0 {
+        return 0
+    }
+    let bps = min_speed_mbps * 1_048_576.0
+    if bps >= 18_446_744_073_709_551_615.0 {
+        return std.u64.MAX
+    }
+    bps.to_u64()
+}
+
+pub fn DownloadResumeState.new(offer: SnapshotOffer, min_speed_mbps: f64) -> DownloadResumeState {
+    let etag_copy: Option<str> = match offer.etag {
+        .Some(e) => .Some(e.clone())
+        .None => .None
+    }
+    DownloadResumeState {
+        name: offer.filename.clone(),
+        url: offer.url.clone(),
+        etag: move etag_copy,
+        total_bytes: offer.total_bytes,
+        written_bytes: 0,
+        safe_bytes: 0,
+        seam_bytes: DOWNLOAD_SEAM_BYTES,
+        min_speed_bytes_per_sec: mbps_to_bytes_per_sec(min_speed_mbps),
+        consecutive_breaks: 0,
+        ask_others_after: DEFAULT_ASK_OTHERS_AFTER,
+        give_up_after: DEFAULT_GIVE_UP_AFTER,
+        progress_reset_bytes: DEFAULT_PROGRESS_RESET_BYTES,
+        completed: false,
+        abandoned: false,
+    }
+}
+
+/// Restores download state after a crash/restart using only fsynced bytes (`min(safe_bytes, actual_part_len)`).
+pub fn DownloadResumeState.resume_from_note(
+    name: str,
+    url: str,
+    etag: Option<str>,
+    total_bytes: u64,
+    safe_bytes: u64,
+    actual_part_len: u64,
+    min_speed_mbps: f64,
+) -> DownloadResumeState {
+    let at = if safe_bytes < actual_part_len { safe_bytes } else { actual_part_len }
+    let capped = if at < total_bytes { at } else { total_bytes }
+    let etag_copy: Option<str> = match etag {
+        .Some(e) => .Some(e.clone())
+        .None => .None
+    }
+    DownloadResumeState {
+        name: name.clone(),
+        url: url.clone(),
+        etag: move etag_copy,
+        total_bytes,
+        written_bytes: capped,
+        safe_bytes: capped,
+        seam_bytes: DOWNLOAD_SEAM_BYTES,
+        min_speed_bytes_per_sec: mbps_to_bytes_per_sec(min_speed_mbps),
+        consecutive_breaks: 0,
+        ask_others_after: DEFAULT_ASK_OTHERS_AFTER,
+        give_up_after: DEFAULT_GIVE_UP_AFTER,
+        progress_reset_bytes: DEFAULT_PROGRESS_RESET_BYTES,
+        completed: total_bytes > 0 && capped == total_bytes,
+        abandoned: false,
+    }
+}
+
+/// Computes the next HTTP Range + If-Range request parameters (starting `seam_bytes` before
+/// `written_bytes`, omitting weak `W/...` etags from `If-Range`, matching `fetch.rs`).
+pub fn DownloadResumeState.next_request_range(s: DownloadResumeState) -> RangeRequest {
+    let from = std.u64.saturating_sub(s.written_bytes, s.seam_bytes)
+    let use_range = from > 0
+    let if_range: Option<str> = if use_range {
+        match s.etag {
+            .Some(e) => if str_starts_with_bytes(e, b"W/") { .None } else { .Some(e.clone()) }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    RangeRequest {
+        from_offset: from,
+        use_range_header: use_range,
+        if_range_etag: move if_range,
+        verify_seam_until: s.written_bytes,
+    }
+}
+
+/// Evaluates HTTP response status, Content-Length, Content-Range, and ETag for a resume attempt.
+pub fn DownloadResumeState.on_response_headers(
+    s: DownloadResumeState,
+    status: u16,
+    content_length: Option<u64>,
+    content_range_start: Option<u64>,
+    content_range_total: Option<u64>,
+    resp_etag: Option<str>,
+) -> ResumeResponseAction {
+    let expected_from = std.u64.saturating_sub(s.written_bytes, s.seam_bytes)
+    let start_offset: u64 = if status == 206u16 {
+        let .Some(total) = content_range_total else { return ResumeResponseAction.RetryPeer }
+        if total != s.total_bytes { return ResumeResponseAction.PeerGone }
+        let .Some(start) = content_range_start else { return ResumeResponseAction.RetryPeer }
+        if start != expected_from { return ResumeResponseAction.RetryPeer }
+        start
+    } else if status == 200u16 {
+        let .Some(len) = content_length else { return ResumeResponseAction.PeerGone }
+        if len != s.total_bytes { return ResumeResponseAction.PeerGone }
+        0
+    } else if status == 416u16 || status == 404u16 || status == 410u16 {
+        return ResumeResponseAction.PeerGone
+    } else {
+        return ResumeResponseAction.RetryPeer
+    }
+
+    // If both old and new ETags are present, they must agree.
+    if s.etag is .Some(before) && resp_etag is .Some(now) {
+        if before != now {
+            return ResumeResponseAction.PeerGone
+        }
+    }
+    ResumeResponseAction.StreamFrom {
+        offset: start_offset,
+        verify_seam_until: s.written_bytes,
+    }
+}
+
+/// Byte-exact overlap seam check before accepting resumed bytes beyond `written_bytes`.
+pub fn verify_resume_seam(existing_on_disk: [u8], incoming_seam: [u8]) -> bool {
+    std.bytes.eq(existing_on_disk, incoming_seam)
+}
+
+/// Advances `written_bytes` by `delta` newly received bytes (past the verified seam) over `elapsed_ms`,
+/// checking for overflow past `total_bytes`, completion, and speed-floor violations.
+pub fn DownloadResumeState.advance_bytes(
+    mut s: DownloadResumeState,
+    delta: u64,
+    elapsed_ms: u64,
+) -> DownloadStep {
+    if delta > s.total_bytes - s.written_bytes {
+        return DownloadStep.Gone
+    }
+    s.written_bytes += delta
+    if s.written_bytes == s.total_bytes {
+        s.completed = true
+        return DownloadStep.Whole
+    }
+    if elapsed_ms >= 1_000 && s.min_speed_bytes_per_sec > 0 {
+        let bps: u64 = if delta <= std.u64.MAX / 1_000 {
+            (delta * 1_000) / elapsed_ms
+        } else {
+            std.u64.saturating_mul(delta / elapsed_ms, 1_000)
+        }
+        if bps < s.min_speed_bytes_per_sec {
+            return DownloadStep.Slow
+        }
+    }
+    DownloadStep.Continue
+}
+
+/// Records that all currently written bytes have been fsynced to disk and persisted in the note.
+pub fn DownloadResumeState.mark_synced(mut s: DownloadResumeState) {
+    s.safe_bytes = s.written_bytes
+}
+
+/// Computes exponential backoff after `breaks` consecutive interruptions (`500 ms` doubling to `60 s`).
+pub fn retry_backoff_ms(breaks: u32) -> u64 {
+    let shift: u32 = if breaks <= 1 { 0u32 } else if breaks - 1 > 16 { 16u32 } else { breaks - 1 }
+    let mult = 1u64 << shift.to_u64()
+    let wait = std.u64.saturating_mul(DEFAULT_FIRST_WAIT_MS, mult)
+    if wait > DEFAULT_LONGEST_WAIT_MS { DEFAULT_LONGEST_WAIT_MS } else { wait }
+}
+
+/// Transitions state after an interruption, slow connection, or gone peer.
+pub fn DownloadResumeState.on_interruption(
+    mut s: DownloadResumeState,
+    bytes_gained: u64,
+    was_slow: bool,
+    peer_gone: bool,
+) -> InterruptionAction {
+    if bytes_gained >= s.progress_reset_bytes && !was_slow {
+        s.consecutive_breaks = 0
+    }
+    s.consecutive_breaks += 1
+    if s.consecutive_breaks >= s.give_up_after {
+        s.abandoned = true
+        return InterruptionAction.GiveUp
+    }
+    if peer_gone || s.consecutive_breaks >= s.ask_others_after {
+        return InterruptionAction.SwitchPeer
+    }
+    InterruptionAction.RetryAfterMs { wait_ms: retry_backoff_ms(s.consecutive_breaks) }
+}
+
+/// Parses an HTTP `Content-Range: bytes <start>-<end>/<total>` header into `(start, total)`.
+pub fn parse_content_range(header_val: str) -> Option<(u64, u64)> {
+    let n = header_val.len()
+    let lo: u64 = 0
+    while lo < n && header_val.byte(lo) == ' ' { lo += 1 }
+    let hi = n
+    while hi > lo && header_val.byte(hi - 1) == ' ' { hi -= 1 }
+    let trimmed = slice_sub_str(header_val, lo, hi)
+    if !str_starts_with_bytes(trimmed, b"bytes ") { return .None }
+
+    let pos: u64 = 6
+    let tlen = trimmed.len()
+    let dash: u64 = tlen
+    for i in pos..tlen {
+        if trimmed.byte(i) == '-' { dash = i; break }
+    }
+    if dash >= tlen { return .None }
+
+    let slash: u64 = tlen
+    for i in (dash + 1)..tlen {
+        if trimmed.byte(i) == '/' { slash = i; break }
+    }
+    if slash >= tlen { return .None }
+
+    let start = parse_decimal_u64_range(trimmed, pos, dash)?
+    let end_pos = parse_decimal_u64_range(trimmed, dash + 1, slash)?
+    let total = parse_decimal_u64_range(trimmed, slash + 1, tlen)?
+    if start > end_pos || end_pos >= total { return .None }
+    .Some((start, total))
+}
+
+// ============================================================================
+// Two-Validator Status Cache Agreement Helper (`docs/storage.md` Section 8)
+// ============================================================================
+
+priv fn status_entry_same_result(a: bank.StatusCacheEntry, b: bank.StatusCacheEntry) -> bool {
+    if a.slot != b.slot || a.blockhash != b.blockhash { return false }
+    if !std.bytes.eq(a.sig_prefix, b.sig_prefix) { return false }
+    match (a.err_json, b.err_json) {
+        (.None, .None) => true
+        (.Some(ea), .Some(eb)) => ea == eb
+        _ => false
+    }
+}
+
+/// Returns only the status-cache entries corroborated by TWO DISTINCT validator hosts
+/// (`docs/storage.md` Section 8: "two different validators have to tell the same").
+/// Two ports on the same IP/host are rejected as not independent.
+pub fn agree_status_cache_two_peers(
+    peer_a: str,
+    entries_a: [bank.StatusCacheEntry],
+    peer_b: str,
+    entries_b: [bank.StatusCacheEntry],
+) -> Vec<bank.StatusCacheEntry> {
+    let host_a = host_of_peer(peer_a)
+    let host_b = host_of_peer(peer_b)
+    if host_a.is_empty() || host_b.is_empty() || host_a == host_b {
+        return []
+    }
+
+    let agreed: Vec<bank.StatusCacheEntry> = []
+    for i in 0..entries_a.len() {
+        let a = entries_a[i]
+        for j in 0..entries_b.len() {
+            if status_entry_same_result(a, entries_b[j]) {
+                let err_copy: Option<str> = match a.err_json {
+                    .Some(s) => .Some(s.clone())
+                    .None => .None
+                }
+                agreed.push(bank.StatusCacheEntry {
+                    blockhash: a.blockhash,
+                    slot: a.slot,
+                    sig_prefix: a.sig_prefix,
+                    err_json: move err_copy,
+                })
+                break
+            }
+        }
+    }
+    agreed
+}

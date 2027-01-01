@@ -1,0 +1,156 @@
+/// BSHM v3 shared-memory seqlock reader, BTAP v1/v2 frames (1..=7),
+/// exact.rs slot/touch/doubt/fork state machine (rules 1..=5), heal planner, and effects/judge.rs verifier.
+namespace tap
+
+pub const BTAP_MAGIC: u32 = 0x5041_5442u32
+pub const MAX_BTAP_FRAME_BYTES: u64 = 67_108_864
+pub const MAX_EXACT_LAG_SLOTS: u64 = 1_500
+
+@derive(Eq)
+pub enum TapError {
+    NotYet { what: str }
+    BadMagic
+    FrameTooLarge { len: u64 }
+    Truncated
+    UnknownFrameType { kind: u8 }
+}
+
+@derive(Eq)
+pub enum ExactRefusal {
+    NotYet { what: str }
+    NoSnapshot
+    StaleExact { exact_slot: u64, tip: u64 }
+    MinContextSlot { context_slot: u64 }
+    AccountInDoubt { key: codec.Key, last_exact_slot: u64 }
+}
+
+@derive(Eq)
+pub enum TapFrame {
+    Block { slot: u64, parent_slot: u64, block_time: i64, blockhash: codec.Key, txs: Vec<Vec<u8>> }
+    EarlySlot { slot: u64, parent_slot: u64 }
+    EarlyBatch { slot: u64, parent_slot: u64, txs: Vec<Vec<u8>> }
+    EarlyEntries { slot: u64, parent_slot: u64, from_set: u32, to_set: u32, flags: u8, first_shred_ns: u64, fec_done_ns: u64, entries: Vec<u8> }
+    SlotAbort { slot: u64, parent_slot: u64, reason: u8 }
+    BlockProof { slot: u64, payload: Vec<u8> }
+    BlockShreds { slot: u64, payload: Vec<u8> }
+}
+
+@derive(Eq)
+pub struct LayerJudgment {
+    pub closed_keys: Vec<codec.Key>
+    pub doubt_keys: Vec<codec.Key>
+    pub reset_all: bool
+}
+
+/// Full layer exactness report matching `state/src/db.rs::LayerReport`.
+@derive(Eq)
+pub struct ExactLayerReport {
+    pub told: bool
+    pub closed_keys: Vec<codec.Key>
+    pub doubt_keys: Vec<codec.Key>
+    pub silent: u64
+    pub as_before: u64
+    pub as_before_keys: Vec<codec.Key>
+    pub untold_keys: Vec<codec.Key>
+    pub lost: u64
+    pub reset_all: bool
+}
+
+/// Heal telemetry counters tracked across applied layers (`state/src/exact.rs::HealStatus`).
+@derive(Eq)
+pub struct HealCounters {
+    pub accounts: u64
+    pub changed: u64
+    pub closed: u64
+    pub silent: u64
+    pub silent_now: u64
+    pub as_before: u64
+    pub untold: u64
+    pub untold_example: Option<str>
+    /// Blocks above the exact slot whose written accounts are not all known.
+    pub unclear_blocks: u64 = 0u64
+}
+
+/// Last judged transaction effects window for `/state/health` (`state/src/effects.rs::LastWindow`, `6ab6dd5`).
+@derive(Copy, Eq)
+pub struct LastWindow {
+    pub from: u64
+    pub to: u64
+    pub transactions: u64
+    pub told: u64
+    pub recorded_at_ns: u64
+}
+
+/// One applied snapshot layer `(base, slot]` retained in `ExactState` step history.
+@derive(Copy, Eq)
+pub struct Step {
+    pub base: u64
+    pub slot: u64
+}
+
+/// One recorded block version in the fork/parent chain graph.
+priv struct ChainBlock {
+    parent: u64
+    blockhash: codec.Key
+    complete: bool
+    keys: Vec<codec.Key>
+}
+
+/// Child edge `(child_slot, complete)` in the parent-chain reachability graph.
+@derive(Copy, Eq)
+priv struct ChainEdge {
+    slot: u64
+    complete: bool
+}
+
+/// Accounts listed in a layer and the doubt set left right after that layer.
+priv struct LastLayer {
+    base: u64
+    slot: u64
+    keys: Map<codec.Key, bool>
+    lost: Map<codec.Key, u64>
+}
+
+/// Full `exact.rs` slot, touch, doubt, layer-history, and fork-chain consistency state machine.
+pub struct ExactState {
+    pub exact_slot: u64
+    pub base_slot: u64
+    pub contiguous_slot: u64
+    pub tip_slot: u64
+    /// For whoever hands out copies of it: of which generation this one is, and how many blocks went into it.
+    pub copy_generation: u64
+    pub copy_blocks: u64
+    priv full_slot: u64
+    priv first_slot: u64
+    priv steps: Vec<Step>
+    priv lost: Map<codec.Key, u64>
+    priv touch_shards: Vec<Map<codec.Key, u64>>
+    priv touch_shard_max: u64
+    priv touch_full: bool
+    priv chain_blocks: Map<u64, Vec<ChainBlock>>
+    priv chain_children: Map<u64, Vec<ChainEdge>>
+    priv chain_reached: Map<u64, bool>
+    priv runtime: Map<codec.Key, bool>
+    priv account_owners: Map<codec.Key, codec.Key>
+    priv account_slot: Map<codec.Key, u64>
+    priv closed_accounts: Map<codec.Key, bool>
+    priv last_layer: LastLayer
+    priv left_layers: Vec<LastLayer>
+    priv appended_tables: Map<codec.Key, Vec<(u64, codec.Key)>>
+    /// Blocks above the exact slot whose written accounts are not all named.
+    priv open_blocks: Vec<OpenBlock>
+    priv opened: Map<codec.Key, u64>
+    priv untold: Map<codec.Key, bool>
+    priv silenced: Map<codec.Key, bool>
+    priv silenced_checked: bool
+    priv heal_accounts: u64
+    priv heal_changed: u64
+    priv heal_closed_total: u64
+    priv heal_silent_total: u64
+    priv heal_silent_now: u64
+    priv heal_as_before: u64
+    priv heal_untold_total: u64
+    priv heal_untold_example: Option<str>
+    priv unfinished_layers: Vec<Step>
+    priv unfinished_keys: Map<codec.Key, u64>
+}

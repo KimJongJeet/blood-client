@@ -1,0 +1,151 @@
+// The readers beside each other say word for word what the plain way says.
+namespace state_app
+
+priv fn door_account(lamports: u64, move data: Vec<u8>) -> codec.StoredAccount {
+    codec.StoredAccount { lamports, owner: codec.SYSTEM_PROGRAM_ID, executable: lamports % 2u64 == 0u64, rent_epoch: 0u64, data: move data }
+}
+
+test "many accounts: read beside each other they make the same answer as one after the other" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_acc_door_")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let store = accounts.AccountStore.open(std.path.join(tmp.path(), "accounts"))?
+        let idx = index.IndexStore.open(std.path.join(tmp.path(), "indexes"))?
+        let lth = hash.LtHash.identity()
+        let keys: Vec<codec.Key> = []
+        for i in 0u64..120u64 { keys.push(test_key((i * 7u64 % 251u64).to_u8(), i)) }
+        // A third stands in the shards, a third in the log, one of them is gone again, and the last third was never there.
+        for i in 0u64..40u64 {
+            let a = door_account(1_000u64 + i, Vec.filled(i * 9u64, i.to_u8()))
+            lth.add_account(keys[i].bytes, a.owner.bytes, a.lamports, a.executable, a.data.view_of())
+            store.write_base_shard(accounts.key_shard(keys[i]), [(keys[i], move a)])?
+        }
+        store.commit_full_base(100u64, lth)?
+        let changes: Vec<accounts.AccountChange> = []
+        for i in 40u64..80u64 { changes.push(accounts.AccountChange { key: keys[i], account: .Some(door_account(5_000u64 + i, Vec.filled(i * 5u64, 1u8))) }) }
+        changes.push(accounts.AccountChange { key: keys[3], account: .None })
+        let _ = store.apply_layer(accounts.LayerBatch { base_slot: 100u64, slot: 105u64, changes: move changes, expected_lthash: .None })?
+
+        let stores_cell = evloop.PublishedCell.new(StoreViews {
+            acct_view: store.view(),
+            idx_view: idx.snapshot_view(),
+            lthash_hex: proof.encode_hex(store.lthash().checksum()),
+        })
+        defer stores_cell.release()
+        let exact = tap.ExactState.new(105u64, 100u64)
+        exact.record_block(106u64, 105u64, test_key(0xabu8, 106u64), [keys[41]], true)
+        let meta_cell = evloop.PublishedCell.new(make_test_meta_view(move exact, 106u64, 0u64))
+        defer meta_cell.release()
+        let corrected = evloop.AtomicCounter.new(0u64)
+        defer corrected.release()
+
+        let stop = evloop.StopFlag.new()
+        defer stop.release()
+        let threads: Vec<std.sys.Thread<u64>> = Vec.new_linear<std.sys.Thread<u64>>()
+        let queues = start_account_readers(stop, mut threads)
+        assert threads.len() == ACCOUNT_READERS && queues.len() == ACCOUNT_READERS
+        let readers = share_account_queues(queues)
+
+        let words: Vec<str> = []
+        for i in 0u64..keys.len() {
+            words.push(codec.key_to_base58(keys[i]))
+            if i % 50u64 == 0u64 { words.push("no-address-at-all") }
+            if i % 33u64 == 0u64 { words.push(codec.key_to_base58(keys[i])) }
+        }
+        let long = std.text.join(words, "\n")
+        let bodies: [str; 4] = [long.clone(), codec.key_to_base58(keys[3]), "nothing", ""]
+        // The second time the readers have it in their memory.
+        for _ in 0u64..2u64 {
+            for b in 0u64..bodies.len() {
+                let req = make_req("POST", "/state/accounts", "", [], std.bytes.of_str(bodies[b]))
+                let plain = handle_state_post_accounts_mt(req, true, stores_cell, meta_cell, corrected)
+                let beside = answer_many_accounts(req, true, stores_cell, meta_cell, readers, corrected)
+                assert plain.status == beside.status
+                assert std.bytes.eq(plain.body.view_of(), beside.body.view_of())
+            }
+        }
+        let answer = answer_many_accounts(make_req("POST", "/state/accounts", "", [], std.bytes.of_str(long)), true, stores_cell, meta_cell, readers, corrected)
+        assert answer.status == 200u16
+        let told = parse_json_body(answer)
+        let .Some(.Array(items)) = json_field(told, "accounts") else { assert false; return }
+        assert items.len() == words.len()
+        let there: u64 = 0u64
+        let brought: u64 = 0u64
+        for i in 0u64..items.len() {
+            if json_field(items[i], "account") is .Some(.Object(_)) { there += 1u64 }
+            if json_field(items[i], "changedSlot") is .Some(v) && v.as_u64() == .Some(105u64) { brought += 1u64 }
+        }
+        // 79 accounts, and three of those that are asked for twice; one of them was never there.
+        assert there == 82u64
+        assert brought >= 41u64
+
+        // When the readers have gone nobody waits for them.
+        stop.trigger()
+        for i in 0u64..queues.len() { queues[i].close() }
+        threads.drain_with { move t => let _ = t.join() }
+        let late = answer_many_accounts(make_req("POST", "/state/accounts", "", [], std.bytes.of_str(long)), true, stores_cell, meta_cell, readers, corrected)
+        assert late.status == 500u16
+        readers.drain_with { move r => r.release() }
+        finish_account_queues(move queues)
+    }
+}
+
+test "many accounts: a stranger gets no more than 32 MB at once, and no more than a thousand addresses" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_acc_door_big_")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let store = accounts.AccountStore.open(std.path.join(tmp.path(), "accounts"))?
+        let idx = index.IndexStore.open(std.path.join(tmp.path(), "indexes"))?
+        let lth = hash.LtHash.identity()
+        let words: Vec<str> = []
+        for i in 0u64..5u64 {
+            let k = test_key(i.to_u8(), i)
+            let a = door_account(1_000u64 + i, Vec.filled(7_000_000u64, 0u8))
+            lth.add_account(k.bytes, a.owner.bytes, a.lamports, a.executable, a.data.view_of())
+            store.write_base_shard(accounts.key_shard(k), [(k, move a)])?
+            words.push(codec.key_to_base58(k))
+        }
+        store.commit_full_base(100u64, lth)?
+        let stores_cell = evloop.PublishedCell.new(StoreViews { acct_view: store.view(), idx_view: idx.snapshot_view(), lthash_hex: "" })
+        defer stores_cell.release()
+        let meta_cell = evloop.PublishedCell.new(make_test_meta_view(tap.ExactState.new(100u64, 100u64), 100u64, 0u64))
+        defer meta_cell.release()
+        let corrected = evloop.AtomicCounter.new(0u64)
+        defer corrected.release()
+        let stop = evloop.StopFlag.new()
+        defer stop.release()
+        let threads: Vec<std.sys.Thread<u64>> = Vec.new_linear<std.sys.Thread<u64>>()
+        let queues = start_account_readers(stop, mut threads)
+        let readers = share_account_queues(queues)
+
+        let four = make_req("POST", "/state/accounts", "", [], std.bytes.of_str(std.text.join(words.view_of()[0u64..4u64].to_vec(), "\n")))
+        let five = make_req("POST", "/state/accounts", "", [], std.bytes.of_str(std.text.join(words, "\n")))
+        assert answer_many_accounts(four, false, stores_cell, meta_cell, readers, corrected).status == 200u16
+        assert answer_many_accounts(five, false, stores_cell, meta_cell, readers, corrected).status == 400u16
+        assert answer_many_accounts(five, true, stores_cell, meta_cell, readers, corrected).status == 200u16
+        let many: Vec<str> = []
+        for _ in 0u64..1_001u64 { many.push(words[0].clone()) }
+        let too_many = make_req("POST", "/state/accounts", "", [], std.bytes.of_str(std.text.join(many, "\n")))
+        assert answer_many_accounts(too_many, false, stores_cell, meta_cell, readers, corrected).status == 400u16
+
+        stop.trigger()
+        for i in 0u64..queues.len() { queues[i].close() }
+        threads.drain_with { move t => let _ = t.join() }
+        readers.drain_with { move r => r.release() }
+        finish_account_queues(move queues)
+    }
+}
+
+test "many accounts: the reader of an address does not hang on how it begins or ends" {
+    assert classify_rpc_exec_lane("getMultipleAccounts", false, true) == .Accounts
+    assert classify_rpc_exec_lane("getAccountInfo", false, true) == .InlineLockFree
+    let seen: Vec<bool> = Vec.filled(ACCOUNT_READERS, false)
+    for i in 0u64..400u64 {
+        // All of them end in "pump".
+        let k = codec.key_from_base58("SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump")?
+        k.bytes[14] = (i % 256u64).to_u8()
+        k.bytes[15] = (i * 37u64 % 256u64).to_u8()
+        seen[account_reader_of(k, ACCOUNT_READERS)] = true
+    }
+    for i in 0u64..seen.len() { assert seen[i] }
+}

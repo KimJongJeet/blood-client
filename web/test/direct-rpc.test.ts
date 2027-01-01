@@ -507,7 +507,7 @@ test("BloodRpcApi.tsx preserves all Part IDs and says where our server is asked"
     "deploy/edge/Caddyfile.edge",
     "deploy/ci/ci.yml",
     "packages/verify/package.json",
-    "state/Cargo.toml",
+    "state/workspace.blood",
   ]) {
     assert.equal(
       existsSync(resolve(repoRoot, requiredRel)),
@@ -625,8 +625,8 @@ test("BloodSocket uses zero-preflight Content-Type: text/plain on HTTP fallback 
   client.reset();
 });
 
-test("state/src/http.rs, ask-rpc.ts and carry.ts wire the /v1/* GET routes and text/plain", () => {
-  const httpRs = readFileSync(resolve(WEB_ROOT, "..", "state/src/http.rs"), "utf8");
+test("state/app/routes.blood, ask-rpc.ts and carry.ts wire the /v1/* GET routes and text/plain", () => {
+  const routes = readFileSync(resolve(WEB_ROOT, "..", "state/app/routes.blood"), "utf8");
   for (const route of [
     '"/v1/slot"',
     '"/v1/blockhash"',
@@ -634,11 +634,11 @@ test("state/src/http.rs, ask-rpc.ts and carry.ts wire the /v1/* GET routes and t
     '"/v1/schedule"',
     '"/v1/live"',
     '"/v1/overview"',
-    '"/v1/tx/:sig"',
-    '"/v1/block/:slot"',
+    '"/v1/tx/"',
+    '"/v1/block/"',
     "handle_rpc_get",
   ]) {
-    assert.ok(httpRs.includes(route), `state/src/http.rs must expose ${route}`);
+    assert.ok(routes.includes(route), `state/app/routes.blood must expose ${route}`);
   }
 
   const askSrc = readFileSync(resolve(WEB_ROOT, "src/lib/ask-rpc.ts"), "utf8");

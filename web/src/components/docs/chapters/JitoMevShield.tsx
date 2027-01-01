@@ -59,7 +59,7 @@ export async function JitoMevShield() {
         />
         <P>
           The methods <C>sendBundle</C>, <C>simulateBundle</C>, <C>getBundleStatuses</C> and the others are listed in{" "}
-          <A href="/docs/rpc-api#methods">Blood RPC</A>. The code is in <C>state/src/jito.rs</C>.
+          <A href="/docs/rpc-api#methods">Blood RPC</A>. The code is in <C>state/pkg/send/jito.blood</C>.
         </P>
       </Part>
 

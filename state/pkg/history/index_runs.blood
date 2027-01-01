@@ -1,0 +1,429 @@
+/// The index of the newest transactions is sorted into files beside the writer.
+///
+/// After every million transactions `sigs.idx` and `lists.idx` become sorted files, which are looked through without being held in memory.
+/// The writer used to do that itself, and for five seconds no block was stored.
+///
+/// Both logs only grow, so what lies in front of a point in them can be read without a lock. When the sorted files are there, what has come
+/// since is copied into new logs. The writer waits only for the last blocks of that, for the new descriptor and for the change of the names.
+///
+/// If the program ends in between, the descriptor on disk decides: either it still names the old logs, or it names the new ones and
+/// `finish_log_change` gives them their name when the volume is opened again.
+namespace history
+
+/// What is to become sorted files: the logs of one volume up to a point.
+pub struct IndexRun {
+    priv root: str
+    priv vol_from: u64
+    priv run_id: u64
+    priv sigs_len: u64
+    priv lists_len: u64
+    priv blocks: u64
+    priv txs: u64
+}
+
+pub fn IndexRun.duplicate(r: IndexRun) -> IndexRun {
+    IndexRun {
+        root: r.root.clone(),
+        vol_from: r.vol_from,
+        run_id: r.run_id,
+        sigs_len: r.sigs_len,
+        lists_len: r.lists_len,
+        blocks: r.blocks,
+        txs: r.txs,
+    }
+}
+
+pub fn IndexRun.vol_from(r: IndexRun) -> u64 {
+    r.vol_from
+}
+
+pub fn IndexRun.txs(r: IndexRun) -> u64 {
+    r.txs
+}
+
+/// The end of a log, on its way into a new one.
+priv struct LogRest {
+    path: str
+    next: str
+    read_to: u64
+    len: u64
+    crc: u32
+}
+
+priv fn next_log_path(vdir: str, name: str) -> str {
+    std.path.join(vdir, "${name}.next")
+}
+
+priv fn log_rest(vdir: str, name: str, from: u64) -> LogRest needs { std.sys.Fs } fails { HistoryError } {
+    let next = next_log_path(vdir, name)
+    let _ = try { std.sys.Fs.remove(next)? } catch { _ => {} }
+    let empty: Vec<u8> = []
+    try {
+        let _ = safe.append_and_sync(next, empty.view_of())?
+    } catch {
+        e => fail safe_err_to_history("new log ${next}", e),
+    }
+    LogRest { path: std.path.join(vdir, name), next: move next, read_to: from, len: 0u64, crc: 0u32 }
+}
+
+/// Copies what the old log has up to `to` into the new one and gives it back.
+priv fn copy_rest(mut l: LogRest, to: u64) -> Vec<u8> needs { std.sys.Fs } fails { HistoryError } {
+    if to <= l.read_to {
+        return []
+    }
+    let news = read_slice_at(l.path, l.read_to, to - l.read_to)?
+    let (_, len, crc) = volume_append_file(l.next, l.len, l.crc, news.view_of())?
+    l.read_to = to
+    l.len = len
+    l.crc = crc
+    news
+}
+
+/// The sorted files of a run, and the new logs with what has come since.
+pub struct IndexRunFiles {
+    priv run: IndexRun
+    priv sig_meta: Option<PagedSigIndexMeta>
+    priv list_meta: Option<PagedListIndexMeta>
+    priv sigs: LogRest
+    priv lists: LogRest
+    priv sig_index: std.Map<u64, Vec<SigIndexEntry>>
+    priv addr_index: std.Map<codec.Key, Vec<AddrPosting>>
+}
+
+priv fn sigs_run_name(run_id: u64) -> str {
+    "sigs_r${run_id}.bsgi"
+}
+
+priv fn lists_run_name(run_id: u64) -> str {
+    "lists_r${run_id}.bsli"
+}
+
+/// Takes the files of a run away that did not get into the descriptor.
+pub fn remove_index_run_files(r: IndexRun) needs { std.sys.Fs } {
+    let vdir = volume_dir_path(r.root, r.vol_from)
+    let names: Vec<str> = [sigs_run_name(r.run_id), lists_run_name(r.run_id), "sigs.idx.next", "lists.idx.next"]
+    for i in 0u64..names.len() {
+        let _ = try { std.sys.Fs.remove(std.path.join(vdir, names[i]))? } catch { _ => {} }
+    }
+}
+
+/// Hands the logs of a volume over to be sorted. The writer goes on with the same logs and the same index in memory until the files are
+/// there. What comes from now on counts for the next run. The caller holds the writer's lock: the last block has to be written down whole,
+/// and nobody else may give out the number of a run.
+pub fn HistoryStore.start_index_run(mut h: HistoryStore, vol_from: u64) -> Option<IndexRun> {
+    let .Some(vidx) = find_volume_index(h, vol_from) else { return .None }
+    if h.volumes[vidx].damaged || h.volumes[vidx].run_under_way {
+        return .None
+    }
+    if h.volumes[vidx].sigs_len == 0u64 && h.volumes[vidx].lists_len == 0u64 {
+        return .None
+    }
+    let run = IndexRun {
+        root: h.dir.clone(),
+        vol_from,
+        run_id: h.volumes[vidx].next_run_id,
+        sigs_len: h.volumes[vidx].sigs_len,
+        lists_len: h.volumes[vidx].lists_len,
+        blocks: h.volumes[vidx].unflushed_blocks,
+        txs: h.volumes[vidx].unflushed_txs,
+    }
+    h.volumes[vidx].next_run_id = run.run_id + 1u64
+    h.volumes[vidx].run_under_way = true
+    h.volumes[vidx].unflushed_blocks = 0u64
+    h.volumes[vidx].unflushed_txs = 0u64
+    .Some(move run)
+}
+
+/// The writer asks for a run. Whoever sorts takes it with `next_index_run`.
+pub fn HistoryStore.ask_for_index_run(mut h: HistoryStore, vol_from: u64) {
+    if h.start_index_run(vol_from) is .Some(run) {
+        h.index_runs.push(move run)
+    }
+}
+
+/// A new volume has been opened: what the full ones still hold in memory is sorted too.
+pub fn HistoryStore.ask_for_full_volumes(mut h: HistoryStore) {
+    if h.volumes.len() < 2u64 {
+        return
+    }
+    for vi in 0u64..h.volumes.len() - 1u64 {
+        if !h.volumes[vi].sealed {
+            let vol_from = h.volumes[vi].from
+            h.ask_for_index_run(vol_from)
+        }
+    }
+}
+
+pub fn HistoryStore.next_index_run(mut h: HistoryStore) -> Option<IndexRun> {
+    if h.index_runs.is_empty() {
+        return .None
+    }
+    try {
+        .Some(h.index_runs.remove(0u64)?)
+    } catch {
+        std.NotFound => .None,
+    }
+}
+
+/// The run came to nothing: its transactions count again, and the next block asks for another one.
+pub fn HistoryStore.give_up_index_run(mut h: HistoryStore, r: IndexRun) {
+    let .Some(vidx) = find_volume_index(h, r.vol_from) else { return }
+    h.volumes[vidx].run_under_way = false
+    h.volumes[vidx].unflushed_blocks = h.volumes[vidx].unflushed_blocks + r.blocks
+    h.volumes[vidx].unflushed_txs = h.volumes[vidx].unflushed_txs + r.txs
+}
+
+/// How long the two logs of a volume are now.
+pub fn HistoryStore.log_lengths(h: HistoryStore, vol_from: u64) -> Option<(u64, u64)> {
+    let .Some(vidx) = find_volume_index(h, vol_from) else { return .None }
+    .Some((h.volumes[vidx].sigs_len, h.volumes[vidx].lists_len))
+}
+
+/// Sorts the logs up to the point of the run. No lock is needed for it.
+pub fn sort_index_run(r: IndexRun) -> IndexRunFiles needs { std.sys.Fs } fails { HistoryError } {
+    let vdir = volume_dir_path(r.root, r.vol_from)
+    let sig_meta: Option<PagedSigIndexMeta> = if r.sigs_len > 0u64 {
+        let name = sigs_run_name(r.run_id)
+        let raw = read_slice_at(std.path.join(vdir, "sigs.idx"), 0u64, r.sigs_len)?
+        let entries = decode_sigs_idx(raw.view_of())?
+        .Some(write_merged_bsgi(std.path.join(vdir, name), name, [], [], entries)?)
+    } else {
+        .None
+    }
+    let list_meta: Option<PagedListIndexMeta> = if r.lists_len > 0u64 {
+        let name = lists_run_name(r.run_id)
+        let raw = read_slice_at(std.path.join(vdir, "lists.idx"), 0u64, r.lists_len)?
+        let postings = decode_lists_idx(raw.view_of())?
+        .Some(write_merged_bsli(std.path.join(vdir, name), name, [], [], postings)?)
+    } else {
+        .None
+    }
+    IndexRunFiles {
+        run: r.duplicate(),
+        sig_meta: move sig_meta,
+        list_meta: move list_meta,
+        sigs: log_rest(vdir, "sigs.idx", r.sigs_len)?,
+        lists: log_rest(vdir, "lists.idx", r.lists_len)?,
+        sig_index: std.Map.new<u64, Vec<SigIndexEntry>>(),
+        addr_index: std.Map.new<codec.Key, Vec<AddrPosting>>(),
+    }
+}
+
+/// How many bytes of the old logs are not in the new ones yet.
+pub fn IndexRunFiles.left_to_copy(f: IndexRunFiles, lens: (u64, u64)) -> u64 {
+    lens.0.saturating_sub(f.sigs.read_to) + lens.1.saturating_sub(f.lists.read_to)
+}
+
+/// Copies what has come into the logs since, up to the lengths given.
+pub fn IndexRunFiles.follow(mut f: IndexRunFiles, lens: (u64, u64)) needs { std.sys.Fs } fails { HistoryError } {
+    let new_sigs = copy_rest(mut f.sigs, lens.0)?
+    let sig_map = decode_sigs_idx(new_sigs.view_of())?
+    sig_map.for_each { k, list =>
+        for i in 0u64..list.len() {
+            f.sig_index.push_entry(k, list[i])
+        }
+    }
+    let new_lists = copy_rest(mut f.lists, lens.1)?
+    decode_lists_idx_into(new_lists.view_of(), mut f.addr_index)?
+}
+
+/// Everything the descriptor of a volume says. It is taken under the lock and written without it.
+pub struct VolumeNumbers {
+    priv root: str
+    priv vol_from: u64
+    priv sealed: bool
+    priv block_count: u64
+    priv tx_count: u64
+    priv next_run_id: u64
+    priv effects_flushed_len: u64
+    priv heads_len: u64
+    priv heads_crc: u32
+    priv names_len: u64
+    priv names_crc: u32
+    priv bodies_len: u64
+    priv bodies_crc: u32
+    priv sigs_len: u64
+    priv sigs_crc: u32
+    priv lists_len: u64
+    priv lists_crc: u32
+    priv effects_dropped: bool
+    priv effects_len: u64
+    priv effects_crc: u32
+    priv alts_len: u64
+    priv alts_crc: u32
+    priv runs: Vec<safe.FileChecksumEntry>
+}
+
+/// `.None` if the volume is gone or damaged.
+pub fn HistoryStore.volume_numbers(h: HistoryStore, vol_from: u64) -> Option<VolumeNumbers> {
+    let .Some(vidx) = find_volume_index(h, vol_from) else { return .None }
+    let v = h.volumes[vidx]
+    if v.damaged {
+        return .None
+    }
+    .Some(VolumeNumbers {
+        root: h.dir.clone(),
+        vol_from,
+        sealed: v.sealed,
+        block_count: v.block_count,
+        tx_count: v.tx_count,
+        next_run_id: v.next_run_id,
+        effects_flushed_len: v.effects_flushed_len,
+        heads_len: v.heads_len,
+        heads_crc: v.heads_crc,
+        names_len: v.names_len,
+        names_crc: v.names_crc,
+        bodies_len: v.bodies_len,
+        bodies_crc: v.bodies_crc,
+        sigs_len: v.sigs_len,
+        sigs_crc: v.sigs_crc,
+        lists_len: v.lists_len,
+        lists_crc: v.lists_crc,
+        effects_dropped: v.effects_dropped,
+        effects_len: v.effects_len,
+        effects_crc: v.effects_crc,
+        alts_len: v.alts_len,
+        alts_crc: v.alts_crc,
+        runs: collect_volume_run_checksum_entries(v),
+    })
+}
+
+pub fn VolumeNumbers.log_lengths(n: VolumeNumbers) -> (u64, u64) {
+    (n.sigs_len, n.lists_len)
+}
+
+/// Writes the descriptor with these numbers, but with the logs, the runs and the seal as given.
+priv fn save_numbers(
+    n: VolumeNumbers,
+    sealed: bool,
+    sigs: (u64, u32),
+    lists: (u64, u32),
+    effects_flushed_len: u64,
+    runs: [safe.FileChecksumEntry],
+) needs { std.sys.Fs } fails { HistoryError } {
+    save_vol_desc_from_parts(
+        n.root,
+        n.vol_from,
+        sealed,
+        n.block_count,
+        n.tx_count,
+        n.next_run_id,
+        effects_flushed_len,
+        n.heads_len,
+        n.heads_crc,
+        n.names_len,
+        n.names_crc,
+        n.bodies_len,
+        n.bodies_crc,
+        sigs.0,
+        sigs.1,
+        lists.0,
+        lists.1,
+        n.effects_dropped,
+        n.effects_len,
+        n.effects_crc,
+        n.alts_len,
+        n.alts_crc,
+        runs,
+    )?
+}
+
+priv fn save_numbers_as_they_are(n: VolumeNumbers) needs { std.sys.Fs } fails { HistoryError } {
+    save_numbers(n, n.sealed, (n.sigs_len, n.sigs_crc), (n.lists_len, n.lists_crc), n.effects_flushed_len, n.runs.view_of())?
+}
+
+priv fn run_entry(name: str, len: u64, crc32c: u32) -> safe.FileChecksumEntry {
+    safe.FileChecksumEntry { name: name.clone(), len, crc32c, blake3: [0u8; 32] }
+}
+
+priv fn duplicate_entries(files: [safe.FileChecksumEntry]) -> Vec<safe.FileChecksumEntry> {
+    let out: Vec<safe.FileChecksumEntry> = Vec.with_capacity(files.len() + 4u64)
+    for i in 0u64..files.len() {
+        out.push(run_entry(files[i].name, files[i].len, files[i].crc32c))
+    }
+    out
+}
+
+/// Names the sorted files in the descriptor and puts the new logs in the place of the old ones. Nobody may add to the volume meanwhile, and
+/// `follow` must have come to the end of both logs.
+pub fn IndexRunFiles.put_in_place(f: IndexRunFiles, now: VolumeNumbers) needs { std.sys.Fs } fails { HistoryError } {
+    if f.sigs.read_to != now.sigs_len || f.lists.read_to != now.lists_len {
+        fail HistoryError.NotYet { what: "the new logs of vol_${now.vol_from} have not everything yet" }
+    }
+    let runs = duplicate_entries(now.runs.view_of())
+    if f.sig_meta is .Some(m) {
+        runs.push(run_entry(m.file_name, m.file_len, m.dir_crc32c))
+    }
+    if f.list_meta is .Some(m) {
+        runs.push(run_entry(m.file_name, m.file_len, m.dir_crc32c))
+    }
+    let saved = try save_numbers(now, now.sealed, (f.sigs.len, f.sigs.crc), (f.lists.len, f.lists.crc), now.effects_flushed_len, runs.view_of())
+    if saved is .Err(e) {
+        // It may be on disk all the same, so the old one is written once more. Its files stay until that has gone well.
+        save_numbers_as_they_are(now)?
+        remove_index_run_files(f.run)
+        fail e
+    }
+    try {
+        std.sys.Fs.rename(f.sigs.next, f.sigs.path)?
+        std.sys.Fs.rename(f.lists.next, f.lists.path)?
+    } catch {
+        e => fail io_err_to_history("the new logs of vol_${now.vol_from} did not get their names", e),
+    }
+    try {
+        safe.sync_dir(volume_dir_path(now.root, now.vol_from))?
+    } catch {
+        _ => {},
+    }
+}
+
+/// The files are in their places: from now on they answer, and the memory holds only what has come since. The old index is given back, so that
+/// it is thrown away without the lock.
+pub fn HistoryStore.take_index_run(mut h: HistoryStore, move f: IndexRunFiles) -> DroppedActiveMaps {
+    let IndexRunFiles { run, sig_meta, list_meta, sigs, lists, sig_index, addr_index } = move f
+    let none: std.Map<u64, EffectLoc> = std.Map.new<u64, EffectLoc>()
+    let .Some(vidx) = find_volume_index(h, run.vol_from) else {
+        return DroppedActiveMaps { sig_index: move sig_index, addr_index: move addr_index, effects_index: move none }
+    }
+    if sig_meta is .Some(m) {
+        h.volumes[vidx].sig_runs.push(move m)
+    }
+    if list_meta is .Some(m) {
+        h.volumes[vidx].list_runs.push(move m)
+    }
+    h.volumes[vidx].sigs_len = sigs.len
+    h.volumes[vidx].sigs_crc = sigs.crc
+    h.volumes[vidx].lists_len = lists.len
+    h.volumes[vidx].lists_crc = lists.crc
+    h.volumes[vidx].run_under_way = false
+    DroppedActiveMaps {
+        sig_index: std.mem.replace(mut h.volumes[vidx].sig_index, move sig_index),
+        addr_index: std.mem.replace(mut h.volumes[vidx].addr_index, move addr_index),
+        effects_index: move none,
+    }
+}
+
+/// The program ended while the logs of a volume were changed. If the descriptor already names the new ones, they get their name now. If not,
+/// they are thrown away and the old ones go on.
+priv fn finish_log_change(vdir: str, files: [safe.FileChecksumEntry]) needs { std.sys.Fs } {
+    let names: Vec<str> = ["sigs.idx", "lists.idx"]
+    for i in 0u64..names.len() {
+        let next = next_log_path(vdir, names[i])
+        let is_there = try { std.sys.Fs.exists(next)? } catch { _ => false }
+        if !is_there {
+            continue
+        }
+        let is_named = false
+        for j in 0u64..files.len() {
+            if files[j].name == names[i] && files[j].len > 0u64 {
+                is_named = (try safe.read_verified(next, files[j].len, files[j].crc32c)).is_ok()
+            }
+        }
+        if is_named {
+            let _ = try { std.sys.Fs.rename(next, std.path.join(vdir, names[i]))? } catch { _ => {} }
+        } else {
+            let _ = try { std.sys.Fs.remove(next)? } catch { _ => {} }
+        }
+    }
+    let _ = try { safe.sync_dir(vdir)? } catch { _ => {} }
+}

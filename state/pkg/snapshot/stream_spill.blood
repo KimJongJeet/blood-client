@@ -1,0 +1,2022 @@
+/// Low-level streaming disk spill primitives shared by `fastload_file_streaming` and
+/// `stream_incremental_layer_file*`:
+/// - Bounded-FD LRU open-file cache (`SpillFdCache`) using linear `std.os.Fd` handles
+/// - Zero-allocation AppendVec chunk scanner (`ZeroAllocAvScanner`)
+/// - Streaming file -> Zstd/Bzip2/RawTar -> `pack.TarStreamReader` pump with no 4 GiB cap
+/// - Fixed-header account spill format (`117` bytes + payload) + in-RAM / external k-way
+///   merge-sort deduplication by `(key ASC, label DESC, write_version DESC, file_seq DESC, byte_offset DESC)`.
+namespace snapshot
+
+/// Fixed binary header size for each account record written to temporary shard spill files:
+/// `label(8) + write_version(8) + file_seq(8) + byte_offset(8) + key(32) + lamports(8) +
+///  owner(32) + executable(1) + rent_epoch(8) + data_len(4) = 117 bytes`.
+priv const ACCT_SPILL_HDR_LEN: u64 = 117u64
+priv const SP_OFF_LABEL: u64 = 0u64
+priv const SP_OFF_WV: u64 = 8u64
+priv const SP_OFF_FSEQ: u64 = 16u64
+priv const SP_OFF_BOFF: u64 = 24u64
+priv const SP_OFF_KEY: u64 = 32u64
+priv const SP_OFF_LAMPORTS: u64 = 64u64
+priv const SP_OFF_OWNER: u64 = 72u64
+priv const SP_OFF_EXEC: u64 = 104u64
+priv const SP_OFF_RENT: u64 = 105u64
+priv const SP_OFF_DLEN: u64 = 113u64
+
+priv const NO_FD_SLOT: u64 = std.u64.MAX
+priv const AV_TAIL_SHRINK_THRESHOLD: u64 = 1_048_576u64
+priv const AV_TAIL_BASE_CAP: u64 = 65_536u64
+
+/// Worker RAM cap for single-pass in-memory shard sorting (16 MiB).
+/// Shards larger than this automatically switch to 8 MiB sorted external runs.
+priv const DEFAULT_EXT_SORT_THRESHOLD: u64 = 16_777_216u64
+/// Maximum bytes buffered per sorted external run (8 MiB).
+priv const DEFAULT_EXT_RUN_BYTES: u64 = 8_388_608u64
+/// Read buffer size per run during k-way external merge (128 KiB).
+priv const EXT_MERGE_READ_BUF: u64 = 131_072u64
+/// Maximum concurrent open run files in a single k-way merge pass (prevents EMFILE across 16 workers).
+priv const MAX_EXT_MERGE_FANIN: u64 = 32u64
+/// Sequential read chunk size while splitting large shard spills into external runs (1 MiB).
+priv const EXT_SPLIT_READ_BUF: u64 = 1_048_576u64
+/// Minimum uncompressed allowance for small streaming snapshots (64 MiB) before applying 128x ratio guard.
+priv const STREAM_MIN_UNPACK_ALLOWANCE: u64 = 67_108_864u64
+/// Linux errno EMFILE (too many open files).
+priv const ERRNO_EMFILE: i32 = 24i32
+/// 8-byte file magic prefix for LZ4-framed account shard spills (`"BSASLZ4\0"`).
+priv const ACCT_SPILL_LZ4_MAGIC: [u8; 8] = [66u8, 83u8, 65u8, 83u8, 76u8, 90u8, 52u8, 0u8]
+priv const SPILL_FRAME_HDR_LEN: u64 = 5u64
+priv const SPILL_FRAME_RAW: u8 = 0u8
+priv const SPILL_FRAME_LZ4: u8 = 1u8
+/// Maximum uncompressed size of one framed account spill block (16 MiB, above 10 MiB max account).
+priv const ACCT_SPILL_MAX_FRAME_UNPACKED: u64 = 16_777_216u64
+
+priv fn is_acct_spill_lz4_magic(b: [u8]) -> bool {
+    if b.len() < 8u64 {
+        return false
+    }
+    b[0] == ACCT_SPILL_LZ4_MAGIC[0]
+        && b[1] == ACCT_SPILL_LZ4_MAGIC[1]
+        && b[2] == ACCT_SPILL_LZ4_MAGIC[2]
+        && b[3] == ACCT_SPILL_LZ4_MAGIC[3]
+        && b[4] == ACCT_SPILL_LZ4_MAGIC[4]
+        && b[5] == ACCT_SPILL_LZ4_MAGIC[5]
+        && b[6] == ACCT_SPILL_LZ4_MAGIC[6]
+        && b[7] == ACCT_SPILL_LZ4_MAGIC[7]
+}
+
+priv fn io_to_snapshot_error(op: str, e: std.sys.IoError) -> SnapshotError {
+    SnapshotError.Io { msg: "${op}: ${e.kind} (${e.path})" }
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _ok: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    if path.is_empty() {
+        return
+    }
+    let _ok: bool = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Writes every byte of `data` at `offset` on `fd`, looping across short `pwrite` calls.
+priv fn write_all_at(fd: std.os.Fd, offset: u64, data: [u8]) needs { std.sys.Fs } fails { SnapshotError } {
+    let written: u64 = 0u64
+    let total: u64 = data.len()
+    while written < total {
+        let n: u64 = std.sys.Fs.write_at(fd, offset + written, data[written..total]) catch {
+            e => fail io_to_snapshot_error("write_at", e)
+        }
+        if n == 0u64 {
+            fail SnapshotError.Io { msg: "write_at returned 0 bytes" }
+        }
+        written += n
+    }
+}
+
+/// Reads up to `want` bytes at `offset` into `out` (clearing `out` first), stopping only at EOF or `want`.
+priv fn read_chunk_at(
+    fd: std.os.Fd,
+    offset: u64,
+    want: u64,
+    mut out: std.bytes.Bytes,
+) -> u64 needs { std.sys.Fs } fails { SnapshotError } {
+    out.clear()
+    let got: u64 = 0u64
+    while got < want {
+        let n: u64 = std.sys.Fs.read_at(fd, offset + got, want - got, mut out) catch {
+            e => fail io_to_snapshot_error("read_at", e)
+        }
+        if n == 0u64 {
+            break
+        }
+        got += n
+    }
+    got
+}
+
+/// Reads an entire regular account spill file (raw OR `"BSASLZ4\0"` LZ4-framed) into `out`
+/// (clearing `out` first). Allocates exact capacity when `out` must grow.
+priv fn read_file_into_vec(path: str, file_len: u64, mut out: Vec<u8>) needs { std.sys.Fs } fails { SnapshotError } {
+    read_acct_spill_into_vec(path, file_len, 0u64, mut out)?
+}
+
+priv fn read_acct_spill_into_vec(
+    path: str,
+    file_len: u64,
+    raw_len_hint: u64,
+    mut out: Vec<u8>,
+) needs { std.sys.Fs } fails { SnapshotError } {
+    out.clear()
+    if file_len == 0u64 {
+        return
+    }
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        e => fail io_to_snapshot_error("open spill for read", e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let chunk_cap: u64 = if file_len < 1_048_576u64 { file_len } else { 1_048_576u64 }
+    let scratch = std.bytes.Bytes.with_capacity(chunk_cap)
+    let first_n = read_chunk_at(fd, 0u64, chunk_cap, mut scratch)?
+    if first_n == 0u64 {
+        fail SnapshotError.Io { msg: "unexpected EOF reading spill file $path at 0 / $file_len" }
+    }
+
+    if first_n >= 8u64 && is_acct_spill_lz4_magic(scratch.view_of()) {
+        // LZ4-framed account spill: stream-decode frames through a bounded 1 MiB read window
+        // directly into `out` (zero whole-file `comp_buf` duplicate allocation!).
+        let target_cap = if raw_len_hint > 0u64 { raw_len_hint } else { file_len * 2u64 }
+        if out.cap() < target_cap {
+            out = Vec.with_capacity_u8(target_cap)
+        }
+        let in_buf: Vec<u8> = Vec.with_capacity_u8(chunk_cap)
+        in_buf.push_bytes(scratch.view_of()[8u64..first_n])
+        let in_pos: u64 = 0u64
+        let file_off: u64 = first_n
+
+        while in_pos < in_buf.len() || file_off < file_len {
+            // Ensure at least 5 bytes for frame header.
+            if in_buf.len() - in_pos < SPILL_FRAME_HDR_LEN {
+                let rem = in_buf.len() - in_pos
+                if rem == 0u64 {
+                    in_buf.clear()
+                    in_pos = 0u64
+                } else if in_pos > 0u64 {
+                    in_buf.copy_within(0u64, in_pos, rem)
+                    in_buf.truncate(rem)
+                    in_pos = 0u64
+                }
+                while in_buf.len() < SPILL_FRAME_HDR_LEN && file_off < file_len {
+                    let want = if file_len - file_off > chunk_cap { chunk_cap } else { file_len - file_off }
+                    let n = read_chunk_at(fd, file_off, want, mut scratch)?
+                    if n == 0u64 { break }
+                    in_buf.push_bytes(scratch.view_of())
+                    file_off += n
+                }
+                if in_buf.len() < SPILL_FRAME_HDR_LEN {
+                    fail SnapshotError.CorruptArchive { msg: "truncated LZ4 spill frame header in $path" }
+                }
+            }
+            let iv = in_buf.view_of()
+            let flag = iv[in_pos]
+            let slen = std.bytes.load_u32_le(iv, in_pos + 1u64).to_u64()
+            in_pos += SPILL_FRAME_HDR_LEN
+            if (in_buf.len() - in_pos) + (file_len - file_off) < slen {
+                fail SnapshotError.CorruptArchive { msg: "truncated LZ4 spill frame body in $path" }
+            }
+            if flag == SPILL_FRAME_RAW {
+                let rem_pay = slen
+                let avail = in_buf.len() - in_pos
+                let take = if avail < rem_pay { avail } else { rem_pay }
+                if take > 0u64 {
+                    out.push_bytes(in_buf.view_of()[in_pos..(in_pos + take)])
+                    in_pos += take
+                    rem_pay -= take
+                }
+                while rem_pay > 0u64 {
+                    let want = if rem_pay > chunk_cap { chunk_cap } else { rem_pay }
+                    let n = read_chunk_at(fd, file_off, want, mut scratch)?
+                    if n == 0u64 {
+                        fail SnapshotError.Io { msg: "unexpected EOF reading raw spill frame in $path" }
+                    }
+                    out.push_bytes(scratch.view_of())
+                    file_off += n
+                    rem_pay -= n
+                }
+            } else if flag == SPILL_FRAME_LZ4 {
+                if in_buf.len() - in_pos < slen {
+                    let rem = in_buf.len() - in_pos
+                    if rem == 0u64 {
+                        in_buf.clear()
+                        in_pos = 0u64
+                    } else if in_pos > 0u64 {
+                        in_buf.copy_within(0u64, in_pos, rem)
+                        in_buf.truncate(rem)
+                        in_pos = 0u64
+                    }
+                    while in_buf.len() < slen && file_off < file_len {
+                        let missing = slen - in_buf.len()
+                        let base_want = if missing > chunk_cap { missing } else { chunk_cap }
+                        let want = if file_len - file_off < base_want { file_len - file_off } else { base_want }
+                        let step = if want > 1_048_576u64 { 1_048_576u64 } else { want }
+                        let n = read_chunk_at(fd, file_off, step, mut scratch)?
+                        if n == 0u64 { break }
+                        in_buf.push_bytes(scratch.view_of())
+                        file_off += n
+                    }
+                    if in_buf.len() < slen {
+                        fail SnapshotError.CorruptArchive { msg: "truncated LZ4 spill frame body in $path" }
+                    }
+                }
+                pack.lz4_decompress_prepended_into(in_buf.view_of()[in_pos..(in_pos + slen)], ACCT_SPILL_MAX_FRAME_UNPACKED, mut out) catch {
+                    err => fail map_pack_error(err)
+                }
+                in_pos += slen
+            } else {
+                fail SnapshotError.CorruptArchive { msg: "invalid LZ4 spill frame flag $flag in $path" }
+            }
+        }
+        return
+    }
+
+    // Raw uncompressed account spill.
+    if out.cap() < file_len {
+        out = Vec.with_capacity_u8(file_len)
+    }
+    out.push_bytes(scratch.view_of()[0u64..first_n])
+    let off: u64 = first_n
+    while off < file_len {
+        let want: u64 = if file_len - off > chunk_cap { chunk_cap } else { file_len - off }
+        let n = read_chunk_at(fd, off, want, mut scratch)?
+        if n == 0u64 {
+            fail SnapshotError.Io { msg: "unexpected EOF reading spill file $path at $off / $file_len" }
+        }
+        out.push_bytes(scratch.view_of())
+        off += n
+    }
+}
+
+priv fn acct_spill_path(tmp_dir: str, shard: u64) -> str {
+    let sh_str = accounts.format_u64_padded(shard, 4u64)
+    std.path.join(tmp_dir, "acct_${sh_str}.spill")
+}
+
+priv fn layer_spill_path(tmp_dir: str, shard: u64) -> str {
+    let sh_str = accounts.format_u64_padded(shard, 2u64)
+    std.path.join(tmp_dir, "layer_${sh_str}.spill")
+}
+
+priv fn ext_run_path(tmp_dir: str, tag: str, run_id: u64) -> str {
+    let r_str = accounts.format_u64_padded(run_id, 4u64)
+    std.path.join(tmp_dir, "run_${tag}_${r_str}.spill")
+}
+
+/// Encodes one 117-byte spill header into `hdr_out` (`[u8; 117]`) using 64-bit word loads/stores.
+@inline(always)
+priv fn encode_spill_header_into(
+    mut hdr_out: [u8; 117],
+    label: u64,
+    write_version: u64,
+    file_seq: u64,
+    byte_offset: u64,
+    pubkey: [u8],
+    lamports: u64,
+    owner: [u8],
+    executable: u8,
+    rent_epoch: u64,
+    data_len: u32,
+) {
+    std.bytes.store_u64_le_slice(mut hdr_out, SP_OFF_LABEL, label)
+    std.bytes.store_u64_le_slice(mut hdr_out, SP_OFF_WV, write_version)
+    std.bytes.store_u64_le_slice(mut hdr_out, SP_OFF_FSEQ, file_seq)
+    std.bytes.store_u64_le_slice(mut hdr_out, SP_OFF_BOFF, byte_offset)
+
+    std.bytes.store_u64_le_slice(mut hdr_out, SP_OFF_KEY, std.bytes.load_u64_le(pubkey, 0u64))
+    std.bytes.store_u64_le_slice(mut hdr_out, SP_OFF_KEY + 8u64, std.bytes.load_u64_le(pubkey, 8u64))
+    std.bytes.store_u64_le_slice(mut hdr_out, SP_OFF_KEY + 16u64, std.bytes.load_u64_le(pubkey, 16u64))
+    std.bytes.store_u64_le_slice(mut hdr_out, SP_OFF_KEY + 24u64, std.bytes.load_u64_le(pubkey, 24u64))
+
+    std.bytes.store_u64_le_slice(mut hdr_out, SP_OFF_LAMPORTS, lamports)
+
+    std.bytes.store_u64_le_slice(mut hdr_out, SP_OFF_OWNER, std.bytes.load_u64_le(owner, 0u64))
+    std.bytes.store_u64_le_slice(mut hdr_out, SP_OFF_OWNER + 8u64, std.bytes.load_u64_le(owner, 8u64))
+    std.bytes.store_u64_le_slice(mut hdr_out, SP_OFF_OWNER + 16u64, std.bytes.load_u64_le(owner, 16u64))
+    std.bytes.store_u64_le_slice(mut hdr_out, SP_OFF_OWNER + 24u64, std.bytes.load_u64_le(owner, 24u64))
+
+    hdr_out[SP_OFF_EXEC] = executable
+    std.bytes.store_u64_le_slice(mut hdr_out, SP_OFF_RENT, rent_epoch)
+    std.bytes.store_u32_le_slice(mut hdr_out, SP_OFF_DLEN, data_len)
+}
+
+/// Appends one spill record (`117` bytes + `data`) directly into `dst` with a single header memcpy.
+@inline(always)
+priv fn push_spill_record(
+    mut dst: Vec<u8>,
+    label: u64,
+    write_version: u64,
+    file_seq: u64,
+    byte_offset: u64,
+    pubkey: [u8],
+    lamports: u64,
+    owner: [u8],
+    executable: u8,
+    rent_epoch: u64,
+    data: [u8],
+) {
+    let hdr: [u8; 117] = [0u8; 117]
+    encode_spill_header_into(
+        mut hdr,
+        label,
+        write_version,
+        file_seq,
+        byte_offset,
+        pubkey,
+        lamports,
+        owner,
+        executable,
+        rent_epoch,
+        data.len().to_u32(),
+    )
+    dst.push_bytes(hdr)
+    if !data.is_empty() {
+        dst.push_bytes(data)
+    }
+}
+
+/// Inspects Linux `/proc/self/limits` soft `Max open files` to choose a safe open-FD cap:
+/// uses all `desired` FDs (100% cache hit rate, zero LRU evictions) when at least 1,024 spare FDs
+/// remain for server sockets/stores; otherwise falls back cleanly to `<= fallback_cap`.
+priv fn detect_safe_spill_fd_cap(desired: u64, fallback_cap: u64) -> u64 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/self/limits")? } catch { _ => return fallback_cap }
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = pos
+        while end < n && bytes[end] != '\n' { end += 1u64 }
+        let line = text[pos..end]
+        if line.starts_with("Max open files") {
+            let p: u64 = 14u64
+            while p < line.len() && (line.byte(p) == ' ' || line.byte(p) == '\t') { p += 1u64 }
+            if p < line.len() && line[p..].starts_with("unlimited") {
+                return desired
+            }
+            let soft: u64 = 0u64
+            let saw_digit = false
+            while p < line.len() && line.byte(p) >= '0' && line.byte(p) <= '9' {
+                saw_digit = true
+                let d = (line.byte(p) - '0').to_u64()
+                if soft <= (std.u64.MAX - d) / 10u64 {
+                    soft = soft * 10u64 + d
+                }
+                p += 1u64
+            }
+            if !saw_digit {
+                return fallback_cap
+            }
+            if soft >= desired + 1024u64 {
+                return desired
+            }
+            let quarter = soft / 4u64
+            let safe_cap = if quarter < fallback_cap { quarter } else { fallback_cap }
+            return if safe_cap < 32u64 { 32u64 } else { safe_cap }
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    fallback_cap
+}
+
+// ============================================================================
+// Bounded-FD LRU Cache for Temp Spill Files (Never Hits EMFILE)
+// ============================================================================
+
+linear struct SpillFdCache {
+    dir: str
+    is_layer: bool
+    compress_lz4: bool
+    num_shards: u64
+    max_open: u64
+    fds: Vec<std.os.Fd>
+    slot_shard: Vec<u64>
+    slot_tick: Vec<u64>
+    shard_to_slot: Vec<u64>
+    shard_created: Vec<bool>
+    shard_bytes: Vec<u64>
+    shard_raw_bytes: Vec<u64>
+    total_bytes: u64
+    tick: u64
+    lz4_scratch: Vec<u8>
+}
+
+fn SpillFdCache.new(dir: str, num_shards: u64, max_open: u64, is_layer: bool) -> SpillFdCache {
+    SpillFdCache.with_compression(dir, num_shards, max_open, is_layer, false)
+}
+
+fn SpillFdCache.new_compressed(dir: str, num_shards: u64, max_open: u64, is_layer: bool) -> SpillFdCache {
+    SpillFdCache.with_compression(dir, num_shards, max_open, is_layer, true)
+}
+
+priv fn SpillFdCache.with_compression(
+    dir: str,
+    num_shards: u64,
+    max_open: u64,
+    is_layer: bool,
+    compress_lz4: bool,
+) -> SpillFdCache {
+    let eff_max = if max_open == 0u64 { 1u64 } else { max_open }
+    let scratch: Vec<u8> = if compress_lz4 { Vec.with_capacity_u8(540_672u64) } else { [] }
+    SpillFdCache {
+        dir: dir.clone(),
+        is_layer,
+        compress_lz4,
+        num_shards,
+        max_open: eff_max,
+        fds: Vec.new_linear<std.os.Fd>(),
+        slot_shard: Vec.with_capacity(eff_max),
+        slot_tick: Vec.with_capacity(eff_max),
+        shard_to_slot: Vec.filled<u64>(num_shards, NO_FD_SLOT),
+        shard_created: Vec.filled<bool>(num_shards, false),
+        shard_bytes: Vec.filled<u64>(num_shards, 0u64),
+        shard_raw_bytes: Vec.filled<u64>(num_shards, 0u64),
+        total_bytes: 0u64,
+        tick: 0u64,
+        lz4_scratch: move scratch,
+    }
+}
+
+priv fn SpillFdCache.path_for(c: SpillFdCache, shard: u64) -> str {
+    if c.is_layer {
+        layer_spill_path(c.dir, shard)
+    } else {
+        acct_spill_path(c.dir, shard)
+    }
+}
+
+priv fn SpillFdCache.evict_lru(mut c: SpillFdCache) needs { std.sys.Fs } {
+    let n = c.fds.len_linear()
+    if n == 0u64 {
+        return
+    }
+    let victim: u64 = 0u64
+    let best_tick: u64 = c.slot_tick[0]
+    for i in 1u64..n {
+        if c.slot_tick[i] < best_tick {
+            best_tick = c.slot_tick[i]
+            victim = i
+        }
+    }
+    let victim_shard = c.slot_shard[victim]
+    let last = n - 1u64
+    let evicted: Option<std.os.Fd> = try {
+        Option.Some(c.fds.swap_remove(victim)?)
+    } catch {
+        std.NotFound => Option.None
+    }
+    match move evicted {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {},
+    }
+    c.shard_to_slot[victim_shard] = NO_FD_SLOT
+    if victim != last {
+        let moved_shard = c.slot_shard[last]
+        c.slot_shard[victim] = moved_shard
+        c.slot_tick[victim] = c.slot_tick[last]
+        c.shard_to_slot[moved_shard] = victim
+    }
+    let _ = c.slot_shard.try_pop()
+    let _ = c.slot_tick.try_pop()
+}
+
+priv fn SpillFdCache.ensure_open(mut c: SpillFdCache, shard: u64) -> u64 needs { std.sys.Fs } fails { SnapshotError } {
+    c.tick += 1u64
+    let existing = c.shard_to_slot[shard]
+    if existing != NO_FD_SLOT {
+        c.slot_tick[existing] = c.tick
+        return existing
+    }
+    if c.fds.len_linear() >= c.max_open {
+        c.evict_lru()
+    }
+    let path = c.path_for(shard)
+    let fd: std.os.Fd = match (try std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)) {
+        .Ok(f) => move f,
+        .Err(e) => {
+            // Dynamic EMFILE backoff: evict LRU slots, shrink `max_open`, and retry once.
+            if (e.kind is std.sys.IoKind.Other { code } && code == ERRNO_EMFILE) && c.fds.len_linear() > 16u64 {
+                let to_evict = if c.fds.len_linear() > 32u64 { 16u64 } else { c.fds.len_linear() / 2u64 }
+                for _ in 0u64..to_evict {
+                    c.evict_lru()
+                }
+                c.max_open = if c.fds.len_linear() > 0u64 { c.fds.len_linear() } else { 1u64 }
+                std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow) catch {
+                    e2 => fail io_to_snapshot_error("open spill file", e2)
+                }
+            } else {
+                fail io_to_snapshot_error("open spill file", e)
+            }
+        }
+    }
+    if !c.shard_created[shard] {
+        std.sys.Fs.truncate(fd, 0u64) catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                fail io_to_snapshot_error("truncate spill file", e)
+            }
+        }
+        if c.compress_lz4 {
+            write_all_at(fd, 0u64, ACCT_SPILL_LZ4_MAGIC) catch {
+                e => {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail e
+                }
+            }
+            c.shard_bytes[shard] = 8u64
+            c.total_bytes += 8u64
+        }
+        c.shard_created[shard] = true
+    }
+    let slot = c.fds.len_linear()
+    c.fds.push_linear(move fd)
+    c.slot_shard.push(shard)
+    c.slot_tick.push(c.tick)
+    c.shard_to_slot[shard] = slot
+    slot
+}
+
+fn SpillFdCache.append_shard(
+    mut c: SpillFdCache,
+    shard: u64,
+    data: [u8],
+) needs { std.sys.Fs } fails { SnapshotError } {
+    if data.is_empty() {
+        return
+    }
+    let slot = c.ensure_open(shard)?
+    let off = c.shard_bytes[shard]
+    if !c.compress_lz4 {
+        let fds_view = c.fds.view_linear()
+        write_all_at(fds_view[slot], off, data)?
+        c.shard_bytes[shard] = off + data.len()
+        c.shard_raw_bytes[shard] += data.len()
+        c.total_bytes += data.len()
+        return
+    }
+
+    c.lz4_scratch.clear()
+    let fh: [u8; 5] = [SPILL_FRAME_LZ4, 0u8, 0u8, 0u8, 0u8]
+    c.lz4_scratch.push_bytes(fh)
+    pack.lz4_compress_prepended_into(data, mut c.lz4_scratch)
+    let comp_len = c.lz4_scratch.len() - SPILL_FRAME_HDR_LEN
+    let fds_view = c.fds.view_linear()
+    if comp_len < data.len() {
+        let cl32 = comp_len.to_u32()
+        c.lz4_scratch[1] = (cl32 & 0xffu32).to_u8()
+        c.lz4_scratch[2] = ((cl32 >> 8u32) & 0xffu32).to_u8()
+        c.lz4_scratch[3] = ((cl32 >> 16u32) & 0xffu32).to_u8()
+        c.lz4_scratch[4] = ((cl32 >> 24u32) & 0xffu32).to_u8()
+        write_all_at(fds_view[slot], off, c.lz4_scratch.view_of())?
+        let written = c.lz4_scratch.len()
+        c.shard_bytes[shard] = off + written
+        c.total_bytes += written
+    } else {
+        c.lz4_scratch.clear()
+        let rh: [u8; 5] = [SPILL_FRAME_RAW, 0u8, 0u8, 0u8, 0u8]
+        std.bytes.store_u32_le_slice(mut rh, 1u64, data.len().to_u32())
+        c.lz4_scratch.push_bytes(rh)
+        c.lz4_scratch.push_bytes(data)
+        write_all_at(fds_view[slot], off, c.lz4_scratch.view_of())?
+        let written = c.lz4_scratch.len()
+        c.shard_bytes[shard] = off + written
+        c.total_bytes += written
+    }
+    c.shard_raw_bytes[shard] += data.len()
+}
+
+fn SpillFdCache.append_shard_pair(
+    mut c: SpillFdCache,
+    shard: u64,
+    hdr: [u8],
+    payload: [u8],
+) needs { std.sys.Fs } fails { SnapshotError } {
+    let slot = c.ensure_open(shard)?
+    let off = c.shard_bytes[shard]
+    let fds_view = c.fds.view_linear()
+    let added = hdr.len() + payload.len()
+    if !c.compress_lz4 {
+        write_all_at(fds_view[slot], off, hdr)?
+        let next_off = off + hdr.len()
+        if !payload.is_empty() {
+            write_all_at(fds_view[slot], next_off, payload)?
+        }
+        c.shard_bytes[shard] = off + added
+        c.shard_raw_bytes[shard] += added
+        c.total_bytes += added
+        return
+    }
+
+    // Large single-account bypass (> 512 KiB): emit one zero-copy raw frame without growing `lz4_scratch`.
+    let rh: [u8; 5] = [SPILL_FRAME_RAW, 0u8, 0u8, 0u8, 0u8]
+    std.bytes.store_u32_le_slice(mut rh, 1u64, added.to_u32())
+    write_all_at(fds_view[slot], off, rh)?
+    let hdr_off = off + SPILL_FRAME_HDR_LEN
+    write_all_at(fds_view[slot], hdr_off, hdr)?
+    if !payload.is_empty() {
+        write_all_at(fds_view[slot], hdr_off + hdr.len(), payload)?
+    }
+    let written = SPILL_FRAME_HDR_LEN + added
+    c.shard_bytes[shard] = off + written
+    c.shard_raw_bytes[shard] += added
+    c.total_bytes += written
+}
+
+/// Closes all open spill FDs and returns `(shard_disk_bytes, shard_raw_bytes, total_disk_bytes)`.
+fn SpillFdCache.close_into_full_stats(move c: SpillFdCache) -> (Vec<u64>, Vec<u64>, u64) needs { std.sys.Fs } {
+    let SpillFdCache {
+        dir: _,
+        is_layer: _,
+        compress_lz4: _,
+        num_shards: _,
+        max_open: _,
+        fds,
+        slot_shard: _,
+        slot_tick: _,
+        shard_to_slot: _,
+        shard_created: _,
+        shard_bytes,
+        shard_raw_bytes,
+        total_bytes,
+        tick: _,
+        lz4_scratch: _,
+    } = move c
+    fds.drain_with { move fd => std.sys.Fs.close_quiet(move fd) }
+    (move shard_bytes, move shard_raw_bytes, total_bytes)
+}
+
+/// Closes all open spill FDs and returns `(shard_bytes_vec, total_bytes)`.
+fn SpillFdCache.close_into_stats(move c: SpillFdCache) -> (Vec<u64>, u64) needs { std.sys.Fs } {
+    let (shard_bytes, _raw, total_bytes) = c.close_into_full_stats()
+    (move shard_bytes, total_bytes)
+}
+
+priv fn SpillFdCache.close_quiet(move c: SpillFdCache) needs { std.sys.Fs } {
+    let _ = c.close_into_stats()
+}
+
+// ============================================================================
+// Zero-Allocation AppendVec Scanner (Direct Slice Scan + Bounded Straddle Tail)
+// ============================================================================
+
+struct ZeroAllocAvScanner {
+    file_offset: u64
+    records_parsed: u64
+    stopped_zero: bool
+    tail: Vec<u8>
+}
+
+fn ZeroAllocAvScanner.new() -> ZeroAllocAvScanner {
+    ZeroAllocAvScanner {
+        file_offset: 0u64,
+        records_parsed: 0u64,
+        stopped_zero: false,
+        tail: [],
+    }
+}
+
+fn ZeroAllocAvScanner.reset(mut s: ZeroAllocAvScanner) {
+    s.file_offset = 0u64
+    s.stopped_zero = false
+    if s.tail.cap() > AV_TAIL_SHRINK_THRESHOLD {
+        s.tail = []
+    } else {
+        s.tail.clear()
+    }
+}
+
+priv fn bytes32_slice_is_zero(buf: [u8], off: u64) -> bool {
+    // Compare four u64 words for fast zero check.
+    std.bytes.load_u64_le(buf, off) == 0u64
+        && std.bytes.load_u64_le(buf, off + 8u64) == 0u64
+        && std.bytes.load_u64_le(buf, off + 16u64) == 0u64
+        && std.bytes.load_u64_le(buf, off + 24u64) == 0u64
+}
+
+/// Decodes raw 136-byte AppendVec header at `buf[off..off+136]` without constructing `Key` copies.
+/// Returns `0` for valid record, `1` for zero-padding, `2` for invalid record.
+priv fn inspect_av_header_raw(buf: [u8], off: u64) -> (u8, u64, u64, u64, u64, u8) {
+    let wv = std.bytes.load_u64_le(buf, off + OFF_WRITE_VERSION)
+    let data_len = std.bytes.load_u64_le(buf, off + OFF_DATA_LEN)
+    let lamports = std.bytes.load_u64_le(buf, off + OFF_LAMPORTS)
+    let raw_rent = std.bytes.load_u64_le(buf, off + OFF_RENT_EPOCH)
+    let exec_byte = buf[off + OFF_EXECUTABLE]
+
+    if lamports == 0u64
+        && data_len == 0u64
+        && exec_byte == 0u8
+        && raw_rent == 0u64
+        && bytes32_slice_is_zero(buf, off + OFF_PUBKEY)
+        && bytes32_slice_is_zero(buf, off + OFF_OWNER)
+    {
+        return (1u8, 0u64, 0u64, 0u64, 0u64, 0u8)
+    }
+
+    if data_len > codec.MAX_ACCOUNT_DATA_LEN || exec_byte > 1u8 {
+        return (2u8, 0u64, 0u64, 0u64, 0u64, 0u8)
+    }
+
+    (0u8, wv, data_len, lamports, codec.normalize_rent_epoch(raw_rent), exec_byte)
+}
+
+/// Scans `chunk` directly without per-account allocations, invoking `emit` for every complete record:
+/// `emit(rec_offset, write_version, pubkey_32, lamports, owner_32, exec_u8, rent_epoch, data_slice)`.
+fn ZeroAllocAvScanner.push_chunk(
+    mut s: ZeroAllocAvScanner,
+    chunk: [u8],
+    emit: (u64, u64, [u8], u64, [u8], u8, u64, [u8]) -> () fails E,
+) fails { SnapshotError, E } {
+    if s.stopped_zero || chunk.is_empty() {
+        return
+    }
+
+    let cpos: u64 = 0u64
+    let clen: u64 = chunk.len()
+
+    // Slow path: complete a single straddling record buffered in `s.tail`.
+    if !s.tail.is_empty() {
+        // First ensure we have the 136-byte header.
+        if s.tail.len() < STORE_META_OVERHEAD {
+            let need = STORE_META_OVERHEAD - s.tail.len()
+            let take = if clen < need { clen } else { need }
+            s.tail.push_bytes(chunk[0u64..take])
+            cpos = take
+            if s.tail.len() < STORE_META_OVERHEAD {
+                return
+            }
+        }
+
+        let (kind, wv, data_len, lamports, rent_epoch, exec_byte) = inspect_av_header_raw(s.tail.view_of(), 0u64)
+        if kind == 1u8 {
+            s.stopped_zero = true
+            s.tail.clear()
+            return
+        }
+        if kind == 2u8 {
+            fail SnapshotError.BadAppendVec {
+                msg: "invalid AppendVec header at byte offset ${s.file_offset}"
+            }
+        }
+
+        let stored_size = calculate_stored_size(data_len)
+        if s.tail.len() < stored_size {
+            let need = stored_size - s.tail.len()
+            let rem = clen - cpos
+            let take = if rem < need { rem } else { need }
+            if take > 0u64 {
+                s.tail.push_bytes(chunk[cpos..(cpos + take)])
+                cpos += take
+            }
+            if s.tail.len() < stored_size {
+                return
+            }
+        }
+
+        let tv = s.tail.view_of()
+        let pk_slice = tv[OFF_PUBKEY..(OFF_PUBKEY + 32u64)]
+        let owner_slice = tv[OFF_OWNER..(OFF_OWNER + 32u64)]
+        let data_slice = tv[STORE_META_OVERHEAD..(STORE_META_OVERHEAD + data_len)]
+        emit(s.file_offset, wv, pk_slice, lamports, owner_slice, exec_byte, rent_epoch, data_slice)?
+        s.records_parsed += 1u64
+        s.file_offset += stored_size
+
+        // In case tail had extra bytes beyond stored_size (should not happen, but handle cleanly).
+        if s.tail.len() > stored_size {
+            let extra = s.tail.len() - stored_size
+            let next_tail: Vec<u8> = Vec.with_capacity_u8(extra)
+            next_tail.push_bytes(s.tail.view_of()[stored_size..])
+            s.tail = move next_tail
+        } else if s.tail.cap() > AV_TAIL_SHRINK_THRESHOLD {
+            s.tail = []
+        } else {
+            s.tail.clear()
+        }
+    }
+
+    // Zero-copy fast path directly over `chunk[cpos..clen]`.
+    while clen - cpos >= STORE_META_OVERHEAD {
+        let (kind, wv, data_len, lamports, rent_epoch, exec_byte) = inspect_av_header_raw(chunk, cpos)
+        if kind == 1u8 {
+            s.stopped_zero = true
+            return
+        }
+        if kind == 2u8 {
+            let at = s.file_offset
+            fail SnapshotError.BadAppendVec {
+                msg: "invalid AppendVec header at byte offset $at"
+            }
+        }
+        let stored_size = calculate_stored_size(data_len)
+        if clen - cpos < stored_size {
+            break
+        }
+        let rec_off = s.file_offset
+        let pk_slice = chunk[(cpos + OFF_PUBKEY)..(cpos + OFF_PUBKEY + 32u64)]
+        let owner_slice = chunk[(cpos + OFF_OWNER)..(cpos + OFF_OWNER + 32u64)]
+        let data_start = cpos + STORE_META_OVERHEAD
+        let data_slice = chunk[data_start..(data_start + data_len)]
+        emit(rec_off, wv, pk_slice, lamports, owner_slice, exec_byte, rent_epoch, data_slice)?
+        s.records_parsed += 1u64
+        s.file_offset += stored_size
+        cpos += stored_size
+    }
+
+    if cpos < clen {
+        s.tail.push_bytes(chunk[cpos..clen])
+    }
+}
+
+/// Finalizes one AppendVec entry at tar EOF, validating any unpadded final record or zero tail.
+fn ZeroAllocAvScanner.finish_entry(
+    mut s: ZeroAllocAvScanner,
+    emit: (u64, u64, [u8], u64, [u8], u8, u64, [u8]) -> () fails E,
+) fails { SnapshotError, E } {
+    if s.stopped_zero || s.tail.is_empty() {
+        s.reset()
+        return
+    }
+    let total = s.tail.len()
+    let tv = s.tail.view_of()
+    if total < STORE_META_OVERHEAD {
+        if slice_is_all_zero(tv) {
+            s.reset()
+            return
+        }
+        fail SnapshotError.BadAppendVec {
+            msg: "truncated AppendVec header ($total bytes) at byte offset ${s.file_offset}"
+        }
+    }
+
+    let (kind, wv, data_len, lamports, rent_epoch, exec_byte) = inspect_av_header_raw(tv, 0u64)
+    if kind == 1u8 {
+        s.reset()
+        return
+    }
+    if kind == 2u8 {
+        fail SnapshotError.BadAppendVec {
+            msg: "invalid AppendVec header at EOF byte offset ${s.file_offset}"
+        }
+    }
+
+    let data_start = STORE_META_OVERHEAD
+    if total - data_start < data_len {
+        fail SnapshotError.BadAppendVec {
+            msg: "truncated AppendVec payload at byte offset ${s.file_offset}: need $data_len, have ${total - data_start}"
+        }
+    }
+    let data_end = data_start + data_len
+    if data_end < total && !slice_is_all_zero(tv[data_end..total]) {
+        fail SnapshotError.BadAppendVec {
+            msg: "non-zero trailing alignment bytes in AppendVec at byte offset ${s.file_offset + data_end}"
+        }
+    }
+
+    let pk_slice = tv[OFF_PUBKEY..(OFF_PUBKEY + 32u64)]
+    let owner_slice = tv[OFF_OWNER..(OFF_OWNER + 32u64)]
+    let data_slice = tv[data_start..data_end]
+    emit(s.file_offset, wv, pk_slice, lamports, owner_slice, exec_byte, rent_epoch, data_slice)?
+    s.records_parsed += 1u64
+    s.file_offset += total
+    s.reset()
+}
+
+// ============================================================================
+// Streaming File -> Decompress -> Unpacked Tar Chunk Pump (ZERO Whole-File RAM Read!)
+// ============================================================================
+
+/// Enforces both caller's `max_unpacked_bytes` AND the 128x zip-bomb expansion-ratio guard
+/// above `STREAM_MIN_UNPACK_ALLOWANCE` (64 MiB), preventing tiny hostile compressed archives
+/// from expanding into multi-gigabyte disk spills.
+priv fn effective_stream_unpack_limit(compressed_len: u64, max_unpacked: u64) -> u64 {
+    let ratio_cap: u64 = if compressed_len > std.u64.MAX / MAX_ARCHIVE_EXPANSION_RATIO {
+        std.u64.MAX
+    } else {
+        compressed_len * MAX_ARCHIVE_EXPANSION_RATIO
+    }
+    let allowed: u64 = if ratio_cap > STREAM_MIN_UNPACK_ALLOWANCE { ratio_cap } else { STREAM_MIN_UNPACK_ALLOWANCE }
+    if allowed < max_unpacked { allowed } else { max_unpacked }
+}
+
+priv fn map_std_zstd_error(err: std.compress.zstd.Error, limit: u64) -> SnapshotError {
+    match err {
+        .BadMagic => SnapshotError.CorruptArchive { msg: "invalid zstd magic" }
+        .Corrupt => SnapshotError.CorruptArchive { msg: "corrupt zstd frame" }
+        .OutputTooLarge => SnapshotError.CorruptArchive { msg: "decompressed zstd archive exceeded output limit $limit" }
+        .UnsupportedDict => SnapshotError.CorruptArchive { msg: "zstd dictionary required" }
+        .DictMismatch => SnapshotError.CorruptArchive { msg: "zstd dictionary mismatch" }
+        .WindowTooLarge => SnapshotError.CorruptArchive { msg: "zstd window exceeds snapshot limit" }
+        .ChecksumMismatch => SnapshotError.CorruptArchive { msg: "zstd content checksum mismatch" }
+        .Truncated => SnapshotError.CorruptArchive { msg: "truncated compressed or tar archive stream" }
+    }
+}
+
+/// Streams a snapshot archive directly from disk in `read_chunk_bytes` chunks (no whole-file read,
+/// no 4 GiB cap), decompressing zero-copy via `std.compress.zstd.Decoder` (`step` + `take_pending`)
+/// and enforcing the 128x zip-bomb expansion guard before delivering each slice to `on_chunk`.
+fn stream_archive_file_chunks(
+    archive_path: str,
+    read_chunk_bytes: u64,
+    decode_buf_bytes: u64,
+    max_unpacked_bytes: u64,
+    on_chunk: ([u8]) -> () fails E,
+) needs { std.sys.Fs } fails { SnapshotError, E } {
+    let fd: std.os.Fd = std.sys.Fs.open(archive_path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        e => fail io_to_snapshot_error("open snapshot archive", e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = std.sys.Fs.stat_fd(fd) catch {
+        e => fail io_to_snapshot_error("stat snapshot archive", e)
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail SnapshotError.CorruptArchive { msg: "snapshot archive path is not a regular file: $archive_path" }
+    }
+    let file_len = st.len
+    if file_len == 0u64 {
+        fail SnapshotError.CorruptArchive { msg: "empty snapshot archive" }
+    }
+
+    let eff_read = if read_chunk_bytes < 4096u64 { 4096u64 } else { read_chunk_bytes }
+    let eff_dec = if decode_buf_bytes < 65_536u64 { 65_536u64 } else { decode_buf_bytes }
+    let in_buf = std.bytes.Bytes.with_capacity(if file_len < eff_read { file_len } else { eff_read })
+
+    let first_want = if file_len < eff_read { file_len } else { eff_read }
+    let first_n = read_chunk_at(fd, 0u64, first_want, mut in_buf)?
+    if first_n == 0u64 {
+        fail SnapshotError.CorruptArchive { msg: "empty snapshot archive" }
+    }
+    let kind = detect_archive_compression(in_buf.view_of())?
+    let eff_max = effective_stream_unpack_limit(file_len, max_unpacked_bytes)
+
+    let total_unpacked: u64 = 0u64
+
+    match kind {
+        .Zstd => {
+            let zstd_win = effective_zstd_window(eff_max)
+            let opts = std.compress.zstd.DecodeOptions.strict_window(eff_max, zstd_win)
+            let dec = std.compress.zstd.Decoder.with_options(opts)
+            let file_off: u64 = 0u64
+            let have_first = true
+
+            while file_off < file_len {
+                let chunk_len: u64 = if have_first {
+                    have_first = false
+                    first_n
+                } else {
+                    let want = if file_len - file_off > eff_read { eff_read } else { file_len - file_off }
+                    let n = read_chunk_at(fd, file_off, want, mut in_buf)?
+                    if n == 0u64 { break }
+                    n
+                }
+                let sub = in_buf.view_of()[0u64..chunk_len]
+                let sub_pos: u64 = 0u64
+                while sub_pos < chunk_len {
+                    let consumed = dec.step(sub[sub_pos..chunk_len]) catch {
+                        err => fail map_std_zstd_error(err, eff_max)
+                    }
+                    let produced_any = false
+                    loop {
+                        let avail = dec.take_pending(eff_dec) catch {
+                            err => fail map_std_zstd_error(err, eff_max)
+                        }
+                        if avail.is_empty() {
+                            break
+                        }
+                        produced_any = true
+                        total_unpacked = std.u64.saturating_add(total_unpacked, avail.len())
+                        if total_unpacked > eff_max {
+                            fail SnapshotError.CorruptArchive {
+                                msg: "decompressed zstd archive exceeded output limit $eff_max"
+                            }
+                        }
+                        on_chunk(avail)?
+                    }
+                    if consumed == 0u64 && !produced_any {
+                        fail SnapshotError.CorruptArchive { msg: "zstd stream decoder made no progress" }
+                    }
+                    sub_pos += consumed
+                }
+                file_off += chunk_len
+            }
+
+            let tail: Vec<u8> = []
+            let _ = dec.finish_reuse(mut tail) catch {
+                err => fail map_std_zstd_error(err, eff_max)
+            }
+            if !tail.is_empty() {
+                total_unpacked = std.u64.saturating_add(total_unpacked, tail.len())
+                if total_unpacked > eff_max {
+                    fail SnapshotError.CorruptArchive {
+                        msg: "decompressed zstd archive exceeded output limit $eff_max"
+                    }
+                }
+                on_chunk(tail.view_of())?
+            }
+        }
+        .Bzip2 => {
+            let bz2_cap = effective_bzip2_limit(eff_max)
+            if file_len > bz2_cap {
+                fail SnapshotError.CorruptArchive { msg: "bzip2 snapshot archive exceeds supported bound $bz2_cap" }
+            }
+            let all_bz2: Vec<u8> = Vec.with_capacity_u8(file_len)
+            all_bz2.push_bytes(in_buf.view_of()[0u64..first_n])
+            let file_off = first_n
+            while file_off < file_len {
+                let want = if file_len - file_off > eff_read { eff_read } else { file_len - file_off }
+                let n = read_chunk_at(fd, file_off, want, mut in_buf)?
+                if n == 0u64 { break }
+                all_bz2.push_bytes(in_buf.view_of()[0u64..n])
+                file_off += n
+            }
+            let unpacked = pack.bzip2_decompress(all_bz2.view_of(), bz2_cap) catch {
+                err => fail map_pack_error(err)
+            }
+            if unpacked.len() > bz2_cap {
+                fail SnapshotError.CorruptArchive { msg: "decompressed bzip2 archive exceeded output limit $bz2_cap" }
+            }
+            let pos: u64 = 0u64
+            let total = unpacked.len()
+            while pos < total {
+                let end = if total - pos > eff_dec { pos + eff_dec } else { total }
+                on_chunk(unpacked.view_of()[pos..end])?
+                pos = end
+            }
+        }
+        .RawTar => {
+            if file_len > max_unpacked_bytes {
+                fail SnapshotError.CorruptArchive { msg: "raw tar archive exceeds maximum size $max_unpacked_bytes" }
+            }
+            let file_off: u64 = 0u64
+            let have_first = true
+            while file_off < file_len {
+                let chunk_len: u64 = if have_first {
+                    have_first = false
+                    first_n
+                } else {
+                    let want = if file_len - file_off > eff_read { eff_read } else { file_len - file_off }
+                    let n = read_chunk_at(fd, file_off, want, mut in_buf)?
+                    if n == 0u64 { break }
+                    n
+                }
+                on_chunk(in_buf.view_of()[0u64..chunk_len])?
+                file_off += chunk_len
+            }
+        }
+    }
+}
+
+fn check_trailing_tar_pad(rem: [u8], mut trailing_after_eof: u64) fails { SnapshotError } {
+    if !slice_is_all_zero(rem) {
+        fail SnapshotError.CorruptArchive { msg: "non-zero trailing bytes after tar EOF" }
+    }
+    trailing_after_eof = std.u64.saturating_add(trailing_after_eof, rem.len())
+    if trailing_after_eof > MAX_TRAILING_TAR_PAD_BYTES {
+        fail SnapshotError.CorruptArchive { msg: "excessive trailing padding after tar EOF" }
+    }
+}
+
+// ============================================================================
+// Flat Zero-Alloc Spill Record Index, Sort, and Bounded-RAM External Merge-Sort
+// ============================================================================
+
+/// Compact 48-byte flat index entry pointing into a shard's contiguous spill byte buffer.
+/// Zero heap pointers; `key_p8` gives single-instruction fast-path key comparison.
+@derive(Copy)
+priv struct SpillRecIdx {
+    key_p8: u64
+    off: u64
+    label: u64
+    wv: u64
+    file_seq: u64
+    byte_off: u64
+}
+
+priv fn parse_spill_indices(raw: [u8], mut out: Vec<SpillRecIdx>) fails { SnapshotError } {
+    out.clear()
+    let total = raw.len()
+    let off: u64 = 0u64
+    while off < total {
+        if total - off < ACCT_SPILL_HDR_LEN {
+            fail SnapshotError.CorruptArchive { msg: "truncated account spill record header at offset $off" }
+        }
+        let label = std.bytes.load_u64_le(raw, off + SP_OFF_LABEL)
+        let wv = std.bytes.load_u64_le(raw, off + SP_OFF_WV)
+        let file_seq = std.bytes.load_u64_le(raw, off + SP_OFF_FSEQ)
+        let byte_off = std.bytes.load_u64_le(raw, off + SP_OFF_BOFF)
+        let key_p8 = std.bytes.load_u64_be(raw, off + SP_OFF_KEY)
+        let dlen = std.bytes.load_u32_le(raw, off + SP_OFF_DLEN).to_u64()
+        if dlen > codec.MAX_ACCOUNT_DATA_LEN {
+            fail SnapshotError.CorruptArchive { msg: "corrupt account spill data_len $dlen" }
+        }
+        let rec_len = ACCT_SPILL_HDR_LEN + dlen
+        if total - off < rec_len {
+            fail SnapshotError.CorruptArchive { msg: "truncated account spill record payload at offset $off" }
+        }
+        out.push(SpillRecIdx {
+            key_p8,
+            off,
+            label,
+            wv,
+            file_seq,
+            byte_off,
+        })
+        off += rec_len
+    }
+}
+
+priv fn cmp_raw_key32(raw_a: [u8], off_a: u64, raw_b: [u8], off_b: u64) -> Ordering {
+    // Compare 8 bytes at a time in big-endian order (4 x u64 comparisons).
+    let a0 = std.bytes.load_u64_be(raw_a, off_a)
+    let b0 = std.bytes.load_u64_be(raw_b, off_b)
+    if a0 < b0 { return Ordering.Less }
+    if a0 > b0 { return Ordering.Greater }
+    let a1 = std.bytes.load_u64_be(raw_a, off_a + 8u64)
+    let b1 = std.bytes.load_u64_be(raw_b, off_b + 8u64)
+    if a1 < b1 { return Ordering.Less }
+    if a1 > b1 { return Ordering.Greater }
+    let a2 = std.bytes.load_u64_be(raw_a, off_a + 16u64)
+    let b2 = std.bytes.load_u64_be(raw_b, off_b + 16u64)
+    if a2 < b2 { return Ordering.Less }
+    if a2 > b2 { return Ordering.Greater }
+    let a3 = std.bytes.load_u64_be(raw_a, off_a + 24u64)
+    let b3 = std.bytes.load_u64_be(raw_b, off_b + 24u64)
+    if a3 < b3 { return Ordering.Less }
+    if a3 > b3 { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn raw_key32_eq_key(raw: [u8], off: u64, key: codec.Key) -> bool {
+    std.bytes.load_u64_le(raw, off) == std.bytes.load_u64_le(key.bytes, 0u64)
+        && std.bytes.load_u64_le(raw, off + 8u64) == std.bytes.load_u64_le(key.bytes, 8u64)
+        && std.bytes.load_u64_le(raw, off + 16u64) == std.bytes.load_u64_le(key.bytes, 16u64)
+        && std.bytes.load_u64_le(raw, off + 24u64) == std.bytes.load_u64_le(key.bytes, 24u64)
+}
+
+/// Sorts `indices` ascending by 32-byte key (`key_p8` fast path first), and for equal keys
+/// DESC by `(label, write_version, file_seq, byte_offset)` so index 0 of each key group is the exact winner.
+priv fn sort_spill_indices(raw: [u8], mut indices: Vec<SpillRecIdx>) {
+    indices.sort_unstable_by { a, b =>
+        if a.key_p8 < b.key_p8 { return Ordering.Less }
+        if a.key_p8 > b.key_p8 { return Ordering.Greater }
+        let ka = a.off + SP_OFF_KEY
+        let kb = b.off + SP_OFF_KEY
+        let a1 = std.bytes.load_u64_be(raw, ka + 8u64)
+        let b1 = std.bytes.load_u64_be(raw, kb + 8u64)
+        if a1 < b1 { return Ordering.Less }
+        if a1 > b1 { return Ordering.Greater }
+        let a2 = std.bytes.load_u64_be(raw, ka + 16u64)
+        let b2 = std.bytes.load_u64_be(raw, kb + 16u64)
+        if a2 < b2 { return Ordering.Less }
+        if a2 > b2 { return Ordering.Greater }
+        let a3 = std.bytes.load_u64_be(raw, ka + 24u64)
+        let b3 = std.bytes.load_u64_be(raw, kb + 24u64)
+        if a3 < b3 { return Ordering.Less }
+        if a3 > b3 { return Ordering.Greater }
+
+        if a.label != b.label {
+            return if a.label > b.label { Ordering.Less } else { Ordering.Greater }
+        }
+        if a.wv != b.wv {
+            return if a.wv > b.wv { Ordering.Less } else { Ordering.Greater }
+        }
+        if a.file_seq != b.file_seq {
+            return if a.file_seq > b.file_seq { Ordering.Less } else { Ordering.Greater }
+        }
+        if a.byte_off != b.byte_off {
+            return if a.byte_off > b.byte_off { Ordering.Less } else { Ordering.Greater }
+        }
+        Ordering.Equal
+    }
+}
+
+priv fn meta_beats(
+    a_label: u64,
+    a_wv: u64,
+    a_seq: u64,
+    a_off: u64,
+    b_label: u64,
+    b_wv: u64,
+    b_seq: u64,
+    b_off: u64,
+) -> bool {
+    if a_label != b_label { return a_label > b_label }
+    if a_wv != b_wv { return a_wv > b_wv }
+    if a_seq != b_seq { return a_seq > b_seq }
+    a_off >= b_off
+}
+
+/// Buffered sequential reader for one sorted external spill run during k-way merge.
+priv linear struct RunStreamReader {
+    fd: std.os.Fd
+    file_len: u64
+    file_off: u64
+    buf: Vec<u8>
+    pos: u64
+    cur_valid: bool
+    cur_label: u64
+    cur_wv: u64
+    cur_fseq: u64
+    cur_boff: u64
+    cur_key: codec.Key
+    cur_lamports: u64
+    cur_owner: codec.Key
+    cur_exec: u8
+    cur_rent: u64
+    cur_data_start: u64
+    cur_data_len: u64
+    cur_rec_end: u64
+}
+
+priv fn RunStreamReader.open(
+    path: str,
+    mut read_scratch: std.bytes.Bytes,
+) -> RunStreamReader needs { std.sys.Fs } fails { SnapshotError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        e => fail io_to_snapshot_error("open sorted run", e)
+    }
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail io_to_snapshot_error("stat sorted run", e)
+        }
+    }
+    let r = RunStreamReader {
+        fd: move fd,
+        file_len: st.len,
+        file_off: 0u64,
+        buf: Vec.with_capacity_u8(EXT_MERGE_READ_BUF),
+        pos: 0u64,
+        cur_valid: false,
+        cur_label: 0u64,
+        cur_wv: 0u64,
+        cur_fseq: 0u64,
+        cur_boff: 0u64,
+        cur_key: codec.Key.zero(),
+        cur_lamports: 0u64,
+        cur_owner: codec.Key.zero(),
+        cur_exec: 0u8,
+        cur_rent: 0u64,
+        cur_data_start: 0u64,
+        cur_data_len: 0u64,
+        cur_rec_end: 0u64,
+    }
+    r.advance(mut read_scratch) catch {
+        err => {
+            r.close()
+            fail err
+        }
+    }
+    move r
+}
+
+priv fn RunStreamReader.ensure_bytes(
+    mut r: RunStreamReader,
+    need: u64,
+    mut read_scratch: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } fails { SnapshotError } {
+    if r.buf.len() - r.pos >= need {
+        return true
+    }
+    // Compact remaining bytes to front of buffer.
+    let rem = r.buf.len() - r.pos
+    if rem == 0u64 {
+        if r.buf.cap() > 1_048_576u64 {
+            r.buf = Vec.with_capacity_u8(EXT_MERGE_READ_BUF)
+        } else {
+            r.buf.clear()
+        }
+        r.pos = 0u64
+    } else if r.pos > 0u64 {
+        r.buf.copy_within(0u64, r.pos, rem)
+        r.buf.truncate(rem)
+        r.pos = 0u64
+    }
+    while r.buf.len() < need && r.file_off < r.file_len {
+        let missing = need - r.buf.len()
+        let want = if missing > EXT_MERGE_READ_BUF { missing } else { EXT_MERGE_READ_BUF }
+        let cap_want = if r.file_len - r.file_off < want { r.file_len - r.file_off } else { want }
+        let step_want = if cap_want > 1_048_576u64 { 1_048_576u64 } else { cap_want }
+        let n = read_chunk_at(r.fd, r.file_off, step_want, mut read_scratch)?
+        if n == 0u64 {
+            break
+        }
+        r.buf.push_bytes(read_scratch.view_of())
+        r.file_off += n
+    }
+    r.buf.len() >= need
+}
+
+priv fn RunStreamReader.advance(
+    mut r: RunStreamReader,
+    mut read_scratch: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { SnapshotError } {
+    if r.cur_valid {
+        r.pos = r.cur_rec_end
+        r.cur_valid = false
+    }
+    if r.buf.len() == r.pos && r.file_off >= r.file_len {
+        return
+    }
+    if !r.ensure_bytes(ACCT_SPILL_HDR_LEN, mut read_scratch)? {
+        if r.buf.len() == r.pos {
+            return
+        }
+        fail SnapshotError.CorruptArchive { msg: "truncated sorted external run header" }
+    }
+    let dlen = std.bytes.load_u32_le(r.buf.view_of(), r.pos + SP_OFF_DLEN).to_u64()
+    if dlen > codec.MAX_ACCOUNT_DATA_LEN {
+        fail SnapshotError.CorruptArchive { msg: "corrupt sorted external run data_len $dlen" }
+    }
+    let rec_len = ACCT_SPILL_HDR_LEN + dlen
+    if !r.ensure_bytes(rec_len, mut read_scratch)? {
+        fail SnapshotError.CorruptArchive { msg: "truncated sorted external run payload" }
+    }
+    let rv = r.buf.view_of()
+    let base = r.pos
+    r.cur_label = std.bytes.load_u64_le(rv, base + SP_OFF_LABEL)
+    r.cur_wv = std.bytes.load_u64_le(rv, base + SP_OFF_WV)
+    r.cur_fseq = std.bytes.load_u64_le(rv, base + SP_OFF_FSEQ)
+    r.cur_boff = std.bytes.load_u64_le(rv, base + SP_OFF_BOFF)
+    r.cur_key = copy_key_at(rv, base + SP_OFF_KEY)
+    r.cur_lamports = std.bytes.load_u64_le(rv, base + SP_OFF_LAMPORTS)
+    r.cur_owner = copy_key_at(rv, base + SP_OFF_OWNER)
+    r.cur_exec = rv[base + SP_OFF_EXEC]
+    r.cur_rent = std.bytes.load_u64_le(rv, base + SP_OFF_RENT)
+    r.cur_data_start = base + ACCT_SPILL_HDR_LEN
+    r.cur_data_len = dlen
+    r.cur_rec_end = base + rec_len
+    r.cur_valid = true
+}
+
+priv fn RunStreamReader.close(move r: RunStreamReader) needs { std.sys.Fs } {
+    let RunStreamReader {
+        fd,
+        file_len: _,
+        file_off: _,
+        buf: _,
+        pos: _,
+        cur_valid: _,
+        cur_label: _,
+        cur_wv: _,
+        cur_fseq: _,
+        cur_boff: _,
+        cur_key: _,
+        cur_lamports: _,
+        cur_owner: _,
+        cur_exec: _,
+        cur_rent: _,
+        cur_data_start: _,
+        cur_data_len: _,
+        cur_rec_end: _,
+    } = move r
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn close_run_readers(move readers: Vec<RunStreamReader>) needs { std.sys.Fs } {
+    let rs = move readers
+    while !rs.is_empty_linear() {
+        let popped: Option<RunStreamReader> = try {
+            Option.Some(rs.pop_linear()?)
+        } catch {
+            std.NotFound => Option.None
+        }
+        match move popped {
+            .Some(rd) => RunStreamReader.close(move rd),
+            .None => {},
+        }
+    }
+    match Vec.into_empty(move rs) {
+        .Ok(_) => {},
+        .Err(rem) => Vec.drain_with(move rem, { move rd => RunStreamReader.close(move rd) }),
+    }
+}
+
+/// Writes one sorted, intra-run-deduplicated run file (preserving 0-lamport tombstones so newer
+/// tombstones can still kill older live records in other runs during k-way merge!).
+priv fn flush_sorted_ext_run(
+    run_path: str,
+    raw: [u8],
+    mut idx_buf: Vec<SpillRecIdx>,
+) -> u64 needs { std.sys.Fs } fails { SnapshotError } {
+    parse_spill_indices(raw, mut idx_buf)?
+    sort_spill_indices(raw, mut idx_buf)
+
+    let fd = std.sys.Fs.open(run_path, std.sys.OpenHow.ReadWriteCreateNoFollow) catch {
+        e => fail io_to_snapshot_error("create sorted run", e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, 0u64) catch {
+        e => fail io_to_snapshot_error("truncate sorted run", e)
+    }
+
+    let out_buf: Vec<u8> = Vec.with_capacity_u8(262_144u64)
+    let file_off: u64 = 0u64
+    let has_prev = false
+    let prev_key = codec.Key.zero()
+
+    for i in 0u64..idx_buf.len() {
+        let rec = idx_buf[i]
+        if has_prev && raw_key32_eq_key(raw, rec.off + SP_OFF_KEY, prev_key) {
+            continue
+        }
+        prev_key = copy_key_at(raw, rec.off + SP_OFF_KEY)
+        has_prev = true
+        let dlen = std.bytes.load_u32_le(raw, rec.off + SP_OFF_DLEN).to_u64()
+        let rec_len = ACCT_SPILL_HDR_LEN + dlen
+        let rec_bytes = raw[rec.off..(rec.off + rec_len)]
+        if rec_len > 262_144u64 {
+            if !out_buf.is_empty() {
+                write_all_at(fd, file_off, out_buf.view_of())?
+                file_off += out_buf.len()
+                out_buf.clear()
+            }
+            write_all_at(fd, file_off, rec_bytes)?
+            file_off += rec_len
+        } else {
+            if out_buf.len() + rec_len > 262_144u64 && !out_buf.is_empty() {
+                write_all_at(fd, file_off, out_buf.view_of())?
+                file_off += out_buf.len()
+                out_buf.clear()
+            }
+            out_buf.push_bytes(rec_bytes)
+        }
+    }
+    if !out_buf.is_empty() {
+        write_all_at(fd, file_off, out_buf.view_of())?
+        file_off += out_buf.len()
+    }
+    file_off
+}
+
+/// Merges `<= MAX_EXT_MERGE_FANIN` sorted run files into one deduplicated intermediate run file
+/// (preserving 0-lamport tombstones and winning precedence coordinates for subsequent merge passes).
+priv fn merge_ext_runs_to_file(
+    in_paths: [str],
+    out_path: str,
+) -> u64 needs { std.sys.Fs } fails { SnapshotError } {
+    let read_scratch = std.bytes.Bytes.with_capacity(EXT_MERGE_READ_BUF)
+    let readers: Vec<RunStreamReader> = Vec.new_linear<RunStreamReader>()
+    defer close_run_readers(move readers)
+    for i in 0u64..in_paths.len() {
+        let rd = RunStreamReader.open(in_paths[i], mut read_scratch)?
+        readers.push_linear(move rd)
+    }
+
+    let out_fd = std.sys.Fs.open(out_path, std.sys.OpenHow.ReadWriteCreateNoFollow) catch {
+        e => fail io_to_snapshot_error("create intermediate merged run", e)
+    }
+    defer std.sys.Fs.close_quiet(move out_fd)
+    std.sys.Fs.truncate(out_fd, 0u64) catch {
+        e => fail io_to_snapshot_error("truncate intermediate merged run", e)
+    }
+
+    let out_buf: Vec<u8> = Vec.with_capacity_u8(262_144u64)
+    let file_off: u64 = 0u64
+    let k = readers.len_linear()
+    let win_rec: Vec<u8> = Vec.with_capacity_u8(4096u64)
+
+    loop {
+        let min_idx: u64 = k
+        let min_key = codec.Key.zero()
+        let rv = readers.view_linear()
+        for i in 0u64..k {
+            if !rv[i].cur_valid { continue }
+            if min_idx == k || cmp_key_asc(rv[i].cur_key, min_key) == Ordering.Less {
+                min_idx = i
+                min_key = rv[i].cur_key
+            }
+        }
+        if min_idx == k {
+            break
+        }
+
+        let win_idx = min_idx
+        let win_label = rv[min_idx].cur_label
+        let win_wv = rv[min_idx].cur_wv
+        let win_fseq = rv[min_idx].cur_fseq
+        let win_boff = rv[min_idx].cur_boff
+        for i in 0u64..k {
+            if i == min_idx || !rv[i].cur_valid { continue }
+            if rv[i].cur_key == min_key {
+                if meta_beats(
+                    rv[i].cur_label, rv[i].cur_wv, rv[i].cur_fseq, rv[i].cur_boff,
+                    win_label, win_wv, win_fseq, win_boff,
+                ) {
+                    win_idx = i
+                    win_label = rv[i].cur_label
+                    win_wv = rv[i].cur_wv
+                    win_fseq = rv[i].cur_fseq
+                    win_boff = rv[i].cur_boff
+                }
+            }
+        }
+
+        let rec_start = rv[win_idx].pos
+        let rec_end = rv[win_idx].cur_rec_end
+        let rec_len = rec_end - rec_start
+        win_rec.clear()
+        win_rec.push_bytes(rv[win_idx].buf.view_of()[rec_start..rec_end])
+
+        for i in 0u64..k {
+            let need_adv = readers.view_linear()[i].cur_valid && readers.view_linear()[i].cur_key == min_key
+            if need_adv {
+                readers[i].advance(mut read_scratch)?
+            }
+        }
+
+        if rec_len > 262_144u64 {
+            if !out_buf.is_empty() {
+                write_all_at(out_fd, file_off, out_buf.view_of())?
+                file_off += out_buf.len()
+                out_buf.clear()
+            }
+            write_all_at(out_fd, file_off, win_rec.view_of())?
+            file_off += rec_len
+        } else {
+            if out_buf.len() + rec_len > 262_144u64 && !out_buf.is_empty() {
+                write_all_at(out_fd, file_off, out_buf.view_of())?
+                file_off += out_buf.len()
+                out_buf.clear()
+            }
+            out_buf.push_bytes(win_rec.view_of())
+        }
+        if win_rec.cap() > 1_048_576u64 {
+            win_rec = Vec.with_capacity_u8(4096u64)
+        }
+    }
+    if !out_buf.is_empty() {
+        write_all_at(out_fd, file_off, out_buf.view_of())?
+        file_off += out_buf.len()
+    }
+    file_off
+}
+
+/// Ensures at least `need` bytes are available in buffered sequential reader `(in_buf, in_pos)` over `src_fd`
+/// (supporting both raw and `"BSASLZ4\0"` LZ4-framed account spill files transparently).
+priv fn fill_ext_split_buf(
+    src_fd: std.os.Fd,
+    file_len: u64,
+    framed: bool,
+    mut src_file_off: u64,
+    mut in_buf: Vec<u8>,
+    mut in_pos: u64,
+    need: u64,
+    mut read_scratch: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } fails { SnapshotError } {
+    if in_buf.len() - in_pos >= need {
+        return true
+    }
+    let rem = in_buf.len() - in_pos
+    if rem == 0u64 {
+        if in_buf.cap() > 2_097_152u64 {
+            in_buf = Vec.with_capacity_u8(EXT_SPLIT_READ_BUF)
+        } else {
+            in_buf.clear()
+        }
+        in_pos = 0u64
+    } else if in_pos > 0u64 {
+        in_buf.copy_within(0u64, in_pos, rem)
+        in_buf.truncate(rem)
+        in_pos = 0u64
+    }
+    if !framed {
+        while in_buf.len() < need && src_file_off < file_len {
+            let missing = need - in_buf.len()
+            let want = if missing > EXT_SPLIT_READ_BUF { missing } else { EXT_SPLIT_READ_BUF }
+            let avail_file = file_len - src_file_off
+            let capped = if avail_file < want { avail_file } else { want }
+            let step = if capped > EXT_SPLIT_READ_BUF { EXT_SPLIT_READ_BUF } else { capped }
+            let n = read_chunk_at(src_fd, src_file_off, step, mut read_scratch)?
+            if n == 0u64 {
+                break
+            }
+            in_buf.push_bytes(read_scratch.view_of())
+            src_file_off += n
+        }
+        return in_buf.len() >= need
+    }
+
+    // Framed LZ4 account spill: decode whole frames sequentially until `in_buf.len() >= need` or EOF.
+    while in_buf.len() < need && src_file_off < file_len {
+        if file_len - src_file_off < SPILL_FRAME_HDR_LEN {
+            fail SnapshotError.CorruptArchive { msg: "truncated LZ4 spill frame header at $src_file_off" }
+        }
+        let hn = read_chunk_at(src_fd, src_file_off, SPILL_FRAME_HDR_LEN, mut read_scratch)?
+        if hn < SPILL_FRAME_HDR_LEN {
+            fail SnapshotError.CorruptArchive { msg: "short read on LZ4 spill frame header at $src_file_off" }
+        }
+        let hv = read_scratch.view_of()
+        let flag = hv[0]
+        let slen = std.bytes.load_u32_le(hv, 1u64).to_u64()
+        src_file_off += SPILL_FRAME_HDR_LEN
+        if file_len - src_file_off < slen {
+            fail SnapshotError.CorruptArchive { msg: "truncated LZ4 spill frame payload at $src_file_off" }
+        }
+        if flag == SPILL_FRAME_RAW {
+            let pay_rem = slen
+            while pay_rem > 0u64 {
+                let step = if pay_rem > EXT_SPLIT_READ_BUF { EXT_SPLIT_READ_BUF } else { pay_rem }
+                let pn = read_chunk_at(src_fd, src_file_off, step, mut read_scratch)?
+                if pn < step {
+                    fail SnapshotError.Io { msg: "unexpected EOF reading raw spill frame" }
+                }
+                in_buf.push_bytes(read_scratch.view_of())
+                src_file_off += pn
+                pay_rem -= pn
+            }
+        } else if flag == SPILL_FRAME_LZ4 {
+            let bn = read_chunk_at(src_fd, src_file_off, slen, mut read_scratch)?
+            if bn < slen {
+                fail SnapshotError.Io { msg: "unexpected EOF reading LZ4 spill frame" }
+            }
+            src_file_off += slen
+            pack.lz4_decompress_prepended_into(read_scratch.view_of(), ACCT_SPILL_MAX_FRAME_UNPACKED, mut in_buf) catch {
+                err => fail map_pack_error(err)
+            }
+        } else {
+            fail SnapshotError.CorruptArchive { msg: "invalid LZ4 spill frame flag $flag" }
+        }
+    }
+    in_buf.len() >= need
+}
+
+/// Streams a shard spill file > `ext_sort_threshold` by splitting into <= `ext_run_bytes` sorted runs
+/// (using 1 MiB buffered sequential reads instead of per-record `pread` syscalls!) and k-way merging
+/// with bounded fan-in (`<= MAX_EXT_MERGE_FANIN = 32` open FDs per worker) in strictly ascending key order!
+priv fn process_spill_file_external(
+    spill_path: str,
+    file_len: u64,
+    tmp_dir: str,
+    run_tag: str,
+    ext_run_bytes: u64,
+    mut raw_buf: Vec<u8>,
+    mut idx_buf: Vec<SpillRecIdx>,
+    on_tmp_delta: (i64) -> (),
+    on_winner: (codec.Key, u64, codec.Key, u8, u64, [u8]) -> () fails E,
+) needs { std.sys.Fs } fails { SnapshotError, E } {
+    let run_paths: Vec<str> = []
+    let run_sizes: Vec<u64> = []
+    defer {
+        for i in 0u64..run_paths.len() {
+            if !run_paths[i].is_empty() {
+                remove_file_quiet(run_paths[i])
+                on_tmp_delta(-(run_sizes[i].to_i64()))
+            }
+        }
+    }
+
+    // Step 1: Split `spill_path` into sorted runs of at most `ext_run_bytes` each using 1 MiB buffered reads.
+    let src_fd = std.sys.Fs.open(spill_path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        e => fail io_to_snapshot_error("open large spill for external sort", e)
+    }
+    defer std.sys.Fs.close_quiet(move src_fd)
+
+    let eff_run = if ext_run_bytes < 4096u64 { 4096u64 } else { ext_run_bytes }
+    raw_buf.clear()
+    let in_buf: Vec<u8> = Vec.with_capacity_u8(EXT_SPLIT_READ_BUF)
+    let in_pos: u64 = 0u64
+    let read_scratch = std.bytes.Bytes.with_capacity(EXT_SPLIT_READ_BUF)
+
+    // Detect raw vs `"BSASLZ4\0"` framed account spill header.
+    let framed = false
+    let src_file_off: u64 = 0u64
+    if file_len >= 8u64 {
+        let pn = read_chunk_at(src_fd, 0u64, 8u64, mut read_scratch)?
+        if pn == 8u64 && is_acct_spill_lz4_magic(read_scratch.view_of()) {
+            framed = true
+            src_file_off = 8u64
+        }
+    }
+
+    let logical_off: u64 = 0u64
+    let run_id: u64 = 0u64
+
+    while in_pos < in_buf.len() || src_file_off < file_len {
+        if !fill_ext_split_buf(src_fd, file_len, framed, mut src_file_off, mut in_buf, mut in_pos, ACCT_SPILL_HDR_LEN, mut read_scratch)? {
+            if in_pos == in_buf.len() {
+                break
+            }
+            fail SnapshotError.CorruptArchive { msg: "truncated large spill record header at $logical_off" }
+        }
+        let dlen = std.bytes.load_u32_le(in_buf.view_of(), in_pos + SP_OFF_DLEN).to_u64()
+        if dlen > codec.MAX_ACCOUNT_DATA_LEN {
+            fail SnapshotError.CorruptArchive { msg: "corrupt large spill data_len $dlen" }
+        }
+        let rec_len = ACCT_SPILL_HDR_LEN + dlen
+
+        if !raw_buf.is_empty() && raw_buf.len() + rec_len > eff_run {
+            let rp = ext_run_path(tmp_dir, run_tag, run_id)
+            run_id += 1u64
+            let rsz = flush_sorted_ext_run(rp, raw_buf.view_of(), mut idx_buf)?
+            run_paths.push(rp)
+            run_sizes.push(rsz)
+            on_tmp_delta(rsz.to_i64())
+            raw_buf.clear()
+        }
+
+        // Fast path: whole record fits in `in_buf` (normal <= 1 MiB records).
+        if rec_len <= EXT_SPLIT_READ_BUF {
+            if !fill_ext_split_buf(src_fd, file_len, framed, mut src_file_off, mut in_buf, mut in_pos, rec_len, mut read_scratch)? {
+                fail SnapshotError.CorruptArchive { msg: "truncated large spill record payload at $logical_off" }
+            }
+            raw_buf.push_bytes(in_buf.view_of()[in_pos..(in_pos + rec_len)])
+            in_pos += rec_len
+        } else {
+            // Large record (> 1 MiB, up to 10 MiB): stream header + payload pieces through `fill_ext_split_buf`.
+            raw_buf.push_bytes(in_buf.view_of()[in_pos..(in_pos + ACCT_SPILL_HDR_LEN)])
+            in_pos += ACCT_SPILL_HDR_LEN
+            let pay_rem = dlen
+            while pay_rem > 0u64 {
+                if in_pos == in_buf.len() {
+                    if !fill_ext_split_buf(src_fd, file_len, framed, mut src_file_off, mut in_buf, mut in_pos, 1u64, mut read_scratch)? {
+                        fail SnapshotError.CorruptArchive { msg: "truncated large spill record payload at $logical_off" }
+                    }
+                }
+                let avail_now = in_buf.len() - in_pos
+                let take_now = if avail_now < pay_rem { avail_now } else { pay_rem }
+                raw_buf.push_bytes(in_buf.view_of()[in_pos..(in_pos + take_now)])
+                in_pos += take_now
+                pay_rem -= take_now
+            }
+        }
+        logical_off += rec_len
+    }
+
+    if !raw_buf.is_empty() {
+        let rp = ext_run_path(tmp_dir, run_tag, run_id)
+        run_id += 1u64
+        let rsz = flush_sorted_ext_run(rp, raw_buf.view_of(), mut idx_buf)?
+        run_paths.push(rp)
+        run_sizes.push(rsz)
+        on_tmp_delta(rsz.to_i64())
+        raw_buf.clear()
+    }
+    idx_buf.clear()
+    in_buf = []
+
+    // Release large run-creation buffer before opening k-way merge readers.
+    if raw_buf.cap() > 4_194_304u64 {
+        raw_buf = Vec.new<u8>()
+    }
+
+    // Step 1b: Multi-pass intermediate reduction if > `MAX_EXT_MERGE_FANIN` (32) runs exist so
+    // open FDs per worker stay strictly <= 32 (never hitting EMFILE across 16 concurrent workers).
+    while run_paths.len() > MAX_EXT_MERGE_FANIN {
+        let next_paths: Vec<str> = []
+        let next_sizes: Vec<u64> = []
+        let pass_res = try {
+            let rpos: u64 = 0u64
+            while rpos < run_paths.len() {
+                let rend = if rpos + MAX_EXT_MERGE_FANIN < run_paths.len() {
+                    rpos + MAX_EXT_MERGE_FANIN
+                } else {
+                    run_paths.len()
+                }
+                if rend - rpos == 1u64 {
+                    next_paths.push(run_paths[rpos].clone())
+                    next_sizes.push(run_sizes[rpos])
+                    run_paths[rpos] = ""
+                    run_sizes[rpos] = 0u64
+                } else {
+                    let batch_paths: Vec<str> = Vec.with_capacity(rend - rpos)
+                    for bi in rpos..rend {
+                        batch_paths.push(run_paths[bi].clone())
+                    }
+                    let out_rp = ext_run_path(tmp_dir, run_tag, run_id)
+                    run_id += 1u64
+                    let out_sz = merge_ext_runs_to_file(batch_paths.view_of(), out_rp)?
+                    on_tmp_delta(out_sz.to_i64())
+                    next_paths.push(move out_rp)
+                    next_sizes.push(out_sz)
+                    for bi in rpos..rend {
+                        remove_file_quiet(run_paths[bi])
+                        on_tmp_delta(-(run_sizes[bi].to_i64()))
+                        run_paths[bi] = ""
+                        run_sizes[bi] = 0u64
+                    }
+                }
+                rpos = rend
+            }
+        }
+        if pass_res is .Err(err) {
+            for ni in 0u64..next_paths.len() {
+                if !next_paths[ni].is_empty() {
+                    remove_file_quiet(next_paths[ni])
+                    on_tmp_delta(-(next_sizes[ni].to_i64()))
+                }
+            }
+            fail err
+        }
+        run_paths = move next_paths
+        run_sizes = move next_sizes
+    }
+
+    // Step 2: Final bounded k-way merge (`k <= 32`) over all remaining sorted run files.
+    let merge_scratch = std.bytes.Bytes.with_capacity(EXT_MERGE_READ_BUF)
+    let readers: Vec<RunStreamReader> = Vec.new_linear<RunStreamReader>()
+    defer close_run_readers(move readers)
+    for i in 0u64..run_paths.len() {
+        let rd = RunStreamReader.open(run_paths[i], mut merge_scratch)?
+        readers.push_linear(move rd)
+    }
+
+    let k = readers.len_linear()
+    let win_data: Vec<u8> = Vec.with_capacity_u8(4096u64)
+    loop {
+        // Find minimum key among all active run heads.
+        let min_idx: u64 = k
+        let min_key = codec.Key.zero()
+        let rv = readers.view_linear()
+        for i in 0u64..k {
+            if !rv[i].cur_valid { continue }
+            if min_idx == k || cmp_key_asc(rv[i].cur_key, min_key) == Ordering.Less {
+                min_idx = i
+                min_key = rv[i].cur_key
+            }
+        }
+        if min_idx == k {
+            break
+        }
+
+        // Among all runs holding `min_key`, select the exact precedence winner.
+        let win_idx = min_idx
+        let win_label = rv[min_idx].cur_label
+        let win_wv = rv[min_idx].cur_wv
+        let win_fseq = rv[min_idx].cur_fseq
+        let win_boff = rv[min_idx].cur_boff
+        for i in 0u64..k {
+            if i == min_idx || !rv[i].cur_valid { continue }
+            if rv[i].cur_key == min_key {
+                if meta_beats(
+                    rv[i].cur_label, rv[i].cur_wv, rv[i].cur_fseq, rv[i].cur_boff,
+                    win_label, win_wv, win_fseq, win_boff,
+                ) {
+                    win_idx = i
+                    win_label = rv[i].cur_label
+                    win_wv = rv[i].cur_wv
+                    win_fseq = rv[i].cur_fseq
+                    win_boff = rv[i].cur_boff
+                }
+            }
+        }
+
+        let win_lamports = rv[win_idx].cur_lamports
+        let win_owner = rv[win_idx].cur_owner
+        let win_exec = rv[win_idx].cur_exec
+        let win_rent = rv[win_idx].cur_rent
+        let ds = rv[win_idx].cur_data_start
+        let dl = rv[win_idx].cur_data_len
+        win_data.clear()
+        if dl > 0u64 {
+            win_data.push_bytes(rv[win_idx].buf.view_of()[ds..(ds + dl)])
+        }
+
+        // Advance every run whose head had `min_key`.
+        for i in 0u64..k {
+            let need_adv = readers.view_linear()[i].cur_valid && readers.view_linear()[i].cur_key == min_key
+            if need_adv {
+                readers[i].advance(mut merge_scratch)?
+            }
+        }
+
+        on_winner(min_key, win_lamports, win_owner, win_exec, win_rent, win_data.view_of())?
+        if win_data.cap() > 1_048_576u64 {
+            win_data = Vec.with_capacity_u8(4096u64)
+        }
+    }
+}
+
+/// Processes one shard spill file in strictly ascending 32-byte key order, calling `on_winner`
+/// once per unique key with its exact `(label > write_version > file_seq > byte_offset)` winner
+/// (including `lamports == 0` tombstones so callers decide whether to drop or emit `.None`).
+/// Uses single-pass in-RAM sort for `file_len <= ext_sort_threshold` and bounded-RAM external
+/// merge-sort for `file_len > ext_sort_threshold`.
+priv fn process_spill_file_sorted_winners(
+    spill_path: str,
+    file_len: u64,
+    tmp_dir: str,
+    run_tag: str,
+    ext_sort_threshold: u64,
+    ext_run_bytes: u64,
+    mut raw_buf: Vec<u8>,
+    mut idx_buf: Vec<SpillRecIdx>,
+    on_tmp_delta: (i64) -> (),
+    on_winner: (codec.Key, u64, codec.Key, bool, u64, [u8]) -> () fails E,
+) needs { std.sys.Fs } fails { SnapshotError, E } {
+    process_spill_file_sorted_winners_with_raw_hint(
+        spill_path,
+        file_len,
+        0u64,
+        tmp_dir,
+        run_tag,
+        ext_sort_threshold,
+        ext_run_bytes,
+        mut raw_buf,
+        mut idx_buf,
+        on_tmp_delta,
+        on_winner,
+    )?
+}
+
+priv fn process_spill_file_sorted_winners_with_raw_hint(
+    spill_path: str,
+    file_len: u64,
+    raw_len_hint: u64,
+    tmp_dir: str,
+    run_tag: str,
+    ext_sort_threshold: u64,
+    ext_run_bytes: u64,
+    mut raw_buf: Vec<u8>,
+    mut idx_buf: Vec<SpillRecIdx>,
+    on_tmp_delta: (i64) -> (),
+    on_winner: (codec.Key, u64, codec.Key, bool, u64, [u8]) -> () fails E,
+) needs { std.sys.Fs } fails { SnapshotError, E } {
+    process_spill_file_sorted_winners_exec_u8(
+        spill_path,
+        file_len,
+        raw_len_hint,
+        tmp_dir,
+        run_tag,
+        ext_sort_threshold,
+        ext_run_bytes,
+        mut raw_buf,
+        mut idx_buf,
+        on_tmp_delta,
+        { k, l, o, ex, r, d => on_winner(k, l, o, ex != 0u8, r, d)? },
+    )?
+}
+
+priv fn process_spill_file_sorted_winners_exec_u8(
+    spill_path: str,
+    file_len: u64,
+    raw_len_hint: u64,
+    tmp_dir: str,
+    run_tag: str,
+    ext_sort_threshold: u64,
+    ext_run_bytes: u64,
+    mut raw_buf: Vec<u8>,
+    mut idx_buf: Vec<SpillRecIdx>,
+    on_tmp_delta: (i64) -> (),
+    on_winner: (codec.Key, u64, codec.Key, u8, u64, [u8]) -> () fails E,
+) needs { std.sys.Fs } fails { SnapshotError, E } {
+    if file_len == 0u64 {
+        return
+    }
+    let eff_len = if raw_len_hint > 0u64 { raw_len_hint } else { file_len }
+    if eff_len > ext_sort_threshold {
+        process_spill_file_external(
+            spill_path,
+            file_len,
+            tmp_dir,
+            run_tag,
+            ext_run_bytes,
+            mut raw_buf,
+            mut idx_buf,
+            on_tmp_delta,
+            on_winner,
+        )?
+        return
+    }
+
+    read_acct_spill_into_vec(spill_path, file_len, raw_len_hint, mut raw_buf)?
+    let raw = raw_buf.view_of()
+    parse_spill_indices(raw, mut idx_buf)?
+    sort_spill_indices(raw, mut idx_buf)
+
+    let has_prev = false
+    let prev_key = codec.Key.zero()
+    let n = idx_buf.len()
+    for i in 0u64..n {
+        let rec = idx_buf[i]
+        if has_prev && raw_key32_eq_key(raw, rec.off + SP_OFF_KEY, prev_key) {
+            continue
+        }
+        prev_key = copy_key_at(raw, rec.off + SP_OFF_KEY)
+        has_prev = true
+        let lamports = std.bytes.load_u64_le(raw, rec.off + SP_OFF_LAMPORTS)
+        let owner = copy_key_at(raw, rec.off + SP_OFF_OWNER)
+        let exec_u8 = raw[rec.off + SP_OFF_EXEC]
+        let rent_epoch = std.bytes.load_u64_le(raw, rec.off + SP_OFF_RENT)
+        let dlen = std.bytes.load_u32_le(raw, rec.off + SP_OFF_DLEN).to_u64()
+        let data_start = rec.off + ACCT_SPILL_HDR_LEN
+        let data_slice = raw[data_start..(data_start + dlen)]
+        on_winner(prev_key, lamports, owner, exec_u8, rent_epoch, data_slice)?
+    }
+}

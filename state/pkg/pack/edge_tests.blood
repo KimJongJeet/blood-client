@@ -1,0 +1,816 @@
+/// Adversarial review test suite for `pack`.
+namespace pack
+
+priv struct RevBzWriter {
+    out: Vec<u8>
+    buf: u64
+    bits: u64
+}
+
+priv fn rev_bz_new() -> RevBzWriter {
+    RevBzWriter { out: [], buf: 0, bits: 0 }
+}
+
+priv fn rev_bz_put(mut w: RevBzWriter, val: u64, n: u64) {
+    if n == 0 { return }
+    w.buf = (w.buf << n) | (val & ((1u64 << n) - 1))
+    w.bits += n
+    while w.bits >= 8 {
+        w.bits -= 8
+        w.out.push(((w.buf >> w.bits) & 0xFF).to_u8())
+        if w.bits == 0 {
+            w.buf = 0
+        } else {
+            w.buf = w.buf & ((1u64 << w.bits) - 1)
+        }
+    }
+}
+
+priv fn rev_bz_finish(mut w: RevBzWriter) -> Vec<u8> {
+    if w.bits > 0 {
+        w.out.push(((w.buf << (8 - w.bits)) & 0xFF).to_u8())
+        w.bits = 0
+        w.buf = 0
+    }
+    std.mem.take(mut w.out)
+}
+
+priv fn rev_bz_start_block(mut w: RevBzWriter, level: u8, crc: u32, orig_ptr: u64) {
+    let c_b: u8 = 'B'
+    let c_z: u8 = 'Z'
+    let c_h: u8 = 'h'
+    rev_bz_put(mut w, c_b.to_u64(), 8)
+    rev_bz_put(mut w, c_z.to_u64(), 8)
+    rev_bz_put(mut w, c_h.to_u64(), 8)
+    rev_bz_put(mut w, level.to_u64(), 8)
+    rev_bz_put(mut w, 0x314159u64, 24)
+    rev_bz_put(mut w, 0x265359u64, 24)
+    rev_bz_put(mut w, crc.to_u64(), 32)
+    rev_bz_put(mut w, 0u64, 1) // randomised = false
+    rev_bz_put(mut w, orig_ptr, 24)
+}
+
+priv fn rev_tar_hdr(name: [u8], size_f: [u8], typeflag: u8, magic: [u8], prefix: [u8]) -> [u8; 512] {
+    let hdr: [u8; 512] = [0u8; 512]
+    for i in 0..name.len() { hdr[i] = name[i] }
+    let mode_s: [u8; 8] = b"0000644\x00"
+    for i in 0..8 { hdr[100 + i] = mode_s[i] }
+    let z8: [u8; 8] = b"0000000\x00"
+    for i in 0..8 { hdr[108 + i] = z8[i]; hdr[116 + i] = z8[i] }
+    for i in 0..size_f.len() { hdr[124 + i] = size_f[i] }
+    let z12: [u8; 12] = b"00000000000\x00"
+    for i in 0..12 { hdr[136 + i] = z12[i] }
+    for i in 148..156 { hdr[i] = ' ' }
+    hdr[156] = typeflag
+    for i in 0..magic.len() { hdr[257 + i] = magic[i] }
+    for i in 0..prefix.len() { hdr[345 + i] = prefix[i] }
+    let sum: u64 = 0
+    for i in 0..512 { sum += hdr[i].to_u64() }
+    let zero_ch: u8 = '0'
+    let v: u64 = sum
+    let k: u64 = 6
+    while k > 0 {
+        k -= 1
+        hdr[148 + k] = zero_ch + (v & 7).to_u8()
+        v >>= 3
+    }
+    hdr[154] = 0u8
+    hdr[155] = ' '
+    hdr
+}
+
+test "review pack: zstd hostile frames, corrupted FSE/Huffman, 0-byte, skippable, and bombs" {
+    // 1. 0-byte frame without FCS (window_desc = 0, last raw block size 0)
+    let z_zero_nofcs: [u8; 9] = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00, 0x01, 0x00, 0x00]
+    assert zstd_decompress(z_zero_nofcs, 0)?.len() == 0
+
+    // 2. Skippable-only frame (valid RFC 8878 stream of 0 decoded bytes or cleanly handled without trap)
+    let skip_only: [u8; 12] = [0x50, 0x2a, 0x4d, 0x18, 0x04, 0x00, 0x00, 0x00, 'm', 'e', 't', 'a']
+    let r_skip = try zstd_decompress(skip_only, 1024)
+    assert r_skip is .Ok(_) || r_skip is .Err(_)
+
+    // 3. Skippable frame claiming 4 GiB payload on 12-byte buffer -> Truncated, no OOM
+    let skip_4g: [u8; 12] = [0x50, 0x2a, 0x4d, 0x18, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]
+    assert (try zstd_decompress(skip_4g, 1024)) is .Err(.Truncated)
+
+    // 4. Reserved block type 3 -> CorruptData
+    let res_blk: [u8; 9] = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x07, 0x00, 0x00]
+    assert (try zstd_decompress(res_blk, 1024)) is .Err(.CorruptData { .. })
+
+    // 5. Block size > 128 KiB (raw block with block_size = 131073 -> header = (131073<<3)|1 = 0x100009)
+    let big_blk: Vec<u8> = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x40, 0x09, 0x00, 0x10]
+    assert (try zstd_decompress(big_blk, 262_144)) is .Err
+
+    // 6. Compressed block with Treeless literals (type 3) on very first block -> CorruptData
+    let treeless0: Vec<u8> = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x04, 0x25, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00]
+    assert (try zstd_decompress(treeless0, 1024)) is .Err
+
+    // 7. Compressed block with Repeat_Mode FSE (modes = 0xFF) on first block -> CorruptData
+    // Raw literals (0 bytes: 0x00), seq_count = 1 (0x01), modes = 0xFC (all Repeat_Mode), 1 byte bitstream
+    let rep_fse0: Vec<u8> = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x08, 0x25, 0x00, 0x00, 0x00, 0x01, 0xfc, 0x80]
+    assert (try zstd_decompress(rep_fse0, 1024)) is .Err
+
+    // 8. Compressed block with corrupted FSE accuracy log > 9 for LL table (mode = FSE = 0b10 -> 0x80)
+    // Header nibble for LL accuracy_log = 15 (15 + 5 = 20 > 9!)
+    let bad_fse_log: Vec<u8> = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x08, 0x2d, 0x00, 0x00, 0x00, 0x01, 0x80, 0xff, 0xff]
+    assert (try zstd_decompress(bad_fse_log, 1024)) is .Err
+
+    // 9. Compressed block with Huffman direct weights all 15 (> 11) / bad sum
+    // Literals type=2 (Compressed), size_format=0, regen=4, comp=3 -> header bytes, then huff header 0x84 (5 direct weights)
+    let bad_huff: Vec<u8> = [
+        0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x04,
+        0x4d, 0x00, 0x00, // last compressed block, size = 9
+        0x42, 0x30, 0x00, // compressed literals, regen=4, comp=3
+        0x84, 0xff, 0xff, 0xff, 0x00, 0x00,
+    ]
+    assert (try zstd_decompress(bad_huff, 1024)) is .Err
+
+    // 10. Compressed block with RLE literals + RLE sequence offset code 0 / out-of-range match
+    let bad_seq: Vec<u8> = [
+        0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x08,
+        0x3d, 0x00, 0x00, // last compressed block, size = 7
+        0x11, 'A', // RLE literals: 1 byte 'A'
+        0x01, // 1 sequence
+        0x54, // LL=RLE(1), OF=RLE(1), ML=RLE(1) -> 01_01_01_00 = 0x54
+        0x00, // LL code 0
+        0x1f, // OF code 31 (huge offset > 1!)
+        0x00, // ML code 0
+    ]
+    assert (try zstd_decompress(bad_seq, 1024)) is .Err
+
+    // 11. FCS mismatch (declares 10 bytes, raw block outputs 3 bytes)
+    let fcs_bad: Vec<u8> = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x0a, 0x19, 0x00, 0x00, 'a', 'b', 'c']
+    assert (try zstd_decompress(fcs_bad, 1024)) is .Err
+
+    // 12. ZstdStreamDecoder with max_window = 0 rejects non-zero window cleanly
+    let valid = zstd_compress(b"hello window zero", 1)?
+    assert (try zstd_decompress_with_window(valid, 1024, 0)) is .Err(.WindowTooLarge { .. })
+
+    // 13. Extreme Window_Descriptor = 0xFF (window_log = 41 -> > 3 TiB!) MUST fail WindowTooLarge, never shift trap!
+    let win41: [u8; 9] = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0xff, 0x01, 0x00, 0x00]
+    let r_win41 = try zstd_decompress(win41, 1024)
+    assert r_win41 is .Err
+    assert r_win41 is .Err(.CorruptData { .. }) || r_win41 is .Err(.WindowTooLarge { .. })
+    assert (try zstd_decompress_with_window(win41, 1024, ZSTD_MAX_WINDOW)) is .Err
+
+    // 14. Single_Segment + 8-byte FCS = u64::MAX -> MUST fail OutputLimit / WindowTooLarge immediately, never OOM!
+    let fcs_max: [u8; 16] = [
+        0x28, 0xb5, 0x2f, 0xfd, 0xe0,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0x01, 0x00, 0x00,
+    ]
+    assert (try zstd_decompress(fcs_max, 1024)) is .Err
+
+    // 15. Frame with Dictionary_ID_Flag = 1 -> Unsupported (never traps)
+    let with_dict: [u8; 11] = [0x28, 0xb5, 0x2f, 0xfd, 0x21, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00]
+    assert (try zstd_decompress(with_dict, 1024)) is .Err(.Unsupported { .. })
+
+    // 16. Streaming push / finish after prior error must fail cleanly (never trap)
+    let d_fail = ZstdStreamDecoder.new(1024, 65_536)
+    let o_fail: Vec<u8> = []
+    assert (try d_fail.push(b"BAD!", mut o_fail)) is .Err(.CorruptData { .. })
+    assert (try d_fail.push(valid, mut o_fail)) is .Err(.CorruptData { .. })
+    assert (try d_fail.finish()) is .Err(.CorruptData { .. })
+    // Resetting after failure restores clean reusable state!
+    d_fail.reset()
+    let n_ok = d_fail.push(valid, mut o_fail)?
+    d_fail.finish()?
+    assert n_ok == 17 && std.bytes.eq(o_fail, b"hello window zero")
+}
+
+test "review pack: bzip2 hostile table counts, empty blocks, bad selectors, origPtr, and Huffman" {
+    // 1. n_groups = 0 (invalid: must be 2..=6)
+    let w1 = rev_bz_new()
+    rev_bz_start_block(mut w1, '1', 0u32, 0)
+    rev_bz_put(mut w1, 0x8000u64, 16) // in_use_16: group 0 used
+    rev_bz_put(mut w1, 0x8000u64, 16) // symbol 0 used -> n_in_use = 1, alpha = 3
+    rev_bz_put(mut w1, 0u64, 3)       // n_groups = 0!
+    rev_bz_put(mut w1, 1u64, 15)
+    assert (try bzip2_decompress(rev_bz_finish(mut w1), 1024)) is .Err(.CorruptData { .. })
+
+    // 2. n_groups = 1 and n_groups = 7
+    for bad_g in [1u64, 7u64] {
+        let w = rev_bz_new()
+        rev_bz_start_block(mut w, '1', 0u32, 0)
+        rev_bz_put(mut w, 0x8000u64, 16)
+        rev_bz_put(mut w, 0x8000u64, 16)
+        rev_bz_put(mut w, bad_g, 3)
+        rev_bz_put(mut w, 1u64, 15)
+        assert (try bzip2_decompress(rev_bz_finish(mut w), 1024)) is .Err(.CorruptData { .. })
+    }
+
+    // 3. Empty symbol map (in_use_16 == 0)
+    let w_empty_sym = rev_bz_new()
+    rev_bz_start_block(mut w_empty_sym, '1', 0u32, 0)
+    rev_bz_put(mut w_empty_sym, 0u64, 16)
+    assert (try bzip2_decompress(rev_bz_finish(mut w_empty_sym), 1024)) is .Err(.CorruptData { .. })
+
+    // 4. Zero selectors (n_selectors == 0)
+    let w_zsel = rev_bz_new()
+    rev_bz_start_block(mut w_zsel, '1', 0u32, 0)
+    rev_bz_put(mut w_zsel, 0x8000u64, 16)
+    rev_bz_put(mut w_zsel, 0x8000u64, 16)
+    rev_bz_put(mut w_zsel, 2u64, 3)
+    rev_bz_put(mut w_zsel, 0u64, 15)
+    assert (try bzip2_decompress(rev_bz_finish(mut w_zsel), 1024)) is .Err(.CorruptData { .. })
+
+    // 5. Bad unary selector index (>= n_groups: two 1-bits when n_groups = 2)
+    let w_bsel = rev_bz_new()
+    rev_bz_start_block(mut w_bsel, '1', 0u32, 0)
+    rev_bz_put(mut w_bsel, 0x8000u64, 16)
+    rev_bz_put(mut w_bsel, 0x8000u64, 16)
+    rev_bz_put(mut w_bsel, 2u64, 3)
+    rev_bz_put(mut w_bsel, 1u64, 15)
+    rev_bz_put(mut w_bsel, 0b110u64, 3) // j reaches 2 >= n_groups!
+    assert (try bzip2_decompress(rev_bz_finish(mut w_bsel), 1024)) is .Err(.CorruptData { .. })
+
+    // 6. Oversubscribed Huffman table (alpha=3, all 3 symbols length 1 -> Kraft sum 3/2 > 1)
+    let w_over = rev_bz_new()
+    rev_bz_start_block(mut w_over, '1', 0u32, 0)
+    rev_bz_put(mut w_over, 0x8000u64, 16)
+    rev_bz_put(mut w_over, 0x8000u64, 16)
+    rev_bz_put(mut w_over, 2u64, 3)
+    rev_bz_put(mut w_over, 1u64, 15)
+    rev_bz_put(mut w_over, 0u64, 1) // selector 0
+    for _ in 0..2 {
+        rev_bz_put(mut w_over, 1u64, 5) // start len = 1
+        rev_bz_put(mut w_over, 0u64, 3) // 3 symbols all keep len = 1
+    }
+    assert (try bzip2_decompress(rev_bz_finish(mut w_over), 1024)) is .Err(.CorruptData { .. })
+
+    // 7. Empty block (valid Huffman tables, immediate EOB -> nblock = 0, origPtr = 0 >= nblock)
+    let w_eblk = rev_bz_new()
+    rev_bz_start_block(mut w_eblk, '1', 0u32, 0)
+    rev_bz_put(mut w_eblk, 0x8000u64, 16)
+    rev_bz_put(mut w_eblk, 0x8000u64, 16) // alpha = 3: RUNA=0, RUNB=1, EOB=2
+    rev_bz_put(mut w_eblk, 2u64, 3)
+    rev_bz_put(mut w_eblk, 1u64, 15)
+    rev_bz_put(mut w_eblk, 0u64, 1)
+    // Valid lengths [2, 2, 2] -> codes: 0->00, 1->01, 2(EOB)->10
+    for _ in 0..2 {
+        rev_bz_put(mut w_eblk, 2u64, 5)
+        rev_bz_put(mut w_eblk, 0u64, 3)
+    }
+    rev_bz_put(mut w_eblk, 0b10u64, 2) // immediate EOB
+    assert (try bzip2_decompress(rev_bz_finish(mut w_eblk), 1024)) is .Err(.CorruptData { .. })
+
+    // 8. origPtr == nblock (nblock = 1 via single RUNA, origPtr = 1 -> out of bounds!)
+    let w_op = rev_bz_new()
+    rev_bz_start_block(mut w_op, '1', 0u32, 1)
+    rev_bz_put(mut w_op, 0x8000u64, 16)
+    rev_bz_put(mut w_op, 0x8000u64, 16)
+    rev_bz_put(mut w_op, 2u64, 3)
+    rev_bz_put(mut w_op, 1u64, 15)
+    rev_bz_put(mut w_op, 0u64, 1)
+    for _ in 0..2 {
+        rev_bz_put(mut w_op, 2u64, 5)
+        rev_bz_put(mut w_op, 0u64, 3)
+    }
+    rev_bz_put(mut w_op, 0b00u64, 2) // RUNA (1 byte)
+    rev_bz_put(mut w_op, 0b10u64, 2) // EOB
+    assert (try bzip2_decompress(rev_bz_finish(mut w_op), 1024)) is .Err(.CorruptData { .. })
+
+    // 9. Incomplete Huffman table receiving invalid code 0b11
+    let w_incomp = rev_bz_new()
+    rev_bz_start_block(mut w_incomp, '1', 0u32, 0)
+    rev_bz_put(mut w_incomp, 0x8000u64, 16)
+    rev_bz_put(mut w_incomp, 0x8000u64, 16)
+    rev_bz_put(mut w_incomp, 2u64, 3)
+    rev_bz_put(mut w_incomp, 1u64, 15)
+    rev_bz_put(mut w_incomp, 0u64, 1)
+    for _ in 0..2 {
+        rev_bz_put(mut w_incomp, 2u64, 5)
+        rev_bz_put(mut w_incomp, 0u64, 3)
+    }
+    rev_bz_put(mut w_incomp, 0b11u64, 2) // unmapped code!
+    assert (try bzip2_decompress(rev_bz_finish(mut w_incomp), 1024)) is .Err(.CorruptData { .. })
+
+    // 10. RUNB overflow (22 consecutive RUNB -> weight > max_block_size = 100_000)
+    let w_runov = rev_bz_new()
+    rev_bz_start_block(mut w_runov, '1', 0u32, 0)
+    rev_bz_put(mut w_runov, 0x8000u64, 16)
+    rev_bz_put(mut w_runov, 0x8000u64, 16)
+    rev_bz_put(mut w_runov, 2u64, 3)
+    rev_bz_put(mut w_runov, 1u64, 15)
+    rev_bz_put(mut w_runov, 0u64, 1)
+    for _ in 0..2 {
+        rev_bz_put(mut w_runov, 2u64, 5)
+        rev_bz_put(mut w_runov, 0u64, 3)
+    }
+    for _ in 0..22 { rev_bz_put(mut w_runov, 0b01u64, 2) } // RUNB
+    rev_bz_put(mut w_runov, 0b10u64, 2)
+    assert (try bzip2_decompress(rev_bz_finish(mut w_runov), 1024)) is .Err(.CorruptData { .. })
+
+    // 11. origPtr >= max_block_size (100_000 on BZh1) rejected before reading bitmap
+    let w_op_max = rev_bz_new()
+    rev_bz_start_block(mut w_op_max, '1', 0u32, 100_000)
+    assert (try bzip2_decompress(rev_bz_finish(mut w_op_max), 1024)) is .Err(.CorruptData { .. })
+}
+
+test "review pack: lz4 hostile offsets, overlapping copy, match-len overflow, and final token" {
+    // 1. offset == 0 and offset > out.len()
+    assert (try lz4_decompress_block([0x10u8, 'X', 0u8, 0u8], 1024)) is .Err(.CorruptData { .. })
+    assert (try lz4_decompress_block([0x10u8, 'X', 2u8, 0u8], 1024)) is .Err(.CorruptData { .. })
+    assert (try lz4_decompress_block([0x10u8, 'X', 0xffu8, 0xffu8], 1024)) is .Err(.CorruptData { .. })
+
+    // 2. Overlapping matches for offsets 1, 2, 3, 4, 5
+    // offset = 2, seed "AB", match_len = 10 -> "ABABABABABAB"
+    let ov2: [u8; 5] = [0x26u8, 'A', 'B', 0x02u8, 0x00u8]
+    assert std.bytes.eq(lz4_decompress_block(ov2, 64)?, b"ABABABABABAB")
+    // offset = 3, seed "XYZ", match_len = 9 -> "XYZXYZXYZXYZ"
+    let ov3: [u8; 6] = [0x35u8, 'X', 'Y', 'Z', 0x03u8, 0x00u8]
+    assert std.bytes.eq(lz4_decompress_block(ov3, 64)?, b"XYZXYZXYZXYZ")
+
+    // 3. Match-length 0xFF chain with both small max_out and u64::MAX max_out -> no overflow trap, no OOM!
+    let ml_chain: Vec<u8> = [0x1fu8, 'A', 0x01u8, 0x00u8]
+    for _ in 0..4096 { ml_chain.push(0xffu8) }
+    assert (try lz4_decompress_block(ml_chain, 1024)) is .Err(.OutputLimit { limit: 1024 })
+    assert (try lz4_decompress_block(ml_chain, std.u64.MAX)) is .Err(.Truncated)
+
+    // 4. Literal-length 0xFF chain with both small max_out and u64::MAX max_out
+    let ll_chain: Vec<u8> = [0xf0u8]
+    for _ in 0..4096 { ll_chain.push(0xffu8) }
+    assert (try lz4_decompress_block(ll_chain, 1024)) is .Err(.OutputLimit { limit: 1024 })
+    assert (try lz4_decompress_block(ll_chain, std.u64.MAX)) is .Err(.Truncated)
+
+    // 5. Final literal-only sequence with non-zero match-length nibble MUST be rejected (corrupt/truncated)!
+    assert (try lz4_decompress_block([0x15u8, 'A'], 1024)) is .Err
+    assert (try lz4_decompress_block([0x0fu8], 1024)) is .Err
+
+    // 6. Prepended 0xFFFFFFFF declared size with u64::MAX max_out on tiny buffer -> Truncated, no OOM
+    let prep_max: [u8; 6] = [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x10u8, 'A']
+    assert (try lz4_decompress_prepended(prep_max, std.u64.MAX)) is .Err(.CorruptData { .. })
+}
+
+test "review pack: tar path traversal, huge base-256, cursor OOB, missing EOF, truncated PAX" {
+    // 1. Path traversal entries MUST be rejected by TarStreamReader / tar_read_all!
+    let traversal_paths: Vec<str> = [
+        "../escape.txt",
+        "accounts/../../etc/passwd",
+        "/etc/passwd",
+        "accounts/..",
+        "a\\..\\b",
+    ]
+    for bad_path in traversal_paths {
+        let b = std.bytes.Bytes.new()
+        tar_write_entry(mut b, bad_path, b"evil")
+        tar_finish(mut b)
+        assert (try tar_read_all(b.view_of())) is .Err(.CorruptData { .. })
+    }
+
+    // Traversal via USTAR prefix + name (".." + "/" + "evil")
+    let ustar_trav = std.bytes.Bytes.new()
+    ustar_trav.push_bytes(rev_tar_hdr(b"evil", b"00000000000\x00", '0', b"ustar\x0000", b".."))
+    tar_finish(mut ustar_trav)
+    assert (try tar_read_all(ustar_trav.view_of())) is .Err(.CorruptData { .. })
+
+    // Traversal via PAX 'x' header
+    let pax_trav = std.bytes.Bytes.new()
+    let pax_rec = b"19 path=../evil.txt\n"
+    pax_trav.push_bytes(rev_tar_hdr(b"pax", b"00000000024\x00", 'x', b"ustar\x0000", []))
+    pax_trav.push_bytes(pax_rec)
+    pax_trav.push_bytes(Vec.filled<u8>(512 - 20, 0u8))
+    pax_trav.push_bytes(rev_tar_hdr(b"safe.txt", b"00000000000\x00", '0', b"ustar\x0000", []))
+    tar_finish(mut pax_trav)
+    assert (try tar_read_all(pax_trav.view_of())) is .Err(.CorruptData { .. })
+
+    // Traversal via GNU LongName 'L' header
+    let gnu_trav = std.bytes.Bytes.new()
+    gnu_trav.push_bytes(rev_tar_hdr(b"././@LongLink", b"00000000012\x00", 'L', b"ustar  \x00", []))
+    gnu_trav.push_bytes(b"../gnu.tx\x00")
+    gnu_trav.push_bytes(Vec.filled<u8>(512 - 10, 0u8))
+    gnu_trav.push_bytes(rev_tar_hdr(b"safe.txt", b"00000000000\x00", '0', b"ustar\x0000", []))
+    tar_finish(mut gnu_trav)
+    assert (try tar_read_all(gnu_trav.view_of())) is .Err(.CorruptData { .. })
+
+    // Base-256 mode > u32::MAX rejected cleanly
+    let bad_mode_hdr = rev_tar_hdr(b"m.txt", b"00000000000\x00", '0', b"ustar\x0000", [])
+    bad_mode_hdr[100] = 0x80u8
+    bad_mode_hdr[101] = 0u8
+    bad_mode_hdr[102] = 0u8
+    bad_mode_hdr[103] = 0x01u8 // 1 << 32 > u32::MAX
+    for i in 104..108 { bad_mode_hdr[i] = 0u8 }
+    for i in 148..156 { bad_mode_hdr[i] = ' ' }
+    let msum: u64 = 0
+    for i in 0..512 { msum += bad_mode_hdr[i].to_u64() }
+    let mzero: u8 = '0'
+    let mv: u64 = msum
+    let mk: u64 = 6
+    while mk > 0 { mk -= 1; bad_mode_hdr[148 + mk] = mzero + (mv & 7).to_u8(); mv >>= 3 }
+    bad_mode_hdr[154] = 0u8; bad_mode_hdr[155] = ' '
+    let bad_mode_arc = std.bytes.Bytes.new()
+    bad_mode_arc.push_bytes(bad_mode_hdr)
+    tar_finish(mut bad_mode_arc)
+    assert (try tar_read_all(bad_mode_arc.view_of())) is .Err(.CorruptData { .. })
+
+    // Truncated archive whose entry claims size == raw.len() fails Truncated immediately without over-allocating
+    let trunc_claim = std.bytes.Bytes.new()
+    trunc_claim.push_bytes(rev_tar_hdr(b"big.bin", b"00000001000\x00", '0', b"ustar\x0000", [])) // size = 512 == raw.len()
+    assert trunc_claim.len() == 512
+    assert (try tar_read_all(trunc_claim.view_of())) is .Err(.Truncated)
+
+    // 2. Huge base-256 sizes: overflow (> u64::MAX), u64::MAX, negative, invalid high byte
+    let bad_b256_sizes: Vec<[u8; 12]> = [
+        [0x80u8, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],                   // 2^80 overflow
+        [0x80u8, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], // u64::MAX
+        [0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], // -1
+        [0x81u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],                      // invalid 0x81
+    ]
+    for sz in bad_b256_sizes {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(rev_tar_hdr(b"big.bin", sz, '0', b"ustar\x0000", []))
+        tar_finish(mut b)
+        assert (try tar_read_all(b.view_of())) is .Err
+    }
+
+    // 3. Truncated PAX headers & malformed PAX payloads
+    let pax_good = std.bytes.Bytes.new()
+    let prec = b"16 path=ok.bin\n"
+    pax_good.push_bytes(rev_tar_hdr(b"pax", b"00000000017\x00", 'x', b"ustar\x0000", []))
+    pax_good.push_bytes(prec)
+    pax_good.push_bytes(Vec.filled<u8>(512 - 15, 0u8))
+    pax_good.push_bytes(rev_tar_hdr(b"f", b"00000000000\x00", '0', b"ustar\x0000", []))
+    tar_finish(mut pax_good)
+    let pax_raw = pax_good.into_vec()
+    // Truncating anywhere before EOF must fail cleanly
+    for cut in [1u64, 511, 512, 520, 1024, 1536, 2048] {
+        assert (try tar_read_all(pax_raw.view_of()[0..cut])) is .Err
+    }
+
+    // Malformed PAX records: decimal overflow length, negative garbage mtime, trailing dot mtime, rec_len < min
+    let bad_pax_recs: Vec<[u8]> = [
+        b"99999999999999999999999999999 path=a\n",
+        b"17 mtime=-garbage\n",
+        b"10 mtime=-\n",
+        b"13 mtime=123.\n",
+        b"3 a=b\n",
+        b"10 path=a",
+        b"10 nokeyval\n",
+    ]
+    for rec in bad_pax_recs {
+        let b = std.bytes.Bytes.new()
+        let sz_oct: [u8; 12] = [0u8; 12]
+        let v = rec.len()
+        let zero_ch: u8 = '0'
+        let k: u64 = 11
+        while k > 0 {
+            k -= 1
+            sz_oct[k] = zero_ch + (v & 7).to_u8()
+            v >>= 3
+        }
+        b.push_bytes(rev_tar_hdr(b"pax", sz_oct, 'x', b"ustar\x0000", []))
+        b.push_bytes(rec)
+        let pad = (512 - (rec.len() & 511)) & 511
+        b.push_bytes(Vec.filled<u8>(pad, 0u8))
+        b.push_bytes(rev_tar_hdr(b"f", b"00000000000\x00", '0', b"ustar\x0000", []))
+        tar_finish(mut b)
+        assert (try tar_read_all(b.view_of())) is .Err(.CorruptData { .. })
+    }
+
+    // 4. TarStreamReader.step with cursor > chunk.len() MUST fail cleanly (never trap!)
+    let r = TarStreamReader.new()
+    let bad_cursor: u64 = 100
+    assert (try r.step(b"short", mut bad_cursor)) is .Err(.CorruptData { .. })
+}
+
+// ============================================================================
+// Adversarial Review Tests: LZ4 *_into Append/Isolation/Overflow
+// and ZstdStreamEncoder Multi-Frame / Reset / Flush / Edge-Case Audits
+// ============================================================================
+
+test "review m6 pack: lz4 *_into non-empty out append, offset isolation, all error truncations, and 64KiB distance boundary" {
+    // 1. Overlapping distances 1..=65 decoded into a NON-EMPTY out buffer (64-byte sentinel prefix)
+    let prefix: Vec<u8> = Vec.with_capacity_u8(64)
+    for i in 0u64..64 { prefix.push(((i * 37 + 11) & 0xFF).to_u8()) }
+
+    for dist in [1u64, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+        let pat: Vec<u8> = Vec.with_capacity_u8(dist * 24)
+        for _ in 0u64..24 {
+            for k in 0u64..dist { pat.push(((k * 13 + 7) & 0xFF).to_u8()) }
+        }
+        let cbuf = prefix.clone()
+        lz4_compress_block_into(pat, mut cbuf)
+        assert std.bytes.eq(cbuf.view_of()[0..64], prefix)
+
+        let dbuf = prefix.clone()
+        lz4_decompress_block_into(cbuf.view_of()[64..], pat.len(), mut dbuf)?
+        assert dbuf.len() == 64 + pat.len()
+        assert std.bytes.eq(dbuf.view_of()[0..64], prefix)
+        assert std.bytes.eq(dbuf.view_of()[64..], pat)
+    }
+
+    // 2. Offset isolation: pre-existing prefix bytes MUST NEVER be reachable by match offsets!
+    // (a) 0 literals + offset=1 despite 64 prefix bytes!
+    let zero_lit_match: [u8; 3] = [0x00u8, 0x01u8, 0x00u8]
+    let out_a = prefix.clone()
+    assert (try lz4_decompress_block_into(zero_lit_match, 1024, mut out_a)) is .Err(.CorruptData { .. })
+    assert out_a.len() == 64 && std.bytes.eq(out_a, prefix)
+
+    // (b) 4 literals ("ABCD") then offset=5 (reaches 1 byte into prefix!)
+    let reach_one: [u8; 7] = [0x40u8, 'A', 'B', 'C', 'D', 0x05u8, 0x00u8]
+    let out_b = prefix.clone()
+    assert (try lz4_decompress_block_into(reach_one, 1024, mut out_b)) is .Err(.CorruptData { .. })
+    assert out_b.len() == 64 && std.bytes.eq(out_b, prefix)
+
+    // (c) Valid sequence 1 (writes 6 bytes "XYXYXY"), then sequence 2 tries offset=7 (reaches 1 byte into prefix!)
+    let seq2_reach: [u8; 10] = [0x20u8, 'X', 'Y', 0x02u8, 0x00u8, 0x00u8, 0x07u8, 0x00u8, 0x00u8, 0x00u8]
+    let out_c = prefix.clone()
+    assert (try lz4_decompress_block_into(seq2_reach, 1024, mut out_c)) is .Err(.CorruptData { .. })
+    assert out_c.len() == 64 && std.bytes.eq(out_c, prefix)
+
+    // 3. Verify EVERY error path truncates non-empty `out` back to `start_len` AFTER partial writes!
+    let partial_errors: Vec<Vec<u8>> = [
+        // Truncated lit_len ext after valid sequence 1 (2 lits + 4 match = 6 bytes written)
+        [0x20u8, 'A', 'B', 0x02u8, 0x00u8, 0xF0u8],
+        // Truncated literal payload after valid sequence 1
+        [0x20u8, 'A', 'B', 0x02u8, 0x00u8, 0x50u8, '1', '2'],
+        // Non-zero match nibble at EOF after valid sequence 1
+        [0x20u8, 'A', 'B', 0x02u8, 0x00u8, 0x13u8, 'Z'],
+        // Truncated 1-byte offset after valid sequence 1
+        [0x20u8, 'A', 'B', 0x02u8, 0x00u8, 0x10u8, 'Z', 0x01u8],
+        // Zero offset after valid sequence 1
+        [0x20u8, 'A', 'B', 0x02u8, 0x00u8, 0x10u8, 'Z', 0x00u8, 0x00u8],
+        // Truncated match_len ext after valid sequence 1
+        [0x20u8, 'A', 'B', 0x02u8, 0x00u8, 0x1Fu8, 'Z', 0x01u8, 0x00u8],
+    ]
+    for bad in partial_errors {
+        let ob = prefix.clone()
+        assert (try lz4_decompress_block_into(bad, 1024, mut ob)).is_err()
+        assert ob.len() == 64 && std.bytes.eq(ob, prefix)
+    }
+
+    // OutputLimit on non-empty out during lit_len ext, lit copy, match_len ext, and match copy (after partial writes)
+    let ob_l1 = prefix.clone()
+    assert (try lz4_decompress_block_into([0x20u8, 'A', 'B', 0x02u8, 0x00u8, 0xF0u8, 0x00u8], 10, mut ob_l1)) is .Err(.OutputLimit { limit: 10 })
+    assert ob_l1.len() == 64 && std.bytes.eq(ob_l1, prefix)
+
+    let ob_l2 = prefix.clone()
+    assert (try lz4_decompress_block_into([0x20u8, 'A', 'B', 0x02u8, 0x00u8, 0x50u8, '1', '2', '3', '4', '5'], 10, mut ob_l2)) is .Err(.OutputLimit { limit: 10 })
+    assert ob_l2.len() == 64 && std.bytes.eq(ob_l2, prefix)
+
+    let ob_m1 = prefix.clone()
+    assert (try lz4_decompress_block_into([0x20u8, 'A', 'B', 0x02u8, 0x00u8, 0x0Fu8, 0x01u8, 0x00u8, 0x00u8], 20, mut ob_m1)) is .Err(.OutputLimit { limit: 20 })
+    assert ob_m1.len() == 64 && std.bytes.eq(ob_m1, prefix)
+
+    let ob_m2 = prefix.clone()
+    assert (try lz4_decompress_block_into([0x20u8, 'A', 'B', 0x02u8, 0x00u8, 0x05u8, 0x01u8, 0x00u8], 10, mut ob_m2)) is .Err(.OutputLimit { limit: 10 })
+    assert ob_m2.len() == 64 && std.bytes.eq(ob_m2, prefix)
+
+    // 4. max_out = 0 and u64::MAX boundary attacks with non-empty out
+    let ob_z = prefix.clone()
+    lz4_decompress_block_into([], 0, mut ob_z)?
+    lz4_decompress_block_into([0x00u8], 0, mut ob_z)?
+    assert ob_z.len() == 64 && std.bytes.eq(ob_z, prefix)
+    assert (try lz4_decompress_block_into([0x10u8, 'A'], 0, mut ob_z)) is .Err(.OutputLimit { limit: 0 })
+    assert (try lz4_decompress_block_into([0xF0u8, 0x00u8], 0, mut ob_z)) is .Err(.OutputLimit { limit: 0 })
+    assert (try lz4_decompress_block_into([0x01u8], 0, mut ob_z)) is .Err(.Truncated)
+    assert ob_z.len() == 64 && std.bytes.eq(ob_z, prefix)
+
+    // 0xFF literal & match chains with max_out = u64::MAX on non-empty out (no u64 overflow!)
+    let ff_lit: Vec<u8> = [0xF0u8]
+    for _ in 0..2048 { ff_lit.push(0xFFu8) }
+    let ob_ff1 = prefix.clone()
+    assert (try lz4_decompress_block_into(ff_lit, std.u64.MAX, mut ob_ff1)) is .Err(.Truncated)
+    assert ob_ff1.len() == 64 && std.bytes.eq(ob_ff1, prefix)
+
+    let ff_ml: Vec<u8> = [0x1Fu8, 'A', 0x01u8, 0x00u8]
+    for _ in 0..2048 { ff_ml.push(0xFFu8) }
+    let ob_ff2 = prefix.clone()
+    assert (try lz4_decompress_block_into(ff_ml, std.u64.MAX, mut ob_ff2)) is .Err(.Truncated)
+    assert ob_ff2.len() == 64 && std.bytes.eq(ob_ff2, prefix)
+
+    // 5. Exact 65_535 vs 65_536 match distance boundary in lz4_compress_block_into (must NEVER emit offset == 0!)
+    for gap in [65_534u64, 65_535, 65_536, 65_537] {
+        let buf: Vec<u8> = Vec.with_capacity_u8(gap + 32)
+        let marker: [u8; 16] = b"UNIQUE_MARKER_16"
+        buf.push_bytes(marker)
+        let st: u64 = 0x1122_3344_5566_7788u64 ^ gap
+        for _ in 0u64..(gap - 16) {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            buf.push((st >> 56).to_u8())
+        }
+        buf.push_bytes(marker)
+        buf.push_bytes(b"TAIL_BYTES_12345")
+        let comp: Vec<u8> = []
+        lz4_compress_prepended_into(buf, mut comp)
+        let dec = prefix.clone()
+        lz4_decompress_prepended_into(comp, buf.len() + 64, mut dec)?
+        assert dec.len() == 64 + buf.len()
+        assert std.bytes.eq(dec.view_of()[0..64], prefix)
+        assert std.bytes.eq(dec.view_of()[64..], buf)
+    }
+
+    // 6. Contradictory prepended-size header where body produces MORE than declared expected (expected < max_out)
+    //    MUST report CorruptData (length mismatch), NOT misleading OutputLimit { limit: expected }!
+    let over_body: Vec<u8> = []
+    over_body.push_u32_le(5u32) // claims 5 bytes, max_out = 1024
+    over_body.push_bytes(lz4_compress_block(b"0123456789")) // actually 10 bytes!
+    let ob_over = prefix.clone()
+    assert (try lz4_decompress_prepended_into(over_body, 1024, mut ob_over)) is .Err(.CorruptData { .. })
+    assert ob_over.len() == 64 && std.bytes.eq(ob_over, prefix)
+
+    let zero_hdr_over: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0x10u8, 'A']
+    let ob_zo = prefix.clone()
+    assert (try lz4_decompress_prepended_into(zero_hdr_over, 1024, mut ob_zo)) is .Err(.CorruptData { .. })
+    assert ob_zo.len() == 64 && std.bytes.eq(ob_zo, prefix)
+
+    // Whereas expected == max_out with oversized bomb MUST still fail OutputLimit { limit: max_out }!
+    let exact_cap_bomb: Vec<u8> = [0x05u8, 0u8, 0u8, 0u8, 0x1Fu8, 'A', 0x01u8, 0x00u8, 0xFFu8, 0x00u8]
+    let ob_cb = prefix.clone()
+    assert (try lz4_decompress_prepended_into(exact_cap_bomb, 5, mut ob_cb)) is .Err(.OutputLimit { limit: 5 })
+    assert ob_cb.len() == 64 && std.bytes.eq(ob_cb, prefix)
+
+    // Declared expected = 5 with empty body -> CorruptData, prefix preserved
+    let empty_body_claim: [u8; 4] = [5u8, 0u8, 0u8, 0u8]
+    let ob_eb = prefix.clone()
+    assert (try lz4_decompress_prepended_into(empty_body_claim, 1024, mut ob_eb)) is .Err(.CorruptData { .. })
+    assert ob_eb.len() == 64 && std.bytes.eq(ob_eb, prefix)
+}
+
+test "review m6 pack: ZstdStreamEncoder flush-before-push, mid-frame reset, multi-frame block boundaries, levels, and corruption" {
+    // 1. flush() before any push, double flush, empty push, then finish -> valid empty frame!
+    let enc = ZstdStreamEncoder.new(1)
+    let out_e: Vec<u8> = [0xDEu8, 0xADu8]
+    enc.flush(mut out_e)
+    enc.flush(mut out_e)
+    enc.push([], mut out_e)
+    enc.flush(mut out_e)
+    enc.finish(mut out_e)?
+    assert enc.is_finished() && enc.total_in == 0
+    assert out_e[0] == 0xDEu8 && out_e[1] == 0xADu8
+    assert zstd_decompress(out_e.view_of()[2..], 64)?.len() == 0
+
+    // 2. push() and flush() AFTER finish() must be safe no-ops without corrupting the finished frame
+    let finished_len = out_e.len()
+    enc.push(b"should-be-ignored-after-finish", mut out_e)
+    enc.flush(mut out_e)
+    assert out_e.len() == finished_len
+    assert enc.total_in == 0
+    assert zstd_decompress(out_e.view_of()[2..], 64)?.len() == 0
+
+    // 3. flush() before push, then actual data, then double flush, then more data, then finish
+    enc.reset()
+    assert !enc.is_finished() && enc.total_in == 0
+    let out_f: Vec<u8> = []
+    enc.flush(mut out_f)
+    enc.push(b"alpha-", mut out_f)
+    enc.flush(mut out_f)
+    enc.flush(mut out_f)
+    enc.push([], mut out_f)
+    enc.push(b"beta!", mut out_f)
+    enc.finish(mut out_f)?
+    assert enc.total_in == 11
+    assert std.bytes.eq(zstd_decompress(out_f, 128)?, b"alpha-beta!")
+
+    // 4. Mid-frame reset() (after push + flush WITHOUT calling finish!) produces clean subsequent frame
+    enc.reset()
+    let discarded: Vec<u8> = []
+    enc.push(b"aborted-frame-payload-1234567890", mut discarded)
+    enc.flush(mut discarded)
+    assert !enc.is_finished() && enc.total_in == 32
+    enc.reset()
+    assert !enc.is_finished() && enc.total_in == 0
+    let clean_out: Vec<u8> = []
+    enc.push(b"fresh-after-abort", mut clean_out)
+    enc.finish(mut clean_out)?
+    assert enc.total_in == 17
+    assert std.bytes.eq(zstd_decompress(clean_out, 128)?, b"fresh-after-abort")
+
+    // 5. Multi-frame concatenation across exact BLOCK_MAX (131_072) boundaries into non-empty output buffer
+    let frame_sizes: Vec<u64> = [0, 1, 131_071, 131_072, 131_073, 200_000]
+    let expected_all: Vec<u8> = Vec.with_capacity_u8(600_000)
+    let multi_buf: Vec<u8> = [0x11u8, 0x22u8, 0x33u8]
+    for fidx in 0u64..frame_sizes.len() {
+        let fsz = frame_sizes[fidx]
+        let payload: Vec<u8> = Vec.with_capacity_u8(fsz)
+        let st: u64 = 0xabcd_0000u64 + fidx * 997
+        for i in 0u64..fsz {
+            let b: u8 = if (i & 255) < 160 {
+                ((i + fidx * 17) & 63).to_u8()
+            } else {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1)
+                (st >> 56).to_u8()
+            }
+            payload.push(b)
+        }
+        expected_all.push_bytes(payload)
+        enc.reset()
+        // Push in 3 unequal pieces with mid-frame flush
+        let p1 = fsz / 3
+        let p2 = (fsz * 2) / 3
+        enc.push(payload.view_of()[0..p1], mut multi_buf)
+        enc.flush(mut multi_buf)
+        enc.push(payload.view_of()[p1..p2], mut multi_buf)
+        enc.push(payload.view_of()[p2..fsz], mut multi_buf)
+        enc.finish(mut multi_buf)?
+        assert enc.total_in == fsz
+    }
+    assert multi_buf[0] == 0x11u8 && multi_buf[1] == 0x22u8 && multi_buf[2] == 0x33u8
+
+    // Decode all 6 concatenated frames via ZstdStreamDecoder.push_bounded and verify frames() == 6
+    let dec = ZstdStreamDecoder.new(expected_all.len() + 1024, ZSTD_DEFAULT_MAX_WINDOW)
+    let dec_out: Vec<u8> = Vec.with_capacity_u8(expected_all.len())
+    let stream_slice = multi_buf.view_of()[3..]
+    let pos: u64 = 0
+    loop {
+        let pair = dec.push_bounded(stream_slice[pos..], 4096, mut dec_out)?
+        assert pair.1 <= 4096
+        pos += pair.0
+        if pos == stream_slice.len() && pair.1 == 0 { break }
+    }
+    dec.finish()?
+    dec_out.push_bytes(dec.take_output())
+    assert dec.frames() == 6
+    assert std.bytes.eq(dec_out, expected_all)
+
+    // 6. All compression levels including negative, zero, 12, 13, 19, 22, 100
+    let sample: Vec<u8> = Vec.with_capacity_u8(16_384)
+    for i in 0u64..16_384 { sample.push(((i * 7 + (i >> 5)) & 0xFF).to_u8()) }
+    for lvl in [-5i32, -1i32, 0i32, 1i32, 2i32, 3i32, 6i32, 12i32, 13i32, 19i32, 22i32, 100i32] {
+        let e = ZstdStreamEncoder.new(lvl)
+        let c: Vec<u8> = []
+        e.push(sample.view_of()[0..5000], mut c)
+        e.flush(mut c)
+        e.push(sample.view_of()[5000..], mut c)
+        e.finish(mut c)?
+        assert std.bytes.eq(zstd_decompress(c, sample.len() + 64)?, sample)
+
+        let ci: Vec<u8> = []
+        zstd_compress_into(sample, lvl, mut ci)?
+        assert std.bytes.eq(zstd_decompress(ci, sample.len() + 64)?, sample)
+    }
+
+    // 7. Corruption detection on ZstdStreamEncoder frames (checksum flip, payload flip, 1-byte truncation)
+    let e_ck = ZstdStreamEncoder.new(3)
+    let frame_ok: Vec<u8> = []
+    e_ck.push(b"stream-encoder-integrity-payload-check-0123456789", mut frame_ok)
+    e_ck.finish(mut frame_ok)?
+    let bad_ck = frame_ok.clone()
+    let last_i = bad_ck.len() - 1
+    bad_ck[last_i] = bad_ck[last_i] ^ 0x01u8
+    assert (try zstd_decompress(bad_ck, 1024)) is .Err(.CorruptData { .. })
+    assert (try zstd_decompress(frame_ok.view_of()[0..(frame_ok.len() - 1)], 1024)) is .Err(.Truncated)
+
+    // 8. ZstdStreamDecoder 1-byte streaming on oversized 1GiB window frame & multi-frame (valid + oversized)
+    let win30 = pack_hex("28b52ffd00a0790000314769422077696e646f77206f6b21")?
+    let d_1b = ZstdStreamDecoder.new(1024, 65_536)
+    let o_1b: Vec<u8> = []
+    let hit_win_err = false
+    for i in 0u64..win30.len() {
+        match (try d_1b.push(win30.view_of()[i..(i + 1)], mut o_1b)) {
+            .Ok(_) => (),
+            .Err(PackError.WindowTooLarge { window }) => {
+                assert window == 1_073_741_824
+                hit_win_err = true
+                break
+            },
+            .Err(_) => assert false,
+        }
+    }
+    assert hit_win_err
+
+    // Valid small frame concatenated with oversized win30 frame fed 1 byte at a time
+    let combo = frame_ok.clone()
+    combo.push_bytes(win30)
+    let d_combo = ZstdStreamDecoder.new(1024, 65_536)
+    let o_combo: Vec<u8> = []
+    let hit_combo_win = false
+    for i in 0u64..combo.len() {
+        match (try d_combo.push(combo.view_of()[i..(i + 1)], mut o_combo)) {
+            .Ok(_) => (),
+            .Err(PackError.WindowTooLarge { .. }) => {
+                hit_combo_win = true
+                break
+            },
+            .Err(_) => assert false,
+        }
+    }
+    assert hit_combo_win
+}
+
+test "review m6 pack: ZstdStreamEncoder single 512 KiB multi-block push and reset reuse" {
+    let big: Vec<u8> = Vec.with_capacity_u8(524_288)
+    let st: u64 = 0xfeed_face_dead_beefu64
+    for i in 0u64..524_288 {
+        if (i & 2047) < 1200 {
+            big.push(((i & 127) ^ 0x55).to_u8())
+        } else {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            big.push((st >> 56).to_u8())
+        }
+    }
+    let enc = ZstdStreamEncoder.new(3)
+    let comp: Vec<u8> = Vec.with_capacity_u8(131_072)
+    enc.push(big, mut comp)
+    enc.finish(mut comp)?
+    assert enc.total_in == 524_288
+    assert std.bytes.eq(zstd_decompress(comp, 524_288)?, big)
+
+    // Immediate reset + small frame in same buffer
+    comp.clear()
+    enc.reset()
+    enc.push(b"after-512k", mut comp)
+    enc.finish(mut comp)?
+    assert enc.total_in == 10
+    assert std.bytes.eq(zstd_decompress(comp, 64)?, b"after-512k")
+}

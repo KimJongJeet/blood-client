@@ -1,0 +1,104 @@
+// A thread that does nothing but read accounts keeps what it has read lately. What stands at a place of the store, a record of the log or one
+// generation of a shard, never changes. So a row that is kept is as good as the file, until the account stands somewhere else.
+namespace accounts
+
+/// A row that is kept counts for so many bytes beside its data.
+const RECENT_ROW_BYTES: u64 = 160u64
+/// An account that would take more than this part of the room is read again each time.
+const RECENT_LARGEST_PART: u64 = 64u64
+
+/// Where an account stands. `segment`: that of the log and one, 0 for a shard. `at`: the beginning of the record, or the generation of the shard.
+@derive(Copy, Eq)
+priv struct RowPlace {
+    segment: u64
+    at: u64
+    slot: u64
+}
+
+priv struct RecentRow {
+    place: RowPlace
+    account: Option<codec.StoredAccount>
+}
+
+/// What was read lately. When the rows take half of the room, they become the old ones, and those that were the old ones until then are gone. An old
+/// one that is asked for again counts as new.
+pub struct RecentReads {
+    priv new_rows: Map<codec.Key, RecentRow>
+    priv old_rows: Map<codec.Key, RecentRow>
+    priv new_bytes: u64
+    priv room: u64
+}
+
+/// Keeps rows of up to `room` bytes.
+pub fn RecentReads.new(room: u64) -> RecentReads {
+    RecentReads {
+        new_rows: Map.new<codec.Key, RecentRow>(),
+        old_rows: Map.new<codec.Key, RecentRow>(),
+        new_bytes: 0u64,
+        room,
+    }
+}
+
+/// The account, if it was read at this place.
+priv fn RecentReads.find(mut r: RecentReads, key: codec.Key, place: RowPlace) -> Option<Option<codec.StoredAccount>> {
+    if r.new_rows.get_view(key) is .Some(row) {
+        return if row.place == place { .Some(clone_option_account(row.account)) } else { .None }
+    }
+    let .Some(row) = r.old_rows.remove(key) else { return .None }
+    if row.place != place { return .None }
+    let found = clone_option_account(row.account)
+    r.keep(key, place, found)
+    .Some(move found)
+}
+
+priv fn RecentReads.keep(mut r: RecentReads, key: codec.Key, place: RowPlace, account: Option<codec.StoredAccount>) {
+    let bytes = RECENT_ROW_BYTES + match account {
+        .Some(a) => a.data.len(),
+        .None => 0u64,
+    }
+    if bytes > r.room / RECENT_LARGEST_PART { return }
+    if r.new_bytes + bytes > r.room / 2u64 {
+        r.old_rows = std.mem.replace(mut r.new_rows, Map.new<codec.Key, RecentRow>())
+        r.new_bytes = 0u64
+    }
+    r.new_rows.insert(key, RecentRow { place, account: clone_option_account(account) })
+    r.new_bytes += bytes
+}
+
+/// The account as `AccountSnapshotView.get` reads it, from the memory of this thread if it stands where it has stood before.
+pub fn AccountSnapshotView.get_recent(
+    v: AccountSnapshotView,
+    key: codec.Key,
+    mut recent: RecentReads,
+) -> Option<codec.StoredAccount> needs { std.sys.Fs } fails { AccountsError } {
+    if v.layer_front is .Some(lf) {
+        if lf.overlay.get_view(key) is .Some(newest) { return clone_option_account_normalized(newest) }
+    }
+    if v.log_index.get_cloned(key) is .Some(loc) {
+        if loc.closed { return .None }
+        let place = RowPlace { segment: loc.segment + 1u64, at: loc.offset, slot: loc.slot }
+        let known = recent.find(key, place)
+        if move known is .Some(found) { return move found }
+        let read = clone_option_account_normalized(read_log_record_at(v.dir, loc)?)
+        recent.keep(key, place, read)
+        return read
+    }
+    if v.shards[key_shard(key)] is .Some(meta) {
+        let place = RowPlace { segment: 0u64, at: meta.generation, slot: meta.compacted_slot }
+        let known = recent.find(key, place)
+        if move known is .Some(found) { return move found }
+        let read = base_shard_get(v.dir, meta, key)?
+        recent.keep(key, place, read)
+        return read
+    }
+    .None
+}
+
+/// The slot of the snapshot that has brought what the store has of the account, or has told that it is gone. Nothing for an account that stands in its
+/// shard: a shard does not keep the slots of its rows.
+pub fn AccountSnapshotView.changed_by(v: AccountSnapshotView, key: codec.Key) -> Option<u64> {
+    if v.layer_front is .Some(lf) {
+        if lf.overlay.contains(key) { return .Some(lf.slot) }
+    }
+    if v.log_index.get_cloned(key) is .Some(loc) { .Some(loc.slot) } else { .None }
+}

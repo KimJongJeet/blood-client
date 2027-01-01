@@ -1,0 +1,3185 @@
+/// Adversarial breaker and stress suite.
+///
+/// Covers:
+/// 1. Prefix-8 collision breakers across Base shards (including multi-page collisions via
+///    `BaseShardStreamWriter` + `install_prebuilt_base`), Change Log updates & tombstones,
+///    and `LayerFront` overlays (`run_m6_prefix8_collision_breakers`).
+/// 2. Real multi-threaded OS stress over `evloop.PublishedCell` + `evloop.SharedEpochReclaimer`
+///    with 4 concurrent reader threads + 1 writer thread retiring 500 paths, asserting zero
+///    early reclamation while any older epoch is pinned and 100% reclamation after exit
+///    (`run_m6_concurrency_breakers`).
+/// 3. Hostile streaming snapshot archive breakers written to disk (`bad_magic`, truncated
+///    mid-zstd, `../etc/passwd` path traversal, symlink & hardlink entries, mismatched manifest
+///    `LtHash`, conservation-preserving 1-lamport steal, capitalization mismatch, 11 MiB
+///    oversized account, stale incremental slot, missing file) with `strict: bool` mode for
+///    pre-merge vs post-merge verification (`run_m6_streaming_breakers` /
+///    `run_m6_streaming_breakers_with_mode`).
+/// 4. Hostile disk-backed index spill and off-loop `prepare_layer_against_view` breakers
+///    (`run_m6_spill_and_prepare_breakers`).
+/// 5. Large-scale multi-volume `HistoryStore` fork/replacement, sealed-volume, crash-tail
+///    garbage, corrupt `vol.desc`, truncated data file, and `VolumeGap` refusal breakers
+///    (`run_m6_history_breakers`).
+namespace breakers
+
+/// Target 8-byte big-endian prefix shared by all 8 colliding keys in the prefix-8 breaker.
+pub const COLLISION_PREFIX8: u64 = 0xDEADBEEF_CAFEBABEu64
+/// Number of retired file paths stressed in the concurrent `PublishedCell` + `SharedEpochReclaimer` drill.
+pub const RETIRED_PATH_COUNT: u64 = 500u64
+/// Oversized account payload (11 MiB, exceeding Solana's 10 MiB `codec.MAX_ACCOUNT_DATA_LEN`).
+pub const OVERSIZED_ACCOUNT_BYTES: u64 = 11_534_336u64
+
+// ============================================================================
+// Common Helpers
+// ============================================================================
+
+priv fn the_record(mut rep: BreakerReport, ok: bool, fail_note: str) {
+    rep.iterations += 1u64
+    if !ok {
+        rep.failures += 1u64
+        rep.notes.push(fail_note.clone())
+    }
+}
+
+priv fn the_merge(mut dst: BreakerReport, src: BreakerReport) {
+    dst.iterations += src.iterations
+    dst.failures += src.failures
+    for i in 0u64..src.notes.len() {
+        dst.notes.push(src.notes[i].clone())
+    }
+}
+
+priv fn copy_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(src.len())
+    if !src.is_empty() {
+        out.push_bytes(src)
+    }
+    out
+}
+
+priv fn key_with_prefix8(prefix8: u64, tag: u8, id: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = ((prefix8 >> 56u64) & 0xFFu64).to_u8()
+    b[1] = ((prefix8 >> 48u64) & 0xFFu64).to_u8()
+    b[2] = ((prefix8 >> 40u64) & 0xFFu64).to_u8()
+    b[3] = ((prefix8 >> 32u64) & 0xFFu64).to_u8()
+    b[4] = ((prefix8 >> 24u64) & 0xFFu64).to_u8()
+    b[5] = ((prefix8 >> 16u64) & 0xFFu64).to_u8()
+    b[6] = ((prefix8 >> 8u64) & 0xFFu64).to_u8()
+    b[7] = (prefix8 & 0xFFu64).to_u8()
+    b[8] = tag
+    let i: u64 = 9u64
+    while i < 24u64 {
+        b[i] = ((tag.to_u64() * 31u64 + i * 17u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    b[24] = ((id >> 56u64) & 0xFFu64).to_u8()
+    b[25] = ((id >> 48u64) & 0xFFu64).to_u8()
+    b[26] = ((id >> 40u64) & 0xFFu64).to_u8()
+    b[27] = ((id >> 32u64) & 0xFFu64).to_u8()
+    b[28] = ((id >> 24u64) & 0xFFu64).to_u8()
+    b[29] = ((id >> 16u64) & 0xFFu64).to_u8()
+    b[30] = ((id >> 8u64) & 0xFFu64).to_u8()
+    b[31] = (id & 0xFFu64).to_u8()
+    codec.Key { bytes: b }
+}
+
+priv fn tagged_key(tag: u8, id: u64) -> codec.Key {
+    let pfx: u64 = ((tag.to_u64() & 0xFFu64) << 56u64) | ((id & 0x00FF_FFFF_FFFF_FFFFu64) ^ 0x0011_2233_4455_6677u64)
+    key_with_prefix8(pfx, tag, id)
+}
+
+priv fn make_account(lamports: u64, owner: codec.Key, data: [u8]) -> codec.StoredAccount {
+    codec.StoredAccount {
+        lamports,
+        owner,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: copy_vec(data),
+    }
+}
+
+priv fn make_patterned_account(
+    lamports: u64,
+    owner: codec.Key,
+    data_len: u64,
+    seed: u8,
+) -> codec.StoredAccount {
+    let buf: Vec<u8> = Vec.with_capacity_u8(data_len)
+    let i: u64 = 0u64
+    while i < data_len {
+        buf.push(((seed.to_u64() + i * 13u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    codec.StoredAccount {
+        lamports,
+        owner,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: move buf,
+    }
+}
+
+priv fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v: Vec<u8> = std.slice.to_vec(bytes)
+    std.sys.Fs.write(path, v)?
+}
+
+priv fn append_file(path: str, extra: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+    let _ = std.sys.Fs.write_at(fd, st.len, extra)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+priv fn truncate_file(path: str, new_len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, new_len)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+priv fn flip_bit(path: str, byte_offset: u64, bit: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: Vec<u8> = std.sys.Fs.read(path)?
+    if byte_offset < raw.len() {
+        let mask: u8 = (1u64 << (bit & 7u64)).to_u8()
+        raw[byte_offset] = raw[byte_offset] ^ mask
+        std.sys.Fs.write(path, raw)?
+    }
+}
+
+priv fn file_has_magic(path: str, magic: [u8; 4]) -> bool needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
+    match raw_opt {
+        .Some(raw) => raw.len() >= 4u64
+            && raw[0] == magic[0]
+            && raw[1] == magic[1]
+            && raw[2] == magic[2]
+            && raw[3] == magic[3],
+        .None => false,
+    }
+}
+
+priv fn make_spl_mint_data(decimals: u8, supply: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(82u64)
+    out.push_u32_le(0u32) // mint_authority = None
+    for _ in 0u64..32u64 { out.push_byte(0u8) }
+    out.push_u64_le(supply)
+    out.push_byte(decimals)
+    out.push_byte(1u8) // is_initialized = true
+    out.push_u32_le(0u32) // freeze_authority = None
+    for _ in 0u64..32u64 { out.push_byte(0u8) }
+    out.into_vec()
+}
+
+priv fn make_spl_token_data(
+    mint: codec.Key,
+    owner: codec.Key,
+    amount: u64,
+    delegate_opt: Option<codec.Key>,
+    state: u8,
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(165u64)
+    out.push_bytes(mint.bytes[0..32])
+    out.push_bytes(owner.bytes[0..32])
+    out.push_u64_le(amount)
+    match delegate_opt {
+        .Some(del) => {
+            out.push_u32_le(1u32)
+            out.push_bytes(del.bytes[0..32])
+        },
+        .None => {
+            out.push_u32_le(0u32)
+            for _ in 0u64..32u64 { out.push_byte(0u8) }
+        },
+    }
+    out.push_byte(state)
+    out.push_u32_le(0u32) // is_native = None
+    out.push_u64_le(0u64)
+    out.push_u64_le(if delegate_opt.is_some() { amount } else { 0u64 })
+    out.push_u32_le(0u32) // close_authority = None
+    for _ in 0u64..32u64 { out.push_byte(0u8) }
+    out.into_vec()
+}
+
+priv fn rows_match_expected(
+    got: [(codec.Key, codec.StoredAccount)],
+    expected: [(codec.Key, codec.StoredAccount)],
+) -> bool {
+    if got.len() != expected.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < got.len() {
+        if got[i].0 != expected[i].0 {
+            return false
+        }
+        if !accounts.stored_account_eq(got[i].1, expected[i].1) {
+            return false
+        }
+        if i > 0u64 && accounts.compare_keys(got[i - 1u64].0, got[i].0) != std.Ordering.Less {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rows_match_set_unordered(
+    got: [(codec.Key, codec.StoredAccount)],
+    expected: [(codec.Key, codec.StoredAccount)],
+) -> bool {
+    if got.len() != expected.len() {
+        return false
+    }
+    let sorted_got: Vec<(codec.Key, codec.StoredAccount)> = Vec.with_capacity(got.len())
+    for i in 0u64..got.len() {
+        sorted_got.push((got[i].0, accounts.clone_stored_account(got[i].1)))
+    }
+    sorted_got.sort_by { a, b => accounts.compare_keys(a.0, b.0) }
+
+    let sorted_exp: Vec<(codec.Key, codec.StoredAccount)> = Vec.with_capacity(expected.len())
+    for j in 0u64..expected.len() {
+        sorted_exp.push((expected[j].0, accounts.clone_stored_account(expected[j].1)))
+    }
+    sorted_exp.sort_by { a, b => accounts.compare_keys(a.0, b.0) }
+
+    rows_match_expected(sorted_got.view_of(), sorted_exp.view_of())
+}
+
+priv fn compute_rows_lthash(rows: [(codec.Key, codec.StoredAccount)]) -> hash.LtHash {
+    let lt = hash.LtHash.identity()
+    for i in 0u64..rows.len() {
+        let k = rows[i].0
+        let a = rows[i].1
+        if a.lamports > 0u64 {
+            lt.add_account(k.bytes, a.owner.bytes, a.lamports, a.executable, a.data.view_of())
+        }
+    }
+    lt
+}
+
+// ============================================================================
+// Suite 1: Prefix-8 Collision Breaker
+// ============================================================================
+
+/// Constructs 8 distinct 32-byte pubkeys sharing the exact 8-byte big-endian prefix
+/// `0xDEADBEEF_CAFEBABE` and hammers `AccountStore` / `AccountSnapshotView` across:
+/// 1. Base shard storage (with adjacent colliding-shard neighbors `prefix-1` and `prefix+1`)
+/// 2. Change Log updates, tombstones, and create-then-tombstone lifecycles + reopen
+/// 3. `LayerFront` overlay shadowing Base, overriding Change Log, reviving tombstones,
+///    tombstoning live Base & Log keys, and inserting brand-new colliding keys
+/// 4. Shard compaction and multi-page collisions (all 8 colliding keys spanning 3+ 16 KiB
+///    pages via `BaseShardStreamWriter` + `install_prebuilt_base`).
+pub fn run_m6_prefix8_collision_breakers(dir: str) -> BreakerReport needs { std.sys.Fs } {
+    let rep = BreakerReport {
+        suite: "the_prefix8_collisions",
+        iterations: 0u64,
+        failures: 0u64,
+        notes: [],
+    }
+
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+    let sub_main: str = std.path.join(dir, "main")
+    let sub_mp: str = std.path.join(dir, "multipage")
+
+    let pfx: u64 = COLLISION_PREFIX8
+    let pfx_lo: u64 = pfx - 1u64
+    let pfx_hi: u64 = pfx + 1u64
+    let pfx_empty: u64 = pfx - 2u64
+    let pfx_other: u64 = 0x00000001_00000002u64
+    let target_shard: u64 = pfx >> 54u64
+
+    // 8 distinct 32-byte pubkeys with IDENTICAL 8-byte big-endian prefix `0xDEADBEEF_CAFEBABE`.
+    let keys: Vec<codec.Key> = []
+    for i in 0u64..8u64 {
+        keys.push(key_with_prefix8(pfx, 0x10u8, i + 1u64))
+    }
+    let k_lo: codec.Key = key_with_prefix8(pfx_lo, 0x09u8, 99u64)
+    let k_hi: codec.Key = key_with_prefix8(pfx_hi, 0x20u8, 1u64)
+    let k_other: codec.Key = key_with_prefix8(pfx_other, 0x30u8, 7u64)
+
+    // Verify prefix8 + shard invariants and strict pairwise distinctness of all 8 colliding keys.
+    let prefix_invariants_ok: bool = true
+    for i in 0u64..8u64 {
+        if accounts.key_prefix_u64_be(keys[i]) != pfx
+            || index.key_prefix8(keys[i]) != pfx
+            || accounts.key_shard(keys[i]) != target_shard
+        {
+            prefix_invariants_ok = false
+        }
+        if i > 0u64 && accounts.compare_keys(keys[i - 1u64], keys[i]) != std.Ordering.Less {
+            prefix_invariants_ok = false
+        }
+    }
+    if accounts.key_shard(k_lo) != target_shard
+        || accounts.key_shard(k_hi) != target_shard
+        || accounts.key_shard(k_other) != 0u64
+    {
+        prefix_invariants_ok = false
+    }
+    the_record(mut rep, prefix_invariants_ok, "prefix8: 8 colliding keys failed prefix/shard/order invariants")
+
+    let owner_a: codec.Key = codec.SYSTEM_PROGRAM_ID
+    let owner_b: codec.Key = tagged_key(0x55u8, 42u64)
+
+    let phase_abc_ok: bool = try {
+        let store: accounts.AccountStore = accounts.AccountStore.open(sub_main)?
+
+        // ---- Phase A: Base shard only (slot 1000) ----
+        let a0_base = make_account(1_000_000u64, owner_a, b"k0-base-1000")
+        let a1_base = make_account(2_000_000u64, owner_a, b"k1-base-1000")
+        let a2_base = make_account(3_000_000u64, owner_a, b"k2-base-1000")
+        let a3_base = make_account(4_000_000u64, owner_b, b"k3-base-1000")
+        let a4_base = make_account(5_000_000u64, owner_b, b"k4-base-1000")
+        let a_lo = make_account(7_777_000u64, owner_a, b"neighbor-lo")
+        let a_hi = make_account(8_888_000u64, owner_a, b"neighbor-hi")
+        let a_other = make_account(9_999_000u64, owner_b, b"other-shard")
+
+        let shard_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k_lo, accounts.clone_stored_account(a_lo)),
+            (keys[0], accounts.clone_stored_account(a0_base)),
+            (keys[1], accounts.clone_stored_account(a1_base)),
+            (keys[2], accounts.clone_stored_account(a2_base)),
+            (keys[3], accounts.clone_stored_account(a3_base)),
+            (keys[4], accounts.clone_stored_account(a4_base)),
+            (k_hi, accounts.clone_stored_account(a_hi)),
+        ]
+        let other_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k_other, accounts.clone_stored_account(a_other)),
+        ]
+        let all_base_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k_other, accounts.clone_stored_account(a_other)),
+            (k_lo, accounts.clone_stored_account(a_lo)),
+            (keys[0], accounts.clone_stored_account(a0_base)),
+            (keys[1], accounts.clone_stored_account(a1_base)),
+            (keys[2], accounts.clone_stored_account(a2_base)),
+            (keys[3], accounts.clone_stored_account(a3_base)),
+            (keys[4], accounts.clone_stored_account(a4_base)),
+            (k_hi, accounts.clone_stored_account(a_hi)),
+        ]
+        let base_lt: hash.LtHash = compute_rows_lthash(all_base_rows.view_of())
+
+        store.write_base_shard(target_shard, shard_rows)?
+        store.write_base_shard(0u64, other_rows)?
+        store.commit_full_base(1_000u64, base_lt)?
+
+        let exp_a: Vec<(codec.Key, codec.StoredAccount)> = [
+            (keys[0], accounts.clone_stored_account(a0_base)),
+            (keys[1], accounts.clone_stored_account(a1_base)),
+            (keys[2], accounts.clone_stored_account(a2_base)),
+            (keys[3], accounts.clone_stored_account(a3_base)),
+            (keys[4], accounts.clone_stored_account(a4_base)),
+        ]
+        let got_a_store = store.get_by_prefix8(pfx)?
+        the_record(mut rep, rows_match_expected(got_a_store.view_of(), exp_a.view_of()), "prefix8 phase A: store.get_by_prefix8 mismatch")
+
+        let view_a = store.view()
+        let got_a_view = view_a.get_by_prefix8(pfx)?
+        the_record(mut rep, rows_match_expected(got_a_view.view_of(), exp_a.view_of()), "prefix8 phase A: view.get_by_prefix8 mismatch")
+
+        let got_empty = store.get_by_prefix8(pfx_empty)?
+        the_record(mut rep, got_empty.is_empty(), "prefix8 phase A: missing prefix returned non-empty")
+
+        let exp_a_many: Vec<(codec.Key, codec.StoredAccount)> = [
+            (keys[0], accounts.clone_stored_account(a0_base)),
+            (keys[1], accounts.clone_stored_account(a1_base)),
+            (keys[2], accounts.clone_stored_account(a2_base)),
+            (keys[3], accounts.clone_stored_account(a3_base)),
+            (keys[4], accounts.clone_stored_account(a4_base)),
+            (k_hi, accounts.clone_stored_account(a_hi)),
+            (k_other, accounts.clone_stored_account(a_other)),
+        ]
+        let query_pfxs: Vec<u64> = [pfx, pfx_hi, pfx_other, pfx_empty]
+        let got_a_many_store = store.get_many_by_prefix8(query_pfxs.view_of())?
+        let got_a_many_view = view_a.get_many_by_prefix8(query_pfxs.view_of())?
+        the_record(mut rep, rows_match_set_unordered(got_a_many_store.view_of(), exp_a_many.view_of()), "prefix8 phase A: store.get_many_by_prefix8 mismatch")
+        the_record(mut rep, rows_match_set_unordered(got_a_many_view.view_of(), exp_a_many.view_of()), "prefix8 phase A: view.get_many_by_prefix8 mismatch")
+        the_record(mut rep, store.key_changed_slot(keys[0]) == 1_000u64 && view_a.key_changed_slot(keys[4]) == 1_000u64, "prefix8 phase A: key_changed_slot mismatch")
+
+        // ---- Phase B: Change Log updates, tombstones, and create-then-delete (slots 1050 & 1060) ----
+        let a1_log = make_account(2_500_000u64, owner_b, b"k1-log-1050")
+        let a3_log = make_account(4_500_000u64, owner_a, b"k3-log-1050")
+        let a5_log = make_account(6_500_000u64, owner_a, b"k5-new-log-1050")
+        let a6_log = make_account(6_600_000u64, owner_b, b"k6-temp-log-1050")
+
+        let all_1050: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k_other, accounts.clone_stored_account(a_other)),
+            (k_lo, accounts.clone_stored_account(a_lo)),
+            (keys[0], accounts.clone_stored_account(a0_base)),
+            (keys[1], accounts.clone_stored_account(a1_log)),
+            (keys[3], accounts.clone_stored_account(a3_log)),
+            (keys[4], accounts.clone_stored_account(a4_base)),
+            (keys[5], accounts.clone_stored_account(a5_log)),
+            (keys[6], accounts.clone_stored_account(a6_log)),
+            (k_hi, accounts.clone_stored_account(a_hi)),
+        ]
+        let lt_1050: hash.LtHash = compute_rows_lthash(all_1050.view_of())
+        let _rep1050 = store.apply_layer(accounts.LayerBatch {
+            base_slot: 1_000u64,
+            slot: 1_050u64,
+            changes: [
+                accounts.AccountChange { key: keys[1], account: .Some(accounts.clone_stored_account(a1_log)) },
+                accounts.AccountChange { key: keys[2], account: .None }, // tombstone Base key!
+                accounts.AccountChange { key: keys[3], account: .Some(accounts.clone_stored_account(a3_log)) },
+                accounts.AccountChange { key: keys[5], account: .Some(accounts.clone_stored_account(a5_log)) },
+                accounts.AccountChange { key: keys[6], account: .Some(accounts.clone_stored_account(a6_log)) },
+            ],
+            expected_lthash: .Some(lt_1050),
+        })?
+
+        // Layer 1060: tombstone k[6] (created in log, then deleted in log -> must leave zero ghost!).
+        let all_1060: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k_other, accounts.clone_stored_account(a_other)),
+            (k_lo, accounts.clone_stored_account(a_lo)),
+            (keys[0], accounts.clone_stored_account(a0_base)),
+            (keys[1], accounts.clone_stored_account(a1_log)),
+            (keys[3], accounts.clone_stored_account(a3_log)),
+            (keys[4], accounts.clone_stored_account(a4_base)),
+            (keys[5], accounts.clone_stored_account(a5_log)),
+            (k_hi, accounts.clone_stored_account(a_hi)),
+        ]
+        let lt_1060: hash.LtHash = compute_rows_lthash(all_1060.view_of())
+        let _rep1060 = store.apply_layer(accounts.LayerBatch {
+            base_slot: 1_000u64,
+            slot: 1_060u64,
+            changes: [
+                accounts.AccountChange { key: keys[6], account: .None },
+            ],
+            expected_lthash: .Some(lt_1060),
+        })?
+
+        let exp_b: Vec<(codec.Key, codec.StoredAccount)> = [
+            (keys[0], accounts.clone_stored_account(a0_base)),
+            (keys[1], accounts.clone_stored_account(a1_log)),
+            (keys[3], accounts.clone_stored_account(a3_log)),
+            (keys[4], accounts.clone_stored_account(a4_base)),
+            (keys[5], accounts.clone_stored_account(a5_log)),
+        ]
+        let got_b_store = store.get_by_prefix8(pfx)?
+        let view_b = store.view()
+        let got_b_view = view_b.get_by_prefix8(pfx)?
+        the_record(mut rep, rows_match_expected(got_b_store.view_of(), exp_b.view_of()), "prefix8 phase B: store.get_by_prefix8 leaked tombstone or duplicate")
+        the_record(mut rep, rows_match_expected(got_b_view.view_of(), exp_b.view_of()), "prefix8 phase B: view.get_by_prefix8 leaked tombstone or duplicate")
+        the_record(
+            mut rep,
+            store.key_changed_slot(keys[0]) == 1_000u64
+                && store.key_changed_slot(keys[1]) == 1_050u64
+                && store.key_changed_slot(keys[3]) == 1_050u64
+                && store.key_changed_slot(keys[4]) == 1_000u64
+                && store.key_changed_slot(keys[5]) == 1_050u64,
+            "prefix8 phase B: key_changed_slot mismatch after log updates",
+        )
+
+        // Reopen from disk and re-verify Base + Change Log prefix8 resolution.
+        let store_re: accounts.AccountStore = accounts.AccountStore.open(sub_main)?
+        let got_b_re = store_re.get_by_prefix8(pfx)?
+        the_record(mut rep, rows_match_expected(got_b_re.view_of(), exp_b.view_of()), "prefix8 phase B: reopen get_by_prefix8 mismatch")
+
+        // ---- Phase C: LayerFront overlay shadowing Base, Log, Tombstones, Revival, & New Key ----
+        let a1_front = make_account(2_999_000u64, owner_a, b"k1-front-1100")
+        let a2_revived = make_account(3_333_000u64, owner_b, b"k2-revived-front-1100")
+        let a7_front = make_account(7_111_000u64, owner_a, b"k7-new-front-1100")
+
+        let all_1100: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k_other, accounts.clone_stored_account(a_other)),
+            (k_lo, accounts.clone_stored_account(a_lo)),
+            (keys[1], accounts.clone_stored_account(a1_front)),
+            (keys[2], accounts.clone_stored_account(a2_revived)),
+            (keys[4], accounts.clone_stored_account(a4_base)),
+            (keys[5], accounts.clone_stored_account(a5_log)),
+            (keys[7], accounts.clone_stored_account(a7_front)),
+            (k_hi, accounts.clone_stored_account(a_hi)),
+        ]
+        let lt_1100: hash.LtHash = compute_rows_lthash(all_1100.view_of())
+
+        let overlay: Map<codec.Key, Option<codec.StoredAccount>> = Map.new()
+        overlay.insert(keys[0], .None)                                                // tombstone Base key
+        overlay.insert(keys[1], .Some(accounts.clone_stored_account(a1_front)))       // override Log key
+        overlay.insert(keys[2], .Some(accounts.clone_stored_account(a2_revived)))     // revive Tombstoned Log key!
+        overlay.insert(keys[3], .None)                                                // tombstone Log key
+        overlay.insert(keys[6], .Some(make_account(0u64, owner_a, b"zero-lam")))   // zero-lamport entry -> dead, zero ghost!
+        overlay.insert(keys[7], .Some(accounts.clone_stored_account(a7_front)))       // brand-new colliding key
+        store_re.publish_layer_front(1_100u64, lt_1100, move overlay)
+
+        let exp_c: Vec<(codec.Key, codec.StoredAccount)> = [
+            (keys[1], accounts.clone_stored_account(a1_front)),
+            (keys[2], accounts.clone_stored_account(a2_revived)),
+            (keys[4], accounts.clone_stored_account(a4_base)),
+            (keys[5], accounts.clone_stored_account(a5_log)),
+            (keys[7], accounts.clone_stored_account(a7_front)),
+        ]
+        let got_c_store = store_re.get_by_prefix8(pfx)?
+        let view_c = store_re.view()
+        let got_c_view = view_c.get_by_prefix8(pfx)?
+        the_record(mut rep, rows_match_expected(got_c_store.view_of(), exp_c.view_of()), "prefix8 phase C: LayerFront store.get_by_prefix8 mismatch")
+        the_record(mut rep, rows_match_expected(got_c_view.view_of(), exp_c.view_of()), "prefix8 phase C: LayerFront view.get_by_prefix8 mismatch")
+
+        // Unsorted distinct prefix order tests cursor/search independence across shards & neighbors.
+        let many_pfxs_c: Vec<u64> = [pfx_hi, pfx_other, pfx_empty, pfx, pfx_lo]
+        let got_c_many_store = store_re.get_many_by_prefix8(many_pfxs_c.view_of())?
+        let got_c_many_view = view_c.get_many_by_prefix8(many_pfxs_c.view_of())?
+        the_record(mut rep, rows_match_set_unordered(got_c_many_store.view_of(), all_1100.view_of()), "prefix8 phase C: LayerFront store.get_many_by_prefix8 mismatch")
+        the_record(mut rep, rows_match_set_unordered(got_c_many_view.view_of(), all_1100.view_of()), "prefix8 phase C: LayerFront view.get_many_by_prefix8 mismatch")
+
+        the_record(
+            mut rep,
+            store_re.key_changed_slot(keys[1]) == 1_100u64
+                && store_re.key_changed_slot(keys[2]) == 1_100u64
+                && store_re.key_changed_slot(keys[4]) == 1_000u64
+                && store_re.key_changed_slot(keys[5]) == 1_050u64
+                && store_re.key_changed_slot(keys[7]) == 1_100u64
+                && view_c.key_changed_slot(keys[1]) == 1_100u64
+                && view_c.key_changed_slot(keys[2]) == 1_100u64
+                && view_c.key_changed_slot(keys[4]) == view_c.base_slot()
+                && view_c.key_changed_slot(keys[5]) == 1_050u64
+                && view_c.key_changed_slot(keys[7]) == 1_100u64,
+            "prefix8 phase C: LayerFront key_changed_slot mismatch",
+        )
+
+        // Verify AccountSnapshotView.for_each_live_account agrees with LayerFront ground truth.
+        let visited_c: Vec<(codec.Key, codec.StoredAccount)> = []
+        view_c.for_each_live_account { k, acc =>
+            visited_c.push((k, accounts.clone_stored_account(acc)))
+        }?
+        the_record(mut rep, rows_match_set_unordered(visited_c.view_of(), all_1100.view_of()), "prefix8 phase C: view.for_each_live_account mismatch under LayerFront")
+
+        // ---- Phase D1: Reopen (durable slot 1060), compact colliding shard, re-verify ----
+        let store_comp: accounts.AccountStore = accounts.AccountStore.open(sub_main)?
+        let _comp_ok = store_comp.compact_shard(target_shard)?
+        let got_comp = store_comp.get_by_prefix8(pfx)?
+        the_record(mut rep, rows_match_expected(got_comp.view_of(), exp_b.view_of()), "prefix8 phase D1: post-compaction get_by_prefix8 mismatch")
+
+        let store_comp_re: accounts.AccountStore = accounts.AccountStore.open(sub_main)?
+        let got_comp_re = store_comp_re.get_by_prefix8(pfx)?
+        the_record(mut rep, rows_match_expected(got_comp_re.view_of(), exp_b.view_of()), "prefix8 phase D1: post-compaction reopen get_by_prefix8 mismatch")
+
+        true
+    } catch {
+        _ => false,
+    }
+    the_record(mut rep, phase_abc_ok, "prefix8 phases A-D1 failed with unexpected AccountsError")
+
+    // ---- Phase D2: Multi-page BaseShardStreamWriter + install_prebuilt_base ----
+    // Write all 8 colliding keys with 4,096-byte payloads (>32 KiB raw -> spans 3+ consecutive
+    // 16 KiB pages with IDENTICAL `first_key_prefix == 0xDEADBEEF_CAFEBABE`!) so any page
+    // binary-search off-by-one bug across multi-page prefix runs is caught immediately!
+    let phase_mp_ok: bool = try {
+        let mp_store: accounts.AccountStore = accounts.AccountStore.open(sub_mp)?
+        let w = accounts.BaseShardStreamWriter.create(sub_mp, target_shard, 1u64, 2_000u64, 0u64, 0u64)?
+
+        let lo_acc = make_patterned_account(111_000u64, owner_a, 512u64, 0x01u8)
+        let hi_acc = make_patterned_account(999_000u64, owner_a, 512u64, 0xFEu8)
+        let mp_all: Vec<(codec.Key, codec.StoredAccount)> = []
+        let mp_colliding: Vec<(codec.Key, codec.StoredAccount)> = []
+
+        w.push_row(k_lo, accounts.clone_stored_account(lo_acc))?
+        mp_all.push((k_lo, accounts.clone_stored_account(lo_acc)))
+
+        for i in 0u64..8u64 {
+            let acc_i = make_patterned_account(
+                10_000_000u64 + i * 1_000u64,
+                if i % 2u64 == 0u64 { owner_a } else { owner_b },
+                4_096u64,
+                (0x40u64 + i).to_u8(),
+            )
+            w.push_row(keys[i], accounts.clone_stored_account(acc_i))?
+            mp_colliding.push((keys[i], accounts.clone_stored_account(acc_i)))
+            mp_all.push((keys[i], accounts.clone_stored_account(acc_i)))
+        }
+
+        w.push_row(k_hi, accounts.clone_stored_account(hi_acc))?
+        mp_all.push((k_hi, accounts.clone_stored_account(hi_acc)))
+
+        let shard_meta_opt = w.finish(false)?
+        let shards: Vec<Option<accounts.BaseShardMeta>> = Vec.with_capacity(accounts.BASE_SHARDS)
+        for sh in 0u64..accounts.BASE_SHARDS {
+            shards.push(.None)
+        }
+        shards[target_shard] = move shard_meta_opt
+
+        let mp_lt: hash.LtHash = compute_rows_lthash(mp_all.view_of())
+        mp_store.install_prebuilt_base(2_000u64, mp_lt, move shards)?
+
+        let page_count: u64 = mp_store.shard_page_count(target_shard)
+        the_record(mut rep, page_count >= 2u64, "prefix8 phase D2: expected >= 2 base pages for 8x4KiB colliding keys, got $page_count")
+
+        let got_mp_store = mp_store.get_by_prefix8(pfx)?
+        let mp_view = mp_store.view()
+        let got_mp_view = mp_view.get_by_prefix8(pfx)?
+        the_record(mut rep, rows_match_expected(got_mp_store.view_of(), mp_colliding.view_of()), "prefix8 phase D2: multi-page store.get_by_prefix8 missed colliding key across page boundary")
+        the_record(mut rep, rows_match_expected(got_mp_view.view_of(), mp_colliding.view_of()), "prefix8 phase D2: multi-page view.get_by_prefix8 missed colliding key across page boundary")
+
+        // Reopen multi-page store from disk and re-verify all 8 colliding keys + neighbors.
+        let mp_re: accounts.AccountStore = accounts.AccountStore.open(sub_mp)?
+        let got_mp_re = mp_re.get_by_prefix8(pfx)?
+        let mp_pfxs: Vec<u64> = [pfx_lo, pfx, pfx_hi]
+        let got_mp_many = mp_re.get_many_by_prefix8(mp_pfxs.view_of())?
+        the_record(mut rep, rows_match_expected(got_mp_re.view_of(), mp_colliding.view_of()), "prefix8 phase D2: multi-page reopen get_by_prefix8 mismatch")
+        the_record(mut rep, rows_match_set_unordered(got_mp_many.view_of(), mp_all.view_of()), "prefix8 phase D2: multi-page reopen get_many_by_prefix8 mismatch")
+        true
+    } catch {
+        _ => false,
+    }
+    the_record(mut rep, phase_mp_ok, "prefix8 phase D2 (multi-page BaseShardStreamWriter) failed with AccountsError")
+
+    // ---- Phase D3: End-to-end Disk-Backed BSIX v2 IndexStore + IndexSnapshotView collision drill ----
+    // 8 distinct SPL Token accounts ALL sharing `0xDEADBEEF_CAFEBABE` indexed via disk-backed `BSIX` v2!
+    let sub_bsix_acct: str = std.path.join(dir, "bsix_acct")
+    let sub_bsix_idx: str = std.path.join(dir, "bsix_idx")
+    let phase_bsix_ok: bool = try {
+        let bstore: accounts.AccountStore = accounts.AccountStore.open(sub_bsix_acct)?
+        let tok_mint: codec.Key = tagged_key(0x61u8, 10u64)
+        let tok_owner: codec.Key = tagged_key(0x62u8, 20u64)
+        let tok_del: codec.Key = tagged_key(0x63u8, 30u64)
+
+        let mint_acc = make_account(1_461_600u64, codec.SPL_TOKEN_PROGRAM_ID, make_spl_mint_data(6u8, 100_000u64).view_of())
+        let by_sh: Map<u64, Vec<(codec.Key, codec.StoredAccount)>> = Map.new()
+        let all_bsix_rows: Vec<(codec.Key, codec.StoredAccount)> = []
+
+        let mint_sh: u64 = accounts.key_shard(tok_mint)
+        let mbucket = by_sh.get_cloned(mint_sh) ?? []
+        mbucket.push((tok_mint, accounts.clone_stored_account(mint_acc)))
+        by_sh.insert(mint_sh, move mbucket)
+        all_bsix_rows.push((tok_mint, accounts.clone_stored_account(mint_acc)))
+
+        for i in 0u64..8u64 {
+            let amt: u64 = (i + 1u64) * 1_000u64
+            let del_opt: Option<codec.Key> = if i == 3u64 { .Some(tok_del) } else { .None }
+            let tdata = make_spl_token_data(tok_mint, tok_owner, amt, del_opt, 1u8)
+            let tacc = make_account(2_039_280u64, codec.SPL_TOKEN_PROGRAM_ID, tdata.view_of())
+            let tb = by_sh.get_cloned(target_shard) ?? []
+            tb.push((keys[i], accounts.clone_stored_account(tacc)))
+            by_sh.insert(target_shard, move tb)
+            all_bsix_rows.push((keys[i], move tacc))
+        }
+
+        for sh in by_sh.keys_view() {
+            if by_sh.get_cloned(sh) is .Some(srows) {
+                srows.sort_by { a, b => accounts.compare_keys(a.0, b.0) }
+                bstore.write_base_shard(sh, srows)?
+            }
+        }
+        let b_lt = compute_rows_lthash(all_bsix_rows.view_of())
+        bstore.commit_full_base(3_000u64, b_lt)?
+
+        let bidx: index.IndexStore = index.IndexStore.open(sub_bsix_idx)?
+        bidx.rebuild_from_accounts(bstore)?
+        let own_sh: u64 = index.index_shard_of_key(tok_owner)
+        let mnt_sh: u64 = index.index_shard_of_key(tok_mint)
+        let own_meta_ok: bool = match bidx.shard_meta_cloned(index.INDEX_FAMILY_OWNER, own_sh) {
+            .Some(m) => file_has_magic(std.path.join(sub_bsix_idx, m.file_name), index.BSIX_V2_MAGIC),
+            .None => false,
+        }
+        let mnt_meta_ok: bool = match bidx.shard_meta_cloned(index.INDEX_FAMILY_MINT, mnt_sh) {
+            .Some(m) => file_has_magic(std.path.join(sub_bsix_idx, m.file_name), index.BSIX_V2_MAGIC),
+            .None => false,
+        }
+        the_record(
+            mut rep,
+            bidx.mem_prefix_keys_len() == 0u64 && bidx.mem_account_meta_len() == 0u64 && own_meta_ok && mnt_meta_ok,
+            "prefix8 phase D3: disk-backed BSIX v2 shards missing BSI2 magic or leaked mem_prefix_keys",
+        )
+
+        let bidx_re: index.IndexStore = index.IndexStore.open(sub_bsix_idx)?
+        let bview = bstore.view()
+        let iview = bidx_re.snapshot_view()
+        let by_own = iview.tokens_by_owner(bview, tok_owner, .None, .None)?
+        let by_del = iview.tokens_by_delegate(bview, tok_del, .None, .None)?
+        let top8 = iview.holders_by_mint(bview, tok_mint, 8u64)?
+
+        let top8_ok: bool = top8.len() == 8u64
+        for hi in 0u64..top8.len() {
+            let exp_idx: u64 = 7u64 - hi
+            if top8[hi].0 != keys[exp_idx] || top8[hi].1 != (exp_idx + 1u64) * 1_000u64 {
+                top8_ok = false
+            }
+        }
+        the_record(
+            mut rep,
+            by_own.len() == 8u64 && by_del.len() == 1u64 && by_del[0].0 == keys[3] && top8_ok,
+            "prefix8 phase D3: BSIX v2 IndexSnapshotView dropped or misordered 8-way colliding SPL token accounts",
+        )
+        true
+    } catch {
+        _ => false,
+    }
+    the_record(mut rep, phase_bsix_ok, "prefix8 phase D3 (BSIX v2 collision drill) failed unexpectedly")
+
+    rep
+}
+
+// ============================================================================
+// Suite 2: Concurrent PublishedCell + SharedEpochReclaimer Stress Breaker
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct ConcSnapshot {
+    generation: u64
+    file_id: u64
+    checksum: u64
+}
+
+priv fn make_conc_snapshot(generation: u64, file_id: u64) -> ConcSnapshot {
+    let checksum: u64 = std.u64.wrapping_mul(generation ^ 0x517C_C1B7_2722_0A95u64, 0x9E37_79B9_7F4A_7C15u64)
+        ^ std.u64.wrapping_mul(file_id ^ 0xA5A5_5A5A_1234_5678u64, 0xBF58_476D_1CE4_E5B9u64)
+    ConcSnapshot { generation, file_id, checksum }
+}
+
+priv fn conc_snapshot_valid(s: ConcSnapshot) -> bool {
+    let exp = make_conc_snapshot(s.generation, s.file_id)
+    s.checksum == exp.checksum
+}
+
+priv fn parse_m6_retired_id(path: str) -> Option<u64> {
+    let prefix: str = "shard_"
+    let suffix: str = ".bsba"
+    if !path.starts_with(prefix) || !path.ends_with(suffix) {
+        return .None
+    }
+    let start: u64 = prefix.len()
+    let end: u64 = path.len() - suffix.len()
+    if start >= end {
+        return .None
+    }
+    let val: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let ch: u8 = path.byte(i)
+        if ch < 48u8 || ch > 57u8 {
+            return .None
+        }
+        val = val * 10u64 + (ch - 48u8).to_u64()
+        i += 1u64
+    }
+    .Some(val)
+}
+
+@derive(Copy, Eq)
+priv struct ConcReaderOutcome {
+    reader_id: u64
+    reads: u64
+    max_generation_seen: u64
+    early_reclaim_violations: u64
+    torn_snapshot_violations: u64
+    non_monotonic_violations: u64
+    pin_hold_early_violation: u64
+}
+
+@derive(Copy, Eq)
+priv struct ConcWriterOutcome {
+    swaps_done: u64
+    pinned_hold_violations: u64
+    pending_at_pin_end: u64
+    reclaimed_during_run: u64
+    double_reclaim_violations: u64
+    bad_path_violations: u64
+}
+
+priv linear struct ConcReaderJob {
+    reader_id: u64
+    is_pinned_probe: bool
+    cell: evloop.PublishedCell<ConcSnapshot>
+    reclaimer: evloop.SharedEpochReclaimer
+    file_states: std.sync.Shared<Vec<std.sync.Atomic<u32>>>
+    stop_flag: std.sync.Shared<std.sync.Atomic<u32>>
+    readers_ready: std.sync.Shared<std.sync.Atomic<u32>>
+    pin_ack_sink: Option<std.sync.Sink<u64>>
+    pin_release_rx: Option<std.sync.Receiver<u64>>
+}
+
+priv linear struct ConcWriterJob {
+    total_retires: u64
+    pin_wave_count: u64
+    cell: evloop.PublishedCell<ConcSnapshot>
+    reclaimer: evloop.SharedEpochReclaimer
+    file_states: std.sync.Shared<Vec<std.sync.Atomic<u32>>>
+    stop_flag: std.sync.Shared<std.sync.Atomic<u32>>
+    readers_ready: std.sync.Shared<std.sync.Atomic<u32>>
+    pin_ack_rx: std.sync.Receiver<u64>
+    pin_release_sink: std.sync.Sink<u64>
+}
+
+priv fn release_conc_reader_job(move job: ConcReaderJob) {
+    let ConcReaderJob {
+        reader_id: _,
+        is_pinned_probe: _,
+        cell,
+        reclaimer,
+        file_states,
+        stop_flag,
+        readers_ready,
+        pin_ack_sink,
+        pin_release_rx,
+    } = move job
+    evloop.PublishedCell.release(move cell)
+    evloop.SharedEpochReclaimer.release(move reclaimer)
+    std.sync.Shared.release(move file_states)
+    std.sync.Shared.release_atomic(move stop_flag)
+    std.sync.Shared.release_atomic(move readers_ready)
+    match move pin_ack_sink {
+        .Some(s) => s.release(),
+        .None => {},
+    }
+    match move pin_release_rx {
+        .Some(r) => r.release(),
+        .None => {},
+    }
+}
+
+priv fn release_conc_writer_job(move job: ConcWriterJob) {
+    let ConcWriterJob {
+        total_retires: _,
+        pin_wave_count: _,
+        cell,
+        reclaimer,
+        file_states,
+        stop_flag,
+        readers_ready,
+        pin_ack_rx,
+        pin_release_sink,
+    } = move job
+    evloop.PublishedCell.release(move cell)
+    evloop.SharedEpochReclaimer.release(move reclaimer)
+    std.sync.Shared.release(move file_states)
+    std.sync.Shared.release_atomic(move stop_flag)
+    std.sync.Shared.release_atomic(move readers_ready)
+    pin_ack_rx.release()
+    pin_release_sink.release()
+}
+
+priv fn conc_reader_worker(move job: ConcReaderJob) -> ConcReaderOutcome {
+    let ConcReaderJob {
+        reader_id,
+        is_pinned_probe,
+        cell,
+        reclaimer,
+        file_states,
+        stop_flag,
+        readers_ready,
+        pin_ack_sink,
+        pin_release_rx,
+    } = move job
+
+    let reads: u64 = 0u64
+    let last_gen: u64 = 0u64
+    let early_reclaim_violations: u64 = 0u64
+    let torn_snapshot_violations: u64 = 0u64
+    let non_monotonic_violations: u64 = 0u64
+    let pin_hold_early_violation: u64 = 0u64
+
+    let _ = readers_ready.with { a => a.fetch_add(1u32, std.sync.Ordering.Release) }
+
+    // Deterministic pinned-epoch hold probe on Reader 0 while Writer retires the first wave.
+    if is_pinned_probe {
+        let hold_guard = reclaimer.enter()
+        let hold_snap_shared = cell.load()
+        let hold_snap: ConcSnapshot = hold_snap_shared.with { s => s }
+        if !conc_snapshot_valid(hold_snap) {
+            torn_snapshot_violations += 1u64
+        }
+        let st_before: u32 = file_states.with { vec =>
+            vec[hold_snap.file_id].load(std.sync.Ordering.SeqCst)
+        }
+        if st_before == 2u32 {
+            pin_hold_early_violation += 1u64
+        }
+        match move pin_ack_sink {
+            .Some(sink) => {
+                let _ = sink.send(hold_guard.epoch)
+                sink.release()
+            },
+            .None => {},
+        }
+        match move pin_release_rx {
+            .Some(rx) => {
+                let _ = try rx.recv()
+                rx.release()
+            },
+            .None => {},
+        }
+        let st_after: u32 = file_states.with { vec =>
+            vec[hold_snap.file_id].load(std.sync.Ordering.SeqCst)
+        }
+        if st_after == 2u32 {
+            pin_hold_early_violation += 1u64
+        }
+        std.sync.Shared.release(move hold_snap_shared)
+        hold_guard.exit()
+        reads += 1u64
+        last_gen = hold_snap.generation
+    } else {
+        match move pin_ack_sink {
+            .Some(s) => s.release(),
+            .None => {},
+        }
+        match move pin_release_rx {
+            .Some(r) => r.release(),
+            .None => {},
+        }
+    }
+
+    // Continuous concurrent pin -> load -> verify -> work -> verify -> unpin loop.
+    while true {
+        let stopping: bool = stop_flag.with { a => a.load(std.sync.Ordering.Acquire) != 0u32 }
+        if stopping && reads >= 250u64 {
+            break
+        }
+
+        let guard = reclaimer.enter()
+        let snap_shared = cell.load()
+        let snap: ConcSnapshot = snap_shared.with { s => s }
+
+        if !conc_snapshot_valid(snap) {
+            torn_snapshot_violations += 1u64
+        }
+        if snap.generation < last_gen {
+            non_monotonic_violations += 1u64
+        } else {
+            last_gen = snap.generation
+        }
+
+        // Check file state BEFORE simulated read work: MUST NOT be reclaimed (2)!
+        let pre_state: u32 = file_states.with { vec =>
+            vec[snap.file_id].load(std.sync.Ordering.SeqCst)
+        }
+        if pre_state == 2u32 {
+            early_reclaim_violations += 1u64
+        }
+
+        // Small deterministic mix loop to widen concurrent overlap with the writer thread.
+        let acc: u64 = snap.checksum ^ reader_id
+        let spin: u64 = 0u64
+        while spin < 48u64 {
+            acc = std.u64.wrapping_add(std.u64.wrapping_mul(acc, 6364136223846793005u64), 1442695040888963407u64)
+            spin += 1u64
+        }
+        if acc == 0u64 && snap.checksum == 0u64 && snap.generation == std.u64.MAX {
+            torn_snapshot_violations += 1u64
+        }
+
+        // Re-check file state AFTER simulated read work while guard is STILL held: MUST NOT be 2!
+        let post_state: u32 = file_states.with { vec =>
+            vec[snap.file_id].load(std.sync.Ordering.SeqCst)
+        }
+        if post_state == 2u32 {
+            early_reclaim_violations += 1u64
+        }
+
+        std.sync.Shared.release(move snap_shared)
+        guard.exit()
+        reads += 1u64
+    }
+
+    evloop.PublishedCell.release(move cell)
+    evloop.SharedEpochReclaimer.release(move reclaimer)
+    std.sync.Shared.release(move file_states)
+    std.sync.Shared.release_atomic(move stop_flag)
+    std.sync.Shared.release_atomic(move readers_ready)
+
+    ConcReaderOutcome {
+        reader_id,
+        reads,
+        max_generation_seen: last_gen,
+        early_reclaim_violations,
+        torn_snapshot_violations,
+        non_monotonic_violations,
+        pin_hold_early_violation,
+    }
+}
+
+priv fn conc_writer_worker(move job: ConcWriterJob) -> ConcWriterOutcome {
+    let ConcWriterJob {
+        total_retires,
+        pin_wave_count,
+        cell,
+        reclaimer,
+        file_states,
+        stop_flag,
+        readers_ready,
+        pin_ack_rx,
+        pin_release_sink,
+    } = move job
+
+    let swaps_done: u64 = 0u64
+    let pinned_hold_violations: u64 = 0u64
+    let pending_at_pin_end: u64 = 0u64
+    let reclaimed_during_run: u64 = 0u64
+    let double_reclaim_violations: u64 = 0u64
+    let bad_path_violations: u64 = 0u64
+
+    // Wait for all 4 reader threads to start and Reader 0 to pin its epoch.
+    while (readers_ready.with { a => a.load(std.sync.Ordering.Acquire) }) < 4u32 {}
+    let _pinned_ep: u64 = (try pin_ack_rx.recv()).ok() ?? 0u64
+
+    // Wave 1: Retire `pin_wave_count` paths while Reader 0 holds an older epoch!
+    // ZERO paths may be reclaimed during this wave even while Readers 1..3 churn newer epochs.
+    let i: u64 = 0u64
+    while i < pin_wave_count && i < total_retires {
+        cell.swap(make_conc_snapshot(i + 1u64, i + 1u64))
+        file_states.with { vec => vec[i].store(1u32, std.sync.Ordering.SeqCst) }
+        reclaimer.retire("shard_$i.bsba")
+        let premature: Vec<str> = reclaimer.reclaim_ready()
+        if !premature.is_empty() {
+            pinned_hold_violations += premature.len()
+        }
+        swaps_done += 1u64
+        i += 1u64
+    }
+    pending_at_pin_end = reclaimer.pending_count()
+
+    // Release Reader 0's pin so it joins the continuous concurrent reader storm!
+    let _ = pin_release_sink.send(1u64)
+
+    // Wave 2: Continuously swap snapshots, retire paths up to `total_retires` (mixing single
+    // `retire` for paths 50..400 and 5-path `retire_batch` for paths 400..500), and reclaim ready paths.
+    let batch_start: u64 = if total_retires >= 100u64 { total_retires - 100u64 } else { total_retires }
+    while i < total_retires {
+        if i >= batch_start && i + 5u64 <= total_retires {
+            let batch_paths: Vec<str> = Vec.with_capacity(5u64)
+            let b: u64 = 0u64
+            while b < 5u64 {
+                let idx_b: u64 = i + b
+                cell.swap(make_conc_snapshot(idx_b + 1u64, idx_b + 1u64))
+                file_states.with { vec => vec[idx_b].store(1u32, std.sync.Ordering.SeqCst) }
+                batch_paths.push("shard_$idx_b.bsba")
+                swaps_done += 1u64
+                b += 1u64
+            }
+            reclaimer.retire_batch(move batch_paths)
+            i += 5u64
+        } else {
+            cell.swap(make_conc_snapshot(i + 1u64, i + 1u64))
+            file_states.with { vec => vec[i].store(1u32, std.sync.Ordering.SeqCst) }
+            reclaimer.retire("shard_$i.bsba")
+            swaps_done += 1u64
+            i += 1u64
+        }
+
+        let ready: Vec<str> = reclaimer.reclaim_ready()
+        for r_idx in 0u64..ready.len() {
+            match parse_m6_retired_id(ready[r_idx]) {
+                .Some(fid) => {
+                    if fid >= total_retires {
+                        bad_path_violations += 1u64
+                    } else {
+                        let prev: u32 = file_states.with { vec =>
+                            vec[fid].swap(2u32, std.sync.Ordering.SeqCst)
+                        }
+                        if prev != 1u32 {
+                            double_reclaim_violations += 1u64
+                        } else {
+                            reclaimed_during_run += 1u64
+                        }
+                    }
+                },
+                .None => {
+                    bad_path_violations += 1u64
+                },
+            }
+        }
+    }
+
+    stop_flag.with { a => a.store(1u32, std.sync.Ordering.Release) }
+
+    evloop.PublishedCell.release(move cell)
+    evloop.SharedEpochReclaimer.release(move reclaimer)
+    std.sync.Shared.release(move file_states)
+    std.sync.Shared.release_atomic(move stop_flag)
+    std.sync.Shared.release_atomic(move readers_ready)
+    pin_ack_rx.release()
+    pin_release_sink.release()
+
+    ConcWriterOutcome {
+        swaps_done,
+        pinned_hold_violations,
+        pending_at_pin_end,
+        reclaimed_during_run,
+        double_reclaim_violations,
+        bad_path_violations,
+    }
+}
+
+/// Spawns 4 OS reader threads + 1 OS writer thread hammering `evloop.PublishedCell` and
+/// `evloop.SharedEpochReclaimer` across 500 retired paths, verifying zero early reclamation
+/// while any reader holds an older epoch, zero torn/non-monotonic snapshots, and 100%
+/// reclamation once all readers exit.
+pub fn run_m6_concurrency_breakers() -> BreakerReport needs { std.sys.Threads } {
+    let rep = BreakerReport {
+        suite: "the_concurrency",
+        iterations: 0u64,
+        failures: 0u64,
+        notes: [],
+    }
+
+    let total_retires: u64 = RETIRED_PATH_COUNT
+    let pin_wave_count: u64 = 50u64
+
+    let cell = evloop.PublishedCell.new(make_conc_snapshot(0u64, 0u64))
+    let reclaimer = evloop.SharedEpochReclaimer.new()
+    let file_states = std.sync.Shared.new(std.Vec.zeroed_atomic_u32(total_retires + 2u64))
+    let stop_flag = std.sync.Shared.new_atomic(0u32)
+    let readers_ready = std.sync.Shared.new_atomic(0u32)
+
+    let pin_ack_ch = std.sync.Channel.new<u64>(4u64)
+    let pin_rel_ch = std.sync.Channel.new<u64>(4u64)
+
+    let reader_threads: Vec<std.sys.Thread<ConcReaderOutcome>> = []
+    let spawn_failures: u64 = 0u64
+
+    // Spawn Reader 0 (pinned-epoch probe -> continuous reader).
+    let r0_opt: Option<std.sys.Thread<ConcReaderOutcome>> = pin_rel_ch.with_receiver { rel_rx =>
+        let job0 = ConcReaderJob {
+            reader_id: 0u64,
+            is_pinned_probe: true,
+            cell: cell.share(),
+            reclaimer: reclaimer.share(),
+            file_states: file_states.share(),
+            stop_flag: stop_flag.share(),
+            readers_ready: readers_ready.share(),
+            pin_ack_sink: .Some(pin_ack_ch.sink()),
+            pin_release_rx: .Some(rel_rx.share()),
+        }
+        match std.sys.Thread.spawn(move job0, std.sys.Thread.Options { name: .Some("m6-rdr-0") }, conc_reader_worker) {
+            .Ok(t) => .Some(move t),
+            .Err(std.sys.Thread.SpawnError { arg: returned, .. }) => {
+                release_conc_reader_job(move returned)
+                .None
+            },
+        }
+    }
+    match move r0_opt {
+        .Some(t) => reader_threads.push(move t),
+        .None => spawn_failures += 1u64,
+    }
+
+    // Spawn Readers 1, 2, 3 (continuous concurrent stress readers).
+    for rid in 1u64..4u64 {
+        let job = ConcReaderJob {
+            reader_id: rid,
+            is_pinned_probe: false,
+            cell: cell.share(),
+            reclaimer: reclaimer.share(),
+            file_states: file_states.share(),
+            stop_flag: stop_flag.share(),
+            readers_ready: readers_ready.share(),
+            pin_ack_sink: .None,
+            pin_release_rx: .None,
+        }
+        match std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("m6-rdr-$rid") }, conc_reader_worker) {
+            .Ok(t) => reader_threads.push(move t),
+            .Err(std.sys.Thread.SpawnError { arg: returned, .. }) => {
+                release_conc_reader_job(move returned)
+                spawn_failures += 1u64
+            },
+        }
+    }
+
+    // Spawn 1 Writer thread (pinned-wave verifier + 500-path swap & retire driver).
+    let writer_opt: Option<std.sys.Thread<ConcWriterOutcome>> = if spawn_failures == 0u64 {
+        pin_ack_ch.with_receiver { ack_rx =>
+            let wjob = ConcWriterJob {
+                total_retires,
+                pin_wave_count,
+                cell: cell.share(),
+                reclaimer: reclaimer.share(),
+                file_states: file_states.share(),
+                stop_flag: stop_flag.share(),
+                readers_ready: readers_ready.share(),
+                pin_ack_rx: ack_rx.share(),
+                pin_release_sink: pin_rel_ch.sink(),
+            }
+            match std.sys.Thread.spawn(move wjob, std.sys.Thread.Options { name: .Some("m6-writer") }, conc_writer_worker) {
+                .Ok(t) => .Some(move t),
+                .Err(std.sys.Thread.SpawnError { arg: returned, .. }) => {
+                    release_conc_writer_job(move returned)
+                    .None
+                },
+            }
+        }
+    } else {
+        .None
+    }
+
+    if writer_opt.is_none() {
+        spawn_failures += 1u64
+        stop_flag.with { a => a.store(1u32, std.sync.Ordering.Release) }
+        let _ = pin_rel_ch.send(1u64)
+    }
+    the_record(mut rep, spawn_failures == 0u64, "concurrency: failed spawning 4 reader + 1 writer OS threads")
+
+    // Join writer thread first so all 500 swaps & retirements complete and stop_flag is set.
+    let writer_out = match move writer_opt {
+        .Some(wt) => wt.join(),
+        .None => ConcWriterOutcome {
+            swaps_done: 0u64,
+            pinned_hold_violations: 1u64,
+            pending_at_pin_end: 0u64,
+            reclaimed_during_run: 0u64,
+            double_reclaim_violations: 0u64,
+            bad_path_violations: 0u64,
+        },
+    }
+
+    // Join all 4 reader threads.
+    let total_reads: u64 = 0u64
+    let total_early_reclaims: u64 = 0u64
+    let total_torn: u64 = 0u64
+    let total_non_mono: u64 = 0u64
+    let total_pin_early: u64 = 0u64
+    let joined_readers: u64 = 0u64
+
+    for rt in move reader_threads {
+        let ro: ConcReaderOutcome = rt.join()
+        joined_readers += 1u64
+        total_reads += ro.reads
+        total_early_reclaims += ro.early_reclaim_violations
+        total_torn += ro.torn_snapshot_violations
+        total_non_mono += ro.non_monotonic_violations
+        total_pin_early += ro.pin_hold_early_violation
+    }
+
+    // Verify writer & reader concurrency invariants.
+    the_record(mut rep, joined_readers == 4u64, "concurrency: expected 4 joined readers, got $joined_readers")
+    the_record(mut rep, writer_out.swaps_done == total_retires, "concurrency: writer swaps_done=${writer_out.swaps_done} != $total_retires")
+    the_record(mut rep, writer_out.pinned_hold_violations == 0u64, "concurrency: ${writer_out.pinned_hold_violations} paths reclaimed while Reader 0 held older epoch!")
+    the_record(mut rep, writer_out.pending_at_pin_end == pin_wave_count, "concurrency: pending_at_pin_end=${writer_out.pending_at_pin_end} != $pin_wave_count")
+    the_record(mut rep, total_pin_early == 0u64, "concurrency: Reader 0 observed pinned snapshot file reclaimed early!")
+    the_record(mut rep, total_early_reclaims == 0u64, "concurrency: $total_early_reclaims use-after-reclaim violations observed across 4 readers!")
+    the_record(mut rep, total_torn == 0u64, "concurrency: $total_torn torn PublishedCell snapshots observed!")
+    the_record(mut rep, total_non_mono == 0u64, "concurrency: $total_non_mono non-monotonic generation regressions observed!")
+    the_record(mut rep, total_reads >= 1_000u64, "concurrency: expected >= 1000 concurrent reader observations, got $total_reads")
+
+    // All readers have exited -> active_readers MUST be 0, and final drain MUST reclaim 100% of remaining paths!
+    let active_after: u64 = reclaimer.active_readers()
+    the_record(mut rep, active_after == 0u64, "concurrency: leaked active_readers=$active_after after all readers joined")
+
+    let final_drain: Vec<str> = reclaimer.reclaim_ready()
+    let final_reclaimed: u64 = 0u64
+    let final_dup: u64 = 0u64
+    let final_bad: u64 = 0u64
+    for idx in 0u64..final_drain.len() {
+        match parse_m6_retired_id(final_drain[idx]) {
+            .Some(fid) => {
+                if fid >= total_retires {
+                    final_bad += 1u64
+                } else {
+                    let prev: u32 = file_states.with { vec =>
+                        vec[fid].swap(2u32, std.sync.Ordering.SeqCst)
+                    }
+                    if prev != 1u32 {
+                        final_dup += 1u64
+                    } else {
+                        final_reclaimed += 1u64
+                    }
+                }
+            },
+            .None => final_bad += 1u64,
+        }
+    }
+
+    let total_reclaimed: u64 = writer_out.reclaimed_during_run + final_reclaimed
+    let pending_after: u64 = reclaimer.pending_count()
+    the_record(mut rep, writer_out.double_reclaim_violations == 0u64 && final_dup == 0u64, "concurrency: duplicate file reclamation detected")
+    the_record(mut rep, writer_out.bad_path_violations == 0u64 && final_bad == 0u64, "concurrency: corrupted retired path returned by reclaimer")
+    the_record(mut rep, total_reclaimed == total_retires, "concurrency: total_reclaimed=$total_reclaimed != $total_retires")
+    the_record(mut rep, pending_after == 0u64, "concurrency: pending_count=$pending_after != 0 after final reclaim_ready")
+
+    // Verify EVERY SINGLE path ID 0..500 reached state 2 (reclaimed), and live path 500 stayed state 0!
+    let missing_reclaims: u64 = 0u64
+    for pid in 0u64..total_retires {
+        let st: u32 = file_states.with { vec => vec[pid].load(std.sync.Ordering.SeqCst) }
+        if st != 2u32 {
+            missing_reclaims += 1u64
+        }
+    }
+    let live_state: u32 = file_states.with { vec => vec[total_retires].load(std.sync.Ordering.SeqCst) }
+    the_record(mut rep, missing_reclaims == 0u64, "concurrency: $missing_reclaims retired paths were never reclaimed")
+    the_record(mut rep, live_state == 0u32, "concurrency: final live snapshot file was unexpectedly retired or reclaimed")
+
+    // Verify PublishedCell holds the exact final generation 500 snapshot cleanly.
+    let final_shared = cell.load()
+    let final_snap: ConcSnapshot = final_shared.with { s => s }
+    std.sync.Shared.release(move final_shared)
+    the_record(
+        mut rep,
+        final_snap.generation == total_retires
+            && final_snap.file_id == total_retires
+            && conc_snapshot_valid(final_snap),
+        "concurrency: PublishedCell final snapshot corrupted or stale",
+    )
+
+    // Release all linear synchronization handles cleanly.
+    std.sync.Channel.release(move pin_ack_ch)
+    std.sync.Channel.release(move pin_rel_ch)
+    std.sync.Shared.release_atomic(move stop_flag)
+    std.sync.Shared.release_atomic(move readers_ready)
+    std.sync.Shared.release(move file_states)
+    evloop.SharedEpochReclaimer.release(move reclaimer)
+    evloop.PublishedCell.release(move cell)
+
+    rep
+}
+
+// ============================================================================
+// Suite 3: Hostile Streaming Snapshot Archive Breakers
+// ============================================================================
+
+priv struct M6SnapRow {
+    key: codec.Key
+    lamports: u64
+    owner: codec.Key
+    executable: bool
+    data: Vec<u8>
+}
+
+priv fn snap_row(key: codec.Key, lamports: u64, owner: codec.Key, data: [u8]) -> M6SnapRow {
+    M6SnapRow {
+        key,
+        lamports,
+        owner,
+        executable: false,
+        data: copy_vec(data),
+    }
+}
+
+priv fn snap_lthash_and_cap(rows: [M6SnapRow]) -> (hash.LtHash, u64) {
+    let lt = hash.LtHash.identity()
+    let cap: u64 = 0u64
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if r.lamports > 0u64 {
+            cap = std.u64.wrapping_add(cap, r.lamports)
+            lt.add_account(r.key.bytes, r.owner.bytes, r.lamports, r.executable, r.data.view_of())
+        }
+    }
+    (lt, cap)
+}
+
+priv fn build_manifest_bytes(slot: u64, cap: u64, lthash: hash.LtHash) -> Vec<u8> {
+    let m = bank.BankManifest.empty()
+    m.slot = slot
+    m.parent_slot = if slot > 0u64 { slot - 1u64 } else { 0u64 }
+    m.epoch = slot / 432_000u64
+    m.block_height = slot
+    m.blockhash = tagged_key(0xBAu8, slot)
+    m.parent_bank_hash = tagged_key(0xBBu8, m.parent_slot)
+    m.capitalization = cap
+    m.transaction_count = 100_000u64 + slot
+    m.lamports_per_signature = 5_000u64
+    m.accounts_lthash = .Some(hash.LtHash { limbs: lthash.limbs })
+    bank.encode_test_manifest(m)
+}
+
+priv fn encode_appendvec(rows: [M6SnapRow]) -> Vec<u8> {
+    let av = std.bytes.Bytes.with_capacity(4_096u64)
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let rec = snapshot.encode_appendvec_record(
+            i + 1u64,
+            r.key,
+            r.lamports,
+            std.u64.MAX,
+            r.owner,
+            r.executable,
+            [0u8; 32],
+            r.data.view_of(),
+        )
+        av.push_bytes(rec.view_of())
+    }
+    av.into_vec()
+}
+
+priv fn compress_tar_zstd(raw_tar: [u8]) -> Vec<u8> {
+    match try pack.zstd_compress(raw_tar, 1i32) {
+        .Ok(z) => z,
+        .Err(_) => copy_vec(raw_tar),
+    }
+}
+
+priv fn build_tar_zstd_archive(
+    slot: u64,
+    manifest_bytes: [u8],
+    rows: [M6SnapRow],
+    extra_header: Option<pack.TarEntryHeader>,
+    extra_body: [u8],
+) -> Vec<u8> {
+    let av = encode_appendvec(rows)
+    let tar = std.bytes.Bytes.with_capacity(16_384u64)
+    pack.tar_write_entry(mut tar, "version", b"1.2.0\n")
+    if extra_header is .Some(eh) {
+        pack.tar_write_entry_with_meta(mut tar, eh, extra_body)
+    }
+    pack.tar_write_entry(mut tar, "snapshots/$slot/$slot", manifest_bytes)
+    pack.tar_write_entry(mut tar, "accounts/$slot.0", av.view_of())
+    pack.tar_finish(mut tar)
+    let raw_tar = tar.into_vec()
+    compress_tar_zstd(raw_tar.view_of())
+}
+
+priv fn baseline_intact(
+    store: accounts.AccountStore,
+    idx: index.IndexStore,
+    base_slot: u64,
+    base_lt: hash.LtHash,
+    alice: codec.Key,
+    bob: codec.Key,
+) -> bool needs { std.sys.Fs } {
+    if store.exact_slot() != base_slot || idx.effective_slot() != base_slot {
+        return false
+    }
+    if store.lthash() != base_lt {
+        return false
+    }
+    let alice_ok: bool = match try store.get(alice) {
+        .Ok(.Some(a)) => a.lamports == 10_000_000_000u64,
+        _ => false,
+    }
+    let bob_ok: bool = match try store.get(bob) {
+        .Ok(.Some(b)) => b.lamports == 5_000_000_000u64,
+        _ => false,
+    }
+    alice_ok && bob_ok
+}
+
+@derive(Copy, Eq)
+priv enum HostileCallOutcome {
+    Accepted
+    Rejected
+    SkippedNotYet
+}
+
+priv fn eval_hostile_outcome(
+    mut rep: BreakerReport,
+    outcome: HostileCallOutcome,
+    strict: bool,
+    label: str,
+) {
+    match outcome {
+        .Accepted => the_record(mut rep, false, "streaming hostile ACCEPTED ($label)!"),
+        .Rejected => the_record(mut rep, true, ""),
+        .SkippedNotYet => {
+            if strict {
+                the_record(mut rep, false, "STRICT mode: $label still returned NotYet")
+            } else {
+                the_record(mut rep, true, "")
+            }
+        },
+    }
+}
+
+priv fn probe_fastload_streaming_hostile(
+    archive_path: str,
+    mut store: accounts.AccountStore,
+    mut idx: index.IndexStore,
+    tmp_dir: str,
+) -> HostileCallOutcome needs { std.sys.Fs, std.sys.Threads } {
+    let cfg = snapshot.StreamFastloadConfig {
+        threads: 2u64,
+        tmp_dir: tmp_dir.clone(),
+        max_unpacked_bytes: 64_000_000u64,
+    }
+    match try snapshot.fastload_file_streaming(archive_path, mut store, mut idx, cfg) {
+        .Ok(_) => HostileCallOutcome.Accepted,
+        .Err(snapshot.SnapshotError.NotYet { .. }) => HostileCallOutcome.SkippedNotYet,
+        .Err(_) => HostileCallOutcome.Rejected,
+    }
+}
+
+priv fn probe_stream_layer_hostile(
+    archive_path: str,
+    base_slot: u64,
+    tmp_dir: str,
+    mut store: accounts.AccountStore,
+    check_apply_lthash: bool,
+) -> HostileCallOutcome needs { std.sys.Fs } {
+    match try snapshot.stream_incremental_layer_file(archive_path, base_slot, tmp_dir) {
+        .Ok(extracted) => {
+            if check_apply_lthash {
+                // For archives whose tar/zstd framing is valid but whose manifest LtHash lies,
+                // extraction may yield a LayerBatch; applying it to AccountStore MUST fail LtHashMismatch!
+                match try store.apply_layer(extracted.batch) {
+                    .Ok(_) => HostileCallOutcome.Accepted,
+                    .Err(_) => HostileCallOutcome.Rejected,
+                }
+            } else {
+                HostileCallOutcome.Accepted
+            }
+        },
+        .Err(snapshot.SnapshotError.NotYet { .. }) => HostileCallOutcome.SkippedNotYet,
+        .Err(_) => HostileCallOutcome.Rejected,
+    }
+}
+
+priv fn probe_stream_layer_filtered_hostile(
+    archive_path: str,
+    base_slot: u64,
+    store: accounts.AccountStore,
+    tmp_dir: str,
+) -> HostileCallOutcome needs { std.sys.Fs } {
+    match try snapshot.stream_incremental_layer_file_filtered(
+        archive_path,
+        base_slot,
+        store.fingerprint_seed(),
+        store.fingerprint_slot(),
+        store.fingerprint_entries_clone(),
+        tmp_dir,
+    ) {
+        .Ok(_) => HostileCallOutcome.Accepted,
+        .Err(snapshot.SnapshotError.NotYet { .. }) => HostileCallOutcome.SkippedNotYet,
+        .Err(_) => HostileCallOutcome.Rejected,
+    }
+}
+
+/// Runs hostile streaming snapshot archive breakers in pre-merge compatible mode (`strict = false`):
+/// `.Err(SnapshotError.NotYet { .. })` is treated as skipped-pre-merge while any hostile acceptance
+/// or `AccountStore`/`IndexStore` mutation fails hard.
+pub fn run_m6_streaming_breakers(dir: str) -> BreakerReport needs { std.sys.Fs, std.sys.Threads } {
+    run_m6_streaming_breakers_with_mode(dir, false)
+}
+
+/// Runs hostile streaming snapshot archive breakers on disk with explicit `strict` flag:
+/// - `strict = false`: skips `SnapshotError.NotYet`, fails hard on any
+///   hostile acceptance or state mutation, and verifies every hostile archive against the
+///   in-memory parsers as fixture proof.
+/// - `strict = true`: asserts zero `NotYet`, 100% hostile rejection, AND
+///   100% honest archive acceptance via `fastload_file_streaming` & `stream_incremental_layer_file`.
+pub fn run_m6_streaming_breakers_with_mode(
+    dir: str,
+    strict: bool,
+) -> BreakerReport needs { std.sys.Fs, std.sys.Threads } {
+    let rep = BreakerReport {
+        suite: if strict { "streaming_strict" } else { "the_streaming" },
+        iterations: 0u64,
+        failures: 0u64,
+        notes: [],
+    }
+
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+    let acct_dir: str = std.path.join(dir, "accounts")
+    let idx_dir: str = std.path.join(dir, "index")
+    let arc_dir: str = std.path.join(dir, "hostile_archives")
+    let tmp_dir: str = std.path.join(dir, "stream_tmp")
+    let honest_acct_dir: str = std.path.join(dir, "honest_accounts")
+    let honest_idx_dir: str = std.path.join(dir, "honest_index")
+
+    let setup_ok: bool = try {
+        std.sys.Fs.make_dir_all(arc_dir)?
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        true
+    } catch {
+        _ => false,
+    }
+    the_record(mut rep, setup_ok, "streaming: failed creating breaker directories")
+    if !setup_ok {
+        return rep
+    }
+
+    let store_res = try accounts.AccountStore.open(acct_dir)
+    let idx_res = try index.IndexStore.open(idx_dir)
+    let (store, idx) = match (store_res, idx_res) {
+        (.Ok(s), .Ok(i)) => (s, i),
+        _ => {
+            the_record(mut rep, false, "streaming: failed opening baseline AccountStore/IndexStore")
+            return rep
+        },
+    }
+
+    // Seed honest baseline store at slot 500_000_000.
+    let base_slot: u64 = 500_000_000u64
+    let next_slot: u64 = 500_000_100u64
+    let alice: codec.Key = tagged_key(0xA1u8, 1u64)
+    let bob: codec.Key = tagged_key(0xA2u8, 2u64)
+    let carol: codec.Key = tagged_key(0xA3u8, 3u64)
+
+    let base_rows: Vec<M6SnapRow> = [
+        snap_row(alice, 10_000_000_000u64, codec.SYSTEM_PROGRAM_ID, b"alice-m6-base"),
+        snap_row(bob, 5_000_000_000u64, codec.SYSTEM_PROGRAM_ID, b"bob-m6-base"),
+    ]
+    let (base_lt, base_cap) = snap_lthash_and_cap(base_rows.view_of())
+    let base_man = build_manifest_bytes(base_slot, base_cap, accounts.clone_lthash(base_lt))
+    let base_arc = build_tar_zstd_archive(base_slot, base_man.view_of(), base_rows.view_of(), .None, [])
+
+    let seeded: bool = (try snapshot.load_full_snapshot_bytes(base_arc.view_of(), mut store, mut idx)) is .Ok(_)
+    the_record(mut rep, seeded && baseline_intact(store, idx, base_slot, base_lt, alice, bob), "streaming: baseline full snapshot seed failed")
+    if !seeded {
+        return rep
+    }
+
+    // Build honest next-slot archive bytes with BOTH System accounts AND SPL Token + custom-program
+    // accounts so `fastload_file_streaming` materializes real disk-backed `BSIX` v2 shards!
+    let custom_prog: codec.Key = tagged_key(0xA4u8, 4u64)
+    let tok_mint: codec.Key = tagged_key(0xA5u8, 5u64)
+    let tok_acct: codec.Key = tagged_key(0xA6u8, 6u64)
+    let prog_acct: codec.Key = tagged_key(0xA7u8, 7u64)
+    let mint_bytes_s3 = make_spl_mint_data(6u8, 777_000u64)
+    let tok_bytes_s3 = make_spl_token_data(tok_mint, alice, 777_000u64, .None, 1u8)
+
+    let next_rows: Vec<M6SnapRow> = [
+        snap_row(alice, 9_000_000_000u64, codec.SYSTEM_PROGRAM_ID, b"alice-m6-next"),
+        snap_row(bob, 5_500_000_000u64, codec.SYSTEM_PROGRAM_ID, b"bob-m6-next"),
+        snap_row(carol, 500_000_000u64, codec.SYSTEM_PROGRAM_ID, b"carol-m6-next"),
+        snap_row(tok_mint, 1_461_600u64, codec.SPL_TOKEN_PROGRAM_ID, mint_bytes_s3.view_of()),
+        snap_row(tok_acct, 2_039_280u64, codec.SPL_TOKEN_PROGRAM_ID, tok_bytes_s3.view_of()),
+        snap_row(prog_acct, 3_000_000u64, custom_prog, b"custom-prog-m6"),
+    ]
+    let (next_lt, next_cap) = snap_lthash_and_cap(next_rows.view_of())
+    let next_man = build_manifest_bytes(next_slot, next_cap, accounts.clone_lthash(next_lt))
+    let honest_next_arc = build_tar_zstd_archive(next_slot, next_man.view_of(), next_rows.view_of(), .None, [])
+
+    // ---- Write all hostile `.tar.zst` archives to disk ----
+    let p_bad_magic: str = std.path.join(arc_dir, "bad_magic.tar.zst")
+    let p_trunc_zstd: str = std.path.join(arc_dir, "truncated_zstd.tar.zst")
+    let p_traversal: str = std.path.join(arc_dir, "path_traversal.tar.zst")
+    let p_abs_path: str = std.path.join(arc_dir, "abs_path.tar.zst")
+    let p_symlink: str = std.path.join(arc_dir, "symlink_entry.tar.zst")
+    let p_hardlink: str = std.path.join(arc_dir, "hardlink_entry.tar.zst")
+    let p_bad_lthash: str = std.path.join(arc_dir, "bad_lthash.tar.zst")
+    let p_steal_1lam: str = std.path.join(arc_dir, "steal_1lamport.tar.zst")
+    let p_bad_cap: str = std.path.join(arc_dir, "bad_capitalization.tar.zst")
+    let p_oversized: str = std.path.join(arc_dir, "oversized_11mib.tar.zst")
+    let p_stale_inc: str = std.path.join(arc_dir, "stale_inc_slot.tar.zst")
+    let p_missing: str = std.path.join(arc_dir, "does_not_exist.tar.zst")
+    let p_honest_full: str = std.path.join(arc_dir, "honest_full.tar.zst")
+    let p_honest_inc: str = std.path.join(arc_dir, "honest_inc.tar.zst")
+
+    // 1. Bad magic bytes.
+    let bad_magic_bytes: Vec<u8> = [
+        0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x00u8, 0xFFu8, 0x13u8, 0x37u8,
+        0x42u8, 0x99u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8,
+    ]
+
+    // 2. Truncated mid-zstd archive (~45% of valid compressed stream).
+    let cut_len: u64 = if honest_next_arc.len() > 24u64 { honest_next_arc.len() / 2u64 } else { 8u64 }
+    let trunc_zstd_bytes: Vec<u8> = copy_vec(honest_next_arc.view_of()[0u64..cut_len])
+
+    // 3. Path traversal `../etc/passwd` & absolute path `/etc/passwd`.
+    let trav_hdr = pack.TarEntryHeader {
+        path: "../etc/passwd",
+        size: 32u64,
+        entry_type: '0',
+        mode: 420u32,
+        mtime: 0u64,
+    }
+    let trav_bytes = build_tar_zstd_archive(
+        next_slot,
+        next_man.view_of(),
+        next_rows.view_of(),
+        .Some(trav_hdr),
+        b"root:x:0:0:root:/root:/bin/bash\n",
+    )
+    let abs_hdr = pack.TarEntryHeader {
+        path: "/etc/passwd",
+        size: 12u64,
+        entry_type: '0',
+        mode: 420u32,
+        mtime: 0u64,
+    }
+    let abs_bytes = build_tar_zstd_archive(
+        next_slot,
+        next_man.view_of(),
+        next_rows.view_of(),
+        .Some(abs_hdr),
+        b"root:x:0:0:\n",
+    )
+
+    // 4. Symlink tar entry (`entry_type: '2'`).
+    let sym_hdr = pack.TarEntryHeader {
+        path: "accounts/$next_slot.99",
+        size: 0u64,
+        entry_type: '2',
+        mode: 511u32,
+        mtime: 0u64,
+    }
+    let sym_bytes = build_tar_zstd_archive(
+        next_slot,
+        next_man.view_of(),
+        next_rows.view_of(),
+        .Some(sym_hdr),
+        [],
+    )
+
+    // 5. Hardlink tar entry (`entry_type: '1'`).
+    let hl_hdr = pack.TarEntryHeader {
+        path: "accounts/$next_slot.98",
+        size: 0u64,
+        entry_type: '1',
+        mode: 420u32,
+        mtime: 0u64,
+    }
+    let hl_bytes = build_tar_zstd_archive(
+        next_slot,
+        next_man.view_of(),
+        next_rows.view_of(),
+        .Some(hl_hdr),
+        [],
+    )
+
+    // 6. Mismatched manifest LtHash (1 bit flipped in limb 0).
+    let bad_lt = accounts.clone_lthash(next_lt)
+    bad_lt.limbs[0] = bad_lt.limbs[0] ^ 1u16
+    let bad_lt_man = build_manifest_bytes(next_slot, next_cap, bad_lt)
+    let bad_lt_bytes = build_tar_zstd_archive(next_slot, bad_lt_man.view_of(), next_rows.view_of(), .None, [])
+
+    // 7. Conservation-preserving 1-lamport steal (Alice -1, Bob +1, exact same capitalization!) against honest manifest LtHash!
+    let steal_rows: Vec<M6SnapRow> = [
+        snap_row(alice, 8_999_999_999u64, codec.SYSTEM_PROGRAM_ID, b"alice-m6-next"),
+        snap_row(bob, 5_500_000_001u64, codec.SYSTEM_PROGRAM_ID, b"bob-m6-next"),
+        snap_row(carol, 500_000_000u64, codec.SYSTEM_PROGRAM_ID, b"carol-m6-next"),
+        snap_row(tok_mint, 1_461_600u64, codec.SPL_TOKEN_PROGRAM_ID, mint_bytes_s3.view_of()),
+        snap_row(tok_acct, 2_039_280u64, codec.SPL_TOKEN_PROGRAM_ID, tok_bytes_s3.view_of()),
+        snap_row(prog_acct, 3_000_000u64, custom_prog, b"custom-prog-m6"),
+    ]
+    let steal_bytes = build_tar_zstd_archive(next_slot, next_man.view_of(), steal_rows.view_of(), .None, [])
+
+    // 8. Capitalization mismatch (exact matching LtHash, inflated manifest capitalization +1 SOL).
+    let bad_cap_man = build_manifest_bytes(next_slot, next_cap + 1_000_000_000u64, accounts.clone_lthash(next_lt))
+    let bad_cap_bytes = build_tar_zstd_archive(next_slot, bad_cap_man.view_of(), next_rows.view_of(), .None, [])
+
+    // 9. 11 MiB oversized account (> 10 MiB Solana account data cap; zero-filled compresses to ~2 KiB in zstd).
+    let oversized_data: Vec<u8> = std.Vec.zeroed_u8(OVERSIZED_ACCOUNT_BYTES)
+    let oversized_rows: Vec<M6SnapRow> = [
+        M6SnapRow {
+            key: alice,
+            lamports: 15_000_000_000u64,
+            owner: codec.SYSTEM_PROGRAM_ID,
+            executable: false,
+            data: move oversized_data,
+        },
+    ]
+    let oversized_man = build_manifest_bytes(next_slot, 15_000_000_000u64, accounts.clone_lthash(next_lt))
+    let oversized_bytes = build_tar_zstd_archive(next_slot, oversized_man.view_of(), oversized_rows.view_of(), .None, [])
+
+    // 10. Stale incremental slot (manifest.slot == base_slot instead of > base_slot).
+    let stale_inc_bytes = copy_vec(base_arc.view_of())
+
+    // 11. Honest incremental layer archives on `base_slot = next_slot`:
+    //     - `honest_inc_step1` (`next_slot + 50`): updates Alice, Bob, Carol (populates `fp_cache`!).
+    //     - `honest_inc_filtered` (`next_slot + 100`): repeats Bob UNCHANGED from step1 while updating Alice & Carol,
+    //       proving `stream_incremental_layer_file_filtered` hits `fp_skips == 1`, retains all 3 `listed_keys`,
+    //       omits Bob from `batch.changes`, and reaches exact `inc_lt`!
+    //     - `honest_inc` (`next_slot + 100`): unfiltered incremental layer updating Alice & Carol.
+    let inc1_slot: u64 = next_slot + 50u64
+    let inc_slot: u64 = next_slot + 100u64
+    let inc_alice_lam: u64 = 8_500_000_000u64
+    let inc_bob_lam: u64 = 5_500_000_000u64
+    let inc_carol_lam: u64 = 1_000_000_000u64
+    let inc1_full_state: Vec<M6SnapRow> = [
+        snap_row(alice, 8_800_000_000u64, codec.SYSTEM_PROGRAM_ID, b"alice-m6-inc1"),
+        snap_row(bob, 5_400_000_000u64, codec.SYSTEM_PROGRAM_ID, b"bob-m6-inc1"),
+        snap_row(carol, 800_000_000u64, codec.SYSTEM_PROGRAM_ID, b"carol-m6-inc1"),
+        snap_row(tok_mint, 1_461_600u64, codec.SPL_TOKEN_PROGRAM_ID, mint_bytes_s3.view_of()),
+        snap_row(tok_acct, 2_039_280u64, codec.SPL_TOKEN_PROGRAM_ID, tok_bytes_s3.view_of()),
+        snap_row(prog_acct, 3_000_000u64, custom_prog, b"custom-prog-m6"),
+    ]
+    let (inc1_lt, inc1_cap) = snap_lthash_and_cap(inc1_full_state.view_of())
+    let inc1_delta_rows: Vec<M6SnapRow> = [
+        snap_row(alice, 8_800_000_000u64, codec.SYSTEM_PROGRAM_ID, b"alice-m6-inc1"),
+        snap_row(bob, 5_400_000_000u64, codec.SYSTEM_PROGRAM_ID, b"bob-m6-inc1"),
+        snap_row(carol, 800_000_000u64, codec.SYSTEM_PROGRAM_ID, b"carol-m6-inc1"),
+    ]
+    let inc1_man = build_manifest_bytes(inc1_slot, inc1_cap, accounts.clone_lthash(inc1_lt))
+    let honest_inc1_arc = build_tar_zstd_archive(inc1_slot, inc1_man.view_of(), inc1_delta_rows.view_of(), .None, [])
+    let p_honest_inc1: str = std.path.join(arc_dir, "honest_inc_step1.tar.zst")
+
+    let inc2_filt_full_state: Vec<M6SnapRow> = [
+        snap_row(alice, 8_600_000_000u64, codec.SYSTEM_PROGRAM_ID, b"alice-m6-inc2"),
+        snap_row(bob, 5_400_000_000u64, codec.SYSTEM_PROGRAM_ID, b"bob-m6-inc1"),
+        snap_row(carol, 1_000_000_000u64, codec.SYSTEM_PROGRAM_ID, b"carol-m6-inc2"),
+        snap_row(tok_mint, 1_461_600u64, codec.SPL_TOKEN_PROGRAM_ID, mint_bytes_s3.view_of()),
+        snap_row(tok_acct, 2_039_280u64, codec.SPL_TOKEN_PROGRAM_ID, tok_bytes_s3.view_of()),
+        snap_row(prog_acct, 3_000_000u64, custom_prog, b"custom-prog-m6"),
+    ]
+    let (inc2_filt_lt, inc2_filt_cap) = snap_lthash_and_cap(inc2_filt_full_state.view_of())
+    let inc_filt_rows: Vec<M6SnapRow> = [
+        snap_row(alice, 8_600_000_000u64, codec.SYSTEM_PROGRAM_ID, b"alice-m6-inc2"),
+        snap_row(bob, 5_400_000_000u64, codec.SYSTEM_PROGRAM_ID, b"bob-m6-inc1"),
+        snap_row(carol, 1_000_000_000u64, codec.SYSTEM_PROGRAM_ID, b"carol-m6-inc2"),
+    ]
+    let inc2_filt_man = build_manifest_bytes(inc_slot, inc2_filt_cap, accounts.clone_lthash(inc2_filt_lt))
+    let honest_inc_filt_arc = build_tar_zstd_archive(inc_slot, inc2_filt_man.view_of(), inc_filt_rows.view_of(), .None, [])
+    let p_honest_inc_filt: str = std.path.join(arc_dir, "honest_inc_filtered.tar.zst")
+
+    let inc_full_state: Vec<M6SnapRow> = [
+        snap_row(alice, inc_alice_lam, codec.SYSTEM_PROGRAM_ID, b"alice-m6-inc"),
+        snap_row(bob, inc_bob_lam, codec.SYSTEM_PROGRAM_ID, b"bob-m6-next"),
+        snap_row(carol, inc_carol_lam, codec.SYSTEM_PROGRAM_ID, b"carol-m6-inc"),
+        snap_row(tok_mint, 1_461_600u64, codec.SPL_TOKEN_PROGRAM_ID, mint_bytes_s3.view_of()),
+        snap_row(tok_acct, 2_039_280u64, codec.SPL_TOKEN_PROGRAM_ID, tok_bytes_s3.view_of()),
+        snap_row(prog_acct, 3_000_000u64, custom_prog, b"custom-prog-m6"),
+    ]
+    let (inc_lt, inc_cap) = snap_lthash_and_cap(inc_full_state.view_of())
+    let inc_delta_rows: Vec<M6SnapRow> = [
+        snap_row(alice, inc_alice_lam, codec.SYSTEM_PROGRAM_ID, b"alice-m6-inc"),
+        snap_row(carol, inc_carol_lam, codec.SYSTEM_PROGRAM_ID, b"carol-m6-inc"),
+    ]
+    let inc_man = build_manifest_bytes(inc_slot, inc_cap, accounts.clone_lthash(inc_lt))
+    let honest_inc_arc = build_tar_zstd_archive(inc_slot, inc_man.view_of(), inc_delta_rows.view_of(), .None, [])
+
+    let writes_ok: bool = try {
+        write_file(p_bad_magic, bad_magic_bytes.view_of())?
+        write_file(p_trunc_zstd, trunc_zstd_bytes.view_of())?
+        write_file(p_traversal, trav_bytes.view_of())?
+        write_file(p_abs_path, abs_bytes.view_of())?
+        write_file(p_symlink, sym_bytes.view_of())?
+        write_file(p_hardlink, hl_bytes.view_of())?
+        write_file(p_bad_lthash, bad_lt_bytes.view_of())?
+        write_file(p_steal_1lam, steal_bytes.view_of())?
+        write_file(p_bad_cap, bad_cap_bytes.view_of())?
+        write_file(p_oversized, oversized_bytes.view_of())?
+        write_file(p_stale_inc, stale_inc_bytes.view_of())?
+        write_file(p_honest_full, honest_next_arc.view_of())?
+        write_file(p_honest_inc, honest_inc_arc.view_of())?
+        write_file(p_honest_inc1, honest_inc1_arc.view_of())?
+        write_file(p_honest_inc_filt, honest_inc_filt_arc.view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+    the_record(mut rep, writes_ok, "streaming: failed writing hostile snapshot archives to disk")
+    if !writes_ok {
+        return rep
+    }
+
+    // ---- Feed every hostile `.tar.zst` to `fastload_file_streaming` + check zero store mutation ----
+    let full_hostile_cases: Vec<(str, str)> = [
+        ("bad_magic", p_bad_magic.clone()),
+        ("truncated_zstd", p_trunc_zstd.clone()),
+        ("path_traversal", p_traversal.clone()),
+        ("absolute_path", p_abs_path.clone()),
+        ("symlink_entry", p_symlink.clone()),
+        ("hardlink_entry", p_hardlink.clone()),
+        ("mismatched_lthash", p_bad_lthash.clone()),
+        ("steal_1lamport", p_steal_1lam.clone()),
+        ("capitalization_mismatch", p_bad_cap.clone()),
+        ("oversized_11mib", p_oversized.clone()),
+        ("missing_file", p_missing.clone()),
+    ]
+    for ci in 0u64..full_hostile_cases.len() {
+        let label = full_hostile_cases[ci].0
+        let fpath = full_hostile_cases[ci].1
+        let outcome = probe_fastload_streaming_hostile(fpath, mut store, mut idx, tmp_dir)
+        eval_hostile_outcome(mut rep, outcome, strict, "fastload_file_streaming/$label")
+        the_record(
+            mut rep,
+            baseline_intact(store, idx, base_slot, base_lt, alice, bob),
+            "streaming: fastload_file_streaming/$label mutated baseline AccountStore/IndexStore!",
+        )
+    }
+
+    // ---- Feed every hostile `.tar.zst` to `stream_incremental_layer_file` ----
+    let inc_hostile_cases: Vec<(str, str, bool)> = [
+        ("bad_magic", p_bad_magic.clone(), false),
+        ("truncated_zstd", p_trunc_zstd.clone(), false),
+        ("path_traversal", p_traversal.clone(), false),
+        ("absolute_path", p_abs_path.clone(), false),
+        ("symlink_entry", p_symlink.clone(), false),
+        ("hardlink_entry", p_hardlink.clone(), false),
+        ("mismatched_lthash", p_bad_lthash.clone(), true),
+        ("steal_1lamport", p_steal_1lam.clone(), true),
+        ("oversized_11mib", p_oversized.clone(), false),
+        ("stale_inc_slot", p_stale_inc.clone(), false),
+        ("missing_file", p_missing.clone(), false),
+    ]
+    for ii in 0u64..inc_hostile_cases.len() {
+        let label = inc_hostile_cases[ii].0
+        let fpath = inc_hostile_cases[ii].1
+        let check_apply = inc_hostile_cases[ii].2
+        let outcome = probe_stream_layer_hostile(fpath, base_slot, tmp_dir, mut store, check_apply)
+        eval_hostile_outcome(mut rep, outcome, strict, "stream_incremental_layer_file/$label")
+        the_record(
+            mut rep,
+            baseline_intact(store, idx, base_slot, base_lt, alice, bob),
+            "streaming: stream_incremental_layer_file/$label mutated baseline AccountStore/IndexStore!",
+        )
+    }
+
+    // ---- Feed structural hostile `.tar.zst` files to `stream_incremental_layer_file_filtered` ----
+    let filt_hostile_cases: Vec<(str, str)> = [
+        ("bad_magic", p_bad_magic.clone()),
+        ("truncated_zstd", p_trunc_zstd.clone()),
+        ("path_traversal", p_traversal.clone()),
+        ("absolute_path", p_abs_path.clone()),
+        ("symlink_entry", p_symlink.clone()),
+        ("oversized_11mib", p_oversized.clone()),
+        ("stale_inc_slot", p_stale_inc.clone()),
+    ]
+    for fi in 0u64..filt_hostile_cases.len() {
+        let label = filt_hostile_cases[fi].0
+        let fpath = filt_hostile_cases[fi].1
+        let outcome = probe_stream_layer_filtered_hostile(fpath, base_slot, store, tmp_dir)
+        eval_hostile_outcome(mut rep, outcome, strict, "stream_incremental_layer_file_filtered/$label")
+    }
+
+    // ---- Immediate fixture proof (runs right now pre-merge too!): verify the on-disk hostile
+    //      archives are all rejected by `load_full_snapshot_bytes` / `extract_incremental_layer_full` ----
+    let fixture_full_paths: Vec<(str, str)> = [
+        ("bad_magic", p_bad_magic.clone()),
+        ("truncated_zstd", p_trunc_zstd.clone()),
+        ("path_traversal", p_traversal.clone()),
+        ("absolute_path", p_abs_path.clone()),
+        ("symlink_entry", p_symlink.clone()),
+        ("hardlink_entry", p_hardlink.clone()),
+        ("mismatched_lthash", p_bad_lthash.clone()),
+        ("steal_1lamport", p_steal_1lam.clone()),
+        ("capitalization_mismatch", p_bad_cap.clone()),
+        ("oversized_11mib", p_oversized.clone()),
+    ]
+    for xi in 0u64..fixture_full_paths.len() {
+        let label = fixture_full_paths[xi].0
+        let fpath = fixture_full_paths[xi].1
+        let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(fpath)?) } catch { _ => .None }
+        let rejected_now: bool = match raw_opt {
+            .Some(raw) => (try snapshot.load_full_snapshot_bytes(raw.view_of(), mut store, mut idx)) is .Err(_),
+            .None => false,
+        }
+        the_record(mut rep, rejected_now, "streaming fixture proof: load_full_snapshot_bytes accepted hostile $label!")
+        the_record(
+            mut rep,
+            baseline_intact(store, idx, base_slot, base_lt, alice, bob),
+            "streaming fixture proof: $label mutated baseline store!",
+        )
+    }
+    let stale_raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(p_stale_inc)?) } catch { _ => .None }
+    let stale_rej_now: bool = match stale_raw_opt {
+        .Some(raw) => (try snapshot.extract_incremental_layer_full(raw.view_of(), base_slot)) is .Err(_),
+        .None => false,
+    }
+    the_record(mut rep, stale_rej_now, "streaming fixture proof: extract_incremental_layer_full accepted stale slot!")
+
+    // ---- Verify `max_unpacked_bytes` zip-bomb cap rejects oversized uncompressed stream cleanly ----
+    let bomb_cfg = snapshot.StreamFastloadConfig {
+        threads: 2u64,
+        tmp_dir: std.path.join(tmp_dir, "bomb_cap"),
+        max_unpacked_bytes: 512u64,
+    }
+    let bomb_outcome: HostileCallOutcome = match try snapshot.fastload_file_streaming(p_honest_full, mut store, mut idx, bomb_cfg) {
+        .Ok(_) => HostileCallOutcome.Accepted,
+        .Err(snapshot.SnapshotError.NotYet { .. }) => HostileCallOutcome.SkippedNotYet,
+        .Err(_) => HostileCallOutcome.Rejected,
+    }
+    eval_hostile_outcome(mut rep, bomb_outcome, strict, "fastload_file_streaming/max_unpacked_bytes_cap")
+    the_record(
+        mut rep,
+        baseline_intact(store, idx, base_slot, base_lt, alice, bob),
+        "streaming: fastload_file_streaming/max_unpacked_bytes_cap mutated baseline AccountStore/IndexStore!",
+    )
+
+    // ---- Positive control: honest full (with real BSIX v2 shards!) + honest incremental + filtered incremental ----
+    let honest_res = (try accounts.AccountStore.open(honest_acct_dir), try index.IndexStore.open(honest_idx_dir))
+    match honest_res {
+        (.Ok(h_store), .Ok(h_idx)) => {
+            let h_cfg = snapshot.StreamFastloadConfig {
+                threads: 2u64,
+                tmp_dir: std.path.join(tmp_dir, "honest_run"),
+                max_unpacked_bytes: 64_000_000u64,
+            }
+            match try snapshot.fastload_file_streaming(p_honest_full, mut h_store, mut h_idx, h_cfg) {
+                .Ok(srep) => {
+                    let ok_full: bool = srep.slot == next_slot
+                        && srep.accounts_loaded == 6u64
+                        && srep.lthash == next_lt
+                        && srep.capitalization == next_cap
+                        && h_store.exact_slot() == next_slot
+                        && h_idx.mem_prefix_keys_len() == 0u64
+                        && h_idx.mem_account_meta_len() == 0u64
+                    the_record(mut rep, ok_full, "streaming honest full fastload_file_streaming report/store/index mismatch")
+
+                    // Verify real disk-backed BSIX v2 shards ("BSI2") were materialized & serve queries across reopen!
+                    let bsix_stream_ok: bool = try {
+                        let own_sh = index.index_shard_of_key(alice)
+                        let mnt_sh = index.index_shard_of_key(tok_mint)
+                        let prg_sh = index.index_shard_of_key(custom_prog)
+                        let own_bsi2: bool = match h_idx.shard_meta_cloned(index.INDEX_FAMILY_OWNER, own_sh) {
+                            .Some(m) => file_has_magic(std.path.join(honest_idx_dir, m.file_name), index.BSIX_V2_MAGIC),
+                            .None => false,
+                        }
+                        let mnt_bsi2: bool = match h_idx.shard_meta_cloned(index.INDEX_FAMILY_MINT, mnt_sh) {
+                            .Some(m) => file_has_magic(std.path.join(honest_idx_dir, m.file_name), index.BSIX_V2_MAGIC),
+                            .None => false,
+                        }
+                        let prg_bsi2: bool = match h_idx.shard_meta_cloned(index.INDEX_FAMILY_PROGRAM, prg_sh) {
+                            .Some(m) => file_has_magic(std.path.join(honest_idx_dir, m.file_name), index.BSIX_V2_MAGIC),
+                            .None => false,
+                        }
+                        let h_idx_re = index.IndexStore.open(honest_idx_dir)?
+                        let got_toks = h_idx_re.snapshot_view().tokens_by_owner(h_store.view(), alice, .None, .None)?
+                        let got_mint = h_idx_re.snapshot_view().holders_by_mint(h_store.view(), tok_mint, 5u64)?
+                        own_bsi2 && mnt_bsi2 && prg_bsi2
+                            && got_toks.len() == 1u64 && got_toks[0].0 == tok_acct
+                            && got_mint.len() == 1u64 && got_mint[0].0 == tok_acct && got_mint[0].1 == 777_000u64
+                    } catch {
+                        _ => false,
+                    }
+                    the_record(mut rep, bsix_stream_ok, "streaming honest full fastload did not materialize queryable BSIX v2 shards on disk")
+
+                    // Positive control for `stream_incremental_layer_file_filtered`:
+                    // Step 1 (`inc1_slot`): applies [alice, bob, carol] and populates `h_store`'s fingerprint cache.
+                    // Step 2 (`inc_slot`, same base `next_slot`): repeats unchanged `bob` -> `fp_skips == 1`,
+                    // `listed_keys` retains all 3 keys including `bob`, `batch.changes` omits `bob`, exact `inc2_filt_lt`!
+                    let filt_pos_ok: bool = try {
+                        let f_res1 = snapshot.stream_incremental_layer_file_filtered(
+                            p_honest_inc1,
+                            next_slot,
+                            h_store.fingerprint_seed(),
+                            h_store.fingerprint_slot(),
+                            h_store.fingerprint_entries_clone(),
+                            std.path.join(tmp_dir, "honest_filt_1"),
+                        )?
+                        let lrep1 = h_store.apply_layer(f_res1.layer.batch)?
+                        let step1_ok: bool = f_res1.listed_keys.len() == 3u64
+                            && lrep1.slot == inc1_slot
+                            && h_store.exact_slot() == inc1_slot
+                            && h_store.lthash() == inc1_lt
+
+                        let f_res2 = snapshot.stream_incremental_layer_file_filtered(
+                            p_honest_inc_filt,
+                            next_slot,
+                            h_store.fingerprint_seed(),
+                            h_store.fingerprint_slot(),
+                            h_store.fingerprint_entries_clone(),
+                            std.path.join(tmp_dir, "honest_filt_2"),
+                        )?
+                        let has_bob_listed: bool = false
+                        for lk in f_res2.listed_keys {
+                            if lk == bob { has_bob_listed = true }
+                        }
+                        let skipped_bob: bool = f_res2.fp_skips == 1u64
+                            && f_res2.listed_keys.len() == 3u64
+                            && has_bob_listed
+                            && f_res2.layer.batch.changes.len() == 2u64
+                        let lrep_f = h_store.apply_layer(f_res2.layer.batch)?
+                        step1_ok && skipped_bob && lrep_f.slot == inc_slot && h_store.exact_slot() == inc_slot && h_store.lthash() == inc2_filt_lt
+                    } catch {
+                        _ => false,
+                    }
+                    the_record(mut rep, filt_pos_ok, "streaming honest stream_incremental_layer_file_filtered positive control failed")
+
+                    // Also verify unfiltered `stream_incremental_layer_file` on a fresh clone of the full snapshot store!
+                    let unf_acct_dir: str = std.path.join(dir, "honest_accounts_unfiltered")
+                    let unf_idx_dir: str = std.path.join(dir, "honest_index_unfiltered")
+                    let unf_ok: bool = try {
+                        let u_store = accounts.AccountStore.open(unf_acct_dir)?
+                        let u_idx = index.IndexStore.open(unf_idx_dir)?
+                        let _ = snapshot.fastload_file_streaming(
+                            p_honest_full,
+                            mut u_store,
+                            mut u_idx,
+                            snapshot.StreamFastloadConfig {
+                                threads: 2u64,
+                                tmp_dir: std.path.join(tmp_dir, "honest_unf_run"),
+                                max_unpacked_bytes: 64_000_000u64,
+                            },
+                        )?
+                        let ext_inc = snapshot.stream_incremental_layer_file(p_honest_inc, next_slot, tmp_dir)?
+                        let lrep = u_store.apply_layer(ext_inc.batch)?
+                        lrep.slot == inc_slot && u_store.exact_slot() == inc_slot && u_store.lthash() == inc_lt
+                    } catch {
+                        _ => false,
+                    }
+                    the_record(mut rep, unf_ok, "streaming honest stream_incremental_layer_file apply failed")
+                },
+                .Err(snapshot.SnapshotError.NotYet { .. }) => {
+                    the_record(mut rep, !strict, "STRICT mode: honest fastload_file_streaming returned NotYet")
+                },
+                .Err(_) => the_record(mut rep, false, "streaming honest fastload_file_streaming unexpectedly failed"),
+            }
+        },
+        _ => the_record(mut rep, false, "streaming: failed opening honest control AccountStore/IndexStore"),
+    }
+
+    rep
+}
+
+// ============================================================================
+// Suite 4: Disk-Backed Index Spill & Off-Loop Layer Prepare Breakers
+// ============================================================================
+
+/// Exercises `index.build_index_shard_from_spill` and `accounts.prepare_layer_against_view`
+/// against hostile spill files and malformed/lying layer batches.
+/// - `strict = false`: accepts `NotYet` while failing hard on any acceptance of
+///   corrupt spills or lying layers.
+/// - `strict = true`: asserts zero `NotYet` and 100% hostile rejection.
+pub fn run_m6_spill_and_prepare_breakers(
+    dir: str,
+    strict: bool,
+) -> BreakerReport needs { std.sys.Fs } {
+    let rep = BreakerReport {
+        suite: if strict { "spill_prepare_strict" } else { "the_spill_prepare" },
+        iterations: 0u64,
+        failures: 0u64,
+        notes: [],
+    }
+
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+    let idx_dir: str = std.path.join(dir, "idx")
+    let spill_dir: str = std.path.join(dir, "spills")
+    let tmp_dir: str = std.path.join(dir, "tmp")
+    let acct_dir: str = std.path.join(dir, "accts")
+
+    let mk_ok: bool = try {
+        std.sys.Fs.make_dir_all(idx_dir)?
+        std.sys.Fs.make_dir_all(spill_dir)?
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        true
+    } catch {
+        _ => false,
+    }
+    the_record(mut rep, mk_ok, "spill_prepare: failed creating directories")
+    if !mk_ok {
+        return rep
+    }
+
+    // 1. Hostile spill files for `index.build_index_shard_from_spill`.
+    let p_trunc40: str = std.path.join(spill_dir, "trunc39.spill")
+    let p_trunc48: str = std.path.join(spill_dir, "trunc47.spill")
+    let p_empty: str = std.path.join(spill_dir, "empty.spill")
+    let p_valid40: str = std.path.join(spill_dir, "valid40.spill")
+
+    let rec40: Vec<u8> = std.Vec.zeroed_u8(40u64)
+    rec40[0] = 0x04u8 // shard = 0x04 >> 2 = 1
+    let spill_writes_ok: bool = try {
+        write_file(p_trunc40, std.Vec.zeroed_u8(39u64).view_of())?
+        write_file(p_trunc48, std.Vec.zeroed_u8(47u64).view_of())?
+        write_file(p_empty, [])?
+        write_file(p_valid40, rec40.view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+    the_record(mut rep, spill_writes_ok, "spill_prepare: failed writing test spill files")
+    if !spill_writes_ok {
+        return rep
+    }
+
+    // (a) Truncated 39-byte spill for 40-byte owner family -> MUST reject.
+    let out_trunc40: HostileCallOutcome = match try index.build_index_shard_from_spill(
+        idx_dir, index.INDEX_FAMILY_OWNER, 0u64, 1u64, 100u64, p_trunc40, tmp_dir,
+    ) {
+        .Ok(_) => HostileCallOutcome.Accepted,
+        .Err(index.IndexError.NotYet { .. }) => HostileCallOutcome.SkippedNotYet,
+        .Err(_) => HostileCallOutcome.Rejected,
+    }
+    eval_hostile_outcome(mut rep, out_trunc40, strict, "build_index_shard_from_spill/trunc39_owner")
+
+    // (b) Truncated 47-byte spill for 48-byte mint family -> MUST reject.
+    let out_trunc48: HostileCallOutcome = match try index.build_index_shard_from_spill(
+        idx_dir, index.INDEX_FAMILY_MINT, 0u64, 1u64, 100u64, p_trunc48, tmp_dir,
+    ) {
+        .Ok(_) => HostileCallOutcome.Accepted,
+        .Err(index.IndexError.NotYet { .. }) => HostileCallOutcome.SkippedNotYet,
+        .Err(_) => HostileCallOutcome.Rejected,
+    }
+    eval_hostile_outcome(mut rep, out_trunc48, strict, "build_index_shard_from_spill/trunc47_mint")
+
+    // (c) Invalid family ID (99 >= INDEX_FAMILY_COUNT) -> MUST reject.
+    let out_bad_fam: HostileCallOutcome = match try index.build_index_shard_from_spill(
+        idx_dir, 99u8, 0u64, 1u64, 100u64, p_valid40, tmp_dir,
+    ) {
+        .Ok(_) => HostileCallOutcome.Accepted,
+        .Err(index.IndexError.NotYet { .. }) => HostileCallOutcome.SkippedNotYet,
+        .Err(_) => HostileCallOutcome.Rejected,
+    }
+    eval_hostile_outcome(mut rep, out_bad_fam, strict, "build_index_shard_from_spill/bad_family_99")
+
+    // (d) Out-of-range shard ID (64 >= INDEX_SHARDS) -> MUST reject.
+    let out_bad_sh: HostileCallOutcome = match try index.build_index_shard_from_spill(
+        idx_dir, index.INDEX_FAMILY_OWNER, index.INDEX_SHARDS, 1u64, 100u64, p_valid40, tmp_dir,
+    ) {
+        .Ok(_) => HostileCallOutcome.Accepted,
+        .Err(index.IndexError.NotYet { .. }) => HostileCallOutcome.SkippedNotYet,
+        .Err(_) => HostileCallOutcome.Rejected,
+    }
+    eval_hostile_outcome(mut rep, out_bad_sh, strict, "build_index_shard_from_spill/bad_shard_64")
+
+    // (e) Empty 0-byte spill -> MUST return Ok(.None) (or NotYet pre-merge).
+    match try index.build_index_shard_from_spill(
+        idx_dir, index.INDEX_FAMILY_PROGRAM, 0u64, 1u64, 100u64, p_empty, tmp_dir,
+    ) {
+        .Ok(.None) => the_record(mut rep, true, ""),
+        .Ok(.Some(_)) => the_record(mut rep, false, "build_index_shard_from_spill: empty spill returned Some(meta)"),
+        .Err(index.IndexError.NotYet { .. }) => the_record(mut rep, !strict, "STRICT mode: empty spill returned NotYet"),
+        .Err(_) => the_record(mut rep, false, "build_index_shard_from_spill: empty spill errored instead of Ok(None)"),
+    }
+
+    // (f) Positive control + full BSIX v2 lifecycle: build 4-record owner spill -> install_prebuilt_shards ->
+    //     reopen -> IndexSnapshotView query -> apply_changes + flush_deltas + compact_one_shard ->
+    //     hostile on-disk BSIX v2 corruption (dir/footer bit-flip, truncation, page payload bit-flip) -> restore!
+    let owner_sh1: codec.Key = key_with_prefix8(0x0400_0000_0000_0001u64, 0x31u8, 1u64)
+    let mint_s4: codec.Key = tagged_key(0x32u8, 9u64)
+    let tok_s4_keys: Vec<codec.Key> = []
+    for ri in 0u64..5u64 {
+        tok_s4_keys.push(key_with_prefix8(COLLISION_PREFIX8 + ri, 0x33u8, ri + 1u64))
+    }
+
+    let p_good40: str = std.path.join(spill_dir, "good_4x40.spill")
+    let good40 = std.bytes.Bytes.with_capacity(160u64)
+    for ri in 0u64..4u64 {
+        good40.push_bytes(owner_sh1.bytes[0..32])
+        let pfx_le: u64 = index.key_prefix8(tok_s4_keys[ri])
+        let b_idx: u64 = 0u64
+        while b_idx < 8u64 {
+            good40.push_byte(((pfx_le >> (b_idx * 8u64)) & 0xFFu64).to_u8())
+            b_idx += 1u64
+        }
+    }
+    let good40_vec = good40.into_vec()
+    let wrote_good40: bool = (try write_file(p_good40, good40_vec.view_of())).is_ok()
+    the_record(mut rep, wrote_good40, "spill_prepare: failed writing good_4x40.spill")
+    if wrote_good40 {
+        match try index.build_index_shard_from_spill(
+            idx_dir, index.INDEX_FAMILY_OWNER, 1u64, 1u64, 100u64, p_good40, tmp_dir,
+        ) {
+            .Ok(.Some(meta)) => {
+                let shard_path_g1: str = std.path.join(idx_dir, meta.file_name)
+                the_record(
+                    mut rep,
+                    meta.family == index.INDEX_FAMILY_OWNER
+                        && meta.shard == 1u64
+                        && meta.entry_count == 4u64
+                        && file_has_magic(shard_path_g1, index.BSIX_V2_MAGIC),
+                    "build_index_shard_from_spill: positive control meta or BSI2 magic mismatch",
+                )
+
+                // Seed matching AccountStore for the 5 SPL Token accounts, install shard, query, compact, and corrupt!
+                let idx_acct_dir: str = std.path.join(dir, "idx_accts")
+                let bsix_lifecycle_ok: bool = try {
+                    let istore: accounts.AccountStore = accounts.AccountStore.open(idx_acct_dir)?
+                    let by_sh: Map<u64, Vec<(codec.Key, codec.StoredAccount)>> = Map.new()
+                    let all_irows: Vec<(codec.Key, codec.StoredAccount)> = []
+                    let tok5_acc: codec.StoredAccount = make_account(
+                        2_039_280u64,
+                        codec.SPL_TOKEN_PROGRAM_ID,
+                        make_spl_token_data(mint_s4, owner_sh1, 5_000u64, .None, 1u8).view_of(),
+                    )
+                    for ri in 0u64..5u64 {
+                        let tdata = make_spl_token_data(mint_s4, owner_sh1, (ri + 1u64) * 1_000u64, .None, 1u8)
+                        let tacc = make_account(2_039_280u64, codec.SPL_TOKEN_PROGRAM_ID, tdata.view_of())
+                        let sh = accounts.key_shard(tok_s4_keys[ri])
+                        let b = by_sh.get_cloned(sh) ?? []
+                        b.push((tok_s4_keys[ri], accounts.clone_stored_account(tacc)))
+                        by_sh.insert(sh, move b)
+                        all_irows.push((tok_s4_keys[ri], move tacc))
+                    }
+                    for sh in by_sh.keys_view() {
+                        if by_sh.get_cloned(sh) is .Some(srows) {
+                            srows.sort_by { a, b => accounts.compare_keys(a.0, b.0) }
+                            istore.write_base_shard(sh, srows)?
+                        }
+                    }
+                    istore.commit_full_base(110u64, compute_rows_lthash(all_irows.view_of()))?
+
+                    let idx_store: index.IndexStore = index.IndexStore.open(idx_dir)?
+                    idx_store.install_prebuilt_shards(100u64, 42_000_000u64, [move meta])?
+                    the_record(mut rep, idx_store.mem_prefix_keys_len() == 0u64, "spill_prepare: install_prebuilt_shards leaked mem_prefix_keys")
+
+                    let idx_re1: index.IndexStore = index.IndexStore.open(idx_dir)?
+                    let q4 = idx_re1.snapshot_view().tokens_by_owner(istore.view(), owner_sh1, .None, .None)?
+                    the_record(mut rep, q4.len() == 4u64 && idx_re1.total_supply == 42_000_000u64, "spill_prepare: reopen BSIX v2 query expected 4 accounts")
+
+                    // Apply 5th token account delta -> flush_deltas -> compact_one_shard -> reopen -> verify 5 accounts!
+                    idx_re1.apply_changes(110u64, [], [(tok_s4_keys[4], .Some(accounts.clone_stored_account(tok5_acc)))])?
+                    idx_re1.flush_deltas()?
+                    let did_compact: bool = idx_re1.compact_one_shard(index.INDEX_FAMILY_OWNER, 1u64)?
+                    let idx_re2: index.IndexStore = index.IndexStore.open(idx_dir)?
+                    let q5 = idx_re2.snapshot_view().tokens_by_owner(istore.view(), owner_sh1, .None, .None)?
+                    the_record(mut rep, did_compact && q5.len() == 5u64, "spill_prepare: flush_deltas + compact_one_shard reopen expected 5 accounts")
+
+                    // Hostile on-disk BSIX v2 shard corruption probes!
+                    let compacted_meta = idx_re2.shard_meta_cloned(index.INDEX_FAMILY_OWNER, 1u64)
+                    match compacted_meta {
+                        .Some(cm) => {
+                            let cpath: str = std.path.join(idx_dir, cm.file_name)
+                            let orig_bytes: Vec<u8> = std.sys.Fs.read(cpath)?
+
+                            // (1) Footer dir_crc32c bit-flip -> MUST reject on IndexStore.open!
+                            flip_bit(cpath, orig_bytes.len() - 2u64, 3u64)?
+                            let open_bad_crc_rej: bool = (try index.IndexStore.open(idx_dir)) is .Err(_)
+                            the_record(mut rep, open_bad_crc_rej, "spill_prepare: BSIX v2 footer CRC bit-flip was NOT rejected on open!")
+
+                            // (2) Truncated shard below header+footer -> MUST reject on IndexStore.open!
+                            truncate_file(cpath, 20u64)?
+                            let open_trunc_rej: bool = (try index.IndexStore.open(idx_dir)) is .Err(_)
+                            the_record(mut rep, open_trunc_rej, "spill_prepare: truncated BSIX v2 shard was NOT rejected on open!")
+
+                            // (3) Page-payload bit-flip -> MUST be caught by either open or per-page CRC32C on query!
+                            write_file(cpath, orig_bytes.view_of())?
+                            let page_flip_off: u64 = index.BSIX_V2_HEADER_LEN + index.BSIX_V2_PAGE_HEADER_LEN
+                            flip_bit(cpath, page_flip_off, 1u64)?
+                            let page_corrupt_caught: bool = match try index.IndexStore.open(idx_dir) {
+                                .Err(_) => true,
+                                .Ok(idx_p) => (try idx_p.snapshot_view().tokens_by_owner(istore.view(), owner_sh1, .None, .None)) is .Err(_),
+                            }
+                            the_record(mut rep, page_corrupt_caught, "spill_prepare: BSIX v2 page-payload bit-flip was NOT rejected by CRC32C!")
+
+                            // (4) Restore original shard bytes and confirm clean reopen & query!
+                            write_file(cpath, orig_bytes.view_of())?
+                            let idx_restored = index.IndexStore.open(idx_dir)?
+                            let q5_rest = idx_restored.snapshot_view().tokens_by_owner(istore.view(), owner_sh1, .None, .None)?
+                            the_record(mut rep, q5_rest.len() == 5u64, "spill_prepare: restored BSIX v2 shard failed clean reopen")
+                        },
+                        .None => the_record(mut rep, false, "spill_prepare: missing compacted shard_meta_cloned for corruption test"),
+                    }
+                    true
+                } catch {
+                    _ => false,
+                }
+                the_record(mut rep, bsix_lifecycle_ok, "spill_prepare: BSIX v2 install/compact/corruption drill failed unexpectedly")
+            },
+            .Ok(.None) => the_record(mut rep, false, "build_index_shard_from_spill: valid 4-record spill returned None"),
+            .Err(index.IndexError.NotYet { .. }) => the_record(mut rep, !strict, "STRICT mode: valid spill returned NotYet"),
+            .Err(_) => the_record(mut rep, false, "build_index_shard_from_spill: valid 4-record spill failed"),
+        }
+    }
+
+    // 2. Hostile off-loop `accounts.prepare_layer_against_view` probes.
+    let acct_prep_ok: bool = try {
+        let store: accounts.AccountStore = accounts.AccountStore.open(acct_dir)?
+        let k1 = key_with_prefix8(COLLISION_PREFIX8, 0x22u8, 1u64)
+        let a1 = make_account(5_000_000u64, codec.SYSTEM_PROGRAM_ID, b"prep-base")
+        let base_prep_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k1, accounts.clone_stored_account(a1)),
+        ]
+        let base_lt = compute_rows_lthash(base_prep_rows.view_of())
+        store.write_base_shard(accounts.key_shard(k1), base_prep_rows)?
+        store.commit_full_base(500u64, base_lt)?
+
+        let view = store.view()
+
+        // (a) Stale slot (`slot <= view.slot`) -> MUST reject!
+        let stale_out: HostileCallOutcome = match try accounts.prepare_layer_against_view(
+            view,
+            store.fingerprint_seed(),
+            store.fingerprint_slot(),
+            store.fingerprint_entries_clone(),
+            accounts.LayerBatch {
+                base_slot: 500u64,
+                slot: 500u64,
+                changes: [],
+                expected_lthash: .Some(accounts.clone_lthash(base_lt)),
+            },
+        ) {
+            .Ok(_) => HostileCallOutcome.Accepted,
+            .Err(accounts.AccountsError.NotYet { .. }) => HostileCallOutcome.SkippedNotYet,
+            .Err(_) => HostileCallOutcome.Rejected,
+        }
+        eval_hostile_outcome(mut rep, stale_out, strict, "prepare_layer_against_view/stale_slot")
+
+        // (b) Lying expected LtHash -> MUST reject!
+        let wrong_lt = accounts.clone_lthash(base_lt)
+        wrong_lt.limbs[0] = wrong_lt.limbs[0] ^ 0x5555u16
+        let bad_lt_out: HostileCallOutcome = match try accounts.prepare_layer_against_view(
+            store.view(),
+            store.fingerprint_seed(),
+            store.fingerprint_slot(),
+            store.fingerprint_entries_clone(),
+            accounts.LayerBatch {
+                base_slot: 500u64,
+                slot: 510u64,
+                changes: [
+                    accounts.AccountChange {
+                        key: k1,
+                        account: .Some(make_account(6_000_000u64, codec.SYSTEM_PROGRAM_ID, b"prep-next")),
+                    },
+                ],
+                expected_lthash: .Some(wrong_lt),
+            },
+        ) {
+            .Ok(_) => HostileCallOutcome.Accepted,
+            .Err(accounts.AccountsError.NotYet { .. }) => HostileCallOutcome.SkippedNotYet,
+            .Err(_) => HostileCallOutcome.Rejected,
+        }
+        eval_hostile_outcome(mut rep, bad_lt_out, strict, "prepare_layer_against_view/lying_lthash")
+
+        // (c) Oversized 11 MiB account data -> MUST reject!
+        let big_out: HostileCallOutcome = match try accounts.prepare_layer_against_view(
+            store.view(),
+            store.fingerprint_seed(),
+            store.fingerprint_slot(),
+            store.fingerprint_entries_clone(),
+            accounts.LayerBatch {
+                base_slot: 500u64,
+                slot: 510u64,
+                changes: [
+                    accounts.AccountChange {
+                        key: k1,
+                        account: .Some(codec.StoredAccount {
+                            lamports: 5_000_000u64,
+                            owner: codec.SYSTEM_PROGRAM_ID,
+                            executable: false,
+                            rent_epoch: std.u64.MAX,
+                            data: std.Vec.zeroed_u8(OVERSIZED_ACCOUNT_BYTES),
+                        }),
+                    },
+                ],
+                expected_lthash: .None,
+            },
+        ) {
+            .Ok(_) => HostileCallOutcome.Accepted,
+            .Err(accounts.AccountsError.NotYet { .. }) => HostileCallOutcome.SkippedNotYet,
+            .Err(_) => HostileCallOutcome.Rejected,
+        }
+        eval_hostile_outcome(mut rep, big_out, strict, "prepare_layer_against_view/oversized_11mib")
+
+        // (d) Positive control: honest off-loop prepare + commit_prepared_layer round-trip!
+        let honest_next = make_account(7_500_000u64, codec.SYSTEM_PROGRAM_ID, b"prep-honest-510")
+        let next_rows_p: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k1, accounts.clone_stored_account(honest_next)),
+        ]
+        let next_lt_p = compute_rows_lthash(next_rows_p.view_of())
+        try {
+            let prep = accounts.prepare_layer_against_view(
+                store.view(),
+                store.fingerprint_seed(),
+                store.fingerprint_slot(),
+                store.fingerprint_entries_clone(),
+                accounts.LayerBatch {
+                    base_slot: 500u64,
+                    slot: 510u64,
+                    changes: [
+                        accounts.AccountChange {
+                            key: k1,
+                            account: .Some(accounts.clone_stored_account(honest_next)),
+                        },
+                    ],
+                    expected_lthash: .Some(accounts.clone_lthash(next_lt_p)),
+                },
+            )?
+            let lrep = store.commit_prepared_layer(move prep)?
+            let got_k1: bool = match try store.get(k1) {
+                .Ok(.Some(acc)) => acc.lamports == 7_500_000u64,
+                _ => false,
+            }
+            the_record(
+                mut rep,
+                lrep.slot == 510u64 && store.exact_slot() == 510u64 && store.lthash() == next_lt_p && got_k1,
+                "commit_prepared_layer: honest prepared layer failed state verification",
+            )
+        } catch {
+            accounts.AccountsError.NotYet { .. } => {
+                the_record(mut rep, !strict, "STRICT mode: honest prepare_layer_against_view/commit_prepared_layer returned NotYet")
+            },
+            _ => the_record(mut rep, false, "prepare_layer_against_view/commit_prepared_layer: honest layer batch failed"),
+        }
+        true
+    } catch {
+        _ => false,
+    }
+    the_record(mut rep, acct_prep_ok, "spill_prepare: AccountStore setup failed")
+
+    rep
+}
+
+// ============================================================================
+// Suite 5: Large-Scale History Volume & Corruption Breaker
+// ============================================================================
+
+priv fn the_make_sig(tag: u8, slot: u64, rank: u32, gen: u32) -> codec.Signature {
+    let b: [u8; 64] = [0u8; 64]
+    let x: u64 = ((tag.to_u64() << 56u64) | (slot << 16u64) | (rank.to_u64() << 8u64) | gen.to_u64())
+        ^ 0x9E37_79B9_7F4A_7C15u64
+    let i: u64 = 0u64
+    while i < 64u64 {
+        x = std.u64.wrapping_add(std.u64.wrapping_mul(x, 6364136223846793005u64), 1442695040888963407u64)
+        b[i] = ((x >> 24u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    // Embed deterministic unique coordinates in tail bytes so collisions are impossible.
+    b[56] = tag
+    b[57] = (gen & 0xFFu32).to_u8()
+    b[58] = (rank & 0xFFu32).to_u8()
+    b[59] = ((slot >> 32u64) & 0xFFu64).to_u8()
+    b[60] = ((slot >> 24u64) & 0xFFu64).to_u8()
+    b[61] = ((slot >> 16u64) & 0xFFu64).to_u8()
+    b[62] = ((slot >> 8u64) & 0xFFu64).to_u8()
+    b[63] = (slot & 0xFFu64).to_u8()
+    codec.Signature { bytes: b }
+}
+
+priv fn the_sig_prefix20(sig: codec.Signature) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    let i: u64 = 0u64
+    while i < 20u64 {
+        out[i] = sig.bytes[i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn build_legacy_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    dest: codec.Key,
+    program: codec.Key,
+    blockhash: codec.Key,
+    ix_data: [u8],
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_bytes(sig.bytes[0..64])
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, 3u64)
+    out.push_bytes(payer.bytes[0..32])
+    out.push_bytes(dest.bytes[0..32])
+    out.push_bytes(program.bytes[0..32])
+    out.push_bytes(blockhash.bytes[0..32])
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_byte(2u8)
+    codec.write_short_vec_len(mut out, 2u64)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, ix_data.len())
+    if !ix_data.is_empty() {
+        out.push_bytes(ix_data)
+    }
+    out.into_vec()
+}
+
+priv fn build_memo_v1_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    blockhash: codec.Key,
+    memo_text: str,
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_bytes(sig.bytes[0..64])
+    out.push_byte(codec.TX_V1_PREFIX)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, 2u64)
+    out.push_bytes(payer.bytes[0..32])
+    out.push_bytes(codec.MEMO_V2_PROGRAM_ID.bytes[0..32])
+    out.push_bytes(blockhash.bytes[0..32])
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_byte(0u8)
+    let mb: Vec<u8> = std.bytes.of_str(memo_text)
+    codec.write_short_vec_len(mut out, mb.len())
+    out.push_bytes(mb.view_of())
+    out.into_vec()
+}
+
+priv struct M6HistBlockBundle {
+    block: history.StoredBlockRecord
+    touched: Vec<(codec.Key, Vec<u32>)>
+    sig_r1: codec.Signature
+    sig_r2: codec.Signature
+    sig_r3: codec.Signature
+}
+
+priv fn build_hist_block(
+    slot: u64,
+    gen: u32,
+    addr_hot: codec.Key,
+    addr_even: codec.Key,
+    addr_odd: codec.Key,
+    addr_rare: codec.Key,
+) -> M6HistBlockBundle {
+    let bh: codec.Key = tagged_key((0x70u64 + gen.to_u64()).to_u8(), slot)
+    let pbh: codec.Key = tagged_key(0x71u8, slot - 1u64)
+
+    let sig_vote = the_make_sig(0x10u8, slot, 0u32, gen)
+    let sig_r1 = the_make_sig(0x11u8, slot, 1u32, gen)
+    let sig_r2 = the_make_sig(0x12u8, slot, 2u32, gen)
+    let sig_r3 = the_make_sig(0x13u8, slot, 3u32, gen)
+
+    let raw_vote = build_legacy_tx(sig_vote, addr_hot, addr_hot, codec.VOTE_PROGRAM_ID, bh, b"vote")
+    let raw_r1 = build_legacy_tx(sig_r1, addr_hot, addr_even, codec.SYSTEM_PROGRAM_ID, bh, b"tx-r1")
+    let raw_r2 = build_memo_v1_tx(sig_r2, addr_hot, bh, "m6-slot-$slot-g$gen")
+    let raw_r3 = build_legacy_tx(sig_r3, addr_odd, addr_rare, codec.SYSTEM_PROGRAM_ID, bh, b"tx-r3")
+
+    let block = history.StoredBlockRecord {
+        slot,
+        parent_slot: slot - 1u64,
+        blockhash: bh,
+        parent_blockhash: pbh,
+        block_time: .Some(1_795_000_000i64 + slot.to_i64()),
+        block_height: slot - 900u64,
+        total_tx_count: 4u32,
+        generation: 0u32,
+        txs: [
+            history.StoredTxRecord { rank: 0u32, signature: sig_vote, raw_tx: move raw_vote, has_memo: false },
+            history.StoredTxRecord { rank: 1u32, signature: sig_r1, raw_tx: move raw_r1, has_memo: false },
+            history.StoredTxRecord { rank: 2u32, signature: sig_r2, raw_tx: move raw_r2, has_memo: true },
+            history.StoredTxRecord { rank: 3u32, signature: sig_r3, raw_tx: move raw_r3, has_memo: false },
+        ],
+    }
+
+    let touched: Vec<(codec.Key, Vec<u32>)> = [
+        (addr_hot, [0u32, 1u32, 2u32]),
+    ]
+    if slot % 2u64 == 0u64 {
+        touched.push((addr_even, [1u32]))
+    } else {
+        touched.push((addr_odd, [3u32]))
+    }
+    if slot % 7u64 == 0u64 {
+        touched.push((addr_rare, [2u32, 3u32]))
+    }
+
+    M6HistBlockBundle {
+        block: move block,
+        touched: move touched,
+        sig_r1,
+        sig_r2,
+        sig_r3,
+    }
+}
+
+priv fn confirm_two_peers(
+    mut h: history.HistoryStore,
+    slot: u64,
+    bh: codec.Key,
+    sig: codec.Signature,
+    err_json: Option<str>,
+) {
+    let pfx = the_sig_prefix20(sig)
+    let e2: Option<str> = match err_json {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    h.record_peer_result("validator-alpha", slot, bh, pfx, err_json)
+    h.record_peer_result("validator-beta", slot, bh, pfx, e2)
+}
+
+priv fn make_effect(slot: u64, gen: u32, failed: bool) -> history.TxEffect {
+    history.TxEffect {
+        fee: 5_000u64 + slot * 10u64 + gen.to_u64(),
+        err_json: if failed { .Some("\"CustomM6Err\"") } else { .None },
+        pre_balances: [20_000_000u64, 10_000_000u64],
+        post_balances: [19_995_000u64, 10_000_000u64],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .Some(["Program 11111111111111111111111111111111 invoke [1]", "Program success"]),
+        inner_instructions_json: .Some("[]"),
+        compute_units: .Some(2_000u64 + slot + gen.to_u64() * 100u64),
+        return_data_json: .None,
+        verified: true,
+    }
+}
+
+priv struct M6CanonSigExpect {
+    slot: u64
+    rank: u32
+    sig: codec.Signature
+}
+
+/// Large-scale multi-volume history breaker: writes 64 blocks across 7 volumes (`vol_1000..vol_1060`),
+/// injects multi-generation forks/replacements in both sealed and active volumes, verifies exact
+/// signature/address/effect/result ground truth across reopen, tests active-volume crash tail
+/// garbage truncation, corrupt `vol.desc` (bit-flip & truncation), truncated sealed `bodies.bin`,
+/// oldest-volume corruption, and missing middle volume `VolumeGap` refusal!
+pub fn run_m6_history_breakers(dir: str) -> BreakerReport needs { std.sys.Fs } {
+    let rep = BreakerReport {
+        suite: "the_history_volumes",
+        iterations: 0u64,
+        failures: 0u64,
+        notes: [],
+    }
+
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+    let main_dir: str = std.path.join(dir, "hist_main")
+
+    let addr_hot: codec.Key = tagged_key(0xE1u8, 1u64)
+    let addr_even: codec.Key = tagged_key(0xE2u8, 2u64)
+    let addr_odd: codec.Key = tagged_key(0xE3u8, 3u64)
+    let addr_rare: codec.Key = tagged_key(0xE4u8, 4u64)
+
+    let canon_by_slot: Map<u64, (codec.Signature, codec.Signature, codec.Signature, codec.Key, u32)> = Map.new()
+    let stale_sigs: Vec<codec.Signature> = []
+    let expected_effects: Vec<(u64, u32, u64, bool)> = []
+
+    let run_ok: bool = try {
+        // 10 slots/volume -> 64 blocks (1000..1063) spans 7 volumes: 6 sealed + 1 active!
+        let h: history.HistoryStore = history.HistoryStore.open_with_volume_slots(main_dir, 0u64, 10u64)?
+
+        let slot: u64 = 1_000u64
+        while slot <= 1_063u64 {
+            let b = build_hist_block(slot, 1u32, addr_hot, addr_even, addr_odd, addr_rare)
+            let bh = b.block.blockhash
+            let s1 = b.sig_r1
+            let s2 = b.sig_r2
+            let s3 = b.sig_r3
+            h.put_block(b.block, b.touched)?
+
+            // Confirm rank 1 & rank 2 cleanly; vary rank 3 for disputed / error / unverified cases.
+            confirm_two_peers(mut h, slot, bh, s1, .None)
+            confirm_two_peers(mut h, slot, bh, s2, .None)
+            if slot == 1_033u64 {
+                // Deliberate 2-peer DISAGREEMENT -> MUST stay Unknown!
+                let pfx3 = the_sig_prefix20(s3)
+                h.record_peer_result("validator-alpha", slot, bh, pfx3, .None)
+                h.record_peer_result("validator-beta", slot, bh, pfx3, .Some("\"ConflictErr\""))
+            } else if slot == 1_037u64 {
+                // Single-peer vote ONLY -> MUST stay Unknown!
+                h.record_peer_result("validator-alpha", slot, bh, the_sig_prefix20(s3), .None)
+            } else if slot == 1_051u64 {
+                // 2-peer agreeing Err!
+                confirm_two_peers(mut h, slot, bh, s3, .Some("\"CustomM6Err\""))
+            } else {
+                confirm_two_peers(mut h, slot, bh, s3, .None)
+            }
+
+            if slot % 4u64 == 0u64 {
+                h.put_effects(slot, 1u32, make_effect(slot, 1u32, false))?
+                expected_effects.push((slot, 1u32, 5_000u64 + slot * 10u64 + 1u64, false))
+            }
+
+            canon_by_slot.insert(slot, (s1, s2, s3, bh, 1u32))
+            slot += 1u64
+        }
+
+        // Inject forks & multi-generation replacements across sealed volumes (1005, 1025, 1045)
+        // and the active volume (1061)!
+        let fork_plan: Vec<(u64, u32)> = [
+            (1_005u64, 2u32),
+            (1_025u64, 2u32),
+            (1_025u64, 3u32),
+            (1_045u64, 2u32),
+            (1_061u64, 2u32),
+            (1_061u64, 3u32),
+        ]
+        for fi in 0u64..fork_plan.len() {
+            let fslot = fork_plan[fi].0
+            let fgen = fork_plan[fi].1
+            if canon_by_slot.get_cloned(fslot) is .Some((os1, os2, os3, _, _)) {
+                stale_sigs.push(os1)
+                stale_sigs.push(os2)
+                stale_sigs.push(os3)
+            }
+            let fb = build_hist_block(fslot, fgen, addr_hot, addr_even, addr_odd, addr_rare)
+            let fbh = fb.block.blockhash
+            let fs1 = fb.sig_r1
+            let fs2 = fb.sig_r2
+            let fs3 = fb.sig_r3
+            h.put_block(fb.block, fb.touched)?
+            confirm_two_peers(mut h, fslot, fbh, fs1, .None)
+            confirm_two_peers(mut h, fslot, fbh, fs2, .None)
+            confirm_two_peers(mut h, fslot, fbh, fs3, .None)
+
+            let is_final_gen: bool = (fslot == 1_005u64 && fgen == 2u32)
+                || (fslot == 1_025u64 && fgen == 3u32)
+                || (fslot == 1_045u64 && fgen == 2u32)
+                || (fslot == 1_061u64 && fgen == 3u32)
+            if is_final_gen {
+                h.put_effects(fslot, 2u32, make_effect(fslot, fgen, true))?
+                expected_effects.push((fslot, 2u32, 5_000u64 + fslot * 10u64 + fgen.to_u64(), true))
+            }
+            canon_by_slot.insert(fslot, (fs1, fs2, fs3, fbh, fgen))
+        }
+        h.flush()?
+
+        // ---- Phase 1: Reopen and verify ALL 7 volumes, 192 canonical sigs, 18 stale sigs,
+        //               4 address lists (with pagination), effects, and 2-peer results ----
+        let h1: history.HistoryStore = history.HistoryStore.open(main_dir, 0u64)?
+        the_record(
+            mut rep,
+            h1.volume_starts() == [1_000u64, 1_010u64, 1_020u64, 1_030u64, 1_040u64, 1_050u64, 1_060u64],
+            "history: unexpected 7 volume_starts after flush + reopen",
+        )
+        the_record(mut rep, h1.first_available_slot() == 1_000u64 && h1.tip_slot() == 1_063u64, "history: unexpected first/tip slot")
+        the_record(mut rep, h1.warnings().is_empty(), "history: clean reopen logged unexpected warnings")
+
+        // Verify ALL 6 sealed volumes (`vol_1000..vol_1050`) materialized real disk-backed paged index
+        // files (`sigs.bsgi`, `lists.bsli`, `effects.bsei`) with exact `BSGI`/`BSLI`/`BSEI` magic!
+        let sealed_magic_ok: bool = true
+        for v_start in [1_000u64, 1_010u64, 1_020u64, 1_030u64, 1_040u64, 1_050u64] {
+            let vdir = history.volume_dir_path(main_dir, v_start)
+            if !file_has_magic(std.path.join(vdir, "sigs.bsgi"), history.BSGI_MAGIC)
+                || !file_has_magic(std.path.join(vdir, "lists.bsli"), history.BSLI_MAGIC)
+                || !file_has_magic(std.path.join(vdir, "effects.bsei"), history.BSEI_MAGIC)
+            {
+                sealed_magic_ok = false
+            }
+        }
+        the_record(mut rep, sealed_magic_ok, "history: sealed volumes missing real BSGI/BSLI/BSEI paged index files")
+
+        // Verify ALL 192 canonical non-vote signatures resolve cleanly across all 7 volumes!
+        let canon_ok: bool = true
+        let s_check: u64 = 1_000u64
+        while s_check <= 1_063u64 {
+            if canon_by_slot.get_cloned(s_check) is .Some((cs1, cs2, cs3, _, _)) {
+                let c1 = match h1.get_tx_by_sig(cs1, true)? {
+                    .Some((rs, rtx)) => rs == s_check && rtx.rank == 1u32 && rtx.signature == cs1,
+                    .None => false,
+                }
+                let c2 = match h1.get_tx_by_sig(cs2, true)? {
+                    .Some((rs, rtx)) => rs == s_check && rtx.rank == 2u32 && rtx.signature == cs2,
+                    .None => false,
+                }
+                let c3 = match h1.get_tx_by_sig(cs3, true)? {
+                    .Some((rs, rtx)) => rs == s_check && rtx.rank == 3u32 && rtx.signature == cs3,
+                    .None => false,
+                }
+                if !c1 || !c2 || !c3 {
+                    canon_ok = false
+                }
+            } else {
+                canon_ok = false
+            }
+            s_check += 1u64
+        }
+        the_record(mut rep, canon_ok, "history: one or more of 192 canonical signatures failed to resolve after reopen")
+
+        // Verify ZERO stale/replaced fork signatures leak!
+        let stale_clean: bool = true
+        for si in 0u64..stale_sigs.len() {
+            if h1.get_tx_by_sig(stale_sigs[si], true)? is .Some(_) {
+                stale_clean = false
+            }
+        }
+        the_record(mut rep, stale_clean && stale_sigs.len() == 18u64, "history: replaced fork signature leaked after reopen!")
+
+        // Verify 50 never-recorded signatures all return .None across all 7 volumes (Bloom/negative path).
+        let neg_clean: bool = true
+        for ni in 0u64..50u64 {
+            let fake_sig = the_make_sig(0xFFu8, 9_999_000u64 + ni, 99u32, 9u32)
+            if h1.get_tx_by_sig(fake_sig, true)? is .Some(_) {
+                neg_clean = false
+            }
+        }
+        the_record(mut rep, neg_clean, "history: non-existent signature falsely matched in multi-volume lookup!")
+
+        // Verify exact 2-peer result states (disputed Unknown, 1-peer Unknown, agreeing Err, agreeing Ok).
+        let res_ok: bool = true
+        if canon_by_slot.get_cloned(1_033u64) is .Some((_, _, _, bh33, _)) {
+            if !(h1.get_tx_result(1_033u64, bh33, 3u32) is history.TxResultState.Unknown) { res_ok = false }
+        }
+        if canon_by_slot.get_cloned(1_037u64) is .Some((_, _, _, bh37, _)) {
+            if !(h1.get_tx_result(1_037u64, bh37, 3u32) is history.TxResultState.Unknown) { res_ok = false }
+        }
+        if canon_by_slot.get_cloned(1_051u64) is .Some((_, _, _, bh51, _)) {
+            if !(h1.get_tx_result(1_051u64, bh51, 3u32) is history.TxResultState.Err { .. }) { res_ok = false }
+        }
+        if canon_by_slot.get_cloned(1_061u64) is .Some((_, _, _, bh61, _)) {
+            if !(h1.get_tx_result(1_061u64, bh61, 1u32) is history.TxResultState.Ok) { res_ok = false }
+        }
+        the_record(mut rep, res_ok, "history: 2-peer result states drifted across reopen")
+
+        // Verify exact address histories across all 7 volumes + cursor pagination!
+        // `addr_hot` touches ranks 1 & 2 (vote rank 0 stripped) in all 64 blocks -> 128 entries.
+        let hot_all = h1.signatures_for_address(addr_hot, .None, .None, 200u64)?
+        let hot_order_ok: bool = hot_all.entries.len() == 128u64
+        for hi in 1u64..hot_all.entries.len() {
+            let prev_e = hot_all.entries[hi - 1u64]
+            let cur_e = hot_all.entries[hi]
+            if prev_e.slot < cur_e.slot || (prev_e.slot == cur_e.slot && prev_e.rank <= cur_e.rank) {
+                hot_order_ok = false
+            }
+        }
+        the_record(mut rep, hot_order_ok, "history: addr_hot expected 128 strictly descending entries, got ${hot_all.entries.len()}")
+
+        // Paginate `addr_hot` across volume boundaries using `before` and `until` cursors!
+        let p1 = h1.signatures_for_address(addr_hot, .None, .None, 25u64)?
+        let cursor_before = p1.entries[24].signature
+        let p2 = h1.signatures_for_address(addr_hot, .Some(cursor_before), .None, 25u64)?
+        let page_cont_ok: bool = p1.entries.len() == 25u64
+            && p2.entries.len() == 25u64
+            && p2.entries[0].signature == hot_all.entries[25].signature
+            && p2.entries[24].signature == hot_all.entries[49].signature
+        the_record(mut rep, page_cont_ok, "history: multi-volume before-cursor pagination mismatch")
+
+        // `addr_even` touches rank 1 on all 32 even slots (1000, 1002, ..., 1062) -> 32 entries.
+        let even_all = h1.signatures_for_address(addr_even, .None, .None, 100u64)?
+        the_record(mut rep, even_all.entries.len() == 32u64, "history: addr_even expected 32 entries, got ${even_all.entries.len()}")
+
+        // `addr_odd` touches rank 3 on 32 odd slots; 1033 (disputed) & 1037 (1-peer) are Unknown -> 30 confirmed!
+        let odd_conf = h1.signatures_for_address(addr_odd, .None, .None, 100u64)?
+        the_record(mut rep, odd_conf.entries.len() == 30u64, "history: addr_odd expected 30 confirmed entries, got ${odd_conf.entries.len()}")
+
+        // Verify ALL recorded effects across sealed & active volumes (including gen-3 replaced slot 1061!).
+        let eff_ok: bool = true
+        for ei in 0u64..expected_effects.len() {
+            let eslot = expected_effects[ei].0
+            let erank = expected_effects[ei].1
+            let efee = expected_effects[ei].2
+            let efail = expected_effects[ei].3
+            match h1.get_effects(eslot, erank)? {
+                .Some(got_e) => {
+                    if got_e.fee != efee || got_e.err_json.is_some() != efail || !got_e.verified {
+                        eff_ok = false
+                    }
+                },
+                .None => eff_ok = false,
+            }
+        }
+        the_record(mut rep, eff_ok, "history: recorded effects lost or corrupted across reopen")
+
+        // ---- Phase 2: Crash-tail garbage appended to active volume `vol_1060` -> clean zero-loss recovery ----
+        let v1060: str = history.volume_dir_path(main_dir, 1_060u64)
+        let garbage: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8, 0xFFu8, 0x00u8, 0x13u8, 0x37u8]
+        append_file(std.path.join(v1060, "heads.bin"), garbage.view_of())?
+        append_file(std.path.join(v1060, "bodies.bin"), garbage.view_of())?
+        append_file(std.path.join(v1060, "names.bin"), garbage.view_of())?
+        append_file(std.path.join(v1060, "effects.bin"), garbage.view_of())?
+
+        let h_tail: history.HistoryStore = history.HistoryStore.open(main_dir, 0u64)?
+        let tail_hot = h_tail.signatures_for_address(addr_hot, .None, .None, 200u64)?
+        let tail_eff = h_tail.get_effects(1_061u64, 2u32)?
+        the_record(
+            mut rep,
+            h_tail.warnings().is_empty()
+                && h_tail.first_available_slot() == 1_000u64
+                && tail_hot.entries.len() == 128u64
+                && tail_eff.is_some(),
+            "history phase 2: active-volume crash tail garbage recovery failed",
+        )
+
+        // ---- Phase 3: Corrupt `vol.desc` (bit-flip AND truncation) in middle sealed volume `vol_1030` ----
+        let v1030_desc: str = std.path.join(history.volume_dir_path(main_dir, 1_030u64), "vol.desc")
+        let v1030_desc_orig: Vec<u8> = std.sys.Fs.read(v1030_desc)?
+
+        // 3a. Single bit-flip in `vol_1030/vol.desc`.
+        flip_bit(v1030_desc, v1030_desc_orig.len() / 2u64, 2u64)?
+        let h_c30: history.HistoryStore = history.HistoryStore.open(main_dir, 0u64)?
+        let gap_c30_caught: bool = try {
+            let _ = h_c30.signatures_for_address(addr_hot, .None, .None, 200u64)?
+            false
+        } catch {
+            history.HistoryError.VolumeGap { missing_from } => missing_from == 1_030u64,
+            _ => false,
+        }
+        // Intact newer volumes `1040..1063` MUST still serve exact answers!
+        let intact_c30_page = h_c30.signatures_for_address(addr_hot, .None, .None, 10u64)?
+        let intact_c30_eff = h_c30.get_effects(1_045u64, 2u32)?
+        let intact_c30_range = h_c30.blocks_in_range(1_000u64, 1_063u64, 100u64)?
+        let c30_ok: bool = !h_c30.warnings().is_empty()
+            && h_c30.first_available_slot() == 1_040u64
+            && h_c30.slot_state(1_045u64) == history.SlotState.Recorded
+            && h_c30.slot_state(1_035u64) == history.SlotState.Missing
+            && h_c30.slot_state(1_025u64) == history.SlotState.CleanedUp
+            && gap_c30_caught
+            && intact_c30_page.entries.len() == 10u64
+            && intact_c30_eff.is_some()
+            && !intact_c30_range.is_empty()
+            && intact_c30_range[0] >= 1_040u64
+        the_record(mut rep, c30_ok, "history phase 3a: bit-flipped vol_1030/vol.desc failed recovery or VolumeGap guard")
+
+        // 3b. Truncated `vol_1030/vol.desc` (5 bytes).
+        truncate_file(v1030_desc, 5u64)?
+        let h_t30: history.HistoryStore = history.HistoryStore.open(main_dir, 0u64)?
+        let gap_t30_caught: bool = try {
+            let _ = h_t30.signatures_for_address(addr_hot, .None, .None, 200u64)?
+            false
+        } catch {
+            history.HistoryError.VolumeGap { missing_from } => missing_from == 1_030u64,
+            _ => false,
+        }
+        the_record(
+            mut rep,
+            !h_t30.warnings().is_empty() && h_t30.first_available_slot() == 1_040u64 && gap_t30_caught,
+            "history phase 3b: truncated vol_1030/vol.desc failed recovery or VolumeGap guard",
+        )
+
+        // Restore `vol_1030/vol.desc` and verify full 7-volume history returns!
+        write_file(v1030_desc, v1030_desc_orig.view_of())?
+        let h_rest30: history.HistoryStore = history.HistoryStore.open(main_dir, 0u64)?
+        the_record(
+            mut rep,
+            h_rest30.warnings().is_empty() && h_rest30.first_available_slot() == 1_000u64,
+            "history phase 3: restoring vol_1030/vol.desc did not restore full history",
+        )
+
+        // ---- Phase 4: Truncated sealed volume `vol_1020/bodies.bin` -> VolumeGap { 1020 } ----
+        let v1020_bodies: str = std.path.join(history.volume_dir_path(main_dir, 1_020u64), "bodies.bin")
+        let v1020_bodies_orig: Vec<u8> = std.sys.Fs.read(v1020_bodies)?
+        truncate_file(v1020_bodies, v1020_bodies_orig.len() / 2u64)?
+        let h_t20: history.HistoryStore = history.HistoryStore.open(main_dir, 0u64)?
+        let gap_t20_caught: bool = try {
+            let _ = h_t20.signatures_for_address(addr_hot, .None, .None, 200u64)?
+            false
+        } catch {
+            history.HistoryError.VolumeGap { missing_from } => missing_from == 1_020u64,
+            _ => false,
+        }
+        // Intact slot 1030..1063 signatures & effects MUST remain exact!
+        let sig_1045_ok: bool = match canon_by_slot.get_cloned(1_045u64) {
+            .Some((cs1, _, _, _, _)) => (h_t20.get_tx_by_sig(cs1, true)?) is .Some((1_045u64, _)),
+            .None => false,
+        }
+        the_record(
+            mut rep,
+            !h_t20.warnings().is_empty()
+                && h_t20.first_available_slot() == 1_030u64
+                && gap_t20_caught
+                && sig_1045_ok,
+            "history phase 4: truncated vol_1020/bodies.bin failed recovery or VolumeGap guard",
+        )
+        write_file(v1020_bodies, v1020_bodies_orig.view_of())?
+
+        // ---- Phase 5: Corrupt `vol.desc` in oldest volume `vol_1000` -> advances to 1010 cleanly ----
+        let v1000_desc: str = std.path.join(history.volume_dir_path(main_dir, 1_000u64), "vol.desc")
+        let v1000_desc_orig: Vec<u8> = std.sys.Fs.read(v1000_desc)?
+        truncate_file(v1000_desc, 4u64)?
+        let h_t00: history.HistoryStore = history.HistoryStore.open(main_dir, 0u64)?
+        let page_54_blocks = h_t00.signatures_for_address(addr_hot, .None, .None, 108u64)?
+        let gap_t00_caught: bool = try {
+            let _ = h_t00.signatures_for_address(addr_hot, .None, .None, 120u64)?
+            false
+        } catch {
+            history.HistoryError.VolumeGap { missing_from } => missing_from == 1_000u64,
+            _ => false,
+        }
+        the_record(
+            mut rep,
+            !h_t00.warnings().is_empty()
+                && h_t00.first_available_slot() == 1_010u64
+                && page_54_blocks.entries.len() == 108u64
+                && gap_t00_caught,
+            "history phase 5: corrupt oldest vol_1000/vol.desc failed recovery or intact 54-block check",
+        )
+        write_file(v1000_desc, v1000_desc_orig.view_of())?
+
+        // ---- Phase 5b: Direct BSGI / BSLI / BSEI paged index dir-CRC & per-page CRC32C corruption ----
+        let v1010_bsgi: str = std.path.join(history.volume_dir_path(main_dir, 1_010u64), "sigs.bsgi")
+        let v1010_bsgi_orig: Vec<u8> = std.sys.Fs.read(v1010_bsgi)?
+        // (a) Flip footer dir_crc32c bit in `vol_1010/sigs.bsgi` -> open marks vol_1010 damaged + VolumeGap { 1010 }!
+        flip_bit(v1010_bsgi, v1010_bsgi_orig.len() - 6u64, 2u64)?
+        let h_bsgi_dir = history.HistoryStore.open(main_dir, 0u64)?
+        let gap_bsgi_dir: bool = try {
+            let _ = h_bsgi_dir.signatures_for_address(addr_hot, .None, .None, 200u64)?
+            false
+        } catch {
+            history.HistoryError.VolumeGap { missing_from } => missing_from == 1_010u64,
+            _ => false,
+        }
+        the_record(
+            mut rep,
+            !h_bsgi_dir.warnings().is_empty() && h_bsgi_dir.first_available_slot() == 1_020u64 && gap_bsgi_dir,
+            "history phase 5b(a): corrupted vol_1010/sigs.bsgi footer CRC failed VolumeGap guard",
+        )
+        write_file(v1010_bsgi, v1010_bsgi_orig.view_of())?
+
+        // (b) Truncate `vol_1010/lists.bsli` -> open marks vol_1010 damaged + VolumeGap { 1010 }!
+        let v1010_bsli: str = std.path.join(history.volume_dir_path(main_dir, 1_010u64), "lists.bsli")
+        let v1010_bsli_orig: Vec<u8> = std.sys.Fs.read(v1010_bsli)?
+        truncate_file(v1010_bsli, 12u64)?
+        let h_bsli_tr = history.HistoryStore.open(main_dir, 0u64)?
+        let gap_bsli_tr: bool = try {
+            let _ = h_bsli_tr.signatures_for_address(addr_hot, .None, .None, 200u64)?
+            false
+        } catch {
+            history.HistoryError.VolumeGap { missing_from } => missing_from == 1_010u64,
+            _ => false,
+        }
+        the_record(
+            mut rep,
+            !h_bsli_tr.warnings().is_empty() && h_bsli_tr.first_available_slot() == 1_020u64 && gap_bsli_tr,
+            "history phase 5b(b): truncated vol_1010/lists.bsli failed VolumeGap guard",
+        )
+        write_file(v1010_bsli, v1010_bsli_orig.view_of())?
+
+        // (c) Page-payload bit-flip in `vol_1050/sigs.bsgi` (offset 20: inside page 0 payload after 8B hdr + 12B page hdr)
+        //     -> lazy open succeeds, lookup for slot 1052 sig fails per-page CRC32C with HistoryError.Corrupt!
+        let v1050_bsgi: str = std.path.join(history.volume_dir_path(main_dir, 1_050u64), "sigs.bsgi")
+        let v1050_bsgi_orig: Vec<u8> = std.sys.Fs.read(v1050_bsgi)?
+        flip_bit(v1050_bsgi, 20u64, 1u64)?
+        let h_bsgi_pg = history.HistoryStore.open(main_dir, 0u64)?
+        let bsgi_pg_caught: bool = match canon_by_slot.get_cloned(1_052u64) {
+            .Some((cs1, _, _, _, _)) => try {
+                let _ = h_bsgi_pg.get_tx_by_sig(cs1, true)?
+                false
+            } catch {
+                history.HistoryError.Corrupt { .. } => true,
+                _ => false,
+            },
+            .None => false,
+        }
+        the_record(mut rep, bsgi_pg_caught, "history phase 5b(c): BSGI page-payload bit-flip was NOT caught by per-page CRC32C!")
+        write_file(v1050_bsgi, v1050_bsgi_orig.view_of())?
+
+        // (d) Page-payload bit-flip in `vol_1050/lists.bsli` (offset 20) -> signatures_for_address fails HistoryError.Corrupt!
+        let v1050_bsli: str = std.path.join(history.volume_dir_path(main_dir, 1_050u64), "lists.bsli")
+        let v1050_bsli_orig: Vec<u8> = std.sys.Fs.read(v1050_bsli)?
+        flip_bit(v1050_bsli, 20u64, 1u64)?
+        let h_bsli_pg = history.HistoryStore.open(main_dir, 0u64)?
+        let bsli_pg_caught: bool = try {
+            let _ = h_bsli_pg.signatures_for_address(addr_hot, .None, .None, 40u64)?
+            false
+        } catch {
+            history.HistoryError.Corrupt { .. } => true,
+            _ => false,
+        }
+        the_record(mut rep, bsli_pg_caught, "history phase 5b(d): BSLI page-payload bit-flip was NOT caught by per-page CRC32C!")
+        write_file(v1050_bsli, v1050_bsli_orig.view_of())?
+
+        // (e) Page-payload bit-flip in `vol_1040/effects.bsei` (offset 20) -> get_effects fails HistoryError.Corrupt!
+        let v1040_bsei: str = std.path.join(history.volume_dir_path(main_dir, 1_040u64), "effects.bsei")
+        let v1040_bsei_orig: Vec<u8> = std.sys.Fs.read(v1040_bsei)?
+        flip_bit(v1040_bsei, 20u64, 1u64)?
+        let h_bsei_pg = history.HistoryStore.open(main_dir, 0u64)?
+        let bsei_pg_caught: bool = try {
+            let _ = h_bsei_pg.get_effects(1_040u64, 1u32)?
+            false
+        } catch {
+            history.HistoryError.Corrupt { .. } => true,
+            _ => false,
+        }
+        the_record(mut rep, bsei_pg_caught, "history phase 5b(e): BSEI page-payload bit-flip was NOT caught by per-page CRC32C!")
+        write_file(v1040_bsei, v1040_bsei_orig.view_of())?
+
+        // ---- Phase 6: Missing middle volume directory `vol_1040` -> clean open + VolumeGap { 1040 } ----
+        std.sys.Fs.remove_tree(history.volume_dir_path(main_dir, 1_040u64))?
+        let h_miss40: history.HistoryStore = history.HistoryStore.open(main_dir, 0u64)?
+        let gap_m40_caught: bool = try {
+            let _ = h_miss40.signatures_for_address(addr_hot, .None, .None, 200u64)?
+            false
+        } catch {
+            history.HistoryError.VolumeGap { missing_from } => missing_from == 1_040u64,
+            _ => false,
+        }
+        // Newest 14 blocks (`1050..1063`) -> 28 entries for `addr_hot`, plus gen-3 slot 1061 effect!
+        let newest_28 = h_miss40.signatures_for_address(addr_hot, .None, .None, 28u64)?
+        let eff_1061 = h_miss40.get_effects(1_061u64, 2u32)?
+        let sig_1061_ok: bool = match canon_by_slot.get_cloned(1_061u64) {
+            .Some((_, cs2, _, _, _)) => (h_miss40.get_tx_by_sig(cs2, true)?) is .Some((1_061u64, _)),
+            .None => false,
+        }
+        the_record(
+            mut rep,
+            !h_miss40.warnings().is_empty()
+                && h_miss40.first_available_slot() == 1_050u64
+                && gap_m40_caught
+                && newest_28.entries.len() == 28u64
+                && eff_1061.is_some()
+                && sig_1061_ok,
+            "history phase 6: deleted middle vol_1040 failed VolumeGap refusal or newest-volume preservation",
+        )
+
+        true
+    } catch {
+        _ => false,
+    }
+    the_record(mut rep, run_ok, "history: unexpected HistoryError or IoError during multi-volume drill")
+
+    rep
+}
+
+// ============================================================================
+// Unified Aggregator
+// ============================================================================
+
+/// Runs all adversarial breaker suites (`prefix8_collisions`, `concurrency`,
+/// `streaming`, `spill_prepare`, and `history_volumes`) inside `dir`.
+pub fn run_all_m6_breakers(
+    dir: str,
+    strict: bool,
+) -> BreakerReport needs { std.sys.Fs, std.sys.Threads } {
+    let out = BreakerReport {
+        suite: if strict { "all_breakers_strict" } else { "the_all_breakers" },
+        iterations: 0u64,
+        failures: 0u64,
+        notes: [],
+    }
+    the_merge(mut out, run_m6_prefix8_collision_breakers(std.path.join(dir, "prefix8")))
+    the_merge(mut out, run_m6_concurrency_breakers())
+    the_merge(mut out, run_m6_streaming_breakers_with_mode(std.path.join(dir, "streaming"), strict))
+    the_merge(mut out, run_m6_spill_and_prepare_breakers(std.path.join(dir, "spill_prepare"), strict))
+    the_merge(mut out, run_m6_history_breakers(std.path.join(dir, "history")))
+    out
+}

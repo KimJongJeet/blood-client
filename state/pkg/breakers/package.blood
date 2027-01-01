@@ -1,0 +1,25 @@
+Package {
+    name: "breakers"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "codec", source: .Path { path: "../codec" } }
+        Dep { name: "pack", source: .Path { path: "../pack" } }
+        Dep { name: "hash", source: .Path { path: "../hash" } }
+        Dep { name: "evloop", source: .Path { path: "../loop" } }
+        Dep { name: "safe", source: .Path { path: "../safe" } }
+        Dep { name: "accounts", source: .Path { path: "../accounts" } }
+        Dep { name: "index", source: .Path { path: "../index" } }
+        Dep { name: "history", source: .Path { path: "../history" } }
+        Dep { name: "snapshot", source: .Path { path: "../snapshot" } }
+        Dep { name: "bank", source: .Path { path: "../bank" } }
+        Dep { name: "tap", source: .Path { path: "../tap" } }
+        Dep { name: "leaders", source: .Path { path: "../leaders" } }
+        Dep { name: "http", source: .Path { path: "../http" } }
+        Dep { name: "rpc_accounts", source: .Path { path: "../rpc-accounts" } }
+        Dep { name: "rpc_chain", source: .Path { path: "../rpc-chain" } }
+        Dep { name: "send", source: .Path { path: "../send" } }
+        Dep { name: "streams", source: .Path { path: "../streams" } }
+        Dep { name: "compressed", source: .Path { path: "../compressed" } }
+        Dep { name: "proof", source: .Path { path: "../proof" } }
+    ]
+}

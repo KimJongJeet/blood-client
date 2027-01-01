@@ -1,0 +1,3048 @@
+/// Real integration tests for `app/live_spec.blood`:
+/// - `BSPEC` v1 shared-memory ring consumer: missing-file wait, live delta + rollback decode,
+///   `SubscriptionHub` fan-out & log-mention extraction, `dcache` wrap-around, malformed/oversized
+///   length rejection before allocation, engine-restart inode replacement reopen, `mcache` overrun
+///   recovery, and `<= 1 s` clean shutdown.
+/// - Compressed accounts live reader (`STATE_COMPRESSED`): real `AccountStore` V1 tree account
+///   observation, `HistoryStore` block + `TxEffect.inner_instructions_json` CPI backfill, live
+///   block stream creation + nullification into `compressed.ZkState`, malformed JSON rejection,
+///   disabled config `.None` check, and `<= 1 s` clean shutdown.
+namespace state_app
+
+// ============================================================================
+// Test Helpers: Real BSPEC v1 SHM Ring Writer
+// ============================================================================
+
+priv linear struct TestSpecShmRing {
+    path: str
+    rw: std.SharedReadWriteMap
+    mcache_entries: u64
+    dcache_offset: u64
+    dcache_size: u64
+    write_seq: u64
+    dcache_head: u64
+}
+
+priv fn TestSpecShmRing.create(
+    path: str,
+    magic: u32,
+    version: u32,
+    mcache_entries: u64,
+    dcache_size: u64,
+    epoch: u64,
+) -> TestSpecShmRing needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.remove(path)
+    let dcache_offset = SPEC_RING_HEADER_BYTES + mcache_entries * SPEC_MCACHE_ENTRY_BYTES
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, dcache_offset + dcache_size)?
+    let rw = std.sys.mmap_shm_rw_fd(fd)?
+    let h = rw.handle()
+    if h.try_pin() is .Some(pin) {
+        let _ = pin.zero(0u64, dcache_offset)
+        let _ = pin.store_u32_le(0u64, magic)
+        let _ = pin.store_u32_le(4u64, version)
+        let _ = pin.store_u32_le(8u64, mcache_entries.to_u32())
+        let _ = pin.store_u32_le(12u64, dcache_size.to_u32())
+        let _ = pin.store_u64_le(16u64, 0u64)
+        let _ = pin.store_u64_le(24u64, 0u64)
+        let _ = pin.store_u64_le(32u64, epoch)
+        pin.fence_release()
+        pin.release()
+    }
+    TestSpecShmRing {
+        path: path.clone(),
+        rw: move rw,
+        mcache_entries,
+        dcache_offset,
+        dcache_size,
+        write_seq: 0u64,
+        dcache_head: 0u64,
+    }
+}
+
+priv fn TestSpecShmRing.publish_raw(
+    mut r: TestSpecShmRing,
+    kind: u32,
+    slot: u64,
+    written_ns: u64,
+    wire: [u8],
+    override_frame_len: Option<u32>,
+) {
+    let aligned = (wire.len() + 7u64) & 0xffff_ffff_ffff_fff8u64
+    if r.dcache_head + aligned > r.dcache_size {
+        r.dcache_head = 0u64
+    }
+    let off = r.dcache_head
+    let seq = r.write_seq
+    let mask = r.mcache_entries - 1u64
+    let moff = SPEC_MCACHE_OFFSET + (seq & mask) * SPEC_MCACHE_ENTRY_BYTES
+    let h = r.rw.handle()
+    if h.try_pin() is .Some(pin) {
+        let _ = pin.store_u64_le(moff, seq * 2u64 + 1u64)
+        pin.fence_release()
+        let i: u64 = 0u64
+        while i < wire.len() {
+            let word: u64 = 0u64
+            let rem = std.num.min(8u64, wire.len() - i)
+            for b in 0u64..rem {
+                word |= wire[i + b].to_u64() << (b * 8u64)
+            }
+            let _ = pin.store_u64_le(r.dcache_offset + off + i, word)
+            i += 8u64
+        }
+        let rec_len = override_frame_len ?? wire.len().to_u32()
+        let _ = pin.store_u32_le(moff + 8u64, kind)
+        let _ = pin.store_u32_le(moff + 12u64, rec_len)
+        let _ = pin.store_u64_le(moff + 16u64, off)
+        let _ = pin.store_u64_le(moff + 24u64, slot)
+        let _ = pin.store_u64_le(moff + 32u64, written_ns)
+        pin.fence_release()
+        let _ = pin.store_u64_le(moff, seq * 2u64 + 2u64)
+        r.dcache_head = off + aligned
+        r.write_seq = seq + 1u64
+        let _ = pin.store_u64_le(24u64, r.dcache_head)
+        pin.fence_release()
+        let _ = pin.store_u64_le(16u64, r.write_seq)
+        pin.fence_release()
+        pin.release()
+    }
+}
+
+priv fn TestSpecShmRing.publish_frame(mut r: TestSpecShmRing, frame: tap.SpecFrame, written_ns: u64) {
+    let (kind, slot): (u32, u64) = match frame {
+        .Delta(d) => (tap.BSPEC_KIND_DELTA.to_u32(), d.slot),
+        .Rollback(rb) => (tap.BSPEC_KIND_ROLLBACK.to_u32(), rb.slot),
+    }
+    let wire = tap.encode_spec_frame(frame)
+    r.publish_raw(kind, slot, written_ns, wire.view_of(), .None)
+}
+
+priv fn TestSpecShmRing.close_and_unlink(move r: TestSpecShmRing, unlink: bool) needs { std.sys.Fs } {
+    let TestSpecShmRing { path, rw, .. } = move r
+    let _ = try rw.close()
+    if unlink {
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+priv fn make_test_key_fill(b: u8) -> codec.Key {
+    codec.Key { bytes: [b; 32] }
+}
+
+priv fn make_test_sig_fill(b: u8) -> codec.Signature {
+    codec.Signature { bytes: [b; 64] }
+}
+
+// ============================================================================
+// Test Helpers: Real Light Protocol V1 Tree + Borsh Calls + Legacy Tx
+// ============================================================================
+
+priv fn zk_test_hash_n(n: u32) -> [u8; 32] {
+    let b: [u8; 4] = [
+        (n & 0xffu32).to_u8(),
+        ((n >> 8u32) & 0xffu32).to_u8(),
+        ((n >> 16u32) & 0xffu32).to_u8(),
+        ((n >> 24u32) & 0xffu32).to_u8(),
+    ]
+    let h = std.crypto.sha256(b)
+    h[0] = h[0] & 0x1fu8
+    h
+}
+
+priv fn zk_put_slice(mut dst: Vec<u8>, at: u64, src: [u8]) {
+    for i in 0u64..src.len() {
+        dst[at + i] = src[i]
+    }
+}
+
+priv fn zk_put_u64_le(mut dst: Vec<u8>, at: u64, v: u64) {
+    dst[at] = (v & 0xffu64).to_u8()
+    dst[at + 1u64] = ((v >> 8u64) & 0xffu64).to_u8()
+    dst[at + 2u64] = ((v >> 16u64) & 0xffu64).to_u8()
+    dst[at + 3u64] = ((v >> 24u64) & 0xffu64).to_u8()
+    dst[at + 4u64] = ((v >> 32u64) & 0xffu64).to_u8()
+    dst[at + 5u64] = ((v >> 40u64) & 0xffu64).to_u8()
+    dst[at + 6u64] = ((v >> 48u64) & 0xffu64).to_u8()
+    dst[at + 7u64] = ((v >> 56u64) & 0xffu64).to_u8()
+}
+
+priv fn build_test_v1_state_tree_account(expected_root: [u8; 32], seq: u64) -> codec.StoredAccount {
+    let height: u64 = 26u64
+    let canopy_depth: u64 = 2u64
+    let canopy_nodes: u64 = (1u64 << (canopy_depth + 1u64)) - 2u64
+    let filled_bytes: u64 = 32u64 * height
+    let cl_entry: u64 = compressed.light_v1_changelog_entry_size(height) ?? 0u64
+    let changelog_cap: u64 = 1u64
+    let roots_cap: u64 = 4u64
+    let roots_offset: u64 = 384u64 + filled_bytes + cl_entry * changelog_cap
+    let total: u64 = roots_offset + 32u64 * roots_cap + 32u64 * canopy_nodes
+    let buf = std.Vec.zeroed_u8(total)
+
+    zk_put_slice(mut buf, 0u64, compressed.LIGHT_V1_STATE_TREE_DISCRIMINATOR)
+    zk_put_slice(mut buf, 8u64, compressed.LIGHT_TREE_AUTHORITY)
+    zk_put_u64_le(mut buf, 224u64, height)
+    zk_put_u64_le(mut buf, 232u64, canopy_depth)
+    zk_put_u64_le(mut buf, 240u64, 10u64) // next_index
+    zk_put_u64_le(mut buf, 248u64, seq)
+    zk_put_u64_le(mut buf, 288u64, height)
+    zk_put_u64_le(mut buf, 296u64, height)
+    zk_put_u64_le(mut buf, 304u64, changelog_cap)
+    zk_put_u64_le(mut buf, 312u64, 1u64)
+    zk_put_u64_le(mut buf, 336u64, roots_cap)
+    zk_put_u64_le(mut buf, 344u64, 2u64) // roots_len
+    zk_put_u64_le(mut buf, 352u64, 0u64) // first_index
+    zk_put_u64_le(mut buf, 360u64, 1u64) // last_index
+    zk_put_u64_le(mut buf, 368u64, canopy_nodes)
+    zk_put_u64_le(mut buf, 376u64, canopy_nodes)
+    zk_put_slice(mut buf, roots_offset + 32u64, expected_root)
+
+    codec.StoredAccount {
+        lamports: 100_000_000u64,
+        data: move buf,
+        owner: codec.Key { bytes: compressed.ACCOUNT_COMPRESSION_PROGRAM_ID },
+        executable: false,
+        rent_epoch: 0u64,
+    }
+}
+
+priv fn zk_push_contents_borsh(mut out: Vec<u8>, c: compressed.CompressedContents) {
+    out.push_bytes(c.owner.bytes)
+    out.push_u64_le(c.lamports)
+    match c.address {
+        .Some(a) => {
+            out.push_byte(1u8)
+            out.push_bytes(a)
+        },
+        .None => out.push_byte(0u8),
+    }
+    match c.data {
+        .Some(d) => {
+            out.push_byte(1u8)
+            out.push_bytes(d.discriminator)
+            out.push_u32_le(d.bytes.len().to_u32())
+            out.push_bytes(d.bytes)
+            out.push_bytes(d.hash)
+        },
+        .None => out.push_byte(0u8),
+    }
+}
+
+priv fn build_test_light_invoke_ix_data(new_accounts: Vec<compressed.CompressedContents>) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_bytes(compressed.LIGHT_IX_INVOKE)
+    data.push_u32_le(0u32)
+    data.push_byte(0u8)
+    data.push_u32_le(0u32)
+    data.push_u32_le(new_accounts.len().to_u32())
+    for i in 0u64..new_accounts.len() {
+        zk_push_contents_borsh(mut data, new_accounts[i])
+        data.push_byte(0u8)
+    }
+    data.push_byte(0u8)
+    data.push_u32_le(0u32)
+    data.push_byte(0u8)
+    data.push_byte(0u8)
+    move data
+}
+
+priv fn build_test_insert_into_queues_data(
+    tree: codec.Key,
+    queue: codec.Key,
+    tree_kind: u64,
+    base_seq: u64,
+    leaves: Vec<([u8; 32], u32)>,
+    spent_hashes: Vec<[u8; 32]>,
+) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_bytes(compressed.LIGHT_IX_INSERT_INTO_QUEUES)
+    for _ in 0u64..42u64 { data.push_byte(0u8) }
+
+    data.push_byte(leaves.len().to_u8())
+    for i in 0u64..leaves.len() {
+        data.push_byte(0u8)
+        data.push_bytes(leaves[i].0)
+    }
+
+    data.push_byte(spent_hashes.len().to_u8())
+    for i in 0u64..spent_hashes.len() {
+        data.push_bytes(spent_hashes[i])
+        for _ in 0u64..7u64 { data.push_byte(0u8) }
+    }
+
+    data.push_byte(0u8) // addresses
+    data.push_byte(1u8) // next list len = 1
+    data.push_bytes(tree.bytes)
+    data.push_bytes(queue.bytes)
+    data.push_u64_le(tree_kind)
+    data.push_u64_le(base_seq)
+    data.push_byte(0u8) // spent next
+    data.push_byte(0u8) // addr next
+
+    data.push_byte(leaves.len().to_u8())
+    for i in 0u64..leaves.len() {
+        data.push_u32_le(leaves[i].1)
+    }
+    for _ in 0u64..4u64 { data.push_byte(0u8) }
+    move data
+}
+
+priv fn encode_shortvec_u64(mut out: Vec<u8>, v: u64) {
+    let rem = v
+    loop {
+        let b = (rem & 0x7fu64).to_u8()
+        rem = rem >> 7u64
+        if rem == 0u64 {
+            out.push_byte(b)
+            break
+        }
+        out.push_byte(b | 0x80u8)
+    }
+}
+
+/// Encodes a minimal valid legacy Solana transaction calling `LIGHT_SYSTEM_PROGRAM_ID` with `ix_data`.
+priv fn build_test_legacy_light_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    blockhash: codec.Key,
+    ix_data: [u8],
+) -> Vec<u8> {
+    let light_prog = codec.Key { bytes: compressed.LIGHT_SYSTEM_PROGRAM_ID }
+    let out: Vec<u8> = []
+    out.push_byte(1u8) // 1 signature
+    out.push_bytes(sig.bytes)
+    // Message header: 1 required sig, 0 readonly signed, 1 readonly unsigned
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    // 2 account keys: [payer, light_system_program]
+    out.push_byte(2u8)
+    out.push_bytes(payer.bytes)
+    out.push_bytes(light_prog.bytes)
+    // recent blockhash
+    out.push_bytes(blockhash.bytes)
+    // 1 compiled instruction: program_id_index=1, accounts=[0], data=ix_data
+    out.push_byte(1u8)
+    out.push_byte(1u8) // program_id_index
+    out.push_byte(1u8) // accounts len
+    out.push_byte(0u8) // payer index
+    encode_shortvec_u64(mut out, ix_data.len())
+    out.push_bytes(ix_data)
+    move out
+}
+
+// ============================================================================
+// Test 1: BSPEC v1 Ring — Missing Wait, Delta/Rollback, Wrap-Around, Corrupt Guard, <= 1s Stop
+// ============================================================================
+
+test "live_spec: BSPEC v1 reader handles missing file, delta/rollback, wrap-around, malformed lengths & <= 1s stop" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let ring_path = "/tmp/blood_m7_live_spec_ring_t1.ring"
+    let _ = try std.sys.Fs.remove(ring_path)
+
+    let stop_flag = evloop.StopFlag.new()
+    defer stop_flag.release()
+    let ch = evloop.WakingChannel.new<SpecLiveEvent>(64u64, .None)
+    defer ch.release()
+    let stats = SpecReaderStats.new()
+    defer stats.release()
+
+    // Start reader BEFORE ring file exists: must wait quietly with connected == false.
+    let th_opt = start_live_spec_reader_with_opts(
+        ring_path,
+        true,
+        20u64,
+        20u64,
+        25u64,
+        stop_flag,
+        ch.sink(),
+        stats,
+    )
+    let .Some(th) = move th_opt else {
+        assert false
+        return
+    }
+
+    std.sys.Clock.sleep(std.time.millis(30i64))
+    assert !stats.snapshot().connected
+
+    // Create ring with tight 576-byte dcache so f0 (464 B) + f1 (56 B) = 520 B <= 576 B fits
+    // without clobbering f0, while Frame 2 still forces dcache wrap-around back to offset 0!
+    let ring = match try TestSpecShmRing.create(ring_path, tap.BSHM_MAGIC, tap.BSHM_VERSION, 256u64, 576u64, 0xA1B2C3D4u64) {
+        .Ok(r) => move r,
+        .Err(_) => {
+            stop_flag.trigger()
+            let _ = std.sys.Thread.join(move th)
+            assert false
+            return
+        },
+    }
+
+    // Wait for the background reader to discover and connect to the newly created ring.
+    let conn_dl = std.sys.Clock.now() + 2_000_000_000u64
+    while !stats.snapshot().connected && std.sys.Clock.now() < conn_dl {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    assert stats.snapshot().connected
+
+    // Frame 0: SpecDeltaFrame with Ok + Failed tx logs (program mention extraction) + 1 account delta.
+    let f0 = tap.SpecFrame.Delta(tap.SpecDeltaFrame {
+        slot: 500_001u64,
+        parent_slot: 500_000u64,
+        set_idx: 0u32,
+        flags: 0u8,
+        fec_done_ns: 1_000u64,
+        svm_done_ns: 2_000u64,
+        txs: [
+            tap.SpecTxDelta {
+                signature: make_test_sig_fill(0x11u8),
+                outcome: .Ok,
+                compute_units: 15_000u64,
+                logs: [
+                    "Program 11111111111111111111111111111111 invoke [1]",
+                    "Program 11111111111111111111111111111111 success",
+                ],
+            },
+            tap.SpecTxDelta {
+                signature: make_test_sig_fill(0x22u8),
+                outcome: .Failed { reason: .Some("custom program error: 0x7") },
+                compute_units: 9_000u64,
+                logs: [
+                    "Program 11111111111111111111111111111111 failed: custom program error: 0x7",
+                ],
+            },
+        ],
+        accounts: [
+            tap.SpecAccountDelta {
+                pubkey: make_test_key_fill(0x33u8),
+                owner: codec.SYSTEM_PROGRAM_ID,
+                lamports: 1_234_567u64,
+                executable: false,
+                data: [1u8, 2u8, 3u8, 4u8],
+            },
+        ],
+    })
+    ring.publish_frame(f0, 10_000u64)
+
+    // Frame 1: 51-byte SpecRollbackFrame (aligned 56 B; f0 + f1 = 520 B fits inside 576-byte dcache).
+    let f1 = tap.SpecFrame.Rollback(tap.SpecRollbackFrame {
+        slot: 500_001u64,
+        parent_slot: 500_000u64,
+        set_idx: 0u32,
+        flags: 7u8,
+        fec_done_ns: 1_000u64,
+        svm_done_ns: 2_500u64,
+        reason: 7u8,
+    })
+    ring.publish_frame(f1, 20_000u64)
+    assert ring.dcache_head > 400u64 && ring.dcache_head <= 576u64 // f1 did not clobber f0
+
+    // Wait for reader to consume Frame 0 & Frame 1 before wrapping the 576-byte dcache back to offset 0!
+    let dl_wrap = std.sys.Clock.now() + 2_000_000_000u64
+    while stats.snapshot().frames_published < 2u64 && std.sys.Clock.now() < dl_wrap {
+        std.sys.Clock.sleep(std.time.millis(2i64))
+    }
+    assert stats.snapshot().frames_published == 2u64
+
+    // Frame 2: Forces dcache wrap-around back to offset 0 (since Frame 0 + Frame 1 + Frame 2 > 576 B).
+    let f2 = tap.SpecFrame.Delta(tap.SpecDeltaFrame {
+        slot: 500_002u64,
+        parent_slot: 500_001u64,
+        set_idx: 1u32,
+        flags: 0u8,
+        fec_done_ns: 3_000u64,
+        svm_done_ns: 4_000u64,
+        txs: [
+            tap.SpecTxDelta {
+                signature: make_test_sig_fill(0x44u8),
+                outcome: .Unknown,
+                compute_units: 0u64,
+                logs: [],
+            },
+        ],
+        accounts: [
+            tap.SpecAccountDelta {
+                pubkey: make_test_key_fill(0x55u8),
+                owner: codec.SYSTEM_PROGRAM_ID,
+                lamports: 9_999u64,
+                executable: false,
+                data: [9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8],
+            },
+        ],
+    })
+    ring.publish_frame(f2, 30_000u64)
+    assert ring.dcache_head <= 320u64 // confirms wrap-around back near offset 0 occurred
+
+    // Wait for wrapped Frame 2 to be read before publishing malformed + recovery frames.
+    let dl_f2 = std.sys.Clock.now() + 2_000_000_000u64
+    while stats.snapshot().frames_published < 3u64 && std.sys.Clock.now() < dl_f2 {
+        std.sys.Clock.sleep(std.time.millis(2i64))
+    }
+    assert stats.snapshot().frames_published == 3u64
+
+    // Frame 3: Malicious oversized `frame_len = 0x7fff_ffff` (2 GiB) -> MUST be rejected BEFORE allocation!
+    let dummy_rb = tap.encode_spec_frame(tap.SpecFrame.Rollback(tap.SpecRollbackFrame {
+        slot: 500_003u64, parent_slot: 500_002u64, set_idx: 0u32, flags: 1u8, fec_done_ns: 0u64, svm_done_ns: 0u64, reason: 1u8,
+    }))
+    ring.publish_raw(tap.BSPEC_KIND_ROLLBACK.to_u32(), 500_003u64, 40_000u64, dummy_rb.view_of(), .Some(0x7fff_ffffu32))
+
+    // Frame 4: Malformed BSPEC payload inside valid dcache bounds (bogus tx_count = 999_999) -> decode_errors += 1!
+    let bad_wire = dummy_rb.view_of().to_vec()
+    bad_wire[5] = tap.BSPEC_KIND_DELTA
+    bad_wire[43] = 0x3fu8
+    bad_wire[44] = 0x42u8
+    bad_wire[45] = 0x0fu8
+    bad_wire[46] = 0x00u8
+    ring.publish_raw(tap.BSPEC_KIND_DELTA.to_u32(), 500_004u64, 50_000u64, bad_wire.view_of(), .None)
+
+    // Frame 5: Clean valid frame AFTER malformed frames -> reader must stay healthy and deliver it!
+    let f5 = tap.SpecFrame.Delta(tap.SpecDeltaFrame {
+        slot: 500_005u64,
+        parent_slot: 500_004u64,
+        set_idx: 2u32,
+        flags: 0u8,
+        fec_done_ns: 5_000u64,
+        svm_done_ns: 6_000u64,
+        txs: [],
+        accounts: [
+            tap.SpecAccountDelta {
+                pubkey: make_test_key_fill(0x66u8),
+                owner: codec.SYSTEM_PROGRAM_ID,
+                lamports: 42_000u64,
+                executable: false,
+                data: [0xABu8],
+            },
+        ],
+    })
+    ring.publish_frame(f5, 60_000u64)
+
+    // Wait until all 4 valid frames (f0, f1, f2, f5) are published.
+    let deadline_ns = std.sys.Clock.now() + 2_000_000_000u64
+    while stats.snapshot().frames_published < 4u64 && std.sys.Clock.now() < deadline_ns {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+
+    let snap = stats.snapshot()
+    assert snap.connected
+    assert snap.frames_published == 4u64
+    assert snap.deltas_published == 3u64
+    assert snap.rollbacks_published == 1u64
+    assert snap.overruns >= 1u64       // rejected oversized frame_len without allocating
+    assert snap.decode_errors >= 1u64  // rejected corrupt tx_count without crashing
+
+    // Drain events and fan out into a real streams.SubscriptionHub!
+    let hub = streams.SubscriptionHub.new()
+    let cid = match try hub.register_client() {
+        .Ok(id) => id,
+        .Err(_) => 0u64,
+    }
+    assert cid > 0u64
+    let _ = hub.subscribe_blood_spec(cid, .All)
+
+    let events: Vec<SpecLiveEvent> = []
+    let _ = ch.drain(mut events)
+    let saw_slot_500001_mention = false
+    let saw_slot_500002 = false
+    let saw_slot_500005 = false
+    let saw_rollback = false
+
+    events.drain_with { move ev =>
+        match ev {
+            .Delta { delta, .. } => {
+                if delta.slot == 500_001u64 {
+                    assert delta.txs.len() == 2u64
+                    assert delta.txs[0].outcome == .Ok
+                    assert delta.txs[0].mentions.len() == 1u64
+                    assert delta.txs[0].mentions[0] == codec.SYSTEM_PROGRAM_ID
+                    assert delta.txs[1].outcome == .Failed(.Some("custom program error: 0x7"))
+                    saw_slot_500001_mention = true
+                } else if delta.slot == 500_002u64 {
+                    assert delta.txs.len() == 1u64
+                    assert delta.txs[0].outcome == .Unknown
+                    saw_slot_500002 = true
+                } else if delta.slot == 500_005u64 {
+                    assert delta.accounts.len() == 1u64
+                    assert delta.accounts[0].lamports == 42_000u64
+                    saw_slot_500005 = true
+                }
+            },
+            .Rollback { rollback, .. } => {
+                assert rollback.slot == 500_001u64 && rollback.reason == 7u8
+                saw_rollback = true
+            },
+            .Status { .. } => (),
+        }
+        apply_spec_live_event(mut hub, ev)
+    }
+
+    assert saw_slot_500001_mention
+    assert saw_slot_500002
+    assert saw_slot_500005
+    assert saw_rollback
+    let pushed = hub.drain_client_messages(cid)
+    assert pushed.len() >= 4u64
+
+    // Stop and verify shutdown completes strictly within <= 1 s!
+    let t0 = std.sys.Clock.now()
+    stop_flag.trigger()
+    let joined_count = std.sys.Thread.join(move th)
+    let stop_ms = (std.sys.Clock.now().saturating_sub(t0)) / 1_000_000u64
+    assert joined_count == 4u64
+    assert stop_ms < 1_000u64
+
+    ring.close_and_unlink(true)
+    }
+}
+
+// ============================================================================
+// Test 2: BSPEC v1 Ring — Engine Restart (Inode Replacement) & Mcache Overrun
+// ============================================================================
+
+test "live_spec: BSPEC v1 reader reopens across engine restart inode replacement & mcache overrun" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let ring_path = "/tmp/blood_m7_live_spec_ring_t2.ring"
+    let _ = try std.sys.Fs.remove(ring_path)
+
+    let ring_a = TestSpecShmRing.create(ring_path, tap.BSHM_MAGIC, tap.BSHM_VERSION, 256u64, 4096u64, 0x1111u64)?
+    ring_a.publish_frame(
+        tap.SpecFrame.Rollback(tap.SpecRollbackFrame {
+            slot: 600_000u64, parent_slot: 599_999u64, set_idx: 0u32, flags: 1u8, fec_done_ns: 0u64, svm_done_ns: 0u64, reason: 1u8,
+        }),
+        1_000u64,
+    )
+
+    let stop_flag = evloop.StopFlag.new()
+    defer stop_flag.release()
+    let ch = evloop.WakingChannel.new<SpecLiveEvent>(512u64, .None)
+    defer ch.release()
+    let stats = SpecReaderStats.new()
+    defer stats.release()
+
+    let th_opt = start_live_spec_reader_with_opts(
+        ring_path,
+        true,
+        15u64,
+        15u64,
+        20u64,
+        stop_flag,
+        ch.sink(),
+        stats,
+    )
+    let .Some(th) = move th_opt else {
+        assert false
+        ring_a.close_and_unlink(true)
+        return
+    }
+
+    let deadline1 = std.sys.Clock.now() + 2_000_000_000u64
+    while stats.snapshot().frames_published < 1u64 && std.sys.Clock.now() < deadline1 {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    assert stats.snapshot().frames_published == 1u64
+
+    // Simulate engine restart: unlink old ring file and create brand-new file (new inode + BSPC v1 magic + new epoch)!
+    ring_a.close_and_unlink(true)
+    let ring_b = match try TestSpecShmRing.create(ring_path, tap.BSPEC_MAGIC, tap.BSPEC_VERSION.to_u32(), 64u64, 8192u64, 0x2222u64) {
+        .Ok(r) => move r,
+        .Err(_) => {
+            stop_flag.trigger()
+            let _ = std.sys.Thread.join(move th)
+            assert false
+            return
+        },
+    }
+    // Publish 80 frames (> 64 mcache_entries) before reader drains them to test both reopen AND mcache wrap-around overrun!
+    for i in 0u64..80u64 {
+        ring_b.publish_frame(
+            tap.SpecFrame.Rollback(tap.SpecRollbackFrame {
+                slot: 600_500u64 + i, parent_slot: 600_499u64 + i, set_idx: 0u32, flags: 2u8, fec_done_ns: 0u64, svm_done_ns: 0u64, reason: 2u8,
+            }),
+            2_000u64 + i,
+        )
+    }
+
+    let deadline2 = std.sys.Clock.now() + 2_000_000_000u64
+    while (stats.snapshot().reopens < 1u64 || stats.snapshot().frames_published < 65u64)
+        && std.sys.Clock.now() < deadline2
+    {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+
+    let snap = stats.snapshot()
+    assert snap.reopens >= 1u64
+    assert snap.overruns >= 16u64       // 80 - 64 = 16 overrun slots skipped cleanly
+    assert snap.frames_published >= 65u64
+
+    let drained: Vec<SpecLiveEvent> = []
+    let _ = ch.drain(mut drained)
+    let saw_tail_slot = false
+    for i in 0u64..drained.len() {
+        if drained[i] is .Rollback { rollback, .. } {
+            if rollback.slot == 600_579u64 {
+                saw_tail_slot = true
+            }
+        }
+    }
+    assert saw_tail_slot
+
+    let t0 = std.sys.Clock.now()
+    stop_flag.trigger()
+    let _ = std.sys.Thread.join(move th)
+    assert (std.sys.Clock.now().saturating_sub(t0)) / 1_000_000u64 < 1_000u64
+
+    ring_b.close_and_unlink(true)
+    }
+}
+
+// ============================================================================
+// Test 3: Compressed Accounts Live Reader — Tree + History Backfill + Live Stream + <= 1s Stop
+// ============================================================================
+
+test "live_zk: compressed reader ingests tree accounts, HistoryStore CPI backfill & live stream into ZkState" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let base_dir = "/tmp/blood_m7_live_zk_test_t3"
+    let _ = try std.sys.Fs.remove_tree(base_dir)
+    std.sys.Fs.make_dir_all(base_dir)?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(base_dir)
+    }
+
+    let accts_dir = std.path.join(base_dir, "accounts")
+    let idx_dir = std.path.join(base_dir, "indexes")
+    let hist_dir = std.path.join(base_dir, "history")
+
+    let store = accounts.AccountStore.open(accts_dir)?
+    let idx = index.IndexStore.open(idx_dir)?
+    let hist = history.HistoryStore.open(hist_dir, 0u64)?
+
+    // 1. Seed a genuine on-chain Light V1 state tree account into AccountStore (`CANONICAL_V1_STATE_TREE_1`).
+    let tree_key = codec.Key { bytes: compressed.CANONICAL_V1_STATE_TREE_1 }
+    let queue_key = codec.Key { bytes: zk_test_hash_n(700u32) }
+    let expected_tree_root = zk_test_hash_n(777u32)
+    let tree_acct = build_test_v1_state_tree_account(expected_tree_root, 123u64)
+
+    let snap_slot: u64 = 700_000u64
+    let lt_snap = hash.LtHash.identity()
+    lt_snap.mix_in(hash.LtHash.hash_account(tree_key.bytes, tree_acct.owner.bytes, tree_acct.lamports, tree_acct.executable, tree_acct.data.view_of()))
+    store.write_base_shard(accounts.key_shard(tree_key), [(tree_key, move tree_acct)])?
+    store.commit_full_base(snap_slot, lt_snap)?
+
+    // 2. Build compressed account #1 created in HistoryStore block 700_001 via outer invoke + TxEffect inner CPI!
+    let owner = codec.Key { bytes: compressed.LIGHT_COMPRESSED_TOKEN_PROGRAM_ID }
+    let addr1 = zk_test_hash_n(801u32)
+    let data1_bytes: Vec<u8> = [11u8, 22u8, 33u8, 44u8]
+    let data1_hash = std.crypto.sha256(data1_bytes)
+    data1_hash[0] = 0u8
+    let c1 = compressed.CompressedContents {
+        owner,
+        lamports: 5_000_000u64,
+        address: .Some(addr1),
+        data: .Some(compressed.CompressedAccountData {
+            discriminator: [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+            bytes: move data1_bytes,
+            hash: data1_hash,
+        }),
+    }
+    let leaf1_hash = compressed.compute_compressed_leaf_hash(c1, tree_key, 5u32, false) ?? [0u8; 32]
+    assert leaf1_hash != [0u8; 32]
+
+    let invoke1_data = build_test_light_invoke_ix_data([c1.duplicate()])
+    let sig1 = make_test_sig_fill(0xAAu8)
+    let payer = make_test_key_fill(0x12u8)
+    let bh1 = make_test_key_fill(0xB1u8)
+    let raw_tx1 = build_test_legacy_light_tx(sig1, payer, bh1, invoke1_data.view_of())
+
+    let insert1_data = build_test_insert_into_queues_data(
+        tree_key,
+        queue_key,
+        compressed.LIGHT_TREE_TYPE_STATE_V1,
+        10u64,
+        [(leaf1_hash, 5u32)],
+        [],
+    )
+    let insert1_b58 = codec.base58_encode(insert1_data.view_of())
+    let ac_prog_b58 = compressed.encode_bytes32_b58(compressed.ACCOUNT_COMPRESSION_PROGRAM_ID)
+    let auth_b58 = compressed.encode_bytes32_b58(compressed.LIGHT_TREE_AUTHORITY)
+    let lsys_b58 = compressed.encode_bytes32_b58(compressed.LIGHT_SYSTEM_PROGRAM_ID)
+    let tree_b58 = compressed.encode_key_b58(tree_key)
+    let inner_json_1 = "[{\"index\":0,\"instructions\":[{\"programId\":\"${ac_prog_b58}\",\"accounts\":[\"${auth_b58}\",\"${lsys_b58}\",\"${tree_b58}\"],\"data\":\"${insert1_b58}\"}]}]"
+
+    let blk1 = history.StoredBlockRecord {
+        slot: 700_001u64,
+        parent_slot: 700_000u64,
+        blockhash: bh1,
+        parent_blockhash: make_test_key_fill(0xB0u8),
+        block_time: .Some(1_798_600_000i64),
+        block_height: 1u64,
+        total_tx_count: 1u32,
+        generation: 1u32,
+        txs: [
+            history.StoredTxRecord {
+                rank: 0u32,
+                signature: sig1,
+                raw_tx: move raw_tx1,
+                has_memo: false,
+            },
+        ],
+    }
+    hist.put_block(blk1, [(codec.Key { bytes: compressed.LIGHT_SYSTEM_PROGRAM_ID }, [0u32])])?
+    hist.put_effects(700_001u64, 0u32, history.TxEffect {
+        fee: 5_000u64,
+        err_json: .None,
+        pre_balances: [10_000_000u64, 1u64],
+        post_balances: [9_995_000u64, 1u64],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .Some(["Program success"]),
+        inner_instructions_json: .Some(move inner_json_1),
+        compute_units: .Some(50_000u64),
+        return_data_json: .None,
+        verified: true,
+    })?
+
+    // 3. Publish StoreViews + HistLock, start live_zk_reader with live_rx channel!
+    let (av, guard) = store.pin_view()
+    let iv = idx.snapshot_view()
+    let stores_cell = evloop.PublishedCell.new(StoreViews {
+        acct_view: move av,
+        idx_view: move iv,
+        lthash_hex: "",
+    })
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+
+    let live_ch = std.sync.Channel.new<ZkLiveBlockInput>(16u64)
+    let live_tx = live_ch.sink()
+    let live_rx = live_ch.with_receiver { r => r.share() }
+
+    let upd_ch = evloop.WakingChannel.new<ZkLiveUpdate>(64u64, .None)
+    let stop_flag = evloop.StopFlag.new()
+    let stats = ZkReaderStats.new()
+    let cfg = ServerConfig.default_with_dir(base_dir)
+    cfg.state_compressed = true
+
+    let th_opt = start_live_zk_reader_with_poll_ms(
+        cfg,
+        30u64,
+        stop_flag,
+        stores_cell,
+        hist_lock,
+        .Some(move live_rx),
+        upd_ch.sink(),
+        stats,
+    )
+    let .Some(th) = move th_opt else {
+        assert false
+        live_tx.release()
+        live_ch.release()
+        upd_ch.release()
+        stop_flag.release()
+        stats.release()
+        stores_cell.release()
+        std.sync.Shared.release_mutex(move hist_lock)
+        store.unpin_view(mut guard)
+        return
+    }
+
+    // Wait for HistoryStore backfill of slot 700_001 + tree refresh to complete.
+    let dl1 = std.sys.Clock.now() + 2_000_000_000u64
+    while (stats.snapshot().trees_observed < 1u64 || stats.snapshot().events_emitted < 1u64)
+        && std.sys.Clock.now() < dl1
+    {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    assert stats.snapshot().trees_observed >= 1u64
+    assert stats.snapshot().events_emitted >= 1u64
+
+    // 4. Push a real-time live block 700_002 that SPENDS leaf1_hash and CREATES compressed account #2!
+    let addr2 = zk_test_hash_n(802u32)
+    let c2 = compressed.CompressedContents {
+        owner,
+        lamports: 2_500_000u64,
+        address: .Some(addr2),
+        data: .None,
+    }
+    let leaf2_hash = compressed.compute_compressed_leaf_hash(c2, tree_key, 6u32, false) ?? [0u8; 32]
+    let invoke2_call = compressed.LightCall {
+        program: codec.Key { bytes: compressed.LIGHT_SYSTEM_PROGRAM_ID },
+        accounts: [],
+        data: build_test_light_invoke_ix_data([c2.duplicate()]),
+    }
+    let insert2_call = compressed.LightCall {
+        program: codec.Key { bytes: compressed.ACCOUNT_COMPRESSION_PROGRAM_ID },
+        accounts: [
+            codec.Key { bytes: compressed.LIGHT_TREE_AUTHORITY },
+            codec.Key { bytes: compressed.LIGHT_SYSTEM_PROGRAM_ID },
+            tree_key,
+        ],
+        data: build_test_insert_into_queues_data(
+            tree_key,
+            queue_key,
+            compressed.LIGHT_TREE_TYPE_STATE_V1,
+            11u64,
+            [(leaf2_hash, 6u32)],
+            [leaf1_hash],
+        ),
+    }
+    let _ = live_tx.send(ZkLiveBlockInput {
+        slot: 700_002u64,
+        txs: [
+            ZkLiveTxInput {
+                rank: 0u32,
+                signature: .Some(make_test_sig_fill(0xBBu8)),
+                raw_tx: [],
+                explicit_calls: [move invoke2_call, move insert2_call],
+                inner_instructions_json: .None,
+                exec_failed: false,
+            },
+        ],
+    })
+
+    let dl2 = std.sys.Clock.now() + 2_000_000_000u64
+    while stats.snapshot().events_emitted < 2u64 && std.sys.Clock.now() < dl2 {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    assert stats.snapshot().events_emitted >= 2u64
+
+    // 5. Apply all emitted ZkLiveUpdates onto a real compressed.ZkState and verify exact state!
+    let zk = compressed.ZkState.new()
+    let updates: Vec<ZkLiveUpdate> = []
+    let _ = upd_ch.drain(mut updates)
+    updates.drain_with { move u =>
+        apply_zk_live_update(mut zk, u)
+    }
+
+    assert zk.ready
+    assert zk.context_slot() >= 700_002u64
+
+    // Account #1 (from HistoryStore backfill) was created and then spent by live block 700_002!
+    assert zk.lookup_account_detail(.Some(leaf1_hash), .None) is .Spent { .. }
+    assert (try zk.get_compressed_account(.Some(leaf1_hash), .None)) is .Ok(.None)
+
+    // Account #2 (from live block 700_002) is live & queryable by both hash and address!
+    let look2_res = try zk.get_compressed_account(.Some(leaf2_hash), .None)
+    match look2_res {
+        .Ok(.Some(a)) => {
+            assert a.lamports == 2_500_000u64
+            assert a.owner == owner
+            assert a.leaf_index == 6u32
+            assert a.slot_created == 700_002u64
+        },
+        _ => assert false,
+    }
+    let look2_addr_res = try zk.get_compressed_account(.None, .Some(addr2))
+    assert look2_addr_res is .Ok(.Some(_))
+
+    // Malformed / oversized inner_instructions_json safely returns empty calls without crashing.
+    let bad_calls = parse_inner_instructions_calls("{{{not-json", [])
+    assert bad_calls.is_empty()
+
+    // 6. Stop cleanly within <= 1 s!
+    let t0 = std.sys.Clock.now()
+    stop_flag.trigger()
+    let scanned = std.sys.Thread.join(move th)
+    assert scanned >= 2u64
+    assert (std.sys.Clock.now().saturating_sub(t0)) / 1_000_000u64 < 1_000u64
+
+    live_tx.release()
+    live_ch.release()
+    upd_ch.release()
+    stop_flag.release()
+    stats.release()
+    stores_cell.release()
+    std.sync.Shared.release_mutex(move hist_lock)
+    store.unpin_view(mut guard)
+    }
+}
+
+// ============================================================================
+// Test 4: Disabled Configs Return `.None` Cleanly With Zero Threads Spawned
+// ============================================================================
+
+test "live_spec & live_zk: disabled config (empty spec path, STATE_COMPRESSED=0) returns None cleanly" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let base_dir = "/tmp/blood_m7_live_spec_disabled_t4"
+    let _ = try std.sys.Fs.remove_tree(base_dir)
+    std.sys.Fs.make_dir_all(base_dir)?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(base_dir)
+    }
+
+    let cfg = ServerConfig.default_with_dir(base_dir)
+    cfg.spec_ring_path = ""
+    cfg.state_compressed = false
+
+    let stop_flag = evloop.StopFlag.new()
+    defer stop_flag.release()
+    let spec_ch = evloop.WakingChannel.new<SpecLiveEvent>(8u64, .None)
+    defer spec_ch.release()
+    let spec_stats = SpecReaderStats.new()
+    defer spec_stats.release()
+    let spec_th = start_live_spec_reader(cfg, stop_flag, spec_ch.sink(), spec_stats)
+    match move spec_th {
+        .None => (),
+        .Some(t) => {
+            stop_flag.trigger()
+            let _ = std.sys.Thread.join(move t)
+            assert false
+        },
+    }
+
+    let store = accounts.AccountStore.open(std.path.join(base_dir, "accounts"))?
+    let idx = index.IndexStore.open(std.path.join(base_dir, "indexes"))?
+    let hist = history.HistoryStore.open(std.path.join(base_dir, "history"), 0u64)?
+    let (av, guard) = store.pin_view()
+    let iv = idx.snapshot_view()
+    let stores_cell = evloop.PublishedCell.new(StoreViews {
+        acct_view: move av,
+        idx_view: move iv,
+        lthash_hex: "",
+    })
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    let zk_ch = evloop.WakingChannel.new<ZkLiveUpdate>(8u64, .None)
+    let zk_stats = ZkReaderStats.new()
+
+    let zk_th = start_live_zk_reader(
+        cfg,
+        stop_flag,
+        stores_cell,
+        hist_lock,
+        .None,
+        zk_ch.sink(),
+        zk_stats,
+    )
+    match move zk_th {
+        .None => (),
+        .Some(t) => {
+            stop_flag.trigger()
+            let _ = std.sys.Thread.join(move t)
+            assert false
+        },
+    }
+
+    zk_ch.release()
+    zk_stats.release()
+    stores_cell.release()
+    std.sync.Shared.release_mutex(move hist_lock)
+    store.unpin_view(mut guard)
+    }
+}
+
+// ============================================================================
+// Helper: Build One Light Protocol History Block + Verified TxEffect
+// ============================================================================
+
+priv fn build_test_light_history_block_and_effect(
+    slot: u64,
+    parent_slot: u64,
+    block_height: u64,
+    sig_fill: u8,
+    bh_fill: u8,
+    leaf_index: u32,
+    seq_num: u64,
+    lamports: u64,
+    addr_seed: u32,
+    tree_key: codec.Key,
+    queue_key: codec.Key,
+) -> ([u8; 32], history.StoredBlockRecord, history.TxEffect) {
+    let owner = codec.Key { bytes: compressed.LIGHT_COMPRESSED_TOKEN_PROGRAM_ID }
+    let addr = zk_test_hash_n(addr_seed)
+    let contents = compressed.CompressedContents {
+        owner,
+        lamports,
+        address: .Some(addr),
+        data: .None,
+    }
+    let leaf_hash = compressed.compute_compressed_leaf_hash(contents, tree_key, leaf_index, false) ?? [0u8; 32]
+    let invoke_data = build_test_light_invoke_ix_data([contents.duplicate()])
+    let sig = make_test_sig_fill(sig_fill)
+    let payer = make_test_key_fill(0x14u8)
+    let bh = make_test_key_fill(bh_fill)
+    let raw_tx = build_test_legacy_light_tx(sig, payer, bh, invoke_data.view_of())
+
+    let insert_data = build_test_insert_into_queues_data(
+        tree_key,
+        queue_key,
+        compressed.LIGHT_TREE_TYPE_STATE_V1,
+        seq_num,
+        [(leaf_hash, leaf_index)],
+        [],
+    )
+    let insert_b58 = codec.base58_encode(insert_data.view_of())
+    let ac_prog_b58 = compressed.encode_bytes32_b58(compressed.ACCOUNT_COMPRESSION_PROGRAM_ID)
+    let auth_b58 = compressed.encode_bytes32_b58(compressed.LIGHT_TREE_AUTHORITY)
+    let lsys_b58 = compressed.encode_bytes32_b58(compressed.LIGHT_SYSTEM_PROGRAM_ID)
+    let tree_b58 = compressed.encode_key_b58(tree_key)
+    let inner_json = "[{\"index\":0,\"instructions\":[{\"programId\":\"${ac_prog_b58}\",\"accounts\":[\"${auth_b58}\",\"${lsys_b58}\",\"${tree_b58}\"],\"data\":\"${insert_b58}\"}]}]"
+
+    let blk = history.StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash: bh,
+        parent_blockhash: make_test_key_fill(bh_fill - 1u8),
+        block_time: .Some(1_798_600_000i64),
+        block_height,
+        total_tx_count: 1u32,
+        generation: 1u32,
+        txs: [
+            history.StoredTxRecord {
+                rank: 0u32,
+                signature: sig,
+                raw_tx: move raw_tx,
+                has_memo: false,
+            },
+        ],
+    }
+    let eff = history.TxEffect {
+        fee: 5_000u64,
+        err_json: .None,
+        pre_balances: [10_000_000u64, 1u64],
+        post_balances: [9_995_000u64, 1u64],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .Some(["Program success"]),
+        inner_instructions_json: .Some(move inner_json),
+        compute_units: .Some(50_000u64),
+        return_data_json: .None,
+        verified: true,
+    }
+    (leaf_hash, move blk, move eff)
+}
+
+// ============================================================================
+// Test 5: live_rx Higher Slot Must NOT Skip HistoryStore Backfill or Falsify SyncedRange
+// ============================================================================
+
+test "live_zk: live_rx at higher slot preserves HistoryStore backfill and contiguous SyncedRange" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let base_dir = "/tmp/blood_m7_live_zk_backfill_t5"
+    let _ = try std.sys.Fs.remove_tree(base_dir)
+    std.sys.Fs.make_dir_all(base_dir)?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(base_dir)
+    }
+
+    let store = accounts.AccountStore.open(std.path.join(base_dir, "accounts"))?
+    let idx = index.IndexStore.open(std.path.join(base_dir, "indexes"))?
+    let hist = history.HistoryStore.open(std.path.join(base_dir, "history"), 0u64)?
+
+    let tree_key = codec.Key { bytes: compressed.CANONICAL_V1_STATE_TREE_1 }
+    let queue_key = codec.Key { bytes: zk_test_hash_n(910u32) }
+    let tree_acct = build_test_v1_state_tree_account(zk_test_hash_n(911u32), 200u64)
+    let lt_snap = hash.LtHash.identity()
+    lt_snap.mix_in(hash.LtHash.hash_account(tree_key.bytes, tree_acct.owner.bytes, tree_acct.lamports, tree_acct.executable, tree_acct.data.view_of()))
+    store.write_base_shard(accounts.key_shard(tree_key), [(tree_key, move tree_acct)])?
+    store.commit_full_base(700_000u64, lt_snap)?
+
+    // Seed HistoryStore with earlier blocks 700_001 and 700_002 BEFORE starting zk-reader.
+    let lsys_key = codec.Key { bytes: compressed.LIGHT_SYSTEM_PROGRAM_ID }
+    let (leaf1, blk1, eff1) = build_test_light_history_block_and_effect(
+        700_001u64, 700_000u64, 1u64, 0x31u8, 0x41u8, 1u32, 1u64, 1_100_000u64, 921u32, tree_key, queue_key,
+    )
+    let (leaf2, blk2, eff2) = build_test_light_history_block_and_effect(
+        700_002u64, 700_001u64, 2u64, 0x32u8, 0x42u8, 2u32, 2u64, 2_200_000u64, 922u32, tree_key, queue_key,
+    )
+    hist.put_block(blk1, [(lsys_key, [0u32])])?
+    hist.put_effects(700_001u64, 0u32, eff1)?
+    hist.put_block(blk2, [(lsys_key, [0u32])])?
+    hist.put_effects(700_002u64, 0u32, eff2)?
+
+    let (av, guard) = store.pin_view()
+    let iv = idx.snapshot_view()
+    let stores_cell = evloop.PublishedCell.new(StoreViews {
+        acct_view: move av,
+        idx_view: move iv,
+        lthash_hex: "",
+    })
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+
+    let live_ch = std.sync.Channel.new<ZkLiveBlockInput>(16u64)
+    let live_tx = live_ch.sink()
+    let live_rx = live_ch.with_receiver { r => r.share() }
+    let upd_ch = evloop.WakingChannel.new<ZkLiveUpdate>(64u64, .None)
+    let stop_flag = evloop.StopFlag.new()
+    let stats = ZkReaderStats.new()
+
+    // Enqueue a higher live block (700_005) on `live_rx` BEFORE zk-reader runs backfill!
+    let owner = codec.Key { bytes: compressed.LIGHT_COMPRESSED_TOKEN_PROGRAM_ID }
+    let c5 = compressed.CompressedContents {
+        owner,
+        lamports: 5_500_000u64,
+        address: .Some(zk_test_hash_n(925u32)),
+        data: .None,
+    }
+    let leaf5 = compressed.compute_compressed_leaf_hash(c5, tree_key, 5u32, false) ?? [0u8; 32]
+    let invoke5 = compressed.LightCall {
+        program: lsys_key,
+        accounts: [],
+        data: build_test_light_invoke_ix_data([c5.duplicate()]),
+    }
+    let insert5 = compressed.LightCall {
+        program: codec.Key { bytes: compressed.ACCOUNT_COMPRESSION_PROGRAM_ID },
+        accounts: [
+            codec.Key { bytes: compressed.LIGHT_TREE_AUTHORITY },
+            lsys_key,
+            tree_key,
+        ],
+        data: build_test_insert_into_queues_data(
+            tree_key,
+            queue_key,
+            compressed.LIGHT_TREE_TYPE_STATE_V1,
+            5u64,
+            [(leaf5, 5u32)],
+            [],
+        ),
+    }
+    let _ = live_tx.send(ZkLiveBlockInput {
+        slot: 700_005u64,
+        txs: [
+            ZkLiveTxInput {
+                rank: 0u32,
+                signature: .Some(make_test_sig_fill(0x35u8)),
+                raw_tx: [],
+                explicit_calls: [move invoke5, move insert5],
+                inner_instructions_json: .None,
+                exec_failed: false,
+            },
+        ],
+    })
+
+    let cfg = ServerConfig.default_with_dir(base_dir)
+    cfg.state_compressed = true
+    let th_opt = start_live_zk_reader_with_poll_ms(
+        cfg,
+        20u64,
+        stop_flag,
+        stores_cell,
+        hist_lock,
+        .Some(move live_rx),
+        upd_ch.sink(),
+        stats,
+    )
+    let .Some(th) = move th_opt else {
+        assert false
+        live_tx.release()
+        live_ch.release()
+        upd_ch.release()
+        stop_flag.release()
+        stats.release()
+        stores_cell.release()
+        std.sync.Shared.release_mutex(move hist_lock)
+        store.unpin_view(mut guard)
+        return
+    }
+
+    // All 3 events must arrive: live 700_005 PLUS backfilled 700_001 and 700_002!
+    let dl1 = std.sys.Clock.now() + 2_000_000_000u64
+    while stats.snapshot().events_emitted < 3u64 && std.sys.Clock.now() < dl1 {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    assert stats.snapshot().events_emitted == 3u64
+
+    let zk = compressed.ZkState.new()
+    let ups1: Vec<ZkLiveUpdate> = []
+    let _ = upd_ch.drain(mut ups1)
+    let max_synced_1: u64 = 0u64
+    ups1.drain_with { move u =>
+        if u is .SyncedRange { from_slot, up_to_slot } {
+            assert from_slot == 700_001u64
+            assert up_to_slot > 0u64
+            assert up_to_slot <= 700_002u64 // NEVER falsely jumped to live slot 700_005!
+            if up_to_slot > max_synced_1 {
+                max_synced_1 = up_to_slot
+            }
+        }
+        apply_zk_live_update(mut zk, u)
+    }
+    assert max_synced_1 == 700_002u64
+
+    // Earlier HistoryStore slots 700_001 & 700_002 AND live slot 700_005 must all be ingested!
+    assert (try zk.get_compressed_account(.Some(leaf1), .None)) is .Ok(.Some(_))
+    assert (try zk.get_compressed_account(.Some(leaf2), .None)) is .Ok(.Some(_))
+    assert (try zk.get_compressed_account(.Some(leaf5), .None)) is .Ok(.Some(_))
+
+    // Now write HistoryStore slot 700_005 (same slot already processed via live_rx):
+    // contiguous backfill must reach 700_005, advance SyncedRange to 700_005, and NOT re-emit 700_005!
+    let (_, blk5_dup, eff5_dup) = build_test_light_history_block_and_effect(
+        700_005u64, 700_002u64, 5u64, 0x35u8, 0x45u8, 5u32, 5u64, 5_500_000u64, 925u32, tree_key, queue_key,
+    )
+    hist_lock.with_mutex { mut h =>
+        let _ = try h.put_block(blk5_dup, [(lsys_key, [0u32])])
+        let _ = try h.put_effects(700_005u64, 0u32, eff5_dup)
+    }
+
+    let max_synced_2: u64 = max_synced_1
+    let dl2 = std.sys.Clock.now() + 2_000_000_000u64
+    while max_synced_2 < 700_005u64 && std.sys.Clock.now() < dl2 {
+        let ups2: Vec<ZkLiveUpdate> = []
+        let _ = upd_ch.drain(mut ups2)
+        ups2.drain_with { move u =>
+            if u is .SyncedRange { from_slot, up_to_slot } {
+                assert from_slot == 700_001u64
+                if up_to_slot > max_synced_2 {
+                    max_synced_2 = up_to_slot
+                }
+            }
+            apply_zk_live_update(mut zk, u)
+        }
+        if max_synced_2 < 700_005u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    assert max_synced_2 == 700_005u64
+    assert stats.snapshot().events_emitted == 3u64 // live slot 700_005 was skipped by backfill without duplicate event!
+
+    let t0 = std.sys.Clock.now()
+    stop_flag.trigger()
+    let _ = std.sys.Thread.join(move th)
+    assert (std.sys.Clock.now().saturating_sub(t0)) / 1_000_000u64 < 1_000u64
+
+    live_tx.release()
+    live_ch.release()
+    upd_ch.release()
+    stop_flag.release()
+    stats.release()
+    stores_cell.release()
+    std.sync.Shared.release_mutex(move hist_lock)
+    store.unpin_view(mut guard)
+    }
+}
+
+// ============================================================================
+// Test 6: parse_inner_instructions_calls Rejects Oversized Base58 Data Pre-Decode
+// ============================================================================
+
+test "live_zk: parse_inner_instructions_calls rejects oversized Base58 data before base58_decode" {
+    provide { std.sys.Host } {
+    let ac_prog_b58 = compressed.encode_bytes32_b58(compressed.ACCOUNT_COMPRESSION_PROGRAM_ID)
+    let auth_b58 = compressed.encode_bytes32_b58(compressed.LIGHT_TREE_AUTHORITY)
+
+    // 1. Exact boundary + 1 (`14_337` chars) AND 65 KiB of `'2'` (would trigger O(N^2) CPU burn if decoded).
+    let over_boundary = "2".repeat(ZK_MAX_INNER_IX_DATA_B58 + 1u64)
+    let over_big = "2".repeat(65_536u64)
+    let json_boundary = "[{\"index\":0,\"instructions\":[{\"programId\":\"${ac_prog_b58}\",\"accounts\":[\"${auth_b58}\"],\"data\":\"${over_boundary}\"}]}]"
+    let json_big = "[{\"index\":0,\"instructions\":[{\"programId\":\"${ac_prog_b58}\",\"accounts\":[\"${auth_b58}\"],\"data\":\"${over_big}\"}]}]"
+
+    let t0 = std.sys.Clock.now()
+    let c_boundary = parse_inner_instructions_calls(json_boundary, [])
+    let c_big = parse_inner_instructions_calls(json_big, [])
+    let elapsed_ns = std.sys.Clock.now().saturating_sub(t0)
+
+    assert c_boundary.is_empty()
+    assert c_big.is_empty()
+    assert elapsed_ns < 50_000_000u64 // rejected pre-decode without entering O(N^2) base58_decode
+
+    // 2. Post-decode byte cap: `10_241` `'1'` chars (`<= 14_336` B58 len) decodes to `10_241` zero bytes (`> 10_240`).
+    let over_raw_bytes = "1".repeat(ZK_MAX_INNER_IX_DATA_BYTES + 1u64)
+    let json_over_raw = "[{\"index\":0,\"instructions\":[{\"programId\":\"${ac_prog_b58}\",\"accounts\":[\"${auth_b58}\"],\"data\":\"${over_raw_bytes}\"}]}]"
+    assert parse_inner_instructions_calls(json_over_raw, []).is_empty()
+
+    // 3. Valid sibling inner ix in the same group is still preserved when an oversized sibling is rejected.
+    let small_b58 = codec.base58_encode([1u8, 2u8, 3u8, 4u8])
+    let json_mixed = "[{\"index\":0,\"instructions\":[{\"programId\":\"${ac_prog_b58}\",\"accounts\":[\"${auth_b58}\"],\"data\":\"${over_boundary}\"},{\"programId\":\"${ac_prog_b58}\",\"accounts\":[\"${auth_b58}\"],\"data\":\"${small_b58}\"}]}]"
+    let mixed = parse_inner_instructions_calls(json_mixed, [])
+    assert mixed.len() == 1u64
+    assert mixed[0].1.data.len() == 4u64
+    }
+}
+
+// ============================================================================
+// Test 7: Recent Light Tx Missing TxEffect Is Deferred; Old Slots Advance Cleanly
+// ============================================================================
+
+test "live_zk: recent Light tx missing TxEffect is deferred until arrival and old slots advance" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let base_dir = "/tmp/blood_m7_live_zk_defer_t7"
+    let _ = try std.sys.Fs.remove_tree(base_dir)
+    std.sys.Fs.make_dir_all(base_dir)?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(base_dir)
+    }
+
+    let store = accounts.AccountStore.open(std.path.join(base_dir, "accounts"))?
+    let idx = index.IndexStore.open(std.path.join(base_dir, "indexes"))?
+    let hist = history.HistoryStore.open(std.path.join(base_dir, "history"), 0u64)?
+
+    let tree_key = codec.Key { bytes: compressed.CANONICAL_V1_STATE_TREE_1 }
+    let queue_key = codec.Key { bytes: zk_test_hash_n(940u32) }
+    let tree_acct = build_test_v1_state_tree_account(zk_test_hash_n(941u32), 300u64)
+    let lt_snap = hash.LtHash.identity()
+    lt_snap.mix_in(hash.LtHash.hash_account(tree_key.bytes, tree_acct.owner.bytes, tree_acct.lamports, tree_acct.executable, tree_acct.data.view_of()))
+    store.write_base_shard(accounts.key_shard(tree_key), [(tree_key, move tree_acct)])?
+    store.commit_full_base(710_000u64, lt_snap)?
+
+    let lsys_key = codec.Key { bytes: compressed.LIGHT_SYSTEM_PROGRAM_ID }
+    let (leaf_a, blk_a, eff_a) = build_test_light_history_block_and_effect(
+        710_001u64, 710_000u64, 1u64, 0x51u8, 0x61u8, 1u32, 1u64, 3_000_000u64, 951u32, tree_key, queue_key,
+    )
+    let (leaf_b, blk_b, eff_b) = build_test_light_history_block_and_effect(
+        710_002u64, 710_001u64, 2u64, 0x52u8, 0x62u8, 2u32, 2u64, 4_000_000u64, 952u32, tree_key, queue_key,
+    )
+
+    // Seed slot 710_001 WITH TxEffect, and recent slot 710_002 WITHOUT TxEffect yet!
+    hist.put_block(blk_a, [(lsys_key, [0u32])])?
+    hist.put_effects(710_001u64, 0u32, eff_a)?
+    hist.put_block(blk_b, [(lsys_key, [0u32])])?
+
+    let (av, guard) = store.pin_view()
+    let iv = idx.snapshot_view()
+    let stores_cell = evloop.PublishedCell.new(StoreViews {
+        acct_view: move av,
+        idx_view: move iv,
+        lthash_hex: "",
+    })
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    let upd_ch = evloop.WakingChannel.new<ZkLiveUpdate>(64u64, .None)
+    let stop_flag = evloop.StopFlag.new()
+    let stats = ZkReaderStats.new()
+
+    let cfg = ServerConfig.default_with_dir(base_dir)
+    cfg.state_compressed = true
+    let th_opt = start_live_zk_reader_with_poll_ms(
+        cfg,
+        15u64,
+        stop_flag,
+        stores_cell,
+        hist_lock,
+        .None,
+        upd_ch.sink(),
+        stats,
+    )
+    let .Some(th) = move th_opt else {
+        assert false
+        upd_ch.release()
+        stop_flag.release()
+        stats.release()
+        stores_cell.release()
+        std.sync.Shared.release_mutex(move hist_lock)
+        store.unpin_view(mut guard)
+        return
+    }
+
+    // Let reader run several rounds while 710_002 still lacks TxEffect.
+    let dl1 = std.sys.Clock.now() + 2_000_000_000u64
+    while (stats.snapshot().rounds < 4u64 || stats.snapshot().events_emitted < 1u64)
+        && std.sys.Clock.now() < dl1
+    {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    std.sys.Clock.sleep(std.time.millis(40i64))
+
+    let zk = compressed.ZkState.new()
+    let ups1: Vec<ZkLiveUpdate> = []
+    let _ = upd_ch.drain(mut ups1)
+    let max_synced: u64 = 0u64
+    ups1.drain_with { move u =>
+        if u is .SyncedRange { up_to_slot, .. } {
+            if up_to_slot > max_synced {
+                max_synced = up_to_slot
+            }
+        }
+        apply_zk_live_update(mut zk, u)
+    }
+
+    // Slot 710_001 ingested, slot 710_002 strictly deferred (NO unverified events, SyncedRange capped at 710_001)!
+    assert stats.snapshot().events_emitted == 1u64
+    assert max_synced == 710_001u64
+    assert (try zk.get_compressed_account(.Some(leaf_a), .None)) is .Ok(.Some(_))
+    assert (try zk.get_compressed_account(.Some(leaf_b), .None)) is .Ok(.None)
+
+    // Now deliver TxEffect for slot 710_002 -> reader must process 710_002 and advance SyncedRange!
+    hist_lock.with_mutex { mut h =>
+        let _ = try h.put_effects(710_002u64, 0u32, eff_b)
+    }
+
+    let dl2 = std.sys.Clock.now() + 2_000_000_000u64
+    while (stats.snapshot().events_emitted < 2u64 || max_synced < 710_002u64)
+        && std.sys.Clock.now() < dl2
+    {
+        let ups2: Vec<ZkLiveUpdate> = []
+        let _ = upd_ch.drain(mut ups2)
+        ups2.drain_with { move u =>
+            if u is .SyncedRange { up_to_slot, .. } {
+                if up_to_slot > max_synced {
+                    max_synced = up_to_slot
+                }
+            }
+            apply_zk_live_update(mut zk, u)
+        }
+        if stats.snapshot().events_emitted < 2u64 || max_synced < 710_002u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    assert stats.snapshot().events_emitted == 2u64
+    assert max_synced == 710_002u64
+    assert (try zk.get_compressed_account(.Some(leaf_b), .None)) is .Ok(.Some(_))
+
+    // Part B: An old/pruned slot beyond `ZK_TOLD_WITHIN_SLOTS` with missing TxEffect advances cleanly
+    // without stalling and without emitting unverified events.
+    let (_, blk_old_missing, _) = build_test_light_history_block_and_effect(
+        710_003u64, 710_002u64, 3u64, 0x53u8, 0x63u8, 3u32, 3u64, 5_000_000u64, 953u32, tree_key, queue_key,
+    )
+    let far_tip_slot = 710_003u64 + ZK_TOLD_WITHIN_SLOTS + 10u64
+    let blk_far_tip = history.StoredBlockRecord {
+        slot: far_tip_slot,
+        parent_slot: 710_003u64,
+        blockhash: make_test_key_fill(0x69u8),
+        parent_blockhash: make_test_key_fill(0x63u8),
+        block_time: .Some(1_798_601_000i64),
+        block_height: 4u64,
+        total_tx_count: 0u32,
+        generation: 1u32,
+        txs: [],
+    }
+    hist_lock.with_mutex { mut h =>
+        let _ = try h.put_block(blk_old_missing, [(lsys_key, [0u32])])
+        let _ = try h.put_block(blk_far_tip, [])
+    }
+
+    let dl3 = std.sys.Clock.now() + 2_000_000_000u64
+    while max_synced < far_tip_slot && std.sys.Clock.now() < dl3 {
+        let ups3: Vec<ZkLiveUpdate> = []
+        let _ = upd_ch.drain(mut ups3)
+        ups3.drain_with { move u =>
+            if u is .SyncedRange { up_to_slot, .. } {
+                if up_to_slot > max_synced {
+                    max_synced = up_to_slot
+                }
+            }
+            apply_zk_live_update(mut zk, u)
+        }
+        if max_synced < far_tip_slot {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    assert max_synced == far_tip_slot
+    assert stats.snapshot().events_emitted == 2u64 // no unverified event emitted for missing-effect 710_003
+
+    let t0 = std.sys.Clock.now()
+    stop_flag.trigger()
+    let _ = std.sys.Thread.join(move th)
+    assert (std.sys.Clock.now().saturating_sub(t0)) / 1_000_000u64 < 1_000u64
+
+    upd_ch.release()
+    stop_flag.release()
+    stats.release()
+    stores_cell.release()
+    std.sync.Shared.release_mutex(move hist_lock)
+    store.unpin_view(mut guard)
+    }
+}
+
+// ============================================================================
+// Test 8: v0 ALT Resolution Checks acct_view First and Falls Back to get_closed_alt on Miss
+// ============================================================================
+
+test "live_zk: resolve_tx_all_keys_view checks acct_view first and falls back to get_closed_alt on miss" {
+    provide { std.sys.Host } {
+    let base_dir = "/tmp/blood_m7_live_zk_alt_t8"
+    let _ = try std.sys.Fs.remove_tree(base_dir)
+    std.sys.Fs.make_dir_all(base_dir)?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(base_dir)
+    }
+
+    let store = accounts.AccountStore.open(std.path.join(base_dir, "accounts"))?
+    let hist = history.HistoryStore.open(std.path.join(base_dir, "history"), 0u64)?
+
+    // ALT 1: active in AccountStore (AND has a different stale entry in closed_alts -> acct_view MUST win!).
+    let alt_live_key = make_test_key_fill(0xA1u8)
+    let live_entry_0 = make_test_key_fill(0xE1u8)
+    let live_entry_1 = make_test_key_fill(0xE2u8)
+    let stale_closed_entry = make_test_key_fill(0xEEu8)
+    let alt_data: Vec<u8> = std.Vec.zeroed_u8(56u64 + 64u64)
+    zk_put_slice(mut alt_data, 56u64, live_entry_0.bytes)
+    zk_put_slice(mut alt_data, 88u64, live_entry_1.bytes)
+    let alt_acct = codec.StoredAccount {
+        lamports: 1_000_000u64,
+        data: move alt_data,
+        owner: codec.ALT_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0u64,
+    }
+    let lt = hash.LtHash.identity()
+    lt.mix_in(hash.LtHash.hash_account(alt_live_key.bytes, alt_acct.owner.bytes, alt_acct.lamports, alt_acct.executable, alt_acct.data.view_of()))
+    store.write_base_shard(accounts.key_shard(alt_live_key), [(alt_live_key, move alt_acct)])?
+    store.commit_full_base(720_000u64, lt)?
+    hist.save_closed_alt(alt_live_key, [stale_closed_entry, stale_closed_entry])?
+
+    // ALT 2: absent in AccountStore, present ONLY in HistoryStore closed_alts -> on-miss fallback!
+    let alt_closed_key = make_test_key_fill(0xA2u8)
+    let closed_entry_0 = make_test_key_fill(0xC1u8)
+    hist.save_closed_alt(alt_closed_key, [closed_entry_0])?
+
+    let static_key = make_test_key_fill(0x01u8)
+    let ptx = codec.ParsedTx {
+        version: 0u8,
+        signatures: [make_test_sig_fill(0x77u8)],
+        num_required_signatures: 1u8,
+        num_readonly_signed: 0u8,
+        num_readonly_unsigned: 0u8,
+        account_keys: [static_key],
+        recent_blockhash: make_test_key_fill(0x02u8),
+        instructions: [],
+        address_table_lookups: [
+            codec.AddressTableLookup {
+                account_key: alt_live_key,
+                writable_indexes: [0u8],
+                readonly_indexes: [1u8],
+            },
+            codec.AddressTableLookup {
+                account_key: alt_closed_key,
+                writable_indexes: [],
+                readonly_indexes: [0u8],
+            },
+        ],
+        raw_len: 128u64,
+    }
+
+    let (av, guard) = store.pin_view()
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    let (resolved, ok) = resolve_tx_all_keys_view(ptx, av, hist_lock)
+    assert ok
+    assert resolved.len() == 4u64
+    assert resolved[0] == static_key
+    assert resolved[1] == live_entry_0   // resolved from acct_view first, NOT stale closed_alts!
+    assert resolved[2] == live_entry_1   // resolved from acct_view first!
+    assert resolved[3] == closed_entry_0 // resolved via on-miss get_closed_alt fallback!
+
+    std.sync.Shared.release_mutex(move hist_lock)
+    store.unpin_view(mut guard)
+    }
+}
+
+// ============================================================================
+// Test 9: `zk_cursor.bin` & `zk_events.bin` Codec Roundtrip & Strict Corruption Rejection
+// ============================================================================
+
+priv fn zk_test_recompute_tail_crc(mut buf: Vec<u8>) {
+    let body_len = buf.len() - 4u64
+    let crc = hash.crc32c(buf[0u64..body_len])
+    buf[body_len] = (crc & 0xffu32).to_u8()
+    buf[body_len + 1u64] = ((crc >> 8u32) & 0xffu32).to_u8()
+    buf[body_len + 2u64] = ((crc >> 16u32) & 0xffu32).to_u8()
+    buf[body_len + 3u64] = ((crc >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn zk_test_put_u32_le(mut buf: Vec<u8>, at: u64, v: u32) {
+    buf[at] = (v & 0xffu32).to_u8()
+    buf[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[at + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn zk_test_assert_journal_eq(a: [ZkJournalSlotEntry], b: [ZkJournalSlotEntry]) {
+    assert a.len() == b.len()
+    for si in 0u64..a.len() {
+        assert a[si].slot == b[si].slot
+        assert a[si].tx_events.len() == b[si].tx_events.len()
+        for ti in 0u64..a[si].tx_events.len() {
+            let ta = a[si].tx_events[ti]
+            let tb = b[si].tx_events[ti]
+            assert ta.tx_place == tb.tx_place
+            assert ta.signature == tb.signature
+            assert ta.events.made.len() == tb.events.made.len()
+            for mi in 0u64..ta.events.made.len() {
+                let ma = ta.events.made[mi]
+                let mb = tb.events.made[mi]
+                assert ma.hash == mb.hash
+                assert ma.leaf == mb.leaf
+                assert ma.tree == mb.tree
+                assert ma.queue == mb.queue
+                assert ma.seq == mb.seq
+                assert ma.contents.owner == mb.contents.owner
+                assert ma.contents.lamports == mb.contents.lamports
+                assert ma.contents.address == mb.contents.address
+                match (ma.contents.data, mb.contents.data) {
+                    (.Some(da), .Some(db)) => {
+                        assert da.discriminator == db.discriminator
+                        assert da.hash == db.hash
+                        assert da.bytes.len() == db.bytes.len()
+                        for bi in 0u64..da.bytes.len() {
+                            assert da.bytes[bi] == db.bytes[bi]
+                        }
+                    },
+                    (.None, .None) => (),
+                    _ => assert false,
+                }
+            }
+            assert ta.events.spent.len() == tb.events.spent.len()
+            for spi in 0u64..ta.events.spent.len() {
+                assert ta.events.spent[spi] == tb.events.spent[spi]
+            }
+        }
+    }
+}
+
+test "live_zk: zk_cursor.bin and zk_events.bin encode/decode roundtrip and strict corruption rejection" {
+    provide { std.sys.Host } {
+    let base_dir = "/tmp/blood_m7_live_zk_cursor_codec_t9"
+    let _ = try std.sys.Fs.remove_tree(base_dir)
+    std.sys.Fs.make_dir_all(base_dir)?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(base_dir)
+    }
+
+    // --- Part A: ZkCursor (`BZKC` v2, 80 bytes) ---
+    let bh = make_test_key_fill(0x5Au8)
+    let orig = ZkCursor {
+        hist_scanned_slot: 488_226_115u64,
+        synced_from_slot: 488_200_000u64,
+        anchor_slot: 488_226_114u64,
+        anchor_blockhash: bh,
+        journal_len: 1_024u64,
+        journal_crc32c: 0xDEAD_BEEFu32,
+    }
+    let raw = encode_zk_cursor(orig)
+    assert raw.len() == ZK_CURSOR_BYTES
+    assert ZK_CURSOR_BYTES == 80u64
+    assert raw[0] == ZK_CURSOR_MAGIC[0]
+    assert raw[1] == ZK_CURSOR_MAGIC[1]
+    assert raw[2] == ZK_CURSOR_MAGIC[2]
+    assert raw[3] == ZK_CURSOR_MAGIC[3]
+    assert decode_zk_cursor(raw.view_of()) == .Some(orig)
+
+    // Bad CRC (corrupted payload byte and corrupted CRC byte).
+    let bad_crc_body = raw.view_of().to_vec()
+    bad_crc_body[10] = bad_crc_body[10] ^ 0x01u8
+    assert decode_zk_cursor(bad_crc_body.view_of()) is .None
+
+    let bad_crc_tail = raw.view_of().to_vec()
+    bad_crc_tail[79] = bad_crc_tail[79] ^ 0x80u8
+    assert decode_zk_cursor(bad_crc_tail.view_of()) is .None
+
+    // Bad magic (even with a recomputed valid CRC).
+    let bad_magic = raw.view_of().to_vec()
+    bad_magic[0] = 0x58u8 // 'X'
+    zk_test_recompute_tail_crc(mut bad_magic)
+    assert decode_zk_cursor(bad_magic.view_of()) is .None
+
+    // Unsupported versions (legacy v1 and future v3, even with recomputed valid CRC).
+    let old_ver = raw.view_of().to_vec()
+    zk_test_put_u32_le(mut old_ver, 4u64, 1u32)
+    zk_test_recompute_tail_crc(mut old_ver)
+    assert decode_zk_cursor(old_ver.view_of()) is .None
+
+    let new_ver = raw.view_of().to_vec()
+    zk_test_put_u32_le(mut new_ver, 4u64, 3u32)
+    zk_test_recompute_tail_crc(mut new_ver)
+    assert decode_zk_cursor(new_ver.view_of()) is .None
+
+    // Truncated and oversized payloads rejected.
+    assert decode_zk_cursor([]) is .None
+    assert decode_zk_cursor(raw[0u64..28u64]) is .None
+    assert decode_zk_cursor(raw[0u64..60u64]) is .None
+    assert decode_zk_cursor(raw[0u64..79u64]) is .None
+    let oversized = raw.view_of().to_vec()
+    oversized.push(0u8)
+    assert decode_zk_cursor(oversized.view_of()) is .None
+
+    // Empty state_dir is a clean no-op.
+    assert !save_zk_cursor_file("", orig)
+    assert load_zk_cursor_file("") is .None
+
+    // Atomic file save + load roundtrip.
+    assert save_zk_cursor_file(base_dir, orig)
+    assert load_zk_cursor_file(base_dir) == .Some(orig)
+
+    // Disk corruption checks (bad CRC, truncated, oversized, non-regular dir) degrade to `.None`.
+    let cpath = std.path.join(base_dir, ZK_CURSOR_FILE)
+    std.sys.Fs.write(cpath, bad_crc_body)?
+    assert load_zk_cursor_file(base_dir) is .None
+
+    std.sys.Fs.write(cpath, raw[0u64..30u64].to_vec())?
+    assert load_zk_cursor_file(base_dir) is .None
+
+    std.sys.Fs.write(cpath, oversized)?
+    assert load_zk_cursor_file(base_dir) is .None
+
+    std.sys.Fs.remove(cpath)?
+    std.sys.Fs.make_dir_all(cpath)?
+    assert load_zk_cursor_file(base_dir) is .None
+    std.sys.Fs.remove_tree(cpath)?
+
+    // --- Part B: Companion Light Event Journal (`zk_events.bin`, `BZKE` v1) ---
+    let empty_j = encode_zk_journal([])
+    assert empty_j.len() == ZK_JOURNAL_MIN_BYTES
+    assert ZK_JOURNAL_MIN_BYTES == 16u64
+    match decode_zk_journal(empty_j.view_of()) {
+        .Some(dec_empty) => assert dec_empty.is_empty(),
+        .None => assert false,
+    }
+
+    let tree_k = codec.Key { bytes: compressed.CANONICAL_V1_STATE_TREE_1 }
+    let queue_k = make_test_key_fill(0x99u8)
+    let owner_k = codec.Key { bytes: compressed.LIGHT_COMPRESSED_TOKEN_PROGRAM_ID }
+    let sample_entries: Vec<ZkJournalSlotEntry> = [
+        ZkJournalSlotEntry {
+            slot: 105u64,
+            tx_events: [
+                ZkJournalTxEvent {
+                    tx_place: 3u32,
+                    signature: .Some(make_test_sig_fill(0xA5u8)),
+                    events: compressed.LightEvents {
+                        made: [
+                            compressed.MadeAccount {
+                                contents: compressed.CompressedContents {
+                                    owner: owner_k,
+                                    lamports: 1_500_000u64,
+                                    address: .Some(zk_test_hash_n(11u32)),
+                                    data: .Some(compressed.CompressedAccountData {
+                                        discriminator: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8],
+                                        bytes: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8],
+                                        hash: zk_test_hash_n(12u32),
+                                    }),
+                                },
+                                hash: zk_test_hash_n(13u32),
+                                leaf: 10u32,
+                                tree: tree_k,
+                                queue: .Some(queue_k),
+                                seq: .Some(42u64),
+                            },
+                        ],
+                        spent: [zk_test_hash_n(14u32)],
+                    },
+                },
+            ],
+        },
+        ZkJournalSlotEntry {
+            slot: 117u64,
+            tx_events: [
+                ZkJournalTxEvent {
+                    tx_place: 0u32,
+                    signature: .None,
+                    events: compressed.LightEvents {
+                        made: [
+                            compressed.MadeAccount {
+                                contents: compressed.CompressedContents {
+                                    owner: owner_k,
+                                    lamports: 0u64,
+                                    address: .None,
+                                    data: .None,
+                                },
+                                hash: zk_test_hash_n(15u32),
+                                leaf: 11u32,
+                                tree: tree_k,
+                                queue: .None,
+                                seq: .None,
+                            },
+                        ],
+                        spent: [zk_test_hash_n(16u32), zk_test_hash_n(17u32)],
+                    },
+                },
+            ],
+        },
+    ]
+
+    let jraw = encode_zk_journal(sample_entries.view_of())
+    assert jraw.len() > ZK_JOURNAL_MIN_BYTES
+    match decode_zk_journal(jraw.view_of()) {
+        .Some(decoded) => zk_test_assert_journal_eq(sample_entries.view_of(), decoded.view_of()),
+        .None => assert false,
+    }
+
+    // Strict journal decode rejection: empty, truncated, bad CRC, bad magic, bad version, trailing byte.
+    assert decode_zk_journal([]) is .None
+    assert decode_zk_journal(jraw[0u64..15u64]) is .None
+    assert decode_zk_journal(jraw[0u64..(jraw.len() - 1u64)]) is .None
+
+    let j_bad_crc = jraw.view_of().to_vec()
+    j_bad_crc[12] = j_bad_crc[12] ^ 0x01u8
+    assert decode_zk_journal(j_bad_crc.view_of()) is .None
+
+    let j_bad_magic = jraw.view_of().to_vec()
+    j_bad_magic[0] = 0x5Au8
+    zk_test_recompute_tail_crc(mut j_bad_magic)
+    assert decode_zk_journal(j_bad_magic.view_of()) is .None
+
+    let j_bad_ver = jraw.view_of().to_vec()
+    zk_test_put_u32_le(mut j_bad_ver, 4u64, 2u32)
+    zk_test_recompute_tail_crc(mut j_bad_ver)
+    assert decode_zk_journal(j_bad_ver.view_of()) is .None
+
+    // Trailing garbage byte with recomputed CRC must be rejected.
+    let j_trailing = jraw[0u64..(jraw.len() - 4u64)].to_vec()
+    j_trailing.push(0u8)
+    for _ in 0u64..4u64 { j_trailing.push(0u8) }
+    zk_test_recompute_tail_crc(mut j_trailing)
+    assert decode_zk_journal(j_trailing.view_of()) is .None
+
+    // Truncated body with recomputed valid CRC must be rejected cleanly.
+    let j_trunc_valid_crc = jraw[0u64..32u64].to_vec()
+    zk_test_recompute_tail_crc(mut j_trunc_valid_crc)
+    assert decode_zk_journal(j_trunc_valid_crc.view_of()) is .None
+
+    // Pre-allocation OOM bombs: bogus huge slot_count / tx_count / made_count / spent_count / data_len
+    // (all with valid CRC!) must fail cleanly before allocating.
+    let j_huge_slots = empty_j.view_of().to_vec()
+    zk_test_put_u32_le(mut j_huge_slots, 8u64, 0xffff_ffffu32)
+    zk_test_recompute_tail_crc(mut j_huge_slots)
+    assert decode_zk_journal(j_huge_slots.view_of()) is .None
+
+    let j_huge_txs = jraw.view_of().to_vec()
+    zk_test_put_u32_le(mut j_huge_txs, 20u64, 0xffff_ffffu32) // slot 0 tx_count at offset 12+8=20
+    zk_test_recompute_tail_crc(mut j_huge_txs)
+    assert decode_zk_journal(j_huge_txs.view_of()) is .None
+
+    let j_huge_made = jraw.view_of().to_vec()
+    zk_test_put_u32_le(mut j_huge_made, 93u64, 0xffff_ffffu32) // tx 0: 24 + 4(tx_place) + 1(flag) + 64(sig) = 93
+    zk_test_recompute_tail_crc(mut j_huge_made)
+    assert decode_zk_journal(j_huge_made.view_of()) is .None
+
+    // Bogus huge data_len (offset: 93 + 4(made_count) + 32(owner)+8(lamports)+32(hash)+4(leaf)+32(tree) + 1(has_addr)+32(addr) + 1(has_data)+8(disc) = 247)
+    let j_huge_data = jraw.view_of().to_vec()
+    zk_test_put_u32_le(mut j_huge_data, 247u64, 0xffff_ffffu32)
+    zk_test_recompute_tail_crc(mut j_huge_data)
+    assert decode_zk_journal(j_huge_data.view_of()) is .None
+
+    // Bogus huge spent_count (offset: 247 + 4(dlen)+4(bytes)+32(dhash) + 1(has_q)+32(q) + 1(has_seq)+8(seq) = 329)
+    let j_huge_spent = jraw.view_of().to_vec()
+    zk_test_put_u32_le(mut j_huge_spent, 329u64, 0xffff_ffffu32)
+    zk_test_recompute_tail_crc(mut j_huge_spent)
+    assert decode_zk_journal(j_huge_spent.view_of()) is .None
+
+    // Invalid boolean flag byte (`has_sig = 2`) with valid CRC rejected.
+    let j_bad_flag = jraw.view_of().to_vec()
+    j_bad_flag[28] = 2u8 // offset 24 + 4(tx_place) = 28
+    zk_test_recompute_tail_crc(mut j_bad_flag)
+    assert decode_zk_journal(j_bad_flag.view_of()) is .None
+
+    // File I/O roundtrip + CRC/length/kind enforcement.
+    assert save_zk_journal_file("", sample_entries.view_of()) is .None
+    assert load_zk_journal_file("", 16u64, 0u32) is .None
+
+    let (jlen, jcrc) = match save_zk_journal_file(base_dir, sample_entries.view_of()) {
+        .Some(pair) => pair,
+        .None => { assert false; return },
+    }
+    assert jlen == jraw.len()
+    assert jcrc == hash.crc32c(jraw.view_of())
+    match load_zk_journal_file(base_dir, jlen, jcrc) {
+        .Some(loaded_j) => zk_test_assert_journal_eq(sample_entries.view_of(), loaded_j.view_of()),
+        .None => assert false,
+    }
+
+    // Mismatched expected_len, mismatched expected_crc, oversized cap, disk corruption, and non-regular file.
+    assert load_zk_journal_file(base_dir, jlen - 1u64, jcrc) is .None
+    assert load_zk_journal_file(base_dir, jlen + 1u64, jcrc) is .None
+    assert load_zk_journal_file(base_dir, ZK_JOURNAL_MAX_BYTES + 1u64, jcrc) is .None
+    assert load_zk_journal_file(base_dir, jlen, jcrc ^ 1u32) is .None
+
+    let jpath = std.path.join(base_dir, ZK_JOURNAL_FILE)
+    std.sys.Fs.write(jpath, j_bad_crc)?
+    assert load_zk_journal_file(base_dir, jlen, jcrc) is .None
+
+    std.sys.Fs.remove(jpath)?
+    std.sys.Fs.make_dir_all(jpath)?
+    assert load_zk_journal_file(base_dir, jlen, jcrc) is .None
+    }
+}
+
+// ============================================================================
+// Test 10: End-to-End `zk-reader` Durable Replay (Accounts + Merkle Proofs),
+//          Stale/Fork/Corrupt-Journal Resets & Empty State Dir No-Op
+// ============================================================================
+
+priv fn zk_test_make_plain_block(slot: u64, parent_slot: u64, height: u64, bh: codec.Key, pbh: codec.Key) -> history.StoredBlockRecord {
+    history.StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash: bh,
+        parent_blockhash: pbh,
+        block_time: .Some(1_798_600_000i64 + slot.to_i64()),
+        block_height: height,
+        total_tx_count: 0u32,
+        generation: 1u32,
+        txs: [],
+    }
+}
+
+test "live_zk: persistent zk_cursor.bin + zk_events.bin replays compressed accounts and Merkle proofs across restart" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let base_dir = "/tmp/blood_m7_live_zk_cursor_restart_t10"
+    let _ = try std.sys.Fs.remove_tree(base_dir)
+    std.sys.Fs.make_dir_all(base_dir)?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(base_dir)
+    }
+
+    let store = accounts.AccountStore.open(std.path.join(base_dir, "accounts"))?
+    let idx = index.IndexStore.open(std.path.join(base_dir, "indexes"))?
+    let hist = history.HistoryStore.open(std.path.join(base_dir, "history"), 0u64)?
+
+    // Seed on-chain Light V1 tree account so `refresh_canonical_trees_offlock` observes it.
+    let tree_key = codec.Key { bytes: compressed.CANONICAL_V1_STATE_TREE_1 }
+    let queue_key = codec.Key { bytes: zk_test_hash_n(960u32) }
+    let tree_acct = build_test_v1_state_tree_account(zk_test_hash_n(961u32), 500u64)
+    let lt = hash.LtHash.identity()
+    lt.mix_in(hash.LtHash.hash_account(tree_key.bytes, tree_acct.owner.bytes, tree_acct.lamports, tree_acct.executable, tree_acct.data.view_of()))
+    store.write_base_shard(accounts.key_shard(tree_key), [(tree_key, move tree_acct)])?
+    store.commit_full_base(99u64, lt)?
+
+    // Populate blocks 100..=115 (16 blocks, including a real Light tx + effect at slot 105).
+    let lsys_key = codec.Key { bytes: compressed.LIGHT_SYSTEM_PROGRAM_ID }
+    let bh_115 = make_test_key_fill(0x73u8)
+    let leaf_105: [u8; 32] = [0u8; 32]
+    let addr_105 = zk_test_hash_n(965u32)
+    for s in 100u64..116u64 {
+        let tag = (s & 0xffu64).to_u8()
+        if s == 105u64 {
+            let (lh, blk_light, eff_light) = build_test_light_history_block_and_effect(
+                105u64, 104u64, 6u64, 0xA5u8, tag, 10u32, 10u64, 1_500_000u64, 965u32, tree_key, queue_key,
+            )
+            leaf_105 = lh
+            hist.put_block(blk_light, [(lsys_key, [0u32])])?
+            hist.put_effects(105u64, 0u32, eff_light)?
+        } else {
+            let bh = if s == 115u64 { bh_115 } else { make_test_key_fill(tag) }
+            let pbh = make_test_key_fill(((s - 1u64) & 0xffu64).to_u8())
+            hist.put_block(zk_test_make_plain_block(s, s - 1u64, s - 99u64, bh, pbh), [])?
+        }
+    }
+    assert leaf_105 != [0u8; 32]
+
+    let (av, guard) = store.pin_view()
+    defer store.unpin_view(mut guard)
+    let iv = idx.snapshot_view()
+    let stores_cell = evloop.PublishedCell.new(StoreViews {
+        acct_view: move av,
+        idx_view: move iv,
+        lthash_hex: "",
+    })
+    defer stores_cell.release()
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    defer std.sync.Shared.release_mutex(move hist_lock)
+
+    let cfg = ServerConfig.default_with_dir(base_dir)
+    cfg.state_compressed = true
+
+    // --- Session 1: scan blocks 100..=115, stop cleanly <= 1 s, verify zk_cursor.bin + zk_events.bin ---
+    let stop1 = evloop.StopFlag.new()
+    defer stop1.release()
+    let upd_ch1 = evloop.WakingChannel.new<ZkLiveUpdate>(64u64, .None)
+    defer upd_ch1.release()
+    let stats1 = ZkReaderStats.new()
+    defer stats1.release()
+    let th1_opt = start_live_zk_reader(cfg, stop1, stores_cell, hist_lock, .None, upd_ch1.sink(), stats1)
+    let th1 = match move th1_opt {
+        .Some(t) => move t,
+        .None => { assert false; return },
+    }
+
+    let zk1 = compressed.ZkState.new()
+    let _ = try zk1.register_tree(tree_key, compressed.DEFAULT_MERKLE_HEIGHT)
+    let max_synced1: u64 = 0u64
+    let dl1 = std.sys.Clock.now() + 2_000_000_000u64
+    while max_synced1 < 115u64 && std.sys.Clock.now() < dl1 {
+        let ups: Vec<ZkLiveUpdate> = []
+        let _ = upd_ch1.drain(mut ups)
+        ups.drain_with { move u =>
+            if u is .SyncedRange { up_to_slot, .. } {
+                if up_to_slot > max_synced1 { max_synced1 = up_to_slot }
+            }
+            apply_zk_live_update(mut zk1, u)
+        }
+        if max_synced1 < 115u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    assert max_synced1 == 115u64
+    assert (try zk1.get_compressed_account(.Some(leaf_105), .None)) is .Ok(.Some(_))
+
+    let t0 = std.sys.Clock.now()
+    stop1.trigger()
+    let scanned1 = std.sys.Thread.join(move th1)
+    assert (std.sys.Clock.now().saturating_sub(t0)) / 1_000_000u64 < 1_000u64
+    assert scanned1 == 16u64
+    assert stats1.snapshot().blocks_scanned == 16u64
+    assert stats1.snapshot().events_emitted == 1u64
+
+    let saved1_opt = load_zk_cursor_file(base_dir)
+    let saved1_jlen: u64 = 0u64
+    let saved1_jcrc: u32 = 0u32
+    match saved1_opt {
+        .Some(c) => {
+            assert c.hist_scanned_slot == 115u64
+            assert c.synced_from_slot == 100u64
+            assert c.anchor_slot == 115u64
+            assert c.anchor_blockhash == bh_115
+            assert c.journal_len >= ZK_JOURNAL_MIN_BYTES
+            saved1_jlen = c.journal_len
+            saved1_jcrc = c.journal_crc32c
+        },
+        .None => assert false,
+    }
+    match load_zk_journal_file(base_dir, saved1_jlen, saved1_jcrc) {
+        .Some(js1) => {
+            assert js1.len() == 1u64
+            assert js1[0].slot == 105u64
+            assert js1[0].tx_events.len() == 1u64
+        },
+        .None => assert false,
+    }
+
+    // --- Session 2: append 116..=118 (Light tx at 117), restart into BRAND-NEW empty ZkState! ---
+    // Must scan ONLY 3 new blocks (116..=118), replay slot 105 from zk_events.bin, and produce
+    // valid getCompressedAccount + getCompressedAccountProof with exact matching Poseidon Merkle root!
+    let bh_118 = make_test_key_fill(0x76u8)
+    let (leaf_117, blk_117, eff_117) = build_test_light_history_block_and_effect(
+        117u64, 116u64, 18u64, 0xB7u8, 0x75u8, 11u32, 11u64, 2_500_000u64, 967u32, tree_key, queue_key,
+    )
+    assert leaf_117 != [0u8; 32]
+    hist_lock.with_mutex { mut h =>
+        let _ = try h.put_block(zk_test_make_plain_block(116u64, 115u64, 17u64, make_test_key_fill(0x74u8), bh_115), [])
+        let _ = try h.put_block(blk_117, [(lsys_key, [0u32])])
+        let _ = try h.put_effects(117u64, 0u32, eff_117)
+        let _ = try h.put_block(zk_test_make_plain_block(118u64, 117u64, 19u64, bh_118, make_test_key_fill(0x75u8)), [])
+    }
+
+    // Build an independent reference Poseidon MerkleTree with both leaves (105 @ 10, 117 @ 11).
+    let ref_tree = match try compressed.MerkleTree.new_v1() {
+        .Ok(mt) => move mt,
+        .Err(_) => { assert false; return },
+    }
+    let _ = try ref_tree.set_leaf(10u32, leaf_105)
+    let expected_root = match try ref_tree.set_leaf(11u32, leaf_117) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+
+    // Brand-new empty `ZkState.new()` on restart (registers canonical V1 tree for proof generation).
+    let zk2 = compressed.ZkState.new()
+    let _ = try zk2.register_tree(tree_key, compressed.DEFAULT_MERKLE_HEIGHT)
+
+    let stop2 = evloop.StopFlag.new()
+    defer stop2.release()
+    let upd_ch2 = evloop.WakingChannel.new<ZkLiveUpdate>(64u64, .None)
+    defer upd_ch2.release()
+    let stats2 = ZkReaderStats.new()
+    defer stats2.release()
+    let th2_opt = start_live_zk_reader(cfg, stop2, stores_cell, hist_lock, .None, upd_ch2.sink(), stats2)
+    let th2 = match move th2_opt {
+        .Some(t) => move t,
+        .None => { assert false; return },
+    }
+
+    let max_synced2: u64 = 0u64
+    let seen_from2: u64 = 0u64
+    let dl2 = std.sys.Clock.now() + 2_000_000_000u64
+    while max_synced2 < 118u64 && std.sys.Clock.now() < dl2 {
+        let ups: Vec<ZkLiveUpdate> = []
+        let _ = upd_ch2.drain(mut ups)
+        ups.drain_with { move u =>
+            if u is .SyncedRange { from_slot, up_to_slot } {
+                if up_to_slot > max_synced2 {
+                    max_synced2 = up_to_slot
+                    seen_from2 = from_slot
+                }
+            }
+            apply_zk_live_update(mut zk2, u)
+        }
+        if max_synced2 < 118u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    assert max_synced2 == 118u64
+    assert seen_from2 == 100u64
+
+    let t1 = std.sys.Clock.now()
+    stop2.trigger()
+    let scanned2 = std.sys.Thread.join(move th2)
+    assert (std.sys.Clock.now().saturating_sub(t1)) / 1_000_000u64 < 1_000u64
+    // Proof of resumption: ONLY 3 new blocks (116, 117, 118) scanned from HistoryStore, NOT all 19!
+    assert scanned2 == 3u64
+    assert stats2.snapshot().blocks_scanned == 3u64
+    // 1 replayed event (slot 105 from zk_events.bin) + 1 newly scanned event (slot 117)!
+    assert stats2.snapshot().events_emitted == 2u64
+
+    // Drain any trailing updates before verifying `zk2`.
+    let tail_ups2: Vec<ZkLiveUpdate> = []
+    let _ = upd_ch2.drain(mut tail_ups2)
+    tail_ups2.drain_with { move u =>
+        apply_zk_live_update(mut zk2, u)
+    }
+
+    // Fresh `zk2` MUST contain slot 105's account from Session 1 AND slot 117's account!
+    match try zk2.get_compressed_account(.Some(leaf_105), .None) {
+        .Ok(.Some(acct_105)) => {
+            assert acct_105.lamports == 1_500_000u64
+            assert acct_105.slot_created == 105u64
+            assert acct_105.leaf_index == 10u32
+            assert acct_105.address == .Some(addr_105)
+        },
+        _ => assert false,
+    }
+    assert (try zk2.get_compressed_account(.None, .Some(addr_105))) is .Ok(.Some(_))
+    match try zk2.get_compressed_account(.Some(leaf_117), .None) {
+        .Ok(.Some(acct_117)) => {
+            assert acct_117.lamports == 2_500_000u64
+            assert acct_117.slot_created == 117u64
+            assert acct_117.leaf_index == 11u32
+        },
+        _ => assert false,
+    }
+
+    // Fresh `zk2` MUST produce valid Poseidon Merkle inclusion proofs with exact matching root!
+    match try zk2.get_compressed_account_proof(leaf_105) {
+        .Ok(p105) => {
+            assert p105.hash == leaf_105
+            assert p105.leaf_index == 10u32
+            assert p105.tree == tree_key
+            assert p105.proof.len() == compressed.DEFAULT_MERKLE_HEIGHT.to_u64()
+            assert p105.root == expected_root
+            assert compressed.verify_merkle_proof(leaf_105, 10u32, p105.proof.view_of(), p105.root)
+        },
+        .Err(_) => assert false,
+    }
+    match try zk2.get_compressed_account_proof(leaf_117) {
+        .Ok(p117) => {
+            assert p117.hash == leaf_117
+            assert p117.leaf_index == 11u32
+            assert p117.root == expected_root
+            assert compressed.verify_merkle_proof(leaf_117, 11u32, p117.proof.view_of(), p117.root)
+        },
+        .Err(_) => assert false,
+    }
+
+    // RPC dispatch (`getCompressedAccount` + `getCompressedAccountProof`) succeeds on fresh `zk2`!
+    let leaf_105_b58 = compressed.encode_bytes32_b58(leaf_105)
+    assert (try compressed.dispatch_compressed_method(
+        "getCompressedAccount",
+        .Array([.Str(leaf_105_b58.clone())]),
+        zk2,
+    )) is .Ok(_)
+    assert (try compressed.dispatch_compressed_method(
+        "getCompressedAccountProof",
+        .Array([.Str(leaf_105_b58)]),
+        zk2,
+    )) is .Ok(_)
+
+    let saved2_jlen: u64 = 0u64
+    let saved2_jcrc: u32 = 0u32
+    match load_zk_cursor_file(base_dir) {
+        .Some(c) => {
+            assert c.hist_scanned_slot == 118u64
+            assert c.synced_from_slot == 100u64
+            assert c.anchor_slot == 118u64
+            assert c.anchor_blockhash == bh_118
+            saved2_jlen = c.journal_len
+            saved2_jcrc = c.journal_crc32c
+        },
+        .None => assert false,
+    }
+    match load_zk_journal_file(base_dir, saved2_jlen, saved2_jcrc) {
+        .Some(js2) => {
+            assert js2.len() == 2u64
+            assert js2[0].slot == 105u64
+            assert js2[1].slot == 117u64
+        },
+        .None => assert false,
+    }
+
+    // --- Session 3: stale cursor ahead of tip_slot (999 > 118) resets cleanly to first_slot ---
+    assert save_zk_cursor_file(base_dir, ZkCursor {
+        hist_scanned_slot: 999u64,
+        synced_from_slot: 100u64,
+        anchor_slot: 118u64,
+        anchor_blockhash: bh_118,
+        journal_len: saved2_jlen,
+        journal_crc32c: saved2_jcrc,
+    })
+
+    let stop3 = evloop.StopFlag.new()
+    defer stop3.release()
+    let upd_ch3 = evloop.WakingChannel.new<ZkLiveUpdate>(64u64, .None)
+    defer upd_ch3.release()
+    let stats3 = ZkReaderStats.new()
+    defer stats3.release()
+    let th3_opt = start_live_zk_reader(cfg, stop3, stores_cell, hist_lock, .None, upd_ch3.sink(), stats3)
+    let th3 = match move th3_opt {
+        .Some(t) => move t,
+        .None => { assert false; return },
+    }
+    let max_synced3: u64 = 0u64
+    let dl3 = std.sys.Clock.now() + 2_000_000_000u64
+    while max_synced3 < 118u64 && std.sys.Clock.now() < dl3 {
+        let ups: Vec<ZkLiveUpdate> = []
+        let _ = upd_ch3.drain(mut ups)
+        ups.drain_with { move u =>
+            if u is .SyncedRange { up_to_slot, .. } {
+                if up_to_slot > max_synced3 { max_synced3 = up_to_slot }
+            }
+        }
+        if max_synced3 < 118u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    assert max_synced3 == 118u64
+    stop3.trigger()
+    let scanned3 = std.sys.Thread.join(move th3)
+    assert scanned3 == 19u64
+    assert stats3.snapshot().blocks_scanned == 19u64
+
+    // --- Session 4: mismatched anchor_blockhash (fork/chain replacement) resets cleanly to first_slot ---
+    assert save_zk_cursor_file(base_dir, ZkCursor {
+        hist_scanned_slot: 115u64,
+        synced_from_slot: 100u64,
+        anchor_slot: 115u64,
+        anchor_blockhash: make_test_key_fill(0xEEu8),
+        journal_len: saved2_jlen,
+        journal_crc32c: saved2_jcrc,
+    })
+
+    let stop4 = evloop.StopFlag.new()
+    defer stop4.release()
+    let upd_ch4 = evloop.WakingChannel.new<ZkLiveUpdate>(64u64, .None)
+    defer upd_ch4.release()
+    let stats4 = ZkReaderStats.new()
+    defer stats4.release()
+    let th4_opt = start_live_zk_reader(cfg, stop4, stores_cell, hist_lock, .None, upd_ch4.sink(), stats4)
+    let th4 = match move th4_opt {
+        .Some(t) => move t,
+        .None => { assert false; return },
+    }
+    let max_synced4: u64 = 0u64
+    let dl4 = std.sys.Clock.now() + 2_000_000_000u64
+    while max_synced4 < 118u64 && std.sys.Clock.now() < dl4 {
+        let ups: Vec<ZkLiveUpdate> = []
+        let _ = upd_ch4.drain(mut ups)
+        ups.drain_with { move u =>
+            if u is .SyncedRange { up_to_slot, .. } {
+                if up_to_slot > max_synced4 { max_synced4 = up_to_slot }
+            }
+        }
+        if max_synced4 < 118u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    assert max_synced4 == 118u64
+    stop4.trigger()
+    let scanned4 = std.sys.Thread.join(move th4)
+    assert scanned4 == 19u64
+    assert stats4.snapshot().blocks_scanned == 19u64
+    match load_zk_cursor_file(base_dir) {
+        .Some(c) => {
+            assert c.hist_scanned_slot == 118u64
+            assert c.anchor_slot == 118u64
+            assert c.anchor_blockhash == bh_118
+        },
+        .None => assert false,
+    }
+
+    // --- Session 5: corrupt zk_events.bin (CRC mismatch against zk_cursor.bin) invalidates BOTH & rescans ---
+    let jpath = std.path.join(base_dir, ZK_JOURNAL_FILE)
+    let raw_j_bytes = std.sys.Fs.read_regular_bounded_nofollow(jpath, ZK_JOURNAL_MAX_BYTES)?
+    let tampered_j = raw_j_bytes.view_of().to_vec()
+    assert !tampered_j.is_empty()
+    tampered_j[tampered_j.len() - 1u64] = tampered_j[tampered_j.len() - 1u64] ^ 0xFFu8
+    std.sys.Fs.write(jpath, tampered_j)?
+
+    let zk5 = compressed.ZkState.new()
+    let _ = try zk5.register_tree(tree_key, compressed.DEFAULT_MERKLE_HEIGHT)
+    let stop5 = evloop.StopFlag.new()
+    defer stop5.release()
+    let upd_ch5 = evloop.WakingChannel.new<ZkLiveUpdate>(64u64, .None)
+    defer upd_ch5.release()
+    let stats5 = ZkReaderStats.new()
+    defer stats5.release()
+    let th5_opt = start_live_zk_reader(cfg, stop5, stores_cell, hist_lock, .None, upd_ch5.sink(), stats5)
+    let th5 = match move th5_opt {
+        .Some(t) => move t,
+        .None => { assert false; return },
+    }
+    let max_synced5: u64 = 0u64
+    let dl5 = std.sys.Clock.now() + 2_000_000_000u64
+    while max_synced5 < 118u64 && std.sys.Clock.now() < dl5 {
+        let ups: Vec<ZkLiveUpdate> = []
+        let _ = upd_ch5.drain(mut ups)
+        ups.drain_with { move u =>
+            if u is .SyncedRange { up_to_slot, .. } {
+                if up_to_slot > max_synced5 { max_synced5 = up_to_slot }
+            }
+            apply_zk_live_update(mut zk5, u)
+        }
+        if max_synced5 < 118u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    assert max_synced5 == 118u64
+    stop5.trigger()
+    let scanned5 = std.sys.Thread.join(move th5)
+    assert scanned5 == 19u64
+    assert stats5.snapshot().blocks_scanned == 19u64
+    assert (try zk5.get_compressed_account(.Some(leaf_105), .None)) is .Ok(.Some(_))
+    assert (try zk5.get_compressed_account(.Some(leaf_117), .None)) is .Ok(.Some(_))
+
+    // --- Session 6: missing zk_events.bin (deleted while zk_cursor.bin remains) invalidates & rescans ---
+    std.sys.Fs.remove(jpath)?
+    let stop6 = evloop.StopFlag.new()
+    defer stop6.release()
+    let upd_ch6 = evloop.WakingChannel.new<ZkLiveUpdate>(64u64, .None)
+    defer upd_ch6.release()
+    let stats6 = ZkReaderStats.new()
+    defer stats6.release()
+    let th6_opt = start_live_zk_reader(cfg, stop6, stores_cell, hist_lock, .None, upd_ch6.sink(), stats6)
+    let th6 = match move th6_opt {
+        .Some(t) => move t,
+        .None => { assert false; return },
+    }
+    let max_synced6: u64 = 0u64
+    let dl6 = std.sys.Clock.now() + 2_000_000_000u64
+    while max_synced6 < 118u64 && std.sys.Clock.now() < dl6 {
+        let ups: Vec<ZkLiveUpdate> = []
+        let _ = upd_ch6.drain(mut ups)
+        ups.drain_with { move u =>
+            if u is .SyncedRange { up_to_slot, .. } {
+                if up_to_slot > max_synced6 { max_synced6 = up_to_slot }
+            }
+        }
+        if max_synced6 < 118u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    assert max_synced6 == 118u64
+    stop6.trigger()
+    let scanned6 = std.sys.Thread.join(move th6)
+    assert scanned6 == 19u64
+    assert stats6.snapshot().blocks_scanned == 19u64
+
+    // --- Session 7: empty cfg.state_dir is a clean no-op (ignores disk cursor, writes nothing) ---
+    let cfg_empty = ServerConfig.default_with_dir("")
+    cfg_empty.state_compressed = true
+    let stop7 = evloop.StopFlag.new()
+    defer stop7.release()
+    let upd_ch7 = evloop.WakingChannel.new<ZkLiveUpdate>(64u64, .None)
+    defer upd_ch7.release()
+    let stats7 = ZkReaderStats.new()
+    defer stats7.release()
+    let th7_opt = start_live_zk_reader(cfg_empty, stop7, stores_cell, hist_lock, .None, upd_ch7.sink(), stats7)
+    let th7 = match move th7_opt {
+        .Some(t) => move t,
+        .None => { assert false; return },
+    }
+    let max_synced7: u64 = 0u64
+    let dl7 = std.sys.Clock.now() + 2_000_000_000u64
+    while max_synced7 < 118u64 && std.sys.Clock.now() < dl7 {
+        let ups: Vec<ZkLiveUpdate> = []
+        let _ = upd_ch7.drain(mut ups)
+        ups.drain_with { move u =>
+            if u is .SyncedRange { up_to_slot, .. } {
+                if up_to_slot > max_synced7 { max_synced7 = up_to_slot }
+            }
+        }
+        if max_synced7 < 118u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    assert max_synced7 == 118u64
+    stop7.trigger()
+    let scanned7 = std.sys.Thread.join(move th7)
+    assert scanned7 == 19u64
+    }
+}
+
+// ============================================================================
+// Test 11: Skipped Slot Preserves Canonical Anchor & Detects Fork / Pruned Forward Chain
+// ============================================================================
+
+test "live_zk: skipped slot preserves canonical anchor, detects fork replacement, and invalidates pruned cursor" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let base_dir = "/tmp/blood_m7_live_zk_anchor_fork_t11"
+    let _ = try std.sys.Fs.remove_tree(base_dir)
+    std.sys.Fs.make_dir_all(base_dir)?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(base_dir)
+    }
+
+    let store = accounts.AccountStore.open(std.path.join(base_dir, "accounts"))?
+    let idx = index.IndexStore.open(std.path.join(base_dir, "indexes"))?
+    let hist = history.HistoryStore.open(std.path.join(base_dir, "history"), 0u64)?
+
+    let tree_key = codec.Key { bytes: compressed.CANONICAL_V1_STATE_TREE_1 }
+    let queue_key = codec.Key { bytes: zk_test_hash_n(970u32) }
+    let tree_acct = build_test_v1_state_tree_account(zk_test_hash_n(971u32), 600u64)
+    let lt = hash.LtHash.identity()
+    lt.mix_in(hash.LtHash.hash_account(tree_key.bytes, tree_acct.owner.bytes, tree_acct.lamports, tree_acct.executable, tree_acct.data.view_of()))
+    store.write_base_shard(accounts.key_shard(tree_key), [(tree_key, move tree_acct)])?
+    store.commit_full_base(99u64, lt)?
+
+    // Populate blocks 100..=114 (canonical bh_114 at 114, Light tx at 105), SKIP slot 115,
+    // and add Light block 116 WITHOUT TxEffect so Session 1 scans 100..=114, skips 115, and defers 116!
+    let lsys_key = codec.Key { bytes: compressed.LIGHT_SYSTEM_PROGRAM_ID }
+    let bh_114 = make_test_key_fill(0x72u8)
+    let leaf_105: [u8; 32] = [0u8; 32]
+    for s in 100u64..115u64 {
+        let tag = (s & 0xffu64).to_u8()
+        if s == 105u64 {
+            let (lh, blk_l, eff_l) = build_test_light_history_block_and_effect(
+                105u64, 104u64, 6u64, 0xC5u8, tag, 1u32, 1u64, 1_000_000u64, 975u32, tree_key, queue_key,
+            )
+            leaf_105 = lh
+            hist.put_block(blk_l, [(lsys_key, [0u32])])?
+            hist.put_effects(105u64, 0u32, eff_l)?
+        } else {
+            let bh = if s == 114u64 { bh_114 } else { make_test_key_fill(tag) }
+            let pbh = make_test_key_fill(((s - 1u64) & 0xffu64).to_u8())
+            hist.put_block(zk_test_make_plain_block(s, s - 1u64, s - 99u64, bh, pbh), [])?
+        }
+    }
+    let (leaf_116, blk_116, eff_116) = build_test_light_history_block_and_effect(
+        116u64, 114u64, 16u64, 0xC6u8, 0x74u8, 2u32, 2u64, 2_000_000u64, 976u32, tree_key, queue_key,
+    )
+    hist.put_block(blk_116, [(lsys_key, [0u32])])? // intentionally omit eff_116 in Session 1!
+
+    let (av, guard) = store.pin_view()
+    defer store.unpin_view(mut guard)
+    let iv = idx.snapshot_view()
+    let stores_cell = evloop.PublishedCell.new(StoreViews {
+        acct_view: move av,
+        idx_view: move iv,
+        lthash_hex: "",
+    })
+    defer stores_cell.release()
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    let cfg = ServerConfig.default_with_dir(base_dir)
+    cfg.state_compressed = true
+
+    // --- Part A: Session 1 stops after skipped slot 115 -> anchor MUST remain (114, bh_114)! ---
+    let stop1 = evloop.StopFlag.new()
+    defer stop1.release()
+    let upd_ch1 = evloop.WakingChannel.new<ZkLiveUpdate>(64u64, .None)
+    defer upd_ch1.release()
+    let stats1 = ZkReaderStats.new()
+    defer stats1.release()
+    let th1_opt = start_live_zk_reader_with_poll_ms(cfg, 15u64, stop1, stores_cell, hist_lock, .None, upd_ch1.sink(), stats1)
+    let th1 = match move th1_opt {
+        .Some(t) => move t,
+        .None => { assert false; return },
+    }
+    let max_synced1: u64 = 0u64
+    let dl1 = std.sys.Clock.now() + 2_000_000_000u64
+    while max_synced1 < 115u64 && std.sys.Clock.now() < dl1 {
+        let ups: Vec<ZkLiveUpdate> = []
+        let _ = upd_ch1.drain(mut ups)
+        ups.drain_with { move u =>
+            if u is .SyncedRange { up_to_slot, .. } {
+                if up_to_slot > max_synced1 { max_synced1 = up_to_slot }
+            }
+        }
+        if max_synced1 < 115u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    assert max_synced1 == 115u64
+    stop1.trigger()
+    let scanned1 = std.sys.Thread.join(move th1)
+    assert scanned1 == 15u64 // 100..=114 canonical; 115 skipped; 116 deferred
+
+    let cursor_after_skip = match load_zk_cursor_file(base_dir) {
+        .Some(c) => c,
+        .None => { assert false; return },
+    }
+    assert cursor_after_skip.hist_scanned_slot == 115u64
+    assert cursor_after_skip.synced_from_slot == 100u64
+    assert cursor_after_skip.anchor_slot == 114u64
+    assert cursor_after_skip.anchor_blockhash == bh_114
+
+    // Validate cursor against intact HistoryStore: valid; also check missing-anchor & zero-anchor rejections!
+    hist_lock.with_mutex { h =>
+        let (ok_intact, sf_intact) = validate_zk_cursor_against_history(h, cursor_after_skip)
+        assert ok_intact && sf_intact == 100u64
+
+        // Cursor pointing anchor_slot at a skipped/missing slot (115) MUST fail validation (`.None` rejected!).
+        let bad_missing_anchor = ZkCursor {
+            hist_scanned_slot: 115u64,
+            synced_from_slot: 100u64,
+            anchor_slot: 115u64,
+            anchor_blockhash: bh_114,
+            journal_len: cursor_after_skip.journal_len,
+            journal_crc32c: cursor_after_skip.journal_crc32c,
+        }
+        assert !validate_zk_cursor_against_history(h, bad_missing_anchor).0
+
+        // Cursor with zero anchor_slot on a chain containing canonical blocks MUST fail validation!
+        let bad_zero_anchor = ZkCursor {
+            hist_scanned_slot: 115u64,
+            synced_from_slot: 100u64,
+            anchor_slot: 0u64,
+            anchor_blockhash: codec.Key.zero(),
+            journal_len: cursor_after_skip.journal_len,
+            journal_crc32c: cursor_after_skip.journal_crc32c,
+        }
+        assert !validate_zk_cursor_against_history(h, bad_zero_anchor).0
+    }
+
+    // Now FORK slot 114 with a different blockhash AND supply eff_116 -> Session 2 MUST detect the fork
+    // via preserved `(anchor_slot=114, anchor_blockhash=bh_114)` and rescan ALL 16 canonical blocks!
+    let bh_114_fork = make_test_key_fill(0xF4u8)
+    hist_lock.with_mutex { mut h =>
+        let _ = try h.put_block(
+            zk_test_make_plain_block(114u64, 113u64, 15u64, bh_114_fork, make_test_key_fill(0x71u8)),
+            [],
+        )
+        let _ = try h.put_effects(116u64, 0u32, eff_116)
+        assert !validate_zk_cursor_against_history(h, cursor_after_skip).0
+    }
+
+    let zk2 = compressed.ZkState.new()
+    let stop2 = evloop.StopFlag.new()
+    defer stop2.release()
+    let upd_ch2 = evloop.WakingChannel.new<ZkLiveUpdate>(64u64, .None)
+    defer upd_ch2.release()
+    let stats2 = ZkReaderStats.new()
+    defer stats2.release()
+    let th2_opt = start_live_zk_reader_with_poll_ms(cfg, 15u64, stop2, stores_cell, hist_lock, .None, upd_ch2.sink(), stats2)
+    let th2 = match move th2_opt {
+        .Some(t) => move t,
+        .None => { assert false; return },
+    }
+    let max_synced2: u64 = 0u64
+    let dl2 = std.sys.Clock.now() + 2_000_000_000u64
+    while max_synced2 < 116u64 && std.sys.Clock.now() < dl2 {
+        let ups: Vec<ZkLiveUpdate> = []
+        let _ = upd_ch2.drain(mut ups)
+        ups.drain_with { move u =>
+            if u is .SyncedRange { up_to_slot, .. } {
+                if up_to_slot > max_synced2 { max_synced2 = up_to_slot }
+            }
+            apply_zk_live_update(mut zk2, u)
+        }
+        if max_synced2 < 116u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    assert max_synced2 == 116u64
+    stop2.trigger()
+    let scanned2 = std.sys.Thread.join(move th2)
+    // Fork detected -> full rescan of all 16 canonical blocks (100..=114 + 116), NOT just 1 block!
+    assert scanned2 == 16u64
+    assert (try zk2.get_compressed_account(.Some(leaf_105), .None)) is .Ok(.Some(_))
+    assert (try zk2.get_compressed_account(.Some(leaf_116), .None)) is .Ok(.Some(_))
+
+    // --- Part B: Pruned/forward chain (`loaded.hist_scanned_slot < first_slot`) invalidates cursor & rescans ---
+    let pruned_dir = std.path.join(base_dir, "pruned_state")
+    std.sys.Fs.make_dir_all(pruned_dir)?
+    let hist_pruned = history.HistoryStore.open(std.path.join(pruned_dir, "history"), 0u64)?
+    let leaf_203: [u8; 32] = [0u8; 32]
+    let bh_205 = make_test_key_fill(0xCDu8)
+    for s in 200u64..206u64 {
+        let tag = (s & 0xffu64).to_u8()
+        if s == 203u64 {
+            let (lh, blk_l, eff_l) = build_test_light_history_block_and_effect(
+                203u64, 202u64, 4u64, 0xD3u8, tag, 3u32, 3u64, 3_300_000u64, 983u32, tree_key, queue_key,
+            )
+            leaf_203 = lh
+            hist_pruned.put_block(blk_l, [(lsys_key, [0u32])])?
+            hist_pruned.put_effects(203u64, 0u32, eff_l)?
+        } else {
+            let bh = if s == 205u64 { bh_205 } else { make_test_key_fill(tag) }
+            let pbh = make_test_key_fill(((s - 1u64) & 0xffu64).to_u8())
+            hist_pruned.put_block(zk_test_make_plain_block(s, s - 1u64, s - 199u64, bh, pbh), [])?
+        }
+    }
+
+    // Write a cursor whose `hist_scanned_slot = 115 < first_slot (200)` + matching valid journal.
+    let (pjlen, pjcrc) = match save_zk_journal_file(pruned_dir, []) {
+        .Some(p) => p,
+        .None => { assert false; return },
+    }
+    let old_cursor = ZkCursor {
+        hist_scanned_slot: 115u64,
+        synced_from_slot: 100u64,
+        anchor_slot: 115u64,
+        anchor_blockhash: bh_114,
+        journal_len: pjlen,
+        journal_crc32c: pjcrc,
+    }
+    assert save_zk_cursor_file(pruned_dir, old_cursor)
+    assert !validate_zk_cursor_against_history(hist_pruned, old_cursor).0
+
+    let hist_pruned_lock = std.sync.Shared.new_mutex(move hist_pruned)
+    defer std.sync.Shared.release_mutex(move hist_pruned_lock)
+    let cfg_pruned = ServerConfig.default_with_dir(pruned_dir)
+    cfg_pruned.state_compressed = true
+    let zk_p = compressed.ZkState.new()
+    let stop_p = evloop.StopFlag.new()
+    defer stop_p.release()
+    let upd_ch_p = evloop.WakingChannel.new<ZkLiveUpdate>(64u64, .None)
+    defer upd_ch_p.release()
+    let stats_p = ZkReaderStats.new()
+    defer stats_p.release()
+    let th_p_opt = start_live_zk_reader_with_poll_ms(
+        cfg_pruned,
+        15u64,
+        stop_p,
+        stores_cell,
+        hist_pruned_lock,
+        .None,
+        upd_ch_p.sink(),
+        stats_p,
+    )
+    let th_p = match move th_p_opt {
+        .Some(t) => move t,
+        .None => { assert false; return },
+    }
+    let max_synced_p: u64 = 0u64
+    let seen_from_p: u64 = 0u64
+    let dl_p = std.sys.Clock.now() + 2_000_000_000u64
+    while max_synced_p < 205u64 && std.sys.Clock.now() < dl_p {
+        let ups: Vec<ZkLiveUpdate> = []
+        let _ = upd_ch_p.drain(mut ups)
+        ups.drain_with { move u =>
+            if u is .SyncedRange { from_slot, up_to_slot } {
+                if up_to_slot > max_synced_p {
+                    max_synced_p = up_to_slot
+                    seen_from_p = from_slot
+                }
+            }
+            apply_zk_live_update(mut zk_p, u)
+        }
+        if max_synced_p < 205u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    assert max_synced_p == 205u64
+    assert seen_from_p == 200u64
+    stop_p.trigger()
+    let scanned_p = std.sys.Thread.join(move th_p)
+    assert scanned_p == 6u64 // all 6 blocks 200..=205 scanned cleanly
+    assert (try zk_p.get_compressed_account(.Some(leaf_203), .None)) is .Ok(.Some(_))
+    match load_zk_cursor_file(pruned_dir) {
+        .Some(c) => {
+            assert c.hist_scanned_slot == 205u64
+            assert c.synced_from_slot == 200u64
+            assert c.anchor_slot == 205u64
+            assert c.anchor_blockhash == bh_205
+        },
+        .None => assert false,
+    }
+    }
+}
+
+// ============================================================================
+// Test 12: Blocking `WakingSink` Emit Under Backpressure — Zero Drops & Clean Interruptible Stop
+// ============================================================================
+
+test "live_zk: blocking emit delivers all Light events under tiny channel capacity and never advances past blocked emit" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let base_dir = "/tmp/blood_m7_live_zk_backpressure_t12"
+    let _ = try std.sys.Fs.remove_tree(base_dir)
+    std.sys.Fs.make_dir_all(base_dir)?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(base_dir)
+    }
+
+    let store = accounts.AccountStore.open(std.path.join(base_dir, "accounts"))?
+    let idx = index.IndexStore.open(std.path.join(base_dir, "indexes"))?
+    let hist = history.HistoryStore.open(std.path.join(base_dir, "history"), 0u64)?
+
+    let tree_key = codec.Key { bytes: compressed.CANONICAL_V1_STATE_TREE_1 }
+    let queue_key = codec.Key { bytes: zk_test_hash_n(990u32) }
+    let lsys_key = codec.Key { bytes: compressed.LIGHT_SYSTEM_PROGRAM_ID }
+
+    // Seed 4 consecutive Light blocks 300..=303 (no tree account in AccountStore so only TxEvents/SyncedRange compete).
+    let leaves: Vec<[u8; 32]> = []
+    for i in 0u64..4u64 {
+        let slot = 300u64 + i
+        let (lh, blk_l, eff_l) = build_test_light_history_block_and_effect(
+            slot,
+            slot - 1u64,
+            i + 1u64,
+            (0xE0u64 + i).to_u8(),
+            (0x80u64 + i).to_u8(),
+            (20u64 + i).to_u32(),
+            20u64 + i,
+            (i + 1u64) * 1_000_000u64,
+            991u32 + i.to_u32(),
+            tree_key,
+            queue_key,
+        )
+        leaves.push(lh)
+        hist.put_block(blk_l, [(lsys_key, [0u32])])?
+        hist.put_effects(slot, 0u32, eff_l)?
+    }
+
+    let (av, guard) = store.pin_view()
+    defer store.unpin_view(mut guard)
+    let iv = idx.snapshot_view()
+    let stores_cell = evloop.PublishedCell.new(StoreViews {
+        acct_view: move av,
+        idx_view: move iv,
+        lthash_hex: "",
+    })
+    defer stores_cell.release()
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    let cfg = ServerConfig.default_with_dir(base_dir)
+    cfg.state_compressed = true
+
+    // --- Part A: Capacity-1 channel NOT drained while worker starts -> stop_flag interrupts < 1 s
+    //             and persisted cursor MUST NOT advance past slot 300! ---
+    let stop_blk = evloop.StopFlag.new()
+    defer stop_blk.release()
+    let tiny_ch_blk = evloop.WakingChannel.new<ZkLiveUpdate>(1u64, .None)
+    defer tiny_ch_blk.release()
+    let stats_blk = ZkReaderStats.new()
+    defer stats_blk.release()
+    let th_blk_opt = start_live_zk_reader_with_poll_ms(
+        cfg,
+        15u64,
+        stop_blk,
+        stores_cell,
+        hist_lock,
+        .None,
+        tiny_ch_blk.sink(),
+        stats_blk,
+    )
+    let th_blk = match move th_blk_opt {
+        .Some(t) => move t,
+        .None => { assert false; return },
+    }
+    // Wait briefly so slot 300 fills the capacity-1 channel and slot 301 blocks in emit_zk_update_blocking.
+    let dl_fill = std.sys.Clock.now() + 1_000_000_000u64
+    while stats_blk.snapshot().events_emitted < 1u64 && std.sys.Clock.now() < dl_fill {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    std.sys.Clock.sleep(std.time.millis(30i64))
+    let t_stop = std.sys.Clock.now()
+    stop_blk.trigger()
+    let scanned_blk = std.sys.Thread.join(move th_blk)
+    assert (std.sys.Clock.now().saturating_sub(t_stop)) / 1_000_000u64 < 1_000u64
+    // Must NEVER have advanced through all 4 blocks while sink was full!
+    assert scanned_blk == 1u64
+    match load_zk_cursor_file(base_dir) {
+        .Some(c) => assert c.hist_scanned_slot == 300u64,
+        .None => assert false,
+    }
+
+    // --- Part B: Capacity-1 channel drained incrementally -> resumes at 301, replays 300, delivers ALL 4! ---
+    let zk = compressed.ZkState.new()
+    let stop_ok = evloop.StopFlag.new()
+    defer stop_ok.release()
+    let tiny_ch = evloop.WakingChannel.new<ZkLiveUpdate>(1u64, .None)
+    defer tiny_ch.release()
+    let stats_ok = ZkReaderStats.new()
+    defer stats_ok.release()
+    let th_ok_opt = start_live_zk_reader_with_poll_ms(
+        cfg,
+        15u64,
+        stop_ok,
+        stores_cell,
+        hist_lock,
+        .None,
+        tiny_ch.sink(),
+        stats_ok,
+    )
+    let th_ok = match move th_ok_opt {
+        .Some(t) => move t,
+        .None => { assert false; return },
+    }
+
+    let max_synced: u64 = 0u64
+    let dl_ok = std.sys.Clock.now() + 3_000_000_000u64
+    while max_synced < 303u64 && std.sys.Clock.now() < dl_ok {
+        let ups: Vec<ZkLiveUpdate> = []
+        let _ = tiny_ch.drain(mut ups)
+        ups.drain_with { move u =>
+            if u is .SyncedRange { up_to_slot, .. } {
+                if up_to_slot > max_synced { max_synced = up_to_slot }
+            }
+            apply_zk_live_update(mut zk, u)
+        }
+        if max_synced < 303u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    assert max_synced == 303u64
+    stop_ok.trigger()
+    let scanned_ok = std.sys.Thread.join(move th_ok)
+    assert scanned_ok == 3u64 // resumed from 301..=303 after replaying slot 300!
+
+    // ALL 4 compressed accounts (slot 300 replayed + slots 301..=303 scanned under backpressure) present!
+    for i in 0u64..4u64 {
+        assert (try zk.get_compressed_account(.Some(leaves[i]), .None)) is .Ok(.Some(_))
+    }
+    }
+}
+
+// ============================================================================
+// Test 13: Transient Block-Read `.IoError` Halts Backfill Without Advancing Cursor
+//          and `synced_from_slot` Never Widens Backward Over Un-Scanned Slots
+// ============================================================================
+
+test "live_zk: transient block-read IoError retries cleanly without advancing cursor and synced_from never widens backward" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let base_dir = "/tmp/blood_m7_live_zk_ioerr_t13"
+    let _ = try std.sys.Fs.remove_tree(base_dir)
+    std.sys.Fs.make_dir_all(base_dir)?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(base_dir)
+    }
+
+    let store = accounts.AccountStore.open(std.path.join(base_dir, "accounts"))?
+    let idx = index.IndexStore.open(std.path.join(base_dir, "indexes"))?
+    let hist_dir = std.path.join(base_dir, "history")
+
+    let tree_key = codec.Key { bytes: compressed.CANONICAL_V1_STATE_TREE_1 }
+    let queue_key = codec.Key { bytes: zk_test_hash_n(995u32) }
+    let lsys_key = codec.Key { bytes: compressed.LIGHT_SYSTEM_PROGRAM_ID }
+    let bh_400 = make_test_key_fill(0x90u8)
+    let bh_402 = make_test_key_fill(0x92u8)
+
+    // Seed blocks 400..=402 (Light tx at 401), then reopen HistoryStore so its LRU block cache is empty!
+    let leaf_401: [u8; 32] = [0u8; 32]
+    {
+        let hist_init = history.HistoryStore.open(hist_dir, 0u64)?
+        let (lh, blk_401, eff_401) = build_test_light_history_block_and_effect(
+            401u64, 400u64, 2u64, 0xF1u8, 0x91u8, 30u32, 30u64, 4_000_000u64, 996u32, tree_key, queue_key,
+        )
+        leaf_401 = lh
+        hist_init.put_block(zk_test_make_plain_block(400u64, 399u64, 1u64, bh_400, make_test_key_fill(0x8Fu8)), [])?
+        hist_init.put_block(blk_401, [(lsys_key, [0u32])])?
+        hist_init.put_effects(401u64, 0u32, eff_401)?
+        hist_init.put_block(zk_test_make_plain_block(402u64, 401u64, 3u64, bh_402, make_test_key_fill(0x91u8)), [])?
+    }
+
+    let hist = history.HistoryStore.open(hist_dir, 0u64)?
+    let (av, guard) = store.pin_view()
+    defer store.unpin_view(mut guard)
+    let iv = idx.snapshot_view()
+    let stores_cell = evloop.PublishedCell.new(StoreViews {
+        acct_view: move av,
+        idx_view: move iv,
+        lthash_hex: "",
+    })
+    defer stores_cell.release()
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    defer std.sync.Shared.release_mutex(move hist_lock)
+
+    // Temporarily move `vol_0/bodies.bin` aside so `block_meta_at(400)` is `.Some` while off-lock unpack fails!
+    let bodies_path = std.path.join(std.path.join(hist_dir, "vol_0"), "bodies.bin")
+    let bodies_bak = std.path.join(std.path.join(hist_dir, "vol_0"), "bodies.bin.bak")
+    std.sys.Fs.rename(bodies_path, bodies_bak)?
+
+    let cfg = ServerConfig.default_with_dir(base_dir)
+    cfg.state_compressed = true
+    let zk = compressed.ZkState.new()
+    let stop1 = evloop.StopFlag.new()
+    defer stop1.release()
+    let upd_ch1 = evloop.WakingChannel.new<ZkLiveUpdate>(64u64, .None)
+    defer upd_ch1.release()
+    let stats1 = ZkReaderStats.new()
+    defer stats1.release()
+    let th1_opt = start_live_zk_reader_with_poll_ms(cfg, 15u64, stop1, stores_cell, hist_lock, .None, upd_ch1.sink(), stats1)
+    let th1 = match move th1_opt {
+        .Some(t) => move t,
+        .None => {
+            let _ = try std.sys.Fs.rename(bodies_bak, bodies_path)
+            assert false
+            return
+        },
+    }
+
+    // Wait for at least 2 rounds encountering the transient `.IoError` at slot 400.
+    let dl_err = std.sys.Clock.now() + 2_000_000_000u64
+    while (stats1.snapshot().errors < 2u64 || stats1.snapshot().rounds < 2u64)
+        && std.sys.Clock.now() < dl_err
+    {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    assert stats1.snapshot().errors >= 2u64
+    // Must NEVER advance `blocks_scanned`, `last_slot`, `SyncedRange`, or `zk_cursor.bin` past `.IoError`!
+    assert stats1.snapshot().blocks_scanned == 0u64
+    assert stats1.snapshot().last_slot == 0u64
+    assert load_zk_cursor_file(base_dir) is .None
+    let early_ups: Vec<ZkLiveUpdate> = []
+    let _ = upd_ch1.drain(mut early_ups)
+    assert early_ups.is_empty()
+
+    // Restore `bodies.bin` while zk-reader is still running -> must retry from slot 400 and ingest 400..=402!
+    assert (try std.sys.Fs.rename(bodies_bak, bodies_path)).is_ok()
+
+    let max_synced: u64 = 0u64
+    let dl_rec = std.sys.Clock.now() + 2_000_000_000u64
+    while max_synced < 402u64 && std.sys.Clock.now() < dl_rec {
+        let ups: Vec<ZkLiveUpdate> = []
+        let _ = upd_ch1.drain(mut ups)
+        ups.drain_with { move u =>
+            if u is .SyncedRange { up_to_slot, .. } {
+                if up_to_slot > max_synced { max_synced = up_to_slot }
+            }
+            apply_zk_live_update(mut zk, u)
+        }
+        if max_synced < 402u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    assert max_synced == 402u64
+    stop1.trigger()
+    let scanned1 = std.sys.Thread.join(move th1)
+    assert scanned1 == 3u64
+    assert (try zk.get_compressed_account(.Some(leaf_401), .None)) is .Ok(.Some(_))
+
+    // --- Part B (MINOR 1): Restored `synced_from_slot = 402 > first_slot (400)` must NEVER widen
+    //     backward to 400 when scanning new slot 403! ---
+    let bh_403 = make_test_key_fill(0x93u8)
+    hist_lock.with_mutex { mut h =>
+        let _ = try h.put_block(zk_test_make_plain_block(403u64, 402u64, 4u64, bh_403, bh_402), [])
+    }
+    let (jlen_b, jcrc_b) = match save_zk_journal_file(base_dir, []) {
+        .Some(p) => p,
+        .None => { assert false; return },
+    }
+    assert save_zk_cursor_file(base_dir, ZkCursor {
+        hist_scanned_slot: 402u64,
+        synced_from_slot: 402u64, // intentionally > first_slot (400)
+        anchor_slot: 402u64,
+        anchor_blockhash: bh_402,
+        journal_len: jlen_b,
+        journal_crc32c: jcrc_b,
+    })
+
+    let stop2 = evloop.StopFlag.new()
+    defer stop2.release()
+    let upd_ch2 = evloop.WakingChannel.new<ZkLiveUpdate>(64u64, .None)
+    defer upd_ch2.release()
+    let stats2 = ZkReaderStats.new()
+    defer stats2.release()
+    let th2_opt = start_live_zk_reader_with_poll_ms(cfg, 15u64, stop2, stores_cell, hist_lock, .None, upd_ch2.sink(), stats2)
+    let th2 = match move th2_opt {
+        .Some(t) => move t,
+        .None => { assert false; return },
+    }
+    let max_synced2: u64 = 0u64
+    let seen_from2: u64 = 0u64
+    let dl2 = std.sys.Clock.now() + 2_000_000_000u64
+    while max_synced2 < 403u64 && std.sys.Clock.now() < dl2 {
+        let ups: Vec<ZkLiveUpdate> = []
+        let _ = upd_ch2.drain(mut ups)
+        ups.drain_with { move u =>
+            if u is .SyncedRange { from_slot, up_to_slot } {
+                // Must NEVER widen backward to 400!
+                assert from_slot == 402u64
+                if up_to_slot > max_synced2 {
+                    max_synced2 = up_to_slot
+                    seen_from2 = from_slot
+                }
+            }
+        }
+        if max_synced2 < 403u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    assert max_synced2 == 403u64
+    assert seen_from2 == 402u64
+    stop2.trigger()
+    let scanned2 = std.sys.Thread.join(move th2)
+    assert scanned2 == 1u64
+    match load_zk_cursor_file(base_dir) {
+        .Some(c) => {
+            assert c.hist_scanned_slot == 403u64
+            assert c.synced_from_slot == 402u64
+            assert c.anchor_slot == 403u64
+            assert c.anchor_blockhash == bh_403
+        },
+        .None => assert false,
+    }
+    }
+}

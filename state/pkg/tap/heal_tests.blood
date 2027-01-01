@@ -1,0 +1,137 @@
+/// Unit tests for `HealPlanner` matching `state/src/heal.rs` policy:
+/// filename validation, fake gossip filtering, link prioritization, newest-base following,
+/// `PATIENCE = 1_000` wait, 8 MB/s throttling, `FAR_BEHIND = 500` catch-up, and peer backoff.
+namespace tap
+
+priv fn fake_hash(seed: u8) -> str {
+    codec.key_to_base58(codec.Key { bytes: [seed; 32] })
+}
+
+priv fn peer_offer(base: u64, slot: u64, peer: str) -> LayerOffer {
+    let name = LayerName { base, slot, hash: fake_hash((slot & 0xff).to_u8()) }
+    LayerOffer {
+        name: LayerName { base: name.base, slot: name.slot, hash: name.hash.clone() },
+        source: OfferSource.Peer { label: peer.clone(), url: "http://peer/layer" },
+    }
+}
+
+priv fn disk_offer(base: u64, slot: u64) -> LayerOffer {
+    LayerOffer {
+        name: LayerName { base, slot, hash: fake_hash((slot & 0xff).to_u8()) },
+        source: OfferSource.Disk { path: "/layers/link.tar.zst" },
+    }
+}
+
+test "heal: strict incremental and full snapshot filename parsing" {
+    let h = fake_hash(7)
+    let good = LayerName { base: 100, slot: 200, hash: h.clone() }
+    let fname = good.to_filename()
+    assert parse_incremental_name(fname) == .Some(good)
+
+    // Invalid: base >= slot, wrong suffix, extra dash, short hash, .part suffix.
+    assert parse_incremental_name("incremental-snapshot-200-100-11111111111111111111111111111111.tar.zst") is .None
+    assert parse_incremental_name("incremental-snapshot-100-200-11111111111111111111111111111111.tar.bz2") is .None
+    assert parse_incremental_name("incremental-snapshot-100-200-short.tar.zst") is .None
+    assert parse_incremental_name("incremental-snapshot-100-200-11111111111111111111111111111111.tar.zst.part") is .None
+
+    let full_fname = "snapshot-200-11111111111111111111111111111111.tar.zst"
+    assert parse_full_name(full_fname) == .Some((200, "11111111111111111111111111111111"))
+    assert parse_full_name("snapshot-200-bad.tar.zst") is .None
+}
+
+test "heal: filter_offers_of_now rejects fabricated future gossip layers while keeping valid links" {
+    let fake_future = peer_offer(395_000, 406_000, "liar")
+    let honest = peer_offer(50_000, 99_900, "honest")
+    let link_to_honest = peer_offer(10_000, 50_000, "honest")
+    let ancient = peer_offer(1_000, 2_000, "old")
+
+    let kept = filter_offers_of_now([fake_future, honest, link_to_honest, ancient], 100_000)
+    assert kept.len() == 2
+    assert kept[0].name.slot == 99_900
+    assert kept[1].name.slot == 50_000
+}
+
+test "heal: link layers go first, newest base wins, disk beats peer, and peers rotate" {
+    let exact = ExactState.new(150, 100)
+    let planner = HealPlanner.with_pause(0)
+
+    // Link (100 -> 160) leading to new base (160 -> 180) beats non-link (100 -> 170)!
+    let link = peer_offer(100, 160, "b")
+    let next_on_new = peer_offer(160, 180, "b")
+    let normal = peer_offer(100, 170, "a")
+    let .Some(chosen) = planner.choose_offer(exact, [normal, link, next_on_new], 1_000, false) else {
+        assert false; return
+    }
+    assert chosen.name.base == 100 && chosen.name.slot == 160
+
+    // Disk copy beats remote peers for the same layer.
+    let p_a = peer_offer(100, 170, "a")
+    let p_b = peer_offer(100, 170, "b")
+    let d_x = disk_offer(100, 170)
+    let .Some(chosen2) = planner.choose_offer(exact, [p_a, d_x, p_b], 1_000, false) else {
+        assert false; return
+    }
+    assert chosen2.is_disk()
+
+    // Peers offering the same file take turns after recording a download from peer "a".
+    planner.record_download(peer_offer(100, 170, "a"), 1_000_000, 1_000, false, false)
+    let .Some(chosen3) = planner.choose_offer(exact, [peer_offer(100, 170, "a"), peer_offer(100, 170, "b")], 2_000, false) else {
+        assert false; return
+    }
+    assert chosen3.label() == "b"
+}
+
+test "heal: PATIENCE = 1000 waits before taking off-base layer, 8 MB/s throttle, FAR_BEHIND = 500 urgency" {
+    let exact = ExactState.new(100, 100)
+    let ka = codec.Key { bytes: [0xA1u8; 32] }
+    let kb = codec.Key { bytes: [0xB2u8; 32] }
+    let _ = exact.step_layer(100, 110, [ka])
+    for s in 111..=1_120u64 {
+        let keys: Vec<codec.Key> = if s == 111 { [kb] } else { [] }
+        exact.record_block(s, s - 1, codec.Key { bytes: [(s & 0xff).to_u8(); 32] }, keys.view_of(), true)
+    }
+
+    let planner = HealPlanner.with_pause(40_000)
+    // Off-base layer (base 50 < full 100) within PATIENCE (110 + 1000 = 1110) must WAIT!
+    let early_below = peer_offer(50, 1_110, "other")
+    assert planner.plan(exact, [early_below], 100_000) is .Wait { .. }
+
+    // Once past PATIENCE (slot 1111 > 110 + 1000), it is taken!
+    let late_below = peer_offer(50, 1_111, "other")
+    assert planner.plan(exact, [late_below], 100_000) is .Download { is_link: false, start_over: false, .. }
+
+    // 8 MB/s download throttle: downloading 240 MB at t=100_000 charges 30s (`next_allowed = 140_000` with 40s pause).
+    let exact2 = ExactState.new(1_000, 1_000)
+    let p2 = HealPlanner.with_pause(40_000)
+    p2.record_download(peer_offer(1_000, 1_100, "p1"), 240_000_000, 100_000, false, false)
+    assert p2.next_allowed_ms == 140_000
+    // At t=110_000 (< 140_000), a small normal layer (1_100 <= 1_000 + 500) is throttled.
+    assert p2.plan(exact2, [peer_offer(1_000, 1_100, "p1")], 110_000) is .Wait { .. }
+    // A far-behind layer (> 500 slots ahead) is STILL paused before SHORTEST_PAUSE (20s -> t=120_000),
+    // then allowed immediately at t=125_000 (< 140_000)!
+    assert p2.plan(exact2, [peer_offer(1_000, 1_600, "p1")], 110_000) is .Wait { .. }
+    assert p2.plan(exact2, [peer_offer(1_000, 1_600, "p1")], 125_000) is .Download { .. }
+    assert is_download_too_slow(500_000, 1_000)
+    assert !is_download_too_slow(2_000_000, 1_000)
+
+    // Peer backoff on failure skips failing peer until leave_until_ms passes.
+    p2.record_failure("p1", 200_000)
+    assert p2.choose_offer(exact2, [peer_offer(1_000, 1_200, "p1")], 201_000, false) is .None
+    assert p2.choose_offer(exact2, [peer_offer(1_000, 1_200, "p1")], 206_000, false) is .Some(_)
+}
+
+test "heal: stranded full state requests new full snapshot instead of throwing away covers_all" {
+    let exact = ExactState.new(1_000, 1_000)
+    let _ = exact.step_layer(1_000, 1_100, [codec.Key { bytes: [1u8; 32] }])
+    assert exact.covers_all()
+
+    let planner = HealPlanner.with_pause(0)
+    planner.hold_on_ms = 60_000
+    planner.look_ms = 10_000
+    let unreachable = peer_offer(2_000, 2_100, "p")
+
+    assert planner.plan(exact, [unreachable], 0) is .Wait { .. }
+    assert planner.plan(exact, [peer_offer(2_000, 2_100, "p")], 60_000)
+        == HealAction.RequestFullSnapshot { exact_slot: 1_100 }
+    assert planner.stranded_slot == 1_100
+}

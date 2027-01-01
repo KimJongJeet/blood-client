@@ -1,0 +1,334 @@
+namespace state_app
+
+// `POST /state/accounts`: our own engine and the replay ask there for the accounts of each block, a hundred at once and many times in a second.
+// One after the other that takes the disk ten milliseconds. So the keys of a question are shared out among threads that only read. A key always
+// goes to the same thread, which keeps what it has read lately: whoever asks second for the accounts of a block finds them in the memory.
+//
+// `getMultipleAccounts` is answered by the same workers, so that the main loop never waits for the disk a hundred times in a row.
+
+const ACCOUNT_READERS: u64 = 16u64
+/// Each of them keeps so much of what it has read.
+const ACCOUNT_READER_ROOM: u64 = 16_777_216u64
+const ACCOUNT_PARTS_CAP: u64 = 1_024u64
+const ACCOUNT_WORKERS: u64 = 8u64
+const ACCOUNT_QUEUE_CAP: u64 = 4_096u64
+/// A part that has not come by then fails its question.
+const ACCOUNT_PART_NS: u64 = 10_000_000_000u64
+
+/// The keys of a question that one reader looks for, each with its place in the answer.
+priv linear struct AccountPart {
+    stores: std.sync.Shared<StoreViews>
+    meta: std.sync.Shared<LiveMetaView>
+    keys: Vec<(codec.Key, u64)>
+    most_bytes: u64
+    back: std.sync.Sink<AccountPartTold>
+}
+
+/// What the answer says about the accounts of a part, one after the other in `text`. `ends`: the place of each in the answer, and where its piece of the
+/// text ends.
+priv struct AccountPartTold {
+    text: Vec<u8>
+    ends: Vec<(u64, u64)>
+    data_bytes: u64
+    is_read: bool
+}
+
+priv fn release_account_part(move part: AccountPart) {
+    let AccountPart { stores, meta, keys: _, most_bytes: _, back } = move part
+    std.sync.Shared.release(move stores)
+    std.sync.Shared.release(move meta)
+    back.release()
+}
+
+priv linear struct AccountReaderArg {
+    rx: std.sync.Receiver<AccountPart>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_account_reader_arg(move arg: AccountReaderArg) {
+    let AccountReaderArg { rx, stop_flag } = move arg
+    rx.release()
+    stop_flag.release()
+}
+
+priv fn account_reader_entry(move arg: AccountReaderArg) -> u64 needs { std.sys.Fs } {
+    let AccountReaderArg { rx, stop_flag } = move arg
+    defer rx.release()
+    defer stop_flag.release()
+    let recent = accounts.RecentReads.new(ACCOUNT_READER_ROOM)
+    let parts: u64 = 0u64
+    loop {
+        let .Some(part) = rx.recv_timeout(MT_WORKER_RECV_NS).ok() else {
+            if rx.is_closed() || stop_flag.is_stopped() { break }
+            continue
+        }
+        let told = part.meta.with { mv =>
+            part.stores.with { sv => read_account_part(sv.acct_view, mv.exact, part.keys.view_of(), part.most_bytes, mut recent) }
+        }
+        let _ = part.back.send(move told)
+        release_account_part(move part)
+        parts += 1u64
+    }
+    parts
+}
+
+priv fn read_account_part(
+    view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+    keys: [(codec.Key, u64)],
+    most_bytes: u64,
+    mut recent: accounts.RecentReads,
+) -> AccountPartTold needs { std.sys.Fs } {
+    let text = std.bytes.Bytes.with_capacity(keys.len() * 512u64 + 64u64)
+    let out = AccountPartTold { text: [], ends: Vec.with_capacity(keys.len()), data_bytes: 0u64, is_read: true }
+    for i in 0u64..keys.len() {
+        let (key, place) = keys[i]
+        let .Ok(account) = try view.get_recent(key, mut recent) else {
+            out.is_read = false
+            return out
+        }
+        if account is .Some(a) { out.data_bytes = out.data_bytes.saturating_add(a.data.len()) }
+        // The question is refused as a whole then, nobody needs the rest.
+        if out.data_bytes > most_bytes { return out }
+        codec.json_write(view_account_lookup_json(key, account, exact, view.changed_by(key)), mut text)
+        out.ends.push((place, text.len()))
+    }
+    out.text = text.into_vec()
+    out
+}
+
+/// Starts the readers. Gives the ends of their queues: one for each.
+priv fn start_account_readers(
+    stop_flag: evloop.StopFlag,
+    mut threads: Vec<std.sys.Thread<u64>>,
+) -> Vec<std.sync.Channel<AccountPart>> needs { std.sys.Fs, std.sys.Threads } {
+    let queues: Vec<std.sync.Channel<AccountPart>> = Vec.new_linear<std.sync.Channel<AccountPart>>()
+    for n in 0u64..ACCOUNT_READERS {
+        let queue = std.sync.Channel.new<AccountPart>(ACCOUNT_PARTS_CAP)
+        let arg = AccountReaderArg { rx: queue.with_receiver { r => r.share() }, stop_flag: stop_flag.share() }
+        match std.sys.Thread.spawn(
+            move arg,
+            std.sys.Thread.Options { name: .Some("acc-read-$n"), stack_bytes: .None },
+            account_reader_entry,
+        ) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                release_account_reader_arg(move ret)
+                // Nobody would take the parts out of it.
+                queue.close()
+            },
+        }
+        queues.push_linear(move queue)
+    }
+    queues
+}
+
+priv fn share_account_queues(queues: Vec<std.sync.Channel<AccountPart>>) -> Vec<std.sync.Sink<AccountPart>> {
+    let out: Vec<std.sync.Sink<AccountPart>> = Vec.new_linear<std.sync.Sink<AccountPart>>()
+    for i in 0u64..queues.len() { out.push_linear(queues[i].sink()) }
+    out
+}
+
+priv fn finish_account_queues(move queues: Vec<std.sync.Channel<AccountPart>>) {
+    queues.drain_with { move q => std.sync.Channel.close_drain(move q) { move part => release_account_part(move part) } }
+}
+
+priv linear struct AccountsWorkerArg {
+    query: QueryWorkerArg
+    readers: Vec<std.sync.Sink<AccountPart>>
+    absent_corrected: evloop.AtomicCounter
+}
+
+priv fn release_accounts_worker_arg(move arg: AccountsWorkerArg) {
+    let AccountsWorkerArg { query, readers, absent_corrected } = move arg
+    release_query_worker_arg(move query)
+    readers.drain_with { move r => r.release() }
+    absent_corrected.release()
+}
+
+priv fn accounts_worker_entry(move arg: AccountsWorkerArg) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads, std.sys.Stdio } {
+    let handled: u64 = 0u64
+    loop {
+        if arg.query.stop_flag.is_stopped() { break }
+        let .Some(job) = arg.query.rx.recv_timeout(MT_WORKER_RECV_NS).ok() else {
+            if arg.query.rx.is_closed() { break }
+            continue
+        }
+        let resp = if job.req.path == "/state/accounts" {
+            answer_many_accounts(job.req, job.exempt, arg.query.stores_cell, arg.query.meta_cell, arg.readers, arg.absent_corrected)
+        } else {
+            let leave = ScanLeave.quick(std.sys.Clock.now())
+            answer_query_job(arg.query, job, mut leave)
+        }
+        arg.query.stats.record_completed()
+        handled += 1u64
+        let _ = arg.query.reply_tx.send(AsyncHttpReply { conn_id: job.conn_id, fd: job.fd, response: move resp, want_ka: job.want_ka })
+    }
+    release_accounts_worker_arg(move arg)
+    handled
+}
+
+/// Which reader looks for the account. Addresses are often made to begin or to end in a certain way, in the middle they are as they come.
+priv fn account_reader_of(key: codec.Key, readers: u64) -> u64 {
+    key.bytes[15].to_u64() % readers
+}
+
+priv fn answer_many_accounts(
+    req: http.HttpRequest,
+    is_ours: bool,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    readers: Vec<std.sync.Sink<AccountPart>>,
+    absent_corrected: evloop.AtomicCounter,
+) -> http.HttpResponse needs { std.sys.Fs, std.sys.Stdio } {
+    let asked = match asked_accounts(req, is_ours) {
+        .Ok(a) => a,
+        .Err(resp) => return resp,
+    }
+    let (meta, stores) = load_consistent_mt_views(meta_cell, stores_cell)
+    let slots = meta.with { mv => stores.with { sv => (sv.acct_view.slot(), mv.exact_slot, mv.head_slot) } }
+    // A layer is just coming in, or there is nobody to read: the plain way knows what to say then.
+    if slots.0 != slots.1 || readers.is_empty() {
+        std.sync.Shared.release(move stores)
+        std.sync.Shared.release(move meta)
+        return handle_state_post_accounts_mt(req, is_ours, stores_cell, meta_cell, absent_corrected)
+    }
+    let told = ask_account_readers(asked, meta, stores, readers)
+    std.sync.Shared.release(move stores)
+    std.sync.Shared.release(move meta)
+    let .Some(parts) = move told else { return rest_error(500u16, "account store batch read error", req.headers) }
+
+    let data_bytes: u64 = 0u64
+    let text_bytes: u64 = 0u64
+    for i in 0u64..parts.len() {
+        data_bytes = data_bytes.saturating_add(parts[i].data_bytes)
+        text_bytes += parts[i].text.len()
+    }
+    if data_bytes > asked.most_bytes { return rest_error(400u16, MANY_ACCOUNTS_TOO_BIG_MSG, req.headers) }
+    rest_json_text_response(200u16, join_account_parts(asked, parts, slots.1, std.num.max(slots.2, slots.1), text_bytes), "no-store", req.headers)
+}
+
+/// Shares the keys out among the readers and waits for all of them.
+priv fn ask_account_readers(
+    asked: AskedAccounts,
+    meta: std.sync.Shared<LiveMetaView>,
+    stores: std.sync.Shared<StoreViews>,
+    readers: Vec<std.sync.Sink<AccountPart>>,
+) -> Option<Vec<AccountPartTold>> {
+    let shares: Vec<Vec<(codec.Key, u64)>> = Vec.with_capacity(readers.len())
+    for _ in 0u64..readers.len() { shares.push([]) }
+    for i in 0u64..asked.keys.len() {
+        if asked.keys[i] is .Some(key) { shares[account_reader_of(key, readers.len())].push((key, i)) }
+    }
+    let back = std.sync.Channel.new<AccountPartTold>(readers.len())
+    // The first reader may be done before the next one is asked. Without this one its sink would be the last, and the channel closed for good.
+    let own = back.sink()
+    let waiting: u64 = 0u64
+    let is_whole = true
+    let n: u64 = 0u64
+    for keys in move shares {
+        let reader = n
+        n += 1u64
+        if keys.is_empty() { continue }
+        let part = AccountPart { stores: stores.share(), meta: meta.share(), keys: move keys, most_bytes: asked.most_bytes, back: back.sink() }
+        match readers[reader].send(move part) {
+            .Ok(_) => { waiting += 1u64 },
+            .Err(.Closed { item }) => {
+                release_account_part(move item)
+                is_whole = false
+            },
+            .Err(.Full { item }) => {
+                release_account_part(move item)
+                is_whole = false
+            },
+        }
+    }
+    let parts: Vec<AccountPartTold> = Vec.with_capacity(waiting)
+    while is_whole && parts.len() < waiting {
+        let .Some(told) = back.recv_timeout(ACCOUNT_PART_NS).ok() else {
+            is_whole = false
+            break
+        }
+        is_whole = told.is_read
+        parts.push(move told)
+    }
+    own.release()
+    back.release()
+    if is_whole { .Some(move parts) } else { .None }
+}
+
+/// The answer, with every account in the place where its key stands in the question.
+priv fn join_account_parts(asked: AskedAccounts, parts: Vec<AccountPartTold>, exact_slot: u64, head_slot: u64, text_bytes: u64) -> Vec<u8> {
+    // Of each place: the number of its part and one, and its piece of the text.
+    let pieces: Vec<(u64, u64, u64)> = Vec.filled(asked.keys.len(), (0u64, 0u64, 0u64))
+    for p in 0u64..parts.len() {
+        let from: u64 = 0u64
+        for e in 0u64..parts[p].ends.len() {
+            let (place, to) = parts[p].ends[e]
+            pieces[place] = (p + 1u64, from, to)
+            from = to
+        }
+    }
+    let no_address = json_to_bytes(no_account_json(exact_slot))
+    let out = std.bytes.Bytes.with_capacity(text_bytes + asked.keys.len() + 96u64)
+    out.push_str("{\"slot\":")
+    out.push_u64(head_slot)
+    out.push_str(",\"exactSlot\":")
+    out.push_u64(exact_slot)
+    out.push_str(",\"accounts\":[")
+    for i in 0u64..pieces.len() {
+        if i > 0u64 { out.push_str(",") }
+        let (part, from, to) = pieces[i]
+        if part == 0u64 {
+            out.push_bytes(no_address.view_of())
+        } else {
+            out.push_bytes(parts[part - 1u64].text.view_of()[from..to])
+        }
+    }
+    out.push_str("]}")
+    out.into_vec()
+}
+
+const MANY_ACCOUNTS_TOO_BIG_MSG: str = "these accounts have more than 32 MB of data, ask for fewer at once"
+
+/// What is asked for: a key in each place, or nothing where the word is no address. `most_bytes`: so much data they may have together.
+priv struct AskedAccounts {
+    keys: Vec<Option<codec.Key>>
+    most_bytes: u64
+}
+
+/// Reads the question. An error is the whole answer.
+priv fn asked_accounts(req: http.HttpRequest, is_ours: bool) -> Result<AskedAccounts, http.HttpResponse> {
+    let body = match decode_request_body_checked(req, SEED_BODY_LIMIT) {
+        .Ok(b) => move b,
+        .Err((st, msg)) => return .Err(rest_error(st, msg, req.headers)),
+    }
+    let words = match split_whitespace_or_comma_tokens(body.view_of()) {
+        .Ok(t) => t,
+        .Err(msg) => return .Err(rest_error(400u16, msg, req.headers)),
+    }
+    let most = if is_ours { MAX_REST_OWN_ACCOUNTS_BATCH } else { MAX_REST_ACCOUNTS_BATCH }
+    if words.len() > most { return .Err(rest_error(400u16, "too many pubkeys (max $most)", req.headers)) }
+    let keys: Vec<Option<codec.Key>> = Vec.with_capacity(words.len())
+    for i in 0u64..words.len() {
+        keys.push(match try codec.key_from_base58(words[i]) {
+            .Ok(k) => .Some(k),
+            .Err(_) => .None,
+        })
+    }
+    .Ok(AskedAccounts { keys: move keys, most_bytes: if is_ours { std.u64.MAX } else { MAX_REST_ACCOUNTS_BYTES } })
+}
+
+/// What an answer says in the place of a word that is no address.
+priv fn no_account_json(exact_slot: u64) -> codec.JsonValue {
+    .Object([
+        ("slot", .Uint(exact_slot)),
+        ("known", .Bool(false)),
+        ("sure", .Bool(false)),
+        ("stale", .Bool(false)),
+        ("exact", .Bool(false)),
+        ("partial", .Bool(false)),
+        ("changedSlot", .Null),
+        ("account", .Null),
+    ])
+}

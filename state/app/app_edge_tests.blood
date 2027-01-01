@@ -1,0 +1,1403 @@
+/// Adversarial review & live loopback end-to-end test suite for `state_app` (`blood-state`).
+/// Verifies:
+/// 1. All 54+ environment variables, fallback aliases (`DATA_DIR`, `RPC_BIND`, `RPC_UNIX_SOCKET`,
+///    `GRPC_BIND`, `SHREDSTREAM_BIND`, `TRUST_PROXY`), bounds clamping, conditional defaults,
+///    and Jito region shorthand expansion.
+/// 2. Offline `fastload` (full tar+zstd snapshot + incremental layer + local `.btap`
+///    blocks) -> full process drop -> fresh `StateServer.open` with ZERO network access -> live
+///    loopback TCP HTTP/1.1 JSON-RPC & REST queries (`getAccountInfo`, `getBalance`, `getSupply`,
+///    `getTokenAccountsByOwner`, `getBlock`, `getTransaction`, `getLeaderSchedule`, `getEpochInfo`,
+///    `getPriorityFeeEstimate`, `/state/tokens/:owner`, `/state/holders/:mint`, `/v1/tx/:sig`,
+///    `/v1/block/:slot`, `/v1/fees`, `/state/health`).
+/// 3. JSON-RPC 2.0 strictness (`[]`, >100, `-32700`, `-32600`, `-32601`, method >64B, omitted
+///    `id` notifications, `Content-Encoding: zstd` valid/corrupt/zip-bomb/415, `Accept-Encoding: zstd`,
+///    `GET /rpc?m=...&params=...` default `id=1`, mixed-source batch, `x-blood-proof`, CORS `OPTIONS`).
+/// 4. Commit `e3f63f9` / `docs/changes.md` `/state/health` `"lost"` (`s.exact.lost_count()`),
+///    official Cloudflare IPv4/IPv6 CIDR trust, anti-spoof header checks, `TRUST_PROXY`, IPv6 `/64`.
+/// 5. Live loopback RFC 6455 WebSocket subscriptions (`slotSubscribe`/`Unsubscribe`,
+///    `signatureSubscribe` immediate notification, WS batch >16, malformed/unmasked frames, clean
+///    unregister on close).
+/// 6. Live loopback Unix socket HTTP/1.1 (with zstd) + all 6 Yellowstone gRPC unary RPCs +
+///    `Subscribe` + `SubscribeEntries` + truncated gRPC frame + malformed HTTP/2 `h2c` preface.
+/// 7. Crash-safe `persist.blood` (`state_meta.bin` CRC32C bit-flip/truncation + `bank.bbls`
+///    fallback) and pipelined HTTP/1.1 keep-alive + WS upgrade in `LiveConn`.
+namespace state_app
+
+// ---------------------------------------------------------------------------
+// Self-Contained Fixtures for Adversarial & E2E Tests
+// ---------------------------------------------------------------------------
+
+priv fn rev_key(tag: u8, id: u8) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = tag
+    b[1] = id
+    for i in 2u64..32u64 {
+        b[i] = ((tag.to_u64() * 37u64 + id.to_u64() * 11u64 + i * 17u64) & 0xffu64).to_u8()
+    }
+    codec.Key { bytes: b }
+}
+
+priv fn rev_sig(tag: u8) -> codec.Signature {
+    let b: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        b[i] = ((tag.to_u64() * 29u64 + i * 13u64 + 7u64) & 0xffu64).to_u8()
+    }
+    codec.Signature { bytes: b }
+}
+
+/// Builds a valid 40-byte Solana `SysvarClock` account payload.
+priv fn rev_sysvar_clock_data(slot: u64, epoch: u64, unix_ts: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_u64_le(slot)
+    out.push_u64_le((unix_ts - 1000i64).to_u64())
+    out.push_u64_le(epoch)
+    out.push_u64_le(epoch + 1u64)
+    out.push_u64_le(unix_ts.to_u64())
+    out.into_vec()
+}
+
+/// Builds a valid 82-byte initialized SPL Token Mint account.
+priv fn rev_spl_mint_data(mint_auth: codec.Key, supply: u64, decimals: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(82)
+    out.push_u32_le(1u32)            // 0..4: COption::Some
+    out.push_bytes(mint_auth.bytes)  // 4..36: mint_authority
+    out.push_u64_le(supply)          // 36..44: supply
+    out.push_byte(decimals)          // 44: decimals
+    out.push_byte(1u8)               // 45: is_initialized = true
+    out.push_u32_le(0u32)            // 46..50: freeze_authority = None
+    for _ in 50u64..82u64 {
+        out.push_byte(0u8)
+    }
+    out.into_vec()
+}
+
+/// Builds a valid 165-byte initialized SPL Token account.
+priv fn rev_spl_token_data(mint: codec.Key, owner: codec.Key, amount: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(165)
+    out.push_bytes(mint.bytes)       // 0..32: mint
+    out.push_bytes(owner.bytes)      // 32..64: owner
+    out.push_u64_le(amount)          // 64..72: amount
+    for _ in 72u64..108u64 {
+        out.push_byte(0u8)
+    }
+    out.push_byte(1u8)               // 108: state = Initialized
+    for _ in 109u64..165u64 {
+        out.push_byte(0u8)
+    }
+    out.into_vec()
+}
+
+priv fn rev_legacy_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    recipient: codec.Key,
+    blockhash: codec.Key,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(1u8)
+    out.push_bytes(sig.bytes)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_byte(3u8)
+    out.push_bytes(payer.bytes)
+    out.push_bytes(recipient.bytes)
+    out.push_bytes(codec.SYSTEM_PROGRAM_ID.bytes)
+    out.push_bytes(blockhash.bytes)
+    out.push_byte(1u8)
+    out.push_byte(2u8)
+    out.push_byte(2u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_byte(4u8)
+    out.push_byte(2u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.into_vec()
+}
+
+priv fn rev_req(
+    method: str,
+    path: str,
+    query: str,
+    headers: [(str, str)],
+    body: [u8],
+    peer_ip: str,
+) -> http.HttpRequest {
+    let hdrs: Vec<(str, str)> = Vec.with_capacity(headers.len())
+    for i in 0u64..headers.len() {
+        hdrs.push((headers[i].0.clone(), headers[i].1.clone()))
+    }
+    http.HttpRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        headers: move hdrs,
+        body: body.to_vec(),
+        keep_alive: false,
+        peer_ip: peer_ip.clone(),
+    }
+}
+
+priv fn rev_json(resp: http.HttpResponse) -> codec.JsonValue {
+    match try codec.json_parse(resp.body.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => .Null,
+    }
+}
+
+priv fn rev_serve_n_http_conns(
+    srv: http.HttpServer,
+    mut s: StateServer,
+    count: u64,
+    peer: str,
+    is_unix: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let served: u64 = 0
+    for _ in 0u64..count {
+        let .Ok(cfd) = try srv.accept_blocking() else { break }
+        defer std.sys.Net.close_quiet(move cfd)
+        let _ = serve_http_or_ws_conn(mut s, cfd, peer, is_unix)
+        served += 1u64
+    }
+    served
+}
+
+priv fn rev_http_rpc_call(port: u16, body: str) -> codec.JsonValue needs { std.sys.Net } {
+    let resp = match try http.http_client_post(
+        "127.0.0.1",
+        port,
+        "/state/rpc",
+        std.bytes.of_str(body).view_of(),
+        [("content-type", "application/json")],
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return .Null,
+    }
+    if resp.status != 200u16 { return .Null }
+    rev_json(resp)
+}
+
+priv fn rev_http_get_json(port: u16, path: str) -> (u16, codec.JsonValue) needs { std.sys.Net } {
+    let resp = match try http.http_client_get("127.0.0.1", port, path, []) {
+        .Ok(r) => r,
+        .Err(_) => return (0u16, .Null),
+    }
+    (resp.status, rev_json(resp))
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: All Env Vars, Aliases, Bounds, Conditional Defaults & Jito Shorthands
+// ---------------------------------------------------------------------------
+
+test "env aliases, conditional defaults, float rate limits, Jito bounds & region shorthands" {
+    // 1. Default values match Rust oracle (`DEFAULT_SHREDSTREAM_MAX_SUBS = 64`, conditional owner cache = 128).
+    provide { std.sys.Env.Test } {
+        let def_cfg = ServerConfig.from_env()
+        assert def_cfg.shredstream_max_subs == 64u64
+        assert def_cfg.state_hot_cache_mb == 512u64
+        assert def_cfg.state_owner_token_cache_mb == 128u64
+        assert def_cfg.trust_proxy
+        assert !def_cfg.snapshot_force
+    }
+
+    // 2. Conditional `STATE_OWNER_TOKEN_CACHE_MB`: >= 2048 MB hot cache -> 512 MB default.
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("STATE_HOT_CACHE_MB", "4096")
+        let big_cfg = ServerConfig.from_env()
+        assert big_cfg.state_owner_token_cache_mb == 512u64
+    }
+
+    // 3. Fallback aliases + float RPS/burst + Jito range rejection + shorthand region URLs + extra Rust vars.
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("DATA_DIR", "/var/lib/blood-m5")
+        std.sys.Env.Test.set("RPC_BIND", "0.0.0.0:9900")
+        std.sys.Env.Test.set("RPC_UNIX_SOCKET", "/run/blood/rpc.sock")
+        std.sys.Env.Test.set("GRPC_BIND", "127.0.0.1:10055")
+        std.sys.Env.Test.set("SHREDSTREAM_BIND", "127.0.0.1:10056")
+        std.sys.Env.Test.set("TRUST_PROXY", "0")
+        std.sys.Env.Test.set("SNAPSHOT_FORCE", "true")
+        std.sys.Env.Test.set("TOKIO_WORKER_THREADS", "12")
+        std.sys.Env.Test.set("FASTLOAD_CACHE_MB", "256")
+        std.sys.Env.Test.set("BLOOD_RPC_RATE_LIMIT_RPS", "12.75")
+        std.sys.Env.Test.set("BLOOD_RPC_RATE_LIMIT_BURST", "0.4")
+        std.sys.Env.Test.set("JITO_TIMEOUT_MS", "50")         // out of [250, 60000] -> default
+        std.sys.Env.Test.set("JITO_WRITE_TIMEOUT_MS", "99999") // out of [100, 30000] -> default
+        std.sys.Env.Test.set("JITO_COOLDOWN_MS", "10")        // out of [100, 60000] -> default
+        std.sys.Env.Test.set("JITO_REGIONS", "ams, ny, tokyo, https://custom.jito.example///")
+
+        let acfg = ServerConfig.from_env()
+        assert acfg.state_dir == "/var/lib/blood-m5"
+        assert acfg.host == "0.0.0.0"
+        assert acfg.port == 9900u16
+        assert acfg.unix_socket == "/run/blood/rpc.sock"
+        assert acfg.grpc_addr == "127.0.0.1:10055"
+        assert acfg.shredstream_addr == "127.0.0.1:10056"
+        assert !acfg.trust_proxy
+        assert acfg.snapshot_force
+        assert acfg.worker_threads == 12u64
+        assert acfg.fastload_cache_mb == 256u64
+        assert acfg.rpc_rate_limit_rps == 12u64
+        assert acfg.rpc_rate_limit_burst == 24u64
+        assert acfg.jito_timeout_ms == send.DEFAULT_JITO_REQUEST_TIMEOUT_MS
+        assert acfg.jito_write_timeout_ms == send.DEFAULT_JITO_WRITE_TIMEOUT_MS
+        assert acfg.jito_cooldown_ms == send.DEFAULT_JITO_RATE_LIMIT_COOLDOWN_MS
+        assert acfg.resolved_snapshot_dir() == "/var/lib/snapshot"
+        assert acfg.resolved_layer_dir() == "/var/lib/layers"
+
+        let jcfg = acfg.to_jito_config()
+        assert jcfg.regions.len() == 4u64
+        assert jcfg.regions[0] == "https://amsterdam.mainnet.block-engine.jito.wtf"
+        assert jcfg.regions[1] == "https://ny.mainnet.block-engine.jito.wtf"
+        assert jcfg.regions[2] == "https://tokyo.mainnet.block-engine.jito.wtf"
+        assert jcfg.regions[3] == "https://custom.jito.example"
+
+        // Valid in-range Jito bounds are accepted verbatim.
+        std.sys.Env.Test.set("JITO_TIMEOUT_MS", "250")
+        std.sys.Env.Test.set("JITO_WRITE_TIMEOUT_MS", "30000")
+        std.sys.Env.Test.set("JITO_COOLDOWN_MS", "100")
+        let bcfg = ServerConfig.from_env()
+        assert bcfg.jito_timeout_ms == 250u64
+        assert bcfg.jito_write_timeout_ms == 30_000u64
+        assert bcfg.jito_cooldown_ms == 100u64
+
+        // 4. Primary `STATE_*` always takes precedence over fallback aliases.
+        std.sys.Env.Test.set("STATE_DIR", "/primary/state")
+        std.sys.Env.Test.set("STATE_PORT", "8895")
+        let pcfg = ServerConfig.from_env()
+        assert pcfg.state_dir == "/primary/state"
+        assert pcfg.port == 8895u16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Offline fastload -> Reopen -> Live Loopback HTTP E2E
+// ---------------------------------------------------------------------------
+
+test "offline fastload (snapshot + layer + btap) -> reopen -> live HTTP JSON-RPC & REST" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bs_rev_m5")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let data_dir = std.path.join(tmp.path(), "data")
+        let snap_path = std.path.join(tmp.path(), "snapshot-400000000.tar.zst")
+        let layer_path = std.path.join(tmp.path(), "incremental-snapshot-400000000-400000005.tar.zst")
+        let btap_path = std.path.join(tmp.path(), "blocks.btap")
+
+        let payer = rev_key(0x11, 1)
+        let recipient = rev_key(0x22, 2)
+        let untouched = rev_key(0x23, 3)
+        let mint = rev_key(0x33, 4)
+        let mint_auth = rev_key(0x34, 5)
+        let owner_a = rev_key(0x41, 6)
+        let owner_b = rev_key(0x42, 7)
+        let tok_a = rev_key(0x51, 8)
+        let tok_b = rev_key(0x52, 9)
+        let unknown_mint = rev_key(0x99, 99)
+
+        let bh_snap = rev_key(0xa1, 1)
+        let bh_layer = rev_key(0xa2, 2)
+        let bh_blk6 = rev_key(0xa3, 3)
+        let sig_blk6 = rev_sig(42)
+
+        // Full snapshot at slot 400_000_000 (including real 40-byte SysvarClock for `getSupply`!):
+        // Total capitalization: 10B + 2B + 4B + 1B + 1B + 1B + 1B = 20_000_000_000 lamports.
+        let recent_bt = (clock_now_ms() / 1_000u64).to_i64()
+        let clock_data = rev_sysvar_clock_data(400_000_000u64, 925u64, recent_bt)
+        let full_accts: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: payer, lamports: 10_000_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] },
+            TestSnapAcct { key: recipient, lamports: 2_000_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] },
+            TestSnapAcct { key: untouched, lamports: 4_000_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] },
+            TestSnapAcct { key: mint, lamports: 1_000_000_000u64, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, data: rev_spl_mint_data(mint_auth, 1_000_000_000u64, 6u8) },
+            TestSnapAcct { key: tok_a, lamports: 1_000_000_000u64, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, data: rev_spl_token_data(mint, owner_a, 750_000_000u64) },
+            TestSnapAcct { key: tok_b, lamports: 1_000_000_000u64, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, data: rev_spl_token_data(mint, owner_b, 250_000_000u64) },
+            TestSnapAcct { key: codec.SYSVAR_CLOCK_ID, lamports: 1_000_000_000u64, owner: codec.SYSVAR_OWNER_ID, executable: false, data: clock_data.view_of().to_vec() },
+        ]
+        let snap_bytes = build_real_full_snapshot_zst(400_000_000u64, bh_snap, full_accts.view_of())?
+        std.sys.Fs.write(snap_path, snap_bytes)?
+
+        // Incremental layer 400_000_000 -> 400_000_005: updates recipient 2B -> 5B (new cap = 23_000_000_000).
+        let layer_changes: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: recipient, lamports: 5_000_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] },
+        ]
+        let final_accts: Vec<TestSnapAcct> = [
+            TestSnapAcct { key: payer, lamports: 10_000_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] },
+            TestSnapAcct { key: recipient, lamports: 5_000_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] },
+            TestSnapAcct { key: untouched, lamports: 4_000_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] },
+            TestSnapAcct { key: mint, lamports: 1_000_000_000u64, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, data: rev_spl_mint_data(mint_auth, 1_000_000_000u64, 6u8) },
+            TestSnapAcct { key: tok_a, lamports: 1_000_000_000u64, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, data: rev_spl_token_data(mint, owner_a, 750_000_000u64) },
+            TestSnapAcct { key: tok_b, lamports: 1_000_000_000u64, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, data: rev_spl_token_data(mint, owner_b, 250_000_000u64) },
+            TestSnapAcct { key: codec.SYSVAR_CLOCK_ID, lamports: 1_000_000_000u64, owner: codec.SYSVAR_OWNER_ID, executable: false, data: clock_data.view_of().to_vec() },
+        ]
+        let layer_bytes = build_real_incremental_layer_zst(
+            400_000_000u64,
+            400_000_005u64,
+            bh_layer,
+            layer_changes.view_of(),
+            final_accts.view_of(),
+        )?
+        std.sys.Fs.write(layer_path, layer_bytes)?
+
+        // Local BTAP block fixture at slot 400_000_006 (parent 400_000_005) writing payer + recipient.
+        let raw_tx6 = rev_legacy_tx(sig_blk6, payer, recipient, bh_layer)
+        let btap_bytes = tap.encode_btap_frame(tap.TapFrame.Block {
+            slot: 400_000_006u64,
+            parent_slot: 400_000_005u64,
+            block_time: recent_bt,
+            blockhash: bh_blk6,
+            txs: [move raw_tx6],
+        })
+        std.sys.Fs.write(btap_path, btap_bytes)?
+
+        // Step A: Run offline `fastload` with snapshot + layer + btap!
+        let fl_layers: Vec<str> = [layer_path.clone()]
+        let fl_rep = run_fastload_with_extras(snap_path, data_dir, fl_layers.view_of(), .Some(btap_path))?
+        assert fl_rep.slot == 400_000_000u64
+        assert fl_rep.accounts_loaded == 7u64
+
+        // Verify crash-safe persistence artifacts were written to DATA_DIR.
+        assert std.sys.Fs.exists(std.path.join(data_dir, STATE_META_FILE))?
+        assert std.sys.Fs.exists(std.path.join(data_dir, BANK_BBLS_FILE))?
+
+        // Step B: Fresh `StateServer.open` on `data_dir` with ZERO network access!
+        let cfg = ServerConfig.default_with_dir(data_dir)
+        let server = StateServer.open(cfg)?
+        assert server.rpc_ctx.store.base_slot() == 400_000_000u64
+        assert server.rpc_ctx.store.exact_slot() == 400_000_005u64
+        assert server.rpc_ctx.exact.exact_slot == 400_000_005u64
+        assert server.rpc_ctx.exact.contiguous_slot == 400_000_006u64
+        assert server.rpc_ctx.exact.tip_slot == 400_000_006u64
+        assert server.rpc_ctx.exact.lost_count() == 0u64
+        assert server.rpc_ctx.exact.is_touched(payer)
+        assert !server.rpc_ctx.exact.is_touched(untouched)
+        assert server.rpc_ctx.bank_state.slot == 400_000_006u64
+        assert server.rpc_ctx.bank_state.capitalization == 23_000_000_000u64
+        assert server.rpc_ctx.idx.total_supply == 23_000_000_000u64
+        assert !server.rpc_ctx.sched.leaders.is_empty()
+
+        // Step C: Serve real loopback TCP HTTP/1.1 queries against the reopened server!
+        let srv = http.HttpServer.bind_tcp("127.0.0.1", 0u16, MAX_HTTP_BODY_BYTES)?
+        defer http.HttpServer.close(move srv)
+        let port = srv.port
+
+        let untouched_b58 = codec.key_to_base58(untouched)
+        let recipient_b58 = codec.key_to_base58(recipient)
+        let tok_a_b58 = codec.key_to_base58(tok_a)
+        let owner_a_b58 = codec.key_to_base58(owner_a)
+        let mint_b58 = codec.key_to_base58(mint)
+        let unknown_mint_b58 = codec.key_to_base58(unknown_mint)
+        let sig6_b58 = codec.sig_to_base58(sig_blk6)
+        let bh6_b58 = codec.key_to_base58(bh_blk6)
+
+        // Execute 20 live HTTP/1.1 requests over loopback TCP concurrently with server thread.
+        let fail_step: u32 = scope {
+            let t = fork {
+                rev_run_m5_client(
+                    port,
+                    untouched_b58,
+                    recipient_b58,
+                    tok_a_b58,
+                    owner_a_b58,
+                    mint_b58,
+                    unknown_mint_b58,
+                    sig6_b58,
+                    bh6_b58,
+                )
+            }
+            let served = rev_serve_n_http_conns(srv, mut server, 20u64, "127.0.0.1", false)
+            let joined = t.join()
+            assert served == 20u64
+            match joined {
+                .Ok(code) => code,
+                .Err(_) => 999u32,
+            }
+        }
+        assert fail_step == 0u32
+    }
+}
+
+priv fn rev_run_m5_client(
+    port: u16,
+    untouched_b58: str,
+    recipient_b58: str,
+    tok_a_b58: str,
+    owner_a_b58: str,
+    mint_b58: str,
+    unknown_mint_b58: str,
+    sig6_b58: str,
+    bh6_b58: str,
+) -> u32 needs { std.sys.Net } {
+    let fail_step: u32 = 0
+
+    // 1. getBalance (untouched -> answers cleanly at tip slot 400_000_006!)
+    let j_bal = rev_http_rpc_call(port, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getBalance\",\"params\":[\"$untouched_b58\"]}")
+    if fail_step == 0u32 && !(json_field(j_bal, "result") is .Some(r1)
+        && json_field(r1, "value") is .Some(v1) && v1.as_u64() == .Some(4_000_000_000u64)
+        && json_field(r1, "context") is .Some(c1)
+        && json_field(c1, "slot") is .Some(s1) && s1.as_u64() == .Some(400_000_006u64)) { fail_step = 1u32 }
+
+    // 2. getAccountInfo (jsonParsed on SPL Token account!)
+    let j_ai = rev_http_rpc_call(port, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"getAccountInfo\",\"params\":[\"$tok_a_b58\",{\"encoding\":\"jsonParsed\"}]}")
+    if fail_step == 0u32 && !(json_field(j_ai, "result") is .Some(r2) && json_field(r2, "value") is .Some(.Object(_))) { fail_step = 2u32 }
+
+    // 3. getAccountInfo (base64+zstd)
+    let j_az = rev_http_rpc_call(port, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"getAccountInfo\",\"params\":[\"$tok_a_b58\",{\"encoding\":\"base64+zstd\"}]}")
+    if fail_step == 0u32 && !(json_field(j_az, "result") is .Some(r3) && json_field(r3, "value") is .Some(.Object(_))) { fail_step = 3u32 }
+
+    // 4. getMultipleAccounts
+    let j_ma = rev_http_rpc_call(port, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"getMultipleAccounts\",\"params\":[[\"$untouched_b58\",\"$tok_a_b58\"]]}")
+    if fail_step == 0u32 && !(json_field(j_ma, "result") is .Some(r4) && json_field(r4, "value") is .Some(.Array(arr4)) && arr4.len() == 2u64) { fail_step = 4u32 }
+
+    // 5. getTokenAccountsByOwner
+    let j_ta = rev_http_rpc_call(port, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"getTokenAccountsByOwner\",\"params\":[\"$owner_a_b58\",{\"mint\":\"$mint_b58\"}]}")
+    if fail_step == 0u32 && !(json_field(j_ta, "result") is .Some(r5) && json_field(r5, "value") is .Some(.Array(arr5)) && arr5.len() == 1u64) { fail_step = 5u32 }
+
+    // 6. getSupply (restored capitalization = 23_000_000_000!)
+    let j_sup = rev_http_rpc_call(port, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"getSupply\"}")
+    if fail_step == 0u32 && !(json_field(j_sup, "result") is .Some(r6)
+        && json_field(r6, "value") is .Some(v6)
+        && json_field(v6, "total") is .Some(t6) && t6.as_u64() == .Some(23_000_000_000u64)) { fail_step = 6u32 }
+
+    // 7. getSlot == 400_000_006
+    let j_sl = rev_http_rpc_call(port, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"getSlot\"}")
+    if fail_step == 0u32 && !(json_field(j_sl, "result") is .Some(r7) && r7.as_u64() == .Some(400_000_006u64)) { fail_step = 7u32 }
+
+    // 8. getLatestBlockhash == bh_blk6
+    let j_bh = rev_http_rpc_call(port, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"getLatestBlockhash\"}")
+    if fail_step == 0u32 && !(json_field(j_bh, "result") is .Some(r8)
+        && json_field(r8, "value") is .Some(v8)
+        && json_field(v8, "blockhash") is .Some(b8) && b8.as_str() == .Some(bh6_b58.clone())) { fail_step = 8u32 }
+
+    // 9. getEpochInfo
+    let j_ep = rev_http_rpc_call(port, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"getEpochInfo\"}")
+    if fail_step == 0u32 && !(json_field(j_ep, "result") is .Some(r9)
+        && json_field(r9, "absoluteSlot") is .Some(s9) && s9.as_u64() == .Some(400_000_006u64)) { fail_step = 9u32 }
+
+    // 10. getLeaderSchedule (restored from persisted `state_meta.bin` epoch_stakes!)
+    let j_ls = rev_http_rpc_call(port, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"getLeaderSchedule\"}")
+    if fail_step == 0u32 && !(json_field(j_ls, "result") is .Some(.Object(ls_fields)) && ls_fields.len() == 2u64) { fail_step = 10u32 }
+
+    // 11. getBlock(400_000_006)
+    let j_blk = rev_http_rpc_call(port, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"getBlock\",\"params\":[400000006]}")
+    if fail_step == 0u32 && !(json_field(j_blk, "result") is .Some(r11)
+        && json_field(r11, "blockhash") is .Some(b11) && b11.as_str() == .Some(bh6_b58.clone())) { fail_step = 11u32 }
+
+    // 12. getTransaction(sig_blk6)
+    let j_tx = rev_http_rpc_call(port, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"getTransaction\",\"params\":[\"$sig6_b58\"]}")
+    if fail_step == 0u32 && !(json_field(j_tx, "result") is .Some(r12)
+        && json_field(r12, "slot") is .Some(s12) && s12.as_u64() == .Some(400_000_006u64)) { fail_step = 12u32 }
+
+    // 13. getPriorityFeeEstimate (replayed into FeeOracle on boot!)
+    let j_fee = rev_http_rpc_call(port, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"getPriorityFeeEstimate\",\"params\":[{}]}")
+    if fail_step == 0u32 && !(json_field(j_fee, "result") is .Some(.Object(_))) { fail_step = 13u32 }
+
+    // 14. GET /state/tokens/<owner_a> (real decimals=6, uiAmountString="750")
+    let (st_tok, j_rtok) = rev_http_get_json(port, "/state/tokens/$owner_a_b58")
+    if fail_step == 0u32 {
+        if st_tok != 200u16 {
+            fail_step = 140u32
+        } else if json_field(j_rtok, "tokens") is .Some(.Array(tlist)) {
+            if tlist.len() != 1u64 {
+                fail_step = 141u32
+            } else if !(json_field(tlist[0], "decimals") is .Some(dv) && dv.as_u64() == .Some(6u64)) {
+                fail_step = 142u32
+            } else if !(json_field(tlist[0], "uiAmountString") is .Some(uv) && uv.as_str() == .Some("750")) {
+                fail_step = 143u32
+            }
+        } else {
+            fail_step = 144u32
+        }
+    }
+
+    // 15. GET /state/holders/<mint> (real Holders schema, sorted owner_a > owner_b!)
+    let (st_h, j_rh) = rev_http_get_json(port, "/state/holders/$mint_b58")
+    if fail_step == 0u32 && !(st_h == 200u16
+        && json_field(j_rh, "holderCount") is .Some(hc) && hc.as_u64() == .Some(2u64)
+        && json_field(j_rh, "decimals") is .Some(hd) && hd.as_u64() == .Some(6u64)
+        && json_field(j_rh, "supply") is .Some(hs) && hs.as_str() == .Some("1000000000")
+        && json_field(j_rh, "complete") is .Some(.Bool(true))
+        && json_field(j_rh, "holders") is .Some(.Array(hrows))
+        && hrows.len() == 2u64
+        && json_field(hrows[0], "owner") is .Some(ho0) && ho0.as_str() == .Some(owner_a_b58.clone())) { fail_step = 15u32 }
+
+    // 16. GET /state/holders/<unknown_mint> -> HTTP 404
+    let (st_uh, _) = rev_http_get_json(port, "/state/holders/$unknown_mint_b58")
+    if fail_step == 0u32 && st_uh != 404u16 { fail_step = 16u32 }
+
+    // 17. GET /v1/tx/<sig> (real RPC format + execVerified/status stamped)
+    let (st_vtx, j_vtx) = rev_http_get_json(port, "/v1/tx/$sig6_b58")
+    if fail_step == 0u32 && !(st_vtx == 200u16
+        && json_field(j_vtx, "execVerified") is .Some(.Bool(false))
+        && json_field(j_vtx, "status") is .Some(vs) && vs.as_str() == .Some("unknown")) { fail_step = 17u32 }
+
+    // 18. GET /v1/block/400000006 (real RPC block format)
+    let (st_vb, j_vb) = rev_http_get_json(port, "/v1/block/400000006")
+    if fail_step == 0u32 && !(st_vb == 200u16
+        && json_field(j_vb, "blockhash") is .Some(vbh) && vbh.as_str() == .Some(bh6_b58.clone())) { fail_step = 18u32 }
+
+    // 19. GET /state/health (lost == 0, heal.lost == 0, snapshotSlot == 400000005, indexedSlot == 400000006)
+    let (st_hl, j_hl) = rev_http_get_json(port, "/state/health")
+    if fail_step == 0u32 && !(st_hl == 200u16
+        && json_field(j_hl, "lost") is .Some(lv) && lv.as_u64() == .Some(0u64)
+        && json_field(j_hl, "snapshotSlot") is .Some(ssv) && ssv.as_u64() == .Some(400_000_005u64)
+        && json_field(j_hl, "indexedSlot") is .Some(isv) && isv.as_u64() == .Some(400_000_006u64)
+        && json_field(j_hl, "heal") is .Some(hv)
+        && json_field(hv, "lost") is .Some(hlv) && hlv.as_u64() == .Some(0u64)
+        && json_field(hv, "baseSlot") is .Some(hbv) && hbv.as_u64() == .Some(400_000_000u64)
+        && json_field(j_hl, "ws") is .Some(wv)
+        && json_field(wv, "clients") is .Some(wc) && wc.as_u64() == .Some(0u64)
+        && json_field(wv, "subscriptions") is .Some(ws2) && ws2.as_u64() == .Some(0u64)
+        && json_field(wv, "notificationsSent") is .Some(_)) { fail_step = 19u32 }
+
+    // 20. Verify layer-updated recipient via REST `/state/account/:pubkey` (5 SOL even though touched in 400000006!)
+    let (st_ra, j_ra) = rev_http_get_json(port, "/state/account/$recipient_b58")
+    if fail_step == 0u32 && !(st_ra == 200u16
+        && json_field(j_ra, "stale") is .Some(.Bool(true))
+        && json_field(j_ra, "account") is .Some(ra_acc)
+        && json_field(ra_acc, "lamports") is .Some(rlam) && rlam.as_u64() == .Some(5_000_000_000u64)) { fail_step = 20u32 }
+
+    fail_step
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: JSON-RPC 2.0 Strictness, Content-Encoding: zstd, Accept-Encoding: zstd,
+//         Notifications, GET /rpc?params=..., Mixed Sources, x-blood-proof
+// ---------------------------------------------------------------------------
+
+test "JSON-RPC 2.0 strictness, zstd request/response, notifications, GET params, mixed batch, proof" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_rev_rpc")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        let s = StateServer.open(cfg)?
+
+        // 1. Empty batch `[]` -> -32600
+        let r_empty = s.handle_http_request(rev_req("POST", "/rpc", "", [], b"[]", "127.0.0.1"), false, 100u64, 1000u64)
+        assert r_empty.status == 200u16
+        assert json_field(rev_json(r_empty), "error") is .Some(e0) && json_field(e0, "code") is .Some(c0) && c0.as_i64() == .Some(-32600i64)
+
+        // 2. Batch > 100 -> -32600
+        let b101 = std.bytes.Bytes.new()
+        b101.push_byte('[')
+        for i in 0u64..101u64 {
+            if i > 0u64 { b101.push_byte(',') }
+            b101.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getHealth\"}")
+        }
+        b101.push_byte(']')
+        let r_101 = s.handle_http_request(rev_req("POST", "/rpc", "", [], b101.view_of(), "127.0.0.1"), false, 100u64, 1000u64)
+        assert r_101.status == 200u16
+        assert json_field(rev_json(r_101), "error") is .Some(e1) && json_field(e1, "code") is .Some(c1) && c1.as_i64() == .Some(-32600i64)
+
+        // 3. Parse error -> -32700
+        let r_parse = s.handle_http_request(rev_req("POST", "/rpc", "", [], b"{bad json", "127.0.0.1"), false, 100u64, 1000u64)
+        assert r_parse.status == 200u16
+        assert json_field(rev_json(r_parse), "error") is .Some(e2) && json_field(e2, "code") is .Some(c2) && c2.as_i64() == .Some(-32700i64)
+
+        // 4. Method > 64 bytes -> -32600
+        let m65 = "a".repeat(65)
+        let body65 = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$m65\"}"
+        let r_65 = s.handle_http_request(rev_req("POST", "/rpc", "", [], std.bytes.of_str(body65).view_of(), "127.0.0.1"), false, 100u64, 1000u64)
+        assert json_field(rev_json(r_65), "error") is .Some(e3) && json_field(e3, "code") is .Some(c3) && c3.as_i64() == .Some(-32600i64)
+
+        // 5. Notification (missing `id`): normalized to `"id": null` matching `state/src/rpc.rs`!
+        let r_notif = s.handle_http_request(
+            rev_req("POST", "/rpc", "", [], b"{\"jsonrpc\":\"2.0\",\"method\":\"getHealth\"}", "127.0.0.1"),
+            false,
+            100u64,
+            1000u64,
+        )
+        assert r_notif.status == 200u16
+        let j_notif = rev_json(r_notif)
+        assert json_field(j_notif, "id") is .Some(.Null)
+        assert json_field(j_notif, "result") is .Some(rn) && rn.as_str() == .Some("ok")
+
+        // 6. `Content-Encoding: zstd` valid decompression!
+        let plain_rpc = b"{\"jsonrpc\":\"2.0\",\"id\":88,\"method\":\"getVersion\"}"
+        let zst_rpc = pack.zstd_compress(plain_rpc, 1)?
+        let r_zreq = s.handle_http_request(
+            rev_req("POST", "/rpc", "", [("content-encoding", "zstd")], zst_rpc.view_of(), "127.0.0.1"),
+            false,
+            100u64,
+            1000u64,
+        )
+        assert r_zreq.status == 200u16
+        let j_zreq = rev_json(r_zreq)
+        assert json_field(j_zreq, "id") is .Some(iz) && iz.as_u64() == .Some(88u64)
+        assert json_field(j_zreq, "result") is .Some(.Object(_))
+
+        // 7. Corrupt `Content-Encoding: zstd` -> HTTP 400 (`-32700`), unsupported encoding -> HTTP 415!
+        let r_zbad = s.handle_http_request(
+            rev_req("POST", "/rpc", "", [("content-encoding", "zstd")], b"not-zstd-magic", "127.0.0.1"),
+            false,
+            100u64,
+            1000u64,
+        )
+        assert r_zbad.status == 400u16
+        let r_enc415 = s.handle_http_request(
+            rev_req("POST", "/rpc", "", [("content-encoding", "br")], b"hello", "127.0.0.1"),
+            false,
+            100u64,
+            1000u64,
+        )
+        assert r_enc415.status == 415u16
+
+        // 8. `Accept-Encoding: zstd` compresses >= 1024B response; `zstd;q=0` does NOT compress!
+        let big_batch = std.bytes.Bytes.new()
+        big_batch.push_byte('[')
+        for i in 0u64..40u64 {
+            if i > 0u64 { big_batch.push_byte(',') }
+            big_batch.push_str("{\"jsonrpc\":\"2.0\",\"id\":${i + 1u64},\"method\":\"getHealth\"}")
+        }
+        big_batch.push_byte(']')
+        let r_zresp = s.handle_http_request(
+            rev_req("POST", "/rpc", "", [("accept-encoding", "gzip, zstd")], big_batch.view_of(), "127.0.0.1"),
+            false,
+            100u64,
+            1000u64,
+        )
+        assert r_zresp.status == 200u16
+        assert r_zresp.header("content-encoding") == .Some("zstd")
+        let decomp = pack.zstd_decompress(r_zresp.body.view_of(), MAX_RPC_BODY_BYTES)?
+        assert (try codec.json_parse(decomp.view_of())) is .Ok(.Array(a40)) && a40.len() == 40u64
+
+        let r_zq0 = s.handle_http_request(
+            rev_req("POST", "/rpc", "", [("accept-encoding", "zstd;q=0")], big_batch.view_of(), "127.0.0.1"),
+            false,
+            100u64,
+            1000u64,
+        )
+        assert r_zq0.header("content-encoding") is .None
+
+        // 9. Mixed-source batch `[getHealth (blood-node), getSlot (blood-state)]` -> `x-blood-source: mixed`!
+        let mixed_body = b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getHealth\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"getSlot\"}]"
+        let r_mix = s.handle_http_request(rev_req("POST", "/rpc", "", [], mixed_body, "127.0.0.1"), false, 100u64, 1000u64)
+        assert r_mix.header("x-blood-source") == .Some("mixed")
+
+        // 10. `GET /rpc?m=getSlot&params=[]` defaults `id` to `1` and sets `Vary: Accept-Encoding`!
+        let r_get = s.handle_http_request(rev_req("GET", "/rpc", "m=getSlot&params=%5B%5D", [], [], "127.0.0.1"), false, 100u64, 1000u64)
+        assert r_get.status == 200u16
+        assert r_get.header("vary") == .Some("Accept-Encoding")
+        assert json_field(rev_json(r_get), "id") is .Some(gi) && gi.as_i64() == .Some(1i64)
+
+        // 11. `OPTIONS /rpc` preflight headers + `x-blood-proof: true` attaches proof & tier header!
+        let r_opt = s.handle_http_request(rev_req("OPTIONS", "/rpc", "", [], [], "127.0.0.1"), false, 100u64, 1000u64)
+        assert r_opt.status == 204u16
+        assert r_opt.header("x-blood-source") == .Some("blood-state")
+        assert r_opt.header("x-blood-rpc-calls") == .Some("0")
+        assert r_opt.header("x-blood-latency-ms") == .Some("0")
+
+        // Load a tiny 1-account snapshot so `x-blood-proof: true` on `getBalance` attaches a real Tier-2 proof!
+        let prf_pk = rev_key(0x55, 1)
+        let prf_pk_b58 = codec.key_to_base58(prf_pk)
+        let prf_snap = std.path.join(tmp.path(), "prf_snap.tar.zst")
+        let prf_snap_zst = build_real_full_snapshot_zst(
+            7_000u64,
+            rev_key(0x56, 2),
+            [TestSnapAcct { key: prf_pk, lamports: 9_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] }],
+        )?
+        std.sys.Fs.write(prf_snap, prf_snap_zst)?
+        let _ = s.load_snapshot_file(prf_snap)?
+
+        let prf_body = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"getBalance\",\"params\":[\"$prf_pk_b58\"]}"
+        let r_prf = s.handle_http_request(
+            rev_req("POST", "/rpc", "", [("x-blood-proof", "true")], std.bytes.of_str(prf_body).view_of(), "127.0.0.1"),
+            false,
+            100u64,
+            1000u64,
+        )
+        assert r_prf.status == 200u16
+        assert r_prf.header("x-blood-proof-tier") == .Some(proof.PROOF_TIER_ATTESTATION)
+        let j_prf = rev_json(r_prf)
+        assert json_field(j_prf, "result") is .Some(rp) && json_field(rp, "bloodProof") is .Some(.Object(_))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Commit `e3f63f9` `/state/health` `"lost"` + Cloudflare CIDR Anti-Spoof + IPv6 `/64`
+// ---------------------------------------------------------------------------
+
+test "/state/health lost reflects ExactState.lost_count() + Cloudflare CIDR anti-spoof + IPv6 /64" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_rev_lost")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        cfg.rpc_rate_limit_rps = 1u64
+        cfg.rpc_rate_limit_burst = 2u64
+        let s = StateServer.open(cfg)?
+
+        // 1. Verify `/state/health` `"lost"` and `"heal"."lost"` track real `s.exact.lost_count()`.
+        let k1 = rev_key(0x61, 1)
+        let k2 = rev_key(0x62, 2)
+        let bh0 = rev_key(0x63, 3)
+        let snap_path = std.path.join(tmp.path(), "s5000.tar.zst")
+        let snap_zst = build_real_full_snapshot_zst(
+            5_000u64,
+            bh0,
+            [
+                TestSnapAcct { key: k1, lamports: 1_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] },
+                TestSnapAcct { key: k2, lamports: 2_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] },
+            ],
+        )?
+        std.sys.Fs.write(snap_path, snap_zst)?
+        let _ = s.load_snapshot_file(snap_path)?
+        assert s.rpc_ctx.exact.lost_count() == 0u64
+
+        // Trigger a real Rule-3a doubt (`k1` written at 5001 <= new layer base 5002, contiguous 5001..=5005,
+        // layer 5002->5005 omits k1 -> ExactState marks k1 as `lost`!).
+        let keys_w: [codec.Key; 1] = [k1]
+        s.rpc_ctx.exact.record_block(5_001u64, 5_000u64, rev_key(0x64, 1), keys_w, true)
+        s.rpc_ctx.exact.record_block(5_002u64, 5_001u64, rev_key(0x64, 2), [], true)
+        s.rpc_ctx.exact.record_block(5_003u64, 5_002u64, rev_key(0x64, 3), [], true)
+        s.rpc_ctx.exact.record_block(5_004u64, 5_003u64, rev_key(0x64, 4), [], true)
+        s.rpc_ctx.exact.record_block(5_005u64, 5_004u64, rev_key(0x64, 5), [], true)
+        let _ = s.rpc_ctx.exact.step_layer(5_002u64, 5_005u64, [])
+        assert s.rpc_ctx.exact.lost_count() == 1u64
+
+        let h_lost = s.handle_http_request(rev_req("GET", "/state/health", "", [], [], "127.0.0.1"), false, 100u64, 1000u64)
+        let j_lost = rev_json(h_lost)
+        assert json_field(j_lost, "lost") is .Some(lv1) && lv1.as_u64() == .Some(1u64)
+        assert json_field(j_lost, "heal") is .Some(hv1)
+            && json_field(hv1, "lost") is .Some(hlv1) && hlv1.as_u64() == .Some(1u64)
+
+        // Reloading a full snapshot clears doubts -> lost returns to 0!
+        let _ = s.load_snapshot_file(snap_path)?
+        assert s.rpc_ctx.exact.lost_count() == 0u64
+        let h_clear = s.handle_http_request(rev_req("GET", "/state/health", "", [], [], "127.0.0.1"), false, 200u64, 2000u64)
+        assert json_field(rev_json(h_clear), "lost") is .Some(lv0) && lv0.as_u64() == .Some(0u64)
+
+        // 2. Verify Cloudflare IPv4/IPv6/mapped CIDR classification.
+        assert is_cloudflare_ip(std.sys.IpAddr.parse("104.16.10.20")?)
+        assert is_cloudflare_ip(std.sys.IpAddr.parse("173.245.48.5")?)
+        assert is_cloudflare_ip(std.sys.IpAddr.parse("2606:4700::1111")?)
+        assert is_cloudflare_ip(std.sys.IpAddr.parse("::ffff:104.16.1.1")?)
+        assert !is_cloudflare_ip(std.sys.IpAddr.parse("198.51.100.77")?)
+        assert !is_cloudflare_ip(std.sys.IpAddr.parse("8.8.8.8")?)
+
+        // 3. Anti-spoof: behind Caddy with CF edge peer -> trusts CF-Connecting-IP;
+        //    with non-CF peer -> IGNORES spoofed CF-Connecting-IP: 127.0.0.1!
+        let (b_cf, ex_cf) = resolve_rate_limit(
+            [("x-blood-real-peer", "104.16.10.20"), ("cf-connecting-ip", "203.0.113.45")],
+            "unix",
+            true,
+            "",
+        )
+        assert !ex_cf
+        assert b_cf == evloop.ipv4_bucket([203u8, 0u8, 113u8, 45u8])
+
+        let (b_spoof, ex_spoof) = resolve_rate_limit(
+            [("x-blood-real-peer", "198.51.100.77"), ("cf-connecting-ip", "127.0.0.1")],
+            "unix",
+            true,
+            "",
+        )
+        assert !ex_spoof
+        assert b_spoof == evloop.ipv4_bucket([198u8, 51u8, 100u8, 77u8])
+
+        // Bare spoofed CF header on Unix socket -> NOT exempt!
+        let (_, ex_bare) = resolve_rate_limit([("cf-connecting-ip", "127.0.0.1")], "unix", true, "")
+        assert !ex_bare
+
+        // `TRUST_PROXY=0` on loopback TCP ignores spoofed X-Forwarded-For!
+        let (b_notrust, _) = resolve_rate_limit_with_proxy(
+            [("x-forwarded-for", "203.0.113.99")],
+            "127.0.0.1",
+            false,
+            "",
+            false,
+        )
+        assert b_notrust == evloop.ipv4_bucket([127u8, 0u8, 0u8, 1u8])
+
+        // 4. Live HTTP 429 enforcement for IPv6 `/64` collapsing (two hosts in same `/64` share burst=2)!
+        let t_ns: u64 = 1_000_000_000
+        let h_v6_a: Vec<(str, str)> = [("x-blood-real-peer", "2001:db8:abcd:1234::1")]
+        let h_v6_b: Vec<(str, str)> = [("x-blood-real-peer", "2001:db8:abcd:1234::beef")]
+        assert s.handle_http_request(rev_req("GET", "/state/health", "", h_v6_a.view_of(), [], "unix"), true, t_ns, 1000u64).status == 200u16
+        assert s.handle_http_request(rev_req("GET", "/state/health", "", h_v6_b.view_of(), [], "unix"), true, t_ns, 1000u64).status == 200u16
+        let r429 = s.handle_http_request(rev_req("GET", "/state/health", "", h_v6_a.view_of(), [], "unix"), true, t_ns, 1000u64)
+        assert r429.status == 429u16
+        assert r429.header("retry-after") == .Some("1")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Live Loopback WebSocket Subscriptions, SignatureSub & Malformed Frames
+// ---------------------------------------------------------------------------
+
+priv fn rev_ws_send_and_read_texts(
+    cli: std.os.Fd,
+    mut cli_in: std.bytes.Bytes,
+    payload: str,
+    want_count: u64,
+) -> Option<Vec<codec.JsonValue>> needs { std.sys.Net } {
+    let frame = http.ws_encode_masked_frame(
+        http.WsFrame {
+            fin: true,
+            opcode: http.WS_OP_TEXT,
+            masked: true,
+            payload: std.bytes.of_str(payload).view_of().to_vec(),
+        },
+        [0x11u8, 0x22u8, 0x33u8, 0x44u8],
+    )
+    if (try http.write_all_fd(cli, frame)) is .Err(_) { return .None }
+    let out: Vec<codec.JsonValue> = []
+    for _ in 0u64..200u64 {
+        while (try http.ws_parse_frame(cli_in.view_of(), http.MAX_WS_FRAME_BYTES)) is .Ok(.Some((f, cons))) {
+            cli_in.consume(cons)
+            if f.opcode == http.WS_OP_TEXT {
+                if (try codec.json_parse(f.payload.view_of())) is .Ok(v) {
+                    out.push(move v)
+                }
+            }
+        }
+        if out.len() >= want_count { return .Some(move out) }
+        let n = match try std.sys.Net.recv_upto(cli, mut cli_in, 8192u64) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        if n == 0u64 { break }
+    }
+    if out.len() >= want_count { .Some(move out) } else { .None }
+}
+
+test "live loopback WS slotSubscribe, signatureSubscribe, batch>16 & unmasked frame hardening" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bs_rev_ws")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let cfg = ServerConfig.default_with_dir(tmp.path())
+        let server = StateServer.open(cfg)?
+
+        // Ingest one block + record verified tx result so `signatureSubscribe` triggers immediate notification!
+        let bh = rev_key(0x71, 1)
+        let payer = rev_key(0x72, 2)
+        let recp = rev_key(0x73, 3)
+        let sig = rev_sig(77)
+        let sig_b58 = codec.sig_to_base58(sig)
+        let raw_tx = rev_legacy_tx(sig, payer, recp, bh)
+        server.ingest_btap_frame(tap.TapFrame.Block {
+            slot: 1000u64,
+            parent_slot: 999u64,
+            block_time: 1_775_001_000i64,
+            blockhash: bh,
+            txs: [move raw_tx],
+        })?
+        // Confirm tx rank 0 via two distinct peers in HistoryStore so `handle_ws_text_with_rpc`
+        // hits the real register-before-lookup HistoryStore path for `signatureSubscribe`!
+        let sig_pfx: [u8; 20] = [0u8; 20]
+        for pi in 0u64..20u64 { sig_pfx[pi] = sig.bytes[pi] }
+        server.rpc_ctx.hist.record_peer_result("peer-1", 1000u64, bh, sig_pfx, .None)
+        server.rpc_ctx.hist.record_peer_result("peer-2", 1000u64, bh, sig_pfx, .None)
+
+        let ws_srv = http.HttpServer.bind_tcp("127.0.0.1", 0u16, MAX_HTTP_BODY_BYTES)?
+        defer http.HttpServer.close(move ws_srv)
+        let port = ws_srv.port
+
+        let ws_ok = scope {
+            let t = fork {
+                rev_run_ws_client(port, sig_b58)
+            }
+            let served = rev_serve_n_http_conns(ws_srv, mut server, 2u64, "127.0.0.1", false)
+            let joined = t.join()
+            assert served == 2u64
+            joined == .Ok(true)
+        }
+        assert ws_ok
+        // After both WS clients close, hub must have ZERO leaked sockets or subscriptions!
+        let st = server.hub.stats()
+        assert st.clients == 0u64
+        assert st.subscriptions == 0u64
+    }
+}
+
+priv fn rev_run_ws_client(port: u16, sig_b58: str) -> bool needs { std.sys.Net } {
+    // Connection 1: upgrade, slotSubscribe -> slotUnsubscribe -> signatureSubscribe (2 frames!) -> batch 17 -> close!
+    let cli = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 })) {
+        .Ok(c) => move c,
+        .Err(_) => return false,
+    }
+    defer std.sys.Net.close_quiet(move cli)
+
+    let upg = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    if (try http.write_all_fd(cli, upg)) is .Err(_) { return false }
+    let cli_in = std.bytes.Bytes.new()
+    let upgraded = false
+    while !upgraded {
+        let n = match try std.sys.Net.recv_upto(cli, mut cli_in, 4096u64) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if n == 0u64 { return false }
+        if (try http.parse_http_response(cli_in.view_of(), 4096u64)) is .Ok(.Some((resp, cons))) {
+            cli_in.consume(cons)
+            if resp.status != 101u16 { return false }
+            upgraded = true
+        }
+    }
+
+    // 1. slotSubscribe -> integer subscription ID!
+    let .Some(r_sub) = rev_ws_send_and_read_texts(cli, mut cli_in, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"slotSubscribe\"}", 1u64) else { return false }
+    let sub_id_opt: Option<u64> = match json_field(r_sub[0], "result") { .Some(v) => v.as_u64(), .None => .None }
+    let .Some(sub_id) = sub_id_opt else { return false }
+    if sub_id == 0u64 { return false }
+
+    // 2. slotUnsubscribe -> true!
+    let .Some(r_unsub) = rev_ws_send_and_read_texts(cli, mut cli_in, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"slotUnsubscribe\",\"params\":[$sub_id]}", 1u64) else { return false }
+    if !(json_field(r_unsub[0], "result") is .Some(.Bool(true))) { return false }
+
+    // 3. signatureSubscribe on already-confirmed tx -> sub id FIRST, then signatureNotification!
+    let .Some(r_sig) = rev_ws_send_and_read_texts(cli, mut cli_in, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"signatureSubscribe\",\"params\":[\"$sig_b58\"]}", 2u64) else { return false }
+    if !(json_field(r_sig[0], "id") is .Some(i3) && i3.as_u64() == .Some(3u64)) { return false }
+    if !(json_field(r_sig[1], "method") is .Some(mn) && mn.as_str() == .Some("signatureNotification")) { return false }
+
+    // 4. WS batch > 16 -> -32600!
+    let b17 = std.bytes.Bytes.new()
+    b17.push_byte('[')
+    for bi in 0u64..17u64 {
+        if bi > 0u64 { b17.push_byte(',') }
+        b17.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getHealth\"}")
+    }
+    b17.push_byte(']')
+    let b17_s = match try std.bytes.to_str(b17.view_of()) { .Ok(st) => st, .Err(_) => return false }
+    let .Some(r_b17) = rev_ws_send_and_read_texts(cli, mut cli_in, b17_s, 1u64) else { return false }
+    if !(json_field(r_b17[0], "error") is .Some(eb) && json_field(eb, "code") is .Some(cb) && cb.as_i64() == .Some(-32600i64)) { return false }
+
+    let close_f = http.ws_encode_masked_frame(
+        http.WsFrame { fin: true, opcode: http.WS_OP_CLOSE, masked: true, payload: [] },
+        [0xaa, 0xbb, 0xcc, 0xdd],
+    )
+    let _ = try http.write_all_fd(cli, close_f)
+
+    // Connection 2: send unmasked client frame -> must receive RFC 6455 Close(1002) without crashing!
+    let cli2 = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 })) {
+        .Ok(c) => move c,
+        .Err(_) => return false,
+    }
+    defer std.sys.Net.close_quiet(move cli2)
+    if (try http.write_all_fd(cli2, upg)) is .Err(_) { return false }
+    let c2_in = std.bytes.Bytes.new()
+    let u2 = false
+    while !u2 {
+        let n = match try std.sys.Net.recv_upto(cli2, mut c2_in, 4096u64) { .Ok(v) => v, .Err(_) => return false }
+        if n == 0u64 { return false }
+        if (try http.parse_http_response(c2_in.view_of(), 4096u64)) is .Ok(.Some((r2, co2))) {
+            c2_in.consume(co2)
+            if r2.status != 101u16 { return false }
+            u2 = true
+        }
+    }
+    // Unmasked Text frame (invalid per RFC 6455 section 5.1!).
+    let unmasked = http.ws_encode_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getHealth\"}")
+    if (try http.write_all_fd(cli2, unmasked)) is .Err(_) { return false }
+    let got_close = false
+    for _ in 0u64..100u64 {
+        if (try http.ws_parse_frame(c2_in.view_of(), http.MAX_WS_FRAME_BYTES)) is .Ok(.Some((f2, _))) {
+            if f2.opcode == http.WS_OP_CLOSE { got_close = true; break }
+        }
+        let n = match try std.sys.Net.recv_upto(cli2, mut c2_in, 4096u64) { .Ok(v) => v, .Err(_) => break }
+        if n == 0u64 { break }
+    }
+    got_close
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Live Loopback Unix Socket + All 6 gRPC Unary + Subscribe + Malformed h2c
+// ---------------------------------------------------------------------------
+
+priv fn push_h2_grpc_call(
+    mut wire: std.bytes.Bytes,
+    stream_id: u32,
+    path: str,
+    token_opt: Option<str>,
+    extra_hdr: Option<(str, str)>,
+    grpc_body_opt: Option<Vec<u8>>,
+) {
+    let hdrs: Vec<(str, str)> = [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":path", path.clone()),
+        ("content-type", "application/grpc"),
+    ]
+    if token_opt is .Some(tok) {
+        hdrs.push(("x-token", tok.clone()))
+    }
+    if extra_hdr is .Some((ek, ev)) {
+        hdrs.push((ek.clone(), ev.clone()))
+    }
+    match grpc_body_opt {
+        .Some(body) => {
+            wire.push_bytes(http.h2_encode_frame(http.H2Frame {
+                frame_type: http.H2_FRAME_HEADERS,
+                flags: http.H2_FLAG_END_HEADERS,
+                stream_id,
+                payload: http.hpack_encode_headers(hdrs.view_of()),
+            }).view_of())
+            wire.push_bytes(http.h2_encode_frame(http.H2Frame {
+                frame_type: http.H2_FRAME_DATA,
+                flags: http.H2_FLAG_END_STREAM,
+                stream_id,
+                payload: body.view_of().to_vec(),
+            }).view_of())
+        },
+        .None => {
+            wire.push_bytes(http.h2_encode_frame(http.H2Frame {
+                frame_type: http.H2_FRAME_HEADERS,
+                flags: http.H2_FLAG_END_HEADERS | http.H2_FLAG_END_STREAM,
+                stream_id,
+                payload: http.hpack_encode_headers(hdrs.view_of()),
+            }).view_of())
+        },
+    }
+}
+
+test "live Unix socket zstd + all 6 gRPC unary RPCs + Subscribe + SubscribeEntries + malformed h2c" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bs_rev_grpc")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let db_dir = std.path.join(tmp.path(), "db")
+        let unix_path = std.path.join(tmp.path(), "rpc.sock")
+        let snap_path = std.path.join(tmp.path(), "s3000.tar.zst")
+
+        let bh_3000 = rev_key(0x81, 1)
+        let bh_3000_b58 = codec.key_to_base58(bh_3000)
+        let snap_zst = build_real_full_snapshot_zst(
+            3_000u64,
+            bh_3000,
+            [TestSnapAcct { key: rev_key(0x82, 2), lamports: 5_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, data: [] }],
+        )?
+        std.sys.Fs.write(snap_path, snap_zst)?
+
+        let cfg = ServerConfig.default_with_dir(db_dir)
+        cfg.grpc_x_token = "rev-grpc-secret"
+        let server = StateServer.open(cfg)?
+        let _ = server.load_snapshot_file(snap_path)?
+        // Also ingest a canonical block at slot 3001 (parent 3000) with recent block_time so `GetBlockHeight`,
+        // `GetLatestBlockhash`, and `IsBlockhashValid` validate against real HistoryStore (plus `EarlyEntries` for ShredstreamHub).
+        let now_sec = (clock_now_ms() / 1_000u64).to_i64()
+        let bh_3001 = rev_key(0x83, 3)
+        let bh_3001_b58 = codec.key_to_base58(bh_3001)
+        let tx_3001 = rev_legacy_tx(rev_sig(83), rev_key(0x82, 2), rev_key(0x84, 4), bh_3000)
+        server.ingest_btap_frame(tap.TapFrame.Block {
+            slot: 3_001u64,
+            parent_slot: 3_000u64,
+            block_time: now_sec,
+            blockhash: bh_3001,
+            txs: [move tx_3001],
+        })?
+        server.ingest_btap_frame(tap.TapFrame.EarlyEntries {
+            slot: 3_001u64,
+            parent_slot: 3_000u64,
+            from_set: 0u32,
+            to_set: 0u32,
+            flags: 0u8,
+            first_shred_ns: 0u64,
+            fec_done_ns: 0u64,
+            entries: [],
+        })?
+        assert server.shredstream.total_batches == 1u64
+
+        // Part A: Live Unix domain socket HTTP/1.1 (`POST /state/rpc` with `Content-Encoding: zstd`)!
+        let unix_srv = http.HttpServer.bind_unix(unix_path, MAX_HTTP_BODY_BYTES)?
+        defer http.HttpServer.close(move unix_srv)
+        let zst_slot_req = pack.zstd_compress(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"getSlot\"}", 1)?
+        let r_unix = scope {
+            let t = fork {
+                http.http_unix_post(
+                    unix_path,
+                    "/state/rpc",
+                    zst_slot_req.view_of(),
+                    [("content-type", "application/json"), ("content-encoding", "zstd")],
+                )?
+            }
+            let n = rev_serve_n_http_conns(unix_srv, mut server, 1u64, "unix", true)
+            let resp = t.join()?
+            assert n == 1u64
+            resp
+        }
+        assert r_unix.status == 200u16
+        assert json_field(rev_json(r_unix), "result") is .Some(usv) && usv.as_u64() == .Some(3_001u64)
+
+        // Part B: Live TCP `h2c` gRPC testing all 6 unary RPCs + Subscribe + SubscribeEntries + truncated frame!
+        let grpc_srv = http.HttpServer.bind_tcp("127.0.0.1", 0u16, MAX_HTTP_BODY_BYTES)?
+        defer http.HttpServer.close(move grpc_srv)
+        let gport = grpc_srv.port
+
+        let grpc_fail: u32 = scope {
+            let t = fork {
+                rev_run_grpc_client(gport, bh_3001_b58)
+            }
+
+            let c1_cnt = match try grpc_srv.accept_blocking() {
+                .Ok(fd1) => {
+                    defer std.sys.Net.close_quiet(move fd1)
+                    serve_grpc_h2_conn(mut server, fd1)
+                },
+                .Err(_) => 0u64,
+            }
+            let c2_cnt = match try grpc_srv.accept_blocking() {
+                .Ok(fd2) => {
+                    defer std.sys.Net.close_quiet(move fd2)
+                    serve_grpc_h2_conn(mut server, fd2)
+                },
+                .Err(_) => 99u64,
+            }
+            let joined = t.join()
+            assert c1_cnt == 12u64
+            assert c2_cnt == 0u64
+            match joined {
+                .Ok(code) => code,
+                .Err(_) => 999u32,
+            }
+        }
+        assert grpc_fail == 0u32
+    }
+}
+
+priv fn rev_run_grpc_client(gport: u16, bh_3000_b58: str) -> u32 needs { std.sys.Net } {
+    let fail_step: u32 = 0
+
+    // Connection 1: 12 multiplexed gRPC streams!
+    let c1_res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(gport), .Some(std.os.Timespec { sec: 5, nsec: 0 }))
+    match move c1_res {
+        .Ok(gcli) => {
+        defer std.sys.Net.close_quiet(move gcli)
+
+        let tok: Option<str> = .Some("rev-grpc-secret")
+        let wire = std.bytes.Bytes.new()
+        wire.push_str(http.H2_CLIENT_PREFACE)
+        wire.push_bytes(http.h2_encode_settings([(http.H2_SETTINGS_MAX_FRAME_SIZE, 65_536u32)]).view_of())
+
+        push_h2_grpc_call(mut wire, 1u32, "/geyser.Geyser/GetSlot", .None, .None, .None)
+        push_h2_grpc_call(mut wire, 3u32, "/geyser.Geyser/Ping", tok, .None, .Some(http.grpc_frame_encode(streams.encode_ping_request(777i32).view_of())))
+        push_h2_grpc_call(mut wire, 5u32, "/geyser.Geyser/GetSlot", tok, .None, .Some(http.grpc_frame_encode(streams.encode_commitment_request(.Some(0i32)).view_of())))
+        push_h2_grpc_call(mut wire, 7u32, "/geyser.Geyser/GetSlot", tok, .None, .Some(http.grpc_frame_encode(streams.encode_commitment_request(.Some(2i32)).view_of())))
+        push_h2_grpc_call(mut wire, 9u32, "/geyser.Geyser/GetBlockHeight", tok, .None, .None)
+        push_h2_grpc_call(mut wire, 11u32, "/geyser.Geyser/GetLatestBlockhash", tok, .None, .None)
+        let valid_req = streams.GrpcIsBlockhashValidReq { blockhash: bh_3000_b58.clone(), commitment: .None }
+        push_h2_grpc_call(mut wire, 13u32, "/geyser.Geyser/IsBlockhashValid", tok, .None, .Some(http.grpc_frame_encode(streams.encode_is_blockhash_valid_request(valid_req).view_of())))
+        push_h2_grpc_call(mut wire, 15u32, "/geyser.Geyser/GetVersion", tok, .None, .None)
+        let sub_req = streams.GrpcSubscribeRequest.empty()
+        sub_req.ping = .Some(99i32)
+        push_h2_grpc_call(mut wire, 17u32, "/geyser.Geyser/Subscribe", tok, .None, .Some(http.grpc_frame_encode(streams.encode_subscribe_request(sub_req).view_of())))
+        let from_req = streams.GrpcSubscribeRequest.empty()
+        from_req.from_slot = .Some(100u64)
+        push_h2_grpc_call(mut wire, 19u32, "/geyser.Geyser/Subscribe", tok, .None, .Some(http.grpc_frame_encode(streams.encode_subscribe_request(from_req).view_of())))
+        push_h2_grpc_call(mut wire, 21u32, "/shredstream.ShredstreamProxy/SubscribeEntries", tok, .Some(("x-blood-program-filter", "not-valid-base58!!!")), .None)
+        push_h2_grpc_call(mut wire, 23u32, "/geyser.Geyser/Ping", tok, .None, .Some([0u8, 0u8]))
+        wire.push_bytes(http.h2_encode_goaway(23u32, 0u32, []).view_of())
+        if (try http.write_all_fd(gcli, wire.view_of())) is .Err(_) {
+            fail_step = 100u32
+        } else {
+            let statuses: std.Map<u32, str> = std.Map.new()
+            let datas: std.Map<u32, Vec<u8>> = std.Map.new()
+            let g_in = std.bytes.Bytes.new()
+            for _ in 0u64..400u64 {
+                if statuses.len() >= 12u64 { break }
+                let n = match try std.sys.Net.recv_upto(gcli, mut g_in, 16_384u64) {
+                    .Ok(v) => v,
+                    .Err(_) => break,
+                }
+                if n == 0u64 { break }
+                while (try http.h2_parse_frame(g_in.view_of())) is .Ok(.Some((f, cons))) {
+                    g_in.consume(cons)
+                    if f.frame_type == http.H2_FRAME_HEADERS {
+                        if (try http.h2_extract_headers_block(f)) is .Ok(blk) {
+                            if (try http.hpack_decode_headers(blk)) is .Ok(hdrs) {
+                                if http.header_get(hdrs, "grpc-status") is .Some(st) {
+                                    statuses.insert(f.stream_id, st.clone())
+                                }
+                            }
+                        }
+                    } else if f.frame_type == http.H2_FRAME_DATA {
+                        if (try http.h2_extract_data_payload(f)) is .Ok(dp) {
+                            if (try http.grpc_frame_decode(dp.view_of())) is .Ok(.Some((pm, _))) {
+                                datas.insert(f.stream_id, pm.view_of().to_vec())
+                            }
+                        }
+                    }
+                }
+            }
+
+            if fail_step == 0u32 && statuses.get_cloned(1u32) != .Some("16") { fail_step = 1u32 }
+            if fail_step == 0u32 && statuses.get_cloned(3u32) != .Some("0") { fail_step = 3u32 }
+            if fail_step == 0u32 && statuses.get_cloned(5u32) != .Some("0") { fail_step = 5u32 }
+            if fail_step == 0u32 && statuses.get_cloned(7u32) != .Some("0") { fail_step = 7u32 }
+            if fail_step == 0u32 && statuses.get_cloned(9u32) != .Some("0") { fail_step = 9u32 }
+            if fail_step == 0u32 && statuses.get_cloned(11u32) != .Some("0") { fail_step = 11u32 }
+            if fail_step == 0u32 && statuses.get_cloned(13u32) != .Some("0") { fail_step = 13u32 }
+            if fail_step == 0u32 && statuses.get_cloned(15u32) != .Some("0") { fail_step = 15u32 }
+            if fail_step == 0u32 && statuses.get_cloned(17u32) != .Some("0") { fail_step = 17u32 }
+            if fail_step == 0u32 && statuses.get_cloned(19u32) != .Some("12") { fail_step = 19u32 }
+            if fail_step == 0u32 && statuses.get_cloned(21u32) != .Some("3") { fail_step = 21u32 }
+            if fail_step == 0u32 && statuses.get_cloned(23u32) != .Some("3") { fail_step = 23u32 }
+
+            if fail_step == 0u32 {
+                if !(datas.get_cloned(3u32) is .Some(d3) && (try streams.decode_pong_response(d3.view_of())) == .Ok(777i32)) { fail_step = 30u32 }
+            }
+            if fail_step == 0u32 {
+                if !(datas.get_cloned(5u32) is .Some(d5) && (try streams.decode_get_slot_response(d5.view_of())) == .Ok(3_001u64)) { fail_step = 50u32 }
+            }
+            if fail_step == 0u32 {
+                if !(datas.get_cloned(7u32) is .Some(d7) && (try streams.decode_get_slot_response(d7.view_of())) == .Ok(2_969u64)) { fail_step = 70u32 }
+            }
+            if fail_step == 0u32 {
+                if !(datas.get_cloned(9u32) is .Some(d9) && (try streams.decode_get_block_height_response(d9.view_of())) == .Ok(3_001u64)) { fail_step = 90u32 }
+            }
+            if fail_step == 0u32 {
+                if !(datas.get_cloned(11u32) is .Some(d11) && (try streams.decode_get_latest_blockhash_response(d11.view_of())) is .Ok(lbh) && lbh.blockhash == bh_3000_b58) { fail_step = 110u32 }
+            }
+            if fail_step == 0u32 {
+                if !(datas.get_cloned(13u32) is .Some(d13) && (try streams.decode_is_blockhash_valid_response(d13.view_of())) is .Ok(ibv) && ibv.valid) { fail_step = 130u32 }
+            }
+            if fail_step == 0u32 {
+                if !(datas.get_cloned(15u32) is .Some(d15) && (try streams.decode_get_version_response(d15.view_of())) is .Ok(ver) && ver.contains("blood-state")) { fail_step = 150u32 }
+            }
+            if fail_step == 0u32 {
+                if !(datas.get_cloned(17u32) is .Some(d17) && (try streams.decode_subscribe_update(d17.view_of())) is .Ok(upd) && upd.update is .Some(.Pong(pid)) && pid == 99i32) { fail_step = 170u32 }
+            }
+        }
+        },
+        .Err(_) => {
+            fail_step = 99u32
+        },
+    }
+
+    // Connection 2: ALWAYS executed so server accept_blocking never deadlocks!
+    let c2_res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(gport), .Some(std.os.Timespec { sec: 5, nsec: 0 }))
+    match move c2_res {
+        .Ok(bad_cli) => {
+        defer std.sys.Net.close_quiet(move bad_cli)
+        if (try http.write_all_fd(bad_cli, b"GARBAGE_NOT_HTTP2_PREFACE_123456")) is .Err(_) {
+            if fail_step == 0u32 { fail_step = 200u32 }
+        } else {
+            let b_in = std.bytes.Bytes.new()
+            let got_goaway = false
+            for _ in 0u64..100u64 {
+                let n = match try std.sys.Net.recv_upto(bad_cli, mut b_in, 4096u64) { .Ok(v) => v, .Err(_) => break }
+                if n == 0u64 { break }
+                while (try http.h2_parse_frame(b_in.view_of())) is .Ok(.Some((f, cons))) {
+                    b_in.consume(cons)
+                    if f.frame_type == http.H2_FRAME_GOAWAY { got_goaway = true }
+                }
+                if got_goaway { break }
+            }
+            if fail_step == 0u32 && !got_goaway { fail_step = 201u32 }
+        }
+        },
+        .Err(_) => {
+            if fail_step == 0u32 { fail_step = 202u32 }
+        },
+    }
+    fail_step
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Crash-Safe Persistence Fuzz (`persist.blood`) & Pipelined `LiveConn`
+// ---------------------------------------------------------------------------
+
+test "persist.blood CRC32C bit-flip/truncation, bank.bbls fallback & pipelined LiveConn" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bs_rev_pers")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        // 1. Round-trip rich `PersistedStateMeta` including `bls_pubkey` and `accounts_lthash`.
+        let bm = bank.BankManifest.empty()
+        bm.slot = 345_678_901u64
+        bm.parent_slot = 345_678_900u64
+        bm.epoch = 800u64
+        bm.block_height = 320_000_000u64
+        bm.blockhash = rev_key(0xaa, 1)
+        bm.parent_bank_hash = rev_key(0xbb, 2)
+        bm.capitalization = 580_000_000_000_000_000u64
+        bm.transaction_count = 987_654_321u64
+        bm.lamports_per_signature = 5_000u64
+        let lt = hash.LtHash.identity()
+        lt.add_account(rev_key(0xcc, 3).bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_000u64, false, b"hello")
+        bm.accounts_lthash = .Some(move lt)
+        let bls_bytes: [u8; 48] = [0x5au8; 48]
+        bm.epoch_stakes.push((800u64, [
+            bank.EpochVoteStake {
+                vote_pubkey: rev_key(0xd1, 1),
+                node_pubkey: rev_key(0xd2, 2),
+                stake: 123_456_789u64,
+                bls_pubkey: .Some(bls_bytes),
+            },
+        ]))
+        let meta = PersistedStateMeta {
+            bank: move bm,
+            snapshot_accounts_loaded: 55_000u64,
+            snapshot_bytes_loaded: 9_999_999u64,
+            blocks_ingested: 42u64,
+            txs_ingested: 12_345u64,
+        }
+
+        let encoded = encode_state_meta(meta)
+        let .Some(dec) = decode_state_meta(encoded.view_of()) else { assert false; return }
+        assert dec.bank.slot == 345_678_901u64
+        assert dec.bank.capitalization == 580_000_000_000_000_000u64
+        assert dec.bank.accounts_lthash is .Some(_)
+        assert dec.bank.epoch_stakes.len() == 1u64
+        assert dec.bank.epoch_stakes[0].1.len() == 1u64
+        assert dec.bank.epoch_stakes[0].1[0].bls_pubkey == .Some(bls_bytes)
+        assert dec.snapshot_accounts_loaded == 55_000u64
+        assert dec.blocks_ingested == 42u64
+
+        // 2. Single-bit flip corruption at start, middle, and CRC tail MUST be rejected!
+        let flip_positions: [u64; 4] = [0u64, 16u64, encoded.len() / 2u64, encoded.len() - 1u64]
+        for pos in flip_positions {
+            let corrupt = encoded.view_of().to_vec()
+            corrupt[pos] = corrupt[pos] ^ 0x01u8
+            assert decode_state_meta(corrupt.view_of()) is .None
+        }
+
+        // 3. Truncation at any prefix MUST be rejected cleanly!
+        assert decode_state_meta(encoded.view_of()[0..12]) is .None
+        assert decode_state_meta(encoded.view_of()[0..(encoded.len() - 1u64)]) is .None
+
+        // 4. Write both `state_meta.bin` and `bank.bbls`, then corrupt `state_meta.bin` -> fallback to `bank.bbls`!
+        save_state_meta_files(tmp.path(), meta)?
+        let meta_path = std.path.join(tmp.path(), STATE_META_FILE)
+        std.sys.Fs.write(meta_path, b"CORRUPTED_STATE_META")?
+        let .Some(fallback) = load_state_meta_files(tmp.path()) else { assert false; return }
+        assert fallback.bank.epoch == 800u64
+        assert fallback.bank.epoch_stakes.len() == 1u64
+        assert fallback.bank.epoch_stakes[0].1.len() == 1u64
+        assert fallback.bank.epoch_stakes[0].1[0].bls_pubkey == .Some(bls_bytes)
+
+        // 5. Pipelined HTTP/1.1 keep-alive + pipelined WebSocket upgrade + masked WS frame in `LiveConn`!
+        let cfg = ServerConfig.default_with_dir(std.path.join(tmp.path(), "srv"))
+        let s = StateServer.open(cfg)?
+        let in_buf = std.bytes.Bytes.new()
+        in_buf.push_str("GET /state/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+        in_buf.push_str("GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        let ws_req = http.ws_encode_masked_frame(
+            http.WsFrame {
+                fin: true,
+                opcode: http.WS_OP_TEXT,
+                masked: true,
+                payload: b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"getHealth\"}".to_vec(),
+            },
+            [0x01u8, 0x02u8, 0x03u8, 0x04u8],
+        )
+        in_buf.push_bytes(ws_req.view_of())
+
+        let (alive, is_ws, rem, out_bytes) = drive_live_http1_inbox(mut s, in_buf.view_of(), "127.0.0.1", false, 100u64, 1000u64)
+        assert alive
+        assert is_ws
+        assert rem == 0u64
+        // Outbox MUST contain: 200 OK (/state/health) + 101 Switching Protocols + WS Text reply for id=99!
+        let out_slice = out_bytes.view_of()
+        let .Ok(.Some((r1, c1))) = (try http.parse_http_response(out_slice, MAX_HTTP_BODY_BYTES)) else { assert false; return }
+        assert r1.status == 200u16
+        let .Ok(.Some((r2, c2))) = (try http.parse_http_response(out_slice[c1..out_slice.len()], MAX_HTTP_BODY_BYTES)) else { assert false; return }
+        assert r2.status == 101u16
+        let .Ok(.Some((wf, _))) = (try http.ws_parse_frame(out_slice[(c1 + c2)..out_slice.len()], http.MAX_WS_FRAME_BYTES)) else { assert false; return }
+        assert wf.opcode == http.WS_OP_TEXT
+        let .Ok(wj) = (try codec.json_parse(wf.payload.view_of())) else { assert false; return }
+        assert json_field(wj, "id") is .Some(wi) && wi.as_u64() == .Some(99u64)
+        assert json_field(wj, "result") is .Some(wr) && wr.as_str() == .Some("ok")
+    }
+}

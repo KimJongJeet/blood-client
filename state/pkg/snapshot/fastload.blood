@@ -1,0 +1,1094 @@
+/// One-pass streaming snapshot extraction & `fastload` pipeline:
+/// zstd / bzip2 / raw tar detection -> `pack.ZstdStreamDecoder` / `pack.bzip2_decompress`
+/// -> `pack.TarStreamReader` -> incremental `AppendVecStreamParser`
+/// -> exact in-archive deduplication -> SIMD-0215 `LtHash` verification
+/// -> 1,024-shard sorted base ingestion into `accounts.AccountStore` + `index.IndexStore`.
+namespace snapshot
+
+priv const STREAM_IN_CHUNK: u64 = 65_536
+priv const STREAM_OUT_STEP: u64 = 262_144
+/// Initial reserve cap for tar entry buffers to prevent header-declared OOM bombs.
+priv const MAX_INITIAL_ENTRY_RESERVE: u64 = 65_536
+/// Minimum uncompressed allowance for small snapshots (16 MiB) before applying expansion-ratio zip-bomb guard.
+priv const MIN_UNPACK_ALLOWANCE: u64 = 16_777_216
+/// Maximum permitted compressed-to-uncompressed expansion ratio above `MIN_UNPACK_ALLOWANCE`.
+priv const MAX_ARCHIVE_EXPANSION_RATIO: u64 = 128
+/// Safe hard cap for one-shot in-memory bzip2 decompression (256 MiB) so a bzip2 bomb cannot OOM.
+pub const BZIP2_MAX_UNPACKED_BYTES: u64 = 268_435_456
+/// Maximum zstd sliding window permitted when extracting snapshots (128 MiB, RFC 8878 standard cap).
+pub const ZSTD_SNAPSHOT_MAX_WINDOW: u64 = pack.ZSTD_DEFAULT_MAX_WINDOW
+/// Minimum zstd window allowance (1 MiB) when testing tight output caps on small frames.
+priv const ZSTD_MIN_WINDOW_ALLOWANCE: u64 = 1_048_576
+/// Maximum trailing zero-block padding tolerated after tar double-zero EOF (1 MiB).
+priv const MAX_TRAILING_TAR_PAD_BYTES: u64 = 1_048_576
+
+priv fn effective_unpack_limit(compressed_len: u64, max_unpacked: u64) -> u64 {
+    let ratio_cap: u64 = if compressed_len > std.u64.MAX / MAX_ARCHIVE_EXPANSION_RATIO {
+        std.u64.MAX
+    } else {
+        compressed_len * MAX_ARCHIVE_EXPANSION_RATIO
+    }
+    let allowed: u64 = if ratio_cap > MIN_UNPACK_ALLOWANCE { ratio_cap } else { MIN_UNPACK_ALLOWANCE }
+    if allowed < max_unpacked { allowed } else { max_unpacked }
+}
+
+priv fn effective_zstd_window(eff_max: u64) -> u64 {
+    let floor = if eff_max > ZSTD_MIN_WINDOW_ALLOWANCE { eff_max } else { ZSTD_MIN_WINDOW_ALLOWANCE }
+    if floor < ZSTD_SNAPSHOT_MAX_WINDOW { floor } else { ZSTD_SNAPSHOT_MAX_WINDOW }
+}
+
+priv fn effective_bzip2_limit(eff_max: u64) -> u64 {
+    if eff_max < BZIP2_MAX_UNPACKED_BYTES { eff_max } else { BZIP2_MAX_UNPACKED_BYTES }
+}
+
+priv fn bounded_reserve_cap(declared_size: u64) -> u64 {
+    if declared_size > MAX_INITIAL_ENTRY_RESERVE { MAX_INITIAL_ENTRY_RESERVE } else { declared_size }
+}
+
+/// Validates tar entry headers inside a snapshot archive against path traversal, absolute paths,
+/// Windows drive prefixes, NUL bytes, and symlink/hardlink attacks.
+priv fn validate_snapshot_tar_entry_header(header: pack.TarEntryHeader) fails { SnapshotError } {
+    if !snapshot_tar_path_is_safe(header.path) {
+        fail SnapshotError.CorruptArchive { msg: "unsafe tar entry path: ${header.path}" }
+    }
+    let first = header.path.byte(0)
+    if first == '/' || first == '\\' {
+        fail SnapshotError.CorruptArchive { msg: "absolute tar entry path forbidden: ${header.path}" }
+    }
+    // Reject Windows drive-letter paths (e.g. `C:\...` or `C:/...`).
+    if header.path.len() >= 2 && header.path.byte(1) == ':' {
+        let drive = first
+        if (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z') {
+            fail SnapshotError.CorruptArchive { msg: "drive-qualified tar entry path forbidden: ${header.path}" }
+        }
+    }
+    // Reject hardlink ('1') and symlink ('2') entries inside snapshot archives.
+    if header.entry_type == '1' || header.entry_type == '2' {
+        fail SnapshotError.CorruptArchive { msg: "link tar entry forbidden in snapshot archive: ${header.path}" }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ArchiveCompression {
+    Zstd
+    Bzip2
+    RawTar
+}
+
+@derive(Copy, Eq)
+priv enum TarEntryKind {
+    Ignore
+    Version
+    Manifest { path_slot: u64 }
+    StatusCache
+    AppendVec { label: u64, file_id: u64, file_seq: u64 }
+}
+
+/// Internal deduplicated record carrying exact in-archive ordering coordinates.
+/// AppendVec `label` is NEVER stored as the account's slot (`docs/storage.md` Section 8).
+priv struct DedupEntry {
+    key: codec.Key
+    label: u64
+    write_version: u64
+    file_seq: u64
+    byte_offset: u64
+    account: codec.StoredAccount
+}
+
+/// Complete extracted full snapshot payload returned by `extract_snapshot_full`.
+pub struct ExtractedSnapshot {
+    pub version: Option<str>
+    pub manifest: bank.BankManifest
+    pub raw_manifest: Vec<u8>
+    pub status_cache: Vec<bank.StatusCacheEntry>
+    pub accounts: Vec<(codec.Key, codec.StoredAccount)>
+    pub lthash: hash.LtHash
+    pub total_records_parsed: u64
+    pub tombstones_dropped: u64
+    pub appendvec_files: u64
+}
+
+/// Complete extracted incremental snapshot layer returned by `extract_incremental_layer_full`.
+pub struct ExtractedLayer {
+    pub version: Option<str>
+    pub batch: accounts.LayerBatch
+    pub manifest: bank.BankManifest
+    pub raw_manifest: Vec<u8>
+    pub status_cache: Vec<bank.StatusCacheEntry>
+    pub total_records_parsed: u64
+    pub closed_count: u64
+    pub appendvec_files: u64
+}
+
+priv fn map_pack_error(err: pack.PackError) -> SnapshotError {
+    match err {
+        .NotYet { what } => SnapshotError.NotYet { what: what.clone() }
+        .CorruptData { msg } => SnapshotError.CorruptArchive { msg: msg.clone() }
+        .OutputLimit { limit } => SnapshotError.CorruptArchive { msg: "decompressed archive exceeded output limit $limit" }
+        .WindowTooLarge { window } => SnapshotError.CorruptArchive { msg: "zstd window too large: $window" }
+        .Truncated => SnapshotError.CorruptArchive { msg: "truncated compressed or tar archive stream" }
+        .Unsupported { msg } => SnapshotError.CorruptArchive { msg: msg.clone() }
+    }
+}
+
+priv fn map_bank_error(err: bank.BankError) -> SnapshotError {
+    match err {
+        .NotYet { what } => SnapshotError.NotYet { what: what.clone() }
+        .MalformedManifest { msg } => SnapshotError.CorruptArchive { msg: msg.clone() }
+        .MalformedStatusCache { msg } => SnapshotError.CorruptArchive { msg: msg.clone() }
+        .MalformedBbls { msg } => SnapshotError.CorruptArchive { msg: msg.clone() }
+    }
+}
+
+priv fn map_accounts_error(err: accounts.AccountsError) -> SnapshotError {
+    match err {
+        .NotYet { what } => SnapshotError.NotYet { what: what.clone() }
+        .Io { msg } => SnapshotError.Io { msg: msg.clone() }
+        .Corrupt { msg } => SnapshotError.CorruptArchive { msg: msg.clone() }
+        .LtHashMismatch { expected, actual } => SnapshotError.HashMismatch { expected, actual }
+        .StaleLayer { base, slot } => SnapshotError.CorruptArchive { msg: "stale layer base=$base slot=$slot" }
+    }
+}
+
+priv fn map_index_error(err: index.IndexError) -> SnapshotError {
+    match err {
+        .NotYet { what } => SnapshotError.NotYet { what: what.clone() }
+        .Io { msg } => SnapshotError.Io { msg: msg.clone() }
+        .LimitExceeded { msg } => SnapshotError.CorruptArchive { msg: msg.clone() }
+        .InvalidFilter { msg } => SnapshotError.CorruptArchive { msg: msg.clone() }
+        .UnfilteredTokenProgram => SnapshotError.CorruptArchive { msg: "unfiltered token program query" }
+    }
+}
+
+priv fn cmp_key_asc(a: codec.Key, b: codec.Key) -> Ordering {
+    for i in 0..32 {
+        if a.bytes[i] < b.bytes[i] { return Ordering.Less }
+        if a.bytes[i] > b.bytes[i] { return Ordering.Greater }
+    }
+    Ordering.Equal
+}
+
+/// Exact in-archive precedence (`docs/storage.md` Section 8 & `state/src/fastload.rs`):
+/// 1. Higher AppendVec `<label>`
+/// 2. Higher `write_version`
+/// 3. Later AppendVec file sequence (`file_seq`)
+/// 4. Later byte offset inside the file (`byte_offset`)
+priv fn record_beats(
+    new_label: u64,
+    new_wv: u64,
+    new_seq: u64,
+    new_off: u64,
+    old: DedupEntry,
+) -> bool {
+    if new_label != old.label { return new_label > old.label }
+    if new_wv != old.write_version { return new_wv > old.write_version }
+    if new_seq != old.file_seq { return new_seq > old.file_seq }
+    new_off >= old.byte_offset
+}
+
+priv fn tar_block_is_zero(raw: [u8], off: u64) -> bool {
+    for i in 0..512 {
+        if raw[off + i] != 0u8 { return false }
+    }
+    true
+}
+
+priv fn looks_like_raw_tar(raw: [u8]) -> bool {
+    if raw.len() < 1024 { return false }
+    // USTAR / GNU tar magic at offset 257..262 ("ustar").
+    if raw[257] == 'u' && raw[258] == 's' && raw[259] == 't' && raw[260] == 'a' && raw[261] == 'r' {
+        return true
+    }
+    // Empty double-zero-block tar archive.
+    if tar_block_is_zero(raw, 0) && tar_block_is_zero(raw, 512) {
+        return true
+    }
+    // V7 tar fallback: verify octal header checksum at bytes 148..156.
+    let stored: u64 = 0
+    let saw_digit = false
+    for i in 148..156 {
+        let b = raw[i]
+        if b == ' ' || b == 0u8 {
+            if saw_digit { break }
+            continue
+        }
+        if b < '0' || b > '7' { return false }
+        saw_digit = true
+        stored = (stored * 8) + (b - '0').to_u64()
+    }
+    if !saw_digit { return false }
+    let sum: u64 = 0
+    for i in 0..512 {
+        let b: u8 = if i >= 148 && i < 156 { ' ' } else { raw[i] }
+        sum += b.to_u64()
+    }
+    stored == sum
+}
+
+/// Detects snapshot archive compression from magic bytes:
+/// - Zstd standard frame (`28 B5 2F FD`, LE `0xFD2FB528`) or Zstd skippable frame (`0x184D2A50..=5F`)
+/// - Bzip2 (`"BZh"`)
+/// - Uncompressed POSIX USTAR / V7 tar
+pub fn detect_archive_compression(raw: [u8]) -> ArchiveCompression fails { SnapshotError } {
+    if raw.is_empty() {
+        fail SnapshotError.CorruptArchive { msg: "empty snapshot archive" }
+    }
+    if raw.len() >= 4 {
+        let magic = std.bytes.load_u32_le(raw, 0)
+        if magic == 0xFD2F_B528u32 || (magic & 0xFFFF_FFF0u32) == 0x184D_2A50u32 {
+            return ArchiveCompression.Zstd
+        }
+    }
+    if raw.len() >= 3 && raw[0] == 'B' && raw[1] == 'Z' && raw[2] == 'h' {
+        return ArchiveCompression.Bzip2
+    }
+    if looks_like_raw_tar(raw) {
+        return ArchiveCompression.RawTar
+    }
+    fail SnapshotError.CorruptArchive { msg: "unrecognized snapshot archive magic bytes" }
+}
+
+/// Streaming state for extracting a full or incremental snapshot tar archive.
+priv struct ArchiveCollector {
+    cur_kind: TarEntryKind
+    version_buf: Vec<u8>
+    have_version: bool
+    manifest_buf: Vec<u8>
+    manifest_path_slot: Option<u64>
+    status_cache_buf: Vec<u8>
+    have_status_cache: bool
+    av_parser: AppendVecStreamParser
+    av_batch: Vec<(u64, AppendVecRecord)>
+    by_key: Map<codec.Key, u64>
+    entries: Vec<DedupEntry>
+    total_records: u64
+    appendvec_files: u64
+    next_file_seq: u64
+}
+
+priv fn ArchiveCollector.new() -> ArchiveCollector {
+    ArchiveCollector {
+        cur_kind: .Ignore,
+        version_buf: [],
+        have_version: false,
+        manifest_buf: [],
+        manifest_path_slot: .None,
+        status_cache_buf: [],
+        have_status_cache: false,
+        av_parser: AppendVecStreamParser.new(),
+        av_batch: [],
+        by_key: Map.new(),
+        entries: [],
+        total_records: 0,
+        appendvec_files: 0,
+        next_file_seq: 0,
+    }
+}
+
+priv fn ArchiveCollector.on_entry_start(mut c: ArchiveCollector, header: pack.TarEntryHeader) fails { SnapshotError } {
+    validate_snapshot_tar_entry_header(header)?
+    // Only process regular files ('0' or NUL normalized to '0' by pack.TarStreamReader).
+    if header.entry_type != '0' {
+        c.cur_kind = .Ignore
+        return
+    }
+
+    if is_version_path(header.path) {
+        if header.size > MAX_VERSION_FILE_BYTES {
+            fail SnapshotError.CorruptArchive { msg: "snapshot version file too large: ${header.size}" }
+        }
+        c.version_buf.clear()
+        c.version_buf.reserve_u8(bounded_reserve_cap(header.size))
+        c.cur_kind = .Version
+        return
+    }
+
+    if parse_manifest_path_slot(header.path) is .Some(slot) {
+        if header.size > bank.MAX_MANIFEST_BYTES {
+            fail SnapshotError.CorruptArchive { msg: "snapshot manifest exceeds MAX_MANIFEST_BYTES: ${header.size}" }
+        }
+        if c.manifest_path_slot.is_some() {
+            fail SnapshotError.CorruptArchive { msg: "duplicate bank manifest entry in snapshot archive" }
+        }
+        c.manifest_buf.clear()
+        c.manifest_buf.reserve_u8(bounded_reserve_cap(header.size))
+        c.manifest_path_slot = .Some(slot)
+        c.cur_kind = .Manifest { path_slot: slot }
+        return
+    }
+
+    if is_status_cache_path(header.path) {
+        if header.size > STATUS_CACHE_MAX_BYTES {
+            fail SnapshotError.CorruptArchive { msg: "status_cache exceeds maximum size: ${header.size}" }
+        }
+        c.status_cache_buf.clear()
+        c.status_cache_buf.reserve_u8(bounded_reserve_cap(header.size))
+        c.cur_kind = .StatusCache
+        return
+    }
+
+    if parse_appendvec_path_slot_impl(header.path) is .Some((label, file_id)) {
+        let seq = c.next_file_seq
+        c.next_file_seq += 1
+        c.appendvec_files += 1
+        c.av_parser.reset()
+        c.cur_kind = .AppendVec { label, file_id, file_seq: seq }
+        return
+    }
+
+    c.cur_kind = .Ignore
+}
+
+priv fn ArchiveCollector.ingest_av_batch(mut c: ArchiveCollector, label: u64, file_seq: u64) {
+    let items = std.mem.take(mut c.av_batch)
+    for item in move items {
+        let rec_offset = item.0
+        let rec = item.1
+        c.total_records += 1
+        let k = rec.header.pubkey
+        let wv = rec.header.write_version
+        let acct = codec.StoredAccount {
+            lamports: rec.header.lamports,
+            owner: rec.header.owner,
+            executable: rec.header.executable,
+            rent_epoch: rec.header.rent_epoch,
+            data: move rec.data,
+        }
+
+        if c.by_key.lookup(k) is .Some(idx) {
+            if record_beats(label, wv, file_seq, rec_offset, c.entries[idx]) {
+                c.entries[idx] = DedupEntry {
+                    key: k,
+                    label,
+                    write_version: wv,
+                    file_seq,
+                    byte_offset: rec_offset,
+                    account: move acct,
+                }
+            }
+        } else {
+            let idx = c.entries.len()
+            c.by_key.insert(k, idx)
+            c.entries.push(DedupEntry {
+                key: k,
+                label,
+                write_version: wv,
+                file_seq,
+                byte_offset: rec_offset,
+                account: move acct,
+            })
+        }
+    }
+}
+
+priv fn ArchiveCollector.on_entry_data(mut c: ArchiveCollector, data: [u8]) fails { SnapshotError } {
+    match c.cur_kind {
+        .Ignore => {}
+        .Version => {
+            if c.version_buf.len() + data.len() > MAX_VERSION_FILE_BYTES {
+                fail SnapshotError.CorruptArchive { msg: "snapshot version file overflow" }
+            }
+            c.version_buf.push_bytes(data)
+        }
+        .Manifest { .. } => {
+            if c.manifest_buf.len() + data.len() > bank.MAX_MANIFEST_BYTES {
+                fail SnapshotError.CorruptArchive { msg: "snapshot manifest overflow" }
+            }
+            c.manifest_buf.push_bytes(data)
+        }
+        .StatusCache => {
+            if c.status_cache_buf.len() + data.len() > STATUS_CACHE_MAX_BYTES {
+                fail SnapshotError.CorruptArchive { msg: "status_cache overflow" }
+            }
+            c.status_cache_buf.push_bytes(data)
+        }
+        .AppendVec { label, file_id: _, file_seq } => {
+            c.av_parser.push_into(data, mut c.av_batch)?
+            if !c.av_batch.is_empty() {
+                c.ingest_av_batch(label, file_seq)
+            }
+        }
+    }
+}
+
+priv fn ArchiveCollector.on_entry_end(mut c: ArchiveCollector) fails { SnapshotError } {
+    match c.cur_kind {
+        .Ignore => {}
+        .Version => { c.have_version = true }
+        .Manifest { .. } => {}
+        .StatusCache => { c.have_status_cache = true }
+        .AppendVec { label, file_id: _, file_seq } => {
+            c.av_parser.finish_into(mut c.av_batch)?
+            if !c.av_batch.is_empty() {
+                c.ingest_av_batch(label, file_seq)
+            }
+        }
+    }
+    c.cur_kind = .Ignore
+}
+
+priv fn feed_tar_chunk(
+    mut tar: pack.TarStreamReader,
+    mut col: ArchiveCollector,
+    chunk: [u8],
+    mut trailing_after_eof: u64,
+) fails { SnapshotError } {
+    if tar.finished {
+        if !slice_is_all_zero(chunk) {
+            fail SnapshotError.CorruptArchive { msg: "non-zero trailing bytes after tar EOF" }
+        }
+        trailing_after_eof = std.u64.saturating_add(trailing_after_eof, chunk.len())
+        if trailing_after_eof > MAX_TRAILING_TAR_PAD_BYTES {
+            fail SnapshotError.CorruptArchive { msg: "excessive trailing padding after tar EOF" }
+        }
+        return
+    }
+    let cursor: u64 = 0
+    loop {
+        let ev = tar.step(chunk, mut cursor) catch {
+            err => fail map_pack_error(err)
+        }
+        match ev {
+            .NeedMore => break
+            .EntryStart { header } => col.on_entry_start(header)?
+            .EntryData { from, to } => col.on_entry_data(chunk[from..to])?
+            .EntryEnd => col.on_entry_end()?
+            .Eof => {
+                if cursor < chunk.len() {
+                    let rem = chunk[cursor..]
+                    if !slice_is_all_zero(rem) {
+                        fail SnapshotError.CorruptArchive { msg: "non-zero trailing bytes after tar EOF" }
+                    }
+                    trailing_after_eof = std.u64.saturating_add(trailing_after_eof, rem.len())
+                    if trailing_after_eof > MAX_TRAILING_TAR_PAD_BYTES {
+                        fail SnapshotError.CorruptArchive { msg: "excessive trailing padding after tar EOF" }
+                    }
+                }
+                break
+            }
+        }
+    }
+}
+
+/// Streams a compressed (zstd, bzip2) or raw tar snapshot archive through `pack.TarStreamReader`
+/// and `ArchiveCollector`, verifying clean frame checksums, zip-bomb output/ratio limits, and tar double-zero-block EOF.
+priv fn stream_snapshot_archive(
+    archive_bytes: [u8],
+    max_unpacked: u64,
+) -> ArchiveCollector fails { SnapshotError } {
+    let kind = detect_archive_compression(archive_bytes)?
+    let eff_max = effective_unpack_limit(archive_bytes.len(), max_unpacked)
+    let tar = pack.TarStreamReader.new()
+    let col = ArchiveCollector.new()
+    let trailing_after_eof: u64 = 0
+    let total_unpacked: u64 = 0
+
+    match kind {
+        .Zstd => {
+            let zstd_win = effective_zstd_window(eff_max)
+            let dec = pack.ZstdStreamDecoder.new(eff_max, zstd_win)
+            let out_buf: Vec<u8> = Vec.with_capacity_u8(STREAM_OUT_STEP)
+            let pos: u64 = 0
+            let total = archive_bytes.len()
+
+            while pos < total {
+                let end = if total - pos > STREAM_IN_CHUNK { pos + STREAM_IN_CHUNK } else { total }
+                let sub = archive_bytes[pos..end]
+                let sub_pos: u64 = 0
+                while sub_pos < sub.len() {
+                    out_buf.clear()
+                    let (consumed, produced) = dec.push_bounded(sub[sub_pos..], STREAM_OUT_STEP, mut out_buf) catch {
+                        err => fail map_pack_error(err)
+                    }
+                    if produced > 0 {
+                        total_unpacked = std.u64.saturating_add(total_unpacked, produced)
+                        if total_unpacked > eff_max {
+                            fail SnapshotError.CorruptArchive {
+                                msg: "decompressed zstd archive exceeded output limit $eff_max"
+                            }
+                        }
+                        feed_tar_chunk(mut tar, mut col, out_buf.view_of(), mut trailing_after_eof)?
+                    }
+                    if consumed == 0 && produced == 0 {
+                        fail SnapshotError.CorruptArchive { msg: "zstd stream decoder made no progress" }
+                    }
+                    sub_pos += consumed
+                }
+                pos = end
+            }
+
+            // Drain any remaining buffered output and verify frame boundaries + XXH64 checksums.
+            dec.finish() catch {
+                err => fail map_pack_error(err)
+            }
+            let tail = dec.take_output()
+            if !tail.is_empty() {
+                total_unpacked = std.u64.saturating_add(total_unpacked, tail.len())
+                if total_unpacked > eff_max {
+                    fail SnapshotError.CorruptArchive {
+                        msg: "decompressed zstd archive exceeded output limit $eff_max"
+                    }
+                }
+                feed_tar_chunk(mut tar, mut col, tail.view_of(), mut trailing_after_eof)?
+            }
+        }
+        .Bzip2 => {
+            let bz2_cap = effective_bzip2_limit(eff_max)
+            let unpacked = pack.bzip2_decompress(archive_bytes, bz2_cap) catch {
+                err => fail map_pack_error(err)
+            }
+            if unpacked.len() > bz2_cap {
+                fail SnapshotError.CorruptArchive {
+                    msg: "decompressed bzip2 archive exceeded output limit $bz2_cap"
+                }
+            }
+            let pos: u64 = 0
+            let total = unpacked.len()
+            while pos < total {
+                let end = if total - pos > STREAM_OUT_STEP { pos + STREAM_OUT_STEP } else { total }
+                feed_tar_chunk(mut tar, mut col, unpacked.view_of()[pos..end], mut trailing_after_eof)?
+                pos = end
+            }
+        }
+        .RawTar => {
+            if archive_bytes.len() > max_unpacked {
+                fail SnapshotError.CorruptArchive { msg: "raw tar archive exceeds maximum size $max_unpacked" }
+            }
+            let pos: u64 = 0
+            let total = archive_bytes.len()
+            while pos < total {
+                let end = if total - pos > STREAM_OUT_STEP { pos + STREAM_OUT_STEP } else { total }
+                feed_tar_chunk(mut tar, mut col, archive_bytes[pos..end], mut trailing_after_eof)?
+                pos = end
+            }
+        }
+    }
+
+    tar.finish() catch {
+        err => fail map_pack_error(err)
+    }
+    move col
+}
+
+priv fn parse_collector_version(col: ArchiveCollector) -> Option<str> {
+    if !col.have_version { return .None }
+    let raw = col.version_buf.view_of()
+    let end = raw.len()
+    while end > 0 && (raw[end - 1] == '\n' || raw[end - 1] == '\r' || raw[end - 1] == ' ' || raw[end - 1] == 0u8) {
+        end -= 1
+    }
+    if end == 0 { return .None }
+    let s = std.text.from_utf8_slice(raw[0..end]) catch { _ => return .None }
+    .Some(move s)
+}
+
+priv fn parse_collector_manifest(col: ArchiveCollector) -> bank.BankManifest fails { SnapshotError } {
+    let .Some(path_slot) = col.manifest_path_slot else {
+        fail SnapshotError.CorruptArchive { msg: "snapshot archive missing snapshots/<slot>/<slot> bank manifest" }
+    }
+    let manifest = bank.parse_manifest(col.manifest_buf.view_of()) catch {
+        err => fail map_bank_error(err)
+    }
+    if manifest.slot != path_slot {
+        fail SnapshotError.CorruptArchive {
+            msg: "manifest slot ${manifest.slot} does not match tar entry snapshots/$path_slot/$path_slot"
+        }
+    }
+    move manifest
+}
+
+priv fn parse_collector_status_cache(col: ArchiveCollector) -> Vec<bank.StatusCacheEntry> fails { SnapshotError } {
+    if !col.have_status_cache {
+        return []
+    }
+    bank.parse_status_cache(col.status_cache_buf.view_of()) catch {
+        err => fail map_bank_error(err)
+    }
+}
+
+priv fn sort_dedup_indices(entries: [DedupEntry]) -> Vec<u64> {
+    let n = entries.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    order.sort_unstable_by { a, b => cmp_key_asc(entries[a].key, entries[b].key) }
+    order
+}
+
+/// Full in-memory snapshot extraction with an explicit decompression cap `max_unpacked`,
+/// strictly requiring `manifest.accounts_lthash` and verifying computed SIMD-0215 `LtHash`.
+pub fn extract_snapshot_full_with_limit(
+    archive_bytes: [u8],
+    max_unpacked: u64,
+) -> ExtractedSnapshot fails { SnapshotError } {
+    let col = stream_snapshot_archive(archive_bytes, max_unpacked)?
+    let version = parse_collector_version(col)
+    let manifest = parse_collector_manifest(col)?
+    let status_cache = parse_collector_status_cache(col)?
+
+    let order = sort_dedup_indices(col.entries.view_of())
+    let live_accounts: Vec<(codec.Key, codec.StoredAccount)> = Vec.with_capacity(order.len())
+    let lthash = hash.LtHash.identity()
+    let total_lamports: u64 = 0
+    let tombstones_dropped: u64 = 0
+
+    for i in 0..order.len() {
+        let idx = order[i]
+        let e = col.entries[idx]
+        if e.account.lamports == 0 {
+            tombstones_dropped += 1
+            continue
+        }
+        let .Some(next_lamports) = checked_add_u64(total_lamports, e.account.lamports) else {
+            fail SnapshotError.CorruptArchive { msg: "snapshot account lamports sum overflowed u64" }
+        }
+        total_lamports = next_lamports
+        lthash.add_account(
+            e.key.bytes,
+            e.account.owner.bytes,
+            e.account.lamports,
+            e.account.executable,
+            e.account.data.view_of(),
+        )
+        let cloned_acct = codec.StoredAccount {
+            lamports: e.account.lamports,
+            owner: e.account.owner,
+            executable: e.account.executable,
+            rent_epoch: e.account.rent_epoch,
+            data: e.account.data.clone(),
+        }
+        live_accounts.push((e.key, move cloned_acct))
+    }
+
+    // Strictly require manifest AccountsLtHash and verify every bit against computed LtHash.
+    verify_lthash_against_manifest(lthash, manifest)?
+
+    // Verify bank capitalization when populated in the manifest.
+    if manifest.capitalization > 0 && total_lamports != manifest.capitalization {
+        fail SnapshotError.CorruptArchive {
+            msg: "snapshot account lamports $total_lamports do not match bank capitalization ${manifest.capitalization}"
+        }
+    }
+
+    ExtractedSnapshot {
+        version: move version,
+        manifest: move manifest,
+        raw_manifest: move col.manifest_buf,
+        status_cache: move status_cache,
+        accounts: move live_accounts,
+        lthash,
+        total_records_parsed: col.total_records,
+        tombstones_dropped,
+        appendvec_files: col.appendvec_files,
+    }
+}
+
+/// Full in-memory snapshot extraction returning `ExtractedSnapshot` (including `version`,
+/// `status_cache`, sorted deduplicated live accounts, `manifest`, and verified SIMD-0215 `LtHash`).
+/// Strictly fails with `SnapshotError.HashMismatch` if `manifest.accounts_lthash` is missing or mismatches.
+pub fn extract_snapshot_full(archive_bytes: [u8]) -> ExtractedSnapshot fails { SnapshotError } {
+    extract_snapshot_full_with_limit(archive_bytes, DEFAULT_MAX_UNPACKED_BYTES)?
+}
+
+priv fn extract_full_snapshot_accounts_impl(
+    archive_bytes: [u8],
+) -> (Vec<(codec.Key, codec.StoredAccount)>, bank.BankManifest, hash.LtHash) fails { SnapshotError } {
+    let extracted = extract_snapshot_full(archive_bytes)?
+    (move extracted.accounts, move extracted.manifest, extracted.lthash)
+}
+
+/// Partitions key-sorted `(Key, StoredAccount)` rows across `accounts.BASE_SHARDS` (0..1024)
+/// using `accounts.key_shard(key)`. Because `key_shard` is the top 10 bits of the 32-byte key,
+/// every shard slice stays strictly sorted by 32-byte pubkey ascending.
+pub fn partition_accounts_by_shard(
+    move sorted_accounts: Vec<(codec.Key, codec.StoredAccount)>,
+) -> Vec<(u64, Vec<(codec.Key, codec.StoredAccount)>)> {
+    let out: Vec<(u64, Vec<(codec.Key, codec.StoredAccount)>)> = Vec.with_capacity(accounts.BASE_SHARDS)
+    let cur_shard: u64 = 0
+    let cur_rows: Vec<(codec.Key, codec.StoredAccount)> = []
+
+    for row in move sorted_accounts {
+        let s = accounts.key_shard(row.0)
+        while cur_shard < s {
+            out.push((cur_shard, std.mem.take(mut cur_rows)))
+            cur_shard += 1
+        }
+        cur_rows.push(move row)
+    }
+    while cur_shard < accounts.BASE_SHARDS {
+        out.push((cur_shard, std.mem.take(mut cur_rows)))
+        cur_shard += 1
+    }
+    out
+}
+
+/// Full one-pass snapshot load into `accounts.AccountStore` (all 1,024 sorted base shards +
+/// `commit_full_base`) and `index.IndexStore` (full clean rebuild + durable persist when disk-backed).
+priv fn load_full_snapshot_bytes_impl(
+    archive_bytes: [u8],
+    mut store: accounts.AccountStore,
+    mut idx: index.IndexStore,
+) -> SnapshotLoadReport needs { std.sys.Fs } fails { SnapshotError } {
+    let (dedup_accounts, manifest, lthash) = extract_full_snapshot_accounts_impl(archive_bytes)?
+    let accounts_loaded = dedup_accounts.len()
+    let slot = manifest.slot
+
+    // Build secondary-index rows and compute total lamports before moving accounts into base shards.
+    let index_rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.with_capacity(accounts_loaded)
+    let summed_lamports: u64 = 0
+    for i in 0..accounts_loaded {
+        let k = dedup_accounts[i].0
+        let a = dedup_accounts[i].1
+        summed_lamports = std.u64.saturating_add(summed_lamports, a.lamports)
+        index_rows.push((
+            k,
+            codec.StoredAccount {
+                lamports: a.lamports,
+                owner: a.owner,
+                executable: a.executable,
+                rent_epoch: a.rent_epoch,
+                data: a.data.clone(),
+            },
+        ))
+    }
+
+    // Partition into 1,024 shards (already sorted ascending by 32-byte key) and write every shard.
+    let shards = partition_accounts_by_shard(move dedup_accounts)
+    for pair in move shards {
+        let shard_id = pair.0
+        let rows = pair.1
+        store.write_base_shard(shard_id, rows) catch {
+            err => fail map_accounts_error(err)
+        }
+    }
+
+    store.commit_full_base(slot, lthash) catch {
+        err => fail map_accounts_error(err)
+    }
+
+    // Replace secondary indexes cleanly (dropping any pre-existing ghosts/deltas), record total supply,
+    // and persist durably if `idx` is backed by a directory on disk.
+    idx.rebuild_from_rows(slot, index_rows.view_of())
+    let total_supply: u64 = if manifest.capitalization > 0 { manifest.capitalization } else { summed_lamports }
+    idx.set_total_supply(total_supply)
+    if !idx.dir.is_empty() {
+        idx.save() catch {
+            err => fail map_index_error(err)
+        }
+    }
+
+    SnapshotLoadReport {
+        slot,
+        base_slot: .None,
+        accounts_loaded,
+        lthash,
+        manifest: move manifest,
+    }
+}
+
+/// Full incremental snapshot extraction returning `ExtractedLayer` (including `status_cache`,
+/// `version`, `LayerBatch` with closed tombstones preserved as `.None`, and `BankManifest`).
+pub fn extract_incremental_layer_full(
+    archive_bytes: [u8],
+    base_slot: u64,
+) -> ExtractedLayer fails { SnapshotError } {
+    let col = stream_snapshot_archive(archive_bytes, DEFAULT_MAX_UNPACKED_BYTES)?
+    let version = parse_collector_version(col)
+    let manifest = parse_collector_manifest(col)?
+    if manifest.slot <= base_slot {
+        fail SnapshotError.CorruptArchive {
+            msg: "incremental snapshot slot ${manifest.slot} must exceed base slot $base_slot"
+        }
+    }
+    let status_cache = parse_collector_status_cache(col)?
+
+    let order = sort_dedup_indices(col.entries.view_of())
+    let changes: Vec<accounts.AccountChange> = Vec.with_capacity(order.len())
+    let closed_count: u64 = 0
+
+    for i in 0..order.len() {
+        let idx = order[i]
+        let e = col.entries[idx]
+        if e.account.lamports == 0 {
+            closed_count += 1
+            changes.push(accounts.AccountChange {
+                key: e.key,
+                account: .None,
+            })
+        } else {
+            let acct = codec.StoredAccount {
+                lamports: e.account.lamports,
+                owner: e.account.owner,
+                executable: e.account.executable,
+                rent_epoch: e.account.rent_epoch,
+                data: e.account.data.clone(),
+            }
+            changes.push(accounts.AccountChange {
+                key: e.key,
+                account: .Some(move acct),
+            })
+        }
+    }
+
+    let .Some(lt) = manifest.accounts_lthash else {
+        fail SnapshotError.HashMismatch {
+            expected: [0u8; 32],
+            actual: [0u8; 32],
+        }
+    }
+    let expected_lt: Option<hash.LtHash> = .Some(hash.LtHash { limbs: lt.limbs })
+
+    let batch = accounts.LayerBatch {
+        base_slot,
+        slot: manifest.slot,
+        changes: move changes,
+        expected_lthash: move expected_lt,
+    }
+
+    ExtractedLayer {
+        version: move version,
+        batch: move batch,
+        manifest: move manifest,
+        raw_manifest: move col.manifest_buf,
+        status_cache: move status_cache,
+        total_records_parsed: col.total_records,
+        closed_count,
+        appendvec_files: col.appendvec_files,
+    }
+}
+
+priv fn load_incremental_layer_bytes_impl(
+    archive_bytes: [u8],
+    base_slot: u64,
+) -> (accounts.LayerBatch, bank.BankManifest) fails { SnapshotError } {
+    let extracted = extract_incremental_layer_full(archive_bytes, base_slot)?
+    (move extracted.batch, move extracted.manifest)
+}
+
+// ============================================================================
+// Early-Exit Status Cache Extractor (`state/src/snapshot/results.rs`)
+// ============================================================================
+
+priv struct StatusCacheCollector {
+    in_status_cache: bool
+    found: bool
+    stopped_at_accounts: bool
+    buf: Vec<u8>
+}
+
+priv fn feed_status_cache_chunk(
+    mut tar: pack.TarStreamReader,
+    mut sc: StatusCacheCollector,
+    chunk: [u8],
+) fails { SnapshotError } {
+    let cursor: u64 = 0
+    while !sc.found && !sc.stopped_at_accounts {
+        let ev = tar.step(chunk, mut cursor) catch {
+            err => fail map_pack_error(err)
+        }
+        match ev {
+            .NeedMore => break
+            .EntryStart { header } => {
+                validate_snapshot_tar_entry_header(header)?
+                if header.entry_type == '0' && is_status_cache_path(header.path) {
+                    if header.size > STATUS_CACHE_MAX_BYTES {
+                        fail SnapshotError.CorruptArchive { msg: "status_cache exceeds maximum size: ${header.size}" }
+                    }
+                    sc.buf.clear()
+                    sc.buf.reserve_u8(bounded_reserve_cap(header.size))
+                    sc.in_status_cache = true
+                } else {
+                    sc.in_status_cache = false
+                    if parse_appendvec_path_slot_impl(header.path).is_some() {
+                        // Accounts stand behind status_cache and dominate archive size.
+                        sc.stopped_at_accounts = true
+                        break
+                    }
+                }
+            }
+            .EntryData { from, to } => {
+                if sc.in_status_cache {
+                    let slice = chunk[from..to]
+                    if sc.buf.len() + slice.len() > STATUS_CACHE_MAX_BYTES {
+                        fail SnapshotError.CorruptArchive { msg: "status_cache overflow" }
+                    }
+                    sc.buf.push_bytes(slice)
+                }
+            }
+            .EntryEnd => {
+                if sc.in_status_cache {
+                    sc.in_status_cache = false
+                    sc.found = true
+                    break
+                }
+            }
+            .Eof => break
+        }
+    }
+}
+
+/// Streams a snapshot archive ONLY up to the end of `snapshots/status_cache` (stopping before
+/// reading gigabytes of `accounts/*` AppendVecs, matching `state/src/snapshot/results.rs`) and
+/// decodes the rooted status cache entries via `bank.parse_status_cache`.
+pub fn extract_status_cache_bytes(archive_bytes: [u8]) -> Vec<bank.StatusCacheEntry> fails { SnapshotError } {
+    let kind = detect_archive_compression(archive_bytes)?
+    let max_stream = STATUS_CACHE_MAX_BYTES + bank.MAX_MANIFEST_BYTES + MIN_UNPACK_ALLOWANCE
+    let eff_max = effective_unpack_limit(archive_bytes.len(), max_stream)
+    let tar = pack.TarStreamReader.new()
+    let sc = StatusCacheCollector {
+        in_status_cache: false,
+        found: false,
+        stopped_at_accounts: false,
+        buf: [],
+    }
+    let total_unpacked: u64 = 0
+
+    match kind {
+        .Zstd => {
+            let zstd_win = effective_zstd_window(eff_max)
+            let dec = pack.ZstdStreamDecoder.new(eff_max, zstd_win)
+            let out_buf: Vec<u8> = Vec.with_capacity_u8(STREAM_OUT_STEP)
+            let pos: u64 = 0
+            let total = archive_bytes.len()
+            while pos < total && !sc.found && !sc.stopped_at_accounts {
+                let end = if total - pos > STREAM_IN_CHUNK { pos + STREAM_IN_CHUNK } else { total }
+                let sub = archive_bytes[pos..end]
+                let sub_pos: u64 = 0
+                while sub_pos < sub.len() && !sc.found && !sc.stopped_at_accounts {
+                    out_buf.clear()
+                    let (consumed, produced) = dec.push_bounded(sub[sub_pos..], STREAM_OUT_STEP, mut out_buf) catch {
+                        err => fail map_pack_error(err)
+                    }
+                    if produced > 0 {
+                        total_unpacked = std.u64.saturating_add(total_unpacked, produced)
+                        if total_unpacked > eff_max {
+                            fail SnapshotError.CorruptArchive {
+                                msg: "decompressed zstd status_cache stream exceeded output limit $eff_max"
+                            }
+                        }
+                        feed_status_cache_chunk(mut tar, mut sc, out_buf.view_of())?
+                    }
+                    if consumed == 0 && produced == 0 {
+                        fail SnapshotError.CorruptArchive { msg: "zstd stream decoder made no progress" }
+                    }
+                    sub_pos += consumed
+                }
+                pos = end
+            }
+        }
+        .Bzip2 => {
+            let bz2_cap = effective_bzip2_limit(eff_max)
+            let unpacked = pack.bzip2_decompress(archive_bytes, bz2_cap) catch {
+                err => fail map_pack_error(err)
+            }
+            if unpacked.len() > bz2_cap {
+                fail SnapshotError.CorruptArchive {
+                    msg: "decompressed bzip2 status_cache archive exceeded output limit $bz2_cap"
+                }
+            }
+            let pos: u64 = 0
+            let total = unpacked.len()
+            while pos < total && !sc.found && !sc.stopped_at_accounts {
+                let end = if total - pos > STREAM_OUT_STEP { pos + STREAM_OUT_STEP } else { total }
+                feed_status_cache_chunk(mut tar, mut sc, unpacked.view_of()[pos..end])?
+                pos = end
+            }
+        }
+        .RawTar => {
+            if archive_bytes.len() > max_stream {
+                fail SnapshotError.CorruptArchive { msg: "raw tar archive exceeds status_cache scan limit $max_stream" }
+            }
+            let pos: u64 = 0
+            let total = archive_bytes.len()
+            while pos < total && !sc.found && !sc.stopped_at_accounts {
+                let end = if total - pos > STREAM_OUT_STEP { pos + STREAM_OUT_STEP } else { total }
+                feed_status_cache_chunk(mut tar, mut sc, archive_bytes[pos..end])?
+                pos = end
+            }
+        }
+    }
+
+    if !sc.found {
+        fail SnapshotError.CorruptArchive { msg: "snapshot archive has no snapshots/status_cache before accounts" }
+    }
+    bank.parse_status_cache(sc.buf.view_of()) catch {
+        err => fail map_bank_error(err)
+    }
+}
+
+// ============================================================================
+// Targeted Doubt-Settling Picker (`state/src/snapshot/pick.rs`)
+// ============================================================================
+
+/// Scans a full snapshot archive for `expected_slot` and extracts ONLY the newest version of each
+/// key in `wanted` (`state/src/snapshot/pick.rs`). Any wanted key absent from the snapshot (or
+/// with 0 lamports in its newest version) is emitted as closed (`account: .None`).
+/// Verifies archive completeness, `manifest.slot == expected_slot`, and `total_raw_lamports >= capitalization`.
+pub fn pick_accounts_from_snapshot(
+    archive_bytes: [u8],
+    expected_slot: u64,
+    wanted: [codec.Key],
+) -> Vec<accounts.AccountChange> fails { SnapshotError } {
+    let col = stream_snapshot_archive(archive_bytes, DEFAULT_MAX_UNPACKED_BYTES)?
+    let manifest = parse_collector_manifest(col)?
+    if manifest.slot != expected_slot {
+        fail SnapshotError.CorruptArchive {
+            msg: "snapshot archive is of slot ${manifest.slot}, not $expected_slot"
+        }
+    }
+
+    // Strictly verify manifest SIMD-0215 LtHash and capitalization floor (catches missing
+    // accounts, stripped accounts_lthash manifests, and conservation-preserving 1-lamport swaps).
+    let total_lamports: u64 = 0
+    let lthash = hash.LtHash.identity()
+    for i in 0..col.entries.len() {
+        let e = col.entries[i]
+        if e.account.lamports > 0 {
+            let .Some(next_lamports) = checked_add_u64(total_lamports, e.account.lamports) else {
+                fail SnapshotError.CorruptArchive { msg: "snapshot account lamports sum overflowed u64" }
+            }
+            total_lamports = next_lamports
+            lthash.add_account(
+                e.key.bytes,
+                e.account.owner.bytes,
+                e.account.lamports,
+                e.account.executable,
+                e.account.data.view_of(),
+            )
+        }
+    }
+    verify_lthash_against_manifest(lthash, manifest)?
+    if manifest.capitalization > 0 && total_lamports < manifest.capitalization {
+        fail SnapshotError.CorruptArchive {
+            msg: "accounts are missing: total lamports below bank capitalization ${manifest.capitalization}"
+        }
+    }
+
+    let picked: Vec<accounts.AccountChange> = Vec.with_capacity(wanted.len())
+    let emitted: Map<codec.Key, bool> = Map.new()
+    for i in 0..wanted.len() {
+        let k = wanted[i]
+        if emitted.lookup(k).is_some() { continue }
+        emitted.insert(k, true)
+        if col.by_key.lookup(k) is .Some(idx) {
+            let e = col.entries[idx]
+            if e.account.lamports == 0 {
+                picked.push(accounts.AccountChange { key: k, account: .None })
+            } else {
+                picked.push(accounts.AccountChange {
+                    key: k,
+                    account: .Some(codec.StoredAccount {
+                        lamports: e.account.lamports,
+                        owner: e.account.owner,
+                        executable: e.account.executable,
+                        rent_epoch: e.account.rent_epoch,
+                        data: e.account.data.clone(),
+                    }),
+                })
+            }
+        } else {
+            // Absent from the full snapshot -> definitively closed.
+            picked.push(accounts.AccountChange { key: k, account: .None })
+        }
+    }
+    move picked
+}

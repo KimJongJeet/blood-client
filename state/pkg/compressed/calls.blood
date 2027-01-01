@@ -1,0 +1,643 @@
+/// Light Protocol transaction instruction & CPI call parser matching `state/src/zk/calls.rs`
+/// and `state/src/zk/hash.rs` (`Leaves`).
+namespace compressed
+
+/// Hard bound on any single Borsh list decoded from untrusted Light instruction bytes.
+pub const MAX_LIGHT_CALL_LIST_LEN: u64 = 4_096
+
+/// Hard bound on a single compressed account's Borsh data byte payload.
+pub const MAX_COMPRESSED_ACCOUNT_DATA_BYTES: u64 = 1_048_576
+
+/// Byte size of a Light Protocol compressed Groth16 proof in instruction data.
+priv const LIGHT_IX_PROOF_LEN: u64 = 128
+
+/// Byte size of a `PackedStateTreeInfo` (`tree: u8, queue: u8, leaf: u32, prove_by_index: u8`).
+priv const LIGHT_IX_PLACE_LEN: u64 = 7
+
+/// One top-level or inner (CPI) instruction call in a Solana transaction.
+pub struct LightCall {
+    pub program: codec.Key
+    pub accounts: Vec<codec.Key>
+    pub data: Vec<u8>
+}
+
+/// Application data attached to a Light Protocol compressed account.
+pub struct CompressedAccountData {
+    pub discriminator: [u8; 8]
+    pub bytes: Vec<u8>
+    pub hash: [u8; 32]
+}
+
+pub fn CompressedAccountData.duplicate(d: CompressedAccountData) -> CompressedAccountData {
+    let copy = Vec.with_capacity<u8>(d.bytes.len())
+    for i in 0..d.bytes.len() { copy.push(d.bytes[i]) }
+    CompressedAccountData {
+        discriminator: d.discriminator,
+        bytes: move copy,
+        hash: d.hash,
+    }
+}
+
+/// Contents of a Light Protocol compressed account before hashing at a specific leaf index.
+pub struct CompressedContents {
+    pub owner: codec.Key
+    pub lamports: u64
+    pub address: Option<[u8; 32]>
+    pub data: Option<CompressedAccountData>
+}
+
+pub fn CompressedContents.duplicate(c: CompressedContents) -> CompressedContents {
+    CompressedContents {
+        owner: c.owner,
+        lamports: c.lamports,
+        address: c.address,
+        data: match c.data {
+            .Some(d) => .Some(d.duplicate()),
+            .None => .None,
+        },
+    }
+}
+
+/// A newly created compressed account verified against Light's `insert_into_queues` hash.
+pub struct MadeAccount {
+    pub contents: CompressedContents
+    pub hash: [u8; 32]
+    pub leaf: u32
+    pub tree: codec.Key
+    pub queue: Option<codec.Key>
+    pub seq: Option<u64>
+}
+
+/// Compressed account creations and nullified input hashes parsed from one transaction's calls.
+pub struct LightEvents {
+    pub made: Vec<MadeAccount>
+    pub spent: Vec<[u8; 32]>
+}
+
+/// Returns `true` if `call` is Light Account Compression's `insert_into_queues` CPI.
+pub fn is_insert_into_queues_call(call: LightCall) -> bool {
+    if !std.bytes.eq(call.program.bytes, ACCOUNT_COMPRESSION_PROGRAM_ID) { return false }
+    if call.data.len() < 8 { return false }
+    std.bytes.starts_with(call.data, LIGHT_IX_INSERT_INTO_QUEUES)
+}
+
+/// Encodes an 8-byte payload behind a 1-byte domain mark at offset 23 in a 32-byte field element,
+/// matching `marked(mark, bytes)` in `state/src/zk/hash.rs`.
+priv fn marked_u64_bytes(mark: u8, bytes: [u8; 8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    out[23] = mark
+    for i in 0..8 { out[24 + i] = bytes[i] }
+    out
+}
+
+priv fn u64_to_le_bytes(v: u64) -> [u8; 8] {
+    [
+        (v & 0xff).to_u8(),
+        ((v >> 8) & 0xff).to_u8(),
+        ((v >> 16) & 0xff).to_u8(),
+        ((v >> 24) & 0xff).to_u8(),
+        ((v >> 32) & 0xff).to_u8(),
+        ((v >> 40) & 0xff).to_u8(),
+        ((v >> 48) & 0xff).to_u8(),
+        ((v >> 56) & 0xff).to_u8(),
+    ]
+}
+
+priv fn u64_to_be_bytes(v: u64) -> [u8; 8] {
+    [
+        ((v >> 56) & 0xff).to_u8(),
+        ((v >> 48) & 0xff).to_u8(),
+        ((v >> 40) & 0xff).to_u8(),
+        ((v >> 32) & 0xff).to_u8(),
+        ((v >> 24) & 0xff).to_u8(),
+        ((v >> 16) & 0xff).to_u8(),
+        ((v >> 8) & 0xff).to_u8(),
+        (v & 0xff).to_u8(),
+    ]
+}
+
+/// Computes the Light Protocol compressed account leaf hash at `leaf_index` using `hasher`.
+/// Exact match to `Leaves::new` / `Leaves::at` in `state/src/zk/hash.rs`:
+/// - `owner_fe = cut_key_to_field(owner)`
+/// - `place_fe = [0..28, leaf_index in LE (V1) or BE (V2)]`
+/// - `tree_fe  = cut_key_to_field(tree)`
+/// - optional `marked(1, lamports LE/BE)` when `lamports > 0`
+/// - optional `address`
+/// - optional `marked(2, discriminator)` and `data.hash`
+pub fn compute_compressed_leaf_hash_with(
+    contents: CompressedContents,
+    tree: codec.Key,
+    leaf_index: u32,
+    is_batched: bool,
+    hasher: fn(Vec<[u8; 32]>) -> Option<[u8; 32]>,
+) -> Option<[u8; 32]> {
+    let inputs = Vec.with_capacity<[u8; 32]>(7)
+    inputs.push(cut_key_to_field(contents.owner.bytes))
+
+    let place: [u8; 32] = [0u8; 32]
+    if is_batched {
+        place[28] = ((leaf_index >> 24) & 0xff).to_u8()
+        place[29] = ((leaf_index >> 16) & 0xff).to_u8()
+        place[30] = ((leaf_index >> 8) & 0xff).to_u8()
+        place[31] = (leaf_index & 0xff).to_u8()
+    } else {
+        place[28] = (leaf_index & 0xff).to_u8()
+        place[29] = ((leaf_index >> 8) & 0xff).to_u8()
+        place[30] = ((leaf_index >> 16) & 0xff).to_u8()
+        place[31] = ((leaf_index >> 24) & 0xff).to_u8()
+    }
+    inputs.push(place)
+    inputs.push(cut_key_to_field(tree.bytes))
+
+    if contents.lamports > 0 {
+        let lp_bytes = if is_batched { u64_to_be_bytes(contents.lamports) } else { u64_to_le_bytes(contents.lamports) }
+        inputs.push(marked_u64_bytes(1, lp_bytes))
+    }
+    if contents.address is .Some(addr) {
+        inputs.push(addr)
+    }
+    if contents.data is .Some(d) {
+        inputs.push(marked_u64_bytes(2, d.discriminator))
+        inputs.push(d.hash)
+    }
+    hasher(inputs)
+}
+
+/// Production compressed account leaf hash delegating to `hash.poseidon_hash`.
+pub fn compute_compressed_leaf_hash(
+    contents: CompressedContents,
+    tree: codec.Key,
+    leaf_index: u32,
+    is_batched: bool,
+) -> Option<[u8; 32]> {
+    compute_compressed_leaf_hash_with(contents, tree, leaf_index, is_batched, poseidon_hash_many)
+}
+
+/// Recomputes `contents` for a different slot if the program embedded `ran_in` inside `data.bytes`
+/// and used SHA-256 truncated to a BN254 field element (`hash[0] = 0`). Matches `as_in_slot` in `calls.rs`.
+pub fn adjust_contents_for_slot(contents: CompressedContents, ran_in: u64, slot: u64) -> CompressedContents {
+    let .Some(d) = contents.data else { return contents.duplicate() }
+    let expected = sha256_field_hash(d.bytes)
+    if !std.bytes.eq(d.hash, expected) {
+        return contents.duplicate()
+    }
+    let old_le = u64_to_le_bytes(ran_in)
+    let new_le = u64_to_le_bytes(slot)
+    let bytes = Vec.with_capacity<u8>(d.bytes.len())
+    for i in 0..d.bytes.len() { bytes.push(d.bytes[i]) }
+    let at: u64 = 0
+    while at + 8 <= bytes.len() {
+        let matched = true
+        for k in 0..8 {
+            if bytes[at + k] != old_le[k] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            for k in 0..8 { bytes[at + k] = new_le[k] }
+            at += 8
+        } else {
+            at += 1
+        }
+    }
+    let new_hash = sha256_field_hash(bytes)
+    CompressedContents {
+        owner: contents.owner,
+        lamports: contents.lamports,
+        address: contents.address,
+        data: .Some(CompressedAccountData {
+            discriminator: d.discriminator,
+            bytes: move bytes,
+            hash: new_hash,
+        }),
+    }
+}
+
+priv fn sha256_field_hash(data: [u8]) -> [u8; 32] {
+    let h = std.crypto.sha256(data)
+    h[0] = 0
+    h
+}
+
+// ============================================================================
+// Bounds-Checked Borsh Reader for Light Protocol Instructions
+// ============================================================================
+
+@derive(Copy)
+priv struct CallCursor {
+    pos: u64
+    end: u64
+}
+
+priv fn cursor_new(data: [u8], start: u64) -> Option<CallCursor> {
+    if start > data.len() { return .None }
+    .Some(CallCursor { pos: start, end: data.len() })
+}
+
+priv fn cursor_remaining(c: CallCursor) -> u64 { c.end - c.pos }
+
+priv fn cursor_take(data: [u8], mut c: CallCursor, n: u64) -> Option<u64> {
+    let next = checked_add_u64(c.pos, n)?
+    if next > c.end { return .None }
+    let start = c.pos
+    c.pos = next
+    .Some(start)
+}
+
+priv fn cursor_u8(data: [u8], mut c: CallCursor) -> Option<u8> {
+    let start = cursor_take(data, mut c, 1)?
+    .Some(data[start])
+}
+
+priv fn cursor_flag(data: [u8], mut c: CallCursor) -> Option<bool> {
+    let b = cursor_u8(data, mut c)?
+    if b == 0 { return .Some(false) }
+    if b == 1 { return .Some(true) }
+    .None
+}
+
+priv fn cursor_u32(data: [u8], mut c: CallCursor) -> Option<u32> {
+    let start = cursor_take(data, mut c, 4)?
+    .Some(std.bytes.load_u32_le(data, start))
+}
+
+priv fn cursor_u64(data: [u8], mut c: CallCursor) -> Option<u64> {
+    let start = cursor_take(data, mut c, 8)?
+    .Some(std.bytes.load_u64_le(data, start))
+}
+
+priv fn cursor_bytes8(data: [u8], mut c: CallCursor) -> Option<[u8; 8]> {
+    let start = cursor_take(data, mut c, 8)?
+    read_bytes8_opt(data, start)
+}
+
+priv fn cursor_bytes32(data: [u8], mut c: CallCursor) -> Option<[u8; 32]> {
+    let start = cursor_take(data, mut c, 32)?
+    read_bytes32_opt(data, start)
+}
+
+priv fn cursor_vec_bytes(data: [u8], mut c: CallCursor) -> Option<Vec<u8>> {
+    let len = cursor_u32(data, mut c)?.to_u64()
+    if len > MAX_COMPRESSED_ACCOUNT_DATA_BYTES { return .None }
+    let start = cursor_take(data, mut c, len)?
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0..len { out.push(data[start + i]) }
+    .Some(move out)
+}
+
+priv fn read_contents(data: [u8], mut c: CallCursor) -> Option<CompressedContents> {
+    let owner = codec.Key { bytes: cursor_bytes32(data, mut c)? }
+    let lamports = cursor_u64(data, mut c)?
+    let has_addr = cursor_flag(data, mut c)?
+    let address: Option<[u8; 32]> = if has_addr { .Some(cursor_bytes32(data, mut c)?) } else { .None }
+    let has_data = cursor_flag(data, mut c)?
+    let acct_data: Option<CompressedAccountData> = if has_data {
+        let disc = cursor_bytes8(data, mut c)?
+        let bytes = cursor_vec_bytes(data, mut c)?
+        let hash = cursor_bytes32(data, mut c)?
+        .Some(CompressedAccountData { discriminator: disc, bytes: move bytes, hash })
+    } else {
+        .None
+    }
+    .Some(CompressedContents { owner, lamports, address, data: move acct_data })
+}
+
+priv fn read_new_account(data: [u8], mut c: CallCursor) -> Option<CompressedContents> {
+    let contents = read_contents(data, mut c)?
+    let _tree_idx = cursor_u8(data, mut c)?
+    .Some(move contents)
+}
+
+priv fn skip_spent_account(data: [u8], mut c: CallCursor) -> Option<()> {
+    let _ = read_contents(data, mut c)?
+    let _ = cursor_take(data, mut c, LIGHT_IX_PLACE_LEN + 2 + 1)?
+    .Some(())
+}
+
+priv fn skip_new_address(data: [u8], mut c: CallCursor) -> Option<()> {
+    let _ = cursor_take(data, mut c, 32 + 1 + 1 + 2)?
+    .Some(())
+}
+
+priv fn read_new_accounts_list(data: [u8], mut c: CallCursor) -> Option<Vec<CompressedContents>> {
+    let count = cursor_u32(data, mut c)?.to_u64()
+    if count > MAX_LIGHT_CALL_LIST_LEN { return .None }
+    let out = Vec.with_capacity<CompressedContents>(count)
+    for _ in 0..count {
+        out.push(read_new_account(data, mut c)?)
+    }
+    .Some(move out)
+}
+
+priv fn skip_spent_accounts_list(data: [u8], mut c: CallCursor) -> Option<()> {
+    let count = cursor_u32(data, mut c)?.to_u64()
+    if count > MAX_LIGHT_CALL_LIST_LEN { return .None }
+    for _ in 0..count {
+        skip_spent_account(data, mut c)?
+    }
+    .Some(())
+}
+
+priv fn skip_new_addresses_list(data: [u8], mut c: CallCursor) -> Option<()> {
+    let count = cursor_u32(data, mut c)?.to_u64()
+    if count > MAX_LIGHT_CALL_LIST_LEN { return .None }
+    for _ in 0..count {
+        skip_new_address(data, mut c)?
+    }
+    .Some(())
+}
+
+/// Parses the shared header of `WITH_READ_ONLY` and `WITH_ACCOUNT_INFO`, returning the owner pubkey.
+priv fn read_newer_head(data: [u8], mut c: CallCursor) -> Option<codec.Key> {
+    let _ = cursor_take(data, mut c, 2)?
+    let owner = codec.Key { bytes: cursor_bytes32(data, mut c)? }
+    let _ = cursor_take(data, mut c, 8 + 1 + 1 + 1 + 3)?
+    if cursor_flag(data, mut c)? {
+        let _ = cursor_take(data, mut c, LIGHT_IX_PROOF_LEN)?
+    }
+    let addr_count = cursor_u32(data, mut c)?.to_u64()
+    if addr_count > MAX_LIGHT_CALL_LIST_LEN { return .None }
+    for _ in 0..addr_count {
+        let _ = cursor_take(data, mut c, 32 + 1 + 1 + 2 + 1 + 1)?
+    }
+    .Some(owner)
+}
+
+priv fn skip_read_only_tail(data: [u8], mut c: CallCursor) -> Option<()> {
+    let ro_addr_count = cursor_u32(data, mut c)?.to_u64()
+    if ro_addr_count > MAX_LIGHT_CALL_LIST_LEN { return .None }
+    for _ in 0..ro_addr_count {
+        let _ = cursor_take(data, mut c, 32 + 2 + 1)?
+    }
+    let ro_acct_count = cursor_u32(data, mut c)?.to_u64()
+    if ro_acct_count > MAX_LIGHT_CALL_LIST_LEN { return .None }
+    for _ in 0..ro_acct_count {
+        let _ = cursor_take(data, mut c, 32 + LIGHT_IX_PLACE_LEN + 2)?
+    }
+    .Some(())
+}
+
+/// Parses new compressed account payloads from a `LIGHT_SYSTEM_PROGRAM_ID` instruction's data.
+/// Supports all 4 Light System Program instruction formats: `INVOKE`, `INVOKE_CPI`,
+/// `WITH_READ_ONLY`, and `WITH_ACCOUNT_INFO`.
+pub fn parse_light_system_new_accounts(data: [u8]) -> Option<Vec<CompressedContents>> {
+    let disc = read_bytes8_opt(data, 0)?
+    let c = cursor_new(data, 8)?
+    let new_accts: Vec<CompressedContents> = if std.bytes.eq(disc, LIGHT_IX_INVOKE) {
+        let _len = cursor_u32(data, mut c)?
+        if cursor_flag(data, mut c)? { let _ = cursor_take(data, mut c, LIGHT_IX_PROOF_LEN)? }
+        skip_spent_accounts_list(data, mut c)?
+        let out = read_new_accounts_list(data, mut c)?
+        if cursor_flag(data, mut c)? { let _ = cursor_u64(data, mut c)? }
+        skip_new_addresses_list(data, mut c)?
+        if cursor_flag(data, mut c)? { let _ = cursor_u64(data, mut c)? }
+        let _ = cursor_flag(data, mut c)?
+        out
+    } else if std.bytes.eq(disc, LIGHT_IX_INVOKE_CPI) {
+        let _len = cursor_u32(data, mut c)?
+        if cursor_flag(data, mut c)? { let _ = cursor_take(data, mut c, LIGHT_IX_PROOF_LEN)? }
+        skip_new_addresses_list(data, mut c)?
+        skip_spent_accounts_list(data, mut c)?
+        let out = read_new_accounts_list(data, mut c)?
+        if cursor_flag(data, mut c)? { let _ = cursor_u64(data, mut c)? }
+        if cursor_flag(data, mut c)? { let _ = cursor_u64(data, mut c)? }
+        let _ = cursor_flag(data, mut c)?
+        if cursor_flag(data, mut c)? { let _ = cursor_take(data, mut c, 3)? }
+        out
+    } else if std.bytes.eq(disc, LIGHT_IX_WITH_READ_ONLY) {
+        let _owner = read_newer_head(data, mut c)?
+        let in_count = cursor_u32(data, mut c)?.to_u64()
+        if in_count > MAX_LIGHT_CALL_LIST_LEN { return .None }
+        for _ in 0..in_count {
+            let _ = cursor_take(data, mut c, 8 + 32 + LIGHT_IX_PLACE_LEN + 2 + 8)?
+            if cursor_flag(data, mut c)? { let _ = cursor_bytes32(data, mut c)? }
+        }
+        let out = read_new_accounts_list(data, mut c)?
+        skip_read_only_tail(data, mut c)?
+        out
+    } else if std.bytes.eq(disc, LIGHT_IX_WITH_ACCOUNT_INFO) {
+        let owner = read_newer_head(data, mut c)?
+        let info_count = cursor_u32(data, mut c)?.to_u64()
+        if info_count > MAX_LIGHT_CALL_LIST_LEN { return .None }
+        let out: Vec<CompressedContents> = []
+        for _ in 0..info_count {
+            let address: Option<[u8; 32]> = if cursor_flag(data, mut c)? {
+                .Some(cursor_bytes32(data, mut c)?)
+            } else {
+                .None
+            }
+            if cursor_flag(data, mut c)? {
+                let _ = cursor_take(data, mut c, 8 + 32 + LIGHT_IX_PLACE_LEN + 2 + 8)?
+            }
+            if cursor_flag(data, mut c)? {
+                let d_disc = cursor_bytes8(data, mut c)?
+                let d_hash = cursor_bytes32(data, mut c)?
+                let _tree_idx = cursor_u8(data, mut c)?
+                let lamports = cursor_u64(data, mut c)?
+                let bytes = cursor_vec_bytes(data, mut c)?
+                out.push(CompressedContents {
+                    owner,
+                    lamports,
+                    address,
+                    data: .Some(CompressedAccountData {
+                        discriminator: d_disc,
+                        bytes: move bytes,
+                        hash: d_hash,
+                    }),
+                })
+            }
+        }
+        skip_read_only_tail(data, mut c)?
+        out
+    } else {
+        return .None
+    }
+
+    if cursor_remaining(c) != 0 { return .None }
+    .Some(move new_accts)
+}
+
+priv struct NextTreeMeta {
+    tree: codec.Key
+    queue: codec.Key
+    kind: u64
+    seq: u64
+}
+
+priv fn take_over_insert_into_queues(
+    call: LightCall,
+    mut waiting: Vec<CompressedContents>,
+    mut events: LightEvents,
+    hasher: fn(Vec<[u8; 32]>) -> Option<[u8; 32]>,
+) -> Option<()> {
+    // 8B disc + 4B len + 6B header + 32B tx_hash = 50 bytes.
+    let c = cursor_new(call.data, 50)?
+
+    let leaf_count = cursor_u8(call.data, mut c)?.to_u64()
+    let leaves = Vec.with_capacity<(u8, [u8; 32])>(leaf_count)
+    for _ in 0..leaf_count {
+        let acct_idx = cursor_u8(call.data, mut c)?
+        let leaf_hash = cursor_bytes32(call.data, mut c)?
+        leaves.push((acct_idx, leaf_hash))
+    }
+
+    let spent_count = cursor_u8(call.data, mut c)?.to_u64()
+    let spent = Vec.with_capacity<[u8; 32]>(spent_count)
+    for _ in 0..spent_count {
+        let h = cursor_bytes32(call.data, mut c)?
+        let _ = cursor_take(call.data, mut c, 7)?
+        spent.push(h)
+    }
+
+    let addr_count = cursor_u8(call.data, mut c)?.to_u64()
+    for _ in 0..addr_count {
+        let _ = cursor_take(call.data, mut c, 34)?
+    }
+
+    let next_count = cursor_u8(call.data, mut c)?.to_u64()
+    let next_meta = Vec.with_capacity<NextTreeMeta>(next_count)
+    for _ in 0..next_count {
+        let tree = codec.Key { bytes: cursor_bytes32(call.data, mut c)? }
+        let queue = codec.Key { bytes: cursor_bytes32(call.data, mut c)? }
+        let kind = cursor_u64(call.data, mut c)?
+        let seq = cursor_u64(call.data, mut c)?
+        next_meta.push(NextTreeMeta { tree, queue, kind, seq })
+    }
+
+    // Skip next-tree metadata lists for spent accounts and addresses.
+    for _ in 0..2 {
+        let skip_n = cursor_u8(call.data, mut c)?.to_u64()
+        for _ in 0..skip_n {
+            let _ = cursor_take(call.data, mut c, 80)?
+        }
+    }
+
+    let places_count = cursor_u8(call.data, mut c)?.to_u64()
+    if places_count != leaves.len() { return .None }
+    let places = Vec.with_capacity<u32>(places_count)
+    for _ in 0..places_count {
+        places.push(cursor_u32(call.data, mut c)?)
+    }
+
+    // Any remaining trailing bytes in `insert_into_queues` must be zero-padding.
+    for i in c.pos..c.end {
+        if call.data[i] != 0 { return .None }
+    }
+
+    for i in 0..leaves.len() {
+        let (acct_idx_u8, leaf_hash) = leaves[i]
+        let leaf_place = places[i]
+        let resolved_idx = acct_idx_u8.to_u64() + 2
+        if resolved_idx >= call.accounts.len() { return .None }
+        let target_acct = call.accounts[resolved_idx]
+
+        let found_meta: Option<u64> = .None
+        for m in 0..next_meta.len() {
+            if next_meta[m].tree == target_acct || next_meta[m].queue == target_acct {
+                found_meta = .Some(m)
+                break
+            }
+        }
+        let .Some(m_idx) = found_meta else { return .None }
+        let tree = next_meta[m_idx].tree
+        let queue = next_meta[m_idx].queue
+        let kind = next_meta[m_idx].kind
+        let base_seq = next_meta[m_idx].seq
+
+        let is_batched = if kind == LIGHT_TREE_TYPE_STATE_V1 {
+            false
+        } else if kind == LIGHT_TREE_TYPE_STATE_V2 {
+            true
+        } else {
+            return .None
+        }
+
+        // Match waiting new account contents whose computed leaf hash equals `leaf_hash`.
+        let matched_pos: Option<u64> = .None
+        for w in 0..waiting.len() {
+            let computed = compute_compressed_leaf_hash_with(
+                waiting[w],
+                tree,
+                leaf_place,
+                is_batched,
+                hasher,
+            )
+            if computed is .Some(h) && std.bytes.eq(h, leaf_hash) {
+                matched_pos = .Some(w)
+                break
+            }
+        }
+        let .Some(w_idx) = matched_pos else { return .None }
+        let matched_contents = waiting[w_idx].duplicate()
+        let removed_ok: bool = try {
+            let _ = waiting.remove(w_idx)?
+            true
+        } catch {
+            std.NotFound { .. } => false,
+        }
+        if !removed_ok { return .None }
+
+        let before: u64 = 0
+        for k in 0..events.made.len() {
+            if events.made[k].tree == tree { before += 1 }
+        }
+        let seq_opt: Option<u64> = if !is_batched {
+            .Some(checked_add_u64(base_seq, before)?)
+        } else {
+            .None
+        }
+
+        events.made.push(MadeAccount {
+            contents: move matched_contents,
+            hash: leaf_hash,
+            leaf: leaf_place,
+            tree,
+            queue: if is_batched { .Some(queue) } else { .None },
+            seq: seq_opt,
+        })
+    }
+
+    for i in 0..spent.len() {
+        events.spent.push(spent[i])
+    }
+    .Some(())
+}
+
+priv fn is_known_light_system_ix(data: [u8]) -> bool {
+    let .Some(disc) = read_bytes8_opt(data, 0) else { return false }
+    std.bytes.eq(disc, LIGHT_IX_INVOKE)
+        || std.bytes.eq(disc, LIGHT_IX_INVOKE_CPI)
+        || std.bytes.eq(disc, LIGHT_IX_WITH_READ_ONLY)
+        || std.bytes.eq(disc, LIGHT_IX_WITH_ACCOUNT_INFO)
+}
+
+/// Parses compressed account creations and nullified input hashes from a transaction's ordered
+/// instruction/CPI calls using a configurable multi-input leaf hasher.
+/// Returns `.None` if any known Light System call is malformed, any hash cannot be matched,
+/// or any waiting account is left unmatched.
+pub fn parse_light_events_with(
+    calls: [LightCall],
+    hasher: fn(Vec<[u8; 32]>) -> Option<[u8; 32]>,
+) -> Option<LightEvents> {
+    let waiting: Vec<CompressedContents> = []
+    let events = LightEvents { made: [], spent: [] }
+    for i in 0..calls.len() {
+        if std.bytes.eq(calls[i].program.bytes, LIGHT_SYSTEM_PROGRAM_ID) {
+            if parse_light_system_new_accounts(calls[i].data) is .Some(new_accts) {
+                waiting.append_move(move new_accts)
+            } else if is_known_light_system_ix(calls[i].data) {
+                return .None
+            }
+        } else if is_insert_into_queues_call(calls[i]) {
+            take_over_insert_into_queues(calls[i], mut waiting, mut events, hasher)?
+        }
+    }
+    if waiting.len() != 0 { return .None }
+    .Some(move events)
+}
+
+/// Production Light Protocol event parser delegating leaf hashing to `hash.poseidon_hash`.
+pub fn parse_light_events(calls: [LightCall]) -> Option<LightEvents> {
+    parse_light_events_with(calls, poseidon_hash_many)
+}

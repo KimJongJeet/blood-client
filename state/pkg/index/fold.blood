@@ -1,0 +1,288 @@
+// A shard of the indexes is written again with everything that has changed since it was written last. The longest one, all accounts of the token
+// program, has seven gigabytes on mainnet and takes a minute. So that is done in three steps, and only the first and the last one need the store:
+// what has changed is taken down, the new file is written aside, and then it takes the place of the old one. What changed meanwhile stays.
+namespace index
+
+/// A shard that is being written again while the store goes on.
+pub struct IndexFold {
+    priv dir: str
+    priv family: u8
+    priv shard: u64
+    priv gen: u64
+    priv slot: u64
+    /// The last frame of the log that is in the new file.
+    priv last_frame: u32
+    priv old: Option<IndexShardMeta>
+    priv lists: Vec<codec.Key>
+    priv rows: Vec<(codec.Key, u64, i64)>
+    priv mint_rows: Vec<(codec.Key, u64, u64, i64)>
+}
+
+priv fn keys_in_shard(keys: [codec.Key], shard: u64) -> Vec<codec.Key> {
+    let out: Vec<codec.Key> = []
+    for k in keys {
+        if index_shard_of_key(k) == shard { out.push(k) }
+    }
+    out
+}
+
+/// The lists of the shard that have changed since it was written.
+priv fn changed_lists(idx: IndexStore, family: u8, shard: u64) -> Vec<codec.Key> {
+    if family == INDEX_FAMILY_MINT {
+        keys_in_shard(idx.delta_mint_holders.keys_view(), shard)
+    } else if family == INDEX_FAMILY_OWNER {
+        keys_in_shard(idx.delta_owner_tokens.keys_view(), shard)
+    } else if family == INDEX_FAMILY_DELEGATE {
+        keys_in_shard(idx.delta_delegate_tokens.keys_view(), shard)
+    } else if family == INDEX_FAMILY_PROGRAM {
+        keys_in_shard(idx.delta_program_accounts.keys_view(), shard)
+    } else {
+        keys_in_shard(idx.delta_fields.keys_view(), shard)
+    }
+}
+
+priv fn how_many_changed_lists(idx: IndexStore) -> u64 {
+    idx.delta_owner_tokens.len() + idx.delta_delegate_tokens.len() + idx.delta_program_accounts.len()
+        + idx.delta_mint_holders.len() + idx.delta_fields.len()
+}
+
+priv fn changed_rows(table: Map<codec.Key, Map<u64, i64>>, lists: [codec.Key]) -> Vec<(codec.Key, u64, i64)> {
+    let out: Vec<(codec.Key, u64, i64)> = []
+    for k in lists {
+        if table.get_view(k) is .Some(list) {
+            list.for_each { p8, d =>
+                if d != 0i64 { out.push((k, p8, d)) }
+            }
+        }
+    }
+    if out.len() > 1u64 { out.sort_by { a, b => compare_prefix_delta_row(a, b) } }
+    out
+}
+
+priv fn changed_mint_rows(table: Map<codec.Key, Map<MintHolderKey, i64>>, lists: [codec.Key]) -> Vec<(codec.Key, u64, u64, i64)> {
+    let out: Vec<(codec.Key, u64, u64, i64)> = []
+    for k in lists {
+        if table.get_view(k) is .Some(list) {
+            list.for_each { place, d =>
+                if d != 0i64 { out.push((k, place.amount, place.prefix8, d)) }
+            }
+        }
+    }
+    if out.len() > 1u64 { out.sort_by { a, b => compare_mint_delta_row(a, b) } }
+    out
+}
+
+/// What stands for an entry after `folded` of it has gone into the file.
+priv fn left_after(now: i64, folded: i64) -> i64 {
+    if now == folded { return 0i64 }
+    if folded == std.i64.MIN { std.i64.MAX } else { sat_add_i64(now, 0i64 - folded) }
+}
+
+priv fn take_off(mut table: Map<codec.Key, Map<u64, i64>>, r: (codec.Key, u64, i64)) {
+    let now: i64 = match table.get_view(r.0) {
+        .Some(list) => list.lookup(r.1) ?? 0i64,
+        .None => 0i64,
+    }
+    let left = left_after(now, r.2)
+    // First all of it is taken away, so that nothing can overflow.
+    remove_prefix_delta(mut table, r.0, r.1)
+    add_prefix_delta(mut table, r.0, r.1, left)
+}
+
+priv fn remove_prefix_delta(mut table: Map<codec.Key, Map<u64, i64>>, k: codec.Key, prefix8: u64) {
+    if table.get_view(k) is .None { return }
+    let is_empty = false
+    let at = table.ensure(k, Map.new())
+    table.with_value_mut(at, { mut list =>
+        let _ = list.remove(prefix8)
+        is_empty = list.is_empty()
+    })
+    if is_empty { let _ = table.remove(k) }
+}
+
+priv fn take_mint_off(mut table: Map<codec.Key, Map<MintHolderKey, i64>>, r: (codec.Key, u64, u64, i64)) {
+    let place = MintHolderKey { amount: r.1, prefix8: r.2 }
+    let now: i64 = match table.get_view(r.0) {
+        .Some(list) => list.lookup(place) ?? 0i64,
+        .None => return,
+    }
+    let left = left_after(now, r.3)
+    let is_empty = false
+    let at = table.ensure(r.0, Map.new())
+    table.with_value_mut(at, { mut list =>
+        let _ = list.remove(place)
+        is_empty = list.is_empty()
+    })
+    if is_empty { let _ = table.remove(r.0) }
+    add_mint_delta(mut table, r.0, r.1, r.2, left)
+}
+
+/// The number of the last frame that stands in the log.
+priv fn last_frame_of(idx: IndexStore) -> u32 {
+    if idx.next_frame_seq > 1u32 { idx.next_frame_seq - 1u32 } else { 0u32 }
+}
+
+/// The first step: takes down what has changed in the shard. Nothing if nothing has.
+pub fn IndexStore.begin_fold(mut idx: IndexStore, family: u8, shard: u64) -> Option<IndexFold> needs { std.sys.Fs } fails { IndexError } {
+    if idx.dir.is_empty() || idx.is_legacy_v1 || family >= INDEX_FAMILY_COUNT.to_u8() || shard >= INDEX_SHARDS { return .None }
+    let lists = changed_lists(idx, family, shard)
+    if lists.is_empty() { return .None }
+    // Everything that goes into the new file has to stand in the log: the file names the last frame that is in it.
+    if !idx.unflushed_ops.is_empty() || !idx.has_persisted_desc || idx.needs_log_reset {
+        flush_deltas_impl(mut idx)?
+    }
+    let rows: Vec<(codec.Key, u64, i64)> = if family == INDEX_FAMILY_OWNER {
+        changed_rows(idx.delta_owner_tokens, lists.view_of())
+    } else if family == INDEX_FAMILY_DELEGATE {
+        changed_rows(idx.delta_delegate_tokens, lists.view_of())
+    } else if family == INDEX_FAMILY_PROGRAM {
+        changed_rows(idx.delta_program_accounts, lists.view_of())
+    } else if family == INDEX_FAMILY_FIELDS {
+        changed_rows(idx.delta_fields, lists.view_of())
+    } else {
+        []
+    }
+    let mint_rows: Vec<(codec.Key, u64, u64, i64)> = if family == INDEX_FAMILY_MINT {
+        changed_mint_rows(idx.delta_mint_holders, lists.view_of())
+    } else {
+        []
+    }
+    let fi = family.to_u64()
+    .Some(IndexFold {
+        dir: idx.dir.clone(),
+        family,
+        shard,
+        gen: idx.shard_gens[fi][shard] + 1u64,
+        slot: idx.slot,
+        last_frame: last_frame_of(idx),
+        old: match idx.shards[fi][shard] {
+            .Some(m) => .Some(clone_index_shard_meta(m)),
+            .None => .None,
+        },
+        lists: move lists,
+        rows: move rows,
+        mint_rows: move mint_rows,
+    })
+}
+
+/// The second step: writes the new file. The store is not needed for it.
+pub fn IndexFold.write(f: IndexFold) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    if f.family == INDEX_FAMILY_MINT {
+        compact_mint_shard_stream(f.dir, f.shard, f.gen, f.slot, f.last_frame, f.old, f.mint_rows.view_of())?
+    } else {
+        compact_prefix_shard_stream(f.dir, f.family, f.shard, f.gen, f.slot, f.last_frame, f.old, f.rows.view_of())?
+    }
+}
+
+priv fn file_name_of(meta: Option<IndexShardMeta>) -> str {
+    match meta {
+        .Some(m) => m.file_name.clone(),
+        .None => "",
+    }
+}
+
+/// The third step: the new file takes the place of the old one. Gives the files that nobody needs any more, once the last view on them is gone.
+pub fn IndexStore.finish_fold(mut idx: IndexStore, move f: IndexFold, move made: Option<IndexShardMeta>) -> Vec<str> needs { std.sys.Fs } fails { IndexError } {
+    let fi = f.family.to_u64()
+    let old_name = file_name_of(f.old)
+    let new_name = file_name_of(made)
+    // If the indexes have been made anew meanwhile, the new file is about something that is gone.
+    if idx.dir != f.dir || idx.is_legacy_v1 || idx.needs_log_reset || idx.shard_gens[fi][f.shard] + 1u64 != f.gen || file_name_of(idx.shards[fi][f.shard]) != old_name {
+        if !new_name.is_empty() { remove_paths_quiet([std.path.join(f.dir, new_name)]) }
+        return []
+    }
+    if !idx.unflushed_ops.is_empty() || !idx.has_persisted_desc {
+        flush_deltas_impl(mut idx)?
+    }
+    // When nothing is left to be folded in any shard, the whole log has done its duty.
+    let is_log_done = last_frame_of(idx) == f.last_frame
+        && how_many_changed_lists(idx) == f.lists.len()
+        && (idx.active_log_offset > 0u64 || !idx.sealed_log_files.is_empty())
+        && idx.active_log_segment < std.u64.MAX
+
+    let desc_files: Vec<safe.FileChecksumEntry> = Vec.new<safe.FileChecksumEntry>()
+    for a in 0u64..INDEX_FAMILY_COUNT {
+        for b in 0u64..INDEX_SHARDS {
+            if a == fi && b == f.shard {
+                if made is .Some(m) { desc_files.push(clone_checksum_entry(m.checksum)) }
+            } else if idx.shards[a][b] is .Some(m) {
+                desc_files.push(clone_checksum_entry(m.checksum))
+            }
+        }
+    }
+    if !is_log_done {
+        let segments: Vec<u64> = idx.sealed_log_files.keys()
+        segments.sort_u64()
+        for seg in segments {
+            if idx.sealed_log_files.get_view(seg) is .Some(entry) { desc_files.push(clone_checksum_entry(entry)) }
+        }
+    }
+    let next_segment: u64 = if is_log_done { idx.active_log_segment + 1u64 } else { idx.active_log_segment }
+    let next_offset: u64 = if is_log_done { 0u64 } else { idx.active_log_offset }
+    let desc = make_v2_descriptor(idx.slot, idx.base_slot, next_segment, next_offset, idx.total_supply, move desc_files)
+    try {
+        safe.save_descriptor(idx.dir, INDEX_DESC_FILE, desc)?
+    } catch {
+        e => {
+            if !new_name.is_empty() { remove_paths_quiet([std.path.join(idx.dir, new_name)]) }
+            fail safe_err_to_index_err("IndexStore.finish_fold save_descriptor", e)
+        },
+    }
+
+    let retired: Vec<str> = []
+    if !old_name.is_empty() && old_name != new_name { retired.push(std.path.join(idx.dir, old_name)) }
+    if is_log_done {
+        for seg in idx.sealed_log_files.keys_view() { retired.push(std.path.join(idx.dir, idx_log_filename(seg))) }
+        retired.push(std.path.join(idx.dir, idx_log_filename(idx.active_log_segment)))
+        idx.sealed_log_files.clear()
+        idx.active_log_segment = next_segment
+        idx.active_log_offset = 0u64
+    }
+    idx.shards[fi][f.shard] = move made
+    idx.shard_gens[fi][f.shard] = f.gen
+    idx.shard_compacted_seq[fi][f.shard] = f.last_frame
+    idx.persisted_slot = idx.slot
+    idx.persisted_total_supply = idx.total_supply
+    idx.has_persisted_desc = true
+
+    // What is in the new file is taken off. What came after the first step stays as it is.
+    for r in f.rows {
+        if f.family == INDEX_FAMILY_OWNER {
+            take_off(mut idx.delta_owner_tokens, r)
+        } else if f.family == INDEX_FAMILY_DELEGATE {
+            take_off(mut idx.delta_delegate_tokens, r)
+        } else if f.family == INDEX_FAMILY_PROGRAM {
+            take_off(mut idx.delta_program_accounts, r)
+        } else {
+            take_off(mut idx.delta_fields, r)
+        }
+    }
+    for r in f.mint_rows { take_mint_off(mut idx.delta_mint_holders, r) }
+    note_index_shard_folded(mut idx, f.family, f.shard, f.lists.view_of())
+    move retired
+}
+
+/// All three steps in one go. Says whether there was anything to fold, and which files nobody needs any more unless they have been removed here.
+pub fn compact_one_shard_core(
+    mut idx: IndexStore,
+    family: u8,
+    shard_id: u64,
+    defer_unlink: bool,
+) -> (bool, Vec<str>) needs { std.sys.Fs } fails { IndexError } {
+    if idx.dir.is_empty() || family >= INDEX_FAMILY_COUNT.to_u8() || shard_id >= INDEX_SHARDS { return (false, []) }
+    if idx.is_legacy_v1 {
+        materialize_mem_tables_to_v2_shards(mut idx)?
+        return (true, [])
+    }
+    let begun = idx.begin_fold(family, shard_id)?
+    match move begun {
+        .Some(fold) => {
+            let made = fold.write()?
+            let retired = idx.finish_fold(move fold, move made)?
+            if defer_unlink { return (true, move retired) }
+            remove_paths_quiet(retired.view_of())
+            (true, [])
+        },
+        .None => (false, []),
+    }
+}

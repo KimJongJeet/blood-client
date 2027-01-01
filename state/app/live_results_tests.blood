@@ -1,0 +1,1793 @@
+/// Real end-to-end TCP tests for `app/live_results.blood`:
+/// - Bank header fast-read stops early (without downloading multi-MB trailing padding) and
+///   anchors exact `block_height` + `transaction_count` in `HistoryStore` and `meta_cell`.
+/// - Status cache prefix-read stops immediately after `snapshots/status_cache` (even when a
+///   peer stalls mid-`accounts/`); 1 peer alone and same-host twins do NOT confirm; 2 distinct
+///   hosts agreeing DOES confirm and advances `settled_slot`.
+/// - Lying peer contradicting status is NOT accepted without 2-peer agreement; 3rd honest peer
+///   resolves quorum cleanly.
+/// - Remembered archive names persist in `<STATE_DIR>/results_seen.bin` across reloads, skip
+///   duplicate re-downloads, and catch up late-recorded blocks from older archives.
+/// - `X-Send-Key` is NEVER sent to snapshot peers; corrupt/dropping peers never crash the
+///   `"live-results"` OS thread; `stop_flag` exits within `<= 1 s`.
+namespace state_app
+
+priv const LR_TEST_CUSTOM_1: [u8; 13] = [8u8, 0u8, 0u8, 0u8, 0u8, 25u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+priv const LR_TEST_ERR_NOT_FOUND: [u8; 4] = [2u8, 0u8, 0u8, 0u8]
+
+priv fn lr_test_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let ts = std.sys.Clock.now()
+    let dir = "/tmp/blood_state_lr_${tag}_${ts}"
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn lres_test_key(tag: u8, slot: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = tag
+    for i in 0u64..8u64 {
+        b[1u64 + i] = ((slot >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    for i in 9u64..32u64 {
+        b[i] = ((tag.to_u64() * 37u64 + slot * 13u64 + i * 29u64) & 0xffu64).to_u8()
+    }
+    codec.Key { bytes: b }
+}
+
+priv fn lr_test_sig(slot: u64, rank: u32) -> codec.Signature {
+    let b: [u8; 64] = [0u8; 64]
+    for i in 0u64..8u64 {
+        b[i] = ((slot >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    for i in 0u64..4u64 {
+        b[8u64 + i] = ((rank.to_u64() >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    for i in 12u64..64u64 {
+        b[i] = ((slot * 19u64 + rank.to_u64() * 53u64 + i * 11u64 + 7u64) & 0xffu64).to_u8()
+    }
+    codec.Signature { bytes: b }
+}
+
+priv fn lr_test_noise(len: u64, seed: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let state: u64 = if seed == 0u64 { 0x9e37_79b9_7f4a_7c15u64 } else { seed }
+    let n: u64 = 0u64
+    while n < len {
+        state = state ^ (state << 13u64)
+        state = state ^ (state >> 7u64)
+        state = state ^ (state << 17u64)
+        let rem = len - n
+        if rem >= 8u64 {
+            out.push_u64_le(state)
+            n += 8u64
+        } else {
+            for k in 0u64..rem {
+                out.push_byte(((state >> (k * 8u64)) & 0xffu64).to_u8())
+            }
+            n = len
+        }
+    }
+    out.into_vec()
+}
+
+priv fn lr_test_snapshot_hash_b58() -> str {
+    let k = lres_test_key(9u8, 42u64)
+    codec.base58_encode(k.bytes)
+}
+
+priv fn lr_test_inc_path(base_slot: u64, slot: u64) -> str {
+    let h = lr_test_snapshot_hash_b58()
+    "/incremental-snapshot-${base_slot}-${slot}-${h}.tar.zst"
+}
+
+/// Builds a real Agave-compatible bincode `snapshots/status_cache` payload.
+/// Uses an unrelated `recent_blockhash` (`[0x77; 32]`) and includes dummy message-hash entries
+/// alongside real signature slices at `from_offset` to match production validator archives.
+priv fn lr_test_build_status_cache(
+    blocks: [(u64, Vec<(codec.Signature, Option<Vec<u8>>)>)],
+    from_offset: u64,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024u64 + blocks.len() * 128u64)
+    out.push_u64_le(blocks.len())
+    let recent_bh: [u8; 32] = [0x77u8; 32]
+
+    for bi in 0u64..blocks.len() {
+        let slot = blocks[bi].0
+        let txs = blocks[bi].1.view_of()
+        out.push_u64_le(slot)
+        out.push_byte(1u8) // is_root = true
+        out.push_u64_le(1u64) // 1 recent_blockhash bucket
+        out.push_bytes(recent_bh)
+        out.push_u64_le(from_offset)
+        out.push_u64_le(txs.len() * 2u64)
+
+        for ti in 0u64..txs.len() {
+            let sig = txs[ti].0
+            let err_opt = txs[ti].1
+            // 1. Dummy 20-byte message-hash noise entry (just like real Agave status_cache)
+            let msg_hash: [u8; 20] = [0xa5u8; 20]
+            msg_hash[0] = (ti & 0xffu64).to_u8()
+            msg_hash[1] = (slot & 0xffu64).to_u8()
+            out.push_bytes(msg_hash)
+            match err_opt {
+                .None => out.push_u32_le(0u32),
+                .Some(eb) => {
+                    out.push_u32_le(1u32)
+                    out.push_bytes(eb.view_of())
+                },
+            }
+            // 2. Real 20-byte signature slice at `from_offset`
+            out.push_bytes(sig.bytes[from_offset..(from_offset + 20u64)])
+            match err_opt {
+                .None => out.push_u32_le(0u32),
+                .Some(eb) => {
+                    out.push_u32_le(1u32)
+                    out.push_bytes(eb.view_of())
+                },
+            }
+        }
+    }
+    out.into_vec()
+}
+
+/// Builds a real `.tar.zst` archive with `version`, `snapshots/<slot>/<slot>` bank manifest
+/// (+ incompressible noise), `snapshots/status_cache`, and `accounts/<slot>.1` trailing padding.
+priv fn lr_test_build_archive(
+    slot: u64,
+    block_height: u64,
+    tx_count: u64,
+    status_cache_bytes: [u8],
+    manifest_pad_bytes: u64,
+    accounts_pad_bytes: u64,
+) -> Vec<u8> {
+    let m = bank.BankManifest.empty()
+    m.slot = slot
+    m.parent_slot = slot.saturating_sub(1u64)
+    m.epoch = slot / 432_000u64
+    m.block_height = block_height
+    m.blockhash = lres_test_key(3u8, slot)
+    m.parent_bank_hash = lres_test_key(4u8, slot.saturating_sub(1u64))
+    m.capitalization = 640_000_000_000_000_000u64
+    m.transaction_count = tx_count
+
+    let manifest = bank.encode_test_manifest(m)
+    if manifest_pad_bytes > 0u64 {
+        let pad = lr_test_noise(manifest_pad_bytes, slot ^ 0x1234_5678u64)
+        lr_vec_extend(mut manifest, pad.view_of())
+    }
+
+    let tar_buf = std.bytes.Bytes.with_capacity(manifest.len() + status_cache_bytes.len() + accounts_pad_bytes + 8_192u64)
+    pack.tar_write_entry(mut tar_buf, "version", b"1.2.0")
+    pack.tar_write_entry(mut tar_buf, "snapshots/${slot}/${slot}", manifest.view_of())
+    if !status_cache_bytes.is_empty() {
+        pack.tar_write_entry(mut tar_buf, "snapshots/status_cache", status_cache_bytes)
+    }
+    if accounts_pad_bytes > 0u64 {
+        let acc_pad = lr_test_noise(accounts_pad_bytes, slot ^ 0xdead_beef_cafe_0001u64)
+        pack.tar_write_entry(mut tar_buf, "accounts/${slot}.1", acc_pad.view_of())
+    }
+    pack.tar_finish(mut tar_buf)
+
+    let raw_tar = tar_buf.into_vec()
+    match try pack.zstd_compress(raw_tar.view_of(), 1i32) {
+        .Ok(z) => move z,
+        .Err(_) => [],
+    }
+}
+
+priv fn lr_test_put_block(
+    mut hist: history.HistoryStore,
+    slot: u64,
+    parent_slot: u64,
+    tx_count: u32,
+    num_stored_txs: u32,
+) needs { std.sys.Fs } {
+    let txs: Vec<history.StoredTxRecord> = Vec.with_capacity(num_stored_txs.to_u64())
+    for r in 0u32..num_stored_txs {
+        txs.push(history.StoredTxRecord {
+            rank: r,
+            signature: lr_test_sig(slot, r),
+            raw_tx: [1u8, 2u8, 3u8, 4u8],
+            has_memo: false,
+        })
+    }
+    let rec = history.StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash: lres_test_key(1u8, slot),
+        parent_blockhash: lres_test_key(1u8, parent_slot),
+        block_time: .Some(1_800_000_000i64 + slot.cast_signed()),
+        block_height: 0u64,
+        total_tx_count: tx_count,
+        generation: 1u32,
+        txs: move txs,
+    }
+    let res = try hist.put_block(rec, [])
+    assert res.is_ok()
+}
+
+priv fn lr_test_make_chain_meta(state_dir: str, hist: history.HistoryStore) -> ChainMetaState {
+    let cfg = ServerConfig.default_with_dir(state_dir)
+    let send_cfg = cfg.to_send_config()
+    let send_eng = send.SendEngine.new(send_cfg, send.JitoRelay.from_send_config(send_cfg))
+    let seed: [u8; 32] = [7u8; 32]
+    ChainMetaState {
+        exact: tap.ExactState.new(0u64, 0u64),
+        mirror: ExactMirror {
+            exact_slot: 0u64,
+            base_slot: 0u64,
+            full_slot: 0u64,
+            tip_slot: hist.tip_slot(),
+            runtime_keys: [],
+            runtime_seen: Map.new(),
+            blocks_above_exact: [],
+            generation: 1u64,
+            spares: [],
+        },
+        bank_state: bank.BankManifest.empty(),
+        sched: leaders.LeaderScheduleCache.empty(),
+        active_bls: .None,
+        recent_blocks: [],
+        fee_oracle: rpc_chain.FeeOracle.new(),
+        proof_signer: proof.ProofSigner.from_seed(seed),
+        proof_store: proof.ShredProofStore.new(),
+        send_engine: move send_eng,
+        store_exact_slot: 0u64,
+        snapshot_status: "ready",
+        snapshot_last_error: .None,
+        snapshot_accounts_loaded: 0u64,
+        snapshot_bytes_loaded: 0u64,
+        first_slot: hist.first_available_slot(),
+        settled_slot: hist.settled_slot(),
+        deadline_slot: hist.deadline_slot(),
+        hist_tip_slot: hist.tip_slot(),
+        blocks_ingested: 0u64,
+        txs_ingested: 0u64,
+        early_slots_seen: 0u64,
+        early_batches_seen: 0u64,
+        early_entries_seen: 0u64,
+        slot_aborts_seen: 0u64,
+        cached_supply: .None,
+        absent_corrected_base: 0u64,
+        last_window: tap.LastWindow.empty(0u64),
+    }
+}
+
+// ============================================================================
+// Local TCP HTTP Stand-In Peer Server (Supports Redirects, Range, Stall, Corrupt)
+// ============================================================================
+
+priv struct LrMockPeerArchive {
+    slot: u64
+    path: str
+    bytes: Vec<u8>
+}
+
+priv struct LrMockPeerState {
+    archives: Vec<LrMockPeerArchive>
+    head_requests: u64
+    get_requests: u64
+    stream_get_requests: u64
+    range_get_requests: u64
+    get_slots: Vec<u64>
+    total_body_bytes_sent: u64
+    saw_send_key: bool
+    ignore_range: bool
+    stall_after_bytes: Option<u64>
+    corrupt_body: bool
+}
+
+priv linear struct LrMockPeerArg {
+    listener: std.os.Fd
+    state: std.sync.Shared<std.sync.Mutex<LrMockPeerState>>
+    stop: evloop.StopFlag
+}
+
+priv fn lr_mock_release_arg(move arg: LrMockPeerArg) needs { std.sys.Net } {
+    let LrMockPeerArg { listener, state, stop } = move arg
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_mutex(move state)
+    stop.release()
+}
+
+priv fn lr_mock_parse_range_end(headers: [(str, str)], total_len: u64) -> Option<(u64, u64)> {
+    let .Some(val) = http.header_get(headers, "range") else { return .None }
+    let t = val.trim().clone()
+    if !lr_starts_with_ci(t, b"bytes=") { return .None }
+    let rest = t[6u64..t.len()].clone()
+    let rb: [u8] = rest
+    let dash = std.bytes.find_byte(rb, 0u64, rb.len(), '-')
+    if dash >= rb.len() { return .None }
+    let .Some(lo) = lr_parse_dec_u64(rb[0u64..dash]) else { return .None }
+    let hi_inc: u64 = if dash + 1u64 < rb.len() {
+        let .Some(v) = lr_parse_dec_u64(rb[(dash + 1u64)..rb.len()]) else { return .None }
+        v
+    } else {
+        total_len.saturating_sub(1u64)
+    }
+    if lo > hi_inc || lo >= total_len { return .None }
+    let end_excl = std.num.min(hi_inc.saturating_add(1u64), total_len)
+    .Some((lo, end_excl))
+}
+
+priv fn lr_mock_handle_conn(
+    move client: std.os.Fd,
+    state: std.sync.Shared<std.sync.Mutex<LrMockPeerState>>,
+    stop: evloop.StopFlag,
+) needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move client)
+    let _ = try std.sys.Net.set_nonblocking(client, false)
+
+    let inbox = std.bytes.Bytes.with_capacity(4_096u64)
+    let req_opt = match try http.read_http_request_fd(client, mut inbox, "127.0.0.1", 65_536u64) {
+        .Ok(r) => move r,
+        .Err(_) => return,
+    }
+    let .Some(req) = req_opt else { return }
+
+    // Security audit: record if ANY request to a snapshot peer ever carried `X-Send-Key`!
+    let has_sk = http.header_has(req.headers, "x-send-key")
+    if has_sk {
+        state.with_mutex { mut st => st.saw_send_key = true }
+    }
+
+    let is_head = req.method == "HEAD"
+    let is_get = req.method == "GET"
+
+    if req.path == "/incremental-snapshot.tar.bz2" {
+        let target_opt: Option<str> = state.with_mutex { mut st =>
+            if is_head { st.head_requests += 1u64 }
+            if st.archives.is_empty() {
+                Option.None
+            } else {
+                Option.Some(st.archives[st.archives.len() - 1u64].path.clone())
+            }
+        }
+        let wire: Vec<u8> = match target_opt {
+            .Some(loc) => {
+                let b = std.bytes.Bytes.with_capacity(256u64)
+                b.push_str("HTTP/1.1 302 Found\r\nLocation: ")
+                b.push_str(loc)
+                b.push_str("\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                b.into_vec()
+            },
+            .None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        }
+        let _ = try http.write_all_fd(client, wire.view_of())
+        return
+    }
+
+    let has_range = http.header_has(req.headers, "range")
+    let lookup: Option<(u64, Vec<u8>, bool, Option<u64>, bool)> = state.with_mutex { mut st =>
+        let found: Option<(u64, Vec<u8>, bool, Option<u64>, bool)> = .None
+        for i in 0u64..st.archives.len() {
+            if st.archives[i].path == req.path {
+                if is_head { st.head_requests += 1u64 }
+                if is_get {
+                    st.get_requests += 1u64
+                    if has_range {
+                        st.range_get_requests += 1u64
+                    } else {
+                        st.stream_get_requests += 1u64
+                    }
+                    st.get_slots.push(st.archives[i].slot)
+                }
+                found = .Some((
+                    st.archives[i].slot,
+                    st.archives[i].bytes.view_of().to_vec(),
+                    st.ignore_range,
+                    st.stall_after_bytes,
+                    st.corrupt_body,
+                ))
+                break
+            }
+        }
+        move found
+    }
+
+    let .Some((_, body, ignore_range, stall_after, corrupt_body)) = lookup else {
+        let _ = try http.write_all_fd(client, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        return
+    }
+
+    if is_head {
+        let h = std.bytes.Bytes.with_capacity(128u64)
+        h.push_str("HTTP/1.1 200 OK\r\nContent-Length: ")
+        h.push_u64(body.len())
+        h.push_str("\r\nConnection: close\r\n\r\n")
+        let _ = try http.write_all_fd(client, h.view_of())
+        return
+    }
+
+    if corrupt_body {
+        let h = std.bytes.Bytes.with_capacity(256u64)
+        h.push_str("HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n")
+        for i in 0u64..128u64 {
+            h.push_byte((i ^ 0x5au64).to_u8())
+        }
+        let _ = try http.write_all_fd(client, h.view_of())
+        return
+    }
+
+    let start_off: u64 = 0u64
+    let end_off: u64 = body.len()
+    let is_partial = false
+    if !ignore_range {
+        if lr_mock_parse_range_end(req.headers, body.len()) is .Some((lo, hi)) {
+            start_off = lo
+            end_off = hi
+            is_partial = true
+        }
+    }
+
+    let slice_len = end_off - start_off
+    let hdr = std.bytes.Bytes.with_capacity(192u64)
+    if is_partial {
+        hdr.push_str("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes ")
+        hdr.push_u64(start_off)
+        hdr.push_byte('-')
+        hdr.push_u64(end_off - 1u64)
+        hdr.push_byte('/')
+        hdr.push_u64(body.len())
+        hdr.push_str("\r\nContent-Length: ")
+        hdr.push_u64(slice_len)
+        hdr.push_str("\r\nConnection: close\r\n\r\n")
+    } else {
+        hdr.push_str("HTTP/1.1 200 OK\r\nContent-Length: ")
+        hdr.push_u64(slice_len)
+        hdr.push_str("\r\nConnection: close\r\n\r\n")
+    }
+    if (try http.write_all_fd(client, hdr.view_of())).is_err() {
+        return
+    }
+
+    // Stream body in 32 KiB chunks so early client socket close stops writing immediately!
+    let pos = start_off
+    let sent_here: u64 = 0u64
+    while pos < end_off && !stop.is_stopped() {
+        if stall_after is .Some(lim) && sent_here >= lim {
+            // Simulate a peer that stalls after sending the prefix and holds the socket open.
+            let waited: u64 = 0u64
+            while !stop.is_stopped() && waited < 3_000u64 {
+                std.sys.Clock.sleep(std.time.millis(20i64))
+                waited += 20u64
+            }
+            break
+        }
+        let step = std.num.min(32_768u64, end_off - pos)
+        if stall_after is .Some(lim) && sent_here + step > lim {
+            step = lim - sent_here
+        }
+        if (try http.write_all_fd(client, body.view_of()[pos..(pos + step)])).is_err() {
+            break
+        }
+        pos += step
+        sent_here += step
+        // Small yield after each 64 KiB so the client processes and closes early if finished.
+        if (sent_here & 65_535u64) == 0u64 {
+            std.sys.Clock.sleep(std.time.millis(2i64))
+        }
+    }
+    state.with_mutex { mut st =>
+        st.total_body_bytes_sent += sent_here
+    }
+}
+
+priv fn lr_mock_peer_loop(move arg: LrMockPeerArg) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let LrMockPeerArg { listener, state, stop } = move arg
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Shared.release_mutex(move state)
+    defer stop.release()
+
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let conns: u64 = 0u64
+    while !stop.is_stopped() {
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(cli) => {
+                conns += 1u64
+                lr_mock_handle_conn(move cli, state, stop)
+            },
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(5i64)),
+        }
+    }
+    conns
+}
+
+priv linear struct LrMockPeerHandle {
+    url: str
+    state: std.sync.Shared<std.sync.Mutex<LrMockPeerState>>
+    stop: evloop.StopFlag
+    thread: Option<std.sys.Thread<u64>>
+}
+
+priv fn lr_mock_peer_start(
+    bind_ip: str,
+    url_host: str,
+    base_slot: u64,
+    slot: u64,
+    move archive_bytes: Vec<u8>,
+    ignore_range: bool,
+    stall_after_bytes: Option<u64>,
+    corrupt_body: bool,
+) -> LrMockPeerHandle needs { std.sys.Net, std.sys.Clock, std.sys.Threads } {
+    let addr = match try std.sys.SocketAddr.parse_ip(bind_ip, 0u16) {
+        .Ok(a) => a,
+        .Err(_) => std.sys.SocketAddr.localhost(0u16),
+    }
+    let listener = match try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 }) {
+        .Ok(l) => move l,
+        .Err(_) => { assert false; std.os.from_raw(-1i32) },
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; 0u16 },
+    }
+    let init_state = LrMockPeerState {
+        archives: [LrMockPeerArchive {
+            slot,
+            path: lr_test_inc_path(base_slot, slot),
+            bytes: move archive_bytes,
+        }],
+        head_requests: 0u64,
+        get_requests: 0u64,
+        stream_get_requests: 0u64,
+        range_get_requests: 0u64,
+        get_slots: [],
+        total_body_bytes_sent: 0u64,
+        saw_send_key: false,
+        ignore_range,
+        stall_after_bytes,
+        corrupt_body,
+    }
+    let state = std.sync.Shared.new_mutex(move init_state)
+    let stop = evloop.StopFlag.new()
+    let arg = LrMockPeerArg {
+        listener: move listener,
+        state: state.share(),
+        stop: stop.share(),
+    }
+    let thread_opt: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("lr-mock-peer"), stack_bytes: .None },
+        lr_mock_peer_loop,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            lr_mock_release_arg(move ret)
+            assert false
+            .None
+        },
+    }
+    LrMockPeerHandle {
+        url: "http://${url_host}:${port}",
+        state: move state,
+        stop: move stop,
+        thread: move thread_opt,
+    }
+}
+
+priv fn lr_mock_peer_stop(move h: LrMockPeerHandle) {
+    let LrMockPeerHandle { url: _, state, stop, thread } = move h
+    stop.trigger()
+    match move thread {
+        .Some(t) => { let _ = t.join() },
+        .None => {},
+    }
+    std.sync.Shared.release_mutex(move state)
+    stop.release()
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "live_results: start_live_results_worker gating and <= 1s stop_flag exit" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Stdio.Null } {
+    let dir = lr_test_temp_dir("gating")
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    let hist = match try history.HistoryStore.open(std.path.join(dir, "hist"), 0u64) {
+        .Ok(h) => move h,
+        .Err(_) => { assert false; history.HistoryStore.empty(dir) },
+    }
+    let cm = lr_test_make_chain_meta(dir, hist)
+    let init_meta = snapshot_chain_meta_view(mut cm)
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+    let chain_lock = std.sync.Shared.new_mutex(move cm)
+    let meta_cell = evloop.PublishedCell.new(move init_meta)
+    let stop_flag = evloop.StopFlag.new()
+
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move hist_write_lock)
+    defer std.sync.Shared.release_mutex(move chain_lock)
+    defer meta_cell.release()
+    defer stop_flag.release()
+
+    // 1. All three (`snapshot_peers`, `snapshot_url`, `node_url`) empty -> `.None` (regardless of `state_results`).
+    let cfg_empty = ServerConfig.default_with_dir(dir)
+    cfg_empty.state_results = true
+    cfg_empty.snapshot_peers = []
+    cfg_empty.snapshot_url = ""
+    cfg_empty.node_url = ""
+    let t_empty = start_live_results_worker(cfg_empty, hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+    match move t_empty {
+        .None => {},
+        .Some(t) => {
+            stop_flag.trigger()
+            let _ = t.join()
+            assert false
+        },
+    }
+
+    let cfg_empty_off = ServerConfig.default_with_dir(dir)
+    cfg_empty_off.state_results = false
+    cfg_empty_off.snapshot_peers = []
+    cfg_empty_off.snapshot_url = ""
+    cfg_empty_off.node_url = ""
+    let t_empty_off = start_live_results_worker(cfg_empty_off, hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+    match move t_empty_off {
+        .None => {},
+        .Some(t) => {
+            stop_flag.trigger()
+            let _ = t.join()
+            assert false
+        },
+    }
+
+    // 2. `state_results = false` WITH peers STILL spawns `"live-results"` (for Phase 1 bank-height anchoring), exits <= 1 s.
+    let stop_flag_off = evloop.StopFlag.new()
+    defer stop_flag_off.release()
+    let cfg_off = ServerConfig.default_with_dir(dir)
+    cfg_off.state_results = false
+    cfg_off.node_url = ""
+    cfg_off.snapshot_peers = ["http://127.0.0.1:1"]
+    let t_off_opt = start_live_results_worker(cfg_off, hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag_off)
+    assert t_off_opt.is_some()
+    let .Some(worker_off) = move t_off_opt else { assert false; return }
+    let toff0 = std.sys.Clock.now()
+    stop_flag_off.trigger()
+    let _ = worker_off.join()
+    assert std.sys.Clock.now().saturating_sub(toff0) / 1_000_000u64 <= 1_000u64
+
+    // 3. `node_url`-only gossip config (empty `snapshot_peers` AND empty `snapshot_url`) -> spawns `"live-results"`, exits <= 1 s.
+    let stop_flag_node = evloop.StopFlag.new()
+    defer stop_flag_node.release()
+    let cfg_node = ServerConfig.default_with_dir(dir)
+    cfg_node.state_results = true
+    cfg_node.snapshot_peers = []
+    cfg_node.snapshot_url = ""
+    cfg_node.node_url = "http://127.0.0.1:1"
+    let t_node_opt = start_live_results_worker(cfg_node, hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag_node)
+    assert t_node_opt.is_some()
+    let .Some(worker_node) = move t_node_opt else { assert false; return }
+    let tn0 = std.sys.Clock.now()
+    stop_flag_node.trigger()
+    let _ = worker_node.join()
+    assert std.sys.Clock.now().saturating_sub(tn0) / 1_000_000u64 <= 1_000u64
+
+    // 4. Enabled with `snapshot_url` only (empty `snapshot_peers` and `node_url`) -> spawns `"live-results"`, exits <= 1 s.
+    let stop_flag_url = evloop.StopFlag.new()
+    defer stop_flag_url.release()
+    let cfg_url = ServerConfig.default_with_dir(dir)
+    cfg_url.state_results = true
+    cfg_url.node_url = ""
+    cfg_url.snapshot_peers = []
+    cfg_url.snapshot_url = "http://127.0.0.1:1"
+    let t_url_opt = start_live_results_worker(cfg_url, hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag_url)
+    assert t_url_opt.is_some()
+    let .Some(worker_url) = move t_url_opt else { assert false; return }
+    let tu0 = std.sys.Clock.now()
+    stop_flag_url.trigger()
+    let _ = worker_url.join()
+    assert std.sys.Clock.now().saturating_sub(tu0) / 1_000_000u64 <= 1_000u64
+
+    // 5. Enabled with `snapshot_peers` -> spawns `"live-results"` OS thread, exits <= 1 s on `stop_flag`.
+    let cfg_on = ServerConfig.default_with_dir(dir)
+    cfg_on.state_results = true
+    cfg_on.node_url = ""
+    cfg_on.snapshot_peers = ["http://127.0.0.1:1"]
+    let t_opt = start_live_results_worker(cfg_on, hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+    assert t_opt.is_some()
+    let .Some(worker) = move t_opt else { assert false; return }
+
+    std.sys.Clock.sleep(std.time.millis(60i64))
+    let t0 = std.sys.Clock.now()
+    stop_flag.trigger()
+    let _ = worker.join()
+    let elapsed_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000u64
+    assert elapsed_ms <= 1_000u64
+    }
+}
+
+test "live_results: bank header fast-read stops early and anchors exact height and tx_count" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Stdio.Null } {
+    let dir = lr_test_temp_dir("bank_head")
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    let HOLE: u64 = 487_780_000u64
+    let BASE: u64 = 487_700_000u64
+
+    let hist = match try history.HistoryStore.open(std.path.join(dir, "hist"), 0u64) {
+        .Ok(h) => move h,
+        .Err(_) => { assert false; history.HistoryStore.empty(dir) },
+    }
+    assert (try hist.note_bank_anchor(HOLE - 10u64, 465_778_870u64, 573_000_000u64)).is_ok()
+    for s in (HOLE - 9u64)..=HOLE {
+        lr_test_put_block(mut hist, s, s - 1u64, 10u32, 0u32)
+    }
+    // 50-slot missing-block hole (`HOLE + 1 ..= HOLE + 50`), then 30 contiguous blocks.
+    for s in (HOLE + 51u64)..=(HOLE + 80u64) {
+        lr_test_put_block(mut hist, s, s - 1u64, 10u32, 0u32)
+    }
+    assert hist.block_height_at(HOLE + 80u64).is_none()
+    assert hist_height_wanted_from(hist) == .Some(HOLE + 50u64)
+
+    // Build 3 real `.tar.zst` archives:
+    // - `old`: too old (`HOLE + 40`, below hole)
+    // - `liar`: impossible height (`HOLE + 70` > plausible height after `HOLE`)
+    // - `good`: valid height + 5 MiB of incompressible manifest & accounts padding, ignoring Range!
+    let old_arc = lr_test_build_archive(HOLE + 40u64, 465_778_917u64, 573_000_900u64, [], 0u64, 0u64)
+    let liar_arc = lr_test_build_archive(HOLE + 70u64, HOLE + 70u64, 573_001_300u64, [], 0u64, 0u64)
+    let good_arc = lr_test_build_archive(HOLE + 60u64, 465_778_937u64, 573_001_100u64, [], 2_097_152u64, 3_145_728u64)
+    let good_full_len = good_arc.len()
+    assert good_full_len > 4_000_000u64
+
+    let old_peer = lr_mock_peer_start("127.0.0.1", "127.0.0.1", BASE, HOLE + 40u64, move old_arc, false, .None, false)
+    let liar_peer = lr_mock_peer_start("127.0.0.2", "127.0.0.2", BASE, HOLE + 70u64, move liar_arc, false, .None, false)
+    let good_peer = lr_mock_peer_start("127.0.0.1", "localhost", BASE, HOLE + 60u64, move good_arc, true, .None, false)
+    defer lr_mock_peer_stop(move old_peer)
+    defer lr_mock_peer_stop(move liar_peer)
+    defer lr_mock_peer_stop(move good_peer)
+
+    let cm = lr_test_make_chain_meta(dir, hist)
+    let init_meta = snapshot_chain_meta_view(mut cm)
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+    let chain_lock = std.sync.Shared.new_mutex(move cm)
+    let meta_cell = evloop.PublishedCell.new(move init_meta)
+    let stop_flag = evloop.StopFlag.new()
+
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move hist_write_lock)
+    defer std.sync.Shared.release_mutex(move chain_lock)
+    defer meta_cell.release()
+    defer stop_flag.release()
+
+    let cfg = ServerConfig.default_with_dir(dir)
+    cfg.node_url = ""
+    cfg.send_key = "never-send-this-to-peers"
+    cfg.snapshot_peers = [old_peer.url.clone(), liar_peer.url.clone(), good_peer.url.clone()]
+    let learner = LiveResultsLearner.open(cfg)
+
+    let hdr_opt = learner.learn_height_round(hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+    assert hdr_opt.is_some()
+    let .Some(hdr) = move hdr_opt else { assert false; return }
+    assert hdr.slot == HOLE + 60u64
+    assert hdr.block_height == 465_778_937u64
+    assert hdr.transaction_count == 573_001_100u64
+
+    // Exact propagated heights & tx counts in HistoryStore.
+    hist_lock.with_mutex { h =>
+        assert hist_height_wanted_from(h).is_none()
+        assert h.block_height_at(HOLE + 80u64) == .Some(465_778_957u64)
+        assert h.transaction_count_at(HOLE + 80u64) == .Some(573_001_300u64)
+        assert h.block_height_at(HOLE + 51u64) == .Some(465_778_928u64)
+        assert h.block_height_at(HOLE) == .Some(465_778_880u64)
+    }
+
+    // `meta_cell` reflects the anchored height immediately.
+    let mv_ref = meta_cell.load()
+    mv_ref.with { mv =>
+        assert mv.block_height == 465_778_937u64
+        assert mv.tx_count_total == 573_001_100u64
+    }
+    std.sync.Shared.release(move mv_ref)
+
+    // Verify early stop: even though `good_peer` ignored `Range:`, we did NOT download the 5+ MiB archive!
+    let good_sent = good_peer.state.with_mutex { st => st.total_body_bytes_sent }
+    assert good_sent < 1_500_000u64
+    assert good_sent < good_full_len / 2u64
+
+    // `old_peer` was filtered out before any GET; `X-Send-Key` was NEVER sent to any peer!
+    assert old_peer.state.with_mutex { st => st.get_requests == 0u64 && !st.saw_send_key }
+    assert liar_peer.state.with_mutex { st => !st.saw_send_key }
+    assert good_peer.state.with_mutex { st => !st.saw_send_key }
+    }
+}
+
+test "live_results: status_cache early stop, 1-peer insufficient, twin rejected, 2-peer quorum confirms" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Stdio.Null } {
+    let dir = lr_test_temp_dir("quorum_2peer")
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    let SLOT: u64 = 100_000u64
+    let BASE: u64 = 99_000u64
+
+    let hist = match try history.HistoryStore.open(std.path.join(dir, "hist"), 0u64) {
+        .Ok(h) => move h,
+        .Err(_) => { assert false; history.HistoryStore.empty(dir) },
+    }
+    // Anchor height at `SLOT` so off-lock results flush also runs cleanly.
+    assert (try hist.note_bank_anchor(SLOT, 90_000u64, 1_000_000u64)).is_ok()
+
+    // Record 220 blocks (`SLOT + 1 ..= SLOT + 220`, >= PATIENCE_SLOTS = 190) with 2 non-vote txs each,
+    // plus `SLOT + 221` (outside the `SLOT + 220` archive).
+    let sc_blocks: Vec<(u64, Vec<(codec.Signature, Option<Vec<u8>>)>)> = []
+    for s in (SLOT + 1u64)..=(SLOT + 220u64) {
+        lr_test_put_block(mut hist, s, s - 1u64, 2u32, 2u32)
+        sc_blocks.push((s, [
+            (lr_test_sig(s, 0u32), Option.None),
+            (lr_test_sig(s, 1u32), Option.Some(LR_TEST_CUSTOM_1.to_vec())),
+        ]))
+    }
+    lr_test_put_block(mut hist, SLOT + 221u64, SLOT + 220u64, 2u32, 2u32)
+
+    // Non-zero signature slice offset (`from = 4`) + 4 MiB incompressible trailing `accounts/`!
+    let sc_raw = lr_test_build_status_cache(sc_blocks.view_of(), 4u64)
+    let arc_bytes = lr_test_build_archive(SLOT + 220u64, 90_220u64, 1_000_440u64, sc_raw.view_of(), 32_768u64, 4_194_304u64)
+    let arc_full_len = arc_bytes.len()
+    assert arc_full_len > 4_000_000u64
+
+    // Peer 1 stalls halfway through `accounts/` (proving early stop immediately after `snapshots/status_cache`!).
+    let p1 = lr_mock_peer_start("127.0.0.1", "127.0.0.1", BASE, SLOT + 220u64, move arc_bytes.view_of().to_vec(), false, .Some(arc_full_len / 2u64), false)
+    // Twin on same normalized host (`127.0.0.1` on a different port) MUST NOT count as a second peer!
+    let twin = lr_mock_peer_start("127.0.0.1", "127.0.0.1", BASE, SLOT + 220u64, move arc_bytes.view_of().to_vec(), false, .None, false)
+    // Peer 2 on distinct normalized host (`localhost`) agrees with Peer 1!
+    let p2 = lr_mock_peer_start("127.0.0.1", "localhost", BASE, SLOT + 220u64, move arc_bytes, false, .None, false)
+    defer lr_mock_peer_stop(move p1)
+    defer lr_mock_peer_stop(move twin)
+    defer lr_mock_peer_stop(move p2)
+
+    let cm = lr_test_make_chain_meta(dir, hist)
+    let init_meta = snapshot_chain_meta_view(mut cm)
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+    let chain_lock = std.sync.Shared.new_mutex(move cm)
+    let meta_cell = evloop.PublishedCell.new(move init_meta)
+    let stop_flag = evloop.StopFlag.new()
+
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move hist_write_lock)
+    defer std.sync.Shared.release_mutex(move chain_lock)
+    defer meta_cell.release()
+    defer stop_flag.release()
+
+    // Round 1: ONLY Peer 1 + same-host Twin.
+    let cfg = ServerConfig.default_with_dir(dir)
+    cfg.node_url = ""
+    cfg.send_key = "top-secret-key"
+    cfg.snapshot_peers = [p1.url.clone(), twin.url.clone()]
+    let learner = LiveResultsLearner.open(cfg)
+    let rep1 = learner.run_round(hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+    assert rep1.archives_fetched == 1u64
+
+    // Early stop verified: Peer 1 did NOT have to stream all 4+ MiB of `accounts/`!
+    let p1_sent = p1.state.with_mutex { st => st.total_body_bytes_sent }
+    assert p1_sent < arc_full_len / 2u64 + 65_536u64
+
+    // 1 peer (plus same-host twin) MUST NOT confirm any transaction or advance settled_slot!
+    hist_lock.with_mutex { h =>
+        let bh7 = lres_test_key(1u8, SLOT + 7u64)
+        assert h.get_tx_result(SLOT + 7u64, bh7, 0u32) == history.TxResultState.Unknown
+        assert h.get_tx_result(SLOT + 7u64, bh7, 1u32) == history.TxResultState.Unknown
+        assert h.settled_slot() < SLOT + 220u64
+    }
+    // Second round with still only Peer 1 + Twin does NOT re-download Peer 1's archive.
+    let rep1b = learner.run_round(hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+    assert rep1b.archives_fetched == 0u64
+    assert p1.state.with_mutex { st => st.get_requests == 1u64 }
+    assert twin.state.with_mutex { st => st.get_requests == 0u64 }
+
+    // Round 2: Add distinct Peer 2 (`localhost`) -> 2-peer quorum confirms & advances settled_slot!
+    learner.configured_peers.push(p2.url.clone())
+    learner.peers_ever_read = false
+    let rep2 = learner.run_round(hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+    assert rep2.archives_fetched == 1u64
+    assert rep2.settled_slot_after == SLOT + 220u64
+
+    hist_lock.with_mutex { h =>
+        let bh1 = lres_test_key(1u8, SLOT + 1u64)
+        let bh7 = lres_test_key(1u8, SLOT + 7u64)
+        let bh220 = lres_test_key(1u8, SLOT + 220u64)
+        let bh221 = lres_test_key(1u8, SLOT + 221u64)
+        assert h.get_tx_result(SLOT + 1u64, bh1, 0u32) == history.TxResultState.Ok
+        assert h.get_tx_result(SLOT + 7u64, bh7, 0u32) == history.TxResultState.Ok
+        assert h.get_tx_result(SLOT + 7u64, bh7, 1u32) == history.TxResultState.Err {
+            err_json: "{\"InstructionError\":[0,{\"Custom\":1}]}",
+        }
+        assert h.get_tx_result(SLOT + 220u64, bh220, 0u32) == history.TxResultState.Ok
+        assert h.get_tx_result(SLOT + 221u64, bh221, 0u32) == history.TxResultState.Unknown
+        assert h.settled_slot() == SLOT + 220u64
+    }
+
+    let mv_ref = meta_cell.load()
+    mv_ref.with { mv =>
+        assert mv.settled_slot == SLOT + 220u64
+    }
+    std.sync.Shared.release(move mv_ref)
+
+    // Verify `corroborate_two_peer_status_caches` IPv6 `/64` + scheme/port normalization!
+    let parsed_entries: Vec<bank.StatusCacheEntry> = match try bank.parse_status_cache(sc_raw.view_of()) {
+        .Ok(es) => move es,
+        .Err(_) => { assert false; [] },
+    }
+    assert !corroborate_two_peer_status_caches("http://127.0.0.1:8001", parsed_entries.view_of(), "http://localhost:8002", parsed_entries.view_of()).is_empty()
+    assert corroborate_two_peer_status_caches("http://127.0.0.1:8001", parsed_entries.view_of(), "http://127.0.0.1:8002", parsed_entries.view_of()).is_empty()
+    assert corroborate_two_peer_status_caches("http://[2001:db8:aaaa:bbbb::1]:8899", parsed_entries.view_of(), "http://[2001:db8:aaaa:bbbb::ffff]:8899", parsed_entries.view_of()).is_empty()
+
+    // `X-Send-Key` was NEVER sent to any peer!
+    assert p1.state.with_mutex { st => !st.saw_send_key }
+    assert twin.state.with_mutex { st => !st.saw_send_key }
+    assert p2.state.with_mutex { st => !st.saw_send_key }
+    }
+}
+
+test "live_results: lying peer contradicting status is rejected until 2 distinct peers agree" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Stdio.Null } {
+    let dir = lr_test_temp_dir("lying_peer")
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    let SLOT: u64 = 200_000u64
+    let BASE: u64 = 199_000u64
+
+    let hist = match try history.HistoryStore.open(std.path.join(dir, "hist"), 0u64) {
+        .Ok(h) => move h,
+        .Err(_) => { assert false; history.HistoryStore.empty(dir) },
+    }
+    assert (try hist.note_bank_anchor(SLOT, 180_000u64, 5_000_000u64)).is_ok()
+
+    let honest_blocks: Vec<(u64, Vec<(codec.Signature, Option<Vec<u8>>)>)> = []
+    let lying_blocks: Vec<(u64, Vec<(codec.Signature, Option<Vec<u8>>)>)> = []
+    for s in (SLOT + 1u64)..=(SLOT + 210u64) {
+        lr_test_put_block(mut hist, s, s - 1u64, 1u32, 1u32)
+        honest_blocks.push((s, [(lr_test_sig(s, 0u32), Option.None)]))
+        lying_blocks.push((s, [(lr_test_sig(s, 0u32), Option.Some(LR_TEST_ERR_NOT_FOUND.to_vec()))]))
+    }
+
+    let honest_sc = lr_test_build_status_cache(honest_blocks.view_of(), 0u64)
+    let lying_sc = lr_test_build_status_cache(lying_blocks.view_of(), 0u64)
+    let honest_arc = lr_test_build_archive(SLOT + 210u64, 180_210u64, 5_000_210u64, honest_sc.view_of(), 0u64, 65_536u64)
+    let lying_arc = lr_test_build_archive(SLOT + 210u64, 180_210u64, 5_000_210u64, lying_sc.view_of(), 0u64, 65_536u64)
+
+    let honest1 = lr_mock_peer_start("127.0.0.1", "127.0.0.1", BASE, SLOT + 210u64, move honest_arc.view_of().to_vec(), false, .None, false)
+    let liar = lr_mock_peer_start("127.0.0.1", "localhost", BASE, SLOT + 210u64, move lying_arc, false, .None, false)
+    let honest2 = lr_mock_peer_start("127.0.0.2", "127.0.0.2", BASE, SLOT + 210u64, move honest_arc, false, .None, false)
+    defer lr_mock_peer_stop(move honest1)
+    defer lr_mock_peer_stop(move liar)
+    defer lr_mock_peer_stop(move honest2)
+
+    let cm = lr_test_make_chain_meta(dir, hist)
+    let init_meta = snapshot_chain_meta_view(mut cm)
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+    let chain_lock = std.sync.Shared.new_mutex(move cm)
+    let meta_cell = evloop.PublishedCell.new(move init_meta)
+    let stop_flag = evloop.StopFlag.new()
+
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move hist_write_lock)
+    defer std.sync.Shared.release_mutex(move chain_lock)
+    defer meta_cell.release()
+    defer stop_flag.release()
+
+    // Round 1: Honest Peer 1 vs Lying Peer -> contradiction MUST NOT confirm!
+    let cfg = ServerConfig.default_with_dir(dir)
+    cfg.node_url = ""
+    cfg.snapshot_peers = [honest1.url.clone(), liar.url.clone()]
+    let learner = LiveResultsLearner.open(cfg)
+    let rep1 = learner.run_round(hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+    assert rep1.archives_fetched == 2u64
+
+    hist_lock.with_mutex { h =>
+        let bh10 = lres_test_key(1u8, SLOT + 10u64)
+        assert h.get_tx_result(SLOT + 10u64, bh10, 0u32) == history.TxResultState.Unknown
+        assert h.settled_slot() < SLOT + 10u64
+    }
+
+    // Round 2: Add Honest Peer 2 (`127.0.0.2`) agreeing with Honest Peer 1 -> confirmed!
+    learner.configured_peers.push(honest2.url.clone())
+    learner.peers_ever_read = false
+    let rep2 = learner.run_round(hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+    assert rep2.archives_fetched == 1u64
+    assert rep2.settled_slot_after == SLOT + 210u64
+
+    hist_lock.with_mutex { h =>
+        let bh10 = lres_test_key(1u8, SLOT + 10u64)
+        assert h.get_tx_result(SLOT + 10u64, bh10, 0u32) == history.TxResultState.Ok
+        assert h.settled_slot() == SLOT + 210u64
+    }
+    }
+}
+
+test "live_results: remembered archive names persist across reload and skip duplicate re-downloads" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Stdio.Null } {
+    let dir = lr_test_temp_dir("persist_seen")
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    let SLOT: u64 = 300_000u64
+    let BASE: u64 = 299_000u64
+    let hist_dir = std.path.join(dir, "hist")
+
+    // Build two archives: `SLOT + 220` (covers `1..=220`) and `SLOT + 450` (covers `151..=450`).
+    let sc220_blocks: Vec<(u64, Vec<(codec.Signature, Option<Vec<u8>>)>)> = []
+    for s in (SLOT + 1u64)..=(SLOT + 220u64) {
+        sc220_blocks.push((s, [(lr_test_sig(s, 0u32), Option.None)]))
+    }
+    let sc220_raw = lr_test_build_status_cache(sc220_blocks.view_of(), 0u64)
+    let arc220 = lr_test_build_archive(SLOT + 220u64, 270_220u64, 9_000_220u64, sc220_raw.view_of(), 0u64, 32_768u64)
+
+    let sc450_blocks: Vec<(u64, Vec<(codec.Signature, Option<Vec<u8>>)>)> = []
+    for s in (SLOT + 151u64)..=(SLOT + 450u64) {
+        sc450_blocks.push((s, [(lr_test_sig(s, 0u32), Option.None)]))
+    }
+    let sc450_raw = lr_test_build_status_cache(sc450_blocks.view_of(), 0u64)
+    let arc450 = lr_test_build_archive(SLOT + 450u64, 270_450u64, 9_000_450u64, sc450_raw.view_of(), 0u64, 32_768u64)
+
+    let p1 = lr_mock_peer_start("127.0.0.1", "127.0.0.1", BASE, SLOT + 220u64, move arc220.view_of().to_vec(), false, .None, false)
+    let p2 = lr_mock_peer_start("127.0.0.1", "localhost", BASE, SLOT + 220u64, move arc220, false, .None, false)
+    defer lr_mock_peer_stop(move p1)
+    defer lr_mock_peer_stop(move p2)
+
+    // Session 1: record blocks `1..=220` EXCEPT late blocks `10..=20`, settle them, persist `results_seen.bin`.
+    {
+        let hist = match try history.HistoryStore.open(hist_dir, 0u64) {
+            .Ok(h) => move h,
+            .Err(_) => { assert false; history.HistoryStore.empty(hist_dir) },
+        }
+        assert (try hist.note_bank_anchor(SLOT, 270_000u64, 9_000_000u64)).is_ok()
+        for s in (SLOT + 1u64)..=(SLOT + 220u64) {
+            if s >= SLOT + 10u64 && s <= SLOT + 20u64 { continue }
+            lr_test_put_block(mut hist, s, s - 1u64, 1u32, 1u32)
+        }
+        let cm = lr_test_make_chain_meta(dir, hist)
+        let init_meta = snapshot_chain_meta_view(mut cm)
+        let hist_lock = std.sync.Shared.new_mutex(move hist)
+        let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+        let chain_lock = std.sync.Shared.new_mutex(move cm)
+        let meta_cell = evloop.PublishedCell.new(move init_meta)
+        let stop_flag = evloop.StopFlag.new()
+
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+        defer meta_cell.release()
+        defer stop_flag.release()
+
+        let cfg = ServerConfig.default_with_dir(dir)
+        cfg.node_url = ""
+        cfg.snapshot_peers = [p1.url.clone(), p2.url.clone()]
+        let l1 = LiveResultsLearner.open(cfg)
+        let rep1 = l1.run_round(hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+        assert rep1.archives_fetched == 2u64
+
+        // Confirm `SLOT + 1 ..= SLOT + 9` and `SLOT + 21 ..= SLOT + 220` are verified
+        // (and durably persisted off-lock WITHOUT any manual `h.flush()`!).
+        hist_lock.with_mutex { h =>
+            assert h.get_tx_result(SLOT + 9u64, lres_test_key(1u8, SLOT + 9u64), 0u32) == history.TxResultState.Ok
+            assert h.get_tx_result(SLOT + 220u64, lres_test_key(1u8, SLOT + 220u64), 0u32) == history.TxResultState.Ok
+        }
+    }
+
+    // Verify `results_seen.bin` persisted both peers' `SLOT + 220` archive URLs!
+    let loaded = load_results_seen_file(dir)
+    assert loaded.len() == 2u64
+    assert loaded[0].slot == SLOT + 220u64
+    assert loaded[1].slot == SLOT + 220u64
+    assert p1.state.with_mutex { st => st.stream_get_requests == 1u64 }
+    assert p2.state.with_mutex { st => st.stream_get_requests == 1u64 }
+    let p1_gets_after_s1 = p1.state.with_mutex { st => st.get_requests }
+    let p2_gets_after_s1 = p2.state.with_mutex { st => st.get_requests }
+
+    // Session 2 (reload with NO new open blocks): MUST skip duplicate re-downloads!
+    {
+        let hist = match try history.HistoryStore.open(hist_dir, 0u64) {
+            .Ok(h) => move h,
+            .Err(_) => { assert false; history.HistoryStore.empty(hist_dir) },
+        }
+        let cm = lr_test_make_chain_meta(dir, hist)
+        let init_meta = snapshot_chain_meta_view(mut cm)
+        let hist_lock = std.sync.Shared.new_mutex(move hist)
+        let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+        let chain_lock = std.sync.Shared.new_mutex(move cm)
+        let meta_cell = evloop.PublishedCell.new(move init_meta)
+        let stop_flag = evloop.StopFlag.new()
+
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+        defer meta_cell.release()
+        defer stop_flag.release()
+
+        let cfg = ServerConfig.default_with_dir(dir)
+        cfg.node_url = ""
+        cfg.snapshot_peers = [p1.url.clone(), p2.url.clone()]
+        let l2 = LiveResultsLearner.open(cfg)
+        assert l2.seen.len() == 2u64
+        let rep_idle = l2.run_round(hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+        assert rep_idle.archives_fetched == 0u64
+        assert p1.state.with_mutex { st => st.get_requests == p1_gets_after_s1 && st.stream_get_requests == 1u64 }
+        assert p2.state.with_mutex { st => st.get_requests == p2_gets_after_s1 && st.stream_get_requests == 1u64 }
+
+        // Now peers advance their newest archive to `SLOT + 450` (which does NOT cover `10..=20`),
+        // while keeping `SLOT + 220` downloadable on direct GET. Late blocks `10..=20` + new blocks `221..=450` arrive!
+        let p450 = lr_test_inc_path(BASE, SLOT + 450u64)
+        p1.state.with_mutex { mut st =>
+            st.archives.push(LrMockPeerArchive { slot: SLOT + 450u64, path: p450.clone(), bytes: arc450.view_of().to_vec() })
+        }
+        p2.state.with_mutex { mut st =>
+            st.archives.push(LrMockPeerArchive { slot: SLOT + 450u64, path: move p450, bytes: move arc450 })
+        }
+        hist_lock.with_mutex { mut h =>
+            for s in (SLOT + 10u64)..=(SLOT + 20u64) {
+                lr_test_put_block(mut h, s, s - 1u64, 1u32, 1u32)
+            }
+            for s in (SLOT + 221u64)..=(SLOT + 450u64) {
+                lr_test_put_block(mut h, s, s - 1u64, 1u32, 1u32)
+            }
+        }
+
+        // `l2` uses remembered `SLOT + 220` URLs from `results_seen.bin` to settle late blocks `10..=20`
+        // AND newly probed `SLOT + 450` to settle `221..=450`!
+        let rep_catchup = l2.run_round(hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+        assert rep_catchup.archives_fetched == 4u64
+        assert rep_catchup.settled_slot_after == SLOT + 450u64
+        hist_lock.with_mutex { h =>
+            assert h.get_tx_result(SLOT + 15u64, lres_test_key(1u8, SLOT + 15u64), 0u32) == history.TxResultState.Ok
+            assert h.get_tx_result(SLOT + 450u64, lres_test_key(1u8, SLOT + 450u64), 0u32) == history.TxResultState.Ok
+            assert h.settled_slot() == SLOT + 450u64
+        }
+    }
+
+    // Corrupt `results_seen.bin` degrades safely to empty without panicking.
+    let bad_path = std.path.join(dir, RESULTS_SEEN_FILE)
+    let _ = try safe.write_atomic_durable(bad_path, b"CORRUPT_GARBAGE_PAYLOAD")
+    assert load_results_seen_file(dir).is_empty()
+    }
+}
+
+test "live_results: live OS thread handles corrupt peer, anchors height, confirms quorum, never leaks X-Send-Key, stops <= 1s" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Stdio.Null } {
+    let dir = lr_test_temp_dir("live_thread")
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    let SLOT: u64 = 400_000u64
+    let BASE: u64 = 399_000u64
+
+    let hist = match try history.HistoryStore.open(std.path.join(dir, "hist"), 0u64) {
+        .Ok(h) => move h,
+        .Err(_) => { assert false; history.HistoryStore.empty(dir) },
+    }
+    // No bank anchor yet -> live thread must anchor height from bank header AND confirm 2-peer results!
+    let sc_blocks: Vec<(u64, Vec<(codec.Signature, Option<Vec<u8>>)>)> = []
+    for s in (SLOT + 1u64)..=(SLOT + 205u64) {
+        lr_test_put_block(mut hist, s, s - 1u64, 1u32, 1u32)
+        sc_blocks.push((s, [(lr_test_sig(s, 0u32), Option.None)]))
+    }
+
+    let sc_raw = lr_test_build_status_cache(sc_blocks.view_of(), 0u64)
+    let good_arc = lr_test_build_archive(SLOT + 205u64, 380_205u64, 12_000_205u64, sc_raw.view_of(), 16_384u64, 131_072u64)
+
+    // Corrupt peer drops mid-stream with garbage bytes; two honest peers serve valid `.tar.zst` archives.
+    let bad_peer = lr_mock_peer_start("127.0.0.3", "127.0.0.3", BASE, SLOT + 205u64, move ([1u8, 2u8, 3u8]), false, .None, true)
+    let good1 = lr_mock_peer_start("127.0.0.1", "127.0.0.1", BASE, SLOT + 205u64, move good_arc.view_of().to_vec(), false, .None, false)
+    let good2 = lr_mock_peer_start("127.0.0.1", "localhost", BASE, SLOT + 205u64, move good_arc, false, .None, false)
+    defer lr_mock_peer_stop(move bad_peer)
+    defer lr_mock_peer_stop(move good1)
+    defer lr_mock_peer_stop(move good2)
+
+    let cm = lr_test_make_chain_meta(dir, hist)
+    let init_meta = snapshot_chain_meta_view(mut cm)
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+    let chain_lock = std.sync.Shared.new_mutex(move cm)
+    let meta_cell = evloop.PublishedCell.new(move init_meta)
+    let stop_flag = evloop.StopFlag.new()
+
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move hist_write_lock)
+    defer std.sync.Shared.release_mutex(move chain_lock)
+    defer meta_cell.release()
+    defer stop_flag.release()
+
+    let cfg = ServerConfig.default_with_dir(dir)
+    cfg.state_results = true
+    cfg.node_url = ""
+    cfg.send_key = "strictly-node-only-secret-key"
+    cfg.snapshot_peers = [bad_peer.url.clone(), good1.url.clone(), good2.url.clone()]
+
+    let t_opt = start_live_results_worker(cfg, hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+    assert t_opt.is_some()
+    let .Some(worker) = move t_opt else { assert false; return }
+
+    // Wait up to 5 seconds for live background thread to anchor height & settle all 205 blocks.
+    let done = false
+    let waited_ms: u64 = 0u64
+    while waited_ms < 5_000u64 {
+        let ready = hist_lock.with_mutex { h =>
+            h.block_height_at(SLOT + 205u64) == .Some(380_205u64)
+                && h.settled_slot() == SLOT + 205u64
+        }
+        if ready {
+            done = true
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(25i64))
+        waited_ms += 25u64
+    }
+    assert done
+
+    // Verify `X-Send-Key` was NEVER sent to any peer (including the corrupt one).
+    assert bad_peer.state.with_mutex { st => !st.saw_send_key }
+    assert good1.state.with_mutex { st => !st.saw_send_key }
+    assert good2.state.with_mutex { st => !st.saw_send_key }
+
+    // Stop live worker and confirm clean exit within <= 1 s.
+    let stop_t0 = std.sys.Clock.now()
+    stop_flag.trigger()
+    let total_fetched = worker.join()
+    let stop_ms = std.sys.Clock.now().saturating_sub(stop_t0) / 1_000_000u64
+    assert total_fetched >= 2u64
+    assert stop_ms <= 1_000u64
+    }
+}
+
+priv fn lr_test_hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10u8
+    } else if b >= 'A' && b <= 'F' {
+        b - 'A' + 10u8
+    } else {
+        assert false
+        0u8
+    }
+}
+
+priv fn lr_test_from_hex(hex: str) -> Vec<u8> {
+    assert (hex.len() & 1u64) == 0u64
+    let n = hex.len() / 2u64
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    for i in 0u64..n {
+        let hi = lr_test_hex_nibble(hex.byte(i * 2u64))
+        let lo = lr_test_hex_nibble(hex.byte(i * 2u64 + 1u64))
+        out.push((hi << 4u8) | lo)
+    }
+    out
+}
+
+/// Builds a status cache where every block uses its own `key_slice_index` (`offset_per_block`),
+/// covering arbitrary Agave random offsets across `0..=43` (and `44`).
+priv fn lr_test_build_status_cache_varied_offsets(
+    blocks: [(u64, u64, Vec<(codec.Signature, Option<Vec<u8>>)>)],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024u64 + blocks.len() * 128u64)
+    out.push_u64_le(blocks.len())
+    for bi in 0u64..blocks.len() {
+        let slot = blocks[bi].0
+        let from_offset = blocks[bi].1
+        let txs = blocks[bi].2.view_of()
+        let slice_start = if from_offset > 43u64 { 43u64 } else { from_offset }
+        let recent_bh = lres_test_key(7u8, slot).bytes
+        out.push_u64_le(slot)
+        out.push_byte(1u8) // is_root = true
+        out.push_u64_le(1u64)
+        out.push_bytes(recent_bh)
+        out.push_u64_le(from_offset)
+        out.push_u64_le(txs.len())
+        for ti in 0u64..txs.len() {
+            let sig = txs[ti].0
+            let err_opt = txs[ti].1
+            out.push_bytes(sig.bytes[slice_start..(slice_start + 20u64)])
+            match err_opt {
+                .None => out.push_u32_le(0u32),
+                .Some(eb) => {
+                    out.push_u32_le(1u32)
+                    out.push_bytes(eb.view_of())
+                },
+            }
+        }
+    }
+    out.into_vec()
+}
+
+test "live_results: all 44 Agave status_cache key_slice_index offsets (0..=43) match 100% with zero bans" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Stdio.Null } {
+    let dir = lr_test_temp_dir("offsets_44")
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    let SLOT: u64 = 500_000u64
+    let BASE: u64 = 499_000u64
+
+    let hist = match try history.HistoryStore.open(std.path.join(dir, "hist"), 0u64) {
+        .Ok(h) => move h,
+        .Err(_) => { assert false; history.HistoryStore.empty(dir) },
+    }
+    assert (try hist.note_bank_anchor(SLOT, 480_000u64, 15_000_000u64)).is_ok()
+
+    // 220 blocks cycling across ALL 44 distinct `key_slice_index` values `0..=43` (>20 offsets).
+    let sc_blocks: Vec<(u64, u64, Vec<(codec.Signature, Option<Vec<u8>>)>)> = []
+    for idx in 0u64..220u64 {
+        let s = SLOT + 1u64 + idx
+        let off = idx % 44u64 // exercises every offset 0, 1, ..., 43 five times!
+        lr_test_put_block(mut hist, s, s - 1u64, 2u32, 2u32)
+        sc_blocks.push((s, off, [
+            (lr_test_sig(s, 0u32), Option.None),
+            (lr_test_sig(s, 1u32), Option.Some(LR_TEST_CUSTOM_1.to_vec())),
+        ]))
+    }
+
+    let sc_raw = lr_test_build_status_cache_varied_offsets(sc_blocks.view_of())
+    let parsed_opt = lr_parse_status_cache_with_buckets(sc_raw.view_of())
+    assert parsed_opt.is_some()
+    let .Some((parsed_entries, buckets, offsets)) = move parsed_opt else { assert false; return }
+    assert buckets.len() == 220u64
+    assert offsets.len() == 44u64
+    // Cross-check lazy bucket-indexed matcher matches 100% of all 220 blocks * 2 txs = 440 txs across 0..=43.
+    let synthetic_open: Vec<OpenBlockInfo> = []
+    for idx in 0u64..220u64 {
+        let s = SLOT + 1u64 + idx
+        synthetic_open.push(OpenBlockInfo {
+            slot: s,
+            blockhash: lres_test_key(1u8, s),
+            txs: [(0u32, lr_test_sig(s, 0u32)), (1u32, lr_test_sig(s, 1u32))],
+        })
+    }
+    let (bkt_matched, bkt_asked, bkt_named, bkt_slots) = match_status_cache_by_buckets_offlock(
+        parsed_entries.view_of(),
+        buckets.view_of(),
+        synthetic_open.view_of(),
+        SLOT + 220u64,
+    )
+    assert bkt_asked == 440u64
+    assert bkt_named == 440u64
+    assert bkt_matched.len() == 440u64
+    assert bkt_slots.len() == 220u64
+
+    let arc = lr_test_build_archive(SLOT + 220u64, 480_220u64, 15_000_440u64, sc_raw.view_of(), 0u64, 32_768u64)
+    let p1 = lr_mock_peer_start("127.0.0.1", "127.0.0.1", BASE, SLOT + 220u64, move arc.view_of().to_vec(), false, .None, false)
+    let p2 = lr_mock_peer_start("127.0.0.1", "localhost", BASE, SLOT + 220u64, move arc, false, .None, false)
+    defer lr_mock_peer_stop(move p1)
+    defer lr_mock_peer_stop(move p2)
+
+    let cm = lr_test_make_chain_meta(dir, hist)
+    let init_meta = snapshot_chain_meta_view(mut cm)
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+    let chain_lock = std.sync.Shared.new_mutex(move cm)
+    let meta_cell = evloop.PublishedCell.new(move init_meta)
+    let stop_flag = evloop.StopFlag.new()
+
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move hist_write_lock)
+    defer std.sync.Shared.release_mutex(move chain_lock)
+    defer meta_cell.release()
+    defer stop_flag.release()
+
+    let cfg = ServerConfig.default_with_dir(dir)
+    cfg.node_url = ""
+    cfg.snapshot_peers = [p1.url.clone(), p2.url.clone()]
+    let learner = LiveResultsLearner.open(cfg)
+    let rep = learner.run_round(hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+
+    // Both peers matched 100% (220 * 2 = 440 txs each = 880 total) and ZERO honest peers were banned!
+    assert rep.archives_fetched == 2u64
+    assert rep.entries_matched == 880u64
+    assert rep.settled_slot_after == SLOT + 220u64
+    assert learner.left.is_empty()
+
+    hist_lock.with_mutex { h =>
+        for idx in 0u64..220u64 {
+            let s = SLOT + 1u64 + idx
+            let bh = lres_test_key(1u8, s)
+            assert h.get_tx_result(s, bh, 0u32) == history.TxResultState.Ok
+            assert h.get_tx_result(s, bh, 1u32) == history.TxResultState.Err {
+                err_json: "{\"InstructionError\":[0,{\"Custom\":1}]}",
+            }
+        }
+    }
+    }
+}
+
+test "live_results: distinct IPv6 /64 peers achieve 2-peer quorum and round-trip results_seen.bin without duplicates" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+    let dir = lr_test_temp_dir("ipv6_slash64")
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    let peer_a = "http://[2001:db8:aaaa:1111::1]:8899"
+    let peer_a_same64 = "http://[2001:db8:aaaa:1111::ffff]:8899"
+    let peer_b = "http://[2001:db8:bbbb:2222::1]:8899"
+
+    let slot: u64 = 600_100u64
+    let sig0 = lr_test_sig(slot, 0u32)
+    let sc_raw = lr_test_build_status_cache([(slot, [(sig0, Option.None)])], 0u64)
+    let entries: Vec<bank.StatusCacheEntry> = match try bank.parse_status_cache(sc_raw.view_of()) {
+        .Ok(es) => move es,
+        .Err(_) => { assert false; [] },
+    }
+    assert !entries.is_empty()
+
+    // 1. `corroborate_two_peer_status_caches` MUST agree for two distinct IPv6 `/64` peers
+    //    and MUST reject two peers inside the same IPv6 `/64`!
+    let agreed = corroborate_two_peer_status_caches(peer_a, entries.view_of(), peer_b, entries.view_of())
+    assert agreed.len() == entries.len()
+    let rejected = corroborate_two_peer_status_caches(peer_a, entries.view_of(), peer_a_same64, entries.view_of())
+    assert rejected.is_empty()
+
+    // 2. `results_seen.bin` round-trip preserves identical normalized IPv6 `/64` host without duplicates.
+    let norm_a = history.normalize_peer_id(peer_a)
+    let norm_b = history.normalize_peer_id(peer_b)
+    assert norm_a == "ipv6:2001:0db8:aaaa:1111::/64"
+    assert norm_b == "ipv6:2001:0db8:bbbb:2222::/64"
+
+    let url_a = "${peer_a}${lr_test_inc_path(600_000u64, slot)}"
+    let url_b = "${peer_b}${lr_test_inc_path(600_000u64, slot)}"
+    let offers: Vec<RememberedArchiveOffer> = [
+        RememberedArchiveOffer { host: norm_a.clone(), url: url_a.clone(), slot },
+        RememberedArchiveOffer { host: norm_b.clone(), url: url_b.clone(), slot },
+    ]
+    assert save_results_seen_file(dir, offers.view_of())
+    let reloaded = load_results_seen_file(dir)
+    assert reloaded.len() == 2u64
+    assert reloaded[0].host == norm_a
+    assert reloaded[0].url == url_a
+    assert reloaded[1].host == norm_b
+    assert reloaded[1].url == url_b
+
+    // Re-remembering the exact same IPv6 offers after reload must NOT duplicate entries!
+    let cfg = ServerConfig.default_with_dir(dir)
+    let learner = LiveResultsLearner.open(cfg)
+    assert learner.seen.len() == 2u64
+    learner.remember_offers(offers.view_of(), slot)
+    assert learner.seen.len() == 2u64
+
+    // 3. `HistoryStore.record_peer_result` with raw IPv6 URLs confirms 2 distinct `/64` peers
+    //    while refusing same-`/64` siblings.
+    let hist = match try history.HistoryStore.open(std.path.join(dir, "hist"), 0u64) {
+        .Ok(h) => move h,
+        .Err(_) => { assert false; history.HistoryStore.empty(dir) },
+    }
+    lr_test_put_block(mut hist, slot, slot - 1u64, 1u32, 1u32)
+    let bh = lres_test_key(1u8, slot)
+    let pfx0 = sig_prefix20_zero(sig0)
+    hist.record_peer_result(url_a, slot, bh, pfx0, .None)
+    hist.record_peer_result("${peer_a_same64}/incremental.tar.zst", slot, bh, pfx0, .None)
+    assert hist.get_tx_result(slot, bh, 0u32) == history.TxResultState.Unknown
+    hist.record_peer_result(url_b, slot, bh, pfx0, .None)
+    assert hist.get_tx_result(slot, bh, 0u32) == history.TxResultState.Ok
+    }
+}
+
+test "live_results: STATE_RESULTS=0 still anchors bank height while skipping status_cache" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Stdio.Null } {
+    let dir = lr_test_temp_dir("state_results_zero")
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    let SLOT: u64 = 750_000u64
+    let BASE: u64 = 749_000u64
+
+    let hist = match try history.HistoryStore.open(std.path.join(dir, "hist"), 0u64) {
+        .Ok(h) => move h,
+        .Err(_) => { assert false; history.HistoryStore.empty(dir) },
+    }
+    let sc_blocks: Vec<(u64, Vec<(codec.Signature, Option<Vec<u8>>)>)> = []
+    for s in (SLOT + 1u64)..=(SLOT + 205u64) {
+        lr_test_put_block(mut hist, s, s - 1u64, 1u32, 1u32)
+        sc_blocks.push((s, [(lr_test_sig(s, 0u32), Option.None)]))
+    }
+    let sc_raw = lr_test_build_status_cache(sc_blocks.view_of(), 0u64)
+    let arc = lr_test_build_archive(SLOT + 205u64, 710_205u64, 25_000_205u64, sc_raw.view_of(), 0u64, 32_768u64)
+
+    let p1 = lr_mock_peer_start("127.0.0.1", "127.0.0.1", BASE, SLOT + 205u64, move arc.view_of().to_vec(), false, .None, false)
+    let p2 = lr_mock_peer_start("127.0.0.1", "localhost", BASE, SLOT + 205u64, move arc, false, .None, false)
+    defer lr_mock_peer_stop(move p1)
+    defer lr_mock_peer_stop(move p2)
+
+    let cm = lr_test_make_chain_meta(dir, hist)
+    let init_meta = snapshot_chain_meta_view(mut cm)
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+    let chain_lock = std.sync.Shared.new_mutex(move cm)
+    let meta_cell = evloop.PublishedCell.new(move init_meta)
+    let stop_flag = evloop.StopFlag.new()
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move hist_write_lock)
+    defer std.sync.Shared.release_mutex(move chain_lock)
+    defer meta_cell.release()
+    defer stop_flag.release()
+
+    let cfg = ServerConfig.default_with_dir(dir)
+    cfg.state_results = false
+    cfg.node_url = ""
+    cfg.snapshot_peers = [p1.url.clone(), p2.url.clone()]
+    let learner = LiveResultsLearner.open(cfg)
+    assert !learner.state_results
+
+    let rep = learner.run_round(hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+    // Phase 1 anchored bank height!
+    assert rep.height_anchored_slot == .Some(SLOT + 205u64)
+    assert rep.height_anchored_value == .Some(710_205u64)
+    // Phases 2-3 were skipped cleanly!
+    assert rep.archives_fetched == 0u64
+    assert rep.entries_matched == 0u64
+    assert p1.state.with_mutex { st => st.stream_get_requests == 0u64 }
+    assert p2.state.with_mutex { st => st.stream_get_requests == 0u64 }
+
+    hist_lock.with_mutex { h =>
+        assert h.block_height_at(SLOT + 205u64) == .Some(710_205u64)
+        assert h.get_tx_result(SLOT + 205u64, lres_test_key(1u8, SLOT + 205u64), 0u32) == history.TxResultState.Unknown
+    }
+    }
+}
+
+test "live_results: /nodes JSON parser handles 9-column arrays and unordered object key priority" {
+    // 9-column Blood Node array: [id, name, client, version, rtt_ms, tvu, gossip_udp, tpu, rpc_http]
+    // 10-column array, legacy 7-column array, and 8-column array (must be skipped, never reading gossip_udp cols[6]!)
+    let arr_json = "{\"nodes\":[[\"id1\",\"n1\",\"agave\",\"2.1\",25.5,\"10.0.0.1:8000\",\"10.0.0.1:8001\",\"10.0.0.1:8003\",\"10.0.0.1:8899\"],[\"id2\",\"n2\",\"fd\",\"0.1\",12.0,\"10.0.0.2:8000\",\"10.0.0.2:8001\",\"10.0.0.2:8003\",\"10.0.0.2:9899\",\"extra\"],[\"id3\",\"n3\",\"legacy\",\"1.18\",40.0,\"10.0.0.3:8000\",\"10.0.0.3:8899\"],[\"id4\",\"n4\",\"bad8\",\"2.0\",5.0,\"10.0.0.4:8000\",\"10.0.0.4:8001\",\"10.0.0.4:8003\"]]}"
+    let arr_bytes: [u8] = arr_json
+    let parsed_arr = lr_parse_nodes_json(arr_bytes)
+    assert parsed_arr.len() == 3u64
+    // Sorted by RTT: 12.0 (10.0.0.2:9899) < 25.5 (10.0.0.1:8899) < 40.0 (10.0.0.3:8899)
+    assert parsed_arr[0] == "http://10.0.0.2:9899"
+    assert parsed_arr[1] == "http://10.0.0.1:8899"
+    assert parsed_arr[2] == "http://10.0.0.3:8899"
+
+    // Unordered JSON objects: `host` / `ip` appear BEFORE higher-priority keys!
+    // Priority: `rpc` > `rpc_addr` > `rpcAddr` > `snapshot_url` > `ip` > `host`.
+    let obj_json = "[{\"host\":\"192.0.2.10\",\"ip\":\"192.0.2.11\",\"snapshot_url\":\"http://192.0.2.12:8899\",\"rpcAddr\":\"192.0.2.13:8899\",\"rpc_addr\":\"192.0.2.14:8899\",\"rpc\":\"192.0.2.15:8899\",\"rtt\":10.0},{\"host\":\"192.0.2.20\",\"ip\":\"192.0.2.21\",\"rpc_addr\":\"192.0.2.24:8899\",\"rpcAddr\":\"192.0.2.23:8899\",\"rtt_ms\":20.0},{\"host\":\"192.0.2.30\",\"ip\":\"192.0.2.31\",\"snapshot_url\":\"http://192.0.2.32:8899\",\"rpcAddr\":\"192.0.2.33:8899\",\"rttMs\":30.0},{\"host\":\"192.0.2.40\",\"ip\":\"192.0.2.41\",\"snapshot_url\":\"http://192.0.2.42:8899\",\"latency_ms\":40.0},{\"host\":\"192.0.2.50\",\"ip\":\"192.0.2.51\",\"rtt\":50.0},{\"host\":\"192.0.2.60\",\"rtt\":60.0}]"
+    let obj_bytes: [u8] = obj_json
+    let parsed_obj = lr_parse_nodes_json(obj_bytes)
+    assert parsed_obj.len() == 6u64
+    assert parsed_obj[0] == "http://192.0.2.15:8899"
+    assert parsed_obj[1] == "http://192.0.2.24:8899"
+    assert parsed_obj[2] == "http://192.0.2.33:8899"
+    assert parsed_obj[3] == "http://192.0.2.42:8899"
+    assert parsed_obj[4] == "http://192.0.2.51:8899"
+    assert parsed_obj[5] == "http://192.0.2.60:8899"
+}
+
+test "live_results: truncated multi-block tar.bz2 prefix (no EOS magic) decodes bank header and status_cache" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Stdio.Null } {
+    // Real 2-block BZh1 tar.bz2 (slot=550000, block_height=510000, tx_count=77000000, status_cache offset=27),
+    // truncated at byte 595 mid-block-2 (strictly before BZ2_EOS_MAGIC at byte 618!).
+    let bz2_trunc_hex = "425a68313141592653599a1dc50700c30a7ffffff6fcbd46a5ffccf9b9a021ee69df98474b19fe7425d6d4184294c0281bce684001ae284069144f24f29a6ca64608681a6868007a8d0d3d434000d001a68006834032323269888326004c0004c011a6118000000264d313418011800000004193002600026008d308c0000001326989a0c008c000000009249946a9ec940f50d346d46041a34c8c68984313218990f53464c8184c989a681a1900c10e2bd0809132304523a4295886b70f0e999633b405398159dd56b6ab68dccd14065ed212a07ef8ce075e4f89e210b84c924acba8f744e3ba1447830a0feacbcb08823056ec053b333e7edb12d64336320d4591232f53590f708a5001c9989939c8f436fc2b22379bd60ffab07f318087ed83717b38fc4eb525bc4d33408b32a06199c327ce62b3cd90cc060f500bc1824f5146f9660fda03c4279321007033af0e46c844d0642444bc7e2a79130114a38f12ce4850993226844e6b06e4cd7147982c185cd43a84e941b818c8cc23ed491a6c74d40259d3b5dd3fe1a7f9fb56d8d75a18feea39481002000c84d16088400800328420040019392be95056962ecbdb7666848ad1e1f3cfa669233b407cab4a464ccda3a7094d10d9e1038ed8eb2d2bba9826d900140515a926a889464b10301520e1a84cc97800ed7d22536234626100cb06e4edc8efb1bfe5a43c7e687343e9fec80155bc5d05f1a745744bec3f53aa4074ea57ba3f26ae93d252d5f29652e62b0ff66441349acdc713a74ea99ec5df3d0a04d830440f40b1e898bfcc50564994d665344db5c00876110130000e00020000"
+    let bz2_trunc = lr_test_from_hex(bz2_trunc_hex)
+    assert bz2_trunc.len() == 595u64
+    // Whole-stream bzip2_decompress MUST fail (confirming no EOS magic is present!).
+    assert (try pack.bzip2_decompress(bz2_trunc.view_of(), 262_144u64)).is_err()
+
+    let SLOT: u64 = 550_000u64
+    let BASE: u64 = 549_000u64
+    let peer = lr_mock_peer_start("127.0.0.1", "127.0.0.1", BASE, SLOT, move bz2_trunc, true, .None, false)
+    defer lr_mock_peer_stop(move peer)
+
+    let stop_flag = evloop.StopFlag.new()
+    defer stop_flag.release()
+    let arc_url = "${peer.url}${lr_test_inc_path(BASE, SLOT)}"
+
+    // 1. Bank header prefix read succeeds incrementally from block 1 without EOS!
+    let bh_opt = fetch_bank_header_from_url(arc_url, .Some(SLOT), 5_000_000_000u64, stop_flag)
+    assert bh_opt.is_some()
+    let .Some(bh_res) = move bh_opt else { assert false; return }
+    assert bh_res.header.slot == SLOT
+    assert bh_res.header.block_height == 510_000u64
+    assert bh_res.header.transaction_count == 77_000_000u64
+
+    // 2. Status cache prefix read succeeds incrementally from block 1 without EOS!
+    let sc_out = fetch_status_cache_from_url(arc_url, 5_000_000_000u64, stop_flag)
+    match move sc_out {
+        .Found { result } => {
+            assert result.entries.len() == 1u64
+            assert result.buckets.len() == 1u64
+            assert result.buckets[0].slot == SLOT
+            assert result.buckets[0].status_idx == 27u64
+            let want_sig = lr_test_sig(SLOT, 0u32)
+            assert prefix20_matches_sig_at(want_sig, 27u64, result.entries[0].sig_prefix)
+            assert result.bank_header.is_some()
+        },
+        _ => assert false,
+    }
+    }
+}
+
+test "live_results: early-fail unrecognized magic & corrupt zstd, stop_flag abort, and monotonic ChainMetaState" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Stdio.Null } {
+    let dir = lr_test_temp_dir("hardening")
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    let SLOT: u64 = 800_000u64
+    let BASE: u64 = 799_000u64
+
+    // 1. Unrecognized magic (2 MiB of garbage) fails immediately after >= 512 bytes (never buffers 1 MiB / 128 MiB).
+    let junk = lr_test_noise(2_097_152u64, 0x1111_2222_3333_4444u64)
+    junk[0] = 0x99u8
+    junk[1] = 0x88u8
+    junk[2] = 0x77u8
+    junk[3] = 0x66u8
+    let junk_peer = lr_mock_peer_start("127.0.0.1", "127.0.0.1", BASE, SLOT, move junk, true, .None, false)
+    defer lr_mock_peer_stop(move junk_peer)
+
+    // 2. Corrupt zstd stream (valid zstd magic + 2 MiB corrupt body) stops immediately in fetch_bank_header_from_url.
+    let bad_zstd = lr_test_noise(2_097_152u64, 0x5555_6666_7777_8888u64)
+    bad_zstd[0] = 0x28u8
+    bad_zstd[1] = 0xb5u8
+    bad_zstd[2] = 0x2fu8
+    bad_zstd[3] = 0xfdu8
+    let zstd_peer = lr_mock_peer_start("127.0.0.1", "localhost", BASE, SLOT, move bad_zstd, true, .None, false)
+    defer lr_mock_peer_stop(move zstd_peer)
+
+    let stop_flag = evloop.StopFlag.new()
+    defer stop_flag.release()
+
+    let junk_url = "${junk_peer.url}${lr_test_inc_path(BASE, SLOT)}"
+    assert fetch_bank_header_from_url(junk_url, .Some(SLOT), 5_000_000_000u64, stop_flag).is_none()
+    let junk_sc = fetch_status_cache_from_url(junk_url, 5_000_000_000u64, stop_flag)
+    assert junk_sc is StatusCacheFetchOutcome.Failed { .. }
+    // Both requests combined must stay far below 1 MiB (proving early abort at 512 bytes)!
+    let junk_sent = junk_peer.state.with_mutex { st => st.total_body_bytes_sent }
+    assert junk_sent < 524_288u64
+
+    let zstd_url = "${zstd_peer.url}${lr_test_inc_path(BASE, SLOT)}"
+    assert fetch_bank_header_from_url(zstd_url, .Some(SLOT), 5_000_000_000u64, stop_flag).is_none()
+    let zstd_sent = zstd_peer.state.with_mutex { st => st.total_body_bytes_sent }
+    assert zstd_sent < 524_288u64
+
+    // 3. Monotonic `ChainMetaState` sync & `(bank_state.slot, bank_state.block_height)` consistency,
+    //    plus immediate abort on `stop_flag` in `collect_open_blocks_offlock`.
+    let hist = match try history.HistoryStore.open(std.path.join(dir, "hist"), 0u64) {
+        .Ok(h) => move h,
+        .Err(_) => { assert false; history.HistoryStore.empty(dir) },
+    }
+    lr_test_put_block(mut hist, 100u64, 99u64, 1u32, 1u32)
+
+    let cm = lr_test_make_chain_meta(dir, hist)
+    cm.first_slot = 500u64
+    cm.settled_slot = 700u64
+    cm.deadline_slot = 710u64
+    cm.hist_tip_slot = 800u64
+    cm.bank_state.slot = 600u64
+    cm.bank_state.block_height = 550u64
+    cm.bank_state.transaction_count = 10_000u64
+    let init_meta = snapshot_chain_meta_view(mut cm)
+
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    let chain_lock = std.sync.Shared.new_mutex(move cm)
+    let meta_cell = evloop.PublishedCell.new(move init_meta)
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move chain_lock)
+    defer meta_cell.release()
+
+    // Passing stale smaller slot numbers and an anchor for a DIFFERENT slot (900 != 600)
+    // must NEVER regress slots and must NEVER overwrite `bank_state` at slot 600!
+    lr_publish_chain_meta_update(
+        hist_lock,
+        chain_lock,
+        meta_cell,
+        100u64,
+        200u64,
+        210u64,
+        300u64,
+        .Some((900u64, 850u64, 99_000u64)),
+    )
+    chain_lock.with_mutex { c =>
+        assert c.first_slot == 500u64
+        assert c.settled_slot == 700u64
+        assert c.deadline_slot == 710u64
+        assert c.hist_tip_slot == 800u64
+        assert c.bank_state.slot == 600u64
+        assert c.bank_state.block_height == 550u64
+        assert c.bank_state.transaction_count == 10_000u64
+    }
+
+    // Passing an anchor at the MATCHING `bank_state.slot` (600) DOES update `bank_state`.
+    lr_publish_chain_meta_update(
+        hist_lock,
+        chain_lock,
+        meta_cell,
+        500u64,
+        705u64,
+        715u64,
+        805u64,
+        .Some((600u64, 555u64, 12_345u64)),
+    )
+    chain_lock.with_mutex { c =>
+        assert c.settled_slot == 705u64
+        assert c.deadline_slot == 715u64
+        assert c.hist_tip_slot == 805u64
+        assert c.bank_state.slot == 600u64
+        assert c.bank_state.block_height == 555u64
+        assert c.bank_state.transaction_count == 12_345u64
+    }
+
+    // `collect_open_blocks_offlock_with_stop` returns empty immediately when `stop_flag` is set.
+    let cfg = ServerConfig.default_with_dir(dir)
+    let learner = LiveResultsLearner.open(cfg)
+    stop_flag.trigger()
+    let (stopped_tip, stopped_open) = learner.collect_open_blocks_offlock_with_stop(hist_lock, stop_flag)
+    assert stopped_tip == 0u64
+    assert stopped_open.is_empty()
+    }
+}
+
+test "live_results: empty HEAD exponential backoff 20s -> 40s -> 80s -> 160s -> 320s -> 600s and reset on archive" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Stdio.Null } {
+    let dir = lr_test_temp_dir("finding4_backoff")
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    // Start a mock peer with ZERO archives (simulating post-base-change window where HEAD returns 404).
+    let SLOT: u64 = 950_000u64
+    let BASE: u64 = 949_000u64
+    let peer = lr_mock_peer_start("127.0.0.1", "127.0.0.1", BASE, SLOT, [], false, .None, false)
+    defer lr_mock_peer_stop(move peer)
+    peer.state.with_mutex { mut st => st.archives.clear() }
+
+    let cfg = ServerConfig.default_with_dir(dir)
+    cfg.node_url = ""
+    cfg.snapshot_peers = [peer.url.clone()]
+    let learner = LiveResultsLearner.open(cfg)
+    assert learner.empty_head_first_ns == 20_000_000_000u64
+    assert learner.leave_for_ns == 600_000_000_000u64
+
+    // Pure schedule verification: 20s -> 40s -> 80s -> 160s -> 320s -> 600s -> 600s.
+    let SEC: u64 = 1_000_000_000u64
+    assert learner.empty_head_backoff_ns(0u64) == 20u64 * SEC
+    assert learner.empty_head_backoff_ns(1u64) == 40u64 * SEC
+    assert learner.empty_head_backoff_ns(2u64) == 80u64 * SEC
+    assert learner.empty_head_backoff_ns(3u64) == 160u64 * SEC
+    assert learner.empty_head_backoff_ns(4u64) == 320u64 * SEC
+    assert learner.empty_head_backoff_ns(5u64) == 600u64 * SEC
+    assert learner.empty_head_backoff_ns(6u64) == 600u64 * SEC
+
+    let stop_flag = evloop.StopFlag.new()
+    defer stop_flag.release()
+    let host = history.normalize_peer_id(peer.url)
+
+    // Real TCP HEAD probes against empty peer: verify exact doubling backoff at each step!
+    let expected_delays: [u64; 7] = [
+        20u64 * SEC,
+        40u64 * SEC,
+        80u64 * SEC,
+        160u64 * SEC,
+        320u64 * SEC,
+        600u64 * SEC,
+        600u64 * SEC,
+    ]
+    let now_ns: u64 = 1_000u64 * SEC
+    for step in 0u64..7u64 {
+        let offers = learner.probe_offers(now_ns, stop_flag)
+        assert offers.is_empty()
+        let want_delay = expected_delays[step]
+        assert learner.left.get_cloned(host) == .Some(now_ns + want_delay)
+        assert learner.empty_head_strikes.get_cloned(host) == .Some(step + 1u64)
+
+        // 1 second before backoff expires: peer MUST NOT be re-probed!
+        let heads_before = peer.state.with_mutex { st => st.head_requests }
+        let skipped = learner.probe_offers(now_ns + want_delay - SEC, stop_flag)
+        assert skipped.is_empty()
+        assert peer.state.with_mutex { st => st.head_requests == heads_before }
+
+        now_ns += want_delay
+    }
+
+    // Once the peer publishes an archive after the base change, HEAD succeeds and RESETS strikes!
+    let arc_path = lr_test_inc_path(BASE, SLOT)
+    peer.state.with_mutex { mut st =>
+        st.archives.push(LrMockPeerArchive { slot: SLOT, path: move arc_path, bytes: [1u8, 2u8, 3u8, 4u8] })
+    }
+    let found = learner.probe_offers(now_ns, stop_flag)
+    assert found.len() == 1u64
+    assert found[0].slot == SLOT
+    assert learner.empty_head_strikes.get_cloned(host).is_none()
+    assert learner.left.get_cloned(host).is_none()
+
+    // On the NEXT base change (peer empty again), backoff restarts cleanly at 20s (NOT 600s)!
+    peer.state.with_mutex { mut st => st.archives.clear() }
+    let next_now = now_ns + 5u64 * SEC
+    let empty_again = learner.probe_offers(next_now, stop_flag)
+    assert empty_again.is_empty()
+    assert learner.left.get_cloned(host) == .Some(next_now + 20u64 * SEC)
+    assert learner.empty_head_strikes.get_cloned(host) == .Some(1u64)
+    }
+}

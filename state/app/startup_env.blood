@@ -1,0 +1,1086 @@
+/// Strict startup environment validation, classification, non-root path enforcement, secret
+/// redaction, and operator startup reporting for all 25 `blood-state` server environment variables.
+///
+/// Recognized server environment variables (25 total):
+///   Active (17):
+///     STATE_HOST, STATE_PORT, STATE_DIR, STATE_HOT_CACHE_MB, STATE_UNIX_SOCKET,
+///     STATE_GRPC_UNIX_SOCKET, STATE_TAP_EARLY, STATE_SPEC_RING_PATH, STATE_SHREDSTREAM_MAX_SUBS,
+///     BTAP_SHM_PATH, NODE_URL, SNAPSHOT_AUTO, SNAPSHOT_PEERS, BLOOD_RPC_RATE_LIMIT_RPS,
+///     BLOOD_SVM_BIN, JITO_BAM_ENABLED, HISTORY_OLDER_URL
+///   RocksDB legacy knobs (4 — strictly validated, explicitly noticed, never silently ignored):
+///     STATE_CACHE_MB, STATE_DIRECT_READS, STATE_DIRECT_IO_COMPACTION, STATE_PIN_INDEX_FILTER
+///   Shared blood-node settings (3 — strictly validated, explicitly noticed, never silently ignored):
+///     VERIFY_WORKERS, GOSSIP_PORT, TVU_PORT
+///   Redacted secret (1 — strictly validated, NEVER logged or echoed in errors/notices):
+///     SEND_KEY
+namespace state_app
+
+pub const SERVER_MAX_MEMORY_MB: u64 = 65_536u64       // 64 GiB server process memory ceiling
+pub const MAX_HOT_CACHE_MB: u64 = 32_768u64           // 32 GiB max hot-account RAM tier inside 64 GiB budget
+pub const MAX_SHREDSTREAM_SUBS: u64 = 65_536u64
+pub const MAX_VERIFY_WORKERS_ALLOWED: u64 = 64u64
+pub const STARTUP_ENV_VAR_COUNT: u64 = 25u64
+
+@derive(Eq)
+pub enum EnvVarKind {
+    Active
+    RocksDbLegacy
+    SharedNode
+    SecretRedacted
+}
+
+@derive(Eq)
+pub struct StartupEnvEntry {
+    pub name: str
+    pub kind: EnvVarKind
+    pub is_set: bool
+    pub effective: str
+    pub notice: str
+}
+
+pub struct StartupEnvReport {
+    pub entries: Vec<StartupEnvEntry>
+    pub notices: Vec<str>
+    pub hot_cache_bytes: u64
+    pub hot_cache_max_entries: u64
+}
+
+/// Computes `(max_bytes, max_entries)` for `rpc_accounts.HotAccountCache` from `STATE_HOT_CACHE_MB`.
+/// Clamps the byte budget inside `[1 MiB, MAX_HOT_CACHE_MB]` so the hot-account tier always fits
+/// cleanly within the 64 GiB server memory budget while scaling entry capacity linearly.
+pub fn compute_hot_cache_sizing(hot_cache_mb: u64) -> (u64, u64) {
+    let clamped_mb = if hot_cache_mb == 0u64 {
+        DEFAULT_STATE_HOT_CACHE_MB
+    } else if hot_cache_mb > MAX_HOT_CACHE_MB {
+        MAX_HOT_CACHE_MB
+    } else {
+        hot_cache_mb
+    }
+    let max_bytes = clamped_mb.saturating_mul(1_048_576u64)
+    let scaled_entries = clamped_mb.saturating_mul(256u64)
+    let min_capped = std.num.max(scaled_entries, 16_384u64)
+    let max_entries = std.num.min(min_capped, 2_097_152u64)
+    (max_bytes, max_entries)
+}
+
+/// Finds a single variable entry in `StartupEnvReport` by exact environment variable name.
+pub fn StartupEnvReport.find_entry(r: StartupEnvReport, name: str) -> Option<StartupEnvEntry> {
+    for i in 0u64..r.entries.len() {
+        if r.entries[i].name == name {
+            let e = r.entries[i]
+            return .Some(StartupEnvEntry {
+                name: e.name.clone(),
+                kind: e.kind,
+                is_set: e.is_set,
+                effective: e.effective.clone(),
+                notice: e.notice.clone(),
+            })
+        }
+    }
+    .None
+}
+
+/// Formats startup notices into single-line strings safe for stdout logging (never leaks `SEND_KEY`).
+pub fn StartupEnvReport.format_lines(r: StartupEnvReport) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(r.notices.len() + 1u64)
+    let hot_mb = r.hot_cache_bytes / 1_048_576u64
+    let send_status: str = match r.find_entry("SEND_KEY") {
+        .Some(e) => e.effective,
+        .None => "unset",
+    }
+    out.push(
+        "blood-state env: verified ${r.entries.len()} server env vars (hot_cache=${hot_mb}MiB/${r.hot_cache_max_entries}entries, SEND_KEY=${send_status}, notices=${r.notices.len()})",
+    )
+    for i in 0u64..r.notices.len() {
+        out.push(r.notices[i].clone())
+    }
+    out
+}
+
+/// Formats all startup summary and notice lines joined by `\n` (never leaks `SEND_KEY`).
+pub fn StartupEnvReport.format_summary(r: StartupEnvReport) -> str {
+    let lines = r.format_lines()
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..lines.len() {
+        if i > 0u64 {
+            buf.push_byte('\n')
+        }
+        buf.push_str(lines[i])
+    }
+    std.bytes.Bytes.into_str(move buf) ?? ""
+}
+
+priv fn raw_env_opt(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return .None }
+    let t = raw.trim().clone()
+    if t.is_empty() { .None } else { .Some(move t) }
+}
+
+priv fn bool_label(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn has_control_chars(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_whitespace_or_control(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b <= 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_parent_traversal(path: str) -> bool {
+    let bs: [u8] = path
+    let n = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && bs[i] == '/' {
+            i += 1u64
+        }
+        let start = i
+        while i < n && bs[i] != '/' {
+            i += 1u64
+        }
+        if i - start == 2u64 && bs[start] == '.' && bs[start + 1u64] == '.' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn normalize_abs_prefix(path: str) -> str {
+    let trimmed = path.trim()
+    let bs: [u8] = trimmed
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let prev_slash = false
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b == '/' {
+            if !prev_slash {
+                out.push_byte('/')
+                prev_slash = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_slash = false
+        }
+    }
+    let norm = std.bytes.Bytes.into_str(move out) ?? ""
+    let nb: [u8] = norm
+    let end = nb.len()
+    while end > 1u64 && nb[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    norm[0u64..end].clone()
+}
+
+priv fn path_is_under(path: str, root: str) -> bool {
+    let np = normalize_abs_prefix(path)
+    let nr = normalize_abs_prefix(root)
+    if np.is_empty() || nr.is_empty() {
+        return false
+    }
+    if np == nr {
+        return true
+    }
+    if nr == "/" {
+        return np.starts_with("/")
+    }
+    np.len() > nr.len() && np.starts_with(nr) && np.byte(nr.len()) == '/'
+}
+
+priv fn is_forbidden_system_write_path(path: str) -> bool {
+    let np = normalize_abs_prefix(path)
+    if np == "/" {
+        return true
+    }
+    if path_is_under(np, "/etc")
+        || path_is_under(np, "/usr")
+        || path_is_under(np, "/bin")
+        || path_is_under(np, "/sbin")
+        || path_is_under(np, "/lib")
+        || path_is_under(np, "/lib64")
+        || path_is_under(np, "/boot")
+        || path_is_under(np, "/root")
+        || path_is_under(np, "/proc")
+        || path_is_under(np, "/sys")
+        || path_is_under(np, "/opt")
+    {
+        return true
+    }
+    if path_is_under(np, "/dev") && !path_is_under(np, "/dev/shm") {
+        return true
+    }
+    false
+}
+
+priv fn is_temp_dir_path(path: str) -> bool {
+    path_is_under(path, "/tmp") || path_is_under(path, "/var/tmp")
+}
+
+priv fn parse_strict_bool(name: str, raw: str) -> bool fails { AppError } {
+    let low = ascii_lower_str(raw.trim().clone())
+    if low == "1" || low == "true" || low == "yes" || low == "on" {
+        return true
+    }
+    if low == "0" || low == "false" || low == "no" || low == "off" {
+        return false
+    }
+    fail AppError.Config {
+        msg: "invalid ${name}: expected boolean (1/0/true/false/yes/no/on/off), got '${raw}'",
+    }
+}
+
+priv fn parse_strict_u16(name: str, raw: str, allow_zero: bool) -> u16 fails { AppError } {
+    let .Some(v) = parse_u16_opt(raw) else {
+        fail AppError.Config {
+            msg: "invalid ${name}: expected integer port in 0..=65535, got '${raw}'",
+        }
+    }
+    if !allow_zero && v == 0u16 {
+        fail AppError.Config {
+            msg: "invalid ${name}: port must be in 1..=65535, got '0'",
+        }
+    }
+    v
+}
+
+priv fn parse_strict_u64(name: str, raw: str, min_val: u64, max_val: u64) -> u64 fails { AppError } {
+    let .Some(v) = parse_u64_opt(raw) else {
+        fail AppError.Config {
+            msg: "invalid ${name}: expected unsigned integer in ${min_val}..=${max_val}, got '${raw}'",
+        }
+    }
+    if v < min_val || v > max_val {
+        fail AppError.Config {
+            msg: "invalid ${name}: value ${v} out of allowed range ${min_val}..=${max_val}",
+        }
+    }
+    v
+}
+
+priv fn parse_strict_rate(name: str, raw: str) -> u64 fails { AppError } {
+    match parse_rate_u64_strict(raw, MIN_RPC_RATE_LIMIT_RPS_F64, MAX_RPC_RATE_LIMIT_RPS) {
+        .Some(v) => v,
+        .None => fail AppError.Config {
+            msg: "invalid ${name}: expected finite number in ${MIN_RPC_RATE_LIMIT_RPS_F64}..=${MAX_RPC_RATE_LIMIT_RPS}, got '${raw}'",
+        },
+    }
+}
+
+priv fn is_valid_ip_host(host: str) -> bool {
+    if host.is_empty() || has_whitespace_or_control(host) {
+        return false
+    }
+    if ascii_lower_str(host) == "localhost" {
+        return true
+    }
+    try {
+        let _ = std.sys.SocketAddr.parse_ip(host, 8090u16)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn validate_authority_host_port(name: str, authority: str, require_port: bool) fails { AppError } {
+    if authority.is_empty() || has_whitespace_or_control(authority) {
+        fail AppError.Config { msg: "invalid ${name}: empty or malformed host '${authority}'" }
+    }
+    let bs: [u8] = authority
+    let n = bs.len()
+    if bs[0] == '[' {
+        // Bracketed IPv6 literal: [addr] or [addr]:port
+        let close_idx: u64 = n
+        for i in 1u64..n {
+            if bs[i] == ']' {
+                close_idx = i
+                break
+            }
+        }
+        if close_idx <= 1u64 || close_idx >= n {
+            fail AppError.Config { msg: "invalid ${name}: unclosed IPv6 host in '${authority}'" }
+        }
+        let ipv6_host = authority[1u64..close_idx].clone()
+        if !str_contains_byte(ipv6_host, ':') || !is_valid_ip_host(ipv6_host) {
+            fail AppError.Config { msg: "invalid ${name}: malformed IPv6 address '${ipv6_host}'" }
+        }
+        if close_idx + 1u64 == n {
+            if require_port {
+                fail AppError.Config { msg: "invalid ${name}: missing port in '${authority}'" }
+            }
+            return
+        }
+        if bs[close_idx + 1u64] != ':' || close_idx + 2u64 >= n {
+            fail AppError.Config { msg: "invalid ${name}: malformed port in '${authority}'" }
+        }
+        let port_str = authority[(close_idx + 2u64)..n].clone()
+        let _ = parse_strict_u16(name, port_str, false)?
+        return
+    }
+
+    // Hostname or IPv4 with optional :port
+    let colon_idx: u64 = n
+    let colon_count: u64 = 0u64
+    for i in 0u64..n {
+        if bs[i] == ':' {
+            colon_idx = i
+            colon_count += 1u64
+        }
+    }
+    if colon_count > 1u64 {
+        fail AppError.Config { msg: "invalid ${name}: wrap IPv6 host in brackets in '${authority}'" }
+    }
+    let host_part = if colon_count == 1u64 {
+        authority[0u64..colon_idx].clone()
+    } else {
+        authority.clone()
+    }
+    if host_part.is_empty() || host_part.byte(0) == '.' || host_part.byte(host_part.len() - 1u64) == '.' {
+        fail AppError.Config { msg: "invalid ${name}: invalid host in '${authority}'" }
+    }
+    if colon_count == 1u64 {
+        if colon_idx + 1u64 >= n {
+            fail AppError.Config { msg: "invalid ${name}: missing port after ':' in '${authority}'" }
+        }
+        let port_str = authority[(colon_idx + 1u64)..n].clone()
+        let _ = parse_strict_u16(name, port_str, false)?
+    } else if require_port {
+        fail AppError.Config { msg: "invalid ${name}: expected host:port, got '${authority}'" }
+    }
+}
+
+/// Strictly validates an `http://` or `https://` URL and returns it with trailing slashes stripped.
+pub fn validate_http_url(name: str, raw: str) -> str fails { AppError } {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() || has_whitespace_or_control(trimmed) {
+        fail AppError.Config {
+            msg: "invalid ${name}: expected http:// or https:// URL without whitespace, got '${raw}'",
+        }
+    }
+    let low = ascii_lower_str(trimmed)
+    let prefix_len: u64 = if low.starts_with("http://") {
+        7u64
+    } else if low.starts_with("https://") {
+        8u64
+    } else {
+        fail AppError.Config {
+            msg: "invalid ${name}: URL must use http:// or https:// scheme, got '${raw}'",
+        }
+    }
+    let rest = trimmed[prefix_len..trimmed.len()].clone()
+    if rest.is_empty() {
+        fail AppError.Config { msg: "invalid ${name}: URL is missing host in '${raw}'" }
+    }
+    let bs: [u8] = rest
+    let slash_idx: u64 = bs.len()
+    for i in 0u64..bs.len() {
+        if bs[i] == '/' || bs[i] == '?' || bs[i] == '#' {
+            slash_idx = i
+            break
+        }
+    }
+    let authority = rest[0u64..slash_idx].clone()
+    validate_authority_host_port(name, authority, false)?
+    trim_trailing_slash_str(trimmed)
+}
+
+priv fn validate_snapshot_peer_item(raw: str) fails { AppError } {
+    let low = ascii_lower_str(raw)
+    if low.starts_with("http://") || low.starts_with("https://") {
+        let _ = validate_http_url("SNAPSHOT_PEERS", raw)?
+        return
+    }
+    // Reject unsupported URI schemes like ftp:// or ws://
+    let bs: [u8] = raw
+    let n = bs.len()
+    for i in 0u64..n {
+        if i + 2u64 < n && bs[i] == ':' && bs[i + 1u64] == '/' && bs[i + 2u64] == '/' {
+            fail AppError.Config {
+                msg: "invalid SNAPSHOT_PEERS: unsupported peer scheme in '${raw}'",
+            }
+        }
+    }
+    validate_authority_host_port("SNAPSHOT_PEERS", raw, false)?
+}
+
+priv fn validate_state_dir_path(name: str, raw: str) fails { AppError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail AppError.Config { msg: "invalid ${name}: directory path must not be empty" }
+    }
+    if has_control_chars(trimmed) || has_parent_traversal(trimmed) {
+        fail AppError.Config {
+            msg: "invalid ${name}: path must not contain control characters or '..' traversal ('${raw}')",
+        }
+    }
+    let np = normalize_abs_prefix(trimmed)
+    if is_forbidden_system_write_path(np) || np == "/run" || np == "/dev/shm" {
+        fail AppError.Config {
+            msg: "invalid ${name}: non-root server refuses system path '${raw}'",
+        }
+    }
+    if path_is_under(np, "/dev/shm") && !path_is_under(np, "/dev/shm/bloodclient") {
+        fail AppError.Config {
+            msg: "invalid ${name}: /dev/shm writes are restricted to /dev/shm/bloodclient ('${raw}')",
+        }
+    }
+    if path_is_under(np, "/run") && !path_is_under(np, "/run/bloodclient") {
+        fail AppError.Config {
+            msg: "invalid ${name}: /run writes are restricted to /run/bloodclient ('${raw}')",
+        }
+    }
+}
+
+priv fn validate_non_root_socket_path(name: str, raw: str, state_dir: str) fails { AppError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    if has_control_chars(trimmed) || has_parent_traversal(trimmed) {
+        fail AppError.Config {
+            msg: "invalid ${name}: path must not contain control characters or '..' traversal ('${raw}')",
+        }
+    }
+    let np = normalize_abs_prefix(trimmed)
+    if is_forbidden_system_write_path(np) {
+        fail AppError.Config {
+            msg: "invalid ${name}: non-root server cannot write socket outside allowed directories ('${raw}')",
+        }
+    }
+    let allowed = path_is_under(np, state_dir)
+        || path_is_under(np, "/run/bloodclient")
+        || path_is_under(np, "/dev/shm/bloodclient")
+        || is_temp_dir_path(np)
+    if !allowed {
+        fail AppError.Config {
+            msg: "invalid ${name}: socket path '${raw}' must reside inside STATE_DIR, /run/bloodclient, /dev/shm/bloodclient, or /tmp",
+        }
+    }
+}
+
+priv fn validate_non_root_ring_path(
+    name: str,
+    raw: str,
+    state_dir: str,
+    strict_bloodclient_shm: bool,
+) fails { AppError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail AppError.Config { msg: "invalid ${name}: path must not be empty" }
+    }
+    if has_control_chars(trimmed) || has_parent_traversal(trimmed) {
+        fail AppError.Config {
+            msg: "invalid ${name}: path must not contain control characters or '..' traversal ('${raw}')",
+        }
+    }
+    let np = normalize_abs_prefix(trimmed)
+    if is_forbidden_system_write_path(np) {
+        fail AppError.Config {
+            msg: "invalid ${name}: non-root server refuses system path '${raw}'",
+        }
+    }
+    let shm_ok = if strict_bloodclient_shm {
+        path_is_under(np, "/dev/shm/bloodclient")
+    } else {
+        path_is_under(np, "/dev/shm") && np != "/dev/shm"
+    }
+    let allowed = shm_ok
+        || path_is_under(np, state_dir)
+        || path_is_under(np, "/run/bloodclient")
+        || is_temp_dir_path(np)
+    if !allowed {
+        fail AppError.Config {
+            msg: "invalid ${name}: path '${raw}' must reside inside STATE_DIR, /dev/shm/bloodclient, /run/bloodclient, or /tmp",
+        }
+    }
+}
+
+priv fn is_http_url_str(s: str) -> bool {
+    let low = ascii_lower_str(s.trim().clone())
+    low.starts_with("http://") || low.starts_with("https://")
+}
+
+priv fn validate_svm_bin_target(name: str, raw: str) fails { AppError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || has_whitespace_or_control(trimmed) {
+        fail AppError.Config {
+            msg: "invalid ${name}: expected absolute executable path or http(s):// simulator URL without whitespace, got '${raw}'",
+        }
+    }
+    if is_http_url_str(trimmed) {
+        let _ = validate_http_url(name, trimmed)?
+        return
+    }
+    if has_parent_traversal(trimmed) {
+        fail AppError.Config {
+            msg: "invalid ${name}: path must not contain '..' traversal, got '${raw}'",
+        }
+    }
+    if !trimmed.starts_with("/") || trimmed == "/" {
+        fail AppError.Config {
+            msg: "invalid ${name}: expected absolute executable path or http(s):// simulator URL, got '${raw}'",
+        }
+    }
+}
+
+priv fn str_contains_byte(s: str, needle: u8) -> bool {
+    let bs: [u8] = s
+    for i in 0u64..bs.len() {
+        if bs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_self_server_url(url: str, host: str, port: u16) -> bool {
+    let low = ascii_lower_str(trim_trailing_slash_str(url))
+    let authority = if str_contains_byte(host, ':') {
+        "[${host}]:${port}"
+    } else {
+        "${host}:${port}"
+    }
+    let self_http = ascii_lower_str("http://${authority}")
+    let self_https = ascii_lower_str("https://${authority}")
+    low == self_http || low == self_https
+}
+
+/// Strictly validates ALL 25 server startup environment variables and produces a structured
+/// `StartupEnvReport` containing every variable's classification, effective setting, and clear
+/// one-line startup notices for RocksDB legacy flags, shared node variables, memory caps, and
+/// redacted `SEND_KEY` status.
+///
+/// Fails startup immediately with a clear single-line `AppError.Config` naming the offending
+/// variable whenever any value is malformed, out of range, violates non-root write paths, or
+/// exceeds the 64 GiB server memory budget. Never includes the value of `SEND_KEY` in any output.
+pub fn validate_and_describe_startup_env(
+    cfg: ServerConfig,
+) -> StartupEnvReport needs { std.sys.Env } fails { AppError } {
+    let entries: Vec<StartupEnvEntry> = Vec.with_capacity(STARTUP_ENV_VAR_COUNT)
+    let notices: Vec<str> = []
+
+    // 1. STATE_HOST (Active — validate effective cfg.host so CLI --host overrides env cleanly)
+    let raw_host = raw_env_opt("STATE_HOST")
+    if !is_valid_ip_host(cfg.host) {
+        fail AppError.Config {
+            msg: "invalid STATE_HOST: expected IPv4, IPv6 address, or localhost, got '${cfg.host}'",
+        }
+    }
+    entries.push(StartupEnvEntry {
+        name: "STATE_HOST",
+        kind: .Active,
+        is_set: raw_host is .Some(_),
+        effective: cfg.host.clone(),
+        notice: "",
+    })
+
+    // 2. STATE_PORT (Active — respect CLI --port override while refusing malformed un-overridden env)
+    let raw_port = raw_env_opt("STATE_PORT")
+    if raw_port is .Some(rp) {
+        let port_overridden_by_cli = match parse_u16_opt(rp) {
+            .Some(env_p) => env_p != cfg.port,
+            .None => cfg.port != DEFAULT_STATE_PORT,
+        }
+        if !port_overridden_by_cli {
+            let _ = parse_strict_u16("STATE_PORT", rp, false)?
+        }
+    }
+    if cfg.port == 0u16 {
+        fail AppError.Config { msg: "invalid STATE_PORT: port must be in 1..=65535, got '0'" }
+    }
+    entries.push(StartupEnvEntry {
+        name: "STATE_PORT",
+        kind: .Active,
+        is_set: raw_port is .Some(_),
+        effective: "${cfg.port}",
+        notice: "",
+    })
+
+    // 3. STATE_DIR (Active — validate effective cfg.state_dir so CLI --dir overrides env cleanly)
+    let raw_dir = raw_env_opt("STATE_DIR")
+    validate_state_dir_path("STATE_DIR", cfg.state_dir)?
+    entries.push(StartupEnvEntry {
+        name: "STATE_DIR",
+        kind: .Active,
+        is_set: raw_dir is .Some(_),
+        effective: cfg.state_dir.clone(),
+        notice: "",
+    })
+
+    // 4. STATE_CACHE_MB (RocksDB legacy knob — 0..=65536 MiB strictly validated + one-line notice)
+    let raw_cache_mb = raw_env_opt("STATE_CACHE_MB")
+    let eff_cache_mb = match raw_cache_mb {
+        .Some(rc) => parse_strict_u64("STATE_CACHE_MB", rc, 0u64, SERVER_MAX_MEMORY_MB)?,
+        .None => {
+            if cfg.state_cache_mb > SERVER_MAX_MEMORY_MB {
+                fail AppError.Config {
+                    msg: "invalid STATE_CACHE_MB: value ${cfg.state_cache_mb} exceeds 0..=${SERVER_MAX_MEMORY_MB} MiB (64 GiB cap)",
+                }
+            }
+            cfg.state_cache_mb
+        },
+    }
+    let cache_notice = "notice: STATE_CACHE_MB=${eff_cache_mb} is a RocksDB block-cache knob; Blood's native page-cache storage engine does not allocate a RocksDB block cache (not applicable)"
+    if raw_cache_mb is .Some(_) {
+        notices.push(cache_notice.clone())
+    }
+    entries.push(StartupEnvEntry {
+        name: "STATE_CACHE_MB",
+        kind: .RocksDbLegacy,
+        is_set: raw_cache_mb is .Some(_),
+        effective: "${eff_cache_mb} MiB (not applicable)",
+        notice: move cache_notice,
+    })
+
+    // 5. STATE_HOT_CACHE_MB (Active — wired into HotAccountCache sizing, capped inside 64 GiB)
+    let raw_hot_mb = raw_env_opt("STATE_HOT_CACHE_MB")
+    let eff_hot_mb = match raw_hot_mb {
+        .Some(rh) => parse_strict_u64("STATE_HOT_CACHE_MB", rh, 1u64, SERVER_MAX_MEMORY_MB)?,
+        .None => {
+            if cfg.state_hot_cache_mb == 0u64 || cfg.state_hot_cache_mb > SERVER_MAX_MEMORY_MB {
+                fail AppError.Config {
+                    msg: "invalid STATE_HOT_CACHE_MB: value ${cfg.state_hot_cache_mb} exceeds 1..=${SERVER_MAX_MEMORY_MB} MiB (64 GiB cap)",
+                }
+            }
+            cfg.state_hot_cache_mb
+        },
+    }
+    let (hot_cache_bytes, hot_cache_max_entries) = compute_hot_cache_sizing(eff_hot_mb)
+    let actual_hot_mb = hot_cache_bytes / 1_048_576u64
+    let hot_notice: str = if eff_hot_mb > MAX_HOT_CACHE_MB {
+        let msg = "notice: STATE_HOT_CACHE_MB=${eff_hot_mb} capped at ${actual_hot_mb} MiB within the 64 GiB server memory budget"
+        notices.push(msg.clone())
+        move msg
+    } else {
+        ""
+    }
+    entries.push(StartupEnvEntry {
+        name: "STATE_HOT_CACHE_MB",
+        kind: .Active,
+        is_set: raw_hot_mb is .Some(_),
+        effective: "${actual_hot_mb} MiB (${hot_cache_max_entries} entries)",
+        notice: move hot_notice,
+    })
+
+    // 6. STATE_DIRECT_READS (RocksDB legacy knob — strictly validated + one-line notice)
+    let raw_direct_reads = raw_env_opt("STATE_DIRECT_READS")
+    let eff_direct_reads = match raw_direct_reads {
+        .Some(rv) => parse_strict_bool("STATE_DIRECT_READS", rv)?,
+        .None => cfg.state_direct_reads,
+    }
+    let direct_reads_notice = "notice: STATE_DIRECT_READS=${bool_label(eff_direct_reads)} is a RocksDB O_DIRECT read flag; Blood's native storage engine uses OS page-cached pread (not applicable)"
+    if raw_direct_reads is .Some(_) {
+        notices.push(direct_reads_notice.clone())
+    }
+    entries.push(StartupEnvEntry {
+        name: "STATE_DIRECT_READS",
+        kind: .RocksDbLegacy,
+        is_set: raw_direct_reads is .Some(_),
+        effective: "${bool_label(eff_direct_reads)} (not applicable)",
+        notice: move direct_reads_notice,
+    })
+
+    // 7. STATE_DIRECT_IO_COMPACTION (RocksDB legacy knob — strictly validated + one-line notice)
+    let raw_direct_comp = raw_env_opt("STATE_DIRECT_IO_COMPACTION")
+    let eff_direct_comp = match raw_direct_comp {
+        .Some(rv) => parse_strict_bool("STATE_DIRECT_IO_COMPACTION", rv)?,
+        .None => cfg.state_direct_io_compaction,
+    }
+    let direct_comp_notice = "notice: STATE_DIRECT_IO_COMPACTION=${bool_label(eff_direct_comp)} is a RocksDB O_DIRECT compaction flag; Blood's native shard compactor streams via buffered I/O (not applicable)"
+    if raw_direct_comp is .Some(_) {
+        notices.push(direct_comp_notice.clone())
+    }
+    entries.push(StartupEnvEntry {
+        name: "STATE_DIRECT_IO_COMPACTION",
+        kind: .RocksDbLegacy,
+        is_set: raw_direct_comp is .Some(_),
+        effective: "${bool_label(eff_direct_comp)} (not applicable)",
+        notice: move direct_comp_notice,
+    })
+
+    // 8. STATE_PIN_INDEX_FILTER (RocksDB legacy knob — strictly validated + one-line notice)
+    let raw_pin = raw_env_opt("STATE_PIN_INDEX_FILTER")
+    let eff_pin = match raw_pin {
+        .Some(rv) => parse_strict_bool("STATE_PIN_INDEX_FILTER", rv)?,
+        .None => cfg.state_pin_index_filter,
+    }
+    let pin_notice = "notice: STATE_PIN_INDEX_FILTER=${bool_label(eff_pin)} is a RocksDB SST pin flag; Blood keeps compact BSBA/BSIX/BSGI page directories and Bloom filters resident in RAM automatically (not applicable)"
+    if raw_pin is .Some(_) {
+        notices.push(pin_notice.clone())
+    }
+    entries.push(StartupEnvEntry {
+        name: "STATE_PIN_INDEX_FILTER",
+        kind: .RocksDbLegacy,
+        is_set: raw_pin is .Some(_),
+        effective: "${bool_label(eff_pin)} (not applicable)",
+        notice: move pin_notice,
+    })
+
+    // 9. STATE_UNIX_SOCKET (Active — validate effective cfg.unix_socket against cfg.state_dir so CLI --dir/--unix overrides work)
+    let raw_unix = raw_env_opt("STATE_UNIX_SOCKET")
+    if !cfg.unix_socket.is_empty() {
+        validate_non_root_socket_path("STATE_UNIX_SOCKET", cfg.unix_socket, cfg.state_dir)?
+    }
+    entries.push(StartupEnvEntry {
+        name: "STATE_UNIX_SOCKET",
+        kind: .Active,
+        is_set: raw_unix is .Some(_),
+        effective: if cfg.unix_socket.is_empty() { "(unset)" } else { cfg.unix_socket.clone() },
+        notice: "",
+    })
+
+    // 10. STATE_GRPC_UNIX_SOCKET (Active — validate effective cfg.grpc_unix_socket against cfg.state_dir + distinct from HTTP Unix socket)
+    let raw_grpc_unix = raw_env_opt("STATE_GRPC_UNIX_SOCKET")
+    if !cfg.grpc_unix_socket.is_empty() {
+        validate_non_root_socket_path("STATE_GRPC_UNIX_SOCKET", cfg.grpc_unix_socket, cfg.state_dir)?
+    }
+    if !cfg.unix_socket.is_empty()
+        && !cfg.grpc_unix_socket.is_empty()
+        && normalize_abs_prefix(cfg.unix_socket) == normalize_abs_prefix(cfg.grpc_unix_socket)
+    {
+        fail AppError.Config {
+            msg: "invalid STATE_GRPC_UNIX_SOCKET: must differ from STATE_UNIX_SOCKET ('${cfg.grpc_unix_socket}')",
+        }
+    }
+    entries.push(StartupEnvEntry {
+        name: "STATE_GRPC_UNIX_SOCKET",
+        kind: .Active,
+        is_set: raw_grpc_unix is .Some(_),
+        effective: if cfg.grpc_unix_socket.is_empty() { "(unset)" } else { cfg.grpc_unix_socket.clone() },
+        notice: "",
+    })
+
+    // 11. STATE_TAP_EARLY (Active)
+    let raw_tap_early = raw_env_opt("STATE_TAP_EARLY")
+    let eff_tap_early = match raw_tap_early {
+        .Some(rv) => parse_strict_bool("STATE_TAP_EARLY", rv)?,
+        .None => cfg.state_tap_early,
+    }
+    entries.push(StartupEnvEntry {
+        name: "STATE_TAP_EARLY",
+        kind: .Active,
+        is_set: raw_tap_early is .Some(_),
+        effective: bool_label(eff_tap_early),
+        notice: "",
+    })
+
+    // 12. STATE_SPEC_RING_PATH (Active — non-root allowed directory check)
+    let raw_spec_ring = raw_env_opt("STATE_SPEC_RING_PATH")
+    if raw_spec_ring is .Some(rs) {
+        validate_non_root_ring_path("STATE_SPEC_RING_PATH", rs, cfg.state_dir, true)?
+    }
+    validate_non_root_ring_path("STATE_SPEC_RING_PATH", cfg.spec_ring_path, cfg.state_dir, true)?
+    entries.push(StartupEnvEntry {
+        name: "STATE_SPEC_RING_PATH",
+        kind: .Active,
+        is_set: raw_spec_ring is .Some(_),
+        effective: cfg.spec_ring_path.clone(),
+        notice: "",
+    })
+
+    // 13. STATE_SHREDSTREAM_MAX_SUBS (Active — wired into ShredstreamHub cap)
+    let raw_shred_subs = raw_env_opt("STATE_SHREDSTREAM_MAX_SUBS")
+    let eff_shred_subs = match raw_shred_subs {
+        .Some(rs) => parse_strict_u64("STATE_SHREDSTREAM_MAX_SUBS", rs, 1u64, MAX_SHREDSTREAM_SUBS)?,
+        .None => {
+            if cfg.shredstream_max_subs == 0u64 || cfg.shredstream_max_subs > MAX_SHREDSTREAM_SUBS {
+                fail AppError.Config {
+                    msg: "invalid STATE_SHREDSTREAM_MAX_SUBS: value ${cfg.shredstream_max_subs} out of range 1..=${MAX_SHREDSTREAM_SUBS}",
+                }
+            }
+            cfg.shredstream_max_subs
+        },
+    }
+    entries.push(StartupEnvEntry {
+        name: "STATE_SHREDSTREAM_MAX_SUBS",
+        kind: .Active,
+        is_set: raw_shred_subs is .Some(_),
+        effective: "${eff_shred_subs}",
+        notice: "",
+    })
+
+    // 14. BTAP_SHM_PATH (Active — non-root shared-memory path check)
+    let raw_btap_shm = raw_env_opt("BTAP_SHM_PATH")
+    if raw_btap_shm is .Some(rb) {
+        validate_non_root_ring_path("BTAP_SHM_PATH", rb, cfg.state_dir, false)?
+    }
+    if !cfg.btap_shm_path.is_empty() {
+        validate_non_root_ring_path("BTAP_SHM_PATH", cfg.btap_shm_path, cfg.state_dir, false)?
+    }
+    entries.push(StartupEnvEntry {
+        name: "BTAP_SHM_PATH",
+        kind: .Active,
+        is_set: raw_btap_shm is .Some(_),
+        effective: if cfg.btap_shm_path.is_empty() { "(unset)" } else { cfg.btap_shm_path.clone() },
+        notice: "",
+    })
+
+    // 15. NODE_URL (Active — strict HTTP/HTTPS URL validation)
+    let raw_node_url = raw_env_opt("NODE_URL")
+    let eff_node_url = match raw_node_url {
+        .Some(rn) => validate_http_url("NODE_URL", rn)?,
+        .None => {
+            if !cfg.node_url.is_empty() {
+                validate_http_url("NODE_URL", cfg.node_url)?
+            } else {
+                "(unset)"
+            }
+        },
+    }
+    entries.push(StartupEnvEntry {
+        name: "NODE_URL",
+        kind: .Active,
+        is_set: raw_node_url is .Some(_),
+        effective: move eff_node_url,
+        notice: "",
+    })
+
+    // 16. SNAPSHOT_AUTO (Active)
+    let raw_snap_auto = raw_env_opt("SNAPSHOT_AUTO")
+    let eff_snap_auto = match raw_snap_auto {
+        .Some(rv) => parse_strict_bool("SNAPSHOT_AUTO", rv)?,
+        .None => cfg.snapshot_auto,
+    }
+    entries.push(StartupEnvEntry {
+        name: "SNAPSHOT_AUTO",
+        kind: .Active,
+        is_set: raw_snap_auto is .Some(_),
+        effective: bool_label(eff_snap_auto),
+        notice: "",
+    })
+
+    // 17. SNAPSHOT_PEERS (Active — validate every peer URL or host:port)
+    let raw_snap_peers = raw_env_opt("SNAPSHOT_PEERS")
+    let peer_count: u64 = 0u64
+    if raw_snap_peers is .Some(rp) {
+        let items = split_env_list(rp)
+        if items.is_empty() {
+            fail AppError.Config { msg: "invalid SNAPSHOT_PEERS: list contains no valid peer entries" }
+        }
+        for i in 0u64..items.len() {
+            validate_snapshot_peer_item(items[i])?
+        }
+        peer_count = items.len()
+    } else {
+        for i in 0u64..cfg.snapshot_peers.len() {
+            validate_snapshot_peer_item(cfg.snapshot_peers[i])?
+        }
+        peer_count = cfg.snapshot_peers.len()
+    }
+    entries.push(StartupEnvEntry {
+        name: "SNAPSHOT_PEERS",
+        kind: .Active,
+        is_set: raw_snap_peers is .Some(_),
+        effective: "${peer_count} peer(s)",
+        notice: "",
+    })
+
+    // 18. VERIFY_WORKERS (Shared blood-node setting — strictly validated + one-line notice)
+    let raw_verify = raw_env_opt("VERIFY_WORKERS")
+    let eff_verify = match raw_verify {
+        .Some(rv) => parse_strict_u64("VERIFY_WORKERS", rv, 0u64, MAX_VERIFY_WORKERS_ALLOWED)?,
+        .None => {
+            if cfg.verify_workers > MAX_VERIFY_WORKERS_ALLOWED {
+                fail AppError.Config {
+                    msg: "invalid VERIFY_WORKERS: value ${cfg.verify_workers} exceeds 0..=${MAX_VERIFY_WORKERS_ALLOWED}",
+                }
+            }
+            cfg.verify_workers
+        },
+    }
+    let verify_notice = "notice: VERIFY_WORKERS=${eff_verify} is a shared blood-node Ed25519 verify-tile setting; validated by blood-state (node-managed, no verify tiles spawned here)"
+    if raw_verify is .Some(_) {
+        notices.push(verify_notice.clone())
+    }
+    entries.push(StartupEnvEntry {
+        name: "VERIFY_WORKERS",
+        kind: .SharedNode,
+        is_set: raw_verify is .Some(_),
+        effective: "${eff_verify} (node-managed)",
+        notice: move verify_notice,
+    })
+
+    // 19. BLOOD_RPC_RATE_LIMIT_RPS (Active — strictly positive finite rate)
+    let raw_rps = raw_env_opt("BLOOD_RPC_RATE_LIMIT_RPS")
+    let eff_rps = match raw_rps {
+        .Some(rr) => parse_strict_rate("BLOOD_RPC_RATE_LIMIT_RPS", rr)?,
+        .None => {
+            if cfg.rpc_rate_limit_rps == 0u64 || cfg.rpc_rate_limit_rps > MAX_RPC_RATE_LIMIT_RPS {
+                fail AppError.Config {
+                    msg: "invalid BLOOD_RPC_RATE_LIMIT_RPS: value ${cfg.rpc_rate_limit_rps} must be in 1..=${MAX_RPC_RATE_LIMIT_RPS}",
+                }
+            }
+            cfg.rpc_rate_limit_rps
+        },
+    }
+    entries.push(StartupEnvEntry {
+        name: "BLOOD_RPC_RATE_LIMIT_RPS",
+        kind: .Active,
+        is_set: raw_rps is .Some(_),
+        effective: "${eff_rps} rps",
+        notice: "",
+    })
+
+    // 20. BLOOD_SVM_BIN (Active — absolute local binary path or http(s):// simulator URL)
+    let raw_svm = raw_env_opt("BLOOD_SVM_BIN")
+    validate_svm_bin_target("BLOOD_SVM_BIN", cfg.svm_bin)?
+    let svm_is_http = is_http_url_str(cfg.svm_bin)
+    let svm_notice: str = if !svm_is_http {
+        "notice: BLOOD_SVM_BIN=${cfg.svm_bin} is a local binary path; simulation delegates over NODE_URL HTTP unless BLOOD_SVM_BIN is an http(s):// simulator URL"
+    } else {
+        ""
+    }
+    if raw_svm is .Some(_) && !svm_is_http {
+        notices.push(svm_notice.clone())
+    }
+    entries.push(StartupEnvEntry {
+        name: "BLOOD_SVM_BIN",
+        kind: .Active,
+        is_set: raw_svm is .Some(_),
+        effective: cfg.svm_bin.clone(),
+        notice: move svm_notice,
+    })
+
+    // 21. JITO_BAM_ENABLED (Active — wired into send.JitoConfig.bam_enabled)
+    let raw_bam = raw_env_opt("JITO_BAM_ENABLED")
+    let eff_bam = match raw_bam {
+        .Some(rv) => parse_strict_bool("JITO_BAM_ENABLED", rv)?,
+        .None => cfg.jito_bam_enabled,
+    }
+    let bam_notice = "notice: JITO_BAM_ENABLED=${bool_label(eff_bam)} wired into JitoConfig.bam_enabled (direct BAM dual-send is gated to configured Jito Block Engine regions)"
+    if raw_bam is .Some(_) {
+        notices.push(bam_notice.clone())
+    }
+    entries.push(StartupEnvEntry {
+        name: "JITO_BAM_ENABLED",
+        kind: .Active,
+        is_set: raw_bam is .Some(_),
+        effective: bool_label(eff_bam),
+        notice: move bam_notice,
+    })
+
+    // 22. GOSSIP_PORT (Shared blood-node UDP gossip port — validated + one-line notice)
+    let raw_gossip = raw_env_opt("GOSSIP_PORT")
+    let eff_gossip = match raw_gossip {
+        .Some(rg) => parse_strict_u16("GOSSIP_PORT", rg, true)?,
+        .None => cfg.gossip_port,
+    }
+    let gossip_notice = "notice: GOSSIP_PORT=${eff_gossip} is a shared blood-node UDP gossip port; validated by blood-state (node-managed, not bound here)"
+    if raw_gossip is .Some(_) {
+        notices.push(gossip_notice.clone())
+    }
+    entries.push(StartupEnvEntry {
+        name: "GOSSIP_PORT",
+        kind: .SharedNode,
+        is_set: raw_gossip is .Some(_),
+        effective: "${eff_gossip} (node-managed)",
+        notice: move gossip_notice,
+    })
+
+    // 23. TVU_PORT (Shared blood-node UDP Turbine port — validated, must differ from GOSSIP_PORT)
+    let raw_tvu = raw_env_opt("TVU_PORT")
+    let eff_tvu = match raw_tvu {
+        .Some(rt) => parse_strict_u16("TVU_PORT", rt, true)?,
+        .None => cfg.tvu_port,
+    }
+    if eff_gossip > 0u16 && eff_tvu > 0u16 && eff_gossip == eff_tvu {
+        fail AppError.Config {
+            msg: "invalid TVU_PORT: port ${eff_tvu} must differ from GOSSIP_PORT",
+        }
+    }
+    let tvu_notice = "notice: TVU_PORT=${eff_tvu} is a shared blood-node UDP Turbine port; validated by blood-state (node-managed, not bound here)"
+    if raw_tvu is .Some(_) {
+        notices.push(tvu_notice.clone())
+    }
+    entries.push(StartupEnvEntry {
+        name: "TVU_PORT",
+        kind: .SharedNode,
+        is_set: raw_tvu is .Some(_),
+        effective: "${eff_tvu} (node-managed)",
+        notice: move tvu_notice,
+    })
+
+    // 24. SEND_KEY (Secret — strictly redacted, NEVER printed in any notice, entry, or error!)
+    let raw_send_key_opt = std.sys.Env.var("SEND_KEY")
+    if raw_send_key_opt is .Some(rsk) {
+        if has_control_chars(rsk) {
+            fail AppError.Config {
+                msg: "invalid SEND_KEY: value contains forbidden control characters (value redacted)",
+            }
+        }
+    }
+    if has_control_chars(cfg.send_key) {
+        fail AppError.Config {
+            msg: "invalid SEND_KEY: value contains forbidden control characters (value redacted)",
+        }
+    }
+    let send_key_set = !cfg.send_key.is_empty()
+    let send_eff: str = if send_key_set { "configured (redacted)" } else { "unset" }
+    let send_notice: str = if send_key_set { "notice: SEND_KEY=configured (redacted)" } else { "" }
+    if send_key_set {
+        notices.push(send_notice.clone())
+    }
+    entries.push(StartupEnvEntry {
+        name: "SEND_KEY",
+        kind: .SecretRedacted,
+        is_set: send_key_set,
+        effective: move send_eff,
+        notice: move send_notice,
+    })
+
+    // 25. HISTORY_OLDER_URL
+    let raw_older = raw_env_opt("HISTORY_OLDER_URL")
+    let eff_older: str = match raw_older {
+        .Some(ro) => validate_http_url("HISTORY_OLDER_URL", ro)?,
+        .None => {
+            if !cfg.history_older_url.is_empty() {
+                validate_http_url("HISTORY_OLDER_URL", cfg.history_older_url)?
+            } else {
+                ""
+            }
+        },
+    }
+    let older_notice: str = ""
+    if !eff_older.is_empty() {
+        if rpc_chain.HistoryOlderClient.from_url(eff_older).validate() is .Err(client_err) {
+            fail AppError.Config {
+                msg: "invalid HISTORY_OLDER_URL: ${client_err}",
+            }
+        }
+        if is_self_server_url(eff_older, cfg.host, cfg.port) {
+            fail AppError.Config {
+                msg: "invalid HISTORY_OLDER_URL: must not point to this server's own address (${cfg.host}:${cfg.port})",
+            }
+        }
+        older_notice = "notice: HISTORY_OLDER_URL=${eff_older} enabled (<= 2000 ms off-loop older-history fallback)"
+        notices.push(older_notice.clone())
+    }
+    entries.push(StartupEnvEntry {
+        name: "HISTORY_OLDER_URL",
+        kind: .Active,
+        is_set: raw_older is .Some(_),
+        effective: if eff_older.is_empty() { "(unset)" } else { move eff_older },
+        notice: move older_notice,
+    })
+
+    StartupEnvReport {
+        entries: move entries,
+        notices: move notices,
+        hot_cache_bytes,
+        hot_cache_max_entries,
+    }
+}

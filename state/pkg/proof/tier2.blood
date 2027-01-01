@@ -1,0 +1,886 @@
+/// Tier-2 `FRAUD_PROVABLE_ATTESTATION` (V2) full-field account commitment (`BLOOD_ACCOUNT_STATE_V2`),
+/// canonical signed receipts (`BLOOD_PROOF_RECEIPT_V2`), JSON builder, and independent verifier.
+namespace proof
+
+/// Domain prefix for V2 full-field account state commitments (`state/src/proof.rs`).
+priv const ACCOUNT_STATE_V2_PREFIX: [u8; 22] = b"BLOOD_ACCOUNT_STATE_V2"
+
+/// Domain prefix for V2 canonical Ed25519 attestation receipts (`state/src/proof.rs`).
+priv const RECEIPT_V2_DOMAIN_PREFIX: [u8; 22] = b"BLOOD_PROOF_RECEIPT_V2"
+
+// ============================================================================
+// Exact `BLOOD_ACCOUNT_STATE_V2` Commitment & `BLOOD_PROOF_RECEIPT_V2` Encoding
+// ============================================================================
+
+/// Computes the deterministic `BLOOD_ACCOUNT_STATE_V2` SHA-256 commitment over every user-visible
+/// account field, returning `(account_hash, data_sha256)`.
+///
+/// Exact byte layout (matching `state/src/proof.rs` and `@bloodclient/verify` byte-for-byte):
+/// `b"BLOOD_ACCOUNT_STATE_V2" || pubkey(32) || eff_slot(u64 LE) || exists(u8)`
+/// `|| [if exists (acct.lamports > 0): account_slot(u64 LE) || lamports(u64 LE) || owner(32)`
+/// `    || executable(u8) || rent_epoch(u64 LE) || data_len(u64 LE) || data_sha256(32)]`
+/// `|| sure(u8) || stale(u8)`
+pub fn compute_account_commitment_v2_full(
+    pubkey: codec.Key,
+    eff_slot: u64,
+    account: Option<codec.StoredAccount>,
+    account_slot: u64,
+    sure: bool,
+    stale: bool,
+) -> ([u8; 32], Option<[u8; 32]>) {
+    let h = std.crypto.Sha256.new()
+    h.update(ACCOUNT_STATE_V2_PREFIX)
+    h.update(pubkey.bytes)
+    let eff_le: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut eff_le, 0, eff_slot)
+    h.update(eff_le)
+
+    let data_sha256: Option<[u8; 32]> = .None
+    let exists = false
+    if account is .Some(a) {
+        if a.lamports > 0 {
+            exists = true
+            let d_hash = hash.sha256(a.data.view_of())
+            data_sha256 = .Some(d_hash)
+            let exists_b: [u8; 1] = [1u8]
+            h.update(exists_b)
+            let slot_le: [u8; 8] = [0u8; 8]
+            std.bytes.store_u64_le_slice(mut slot_le, 0, account_slot)
+            h.update(slot_le)
+            let lamp_le: [u8; 8] = [0u8; 8]
+            std.bytes.store_u64_le_slice(mut lamp_le, 0, a.lamports)
+            h.update(lamp_le)
+            h.update(a.owner.bytes)
+            let exec_b: [u8; 1] = [if a.executable { 1u8 } else { 0u8 }]
+            h.update(exec_b)
+            let rent_le: [u8; 8] = [0u8; 8]
+            std.bytes.store_u64_le_slice(mut rent_le, 0, a.rent_epoch)
+            h.update(rent_le)
+            let dlen_le: [u8; 8] = [0u8; 8]
+            std.bytes.store_u64_le_slice(mut dlen_le, 0, a.data.len())
+            h.update(dlen_le)
+            h.update(d_hash)
+        }
+    }
+    if !exists {
+        let zero_b: [u8; 1] = [0u8]
+        h.update(zero_b)
+    }
+    let flags_b: [u8; 2] = [if sure { 1u8 } else { 0u8 }, if stale { 1u8 } else { 0u8 }]
+    h.update(flags_b)
+    (h.finish(), data_sha256)
+}
+
+/// Encodes the canonical `BLOOD_PROOF_RECEIPT_V2` byte payload (177 bytes without `last_write_sig`,
+/// 241 bytes with `last_write_sig`), matching `state/src/proof.rs` and `@bloodclient/verify` byte-for-byte.
+///
+/// Exact byte layout:
+/// `b"BLOOD_PROOF_RECEIPT_V2" || pubkey(32) || eff_slot(u64 LE) || account_hash(32)`
+/// `|| sure(u8) || stale(u8) || anchor_slot(u64 LE) || anchor_block_id(32) || anchor_bank_hash(32)`
+/// `|| has_last_write(u8) || [last_write_sig(64) if 1] || ts_ms(u64 LE)`
+pub fn encode_account_receipt_v2(
+    pubkey: codec.Key,
+    eff_slot: u64,
+    account_hash: [u8; 32],
+    sure: bool,
+    stale: bool,
+    anchor_slot: u64,
+    anchor_block_id: [u8; 32],
+    anchor_bank_hash: [u8; 32],
+    last_write_sig: Option<codec.Signature>,
+    ts_ms: u64,
+) -> Vec<u8> {
+    let cap: u64 = if last_write_sig is .Some(_) { 241 } else { 177 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_bytes(RECEIPT_V2_DOMAIN_PREFIX)
+    out.push_bytes(pubkey.bytes)
+    out.push_u64_le(eff_slot)
+    out.push_bytes(account_hash)
+    out.push_byte(if sure { 1u8 } else { 0u8 })
+    out.push_byte(if stale { 1u8 } else { 0u8 })
+    out.push_u64_le(anchor_slot)
+    out.push_bytes(anchor_block_id)
+    out.push_bytes(anchor_bank_hash)
+    match last_write_sig {
+        .Some(sig) => {
+            out.push_byte(1u8)
+            out.push_bytes(sig.bytes)
+        }
+        .None => out.push_byte(0u8),
+    }
+    out.push_u64_le(ts_ms)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Full structured Tier-2 V2 account receipt carrying every signed field.
+@derive(Copy, Eq)
+pub struct AccountReceiptV2 {
+    pub version: u64
+    pub pubkey: codec.Key
+    pub slot: u64
+    pub account_slot: u64
+    pub sure: bool
+    pub stale: bool
+    pub account_hash: [u8; 32]
+    pub anchor_slot: u64
+    pub anchor_block_id: [u8; 32]
+    pub anchor_bank_hash: [u8; 32]
+    pub last_write_sig: Option<codec.Signature>
+    pub timestamp_ms: u64
+    pub payload_hash: [u8; 32]
+    pub signature: [u8; 64]
+    pub signer_pubkey: [u8; 32]
+}
+
+/// Signs a full structured `AccountReceiptV2` over `(pubkey, slot, account, anchor, last_write_sig, ts_ms)`.
+pub fn sign_account_receipt_v2(
+    signer: ProofSigner,
+    pubkey: codec.Key,
+    eff_slot: u64,
+    account: Option<codec.StoredAccount>,
+    account_slot: u64,
+    sure: bool,
+    stale: bool,
+    anchor_slot: u64,
+    anchor_block_id: [u8; 32],
+    anchor_bank_hash: [u8; 32],
+    last_write_sig: Option<codec.Signature>,
+    timestamp_ms: u64,
+) -> AccountReceiptV2 fails { ProofError } {
+    let clamped_acct_slot = std.num.min(account_slot, eff_slot)
+    let (account_hash, _) =
+        compute_account_commitment_v2_full(pubkey, eff_slot, account, clamped_acct_slot, sure, stale)
+    let payload = encode_account_receipt_v2(
+        pubkey,
+        eff_slot,
+        account_hash,
+        sure,
+        stale,
+        anchor_slot,
+        anchor_block_id,
+        anchor_bank_hash,
+        last_write_sig,
+        timestamp_ms,
+    )
+    let (payload_hash, sig) = signer.sign_receipt_v2(payload.view_of())
+    if !hash.ed25519_verify(signer.keypair.pubkey, payload_hash, sig) {
+        fail ProofError.VerificationFailed { msg: "signer keypair failed Ed25519 self-check" }
+    }
+    AccountReceiptV2 {
+        version: PROOF_VERSION_V2,
+        pubkey,
+        slot: eff_slot,
+        account_slot: clamped_acct_slot,
+        sure,
+        stale,
+        account_hash,
+        anchor_slot,
+        anchor_block_id,
+        anchor_bank_hash,
+        last_write_sig,
+        timestamp_ms,
+        payload_hash,
+        signature: sig,
+        signer_pubkey: signer.keypair.pubkey,
+    }
+}
+
+/// Cryptographically verifies a full `AccountReceiptV2` by rebuilding `BLOOD_ACCOUNT_STATE_V2`
+/// and `BLOOD_PROOF_RECEIPT_V2` from scratch and verifying the Ed25519 signature over the rebuilt digest.
+pub fn verify_account_receipt_v2(
+    receipt: AccountReceiptV2,
+    account: Option<codec.StoredAccount>,
+) -> bool {
+    if receipt.version != PROOF_VERSION_V2 {
+        return false
+    }
+    let (expected_hash, _) = compute_account_commitment_v2_full(
+        receipt.pubkey,
+        receipt.slot,
+        account,
+        receipt.account_slot,
+        receipt.sure,
+        receipt.stale,
+    )
+    if expected_hash != receipt.account_hash {
+        return false
+    }
+    let payload = encode_account_receipt_v2(
+        receipt.pubkey,
+        receipt.slot,
+        expected_hash,
+        receipt.sure,
+        receipt.stale,
+        receipt.anchor_slot,
+        receipt.anchor_block_id,
+        receipt.anchor_bank_hash,
+        receipt.last_write_sig,
+        receipt.timestamp_ms,
+    )
+    let rebuilt_digest = hash.sha256(payload.view_of())
+    if rebuilt_digest != receipt.payload_hash {
+        return false
+    }
+    hash.ed25519_verify(receipt.signer_pubkey, rebuilt_digest, receipt.signature)
+}
+
+/// Backing implementation for `lib.blood::sign_account_receipt`.
+priv fn sign_account_receipt_impl(
+    signer: ProofSigner,
+    pubkey: codec.Key,
+    slot: u64,
+    account: Option<codec.StoredAccount>,
+) -> AccountReceipt fails { ProofError } {
+    let full = sign_account_receipt_v2(
+        signer,
+        pubkey,
+        slot,
+        account,
+        slot,
+        true,
+        false,
+        0,
+        [0u8; 32],
+        [0u8; 32],
+        .None,
+        0,
+    )?
+    AccountReceipt {
+        version: full.version,
+        slot: full.slot,
+        pubkey: full.pubkey,
+        commitment: full.account_hash,
+        signature: full.signature,
+        signer_pubkey: full.signer_pubkey,
+    }
+}
+
+/// Backing implementation for `lib.blood::verify_account_receipt`.
+priv fn verify_account_receipt_impl(
+    receipt: AccountReceipt,
+    account: Option<codec.StoredAccount>,
+) -> bool {
+    if receipt.version != PROOF_VERSION_V2 {
+        return false
+    }
+    let expected_commitment = compute_account_commitment_v2(receipt.pubkey, receipt.slot, account)
+    if expected_commitment != receipt.commitment {
+        return false
+    }
+    let payload = encode_account_receipt_v2(
+        receipt.pubkey,
+        receipt.slot,
+        expected_commitment,
+        true,
+        false,
+        0,
+        [0u8; 32],
+        [0u8; 32],
+        .None,
+        0,
+    )
+    let payload_hash = hash.sha256(payload.view_of())
+    hash.ed25519_verify(receipt.signer_pubkey, payload_hash, receipt.signature)
+}
+
+// ============================================================================
+// Tier-2 Account Proof V2 JSON Builder (`docs/rpc.md` Sections 5 & 10)
+// ============================================================================
+
+/// Encodes a `u64` as a JSON number if `<= JS_MAX_SAFE_INT` (`2^53 - 1`), or as a canonical
+/// decimal text string when strictly greater (`docs/rpc.md` Section 5).
+pub fn safe_proof_u64_json(n: u64) -> codec.JsonValue {
+    if n > JS_MAX_SAFE_INT {
+        .Str(codec.format_u64(n))
+    } else {
+        .Uint(n)
+    }
+}
+
+/// Parses a JSON `u64` that may be encoded either as a JSON integer or as a canonical decimal string.
+pub fn parse_safe_proof_u64(v: codec.JsonValue) -> Option<u64> {
+    match v {
+        .Uint(u) => .Some(u),
+        .Int(i) => if i >= 0 { .Some(i.to_u64()) } else { .None },
+        .Str(s) => {
+            if s.is_empty() { return .None }
+            if s.len() > 1 && s.byte(0) == '0' { return .None }
+            let acc: u64 = 0
+            for i in 0u64..s.len() {
+                let c = s.byte(i)
+                if c < '0' || c > '9' { return .None }
+                let d = (c - '0').to_u64()
+                let mul_res = try std.u64.checked_mul(acc, 10)
+                let .Ok(m) = mul_res else { return .None }
+                let add_res = try std.u64.checked_add(m, d)
+                let .Ok(next) = add_res else { return .None }
+                acc = next
+            }
+            .Some(acc)
+        }
+        _ => .None,
+    }
+}
+
+/// Exact-state descriptor passed to `prove_account_tier2_json`.
+/// When `known` is `false`, `prove_account_tier2_json` refuses with `ProofError.AccountUnknown`
+/// (HTTP 503) and NEVER signs a "does not exist" receipt (`docs/rpc.md` Section 10).
+pub struct ExactAccountState {
+    pub known: bool
+    /// Exact slot at which the account value (or absence) is known (`X` if touched, `C` if untouched).
+    pub slot: u64
+    /// Slot when the account was last written (clamped to `<= slot`).
+    pub account_slot: u64
+    /// Account contents (`.None` or `lamports == 0` means provably absent/closed at `slot`).
+    pub account: Option<codec.StoredAccount>
+    /// Optional newest transaction at `<= slot` that wrote/referenced this account.
+    pub last_write_sig: Option<codec.Signature>
+    pub last_write_slot: Option<u64>
+}
+
+/// Builds a Tier-2 `FRAUD_PROVABLE_ATTESTATION` V2 account proof JSON payload if the account is known,
+/// or fails with `ProofError.AccountUnknown { pubkey }` (HTTP 503) if uncertain/unknown.
+pub fn prove_account_tier2_json(
+    signer: ProofSigner,
+    pubkey: codec.Key,
+    state: ExactAccountState,
+    proof_store: Option<ShredProofStore>,
+    epoch_bls: Option<EpochBlsSet>,
+    timestamp_ms: u64,
+) -> codec.JsonValue fails { ProofError } {
+    if !state.known {
+        fail ProofError.AccountUnknown { pubkey }
+    }
+    build_tier2_account_proof_json(
+        signer,
+        pubkey,
+        state.account,
+        state.slot,
+        state.account_slot,
+        state.last_write_sig,
+        state.last_write_slot,
+        proof_store,
+        epoch_bls,
+        timestamp_ms,
+    )
+}
+
+/// Builds the complete Tier-2 `FRAUD_PROVABLE_ATTESTATION` V2 JSON object for an exact account read
+/// at `slot`, matching `state/src/proof.rs::build_tier2_account_proof_json` byte-for-byte.
+pub fn build_tier2_account_proof_json(
+    signer: ProofSigner,
+    pubkey: codec.Key,
+    account: Option<codec.StoredAccount>,
+    slot: u64,
+    account_slot_raw: u64,
+    last_write_sig: Option<codec.Signature>,
+    last_write_slot: Option<u64>,
+    proof_store: Option<ShredProofStore>,
+    epoch_bls: Option<EpochBlsSet>,
+    timestamp_ms: u64,
+) -> codec.JsonValue {
+    let clamped_acct_slot = std.num.min(account_slot_raw, slot)
+    let (account_hash, data_sha256) =
+        compute_account_commitment_v2_full(pubkey, slot, account, clamped_acct_slot, true, false)
+
+    // Attach optional Tier-1 L1 block anchor: try `last_write_slot` first, then walk back up to
+    // `MAX_ANCHOR_STEPS_BACK` (32) slots from `slot` (matching `state/src/proof.rs`).
+    let anchor_slot: u64 = 0
+    let anchor_block_id: [u8; 32] = [0u8; 32]
+    let anchor_bank_hash: [u8; 32] = [0u8; 32]
+    let l1_block_anchor: codec.JsonValue = .Null
+
+    if proof_store is .Some(store) {
+        let found_anchor = false
+        if last_write_slot is .Some(lw_slot) {
+            if lw_slot <= slot {
+                if store.get_block_proof(lw_slot) is .Some(rec) {
+                    if (try prove_block_v3(store, lw_slot, "block", epoch_bls)) is .Ok(anchor_json) {
+                        anchor_slot = rec.slot
+                        anchor_block_id = rec.block_id
+                        anchor_bank_hash = rec.bank_hash
+                        l1_block_anchor = move anchor_json
+                        found_anchor = true
+                    }
+                }
+            }
+        }
+        if !found_anchor {
+            let floor = slot.saturating_sub(MAX_ANCHOR_STEPS_BACK)
+            let cur = slot
+            while true {
+                if store.get_block_proof(cur) is .Some(rec) {
+                    if (try prove_block_v3(store, cur, "block", epoch_bls)) is .Ok(anchor_json) {
+                        anchor_slot = rec.slot
+                        anchor_block_id = rec.block_id
+                        anchor_bank_hash = rec.bank_hash
+                        l1_block_anchor = move anchor_json
+                        break
+                    }
+                }
+                if cur == floor {
+                    break
+                }
+                cur -= 1
+            }
+        }
+    }
+
+    let exists = false
+    let lamports: u64 = 0
+    let owner_json: codec.JsonValue = .Null
+    let executable = false
+    let rent_epoch: u64 = 0
+    let space: u64 = 0
+    let account_slot_json: codec.JsonValue = .Null
+    let closed_at_slot: Option<u64> = .None
+
+    match account {
+        .Some(a) => {
+            if a.lamports > 0 {
+                exists = true
+                lamports = a.lamports
+                owner_json = .Str(codec.key_to_base58(a.owner))
+                executable = a.executable
+                rent_epoch = a.rent_epoch
+                space = a.data.len()
+                account_slot_json = .Uint(clamped_acct_slot)
+            } else {
+                closed_at_slot = .Some(clamped_acct_slot)
+            }
+        }
+        .None => {}
+    }
+
+    let data_sha_json: codec.JsonValue = match data_sha256 {
+        .Some(h) => .Str(codec.key_to_base58(codec.Key { bytes: h })),
+        .None => .Null,
+    }
+    let last_write_sig_json: codec.JsonValue = match last_write_sig {
+        .Some(sig) => .Str(codec.sig_to_base58(sig)),
+        .None => .Null,
+    }
+    let last_write_slot_json: codec.JsonValue = match last_write_slot {
+        .Some(s) => .Uint(s),
+        .None => .Null,
+    }
+
+    let receipt_payload = encode_account_receipt_v2(
+        pubkey,
+        slot,
+        account_hash,
+        true,
+        false,
+        anchor_slot,
+        anchor_block_id,
+        anchor_bank_hash,
+        last_write_sig,
+        timestamp_ms,
+    )
+    let (payload_hash, sig) = signer.sign_receipt_v2(receipt_payload.view_of())
+    let sig_verified = hash.ed25519_verify(signer.keypair.pubkey, payload_hash, sig)
+
+    // Build `unverified`, `receipt`, and top-level Tier-2 V2 object in exact `serde_json` alphabetical key order.
+    let unverified: Vec<(str, codec.JsonValue)> = []
+    if closed_at_slot is .Some(cs) {
+        unverified.push(("closedAtSlot", .Uint(cs)))
+    }
+    note_epoch_on_unverified(mut unverified, epoch_bls, slot)
+    unverified.push(("l1BoundaryNote", .Str(L1_BOUNDARY_NOTE)))
+    unverified.push(("lastWriteSlot", move last_write_slot_json))
+    unverified.push(("verifiedByNode", .Bool(sig_verified)))
+
+    let receipt_obj: codec.JsonValue = .Object([
+        ("algorithm", .Str("Ed25519")),
+        ("attestationPubkey", .Str(signer.pubkey_base58())),
+        ("payloadHash", .Str(codec.key_to_base58(codec.Key { bytes: payload_hash }))),
+        ("signature", .Str(codec.sig_to_base58(codec.Signature { bytes: sig }))),
+        ("timestampMs", .Uint(timestamp_ms)),
+        ("version", .Uint(PROOF_VERSION_V2)),
+    ])
+
+    .Object([
+        ("accountHash", .Str(codec.key_to_base58(codec.Key { bytes: account_hash }))),
+        ("accountSlot", move account_slot_json),
+        ("anchorBankHash", .Str(codec.key_to_base58(codec.Key { bytes: anchor_bank_hash }))),
+        ("anchorBlockId", .Str(codec.key_to_base58(codec.Key { bytes: anchor_block_id }))),
+        ("anchorSlot", .Uint(anchor_slot)),
+        ("dataSha256", move data_sha_json),
+        ("executable", .Bool(executable)),
+        ("exists", .Bool(exists)),
+        ("kind", .Str("account")),
+        ("l1BlockAnchor", move l1_block_anchor),
+        ("lamports", safe_proof_u64_json(lamports)),
+        ("lastWriteSig", move last_write_sig_json),
+        ("owner", move owner_json),
+        ("proofVersion", .Uint(PROOF_VERSION_V2)),
+        ("pubkey", .Str(codec.key_to_base58(pubkey))),
+        ("receipt", move receipt_obj),
+        ("rentEpoch", safe_proof_u64_json(rent_epoch)),
+        ("slot", .Uint(slot)),
+        ("space", .Uint(space)),
+        ("stale", .Bool(false)),
+        ("sure", .Bool(true)),
+        ("tier", .Str(PROOF_TIER_ATTESTATION)),
+        ("unverified", .Object(move unverified)),
+    ])
+}
+
+// ============================================================================
+// Independent Fail-Closed Tier-2 V2 Account Proof Verifier
+// ============================================================================
+
+priv fn is_allowed_account_key(k: str) -> bool {
+    k == "proofVersion" || k == "tier" || k == "kind" || k == "pubkey"
+        || k == "slot" || k == "exists" || k == "lamports" || k == "owner"
+        || k == "executable" || k == "rentEpoch" || k == "space"
+        || k == "dataSha256" || k == "accountSlot" || k == "sure"
+        || k == "stale" || k == "accountHash" || k == "anchorSlot"
+        || k == "anchorBlockId" || k == "anchorBankHash" || k == "lastWriteSig"
+        || k == "l1BlockAnchor" || k == "receipt"
+        || k == "epochValidatorSetRoot" || k == "epochInclusionProof"
+        || k == "unverified"
+}
+
+priv fn is_allowed_receipt_key(k: str) -> bool {
+    k == "version" || k == "algorithm" || k == "attestationPubkey"
+        || k == "payloadHash" || k == "signature" || k == "timestampMs"
+}
+
+/// Independently verifies a Tier-2 `FRAUD_PROVABLE_ATTESTATION` V2 account proof JSON payload:
+/// - Rejects unknown unsigned top-level or receipt fields.
+/// - Rebuilds `BLOOD_ACCOUNT_STATE_V2` from user-visible JSON fields (`lamports`/`rentEpoch` parsed
+///   as either JSON integer or canonical decimal string) and asserts equality with `accountHash`.
+/// - Rebuilds `BLOOD_PROOF_RECEIPT_V2`, hashes with SHA-256, asserts equality with `receipt.payloadHash`,
+///   and verifies the Ed25519 signature over the REBUILT digest.
+/// - Enforces fail-closed attestation authority pinning (`trusted_attestation_pubkeys`).
+/// - If `l1BlockAnchor` is present (non-null), verifies it via `verify_block_proof_v3` and checks
+///   that `anchorSlot` and `anchorBlockId` match the verified anchor!
+pub fn verify_tier2_account_proof_json(
+    proof_json: codec.JsonValue,
+    expected_pubkey: Option<codec.Key>,
+    trusted_attestation_pubkeys: Option<Vec<codec.Key>>,
+    trusted_leaders: Option<Vec<codec.Key>>,
+    allow_untrusted: bool,
+) -> ProofVerificationResult {
+    let .Object(top_fields) = proof_json else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Account proof must be a JSON object")
+    }
+    for i in 0u64..top_fields.len() {
+        if !is_allowed_account_key(top_fields[i].0) {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "UNKNOWN_UNSIGNED_FIELD")
+        }
+    }
+
+    let ver_ok = match proof_json.get_field_view("proofVersion") {
+        .Some(v) => v.as_u64() == .Some(PROOF_VERSION_V2),
+        .None => false,
+    }
+    if !ver_ok {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Expected proofVersion 2")
+    }
+    let tier_ok = match proof_json.get_field_view("tier") {
+        .Some(v) => v.as_str() == .Some(PROOF_TIER_ATTESTATION),
+        .None => false,
+    }
+    if !tier_ok {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Invalid Tier-2 tier label")
+    }
+
+    let .Some(pubkey_bytes) = json_get_key32(proof_json, "pubkey") else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing or invalid pubkey")
+    }
+    if expected_pubkey is .Some(want) {
+        if want.bytes != pubkey_bytes {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "NOT_THE_ANSWER: pubkey mismatch")
+        }
+    }
+    let .Some(slot_v) = proof_json.get_field_view("slot") else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing slot")
+    }
+    let .Some(slot) = slot_v.as_u64() else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Invalid slot")
+    }
+    let .Some(exists_v) = proof_json.get_field_view("exists") else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing exists")
+    }
+    let .Some(exists) = exists_v.as_bool() else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Invalid exists")
+    }
+    let .Some(sure_v) = proof_json.get_field_view("sure") else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing sure")
+    }
+    let .Some(sure) = sure_v.as_bool() else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Invalid sure")
+    }
+    let .Some(stale_v) = proof_json.get_field_view("stale") else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing stale")
+    }
+    let .Some(stale) = stale_v.as_bool() else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Invalid stale")
+    }
+    let .Some(claimed_account_hash) = json_get_key32(proof_json, "accountHash") else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing or invalid accountHash")
+    }
+
+    // 1. Rebuild `BLOOD_ACCOUNT_STATE_V2` directly from JSON fields.
+    let h = std.crypto.Sha256.new()
+    h.update(ACCOUNT_STATE_V2_PREFIX)
+    h.update(pubkey_bytes)
+    let eff_le: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut eff_le, 0, slot)
+    h.update(eff_le)
+
+    if exists {
+        let .Some(as_v) = proof_json.get_field_view("accountSlot") else {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing accountSlot for existing account")
+        }
+        let .Some(acct_slot) = as_v.as_u64() else {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Invalid accountSlot")
+        }
+        let .Some(lamp_v) = proof_json.get_field_view("lamports") else {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing lamports")
+        }
+        let .Some(lamports) = parse_safe_proof_u64(lamp_v) else {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Invalid lamports")
+        }
+        if lamports == 0 {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Existing account must have lamports > 0")
+        }
+        let .Some(owner) = json_get_key32(proof_json, "owner") else {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing or invalid owner")
+        }
+        let .Some(exec_v) = proof_json.get_field_view("executable") else {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing executable")
+        }
+        let .Some(executable) = exec_v.as_bool() else {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Invalid executable")
+        }
+        let .Some(rent_v) = proof_json.get_field_view("rentEpoch") else {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing rentEpoch")
+        }
+        let .Some(rent_epoch) = parse_safe_proof_u64(rent_v) else {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Invalid rentEpoch")
+        }
+        let .Some(space_v) = proof_json.get_field_view("space") else {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing space")
+        }
+        let .Some(space) = space_v.as_u64() else {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Invalid space")
+        }
+        let .Some(data_sha) = json_get_key32(proof_json, "dataSha256") else {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing or invalid dataSha256")
+        }
+        if space == 0 && data_sha != hash.sha256([]) {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "space=0 requires dataSha256 == SHA-256(empty)")
+        }
+
+        let one_b: [u8; 1] = [1u8]
+        h.update(one_b)
+        let b8: [u8; 8] = [0u8; 8]
+        std.bytes.store_u64_le_slice(mut b8, 0, acct_slot)
+        h.update(b8)
+        std.bytes.store_u64_le_slice(mut b8, 0, lamports)
+        h.update(b8)
+        h.update(owner)
+        let ex_b: [u8; 1] = [if executable { 1u8 } else { 0u8 }]
+        h.update(ex_b)
+        std.bytes.store_u64_le_slice(mut b8, 0, rent_epoch)
+        h.update(b8)
+        std.bytes.store_u64_le_slice(mut b8, 0, space)
+        h.update(b8)
+        h.update(data_sha)
+    } else {
+        // When `exists == false`, every user-visible account field MUST be canonical zero/null
+        // so an attacker cannot forge visible fields on a signed non-existent account receipt.
+        let .Some(lamp_v) = proof_json.get_field_view("lamports") else {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing lamports")
+        }
+        if parse_safe_proof_u64(lamp_v) != .Some(0) {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "exists=false requires lamports == 0")
+        }
+        if proof_json.get_field_view("owner") is .Some(ov) && !ov.is_null() {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "exists=false requires owner == null")
+        }
+        let .Some(exec_v) = proof_json.get_field_view("executable") else {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing executable")
+        }
+        if exec_v.as_bool() != .Some(false) {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "exists=false requires executable == false")
+        }
+        let .Some(rent_v) = proof_json.get_field_view("rentEpoch") else {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing rentEpoch")
+        }
+        if parse_safe_proof_u64(rent_v) != .Some(0) {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "exists=false requires rentEpoch == 0")
+        }
+        let .Some(space_v) = proof_json.get_field_view("space") else {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing space")
+        }
+        if space_v.as_u64() != .Some(0) {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "exists=false requires space == 0")
+        }
+        if proof_json.get_field_view("dataSha256") is .Some(dv) && !dv.is_null() {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "exists=false requires dataSha256 == null")
+        }
+        if proof_json.get_field_view("accountSlot") is .Some(asv) && !asv.is_null() {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "exists=false requires accountSlot == null")
+        }
+        let zero_b: [u8; 1] = [0u8]
+        h.update(zero_b)
+    }
+    let flags_b: [u8; 2] = [if sure { 1u8 } else { 0u8 }, if stale { 1u8 } else { 0u8 }]
+    h.update(flags_b)
+    let rebuilt_account_hash = h.finish()
+    if rebuilt_account_hash != claimed_account_hash {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Rebuilt BLOOD_ACCOUNT_STATE_V2 hash diverged from accountHash")
+    }
+
+    // 2. Parse receipt & rebuild `BLOOD_PROOF_RECEIPT_V2`.
+    let .Some(anchor_slot_v) = proof_json.get_field_view("anchorSlot") else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing anchorSlot")
+    }
+    let .Some(anchor_slot) = anchor_slot_v.as_u64() else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Invalid anchorSlot")
+    }
+    let .Some(anchor_block_id) = json_get_key32(proof_json, "anchorBlockId") else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing or invalid anchorBlockId")
+    }
+    let .Some(anchor_bank_hash) = json_get_key32(proof_json, "anchorBankHash") else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing or invalid anchorBankHash")
+    }
+
+    let last_write_sig: Option<codec.Signature> = match proof_json.get_field_view("lastWriteSig") {
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                let .Some(s) = v.as_str() else {
+                    return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Invalid lastWriteSig")
+                }
+                let sg = try codec.sig_from_base58(s)
+                let .Ok(sig) = sg else {
+                    return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Invalid base58 in lastWriteSig")
+                }
+                .Some(sig)
+            }
+        }
+        .None => .None,
+    }
+
+    let .Some(receipt_val) = proof_json.get_field_view("receipt") else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing receipt object")
+    }
+    let .Object(r_fields) = receipt_val else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "receipt must be an object")
+    }
+    for i in 0u64..r_fields.len() {
+        if !is_allowed_receipt_key(r_fields[i].0) {
+            return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "UNKNOWN_UNSIGNED_FIELD in receipt")
+        }
+    }
+    let r_ver_ok = match receipt_val.get_field_view("version") {
+        .Some(v) => v.as_u64() == .Some(PROOF_VERSION_V2),
+        .None => false,
+    }
+    let r_alg_ok = match receipt_val.get_field_view("algorithm") {
+        .Some(v) => v.as_str() == .Some("Ed25519"),
+        .None => false,
+    }
+    if !r_ver_ok || !r_alg_ok {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Invalid receipt version or algorithm")
+    }
+    let .Some(att_pk) = json_get_key32(receipt_val, "attestationPubkey") else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing or invalid receipt.attestationPubkey")
+    }
+    let .Some(claimed_payload_hash) = json_get_key32(receipt_val, "payloadHash") else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing or invalid receipt.payloadHash")
+    }
+    let .Some(sig_bytes) = json_get_sig64(receipt_val, "signature") else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing or invalid receipt.signature")
+    }
+    let .Some(ts_v) = receipt_val.get_field_view("timestampMs") else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Missing receipt.timestampMs")
+    }
+    let .Some(ts_ms) = ts_v.as_u64() else {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Invalid receipt.timestampMs")
+    }
+
+    let rebuilt_payload = encode_account_receipt_v2(
+        codec.Key { bytes: pubkey_bytes },
+        slot,
+        rebuilt_account_hash,
+        sure,
+        stale,
+        anchor_slot,
+        anchor_block_id,
+        anchor_bank_hash,
+        last_write_sig,
+        ts_ms,
+    )
+    let rebuilt_digest = hash.sha256(rebuilt_payload.view_of())
+    if rebuilt_digest != claimed_payload_hash {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Rebuilt BLOOD_PROOF_RECEIPT_V2 digest diverged from payloadHash")
+    }
+    if !hash.ed25519_verify(att_pk, rebuilt_digest, sig_bytes) {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "Receipt Ed25519 signature verification failed")
+    }
+
+    // 3. Fail-closed attestation pubkey pinning.
+    let trust_level: str = match trusted_attestation_pubkeys {
+        .Some(pins) => {
+            let matched = false
+            for i in 0u64..pins.len() {
+                if pins[i].bytes == att_pk {
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "UNTRUSTED_SIGNER: attestationPubkey not pinned")
+            }
+            "trusted_pinned"
+        }
+        .None => {
+            if !allow_untrusted {
+                return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "UNTRUSTED_SIGNER: no trustedAttestationPubkeys pin provided")
+            }
+            "untrusted_self_signed"
+        }
+    }
+
+    // 4. Optional embedded Tier-1 L1 block anchor verification (mandatory when `anchorSlot > 0`).
+    let anchor_opt = proof_json.get_field_view("l1BlockAnchor")
+    let has_anchor = match anchor_opt {
+        .Some(v) => !v.is_null(),
+        .None => false,
+    }
+    if anchor_slot > 0 && !has_anchor {
+        return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "MISSING_L1_BLOCK_ANCHOR: anchorSlot > 0 requires non-null l1BlockAnchor")
+    }
+    if anchor_opt is .Some(anchor_v) {
+        if !anchor_v.is_null() {
+            let anchor_res = verify_block_proof_v3(anchor_v, trusted_leaders, allow_untrusted)
+            if !anchor_res.valid {
+                return verify_fail(
+                    PROOF_TIER_ATTESTATION,
+                    anchor_res.trust_level,
+                    anchor_res.error ?? "Embedded l1BlockAnchor failed verification",
+                )
+            }
+            let anchor_slot_match = match anchor_v.get_field_view("slot") {
+                .Some(v) => v.as_u64() == .Some(anchor_slot),
+                .None => false,
+            }
+            let anchor_id_match = json_get_key32(anchor_v, "blockId") == .Some(anchor_block_id)
+            if !anchor_slot_match || !anchor_id_match {
+                return verify_fail(PROOF_TIER_ATTESTATION, "untrusted_rejected", "l1BlockAnchor conflicts with signed anchorSlot/anchorBlockId")
+            }
+            if anchor_res.trust_level != "trusted_pinned" {
+                trust_level = anchor_res.trust_level
+            }
+        }
+    }
+
+    verify_ok(PROOF_TIER_ATTESTATION, trust_level)
+}

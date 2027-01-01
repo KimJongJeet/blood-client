@@ -1,0 +1,1330 @@
+/// Unit tests for `bank`: manifest parsing, VersionedEpochStakes checksums,
+/// AccountsLtHash extraction & BLAKE3 vectors, BBLS v1 codec & SIMD-0357 ordering,
+/// status_cache decoding & Solana TransactionError JSON parity, epoch/inflation math, and hostile inputs.
+namespace bank
+
+priv fn make_key(tag: u8, id: u8) -> codec.Key {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0] = tag
+    bytes[1] = id
+    bytes[31] = tag ^ id ^ 0x5au8
+    codec.Key { bytes }
+}
+
+priv fn make_bls(base: u8) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0..48 {
+        out[i] = std.u8.wrapping_add(base, i.to_u8())
+    }
+    out
+}
+
+priv fn make_noise(len: u64, seed: u64) -> Vec<u8> {
+    let state = seed
+    let out = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 6_364_136_223_846_793_005), 1_442_695_040_888_963_407)
+        out.push_byte((state >> 56).to_u8())
+    }
+    out.into_vec()
+}
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn mainnet_schedule() -> EpochSchedule {
+    EpochSchedule {
+        slots_per_epoch: 432_000,
+        leader_schedule_slot_offset: 432_000,
+        warmup: false,
+        first_normal_epoch: 0,
+        first_normal_slot: 0,
+    }
+}
+
+priv fn mainnet_inflation() -> InflationGovernor {
+    InflationGovernor {
+        initial: 0.08,
+        terminal: 0.015,
+        taper: 0.15,
+        foundation: 0.05,
+        foundation_term: 7.0,
+    }
+}
+
+priv fn build_synthetic_header(
+    slot: u64,
+    parent_slot: u64,
+    epoch: u64,
+    block_height: u64,
+    capitalization: u64,
+    slots_per_year: f64,
+    include_accounts_data_len: bool,
+    include_fee_calculator: bool,
+    corrupt_rent_schedule: bool,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    // 1. BlockhashQueue
+    out.push_u64_le(300)
+    out.push_byte(1u8)
+    out.push_bytes([0xabu8; 32])
+    out.push_u64_le(2)
+    for i in 0..2 {
+        let h: [u8; 32] = [0x10u8 + i.to_u8(); 32]
+        out.push_bytes(h)
+        out.push_u64_le(5_000)
+        out.push_u64_le(299 + i)
+        out.push_u64_le(1_770_000_000_000)
+    }
+    out.push_u64_le(300)
+    // 2. Ancestors
+    out.push_u64_le(2)
+    out.push_u64_le(parent_slot)
+    out.push_u64_le(1)
+    out.push_u64_le(slot)
+    out.push_u64_le(0)
+    // 3. hash, parent_hash, parent_slot
+    out.push_bytes([0x22u8; 32])
+    out.push_bytes([0x33u8; 32])
+    out.push_u64_le(parent_slot)
+    // 4. HardForks
+    out.push_u64_le(1)
+    out.push_u64_le(53_180_900)
+    out.push_u64_le(1)
+    // 5. counters
+    out.push_u64_le(450_000_000_000)
+    out.push_u64_le(slot * 64)
+    out.push_u64_le(1_234)
+    out.push_u64_le(capitalization)
+    out.push_u64_le((slot + 1) * 64)
+    // 6. timing
+    out.push_byte(1u8)
+    out.push_u64_le(12_500)
+    out.push_u64_le(64)
+    out.push_u64_le(400_000_000)
+    out.push_u64_le(0)
+    out.push_u64_le(1_584_368_940)
+    out.push_u64_le(std.f64.to_bits(slots_per_year))
+    // 7. optional accounts_data_len + slot, epoch, block_height, collector
+    if include_accounts_data_len {
+        out.push_u64_le(120_000_000_000)
+    }
+    out.push_u64_le(slot)
+    out.push_u64_le(epoch)
+    out.push_u64_le(block_height)
+    out.push_bytes([0x44u8; 32])
+    out.push_u64_le(150_000)
+    // 8. optional FeeCalculator + FeeRateGovernor + collected_rent
+    if include_fee_calculator {
+        out.push_u64_le(5_000)
+    }
+    out.push_u64_le(5_000)
+    out.push_u64_le(10_000)
+    out.push_u64_le(20_000)
+    out.push_u64_le(5_000)
+    out.push_u64_le(100_000)
+    out.push_byte(50u8)
+    out.push_u64_le(0)
+    // 9. RentCollector
+    out.push_u64_le(epoch)
+    let rc_spe: u64 = if corrupt_rent_schedule { 999_999 } else { 432_000 }
+    out.push_u64_le(rc_spe)
+    out.push_u64_le(rc_spe)
+    out.push_byte(0u8)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    out.push_u64_le(std.f64.to_bits(slots_per_year))
+    out.push_u64_le(3_480)
+    out.push_u64_le(std.f64.to_bits(2.0))
+    out.push_byte(50u8)
+    // 10. Bank.epoch_schedule
+    out.push_u64_le(432_000)
+    out.push_u64_le(432_000)
+    out.push_byte(0u8)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    // 11. Inflation (6 * f64)
+    out.push_u64_le(std.f64.to_bits(0.08))
+    out.push_u64_le(std.f64.to_bits(0.015))
+    out.push_u64_le(std.f64.to_bits(0.15))
+    out.push_u64_le(std.f64.to_bits(0.0))
+    out.push_u64_le(std.f64.to_bits(0.0))
+    out.push_u64_le(std.f64.to_bits(0.0))
+    out.push_bytes([0u8; 64])
+    out.into_vec()
+}
+
+priv fn build_custom_epoch_map(
+    epochs: [u64],
+    stake_delegations_count: u64,
+    delegation_stride: u64,
+    total_stake_bump: u64,
+    node_stake_bump: u64,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_u64_le(epochs.len())
+    let vote_prog: [u8; 32] = [
+        7, 97, 72, 29, 53, 116, 116, 187, 124, 77, 118, 36, 235, 211, 189, 179,
+        216, 53, 94, 115, 209, 16, 67, 252, 13, 163, 83, 128, 0, 0, 0, 0,
+    ]
+
+    for ei in 0..epochs.len() {
+        let ep = epochs[ei]
+        let delta = std.u64.saturating_sub(ep, 1125) * 1_000_000_000
+        let node_multi = make_key(0x20, 1)
+        let node_tie_a = make_key(0x30, 1)
+        let node_tie_b = make_key(0x30, 2)
+        let node_zero = make_key(0x40, 9)
+
+        let v1_pk = make_key(0xa1, 2)
+        let v1_stake = 50_000_000_000 + delta
+        let v2_pk = make_key(0xa1, 1)
+        let v2_stake: u64 = 30_000_000_000
+        let v3_pk = make_key(0xb1, 2)
+        let v3_stake: u64 = 40_000_000_000
+        let v4_pk = make_key(0xb1, 1)
+        let v4_stake: u64 = 40_000_000_000
+        let v5_pk = make_key(0xc0, 9)
+        let v5_stake: u64 = 0
+
+        let sum_stake = v1_stake + v2_stake + v3_stake + v4_stake
+
+        out.push_u64_le(ep)
+        out.push_u32_le(0u32) // Current
+        out.push_u64_le(5)    // 5 vote accounts including 1 zero-stake
+
+        // Entry 1: V4 with BLS key
+        out.push_bytes(v1_pk.bytes)
+        out.push_u64_le(v1_stake)
+        out.push_u64_le(27_074_400)
+        out.push_u64_le(256)
+        out.push_u32_le(3u32) // VoteStateV4
+        out.push_bytes(node_multi.bytes)
+        for _ in 36..144 { out.push_byte(0xaau8) }
+        out.push_byte(1u8) // Option::Some
+        out.push_bytes(make_bls(0xa0))
+        for _ in 193..256 { out.push_byte(0xaau8) }
+        out.push_bytes(vote_prog)
+        out.push_byte(0u8)
+        out.push_u64_le(std.u64.MAX)
+
+        // Entry 2: V3 without BLS key (second vote account on node_multi)
+        out.push_bytes(v2_pk.bytes)
+        out.push_u64_le(v2_stake)
+        out.push_u64_le(27_074_400)
+        out.push_u64_le(256)
+        out.push_u32_le(2u32) // VoteStateV3
+        out.push_bytes(node_multi.bytes)
+        for _ in 36..256 { out.push_byte(0xbbu8) }
+        out.push_bytes(vote_prog)
+        out.push_byte(0u8)
+        out.push_u64_le(std.u64.MAX)
+
+        // Entry 3: tie-break pair B
+        out.push_bytes(v3_pk.bytes)
+        out.push_u64_le(v3_stake)
+        out.push_u64_le(27_074_400)
+        out.push_u64_le(64)
+        out.push_u32_le(4u32)
+        out.push_bytes(node_tie_b.bytes)
+        for _ in 36..64 { out.push_byte(0xccu8) }
+        out.push_bytes(vote_prog)
+        out.push_byte(0u8)
+        out.push_u64_le(std.u64.MAX)
+
+        // Entry 4: tie-break pair A
+        out.push_bytes(v4_pk.bytes)
+        out.push_u64_le(v4_stake)
+        out.push_u64_le(27_074_400)
+        out.push_u64_le(64)
+        out.push_u32_le(1u32)
+        out.push_bytes(node_tie_a.bytes)
+        for _ in 36..64 { out.push_byte(0xddu8) }
+        out.push_bytes(vote_prog)
+        out.push_byte(0u8)
+        out.push_u64_le(std.u64.MAX)
+
+        // Entry 5: zero-stake account (must be filtered out)
+        out.push_bytes(v5_pk.bytes)
+        out.push_u64_le(v5_stake)
+        out.push_u64_le(27_074_400)
+        out.push_u64_le(64)
+        out.push_u32_le(2u32)
+        out.push_bytes(node_zero.bytes)
+        for _ in 36..64 { out.push_byte(0xeeu8) }
+        out.push_bytes(vote_prog)
+        out.push_byte(0u8)
+        out.push_u64_le(std.u64.MAX)
+
+        // stake_delegations
+        out.push_u64_le(stake_delegations_count)
+        for di in 0..stake_delegations_count {
+            let fill = 0x33u8 ^ di.to_u8()
+            for _ in 0..delegation_stride { out.push_byte(fill) }
+        }
+
+        // unused, stakes_epoch, stake_history (2 entries = 64B)
+        out.push_u64_le(0)
+        out.push_u64_le(std.u64.saturating_sub(ep, 2))
+        out.push_u64_le(2)
+        for hi in 0..2 {
+            out.push_u64_le(std.u64.saturating_sub(ep, hi))
+            out.push_u64_le(sum_stake)
+            out.push_u64_le(1_000_000)
+            out.push_u64_le(500_000)
+        }
+
+        // total_stake (Checksum #1)
+        out.push_u64_le(sum_stake + total_stake_bump)
+
+        // node_id_to_vote_accounts (4 nodes, Checksum #2)
+        out.push_u64_le(4)
+        // node_multi -> [v1, v2]
+        out.push_bytes(node_multi.bytes)
+        out.push_u64_le(2)
+        out.push_bytes(v1_pk.bytes)
+        out.push_bytes(v2_pk.bytes)
+        out.push_u64_le(v1_stake + v2_stake + node_stake_bump)
+        // node_tie_b -> [v3]
+        out.push_bytes(node_tie_b.bytes)
+        out.push_u64_le(1)
+        out.push_bytes(v3_pk.bytes)
+        out.push_u64_le(v3_stake)
+        // node_tie_a -> [v4]
+        out.push_bytes(node_tie_a.bytes)
+        out.push_u64_le(1)
+        out.push_bytes(v4_pk.bytes)
+        out.push_u64_le(v4_stake)
+        // node_zero -> [v5]
+        out.push_bytes(node_zero.bytes)
+        out.push_u64_le(1)
+        out.push_bytes(v5_pk.bytes)
+        out.push_u64_le(0)
+
+        // epoch_authorized_voters (5 entries)
+        out.push_u64_le(5)
+        out.push_bytes(v1_pk.bytes)
+        out.push_bytes(node_multi.bytes)
+        out.push_bytes(v2_pk.bytes)
+        out.push_bytes(node_multi.bytes)
+        out.push_bytes(v3_pk.bytes)
+        out.push_bytes(node_tie_b.bytes)
+        out.push_bytes(v4_pk.bytes)
+        out.push_bytes(node_tie_a.bytes)
+        out.push_bytes(v5_pk.bytes)
+        out.push_bytes(node_zero.bytes)
+    }
+    out.into_vec()
+}
+
+priv fn push_status_delta(
+    mut out: std.bytes.Bytes,
+    slot: u64,
+    is_root: bool,
+    blockhash: codec.Key,
+    status_index: u64,
+    entries: [([u8; 20], Option<Vec<u8>>)],
+) {
+    out.push_u64_le(slot)
+    out.push_byte(if is_root { 1u8 } else { 0u8 })
+    out.push_u64_le(1)
+    out.push_bytes(blockhash.bytes)
+    out.push_u64_le(status_index)
+    out.push_u64_le(entries.len())
+    for i in 0..entries.len() {
+        out.push_bytes(entries[i].0)
+        if entries[i].1 is .Some(err_bytes) {
+            out.push_u32_le(1u32)
+            out.push_bytes(err_bytes.view_of())
+        } else {
+            out.push_u32_le(0u32)
+        }
+    }
+}
+
+test "bank interface skeleton compiles" {
+    let m = BankManifest.empty()
+    assert m.lamports_per_signature == 5_000
+    assert m.epoch_schedule.slots_per_epoch == 432_000
+}
+
+test "encode_test_manifest and parse_manifest full roundtrip" {
+    let limbs: [u16; 1024] = [0u16; 1024]
+    for i in 0..1024 {
+        limbs[i] = (i * 37 + 13).to_u16()
+    }
+    let lt = hash.LtHash { limbs }
+
+    let bls_v4 = make_bls(0x42)
+    let ep_votes: Vec<EpochVoteStake> = [
+        EpochVoteStake {
+            vote_pubkey: make_key(0xa1, 2),
+            node_pubkey: make_key(0x20, 1),
+            stake: 80_000_000_000,
+            bls_pubkey: .Some(bls_v4),
+        },
+        EpochVoteStake {
+            vote_pubkey: make_key(0xb1, 1),
+            node_pubkey: make_key(0x30, 1),
+            stake: 50_000_000_000,
+            bls_pubkey: .None,
+        },
+    ]
+
+    let orig = BankManifest {
+        slot: 487_728_100,
+        parent_slot: 487_728_099,
+        epoch: 1_129,
+        block_height: 465_720_000,
+        blockhash: make_key(0xaa, 1),
+        parent_bank_hash: make_key(0xbb, 2),
+        capitalization: 640_158_366_309_134_576,
+        transaction_count: 573_586_551_841,
+        lamports_per_signature: 5_000,
+        epoch_schedule: mainnet_schedule(),
+        inflation: mainnet_inflation(),
+        accounts_lthash: .Some(lt.clone()),
+        epoch_stakes: [(1_129, move ep_votes)],
+    }
+
+    let raw = encode_test_manifest(orig)
+    let parsed = parse_manifest(raw.view_of())?
+
+    assert parsed.slot == 487_728_100
+    assert parsed.parent_slot == 487_728_099
+    assert parsed.epoch == 1_129
+    assert parsed.block_height == 465_720_000
+    assert parsed.blockhash == make_key(0xaa, 1)
+    assert parsed.parent_bank_hash == make_key(0xbb, 2)
+    assert parsed.capitalization == 640_158_366_309_134_576
+    assert parsed.transaction_count == 573_586_551_841
+    assert parsed.lamports_per_signature == 5_000
+    assert parsed.epoch_schedule == mainnet_schedule()
+    assert approx_eq(parsed.inflation.initial, 0.08, 1e-12)
+    assert approx_eq(parsed.inflation.terminal, 0.015, 1e-12)
+    assert approx_eq(parsed.inflation.taper, 0.15, 1e-12)
+    assert approx_eq(parsed.inflation.foundation, 0.05, 1e-12)
+    assert approx_eq(parsed.inflation.foundation_term, 7.0, 1e-12)
+
+    let .Some(parsed_lt) = parsed.accounts_lthash else { assert false; return }
+    assert parsed_lt == lt
+
+    assert parsed.epoch_stakes.len() == 1
+    assert parsed.epoch_stakes[0].0 == 1_129
+    assert parsed.epoch_stakes[0].1.len() == 2
+    assert parsed.epoch_stakes[0].1[0].vote_pubkey == make_key(0xa1, 2)
+    assert parsed.epoch_stakes[0].1[0].stake == 80_000_000_000
+    assert parsed.epoch_stakes[0].1[0].bls_pubkey == .Some(bls_v4)
+    assert parsed.epoch_stakes[0].1[1].vote_pubkey == make_key(0xb1, 1)
+    assert parsed.epoch_stakes[0].1[1].stake == 50_000_000_000
+    assert parsed.epoch_stakes[0].1[1].bls_pubkey == .None
+}
+
+test "encode_test_manifest roundtrips epoch 0 and empty stakes with lthash" {
+    let limbs: [u16; 1024] = [0u16; 1024]
+    limbs[0] = 42u16
+    limbs[1023] = 999u16
+    let lt = hash.LtHash { limbs }
+
+    // 1. Empty stakes + AccountsLtHash
+    let m1 = BankManifest {
+        slot: 50,
+        parent_slot: 49,
+        epoch: 0,
+        block_height: 50,
+        blockhash: make_key(0x55, 5),
+        parent_bank_hash: make_key(0x66, 6),
+        capitalization: 1_000_000_000,
+        transaction_count: 123,
+        lamports_per_signature: 10_000,
+        epoch_schedule: mainnet_schedule(),
+        inflation: mainnet_inflation(),
+        accounts_lthash: .Some(lt.clone()),
+        epoch_stakes: [],
+    }
+    let p1 = parse_manifest(encode_test_manifest(m1).view_of())?
+    assert p1.slot == 50
+    assert p1.epoch == 0
+    assert p1.lamports_per_signature == 10_000
+    assert p1.epoch_stakes.is_empty()
+    assert p1.accounts_lthash == .Some(lt)
+
+    // 2. Epoch 0 stakes roundtrip
+    let ep0_votes: Vec<EpochVoteStake> = [
+        EpochVoteStake {
+            vote_pubkey: make_key(0x11, 1),
+            node_pubkey: make_key(0x22, 1),
+            stake: 1_000_000,
+            bls_pubkey: .None,
+        },
+    ]
+    let m2 = BankManifest {
+        slot: 50,
+        parent_slot: 49,
+        epoch: 0,
+        block_height: 50,
+        blockhash: codec.Key.zero(),
+        parent_bank_hash: make_key(0x66, 6),
+        capitalization: 1_000_000_000,
+        transaction_count: 123,
+        lamports_per_signature: 5_000,
+        epoch_schedule: mainnet_schedule(),
+        inflation: mainnet_inflation(),
+        accounts_lthash: .None,
+        epoch_stakes: [(0, move ep0_votes)],
+    }
+    let p2 = parse_manifest(encode_test_manifest(m2).view_of())?
+    assert p2.blockhash == codec.Key.zero()
+    assert p2.accounts_lthash == .None
+    assert p2.epoch_stakes.len() == 1
+    assert p2.epoch_stakes[0].0 == 0
+    assert p2.epoch_stakes[0].1[0].stake == 1_000_000
+}
+
+test "parse_manifest_header supports all Agave layout variants and rejects corrupt headers" {
+    let cap: u64 = 640_100_000_000_000_000
+    let spy: f64 = 78_892_314.9839999973773956
+
+    // All 4 combinations of (accounts_data_len, fee_calculator)
+    let combos: [(bool, bool); 4] = [(true, true), (true, false), (false, true), (false, false)]
+    for ci in 0..4 {
+        let raw = build_synthetic_header(467_000_000, 466_999_999, 1_081, 445_000_000, cap, spy, combos[ci].0, combos[ci].1, false)
+        let hdr = parse_manifest_header(raw.view_of(), .Some(467_000_000))?
+        assert hdr.slot == 467_000_000
+        assert hdr.parent_slot == 466_999_999
+        assert hdr.epoch == 1_081
+        assert hdr.block_height == 445_000_000
+        assert hdr.transaction_count == 450_000_000_000
+        assert hdr.capitalization == cap
+        assert approx_eq(hdr.slots_per_year, spy, 1e-6)
+        assert approx_eq(hdr.inflation.initial, 0.08, 1e-12)
+        assert approx_eq(hdr.inflation.terminal, 0.015, 1e-12)
+        assert approx_eq(hdr.inflation.taper, 0.15, 1e-12)
+    }
+
+    // Mismatched expected_slot must fail closed
+    let good = build_synthetic_header(467_000_000, 466_999_999, 1_081, 445_000_000, cap, spy, true, true, false)
+    assert (try parse_manifest_header(good.view_of(), .Some(467_000_123))).is_err()
+
+    // Corrupt RentCollector.epoch_schedule mismatch must fail closed
+    let corrupt_rc = build_synthetic_header(467_000_000, 466_999_999, 1_081, 445_000_000, cap, spy, true, true, true)
+    assert (try parse_manifest_header(corrupt_rc.view_of(), .Some(467_000_000))).is_err()
+
+    // Zero capitalization must fail closed
+    let zero_cap = build_synthetic_header(467_000_000, 466_999_999, 1_081, 445_000_000, 0, spy, true, true, false)
+    assert (try parse_manifest_header(zero_cap.view_of(), .Some(467_000_000))).is_err()
+
+    // parent_slot >= slot must fail closed
+    let bad_parent = build_synthetic_header(467_000_000, 467_000_000, 1_081, 445_000_000, cap, spy, true, true, false)
+    assert (try parse_manifest_header(bad_parent.view_of(), .Some(467_000_000))).is_err()
+}
+
+test "parse_manifest accepts Agave 2.x/3.x zeroed RentCollector and resolves epoch from slot" {
+    let slot: u64 = 487_754_720
+    let parent_slot: u64 = 487_754_719
+    let cap: u64 = 640_158_366_309_134_576
+    let spy: f64 = 157_784_629.968
+
+    let buf = std.bytes.Bytes.with_capacity(512)
+    buf.push_u64_le(483_191_854) // last_hash_index
+    buf.push_byte(0u8)           // last_hash = None
+    buf.push_u64_le(0)           // ages len = 0
+    buf.push_u64_le(300)         // max_age
+    buf.push_u64_le(0)           // ancestors len = 0
+    buf.push_bytes([0x11u8; 64]) // hash + parent_hash
+    buf.push_u64_le(parent_slot)
+    buf.push_u64_le(0)           // hard_forks len = 0
+    buf.push_u64_le(573_586_551_841)
+    buf.push_u64_le(31_216_302_144)
+    buf.push_u64_le(482)
+    buf.push_u64_le(cap)
+    buf.push_u64_le(31_216_302_144)
+    buf.push_byte(0u8)           // hashes_per_tick = None
+    buf.push_u64_le(64)
+    buf.push_u64_le(200_000_000) // ns_per_slot lo (200ms)
+    buf.push_u64_le(0)           // ns_per_slot hi
+    buf.push_u64_le(1_584_368_940)
+    buf.push_u64_le(std.f64.to_bits(spy))
+    buf.push_u64_le(360_077_308_673)
+    buf.push_u64_le(slot)
+    buf.push_u64_le(0)           // deprecated zeroed epoch
+    buf.push_u64_le(465_753_600)
+    buf.push_bytes([0x22u8; 32])
+    buf.push_u64_le(0)           // collector_fees
+    buf.push_u64_le(0)           // fee_calculator
+    buf.push_bytes([0u8; 40])    // FeeRateGovernor 5 * u64
+    buf.push_byte(50u8)          // burn_percent
+    buf.push_u64_le(0)           // collected_rent
+    buf.push_bytes([0u8; 66])    // Agave 2.x/3.x zeroed RentCollector
+    // Bank.epoch_schedule
+    buf.push_u64_le(432_000)
+    buf.push_u64_le(432_000)
+    buf.push_byte(0u8)
+    buf.push_u64_le(0)
+    buf.push_u64_le(0)
+    // Inflation
+    buf.push_u64_le(std.f64.to_bits(0.08))
+    buf.push_u64_le(std.f64.to_bits(0.015))
+    buf.push_u64_le(std.f64.to_bits(0.15))
+    buf.push_u64_le(std.f64.to_bits(0.0))
+    buf.push_u64_le(std.f64.to_bits(0.0))
+    buf.push_u64_le(std.f64.to_bits(0.0))
+
+    let parsed = parse_manifest(buf.view_of())?
+    assert parsed.slot == slot
+    assert parsed.epoch == 1_129
+    assert parsed.capitalization == cap
+    assert parsed.block_height == 465_753_600
+    assert parsed.lamports_per_signature == 5_000
+}
+
+test "VersionedEpochStakes parses five unaligned epochs with V4 BLS and AccountsLtHash tail" {
+    let scrambled: [u64; 5] = [1128, 1125, 1129, 1126, 1127]
+    let encoded_map = build_custom_epoch_map(scrambled, 0, 105, 0, 0)
+
+    // Official 2,048-byte BLAKE3 pattern: byte[i] = i % 251
+    let raw_lt = std.bytes.Bytes.with_capacity(ACCOUNTS_LTHASH_BYTES)
+    for i in 0..ACCOUNTS_LTHASH_BYTES {
+        raw_lt.push_byte((i % 251).to_u8())
+    }
+
+    let manifest = std.bytes.Bytes.with_capacity(80_000)
+    let noise = make_noise(65_539, 0xdead_beef_cafe_1234)
+    manifest.push_bytes(noise.view_of())
+    manifest.push_bytes([0u8; 4_096]) // all-zero padding block exercises zero-run skipper
+    manifest.push_bytes(encoded_map.view_of())
+    manifest.push_byte(1u8) // Option::Some(AccountsLtHash)
+    manifest.push_bytes(raw_lt.view_of())
+    manifest.push_bytes([0u8; 33]) // trailing ExtraFields
+
+    let res = parse_manifest_epoch_stakes(manifest.view_of(), .Some(1129))?
+    let epochs = res.0
+    let .Some(lt) = res.1 else { assert false; return }
+
+    // Official BLAKE3-256 test vector for 2,048-byte pattern `i % 251`:
+    // e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a
+    let want_pat: [u8; 32] = [
+        0xe7, 0x76, 0xb6, 0x02, 0x8c, 0x7c, 0xd2, 0x2a,
+        0x4d, 0x0b, 0xa1, 0x82, 0xa8, 0xbf, 0x62, 0x20,
+        0x5d, 0x2e, 0xf5, 0x76, 0x46, 0x7e, 0x83, 0x8e,
+        0xd6, 0xf2, 0x52, 0x9b, 0x85, 0xfb, 0xa2, 0x4a,
+    ]
+    assert lthash_checksum(lt).eq(want_pat)
+
+    assert epochs.len() == 5
+    for ei in 0..5 {
+        let ep = 1125 + ei
+        assert epochs[ei].0 == ep
+        let votes = epochs[ei].1.view_of()
+        // Zero-stake entry must be filtered out (5 encoded -> 4 active)
+        assert votes.len() == 4
+        let delta = ei * 1_000_000_000
+        // SIMD-0180 sort: stake DESC, tie-break vote_pubkey DESC
+        assert votes[0].vote_pubkey == make_key(0xa1, 2)
+        assert votes[0].node_pubkey == make_key(0x20, 1)
+        assert votes[0].stake == 50_000_000_000 + delta
+        assert votes[0].bls_pubkey == .Some(make_bls(0xa0))
+
+        assert votes[1].vote_pubkey == make_key(0xb1, 2)
+        assert votes[1].stake == 40_000_000_000
+        assert votes[1].bls_pubkey == .None
+
+        assert votes[2].vote_pubkey == make_key(0xb1, 1)
+        assert votes[2].stake == 40_000_000_000
+
+        assert votes[3].vote_pubkey == make_key(0xa1, 1)
+        assert votes[3].node_pubkey == make_key(0x20, 1)
+        assert votes[3].stake == 30_000_000_000
+        assert votes[3].bls_pubkey == .None
+    }
+}
+
+test "VersionedEpochStakes parses every byte alignment 0..7 and skips non-zero stake_delegations" {
+    let one_ep: [u64; 1] = [1129]
+    let map_bytes = build_custom_epoch_map(one_ep, 0, 105, 0, 0)
+    let prefixes: [u64; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 13, 29]
+    for pi in 0..10 {
+        let buf = std.bytes.Bytes.with_capacity(map_bytes.len() + 256)
+        let n = make_noise(prefixes[pi], 0x100 + prefixes[pi])
+        buf.push_bytes(n.view_of())
+        buf.push_bytes(map_bytes.view_of())
+        let tail = make_noise(128, 0x999)
+        buf.push_bytes(tail.view_of())
+        let parsed = parse_manifest_epoch_stakes(buf.view_of(), .Some(1129))?
+        assert parsed.0.len() == 1
+        assert parsed.0[0].0 == 1129
+    }
+
+    // Non-zero stake_delegations across all 3 Agave entry strides (105, 104, 96)
+    let strides: [u64; 3] = [105, 104, 96]
+    for si in 0..3 {
+        let map_del = build_custom_epoch_map(one_ep, 3, strides[si], 0, 0)
+        let buf = std.bytes.Bytes.with_capacity(map_del.len() + 256)
+        let pre = make_noise(77, 0x55aa + si)
+        buf.push_bytes(pre.view_of())
+        buf.push_bytes(map_del.view_of())
+        let parsed = parse_manifest_epoch_stakes(buf.view_of(), .Some(1129))?
+        assert parsed.0.len() == 1
+        assert parsed.0[0].0 == 1129
+    }
+}
+
+test "VersionedEpochStakes rejects off-by-one lamport on Checksum #1 and Checksum #2" {
+    let ep: [u64; 1] = [1129]
+    // Off-by-1 lamport in total_stake -> fails Checksum #1
+    let bad1 = build_custom_epoch_map(ep, 0, 105, 1, 0)
+    assert (try parse_manifest_epoch_stakes(bad1.view_of(), .Some(1129))).is_err()
+
+    // Off-by-1 lamport in node_total_stake -> passes Checksum #1, fails Checksum #2
+    let bad2 = build_custom_epoch_map(ep, 0, 105, 0, 1)
+    assert (try parse_manifest_epoch_stakes(bad2.view_of(), .Some(1129))).is_err()
+}
+
+test "VoteStateV4 BLS pubkey extraction handles edge cases" {
+    let expected = make_bls(0xa0)
+    let v4 = std.bytes.Bytes.with_capacity(256)
+    v4.push_u32_le(3u32)
+    v4.push_bytes(make_key(0x10, 1).bytes)
+    for _ in 36..144 { v4.push_byte(0u8) }
+    v4.push_byte(1u8)
+    v4.push_bytes(expected)
+    for _ in 193..256 { v4.push_byte(0u8) }
+
+    assert extract_vote_state_v4_bls_pubkey(v4.view_of()) == .Some(expected)
+    // Truncated (< 193 bytes) -> .None
+    assert extract_vote_state_v4_bls_pubkey(v4.view_of()[..192]) == .None
+    // Option::None at byte 144 -> .None
+    v4.set(144, 0u8)
+    assert extract_vote_state_v4_bls_pubkey(v4.view_of()) == .None
+    // All-zero BLS key -> .None
+    v4.set(144, 1u8)
+    for i in 145..193 { v4.set(i, 0u8) }
+    assert extract_vote_state_v4_bls_pubkey(v4.view_of()) == .None
+    // Legacy V3 (tag = 2) with non-zero bytes at 144..193 -> .None
+    v4.put_u32_le(0, 2u32)
+    v4.set(145, 0x11u8)
+    assert extract_vote_state_v4_bls_pubkey(v4.view_of()) == .None
+}
+
+test "AccountsLtHash identity BLAKE3 vector, tail formats, and find_lthash_in_manifest" {
+    // Official BLAKE3-256 of 2,048 zero bytes (LtHash::identity().checksum()):
+    // be2a8de3dcf46c94ce85cdc8e07ac308f4d8a95490d956c38d780fd610db0813
+    let want_zero: [u8; 32] = [
+        0xbe, 0x2a, 0x8d, 0xe3, 0xdc, 0xf4, 0x6c, 0x94,
+        0xce, 0x85, 0xcd, 0xc8, 0xe0, 0x7a, 0xc3, 0x08,
+        0xf4, 0xd8, 0xa9, 0x54, 0x90, 0xd9, 0x56, 0xc3,
+        0x8d, 0x78, 0x0f, 0xd6, 0x10, 0xdb, 0x08, 0x13,
+    ]
+    let id_lt = hash.LtHash.identity()
+    assert lthash_checksum(id_lt).eq(want_zero)
+
+    // Single-bit flip changes checksum
+    let flipped = hash.LtHash.identity()
+    flipped.limbs[1023] = 1u16
+    assert !lthash_checksum(flipped).eq(want_zero)
+
+    // [0, 1] + 2048B tail format
+    let tagged = std.bytes.Bytes.with_capacity(2 + ACCOUNTS_LTHASH_BYTES)
+    tagged.push_byte(0u8)
+    tagged.push_byte(1u8)
+    for i in 0..1024 { tagged.push_u16_le(i.to_u16()) }
+    let .Some(parsed) = parse_accounts_lthash_tail(tagged.view_of()) else { assert false; return }
+    assert parsed.limbs[0] == 0u16
+    assert parsed.limbs[1023] == 1023u16
+
+    // Short / invalid tails -> .None
+    assert parse_accounts_lthash_tail(b"") == .None
+    assert parse_accounts_lthash_tail([0u8; 2_049]) == .None
+    assert parse_accounts_lthash_tail([1u8; 1_000]) == .None
+
+    // find_lthash_in_manifest with varying bytes behind it
+    let csum = lthash_checksum(parsed)
+    let raw_lt = tagged.view_of()[2..]
+    let behind_lens: [u64; 4] = [0, 1, 33, 700]
+    for bi in 0..4 {
+        let buf = std.bytes.Bytes.with_capacity(24_000)
+        buf.push_bytes([3u8; 20_000])
+        buf.push_bytes(raw_lt)
+        for _ in 0..behind_lens[bi] { buf.push_byte(1u8) }
+        assert find_lthash_in_manifest(buf.view_of(), csum) == .Some(parsed.clone())
+        assert find_lthash_in_manifest(buf.view_of(), want_zero) == .None
+    }
+    assert find_lthash_in_manifest(b"123", csum) == .None
+}
+
+test "BBLS v1 SIMD-0357 ordering, dedup/collision rules, Merkle root, and roundtrip" {
+    let bls_a = make_bls(0x11)
+    let bls_b = make_bls(0x22)
+    let bls_c = make_bls(0x33)
+
+    let entries: Vec<EpochVoteStake> = [
+        // Equal stake tie: bls_a < bls_b => pk(0xb0, 1) must rank BEFORE pk(0xb0, 2)
+        EpochVoteStake { vote_pubkey: make_key(0xb0, 2), node_pubkey: make_key(0x20, 2), stake: 50_000_000_000, bls_pubkey: .Some(bls_b) },
+        EpochVoteStake { vote_pubkey: make_key(0xb0, 1), node_pubkey: make_key(0x20, 1), stake: 50_000_000_000, bls_pubkey: .Some(bls_a) },
+        // Highest stake ranks 0
+        EpochVoteStake { vote_pubkey: make_key(0xa0, 1), node_pubkey: make_key(0x10, 1), stake: 90_000_000_000, bls_pubkey: .Some(bls_c) },
+        // Legacy V3 validator without BLS pubkey must be omitted from BBLS v1
+        EpochVoteStake { vote_pubkey: make_key(0xc0, 1), node_pubkey: make_key(0x30, 1), stake: 10_000_000_000, bls_pubkey: .None },
+    ]
+
+    let frame = encode_bbls_v1(950, entries.view_of())
+    assert frame.len() == BBLS_HEADER_LEN + 3 * BBLS_RECORD_LEN
+    assert frame.view_of()[0..4].eq(b"BBLS")
+    assert frame[4] == 1u8
+    assert std.bytes.load_u64_le(frame.view_of(), 5) == 950
+    assert std.bytes.load_u32_le(frame.view_of(), 13) == 3u32
+
+    let decoded = decode_bbls_v1(frame.view_of())?
+    assert decoded.0 == 950
+    assert decoded.1.len() == 3
+    assert decoded.1[0].vote_pubkey == make_key(0xa0, 1)
+    assert decoded.1[1].vote_pubkey == make_key(0xb0, 1)
+    assert decoded.1[2].vote_pubkey == make_key(0xb0, 2)
+
+    // Order independence: reversed input produces byte-identical frame and identical root
+    let rev: Vec<EpochVoteStake> = []
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        rev.push(entries[i])
+    }
+    let frame2 = encode_bbls_v1(950, rev.view_of())
+    assert frame.view_of().eq(frame2.view_of())
+    let root1 = compute_epoch_validator_set_root(950, entries.view_of())
+    let root2 = compute_epoch_validator_set_root(950, rev.view_of())
+    assert root1.eq(root2)
+    assert !root1.eq([0u8; 32])
+
+    // Empty BBLS frame roundtrip
+    let empty_list: [EpochVoteStake; 0] = []
+    let empty_frame = encode_bbls_v1(77, empty_list)
+    assert empty_frame.len() == BBLS_HEADER_LEN
+    let dec_empty = decode_bbls_v1(empty_frame.view_of())?
+    assert dec_empty.0 == 77
+    assert dec_empty.1.is_empty()
+}
+
+test "BBLS v1 excludes duplicate BLS keys, duplicate nodes, and transitive collision chains" {
+    let entries: Vec<EpochVoteStake> = [
+        EpochVoteStake { vote_pubkey: make_key(0xa1, 1), node_pubkey: make_key(1, 1), stake: 90, bls_pubkey: .Some([9u8; 48]) },
+        // Two vote accounts sharing BLS key [8; 48] -> both excluded
+        EpochVoteStake { vote_pubkey: make_key(0xa2, 1), node_pubkey: make_key(2, 1), stake: 80, bls_pubkey: .Some([8u8; 48]) },
+        EpochVoteStake { vote_pubkey: make_key(0xa3, 1), node_pubkey: make_key(3, 1), stake: 70, bls_pubkey: .Some([8u8; 48]) },
+        // Two vote accounts sharing node (4, 1) -> both excluded
+        EpochVoteStake { vote_pubkey: make_key(0xa4, 1), node_pubkey: make_key(4, 1), stake: 60, bls_pubkey: .Some([4u8; 48]) },
+        EpochVoteStake { vote_pubkey: make_key(0xa5, 1), node_pubkey: make_key(4, 1), stake: 50, bls_pubkey: .Some([5u8; 48]) },
+        // Same node (6, 1), but other entries lack BLS key or have stake 0 -> (0xa6, 1) IS kept
+        EpochVoteStake { vote_pubkey: make_key(0xa6, 1), node_pubkey: make_key(6, 1), stake: 40, bls_pubkey: .Some([6u8; 48]) },
+        EpochVoteStake { vote_pubkey: make_key(0xa7, 1), node_pubkey: make_key(6, 1), stake: 30, bls_pubkey: .None },
+        EpochVoteStake { vote_pubkey: make_key(0xa8, 1), node_pubkey: make_key(6, 1), stake: 0, bls_pubkey: .Some([6u8; 48]) },
+        // Same vote account twice -> deduplicated (highest stake kept)
+        EpochVoteStake { vote_pubkey: make_key(0xa9, 1), node_pubkey: make_key(7, 1), stake: 10, bls_pubkey: .Some([3u8; 48]) },
+        EpochVoteStake { vote_pubkey: make_key(0xa9, 1), node_pubkey: make_key(7, 1), stake: 40, bls_pubkey: .Some([3u8; 48]) },
+        // Transitive chain: (N10, B11) - (N10, B12) - (N11, B12) -> ALL THREE excluded
+        EpochVoteStake { vote_pubkey: make_key(0xb1, 1), node_pubkey: make_key(10, 1), stake: 99, bls_pubkey: .Some([11u8; 48]) },
+        EpochVoteStake { vote_pubkey: make_key(0xb2, 1), node_pubkey: make_key(10, 1), stake: 98, bls_pubkey: .Some([12u8; 48]) },
+        EpochVoteStake { vote_pubkey: make_key(0xb3, 1), node_pubkey: make_key(11, 1), stake: 97, bls_pubkey: .Some([12u8; 48]) },
+    ]
+
+    let ranked = rank_epoch_bls_validators(entries.view_of())
+    assert ranked.len() == 3
+    assert ranked[0].vote_pubkey == make_key(0xa1, 1) && ranked[0].stake == 90
+    assert ranked[1].vote_pubkey == make_key(0xa9, 1) && ranked[1].stake == 40
+    assert ranked[2].vote_pubkey == make_key(0xa6, 1) && ranked[2].stake == 40
+}
+
+test "decode_bbls_v1 rejects malformed, truncated, overflow, and zero-key frames" {
+    assert (try decode_bbls_v1(b"BBLS")).is_err()
+    assert (try decode_bbls_v1(b"XXXX\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")).is_err()
+    assert (try decode_bbls_v1(b"BBLS\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")).is_err()
+    // Hostile count = 0xffff_ffff
+    assert (try decode_bbls_v1(b"BBLS\x01\x01\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff")).is_err()
+
+    let valid_one = encode_bbls_v1(5, [
+        EpochVoteStake { vote_pubkey: make_key(1, 1), node_pubkey: make_key(2, 1), stake: 100, bls_pubkey: .Some(make_bls(1)) },
+    ])
+    // Extra trailing byte
+    let extra = std.bytes.Bytes.from_vec(valid_one.clone())
+    extra.push_byte(0u8)
+    assert (try decode_bbls_v1(extra.view_of())).is_err()
+    // Truncated by 1 byte
+    assert (try decode_bbls_v1(valid_one.view_of()[..valid_one.len() - 1])).is_err()
+
+    // Zero stake
+    let zero_stake = std.bytes.Bytes.from_vec(valid_one.clone())
+    zero_stake.put_u64_le(BBLS_HEADER_LEN + 64, 0)
+    assert (try decode_bbls_v1(zero_stake.view_of())).is_err()
+
+    // Zero vote_pubkey
+    let zero_vote = std.bytes.Bytes.from_vec(valid_one.clone())
+    for i in 0..32 { zero_vote.set(BBLS_HEADER_LEN + i, 0u8) }
+    assert (try decode_bbls_v1(zero_vote.view_of())).is_err()
+
+    // Zero bls_pubkey
+    let zero_bls = std.bytes.Bytes.from_vec(valid_one.clone())
+    for i in 0..48 { zero_bls.set(BBLS_HEADER_LEN + 72 + i, 0u8) }
+    assert (try decode_bbls_v1(zero_bls.view_of())).is_err()
+}
+
+test "parse_status_cache decodes rooted deltas, skips non-root, and formats all Solana TransactionError JSON" {
+    let custom_1: Vec<u8> = [8u8, 0, 0, 0, 0, 25, 0, 0, 0, 1, 0, 0, 0]
+    let custom_6001: Vec<u8> = [8u8, 0, 0, 0, 2, 25, 0, 0, 0, 0x71, 0x17, 0, 0]
+    let invalid_arg: Vec<u8> = [8u8, 0, 0, 0, 0, 1, 0, 0, 0]
+    let borsh_legacy: Vec<u8> = [
+        8u8, 0, 0, 0, 1, 44, 0, 0, 0,
+        7, 0, 0, 0, 0, 0, 0, 0,
+        'U', 'n', 'k', 'n', 'o', 'w', 'n',
+    ]
+    let borsh_modern: Vec<u8> = [8u8, 0, 0, 0, 1, 44, 0, 0, 0]
+    let dup_ix: Vec<u8> = [30u8, 0, 0, 0, 3]
+    let rent_err: Vec<u8> = [31u8, 0, 0, 0, 4]
+    let restricted: Vec<u8> = [35u8, 0, 0, 0, 1]
+    let bh_not_found: Vec<u8> = [7u8, 0, 0, 0]
+
+    let raw = std.bytes.Bytes.with_capacity(1024)
+    raw.push_u64_le(2) // 2 slot deltas: slot 100 (root) and slot 101 (non-root)
+
+    let bh1 = make_key(0x77, 1)
+    let root_items: Vec<([u8; 20], Option<Vec<u8>>)> = [
+        ([1u8; 20], .None),
+        ([2u8; 20], .Some(custom_1)),
+        ([3u8; 20], .Some(custom_6001)),
+        ([4u8; 20], .Some(invalid_arg)),
+        ([5u8; 20], .Some(borsh_legacy)),
+        ([6u8; 20], .Some(borsh_modern)),
+        ([7u8; 20], .Some(dup_ix)),
+        ([8u8; 20], .Some(rent_err)),
+        ([9u8; 20], .Some(restricted)),
+        ([10u8; 20], .Some(bh_not_found)),
+    ]
+    push_status_delta(mut raw, 487_790_400, true, bh1, 0, root_items.view_of())
+
+    let bh2 = make_key(0x88, 2)
+    let non_root_items: Vec<([u8; 20], Option<Vec<u8>>)> = [
+        ([0x99u8; 20], .None),
+    ]
+    push_status_delta(mut raw, 487_790_401, false, bh2, 21, non_root_items.view_of())
+
+    let parsed = parse_status_cache(raw.view_of())?
+    assert parsed.len() == 10
+    assert parsed[0].slot == 487_790_400
+    assert parsed[0].blockhash == bh1
+    assert parsed[0].sig_prefix.eq([1u8; 20])
+    assert parsed[0].err_json == .None
+
+    assert parsed[1].err_json == .Some("{\"InstructionError\":[0,{\"Custom\":1}]}")
+    assert parsed[2].err_json == .Some("{\"InstructionError\":[2,{\"Custom\":6001}]}")
+    assert parsed[3].err_json == .Some("{\"InstructionError\":[0,\"InvalidArgument\"]}")
+    assert parsed[4].err_json == .Some("{\"InstructionError\":[1,{\"BorshIoError\":\"Unknown\"}]}")
+    assert parsed[5].err_json == .Some("{\"InstructionError\":[1,\"BorshIoError\"]}")
+    assert parsed[6].err_json == .Some("{\"DuplicateInstruction\":3}")
+    assert parsed[7].err_json == .Some("{\"InsufficientFundsForRent\":{\"account_index\":4}}")
+    assert parsed[8].err_json == .Some("{\"ProgramExecutionTemporarilyRestricted\":{\"account_index\":1}}")
+    assert parsed[9].err_json == .Some("\"BlockhashNotFound\"")
+
+    // Truncation at EVERY byte boundary must fail cleanly
+    let full = raw.view_of()
+    for cut in 0..full.len() {
+        assert (try parse_status_cache(full[..cut])).is_err()
+    }
+
+    // Trailing byte must fail cleanly
+    let with_extra = std.bytes.Bytes.from_vec(raw.into_vec())
+    with_extra.push_byte(0u8)
+    assert (try parse_status_cache(with_extra.view_of())).is_err()
+}
+
+test "decode_transaction_error_json covers all 39 TransactionError and 54 InstructionError variants" {
+    // Check all unit TransactionErrors + parameterized ones (0..=38)
+    for code in 0u32..=38u32 {
+        let b = std.bytes.Bytes.with_capacity(16)
+        b.push_u32_le(code)
+        if code == 8 {
+            b.push_byte(0u8)
+            b.push_u32_le(0u32)
+        } else if code == 30 || code == 31 || code == 35 {
+            b.push_byte(2u8)
+        }
+        let pos: u64 = 0
+        let json = decode_transaction_error_json(b.view_of(), mut pos)?
+        assert !json.is_empty()
+        assert pos == b.len()
+    }
+
+    // Check all 54 InstructionErrors (0..=53)
+    for ix in 0u32..=53u32 {
+        let b = std.bytes.Bytes.with_capacity(16)
+        b.push_u32_le(8u32)
+        b.push_byte(1u8)
+        b.push_u32_le(ix)
+        if ix == 25 { b.push_u32_le(42u32) }
+        let pos: u64 = 0
+        let json = decode_transaction_error_json(b.view_of(), mut pos)?
+        assert !json.is_empty()
+        assert pos == b.len()
+    }
+
+    // Check BorshIoError JSON escaping for quotes and backslashes
+    let esc = std.bytes.Bytes.with_capacity(32)
+    esc.push_u32_le(8u32)
+    esc.push_byte(0u8)
+    esc.push_u32_le(44u32)
+    let msg: [u8; 4] = b"a\"\\b"
+    esc.push_u64_le(4)
+    esc.push_bytes(msg)
+    let p_esc: u64 = 0
+    assert decode_transaction_error_json(esc.view_of(), mut p_esc)? == "{\"InstructionError\":[0,{\"BorshIoError\":\"a\\\"\\\\b\"}]}"
+
+    // Unknown TransactionError 39 and InstructionError 54 must fail closed
+    let unk_tx: [u8; 8] = [39, 0, 0, 0, 0, 0, 0, 0]
+    let p1: u64 = 0
+    assert (try decode_transaction_error_json(unk_tx, mut p1)).is_err()
+
+    let unk_ix: [u8; 13] = [8, 0, 0, 0, 0, 54, 0, 0, 0, 0, 0, 0, 0]
+    let p2: u64 = 0
+    assert (try decode_transaction_error_json(unk_ix, mut p2)).is_err()
+}
+
+test "hostile overflow and huge length inputs fail safely without OOM or trap" {
+    // Huge delta count in status_cache
+    let huge_sc = std.bytes.Bytes.with_capacity(16)
+    huge_sc.push_u64_le(std.u64.MAX)
+    assert (try parse_status_cache(huge_sc.view_of())).is_err()
+
+    // Invalid is_root byte (2) in status_cache
+    let bad_root = std.bytes.Bytes.with_capacity(32)
+    bad_root.push_u64_le(1)
+    bad_root.push_u64_le(100)
+    bad_root.push_byte(2u8)
+    bad_root.push_u64_le(0)
+    assert (try parse_status_cache(bad_root.view_of())).is_err()
+
+    // Invalid result tag (99) in status_cache
+    let bad_tag = std.bytes.Bytes.with_capacity(128)
+    bad_tag.push_u64_le(1)
+    bad_tag.push_u64_le(100)
+    bad_tag.push_byte(1u8)
+    bad_tag.push_u64_le(1)
+    bad_tag.push_bytes([1u8; 32])
+    bad_tag.push_u64_le(0)
+    bad_tag.push_u64_le(1)
+    bad_tag.push_bytes([2u8; 20])
+    bad_tag.push_u32_le(99u32)
+    assert (try parse_status_cache(bad_tag.view_of())).is_err()
+
+    // Huge BlockhashQueue.ages length in manifest
+    let huge_ages = std.bytes.Bytes.with_capacity(32)
+    huge_ages.push_u64_le(1)
+    huge_ages.push_byte(0u8)
+    huge_ages.push_u64_le(std.u64.MAX)
+    assert (try parse_manifest(huge_ages.view_of())).is_err()
+
+    // Huge ancestors length in manifest
+    let huge_anc = std.bytes.Bytes.with_capacity(64)
+    huge_anc.push_u64_le(1)
+    huge_anc.push_byte(0u8)
+    huge_anc.push_u64_le(0)
+    huge_anc.push_u64_le(300)
+    huge_anc.push_u64_le(std.u64.MAX)
+    assert (try parse_manifest(huge_anc.view_of())).is_err()
+
+    // Empty / tiny manifest
+    assert (try parse_manifest(b"")).is_err()
+    assert (try parse_manifest(b"short")).is_err()
+
+    // Hostile VersionedEpochStakes map with u64.MAX vote_accounts_len
+    let hostile_map = std.bytes.Bytes.with_capacity(300)
+    hostile_map.push_u64_le(1)
+    hostile_map.push_u64_le(500)
+    hostile_map.push_u32_le(0u32)
+    hostile_map.push_u64_le(std.u64.MAX)
+    for _ in 0..272 { hostile_map.push_byte(0u8) }
+    assert (try parse_manifest_epoch_stakes(hostile_map.view_of(), .Some(500))).is_err()
+}
+
+test "epoch_of_slot, first_slot_in_epoch, slots_in_epoch, and inflation_rate_for_epoch" {
+    let normal = mainnet_schedule()
+    assert epoch_of_slot(normal, 0) == 0
+    assert epoch_of_slot(normal, 431_999) == 0
+    assert epoch_of_slot(normal, 432_000) == 1
+    assert epoch_of_slot(normal, 487_728_000) == 1_129
+    assert first_slot_in_epoch(normal, 0) == 0
+    assert first_slot_in_epoch(normal, 900) == 388_800_000
+    assert slots_in_epoch(normal, 900) == 432_000
+    assert slot_index_in_epoch(normal, 432_005) == 5
+    assert leader_schedule_epoch(normal, 432_000) == 2
+
+    // Warmup schedule: first_normal_epoch = 14, first_normal_slot = 524_256
+    let warm = EpochSchedule {
+        slots_per_epoch: 432_000,
+        leader_schedule_slot_offset: 432_000,
+        warmup: true,
+        first_normal_epoch: 14,
+        first_normal_slot: 524_256,
+    }
+    assert first_slot_in_epoch(warm, 0) == 0
+    assert first_slot_in_epoch(warm, 1) == 32
+    assert first_slot_in_epoch(warm, 2) == 96
+    assert first_slot_in_epoch(warm, 14) == 524_256
+    assert first_slot_in_epoch(warm, 15) == 956_256
+    assert slots_in_epoch(warm, 0) == 32
+    assert slots_in_epoch(warm, 1) == 64
+    assert slots_in_epoch(warm, 14) == 432_000
+    assert epoch_of_slot(warm, 0) == 0
+    assert epoch_of_slot(warm, 31) == 0
+    assert epoch_of_slot(warm, 32) == 1
+    assert epoch_of_slot(warm, 95) == 1
+    assert epoch_of_slot(warm, 96) == 2
+    assert epoch_of_slot(warm, 524_255) == 13
+    assert epoch_of_slot(warm, 524_256) == 14
+    assert epoch_of_slot(warm, 956_256) == 15
+
+    // Extreme u64.MAX boundary must not trap
+    let _ = epoch_of_slot(normal, std.u64.MAX)
+    let _ = first_slot_in_epoch(normal, std.u64.MAX)
+
+    // Inflation schedule verification
+    let gov = mainnet_inflation()
+    let r0 = inflation_rate_for_epoch(gov, normal, 0, DEFAULT_SLOTS_PER_YEAR)
+    assert r0.epoch == 0
+    assert approx_eq(r0.total, 0.08, 1e-12)
+    assert approx_eq(r0.foundation, 0.004, 1e-12)
+    assert approx_eq(r0.validator, 0.076, 1e-12)
+
+    // Year 1: 0.08 * 0.85 = 0.068
+    let r1 = inflation_rate_at_year(gov, 182, 1.0)
+    assert approx_eq(r1.total, 0.068, 1e-12)
+    assert approx_eq(r1.foundation, 0.0034, 1e-12)
+    assert approx_eq(r1.validator, 0.0646, 1e-12)
+
+    // Year 7: foundation term ended -> foundation = 0.0
+    let r7 = inflation_rate_at_year(gov, 1_280, 7.0)
+    assert approx_eq(r7.foundation, 0.0, 1e-12)
+    assert approx_eq(r7.validator, r7.total, 1e-12)
+
+    // Year 25: hits terminal floor 0.015
+    let r25 = inflation_rate_at_year(gov, 4_500, 25.0)
+    assert approx_eq(r25.total, 0.015, 1e-12)
+    assert approx_eq(r25.validator, 0.015, 1e-12)
+    assert approx_eq(r25.foundation, 0.0, 1e-12)
+
+    // Non-positive slots_per_year safely evaluates year 0 without NaN
+    let r_bad_spy = inflation_rate_for_epoch(gov, normal, 100, 0.0)
+    assert approx_eq(r_bad_spy.total, 0.08, 1e-12)
+}
+
+test "parse_manifest_tar_path handles all Agave path forms and rejects invalid paths" {
+    assert parse_manifest_tar_path("./snapshots/487474982/487474982") == .Some(487_474_982)
+    assert parse_manifest_tar_path("snapshots/123/123") == .Some(123)
+    assert parse_manifest_tar_path("/snapshots/999/999") == .Some(999)
+    assert parse_manifest_tar_path("././snapshots/42/42") == .Some(42)
+    assert parse_manifest_tar_path("snapshots\\777\\777") == .Some(777)
+
+    assert parse_manifest_tar_path("snapshots/123/456") == .None
+    assert parse_manifest_tar_path("accounts/123.1") == .None
+    assert parse_manifest_tar_path("snapshots/123/status_cache") == .None
+    assert parse_manifest_tar_path("snapshots/status_cache") == .None
+    assert parse_manifest_tar_path("snapshots/123/123/extra") == .None
+    assert parse_manifest_tar_path("snapshots/+123/+123") == .None
+    assert parse_manifest_tar_path("snapshots//") == .None
+    assert parse_manifest_tar_path("version") == .None
+    assert parse_manifest_tar_path("") == .None
+    assert parse_manifest_tar_path("snapshots/99999999999999999999999999/99999999999999999999999999") == .None
+}
+
+test "parse_manifest rejects every truncated header prefix and ignores large non-stake noise tails" {
+    let hdr = build_synthetic_header(467_000_000, 466_999_999, 1_081, 445_000_000, 640_100_000_000_000_000, DEFAULT_SLOTS_PER_YEAR, true, true, false)
+    let parsed_hdr = parse_manifest_header(hdr.view_of(), .Some(467_000_000))?
+    let end = parsed_hdr.header_end_offset
+
+    // Truncating at every single byte before header_end_offset must fail cleanly
+    for cut in 0..end {
+        assert (try parse_manifest(hdr.view_of()[..cut])).is_err()
+    }
+
+    // Large trailing noise starting with byte 1 (> DIRECT_TAIL_LTHASH_MAX_BYTES) must NOT falsely
+    // parse as AccountsLtHash and must succeed with empty epoch_stakes
+    let noisy = std.bytes.Bytes.with_capacity(end + 10_000)
+    noisy.push_bytes(hdr.view_of()[..end])
+    noisy.push_byte(1u8)
+    let rand_tail = make_noise(9_999, 0x9e37_79b9_7f4a_7c15)
+    noisy.push_bytes(rand_tail.view_of())
+    let parsed_noisy = parse_manifest(noisy.view_of())?
+    assert parsed_noisy.slot == 467_000_000
+    assert parsed_noisy.epoch_stakes.is_empty()
+    assert parsed_noisy.accounts_lthash == .None
+}
+
+test "parse_manifest falls back to BlockhashQueue.ages when last_hash is None" {
+    let target_bh = make_key(0xdd, 7)
+    let older_bh = make_key(0xcc, 6)
+    let out = std.bytes.Bytes.with_capacity(512)
+    // BlockhashQueue: last_hash_index = 400, last_hash = None, 2 age entries
+    out.push_u64_le(400)
+    out.push_byte(0u8)
+    out.push_u64_le(2)
+    out.push_bytes(older_bh.bytes)
+    out.push_u64_le(5_000)
+    out.push_u64_le(399)
+    out.push_u64_le(1_770_000_000_000)
+    out.push_bytes(target_bh.bytes)
+    out.push_u64_le(7_500)
+    out.push_u64_le(400)
+    out.push_u64_le(1_770_000_000_400)
+    out.push_u64_le(300) // max_age
+    out.push_u64_le(0)   // ancestors
+    out.push_bytes([0x11u8; 32])
+    out.push_bytes([0x22u8; 32])
+    out.push_u64_le(99)  // parent_slot
+    out.push_u64_le(0)   // hard_forks
+    out.push_u64_le(10)  // tx_count
+    out.push_u64_le(6_400)
+    out.push_u64_le(1)
+    out.push_u64_le(5_000_000_000) // capitalization
+    out.push_u64_le(6_464)
+    out.push_byte(0u8)   // hashes_per_tick = None
+    out.push_u64_le(64)
+    out.push_u64_le(400_000_000)
+    out.push_u64_le(0)
+    out.push_u64_le(1_584_368_940)
+    out.push_u64_le(std.f64.to_bits(DEFAULT_SLOTS_PER_YEAR))
+    out.push_u64_le(10_000) // accounts_data_len
+    out.push_u64_le(100)    // slot
+    out.push_u64_le(0)      // epoch
+    out.push_u64_le(100)    // block_height
+    out.push_bytes([0x33u8; 32])
+    out.push_u64_le(0)      // collector_fees
+    out.push_u64_le(0)      // legacy fee_calculator = 0
+    out.push_bytes([0u8; 40]) // FeeRateGovernor all zero -> falls back to queue_lps = 7_500
+    out.push_byte(50u8)
+    out.push_u64_le(0)      // collected_rent
+    out.push_bytes([0u8; 66]) // zeroed RentCollector
+    out.push_u64_le(432_000)
+    out.push_u64_le(432_000)
+    out.push_byte(0u8)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    out.push_u64_le(std.f64.to_bits(0.08))
+    out.push_u64_le(std.f64.to_bits(0.015))
+    out.push_u64_le(std.f64.to_bits(0.15))
+    out.push_u64_le(std.f64.to_bits(0.0))
+    out.push_u64_le(std.f64.to_bits(0.0))
+    out.push_u64_le(std.f64.to_bits(0.0))
+
+    let parsed = parse_manifest(out.view_of())?
+    assert parsed.blockhash == target_bh
+    assert parsed.lamports_per_signature == 7_500
+}
+
+priv fn build_corrupt_stakes_case(
+    v2_pk: codec.Key,
+    s1: u64,
+    s2: u64,
+    total: u64,
+    vote_tag: u32,
+    exec_flag: u8,
+    dup_node: bool,
+) -> Vec<u8> {
+    let vote_prog: [u8; 32] = [7u8; 32]
+    let v1_pk = make_key(0x01, 1)
+    let n1_pk = make_key(0x10, 1)
+    let n2_pk = if dup_node { n1_pk } else { make_key(0x10, 2) }
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_u64_le(1)    // map_len
+    b.push_u64_le(500)  // epoch
+    b.push_u32_le(0u32) // Current
+    b.push_u64_le(2)    // vote_accounts_len
+    // vote 1
+    b.push_bytes(v1_pk.bytes)
+    b.push_u64_le(s1)
+    b.push_u64_le(1000)
+    b.push_u64_le(64)
+    b.push_u32_le(vote_tag)
+    b.push_bytes(n1_pk.bytes)
+    for _ in 36..64 { b.push_byte(0u8) }
+    b.push_bytes(vote_prog)
+    b.push_byte(exec_flag)
+    b.push_u64_le(0)
+    // vote 2
+    b.push_bytes(v2_pk.bytes)
+    b.push_u64_le(s2)
+    b.push_u64_le(1000)
+    b.push_u64_le(64)
+    b.push_u32_le(2u32)
+    b.push_bytes(n2_pk.bytes)
+    for _ in 36..64 { b.push_byte(0u8) }
+    b.push_bytes(vote_prog)
+    b.push_byte(0u8)
+    b.push_u64_le(0)
+    // tail
+    b.push_u64_le(0)   // stake_delegations
+    b.push_u64_le(0)   // unused
+    b.push_u64_le(498) // stakes_epoch
+    b.push_u64_le(0)   // stake_history
+    b.push_u64_le(total)
+    // nodes
+    b.push_u64_le(2)
+    b.push_bytes(n1_pk.bytes)
+    b.push_u64_le(1)
+    b.push_bytes(v1_pk.bytes)
+    b.push_u64_le(s1)
+    b.push_bytes(n2_pk.bytes)
+    b.push_u64_le(1)
+    b.push_bytes(v2_pk.bytes)
+    b.push_u64_le(s2)
+    // authorized voters
+    b.push_u64_le(0)
+    b.into_vec()
+}
+
+test "VersionedEpochStakes rejects corrupt tags, executable flag, duplicate keys, and stake overflow" {
+    // Valid baseline must pass
+    let valid = build_corrupt_stakes_case(make_key(0x01, 2), 100, 200, 300, 2u32, 0u8, false)
+    assert (try parse_manifest_epoch_stakes(valid.view_of(), .Some(500))).is_ok()
+
+    // Duplicate vote_pubkey must fail
+    let dup_vote = build_corrupt_stakes_case(make_key(0x01, 1), 100, 200, 300, 2u32, 0u8, false)
+    assert (try parse_manifest_epoch_stakes(dup_vote.view_of(), .Some(500))).is_err()
+
+    // Corrupt VoteStateVersions tag = 5 (> 4) must fail
+    let bad_tag = build_corrupt_stakes_case(make_key(0x01, 2), 100, 200, 300, 5u32, 0u8, false)
+    assert (try parse_manifest_epoch_stakes(bad_tag.view_of(), .Some(500))).is_err()
+
+    // Invalid executable flag = 2 (> 1) must fail
+    let bad_exec = build_corrupt_stakes_case(make_key(0x01, 2), 100, 200, 300, 2u32, 2u8, false)
+    assert (try parse_manifest_epoch_stakes(bad_exec.view_of(), .Some(500))).is_err()
+
+    // Duplicate node_pubkey in node_id_to_vote_accounts must fail
+    let dup_node = build_corrupt_stakes_case(make_key(0x01, 2), 100, 200, 300, 2u32, 0u8, true)
+    assert (try parse_manifest_epoch_stakes(dup_node.view_of(), .Some(500))).is_err()
+
+    // Stake sum u64 overflow (u64.MAX + 1) must fail cleanly without trapping
+    let ovf_stake = build_corrupt_stakes_case(make_key(0x01, 2), std.u64.MAX, 1, 0, 2u32, 0u8, false)
+    assert (try parse_manifest_epoch_stakes(ovf_stake.view_of(), .Some(500))).is_err()
+
+    // Truncated map at every prefix must fail cleanly
+    for cut in [0u64, 16, 100, 260, valid.len() - 1] {
+        assert (try parse_manifest_epoch_stakes(valid.view_of()[..cut], .Some(500))).is_err()
+    }
+}
+
+test "compute_epoch_validator_set_root commits to epoch, stake, and validator identity" {
+    let empty: [EpochVoteStake; 0] = []
+    let r_empty_1 = compute_epoch_validator_set_root(1, empty)
+    let r_empty_2 = compute_epoch_validator_set_root(2, empty)
+    assert !r_empty_1.eq(r_empty_2)
+
+    let v_a: [EpochVoteStake; 1] = [
+        EpochVoteStake { vote_pubkey: make_key(1, 1), node_pubkey: make_key(2, 1), stake: 1_000, bls_pubkey: .Some(make_bls(1)) },
+    ]
+    let v_b: [EpochVoteStake; 1] = [
+        EpochVoteStake { vote_pubkey: make_key(1, 1), node_pubkey: make_key(2, 1), stake: 1_001, bls_pubkey: .Some(make_bls(1)) },
+    ]
+    let r_a = compute_epoch_validator_set_root(950, v_a)
+    let r_b = compute_epoch_validator_set_root(950, v_b)
+    let r_ep = compute_epoch_validator_set_root(951, v_a)
+    assert !r_a.eq(r_b)
+    assert !r_a.eq(r_ep)
+    assert !r_a.eq(r_empty_1)
+}

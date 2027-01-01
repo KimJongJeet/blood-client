@@ -1,0 +1,659 @@
+/// WebSocket SubscriptionHub (all 20 subscribe/unsubscribe methods,
+/// backpressure, limits, unary JSON-RPC multiplexing) and Yellowstone gRPC (`geyser.Geyser`)
+/// + ShredStream (`shredstream.ShredstreamProxy`).
+namespace streams
+
+// ============================================================================
+// Public Resource & Protocol Limits
+// ============================================================================
+
+pub const MAX_SUBS_PER_SOCKET: u64 = 128
+pub const MAX_SOCKETS_PER_IP: u64 = 200
+pub const MAX_OUTBOX_BYTES: u64 = 67_108_864
+pub const MAX_GRPC_FILTERS: u64 = 1_000
+
+pub const MAX_WS_CLIENTS: u64 = 20_000
+pub const MAX_WS_BATCH_SIZE: u64 = 16
+pub const MAX_WS_CONCURRENT_RPC: u64 = 16
+pub const MAX_WS_FRAME_BYTES: u64 = 65_536
+pub const MAX_PROGRAM_FILTERS: u64 = 8
+pub const MAX_MEMCMP_BYTES: u64 = 128
+pub const MAX_MEMCMP_ENCODED_LEN: u64 = 256
+pub const EARLY_TRUST_SLOTS: u64 = 32
+pub const FINALIZED_DEPTH_SLOTS: u64 = 32
+pub const GRPC_KEEPALIVE_PING_SECS: u64 = 15
+pub const GRPC_KEEPALIVE_PING_NS: u64 = 15_000_000_000
+pub const MAX_SHREDSTREAM_PROGRAM_FILTERS: u64 = 64
+pub const DEFAULT_SHREDSTREAM_MAX_SUBS: u64 = 64
+pub const SHREDSTREAM_CLIENT_BUFFER: u64 = 256
+pub const SHRED_RECENT_BATCHES_CAP: u64 = 32
+
+// Standard JSON-RPC 2.0 + Solana error codes
+pub const RPC_ERR_PARSE: i64 = -32700
+pub const RPC_ERR_INVALID_REQUEST: i64 = -32600
+pub const RPC_ERR_METHOD_NOT_FOUND: i64 = -32601
+pub const RPC_ERR_INVALID_PARAMS: i64 = -32602
+pub const RPC_ERR_INTERNAL: i64 = -32603
+pub const RPC_ERR_SUB_LIMIT: i64 = -32005
+
+// ============================================================================
+// Core Error Type (Preserved Public Variants)
+// ============================================================================
+
+@derive(Eq)
+pub enum StreamError {
+    NotYet { what: str }
+    SubLimitExceeded
+    SocketLimitExceeded
+    SlowReaderCutoff
+    InvalidFilter { msg: str }
+    Unimplemented { msg: str }
+}
+
+// ============================================================================
+// Shared Subscription & Event Data Types
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum Commitment {
+    Processed
+    Confirmed
+    Finalized
+}
+
+@derive(Copy, Eq)
+pub struct DataSlice {
+    pub offset: u64
+    pub length: u64
+}
+
+@derive(Copy, Eq)
+pub enum AccountEncoding {
+    Base64
+    Base64Zstd
+    JsonParsed
+}
+
+@derive(Copy, Eq)
+pub struct AccountForm {
+    pub encoding: AccountEncoding
+    pub slice: Option<DataSlice>
+}
+
+pub fn AccountForm.from_encoding(encoding: AccountEncoding) -> AccountForm {
+    AccountForm { encoding, slice: .None }
+}
+
+@derive(Copy, Eq)
+pub enum LogsFilter {
+    All
+    AllWithVotes
+    Mentions(codec.Key)
+}
+
+@derive(Eq)
+pub struct MemcmpFilter {
+    pub offset: u64
+    pub bytes: Vec<u8>
+}
+
+@derive(Eq)
+pub struct ProgramSubFilter {
+    pub form: AccountForm
+    pub data_size: Option<u64>
+    pub memcmp: Vec<MemcmpFilter>
+}
+
+/// One live account state update at `slot`. A closed account has `lamports == 0`.
+@derive(Eq)
+pub struct LiveAccountChange {
+    pub pubkey: codec.Key
+    pub slot: u64
+    pub lamports: u64
+    pub owner: codec.Key
+    pub executable: bool
+    pub rent_epoch: u64
+    pub data: Vec<u8>
+}
+
+/// Builds a `LiveAccountChange` at `slot`; closed (`None` or 0 lamports) looks empty and System-owned.
+pub fn LiveAccountChange.at(pubkey: codec.Key, slot: u64, row: Option<codec.StoredAccount>) -> LiveAccountChange {
+    match row {
+        .Some(acc) => {
+            if acc.lamports == 0 {
+                LiveAccountChange {
+                    pubkey,
+                    slot,
+                    lamports: 0,
+                    owner: codec.SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    data: [],
+                }
+            } else {
+                LiveAccountChange {
+                    pubkey,
+                    slot,
+                    lamports: acc.lamports,
+                    owner: acc.owner,
+                    executable: acc.executable,
+                    rent_epoch: acc.rent_epoch,
+                    data: acc.data.clone(),
+                }
+            }
+        },
+        .None => LiveAccountChange {
+            pubkey,
+            slot,
+            lamports: 0,
+            owner: codec.SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            data: [],
+        },
+    }
+}
+
+/// Builds an engine-sourced `LiveAccountChange` whose `rent_epoch` is verified against `store`
+/// (never fabricates `rent_epoch` for an existing non-exempt account; returns `.None` if uncertain).
+pub fn LiveAccountChange.of_engine(
+    store: accounts.AccountStore,
+    pubkey: codec.Key,
+    slot: u64,
+    row: Option<codec.StoredAccount>,
+) -> Option<LiveAccountChange> needs { std.sys.Fs } {
+    let change = LiveAccountChange.at(pubkey, slot, row)
+    if change.lamports == 0 {
+        return .Some(move change)
+    }
+    if store.exact_slot == 0 {
+        return .None
+    }
+    let prev = try {
+        store.get(pubkey)?
+    } catch {
+        _ => return .None,
+    }
+    let is_exempt = match prev {
+        .Some(acc) => acc.rent_epoch == std.u64.MAX,
+        .None => true,
+    }
+    if !is_exempt {
+        return .None
+    }
+    change.rent_epoch = std.u64.MAX
+    .Some(move change)
+}
+
+/// One live transaction event shared by WebSocket and Yellowstone gRPC streams.
+pub struct LiveTxEvent {
+    pub signature: codec.Signature
+    pub slot: u64
+    pub rank: u32 = 0
+    pub err: Option<str>
+    pub result_known: bool = true
+    pub logs_known: bool = true
+    pub mentions: Vec<codec.Key>
+    pub logs: Vec<str>
+    pub is_vote: bool = false
+    pub raw_tx: Vec<u8> = []
+    pub fee: u64 = 0
+    pub pre_balances: Vec<u64> = []
+    pub post_balances: Vec<u64> = []
+    pub loaded_writable: Vec<codec.Key> = []
+    pub loaded_readonly: Vec<codec.Key> = []
+    pub compute_units: Option<u64> = .None
+    pub inner_instructions: Vec<GrpcInnerInstructions> = []
+    pub inner_instructions_known: bool = false
+    pub pre_token_balances: Vec<GrpcTokenBalance> = []
+    pub post_token_balances: Vec<GrpcTokenBalance> = []
+    pub return_data: Option<GrpcReturnData> = .None
+    pub return_data_known: bool = false
+}
+
+@derive(Eq)
+pub struct LiveVoteEvent {
+    pub vote_pubkey: codec.Key
+    pub signature: codec.Signature
+    pub hash: codec.Key
+    pub slots: Vec<u64>
+    pub timestamp: Option<i64>
+}
+
+pub struct LiveBlockEvent {
+    pub slot: u64
+    pub parent_slot: u64
+    pub blockhash: str
+    pub parent_blockhash: str = ""
+    pub block_time: Option<i64>
+    pub block_height: Option<u64> = .None
+    pub tx_count: u32
+    pub signatures: Vec<str>
+    pub is_backfill: bool = false
+}
+
+pub struct EarlyTxEvent {
+    pub signature: str
+    pub account_keys: Vec<codec.Key>
+    pub program_ids: Vec<codec.Key>
+    pub logs: Vec<str>
+}
+
+@derive(Eq)
+pub enum SpecTxOutcome {
+    Unknown
+    Ok
+    Failed(Option<str>)
+}
+
+pub fn SpecTxOutcome.as_str(o: SpecTxOutcome) -> str {
+    match o {
+        .Unknown => "unknown",
+        .Ok => "ok",
+        .Failed(_) => "failed",
+    }
+}
+
+pub fn SpecTxOutcome.is_verified(o: SpecTxOutcome) -> bool {
+    match o {
+        .Ok => true,
+        .Failed(e) => e is .Some(_),
+        .Unknown => false,
+    }
+}
+
+pub struct SpecTxDelta {
+    pub signature: codec.Signature
+    pub outcome: SpecTxOutcome
+    pub compute_units: u64
+    pub mentions: Vec<codec.Key>
+    pub logs: Vec<str>
+}
+
+pub struct SpecAccountDelta {
+    pub pubkey: codec.Key
+    pub owner: codec.Key
+    pub lamports: u64
+    pub executable: bool
+    pub data: Vec<u8>
+}
+
+pub struct SpecDeltaFrame {
+    pub slot: u64
+    pub parent_slot: u64
+    pub set_idx: u32
+    pub flags: u8
+    pub fec_done_ns: u64
+    pub svm_done_ns: u64
+    pub txs: Vec<SpecTxDelta>
+    pub accounts: Vec<SpecAccountDelta>
+}
+
+@derive(Copy, Eq)
+pub struct SpecRollbackFrame {
+    pub slot: u64
+    pub parent_slot: u64
+    pub set_idx: u32
+    pub flags: u8
+    pub fec_done_ns: u64
+    pub svm_done_ns: u64
+    pub reason: u8
+}
+
+@derive(Copy, Eq)
+pub struct WsStats {
+    pub clients: u64
+    pub subscriptions: u64
+    pub notifications_sent: u64
+    /// The newest block that the clients have been told of.
+    pub told_slot: u64
+}
+
+pub struct Watched {
+    pub accounts: Map<codec.Key, bool>
+    pub programs: Map<codec.Key, bool>
+    pub transactions: bool = false
+    pub results: bool = false
+}
+
+pub fn Watched.new() -> Watched {
+    Watched { accounts: Map.new(), programs: Map.new(), transactions: false, results: false }
+}
+
+/// Runtime context for executing unary JSON-RPC calls over WebSocket and looking up
+/// verified signatures / ALT tables / mint decimals.
+pub struct WsRpcContext {
+    pub store: accounts.AccountStore
+    pub idx: index.IndexStore
+    pub hist: history.HistoryStore
+    pub exact: tap.ExactState
+    pub bank_state: bank.BankManifest
+    pub sched: leaders.LeaderScheduleCache
+}
+
+// ============================================================================
+// Internal Subscription Index Structs
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum SubKind {
+    Slot
+    Root
+    Vote
+    BlockAll
+    BlockMention(codec.Key)
+    Signature(codec.Signature)
+    Account(codec.Key)
+    LogsAll
+    LogsMention(codec.Key)
+    Program(codec.Key)
+    BloodState
+    BloodSpec
+}
+
+@derive(Copy, Eq)
+priv struct SubMeta {
+    kind: SubKind
+    commitment: Commitment
+}
+
+@derive(Copy, Eq)
+priv struct SlotSub {
+    sub_id: u64
+    client_id: u64
+    commitment: Commitment
+}
+
+@derive(Copy, Eq)
+priv struct RootSub {
+    sub_id: u64
+    client_id: u64
+}
+
+@derive(Copy, Eq)
+priv struct VoteSub {
+    sub_id: u64
+    client_id: u64
+}
+
+@derive(Copy, Eq)
+priv struct BlockSub {
+    sub_id: u64
+    client_id: u64
+    commitment: Commitment
+}
+
+@derive(Copy, Eq)
+priv struct SignatureSub {
+    sub_id: u64
+    client_id: u64
+    commitment: Commitment
+}
+
+@derive(Copy, Eq)
+priv struct AccountSub {
+    sub_id: u64
+    client_id: u64
+    form: AccountForm
+    commitment: Commitment
+}
+
+@derive(Copy, Eq)
+priv struct LogsAllSub {
+    sub_id: u64
+    client_id: u64
+    include_votes: bool
+    commitment: Commitment
+}
+
+@derive(Copy, Eq)
+priv struct LogsMentionSub {
+    sub_id: u64
+    client_id: u64
+    commitment: Commitment
+}
+
+priv struct ProgramSub {
+    sub_id: u64
+    client_id: u64
+    filter: ProgramSubFilter
+    commitment: Commitment
+}
+
+@derive(Copy, Eq)
+priv struct BloodStateSub {
+    sub_id: u64
+    client_id: u64
+}
+
+@derive(Copy, Eq)
+priv struct BloodSpecSub {
+    sub_id: u64
+    client_id: u64
+    filter: LogsFilter
+}
+
+priv struct ClientSlot {
+    active: bool
+    client_id: u64
+    ip_bucket: Option<u64>
+    outbox: SocketOutbox
+    subs: Map<u64, SubMeta>
+}
+
+@derive(Copy, Eq)
+priv struct AccountAhead {
+    checked: u64
+    sure: u64 = 0
+    early: u64
+}
+
+@derive(Copy, Eq)
+priv struct LastPushed {
+    has_processed: bool
+    processed_slot: u64
+    processed_hash: [u8; 32]
+    processed_from_layer: bool
+    has_confirmed: bool
+    confirmed_slot: u64
+    confirmed_hash: [u8; 32]
+    confirmed_from_layer: bool
+    has_finalized: bool
+    finalized_slot: u64
+    finalized_hash: [u8; 32]
+}
+
+priv struct KnownSigResult {
+    slot: u64
+    err: Option<str>
+    confirmed: bool
+    finalized: bool
+}
+
+priv struct PendingFinalizedSig {
+    signature: codec.Signature
+    slot: u64
+    err: Option<str>
+}
+
+priv struct PendingFinalizedBlock {
+    block: LiveBlockEvent
+    txs: Vec<LiveTxEvent>
+}
+
+// ============================================================================
+// SubscriptionHub (Preserved Public Fields & Signatures)
+// ============================================================================
+
+pub struct SubscriptionHub {
+    pub active_sockets: u64
+    pub active_subs: u64
+    pub notifications_sent: u64
+    pub fee_oracle: FeeOracle
+    pub tip_oracle: TipFloorOracle
+    pub global_outbox: GlobalOutboxTracker
+    pub outbox_cap_per_socket: u64
+
+    priv clients: Vec<ClientSlot>
+    priv free_client_slots: Vec<u64>
+    priv client_id_to_slot: Map<u64, u64>
+    priv ip_socket_counts: Map<u64, u64>
+    priv next_client_id: u64
+    priv next_sub_id: u64
+    priv processed_subs: u64
+    priv finalized_block_logs_subs: u64
+
+    priv sub_pos: Map<u64, u64>
+
+    priv slot_subs: Vec<SlotSub>
+    priv root_subs: Vec<RootSub>
+    priv vote_subs: Vec<VoteSub>
+    priv last_root_slot: u64
+    priv block_all_subs: Vec<BlockSub>
+    priv block_mention_idx: Map<codec.Key, u64>
+    priv block_mention_buckets: Vec<Vec<BlockSub>>
+    priv free_block_mention_buckets: Vec<u64>
+    priv signature_idx: Map<codec.Signature, u64>
+    priv signature_buckets: Vec<Vec<SignatureSub>>
+    priv free_signature_buckets: Vec<u64>
+    priv account_idx: Map<codec.Key, u64>
+    priv account_buckets: Vec<Vec<AccountSub>>
+    priv free_account_buckets: Vec<u64>
+    priv logs_all_subs: Vec<LogsAllSub>
+    priv logs_mention_idx: Map<codec.Key, u64>
+    priv logs_mention_buckets: Vec<Vec<LogsMentionSub>>
+    priv free_logs_mention_buckets: Vec<u64>
+    priv program_idx: Map<codec.Key, u64>
+    priv program_buckets: Vec<Vec<ProgramSub>>
+    priv free_program_buckets: Vec<u64>
+    priv blood_state_subs: Vec<BloodStateSub>
+    priv blood_spec_subs: Vec<BloodSpecSub>
+    priv latest_blood_state: Option<str>
+
+    priv early_slots_ring: std.VecDeque<u64>
+    priv early_slots_set: Map<u64, bool>
+    priv early_sigs_ring: std.VecDeque<codec.Signature>
+    priv early_sigs_set: Map<codec.Signature, bool>
+    priv highest_live_block_slot: u64
+
+    priv told_layer_slot: u64
+    priv told_engine_slot: u64
+    priv told_ahead: Map<codec.Key, AccountAhead>
+    priv last_pushed_accounts: Map<codec.Key, LastPushed>
+
+    priv known_sig_results: Map<codec.Signature, KnownSigResult>
+    priv known_sig_ring: std.VecDeque<codec.Signature>
+    priv pending_finalized_sigs: Vec<PendingFinalizedSig>
+    priv pending_finalized_blocks: Vec<PendingFinalizedBlock>
+    priv values_for_root: Vec<ValuesForRoot>
+    priv values_for_root_bytes: u64
+    priv recent_blocks: std.VecDeque<u64>
+    priv next_write_version: u64
+    priv stream_watches: Map<u64, Watched>
+    priv stream_watch_accts: Map<codec.Key, u64>
+    priv stream_watch_progs: Map<codec.Key, u64>
+    priv stream_watch_txs: u64
+    priv stream_watch_results: u64
+    priv next_watch_id: u64
+}
+
+pub fn SubscriptionHub.new() -> SubscriptionHub {
+    SubscriptionHub.new_at_us(1u64)
+}
+
+/// Constructs a `SubscriptionHub` whose monotonic account `write_version` counter starts at
+/// `start_us` (pass current wall-clock microseconds on server start so restarts stay monotonic).
+pub fn SubscriptionHub.new_at_us(start_us: u64) -> SubscriptionHub {
+    let initial_ver: u64 = if start_us == 0u64 { 1u64 } else { start_us }
+    SubscriptionHub {
+        active_sockets: 0,
+        active_subs: 0,
+        notifications_sent: 0,
+        fee_oracle: FeeOracle.new(),
+        tip_oracle: TipFloorOracle.new(),
+        global_outbox: GlobalOutboxTracker.new(),
+        outbox_cap_per_socket: MAX_OUTBOX_BYTES,
+
+        clients: [],
+        free_client_slots: [],
+        client_id_to_slot: Map.new(),
+        ip_socket_counts: Map.new(),
+        next_client_id: 1,
+        next_sub_id: 1,
+        processed_subs: 0,
+        finalized_block_logs_subs: 0,
+
+        sub_pos: Map.new(),
+
+        slot_subs: [],
+        root_subs: [],
+        vote_subs: [],
+        last_root_slot: 0,
+        block_all_subs: [],
+        block_mention_idx: Map.new(),
+        block_mention_buckets: [],
+        free_block_mention_buckets: [],
+        signature_idx: Map.new(),
+        signature_buckets: [],
+        free_signature_buckets: [],
+        account_idx: Map.new(),
+        account_buckets: [],
+        free_account_buckets: [],
+        logs_all_subs: [],
+        logs_mention_idx: Map.new(),
+        logs_mention_buckets: [],
+        free_logs_mention_buckets: [],
+        program_idx: Map.new(),
+        program_buckets: [],
+        free_program_buckets: [],
+        blood_state_subs: [],
+        blood_spec_subs: [],
+        latest_blood_state: .None,
+
+        early_slots_ring: std.VecDeque.new(),
+        early_slots_set: Map.new(),
+        early_sigs_ring: std.VecDeque.new(),
+        early_sigs_set: Map.new(),
+        highest_live_block_slot: 0,
+
+        told_layer_slot: 0,
+        told_engine_slot: 0,
+        told_ahead: Map.new(),
+        last_pushed_accounts: Map.new(),
+
+        known_sig_results: Map.new(),
+        known_sig_ring: std.VecDeque.new(),
+        pending_finalized_sigs: [],
+        pending_finalized_blocks: [],
+        values_for_root: [],
+        values_for_root_bytes: 0u64,
+        recent_blocks: std.VecDeque.new(),
+        next_write_version: initial_ver,
+        stream_watches: Map.new(),
+        stream_watch_accts: Map.new(),
+        stream_watch_progs: Map.new(),
+        stream_watch_txs: 0,
+        stream_watch_results: 0,
+        next_watch_id: 1,
+    }
+}
+
+/// Handles one inbound JSON-RPC 2.0 WebSocket text frame (single object or batch array up to 16).
+/// Subscription-ID reply frame is ALWAYS emitted at index 0 before any immediate notifications.
+pub fn SubscriptionHub.handle_ws_text(
+    mut hub: SubscriptionHub,
+    client_id: u64,
+    text: str,
+) -> Vec<str> fails { StreamError } {
+    handle_ws_text_core(mut hub, client_id, text)?
+}
+
+/// Decodes and strictly validates a raw Yellowstone `geyser.proto` `SubscribeRequest` wire payload,
+/// returning its structured JSON representation (`commitment` defaults to `0` = `"processed"`).
+/// Rejects `from_slot` and `entries` with `StreamError.Unimplemented`, and rejects invalid
+/// addresses, invalid filters, or >1,000 filters with `StreamError.InvalidFilter`.
+pub fn SubscriptionHub.decode_grpc_subscribe(proto_bytes: [u8]) -> codec.JsonValue fails { StreamError } {
+    let req = decode_subscribe_request(proto_bytes)?
+    let _ = compile_grpc_subscription(req)?
+    subscribe_request_to_json(req)
+}

@@ -42,7 +42,7 @@ export const MAX_BUNDLE_STATUS_IDS = 5;
 /** For so many signatures the engine is asked one by one how they ended: as many as there can be in the bundles of one question. */
 const MOST_RUNS = MAX_BUNDLE_STATUS_IDS * MAX_BUNDLE_TXS;
 
-/** The same as in state/src/rpc.rs. */
+/** The same as in state/. */
 export const BLOOD_SOLANA_CORE_VERSION = "2.2.0+blood-client-0.0.28";
 export const BLOOD_DIRECT_RPC_ENDPOINT =
   (typeof process !== "undefined" && process.env.NEXT_PUBLIC_RPC_URL?.trim()) ||

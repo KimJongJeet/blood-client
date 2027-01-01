@@ -28,6 +28,7 @@ A test in the same folder. Tests of the node stand beside the code in `*_tests.b
 |---|---|
 | `node/` | `npm test`, `npm run check`, `npm run lint` |
 | `svm/` | `bash svm/blood.sh test`, `node svm/conformance/official.mjs`, `bash svm/sbpf-suite/run.sh` |
+| `state/` | `bash state/blood.sh test` |
 | `amm/` | `npm run amm test`, `npm run amm check`, `npm run amm lint` |
 | `web/` | `npm --prefix web test`, `npm --prefix web run build` |
 

@@ -1,0 +1,85 @@
+/// Account values that the engine has checked against the bank hash of a block that is not final yet. The subscribers
+/// at `finalized` hear of them when the root gets there. What finds no room here reaches them with the next layer.
+namespace streams
+
+const VALUES_FOR_ROOT_MAX: u64 = 4_096u64
+const VALUES_FOR_ROOT_MAX_BYTES: u64 = 64u64 * 1_024u64 * 1_024u64
+
+/// What one push of the engine said about accounts that somebody watches at `finalized`.
+struct ValuesForRoot {
+    newest: u64
+    bytes: u64
+    changes: Vec<LiveAccountChange>
+    units: Map<codec.Key, rpc_accounts.TokenUnits>
+}
+
+/// Whether anybody waits for this value at `finalized`.
+priv fn is_watched_at_finalized(hub: SubscriptionHub, acct: LiveAccountChange) -> bool {
+    if hub.account_idx.get_cloned(acct.pubkey) is .Some(bidx) {
+        for sub in hub.account_buckets[bidx] {
+            if sub.commitment == Commitment.Finalized { return true }
+        }
+    }
+    if acct.lamports > 0 && hub.program_idx.get_cloned(acct.owner) is .Some(bidx) {
+        for sub in hub.program_buckets[bidx] {
+            if sub.commitment == Commitment.Finalized && matches_ws_program_filter(acct.data.view_of(), sub.filter) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn keep_values_for_root(
+    mut hub: SubscriptionHub,
+    move changes: Vec<LiveAccountChange>,
+    units_map: Map<codec.Key, rpc_accounts.TokenUnits>,
+) {
+    let newest: u64 = 0u64
+    let bytes: u64 = 0u64
+    let units: Map<codec.Key, rpc_accounts.TokenUnits> = Map.new()
+    for c in changes {
+        newest = std.num.max(newest, c.slot)
+        bytes += c.data.len() + 128u64
+        if codec.parse_token_account_meta(c.owner, c.data.view_of()) is .Some(meta) {
+            if units_map.get_cloned(meta.mint) is .Some(u) { units.insert(meta.mint, u) }
+        }
+    }
+    if hub.values_for_root.len() >= VALUES_FOR_ROOT_MAX
+        || hub.values_for_root_bytes.saturating_add(bytes) > VALUES_FOR_ROOT_MAX_BYTES
+    {
+        return
+    }
+    hub.values_for_root_bytes += bytes
+    hub.values_for_root.push(ValuesForRoot { newest, bytes, changes: move changes, units: move units })
+}
+
+/// Tells the values whose block is final now, in the order in which they came.
+priv fn tell_values_at_root(mut hub: SubscriptionHub, root_slot: u64) {
+    if hub.values_for_root.is_empty() { return }
+    let waiting: Vec<ValuesForRoot> = []
+    std.mem.swap(mut waiting, mut hub.values_for_root)
+    hub.values_for_root_bytes = 0u64
+    waiting.drain_with { move v =>
+        if v.newest <= root_slot {
+            push_accounts_internal(mut hub, v.changes.view_of(), PushedFrom.Rooted, v.units)
+        } else {
+            hub.values_for_root_bytes += v.bytes
+            hub.values_for_root.push(move v)
+        }
+    }
+}
+
+/// The chain has left this block behind, so its values never become final.
+priv fn drop_values_of_dead_block(mut hub: SubscriptionHub, slot: u64) {
+    if hub.values_for_root.is_empty() { return }
+    let waiting: Vec<ValuesForRoot> = []
+    std.mem.swap(mut waiting, mut hub.values_for_root)
+    hub.values_for_root_bytes = 0u64
+    waiting.drain_with { move v =>
+        if v.newest != slot {
+            hub.values_for_root_bytes += v.bytes
+            hub.values_for_root.push(move v)
+        }
+    }
+}

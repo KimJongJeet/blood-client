@@ -1,0 +1,405 @@
+/// Unit tests for `rpc_chain` Votor finality:
+/// - Exact `e285a77` & `fcf9370` `resolve_finalized_slot_votor` & `parse_final_slot` figures,
+/// - Exact `21981e5` `getSignatureStatuses` transition (31 confirmations at +33, finalized at +34,
+///   plus immediate finality 1-2 slots behind tip under Votor proof),
+/// - `is_lasting_with_votor` / `finality_cache_control` immutable caching gated on faster finality,
+/// - `render_finality_json` JSON escaping & `build_v1_alpenglow_finality_json` wire parity,
+/// - Dynamic `resolve_finalized_slot` advance floor when `votor_finalized_slot` is stale at higher tip,
+///   plus `minContextSlot` enforcement with `commitment: "finalized"` under Votor finality.
+namespace rpc_chain
+
+priv fn m7c_key(tag: u8) -> codec.Key {
+    let b: [u8; 32] = [tag; 32]
+    codec.Key { bytes: b }
+}
+
+priv fn m7c_sig(slot: u64, idx: u64) -> codec.Signature {
+    let b: [u8; 64] = [0u8; 64]
+    std.bytes.store_u64_le_slice(mut b, 0u64, slot)
+    std.bytes.store_u64_le_slice(mut b, 8u64, idx)
+    b[63] = 0x5au8
+    codec.Signature { bytes: b }
+}
+
+priv fn m7c_sig_prefix20(sig: codec.Signature) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        out[i] = sig.bytes[i]
+    }
+    out
+}
+
+priv fn m7c_legacy_tx(sig: codec.Signature, payer: codec.Key, dest: codec.Key, bh: codec.Key) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(200u64)
+    out.push_byte(1u8) // 1 signature
+    out.push_bytes(sig.bytes)
+    out.push_byte(1u8) // num_required_signatures
+    out.push_byte(0u8) // num_readonly_signed
+    out.push_byte(1u8) // num_readonly_unsigned (SystemProgram)
+    out.push_byte(3u8) // 3 account keys
+    out.push_bytes(payer.bytes)
+    out.push_bytes(dest.bytes)
+    out.push_bytes(codec.SYSTEM_PROGRAM_ID.bytes)
+    out.push_bytes(bh.bytes)
+    out.push_byte(1u8) // 1 instruction
+    out.push_byte(2u8) // program_id_index = SystemProgram
+    out.push_byte(2u8) // 2 account indices
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_byte(12u8) // Transfer data (12 bytes)
+    out.push_u32_le(2u32)
+    out.push_u64_le(1_000u64)
+    out.into_vec()
+}
+
+test "rpc-chain e285a77 & fcf9370: resolve_finalized_slot_votor, JSON escaping, head_slot=0 proven, and /finality + /live parsers" {
+    // Exact figures from commit e285a77 (`state/src/rpc.rs`)
+    assert resolve_finalized_slot_votor(500_100u64, 500_095u64) == 500_095u64
+    assert resolve_finalized_slot_votor(500_100u64, 500_098u64) == 500_098u64
+    assert resolve_finalized_slot_votor(500_097u64, 500_098u64) == 500_097u64 // no later than newest block we have
+    assert resolve_finalized_slot_votor(500_200u64, 500_098u64) == 500_168u64 // does not stand still when proofs stop
+    assert resolve_finalized_slot_votor(500_100u64, 0u64) == 500_068u64       // fallback to head - 32
+    assert resolve_finalized_slot_votor(10u64, 0u64) == 0u64                  // saturates without underflow
+    assert resolve_finalized_slot_votor(0u64, 500_095u64) == 500_095u64       // head == 0 returns proven
+
+    // Exact `/finality` JSON parser cases from commit fcf9370
+    let page_ok: codec.JsonValue = .Object([("slot", .Uint(7u64)), ("blockId", .Str("x"))])
+    let page_zero: codec.JsonValue = .Object([("slot", .Uint(0u64))])
+    assert parse_finality_page_slot(page_ok) == .Some(7u64)
+    assert parse_finality_page_slot(page_zero) == .None
+
+    // Exact `/live` JSON parser cases from commit e285a77
+    let live_ok: codec.JsonValue = .Object([
+        ("slot", .Uint(9u64)),
+        ("finality", .Object([("slot", .Uint(7u64)), ("blockId", .Str("x"))])),
+    ])
+    let live_none: codec.JsonValue = .Object([("slot", .Uint(9u64))])
+    assert parse_live_final_slot(live_ok) == .Some(7u64)
+    assert parse_live_final_slot(live_none) == .None
+
+    // `render_finality_json` wire parity with `node/feed.blood::render_finality` (fcf9370)
+    let empty_bytes = render_finality_json(FinalityInfo.none())
+    assert empty_bytes.view_of().eq(b"{\"slot\":0}")
+
+    let info = FinalityInfo {
+        slot: 488_066_785u64,
+        block_id: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+        stake: 350_000_000_000_000u64,
+        total_stake: 400_000_000_000_000u64,
+        rounds: 1u64,
+        check_us: 180u64,
+    }
+    let rendered = render_finality_json(info.duplicate())
+    let .Ok(parsed_val) = try codec.json_parse(rendered.view_of()) else { assert false; return }
+    assert parse_finality_page_info(parsed_val) == .Some(info.duplicate())
+
+    // JSON escaping in `render_finality_json` handles quotes, backslashes, and control chars safely.
+    let tricky_info = FinalityInfo {
+        slot: 42u64,
+        block_id: "blk\"quote\\slash\nline",
+        stake: 10u64,
+        total_stake: 20u64,
+        rounds: 2u64,
+        check_us: 55u64,
+    }
+    let tricky_rendered = render_finality_json(tricky_info.duplicate())
+    let .Ok(tricky_parsed) = try codec.json_parse(tricky_rendered.view_of()) else { assert false; return }
+    assert parse_finality_page_info(tricky_parsed) == .Some(tricky_info)
+
+    // `/v1/alpenglow` finality telemetry payload (both normal head > 0 and bootstrap head == 0)
+    let alpenglow = build_v1_alpenglow_finality_json(
+        488_066_787u64,
+        1129u64,
+        488_066_785u64,
+        .Some(info.duplicate()),
+        .Some([0x11u8; 32]),
+    )
+    assert json_field(alpenglow, "finalizedSlot") == .Uint(488_066_785u64)
+    assert json_field(alpenglow, "votorFinalizedSlot") == .Uint(488_066_785u64)
+    assert json_field(alpenglow, "finalizedByProof") == .Bool(true)
+
+    let alpenglow_boot = build_v1_alpenglow_finality_json(
+        0u64,
+        1129u64,
+        488_066_785u64,
+        .Some(info),
+        .None,
+    )
+    assert json_field(alpenglow_boot, "finalizedSlot") == .Uint(488_066_785u64)
+    assert json_field(alpenglow_boot, "finalizedByProof") == .Bool(true)
+
+    // Stale Votor proof behind 32-slot floor reports `finalizedByProof == false`.
+    let alpenglow_stale = build_v1_alpenglow_finality_json(
+        500_200u64,
+        1129u64,
+        500_098u64,
+        .None,
+        .None,
+    )
+    assert json_field(alpenglow_stale, "finalizedSlot") == .Uint(500_168u64)
+    assert json_field(alpenglow_stale, "finalizedByProof") == .Bool(false)
+}
+
+test "rpc-chain 21981e5 & e285a77: getSignatureStatuses 31->32 transition, Votor fast finality, and is_lasting" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood_m7_rpc_chain_finality_${std.sys.Clock.now()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let store = accounts.AccountStore.empty("")
+        let hist = history.HistoryStore.open(dir, 0u64)?
+        let bmanifest = bank.BankManifest.empty()
+        let sched = leaders.LeaderScheduleCache.empty()
+
+        let base_slot: u64 = 500_000u64
+        let tx_slot: u64 = base_slot + 2u64
+        let payer = m7c_key(0x21u8)
+        let dest = m7c_key(0x22u8)
+        let sig = m7c_sig(tx_slot, 0u64)
+
+        // Seed parent blocks `base_slot`, `base_slot + 1`, and tx block `base_slot + 2`
+        for s in base_slot..tx_slot {
+            hist.put_block(history.StoredBlockRecord {
+                slot: s,
+                parent_slot: s - 1u64,
+                blockhash: m7c_key((s & 0xffu64).to_u8()),
+                parent_blockhash: m7c_key(((s - 1u64) & 0xffu64).to_u8()),
+                block_time: .Some(1_798_000_000i64 + s.to_i64()),
+                block_height: s,
+                total_tx_count: 0u32,
+                generation: 0u32,
+                txs: [],
+            }, [])?
+        }
+
+        let bh_tx = m7c_key((tx_slot & 0xffu64).to_u8())
+        let raw_tx = m7c_legacy_tx(sig, payer, dest, m7c_key(((tx_slot - 1u64) & 0xffu64).to_u8()))
+        hist.put_block(history.StoredBlockRecord {
+            slot: tx_slot,
+            parent_slot: tx_slot - 1u64,
+            blockhash: bh_tx,
+            parent_blockhash: m7c_key(((tx_slot - 1u64) & 0xffu64).to_u8()),
+            block_time: .Some(1_798_000_000i64 + tx_slot.to_i64()),
+            block_height: tx_slot,
+            total_tx_count: 1u32,
+            generation: 0u32,
+            txs: [history.StoredTxRecord { rank: 0u32, signature: sig, raw_tx: move raw_tx, has_memo: false }],
+        }, [(payer, [0u32])])?
+
+        // Confirm tx with 2 peers and full effects (fee + pre/post balances)
+        hist.put_effects(tx_slot, 0u32, history.TxEffect {
+            fee: 5_000u64,
+            err_json: .None,
+            pre_balances: [1_000_000u64, 0u64, 1u64],
+            post_balances: [994_000u64, 1_000u64, 1u64],
+            pre_token_balances_json: "[]",
+            post_token_balances_json: "[]",
+            log_messages: .Some([
+                "Program 11111111111111111111111111111111 invoke [1]",
+                "Program 11111111111111111111111111111111 success",
+            ]),
+            inner_instructions_json: .None,
+            compute_units: .Some(450u64),
+            return_data_json: .None,
+            verified: true,
+        })?
+        let pfx = m7c_sig_prefix20(sig)
+        hist.record_peer_result("peer-alpha", tx_slot, bh_tx, pfx, .None)
+        hist.record_peer_result("peer-beta", tx_slot, bh_tx, pfx, .None)
+
+        // Add block `tx_slot + 1` (tip = base_slot + 3): only 1 block behind tip!
+        hist.put_block(history.StoredBlockRecord {
+            slot: base_slot + 3u64,
+            parent_slot: tx_slot,
+            blockhash: m7c_key(0x03u8),
+            parent_blockhash: bh_tx,
+            block_time: .Some(1_798_000_000i64 + (base_slot + 3u64).to_i64()),
+            block_height: base_slot + 3u64,
+            total_tx_count: 0u32,
+            generation: 0u32,
+            txs: [],
+        }, [])?
+
+        let sig_b58 = codec.sig_to_base58(sig)
+        let exact_early = tap.ExactState.new(base_slot + 3u64, base_slot + 3u64)
+
+        // 1. Without Votor proof (votor == 0): tx at `base_slot + 2` is NOT finalized yet -> `is_lasting == false`!
+        let ctx_no_votor = chain_ctx_with_votor_finalized(move ChainContext.default_ctx(), base_slot + 3u64, 0u64)
+        let v1_tx_before = format_rest_v1_tx(sig_b58, .None, store, mut hist, exact_early, bmanifest, ctx_no_votor)
+        assert v1_tx_before.status == 200u16
+        assert !v1_tx_before.is_lasting
+        assert finality_cache_control(v1_tx_before.body, tx_slot, base_slot + 3u64, 0u64) == "no-store"
+
+        // 2. With Votor proof at `tx_slot` (just 1 slot behind tip `base_slot + 3`!):
+        //    `getSlot(finalized)` returns `tx_slot`, `getSignatureStatuses` returns finalized,
+        //    AND `/v1/tx` & `/v1/block` immediately become `is_lasting == true` (immutable Cache-Control)!
+        let ctx_votor = chain_ctx_with_votor_finalized(move ChainContext.default_ctx(), base_slot + 3u64, tx_slot)
+        let slot_res = dispatch_chain_method_with_ctx(
+            "getSlot",
+            .Array([.Object([("commitment", .Str("finalized"))])]),
+            store, mut hist, exact_early, bmanifest, sched, ctx_votor,
+        )?
+        assert slot_res.result == .Uint(tx_slot)
+
+        let st_votor = dispatch_chain_method_with_ctx(
+            "getSignatureStatuses",
+            .Array([.Array([.Str(sig_b58.clone())])]),
+            store, mut hist, exact_early, bmanifest, sched, ctx_votor,
+        )?
+        let st_votor_0 = json_at_cloned(json_field(st_votor.result, "value"), 0u64) ?? .Null
+        assert json_field(st_votor_0, "confirmations") == .Null
+        assert json_field(st_votor_0, "confirmationStatus") == .Str("finalized")
+
+        let v1_tx_after = format_rest_v1_tx(sig_b58, .None, store, mut hist, exact_early, bmanifest, ctx_votor)
+        assert v1_tx_after.status == 200u16
+        assert v1_tx_after.is_lasting
+        assert finality_cache_control(v1_tx_after.body, tx_slot, base_slot + 3u64, tx_slot)
+            == "public, max-age=60, s-maxage=86400, immutable"
+
+        let v1_blk_after = format_rest_v1_block(codec.format_u64(tx_slot), .None, store, mut hist, exact_early, bmanifest, ctx_votor)
+        assert v1_blk_after.status == 200u16
+        assert v1_blk_after.is_lasting
+
+        // 3. Exact `21981e5` (`state/src/rpc/signatures.rs`) regression without Votor proof:
+        //    Fill `base_slot + 4 .. base_slot + 34` (so tip = base_slot + 33 -> 31 confirmations above tx_slot).
+        for s in (base_slot + 4u64)..(base_slot + 34u64) {
+            hist.put_block(history.StoredBlockRecord {
+                slot: s,
+                parent_slot: s - 1u64,
+                blockhash: m7c_key((s & 0xffu64).to_u8()),
+                parent_blockhash: m7c_key(((s - 1u64) & 0xffu64).to_u8()),
+                block_time: .Some(1_798_000_000i64 + s.to_i64()),
+                block_height: s,
+                total_tx_count: 0u32,
+                generation: 0u32,
+                txs: [],
+            }, [])?
+        }
+        let exact_33 = tap.ExactState.new(base_slot + 33u64, base_slot + 33u64)
+        let ctx_33 = chain_ctx_with_votor_finalized(move ChainContext.default_ctx(), base_slot + 33u64, 0u64)
+        let st_33 = dispatch_chain_method_with_ctx(
+            "getSignatureStatuses",
+            .Array([.Array([.Str(sig_b58.clone())])]),
+            store, mut hist, exact_33, bmanifest, sched, ctx_33,
+        )?
+        let item_33 = json_at_cloned(json_field(st_33.result, "value"), 0u64) ?? .Null
+        assert json_field(item_33, "confirmations") == .Uint(31u64)
+        assert json_field(item_33, "confirmationStatus") == .Str("confirmed")
+
+        // Put block `base_slot + 34` -> 32 blocks later it is final in any case!
+        let s34 = base_slot + 34u64
+        hist.put_block(history.StoredBlockRecord {
+            slot: s34,
+            parent_slot: s34 - 1u64,
+            blockhash: m7c_key((s34 & 0xffu64).to_u8()),
+            parent_blockhash: m7c_key(((s34 - 1u64) & 0xffu64).to_u8()),
+            block_time: .Some(1_798_000_000i64 + s34.to_i64()),
+            block_height: s34,
+            total_tx_count: 0u32,
+            generation: 0u32,
+            txs: [],
+        }, [])?
+        let exact_34 = tap.ExactState.new(s34, s34)
+        let ctx_34 = chain_ctx_with_votor_finalized(move ChainContext.default_ctx(), s34, 0u64)
+        let st_34 = dispatch_chain_method_with_ctx(
+            "getSignatureStatuses",
+            .Array([.Array([.Str(sig_b58)])]),
+            store, mut hist, exact_34, bmanifest, sched, ctx_34,
+        )?
+        let item_34 = json_at_cloned(json_field(st_34.result, "value"), 0u64) ?? .Null
+        assert json_field(item_34, "confirmations") == .Null
+        assert json_field(item_34, "confirmationStatus") == .Str("finalized")
+    }
+}
+
+test "rpc-chain B2: stale votor_finalized_slot advances via 32-slot floor and minContextSlot honors Votor finality" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood_m7_rpc_chain_b2_${std.sys.Clock.now()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let store = accounts.AccountStore.empty("")
+        let hist = history.HistoryStore.open(dir, 0u64)?
+        let bmanifest = bank.BankManifest.empty()
+        let sched = leaders.LeaderScheduleCache.empty()
+
+        let tip: u64 = 500_200u64
+        hist.put_block(history.StoredBlockRecord {
+            slot: tip,
+            parent_slot: tip - 1u64,
+            blockhash: m7c_key(0xc8u8),
+            parent_blockhash: m7c_key(0xc7u8),
+            block_time: .Some(1_798_500_200i64),
+            block_height: tip,
+            total_tx_count: 0u32,
+            generation: 0u32,
+            txs: [],
+        }, [])?
+        let exact = tap.ExactState.new(tip, tip)
+
+        // 1. Stale `ctx.votor_finalized_slot = 500_098` at `tip = 500_200`:
+        //    `chain_ctx_with_votor_finalized` stores raw watermark (500_098) without baking a stale value,
+        //    and `dispatch_chain_method_with_ctx` resolves dynamically to `500_168` (`tip - 32`).
+        let ctx_stale = chain_ctx_with_votor_finalized(move ChainContext.default_ctx(), 500_100u64, 500_098u64)
+        assert ctx_stale.votor_finalized_slot == 500_098u64
+        assert resolve_finalized_slot(tip, ctx_stale) == 500_168u64
+
+        let stale_slot = dispatch_chain_method_with_ctx(
+            "getSlot",
+            .Array([.Object([("commitment", .Str("finalized"))])]),
+            store, mut hist, exact, bmanifest, sched, ctx_stale,
+        )?
+        assert stale_slot.result == .Uint(500_168u64)
+
+        // `minContextSlot == 500_168` succeeds; `500_169` refuses with `-32016` and `contextSlot == 500_168`.
+        let stale_min_ok = dispatch_chain_method_with_ctx(
+            "getSlot",
+            .Array([.Object([("commitment", .Str("finalized")), ("minContextSlot", .Uint(500_168u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx_stale,
+        )?
+        assert stale_min_ok.result == .Uint(500_168u64)
+
+        let stale_min_err = try dispatch_chain_method_with_ctx(
+            "getSlot",
+            .Array([.Object([("commitment", .Str("finalized")), ("minContextSlot", .Uint(500_169u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx_stale,
+        )
+        match stale_min_err {
+            .Err(err) => {
+                assert err.code == ERR_MIN_CONTEXT_SLOT
+                let .Some(d) = err.data else { assert false; return }
+                assert json_field(d, "contextSlot") == .Uint(500_168u64)
+            },
+            .Ok(_) => { assert false },
+        }
+
+        // 2. Live Votor finality at `500_198` (2 slots behind tip `500_200`):
+        //    `minContextSlot: 500_198` with `commitment: "finalized"` succeeds under Votor finality,
+        //    while `minContextSlot: 500_199` fails with `-32016` (`contextSlot: 500_198`).
+        let ctx_live = chain_ctx_with_votor_finalized(move ChainContext.default_ctx(), tip, 500_198u64)
+        assert ctx_live.votor_finalized_slot == 500_198u64
+
+        let live_min_ok = dispatch_chain_method_with_ctx(
+            "getSlot",
+            .Array([.Object([("commitment", .Str("finalized")), ("minContextSlot", .Uint(500_198u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx_live,
+        )?
+        assert live_min_ok.result == .Uint(500_198u64)
+
+        let live_min_err = try dispatch_chain_method_with_ctx(
+            "getSlot",
+            .Array([.Object([("commitment", .Str("finalized")), ("minContextSlot", .Uint(500_199u64))])]),
+            store, mut hist, exact, bmanifest, sched, ctx_live,
+        )
+        match live_min_err {
+            .Err(err) => {
+                assert err.code == ERR_MIN_CONTEXT_SLOT
+                let .Some(d) = err.data else { assert false; return }
+                assert json_field(d, "contextSlot") == .Uint(500_198u64)
+            },
+            .Ok(_) => { assert false },
+        }
+    }
+}

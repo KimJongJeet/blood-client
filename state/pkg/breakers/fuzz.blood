@@ -1,0 +1,2457 @@
+/// `breakers` — Deterministic xorshift64* + structural mutation fuzzer
+/// targeting all 11 parser families across `state-blood` under Rule 7 ("Everything from
+/// the network is hostile"): zero traps, zero panics, zero OOMs, and bounded outputs.
+namespace breakers
+
+/// Maximum payload size generated for random byte blobs and mutations (4 KiB).
+pub const FUZZ_MAX_BLOB_LEN: u64 = 4_096
+
+/// Strict output bound passed to decompression parsers during fuzzing (16 KiB).
+pub const FUZZ_DECOMPRESS_MAX_OUT: u64 = 16_384
+
+/// Strict window bound passed to streaming zstd fuzzing (64 KiB).
+pub const FUZZ_ZSTD_MAX_WINDOW: u64 = 65_536
+
+/// Strict HTTP body bound during fuzzing (16 KiB).
+pub const FUZZ_HTTP_MAX_BODY: u64 = 16_384
+
+/// Strict WebSocket frame bound during fuzzing (16 KiB).
+pub const FUZZ_WS_MAX_FRAME: u64 = 16_384
+
+/// Non-zero Weyl fallback constant when seed == 0.
+priv const XORSHIFT_FALLBACK_SEED: u64 = 0x9e37_79b9_7f4a_7c15u64
+priv const XORSHIFT_STAR_MULT: u64 = 0x2545_f491_4f6c_dd1du64
+
+priv const B58_CHARS: [u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+priv const B64_CHARS: [u8; 65] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+priv const PATH_CHARS: [u8; 44] = b"abcdefghijklmnopqrstuvwxyz0123456789.-_/\\:?="
+priv const JSON_CHARS: [u8; 32] = b"{}[]:,\"truefalsn0123456789.-eE\\u"
+priv const HTTP_CHARS: [u8; 40] = b"GETPOS /HTTP1.0\r\n:;-_0123456789abcdefCL;"
+
+priv const BOUNDARY_LENS: [u64; 34] = [
+    0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 31, 32, 48, 51, 52,
+    63, 64, 88, 128, 136, 165, 188, 192, 256, 384, 512, 704, 1024, 1203, 1232, 2048,
+]
+
+priv const INTERESTING_U8: [u8; 12] = [
+    0x00, 0x01, 0x02, 0x07, 0x08, 0x1f, 0x20, 0x7e, 0x7f, 0x80, 0xfe, 0xff,
+]
+
+priv const INTERESTING_U64: [u64; 10] = [
+    0u64,
+    1u64,
+    0x7fffu64,
+    0xffffu64,
+    0x7fff_ffffu64,
+    0xffff_ffffu64,
+    0x0000_0001_0000_0000u64,
+    0x7fff_ffff_ffff_ffffu64,
+    0x8000_0000_0000_0000u64,
+    0xffff_ffff_ffff_ffffu64,
+]
+
+// ============================================================================
+// Deterministic xorshift64* PRNG
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct FuzzRng {
+    pub state: u64
+}
+
+pub fn FuzzRng.new(seed: u64) -> FuzzRng {
+    let s = if seed == 0 { XORSHIFT_FALLBACK_SEED } else { seed }
+    FuzzRng { state: s }
+}
+
+/// Mixes a base seed with a family tag to give every parser family an independent stream.
+pub fn FuzzRng.for_family(seed: u64, tag: u64) -> FuzzRng {
+    let mixed = seed ^ std.u64.wrapping_mul(tag ^ XORSHIFT_FALLBACK_SEED, XORSHIFT_STAR_MULT)
+    let r = FuzzRng.new(mixed)
+    let _ = r.next_u64()
+    r
+}
+
+@overflow(wrap)
+pub fn FuzzRng.next_u64(mut r: FuzzRng) -> u64 {
+    let x = r.state
+    if x == 0 {
+        x = XORSHIFT_FALLBACK_SEED
+    }
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    r.state = x
+    x.wrapping_mul(XORSHIFT_STAR_MULT)
+}
+
+pub fn FuzzRng.next_u32(mut r: FuzzRng) -> u32 {
+    (r.next_u64() >> 32).to_u32()
+}
+
+pub fn FuzzRng.next_u16(mut r: FuzzRng) -> u16 {
+    (r.next_u64() >> 48).to_u16()
+}
+
+pub fn FuzzRng.next_u8(mut r: FuzzRng) -> u8 {
+    (r.next_u64() >> 56).to_u8()
+}
+
+pub fn FuzzRng.next_range(mut r: FuzzRng, upper: u64) -> u64 {
+    if upper <= 1 {
+        return 0
+    }
+    r.next_u64() % upper
+}
+
+pub fn FuzzRng.next_bool(mut r: FuzzRng) -> bool {
+    (r.next_u64() & 1u64) != 0
+}
+
+pub fn FuzzRng.random_array32(mut r: FuzzRng) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..4 {
+        let w = r.next_u64()
+        std.bytes.store_u64_le_slice(mut out, i * 8, w)
+    }
+    out
+}
+
+pub fn FuzzRng.random_array64(mut r: FuzzRng) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0u64..8 {
+        let w = r.next_u64()
+        std.bytes.store_u64_le_slice(mut out, i * 8, w)
+    }
+    out
+}
+
+/// Generates a random byte blob of length in `0..=max_len`, mixing boundary lengths,
+/// short blobs, medium blobs, and full up-to-4096-byte blobs.
+pub fn FuzzRng.random_bytes(mut r: FuzzRng, max_len: u64) -> Vec<u8> {
+    let cap = if max_len > FUZZ_MAX_BLOB_LEN { FUZZ_MAX_BLOB_LEN } else { max_len }
+    let pick = r.next_range(10)
+    let len: u64 = if cap == 0 {
+        0
+    } else if pick < 3 {
+        let b = BOUNDARY_LENS[r.next_range(BOUNDARY_LENS.len())]
+        if b <= cap { b } else { r.next_range(cap + 1) }
+    } else if pick < 6 {
+        r.next_range(std.num.min(cap, 128) + 1)
+    } else if pick < 8 {
+        r.next_range(std.num.min(cap, 512) + 1)
+    } else {
+        r.next_range(cap + 1)
+    }
+
+    let out: Vec<u8> = Vec.with_capacity_u8(len)
+    let full_words = len / 8
+    for _ in 0u64..full_words {
+        let w = r.next_u64()
+        out.push((w & 0xff).to_u8())
+        out.push(((w >> 8) & 0xff).to_u8())
+        out.push(((w >> 16) & 0xff).to_u8())
+        out.push(((w >> 24) & 0xff).to_u8())
+        out.push(((w >> 32) & 0xff).to_u8())
+        out.push(((w >> 40) & 0xff).to_u8())
+        out.push(((w >> 48) & 0xff).to_u8())
+        out.push(((w >> 56) & 0xff).to_u8())
+    }
+    let rem = len % 8
+    if rem > 0 {
+        let tail = r.next_u64()
+        for k in 0u64..rem {
+            out.push(((tail >> (k * 8)) & 0xff).to_u8())
+        }
+    }
+    out
+}
+
+pub fn FuzzRng.random_alphabet_str(mut r: FuzzRng, alphabet: [u8], max_len: u64) -> str {
+    if alphabet.is_empty() || max_len == 0 {
+        return ""
+    }
+    let len = r.next_range(max_len + 1)
+    let out = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        out.push_byte(alphabet[r.next_range(alphabet.len())])
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+pub fn FuzzRng.random_ascii_str(mut r: FuzzRng, max_len: u64) -> str {
+    let len = r.next_range(max_len + 1)
+    let out = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        // Cover NUL, control bytes, printable ASCII, and DEL (all valid single-byte UTF-8 < 0x80).
+        out.push_byte(r.next_u8() & 0x7fu8)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+// ============================================================================
+// Structural Byte & String Mutators
+// ============================================================================
+
+priv fn copy_slice(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(src.len())
+    out.push_bytes(src)
+    out
+}
+
+priv fn put_u32_le_vec(mut dst: Vec<u8>, off: u64, v: u32) {
+    if off + 4 > dst.len() { return }
+    dst[off] = (v & 0xff).to_u8()
+    dst[off + 1] = ((v >> 8) & 0xff).to_u8()
+    dst[off + 2] = ((v >> 16) & 0xff).to_u8()
+    dst[off + 3] = ((v >> 24) & 0xff).to_u8()
+}
+
+priv fn put_u64_le_vec(mut dst: Vec<u8>, off: u64, v: u64) {
+    if off + 8 > dst.len() { return }
+    dst[off] = (v & 0xff).to_u8()
+    dst[off + 1] = ((v >> 8) & 0xff).to_u8()
+    dst[off + 2] = ((v >> 16) & 0xff).to_u8()
+    dst[off + 3] = ((v >> 24) & 0xff).to_u8()
+    dst[off + 4] = ((v >> 32) & 0xff).to_u8()
+    dst[off + 5] = ((v >> 40) & 0xff).to_u8()
+    dst[off + 6] = ((v >> 48) & 0xff).to_u8()
+    dst[off + 7] = ((v >> 56) & 0xff).to_u8()
+}
+
+priv fn put_slice_vec(mut dst: Vec<u8>, off: u64, src: [u8]) {
+    if off + src.len() > dst.len() { return }
+    for i in 0u64..src.len() {
+        dst[off + i] = src[i]
+    }
+}
+
+/// Flips 1..=8 random bits inside a copy of `src`.
+pub fn mutate_bit_flip(mut r: FuzzRng, src: [u8]) -> Vec<u8> {
+    let out = copy_slice(src)
+    if out.is_empty() {
+        return r.random_bytes(32)
+    }
+    let flips = 1 + r.next_range(8)
+    for _ in 0u64..flips {
+        let idx = r.next_range(out.len())
+        let bit: u8 = 1u8 << r.next_range(8).to_u8()
+        out[idx] = out[idx] ^ bit
+    }
+    out
+}
+
+/// Swaps 1..=4 random byte pairs inside a copy of `src`.
+pub fn mutate_byte_swap(mut r: FuzzRng, src: [u8]) -> Vec<u8> {
+    let out = copy_slice(src)
+    if out.len() < 2 {
+        return mutate_bit_flip(mut r, src)
+    }
+    let swaps = 1 + r.next_range(4)
+    for _ in 0u64..swaps {
+        let a = r.next_range(out.len())
+        let b = if r.next_bool() && a + 1 < out.len() { a + 1 } else { r.next_range(out.len()) }
+        let tmp = out[a]
+        out[a] = out[b]
+        out[b] = tmp
+    }
+    out
+}
+
+/// Truncates `src` to a random prefix `0..src.len()`.
+pub fn mutate_truncate(mut r: FuzzRng, src: [u8]) -> Vec<u8> {
+    if src.is_empty() {
+        return []
+    }
+    let cut = if r.next_range(4) == 0 {
+        src.len() - 1
+    } else {
+        r.next_range(src.len())
+    }
+    copy_slice(src[0..cut])
+}
+
+/// Splices a `0xFFFF_FFFF_FFFF_FFFF` (or `0xFFFF_FFFF` / `0x7FFF_FFFF_FFFF_FFFF`) length bomb
+/// into a copy of `src`, favoring header/length offsets as well as random offsets.
+pub fn mutate_length_bomb(mut r: FuzzRng, src: [u8]) -> Vec<u8> {
+    let out = copy_slice(src)
+    if out.len() < 8 {
+        let need = 8 - out.len()
+        for _ in 0u64..need {
+            out.push(0xffu8)
+        }
+    }
+    let bomb = if r.next_range(3) != 0 {
+        0xffff_ffff_ffff_ffffu64
+    } else {
+        INTERESTING_U64[r.next_range(INTERESTING_U64.len())]
+    }
+    let max_off = out.len() - 8
+    let off: u64 = if max_off == 0 {
+        0
+    } else if r.next_bool() {
+        // Structural offsets near the front of headers/records.
+        let picks: [u64; 10] = [0, 1, 2, 4, 8, 12, 16, 24, 32, 40]
+        let cand = picks[r.next_range(picks.len())]
+        if cand <= max_off { cand } else { r.next_range(max_off + 1) }
+    } else {
+        r.next_range(max_off + 1)
+    }
+    put_u64_le_vec(mut out, off, bomb)
+    out
+}
+
+/// Stacks 2..=4 mutations (interesting values, length bombs, bit flips, truncation, extension).
+pub fn mutate_havoc(mut r: FuzzRng, src: [u8], max_len: u64) -> Vec<u8> {
+    let out = copy_slice(src)
+    let rounds = 2 + r.next_range(3)
+    for _ in 0u64..rounds {
+        let op = r.next_range(6)
+        if op == 0 && !out.is_empty() {
+            let idx = r.next_range(out.len())
+            out[idx] = INTERESTING_U8[r.next_range(INTERESTING_U8.len())]
+        } else if op == 1 && out.len() >= 4 {
+            let off = r.next_range(out.len() - 3)
+            let v: u32 = if r.next_bool() { 0xffff_ffffu32 } else { 0x8000_0000u32 }
+            put_u32_le_vec(mut out, off, v)
+        } else if op == 2 && !out.is_empty() {
+            let idx = r.next_range(out.len())
+            out[idx] = out[idx] ^ (1u8 << r.next_range(8).to_u8())
+        } else if op == 3 && out.len() > 1 {
+            let new_len = r.next_range(out.len())
+            out.truncate(new_len)
+        } else if op == 4 && out.len() < max_len {
+            let extra = 1 + r.next_range(std.num.min(64, max_len - out.len()))
+            for _ in 0u64..extra {
+                out.push(r.next_u8())
+            }
+        } else if out.len() >= 8 {
+            let off = r.next_range(out.len() - 7)
+            put_u64_le_vec(mut out, off, 0xffff_ffff_ffff_ffffu64)
+        }
+    }
+    out
+}
+
+/// Dispatches across all 6 fuzzing modes:
+/// 0 = pure random blob (0..=max_len), 1 = bit flip, 2 = byte swap,
+/// 3 = truncate, 4 = length bomb, 5 = havoc combo.
+pub fn mutate_corpus(mut r: FuzzRng, corpus: [u8], mode: u64, max_len: u64) -> Vec<u8> {
+    let m = mode % 6
+    if m == 0 {
+        r.random_bytes(max_len)
+    } else if m == 1 {
+        mutate_bit_flip(mut r, corpus)
+    } else if m == 2 {
+        mutate_byte_swap(mut r, corpus)
+    } else if m == 3 {
+        mutate_truncate(mut r, corpus)
+    } else if m == 4 {
+        mutate_length_bomb(mut r, corpus)
+    } else {
+        mutate_havoc(mut r, corpus, max_len)
+    }
+}
+
+/// Mutates `corpus` while preserving its leading `prefix_len` magic/discriminator bytes on half
+/// of non-random invocations, driving mutations past outer magic checks deep into inner decoders.
+pub fn mutate_preserve_magic(mut r: FuzzRng, corpus: [u8], prefix_len: u64, mode: u64, max_len: u64) -> Vec<u8> {
+    let out = mutate_corpus(mut r, corpus, mode, max_len)
+    let m = mode % 6
+    if m != 0 && m != 3 && prefix_len > 0 && corpus.len() >= prefix_len && out.len() >= prefix_len && r.next_bool() {
+        for i in 0u64..prefix_len {
+            out[i] = corpus[i]
+        }
+    }
+    out
+}
+
+/// Mutates a UTF-8 string across random strings, flips, swaps, truncation, and overflow/traversal bombs.
+pub fn mutate_str(mut r: FuzzRng, corpus: str, alphabet: [u8], mode: u64, max_len: u64) -> str {
+    let m = mode % 6
+    if m == 0 {
+        return if r.next_bool() {
+            r.random_alphabet_str(alphabet, max_len)
+        } else {
+            r.random_ascii_str(max_len)
+        }
+    }
+    let raw = std.bytes.of_str(corpus)
+    if m == 1 {
+        if raw.is_empty() {
+            return r.random_ascii_str(32)
+        }
+        let flips = 1 + r.next_range(4)
+        for _ in 0u64..flips {
+            let idx = r.next_range(raw.len())
+            raw[idx] = (raw[idx] ^ (1u8 << r.next_range(7).to_u8())) & 0x7fu8
+        }
+        return match try std.bytes.to_str(raw.view_of()) { .Ok(s) => s, .Err(_) => "" }
+    }
+    if m == 2 {
+        if raw.len() >= 2 {
+            let a = r.next_range(raw.len())
+            let b = r.next_range(raw.len())
+            let t = raw[a]
+            raw[a] = raw[b]
+            raw[b] = t
+        }
+        return match try std.bytes.to_str(raw.view_of()) { .Ok(s) => s, .Err(_) => "" }
+    }
+    if m == 3 {
+        if raw.is_empty() { return "" }
+        let cut = r.next_range(raw.len())
+        return match try std.bytes.to_str(raw.view_of()[0..cut]) { .Ok(s) => s, .Err(_) => "" }
+    }
+    if m == 4 {
+        let pick = r.next_range(6)
+        if pick == 0 { return "18446744073709551615" }
+        if pick == 1 { return "99999999999999999999999999999999" }
+        if pick == 2 { return "accounts/../../18446744073709551615.999999999999999999999" }
+        if pick == 3 { return "snapshot-18446744073709551615-11111111111111111111111111111111.tar.zst" }
+        if pick == 4 { return "incremental-snapshot-18446744073709551615-0-Hash.tar.bz2" }
+        let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+        out.push_bytes(raw.view_of())
+        out.push_byte(0u8)
+        out.push_str("/../==")
+        return std.bytes.Bytes.into_str(move out) ?? ""
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    let split = if raw.is_empty() { 0 } else { r.next_range(raw.len() + 1) }
+    out.push_bytes(raw.view_of()[0..split])
+    let add = 1 + r.next_range(16)
+    for _ in 0u64..add {
+        if !alphabet.is_empty() {
+            out.push_byte(alphabet[r.next_range(alphabet.len())])
+        } else {
+            out.push_byte(r.next_u8() & 0x7fu8)
+        }
+    }
+    out.push_bytes(raw.view_of()[split..raw.len()])
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Recomputes the trailing CRC32C on a mutated `"BSDC"` descriptor so inner structural bounds are hammered.
+priv fn fix_bsdc_crc(mut buf: Vec<u8>) {
+    if buf.len() < safe.DESCRIPTOR_MIN_LEN { return }
+    if buf[0] != safe.DESCRIPTOR_MAGIC[0]
+        || buf[1] != safe.DESCRIPTOR_MAGIC[1]
+        || buf[2] != safe.DESCRIPTOR_MAGIC[2]
+        || buf[3] != safe.DESCRIPTOR_MAGIC[3]
+    {
+        return
+    }
+    let payload_len = buf.len() - 4
+    let crc = hash.crc32c(buf.view_of()[0..payload_len])
+    put_u32_le_vec(mut buf, payload_len, crc)
+}
+
+/// Recomputes the USTAR octal checksum at bytes 148..156 of block 0 so mutated tar headers reach inner parsers.
+priv fn fix_tar_block0_checksum(mut buf: Vec<u8>) {
+    if buf.len() < 512 { return }
+    for i in 148u64..156 {
+        buf[i] = ' '
+    }
+    let sum: u64 = 0
+    for i in 0u64..512 {
+        sum += buf[i].to_u64()
+    }
+    let v = sum
+    let i: u64 = 6
+    let zero_ch: u8 = '0'
+    while i > 0 {
+        i -= 1
+        buf[148 + i] = zero_ch + (v & 7).to_u8()
+        v = v >> 3
+    }
+    buf[154] = 0u8
+    buf[155] = ' '
+}
+
+// ============================================================================
+// Valid Corpus Builders (across all 11 parser families)
+// ============================================================================
+
+priv fn make_fuzz_key(tag: u8, id: u8) -> codec.Key {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0] = tag
+    bytes[1] = id
+    bytes[31] = tag ^ id ^ 0x5au8
+    codec.Key { bytes }
+}
+
+priv fn make_fuzz_sig(tag: u8) -> codec.Signature {
+    let bytes: [u8; 64] = [tag; 64]
+    bytes[0] = tag ^ 0x11u8
+    bytes[63] = tag ^ 0x77u8
+    codec.Signature { bytes }
+}
+
+priv fn build_valid_legacy_tx() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    codec.write_short_vec_len(mut out, 1)
+    out.push_bytes(make_fuzz_sig(0x31).bytes)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, 3)
+    out.push_bytes(make_fuzz_key(0x11, 1).bytes)
+    out.push_bytes(make_fuzz_key(0x22, 2).bytes)
+    out.push_bytes(codec.SYSTEM_PROGRAM_ID.bytes)
+    out.push_bytes(make_fuzz_key(0xaa, 3).bytes)
+    codec.write_short_vec_len(mut out, 1)
+    out.push_byte(2u8)
+    codec.write_short_vec_len(mut out, 2)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, 12)
+    out.push_u32_le(2u32)
+    out.push_u64_le(1_000_000)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_valid_v0_tx() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    codec.write_short_vec_len(mut out, 1)
+    out.push_bytes(make_fuzz_sig(0x41).bytes)
+    out.push_byte(0x80u8)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, 2)
+    out.push_bytes(make_fuzz_key(0x11, 4).bytes)
+    out.push_bytes(codec.COMPUTE_BUDGET_PROGRAM_ID.bytes)
+    out.push_bytes(make_fuzz_key(0xbb, 5).bytes)
+    codec.write_short_vec_len(mut out, 1)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, 0)
+    codec.write_short_vec_len(mut out, 5)
+    out.push_byte(2u8)
+    out.push_u32_le(200_000u32)
+    codec.write_short_vec_len(mut out, 1)
+    out.push_bytes(make_fuzz_key(0xcc, 6).bytes)
+    codec.write_short_vec_len(mut out, 1)
+    out.push_byte(0u8)
+    codec.write_short_vec_len(mut out, 1)
+    out.push_byte(1u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_valid_v1_tx() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(codec.TX_V1_PREFIX)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_u32_le(0x07u32)
+    out.push_bytes(make_fuzz_key(0xdd, 7).bytes)
+    out.push_byte(1u8)
+    out.push_byte(2u8)
+    out.push_bytes(make_fuzz_key(0x11, 8).bytes)
+    out.push_bytes(codec.SYSTEM_PROGRAM_ID.bytes)
+    out.push_u64_le(5_000)
+    out.push_u32_le(300_000u32)
+    out.push_byte(1u8)
+    out.push_byte(1u8)
+    out.push_u16_le(4u16)
+    out.push_byte(0u8)
+    out.push_u32_le(0u32)
+    out.push_bytes(make_fuzz_sig(0x51).bytes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_valid_token_account(is_t22: bool) -> Vec<u8> {
+    let len: u64 = if is_t22 { 170 } else { 165 }
+    let buf = Vec.filled<u8>(len, 0u8)
+    put_slice_vec(mut buf, 0, make_fuzz_key(0x21, 1).bytes)
+    put_slice_vec(mut buf, 32, make_fuzz_key(0x22, 2).bytes)
+    put_u64_le_vec(mut buf, 64, 1_234_567_890)
+    put_u32_le_vec(mut buf, 72, 1u32)
+    put_slice_vec(mut buf, 76, make_fuzz_key(0x23, 3).bytes)
+    buf[108] = 1u8
+    put_u32_le_vec(mut buf, 109, 0u32)
+    put_u64_le_vec(mut buf, 121, 500)
+    put_u32_le_vec(mut buf, 129, 1u32)
+    put_slice_vec(mut buf, 133, make_fuzz_key(0x24, 4).bytes)
+    if is_t22 {
+        buf[165] = 2u8
+    }
+    buf
+}
+
+priv fn build_valid_rent_sysvar() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(17)
+    out.push_u64_le(3_480)
+    out.push_u64_le(std.f64.to_bits(2.0))
+    out.push_byte(50u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_valid_json_corpus() -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    out.push(copy_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getAccountInfo\",\"params\":[\"11111111111111111111111111111111\",{\"encoding\":\"base64+zstd\",\"commitment\":\"confirmed\"}]}"))
+    out.push(copy_slice(b"[null,true,false,-0,-9223372036854775808,18446744073709551615,3.141592653589793,\"esc\\n\\t\\u0041\\uD83D\\uDE00\",{\"a\":[1,2,3]}]"))
+    // Deep nesting bomb (200 nested arrays, well above MAX_JSON_DEPTH = 128).
+    let deep = std.bytes.Bytes.with_capacity(402)
+    for _ in 0u64..200 { deep.push_byte('[') }
+    deep.push_byte('0')
+    for _ in 0u64..200 { deep.push_byte(']') }
+    out.push(std.bytes.Bytes.into_vec(move deep))
+    // Edge numeric & surrogate cases.
+    out.push(copy_slice(b"{\"huge\":1e999999,\"neg\":-9223372036854775809,\"u\":18446744073709551616,\"bad\":\"\\uD800\"}"))
+    out
+}
+
+priv fn hex_vec_or_empty(s: str) -> Vec<u8> {
+    match try std.enc.hex_decode_vec(s) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+priv fn build_valid_tar_corpus() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    pack.tar_write_entry(mut out, "version", b"1.2.0\n")
+    pack.tar_write_entry(mut out, "accounts/100.0", b"hello-tar-payload-0123456789")
+    pack.tar_finish(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_valid_pax_tar_corpus() -> Vec<u8> {
+    // Path > 100 chars with no '/' in first 155 triggers PAX 'x' extended header emission.
+    let long_name = std.bytes.Bytes.with_capacity(140)
+    long_name.push_str("pax_")
+    for _ in 0u64..120 { long_name.push_byte('a') }
+    long_name.push_str(".bin")
+    let path = std.bytes.Bytes.into_str(move long_name) ?? "pax_entry.bin"
+    let out = std.bytes.Bytes.with_capacity(3072)
+    pack.tar_write_entry(mut out, path, b"pax-extended-payload")
+    pack.tar_finish(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_valid_bn254_pairing() -> Vec<u8> {
+    // e(G1, G2) * e(-G1, G2) == 1 (384 bytes BE).
+    let g1 = hex_vec_or_empty("00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002")
+    let neg_g1 = hex_vec_or_empty("000000000000000000000000000000000000000000000000000000000000000130644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd45")
+    let g2 = hex_vec_or_empty("198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa")
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_bytes(g1.view_of())
+    out.push_bytes(g2.view_of())
+    out.push_bytes(neg_g1.view_of())
+    out.push_bytes(g2.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_bad_subgroup_bn254_pairing() -> Vec<u8> {
+    let g1 = hex_vec_or_empty("00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002")
+    let g2_bad = hex_vec_or_empty("000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000022b76c179599bb92a963dac85546a005a777f7c13f6a7b75d5918b6b5808f5fde101f7278419308b95099eca02dcee0c5381f4d26d1d62313f057167f064101ce")
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_bytes(g1.view_of())
+    out.push_bytes(g2_bad.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a cryptographically valid Groth16 (vk_bytes, proof_uncompressed, proof_compressed, public_inputs)
+/// satisfying e(-4*G1, G2) * e(G1, G2) * e(G1 + 1*G1, G2) * e(G1, G2) == 1.
+priv fn build_valid_groth16_corpus() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<[u8; 32]>) {
+    let g1 = hex_vec_or_empty("00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002")
+    let g2 = hex_vec_or_empty("198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa")
+
+    let mul_in: [u8; 96] = [0u8; 96]
+    for i in 0u64..64 { mul_in[i] = g1[i] }
+    mul_in[95] = 4u8
+    let g1_4 = hash.alt_bn128_g1_mul(mul_in, false) ?? [0u8; 64]
+
+    let vk = std.bytes.Bytes.with_capacity(576)
+    vk.push_bytes(g1.view_of())
+    vk.push_bytes(g2.view_of())
+    vk.push_bytes(g2.view_of())
+    vk.push_bytes(g2.view_of())
+    vk.push_bytes(g1.view_of())
+    vk.push_bytes(g1.view_of())
+
+    let proof_unc = std.bytes.Bytes.with_capacity(256)
+    proof_unc.push_bytes(g1_4)
+    proof_unc.push_bytes(g2.view_of())
+    proof_unc.push_bytes(g1.view_of())
+
+    let g1_arr: [u8; 64] = [0u8; 64]
+    for i in 0u64..64 { g1_arr[i] = g1[i] }
+    let g2_arr: [u8; 128] = [0u8; 128]
+    for i in 0u64..128 { g2_arr[i] = g2[i] }
+    let proof_obj = hash.Groth16Proof { a: g1_4, b: g2_arr, c: g1_arr }
+    let comp_arr = proof_obj.to_compressed() ?? [0u8; 128]
+    let proof_comp = copy_slice(comp_arr)
+
+    let x_one: [u8; 32] = [0u8; 32]
+    x_one[31] = 1u8
+    let inputs: Vec<[u8; 32]> = [x_one]
+
+    (std.bytes.Bytes.into_vec(move vk), std.bytes.Bytes.into_vec(move proof_unc), move proof_comp, move inputs)
+}
+
+priv fn build_valid_safe_descriptor() -> Vec<u8> {
+    let lt = hash.LtHash.hash_account([0x11u8; 32], [0x22u8; 32], 500_000, false, b"acct")
+    let f0 = safe.checksum_entry("shard-0000.dat", b"payload-zero")
+    let f1 = safe.checksum_entry("changelog-0001.log", b"log-segment-bytes")
+    let desc = safe.StoreDescriptor {
+        version: safe.DESCRIPTOR_VERSION,
+        exact_slot: 350_000_123,
+        base_slot: 350_000_000,
+        log_segment: 7,
+        log_end_offset: 4_096,
+        lthash_bytes: lt.to_bytes(),
+        files: [move f0, move f1],
+    }
+    safe.encode_descriptor(desc)
+}
+
+priv fn build_valid_manifest_bytes(slot: u64, with_lthash: bool) -> Vec<u8> {
+    let m = bank.BankManifest.empty()
+    m.slot = slot
+    m.parent_slot = if slot > 0 { slot - 1 } else { 0 }
+    m.epoch = 850
+    m.block_height = slot
+    m.blockhash = make_fuzz_key(0xbe, 1)
+    m.parent_bank_hash = make_fuzz_key(0xbf, 2)
+    m.capitalization = 1_000_000_000
+    m.transaction_count = 42_000
+    m.lamports_per_signature = 5_000
+    if with_lthash {
+        let lt = hash.LtHash.hash_account(
+            make_fuzz_key(0x10, 1).bytes,
+            codec.SYSTEM_PROGRAM_ID.bytes,
+            1_000_000_000,
+            false,
+            b"snap-acct",
+        )
+        m.accounts_lthash = .Some(lt)
+    }
+    let v1 = bank.EpochVoteStake {
+        vote_pubkey: make_fuzz_key(0xa1, 1),
+        node_pubkey: make_fuzz_key(0xb1, 1),
+        stake: 50_000_000_000,
+        bls_pubkey: .Some([0x77u8; 48]),
+    }
+    let v2 = bank.EpochVoteStake {
+        vote_pubkey: make_fuzz_key(0xa1, 2),
+        node_pubkey: make_fuzz_key(0xb1, 2),
+        stake: 25_000_000_000,
+        bls_pubkey: .None,
+    }
+    m.epoch_stakes.push((850, [v1, v2]))
+    bank.encode_test_manifest(m)
+}
+
+priv fn build_valid_bbls_bytes() -> Vec<u8> {
+    let bls1: [u8; 48] = [0x11u8; 48]
+    let bls2: [u8; 48] = [0x22u8; 48]
+    let vals: Vec<bank.EpochVoteStake> = [
+        bank.EpochVoteStake {
+            vote_pubkey: make_fuzz_key(0x10, 1),
+            node_pubkey: make_fuzz_key(0x20, 1),
+            stake: 80_000_000_000,
+            bls_pubkey: .Some(bls1),
+        },
+        bank.EpochVoteStake {
+            vote_pubkey: make_fuzz_key(0x10, 2),
+            node_pubkey: make_fuzz_key(0x20, 2),
+            stake: 40_000_000_000,
+            bls_pubkey: .Some(bls2),
+        },
+    ]
+    bank.encode_bbls_v1(850, vals.view_of())
+}
+
+priv fn build_valid_status_cache_bytes() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u64_le(1)
+    out.push_u64_le(350_000_100)
+    out.push_byte(1u8)
+    out.push_u64_le(1)
+    out.push_bytes(make_fuzz_key(0xee, 1).bytes)
+    out.push_u64_le(0)
+    out.push_u64_le(4)
+    // Entry 0: Ok
+    out.push_bytes([0x11u8; 20])
+    out.push_u32_le(0u32)
+    // Entry 1: Err(InstructionError(0, Custom(99)))
+    out.push_bytes([0x22u8; 20])
+    out.push_u32_le(1u32)
+    out.push_u32_le(8u32)
+    out.push_byte(0u8)
+    out.push_u32_le(25u32)
+    out.push_u32_le(99u32)
+    // Entry 2: Err(InstructionError(1, BorshIoError("eof")))
+    out.push_bytes([0x23u8; 20])
+    out.push_u32_le(1u32)
+    out.push_u32_le(8u32)
+    out.push_byte(1u8)
+    out.push_u32_le(44u32)
+    out.push_u64_le(3)
+    out.push_str("eof")
+    // Entry 3: Err(InsufficientFundsForRent { account_index: 2 })
+    out.push_bytes([0x33u8; 20])
+    out.push_u32_le(1u32)
+    out.push_u32_le(31u32)
+    out.push_byte(2u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_valid_bsch_bytes() -> Vec<u8> {
+    let turns: Vec<(u64, codec.Key, u64)> = [
+        (100, make_fuzz_key(0x31, 1), 90_000_000_000),
+        (101, make_fuzz_key(0x31, 2), 60_000_000_000),
+        (102, make_fuzz_key(0x31, 3), 30_000_000_000),
+    ]
+    leaders.encode_bsch_v1(850, true, turns.view_of())
+}
+
+priv fn build_valid_delegation_64() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_bytes(make_fuzz_key(0x41, 1).bytes)
+    out.push_u64_le(10_000_000_000)
+    out.push_u64_le(560)
+    out.push_u64_le(570)
+    out.push_u64_le(std.f64.to_bits(0.25))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_valid_stake_account_200() -> Vec<u8> {
+    let buf = Vec.filled<u8>(200, 0u8)
+    put_u32_le_vec(mut buf, 0, 2u32)
+    put_slice_vec(mut buf, 124, make_fuzz_key(0x42, 2).bytes)
+    put_u64_le_vec(mut buf, 156, 25_000_000_000)
+    put_u64_le_vec(mut buf, 164, 563)
+    put_u64_le_vec(mut buf, 172, 575)
+    put_u64_le_vec(mut buf, 180, std.f64.to_bits(0.09))
+    buf
+}
+
+priv fn build_valid_stake_history_bytes() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8 + 4 * 32)
+    out.push_u64_le(4)
+    for i in 0u64..4 {
+        out.push_u64_le(563 + i)
+        out.push_u64_le(1_000_000_000_000)
+        out.push_u64_le(50_000_000_000)
+        out.push_u64_le(20_000_000_000)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_valid_appendvec_bytes() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let r1 = snapshot.encode_appendvec_record(
+        10,
+        make_fuzz_key(0x10, 1),
+        1_000_000_000,
+        0,
+        codec.SYSTEM_PROGRAM_ID,
+        false,
+        [0u8; 32],
+        b"snap-acct",
+    )
+    let r2 = snapshot.encode_appendvec_record(
+        11,
+        make_fuzz_key(0x10, 2),
+        0,
+        600,
+        codec.SYSTEM_PROGRAM_ID,
+        false,
+        [0u8; 32],
+        [],
+    )
+    out.push_bytes(r1.view_of())
+    out.push_bytes(r2.view_of())
+    out.push_bytes([0u8; 64])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_valid_snapshot_tar_and_zstd() -> (Vec<u8>, Vec<u8>) {
+    let slot: u64 = 100
+    let manifest = build_valid_manifest_bytes(slot, true)
+    let av = build_valid_appendvec_bytes()
+    let sc = build_valid_status_cache_bytes()
+    let tar = std.bytes.Bytes.with_capacity(4096)
+    pack.tar_write_entry(mut tar, "version", b"1.2.0\n")
+    pack.tar_write_entry(mut tar, "snapshots/100/100", manifest.view_of())
+    pack.tar_write_entry(mut tar, "snapshots/status_cache", sc.view_of())
+    pack.tar_write_entry(mut tar, "accounts/100.0", av.view_of())
+    pack.tar_finish(mut tar)
+    let raw_tar = std.bytes.Bytes.into_vec(move tar)
+    let zstd_tar = match try pack.zstd_compress(raw_tar.view_of(), 1) {
+        .Ok(z) => z,
+        .Err(_) => [],
+    }
+    (move raw_tar, move zstd_tar)
+}
+
+priv fn build_valid_btap_corpus() -> (Vec<Vec<u8>>, Vec<u8>, Vec<u8>) {
+    let out: Vec<Vec<u8>> = []
+    let tx_a: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    out.push(tap.encode_btap_frame(tap.TapFrame.Block {
+        slot: 350_000_001,
+        parent_slot: 350_000_000,
+        block_time: 1_760_000_000,
+        blockhash: make_fuzz_key(0xab, 1),
+        txs: [copy_slice(tx_a.view_of())],
+    }))
+    out.push(tap.encode_btap_frame(tap.TapFrame.EarlySlot {
+        slot: 350_000_002,
+        parent_slot: 350_000_001,
+    }))
+    out.push(tap.encode_btap_frame(tap.TapFrame.EarlyBatch {
+        slot: 350_000_002,
+        parent_slot: 350_000_001,
+        txs: [copy_slice(tx_a.view_of())],
+    }))
+    out.push(tap.encode_btap_frame(tap.TapFrame.EarlyEntries {
+        slot: 350_000_002,
+        parent_slot: 350_000_001,
+        from_set: 0,
+        to_set: 2,
+        flags: tap.BTAP_EARLY_FLAG_CONTIGUOUS,
+        first_shred_ns: 1000,
+        fec_done_ns: 2000,
+        entries: [0x10u8, 0x20u8, 0x30u8],
+    }))
+    out.push(tap.encode_btap_frame(tap.TapFrame.SlotAbort {
+        slot: 350_000_003,
+        parent_slot: 350_000_002,
+        reason: tap.BTAP_ABORT_SKIPPED,
+    }))
+    let bp_payload = tap.encode_block_proof_payload(tap.BlockProofData {
+        slot: 350_000_001,
+        parent_slot: 350_000_000,
+        made_ms: 1_760_000_000_000,
+        sig_count: 10,
+        leader: make_fuzz_key(0x11, 1),
+        block_id: make_fuzz_key(0x22, 2),
+        bank_hash: make_fuzz_key(0x33, 3),
+        last_blockhash: make_fuzz_key(0x44, 4),
+        fec_entries: [tap.FecProofEntry {
+            fec_root: make_fuzz_key(0x55, 5),
+            fec_seal: make_fuzz_sig(0x66),
+        }],
+    })
+    let bs_payload = tap.encode_block_shreds_payload(tap.BlockShredsData {
+        slot: 350_000_001,
+        tick_fec_set_index: 0,
+        tick_shred_index_in_set: 31,
+        blockhash_offset: 88,
+        tick_shred_bytes: [0xdeu8, 0xadu8, 0xbeu8, 0xefu8],
+        tick_branch: [tap.ShredBranchStep { is_right: 1u8, sibling: [0x33u8; 20] }],
+        data_shreds: [tap.ShredProofRecord {
+            fec_set_index: 0,
+            shred_index_in_set: 1,
+            fec_root: make_fuzz_key(0x55, 5),
+            fec_seal: make_fuzz_sig(0x66),
+            branch: [tap.ShredBranchStep { is_right: 0u8, sibling: [0x44u8; 20] }],
+            shred_bytes: [0x01u8, 0x02u8, 0x03u8, 0x04u8],
+        }],
+    })
+    out.push(tap.encode_btap_frame(tap.TapFrame.BlockProof {
+        slot: 350_000_001,
+        payload: copy_slice(bp_payload.view_of()),
+    }))
+    out.push(tap.encode_btap_frame(tap.TapFrame.BlockShreds {
+        slot: 350_000_001,
+        payload: copy_slice(bs_payload.view_of()),
+    }))
+    (move out, move bp_payload, move bs_payload)
+}
+
+priv fn build_valid_spec_corpus() -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let delta = tap.SpecFrame.Delta(tap.SpecDeltaFrame {
+        slot: 350_000_005,
+        parent_slot: 350_000_004,
+        set_idx: 3,
+        flags: 1,
+        fec_done_ns: 100,
+        svm_done_ns: 200,
+        txs: [tap.SpecTxDelta {
+            signature: make_fuzz_sig(0x71),
+            outcome: tap.SpecTxOutcome.Ok,
+            compute_units: 15_000,
+            logs: ["Program 11111111111111111111111111111111 success"],
+        }],
+        accounts: [tap.SpecAccountDelta {
+            pubkey: make_fuzz_key(0x72, 1),
+            owner: codec.SYSTEM_PROGRAM_ID,
+            lamports: 1_000_000,
+            executable: false,
+            data: copy_slice(b"spec-acct"),
+        }],
+    })
+    let rb = tap.SpecFrame.Rollback(tap.SpecRollbackFrame {
+        slot: 350_000_005,
+        parent_slot: 350_000_004,
+        set_idx: 3,
+        flags: 2,
+        fec_done_ns: 100,
+        svm_done_ns: 200,
+        reason: 2,
+    })
+    out.push(tap.encode_spec_frame(delta))
+    out.push(tap.encode_spec_frame(rb))
+    out
+}
+
+priv fn build_valid_v1_tree_bytes(is_address: bool) -> Vec<u8> {
+    let height: u64 = 4
+    let canopy_depth: u64 = 1
+    let changelog_cap: u64 = 2
+    let roots_cap: u64 = 4
+    let cl_entry: u64 = compressed.light_v1_changelog_entry_size(height) ?? 144
+    let filled_bytes: u64 = 32 * height
+    let changelog_bytes: u64 = cl_entry * changelog_cap
+    let roots_offset: u64 = 384 + filled_bytes + changelog_bytes
+    let roots_bytes: u64 = 32 * roots_cap
+    let canopy_nodes: u64 = (1u64 << (canopy_depth + 1)) - 2
+    let total: u64 = roots_offset + roots_bytes + canopy_nodes * 32
+    let buf = Vec.filled<u8>(total, 0u8)
+
+    if is_address {
+        put_slice_vec(mut buf, 0, compressed.LIGHT_V1_ADDRESS_TREE_DISCRIMINATOR)
+    } else {
+        put_slice_vec(mut buf, 0, compressed.LIGHT_V1_STATE_TREE_DISCRIMINATOR)
+    }
+    put_slice_vec(mut buf, 8, compressed.LIGHT_TREE_AUTHORITY)
+    put_u64_le_vec(mut buf, 224, height)
+    put_u64_le_vec(mut buf, 232, canopy_depth)
+    put_u64_le_vec(mut buf, 240, 7)
+    put_u64_le_vec(mut buf, 248, 9)
+    put_u64_le_vec(mut buf, 288, height)
+    put_u64_le_vec(mut buf, 296, height)
+    put_u64_le_vec(mut buf, 304, changelog_cap)
+    put_u64_le_vec(mut buf, 312, 1)
+    put_u64_le_vec(mut buf, 336, roots_cap)
+    put_u64_le_vec(mut buf, 344, 2)
+    put_u64_le_vec(mut buf, 352, 0)
+    put_u64_le_vec(mut buf, 360, 1)
+    put_u64_le_vec(mut buf, 368, canopy_nodes)
+    put_u64_le_vec(mut buf, 376, canopy_nodes)
+    put_slice_vec(mut buf, roots_offset, [0x11u8; 32])
+    put_slice_vec(mut buf, roots_offset + 32, [0x22u8; 32])
+    buf
+}
+
+priv fn build_valid_v2_tree_bytes(tree_type: u64) -> Vec<u8> {
+    let cap: u64 = 4
+    let total: u64 = 704 + cap * 32 + 64
+    let buf = Vec.filled<u8>(total, 0u8)
+    put_slice_vec(mut buf, 0, compressed.LIGHT_V2_BATCHED_TREE_DISCRIMINATOR)
+    put_u64_le_vec(mut buf, 8, tree_type)
+    put_slice_vec(mut buf, 16, compressed.LIGHT_TREE_AUTHORITY)
+    put_u64_le_vec(mut buf, 232, 42)
+    put_u64_le_vec(mut buf, 240, 100)
+    put_u32_le_vec(mut buf, 248, 26u32)
+    put_u32_le_vec(mut buf, 252, cap.to_u32())
+    put_u64_le_vec(mut buf, 680, 2)
+    put_u64_le_vec(mut buf, 688, 2)
+    put_u64_le_vec(mut buf, 696, cap)
+    put_slice_vec(mut buf, 704, [0x33u8; 32])
+    put_slice_vec(mut buf, 736, [0x44u8; 32])
+    buf
+}
+
+priv fn build_valid_shred_leaf_set_bytes() -> Vec<u8> {
+    let tick_shred = Vec.filled<u8>(120, 0xabu8)
+    let data_shred = Vec.filled<u8>(120, 0xcdu8)
+    let ls = proof.ShredLeafSet {
+        slot: 350_000_050,
+        tick_fec_set_index: 0,
+        tick_shred_index_in_set: 31,
+        blockhash_offset: 88,
+        tick_shred_bytes: move tick_shred,
+        tick_branch: [proof.MerkleBranchStep { sibling: [0x11u8; 20], is_right: true }],
+        data_shreds: [proof.StoredDataShredLeaf {
+            fec_set_index: 0,
+            shred_index_in_set: 0,
+            fec_root: [0x22u8; 32],
+            fec_seal: [0x33u8; 64],
+            branch: [proof.MerkleBranchStep { sibling: [0x44u8; 20], is_right: false }],
+            shred_bytes: move data_shred,
+        }],
+    }
+    proof.encode_shred_leaf_set_payload(ls)
+}
+
+priv fn build_valid_whole_shred_1203() -> Vec<u8> {
+    let buf = Vec.filled<u8>(proof.SHRED_SIZE, 0u8)
+    buf[64] = 0x96u8
+    put_u64_le_vec(mut buf, 65, 350_000_050)
+    put_u32_le_vec(mut buf, 73, 31u32)
+    put_u32_le_vec(mut buf, 79, 0u32)
+    buf[83] = 1u8
+    buf[85] = proof.SHRED_ENDS_PART | proof.SHRED_ENDS_BLOCK
+    buf[86] = 120u8
+    buf
+}
+
+// ============================================================================
+// Per-Family Fuzz Runners (All 11 Parser Families)
+// ============================================================================
+
+/// Family 1 (`codec`): `base58_decode`, `key_from_base58`, `sig_from_base58`, `base64_decode`,
+/// `read_short_vec_len` (+ bincode/borsh readers), `json_parse`, `parse_transaction`,
+/// `parse_token_account_meta`, `parse_rent_sysvar`.
+pub fn fuzz_codec_parsers(seed: u64, iterations: u64) -> BreakerReport {
+    let rng = FuzzRng.for_family(seed, 1)
+    let failures: u64 = 0
+    let notes: Vec<str> = []
+
+    let valid_key_str = codec.key_to_base58(make_fuzz_key(0x5a, 7))
+    let valid_sig_str = codec.sig_to_base58(make_fuzz_sig(0x6b))
+    let valid_b64_str = codec.base64_encode(b"blood-state-codec-corpus-payload!")
+    let valid_sv_buf: [u8; 3] = [0xffu8, 0xffu8, 0x03u8]
+    let json_corpus = build_valid_json_corpus()
+    let tx_legacy = build_valid_legacy_tx()
+    let tx_v0 = build_valid_v0_tx()
+    let tx_v1 = build_valid_v1_tx()
+    let spl_tok = build_valid_token_account(false)
+    let t22_tok = build_valid_token_account(true)
+    let rent_buf = build_valid_rent_sysvar()
+
+    let c_b58: u64 = 0
+    let c_key: u64 = 0
+    let c_sig: u64 = 0
+    let c_b64: u64 = 0
+    let c_sv: u64 = 0
+    let c_json: u64 = 0
+    let c_tx: u64 = 0
+    let c_tok: u64 = 0
+    let c_rent: u64 = 0
+
+    for i in 0u64..iterations {
+        let which = i % 9
+        let mode = i / 9
+        if which == 0 {
+            c_b58 += 1
+            let s = mutate_str(mut rng, valid_key_str, B58_CHARS, mode, 128)
+            if (try codec.base58_decode(s)) is .Ok(v) {
+                if v.len() > s.len() + 1 {
+                    failures += 1
+                    notes.push("codec.base58_decode unbounded output at iter ${i}")
+                }
+            }
+        } else if which == 1 {
+            c_key += 1
+            let s = mutate_str(mut rng, valid_key_str, B58_CHARS, mode, 96)
+            if (try codec.key_from_base58(s)) is .Ok(k) {
+                if codec.key_to_base58(k).len() > 44 {
+                    failures += 1
+                    notes.push("codec.key_from_base58 invalid roundtrip at iter ${i}")
+                }
+            }
+        } else if which == 2 {
+            c_sig += 1
+            let s = mutate_str(mut rng, valid_sig_str, B58_CHARS, mode, 128)
+            if (try codec.sig_from_base58(s)) is .Ok(sg) {
+                if codec.sig_to_base58(sg).len() > 88 {
+                    failures += 1
+                    notes.push("codec.sig_from_base58 invalid roundtrip at iter ${i}")
+                }
+            }
+        } else if which == 3 {
+            c_b64 += 1
+            let s = mutate_str(mut rng, valid_b64_str, B64_CHARS, mode, 512)
+            if (try codec.base64_decode(s)) is .Ok(v) {
+                if v.len() > s.len() + 3 {
+                    failures += 1
+                    notes.push("codec.base64_decode unbounded output at iter ${i}")
+                }
+            }
+        } else if which == 4 {
+            c_sv += 1
+            let raw = mutate_corpus(mut rng, valid_sv_buf, mode, 128)
+            let r_sv = std.bytes.Reader.new(raw.view_of())
+            if (try codec.read_short_vec_len(mut r_sv)) is .Ok(v) {
+                if v > 65_535 || r_sv.pos() > 3 {
+                    failures += 1
+                    notes.push("codec.read_short_vec_len out-of-range at iter ${i}")
+                }
+            }
+            let r_bc = std.bytes.Reader.new(raw.view_of())
+            if (try codec.read_bincode_bytes(mut r_bc)) is .Ok(bv) {
+                if bv.len() > raw.len() {
+                    failures += 1
+                    notes.push("codec.read_bincode_bytes exceeded input at iter ${i}")
+                }
+            }
+            let r_bo = std.bytes.Reader.new(raw.view_of())
+            if (try codec.read_borsh_str(mut r_bo)) is .Ok(bs) {
+                if bs.len() > raw.len() {
+                    failures += 1
+                    notes.push("codec.read_borsh_str exceeded input at iter ${i}")
+                }
+            }
+        } else if which == 5 {
+            c_json += 1
+            let base = json_corpus[rng.next_range(json_corpus.len())].view_of()
+            let raw = if mode % 6 == 0 && rng.next_bool() {
+                std.bytes.of_str(rng.random_alphabet_str(JSON_CHARS, 512))
+            } else {
+                mutate_corpus(mut rng, base, mode, FUZZ_MAX_BLOB_LEN)
+            }
+            if (try codec.json_parse(raw.view_of())) is .Ok(jv) {
+                let s = codec.json_to_str(jv)
+                if s.len() > raw.len() * 8 + 256 {
+                    failures += 1
+                    notes.push("codec.json_parse output amplification at iter ${i}")
+                }
+            }
+        } else if which == 6 {
+            c_tx += 1
+            let pick = rng.next_range(3)
+            let base = if pick == 0 {
+                tx_legacy.view_of()
+            } else if pick == 1 {
+                tx_v0.view_of()
+            } else {
+                tx_v1.view_of()
+            }
+            let raw = mutate_preserve_magic(mut rng, base, 1, mode, FUZZ_MAX_BLOB_LEN)
+            if (try codec.parse_transaction(raw.view_of())) is .Ok(tx) {
+                if tx.raw_len != raw.len() || tx.raw_len > codec.MAX_V1_TX_BYTES {
+                    failures += 1
+                    notes.push("codec.parse_transaction invalid raw_len at iter ${i}")
+                }
+                let _ = codec.tx_is_vote(tx)
+                let _ = codec.tx_writable_static_keys(tx)
+                let _ = codec.tx_compute_budget_fee(tx)
+            }
+        } else if which == 7 {
+            c_tok += 1
+            let is_t22 = rng.next_bool()
+            let owner = if rng.next_range(4) == 0 {
+                codec.Key { bytes: rng.random_array32() }
+            } else if is_t22 {
+                codec.TOKEN_2022_PROGRAM_ID
+            } else {
+                codec.SPL_TOKEN_PROGRAM_ID
+            }
+            let base = if is_t22 { t22_tok.view_of() } else { spl_tok.view_of() }
+            let raw = mutate_corpus(mut rng, base, mode, FUZZ_MAX_BLOB_LEN)
+            if codec.parse_token_account_meta(owner, raw.view_of()) is .Some(meta) {
+                if meta.state == 0 || meta.state > 2 || meta.program_tag > 1 {
+                    failures += 1
+                    notes.push("codec.parse_token_account_meta invalid fields at iter ${i}")
+                }
+            }
+        } else {
+            c_rent += 1
+            let raw = mutate_corpus(mut rng, rent_buf.view_of(), mode, 256)
+            if codec.parse_rent_sysvar(raw.view_of()) is .Some(rent) {
+                if rent.lamports_per_byte == 0 || !rent.times.is_finite() || rent.times <= 0.0 {
+                    failures += 1
+                    notes.push("codec.parse_rent_sysvar invalid fields at iter ${i}")
+                }
+                let _ = rent.minimum_balance(165)
+            }
+        }
+    }
+
+    notes.push("codec: total=${iterations} (base58=${c_b58}, key=${c_key}, sig=${c_sig}, base64=${c_b64}, shortvec=${c_sv}, json=${c_json}, tx=${c_tx}, token=${c_tok}, rent=${c_rent})")
+    BreakerReport { suite: "fuzz_codec", iterations, failures, notes: move notes }
+}
+
+/// Family 2 (`pack`): `zstd_decompress`, `ZstdStreamDecoder.push`+`finish`, `bzip2_decompress`,
+/// `lz4_decompress_block`, `lz4_decompress_prepended`, `tar_read_all` (+ streaming `TarStreamReader`).
+pub fn fuzz_pack_parsers(seed: u64, iterations: u64) -> BreakerReport {
+    let rng = FuzzRng.for_family(seed, 2)
+    let failures: u64 = 0
+    let notes: Vec<str> = []
+
+    let sample_payload = std.bytes.Bytes.with_capacity(512)
+    for k in 0u64..16 {
+        sample_payload.push_str("blood-pack-corpus-repeat-0123456")
+        sample_payload.push_byte((k & 0xff).to_u8())
+    }
+    let sample_vec = std.bytes.Bytes.into_vec(move sample_payload)
+    let zstd_valid = match try pack.zstd_compress(sample_vec.view_of(), 1) {
+        .Ok(z) => z,
+        .Err(_) => [],
+    }
+    let zstd_multi = copy_slice(zstd_valid.view_of())
+    zstd_multi.push_bytes(zstd_valid.view_of())
+
+    let bz2_hello = hex_vec_or_empty("425a68393141592653594eece83600000251800010400006449080200031064c4101a7a9a580bb9431f8bb9229c28482776741b0")
+    let bz2_rle = hex_vec_or_empty("425a683131415926535944a4303d00000241002000200020002100820b17724538509044a4303d")
+    let bz2_bomb = hex_vec_or_empty("425a683131415926535982b85a42000f51e000c00000008008200030cc09aa698a921b552921e2ee48a70a1210570b4840")
+
+    let lz4_blk_valid = pack.lz4_compress_block(sample_vec.view_of())
+    let lz4_prep_valid = pack.lz4_compress_prepended(sample_vec.view_of())
+    let tar_valid = build_valid_tar_corpus()
+    let tar_pax = build_valid_pax_tar_corpus()
+
+    let c_zstd: u64 = 0
+    let c_zstream: u64 = 0
+    let c_bz2: u64 = 0
+    let c_lz4b: u64 = 0
+    let c_lz4p: u64 = 0
+    let c_tar: u64 = 0
+
+    for i in 0u64..iterations {
+        let which = i % 6
+        let mode = i / 6
+        if which == 0 {
+            c_zstd += 1
+            let base = if rng.next_bool() { zstd_valid.view_of() } else { zstd_multi.view_of() }
+            // Preserve 4-byte Zstd magic on half of corpus mutations to hit frame/block/FSE/Huffman internals.
+            let raw = mutate_preserve_magic(mut rng, base, 4, mode, FUZZ_MAX_BLOB_LEN)
+            let cap = if rng.next_range(8) == 0 { 64u64 } else { FUZZ_DECOMPRESS_MAX_OUT }
+            if (try pack.zstd_decompress(raw.view_of(), cap)) is .Ok(out) {
+                if out.len() > cap {
+                    failures += 1
+                    notes.push("pack.zstd_decompress exceeded max_out at iter ${i}")
+                }
+            }
+        } else if which == 1 {
+            c_zstream += 1
+            let base = if rng.next_bool() { zstd_valid.view_of() } else { zstd_multi.view_of() }
+            let raw = mutate_preserve_magic(mut rng, base, 4, mode, FUZZ_MAX_BLOB_LEN)
+            let cap = FUZZ_DECOMPRESS_MAX_OUT
+            let dec = pack.ZstdStreamDecoder.new(cap, FUZZ_ZSTD_MAX_WINDOW)
+            let out: Vec<u8> = []
+            let pos: u64 = 0
+            let failed = false
+            while pos < raw.len() {
+                let rem = raw.len() - pos
+                let step = 1 + rng.next_range(std.num.min(rem, 96))
+                let res = try dec.push(raw.view_of()[pos..(pos + step)], mut out)
+                if res.is_err() {
+                    failed = true
+                    break
+                }
+                if out.len() > cap || dec.total_out > cap {
+                    failures += 1
+                    notes.push("pack.ZstdStreamDecoder.push exceeded max_out at iter ${i}")
+                    failed = true
+                    break
+                }
+                pos += step
+            }
+            if !failed {
+                let fin_res = try dec.finish()
+                let tail = dec.take_output()
+                if (fin_res.is_ok() || !tail.is_empty()) && (out.len() + tail.len() > cap || dec.total_out > cap) {
+                    failures += 1
+                    notes.push("pack.ZstdStreamDecoder.finish exceeded max_out at iter ${i}")
+                }
+            }
+        } else if which == 2 {
+            c_bz2 += 1
+            let pick = rng.next_range(3)
+            let base = if pick == 0 {
+                bz2_hello.view_of()
+            } else if pick == 1 {
+                bz2_rle.view_of()
+            } else {
+                bz2_bomb.view_of()
+            }
+            // Preserve 10-byte "BZh[1-9]" + block magic on half of mutations to penetrate Huffman/MTF/BWT.
+            let raw = mutate_preserve_magic(mut rng, base, 10, mode, FUZZ_MAX_BLOB_LEN)
+            let cap = if pick == 2 { 256u64 } else { FUZZ_DECOMPRESS_MAX_OUT }
+            if (try pack.bzip2_decompress(raw.view_of(), cap)) is .Ok(out) {
+                if out.len() > cap {
+                    failures += 1
+                    notes.push("pack.bzip2_decompress exceeded max_out at iter ${i}")
+                }
+            }
+        } else if which == 3 {
+            c_lz4b += 1
+            let raw = mutate_corpus(mut rng, lz4_blk_valid.view_of(), mode, FUZZ_MAX_BLOB_LEN)
+            let cap = if rng.next_range(8) == 0 { 64u64 } else { FUZZ_DECOMPRESS_MAX_OUT }
+            if (try pack.lz4_decompress_block(raw.view_of(), cap)) is .Ok(out) {
+                if out.len() > cap {
+                    failures += 1
+                    notes.push("pack.lz4_decompress_block exceeded max_out at iter ${i}")
+                }
+            }
+        } else if which == 4 {
+            c_lz4p += 1
+            let raw = mutate_corpus(mut rng, lz4_prep_valid.view_of(), mode, FUZZ_MAX_BLOB_LEN)
+            let cap = if rng.next_range(8) == 0 { 64u64 } else { FUZZ_DECOMPRESS_MAX_OUT }
+            if (try pack.lz4_decompress_prepended(raw.view_of(), cap)) is .Ok(out) {
+                if out.len() > cap {
+                    failures += 1
+                    notes.push("pack.lz4_decompress_prepended exceeded max_out at iter ${i}")
+                }
+            }
+        } else {
+            c_tar += 1
+            let base = if rng.next_bool() { tar_valid.view_of() } else { tar_pax.view_of() }
+            let raw = mutate_corpus(mut rng, base, mode, FUZZ_MAX_BLOB_LEN)
+            if mode % 6 != 0 && rng.next_bool() {
+                fix_tar_block0_checksum(mut raw)
+            }
+            if (try pack.tar_read_all(raw.view_of())) is .Ok(entries) {
+                let sum: u64 = 0
+                for e in entries {
+                    sum = sum.saturating_add(e.1.len())
+                }
+                if sum > raw.len() {
+                    failures += 1
+                    notes.push("pack.tar_read_all output exceeded input size at iter ${i}")
+                }
+            }
+        }
+    }
+
+    notes.push("pack: total=${iterations} (zstd=${c_zstd}, zstd_stream=${c_zstream}, bzip2=${c_bz2}, lz4_blk=${c_lz4b}, lz4_prep=${c_lz4p}, tar=${c_tar})")
+    BreakerReport { suite: "fuzz_pack", iterations, failures, notes: move notes }
+}
+
+/// Family 3 (`hash`): `LtHash.from_bytes`, `ed25519_verify`, `poseidon_hash`,
+/// `bn254_pairing_check`, `groth16_verify`.
+pub fn fuzz_hash_parsers(seed: u64, iterations: u64) -> BreakerReport {
+    let rng = FuzzRng.for_family(seed, 3)
+    let failures: u64 = 0
+    let notes: Vec<str> = []
+
+    let lt_valid = hash.LtHash.hash_account([0x11u8; 32], [0x22u8; 32], 123_456, false, b"lt").to_bytes()
+    let ed_kp = hash.ed25519_from_seed([0x42u8; 32])
+    let ed_msg = copy_slice(b"blood-state-ed25519-fuzz-msg")
+    let ed_sig = hash.ed25519_sign(ed_kp, ed_msg.view_of())
+    let pair_valid = build_valid_bn254_pairing()
+    let pair_bad_sub = build_bad_subgroup_bn254_pairing()
+    let (g16_vk, g16_punc, g16_pcomp, g16_inputs) = build_valid_groth16_corpus()
+
+    let c_lt: u64 = 0
+    let c_ed: u64 = 0
+    let c_pos: u64 = 0
+    let c_pair: u64 = 0
+    let c_g16: u64 = 0
+
+    for i in 0u64..iterations {
+        let which = i % 5
+        let mode = i / 5
+        if which == 0 {
+            c_lt += 1
+            let raw = mutate_corpus(mut rng, lt_valid.view_of(), mode, FUZZ_MAX_BLOB_LEN)
+            match try hash.LtHash.from_bytes(raw.view_of()) {
+                .Ok(lt) => {
+                    if raw.len() != hash.LTHASH_BYTES || lt.to_bytes().len() != hash.LTHASH_BYTES {
+                        failures += 1
+                        notes.push("hash.LtHash.from_bytes bad length at iter ${i}")
+                    }
+                }
+                .Err(_) => {
+                    if raw.len() == hash.LTHASH_BYTES {
+                        failures += 1
+                        notes.push("hash.LtHash.from_bytes rejected 2048B buffer at iter ${i}")
+                    }
+                }
+            }
+        } else if which == 1 {
+            c_ed += 1
+            let m = mode % 6
+            let pk = ed_kp.pubkey
+            let sg = ed_sig
+            let msg = copy_slice(ed_msg.view_of())
+            if m == 0 {
+                pk = rng.random_array32()
+                sg = rng.random_array64()
+                msg = rng.random_bytes(512)
+            } else if m == 1 {
+                let bit: u8 = 1u8 << rng.next_range(8).to_u8()
+                let idx = rng.next_range(64)
+                sg[idx] = sg[idx] ^ bit
+            } else if m == 2 {
+                let bit: u8 = 1u8 << rng.next_range(8).to_u8()
+                let idx = rng.next_range(32)
+                pk[idx] = pk[idx] ^ bit
+            } else if m == 3 {
+                msg = mutate_truncate(mut rng, msg.view_of())
+            } else if m == 4 {
+                for k in 32u64..64 { sg[k] = 0xffu8 }
+                if rng.next_bool() { pk = [0u8; 32] }
+            } else {
+                msg = mutate_havoc(mut rng, msg.view_of(), 512)
+            }
+            let _ = hash.ed25519_verify(pk, msg.view_of(), sg)
+        } else if which == 2 {
+            c_pos += 1
+            let m = mode % 6
+            let inputs: Vec<[u8; 32]> = []
+            if m == 0 {
+                let n = rng.next_range(16)
+                for _ in 0u64..n {
+                    let elem = rng.random_array32()
+                    if rng.next_bool() {
+                        elem[0] = elem[0] & 0x1fu8
+                    }
+                    inputs.push(elem)
+                }
+            } else if m == 1 {
+                let n = 1 + rng.next_range(4)
+                for _ in 0u64..n {
+                    let elem = rng.random_array32()
+                    elem[0] = elem[0] & 0x1fu8
+                    inputs.push(elem)
+                }
+            } else if m == 2 {
+                let r_be: [u8; 32] = [
+                    0x30, 0x64, 0x4e, 0x72, 0xe1, 0x31, 0xa0, 0x29,
+                    0xb8, 0x50, 0x45, 0xb6, 0x81, 0x81, 0x58, 0x5d,
+                    0x28, 0x33, 0xe8, 0x48, 0x79, 0xb9, 0x70, 0x91,
+                    0x43, 0xe1, 0xf5, 0x93, 0xf0, 0x00, 0x00, 0x01,
+                ]
+                if rng.next_bool() {
+                    r_be[31] = 0x00u8
+                }
+                inputs.push(r_be)
+            } else if m == 3 {
+                // 0 inputs (must error).
+            } else if m == 4 {
+                let n = 13 + rng.next_range(5)
+                for _ in 0u64..n { inputs.push([0xffu8; 32]) }
+            } else {
+                for _ in 0u64..12 {
+                    let elem = rng.random_array32()
+                    elem[0] = elem[0] & 0x1fu8
+                    inputs.push(elem)
+                }
+            }
+            let n_in = inputs.len()
+            let res = try hash.poseidon_hash(inputs)
+            if (n_in == 0 || n_in > 12) && res.is_ok() {
+                failures += 1
+                notes.push("hash.poseidon_hash accepted invalid arity ${n_in} at iter ${i}")
+            }
+        } else if which == 3 {
+            c_pair += 1
+            let base = if rng.next_range(4) == 0 { pair_bad_sub.view_of() } else { pair_valid.view_of() }
+            let raw = mutate_corpus(mut rng, base, mode, 1024)
+            let res = try hash.bn254_pairing_check(raw.view_of())
+            if raw.len() % 192 != 0 && res.is_ok() {
+                failures += 1
+                notes.push("hash.bn254_pairing_check accepted non-192-multiple len at iter ${i}")
+            }
+        } else {
+            c_g16 += 1
+            let use_comp = rng.next_bool()
+            let base_proof = if use_comp { g16_pcomp.view_of() } else { g16_punc.view_of() }
+            let m = mode % 6
+            let vk_mut = if m == 0 || rng.next_range(3) == 0 {
+                mutate_corpus(mut rng, g16_vk.view_of(), mode, 1024)
+            } else {
+                copy_slice(g16_vk.view_of())
+            }
+            let proof_mut = mutate_corpus(mut rng, base_proof, mode, 512)
+            let pub_in: Vec<[u8; 32]> = []
+            if m == 4 {
+                pub_in.push([0xffu8; 32])
+            } else if m == 3 {
+                // Wrong public input count.
+            } else {
+                for x in g16_inputs {
+                    let y = x
+                    if m == 1 { y[31] = y[31] ^ 0x02u8 }
+                    pub_in.push(y)
+                }
+            }
+            let g16_res = try hash.groth16_verify(vk_mut.view_of(), proof_mut.view_of(), pub_in)
+            if m == 4 && g16_res.is_ok() {
+                failures += 1
+                notes.push("hash.groth16_verify accepted non-canonical >= r input at iter ${i}")
+            }
+        }
+    }
+
+    notes.push("hash: total=${iterations} (lthash=${c_lt}, ed25519=${c_ed}, poseidon=${c_pos}, pairing=${c_pair}, groth16=${c_g16})")
+    BreakerReport { suite: "fuzz_hash", iterations, failures, notes: move notes }
+}
+
+/// Family 4 (`safe`): `decode_descriptor`.
+pub fn fuzz_safe_parsers(seed: u64, iterations: u64) -> BreakerReport {
+    let rng = FuzzRng.for_family(seed, 4)
+    let failures: u64 = 0
+    let notes: Vec<str> = []
+
+    let valid_desc = build_valid_safe_descriptor()
+    for i in 0u64..iterations {
+        let mode = i % 6
+        let raw = mutate_preserve_magic(mut rng, valid_desc.view_of(), 8, mode, FUZZ_MAX_BLOB_LEN)
+        if mode != 0 && rng.next_bool() {
+            fix_bsdc_crc(mut raw)
+        }
+        if (try safe.decode_descriptor(raw.view_of())) is .Ok(desc) {
+            if desc.lthash_bytes.len() > safe.MAX_LTHASH_BYTES
+                || desc.files.len() > safe.MAX_DESCRIPTOR_FILES
+            {
+                failures += 1
+                notes.push("safe.decode_descriptor exceeded structural bounds at iter ${i}")
+            }
+        }
+    }
+
+    notes.push("safe: total=${iterations} (decode_descriptor=${iterations})")
+    BreakerReport { suite: "fuzz_safe", iterations, failures, notes: move notes }
+}
+
+/// Family 5 (`bank`): `parse_manifest` (+ `parse_manifest_header`), `decode_bbls_v1`,
+/// `parse_status_cache` (+ `decode_transaction_error_json`).
+pub fn fuzz_bank_parsers(seed: u64, iterations: u64) -> BreakerReport {
+    let rng = FuzzRng.for_family(seed, 5)
+    let failures: u64 = 0
+    let notes: Vec<str> = []
+
+    let valid_manifest = build_valid_manifest_bytes(350_000_100, true)
+    let valid_bbls = build_valid_bbls_bytes()
+    let valid_sc = build_valid_status_cache_bytes()
+
+    let c_man: u64 = 0
+    let c_bbls: u64 = 0
+    let c_sc: u64 = 0
+
+    for i in 0u64..iterations {
+        let which = i % 3
+        let mode = i / 3
+        if which == 0 {
+            c_man += 1
+            let raw = mutate_corpus(mut rng, valid_manifest.view_of(), mode, FUZZ_MAX_BLOB_LEN)
+            if (try bank.parse_manifest(raw.view_of())) is .Ok(m) {
+                if m.epoch_stakes.len() > bank.MAX_EPOCH_MAP_LEN {
+                    failures += 1
+                    notes.push("bank.parse_manifest exceeded MAX_EPOCH_MAP_LEN at iter ${i}")
+                }
+            }
+            let hdr_res = try bank.parse_manifest_header(raw.view_of(), .None)
+            if hdr_res is .Ok(hdr) && hdr.header_end_offset > raw.len() {
+                failures += 1
+                notes.push("bank.parse_manifest_header offset past EOF at iter ${i}")
+            }
+        } else if which == 1 {
+            c_bbls += 1
+            let raw = mutate_preserve_magic(mut rng, valid_bbls.view_of(), 5, mode, FUZZ_MAX_BLOB_LEN)
+            if (try bank.decode_bbls_v1(raw.view_of())) is .Ok((_, vals)) {
+                if vals.len() * bank.BBLS_RECORD_LEN > raw.len() {
+                    failures += 1
+                    notes.push("bank.decode_bbls_v1 output exceeded input at iter ${i}")
+                }
+            }
+        } else {
+            c_sc += 1
+            let raw = mutate_corpus(mut rng, valid_sc.view_of(), mode, FUZZ_MAX_BLOB_LEN)
+            if (try bank.parse_status_cache(raw.view_of())) is .Ok(entries) {
+                if entries.len() > raw.len() {
+                    failures += 1
+                    notes.push("bank.parse_status_cache output exceeded input at iter ${i}")
+                }
+            }
+            let err_pos: u64 = 0
+            let err_res = try bank.decode_transaction_error_json(raw.view_of(), mut err_pos)
+            if err_res.is_ok() && err_pos > raw.len() {
+                failures += 1
+                notes.push("bank.decode_transaction_error_json pos past EOF at iter ${i}")
+            }
+        }
+    }
+
+    notes.push("bank: total=${iterations} (manifest=${c_man}, bbls_v1=${c_bbls}, status_cache=${c_sc})")
+    BreakerReport { suite: "fuzz_bank", iterations, failures, notes: move notes }
+}
+
+/// Family 6 (`leaders`): `decode_bsch_v1`, `stake_activation_state`.
+pub fn fuzz_leaders_parsers(seed: u64, iterations: u64) -> BreakerReport {
+    let rng = FuzzRng.for_family(seed, 6)
+    let failures: u64 = 0
+    let notes: Vec<str> = []
+
+    let valid_bsch = build_valid_bsch_bytes()
+    let valid_del64 = build_valid_delegation_64()
+    let valid_stake200 = build_valid_stake_account_200()
+    let valid_hist = build_valid_stake_history_bytes()
+    let edge_epochs: [u64; 8] = [0, 1, 560, 565, 570, 580, std.u64.MAX - 1, std.u64.MAX]
+
+    let c_bsch: u64 = 0
+    let c_stake: u64 = 0
+
+    for i in 0u64..iterations {
+        let which = i % 2
+        let mode = i / 2
+        if which == 0 {
+            c_bsch += 1
+            let raw = mutate_preserve_magic(mut rng, valid_bsch.view_of(), 5, mode, FUZZ_MAX_BLOB_LEN)
+            if (try leaders.decode_bsch_v1(raw.view_of())) is .Ok((_, _, entries)) {
+                if entries.is_empty() || entries.len() > leaders.BSCH_MAX_RECORDS {
+                    failures += 1
+                    notes.push("leaders.decode_bsch_v1 invalid entry count at iter ${i}")
+                }
+            }
+        } else {
+            c_stake += 1
+            let is_acct = rng.next_bool()
+            let base_del = if is_acct { valid_stake200.view_of() } else { valid_del64.view_of() }
+            let del = if is_acct {
+                mutate_preserve_magic(mut rng, base_del, 4, mode, 512)
+            } else {
+                mutate_corpus(mut rng, base_del, mode, 512)
+            }
+            let hist = mutate_corpus(mut rng, valid_hist.view_of(), mode + 1, 1024)
+            let target_ep = if rng.next_bool() {
+                edge_epochs[rng.next_range(edge_epochs.len())]
+            } else {
+                rng.next_u64()
+            }
+            if (try leaders.stake_activation_state(del.view_of(), hist.view_of(), target_ep)) is .Ok(sa) {
+                if sa.state > 3 {
+                    failures += 1
+                    notes.push("leaders.stake_activation_state invalid state ${sa.state} at iter ${i}")
+                }
+            }
+        }
+    }
+
+    notes.push("leaders: total=${iterations} (bsch_v1=${c_bsch}, stake_activation=${c_stake})")
+    BreakerReport { suite: "fuzz_leaders", iterations, failures, notes: move notes }
+}
+
+/// Family 7 (`snapshot`): `parse_appendvec` (+ streaming `AppendVecStreamParser`),
+/// `parse_appendvec_path_slot`, `parse_snapshot_filename`, `extract_full_snapshot_accounts`.
+pub fn fuzz_snapshot_parsers(seed: u64, iterations: u64) -> BreakerReport {
+    let rng = FuzzRng.for_family(seed, 7)
+    let failures: u64 = 0
+    let notes: Vec<str> = []
+
+    let valid_av = build_valid_appendvec_bytes()
+    let (valid_tar_snap, valid_zstd_snap) = build_valid_snapshot_tar_and_zstd()
+
+    let c_av: u64 = 0
+    let c_path: u64 = 0
+    let c_fname: u64 = 0
+    let c_extract: u64 = 0
+
+    for i in 0u64..iterations {
+        let which = i % 4
+        let mode = i / 4
+        if which == 0 {
+            c_av += 1
+            let raw = mutate_corpus(mut rng, valid_av.view_of(), mode, FUZZ_MAX_BLOB_LEN)
+            if (try snapshot.parse_appendvec(raw.view_of())) is .Ok((recs, rep)) {
+                if rep.bytes_consumed > raw.len() || recs.len() != rep.accounts_parsed {
+                    failures += 1
+                    notes.push("snapshot.parse_appendvec inconsistent report at iter ${i}")
+                }
+            }
+            // Also exercise streaming AppendVec parser with random chunking.
+            let av_stream = snapshot.AppendVecStreamParser.new()
+            let batch: Vec<(u64, snapshot.AppendVecRecord)> = []
+            let pos: u64 = 0
+            let err_hit = false
+            while pos < raw.len() {
+                let rem = raw.len() - pos
+                let step = 1 + rng.next_range(std.num.min(rem, 160))
+                if (try av_stream.push_into(raw.view_of()[pos..(pos + step)], mut batch)).is_err() {
+                    err_hit = true
+                    break
+                }
+                pos += step
+            }
+            if !err_hit {
+                let fin_av = try av_stream.finish_into(mut batch)
+                if fin_av.is_ok() && av_stream.file_offset > raw.len() {
+                    failures += 1
+                    notes.push("snapshot.AppendVecStreamParser offset past EOF at iter ${i}")
+                }
+            }
+        } else if which == 1 {
+            c_path += 1
+            let base = if rng.next_bool() { "accounts/350000000.42" } else { "./snapshots/100/100" }
+            let s = mutate_str(mut rng, base, PATH_CHARS, mode, 128)
+            let _ = snapshot.parse_appendvec_path_slot(s)
+            let _ = snapshot.parse_manifest_path_slot(s)
+        } else if which == 2 {
+            c_fname += 1
+            let base = if rng.next_bool() {
+                "snapshot-350000000-24rt4RgeyjUCWGS2eF7L7gyNMuz6JWdqYpAvb1KRoHxs.tar.zst"
+            } else {
+                "https://validator.example/incremental-snapshot-350000000-350001000-24rt4RgeyjUCWGS2eF7L7gyNMuz6JWdqYpAvb1KRoHxs.tar.bz2"
+            }
+            let s = mutate_str(mut rng, base, PATH_CHARS, mode, 192)
+            let _ = snapshot.parse_snapshot_filename(s)
+        } else {
+            c_extract += 1
+            let use_zstd = rng.next_bool()
+            let base = if use_zstd {
+                valid_zstd_snap.view_of()
+            } else {
+                valid_tar_snap.view_of()
+            }
+            let raw = if use_zstd {
+                mutate_preserve_magic(mut rng, base, 4, mode, FUZZ_MAX_BLOB_LEN)
+            } else {
+                mutate_corpus(mut rng, base, mode, FUZZ_MAX_BLOB_LEN)
+            }
+            if (try snapshot.extract_full_snapshot_accounts(raw.view_of())) is .Ok((accts, _, _)) {
+                if accts.len() > 10_000 {
+                    failures += 1
+                    notes.push("snapshot.extract_full_snapshot_accounts excessive accounts at iter ${i}")
+                }
+            }
+        }
+    }
+
+    notes.push("snapshot: total=${iterations} (appendvec=${c_av}, path_slot=${c_path}, filename=${c_fname}, extract_full=${c_extract})")
+    BreakerReport { suite: "fuzz_snapshot", iterations, failures, notes: move notes }
+}
+
+/// Family 8 (`tap`): `decode_btap_frame` (+ `parse_block_proof`, `parse_block_shreds`),
+/// `decode_spec_frame`.
+pub fn fuzz_tap_parsers(seed: u64, iterations: u64) -> BreakerReport {
+    let rng = FuzzRng.for_family(seed, 8)
+    let failures: u64 = 0
+    let notes: Vec<str> = []
+
+    let (btap_corpus, bp_payload, bs_payload) = build_valid_btap_corpus()
+    let spec_corpus = build_valid_spec_corpus()
+
+    let c_btap: u64 = 0
+    let c_spec: u64 = 0
+    let c_sub: u64 = 0
+
+    for i in 0u64..iterations {
+        let which = i % 3
+        let mode = i / 3
+        if which == 0 {
+            c_btap += 1
+            let base = btap_corpus[rng.next_range(btap_corpus.len())].view_of()
+            let raw = mutate_preserve_magic(mut rng, base, 4, mode, FUZZ_MAX_BLOB_LEN)
+            if (try tap.decode_btap_frame(raw.view_of())) is .Ok((_, consumed)) {
+                if consumed > raw.len() || consumed < tap.BTAP_HEADER_LEN {
+                    failures += 1
+                    notes.push("tap.decode_btap_frame invalid consumed len at iter ${i}")
+                }
+            }
+        } else if which == 1 {
+            c_spec += 1
+            let base = spec_corpus[rng.next_range(spec_corpus.len())].view_of()
+            let raw = mutate_preserve_magic(mut rng, base, 6, mode, FUZZ_MAX_BLOB_LEN)
+            if (try tap.decode_spec_frame(raw.view_of())) is .Ok(sf) {
+                if sf is .Delta(df) && (df.txs.len() > tap.BSPEC_MAX_ENTRIES || df.accounts.len() > tap.BSPEC_MAX_ENTRIES) {
+                    failures += 1
+                    notes.push("tap.decode_spec_frame exceeded BSPEC_MAX_ENTRIES at iter ${i}")
+                }
+            }
+        } else {
+            c_sub += 1
+            if rng.next_bool() {
+                let raw = mutate_corpus(mut rng, bp_payload.view_of(), mode, FUZZ_MAX_BLOB_LEN)
+                if (try tap.parse_block_proof(350_000_001, raw.view_of())) is .Ok(bp) {
+                    if bp.fec_entries.len() > tap.BTAP_MAX_BLOCK_PROOF_FEC_SETS {
+                        failures += 1
+                        notes.push("tap.parse_block_proof exceeded max fec sets at iter ${i}")
+                    }
+                }
+            } else {
+                let raw = mutate_corpus(mut rng, bs_payload.view_of(), mode, FUZZ_MAX_BLOB_LEN)
+                if (try tap.parse_block_shreds(350_000_001, raw.view_of())) is .Ok(bs) {
+                    if bs.tick_shred_bytes.len() > raw.len() {
+                        failures += 1
+                        notes.push("tap.parse_block_shreds exceeded input len at iter ${i}")
+                    }
+                }
+            }
+        }
+    }
+
+    notes.push("tap: total=${iterations} (btap=${c_btap}, spec=${c_spec}, proof_shreds=${c_sub})")
+    BreakerReport { suite: "fuzz_tap", iterations, failures, notes: move notes }
+}
+
+/// Family 9 (`http`): `parse_http_request`, `parse_http_response`, `ws_parse_frame`,
+/// `ws_parse_client_frame`, `h2_parse_frame` (+ settings/goaway/window/headers extract),
+/// `hpack_decode_headers` (+ `hpack_huffman_decode`), `grpc_frame_decode`.
+pub fn fuzz_http_parsers(seed: u64, iterations: u64) -> BreakerReport {
+    let rng = FuzzRng.for_family(seed, 9)
+    let failures: u64 = 0
+    let notes: Vec<str> = []
+
+    let req_cl = copy_slice(b"POST /rpc?k=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\nConnection: keep-alive\r\n\r\n{\"jsonrpc\":\"2.0\"}")
+    let req_chunk = copy_slice(b"POST /rpc HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: ok\r\n\r\n")
+    let req_smuggle = copy_slice(b"POST /rpc HTTP/1.1\r\nContent-Length: 18446744073709551615\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    let resp_ok = http.encode_http_response(http.HttpResponse.json(200, copy_slice(b"{\"result\":1}")), true)
+    let resp_chunk = copy_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n")
+
+    let ws_srv = http.ws_encode_frame(http.WsFrame {
+        fin: true,
+        opcode: http.WS_OP_TEXT,
+        masked: false,
+        payload: copy_slice(b"{\"id\":1}"),
+    })
+    let ws_cli = http.ws_encode_frame(http.WsFrame {
+        fin: true,
+        opcode: http.WS_OP_BINARY,
+        masked: true,
+        payload: copy_slice(b"client-masked-payload-0123456789"),
+    })
+    let h2_hdr = http.h2_encode_frame(http.H2Frame {
+        frame_type: http.H2_FRAME_HEADERS,
+        flags: http.H2_FLAG_END_HEADERS,
+        stream_id: 1,
+        payload: http.hpack_encode_headers([(":method", "POST"), (":path", "/geyser.Geyser/Subscribe"), ("content-type", "application/grpc")]),
+    })
+    let h2_set = http.h2_encode_settings([(http.H2_SETTINGS_MAX_FRAME_SIZE, 16_384u32)])
+    let hpack_lit = http.hpack_encode_headers([
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":path", "/geyser.Geyser/Subscribe"),
+        ("x-token", "secret-test"),
+    ])
+    let hpack_huff = http.hpack_encode_headers_huffman([
+        (":status", "200"),
+        ("content-type", "application/grpc"),
+        ("grpc-status", "0"),
+    ])
+    let grpc_valid = http.grpc_frame_encode(b"grpc-protobuf-payload-bytes")
+
+    let c_req: u64 = 0
+    let c_resp: u64 = 0
+    let c_ws: u64 = 0
+    let c_wsc: u64 = 0
+    let c_h2: u64 = 0
+    let c_hpack: u64 = 0
+    let c_grpc: u64 = 0
+
+    for i in 0u64..iterations {
+        let which = i % 7
+        let mode = i / 7
+        if which == 0 {
+            c_req += 1
+            let pick = rng.next_range(3)
+            let base = if pick == 0 {
+                req_cl.view_of()
+            } else if pick == 1 {
+                req_chunk.view_of()
+            } else {
+                req_smuggle.view_of()
+            }
+            let raw = if mode % 6 == 0 && rng.next_bool() {
+                std.bytes.of_str(rng.random_alphabet_str(HTTP_CHARS, 512))
+            } else {
+                mutate_corpus(mut rng, base, mode, FUZZ_MAX_BLOB_LEN)
+            }
+            if (try http.parse_http_request(raw.view_of(), FUZZ_HTTP_MAX_BODY)) is .Ok(.Some((req, consumed))) {
+                if consumed > raw.len()
+                    || req.body.len() > FUZZ_HTTP_MAX_BODY
+                    || req.headers.len() > http.MAX_HEADERS_COUNT
+                {
+                    failures += 1
+                    notes.push("http.parse_http_request violated bounds at iter ${i}")
+                }
+                let _ = http.ws_parse_upgrade_request(req)
+            }
+        } else if which == 1 {
+            c_resp += 1
+            let base = if rng.next_bool() { resp_ok.view_of() } else { resp_chunk.view_of() }
+            let raw = mutate_corpus(mut rng, base, mode, FUZZ_MAX_BLOB_LEN)
+            if (try http.parse_http_response(raw.view_of(), FUZZ_HTTP_MAX_BODY)) is .Ok(.Some((resp, consumed))) {
+                if consumed > raw.len() || resp.body.len() > FUZZ_HTTP_MAX_BODY {
+                    failures += 1
+                    notes.push("http.parse_http_response violated bounds at iter ${i}")
+                }
+            }
+        } else if which == 2 {
+            c_ws += 1
+            let base = if rng.next_bool() { ws_srv.view_of() } else { ws_cli.view_of() }
+            let raw = mutate_corpus(mut rng, base, mode, FUZZ_MAX_BLOB_LEN)
+            if (try http.ws_parse_frame(raw.view_of(), FUZZ_WS_MAX_FRAME)) is .Ok(.Some((f, consumed))) {
+                if consumed > raw.len() || f.payload.len() > FUZZ_WS_MAX_FRAME {
+                    failures += 1
+                    notes.push("http.ws_parse_frame violated bounds at iter ${i}")
+                }
+            }
+        } else if which == 3 {
+            c_wsc += 1
+            let raw = mutate_corpus(mut rng, ws_cli.view_of(), mode, FUZZ_MAX_BLOB_LEN)
+            if (try http.ws_parse_client_frame(raw.view_of(), FUZZ_WS_MAX_FRAME)) is .Ok(.Some((f, consumed))) {
+                if !f.masked || consumed > raw.len() || f.payload.len() > FUZZ_WS_MAX_FRAME {
+                    failures += 1
+                    notes.push("http.ws_parse_client_frame violated invariants at iter ${i}")
+                }
+            }
+        } else if which == 4 {
+            c_h2 += 1
+            let base = if rng.next_bool() { h2_hdr.view_of() } else { h2_set.view_of() }
+            let raw = mutate_corpus(mut rng, base, mode, FUZZ_MAX_BLOB_LEN)
+            if (try http.h2_parse_frame(raw.view_of())) is .Ok(.Some((f, consumed))) {
+                if consumed > raw.len() || f.payload.len() > http.H2_MAX_FRAME_SIZE {
+                    failures += 1
+                    notes.push("http.h2_parse_frame violated bounds at iter ${i}")
+                }
+                if f.frame_type == http.H2_FRAME_SETTINGS {
+                    if (try http.h2_parse_settings(f.payload.view_of())) is .Ok(sv) && sv.len() * 6 != f.payload.len() {
+                        failures += 1
+                        notes.push("http.h2_parse_settings bad count at iter ${i}")
+                    }
+                } else if f.frame_type == http.H2_FRAME_GOAWAY {
+                    if (try http.h2_parse_goaway(f.payload.view_of())) is .Ok((_, _, dbg)) && dbg.len() > f.payload.len() {
+                        failures += 1
+                        notes.push("http.h2_parse_goaway debug len overflow at iter ${i}")
+                    }
+                } else if f.frame_type == http.H2_FRAME_WINDOW_UPDATE {
+                    if (try http.h2_parse_window_update(f.payload.view_of())) is .Ok(inc) && inc == 0 {
+                        failures += 1
+                        notes.push("http.h2_parse_window_update accepted zero increment at iter ${i}")
+                    }
+                } else if f.frame_type == http.H2_FRAME_HEADERS || f.frame_type == http.H2_FRAME_CONTINUATION {
+                    if (try http.h2_extract_headers_block(f)) is .Ok(hb) && hb.len() > raw.len() {
+                        failures += 1
+                        notes.push("http.h2_extract_headers_block exceeded input len at iter ${i}")
+                    }
+                }
+            }
+        } else if which == 5 {
+            c_hpack += 1
+            let base = if rng.next_bool() { hpack_lit.view_of() } else { hpack_huff.view_of() }
+            let raw = mutate_corpus(mut rng, base, mode, FUZZ_MAX_BLOB_LEN)
+            if (try http.hpack_decode_headers(raw.view_of())) is .Ok(hdrs) {
+                let total_sz: u64 = 0
+                for (n, v) in hdrs {
+                    total_sz = total_sz.saturating_add(n.len() + v.len() + 32)
+                }
+                if total_sz > http.HPACK_MAX_HEADER_LIST_BYTES {
+                    failures += 1
+                    notes.push("http.hpack_decode_headers exceeded HPACK_MAX_HEADER_LIST_BYTES at iter ${i}")
+                }
+            }
+            if (try http.hpack_huffman_decode(raw.view_of(), 4_096)) is .Ok(hd) {
+                if hd.len() > 4_096 {
+                    failures += 1
+                    notes.push("http.hpack_huffman_decode exceeded max_out at iter ${i}")
+                }
+            }
+        } else {
+            c_grpc += 1
+            let raw = mutate_corpus(mut rng, grpc_valid.view_of(), mode, FUZZ_MAX_BLOB_LEN)
+            if (try http.grpc_frame_decode(raw.view_of())) is .Ok(.Some((payload, consumed))) {
+                if consumed > raw.len() || payload.len() > http.MAX_GRPC_MESSAGE_BYTES {
+                    failures += 1
+                    notes.push("http.grpc_frame_decode violated bounds at iter ${i}")
+                }
+            }
+        }
+    }
+
+    notes.push("http: total=${iterations} (req=${c_req}, resp=${c_resp}, ws=${c_ws}, ws_client=${c_wsc}, h2=${c_h2}, hpack=${c_hpack}, grpc=${c_grpc})")
+    BreakerReport { suite: "fuzz_http", iterations, failures, notes: move notes }
+}
+
+/// Family 10 (`compressed`): `parse_light_tree_header`, `parse_v1_tree_account` (+ `OnChainV1Tree.parse`),
+/// `parse_v2_batched_tree_account`, and `parse_light_system_new_accounts`.
+pub fn fuzz_compressed_parsers(seed: u64, iterations: u64) -> BreakerReport {
+    let rng = FuzzRng.for_family(seed, 10)
+    let failures: u64 = 0
+    let notes: Vec<str> = []
+
+    let v1_state = build_valid_v1_tree_bytes(false)
+    let v1_addr = build_valid_v1_tree_bytes(true)
+    let v2_state = build_valid_v2_tree_bytes(compressed.LIGHT_TREE_TYPE_STATE_V2)
+    let v2_addr = build_valid_v2_tree_bytes(compressed.LIGHT_TREE_TYPE_ADDRESS_V2)
+
+    let c_hdr: u64 = 0
+    let c_v1: u64 = 0
+    let c_v2: u64 = 0
+
+    for i in 0u64..iterations {
+        let which = i % 3
+        let mode = i / 3
+        let owner = if rng.next_range(5) == 0 {
+            rng.random_array32()
+        } else {
+            compressed.ACCOUNT_COMPRESSION_PROGRAM_ID
+        }
+        if which == 0 {
+            c_hdr += 1
+            let pick = rng.next_range(4)
+            let base = if pick == 0 {
+                v1_state.view_of()
+            } else if pick == 1 {
+                v1_addr.view_of()
+            } else if pick == 2 {
+                v2_state.view_of()
+            } else {
+                v2_addr.view_of()
+            }
+            // Preserve discriminator + authority (40B for V1, 48B for V2) on half of mutations.
+            let keep: u64 = if pick < 2 { 40 } else { 48 }
+            let raw = mutate_preserve_magic(mut rng, base, keep, mode, FUZZ_MAX_BLOB_LEN)
+            let check_auth = rng.next_bool()
+            if (try compressed.parse_light_tree_header(owner, raw.view_of(), check_auth)) is .Ok(hdr) {
+                if hdr.height.to_u64() > compressed.MAX_ONCHAIN_TREE_HEIGHT
+                    || hdr.root_history.len() > compressed.MAX_ONCHAIN_RING_CAP
+                {
+                    failures += 1
+                    notes.push("compressed.parse_light_tree_header violated bounds at iter ${i}")
+                }
+            }
+            // Also fuzz Light System instruction Borsh parser with Anchor discriminators.
+            if raw.len() >= 8 {
+                let ix = copy_slice(raw.view_of())
+                let dpick = rng.next_range(4)
+                if dpick == 0 { put_slice_vec(mut ix, 0, compressed.LIGHT_IX_INVOKE) }
+                else if dpick == 1 { put_slice_vec(mut ix, 0, compressed.LIGHT_IX_INVOKE_CPI) }
+                else if dpick == 2 { put_slice_vec(mut ix, 0, compressed.LIGHT_IX_WITH_READ_ONLY) }
+                else { put_slice_vec(mut ix, 0, compressed.LIGHT_IX_WITH_ACCOUNT_INFO) }
+                let _ = compressed.parse_light_system_new_accounts(ix.view_of())
+            }
+        } else if which == 1 {
+            c_v1 += 1
+            let base = if rng.next_bool() { v1_state.view_of() } else { v1_addr.view_of() }
+            let raw = mutate_preserve_magic(mut rng, base, 40, mode, FUZZ_MAX_BLOB_LEN)
+            if (try compressed.parse_v1_tree_account(owner, raw.view_of())) is .Ok(hdr) {
+                if hdr.tree_version != "v1" || hdr.root_history.len() > compressed.MAX_ONCHAIN_RING_CAP {
+                    failures += 1
+                    notes.push("compressed.parse_v1_tree_account violated bounds at iter ${i}")
+                }
+            }
+            if (try compressed.OnChainV1Tree.parse(owner, raw.view_of())) is .Ok(v1t) {
+                if v1t.height > compressed.MAX_MERKLE_HEIGHT || v1t.canopy_depth.to_u64() > compressed.MAX_ONCHAIN_CANOPY_DEPTH {
+                    failures += 1
+                    notes.push("compressed.OnChainV1Tree.parse violated height/canopy bounds at iter ${i}")
+                }
+            }
+        } else {
+            c_v2 += 1
+            let base = if rng.next_bool() { v2_state.view_of() } else { v2_addr.view_of() }
+            let raw = mutate_preserve_magic(mut rng, base, 48, mode, FUZZ_MAX_BLOB_LEN)
+            if (try compressed.parse_v2_batched_tree_account(owner, raw.view_of())) is .Ok(hdr) {
+                if hdr.tree_version != "v2" || hdr.root_history.len() > compressed.MAX_ONCHAIN_RING_CAP {
+                    failures += 1
+                    notes.push("compressed.parse_v2_batched_tree_account violated bounds at iter ${i}")
+                }
+            }
+        }
+    }
+
+    notes.push("compressed: total=${iterations} (tree_header=${c_hdr}, v1_tree=${c_v1}, v2_batched=${c_v2})")
+    BreakerReport { suite: "fuzz_compressed", iterations, failures, notes: move notes }
+}
+
+/// Family 11 (`proof`): `ShredLeafSet` (`parse_shred_leaf_set_payload` + shred parsers) and
+/// `verify_account_receipt`.
+pub fn fuzz_proof_parsers(seed: u64, iterations: u64) -> BreakerReport {
+    let rng = FuzzRng.for_family(seed, 11)
+    let failures: u64 = 0
+    let notes: Vec<str> = []
+
+    let valid_leaf_set = build_valid_shred_leaf_set_bytes()
+    let valid_whole_shred = build_valid_whole_shred_1203()
+    let signer = proof.ProofSigner.from_seed([0x5au8; 32])
+    let acct_pk = make_fuzz_key(0x91, 1)
+    let acct_owner = make_fuzz_key(0x92, 2)
+    let base_acct = codec.StoredAccount {
+        lamports: 42_000_000_000,
+        owner: acct_owner,
+        executable: false,
+        rent_epoch: std.u64.MAX,
+        data: copy_slice(b"proof-fuzz-account-data"),
+    }
+    let valid_receipt_live = match try proof.sign_account_receipt(
+        signer,
+        acct_pk,
+        350_000_123,
+        .Some(codec.StoredAccount {
+            lamports: base_acct.lamports,
+            owner: base_acct.owner,
+            executable: base_acct.executable,
+            rent_epoch: base_acct.rent_epoch,
+            data: copy_slice(base_acct.data.view_of()),
+        }),
+    ) {
+        .Ok(r) => r,
+        .Err(_) => proof.AccountReceipt {
+            version: proof.PROOF_VERSION_V2,
+            slot: 350_000_123,
+            pubkey: acct_pk,
+            commitment: [0u8; 32],
+            signature: [0u8; 64],
+            signer_pubkey: signer.pubkey(),
+        },
+    }
+
+    let c_leaf: u64 = 0
+    let c_shred: u64 = 0
+    let c_rcpt: u64 = 0
+
+    for i in 0u64..iterations {
+        let which = i % 3
+        let mode = i / 3
+        if which == 0 {
+            c_leaf += 1
+            let raw = mutate_corpus(mut rng, valid_leaf_set.view_of(), mode, FUZZ_MAX_BLOB_LEN)
+            if proof.parse_shred_leaf_set_payload(raw.view_of()) is .Some(ls) {
+                if ls.tick_shred_bytes.len() > proof.SHRED_SIZE
+                    || ls.data_shreds.len() > proof.MAX_DATA_SHREDS
+                {
+                    failures += 1
+                    notes.push("proof.parse_shred_leaf_set_payload exceeded bounds at iter ${i}")
+                }
+            }
+        } else if which == 1 {
+            c_shred += 1
+            let raw = mutate_corpus(mut rng, valid_whole_shred.view_of(), mode, FUZZ_MAX_BLOB_LEN)
+            let _ = proof.parse_solana_data_shred_meta(raw.view_of())
+            let _ = proof.parse_solana_data_shred_any(raw.view_of())
+            let _ = proof.read_whole_data_shred(raw.view_of())
+        } else {
+            c_rcpt += 1
+            let m = mode % 6
+            let rcpt = valid_receipt_live
+            let acct_opt: Option<codec.StoredAccount> = if m == 0 {
+                rcpt = proof.AccountReceipt {
+                    version: rng.next_u64(),
+                    slot: rng.next_u64(),
+                    pubkey: codec.Key { bytes: rng.random_array32() },
+                    commitment: rng.random_array32(),
+                    signature: rng.random_array64(),
+                    signer_pubkey: rng.random_array32(),
+                }
+                if rng.next_bool() {
+                    .None
+                } else {
+                    .Some(codec.StoredAccount {
+                        lamports: rng.next_u64(),
+                        owner: codec.Key { bytes: rng.random_array32() },
+                        executable: rng.next_bool(),
+                        rent_epoch: rng.next_u64(),
+                        data: rng.random_bytes(512),
+                    })
+                }
+            } else if m == 1 {
+                let idx = rng.next_range(64)
+                rcpt.signature[idx] = rcpt.signature[idx] ^ (1u8 << rng.next_range(8).to_u8())
+                .Some(codec.StoredAccount {
+                    lamports: base_acct.lamports,
+                    owner: base_acct.owner,
+                    executable: base_acct.executable,
+                    rent_epoch: base_acct.rent_epoch,
+                    data: copy_slice(base_acct.data.view_of()),
+                })
+            } else if m == 2 {
+                let data_mut = mutate_bit_flip(mut rng, base_acct.data.view_of())
+                .Some(codec.StoredAccount {
+                    lamports: base_acct.lamports,
+                    owner: base_acct.owner,
+                    executable: base_acct.executable,
+                    rent_epoch: base_acct.rent_epoch,
+                    data: move data_mut,
+                })
+            } else if m == 3 {
+                .None
+            } else if m == 4 {
+                rcpt.slot = std.u64.MAX
+                rcpt.version = std.u64.MAX
+                .Some(codec.StoredAccount {
+                    lamports: std.u64.MAX,
+                    owner: base_acct.owner,
+                    executable: true,
+                    rent_epoch: std.u64.MAX,
+                    data: [],
+                })
+            } else {
+                let idx = rng.next_range(32)
+                if rng.next_bool() {
+                    rcpt.commitment[idx] = rcpt.commitment[idx] ^ 0x01u8
+                } else {
+                    rcpt.signer_pubkey[idx] = rcpt.signer_pubkey[idx] ^ 0x01u8
+                }
+                .Some(codec.StoredAccount {
+                    lamports: base_acct.lamports,
+                    owner: base_acct.owner,
+                    executable: base_acct.executable,
+                    rent_epoch: base_acct.rent_epoch,
+                    data: copy_slice(base_acct.data.view_of()),
+                })
+            }
+
+            let ok = proof.verify_account_receipt(rcpt, acct_opt)
+            if (m == 1 || m == 3 || m == 4 || m == 5) && ok {
+                failures += 1
+                notes.push("proof.verify_account_receipt accepted tampered receipt at iter ${i}")
+            }
+        }
+    }
+
+    notes.push("proof: total=${iterations} (shred_leaf_set=${c_leaf}, whole_shred=${c_shred}, account_receipt=${c_rcpt})")
+    BreakerReport { suite: "fuzz_proof", iterations, failures, notes: move notes }
+}
+
+// ============================================================================
+// Master Entry Point Across All 11 Parser Families
+// ============================================================================
+
+priv fn append_family_report(mut total_iters: u64, mut total_fails: u64, mut notes: Vec<str>, r: BreakerReport) {
+    total_iters += r.iterations
+    total_fails += r.failures
+    for n in r.notes {
+        notes.push(n.clone())
+    }
+}
+
+/// Runs deterministic xorshift64* + structural mutation fuzzing across all 11 parser families
+/// in `state-blood` (`codec`, `pack`, `hash`, `safe`, `bank`, `leaders`, `snapshot`, `tap`,
+/// `http`, `compressed`, `proof`), partitioning `iterations` across every family and verifying
+/// zero traps, zero panics, zero OOMs, and bounded outputs.
+pub fn fuzz_all_parsers(seed: u64, iterations: u64) -> BreakerReport {
+    if iterations == 0 {
+        return BreakerReport { suite: "parser_fuzz", iterations: 0, failures: 0, notes: [] }
+    }
+
+    let num_families: u64 = 11
+    let base = iterations / num_families
+    let rem = iterations % num_families
+
+    let total_iters: u64 = 0
+    let total_fails: u64 = 0
+    let notes: Vec<str> = []
+
+    let q0 = base + (if 0 < rem { 1u64 } else { 0u64 })
+    let q1 = base + (if 1 < rem { 1u64 } else { 0u64 })
+    let q2 = base + (if 2 < rem { 1u64 } else { 0u64 })
+    let q3 = base + (if 3 < rem { 1u64 } else { 0u64 })
+    let q4 = base + (if 4 < rem { 1u64 } else { 0u64 })
+    let q5 = base + (if 5 < rem { 1u64 } else { 0u64 })
+    let q6 = base + (if 6 < rem { 1u64 } else { 0u64 })
+    let q7 = base + (if 7 < rem { 1u64 } else { 0u64 })
+    let q8 = base + (if 8 < rem { 1u64 } else { 0u64 })
+    let q9 = base + (if 9 < rem { 1u64 } else { 0u64 })
+    let q10 = base + (if 10 < rem { 1u64 } else { 0u64 })
+
+    if q0 > 0 { append_family_report(mut total_iters, mut total_fails, mut notes, fuzz_codec_parsers(seed, q0)) }
+    if q1 > 0 { append_family_report(mut total_iters, mut total_fails, mut notes, fuzz_pack_parsers(seed, q1)) }
+    if q2 > 0 { append_family_report(mut total_iters, mut total_fails, mut notes, fuzz_hash_parsers(seed, q2)) }
+    if q3 > 0 { append_family_report(mut total_iters, mut total_fails, mut notes, fuzz_safe_parsers(seed, q3)) }
+    if q4 > 0 { append_family_report(mut total_iters, mut total_fails, mut notes, fuzz_bank_parsers(seed, q4)) }
+    if q5 > 0 { append_family_report(mut total_iters, mut total_fails, mut notes, fuzz_leaders_parsers(seed, q5)) }
+    if q6 > 0 { append_family_report(mut total_iters, mut total_fails, mut notes, fuzz_snapshot_parsers(seed, q6)) }
+    if q7 > 0 { append_family_report(mut total_iters, mut total_fails, mut notes, fuzz_tap_parsers(seed, q7)) }
+    if q8 > 0 { append_family_report(mut total_iters, mut total_fails, mut notes, fuzz_http_parsers(seed, q8)) }
+    if q9 > 0 { append_family_report(mut total_iters, mut total_fails, mut notes, fuzz_compressed_parsers(seed, q9)) }
+    if q10 > 0 { append_family_report(mut total_iters, mut total_fails, mut notes, fuzz_proof_parsers(seed, q10)) }
+
+    BreakerReport {
+        suite: "parser_fuzz",
+        iterations: total_iters,
+        failures: total_fails,
+        notes: move notes,
+    }
+}
+
+// ============================================================================
+// Targeted Regression Vector: `tap.Touches.decode` Open-List `cnt + 31` Overflow
+// ============================================================================
+
+priv fn build_hostile_touches_open_cnt(cnt: u64) -> ([u8; 17], Vec<u8>) {
+    let rk: [u8; 17] = [0x54u8; 17]
+    rk[7] = 1u8
+    let buf: Vec<u8> = Vec.filled<u8>(96, 0u8)
+    // "TCH1" magic
+    buf[0] = 0x54u8
+    buf[1] = 0x43u8
+    buf[2] = 0x48u8
+    buf[3] = 0x31u8
+    // key_count = 0 (offset 16), table_count = 0 (offset 24)
+    // open[0].tbl = [0x11u8; 32] at offset 32..64
+    for i in 32u64..64 {
+        buf[i] = 0x11u8
+    }
+    // open[0].cnt at offset 64..72 (values >= u64::MAX - 30 overflow `(cnt + 31) / 32`)
+    put_u64_le_vec(mut buf, 64, cnt)
+    (rk, move buf)
+}
+
+/// Targeted hostile-input regression helper exercising the `tap.Touches.decode` (`TCH1`)
+/// checked `u64` overflow vector (`(cnt + 31) / 32` when `cnt >= u64::MAX - 30`) as well as
+/// `u64::MAX` `key_count`, `table_count`, and `tables[0].cnt` length bombs.
+///
+/// NOTE: On base commit `7a6a5fb`, `pkg/tap/exact.blood:264` traps on
+/// `(cnt + 31) / 32` when `cnt >= u64::MAX - 30`. Do NOT invoke this helper from `fuzz_tests.blood`
+/// until `fix-tap-snapshot-peer` merges; then uncomment the `WAVE4_ENABLE_POST_MERGE` test in
+/// `fuzz_tests.blood` so every `blood.sh test pkg/breakers` run asserts zero overflow traps.
+pub fn fuzz_touches_overflow_vector() -> BreakerReport {
+    let iterations: u64 = 0
+    let failures: u64 = 0
+    let notes: Vec<str> = []
+
+    // 1. Valid `Touches` roundtrip baseline.
+    let valid_t = tap.Touches {
+        slot: 350_000_001,
+        parent: 350_000_000,
+        hash: [0x11u8; 8],
+        unreadable: false,
+        keys: [make_fuzz_key(0x10, 1)],
+        tables: [],
+        open: [(make_fuzz_key(0x20, 1), [1u8, 2u8, 3u8])],
+    }
+    let valid_rk = valid_t.row_key()
+    let valid_enc = valid_t.encode()
+    iterations += 1
+    match tap.Touches.decode(valid_rk, valid_enc.view_of()) {
+        .Some(dec) => {
+            if dec != valid_t {
+                failures += 1
+                notes.push("tap.Touches.decode valid roundtrip mismatch")
+            }
+        },
+        .None => {
+            failures += 1
+            notes.push("tap.Touches.decode rejected valid encoded Touches baseline")
+        },
+    }
+
+    // 2. Hostile `open[0].cnt` vectors hitting `(cnt + 31) / 32` checked-u64 overflow & OOM bounds.
+    let open_cnts: [u64; 4] = [
+        0xffff_ffff_ffff_ffffu64, // u64::MAX
+        0xffff_ffff_ffff_ffe1u64, // u64::MAX - 30 (exact minimum overflow boundary for cnt + 31)
+        0xffff_ffff_ffff_fffeu64, // u64::MAX - 1
+        0xffff_ffff_ffff_ffe0u64, // u64::MAX - 31 (max non-wrapping huge count -> must reject without OOM)
+    ]
+    for idx in 0u64..open_cnts.len() {
+        let (rk, buf) = build_hostile_touches_open_cnt(open_cnts[idx])
+        iterations += 1
+        if tap.Touches.decode(rk, buf.view_of()) is .Some(_) {
+            failures += 1
+            notes.push("tap.Touches.decode accepted hostile open cnt vector #${idx}")
+        }
+    }
+
+    // 3. Hostile `key_count = u64::MAX`.
+    let (rk_k, buf_k) = build_hostile_touches_open_cnt(0u64)
+    put_u64_le_vec(mut buf_k, 16, 0xffff_ffff_ffff_ffffu64)
+    iterations += 1
+    if tap.Touches.decode(rk_k, buf_k.view_of()) is .Some(_) {
+        failures += 1
+        notes.push("tap.Touches.decode accepted hostile key_count = u64::MAX")
+    }
+
+    // 4. Hostile `table_count = u64::MAX`.
+    let (rk_t, buf_t) = build_hostile_touches_open_cnt(0u64)
+    put_u64_le_vec(mut buf_t, 24, 0xffff_ffff_ffff_ffffu64)
+    iterations += 1
+    if tap.Touches.decode(rk_t, buf_t.view_of()) is .Some(_) {
+        failures += 1
+        notes.push("tap.Touches.decode accepted hostile table_count = u64::MAX")
+    }
+
+    // 5. Hostile `table_count = 1` with `tables[0].cnt = u64::MAX`.
+    let (rk_tc, buf_tc) = build_hostile_touches_open_cnt(0xffff_ffff_ffff_ffffu64)
+    put_u64_le_vec(mut buf_tc, 24, 1u64)
+    iterations += 1
+    if tap.Touches.decode(rk_tc, buf_tc.view_of()) is .Some(_) {
+        failures += 1
+        notes.push("tap.Touches.decode accepted hostile tables[0].cnt = u64::MAX")
+    }
+
+    BreakerReport {
+        suite: "fuzz_touches_overflow",
+        iterations,
+        failures,
+        notes: move notes,
+    }
+}

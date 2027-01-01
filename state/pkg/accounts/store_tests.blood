@@ -1,0 +1,1715 @@
+namespace accounts
+
+fn make_key_prefix(shard: u64, mid_u48: u64, tail_u64: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = ((shard >> 2u64) & 0xffu64).to_u8()
+    b[1] = (((shard & 3u64) << 6u64) | ((mid_u48 >> 40u64) & 0x3fu64)).to_u8()
+    b[2] = ((mid_u48 >> 32u64) & 0xffu64).to_u8()
+    b[3] = ((mid_u48 >> 24u64) & 0xffu64).to_u8()
+    b[4] = ((mid_u48 >> 16u64) & 0xffu64).to_u8()
+    b[5] = ((mid_u48 >> 8u64) & 0xffu64).to_u8()
+    b[6] = (mid_u48 & 0xffu64).to_u8()
+    b[7] = ((mid_u48 ^ 0x5au64) & 0xffu64).to_u8()
+    std.bytes.store_u64_be_slice(mut b, 24u64, tail_u64)
+    codec.Key { bytes: b }
+}
+
+fn clone_overlay(
+    overlay: Map<codec.Key, Option<codec.StoredAccount>>,
+) -> Map<codec.Key, Option<codec.StoredAccount>> {
+    let ks: [codec.Key] = overlay.keys_view()
+    let vs: [Option<codec.StoredAccount>] = overlay.values_view()
+    let out: Map<codec.Key, Option<codec.StoredAccount>> =
+        Map.with_capacity<codec.Key, Option<codec.StoredAccount>>(ks.len())
+    let i: u64 = 0u64
+    while i < ks.len() {
+        out.insert(ks[i], clone_option_account(vs[i]))
+        i += 1u64
+    }
+    out
+}
+
+fn assert_pairs_eq(
+    got: [(codec.Key, codec.StoredAccount)],
+    expected: [(codec.Key, codec.StoredAccount)],
+) {
+    assert got.len() == expected.len()
+    let i: u64 = 0u64
+    while i < got.len() {
+        assert got[i].0 == expected[i].0
+        assert stored_account_eq(got[i].1, expected[i].1)
+        i += 1u64
+    }
+}
+
+test "m6: base_shard_get_by_prefix8 and get_many_by_prefix8 across multi-page shards and boundary collisions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-m6-pref8-")?
+        defer tmp.close_quiet()
+
+        let shard: u64 = 313u64
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+        let low_rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+        let coll_a_rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+        let coll_b_rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+        let high_rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+
+        // 1. Distinct prefixes before the collision block (fills ~1.5 pages).
+        let i: u64 = 0u64
+        while i < 90u64 {
+            let k = make_key_prefix(shard, 100u64 + i * 2u64, 1u64)
+            let acc = make_account(10_000u64 + i, 1u8, false, 1u64, make_compressible_data(165u64, (i & 255u64).to_u8()))
+            rows.push((k, clone_stored_account(acc)))
+            low_rows.push((k, move acc))
+            i += 1u64
+        }
+
+        // 2. 220 keys ALL sharing one exact 8-byte prefix (spans >= 3 pages, starting mid-page).
+        let ca: u64 = 0u64
+        while ca < 220u64 {
+            let k = make_key_prefix(shard, 5_000u64, ca + 1u64)
+            let acc = make_account(20_000u64 + ca, 2u8, false, 2u64, make_compressible_data(165u64, (ca & 255u64).to_u8()))
+            rows.push((k, clone_stored_account(acc)))
+            coll_a_rows.push((k, move acc))
+            ca += 1u64
+        }
+
+        // 3. Adjacent second colliding prefix group (75 keys, spans page boundary with coll_a).
+        let cb: u64 = 0u64
+        while cb < 75u64 {
+            let k = make_key_prefix(shard, 5_001u64, cb + 1u64)
+            let acc = make_account(30_000u64 + cb, 3u8, true, 3u64, make_pseudo_random_data(180u64, cb + 7u64))
+            rows.push((k, clone_stored_account(acc)))
+            coll_b_rows.push((k, move acc))
+            cb += 1u64
+        }
+
+        // 4. Distinct prefixes after the collision blocks (fills >= 2 more pages).
+        let h: u64 = 0u64
+        while h < 120u64 {
+            let k = make_key_prefix(shard, 9_000u64 + h * 2u64, 9u64)
+            let acc = make_account(40_000u64 + h, 4u8, false, 4u64, make_compressible_data(165u64, (h & 255u64).to_u8()))
+            rows.push((k, clone_stored_account(acc)))
+            high_rows.push((k, move acc))
+            h += 1u64
+        }
+
+        let meta_opt = write_base_shard_file(tmp.path(), shard, 1u64, 100u64, 0u64, 0u64, rows, false)?
+        assert meta_opt is .Some(_)
+        let meta = match meta_opt {
+            .Some(m) => move m,
+            .None => return,
+        }
+        assert meta.pages.len() >= 7u64
+
+        // Single colliding prefix spanning >= 3 pages must return ALL 220 rows in exact sorted order.
+        let pref_a: u64 = key_prefix_u64_be(coll_a_rows[0].0)
+        let got_a = base_shard_get_by_prefix8(tmp.path(), meta, pref_a)?
+        assert_pairs_eq(got_a.view_of(), coll_a_rows.view_of())
+
+        // Second colliding prefix must return ALL 75 rows.
+        let pref_b: u64 = key_prefix_u64_be(coll_b_rows[0].0)
+        let got_b = base_shard_get_by_prefix8(tmp.path(), meta, pref_b)?
+        assert_pairs_eq(got_b.view_of(), coll_b_rows.view_of())
+
+        // Normal single-key lookups (first, middle, last).
+        let pref_low0: u64 = key_prefix_u64_be(low_rows[0].0)
+        let got_low0 = base_shard_get_by_prefix8(tmp.path(), meta, pref_low0)?
+        assert_pairs_eq(got_low0.view_of(), low_rows.view_of()[0u64..1u64])
+
+        let pref_high_last: u64 = key_prefix_u64_be(high_rows[high_rows.len() - 1u64].0)
+        let got_high_last = base_shard_get_by_prefix8(tmp.path(), meta, pref_high_last)?
+        assert_pairs_eq(got_high_last.view_of(), high_rows.view_of()[(high_rows.len() - 1u64)..high_rows.len()])
+
+        // Missing prefixes: before first, gap between keys, after last, wrong shard.
+        assert base_shard_get_by_prefix8(tmp.path(), meta, key_prefix_u64_be(make_key_prefix(shard, 1u64, 1u64)))?.len() == 0u64
+        assert base_shard_get_by_prefix8(tmp.path(), meta, key_prefix_u64_be(make_key_prefix(shard, 101u64, 1u64)))?.len() == 0u64
+        assert base_shard_get_by_prefix8(tmp.path(), meta, key_prefix_u64_be(make_key_prefix(shard, 99_999u64, 1u64)))?.len() == 0u64
+        assert base_shard_get_by_prefix8(tmp.path(), meta, key_prefix_u64_be(make_key_prefix(12u64, 5_000u64, 1u64)))?.len() == 0u64
+
+        // Batch query with unsorted, duplicate, overlapping-page, missing, and wrong-shard prefixes!
+        let batch_prefs: Vec<u64> = [
+            pref_high_last,
+            pref_b,
+            pref_a,
+            pref_low0,
+            pref_a, // duplicate
+            key_prefix_u64_be(make_key_prefix(shard, 7_777u64, 1u64)), // missing
+            key_prefix_u64_be(make_key_prefix(999u64, 5_000u64, 1u64)), // wrong shard
+            pref_b, // duplicate
+        ]
+        let got_batch = base_shard_get_many_by_prefix8(tmp.path(), meta, batch_prefs.view_of())?
+        let expected_batch: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+        expected_batch.push((low_rows[0].0, clone_stored_account(low_rows[0].1)))
+        for r in coll_a_rows {
+            expected_batch.push((r.0, clone_stored_account(r.1)))
+        }
+        for r in coll_b_rows {
+            expected_batch.push((r.0, clone_stored_account(r.1)))
+        }
+        let last_h: u64 = high_rows.len() - 1u64
+        expected_batch.push((high_rows[last_h].0, clone_stored_account(high_rows[last_h].1)))
+        assert_pairs_eq(got_batch.view_of(), expected_batch.view_of())
+    }
+}
+
+test "m6: SimDisk proves single-pread base_shard_get_by_prefix8 and page-deduped batch reads" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/pref_io")?
+        let shard: u64 = 77u64
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+        // 600 accounts (~150 KiB -> >= 9 pages of 16 KiB).
+        let i: u64 = 0u64
+        while i < 600u64 {
+            let k = make_key_prefix(shard, 1000u64 + i * 10u64, 1u64)
+            let acc = make_account(10_000u64 + i, 5u8, false, 1u64, make_pseudo_random_data(165u64, i + 1u64))
+            rows.push((k, move acc))
+            i += 1u64
+        }
+        let meta = match write_base_shard_file("/pref_io", shard, 1u64, 50u64, 0u64, 0u64, rows, false)? {
+            .Some(m) => move m,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert meta.pages.len() >= 8u64
+
+        // Pick a key strictly inside page 4 (not its first key, so lo_page == hi_page == 4).
+        let target_k = make_key_prefix(shard, 1000u64 + 305u64 * 10u64, 1u64)
+        let target_p: u64 = key_prefix_u64_be(target_k)
+
+        // With read_eio_at = 2, Call 1 MUST succeed (read #1) and Call 2 MUST fail on read #2,
+        // proving base_shard_get_by_prefix8 issued EXACTLY ONE ReadAt on a >= 8-page shard!
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, read_eio_at: 2u64 })
+        let hit = base_shard_get_by_prefix8("/pref_io", meta, target_p)?
+        assert hit.len() == 1u64
+        assert hit[0].0 == target_k
+
+        let failed_on_2: bool = try {
+            let _ = base_shard_get_by_prefix8("/pref_io", meta, target_p)?
+            false
+        } catch {
+            AccountsError.Io { .. } => true,
+            AccountsError.NotYet { .. } | AccountsError.Corrupt { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+        }
+        assert failed_on_2
+
+        // Query 10 consecutive keys that all live on the SAME page: MUST perform EXACTLY 1 ReadAt (read #3)!
+        let same_page_prefs: Vec<u64> = Vec.new<u64>()
+        let same_page_keys: Vec<codec.Key> = Vec.new<codec.Key>()
+        let j: u64 = 302u64
+        while j < 312u64 {
+            let kk = make_key_prefix(shard, 1000u64 + j * 10u64, 1u64)
+            same_page_keys.push(kk)
+            same_page_prefs.push(key_prefix_u64_be(kk))
+            j += 1u64
+        }
+        // Check all 10 land strictly inside the same page so we test exact single-page dedup.
+        let p_first = find_prefix8_page_range(meta.pages.view_of(), same_page_prefs[0])
+        let p_last = find_prefix8_page_range(meta.pages.view_of(), same_page_prefs[same_page_prefs.len() - 1u64])
+        assert p_first == p_last
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, read_eio_at: 4u64 })
+        let batch_hits = base_shard_get_many_by_prefix8("/pref_io", meta, same_page_prefs.view_of())?
+        assert batch_hits.len() == 10u64
+        let failed_on_4: bool = try {
+            let _ = base_shard_get_by_prefix8("/pref_io", meta, target_p)?
+            false
+        } catch {
+            AccountsError.Io { .. } => true,
+            AccountsError.NotYet { .. } | AccountsError.Corrupt { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+        }
+        assert failed_on_4
+
+        // Same proof for batched base_shard_get_many_keys: 10 keys on 1 page -> EXACTLY 1 ReadAt (read #5)!
+        let key_reqs: Vec<(codec.Key, u64)> = Vec.new<(codec.Key, u64)>()
+        let out_vec: Vec<Option<codec.StoredAccount>> = Vec.new<Option<codec.StoredAccount>>()
+        let m: u64 = 0u64
+        while m < same_page_keys.len() {
+            key_reqs.push((same_page_keys[m], m))
+            out_vec.push(.None)
+            m += 1u64
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, read_eio_at: 6u64 })
+        base_shard_get_many_keys("/pref_io", meta, key_reqs.view_of(), mut out_vec)?
+        let chk: u64 = 0u64
+        while chk < out_vec.len() {
+            assert out_vec[chk] is .Some(_)
+            chk += 1u64
+        }
+        let failed_on_6: bool = try {
+            let _ = base_shard_get_by_prefix8("/pref_io", meta, target_p)?
+            false
+        } catch {
+            AccountsError.Io { .. } => true,
+            AccountsError.NotYet { .. } | AccountsError.Corrupt { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+        }
+        assert failed_on_6
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+    }
+}
+
+test "m6: AccountStore & AccountSnapshotView prefix8 lookups across Base, Log, tombstones, LayerFront, compact_shard, and reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-m6-store-p8-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        let sh1: u64 = 15u64
+        let sh2: u64 = 800u64
+
+        // Three keys sharing exact prefix P1 in shard 15, plus two keys sharing P2 in shard 800.
+        let k_a1 = make_key_prefix(sh1, 42u64, 1u64)
+        let k_a2 = make_key_prefix(sh1, 42u64, 2u64)
+        let k_a3 = make_key_prefix(sh1, 42u64, 3u64)
+        let k_a4 = make_key_prefix(sh1, 42u64, 4u64) // added in Log
+        let k_a5 = make_key_prefix(sh1, 42u64, 5u64) // added in LayerFront
+
+        let k_b1 = make_key_prefix(sh2, 99u64, 1u64)
+        let k_b2 = make_key_prefix(sh2, 99u64, 2u64)
+        let k_c1 = make_key_prefix(900u64, 7u64, 1u64) // brand new shard in Log only
+
+        let p_a: u64 = key_prefix_u64_be(k_a1)
+        let p_b: u64 = key_prefix_u64_be(k_b1)
+        let p_c: u64 = key_prefix_u64_be(k_c1)
+
+        let a1_v0 = make_account(100u64, 1u8, false, 1u64, [1u8, 2u8])
+        let a2_v0 = make_account(200u64, 1u8, false, 1u64, [3u8, 4u8])
+        let a3_v0 = make_account(300u64, 1u8, false, 1u64, [5u8, 6u8])
+        let b1_v0 = make_account(400u64, 2u8, false, 1u64, [7u8, 8u8])
+        let b2_v0 = make_account(500u64, 2u8, false, 1u64, [9u8, 10u8])
+
+        let sh1_rows: Vec<(codec.Key, codec.StoredAccount)> = [(k_a1, clone_stored_account(a1_v0)), (k_a2, clone_stored_account(a2_v0)), (k_a3, clone_stored_account(a3_v0))]
+        let sh2_rows: Vec<(codec.Key, codec.StoredAccount)> = [(k_b1, clone_stored_account(b1_v0)), (k_b2, clone_stored_account(b2_v0))]
+        let base_all: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k_a1, clone_stored_account(a1_v0)),
+            (k_a2, clone_stored_account(a2_v0)),
+            (k_a3, clone_stored_account(a3_v0)),
+            (k_b1, clone_stored_account(b1_v0)),
+            (k_b2, clone_stored_account(b2_v0)),
+        ]
+        store.write_base_shard(sh1, sh1_rows)?
+        store.write_base_shard(sh2, sh2_rows)?
+        store.commit_full_base(500u64, lthash_of_pairs(base_all.view_of()))?
+
+        // Layer 510: update k_a1, close k_a2 (tombstone), open k_a4 & k_c1.
+        let a1_v1 = make_account(111u64, 1u8, true, 2u64, [11u8, 12u8, 13u8])
+        let a4_v1 = make_account(444u64, 3u8, false, 2u64, [14u8])
+        let c1_v1 = make_account(777u64, 4u8, false, 2u64, [15u8, 16u8])
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 500u64,
+            slot: 510u64,
+            changes: [
+                AccountChange { key: k_a1, account: .Some(clone_stored_account(a1_v1)) },
+                AccountChange { key: k_a2, account: .None },
+                AccountChange { key: k_a4, account: .Some(clone_stored_account(a4_v1)) },
+                AccountChange { key: k_c1, account: .Some(clone_stored_account(c1_v1)) },
+            ],
+            expected_lthash: .None,
+        })?
+
+        // Verify store & view at slot 510: p_a returns [k_a1(v1), k_a3(v0), k_a4(v1)] (k_a2 tombstoned!).
+        let exp_510_a: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k_a1, clone_stored_account(a1_v1)),
+            (k_a3, clone_stored_account(a3_v0)),
+            (k_a4, clone_stored_account(a4_v1)),
+        ]
+        let v510 = store.view()
+        assert_pairs_eq(store.get_by_prefix8(p_a)?.view_of(), exp_510_a.view_of())
+        assert_pairs_eq(v510.get_by_prefix8(p_a)?.view_of(), exp_510_a.view_of())
+
+        // Multi-prefix query with duplicates & reversed order: [p_c, p_b, p_a, p_b].
+        let exp_510_all: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k_a1, clone_stored_account(a1_v1)),
+            (k_a3, clone_stored_account(a3_v0)),
+            (k_a4, clone_stored_account(a4_v1)),
+            (k_b1, clone_stored_account(b1_v0)),
+            (k_b2, clone_stored_account(b2_v0)),
+            (k_c1, clone_stored_account(c1_v1)),
+        ]
+        assert_pairs_eq(store.get_many_by_prefix8([p_c, p_b, p_a, p_b])?.view_of(), exp_510_all.view_of())
+        assert_pairs_eq(v510.get_many_by_prefix8([p_c, p_b, p_a, p_b])?.view_of(), exp_510_all.view_of())
+
+        // Publish LayerFront at slot 520:
+        // - close k_a1 (was in Log)
+        // - reopen k_a2 (was tombstoned in Log!)
+        // - close k_a3 (was in Base)
+        // - add k_a5 (brand new in LayerFront)
+        let a2_v2 = make_account(222u64, 5u8, false, 3u64, [22u8])
+        let a5_v2 = make_account(555u64, 6u8, false, 3u64, [55u8])
+        let prep520 = prepare_layer_against_view(
+            v510,
+            store.fingerprint_seed(),
+            store.fingerprint_slot(),
+            store.fingerprint_entries_clone(),
+            LayerBatch {
+                base_slot: 500u64,
+                slot: 520u64,
+                changes: [
+                    AccountChange { key: k_a1, account: .None },
+                    AccountChange { key: k_a2, account: .Some(clone_stored_account(a2_v2)) },
+                    AccountChange { key: k_a3, account: .None },
+                    AccountChange { key: k_a5, account: .Some(clone_stored_account(a5_v2)) },
+                ],
+                expected_lthash: .None,
+            },
+        )?
+        store.publish_layer_front(prep520.slot, prep520.lthash, clone_overlay(prep520.front_overlay))
+
+        // While LayerFront is active (before commit!):
+        // p_a must return [k_a2(v2), k_a4(v1), k_a5(v2)]!
+        let exp_520_a: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k_a2, clone_stored_account(a2_v2)),
+            (k_a4, clone_stored_account(a4_v1)),
+            (k_a5, clone_stored_account(a5_v2)),
+        ]
+        let v520_front = store.view()
+        assert_pairs_eq(store.get_by_prefix8(p_a)?.view_of(), exp_520_a.view_of())
+        assert_pairs_eq(v520_front.get_by_prefix8(p_a)?.view_of(), exp_520_a.view_of())
+        assert_pairs_eq(store.get_many_by_prefix8([p_a, p_c])?.view_of(), [
+            (k_a2, clone_stored_account(a2_v2)),
+            (k_a4, clone_stored_account(a4_v1)),
+            (k_a5, clone_stored_account(a5_v2)),
+            (k_c1, clone_stored_account(c1_v1)),
+        ])
+        assert_pairs_eq(v520_front.get_many_by_prefix8([p_a, p_c])?.view_of(), [
+            (k_a2, clone_stored_account(a2_v2)),
+            (k_a4, clone_stored_account(a4_v1)),
+            (k_a5, clone_stored_account(a5_v2)),
+            (k_c1, clone_stored_account(c1_v1)),
+        ])
+
+        // Commit prepared layer 520, compact shard 15, reopen from disk -> all prefix8 queries stay exact!
+        let _ = store.commit_prepared_layer(move prep520)?
+        assert_pairs_eq(store.get_by_prefix8(p_a)?.view_of(), exp_520_a.view_of())
+
+        store.compact_shard(sh1)?
+        assert_pairs_eq(store.get_by_prefix8(p_a)?.view_of(), exp_520_a.view_of())
+        assert store.verify_full_lthash()? == store.lthash()
+
+        let reopened = AccountStore.open(tmp.path())?
+        let vr = reopened.view()
+        assert_pairs_eq(reopened.get_by_prefix8(p_a)?.view_of(), exp_520_a.view_of())
+        assert_pairs_eq(vr.get_by_prefix8(p_a)?.view_of(), exp_520_a.view_of())
+        assert_pairs_eq(reopened.get_by_prefix8(p_c)?.view_of(), [(k_c1, clone_stored_account(c1_v1))])
+        assert reopened.verify_full_lthash()? == store.lthash()
+    }
+}
+
+test "m6: key_changed_slot and AccountSnapshotView.base_slot across Base, Log, LayerFront, and reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-m6-chgslot-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        let k_base = make_key_in_shard(10u64, 1u64)
+        let k_log = make_key_in_shard(10u64, 2u64)
+        let k_front = make_key_in_shard(10u64, 3u64)
+        let a1 = make_account(1_000u64, 1u8, false, 1u64, [1u8])
+        let a2 = make_account(2_000u64, 1u8, false, 1u64, [2u8])
+        let a3 = make_account(3_000u64, 1u8, false, 1u64, [3u8])
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k_base, clone_stored_account(a1)),
+            (k_log, clone_stored_account(a2)),
+            (k_front, clone_stored_account(a3)),
+        ]
+        store.write_base_shard(10u64, rows)?
+        store.commit_full_base(1000u64, lthash_of_pairs(rows.view_of()))?
+
+        let v0 = store.view()
+        assert v0.slot() == 1000u64
+        assert v0.base_slot() == 1000u64
+        assert store.key_changed_slot(k_base) == 1000u64
+        assert v0.key_changed_slot(k_base) == 1000u64
+
+        // Layer 1010 modifies k_log.
+        let a2_new = make_account(2_500u64, 1u8, false, 2u64, [20u8])
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 1000u64,
+            slot: 1010u64,
+            changes: [AccountChange { key: k_log, account: .Some(clone_stored_account(a2_new)) }],
+            expected_lthash: .None,
+        })?
+
+        let v1 = store.view()
+        assert v1.slot() == 1010u64
+        assert v1.base_slot() == 1000u64
+        assert store.key_changed_slot(k_base) == 1000u64
+        assert v1.key_changed_slot(k_base) == 1000u64
+        assert store.key_changed_slot(k_log) == 1010u64
+        assert v1.key_changed_slot(k_log) == 1010u64
+        assert store.key_changed_slot(k_front) == 1000u64
+        assert v1.key_changed_slot(k_front) == 1000u64
+
+        // Prepare and publish LayerFront at slot 1020 modifying k_front.
+        let a3_new = make_account(3_500u64, 1u8, false, 3u64, [30u8])
+        let prep = prepare_layer_against_view(
+            v1,
+            store.fingerprint_seed(),
+            store.fingerprint_slot(),
+            store.fingerprint_entries_clone(),
+            LayerBatch {
+                base_slot: 1000u64,
+                slot: 1020u64,
+                changes: [AccountChange { key: k_front, account: .Some(clone_stored_account(a3_new)) }],
+                expected_lthash: .None,
+            },
+        )?
+        store.publish_layer_front(prep.slot, prep.lthash, clone_overlay(prep.front_overlay))
+
+        let v2 = store.view()
+        assert v2.slot() == 1020u64
+        assert v2.base_slot() == 1000u64
+        assert store.key_changed_slot(k_base) == 1000u64
+        assert v2.key_changed_slot(k_base) == 1000u64
+        assert store.key_changed_slot(k_log) == 1010u64
+        assert v2.key_changed_slot(k_log) == 1010u64
+        assert store.key_changed_slot(k_front) == 1020u64
+        assert v2.key_changed_slot(k_front) == 1020u64
+
+        let _ = store.commit_prepared_layer(move prep)?
+        let reopened = AccountStore.open(tmp.path())?
+        let vr = reopened.view()
+        assert vr.slot() == 1020u64
+        assert vr.base_slot() == 1000u64
+        assert reopened.key_changed_slot(k_base) == 1000u64
+        assert vr.key_changed_slot(k_base) == 1000u64
+        assert reopened.key_changed_slot(k_log) == 1010u64
+        assert vr.key_changed_slot(k_log) == 1010u64
+        assert reopened.key_changed_slot(k_front) == 1020u64
+        assert vr.key_changed_slot(k_front) == 1020u64
+    }
+}
+
+test "m6: BaseShardStreamWriter byte-for-byte parity, multi-flush >600 KiB streaming, empty markers, validation, and abort" {
+    provide { std.sys.Host } {
+        let tmp_stream = std.r#test.TempDir.with_prefix("acct-m6-sw-s-")?
+        defer tmp_stream.close_quiet()
+        let tmp_ref = std.r#test.TempDir.with_prefix("acct-m6-sw-r-")?
+        defer tmp_ref.close_quiet()
+
+        // 1. Small shard (single-flush path) byte-for-byte parity with write_base_shard_file.
+        let small_shard: u64 = 19u64
+        let small_rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+        let w_small = BaseShardStreamWriter.create(tmp_stream.path(), small_shard, 3u64, 555u64, 2u64, 1024u64)?
+        let i: u64 = 0u64
+        while i < 80u64 {
+            let k = make_key_in_shard(small_shard, (i + 1u64) * 5u64)
+            let acc = make_account(10_000u64 + i, 2u8, (i % 4u64) == 0u64, 9u64, make_compressible_data(165u64, (i & 255u64).to_u8()))
+            small_rows.push((k, clone_stored_account(acc)))
+            w_small.push_row(k, move acc)?
+            // Insert a 0-lamport row between live keys: must be skipped cleanly.
+            let zk = make_key_in_shard(small_shard, (i + 1u64) * 5u64 + 1u64)
+            w_small.push_row(zk, make_account(0u64, 1u8, false, 0u64, []))?
+            i += 1u64
+        }
+        let s_meta = match w_small.finish(false)? {
+            .Some(m) => move m,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let r_meta = match write_base_shard_file(tmp_ref.path(), small_shard, 3u64, 555u64, 2u64, 1024u64, small_rows, false)? {
+            .Some(m) => move m,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert s_meta.file_len == r_meta.file_len
+        assert s_meta.checksum == r_meta.checksum
+        assert s_meta.pages.len() == r_meta.pages.len()
+        let s_bytes = std.sys.Fs.read(std.path.join(tmp_stream.path(), s_meta.file_name))?
+        let r_bytes = std.sys.Fs.read(std.path.join(tmp_ref.path(), r_meta.file_name))?
+        assert std.bytes.eq(s_bytes.view_of(), r_bytes.view_of())
+        let _ = safe.verify_file_entry(tmp_stream.path(), s_meta.checksum)?
+        let loaded_small = load_base_shard_index(tmp_stream.path(), small_shard, 3u64, s_meta.checksum)?
+        assert loaded_small.pages.len() == s_meta.pages.len()
+        assert loaded_small.compacted_slot == 555u64
+        assert loaded_small.compacted_log_seg == 2u64
+        assert loaded_small.compacted_log_off == 1024u64
+
+        // 2. Large shard (> 650 KiB incompressible random data -> triggers >= 3 streaming disk flushes!).
+        let big_shard: u64 = 512u64
+        let big_rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+        let w_big = BaseShardStreamWriter.create(tmp_stream.path(), big_shard, 7u64, 999u64, 4u64, 8192u64)?
+        let b_i: u64 = 0u64
+        while b_i < 420u64 {
+            let k = make_key_in_shard(big_shard, (b_i + 1u64) * 3u64)
+            let acc = make_account(50_000u64 + b_i, 7u8, false, 12u64, make_pseudo_random_data(1_600u64, b_i + 100u64))
+            big_rows.push((k, clone_stored_account(acc)))
+            w_big.push_row(k, move acc)?
+            b_i += 1u64
+        }
+        let sb_meta = match w_big.finish(false)? {
+            .Some(m) => move m,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert sb_meta.file_len > 650_000u64
+        assert sb_meta.pages.len() >= 40u64
+        let rb_meta = match write_base_shard_file(tmp_ref.path(), big_shard, 7u64, 999u64, 4u64, 8192u64, big_rows, false)? {
+            .Some(m) => move m,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert sb_meta.file_len == rb_meta.file_len
+        assert sb_meta.checksum == rb_meta.checksum
+        assert sb_meta.pages.len() == rb_meta.pages.len()
+        let sb_bytes = std.sys.Fs.read(std.path.join(tmp_stream.path(), sb_meta.file_name))?
+        let rb_bytes = std.sys.Fs.read(std.path.join(tmp_ref.path(), rb_meta.file_name))?
+        assert std.bytes.eq(sb_bytes.view_of(), rb_bytes.view_of())
+        let _ = safe.verify_file_entry(tmp_stream.path(), sb_meta.checksum)?
+        let loaded_big = load_base_shard_index(tmp_stream.path(), big_shard, 7u64, sb_meta.checksum)?
+        assert loaded_big.pages.len() == sb_meta.pages.len()
+        // Spot-check reads across beginning, middle, and end of multi-flush shard.
+        let check_idxs: [u64; 4] = [0u64, 137u64, 289u64, 419u64]
+        for ci in check_idxs {
+            let got = base_shard_get(tmp_stream.path(), loaded_big, big_rows[ci].0)?
+            assert got is .Some(_)
+            if got is .Some(g) { assert stored_account_eq(g, big_rows[ci].1) }
+            let p_hits = base_shard_get_by_prefix8(tmp_stream.path(), loaded_big, key_prefix_u64_be(big_rows[ci].0))?
+            assert p_hits.len() == 1u64
+            assert p_hits[0].0 == big_rows[ci].0
+        }
+
+        // 3. Empty shard markers: finish(false) creates nothing; finish(true) matches 60-byte watermark file.
+        let w_empty_none = BaseShardStreamWriter.create(tmp_stream.path(), 5u64, 1u64, 10u64, 1u64, 200u64)?
+        w_empty_none.push_row(make_key_in_shard(5u64, 1u64), make_account(0u64, 1u8, false, 0u64, []))?
+        assert w_empty_none.finish(false)? is .None
+        assert !std.sys.Fs.exists(std.path.join(tmp_stream.path(), base_shard_filename(5u64, 1u64)))?
+
+        let w_empty_mark = BaseShardStreamWriter.create(tmp_stream.path(), 6u64, 2u64, 10u64, 1u64, 200u64)?
+        let sm_empty = match w_empty_mark.finish(true)? {
+            .Some(m) => move m,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let rm_empty = match write_base_shard_file(tmp_ref.path(), 6u64, 2u64, 10u64, 1u64, 200u64, [], true)? {
+            .Some(m) => move m,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert sm_empty.file_len == 60u64
+        assert sm_empty.checksum == rm_empty.checksum
+        assert std.bytes.eq(
+            std.sys.Fs.read(std.path.join(tmp_stream.path(), sm_empty.file_name))?.view_of(),
+            std.sys.Fs.read(std.path.join(tmp_ref.path(), rm_empty.file_name))?.view_of(),
+        )
+
+        // 4. Validation errors: out-of-range shard, wrong shard key, duplicate key, unsorted key, >10 MiB data.
+        let bad_sh: bool = try {
+            let _ = BaseShardStreamWriter.create(tmp_stream.path(), 1024u64, 1u64, 0u64, 0u64, 0u64)?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+        }
+        assert bad_sh
+
+        let w_val = BaseShardStreamWriter.create(tmp_stream.path(), 20u64, 1u64, 0u64, 0u64, 0u64)?
+        let wrong_sh_err: bool = try {
+            w_val.push_row(make_key_in_shard(21u64, 1u64), make_account(10u64, 1u8, false, 0u64, []))?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+        }
+        assert wrong_sh_err
+
+        let huge_err: bool = try {
+            w_val.push_row(make_key_in_shard(20u64, 1u64), make_account(10u64, 1u8, false, 0u64, Vec.filled<u8>(codec.MAX_ACCOUNT_DATA_LEN + 1u64, 0u8)))?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+        }
+        assert huge_err
+
+        w_val.push_row(make_key_in_shard(20u64, 10u64), make_account(10u64, 1u8, false, 0u64, []))?
+        let dup_err: bool = try {
+            w_val.push_row(make_key_in_shard(20u64, 10u64), make_account(20u64, 1u8, false, 0u64, []))?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+        }
+        assert dup_err
+
+        let unsorted_err: bool = try {
+            w_val.push_row(make_key_in_shard(20u64, 5u64), make_account(20u64, 1u8, false, 0u64, []))?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+        }
+        assert unsorted_err
+        w_val.abort()
+
+        // 5. abort() after flushing > 256 KiB removes temp file cleanly.
+        let tmp_abort = std.r#test.TempDir.with_prefix("acct-m6-abort-")?
+        defer tmp_abort.close_quiet()
+        let w_ab = BaseShardStreamWriter.create(tmp_abort.path(), 33u64, 1u64, 0u64, 0u64, 0u64)?
+        let ab_i: u64 = 0u64
+        while ab_i < 220u64 {
+            let k = make_key_in_shard(33u64, ab_i + 1u64)
+            w_ab.push_row(k, make_account(100u64, 1u8, false, 0u64, make_pseudo_random_data(1_600u64, ab_i)))?
+            ab_i += 1u64
+        }
+        // Temp file should now exist on disk because > 256 KiB was flushed.
+        assert std.sys.Fs.list(tmp_abort.path())?.len() == 1u64
+        w_ab.abort()
+        assert std.sys.Fs.list(tmp_abort.path())?.len() == 0u64
+    }
+}
+
+test "m6: install_prebuilt_base retires old base, staged, and log files safely under EpochGuard" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-m6-prebuilt-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        store.set_log_segment_cap(220u64)
+
+        let k_old1 = make_key_in_shard(10u64, 1u64)
+        let k_old2 = make_key_in_shard(20u64, 1u64)
+        let a_old1 = make_account(1_000u64, 1u8, false, 1u64, make_pseudo_random_data(64u64, 1u64))
+        let a_old2 = make_account(2_000u64, 2u8, false, 1u64, make_pseudo_random_data(64u64, 2u64))
+        store.write_base_shard(10u64, [(k_old1, clone_stored_account(a_old1))])?
+        store.write_base_shard(20u64, [(k_old2, clone_stored_account(a_old2))])?
+        store.commit_full_base(100u64, lthash_of_pairs([(k_old1, clone_stored_account(a_old1)), (k_old2, clone_stored_account(a_old2))]))?
+
+        // Apply two rotating layers so both sealed (log_0) and active (log_1) segments exist.
+        let k_log = make_key_in_shard(30u64, 1u64)
+        let a_log1 = make_account(3_000u64, 3u8, false, 2u64, make_pseudo_random_data(180u64, 3u64))
+        let a_log2 = make_account(4_000u64, 3u8, false, 3u64, make_pseudo_random_data(180u64, 4u64))
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 101u64,
+            changes: [AccountChange { key: k_log, account: .Some(clone_stored_account(a_log1)) }],
+            expected_lthash: .None,
+        })?
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 102u64,
+            changes: [AccountChange { key: k_log, account: .Some(clone_stored_account(a_log2)) }],
+            expected_lthash: .None,
+        })?
+        // Stage an abandoned shard to confirm install_prebuilt_base cleans staged_base too.
+        store.write_base_shard(10u64, [(k_old1, make_account(999u64, 9u8, false, 9u64, []))])?
+
+        let old_sh10_path = std.path.join(tmp.path(), base_shard_filename(10u64, 1u64))
+        let staged_sh10_path = std.path.join(tmp.path(), base_shard_filename(10u64, 2u64))
+        let old_sh20_path = std.path.join(tmp.path(), base_shard_filename(20u64, 1u64))
+        let old_log0_path = std.path.join(tmp.path(), log_segment_filename(0u64))
+        let old_log1_path = std.path.join(tmp.path(), log_segment_filename(1u64))
+        assert std.sys.Fs.exists(old_sh10_path)?
+        assert std.sys.Fs.exists(staged_sh10_path)?
+        assert std.sys.Fs.exists(old_sh20_path)?
+        assert std.sys.Fs.exists(old_log0_path)?
+        assert std.sys.Fs.exists(old_log1_path)?
+
+        // Pin old reader before installing prebuilt base!
+        let (view_old, guard_old) = store.pin_view()
+
+        // Build 1,024 prebuilt shards at slot 200 using BaseShardStreamWriter.
+        let prebuilt: Vec<Option<BaseShardMeta>> = Vec.with_capacity<Option<BaseShardMeta>>(BASE_SHARDS)
+        let s_i: u64 = 0u64
+        while s_i < BASE_SHARDS {
+            prebuilt.push(.None)
+            s_i += 1u64
+        }
+        let k_new1 = make_key_in_shard(10u64, 50u64)
+        let k_new2 = make_key_in_shard(500u64, 50u64)
+        let a_new1 = make_account(50_000u64, 8u8, true, 20u64, make_compressible_data(165u64, 8u8))
+        let a_new2 = make_account(60_000u64, 9u8, false, 20u64, make_compressible_data(165u64, 9u8))
+
+        let w10 = BaseShardStreamWriter.create(tmp.path(), 10u64, store.shard_generation(10u64) + 1u64, 200u64, 0u64, 0u64)?
+        w10.push_row(k_new1, clone_stored_account(a_new1))?
+        prebuilt[10u64] = w10.finish(false)?
+
+        let w500 = BaseShardStreamWriter.create(tmp.path(), 500u64, store.shard_generation(500u64) + 1u64, 200u64, 0u64, 0u64)?
+        w500.push_row(k_new2, clone_stored_account(a_new2))?
+        prebuilt[500u64] = w500.finish(false)?
+
+        let lth200 = lthash_of_pairs([(k_new1, clone_stored_account(a_new1)), (k_new2, clone_stored_account(a_new2))])
+        store.install_prebuilt_base(200u64, lth200, move prebuilt)?
+
+        assert store.base_slot() == 200u64
+        assert store.exact_slot() == 200u64
+        assert store.log_index_len() == 0u64
+        assert store.lthash() == lth200
+        assert store.verify_full_lthash()? == lth200
+        assert store.get(k_old1)? is .None
+        assert store.get(k_log)? is .None
+        assert store.get_by_prefix8(key_prefix_u64_be(k_log))?.len() == 0u64
+        assert store.get_by_prefix8(key_prefix_u64_be(k_new1))?.len() == 1u64
+        assert store.get_by_prefix8(key_prefix_u64_be(k_new2))?.len() == 1u64
+
+        // While guard_old is pinned, old files MUST still exist and view_old MUST still read slot 102!
+        assert std.sys.Fs.exists(old_sh10_path)?
+        assert std.sys.Fs.exists(old_log1_path)?
+        assert view_old.slot() == 102u64
+        assert view_old.base_slot() == 100u64
+        if view_old.get(k_old1)? is .Some(g) { assert stored_account_eq(g, a_old1) } else { assert false }
+        if view_old.get(k_log)? is .Some(g) { assert stored_account_eq(g, a_log2) } else { assert false }
+        assert view_old.get_by_prefix8(key_prefix_u64_be(k_log))?.len() == 1u64
+
+        // Unpin old view and reclaim retired files -> all superseded shards & logs vanish!
+        store.unpin_view(mut guard_old)
+        let reclaimed = store.reclaim_retired_files()
+        assert reclaimed >= 5u64
+        assert !std.sys.Fs.exists(old_sh10_path)?
+        assert !std.sys.Fs.exists(staged_sh10_path)?
+        assert !std.sys.Fs.exists(old_sh20_path)?
+        assert !std.sys.Fs.exists(old_log0_path)?
+        assert !std.sys.Fs.exists(old_log1_path)?
+
+        // Reopen from disk and confirm persistence.
+        let reopened = AccountStore.open(tmp.path())?
+        assert reopened.base_slot() == 200u64
+        assert reopened.exact_slot() == 200u64
+        assert reopened.lthash() == lth200
+        assert reopened.verify_full_lthash()? == lth200
+        if reopened.get(k_new1)? is .Some(g) { assert stored_account_eq(g, a_new1) } else { assert false }
+        if reopened.get(k_new2)? is .Some(g) { assert stored_account_eq(g, a_new2) } else { assert false }
+
+        // Wrong shard count rejected without mutating store.
+        let bad_len: bool = try {
+            store.install_prebuilt_base(300u64, hash.LtHash.identity(), [])?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+        }
+        assert bad_len
+        assert store.exact_slot() == 200u64
+    }
+}
+
+test "m6: streaming compact_shard over multi-flush >600 KiB shard preserves exact state and watermark" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-m6-compact-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        let shard: u64 = 404u64
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+        let i: u64 = 0u64
+        while i < 400u64 {
+            let k = make_key_in_shard(shard, (i + 1u64) * 10u64)
+            let acc = make_account(10_000u64 + i, 2u8, false, 1u64, make_pseudo_random_data(1_600u64, i + 50u64))
+            base_rows.push((k, move acc))
+            i += 1u64
+        }
+        let base_lth = lthash_of_pairs(base_rows.view_of())
+        store.write_base_shard(shard, base_rows)?
+        store.commit_full_base(1000u64, base_lth)?
+
+        // Layer 1001: open before first key, update middle keys, close several keys, open after last key.
+        let k_before = make_key_in_shard(shard, 1u64)
+        let k_after = make_key_in_shard(shard, 9_999u64)
+        let a_before = make_account(777u64, 9u8, true, 2u64, make_pseudo_random_data(500u64, 11u64))
+        let a_after = make_account(888u64, 9u8, false, 2u64, make_pseudo_random_data(500u64, 22u64))
+        let a_upd = make_account(99_999u64, 5u8, true, 2u64, make_pseudo_random_data(2_000u64, 33u64))
+
+        let changes: Vec<AccountChange> = [
+            AccountChange { key: k_before, account: .Some(clone_stored_account(a_before)) },
+            AccountChange { key: make_key_in_shard(shard, 10u64), account: .None },
+            AccountChange { key: make_key_in_shard(shard, 2000u64), account: .Some(clone_stored_account(a_upd)) },
+            AccountChange { key: make_key_in_shard(shard, 4000u64), account: .None },
+            AccountChange { key: k_after, account: .Some(clone_stored_account(a_after)) },
+        ]
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 1000u64,
+            slot: 1001u64,
+            changes: move changes,
+            expected_lthash: .None,
+        })?
+        let lth_1001 = store.lthash()
+        assert store.verify_full_lthash()? == lth_1001
+
+        // Streaming compact_shard over > 600 KiB shard!
+        store.compact_shard(shard)?
+        assert store.log_index_len() == 0u64
+        assert store.verify_full_lthash()? == lth_1001
+        assert store.get(make_key_in_shard(shard, 10u64))? is .None
+        assert store.get(make_key_in_shard(shard, 4000u64))? is .None
+        if store.get(k_before)? is .Some(g) { assert stored_account_eq(g, a_before) } else { assert false }
+        if store.get(k_after)? is .Some(g) { assert stored_account_eq(g, a_after) } else { assert false }
+        if store.get(make_key_in_shard(shard, 2000u64))? is .Some(g) { assert stored_account_eq(g, a_upd) } else { assert false }
+
+        // Reopen from disk: watermark prevents resurrecting closed keys from log!
+        let reopened = AccountStore.open(tmp.path())?
+        assert reopened.log_index_len() == 0u64
+        assert reopened.verify_full_lthash()? == lth_1001
+        assert reopened.get(make_key_in_shard(shard, 10u64))? is .None
+        assert reopened.get(make_key_in_shard(shard, 4000u64))? is .None
+        assert reopened.get_by_prefix8(key_prefix_u64_be(k_before))?.len() == 1u64
+        assert reopened.get_by_prefix8(key_prefix_u64_be(k_after))?.len() == 1u64
+    }
+}
+
+test "m6: two-phase prepare_layer_against_view -> publish_layer_front -> commit_prepared_layer, LtHashMismatch refusal, fp skip, PublishedCell, and EIO rollback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-m6-2phase-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        let k1 = make_key_in_shard(1u64, 1u64)
+        let k2 = make_key_in_shard(2u64, 1u64)
+        let k3 = make_key_in_shard(3u64, 1u64)
+        let k4 = make_key_in_shard(4u64, 1u64)
+
+        let a1_v0 = make_account(1_000u64, 1u8, false, 1u64, [1u8, 2u8])
+        let a2_v0 = make_account(2_000u64, 2u8, false, 1u64, [3u8, 4u8])
+        let a3_v0 = make_account(3_000u64, 3u8, false, 1u64, [5u8, 6u8])
+
+        store.write_base_shard(1u64, [(k1, clone_stored_account(a1_v0))])?
+        store.write_base_shard(2u64, [(k2, clone_stored_account(a2_v0))])?
+        store.write_base_shard(3u64, [(k3, clone_stored_account(a3_v0))])?
+        let base_lth = lthash_of_pairs([
+            (k1, clone_stored_account(a1_v0)),
+            (k2, clone_stored_account(a2_v0)),
+            (k3, clone_stored_account(a3_v0)),
+        ])
+        store.commit_full_base(100u64, base_lth)?
+
+        // Verify AccountSnapshotView is Portable + Shareable inside evloop.PublishedCell!
+        let cell = evloop.PublishedCell.new(store.view())
+        let shared_view = cell.load()
+        assert shared_view.with { v => v.slot() == 100u64 && v.base_slot() == 100u64 }
+        std.sync.Shared.release(move shared_view)
+        evloop.PublishedCell.release(move cell)
+
+        let v100 = store.view()
+        let a1_v1 = make_account(1_500u64, 1u8, true, 2u64, [10u8, 20u8, 30u8])
+        let a4_v1 = make_account(4_000u64, 4u8, false, 2u64, [40u8])
+        let exp_lth_105 = lthash_of_pairs([
+            (k1, clone_stored_account(a1_v1)),
+            (k3, clone_stored_account(a3_v0)),
+            (k4, clone_stored_account(a4_v1)),
+        ])
+
+        // 1. Bad expected_lthash MUST be refused with LtHashMismatch and ZERO store mutation!
+        let bad_lth = flip_one_bit_lthash(exp_lth_105)
+        let bad_refused: bool = try {
+            let _ = prepare_layer_against_view(
+                v100,
+                store.fingerprint_seed(),
+                store.fingerprint_slot(),
+                store.fingerprint_entries_clone(),
+                LayerBatch {
+                    base_slot: 100u64,
+                    slot: 105u64,
+                    changes: [
+                        AccountChange { key: k1, account: .Some(clone_stored_account(a1_v1)) },
+                        AccountChange { key: k2, account: .None },
+                        AccountChange { key: k3, account: .Some(clone_stored_account(a3_v0)) }, // unchanged
+                        AccountChange { key: k4, account: .Some(clone_stored_account(a4_v1)) },
+                    ],
+                    expected_lthash: .Some(bad_lth),
+                },
+            )?
+            false
+        } catch {
+            AccountsError.LtHashMismatch { .. } => true,
+            AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.Corrupt { .. } | AccountsError.StaleLayer { .. } => false,
+        }
+        assert bad_refused
+        assert store.exact_slot() == 100u64
+        assert store.lthash() == base_lth
+
+        // 2. Valid prepare_layer_against_view (includes duplicate key k1 where last wins, 0-lamport k2 close, unchanged k3, new k4).
+        let prep105 = prepare_layer_against_view(
+            v100,
+            store.fingerprint_seed(),
+            store.fingerprint_slot(),
+            store.fingerprint_entries_clone(),
+            LayerBatch {
+                base_slot: 100u64,
+                slot: 105u64,
+                changes: [
+                    AccountChange { key: k1, account: .Some(make_account(999_999u64, 9u8, false, 9u64, [9u8])) },
+                    AccountChange { key: k1, account: .Some(clone_stored_account(a1_v1)) }, // last wins
+                    AccountChange { key: k2, account: .Some(make_account(0u64, 2u8, false, 2u64, [99u8])) }, // 0 lamports -> close
+                    AccountChange { key: k3, account: .Some(clone_stored_account(a3_v0)) }, // unchanged
+                    AccountChange { key: k4, account: .Some(clone_stored_account(a4_v1)) }, // new open
+                ],
+                expected_lthash: .Some(clone_lthash(exp_lth_105)),
+            },
+        )?
+
+        assert prep105.slot == 105u64
+        assert prep105.base_slot == 100u64
+        assert prep105.changed_count == 2u64 // k1 updated + k4 opened
+        assert prep105.closed_count == 1u64  // k2 closed
+        assert prep105.lthash == exp_lth_105
+        assert prep105.effective_keys.len() == 3u64
+        assert prep105.effective_accs.len() == 3u64
+        assert prep105.old_rows.len() == 3u64
+        // Verify old_rows 1-to-1 correspondence with effective_keys!
+        assert prep105.old_rows[0].0 == k1
+        assert option_account_eq(prep105.old_rows[0].1, .Some(a1_v0))
+        assert prep105.old_rows[1].0 == k2
+        assert option_account_eq(prep105.old_rows[1].1, .Some(a2_v0))
+        assert prep105.old_rows[2].0 == k4
+        assert prep105.old_rows[2].1 is .None
+
+        // Store is still untouched at slot 100 before publish_layer_front!
+        assert store.exact_slot() == 100u64
+        assert store.get(k4)? is .None
+
+        // 3. Publish LayerFront -> readers immediately see slot 105!
+        store.publish_layer_front(prep105.slot, prep105.lthash, clone_overlay(prep105.front_overlay))
+        assert store.exact_slot() == 105u64
+        assert store.lthash() == exp_lth_105
+        assert store.get(k2)? is .None
+        if store.get(k1)? is .Some(g) { assert stored_account_eq(g, a1_v1) } else { assert false }
+        if store.get(k4)? is .Some(g) { assert stored_account_eq(g, a4_v1) } else { assert false }
+        let front_view = store.view()
+        let live_count: u64 = 0u64
+        front_view.for_each_live_account { _k, _acc => live_count += 1u64 }?
+        assert live_count == 3u64 // k1, k3, k4
+
+        // 4. Commit prepared layer -> durable on disk!
+        let rep105 = store.commit_prepared_layer(move prep105)?
+        assert rep105.slot == 105u64
+        assert rep105.changed_count == 2u64
+        assert rep105.closed_count == 1u64
+        assert std.bytes.eq(rep105.lthash_checksum, exp_lth_105.checksum())
+        assert store.exact_slot() == 105u64
+        assert store.verify_full_lthash()? == exp_lth_105
+
+        // 5. Second prepared layer re-listing k1, k3, k4 unchanged -> fingerprint cache skips all 3!
+        let k5 = make_key_in_shard(5u64, 1u64)
+        let a5_v2 = make_account(5_000u64, 5u8, false, 3u64, [50u8])
+        let exp_lth_110 = lthash_of_pairs([
+            (k1, clone_stored_account(a1_v1)),
+            (k3, clone_stored_account(a3_v0)),
+            (k4, clone_stored_account(a4_v1)),
+            (k5, clone_stored_account(a5_v2)),
+        ])
+        let prep110 = prepare_layer_against_view(
+            store.view(),
+            store.fingerprint_seed(),
+            store.fingerprint_slot(),
+            store.fingerprint_entries_clone(),
+            LayerBatch {
+                base_slot: 100u64,
+                slot: 110u64,
+                changes: [
+                    AccountChange { key: k1, account: .Some(clone_stored_account(a1_v1)) },
+                    AccountChange { key: k3, account: .Some(clone_stored_account(a3_v0)) },
+                    AccountChange { key: k4, account: .Some(clone_stored_account(a4_v1)) },
+                    AccountChange { key: k5, account: .Some(clone_stored_account(a5_v2)) },
+                ],
+                expected_lthash: .Some(clone_lthash(exp_lth_110)),
+            },
+        )?
+        assert prep110.skips_this_layer == 3u64
+        assert prep110.effective_keys.len() == 1u64
+        assert prep110.effective_keys[0] == k5
+        let _ = store.commit_prepared_layer(move prep110)?
+        assert store.fingerprint_skips() == 3u64
+        assert store.verify_full_lthash()? == exp_lth_110
+
+        let reopened = AccountStore.open(tmp.path())?
+        assert reopened.exact_slot() == 110u64
+        assert reopened.verify_full_lthash()? == exp_lth_110
+    }
+
+    // 6. SimDisk EIO rollback after publish_layer_front -> layer_front & log tail roll back cleanly!
+    let k1 = make_key_in_shard(1u64, 1u64)
+    let a1 = make_account(5_000u64, 1u8, false, 1u64, [1u8, 2u8, 3u8])
+    let eio_at: u64 = 1u64
+    while eio_at <= 25u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let s = AccountStore.open("/two_phase_eio")?
+            s.commit_full_base(10u64, hash.LtHash.identity())?
+            let prep = prepare_layer_against_view(
+                s.view(),
+                s.fingerprint_seed(),
+                s.fingerprint_slot(),
+                s.fingerprint_entries_clone(),
+                LayerBatch {
+                    base_slot: 10u64,
+                    slot: 11u64,
+                    changes: [AccountChange { key: k1, account: .Some(clone_stored_account(a1)) }],
+                    expected_lthash: .None,
+                },
+            )?
+            s.publish_layer_front(prep.slot, prep.lthash, clone_overlay(prep.front_overlay))
+            assert s.exact_slot() == 11u64
+
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at, space: 0u64 })
+            let failed: bool = try {
+                let _ = s.commit_prepared_layer(move prep)?
+                false
+            } catch {
+                AccountsError.Io { .. } | AccountsError.Corrupt { .. } | AccountsError.NotYet { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => true,
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            if failed {
+                // LayerFront MUST have rolled back to slot 10!
+                assert s.exact_slot() == 10u64
+                assert s.get(k1)? is .None
+                // Live retry MUST succeed without restart!
+                let retry_prep = prepare_layer_against_view(
+                    s.view(),
+                    s.fingerprint_seed(),
+                    s.fingerprint_slot(),
+                    s.fingerprint_entries_clone(),
+                    LayerBatch {
+                        base_slot: 10u64,
+                        slot: 11u64,
+                        changes: [AccountChange { key: k1, account: .Some(clone_stored_account(a1)) }],
+                        expected_lthash: .None,
+                    },
+                )?
+                let _ = s.commit_prepared_layer(move retry_prep)?
+            }
+            assert s.exact_slot() == 11u64
+            assert s.verify_full_lthash()? == s.lthash()
+        }
+        eio_at += 1u64
+    }
+}
+
+test "m6: batched get_many across LayerFront, rotated logs, base shards, duplicate keys, and missing keys" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-m6-getmany-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        store.set_log_segment_cap(300u64)
+
+        let sh_a: u64 = 12u64
+        let sh_b: u64 = 901u64
+        let base_a: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+        let base_b: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+        let all_base: Vec<(codec.Key, codec.StoredAccount)> = Vec.new<(codec.Key, codec.StoredAccount)>()
+
+        let i: u64 = 0u64
+        while i < 40u64 {
+            let ka = make_key_in_shard(sh_a, (i + 1u64) * 2u64)
+            let aa = make_account(1_000u64 + i, 1u8, false, 1u64, make_compressible_data(165u64, (i & 255u64).to_u8()))
+            base_a.push((ka, clone_stored_account(aa)))
+            all_base.push((ka, move aa))
+
+            let kb = make_colliding_prefix_key(sh_b, (i + 1u64) * 2u64)
+            let ab = make_account(2_000u64 + i, 2u8, true, 1u64, make_compressible_data(165u64, (i & 255u64).to_u8()))
+            base_b.push((kb, clone_stored_account(ab)))
+            all_base.push((kb, move ab))
+            i += 1u64
+        }
+        store.write_base_shard(sh_a, base_a)?
+        store.write_base_shard(sh_b, base_b)?
+        store.commit_full_base(100u64, lthash_of_pairs(all_base.view_of()))?
+
+        // Layer 101 (log seg 0) and Layer 102 (rotates into log seg 1).
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 101u64,
+            changes: [
+                AccountChange { key: make_key_in_shard(sh_a, 4u64), account: .Some(make_account(9_001u64, 5u8, false, 2u64, make_pseudo_random_data(180u64, 1u64))) },
+                AccountChange { key: make_key_in_shard(sh_a, 6u64), account: .None },
+            ],
+            expected_lthash: .None,
+        })?
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 102u64,
+            changes: [
+                AccountChange { key: make_colliding_prefix_key(sh_b, 8u64), account: .Some(make_account(9_002u64, 6u8, false, 3u64, make_pseudo_random_data(180u64, 2u64))) },
+            ],
+            expected_lthash: .None,
+        })?
+
+        // Publish LayerFront at slot 103 overriding a base key (live) and a log key (closed).
+        let overlay: Map<codec.Key, Option<codec.StoredAccount>> = Map.new<codec.Key, Option<codec.StoredAccount>>()
+        overlay.insert(make_key_in_shard(sh_a, 10u64), .Some(make_account(9_003u64, 7u8, true, 4u64, [77u8, 88u8])))
+        overlay.insert(make_key_in_shard(sh_a, 4u64), .None)
+        store.publish_layer_front(103u64, store.lthash(), move overlay)
+
+        // Build unsorted query list with duplicates, missing keys, base keys, colliding keys, log keys, tombstones, and front overrides.
+        let query: Vec<codec.Key> = [
+            make_colliding_prefix_key(sh_b, 70u64),
+            make_key_in_shard(sh_a, 4u64),   // front-closed (was in log seg 0)
+            make_key_in_shard(sh_a, 10u64),  // front-live
+            make_key_in_shard(sh_a, 6u64),   // log-closed
+            make_colliding_prefix_key(sh_b, 8u64), // log seg 1 live
+            make_key_in_shard(sh_a, 78u64),  // base sh_a
+            make_colliding_prefix_key(sh_b, 8u64), // duplicate log key
+            make_key_in_shard(sh_a, 78u64),  // duplicate base key
+            make_key_in_shard(sh_a, 999u64), // missing in populated shard
+            make_key_in_shard(555u64, 1u64), // missing in empty shard
+            make_colliding_prefix_key(sh_b, 3u64), // missing between colliding keys
+            make_key_in_shard(sh_a, 2u64),   // base sh_a first key
+        ]
+
+        let (s_slot, s_vals) = store.get_many(query.view_of())?
+        let view = store.view()
+        let (v_slot, v_vals) = view.get_many(query.view_of())?
+        assert s_slot == 103u64
+        assert v_slot == 103u64
+        assert s_vals.len() == query.len()
+        assert v_vals.len() == query.len()
+
+        let qi: u64 = 0u64
+        while qi < query.len() {
+            let single = store.get(query[qi])?
+            assert option_account_eq(s_vals[qi], single)
+            assert option_account_eq(v_vals[qi], single)
+            qi += 1u64
+        }
+    }
+}
+
+test "the_review: stale PreparedLayer rejected after concurrent advance or same-slot rebase, foreign fp_seed isolated, and old_rows exact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-m6rev-stale-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        let k_unchanged = make_key_in_shard(10u64, 1u64)
+        let k_updated = make_key_in_shard(10u64, 2u64)
+        let k_closed_none = make_key_in_shard(10u64, 3u64)
+        let k_closed_zero = make_key_in_shard(10u64, 4u64)
+        let k_rent_only = make_key_in_shard(10u64, 5u64)
+        let k_new = make_key_in_shard(10u64, 6u64)
+        let k_never = make_key_in_shard(10u64, 7u64)
+        let k_mid = make_key_in_shard(20u64, 1u64)
+
+        let a_unch = make_account(1_000u64, 1u8, false, 10u64, [1u8, 2u8])
+        let a_upd0 = make_account(2_000u64, 2u8, false, 10u64, [3u8, 4u8])
+        let a_cln0 = make_account(3_000u64, 3u8, false, 10u64, [5u8, 6u8])
+        let a_clz0 = make_account(4_000u64, 4u8, false, 10u64, [7u8, 8u8])
+        let a_rent0 = make_account(5_000u64, 5u8, false, 10u64, [9u8, 10u8])
+
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k_unchanged, clone_stored_account(a_unch)),
+            (k_updated, clone_stored_account(a_upd0)),
+            (k_closed_none, clone_stored_account(a_cln0)),
+            (k_closed_zero, clone_stored_account(a_clz0)),
+            (k_rent_only, clone_stored_account(a_rent0)),
+        ]
+        let base_lth = lthash_of_pairs(base_rows.view_of())
+        store.write_base_shard(10u64, base_rows)?
+        store.commit_full_base(100u64, base_lth)?
+
+        // 1. Capture view at slot 100 and prepare layer 110 off-loop.
+        let view100 = store.view()
+        let a_upd1 = make_account(2_500u64, 2u8, true, 11u64, [30u8, 40u8, 50u8])
+        let a_rent1 = make_account(5_000u64, 5u8, false, 99u64, [9u8, 10u8]) // rent_epoch-only change
+        let a_new1 = make_account(6_000u64, 6u8, false, 11u64, [60u8])
+        let prep110_stale = prepare_layer_against_view(
+            view100,
+            store.fingerprint_seed(),
+            store.fingerprint_slot(),
+            store.fingerprint_entries_clone(),
+            LayerBatch {
+                base_slot: 100u64,
+                slot: 110u64,
+                changes: [
+                    AccountChange { key: k_unchanged, account: .Some(clone_stored_account(a_unch)) },
+                    AccountChange { key: k_never, account: .None },
+                    AccountChange { key: k_updated, account: .Some(clone_stored_account(a_upd1)) },
+                    AccountChange { key: k_closed_none, account: .None },
+                    AccountChange { key: k_closed_zero, account: .Some(make_account(0u64, 4u8, false, 11u64, [99u8])) },
+                    AccountChange { key: k_rent_only, account: .Some(clone_stored_account(a_rent1)) },
+                    AccountChange { key: k_new, account: .Some(clone_stored_account(a_new1)) },
+                ],
+                expected_lthash: .None,
+            },
+        )?
+
+        // Verify old_rows exact 1-to-1 correspondence across all 6 transitions!
+        assert prep110_stale.changed_count == 3u64 // k_updated, k_rent_only, k_new
+        assert prep110_stale.closed_count == 2u64  // k_closed_none, k_closed_zero
+        assert prep110_stale.effective_keys.len() == 5u64
+        assert prep110_stale.old_rows.len() == 5u64
+        assert prep110_stale.old_rows[0].0 == k_updated && option_account_eq(prep110_stale.old_rows[0].1, .Some(a_upd0))
+        assert prep110_stale.old_rows[1].0 == k_closed_none && option_account_eq(prep110_stale.old_rows[1].1, .Some(a_cln0))
+        assert prep110_stale.old_rows[2].0 == k_closed_zero && option_account_eq(prep110_stale.old_rows[2].1, .Some(a_clz0))
+        assert prep110_stale.old_rows[3].0 == k_rent_only && option_account_eq(prep110_stale.old_rows[3].1, .Some(a_rent0))
+        assert prep110_stale.old_rows[4].0 == k_new && prep110_stale.old_rows[4].1 is .None
+
+        // Meanwhile, an intermediate layer at slot 105 commits on store!
+        let a_mid = make_account(7_777u64, 7u8, false, 105u64, [77u8, 88u8])
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 105u64,
+            changes: [AccountChange { key: k_mid, account: .Some(clone_stored_account(a_mid)) }],
+            expected_lthash: .None,
+        })?
+        let lth105 = store.lthash()
+
+        // Committing prep110_stale (slot 110 > 105, but prepared against slot 100!) MUST fail with StaleLayer!
+        let stale_refused: bool = try {
+            let _ = store.commit_prepared_layer(move prep110_stale)?
+            false
+        } catch {
+            AccountsError.StaleLayer { .. } => true,
+            AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.Corrupt { .. } | AccountsError.LtHashMismatch { .. } => false,
+        }
+        assert stale_refused
+        assert store.exact_slot() == 105u64
+        assert store.lthash() == lth105
+        assert store.verify_full_lthash()? == lth105
+
+        // 2. Foreign fp_seed isolation: commit valid layer prepared with a foreign seed -> fp_cache cleared, never poisoned!
+        let foreign_seed: [u8; 16] = [0xabu8; 16]
+        let prep110_foreign = prepare_layer_against_view(
+            store.view(),
+            foreign_seed,
+            store.fingerprint_slot(),
+            Map.new<codec.Key, u64>(),
+            LayerBatch {
+                base_slot: 100u64,
+                slot: 110u64,
+                changes: [
+                    AccountChange { key: k_updated, account: .Some(clone_stored_account(a_upd1)) },
+                    AccountChange { key: k_rent_only, account: .Some(clone_stored_account(a_rent1)) },
+                ],
+                expected_lthash: .None,
+            },
+        )?
+        let _ = store.commit_prepared_layer(move prep110_foreign)?
+        assert store.exact_slot() == 110u64
+        assert store.fingerprint_count() == 0u64
+        assert store.verify_full_lthash()? == store.lthash()
+        if store.get(k_rent_only)? is .Some(gr) { assert gr.rent_epoch == 99u64 } else { assert false }
+
+        // 3. Same-slot rebase between prepare and commit MUST also be refused by source_lthash_checksum!
+        let view110_before_rebase = store.view()
+        let prep120_before_rebase = prepare_layer_against_view(
+            view110_before_rebase,
+            store.fingerprint_seed(),
+            store.fingerprint_slot(),
+            store.fingerprint_entries_clone(),
+            LayerBatch {
+                base_slot: 100u64,
+                slot: 120u64,
+                changes: [AccountChange { key: k_new, account: .Some(clone_stored_account(a_new1)) }],
+                expected_lthash: .None,
+            },
+        )?
+
+        let rebased_shards: Vec<Option<BaseShardMeta>> = make_empty_shards()
+        let k_reb = make_key_in_shard(30u64, 1u64)
+        let a_reb = make_account(99_000u64, 9u8, false, 110u64, [9u8, 9u8, 9u8])
+        let w30 = BaseShardStreamWriter.create(tmp.path(), 30u64, store.shard_generation(30u64) + 1u64, 110u64, 0u64, 0u64)?
+        w30.push_row(k_reb, clone_stored_account(a_reb))?
+        rebased_shards[30u64] = w30.finish(false)?
+        let reb_lth = lthash_of_pairs([(k_reb, clone_stored_account(a_reb))])
+        store.install_prebuilt_base(110u64, reb_lth, move rebased_shards)?
+
+        // Now exact_slot == 110 and base_slot == 110, while prep120_before_rebase had base_slot=100 & old lthash!
+        let rebase_stale_refused: bool = try {
+            let _ = store.commit_prepared_layer(move prep120_before_rebase)?
+            false
+        } catch {
+            AccountsError.StaleLayer { .. } => true,
+            AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.Corrupt { .. } | AccountsError.LtHashMismatch { .. } => false,
+        }
+        assert rebase_stale_refused
+        assert store.exact_slot() == 110u64
+        assert store.lthash() == reb_lth
+        assert store.verify_full_lthash()? == reb_lth
+    }
+}
+
+test "the_review: install_prebuilt_base enforces monotonic shard_gens, filename parity, watermark safety, and pre-commit fingerprints.bsfp invalidation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-m6rev-install-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        let k10 = make_key_in_shard(10u64, 1u64)
+        let a10_v1 = make_account(1_000u64, 1u8, false, 1u64, [1u8, 2u8])
+        let a10_v2 = make_account(2_000u64, 1u8, false, 2u64, [3u8, 4u8])
+        store.write_base_shard(10u64, [(k10, clone_stored_account(a10_v1))])?
+        store.commit_full_base(100u64, lthash_of_pairs([(k10, clone_stored_account(a10_v1))]))?
+
+        // Pin view100 (holds EpochGuard on base_0010_g00000001.bsba), then update & compact shard 10 to g2!
+        let (view100, guard100) = store.pin_view()
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 110u64,
+            changes: [AccountChange { key: k10, account: .Some(clone_stored_account(a10_v2)) }],
+            expected_lthash: .None,
+        })?
+        store.compact_shard(10u64)?
+        assert store.shard_generation(10u64) == 2u64
+        assert store.pending_retired_count() >= 1u64
+
+        // Attack A: Non-monotonic generation (gen=1 or gen=2 <= shard_gens[10]=2) MUST be rejected
+        // so EpochReclaimer can NEVER delete a live base shard file!
+        let w_bad_gen = BaseShardStreamWriter.create(tmp.path(), 10u64, 2u64, 200u64, 0u64, 0u64)?
+        // Write to a sibling dir so we don't clobber live g2 on disk during the negative test.
+        w_bad_gen.abort()
+        let tmp_rogue = std.r#test.TempDir.with_prefix("acct-m6rev-rogue-")?
+        defer tmp_rogue.close_quiet()
+        let w_g1 = BaseShardStreamWriter.create(tmp_rogue.path(), 10u64, 1u64, 200u64, 0u64, 0u64)?
+        w_g1.push_row(k10, clone_stored_account(a10_v2))?
+        let g1_meta = match w_g1.finish(false)? { .Some(m) => move m, .None => { assert false; return } }
+
+        let bad_gen_shards: Vec<Option<BaseShardMeta>> = make_empty_shards()
+        bad_gen_shards[10u64] = .Some(clone_base_shard_meta(g1_meta))
+        let rejected_gen: bool = try {
+            store.install_prebuilt_base(200u64, lthash_of_pairs([(k10, clone_stored_account(a10_v2))]), move bad_gen_shards)?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+        }
+        assert rejected_gen
+
+        // Attack B: Filename/checksum metadata mismatch rejected!
+        let w_g3 = BaseShardStreamWriter.create(tmp.path(), 10u64, 3u64, 200u64, 0u64, 0u64)?
+        w_g3.push_row(k10, clone_stored_account(a10_v2))?
+        let g3_meta = match w_g3.finish(false)? { .Some(m) => move m, .None => { assert false; return } }
+        let tampered_name = clone_base_shard_meta(g3_meta)
+        tampered_name.file_name = "base_0010_g99999999.bsba"
+        let bad_name_shards: Vec<Option<BaseShardMeta>> = make_empty_shards()
+        bad_name_shards[10u64] = .Some(move tampered_name)
+        let rejected_name: bool = try {
+            store.install_prebuilt_base(200u64, lthash_of_pairs([(k10, clone_stored_account(a10_v2))]), move bad_name_shards)?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+        }
+        assert rejected_name
+
+        // Attack C: Compaction watermark exceeding fresh log segment rejected (prevents silent replay skip)!
+        let w_wm = BaseShardStreamWriter.create(tmp.path(), 10u64, 4u64, 200u64, 99u64, 512u64)?
+        w_wm.push_row(k10, clone_stored_account(a10_v2))?
+        let wm_meta = match w_wm.finish(false)? { .Some(m) => move m, .None => { assert false; return } }
+        let bad_wm_shards: Vec<Option<BaseShardMeta>> = make_empty_shards()
+        bad_wm_shards[10u64] = .Some(move wm_meta)
+        let rejected_wm: bool = try {
+            store.install_prebuilt_base(200u64, lthash_of_pairs([(k10, clone_stored_account(a10_v2))]), move bad_wm_shards)?
+            false
+        } catch {
+            AccountsError.Corrupt { .. } => true,
+            AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+        }
+        assert rejected_wm
+
+        // Live store & pinned view100 remain 100% intact after all 3 rejected installs!
+        if view100.get(k10)? is .Some(g) { assert stored_account_eq(g, a10_v1) } else { assert false }
+        if store.get(k10)? is .Some(g) { assert stored_account_eq(g, a10_v2) } else { assert false }
+        store.unpin_view(mut guard100)
+        let _ = store.reclaim_retired_files()
+        assert store.verify_full_lthash()? == store.lthash()
+    }
+
+    // Attack D: Same-slot rebase with SimDisk EIO sweep across every write op MUST NEVER
+    // leave the prior base's `fingerprints.bsfp` paired with the new base at the same slot 110!
+    let reb_eio: u64 = 1u64
+    while reb_eio <= 16u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let s = AccountStore.open("/same_slot_fp")?
+            let k1 = make_key_in_shard(5u64, 1u64)
+            let a_old = make_account(1_000u64, 1u8, false, 1u64, [1u8, 2u8])
+            let a_new = make_account(9_999u64, 2u8, true, 2u64, [9u8, 8u8, 7u8])
+            s.commit_full_base(100u64, hash.LtHash.identity())?
+            let _ = s.apply_layer(LayerBatch {
+                base_slot: 100u64,
+                slot: 110u64,
+                changes: [AccountChange { key: k1, account: .Some(clone_stored_account(a_old)) }],
+                expected_lthash: .None,
+            })?
+            assert std.sys.Fs.exists("/same_slot_fp/fingerprints.bsfp")?
+
+            // Build new base at the EXACT SAME slot 110 with `k1 = a_new`.
+            let w = BaseShardStreamWriter.create("/same_slot_fp", 5u64, s.shard_generation(5u64) + 1u64, 110u64, 0u64, 0u64)?
+            w.push_row(k1, clone_stored_account(a_new))?
+            let new_shards: Vec<Option<BaseShardMeta>> = make_empty_shards()
+            new_shards[5u64] = w.finish(false)?
+            let lth_new = lthash_of_pairs([(k1, clone_stored_account(a_new))])
+
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: reb_eio, space: 0u64 })
+            let installed: bool = try {
+                s.install_prebuilt_base(110u64, lth_new, move new_shards)?
+                true
+            } catch {
+                AccountsError.Io { .. } | AccountsError.Corrupt { .. } | AccountsError.NotYet { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+
+            if installed {
+                // Reopen: even if `save_fingerprint_cache` hit EIO after `save_descriptor`, the old base's
+                // slot-110 `fingerprints.bsfp` was invalidated BEFORE `save_descriptor`, so `rec` MUST have
+                // 0 stale entries and MUST NOT skip `k1 = a_old`!
+                let rec = AccountStore.open("/same_slot_fp")?
+                assert rec.base_slot() == 110u64
+                assert rec.fingerprint_count() == 0u64
+                let lth_115 = lthash_of_pairs([(k1, clone_stored_account(a_old))])
+                let rep = rec.apply_layer(LayerBatch {
+                    base_slot: 110u64,
+                    slot: 115u64,
+                    changes: [AccountChange { key: k1, account: .Some(clone_stored_account(a_old)) }],
+                    expected_lthash: .Some(clone_lthash(lth_115)),
+                })?
+                assert rep.changed_count == 1u64
+                assert rec.fingerprint_skips() == 0u64
+                assert rec.verify_full_lthash()? == lth_115
+            } else {
+                // Failed install before descriptor commit leaves slot 110 old base intact and reopenable!
+                let rec = AccountStore.open("/same_slot_fp")?
+                assert rec.base_slot() == 100u64
+                assert rec.exact_slot() == 110u64
+                if rec.get(k1)? is .Some(g) { assert stored_account_eq(g, a_old) } else { assert false }
+                assert rec.verify_full_lthash()? == rec.lthash()
+            }
+        }
+        reb_eio += 1u64
+    }
+}
+
+test "the_review: BaseShardStreamWriter cleans temp file and poisons writer on 2nd+ flush SimDisk EIO" {
+    let hit_second_flush_eio: bool = false
+    let eio_at: u64 = 1u64
+    while eio_at <= 12u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/sw_eio")?
+            let w = BaseShardStreamWriter.create("/sw_eio", 42u64, 1u64, 100u64, 0u64, 0u64)?
+            // Phase 1: push 220 rows (~352 KiB incompressible) with no faults -> guarantees 1st flush (tmp_created == true).
+            let i: u64 = 0u64
+            while i < 220u64 {
+                let k = make_key_in_shard(42u64, i + 1u64)
+                w.push_row(k, make_account(1_000u64 + i, 1u8, false, 1u64, make_pseudo_random_data(1_600u64, i + 1u64)))?
+                i += 1u64
+            }
+            assert std.sys.Fs.list("/sw_eio")?.len() == 1u64
+
+            // Phase 2: enable EIO and push 220 more rows (~352 KiB) to hit a 2nd flush failure!
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at, space: 0u64 })
+            let push_failed: bool = false
+            let j: u64 = 220u64
+            while j < 440u64 {
+                let k = make_key_in_shard(42u64, j + 1u64)
+                let ok: bool = try {
+                    w.push_row(k, make_account(1_000u64 + j, 1u8, false, 1u64, make_pseudo_random_data(1_600u64, j + 1u64)))?
+                    true
+                } catch {
+                    AccountsError.Io { .. } => false,
+                    AccountsError.NotYet { .. } | AccountsError.Corrupt { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => {
+                        assert false
+                        false
+                    },
+                }
+                if !ok {
+                    push_failed = true
+                    break
+                }
+                j += 1u64
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+
+            if push_failed {
+                hit_second_flush_eio = true
+                // Temp file MUST ALREADY be cleaned up with ZERO leaks even before calling abort()!
+                assert std.sys.Fs.list("/sw_eio")?.len() == 0u64
+                // Subsequent push_row on poisoned writer MUST fail with Corrupt!
+                let poisoned_push: bool = try {
+                    w.push_row(make_key_in_shard(42u64, 9_999u64), make_account(100u64, 1u8, false, 1u64, []))?
+                    false
+                } catch {
+                    AccountsError.Corrupt { .. } => true,
+                    AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+                }
+                assert poisoned_push
+                // Calling finish() on poisoned writer MUST fail with Corrupt (never emit a torn shard)!
+                let poisoned_finish: bool = try {
+                    let _ = w.finish(false)?
+                    false
+                } catch {
+                    AccountsError.Corrupt { .. } => true,
+                    AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+                }
+                assert poisoned_finish
+                assert std.sys.Fs.list("/sw_eio")?.len() == 0u64
+            } else {
+                w.abort()
+            }
+        }
+        eio_at += 1u64
+    }
+    assert hit_second_flush_eio
+}
+
+test "the_review: 5-page prefix-8 collisions, log_prefix_index sync across compact/gc/reopen, and 0-lamport LayerFront normalization" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-m6rev-p8stress-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        store.set_log_segment_cap(700u64)
+
+        // Build 380 keys all sharing ONE exact 8-byte prefix (spans >= 5 16 KiB pages!) via BaseShardStreamWriter.
+        let sh: u64 = 511u64
+        let oracle: Map<codec.Key, codec.StoredAccount> = Map.new<codec.Key, codec.StoredAccount>()
+        let w = BaseShardStreamWriter.create(tmp.path(), sh, 1u64, 1_000u64, 0u64, 0u64)?
+        let i: u64 = 0u64
+        while i < 380u64 {
+            let k = make_key_prefix(sh, 7_777u64, i + 1u64)
+            let acc = make_account(10_000u64 + i, 2u8, false, 1u64, make_pseudo_random_data(165u64, i + 1u64))
+            oracle.insert(k, clone_stored_account(acc))
+            w.push_row(k, move acc)?
+            i += 1u64
+        }
+        let meta = match w.finish(false)? { .Some(m) => move m, .None => { assert false; return } }
+        assert meta.pages.len() >= 5u64
+        let pfx: u64 = key_prefix_u64_be(make_key_prefix(sh, 7_777u64, 1u64))
+
+        let init_shards: Vec<Option<BaseShardMeta>> = make_empty_shards()
+        init_shards[sh] = .Some(move meta)
+        let init_lth = hash.LtHash.identity()
+        let ok0 = oracle.keys_view()
+        let ov0 = oracle.values_view()
+        let oi: u64 = 0u64
+        while oi < ok0.len() {
+            init_lth.add_account(ok0[oi].bytes, ov0[oi].owner.bytes, ov0[oi].lamports, ov0[oi].executable, ov0[oi].data.view_of())
+            oi += 1u64
+        }
+        store.install_prebuilt_base(1_000u64, init_lth, move init_shards)?
+
+        // Layer 1010 (log_0): update keys 1, 190, 380; tombstone keys 2, 200; add key 500 + key in other shard.
+        let k1 = make_key_prefix(sh, 7_777u64, 1u64)
+        let k2 = make_key_prefix(sh, 7_777u64, 2u64)
+        let k190 = make_key_prefix(sh, 7_777u64, 190u64)
+        let k200 = make_key_prefix(sh, 7_777u64, 200u64)
+        let k380 = make_key_prefix(sh, 7_777u64, 380u64)
+        let k500 = make_key_prefix(sh, 7_777u64, 500u64)
+        let k_other = make_key_prefix(12u64, 888u64, 1u64)
+        let pfx_other: u64 = key_prefix_u64_be(k_other)
+
+        let a1_v1 = make_account(91_000u64, 3u8, true, 2u64, make_pseudo_random_data(180u64, 91u64))
+        let a190_v1 = make_account(92_000u64, 3u8, false, 2u64, make_pseudo_random_data(180u64, 92u64))
+        let a380_v1 = make_account(93_000u64, 3u8, false, 2u64, make_pseudo_random_data(180u64, 93u64))
+        let a500_v1 = make_account(94_000u64, 4u8, false, 2u64, make_pseudo_random_data(180u64, 94u64))
+        let a_other_v1 = make_account(95_000u64, 5u8, false, 2u64, make_pseudo_random_data(180u64, 95u64))
+
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 1_000u64,
+            slot: 1_010u64,
+            changes: [
+                AccountChange { key: k1, account: .Some(clone_stored_account(a1_v1)) },
+                AccountChange { key: k2, account: .None },
+                AccountChange { key: k190, account: .Some(clone_stored_account(a190_v1)) },
+                AccountChange { key: k200, account: .None },
+                AccountChange { key: k380, account: .Some(clone_stored_account(a380_v1)) },
+                AccountChange { key: k500, account: .Some(clone_stored_account(a500_v1)) },
+                AccountChange { key: k_other, account: .Some(clone_stored_account(a_other_v1)) },
+            ],
+            expected_lthash: .None,
+        })?
+        oracle.insert(k1, clone_stored_account(a1_v1))
+        let _ = oracle.remove(k2)
+        oracle.insert(k190, clone_stored_account(a190_v1))
+        let _ = oracle.remove(k200)
+        oracle.insert(k380, clone_stored_account(a380_v1))
+        oracle.insert(k500, clone_stored_account(a500_v1))
+
+        // Layer 1020 (rotates to log_1): tombstone k1, reopen k2, update k_other!
+        let a2_v2 = make_account(96_000u64, 6u8, true, 3u64, make_pseudo_random_data(180u64, 96u64))
+        let a_other_v2 = make_account(97_000u64, 5u8, false, 3u64, make_pseudo_random_data(180u64, 97u64))
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 1_000u64,
+            slot: 1_020u64,
+            changes: [
+                AccountChange { key: k1, account: .None },
+                AccountChange { key: k2, account: .Some(clone_stored_account(a2_v2)) },
+                AccountChange { key: k_other, account: .Some(clone_stored_account(a_other_v2)) },
+            ],
+            expected_lthash: .None,
+        })?
+        let _ = oracle.remove(k1)
+        oracle.insert(k2, clone_stored_account(a2_v2))
+
+        // Direct publish_layer_front with a 0-lamport StoredAccount closing k190, reopening k1, and adding k501!
+        let k501 = make_key_prefix(sh, 7_777u64, 501u64)
+        let a1_front = make_account(98_000u64, 8u8, false, 4u64, [8u8, 8u8])
+        let a501_front = make_account(99_000u64, 9u8, false, 4u64, [9u8, 9u8])
+        let ov: Map<codec.Key, Option<codec.StoredAccount>> = Map.new<codec.Key, Option<codec.StoredAccount>>()
+        ov.insert(k190, .Some(make_account(0u64, 3u8, false, 4u64, [1u8, 2u8, 3u8]))) // 0 lamports!
+        ov.insert(k1, .Some(clone_stored_account(a1_front)))
+        ov.insert(k501, .Some(clone_stored_account(a501_front)))
+        store.publish_layer_front(1_030u64, store.lthash(), move ov)
+
+        // Point get, get_many, get_by_prefix8, and view MUST ALL agree that k190 is None (0-lamport normalized)!
+        assert store.get(k190)? is .None
+        let (_, gm_vals) = store.get_many([k190, k1, k501])?
+        assert gm_vals[0] is .None
+        assert gm_vals[1] is .Some(_)
+        assert gm_vals[2] is .Some(_)
+        let front_hits = store.get_by_prefix8(pfx)?
+        assert front_hits.len() == oracle.len() + 1u64 // -k190 +k1 +k501 = +1
+        let f_has_k190: bool = false
+        let f_has_k1: bool = false
+        let f_has_k501: bool = false
+        for pair in front_hits {
+            if pair.0 == k190 { f_has_k190 = true }
+            if pair.0 == k1 { f_has_k1 = true }
+            if pair.0 == k501 { f_has_k501 = true }
+        }
+        assert !f_has_k190 && f_has_k1 && f_has_k501
+
+        // Commit a real layer at 1030 via apply_layer (clears abandoned front, commits k1=a1_front, k190=None, k501=a501_front).
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 1_000u64,
+            slot: 1_030u64,
+            changes: [
+                AccountChange { key: k190, account: .None },
+                AccountChange { key: k1, account: .Some(clone_stored_account(a1_front)) },
+                AccountChange { key: k501, account: .Some(clone_stored_account(a501_front)) },
+            ],
+            expected_lthash: .None,
+        })?
+        let _ = oracle.remove(k190)
+        oracle.insert(k1, clone_stored_account(a1_front))
+        oracle.insert(k501, clone_stored_account(a501_front))
+
+        // Build sorted expected vec for pfx.
+        let exp_pfx: Vec<(codec.Key, codec.StoredAccount)> = Vec.with_capacity<(codec.Key, codec.StoredAccount)>(oracle.len())
+        let ek = oracle.keys_view()
+        let ev = oracle.values_view()
+        let ei: u64 = 0u64
+        while ei < ek.len() {
+            exp_pfx.push((ek[ei], clone_stored_account(ev[ei])))
+            ei += 1u64
+        }
+        exp_pfx.sort_by { a, b => compare_keys(a.0, b.0) }
+
+        // Check prefix8 across GC -> compact_shard -> GC -> reopen!
+        let _ = store.gc_log_segments_with_threshold(100u64)?
+        assert_pairs_eq(store.get_by_prefix8(pfx)?.view_of(), exp_pfx.view_of())
+
+        store.compact_shard(sh)?
+        assert_pairs_eq(store.get_by_prefix8(pfx)?.view_of(), exp_pfx.view_of())
+        let _ = store.gc_log_segments_with_threshold(100u64)?
+        assert_pairs_eq(store.get_by_prefix8(pfx)?.view_of(), exp_pfx.view_of())
+
+        let many_got = store.get_many_by_prefix8([pfx, pfx_other, pfx, pfx_other])?
+        assert many_got.len() == exp_pfx.len() + 1u64
+
+        let reopened = AccountStore.open(tmp.path())?
+        assert_pairs_eq(reopened.get_by_prefix8(pfx)?.view_of(), exp_pfx.view_of())
+        let re_many = reopened.get_many_by_prefix8([pfx_other, pfx, pfx_other])?
+        assert re_many.len() == exp_pfx.len() + 1u64
+        assert reopened.verify_full_lthash()? == store.lthash()
+    }
+}

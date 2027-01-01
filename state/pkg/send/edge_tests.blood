@@ -1,0 +1,586 @@
+/// Adversarial review regression suite for `send`.
+/// Tests `preflight_check`, `simulateTransaction`, and `simulateBundle` against a REAL populated
+/// on-disk `accounts.AccountStore` + REAL `tap.ExactState` (both exact-aligned AND uninitialized
+/// `exact_slot == 0` AND touched/holed/stale safety), attacks wire tx decoding (malformed v1 `0x81`,
+/// 0 signatures, truncated trailing signatures, duplicate signers, empty/duplicate v0 ALT lookups,
+/// malleable Ed25519 `S >= L`, `sigVerify + replaceRecentBlockhash`, bundle > 5 txs,
+/// `preExecutionAccounts` > 100, hostile simulator `failedIndex` OOB), and tests live 5-region Jito
+/// failover when ALL 5 regions return 429 / 503.
+namespace send
+
+priv fn rev_lthash_pairs(rows: [(codec.Key, codec.StoredAccount)]) -> hash.LtHash {
+    let h = hash.LtHash.identity()
+    for pair in rows {
+        if pair.1.lamports > 0u64 {
+            h.add_account(pair.0.bytes, pair.1.owner.bytes, pair.1.lamports, pair.1.executable, pair.1.data.view_of())
+        }
+    }
+    h
+}
+
+priv fn rev_key_shard(key: codec.Key) -> u64 {
+    ((key.bytes[0].to_u64() << 2u64) | (key.bytes[1].to_u64() >> 6u64))
+}
+
+priv fn rev_write_accounts_to_store(
+    mut store: accounts.AccountStore,
+    slot: u64,
+    rows: [(codec.Key, codec.StoredAccount)],
+) needs { std.sys.Fs } fails { accounts.AccountsError } {
+    let by_shard: Map<u64, Vec<(codec.Key, codec.StoredAccount)>> = Map.new()
+    for pair in rows {
+        let sh = rev_key_shard(pair.0)
+        let list = by_shard.get_cloned(sh) ?? []
+        list.push((pair.0, codec.StoredAccount {
+            lamports: pair.1.lamports,
+            owner: pair.1.owner,
+            executable: pair.1.executable,
+            rent_epoch: pair.1.rent_epoch,
+            data: pair.1.data.clone(),
+        }))
+        by_shard.insert(sh, move list)
+    }
+    for sh in by_shard.keys_view() {
+        if by_shard.get_cloned(sh) is .Some(list) {
+            store.write_base_shard(sh, list)?
+        }
+    }
+    let lth = rev_lthash_pairs(rows)
+    store.commit_full_base(slot, lth)?
+}
+
+// ============================================================================
+// 1. REAL Populated On-Disk `accounts.AccountStore` + REAL `tap.ExactState`
+// ============================================================================
+
+test "review send: preflight_check and simulateTransaction against REAL AccountStore + REAL ExactState (aligned, uninitialized, touched, and holed)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("send-real-acct-")?
+        defer tmp.close_quiet()
+
+        let kp_funded = make_kp(0xa1u8)
+        let kp_broke = make_kp(0xa2u8)
+        let kp_broke_untouched = make_kp(0xa3u8)
+        let kp_token = make_kp(0xa4u8)
+        let kp_exec = make_kp(0xa5u8)
+        let kp_nonce = make_kp(0xa6u8)
+        let kp_missing = make_kp(0xa7u8)
+        let untouched_watch = codec.Key { bytes: [0xbbu8; 32] }
+        let touched_watch = codec.Key { bytes: [0xbcu8; 32] }
+        let bh = codec.Key { bytes: [0xddu8; 32] }
+
+        let store = accounts.AccountStore.open(tmp.path())?
+        let initial_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (key_from_kp(kp_funded), codec.StoredAccount { lamports: 50_000, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0, data: [] }),
+            (key_from_kp(kp_broke), codec.StoredAccount { lamports: 4_999, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0, data: [] }),
+            (key_from_kp(kp_broke_untouched), codec.StoredAccount { lamports: 4_999, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0, data: [] }),
+            (key_from_kp(kp_token), codec.StoredAccount { lamports: 1_000_000, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, rent_epoch: 0, data: [] }),
+            (key_from_kp(kp_exec), codec.StoredAccount { lamports: 1_000_000, owner: codec.SYSTEM_PROGRAM_ID, executable: true, rent_epoch: 0, data: [] }),
+            (key_from_kp(kp_nonce), codec.StoredAccount { lamports: 100_000, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0, data: Vec.filled(80, 1u8) }),
+            (untouched_watch, codec.StoredAccount { lamports: 777_777, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0, data: [1u8, 2u8, 3u8] }),
+            (touched_watch, codec.StoredAccount { lamports: 333_333, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0, data: [4u8, 5u8] }),
+        ]
+        rev_write_accounts_to_store(mut store, 10_000u64, initial_rows.view_of())?
+        assert store.exact_slot() == 10_000u64
+
+        let tx_funded = build_signed_legacy_tx([kp_funded], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let tx_broke = build_signed_legacy_tx([kp_broke], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let tx_broke_u = build_signed_legacy_tx([kp_broke_untouched], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let tx_token = build_signed_legacy_tx([kp_token], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let tx_exec = build_signed_legacy_tx([kp_exec], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let tx_nonce = build_signed_legacy_tx([kp_nonce], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let tx_missing = build_signed_legacy_tx([kp_missing], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+
+        // A. Uninitialized ExactState (`exact_slot == 0`): MUST NEVER falsely reject!
+        let uninit = tap.ExactState.new(0, 0)
+        assert (preflight_check(tx_missing.view_of(), SendConfig.empty(), store, uninit)?) is .Unsure { .. }
+        assert (preflight_check(tx_broke.view_of(), SendConfig.empty(), store, uninit)?) is .Unsure { .. }
+
+        // Misaligned ExactState (`exact_slot = 9_999 != store.exact_slot = 10_000`): MUST NEVER falsely reject!
+        let misaligned = tap.ExactState.new(9_999, 9_999)
+        assert (preflight_check(tx_missing.view_of(), SendConfig.empty(), store, misaligned)?) is .Unsure { .. }
+
+        // B. Exact-aligned (`exact_slot == store.exact_slot == 10_000`): real AccountStore checks fire!
+        let exact = tap.ExactState.new(10_000, 10_000)
+
+        let .Err(e_miss) = (try preflight_check(tx_missing.view_of(), SendConfig.empty(), store, exact)) else { assert false; return }
+        assert e_miss.code == ERR_SEND_PREFLIGHT
+        assert json_str_field(e_miss.data ?? codec.JsonValue.Null, "err") == .Some("AccountNotFound")
+
+        let .Err(e_broke) = (try preflight_check(tx_broke.view_of(), SendConfig.empty(), store, exact)) else { assert false; return }
+        assert e_broke.code == ERR_SEND_PREFLIGHT
+        assert json_str_field(e_broke.data ?? codec.JsonValue.Null, "err") == .Some("InsufficientFundsForFee")
+
+        let .Err(e_tok) = (try preflight_check(tx_token.view_of(), SendConfig.empty(), store, exact)) else { assert false; return }
+        assert e_tok.code == ERR_SEND_PREFLIGHT
+        assert json_str_field(e_tok.data ?? codec.JsonValue.Null, "err") == .Some("InvalidAccountForFee")
+
+        // Regression (Bug S4): executable fee payer rejected as InvalidAccountForFee, 80-byte durable nonce allowed!
+        let .Err(e_exec) = (try preflight_check(tx_exec.view_of(), SendConfig.empty(), store, exact)) else { assert false; return }
+        assert e_exec.code == ERR_SEND_PREFLIGHT
+        assert json_str_field(e_exec.data ?? codec.JsonValue.Null, "err") == .Some("InvalidAccountForFee")
+
+        assert (preflight_check(tx_funded.view_of(), SendConfig.empty(), store, exact)?) is .Unsure { .. }
+        assert (preflight_check(tx_nonce.view_of(), SendConfig.empty(), store, exact)?) is .Unsure { .. }
+
+        // C. Regression (Bug S1): Block 10_001 touches `kp_missing`, `kp_broke`, and `touched_watch`!
+        //    Because they may have been funded in 10_001 while AccountStore is at X = 10_000,
+        //    preflight MUST NOT falsely reject `kp_missing` or `kp_broke`, while untouched `kp_broke_untouched` STILL rejects!
+        exact.record_block(10_001, 10_000, codec.Key { bytes: [1u8; 32] }, [key_from_kp(kp_missing), key_from_kp(kp_broke), touched_watch], true)
+        assert (preflight_check(tx_missing.view_of(), SendConfig.empty(), store, exact)?) is .Unsure { .. }
+        assert (preflight_check(tx_broke.view_of(), SendConfig.empty(), store, exact)?) is .Unsure { .. }
+        let .Err(e_bu) = (try preflight_check(tx_broke_u.view_of(), SendConfig.empty(), store, exact)) else { assert false; return }
+        assert e_bu.code == ERR_SEND_PREFLIGHT
+        assert json_str_field(e_bu.data ?? codec.JsonValue.Null, "err") == .Some("InsufficientFundsForFee")
+
+        // D. `simulateTransaction` against REAL on-disk `AccountStore` + REAL `ExactState` (NO LocalChainView!):
+        let server = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move server)
+        let port = server.port
+        let cfg = SendConfig { node_url: "http://127.0.0.1:$port", send_key: "", jito_uuid: "", svm_bin: "" }
+        let tx_b64 = codec.base64_encode(tx_funded.view_of())
+
+        scope {
+            let t = fork {
+                serve_until_stop(server, { req =>
+                    if req.query.is_empty() {
+                        // No `?after=` (for empty `addresses: []`) -> simulator omits `after`!
+                        return http.HttpResponse.json(200u16, b"{\"slot\":10001,\"sure\":true,\"doubt\":false,\"err\":null,\"logs\":[],\"unitsConsumed\":100,\"loadedAccountsDataSize\":64,\"returnData\":null,\"missing\":[],\"stale\":[]}".to_vec())
+                    }
+                    http.HttpResponse.json(200u16, b"{\"slot\":10001,\"sure\":true,\"doubt\":false,\"err\":null,\"logs\":[],\"unitsConsumed\":150,\"loadedAccountsDataSize\":64,\"returnData\":null,\"missing\":[],\"stale\":[],\"after\":[{\"known\":false,\"account\":null}]}".to_vec())
+                })
+            }
+
+            // D1: Untouched account read directly from REAL AccountStore at slot 10_001 -> succeeds with 777_777 lamports!
+            let p_untouched = codec.JsonValue.Array([
+                codec.JsonValue.Str(tx_b64.clone()),
+                codec.JsonValue.Object([
+                    ("encoding", codec.JsonValue.Str("base64")),
+                    ("accounts", codec.JsonValue.Object([
+                        ("addresses", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(untouched_watch))])),
+                    ])),
+                ]),
+            ])
+            let r_u = try simulate_transaction(p_untouched, cfg, store, exact, .None)
+
+            // D2: Touched account (`read_slot = 10_000 < sim_slot = 10_001`) MUST refuse -32016, NEVER serve stale 333_333!
+            let p_touched = codec.JsonValue.Array([
+                codec.JsonValue.Str(tx_b64.clone()),
+                codec.JsonValue.Object([
+                    ("encoding", codec.JsonValue.Str("base64")),
+                    ("accounts", codec.JsonValue.Object([
+                        ("addresses", codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(touched_watch))])),
+                    ])),
+                ]),
+            ])
+            let r_t = try simulate_transaction(p_touched, cfg, store, exact, .None)
+
+            // D3: Regression (Bug S3): empty `accounts: { addresses: [] }` returns `accounts: []`, not -32000!
+            let p_empty = codec.JsonValue.Array([
+                codec.JsonValue.Str(tx_b64),
+                codec.JsonValue.Object([
+                    ("encoding", codec.JsonValue.Str("base64")),
+                    ("accounts", codec.JsonValue.Object([("addresses", codec.JsonValue.Array([]))])),
+                ]),
+            ])
+            let r_e = try simulate_transaction(p_empty, cfg, store, exact, .None)
+
+            stop_mock_server(port)
+            let _ = t.join()?
+
+            let out_u = r_u?
+            let val_u = json_obj_get(out_u.result, "value") ?? codec.JsonValue.Null
+            let accts_u = json_obj_get(val_u, "accounts") ?? codec.JsonValue.Null
+            assert json_u64_field(json_arr_get(accts_u, 0) ?? codec.JsonValue.Null, "lamports") == .Some(777_777u64)
+
+            assert r_t is .Err(SendError { code: -32016, .. })
+
+            let out_e = r_e?
+            let val_e = json_obj_get(out_e.result, "value") ?? codec.JsonValue.Null
+            assert json_array_len(json_obj_get(val_e, "accounts") ?? codec.JsonValue.Null) == .Some(0u64)
+        }
+
+        // E. Missing-block hole (`10_003` with missing `10_002`, so `C = 10_001 < tip = 10_003`):
+        //    `kp_broke_untouched` MUST NOT be falsely rejected while a hole exists!
+        exact.record_block(10_003, 10_002, codec.Key { bytes: [3u8; 32] }, [], true)
+        assert (preflight_check(tx_broke_u.view_of(), SendConfig.empty(), store, exact)?) is .Unsure { .. }
+
+        // F. Real incremental layer on AccountStore closing `kp_funded` -> aligned ExactState now rejects with AccountNotFound!
+        let next_lth = store.lthash()
+        let old_f = store.get(key_from_kp(kp_funded))?
+        if old_f is .Some(of) {
+            next_lth.sub_account(key_from_kp(kp_funded).bytes, of.owner.bytes, of.lamports, of.executable, of.data.view_of())
+        }
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 10_000,
+            slot: 10_010,
+            changes: [accounts.AccountChange { key: key_from_kp(kp_funded), account: .None }],
+            expected_lthash: .Some(next_lth),
+        })?
+        let exact2 = tap.ExactState.new(10_010, 10_000)
+        let .Err(e_closed) = (try preflight_check(tx_funded.view_of(), SendConfig.empty(), store, exact2)) else { assert false; return }
+        assert e_closed.code == ERR_SEND_PREFLIGHT
+        assert json_str_field(e_closed.data ?? codec.JsonValue.Null, "err") == .Some("AccountNotFound")
+    }
+}
+
+// ============================================================================
+// 2. Hostile Wire Tx Decoding, Malleable Ed25519 S >= L, Duplicate Signers,
+//    ALT Sanitization, Bundle > 5, > 100 Accounts, & Hostile Simulator OOB
+// ============================================================================
+
+test "review send: hostile wire v1 0x81, 0 sigs, truncated trailing sigs, duplicate signers, malleable S>=L, empty ALT, and simulateBundle OOB defense" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let kp1 = make_kp(0xb1u8)
+        let kp2 = make_kp(0xb2u8)
+        let bh = codec.Key { bytes: [0xc1u8; 32] }
+        let alt_key = codec.Key { bytes: [0xc2u8; 32] }
+
+        // 1. Malformed v1 `0x81` variants -> -32602
+        assert (try parse_tx_wire([0x81u8])) is .Err(SendError { code: -32602, .. })
+        // v1 with 0 required signatures
+        let v1_zero_sigs = build_signed_v1_tx([kp1], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, 0u32, bh, .None, .None, [])
+        let v1_z = v1_zero_sigs.clone()
+        v1_z[1] = 0u8
+        assert (try parse_tx_wire(v1_z.view_of())) is .Err(SendError { code: -32602, .. })
+
+        // v1 with invalid config_mask (bit 0 set without bit 1, or bit 5 set)
+        for bad_mask in [0x01u8, 0x02u8, 0x20u8, 0xffu8] {
+            let v1_bad_m = v1_zero_sigs.clone()
+            v1_bad_m[4] = bad_mask
+            assert (try parse_tx_wire(v1_bad_m.view_of())) is .Err(SendError { code: -32602, .. })
+        }
+
+        // v1 with truncated trailing signatures (2 signers, missing 1..65 bytes at tail) + extra trailing byte
+        let v1_two = build_signed_v1_tx([kp1, kp2], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, 0u32, bh, .None, .None, [])
+        assert (try verify_tx_signatures(v1_two.view_of())) is .Ok(_)
+        for trim in [1u64, 32, 63, 64, 65] {
+            assert (try parse_tx_wire(v1_two.view_of()[0..(v1_two.len() - trim)])) is .Err(SendError { code: -32602, .. })
+        }
+        let v1_extra = v1_two.clone()
+        v1_extra.push(0x00u8)
+        assert (try parse_tx_wire(v1_extra.view_of())) is .Err(SendError { code: -32602, .. })
+
+        // 2. 0 signatures in legacy and v0 -> -32602
+        assert (try parse_tx_wire([0x00u8, 0x00, 0x00, 0x00])) is .Err(SendError { code: -32602, .. })
+        assert (try parse_tx_wire([0x00u8, 0x80, 0x00, 0x00, 0x00])) is .Err(SendError { code: -32602, .. })
+
+        // 3. Duplicate signers (`[kp1, kp1]` both legitimately signed by `kp1`):
+        //    validate_tx_account_locks & preflight_check MUST reject with AccountLoadedTwice (-32002)!
+        let dup_signers = build_signed_legacy_tx([kp1, kp1], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let parsed_dup = verify_tx_signatures(dup_signers.view_of())?
+        assert validate_tx_account_locks(parsed_dup) == .Some("AccountLoadedTwice")
+        let .Err(e_dup) = (try preflight_check(dup_signers.view_of(), SendConfig.empty(), dummy_store(), tap.ExactState.new(0, 0))) else { assert false; return }
+        assert e_dup.code == ERR_SEND_PREFLIGHT
+        assert json_str_field(e_dup.data ?? codec.JsonValue.Null, "err") == .Some("AccountLoadedTwice")
+
+        // 4. Regression (Bug S5): empty v0 ALT entry -> SanitizeFailure; duplicate ALT index -> AccountLoadedTwice!
+        let empty_alt_v0 = build_signed_v0_tx([kp1], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [], [(alt_key, [], [])])
+        assert validate_tx_account_locks(parse_tx_wire(empty_alt_v0.view_of())?) == .Some("SanitizeFailure")
+        let dup_alt_v0 = build_signed_v0_tx([kp1], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [], [(alt_key, [3u8], [3u8])])
+        assert validate_tx_account_locks(parse_tx_wire(dup_alt_v0.view_of())?) == .Some("AccountLoadedTwice")
+
+        // 5. Malleable Ed25519 S >= L on BOTH Legacy AND V1 `0x81` (exact S == L and S + L)!
+        let order_l: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+            0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+        ]
+        // Exact S == L on v1 trailing signature -> -32003
+        let v1_s_eq_l = v1_zero_sigs.clone()
+        let v1_s_off = v1_s_eq_l.len() - 32
+        for i in 0u64..32 { v1_s_eq_l[v1_s_off + i] = order_l[i] }
+        assert (try verify_tx_signatures(v1_s_eq_l.view_of())) is .Err(SendError { code: -32003, .. })
+
+        // S + L on v1 trailing signature -> -32003
+        let v1_s_plus_l = v1_zero_sigs.clone()
+        let carry: u32 = 0
+        for i in 0u64..32 {
+            carry += v1_s_plus_l[v1_s_off + i].to_u32() + order_l[i].to_u32()
+            v1_s_plus_l[v1_s_off + i] = (carry & 0xff).to_u8()
+            carry = carry >> 8
+        }
+        assert (try verify_tx_signatures(v1_s_plus_l.view_of())) is .Err(SendError { code: -32003, .. })
+
+        // 6. Config bounds: `sigVerify: true` + `replaceRecentBlockhash: true`, bundle > 5 txs,
+        //    and `preExecutionAccountsConfigs` > 100 MUST all refuse with -32602!
+        let tx_ok = build_signed_legacy_tx([kp1], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let tx_b64 = codec.base64_encode(tx_ok.view_of())
+        let sim_dummy_cfg = SendConfig { node_url: "http://127.0.0.1:1", send_key: "", jito_uuid: "", svm_bin: "" }
+
+        let bad_sig_replace = codec.JsonValue.Array([
+            codec.JsonValue.Str(tx_b64.clone()),
+            codec.JsonValue.Object([
+                ("encoding", codec.JsonValue.Str("base64")),
+                ("sigVerify", codec.JsonValue.Bool(true)),
+                ("replaceRecentBlockhash", codec.JsonValue.Bool(true)),
+            ]),
+        ])
+        assert (try simulate_transaction(bad_sig_replace, sim_dummy_cfg, dummy_store(), tap.ExactState.new(500, 500), .None))
+            is .Err(SendError { code: -32602, .. })
+
+        let six_txs: Vec<codec.JsonValue> = [
+            codec.JsonValue.Str(tx_b64.clone()),
+            codec.JsonValue.Str(tx_b64.clone()),
+            codec.JsonValue.Str(tx_b64.clone()),
+            codec.JsonValue.Str(tx_b64.clone()),
+            codec.JsonValue.Str(tx_b64.clone()),
+            codec.JsonValue.Str(tx_b64.clone()),
+        ]
+        assert (try simulate_bundle(
+            codec.JsonValue.Array([codec.JsonValue.Object([("encodedTransactions", codec.JsonValue.Array(move six_txs))])]),
+            sim_dummy_cfg,
+            dummy_store(),
+            tap.ExactState.new(500, 500),
+            .None,
+        )) is .Err(SendError { code: -32602, .. })
+
+        let pre_101: Vec<codec.JsonValue> = Vec.with_capacity(101)
+        for _ in 0u64..101 {
+            pre_101.push(codec.JsonValue.Str(codec.key_to_base58(codec.SYSTEM_PROGRAM_ID)))
+        }
+        assert (try simulate_bundle(
+            codec.JsonValue.Array([
+                codec.JsonValue.Object([("encodedTransactions", codec.JsonValue.Array([codec.JsonValue.Str(tx_b64.clone())]))]),
+                codec.JsonValue.Object([
+                    ("preExecutionAccountsConfigs", codec.JsonValue.Array([
+                        codec.JsonValue.Object([("addresses", codec.JsonValue.Array(move pre_101))]),
+                    ])),
+                ]),
+            ]),
+            sim_dummy_cfg,
+            dummy_store(),
+            tap.ExactState.new(500, 500),
+            .None,
+        )) is .Err(SendError { code: -32602, .. })
+
+        let dummy_relay_check = JitoRelay.default()
+        assert (try dummy_relay_check.send_bundle(
+            [tx_b64.clone(), tx_b64.clone(), tx_b64.clone(), tx_b64.clone(), tx_b64.clone(), tx_b64.clone()],
+            .Some("base64"),
+            .None,
+            1_000,
+        )) is .Err(SendError { code: -32602, .. })
+
+        // 7. Regression (Bug S2): hostile simulator returning failedIndex >= wire_txs.len() OR skipping earlier err
+        //    MUST NEVER panic on `tx_sigs[fi]` and MUST stop at the FIRST failing transaction!
+        let sim_srv = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move sim_srv)
+        let sim_port = sim_srv.port
+        let cfg = SendConfig { node_url: "http://127.0.0.1:$sim_port", send_key: "", jito_uuid: "", svm_bin: "" }
+
+        scope {
+            let t = fork {
+                serve_until_stop(sim_srv, { req =>
+                    let cnt = if !req.body.is_empty() { req.body[0] } else { 0u8 }
+                    if cnt == 1u8 {
+                        // Hostile: 1-tx bundle, simulator returns 3 results with failedIndex: 2!
+                        return http.HttpResponse.json(200u16, b"{\"slot\":500,\"sure\":true,\"failedIndex\":2,\"results\":[{\"err\":null,\"logs\":[],\"unitsConsumed\":10},{\"err\":null,\"logs\":[],\"unitsConsumed\":10},{\"err\":\"AccountNotFound\",\"logs\":[],\"unitsConsumed\":0}]}".to_vec())
+                    }
+                    // Hostile: 2-tx bundle where BOTH tx0 and tx1 fail, but failedIndex claims 1!
+                    http.HttpResponse.json(200u16, b"{\"slot\":500,\"sure\":true,\"failedIndex\":1,\"results\":[{\"err\":\"AccountNotFound\",\"logs\":[\"fail0\"],\"unitsConsumed\":10},{\"err\":\"InsufficientFundsForFee\",\"logs\":[\"fail1\"],\"unitsConsumed\":20}]}".to_vec())
+                })
+            }
+
+            let r_oob = try simulate_bundle(
+                codec.JsonValue.Array([codec.JsonValue.Object([
+                    ("encodedTransactions", codec.JsonValue.Array([codec.JsonValue.Str(tx_b64.clone())])),
+                ])]),
+                cfg,
+                dummy_store(),
+                tap.ExactState.new(500, 500),
+                .None,
+            )
+            let r_first = try simulate_bundle(
+                codec.JsonValue.Array([codec.JsonValue.Object([
+                    ("encodedTransactions", codec.JsonValue.Array([codec.JsonValue.Str(tx_b64.clone()), codec.JsonValue.Str(tx_b64.clone())])),
+                ])]),
+                cfg,
+                dummy_store(),
+                tap.ExactState.new(500, 500),
+                .None,
+            )
+
+            stop_mock_server(sim_port)
+            let _ = t.join()?
+
+            // OOB failedIndex refuses cleanly with -32000 (zero panic!).
+            assert r_oob is .Err(SendError { code: -32000, .. })
+            // Earlier failure at index 0 stops strictly at 1 result (not 2!).
+            let out_f = r_first?
+            let val_f = json_obj_get(out_f.result, "value") ?? codec.JsonValue.Null
+            assert json_array_len(json_obj_get(val_f, "transactionResults") ?? codec.JsonValue.Null) == .Some(1u64)
+        }
+
+        // 7. Regression (Bug S6): `/api/v1/bundles` and `/api/v1/transactions` reject wrong types with -32602!
+        let dummy_relay = JitoRelay.default()
+        let bad_v1_b = handle_api_v1_bundles(
+            http.HttpRequest {
+                method: "POST",
+                path: JITO_BUNDLES_PATH,
+                query: "",
+                headers: [],
+                body: std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sendBundle\",\"params\":[[\"$tx_b64\"],{\"encoding\":123}]}"),
+                keep_alive: false,
+                peer_ip: "127.0.0.1",
+            },
+            mut dummy_relay,
+            "",
+            1_000,
+        )
+        let jb = codec.json_parse(bad_v1_b.body.view_of())?
+        assert json_obj_get(jb, "error").and_then({ move v => json_obj_get(v, "code") }).and_then({ move v => v.as_i64() }) == .Some(-32602)
+
+        let bad_v1_t = handle_api_v1_transactions(
+            http.HttpRequest {
+                method: "POST",
+                path: JITO_TRANSACTIONS_PATH,
+                query: "",
+                headers: [],
+                body: std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"sendTransaction\",\"params\":[\"$tx_b64\",{\"bundleOnly\":\"yes\"}]}"),
+                keep_alive: false,
+                peer_ip: "127.0.0.1",
+            },
+            mut dummy_relay,
+            "",
+            1_000,
+        )
+        let jt = codec.json_parse(bad_v1_t.body.view_of())?
+        assert json_obj_get(jt, "error").and_then({ move v => json_obj_get(v, "code") }).and_then({ move v => v.as_i64() }) == .Some(-32602)
+    }
+}
+
+// ============================================================================
+// 3. Live 5-Region Jito Failover When ALL 5 Regions Return 429 / 503
+// ============================================================================
+
+test "review send: live 5-region JitoRelay failover when ALL 5 regions return 429 and 503" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s0 = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move s0)
+        let p0 = s0.port
+
+        let s1 = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move s1)
+        let p1 = s1.port
+
+        let s2 = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move s2)
+        let p2 = s2.port
+
+        let s3 = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move s3)
+        let p3 = s3.port
+
+        let s4 = http.HttpServer.bind_tcp("127.0.0.1", 0, 65_536)?
+        defer http.HttpServer.close(move s4)
+        let p4 = s4.port
+
+        let cfg = JitoConfig {
+            regions: [
+                "http://127.0.0.1:$p0",
+                "http://127.0.0.1:$p1",
+                "http://127.0.0.1:$p2",
+                "http://127.0.0.1:$p3",
+                "http://127.0.0.1:$p4",
+            ],
+            uuid: .None,
+            request_timeout_ms: 5_000,
+            write_timeout_ms: 1_800,
+            rate_limit_cooldown_ms: 20_000,
+            error_cooldown_ms: 10_000,
+        }
+        let relay = JitoRelay.new(cfg)?
+
+        let kp = make_kp(0xd1u8)
+        let bh = codec.Key { bytes: [0xd2u8; 32] }
+        let tx = build_signed_legacy_tx([kp], [codec.SYSTEM_PROGRAM_ID], 0u8, 1u8, bh, [])
+        let tx_b64 = codec.base64_encode(tx.view_of())
+
+        scope {
+            // Round 1: all 5 return 429; Round 2: all 5 return 503!
+            let t0 = fork {
+                let n: u64 = 0
+                serve_until_stop(s0, { _req =>
+                    n += 1
+                    if n == 1 { http.HttpResponse.json(429u16, b"{\"error\":\"rl\"}".to_vec()) }
+                    else { http.HttpResponse.json(503u16, b"{\"error\":\"down\"}".to_vec()) }
+                })
+            }
+            let t1 = fork {
+                let n: u64 = 0
+                serve_until_stop(s1, { _req =>
+                    n += 1
+                    if n == 1 { http.HttpResponse.json(429u16, b"{\"error\":\"rl\"}".to_vec()) }
+                    else { http.HttpResponse.json(503u16, b"{\"error\":\"down\"}".to_vec()) }
+                })
+            }
+            let t2 = fork {
+                let n: u64 = 0
+                serve_until_stop(s2, { _req =>
+                    n += 1
+                    if n == 1 { http.HttpResponse.json(429u16, b"{\"error\":\"rl\"}".to_vec()) }
+                    else { http.HttpResponse.json(503u16, b"{\"error\":\"down\"}".to_vec()) }
+                })
+            }
+            let t3 = fork {
+                let n: u64 = 0
+                serve_until_stop(s3, { _req =>
+                    n += 1
+                    if n == 1 { http.HttpResponse.json(429u16, b"{\"error\":\"rl\"}".to_vec()) }
+                    else { http.HttpResponse.json(503u16, b"{\"error\":\"down\"}".to_vec()) }
+                })
+            }
+            let t4 = fork {
+                let n: u64 = 0
+                serve_until_stop(s4, { _req =>
+                    n += 1
+                    if n == 1 { http.HttpResponse.json(429u16, b"{\"error\":\"rl\"}".to_vec()) }
+                    else { http.HttpResponse.json(503u16, b"{\"error\":\"down\"}".to_vec()) }
+                })
+            }
+
+            // Round 1 (t=1_000): ALL 5 regions return 429 -> must fail with -32097 and cool down all 5!
+            let r_429 = try relay.send_bundle([tx_b64.clone()], .Some("base64"), .None, 1_000)
+            let healthy_after_429 = relay.healthy_region_count(1_500)
+            let rl_guard_active = relay.is_rate_limit_guard_active(1_500)
+
+            // Round 2 (t=25_000, cooldown expired): ALL 5 regions return 503 -> must fail with -32002 and cool down all 5!
+            let r_503 = try relay.send_bundle([tx_b64], .Some("base64"), .None, 25_000)
+            let healthy_after_503 = relay.healthy_region_count(25_500)
+            let rl_guard_after_503 = relay.is_rate_limit_guard_active(25_500)
+
+            stop_mock_server(p0)
+            stop_mock_server(p1)
+            stop_mock_server(p2)
+            stop_mock_server(p3)
+            stop_mock_server(p4)
+            let j0 = t0.join()
+            let j1 = t1.join()
+            let j2 = t2.join()
+            let j3 = t3.join()
+            let j4 = t4.join()
+            let reqs0 = j0?
+            let reqs1 = j1?
+            let reqs2 = j2?
+            let reqs3 = j3?
+            let reqs4 = j4?
+
+            assert r_429 is .Err(SendError { code: -32097, .. })
+            assert healthy_after_429 == 0
+            assert rl_guard_active
+
+            assert r_503 is .Err(SendError { code: -32002, .. })
+            assert healthy_after_503 == 0
+            assert !rl_guard_after_503
+
+            // Every single one of the 5 regions was attempted once in each round (2 total)!
+            assert reqs0.len() == 2 && reqs1.len() == 2 && reqs2.len() == 2 && reqs3.len() == 2 && reqs4.len() == 2
+            let st = relay.status(25_500)
+            assert st.total_regions == 5 && st.healthy_regions == 0
+            for reg in st.regions {
+                assert reg.rate_limits == 1 && reg.requests_err == 2 && reg.requests_ok == 0
+            }
+        }
+    }
+}

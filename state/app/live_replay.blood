@@ -1,0 +1,1753 @@
+/// Live missed-block replay worker.
+///
+/// Mirrors `state/src/tap/replay.rs` in pure Blood 0.0.28:
+/// 1. Once a second, scans canonical rows in `HistoryStore` over the last 6,000 slots in RAM
+///    (sub-millisecond lock hold, zero disk I/O under `hist_lock`) to locate missing block holes.
+/// 2. Requests each hole from `GET <NODE_URL>/tap?from=<slot>&to=<slot>` with optional
+///    `X-Send-Key: <SEND_KEY>` (sent exclusively to `NODE_URL`, never logged). Retries at most
+///    6 times per hole with doubling pauses (`2^tries * look_every`), respects `X-Tap-Kept`
+///    immediately (leaving older nodes before reading live streams), checks every HTTP length
+///    and BTAP frame length before allocating, and delivers validated frames to `tap_tx`
+///    without ever dropping on backpressure.
+/// 3. Records unrecoverable holes atomically in `<missed_dir>/wanted` (`<parent(STATE_DIR)>/missed/wanted`)
+///    in the exact `gap` / `leader` format consumed by `node/dig_main.blood`.
+/// 4. Scans `<missed_dir>/*.btap` for complete external drop-in files, validates size and BTAP
+///    frames safely, feeds every valid frame to `tap_tx`, and atomically renames each taken file
+///    to `<name>.taken` so it is never ingested twice.
+namespace state_app
+
+/// Pause between two scans for holes (1 second).
+pub const LIVE_REPLAY_LOOK_EVERY_NS: u64 = 1_000_000_000u64
+
+/// Holes further back than 6,000 slots are outside the node replay retention window.
+pub const LIVE_REPLAY_REACH_SLOTS: u64 = 6_000u64
+
+/// Maximum number of attempts against `NODE_URL` per hole before handing off to `missed/wanted`.
+pub const LIVE_REPLAY_MOST_TRIES: u32 = 6u32
+
+/// A hole spanning this many slots or more is not written to `missed/wanted` automatically.
+pub const LIVE_REPLAY_MOST_WANTED: u64 = 20_000u64
+
+/// Silence and connect timeout for node replay HTTP connections (10 seconds).
+pub const LIVE_REPLAY_SILENCE_NS: u64 = 10_000_000_000u64
+
+/// A drop-in `.btap` file counts as complete once untouched for `QUIET_LOOKS * look_every`.
+pub const LIVE_REPLAY_QUIET_LOOKS: u64 = 10u64
+
+/// Strict upper bound on HTTP response headers from `NODE_URL` (16 KiB).
+pub const LIVE_REPLAY_MAX_HTTP_HEADER_BYTES: u64 = 16_384u64
+
+/// Strict upper bound on total HTTP replay response body length checked before buffering (512 MiB).
+pub const LIVE_REPLAY_MAX_CONTENT_LENGTH: u64 = 536_870_912u64
+
+/// Strict upper bound on an external drop-in `.btap` file size checked before reading (512 MiB).
+pub const LIVE_REPLAY_MAX_BTAP_FILE_BYTES: u64 = 536_870_912u64
+
+priv const LIVE_REPLAY_POLL_SLICE_NS: u64 = 50_000_000u64
+priv const LIVE_REPLAY_BACKPRESSURE_NS: u64 = 5_000_000u64
+priv const LIVE_REPLAY_FILE_CHUNK_BYTES: u64 = 1_048_576u64
+priv const LIVE_REPLAY_NET_CHUNK_BYTES: u64 = 65_536u64
+priv const LIVE_REPLAY_MAX_CHUNK_LINE_BYTES: u64 = 1_024u64
+priv const LIVE_REPLAY_MAX_CHUNKS: u64 = 65_536u64
+priv const LIVE_REPLAY_MAX_HEADERS: u64 = 128u64
+
+/// One detected canonical chain hole `[from, to]` bounded by recorded blocks `before_slot` and `after_slot`.
+@derive(Copy, Eq)
+pub struct ReplayHole {
+    pub from: u64
+    pub to: u64
+    pub before_slot: u64
+    pub before_blockhash: codec.Key
+    pub after_slot: u64
+    pub after_blockhash: codec.Key
+}
+
+/// Per-hole retry counter and next eligible attempt timestamp (monotonic ns), keyed by `hole.to`.
+@derive(Copy, Eq)
+pub struct ReplayRetryEntry {
+    pub tries: u32
+    pub next_try_ns: u64
+}
+
+/// Parsed HTTP `NODE_URL` authority and normalized base path.
+priv struct ReplayNodeTarget {
+    host: str
+    port: u16
+    base_path: str
+}
+
+/// HTTP response body framing mode determined immediately from response headers.
+@derive(Copy, Eq)
+priv enum ReplayBodyFraming {
+    ContentLength { total: u64 }
+    Chunked
+    CloseDelimited
+}
+
+/// Parsed response head for `GET /tap?from=...&to=...`.
+priv struct ReplayResponseHead {
+    status: u16
+    kept_from: u64
+    framing: ReplayBodyFraming
+    body_start: u64
+}
+
+/// Outcome of attempting to take one drop-in `.btap` file.
+priv enum ReplayFileTakeResult {
+    NotReady
+    Taken { blocks: u64 }
+    Failed { msg: str }
+}
+
+/// Cached epoch leader schedules derived from `LiveMetaView` or persisted `state_meta.bin`/`bank.bbls`.
+priv struct ReplayLeaderCache {
+    meta_version: u64
+    state_meta_mtime_ns: i64
+    state_meta_len: u64
+    bbls_mtime_ns: i64
+    bbls_len: u64
+    schedules: Vec<leaders.LeaderScheduleCache>
+}
+
+priv fn ReplayLeaderCache.new() -> ReplayLeaderCache {
+    ReplayLeaderCache {
+        meta_version: 0u64,
+        state_meta_mtime_ns: -1i64,
+        state_meta_len: 0u64,
+        bbls_mtime_ns: -1i64,
+        bbls_len: 0u64,
+        schedules: [],
+    }
+}
+
+priv fn ReplayLeaderCache.leader_at(c: ReplayLeaderCache, slot: u64) -> Option<codec.Key> {
+    for i in 0u64..c.schedules.len() {
+        if c.schedules[i].leader_at(slot) is .Some(pk) {
+            return .Some(pk)
+        }
+    }
+    .None
+}
+
+priv fn build_replay_schedules_from_bank(
+    es: bank.EpochSchedule,
+    stakes: [(u64, Vec<bank.EpochVoteStake>)],
+) -> Vec<leaders.LeaderScheduleCache> {
+    let out: Vec<leaders.LeaderScheduleCache> = []
+    for i in 0u64..stakes.len() {
+        let ep = stakes[i].0
+        let list = stakes[i].1.view_of()
+        if list.is_empty() {
+            continue
+        }
+        let first_slot = leaders.first_slot_in_epoch(es, ep)
+        let spe = leaders.slots_in_epoch(es, ep)
+        if spe < leaders.NUM_CONSECUTIVE_LEADER_SLOTS {
+            continue
+        }
+        if (try leaders.LeaderScheduleCache.from_epoch_checked(ep, first_slot, spe, list)) is .Ok(cache) {
+            out.push(move cache)
+        }
+    }
+    out
+}
+
+priv fn ReplayLeaderCache.refresh(
+    mut c: ReplayLeaderCache,
+    state_dir: str,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+) needs { std.sys.Fs } {
+    let cur_ver = meta_cell.version()
+    if cur_ver != c.meta_version {
+        c.meta_version = cur_ver
+        let mv_ref = meta_cell.load()
+        defer std.sync.Shared.release(move mv_ref)
+        let built = mv_ref.with { mv =>
+            if mv.bank_state.epoch_stakes.is_empty() {
+                []
+            } else {
+                build_replay_schedules_from_bank(mv.bank_state.epoch_schedule, mv.bank_state.epoch_stakes.view_of())
+            }
+        }
+        if !built.is_empty() {
+            c.schedules = move built
+            return
+        }
+    }
+
+    if state_dir.is_empty() {
+        return
+    }
+    let meta_path = std.path.join(state_dir, STATE_META_FILE)
+    let bbls_path = std.path.join(state_dir, BANK_BBLS_FILE)
+
+    let (m_mtime, m_len): (i64, u64) = match try std.sys.Fs.stat(meta_path) {
+        .Ok(st) => (st.modified.ns, st.len),
+        .Err(_) => (-1i64, 0u64),
+    }
+    let (b_mtime, b_len): (i64, u64) = match try std.sys.Fs.stat(bbls_path) {
+        .Ok(st) => (st.modified.ns, st.len),
+        .Err(_) => (-1i64, 0u64),
+    }
+
+    if m_mtime == c.state_meta_mtime_ns
+        && m_len == c.state_meta_len
+        && b_mtime == c.bbls_mtime_ns
+        && b_len == c.bbls_len
+    {
+        return
+    }
+
+    c.state_meta_mtime_ns = m_mtime
+    c.state_meta_len = m_len
+    c.bbls_mtime_ns = b_mtime
+    c.bbls_len = b_len
+
+    if m_mtime < 0i64 && b_mtime < 0i64 {
+        return
+    }
+    if load_state_meta_files(state_dir) is .Some(persisted) {
+        let built = build_replay_schedules_from_bank(
+            persisted.bank.epoch_schedule,
+            persisted.bank.epoch_stakes.view_of(),
+        )
+        if !built.is_empty() {
+            c.schedules = move built
+        }
+    }
+}
+
+/// Stateful missed-block replay controller (usable both by the `"tap-replay"` OS thread and unit tests).
+pub struct LiveReplayState {
+    pub state_dir: str
+    pub missed_dir: str
+    pub node_url: str
+    priv send_key: str
+    pub look_every_ns: u64
+    pub silence_ns: u64
+    pub quiet_ns: u64
+    pub reach_slots: u64
+    pub asked: std.Map<u64, ReplayRetryEntry>
+    pub kept_from: u64
+    pub persisted_wanted_holes: Vec<ReplayHole>
+    pub refused_files: std.Map<str, bool>
+    pub last_wanted: Option<str>
+    priv leader_cache: ReplayLeaderCache
+    pub frames_sent_total: u64
+    pub node_fetches_ok: u64
+    pub node_fetches_err: u64
+    pub files_taken: u64
+}
+
+/// Resolves `<missed_dir>` beside `STATE_DIR` (`<parent(STATE_DIR)>/missed`, matching `tap/replay.rs`).
+pub fn resolve_missed_dir(state_dir: str) -> str {
+    let trimmed = replay_trim_trailing_slashes(state_dir)
+    if (try std.path.parent(trimmed)) is .Ok(parent) {
+        if !parent.is_empty() {
+            return std.path.join(parent, "missed")
+        }
+    }
+    std.path.join(state_dir, "missed")
+}
+
+priv fn replay_trim_trailing_slashes(path: str) -> str {
+    let raw: [u8] = path
+    let end = raw.len()
+    while end > 1u64 && raw[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    if end == raw.len() {
+        return path.clone()
+    }
+    match try std.bytes.to_str(raw[0..end]) {
+        .Ok(s) => move s,
+        .Err(_) => path.clone(),
+    }
+}
+
+/// Constructs a `LiveReplayState` with production defaults (`1 s` cadence, `6,000` slot reach,
+/// `10 s` silence timeout, `10 * 1 s` file quiet window).
+pub fn LiveReplayState.new(cfg: ServerConfig) -> LiveReplayState {
+    LiveReplayState {
+        state_dir: cfg.state_dir.clone(),
+        missed_dir: resolve_missed_dir(cfg.state_dir),
+        node_url: cfg.node_url.clone(),
+        send_key: cfg.send_key.clone(),
+        look_every_ns: LIVE_REPLAY_LOOK_EVERY_NS,
+        silence_ns: LIVE_REPLAY_SILENCE_NS,
+        quiet_ns: LIVE_REPLAY_LOOK_EVERY_NS.saturating_mul(LIVE_REPLAY_QUIET_LOOKS),
+        reach_slots: LIVE_REPLAY_REACH_SLOTS,
+        asked: std.Map.new(),
+        kept_from: 0u64,
+        persisted_wanted_holes: [],
+        refused_files: std.Map.new(),
+        last_wanted: .None,
+        leader_cache: ReplayLeaderCache.new(),
+        frames_sent_total: 0u64,
+        node_fetches_ok: 0u64,
+        node_fetches_err: 0u64,
+        files_taken: 0u64,
+    }
+}
+
+// ============================================================================
+// 1. Sub-Millisecond RAM Hole Detection (ZERO Disk I/O Under `hist_lock`)
+// ============================================================================
+
+/// Scans canonical chain rows in `HistoryStore` over `[max(first_slot, tip - reach_slots), tip]`
+/// purely in RAM (zero disk I/O), returning all missing slot ranges in ascending order.
+pub fn scan_history_holes_ram(h: history.HistoryStore, reach_slots: u64) -> Vec<ReplayHole> {
+    let tip = h.tip_slot()
+    if tip == 0u64 {
+        return []
+    }
+    let min_from = tip.saturating_sub(reach_slots)
+    let first = h.first_available_slot()
+    let start = if first > min_from { first } else { min_from }
+    if start > tip {
+        return []
+    }
+
+    let out: Vec<ReplayHole> = []
+    let has_below = false
+    let below_slot: u64 = 0u64
+    let s = start
+    while s <= tip {
+        if h.parent_slot_at(s) is .Some(parent) {
+            if has_below && below_slot < parent {
+                let before_bh = h.blockhash_at(below_slot) ?? codec.Key.zero()
+                let after_bh = h.blockhash_at(s) ?? codec.Key.zero()
+                out.push(ReplayHole {
+                    from: below_slot + 1u64,
+                    to: parent,
+                    before_slot: below_slot,
+                    before_blockhash: before_bh,
+                    after_slot: s,
+                    after_blockhash: after_bh,
+                })
+            }
+            below_slot = s
+            has_below = true
+        }
+        if s == std.u64.MAX {
+            break
+        }
+        s += 1u64
+    }
+    out
+}
+
+/// Re-verifies previously graduated `wanted` holes that have drifted older than `tip - reach_slots`
+/// (including holes straddling the `min_recent` boundary where `before_slot < min_recent <= after_slot`),
+/// purely in RAM, shrinking partially filled holes and dropping closed or evicted ones.
+priv fn recheck_older_wanted_holes_ram(
+    h: history.HistoryStore,
+    tracked: [ReplayHole],
+    reach_slots: u64,
+) -> Vec<ReplayHole> {
+    if tracked.is_empty() {
+        return []
+    }
+    let tip = h.tip_slot()
+    if tip == 0u64 {
+        return []
+    }
+    let first = h.first_available_slot()
+    let min_recent = tip.saturating_sub(reach_slots)
+    let out: Vec<ReplayHole> = []
+
+    for i in 0u64..tracked.len() {
+        let old = tracked[i]
+        // Only skip holes whose lower end is still inside `[min_recent, tip]`; holes straddling
+        // `min_recent` (`old.before_slot < min_recent <= old.after_slot`) are NOT emitted by
+        // `scan_history_holes_ram` and must be kept/shrunk here.
+        if old.before_slot >= min_recent {
+            continue
+        }
+        if first > 0u64 && old.before_slot < first {
+            continue
+        }
+        if old.after_slot <= old.before_slot {
+            continue
+        }
+        let end_slot = if old.after_slot > tip { tip } else { old.after_slot }
+        if end_slot <= old.before_slot {
+            continue
+        }
+        if end_slot - old.before_slot > LIVE_REPLAY_MOST_WANTED.saturating_mul(2u64) {
+            continue
+        }
+
+        // Bounded forward scan over `old.before_slot..=end_slot` matching `replay.rs` so
+        // straddling and partially filled holes are accurately kept/shrunk until truly closed.
+        let has_below = false
+        let below_slot: u64 = 0u64
+        let s = old.before_slot
+        while s <= end_slot {
+            if h.parent_slot_at(s) is .Some(parent) {
+                if has_below && below_slot < parent {
+                    let before_bh = h.blockhash_at(below_slot) ?? old.before_blockhash
+                    let after_bh = h.blockhash_at(s) ?? old.after_blockhash
+                    let dup = false
+                    for j in 0u64..out.len() {
+                        if out[j].after_slot == s {
+                            dup = true
+                            break
+                        }
+                    }
+                    if !dup {
+                        out.push(ReplayHole {
+                            from: below_slot + 1u64,
+                            to: parent,
+                            before_slot: below_slot,
+                            before_blockhash: before_bh,
+                            after_slot: s,
+                            after_blockhash: after_bh,
+                        })
+                    }
+                }
+                below_slot = s
+                has_below = true
+            }
+            if s == std.u64.MAX {
+                break
+            }
+            s += 1u64
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 2. Interruptible Sleep & Backpressure-Safe `tap_tx` Delivery
+// ============================================================================
+
+priv fn replay_sleep_interruptible(ns: u64, stop_flag: evloop.StopFlag) {
+    let rem = ns
+    while rem > 0u64 {
+        if stop_flag.is_stopped() {
+            return
+        }
+        let slice = if rem > LIVE_REPLAY_POLL_SLICE_NS { LIVE_REPLAY_POLL_SLICE_NS } else { rem }
+        let nap = std.sync.WaitFlag.new()
+        let _ = nap.wait_timeout(slice)
+        nap.close()
+        rem = rem.saturating_sub(slice)
+    }
+}
+
+/// Sends one validated wire BTAP frame to `tap_tx`, waiting on backpressure (never dropping!),
+/// while remaining interruptible within 5 ms on `stop_flag`.
+priv fn replay_send_frame_wait(
+    tap_tx: std.sync.Sink<Vec<u8>>,
+    tap_stats: evloop.BackpressureStats,
+    stop_flag: evloop.StopFlag,
+    move frame_bytes: Vec<u8>,
+) -> bool {
+    let pending = move frame_bytes
+    loop {
+        if stop_flag.is_stopped() {
+            return false
+        }
+        match tap_tx.try_send(move pending) {
+            .Ok(_) => {
+                tap_stats.record_enqueued()
+                return true
+            },
+            .Err(.Full { item }) => {
+                pending = move item
+                let nap = std.sync.WaitFlag.new()
+                let _ = nap.wait_timeout(LIVE_REPLAY_BACKPRESSURE_NS)
+                nap.close()
+            },
+            .Err(.Closed { .. }) => {
+                tap_stats.record_rejected_closed()
+                return false
+            },
+        }
+    }
+}
+
+/// Decodes and validates every complete BTAP frame from the front of `buf`, checking magic and
+/// `frame_len <= tap.MAX_BTAP_FRAME_BYTES` BEFORE waiting for payload bytes. Delivers valid
+/// `Block`, `BlockProof`, and `BlockShreds` frames to `tap_tx`, returning blocks delivered.
+priv fn replay_take_frames(
+    mut buf: std.bytes.Bytes,
+    tap_tx: std.sync.Sink<Vec<u8>>,
+    tap_stats: evloop.BackpressureStats,
+    stop_flag: evloop.StopFlag,
+) -> std.Result<u64, str> {
+    let blocks: u64 = 0u64
+    loop {
+        if stop_flag.is_stopped() {
+            return .Err("replay stopped")
+        }
+        if buf.len() < tap.BTAP_HEADER_LEN {
+            return .Ok(blocks)
+        }
+        let view = buf.view_of()
+        let magic = std.bytes.load_u32_le(view, 0u64)
+        if magic != tap.BTAP_MAGIC {
+            return .Err("invalid BTAP magic in replay stream")
+        }
+        let frame_len = std.bytes.load_u32_le(view, 4u64).to_u64()
+        if frame_len == 0u64 {
+            return .Err("zero-length BTAP frame in replay stream")
+        }
+        if frame_len > tap.MAX_BTAP_FRAME_BYTES {
+            return .Err("oversized BTAP frame length in replay stream")
+        }
+        let total_len = tap.BTAP_HEADER_LEN + frame_len
+        if buf.len() < total_len {
+            return .Ok(blocks)
+        }
+        let frame_slice = view[0..total_len]
+        let decoded = match try tap.decode_btap_frame(frame_slice) {
+            .Ok((f, consumed)) => {
+                if consumed != total_len {
+                    return .Err("BTAP frame length mismatch")
+                }
+                move f
+            },
+            .Err(_) => return .Err("malformed BTAP frame in replay stream"),
+        }
+        let should_send = false
+        let is_block = false
+        match decoded {
+            .Block { .. } => {
+                should_send = true
+                is_block = true
+            },
+            .BlockProof { .. } | .BlockShreds { .. } => {
+                should_send = true
+            },
+            _ => {},
+        }
+        if should_send {
+            let wire = frame_slice.to_vec()
+            if !replay_send_frame_wait(tap_tx, tap_stats, stop_flag, move wire) {
+                return .Err("tap channel stopped while delivering replay frame")
+            }
+            if is_block {
+                blocks += 1u64
+            }
+        }
+        buf.consume(total_len)
+    }
+}
+
+// ============================================================================
+// 3. Bounded, Interruptible, Streaming HTTP/1.1 Replay Client (`GET /tap?from&to`)
+// ============================================================================
+
+priv fn replay_parse_strict_dec_u64(slice: [u8]) -> Option<u64> {
+    if slice.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for b in slice {
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit = (b - '0').to_u64()
+        if acc > (std.u64.MAX - digit) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + digit
+    }
+    .Some(acc)
+}
+
+priv fn replay_parse_strict_hex_u64(slice: [u8]) -> Option<u64> {
+    if slice.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for b in slice {
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        if acc > (std.u64.MAX - digit) / 16u64 {
+            return .None
+        }
+        acc = acc * 16u64 + digit
+    }
+    .Some(acc)
+}
+
+priv fn replay_trim_ows(slice: [u8]) -> [u8] {
+    let a: u64 = 0u64
+    let b = slice.len()
+    while a < b && (slice[a] == ' ' || slice[a] == '\t') {
+        a += 1u64
+    }
+    while b > a && (slice[b - 1u64] == ' ' || slice[b - 1u64] == '\t') {
+        b -= 1u64
+    }
+    slice[a..b]
+}
+
+priv fn replay_parse_node_url(url: str) -> std.Result<ReplayNodeTarget, str> {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return .Err("empty NODE_URL")
+    }
+    let parsed = match try send.parse_http_url(trimmed) {
+        .Ok(u) => move u,
+        .Err(_) => return .Err("invalid NODE_URL"),
+    }
+    if parsed.is_https {
+        return .Err("https NODE_URL is unsupported for plain TCP tap replay")
+    }
+    .Ok(ReplayNodeTarget {
+        host: move parsed.host,
+        port: parsed.port,
+        base_path: move parsed.base_path,
+    })
+}
+
+priv fn replay_resolve_addr(host: str, port: u16) -> std.Result<std.sys.SocketAddr, str> {
+    if host == "localhost" {
+        return .Ok(std.sys.SocketAddr.localhost(port))
+    }
+    match try std.sys.SocketAddr.parse_ip(host, port) {
+        .Ok(a) => .Ok(a),
+        .Err(_) => .Err("NODE_URL host must be an IP literal or localhost"),
+    }
+}
+
+priv fn replay_parse_kept_from(raw_val: [u8]) -> Option<u64> {
+    let val = replay_trim_ows(raw_val)
+    if val.is_empty() {
+        return .None
+    }
+    let dash = std.bytes.find_byte(val, 0u64, val.len(), '-')
+    if dash < val.len() {
+        let first_part = replay_trim_ows(val[0..dash])
+        let second_part = replay_trim_ows(val[(dash + 1u64)..val.len()])
+        let .Some(first) = replay_parse_strict_dec_u64(first_part) else { return .None }
+        let .Some(_) = replay_parse_strict_dec_u64(second_part) else { return .None }
+        return .Some(first)
+    }
+    replay_parse_strict_dec_u64(val)
+}
+
+/// Parses HTTP/1.x status line and headers as soon as `\r\n\r\n` arrives.
+/// Validates `status == 200`, `Content-Length <= LIVE_REPLAY_MAX_CONTENT_LENGTH`, and `X-Tap-Kept`
+/// BEFORE buffering any body bytes.
+priv fn replay_try_parse_response_head(
+    buf: [u8],
+    max_content_length: u64,
+) -> std.Result<Option<ReplayResponseHead>, str> {
+    if buf.is_empty() {
+        return .Ok(.None)
+    }
+    let scan_end = std.num.min(buf.len(), LIVE_REPLAY_MAX_HTTP_HEADER_BYTES)
+    let hdr_end = std.bytes.find(buf, 0u64, scan_end, b"\r\n\r\n")
+    if hdr_end == scan_end {
+        if buf.len() >= LIVE_REPLAY_MAX_HTTP_HEADER_BYTES {
+            return .Err("HTTP response headers exceed limit")
+        }
+        return .Ok(.None)
+    }
+    if hdr_end + 4u64 > LIVE_REPLAY_MAX_HTTP_HEADER_BYTES {
+        return .Err("HTTP response headers exceed limit")
+    }
+
+    let head = buf[0..hdr_end]
+    let first_crlf = std.bytes.find(head, 0u64, head.len(), b"\r\n")
+    let status_line = head[0..first_crlf]
+    for b in status_line {
+        if (b < 0x20u8 && b != '\t') || b == 0x7fu8 {
+            return .Err("control byte in HTTP status line")
+        }
+    }
+    if status_line.len() < 12u64 {
+        return .Err("truncated HTTP status line")
+    }
+    if !status_line[0..8].eq(b"HTTP/1.1") && !status_line[0..8].eq(b"HTTP/1.0") {
+        return .Err("unsupported HTTP version")
+    }
+    if status_line[8] != ' ' {
+        return .Err("malformed HTTP status line")
+    }
+    let .Some(code_u64) = replay_parse_strict_dec_u64(status_line[9..12]) else {
+        return .Err("invalid HTTP status code")
+    }
+    if code_u64 < 100u64 || code_u64 > 599u64 {
+        return .Err("HTTP status code out of range")
+    }
+    if status_line.len() > 12u64 && status_line[12] != ' ' {
+        return .Err("malformed HTTP status line")
+    }
+    let status = code_u64.to_u16()
+
+    let is_chunked = false
+    let content_length: Option<u64> = .None
+    let kept_from_opt: Option<u64> = .None
+    let header_count: u64 = 0u64
+
+    let pos = if first_crlf < head.len() { first_crlf + 2u64 } else { head.len() }
+    while pos < head.len() {
+        let line_end = std.bytes.find(head, pos, head.len(), b"\r\n")
+        let line = head[pos..line_end]
+        pos = if line_end < head.len() { line_end + 2u64 } else { head.len() }
+        if line.is_empty() {
+            continue
+        }
+        header_count += 1u64
+        if header_count > LIVE_REPLAY_MAX_HEADERS {
+            return .Err("too many HTTP response headers")
+        }
+        for b in line {
+            if (b < 0x20u8 && b != '\t') || b == 0x7fu8 {
+                return .Err("control byte in HTTP response header")
+            }
+        }
+        let colon = std.bytes.find_byte(line, 0u64, line.len(), ':')
+        if colon == 0u64 || colon >= line.len() {
+            return .Err("malformed HTTP response header")
+        }
+        let name = line[0..colon]
+        let value = replay_trim_ows(line[(colon + 1u64)..line.len()])
+
+        if http.ascii_eq_ignore_case(name, b"content-length") {
+            let .Some(cl) = replay_parse_strict_dec_u64(value) else {
+                return .Err("invalid Content-Length header")
+            }
+            if cl > max_content_length {
+                return .Err("HTTP Content-Length exceeds replay limit")
+            }
+            if content_length is .Some(prev) && prev != cl {
+                return .Err("conflicting Content-Length headers")
+            }
+            content_length = .Some(cl)
+        } else if http.ascii_eq_ignore_case(name, b"transfer-encoding") {
+            if !http.ascii_eq_ignore_case(value, b"chunked") {
+                return .Err("unsupported Transfer-Encoding header")
+            }
+            is_chunked = true
+        } else if http.ascii_eq_ignore_case(name, b"x-tap-kept") {
+            let .Some(kf) = replay_parse_kept_from(value) else {
+                return .Err("invalid X-Tap-Kept header")
+            }
+            kept_from_opt = .Some(kf)
+        }
+    }
+
+    if is_chunked && content_length is .Some(_) {
+        return .Err("conflicting Transfer-Encoding and Content-Length headers")
+    }
+    if status != 200u16 {
+        return .Err("non-200 HTTP status from node")
+    }
+    let .Some(kept_from) = kept_from_opt else {
+        return .Err("node does not send X-Tap-Kept header")
+    }
+
+    let framing = if is_chunked {
+        ReplayBodyFraming.Chunked
+    } else if content_length is .Some(cl) {
+        ReplayBodyFraming.ContentLength { total: cl }
+    } else {
+        ReplayBodyFraming.CloseDelimited
+    }
+
+    .Ok(.Some(ReplayResponseHead {
+        status,
+        kept_from,
+        framing,
+        body_start: hdr_end + 4u64,
+    }))
+}
+
+/// Waits on `poller` for `fd` readiness in 50 ms slices, enforcing both `stop_flag` and `silence_ns`.
+priv fn replay_poll_wait(
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    last_activity_ns: u64,
+    silence_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> std.Result<bool, str> needs { std.sys.Poll, std.sys.Clock } {
+    loop {
+        if stop_flag.is_stopped() {
+            return .Err("replay stopped")
+        }
+        let now_ns = std.sys.Clock.now()
+        let elapsed = now_ns.saturating_sub(last_activity_ns)
+        if elapsed >= silence_ns {
+            return .Err("node silence timeout")
+        }
+        let left = silence_ns - elapsed
+        let slice = if left > LIVE_REPLAY_POLL_SLICE_NS { LIVE_REPLAY_POLL_SLICE_NS } else { left }
+        events.clear()
+        match try std.sys.Poll.wait(mut poller, mut events, .Some(slice)) {
+            .Ok(n) => {
+                if n > 0u64 {
+                    return .Ok(true)
+                }
+            },
+            .Err(e) => {
+                if e.is_interrupted() {
+                    continue
+                }
+                return .Err("poll wait failed")
+            },
+        }
+    }
+}
+
+/// Connects non-blockingly to `addr` while respecting `silence_ns` and `stop_flag`.
+priv fn replay_connect_interruptible(
+    addr: std.sys.SocketAddr,
+    silence_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> std.Result<std.os.Fd, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stop_flag.is_stopped() {
+        return .Err("replay stopped")
+    }
+    let start_ns = std.sys.Clock.now()
+    let started = match try std.sys.Net.connect_start(addr) {
+        .Ok(s) => move s,
+        .Err(_) => return .Err("failed connecting to node"),
+    }
+    match move started {
+        .Connected { fd } => {
+            if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("failed setting non-blocking socket")
+            }
+            .Ok(move fd)
+        },
+        .InProgress { fd } => {
+            let poller = match try std.sys.Poll.open() {
+                .Ok(p) => move p,
+                .Err(_) => {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("failed opening poller for connect")
+                },
+            }
+            let reg_ok = (try std.sys.Poll.register_fd(
+                mut poller,
+                fd.borrow(),
+                std.sys.Token { raw: 1u64 },
+                std.sys.Interest.of(.Writable),
+            )).is_ok()
+            if !reg_ok {
+                let _ = try std.sys.Poll.close(mut poller)
+                std.sys.Net.close_quiet(move fd)
+                return .Err("failed registering connect fd")
+            }
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+            let wait_res = replay_poll_wait(mut poller, mut events, start_ns, silence_ns, stop_flag)
+            let _ = try std.sys.Poll.close(mut poller)
+            if wait_res is .Err(msg) {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(msg)
+            }
+            if (try std.sys.Net.connect_finish(fd)).is_err() {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("node connection failed")
+            }
+            if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("failed setting non-blocking socket")
+            }
+            .Ok(move fd)
+        },
+    }
+}
+
+/// Writes `wire` to non-blocking `fd`, respecting `silence_ns` and `stop_flag`.
+priv fn replay_write_all_nb(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    wire: [u8],
+    silence_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> std.Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx = std.bytes.Bytes.from_vec(wire.to_vec())
+    let sent: u64 = 0u64
+    let last_act = std.sys.Clock.now()
+    while sent < tx.len() {
+        if stop_flag.is_stopped() {
+            return .Err("replay stopped")
+        }
+        match try std.sys.Net.send_from(fd, tx, sent) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err("connection closed during request write")
+                }
+                sent += n
+                last_act = std.sys.Clock.now()
+            },
+            .Err(e) => {
+                if e.is_interrupted() {
+                    continue
+                }
+                if e.kind is .WouldBlock {
+                    let _ = replay_poll_wait(mut poller, mut events, last_act, silence_ns, stop_flag)?
+                    continue
+                }
+                return .Err("socket write error")
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Reads at least one chunk from non-blocking `fd` into `dst` (up to `want` bytes), returning
+/// bytes read (`0` on clean EOF).
+priv fn replay_recv_chunk_nb(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut dst: std.bytes.Bytes,
+    want: u64,
+    mut last_act: u64,
+    silence_ns: u64,
+    stop_flag: evloop.StopFlag,
+) -> std.Result<u64, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if stop_flag.is_stopped() {
+            return .Err("replay stopped")
+        }
+        match try std.sys.Net.recv_upto(fd, mut dst, want) {
+            .Ok(n) => {
+                if n > 0u64 {
+                    last_act = std.sys.Clock.now()
+                }
+                return .Ok(n)
+            },
+            .Err(e) => {
+                if e.is_interrupted() {
+                    continue
+                }
+                if e.kind is .WouldBlock {
+                    let _ = replay_poll_wait(mut poller, mut events, last_act, silence_ns, stop_flag)?
+                    continue
+                }
+                return .Err("socket read error")
+            },
+        }
+    }
+}
+
+/// Incremental HTTP/1.1 chunked transfer decoder state.
+priv struct ReplayChunkDecoder {
+    in_size_line: bool
+    chunk_rem: u64
+    need_crlf: bool
+    done: bool
+    chunks_seen: u64
+    total_bytes: u64
+}
+
+priv fn ReplayChunkDecoder.new() -> ReplayChunkDecoder {
+    ReplayChunkDecoder {
+        in_size_line: true,
+        chunk_rem: 0u64,
+        need_crlf: false,
+        done: false,
+        chunks_seen: 0u64,
+        total_bytes: 0u64,
+    }
+}
+
+/// Feeds raw HTTP chunked bytes from `net_buf` into `frame_buf`, enforcing strict chunk line,
+/// chunk count, and total body length caps before buffering payload bytes. Pauses cleanly when
+/// `frame_buf` reaches `max_frame_buf` so the caller can drain complete BTAP frames first.
+priv fn ReplayChunkDecoder.pump(
+    mut dec: ReplayChunkDecoder,
+    mut net_buf: std.bytes.Bytes,
+    mut frame_buf: std.bytes.Bytes,
+    max_total_bytes: u64,
+    max_frame_buf: u64,
+) -> std.Result<(), str> {
+    loop {
+        if dec.done {
+            return .Ok(())
+        }
+        if dec.need_crlf {
+            if net_buf.len() < 2u64 {
+                return .Ok(())
+            }
+            let v = net_buf.view_of()
+            if v[0] != '\r' || v[1] != '\n' {
+                return .Err("missing CRLF after HTTP chunk")
+            }
+            net_buf.consume(2u64)
+            dec.need_crlf = false
+            dec.in_size_line = true
+            continue
+        }
+        if dec.in_size_line {
+            let v = net_buf.view_of()
+            let scan_end = std.num.min(v.len(), LIVE_REPLAY_MAX_CHUNK_LINE_BYTES)
+            let crlf = std.bytes.find(v, 0u64, scan_end, b"\r\n")
+            if crlf == scan_end {
+                if v.len() >= LIVE_REPLAY_MAX_CHUNK_LINE_BYTES {
+                    return .Err("HTTP chunk size line exceeds limit")
+                }
+                return .Ok(())
+            }
+            let line = v[0..crlf]
+            let semi = std.bytes.find_byte(line, 0u64, line.len(), ';')
+            let hex_part = replay_trim_ows(line[0..semi])
+            let .Some(sz) = replay_parse_strict_hex_u64(hex_part) else {
+                return .Err("invalid HTTP chunk size")
+            }
+            net_buf.consume(crlf + 2u64)
+            if sz == 0u64 {
+                dec.done = true
+                return .Ok(())
+            }
+            dec.chunks_seen += 1u64
+            if dec.chunks_seen > LIVE_REPLAY_MAX_CHUNKS {
+                return .Err("too many HTTP chunks")
+            }
+            if sz > max_total_bytes || dec.total_bytes > max_total_bytes - sz {
+                return .Err("chunked HTTP body exceeds replay limit")
+            }
+            dec.total_bytes += sz
+            dec.chunk_rem = sz
+            dec.in_size_line = false
+            continue
+        }
+        // Copy available payload bytes for the active chunk up to remaining `frame_buf` room;
+        // if full, pause so the caller drains complete frames before pumping more.
+        if net_buf.is_empty() {
+            return .Ok(())
+        }
+        let room = max_frame_buf.saturating_sub(frame_buf.len())
+        if room == 0u64 {
+            return .Ok(())
+        }
+        let take = std.num.min(std.num.min(dec.chunk_rem, net_buf.len()), room)
+        let v = net_buf.view_of()
+        frame_buf.push_bytes(v[0..take])
+        net_buf.consume(take)
+        dec.chunk_rem -= take
+        if dec.chunk_rem == 0u64 {
+            dec.need_crlf = true
+        }
+    }
+}
+
+/// Incrementally moves up to `max_take` bytes from `net_buf` through `frame_buf` (bounded by
+/// `max_frame_buf`), draining every complete BTAP frame BEFORE pulling more bytes so multi-frame
+/// buffers near 64 MiB never abort spuriously, and refreshes `last_act` after `tap_tx` waits.
+/// Returns `(bytes_consumed, blocks_sent)`.
+priv fn replay_drain_plain_bytes(
+    mut net_buf: std.bytes.Bytes,
+    mut frame_buf: std.bytes.Bytes,
+    max_take: u64,
+    max_frame_buf: u64,
+    tap_tx: std.sync.Sink<Vec<u8>>,
+    tap_stats: evloop.BackpressureStats,
+    stop_flag: evloop.StopFlag,
+    mut last_act: u64,
+) -> std.Result<(u64, u64), str> needs { std.sys.Clock } {
+    let consumed: u64 = 0u64
+    let blocks_sent: u64 = 0u64
+    while !net_buf.is_empty() && consumed < max_take {
+        let got_pre = replay_take_frames(mut frame_buf, tap_tx, tap_stats, stop_flag)?
+        last_act = std.sys.Clock.now()
+        blocks_sent += got_pre
+        let room = max_frame_buf.saturating_sub(frame_buf.len())
+        if room == 0u64 {
+            return .Err("BTAP frame exceeded buffer cap")
+        }
+        let want = std.num.min(max_take - consumed, net_buf.len())
+        let take = std.num.min(want, room)
+        let v = net_buf.view_of()
+        frame_buf.push_bytes(v[0..take])
+        net_buf.consume(take)
+        consumed += take
+        let got_post = replay_take_frames(mut frame_buf, tap_tx, tap_stats, stop_flag)?
+        last_act = std.sys.Clock.now()
+        blocks_sent += got_post
+    }
+    .Ok((consumed, blocks_sent))
+}
+
+/// Incrementally pumps chunked HTTP bytes from `net_buf` through `frame_buf` (bounded by
+/// `max_frame_buf`), draining every complete BTAP frame BEFORE pumping more bytes, and refreshes
+/// `last_act` after `tap_tx` waits. Returns `blocks_sent`.
+priv fn replay_drain_chunked_bytes(
+    mut dec: ReplayChunkDecoder,
+    mut net_buf: std.bytes.Bytes,
+    mut frame_buf: std.bytes.Bytes,
+    max_total_bytes: u64,
+    max_frame_buf: u64,
+    tap_tx: std.sync.Sink<Vec<u8>>,
+    tap_stats: evloop.BackpressureStats,
+    stop_flag: evloop.StopFlag,
+    mut last_act: u64,
+) -> std.Result<u64, str> needs { std.sys.Clock } {
+    let blocks_sent: u64 = 0u64
+    while !net_buf.is_empty() && !dec.done {
+        let before_net = net_buf.len()
+        let before_fb = frame_buf.len()
+        dec.pump(mut net_buf, mut frame_buf, max_total_bytes, max_frame_buf)?
+        let got_blocks = replay_take_frames(mut frame_buf, tap_tx, tap_stats, stop_flag)?
+        last_act = std.sys.Clock.now()
+        blocks_sent += got_blocks
+        if frame_buf.len() >= max_frame_buf {
+            return .Err("BTAP frame exceeded buffer cap")
+        }
+        if net_buf.len() == before_net && frame_buf.len() == before_fb {
+            break
+        }
+    }
+    .Ok(blocks_sent)
+}
+
+/// Fetches missing blocks for `hole` via `GET <NODE_URL>/tap?from=<from>&to=<to>` with optional
+/// `X-Send-Key`. Streams and validates every BTAP frame into `tap_tx`. Returns `(blocks_sent, kept_from)`.
+pub fn fetch_hole_from_node(
+    node_url: str,
+    send_key: str,
+    hole: ReplayHole,
+    silence_ns: u64,
+    tap_tx: std.sync.Sink<Vec<u8>>,
+    tap_stats: evloop.BackpressureStats,
+    stop_flag: evloop.StopFlag,
+) -> std.Result<(u64, u64), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let target = replay_parse_node_url(node_url)?
+    let addr = replay_resolve_addr(target.host, target.port)?
+    let fd = replay_connect_interruptible(addr, silence_ns, stop_flag)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => move p,
+        .Err(_) => return .Err("failed opening poller for replay request"),
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    if (try std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Writable),
+    )).is_err() {
+        return .Err("failed registering replay socket for write")
+    }
+
+    let req_path = "${target.base_path}/tap?from=${hole.from}&to=${hole.to}"
+    let headers: Vec<(str, str)> = []
+    if !send_key.is_empty() {
+        headers.push(("X-Send-Key", send_key.clone()))
+    }
+    let wire = http.encode_http_request("GET", target.host, target.port, req_path, headers, [], false)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    replay_write_all_nb(fd, mut poller, mut events, wire.view_of(), silence_ns, stop_flag)?
+
+    if (try std.sys.Poll.modify_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    )).is_err() {
+        return .Err("failed switching replay socket to read")
+    }
+
+    // 1. Read HTTP response headers with silence timeout and strict 16 KiB cap.
+    let net_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let last_act = std.sys.Clock.now()
+    let parsed_head: Option<ReplayResponseHead> = .None
+    while parsed_head is .None {
+        if replay_try_parse_response_head(net_buf.view_of(), LIVE_REPLAY_MAX_CONTENT_LENGTH)? is .Some(h) {
+            parsed_head = .Some(h)
+            break
+        }
+        let room = LIVE_REPLAY_MAX_HTTP_HEADER_BYTES.saturating_sub(net_buf.len())
+        if room == 0u64 {
+            return .Err("HTTP response headers exceed limit")
+        }
+        let want = std.num.min(LIVE_REPLAY_NET_CHUNK_BYTES, room)
+        let got = replay_recv_chunk_nb(fd, mut poller, mut events, mut net_buf, want, mut last_act, silence_ns, stop_flag)?
+        if got == 0u64 {
+            return .Err("unexpected EOF before HTTP response headers")
+        }
+    }
+    let .Some(head) = parsed_head else {
+        return .Err("missing parsed HTTP response head")
+    }
+    net_buf.consume(head.body_start)
+
+    // 2. Stream HTTP body into incremental BTAP frame decoder (never buffering entire multi-block response).
+    let frame_buf = std.bytes.Bytes.with_capacity(8192u64)
+    let blocks_sent: u64 = 0u64
+    let max_frame_buf = tap.MAX_BTAP_FRAME_BYTES + tap.BTAP_HEADER_LEN
+
+    match head.framing {
+        .ContentLength { total } => {
+            let rem = total
+            while rem > 0u64 {
+                if !net_buf.is_empty() {
+                    let (consumed, got_blocks) = replay_drain_plain_bytes(
+                        mut net_buf,
+                        mut frame_buf,
+                        rem,
+                        max_frame_buf,
+                        tap_tx,
+                        tap_stats,
+                        stop_flag,
+                        mut last_act,
+                    )?
+                    rem -= consumed
+                    blocks_sent += got_blocks
+                }
+                if rem == 0u64 {
+                    break
+                }
+                let want = std.num.min(LIVE_REPLAY_NET_CHUNK_BYTES, rem)
+                let got = replay_recv_chunk_nb(fd, mut poller, mut events, mut net_buf, want, mut last_act, silence_ns, stop_flag)?
+                if got == 0u64 {
+                    return .Err("truncated HTTP Content-Length body")
+                }
+            }
+        },
+        .Chunked => {
+            let dec = ReplayChunkDecoder.new()
+            while !dec.done {
+                if !net_buf.is_empty() {
+                    let got_blocks = replay_drain_chunked_bytes(
+                        mut dec,
+                        mut net_buf,
+                        mut frame_buf,
+                        LIVE_REPLAY_MAX_CONTENT_LENGTH,
+                        max_frame_buf,
+                        tap_tx,
+                        tap_stats,
+                        stop_flag,
+                        mut last_act,
+                    )?
+                    blocks_sent += got_blocks
+                }
+                if dec.done {
+                    break
+                }
+                let got = replay_recv_chunk_nb(
+                    fd,
+                    mut poller,
+                    mut events,
+                    mut net_buf,
+                    LIVE_REPLAY_NET_CHUNK_BYTES,
+                    mut last_act,
+                    silence_ns,
+                    stop_flag,
+                )?
+                if got == 0u64 {
+                    return .Err("truncated chunked HTTP body")
+                }
+            }
+        },
+        .CloseDelimited => {
+            let total_seen: u64 = 0u64
+            loop {
+                if !net_buf.is_empty() {
+                    let max_rem = LIVE_REPLAY_MAX_CONTENT_LENGTH.saturating_sub(total_seen)
+                    if net_buf.len() > max_rem {
+                        return .Err("close-delimited HTTP body exceeds replay limit")
+                    }
+                    let (consumed, got_blocks) = replay_drain_plain_bytes(
+                        mut net_buf,
+                        mut frame_buf,
+                        max_rem,
+                        max_frame_buf,
+                        tap_tx,
+                        tap_stats,
+                        stop_flag,
+                        mut last_act,
+                    )?
+                    total_seen += consumed
+                    blocks_sent += got_blocks
+                }
+                let got = replay_recv_chunk_nb(
+                    fd,
+                    mut poller,
+                    mut events,
+                    mut net_buf,
+                    LIVE_REPLAY_NET_CHUNK_BYTES,
+                    mut last_act,
+                    silence_ns,
+                    stop_flag,
+                )?
+                if got == 0u64 {
+                    break
+                }
+            }
+        },
+    }
+
+    if !frame_buf.is_empty() {
+        return .Err("replay HTTP stream ended mid-BTAP frame")
+    }
+    .Ok((blocks_sent, head.kept_from))
+}
+
+// ============================================================================
+// 4. Unrecoverable Holes -> Atomic `<missed_dir>/wanted`
+// ============================================================================
+
+priv fn replay_hole_in_list(holes: [ReplayHole], last_slot: u64) -> bool {
+    for i in 0u64..holes.len() {
+        if holes[i].to == last_slot {
+            return true
+        }
+    }
+    false
+}
+
+priv fn replay_build_wanted_text(
+    st: LiveReplayState,
+    recent_holes: [ReplayHole],
+    older_holes: [ReplayHole],
+) -> (str, Vec<ReplayHole>) {
+    let out = std.bytes.Bytes.new()
+    let graduated: Vec<ReplayHole> = []
+    let has_schedules = !st.leader_cache.schedules.is_empty()
+
+    // Merge older graduated holes + recent holes in ascending order without duplicating `after_slot`.
+    let combined: Vec<(ReplayHole, bool)> = Vec.with_capacity(older_holes.len() + recent_holes.len())
+    for i in 0u64..older_holes.len() {
+        combined.push((older_holes[i], false))
+    }
+    for i in 0u64..recent_holes.len() {
+        let h = recent_holes[i]
+        let dup = false
+        for j in 0u64..combined.len() {
+            if combined[j].0.after_slot == h.after_slot {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            combined.push((h, true))
+        }
+    }
+
+    for i in 0u64..combined.len() {
+        let hole = combined[i].0
+        let is_recent = combined[i].1
+        if hole.to < hole.from || hole.to - hole.from >= LIVE_REPLAY_MOST_WANTED {
+            continue
+        }
+        if is_recent && hole.to >= st.kept_from {
+            if st.asked.get_cloned(hole.to) is .Some(entry) {
+                if entry.tries < LIVE_REPLAY_MOST_TRIES {
+                    continue
+                }
+            } else {
+                // Brand-new hole not yet tried against the node.
+                continue
+            }
+        }
+
+        graduated.push(hole)
+
+        // Omit leaderless `gap` lines until epoch leader schedules are loaded (`dig` discards
+        // gaps without leaders, matching `state/src/tap/replay.rs`).
+        if !has_schedules {
+            continue
+        }
+        let first_turn = hole.from / leaders.NUM_CONSECUTIVE_LEADER_SLOTS
+        let last_turn = hole.after_slot / leaders.NUM_CONSECUTIVE_LEADER_SLOTS
+        let turn_leaders: Vec<(u64, codec.Key)> = []
+        let all_known = true
+        let t = first_turn
+        while t <= last_turn {
+            let tslot = t.saturating_mul(leaders.NUM_CONSECUTIVE_LEADER_SLOTS)
+            match st.leader_cache.leader_at(tslot) {
+                .Some(pk) => turn_leaders.push((tslot, pk)),
+                .None => {
+                    all_known = false
+                    break
+                },
+            }
+            if t == std.u64.MAX {
+                break
+            }
+            t += 1u64
+        }
+        if !all_known {
+            continue
+        }
+        let before_b58 = codec.key_to_base58(hole.before_blockhash)
+        let after_b58 = codec.key_to_base58(hole.after_blockhash)
+        out.push_str("gap ${hole.before_slot} ${before_b58} ${hole.after_slot} ${after_b58}\n")
+        for li in 0u64..turn_leaders.len() {
+            let lslot = turn_leaders[li].0
+            let lpk = codec.key_to_base58(turn_leaders[li].1)
+            out.push_str("leader ${lslot} ${lpk}\n")
+        }
+    }
+
+    let text = match try out.into_str() {
+        .Ok(s) => move s,
+        .Err(_) => "",
+    }
+    (move text, move graduated)
+}
+
+priv fn replay_sync_wanted_file(
+    mut st: LiveReplayState,
+    recent_holes: [ReplayHole],
+    older_holes: [ReplayHole],
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+) needs { std.sys.Fs } {
+    st.leader_cache.refresh(st.state_dir, meta_cell)
+    let (wanted, graduated) = replay_build_wanted_text(st, recent_holes, older_holes)
+    st.persisted_wanted_holes = move graduated
+
+    let unchanged = match st.last_wanted {
+        .Some(prev) => prev == wanted,
+        .None => false,
+    }
+    if unchanged {
+        return
+    }
+
+    let wanted_path = std.path.join(st.missed_dir, "wanted")
+    if st.last_wanted is .None && wanted.is_empty() {
+        // Avoid creating an empty `missed/` folder on a clean server unless `wanted` already exists.
+        let exists = match try std.sys.Fs.exists(wanted_path) {
+            .Ok(b) => b,
+            .Err(_) => false,
+        }
+        if !exists {
+            st.last_wanted = .Some("")
+            return
+        }
+    }
+
+    if (try std.sys.Fs.make_dir_all(st.missed_dir)).is_err() {
+        return
+    }
+    let raw: [u8] = wanted
+    if (try safe.write_atomic_durable(wanted_path, raw)).is_ok() {
+        st.last_wanted = .Some(move wanted)
+    }
+}
+
+// ============================================================================
+// 5. External Drop-In `<missed_dir>/*.btap` Ingestion & Atomic `.taken` Rename
+// ============================================================================
+
+priv fn replay_take_one_btap_file(
+    path: str,
+    quiet_ns: u64,
+    tap_tx: std.sync.Sink<Vec<u8>>,
+    tap_stats: evloop.BackpressureStats,
+    stop_flag: evloop.StopFlag,
+) -> ReplayFileTakeResult needs { std.sys.Fs, std.sys.Clock } {
+    let fd = match try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock) {
+        .Ok(f) => move f,
+        .Err(_) => return .Failed { msg: "unable to open drop-in .btap file" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(s) => s,
+        .Err(_) => return .Failed { msg: "unable to stat drop-in .btap file" },
+    }
+    if !(st.kind is .File) {
+        return .Failed { msg: "drop-in .btap path is not a regular file" }
+    }
+    if st.len > LIVE_REPLAY_MAX_BTAP_FILE_BYTES {
+        return .Failed { msg: "drop-in .btap file exceeds size cap" }
+    }
+
+    if quiet_ns > 0u64 {
+        let now_wall_ns = std.sys.Clock.wall().ns
+        let mtime_ns = st.modified.ns
+        if now_wall_ns >= mtime_ns {
+            let age_ns = (now_wall_ns - mtime_ns).to_u64()
+            if age_ns < quiet_ns {
+                return .NotReady
+            }
+        }
+    }
+
+    // Atomically rename `<stem>.btap` -> `<stem>.taken` before ingesting so it is never ingested
+    // twice (matching `state/src/tap/replay.rs` `path.with_extension("taken")`).
+    let taken_path = if path.len() > 5u64 && path.ends_with(".btap") {
+        let stem = path[0u64..(path.len() - 5u64)].clone()
+        "${stem}.taken"
+    } else {
+        "${path}.taken"
+    }
+    if (try std.sys.Fs.rename(path, taken_path)).is_err() {
+        return .Failed { msg: "unable to rename drop-in .btap file to .taken" }
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(st.len, LIVE_REPLAY_FILE_CHUNK_BYTES))
+    let offset: u64 = 0u64
+    let blocks: u64 = 0u64
+    while offset < st.len {
+        if stop_flag.is_stopped() {
+            return .Failed { msg: "replay stopped during file ingest" }
+        }
+        let want = std.num.min(LIVE_REPLAY_FILE_CHUNK_BYTES, st.len - offset)
+        let n = match try std.sys.Fs.read_at(fd, offset, want, mut buf) {
+            .Ok(got) => got,
+            .Err(_) => return .Failed { msg: "read error while ingesting drop-in .btap file" },
+        }
+        if n == 0u64 {
+            break
+        }
+        offset += n
+        match replay_take_frames(mut buf, tap_tx, tap_stats, stop_flag) {
+            .Ok(got_blocks) => blocks += got_blocks,
+            .Err(msg) => return .Failed { msg },
+        }
+    }
+
+    if !buf.is_empty() {
+        return .Failed { msg: "drop-in .btap file ended mid-BTAP frame" }
+    }
+    .Taken { blocks }
+}
+
+priv fn replay_read_dropin_file(
+    mut st: LiveReplayState,
+    tap_tx: std.sync.Sink<Vec<u8>>,
+    tap_stats: evloop.BackpressureStats,
+    stop_flag: evloop.StopFlag,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if st.missed_dir.is_empty() {
+        return
+    }
+    let .Ok(entries) = try std.sys.Fs.list(st.missed_dir) else { return }
+    let names: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if name.len() > 5u64 && name.ends_with(".btap") {
+            names.push(name.clone())
+        }
+    }
+    if names.is_empty() {
+        return
+    }
+    names.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+
+    for i in 0u64..names.len() {
+        if stop_flag.is_stopped() {
+            return
+        }
+        let full_path = std.path.join(st.missed_dir, names[i])
+        match replay_take_one_btap_file(full_path, st.quiet_ns, tap_tx, tap_stats, stop_flag) {
+            .NotReady => {},
+            .Taken { blocks } => {
+                st.files_taken += 1u64
+                st.frames_sent_total += blocks
+                let _ = st.refused_files.remove(full_path)
+                return
+            },
+            .Failed { .. } => {
+                st.refused_files.insert(move full_path, true)
+            },
+        }
+    }
+}
+
+// ============================================================================
+// 6. One Full Replay Round (`ask_the_node` -> `ask_others` -> `read_dropin`)
+// ============================================================================
+
+/// Executes one complete replay round:
+/// 1. Sub-millisecond RAM scan of `HistoryStore` under `hist_lock`.
+/// 2. Node replay fetches for due holes (up to 6 tries with doubling pauses).
+/// 3. Atomic `<missed_dir>/wanted` maintenance for unrecoverable holes.
+/// 4. Ingestion of one ready `<missed_dir>/*.btap` file renamed atomically to `*.taken`.
+pub fn LiveReplayState.run_round(
+    mut st: LiveReplayState,
+    tap_tx: std.sync.Sink<Vec<u8>>,
+    tap_stats: evloop.BackpressureStats,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    stop_flag: evloop.StopFlag,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stop_flag.is_stopped() {
+        return
+    }
+
+    // Step 1: Brief RAM-only scan under `hist_lock` (zero disk I/O!).
+    let (holes, older_wanted) = hist_lock.with_mutex { h =>
+        let recent = scan_history_holes_ram(h, st.reach_slots)
+        let older = recheck_older_wanted_holes_ram(h, st.persisted_wanted_holes.view_of(), st.reach_slots)
+        (move recent, move older)
+    }
+
+    // Prune `asked` entries for holes that have closed or shifted.
+    let stale_keys: Vec<u64> = []
+    st.asked.for_each { k, _ =>
+        if !replay_hole_in_list(holes.view_of(), k) {
+            stale_keys.push(k)
+        }
+    }
+    for i in 0u64..stale_keys.len() {
+        let _ = st.asked.remove(stale_keys[i])
+    }
+
+    // Step 2: Ask `NODE_URL` for due holes (at most 6 tries with doubling pause).
+    for i in 0u64..holes.len() {
+        if stop_flag.is_stopped() {
+            return
+        }
+        let hole = holes[i]
+        if hole.to < st.kept_from {
+            st.asked.insert(hole.to, ReplayRetryEntry {
+                tries: LIVE_REPLAY_MOST_TRIES,
+                next_try_ns: 0u64,
+            })
+            continue
+        }
+        let now_ns = std.sys.Clock.now()
+        let entry = match st.asked.get_cloned(hole.to) {
+            .Some(e) => e,
+            .None => {
+                // Give live out-of-order blocks one look interval to close on their own.
+                let init_e = ReplayRetryEntry {
+                    tries: 0u32,
+                    next_try_ns: now_ns.saturating_add(st.look_every_ns),
+                }
+                st.asked.insert(hole.to, init_e)
+                init_e
+            },
+        }
+        if entry.tries >= LIVE_REPLAY_MOST_TRIES || now_ns < entry.next_try_ns {
+            continue
+        }
+
+        let next_tries = entry.tries + 1u32
+        match fetch_hole_from_node(
+            st.node_url,
+            st.send_key,
+            hole,
+            st.silence_ns,
+            tap_tx,
+            tap_stats,
+            stop_flag,
+        ) {
+            .Ok((blocks_sent, kept_from)) => {
+                st.node_fetches_ok += 1u64
+                st.frames_sent_total += blocks_sent
+                st.kept_from = kept_from
+            },
+            .Err(_) => {
+                st.node_fetches_err += 1u64
+            },
+        }
+
+        let final_tries = if hole.to < st.kept_from { LIVE_REPLAY_MOST_TRIES } else { next_tries }
+        let shift = if final_tries > 30u32 { 30u32 } else { final_tries }
+        let factor = 1u64 << shift.to_u64()
+        let pause_ns = st.look_every_ns.saturating_mul(factor)
+        let after_ns = std.sys.Clock.now()
+        st.asked.insert(hole.to, ReplayRetryEntry {
+            tries: final_tries,
+            next_try_ns: after_ns.saturating_add(pause_ns),
+        })
+    }
+
+    if stop_flag.is_stopped() {
+        return
+    }
+
+    // Step 3: Record unrecoverable holes atomically in `<missed_dir>/wanted`.
+    replay_sync_wanted_file(mut st, holes.view_of(), older_wanted.view_of(), meta_cell)
+
+    if stop_flag.is_stopped() {
+        return
+    }
+
+    // Step 4: Take one complete external `<missed_dir>/*.btap` file and rename to `.taken`.
+    replay_read_dropin_file(mut st, tap_tx, tap_stats, stop_flag)
+}
+
+// ============================================================================
+// 7. Public OS Thread Entrypoint (`start_live_replay_worker`)
+// ============================================================================
+
+priv linear struct LiveReplayArg {
+    cfg: ServerConfig
+    tap_tx: std.sync.Sink<Vec<u8>>
+    tap_stats: evloop.BackpressureStats
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>
+    meta_cell: evloop.PublishedCell<LiveMetaView>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_live_replay_arg(move arg: LiveReplayArg) {
+    let LiveReplayArg { cfg: _, tap_tx, tap_stats, hist_lock, meta_cell, stop_flag } = move arg
+    tap_tx.release()
+    tap_stats.release()
+    std.sync.Shared.release_mutex(move hist_lock)
+    meta_cell.release()
+    stop_flag.release()
+}
+
+priv fn live_replay_worker_entry(
+    move arg: LiveReplayArg,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let LiveReplayArg { cfg, tap_tx, tap_stats, hist_lock, meta_cell, stop_flag } = move arg
+    defer tap_tx.release()
+    defer tap_stats.release()
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer meta_cell.release()
+    defer stop_flag.release()
+
+    let st = LiveReplayState.new(cfg)
+    loop {
+        replay_sleep_interruptible(st.look_every_ns, stop_flag)
+        if stop_flag.is_stopped() {
+            break
+        }
+        st.run_round(tap_tx, tap_stats, hist_lock, meta_cell, stop_flag)
+    }
+    st.frames_sent_total
+}
+
+/// Spawns the dedicated `"tap-replay"` OS thread that detects canonical history holes in the
+/// last 6,000 slots, replays missed blocks from `NODE_URL`, maintains `<missed_dir>/wanted`,
+/// and ingests drop-in `<missed_dir>/*.btap` files. Exits cleanly within `<= 1 s` on `stop_flag`.
+pub fn start_live_replay_worker(
+    cfg: ServerConfig,
+    tap_tx: std.sync.Sink<Vec<u8>>,
+    tap_stats: evloop.BackpressureStats,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads } {
+    let arg = LiveReplayArg {
+        cfg: cfg.duplicate(),
+        tap_tx: tap_tx.share(),
+        tap_stats: tap_stats.share(),
+        hist_lock: hist_lock.share(),
+        meta_cell: meta_cell.share(),
+        stop_flag: stop_flag.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("tap-replay"), stack_bytes: .None },
+        live_replay_worker_entry,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            release_live_replay_arg(move ret)
+            .None
+        },
+    }
+}

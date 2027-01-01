@@ -1,0 +1,784 @@
+/// Independent adversarial review & end-to-end integration tests for `pkg/snapshot`.
+/// Exercises real `accounts.AccountStore` + `index.IndexStore` full snapshot loads, incremental layers,
+/// disk reopen durability, full-snapshot reload replacement, and hostile AppendVec / tar / zstd / peer attacks.
+namespace snapshot
+
+priv fn rev_key(tag: u8, id: u8) -> codec.Key {
+    let bytes: [u8; 32] = [0u8; 32]
+    bytes[0] = tag
+    bytes[1] = id
+    bytes[2] = tag ^ 0x3cu8
+    bytes[31] = std.u8.wrapping_add(tag, id) ^ 0xa5u8
+    codec.Key { bytes }
+}
+
+priv fn rev_make_spl_token_data(
+    mint: codec.Key,
+    owner: codec.Key,
+    amount: u64,
+    delegate: Option<codec.Key>,
+    delegated_amount: u64,
+    is_token_2022: bool,
+) -> Vec<u8> {
+    let space: u64 = if is_token_2022 { 170 } else { 165 }
+    let data: Vec<u8> = Vec.filled<u8>(space, 0u8)
+    for i in 0..32 { data[i] = mint.bytes[i] }
+    for i in 0..32 { data[32 + i] = owner.bytes[i] }
+    let amt_dst = data.slice_mut(64, 72)
+    std.bytes.store_u64_le_slice(mut amt_dst, 0, amount)
+    if delegate is .Some(del) {
+        let dopt = data.slice_mut(72, 76)
+        std.bytes.store_u32_le_slice(mut dopt, 0, 1u32)
+        for i in 0..32 { data[76 + i] = del.bytes[i] }
+        let damt = data.slice_mut(121, 129)
+        std.bytes.store_u64_le_slice(mut damt, 0, delegated_amount)
+    }
+    data[108] = 1u8 // AccountState::Initialized
+    if is_token_2022 {
+        data[165] = 2u8 // AccountType::Account
+    }
+    move data
+}
+
+priv fn rev_make_stake_data(staker: codec.Key, withdrawer: codec.Key, voter: codec.Key, stake_lamports: u64) -> Vec<u8> {
+    let data: Vec<u8> = Vec.filled<u8>(200, 0u8)
+    let disc = data.slice_mut(0, 4)
+    std.bytes.store_u32_le_slice(mut disc, 0, 2u32) // StakeStateV2::Stake
+    for i in 0..32 { data[12 + i] = staker.bytes[i] }
+    for i in 0..32 { data[44 + i] = withdrawer.bytes[i] }
+    for i in 0..32 { data[124 + i] = voter.bytes[i] }
+    let sdst = data.slice_mut(156, 164)
+    std.bytes.store_u64_le_slice(mut sdst, 0, stake_lamports)
+    move data
+}
+
+priv fn rev_make_rent_sysvar_data(lamports_per_byte: u64, times: f64, burn_percent: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(17)
+    out.push_u64_le(lamports_per_byte)
+    out.push_u64_le(times.to_bits())
+    out.push_byte(burn_percent)
+    out.into_vec()
+}
+
+priv fn rev_make_clock_sysvar_data(slot: u64, epoch_start_ts: i64, epoch: u64, leader_epoch: u64, unix_ts: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_u64_le(slot)
+    out.push_u64_le(epoch_start_ts.cast_unsigned())
+    out.push_u64_le(epoch)
+    out.push_u64_le(leader_epoch)
+    out.push_u64_le(unix_ts.cast_unsigned())
+    out.into_vec()
+}
+
+/// Crafts a raw 512-byte USTAR header with arbitrary path, entry_type, and declared size (for hostile tar tests).
+priv fn rev_build_raw_tar_header(path: str, entry_type: u8, declared_size: u64) -> Vec<u8> {
+    let blk: Vec<u8> = Vec.filled<u8>(512, 0u8)
+    let pbytes = std.bytes.of_str(path)
+    let plen = if pbytes.len() > 100 { 100 } else { pbytes.len() }
+    for i in 0..plen { blk[i] = pbytes[i] }
+
+    // mode "0000644\0" at 100..108
+    let mode = b"0000644"
+    for i in 0..7 { blk[100 + i] = mode[i] }
+    // uid / gid "0000000\0"
+    for i in 0..7 { blk[108 + i] = '0'; blk[116 + i] = '0' }
+
+    // octal size (11 digits + NUL) at 124..136
+    let rem = declared_size
+    for k in 0..11 {
+        let digit = (rem & 7u64).to_u8()
+        blk[134 - k] = '0' + digit
+        rem = rem >> 3u64
+    }
+    blk[135] = 0u8
+
+    // mtime "00000000000\0" at 136..148
+    for i in 0..11 { blk[136 + i] = '0' }
+    // checksum placeholder spaces at 148..156
+    for i in 0..8 { blk[148 + i] = ' ' }
+    // typeflag at 156
+    blk[156] = entry_type
+    // USTAR magic "ustar\0" + "00" at 257..265
+    let magic = b"ustar"
+    for i in 0..5 { blk[257 + i] = magic[i] }
+    blk[262] = 0u8
+    blk[263] = '0'
+    blk[264] = '0'
+
+    // Compute unsigned header checksum
+    let sum: u64 = 0
+    for i in 0..512 { sum += blk[i].to_u64() }
+    let c = sum
+    for k in 0..6 {
+        blk[153 - k] = '0' + (c & 7u64).to_u8()
+        c = c >> 3u64
+    }
+    blk[154] = 0u8
+    blk[155] = ' '
+    move blk
+}
+
+priv fn rev_assert_account_eq(
+    got_opt: Option<codec.StoredAccount>,
+    lamports: u64,
+    owner: codec.Key,
+    executable: bool,
+    rent_epoch: u64,
+    data: [u8],
+) {
+    let .Some(got) = got_opt else { assert false; return }
+    assert got.lamports == lamports
+    assert got.owner == owner
+    assert got.executable == executable
+    assert got.rent_epoch == rent_epoch
+    assert std.bytes.eq(got.data.view_of(), data)
+}
+
+test "E2E full snapshot + incremental layer + reopen + full reload against real AccountStore & IndexStore" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("snap-e2e-")?
+        defer tmp.close_quiet()
+
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+        let full_slot: u64 = 510_000_000
+        let layer_slot: u64 = 510_000_300
+
+        // Identities for realistic Solana accounts across System, SPL Token, Token-2022, Stake, Vote, Sysvars
+        let wallet_alice = rev_key(0x10, 1)
+        let wallet_bob = rev_key(0x20, 2)
+        let delegate_key = rev_key(0x25, 3)
+        let mint_usdc = rev_key(0x30, 1)
+        let mint_t22 = rev_key(0x31, 2)
+        let ata_spl_alice = rev_key(0x40, 1)
+        let ata_spl_bob = rev_key(0x41, 2)
+        let ata_spl_zero = rev_key(0x42, 3)
+        let ata_t22_alice = rev_key(0x50, 1)
+        let ata_t22_bob = rev_key(0x51, 2)
+        let stake_1 = rev_key(0x60, 1)
+        let stake_2 = rev_key(0x61, 2)
+        let staker_auth = rev_key(0x62, 1)
+        let withdrawer_auth = rev_key(0x63, 1)
+        let vote_1 = rev_key(0x70, 1)
+        let closed_tombstone = rev_key(0xee, 9)
+
+        let d_sys_prog = std.bytes.of_str("system_program")
+        let d_spl_alice = rev_make_spl_token_data(mint_usdc, wallet_alice, 1_250_000, .Some(delegate_key), 250_000, false)
+        let d_spl_bob = rev_make_spl_token_data(mint_usdc, wallet_bob, 500_000, .None, 0, false)
+        let d_spl_zero = rev_make_spl_token_data(mint_usdc, wallet_bob, 0, .None, 0, false)
+        let d_t22_alice = rev_make_spl_token_data(mint_usdc, wallet_alice, 2_000_000, .None, 0, true)
+        let d_t22_bob = rev_make_spl_token_data(mint_t22, wallet_bob, 750_000, .None, 0, true)
+        let d_stake_1 = rev_make_stake_data(staker_auth, withdrawer_auth, vote_1, 50_000_000_000)
+        let d_stake_2 = rev_make_stake_data(wallet_bob, wallet_bob, vote_1, 10_000_000_000)
+        let d_vote_1: Vec<u8> = Vec.filled<u8>(64, 0x33u8)
+        let d_rent = rev_make_rent_sysvar_data(3_480, 2.0, 50u8)
+        let d_clock = rev_make_clock_sysvar_data(full_slot, 1_790_000_000i64, 1_180, 1_181, 1_790_050_000i64)
+
+        let specs: Vec<TestAcctSpec> = []
+        specs.push(TestAcctSpec { key: codec.SYSTEM_PROGRAM_ID, lamports: 1, owner: codec.NATIVE_LOADER, executable: true, rent_epoch: std.u64.MAX, data: d_sys_prog.clone() })
+        specs.push(TestAcctSpec { key: wallet_alice, lamports: 5_000_000_000, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: [] })
+        specs.push(TestAcctSpec { key: wallet_bob, lamports: 2_500_000_000, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: [] })
+        specs.push(TestAcctSpec { key: ata_spl_alice, lamports: 2_039_280, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: d_spl_alice.clone() })
+        specs.push(TestAcctSpec { key: ata_spl_bob, lamports: 2_039_280, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: d_spl_bob.clone() })
+        specs.push(TestAcctSpec { key: ata_spl_zero, lamports: 2_039_280, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: d_spl_zero.clone() })
+        specs.push(TestAcctSpec { key: ata_t22_alice, lamports: 2_157_600, owner: codec.TOKEN_2022_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: d_t22_alice.clone() })
+        specs.push(TestAcctSpec { key: ata_t22_bob, lamports: 2_157_600, owner: codec.TOKEN_2022_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: d_t22_bob.clone() })
+        specs.push(TestAcctSpec { key: stake_1, lamports: 50_002_282_880, owner: codec.STAKE_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: d_stake_1.clone() })
+        specs.push(TestAcctSpec { key: stake_2, lamports: 10_002_282_880, owner: codec.STAKE_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: d_stake_2.clone() })
+        specs.push(TestAcctSpec { key: vote_1, lamports: 26_858_640, owner: codec.VOTE_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: d_vote_1.clone() })
+        specs.push(TestAcctSpec { key: codec.SYSVAR_RENT_ID, lamports: 1_009_200, owner: codec.SYSVAR_OWNER_ID, executable: false, rent_epoch: std.u64.MAX, data: d_rent.clone() })
+        specs.push(TestAcctSpec { key: codec.SYSVAR_CLOCK_ID, lamports: 1_169_280, owner: codec.SYSVAR_OWNER_ID, executable: false, rent_epoch: std.u64.MAX, data: d_clock.clone() })
+
+        let (full_lt, full_cap) = compute_specs_lthash_and_cap(specs.view_of())
+        let full_manifest = make_manifest_bytes(full_slot, full_cap, .Some(hash.LtHash { limbs: full_lt.limbs }), true)
+
+        // Put newer label accounts/510000000.1 BEFORE older label accounts/509999900.9 in tar!
+        let av_hi = std.bytes.Bytes.with_capacity(8192)
+        for i in 0..specs.len() {
+            let a = specs[i]
+            av_hi.push_bytes(encode_appendvec_record(1, a.key, a.lamports, 0, a.owner, a.executable, [0u8; 32], a.data.view_of()).view_of())
+        }
+        // Closed tombstone at high label must cancel older live record!
+        av_hi.push_bytes(encode_appendvec_record(1, closed_tombstone, 0, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+
+        let av_lo = std.bytes.Bytes.with_capacity(2048)
+        // Older label has stale balance for wallet_alice (wv=9999!) and live record for closed_tombstone
+        av_lo.push_bytes(encode_appendvec_record(9999, wallet_alice, 999, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"stale").view_of())
+        av_lo.push_bytes(encode_appendvec_record(9999, closed_tombstone, 777_777, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"should-be-dead").view_of())
+
+        let av_files: Vec<(str, Vec<u8>)> = []
+        av_files.push(("accounts/510000000.1", av_hi.into_vec()))
+        av_files.push(("accounts/509999900.9", av_lo.into_vec()))
+        let full_tar = build_snapshot_tar(full_slot, full_manifest.view_of(), .None, av_files.view_of())
+        let full_zst = pack.zstd_compress(full_tar.view_of(), 1)?
+
+        // === MILESTONE 1: Load full snapshot into REAL AccountStore + REAL IndexStore ===
+        let store = accounts.AccountStore.open(acct_dir)?
+        let idx = index.IndexStore.open(idx_dir)?
+        let report = load_full_snapshot_bytes(full_zst.view_of(), mut store, mut idx)?
+
+        assert report.slot == full_slot
+        assert report.base_slot.is_none()
+        assert report.accounts_loaded == 13
+        assert report.lthash == full_lt
+        assert store.exact_slot() == full_slot
+        assert store.lthash() == full_lt
+        assert store.verify_full_lthash()? == report.lthash
+
+        // Verify EVERY account reads back byte-for-byte via store.get, and closed tombstone is absent!
+        for i in 0..specs.len() {
+            let a = specs[i]
+            rev_assert_account_eq(store.get(a.key)?, a.lamports, a.owner, a.executable, std.u64.MAX, a.data.view_of())
+        }
+        assert store.get(closed_tombstone)?.is_none()
+
+        // Verify SysvarRent parses dynamically!
+        let .Some(rent_acct) = store.get(codec.SYSVAR_RENT_ID)? else { assert false; return }
+        let .Some(parsed_rent) = codec.parse_rent_sysvar(rent_acct.data.view_of()) else { assert false; return }
+        assert parsed_rent.lamports_per_byte == 3_480
+        assert parsed_rent.minimum_balance(0) == 890_880
+
+        // Verify EVERY secondary index matches IMMEDIATELY!
+        // 1. tokens_by_owner (both SPL Token & Token-2022, plus mint & program filters)
+        let alice_tokens = idx.tokens_by_owner(store, wallet_alice, .None, .None)?
+        assert alice_tokens.len() == 2
+        let alice_spl = idx.tokens_by_owner(store, wallet_alice, .None, .Some(codec.SPL_TOKEN_PROGRAM_ID))?
+        assert alice_spl.len() == 1 && alice_spl[0].0 == ata_spl_alice
+        let alice_t22 = idx.tokens_by_owner(store, wallet_alice, .None, .Some(codec.TOKEN_2022_PROGRAM_ID))?
+        assert alice_t22.len() == 1 && alice_t22[0].0 == ata_t22_alice
+        let bob_usdc = idx.tokens_by_owner(store, wallet_bob, .Some(mint_usdc), .None)?
+        assert bob_usdc.len() == 2
+
+        // 2. tokens_by_delegate
+        let del_tokens = idx.tokens_by_delegate(store, delegate_key, .None, .None)?
+        assert del_tokens.len() == 1 && del_tokens[0].0 == ata_spl_alice
+
+        // 3. holders_by_mint (strict descending amount order across SPL + Token-2022 + 0-amount!)
+        let usdc_holders = idx.holders_by_mint(store, mint_usdc, 10)?
+        assert usdc_holders.len() == 4
+        assert usdc_holders[0].0 == ata_t22_alice && usdc_holders[0].1 == 2_000_000
+        assert usdc_holders[1].0 == ata_spl_alice && usdc_holders[1].1 == 1_250_000
+        assert usdc_holders[2].0 == ata_spl_bob && usdc_holders[2].1 == 500_000
+        assert usdc_holders[3].0 == ata_spl_zero && usdc_holders[3].1 == 0
+
+        let t22_holders = idx.holders_by_mint(store, mint_t22, 10)?
+        assert t22_holders.len() == 1 && t22_holders[0].0 == ata_t22_bob && t22_holders[0].1 == 750_000
+
+        // 4. program_accounts (Stake, Stake fixed-offset field filter, Vote, Sysvars)
+        let (stake_all, _) = idx.program_accounts(store, index.ProgramQuery {
+            program: codec.STAKE_PROGRAM_ID,
+            filters: [],
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .None,
+        })?
+        assert stake_all.len() == 2
+
+        let staker_bytes: Vec<u8> = std.slice.to_vec(staker_auth.bytes[0..32])
+        let (stake_by_staker, _) = idx.program_accounts(store, index.ProgramQuery {
+            program: codec.STAKE_PROGRAM_ID,
+            filters: [index.AccountFilter.Memcmp { offset: 12, bytes: move staker_bytes }],
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .None,
+        })?
+        assert stake_by_staker.len() == 1 && stake_by_staker[0].0 == stake_1
+
+        let (vote_all, _) = idx.program_accounts(store, index.ProgramQuery {
+            program: codec.VOTE_PROGRAM_ID,
+            filters: [],
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .None,
+        })?
+        assert vote_all.len() == 1 && vote_all[0].0 == vote_1
+
+        let (sysvar_all, _) = idx.program_accounts(store, index.ProgramQuery {
+            program: codec.SYSVAR_OWNER_ID,
+            filters: [],
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .None,
+        })?
+        assert sysvar_all.len() == 2
+
+        // 5. Supply matches manifest capitalization!
+        let supply = idx.compute_supply(store)?
+        assert supply.total == full_cap
+
+        // === REOPEN FROM DISK IMMEDIATELY AFTER FULL SNAPSHOT LOAD (Bug S1 regression!) ===
+        let store2 = accounts.AccountStore.open(acct_dir)?
+        let idx2 = index.IndexStore.open(idx_dir)?
+        assert store2.exact_slot() == full_slot
+        assert store2.verify_full_lthash()? == report.lthash
+        assert idx2.slot == full_slot
+        assert idx2.tokens_by_owner(store2, wallet_alice, .None, .None)?.len() == 2
+        assert idx2.holders_by_mint(store2, mint_usdc, 10)?.len() == 4
+        assert idx2.program_accounts(store2, index.ProgramQuery {
+            program: codec.STAKE_PROGRAM_ID, filters: [], limit: .None, pagination_key: .None, changed_since_slot: .None,
+        })?.0.len() == 2
+
+        // === MILESTONE 2: Incremental Snapshot Layer (updates + new accounts + 0-lamport closes) ===
+        let wallet_charlie = rev_key(0x28, 8)
+        let ata_t22_charlie = rev_key(0x58, 8)
+        let d_spl_alice_new = rev_make_spl_token_data(mint_usdc, wallet_alice, 3_500_000, .None, 0, false)
+        let d_t22_charlie = rev_make_spl_token_data(mint_usdc, wallet_charlie, 4_000_000, .None, 0, true)
+        let d_clock_new = rev_make_clock_sysvar_data(layer_slot, 1_790_000_000i64, 1_180, 1_181, 1_790_050_120i64)
+
+        // Compute exact post-layer full bank LtHash:
+        // - updated: ata_spl_alice, SYSVAR_CLOCK_ID
+        // - created: wallet_charlie, ata_t22_charlie
+        // - closed:  ata_spl_bob, wallet_bob
+        let post_lt = hash.LtHash { limbs: full_lt.limbs }
+        post_lt.sub_account(ata_spl_alice.bytes, codec.SPL_TOKEN_PROGRAM_ID.bytes, 2_039_280, false, d_spl_alice.view_of())
+        post_lt.add_account(ata_spl_alice.bytes, codec.SPL_TOKEN_PROGRAM_ID.bytes, 2_039_280, false, d_spl_alice_new.view_of())
+        post_lt.sub_account(codec.SYSVAR_CLOCK_ID.bytes, codec.SYSVAR_OWNER_ID.bytes, 1_169_280, false, d_clock.view_of())
+        post_lt.add_account(codec.SYSVAR_CLOCK_ID.bytes, codec.SYSVAR_OWNER_ID.bytes, 1_169_280, false, d_clock_new.view_of())
+        post_lt.sub_account(ata_spl_bob.bytes, codec.SPL_TOKEN_PROGRAM_ID.bytes, 2_039_280, false, d_spl_bob.view_of())
+        post_lt.sub_account(wallet_bob.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 2_500_000_000, false, [])
+        post_lt.add_account(wallet_charlie.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 900_000_000, false, [])
+        post_lt.add_account(ata_t22_charlie.bytes, codec.TOKEN_2022_PROGRAM_ID.bytes, 2_157_600, false, d_t22_charlie.view_of())
+
+        let post_cap = full_cap - 2_039_280 - 2_500_000_000 + 900_000_000 + 2_157_600
+        let inc_manifest = make_manifest_bytes(layer_slot, post_cap, .Some(hash.LtHash { limbs: post_lt.limbs }), false)
+
+        let av_inc = std.bytes.Bytes.with_capacity(4096)
+        av_inc.push_bytes(encode_appendvec_record(10, ata_spl_alice, 2_039_280, 0, codec.SPL_TOKEN_PROGRAM_ID, false, [0u8; 32], d_spl_alice_new.view_of()).view_of())
+        av_inc.push_bytes(encode_appendvec_record(11, codec.SYSVAR_CLOCK_ID, 1_169_280, 0, codec.SYSVAR_OWNER_ID, false, [0u8; 32], d_clock_new.view_of()).view_of())
+        av_inc.push_bytes(encode_appendvec_record(12, ata_spl_bob, 0, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+        av_inc.push_bytes(encode_appendvec_record(13, wallet_bob, 0, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+        av_inc.push_bytes(encode_appendvec_record(14, wallet_charlie, 900_000_000, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+        av_inc.push_bytes(encode_appendvec_record(15, ata_t22_charlie, 2_157_600, 0, codec.TOKEN_2022_PROGRAM_ID, false, [0u8; 32], d_t22_charlie.view_of()).view_of())
+
+        let inc_files: Vec<(str, Vec<u8>)> = []
+        inc_files.push(("accounts/510000300.0", av_inc.into_vec()))
+        let inc_tar = build_snapshot_tar(layer_slot, inc_manifest.view_of(), .None, inc_files.view_of())
+        let inc_zst = pack.zstd_compress(inc_tar.view_of(), 1)?
+
+        let (batch, parsed_inc_manifest) = load_incremental_layer_bytes(inc_zst.view_of(), full_slot)?
+        assert parsed_inc_manifest.slot == layer_slot
+        assert batch.changes.len() == 6
+
+        // Capture old rows for index delta BEFORE applying layer to AccountStore!
+        let old_idx_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        let new_idx_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        for i in 0..batch.changes.len() {
+            let k = batch.changes[i].key
+            old_idx_rows.push((k, store2.get(k)?))
+            let new_clone: Option<codec.StoredAccount> = match batch.changes[i].account {
+                .Some(a) => .Some(codec.StoredAccount {
+                    lamports: a.lamports, owner: a.owner, executable: a.executable,
+                    rent_epoch: a.rent_epoch, data: a.data.clone(),
+                })
+                .None => .None
+            }
+            new_idx_rows.push((k, move new_clone))
+        }
+
+        let apply_rep = store2.apply_layer(batch)?
+        assert apply_rep.slot == layer_slot
+        assert apply_rep.changed_count == 4 // 2 updated + 2 newly created
+        assert apply_rep.closed_count == 2  // ata_spl_bob + wallet_bob
+        assert std.bytes.eq(apply_rep.lthash_checksum, post_lt.checksum())
+        assert store2.verify_full_lthash()? == post_lt
+
+        idx2.apply_changes(layer_slot, old_idx_rows, new_idx_rows)?
+        idx2.set_total_supply(post_cap)
+        idx2.save()?
+
+        // === REOPEN BOTH STORES FROM DISK AFTER INCREMENTAL LAYER -> ZERO DATA LOSS ===
+        let store3 = accounts.AccountStore.open(acct_dir)?
+        let idx3 = index.IndexStore.open(idx_dir)?
+        assert store3.exact_slot() == layer_slot
+        assert store3.verify_full_lthash()? == post_lt
+        assert store3.get(ata_spl_bob)?.is_none()
+        assert store3.get(wallet_bob)?.is_none()
+        rev_assert_account_eq(store3.get(wallet_charlie)?, 900_000_000, codec.SYSTEM_PROGRAM_ID, false, std.u64.MAX, [])
+        rev_assert_account_eq(store3.get(ata_spl_alice)?, 2_039_280, codec.SPL_TOKEN_PROGRAM_ID, false, std.u64.MAX, d_spl_alice_new.view_of())
+        rev_assert_account_eq(store3.get(codec.SYSVAR_CLOCK_ID)?, 1_169_280, codec.SYSVAR_OWNER_ID, false, std.u64.MAX, d_clock_new.view_of())
+
+        // Verify updated mint holders ranking after reopen: charlie(4M) > alice_spl(3.5M) > alice_t22(2M) > bob_zero(0); ata_spl_bob GONE!
+        let usdc_post = idx3.holders_by_mint(store3, mint_usdc, 10)?
+        assert usdc_post.len() == 4
+        assert usdc_post[0].0 == ata_t22_charlie && usdc_post[0].1 == 4_000_000
+        assert usdc_post[1].0 == ata_spl_alice && usdc_post[1].1 == 3_500_000
+        assert usdc_post[2].0 == ata_t22_alice && usdc_post[2].1 == 2_000_000
+        assert usdc_post[3].0 == ata_spl_zero && usdc_post[3].1 == 0
+        // Delegate was removed from ata_spl_alice in layer -> delegate list is now empty!
+        assert idx3.tokens_by_delegate(store3, delegate_key, .None, .None)?.is_empty()
+
+        // === Tampered 1-lamport swap incremental layer MUST fail LtHashMismatch & mutate nothing ===
+        let bad_slot = layer_slot + 300
+        let av_swap = std.bytes.Bytes.with_capacity(1024)
+        av_swap.push_bytes(encode_appendvec_record(20, wallet_alice, 5_000_000_001, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+        av_swap.push_bytes(encode_appendvec_record(21, wallet_charlie, 899_999_999, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+        let bad_manifest = make_manifest_bytes(bad_slot, post_cap, .Some(hash.LtHash { limbs: post_lt.limbs }), false)
+        let bad_files: Vec<(str, Vec<u8>)> = []
+        bad_files.push(("accounts/510000600.0", av_swap.into_vec()))
+        let bad_inc_zst = pack.zstd_compress(build_snapshot_tar(bad_slot, bad_manifest.view_of(), .None, bad_files.view_of()).view_of(), 1)?
+        let (bad_batch, _) = load_incremental_layer_bytes(bad_inc_zst.view_of(), full_slot)?
+        assert (try store3.apply_layer(bad_batch)) is .Err(.LtHashMismatch { .. })
+        assert store3.exact_slot() == layer_slot
+        assert store3.verify_full_lthash()? == post_lt
+
+        // === Full Snapshot Reload Over Non-Empty AccountStore & IndexStore (Bug S1 ghost/double-count regression!) ===
+        let reload_slot: u64 = 510_100_000
+        let reload_specs: Vec<TestAcctSpec> = []
+        reload_specs.push(TestAcctSpec { key: ata_spl_alice, lamports: 2_039_280, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: d_spl_alice_new.clone() })
+        let (rel_lt, rel_cap) = compute_specs_lthash_and_cap(reload_specs.view_of())
+        let rel_manifest = make_manifest_bytes(reload_slot, rel_cap, .Some(hash.LtHash { limbs: rel_lt.limbs }), false)
+        let av_rel = encode_appendvec_record(1, ata_spl_alice, 2_039_280, 0, codec.SPL_TOKEN_PROGRAM_ID, false, [0u8; 32], d_spl_alice_new.view_of())
+        let rel_files: Vec<(str, Vec<u8>)> = []
+        rel_files.push(("accounts/510100000.0", move av_rel))
+        let rel_zst = pack.zstd_compress(build_snapshot_tar(reload_slot, rel_manifest.view_of(), .None, rel_files.view_of()).view_of(), 1)?
+
+        let rel_rep = load_full_snapshot_bytes(rel_zst.view_of(), mut store3, mut idx3)?
+        assert rel_rep.accounts_loaded == 1
+        assert store3.verify_full_lthash()? == rel_lt
+        assert store3.get(wallet_charlie)?.is_none()
+        // All previously indexed accounts absent from reload MUST be gone from idx3 (no ghosts!), and survive reopen!
+        assert idx3.holders_by_mint(store3, mint_usdc, 10)?.len() == 1
+        assert idx3.program_accounts(store3, index.ProgramQuery {
+            program: codec.STAKE_PROGRAM_ID, filters: [], limit: .None, pagination_key: .None, changed_since_slot: .None,
+        })?.0.is_empty()
+
+        let store4 = accounts.AccountStore.open(acct_dir)?
+        let idx4 = index.IndexStore.open(idx_dir)?
+        assert store4.verify_full_lthash()? == rel_lt
+        assert idx4.holders_by_mint(store4, mint_usdc, 10)?.len() == 1
+        assert idx4.tokens_by_owner(store4, wallet_alice, .None, .None)?.len() == 1
+    }
+}
+
+test "hostile AppendVec attacks (u64::MAX, 10_485_761, executable=2/255, truncated headers, align_up_8 u64::MAX)" {
+    // 1. Direct overflow guards on align_up_8 and calculate_stored_size (must never trap!)
+    assert align_up_8(std.u64.MAX) == 0xffff_ffff_ffff_fff8u64
+    assert align_up_8(std.u64.MAX - 6) == 0xffff_ffff_ffff_fff8u64
+    assert calculate_stored_size(std.u64.MAX) == 0xffff_ffff_ffff_fff8u64
+    assert calculate_stored_size(std.u64.MAX - 100) == 0xffff_ffff_ffff_fff8u64
+
+    let slot: u64 = 600_000
+    let manifest = make_manifest_bytes(slot, 0, .None, false)
+
+    // Helper: wrap hostile AppendVec bytes inside a tar+zstd archive and verify rejection!
+    // Attack A: data_len = u64::MAX
+    let hdr_max: Vec<u8> = Vec.filled<u8>(STORE_META_OVERHEAD, 0u8)
+    let dst_max = hdr_max.slice_mut(8, 16)
+    std.bytes.store_u64_le_slice(mut dst_max, 0, std.u64.MAX)
+    hdr_max[16] = 0x11u8
+    let (recs_max, rep_max) = parse_appendvec(hdr_max.view_of())?
+    assert recs_max.is_empty() && rep_max.stopped_at_invalid_record
+    assert (try parse_appendvec_strict(hdr_max.view_of())) is .Err(.BadAppendVec { .. })
+    let files_max: Vec<(str, Vec<u8>)> = [("accounts/600000.0", move hdr_max)]
+    let zst_max = pack.zstd_compress(build_snapshot_tar(slot, manifest.view_of(), .None, files_max.view_of()).view_of(), 1)?
+    assert (try extract_full_snapshot_accounts(zst_max.view_of())) is .Err(.BadAppendVec { .. })
+
+    // Attack B: data_len = 10_485_761 (> 10 MiB)
+    let hdr_big: Vec<u8> = Vec.filled<u8>(STORE_META_OVERHEAD, 0u8)
+    let dst_big = hdr_big.slice_mut(8, 16)
+    std.bytes.store_u64_le_slice(mut dst_big, 0, 10_485_761u64)
+    hdr_big[16] = 0x22u8
+    assert (try parse_appendvec_strict(hdr_big.view_of())) is .Err(.BadAppendVec { .. })
+    let files_big: Vec<(str, Vec<u8>)> = [("accounts/600000.0", move hdr_big)]
+    let zst_big = pack.zstd_compress(build_snapshot_tar(slot, manifest.view_of(), .None, files_big.view_of()).view_of(), 1)?
+    assert (try extract_full_snapshot_accounts(zst_big.view_of())) is .Err(.BadAppendVec { .. })
+
+    // Attack C: executable = 2 and executable = 255
+    let exec_vals: [u8; 2] = [2u8, 255u8]
+    for ei in 0..2 {
+        let hdr_ex: Vec<u8> = Vec.filled<u8>(STORE_META_OVERHEAD, 0u8)
+        hdr_ex[16] = 0x33u8
+        hdr_ex[96] = exec_vals[ei]
+        assert (try parse_appendvec_strict(hdr_ex.view_of())) is .Err(.BadAppendVec { .. })
+        let files_ex: Vec<(str, Vec<u8>)> = [("accounts/600000.0", move hdr_ex)]
+        let zst_ex = pack.zstd_compress(build_snapshot_tar(slot, manifest.view_of(), .None, files_ex.view_of()).view_of(), 1)?
+        assert (try load_incremental_layer_bytes(zst_ex.view_of(), 599_000)) is .Err(.BadAppendVec { .. })
+    }
+
+    // Attack D: Truncated non-zero headers (1 byte and 135 bytes)
+    let trunc_lens: [u64; 2] = [1, 135]
+    for ti in 0..2 {
+        let tbuf: Vec<u8> = Vec.filled<u8>(trunc_lens[ti], 0x7au8)
+        let (tr, trep) = parse_appendvec(tbuf.view_of())?
+        assert tr.is_empty() && trep.stopped_at_invalid_record
+        assert (try parse_appendvec_strict(tbuf.view_of())) is .Err(.BadAppendVec { .. })
+        let files_t: Vec<(str, Vec<u8>)> = [("accounts/600000.0", move tbuf)]
+        let zst_t = pack.zstd_compress(build_snapshot_tar(slot, manifest.view_of(), .None, files_t.view_of()).view_of(), 1)?
+        assert (try extract_full_snapshot_accounts(zst_t.view_of())) is .Err(.BadAppendVec { .. })
+    }
+}
+
+test "reversed AppendVec labels, fake filename hash, 1-lamport swap in pick, and u64 lamport wrap-around" {
+    let slot: u64 = 700_000
+    let k1 = rev_key(0x81, 1)
+    let k2 = rev_key(0x82, 2)
+    let k3 = rev_key(0x83, 3)
+
+    // 1. Reversed AppendVec labels in BOTH full and incremental archives:
+    // accounts/900.1 (read FIRST, write_version=1) MUST beat accounts/100.99 (read SECOND, write_version=999999)!
+    let av_hi = encode_appendvec_record(1, k1, 42_000, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"high-label-wins")
+    let av_lo = encode_appendvec_record(999_999, k1, 11_111, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"low-label-loses")
+    let rev_lt = hash.LtHash.identity()
+    rev_lt.add_account(k1.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 42_000, false, b"high-label-wins")
+    let rev_manifest = make_manifest_bytes(slot, 42_000, .Some(hash.LtHash { limbs: rev_lt.limbs }), false)
+    let rev_files: Vec<(str, Vec<u8>)> = [("accounts/900.1", av_hi.clone()), ("accounts/100.99", av_lo.clone())]
+    let rev_zst = pack.zstd_compress(build_snapshot_tar(slot, rev_manifest.view_of(), .None, rev_files.view_of()).view_of(), 1)?
+
+    let (accts, man, lt) = extract_full_snapshot_accounts(rev_zst.view_of())?
+    assert accts.len() == 1 && accts[0].1.lamports == 42_000 && std.bytes.eq(accts[0].1.data.view_of(), b"high-label-wins")
+    assert lt == rev_lt
+
+    let (inc_batch, _) = load_incremental_layer_bytes(rev_zst.view_of(), 699_000)?
+    assert inc_batch.changes.len() == 1
+    let .Some(inc_a) = inc_batch.changes[0].account else { assert false; return }
+    assert inc_a.lamports == 42_000 && std.bytes.eq(inc_a.data.view_of(), b"high-label-wins")
+
+    // 2. Fake hash in filename rejected for full & incremental verifiers!
+    let fake_b58 = codec.key_to_base58(rev_key(0xff, 0xee))
+    let .Some(fake_full) = parse_snapshot_filename("snapshot-$slot-$fake_b58.tar.zst") else { assert false; return }
+    assert (try verify_snapshot_hash(fake_full, man, lt)) is .Err(.HashMismatch { .. })
+    let .Some(fake_inc) = parse_snapshot_filename("incremental-snapshot-699000-$slot-$fake_b58.tar.zst") else { assert false; return }
+    assert (try verify_incremental_snapshot_hash(fake_inc, man)) is .Err(.HashMismatch { .. })
+
+    // 3. 1-lamport swap between k1 and k2 (total capitalization identical!) caught by pick_accounts_from_snapshot too!
+    let swap_lt = hash.LtHash.identity()
+    swap_lt.add_account(k1.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 10_000, false, b"x")
+    swap_lt.add_account(k2.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 20_000, false, b"y")
+    let swap_man = make_manifest_bytes(slot, 30_000, .Some(hash.LtHash { limbs: swap_lt.limbs }), false)
+    let av_swapped = std.bytes.Bytes.with_capacity(512)
+    av_swapped.push_bytes(encode_appendvec_record(1, k1, 10_001, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"x").view_of())
+    av_swapped.push_bytes(encode_appendvec_record(2, k2, 19_999, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"y").view_of())
+    let swap_files: Vec<(str, Vec<u8>)> = [("accounts/700000.0", av_swapped.into_vec())]
+    let swap_zst = pack.zstd_compress(build_snapshot_tar(slot, swap_man.view_of(), .None, swap_files.view_of()).view_of(), 1)?
+    assert (try extract_full_snapshot_accounts(swap_zst.view_of())) is .Err(.HashMismatch { .. })
+    assert (try pick_accounts_from_snapshot(swap_zst.view_of(), slot, [k1, k2])) is .Err(.HashMismatch { .. })
+
+    // 4. u64 lamport wrap-around capitalization attack (`u64::MAX + 1 + 500 == 500 mod 2^64`) MUST be rejected!
+    let wrap_av = std.bytes.Bytes.with_capacity(1024)
+    wrap_av.push_bytes(encode_appendvec_record(1, k1, std.u64.MAX, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+    wrap_av.push_bytes(encode_appendvec_record(2, k2, 1, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+    wrap_av.push_bytes(encode_appendvec_record(3, k3, 500, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], []).view_of())
+    let wrap_man = make_manifest_bytes(slot, 500, .None, false)
+    let wrap_files: Vec<(str, Vec<u8>)> = [("accounts/700000.0", wrap_av.into_vec())]
+    let wrap_zst = pack.zstd_compress(build_snapshot_tar(slot, wrap_man.view_of(), .None, wrap_files.view_of()).view_of(), 1)?
+    assert (try extract_full_snapshot_accounts(wrap_zst.view_of())) is .Err(.CorruptArchive { .. })
+}
+
+test "zip-bomb tar+zstd, trailing zstd bomb, tar-header 512 MiB OOM bomb, and tar path traversal / symlinks" {
+    let slot: u64 = 800_000
+    let manifest = make_manifest_bytes(slot, 0, .None, false)
+
+    // 1. Zip-bomb tar+zstd: multi-frame zstd expanding to 20 MiB of zeros from tiny compressed payload (< 5 KiB)!
+    // Must hit expansion cap cleanly and fast with CorruptArchive!
+    let one_mb_zeros: Vec<u8> = Vec.filled<u8>(1_048_576, 0u8)
+    let one_mb_frame = pack.zstd_compress(one_mb_zeros.view_of(), 1)?
+    let bomb = std.bytes.Bytes.with_capacity(one_mb_frame.len() * 20)
+    // Start with valid tar header for a 20 MiB ignored file, followed by 20 x 1 MiB compressed zero frames!
+    let hdr_bomb = rev_build_raw_tar_header("junk_bomb.bin", '0', 20_971_520)
+    let hdr_frame = pack.zstd_compress(hdr_bomb.view_of(), 1)?
+    bomb.push_bytes(hdr_frame.view_of())
+    for _ in 0..20 {
+        bomb.push_bytes(one_mb_frame.view_of())
+    }
+    let bomb_vec = bomb.into_vec()
+    assert bomb_vec.len() < 4_096 // tiny compressed bomb (< 4 KiB) expanding to > 20 MiB (> 5000x ratio!)
+    assert (try extract_full_snapshot_accounts(bomb_vec.view_of())) is .Err(.CorruptArchive { .. })
+    assert (try extract_status_cache_bytes(bomb_vec.view_of())) is .Err(.CorruptArchive { .. })
+
+    // 2. Trailing zip-bomb AFTER valid tar double-zero EOF (2 MiB trailing zeros or non-zero garbage)!
+    let empty_files: Vec<(str, Vec<u8>)> = []
+    let valid_tar = build_snapshot_tar(slot, manifest.view_of(), .None, empty_files.view_of())
+    let valid_frame = pack.zstd_compress(valid_tar.view_of(), 1)?
+
+    let trail_bomb = std.bytes.Bytes.with_capacity(valid_frame.len() + one_mb_frame.len() * 2)
+    trail_bomb.push_bytes(valid_frame.view_of())
+    trail_bomb.push_bytes(one_mb_frame.view_of())
+    trail_bomb.push_bytes(one_mb_frame.view_of())
+    assert (try extract_full_snapshot_accounts(trail_bomb.into_vec().view_of())) is .Err(.CorruptArchive { .. })
+
+    let trail_junk = std.bytes.Bytes.with_capacity(valid_frame.len() + 64)
+    trail_junk.push_bytes(valid_frame.view_of())
+    let junk_frame = pack.zstd_compress(b"SMUGGLED_AFTER_EOF", 1)?
+    trail_junk.push_bytes(junk_frame.view_of())
+    assert (try extract_full_snapshot_accounts(trail_junk.into_vec().view_of())) is .Err(.CorruptArchive { .. })
+
+    // 3. Tar-header 512 MiB OOM bomb: truncated 512-byte tar claiming status_cache = 536_870_912 bytes!
+    let oom_hdr = rev_build_raw_tar_header("snapshots/status_cache", '0', STATUS_CACHE_MAX_BYTES)
+    let oom_zst = pack.zstd_compress(oom_hdr.view_of(), 1)?
+    assert (try extract_full_snapshot_accounts(oom_zst.view_of())) is .Err(.CorruptArchive { .. })
+    assert (try extract_status_cache_bytes(oom_zst.view_of())) is .Err(.CorruptArchive { .. })
+
+    // 4. Tar path traversal, PAX long-path traversal (>100 bytes), absolute paths, drive-letter paths, symlinks ('2'), and hardlinks ('1')!
+    let bad_paths: [str; 6] = [
+        "../etc/passwd",
+        "accounts/../../etc/shadow",
+        "/etc/passwd",
+        "\\etc\\passwd",
+        "C:/Windows/win.ini",
+        "./snapshots/../../../root/.ssh/id_rsa",
+    ]
+    for bi in 0..6 {
+        let bad_tar = std.bytes.Bytes.with_capacity(2048)
+        let h = rev_build_raw_tar_header(bad_paths[bi], '0', 0)
+        bad_tar.push_bytes(h.view_of())
+        let z = Vec.filled<u8>(1024, 0u8)
+        bad_tar.push_bytes(z.view_of())
+        let bz = pack.zstd_compress(bad_tar.into_vec().view_of(), 1)?
+        assert (try extract_full_snapshot_accounts(bz.view_of())) is .Err(.CorruptArchive { .. })
+    }
+
+    // Long PAX-encoded path traversal (>100 bytes via pack.tar_write_entry) MUST be rejected!
+    let pax_trav_path = "accounts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/../../etc/passwd"
+    let pax_tar = std.bytes.Bytes.with_capacity(4096)
+    pack.tar_write_entry(mut pax_tar, pax_trav_path, b"nope")
+    pack.tar_finish(mut pax_tar)
+    let pax_zst = pack.zstd_compress(pax_tar.into_vec().view_of(), 1)?
+    assert (try extract_full_snapshot_accounts(pax_zst.view_of())) is .Err(.CorruptArchive { .. })
+
+    // Symlink ('2') and Hardlink ('1') entries forbidden!
+    let link_types: [u8; 2] = ['1', '2']
+    for li in 0..2 {
+        let ltar = std.bytes.Bytes.with_capacity(2048)
+        let lh = rev_build_raw_tar_header("accounts/800000.0", link_types[li], 0)
+        ltar.push_bytes(lh.view_of())
+        let z = Vec.filled<u8>(1024, 0u8)
+        ltar.push_bytes(z.view_of())
+        let lz = pack.zstd_compress(ltar.into_vec().view_of(), 1)?
+        assert (try extract_full_snapshot_accounts(lz.view_of())) is .Err(.CorruptArchive { .. })
+    }
+}
+
+test "host_of_peer blocks case-spoofing, trailing-dot, userinfo@, and IPv6 /64 Sybil quorum bypasses" {
+    assert host_of_peer("http://NODE.EXAMPLE.COM:8899/s") == "node.example.com"
+    assert host_of_peer("HTTP://node.example.com.:8900/s") == "node.example.com"
+    assert host_of_peer("http://alice@203.0.113.9:8899/s") == "203.0.113.9"
+    assert host_of_peer("http://bob:pass@203.0.113.9:8900/s") == "203.0.113.9"
+
+    // IPv6 /64 canonicalization: bracketed, bare, uppercase, leading zeros, and %zone all collapse to one /64!
+    assert host_of_peer("http://[2001:DB8::1]:8899/s") == "ipv6:2001:0db8:0000:0000::/64"
+    assert host_of_peer("http://[2001:db8::2]:8900/s") == "ipv6:2001:0db8:0000:0000::/64"
+    assert host_of_peer("http://[2001:db8:abcd:1::1]:8899") == "ipv6:2001:0db8:abcd:0001::/64"
+    assert host_of_peer("http://[2001:db8:abcd:1::2]:8899") == "ipv6:2001:0db8:abcd:0001::/64"
+    assert host_of_peer("2001:0DB8:ABCD:0001:dead:beef:cafe:1234") == "ipv6:2001:0db8:abcd:0001::/64"
+    assert host_of_peer("https://user@[2001:db8:abcd:1::99%eth0]:8899/snap") == "ipv6:2001:0db8:abcd:0001::/64"
+    // Distinct /64 prefix stays distinct!
+    assert host_of_peer("http://[2001:db8:abcd:2::1]:8899") == "ipv6:2001:0db8:abcd:0002::/64"
+    assert host_of_peer("http://[2001:db8:abcd:1::1]:8899") != host_of_peer("http://[2001:db8:abcd:2::1]:8899")
+
+    // IPv4-mapped IPv6 collapses to canonical dotted IPv4 and never collides with distinct IPv4 or ::/64!
+    assert host_of_peer("http://[::ffff:192.0.2.1]:8899") == "192.0.2.1"
+    assert host_of_peer("::ffff:192.0.2.1") == "192.0.2.1"
+    assert host_of_peer("http://[::ffff:c000:0201]:8899") == "192.0.2.1"
+    assert host_of_peer("http://[::ffff:192.0.2.2]:8899") == "192.0.2.2"
+    assert host_of_peer("http://[::1]:8899") == "ipv6:0000:0000:0000:0000::/64"
+
+    let bh = rev_key(0xaa, 1)
+    let sig1: [u8; 20] = [0x42u8; 20]
+    let e: Vec<bank.StatusCacheEntry> = [bank.StatusCacheEntry { blockhash: bh, slot: 100, sig_prefix: sig1, err_json: .None }]
+
+    // Same host spoofed via uppercase, userinfo@, IPv6 /64 siblings, or IPv4-mapped IPv6 MUST NOT satisfy 2-peer agreement!
+    assert agree_status_cache_two_peers("http://Sybil.Test:8899", e.view_of(), "http://sybil.test:8900", e.view_of()).is_empty()
+    assert agree_status_cache_two_peers("http://u1@198.51.100.9:8899", e.view_of(), "http://u2@198.51.100.9:8900", e.view_of()).is_empty()
+    assert agree_status_cache_two_peers("http://[2001:DB8::A]:8899", e.view_of(), "http://[2001:db8::b]:8900", e.view_of()).is_empty()
+    assert agree_status_cache_two_peers("http://[2001:db8:abcd:1::1]:8899", e.view_of(), "http://[2001:db8:abcd:1::2]:8899", e.view_of()).is_empty()
+    assert agree_status_cache_two_peers("http://192.0.2.1:8899", e.view_of(), "http://[::ffff:192.0.2.1]:8899", e.view_of()).is_empty()
+    // Two distinct IPv6 /64 networks DO reach 2-peer agreement!
+    assert agree_status_cache_two_peers("http://[2001:db8:abcd:1::1]:8899", e.view_of(), "http://[2001:db8:abcd:2::1]:8899", e.view_of()).len() == 1
+
+    // Same Sybil spoof (userinfo@ and same-/64 IPv6) in filter_confirmed_full_offers MUST be dropped!
+    let h_fake = codec.key_to_base58(rev_key(0xdd, 5))
+    let offers: Vec<SnapshotOffer> = []
+    offers.push(SnapshotOffer {
+        peer: "syb1", url: "http://a@198.51.100.9:8899/snap", filename: "snapshot-500000-$h_fake.tar.zst",
+        is_incremental: false, base_slot: .None, slot: 500_000, hash_str: h_fake.clone(),
+        total_bytes: 130_000_000_000, speed_mbps: 100.0, rtt_ms: 5.0, etag: .None, configured: false, letdowns: 0, last_used_ms: 0,
+    })
+    offers.push(SnapshotOffer {
+        peer: "syb2", url: "http://b@198.51.100.9:8900/snap", filename: "snapshot-500000-$h_fake.tar.zst",
+        is_incremental: false, base_slot: .None, slot: 500_000, hash_str: h_fake.clone(),
+        total_bytes: 130_000_000_000, speed_mbps: 100.0, rtt_ms: 5.0, etag: .None, configured: false, letdowns: 0, last_used_ms: 0,
+    })
+    assert filter_confirmed_full_offers(offers.view_of(), 501_000).is_empty()
+
+    let v6_sybils: Vec<SnapshotOffer> = []
+    for k in 1u64..=10u64 {
+        v6_sybils.push(SnapshotOffer {
+            peer: "v6-syb-$k", url: "http://[2001:db8:abcd:1::$k]:8899/snap", filename: "snapshot-500000-$h_fake.tar.zst",
+            is_incremental: false, base_slot: .None, slot: 500_000, hash_str: h_fake.clone(),
+            total_bytes: 130_000_000_000, speed_mbps: 500.0, rtt_ms: 2.0, etag: .None, configured: false, letdowns: 0, last_used_ms: 0,
+        })
+    }
+    assert filter_confirmed_full_offers(v6_sybils.view_of(), 501_000).is_empty()
+
+    // Two distinct /64 IPv6 hosts satisfy 2-host quorum cleanly.
+    let v6_honest: Vec<SnapshotOffer> = [
+        SnapshotOffer {
+            peer: "v6-h1", url: "http://[2001:db8:abcd:1::1]:8899/snap", filename: "snapshot-500000-$h_fake.tar.zst",
+            is_incremental: false, base_slot: .None, slot: 500_000, hash_str: h_fake.clone(),
+            total_bytes: 130_000_000_000, speed_mbps: 200.0, rtt_ms: 5.0, etag: .None, configured: false, letdowns: 0, last_used_ms: 0,
+        },
+        SnapshotOffer {
+            peer: "v6-h2", url: "http://[2001:db8:abcd:2::1]:8899/snap", filename: "snapshot-500000-$h_fake.tar.zst",
+            is_incremental: false, base_slot: .None, slot: 500_000, hash_str: h_fake,
+            total_bytes: 131_000_000_000, speed_mbps: 210.0, rtt_ms: 5.0, etag: .None, configured: false, letdowns: 0, last_used_ms: 0,
+        },
+    ]
+    assert filter_confirmed_full_offers(v6_honest.view_of(), 501_000).len() == 2
+}
+
+test "stripped accounts_lthash manifest rejected strictly and bzip2/zstd decompression caps enforced" {
+    let slot: u64 = 910_000
+    let k1 = rev_key(0x91, 1)
+    let k2 = rev_key(0x92, 2)
+
+    let av_honest = std.bytes.Bytes.with_capacity(512)
+    av_honest.push_bytes(encode_appendvec_record(1, k1, 10_000, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"a").view_of())
+    av_honest.push_bytes(encode_appendvec_record(2, k2, 20_000, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"b").view_of())
+
+    // Forged manifest with `accounts_lthash == .None` (stripped LtHash) and matching capitalization = 30_000.
+    let stripped_manifest = make_manifest_bytes(slot, 30_000, .None, false)
+    let stripped_files: Vec<(str, Vec<u8>)> = [("accounts/910000.0", av_honest.into_vec())]
+    let stripped_tar = build_snapshot_tar(slot, stripped_manifest.view_of(), .None, stripped_files.view_of())
+    let stripped_zst = pack.zstd_compress(stripped_tar.view_of(), 1)?
+
+    // Conservation-preserving 1-lamport steal paired with stripped `accounts_lthash == .None`!
+    let av_steal = std.bytes.Bytes.with_capacity(512)
+    av_steal.push_bytes(encode_appendvec_record(1, k1, 9_999, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"a").view_of())
+    av_steal.push_bytes(encode_appendvec_record(2, k2, 20_001, 0, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"b").view_of())
+    let steal_files: Vec<(str, Vec<u8>)> = [("accounts/910000.0", av_steal.into_vec())]
+    let steal_zst = pack.zstd_compress(build_snapshot_tar(slot, stripped_manifest.view_of(), .None, steal_files.view_of()).view_of(), 1)?
+
+    // ALL snapshot extraction entry points MUST reject stripped `accounts_lthash == .None` with HashMismatch!
+    assert (try extract_snapshot_full(stripped_zst.view_of())) is .Err(.HashMismatch { .. })
+    assert (try extract_full_snapshot_accounts(stripped_zst.view_of())) is .Err(.HashMismatch { .. })
+    assert (try extract_snapshot_full(steal_zst.view_of())) is .Err(.HashMismatch { .. })
+    assert (try extract_incremental_layer_full(stripped_zst.view_of(), slot - 100)) is .Err(.HashMismatch { .. })
+    assert (try load_incremental_layer_bytes(stripped_zst.view_of(), slot - 100)) is .Err(.HashMismatch { .. })
+    assert (try pick_accounts_from_snapshot(stripped_zst.view_of(), slot, [k1, k2])) is .Err(.HashMismatch { .. })
+
+    provide { std.sys.Host } {
+        let dummy_store = accounts.AccountStore.empty("/nonexistent")
+        let dummy_idx = index.IndexStore.empty("/nonexistent")
+        assert (try load_full_snapshot_bytes(stripped_zst.view_of(), mut dummy_store, mut dummy_idx)) is .Err(.HashMismatch { .. })
+    }
+
+    // Bzip2 bomb: single 49-byte BZh1 stream expanding to ~1 MiB of zeros repeated 20x (< 1 KiB compressed -> > 16 MiB unpacked).
+    let bz2_unit = decode_hex_bytes("425a683131415926535982b85a42000f51e000c00000008008200030cc09aa698a921b552921e2ee48a70a1210570b4840")
+    let bz2_bomb = std.bytes.Bytes.with_capacity(bz2_unit.len() * 20)
+    for _ in 0..20 {
+        bz2_bomb.push_bytes(bz2_unit.view_of())
+    }
+    let bz2_bomb_vec = bz2_bomb.into_vec()
+    assert bz2_bomb_vec.len() < 1_024
+    assert (try extract_snapshot_full(bz2_bomb_vec.view_of())) is .Err(.CorruptArchive { .. })
+    assert (try extract_status_cache_bytes(bz2_bomb_vec.view_of())) is .Err(.CorruptArchive { .. })
+
+    // Explicit tight decompression cap rejects both zstd and bzip2 exceeding `max_unpacked`.
+    assert (try extract_snapshot_full_with_limit(stripped_zst.view_of(), 512)) is .Err(.CorruptArchive { .. })
+    assert (try extract_snapshot_full_with_limit(bz2_unit.view_of(), 512)) is .Err(.CorruptArchive { .. })
+
+    // Hostile zstd frame claiming a 2 GiB sliding window (`window_log = 31`, FHD=0x00, WD=0xFF) rejected cleanly!
+    let huge_win_zst: [u8; 8] = [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x00u8, 0xffu8, 0x01u8, 0x00u8]
+    assert (try extract_snapshot_full(huge_win_zst)) is .Err(.CorruptArchive { .. })
+    assert (try extract_status_cache_bytes(huge_win_zst)) is .Err(.CorruptArchive { .. })
+}

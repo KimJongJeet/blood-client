@@ -220,14 +220,14 @@ pub fn Machine.charge(mut m: Machine, units: u64) -> Option<()> {
     .Some(())
 }`,
   },
-  addressKey: {
-    file: "state/src/db.rs",
-    text: raw`fn addr_sig_key(addr: &[u8; 32], slot: u64, tx_index: u32) -> [u8; 44] {
-    let mut key = [0u8; 44];
-    key[0..32].copy_from_slice(addr);
-    key[32..40].copy_from_slice(&(!slot).to_be_bytes());
-    key[40..44].copy_from_slice(&(!tx_index).to_be_bytes());
-    key
+  newestFirst: {
+    file: "state/pkg/history/volume.blood",
+    text: raw`pub fn cmp_posting_desc(a: AddrPosting, b: AddrPosting) -> std.Ordering {
+    if a.slot_offset > b.slot_offset { return std.Ordering.Less }
+    if a.slot_offset < b.slot_offset { return std.Ordering.Greater }
+    if a.generation > b.generation { return std.Ordering.Less }
+    if a.generation < b.generation { return std.Ordering.Greater }
+    std.Ordering.Equal
 }`,
   },
   tip: {

@@ -1,0 +1,644 @@
+/// Production multi-threading primitives for (`evloop`):
+/// - `PublishedCell<T>`: atomic-version-tracked immutable snapshot pointer with lock-free reads
+///   after a nanosecond refcount bump and out-of-lock drop of superseded snapshots.
+/// - `WakingChannel<T>` & `WakingSink<T>`: bounded MPMC channel paired with an optional
+///   `std.sys.Waker` so background workers wake the main `std.sys.Poll` loop immediately.
+/// - `StopFlag`: shared atomic shutdown signal with `Release`/`Acquire` synchronization.
+/// - `AtomicCounter` & `BackpressureStats`: lock-free shared atomic telemetry for bounded
+///   tap, layer, history, and long-query queues.
+namespace evloop
+
+@overflow(wrap)
+priv fn atomic_wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+// ============================================================================
+// 1. PublishedCell<T>
+// ============================================================================
+
+/// Thread-safe, atomic-version-tracked immutable snapshot cell.
+///
+/// Protocol:
+/// - Readers call `load() -> std.sync.Shared<T>`: acquires a tiny mutex only long enough
+///   to bump the atomic refcount of the current `std.sync.Shared<T>` (zero data copied),
+///   then reads the snapshot completely lock-free and releases it when finished.
+/// - Readers can poll `version() -> u64` completely lock-free (`Acquire` load) to detect updates.
+/// - Writers call `swap(move val)`: allocates the new `Shared<T>` outside the lock, swaps the
+///   handle and increments `version` monotonically under the lock, and releases the superseded
+///   `Shared<T>` OUTSIDE the mutex so dropping large views never blocks readers.
+/// - Initial `version()` is `1`; every swap increments `version()` monotonically by `1`.
+pub linear struct PublishedCell<T> {
+    priv slot: std.sync.Shared<std.sync.Mutex<std.sync.Shared<T>>>
+    priv ver: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// Creates a new `PublishedCell<T>` initialized with `val` at version `1`.
+pub fn PublishedCell.new<T: ?Discard + std.Portable + std.Shareable>(
+    move val: T,
+) -> PublishedCell<T> {
+    PublishedCell {
+        slot: std.sync.Shared.new_mutex(std.sync.Shared.new(move val)),
+        ver: std.sync.Shared.new_atomic(1u64),
+    }
+}
+
+/// Creates a new `PublishedCell<T>` from an existing `std.sync.Shared<T>` at version `1`.
+pub fn PublishedCell.from_shared<T: ?Discard + std.Portable + std.Shareable>(
+    move val: std.sync.Shared<T>,
+) -> PublishedCell<T> {
+    PublishedCell {
+        slot: std.sync.Shared.new_mutex(move val),
+        ver: std.sync.Shared.new_atomic(1u64),
+    }
+}
+
+/// Clones the cell handle by bumping atomic refcounts (shares the same snapshot and version).
+pub fn PublishedCell.share<T: ?Discard + std.Portable + std.Shareable>(
+    c: PublishedCell<T>,
+) -> PublishedCell<T> {
+    PublishedCell {
+        slot: c.slot.share(),
+        ver: c.ver.share(),
+    }
+}
+
+/// Loads a shared immutable handle to the currently published snapshot (zero data copy).
+pub fn PublishedCell.load<T: ?Discard + std.Portable + std.Shareable>(
+    c: PublishedCell<T>,
+) -> std.sync.Shared<T> {
+    c.slot.with_mutex { cur => cur.share() }
+}
+
+/// Atomically loads both the exact publication version and its matching snapshot handle.
+pub fn PublishedCell.load_versioned<T: ?Discard + std.Portable + std.Shareable>(
+    c: PublishedCell<T>,
+) -> (u64, std.sync.Shared<T>) {
+    c.slot.with_mutex { cur =>
+        let v = c.ver.with { a => a.load(std.sync.Ordering.Acquire) }
+        (v, cur.share())
+    }
+}
+
+/// Returns the current monotonic publication version completely lock-free (`Acquire` load).
+pub fn PublishedCell.version<T: ?Discard + std.Portable + std.Shareable>(
+    c: PublishedCell<T>,
+) -> u64 {
+    c.ver.with { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+/// Installs an existing `Shared<T>` snapshot, increments `version`, and returns the superseded
+/// `Shared<T>` so the caller drops it outside the mutex.
+pub fn PublishedCell.swap_shared<T: ?Discard + std.Portable + std.Shareable>(
+    c: PublishedCell<T>,
+    move next: std.sync.Shared<T>,
+) -> std.sync.Shared<T> {
+    c.slot.with_mutex { cur =>
+        let prev = std.mem.replace(mut cur, move next)
+        let _ = c.ver.with { a => a.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+        move prev
+    }
+}
+
+/// Wraps `val` in `Shared<T>` outside the lock, installs it, increments `version`, and returns
+/// the previous `Shared<T>` for out-of-lock release (supports linear `?Discard` payloads).
+pub fn PublishedCell.swap_returning_old<T: ?Discard + std.Portable + std.Shareable>(
+    c: PublishedCell<T>,
+    move val: T,
+) -> std.sync.Shared<T> {
+    let next = std.sync.Shared.new(move val)
+    c.swap_shared(move next)
+}
+
+/// Installs `val` as the new snapshot, increments `version`, and releases the superseded
+/// `Shared<T>` OUTSIDE the mutex so dropping large views never blocks readers.
+pub fn PublishedCell.swap<T: std.Portable + std.Shareable>(c: PublishedCell<T>, move val: T) {
+    let old = c.swap_returning_old(move val)
+    std.sync.Shared.release(move old)
+}
+
+/// Releases this handle to the cell; when the final handle drops, releases the stored `Shared<T>`.
+pub fn PublishedCell.release<T: std.Portable + std.Shareable>(move c: PublishedCell<T>) {
+    let PublishedCell { slot, ver } = move c
+    std.sync.Shared.release_mutex_with(move slot, { move inner =>
+        std.sync.Shared.release(move inner)
+    })
+    std.sync.Shared.release_atomic(move ver)
+}
+
+/// Releases this handle to a cell holding a linear (`?Discard`) payload `T`, invoking
+/// `drop_value` if this release drops the final reference to the stored snapshot.
+pub fn PublishedCell.release_with<T: ?Discard + std.Portable + std.Shareable>(
+    move c: PublishedCell<T>,
+    drop_value: (move T) -> () from { drop_value },
+) {
+    let PublishedCell { slot, ver } = move c
+    std.sync.Shared.release_mutex_with(move slot, { move inner =>
+        std.sync.Shared.release_with(move inner, drop_value)
+    })
+    std.sync.Shared.release_atomic(move ver)
+}
+
+// ============================================================================
+// 2. WakingChannel<T> & WakingSink<T>
+// ============================================================================
+
+priv fn share_opt_waker(waker: Option<std.sys.Waker>) -> Option<std.sys.Waker> {
+    match waker {
+        .Some(w) => .Some(w.share()),
+        .None => .None,
+    }
+}
+
+priv fn release_opt_waker(move waker: Option<std.sys.Waker>) {
+    match move waker {
+        .Some(w) => w.release(),
+        .None => (),
+    }
+}
+
+priv fn wake_opt(waker: Option<std.sys.Waker>) {
+    if waker is .Some(w) {
+        w.wake()
+    }
+}
+
+/// Bounded MPMC channel paired with an optional `std.sys.Waker`.
+///
+/// Background workers send completions through `WakingSink<T>`, which automatically wakes
+/// the owning `std.sys.Poll` event loop immediately after each successful send so main-loop
+/// latency stays sub-millisecond without busy-polling.
+///
+/// Holds an internal sender anchor so sequential one-shot background workers (e.g., periodic
+/// layer-prepare or compaction jobs) can each mint and release a `WakingSink<T>` without
+/// prematurely closing the channel; closure is explicit via `WakingChannel.close`,
+/// `WakingSink.close`, or `WakingChannel.release`.
+pub linear struct WakingChannel<T> {
+    priv ch: std.sync.Channel<T>
+    priv anchor: std.sync.Sink<T>
+    priv waker: Option<std.sys.Waker>
+    priv cap_val: u64
+}
+
+/// Shareable sender half of a `WakingChannel<T>`.
+pub linear struct WakingSink<T> {
+    priv tx: std.sync.Sink<T>
+    priv waker: Option<std.sys.Waker>
+}
+
+/// Creates a strictly bounded `WakingChannel<T>` with capacity `max(1, cap)` and optional waker.
+pub fn WakingChannel.new<T: ?Discard + std.Portable>(
+    cap: u64,
+    move waker: Option<std.sys.Waker>,
+) -> WakingChannel<T> {
+    let safe_cap = if cap == 0 { 1 } else { cap }
+    let ch = std.sync.Channel.new<T>(safe_cap)
+    let anchor = ch.sink()
+    WakingChannel {
+        ch: move ch,
+        anchor: move anchor,
+        waker: move waker,
+        cap_val: safe_cap,
+    }
+}
+
+/// Creates a shareable `WakingSink<T>` holding both a channel `Sink<T>` and a shared `Waker`.
+pub fn WakingChannel.sink<T: ?Discard + std.Portable>(ch: WakingChannel<T>) -> WakingSink<T> {
+    WakingSink {
+        tx: ch.anchor.share(),
+        waker: share_opt_waker(ch.waker),
+    }
+}
+
+/// Clones a `WakingSink<T>` for another producer thread.
+pub fn WakingSink.share<T: ?Discard + std.Portable>(s: WakingSink<T>) -> WakingSink<T> {
+    WakingSink {
+        tx: s.tx.share(),
+        waker: share_opt_waker(s.waker),
+    }
+}
+
+/// Sends `item` (blocking while full) and immediately wakes the attached `Waker` on `.Ok(_)`.
+pub fn WakingSink.send<T: ?Discard + std.Portable>(
+    s: WakingSink<T>,
+    move item: T,
+) -> Result<(), std.sync.SendError<T>> {
+    let res = s.tx.send(move item)
+    if res.is_ok() {
+        wake_opt(s.waker)
+    }
+    move res
+}
+
+/// Attempts a non-blocking send of `item` and immediately wakes the attached `Waker` on `.Ok(_)`.
+pub fn WakingSink.try_send<T: ?Discard + std.Portable>(
+    s: WakingSink<T>,
+    move item: T,
+) -> Result<(), std.sync.SendError<T>> {
+    let res = s.tx.try_send(move item)
+    if res.is_ok() {
+        wake_opt(s.waker)
+    }
+    move res
+}
+
+/// Closes the underlying channel from a producer handle and wakes the event loop.
+pub fn WakingSink.close<T: ?Discard + std.Portable>(s: WakingSink<T>) {
+    s.tx.close()
+    wake_opt(s.waker)
+}
+
+/// Releases both the channel `Sink<T>` and any attached `Waker`.
+pub fn WakingSink.release<T: ?Discard + std.Portable>(move s: WakingSink<T>) {
+    let WakingSink { tx, waker } = move s
+    tx.release()
+    release_opt_waker(move waker)
+}
+
+/// Non-blockingly drains all currently queued items into `out`, returning the count drained.
+pub fn WakingChannel.drain<T: ?Discard + std.Portable>(
+    ch: WakingChannel<T>,
+    mut out: Vec<T>,
+) -> u64 {
+    ch.ch.drain(mut out)
+}
+
+/// Attempts a single non-blocking receive from the channel.
+pub fn WakingChannel.try_recv<T: ?Discard + std.Portable>(
+    ch: WakingChannel<T>,
+) -> Result<T, std.sync.TryRecvError> {
+    ch.ch.try_recv()
+}
+
+/// Blocks until one item is available or fails with `std.sync.ChannelClosed`.
+pub fn WakingChannel.recv<T: ?Discard + std.Portable>(
+    ch: WakingChannel<T>,
+) -> T fails { std.sync.ChannelClosed } {
+    ch.ch.recv()?
+}
+
+/// Blocks for up to `timeout_ns` nanoseconds waiting for one item.
+pub fn WakingChannel.recv_timeout<T: ?Discard + std.Portable>(
+    ch: WakingChannel<T>,
+    timeout_ns: u64,
+) -> Result<T, std.sync.RecvTimeoutError> {
+    ch.ch.recv_timeout(timeout_ns)
+}
+
+/// Borrows a `std.sync.Receiver<T>` for sharing across worker threads.
+pub fn WakingChannel.with_receiver<T: ?Discard + std.Portable, R: ?Discard>(
+    ch: WakingChannel<T>,
+    body: std.sync.Receiver<T> -> R from { body },
+) -> R {
+    ch.ch.with_receiver(body)
+}
+
+/// Returns the number of items currently buffered in the channel.
+pub fn WakingChannel.len<T: ?Discard + std.Portable>(ch: WakingChannel<T>) -> u64 {
+    ch.ch.len()
+}
+
+/// Returns the bounded capacity of the channel.
+pub fn WakingChannel.cap<T: ?Discard + std.Portable>(ch: WakingChannel<T>) -> u64 {
+    ch.cap_val
+}
+
+/// Returns `true` if no items are currently buffered.
+pub fn WakingChannel.is_empty<T: ?Discard + std.Portable>(ch: WakingChannel<T>) -> bool {
+    ch.ch.len() == 0
+}
+
+/// Returns `true` if the channel has been closed.
+pub fn WakingChannel.is_closed<T: ?Discard + std.Portable>(ch: WakingChannel<T>) -> bool {
+    ch.ch.is_closed()
+}
+
+/// Closes the channel so future sends return `SendError.Closed`, and wakes any attached waker.
+pub fn WakingChannel.close<T: ?Discard + std.Portable>(ch: WakingChannel<T>) {
+    ch.ch.close()
+    wake_opt(ch.waker)
+}
+
+/// Closes and releases the channel (dropping any buffered discardable items) and its waker.
+pub fn WakingChannel.release<T: std.Portable>(move ch: WakingChannel<T>) {
+    let WakingChannel { ch: inner, anchor, waker, cap_val: _ } = move ch
+    inner.close()
+    wake_opt(waker)
+    anchor.release()
+    inner.release()
+    release_opt_waker(move waker)
+}
+
+/// Closes and drains linear (`?Discard`) buffered items via `drop_item`, then releases the waker.
+pub fn WakingChannel.close_drain<T: ?Discard + std.Portable>(
+    move ch: WakingChannel<T>,
+    drop_item: (move T) -> () from { drop_item },
+) {
+    let WakingChannel { ch: inner, anchor, waker, cap_val: _ } = move ch
+    inner.close_drain(drop_item)
+    wake_opt(waker)
+    anchor.release()
+    release_opt_waker(move waker)
+}
+
+// ============================================================================
+// 3. StopFlag
+// ============================================================================
+
+/// Thread-safe shared atomic shutdown signal (`0 = running`, `1 = stopped`).
+pub linear struct StopFlag {
+    priv flag: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// Creates a new `StopFlag` initialized to running (`is_stopped() == false`).
+pub fn StopFlag.new() -> StopFlag {
+    StopFlag {
+        flag: std.sync.Shared.new_atomic(0u64),
+    }
+}
+
+/// Clones the stop-flag handle for sharing with another thread.
+pub fn StopFlag.share(f: StopFlag) -> StopFlag {
+    StopFlag { flag: f.flag.share() }
+}
+
+/// Latches the stop signal with `Release` memory ordering.
+pub fn StopFlag.trigger(f: StopFlag) {
+    f.flag.with { a => a.store(1u64, std.sync.Ordering.Release) }
+}
+
+/// Atomically latches the stop signal and returns `true` only on the first `0 -> 1` transition.
+pub fn StopFlag.trigger_once(f: StopFlag) -> bool {
+    f.flag.with { a => a.swap(1u64, std.sync.Ordering.AcqRel) == 0u64 }
+}
+
+/// Returns `true` once `trigger()` has been called, synchronizing with `Acquire` ordering.
+pub fn StopFlag.is_stopped(f: StopFlag) -> bool {
+    f.flag.with { a => a.load(std.sync.Ordering.Acquire) != 0u64 }
+}
+
+/// Releases this handle to the stop flag.
+pub fn StopFlag.release(move f: StopFlag) {
+    let StopFlag { flag } = move f
+    std.sync.Shared.release_atomic(move flag)
+}
+
+// ============================================================================
+// 4. AtomicCounter & BackpressureStats
+// ============================================================================
+
+/// Lock-free shared `u64` atomic counter for cross-thread metrics and backpressure telemetry.
+pub linear struct AtomicCounter {
+    priv val: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// Creates a new `AtomicCounter` initialized to `init`.
+pub fn AtomicCounter.new(init: u64) -> AtomicCounter {
+    AtomicCounter {
+        val: std.sync.Shared.new_atomic(init),
+    }
+}
+
+/// Clones the counter handle by incrementing its atomic refcount.
+pub fn AtomicCounter.share(c: AtomicCounter) -> AtomicCounter {
+    AtomicCounter { val: c.val.share() }
+}
+
+/// Atomically adds `delta` (wrapping on `u64` overflow) and returns the new value.
+pub fn AtomicCounter.add(c: AtomicCounter, delta: u64) -> u64 {
+    let prev = c.val.with { a => a.fetch_add(delta, std.sync.Ordering.AcqRel) }
+    atomic_wrap_add_u64(prev, delta)
+}
+
+/// Atomically increments by `1` (wrapping on `u64` overflow) and returns the new value.
+pub fn AtomicCounter.inc(c: AtomicCounter) -> u64 {
+    c.add(1u64)
+}
+
+/// Atomically decrements by `1` saturating at `0`, returning the new value.
+pub fn AtomicCounter.dec_saturating(c: AtomicCounter) -> u64 {
+    c.val.with { a =>
+        let cur = a.load(std.sync.Ordering.Acquire)
+        while cur > 0u64 {
+            let next = cur - 1u64
+            let (actual, ok) = a.compare_exchange(
+                cur,
+                next,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Acquire,
+            )
+            if ok {
+                cur = next
+                break
+            }
+            cur = actual
+        }
+        cur
+    }
+}
+
+/// Atomically updates the counter to `max(current, candidate)` and returns the resulting maximum.
+pub fn AtomicCounter.update_max(c: AtomicCounter, candidate: u64) -> u64 {
+    c.val.with { a =>
+        let cur = a.load(std.sync.Ordering.Acquire)
+        while candidate > cur {
+            let (actual, ok) = a.compare_exchange(
+                cur,
+                candidate,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Acquire,
+            )
+            if ok {
+                cur = candidate
+                break
+            }
+            cur = actual
+        }
+        cur
+    }
+}
+
+/// Loads the current counter value with `Acquire` ordering.
+pub fn AtomicCounter.load(c: AtomicCounter) -> u64 {
+    c.val.with { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+/// Stores `v` into the counter with `Release` ordering.
+pub fn AtomicCounter.store(c: AtomicCounter, v: u64) {
+    c.val.with { a => a.store(v, std.sync.Ordering.Release) }
+}
+
+/// Atomically replaces the counter value with `v` and returns the previous value.
+pub fn AtomicCounter.swap(c: AtomicCounter, v: u64) -> u64 {
+    c.val.with { a => a.swap(v, std.sync.Ordering.AcqRel) }
+}
+
+/// Releases this handle to the atomic counter.
+pub fn AtomicCounter.release(move c: AtomicCounter) {
+    let AtomicCounter { val } = move c
+    std.sync.Shared.release_atomic(move val)
+}
+
+/// Point-in-time snapshot of a `BackpressureStats` telemetry block.
+@derive(Copy, Eq, Show)
+pub struct BackpressureSnapshot {
+    pub enqueued: u64
+    pub completed: u64
+    pub rejected_full: u64
+    pub rejected_closed: u64
+    pub in_flight: u64
+    pub high_water: u64
+}
+
+/// Atomically decrements `c` by 1 iff `c > 0`, returning `true` iff a decrement occurred.
+priv fn atomic_try_dec_seqcst(c: AtomicCounter) -> bool {
+    c.val.with { a =>
+        let cur = a.load(std.sync.Ordering.SeqCst)
+        while cur > 0u64 {
+            let (actual, ok) = a.compare_exchange(
+                cur,
+                cur - 1u64,
+                std.sync.Ordering.SeqCst,
+                std.sync.Ordering.SeqCst,
+            )
+            if ok {
+                return true
+            }
+            cur = actual
+        }
+        false
+    }
+}
+
+priv fn atomic_load_seqcst(c: AtomicCounter) -> u64 {
+    c.val.with { a => a.load(std.sync.Ordering.SeqCst) }
+}
+
+/// Lock-free Dekker `SeqCst` pair cancellation between `in_flight` and `debt`,
+/// preserving the exact signed balance `in_flight - debt == enqueued - completed`
+/// while ensuring `in_flight == 0 || debt == 0` at quiescence without ever underflowing.
+priv fn bp_reconcile(in_flight: AtomicCounter, debt: AtomicCounter) {
+    while atomic_load_seqcst(debt) > 0u64 && atomic_load_seqcst(in_flight) > 0u64 {
+        if !atomic_try_dec_seqcst(debt) {
+            break
+        }
+        if !atomic_try_dec_seqcst(in_flight) {
+            let _ = debt.val.with { a => a.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+            continue
+        }
+    }
+}
+
+/// Shared lock-free atomic telemetry for bounded Tap, Layer, History, and Long-Query queues.
+pub linear struct BackpressureStats {
+    pub enqueued: AtomicCounter
+    pub completed: AtomicCounter
+    pub rejected_full: AtomicCounter
+    pub rejected_closed: AtomicCounter
+    pub in_flight: AtomicCounter
+    pub high_water: AtomicCounter
+    priv debt: AtomicCounter
+}
+
+/// Creates a zero-initialized `BackpressureStats` telemetry block.
+pub fn BackpressureStats.new() -> BackpressureStats {
+    BackpressureStats {
+        enqueued: AtomicCounter.new(0u64),
+        completed: AtomicCounter.new(0u64),
+        rejected_full: AtomicCounter.new(0u64),
+        rejected_closed: AtomicCounter.new(0u64),
+        in_flight: AtomicCounter.new(0u64),
+        high_water: AtomicCounter.new(0u64),
+        debt: AtomicCounter.new(0u64),
+    }
+}
+
+/// Clones the telemetry handle for sharing across producer, worker, and metrics threads.
+pub fn BackpressureStats.share(s: BackpressureStats) -> BackpressureStats {
+    BackpressureStats {
+        enqueued: s.enqueued.share(),
+        completed: s.completed.share(),
+        rejected_full: s.rejected_full.share(),
+        rejected_closed: s.rejected_closed.share(),
+        in_flight: s.in_flight.share(),
+        high_water: s.high_water.share(),
+        debt: s.debt.share(),
+    }
+}
+
+/// Records one accepted item, bumping `enqueued`, `in_flight` (or cancelling raced completion
+/// debt so producer-after-consumer scheduling never causes permanent upward drift), and `high_water`.
+pub fn BackpressureStats.record_enqueued(s: BackpressureStats) {
+    let _ = s.enqueued.inc()
+    if s.debt.load() > 0u64 && atomic_try_dec_seqcst(s.debt) {
+        bp_reconcile(s.in_flight, s.debt)
+        return
+    }
+    let prev = s.in_flight.val.with { a => a.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+    let depth = atomic_wrap_add_u64(prev, 1u64)
+    if atomic_load_seqcst(s.debt) > 0u64 {
+        bp_reconcile(s.in_flight, s.debt)
+        let settled = s.in_flight.load()
+        if settled > 0u64 {
+            let _ = s.high_water.update_max(settled)
+        }
+    } else {
+        let _ = s.high_water.update_max(depth)
+    }
+}
+
+/// Records one completed/drained item, bumping `completed` and decrementing `in_flight`
+/// (recording completion debt if the consumer raced ahead of `record_enqueued`).
+pub fn BackpressureStats.record_completed(s: BackpressureStats) {
+    let _ = s.completed.inc()
+    if atomic_try_dec_seqcst(s.in_flight) {
+        if atomic_load_seqcst(s.debt) > 0u64 {
+            bp_reconcile(s.in_flight, s.debt)
+        }
+        return
+    }
+    let _ = s.debt.val.with { a => a.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+    bp_reconcile(s.in_flight, s.debt)
+}
+
+/// Records one item rejected due to a full bounded queue (backpressure shed).
+pub fn BackpressureStats.record_rejected_full(s: BackpressureStats) {
+    let _ = s.rejected_full.inc()
+}
+
+/// Records one item rejected because the queue was already closed.
+pub fn BackpressureStats.record_rejected_closed(s: BackpressureStats) {
+    let _ = s.rejected_closed.inc()
+}
+
+/// Captures a lock-free snapshot of all backpressure counters.
+pub fn BackpressureStats.snapshot(s: BackpressureStats) -> BackpressureSnapshot {
+    BackpressureSnapshot {
+        enqueued: s.enqueued.load(),
+        completed: s.completed.load(),
+        rejected_full: s.rejected_full.load(),
+        rejected_closed: s.rejected_closed.load(),
+        in_flight: s.in_flight.load(),
+        high_water: s.high_water.load(),
+    }
+}
+
+/// Releases all atomic counter handles owned by `s`.
+pub fn BackpressureStats.release(move s: BackpressureStats) {
+    let BackpressureStats {
+        enqueued,
+        completed,
+        rejected_full,
+        rejected_closed,
+        in_flight,
+        high_water,
+        debt,
+    } = move s
+    enqueued.release()
+    completed.release()
+    rejected_full.release()
+    rejected_closed.release()
+    in_flight.release()
+    high_water.release()
+    debt.release()
+}
